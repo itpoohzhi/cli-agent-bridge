@@ -687,7 +687,7 @@ def _model_modalities(model_entry: Any, model_id: str) -> list[str]:
 
 
 _PROVIDER_MODELS_RE = re.compile(r"^/v1/providers/([^/]+)/v1/models$")
-_PROVIDER_CHAT_RE = re.compile(r"^/v1/providers/([^/]+)/v1/chat/completions$")
+_PROVIDER_CHAT_RE = re.compile(r"^/v1/providers/([^/]+)/(?:v1/)?chat/completions$")
 
 _REFRESH_MIN_INTERVAL = float(
     os.environ.get("BRIDGE_MODELS_REFRESH_MIN_INTERVAL_S", "10.0")

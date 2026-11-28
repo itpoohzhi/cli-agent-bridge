@@ -1036,6 +1036,13 @@
         ],
         "strip_always": []
       }
+    },
+    "claude-p-bridge-http": {
+      "kind": "passthrough",
+      "enabled": true,
+      "owned_by": "claude-p-bridge",
+      "max_concurrent": 10,
+      "base_url": "http://127.0.0.1:9881/v1"
     }
   },
   "models": [
@@ -1364,6 +1371,12 @@
             "backend": "claude-p",
             "weight": 0,
             "priority": 10
+          },
+          {
+            "route_id": "claude-p-bridge-http",
+            "backend": "claude-p-bridge-http",
+            "weight": 0,
+            "priority": 15
           }
         ]
       }
@@ -1712,6 +1725,12 @@
             "backend": "claude-p",
             "weight": 0,
             "priority": 10
+          },
+          {
+            "route_id": "claude-p-bridge-http",
+            "backend": "claude-p-bridge-http",
+            "weight": 0,
+            "priority": 15
           },
           {
             "route_id": "opencode-go-claude",

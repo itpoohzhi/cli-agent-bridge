@@ -150,6 +150,13 @@ def maybe_raise_sse_precommit_refusal(
     if isinstance(exc, ResidentTurnError) and is_precommit(
         handler, live_sent=live_sent
     ):
+        if log_fn is None:
+            handler_log = getattr(handler, "log_message", None)
+            if callable(handler_log):
+                def _emit(msg: str) -> None:
+                    _ = handler_log(msg)
+
+                log_fn = _emit
         _log_precommit_refusal(exc, log_fn)
         lease.record_failure(exc)
         raise cli_resident_refusal(exc) from exc
