@@ -128,8 +128,8 @@ def drain_run_stderr(run: object, noise_re: re.Pattern[str]) -> None:
     try:
         if stderr is not None:
             while True:
-                raw: bytes = stderr.readline()
-                if not raw:
+                raw = stderr.readline()
+                if not raw or not isinstance(raw, (bytes, bytearray)):
                     break
                 line = raw.decode("utf-8", "replace").rstrip()
                 if not line:
