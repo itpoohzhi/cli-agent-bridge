@@ -1,9 +1,4 @@
-"""Хуки телеметрии запросов для HTTP-фасада: миксин обработчика и карта топологии бэкендов.
-
-Агент-агностично: знает про backend_id и маршрут, а не про имя агента. Модуль фасада
-(REQUEST_TELEMETRY, BACKENDS, _log) находится по MRO обработчика, поэтому подмена стора в тестах
-и запуск `python server.py` (модуль `__main__`) работают одинаково.
-"""
+"""Хуки телеметрии запросов для HTTP-фасада: миксин обработчика, инжектируемый sink-порт и топология бэкендов."""
 
 from __future__ import annotations
 
@@ -24,9 +19,12 @@ from core.telemetry_usage import extract_usage, tail_limit
 from core.telemetry_util import as_int, as_str, first_truthy, header_value, origin_allowed
 from core.usage_fields import finalize_event_usage, telemetry_usage_updates
 
-_USAGE_KEYS = {"prompt_tokens": "input_tokens", "completion_tokens": "output_tokens", "cached_tokens": "cache_read_tokens"}
 _MODEL_PLACEHOLDERS = {"unknown": None}
 _ROLE_RE = re.compile(r"^[a-z0-9-]{1,64}$")
+_TRACE_FIELDS: tuple[str, ...] = (
+    "turn_id", "canon_version", "history_digest_prefix",
+    "fallback_count", "retry_count", "hash_mismatch_count",
+)
 
 def _resolve_subagent_role(header_role: Any, field_role: Any, sid: Any) -> str | None:
     """Нормализация роли: header -> field -> префикс subagent_id; только ^[a-z0-9-]{1,64}$."""
@@ -56,28 +54,22 @@ def _parse_backend_topology(raw: str) -> dict[str, tuple[str, str]]:
     return {key: pair for key, pair in pairs if pair}
 
 def known_model(model: str) -> str | None:
-    """Модель для телеметрии; плейсхолдер «unknown» не записывается."""
     return _MODEL_PLACEHOLDERS.get(model, model)
 
 def http_error_type(status: int) -> str | None:
-    """Тип ошибки для ответов 4xx/5xx; None — успешный статус."""
-    label = f"http_{status}" if status >= 400 else None
-    return label
+    return f"http_{status}" if status >= 400 else None
 
 def telemetry_note(handler: Any, nbytes: int | str = 0, chunk: bool = False, first_byte: bool = False) -> None:
-    """Проброс учёта байт из ResponseSink в миксин обработчика (нет миксина — no-op)."""
     note = getattr(handler, "_telemetry_note", None)
     if callable(note):
         note(nbytes, chunk=chunk, first_byte=first_byte)
 
 def telemetry_tail(handler: Any, data: bytes) -> None:
-    """Проброс байт ответа passthrough в миксин: хвост нужен для usage (нет миксина — no-op)."""
     tail = getattr(handler, "_telemetry_tail", None)
     if callable(tail):
         tail(data)
 
 def telemetry_usage(handler: Any, usage: Any) -> None:
-    """Проброс usage passthrough в миксин обработчика."""
     if usage is not None and callable(hook := getattr(handler, "_telemetry_usage", None)):
         hook(usage)
 
@@ -85,7 +77,6 @@ def _always_on() -> bool:
     return True
 
 def resolve_backend_topology(backends: Any, backend_id: str, route_mode: str) -> tuple[str, str]:
-    """backend_id -> (outbound_target, egress_proxy) для телеметрии; карта настраивается через env."""
     env_topo = _parse_backend_topology(os.environ.get("BRIDGE_TELEMETRY_BACKEND_TOPOLOGY_JSON", ""))
     topology = {**D.BRIDGE_TELEMETRY_BACKEND_TOPOLOGY, **env_topo}
     known = topology.get(backend_id)
@@ -95,7 +86,6 @@ def resolve_backend_topology(backends: Any, backend_id: str, route_mode: str) ->
     return (f":{port}" if port else f"cli:{backend_id}"), "direct"
 
 def _query_number(qs: dict[str, list[str]], key: str, default: Any, cast: type) -> Any:
-    """Числовой параметр запроса: последнее значение; нечисловое, nan/inf и неположительное -> default."""
     try:
         value = cast(first_truthy(qs.get(key), [str(default)])[-1])
     except ValueError:
@@ -103,9 +93,7 @@ def _query_number(qs: dict[str, list[str]], key: str, default: Any, cast: type) 
     return value if all((math.isfinite(value), value > 0)) else default
 
 def _auth_mode(auth: str) -> str:
-    """Режим авторизации запроса для телеметрии: bearer/other/none."""
-    mode = "bearer" if auth.lower().startswith("bearer ") else ("other" if auth else "none")
-    return mode
+    return "bearer" if auth.lower().startswith("bearer ") else ("other" if auth else "none")
 
 class TelemetryHooksMixin:
     """Учёт одного запроса: старт, байты/TTFB/чанки, одна идемпотентная запись в стор."""
@@ -125,25 +113,30 @@ class TelemetryHooksMixin:
     _req_meta: dict[str, Any] | None = None
     _req_tail = b""
     _req_tracking = False
+    _telemetry_sink: Any = None
+
+    def set_telemetry_sink(self, sink: Any) -> None:
+        self._telemetry_sink = sink
 
     def _send(self, code: int, payload: Any, extra_headers: dict[str, str] | None = None) -> None:
-        """Заглушка отправки: рабочая реализация — в HTTP-обработчике хоста."""
         raise NotImplementedError
 
     def _subagent_id(self) -> str | None:
-        """Заглушка атрибуции: рабочая реализация — в HTTP-обработчике хоста."""
         return None
 
     def _telemetry_srv(self) -> Any:
-        """Модуль фасада по MRO обработчика: в нём живут REQUEST_TELEMETRY, BACKENDS, _log."""
         modules = [sys.modules.get(cls.__module__) for cls in type(self).__mro__]
         try:
             return next(mod for mod in modules if hasattr(mod, "REQUEST_TELEMETRY"))
         except StopIteration:
             raise RuntimeError("telemetry facade module not found") from None
 
+    def _resolve_telemetry_sink(self, srv: Any = None) -> Any:
+        if self._telemetry_sink is not None:
+            return self._telemetry_sink
+        return (srv or self._telemetry_srv()).REQUEST_TELEMETRY
+
     def _telemetry_begin(self) -> None:
-        """Старт отсчёта нового запроса (Handler живёт на соединение, не на запрос)."""
         self._req_started_mono = time.monotonic()
         self._req_queue_ms, self._req_ttfb_ms = 0.0, None
         self._req_stream_chunks, self._req_bytes, self._req_recorded = 0, 0, False
@@ -152,9 +145,8 @@ class TelemetryHooksMixin:
         self._req_tracking = self._tracking()
 
     def _tracking(self) -> bool:
-        """Собирать ли событие: kill-switch спрашивает ленивый стор; нет фасада/стора — учитываем как раньше."""
         try:
-            gate = getattr(self._telemetry_srv().REQUEST_TELEMETRY, "is_enabled", _always_on)
+            gate = getattr(self._resolve_telemetry_sink(), "is_enabled", _always_on)
         except (AttributeError, RuntimeError):
             return True
         return bool(gate())
@@ -180,12 +172,13 @@ class TelemetryHooksMixin:
         first_truthy(self._req_meta, default={}).update(updates)
 
     def _telemetry_meta_request(self, req: Mapping[str, Any]) -> None:
-        """Метаданные из тела запроса: режим потока и модель (только строковая)."""
-        model, role = req.get("model"), req.get("subagent_role")
+        """Метаданные из тела запроса: режим потока, модель и turn_id."""
+        model, role, tid = req.get("model"), req.get("subagent_role"), req.get("turn_id")
         self._telemetry_meta(
             stream=bool(req.get("stream")),
             model=model if isinstance(model, str) else None,
             subagent_role=role if isinstance(role, str) else None,
+            turn_id=tid if isinstance(tid, str) else None,
         )
 
     def _telemetry_usage(self, usage: dict[str, Any] | None) -> None:
@@ -229,10 +222,9 @@ class TelemetryHooksMixin:
         self._record_telemetry(status_code=first_truthy(status, None), error_type=http_error_type(status))
 
     def _telemetry_serve_get(self) -> None:
-        """GET /v1/telemetry: снимок агрегатов за окно (Bearer проверен фасадом до вызова); чужой Origin — 403."""
         if not origin_allowed(self.headers):
             return self._send(403, {"error": {"message": "Forbidden origin", "type": "forbidden"}})
-        store = self._telemetry_srv().REQUEST_TELEMETRY
+        store = self._resolve_telemetry_sink()
         qs = parse_qs(urlparse(self.path).query)
         payload = store.get_telemetry_payload(
             window_hours=_query_number(qs, "window_hours", 24.0, float),
@@ -241,41 +233,46 @@ class TelemetryHooksMixin:
         payload = attach_admission_telemetry(payload, getattr(self, "server", None))
         self._send(200, payload)
 
+    def _telemetry_srv_optional(self) -> Any:
+        try:
+            return self._telemetry_srv()
+        except RuntimeError:
+            if self._telemetry_sink is not None:
+                return None
+            raise
+
     def _telemetry_event(self, meta: dict[str, Any], status: int) -> dict[str, Any]:
-        """Событие для стора: адрес, атрибуция, топология, латентности, токены и статус."""
-        srv, headers, address = self._telemetry_srv(), self.headers, self.client_address
+        srv, headers, address = self._telemetry_srv_optional(), self.headers, self.client_address
+        backends = getattr(srv, "BACKENDS", {}) if srv is not None else {}
         backend_id, route_mode = as_str(meta.get("backend_id")), as_str(meta.get("route_mode"))
-        target, egress = resolve_backend_topology(srv.BACKENDS, backend_id, route_mode) if backend_id else (None, None)
-        auth = as_str(header_value(headers, "Authorization"))
-        usage = finalize_event_usage(meta)
-        trace = getattr(self, "_trace", None)
-        sid = self._subagent_id()
-        header_role = header_value(headers, srv._bridge_env("SUBAGENT_ROLE_HEADER", "X-Subagent-Role"))
-        role = _resolve_subagent_role(header_role, meta.get("subagent_role"), sid)
+        target, egress = resolve_backend_topology(backends, backend_id, route_mode) if backend_id else (None, None)
+        auth, usage, trace, sid = as_str(header_value(headers, "Authorization")), finalize_event_usage(meta), getattr(self, "_trace", None), self._subagent_id()
+        role_hdr = srv._bridge_env("SUBAGENT_ROLE_HEADER", "X-Subagent-Role") if srv is not None else "X-Subagent-Role"
+        role = _resolve_subagent_role(header_value(headers, role_hdr), meta.get("subagent_role"), sid)
+        extra = {k: getattr(trace, k, None) for k in _TRACE_FIELDS}
+        if extra["turn_id"] is None:
+            extra["turn_id"] = header_value(headers, "X-Turn-Id")
         return {
             "request_id": trace.request_id if trace else None,
-            "client_ip": address[0], "client_port": address[1],
-            "user_agent": header_value(headers, "User-Agent"),
-            "subagent_id": sid, "auth_mode": _auth_mode(auth),
-            "http_method": self.command, "outbound_target": target, "egress_proxy": egress,
-            "queue_ms": self._req_queue_ms, "ttfb_ms": self._req_ttfb_ms,
-            "total_ms": (time.monotonic() - first_truthy(self._req_started_mono, default=0.0)) * 1000.0,
+            "client_ip": address[0], "client_port": address[1], "user_agent": header_value(headers, "User-Agent"),
+            "subagent_id": sid, "auth_mode": _auth_mode(auth), "http_method": self.command,
+            "outbound_target": target, "egress_proxy": egress, "queue_ms": self._req_queue_ms,
+            "ttfb_ms": self._req_ttfb_ms, "total_ms": (time.monotonic() - first_truthy(self._req_started_mono, default=0.0)) * 1000.0,
             "stream_chunks": self._req_stream_chunks, "response_bytes": self._req_bytes,
-            **meta, **usage, "subagent_role": role, "status_code": status,
+            **extra, **meta, **usage, "subagent_role": role, "status_code": status,
         }
 
     def _record_telemetry(self, client_gone: bool = False, **fields: Any) -> None:
-        """Одна запись на запрос (идемпотентно); неблокирующая, исключения наружу не выходят."""
         if all((self._req_started_mono is not None, not self._req_recorded)):
             self._req_recorded = True
-            srv = self._telemetry_srv()
+            srv = self._telemetry_srv_optional()
             try:
                 self._emit_telemetry(srv, client_gone, fields)
             except Exception as err:  # noqa: BLE001 - телеметрия не должна влиять на ответ
-                srv._log(f"telemetry_record_failed err={srv._err_summary(repr(err), 120)!r}")
+                if srv is not None:
+                    srv._log(f"telemetry_record_failed err={srv._err_summary(repr(err), 120)!r}")
 
     def _emit_telemetry(self, srv: Any, client_gone: bool, fields: dict[str, Any]) -> None:
-        """Собрать событие из метаданных и контекста исключения и отдать стору (если телеметрия включена)."""
         gone = {"status_code": 499, "error_type": "client_disconnected"} if client_gone else {}
         meta = {**first_truthy(self._req_meta, default={}), **gone, **fields}
         exc = sys.exc_info()[1]
@@ -287,7 +284,7 @@ class TelemetryHooksMixin:
             meta["error_type"] = first_truthy(meta.get("error_type"), "client_disconnected")
             status = 499
         if self._req_tracking:
-            srv.REQUEST_TELEMETRY.record_request(self._telemetry_event(meta, status))
+            self._resolve_telemetry_sink(srv).record_request(self._telemetry_event(meta, status))
 
 __all__ = [
     "TelemetryHooksMixin", "http_error_type", "known_model",

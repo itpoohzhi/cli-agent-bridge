@@ -1,12 +1,9 @@
-"""Универсальная телеметрия запросов моста: DuckDB (fallback sqlite3), неблокирующая очередь.
-
-Хранит только скаляры (без промптов, тел, заголовков и env); секреты редактируются в writer до записи в БД.
-Стор ленивый: БД и поток открываются при первом обращении с BRIDGE_TELEMETRY_ENABLED (GigaRC > env > false).
-"""
+"""Универсальная телеметрия запросов моста: DuckDB (fallback sqlite3), неблокирующая очередь и NDJSON-спул."""
 
 from __future__ import annotations
 
 import atexit
+import contextlib
 import itertools
 import os
 import queue
@@ -19,16 +16,10 @@ from typing import Any
 from core.runtime_env import env_bool, flag_enabled
 from core.telemetry_flow import build_architecture_flow
 from core.telemetry_query import TelemetryReader
+from core.telemetry_spool import SpoolIngester, resolve_spool_config
 from core.telemetry_sql import (
-    COLUMNS,
-    MIGRATION_COLUMNS,
-    NAMES,
-    SCHEMA,
-    Quantile,
-    classify_caller,
-    make_row,
-    sanitize_scalar,
-    scan_bound,
+    COLUMNS, INSERT_SQL, MIGRATION_COLUMNS, NAMES, SCHEMA, Quantile,
+    classify_caller, make_row, sanitize_scalar, scan_bound,
 )
 from core.telemetry_util import as_float, as_int, close_quietly, first_truthy
 
@@ -45,7 +36,6 @@ _GATES = {  # enabled из конструктора -> проверка «вкл
     True: lambda: env_bool(os.environ, (_FLAG,), True),
     False: lambda: False,
 }
-_INSERT = f"INSERT INTO bridge_requests VALUES ({', '.join('?' * len(NAMES))})"
 _INDEX_SQL: dict[str, tuple[str, ...]] = {
     "sqlite3": ("CREATE INDEX IF NOT EXISTS idx_bridge_requests_ts ON bridge_requests (ts_epoch)",),
 }
@@ -72,18 +62,17 @@ class RequestTelemetryStore(TelemetryReader):
         self._thread: threading.Thread | None = None
         self._force_sqlite, self._autostart = force_sqlite, autostart
         self._usage_log = self._init_usage_log(cfg)
+        self._spool = SpoolIngester(resolve_spool_config(cfg, db_path=self.db_path))
 
     def _init_usage_log(self, cfg: Mapping[str, Any]) -> Any:
-        """Ленивое подключение ротационного usage-лога (core/usage_log.py из W1-C); сбой -> None (Fail-Open)."""
         try:
             from core.usage_log import create_usage_log_writer  # type: ignore[import-not-found]  # pyright: ignore[reportMissingImports]
             return create_usage_log_writer(cfg)
-        except Exception:  # noqa: BLE001 - до W1-C модуля нет, лог опционален и не должен ронять стор
+        except Exception:  # noqa: BLE001 - лог опционален и не должен ронять стор
             return None
 
     @property
     def enabled(self) -> bool:
-        """Включена ли телеметрия прямо сейчас (kill-switch без рестарта)."""
         return bool(self._gate())
 
     is_enabled = enabled.fget
@@ -93,7 +82,6 @@ class RequestTelemetryStore(TelemetryReader):
             self._stats[name] += amount
 
     def ensure_open(self) -> bool:
-        """Включён ли стор и открыт ли он; первое обращение при включённом флаге открывает БД и поднимает writer."""
         enabled = self.enabled
         if all((enabled, not self._opened)):
             self._open_once()
@@ -142,6 +130,8 @@ class RequestTelemetryStore(TelemetryReader):
             if created:
                 os.chmod(folder, 0o700)
             con, self.engine, self.db_path = self._connect(base, force_sqlite)
+            stem = os.path.splitext(base)[0]
+            self._split_store = (not force_sqlite and self.engine == "sqlite3") or (os.path.exists(stem + ".duckdb") and os.path.exists(stem + ".sqlite3"))
             con.execute(f"CREATE TABLE IF NOT EXISTS bridge_requests ({SCHEMA})")
             self._migrate_schema(con, self.engine)
             for statement in _INDEX_SQL.get(self.engine, ()):
@@ -149,7 +139,7 @@ class RequestTelemetryStore(TelemetryReader):
             os.chmod(self.db_path, 0o600)
             self._con, self._ready = con, True
         except Exception:  # noqa: BLE001 - телеметрия не должна ронять мост
-            self._con, self._ready, self.engine = None, False, "disabled"
+            self._con, self._ready, self.engine, self._split_store = None, False, "disabled", False
         self._safe_prune()
 
     def record_request(self, event: Mapping[str, Any]) -> bool:
@@ -188,7 +178,7 @@ class RequestTelemetryStore(TelemetryReader):
         con = self._con
         con.execute("BEGIN")
         try:
-            con.executemany(_INSERT, batch)
+            con.executemany(INSERT_SQL, batch)
             con.execute("COMMIT")
         except BaseException:
             self._rollback(con)
@@ -212,12 +202,12 @@ class RequestTelemetryStore(TelemetryReader):
         return len(batch)
 
     def _write_usage_log(self, batch: list[tuple]) -> None:
-        """Пачка санитизированных строк -> ротационный usage-лог; сбой JSONL не ломает запись в БД (Fail-Open)."""
+        """Пачка санитизированных строк -> ротационный usage-лог; сбой учитывается в usage_log_errors."""
         if self._usage_log is not None:
             try:
                 self._usage_log.write_rows(batch, NAMES)
             except Exception:  # noqa: BLE001 - ошибка лога никогда не роняет writer
-                pass
+                self._bump("usage_log_errors")
 
     def usage_log_status(self) -> dict[str, Any]:
         """Снапшот ротационного usage-лога (путь, ротации, ошибки) или признак «лог отключён»."""
@@ -228,10 +218,24 @@ class RequestTelemetryStore(TelemetryReader):
         except Exception:  # noqa: BLE001 - статус лога не должен ронять мост
             return {"enabled": False}
 
+    def spool_status(self) -> dict[str, Any]:
+        return self._spool.status_snapshot()
+
+    def _write_spool_events(self, events: Sequence[Mapping[str, Any]]) -> int | None:
+        rows = self._rows(events)
+        if not rows:
+            return 0
+        written = self._store_batch(rows)
+        return written if written > 0 else None
+
+    def _ingest_spool(self, max_batches: int | None = None) -> int:
+        if not self._ready:
+            return 0
+        return self._spool.ingest_batches(self._write_spool_events, as_int(self._c["batch_size"]), max_batches)
+
     def flush(self, max_batches: int | None = None) -> int:
-        """Записать очередь пачками batch_size; max_batches ограничивает число пачек (None — до пустой очереди)."""
         batches = itertools.islice(iter(self._drain, []), max_batches)
-        return sum(self._store_batch(batch) for batch in batches)
+        return sum(self._store_batch(batch) for batch in batches) + self._ingest_spool(max_batches)
 
     def _guarded_flush(self, max_batches: int | None = None) -> None:
         try:
@@ -240,7 +244,6 @@ class RequestTelemetryStore(TelemetryReader):
             self._bump("dropped_events")
 
     def prune(self) -> None:
-        """Удалить строки старше retention_days и сверх max_rows (закрытый стор — no-op)."""
         with self._db_lock:
             if self._ready:
                 cutoff = time.time() - as_float(self._c["retention_days"]) * 86400.0
@@ -253,7 +256,6 @@ class RequestTelemetryStore(TelemetryReader):
                 self._last_prune = time.monotonic()
 
     def _safe_prune(self) -> None:
-        """prune со счётчиком ошибок; повтор после сбоя планируется через prune_retry_s, а не через полный интервал."""
         try:
             self.prune()
         except Exception:  # noqa: BLE001
@@ -261,7 +263,6 @@ class RequestTelemetryStore(TelemetryReader):
             self._last_prune = time.monotonic() - as_float(self._c["prune_interval_s"]) + as_float(self._c["prune_retry_s"])
 
     def _prune_due(self) -> bool:
-        """Пора ли чистить стор: с последнего prune прошёл prune_interval_s."""
         return time.monotonic() - self._last_prune >= as_float(self._c["prune_interval_s"])
 
     def _tick(self) -> None:
@@ -270,13 +271,11 @@ class RequestTelemetryStore(TelemetryReader):
             self._safe_prune()
 
     def _writer_loop(self) -> None:
-        """Фоновый writer: ограниченные пачки по flush_interval_ms, периодический prune, финальный flush."""
         while not self._stop.wait(max(0.01, as_float(self._c["flush_interval_ms"]) / 1000.0)):
             self._tick()
         self._guarded_flush()
 
     def _join_writer(self) -> None:
-        """Дождаться фонового writer; вызов из самого writer не блокирует (join с таймаутом)."""
         thread = self._thread
         join: Any = getattr(thread, "join", None)
         if all((callable(join), thread is not threading.current_thread())):
@@ -288,10 +287,8 @@ class RequestTelemetryStore(TelemetryReader):
         self._join_writer()
         self._guarded_flush()
         if self._usage_log is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self._usage_log.close()
-            except Exception:  # noqa: BLE001 - сбой закрытия usage-лога не должен ронять close()
-                pass
             self._usage_log = None
         with self._db_lock:
             self._ready = False

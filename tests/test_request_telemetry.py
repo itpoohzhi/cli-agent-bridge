@@ -32,7 +32,8 @@ EXPECTED_COLUMNS = (
     "auth_mode http_method endpoint model backend_id route_mode outbound_target egress_proxy stream "
     "status_code error_type queue_ms ttfb_ms total_ms stream_chunks prompt_tokens completion_tokens "
     "cached_tokens total_tokens response_bytes reasoning_tokens usage_present usage_source usage_missing_reason "
-    "cache_creation_tokens"
+    "cache_creation_tokens turn_id canon_version history_digest_prefix fallback_count retry_count "
+    "hash_mismatch_count bridge_source"
 ).split()
 
 
