@@ -9,7 +9,7 @@ priority: 15
 routing: {weight: 0}
 owned_by: claude-p-bridge
 transport:
-  bridge: {base_url: 'http://127.0.0.1:9881/v1'}
+  bridge: {base_url: 'http://127.0.0.1:9881/v1', api_key_env: CLAUDE_P_BRIDGE_KEY}
 allow_base_url:
 - {scheme: http, host: 127.0.0.1, port: 9881, path_prefix: /v1}
 limits: {max_concurrent: 10, quota_group: anthropic-claude, timeout_s: 180}

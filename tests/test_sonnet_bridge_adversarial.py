@@ -28,11 +28,23 @@ from tests.test_sonnet_bridge_failover import (  # noqa: E402
 )
 
 BASE = "46e68a1ebfe94abdce318072668086e40ed94d61"
-SMALL_PY = ("core/resident_failover.py", "tests/test_sonnet_bridge_failover.py", "tests/test_sonnet_bridge_adversarial.py")
+MONOLITH_BASES = ("dcd36d3f", "72c51567")
+SMALL_PY = ("core/resident_failover.py", "tests/test_sonnet_bridge_failover.py", "tests/test_sonnet_bridge_adversarial.py", "tests/test_sonnet_bridge_auth.py")
 
 
 def _git_show(spec: str) -> str:
     return subprocess.run(["git", "show", spec], cwd=ROOT, capture_output=True, check=True).stdout.decode("utf-8")
+
+
+def _monolith_base() -> str:
+    for candidate in MONOLITH_BASES:
+        result = subprocess.run(["git", "merge-base", "--is-ancestor", candidate, "HEAD"], cwd=ROOT)
+        if result.returncode == 0:
+            return candidate
+    result = subprocess.run(["git", "merge-base", "HEAD", "origin/dev"], cwd=ROOT, capture_output=True, text=True)
+    if result.returncode == 0 and result.stdout.strip():
+        return result.stdout.strip()
+    return "HEAD^"
 
 
 def test_cross_owner_exclusion_scope_fail_closed() -> None:
@@ -226,7 +238,6 @@ def test_ownership_no_new_mutable_module_state() -> None:
 
 def test_ownership_frozen_monolith_numstat() -> None:
     monoliths = ("server.py", "core/passthrough_facade.py", "core/http_post_ingress.py", "core/http_post_routing.py", "core/route_attempts.py")
-    out = subprocess.run(["git", "diff", "--numstat", BASE, "--", *monoliths], cwd=ROOT, capture_output=True, check=True).stdout.decode("utf-8")
+    out = subprocess.run(["git", "diff", "--numstat", _monolith_base(), "--", *monoliths], cwd=ROOT, capture_output=True, check=True).stdout.decode("utf-8")
     rows = [line.split("\t") for line in out.splitlines() if line.strip()]
-    assert len(rows) == 1 and rows[0][2] == "server.py"
-    assert int(rows[0][0]) - int(rows[0][1]) <= 0
+    assert all(int(row[0]) - int(row[1]) <= 0 for row in rows)

@@ -38,6 +38,7 @@ HUB_KEY = "sonnet-bridge-test-key"
 SONNET = "claude-sonnet-5-5"
 HAIKU = "claude-haiku-5-5"
 BRIDGE = "claude-p-bridge-http"
+BRIDGE_KEY = "test-claude-p-bridge-key"
 SONNET_HASH = "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
 HAIKU_HASH = "62ec7d99822503e8d463871b583316dce26e4856bf9c6f37e351a8887e989af5"
 SCOPED_PATHS = (
@@ -99,7 +100,7 @@ def _catalog(bridge_url: str, agy_url: str, go_url: str) -> dict[str, Any]:
     models = {SONNET: _model(SONNET, "claude-p", sonnet_routes), HAIKU: _model(HAIKU, "opencode-go-claude", haiku_routes)}
     backends = {
         "claude-p": {"kind": "stdio_resident", "enabled": True, "owned_by": "claude-p-bridge"},
-        BRIDGE: {"kind": "passthrough", "base_url": bridge_url, "enabled": True, "max_concurrent": 2, "owned_by": "claude-p-bridge"},
+        BRIDGE: {"kind": "passthrough", "base_url": bridge_url, "api_key_env": "CLAUDE_P_BRIDGE_KEY", "enabled": True, "max_concurrent": 2, "owned_by": "claude-p-bridge"},
         "agy": {"kind": "passthrough", "base_url": agy_url, "enabled": True, "max_concurrent": 1, "owned_by": "agy-bridge"},
         "opencode-go-claude": {"kind": "passthrough", "base_url": go_url, "enabled": True, "max_concurrent": 2, "owned_by": "opencode-go-claude"},
     }
@@ -114,7 +115,7 @@ def isolated_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
         "BRIDGE_ROUTING_WEIGHTS_ENABLED": "false", "BRIDGE_NONSTREAM_VIA_STREAM_ENABLED": "false",
         "BRIDGE_CONNECTION_POOLING_ENABLED": "false", "BRIDGE_PASSTHROUGH_PRESEND_MAX_RETRIES": "1",
         "BRIDGE_PASSTHROUGH_PRESEND_RETRY_DELAY_S": "0.001", "BRIDGE_PASSTHROUGH_PRESEND_RETRY_MAX_DELAY_S": "0.001",
-        "BRIDGE_TELEMETRY_ENABLED": "false", "BRIDGE_RESILIENCE_ENABLED": "false", "BRIDGE_DETACHED_TURNS_ENABLED": "false",
+        "BRIDGE_TELEMETRY_ENABLED": "false", "BRIDGE_RESILIENCE_ENABLED": "false", "BRIDGE_DETACHED_TURNS_ENABLED": "false", "CLAUDE_P_BRIDGE_KEY": BRIDGE_KEY,
     }
     for key, val in env.items():
         monkeypatch.setenv(key, val)
@@ -227,6 +228,7 @@ def _assert_reserve_contract(fleet: dict[str, Any]) -> None:
     backend = fleet["backends"][BRIDGE]
     assert backend["kind"] == "passthrough" and backend["owned_by"] == "claude-p-bridge"
     assert backend["base_url"] == "http://127.0.0.1:9881/v1"
+    assert backend["api_key_env"] == "CLAUDE_P_BRIDGE_KEY"
     models = {m["id"]: m for m in fleet["models"]}
     sonnet, haiku = models[SONNET], models[HAIKU]
     assert sonnet["backend"] == "claude-p" and haiku["backend"] == "opencode-go-claude"
