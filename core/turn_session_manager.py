@@ -43,7 +43,9 @@ from core.stream_fsm.types import EmitChunk, EmitSSE, EmitToolCall
 from core.turn_owner_policy import (
     TURN_ID_RE as TURN_ID_RE,
     compute_owner_hash as compute_owner_hash,
+    diagnose_snapshot_salt_mismatch,
     generate_server_turn_id,
+    get_owner_salt_info,
     hash_owner_token,
     owner_mismatch,
     qualify_turn_id,
@@ -542,6 +544,7 @@ class ManagedTurn:
     backend: str
     cwd: str
     owner_token_hash: str
+    owner_salt_fingerprint: str = ""
     stream: bool = True
     emulate_tools: bool = False
     status: str = STATE_QUEUED
@@ -681,6 +684,10 @@ class ManagedTurn:
             }
             if include_owner_hash:
                 snap["owner_token_hash"] = self.owner_token_hash
+                snap["owner_salt_fingerprint"] = (
+                    self.owner_salt_fingerprint
+                    or get_owner_salt_info().salt_fingerprint
+                )
                 return snap
             return redact_turn_snapshot(snap)
 
@@ -1046,7 +1053,11 @@ class TurnSessionManager:
             data = json.loads(disk_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise TurnNotFoundError(turn_id) from exc
-        if not isinstance(data, dict) or owner_mismatch(data.get("owner_token_hash"), owner_token_hash):
+        if not isinstance(data, dict) or owner_mismatch(
+            data.get("owner_token_hash"), owner_token_hash
+        ):
+            if isinstance(data, dict):
+                diagnose_snapshot_salt_mismatch(turn_id, data, log_fn=self._log)
             raise TurnForbiddenError(turn_id)
         return redact_turn_snapshot(data)
 
@@ -1169,6 +1180,7 @@ class TurnSessionManager:
                 backend=backend,
                 cwd=cwd,
                 owner_token_hash=owner_token_hash,
+                owner_salt_fingerprint=get_owner_salt_info().salt_fingerprint,
                 stream=stream,
                 emulate_tools=emulate_tools,
                 status=STATE_RUNNING_ATTACHED,

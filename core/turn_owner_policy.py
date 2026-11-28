@@ -1,15 +1,27 @@
-"""Fail-closed owner hashing, client X-Turn-Id namespace isolation, and snapshot redaction (OPEN-04 / B-12)."""
+"""Fail-closed owner hashing, client X-Turn-Id namespace isolation, and snapshot redaction (OPEN-04 / B-12).
+
+Operational contract for durable turn ownership across restarts and multi-worker deployments:
+- Configure ``BRIDGE_TURN_OWNER_SALT`` with a shared high-entropy secret whenever persisted
+  0600 turn snapshots must remain readable across process restarts or multiple worker processes.
+- When ``BRIDGE_TURN_OWNER_SALT`` is unset, ``get_owner_salt_info()`` falls back to an ephemeral
+  per-process 32-byte CSPRNG salt (dev/ephemeral mode) and emits a one-time WARNING with its
+  non-secret ``salt_fingerprint``. Persisted snapshots created under a different salt remain
+  strictly fail-closed (HTTP 403) and emit a structured ``turn_owner_salt_mismatch`` WARNING.
+- ``salt_fingerprint`` / ``owner_salt_fingerprint`` are non-secret diagnostic identifiers ONLY
+  and MUST NEVER be exposed in public GET / external snapshot responses.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import os
 import re
 import secrets
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,7 +30,11 @@ _OWNER_DOMAIN_PREFIX = b"turn-owner-v1\x00"
 _SALT_FP_PREFIX = b"turn-owner-salt-fp-v1\x00"
 _OWNER_PREFIX_LEN = 12
 _CLIENT_SUFFIX_MAX = 44
-_REDACTED_OWNER_KEYS = frozenset({"owner_token_hash", "owner_hash"})
+_REDACTED_OWNER_KEYS = frozenset(
+    {"owner_token_hash", "owner_hash", "owner_salt_fingerprint"}
+)
+_SAFE_LOG_TOKEN_RE = re.compile(r"[^a-zA-Z0-9_:.-]")
+_LOGGER = logging.getLogger(__name__)
 
 RAW_TURN_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 CLIENT_TURN_ID_RE = re.compile(r"^client:([0-9a-f]{12}):([a-zA-Z0-9_-]{1,44})$")
@@ -48,6 +64,7 @@ class OwnerSaltInfo:
 
 _PROCESS_SALT_LOCK = threading.Lock()
 _PROCESS_SALT_STATE: list[bytes] = []
+_EPHEMERAL_WARNED_FINGERPRINTS: set[str] = set()
 
 
 def _salt_fingerprint(salt: bytes) -> str:
@@ -61,8 +78,43 @@ def _get_or_create_process_salt() -> bytes:
         return _PROCESS_SALT_STATE[0]
 
 
+def reset_process_owner_salt_state() -> None:
+    """Reset process-local ephemeral salt and one-time warning state (test/restart hook)."""
+    with _PROCESS_SALT_LOCK:
+        _PROCESS_SALT_STATE.clear()
+        _EPHEMERAL_WARNED_FINGERPRINTS.clear()
+
+
+def _warn_ephemeral_salt_once(salt_fingerprint: str) -> bool:
+    """Emit a one-time WARNING on ephemeral CSPRNG fallback (never logs raw salt)."""
+    with _PROCESS_SALT_LOCK:
+        if salt_fingerprint in _EPHEMERAL_WARNED_FINGERPRINTS:
+            return False
+        _EPHEMERAL_WARNED_FINGERPRINTS.add(salt_fingerprint)
+    _LOGGER.warning(
+        "turn_owner_salt_ephemeral salt_fingerprint=%s env=%s "
+        "detail=configure_%s_for_persisted_snapshots_across_restarts_or_workers",
+        salt_fingerprint,
+        OWNER_SALT_ENV,
+        OWNER_SALT_ENV,
+        extra={
+            "event": "turn_owner_salt_ephemeral",
+            "salt_fingerprint": salt_fingerprint,
+            "env": OWNER_SALT_ENV,
+            "is_ephemeral": True,
+        },
+    )
+    return True
+
+
 def get_owner_salt_info(environ: Mapping[str, str] | None = None) -> OwnerSaltInfo:
-    """Return configured server-side salt or explicit per-process CSPRNG fallback."""
+    """Return configured durable env salt or ephemeral per-process CSPRNG fallback.
+
+    Operational contract: ``BRIDGE_TURN_OWNER_SALT`` MUST be configured for persisted
+    0600 snapshots across process restarts or multi-worker deployments. Without it,
+    the per-process CSPRNG fallback is intentionally fail-closed (HTTP 403 on mismatch)
+    and logs a one-time WARNING with the non-secret ``salt_fingerprint``.
+    """
     env = os.environ if environ is None else environ
     configured = str(env.get(OWNER_SALT_ENV, "")).strip()
     if configured:
@@ -75,10 +127,12 @@ def get_owner_salt_info(environ: Mapping[str, str] | None = None) -> OwnerSaltIn
             is_ephemeral=False,
         )
     fallback = _get_or_create_process_salt()
+    fp = _salt_fingerprint(fallback)
+    _warn_ephemeral_salt_once(fp)
     return OwnerSaltInfo(
         salt=fallback,
         source="process_csprng",
-        salt_fingerprint=_salt_fingerprint(fallback),
+        salt_fingerprint=fp,
         salt_len=len(fallback),
         is_ephemeral=True,
     )
@@ -191,9 +245,53 @@ def _redact_value(value: Any) -> Any:
 
 
 def redact_turn_snapshot(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a copy of turn snapshot with owner_token_hash and owner_hash stripped."""
+    """Return a copy of turn snapshot with owner_token_hash, owner_hash, and owner_salt_fingerprint stripped."""
     return {
         str(k): _redact_value(v)
         for k, v in payload.items()
         if str(k) not in _REDACTED_OWNER_KEYS
     }
+
+
+def diagnose_snapshot_salt_mismatch(
+    turn_id: str,
+    snapshot: Mapping[str, Any],
+    *,
+    environ: Mapping[str, str] | None = None,
+    log_fn: Callable[[str], None] | None = None,
+) -> bool:
+    """Emit structured WARNING when failed owner check coincides with a salt fingerprint mismatch."""
+    raw_expected = snapshot.get("owner_salt_fingerprint")
+    if not isinstance(raw_expected, str):
+        return False
+    expected_fp = _SAFE_LOG_TOKEN_RE.sub("_", raw_expected.strip())[:32]
+    if not expected_fp:
+        return False
+    current = get_owner_salt_info(environ)
+    if hmac.compare_digest(expected_fp, current.salt_fingerprint):
+        return False
+    safe_tid = _SAFE_LOG_TOKEN_RE.sub("_", str(turn_id).strip())[:64]
+    msg = (
+        f"turn_owner_salt_mismatch turn_id={safe_tid} "
+        f"expected_salt_fingerprint={expected_fp} "
+        f"current_salt_fingerprint={current.salt_fingerprint} "
+        f"current_salt_source={current.source} "
+        f"is_ephemeral={current.is_ephemeral}"
+    )
+    _LOGGER.warning(
+        msg,
+        extra={
+            "event": "turn_owner_salt_mismatch",
+            "turn_id": safe_tid,
+            "expected_salt_fingerprint": expected_fp,
+            "current_salt_fingerprint": current.salt_fingerprint,
+            "current_salt_source": current.source,
+            "is_ephemeral": current.is_ephemeral,
+        },
+    )
+    if log_fn is not None:
+        try:
+            log_fn(msg)
+        except Exception:  # noqa: BLE001
+            pass
+    return True
