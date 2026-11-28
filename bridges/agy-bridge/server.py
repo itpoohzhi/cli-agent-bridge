@@ -3312,11 +3312,27 @@ class _RuntimeFlags(NamedTuple):
     truncation_notice_enabled: bool = False
     history_compaction_enabled: bool = False
     resumed_compact_tools_enabled: bool = True
+    emit_tool_start_trace: bool = False
+    tool_trace_channel: str = "reasoning"
+
+
+def _tool_trace_channel() -> str:
+    """Канал маркеров tool_trace: env > dynamic_config.json > "reasoning"."""
+    env_val = os.environ.get("AGY_BRIDGE_TOOL_TRACE_CHANNEL")
+    if env_val is not None:
+        norm = env_val.strip().lower()
+        if norm in ("content", "reasoning"):
+            return norm
+    snap_val = _runtime_snapshot().tool_trace_channel.strip().lower()
+    if snap_val == "content":
+        return "content"
+    return "reasoning"
 
 
 _NEW_FLAG_ENV = {
     "planner_content_streaming_enabled": "AGY_PLANNER_CONTENT_STREAMING_ENABLED",
     "emit_tool_trace": "AGY_BRIDGE_EMIT_TOOL_TRACE",
+    "emit_tool_start_trace": "AGY_BRIDGE_EMIT_TOOL_START_TRACE",
     "extended_timeout_enabled": "AGY_EXTENDED_TIMEOUT_ENABLED",
     "graceful_timeout_on_partial": "AGY_GRACEFUL_TIMEOUT_ON_PARTIAL",
     "step_scoped_usage_enabled": "AGY_STEP_SCOPED_USAGE_ENABLED",
@@ -3351,10 +3367,23 @@ def _parse_runtime_flags(text: str) -> _RuntimeFlags:
     raw = cast("dict[str, object]", data)
     values: dict[str, bool] = {}
     finish_reason = _COLD_FLAGS.graceful_timeout_finish_reason
+    tool_channel = _COLD_FLAGS.tool_trace_channel
     for name in _RuntimeFlags._fields:
         default = getattr(_COLD_FLAGS, name)
         if name == "stream_resilience_enabled":
             default = raw.get(_NEW_FLAG_ENV[name], default)
+        if name == "tool_trace_channel":
+            raw_ch = raw.get("tool_trace_channel")
+            if raw_ch is None:
+                raw_ch = raw.get("AGY_BRIDGE_TOOL_TRACE_CHANNEL", default)
+            if isinstance(raw_ch, str) and raw_ch.strip().lower() in (
+                "content",
+                "reasoning",
+            ):
+                tool_channel = raw_ch.strip().lower()
+            else:
+                tool_channel = "reasoning"
+            continue
         if name == "graceful_timeout_finish_reason":
             raw_val = raw.get("graceful_timeout_finish_reason")
             if raw_val is None:
@@ -3374,7 +3403,11 @@ def _parse_runtime_flags(text: str) -> _RuntimeFlags:
         if not isinstance(value, bool):
             raise ValueError("dynamic_config: %s is not boolean" % name)
         values[name] = value
-    return _RuntimeFlags(**values, graceful_timeout_finish_reason=finish_reason)
+    return _RuntimeFlags(
+        **values,
+        graceful_timeout_finish_reason=finish_reason,
+        tool_trace_channel=tool_channel,
+    )
 
 
 def _runtime_snapshot() -> _RuntimeFlags:
@@ -5921,7 +5954,10 @@ class Run:
                     kind = step.get("step_type")
                     if kind == "tool":
                         midstream_resilience.capture_pump_tool_step(
-                            self, step, tool_state
+                            self,
+                            step,
+                            tool_state,
+                            emit_start=_new_flag("emit_tool_start_trace", False),
                         )
                         t_idx = _as_int(step.get("step_index"))
                         if t_idx is not None:
@@ -7962,6 +7998,7 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_sse_body(self, ctx: dict) -> None:
         def keepalive() -> bool:
             return sse_stream_helpers.keepalive(ctx)
+        ctx.setdefault("tool_trace_channel_fn", _tool_trace_channel)
         return sse_body_runner.serve_sse_body(self, ctx, (_new_flag, _log, _graceful_finish_reason, _ToolTurn))
 
 Handler._error_body = staticmethod(_TURN_RESILIENCE.masked_error_body(Handler._error_body))
