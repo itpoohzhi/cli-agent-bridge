@@ -1,0 +1,223 @@
+"""Общие примитивы NDJSON-спула телеметрии: конфиг, права 0o600, liveness PID и безопасный prune."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from core import defaults as D
+from core.runtime_env import DynamicFlagSource
+from core.telemetry_util import as_int
+
+_BRIDGES_FLAG = DynamicFlagSource("BRIDGE_TELEMETRY_BRIDGES", default=False)
+_SAFE_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
+SEG_PREFIX = "spool-"
+SEG_SUFFIX = ".ndjson"
+CKPT_NAME = ".spool_checkpoint.json"
+WRITER_KEYS = ("written", "dropped_overflow", "dropped_oversize", "io_errors")
+
+SpoolRow = dict[str, Any]
+SpoolOffset = tuple[int, int]
+SpoolBatch = tuple[list[SpoolRow], dict[str, SpoolOffset], int, list[str]]
+WriteFn = Callable[[list[SpoolRow]], int | None]
+
+
+def bridge_telemetry_enabled() -> bool:
+    """Включена ли отправка и ингест телеметрии суб-мостов."""
+    return _BRIDGES_FLAG.enabled()
+
+
+def sanitize_source(bridge_source: str) -> str:
+    """Нормализовать имя источника суб-моста для безопасного имени файла сегмента."""
+    clean = _SAFE_RE.sub("_", bridge_source.strip()).strip("._")
+    return (clean or "bridge")[:32]
+
+
+def write_600(path: str, data: bytes, *, append: bool) -> None:
+    """Записать байты в файл с гарантированными правами 0o600."""
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
+    with os.fdopen(os.open(path, flags, 0o600), "ab" if append else "wb") as fh:
+        os.chmod(path, 0o600)
+        fh.write(data)
+
+
+def list_segments(sdir: str) -> list[str]:
+    """Отсортированный список файлов сегментов `spool-*.ndjson` в каталоге спула."""
+    try:
+        names = os.listdir(sdir)
+    except OSError:
+        return []
+    return sorted(
+        n for n in names if n.startswith(SEG_PREFIX) and n.endswith(SEG_SUFFIX)
+    )
+
+
+def parse_segment_meta(name: str) -> tuple[str, int, int] | None:
+    """Разобрать `spool-<src>-<pid>-<gen>.ndjson` -> `(src, pid, gen)` или `None`."""
+    if not (name.startswith(SEG_PREFIX) and name.endswith(SEG_SUFFIX)):
+        return None
+    body = name[len(SEG_PREFIX) : -len(SEG_SUFFIX)]
+    parts = body.rsplit("-", 2)
+    if (
+        len(parts) != 3
+        or not parts[0]
+        or not parts[1].isdigit()
+        or not parts[2].isdigit()
+    ):
+        return None
+    pid, gen = int(parts[1]), int(parts[2])
+    return (parts[0], pid, gen) if pid > 0 else None
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Проверить живость процесса через `os.kill(pid, 0)`; невалидный PID <= 0 считается мёртвым."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def is_dead_segment(name: str) -> bool:
+    """True, если сегмент принадлежит валидному, но уже завершившемуся PID."""
+    meta = parse_segment_meta(name)
+    return meta is not None and not is_pid_alive(meta[1])
+
+
+def count_source_segments(names: Sequence[str], src: str) -> int:
+    """Число сегментов данного источника `src` в списке файлов спула."""
+    return sum(
+        1 for n in names if (m := parse_segment_meta(n)) is not None and m[0] == src
+    )
+
+
+def read_ckpt_offsets(sdir: str) -> dict[str, SpoolOffset]:
+    """Прочитать карту `{segment_name: (ino, offset)}` из `.spool_checkpoint.json` (read-only)."""
+    ckpt_path = os.path.join(sdir, CKPT_NAME)
+    try:
+        with open(ckpt_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    offsets: dict[str, SpoolOffset] = {}
+    for k, m in (data if isinstance(data, dict) else {}).items():
+        if isinstance(k, str) and isinstance(m, dict):
+            ino, off = as_int(m.get("ino"), -1), as_int(m.get("offset"), -1)
+            if ino >= 0 and off >= 0:
+                offsets[k] = (ino, off)
+    return offsets
+
+
+def _prune_candidates(names: Sequence[str]) -> list[str]:
+    """Сегменты-кандидаты на удаление: все ротированные `ns[:-1]` и последний `ns[-1]` мёртвого PID."""
+    groups: dict[str, list[str]] = {}
+    for name in names:
+        groups.setdefault(name.rsplit("-", 1)[0], []).append(name)
+    cands: list[str] = []
+    for ns in groups.values():
+        cands.extend(ns[:-1])
+        if ns and is_dead_segment(ns[-1]):
+            cands.append(ns[-1])
+    return cands
+
+
+def _try_unlink_ingested(
+    sdir: str, name: str, offsets: dict[str, SpoolOffset], mutate: bool
+) -> bool:
+    path = os.path.join(sdir, name)
+    try:
+        st = os.stat(path)
+        ingested = offsets.get(name) == (st.st_ino, st.st_size)
+        empty_dead = st.st_size == 0 and is_dead_segment(name)
+        if not (ingested or empty_dead):
+            return False
+        os.unlink(path)
+        if mutate:
+            offsets.pop(name, None)
+        return True
+    except OSError:
+        if mutate:
+            return offsets.pop(name, None) is not None
+        return False
+
+
+def prune_ingested_segments(
+    sdir: str, offsets: dict[str, SpoolOffset], *, mutate_offsets: bool
+) -> int:
+    """Удалить полностью вычитанные ротированные и dead-PID сегменты; вернуть число изменений."""
+    names = list_segments(sdir)
+    changed = 0
+    for cand in _prune_candidates(names):
+        if _try_unlink_ingested(sdir, cand, offsets, mutate_offsets):
+            changed += 1
+    if mutate_offsets:
+        live_set = set(names)
+        for stale in [k for k in list(offsets) if k not in live_set]:
+            offsets.pop(stale, None)
+            changed += 1
+    return changed
+
+
+@dataclass(frozen=True)
+class SpoolConfig:
+    spool_dir: str
+    max_file_bytes: int
+    max_files: int
+    max_line_bytes: int
+    ingest_batch_size: int
+    dedup_window: int
+    enabled: bool | None = None
+    max_files_per_source: int = 0
+    poison_max_retries: int = 3
+
+    def effective_source_cap(self) -> int:
+        """Справедливая квота сегментов на один источник (защита от starvation других мостов)."""
+        if self.max_files_per_source > 0:
+            return min(self.max_files, self.max_files_per_source)
+        return max(2, self.max_files // 2) if self.max_files >= 4 else self.max_files
+
+
+def _resolve_dir(o: Mapping[str, Any], db_path: str | None) -> str:
+    exp = o.get("spool_dir") or D.get_env_str("BRIDGE_TELEMETRY_SPOOL_DIR", "").strip()
+    if exp:
+        return os.path.expanduser(str(exp))
+    base = db_path or o.get("db_path") or D.get_env_str("BRIDGE_TELEMETRY_DB_PATH", "")
+    bdir = os.path.dirname(os.path.expanduser(str(base))) if base else ""
+    out = os.path.join(bdir, "spool") if bdir else "~/.dsh/telemetry/spool"
+    return os.path.expanduser(out)
+
+
+def _pos(o: Mapping[str, Any], key: str, env: str, d: int) -> int:
+    return max(1, as_int(o[key] if key in o else D.get_env_int(env, d), d))
+
+
+def _nonneg(o: Mapping[str, Any], key: str, env: str, d: int) -> int:
+    return max(0, as_int(o[key] if key in o else D.get_env_int(env, d), d))
+
+
+def resolve_spool_config(
+    cfg: Mapping[str, Any] | None = None, db_path: str | None = None
+) -> SpoolConfig:
+    o, p = cfg or {}, "BRIDGE_TELEMETRY_SPOOL_"
+    en = o.get("spool_enabled")
+    return SpoolConfig(
+        _resolve_dir(o, db_path),
+        _pos(o, "spool_max_file_bytes", f"{p}MAX_FILE_BYTES", 4 << 20),
+        _pos(o, "spool_max_files", f"{p}MAX_FILES", 8),
+        _pos(o, "spool_max_line_bytes", f"{p}MAX_LINE_BYTES", 16384),
+        _pos(o, "spool_ingest_batch_size", f"{p}INGEST_BATCH", 200),
+        _pos(o, "spool_dedup_window", f"{p}DEDUP_WINDOW", 4096),
+        None if en is None else bool(en),
+        _nonneg(o, "spool_max_files_per_source", f"{p}MAX_FILES_PER_SOURCE", 0),
+        _pos(o, "spool_poison_max_retries", f"{p}POISON_MAX_RETRIES", 3),
+    )

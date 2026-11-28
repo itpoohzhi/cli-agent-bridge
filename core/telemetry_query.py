@@ -68,7 +68,10 @@ class TelemetryReader:
 
     def spool_status(self) -> dict[str, Any]:
         """Снимок состояния NDJSON-спула суб-мостов (в базовом reader отключён)."""
-        return {"enabled": False, "spool_ingested": 0, "spool_errors": 0, "spool_lag_bytes": 0}
+        return {
+            "enabled": False, "spool_ingested": 0, "spool_errors": 0, "spool_lag_bytes": 0,
+            "spool_segments": 0, "spool_overflow": False, "spool_db_failures": 0, "spool_poison_skipped": 0,
+        }
 
     def _thresholds(self) -> AnomalyThresholds:
         """Пороги детектора всплесков prompt_tokens из конфигурации стора."""

@@ -15,6 +15,7 @@ import pytest
 from core.request_telemetry import RequestTelemetryStore
 from core.telemetry_bridge_emit import BridgeTelemetryEmitter
 from core.telemetry_spool import SpoolIngester, SpoolWriter, resolve_spool_config
+from core.telemetry_sql import sanitize_scalar, scan_bound
 
 _ROOT = Path(__file__).resolve().parent.parent
 _WRITER_SNIPPET = """
@@ -88,7 +89,12 @@ def _assert_multiprocess_payload(
         "spool_ingested": expected_total,
         "spool_errors": 0,
         "spool_lag_bytes": 0,
+        "spool_segments": 0,
+        "spool_overflow": False,
+        "spool_db_failures": 0,
+        "spool_poison_skipped": 0,
     }
+    assert list(spool_dir.glob("spool-*.ndjson")) == []
     assert payload["summary"]["fallback_count"] == len(sources) * (per_worker // 2)
     assert payload["summary"]["retry_count"] == len(sources) * ((per_worker + 2) // 3)
     assert payload["summary"]["hash_mismatch_count"] == len(sources) * (
@@ -240,3 +246,36 @@ def test_spool_partial_corrupt_dedup_and_restart(tmp_path: Path) -> None:
         after == ["partial-no-newline"]
         and restarted.status_snapshot()["spool_lag_bytes"] == 0
     )
+
+
+def test_f008_scan_bound_safety_invariant_and_emitter_redaction(tmp_path: Path) -> None:
+    """F-008: scan_len >= max_len безусловно даже при redact_scan_factor<=0 и redact_scan_min<=0."""
+    assert (scan_bound(160, 0, 0), scan_bound(160, -2, -50), scan_bound(0, 0, 0)) == (
+        160,
+        160,
+        0,
+    )
+    near_limit = "x" * 115 + " Bearer NEAR_LIMIT_SECRET_99"
+    for bad_scan in (0, 10, -5):
+        cleaned = sanitize_scalar(near_limit, max_len=160, scan_len=bad_scan)
+        assert "[REDACTED]" in cleaned and "NEAR_LIMIT_SECRET_99" not in cleaned
+    for label, factor, floor in (("zero", 0, 0), ("negative", -3, -20)):
+        sdir = tmp_path / f"spool-{label}"
+        cfg = {
+            "spool_dir": str(sdir),
+            "max_field_len": 160,
+            "redact_scan_factor": factor,
+            "redact_scan_min": floor,
+        }
+        em = BridgeTelemetryEmitter("agy-9887", cfg=cfg, enabled=True)
+        assert em._scan_len >= em._max_len == 160
+        assert em.emit(
+            {
+                "request_id": f"sec-{label}",
+                "user_agent": "p" * 115 + " sk-nearlimitSecret999",
+                "error_type": "e" * 120 + " api_key=MISCFG_LEAK_77",
+            }
+        )
+        raw = sorted(sdir.glob("spool-*.ndjson"))[0].read_text(encoding="utf-8")
+        assert "sk-nearlimitSecret999" not in raw and "MISCFG_LEAK_77" not in raw
+        assert "[REDACTED]" in raw

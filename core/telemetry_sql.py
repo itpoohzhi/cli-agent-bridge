@@ -158,15 +158,21 @@ def _drop(_value: Any, _max_len: int | None, _scan_len: int | None) -> None:
 
 
 def scan_bound(limit: int, factor: int, floor: int) -> int:
-    """До какой длины строка усекается перед regex-редакцией (регулярки не видят мегабайтных значений)."""
-    return max(limit * factor, floor)
+    """До какой длины строка усекается перед regex-редакцией (безусловный инвариант scan_len >= max_len)."""
+    safe_limit = max(0, limit)
+    return max(safe_limit, safe_limit * factor, floor)
 
 
 def _redacted(value: str, max_len: int | None, scan_len: int | None) -> str:
-    """Строка: усечь по верхней границе, прогнать паттерны в заданном порядке, окончательно усечь до лимита."""
-    limit = value_or_else(max_len, lambda: as_int(opt("max_field_len", {})))
-    bound = value_or_else(
-        scan_len, lambda: scan_bound(limit, as_int(opt("redact_scan_factor", {})), as_int(opt("redact_scan_min", {}))))
+    """Строка: усечь по верхней границе (>= max_len), прогнать паттерны, окончательно усечь до лимита."""
+    limit = max(0, value_or_else(max_len, lambda: as_int(opt("max_field_len", {}))))
+    bound = max(
+        limit,
+        value_or_else(
+            scan_len,
+            lambda: scan_bound(limit, as_int(opt("redact_scan_factor", {})), as_int(opt("redact_scan_min", {}))),
+        ),
+    )
     text = value[:bound]
     for pattern, replacement in _REDACT:
         text = pattern.sub(replacement, text)

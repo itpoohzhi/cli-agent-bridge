@@ -190,16 +190,21 @@ class RequestTelemetryStore(TelemetryReader):
         except Exception:  # noqa: BLE001 - откат не должен маскировать исходную ошибку записи
             self._bump("rollback_errors")
 
-    def _store_batch(self, batch: list[tuple]) -> int:
-        """Одна транзакция INSERT; при сбое пачка учитывается как потерянная, writer не падает."""
+    def _persist_batch(self, batch: list[tuple]) -> int | None:
         try:
             with self._db_lock:
                 self._insert(batch)
         except Exception:  # noqa: BLE001
-            self._bump("dropped_events", len(batch))
-            return 0
+            return None
         self._write_usage_log(batch)
         return len(batch)
+
+    def _store_batch(self, batch: list[tuple]) -> int:
+        """Одна транзакция INSERT; при сбое пачка учитывается как потерянная, writer не падает."""
+        if (written := self._persist_batch(batch)) is not None:
+            return written
+        self._bump("dropped_events", len(batch))
+        return 0
 
     def _write_usage_log(self, batch: list[tuple]) -> None:
         """Пачка санитизированных строк -> ротационный usage-лог; сбой учитывается в usage_log_errors."""
@@ -223,10 +228,7 @@ class RequestTelemetryStore(TelemetryReader):
 
     def _write_spool_events(self, events: Sequence[Mapping[str, Any]]) -> int | None:
         rows = self._rows(events)
-        if not rows:
-            return 0
-        written = self._store_batch(rows)
-        return written if written > 0 else None
+        return self._persist_batch(rows) if rows else 0
 
     def _ingest_spool(self, max_batches: int | None = None) -> int:
         if not self._ready:

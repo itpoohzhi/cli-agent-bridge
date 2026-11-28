@@ -39,12 +39,14 @@ def _sanitize_event(
     event: Mapping[str, Any], bridge_source: str, max_len: int, scan_len: int
 ) -> dict[str, Any]:
     """Собрать allowlist-словарь скаляров с редакцией секретов и кросс-мостовыми полями."""
+    limit = max(0, max_len)
+    eff_scan = max(scan_len, limit)
     clean: dict[str, Any] = {}
     for key in _ALLOWED_FIELDS:
         if key in event:
-            clean[key] = sanitize_scalar(event[key], max_len, scan_len)
+            clean[key] = sanitize_scalar(event[key], limit, eff_scan)
     source = first_truthy(
-        clean.get("bridge_source"), sanitize_scalar(bridge_source, max_len, scan_len)
+        clean.get("bridge_source"), sanitize_scalar(bridge_source, limit, eff_scan)
     )
     clean["bridge_source"] = source
     for key in _CROSS_BRIDGE_FIELDS:
@@ -70,12 +72,15 @@ class BridgeTelemetryEmitter:
         self._enabled = enabled
         self._cfg = spool_config or resolve_spool_config(opts)
         self._writer = SpoolWriter(bridge_source, self._cfg)
-        limit = as_int(opt("max_field_len", opts))
+        limit = max(0, as_int(opt("max_field_len", opts)))
         self._max_len = limit
-        self._scan_len = scan_bound(
+        self._scan_len = max(
             limit,
-            as_int(opt("redact_scan_factor", opts)),
-            as_int(opt("redact_scan_min", opts)),
+            scan_bound(
+                limit,
+                as_int(opt("redact_scan_factor", opts)),
+                as_int(opt("redact_scan_min", opts)),
+            ),
         )
         self._lock = threading.Lock()
         self._counters = {"emitted": 0, "dropped_disabled": 0, "dropped_error": 0}
