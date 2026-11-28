@@ -18,6 +18,7 @@ from core.lossless_contracts import (
     DEFAULT_QUEUE_WAIT_S,
     LosslessLimits,
 )
+from core.teardown_budget import TeardownBudget, select_descendants
 
 
 class AdmissionOverloadError(RuntimeError):
@@ -163,23 +164,63 @@ class ProcessAdmissionGuard:
         *,
         grace_s: float | None = None,
     ) -> bool:
-        """Escalating PGID teardown (SIGTERM -> grace -> SIGKILL + wait) closing all stdio pipes."""
-        wait_grace = self._kill_grace_s if grace_s is None else max(0.05, grace_s)
+        """Bounded PGID + descendant teardown (<= kill_grace_s + 1 <= 2.0s) closing all stdio pipes."""
+        raw_grace = self._kill_grace_s if grace_s is None else grace_s
+        budget = TeardownBudget(term_grace_s=0.5, kill_grace_s=raw_grace, max_total_s=2.0)
+        deadline = time.monotonic() + budget.max_total_s
         pgid = proc.pid
         try:
             pgid = os.getpgid(proc.pid)
         except ProcessLookupError:
             pgid = proc.pid
+        before = select_descendants(_list_process_tree(), proc.pid)
         try:
             _signal_group(pgid, signal.SIGTERM)
-            if not _wait_proc(proc, wait_grace):
+            _signal_pids(before, signal.SIGTERM)
+            rem = max(0.05, deadline - time.monotonic())
+            if not _wait_proc(proc, min(budget.term_grace_s, rem)):
+                after = select_descendants(_list_process_tree(), proc.pid)
                 _signal_group(pgid, signal.SIGKILL)
-                _wait_proc(proc, max(0.5, wait_grace))
+                _signal_pids(sorted(set(before) | set(after)), signal.SIGKILL)
+                rem2 = max(0.05, deadline - time.monotonic())
+                _wait_proc(proc, min(budget.kill_grace_s, rem2))
+            else:
+                after = select_descendants(_list_process_tree(), proc.pid)
+                _signal_pids(sorted(set(before) | set(after)), signal.SIGKILL)
             _signal_group(pgid, signal.SIGKILL)
         finally:
             _close_pipes(proc)
             self.unregister_pgid(pgid)
         return not is_pgid_alive(pgid)
+
+
+def _list_process_tree() -> dict[int, int]:
+    try:
+        out = subprocess.check_output(
+            ["ps", "-eo", "pid=,ppid="],
+            text=True,
+            timeout=0.3,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    tree: dict[int, int] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            try:
+                tree[int(parts[0])] = int(parts[1])
+            except ValueError:
+                continue
+    return tree
+
+
+def _signal_pids(pids: list[int], sig: int) -> None:
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
 
 
 def _signal_group(pgid: int, sig: int) -> None:

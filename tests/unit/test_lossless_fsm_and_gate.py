@@ -113,3 +113,13 @@ def test_delivery_gate_legacy_single_chunked_and_reject_413() -> None:
     assert huge.http_status == 413
     assert huge.receipt is not None
     assert "SECRET_PASS" not in str(huge.receipt.to_wire_dict())
+
+
+def test_delivery_gate_uses_exact_escaped_json_frame_size() -> None:
+    limits = LosslessLimits(lossless_enabled=True, safe_frame_bytes=92_160, max_chunks=8)
+    # 84KB of quotes/newlines expands > 92160 bytes in JSON-escaped NDJSON even though raw UTF-8 < 92160
+    escaped_payload = ('"\\n' * 28_000)
+    assert len(escaped_payload.encode("utf-8")) == 84_000
+    dec = evaluate_delivery_gate(escaped_payload, limits)
+    assert dec.action is GateAction.DELIVER_CHUNKED
+    assert dec.estimated_frames >= 2

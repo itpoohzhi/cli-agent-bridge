@@ -99,7 +99,13 @@ def build_final_turn_context(
 
 def finalize_delivery_exception(run: object, exc: BaseException) -> ChunkDeliveryResult:
     """Teardown owned process and transition non-terminal snapshot on exception."""
-    slot = bool(getattr(run, "_slot_held", getattr(run, "slot_held", False)))
+    slot = bool(
+        getattr(
+            run,
+            "_lossless_slot_held",
+            getattr(run, "_slot_held", getattr(run, "slot_held", False)),
+        )
+    )
     pers = bool(getattr(run, "_persistent_mode", False))
     lease = bool(getattr(run, "_persistent_lease", None))
     owns = lossless_owns_process(slot_held=slot, persistent_mode=pers, has_lease=lease)

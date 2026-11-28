@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import os
 import queue
 import subprocess
 import threading
 import time
+import uuid
 from dataclasses import dataclass, replace
 from typing import IO, Any, Protocol
 
-from core.lossless_chunker import ChunkLimitExceededError, iter_ndjson_frames
+from core.lossless_chunk_framing import iter_framed_ndjson_frames
+from core.lossless_chunker import ChunkLimitExceededError
 from core.lossless_contracts import LosslessLimits, LossReceipt, build_loss_receipt
 from core.lossless_delivery_policy import (
     ChunkDeliveryOptions, format_lossless_event, parse_ack_event as parse_ack_event,
@@ -92,7 +95,9 @@ class _AckReader:
                 break
         return res
 
-    def wait_ack(self, collected: list[str], options: ChunkDeliveryOptions) -> tuple[str, int | None]:
+    def wait_ack(
+        self, collected: list[str], options: ChunkDeliveryOptions, *, expected_chunk_index: int | None = None, expected_nonce: str | None = None,
+    ) -> tuple[str, int | None]:
         """Wait for one ACK line while buffering lines and notifying on_line."""
         hooks = options.hooks
         cancel, on_line = (hooks.cancel_event, hooks.on_line) if hooks else (None, None)
@@ -106,7 +111,7 @@ class _AckReader:
             collected.append(line)
             if on_line:
                 on_line(line)
-            is_ack, ev_epoch = parse_ack_event(line)
+            is_ack, ev_epoch = parse_ack_event(line, expected_chunk_index=expected_chunk_index, expected_nonce=expected_nonce)
             if is_ack:
                 res = ("ack", ev_epoch)
                 break
@@ -130,6 +135,7 @@ class _DeliveryContext:
     collected: list[str]
     options: ChunkDeliveryOptions
     reader: _AckReader | None
+    nonce: str | None = None
 
 
 def _fsm_step(
@@ -215,7 +221,7 @@ def _deliver_synthetic(
     snap, err = _write_frame(ctx, snap, frame)
     if not err and ctx.reader:
         idx, ep = int(getattr(frame, "index")), ctx.options.epoch
-        status, ack_epoch = ctx.reader.wait_ack(ctx.collected, ctx.options)
+        status, ack_epoch = ctx.reader.wait_ack(ctx.collected, ctx.options, expected_chunk_index=idx, expected_nonce=ctx.nonce)
         if status == "ack":
             if isinstance(ack_epoch, int) and ack_epoch != ep:
                 mismatch_ev = SessionEvent(EventKind.EPOCH_MISMATCH, epoch=ack_epoch, seq=idx, reason="epoch_mismatch")
@@ -277,10 +283,12 @@ def deliver_chunked_prompt(
     opts = options if options else _default_options(limits)
     raw_bytes = prompt_text.encode("utf-8")
     snap = SessionSnapshot(state=SessionState.INIT, active_epoch=opts.epoch, max_chunks=limits.max_chunks)
-    ctx = _DeliveryContext(raw_bytes, limits, guard, proc, [], opts, None)
+    framing_on = os.environ.get("AGY_BRIDGE_LOSSLESS_CHUNK_FRAMING_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
+    nonce = uuid.uuid4().hex[:12]
+    ctx = _DeliveryContext(raw_bytes, limits, guard, proc, [], opts, None, nonce if framing_on else None)
     try:
-        frames = list(iter_ndjson_frames(
-            prompt_text, safe_frame_bytes=limits.safe_frame_bytes, max_chunks=limits.max_chunks, epoch=opts.epoch,
+        frames = list(iter_framed_ndjson_frames(
+            prompt_text, safe_frame_bytes=limits.safe_frame_bytes, max_chunks=limits.max_chunks, epoch=opts.epoch, nonce=nonce, framing_enabled=framing_on,
         ))
         return _execute_delivery(ctx, snap, frames)
     except ChunkLimitExceededError:

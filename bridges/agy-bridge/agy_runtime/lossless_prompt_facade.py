@@ -11,7 +11,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from core.lossless_chunker import ChunkLimitExceededError, iter_ndjson_frames
+from core.lossless_chunk_framing import iter_framed_ndjson_frames
+from core.lossless_chunker import ChunkLimitExceededError
 from core.lossless_contracts import LosslessLimits, LossReceipt, build_loss_receipt, resolve_lossless_limits
 from core.lossless_delivery_policy import lossless_owns_process
 from core.lossless_gate import GateAction, evaluate_delivery_gate
@@ -160,9 +161,12 @@ def build_run_stdin_line(
     limits = read_agy_lossless_limits(config_path)
     if limits.lossless_enabled:
         try:
+            framing_on = os.environ.get("AGY_BRIDGE_LOSSLESS_CHUNK_FRAMING_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
             return "".join(
                 f.ndjson_bytes.decode("utf-8")
-                for f in iter_ndjson_frames(prompt, safe_frame_bytes=limits.safe_frame_bytes, max_chunks=limits.max_chunks)
+                for f in iter_framed_ndjson_frames(
+                    prompt, safe_frame_bytes=limits.safe_frame_bytes, max_chunks=limits.max_chunks, framing_enabled=framing_on
+                )
             )
         except ChunkLimitExceededError as exc:
             receipt = build_loss_receipt(
