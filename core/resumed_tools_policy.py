@@ -8,7 +8,23 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import cast
 
+from core.canonical_hash import canonical_bytes, domain_hash
 from core.prompt_rendering import TOOL_CALL_FORMAT_LINE, escape_role_delimiters
+
+
+def _tools_payload(
+    tools: list[dict[str, object]] | None,
+    tool_choice: object = None,
+    *,
+    has_attachments: bool = False,
+    attachment_tool: str | None = None,
+) -> dict[str, object]:
+    return {
+        "attachment_tool": attachment_tool,
+        "has_attachments": has_attachments,
+        "tool_choice": tool_choice,
+        "tools": tools or [],
+    }
 
 
 def compute_tools_fingerprint(
@@ -19,16 +35,30 @@ def compute_tools_fingerprint(
     attachment_tool: str | None = None,
 ) -> str:
     """Return a stable digest of every input that affects the tools prompt."""
-    payload = {
-        "attachment_tool": attachment_tool,
-        "has_attachments": has_attachments,
-        "tool_choice": tool_choice,
-        "tools": tools or [],
-    }
-    canonical = json.dumps(
-        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    payload = _tools_payload(
+        tools,
+        tool_choice,
+        has_attachments=has_attachments,
+        attachment_tool=attachment_tool,
     )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return hashlib.sha256(canonical_bytes(payload)).hexdigest()
+
+
+def compute_tools_fingerprint_canon(
+    tools: list[dict[str, object]] | None,
+    tool_choice: object = None,
+    *,
+    has_attachments: bool = False,
+    attachment_tool: str | None = None,
+) -> str:
+    """Return a `canon-bridge/v1` domain-separated tools fingerprint."""
+    payload = _tools_payload(
+        tools,
+        tool_choice,
+        has_attachments=has_attachments,
+        attachment_tool=attachment_tool,
+    )
+    return domain_hash("tools_fingerprint", payload)
 
 
 def should_use_compact_tools(

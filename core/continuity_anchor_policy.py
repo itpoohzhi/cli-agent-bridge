@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 import secrets
 from collections import OrderedDict
 from collections.abc import Sequence
 from typing import Final, cast, final
+
+from core.canonical_hash import domain_hash
 
 BRIDGE_CALL_ID_RE: Final[re.Pattern[str]] = re.compile(r"^call_[0-9a-f]{24}$")
 
@@ -38,8 +38,7 @@ def build_post_turn_anchor_key(
     result: str | None = None
     if all((bool(prefix_digest), bool(valid_ids))):
         payload = {"scope": scope, "prefix": prefix_digest, "call_ids": list(valid_ids)}
-        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-        result = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        result = domain_hash("continuity_anchor", payload)
     return result
 
 

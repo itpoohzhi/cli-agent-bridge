@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os.path
 import threading
 import time
@@ -17,11 +16,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import cast, final
 
+from core.canonical_hash import canonical_bytes, has_lone_surrogate
 from core.continuity_anchor_policy import (
     PostTurnAnchorIndex,
     build_post_turn_anchor_key,
     extract_valid_bridge_call_ids,
 )
+from core.hash_dual_run import DualDigestResult, compute_dual_digest
 
 _DEFAULT_TTL_S = 1800.0
 _PART_KEYS = (
@@ -91,16 +92,18 @@ def _canon_message(msg: object) -> dict[str, object]:
     return out
 
 
-def _digest(canon: list[dict[str, object]], scope: str) -> str:
+def _digest_dual(canon: list[dict[str, object]], scope: str) -> DualDigestResult:
     payload = {"scope": scope, "messages": canon}
-    raw = json.dumps(
-        payload,
-        sort_keys=True,
-        ensure_ascii=False,
-        separators=(",", ":"),
-        default=str,
-    )
-    return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
+    return compute_dual_digest("session_continuity", payload, lambda: hashlib.sha256(canonical_bytes(payload)).hexdigest())
+
+
+def _digest(canon: list[dict[str, object]], scope: str) -> str:
+    return _digest_dual(canon, scope).active_digest
+
+
+def canonical_digest_dual(messages: Sequence[object], scope: str = "") -> DualDigestResult:
+    """Dual-run дайджест (legacy + canon-bridge/v1) устойчивых полей сообщений."""
+    return _digest_dual([_canon_message(m) for m in messages], scope)
 
 
 def canonical_digest(messages: Sequence[object], scope: str = "") -> str:
@@ -251,7 +254,7 @@ class ContinuityIndex:
 
 
 def _has_bad_char(text: str) -> bool:
-    return any(ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF for c in text)
+    return has_lone_surrogate(text) or any(ord(c) < 32 or ord(c) == 127 for c in text)
 
 
 def _normalize_cwd(cwd: object, max_len: int) -> str | None:

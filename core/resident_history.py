@@ -9,6 +9,11 @@ from dataclasses import dataclass, fields, replace
 from typing import cast
 
 from core.backend_routing_models import TranscriptItem
+from core.canonical_hash import CANON_VERSION, canonical_text, domain_hash
+from core.hash_dual_run import (
+    is_canon_hash_dual_run_enabled,
+    is_canon_hash_enforce_enabled,
+)
 from core.resident_canonical import _fail_if
 from core.resident_turn_envelope import ResidentTurnEnvelope, is_warm_delta_integrity_enabled
 from core.session_plane.capabilities import effective_capabilities
@@ -34,6 +39,8 @@ class CommittedSessionState:
     item_digests: tuple[str, ...]
     canonical_digests: tuple[str, ...] = ()
     integrity_enabled: bool = False
+    canon_version: str = ""
+    canon_v1_digests: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,7 +60,7 @@ _JSON_DECODER = json.JSONDecoder()
 
 
 def _sorted_json(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return canonical_text(value)
 
 
 def _canonical_arguments(raw: object) -> object:
@@ -67,7 +74,7 @@ def _canonical_arguments(raw: object) -> object:
         return raw
     try:
         return _sorted_json(parsed)
-    except RecursionError:
+    except (ValueError, TypeError, RecursionError):
         return raw
 
 
@@ -93,7 +100,7 @@ def _canonical_payload(payload: object) -> str | None:
     try:
         cast(dict[str, object], payload)["arguments"] = cast(object, json.loads(_sorted_json(arguments)))
         return json.dumps(payload, ensure_ascii=False)
-    except RecursionError:
+    except (ValueError, TypeError, RecursionError):
         return None
 
 
@@ -139,6 +146,15 @@ def _canonical_item_digest(item: TranscriptItem) -> str:
     return item.digest
 
 
+def _canon_v1_item_digest(item: TranscriptItem) -> str:
+    """`canon-bridge/v1` domain digest одного элемента транскрипта."""
+    text = _canonicalize_tool_calls_text(item.text) if item.role == "assistant" else item.text
+    return domain_hash(
+        "resident_history_item",
+        {"role": item.role, "origin_role": item.origin_role, "text": text},
+    )
+
+
 def build_assistant_transcript_item(text: str, tool_calls: list[dict[str, object]] | None = None) -> TranscriptItem | None:
     calls: Sequence[object] = tool_calls if tool_calls else []
     if calls and is_warm_delta_integrity_enabled():
@@ -163,6 +179,7 @@ def render_delta_prompt(items: tuple[TranscriptItem, ...]) -> str:
 
 def _base_state(envelope: ResidentTurnEnvelope) -> CommittedSessionState:
     items = envelope.rpc.items if envelope.rpc else ()
+    v1_on = is_canon_hash_dual_run_enabled() or is_canon_hash_enforce_enabled()
     return CommittedSessionState(
         "",
         0,
@@ -178,6 +195,8 @@ def _base_state(envelope: ResidentTurnEnvelope) -> CommittedSessionState:
         tuple(item.digest for item in items),
         tuple(_canonical_item_digest(item) for item in items),
         is_warm_delta_integrity_enabled(),
+        CANON_VERSION if v1_on else "",
+        tuple(_canon_v1_item_digest(item) for item in items) if v1_on else (),
     )
 
 
@@ -201,7 +220,15 @@ def _plan(action: str, prompt: str, next_state: CommittedSessionState | None, fl
 
 
 _THREAD_ONLY_HEADER_FIELDS = frozenset({"system_digest", "tool_fingerprint"})
-_TRANSCRIPT_RUNTIME_FIELDS = frozenset({"slot_id", "generation", "item_digests", "canonical_digests", "integrity_enabled"})
+_TRANSCRIPT_RUNTIME_FIELDS = frozenset({
+    "slot_id",
+    "generation",
+    "item_digests",
+    "canonical_digests",
+    "integrity_enabled",
+    "canon_version",
+    "canon_v1_digests",
+})
 
 
 def _only_thread_headers_changed(committed: CommittedSessionState, next_base: CommittedSessionState) -> bool:
@@ -259,6 +286,19 @@ def _plan_ephemeral_or_images(committed: CommittedSessionState | None, envelope:
     return result
 
 
+def _select_warm_digests(
+    committed: CommittedSessionState, next_base: CommittedSessionState
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    if is_canon_hash_enforce_enabled():
+        return next_base.canon_v1_digests, committed.canon_v1_digests
+    if committed.canon_v1_digests and next_base.canon_v1_digests:
+        return next_base.canon_v1_digests, committed.canon_v1_digests
+    use_canon = (next_base.integrity_enabled or committed.integrity_enabled) and bool(committed.canonical_digests)
+    incoming = next_base.canonical_digests if use_canon else next_base.item_digests
+    known = committed.canonical_digests if use_canon else committed.item_digests
+    return incoming, known
+
+
 def _plan_warm(committed: CommittedSessionState | None, envelope: ResidentTurnEnvelope, next_base: CommittedSessionState, slot_bound: SlotBinding) -> HistoryPlan:
     c_bind = (committed.slot_id, committed.generation) if committed else None
     result: HistoryPlan
@@ -267,9 +307,7 @@ def _plan_warm(committed: CommittedSessionState | None, envelope: ResidentTurnEn
     else:
         c_state = cast(CommittedSessionState, committed)
         count = len(c_state.item_digests)
-        use_canon = (next_base.integrity_enabled or c_state.integrity_enabled) and bool(c_state.canonical_digests)
-        incoming = next_base.canonical_digests if use_canon else next_base.item_digests
-        known = c_state.canonical_digests if use_canon else c_state.item_digests
+        incoming, known = _select_warm_digests(c_state, next_base)
         delta_items = envelope.rpc.items[count:] if envelope.rpc else ()
         extends = all((bool(known), len(incoming) > count, incoming[:count] == known))
         has_assistant = any(not bool({item.role} - {"assistant"}) for item in delta_items)
@@ -369,6 +407,8 @@ class ResidentHistoryTracker:
             if state:
                 extra = (assistant_item.digest,) if assistant_item else ()
                 canon_extra = (_canonical_item_digest(assistant_item),) if assistant_item else ()
+                v1_active = state.canon_version == CANON_VERSION
+                v1_extra = (_canon_v1_item_digest(assistant_item),) if (assistant_item and v1_active) else ()
                 digests = state.item_digests + extra
                 if digests:
                     self._states[key] = replace(
@@ -377,6 +417,7 @@ class ResidentHistoryTracker:
                         generation=slot_binding.generation,
                         item_digests=digests,
                         canonical_digests=state.canonical_digests + canon_extra,
+                        canon_v1_digests=state.canon_v1_digests + v1_extra if v1_active else (),
                     )
                     self._has_assistant[key] = bool(assistant_item)
                     self._states.move_to_end(key)
@@ -395,10 +436,16 @@ class ResidentHistoryTracker:
                 return False
             replace_last = bool(self._has_assistant.get(key)) and bool(state.item_digests)
             keep = -1 if replace_last else None
+            v1_digests = (
+                state.canon_v1_digests[:keep] + (_canon_v1_item_digest(assistant_item),)
+                if state.canon_version == CANON_VERSION
+                else state.canon_v1_digests
+            )
             self._states[key] = replace(
                 state,
                 item_digests=state.item_digests[:keep] + (assistant_item.digest,),
                 canonical_digests=state.canonical_digests[:keep] + (_canonical_item_digest(assistant_item),),
+                canon_v1_digests=v1_digests,
             )
             self._has_assistant[key] = True
             self._states.move_to_end(key)

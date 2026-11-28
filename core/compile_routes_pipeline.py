@@ -11,6 +11,7 @@ from typing import Any, TypeAlias, Unpack
 
 from core import compile_model_records as records
 from core.backend_adapter import FleetViolation, build_catalog
+from core.canonical_hash import canonical_bytes
 from core.catalog_routes import compile_model_routing, provider_route, provider_routing
 from core.routing_schema import RoutingDocument, route_owner_key
 
@@ -54,10 +55,8 @@ class CompileState:
 
 
 def canonical_json(value: object) -> bytes:
-    """Сохраняет точный UTF-8 канон существующих хэшей."""
-    return json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode()
+    """Сохраняет точный UTF-8 канон хэшей через `core/canonical_hash`."""
+    return canonical_bytes(value)
 
 
 def render_fleet_json(fleet: Mapping[str, Any]) -> bytes:

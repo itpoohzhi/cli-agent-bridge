@@ -43,6 +43,9 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from core.canonical_hash import domain_hash, has_lone_surrogate
+from core.hash_dual_run import compute_dual_digest
+
 # Имя переменной окружения и безопасное значение по умолчанию (прежний предел фасада).
 ENV_KEY_MAX_LEN = "BRIDGE_CHAT_KEY_MAX_LEN"
 DEFAULT_KEY_MAX_LEN = 512
@@ -92,6 +95,8 @@ class ChatKey:
     digest: str
     invalid: bool
     source: str = ""
+    canon_digest: str = ""
+    canon_version: str = ""
 
 
 def digest_of(value: str, namespace: str = "") -> str:
@@ -100,8 +105,13 @@ def digest_of(value: str, namespace: str = "") -> str:
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
+def canonical_digest_of(value: str, namespace: str = "") -> str:
+    """`canon-bridge/v1` доменный sha256 (64-hex) ключа чата."""
+    return domain_hash("chat_key", {"namespace": namespace, "value": value})
+
+
 def _has_surrogate(value: str) -> bool:
-    return any(0xD800 <= ord(c) <= 0xDFFF for c in value)
+    return has_lone_surrogate(value)
 
 
 def _is_valid(value: object, max_len: int, lenient: bool) -> bool:
@@ -167,7 +177,19 @@ def resolve_chat_key(
         if not _is_valid(raw, limit, lenient):
             return ChatKey(False, ROUTE_NOKEY, "", "", True, source)
         value = str(raw) if lenient else str(raw).strip()
+        dual = compute_dual_digest(
+            "chat_key",
+            {"namespace": namespace, "value": value},
+            lambda: digest_of(value, namespace),
+        )
         return ChatKey(
-            True, ROUTE_KEYED, value, digest_of(value, namespace), False, source
+            True,
+            ROUTE_KEYED,
+            value,
+            dual.active_digest,
+            False,
+            source,
+            dual.canon_digest,
+            dual.canon_version,
         )
     return ChatKey(False, ROUTE_NOKEY, "", "", False, "")
