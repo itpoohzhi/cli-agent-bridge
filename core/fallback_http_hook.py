@@ -15,8 +15,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from adapters.passthrough_adapter import ClientGone, iter_sse_events
+from core.contract_shadow import ContractViolationError, observe_chat_request
 from core.model_fallback_chain import FallbackCatalog, empty_catalog, load_chains
+from core.passthrough_types import ClientGone, iter_sse_events
 from core.quota_fallback_dispatch import DispatchPorts, DispatchResponse, FallbackDispatcher, Payload
 from core.stream_framing import format_stream_error_sse
 
@@ -283,9 +284,12 @@ def dispatch(handler: Any, request: Mapping[str, Any], host: Any, upstream: Call
         handler._reply_error(401, "Unauthorized", "authentication_error")
         return True
     try:
+        observe_chat_request(request)
         asyncio.run(_serve(handler, {**request, "model": model.strip()}, host, upstream, scope))
     except ClientGone:
         pass
+    except ContractViolationError:
+        handler._reply_error(400, "Invalid chat completion request", "invalid_request_error")
     except PermissionError:
         handler._reply_error(403, "Fallback candidate is not permitted", "permission_error")
     except (OSError, ValueError):
