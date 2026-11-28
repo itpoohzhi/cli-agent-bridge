@@ -195,12 +195,17 @@ class PumpToolState:
         self.tool_ordinal = 0
         self.tool_ordinal_by_id: dict[str, int] = {}
         self.collector: AgyToolTraceCollector | None = None
-    def trace(self, step: Mapping[str, Any]) -> dict[str, Any]:
+        self._started_keys: set[tuple[object, ...]] = set()
+    def trace(
+        self, step: Mapping[str, Any], *, phase: str | None = None
+    ) -> dict[str, Any]:
         idx = self._as_int(step.get("step_index"))
         trace = dict( name=str(next(filter(None, (step.get("tool_name"),)), "tool")),
             step_index=idx, duration_s=step.get("duration_seconds"), )
         raw_id = next( filter(None, (step.get("call_id"), step.get("tool_call_id"))),
             step.get("id"), )
+        if phase is not None:
+            trace["phase"] = phase
         call_id = str(raw_id).strip() if isinstance(raw_id, (str, int)) else ""
         if call_id:
             trace["call_id"] = call_id
@@ -213,7 +218,28 @@ class PumpToolState:
                     self.tool_ordinal_by_id[call_id] = ordinal
             trace["fallback_ordinal"] = ordinal
         return trace
-def capture_pump_tool_step( run: Any, step: Mapping[str, Any],
+def capture_pump_tool_step(
+    run: Any,
+    step: Mapping[str, Any],
+    tool_state: PumpToolState,
+    *,
+    emit_start: bool = False,
+) -> None:
+    """Фиксирует шаг инструмента; opt-in emit_start кладёт phase=start trace в run.q."""
+    _capture_pump_tool_step_core(run, step, tool_state)
+    if emit_start is not True:
+        return
+    if str(step.get("step_type")) != "tool" or str(step.get("state")) == "DONE":
+        return
+    ev = tool_state.trace(step, phase="start")
+    key = (ev.get("step_index"), ev.get("call_id"), ev.get("fallback_ordinal"))
+    if key in tool_state._started_keys:
+        return
+    tool_state._started_keys.add(key)
+    run.q.put(("tool_trace", ev))
+
+
+def _capture_pump_tool_step_core( run: Any, step: Mapping[str, Any],
     tool_state: PumpToolState, ) -> None:
     if dict(tool=True).get(str(step.get("step_type")), False):
         tool_state.collector = _collector(run)

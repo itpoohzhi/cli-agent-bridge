@@ -79,7 +79,9 @@ def _safe_tool_name(raw: object) -> str:
     return "tool"
 
 
-def _format_tool_marker(safe_name: str) -> str:
+def _format_tool_marker(safe_name: str, phase: str = "done") -> str:
+    if phase == "start":
+        return "\n[🔧 tool: %s — start]\n" % safe_name
     return "\n[🔧 tool: %s — done]\n" % safe_name
 
 
@@ -98,6 +100,15 @@ class _ToolProgress:
         self._pending_key: tuple[object, ...] | None = None
 
     def _key_for(self, ev: dict[str, object]) -> tuple[object, ...]:
+        phase = (
+            "start" if str(ev.get("phase") or "").strip().lower() == "start" else "done"
+        )
+        base_key = self._base_key_for(ev)
+        if phase == "start":
+            return ("start", *base_key)
+        return base_key
+
+    def _base_key_for(self, ev: dict[str, object]) -> tuple[object, ...]:
         step = _as_int(ev.get("step_index"))
         if step is not None and step >= 0:
             return (self.turn_id, self.cid, step)
@@ -123,7 +134,10 @@ class _ToolProgress:
             self._seen.add(key)
         else:
             self._pending_key = key
-        return _format_tool_marker(_safe_tool_name(ev.get("name")))
+        phase = (
+            "start" if str(ev.get("phase") or "").strip().lower() == "start" else "done"
+        )
+        return _format_tool_marker(_safe_tool_name(ev.get("name")), phase)
 
     def commit(self, event: object | None = None) -> None:
         """Засчитать маркер после успешной записи (ключ из последнего `commit=False`)."""

@@ -190,12 +190,22 @@ class SseStreamSession:
         if self.resilience:
             self.ctx["tool_activity"] = True
         ok = True
-        if self.hooks[0]("emit_tool_trace"):
+        phase = str(event.get("phase") or "done").strip().lower()
+        if phase == "start":
+            want_trace = bool(
+                self.hooks[0]("emit_tool_trace")
+                and self.hooks[0]("emit_tool_start_trace", False)
+            )
+        else:
+            want_trace = bool(self.hooks[0]("emit_tool_trace"))
+        if want_trace:
             marker = self.progress.marker(event, commit=False)
             if is_present(marker):
+                channel_fn = self.ctx.get("tool_trace_channel_fn")
                 channel = (
                     getattr(self, "tool_trace_channel", None)
                     or (self.config.get("tool_trace_channel") if isinstance(self.config, dict) else getattr(self.config, "tool_trace_channel", None))
+                    or (channel_fn() if callable(channel_fn) else None)
                     or os.environ.get("AGY_BRIDGE_TOOL_TRACE_CHANNEL", "reasoning")
                 )
                 if str(channel).strip().lower() == "content":
@@ -205,7 +215,8 @@ class SseStreamSession:
                     ok = self.on_reasoning(marker)
                 if ok:
                     self.progress.commit()
-                    self.emitted_tool_trace_keys.append(canonical_trace_key(event))
+                    if phase != "start":
+                        self.emitted_tool_trace_keys.append(canonical_trace_key(event))
         return ok
     def keepalive(self) -> bool:
         ok = not self.disconnected
