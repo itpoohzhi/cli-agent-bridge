@@ -202,11 +202,13 @@ class SseStreamSession:
             marker = self.progress.marker(event, commit=False)
             if is_present(marker):
                 channel_fn = self.ctx.get("tool_trace_channel_fn")
+                env_channel = os.environ.get("AGY_BRIDGE_TOOL_TRACE_CHANNEL", "").strip().lower()
                 channel = (
-                    getattr(self, "tool_trace_channel", None)
+                    (env_channel if env_channel in ("content", "reasoning") else None)
+                    or getattr(self, "tool_trace_channel", None)
                     or (self.config.get("tool_trace_channel") if isinstance(self.config, dict) else getattr(self.config, "tool_trace_channel", None))
                     or (channel_fn() if callable(channel_fn) else None)
-                    or os.environ.get("AGY_BRIDGE_TOOL_TRACE_CHANNEL", "reasoning")
+                    or "reasoning"
                 )
                 if str(channel).strip().lower() == "content":
                     clean_marker = f"\n\n{marker.strip()}\n\n"

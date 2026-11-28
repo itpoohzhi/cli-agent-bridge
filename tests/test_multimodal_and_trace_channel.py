@@ -260,3 +260,55 @@ def test_parse_runtime_flags_rejects_non_bool_emit_tool_start_trace(monkeypatch)
         server._parse_runtime_flags(json.dumps({"emit_tool_start_trace": "yes"}))
     ok = server._parse_runtime_flags(json.dumps({"emit_tool_start_trace": True}))
     assert ok.emit_tool_start_trace is True
+
+
+def _trace_sent_channels(monkeypatch, env, attr=None, cfg=None, fn=None):
+    _server, _mr, sh, _tp = _bridge_modules(monkeypatch)
+    if env is None:
+        monkeypatch.delenv("AGY_BRIDGE_TOOL_TRACE_CHANNEL", raising=False)
+    else:
+        monkeypatch.setenv("AGY_BRIDGE_TOOL_TRACE_CHANNEL", env)
+    session, out = _make_session(
+        sh,
+        {"emit_tool_trace": True},
+        channel_fn=(lambda: fn) if fn else None,
+    )
+    if attr is not None:
+        session.tool_trace_channel = attr
+    if cfg is not None:
+        session.config = {"tool_trace_channel": cfg}
+    assert session.on_tool_trace({"name": "schedule", "step_index": 1}) is True
+    return ["content" for _ in out["content"]] + ["reasoning" for _ in out["reasoning"]]
+
+
+@pytest.mark.parametrize(
+    ("env", "stale", "expected"),
+    [
+        ("content", "reasoning", "content"),
+        ("reasoning", "content", "reasoning"),
+        (" CONTENT ", "reasoning", "content"),
+    ],
+)
+def test_tool_trace_env_channel_has_priority_over_session_and_config(
+    monkeypatch, env, stale, expected
+):
+    sent = _trace_sent_channels(monkeypatch, env, attr=stale, cfg=stale, fn=stale)
+    assert sent == [expected]
+
+
+@pytest.mark.parametrize("env", ["bogus", ""])
+def test_tool_trace_invalid_env_does_not_override_fallback(monkeypatch, env):
+    assert _trace_sent_channels(monkeypatch, env, attr="content", cfg="reasoning") == ["content"]
+    assert _trace_sent_channels(monkeypatch, env, cfg="content", fn="reasoning") == ["content"]
+    assert _trace_sent_channels(monkeypatch, env) == ["reasoning"]
+
+
+def test_tool_trace_fallback_order_without_env(monkeypatch):
+    assert _trace_sent_channels(
+        monkeypatch, None, attr="content", cfg="reasoning", fn="reasoning"
+    ) == ["content"]
+    assert _trace_sent_channels(
+        monkeypatch, None, cfg="content", fn="reasoning"
+    ) == ["content"]
+    assert _trace_sent_channels(monkeypatch, None, fn="content") == ["content"]
+    assert _trace_sent_channels(monkeypatch, None) == ["reasoning"]
