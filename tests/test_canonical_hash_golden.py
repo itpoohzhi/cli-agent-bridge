@@ -17,6 +17,7 @@ from core.canonical_hash import (
     canonical_text,
     canonicalize_prompt_payload,
     domain_hash,
+    domain_hmac,
     normalize_cwd,
 )
 from core.compile_routes_pipeline import canonical_json as pipeline_canonical_json
@@ -24,13 +25,23 @@ from core.continuity_anchor_policy import (
     build_post_turn_anchor_key,
     mint_bridge_call_id,
 )
+from core.hash_dual_run import FLAG_CANON_HASH_DUAL_RUN, FLAG_CANON_HASH_ENFORCE
 from core.resident_history import _canon_v1_item_digest  # pyright: ignore[reportPrivateUsage]
 from core.resumed_tools_policy import (
     compute_tools_fingerprint,
     compute_tools_fingerprint_canon,
 )
 from core.routing_contract import FrozenMap, canonical_json as routing_canonical_json
+from core.runtime_env import _SNAPSHOTS  # pyright: ignore[reportPrivateUsage]
 from core.session_continuity import canonical_digest
+
+
+@pytest.fixture(autouse=True)
+def _iso_flags(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _SNAPSHOTS.clear()
+    monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(tmp_path / "absent.json"))
+    monkeypatch.delenv(FLAG_CANON_HASH_DUAL_RUN, raising=False)
+    monkeypatch.delenv(FLAG_CANON_HASH_ENFORCE, raising=False)
 
 
 def test_canon_version_is_not_jcs_and_golden_vector_pinned() -> None:
@@ -62,7 +73,13 @@ def test_defect1_nfc_normalization_on_keys_and_values() -> None:
 
 
 @pytest.mark.parametrize("bad", ["\ud800", "a\udfffb", "\udc80", "ok\ud83d"])
-def test_defect1_lone_surrogates_rejected_fail_closed(bad: str) -> None:
+def test_defect1_lone_surrogates_rejected_fail_closed(
+    monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    with pytest.raises(ValueError, match="lone surrogate"):
+        canonical_str(bad)
+    with pytest.raises(ValueError, match="lone surrogate"):
+        canonical_text(bad)
     with pytest.raises(ValueError, match="surrogate"):
         canonical_bytes(bad)
     with pytest.raises(ValueError, match="surrogate"):
@@ -71,8 +88,17 @@ def test_defect1_lone_surrogates_rejected_fail_closed(bad: str) -> None:
         domain_hash("d", {"k": bad})
     with pytest.raises(ValueError, match="surrogate"):
         domain_hash(bad, {"k": "v"})
+    # Legacy OFF path tolerates surrogates via surrogatepass (F-001).
+    assert len(canonical_digest([{"role": "user", "content": bad}])) == 64
+    monkeypatch.setenv(FLAG_CANON_HASH_ENFORCE, "1")
     with pytest.raises(ValueError, match="surrogate"):
         canonical_digest([{"role": "user", "content": bad}])
+
+
+@pytest.mark.parametrize("bad_non_str", [123, b"bytes", None, ["a"], {"a": 1}])
+def test_f013_canonical_str_rejects_non_str_fail_closed(bad_non_str: Any) -> None:
+    with pytest.raises(ValueError, match="expected str"):
+        canonical_str(bad_non_str)
 
 
 @pytest.mark.parametrize(
@@ -89,9 +115,12 @@ def test_defect2_nfc_key_collision_rejected_fail_closed() -> None:
         canonical_bytes(colliding)
 
 
-def test_defect2_supports_readonly_mapping_and_tuples() -> None:
+def test_defect2_supports_readonly_mapping_and_tuples(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     frozen = FrozenMap((("b", (1, 2)), ("a", "ok")))
     assert canonical_bytes(frozen) == b'{"a":"ok","b":[1,2]}'
+    monkeypatch.setenv(FLAG_CANON_HASH_ENFORCE, "1")
     assert routing_canonical_json(frozen) == b'{"a":"ok","b":[1,2]}'
 
 
@@ -187,9 +216,14 @@ def test_normalize_cwd_tmp_vs_private_tmp_and_fail_closed() -> None:
         normalize_cwd(123)  # type: ignore[arg-type]
 
 
-def test_domain_separation_and_delegated_consumers() -> None:
+def test_domain_separation_and_delegated_consumers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     sample = {"k": "v"}
     assert domain_hash("chat_key", sample) != domain_hash("prompt", sample)
+    assert domain_hmac(b"0123456789abcdef", "chat_key", sample) != domain_hmac(
+        b"0123456789abcdef", "prompt", sample
+    )
     assert domain_hash("chat_key", sample, version="canon-bridge/v1") != domain_hash(
         "chat_key", sample, version="canon-bridge/v2"
     )
@@ -202,12 +236,17 @@ def test_domain_separation_and_delegated_consumers() -> None:
         == b'{"k":"v"}'
     )
     cid = mint_bridge_call_id()
-    anchor = build_post_turn_anchor_key("scope-a", "a" * 64, [cid])
-    assert anchor == domain_hash(
+    anchor_off = build_post_turn_anchor_key("scope-a", "a" * 64, [cid])
+    monkeypatch.setenv(FLAG_CANON_HASH_ENFORCE, "1")
+    anchor_enf = build_post_turn_anchor_key("scope-a", "a" * 64, [cid])
+    assert anchor_enf == domain_hash(
         "continuity_anchor", {"scope": "scope-a", "prefix": "a" * 64, "call_ids": [cid]}
     )
+    assert anchor_off != anchor_enf
     tools = [
         {"type": "function", "function": {"name": "t", "parameters": {"b": 1, "a": 2}}}
     ]
+    assert compute_tools_fingerprint(tools) == compute_tools_fingerprint_canon(tools)
+    monkeypatch.setenv(FLAG_CANON_HASH_ENFORCE, "0")
     assert len(compute_tools_fingerprint(tools)) == 64
     assert compute_tools_fingerprint_canon(tools) != compute_tools_fingerprint(tools)

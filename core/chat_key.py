@@ -41,9 +41,9 @@ import hashlib
 import os
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from core.canonical_hash import domain_hash, has_lone_surrogate
+from core.canonical_hash import canonical_str, domain_hash, has_lone_surrogate
 from core.hash_dual_run import compute_dual_digest
 
 # Имя переменной окружения и безопасное значение по умолчанию (прежний предел фасада).
@@ -95,8 +95,9 @@ class ChatKey:
     digest: str
     invalid: bool
     source: str = ""
-    canon_digest: str = ""
-    canon_version: str = ""
+    canon_digest: str = field(default="", compare=False, hash=False)
+    canon_version: str = field(default="", compare=False, hash=False)
+    legacy_digest: str = field(default="", compare=False, hash=False)
 
 
 def digest_of(value: str, namespace: str = "") -> str:
@@ -181,6 +182,9 @@ def resolve_chat_key(
             "chat_key",
             {"namespace": namespace, "value": value},
             lambda: digest_of(value, namespace),
+            legacy_equiv_fn=lambda: digest_of(
+                canonical_str(value), canonical_str(namespace)
+            ),
         )
         return ChatKey(
             True,
@@ -191,5 +195,6 @@ def resolve_chat_key(
             source,
             dual.canon_digest,
             dual.canon_version,
+            dual.legacy_digest,
         )
     return ChatKey(False, ROUTE_NOKEY, "", "", False, "")

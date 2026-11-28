@@ -9,9 +9,13 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, cast
 
-from core.canonical_hash import CANON_VERSION, canonical_bytes
+from core.canonical_hash import CANON_VERSION, domain_hmac
 from core.chat_key import SOURCES_SESSION_ID, resolve_chat_key
-from core.hash_dual_run import is_canon_hash_dual_run_enabled, is_canon_hash_enforce_enabled
+from core.hash_dual_run import (
+    is_canon_hash_dual_run_enabled,
+    is_canon_hash_enforce_enabled,
+    safe_compare_digest,
+)
 from core.resident_canonical import _fail_if
 from core.session_plane.zc_env_guard import is_zero_canon_keyed_resident_enabled
 from core.subbridge_zero_canon import is_zero_canon_profile
@@ -79,8 +83,10 @@ class ResidentIdentity:
     subagent_id: str
     scoped_session_id: str
     degradation_reason: str = ""
-    scoped_session_id_full: str = ""
-    canon_version: str = ""
+    scoped_session_id_full: str = field(default="", compare=False)
+    canon_version: str = field(default="", compare=False)
+    legacy_scoped_session_id: str = field(default="", compare=False)
+    legacy_scoped_session_id_full: str = field(default="", compare=False)
 
 
 def _valid_token(val: object) -> bool:
@@ -91,31 +97,44 @@ def _valid_optional_str(val: object) -> bool:
     return all((isinstance(val, str), any((not val, _valid_token(val)))))
 
 
-def _hmac_scoped(secret: bytes, parts: list[str]) -> tuple[str, str, str]:
-    """Возвращает `(scoped_id, full_64_hex, canon_version)` с поддержкой dual-run/enforce."""
-    if is_canon_hash_enforce_enabled():
-        framed = f"{CANON_VERSION}\0resident_identity\0".encode("utf-8") + canonical_bytes(parts)
-        full = hmac.new(secret, framed, hashlib.sha256).hexdigest()
-        return full, full, CANON_VERSION
+def _hmac_scoped(secret: bytes, parts: list[str]) -> tuple[str, str, str, str, str]:
+    """Возвращает `(active_id, full_64_hex, canon_version, legacy_32, legacy_64)`."""
     legacy_payload = json.dumps(parts, separators=(",", ":"), ensure_ascii=True).encode("ascii")
     legacy_full = hmac.new(secret, legacy_payload, hashlib.sha256).hexdigest()
+    legacy_short = legacy_full[:32]
+    if is_canon_hash_enforce_enabled():
+        canon_full = domain_hmac(secret, "resident_identity", parts)
+        return canon_full, canon_full, CANON_VERSION, legacy_short, legacy_full
     if is_canon_hash_dual_run_enabled():
-        framed = f"{CANON_VERSION}\0resident_identity\0".encode("utf-8") + canonical_bytes(parts)
-        return legacy_full[:32], hmac.new(secret, framed, hashlib.sha256).hexdigest(), CANON_VERSION
-    return legacy_full[:32], legacy_full, ""
+        canon_full = domain_hmac(secret, "resident_identity", parts)
+        return legacy_short, canon_full, CANON_VERSION, legacy_short, legacy_full
+    return legacy_short, legacy_full, "", legacy_short, legacy_full
+
+
+def _legacy_identity_ids(identity: ResidentIdentity) -> tuple[str, str]:
+    leg32 = identity.legacy_scoped_session_id
+    leg64 = identity.legacy_scoped_session_id_full
+    if not (leg32 or leg64 or identity.canon_version):
+        leg32 = identity.scoped_session_id
+        leg64 = identity.scoped_session_id_full if len(identity.scoped_session_id_full) == 64 else ""
+    return leg32, leg64
+
+
+def _real_identity_ids(identity: ResidentIdentity, *, use_enforce: bool) -> tuple[str, ...]:
+    canon_ok = identity.canon_version == CANON_VERSION and len(identity.scoped_session_id_full) == 64
+    canon_64 = identity.scoped_session_id_full if canon_ok else ""
+    leg32, leg64 = _legacy_identity_ids(identity)
+    raw = (canon_64, leg32, leg64) if use_enforce else (leg32, leg64, canon_64, identity.scoped_session_id)
+    return tuple(v for v in raw if v)
 
 
 def matches_scoped_session_id(stored_id: str, identity: ResidentIdentity, *, enforce: bool | None = None) -> bool:
-    """Dual-read сопоставление: полный 64-hex и compat-префикс 32-hex."""
-    if not stored_id:
+    """Dual-read сопоставление реальных ID (canon-64, legacy-32, legacy-64); никогда не матчит canon[:32]."""
+    if not isinstance(stored_id, str) or not stored_id:  # pyright: ignore[reportUnnecessaryIsInstance]
         return False
     use_enforce = is_canon_hash_enforce_enabled() if enforce is None else bool(enforce)
-    full = identity.scoped_session_id_full or identity.scoped_session_id
-    if use_enforce:
-        return len(stored_id) == 64 and hmac.compare_digest(stored_id, full)
-    if hmac.compare_digest(stored_id, full) or hmac.compare_digest(stored_id, identity.scoped_session_id):
-        return True
-    return len(stored_id) == 32 and len(full) == 64 and hmac.compare_digest(stored_id, full[:32])
+    candidates = _real_identity_ids(identity, use_enforce=use_enforce)
+    return any(safe_compare_digest(stored_id, candidate) for candidate in candidates)
 
 
 def _ephemeral_identity(inputs: IdentityInputs, principal: str, conversation_id: str, reason: str) -> ResidentIdentity:
@@ -151,8 +170,8 @@ def is_pck_v1_enabled() -> bool:
 def _zero_canon_identity(inputs: IdentityInputs, principal: str, conv: str, keyed: bool) -> ResidentIdentity:
     """Keyed Zero-Canon (kill-switch ON, валидный chat_id) либо 100% legacy эфемерная идентичность."""
     if keyed and is_zero_canon_keyed_resident_enabled():
-        sid, full, ver = _hmac_scoped(inputs.secret, ["zc_v1", inputs.scope, principal, inputs.subagent_id, inputs.review_profile, conv])
-        return ResidentIdentity(principal, conv, False, "", inputs.turn_id, inputs.scope, inputs.subagent_id, sid, "zero_canon_keyed", full, ver)
+        sid, full, ver, leg32, leg64 = _hmac_scoped(inputs.secret, ["zc_v1", inputs.scope, principal, inputs.subagent_id, inputs.review_profile, conv])
+        return ResidentIdentity(principal, conv, False, "", inputs.turn_id, inputs.scope, inputs.subagent_id, sid, "zero_canon_keyed", full, ver, leg32, leg64)
     return _ephemeral_identity(inputs, principal, conv, "zero_canon_ephemeral")
 
 
@@ -163,8 +182,8 @@ def _no_chat_identity(inputs: IdentityInputs, principal: str) -> ResidentIdentit
     if not (pck_ok and is_pck_v1_enabled()):
         return _ephemeral_identity(inputs, principal, "", "missing_or_invalid_chat_id")
     pck = cast(str, raw_pck)
-    sid, full, ver = _hmac_scoped(inputs.secret, ["pck_v1", inputs.scope, principal, inputs.subagent_id, inputs.review_profile, pck])
-    return ResidentIdentity(principal, "", False, derive_pck_digest(inputs.secret, pck), inputs.turn_id, inputs.scope, inputs.subagent_id, sid, "pck_v1_affinity", full, ver)
+    sid, full, ver, leg32, leg64 = _hmac_scoped(inputs.secret, ["pck_v1", inputs.scope, principal, inputs.subagent_id, inputs.review_profile, pck])
+    return ResidentIdentity(principal, "", False, derive_pck_digest(inputs.secret, pck), inputs.turn_id, inputs.scope, inputs.subagent_id, sid, "pck_v1_affinity", full, ver, leg32, leg64)
 
 
 def resolve_resident_identity(inputs: IdentityInputs) -> ResidentIdentity:
@@ -182,8 +201,8 @@ def resolve_resident_identity(inputs: IdentityInputs) -> ResidentIdentity:
         return _no_chat_identity(inputs, principal)
     raw_cache = inputs.request.get("prompt_cache_key")
     cache_key = derive_pck_digest(inputs.secret, raw_cache) if isinstance(raw_cache, str) and raw_cache else ""
-    sid, full, ver = _hmac_scoped(inputs.secret, [inputs.scope, principal, inputs.subagent_id, conv])
-    return ResidentIdentity(principal, conv, False, cache_key, inputs.turn_id, inputs.scope, inputs.subagent_id, sid, "", full, ver)
+    sid, full, ver, leg32, leg64 = _hmac_scoped(inputs.secret, [inputs.scope, principal, inputs.subagent_id, conv])
+    return ResidentIdentity(principal, conv, False, cache_key, inputs.turn_id, inputs.scope, inputs.subagent_id, sid, "", full, ver, leg32, leg64)
 
 
 def _identity_config(adapter: Any) -> tuple[bytes, str, bool, bool]:

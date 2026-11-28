@@ -13,6 +13,7 @@ from core import compile_model_records as records
 from core.backend_adapter import FleetViolation, build_catalog
 from core.canonical_hash import canonical_bytes
 from core.catalog_routes import compile_model_routing, provider_route, provider_routing
+from core.hash_dual_run import is_canon_hash_enforce_enabled
 from core.routing_schema import RoutingDocument, route_owner_key
 
 Candidate: TypeAlias = tuple[records.ManifestLike, Mapping[str, Any]]
@@ -54,9 +55,17 @@ class CompileState:
     warnings: list[str] = field(default_factory=list)
 
 
+def _legacy_canonical_json(value: object) -> bytes:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode()
+
+
 def canonical_json(value: object) -> bytes:
-    """Сохраняет точный UTF-8 канон хэшей через `core/canonical_hash`."""
-    return canonical_bytes(value)
+    """Сохраняет точный UTF-8 канон существующих хэшей; `canon-bridge/v1` только при enforce."""
+    if is_canon_hash_enforce_enabled():
+        return canonical_bytes(value)
+    return _legacy_canonical_json(value)
 
 
 def render_fleet_json(fleet: Mapping[str, Any]) -> bytes:

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os.path
 import threading
 import time
@@ -16,7 +17,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import cast, final
 
-from core.canonical_hash import canonical_bytes, has_lone_surrogate
+from core.canonical_hash import has_lone_surrogate
 from core.continuity_anchor_policy import (
     PostTurnAnchorIndex,
     build_post_turn_anchor_key,
@@ -92,9 +93,24 @@ def _canon_message(msg: object) -> dict[str, object]:
     return out
 
 
+def _legacy_digest_payload(payload: dict[str, object]) -> str:
+    raw = json.dumps(
+        payload,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
+
+
 def _digest_dual(canon: list[dict[str, object]], scope: str) -> DualDigestResult:
-    payload = {"scope": scope, "messages": canon}
-    return compute_dual_digest("session_continuity", payload, lambda: hashlib.sha256(canonical_bytes(payload)).hexdigest())
+    payload: dict[str, object] = {"scope": scope, "messages": canon}
+    return compute_dual_digest(
+        "session_continuity",
+        payload,
+        lambda: _legacy_digest_payload(payload),
+    )
 
 
 def _digest(canon: list[dict[str, object]], scope: str) -> str:

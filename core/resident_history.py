@@ -60,7 +60,7 @@ _JSON_DECODER = json.JSONDecoder()
 
 
 def _sorted_json(value: object) -> str:
-    return canonical_text(value)
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def _canonical_arguments(raw: object) -> object:
@@ -74,7 +74,7 @@ def _canonical_arguments(raw: object) -> object:
         return raw
     try:
         return _sorted_json(parsed)
-    except (ValueError, TypeError, RecursionError):
+    except RecursionError:
         return raw
 
 
@@ -93,18 +93,20 @@ def _canonical_call(call: object) -> object:
     return clone
 
 
-def _canonical_payload(payload: object) -> str | None:
+def _canonical_payload(payload: object, *, use_canon_v1: bool = False) -> str | None:
     arguments = cast(dict[str, object], payload).get("arguments") if isinstance(payload, dict) else None
     if not isinstance(arguments, dict):
         return None
+    errs: tuple[type[Exception], ...] = (ValueError, TypeError, RecursionError) if use_canon_v1 else (RecursionError,)
     try:
-        cast(dict[str, object], payload)["arguments"] = cast(object, json.loads(_sorted_json(arguments)))
+        encoded = canonical_text(arguments) if use_canon_v1 else _sorted_json(arguments)
+        cast(dict[str, object], payload)["arguments"] = cast(object, json.loads(encoded))
         return json.dumps(payload, ensure_ascii=False)
-    except (ValueError, TypeError, RecursionError):
+    except errs:
         return None
 
 
-def _parse_tool_call_at(text: str, start: int) -> tuple[str, int] | None:
+def _parse_tool_call_at(text: str, start: int, *, use_canon_v1: bool = False) -> tuple[str, int] | None:
     """JSON-aware разбор тела `<tool_call>` с позиции `start`: (канонический блок, конец) либо `None`."""
     while start < len(text) and text[start].isspace():
         start += 1
@@ -116,16 +118,16 @@ def _parse_tool_call_at(text: str, start: int) -> tuple[str, int] | None:
         end += 1
     if not text.startswith(_TOOL_CALL_CLOSE, end):
         return None
-    body = _canonical_payload(payload)
+    body = _canonical_payload(payload, use_canon_v1=use_canon_v1)
     return None if body is None else (f"{_TOOL_CALL_OPEN}{body}{_TOOL_CALL_CLOSE}", end + len(_TOOL_CALL_CLOSE))
 
 
-def _canonicalize_tool_calls_text(text: str) -> str:
+def _canonicalize_tool_calls_text(text: str, *, use_canon_v1: bool = False) -> str:
     """Канонизирует `arguments` во всех неэкранированных `<tool_call>{json}</tool_call>`; чужой текст не трогает."""
     out: list[str] = []
     pos = 0
     while (idx := text.find(_TOOL_CALL_OPEN, pos)) != -1:
-        parsed = None if text[idx - 1 : idx] == "\\" else _parse_tool_call_at(text, idx + len(_TOOL_CALL_OPEN))
+        parsed = None if text[idx - 1 : idx] == "\\" else _parse_tool_call_at(text, idx + len(_TOOL_CALL_OPEN), use_canon_v1=use_canon_v1)
         if parsed is None:
             out.append(text[pos : idx + len(_TOOL_CALL_OPEN)])
             pos = idx + len(_TOOL_CALL_OPEN)
@@ -148,7 +150,7 @@ def _canonical_item_digest(item: TranscriptItem) -> str:
 
 def _canon_v1_item_digest(item: TranscriptItem) -> str:
     """`canon-bridge/v1` domain digest одного элемента транскрипта."""
-    text = _canonicalize_tool_calls_text(item.text) if item.role == "assistant" else item.text
+    text = _canonicalize_tool_calls_text(item.text, use_canon_v1=True) if item.role == "assistant" else item.text
     return domain_hash(
         "resident_history_item",
         {"role": item.role, "origin_role": item.origin_role, "text": text},
@@ -177,9 +179,21 @@ def render_delta_prompt(items: tuple[TranscriptItem, ...]) -> str:
     return "\n\n".join(_render_delta_item(item, bare_tool_results) for item in items)
 
 
+def _compute_v1_digests(items: tuple[TranscriptItem, ...]) -> tuple[str, tuple[str, ...]]:
+    use_enforce = is_canon_hash_enforce_enabled()
+    if not (use_enforce or is_canon_hash_dual_run_enabled()):
+        return "", ()
+    try:
+        return CANON_VERSION, tuple(_canon_v1_item_digest(item) for item in items)
+    except (ValueError, TypeError, RecursionError):
+        if use_enforce:
+            raise
+        return "", ()
+
+
 def _base_state(envelope: ResidentTurnEnvelope) -> CommittedSessionState:
     items = envelope.rpc.items if envelope.rpc else ()
-    v1_on = is_canon_hash_dual_run_enabled() or is_canon_hash_enforce_enabled()
+    canon_ver, canon_v1 = _compute_v1_digests(items)
     return CommittedSessionState(
         "",
         0,
@@ -195,8 +209,8 @@ def _base_state(envelope: ResidentTurnEnvelope) -> CommittedSessionState:
         tuple(item.digest for item in items),
         tuple(_canonical_item_digest(item) for item in items),
         is_warm_delta_integrity_enabled(),
-        CANON_VERSION if v1_on else "",
-        tuple(_canon_v1_item_digest(item) for item in items) if v1_on else (),
+        canon_ver,
+        canon_v1,
     )
 
 
@@ -286,17 +300,26 @@ def _plan_ephemeral_or_images(committed: CommittedSessionState | None, envelope:
     return result
 
 
-def _select_warm_digests(
-    committed: CommittedSessionState, next_base: CommittedSessionState
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    if is_canon_hash_enforce_enabled():
-        return next_base.canon_v1_digests, committed.canon_v1_digests
-    if committed.canon_v1_digests and next_base.canon_v1_digests:
-        return next_base.canon_v1_digests, committed.canon_v1_digests
+def _has_aligned_canon_v1(state: CommittedSessionState) -> bool:
+    return state.canon_version == CANON_VERSION and bool(state.item_digests) and len(state.canon_v1_digests) == len(state.item_digests)
+
+
+def _legacy_warm_digests(committed: CommittedSessionState, next_base: CommittedSessionState) -> tuple[tuple[str, ...], tuple[str, ...]]:
     use_canon = (next_base.integrity_enabled or committed.integrity_enabled) and bool(committed.canonical_digests)
-    incoming = next_base.canonical_digests if use_canon else next_base.item_digests
-    known = committed.canonical_digests if use_canon else committed.item_digests
-    return incoming, known
+    return (next_base.canonical_digests, committed.canonical_digests) if use_canon else (next_base.item_digests, committed.item_digests)
+
+
+def _select_warm_digests(committed: CommittedSessionState, next_base: CommittedSessionState) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    if not is_canon_hash_enforce_enabled():
+        return _legacy_warm_digests(committed, next_base)
+    c_ok, n_ok = _has_aligned_canon_v1(committed), _has_aligned_canon_v1(next_base)
+    if (committed.canon_v1_digests and not c_ok) or (next_base.canon_v1_digests and not n_ok):
+        return (), ()
+    if c_ok and n_ok:
+        return next_base.canon_v1_digests, committed.canon_v1_digests
+    if not committed.canon_version and not committed.canon_v1_digests:
+        return _legacy_warm_digests(committed, next_base)
+    return (), ()
 
 
 def _plan_warm(committed: CommittedSessionState | None, envelope: ResidentTurnEnvelope, next_base: CommittedSessionState, slot_bound: SlotBinding) -> HistoryPlan:
@@ -342,6 +365,22 @@ def plan_history_transition(
         else:
             result = _plan_warm(committed, envelope, next_base, cast(SlotBinding, slot_bound))
     return result
+
+
+def _next_canon_v1(
+    state: CommittedSessionState, item: TranscriptItem | None, keep: int | None = None
+) -> tuple[str, tuple[str, ...]]:
+    if state.canon_version != CANON_VERSION or len(state.canon_v1_digests) != len(state.item_digests):
+        return "", ()
+    if item is None:
+        return CANON_VERSION, state.canon_v1_digests
+    try:
+        digest = _canon_v1_item_digest(item)
+    except (ValueError, TypeError, RecursionError):
+        if is_canon_hash_enforce_enabled():
+            raise
+        return "", ()
+    return CANON_VERSION, state.canon_v1_digests[:keep] + (digest,)
 
 
 class ResidentHistoryTracker:
@@ -407,8 +446,7 @@ class ResidentHistoryTracker:
             if state:
                 extra = (assistant_item.digest,) if assistant_item else ()
                 canon_extra = (_canonical_item_digest(assistant_item),) if assistant_item else ()
-                v1_active = state.canon_version == CANON_VERSION
-                v1_extra = (_canon_v1_item_digest(assistant_item),) if (assistant_item and v1_active) else ()
+                v1_ver, v1_digests = _next_canon_v1(state, assistant_item)
                 digests = state.item_digests + extra
                 if digests:
                     self._states[key] = replace(
@@ -417,7 +455,8 @@ class ResidentHistoryTracker:
                         generation=slot_binding.generation,
                         item_digests=digests,
                         canonical_digests=state.canonical_digests + canon_extra,
-                        canon_v1_digests=state.canon_v1_digests + v1_extra if v1_active else (),
+                        canon_version=v1_ver,
+                        canon_v1_digests=v1_digests,
                     )
                     self._has_assistant[key] = bool(assistant_item)
                     self._states.move_to_end(key)
@@ -436,15 +475,12 @@ class ResidentHistoryTracker:
                 return False
             replace_last = bool(self._has_assistant.get(key)) and bool(state.item_digests)
             keep = -1 if replace_last else None
-            v1_digests = (
-                state.canon_v1_digests[:keep] + (_canon_v1_item_digest(assistant_item),)
-                if state.canon_version == CANON_VERSION
-                else state.canon_v1_digests
-            )
+            v1_ver, v1_digests = _next_canon_v1(state, assistant_item, keep)
             self._states[key] = replace(
                 state,
                 item_digests=state.item_digests[:keep] + (assistant_item.digest,),
                 canonical_digests=state.canonical_digests[:keep] + (_canonical_item_digest(assistant_item),),
+                canon_version=v1_ver,
                 canon_v1_digests=v1_digests,
             )
             self._has_assistant[key] = True

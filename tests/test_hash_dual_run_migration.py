@@ -64,28 +64,41 @@ def test_dynamic_flags_defaults_precedence_and_corrupt_fail_closed(
 
 def test_dual_digest_lifecycle_and_mismatch_callback() -> None:
     seen: list[hash_dual_run.DualDigestResult] = []
-    payload, leg = {"messages": _MSGS}, _sha("legacy-v0-bytes")
-    compute = hash_dual_run.compute_dual_digest
-    matches = hash_dual_run.matches_dual_digest
-    r0 = compute("chat.head", payload, lambda: leg, dual_run=False, enforce=False)
-    assert r0.active_digest == leg and not r0.canon_digest and not r0.mismatch
-    r1 = compute(
+    payload = {"messages": _MSGS}
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    exact_leg, drift_leg = _sha(raw), _sha("legacy-v0-bytes")
+    compute, matches = (
+        hash_dual_run.compute_dual_digest,
+        hash_dual_run.matches_dual_digest,
+    )
+    r0 = compute("chat.head", payload, lambda: exact_leg, dual_run=False, enforce=False)
+    assert r0.active_digest == exact_leg and not r0.canon_digest and not r0.mismatch
+    r_same = compute(
         "chat.head",
         payload,
-        lambda: leg,
+        lambda: exact_leg,
         dual_run=True,
         enforce=False,
         on_mismatch=seen.append,
     )
-    assert r1.active_digest == leg and r1.canon_version == CANON_VERSION
+    assert not r_same.mismatch and seen == []
+    r1 = compute(
+        "chat.head",
+        payload,
+        lambda: drift_leg,
+        dual_run=True,
+        enforce=False,
+        on_mismatch=seen.append,
+    )
+    assert r1.active_digest == drift_leg and r1.canon_version == CANON_VERSION
     assert r1.mismatch and seen == [r1]
-    assert matches(leg, "", leg, r1.canon_digest, enforce=False)
-    r2 = compute("chat.head", payload, lambda: leg, dual_run=True, enforce=True)
-    assert r2.active_digest == r1.canon_digest
-    assert not matches(leg, "", leg, r2.canon_digest, enforce=True)
-    assert matches(leg, r1.canon_digest, leg, r2.canon_digest, enforce=True)
-    assert matches(leg, r2.canon_digest, leg, r1.canon_digest, enforce=False)
-    assert matches(leg, r2.canon_digest, leg, "", enforce=False)
+    assert matches(drift_leg, "", drift_leg, r1.canon_digest, enforce=False)
+    r2 = compute("chat.head", payload, lambda: drift_leg, dual_run=False, enforce=True)
+    assert r2.active_digest == r1.canon_digest and r2.legacy_digest == drift_leg
+    assert matches(drift_leg, "", drift_leg, r2.canon_digest, enforce=True)
+    assert not matches(drift_leg, r1.canon_digest, drift_leg, "0" * 64, enforce=True)
+    assert matches(drift_leg, r1.canon_digest, drift_leg, r2.canon_digest, enforce=True)
+    assert matches(drift_leg, r2.canon_digest, drift_leg, "", enforce=False)
 
 
 def _persisted_cases() -> list[tuple[str, str, Any, str]]:
@@ -114,31 +127,21 @@ def test_persisted_state_migration_zero_invalidation_a9(
 ) -> None:
     path = tmp_path / "state" / rel
     path.parent.mkdir(parents=True, exist_ok=True)
-    doc = {"legacy_digest": legacy, "canon_digest": "", "canon_version": ""}
-    _ = path.write_text(json.dumps(doc), encoding="utf-8")
+    _ = path.write_text(
+        json.dumps({"leg": legacy, "can": "", "ver": ""}), encoding="utf-8"
+    )
     stored: dict[str, str] = json.loads(path.read_text(encoding="utf-8"))
-    dual = hash_dual_run.compute_dual_digest(
-        domain, payload, lambda: legacy, dual_run=True
-    )
-    assert hash_dual_run.matches_dual_digest(
-        stored["legacy_digest"],
-        stored["canon_digest"],
-        legacy,
-        dual.canon_digest,
-        enforce=False,
-    )
-    stored.update(canon_digest=dual.canon_digest, canon_version=dual.canon_version)
+    comp, match = hash_dual_run.compute_dual_digest, hash_dual_run.matches_dual_digest
+    dual = comp(domain, payload, lambda: legacy, dual_run=True)
+    assert match(stored["leg"], stored["can"], legacy, dual.canon_digest, enforce=False)
+    stored.update(can=dual.canon_digest, ver=dual.canon_version)
     _ = path.write_text(json.dumps(stored), encoding="utf-8")
     up: dict[str, str] = json.loads(path.read_text(encoding="utf-8"))
-    enf = hash_dual_run.compute_dual_digest(
-        domain, payload, lambda: legacy, dual_run=True, enforce=True
+    enf = comp(domain, payload, lambda: legacy, dual_run=False, enforce=True)
+    assert match(
+        up["leg"], up["can"], enf.legacy_digest, enf.canon_digest, enforce=True
     )
-    assert hash_dual_run.matches_dual_digest(
-        up["legacy_digest"], up["canon_digest"], legacy, enf.canon_digest, enforce=True
-    )
-    assert hash_dual_run.matches_dual_digest(
-        up["legacy_digest"], up["canon_digest"], legacy, "", enforce=False
-    )
+    assert match(up["leg"], up["can"], legacy, "", enforce=False)
 
 
 def _resident_env(items: tuple[TranscriptItem, ...]) -> ResidentTurnEnvelope:
@@ -211,14 +214,17 @@ def test_resident_identity_64_hex_and_32_hex_compat_dual_read(
     )
     assert match(leg.scoped_session_id, dual, enforce=False)
     assert match(dual.scoped_session_id_full, dual, enforce=False)
-    _set_mode(monkeypatch, True, True)
+    assert not match(dual.scoped_session_id_full[:32], dual, enforce=False)
+    _set_mode(monkeypatch, False, True)
     enf = resolve(inp)
     assert (
         len(enf.scoped_session_id) == 64
         and enf.scoped_session_id == dual.scoped_session_id_full
+        and enf.legacy_scoped_session_id == leg.scoped_session_id
     )
     assert match(enf.scoped_session_id, enf, enforce=True)
-    assert not match(leg.scoped_session_id, enf, enforce=True)
+    assert match(leg.scoped_session_id, enf, enforce=True)
+    assert not match(enf.scoped_session_id[:32], enf, enforce=True)
 
 
 _Profile = tuple[dict[str, str], dict[str, str], tuple[str, ...], str, bool, int | None]

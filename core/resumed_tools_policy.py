@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import cast
 
-from core.canonical_hash import canonical_bytes, domain_hash
+from core.canonical_hash import domain_hash
+from core.hash_dual_run import DualDigestResult, compute_dual_digest
 from core.prompt_rendering import TOOL_CALL_FORMAT_LINE, escape_role_delimiters
 
 
@@ -27,6 +28,34 @@ def _tools_payload(
     }
 
 
+def _legacy_tools_fingerprint(payload: dict[str, object]) -> str:
+    canonical = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def compute_tools_fingerprint_dual(
+    tools: list[dict[str, object]] | None,
+    tool_choice: object = None,
+    *,
+    has_attachments: bool = False,
+    attachment_tool: str | None = None,
+) -> DualDigestResult:
+    """Return legacy and/or `canon-bridge/v1` dual digest of the tools contract."""
+    payload = _tools_payload(
+        tools,
+        tool_choice,
+        has_attachments=has_attachments,
+        attachment_tool=attachment_tool,
+    )
+    return compute_dual_digest(
+        "tools_fingerprint",
+        payload,
+        lambda: _legacy_tools_fingerprint(payload),
+    )
+
+
 def compute_tools_fingerprint(
     tools: list[dict[str, object]] | None,
     tool_choice: object = None,
@@ -35,13 +64,12 @@ def compute_tools_fingerprint(
     attachment_tool: str | None = None,
 ) -> str:
     """Return a stable digest of every input that affects the tools prompt."""
-    payload = _tools_payload(
+    return compute_tools_fingerprint_dual(
         tools,
         tool_choice,
         has_attachments=has_attachments,
         attachment_tool=attachment_tool,
-    )
-    return hashlib.sha256(canonical_bytes(payload)).hexdigest()
+    ).active_digest
 
 
 def compute_tools_fingerprint_canon(

@@ -18,6 +18,7 @@ This module implements a strict Python-only canonicalizer explicitly named
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import os.path
@@ -45,7 +46,7 @@ def validate_no_surrogates(text: str) -> str:
 
 def canonical_str(text: str) -> str:
     """Validate against lone surrogates and normalize `text` to Unicode NFC."""
-    return unicodedata.normalize("NFC", validate_no_surrogates(str(text)))
+    return unicodedata.normalize("NFC", validate_no_surrogates(text))
 
 
 def _normalize_number(value: int | float) -> int | float:
@@ -147,6 +148,20 @@ def domain_hash(
     norm_domain = _validate_domain_label(domain, "domain")
     prefix = f"{norm_version}\0{norm_domain}\0".encode("utf-8")
     return hashlib.sha256(prefix + canonical_bytes(value)).hexdigest()
+
+
+def domain_hmac(
+    secret: bytes,
+    domain: str,
+    value: Any,
+    *,
+    version: str = CANON_VERSION,
+) -> str:
+    """Compute a full 64-hex HMAC-SHA256 domain-separated digest of `value`."""
+    norm_version = _validate_domain_label(version, "version")
+    norm_domain = _validate_domain_label(domain, "domain")
+    prefix = f"{norm_version}\0{norm_domain}\0".encode("utf-8")
+    return hmac.new(secret, prefix + canonical_bytes(value), hashlib.sha256).hexdigest()
 
 
 def normalize_cwd(path: str) -> str:
