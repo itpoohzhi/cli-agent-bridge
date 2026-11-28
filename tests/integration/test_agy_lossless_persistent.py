@@ -82,6 +82,7 @@ def _run_context(
     script: Path,
     *,
     resume_base_idx: int = 0,
+    zero_canon: bool = False,
 ) -> None:
     guard = getattr(run, "_lossless_guard")
     env = os.environ.copy()
@@ -93,7 +94,7 @@ def _run_context(
 
     ctx = RunSpawnContext(
         pool, cfg, cmd, str(script.parent), env, "stub", "high", "plan",
-        True, "", None, "chat", spawn, lambda: None,
+        zero_canon, "", None, "chat", spawn, lambda: None,
         resume_base_idx=resume_base_idx,
     )
     start_run_process(run, ctx)
@@ -189,6 +190,46 @@ def test_single_delivery_keeps_persistent_worker_alive(
         finally:
             again._persistent_turn_ok = True
             _finish(again)
+    finally:
+        pool.reconcile_disabled()
+
+
+def test_single_delivery_zero_canon_rotates_worker_after_turn_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGY_BRIDGE_PERSISTENT_WORKER_ENABLED", "true")
+    srv, cfg, script = _server(), _make_config(tmp_path), tmp_path / "stub.py"
+    script.write_text(STUB, encoding="utf-8")
+    pool = AgyPersistentWorkerPool()
+    run = _prepare(srv, cfg, "short")
+    try:
+        _run_context(run, cfg, pool, script, zero_canon=True)
+        try:
+            assert run._persistent_mode is True
+            assert run._persistent_reused is False
+            assert run._persistent_lease.max_turns == 1
+            pid = run.proc.pid
+            feed_run_stdin_or_lossless(run, feed_run_stdin)
+            got: list[str] = []
+            for line in iter_run_stdout_or_lossless(run, iter_run_stdout_lines):
+                got.append(line)
+                if json.loads(line).get("type") == "result":
+                    break
+            assert got
+            run._persistent_turn_ok = True
+        finally:
+            _finish(run)
+        assert run.proc.poll() is not None
+        again = _prepare(srv, cfg, "short")
+        _run_context(again, cfg, pool, script, resume_base_idx=1, zero_canon=True)
+        try:
+            assert again._persistent_mode is True
+            assert again._persistent_reused is False
+            assert again.proc.pid != pid
+        finally:
+            again._persistent_turn_ok = True
+            _finish(again)
+        assert again.proc.poll() is not None
     finally:
         pool.reconcile_disabled()
 
