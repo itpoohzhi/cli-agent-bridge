@@ -21,6 +21,8 @@ __all__: tuple[str, ...] = (
 _TOKEN_FIELDS: tuple[str, ...] = (
     "prompt_tokens", "completion_tokens", "cached_tokens", "cache_creation_tokens", "reasoning_tokens", "total_tokens",
 )
+_CLI_TRANSPORT_KINDS: frozenset[str] = frozenset(("cli", "cli-direct"))
+_CLI_ROUTE_FALLBACKS: frozenset[str] = frozenset(("cli-direct", "direct-cli", "cli-zero-canon"))
 
 
 @dataclass(frozen=True)
@@ -111,6 +113,27 @@ def _new_bucket(keys: Mapping[str, Any], with_status: bool = False) -> dict[str,
     return bucket
 
 
+def _is_cli_transport(record: Mapping[str, Any]) -> bool:
+    """AD-005: CLI-предикат — transport_kind ровно {cli, cli-direct}; без него только CLI route fallback."""
+    kind = record.get("transport_kind")
+    if isinstance(kind, str) and kind.strip():
+        return kind.strip() in _CLI_TRANSPORT_KINDS
+    route = record.get("route") or record.get("route_mode") or ""
+    return isinstance(route, str) and route.strip() in _CLI_ROUTE_FALLBACKS
+
+
+def _accumulate_status(bucket: dict[str, Any], record: Mapping[str, Any]) -> None:
+    """HTTP-статус приоритетен; CLI без статуса — unobserved, non-CLI — legacy error (F-20, AD-005)."""
+    status = normalize_status_code(record)
+    if status is None:
+        if not _is_cli_transport(record):
+            bucket["error_requests"] += 1
+        return
+    is_ok = 200 <= status < 400
+    bucket["ok_requests"] += int(is_ok)
+    bucket["error_requests"] += int(not is_ok)
+
+
 def _accumulate(
     bucket: dict[str, Any],
     record: Mapping[str, Any],
@@ -121,10 +144,7 @@ def _accumulate(
     if count_requests:
         bucket["requests"] += 1
     if with_status:
-        status = normalize_status_code(record)
-        is_ok = status is not None and 200 <= status < 400
-        bucket["ok_requests"] += int(is_ok)
-        bucket["error_requests"] += int(not is_ok)
+        _accumulate_status(bucket, record)
     for field in _TOKEN_FIELDS:
         bucket[field] += _as_int(record.get(field))
 

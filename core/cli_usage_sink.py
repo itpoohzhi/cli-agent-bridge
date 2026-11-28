@@ -1,7 +1,10 @@
 """Единый межпроцессно-безопасный JSONL-sink usage-телеметрии прямых терминальных CLI (fail-open).
 
-Opt-in (`BRIDGE_CLI_USAGE_SINK_ENABLED`), строгий allowlist скаляров, потолок строки, защита от симлинков,
-`flock` + ротация под локом. Любая ошибка записи → `False`, вызывающий процесс не падает.
+Opt-in (`BRIDGE_CLI_USAGE_SINK_ENABLED`), строгий allowlist скаляров, потолок строки, защита от симлинков.
+Общий постоянный `<target>.lock` (совместим с `cli_usage_sink_local.py`): bounded nonblocking `flock`
+(AD-003), открытие/ротация/append целевого файла строго под локом через закреплённый родительский
+`dir_fd` + `O_NOFOLLOW` + `fstat` (THREAT-001). Ошибка записи → `False`, вызывающий процесс не падает.
+Парсер — compatibility re-export из `core.cli_usage_payload` (AD-004).
 """
 
 from __future__ import annotations
@@ -10,29 +13,36 @@ import fcntl
 import json
 import math
 import os
+import pwd
 import re
+import stat
+import sys
+import tempfile
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Final
 
+from core.cli_usage_payload import (  # compatibility re-export (AD-004): один парсер на emitter и runner
+    CLI_USAGE_ALLOWLIST as CLI_USAGE_ALLOWLIST,
+    parse_cli_usage_payload as parse_cli_usage_payload,
+)
 from core.log_redaction import redact_log_text
 
 DEFAULT_CLI_USAGE_PATH: Final[str] = os.path.expanduser("~/.dsh/telemetry/cli-usage.jsonl")
 PATH_ENV: Final[str] = "BRIDGE_CLI_USAGE_LOG_PATH"
 ENABLED_ENV: Final[str] = "BRIDGE_CLI_USAGE_SINK_ENABLED"
+LOCK_BUDGET_ENV: Final[str] = "BRIDGE_CLI_USAGE_LOCK_BUDGET_S"
+LOCK_POLL_ENV: Final[str] = "BRIDGE_CLI_USAGE_LOCK_POLL_S"
 MAX_SINK_LINE_BYTES: Final[int] = 4096
 MAX_STR_CHARS: Final[int] = 256
+DEFAULT_LOCK_BUDGET_S: Final[float] = 0.025
+DEFAULT_LOCK_POLL_S: Final[float] = 0.005
 _TRUTHY: Final[frozenset[str]] = frozenset(("1", "true", "yes", "on"))
 _NOFOLLOW: Final[int] = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY: Final[int] = getattr(os, "O_DIRECTORY", 0)
 _CONTROL_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-
-CLI_USAGE_ALLOWLIST: Final[tuple[str, ...]] = (
-    "ts", "request_id", "model", "subagent_id", "subagent_role", "route", "backend_id",
-    "transport_kind", "stream", "http_status", "elapsed_ms", "prompt_tokens",
-    "completion_tokens", "total_tokens", "cached_tokens", "cache_creation_tokens",
-    "reasoning_tokens", "usage_present", "usage_missing_reason",
-)
 
 
 @dataclass(frozen=True)
@@ -77,15 +87,155 @@ def _write_all(fd: int, data: bytes) -> None:
         raise OSError("short write")
 
 
+def _is_under(path: str, directory: str) -> bool:
+    """Лежит ли `path` внутри `directory` (оба пути через realpath)."""
+    try:
+        real_dir = os.path.realpath(directory)
+        return os.path.commonpath([os.path.realpath(path), real_dir]) == real_dir
+    except (OSError, ValueError):
+        return False
+
+
+def _is_temp_path(path: str) -> bool:
+    """Лежит ли путь в системном временном каталоге (`tempfile.gettempdir()` или `/tmp`)."""
+    return any(_is_under(path, root) for root in (tempfile.gettempdir(), "/tmp", "/private/tmp"))
+
+
+def _in_test_context() -> bool:
+    """pytest или HOME во временном каталоге: боевая телеметрия запрещена (AD-003)."""
+    if os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules:
+        return True
+    home = os.environ.get("HOME", "")
+    return bool(home) and _is_temp_path(home)
+
+
+def _prod_dirs() -> list[str]:
+    """Боевые каталоги телеметрии: не-временный HOME и passwd-home (temp-HOME не маскирует настоящий)."""
+    homes: set[str] = set()
+    expanded = os.path.expanduser("~")
+    if expanded and not _is_temp_path(expanded):
+        homes.add(expanded)
+    try:
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+        if pw_dir:
+            homes.add(pw_dir)
+    except (KeyError, OSError):
+        pass
+    return [os.path.join(h, ".dsh", "telemetry") for h in homes]
+
+
+def _resolve_target(path: str | None) -> str:
+    """Аргумент > env > default; в pytest/temp-HOME default и боевые пути запрещены (AD-003)."""
+    explicit = path or os.environ.get(PATH_ENV)
+    resolved = os.path.expanduser(explicit or DEFAULT_CLI_USAGE_PATH)
+    if not _in_test_context():
+        return resolved
+    if not explicit or any(_is_under(resolved, d) for d in _prod_dirs()):
+        raise ValueError("cli-usage sink: production telemetry path forbidden under pytest/temp-HOME")
+    return resolved
+
+
+def _env_float(name: str, default: float) -> float:
+    """Неотрицательный конечный float из env; мусор/отрицательное значение → default."""
+    try:
+        value = float(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if math.isfinite(value) and value >= 0 else default
+
+
+def _acquire_lock(lock_fd: int) -> bool:
+    """Bounded nonblocking flock (AD-003): занятость → False, после deadline новых попыток нет.
+
+    Sleep эскалирует от poll/10 до poll/2.5 — плотная сетка передачи лока под конкуренцией
+    (замеры: хвостовая сетка 5 мс теряет записи на границе бюджета, 2 мс — без потерь);
+    каждый sleep ограничен remaining бюджетом.
+    """
+    budget = _env_float(LOCK_BUDGET_ENV, DEFAULT_LOCK_BUDGET_S)
+    poll = _env_float(LOCK_POLL_ENV, DEFAULT_LOCK_POLL_S) or DEFAULT_LOCK_POLL_S
+    deadline = time.monotonic() + budget
+    steps = iter((poll / 10, poll / 5, poll / 2.5))
+    while True:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(next(steps, poll / 2.5), remaining))
+
+
+def _safe_stat(st: os.stat_result) -> bool:
+    """Обычный файл, владелец — текущий euid, без жёстких ссылок (THREAT-001)."""
+    return stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and st.st_nlink == 1
+
+
+def _lstat_or_none(dir_fd: int, name: str) -> os.stat_result | None:
+    """lstat по basename относительно закреплённого родителя; отсутствие → None."""
+    try:
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _open_checked(name: str, flags: int, dir_fd: int) -> int:
+    """Открытие по basename: O_NOFOLLOW + fstat regular/uid/nlink + mode 0600 (THREAT-001)."""
+    try:
+        fd = os.open(name, flags | _NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+    except FileNotFoundError:
+        # macOS: конкурентный O_CREAT соседнего файла кратковременно даёт ENOENT; одна повторная попытка.
+        fd = os.open(name, flags | _NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not _safe_stat(st):
+            raise OSError("unsafe cli-usage file")
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _shift_archive(dir_fd: int, name: str, idx: int) -> None:
+    """Сдвинуть проверенный архив `.idx` в `.idx+1` (самый старый перезаписывается)."""
+    os.rename(f"{name}.{idx}", f"{name}.{idx + 1}", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
+
+def _rotate_if_needed(dir_fd: int, name: str, incoming: int, max_bytes: int, max_archives: int) -> None:
+    """Под локом: сдвинуть цепочку `.N-1 → .N … target → .1` через os.rename(dir_fd) (macOS)."""
+    st = _lstat_or_none(dir_fd, name)
+    if st is None:
+        return
+    if not _safe_stat(st):
+        raise OSError("unsafe cli-usage target")
+    if st.st_size == 0 or st.st_size + incoming <= max_bytes:
+        return
+    top = 0
+    while top < max_archives:
+        ast = _lstat_or_none(dir_fd, f"{name}.{top + 1}")
+        if ast is None:
+            break
+        if not _safe_stat(ast):
+            raise OSError("unsafe cli-usage archive")
+        top += 1
+    for idx in range(min(top, max_archives - 1), 0, -1):
+        _shift_archive(dir_fd, name, idx)
+    os.rename(name, f"{name}.1", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
+
 class CliUsageSink:
     """Конкурентно-безопасный fail-open JSONL-sink: `write(record) -> bool`."""
 
     def __init__(self, path: str | None = None, config: CliSinkConfig | None = None) -> None:
-        """Путь: аргумент > `BRIDGE_CLI_USAGE_LOG_PATH` > `DEFAULT_CLI_USAGE_PATH`."""
+        """Путь: аргумент > `BRIDGE_CLI_USAGE_LOG_PATH` > default; боевые пути в тестах под guard."""
         cfg = config or CliSinkConfig()
-        raw = path or os.environ.get(PATH_ENV) or DEFAULT_CLI_USAGE_PATH
-        self._path = os.path.expanduser(raw)
-        self._lock_path = self._path + ".lock"
+        self._path = _resolve_target(path)
+        self._parent = os.path.dirname(self._path)
+        self._name = os.path.basename(self._path)
+        self._lock_name = self._name + ".lock"
         self._max_bytes = cfg.max_bytes
         self._max_archives = cfg.max_archives
         self._env_flag = cfg.env_flag
@@ -95,12 +245,12 @@ class CliUsageSink:
         return os.environ.get(self._env_flag, "").strip().lower() in _TRUTHY
 
     def write(self, record: Mapping[str, Any]) -> bool:
-        """Дописать запись; `False` при выключенном флаге, переборе размера, симлинке или любой ошибке."""
+        """Дописать запись; `False` при выключенном флаге, переборе размера, занятом локе или ошибке."""
         if not self.is_enabled():
             return False
         try:
             line = self._encode(record)
-            if line is None or self._has_symlink():
+            if line is None:
                 return False
             self._append(line)
             return True
@@ -116,125 +266,23 @@ class CliUsageSink:
         data = (text + "\n").encode("utf-8")
         return data if len(data) <= MAX_SINK_LINE_BYTES else None
 
-    def _has_symlink(self) -> bool:
-        """THREAT-004: целевой файл или lock-файл — симлинк."""
-        return os.path.islink(self._path) or os.path.islink(self._lock_path)
-
     def _append(self, line: bytes) -> None:
-        """Под эксклюзивным flock: ротация по размеру и единый `os.write` в append-режиме."""
-        parent = os.path.dirname(self._path)
-        if parent:
-            os.makedirs(parent, mode=0o700, exist_ok=True)
-        lock_fd = os.open(self._lock_path, os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o600)
+        """Закреплённый родитель dir_fd; общий <target>.lock; open/rotate/write строго под локом."""
+        if self._parent:
+            os.makedirs(self._parent, mode=0o700, exist_ok=True)
+        dir_fd = os.open(self._parent or ".", os.O_RDONLY | _O_DIRECTORY | _NOFOLLOW)
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            self._rotate_if_needed(len(line))
-            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _NOFOLLOW
-            fd = os.open(self._path, flags, 0o600)
+            lock_fd = _open_checked(self._lock_name, os.O_RDWR | os.O_CREAT, dir_fd)
             try:
-                _write_all(fd, line)
+                if not _acquire_lock(lock_fd):
+                    raise OSError("cli-usage lock busy")
+                _rotate_if_needed(dir_fd, self._name, len(line), self._max_bytes, self._max_archives)
+                fd = _open_checked(self._name, os.O_WRONLY | os.O_CREAT | os.O_APPEND, dir_fd)
+                try:
+                    _write_all(fd, line)
+                finally:
+                    os.close(fd)
             finally:
-                os.close(fd)
+                os.close(lock_fd)  # закрытие fd освобождает flock; lock-файл никогда не удаляется
         finally:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            finally:
-                os.close(lock_fd)
-
-    def _rotate_if_needed(self, incoming: int) -> None:
-        """Сдвинуть цепочку `.N-1 → .N … path → .1`, если `size + incoming > max_bytes`."""
-        try:
-            size = os.stat(self._path).st_size
-        except FileNotFoundError:
-            return
-        if size == 0 or size + incoming <= self._max_bytes:
-            return
-        for idx in range(self._max_archives - 1, 0, -1):
-            src = f"{self._path}.{idx}"
-            if os.path.lexists(src):
-                os.replace(src, f"{self._path}.{idx + 1}")
-        os.replace(self._path, f"{self._path}.1")
-
-
-def _anthropic_usage(u: Mapping[str, Any]) -> dict[str, Any]:
-    """Anthropic: `input_tokens` без кэша → prompt = input + cache_read + cache_creation."""
-    inp, out = _num(u, "input_tokens"), _num(u, "output_tokens")
-    read, create = _num(u, "cache_read_input_tokens"), _num(u, "cache_creation_input_tokens")
-    return {
-        "prompt_tokens": inp + read + create, "completion_tokens": out,
-        "cached_tokens": read, "cache_creation_tokens": create,
-    }
-
-
-def _num(src: Mapping[str, Any], key: str) -> int:
-    """Неотрицательное целое из словаря (`bool`, нечисла и мусор → 0)."""
-    val = src.get(key)
-    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
-        return 0
-    return max(int(val), 0)
-
-
-def _openai_usage(u: Mapping[str, Any]) -> dict[str, Any]:
-    """OpenAI/`UsageReport`/codex: `prompt_tokens`/`input_tokens` уже включают кэш."""
-    det = u.get("prompt_tokens_details")
-    cdet = u.get("completion_tokens_details")
-    det, cdet = (det if isinstance(det, Mapping) else {}), (cdet if isinstance(cdet, Mapping) else {})
-    prompt = _num(u, "prompt_tokens") or _num(u, "input_tokens")
-    cached = _num(u, "cached_tokens") or _num(u, "cached_input_tokens") or _num(det, "cached_tokens")
-    reasoning = (
-        _num(u, "reasoning_tokens") or _num(u, "reasoning_output_tokens") or _num(cdet, "reasoning_tokens")
-    )
-    return {
-        "prompt_tokens": prompt,
-        "completion_tokens": _num(u, "completion_tokens") or _num(u, "output_tokens"),
-        "total_tokens": _num(u, "total_tokens"),
-        "cached_tokens": cached, "cache_creation_tokens": _num(u, "cache_creation_tokens"),
-        "reasoning_tokens": reasoning,
-    }
-
-
-def _normalize_usage(u: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Свести usage-словарь любого формата к каноническим полям; `None`, если токенов нет."""
-    anthropic = "cache_read_input_tokens" in u or "cache_creation_input_tokens" in u
-    out = _anthropic_usage(u) if anthropic else _openai_usage(u)
-    if not any(out.values()):
-        return None
-    if not out.get("total_tokens"):
-        out["total_tokens"] = out["prompt_tokens"] + out["completion_tokens"]
-    out["usage_present"] = True
-    return out
-
-
-def _from_object(obj: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Один JSON-объект: claude `result`, codex `turn.completed`, обёртка `{usage:{…}}` или плоский usage."""
-    inner = obj.get("usage")
-    source = inner if isinstance(inner, Mapping) else obj
-    result = _normalize_usage(source)
-    if result is None:
-        return None
-    for key in CLI_USAGE_ALLOWLIST:  # метаданные UsageReport верхнего уровня (model, request_id, …)
-        if key not in result and key in obj and not isinstance(obj[key], (dict, list)):
-            result[key] = obj[key]
-    duration = obj.get("duration_ms")
-    if "elapsed_ms" not in result and isinstance(duration, (int, float)) and not isinstance(duration, bool):
-        result["elapsed_ms"] = duration
-    return result
-
-
-def parse_cli_usage_payload(raw_text: str) -> dict[str, Any] | None:
-    """Разобрать плоский JSON либо NDJSON (`claude -p stream-json`, `codex exec --json`); `None` — usage нет."""
-    text = raw_text.strip()
-    candidates: list[Any] = []
-    try:
-        candidates.append(json.loads(text))
-    except ValueError:
-        for line in text.splitlines():
-            try:
-                candidates.append(json.loads(line))
-            except ValueError:
-                continue
-    found: dict[str, Any] | None = None
-    for obj in candidates:
-        parsed = _from_object(obj) if isinstance(obj, Mapping) else None
-        found = parsed or found  # последний usage-событие выигрывает (`result` / `turn.completed`)
-    return found
+            os.close(dir_fd)
