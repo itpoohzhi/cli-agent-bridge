@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import subprocess
 import tempfile
 import unittest
@@ -38,19 +40,19 @@ class TurnCancelAndGapTests(unittest.TestCase):
                 slot_release_fn=lambda: release_calls.append(1),
             )
             manager.register_child_pgid(
-                "turn-cancel-01",
+                turn.turn_id,
                 proc.pid,
                 pid=proc.pid,
                 command="python3 -c import time; time.sleep(60)",
             )
 
-            cancelled = manager.cancel_turn("turn-cancel-01", owner_token_hash="owner-1")
+            cancelled = manager.cancel_turn(turn.turn_id, owner_token_hash="owner-1")
             self.assertEqual(cancelled.status, "CANCELLED")
             proc.wait(timeout=3.0)
             self.assertIsNotNone(proc.returncode)
 
             # Second cancel and manual slot release must be idempotent no-ops
-            manager.cancel_turn("turn-cancel-01", owner_token_hash="owner-1")
+            manager.cancel_turn(turn.turn_id, owner_token_hash="owner-1")
             turn.release_slot_once()
             self.assertEqual(len(release_calls), 1)
         finally:
