@@ -20,11 +20,13 @@ from core.stdio_resident.claude_driver import ClaudeStreamJsonDriver
 from core.stdio_resident.demand_standby_pool import DemandStandbyPool, load_dynamic_config
 from core.stdio_resident.process_reaper import get_pgid_rss_bytes, get_process_start_time, terminate_process_group
 from core.stdio_resident.standby_pool_fsm import ProfileKey, StandbyAdapter, parse_limits
+from core.zero_canon_fs import read_gigarc_bool, resolve_hub_dynamic_config
 
-__all__ = ["BACKEND_ID", "ClaudeRunRequest", "ClaudeStandbyAdapter", "ClaudeWarmHandle",
-           "acquire_claude_run_proc", "encode_claude_stdin_prompt"]
+__all__ = ("BACKEND_ID", "EXCLUDE_DYNAMIC_PROMPT_ENV_KEY", "ClaudeRunRequest", "ClaudeStandbyAdapter", "ClaudeWarmHandle",
+           "acquire_claude_run_proc", "encode_claude_stdin_prompt")
 _log = logging.getLogger(__name__)
 BACKEND_ID = "claude-p-bridge"
+EXCLUDE_DYNAMIC_PROMPT_ENV_KEY = "BRIDGE_CLAUDE_ZC_EXCLUDE_DYNAMIC_SYSTEM_PROMPT_SECTIONS"
 _ENV_DIGEST_KEYS = ("ANTHROPIC_BASE_URL", "HTTPS_PROXY", "HTTP_PROXY", "NODE_EXTRA_CA_CERTS", "CLAUDE_CONFIG_DIR", "HOME")
 _BYTES_PER_MB = 1024 * 1024
 _ZC_ENV_EXACT = frozenset({
@@ -50,11 +52,16 @@ class ClaudeWarmHandle:
     start_time: str = ""
     stream_json_input: bool = True
 
+def _exclude_dynamic_system_prompt_sections() -> bool:
+    """F3 kill-switch: dynamic_config.json > process env > default True (битый конфиг -> True)."""
+    return read_gigarc_bool(EXCLUDE_DYNAMIC_PROMPT_ENV_KEY, resolve_hub_dynamic_config(), default=True)
+
 def _default_argv(claude_bin: str, profile: ProfileKey) -> list[str]:
     argv = [claude_bin, "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--include-partial-messages", "--model", profile.model, "--effort", profile.effort]
     if profile.is_zero_canon:
-        argv.extend(build_claude_zero_canon_flags(has_images=False))
+        argv.extend(build_claude_zero_canon_flags(
+            has_images=False, exclude_dynamic_system_prompt_sections=_exclude_dynamic_system_prompt_sections()))
     return [*argv, "--permission-mode", "bypassPermissions"]
 
 def _filter_zc_env(raw: Mapping[str, str]) -> dict[str, str]:
@@ -167,7 +174,8 @@ def _get_pool() -> DemandStandbyPool:
         return _pool
 def _req_digest(req: ClaudeRunRequest) -> str:
     env = req.child_env if req.child_env is not None else os.environ
-    parts = [env.get(k, "") for k in _ENV_DIGEST_KEYS] + ["\x1f", *req.cmd]
+    f3_bit = str(_exclude_dynamic_system_prompt_sections())  # THREAT-004: смена kill-switch меняет поколение слота
+    parts = [env.get(k, "") for k in _ENV_DIGEST_KEYS] + ["\x1f", f3_bit, *req.cmd]
     return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:16]
 def _once(fn: Callable[[], None]) -> Callable[[], None]:
     lock, done = threading.Lock(), [False]

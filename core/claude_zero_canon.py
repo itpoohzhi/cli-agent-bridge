@@ -161,6 +161,8 @@ def build_claude_zero_canon_flags(
     has_images: bool = False,
     profile: str = "strict",
     tools: str | None = None,
+    *,
+    exclude_dynamic_system_prompt_sections: bool = False,
 ) -> tuple[str, ...]:
     """Build Zero-Canon CLI flags for Claude subprocess invocation."""
     spec = get_claude_profile(profile)
@@ -170,6 +172,8 @@ def build_claude_zero_canon_flags(
     )
     if effective_tools is not None:
         flags.extend(("--tools", effective_tools))
+    if exclude_dynamic_system_prompt_sections:
+        flags.append("--exclude-dynamic-system-prompt-sections")
     return tuple(flags)
 
 
