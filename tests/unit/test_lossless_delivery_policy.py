@@ -244,3 +244,26 @@ def test_watchdog_respects_max_total_s_cap() -> None:
     assert fired.wait(1.0)
     assert watchdog.fire_count == 1
     watchdog.stop()
+
+
+@pytest.mark.parametrize(
+    "bad_ack",
+    [
+        '{"type":"result","is_error":true,"epoch":1}',
+        '{"type":"result","status":"error","epoch":1}',
+        '{"type":"result","status":"failed","epoch":1}',
+        '{"type":"result","subtype":"error_during_execution","epoch":1}',
+        '{"type":"result","error":"boom","epoch":1}',
+        "x" * 70_000,
+    ],
+)
+def test_parse_ack_event_rejects_error_and_oversized_lines(bad_ack: str) -> None:
+    assert parse_ack_event(bad_ack) == (False, None)
+
+
+def test_parse_ack_event_correlates_epoch_chunk_index_and_nonce() -> None:
+    ok_line = '{"type":"result","epoch":5,"chunk_index":2,"nonce":"n-7"}'
+    assert parse_ack_event(ok_line, expected_epoch=5, expected_chunk_index=2, expected_nonce="n-7") == (True, 5)
+    assert parse_ack_event(ok_line, expected_epoch=6, expected_chunk_index=2, expected_nonce="n-7")[0] is False
+    assert parse_ack_event(ok_line, expected_epoch=5, expected_chunk_index=1, expected_nonce="n-7")[0] is False
+    assert parse_ack_event(ok_line, expected_epoch=5, expected_chunk_index=2, expected_nonce="other")[0] is False

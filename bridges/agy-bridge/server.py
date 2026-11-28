@@ -257,21 +257,15 @@ from core.tool_emulation import (  # noqa: E402
     tools_protocol_section,
 )
 from core.tool_call_schema_policy import ToolCallLimitExceededError, build_tool_turn_error_body  # noqa: E402
+from core.agy_launch_policy import PolicyConfig, decide_launch  # noqa: E402
+from core.agy_path_guard import is_sensitive_path  # noqa: E402
 from core.agy_zero_canon import zero_canon_settings_cli_arg  # noqa: E402
 from core.cli_turn_flags import build_turn_cli_flags as _build_turn_cli_flags, format_print_timeout as _format_print_timeout  # noqa: E402
 from core.env_hot_reload import file_signature as _file_signature  # noqa: E402, F401
-
-ROOT = Path(__file__).resolve().parent
-HOME = Path.home()
-HOST = os.environ.get("AGY_BRIDGE_HOST", "127.0.0.1")
-AUTH_KEY = os.environ.get("AGY_BRIDGE_KEY", "").strip()
-LAUNCHER = os.environ.get(
-    "AGY_LAUNCHER", str(HOME / ".config" / "agy-launch" / "agy-cli.sh")
-)
+ROOT, HOME, HOST, AUTH_KEY = Path(__file__).resolve().parent, Path.home(), os.environ.get("AGY_BRIDGE_HOST", "127.0.0.1"), os.environ.get("AGY_BRIDGE_KEY", "").strip()
+LAUNCHER = os.environ.get("AGY_LAUNCHER", str(HOME / ".config" / "agy-launch" / "agy-cli.sh"))
 FLEET_PATH = Path(os.environ.get("AGY_BRIDGE_FLEET", "") or str(ROOT / "fleet.json"))
-ENV_MODEL = os.environ.get("AGY_BRIDGE_MODEL", "").strip()
-WORKSPACE = ROOT / "workspace"
-PRINT_TIMEOUT = os.environ.get("AGY_BRIDGE_PRINT_TIMEOUT", "0")
+ENV_MODEL, WORKSPACE, PRINT_TIMEOUT = os.environ.get("AGY_BRIDGE_MODEL", "").strip(), ROOT / "workspace", os.environ.get("AGY_BRIDGE_PRINT_TIMEOUT", "0")
 
 
 def _env_float(name: str, default: float, low: float, high: float) -> float:
@@ -5449,21 +5443,20 @@ class Run:
         self.tag = tag
         cli_mode = slot_and_session.resolve_cli_mode(mode)
         settings_arg = zero_canon_settings_cli_arg() if zero_canon else ""
+        pol_cfg = PolicyConfig(
+            skip_permissions_policy=os.environ.get("AGY_BRIDGE_SKIP_PERMISSIONS_POLICY", "scoped"),
+            restrict_tools_in_plan=os.environ.get("AGY_BRIDGE_RESTRICT_TOOLS_IN_PLAN", "").lower() in {"1", "true", "yes", "on"},
+        )
+        launch_dec = decide_launch(mode, cli_mode, zero_canon, pol_cfg)
         cmd = [
-            launcher,
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--dangerously-skip-permissions",
-            "--mode",
-            cli_mode,
-            "--model",
-            model,
-            *effort_cli_args(effort),
+            launcher, "--input-format", "stream-json", "--output-format", "stream-json",
+            *(["--dangerously-skip-permissions"] if launch_dec.skip_permissions else []),
+            "--mode", cli_mode, "--model", model, *effort_cli_args(effort),
             "--print-timeout=" + _format_print_timeout(PRINT_TIMEOUT),
             *_build_turn_cli_flags(cli_mode, zero_canon=zero_canon),
         ]
+        if launch_dec.restrict_tools:
+            cmd += ["--tools", ""]
         if zero_canon:
             cmd += ["--settings", settings_arg]
         # Изображения хода: каталог файлов отдельным аргументом, cwd не подменяется.
@@ -7637,6 +7630,12 @@ class Handler(BaseHTTPRequestHandler):
                 req.get("extra_body") if isinstance(req.get("extra_body"), dict) else {}
             )
             cwd, cwd_invalid = normalize_request_cwd(extra.get("cwd"), CWD_MAX_LEN, _log)
+            if cwd:
+                _s_roots = tuple(str(Path.home() / d) for d in (".dsh", ".hermes", ".openclaw", ".claude", ".codex", ".gemini", ".zcode", ".config/opencode", ".config/agy-launch", ".config/cli-agent-bridge", ".config/muse"))
+                _sens, _s_why = is_sensitive_path(os.path.realpath(cwd), _s_roots)
+                if _sens:
+                    self._send(400, {"error": {"type": "invalid_request_error", "code": "SENSITIVE_PATH", "message": f"Sensitive cwd rejected ({_s_why})"}})
+                    return
             if cwd_invalid:
                 force_cold = True
             zc_plan = zero_canon_profile.resolve_turn_plan(self.headers, DYNAMIC_CONFIG_PATH)

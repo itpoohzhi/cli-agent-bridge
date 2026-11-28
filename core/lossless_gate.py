@@ -5,11 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
-from core.lossless_chunker import (
-    ENVELOPE_OVERHEAD_BYTES,
-    JSON_QUOTES_OVERHEAD_BYTES,
-    estimate_min_frames,
-)
+from core.lossless_chunker import encode_user_ndjson_frame, estimate_min_frames
 from core.lossless_contracts import (
     DeliveryMode,
     LosslessLimits,
@@ -60,8 +56,16 @@ def evaluate_delivery_gate(
 
     raw_bytes = prompt_text.encode("utf-8")
     raw_len = len(raw_bytes)
-    single_budget = limits.safe_frame_bytes - ENVELOPE_OVERHEAD_BYTES - JSON_QUOTES_OVERHEAD_BYTES
     est_frames = estimate_min_frames(raw_len, limits.safe_frame_bytes)
+    single_frame = encode_user_ndjson_frame(prompt_text)
+
+    if len(single_frame) <= limits.safe_frame_bytes:
+        return GateDecision(
+            action=GateAction.DELIVER_SINGLE,
+            mode=DeliveryMode.LOSSLESS_CHUNKED,
+            estimated_frames=1,
+            http_status=200,
+        )
 
     if est_frames > limits.max_chunks:
         receipt = build_loss_receipt(
@@ -82,17 +86,9 @@ def evaluate_delivery_gate(
             receipt=receipt,
         )
 
-    if raw_len <= single_budget and est_frames == 1:
-        return GateDecision(
-            action=GateAction.DELIVER_SINGLE,
-            mode=DeliveryMode.LOSSLESS_CHUNKED,
-            estimated_frames=1,
-            http_status=200,
-        )
-
     return GateDecision(
         action=GateAction.DELIVER_CHUNKED,
         mode=DeliveryMode.LOSSLESS_CHUNKED,
-        estimated_frames=est_frames,
+        estimated_frames=max(est_frames, 2),
         http_status=200,
     )

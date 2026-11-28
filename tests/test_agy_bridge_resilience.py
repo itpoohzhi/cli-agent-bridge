@@ -8472,8 +8472,9 @@ class AcceptanceOracleTests(unittest.TestCase):
             self.assertNotEqual(
                 os.path.realpath(_add_dir_of(rec)), os.path.realpath(cwd)
             )
-            for flag in ("--dangerously-skip-permissions", "--model", "--effort"):
+            for flag in ("--mode", "--model", "--effort"):
                 self.assertIn(flag, argv)
+            self.assertNotIn("--dangerously-skip-permissions", argv)
             store = cast("dict[tuple[str, str, str], object]", _bval("_session_store"))
             self.assertEqual(list(store), [("gemini-4-argon", str(cwd), "high")])
 

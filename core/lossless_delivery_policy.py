@@ -68,21 +68,42 @@ class ChunkDeliveryOptions:
     hooks: DeliveryHooks | None = None
 
 
-def parse_ack_event(raw_line: str) -> tuple[bool, int | None]:
-    """Recognize a JSON result event and return its optional integer epoch."""
-    res: tuple[bool, int | None] = (False, None)
+def parse_ack_event(
+    raw_line: str,
+    *,
+    expected_chunk_index: int | None = None,
+    expected_epoch: int | None = None,
+    expected_nonce: str | None = None,
+) -> tuple[bool, int | None]:
+    """Recognize a non-error JSON result event and optionally validate chunk/epoch/nonce."""
+    if len(raw_line) > 65536:
+        return (False, None)
     try:
         obj = json.loads(raw_line)
     except (TypeError, ValueError):
-        obj = None
-    if isinstance(obj, dict):
-        tp, ev = obj.get("type"), obj.get("event")
-        raw_kind = tp if tp else (ev if ev else "")
-        if str(raw_kind).strip().lower() == "result":
-            raw_ep = obj.get("epoch")
-            ep = raw_ep if type(raw_ep) is int else None
-            res = (True, ep)
-    return res
+        return (False, None)
+    if not isinstance(obj, dict):
+        return (False, None)
+    tp, ev = obj.get("type"), obj.get("event")
+    raw_kind = tp if tp else (ev if ev else "")
+    if str(raw_kind).strip().lower() != "result":
+        return (False, None)
+    status = str(obj.get("status") or "").strip().lower()
+    subtype = str(obj.get("subtype") or "").strip().lower()
+    if obj.get("is_error") is True or status in {"error", "failed"} or subtype.startswith("error") or obj.get("error"):
+        return (False, None)
+    raw_ep = obj.get("epoch")
+    ep = raw_ep if type(raw_ep) is int else None
+    if expected_epoch is not None and ep is not None and ep != expected_epoch:
+        return (False, ep)
+    raw_ci = obj.get("chunk_index")
+    if expected_chunk_index is not None and type(raw_ci) is int and raw_ci != expected_chunk_index:
+        return (False, ep)
+    if expected_nonce is not None:
+        raw_nonce = obj.get("nonce")
+        if raw_nonce is not None and str(raw_nonce) != expected_nonce:
+            return (False, ep)
+    return (True, ep)
 
 
 def parse_timeout(raw: object) -> float | None:

@@ -13,6 +13,8 @@ from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import IO, cast
 
+from core.agy_launch_policy import PolicyConfig, decide_launch
+from core.agy_stderr_filter import filter_agy_stderr_lines, is_benign_agy_stderr_line
 from core.stdio_resident.process_io import EOF as _STDIO_EOF, LINE as _STDIO_LINE, TIMEOUT as _STDIO_TIMEOUT
 
 from .loss_contract_config import worker_bounds
@@ -62,7 +64,14 @@ def start_run_process(run: object, ctx: RunSpawnContext) -> float:
         lease: PersistentLease | None = None
         if pw_cfg.enabled and ctx.add_dir is None and not getattr(run, "_lossless_chunked", False):
             home = str(ctx.launch_env.get("HOME") or "")
-            digest = compute_env_digest(ctx.cli_mode, ctx.zero_canon, home, ctx.settings_arg, launch_env=ctx.launch_env)
+            pol_cfg = PolicyConfig(
+                skip_permissions_policy=str(ctx.launch_env.get("AGY_BRIDGE_SKIP_PERMISSIONS_POLICY", "scoped")),
+                restrict_tools_in_plan=str(ctx.launch_env.get("AGY_BRIDGE_RESTRICT_TOOLS_IN_PLAN", "")).lower() in {"1", "true", "yes", "on"},
+            )
+            pol_seg = decide_launch(str(getattr(run, "mode", "agent")), ctx.cli_mode, ctx.zero_canon, pol_cfg).policy_digest_segment
+            digest = compute_env_digest(
+                ctx.cli_mode, ctx.zero_canon, home, ctx.settings_arg, launch_env=ctx.launch_env, policy_segment=pol_seg
+            )
             req = PersistentAcquireRequest(
                 chat_key=ctx.chat_key, cid=run_cid, model=ctx.model, effort=ctx.effort,
                 cwd=ctx.work_dir, env_digest=digest,
@@ -119,14 +128,14 @@ def drain_run_stderr(run: object, noise_re: re.Pattern[str]) -> None:
     try:
         if stderr is not None:
             while True:
-                raw: bytes = stderr.readline()
-                if not raw:
+                raw = stderr.readline()
+                if not raw or not isinstance(raw, (bytes, bytearray)):
                     break
                 line = raw.decode("utf-8", "replace").rstrip()
                 if not line:
                     continue
                 note_cap(line)
-                if noise_re.search(line):
+                if noise_re.search(line) or is_benign_agy_stderr_line(line):
                     continue
                 head.append(line)
                 if len(head) > 40:
@@ -180,7 +189,9 @@ def finish_run_pump_drain(run: object, ctx: RunPumpDrainContext) -> int:
         turn_ok = bool(getattr(run, "_persistent_turn_ok", False))
         if not turn_ok:
             if tail_err := lease.handle.stderr_tail().strip():
-                cast(list[str], getattr(run, "err_box")).append(tail_err)
+                kept, _ = filter_agy_stderr_lines(tail_err.splitlines())
+                if kept_txt := "\n".join(kept).strip():
+                    cast(list[str], getattr(run, "err_box")).append(kept_txt)
         return 0 if (ctx.result_ev and turn_ok) else 1
     try:
         rc: int | None = _proc_of(run).wait(timeout=ctx.proc_exit_wait_s)

@@ -37,6 +37,7 @@ def compute_env_digest(
     clean_home: str,
     settings_arg: str = "",
     launch_env: Mapping[str, str] | None = None,
+    policy_segment: str = "",
 ) -> str:
     """Стабильный отпечаток среды запуска слота (исключает смешение профилей).
 
@@ -46,6 +47,8 @@ def compute_env_digest(
     raw = f"mode={cli_mode}|zc={int(zero_canon)}|home={clean_home}|cfg={settings_arg}"
     if launch_env is not None:
         raw = f"{raw}|net={classify_cloud_mode(launch_env)}"
+    if policy_segment:
+        raw = f"{raw}|pol={policy_segment}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
