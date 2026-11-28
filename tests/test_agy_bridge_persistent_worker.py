@@ -187,7 +187,14 @@ class TestAgyPersistentWorkerPool(unittest.TestCase):
         self.pool.shutdown()
         self.tmp.cleanup()
 
-    def _acquire(self, chat_key: str = "chat-1", cid: str = "", extra_env: dict[str, str] | None = None, resume_base_idx: int = 0):
+    def _acquire(
+        self,
+        chat_key: str = "chat-1",
+        cid: str = "",
+        extra_env: dict[str, str] | None = None,
+        resume_base_idx: int = 0,
+        review_profile: str = "standard",
+    ):
         env = os.environ.copy()
         if extra_env:
             env.update(extra_env)
@@ -198,8 +205,12 @@ class TestAgyPersistentWorkerPool(unittest.TestCase):
             model="gemini-4-neon",
             effort="high",
             cwd=str(self.tmp_path),
-            env_digest=compute_env_digest("plan", True, str(self.tmp_path)),
-            review_profile="zero-canon",
+            env_digest=compute_env_digest(
+                "plan",
+                zero_canon=(review_profile == "zero-canon"),
+                clean_home=str(self.tmp_path),
+            ),
+            review_profile=review_profile,
             argv_builder=lambda: [sys.executable, str(self.launcher)],
             env=env,
         )
@@ -279,6 +290,44 @@ class TestAgyPersistentWorkerPool(unittest.TestCase):
         self.assertEqual(pids[0], pids[1])
         self.assertEqual(pids[1], pids[2])
         self.assertNotEqual(pids[2], pids[3])  # rotated on turn 4!
+
+    def test_zero_canon_enforces_single_turn_teardown(self) -> None:
+        """Профиль zero-canon принудительно ограничивает max_turns=1 и не переиспользует PID."""
+        cid = "cid-zero-canon"
+        lease1 = self._acquire(
+            chat_key="zc-chat",
+            cid="",
+            extra_env={"FAKE_AGY_CID": cid},
+            review_profile="zero-canon",
+        )
+        assert lease1 is not None
+        self.assertEqual(lease1.max_turns, 1)
+        self.assertFalse(lease1.reused)
+        pid1, t1, _ = self._run_turn_on_lease(lease1, "zc-1")
+        self.assertEqual(t1, 1)
+        self._release(lease1, success=True, cid=cid)
+        self.assertFalse(lease1.handle.is_alive())
+        self.assertEqual(self.pool.health_snapshot(enabled=True)["slots"], 0)
+
+        lease2 = self._acquire(
+            chat_key="zc-chat",
+            cid=cid,
+            extra_env={"FAKE_AGY_CID": cid},
+            resume_base_idx=1,
+            review_profile="zero-canon",
+        )
+        assert lease2 is not None
+        self.assertEqual(lease2.max_turns, 1)
+        self.assertFalse(lease2.reused)
+        pid2, t2, _ = self._run_turn_on_lease(lease2, "zc-2")
+        self.assertNotEqual(pid2, pid1)
+        self.assertEqual(t2, 1)
+        self._release(lease2, success=True, cid=cid)
+        self.assertFalse(lease2.handle.is_alive())
+        snap = self.pool.health_snapshot(enabled=True)
+        self.assertEqual(snap["hits"], 0)
+        self.assertEqual(snap["misses"], 2)
+        self.assertEqual(snap["slots"], 0)
 
     def test_stale_stdout_triggers_fail_closed_desync_eviction(self) -> None:
         lease1 = self._acquire(chat_key="leak-chat", extra_env={"FAKE_AGY_MODE": "stale_leak_after_result"})
