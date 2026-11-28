@@ -1,0 +1,19 @@
+# Провайдер claude-p-bridge-http: generic loopback passthrough-резерв к claude-p-bridge :9881.
+# weight=0/priority=15: резерв failover после resident claude-p (10) и перед agy (20); owner моделей не меняется.
+manifest_version: 1
+provider_id: claude-p-bridge-http
+kind: passthrough
+enabled: true
+required: false
+priority: 15
+routing: {weight: 0}
+owned_by: claude-p-bridge
+transport:
+  bridge: {base_url: 'http://127.0.0.1:9881/v1'}
+allow_base_url:
+- {scheme: http, host: 127.0.0.1, port: 9881, path_prefix: /v1}
+limits: {max_concurrent: 10, quota_group: anthropic-claude, timeout_s: 180}
+discovery:
+  method: static
+  static: [claude-sonnet-5-5, claude-haiku-5-5]
+family_rule: {type: owned_by, owned_by: Anthropic}
