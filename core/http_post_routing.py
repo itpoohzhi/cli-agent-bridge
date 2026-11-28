@@ -84,13 +84,18 @@ def _notes_allow(route: PostRoute, model_id: str) -> bool:
     return False
 
 
+def has_valid_internal_service_key(host: Any, headers: Mapping[str, str] | Any) -> bool:
+    """Проверяет X-Internal-Service-Key constant-time сравнением с ключом хоста/env."""
+    key = getattr(host, "_INTERNAL_SERVICE_KEY", None) or os.environ.get("INTERNAL_SERVICE_KEY", "")
+    supplied = (headers.get("X-Internal-Service-Key") or "") if headers is not None else ""
+    return bool(key and hmac.compare_digest(supplied.encode("utf-8"), key.encode("utf-8")))
+
+
 def _internal_allowed(route: PostRoute, requested_id: str) -> bool:
     host, handler = route.host, route.handler
     if not any(v in host.INTERNAL_MODEL_IDS for v in (route.raw_model, requested_id, route.model_id)):
         return True
-    key = getattr(host, "_INTERNAL_SERVICE_KEY", None) or os.environ.get("INTERNAL_SERVICE_KEY", "")
-    supplied = handler.headers.get("X-Internal-Service-Key", "")
-    if key and hmac.compare_digest(supplied.encode("utf-8"), key.encode("utf-8")):
+    if has_valid_internal_service_key(host, handler.headers):
         return True
     handler._reject(403, "internal_model_forbidden", "Model reserved for internal review", "unknown", route.model_len)
     return False

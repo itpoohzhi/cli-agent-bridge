@@ -108,6 +108,34 @@ def test_internal_models_hidden_from_listings(port):
         assert "deepseek-v4.1-flash-free" not in ids
 
 
+def test_internal_models_exposed_on_get_models_with_service_key(port):
+    status, _, data = _request(
+        port, "GET", "/v1/models", {**AUTH, "X-Internal-Service-Key": INTERNAL_KEY}
+    )
+    assert status == 200
+    ids = [m["id"] for m in data["data"]]
+    assert "deepseek-v4.1-flash" in ids
+    assert "deepseek-v4.1-flash-free" in ids
+
+    status, _, wrong_data = _request(
+        port, "GET", "/v1/models", {**AUTH, "X-Internal-Service-Key": "wrong"}
+    )
+    assert status == 200
+    wrong_ids = [m["id"] for m in wrong_data["data"]]
+    assert "deepseek-v4.1-flash" not in wrong_ids
+    assert "deepseek-v4.1-flash-free" not in wrong_ids
+
+
+def test_internal_models_exposed_on_get_models_when_service_key_unset(port, monkeypatch):
+    monkeypatch.setattr(server, "_INTERNAL_SERVICE_KEY", "")
+    monkeypatch.delenv("INTERNAL_SERVICE_KEY", raising=False)
+    status, _, data = _request(port, "GET", "/v1/models", AUTH)
+    assert status == 200
+    ids = [m["id"] for m in data["data"]]
+    assert "deepseek-v4.1-flash" in ids
+    assert "deepseek-v4.1-flash-free" in ids
+
+
 def test_provider_listing_returns_only_own_models(port):
     status, _, data = _request(port, "GET", "/v1/providers/claude-code/v1/models", AUTH)
     assert status == 200

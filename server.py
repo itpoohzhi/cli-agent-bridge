@@ -90,6 +90,7 @@ from tools.receipt_schema import (  # noqa: E402,F401
     validate_receipt_components,
 )
 from core.http_accept import AdmissionBudget, ConnectionTracker, apply_connection_phase_timeout, configure_accepted_socket, emit_legacy_knob_warning, send_overloaded_503  # noqa: E402
+from core.http_post_routing import has_valid_internal_service_key  # noqa: E402
 from core.http_server_error import handle_accept_error  # noqa: E402
 from core.observability_endpoint import serve_observability_get  # noqa: E402
 from core.p12_hub_cancel_seam import get_hub_p12_seam  # noqa: E402
@@ -776,6 +777,8 @@ def _advertise_efforts(card: dict[str, Any], mid: str, specs: dict[str, ModelEff
 
 def _build_models_list(
     owner_tuple: tuple[str, ...] | None = None,
+    *,
+    include_internal: bool = False,
 ) -> list[dict[str, Any]]:
     published = _get_published_models()
     specs = _effort_specs() if flag_enabled(FLAG_EFFORT_CATALOG) else effortless_specs(_effort_specs())
@@ -793,7 +796,7 @@ def _build_models_list(
     internal_key = getattr(
         sys.modules[__name__], "_INTERNAL_SERVICE_KEY", None
     ) or os.environ.get("INTERNAL_SERVICE_KEY", "")
-    hide_internal = bool(internal_key) or (owner_tuple is not None)
+    hide_internal = (owner_tuple is not None) or (bool(internal_key) and not include_internal)
 
     data = []
     listed = set()
@@ -5510,7 +5513,18 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             owner = PROVIDER_SCOPES[provider_id]
             owner_tuple = (owner,) if isinstance(owner, str) else owner
 
-        payload = {"object": "list", "data": __import__("core.fallback_http_hook", fromlist=["append_models"]).append_models(_build_models_list(owner_tuple), owner_tuple)}
+        include_internal = owner_tuple is None and has_valid_internal_service_key(
+            sys.modules[__name__], self.headers
+        )
+        payload = {
+            "object": "list",
+            "data": __import__(
+                "core.fallback_http_hook", fromlist=["append_models"]
+            ).append_models(
+                _build_models_list(owner_tuple, include_internal=include_internal),
+                owner_tuple,
+            ),
+        }
         etag = _etag(payload)
         if _etag_matches(self.headers.get("If-None-Match"), etag):
             self.send_response(304)
