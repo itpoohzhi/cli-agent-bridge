@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -28,11 +29,36 @@ from tests.test_sonnet_bridge_failover import (  # noqa: E402
 )
 
 BASE = "46e68a1ebfe94abdce318072668086e40ed94d61"
-SMALL_PY = ("core/resident_failover.py", "tests/test_sonnet_bridge_failover.py", "tests/test_sonnet_bridge_adversarial.py")
+SMALL_PY = ("core/resident_failover.py", "tests/test_sonnet_bridge_failover.py", "tests/test_sonnet_bridge_adversarial.py", "tests/test_sonnet_bridge_auth.py")
+MONOLITH_CEILINGS: tuple[tuple[str, int], ...] = (
+    ("server.py", 7828), ("core/passthrough_facade.py", 349),
+    ("core/http_post_ingress.py", 303), ("core/http_post_routing.py", 352),
+    ("core/route_attempts.py", 587),
+)
 
 
 def _git_show(spec: str) -> str:
     return subprocess.run(["git", "show", spec], cwd=ROOT, capture_output=True, check=True).stdout.decode("utf-8")
+
+
+def _monolith_base() -> str:
+    configured = os.environ.get("MONOLITH_BASE_REF", "").strip()
+    if configured:
+        return configured
+    result = subprocess.run(["git", "merge-base", "HEAD", "origin/dev"], cwd=ROOT, capture_output=True, text=True)
+    if result.returncode != 0 or not result.stdout.strip():
+        pytest.fail("monolith base unresolved: set MONOLITH_BASE_REF or fetch origin/dev")
+    return result.stdout.strip()
+
+
+def _assert_monolith_numstat(rows: list[list[str]]) -> None:
+    changed = {row[2] for row in rows}
+    assert changed <= {"server.py"}, changed
+    for added, deleted, path in rows:
+        if path != "server.py":
+            assert int(added) == 0 and int(deleted) == 0, (path, added, deleted)
+        else:
+            assert int(added) - int(deleted) <= 0, (path, added, deleted)
 
 
 def test_cross_owner_exclusion_scope_fail_closed() -> None:
@@ -225,8 +251,21 @@ def test_ownership_no_new_mutable_module_state() -> None:
 
 
 def test_ownership_frozen_monolith_numstat() -> None:
-    monoliths = ("server.py", "core/passthrough_facade.py", "core/http_post_ingress.py", "core/http_post_routing.py", "core/route_attempts.py")
-    out = subprocess.run(["git", "diff", "--numstat", BASE, "--", *monoliths], cwd=ROOT, capture_output=True, check=True).stdout.decode("utf-8")
+    for rel, ceiling in MONOLITH_CEILINGS:
+        path = ROOT / rel
+        assert path.exists(), rel
+        assert len(path.read_text(encoding="utf-8").splitlines()) <= ceiling, rel
+    out = subprocess.run(["git", "diff", "--numstat", _monolith_base(), "--", *(rel for rel, _ in MONOLITH_CEILINGS)], cwd=ROOT, capture_output=True, check=True).stdout.decode("utf-8")
     rows = [line.split("\t") for line in out.splitlines() if line.strip()]
-    assert len(rows) == 1 and rows[0][2] == "server.py"
-    assert int(rows[0][0]) - int(rows[0][1]) <= 0
+    _assert_monolith_numstat(rows)
+
+
+def test_monolith_guard_rejects_violations(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(AssertionError):
+        _assert_monolith_numstat([["200", "200", "core/route_attempts.py"]])
+    with pytest.raises(AssertionError):
+        _assert_monolith_numstat([["5", "2", "server.py"]])
+    monkeypatch.delenv("MONOLITH_BASE_REF", raising=False)
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout="", stderr="unresolved"))
+    with pytest.raises(pytest.fail.Exception):
+        _monolith_base()
