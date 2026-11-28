@@ -4,18 +4,15 @@ from __future__ import annotations
 
 import http.client
 import json
-from types import SimpleNamespace
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from core.transport_credentials import credential_ready
-from adapters.passthrough_adapter import PassthroughAdapter
-from core import passthrough_facade as facade
-from core.http_post_routing import PostRoute
-from core.routing_contract import RouteSpec
 from tests.test_sonnet_bridge_failover import (
     BRIDGE_KEY,
+    HUB_KEY,
     SONNET,
     _agy_missing,
     _gateway,
@@ -55,7 +52,7 @@ def _raw_post(port: int, authorization: str | None) -> tuple[int, bytes]:
         connection.close()
 
 
-def test_loopback_upstream_requires_exact_bearer() -> None:
+def test_auth_double_rejects_missing_and_wrong_bearer() -> None:
     with RecordingUpstream() as upstream:
         upstream.respond = lambda handler, body: _auth_response(upstream, handler, body)
         for authorization in (None, "Bearer wrong-claude-p-key"):
@@ -68,11 +65,14 @@ def test_loopback_upstream_requires_exact_bearer() -> None:
 
 def test_failover_forwards_claude_p_bearer(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CLAUDE_P_BRIDGE_KEY", BRIDGE_KEY)
+    assert HUB_KEY != BRIDGE_KEY
 
     def resident_502(_ctx: Any, _sse: Any) -> Any:
         raise _resident_error(502, "resident_dispatch_failed")
 
-    with _gateway(monkeypatch, resident_502, _auth_response, _agy_missing, _go_json_ok) as (
+    with _gateway(
+        monkeypatch, resident_502, _auth_response, _agy_missing, _go_json_ok
+    ) as (
         port,
         bridge_up,
         agy_up,
@@ -80,26 +80,81 @@ def test_failover_forwards_claude_p_bearer(monkeypatch: pytest.MonkeyPatch) -> N
     ):
         status, _headers, raw = _post(port, "/v1/chat/completions", SONNET)
     assert status == 200 and b"auth-ok" in raw
-    assert bridge_up.post_count == 1 and agy_up.post_count == 0 and go_up.post_count == 0
+    assert (
+        bridge_up.post_count == 1 and agy_up.post_count == 0 and go_up.post_count == 0
+    )
     sent = dict(bridge_up.requests[0].headers)
     assert sent["Authorization"] == f"Bearer {BRIDGE_KEY}"
+    assert HUB_KEY not in sent["Authorization"]
+
+
+def test_gateway_upstream_401_does_not_succeed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CLAUDE_P_BRIDGE_KEY", "wrong-key-for-upstream")
+
+    def resident_502(_ctx: Any, _sse: Any) -> Any:
+        raise _resident_error(502, "resident_dispatch_failed")
+
+    with _gateway(
+        monkeypatch, resident_502, _auth_response, _agy_missing, _go_json_ok
+    ) as (
+        port,
+        bridge_up,
+        agy_up,
+        _go_up,
+    ):
+        status, _headers, raw = _post(port, "/v1/chat/completions", SONNET)
+    assert status == 503 and bridge_up.post_count == 1 and agy_up.post_count == 1
+    assert b"auth-ok" not in raw
 
 
 def test_missing_claude_p_key_is_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = {
+        "kind": "passthrough",
+        "base_url": "http://127.0.0.1:9881/v1",
+        "allow_base_url": [
+            {"scheme": "http", "host": "127.0.0.1", "port": 9881, "path_prefix": "/v1"}
+        ],
+        "api_key_env": "CLAUDE_P_BRIDGE_KEY",
+        "enabled": True,
+        "max_concurrent": 1,
+    }
+    assert credential_ready(config, env={"CLAUDE_P_BRIDGE_KEY": BRIDGE_KEY}) is True
+    assert credential_ready(config, env={}) is False
     monkeypatch.delenv("CLAUDE_P_BRIDGE_KEY", raising=False)
-    config = {"kind": "passthrough", "base_url": "http://127.0.0.1:19881/v1",
-              "api_key_env": "CLAUDE_P_BRIDGE_KEY", "enabled": True, "max_concurrent": 1}
-    catalog = {"models": {SONNET: {"id": SONNET, "backend": "claude-p-bridge-http"}}, "order": [SONNET]}
-    adapter = PassthroughAdapter("claude-p-bridge-http", config, lambda: catalog)
-    host = SimpleNamespace(
-        BACKENDS={"claude-p-bridge-http": adapter}, PassthroughAdapter=PassthroughAdapter,
-        RESILIENCE=SimpleNamespace(snapshot=lambda _ids: {"backends": {"claude-p-bridge-http": {"state": "CLOSED"}}}),
+
+    def resident_502(_ctx: Any, _sse: Any) -> Any:
+        raise _resident_error(502, "resident_dispatch_failed")
+
+    with _gateway(
+        monkeypatch, resident_502, _auth_response, _agy_missing, _go_json_ok
+    ) as (
+        port,
+        bridge_up,
+        agy_up,
+        _go_up,
+    ):
+        status, _headers, _raw = _post(port, "/v1/chat/completions", SONNET)
+    assert bridge_up.post_count == 0 and agy_up.post_count == 1 and status == 503
+
+
+def test_yaml_and_fleet_api_key_env_parity() -> None:
+    import yaml
+
+    from core.fleet_compiler import compile_fleet
+
+    root = Path(__file__).resolve().parents[1]
+    with (root / "providers.d/claude-p-bridge-http.yaml").open(
+        encoding="utf-8"
+    ) as stream:
+        yaml_doc = yaml.safe_load(stream)
+    fleet = json.loads((root / "fleet.json").read_text(encoding="utf-8"))
+    compiled = compile_fleet()
+    assert yaml_doc["transport"]["bridge"]["api_key_env"] == "CLAUDE_P_BRIDGE_KEY"
+    assert (
+        fleet["backends"]["claude-p-bridge-http"]["api_key_env"]
+        == "CLAUDE_P_BRIDGE_KEY"
     )
-    route = PostRoute(
-        ingress=SimpleNamespace(host=host), request={}, model_id=SONNET,
-        raw_model=SONNET, model_len=len(SONNET), model={"id": SONNET},
+    assert (
+        compiled["backends"]["claude-p-bridge-http"]["api_key_env"]
+        == "CLAUDE_P_BRIDGE_KEY"
     )
-    spec = RouteSpec(route_id="claude-p-bridge-http", backend="claude-p-bridge-http", weight=0, priority=15)
-    assert not credential_ready(config, env={})
-    assert not facade._eligible(route, spec, {"model": SONNET})
-    adapter.shutdown()
