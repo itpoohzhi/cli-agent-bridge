@@ -18,6 +18,7 @@ from adapters.stdio_drivers.agy_config import (
     encode_json_bytes,
     load_agy_resident_config,
 )
+from core.stdio_resident.turn_context_wire import sanitize_turn_context
 from core.stdio_resident.protocol_driver import (
     DecodedChunk,
     DecodedChunk as _Chunk,
@@ -36,7 +37,6 @@ __all__ = [
 
 _Dict = dict[str, object]
 _Map = Mapping[str, object]
-_INTERNAL_CTX_KEYS = frozenset({"turn_sandbox", "cwd", "review_profile"})
 _REASONING_KEYS = ("reasoning", "thinking", "thought", "reasoning_content")
 _EVENT_KEYS = ("type", "event")
 _THINK_TYPES = ("thinking", "reasoning")
@@ -111,9 +111,7 @@ class AgyStreamJsonDriver(StreamJsonDriver):
             "content": [{"type": "text", "text": prompt}],
         }
         payload: _Dict = {"type": "user", "event": "user", "message": msg}
-        for key, value in (turn_context or {}).items():
-            if key not in _INTERNAL_CTX_KEYS and key not in payload:
-                payload[key] = value
+        payload.update(sanitize_turn_context(turn_context, reserved_keys=payload))
         return encode_json_bytes(payload) + b"\n"
 
     @override

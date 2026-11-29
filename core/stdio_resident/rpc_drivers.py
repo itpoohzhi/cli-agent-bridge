@@ -15,6 +15,7 @@ from core.stdio_resident.protocol_driver import (
     StreamJsonDriver,
 )
 from core.stdio_resident.usage_extract import extract_acp_usage, extract_jsonrpc_usage
+from core.stdio_resident.turn_context_wire import WIRE_TURN_CONTEXT_KEYS, sanitize_turn_context
 
 _EXTRA_DRIVERS: dict[str, Callable[..., StdioProtocolDriver]] = {}
 
@@ -100,7 +101,7 @@ class StreamJsonRpcDriver(StreamJsonDriver):
         request_id = self._next_id
         self._next_id += 1
         params: dict[str, Any] = {"prompt": prompt}
-        params.update(turn_context or {})
+        params.update(sanitize_turn_context(turn_context, reserved_keys=params))
         payload = {
             "jsonrpc": "2.0",
             "id": request_id,
@@ -184,7 +185,13 @@ class AcpDriver(StreamJsonDriver):
         turn_context: Mapping[str, Any] | None = None,
     ) -> bytes:
         payload: dict[str, Any] = {"event": "turn", "payload": prompt}
-        payload.update(turn_context or {})
+        payload.update(
+            sanitize_turn_context(
+                turn_context,
+                allowed_keys=WIRE_TURN_CONTEXT_KEYS | {"prompt"},
+                reserved_keys=payload,
+            )
+        )
         return _encode(payload)
 
     @override

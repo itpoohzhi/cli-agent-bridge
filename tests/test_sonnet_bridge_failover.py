@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
+if not sys.path or sys.path[0] != str(ROOT):
     sys.path.insert(0, str(ROOT))
 
 import server  # noqa: E402
@@ -115,7 +115,7 @@ def isolated_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
         "BRIDGE_ROUTING_WEIGHTS_ENABLED": "false", "BRIDGE_NONSTREAM_VIA_STREAM_ENABLED": "false",
         "BRIDGE_CONNECTION_POOLING_ENABLED": "false", "BRIDGE_PASSTHROUGH_PRESEND_MAX_RETRIES": "1",
         "BRIDGE_PASSTHROUGH_PRESEND_RETRY_DELAY_S": "0.001", "BRIDGE_PASSTHROUGH_PRESEND_RETRY_MAX_DELAY_S": "0.001",
-        "BRIDGE_TELEMETRY_ENABLED": "false", "BRIDGE_RESILIENCE_ENABLED": "false", "BRIDGE_DETACHED_TURNS_ENABLED": "false", "CLAUDE_P_BRIDGE_KEY": BRIDGE_KEY,
+        "BRIDGE_TELEMETRY_ENABLED": "false", "BRIDGE_RESILIENCE_ENABLED": "false", "BRIDGE_DETACHED_TURNS_ENABLED": "false", "BRIDGE_AGY_ANTHROPIC_ENABLED": "true", "CLAUDE_P_BRIDGE_KEY": BRIDGE_KEY,
     }
     for key, val in env.items():
         monkeypatch.setenv(key, val)

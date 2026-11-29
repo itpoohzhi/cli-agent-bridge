@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Protocol, cast
 
+from core.agy_anthropic_gate import is_anthropic_flag_enabled
 from core.gateway_execution_policy import denied_subagent
 from core.route_health_policy import NormalizedModelRoute, evaluate_route_health
 from core.routing_contract import RouteSpec
@@ -159,16 +161,44 @@ def _field(route: RouteSpec | Mapping[str, object], name: str) -> object:
     return route.get(name)
 
 
+def _is_anthropic_model(model_id: str) -> bool:
+    return model_id.strip().lower().rsplit("/", 1)[-1].startswith("claude-")
+
+
+def _agy_anthropic_blocked(
+    identities: frozenset[str],
+    model_id: object,
+    *,
+    agy_anthropic_enabled: bool | None = None,
+) -> bool:
+    if "agy" not in identities:
+        return False
+    if not isinstance(model_id, str) or not model_id.strip():
+        return True
+    if not _is_anthropic_model(model_id):
+        return False
+    enabled = (
+        agy_anthropic_enabled
+        if agy_anthropic_enabled is not None
+        else is_anthropic_flag_enabled(os.environ.get("BRIDGE_AGY_ANTHROPIC_ENABLED"))
+    )
+    return not enabled
+
+
 def _policy_allows(
     route: RouteSpec | Mapping[str, object],
     facts: EligibilityFacts,
     request: EligibilityRequest,
+    *,
+    agy_anthropic_enabled: bool | None = None,
 ) -> bool:
     backend = _field(route, "backend")
     if not isinstance(backend, str) or not backend:
         return False
     identities = frozenset((backend.lower(), facts.backend_kind))
     if identities & request.excluded:
+        return False
+    if _agy_anthropic_blocked(identities, request.model_id, agy_anthropic_enabled=agy_anthropic_enabled):
         return False
     return not (
         "droid" in identities
@@ -206,6 +236,8 @@ def _eligible(
     route: RouteSpec | Mapping[str, object],
     facts: EligibilityFacts,
     request: EligibilityRequest,
+    *,
+    agy_anthropic_enabled: bool | None = None,
 ) -> bool:
     if facts.ready is not True or facts.circuit_open is not False:
         return False
@@ -214,7 +246,9 @@ def _eligible(
         return False
     if request.requires_images and facts.supports_images is not True:
         return False
-    if not _policy_allows(route, facts, request):
+    if not _policy_allows(
+        route, facts, request, agy_anthropic_enabled=agy_anthropic_enabled
+    ):
         return False
     return _capable(route, request) and _healthy(facts, request)
 
@@ -223,6 +257,8 @@ def route_eligible(
     route: RouteSpec | Mapping[str, object],
     facts: EligibilityFacts | Mapping[str, object],
     request: EligibilityRequest | Mapping[str, object],
+    *,
+    agy_anthropic_enabled: bool | None = None,
 ) -> bool:
     """Проверяет hard gates, затем PR17 health; входы не меняет.
 
@@ -232,16 +268,29 @@ def route_eligible(
     try:
         policy = request if isinstance(request, EligibilityRequest) else request_snapshot(request)
         snapshot = facts if isinstance(facts, EligibilityFacts) else EligibilityFacts.from_mapping(facts)
-        return _eligible(route, snapshot, policy)
+        return _eligible(
+            route, snapshot, policy, agy_anthropic_enabled=agy_anthropic_enabled
+        )
     except (TypeError, ValueError, OverflowError):
         return False
 
 
 def eligible_routes(
-    routes: Iterable[RouteSpec], port: EligibilityPort, request: Mapping[str, object],
+    routes: Iterable[RouteSpec],
+    port: EligibilityPort,
+    request: Mapping[str, object],
+    *,
+    agy_anthropic_enabled: bool | None = None,
 ) -> tuple[RouteSpec, ...]:
     """Фиксирует eligible set перед draw; перед send порт вызывается повторно."""
     snapshot = request_snapshot(request)
     return tuple(
-        route for route in routes if route_eligible(route, port.facts(route, snapshot), snapshot)
+        route
+        for route in routes
+        if route_eligible(
+            route,
+            port.facts(route, snapshot),
+            snapshot,
+            agy_anthropic_enabled=agy_anthropic_enabled,
+        )
     )

@@ -15,5 +15,5 @@ allow_base_url:
 limits: {max_concurrent: 10, quota_group: anthropic-claude, timeout_s: 180}
 discovery:
   method: static
-  static: [claude-sonnet-5-5, claude-haiku-5-5]
+  static: [claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5]
 family_rule: {type: owned_by, owned_by: Anthropic}

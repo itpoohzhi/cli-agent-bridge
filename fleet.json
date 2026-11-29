@@ -1387,6 +1387,12 @@
             "backend": "claude-p",
             "weight": 0,
             "priority": 10
+          },
+          {
+            "route_id": "claude-p-bridge-http",
+            "backend": "claude-p-bridge-http",
+            "weight": 0,
+            "priority": 15
           }
         ]
       }
