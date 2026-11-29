@@ -5,7 +5,10 @@ import copy, json, math, os, select, subprocess, threading, time
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from core.child_registry import finalize_group_close, register_child
+from core.proc_groups import spawn_registered
 from core.runtime_env import env_bool
+from core.stdio_resident.process_reaper import get_process_start_time, terminate_process_group
 
 WARM_FLAG = "MUSE_WARM_MSP_STDIO_ENABLED"
 RETRYABLE_MSP_CODES = frozenset({-32001, -32031})
@@ -62,7 +65,9 @@ class _StdioMspTransport:
     def __init__(self, argv: list[str], on_notification: NotificationHandler, timeout_s: float) -> None:
         self._on_notification, self._timeout_s = on_notification, timeout_s
         self._next_id, self._lock, self._buf = 0, threading.Lock(), bytearray()
-        self._proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        self._proc = spawn_registered(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, start_new_session=True)
+        self._start = get_process_start_time(self._proc.pid)
+        register_child(self._proc.pid, self._proc.pid, "muse", self._start)  # переживает SIGKILL хаба
         if self._proc.stdin is not None: os.set_blocking(self._proc.stdin.fileno(), False)
     def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
@@ -76,13 +81,11 @@ class _StdioMspTransport:
             if params is not None: payload["params"] = params
             self._send(payload, time.monotonic() + self._timeout_s)
     def close(self) -> None:
-        if self._proc.poll() is None:
-            self._proc.terminate()
-            try: self._proc.wait(timeout=self._timeout_s)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-                try: self._proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired: pass
+        pid = self._proc.pid  # лидер своей сессии: гасим всю PGID (внуки `muse serve` не остаются сиротами)
+        start = getattr(self, "_start", "")  # bare-транспорт (тесты) без __init__; lstart мёртвого PID не берём (PID reuse)
+        if not start and self._proc.poll() is None: start = get_process_start_time(pid)
+        # PGID гасим всегда: внуки могут жить и после выхода лидера сессии
+        finalize_group_close(self._proc, pid, start, terminate_process_group(self._proc, pid, start, cancel_grace_s=self._timeout_s))
     def _send(self, payload: dict[str, Any], deadline: float) -> None:
         if self._proc.stdin is None: raise MspError(-32001, "msp stdin closed")
         fd, view = self._proc.stdin.fileno(), memoryview((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))

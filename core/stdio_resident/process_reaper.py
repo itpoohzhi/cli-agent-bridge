@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import shutil
 import signal
@@ -13,8 +14,11 @@ import time
 from contextlib import suppress
 from typing import Any
 
+from .parallel_reap import map_parallel, reap_workers_cap
+
 _POLL_INTERVAL_S = 0.05
 _SIGKILL_DEADLINE_S = 2.0
+_TERMINATE_OK = object()  # отличает успешное завершение от `None` по таймауту `map_parallel`
 
 
 def join_maintenance_thread(
@@ -43,20 +47,33 @@ def terminate_entries(
     reason: str,
     logger: Any,
 ) -> tuple[Exception | None, list[Any]]:
-    """Terminate slot entries outside pool lock; return first error and failures."""
-    first_error: Exception | None = None
-    failed: list[Any] = []
-    for entry in entries:
+    """Terminate slot entries in parallel under one shared deadline; return first error and failures.
+
+    Wall time is `O(1)` in the slot count (`<= grace_s + _SIGKILL_DEADLINE_S` + pipe release), not `N * 12s`.
+    """
+    if not entries:
+        return None, []
+    deadline = time.monotonic() + max(0.0, grace_s)
+    cap = reap_workers_cap()
+    all_at_once = len(entries) <= cap  # все стартуют сразу: каждому полный grace_s
+    waves = 1 if all_at_once else math.ceil(len(entries) / cap)
+    reap_timeout_s = max(0.0, grace_s) + _SIGKILL_DEADLINE_S * waves + 0.5
+
+    def _one(entry: Any) -> object:
         try:
-            terminate_fn(entry, grace_s)
+            terminate_fn(entry, grace_s if all_at_once else max(0.0, deadline - time.monotonic()))
         except Exception as exc:
             if type(exc).__name__ != "StdioProcessTerminated":
                 logger.exception("failed to close %s slot %s", reason, entry.slot_id)
-            first_error = first_error if first_error else exc
-            failed.append(entry)
-        else:
-            if not getattr(entry.handle, "_pgid_dead", True):
-                failed.append(entry)
+            return exc
+        return _TERMINATE_OK
+
+    outcomes = map_parallel(_one, entries, timeout_s=reap_timeout_s)
+    first_error: Exception | None = next((o for o in outcomes if isinstance(o, Exception)), None)
+    failed = [
+        entry for entry, outcome in zip(entries, outcomes, strict=True)
+        if outcome is not _TERMINATE_OK or not getattr(entry.handle, "_pgid_dead", True)
+    ]
     return first_error, failed
 
 

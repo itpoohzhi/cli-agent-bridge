@@ -116,3 +116,48 @@ def test_hub_lifecycle_manager_clamps_drain_timeout_under_exit_timeout(
     if callable(effective):
         effective = effective()
     assert 0.0 < float(effective) <= max_effective_s
+
+
+def test_hub_plist_abandon_process_group_with_bounded_shutdown_budget() -> None:
+    """`AbandonProcessGroup=true` допустим только при доказанном бюджете остановки потомков хаба."""
+    plist = _load_plist(HUB_PLIST)
+    assert plist.get("AbandonProcessGroup") is True
+    env = plist["EnvironmentVariables"]
+    drain, tail, margin = (float(env[k]) for k in ("BRIDGE_DRAIN_TIMEOUT_S", "BRIDGE_DRAIN_TAIL_S", "BRIDGE_DRAIN_MARGIN_S"))
+    grace = float(env["BRIDGE_SHUTDOWN_GRACE_S"])
+    assert (drain, tail, margin) == (270.0, 20.0, 10.0)
+    assert drain + tail + margin <= plist["ExitTimeOut"]  # 270 + 20 + 10 <= 300
+    assert grace < tail  # 15 < 20: остановка потомков укладывается в хвост drain
+
+
+def test_hub_children_shutdown_budget_fits_shutdown_grace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Бюджет параллельной остановки + страховка по PGID < `BRIDGE_SHUTDOWN_GRACE_S` (15) < хвост (20)."""
+    import core.hub_shutdown_hooks as hooks
+
+    for name in (hooks.BUDGET_ENV, hooks.SAFETY_TERM_ENV, hooks.SAFETY_KILL_ENV, hooks.SWEEP_ENV):
+        monkeypatch.delenv(name, raising=False)
+    env = _load_plist(HUB_PLIST)["EnvironmentVariables"]
+    budget, term, kill, sweep = hooks.resolve_shutdown_budgets()  # реальный резолвер shutdown_hub_children
+    assert (budget, term, kill, sweep) == (
+        hooks.DEFAULT_SHUTDOWN_BUDGET_S, hooks.DEFAULT_SAFETY_TERM_S, hooks.DEFAULT_SAFETY_KILL_S, hooks.DEFAULT_SWEEP_BUDGET_S,
+    )
+    assert budget <= 12.0
+    grace, tail = float(env["BRIDGE_SHUTDOWN_GRACE_S"]), float(env["BRIDGE_DRAIN_TAIL_S"])
+    assert budget + term + kill + sweep < grace < tail
+    # Значения, заданные в самом plist (если есть), тоже обязаны укладываться в grace.
+    for name in (hooks.BUDGET_ENV, hooks.SAFETY_TERM_ENV, hooks.SAFETY_KILL_ENV, hooks.SWEEP_ENV):
+        if name in env:
+            monkeypatch.setenv(name, str(env[name]))
+    assert sum(hooks.resolve_shutdown_budgets()) < grace < tail
+
+
+def test_shutdown_budgets_scaled_under_grace_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Завышенные env-значения пропорционально ужимаются: сумма никогда не превышает `BRIDGE_SHUTDOWN_GRACE_S`."""
+    import core.hub_shutdown_hooks as hooks
+
+    monkeypatch.setenv(hooks.SAFETY_TERM_ENV, "100")
+    monkeypatch.setenv(hooks.BUDGET_ENV, "50")
+    monkeypatch.setenv(hooks.GRACE_ENV, "15.0")
+    budgets = hooks.resolve_shutdown_budgets()
+    assert sum(budgets) <= 15.0 + 1e-6
+    assert all(value > 0 for value in budgets)
