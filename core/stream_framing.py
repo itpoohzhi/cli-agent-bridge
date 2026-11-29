@@ -102,7 +102,11 @@ def build_stream_error_chunk(
     if finish_reason is ...:
         finish_reason = "stop" if graceful else None
 
-    if finish_reason == "stop":
+    show_banner = finish_reason == "stop"
+    if show_banner and code == "upstream_incomplete_stream":
+        finish_reason = None
+
+    if show_banner:
         content = f"\n\n[⚠️ Ошибка шлюза: {sanitized_msg}]"
     else:
         content = ""

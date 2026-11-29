@@ -227,6 +227,63 @@ def test_terminal_sse_respects_disabled_framing(monkeypatch):
     assert result.endswith("data: [DONE]\n\n")
 
 
+def test_upstream_incomplete_stream_finish_reason_is_none(monkeypatch):
+    monkeypatch.setenv("BRIDGE_GRACEFUL_ERROR_FRAMING_ENABLED", "true")
+    chunk = build_stream_error_chunk(
+        "stream cut",
+        model="m",
+        code="upstream_incomplete_stream",
+        completion_id="chatcmpl-inc",
+        created=1,
+    )
+    choice = chunk["choices"][0]
+    assert choice["finish_reason"] is None
+    assert json.loads(json.dumps(chunk))["choices"][0]["finish_reason"] is None
+    assert choice["delta"] == {"content": "\n\n[⚠️ Ошибка шлюза: stream cut]"}
+    assert chunk["error"] == {
+        "message": "stream cut",
+        "type": "stream_error",
+        "code": "upstream_incomplete_stream",
+        "param": None,
+    }
+
+
+def test_upstream_incomplete_stream_overrides_explicit_stop(monkeypatch):
+    monkeypatch.setenv("BRIDGE_GRACEFUL_ERROR_FRAMING_ENABLED", "true")
+    chunk = build_stream_error_chunk(
+        "stream cut", code="upstream_incomplete_stream", finish_reason="stop"
+    )
+    assert chunk["choices"][0]["finish_reason"] is None
+    assert "stream cut" in chunk["choices"][0]["delta"]["content"]
+    assert chunk["error"]["code"] == "upstream_incomplete_stream"
+
+
+def test_upstream_incomplete_stream_multi_choice_and_sse(monkeypatch):
+    monkeypatch.setenv("BRIDGE_GRACEFUL_ERROR_FRAMING_ENABLED", "true")
+    result = format_stream_error_sse(
+        "stream cut", code="upstream_incomplete_stream", choice_indices=[0, 1]
+    )
+    chunk = json.loads(result.split("\n\n", 1)[0][len("data: "):])
+    assert [c["finish_reason"] for c in chunk["choices"]] == [None, None]
+    assert all("Ошибка шлюза" in c["delta"]["content"] for c in chunk["choices"])
+    assert result.endswith("data: [DONE]\n\n")
+
+
+def test_upstream_incomplete_stream_keeps_other_behaviour(monkeypatch):
+    monkeypatch.setenv("BRIDGE_GRACEFUL_ERROR_FRAMING_ENABLED", "false")
+    disabled = build_stream_error_chunk("x", code="upstream_incomplete_stream")
+    assert disabled["choices"][0]["finish_reason"] is None
+    assert disabled["choices"][0]["delta"] == {}
+    length = build_stream_error_chunk(
+        "x", code="upstream_incomplete_stream", finish_reason="length"
+    )
+    assert length["choices"][0]["finish_reason"] == "length"
+    monkeypatch.setenv("BRIDGE_GRACEFUL_ERROR_FRAMING_ENABLED", "true")
+    other = build_stream_error_chunk("x", code="upstream_timeout")
+    assert other["choices"][0]["finish_reason"] == "stop"
+    assert other["choices"][0]["delta"]["content"]
+
+
 def test_terminal_sse_preserves_explicit_none(monkeypatch):
     monkeypatch.setenv("BRIDGE_GRACEFUL_ERROR_FRAMING_ENABLED", "true")
     result = format_stream_error_sse("failure", finish_reason=None)
