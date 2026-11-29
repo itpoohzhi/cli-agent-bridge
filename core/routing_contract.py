@@ -9,6 +9,9 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import cast, override
 
+from core.canonical_hash import canonical_bytes
+from core.hash_dual_run import is_canon_hash_enforce_enabled
+
 ROUTING_ALGORITHM = "weighted-sha256-v1"
 MAX_ROUTE_WEIGHT = 10_000
 
@@ -218,8 +221,7 @@ def parse_routes(model: Mapping[str, object]) -> tuple[RouteSpec, ...]:
     return normalize_routes(cast(Sequence[RouteSpec | Mapping[str, object]], raw))
 
 
-def canonical_json(value: object) -> bytes:
-    """Канон хеша: UTF-8 JSON, сортировка ключей, без пробелов и завершающего LF."""
+def _legacy_canonical_json(value: object) -> bytes:
     return json.dumps(
         value,
         sort_keys=True,
@@ -227,6 +229,13 @@ def canonical_json(value: object) -> bytes:
         ensure_ascii=False,
         allow_nan=False,
     ).encode("utf-8")
+
+
+def canonical_json(value: object) -> bytes:
+    """Канон хеша: UTF-8 JSON (legacy при enforce=False, `canon-bridge/v1` при enforce=True)."""
+    if is_canon_hash_enforce_enabled():
+        return canonical_bytes(value)
+    return _legacy_canonical_json(value)
 
 
 def routes_catalog_hash(routes: Iterable[RouteSpec | Mapping[str, object]]) -> str:

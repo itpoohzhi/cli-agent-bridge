@@ -10,6 +10,8 @@ from collections import OrderedDict
 from collections.abc import Sequence
 from typing import Final, cast, final
 
+from core.hash_dual_run import DualDigestResult, compute_dual_digest
+
 BRIDGE_CALL_ID_RE: Final[re.Pattern[str]] = re.compile(r"^call_[0-9a-f]{24}$")
 
 
@@ -30,17 +32,36 @@ def extract_valid_bridge_call_ids(tool_calls: object) -> tuple[str, ...]:
     return tuple(sorted(found))
 
 
+def _legacy_anchor_key(payload: dict[str, object]) -> str:
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def build_post_turn_anchor_key_dual(
+    scope: str, prefix_digest: str, call_ids: Sequence[str]
+) -> DualDigestResult | None:
+    """Строит dual-run криптоключ якоря (legacy + `canon-bridge/v1`)."""
+    valid_ids = extract_valid_bridge_call_ids(list(call_ids))
+    if not all((bool(prefix_digest), bool(valid_ids))):
+        return None
+    payload: dict[str, object] = {
+        "scope": scope,
+        "prefix": prefix_digest,
+        "call_ids": list(valid_ids),
+    }
+    return compute_dual_digest(
+        "continuity_anchor",
+        payload,
+        lambda: _legacy_anchor_key(payload),
+    )
+
+
 def build_post_turn_anchor_key(
     scope: str, prefix_digest: str, call_ids: Sequence[str]
 ) -> str | None:
     """Строит криптоключ якоря; при пустом наборе валидных bridge call_id возвращает None."""
-    valid_ids = extract_valid_bridge_call_ids(list(call_ids))
-    result: str | None = None
-    if all((bool(prefix_digest), bool(valid_ids))):
-        payload = {"scope": scope, "prefix": prefix_digest, "call_ids": list(valid_ids)}
-        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-        result = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-    return result
+    dual = build_post_turn_anchor_key_dual(scope, prefix_digest, call_ids)
+    return dual.active_digest if dual is not None else None
 
 
 @final
