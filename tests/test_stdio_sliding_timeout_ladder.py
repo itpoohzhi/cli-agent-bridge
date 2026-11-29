@@ -82,7 +82,7 @@ def test_flag_off_preserves_legacy_deadlines() -> None:
     dl_pool = _resolve_deadlines(StdioPoolConfig(), {}, now=100.0, environ={})
     assert dl_pool.policy is None
     assert dl_pool.first_progress_deadline == pytest.approx(100.0 + DEFAULT_FIRST_PROGRESS_TIMEOUT_S)
-    assert dl_pool.idle_deadline == pytest.approx(100.0 + StdioPoolConfig.idle_timeout_s)
+    assert dl_pool.idle_deadline == pytest.approx(100.0 + StdioPoolConfig.turn_idle_timeout_s)
     assert dl_pool.safety_deadline == pytest.approx(100.0 + DEFAULT_SAFETY_CAP_S)
 
     dl_bare = _resolve_deadlines(object(), {}, now=100.0, environ={})

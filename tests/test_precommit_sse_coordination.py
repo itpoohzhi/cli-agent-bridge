@@ -274,3 +274,30 @@ def test_w2b_server_facade_request_snapshot_and_real_diagnostic(monkeypatch):
                    if isinstance(n, ast.FunctionDef) and n.name == "_execute")
     attributes = {n.attr for n in ast.walk(execute) if isinstance(n, ast.Attribute)}
     assert "current_first_event_timeout_s" in attributes
+
+
+def test_passthrough_limits_from_env_reads_dynamic_config_no_cross_hop_split_brain(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """PassthroughLimits.from_env читает dynamic_config.json синхронно со StreamResilienceConfig."""
+    am = importlib.import_module("adapters.passthrough_adapter")
+    pt = importlib.import_module("core.passthrough_precommit")
+    cfg_path = tmp_path / "dynamic_config.json"
+    cfg_path.write_text(
+        json.dumps({
+            "midstream_retry_enabled": True,
+            "first_event_timeout_s": 300,
+            "idle_timeout_s": 1050,
+            "passthrough_read_timeout_s": 330,
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(cfg_path))
+    for k in ("BRIDGE_IDLE_TIMEOUT_S", "BRIDGE_PASSTHROUGH_READ_TIMEOUT_S", "BRIDGE_STREAM_MIDSTREAM_RETRY_ENABLED"):
+        monkeypatch.delenv(k, raising=False)
+    limits = am.PassthroughLimits.from_env()
+    assert limits.idle_timeout_s == pytest.approx(1050.0)
+    assert limits.read_timeout_s == pytest.approx(330.0)
+    sink = pt.PrecommitSink(_Sink(), streaming=True, formatter=lambda m, **kw: m, gone_error=BrokenPipeError)
+    adapter = NS(limits=limits)
+    pt._validate(adapter, sink)

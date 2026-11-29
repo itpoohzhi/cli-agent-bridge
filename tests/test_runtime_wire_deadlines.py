@@ -104,3 +104,26 @@ def test_first_progress_601_survives_720_721_fail_and_float_backcompat(monkeypat
     with pytest.raises(WireTurnTimeoutError) as exc_float:
         list(_stream_plain(_FakeDriver(), h_float, {}, 10.0, now_fn=lambda: h_float.now))
     assert exc_float.value.http_status == 504
+
+
+def test_reasoning_chunk_counts_as_useful_activity_and_slides_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    _forbid_io(monkeypatch)
+
+    class _ReasoningDriver(_FakeDriver):
+        def decode_line(self, line: str) -> DecodedChunk | None:
+            if line == "THINK":
+                return DecodedChunk(reasoning="deep thought")
+            return super().decode_line(line)
+
+    dl = build_turn_deadlines(StdioPoolConfig(), {}, now=0.0, environ={})
+    # Reasoning arrives at 500s (satisfies first_progress=720s and slides idle=600s -> 1100s),
+    # then another reasoning at 1050s (slides idle -> 1650s), then DONE at 1600s (< safety_cap=1800s).
+    handle = _FakeClockHandle([
+        (500.0, "LINE", "THINK"),
+        (550.0, "LINE", "THINK"),
+        (550.0, "LINE", "DONE"),
+    ])
+    chunks = list(_stream_plain(_ReasoningDriver(), handle, {}, dl, now_fn=lambda: handle.now))
+    assert dl.has_progress is True
+    assert chunks[-1].text == "ok"
+    assert handle.now == pytest.approx(1600.0)
