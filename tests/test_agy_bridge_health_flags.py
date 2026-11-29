@@ -33,6 +33,11 @@ from core.lossless_delivery_policy import (  # noqa: E402
 SIX_ENVS = frozenset(FLAG_ENVS.values())
 
 
+@pytest.fixture(autouse=True)
+def _isolate_bridge_key(monkeypatch: pytest.MonkeyPatch) -> None:  # pyright: ignore[reportUnusedFunction]
+    monkeypatch.setenv("AGY_BRIDGE_KEY", "test-isolated-bridge-placeholder")
+
+
 def test_runtime_fields_expose_default_off_snapshot_and_git_sha(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
