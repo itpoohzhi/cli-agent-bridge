@@ -57,6 +57,25 @@ def test_effective_hub_drain_timeout_default_is_not_clamped() -> None:
     assert effective + HUB_DRAIN_TAIL_S + HUB_DRAIN_MARGIN_S <= exit_timeout
 
 
+def test_hub_lifecycle_manager_uses_configured_drain_tail_and_margin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Configured tail and margin must reserve the launchd shutdown budget."""
+    monkeypatch.setenv("BRIDGE_DRAIN_TIMEOUT_S", "300")
+    monkeypatch.setenv("BRIDGE_EXIT_TIMEOUT_S", "300")
+    monkeypatch.setenv("BRIDGE_DRAIN_TAIL_S", "20")
+    monkeypatch.setenv("BRIDGE_DRAIN_MARGIN_S", "10")
+
+    manager = lifecycle.HubLifecycleManager(state_dir=tmp_path)
+    effective = manager.effective_drain_timeout_s
+    exit_timeout = _load_plist(HUB_PLIST)["ExitTimeOut"]
+
+    assert effective == pytest.approx(270.0)
+    assert effective + 20.0 + 10.0 <= exit_timeout
+    assert effective != pytest.approx(float(exit_timeout) - HUB_DRAIN_TAIL_S - HUB_DRAIN_MARGIN_S)
+
+
 def test_effective_hub_drain_timeout_clamps_oversized_drain() -> None:
     """Configured drain above ExitTimeOut (e.g. ExitTimeOut + 120) is clamped."""
     exit_timeout = _load_plist(HUB_PLIST)["ExitTimeOut"]
