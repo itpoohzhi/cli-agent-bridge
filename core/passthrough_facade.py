@@ -25,12 +25,12 @@ from core.route_failure_telemetry import emit_route_failure, finalize_passthroug
 from core.route_eligibility import EligibilityFacts, request_snapshot, route_eligible
 from core.route_health_policy import RetryBudgetConfig, compute_attempt_decision
 from core.routing_contract import ROUTING_ALGORITHM, PreSendTransientError, parse_routes
-from core.routing_weights_runtime import base_model_routing as _model_routing  # noqa: F401
-from core.routing_weights_runtime import effective_model_routing
+from core.routing_weights_runtime import base_model_routing as _model_routing, effective_model_routing  # noqa: F401
 from core.runtime_env import NumSpec, parse_number
 from core.transport_credentials import credential_ready
 from core.transport_routing import route_order
 from core.transport_settings import ROUTING_FLAG, resolve_transport_seed
+from core.wave1_contract_hook import observe_post_contract
 
 @dataclass(frozen=True)
 class PassthroughCall:
@@ -341,7 +341,7 @@ def handle_post(handler: Any, host: Any) -> None:
     if context is None:
         return
     try:
-        if (route := resolve_post_route(context) if read_post_request(context) else None) is not None:
+        if read_post_request(context) and observe_post_contract(context) and (route := resolve_post_route(context)) is not None:
             _dispatch(route)
     except ValueError:
         handler._reject(400, "invalid_request", "invalid transport controls")
