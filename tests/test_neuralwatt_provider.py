@@ -23,7 +23,7 @@ def test_neuralwatt_standard_manifest_loaded_and_valid() -> None:
     assert m.priority == 5
     assert m.routing.weight == 100
     assert m.owned_by == "neuralwatt"
-    assert m.limits.max_concurrent == 5
+    assert m.limits.max_concurrent == 10
     assert m.limits.quota_group == "neuralwatt"
     assert m.limits.timeout_s == 900
     # Единый активный OpenCode Go остаётся включённым failover-резервом (weight 0)
@@ -42,7 +42,7 @@ def test_neuralwatt_standard_100_percent_routing_and_failover_order() -> None:
     backend = fleet["backends"]["neuralwatt"]
     assert backend["base_url"] == "http://127.0.0.1:10830/neuralwatt/v1"
     assert backend["api_key_env"] == "NEURALWATT_API_KEY"
-    assert backend["max_concurrent"] == 5
+    assert backend["max_concurrent"] == 10
 
     models_by_id = {m["id"]: m for m in fleet["models"]}
     ds = models_by_id["deepseek-v4.1-flash"]
@@ -190,9 +190,13 @@ def test_neuralwatt_concurrency_quota_invariants() -> None:
     by_id = {m.provider_id: m for m in loaded.manifests}
     nw = by_id["neuralwatt"].limits.max_concurrent
     nw_flex = by_id["neuralwatt-flex"].limits.max_concurrent
-    # floor=15 (Standard lane: bridge + 3 CLI + 6 DSH + 1 ARL); burst_ceiling=20 (combined)
-    assert nw + 3 + 6 + 1 <= 15
-    assert nw + nw_flex + 3 + 6 + 1 <= 20
+    # Решение 2026-11-29: Standard поднят до 10, Flex снижен до 2 (осталась только редкая mimo-v2.6-pro-flex);
+    # floor=15 (GLM-5.3-Flash / базовый Standard), burst_ceiling=20 (DeepSeek-V4.1-Flash).
+    assert nw == 10
+    assert nw_flex == 2
+    assert nw <= 15
+    assert nw + nw_flex <= 15
+    assert nw + nw_flex <= 20
 
 
 def test_fleet_max_tokens_cache_does_not_poison_on_parse_error(tmp_path: Path, monkeypatch) -> None:
