@@ -195,7 +195,6 @@ BASE_SNAPSHOT_KEYS = frozenset(
         "tool_calls",
         "usage",
         "error",
-        "owner_token_hash",
     }
 )
 DYNAMIC_CFG_ENV = "BRIDGE_DYNAMIC_CONFIG_PATH"
@@ -361,22 +360,21 @@ class ManagedTurnLivenessTests(unittest.TestCase):
         snap = self.manager.get_turn_snapshot(turn.turn_id, owner_token_hash="owner-a")
         self.assertEqual(snap["schema_version"], "1.0")
         self.assertNotIn("liveness", snap)
-        self.assertEqual(len(snap), 18)
+        self.assertNotIn("owner_token_hash", snap)
+        self.assertEqual(len(snap), 17)
         self.assertEqual(set(snap), BASE_SNAPSHOT_KEYS)
 
     def test_update_liveness_adds_optional_nineteenth_key_with_eleven_fields(self) -> None:
         turn = self._turn(stream=True)
         snapshot = LivenessSnapshot(
-            internal_stream=False,
-            stream_requested=None,
-            last_progress_kind="S",
-            idle_remaining_s=12.5,
-            safety_cap_remaining_s=99.0,
+            internal_stream=False, stream_requested=None,
+            last_progress_kind="S", idle_remaining_s=12.5, safety_cap_remaining_s=99.0,
         )
         turn.update_liveness(snapshot)
         snap = self.manager.get_turn_snapshot(turn.turn_id, owner_token_hash="owner-a")
         self.assertEqual(snap["schema_version"], "1.0")
-        self.assertEqual(len(snap), 19)
+        self.assertNotIn("owner_token_hash", snap)
+        self.assertEqual(len(snap), 18)
         self.assertEqual(set(snap), BASE_SNAPSHOT_KEYS | {"liveness"})
         live = snap["liveness"]
         self.assertEqual(set(live), WIRE_KEYS)
@@ -461,9 +459,10 @@ class HubLivenessTelemetryTests(BridgeCase):
         self.upstream = FakeUpstream()
         self.addCleanup(self.upstream.close)
         data = load_raw_fleet()
-        data["backends"]["codex"]["enabled"] = True
-        data["backends"]["codex"]["base_url"] = "http://127.0.0.1:%d/v1" % self.upstream.port
-        data["backends"]["codex"].pop("api_key_env", None)
+        codex = data["backends"]["codex"]
+        codex.update({"enabled": True, "kind": "passthrough", "base_url": "http://127.0.0.1:%d/v1" % self.upstream.port})
+        codex.pop("wrapper", None)
+        codex.pop("api_key_env", None)
         server.FLEET = server._build_catalog(data)
         saved = server.BACKENDS
         self.addCleanup(setattr, server, "BACKENDS", saved)

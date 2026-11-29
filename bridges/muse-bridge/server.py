@@ -147,7 +147,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from core.backend_adapter import ToolCall, ToolFunction, TurnResult, Usage  # noqa: E402
+from core.muse_zen_bridge_telemetry import finalize_muse_turn  # noqa: E402
 from core.chat_key import (  # noqa: E402
     NO_MAX_LEN,
     SOURCES_CACHE_KEY_ONLY,
@@ -272,7 +272,7 @@ TRANSIENT_RETRY_SCOPE = os.environ.get(
 FINISH_RESERVE_S = 35.0
 CLOSE_RESERVE_S = 12.0
 REQUEST_CAP_S = 3600.0
-from adapters.muse_config import get_muse_timeouts
+from adapters.muse_config import get_muse_timeouts  # noqa: E402
 MIN_ATTEMPT_REMAINING_S = float(os.environ.get("MUSE_BRIDGE_MIN_ATTEMPT_S", "120"))
 CONTROL_WRITE_TIMEOUT_S, LIVE_WRITE_TIMEOUT_S = get_muse_timeouts().control_write_timeout_s, get_muse_timeouts().live_write_timeout_s
 APPROVAL_CANCEL_GRACE_S = 15.0
@@ -1396,9 +1396,12 @@ class ServeRun:
             if _exec_dl != float("inf")
             else _now0 + TIMEOUT_S
         )
-        if self.exec_deadline == float("inf"): self.exec_deadline = deadline
-        from core.activity_window import ActivityWindow; activity_window = ActivityWindow(idle_timeout_s=IDLE_TIMEOUT_S, safety_cap_s=min(TIMEOUT_S, REQUEST_CAP_S))
-        setup_deadline = min(_now0 + SERVE_SPAWN_TIMEOUT_S, deadline); self._write_until = setup_deadline
+        if self.exec_deadline == float("inf"):
+            self.exec_deadline = deadline
+        from core.activity_window import ActivityWindow
+        activity_window = ActivityWindow(idle_timeout_s=IDLE_TIMEOUT_S, safety_cap_s=min(TIMEOUT_S, REQUEST_CAP_S))
+        setup_deadline = min(_now0 + SERVE_SPAWN_TIMEOUT_S, deadline)
+        self._write_until = setup_deadline
 
         # Чтение stdout serve — собственным буфером поверх os.read: select по fd не видит строки,
         # уже вычитанные в буфер TextIOWrapper (пачка строк за один write зависала бы).
@@ -1444,7 +1447,8 @@ class ServeRun:
                     from muse_runtime.activity import message_has_useful_data
                     if message_has_useful_data(msg):
                         activity_window.touch()
-                        if self.managed_turn is not None: self.managed_turn.touch_activity("content")
+                        if self.managed_turn is not None:
+                            self.managed_turn.touch_activity("content")
                     return msg
             raise ServeUnavailable("serve read timeout")
 
@@ -3440,36 +3444,18 @@ class Handler(BaseHTTPRequestHandler):
             diagnostic = _redact_secrets(terminal_context_err)
         out["err"] = _redact_secrets(diagnostic)
 
-        # Завершение управляемого хода в TurnSessionManager (для polling/replay после отсоединения).
-        if managed_turn is not None:
-            raw_content = str(out.get("text") or "")
-            parsed_content = raw_content
-            parsed_calls: list[dict] = []
-            if emulate_tools and raw_content and out.get("state") == "ok" and out.get("rc") == 0:
-                parsed_content, parsed_calls = _split_tool_calls(
-                    out.get("chunks") or [raw_content], tool_schemas
-                )
-            p_tok = _estimate_usage_tokens(prompt)
-            c_tok = _estimate_usage_tokens(raw_content)
-            t_res = TurnResult(
-                state="done" if (out.get("state") == "ok" and out.get("rc") == 0) else str(out.get("state") or "backend_error"),
-                rc=int(out.get("rc") or 0),
-                text=parsed_content,
-                err=str(out.get("err") or ""),
-                usage=Usage(input_tokens=p_tok, output_tokens=c_tok),
-                tool_calls=tuple(
-                    ToolCall(
-                        index=int(tc.get("index", idx)),
-                        id=str(tc.get("id", f"call_{idx}")),
-                        type="function",
-                        function=ToolFunction(**tc["function"]),
-                    )
-                    for idx, tc in enumerate(parsed_calls)
-                ),
-            )
-            TURN_MANAGER.complete_turn_from_result(
-                managed_turn, t_res, backend_kind="muse"
-            )
+        # Завершение управляемого хода и неблокирующая телеметрия muse-bridge (BND-5).
+        raw_content = str(out.get("text") or "")
+        parsed_content, parsed_calls = (
+            _split_tool_calls(out.get("chunks") or [raw_content], tool_schemas)
+            if (managed_turn is not None and emulate_tools and raw_content and out.get("state") == "ok" and out.get("rc") == 0)
+            else (raw_content, [])
+        )
+        finalize_muse_turn(TURN_MANAGER, managed_turn, out, {
+            "model": model, "duration_s": time.monotonic() - _t0, "p_tok": _estimate_usage_tokens(prompt),
+            "c_tok": _estimate_usage_tokens(raw_content), "text": parsed_content, "tool_calls": parsed_calls,
+            "turn_id": req_turn_id or None, "chat_digest": chat.digest if chat.keyed else None,
+        })
 
         if self._client_gone:
             _log("client gone (detached turn finalized) — response skipped")

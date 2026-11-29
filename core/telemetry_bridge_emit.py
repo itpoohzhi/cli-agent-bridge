@@ -14,6 +14,7 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
+from core.hash_dual_run import apply_hash_telemetry_defaults
 from core.telemetry_spool import (
     SpoolConfig,
     SpoolWriter,
@@ -35,16 +36,29 @@ _CROSS_BRIDGE_FIELDS: tuple[str, ...] = (
 )
 
 
+def _enrich_event(event: Mapping[str, Any]) -> dict[str, Any]:
+    """Обогатить копию события полями dual-run без затирания явных значений."""
+    enriched = dict(event)
+    applied = apply_hash_telemetry_defaults(enriched)
+    if isinstance(applied, Mapping):
+        enriched = dict(applied)
+    for key in ("canon_version", "hash_mismatch_count"):
+        if key in event and event[key] is not None:
+            enriched[key] = event[key]
+    return enriched
+
+
 def _sanitize_event(
     event: Mapping[str, Any], bridge_source: str, max_len: int, scan_len: int
 ) -> dict[str, Any]:
     """Собрать allowlist-словарь скаляров с редакцией секретов и кросс-мостовыми полями."""
     limit = max(0, max_len)
     eff_scan = max(scan_len, limit)
+    enriched = _enrich_event(event)
     clean: dict[str, Any] = {}
     for key in _ALLOWED_FIELDS:
-        if key in event:
-            clean[key] = sanitize_scalar(event[key], limit, eff_scan)
+        if key in enriched:
+            clean[key] = sanitize_scalar(enriched[key], limit, eff_scan)
     source = first_truthy(
         clean.get("bridge_source"), sanitize_scalar(bridge_source, limit, eff_scan)
     )
