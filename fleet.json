@@ -2034,7 +2034,7 @@
         "high"
       ],
       "default_effort": "high",
-      "context_window": 1000000,
+      "context_window": 524288,
       "max_tokens": 65536,
       "images": {
         "status": "unverified"
