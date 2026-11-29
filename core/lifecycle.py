@@ -29,6 +29,7 @@ import time
 from typing import Any
 
 from core.admission_idle_policy import resolve_drain_actor
+from core.child_registry import bridge_start_mismatch
 from core.drain_policy import (
     DEFAULT_DRAIN_TIMEOUT_S,
     DEFAULT_RETRY_AFTER_S,
@@ -76,21 +77,8 @@ QUEUE_TIMEOUT_S: float = 15.0
 
 KNOWN_CHILD_BINARIES = frozenset(
     {
-        "muse",
-        "muse-cli",
-        "muse-cli.sh",
-        "agy",
-        "agy-cli.sh",
-        "droid",
-        "fake_droid",
-        "fake_serve",
-        "node",
-        "python",
-        "python3",
-        "bash",
-        "sh",
-        "zsh",
-        "sleep",
+        "muse", "muse-cli", "muse-cli.sh", "agy", "agy-cli.sh", "droid", "fake_droid", "fake_serve",
+        "node", "python", "python3", "bash", "sh", "zsh", "sleep", "codex", "claude", "opencode",
     }
 )
 
@@ -111,7 +99,8 @@ def has_live_parent(pid: int, entry: Mapping[str, object]) -> bool:
         if isinstance(parent, int) and not isinstance(parent, bool) and parent > 1:
             try:
                 os.kill(parent, 0)
-                return True
+                if not (key == "bridge_pid" and bridge_start_mismatch(parent, entry.get("bridge_start"))):
+                    return True  # PID reuse (чужой lstart) защиты потомкам не даёт
             except ProcessLookupError:
                 pass
             except OSError:

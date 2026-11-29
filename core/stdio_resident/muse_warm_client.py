@@ -1,11 +1,14 @@
 """Warm stdio MSP v1 клиент Muse (VER-008, AD-004/AD-006; флаг default false)."""
 from __future__ import annotations
 
-import copy, json, math, os, select, signal, subprocess, threading, time
+import copy, json, math, os, select, subprocess, threading, time
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from core.child_registry import finalize_group_close, register_child
+from core.proc_groups import spawn_registered
 from core.runtime_env import env_bool
+from core.stdio_resident.process_reaper import get_process_start_time, terminate_process_group
 
 WARM_FLAG = "MUSE_WARM_MSP_STDIO_ENABLED"
 RETRYABLE_MSP_CODES = frozenset({-32001, -32031})
@@ -62,13 +65,10 @@ class _StdioMspTransport:
     def __init__(self, argv: list[str], on_notification: NotificationHandler, timeout_s: float) -> None:
         self._on_notification, self._timeout_s = on_notification, timeout_s
         self._next_id, self._lock, self._buf = 0, threading.Lock(), bytearray()
-        self._proc = subprocess.Popen(
-            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, start_new_session=True
-        )
+        self._proc = spawn_registered(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, start_new_session=True)
+        self._start = get_process_start_time(self._proc.pid)
+        register_child(self._proc.pid, self._proc.pid, "muse", self._start)  # переживает SIGKILL хаба
         if self._proc.stdin is not None: os.set_blocking(self._proc.stdin.fileno(), False)
-        self._closed = False
-        self._closed_proc: Any = None
-        self._pgid = self._resolve_pgid()
     def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
             self._next_id += 1
@@ -80,113 +80,12 @@ class _StdioMspTransport:
             payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
             if params is not None: payload["params"] = params
             self._send(payload, time.monotonic() + self._timeout_s)
-    def _resolve_pgid(self) -> int | None:
-        cached = getattr(self, "_pgid", None)
-        pid = getattr(self._proc, "pid", None)
-        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-            return cached if isinstance(cached, int) and not isinstance(cached, bool) and cached > 0 else None
-        poll_fn = getattr(self._proc, "poll", None)
-        if callable(poll_fn) and poll_fn() is not None:
-            return cached if isinstance(cached, int) and not isinstance(cached, bool) and cached > 0 else None
-        try:
-            pgid = os.getpgid(pid)
-        except OSError:
-            pgid = cached if isinstance(cached, int) and not isinstance(cached, bool) and cached > 0 else pid
-        try:
-            if pgid <= 0 or pgid == os.getpgrp():
-                return None
-        except OSError:
-            pass
-        return pgid
-    def _signal_group(self, pgid: int | None, sig: int, fallback: Callable[[], None]) -> None:
-        if pgid is not None:
-            try:
-                os.killpg(pgid, sig)
-                return
-            except OSError:
-                pass
-        try:
-            fallback()
-        except OSError:
-            pass
-    @staticmethod
-    def _group_alive(pgid: int) -> bool:
-        try:
-            os.killpg(pgid, 0)
-        except PermissionError:
-            return True
-        except OSError:
-            return False
-        return True
-
-    def _wait_group_exit(self, pgid: int, timeout_s: float) -> bool:
-        deadline = time.monotonic() + max(0.0, timeout_s)
-        while self._group_alive(pgid) and time.monotonic() < deadline:
-            time.sleep(0.01)
-        return not self._group_alive(pgid)
-
-    def _force_kill_group(
-        self,
-        pgid: int | None,
-        fallback: Callable[[], object],
-        *,
-        reap_leader: bool = True,
-        wait_group: bool = True,
-    ) -> None:
-        self._signal_group(pgid, signal.SIGKILL, fallback)
-        if reap_leader:
-            try:
-                self._proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                pass
-        if wait_group and pgid is not None:
-            self._wait_group_exit(pgid, 2.0)
-
-    @staticmethod
-    def _pid_present(pid: int) -> bool:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        except OSError:
-            return False
-        return True
-
-    def _can_signal_reaped_group(self, pgid: int | None) -> bool:
-        if pgid is None or self._pid_present(pgid):
-            return False
-        return self._group_alive(pgid)
-
     def close(self) -> None:
-        if getattr(self, "_closed", False) and getattr(self, "_closed_proc", self._proc) is self._proc:
-            return
-        pgid = self._resolve_pgid()
-        try:
-            if self._proc.poll() is not None:
-                if pgid is not None and self._can_signal_reaped_group(pgid):
-                    self._signal_group(pgid, signal.SIGTERM, lambda: None)
-                    if not self._wait_group_exit(pgid, min(0.25, max(0.0, self._timeout_s))):
-                        self._force_kill_group(pgid, lambda: None, reap_leader=False)
-                return
-            self._signal_group(pgid, signal.SIGTERM, self._proc.terminate)
-            leader_timed_out = False
-            try:
-                self._proc.wait(timeout=self._timeout_s)
-            except subprocess.TimeoutExpired:
-                leader_timed_out = True
-            if leader_timed_out:
-                self._force_kill_group(pgid, self._proc.kill, wait_group=False)
-                return
-            if pgid is None or not self._can_signal_reaped_group(pgid):
-                return
-            if self._wait_group_exit(pgid, min(0.25, max(0.0, self._timeout_s))):
-                return
-            self._force_kill_group(pgid, self._proc.kill)
-        finally:
-            self._closed = True
-            self._closed_proc = self._proc
+        pid = self._proc.pid  # лидер своей сессии: гасим всю PGID (внуки `muse serve` не остаются сиротами)
+        start = getattr(self, "_start", "")  # bare-транспорт (тесты) без __init__; lstart мёртвого PID не берём (PID reuse)
+        if not start and self._proc.poll() is None: start = get_process_start_time(pid)
+        # PGID гасим всегда: внуки могут жить и после выхода лидера сессии
+        finalize_group_close(self._proc, pid, start, terminate_process_group(self._proc, pid, start, cancel_grace_s=self._timeout_s))
     def _send(self, payload: dict[str, Any], deadline: float) -> None:
         if self._proc.stdin is None: raise MspError(-32001, "msp stdin closed")
         fd, view = self._proc.stdin.fileno(), memoryview((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))

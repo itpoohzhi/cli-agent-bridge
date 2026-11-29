@@ -13,11 +13,11 @@ transport:
   bridge: {base_url: 'http://127.0.0.1:10830/neuralwatt/v1', api_key_env: NEURALWATT_API_KEY}
 allow_base_url:
 - {scheme: http, host: 127.0.0.1, port: 10830, path_prefix: /neuralwatt/v1}
-# Квота аккаунта NeuralWatt tier=max (GET /v1/rate_limits 2026-11-22T17:21:34Z, deepseek-ai/DeepSeek-V4.1-Flash):
-# floor=15, flex_floor=22, burst_ceiling=20, effective_concurrency=20.
-# Standard lane (без flex_floor): 5 (bridge neuralwatt) + 3 (OpenCode CLI) + 6 (DSH) + 1 (ARL sem) = 15 <= 15 (floor).
-# Совместный worst-case с neuralwatt-flex (max_concurrent: 5): 5 + 5 + 3 + 6 + 1 = 20 <= 20 (burst_ceiling).
-limits: {max_concurrent: 5, quota_group: neuralwatt, timeout_s: 900}
+# Квота аккаунта NeuralWatt tier=max (GET /v1/rate_limits, deepseek-ai/DeepSeek-V4.1-Flash):
+# floor=15, flex_floor=22, burst_ceiling=20 (effective_concurrency=20 для DeepSeek, 15 для GLM-5.3-Flash).
+# Ребалансировка под параллельные панели (решение владельца 2026-11-29): bridge neuralwatt 10 + neuralwatt-flex 2 = 12 <= 20 burst_ceiling
+# (внешний прямой резерв OpenCode CLI/DSH/ARL не суммируется жёстко в 15; при одновременном пике >15 GLM / >20 DeepSeek срабатывает 429 + retry/failover).
+limits: {max_concurrent: 10, quota_group: neuralwatt, timeout_s: 900}
 discovery:
   method: static
   static: [deepseek-v4.1-flash, glm-5.3-flash]

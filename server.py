@@ -122,6 +122,7 @@ from core.resilience import (  # noqa: E402
     ResilienceLease,
     ResilienceManager,
 )
+from core.hub_shutdown_hooks import reap_hub_startup_artifacts, shutdown_hub_children  # noqa: E402
 from core.lifecycle import (  # noqa: E402,F401 - сохраняем прежние реэкспорты фасада
     DEFAULT_DRAIN_SECONDS, KEEPALIVE_INTERVAL_S, RESERVED_INTERACTIVE_SLOTS,
     QUEUE_TIMEOUT_S as QOS_DEFAULT_QUEUE_TIMEOUT_S, QoSSlotManager as QoSSlotManager,
@@ -2210,17 +2211,11 @@ def _shutdown_one(proc: "RpcProcess", close_kwargs: dict) -> None:
     proc.close(**close_kwargs)
 
 
-from core.shutdown_budget import shutdown_backends_and_standby, shutdown_codex_standby as _shutdown_codex_standby, sweep_workspace_safely  # noqa: E402
-
-
 def _kill_all(*_: Any) -> None:
     """SIGTERM/SIGINT моста: закрытие детей с настроенным грейсом и выход."""
-    closed = shutdown_all()
-    # Остальные бэкенды: droid уже закрыт выше (его adapter.shutdown() — тот же shutdown_all).
-    shutdown_backends_and_standby(BACKENDS, ("droid",))
-    # Ходы убиты: свежие prompt/turn-файлы собственных детей больше не нужны (RW-010).
-    sweep_workspace_safely(_sweep_workspace, 0.0, lambda exc: _log(f"sweep_workspace_failed err={_err_summary(exc, 80)!r}"))
-    _log(f"shutdown: closed {closed} child process group(s)")
+    # Ходы убиты: свежие prompt/turn-файлы собственных детей больше не нужны (RW-010); droid закрывает shutdown_all.
+    shutdown_hub_children(BACKENDS, shutdown_all, TURN_MANAGER, lambda: _sweep_workspace(cutoff_s=0.0))
+    _log("shutdown: hub children terminated")
     os._exit(0)
 
 
@@ -3683,10 +3678,7 @@ def _configured_drain_timeout_s() -> float:
 
 
 def _force_kill_all_on_drain() -> None:
-    TURN_MANAGER.kill_all_active()
-    shutdown_all()
-    shutdown_backends_and_standby(BACKENDS, ("droid",))
-    sweep_workspace_safely(_sweep_workspace, 60.0)
+    shutdown_hub_children(BACKENDS, shutdown_all, TURN_MANAGER, lambda: _sweep_workspace(cutoff_s=60.0))
 
 
 TURN_MANAGER = TurnSessionManager(
@@ -7778,6 +7770,7 @@ def main() -> None:
     _sweep_workspace()
     reconcile_children()
     LIFECYCLE.reap_startup_orphans()
+    reap_hub_startup_artifacts()
     if RECEIPT_REQUIRED:
         try:
             _droid_image()

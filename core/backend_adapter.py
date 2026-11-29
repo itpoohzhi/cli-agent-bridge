@@ -15,7 +15,6 @@ import re
 import threading
 import inspect
 from abc import ABC, abstractmethod
-from core.shutdown_budget import bounded_adapters_shutdown
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import (
@@ -33,6 +32,7 @@ from urllib.parse import unquote, urlsplit
 from core import backend_routing_models as _routing_models
 from core.backend_params import validate_backend_params
 from core.effort_policy import EFFORT_LEVELS as _RANKED_EFFORT_LEVELS
+from core.stdio_resident.parallel_reap import map_parallel
 from core.route_attempts import ALLOWED_FAILOVER_STATUSES
 from core.routing_contract import FleetViolation as FleetViolation
 
@@ -913,8 +913,6 @@ class AdapterRegistry:
     def max_concurrent_total(self) -> int:
         return sum(a.max_concurrent for a in self._adapters.values())
 
-    def shutdown(
-        self, exclude: tuple = (), total_timeout_s: float | None = None
-    ) -> None:
-        """Остановить адаптеры в пределах общего best-effort дедлайна."""
-        bounded_adapters_shutdown(list(self._adapters.values()), exclude, total_timeout_s)
+    def shutdown(self, exclude: tuple = ()) -> None:
+        """Остановить адаптеры параллельно (кроме `exclude` по id); сбой одного не мешает остальным."""
+        _ = map_parallel(lambda a: a.shutdown(), [a for a in self._adapters.values() if a.id not in exclude], quiet=True)

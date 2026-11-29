@@ -17,6 +17,7 @@ from core.stdio_resident.standby_pool_fsm import (
     ActionKind, ClaimAttempt, PoolAction, PoolBudget, PoolState, ProfileKey, SlotRecord, StandbyAdapter,
     StandbyLimits, WarmSlotHandle, WarmupReport,
 )
+from core.stdio_resident.parallel_reap import map_parallel
 from core.zero_canon_fs import resolve_hub_dynamic_config
 
 _log = logging.getLogger(__name__)
@@ -140,8 +141,7 @@ class DemandStandbyPool:
         _ = wait(list(self._futures), timeout=timeout_s)
         return len(doomed)
     def _limits(self) -> StandbyLimits:
-        env, dyn = self._config()
-        self._lim = fsm.parse_limits(env, dyn)
+        self._lim = fsm.parse_limits(*self._config())
         return self._lim
     def _state(self) -> PoolState:
         return PoolState(tuple(self._slots.values()), tuple(self._demand.items()),
@@ -203,8 +203,7 @@ class DemandStandbyPool:
                      if fsm.can_claim_slot(s, profile, session_key) and s.slot_id in self._handles]
             ready.sort(key=lambda s: s.session_key is None)
             return (ready[0].slot_id, ready[0].epoch, self._handles[ready[0].slot_id]) if ready else None
-    def _commit_claim(self, sid: str, epoch: int, profile: ProfileKey, alive: bool,
-                      session_key: str | None) -> SlotRecord | None:
+    def _commit_claim(self, sid: str, epoch: int, profile: ProfileKey, alive: bool, session_key: str | None) -> SlotRecord | None:
         with self._lock:
             prev = self._slots.get(sid)
             if prev is None or prev.epoch != epoch or not fsm.can_claim_slot(prev, profile, session_key):
@@ -277,15 +276,16 @@ class DemandStandbyPool:
             ps, acts = fsm.plan_dispose_done(self._state(), sid, ep, PoolBudget(lim, self._clock(), self._total_rss(exclude=sid)))
             return self._commit(ps, acts), acts
     def _dispose_many(self, doomed: list[Doomed]) -> None:
-        for sid, ep, entry in doomed:
-            adapter, handle = entry
-            try:
-                adapter.dispose(handle)
-            except Exception as exc:
-                _log.warning("dispose failed err=%s", type(exc).__name__)
-            extra, acts = self._finalize_disposed(sid, ep, entry, self._safe_dead(adapter, handle))
-            if extra or acts:
-                self._finish(extra, acts)
+        _ = map_parallel(self._dispose_one, doomed)  # N слотов гасятся за O(1), а не N * grace
+    def _dispose_one(self, item: Doomed) -> None:
+        sid, ep, entry = item
+        try:
+            entry[0].dispose(entry[1])
+        except Exception as exc:
+            _log.warning("dispose failed err=%s", type(exc).__name__)
+        extra, acts = self._finalize_disposed(sid, ep, entry, self._safe_dead(*entry))
+        if extra or acts:
+            self._finish(extra, acts)
     @staticmethod
     def _safe_alive(adapter: StandbyAdapter, handle: WarmSlotHandle) -> bool:
         try:

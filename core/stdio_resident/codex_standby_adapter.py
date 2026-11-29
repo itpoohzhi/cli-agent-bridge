@@ -32,7 +32,6 @@ _BASE_ARGV = ("codex", "app-server")
 _MIB = 1024 * 1024
 _pool_lock = threading.Lock()
 _pool: DemandStandbyPool | None = None
-_atexit_registered = False
 
 
 @dataclass
@@ -151,15 +150,22 @@ class CodexStandbyAdapter:
 
 
 def get_codex_standby_pool() -> DemandStandbyPool:
-    """Ленивый синглтон пула (создаётся только при включённом флаге); atexit-shutdown регистрируется один раз."""
-    global _pool, _atexit_registered
+    """Ленивый синглтон пула (создаётся только при включённом флаге)."""
+    global _pool
     with _pool_lock:
         if _pool is None:
             _pool = DemandStandbyPool({_BACKEND_ID: CodexStandbyAdapter()})
-            if not _atexit_registered:
-                _ = atexit.register(shutdown_codex_standby_pool)
-                _atexit_registered = True
+            _ = atexit.register(shutdown_codex_standby_pool)
         return _pool
+
+
+def shutdown_codex_standby_pool(timeout_s: float | None = None) -> int:
+    """Гасит все warm-слоты (no-op без созданного пула); возвращает число убитых handle."""
+    with _pool_lock:
+        pool = _pool
+    if pool is None:
+        return 0
+    return pool.drain_and_shutdown() if timeout_s is None else pool.drain_and_shutdown(timeout_s)
 
 
 def set_codex_standby_pool(pool: DemandStandbyPool | None) -> DemandStandbyPool | None:
@@ -168,17 +174,6 @@ def set_codex_standby_pool(pool: DemandStandbyPool | None) -> DemandStandbyPool 
     with _pool_lock:
         old, _pool = _pool, pool
     return old
-
-
-def shutdown_codex_standby_pool() -> None:
-    """Идемпотентный безопасный shutdown синглтона (atexit и вызов из `server.py`); ошибки не пробрасываются."""
-    pool = set_codex_standby_pool(None)
-    if pool is None:
-        return
-    try:
-        pool.drain_and_shutdown()
-    except Exception as exc:
-        _LOGGER.warning("codex standby shutdown failed err=%s", type(exc).__name__)
 
 
 def codex_standby_profile(envelope: ResidentTurnEnvelope, iso: ZeroCanonIsolation) -> ProfileKey:

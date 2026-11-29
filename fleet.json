@@ -458,7 +458,7 @@
       "kind": "passthrough",
       "enabled": true,
       "owned_by": "neuralwatt",
-      "max_concurrent": 5,
+      "max_concurrent": 10,
       "base_url": "http://127.0.0.1:10830/neuralwatt/v1",
       "api_key_env": "NEURALWATT_API_KEY",
       "failover_statuses": [
@@ -918,7 +918,7 @@
       "kind": "passthrough",
       "enabled": true,
       "owned_by": "neuralwatt-flex",
-      "max_concurrent": 5,
+      "max_concurrent": 2,
       "base_url": "http://127.0.0.1:10830/neuralwatt/v1",
       "api_key_env": "NEURALWATT_API_KEY",
       "params": {
