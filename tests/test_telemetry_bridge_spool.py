@@ -113,6 +113,7 @@ def _assert_multiprocess_payload(
 def test_multiprocess_spool_to_single_duckdb_writer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    pytest.importorskip("duckdb")
     monkeypatch.setenv("BRIDGE_TELEMETRY_BRIDGES", "1")
     db_path = tmp_path / "hub" / "bridge_telemetry.duckdb"
     spool_dir = tmp_path / "hub" / "spool"

@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+import core.request_telemetry as rt
 from core.request_telemetry import RequestTelemetryStore
 from core.telemetry_spool import (
     SpoolWriter,
@@ -28,18 +29,20 @@ from core.telemetry_spool_quarantine import QUARANTINE_NAME, write_quarantine_ro
 
 
 def _open_store(
-    tmp_path: Path, name: str, *, force_sqlite: bool = False, **extra: Any
+    tmp_path: Path, name: str, *, force_sqlite: bool | None = None, **extra: Any
 ) -> tuple[RequestTelemetryStore, Path]:
+    if force_sqlite is False:
+        pytest.importorskip("duckdb")
     spool_dir = tmp_path / name / "spool"
     store = RequestTelemetryStore(
         str(tmp_path / name / "bridge_telemetry.duckdb"),
-        force_sqlite=force_sqlite,
+        force_sqlite=bool(force_sqlite),
         autostart=False,
         enabled=True,
         spool_dir=str(spool_dir),
         **extra,
     )
-    expected_engine = "sqlite3" if force_sqlite else "duckdb"
+    expected_engine = "sqlite3" if force_sqlite or rt.duckdb is None else "duckdb"
     assert store.ensure_open() and store.engine == expected_engine
     return store, spool_dir
 
@@ -98,13 +101,8 @@ def test_f001_transient_outage_over_retries_within_min_age_drops_zero(
             clock["t"] = ts
             assert store.flush() == 0
             snap = store.spool_status()
-            assert (
-                snap["spool_poison_skipped"],
-                snap["spool_poison_dropped_rows"],
-            ) == (
-                0,
-                0,
-            )
+            assert snap["spool_poison_skipped"] == 0
+            assert snap["spool_poison_dropped_rows"] == 0
             assert store._stats["dropped_events"] == 0
             assert not (spool_dir / QUARANTINE_NAME).exists()
 

@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+import core.request_telemetry as rt
 from core.request_telemetry import RequestTelemetryStore
 from core.telemetry_spool import (
     SpoolIngester,
@@ -53,7 +54,8 @@ def _open_spool_store(
         spool_dir=str(spool_dir),
         **extra,
     )
-    assert store.ensure_open() and store.engine == "duckdb"
+    want = "duckdb" if rt.duckdb is not None else "sqlite3"
+    assert store.ensure_open() and store.engine == want
     return store, spool_dir
 
 
@@ -109,9 +111,7 @@ def test_f001_twelve_plus_bridge_restarts_prune_dead_pids(
         snap = store.spool_status()
         assert snap["spool_ingested"] == restarts and snap["spool_segments"] == 0
         assert snap["spool_overflow"] is False and snap["spool_lag_bytes"] == 0
-        assert (
-            snap["spool_errors"] == 0 and list(spool_dir.glob("spool-*.ndjson")) == []
-        )
+        assert snap["spool_errors"] == 0 and not list(spool_dir.glob("spool-*.ndjson"))
         assert store.get_telemetry_payload()["summary"]["total_requests"] == restarts
     finally:
         store.close()

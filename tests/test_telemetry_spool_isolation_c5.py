@@ -23,6 +23,8 @@ from core.telemetry_spool_quarantine import (
 def _open_store(
     tmp_path: Path, name: str, *, force_sqlite: bool = False, **extra: Any
 ) -> tuple[RequestTelemetryStore, Path]:
+    if not force_sqlite:
+        pytest.importorskip("duckdb")
     spool_dir = tmp_path / name / "spool"
     store = RequestTelemetryStore(
         str(tmp_path / name / "bridge_telemetry.duckdb"),

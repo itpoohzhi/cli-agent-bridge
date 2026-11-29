@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+import core.request_telemetry as rt
 from core.request_telemetry import RequestTelemetryStore
 from core.telemetry_spool import SpoolIngester, SpoolWriter, resolve_spool_config
 from core.telemetry_spool_quarantine import (
@@ -20,20 +21,21 @@ from core.telemetry_spool_quarantine import (
 
 
 def _open_store(
-    tmp_path: Path, name: str, *, force_sqlite: bool = False, **extra: Any
+    tmp_path: Path, name: str, *, force_sqlite: bool | None = None, **extra: Any
 ) -> tuple[RequestTelemetryStore, Path]:
+    if force_sqlite is False:
+        pytest.importorskip("duckdb")
     spool_dir = tmp_path / name / "spool"
     store = RequestTelemetryStore(
         str(tmp_path / name / "bridge_telemetry.duckdb"),
-        force_sqlite=force_sqlite,
+        force_sqlite=bool(force_sqlite),
         autostart=False,
         enabled=True,
         spool_dir=str(spool_dir),
         **extra,
     )
-    assert store.ensure_open() and store.engine == (
-        "sqlite3" if force_sqlite else "duckdb"
-    )
+    want = "sqlite3" if force_sqlite or rt.duckdb is None else "duckdb"
+    assert store.ensure_open() and store.engine == want
     return store, spool_dir
 
 

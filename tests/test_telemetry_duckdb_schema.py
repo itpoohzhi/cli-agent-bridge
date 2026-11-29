@@ -7,7 +7,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import duckdb
 import pytest
 
 import core.request_telemetry as rt
@@ -73,6 +72,7 @@ def _seed_legacy_table(
         con.commit()
         con.close()
         return
+    duckdb = pytest.importorskip("duckdb")
     con = duckdb.connect(str(db_path))
     con.execute(f"CREATE TABLE bridge_requests ({schema})")
     con.execute(sql, values)
@@ -103,6 +103,8 @@ def test_insert_sql_is_explicitly_named_for_all_columns() -> None:
 def test_fresh_table_named_insert_and_payload_fields(
     tmp_path: Path, force_sqlite: bool, expected_engine: str
 ) -> None:
+    if not force_sqlite:
+        pytest.importorskip("duckdb")
     store = _make_store(
         tmp_path / expected_engine / "telemetry.duckdb", force_sqlite=force_sqlite
     )
