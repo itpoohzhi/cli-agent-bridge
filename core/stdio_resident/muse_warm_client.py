@@ -1,7 +1,7 @@
 """Warm stdio MSP v1 клиент Muse (VER-008, AD-004/AD-006; флаг default false)."""
 from __future__ import annotations
 
-import copy, json, math, os, select, subprocess, threading, time
+import copy, json, math, os, select, signal, subprocess, threading, time
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -62,7 +62,9 @@ class _StdioMspTransport:
     def __init__(self, argv: list[str], on_notification: NotificationHandler, timeout_s: float) -> None:
         self._on_notification, self._timeout_s = on_notification, timeout_s
         self._next_id, self._lock, self._buf = 0, threading.Lock(), bytearray()
-        self._proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        self._proc = subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, start_new_session=True
+        )
         if self._proc.stdin is not None: os.set_blocking(self._proc.stdin.fileno(), False)
     def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
@@ -75,14 +77,44 @@ class _StdioMspTransport:
             payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
             if params is not None: payload["params"] = params
             self._send(payload, time.monotonic() + self._timeout_s)
+    def _resolve_pgid(self) -> int | None:
+        pid = getattr(self._proc, "pid", None)
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return None
+        try:
+            pgid = os.getpgid(pid)
+        except OSError:
+            pgid = pid
+        try:
+            if pgid <= 0 or pgid == os.getpgrp():
+                return None
+        except OSError:
+            pass
+        return pgid
+    def _signal_group(self, pgid: int | None, sig: int, fallback: Callable[[], None]) -> None:
+        if pgid is not None:
+            try:
+                os.killpg(pgid, sig)
+                return
+            except OSError:
+                pass
+        try:
+            fallback()
+        except OSError:
+            pass
     def close(self) -> None:
-        if self._proc.poll() is None:
-            self._proc.terminate()
-            try: self._proc.wait(timeout=self._timeout_s)
+        if self._proc.poll() is not None:
+            return
+        pgid = self._resolve_pgid()
+        self._signal_group(pgid, signal.SIGTERM, self._proc.terminate)
+        try:
+            self._proc.wait(timeout=self._timeout_s)
+        except subprocess.TimeoutExpired:
+            self._signal_group(pgid, signal.SIGKILL, self._proc.kill)
+            try:
+                self._proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
-                self._proc.kill()
-                try: self._proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired: pass
+                pass
     def _send(self, payload: dict[str, Any], deadline: float) -> None:
         if self._proc.stdin is None: raise MspError(-32001, "msp stdin closed")
         fd, view = self._proc.stdin.fileno(), memoryview((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
