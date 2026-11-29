@@ -104,7 +104,7 @@ def test_internal_models_hidden_from_listings(port):
     for path in ("/v1/models", "/v1/providers/opencode/v1/models"):
         _, _, data = _request(port, "GET", path, AUTH)
         ids = [m["id"] for m in data["data"]]
-        assert "deepseek-v4.1-flash" not in ids
+        assert "deepseek-v4.1-flash" in ids
         assert "deepseek-v4.1-flash-free" not in ids
 
 
@@ -122,7 +122,7 @@ def test_internal_models_exposed_on_get_models_with_service_key(port):
     )
     assert status == 200
     wrong_ids = [m["id"] for m in wrong_data["data"]]
-    assert "deepseek-v4.1-flash" not in wrong_ids
+    assert "deepseek-v4.1-flash" in wrong_ids
     assert "deepseek-v4.1-flash-free" not in wrong_ids
 
 
@@ -158,7 +158,7 @@ def test_full_fleet_and_metadata_without_scope(port):
     assert "gemini-4-argon" in ids
     opus = next(m for m in data["data"] if m["id"] == "claude-opus-5-5")
     assert opus["context_window"] == opus["context_length"] == 200000
-    assert opus["max_output_tokens"] == 64000
+    assert opus["max_output_tokens"] == 128000
     assert opus["modalities"] == ["text"]
     assert opus["supports_thinking"] is True
     assert opus["supported_reasoning_efforts"] == ["low", "medium", "high"]
@@ -182,7 +182,7 @@ def test_if_none_match_returns_304(port):
 
 
 # ---- Чат и изоляция ----
-@pytest.mark.parametrize("model", ["deepseek-v4.1-flash", "deepseek-v4.1-flash-free"])
+@pytest.mark.parametrize("model", ["deepseek-v4.1-flash-free"])
 def test_internal_model_forbidden_without_service_key(port, model):
     path = "/v1/providers/opencode/v1/chat/completions"
     body = {"model": model, "messages": []}

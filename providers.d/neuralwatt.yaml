@@ -15,9 +15,9 @@ allow_base_url:
 - {scheme: http, host: 127.0.0.1, port: 10830, path_prefix: /neuralwatt/v1}
 # Квота аккаунта NeuralWatt tier=max (GET /v1/rate_limits 2026-11-22T17:21:34Z, deepseek-ai/DeepSeek-V4.1-Flash):
 # floor=15, flex_floor=22, burst_ceiling=20, effective_concurrency=20.
-# Standard lane (без flex_floor): 2 (bridge neuralwatt) + 3 (OpenCode CLI) + 6 (DSH) + 1 (ARL sem) = 12 <= 15 (floor).
-# Совместный worst-case с neuralwatt-flex (max_concurrent: 8): 2 + 8 + 3 + 6 + 1 = 20 <= 20 (burst_ceiling).
-limits: {max_concurrent: 2, quota_group: neuralwatt, timeout_s: 300}
+# Standard lane (без flex_floor): 5 (bridge neuralwatt) + 3 (OpenCode CLI) + 6 (DSH) + 1 (ARL sem) = 15 <= 15 (floor).
+# Совместный worst-case с neuralwatt-flex (max_concurrent: 5): 5 + 5 + 3 + 6 + 1 = 20 <= 20 (burst_ceiling).
+limits: {max_concurrent: 5, quota_group: neuralwatt, timeout_s: 900}
 discovery:
   method: static
   static: [deepseek-v4.1-flash, glm-5.3-flash]
@@ -29,13 +29,13 @@ family_rule:
 models_overrides:
   deepseek-v4.1-flash:
     name: DeepSeek V4.1 Flash (NeuralWatt)
-    efforts: ['off', low, high, max]
+    efforts: ['off', low, high, xhigh, max]
     default_effort: high
     context_window: 1048560
     max_tokens: 393216
     input: [text]
     images: {cli_registry: explicit_supported, status: unverified, method: null, proof: null}
-    # Роли deepseek-v4.1-flash (ARL/Brief-review/Coordinator/Explorer) ограничены <=112640 Б (<200K токенов) для безопасного failover на opencode-go.
+    # Роли deepseek-v4.1-flash (ARL/Brief-review/Coordinator/Explorer/Summarizer/Reviewer/Repair) ограничены <=204800 Б для безопасного failover на opencode-go.
     policy_lines: [108, 121, 127, 133, 136]
   glm-5.3-flash:
     name: GLM 5.3 Flash (NeuralWatt)

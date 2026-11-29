@@ -913,9 +913,9 @@
       "bridge": true,
       "enabled": true,
       "kind": "passthrough",
-      "max_concurrent": 2,
+      "max_concurrent": 5,
       "quota_group": "neuralwatt",
-      "timeout_s": 300.0
+      "timeout_s": 900.0
     },
     "neuralwatt-flex": {
       "allow_base_url": [
@@ -929,7 +929,7 @@
       "bridge": true,
       "enabled": true,
       "kind": "passthrough",
-      "max_concurrent": 8,
+      "max_concurrent": 5,
       "quota_group": "neuralwatt-flex",
       "timeout_s": 600.0
     },

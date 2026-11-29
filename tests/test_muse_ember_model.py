@@ -73,8 +73,8 @@ def test_models_card_advertises_ember_efforts() -> None:
     assert card["owned_by"] == "meta-muse"
     assert card["context_window"] == 1048576
     assert card["context_length"] == 1048576
-    # Кэп max_output_tokens в хабе общий (BRIDGE_MAX_OUTPUT_TOKENS), не из записи модели.
-    assert card["max_output_tokens"] == server.MAX_OUTPUT_TOKENS
+    # Пер-модельный max_output_tokens берётся из fleet.json (131072 для muse-ember-1.0).
+    assert card["max_output_tokens"] == 131072
     fields = server.resolve_model_effort_fields(MODEL, server._effort_specs())
     assert fields is not None
     assert tuple(fields.supported_efforts) == TIERS

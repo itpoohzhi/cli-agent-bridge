@@ -540,3 +540,39 @@ def clamp_thinking_budget(body: Mapping[str, Any]) -> Dict[str, Any]:
         return out
     del out["thinking"]
     return out
+
+
+_DEEPSEEK_FLASH_PREFIX = "deepseek-v4.1-flash"
+_REASONING_OFF_VALUES = ("none", "off")
+
+
+def strip_zero_temperature_for_reasoning(
+    body: Mapping[str, Any],
+    model_id: str,
+    *,
+    logical_effort: Any = None,
+) -> Dict[str, Any]:
+    """Снимает `temperature <= 0.0` для `deepseek-v4.1-flash*` при активном reasoning.
+
+    NeuralWatt отклоняет `temperature=0.0` с HTTP 400 при включённом мышлении.
+    Явное `effort=off` (`reasoning_effort in {"none", "off"}` или `thinking.type == "disabled"`)
+    и положительные температуры (`> 0.0`) не трогаются. Вход не мутируется.
+    """
+    out = pristine_body(body)
+    if "temperature" not in out:
+        return out
+    base = str(model_id or out.get("model") or "").strip().lower().rsplit("/", 1)[-1]
+    if not base.startswith(_DEEPSEEK_FLASH_PREFIX):
+        return out
+    if isinstance(logical_effort, str) and logical_effort.strip().lower() in _REASONING_OFF_VALUES:
+        return out
+    raw_effort = out.get("reasoning_effort")
+    if isinstance(raw_effort, str) and raw_effort.strip().lower() in _REASONING_OFF_VALUES:
+        return out
+    thinking = out.get("thinking")
+    if isinstance(thinking, Mapping) and str(thinking.get("type") or "").strip().lower() == "disabled":
+        return out
+    temp = _to_number(out.get("temperature"))
+    if temp is not None and temp <= 0.0:
+        out.pop("temperature", None)
+    return out

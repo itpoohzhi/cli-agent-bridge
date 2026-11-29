@@ -48,7 +48,8 @@ def _apply_legacy_passthrough_transforms(
     out = _pem.apply_prepared_off_patch(prepared, body.request, route.request, adapter, backend_id)
     if _pem.drops_thinking_route(adapter, backend_id):
         out = _pem.drop_thinking_keep_effort(out)
-    return param_adapter.clamp_thinking_budget(out)
+    out = param_adapter.clamp_thinking_budget(out)
+    return param_adapter.strip_zero_temperature_for_reasoning(out, str(getattr(route, "model_id", "") or ""))
 
 
 def _backend_params(adapter: Any) -> Mapping[str, Any] | None:
@@ -125,6 +126,9 @@ def _apply_manifest_dialect(
     consumed = _maybe_translate_off(out, logical, effort_map, explicit)
     _check_degrade(explicit, tuple(params.get("strip_always") or ()), consumed, route)
     out = _normalize(out, params)
+    out = param_adapter.strip_zero_temperature_for_reasoning(
+        out, str(getattr(route, "model_id", "") or ""), logical_effort=logical
+    )
     thinking = out.get("thinking")
     if isinstance(thinking, dict) and thinking.get("type") == "enabled":
         out = param_adapter.clamp_thinking_budget(out)
