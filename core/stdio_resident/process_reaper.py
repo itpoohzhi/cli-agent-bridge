@@ -42,13 +42,21 @@ def terminate_entries(
     grace_s: float,
     reason: str,
     logger: Any,
+    total_budget_s: float | None = None,
 ) -> tuple[Exception | None, list[Any]]:
-    """Terminate slot entries outside pool lock; return first error and failures."""
+    """Terminate slot entries outside pool lock within a bounded total grace budget."""
     first_error: Exception | None = None
     failed: list[Any] = []
-    for entry in entries:
+    if not entries:
+        return first_error, failed
+    per_entry_grace = max(0.0, grace_s)
+    budget_s = per_entry_grace if total_budget_s is None else max(0.0, total_budget_s)
+    deadline = time.monotonic() + budget_s
+    for idx, entry in enumerate(entries):
+        remaining = budget_s if idx == 0 else max(0.0, deadline - time.monotonic())
+        entry_grace = min(per_entry_grace, remaining)
         try:
-            terminate_fn(entry, grace_s)
+            terminate_fn(entry, entry_grace)
         except Exception as exc:
             if type(exc).__name__ != "StdioProcessTerminated":
                 logger.exception("failed to close %s slot %s", reason, entry.slot_id)
