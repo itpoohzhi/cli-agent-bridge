@@ -296,6 +296,18 @@ class PassthroughLimits:
     ) -> "PassthroughLimits":
         """Лимиты из окружения; нечисловое и неположительное значение -> default."""
         env = os.environ if environ is None else environ
+        import logging
+        from core.stream_resilience_runtime import read_passthrough_timeout_overrides
+        _pt_log = logging.getLogger(__name__)
+        overrides, broken = read_passthrough_timeout_overrides(env)
+        if broken:
+            _pt_log.warning("passthrough_dynamic_config_corrupt: ignoring snapshot, falling back to env/defaults")
+        pt_env: dict[str, str] = dict(env)
+        # Приоритет совпадает со StreamResilienceConfig и DynamicFlagSource: dynamic_config.json > env > ladder > default.
+        for env_key, raw_val in overrides.items():
+            if env.get(env_key):
+                _pt_log.warning("passthrough_dynamic_config_overrides_env: key=%s", env_key)
+            pt_env[env_key] = raw_val
         ns = NonstreamConfig.from_env(env)
         pi, pf, bi = _positive_int, _positive_float, _bounded_int
         try:
@@ -316,11 +328,11 @@ class PassthroughLimits:
             accumulator_max_keys=pi(env, ENV_ACC_MAX_KEYS, max(DEFAULT_ACC_MAX_KEYS, pi(env, ENV_MAX_PARALLEL_CALLS, DEFAULT_MAX_PARALLEL_CALLS))),
             accumulator_max_process_bytes=pi(env, ENV_ACC_MAX_PROCESS_BYTES, DEFAULT_ACC_MAX_PROCESS_BYTES),
             connect_timeout_s=pf(env, "BRIDGE_CONNECT_TIMEOUT_S", c_def),
-            read_timeout_s=pf(env, ENV_READ_TIMEOUT_S, ladder.effective_read_chunk_s if on else DEFAULT_READ_TIMEOUT_S),
-            idle_timeout_s=pf(env, "BRIDGE_IDLE_TIMEOUT_S", ladder.effective_idle_s if on else DEFAULT_IDLE_TIMEOUT_S),
+            read_timeout_s=pf(pt_env, ENV_READ_TIMEOUT_S, ladder.effective_read_chunk_s if on else DEFAULT_READ_TIMEOUT_S),
+            idle_timeout_s=pf(pt_env, "BRIDGE_IDLE_TIMEOUT_S", ladder.effective_idle_s if on else DEFAULT_IDLE_TIMEOUT_S),
             total_timeout_s=pf(env, "BRIDGE_TOTAL_TIMEOUT_S", DEFAULT_TOTAL_TIMEOUT_S),
-            stream_safety_cap_s=pf(env, "BRIDGE_STREAM_SAFETY_CAP_S", ladder.safety_cap_s if on else 3600.0),
-            heartbeat_interval_s=pf(env, "BRIDGE_SSE_HEARTBEAT_INTERVAL_S", 12.0),
+            stream_safety_cap_s=pf(pt_env, "BRIDGE_STREAM_SAFETY_CAP_S", ladder.safety_cap_s if on else 3600.0),
+            heartbeat_interval_s=pf(pt_env, "BRIDGE_SSE_HEARTBEAT_INTERVAL_S", 12.0),
             poll_interval_s=ns.poll_interval_s,
             reader_join_timeout_s=pf(env, "BRIDGE_PASSTHROUGH_READER_JOIN_TIMEOUT_S", 0.2),
             read_queue_max_entries=pi(env, "BRIDGE_PASSTHROUGH_READ_QUEUE_MAX_ENTRIES", 1),
