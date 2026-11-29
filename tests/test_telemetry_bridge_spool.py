@@ -93,6 +93,7 @@ def _assert_multiprocess_payload(
         "spool_overflow": False,
         "spool_db_failures": 0,
         "spool_poison_skipped": 0,
+        "spool_poison_dropped_rows": 0,
     }
     assert list(spool_dir.glob("spool-*.ndjson")) == []
     assert payload["summary"]["fallback_count"] == len(sources) * (per_worker // 2)

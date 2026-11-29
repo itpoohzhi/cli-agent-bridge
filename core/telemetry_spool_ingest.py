@@ -6,11 +6,13 @@ import collections
 import json
 import os
 import threading
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from core.telemetry_spool_common import (
     CKPT_NAME,
+    DropFn,
     SpoolBatch,
     SpoolConfig,
     SpoolOffset,
@@ -22,26 +24,35 @@ from core.telemetry_spool_common import (
     parse_segment_meta,
     prune_ingested_segments,
     read_ckpt_offsets,
+    segment_sort_key,
     write_600,
+)
+from core.telemetry_spool_quarantine import (
+    HolKey,
+    PoisonRetryGate,
+    isolate_poison_batch,
 )
 from core.telemetry_util import as_int
 
 _Parsed = tuple[list[SpoolRow], list[str], int, int]
 _SegOut = tuple[list[SpoolRow], list[str], int, SpoolOffset | None]
-_HolKey = tuple[str, int, int]
 
 
 class SpoolIngester:
-    """Читатель сегментов спула для единого писателя БД с liveness-prune и bounded poison-skip."""
+    """Читатель сегментов спула для единого писателя БД с liveness-prune и bounded poison-quarantine."""
 
-    def __init__(self, config: SpoolConfig) -> None:
+    def __init__(
+        self, config: SpoolConfig, *, clock: Callable[[], float] | None = None
+    ) -> None:
         self._cfg = config
+        self._clock: Callable[[], float] = time.monotonic if clock is None else clock
         self._ckpt = os.path.join(config.spool_dir, CKPT_NAME)
         self._lock, self._ingest_lock = threading.Lock(), threading.Lock()
         self._offsets: dict[str, SpoolOffset] = {}
         self._seen: collections.OrderedDict[str, None] = collections.OrderedDict()
-        self._fail_retries: dict[_HolKey, int] = {}
-        self._ingested = self._errors = self._db_failures = self._poison_skipped = 0
+        self._poison_gate = PoisonRetryGate()
+        self._ingested = self._errors = self._db_failures = 0
+        self._poison_skipped = self._poison_dropped_rows = 0
         self._ckpt_loaded = False
 
     def is_enabled(self) -> bool:
@@ -169,8 +180,8 @@ class SpoolIngester:
             if offs or pruned > 0:
                 self._save_ckpt()
 
-    def _hol_key(self, offs: Mapping[str, SpoolOffset]) -> _HolKey:
-        name = min(offs)
+    def _hol_key(self, offs: Mapping[str, SpoolOffset]) -> HolKey:
+        name = min(offs, key=segment_sort_key)
         new_ino, new_off = offs[name]
         cur_ino, cur_off = self._offsets.get(name, (new_ino, 0))
         start_off = cur_off if cur_ino == new_ino and cur_off <= new_off else 0
@@ -185,20 +196,41 @@ class SpoolIngester:
             return None
         return None if res is None else max(0, int(res))
 
-    def _handle_write_failure(self, batch: SpoolBatch) -> bool:
+    def _handle_write_failure(
+        self, batch: SpoolBatch, fn: WriteFn, on_drop: DropFn | None
+    ) -> tuple[bool, int]:
+        now = float(self._clock())
         with self._lock:
             self._db_failures += 1
             key = self._hol_key(batch[1]) if batch[1] else ("", 0, 0)
-            attempts = self._fail_retries.get(key, 0) + 1
-            if attempts < self._cfg.poison_max_retries:
-                self._fail_retries = {key: attempts}
-                return False
-            self._fail_retries.clear()
-            self._poison_skipped += 1
-        self.commit_batch(batch, 0)
-        return True
+            triggered = self._poison_gate.record_failure(
+                key, now, self._cfg.poison_max_retries, self._cfg.poison_min_age_s
+            )
+        if not triggered:
+            return False, 0
+        saved, dropped = isolate_poison_batch(
+            batch[0],
+            lambda rows: self._invoke_write(fn, rows),
+            self._cfg.spool_dir,
+            self._cfg.quarantine_max_bytes,
+        )
+        if dropped > 0:
+            with self._lock:
+                self._poison_skipped += 1
+                self._poison_dropped_rows += dropped
+        self.commit_batch(batch, saved)
+        if dropped > 0 and on_drop is not None:
+            on_drop(dropped)
+        return True, saved
 
-    def ingest_batches(self, fn: WriteFn, bs: int, max_b: int | None = None) -> int:
+    def ingest_batches(
+        self,
+        fn: WriteFn,
+        bs: int,
+        max_b: int | None = None,
+        *,
+        on_drop: DropFn | None = None,
+    ) -> int:
         if not self.is_enabled():
             return 0
         total, done = 0, 0
@@ -210,12 +242,13 @@ class SpoolIngester:
                     break
                 w = self._invoke_write(fn, b[0])
                 if w is None:
-                    if not self._handle_write_failure(b):
+                    resolved, saved = self._handle_write_failure(b, fn, on_drop)
+                    if not resolved:
                         break
-                    done += 1
+                    total, done = total + saved, done + 1
                     continue
                 with self._lock:
-                    self._fail_retries.clear()
+                    self._poison_gate.clear()
                 self.commit_batch(b, w)
                 total, done = total + w, done + 1
         return total
@@ -258,4 +291,5 @@ class SpoolIngester:
                 "spool_overflow": overflow,
                 "spool_db_failures": self._db_failures,
                 "spool_poison_skipped": self._poison_skipped,
+                "spool_poison_dropped_rows": self._poison_dropped_rows,
             }

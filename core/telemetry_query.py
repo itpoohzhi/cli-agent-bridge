@@ -70,7 +70,8 @@ class TelemetryReader:
         """Снимок состояния NDJSON-спула суб-мостов (в базовом reader отключён)."""
         return {
             "enabled": False, "spool_ingested": 0, "spool_errors": 0, "spool_lag_bytes": 0,
-            "spool_segments": 0, "spool_overflow": False, "spool_db_failures": 0, "spool_poison_skipped": 0,
+            "spool_segments": 0, "spool_overflow": False, "spool_db_failures": 0,
+            "spool_poison_skipped": 0, "spool_poison_dropped_rows": 0,
         }
 
     def _thresholds(self) -> AnomalyThresholds:

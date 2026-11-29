@@ -62,7 +62,7 @@ class RequestTelemetryStore(TelemetryReader):
         self._thread: threading.Thread | None = None
         self._force_sqlite, self._autostart = force_sqlite, autostart
         self._usage_log = self._init_usage_log(cfg)
-        self._spool = SpoolIngester(resolve_spool_config(cfg, db_path=self.db_path))
+        self._spool = SpoolIngester(resolve_spool_config(cfg, db_path=self.db_path), clock=cfg.get("spool_clock"))
 
     def _init_usage_log(self, cfg: Mapping[str, Any]) -> Any:
         try:
@@ -233,7 +233,7 @@ class RequestTelemetryStore(TelemetryReader):
     def _ingest_spool(self, max_batches: int | None = None) -> int:
         if not self._ready:
             return 0
-        return self._spool.ingest_batches(self._write_spool_events, as_int(self._c["batch_size"]), max_batches)
+        return self._spool.ingest_batches(self._write_spool_events, as_int(self._c["batch_size"]), max_batches, on_drop=lambda n: self._bump("dropped_events", n))
 
     def flush(self, max_batches: int | None = None) -> int:
         batches = itertools.islice(iter(self._drain, []), max_batches)

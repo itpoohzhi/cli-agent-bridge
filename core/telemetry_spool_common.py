@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -11,10 +12,11 @@ from typing import Any
 
 from core import defaults as D
 from core.runtime_env import DynamicFlagSource
-from core.telemetry_util import as_int
+from core.telemetry_util import as_float, as_int
 
 _BRIDGES_FLAG = DynamicFlagSource("BRIDGE_TELEMETRY_BRIDGES", default=False)
 _SAFE_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
+_MAX_PID = (1 << 31) - 1
 SEG_PREFIX = "spool-"
 SEG_SUFFIX = ".ndjson"
 CKPT_NAME = ".spool_checkpoint.json"
@@ -24,6 +26,7 @@ SpoolRow = dict[str, Any]
 SpoolOffset = tuple[int, int]
 SpoolBatch = tuple[list[SpoolRow], dict[str, SpoolOffset], int, list[str]]
 WriteFn = Callable[[list[SpoolRow]], int | None]
+DropFn = Callable[[int], None]
 
 
 def bridge_telemetry_enabled() -> bool:
@@ -52,7 +55,8 @@ def list_segments(sdir: str) -> list[str]:
     except OSError:
         return []
     return sorted(
-        n for n in names if n.startswith(SEG_PREFIX) and n.endswith(SEG_SUFFIX)
+        (n for n in names if n.startswith(SEG_PREFIX) and n.endswith(SEG_SUFFIX)),
+        key=segment_sort_key,
     )
 
 
@@ -70,12 +74,22 @@ def parse_segment_meta(name: str) -> tuple[str, int, int] | None:
     ):
         return None
     pid, gen = int(parts[1]), int(parts[2])
-    return (parts[0], pid, gen) if pid > 0 else None
+    return (parts[0], pid, gen) if 0 < pid <= _MAX_PID else None
+
+
+def segment_sort_key(name: str) -> tuple[int, str, int, int, str]:
+    """Ключ сортировки сегментов с числовым порядком `(pid, gen)` (защита от `'10' < '9'`)."""
+    meta = parse_segment_meta(name)
+    return (
+        (0, meta[0], meta[1], meta[2], name)
+        if meta is not None
+        else (1, "", 0, 0, name)
+    )
 
 
 def is_pid_alive(pid: int) -> bool:
-    """Проверить живость процесса через `os.kill(pid, 0)`; невалидный PID <= 0 считается мёртвым."""
-    if pid <= 0:
+    """Проверить живость процесса через `os.kill(pid, 0)`; невалидный PID считается мёртвым."""
+    if pid <= 0 or pid > _MAX_PID:
         return False
     try:
         os.kill(pid, 0)
@@ -83,7 +97,7 @@ def is_pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    except OSError:
+    except (OSError, OverflowError, ValueError):
         return False
     return True
 
@@ -119,15 +133,16 @@ def read_ckpt_offsets(sdir: str) -> dict[str, SpoolOffset]:
 
 
 def _prune_candidates(names: Sequence[str]) -> list[str]:
-    """Сегменты-кандидаты на удаление: все ротированные `ns[:-1]` и последний `ns[-1]` мёртвого PID."""
+    """Сегменты-кандидаты на удаление: ротированные `ns[:-1]` (по числовому `gen`) и `ns[-1]` мёртвого PID."""
     groups: dict[str, list[str]] = {}
     for name in names:
         groups.setdefault(name.rsplit("-", 1)[0], []).append(name)
     cands: list[str] = []
     for ns in groups.values():
-        cands.extend(ns[:-1])
-        if ns and is_dead_segment(ns[-1]):
-            cands.append(ns[-1])
+        ordered = sorted(ns, key=segment_sort_key)
+        cands.extend(ordered[:-1])
+        if ordered and is_dead_segment(ordered[-1]):
+            cands.append(ordered[-1])
     return cands
 
 
@@ -145,9 +160,9 @@ def _try_unlink_ingested(
         if mutate:
             offsets.pop(name, None)
         return True
+    except FileNotFoundError:
+        return (offsets.pop(name, None) is not None) if mutate else False
     except OSError:
-        if mutate:
-            return offsets.pop(name, None) is not None
         return False
 
 
@@ -179,6 +194,8 @@ class SpoolConfig:
     enabled: bool | None = None
     max_files_per_source: int = 0
     poison_max_retries: int = 3
+    poison_min_age_s: float = 5.0
+    quarantine_max_bytes: int = 1 << 20
 
     def effective_source_cap(self) -> int:
         """Справедливая квота сегментов на один источник (защита от starvation других мостов)."""
@@ -205,6 +222,12 @@ def _nonneg(o: Mapping[str, Any], key: str, env: str, d: int) -> int:
     return max(0, as_int(o[key] if key in o else D.get_env_int(env, d), d))
 
 
+def _nonneg_float(o: Mapping[str, Any], key: str, env: str, d: float) -> float:
+    raw = o[key] if key in o else D.get_env_float(env, d)
+    val = as_float(raw, d)
+    return max(0.0, d if math.isnan(val) or math.isinf(val) else val)
+
+
 def resolve_spool_config(
     cfg: Mapping[str, Any] | None = None, db_path: str | None = None
 ) -> SpoolConfig:
@@ -220,4 +243,6 @@ def resolve_spool_config(
         None if en is None else bool(en),
         _nonneg(o, "spool_max_files_per_source", f"{p}MAX_FILES_PER_SOURCE", 0),
         _pos(o, "spool_poison_max_retries", f"{p}POISON_MAX_RETRIES", 3),
+        _nonneg_float(o, "spool_poison_min_age_s", f"{p}POISON_MIN_AGE_S", 5.0),
+        _pos(o, "spool_quarantine_max_bytes", f"{p}QUARANTINE_MAX_BYTES", 1 << 20),
     )

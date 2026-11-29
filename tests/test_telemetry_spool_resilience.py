@@ -235,13 +235,46 @@ def test_f002_transient_db_failure_recovers_without_loss(
         store.close()
 
 
+def _patch_poison_insert(
+    store: RequestTelemetryStore, monkeypatch: pytest.MonkeyPatch, bad_id: str
+) -> None:
+    real_insert = store._insert
+
+    def _poison_insert(batch: list[tuple[Any, ...]]) -> None:
+        if any(row[0] == bad_id for row in batch):
+            raise ValueError("deterministic poison constraint")
+        real_insert(batch)
+
+    monkeypatch.setattr(store, "_insert", _poison_insert)
+
+
+def _assert_poison_final(store: RequestTelemetryStore) -> None:
+    f = store.spool_status()
+    assert (
+        f["spool_db_failures"],
+        f["spool_poison_skipped"],
+        f["spool_poison_dropped_rows"],
+        f["spool_ingested"],
+        f["spool_lag_bytes"],
+    ) == (3, 1, 1, 1, 0)
+    p = store.get_telemetry_payload()
+    assert p["dropped_events"] == 1
+    assert [r["request_id"] for r in p["recent_requests"]] == ["good-after-poison"]
+
+
 def test_f002_zero_write_and_poison_batch_do_not_hol_stall(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """F-002: 0-write коммитится сразу; poison-батч пропускается после cap и не блокирует следующие события."""
+    """F-002/F-001: 0-write коммитится сразу; poison-батч карантинится после retries+min_age без HOL-stall."""
     monkeypatch.setenv("BRIDGE_TELEMETRY_BRIDGES", "1")
+    clock = {"t": 100.0}
     store, spool_dir = _open_spool_store(
-        tmp_path, "poison", batch_size=1, spool_poison_max_retries=3
+        tmp_path,
+        "poison",
+        batch_size=1,
+        spool_poison_max_retries=3,
+        spool_poison_min_age_s=5.0,
+        spool_clock=lambda: clock["t"],
     )
     try:
         cfg = resolve_spool_config({"spool_dir": str(spool_dir), "spool_enabled": True})
@@ -249,36 +282,19 @@ def test_f002_zero_write_and_poison_batch_do_not_hol_stall(
         assert writer.write_event({"request_id": "zero-filtered", "status_code": 200})
         real_rows = store._rows
         monkeypatch.setattr(store, "_rows", lambda _evs: [])
-        assert store.flush() == 0
-        snap0 = store.spool_status()
-        assert (snap0["spool_lag_bytes"], snap0["spool_db_failures"]) == (0, 0)
+        assert store.flush() == 0 and store.spool_status()["spool_lag_bytes"] == 0
+        assert store.spool_status()["spool_db_failures"] == 0
         monkeypatch.setattr(store, "_rows", real_rows)
-
         assert writer.write_event({"request_id": "poison-row", "status_code": 200})
-        real_insert = store._insert
-
-        def _poison_insert(batch: list[tuple[Any, ...]]) -> None:
-            if any(row[0] == "poison-row" for row in batch):
-                raise ValueError("deterministic poison constraint")
-            real_insert(batch)
-
-        monkeypatch.setattr(store, "_insert", _poison_insert)
+        _patch_poison_insert(store, monkeypatch, "poison-row")
         assert store.flush() == 0 and store.spool_status()["spool_db_failures"] == 1
         assert writer.write_event(
             {"request_id": "good-after-poison", "status_code": 200}
         )
+        clock["t"] = 102.0
         assert store.flush() == 0 and store.spool_status()["spool_db_failures"] == 2
+        clock["t"] = 105.0
         assert store.flush() == 1
-        final = store.spool_status()
-        assert (
-            final["spool_db_failures"],
-            final["spool_poison_skipped"],
-            final["spool_ingested"],
-            final["spool_lag_bytes"],
-        ) == (3, 1, 1, 0)
-        ids = [
-            r["request_id"] for r in store.get_telemetry_payload()["recent_requests"]
-        ]
-        assert ids == ["good-after-poison"]
+        _assert_poison_final(store)
     finally:
         store.close()
