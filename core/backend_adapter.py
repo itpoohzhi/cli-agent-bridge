@@ -14,6 +14,7 @@ import os
 import re
 import threading
 import inspect
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -912,12 +913,31 @@ class AdapterRegistry:
     def max_concurrent_total(self) -> int:
         return sum(a.max_concurrent for a in self._adapters.values())
 
-    def shutdown(self, exclude: tuple = ()) -> None:
-        """Остановить адаптеры (кроме `exclude` по id); сбой одного не мешает остальным."""
+    def shutdown(
+        self, exclude: tuple = (), total_timeout_s: float | None = None
+    ) -> None:
+        """Остановить адаптеры в пределах общего best-effort дедлайна."""
+        if total_timeout_s is None:
+            raw_budget = os.environ.get("BRIDGE_BACKEND_SHUTDOWN_BUDGET_S")
+            try:
+                total_timeout_s = float(raw_budget) if raw_budget else 20.0
+            except (TypeError, ValueError):
+                total_timeout_s = 20.0
+        budget_s = max(0.0, float(total_timeout_s))
+        deadline = time.monotonic() + budget_s
+
+        def close(adapter: BackendAdapter) -> None:
+            try:
+                adapter.shutdown()
+            except Exception:  # noqa: BLE001 - остановка best-effort
+                pass
+
+        threads = []
         for adapter in list(self._adapters.values()):
             if adapter.id in exclude:
                 continue
-            try:
-                adapter.shutdown()
-            except Exception:  # noqa: BLE001 - остановка best-effort, остальные адаптеры идут дальше
-                pass
+            thread = threading.Thread(target=close, args=(adapter,), daemon=True)
+            thread.start()
+            threads.append(thread)
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
