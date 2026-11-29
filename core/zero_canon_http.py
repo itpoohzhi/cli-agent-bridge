@@ -59,7 +59,7 @@ _LEGACY_CONTRACTS: Final[tuple[str, ...]] = (
 )
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "localhost", "::1"})
 _GEOROUTER_PORT: Final[int] = 10830
-_STATELESS_GEOROUTER_SEGMENTS: Final[frozenset[str]] = frozenset({"neuralwatt", "go"})
+_STATELESS_GEOROUTER_SEGMENTS: Final[frozenset[str]] = frozenset({"neuralwatt", "go", "cloudru"})
 _SG_QWEN_PATHS: Final[frozenset[str]] = frozenset(("/sg-qwen", "/sg-qwen/", "/sg-qwen/v1"))
 _T = TypeVar("_T")
 

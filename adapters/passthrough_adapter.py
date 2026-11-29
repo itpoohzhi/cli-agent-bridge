@@ -75,7 +75,13 @@ from core.cli_runtime_config import NonstreamConfig
 from core.transport_credentials import resolve_credential
 from core.liveness_signals import SIGNAL_S, LivenessWindow, SseProgress, parse_sse_json
 from core.liveness_signals import passthrough_window as passthrough_window
-from core.nonstream_aggregator import NonstreamError, aggregate_events, choice_index
+from core.nonstream_aggregator import (
+    NonstreamError,
+    _wire_usage,
+    aggregate_events,
+    choice_index,
+    normalize_completion_payload,
+)
 from core.nonstream_aggregator import request_deadlines as request_deadlines
 from core.nonstream_resilience import NonstreamRetryBulkhead, NonstreamRetryPolicy
 from core.nonstream_resilience import should_retry_incomplete_nonstream
@@ -592,7 +598,7 @@ def _error_frame(
                 finish_reason=(
                     "stop"
                     if is_graceful_error_framing_enabled()
-                    and code != "upstream_tool_mode_violation"
+                    and code not in ("upstream_tool_mode_violation", "upstream_response_filter")
                     else None
                 ),
                 completion_id=str(chunk.get("id") or "chatcmpl-passthrough"),
@@ -718,6 +724,20 @@ class _EmptyToolCall(Exception):
     """Неполный пакет вызовов не должен публиковаться клиенту."""
 
 
+class _ResponseFilterError(Exception):
+    """Апстрим прервал генерацию контент-фильтром (finish_reason=response_filter)."""
+
+
+def _normalize_chunk_usage(
+    chunk: dict[str, Any], input_includes_cache: bool | None
+) -> bool:
+    """Нормализует `usage` SSE-чанка при `input_includes_cache is False`."""
+    if input_includes_cache is not False or not isinstance(chunk.get("usage"), Mapping):
+        return False
+    chunk["usage"] = _wire_usage(chunk["usage"], input_includes_cache=False)
+    return True
+
+
 def _delta_frame(base: Mapping[str, Any], index: int, delta: dict[str, Any]) -> bytes:
     payload = {
         key: value
@@ -758,6 +778,7 @@ class _SseRelay:
         self.spec: NormalizerModeSpec = options.get("mode_spec", DEFAULT_EMULATE_SPEC)
         self.sanitize = bool(options.get("sanitize", True))
         self.trusted = bool(options.get("trusted_tools", False))
+        self.input_includes_cache: bool | None = options.get("input_includes_cache")
         self.outcome: StreamOutcome = options.get("state") or StreamOutcome()
         self.acc = ToolCallAccumulator(limits, options.get("process"))
         self.seen, self.finished, self.tool_choices = set(), set(), set()
@@ -887,6 +908,8 @@ class _SseRelay:
         terminals: list[dict[str, Any]] = []
         for choice in choices:
             if isinstance(choice, dict):
+                if str(choice.get("finish_reason") or "").lower() == "response_filter":
+                    raise _ResponseFilterError()
                 modified = self._consume_choice(choice) or modified
                 if choice.get("finish_reason"):
                     terminals.append(choice)
@@ -948,7 +971,9 @@ class _SseRelay:
     def run(self, reader: _TimedSseReader) -> StreamOutcome:
         for raw, data in iter_sse_events(reader.readline, self.limits.max_body_bytes):
             chunk = reader.progress.note(data)
+            usage_modified = False
             if isinstance(chunk, dict):
+                usage_modified = _normalize_chunk_usage(chunk, self.input_includes_cache)
                 self.outcome.last_usage = (
                     positive_wire_usage(chunk.get("usage")) or self.outcome.last_usage
                 )
@@ -961,9 +986,11 @@ class _SseRelay:
             if not isinstance(choices, list):
                 if self._other_chunk(chunk):
                     return self.outcome
-                self.write(raw)
+                self.write(_data_frame(chunk) if usage_modified else raw)
                 continue
-            self._write_chunk(raw, chunk, self._consume_chunk(chunk, choices))
+            self._write_chunk(
+                raw, chunk, self._consume_chunk(chunk, choices) or usage_modified
+            )
         return self._end()
 
 
@@ -985,6 +1012,7 @@ def relay_sse(
         return relay.run(reader)
     except (
         _EmptyToolCall,
+        _ResponseFilterError,
         LiveParserError,
         _RepetitionLoop,
         AccumulatorOverflow,
@@ -999,6 +1027,12 @@ def relay_sse(
 
 def _relay_error(relay: _SseRelay, error: Exception) -> StreamOutcome:
     """Сохраняет классификацию терминальных ошибок обоих протокольных швов."""
+    if isinstance(error, _ResponseFilterError):
+        return relay.error(
+            "upstream_response_filter",
+            "upstream filtered response (finish_reason=response_filter)",
+            "error_emitted",
+        )
     if isinstance(error, _EmptyToolCall):
         return relay.error(
             "tool_call_parse_error",
@@ -1501,6 +1535,15 @@ class PassthroughAdapter(BackendAdapter):
             raise TimeoutError("upstream total deadline exceeded")
         return body, aggregate
 
+    def _input_includes_cache(self) -> bool | None:
+        params = (
+            self.config.get("params")
+            if isinstance(getattr(self, "config", None), Mapping)
+            else None
+        )
+        val = params.get("input_includes_cache") if isinstance(params, Mapping) else None
+        return val if isinstance(val, bool) else None
+
     def _normalize_body(
         self,
         resp: http.client.HTTPResponse,
@@ -1515,8 +1558,11 @@ class PassthroughAdapter(BackendAdapter):
         )
         encoding = (resp.getheader("Content-Encoding") or "identity").lower()
         if resp.status == 200 and "json" in media and encoding == "identity":
+            normalized = normalize_completion_payload(
+                body, input_includes_cache=self._input_includes_cache()
+            )
             return sanitize_completion_body(
-                body,
+                normalized,
                 options["tool_schemas"],
                 self.limits,
                 options["mode_spec"],
@@ -1669,6 +1715,7 @@ class PassthroughAdapter(BackendAdapter):
                 lim.max_body_bytes,
                 window.expired,
                 client_gone=client_gone_fn,
+                input_includes_cache=self._input_includes_cache(),
             )
         finally:
             reader.close()
@@ -1812,7 +1859,12 @@ class PassthroughAdapter(BackendAdapter):
         ]
         outcome = StreamOutcome(committed=True)
         kw.update(tool_schemas=schemas, limits=self.limits, process=self.process_budget)
-        kw.update(sanitize=sanitize, trusted_tools=trusted, state=outcome)
+        kw.update(
+            sanitize=sanitize,
+            trusted_tools=trusted,
+            state=outcome,
+            input_includes_cache=self._input_includes_cache(),
+        )
         try:
             sink.start(200, headers)
             outcome = relay_sse(resp.readline, sink.write, **kw)

@@ -79,6 +79,8 @@ aliases:
   kimi-k3.1-pro-medium: {backend_id: kimi-k3.1-pro, backend: dashscope-intl, effort: medium}
   kimi-k3.1-pro-high: {backend_id: kimi-k3.1-pro, backend: dashscope-intl, effort: high}
   kimi-k3.1-pro-xhigh: {backend_id: kimi-k3.1-pro, backend: dashscope-intl, effort: xhigh}
+  gigachat-4-708b-a41-off: {backend_id: gigachat-4-708b-a41, backend: cloudru, effort: 'off'}
+  gigachat-4-708b-a41-high: {backend_id: gigachat-4-708b-a41, backend: cloudru, effort: high}
 default_model: muse-wonder-full-1.0
 policy_ref:
   path: ~/Мой диск/Context/models.md

@@ -634,6 +634,18 @@
       "quorum_eligible": false,
       "quota_group": "dashscope-intl",
       "status": "quarantine"
+    },
+    "gigachat-4-708b-a41": {
+      "provider": "cloudru",
+      "status": "quarantine",
+      "family": "Sber",
+      "family_source": "exact_map",
+      "quorum_eligible": false,
+      "quota_group": "cloudru",
+      "in_fleet": true,
+      "efforts_proven": [],
+      "alternates": [],
+      "history": []
     }
   },
   "providers": {
@@ -1166,6 +1178,36 @@
       "max_concurrent": 128,
       "quota_group": "opencode-zen",
       "timeout_s": 180.0
+    },
+    "cloudru": {
+      "allow_base_url": [
+        {
+          "host": "127.0.0.1",
+          "path_prefix": "/cloudru",
+          "port": 10830,
+          "scheme": "http"
+        }
+      ],
+      "bridge": true,
+      "direct": {
+        "http": {
+          "api_key_ref": {
+            "fallback_file": "~/.config/opencode/cloudru.key"
+          },
+          "base_url": "http://127.0.0.1:10830/cloudru/v1",
+          "path": "/chat/completions",
+          "response": {
+            "field": "choices[0].message.content"
+          },
+          "stream": true
+        },
+        "type": "http"
+      },
+      "enabled": true,
+      "kind": "passthrough",
+      "max_concurrent": 4,
+      "quota_group": "cloudru",
+      "timeout_s": 300.0
     }
   },
   "rejected": {},

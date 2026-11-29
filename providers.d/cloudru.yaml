@@ -1,0 +1,48 @@
+# Cloud.ru Evolution Foundation Models (GigaChat 4 708B A41B) через model-georouter :10830/cloudru/v1 -> direct.
+# Ключ хранится только в файле 0600 вне Google Drive: ~/.config/opencode/cloudru.key.
+manifest_version: 1
+provider_id: cloudru
+kind: passthrough
+enabled: true
+required: false
+priority: 10
+routing: {weight: 100}
+owned_by: cloudru
+failover: {statuses: [401, 402, 403, 429, 503], error_types: [permission_error, credit_exhausted, payment_required, rate_limit_error, authentication_error], message_markers: [credit, quota, payment, insufficient, 'rate limit', blocked-limit], pool: cloudru, pool_label: 'Cloud.ru Evolution FM (GigaChat 4)'}
+transport:
+  bridge: {base_url: 'http://127.0.0.1:10830/cloudru/v1'}
+  direct:
+    type: http
+    http:
+      base_url: http://127.0.0.1:10830/cloudru/v1
+      path: /chat/completions
+      api_key_ref:
+        fallback_file: ~/.config/opencode/cloudru.key
+      stream: true
+      response: {field: 'choices[0].message.content'}
+allow_base_url:
+- {scheme: http, host: 127.0.0.1, port: 10830, path_prefix: /cloudru}
+# Квота Cloud.ru корпоративного аккаунта: потолок 10 одновременных потоков.
+# Консервативное деление: 4 (bridge) + 3 (OpenCode CLI/судьи) + 2 (DSH) = 9 <= 10.
+limits: {max_concurrent: 4, quota_group: cloudru, timeout_s: 300}
+discovery:
+  method: static
+  static: [gigachat-4-708b-a41]
+family_rule:
+  type: exact_map
+  exact_map:
+    gigachat-4-708b-a41: Sber
+models_overrides:
+  gigachat-4-708b-a41:
+    upstream_model: GigaChat/GigaChat-4-708B-A41
+    name: GigaChat 4 708B A41B (Cloud.ru)
+    efforts: ['off', high]
+    default_effort: high
+    context_window: 1000000
+    max_tokens: 65536
+    input: [text]
+    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+params:
+  effort_field: reasoning_effort
+  adaptive_whitelist: [reasoning_effort, temperature, top_p]
+  input_includes_cache: false

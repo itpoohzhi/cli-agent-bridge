@@ -13,7 +13,14 @@ from core.param_adapter import GLOBAL_WHITELIST
 
 BACKEND_PARAMS_INVALID = "backend_params_invalid"
 BACKEND_PARAMS_KEYS = frozenset(
-    {"effort_field", "effort_map", "adaptive_whitelist", "strip_always", "cache_control_strategy"}
+    {
+        "effort_field",
+        "effort_map",
+        "adaptive_whitelist",
+        "strip_always",
+        "cache_control_strategy",
+        "input_includes_cache",
+    }
 )
 _EFFORT_FIELDS = ("reasoning_effort", "effort", "none")
 _DEFAULT_EFFORT_FIELD = "reasoning_effort"
@@ -59,6 +66,10 @@ def validate_backend_params(params: Any) -> str:
         _valid_effort(params)
         and _valid_lists(params)
         and params.get("cache_control_strategy") in _CACHE_STRATEGIES
+        and (
+            params.get("input_includes_cache") is None
+            or isinstance(params.get("input_includes_cache"), bool)
+        )
     )
     return "" if valid else BACKEND_PARAMS_INVALID
 
@@ -70,6 +81,7 @@ def _is_default(params: Any) -> bool:
         and tuple(params.adaptive_whitelist) == tuple(GLOBAL_WHITELIST)
         and not params.strip_always
         and getattr(params, "cache_control_strategy", None) is None
+        and getattr(params, "input_includes_cache", None) is None
     )
 
 
@@ -87,6 +99,9 @@ def extract_backend_params(manifest: Any) -> dict[str, Any]:
     strategy = getattr(params, "cache_control_strategy", None)
     if strategy is not None:
         out["cache_control_strategy"] = strategy
+    inc_cache = getattr(params, "input_includes_cache", None)
+    if inc_cache is not None:
+        out["input_includes_cache"] = inc_cache
     return {"params": out}
 
 
@@ -102,6 +117,9 @@ def serialize_sidecar_params(params: Any) -> dict[str, Any]:
     strategy = getattr(params, "cache_control_strategy", None)
     if strategy is not None:
         out["cache_control_strategy"] = strategy
+    inc_cache = getattr(params, "input_includes_cache", None)
+    if inc_cache is not None:
+        out["input_includes_cache"] = inc_cache
     return out
 
 

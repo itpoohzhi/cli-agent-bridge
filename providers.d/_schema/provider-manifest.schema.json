@@ -235,7 +235,8 @@
         "adaptive_whitelist": {"type": "array", "items": {"type": "string"}},
         "strip_always": {"type": "array", "items": {"type": "string"}},
         "tool_emulation": {"type": "boolean", "default": true},
-        "cache_control_strategy": {"type": ["string", "null"], "enum": ["anthropic_ephemeral", null]}
+        "cache_control_strategy": {"type": ["string", "null"], "enum": ["anthropic_ephemeral", null]},
+        "input_includes_cache": {"type": ["boolean", "null"]}
       }
     },
     "probe": {
