@@ -473,7 +473,14 @@ class HubLifecycleManager:
         if self.drain_timeout_s <= 0.0:
             return (0.0, False, None)
         exit_timeout_s = parse_exit_timeout_s(os.environ)
-        eff_s, clamped = effective_hub_drain_timeout_s(self.drain_timeout_s, exit_timeout_s)
+        tail_s = _safe_env_float("BRIDGE_DRAIN_TAIL_S", 7.0)
+        margin_s = _safe_env_float("BRIDGE_DRAIN_MARGIN_S", 5.0)
+        eff_s, clamped = effective_hub_drain_timeout_s(
+            self.drain_timeout_s,
+            exit_timeout_s,
+            tail_s=tail_s,
+            margin_s=margin_s,
+        )
         return (eff_s, clamped, exit_timeout_s)
 
     @property

@@ -45,7 +45,7 @@ def test_cloudru_manifest_valid_and_compiled() -> None:
     assert model["upstream_model"] == "GigaChat/GigaChat-4-708B-A41"
     assert model["efforts"] == ["off", "high"]
     assert model["default_effort"] == "high"
-    assert model["context_window"] == 1000000
+    assert model["context_window"] == 524288
     assert model["max_tokens"] == 65536
     assert compiled.fleet["aliases"]["gigachat-4-708b-a41-high"] == {
         "backend_id": "gigachat-4-708b-a41",

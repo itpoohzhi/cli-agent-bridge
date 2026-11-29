@@ -167,6 +167,9 @@ class TestStreamRelay(unittest.TestCase):
         self.assertFalse(outcome.done)
         last = payloads(out)[-1]
         self.assertEqual(last["error"]["code"], "upstream_incomplete_stream")
+        choice = last["choices"][0]
+        self.assertIsNone(choice["finish_reason"])
+        self.assertIn("[⚠️ Ошибка шлюза:", choice["delta"]["content"])
         self.assertTrue(b"".join(out).endswith(DONE))
 
     def test_stream_eof_after_done_with_unfinished_calls_is_failure_not_success(

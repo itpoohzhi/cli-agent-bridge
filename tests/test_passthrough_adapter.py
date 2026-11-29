@@ -90,7 +90,8 @@ def test_stream_upstream_failure_has_stop_and_done(
     assert not outcome.done
     terminal = payloads(out)[-1]
     assert terminal["error"]["code"] == "upstream_incomplete_stream"
-    assert terminal["choices"][0]["finish_reason"] == "stop"
+    assert terminal["choices"][0]["finish_reason"] is None
+    assert "[⚠️ Ошибка шлюза:" in terminal["choices"][0]["delta"]["content"]
     assert b"".join(out).endswith(DONE)
     assert b"".join(out).count(DONE) == 1
 

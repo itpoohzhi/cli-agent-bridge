@@ -66,7 +66,8 @@ class StreamDrainFinishReasonTests(unittest.TestCase):
             )
         joined = b"".join(written).decode("utf-8")
         self.assertTrue(outcome.incomplete)
-        self.assertIn('"finish_reason": "stop"', joined)
+        self.assertIn('"finish_reason": null', joined)
+        self.assertIn('"code": "upstream_incomplete_stream"', joined)
         self.assertTrue(joined.endswith("data: [DONE]\n\n"))
 
     def test_passthrough_eof_after_open_choice_emits_error_frame_and_done(self) -> None:
@@ -87,7 +88,8 @@ class StreamDrainFinishReasonTests(unittest.TestCase):
             )
         joined = b"".join(written).decode("utf-8")
         self.assertTrue(outcome.incomplete)
-        self.assertIn('"finish_reason": "stop"', joined)
+        self.assertIn('"finish_reason": null', joined)
+        self.assertIn('"code": "upstream_incomplete_stream"', joined)
         self.assertTrue(joined.endswith("data: [DONE]\n\n"))
 
     def test_buffered_turn_error_event_emits_finish_reason_and_done(self) -> None:

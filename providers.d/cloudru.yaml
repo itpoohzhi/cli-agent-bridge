@@ -38,7 +38,7 @@ models_overrides:
     name: GigaChat 4 708B A41B (Cloud.ru)
     efforts: ['off', high]
     default_effort: high
-    context_window: 1000000
+    context_window: 524288
     max_tokens: 65536
     input: [text]
     images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
