@@ -140,12 +140,16 @@ def _render_choice(index: int, state: _Obj) -> _Obj:
     return {"index": index, "message": message, "finish_reason": state["finish"]}
 
 
-def _wire_usage(usage: Mapping[str, Any]) -> _Obj:
+def _wire_usage(
+    usage: Mapping[str, Any], *, input_includes_cache: bool | None = None
+) -> _Obj:
     """Нормализует usage и удаляет сырые Anthropic/cache-поля из OpenAI wire."""
     out = dict(usage)
     original_details = usage.get("prompt_tokens_details")
     prompt_val = usage.get("prompt_tokens")
-    input_includes_cache = _is_count(prompt_val)
+    resolved_includes_cache = (
+        _is_count(prompt_val) if input_includes_cache is None else input_includes_cache
+    )
     prompt_tokens = prompt_val
     if prompt_tokens is None:
         prompt_tokens = usage.get("input_tokens")
@@ -158,7 +162,7 @@ def _wire_usage(usage: Mapping[str, Any]) -> _Obj:
         prompt_tokens,
         completion_tokens,
         extract_cache_read_tokens(usage),
-        input_includes_cache=input_includes_cache,
+        input_includes_cache=resolved_includes_cache,
         cache_creation_tokens=cache_creation,
     )
     prompt = wire["prompt_tokens"]
@@ -199,8 +203,11 @@ def _wire_usage(usage: Mapping[str, Any]) -> _Obj:
 class NonstreamAggregator:
     """Chunk accumulator for one response."""
 
-    def __init__(self, max_body_bytes: int) -> None:
+    def __init__(
+        self, max_body_bytes: int, *, input_includes_cache: bool | None = None
+    ) -> None:
         self._max, self._raw_bytes, self._signals = max_body_bytes, 0, 0
+        self._input_includes_cache = input_includes_cache
         self._meta: _Obj = {}
         self._choices: dict[int, _Obj] = {}
         self._usage: _Obj | None = None
@@ -266,6 +273,14 @@ class NonstreamAggregator:
             raise _bad("upstream_empty_stream", "stream had no useful chunk")
         if any(not state["finish"] for state in self._choices.values()):
             raise _bad("upstream_incomplete_stream", "choice has no finish_reason")
+        if any(
+            str(state.get("finish") or "").lower() == "response_filter"
+            for state in self._choices.values()
+        ):
+            raise _bad(
+                "upstream_response_filter",
+                "upstream filtered response (finish_reason=response_filter)",
+            )
 
     def finalize(self, *, client_gone: bool = False) -> _Obj:
         self._check_complete(client_gone=client_gone)
@@ -282,7 +297,9 @@ class NonstreamAggregator:
             _render_choice(index, self._choices[index]) for index in sorted(self._choices)
         ]
         if self._usage is not None:
-            out["usage"] = _wire_usage(self._usage)
+            out["usage"] = _wire_usage(
+                self._usage, input_includes_cache=self._input_includes_cache
+            )
         return out
 
     def encode(self, *, client_gone: bool = False) -> bytes:
@@ -294,15 +311,45 @@ class NonstreamAggregator:
         return body
 
 
+def normalize_completion_payload(
+    body: bytes, *, input_includes_cache: bool | None = None
+) -> bytes:
+    """Fail-closed по finish_reason=response_filter и нормализация usage (неизменный JSON -> body)."""
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return body
+    if not isinstance(data, dict):
+        return body
+    choices = data.get("choices")
+    if isinstance(choices, list) and any(
+        isinstance(ch, Mapping)
+        and str(ch.get("finish_reason") or "").lower() == "response_filter"
+        for ch in choices
+    ):
+        raise _bad(
+            "upstream_response_filter",
+            "upstream filtered response (finish_reason=response_filter)",
+        )
+    if input_includes_cache is False and isinstance(data.get("usage"), Mapping):
+        data["usage"] = _wire_usage(data["usage"], input_includes_cache=False)
+        return json.dumps(data, ensure_ascii=False).encode("utf-8")
+    return body
+
+
 def aggregate_events(
     events: Iterable[tuple[bytes, str | None]],
     on_signal: SignalHook | None,
     max_body_bytes: int,
     expired: Callable[[], str] | None = None,
     client_gone: Callable[[], bool] | None = None,
+    *,
+    input_includes_cache: bool | None = None,
 ) -> bytes:
     """SSE up to [DONE] -> body; else 502/504."""
-    agg = NonstreamAggregator(max_body_bytes)
+    agg = NonstreamAggregator(
+        max_body_bytes, input_includes_cache=input_includes_cache
+    )
     timeout = NonstreamError(504, "upstream_timeout", "upstream timeout")
     try:
         for raw, data in events:

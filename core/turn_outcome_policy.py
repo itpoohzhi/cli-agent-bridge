@@ -29,7 +29,7 @@ _SAFETY_MARKERS: tuple[str, ...] = (
     "content_safety", "safety_filter", "prohibited_content", "recitation", "fatal_safety_error",
 )
 _FATAL_FINISH_FRAGMENTS: tuple[str, ...] = (
-    "safety", "content_filter", "prohibited", "recitation", "refusal", "blocklist",
+    "safety", "content_filter", "response_filter", "prohibited", "recitation", "refusal", "blocklist",
 )
 # Голова клаузы «safety»: начало строки либо структурный разделитель; проза
 # вида "thread safety" сюда не попадает — нужен разделитель прямо перед словом.

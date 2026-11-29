@@ -381,6 +381,16 @@
       "backend_id": "kimi-k3.1-pro",
       "backend": "dashscope-intl",
       "effort": "xhigh"
+    },
+    "gigachat-4-708b-a41-off": {
+      "backend_id": "gigachat-4-708b-a41",
+      "backend": "cloudru",
+      "effort": "off"
+    },
+    "gigachat-4-708b-a41-high": {
+      "backend_id": "gigachat-4-708b-a41",
+      "backend": "cloudru",
+      "effort": "high"
     }
   },
   "default_model": "muse-wonder-full-1.0",
@@ -545,6 +555,49 @@
           "top_p"
         ],
         "strip_always": []
+      }
+    },
+    "cloudru": {
+      "kind": "passthrough",
+      "enabled": true,
+      "owned_by": "cloudru",
+      "max_concurrent": 4,
+      "base_url": "http://127.0.0.1:10830/cloudru/v1",
+      "failover_statuses": [
+        401,
+        402,
+        403,
+        429,
+        503
+      ],
+      "failover_error_types": [
+        "permission_error",
+        "credit_exhausted",
+        "payment_required",
+        "rate_limit_error",
+        "authentication_error"
+      ],
+      "failover_message_markers": [
+        "credit",
+        "quota",
+        "payment",
+        "insufficient",
+        "rate limit",
+        "blocked-limit"
+      ],
+      "failover_pool": "cloudru",
+      "failover_pool_label": "Cloud.ru Evolution FM (GigaChat 4)",
+      "api_key_ref": "file:~/.config/opencode/cloudru.key",
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {},
+        "adaptive_whitelist": [
+          "reasoning_effort",
+          "temperature",
+          "top_p"
+        ],
+        "strip_always": [],
+        "input_includes_cache": false
       }
     },
     "dashscope-intl": {
@@ -1988,6 +2041,22 @@
       "images": {
         "status": "unverified"
       }
+    },
+    {
+      "id": "gigachat-4-708b-a41",
+      "backend": "cloudru",
+      "name": "GigaChat 4 708B A41B (Cloud.ru)",
+      "efforts": [
+        "off",
+        "high"
+      ],
+      "default_effort": "high",
+      "context_window": 1000000,
+      "max_tokens": 65536,
+      "images": {
+        "status": "unverified"
+      },
+      "upstream_model": "GigaChat/GigaChat-4-708B-A41"
     }
   ]
 }
