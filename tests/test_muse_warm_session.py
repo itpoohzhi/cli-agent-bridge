@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -214,6 +215,48 @@ def test_real_child_process_group_terminated_completely() -> None:
             os.killpg(pgid, 0)
     finally:
         transport.close()
+        for pipe in (transport._proc.stdin, transport._proc.stdout):
+            if pipe is not None:
+                pipe.close()
+
+
+def test_close_kills_grandchild_ignoring_sigterm_when_leader_already_dead(tmp_path: Path) -> None:
+    pid_file = tmp_path / "gc.pid"
+    gc_code = (
+        "import os, pathlib, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "p = pathlib.Path(sys.argv[1]); tmp = p.with_suffix('.tmp'); "
+        "tmp.write_text(str(os.getpid()), encoding='utf-8'); os.replace(tmp, p); time.sleep(30)"
+    )
+    leader_code = (
+        "import pathlib, subprocess, sys, time\np = pathlib.Path(sys.argv[1])\n"
+        f"subprocess.Popen([sys.executable, '-c', {gc_code!r}, sys.argv[1]])\ndl = time.monotonic() + 5.0\n"
+        "while time.monotonic() < dl and (not p.exists() or not p.read_text(encoding='utf-8').strip()): "
+        "time.sleep(0.01)\nsys.exit(0)"
+    )
+    transport = _StdioMspTransport([sys.executable, "-c", leader_code, str(pid_file)], lambda _m, _p: False, 2.0)
+    pgid, gc_pid = transport._pgid, None
+    try:
+        assert pgid is not None
+        assert transport._proc.wait(timeout=5.0) == 0
+        assert transport._proc.poll() == 0
+        gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        os.kill(gc_pid, 0)
+        assert os.getpgid(gc_pid) == pgid
+        transport.close()
+        with pytest.raises(ProcessLookupError):
+            os.kill(gc_pid, 0)
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pgid, 0)
+        assert transport._closed is True
+        transport.close()
+        assert transport._closed is True
+    finally:
+        for kill_fn, target in ((os.kill, gc_pid), (os.killpg, pgid)):
+            if target is not None:
+                try:
+                    kill_fn(target, signal.SIGKILL)
+                except OSError:
+                    pass
         for pipe in (transport._proc.stdin, transport._proc.stdout):
             if pipe is not None:
                 pipe.close()

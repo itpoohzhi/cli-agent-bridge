@@ -66,6 +66,8 @@ class _StdioMspTransport:
             argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, start_new_session=True
         )
         if self._proc.stdin is not None: os.set_blocking(self._proc.stdin.fileno(), False)
+        self._closed = False
+        self._pgid = self._resolve_pgid()
     def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
             self._next_id += 1
@@ -78,6 +80,9 @@ class _StdioMspTransport:
             if params is not None: payload["params"] = params
             self._send(payload, time.monotonic() + self._timeout_s)
     def _resolve_pgid(self) -> int | None:
+        cached = getattr(self, "_pgid", None)
+        if isinstance(cached, int) and not isinstance(cached, bool) and cached > 0:
+            return cached
         pid = getattr(self._proc, "pid", None)
         if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
             return None
@@ -112,10 +117,25 @@ class _StdioMspTransport:
             return False
         return True
 
+    def _wait_group_exit(self, pgid: int, timeout_s: float) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while self._group_alive(pgid) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return not self._group_alive(pgid)
+
     def close(self) -> None:
-        if self._proc.poll() is not None:
+        if getattr(self, "_closed", False):
             return
         pgid = self._resolve_pgid()
+        if self._proc.poll() is not None:
+            if pgid is not None and self._group_alive(pgid):
+                self._signal_group(pgid, signal.SIGTERM, lambda: None)
+                if not self._wait_group_exit(pgid, min(0.25, max(0.0, self._timeout_s))):
+                    self._signal_group(pgid, signal.SIGKILL, lambda: None)
+                    if not self._wait_group_exit(pgid, 2.0):
+                        return
+            self._closed = True
+            return
         self._signal_group(pgid, signal.SIGTERM, self._proc.terminate)
         leader_timed_out = False
         try:
@@ -128,22 +148,18 @@ class _StdioMspTransport:
                 self._proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 pass
+            self._closed = True
             return
-        if pgid is None:
-            return
-        deadline = time.monotonic() + min(0.25, max(0.0, self._timeout_s))
-        while self._group_alive(pgid) and time.monotonic() < deadline:
-            time.sleep(0.01)
-        if not self._group_alive(pgid):
+        if pgid is None or self._wait_group_exit(pgid, min(0.25, max(0.0, self._timeout_s))):
+            self._closed = True
             return
         self._signal_group(pgid, signal.SIGKILL, self._proc.kill)
         try:
             self._proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
             pass
-        deadline = time.monotonic() + 2.0
-        while self._group_alive(pgid) and time.monotonic() < deadline:
-            time.sleep(0.01)
+        if self._wait_group_exit(pgid, 2.0):
+            self._closed = True
     def _send(self, payload: dict[str, Any], deadline: float) -> None:
         if self._proc.stdin is None: raise MspError(-32001, "msp stdin closed")
         fd, view = self._proc.stdin.fileno(), memoryview((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
