@@ -2,21 +2,21 @@
 
 from __future__ import annotations
 
-import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, MutableMapping
-from pathlib import Path
 from types import MappingProxyType
-from typing import Any, cast
+from typing import cast
 
+from core.telemetry_bridge_emit import BridgeTelemetryEmitter
+from core.telemetry_spool import bridge_telemetry_enabled, resolve_spool_config
 from core.turn_usage_fsm import StepUsageSnapshot, resolve_turn_usage
 
 _AGY_STATE_STATUS: Mapping[str, int] = MappingProxyType(
     {"timeout": 504, "idle_timeout": 504, "capacity_exhausted": 429, "client_gone": 499, "launcher_unavailable": 503}
 )
 _emitter_lock, _emitter_dir = threading.Lock(), ""
-_emitter: Any = None
+_emitter: BridgeTelemetryEmitter | None = None
 
 
 def _remaining(deadline: float, clock: Callable[[], float]) -> float:
@@ -113,16 +113,8 @@ def format_usage_log_fields(
     return out
 
 
-def _agy_emitter() -> Any:
+def _agy_emitter() -> BridgeTelemetryEmitter:
     global _emitter, _emitter_dir
-    root = str(Path(__file__).resolve().parents[3])
-    if root not in sys.path:
-        sys.path.insert(0, root)
-    from core.telemetry_bridge_emit import BridgeTelemetryEmitter
-    from core.telemetry_spool import bridge_telemetry_enabled, resolve_spool_config
-
-    if not bridge_telemetry_enabled():
-        return None
     spool_dir = resolve_spool_config().spool_dir
     with _emitter_lock:
         if _emitter is None or _emitter_dir != spool_dir:
@@ -133,8 +125,16 @@ def _agy_emitter() -> Any:
 def _int_or_zero(value: object) -> int:
     try:
         return int(value) if isinstance(value, (int, float, str)) and not isinstance(value, bool) else 0
-    except ValueError:
+    except (ValueError, OverflowError, TypeError):
         return 0
+
+
+def _valid_http_status(value: object, fallback: int) -> int:
+    return value if type(value) is int and 100 <= value <= 599 else fallback
+
+
+def _first_text(values: tuple[object, ...]) -> str:
+    return next((str(v) for v in values if v), "")
 
 
 def _agy_usage(out: Mapping[str, object]) -> dict[str, object]:
@@ -151,12 +151,14 @@ def _agy_usage(out: Mapping[str, object]) -> dict[str, object]:
 
 def _agy_status_error(out: Mapping[str, object]) -> tuple[int, str | None]:
     state = str(out.get("state") or "")
-    if state == "done" and out.get("rc") in (None, 0):
+    res = out.get("result")
+    rmap: Mapping[str, object] = res if isinstance(res, Mapping) else {}
+    if state == "done" and out.get("rc") in (None, 0) and not rmap.get("is_error"):
         return 200, None
-    up = out.get("upstream_status_code")
-    status = up if isinstance(up, int) and 100 <= up <= 599 else _AGY_STATE_STATUS.get(state, 502)
-    err = str(out.get("err") or out.get("error") or "")
-    return status, ":".join(filter(None, (state, err))) or "agy_error"
+    status = _valid_http_status(out.get("upstream_status_code"), _AGY_STATE_STATUS.get(state, 502))
+    err = _first_text((out.get("err"), out.get("error"), rmap.get("result")))
+    msg = ":".join(filter(None, (state, err))) or "agy_error"
+    return status, msg[:120]
 
 
 def _build_agy_event(run: object, out: Mapping[str, object]) -> dict[str, object]:
@@ -183,7 +185,8 @@ def _build_agy_event(run: object, out: Mapping[str, object]) -> dict[str, object
 def emit_agy_turn_telemetry(run: object, out: Mapping[str, object]) -> bool:
     """Неблокирующе пишет итог хода agy-bridge в NDJSON-спул (gate BRIDGE_TELEMETRY_BRIDGES)."""
     try:
-        emitter = _agy_emitter()
-        return bool(emitter.emit(_build_agy_event(run, out))) if emitter is not None else False
+        if not bridge_telemetry_enabled():
+            return False
+        return bool(_agy_emitter().emit(_build_agy_event(run, out)))
     except Exception:  # noqa: BLE001 - телеметрия никогда не ломает финализацию хода
         return False

@@ -2,13 +2,35 @@
 
 from __future__ import annotations
 
-from core.contract_shadow import ContractViolationError, observe_chat_request
+import logging
+
+from core.contract_shadow import (
+    ContractViolationError,
+    ValidationMode,
+    current_validation_mode,
+    observe_chat_request,
+)
 from core.error_taxonomy import BridgeErrorCode
 from core.http_post_context import PostRequestContext
+
+_LOG = logging.getLogger(__name__)
+_CHAT_COMPLETIONS_PATHS = frozenset({"/v1/chat/completions", "/chat/completions"})
+
+
+def _normalized_path(context: PostRequestContext) -> str:
+    raw = str(
+        getattr(context, "path", "") or getattr(context.handler, "path", "") or ""
+    )
+    return raw.split("?", 1)[0].rstrip("/")
 
 
 def observe_post_contract(context: PostRequestContext) -> bool:
     """Проверяет chat-запрос по SHADOW/ENFORCE; при ENFORCE-нарушении отдаёт HTTP 400."""
+    if _normalized_path(context) not in _CHAT_COMPLETIONS_PATHS:
+        return True
+    mode = current_validation_mode()
+    if mode is ValidationMode.OFF:
+        return True
     try:
         observe_chat_request(context.request)
     except ContractViolationError as exc:
@@ -18,6 +40,11 @@ def observe_post_contract(context: PostRequestContext) -> bool:
             str(exc),
         )
         return False
+    except Exception as exc:  # noqa: BLE001 - SHADOW режим всегда fail-open
+        if mode is ValidationMode.SHADOW:
+            _LOG.warning("contract_shadow_hook_error err=%s", type(exc).__name__)
+            return True
+        raise
     return True
 
 

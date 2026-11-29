@@ -35,7 +35,8 @@ def _status_and_error(out: Mapping[str, Any]) -> tuple[int, str | None]:
     if st == "done" and out.get("rc") == 0 and not rmap.get("is_error"):
         return 200, None
     err = str(out.get("err") or rmap.get("result") or "")
-    return _STATUS.get(st, 502), ":".join(filter(None, (st, err))) or "claude_error"
+    msg = ":".join(filter(None, (st, err))) or "claude_error"
+    return _STATUS.get(st, 502), msg[:120]
 
 
 def _build_event(turn: Any, out: Mapping[str, Any], dt: float) -> dict[str, Any]:
@@ -67,9 +68,9 @@ def _build_event(turn: Any, out: Mapping[str, Any], dt: float) -> dict[str, Any]
 
 def emit_claude_p_turn(turn: Any, out: Mapping[str, Any], duration_s: float) -> bool:
     """Сбросить итог хода claude-p-bridge в NDJSON-спул (O(1) no-op при OFF)."""
-    if not bridge_telemetry_enabled():
-        return False
     try:
+        if not bridge_telemetry_enabled():
+            return False
         return _get_emitter().emit(_build_event(turn, out, duration_s))
     except Exception:  # noqa: BLE001
         return False

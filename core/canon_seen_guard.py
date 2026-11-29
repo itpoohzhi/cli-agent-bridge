@@ -14,7 +14,9 @@ from typing import Any
 
 from core import hash_dual_run as _hdr
 
-_SHA256_RE, _REMINDER_CLOSE = re.compile(r"[0-9a-f]{64}"), "</system-reminder>"
+_CANON_PREFIX = "v1:"
+_ENTRY_RE = re.compile(r"(?:v1:)?[0-9a-f]{64}")
+_REMINDER_CLOSE = "</system-reminder>"
 
 
 class CanonPersistError(Exception):
@@ -39,6 +41,10 @@ def dual_canon_digest(text: str) -> _hdr.DualDigestResult:
     )
 
 
+def _canon_key(digest: str) -> str:
+    return f"{_CANON_PREFIX}{digest}" if digest else ""
+
+
 def canon_seen_load(seen: dict[str, Any], lock: threading.Lock, path: Path) -> None:
     """Загрузить дайджесты прошлых запусков; нечитаемый файл -> пустая история."""
     try:
@@ -47,14 +53,16 @@ def canon_seen_load(seen: dict[str, Any], lock: threading.Lock, path: Path) -> N
         return
     with lock:
         for d in data if isinstance(data, list) else ():
-            if isinstance(d, str) and _SHA256_RE.fullmatch(d):
+            if isinstance(d, str) and _ENTRY_RE.fullmatch(d):
                 seen[d] = None
 
 
 def _trim(seen: dict[str, Any], keep: int) -> None:
     limit = max(1, keep)
-    while len(seen) > limit:
-        del seen[next(iter(seen))]
+    for is_canon in (False, True):
+        keys = [k for k in seen if k.startswith(_CANON_PREFIX) is is_canon]
+        for key in keys[: max(0, len(keys) - limit)]:
+            del seen[key]
 
 
 def canon_seen_add(
@@ -99,7 +107,11 @@ def read_canon_digest(
     except OSError:
         return ""
     res = dual_canon_digest(text)
-    add_fn((res.legacy_digest, res.canon_digest) if res.enforce else res.active_digest)
+    add_fn(
+        (res.legacy_digest, _canon_key(res.canon_digest))
+        if res.enforce
+        else res.active_digest
+    )
     with lock:
         cache.update(key=key, digest=res.active_digest)
     return res.active_digest
@@ -119,9 +131,10 @@ def canon_snapshot(
 def body_matches_canon(clean_body: str, canon_digests: AbstractSet[str]) -> bool:
     """Проверяет совпадение тела с каноном (dual-read legacy при ENFORCE=1)."""
     res = dual_canon_digest(clean_body)
-    return res.active_digest in canon_digests or (
-        res.enforce and res.legacy_digest in canon_digests
-    )
+    if not res.enforce:
+        return res.legacy_digest in canon_digests
+    candidates = (_canon_key(res.canon_digest), res.canon_digest, res.legacy_digest)
+    return any(d in canon_digests for d in candidates)
 
 
 def block_is_canon_only(
