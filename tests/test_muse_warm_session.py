@@ -108,6 +108,77 @@ def test_close_fallback_when_pgid_missing_with_wrapper_mock(
     proc.kill.assert_called_once()
 
 
+def test_close_kills_grandchild_ignoring_sigterm_when_leader_exits_early(tmp_path):
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    from core.stdio_resident import muse_warm_client
+
+    pid_file = tmp_path / "grandchild.pid"
+    grandchild_code = (
+        "import os, signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "with open(sys.argv[1], 'w', encoding='ascii') as f:\n"
+        "    f.write(str(os.getpid()))\n"
+        "    f.flush()\n"
+        "time.sleep(30)\n"
+    )
+    leader_code = (
+        "import os, signal, subprocess, sys, time\n"
+        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+        "subprocess.Popen([sys.executable, '-c', sys.argv[2], sys.argv[1]])\n"
+        "while not (os.path.exists(sys.argv[1]) and os.path.getsize(sys.argv[1]) > 0):\n"
+        "    time.sleep(0.01)\n"
+        "print('ready', flush=True)\n"
+        "while True:\n"
+        "    time.sleep(1)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", leader_code, str(pid_file), grandchild_code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    pgid = os.getpgid(proc.pid)
+    transport_cls = next(
+        candidate
+        for candidate in vars(muse_warm_client).values()
+        if isinstance(candidate, type)
+        and candidate.__module__ == muse_warm_client.__name__
+        and callable(getattr(candidate, "close", None))
+    )
+    transport = transport_cls.__new__(transport_cls)
+    transport._proc = proc
+    transport._timeout_s = 2.0
+    try:
+        assert proc.stdout.readline() == "ready\n"
+        grandchild_pid = int(pid_file.read_text(encoding="ascii"))
+        transport.close()
+        assert transport._proc.poll() is not None
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                break
+            if time.monotonic() >= deadline:
+                raise AssertionError("grandchild process is still alive")
+            time.sleep(0.01)
+    finally:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+
+
 def test_real_child_process_group_terminated_completely() -> None:
     child_code = (
         "import subprocess, sys, time; "

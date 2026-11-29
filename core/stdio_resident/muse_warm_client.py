@@ -102,19 +102,48 @@ class _StdioMspTransport:
             fallback()
         except OSError:
             pass
+    @staticmethod
+    def _group_alive(pgid: int) -> bool:
+        try:
+            os.killpg(pgid, 0)
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
+
     def close(self) -> None:
         if self._proc.poll() is not None:
             return
         pgid = self._resolve_pgid()
         self._signal_group(pgid, signal.SIGTERM, self._proc.terminate)
+        leader_timed_out = False
         try:
             self._proc.wait(timeout=self._timeout_s)
         except subprocess.TimeoutExpired:
+            leader_timed_out = True
+        if leader_timed_out:
             self._signal_group(pgid, signal.SIGKILL, self._proc.kill)
             try:
                 self._proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 pass
+            return
+        if pgid is None:
+            return
+        deadline = time.monotonic() + min(0.25, max(0.0, self._timeout_s))
+        while self._group_alive(pgid) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if not self._group_alive(pgid):
+            return
+        self._signal_group(pgid, signal.SIGKILL, self._proc.kill)
+        try:
+            self._proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+        deadline = time.monotonic() + 2.0
+        while self._group_alive(pgid) and time.monotonic() < deadline:
+            time.sleep(0.01)
     def _send(self, payload: dict[str, Any], deadline: float) -> None:
         if self._proc.stdin is None: raise MspError(-32001, "msp stdin closed")
         fd, view = self._proc.stdin.fileno(), memoryview((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
