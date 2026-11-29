@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import BinaryIO, Final
 
 from core.child_registry import finalize_group_close, register_child
+from core.proc_groups import spawn_registered
 
 from .process_reaper import get_pgid_rss_bytes, get_process_start_time, terminate_process_group
 
@@ -148,7 +149,7 @@ class ResidentProcessHandle:
         **limits: int,
     ) -> ResidentProcessHandle:
         """Start a subprocess and daemon readers for stdout queue and stderr ring."""
-        proc = subprocess.Popen(
+        proc = spawn_registered(
             argv, cwd=cwd, env=dict(env) if env is not None else None,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             bufsize=0, start_new_session=True,

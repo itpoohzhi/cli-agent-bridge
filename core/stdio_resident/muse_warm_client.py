@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from core.child_registry import finalize_group_close, register_child
+from core.proc_groups import spawn_registered
 from core.runtime_env import env_bool
 from core.stdio_resident.process_reaper import get_process_start_time, terminate_process_group
 
@@ -64,7 +65,7 @@ class _StdioMspTransport:
     def __init__(self, argv: list[str], on_notification: NotificationHandler, timeout_s: float) -> None:
         self._on_notification, self._timeout_s = on_notification, timeout_s
         self._next_id, self._lock, self._buf = 0, threading.Lock(), bytearray()
-        self._proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, start_new_session=True)
+        self._proc = spawn_registered(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, start_new_session=True)
         self._start = get_process_start_time(self._proc.pid)
         register_child(self._proc.pid, self._proc.pid, "muse", self._start)  # переживает SIGKILL хаба
         if self._proc.stdin is not None: os.set_blocking(self._proc.stdin.fileno(), False)

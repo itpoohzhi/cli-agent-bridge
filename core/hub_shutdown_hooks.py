@@ -103,10 +103,16 @@ def shutdown_hub_children(
     threads = [
         threading.Thread(target=_best_effort, args=(step,), daemon=True, name="hub-shutdown") for step in steps
     ]
+    started_threads: list[threading.Thread] = []
     for thread in threads:
-        thread.start()
+        try:
+            thread.start()
+        except RuntimeError:  # не плодим неотслеживаемый сбой до PGID-страховки
+            _LOGGER.warning("hub shutdown step thread start failed; proceeding to PGID cleanup")
+            break
+        started_threads.append(thread)
     deadline = started + budget_s
-    for thread in threads:
+    for thread in started_threads:
         thread.join(timeout=max(0.0, deadline - time.monotonic()))
     _best_effort(lambda: terminate_proc_groups_parallel(
         _safety_net_groups(), term_grace_s=term_s, kill_wait_s=kill_s

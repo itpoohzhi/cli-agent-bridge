@@ -433,6 +433,45 @@ def test_shutdown_hub_children_survives_set_blocked_error(monkeypatch: pytest.Mo
     assert killed_called == [True] and swept == [True]
 
 
+def test_shutdown_hub_children_survives_thread_start_runtime_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F-002 Cycle 3: отказ `threading.Thread.start()` не прерывает shutdown до PGID-страховки."""
+    killed_called: list[bool] = []
+    monkeypatch.setattr(threading.Thread, "start", lambda self: (_ for _ in ()).throw(RuntimeError("cannot start thread")))
+    monkeypatch.setattr(hooks, "_safety_net_groups", lambda: [])
+    monkeypatch.setattr(hooks, "terminate_proc_groups_parallel", lambda *a, **kw: killed_called.append(True))
+    monkeypatch.setattr(hooks, "shutdown_codex_standby_pool", lambda: None)
+    monkeypatch.setattr(hooks, "shutdown_claude_standby_pool", lambda: None)
+    hooks.shutdown_hub_children(
+        SimpleNamespace(shutdown=lambda **kw: None),
+        lambda: None,
+        SimpleNamespace(kill_all_active=lambda: None),
+        lambda: None,
+    )
+    assert killed_called == [True]
+
+
+def test_shutdown_blocked_rejects_stdio_resident_and_warm_spawns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F-001 Cycle 3: прямой/warm spawn (`process_io`, `claude_standby`, `muse_warm`) тоже блокируется после снимка."""
+    from core import proc_groups
+    from core.stdio_resident.muse_warm_client import _StdioMspTransport
+
+    spawned: list[object] = []
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: spawned.append(a))
+    proc_groups.spawn_registered.set_blocked(True)  # type: ignore[attr-defined]
+    try:
+        with pytest.raises(RuntimeError):
+            ResidentProcessHandle.spawn(["sleep", "1"], cwd="/tmp")
+        with pytest.raises(RuntimeError, match="claude_standby_spawn_failed"):
+            claude_mod.ClaudeStandbyAdapter(claude_bin="claude", argv_factory=lambda _k: ["claude"]).spawn_warm(
+                ProfileKey("claude-p-bridge", "claude-sonnet-5-5", "high", "", "", "workspace")
+            )
+        with pytest.raises(RuntimeError, match="shutting down"):
+            _StdioMspTransport(["muse"], lambda *a: True, 1.0)
+        assert spawned == []
+    finally:
+        proc_groups.spawn_registered.set_blocked(False)  # type: ignore[attr-defined]
+
+
 @pytest.mark.parametrize(("raw", "expected"), [("0", 64), ("-3", 64), ("", 64), ("abc", 64), ("5", 5)])
 def test_reap_workers_cap_below_one_falls_back_to_default(monkeypatch: pytest.MonkeyPatch, raw: str, expected: int) -> None:
     from core.stdio_resident import parallel_reap

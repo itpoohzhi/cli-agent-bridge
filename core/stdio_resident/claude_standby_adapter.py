@@ -17,6 +17,7 @@ from typing import IO, cast, final
 
 from core.child_registry import register_child, unregister_child
 from core.claude_zero_canon import build_claude_zero_canon_flags
+from core.proc_groups import spawn_registered
 from core.stdio_resident.claude_driver import ClaudeStreamJsonDriver
 from core.stdio_resident.demand_standby_pool import DemandStandbyPool, load_dynamic_config
 from core.stdio_resident.process_reaper import get_pgid_rss_bytes, get_process_start_time, terminate_process_group
@@ -96,9 +97,9 @@ class ClaudeStandbyAdapter:
                 root, cwd = _make_private_dirs()
                 env = self._driver.build_zero_canon_env(_filter_zc_env(env), root)
             argv = self._argv(profile)
-            proc = subprocess.Popen(argv, cwd=cwd or None, env=env, stdin=subprocess.PIPE,
+            proc = spawn_registered(argv, cwd=cwd or None, env=env, stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             shutil.rmtree(root, ignore_errors=True)
             raise RuntimeError("claude_standby_spawn_failed") from exc
         start = get_process_start_time(proc.pid)
