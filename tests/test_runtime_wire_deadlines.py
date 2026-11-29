@@ -104,3 +104,54 @@ def test_first_progress_601_survives_720_721_fail_and_float_backcompat(monkeypat
     with pytest.raises(WireTurnTimeoutError) as exc_float:
         list(_stream_plain(_FakeDriver(), h_float, {}, 10.0, now_fn=lambda: h_float.now))
     assert exc_float.value.http_status == 504
+
+
+def test_reasoning_chunk_counts_as_useful_activity_and_slides_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    _forbid_io(monkeypatch)
+
+    class _ReasoningDriver(_FakeDriver):
+        def decode_line(self, line: str) -> DecodedChunk | None:
+            if line == "THINK":
+                return DecodedChunk(reasoning="deep thought")
+            return super().decode_line(line)
+
+    dl = build_turn_deadlines(StdioPoolConfig(), {}, now=0.0, environ={})
+    # Reasoning arrives at 500s (satisfies first_progress=720s and slides idle=600s -> 1100s),
+    # then another reasoning at 1050s (slides idle -> 1650s), then DONE at 1600s (< safety_cap=1800s).
+    handle = _FakeClockHandle([
+        (500.0, "LINE", "THINK"),
+        (550.0, "LINE", "THINK"),
+        (550.0, "LINE", "DONE"),
+    ])
+    chunks = list(_stream_plain(_ReasoningDriver(), handle, {}, dl, now_fn=lambda: handle.now))
+    assert dl.has_progress is True
+    assert chunks[-1].text == "ok"
+    assert handle.now == pytest.approx(1600.0)
+
+
+def test_tool_calls_and_mixed_chunks_advance_progress_and_slide(monkeypatch: pytest.MonkeyPatch) -> None:
+    _forbid_io(monkeypatch)
+    from core.stdio_resident.runtime_wire import _useful_activity_kind
+    from core.timeout_ladder import ActivityKind
+
+    assert _useful_activity_kind(DecodedChunk(reasoning="r"), False) is ActivityKind.REASONING
+    assert _useful_activity_kind(DecodedChunk(tool_calls=[{"id": "c1"}]), False) is ActivityKind.TOOL_CALLS
+    assert _useful_activity_kind(DecodedChunk(text="hi", tool_calls=[{"id": "c1"}]), False) is ActivityKind.TOOL_CALLS
+    assert _useful_activity_kind(DecodedChunk(text="hi"), False) is ActivityKind.CONTENT
+    assert _useful_activity_kind(DecodedChunk(text=""), False) is None
+    assert _useful_activity_kind(SimpleNamespace(reasoning_text="legacy"), False) is ActivityKind.REASONING  # type: ignore[arg-type]
+
+    class _MixedDriver(_FakeDriver):
+        def decode_line(self, line: str) -> DecodedChunk | None:
+            if line == "TOOL":
+                return DecodedChunk(tool_calls=[{"id": "c1"}])
+            if line == "MIXED":
+                return DecodedChunk(text="partial", tool_calls=[{"id": "c2"}])
+            return super().decode_line(line)
+
+    dl = build_turn_deadlines(StdioPoolConfig(), {}, now=0.0, environ={"BRIDGE_TIMEOUT_LADDER_ENABLED": "true"})
+    handle = _FakeClockHandle([(400.0, "LINE", "TOOL"), (500.0, "LINE", "MIXED"), (500.0, "LINE", "DONE")])
+    chunks = list(_stream_plain(_MixedDriver(), handle, {}, dl, now_fn=lambda: handle.now))
+    assert dl.has_progress is True
+    assert chunks[-1].text == "ok"
+    assert handle.now == pytest.approx(1400.0)

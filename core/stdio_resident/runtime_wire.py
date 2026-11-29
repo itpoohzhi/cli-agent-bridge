@@ -123,8 +123,22 @@ def _decode_tagged_line(driver: Any, handle: Any, tagged: Any, turn_ctx: dict[st
 def build_turn_deadlines(cfg: object, ctx: Mapping[str, Any], *, now: float | None = None, environ: Mapping[str, str] | None = None) -> _TurnDeadlines:
     return _resolve_deadlines(cfg, ctx, time.monotonic() if now is None else now, environ=environ)
 
+def _useful_activity_kind(chunk: DecodedChunk | None, is_term: bool) -> ActivityKind | None:
+    if is_term:
+        return ActivityKind.CONTENT
+    if chunk is None:
+        return None
+    if getattr(chunk, "tool_calls", None):
+        return ActivityKind.TOOL_CALLS
+    if getattr(chunk, "text", ""):
+        return ActivityKind.CONTENT
+    if getattr(chunk, "reasoning", "") or getattr(chunk, "reasoning_text", ""):
+        return ActivityKind.REASONING
+    return None
+
+
 def _is_useful_chunk(chunk: DecodedChunk | None, is_term: bool) -> bool:
-    return is_term or (chunk is not None and bool(getattr(chunk, "text", "") or getattr(chunk, "reasoning_text", "") or getattr(chunk, "tool_calls", None)))
+    return _useful_activity_kind(chunk, is_term) is not None
 
 
 def _read_decoded_step(
@@ -143,8 +157,8 @@ def _read_decoded_step(
             continue
         _fail_if(isinstance(tagged, type(None)), ResidentStreamError("resident process ended before the terminal marker", code="upstream_incomplete_stream"))
         chunk, is_term, emit = _decode_tagged_line(driver, handle, tagged, turn_ctx)
-        if _is_useful_chunk(chunk, is_term):
-            idle_or_dl.record_useful(now_fn(), ActivityKind.CONTENT)
+        if (activity_kind := _useful_activity_kind(chunk, is_term)) is not None:
+            idle_or_dl.record_useful(now_fn(), activity_kind)
         return chunk, is_term, emit
 
 
@@ -227,9 +241,9 @@ def _stream_with_mcp(
                 break
             raise ResidentStreamError("resident process ended before the terminal marker", code="upstream_incomplete_stream")
         chunk, done, emit = _decode_tagged_line(driver, handle, tagged, turn_ctx)
-        if _is_useful_chunk(chunk, done):
+        if (activity_kind := _useful_activity_kind(chunk, done)) is not None:
             if isinstance(idle_or_dl, _TurnDeadlines):
-                idle_or_dl.record_useful(now_fn(), ActivityKind.CONTENT)
+                idle_or_dl.record_useful(now_fn(), activity_kind)
             else:
                 last_activity = now_fn()
         if emit and not (done and srv.captured_event.is_set()):

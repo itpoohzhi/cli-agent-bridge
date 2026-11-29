@@ -274,3 +274,49 @@ def test_w2b_server_facade_request_snapshot_and_real_diagnostic(monkeypatch):
                    if isinstance(n, ast.FunctionDef) and n.name == "_execute")
     attributes = {n.attr for n in ast.walk(execute) if isinstance(n, ast.Attribute)}
     assert "current_first_event_timeout_s" in attributes
+
+
+def test_passthrough_limits_from_env_reads_dynamic_config_no_cross_hop_split_brain(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """PassthroughLimits.from_env читает 4 общих ключа из dynamic_config.json синхронно со StreamResilienceConfig."""
+    am = importlib.import_module("adapters.passthrough_adapter")
+    pt = importlib.import_module("core.passthrough_precommit")
+    rt = importlib.import_module("core.stream_resilience_runtime")
+    cfg_path = tmp_path / "dynamic_config.json"
+    cfg_path.write_text(
+        json.dumps({
+            "midstream_retry_enabled": True,
+            "first_event_timeout_s": 300,
+            "idle_timeout_s": 1050,
+            "safety_cap_s": 2400,
+            "heartbeat_interval_s": 15,
+            "passthrough_read_timeout_s": None,
+            "BRIDGE_PASSTHROUGH_READ_TIMEOUT_S": 330,
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(cfg_path))
+    # Приоритет dynamic_config.json > env (как у StreamResilienceConfig); NonstreamConfig не затрагивается
+    monkeypatch.setenv("BRIDGE_IDLE_TIMEOUT_S", "60")
+    monkeypatch.setenv("BRIDGE_PASSTHROUGH_READ_TIMEOUT_S", "90")
+    monkeypatch.delenv("BRIDGE_STREAM_MIDSTREAM_RETRY_ENABLED", raising=False)
+    limits = am.PassthroughLimits.from_env()
+    assert limits.idle_timeout_s == pytest.approx(1050.0)
+    assert limits.stream_safety_cap_s == pytest.approx(2400.0)
+    assert limits.heartbeat_interval_s == pytest.approx(15.0)
+    assert limits.read_timeout_s == pytest.approx(330.0)
+    assert limits.nonstream.idle_timeout_s == pytest.approx(60.0)
+    sink = pt.PrecommitSink(_Sink(), streaming=True, formatter=lambda m, **kw: m, gone_error=BrokenPipeError)
+    adapter = NS(limits=limits)
+    pt._validate(adapter, sink)
+
+    # Повреждённый JSON: StreamResilienceConfig отключает флаги (fail-closed), PassthroughLimits откатывается к env
+    cfg_path.write_text("{corrupt", encoding="utf-8")
+    corrupt_limits = am.PassthroughLimits.from_env()
+    corrupt_resilience = rt.StreamResilienceConfig.from_env()
+    assert corrupt_resilience.midstream_retry_enabled is False
+    assert corrupt_limits.idle_timeout_s == pytest.approx(60.0)
+    assert corrupt_limits.read_timeout_s == pytest.approx(90.0)
+    corrupt_sink = pt.PrecommitSink(_Sink(), streaming=True, formatter=lambda m, **kw: m, gone_error=BrokenPipeError)
+    pt._validate(NS(limits=corrupt_limits), corrupt_sink)

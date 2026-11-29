@@ -86,6 +86,27 @@ def _snapshot(environ: Mapping[str, str]) -> tuple[Mapping[str, object], bool]:
         return next(filter(None, (reader(path),)), dict[str, object]()), False
     except cfg.ConfigSnapshotError:
         return {}, True
+SHARED_PASSTHROUGH_TIMEOUT_KEYS: tuple[tuple[str, str], ...] = (
+    ("idle_timeout_s", "BRIDGE_IDLE_TIMEOUT_S"),
+    ("safety_cap_s", "BRIDGE_STREAM_SAFETY_CAP_S"),
+    ("heartbeat_interval_s", "BRIDGE_SSE_HEARTBEAT_INTERVAL_S"),
+    ("passthrough_read_timeout_s", "BRIDGE_PASSTHROUGH_READ_TIMEOUT_S"),
+)
+def read_passthrough_timeout_overrides(
+    environ: Mapping[str, str],
+) -> tuple[dict[str, str], bool]:
+    """Читает 4 общих таймаута passthrough из кэшированного dynamic_config.json."""
+    snap, broken = _snapshot(environ)
+    if broken or not snap:
+        return {}, broken
+    overrides: dict[str, str] = {}
+    for short_name, env_key in SHARED_PASSTHROUGH_TIMEOUT_KEYS:
+        raw = snap.get(short_name)
+        if raw is None:
+            raw = snap.get(env_key)
+        if isinstance(raw, (int, float, str)) and not isinstance(raw, bool):
+            overrides[env_key] = str(raw)
+    return overrides, False
 def _number(key: str, name: str, default: float, raw: object) -> float:
     zero: dict[str, bool] = dict.fromkeys(("max_retries retry_reserve_s backoff_base_s "
         + "backoff_cap_s backoff_jitter_ratio cross_hop_margin_s").split(), True)

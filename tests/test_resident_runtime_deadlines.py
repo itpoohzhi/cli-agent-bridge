@@ -54,5 +54,5 @@ def test_driver_chunks_attaches_turn_deadlines_for_codex_and_generic_agent(monke
         dl = ctx["deadlines"]
         assert isinstance(dl, _TurnDeadlines)
         assert dl.first_progress_deadline - dl.safety_deadline <= 0.0
-        assert dl.idle_s == pytest.approx(StdioPoolConfig.idle_timeout_s)
+        assert dl.idle_s == pytest.approx(StdioPoolConfig.turn_idle_timeout_s)
         assert dl.first_progress_deadline > DEFAULT_FIRST_PROGRESS_TIMEOUT_S - 10.0
