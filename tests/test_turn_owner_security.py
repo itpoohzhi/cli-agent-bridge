@@ -33,6 +33,7 @@ def _create_turn(
     owner: str,
     requested_turn_id: str | None = None,
     prompt: str = "hello",
+    scoped: bool = False,
 ) -> Any:
     turn, _ = manager.create_or_attach_turn(
         model="claude-4.6-opus",
@@ -43,6 +44,7 @@ def _create_turn(
         owner_token_hash=owner,
         requested_turn_id=requested_turn_id,
         stream=True,
+        scope_client_turn_id=scoped,
     )
     return turn
 
@@ -148,14 +150,12 @@ def test_client_turn_id_namespace_isolates_two_clients(tmp_path: Path) -> None:
     manager = TurnSessionManager(state_root=tmp_path)
     owner_a = hash_owner_token("client-alpha")
     owner_b = hash_owner_token("client-beta")
-
     turn_a = _create_turn(
-        manager, owner=owner_a, requested_turn_id="shared-id", prompt="alpha"
+        manager, owner=owner_a, requested_turn_id="shared-id", prompt="a", scoped=True
     )
     turn_b = _create_turn(
-        manager, owner=owner_b, requested_turn_id="shared-id", prompt="beta"
+        manager, owner=owner_b, requested_turn_id="shared-id", prompt="b", scoped=True
     )
-
     assert turn_a.turn_id.startswith("client:") and turn_b.turn_id.startswith("client:")
     assert turn_a.turn_id != turn_b.turn_id
     assert validate_turn_id(turn_a.turn_id) and validate_turn_id(turn_b.turn_id)
@@ -164,29 +164,74 @@ def test_client_turn_id_namespace_isolates_two_clients(tmp_path: Path) -> None:
     assert srv_id.startswith("srv:") and validate_turn_id(srv_id)
     assert qualify_turn_id(None, owner_a).startswith("srv:")
 
-    # Client B cannot read, cancel, or hijack Client A's qualified turn_id
     with pytest.raises(TurnForbiddenError):
         manager.get_turn(turn_a.turn_id, owner_token_hash=owner_b)
     with pytest.raises(TurnForbiddenError):
         manager.cancel_turn(turn_a.turn_id, owner_token_hash=owner_b)
     with pytest.raises(TurnForbiddenError):
         _create_turn(
-            manager, owner=owner_b, requested_turn_id=turn_a.turn_id, prompt="hijack"
+            manager, owner=owner_b, requested_turn_id=turn_a.turn_id, scoped=True
         )
-
-    # Client cannot claim srv: namespace or traverse paths
-    with pytest.raises(InvalidTurnIdError):
-        _create_turn(
-            manager, owner=owner_a, requested_turn_id="srv:forged1234", prompt="forge"
-        )
-    with pytest.raises(InvalidTurnIdError):
-        _create_turn(
-            manager, owner=owner_a, requested_turn_id="../escape", prompt="bad"
-        )
-
-    # 64-char client ID stays bounded <= 64 chars and valid
+    for bad_id in ("srv:forged1234", "../escape"):
+        with pytest.raises(InvalidTurnIdError):
+            _create_turn(manager, owner=owner_a, requested_turn_id=bad_id, scoped=True)
     long_id = qualify_turn_id("a" * 64, owner_a)
     assert len(long_id) <= 64 and validate_turn_id(long_id)
+
+
+def _http_create_turn(
+    manager: TurnSessionManager, owner_hash: str, x_turn_id: str, prompt: str
+) -> Any:
+    from types import SimpleNamespace
+    from core.http_post_dispatch import _create_turn as http_create
+
+    host = SimpleNamespace(
+        TURN_MANAGER=manager, _owner_token_hash=lambda _h: owner_hash
+    )
+    handler = SimpleNamespace(
+        _effective_idle_timeout_s=lambda: 30.0,
+        _effective_safety_cap_s=lambda: 120.0,
+    )
+    route = SimpleNamespace(
+        host=host,
+        handler=handler,
+        model_id="m",
+        model={"backend": "droid"},
+        request={"stream": True},
+    )
+    ctx = {
+        "cwd": "/tmp",
+        "messages": [{"role": "user", "content": prompt}],
+        "raw_key": "",
+        "keyed": False,
+        "requested_turn_id": x_turn_id,
+        "resume_turn_id": "",
+        "emulate_tools": False,
+    }
+    return http_create(route, ctx)[0]  # type: ignore[arg-type]
+
+
+def test_http_ingress_scopes_x_turn_id_and_internal_preserves_raw_fail_closed(
+    tmp_path: Path,
+) -> None:
+    manager = TurnSessionManager(state_root=tmp_path)
+    owner_a = hash_owner_token("http-alpha")
+    owner_b = hash_owner_token("http-beta")
+    ta = _http_create_turn(manager, owner_a, "same-http-id", "a")
+    tb = _http_create_turn(manager, owner_b, "same-http-id", "b")
+    assert ta.turn_id.startswith("client:") and tb.turn_id.startswith("client:")
+    assert ta.turn_id != tb.turn_id
+
+    internal = _create_turn(
+        manager, owner="owner-1", requested_turn_id="turn-internal-01"
+    )
+    assert internal.turn_id == "turn-internal-01"
+    with pytest.raises(TurnForbiddenError):
+        _create_turn(manager, owner="owner-2", requested_turn_id="turn-internal-01")
+    with pytest.raises(TurnForbiddenError):
+        _create_turn(manager, owner=owner_b, requested_turn_id=ta.turn_id)
+    with pytest.raises(InvalidTurnIdError):
+        _create_turn(manager, owner="owner-1", requested_turn_id="srv:forged")
 
 
 def test_owner_hash_redacted_from_get_and_externalized_snapshots(

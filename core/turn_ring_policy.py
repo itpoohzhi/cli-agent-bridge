@@ -118,18 +118,23 @@ def _error_sse(ev: BufferedTurnEvent, cid: str, ts: int, model: str) -> str:
     p = ev.payload
     err = p if isinstance(p, Mapping) else {"message": str(p), "type": "stream_error"}
     code_raw = err.get("code")
+    err_code = str(code_raw) if code_raw is not None else "stream_error"
+    err_type = str(err.get("type") or "stream_error")
     chunk = build_stream_error_chunk(
         message=str(err.get("message") or p),
         model=model,
-        code=str(code_raw) if code_raw is not None else "stream_error",
-        error_type=str(err.get("type") or "stream_error"),
+        code=err_code,
+        error_type=err_type,
         completion_id=cid,
         created=ts,
     )
     for key in _GAP_FIELDS:
         if key in err:
             chunk["error"][key] = err[key]
-    return f"id: {ev.seq}\ndata: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+    frame = f"id: {ev.seq}\ndata: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+    if "stream_gap_error" in (err_type, err_code):
+        return frame
+    return f"{frame}data: [DONE]\n\n"
 
 
 def _done_sse(ev: BufferedTurnEvent, cid: str, ts: int, model: str) -> str:
@@ -152,7 +157,7 @@ def _other_sse(ev: BufferedTurnEvent) -> str:
 def format_replay_sse_frame(
     ev: BufferedTurnEvent, *, completion_id: str = "", created: int = 0, model: str = ""
 ) -> str:
-    """Format buffered event into OpenAI SSE frame (no [DONE] after error)."""
+    """Format buffered event into OpenAI SSE frame (terminal error emits [DONE]; gap error omits [DONE])."""
     cid, ts, p = completion_id or _DEFAULT_CID, created or int(ev.ts), ev.payload
     if ev.kind in ("content", "reasoning"):
         key = "content" if ev.kind == "content" else "reasoning_content"

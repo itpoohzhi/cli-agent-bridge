@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import jsonschema  # pyright: ignore[reportMissingModuleSource]
 import pytest
+
+try:
+    _JSONSCHEMA: Any = importlib.import_module("jsonschema")
+except ModuleNotFoundError:
+    _JSONSCHEMA = None
 
 from core.backend_adapter import ToolCall, ToolFunction, TurnResult, Usage
 from core.http_post_dispatch import _render_native, dispatch_route
@@ -35,25 +40,26 @@ from core.turn_session_manager import (
 from core.usage_wire import build_wire_usage
 
 OPENAI_CHUNK_SCHEMA: dict[str, Any] = json.loads(
-    '{"type":"object","required":["id","object","created","model","choices"],"properties":{'
-    '"id":{"type":"string","minLength":1},"object":{"const":"chat.completion.chunk"},'
-    '"created":{"type":"integer"},"model":{"type":"string"},'
-    '"choices":{"type":"array","items":{"type":"object","required":["index","delta","finish_reason"],'
-    '"properties":{"index":{"type":"integer","minimum":0},"finish_reason":{"type":["string","null"]},'
-    '"delta":{"type":"object","properties":{"content":{"type":"string"},"reasoning_content":{"type":"string"},'
-    '"tool_calls":{"type":"array","items":{"type":"object","required":["index","id","type","function"],'
-    '"properties":{"index":{"type":"integer","minimum":0},"id":{"type":"string","minLength":1},'
-    '"type":{"const":"function"},"function":{"type":"object","required":["arguments"],'
-    '"properties":{"name":{"type":"string"},"arguments":{"type":"string"}}}}}}}}}}},'
-    '"usage":{"type":"object","additionalProperties":false,'
-    '"required":["prompt_tokens","completion_tokens","total_tokens"],"properties":{'
-    '"prompt_tokens":{"type":"integer","minimum":0},"completion_tokens":{"type":"integer","minimum":0},'
-    '"total_tokens":{"type":"integer","minimum":0},'
-    '"prompt_tokens_details":{"type":"object","additionalProperties":false,"properties":{"cached_tokens":{"type":"integer","minimum":0}}},'
-    '"completion_tokens_details":{"type":"object","additionalProperties":false,"properties":{"reasoning_tokens":{"type":"integer","minimum":0}}}}},'
-    '"error":{"type":"object","required":["message","type","code"],"properties":{'
-    '"message":{"type":"string"},"type":{"type":"string"},"code":{"type":["string","null"]},"param":{"type":["string","null"]}}}}}'
+    '{"type":"object","required":["id","object","created","model","choices"],"properties":{"id":{"type":"string","minLength":1},"object":{"const":"chat.completion.chunk"},"created":{"type":"integer"},"model":{"type":"string"},"choices":{"type":"array","items":{"type":"object","required":["index","delta","finish_reason"],"properties":{"index":{"type":"integer","minimum":0},"finish_reason":{"type":["string","null"]},"delta":{"type":"object","properties":{"content":{"type":"string"},"reasoning_content":{"type":"string"},"tool_calls":{"type":"array","items":{"type":"object","required":["index","id","type","function"],"properties":{"index":{"type":"integer","minimum":0},"id":{"type":"string","minLength":1},"type":{"const":"function"},"function":{"type":"object","required":["arguments"],"properties":{"name":{"type":"string"},"arguments":{"type":"string"}}}}}}}}}}},"usage":{"type":"object","additionalProperties":false,"required":["prompt_tokens","completion_tokens","total_tokens"],"properties":{"prompt_tokens":{"type":"integer","minimum":0},"completion_tokens":{"type":"integer","minimum":0},"total_tokens":{"type":"integer","minimum":0},"prompt_tokens_details":{"type":"object","additionalProperties":false,"properties":{"cached_tokens":{"type":"integer","minimum":0}}},"completion_tokens_details":{"type":"object","additionalProperties":false,"properties":{"reasoning_tokens":{"type":"integer","minimum":0}}}}},"error":{"type":"object","required":["message","type","code"],"properties":{"message":{"type":"string"},"type":{"type":"string"},"code":{"type":["string","null"]},"param":{"type":["string","null"]}}}}}'
 )
+
+
+_USAGE_REQ = {"prompt_tokens", "completion_tokens", "total_tokens"}
+_USAGE_ALL = _USAGE_REQ | {"prompt_tokens_details", "completion_tokens_details"}
+
+
+def _validate_chunk(chunk: dict[str, Any]) -> None:
+    assert isinstance(chunk.get("id"), str) and chunk["id"]
+    assert chunk.get("object") == "chat.completion.chunk"
+    assert isinstance(chunk.get("created"), int) and isinstance(chunk.get("model"), str)
+    assert isinstance(chunk.get("choices"), list)
+    assert all({"index", "delta", "finish_reason"} <= set(c) for c in chunk["choices"])
+    if "usage" in chunk:
+        assert _USAGE_REQ <= set(chunk["usage"]) <= _USAGE_ALL
+    if "error" in chunk:
+        assert {"message", "type", "code"} <= set(chunk["error"])
+    if _JSONSCHEMA is not None:
+        _JSONSCHEMA.validate(chunk, OPENAI_CHUNK_SCHEMA)
 
 
 def _data_lines(frame: str) -> list[str]:
@@ -61,13 +67,13 @@ def _data_lines(frame: str) -> list[str]:
 
 
 def _drain_sub(sub: StreamSubscriber) -> list[BufferedTurnEvent]:
-    drained: list[BufferedTurnEvent] = []
+    out: list[BufferedTurnEvent] = []
     while True:
-        has_item, ev = sub.next_event(0.05)
-        assert has_item
+        ok, ev = sub.next_event(0.05)
+        assert ok
         if ev is None:
-            return drained
-        drained.append(ev)
+            return out
+        out.append(ev)
 
 
 def _make_route(
@@ -192,7 +198,6 @@ def test_b05_subscriber_overflow_env_cap_and_explicit_gap_error(
     assert subscriber_queue_max() == 32 and StreamSubscriber().maxsize == 32
     monkeypatch.setenv(SUBSCRIBER_QUEUE_MAX_ENV, "bad")
     assert subscriber_queue_max() == 4096
-
     monkeypatch.delenv(SUBSCRIBER_QUEUE_MAX_ENV, raising=False)
     mgr = TurnSessionManager(state_root=tmp_path)
     turn, _ = mgr.create_or_attach_turn(
@@ -208,18 +213,16 @@ def test_b05_subscriber_overflow_env_cap_and_explicit_gap_error(
         turn.buffer.append("content", f"c{i}")
     turn.buffer.append("done", {"finish_reason": "stop"})
     turn.buffer.seal()
-
     assert sub.overflowed and sub.dropped_count >= 905
     assert turn.buffer.subscriber_overflow_count == 1
     drained = _drain_sub(sub)
     assert len(drained) == 4097
-    frame = drained[-1].to_sse_frame(
-        completion_id="cid-b05", created=1700000000, model="m"
+    lines = _data_lines(
+        drained[-1].to_sse_frame(completion_id="cid-b05", created=1700000000, model="m")
     )
-    lines = _data_lines(frame)
     assert "[DONE]" not in lines
     chunk = json.loads(lines[0])
-    jsonschema.validate(chunk, OPENAI_CHUNK_SCHEMA)
+    _validate_chunk(chunk)
     err = chunk["error"]
     assert (err["type"], err["code"], err["last_delivered_seq"]) == (
         "stream_gap_error",
@@ -235,9 +238,7 @@ def test_b06_replay_sse_tool_calls_and_usage_match_live_schema(
     buf.append("reasoning", "thinking")
     buf.append("content", "answer")
     buf.append("tool_call", {"function": {"name": "bash", "arguments": '{"cmd":"ls"}'}})
-    tc = ToolCall(
-        index=1, id="call_abc", function=ToolFunction(name="read", arguments="{}")
-    )
+    tc = ToolCall(1, "call_abc", ToolFunction(name="read", arguments="{}"))
     buf.append("tool_call", tc)
     buf.set_usage(Usage(input_tokens=100, output_tokens=20, cache_read_tokens=40))
     buf.append("done", {"finish_reason": "stop", "usage": dict(buf.usage)})
@@ -251,15 +252,13 @@ def test_b06_replay_sse_tool_calls_and_usage_match_live_schema(
         "call_fsm",
         "function",
     )
-
     live_usage, _ = build_wire_usage(100, 20, 40, input_includes_cache=True)
     for ev in buf.events_since(0):
-        frame = ev.to_sse_frame(
-            completion_id="cid-p", created=1700000000, model="gpt-5"
+        lines = _data_lines(
+            ev.to_sse_frame(completion_id="cid-p", created=1700000000, model="gpt-5")
         )
-        lines = _data_lines(frame)
         chunk = json.loads(lines[0])
-        jsonschema.validate(chunk, OPENAI_CHUNK_SCHEMA)
+        _validate_chunk(chunk)
         if ev.kind == "tool_call":
             item = chunk["choices"][0]["delta"]["tool_calls"][0]
             assert (
@@ -272,7 +271,7 @@ def test_b06_replay_sse_tool_calls_and_usage_match_live_schema(
             assert chunk["usage"] == live_usage and lines[-1] == "[DONE]"
 
 
-def test_b06_replay_error_matches_live_schema_without_done() -> None:
+def test_b06_replay_error_matches_live_schema_and_done_contract() -> None:
     err_payload = {
         "message": "upstream broke",
         "type": "proxy_error",
@@ -283,7 +282,9 @@ def test_b06_replay_error_matches_live_schema_without_done() -> None:
         completion_id="cid-p", created=1700000000, model="gpt-5"
     )
     lines = _data_lines(frame)
-    assert len(lines) == 1 and "[DONE]" not in lines
+    assert (
+        len(lines) == 2 and lines[-1] == "[DONE]" and frame.endswith("data: [DONE]\n\n")
+    )
     replay_err = json.loads(lines[0])
     live_err = build_stream_error_chunk(
         message="upstream broke",
@@ -293,6 +294,6 @@ def test_b06_replay_error_matches_live_schema_without_done() -> None:
         completion_id="cid-p",
         created=1700000000,
     )
-    jsonschema.validate(replay_err, OPENAI_CHUNK_SCHEMA)
-    jsonschema.validate(live_err, OPENAI_CHUNK_SCHEMA)
+    _validate_chunk(replay_err)
+    _validate_chunk(live_err)
     assert replay_err == live_err

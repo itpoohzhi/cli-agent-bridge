@@ -1078,6 +1078,7 @@ class TurnSessionManager:
         idle_timeout_s: float | None = None,
         safety_cap_s: float | None = None,
         slot_release_fn: Callable[[], None] | None = None,
+        scope_client_turn_id: bool = False,
     ) -> tuple[ManagedTurn, bool]:
         """Создаёт новый `ManagedTurn` или подключается к уже идущему активному ходу.
 
@@ -1103,12 +1104,17 @@ class TurnSessionManager:
         if requested_turn_id is not None and requested_turn_id != "":
             if not validate_turn_id(requested_turn_id):
                 raise InvalidTurnIdError(f"Invalid X-Turn-Id: {requested_turn_id!r}")
-            try:
-                qualified_requested_id = qualify_turn_id(requested_turn_id, owner_token_hash)
-            except PermissionError as exc:
-                raise TurnForbiddenError(requested_turn_id) from exc
-            except ValueError as exc:
-                raise InvalidTurnIdError(str(exc)) from exc
+            if scope_client_turn_id or requested_turn_id.startswith(("client:", "srv:")):
+                try:
+                    qualified_requested_id = qualify_turn_id(
+                        requested_turn_id, owner_token_hash
+                    )
+                except PermissionError as exc:
+                    raise TurnForbiddenError(requested_turn_id) from exc
+                except ValueError as exc:
+                    raise InvalidTurnIdError(str(exc)) from exc
+            else:
+                qualified_requested_id = requested_turn_id
 
         turn_key = compute_turn_key(
             cwd=cwd,

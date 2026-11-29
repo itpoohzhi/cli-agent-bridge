@@ -189,6 +189,7 @@ def _create_turn(route: PostRoute, ctx: dict[str, Any]) -> tuple[Any, bool]:
         resume_turn_id=ctx["resume_turn_id"] or None, stream=bool(route.request.get("stream")),
         emulate_tools=ctx["emulate_tools"], idle_timeout_s=handler._effective_idle_timeout_s(),
         safety_cap_s=handler._effective_safety_cap_s(),
+        scope_client_turn_id=True,
     )
 
 
