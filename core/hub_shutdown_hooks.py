@@ -95,7 +95,7 @@ def shutdown_hub_children(
     budget_s, term_s, kill_s, _ = resolve_shutdown_budgets()
     started = time.monotonic()
     grace_deadline = started + _env_s(GRACE_ENV, DEFAULT_SHUTDOWN_GRACE_S)
-    spawn_registered.set_blocked(True)  # type: ignore[attr-defined]  # новый spawn после снимка не плодит сирот
+    _best_effort(lambda: getattr(spawn_registered, "set_blocked")(True))  # новый spawn после снимка не плодит сирот
     steps: tuple[Callable[[], object], ...] = (
         turn_manager.kill_all_active, shutdown_all_fn, shutdown_codex_standby_pool,
         shutdown_claude_standby_pool, lambda: backends.shutdown(exclude=("droid",)),

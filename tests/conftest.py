@@ -242,7 +242,8 @@ def isolated_gateway_policy(
     yield
     from core import proc_groups  # `shutdown_hub_children` блокирует spawn: не переносить блок в соседние тесты
 
-    proc_groups.spawn_registered.set_blocked(False)  # type: ignore[attr-defined]
+    set_blocked = getattr(proc_groups.spawn_registered, "set_blocked", None)
+    (set_blocked if callable(set_blocked) else proc_groups._set_spawn_blocked)(False)
 
 
 @pytest.fixture(autouse=True)

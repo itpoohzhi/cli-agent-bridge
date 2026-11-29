@@ -356,11 +356,14 @@ def test_own_registered_pgids_keeps_group_when_leader_died_but_grandchild_surviv
         while time.monotonic() < deadline:
             try:
                 os.killpg(leader.pid, 0)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 break
             time.sleep(0.05)
-        with pytest.raises(ProcessLookupError):
+        with pytest.raises((ProcessLookupError, PermissionError)):
             os.killpg(leader.pid, 0)  # выживший внук убит страховкой по PGID
+        if grandchild:
+            with pytest.raises(ProcessLookupError):
+                os.kill(grandchild, 0)
     finally:
         if leader.poll() is None:
             leader.kill()

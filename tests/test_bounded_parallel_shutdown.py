@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -342,8 +343,26 @@ def test_map_parallel_falls_back_to_sequential_when_interpreter_is_finalizing(mo
     assert disposed == [0, 1, 2, 3, 4]
 
 
+def test_map_parallel_single_item_is_bounded_and_uses_daemon_threads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F-002 Cycle 2: одиночный элемент тоже ограничен `timeout_s` и идёт в daemon-потоке без `_threads_queues`."""
+    from core.stdio_resident import parallel_reap
+
+    started_daemons: list[bool] = []
+    real_start = threading.Thread.start
+
+    def _track_start(self: threading.Thread) -> None:
+        started_daemons.append(self.daemon)
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", _track_start)
+    started = time.monotonic()
+    assert parallel_reap.map_parallel(lambda _: time.sleep(30), [1], timeout_s=0.3) == [None]
+    assert time.monotonic() - started <= 1.2
+    assert started_daemons == [True]
+
+
 def test_map_parallel_is_bounded_against_hung_workers() -> None:
-    """F-002: зависший воркер не блокирует выход (`shutdown(wait=False)`); позиции зависших дают `None`."""
+    """F-002: зависший воркер не блокирует выход; позиции зависших дают `None`."""
     from core.stdio_resident import parallel_reap
 
     started = time.monotonic()
@@ -351,20 +370,18 @@ def test_map_parallel_is_bounded_against_hung_workers() -> None:
     assert time.monotonic() - started <= 1.2
 
 
-def test_map_parallel_survives_executor_shutdown_runtime_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    from concurrent.futures import ThreadPoolExecutor
-
+def test_map_parallel_survives_thread_start_runtime_error(monkeypatch: pytest.MonkeyPatch) -> None:
     from core.stdio_resident import parallel_reap
 
-    real_submit, calls = ThreadPoolExecutor.submit, [0]
+    real_start, calls = threading.Thread.start, [0]
 
-    def _submit(self: Any, fn: Any, *args: Any, **kwargs: Any) -> Any:
+    def _start(self: threading.Thread) -> None:
         calls[0] += 1
-        if calls[0] > 2:  # 2 первых ушли в пул, дальше `atexit`-режим
-            raise RuntimeError("cannot schedule new futures after interpreter shutdown")
-        return real_submit(self, fn, *args, **kwargs)
+        if calls[0] > 2:  # 2 первых воркера ушли, дальше отказ создания потока
+            raise RuntimeError("can't create new thread at interpreter shutdown")
+        real_start(self)
 
-    monkeypatch.setattr(ThreadPoolExecutor, "submit", _submit)
+    monkeypatch.setattr(threading.Thread, "start", _start)
     disposed: list[int] = []
 
     def _dispose(i: int) -> int:
@@ -375,6 +392,45 @@ def test_map_parallel_survives_executor_shutdown_runtime_error(monkeypatch: pyte
 
     assert parallel_reap.map_parallel(_dispose, range(6), quiet=True) == [0, 1, 2, None, 4, 5]
     assert sorted(disposed) == [0, 1, 2, 3, 4, 5]  # каждый элемент погашен ровно один раз
+
+
+def test_terminate_entries_passes_sigkill_budget_and_treats_timeout_as_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F-001 Cycle 2: timeout_s >= grace_s + _SIGKILL_DEADLINE_S, а `None` по таймауту считается сбоем."""
+    from core.stdio_resident import process_reaper
+
+    seen_timeouts: list[float | None] = []
+
+    def _fake_map(fn: Any, items: Any, *, quiet: bool = False, timeout_s: float | None = None) -> list[Any]:
+        seen_timeouts.append(timeout_s)
+        return [None for _ in items]  # имитация таймаута `map_parallel`
+
+    monkeypatch.setattr(process_reaper, "map_parallel", _fake_map)
+    entries = [SimpleNamespace(slot_id="s-timeout", handle=SimpleNamespace())]  # без `_pgid_dead`
+    err, failed = terminate_entries(entries, lambda e, g: None, 10.0, "t", SimpleNamespace(exception=lambda *a: None))
+    assert seen_timeouts == [12.5] and seen_timeouts[0] > 11.0
+    assert err is None and failed == entries
+
+
+def test_shutdown_hub_children_survives_set_blocked_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F-010 Cycle 2: сбой `spawn_registered.set_blocked` не срывает shutdown до `terminate_proc_groups_parallel`."""
+    killed_called: list[bool] = []
+    swept: list[bool] = []
+
+    class _BrokenSpawn:
+        pass
+
+    monkeypatch.setattr(hooks, "spawn_registered", _BrokenSpawn())
+    monkeypatch.setattr(hooks, "_safety_net_groups", lambda: [])
+    monkeypatch.setattr(hooks, "terminate_proc_groups_parallel", lambda *a, **kw: killed_called.append(True))
+    monkeypatch.setattr(hooks, "shutdown_codex_standby_pool", lambda: None)
+    monkeypatch.setattr(hooks, "shutdown_claude_standby_pool", lambda: None)
+    hooks.shutdown_hub_children(
+        SimpleNamespace(shutdown=lambda **kw: None),
+        lambda: None,
+        SimpleNamespace(kill_all_active=lambda: None),
+        lambda: swept.append(True),
+    )
+    assert killed_called == [True] and swept == [True]
 
 
 @pytest.mark.parametrize(("raw", "expected"), [("0", 64), ("-3", 64), ("", 64), ("abc", 64), ("5", 5)])
