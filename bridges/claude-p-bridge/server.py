@@ -36,6 +36,7 @@ for _p in (_REPO_ROOT, Path(__file__).resolve().parents[1], Path(__file__).resol
 from core.admission_idle_policy import format_claude_done_fields  # noqa: E402
 from core.bridge_watchdog_settings import BridgeWatchdogFacade  # noqa: E402
 from core.chat_key import SOURCES_SESSION_ID, resolve_chat_key  # noqa: E402
+from core.claude_bridge_spool_emit import emit_claude_p_turn  # noqa: E402
 from core.claude_bridge_telemetry import format_done_usage_suffix, project_wire_usage  # noqa: E402
 from core.claude_prompt import PromptBudgetConfig, prepare_prompt_with_cap, wire_cache_creation_enabled  # noqa: E402
 from core.claude_session import (  # noqa: E402
@@ -112,11 +113,8 @@ def _wire_usage(usage: dict) -> dict:
 
 def _env_positive_int(name: str, default: int) -> int:
     """Положительное целое из env; пустое/нечисловое/неположительное -> default."""
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
     try:
-        value = int(raw)
+        value = int(os.environ.get(name, "").strip())
     except ValueError:
         return default
     return value if value > 0 else default
@@ -768,8 +766,9 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _log_turn_done(turn: _Turn, out: dict, t0: float) -> None:
-        tag = f"{format_done_usage_suffix(out.get('usage'), getattr(turn, 'chat_digest', ''))} {turn.tag}"
-        _log(format_claude_done_fields((turn.model, turn.effort, tag), out, time.monotonic() - t0, load_admission_idle_config()))  # fmt: skip
+        dt = time.monotonic() - t0
+        _log(format_claude_done_fields((turn.model, turn.effort, f"{format_done_usage_suffix(out.get('usage'), getattr(turn, 'chat_digest', ''))} {turn.tag}"), out, dt, load_admission_idle_config()))  # fmt: skip
+        emit_claude_p_turn(turn, out, dt)
 
     @staticmethod
     def _error_body(out: dict) -> Any:
