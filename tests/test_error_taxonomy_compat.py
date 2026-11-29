@@ -2,12 +2,29 @@
 
 from __future__ import annotations
 
+import importlib
 import re
 import sys
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Protocol, cast
 
-import jsonschema
 import pytest
+
+
+class _JsonSchemaModule(Protocol):
+    def validate(self, *, instance: object, schema: Mapping[str, object]) -> None: ...
+
+
+def _load_jsonschema() -> _JsonSchemaModule | None:
+    try:
+        mod = importlib.import_module("jsonschema")
+    except ImportError:
+        return None
+    return cast(_JsonSchemaModule, cast(object, mod))
+
+
+_JSONSCHEMA: _JsonSchemaModule | None = _load_jsonschema()
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -55,6 +72,23 @@ _DSH_RETRYABLE_STREAM_CODES = frozenset(
 )
 
 
+def _validate_openai_error_payload(payload: Mapping[str, object]) -> None:
+    """Validate OpenAI error envelope via stdlib checks and optional jsonschema."""
+    assert set(payload.keys()) == {"error"}
+    err_obj = payload["error"]
+    assert isinstance(err_obj, dict)
+    err = cast(dict[str, object], err_obj)
+    assert set(err.keys()) == {"message", "type", "param", "code"}
+    assert isinstance(err["message"], str)
+    assert len(err["message"]) >= 1
+    assert isinstance(err["type"], str)
+    assert len(err["type"]) >= 1
+    assert isinstance(err["param"], str | None)
+    assert isinstance(err["code"], str | None)
+    if _JSONSCHEMA is not None:
+        _JSONSCHEMA.validate(instance=payload, schema=OPENAI_ERROR_SCHEMA)
+
+
 def test_all_bridge_error_codes_are_canonical_lowercase_strings() -> None:
     for member in BridgeErrorCode:
         assert isinstance(member.value, str)
@@ -87,7 +121,7 @@ def test_normalize_and_format_openai_error_enforces_string_or_null_code(
         status, raw_code, "upstream failure", "api_error"
     )
     assert out_status == status
-    jsonschema.validate(instance=payload, schema=OPENAI_ERROR_SCHEMA)
+    _validate_openai_error_payload(payload)
     err = payload["error"]
     assert isinstance(err, dict)
     assert err["code"] == expected_code
@@ -104,7 +138,7 @@ def test_format_openai_error_sanitizes_secrets_and_preserves_param() -> None:
         param="authorization",
     )
     assert status == 401
-    jsonschema.validate(instance=payload, schema=OPENAI_ERROR_SCHEMA)
+    _validate_openai_error_payload(payload)
     err = payload["error"]
     assert isinstance(err, dict)
     msg = str(err["message"])
@@ -134,7 +168,7 @@ def test_hermes_and_dsh_failure_mapping_compatibility(
     mapped = map_bridge_failure_code(reason, status=status)
     assert mapped is expected
     _, payload = format_openai_error(status, mapped, f"failure: {reason}", "api_error")
-    jsonschema.validate(instance=payload, schema=OPENAI_ERROR_SCHEMA)
+    _validate_openai_error_payload(payload)
     err = payload["error"]
     assert isinstance(err, dict)
     code = str(err["code"])
