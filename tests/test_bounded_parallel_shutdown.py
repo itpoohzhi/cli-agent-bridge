@@ -342,6 +342,15 @@ def test_map_parallel_falls_back_to_sequential_when_interpreter_is_finalizing(mo
     assert disposed == [0, 1, 2, 3, 4]
 
 
+def test_map_parallel_is_bounded_against_hung_workers() -> None:
+    """F-002: зависший воркер не блокирует выход (`shutdown(wait=False)`); позиции зависших дают `None`."""
+    from core.stdio_resident import parallel_reap
+
+    started = time.monotonic()
+    assert parallel_reap.map_parallel(lambda _: time.sleep(30), [1, 2], timeout_s=0.3) == [None, None]
+    assert time.monotonic() - started <= 1.2
+
+
 def test_map_parallel_survives_executor_shutdown_runtime_error(monkeypatch: pytest.MonkeyPatch) -> None:
     from concurrent.futures import ThreadPoolExecutor
 

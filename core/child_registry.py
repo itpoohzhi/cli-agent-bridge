@@ -114,17 +114,19 @@ def unregister_child(
     """Удаляет потомка (best-effort); отсутствующая запись — no-op, файл не создаётся.
 
     Защита от PID reuse: при `start` удаляется только запись с совпавшим `(pid, start)`; без `start` — только
-    запись, принадлежащая ЭТОМУ хабу (`bridge_pid == os.getpid()`), чужую/переиспользованную живую запись не трогаем.
+    запись ЭТОГО хаба (`bridge_pid` и `bridge_start` совпали; неопределённый `lstart` = не удаляем), чужую/переиспользованную живую запись не трогаем.
     `pgid` (если задан) дополнительно сужает совпадение.
     """
     if pid <= 1:
         return
-    own = os.getpid()
+    own, own_start = os.getpid(), "" if start else _own_start()
 
     def _match(e: dict[str, Any]) -> bool:
         if e.get("pid") != pid or (pgid is not None and e.get("pgid") != pgid):
             return False
-        return e.get("start") == start if start else e.get("bridge_pid") == own
+        if start:
+            return e.get("start") == start
+        return e.get("bridge_pid") == own and bool(own_start) and e.get("bridge_start") == own_start  # PID reuse хаба
 
     try:
         directory = Path(state_dir) if state_dir else default_state_dir()

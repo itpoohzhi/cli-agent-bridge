@@ -163,6 +163,15 @@ def test_unregister_without_start_only_removes_entries_owned_by_this_hub(state: 
     assert [e["pid"] for e in _entries(state)] == [4343]
 
 
+def test_unregister_without_start_keeps_entry_of_reused_hub_pid_with_other_bridge_start(state: Path) -> None:
+    """F-001: PID хаба переиспользован — запись с тем же `bridge_pid`, но другим `bridge_start`, не удаляется."""
+    stale = {"pid": 4242, "pgid": 4242, "start": "s", "bridge_pid": os.getpid(), "bridge_start": "OLD_HUB_START", "command": "codex"}
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "children.json").write_text(json.dumps([stale]))
+    unregister_child(4242, state_dir=state)
+    assert [e["pid"] for e in _entries(state)] == [4242]
+
+
 def test_unregister_without_file_creates_nothing_and_never_raises(tmp_path: Path) -> None:
     missing = tmp_path / "nope"
     unregister_child(123, state_dir=missing)
