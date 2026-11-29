@@ -241,6 +241,7 @@ class ResidentProcessPool:
                     self._terminate_victims,
                     idle_entries,
                     min(grace_s, self._config.cancel_grace_s),
+                    total_budget_s=max(0.0, deadline - time.monotonic()),
                 )
                 if err is None:
                     err = idle_err
@@ -254,7 +255,10 @@ class ResidentProcessPool:
                 thread = final_thread
             if remaining_entries:
                 rem_err = await asyncio.to_thread(
-                    self._terminate_victims, remaining_entries, grace_s
+                    self._terminate_victims,
+                    remaining_entries,
+                    grace_s,
+                    total_budget_s=grace_s,
                 )
                 if err is None:
                     err = rem_err
@@ -286,7 +290,7 @@ class ResidentProcessPool:
         err: Exception | None = None
         try:
             if entries:
-                err = self._terminate_victims(entries, grace_s)
+                err = self._terminate_victims(entries, grace_s, total_budget_s=grace_s)
         finally:
             self._join_maintenance(thread, grace_s, _LOGGER)
         if err is not None:
@@ -382,6 +386,8 @@ class ResidentProcessPool:
         entries: list[_SlotEntry],
         grace_s: float,
         reason: str = "evict",
+        *,
+        total_budget_s: float | None = None,
     ) -> Exception | None:
         """Вывести слоты из _slots под _cv, завершить вне _cv и вернуть первую ошибку."""
         if not entries:
@@ -403,6 +409,7 @@ class ResidentProcessPool:
             grace_s,
             reason,
             _LOGGER,
+            total_budget_s=total_budget_s,
         )
         if failed_entries:
             self._record_failed_entries(failed_entries, reason)

@@ -67,6 +67,7 @@ class _StdioMspTransport:
         )
         if self._proc.stdin is not None: os.set_blocking(self._proc.stdin.fileno(), False)
         self._closed = False
+        self._closed_proc: Any = None
         self._pgid = self._resolve_pgid()
     def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
@@ -81,15 +82,16 @@ class _StdioMspTransport:
             self._send(payload, time.monotonic() + self._timeout_s)
     def _resolve_pgid(self) -> int | None:
         cached = getattr(self, "_pgid", None)
-        if isinstance(cached, int) and not isinstance(cached, bool) and cached > 0:
-            return cached
         pid = getattr(self._proc, "pid", None)
         if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-            return None
+            return cached if isinstance(cached, int) and not isinstance(cached, bool) and cached > 0 else None
+        poll_fn = getattr(self._proc, "poll", None)
+        if callable(poll_fn) and poll_fn() is not None:
+            return cached if isinstance(cached, int) and not isinstance(cached, bool) and cached > 0 else None
         try:
             pgid = os.getpgid(pid)
         except OSError:
-            pgid = pid
+            pgid = cached if isinstance(cached, int) and not isinstance(cached, bool) and cached > 0 else pid
         try:
             if pgid <= 0 or pgid == os.getpgrp():
                 return None
@@ -140,13 +142,30 @@ class _StdioMspTransport:
         if wait_group and pgid is not None:
             self._wait_group_exit(pgid, 2.0)
 
+    @staticmethod
+    def _pid_present(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
+
+    def _can_signal_reaped_group(self, pgid: int | None) -> bool:
+        if pgid is None or self._pid_present(pgid):
+            return False
+        return self._group_alive(pgid)
+
     def close(self) -> None:
-        if getattr(self, "_closed", False):
+        if getattr(self, "_closed", False) and getattr(self, "_closed_proc", self._proc) is self._proc:
             return
         pgid = self._resolve_pgid()
         try:
             if self._proc.poll() is not None:
-                if pgid is not None and self._group_alive(pgid):
+                if pgid is not None and self._can_signal_reaped_group(pgid):
                     self._signal_group(pgid, signal.SIGTERM, lambda: None)
                     if not self._wait_group_exit(pgid, min(0.25, max(0.0, self._timeout_s))):
                         self._force_kill_group(pgid, lambda: None, reap_leader=False)
@@ -160,11 +179,14 @@ class _StdioMspTransport:
             if leader_timed_out:
                 self._force_kill_group(pgid, self._proc.kill, wait_group=False)
                 return
-            if pgid is None or self._wait_group_exit(pgid, min(0.25, max(0.0, self._timeout_s))):
+            if pgid is None or not self._can_signal_reaped_group(pgid):
+                return
+            if self._wait_group_exit(pgid, min(0.25, max(0.0, self._timeout_s))):
                 return
             self._force_kill_group(pgid, self._proc.kill)
         finally:
             self._closed = True
+            self._closed_proc = self._proc
     def _send(self, payload: dict[str, Any], deadline: float) -> None:
         if self._proc.stdin is None: raise MspError(-32001, "msp stdin closed")
         fd, view = self._proc.stdin.fileno(), memoryview((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))

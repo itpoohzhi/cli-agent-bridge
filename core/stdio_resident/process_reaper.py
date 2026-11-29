@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import shutil
 import signal
@@ -44,17 +45,22 @@ def terminate_entries(
     logger: Any,
     total_budget_s: float | None = None,
 ) -> tuple[Exception | None, list[Any]]:
-    """Terminate slot entries outside pool lock within a bounded total grace budget."""
+    """Terminate slot entries outside pool lock; bound cumulative wait when total_budget_s is set."""
     first_error: Exception | None = None
     failed: list[Any] = []
     if not entries:
         return first_error, failed
     per_entry_grace = max(0.0, grace_s)
-    budget_s = per_entry_grace if total_budget_s is None else max(0.0, total_budget_s)
-    deadline = time.monotonic() + budget_s
+    bounded = total_budget_s is not None
+    if bounded:
+        budget_s = max(0.0, total_budget_s) if math.isfinite(total_budget_s) else 0.0
+        deadline = time.monotonic() + budget_s
     for idx, entry in enumerate(entries):
-        remaining = budget_s if idx == 0 else max(0.0, deadline - time.monotonic())
-        entry_grace = min(per_entry_grace, remaining)
+        if not bounded:
+            entry_grace = per_entry_grace
+        else:
+            remaining = budget_s if idx == 0 else max(0.0, deadline - time.monotonic())
+            entry_grace = min(per_entry_grace, remaining)
         try:
             terminate_fn(entry, entry_grace)
         except Exception as exc:

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
-from core.stdio_resident import process_reaper
+from core.stdio_resident import process_pool, process_reaper
 from core.stdio_resident.process_reaper import terminate_entries
 
 
@@ -136,7 +137,7 @@ def test_terminate_entries_per_entry_grace_caps_below_total_budget(
     assert now[0] == pytest.approx(15.0)
 
 
-def test_terminate_entries_default_signature_bounds_total_by_grace(
+def test_terminate_entries_default_signature_preserves_per_entry_grace(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = [20.0]
@@ -146,7 +147,7 @@ def test_terminate_entries_default_signature_bounds_total_by_grace(
 
     def _slow_terminate(_entry: SimpleNamespace, grace_s: float) -> None:
         received.append(grace_s)
-        now[0] += min(2.0, grace_s)
+        now[0] += grace_s
 
     first_error, failed = terminate_entries(
         entries,
@@ -158,8 +159,57 @@ def test_terminate_entries_default_signature_bounds_total_by_grace(
 
     assert first_error is None
     assert failed == []
-    assert received == pytest.approx([4.0, 2.0, 0.0])
-    assert (now[0] - 20.0) == pytest.approx(4.0)
+    assert received == pytest.approx([4.0, 4.0, 4.0])
+    assert (now[0] - 20.0) == pytest.approx(12.0)
+
+
+def test_terminate_entries_non_finite_total_budget_clamps_to_zero() -> None:
+    entries = [_make_entry("slot-1"), _make_entry("slot-2")]
+    for budget in (math.nan, math.inf, -math.inf):
+        received: list[float] = []
+        terminate_entries(
+            entries,
+            lambda _entry, grace_s: received.append(grace_s),
+            grace_s=5.0,
+            reason="shutdown",
+            logger=MagicMock(),
+            total_budget_s=budget,
+        )
+        assert received == [0.0, 0.0]
+
+
+def test_process_pool_shutdown_passes_total_budget_s(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = process_pool.ResidentProcessPool.__new__(process_pool.ResidentProcessPool)
+    pool._cv = process_pool.threading.Condition()
+    pool._stop_event = process_pool.threading.Event()
+    pool._maint_thread = None
+    pool._closed = False
+    pool._config = SimpleNamespace(shutdown_timeout_s=3.5, cancel_grace_s=1.0)
+    entry = SimpleNamespace(
+        slot_id="slot-1",
+        lease_id=None,
+        state=process_pool.SlotState.READY,
+        dead=False,
+        zc_home_root=None,
+        handle=SimpleNamespace(_pgid_dead=True),
+    )
+    pool._slots = {"slot-1": entry}
+    pool._transition = lambda _e, _ev: None
+    pool._terminate = lambda _e, _g: None
+    pool._join_maintenance = lambda *_a, **_kw: None
+    pool._cleanup_zc_home = lambda *_a, **_kw: None
+
+    captured_budgets: list[float | None] = []
+
+    def _fake_terminate_entries(_entries, _fn, _grace, _reason, _logger, total_budget_s=None):
+        captured_budgets.append(total_budget_s)
+        return None, []
+
+    monkeypatch.setattr(process_pool, "terminate_entries", _fake_terminate_entries)
+    pool.shutdown()
+    assert captured_budgets == [pytest.approx(3.5)]
 
 
 def test_terminate_entries_preserves_error_and_failed_tracking(

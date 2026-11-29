@@ -273,6 +273,7 @@ def test_close_sets_closed_idempotent_when_group_survives_sigkill(
     proc = _make_mock_proc(pid=42424)
     proc.poll.return_value = 0
     transport._proc = proc
+    monkeypatch.setattr(transport, "_pid_present", lambda _p: False)
     monkeypatch.setattr(transport, "_group_alive", lambda _p: True)
     monkeypatch.setattr(transport, "_wait_group_exit", lambda _p, _t: False)
     monkeypatch.setattr(transport, "_signal_group", lambda _p, sig, _fb: calls.append(int(sig)))
@@ -280,3 +281,20 @@ def test_close_sets_closed_idempotent_when_group_survives_sigkill(
     transport.close()
     assert transport._closed is True
     assert calls == [int(signal.SIGTERM), int(signal.SIGKILL)]
+
+
+def test_close_skips_killpg_when_leader_reaped_and_pid_reused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _StdioMspTransport.__new__(_StdioMspTransport)
+    transport._closed = False
+    transport._pgid = os.getpid()
+    proc = _make_mock_proc(pid=transport._pgid)
+    proc.poll.return_value = 0
+    transport._proc = proc
+    transport._timeout_s = 0.05
+    killpg_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: killpg_calls.append((pgid, sig)))
+    transport.close()
+    assert transport._closed is True
+    assert killpg_calls == []
