@@ -320,3 +320,15 @@ def test_passthrough_limits_from_env_reads_dynamic_config_no_cross_hop_split_bra
     assert corrupt_limits.read_timeout_s == pytest.approx(90.0)
     corrupt_sink = pt.PrecommitSink(_Sink(), streaming=True, formatter=lambda m, **kw: m, gone_error=BrokenPipeError)
     pt._validate(NS(limits=corrupt_limits), corrupt_sink)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_cross_hop_dynamic_config_840_passthrough_read_is_valid(enabled):
+    """dynamic_config: passthrough_read 330→840 держит cross-hop горизонт на обоих хопах."""
+    p = importlib.import_module("core.stream_resilience_policy")
+    rt = importlib.import_module("core.stream_resilience_runtime")
+    cfg = replace(rt.StreamResilienceConfig.from_env({}), midstream_retry_enabled=enabled,
+                  idle_timeout_s=1050, first_event_timeout_s=300,
+                  passthrough_read_timeout_s=840, retry_total_budget_s=1020)
+    for hop in ("passthrough", "backend"):
+        p.validate_cross_hop_timeouts(cfg, hop=hop)

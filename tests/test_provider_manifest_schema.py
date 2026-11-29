@@ -574,3 +574,22 @@ def test_validation_does_not_mutate_input() -> None:
     snapshot = copy.deepcopy(doc)
     validate(doc)
     assert doc == snapshot
+
+
+def test_opencode_resident_limits_aligned_with_opencode_go_canon_and_sol62_removed() -> None:
+    """Пакет 4: лимиты opencode-resident = каноны opencode-go*.yaml; gpt-6.2-sol (RETIRED) вне codex.yaml."""
+    yaml = pytest.importorskip("yaml")
+    resident = yaml.safe_load((ROOT / "providers.d" / "opencode-resident.yaml").read_text(encoding="utf-8"))
+    go_canon = yaml.safe_load((ROOT / "providers.d" / "opencode-go.yaml").read_text(encoding="utf-8"))
+    go_claude = yaml.safe_load((ROOT / "providers.d" / "opencode-go-claude.yaml").read_text(encoding="utf-8"))
+    overrides = resident["models_overrides"]
+    flash = overrides["opencode-go/deepseek-v4.1-flash"]
+    haiku = overrides["opencode-go/claude-haiku-5-5"]
+    go_flash = go_canon["models_overrides"]["deepseek-v4.1-flash"]
+    go_haiku = go_claude["models_overrides"]["claude-haiku-5-5"]
+    assert (flash["context_window"], flash["max_tokens"]) == (go_flash["context_window"], go_flash["max_tokens"]) == (1_000_000, 384_000)
+    assert (haiku["context_window"], haiku["max_tokens"]) == (go_haiku["context_window"], go_haiku["max_tokens"]) == (1_000_000, 128_000)
+    codex = yaml.safe_load((ROOT / "providers.d" / "codex.yaml").read_text(encoding="utf-8"))
+    assert "gpt-6.2-sol" not in codex["discovery"]["static"]
+    assert "gpt-6.2-sol" not in codex["models_overrides"]
+    assert "gpt-6.1-sol" in codex["models_overrides"]

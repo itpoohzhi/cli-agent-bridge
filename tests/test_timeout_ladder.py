@@ -90,9 +90,9 @@ def test_flag_on_defaults_no_180s_and_env_override() -> None:
     config = enabled_config()
     assert config.enabled is True
     assert config.connect_timeout_s == 10.0
-    assert eff(config, "effective_first_event_s") == 600.0
+    assert eff(config, "effective_first_event_s") == 840.0
     assert eff(config, "effective_idle_s") == 600.0
-    assert eff(config, "effective_read_chunk_s") == 600.0
+    assert eff(config, "effective_read_chunk_s") == 840.0
     assert config.safety_cap_s == 3600.0
     values = (
         config.connect_timeout_s,
@@ -121,7 +121,7 @@ def test_long_reasoning_progress_survives_past_338s_and_600s() -> None:
     clock = FakeClock(0.0)
     policy = make_policy(enabled_config(), clock)
     deadline = float(call(policy, "start"))
-    assert deadline == pytest.approx(600.0)
+    assert deadline == pytest.approx(840.0)
     for at in (100.0, 250.0, 400.0, 550.0, 700.0, 900.0):
         clock.set(at)
         deadline = float(call(policy, "record", kind("reasoning")))
@@ -139,12 +139,12 @@ def test_keepalive_does_not_extend_idle_deadline() -> None:
     clock = FakeClock(0.0)
     policy = make_policy(enabled_config(), clock)
     initial = float(call(policy, "start"))
-    for at in (100.0, 300.0, 500.0, 599.0):
+    for at in (100.0, 300.0, 500.0, 700.0, 839.0):
         clock.set(at)
         assert float(call(policy, "record", kind("keepalive"))) == initial
         assert float(call(policy, "record", kind("empty"))) == initial
         assert call(policy, "is_expired") is False
-    clock.set(601.0)
+    clock.set(841.0)
     assert call(policy, "is_expired") is True
     assert call(policy, "expiry_reason") in (
         "idle_timeout",
@@ -174,9 +174,9 @@ def test_monotonicity_fail_closed_when_upper_below_lower() -> None:
     lower = TimeoutLadderConfig(enabled=True)
     upper = TimeoutLadderConfig(
         enabled=True,
-        first_event_timeout_s=900.0,
+        first_event_timeout_s=1000.0,
         idle_timeout_s=900.0,
-        read_chunk_timeout_s=900.0,
+        read_chunk_timeout_s=1000.0,
         safety_cap_s=4000.0,
     )
     validate_ladder_monotonicity(upper, lower)
@@ -250,3 +250,18 @@ def test_invalid_negative_or_zero_config_raises_value_error() -> None:
         load_timeout_ladder_config(
             {FLAG_TIMEOUT_LADDER: "true", "BRIDGE_TIMEOUT_IDLE_S": "abc"}
         )
+
+
+def test_first_event_default_840s_survives_780s_silence_and_expires_at_840s() -> None:
+    """gpt-6.1-sol молчит до 99.99% хода: 780 с и 839.9 с тишины переживаются, на 840.0 с — first_event timeout."""
+    clock = FakeClock(0.0)
+    policy = make_policy(enabled_config(), clock)
+    deadline = float(call(policy, "start"))
+    assert deadline == pytest.approx(840.0)
+    clock.set(780.0)
+    assert call(policy, "is_expired") is False
+    clock.set(839.9)
+    assert call(policy, "is_expired") is False
+    clock.set(840.0)
+    assert call(policy, "is_expired") is True
+    assert call(policy, "expiry_reason") == "first_event_timeout"

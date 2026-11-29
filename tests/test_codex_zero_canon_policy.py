@@ -230,17 +230,23 @@ def test_secret_redaction_and_fs_nofollow_gigarc(tmp_path: Path) -> None:
     assert zfs.read_gigarc_bool(FLAG, bad_cfg, environ=env_on, default=False) is False
 
 
-def test_gpt62_sol_zero_canon_efforts_and_attestation() -> None:
+def test_gpt62_sol_fail_closed_and_sol61_zero_canon_attestation() -> None:
+    """gpt-6.2-sol RETIRED 27.11.2026: прямой запрос — FAIL CLOSED; gpt-6.1-sol остаётся на high/max."""
+    assert "gpt-6.2-sol" not in pol.CODEX_EFFORT_MATRIX
+    assert "gpt-6.2-sol" not in pol.CODEX_DEFAULT_EFFORTS
+    with pytest.raises(PERR) as gone:
+        pol.validate_codex_model_effort("gpt-6.2-sol", "high")
+    assert gone.value.http_status == 400
     for eff in ("low", "medium", "high", "xhigh", "max"):
-        assert pol.validate_codex_model_effort("gpt-6.2-sol", eff) == ("gpt-6.2-sol", eff)
-    assert pol.validate_codex_model_effort("gpt-6.2-sol", None) == ("gpt-6.2-sol", "high")
+        assert pol.validate_codex_model_effort("gpt-6.1-sol", eff) == ("gpt-6.1-sol", eff)
+    assert pol.validate_codex_model_effort("gpt-6.1-sol", None) == ("gpt-6.1-sol", "high")
     with pytest.raises(PERR) as exc:
-        pol.validate_codex_model_effort("gpt-6.2-sol", "ultra")
+        pol.validate_codex_model_effort("gpt-6.1-sol", "ultra")
     assert exc.value.http_status == 400
     adm = zhttp.ZeroCanonAdmissionProof(
-        "gpt-6.2-sol", "high", "thr-srv-62", "trn-srv-62",
+        "gpt-6.1-sol", "high", "thr-srv-61", "trn-srv-61",
         clean_home_verified=True, handshake_acked=True,
-        requested_model="gpt-6.2-sol", requested_effort="high",
+        requested_model="gpt-6.1-sol", requested_effort="high",
     )
     assert "phase=admitted" in zhttp.build_attestation_header(adm, phase="admitted")
     comp = zhttp.ZeroCanonCompletionProof(adm, terminal_status="completed", tool_events_seen=0)
@@ -258,17 +264,22 @@ def test_filter_zero_canon_providers_codex_ingress() -> None:
     with pytest.raises(HERR) as e2:
         zhttp.filter_zero_canon_providers(
             codex_p, ZC, codex_v2_enabled=True,
-            model_id="gpt-6.2-sol", reasoning_effort="ultra")
+            model_id="gpt-6.1-sol", reasoning_effort="ultra")
     assert (e2.value.http_status, e2.value.code) == (400, "unsupported_model_effort")
+    with pytest.raises(HERR) as e2b:
+        zhttp.filter_zero_canon_providers(
+            codex_p, ZC, codex_v2_enabled=True,
+            model_id="gpt-6.2-sol", reasoning_effort="high")
+    assert (e2b.value.http_status, e2b.value.code) == (400, "unsupported_model")
     assert zhttp.filter_zero_canon_providers(
         codex_p, ZC, codex_v2_enabled=True,
-        model_id="gpt-6.2-sol", reasoning_effort="high") == codex_p
+        model_id="gpt-6.1-sol", reasoning_effort="high") == codex_p
     assert zhttp.filter_zero_canon_providers(
         qwen_p, ZC, codex_v2_enabled=True, model_id="qwen4-max") == qwen_p
     assert zhttp.filter_zero_canon_providers(
         [], ZC, codex_v2_enabled=True, model_id="gpt-6.9-unknown") == []
     with pytest.raises(HERR) as e3:
-        zhttp.filter_zero_canon_providers([], "Zero-Canon", codex_v2_enabled=False, model_id="gpt-6.2-sol")
+        zhttp.filter_zero_canon_providers([], "Zero-Canon", codex_v2_enabled=False, model_id="gpt-6.1-sol")
     assert (e3.value.http_status, e3.value.code) == (503, "zero_canon_unsupported_by_driver")
     assert zhttp.filter_zero_canon_providers([], "Zero-Canon", codex_v2_enabled=False, model_id="qwen4-max") == []
     assert zhttp.filter_zero_canon_providers([], "Zero-Canon", codex_v2_enabled=False, model_id=None) == []

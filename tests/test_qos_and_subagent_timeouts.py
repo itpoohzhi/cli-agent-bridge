@@ -178,3 +178,75 @@ def test_release_turn_slot_subagent(monkeypatch):
     server.release_turn_slot(h, t_held, t_released)
     assert t_released[0] is True
 
+
+def _drain_with_one_subagent(
+    *, drain_timeout_s: float = 5.0, terminal: bool = False, logs: list[str] | None = None
+):
+    from types import SimpleNamespace
+
+    mock_turn_mgr = MagicMock()
+    st = (
+        SimpleNamespace(
+            turn_id="turn-sub-grace", rid="rg", is_subagent=True,
+            subagent_id="panel-judge-grace", is_terminal=True,
+        )
+        if terminal
+        else ManagedTurn(
+            turn_id="turn-sub-grace", turn_key="kg", rid="rg", model="gpt-6.1-sol", backend="codex",
+            cwd="/tmp", owner_token_hash="hash", is_subagent=True, subagent_id="panel-judge-grace",
+        )
+    )
+    mock_turn_mgr.active_turns.return_value = [st]
+    mock_turn_mgr.wait_for_active_turns.return_value = []
+    lifecycle = HubLifecycleManager(
+        turn_manager=mock_turn_mgr,
+        drain_timeout_s=drain_timeout_s,
+        drain_enabled_fn=lambda: True,
+        log_fn=logs.append if logs is not None else None,
+    )
+    return mock_turn_mgr, lifecycle
+
+
+def test_drain_subagent_grace_default_is_60s_not_5s(monkeypatch):
+    """5.0 с убивали panel-judge (gpt-6.1-sol) при рестарте; без env используется дефолт 60.0 с."""
+    monkeypatch.delenv("BRIDGE_DRAIN_SUBAGENT_GRACE_S", raising=False)
+    assert core.lifecycle.DEFAULT_DRAIN_SUBAGENT_GRACE_S == 60.0
+    logs: list[str] = []
+    _, lifecycle = _drain_with_one_subagent(drain_timeout_s=270.0, terminal=True, logs=logs)
+    lifecycle.run_drain_once()
+    assert any("drain_subagents_grace_start count=1 grace_s=60.0" in msg for msg in logs), logs
+
+
+def test_drain_subagent_grace_read_dynamically_from_env(monkeypatch):
+    """Env читается в момент drain (не заморожен на импорте) и приоритетнее константы модуля."""
+    import time
+
+    logs_180: list[str] = []
+    monkeypatch.setenv("BRIDGE_DRAIN_SUBAGENT_GRACE_S", "180")
+    _, lc_180 = _drain_with_one_subagent(drain_timeout_s=270.0, terminal=True, logs=logs_180)
+    lc_180.run_drain_once()
+    assert any("drain_subagents_grace_start count=1 grace_s=180.0" in msg for msg in logs_180), logs_180
+
+    logs_short: list[str] = []
+    monkeypatch.setattr(core.lifecycle, "DEFAULT_DRAIN_SUBAGENT_GRACE_S", 120.0)
+    monkeypatch.setenv("BRIDGE_DRAIN_SUBAGENT_GRACE_S", "0.05")
+    mock_turn_mgr, lifecycle = _drain_with_one_subagent(logs=logs_short)
+    started = time.monotonic()
+    lifecycle.run_drain_once()
+    assert time.monotonic() - started < 3.0
+    assert any("drain_subagents_grace_start count=1 grace_s=0.1" in msg for msg in logs_short), logs_short
+    assert mock_turn_mgr.interrupt_for_drain.called
+
+
+def test_drain_subagent_grace_invalid_env_falls_back_to_module_default(monkeypatch):
+    import time
+
+    logs: list[str] = []
+    monkeypatch.setattr(core.lifecycle, "DEFAULT_DRAIN_SUBAGENT_GRACE_S", 0.05)
+    monkeypatch.setenv("BRIDGE_DRAIN_SUBAGENT_GRACE_S", "not-a-number")
+    mock_turn_mgr, lifecycle = _drain_with_one_subagent(logs=logs)
+    started = time.monotonic()
+    lifecycle.run_drain_once()
+    assert time.monotonic() - started < 3.0
+    assert any("drain_subagents_grace_start count=1 grace_s=0.1" in msg for msg in logs), logs
+    assert mock_turn_mgr.interrupt_for_drain.called

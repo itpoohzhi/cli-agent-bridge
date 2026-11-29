@@ -1470,24 +1470,6 @@
       }
     },
     {
-      "id": "gpt-6.2-sol",
-      "backend": "codex",
-      "name": "GPT-6.2 Sol (Codex resident)",
-      "efforts": [
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max"
-      ],
-      "default_effort": "high",
-      "context_window": 272000,
-      "max_tokens": 128000,
-      "images": {
-        "status": "unverified"
-      }
-    },
-    {
       "id": "kimi-k3.1-pro",
       "backend": "dashscope-intl",
       "name": "Kimi K3.1 Pro (DashScope SG)",
