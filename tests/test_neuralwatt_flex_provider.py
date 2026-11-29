@@ -19,7 +19,7 @@ def test_neuralwatt_flex_manifest_loaded_and_valid() -> None:
     assert m.kind == "passthrough"
     assert m.enabled is True
     assert m.owned_by == "neuralwatt-flex"
-    assert m.limits.max_concurrent == 5
+    assert m.limits.max_concurrent == 2
     assert m.limits.timeout_s == 600
 
 
@@ -29,7 +29,7 @@ def test_neuralwatt_flex_compiled_into_fleet_json() -> None:
     backend = fleet["backends"]["neuralwatt-flex"]
     assert backend["base_url"] == "http://127.0.0.1:10830/neuralwatt/v1"
     assert backend["api_key_env"] == "NEURALWATT_API_KEY"
-    assert backend["max_concurrent"] == 5
+    assert backend["max_concurrent"] == 2
 
     models_by_id = {m["id"]: m for m in fleet["models"]}
     assert "kimi-k3.1-pro-flex" in models_by_id
