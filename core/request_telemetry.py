@@ -233,7 +233,7 @@ class RequestTelemetryStore(TelemetryReader):
     def _ingest_spool(self, max_batches: int | None = None) -> int:
         if not self._ready:
             return 0
-        return self._spool.ingest_batches(self._write_spool_events, as_int(self._c["batch_size"]), max_batches, on_drop=lambda n: self._bump("dropped_events", n))
+        return self._spool.ingest_batches(self._write_spool_events, as_int(self._c["batch_size"]), max_batches, on_drop=lambda n: self._bump("dropped_events", n), is_db_healthy=self.is_db_healthy)
 
     def flush(self, max_batches: int | None = None) -> int:
         batches = itertools.islice(iter(self._drain, []), max_batches)

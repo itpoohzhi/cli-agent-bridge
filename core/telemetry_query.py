@@ -71,8 +71,19 @@ class TelemetryReader:
         return {
             "enabled": False, "spool_ingested": 0, "spool_errors": 0, "spool_lag_bytes": 0,
             "spool_segments": 0, "spool_overflow": False, "spool_db_failures": 0,
-            "spool_poison_skipped": 0, "spool_poison_dropped_rows": 0,
+            "spool_poison_skipped": 0, "spool_poison_dropped_rows": 0, "spool_quarantine_errors": 0,
         }
+
+    def is_db_healthy(self) -> bool:
+        """Лёгкая проба соединения БД (SELECT 1 под db_lock) для отличия outage от poison-строки."""
+        with self._db_lock:
+            if not self._ready or self._con is None:
+                return False
+            try:
+                self._con.execute("SELECT 1").fetchone()
+            except Exception:  # noqa: BLE001 - любой сбой пробы означает недоступность БД
+                return False
+            return True
 
     def _thresholds(self) -> AnomalyThresholds:
         """Пороги детектора всплесков prompt_tokens из конфигурации стора."""

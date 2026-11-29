@@ -4,13 +4,26 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 
 from core.telemetry_spool_common import SpoolRow, WriteFn, write_600
 
 QUARANTINE_NAME = "quarantine.poison.ndjson"
 DEFAULT_QUARANTINE_MAX_BYTES = 1 << 20
+_MIN_STUB_BYTES = 128
 HolKey = tuple[str, int, int]
+HealthFn = Callable[[], bool]
+
+
+@dataclass(frozen=True)
+class IsolationResult:
+    """Итог построчной изоляции: сохранённые, poison, записанные в карантин и системный сбой БД."""
+
+    saved: int
+    poison: int
+    quarantined: int
+    systemic_outage: bool = False
 
 
 class PoisonRetryGate:
@@ -25,53 +38,85 @@ class PoisonRetryGate:
     def record_failure(
         self, key: HolKey, now: float, max_retries: int, min_age_s: float
     ) -> bool:
-        """Зафиксировать сбой HOL-батча; вернуть True, когда оба порога (число и возраст) выполнены."""
+        """Зафиксировать сбой HOL-батча; не сбрасывает состояние до подтверждённого разрешения батча."""
         prev_n, first_ts = self._state.get(key, (0, now))
         attempts = prev_n + 1
         elapsed = max(0.0, now - first_ts)
-        if attempts < max(1, max_retries) or elapsed < max(0.0, min_age_s):
-            self._state = {key: (attempts, first_ts)}
-            return False
-        self._state.clear()
-        return True
+        self._state = {key: (attempts, first_ts)}
+        return attempts >= max(1, max_retries) and elapsed >= max(0.0, min_age_s)
 
 
-def _encode_quarantine_line(row: SpoolRow, max_bytes: int) -> bytes:
-    """Закодировать poison-строку в NDJSON не длиннее `max_bytes` байт."""
-    raw = (
-        json.dumps(row, ensure_ascii=False, separators=(",", ":"), default=str).encode(
-            "utf-8"
+def _dump_ascii(obj: object) -> bytes:
+    """Сериализовать объект в чистый ASCII NDJSON (lone surrogates -> \\uXXXX без UnicodeEncodeError)."""
+    return (
+        json.dumps(obj, ensure_ascii=True, separators=(",", ":"), default=str).encode(
+            "ascii"
         )
         + b"\n"
     )
-    if len(raw) <= max_bytes:
-        return raw
-    budget = max(0, max_bytes - 64)
-    preview = raw[:budget].decode("utf-8", errors="ignore")
-    stub = (
-        json.dumps(
-            {"_quarantine_truncated": True, "preview": preview},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        + b"\n"
+
+
+def _truncation_stub(raw: bytes, max_bytes: int) -> bytes:
+    """Построить валидную JSON-заглушку усечения размером <= `max_bytes` без байтового среза JSON."""
+    orig_bytes = len(raw)
+    empty = _dump_ascii(
+        {"_quarantine_truncated": True, "orig_bytes": orig_bytes, "preview": ""}
     )
-    if len(stub) <= max_bytes:
-        return stub
-    return stub[: max(0, max_bytes - 1)] + b"\n"
+    if len(empty) <= max_bytes:
+        text = raw.rstrip(b"\n").decode("ascii", errors="replace")
+        lo, hi, best = 0, min(len(text), max_bytes - len(empty)), empty
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = _dump_ascii(
+                {
+                    "_quarantine_truncated": True,
+                    "orig_bytes": orig_bytes,
+                    "preview": text[:mid],
+                }
+            )
+            if len(cand) <= max_bytes:
+                best, lo = cand, mid + 1
+            else:
+                hi = mid - 1
+        return best
+    minimal = _dump_ascii({"_quarantine_truncated": True, "orig_bytes": orig_bytes})
+    if len(minimal) <= max_bytes:
+        return minimal
+    tiny = b'{"_qt":1}\n'
+    return tiny if len(tiny) <= max_bytes else b""
 
 
-def _fit_tail_lines(lines: Sequence[bytes], max_bytes: int) -> bytes:
-    """Выбрать суффикс полных NDJSON-строк суммарным размером <= `max_bytes`."""
+def _encode_quarantine_line(row: SpoolRow, max_bytes: int) -> bytes:
+    """Закодировать poison-строку в валидный ASCII NDJSON размером <= `max_bytes` байт."""
+    raw = _dump_ascii(row)
+    return raw if len(raw) <= max_bytes else _truncation_stub(raw, max_bytes)
+
+
+def _fit_tail_lines(lines: Sequence[bytes], max_bytes: int) -> tuple[bytes, int]:
+    """Выбрать суффикс полных NDJSON-строк суммарным размером <= `max_bytes` и их точное число."""
     kept: list[bytes] = []
     used = 0
     for line in reversed(lines):
-        if used + len(line) > max_bytes:
+        if not line or used + len(line) > max_bytes:
             break
         kept.append(line)
         used += len(line)
     kept.reverse()
-    return b"".join(kept)
+    return b"".join(kept), len(kept)
+
+
+def _prepare_spool_dir(spool_dir: str) -> None:
+    created = not os.path.isdir(spool_dir)
+    os.makedirs(spool_dir, mode=0o700, exist_ok=True)
+    if created:
+        os.chmod(spool_dir, 0o700)
+
+
+def _file_size_or_zero(path: str) -> int:
+    try:
+        return os.stat(path).st_size
+    except OSError:
+        return 0
 
 
 def write_quarantine_rows(
@@ -79,28 +124,51 @@ def write_quarantine_rows(
     rows: Sequence[SpoolRow],
     max_bytes: int = DEFAULT_QUARANTINE_MAX_BYTES,
 ) -> int:
-    """Записать poison-строки в ограниченный 0o600 `quarantine.poison.ndjson`; ошибки I/O не роняют ингест."""
+    """Записать poison-строки в 0o600 `quarantine.poison.ndjson`; вернуть точное число сохранённых строк."""
     if not rows or max_bytes <= 0:
         return 0
     try:
-        created = not os.path.isdir(spool_dir)
-        os.makedirs(spool_dir, mode=0o700, exist_ok=True)
-        if created:
-            os.chmod(spool_dir, 0o700)
-        lines = [_encode_quarantine_line(row, max_bytes) for row in rows]
-        payload = _fit_tail_lines(lines, max_bytes)
-        if not payload:
+        _prepare_spool_dir(spool_dir)
+        per_row = max_bytes // len(rows)
+        line_cap = (
+            per_row if len(rows) > 1 and per_row >= _MIN_STUB_BYTES else max_bytes
+        )
+        lines = [_encode_quarantine_line(row, line_cap) for row in rows]
+        payload, written = _fit_tail_lines(lines, max_bytes)
+        if not payload or written <= 0:
             return 0
         path = os.path.join(spool_dir, QUARANTINE_NAME)
-        try:
-            cur_size = os.stat(path).st_size
-        except OSError:
-            cur_size = 0
-        append = cur_size + len(payload) <= max_bytes
-        write_600(path, payload, append=append)
-        return len(rows)
-    except OSError:
+        write_600(
+            path, payload, append=(_file_size_or_zero(path) + len(payload) <= max_bytes)
+        )
+        return written
+    except (OSError, ValueError, TypeError):
         return 0
+
+
+def _probe_healthy(is_db_healthy: HealthFn | None) -> bool:
+    """Проверить здоровье БД fail-closed: сбой пробы трактуется как системная недоступность БД."""
+    if is_db_healthy is None:
+        return True
+    try:
+        return bool(is_db_healthy())
+    except Exception:  # noqa: BLE001 - исключение health-пробы означает системный сбой БД
+        return False
+
+
+def _split_rows(
+    events: Sequence[SpoolRow], invoke_write: WriteFn
+) -> tuple[int, list[SpoolRow]]:
+    """Построчно разделить батч на успешно сохранённые и сбойные (poison) строки."""
+    saved = 0
+    poison: list[SpoolRow] = []
+    for row in events:
+        res = invoke_write([row])
+        if res is None:
+            poison.append(row)
+        else:
+            saved += res
+    return saved, poison
 
 
 def isolate_poison_batch(
@@ -108,22 +176,19 @@ def isolate_poison_batch(
     invoke_write: WriteFn,
     spool_dir: str,
     max_bytes: int = DEFAULT_QUARANTINE_MAX_BYTES,
-) -> tuple[int, int]:
-    """Построчно изолировать poison-батч: валидные строки записать в БД, сбойные — в карантин."""
+    *,
+    is_db_healthy: HealthFn | None = None,
+) -> IsolationResult:
+    """Построчно изолировать poison-батч, отделяя системный сбой БД от дефекта отдельных строк."""
     if not events:
-        return 0, 0
+        return IsolationResult(0, 0, 0, False)
     if len(events) == 1:
-        poison = list(events)
-        saved = 0
+        if not _probe_healthy(is_db_healthy):
+            return IsolationResult(0, 0, 0, True)
+        saved, poison = 0, list(events)
     else:
-        saved = 0
-        poison = []
-        for row in events:
-            res = invoke_write([row])
-            if res is None:
-                poison.append(row)
-            else:
-                saved += res
-    if poison:
-        write_quarantine_rows(spool_dir, poison, max_bytes)
-    return saved, len(poison)
+        saved, poison = _split_rows(events, invoke_write)
+        if saved == 0 and poison:
+            return IsolationResult(0, 0, 0, True)
+    quarantined = write_quarantine_rows(spool_dir, poison, max_bytes) if poison else 0
+    return IsolationResult(saved, len(poison), quarantined, False)

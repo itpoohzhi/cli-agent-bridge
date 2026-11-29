@@ -217,11 +217,11 @@ def test_f001_quarantine_bounded_size_and_io_error_does_not_crash(
     """F-001(b): карантин ограничен по размеру (0o600), а сбой I/O при записи карантина не роняет ингест."""
     spool_dir = tmp_path / "qbound"
     rows = [{"request_id": f"p-{i}", "payload": "z" * 80} for i in range(10)]
-    assert write_quarantine_rows(str(spool_dir), rows, max_bytes=256) == 10
     qpath = spool_dir / QUARANTINE_NAME
+    w1 = write_quarantine_rows(str(spool_dir), rows, max_bytes=256)
+    assert 0 < w1 == len(qpath.read_text(encoding="utf-8").splitlines()) < len(rows)
     assert qpath.stat().st_size <= 256 and (qpath.stat().st_mode & 0o777) == 0o600
-    assert write_quarantine_rows(str(spool_dir), rows, max_bytes=256) == 10
-    assert qpath.stat().st_size <= 256
+    assert write_quarantine_rows(str(spool_dir), rows, max_bytes=256) == w1
 
     monkeypatch.setattr(
         "core.telemetry_spool_quarantine.write_600",
