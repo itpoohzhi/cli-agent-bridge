@@ -4,7 +4,8 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from enum import StrEnum
+from typing import TYPE_CHECKING, Any, Final, cast
 
 if TYPE_CHECKING:
     from core.replay_policy import ReplayProof
@@ -165,9 +166,10 @@ def extract_upstream_error_meta(
         status = out.get("status_code")
     if headers is None:
         headers = out.get("headers")
+    items_fn = getattr(headers, "items", None)
     return (
         status if type(status) is int else None,
-        dict(headers.items()) if callable(getattr(headers, "items", None)) else None,
+        dict(cast(Any, items_fn)()) if callable(items_fn) else None,
     )
 
 
@@ -196,7 +198,8 @@ def _header(headers: Mapping[str, object] | None, name: str) -> object | None:
     items_fn = getattr(headers, "items", None)
     if not callable(items_fn):
         return None
-    return next((value for key, value in items_fn() if str(key).lower() == name), None)
+    pairs = cast(Any, items_fn)()
+    return next((value for key, value in pairs if str(key).lower() == name), None)
 
 
 def _sanitize_request_id(value: object) -> str:
@@ -215,3 +218,122 @@ def _redact_secret(match: re.Match[str]) -> str:
 # Short aliases are useful to transports while retaining descriptive public names.
 classify_error = classify_upstream_error
 normalize_upstream_error = classify_upstream_error
+
+
+class BridgeErrorCode(StrEnum):
+    """Canonical OpenAI-compatible string `error.code` taxonomy (OPEN-09 / B-08)."""
+
+    INVALID_REQUEST = "invalid_request"
+    AUTHENTICATION_FAILED = "invalid_api_key"
+    PERMISSION_DENIED = "permission_denied"
+    MODEL_NOT_FOUND = "model_not_found"
+    CONTEXT_LENGTH_EXCEEDED = "context_length_exceeded"
+    PROMPT_TOO_LARGE = "prompt_too_large"
+    RATE_LIMIT_EXCEEDED = "rate_limit_exceeded"
+    QUOTA_EXHAUSTED = "quota_exhausted"
+    UPSTREAM_TIMEOUT = "upstream_timeout"
+    UPSTREAM_UNAVAILABLE = "upstream_unavailable"
+    UPSTREAM_INTERRUPTED = "upstream_interrupted"
+    OVERLOADED = "server_overloaded"
+    STREAM_ERROR = "stream_error"
+    STREAM_GAP = "stream_gap_error"
+    CONTRACT_VIOLATION = "contract_violation"
+    INTERNAL_ERROR = "internal_error"
+
+
+_STATUS_TO_ERROR_CODE: Final[Mapping[int, BridgeErrorCode]] = {
+    400: BridgeErrorCode.INVALID_REQUEST,
+    401: BridgeErrorCode.AUTHENTICATION_FAILED,
+    403: BridgeErrorCode.PERMISSION_DENIED,
+    404: BridgeErrorCode.MODEL_NOT_FOUND,
+    410: BridgeErrorCode.STREAM_GAP,
+    413: BridgeErrorCode.PROMPT_TOO_LARGE,
+    429: BridgeErrorCode.RATE_LIMIT_EXCEEDED,
+    502: BridgeErrorCode.UPSTREAM_UNAVAILABLE,
+    503: BridgeErrorCode.OVERLOADED,
+    504: BridgeErrorCode.UPSTREAM_TIMEOUT,
+}
+
+_REASON_TO_ERROR_CODE: Final[Mapping[str, BridgeErrorCode]] = {
+    "quota": BridgeErrorCode.QUOTA_EXHAUSTED,
+    "quota_exhausted": BridgeErrorCode.QUOTA_EXHAUSTED,
+    "resource_exhausted": BridgeErrorCode.QUOTA_EXHAUSTED,
+    "rate_limit": BridgeErrorCode.RATE_LIMIT_EXCEEDED,
+    "rate_limit_exceeded": BridgeErrorCode.RATE_LIMIT_EXCEEDED,
+    "context_overflow": BridgeErrorCode.CONTEXT_LENGTH_EXCEEDED,
+    "context_length_exceeded": BridgeErrorCode.CONTEXT_LENGTH_EXCEEDED,
+    "prompt_too_large": BridgeErrorCode.PROMPT_TOO_LARGE,
+    "timeout": BridgeErrorCode.UPSTREAM_TIMEOUT,
+    "upstream_timeout": BridgeErrorCode.UPSTREAM_TIMEOUT,
+    "transport": BridgeErrorCode.UPSTREAM_UNAVAILABLE,
+    "upstream": BridgeErrorCode.UPSTREAM_UNAVAILABLE,
+    "upstream_unavailable": BridgeErrorCode.UPSTREAM_UNAVAILABLE,
+    "pi_ai_error": BridgeErrorCode.UPSTREAM_INTERRUPTED,
+    "upstream_interrupted": BridgeErrorCode.UPSTREAM_INTERRUPTED,
+    "overloaded": BridgeErrorCode.OVERLOADED,
+    "overloaded_error": BridgeErrorCode.OVERLOADED,
+    "server_overloaded": BridgeErrorCode.OVERLOADED,
+    "stream_error": BridgeErrorCode.STREAM_ERROR,
+    "stream_gap": BridgeErrorCode.STREAM_GAP,
+    "stream_gap_error": BridgeErrorCode.STREAM_GAP,
+    "auth": BridgeErrorCode.AUTHENTICATION_FAILED,
+    "authentication_error": BridgeErrorCode.AUTHENTICATION_FAILED,
+    "invalid_api_key": BridgeErrorCode.AUTHENTICATION_FAILED,
+    "permission": BridgeErrorCode.PERMISSION_DENIED,
+    "permission_error": BridgeErrorCode.PERMISSION_DENIED,
+    "permission_denied": BridgeErrorCode.PERMISSION_DENIED,
+    "not_found": BridgeErrorCode.MODEL_NOT_FOUND,
+    "model_not_found": BridgeErrorCode.MODEL_NOT_FOUND,
+    "invalid_request": BridgeErrorCode.INVALID_REQUEST,
+    "contract_violation": BridgeErrorCode.CONTRACT_VIOLATION,
+}
+
+
+def map_bridge_failure_code(reason: str, *, status: int = 502) -> BridgeErrorCode:
+    """Map internal bridge/provider failure reasons to stable OpenAI string codes."""
+    key = reason.strip().lower().replace("-", "_").replace(" ", "_")
+    if key in _REASON_TO_ERROR_CODE:
+        return _REASON_TO_ERROR_CODE[key]
+    return _STATUS_TO_ERROR_CODE.get(status, BridgeErrorCode.INTERNAL_ERROR)
+
+
+def normalize_error_code(
+    code: str | int | BridgeErrorCode | None, *, status: int = 500
+) -> str | None:
+    """Coerce legacy int/str error codes into OpenAI-compliant `str | None`."""
+    if code is None:
+        return None
+    if isinstance(code, BridgeErrorCode):
+        return code.value
+    if type(code) is int:
+        return _STATUS_TO_ERROR_CODE.get(code, BridgeErrorCode.INTERNAL_ERROR).value
+    text = str(code).strip()
+    if not text:
+        return None
+    lowered = text.lower()
+    if lowered in _REASON_TO_ERROR_CODE:
+        return _REASON_TO_ERROR_CODE[lowered].value
+    if text.isdigit():
+        return _STATUS_TO_ERROR_CODE.get(int(text), BridgeErrorCode.INTERNAL_ERROR).value
+    return text
+
+
+def format_openai_error(
+    status: int,
+    code: str | int | BridgeErrorCode | None,
+    message: str,
+    error_type: str = "api_error",
+    *,
+    param: str | None = None,
+) -> tuple[int, dict[str, object]]:
+    """Render an OpenAI-compatible error envelope with strict `error.code: str | null`."""
+    normalized = normalize_error_code(code, status=status)
+    payload: dict[str, object] = {
+        "error": {
+            "message": sanitize_error_text(message),
+            "type": error_type.strip() or "api_error",
+            "param": param,
+            "code": normalized,
+        }
+    }
+    return status, payload

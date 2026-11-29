@@ -55,6 +55,12 @@ from core.passthrough_response_text import (
     sanitize_choice_calls as sanitize_choice_calls,
     sanitize_completion_body as sanitize_completion_body,
 )
+from core.passthrough_types import (
+    ClientGone as ClientGone,
+    PassthroughLimitsProtocol as PassthroughLimitsProtocol,
+    UpstreamBodyTooLarge as UpstreamBodyTooLarge,
+    iter_sse_events as iter_sse_events,
+)
 from core.tool_emulation import (
     DEFAULT_MAX_PARALLEL_CALLS,
     DEFAULT_MAX_PARALLEL_DEPTH,
@@ -341,16 +347,8 @@ class PassthroughConnectionPool(_PassthroughConnectionPool):
         )
 
 
-class ClientGone(Exception):
-    """Запись клиенту невозможна (отмена/обрыв): upstream закрывается, повторов нет."""
-
-
 class AccumulatorOverflow(Exception):
     """Бюджет аккумулятора `tool_calls` (запрос/ключи/процесс) исчерпан."""
-
-
-class UpstreamBodyTooLarge(Exception):
-    """Тело или строка upstream превысили лимит."""
 
 
 class ProcessBudget:
@@ -604,34 +602,6 @@ def _error_frame(
         ).encode("utf-8")
         + b"data: [DONE]\n\n"
     )
-
-
-def iter_sse_events(
-    readline: Callable[[int], bytes], max_line_bytes: int
-) -> Iterator[tuple[bytes, Optional[str]]]:
-    """SSE-события upstream: (сырые байты события, склеенный `data:` либо None)."""
-    raw = bytearray()
-    data: list[str] = []
-    while True:
-        line = readline(max_line_bytes + 1)
-        if len(line) > max_line_bytes:
-            raise UpstreamBodyTooLarge("sse_line")
-        if not line:
-            # Оборванная посреди строки (без перевода строки) запись — не событие: клиенту не уходит.
-            if raw and raw.endswith(b"\n"):
-                yield bytes(raw), ("\n".join(data) if data else None)
-            return
-        raw += line
-        if len(raw) > max_line_bytes * 2:
-            raise UpstreamBodyTooLarge("sse_event")
-        text = line.rstrip(b"\r\n")
-        if text == b"":
-            yield bytes(raw), ("\n".join(data) if data else None)
-            raw = bytearray()
-            data = []
-        elif text.startswith(b"data:"):
-            value = text[5:].decode("utf-8", errors="replace")
-            data.append(value[1:] if value.startswith(" ") else value)
 
 
 @dataclass

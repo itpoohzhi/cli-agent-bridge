@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import json
 import uuid
-from typing import TYPE_CHECKING, Any, Mapping, Optional
+from typing import Any, Mapping, Optional
 
+from core.passthrough_types import PassthroughLimitsProtocol
 from core.tool_emulation import (
     DEFAULT_EMULATE_SPEC,
     LiveParserError,
@@ -22,9 +23,6 @@ from core.tool_emulation import (
 )
 from core.tool_mode import check_unexpected_tool_calls
 
-if TYPE_CHECKING:  # pragma: no cover - только типы, без циклического импорта
-    from adapters.passthrough_adapter import PassthroughLimits
-
 
 def new_call_id() -> str:
     return "call_" + uuid.uuid4().hex[:24]
@@ -33,7 +31,7 @@ def new_call_id() -> str:
 def sanitize_choice_calls(
     calls: list[dict[str, Any]],
     tool_schemas: Optional[dict[str, Any]],
-    limits: "PassthroughLimits",
+    limits: PassthroughLimitsProtocol,
 ) -> list[dict[str, Any]]:
     """Санитизация вызовов одной choice; `index` меняется только если `parallel` изменил число вызовов."""
     mpc, mpd = limits.max_parallel_calls, limits.max_parallel_depth
@@ -147,7 +145,7 @@ def _merge_parsed_calls(
 def _normalize_message(
     message: dict[str, Any],
     schemas: Any,
-    limits: "PassthroughLimits",
+    limits: PassthroughLimitsProtocol,
     options: tuple[NormalizerModeSpec, bool],
 ) -> bool:
     spec, sanitize = options
@@ -176,7 +174,7 @@ def _normalize_message(
 def sanitize_completion_body(
     body: bytes,
     tool_schemas: Optional[dict[str, Any]],
-    limits: "PassthroughLimits",
+    limits: PassthroughLimitsProtocol,
     mode_spec: NormalizerModeSpec = DEFAULT_EMULATE_SPEC,
     *,
     sanitize: bool = True,

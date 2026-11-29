@@ -35,6 +35,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Unpack
 
+from core.adapter_kinds_registry import get_adapter_kinds
 from core.backend_adapter import FleetViolation, build_catalog
 from core.backend_params import extract_backend_params, serialize_sidecar_params
 from core.compile_model_records import CompileOptions, CompileResult, model_record as model_record
@@ -378,10 +379,8 @@ def _ordered_model_ids(
 
 
 def default_kinds() -> Mapping[str, Any]:
-    """Реестр видов, заданный в коде (`adapters.ADAPTER_KINDS`); импорт ленивый."""
-    from adapters import ADAPTER_KINDS
-
-    return ADAPTER_KINDS
+    """Реестр видов из DI-реестра (`core.adapter_kinds_registry`)."""
+    return get_adapter_kinds()
 
 
 def load_header(path: Path) -> Dict[str, Any]:
