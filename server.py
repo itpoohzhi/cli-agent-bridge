@@ -2210,29 +2210,16 @@ def _shutdown_one(proc: "RpcProcess", close_kwargs: dict) -> None:
     proc.close(**close_kwargs)
 
 
-def _shutdown_codex_standby() -> None:
-    """Best-effort остановка codex_standby_pool через публичный helper адаптера."""
-    try:
-        from core.stdio_resident.codex_standby_adapter import shutdown_codex_standby_pool
-
-        shutdown_codex_standby_pool()
-    except Exception:  # noqa: BLE001
-        pass
+from core.shutdown_budget import shutdown_backends_and_standby, shutdown_codex_standby as _shutdown_codex_standby, sweep_workspace_safely  # noqa: E402
 
 
 def _kill_all(*_: Any) -> None:
     """SIGTERM/SIGINT моста: закрытие детей с настроенным грейсом и выход."""
     closed = shutdown_all()
     # Остальные бэкенды: droid уже закрыт выше (его adapter.shutdown() — тот же shutdown_all).
-    try:
-        BACKENDS.shutdown(exclude=("droid",))
-    finally:
-        _shutdown_codex_standby()
-    try:
-        # Ходы убиты: свежие prompt/turn-файлы собственных детей больше не нужны (RW-010).
-        _sweep_workspace(cutoff_s=0.0)
-    except Exception as exc:  # noqa: BLE001 - уборка не должна мешать остановке
-        _log(f"sweep_workspace_failed err={_err_summary(exc, 80)!r}")
+    shutdown_backends_and_standby(BACKENDS, ("droid",))
+    # Ходы убиты: свежие prompt/turn-файлы собственных детей больше не нужны (RW-010).
+    sweep_workspace_safely(_sweep_workspace, 0.0, lambda exc: _log(f"sweep_workspace_failed err={_err_summary(exc, 80)!r}"))
     _log(f"shutdown: closed {closed} child process group(s)")
     os._exit(0)
 
@@ -3698,14 +3685,8 @@ def _configured_drain_timeout_s() -> float:
 def _force_kill_all_on_drain() -> None:
     TURN_MANAGER.kill_all_active()
     shutdown_all()
-    try:
-        BACKENDS.shutdown(exclude=("droid",))
-    finally:
-        _shutdown_codex_standby()
-    try:
-        _sweep_workspace(cutoff_s=60.0)
-    except Exception:  # noqa: BLE001
-        pass
+    shutdown_backends_and_standby(BACKENDS, ("droid",))
+    sweep_workspace_safely(_sweep_workspace, 60.0)
 
 
 TURN_MANAGER = TurnSessionManager(

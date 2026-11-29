@@ -14,8 +14,8 @@ import os
 import re
 import threading
 import inspect
-import time
 from abc import ABC, abstractmethod
+from core.shutdown_budget import bounded_adapters_shutdown
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import (
@@ -917,27 +917,4 @@ class AdapterRegistry:
         self, exclude: tuple = (), total_timeout_s: float | None = None
     ) -> None:
         """Остановить адаптеры в пределах общего best-effort дедлайна."""
-        if total_timeout_s is None:
-            raw_budget = os.environ.get("BRIDGE_BACKEND_SHUTDOWN_BUDGET_S")
-            try:
-                total_timeout_s = float(raw_budget) if raw_budget else 20.0
-            except (TypeError, ValueError):
-                total_timeout_s = 20.0
-        budget_s = max(0.0, float(total_timeout_s))
-        deadline = time.monotonic() + budget_s
-
-        def close(adapter: BackendAdapter) -> None:
-            try:
-                adapter.shutdown()
-            except Exception:  # noqa: BLE001 - остановка best-effort
-                pass
-
-        threads = []
-        for adapter in list(self._adapters.values()):
-            if adapter.id in exclude:
-                continue
-            thread = threading.Thread(target=close, args=(adapter,), daemon=True)
-            thread.start()
-            threads.append(thread)
-        for thread in threads:
-            thread.join(max(0.0, deadline - time.monotonic()))
+        bounded_adapters_shutdown(list(self._adapters.values()), exclude, total_timeout_s)
