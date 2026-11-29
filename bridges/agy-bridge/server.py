@@ -105,7 +105,6 @@ import time
 import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
-from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, cast, final
@@ -157,7 +156,8 @@ from agy_runtime.persistent_run_hooks import (  # noqa: E402
 )
 from agy_runtime.persistent_worker_adapter import AgyPersistentWorkerPool  # noqa: E402
 from agy_runtime.input_guard_policy import ClientCompactionRequired  # noqa: E402
-from agy_runtime.loss_receipt_context import begin_request_scope, record_lossless, send_client_compaction_required, usage_payload  # noqa: E402
+from agy_runtime.loss_receipt_context import begin_request_scope, record_lossless, usage_payload  # noqa: E402
+from agy_runtime import lossless_failure_bridge  # noqa: E402
 from agy_runtime.lossless_prompt_facade import (  # noqa: E402
     LosslessRejectionError, PromptRenderDeps, ensure_prompt_fits_or_pass, feed_run_stdin_or_lossless,
     iter_run_stdout_or_lossless, prepare_run_lossless_state, release_run_lossless_resources,
@@ -204,8 +204,8 @@ from agy_runtime import history_compaction_adapter as _hca  # noqa: E402
 from agy_runtime.history_compaction_domain import json_text_bytes as _json_text_bytes, middle_prune_text as _middle_prune_text  # noqa: E402
 from agy_runtime.history_user_classifier import is_synthetic_user_block as _classify_synthetic_user_block  # noqa: E402
 from core.correlation_contract import extract_correlation, format_log_corr_suffix  # noqa: E402
-from core.error_taxonomy import classify_upstream_error, extract_upstream_error_meta, upstream_error_body  # noqa: E402
-from core.replay_policy import apply_budget_to_proof, build_replay_proof, calculate_retry_budget, parse_retry_budget_header  # noqa: E402
+from core.error_taxonomy import extract_upstream_error_meta  # noqa: E402
+from core.replay_policy import calculate_retry_budget, parse_retry_budget_header  # noqa: E402
 from core.prompt_budget_policy import LazyPromptMaterializer, compute_prompt_budget, resolve_ctx_prompt  # noqa: E402
 from core.slot_acquire import SlotWaitOptions, acquire_slot_timed  # noqa: E402
 from core.tool_turn_settle_policy import (  # noqa: E402
@@ -984,6 +984,7 @@ def _runtime_build_fields() -> dict[str, object]:
             "agy_binary_sha256": _cached_agy_binary_sha256() or BUILD_UNKNOWN,
             "agy_home": str(CLEAN_HOME_DIR),
             **_TURN_RESILIENCE.health_fields(),
+            **lossless_failure_bridge.runtime_health_fields(DYNAMIC_CONFIG_PATH),
             **slot_and_session.health_queue_fields(_slots),
         }
     )
@@ -3650,13 +3651,7 @@ def _retry_take() -> bool:
 
 
 def _incident_retry_allowed(ctx: dict, out: dict, delivered: bool, total_s: float) -> bool:
-    status, headers = extract_upstream_error_meta(out)
-    tc = out.get("tool_calls")
-    tc_n = len(tc) if isinstance(tc, (list, tuple)) else tc
-    proof = build_replay_proof(1 if delivered else 0, out.get("response_started"), tc_n,
-                               out.get("fail_stage"), out.get("upstream_not_started"))
-    bounded = apply_budget_to_proof(proof, calculate_retry_budget(total_s, ctx.get("client_retry_budget")))
-    return classify_upstream_error(out.get("err"), status_code=status, headers=headers, replay_proof=bounded).retryable
+    return lossless_failure_bridge.incident_retry_allowed(ctx, out, delivered, total_s, DYNAMIC_CONFIG_PATH)
 
 
 def _retry_pause_s(attempt: int, rng: Callable[[], float] | None = None) -> float:
@@ -6429,6 +6424,7 @@ class Handler(BaseHTTPRequestHandler):
             out.update(upstream_status_code=status, upstream_headers=headers)
             if result_ev.get("upstream_not_started") is True: out["upstream_not_started"] = True  # noqa: E701
             if isinstance(result_ev.get("fail_stage"), str): out["fail_stage"] = result_ev["fail_stage"]  # noqa: E701
+            lossless_failure_bridge.attach_lossless_failure(out, run, _log)
             return out
 
         def add_content(text: str) -> None:
@@ -7254,9 +7250,8 @@ class Handler(BaseHTTPRequestHandler):
             }
         if st == "capacity_exhausted":
             return capacity_error_body(detail=out.get("err"))
-        if st == "agy_error":
-            status, headers = extract_upstream_error_meta(out)
-            return upstream_error_body(out.get("err"), out.get("request_id"), status, headers)
+        if st == "agy_error" or out.get("lossless_failure"):
+            return lossless_failure_bridge.agy_error_body(out, DYNAMIC_CONFIG_PATH)
         if resilience is None:
             resilience = _new_flag("AGY_BRIDGE_STREAM_RESILIENCE_ENABLED", True)
         has_payload = bool(out.get("text"))
@@ -8120,6 +8115,7 @@ def main() -> None:
     threading.Thread(target=_sweep_loop, daemon=True).start()
     _stat_sha_cache.DEFAULT_STAT_SHA_CACHE.warm_up(AGY_BIN)
     _log(f"fleet_sha256={FLEET['sha256']} models={len(FLEET['order'])}")
+    lossless_failure_bridge.log_startup_timeouts(DYNAMIC_CONFIG_PATH, _log)
     try:
         _launcher()
     except LauncherUnavailable:
