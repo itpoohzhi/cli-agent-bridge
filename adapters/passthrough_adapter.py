@@ -610,7 +610,12 @@ def _error_frame(
                 finish_reason=(
                     "stop"
                     if is_graceful_error_framing_enabled()
-                    and code not in ("upstream_tool_mode_violation", "upstream_response_filter")
+                    and code
+                      not in (
+                          "upstream_tool_mode_violation",
+                          "upstream_response_filter",
+                          "upstream_incomplete_stream",
+                      )
                     else None
                 ),
                 completion_id=str(chunk.get("id") or "chatcmpl-passthrough"),
