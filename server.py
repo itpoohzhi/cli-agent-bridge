@@ -2210,11 +2210,24 @@ def _shutdown_one(proc: "RpcProcess", close_kwargs: dict) -> None:
     proc.close(**close_kwargs)
 
 
+def _shutdown_codex_standby() -> None:
+    """Best-effort остановка codex_standby_pool через публичный helper адаптера."""
+    try:
+        from core.stdio_resident.codex_standby_adapter import shutdown_codex_standby_pool
+
+        shutdown_codex_standby_pool()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _kill_all(*_: Any) -> None:
     """SIGTERM/SIGINT моста: закрытие детей с настроенным грейсом и выход."""
     closed = shutdown_all()
     # Остальные бэкенды: droid уже закрыт выше (его adapter.shutdown() — тот же shutdown_all).
-    BACKENDS.shutdown(exclude=("droid",))
+    try:
+        BACKENDS.shutdown(exclude=("droid",))
+    finally:
+        _shutdown_codex_standby()
     try:
         # Ходы убиты: свежие prompt/turn-файлы собственных детей больше не нужны (RW-010).
         _sweep_workspace(cutoff_s=0.0)
@@ -3685,7 +3698,10 @@ def _configured_drain_timeout_s() -> float:
 def _force_kill_all_on_drain() -> None:
     TURN_MANAGER.kill_all_active()
     shutdown_all()
-    BACKENDS.shutdown(exclude=("droid",))
+    try:
+        BACKENDS.shutdown(exclude=("droid",))
+    finally:
+        _shutdown_codex_standby()
     try:
         _sweep_workspace(cutoff_s=60.0)
     except Exception:  # noqa: BLE001
