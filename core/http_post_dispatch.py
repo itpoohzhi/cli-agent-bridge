@@ -14,6 +14,7 @@ from core.ingress_surrogate_guard import guard_route_payload, safe_transcribe
 from core.native_turn_context import build_native_turn_payload, native_payload_scope
 from core.param_adapter import ThinkingBudgetConfigError
 from core.resident_identity import turn_ids_and_resident_ctx
+from core.wave1_contract_hook import observe_post_contract
 
 _NATIVE_SCRATCH = frozenset({"requested_turn_id", "resume_turn_id", "messages", "raw_key", "keyed"})
 
@@ -274,6 +275,8 @@ def _cleanup_post(context: PostRequestContext) -> None:
 def dispatch_post(context: PostRequestContext) -> None:
     """Владеет общим cleanup принятого тела, в том числе при раннем отказе."""
     try:
+        if not observe_post_contract(context):
+            return
         route = resolve_post_route(context)
         if route is not None:
             dispatch_route(route)

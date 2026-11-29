@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+import threading
 import time
-from collections.abc import Callable, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
+from types import MappingProxyType
 from typing import cast
 
+from core.telemetry_bridge_emit import BridgeTelemetryEmitter
+from core.telemetry_spool import bridge_telemetry_enabled, resolve_spool_config
 from core.turn_usage_fsm import StepUsageSnapshot, resolve_turn_usage
+
+_AGY_STATE_STATUS: Mapping[str, int] = MappingProxyType(
+    {"timeout": 504, "idle_timeout": 504, "capacity_exhausted": 429, "client_gone": 499, "launcher_unavailable": 503}
+)
+_emitter_lock, _emitter_dir = threading.Lock(), ""
+_emitter: BridgeTelemetryEmitter | None = None
 
 
 def _remaining(deadline: float, clock: Callable[[], float]) -> float:
@@ -46,6 +56,7 @@ def ensure_drained_before_usage(
             if callable(join_fn):
                 _ = join_fn(timeout=rem_join)
         did_drain = True
+    emit_agy_turn_telemetry(run, out)
     return did_drain
 
 
@@ -100,3 +111,82 @@ def format_usage_log_fields(
             )
         )
     return out
+
+
+def _agy_emitter() -> BridgeTelemetryEmitter:
+    global _emitter, _emitter_dir
+    spool_dir = resolve_spool_config().spool_dir
+    with _emitter_lock:
+        if _emitter is None or _emitter_dir != spool_dir:
+            _emitter, _emitter_dir = BridgeTelemetryEmitter("agy-bridge"), spool_dir
+        return _emitter
+
+
+def _int_or_zero(value: object) -> int:
+    try:
+        return int(value) if isinstance(value, (int, float, str)) and not isinstance(value, bool) else 0
+    except (ValueError, OverflowError, TypeError):
+        return 0
+
+
+def _valid_http_status(value: object, fallback: int) -> int:
+    return value if type(value) is int and 100 <= value <= 599 else fallback
+
+
+def _first_text(values: tuple[object, ...]) -> str:
+    return next((str(v) for v in values if v), "")
+
+
+def _agy_usage(out: Mapping[str, object]) -> dict[str, object]:
+    raw = out.get("usage")
+    if not isinstance(raw, Mapping):
+        return {"usage_present": False}
+    prompt = _int_or_zero(raw.get("prompt_tokens") or raw.get("input_tokens"))
+    comp = _int_or_zero(raw.get("completion_tokens") or raw.get("output_tokens"))
+    cached = _int_or_zero(raw.get("cached_tokens") or raw.get("cache_read_input_tokens"))
+    total = _int_or_zero(raw.get("total_tokens")) or (prompt + comp)
+    present = any(k in raw for k in ("prompt_tokens", "input_tokens", "completion_tokens", "output_tokens", "total_tokens"))
+    return {"prompt_tokens": prompt, "completion_tokens": comp, "cached_tokens": cached, "total_tokens": total, "usage_present": present}
+
+
+def _agy_status_error(out: Mapping[str, object]) -> tuple[int, str | None]:
+    state = str(out.get("state") or "")
+    res = out.get("result")
+    rmap: Mapping[str, object] = res if isinstance(res, Mapping) else {}
+    if state == "done" and out.get("rc") in (None, 0) and not rmap.get("is_error"):
+        return 200, None
+    status = _valid_http_status(out.get("upstream_status_code"), _AGY_STATE_STATUS.get(state, 502))
+    err = _first_text((out.get("err"), out.get("error"), rmap.get("result")))
+    msg = ":".join(filter(None, (state, err))) or "agy_error"
+    return status, msg[:120]
+
+
+def _build_agy_event(run: object, out: Mapping[str, object]) -> dict[str, object]:
+    res = out.get("result")
+    model = getattr(run, "model", None) or (res.get("model") if isinstance(res, Mapping) else None) or out.get("model") or ""
+    dur_s, started = out.get("duration_s"), getattr(run, "started", None)
+    if isinstance(dur_s, (int, float)):
+        total_ms = max(0.0, float(dur_s) * 1000.0)
+    elif isinstance(started, (int, float)):
+        total_ms = max(0.0, (time.monotonic() - float(started)) * 1000.0)
+    else:
+        total_ms = 0.0
+    status, error_type = _agy_status_error(out)
+    chunks = getattr(run, "stream_chunks", 0)
+    return {
+        "request_id": getattr(run, "req_id", None), "turn_id": getattr(run, "turn_id", None),
+        "model": str(model), "backend_id": "agy", "route_mode": "cli", "bridge_source": "agy-bridge",
+        "status_code": status, "error_type": error_type, "total_ms": total_ms,
+        "stream_chunks": chunks if isinstance(chunks, int) else 0,
+        "response_bytes": len(str(out.get("text") or "").encode("utf-8")), **_agy_usage(out),
+    }
+
+
+def emit_agy_turn_telemetry(run: object, out: Mapping[str, object]) -> bool:
+    """Неблокирующе пишет итог хода agy-bridge в NDJSON-спул (gate BRIDGE_TELEMETRY_BRIDGES)."""
+    try:
+        if not bridge_telemetry_enabled():
+            return False
+        return bool(_agy_emitter().emit(_build_agy_event(run, out)))
+    except Exception:  # noqa: BLE001 - телеметрия никогда не ломает финализацию хода
+        return False

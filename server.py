@@ -89,6 +89,8 @@ from tools.receipt_schema import (  # noqa: E402,F401
     validate_model_catalog,
     validate_receipt_components,
 )
+from core import canon_seen_guard as _canon_guard  # noqa: E402
+from core.canon_seen_guard import CanonPersistCfg, CanonPersistError  # noqa: E402
 from core.http_accept import AdmissionBudget, ConnectionTracker, apply_connection_phase_timeout, configure_accepted_socket, emit_legacy_knob_warning, send_overloaded_503  # noqa: E402
 from core.http_post_routing import has_valid_internal_service_key  # noqa: E402
 from core.http_server_error import handle_accept_error  # noqa: E402
@@ -3908,76 +3910,30 @@ def _canon_seen_path() -> Path:
     return _state_dir() / "canon_seen.json"
 
 
+_CANON_PERSIST_CFG = CanonPersistCfg(
+    path_fn=lambda: _canon_seen_path(),
+    write_fn=lambda path, data: _atomic_write(path, data),
+    log_fn=lambda msg: _log(msg),
+    keep_fn=lambda: CANON_SEEN_KEEP,
+    err_summary_fn=lambda exc, n: _err_summary(exc, n),
+)
+
+
 def _canon_seen_load() -> None:
-    """Загрузить дайджесты канонов прошлых запусков (старт моста); нечитаемый файл — пустая история."""
-    try:
-        data = json.loads(_canon_seen_path().read_text("utf-8"))
-    except (OSError, ValueError):
-        return
-    with _canon_seen_lock:
-        for digest in data if isinstance(data, list) else []:
-            if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
-                _canon_seen[digest] = None
+    _canon_guard.canon_seen_load(_canon_seen, _canon_seen_lock, _canon_seen_path())
 
 
-class CanonPersistError(Exception):
-    """История канонов не записана на диск: без неё после рестарта старый KB-блок потерял бы предел блока KB (RW-011)."""
-
-
-def _canon_seen_add(digest: str) -> None:
-    """Запомнить дайджест канона и сохранить историю на диск (0600, атомарно).
-
-    Fail-closed: сбой записи откатывает запись в памяти и поднимает CanonPersistError (ход отклоняется).
-    """
-    with _canon_seen_lock:
-        if digest in _canon_seen:
-            return
-        snapshot = dict(_canon_seen)
-        _canon_seen[digest] = None
-        while len(_canon_seen) > CANON_SEEN_KEEP:
-            del _canon_seen[next(iter(_canon_seen))]
-        try:
-            _atomic_write(
-                _canon_seen_path(), json.dumps(list(_canon_seen)).encode("utf-8")
-            )
-        except OSError as exc:
-            _canon_seen.clear()
-            _canon_seen.update(snapshot)
-            _log(f"canon_seen_persist_failed err={_err_summary(exc, 80)!r}")
-            raise CanonPersistError("canon_seen.json is not writable") from exc
+def _canon_seen_add(digest: str | tuple[str, ...]) -> None:
+    _canon_guard.canon_seen_add(_canon_seen, _canon_seen_lock, digest, _CANON_PERSIST_CFG)
 
 
 def _canon_digest() -> str:
-    """sha256 канона (с кэшем по mtime/size); '' — канон нечитаем."""
-    try:
-        info = os.stat(GUARD_CANON)
-        key = (GUARD_CANON, info.st_mtime_ns, info.st_size)
-        if _canon_cache["key"] == key:
-            return _canon_cache["digest"]
-        with open(GUARD_CANON, "rb") as handle:
-            text = handle.read().decode("utf-8", "replace").rstrip()
-    except OSError:
-        return ""
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    _canon_seen_add(digest)  # до кэша: при отказе записи следующий ход повторит попытку
-    _canon_cache.update(key=key, digest=digest)
-    return digest
+    return _canon_guard.read_canon_digest(GUARD_CANON, _canon_cache, _canon_seen_lock, _canon_seen_add)
 
 
 def _block_is_canon_only(text: str) -> bool:
-    """Все секции блока — копии канона: форма KB/DW, к которой применим жёсткий предел REQ-003."""
-    canon = {_canon_digest(), *_canon_seen} - {""}
-    heads = list(_SECTION_RE.finditer(text))
-    if not canon or not heads:
-        return False
-    for index, head in enumerate(heads):
-        end = heads[index + 1].start() if index + 1 < len(heads) else len(text)
-        body = text[head.end() : end].strip()
-        if body.endswith("</system-reminder>"):
-            body = body[: -len("</system-reminder>")]
-        if hashlib.sha256(body.strip().encode("utf-8")).hexdigest() not in canon:
-            return False
-    return True
+    canon = _canon_guard.canon_snapshot(_canon_seen, _canon_seen_lock, _canon_digest())
+    return _canon_guard.block_is_canon_only(text, _SECTION_RE, canon)
 
 
 def _in_kb_cwd(cwd: str) -> bool:
@@ -4066,7 +4022,7 @@ def _truncate_instr_text(text: str, limit: int) -> str:
     close = text.find(_REMINDER_CLOSE, heads[-1].end())
     if close != -1:
         tail, last_end = text[close:], close
-    canon = {_canon_digest(), *_canon_seen} - {""}
+    canon = _canon_guard.canon_snapshot(_canon_seen, _canon_seen_lock, _canon_digest())
     spans = []
     for index, head in enumerate(heads):
         end = heads[index + 1].start() if index + 1 < len(heads) else last_end
@@ -4075,7 +4031,7 @@ def _truncate_instr_text(text: str, limit: int) -> str:
         protected = (
             path == b_guard.UG_DISPLAY
             or path.endswith(_UG_CANON_SUFFIX)
-            or hashlib.sha256(body.strip().encode("utf-8")).hexdigest() in canon
+            or _canon_guard.body_matches_canon(body.strip(), canon)
         )
         spans.append([head.start(), head.end(), end, protected])
     marker = _truncation_marker(limit)

@@ -134,6 +134,12 @@ BRIDGE_PASSTHROUGH_STREAM_OPTIONS_NEG_TTL_S: float = 900.0
 BRIDGE_PASSTHROUGH_STREAM_OPTIONS_NEG_CACHE_MAX: int = 256
 BRIDGE_TELEMETRY_ANOMALY_MAX_CANDIDATES: int = 10000  # hard cap кандидатов аномалий для /v1/telemetry
 BRIDGE_CLAUDE_P_EMIT_USAGE_DEFAULT: bool = False
+# --- Wave 1 kill-switches (default False; динамически переопределяются через env / GigaRC) ---
+BRIDGE_TELEMETRY_BRIDGES: bool = False
+BRIDGE_CANON_HASH_DUAL_RUN: bool = False
+BRIDGE_CANON_HASH_ENFORCE: bool = False
+BRIDGE_CONTRACT_SHADOW: bool = False
+BRIDGE_CONTRACT_ENFORCE: bool = False
 # Карта backend_id -> (outbound_target, egress_proxy); JSON-override:
 # BRIDGE_TELEMETRY_BACKEND_TOPOLOGY_JSON='{"agy": [":9887", "direct"]}'.
 BRIDGE_TELEMETRY_BACKEND_TOPOLOGY: dict[str, tuple[str, str]] = {
@@ -244,6 +250,11 @@ __all__ = [
     "BRIDGE_PASSTHROUGH_STREAM_OPTIONS_NEG_CACHE_MAX",
     "BRIDGE_TELEMETRY_ANOMALY_MAX_CANDIDATES",
     "BRIDGE_CLAUDE_P_EMIT_USAGE_DEFAULT",
+    "BRIDGE_TELEMETRY_BRIDGES",
+    "BRIDGE_CANON_HASH_DUAL_RUN",
+    "BRIDGE_CANON_HASH_ENFORCE",
+    "BRIDGE_CONTRACT_SHADOW",
+    "BRIDGE_CONTRACT_ENFORCE",
     "get_env_str",
     "get_env_int",
     "get_env_float",
