@@ -252,13 +252,15 @@ def test_invalid_negative_or_zero_config_raises_value_error() -> None:
         )
 
 
-def test_first_event_default_840s_survives_780s_silence_and_fires_at_841s() -> None:
-    """gpt-6.1-sol молчит до 99.99% хода: 780 с тишины переживаются, 841 с — first_event timeout."""
+def test_first_event_default_840s_survives_780s_silence_and_expires_at_840s() -> None:
+    """gpt-6.1-sol молчит до 99.99% хода: 780 с и 839.9 с тишины переживаются, на 840.0 с — first_event timeout."""
     clock = FakeClock(0.0)
     policy = make_policy(enabled_config(), clock)
     deadline = float(call(policy, "start"))
     assert deadline == pytest.approx(840.0)
     clock.set(780.0)
+    assert call(policy, "is_expired") is False
+    clock.set(839.9)
     assert call(policy, "is_expired") is False
     clock.set(840.0)
     assert call(policy, "is_expired") is True

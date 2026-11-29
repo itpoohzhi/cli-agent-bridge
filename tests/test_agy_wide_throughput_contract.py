@@ -74,6 +74,7 @@ def test_hub_launchd_plist_soft_drain_and_timeout_ladder_contract() -> None:
     env: dict[str, str] = plist["EnvironmentVariables"]
     assert plist["ExitTimeOut"] >= 300
     assert env["BRIDGE_EXIT_TIMEOUT_S"] == "300"
+    assert int(env["BRIDGE_EXIT_TIMEOUT_S"]) == plist["ExitTimeOut"]
     expected = {
         "BRIDGE_TIMEOUT_LADDER_ENABLED": "true",
         "BRIDGE_TIMEOUT_FIRST_EVENT_S": "840",
