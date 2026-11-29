@@ -8,6 +8,8 @@ import socket
 from typing import Any
 from unittest.mock import Mock
 
+import pytest
+
 from adapters.passthrough_adapter import (
     PassthroughAdapter,
     PassthroughLimits,
@@ -151,8 +153,46 @@ def test_eof_with_unfinished_choice_emits_incomplete_error(
     )
     assert outcome.incomplete is True and outcome.done is False
     assert outcome.unfinished_choices == {0}
-    assert _frames(body)[-1]["error"]["code"] == "upstream_incomplete_stream"
+    terminal = _frames(body)[-1]
+    assert terminal["error"]["code"] == "upstream_incomplete_stream"
+    assert terminal["choices"], "терминальный кадр обязан нести choices"
+    assert all(choice.get("finish_reason") is None for choice in terminal["choices"])
     assert body.endswith(DONE)
+
+
+def test_eof_with_unfinished_choice_graceful_banner_preserves_none_finish_reason(
+    limits: PassthroughLimits, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BRIDGE_GRACEFUL_ERROR_FRAMING_ENABLED", "true")
+    outcome, body = _run(
+        limits, sse_events(delta_chunk(0, {"content": "hi"}), done=False)
+    )
+    assert outcome.incomplete is True and outcome.done is False
+    terminal = _frames(body)[-1]
+    assert terminal["error"]["code"] == "upstream_incomplete_stream"
+    assert terminal["choices"], "терминальный кадр обязан нести choices"
+    assert all(choice.get("finish_reason") is None for choice in terminal["choices"])
+    banner = "".join(
+        (choice.get("delta") or {}).get("content") or ""
+        for choice in terminal["choices"]
+    )
+    assert "[⚠️ Ошибка шлюза:" in banner
+    assert body.endswith(DONE)
+
+
+def test_eof_with_unfinished_choice_never_reports_finish_reason_stop(
+    limits: PassthroughLimits,
+) -> None:
+    _outcome, body = _run(
+        limits, sse_events(delta_chunk(0, {"content": "hi"}), done=False)
+    )
+    reasons = [
+        choice.get("finish_reason")
+        for frame in _frames(body)
+        for choice in frame.get("choices", [])
+    ]
+    assert "stop" not in reasons
+    assert reasons[-1] is None
 
 
 def test_non_json_data_event_is_forwarded_untouched(limits: PassthroughLimits) -> None:
