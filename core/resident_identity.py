@@ -76,6 +76,17 @@ class IdentityInputs:
 
 @dataclass(frozen=True, slots=True)
 class ResidentIdentity:
+    """Идентичность резидентной сессии и метаданные dual-run/rollback миграции.
+
+    Контракт отката `ENFORCE=1 -> 0` (F-001 + F-102):
+    - С персистентным `canon_version` (откат `ENFORCE=1 -> DUAL_RUN=1, ENFORCE=0`) или
+      персистентным `legacy_scoped_session_id(_full)` (полный откат `ENFORCE=1 -> DUAL_RUN=0, ENFORCE=0`):
+      0 rebase для сессий, рождённых в окне `ENFORCE=1` (передаются в `matches_scoped_session_id`).
+    - Без обоих provenance-полей на одноколоночном legacy-хранилище: намеренный fail-safe
+      одноразовый rebase для enforce-эпохальных сессий (0 потерь, 0 утечек, 0 коррупции;
+      legacy-эпохальные сессии продолжают матчиться без rebase).
+    """
+
     principal_hash: str
     conversation_id: str
     ephemeral: bool
@@ -221,24 +232,80 @@ def _legacy_identity_ids(identity: ResidentIdentity) -> tuple[str, str]:
     return leg32, leg64
 
 
-def _real_identity_ids(identity: ResidentIdentity, *, use_enforce: bool) -> tuple[str, ...]:
-    canon_ok = (
+def _nonempty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _canon_identity_id(identity: ResidentIdentity) -> str:
+    if (
         identity.canon_version == CANON_VERSION
         and len(identity.canon_scoped_session_id) == 64
+    ):
+        return identity.canon_scoped_session_id
+    return ""
+
+
+def _real_identity_ids(
+    identity: ResidentIdentity,
+    *,
+    use_enforce: bool,
+    allow_canon_rollback: bool = False,
+) -> tuple[str, ...]:
+    canon_64 = (
+        _canon_identity_id(identity) if (use_enforce or allow_canon_rollback) else ""
     )
-    canon_64 = identity.canon_scoped_session_id if canon_ok else ""
     leg32, leg64 = _legacy_identity_ids(identity)
-    raw = (canon_64, leg32, leg64) if use_enforce else (leg32, leg64)
+    raw = (canon_64, leg32, leg64) if canon_64 else (leg32, leg64)
     return tuple(v for v in raw if v)
 
 
-def matches_scoped_session_id(stored_id: str, identity: ResidentIdentity, *, enforce: bool | None = None) -> bool:
-    """Dual-read сопоставление: `enforce=False` -> только legacy-32/64; `enforce=True` -> canon-64 + fallback legacy-32/64; никогда canon[:32]."""
-    if not isinstance(stored_id, str) or not stored_id:  # pyright: ignore[reportUnnecessaryIsInstance]
+def _matches_any(value: str, candidates: tuple[str, ...]) -> bool:
+    return any(safe_compare_digest(value, candidate) for candidate in candidates)
+
+
+def _matches_legacy_provenance(
+    identity: ResidentIdentity, stored_legacy_id: str
+) -> bool:
+    if not _nonempty_str(stored_legacy_id):
+        return False
+    leg_candidates = tuple(v for v in _legacy_identity_ids(identity) if v)
+    return _matches_any(stored_legacy_id, leg_candidates)
+
+
+def matches_scoped_session_id(
+    stored_id: str,
+    identity: ResidentIdentity,
+    *,
+    enforce: bool | None = None,
+    stored_canon_version: str = "",
+    stored_legacy_id: str = "",
+) -> bool:
+    """Dual-read и rollback-сопоставление `scoped_session_id` (никогда `canon[:32]`).
+
+    Контракт отката `ENFORCE=1 -> 0` (F-001 + F-102):
+    - `enforce=True`: `(canon_64, legacy_32, legacy_64)` (dual-read для pre-migration записей).
+    - `enforce=False` без provenance (`stored_canon_version=""`, `stored_legacy_id=""`):
+      строго `(legacy_32, legacy_64)`; shadow `canon_scoped_session_id` не авторитетен (`F-001`).
+    - `enforce=False` с provenance (0 rebase для enforce-эпохальных сессий):
+      `stored_canon_version == CANON_VERSION` при откате в `DUAL_RUN=1, ENFORCE=0` сверяет `stored_id`
+      с `canon_64`; непустой `stored_legacy_id` при полном откате `DUAL_RUN=0, ENFORCE=0` сверяется
+      с `(legacy_32, legacy_64)` (только при непустом `stored_id`).
+    - Одноколоночное legacy-хранилище без provenance при `ENFORCE=1 -> 0`: намеренный fail-safe
+      одноразовый rebase для enforce-эпохальных сессий (0 потерь, 0 утечек, 0 коррупции;
+      legacy-эпохальные сессии продолжают матчиться без rebase).
+    """
+    if not _nonempty_str(stored_id):
         return False
     use_enforce = is_canon_hash_enforce_enabled() if enforce is None else bool(enforce)
-    candidates = _real_identity_ids(identity, use_enforce=use_enforce)
-    return any(safe_compare_digest(stored_id, candidate) for candidate in candidates)
+    allow_canon = not use_enforce and stored_canon_version == CANON_VERSION
+    candidates = _real_identity_ids(
+        identity, use_enforce=use_enforce, allow_canon_rollback=allow_canon
+    )
+    if _matches_any(stored_id, candidates):
+        return True
+    if not use_enforce:
+        return _matches_legacy_provenance(identity, stored_legacy_id)
+    return False
 
 
 def _ephemeral_identity(inputs: IdentityInputs, principal: str, conversation_id: str, reason: str) -> ResidentIdentity:
