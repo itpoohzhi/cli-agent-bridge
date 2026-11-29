@@ -209,19 +209,17 @@ def test_resident_identity_64_hex_and_32_hex_compat_dual_read(
     _set_mode(monkeypatch, True, False)
     dual = resolve(inp)
     assert dual.scoped_session_id == leg.scoped_session_id
-    assert (
-        len(dual.scoped_session_id_full) == 64 and dual.canon_version == CANON_VERSION
-    )
+    assert dual.scoped_session_id_full == leg.scoped_session_id_full
+    assert len(dual.canon_scoped_session_id) == 64
+    assert dual.canon_version == CANON_VERSION
     assert match(leg.scoped_session_id, dual, enforce=False)
-    assert match(dual.scoped_session_id_full, dual, enforce=False)
-    assert not match(dual.scoped_session_id_full[:32], dual, enforce=False)
+    assert match(leg.scoped_session_id_full, dual, enforce=False)
+    assert not match(dual.canon_scoped_session_id, dual, enforce=False)
     _set_mode(monkeypatch, False, True)
     enf = resolve(inp)
-    assert (
-        len(enf.scoped_session_id) == 64
-        and enf.scoped_session_id == dual.scoped_session_id_full
-        and enf.legacy_scoped_session_id == leg.scoped_session_id
-    )
+    assert len(enf.scoped_session_id) == 64
+    assert enf.scoped_session_id == dual.canon_scoped_session_id
+    assert enf.legacy_scoped_session_id == leg.scoped_session_id
     assert match(enf.scoped_session_id, enf, enforce=True)
     assert match(leg.scoped_session_id, enf, enforce=True)
     assert not match(enf.scoped_session_id[:32], enf, enforce=True)

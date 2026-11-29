@@ -249,3 +249,49 @@ def test_f010_resident_history_tracker_commit_rebind_alignment(
     assert tracker.rebind_assistant_item("k", bind, a1)
     st2 = tracker.get("k")
     assert st2 is not None and len(st2.canon_v1_digests) == len(st2.item_digests) == 2
+
+
+def test_c3_f001_identity_shadow_authoritative_and_enforce_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inp = resident_identity.IdentityInputs(
+        request={"chat_id": "chat-c3"},
+        headers={},
+        extra={},
+        secret=_SECRET,
+        trusted_principal_hash="owner-c3",
+    )
+    match = resident_identity.matches_scoped_session_id
+    _set_flags(monkeypatch, False, False)
+    id_off = resident_identity.resolve_resident_identity(inp)
+    _set_flags(monkeypatch, True, False)
+    id_dual = resident_identity.resolve_resident_identity(inp)
+    assert id_dual.scoped_session_id == id_off.scoped_session_id
+    assert id_dual.scoped_session_id_full == id_off.scoped_session_id_full
+    assert id_dual.scoped_session_id == id_dual.scoped_session_id_full[:32]
+    assert len(id_dual.canon_scoped_session_id) == 64
+    assert match(id_off.scoped_session_id, id_dual, enforce=False)
+    assert match(id_off.scoped_session_id_full, id_dual, enforce=False)
+    assert not match(id_dual.canon_scoped_session_id, id_dual, enforce=False)
+    assert not match(id_dual.canon_scoped_session_id[:32], id_dual, enforce=False)
+    _set_flags(monkeypatch, False, True)
+    id_enf = resident_identity.resolve_resident_identity(inp)
+    assert (
+        id_enf.scoped_session_id
+        == id_enf.scoped_session_id_full
+        == id_enf.canon_scoped_session_id
+        == id_dual.canon_scoped_session_id
+    )
+    assert id_enf.legacy_scoped_session_id == id_off.scoped_session_id
+    assert id_enf.legacy_scoped_session_id_full == id_off.scoped_session_id_full
+    assert match(id_enf.scoped_session_id, id_enf, enforce=True)
+    assert match(id_off.scoped_session_id, id_enf, enforce=True)
+    assert match(id_off.scoped_session_id_full, id_enf, enforce=True)
+    assert not match(id_enf.scoped_session_id[:32], id_enf, enforce=True)
+    assert not match(id_enf.scoped_session_id, id_enf, enforce=False)
+    _set_flags(monkeypatch, False, False)
+    id_rb = resident_identity.resolve_resident_identity(inp)
+    assert id_rb.scoped_session_id == id_off.scoped_session_id
+    assert id_rb.scoped_session_id_full == id_off.scoped_session_id_full
+    assert match(id_enf.legacy_scoped_session_id, id_rb, enforce=False)
+    assert match(id_enf.legacy_scoped_session_id_full, id_rb, enforce=False)

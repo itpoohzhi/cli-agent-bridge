@@ -3,15 +3,17 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, cast
 
-from core.canonical_hash import CANON_VERSION, domain_hmac
+from core.canonical_hash import CANON_VERSION, canonical_str, domain_hmac
 from core.chat_key import SOURCES_SESSION_ID, resolve_chat_key
 from core.hash_dual_run import (
+    DualDigestResult,
     is_canon_hash_dual_run_enabled,
     is_canon_hash_enforce_enabled,
     safe_compare_digest,
@@ -87,6 +89,7 @@ class ResidentIdentity:
     canon_version: str = field(default="", compare=False)
     legacy_scoped_session_id: str = field(default="", compare=False)
     legacy_scoped_session_id_full: str = field(default="", compare=False)
+    canon_scoped_session_id: str = field(default="", compare=False)
 
 
 def _valid_token(val: object) -> bool:
@@ -97,18 +100,116 @@ def _valid_optional_str(val: object) -> bool:
     return all((isinstance(val, str), any((not val, _valid_token(val)))))
 
 
-def _hmac_scoped(secret: bytes, parts: list[str]) -> tuple[str, str, str, str, str]:
-    """Возвращает `(active_id, full_64_hex, canon_version, legacy_32, legacy_64)`."""
-    legacy_payload = json.dumps(parts, separators=(",", ":"), ensure_ascii=True).encode("ascii")
-    legacy_full = hmac.new(secret, legacy_payload, hashlib.sha256).hexdigest()
+_SHADOW_CANON_ERRORS = (ValueError, TypeError, RecursionError)
+_identity_mismatch_lock = threading.Lock()
+_identity_mismatch_hook_errors = 0
+
+
+def identity_mismatch_hook_error_count() -> int:
+    """Return cumulative count of swallowed identity `on_mismatch` hook errors."""
+    with _identity_mismatch_lock:
+        return _identity_mismatch_hook_errors
+
+
+def _legacy_hmac_full(secret: bytes, parts: list[str]) -> str:
+    payload = json.dumps(parts, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    return hmac.new(secret, payload, hashlib.sha256).hexdigest()
+
+
+def _canon_hmac_parts(
+    secret: bytes, parts: list[str], *, use_enforce: bool
+) -> tuple[str, bool]:
+    if use_enforce:
+        return domain_hmac(secret, "resident_identity", parts), False
+    try:
+        return domain_hmac(secret, "resident_identity", parts), False
+    except _SHADOW_CANON_ERRORS:
+        return "", True
+
+
+def _identity_hmac_drift(
+    secret: bytes, parts: list[str], legacy_full: str, canon_failed: bool
+) -> bool:
+    if canon_failed:
+        return True
+    try:
+        canon_parts = [canonical_str(part) for part in parts]
+    except _SHADOW_CANON_ERRORS:
+        return True
+    return not safe_compare_digest(legacy_full, _legacy_hmac_full(secret, canon_parts))
+
+
+def _notify_identity_mismatch(
+    callback: Callable[[DualDigestResult], None] | None,
+    result: DualDigestResult,
+) -> None:
+    global _identity_mismatch_hook_errors
+    if not result.mismatch or callback is None:
+        return
+    try:
+        callback(result)
+    except Exception:
+        with _identity_mismatch_lock:
+            _identity_mismatch_hook_errors += 1
+
+
+def compute_scoped_hmac_dual(
+    secret: bytes,
+    parts: list[str],
+    *,
+    dual_run: bool | None = None,
+    enforce: bool | None = None,
+    on_mismatch: Callable[[DualDigestResult], None] | None = None,
+) -> DualDigestResult:
+    """Shadow-safe dual HMAC for `resident_identity` (parity with `compute_dual_digest`)."""
+    use_enforce = is_canon_hash_enforce_enabled() if enforce is None else bool(enforce)
+    use_dual = is_canon_hash_dual_run_enabled() if dual_run is None else bool(dual_run)
+    legacy_full = _legacy_hmac_full(secret, parts)
+    canon_full, mismatch = "", False
+    if use_dual or use_enforce:
+        canon_full, canon_failed = _canon_hmac_parts(
+            secret, parts, use_enforce=use_enforce
+        )
+        mismatch = _identity_hmac_drift(secret, parts, legacy_full, canon_failed)
+    result = DualDigestResult(
+        domain="resident_identity",
+        legacy_digest=legacy_full,
+        canon_digest=canon_full,
+        active_digest=canon_full if use_enforce else legacy_full,
+        canon_version=CANON_VERSION if canon_full else "",
+        dual_run=use_dual,
+        enforce=use_enforce,
+        mismatch=mismatch,
+    )
+    _notify_identity_mismatch(on_mismatch, result)
+    return result
+
+
+def _hmac_scoped(
+    secret: bytes, parts: list[str]
+) -> tuple[str, str, str, str, str, str]:
+    """Возвращает `(active_id, active_full_64, canon_version, legacy_32, legacy_64, canon_64)`."""
+    dual = compute_scoped_hmac_dual(secret, parts)
+    legacy_full = dual.legacy_digest
     legacy_short = legacy_full[:32]
-    if is_canon_hash_enforce_enabled():
-        canon_full = domain_hmac(secret, "resident_identity", parts)
-        return canon_full, canon_full, CANON_VERSION, legacy_short, legacy_full
-    if is_canon_hash_dual_run_enabled():
-        canon_full = domain_hmac(secret, "resident_identity", parts)
-        return legacy_short, canon_full, CANON_VERSION, legacy_short, legacy_full
-    return legacy_short, legacy_full, "", legacy_short, legacy_full
+    canon_full = dual.canon_digest
+    if dual.enforce:
+        return (
+            canon_full,
+            canon_full,
+            dual.canon_version,
+            legacy_short,
+            legacy_full,
+            canon_full,
+        )
+    return (
+        legacy_short,
+        legacy_full,
+        dual.canon_version,
+        legacy_short,
+        legacy_full,
+        canon_full,
+    )
 
 
 def _legacy_identity_ids(identity: ResidentIdentity) -> tuple[str, str]:
@@ -121,15 +222,18 @@ def _legacy_identity_ids(identity: ResidentIdentity) -> tuple[str, str]:
 
 
 def _real_identity_ids(identity: ResidentIdentity, *, use_enforce: bool) -> tuple[str, ...]:
-    canon_ok = identity.canon_version == CANON_VERSION and len(identity.scoped_session_id_full) == 64
-    canon_64 = identity.scoped_session_id_full if canon_ok else ""
+    canon_ok = (
+        identity.canon_version == CANON_VERSION
+        and len(identity.canon_scoped_session_id) == 64
+    )
+    canon_64 = identity.canon_scoped_session_id if canon_ok else ""
     leg32, leg64 = _legacy_identity_ids(identity)
-    raw = (canon_64, leg32, leg64) if use_enforce else (leg32, leg64, canon_64, identity.scoped_session_id)
+    raw = (canon_64, leg32, leg64) if use_enforce else (leg32, leg64)
     return tuple(v for v in raw if v)
 
 
 def matches_scoped_session_id(stored_id: str, identity: ResidentIdentity, *, enforce: bool | None = None) -> bool:
-    """Dual-read сопоставление реальных ID (canon-64, legacy-32, legacy-64); никогда не матчит canon[:32]."""
+    """Dual-read сопоставление: `enforce=False` -> только legacy-32/64; `enforce=True` -> canon-64 + fallback legacy-32/64; никогда canon[:32]."""
     if not isinstance(stored_id, str) or not stored_id:  # pyright: ignore[reportUnnecessaryIsInstance]
         return False
     use_enforce = is_canon_hash_enforce_enabled() if enforce is None else bool(enforce)
@@ -170,8 +274,8 @@ def is_pck_v1_enabled() -> bool:
 def _zero_canon_identity(inputs: IdentityInputs, principal: str, conv: str, keyed: bool) -> ResidentIdentity:
     """Keyed Zero-Canon (kill-switch ON, валидный chat_id) либо 100% legacy эфемерная идентичность."""
     if keyed and is_zero_canon_keyed_resident_enabled():
-        sid, full, ver, leg32, leg64 = _hmac_scoped(inputs.secret, ["zc_v1", inputs.scope, principal, inputs.subagent_id, inputs.review_profile, conv])
-        return ResidentIdentity(principal, conv, False, "", inputs.turn_id, inputs.scope, inputs.subagent_id, sid, "zero_canon_keyed", full, ver, leg32, leg64)
+        sid, full, ver, leg32, leg64, canon64 = _hmac_scoped(inputs.secret, ["zc_v1", inputs.scope, principal, inputs.subagent_id, inputs.review_profile, conv])
+        return ResidentIdentity(principal, conv, False, "", inputs.turn_id, inputs.scope, inputs.subagent_id, sid, "zero_canon_keyed", full, ver, leg32, leg64, canon64)
     return _ephemeral_identity(inputs, principal, conv, "zero_canon_ephemeral")
 
 
@@ -182,8 +286,8 @@ def _no_chat_identity(inputs: IdentityInputs, principal: str) -> ResidentIdentit
     if not (pck_ok and is_pck_v1_enabled()):
         return _ephemeral_identity(inputs, principal, "", "missing_or_invalid_chat_id")
     pck = cast(str, raw_pck)
-    sid, full, ver, leg32, leg64 = _hmac_scoped(inputs.secret, ["pck_v1", inputs.scope, principal, inputs.subagent_id, inputs.review_profile, pck])
-    return ResidentIdentity(principal, "", False, derive_pck_digest(inputs.secret, pck), inputs.turn_id, inputs.scope, inputs.subagent_id, sid, "pck_v1_affinity", full, ver, leg32, leg64)
+    sid, full, ver, leg32, leg64, canon64 = _hmac_scoped(inputs.secret, ["pck_v1", inputs.scope, principal, inputs.subagent_id, inputs.review_profile, pck])
+    return ResidentIdentity(principal, "", False, derive_pck_digest(inputs.secret, pck), inputs.turn_id, inputs.scope, inputs.subagent_id, sid, "pck_v1_affinity", full, ver, leg32, leg64, canon64)
 
 
 def resolve_resident_identity(inputs: IdentityInputs) -> ResidentIdentity:
@@ -201,8 +305,8 @@ def resolve_resident_identity(inputs: IdentityInputs) -> ResidentIdentity:
         return _no_chat_identity(inputs, principal)
     raw_cache = inputs.request.get("prompt_cache_key")
     cache_key = derive_pck_digest(inputs.secret, raw_cache) if isinstance(raw_cache, str) and raw_cache else ""
-    sid, full, ver, leg32, leg64 = _hmac_scoped(inputs.secret, [inputs.scope, principal, inputs.subagent_id, conv])
-    return ResidentIdentity(principal, conv, False, cache_key, inputs.turn_id, inputs.scope, inputs.subagent_id, sid, "", full, ver, leg32, leg64)
+    sid, full, ver, leg32, leg64, canon64 = _hmac_scoped(inputs.secret, [inputs.scope, principal, inputs.subagent_id, conv])
+    return ResidentIdentity(principal, conv, False, cache_key, inputs.turn_id, inputs.scope, inputs.subagent_id, sid, "", full, ver, leg32, leg64, canon64)
 
 
 def _identity_config(adapter: Any) -> tuple[bytes, str, bool, bool]:
