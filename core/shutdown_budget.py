@@ -1,6 +1,7 @@
 """Ограниченная по времени остановка адаптеров и безопасная уборка при выходе."""
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -12,7 +13,8 @@ _DEFAULT_BUDGET_S = 20.0
 def _budget_from_env() -> float:
     raw = os.environ.get("BRIDGE_BACKEND_SHUTDOWN_BUDGET_S")
     try:
-        return float(raw) if raw else _DEFAULT_BUDGET_S
+        val = float(raw) if raw else _DEFAULT_BUDGET_S
+        return val if math.isfinite(val) and val >= 0.0 else _DEFAULT_BUDGET_S
     except (TypeError, ValueError):
         return _DEFAULT_BUDGET_S
 

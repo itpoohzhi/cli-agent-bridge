@@ -123,42 +123,47 @@ class _StdioMspTransport:
             time.sleep(0.01)
         return not self._group_alive(pgid)
 
-    def close(self) -> None:
-        if getattr(self, "_closed", False):
-            return
-        pgid = self._resolve_pgid()
-        if self._proc.poll() is not None:
-            if pgid is not None and self._group_alive(pgid):
-                self._signal_group(pgid, signal.SIGTERM, lambda: None)
-                if not self._wait_group_exit(pgid, min(0.25, max(0.0, self._timeout_s))):
-                    self._signal_group(pgid, signal.SIGKILL, lambda: None)
-                    if not self._wait_group_exit(pgid, 2.0):
-                        return
-            self._closed = True
-            return
-        self._signal_group(pgid, signal.SIGTERM, self._proc.terminate)
-        leader_timed_out = False
-        try:
-            self._proc.wait(timeout=self._timeout_s)
-        except subprocess.TimeoutExpired:
-            leader_timed_out = True
-        if leader_timed_out:
-            self._signal_group(pgid, signal.SIGKILL, self._proc.kill)
+    def _force_kill_group(
+        self,
+        pgid: int | None,
+        fallback: Callable[[], object],
+        *,
+        reap_leader: bool = True,
+        wait_group: bool = True,
+    ) -> None:
+        self._signal_group(pgid, signal.SIGKILL, fallback)
+        if reap_leader:
             try:
                 self._proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 pass
-            self._closed = True
+        if wait_group and pgid is not None:
+            self._wait_group_exit(pgid, 2.0)
+
+    def close(self) -> None:
+        if getattr(self, "_closed", False):
             return
-        if pgid is None or self._wait_group_exit(pgid, min(0.25, max(0.0, self._timeout_s))):
-            self._closed = True
-            return
-        self._signal_group(pgid, signal.SIGKILL, self._proc.kill)
+        pgid = self._resolve_pgid()
         try:
-            self._proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            pass
-        if self._wait_group_exit(pgid, 2.0):
+            if self._proc.poll() is not None:
+                if pgid is not None and self._group_alive(pgid):
+                    self._signal_group(pgid, signal.SIGTERM, lambda: None)
+                    if not self._wait_group_exit(pgid, min(0.25, max(0.0, self._timeout_s))):
+                        self._force_kill_group(pgid, lambda: None, reap_leader=False)
+                return
+            self._signal_group(pgid, signal.SIGTERM, self._proc.terminate)
+            leader_timed_out = False
+            try:
+                self._proc.wait(timeout=self._timeout_s)
+            except subprocess.TimeoutExpired:
+                leader_timed_out = True
+            if leader_timed_out:
+                self._force_kill_group(pgid, self._proc.kill, wait_group=False)
+                return
+            if pgid is None or self._wait_group_exit(pgid, min(0.25, max(0.0, self._timeout_s))):
+                return
+            self._force_kill_group(pgid, self._proc.kill)
+        finally:
             self._closed = True
     def _send(self, payload: dict[str, Any], deadline: float) -> None:
         if self._proc.stdin is None: raise MspError(-32001, "msp stdin closed")

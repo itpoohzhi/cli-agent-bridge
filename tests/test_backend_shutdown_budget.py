@@ -57,3 +57,11 @@ def test_shutdown_respects_total_timeout() -> None:
 
     assert elapsed < 0.6
     assert all(adapter.calls == 1 for adapter in adapters)
+
+
+def test_budget_from_env_rejects_nonfinite(monkeypatch) -> None:
+    from core import shutdown_budget
+
+    for raw in ("inf", "-inf", "nan", "-1", "bad"):
+        monkeypatch.setenv("BRIDGE_BACKEND_SHUTDOWN_BUDGET_S", raw)
+        assert shutdown_budget._budget_from_env() == shutdown_budget._DEFAULT_BUDGET_S

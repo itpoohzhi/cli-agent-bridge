@@ -260,3 +260,23 @@ def test_close_kills_grandchild_ignoring_sigterm_when_leader_already_dead(tmp_pa
         for pipe in (transport._proc.stdin, transport._proc.stdout):
             if pipe is not None:
                 pipe.close()
+
+
+def test_close_sets_closed_idempotent_when_group_survives_sigkill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _StdioMspTransport.__new__(_StdioMspTransport)
+    transport._closed = False
+    transport._timeout_s = 0.05
+    transport._pgid = 42424
+    calls: list[int] = []
+    proc = _make_mock_proc(pid=42424)
+    proc.poll.return_value = 0
+    transport._proc = proc
+    monkeypatch.setattr(transport, "_group_alive", lambda _p: True)
+    monkeypatch.setattr(transport, "_wait_group_exit", lambda _p, _t: False)
+    monkeypatch.setattr(transport, "_signal_group", lambda _p, sig, _fb: calls.append(int(sig)))
+    transport.close()
+    transport.close()
+    assert transport._closed is True
+    assert calls == [int(signal.SIGTERM), int(signal.SIGKILL)]
