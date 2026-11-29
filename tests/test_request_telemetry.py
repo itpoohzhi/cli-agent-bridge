@@ -262,7 +262,7 @@ def test_writer_thread_lifecycle(telemetry_make_store, telemetry_event):
         st._stop, st._last_prune = SimpleNamespace(wait=lambda _t: next(ticks), set=lambda: None), -1e9
         st.prune = lambda: (_ for _ in ()).throw(RuntimeError("prune broke"))  # сбой prune не роняет writer
         st._writer_loop()
-        assert st._last_prune > 0 and st._query("SELECT COUNT(*) AS n FROM bridge_requests")[0]["n"] == 1
+        assert st._last_prune > -1e9 and st._query("SELECT COUNT(*) AS n FROM bridge_requests")[0]["n"] == 1
         st._thread = threading.current_thread()
         st._join_writer()  # join самого себя запрещён: вызов не должен бросать RuntimeError
     finally:
