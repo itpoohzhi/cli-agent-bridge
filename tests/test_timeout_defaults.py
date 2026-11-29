@@ -200,7 +200,7 @@ def test_turn_deadline_defaults():
     except Exception:
         src = _src(ROOT / "core" / "stdio_resident" / "turn_deadlines.py")
         values = tuple(_assign_number(src, name) for name in names)
-    assert values == (720.0, 600.0, 1800.0)
+    assert values == (840.0, 600.0, 1800.0)
 
 
 def _stdio_pool_config_cls():

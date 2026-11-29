@@ -25,14 +25,14 @@ def _load_plist(path: Path) -> dict[str, Any]:
 
 
 def test_hub_plist_exit_timeout_is_valid() -> None:
-    """Hub launchd plist must declare integer ExitTimeOut >= 30 (expected 180)."""
+    """Hub launchd plist must declare integer ExitTimeOut >= 30 (expected 300)."""
     assert HUB_PLIST.is_file(), f"Missing hub plist: {HUB_PLIST}"
     plist = _load_plist(HUB_PLIST)
     assert "ExitTimeOut" in plist
     exit_timeout = plist["ExitTimeOut"]
     assert isinstance(exit_timeout, int) and not isinstance(exit_timeout, bool)
     assert exit_timeout >= 30
-    assert exit_timeout == 180
+    assert exit_timeout == 300
 
 
 def test_hub_plist_env_bridge_exit_timeout_matches_exit_timeout() -> None:

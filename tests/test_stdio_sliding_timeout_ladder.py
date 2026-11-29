@@ -95,10 +95,10 @@ def test_flag_off_preserves_legacy_deadlines() -> None:
 def test_flag_on_uses_timeout_ladder_defaults_not_truncated_by_pool_defaults() -> None:
     dl = _resolve_deadlines(StdioPoolConfig(), {}, now=100.0, environ={FLAG_TIMEOUT_LADDER: "true"})
     assert dl.policy is not None
-    assert dl.first_progress_deadline == pytest.approx(700.0)
+    assert dl.first_progress_deadline == pytest.approx(940.0)
     assert dl.idle_deadline == pytest.approx(700.0)
     assert dl.safety_deadline == pytest.approx(3700.0)
-    assert dl.next_timeout(100.0) == pytest.approx(600.0)
+    assert dl.next_timeout(100.0) == pytest.approx(840.0)
 
 
 def test_flag_on_survives_long_hidden_reasoning_and_slides_past_600s(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -122,14 +122,15 @@ def test_flag_on_survives_long_hidden_reasoning_and_slides_past_600s(monkeypatch
     res = mgr.execute_turn(_key(), "prompt", lambda: ["fake"], "/tmp")
     assert len(res.chunks) == 4
     assert clock[0] == pytest.approx(1320.0)
-    assert handle.seen_timeouts[0] == pytest.approx(600.0)
-    assert handle.seen_timeouts[1] == pytest.approx(600.0)
+    assert handle.seen_timeouts[0] == pytest.approx(840.0)
+    # после первого рассуждения на 120 с дедлайн = max(first 840, 120+idle 600) = 840 → остаток 720
+    assert handle.seen_timeouts[1] == pytest.approx(720.0)
 
 
 def test_flag_on_stderr_and_empty_frames_do_not_extend_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(FLAG_TIMEOUT_LADDER, "true")
     clock = [0.0]
-    # stderr and non-useful JSON lines must NOT shift first_progress_deadline (600s)
+    # stderr and non-useful JSON lines must NOT shift first_progress_deadline (840s)
     handle = _FakeClockHandle(
         [
             (250.0, LINE, "stderr noise", True),
@@ -142,7 +143,7 @@ def test_flag_on_stderr_and_empty_frames_do_not_extend_deadline(monkeypatch: pyt
     with pytest.raises(TurnTimeoutError, match="first_progress_timeout") as exc_info:
         _ = mgr.execute_turn(_key("no-progress"), "prompt", lambda: ["fake"], "/tmp")
     assert exc_info.value.timeout_kind == "first_progress"
-    assert handle.seen_timeouts == [pytest.approx(600.0), pytest.approx(350.0), pytest.approx(100.0)]
+    assert handle.seen_timeouts == [pytest.approx(840.0), pytest.approx(590.0), pytest.approx(340.0)]
 
 
 def test_flag_on_safety_cap_stops_infinite_stream(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -165,7 +166,7 @@ def test_flag_on_precedence_ctx_over_env_over_custom_cfg_over_ladder() -> None:
     dl_cfg = _resolve_deadlines(custom_cfg, {}, now=0.0, environ=env_base)
     assert dl_cfg.idle_s == pytest.approx(240.0)
     assert dl_cfg.safety_deadline == pytest.approx(1200.0)
-    assert dl_cfg.first_progress_deadline == pytest.approx(600.0)
+    assert dl_cfg.first_progress_deadline == pytest.approx(840.0)
 
     # Explicit env overrides custom cfg
     env_ov = {
@@ -244,7 +245,7 @@ def test_codex_v2_resolve_pool_aligns_ephemeral_slots_with_max_concurrent() -> N
 
 def test_zero_canon_proxy_timeout_follows_ladder_flag() -> None:
     assert _resolve_proxy_timeout_s(None, {}) == pytest.approx(180.0)
-    assert _resolve_proxy_timeout_s(None, {FLAG_TIMEOUT_LADDER: "true"}) == pytest.approx(600.0)
+    assert _resolve_proxy_timeout_s(None, {FLAG_TIMEOUT_LADDER: "true"}) == pytest.approx(840.0)
     assert _resolve_proxy_timeout_s(
         None, {FLAG_TIMEOUT_LADDER: "true", "HUB_ZERO_CANON_PROXY_TIMEOUT_S": "240"}
     ) == pytest.approx(240.0)
@@ -322,12 +323,13 @@ def test_record_useful_activity_kind_mapping() -> None:
     dl = _resolve_deadlines(StdioPoolConfig(), {}, now=0.0, environ={FLAG_TIMEOUT_LADDER: "true"})
     dl.record_useful(100.0, ActivityKind.KEEPALIVE)
     assert dl.has_progress is False
-    assert dl.next_timeout(100.0) == pytest.approx(500.0)
+    assert dl.next_timeout(100.0) == pytest.approx(740.0)
     dl.record_useful(100.0, ActivityKind.REASONING)
     assert dl.has_progress is True
-    assert dl.next_timeout(100.0) == pytest.approx(600.0)
-    dl.record_useful(200.0, ActivityKind.TOOL_CALLS)
-    assert dl.next_timeout(200.0) == pytest.approx(600.0)
+    # first_progress (840) шире idle (600): дедлайн монотонен и не сжимается после первого чанка
+    assert dl.next_timeout(100.0) == pytest.approx(740.0)
+    dl.record_useful(300.0, ActivityKind.TOOL_CALLS)
+    assert dl.next_timeout(300.0) == pytest.approx(600.0)
 
 
 def test_turn_total_300_clamps_first_progress_and_invalid_raises_config_error() -> None:
@@ -349,16 +351,17 @@ def test_turn_total_300_clamps_first_progress_and_invalid_raises_config_error() 
             _resolve_deadlines(StdioPoolConfig(), {"turn_total_timeout_s": bad_val}, now=0.0, environ={})
 
 
-def test_first_progress_601_720_721_boundaries_without_pool_idle_clamp() -> None:
+def test_first_progress_601_840_841_boundaries_without_pool_idle_clamp() -> None:
     dl = _resolve_deadlines(StdioPoolConfig(), {}, now=0.0, environ={})
-    assert dl.first_progress_deadline == pytest.approx(720.0)
-    assert dl.next_timeout(601.0) == pytest.approx(119.0)
-    with pytest.raises(TurnTimeoutError) as exc_720:
-        dl.next_timeout(720.0)
-    assert exc_720.value.code == "first_progress_timeout"
-    with pytest.raises(TurnTimeoutError) as exc_721:
-        dl.next_timeout(721.0)
-    assert exc_721.value.code == "first_progress_timeout"
+    assert dl.first_progress_deadline == pytest.approx(840.0)
+    assert dl.next_timeout(601.0) == pytest.approx(239.0)
+    assert dl.next_timeout(780.0) == pytest.approx(60.0)
+    with pytest.raises(TurnTimeoutError) as exc_840:
+        dl.next_timeout(840.0)
+    assert exc_840.value.code == "first_progress_timeout"
+    with pytest.raises(TurnTimeoutError) as exc_841:
+        dl.next_timeout(841.0)
+    assert exc_841.value.code == "first_progress_timeout"
 
 
 def test_turn_idle_timeout_priority_over_pool_idle_timeout() -> None:

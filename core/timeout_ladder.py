@@ -50,9 +50,9 @@ class TimeoutLadderConfig:
 
     enabled: bool = False
     connect_timeout_s: float = 10.0
-    first_event_timeout_s: float = 600.0
+    first_event_timeout_s: float = 840.0
     idle_timeout_s: float = 600.0
-    read_chunk_timeout_s: float = 600.0
+    read_chunk_timeout_s: float = 840.0
     safety_cap_s: float = 3600.0
     legacy_first_event_s: float = 300.0
     legacy_idle_s: float = 120.0

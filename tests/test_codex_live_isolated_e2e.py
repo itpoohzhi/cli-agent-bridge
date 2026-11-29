@@ -46,8 +46,10 @@ from tests._codex_l5_helpers import (  # noqa: E402
 def _assert_gpt62_policy_and_unknown_rejected(stand: IsolatedL5Stand) -> None:
     assert "gpt-6.2-sol" in rcc.FORBIDDEN_ALIAS_MODEL_IDS
     rcc.validate_no_forbidden_aliases(json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))["aliases"])
-    assert validate_codex_model_effort("gpt-6.2-sol", "high") == ("gpt-6.2-sol", "high")
-    assert validate_codex_model_effort("gpt-6.2-sol", None) == ("gpt-6.2-sol", "high")
+    assert "gpt-6.2-sol" in rcc.UNAVAILABLE_MODEL_IDS
+    with pytest.raises(CodexZeroCanonPolicyError, match="Unsupported Codex model"):
+        _ = validate_codex_model_effort("gpt-6.2-sol", "high")
+    assert validate_codex_model_effort("gpt-6.1-sol", None) == ("gpt-6.1-sol", "high")
     with pytest.raises(CodexZeroCanonPolicyError, match="Unsupported Codex model"):
         _ = validate_codex_model_effort("gpt-6.9-unsupported", "high")
     reqs_before = len(stand.upstream_reqs)

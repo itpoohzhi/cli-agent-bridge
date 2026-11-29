@@ -64,3 +64,34 @@ def test_agy_bridge_and_hub_launchd_plist_templates_breaker_and_fd_limits() -> N
     hub_hard = hub_plist.get("HardResourceLimits", {}).get("NumberOfFiles", 0)
     assert isinstance(hub_soft, int) and hub_soft >= 4096
     assert isinstance(hub_hard, int) and hub_hard >= 8192
+
+
+def test_hub_launchd_plist_soft_drain_and_timeout_ladder_contract() -> None:
+    """Пакет 1: ExitTimeOut>=300, явная лестница 840/600 и мягкий drain (270+20+10<=300)."""
+    plist: dict[str, Any] = plistlib.loads(
+        (ROOT / "deploy/launchd/com.user.dsh-hub.plist").read_bytes()
+    )
+    env: dict[str, str] = plist["EnvironmentVariables"]
+    assert plist["ExitTimeOut"] >= 300
+    assert env["BRIDGE_EXIT_TIMEOUT_S"] == "300"
+    expected = {
+        "BRIDGE_TIMEOUT_LADDER_ENABLED": "true",
+        "BRIDGE_TIMEOUT_FIRST_EVENT_S": "840",
+        "BRIDGE_TIMEOUT_IDLE_S": "600",
+        "BRIDGE_TIMEOUT_READ_CHUNK_S": "840",
+        "BRIDGE_TIMEOUT_SAFETY_CAP_S": "3600",
+        "BRIDGE_STDIO_FIRST_PROGRESS_TIMEOUT_S": "840",
+        "BRIDGE_STDIO_TURN_IDLE_TIMEOUT_S": "600",
+        "BRIDGE_DRAIN_TIMEOUT_S": "270",
+        "BRIDGE_DRAIN_SUBAGENT_GRACE_S": "180",
+        "BRIDGE_DRAIN_TAIL_S": "20",
+        "BRIDGE_DRAIN_MARGIN_S": "10",
+        "BRIDGE_SHUTDOWN_GRACE_S": "15.0",
+    }
+    for key, value in expected.items():
+        assert env.get(key) == value, key
+    drain_budget = sum(float(env[k]) for k in ("BRIDGE_DRAIN_TIMEOUT_S", "BRIDGE_DRAIN_TAIL_S", "BRIDGE_DRAIN_MARGIN_S"))
+    assert drain_budget <= plist["ExitTimeOut"]
+    assert float(env["BRIDGE_DRAIN_SUBAGENT_GRACE_S"]) < float(env["BRIDGE_DRAIN_TIMEOUT_S"])
+    # AbandonProcessGroup отложен в follow-up (safety-ревью): в этом PR не включается.
+    assert "AbandonProcessGroup" not in plist

@@ -4,8 +4,16 @@
 <dict>
 	<key>EnvironmentVariables</key>
 	<dict>
-		<key>BRIDGE_EXIT_TIMEOUT_S</key>
+		<key>BRIDGE_DRAIN_MARGIN_S</key>
+		<string>10</string>
+		<key>BRIDGE_DRAIN_SUBAGENT_GRACE_S</key>
 		<string>180</string>
+		<key>BRIDGE_DRAIN_TAIL_S</key>
+		<string>20</string>
+		<key>BRIDGE_DRAIN_TIMEOUT_S</key>
+		<string>270</string>
+		<key>BRIDGE_EXIT_TIMEOUT_S</key>
+		<string>300</string>
 		<key>BRIDGE_INVOKE_NORMALIZATION_ENABLED</key>
 		<string>true</string>
 		<key>BRIDGE_MAX_CONCURRENT</key>
@@ -14,8 +22,24 @@
 		<string>1024</string>
 		<key>BRIDGE_REPETITION_GUARD_ENABLED</key>
 		<string>true</string>
+		<key>BRIDGE_SHUTDOWN_GRACE_S</key>
+		<string>15.0</string>
+		<key>BRIDGE_STDIO_FIRST_PROGRESS_TIMEOUT_S</key>
+		<string>840</string>
+		<key>BRIDGE_STDIO_TURN_IDLE_TIMEOUT_S</key>
+		<string>600</string>
 		<key>BRIDGE_SUBAGENT_MAX_CONCURRENT</key>
 		<string>128</string>
+		<key>BRIDGE_TIMEOUT_FIRST_EVENT_S</key>
+		<string>840</string>
+		<key>BRIDGE_TIMEOUT_IDLE_S</key>
+		<string>600</string>
+		<key>BRIDGE_TIMEOUT_LADDER_ENABLED</key>
+		<string>true</string>
+		<key>BRIDGE_TIMEOUT_READ_CHUNK_S</key>
+		<string>840</string>
+		<key>BRIDGE_TIMEOUT_SAFETY_CAP_S</key>
+		<string>3600</string>
 		<key>HOME</key>
 		<string>__HOME__</string>
 		<key>PATH</key>
@@ -24,7 +48,7 @@
 		<string>128</string>
 	</dict>
 	<key>ExitTimeOut</key>
-	<integer>180</integer>
+	<integer>300</integer>
 	<key>HardResourceLimits</key>
 	<dict>
 		<key>NumberOfFiles</key>

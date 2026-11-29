@@ -283,7 +283,7 @@ def test_nonstream_first_progress_timeout_from_process_env(
     assert NonstreamConfig.from_env().first_progress_timeout_s == 300.0
 
 
-@pytest.mark.parametrize("configured, expected", [(None, "300"), ("451", "451")])
+@pytest.mark.parametrize("configured, expected", [(None, "840"), ("451", "451")])
 def test_start_sh_exports_nonstream_first_progress_timeout(
     monkeypatch: pytest.MonkeyPatch, configured: str | None, expected: str
 ) -> None:

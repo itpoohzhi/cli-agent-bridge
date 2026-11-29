@@ -411,18 +411,6 @@
       "quota_group": "openai-codex",
       "status": "quarantine"
     },
-    "gpt-6.2-sol": {
-      "alternates": [],
-      "efforts_proven": [],
-      "family": "OpenAI",
-      "family_source": "prefix",
-      "history": [],
-      "in_fleet": true,
-      "provider": "codex",
-      "quorum_eligible": false,
-      "quota_group": "openai-codex",
-      "status": "quarantine"
-    },
     "iceman-free": {
       "alternates": [],
       "efforts_proven": [],

@@ -69,7 +69,7 @@ def _drain_grace_from_env() -> float:
 RETRY_AFTER_S: int = DEFAULT_RETRY_AFTER_S
 ORPHAN_SIGTERM_GRACE_S: float = _safe_env_float("BRIDGE_ORPHAN_SIGTERM_GRACE_S", 1.0)
 MAX_KEEPALIVE_INTERVAL_S: float = 10.0
-DEFAULT_DRAIN_SUBAGENT_GRACE_S: float = _safe_env_float("BRIDGE_DRAIN_SUBAGENT_GRACE_S", 5.0)
+DEFAULT_DRAIN_SUBAGENT_GRACE_S: float = 60.0
 KEEPALIVE_INTERVAL_S: float = 5.0
 RESERVED_INTERACTIVE_SLOTS: int = 2
 QUEUE_TIMEOUT_S: float = 15.0
@@ -608,7 +608,7 @@ class HubLifecycleManager:
                         if getattr(t, "is_subagent", False) or getattr(t, "subagent_id", None)
                     ]
                     if subagents:
-                        subagent_grace = min(DEFAULT_DRAIN_SUBAGENT_GRACE_S, max(0.0, deadline - time.monotonic()))
+                        subagent_grace = min(_safe_env_float("BRIDGE_DRAIN_SUBAGENT_GRACE_S", DEFAULT_DRAIN_SUBAGENT_GRACE_S), max(0.0, deadline - time.monotonic()))
                         self._log(
                             f"drain_subagents_grace_start count={len(subagents)} grace_s={subagent_grace:.1f}"
                         )

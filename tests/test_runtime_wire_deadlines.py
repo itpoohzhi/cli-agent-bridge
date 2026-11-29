@@ -61,9 +61,9 @@ def test_keepalive_and_empty_never_reset_deadline_or_satisfy_first_progress(monk
     _forbid_io(monkeypatch)
     dl = build_turn_deadlines(StdioPoolConfig(), {}, now=0.0, environ={})
     handle = _FakeClockHandle([
-        (300.0, "LINE", "KEEPALIVE"),
-        (300.0, "STDERR", "heartbeat"),
-        (200.0, "LINE", "DONE"),
+        (400.0, "LINE", "KEEPALIVE"),
+        (400.0, "STDERR", "heartbeat"),
+        (100.0, "LINE", "DONE"),
     ])
     with pytest.raises(DeadlineTurnTimeoutError) as exc_info:
         list(_stream_plain(_FakeDriver(), handle, {}, dl, now_fn=lambda: handle.now))
@@ -86,14 +86,18 @@ def test_nfr_231_sample_replay_zero_turn_timeouts_at_max_541_8s(monkeypatch: pyt
     assert timeouts == 0
 
 
-def test_first_progress_601_survives_720_721_fail_and_float_backcompat(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_first_progress_601_780_survive_840_841_fail_and_float_backcompat(monkeypatch: pytest.MonkeyPatch) -> None:
     _forbid_io(monkeypatch)
     dl_ok = build_turn_deadlines(StdioPoolConfig(), {}, now=0.0, environ={})
     h_601 = _FakeClockHandle([(601.0, "LINE", "DONE")])
     chunks = list(_stream_plain(_FakeDriver(), h_601, {}, dl_ok, now_fn=lambda: h_601.now))
     assert chunks[-1].text == "ok"
 
-    for t in (720.0, 721.0):
+    h_780 = _FakeClockHandle([(780.0, "LINE", "DONE")])
+    dl_780 = build_turn_deadlines(StdioPoolConfig(), {}, now=0.0, environ={})
+    assert list(_stream_plain(_FakeDriver(), h_780, {}, dl_780, now_fn=lambda: h_780.now))[-1].text == "ok"
+
+    for t in (840.0, 841.0):
         dl_fail = build_turn_deadlines(StdioPoolConfig(), {}, now=0.0, environ={})
         h_fail = _FakeClockHandle([(t, "LINE", "DONE")])
         with pytest.raises(DeadlineTurnTimeoutError):
