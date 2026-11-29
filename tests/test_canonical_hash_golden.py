@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -203,11 +204,23 @@ def test_defect5_compact_utf8_and_tool_call_arg_key_order() -> None:
     assert _canon_v1_item_digest(item_a) == _canon_v1_item_digest(item_b)
 
 
-def test_normalize_cwd_tmp_vs_private_tmp_and_fail_closed() -> None:
+def test_normalize_cwd_tmp_vs_private_tmp_and_fail_closed(tmp_path: Path) -> None:
     assert normalize_cwd("") == ""
     assert normalize_cwd("   ") == ""
-    assert normalize_cwd("/tmp") == normalize_cwd("/private/tmp")
-    assert normalize_cwd("  /tmp/./sub/../sub/ ") == normalize_cwd("/private/tmp/sub")
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    link_dir = tmp_path / "link"
+    link_dir.symlink_to(real_dir)
+    assert normalize_cwd(str(link_dir)) == normalize_cwd(str(real_dir))
+    assert normalize_cwd(f"{link_dir}/") == normalize_cwd(str(real_dir))
+    assert normalize_cwd(f"  {link_dir}/./sub/../sub/ ") == normalize_cwd(
+        f"{real_dir}/sub"
+    )
+    if os.path.realpath("/tmp") == os.path.realpath("/private/tmp"):
+        assert normalize_cwd("/tmp") == normalize_cwd("/private/tmp")
+        assert normalize_cwd("  /tmp/./sub/../sub/ ") == normalize_cwd(
+            "/private/tmp/sub"
+        )
     assert normalize_cwd("/tmp") == os.path.realpath("/tmp")
     for bad in ("/tmp/\x00bad", "/tmp/bad\n", "/tmp/\ud800"):
         with pytest.raises(ValueError):
