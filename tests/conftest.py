@@ -237,7 +237,12 @@ def isolated_gateway_policy(
         monkeypatch.setattr(srv, "_MODEL_NOTES_FILTER", srv.ModelNotesFilter(tmp_path / "notes.md"))
     monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(tmp_path / "dynamic.json"))
     monkeypatch.setenv("CLAUDE_P_BRIDGE_DYNAMIC_CONFIG_PATH", str(tmp_path / "claude_p_dynamic.json"))
+    # Реестр потомков хаба: тесты не пишут в рабочий workspace/state/children.json стенда.
+    monkeypatch.setenv("BRIDGE_CHILDREN_STATE_DIR", str(tmp_path.parent / f"{tmp_path.name}-children-state"))
     yield
+    from core import proc_groups  # `shutdown_hub_children` блокирует spawn: не переносить блок в соседние тесты
+
+    proc_groups.spawn_registered.set_blocked(False)  # type: ignore[attr-defined]
 
 
 @pytest.fixture(autouse=True)

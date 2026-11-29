@@ -32,6 +32,7 @@ from urllib.parse import unquote, urlsplit
 from core import backend_routing_models as _routing_models
 from core.backend_params import validate_backend_params
 from core.effort_policy import EFFORT_LEVELS as _RANKED_EFFORT_LEVELS
+from core.stdio_resident.parallel_reap import map_parallel
 from core.route_attempts import ALLOWED_FAILOVER_STATUSES
 from core.routing_contract import FleetViolation as FleetViolation
 
@@ -913,11 +914,5 @@ class AdapterRegistry:
         return sum(a.max_concurrent for a in self._adapters.values())
 
     def shutdown(self, exclude: tuple = ()) -> None:
-        """Остановить адаптеры (кроме `exclude` по id); сбой одного не мешает остальным."""
-        for adapter in list(self._adapters.values()):
-            if adapter.id in exclude:
-                continue
-            try:
-                adapter.shutdown()
-            except Exception:  # noqa: BLE001 - остановка best-effort, остальные адаптеры идут дальше
-                pass
+        """Остановить адаптеры параллельно (кроме `exclude` по id); сбой одного не мешает остальным."""
+        _ = map_parallel(lambda a: a.shutdown(), [a for a in self._adapters.values() if a.id not in exclude], quiet=True)

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import IO, cast, final
 
+from core.child_registry import register_child, unregister_child
 from core.claude_zero_canon import build_claude_zero_canon_flags
 from core.stdio_resident.claude_driver import ClaudeStreamJsonDriver
 from core.stdio_resident.demand_standby_pool import DemandStandbyPool, load_dynamic_config
@@ -23,7 +24,7 @@ from core.stdio_resident.standby_pool_fsm import ProfileKey, StandbyAdapter, par
 from core.zero_canon_fs import read_gigarc_bool, resolve_hub_dynamic_config
 
 __all__ = ("BACKEND_ID", "EXCLUDE_DYNAMIC_PROMPT_ENV_KEY", "ClaudeRunRequest", "ClaudeStandbyAdapter", "ClaudeWarmHandle",
-           "acquire_claude_run_proc", "encode_claude_stdin_prompt")
+           "acquire_claude_run_proc", "encode_claude_stdin_prompt", "shutdown_claude_standby_pool")
 _log = logging.getLogger(__name__)
 BACKEND_ID = "claude-p-bridge"
 EXCLUDE_DYNAMIC_PROMPT_ENV_KEY = "BRIDGE_CLAUDE_ZC_EXCLUDE_DYNAMIC_SYSTEM_PROMPT_SECTIONS"
@@ -94,12 +95,15 @@ class ClaudeStandbyAdapter:
             if profile.is_zero_canon:
                 root, cwd = _make_private_dirs()
                 env = self._driver.build_zero_canon_env(_filter_zc_env(env), root)
-            proc = subprocess.Popen(self._argv(profile), cwd=cwd or None, env=env, stdin=subprocess.PIPE,
+            argv = self._argv(profile)
+            proc = subprocess.Popen(argv, cwd=cwd or None, env=env, stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         except (OSError, ValueError) as exc:
             shutil.rmtree(root, ignore_errors=True)
             raise RuntimeError("claude_standby_spawn_failed") from exc
-        handle = ClaudeWarmHandle(proc, profile, root, cwd, _pgid_of(proc), get_process_start_time(proc.pid))
+        start = get_process_start_time(proc.pid)
+        register_child(proc.pid, proc.pid, argv[0], start)  # сразу после Popen: переживает SIGKILL хаба
+        handle = ClaudeWarmHandle(proc, profile, root, cwd, _pgid_of(proc), start)
         try:  # процесс ждёт 1-е user-сообщение на stdin; мгновенное завершение = провал спавна
             _ = proc.wait(timeout=max(0.0, min(self._settle_s, timeout_s)))
         except subprocess.TimeoutExpired:
@@ -114,7 +118,8 @@ class ClaudeStandbyAdapter:
         return handle
     def dispose(self, handle: ClaudeWarmHandle) -> None:
         try:
-            _ = terminate_process_group(handle.proc, handle.pgid, handle.start_time, cancel_grace_s=2.0)
+            if terminate_process_group(handle.proc, handle.pgid, handle.start_time, cancel_grace_s=2.0):
+                unregister_child(handle.proc.pid, start=handle.start_time)
         finally:
             try:
                 for stream in (handle.proc.stdin, handle.proc.stdout, handle.proc.stderr):
@@ -172,6 +177,13 @@ def _get_pool() -> DemandStandbyPool:
             _ = atexit.register(pool.drain_and_shutdown)
             _pool = pool
         return _pool
+def shutdown_claude_standby_pool(timeout_s: float | None = None) -> int:
+    """Гасит все warm-слоты (no-op без созданного пула); возвращает число убитых handle."""
+    with _pool_lock:
+        pool = _pool
+    if pool is None:
+        return 0
+    return pool.drain_and_shutdown() if timeout_s is None else pool.drain_and_shutdown(timeout_s)
 def _req_digest(req: ClaudeRunRequest) -> str:
     env = req.child_env if req.child_env is not None else os.environ
     f3_bit = str(_exclude_dynamic_system_prompt_sections())  # THREAT-004: смена kill-switch меняет поколение слота

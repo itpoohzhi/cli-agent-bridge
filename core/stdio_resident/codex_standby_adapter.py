@@ -5,6 +5,7 @@ Zero-Canon слот живёт в чистом `zc-codex-*` HOME (0o700) с allo
 """
 from __future__ import annotations
 
+import atexit
 import logging
 import os
 import shutil
@@ -154,7 +155,17 @@ def get_codex_standby_pool() -> DemandStandbyPool:
     with _pool_lock:
         if _pool is None:
             _pool = DemandStandbyPool({_BACKEND_ID: CodexStandbyAdapter()})
+            _ = atexit.register(shutdown_codex_standby_pool)
         return _pool
+
+
+def shutdown_codex_standby_pool(timeout_s: float | None = None) -> int:
+    """Гасит все warm-слоты (no-op без созданного пула); возвращает число убитых handle."""
+    with _pool_lock:
+        pool = _pool
+    if pool is None:
+        return 0
+    return pool.drain_and_shutdown() if timeout_s is None else pool.drain_and_shutdown(timeout_s)
 
 
 def set_codex_standby_pool(pool: DemandStandbyPool | None) -> DemandStandbyPool | None:

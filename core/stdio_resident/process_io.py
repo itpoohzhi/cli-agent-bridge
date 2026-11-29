@@ -13,11 +13,9 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import BinaryIO, Final
 
-from .process_reaper import (
-    get_pgid_rss_bytes,
-    get_process_start_time,
-    terminate_process_group,
-)
+from core.child_registry import finalize_group_close, register_child
+
+from .process_reaper import get_pgid_rss_bytes, get_process_start_time, terminate_process_group
 
 DEFAULT_FRAME_MAX_BYTES: Final[int] = 4_194_304
 DEFAULT_STDOUT_QUEUE_BYTES: Final[int] = 4_194_304
@@ -80,9 +78,7 @@ def _env_positive_int(keys: tuple[str, ...], default: int) -> int:
     return default
 
 
-def _resolve_bounds(
-    max_output_bytes: int | None, limits: Mapping[str, int]
-) -> tuple[int, int, int]:
+def _resolve_bounds(max_output_bytes: int | None, limits: Mapping[str, int]) -> tuple[int, int, int]:
     extra = set(limits) - _LIMIT_KEYS
     if extra:
         raise TypeError(f"unexpected limit keyword(s): {sorted(extra)}")
@@ -163,6 +159,7 @@ class ResidentProcessHandle:
                 proc.kill()
             raise StdioIoError("process output pipes were not created")
         handle = cls(proc, max_output_bytes=max_output_bytes, **limits)
+        register_child(proc.pid, proc.pid, argv[0], handle._start_time)  # переживает SIGKILL хаба
         for target, stream, suffix in (
             (handle._read_stdout, stdout, "out"),
             (handle._read_stderr, stderr, "err"),
@@ -278,6 +275,7 @@ class ResidentProcessHandle:
         finally:
             self._closed = True
             self._queue.put(None)
+            finalize_group_close(self.proc, self.pid, self._start_time, self._pgid_dead)
             for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
                 if stream is not None:
                     with suppress(OSError, ValueError):

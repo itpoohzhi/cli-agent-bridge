@@ -9,7 +9,9 @@ output_schema_bypass_msp|flag_off` (VER-009), `live_smoke` (VER-012,
 from __future__ import annotations
 import json
 import os
+import signal
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -135,29 +137,28 @@ def test_retryable_storm_stops_after_exactly_one_retry() -> None:
     with pytest.raises(mod.MspError):
         registry2.read_usage("s1")  # retry ровно один и только в run_turn
     assert peer2.count("usage/read") == 1
-class FakeProc:
-    """Процесс serve: умеет игнорировать SIGTERM до SIGKILL."""
-    def __init__(self, ignore_term: bool) -> None:
-        self.ignore_term, self.signals = ignore_term, []
-    def poll(self) -> None:
-        return None
-    def terminate(self) -> None:
-        self.signals.append("term")
-    def wait(self, timeout: float | None = None) -> int:
-        if self.ignore_term:
-            raise subprocess.TimeoutExpired("muse serve", timeout or 0)
-        return 0
-    def kill(self) -> None:
-        self.signals.append("kill")
+def _spawn_serve(ignore_term: bool) -> subprocess.Popen[bytes]:
+    """Реальный лидер сессии (как `muse serve` в транспорте): умеет игнорировать SIGTERM до SIGKILL."""
+    code = ("import signal, sys, time\n" + ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_term else "")
+            + "print('ready', flush=True)\ntime.sleep(60)\n")
+    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, start_new_session=True)
+    assert proc.stdout is not None and proc.stdout.readline().strip() == b"ready"  # хэндлер установлен
+    return proc
 def test_warm_stdio_sigkill_fallback_when_sigterm_ignored() -> None:
     transport = _bare_transport([])
-    stubborn, polite = FakeProc(ignore_term=True), FakeProc(ignore_term=False)
-    transport._proc, transport._timeout_s = stubborn, 0.01
-    transport.close()
-    assert stubborn.signals == ["term", "kill"]  # bounded SIGTERM drain -> SIGKILL
-    transport._proc = polite
-    transport.close()
-    assert polite.signals == ["term"]
+    stubborn, polite = _spawn_serve(True), _spawn_serve(False)
+    try:
+        transport._proc, transport._timeout_s = stubborn, 0.3
+        transport.close()
+        assert stubborn.returncode == -signal.SIGKILL  # bounded SIGTERM drain -> SIGKILL всей PGID
+        transport._proc = polite
+        transport.close()
+        assert polite.returncode == -signal.SIGTERM
+    finally:
+        for proc in (stubborn, polite):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
 def test_vacate_drains_despite_leave_failure_then_reinitializes() -> None:
     mod = _warm()
     peers: list[FakeTransport] = []
