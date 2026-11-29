@@ -23,9 +23,9 @@ def test_neuralwatt_standard_manifest_loaded_and_valid() -> None:
     assert m.priority == 5
     assert m.routing.weight == 100
     assert m.owned_by == "neuralwatt"
-    assert m.limits.max_concurrent == 2
+    assert m.limits.max_concurrent == 5
     assert m.limits.quota_group == "neuralwatt"
-    assert m.limits.timeout_s == 300
+    assert m.limits.timeout_s == 900
     # Единый активный OpenCode Go остаётся включённым failover-резервом (weight 0)
     assert by_id["opencode-go"].enabled is True
     assert by_id["opencode-go"].routing.weight == 0
@@ -42,13 +42,13 @@ def test_neuralwatt_standard_100_percent_routing_and_failover_order() -> None:
     backend = fleet["backends"]["neuralwatt"]
     assert backend["base_url"] == "http://127.0.0.1:10830/neuralwatt/v1"
     assert backend["api_key_env"] == "NEURALWATT_API_KEY"
-    assert backend["max_concurrent"] == 2
+    assert backend["max_concurrent"] == 5
 
     models_by_id = {m["id"]: m for m in fleet["models"]}
     ds = models_by_id["deepseek-v4.1-flash"]
     assert ds["backend"] == "neuralwatt"
     assert ds["name"] == "DeepSeek V4.1 Flash (NeuralWatt)"
-    assert ds["efforts"] == ["off", "low", "high", "max"]
+    assert ds["efforts"] == ["off", "low", "high", "xhigh", "max"]
     assert ds["default_effort"] == "high"
     assert ds["context_window"] == 1048560
     assert ds["max_tokens"] == 393216
@@ -79,3 +79,129 @@ def test_compile_from_disk_accepts_neuralwatt_and_flex_together() -> None:
     assert "neuralwatt-flex" in res.fleet["backends"]
     ds_entry = next(m for m in res.fleet["models"] if m["id"] == "deepseek-v4.1-flash")
     assert ds_entry["backend"] == "neuralwatt"
+
+
+def test_deepseek_public_card_advertises_393216_and_xhigh_without_internal_gate() -> None:
+    import server
+
+    assert "deepseek-v4.1-flash" not in server.INTERNAL_MODEL_IDS
+    assert "deepseek-v4.1-flash-free" in server.INTERNAL_MODEL_IDS
+    card = next(c for c in server._build_models_list() if c["id"] == "deepseek-v4.1-flash")
+    assert card["max_output_tokens"] == 393216
+    fields = server.resolve_model_effort_fields("deepseek-v4.1-flash", server._effort_specs())
+    assert fields is not None
+    assert tuple(fields.supported_efforts) == ("off", "low", "high", "xhigh", "max")
+    assert server._resolve_model_alias("deepseek-v4.1-flash-xhigh", server.FLEET["models"]) == (
+        "deepseek-v4.1-flash",
+        "xhigh",
+    )
+
+
+def test_strip_zero_temperature_for_deepseek_reasoning_only() -> None:
+    from core.param_adapter import strip_zero_temperature_for_reasoning
+
+    # Active reasoning (explicit high/xhigh/max or default) strips temperature <= 0.0
+    for effort in ("low", "high", "xhigh", "max", None):
+        body = {"model": "deepseek-v4.1-flash", "temperature": 0.0}
+        if effort is not None:
+            body["reasoning_effort"] = effort
+        out = strip_zero_temperature_for_reasoning(body, "deepseek-v4.1-flash", logical_effort=effort)
+        assert "temperature" not in out
+        assert body["temperature"] == 0.0  # input not mutated
+
+    # Positive temperature preserved
+    kept_pos = strip_zero_temperature_for_reasoning(
+        {"model": "deepseek-v4.1-flash", "reasoning_effort": "high", "temperature": 0.6},
+        "deepseek-v4.1-flash",
+        logical_effort="high",
+    )
+    assert kept_pos["temperature"] == 0.6
+
+    # Reasoning off preserves temperature=0.0 (each marker tested independently)
+    for body, logical in (
+        ({"model": "deepseek-v4.1-flash", "reasoning_effort": "none", "temperature": 0.0}, None),
+        ({"model": "deepseek-v4.1-flash", "reasoning_effort": "off", "temperature": 0.0}, None),
+        ({"model": "deepseek-v4.1-flash", "thinking": {"type": "disabled"}, "temperature": 0.0}, None),
+        ({"model": "deepseek-v4.1-flash", "thinking": {"enabled": False}, "temperature": 0.0}, None),
+        ({"model": "deepseek-v4.1-flash", "chat_template_kwargs": {"enable_thinking": False}, "temperature": 0.0}, None),
+        ({"model": "deepseek-v4.1-flash", "temperature": 0.0}, "off"),
+    ):
+        kept = strip_zero_temperature_for_reasoning(body, "deepseek-v4.1-flash", logical_effort=logical)
+        assert kept["temperature"] == 0.0, (body, logical)
+
+    # Non-NeuralWatt failover (opencode-go) preserves temperature=0.0
+    kept_go = strip_zero_temperature_for_reasoning(
+        {"model": "deepseek-v4.1-flash", "reasoning_effort": "high", "temperature": 0.0},
+        "deepseek-v4.1-flash",
+        logical_effort="high",
+        backend_id="opencode-go",
+    )
+    assert kept_go["temperature"] == 0.0
+
+    # Other models untouched
+    kept_other = strip_zero_temperature_for_reasoning(
+        {"model": "gpt-6.1-sol", "reasoning_effort": "high", "temperature": 0.0},
+        "gpt-6.1-sol",
+        logical_effort="high",
+    )
+    assert kept_other["temperature"] == 0.0
+
+
+def test_manifest_and_legacy_dispatch_strip_zero_temp_symmetrically() -> None:
+    from types import SimpleNamespace
+
+    from core import manifest_dialect_dispatch as mdd
+
+    nw_params = {
+        "effort_field": "reasoning_effort",
+        "effort_map": {"off": {"reasoning_effort": "none"}},
+        "adaptive_whitelist": ["reasoning_effort", "temperature", "top_p"],
+        "strip_always": ["thinking"],
+    }
+    adapter = SimpleNamespace(adapter_id="neuralwatt", config={"params": nw_params})
+    handler = SimpleNamespace(headers={})
+
+    for fn in (
+        lambda prep, req: mdd._apply_manifest_dialect(
+            prep,
+            SimpleNamespace(model={"backend": "neuralwatt"}, model_id="deepseek-v4.1-flash", request=req, alias_effort=None, handler=handler),
+            SimpleNamespace(request=req),
+            adapter,
+            nw_params,
+        ),
+        lambda prep, req: mdd._apply_legacy_passthrough_transforms(
+            prep,
+            SimpleNamespace(model={"backend": "neuralwatt"}, model_id="deepseek-v4.1-flash", request=req, alias_effort=None, handler=handler),
+            SimpleNamespace(request=req),
+            adapter,
+        ),
+    ):
+        req_high = {"model": "deepseek-v4.1-flash", "reasoning_effort": "xhigh", "temperature": 0.0}
+        out_high = fn(dict(req_high), req_high)
+        assert "temperature" not in out_high
+
+        req_off = {"model": "deepseek-v4.1-flash", "thinking": {"type": "disabled"}, "temperature": 0.0}
+        out_off = fn(dict(req_off), req_off)
+        assert out_off["temperature"] == 0.0
+
+
+def test_neuralwatt_concurrency_quota_invariants() -> None:
+    loaded = load_manifests(providers_dir(), ADAPTER_KINDS)
+    by_id = {m.provider_id: m for m in loaded.manifests}
+    nw = by_id["neuralwatt"].limits.max_concurrent
+    nw_flex = by_id["neuralwatt-flex"].limits.max_concurrent
+    # floor=15 (Standard lane: bridge + 3 CLI + 6 DSH + 1 ARL); burst_ceiling=20 (combined)
+    assert nw + 3 + 6 + 1 <= 15
+    assert nw + nw_flex + 3 + 6 + 1 <= 20
+
+
+def test_fleet_max_tokens_cache_does_not_poison_on_parse_error(tmp_path: Path, monkeypatch) -> None:
+    import server
+
+    bad = tmp_path / "fleet.json"
+    bad.write_text("{broken-json", encoding="utf-8")
+    monkeypatch.setattr(server, "FLEET_PATH", bad)
+    monkeypatch.setattr(server, "_FLEET_MAX_TOKENS_CACHE", (None, {}))
+    assert server._fleet_max_tokens_map() == {}
+    assert server._FLEET_MAX_TOKENS_CACHE == (None, {})
+    assert server._model_max_output_tokens({}, "deepseek-v4.1-flash") == server.MAX_OUTPUT_TOKENS

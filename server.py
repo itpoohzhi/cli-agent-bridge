@@ -653,10 +653,51 @@ PROVIDER_SCOPES: dict[str, tuple[str, ...]] = {
     "opencode": ("opencode-zen-bridge",),
 }
 
-INTERNAL_MODEL_IDS = ("deepseek-v4.1-flash", "deepseek-v4.1-flash-free")
+INTERNAL_MODEL_IDS = ("deepseek-v4.1-flash-free",)
 _INTERNAL_KEY_HEADER = "X-Internal-Service-Key"
 _INTERNAL_SERVICE_KEY = os.environ.get("INTERNAL_SERVICE_KEY", "")
 MAX_OUTPUT_TOKENS = int(os.environ.get("BRIDGE_MAX_OUTPUT_TOKENS", "64000"))
+
+
+_FLEET_MAX_TOKENS_CACHE: tuple[Any, dict[str, int]] = (None, {})
+
+
+def _fleet_max_tokens_map() -> dict[str, int]:
+    """Кэшированная карта `model_id -> max_tokens` из сырого fleet.json."""
+    global _FLEET_MAX_TOKENS_CACHE
+    try:
+        st = FLEET_PATH.stat()
+        key = (str(FLEET_PATH), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    if _FLEET_MAX_TOKENS_CACHE[0] != key:
+        mapping: dict[str, int] = {}
+        try:
+            raw = json.loads(FLEET_PATH.read_text(encoding="utf-8"))
+            for item in raw.get("models", []):
+                mid = item.get("id")
+                mt = item.get("max_tokens")
+                if isinstance(mid, str) and isinstance(mt, int) and not isinstance(mt, bool) and mt > 0:
+                    mapping[mid] = mt
+            _FLEET_MAX_TOKENS_CACHE = (key, mapping)
+        except (OSError, ValueError, AttributeError) as exc:
+            _log(f"warn fleet_max_tokens_map_parse_failed err={exc}")
+            return {}
+    return _FLEET_MAX_TOKENS_CACHE[1]
+
+
+def _model_max_output_tokens(model_entry: Any, model_id: str) -> int:
+    """Пер-модельный `max_tokens` из записи или сырого fleet.json; фолбэк — `MAX_OUTPUT_TOKENS`."""
+    raw = (
+        model_entry.get("max_tokens")
+        if isinstance(model_entry, dict)
+        else getattr(model_entry, "max_tokens", None)
+    )
+    if not (isinstance(raw, int) and not isinstance(raw, bool) and raw > 0):
+        raw = _fleet_max_tokens_map().get(model_id)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return MAX_OUTPUT_TOKENS
 MULTIMODAL_MODELS = (
     "gpt-6.1-sol",
     "gemini-4-argon",
@@ -831,7 +872,7 @@ def _build_models_list(
             "created": 0,
             "context_window": context_window,
             "context_length": context_window,
-            "max_output_tokens": MAX_OUTPUT_TOKENS,
+            "max_output_tokens": _model_max_output_tokens(m, mid),
             "modalities": _model_modalities(m, mid),
             "supports_thinking": True,
             "supported_reasoning_efforts": ["low", "medium", "high"],
@@ -882,7 +923,7 @@ def _build_models_list(
             "created": 0,
             "context_window": context_window,
             "context_length": context_window,
-            "max_output_tokens": MAX_OUTPUT_TOKENS,
+            "max_output_tokens": _model_max_output_tokens(m, base_id),
             "modalities": _model_modalities(m, base_id),
             "supports_thinking": True,
             "supported_reasoning_efforts": ["low", "medium", "high"],
