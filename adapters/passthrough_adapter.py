@@ -297,17 +297,8 @@ class PassthroughLimits:
         """Лимиты из окружения; нечисловое и неположительное значение -> default."""
         env = os.environ if environ is None else environ
         import logging
-        from core.stream_resilience_runtime import read_passthrough_timeout_overrides
-        _pt_log = logging.getLogger(__name__)
-        overrides, broken = read_passthrough_timeout_overrides(env)
-        if broken:
-            _pt_log.warning("passthrough_dynamic_config_corrupt: ignoring snapshot, falling back to env/defaults")
-        pt_env: dict[str, str] = dict(env)
-        # Приоритет совпадает со StreamResilienceConfig и DynamicFlagSource: dynamic_config.json > env > ladder > default.
-        for env_key, raw_val in overrides.items():
-            if env.get(env_key):
-                _pt_log.warning("passthrough_dynamic_config_overrides_env: key=%s", env_key)
-            pt_env[env_key] = raw_val
+        from core.passthrough_override_warning import apply_passthrough_timeout_overrides
+        pt_env = apply_passthrough_timeout_overrides(env, logging.getLogger(__name__))
         ns = NonstreamConfig.from_env(env)
         pi, pf, bi = _positive_int, _positive_float, _bounded_int
         try:

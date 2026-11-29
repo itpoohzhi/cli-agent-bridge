@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from core import defaults as D
+from core.hash_dual_run import apply_hash_telemetry_defaults, begin_hash_mismatch_scope
 from core.http_accept import attach_admission_telemetry
 from core.telemetry_usage import extract_usage, tail_limit
 from core.telemetry_util import as_int, as_str, first_truthy, header_value, origin_allowed
@@ -137,6 +138,7 @@ class TelemetryHooksMixin:
         return (srv or self._telemetry_srv()).REQUEST_TELEMETRY
 
     def _telemetry_begin(self) -> None:
+        begin_hash_mismatch_scope()
         self._req_started_mono = time.monotonic()
         self._req_queue_ms, self._req_ttfb_ms = 0.0, None
         self._req_stream_chunks, self._req_bytes, self._req_recorded = 0, 0, False
@@ -250,6 +252,7 @@ class TelemetryHooksMixin:
         role_hdr = srv._bridge_env("SUBAGENT_ROLE_HEADER", "X-Subagent-Role") if srv is not None else "X-Subagent-Role"
         role = _resolve_subagent_role(header_value(headers, role_hdr), meta.get("subagent_role"), sid)
         extra = {k: getattr(trace, k, None) for k in _TRACE_FIELDS}
+        apply_hash_telemetry_defaults(extra)
         if extra["turn_id"] is None:
             extra["turn_id"] = header_value(headers, "X-Turn-Id")
         return {

@@ -265,3 +265,20 @@ def test_hooks_injectable_sink_without_mro_and_cross_bridge_fields() -> None:
         ev["retry_count"],
         ev["hash_mismatch_count"],
     ) == ("deadbeef", 1, 2, 3)
+
+
+def test_legacy_sqlite_sibling_does_not_trigger_split_store_on_duckdb(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "legacy" / "t.duckdb"
+    legacy = _make_store(db, force_sqlite=True, enabled=True)
+    try:
+        assert legacy.ensure_open() and legacy.engine == "sqlite3"
+    finally:
+        legacy.close()
+    store = _make_store(db, force_sqlite=False, enabled=True)
+    try:
+        assert store.ensure_open() and store.engine == "duckdb"
+        assert store.get_telemetry_payload()["split_store"] is False
+    finally:
+        store.close()

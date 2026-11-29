@@ -81,6 +81,7 @@ for _p in (str(_BRIDGE_DIR), str(_REPO_ROOT)):
 
 import zen_catalog as zc  # noqa: E402
 from core.chat_key import resolve_chat_key  # noqa: E402
+from core.muse_zen_bridge_telemetry import emit_zen_exit_and_log  # noqa: E402
 from core.log_rotation_adapters import emit_service_log as _emit_rotated_log  # noqa: E402
 from core.http_server_error import handle_accept_error  # noqa: E402
 from core.proc_groups import live_proc_groups  # noqa: E402
@@ -2285,27 +2286,7 @@ def _new_exit_state() -> dict[str, Any]:
 
 def _log_exit(xs: dict[str, Any]) -> None:
     """O-EXIT/v1: одна структурная строка bridge.log на каждый выход Handler.do_POST."""
-    attempts_obj = xs.get("attempts")
-    attempts_t = attempts_obj if isinstance(attempts_obj, _RequestAttempts) else None
-    status_obj = xs.get("status")
-    status = status_obj if isinstance(status_obj, int) else 0
-    reason_obj = xs.get("exit_reason")
-    reason = (reason_obj if isinstance(reason_obj, str) and reason_obj else "") or (
-        "ok" if status == 200 else (f"http_{status}" if status else "client_gone")
-    )
-    t0_obj = xs.get("t0")
-    t0 = t0_obj if isinstance(t0_obj, float) else time.monotonic()
-    _log(
-        f"O-EXIT/v1 mode={xs.get('mode') or '-'} model={xs.get('model') or '-'} status={status} "
-        f"exit_reason={reason} rc={xs.get('rc')} total_spawns={attempts_t.total_spawns if attempts_t else 0} "
-        f"retries={attempts_t.retries if attempts_t else 0} signal={attempts_t.signal if attempts_t else 0} "
-        f"tools={xs.get('tools') or 0} out_chars={xs.get('out_chars') or 0} "
-        f"tool_chars={xs.get('tool_chars') or 0} reason_chars={xs.get('reason_chars') or 0} "
-        f"spawn_reasons={json.dumps(attempts_t.spawn_reasons if attempts_t else [], separators=(',', ':'))} "
-        f"transport={xs.get('transport') or 'none'} first_event_ms={xs.get('first_event_ms')} "
-        f"ttft_ms={xs.get('ttft_ms')} transport_history={xs.get('transport_history') or []} "
-        f"duration_s={time.monotonic() - t0:.2f}"
-    )
+    emit_zen_exit_and_log(xs, _log, _RequestAttempts)
 
 
 def _parent_lstart(deadline: float | None = None) -> str:

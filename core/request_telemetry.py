@@ -130,8 +130,7 @@ class RequestTelemetryStore(TelemetryReader):
             if created:
                 os.chmod(folder, 0o700)
             con, self.engine, self.db_path = self._connect(base, force_sqlite)
-            stem = os.path.splitext(base)[0]
-            self._split_store = (not force_sqlite and self.engine == "sqlite3") or (os.path.exists(stem + ".duckdb") and os.path.exists(stem + ".sqlite3"))
+            self._split_store = not force_sqlite and self.engine == "sqlite3"
             con.execute(f"CREATE TABLE IF NOT EXISTS bridge_requests ({SCHEMA})")
             self._migrate_schema(con, self.engine)
             for statement in _INDEX_SQL.get(self.engine, ()):

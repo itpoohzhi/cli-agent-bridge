@@ -14,8 +14,10 @@ Modeled on `CommittedSessionState` dual-digest verification
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import hmac
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypedDict, Unpack
@@ -47,6 +49,68 @@ def is_canon_hash_enforce_enabled() -> bool:
 def mismatch_hook_error_count() -> int:
     """Return cumulative count of exceptions swallowed from `on_mismatch` hooks."""
     return _mismatch_hook_errors
+
+
+class HashMismatchTracker:
+    """Thread-safe process-scoped owner for canonical hash mismatch metrics."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._total: int = 0
+        self._by_domain: dict[str, int] = {}
+
+    def record(self, domain: str) -> None:
+        """Record one canonicalization mismatch for `domain`."""
+        with self._lock:
+            self._total += 1
+            self._by_domain[domain] = self._by_domain.get(domain, 0) + 1
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return a thread-safe copy of cumulative mismatch counters."""
+        with self._lock:
+            return {"total": self._total, "by_domain": dict(self._by_domain)}
+
+    def reset(self) -> None:
+        """Reset cumulative mismatch counters (for tests)."""
+        with self._lock:
+            self._total = 0
+            self._by_domain.clear()
+
+
+_TRACKER = HashMismatchTracker()
+_req_mismatch_count: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "hash_mismatch_count", default=0
+)
+
+
+def get_hash_mismatch_tracker() -> HashMismatchTracker:
+    """Return the process-scoped `HashMismatchTracker` owner instance."""
+    return _TRACKER
+
+
+def active_canon_version() -> str:
+    """Return `CANON_VERSION` when dual-run or enforce is enabled, else `""`."""
+    if is_canon_hash_dual_run_enabled() or is_canon_hash_enforce_enabled():
+        return CANON_VERSION
+    return ""
+
+
+def begin_hash_mismatch_scope() -> None:
+    """Reset the request-scoped canonical hash mismatch counter to zero."""
+    _req_mismatch_count.set(0)
+
+
+def current_request_hash_mismatches() -> int:
+    """Return the current request-scoped canonical hash mismatch count."""
+    return _req_mismatch_count.get()
+
+
+def apply_hash_telemetry_defaults(fields: dict[str, Any]) -> None:
+    """Fill missing `canon_version` and `hash_mismatch_count` telemetry defaults."""
+    if fields.get("canon_version") in (None, "") and (ver := active_canon_version()):
+        fields["canon_version"] = ver
+    if fields.get("hash_mismatch_count") is None:
+        fields["hash_mismatch_count"] = current_request_hash_mismatches()
 
 
 def safe_compare_digest(left: str, right: str) -> bool:
@@ -140,7 +204,11 @@ def _notify_mismatch(
     result: DualDigestResult,
 ) -> None:
     global _mismatch_hook_errors
-    if not result.mismatch or callback is None:
+    if not result.mismatch:
+        return
+    _TRACKER.record(result.domain)
+    _req_mismatch_count.set(_req_mismatch_count.get() + 1)
+    if callback is None:
         return
     try:
         callback(result)
