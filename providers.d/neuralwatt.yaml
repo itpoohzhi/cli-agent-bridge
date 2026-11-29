@@ -35,7 +35,7 @@ models_overrides:
     max_tokens: 393216
     input: [text]
     images: {cli_registry: explicit_supported, status: unverified, method: null, proof: null}
-    # Роли deepseek-v4.1-flash (ARL/Brief-review/Coordinator/Explorer/Summarizer/Reviewer/Repair) ограничены <=204800 Б для безопасного failover на opencode-go.
+    # Входные лимиты ролей заданы в panel-backends/references/limits.json (<=204800 Б для Reviewer/ARL, <=112640 Б для Brief-review).
     policy_lines: [108, 121, 127, 133, 136]
   glm-5.3-flash:
     name: GLM 5.3 Flash (NeuralWatt)

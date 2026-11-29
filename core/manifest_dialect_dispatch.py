@@ -45,11 +45,14 @@ def _apply_legacy_passthrough_transforms(
     prepared: dict[str, Any], route: Any, body: Any, adapter: Any
 ) -> dict[str, Any]:
     backend_id = str(route.model.get("backend") or "")
+    logical = canonicalize_logical_effort(prepared, route.request, body.request, alias_effort=route.alias_effort)
     out = _pem.apply_prepared_off_patch(prepared, body.request, route.request, adapter, backend_id)
     if _pem.drops_thinking_route(adapter, backend_id):
         out = _pem.drop_thinking_keep_effort(out)
-    out = param_adapter.clamp_thinking_budget(out)
-    return param_adapter.strip_zero_temperature_for_reasoning(out, str(getattr(route, "model_id", "") or ""))
+    out = param_adapter.strip_zero_temperature_for_reasoning(
+        out, str(getattr(route, "model_id", "") or ""), logical_effort=logical, backend_id=backend_id
+    )
+    return param_adapter.clamp_thinking_budget(out)
 
 
 def _backend_params(adapter: Any) -> Mapping[str, Any] | None:
@@ -126,8 +129,9 @@ def _apply_manifest_dialect(
     consumed = _maybe_translate_off(out, logical, effort_map, explicit)
     _check_degrade(explicit, tuple(params.get("strip_always") or ()), consumed, route)
     out = _normalize(out, params)
+    backend_id = str(route.model.get("backend") or getattr(adapter, "adapter_id", "") or "")
     out = param_adapter.strip_zero_temperature_for_reasoning(
-        out, str(getattr(route, "model_id", "") or ""), logical_effort=logical
+        out, str(getattr(route, "model_id", "") or ""), logical_effort=logical, backend_id=backend_id
     )
     thinking = out.get("thinking")
     if isinstance(thinking, dict) and thinking.get("type") == "enabled":

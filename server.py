@@ -679,9 +679,10 @@ def _fleet_max_tokens_map() -> dict[str, int]:
                 mt = item.get("max_tokens")
                 if isinstance(mid, str) and isinstance(mt, int) and not isinstance(mt, bool) and mt > 0:
                     mapping[mid] = mt
-        except (OSError, ValueError, AttributeError):
-            pass
-        _FLEET_MAX_TOKENS_CACHE = (key, mapping)
+            _FLEET_MAX_TOKENS_CACHE = (key, mapping)
+        except (OSError, ValueError, AttributeError) as exc:
+            _log(f"warn fleet_max_tokens_map_parse_failed err={exc}")
+            return {}
     return _FLEET_MAX_TOKENS_CACHE[1]
 
 

@@ -117,13 +117,26 @@ def test_strip_zero_temperature_for_deepseek_reasoning_only() -> None:
     )
     assert kept_pos["temperature"] == 0.6
 
-    # Reasoning off preserves temperature=0.0
-    kept_off = strip_zero_temperature_for_reasoning(
-        {"model": "deepseek-v4.1-flash", "reasoning_effort": "none", "temperature": 0.0},
+    # Reasoning off preserves temperature=0.0 (each marker tested independently)
+    for body, logical in (
+        ({"model": "deepseek-v4.1-flash", "reasoning_effort": "none", "temperature": 0.0}, None),
+        ({"model": "deepseek-v4.1-flash", "reasoning_effort": "off", "temperature": 0.0}, None),
+        ({"model": "deepseek-v4.1-flash", "thinking": {"type": "disabled"}, "temperature": 0.0}, None),
+        ({"model": "deepseek-v4.1-flash", "thinking": {"enabled": False}, "temperature": 0.0}, None),
+        ({"model": "deepseek-v4.1-flash", "chat_template_kwargs": {"enable_thinking": False}, "temperature": 0.0}, None),
+        ({"model": "deepseek-v4.1-flash", "temperature": 0.0}, "off"),
+    ):
+        kept = strip_zero_temperature_for_reasoning(body, "deepseek-v4.1-flash", logical_effort=logical)
+        assert kept["temperature"] == 0.0, (body, logical)
+
+    # Non-NeuralWatt failover (opencode-go) preserves temperature=0.0
+    kept_go = strip_zero_temperature_for_reasoning(
+        {"model": "deepseek-v4.1-flash", "reasoning_effort": "high", "temperature": 0.0},
         "deepseek-v4.1-flash",
-        logical_effort="off",
+        logical_effort="high",
+        backend_id="opencode-go",
     )
-    assert kept_off["temperature"] == 0.0
+    assert kept_go["temperature"] == 0.0
 
     # Other models untouched
     kept_other = strip_zero_temperature_for_reasoning(
@@ -132,3 +145,63 @@ def test_strip_zero_temperature_for_deepseek_reasoning_only() -> None:
         logical_effort="high",
     )
     assert kept_other["temperature"] == 0.0
+
+
+def test_manifest_and_legacy_dispatch_strip_zero_temp_symmetrically() -> None:
+    from types import SimpleNamespace
+
+    from core import manifest_dialect_dispatch as mdd
+
+    nw_params = {
+        "effort_field": "reasoning_effort",
+        "effort_map": {"off": {"reasoning_effort": "none"}},
+        "adaptive_whitelist": ["reasoning_effort", "temperature", "top_p"],
+        "strip_always": ["thinking"],
+    }
+    adapter = SimpleNamespace(adapter_id="neuralwatt", config={"params": nw_params})
+    handler = SimpleNamespace(headers={})
+
+    for fn in (
+        lambda prep, req: mdd._apply_manifest_dialect(
+            prep,
+            SimpleNamespace(model={"backend": "neuralwatt"}, model_id="deepseek-v4.1-flash", request=req, alias_effort=None, handler=handler),
+            SimpleNamespace(request=req),
+            adapter,
+            nw_params,
+        ),
+        lambda prep, req: mdd._apply_legacy_passthrough_transforms(
+            prep,
+            SimpleNamespace(model={"backend": "neuralwatt"}, model_id="deepseek-v4.1-flash", request=req, alias_effort=None, handler=handler),
+            SimpleNamespace(request=req),
+            adapter,
+        ),
+    ):
+        req_high = {"model": "deepseek-v4.1-flash", "reasoning_effort": "xhigh", "temperature": 0.0}
+        out_high = fn(dict(req_high), req_high)
+        assert "temperature" not in out_high
+
+        req_off = {"model": "deepseek-v4.1-flash", "thinking": {"type": "disabled"}, "temperature": 0.0}
+        out_off = fn(dict(req_off), req_off)
+        assert out_off["temperature"] == 0.0
+
+
+def test_neuralwatt_concurrency_quota_invariants() -> None:
+    loaded = load_manifests(providers_dir(), ADAPTER_KINDS)
+    by_id = {m.provider_id: m for m in loaded.manifests}
+    nw = by_id["neuralwatt"].limits.max_concurrent
+    nw_flex = by_id["neuralwatt-flex"].limits.max_concurrent
+    # floor=15 (Standard lane: bridge + 3 CLI + 6 DSH + 1 ARL); burst_ceiling=20 (combined)
+    assert nw + 3 + 6 + 1 <= 15
+    assert nw + nw_flex + 3 + 6 + 1 <= 20
+
+
+def test_fleet_max_tokens_cache_does_not_poison_on_parse_error(tmp_path: Path, monkeypatch) -> None:
+    import server
+
+    bad = tmp_path / "fleet.json"
+    bad.write_text("{broken-json", encoding="utf-8")
+    monkeypatch.setattr(server, "FLEET_PATH", bad)
+    monkeypatch.setattr(server, "_FLEET_MAX_TOKENS_CACHE", (None, {}))
+    assert server._fleet_max_tokens_map() == {}
+    assert server._FLEET_MAX_TOKENS_CACHE == (None, {})
+    assert server._model_max_output_tokens({}, "deepseek-v4.1-flash") == server.MAX_OUTPUT_TOKENS

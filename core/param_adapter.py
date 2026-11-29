@@ -543,7 +543,30 @@ def clamp_thinking_budget(body: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 _DEEPSEEK_FLASH_PREFIX = "deepseek-v4.1-flash"
-_REASONING_OFF_VALUES = ("none", "off")
+_REASONING_OFF_VALUES = ("none", "off", "disabled")
+_NEURALWATT_BACKENDS = ("neuralwatt", "neuralwatt-flex")
+
+
+def _is_reasoning_disabled(body: Mapping[str, Any], logical_effort: Any) -> bool:
+    if logical_effort is False:
+        return True
+    if isinstance(logical_effort, str) and logical_effort.strip().lower() in _REASONING_OFF_VALUES:
+        return True
+    raw_effort = body.get("reasoning_effort")
+    if raw_effort is False:
+        return True
+    if isinstance(raw_effort, str) and raw_effort.strip().lower() in _REASONING_OFF_VALUES:
+        return True
+    thinking = body.get("thinking")
+    if isinstance(thinking, Mapping):
+        if str(thinking.get("type") or "").strip().lower() == "disabled":
+            return True
+        if thinking.get("enabled") is False:
+            return True
+    chat_kwargs = body.get("chat_template_kwargs")
+    if isinstance(chat_kwargs, Mapping) and chat_kwargs.get("enable_thinking") is False:
+        return True
+    return False
 
 
 def strip_zero_temperature_for_reasoning(
@@ -551,26 +574,24 @@ def strip_zero_temperature_for_reasoning(
     model_id: str,
     *,
     logical_effort: Any = None,
+    backend_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Снимает `temperature <= 0.0` для `deepseek-v4.1-flash*` при активном reasoning.
+    """Снимает `temperature <= 0.0` для `deepseek-v4.1-flash*` на NeuralWatt при активном reasoning.
 
     NeuralWatt отклоняет `temperature=0.0` с HTTP 400 при включённом мышлении.
-    Явное `effort=off` (`reasoning_effort in {"none", "off"}` или `thinking.type == "disabled"`)
-    и положительные температуры (`> 0.0`) не трогаются. Вход не мутируется.
+    Явное выключение reasoning (`effort=off`/`none`/`disabled`/`False`, `thinking.type=="disabled"`,
+    `thinking.enabled=False`, `chat_template_kwargs.enable_thinking=False`), положительные температуры
+    (`> 0.0`) и failover на другие бэкенды (например, `opencode-go`) не трогаются. Вход не мутируется.
     """
     out = pristine_body(body)
     if "temperature" not in out:
         return out
+    if backend_id and str(backend_id).strip().lower() not in _NEURALWATT_BACKENDS:
+        return out
     base = str(model_id or out.get("model") or "").strip().lower().rsplit("/", 1)[-1]
     if not base.startswith(_DEEPSEEK_FLASH_PREFIX):
         return out
-    if isinstance(logical_effort, str) and logical_effort.strip().lower() in _REASONING_OFF_VALUES:
-        return out
-    raw_effort = out.get("reasoning_effort")
-    if isinstance(raw_effort, str) and raw_effort.strip().lower() in _REASONING_OFF_VALUES:
-        return out
-    thinking = out.get("thinking")
-    if isinstance(thinking, Mapping) and str(thinking.get("type") or "").strip().lower() == "disabled":
+    if _is_reasoning_disabled(out, logical_effort):
         return out
     temp = _to_number(out.get("temperature"))
     if temp is not None and temp <= 0.0:

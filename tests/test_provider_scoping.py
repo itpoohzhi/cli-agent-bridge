@@ -30,7 +30,7 @@ FLEET_MODELS = [
     _model("claude-sonnet-5-5", "claude-p-bridge"),
     _model("gpt-6.1-sol", "openai-codex", 400000),
     _model("gemini-4-argon", "agy-bridge", 1000000),
-    _model("deepseek-v4.1-flash", "opencode-zen-bridge", 128000),
+    _model("deepseek-v4.1-flash", "neuralwatt", 1048560),
     _model("deepseek-v4.1-flash-free", "opencode-zen-bridge", 128000),
 ]
 
@@ -100,12 +100,17 @@ def test_unknown_provider_chat_returns_404(port):
     assert status == 404
 
 
-def test_internal_models_hidden_from_listings(port):
-    for path in ("/v1/models", "/v1/providers/opencode/v1/models"):
-        _, _, data = _request(port, "GET", path, AUTH)
-        ids = [m["id"] for m in data["data"]]
-        assert "deepseek-v4.1-flash" in ids
-        assert "deepseek-v4.1-flash-free" not in ids
+def test_internal_models_hidden_and_public_deepseek_scoped(port):
+    _, _, all_data = _request(port, "GET", "/v1/models", AUTH)
+    all_ids = [m["id"] for m in all_data["data"]]
+    assert "deepseek-v4.1-flash" in all_ids
+    assert "deepseek-v4.1-flash-free" not in all_ids
+
+    _, _, scoped_data = _request(port, "GET", "/v1/providers/opencode/v1/models", AUTH)
+    scoped_ids = [m["id"] for m in scoped_data["data"]]
+    # neuralwatt-модель не протекает в opencode-scope, а -free скрыт как internal
+    assert "deepseek-v4.1-flash" not in scoped_ids
+    assert "deepseek-v4.1-flash-free" not in scoped_ids
 
 
 def test_internal_models_exposed_on_get_models_with_service_key(port):
@@ -182,7 +187,7 @@ def test_if_none_match_returns_304(port):
 
 
 # ---- Чат и изоляция ----
-@pytest.mark.parametrize("model", ["deepseek-v4.1-flash-free"])
+@pytest.mark.parametrize("model", ["deepseek-v4.1-flash-free", "deepseek-v4.1-flash-free-high"])
 def test_internal_model_forbidden_without_service_key(port, model):
     path = "/v1/providers/opencode/v1/chat/completions"
     body = {"model": model, "messages": []}
@@ -193,6 +198,15 @@ def test_internal_model_forbidden_without_service_key(port, model):
     wrong = {**AUTH, "X-Internal-Service-Key": "wrong"}
     status, _, _ = _request(port, "POST", path, wrong, body)
     assert status == 403
+
+
+def test_public_deepseek_rejected_in_opencode_scope(port):
+    status, _, data = _request(
+        port, "POST", "/v1/providers/opencode/v1/chat/completions", AUTH,
+        {"model": "deepseek-v4.1-flash", "messages": []},
+    )
+    assert status == 400
+    assert data["error"]["code"] == "model_not_in_provider_scope"
 
 
 def test_chat_model_outside_scope_returns_400(port):
