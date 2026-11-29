@@ -27,6 +27,7 @@ from agy_runtime import chunk_delivery_adapter as adapter  # noqa: E402
 from core.lossless_chunker import iter_ndjson_frames  # noqa: E402
 from core.lossless_contracts import DEFAULT_KILL_GRACE_S, LosslessLimits  # noqa: E402
 from core.lossless_delivery_policy import (  # noqa: E402
+    MAX_ACK_PHASE_DEADLINE_S,
     ChunkDeliveryOptions,
     ack_phase_deadline_s,
     resolve_delivery_timeouts,
@@ -114,8 +115,10 @@ def _ack(index: int, at: float) -> tuple[float, str]:
     return (at, json.dumps(ev))
 
 
-def _prompt_and_frames() -> tuple[str, list[object]]:
-    prompt = "x" * (SAFE_FRAME_BYTES * 2 + 512)
+def _prompt_and_frames(
+    size: int = SAFE_FRAME_BYTES * 2 + 512,
+) -> tuple[str, list[object]]:
+    prompt = "x" * size
     frames = list(
         iter_ndjson_frames(
             prompt, safe_frame_bytes=SAFE_FRAME_BYTES, max_chunks=16, epoch=EPOCH
@@ -126,9 +129,12 @@ def _prompt_and_frames() -> tuple[str, list[object]]:
 
 
 def _run(
-    monkeypatch: pytest.MonkeyPatch, script_fn: object, ack_s: float = ACK_TIMEOUT_S
+    monkeypatch: pytest.MonkeyPatch,
+    script_fn: object,
+    ack_s: float = ACK_TIMEOUT_S,
+    prompt_size: int = SAFE_FRAME_BYTES * 2 + 512,
 ) -> tuple[adapter.ChunkDeliveryResult, _Clock, _Guard, list[str], int]:
-    prompt, frames = _prompt_and_frames()
+    prompt, frames = _prompt_and_frames(prompt_size)
     clock, guard, logs = _Clock(), _Guard(), []
     script: Script = script_fn(frames)  # type: ignore[operator]
     monkeypatch.setattr(adapter, "time", SimpleNamespace(monotonic=clock.monotonic))
@@ -225,3 +231,28 @@ def test_phase_a_kill_switch_off_restores_fixed_window(
     assert guard.teardowns == 1
     assert ACK_TIMEOUT_S <= clock.now < ACK_TIMEOUT_S + 1.0, clock.now
     assert any("chunk_ack_timeout" in line for line in logs)
+
+
+def test_phase_a_kill_switch_off_exceeds_phase_ceiling_when_each_ack_within_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGY_BRIDGE_LOSSLESS_ACK_SLIDING_ENABLED", "0")
+
+    def acks(frames: list[object]) -> Script:
+        return [
+            _ack(int(getattr(f, "index")), 59.0 * (i + 1))
+            for i, f in enumerate(frames[:-1])
+        ]
+
+    res, clock, guard, logs, n_chunks = _run(
+        monkeypatch, acks, prompt_size=SAFE_FRAME_BYTES * 11 + 512
+    )
+    assert n_chunks == 12
+    assert res.ok is True, (res.reason, res.state)
+    assert res.chunks_delivered == 11
+    assert res.reason == ""
+    assert clock.now > MAX_ACK_PHASE_DEADLINE_S
+    assert guard.teardowns == 0
+    assert not any(
+        "ack_phase_timeout" in ln or "chunk_ack_timeout" in ln for ln in logs
+    )

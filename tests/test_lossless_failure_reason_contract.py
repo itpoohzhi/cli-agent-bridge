@@ -184,3 +184,47 @@ def test_failure_detail_kill_switch_off_restores_legacy_error_body(
         )
         is False
     )
+
+
+def _matrix_out(**kw: object) -> dict[str, object]:
+    out = _interrupted_out(REQUEST_ID, with_failure=True)
+    out.update(kw)
+    return out
+
+
+_VALID_BUDGET = {"client_retry_budget": 1}
+_PRE = {}
+_MATRIX = [
+    ("valid", _PRE, _VALID_BUDGET, 70.0, False, True),
+    ("no-budget", _PRE, {}, 70.0, False, False),
+    ("zero-budget", _PRE, {"client_retry_budget": 0}, 70.0, False, False),
+    ("exhausted", _PRE, _VALID_BUDGET, 0.0, False, False),
+    ("delivered", _PRE, _VALID_BUDGET, 70.0, True, False),
+    (
+        "not-started-false",
+        {"upstream_not_started": False},
+        _VALID_BUDGET,
+        70.0,
+        False,
+        False,
+    ),
+    ("tool-calls", {"tool_calls": [{"id": "c1"}]}, _VALID_BUDGET, 70.0, False, False),
+    ("response-started", {"response_started": True}, _VALID_BUDGET, 70.0, False, False),
+    ("out-bytes", {"out_bytes": 120}, _VALID_BUDGET, 70.0, False, False),
+]
+
+
+@pytest.mark.parametrize("case", _MATRIX, ids=[m[0] for m in _MATRIX])
+def test_error_body_retryable_matches_incident_retry_allowed(
+    case: tuple[str, dict[str, object], dict[str, object], float, bool, bool],
+) -> None:
+    _id, extra, ctx, total_s, delivered, expected = case
+    srv = _load_agy_server()
+    out = _matrix_out(**extra)
+    allowed = srv._incident_retry_allowed(
+        ctx, out, delivered=delivered, total_s=total_s
+    )
+    merged = out | ctx | {"req_budget_s": total_s, "delivered": delivered}
+    body = srv.Handler._error_body(merged)
+    assert isinstance(body, dict)
+    assert body["retryable"] is allowed is expected, body

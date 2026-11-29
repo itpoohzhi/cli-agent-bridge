@@ -179,6 +179,14 @@ class AckWaitPlan:
         idle = float(idle_window_s)
         if not math.isfinite(idle) or idle <= 0:
             idle = CHUNK_ACK_TIMEOUT_BOUNDS[0]
+        if not sliding_enabled:  # legacy fixed per-ACK window, no phase clamp
+            return cls(
+                idle_window_s=idle,
+                per_ack_ceiling_s=now + idle,
+                phase_deadline=phase_deadline,
+                ack_deadline=now + idle,
+                sliding_enabled=False,
+            )
         per_ack_cap = min(CHUNK_ACK_TIMEOUT_BOUNDS[1], float(per_ack_max_s))
         ceiling = min(now + per_ack_cap, phase_deadline)
         return cls(
@@ -186,11 +194,13 @@ class AckWaitPlan:
             per_ack_ceiling_s=ceiling,
             phase_deadline=phase_deadline,
             ack_deadline=min(now + idle, ceiling, phase_deadline),
-            sliding_enabled=sliding_enabled,
+            sliding_enabled=True,
         )
 
     def current_deadline(self) -> float:
-        """Effective deadline, never beyond either ceiling."""
+        """Effective deadline; legacy (sliding OFF) ignores the phase ceiling."""
+        if not self.sliding_enabled:
+            return self.ack_deadline
         return min(self.ack_deadline, self.per_ack_ceiling_s, self.phase_deadline)
 
     def on_progress(self, now: float, raw_line: str | None = None) -> AckWaitPlan:
@@ -212,5 +222,5 @@ class AckWaitPlan:
         return replace(self, had_progress=True)
 
     def is_phase_exhausted(self, now: float) -> bool:
-        """Whether the whole Phase A budget is spent."""
-        return now >= self.phase_deadline
+        """Whether the whole Phase A budget is spent (sliding mode only)."""
+        return self.sliding_enabled and now >= self.phase_deadline

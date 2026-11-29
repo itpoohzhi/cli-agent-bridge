@@ -7941,7 +7941,7 @@ class Handler(BaseHTTPRequestHandler):
         retained_reasoning = retained_cache[0][1] if retained_cache else ""
         reasoning = str(out.get("reasoning") or "") + retained_reasoning
         reasoning += "".join(markers)
-        err = self._error_body(out | {"request_id": ctx.get("req_id")}, bool(ctx.get("stream_resilience_enabled", True)))
+        err = self._error_body(out | {"request_id": ctx.get("req_id"), "client_retry_budget": ctx.get("client_retry_budget"), "req_budget_s": T_REQ_BUDGET_S}, bool(ctx.get("stream_resilience_enabled", True)))
         if err is None and tool_turn is not None:
             tool_turn.finish()
             if tool_turn.error:

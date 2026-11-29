@@ -13,6 +13,7 @@ from lossless_failure_helpers import (
 )
 
 from core import lossless_failure_policy as fp
+from core.error_taxonomy import classify_upstream_error
 from core.lossless_delivery_policy import format_lossless_event
 
 # ---- classify: pre-commit ACK ---------------------------------------------
@@ -146,6 +147,21 @@ def test_detail_disabled_kill_switch_is_legacy() -> None:
     assert (err.category, err.code, err.retryable) == ("PI_AI_ERROR", 502, False)
     assert err.code != "upstream_ack_timeout"
     assert wire is None
+
+
+@pytest.mark.parametrize("allow_retry", [False, True])
+@pytest.mark.parametrize(
+    "raw_error", [LEGACY_ERR, "connection reset by peer", "Individual quota reached"]
+)
+def test_non_precommit_retryable_identical_with_detail_on_and_off(
+    raw_error: str, allow_retry: bool
+) -> None:
+    facts = facts_of(phase="B", pre_commit=False)
+    rp = proof(allow_retry)
+    direct = classify_upstream_error(raw_error, None, None, "", replay_proof=rp)
+    on, _ = classify(facts, raw_error=raw_error, replay_proof=rp, detail_enabled=True)
+    off, _ = classify(facts, raw_error=raw_error, replay_proof=rp, detail_enabled=False)
+    assert on.retryable == off.retryable == direct.retryable
 
 
 # ---- telemetry -------------------------------------------------------------

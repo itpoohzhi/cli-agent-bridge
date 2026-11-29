@@ -10,10 +10,15 @@ import json
 import os
 import threading
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from core.error_taxonomy import extract_upstream_error_meta, upstream_error_body
+from core.error_taxonomy import (
+    ClassifiedError,
+    extract_upstream_error_meta,
+    upstream_error_body,
+)
 from core.lossless_ack_policy import failure_detail_enabled, resolve_timeouts_snapshot
 from core.lossless_delivery_policy import format_lossless_event
 from core.lossless_failure_policy import (
@@ -53,15 +58,34 @@ def _tool_calls_count(out: Mapping[str, object]) -> object:
     return len(cast("list[object]", tc)) if isinstance(tc, (list, tuple)) else tc
 
 
-def incident_retry_allowed(
-    ctx: Mapping[str, object],
+@dataclass(frozen=True, slots=True)
+class RetryGateInput:
+    """Request-scoped retry gate inputs shared by retry check and error body."""
+
+    ctx: Mapping[str, object] | None = None
+    delivered: bool = False
+    total_s: float | None = None
+
+
+def classify_once(
     out: Mapping[str, object],
-    delivered: bool,
-    total_s: float,
     config_path: Path | None = None,
-) -> bool:
-    """Можно ли повторить инцидент: только pre-commit proof + бюджет клиента (AD-005, AD-009)."""
+    retry_input: RetryGateInput | None = None,
+) -> tuple[ClassifiedError, dict[str, object] | None]:
+    """Единый источник истины: bounded ReplayProof (proof × budget) -> классификация."""
     status, headers = extract_upstream_error_meta(out)
+    ri = retry_input
+    delivered = ri.delivered if ri is not None else bool(out.get("delivered", False))
+    raw_budget = (
+        ri.ctx.get("client_retry_budget")
+        if (ri is not None and ri.ctx is not None)
+        else out.get("client_retry_budget")
+    )
+    total_s = (
+        ri.total_s
+        if (ri is not None and ri.total_s is not None)
+        else out.get("req_budget_s")
+    )
     # Legacy fail-closed: build_replay_proof сам отвергает не-bool/не-int факты (`type(x) is ...`).
     proof = build_replay_proof(
         1 if delivered else 0,
@@ -70,8 +94,7 @@ def incident_retry_allowed(
         cast("str", out.get("fail_stage")),
         cast("bool", out.get("upstream_not_started")),
     )
-    budget = calculate_retry_budget(total_s, ctx.get("client_retry_budget"))
-    bounded = apply_budget_to_proof(proof, budget)
+    bounded = apply_budget_to_proof(proof, calculate_retry_budget(total_s, raw_budget))
     ctx_cls = FailureClassifyContext(
         raw_error=out.get("err"),
         status_code=status,
@@ -80,32 +103,38 @@ def incident_retry_allowed(
         replay_proof=bounded,
         detail_enabled=_detail_on(config_path),
     )
-    classified, _ = classify_lossless_failure(
-        extract_lossless_failure_facts(out), ctx_cls
+    return classify_lossless_failure(extract_lossless_failure_facts(out), ctx_cls)
+
+
+def incident_retry_allowed(
+    ctx: Mapping[str, object],
+    out: Mapping[str, object],
+    delivered: bool,
+    total_s: float,
+    config_path: Path | None = None,
+) -> bool:
+    """Можно ли повторить инцидент: только pre-commit proof + бюджет клиента (AD-005, AD-009)."""
+    classified, _ = classify_once(
+        out, config_path, RetryGateInput(ctx, delivered, total_s)
     )
     return classified.retryable
 
 
 def agy_error_body(
-    out: Mapping[str, object], config_path: Path | None = None
+    out: Mapping[str, object],
+    config_path: Path | None = None,
+    retry_input: RetryGateInput | None = None,
 ) -> dict[str, object]:
     """Тело ошибки `agy_error`: структурное при наличии фактов, иначе legacy."""
-    status, headers = extract_upstream_error_meta(out)
-    facts = extract_lossless_failure_facts(out)
-    if not _detail_on(config_path) or facts is None:
+    classified, x_meta = classify_once(out, config_path, retry_input)
+    if x_meta is None:
+        status, headers = extract_upstream_error_meta(out)
         return upstream_error_body(
             out.get("err"), out.get("request_id"), status, headers
         )
-    fail_ctx = FailureClassifyContext(
-        raw_error=out.get("err"),
-        status_code=status,
-        headers=headers,
-        request_id=out.get("request_id", ""),
-    )
-    classified, x_meta = classify_lossless_failure(facts, fail_ctx)
     body = classified.error_body()
-    if x_meta is not None:
-        body["x_lossless_failure"] = x_meta
+    body["retryable"] = classified.retryable
+    body["x_lossless_failure"] = x_meta
     body["_status"] = classified.http_status
     body["_headers"] = classified.response_headers()
     return body

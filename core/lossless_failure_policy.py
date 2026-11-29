@@ -261,7 +261,11 @@ def classify_lossless_failure(
         code = STDIN_FAILURE_CODES[facts.reason]
         return _precommit_error(facts, code, None, ctx), facts.to_wire_dict()
     terminal = classify_upstream_error(
-        ctx.raw_error, ctx.status_code, ctx.headers, ctx.request_id, replay_proof=None
+        ctx.raw_error,
+        ctx.status_code,
+        ctx.headers,
+        ctx.request_id,
+        replay_proof=ctx.replay_proof,
     )
     return terminal, facts.to_wire_dict()
 

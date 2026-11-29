@@ -53,6 +53,15 @@ def test_start_sets_initial_deadline_to_idle_window() -> None:
     )
 
 
+def test_sliding_off_ignores_phase_deadline_fixed_window() -> None:
+    plan = _plan(now=500.0, idle=60.0, phase_deadline=400.0, sliding_enabled=False)
+    now = 500.0
+    assert plan.current_deadline() == now + 60.0
+    assert plan.is_phase_exhausted(now) is False
+    on = _plan(now=300.0, idle=60.0, phase_deadline=400.0)
+    assert on.is_phase_exhausted(400.0) is True
+
+
 def test_start_preserves_small_idle_window() -> None:
     plan = _plan(idle=0.2)
     assert plan.idle_window_s == 0.2
