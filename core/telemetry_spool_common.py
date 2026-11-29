@@ -183,6 +183,29 @@ def prune_ingested_segments(
     return changed
 
 
+def inspect_spool_dir(
+    sdir: str,
+    offsets: Mapping[str, SpoolOffset],
+    max_files: int,
+    source_cap: int,
+) -> tuple[int, int, bool]:
+    """Посчитать lag в байтах, число сегментов и признак overflow для каталога спула."""
+    total, by_src = 0, dict[str, int]()
+    names = list_segments(sdir)
+    for name in names:
+        if (meta := parse_segment_meta(name)) is not None:
+            by_src[meta[0]] = by_src.get(meta[0], 0) + 1
+        try:
+            st = os.stat(os.path.join(sdir, name))
+            ino, off = offsets.get(name, (st.st_ino, 0))
+            used = off if ino == st.st_ino and st.st_size >= off else 0
+            total += max(0, st.st_size - used)
+        except OSError:
+            pass
+    overflow = len(names) >= max_files or any(c >= source_cap for c in by_src.values())
+    return total, len(names), overflow
+
+
 @dataclass(frozen=True)
 class SpoolConfig:
     spool_dir: str

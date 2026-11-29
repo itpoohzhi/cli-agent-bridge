@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
 from core.telemetry_spool_common import SpoolRow, WriteFn, write_600
@@ -17,13 +18,22 @@ HealthFn = Callable[[], bool]
 
 
 @dataclass(frozen=True)
+class QuarantineTarget:
+    """Назначение ограниченного 0o600-карантина poison-строк."""
+
+    spool_dir: str
+    max_bytes: int = DEFAULT_QUARANTINE_MAX_BYTES
+
+
+@dataclass(frozen=True)
 class IsolationResult:
-    """Итог построчной изоляции: сохранённые, poison, записанные в карантин и системный сбой БД."""
+    """Итог построчной изоляции: сохранённые, poison, карантин, системный сбой БД и сохранённые индексы."""
 
     saved: int
     poison: int
     quarantined: int
     systemic_outage: bool = False
+    saved_indices: frozenset[int] = frozenset()
 
 
 class PoisonRetryGate:
@@ -31,14 +41,33 @@ class PoisonRetryGate:
 
     def __init__(self) -> None:
         self._state: dict[HolKey, tuple[int, float]] = {}
+        self._saved: dict[HolKey, set[int]] = {}
 
     def clear(self) -> None:
         self._state.clear()
+        self._saved.clear()
+
+    def saved_indices(self, key: HolKey) -> frozenset[int]:
+        """Индексы строк текущего HOL-батча, уже сохранённые в БД на предыдущих попытках."""
+        return frozenset(self._saved.get(key, ()))
+
+    def mark_saved(self, key: HolKey, indices: Iterable[int]) -> None:
+        """Зафиксировать индексы сохранённых строк (ограничено единственным активным HOL-ключом)."""
+        items = set(indices)
+        if not items:
+            return
+        existing = self._saved.get(key)
+        if existing is None:
+            self._saved = {key: items}
+        else:
+            existing.update(items)
 
     def record_failure(
         self, key: HolKey, now: float, max_retries: int, min_age_s: float
     ) -> bool:
-        """Зафиксировать сбой HOL-батча; не сбрасывает состояние до подтверждённого разрешения батча."""
+        """Зафиксировать сбой HOL-батча; при смене HOL-ключа сбрасывает saved_indices, иначе держит до clear()."""
+        if self._saved and key not in self._saved:
+            self._saved.clear()
         prev_n, first_ts = self._state.get(key, (0, now))
         attempts = prev_n + 1
         elapsed = max(0.0, now - first_ts)
@@ -156,39 +185,78 @@ def _probe_healthy(is_db_healthy: HealthFn | None) -> bool:
         return False
 
 
+def filter_unsaved_rows(
+    events: Sequence[SpoolRow], saved_indices: AbstractSet[int]
+) -> list[SpoolRow]:
+    """Вернуть только ещё не сохранённые строки батча с сохранением исходного порядка."""
+    if not saved_indices:
+        return list(events)
+    return [row for idx, row in enumerate(events) if idx not in saved_indices]
+
+
 def _split_rows(
-    events: Sequence[SpoolRow], invoke_write: WriteFn
-) -> tuple[int, list[SpoolRow]]:
-    """Построчно разделить батч на успешно сохранённые и сбойные (poison) строки."""
+    events: Sequence[SpoolRow],
+    invoke_write: WriteFn,
+    already_saved: AbstractSet[int] = frozenset(),
+) -> tuple[int, list[SpoolRow], set[int]]:
+    """Построчно разделить батч, пропуская уже сохранённые индексы, на сохранённые и сбойные строки."""
     saved = 0
-    poison: list[SpoolRow] = []
-    for row in events:
+    failed: list[SpoolRow] = []
+    newly_saved: set[int] = set()
+    for idx, row in enumerate(events):
+        if idx in already_saved:
+            continue
         res = invoke_write([row])
-        if res is None:
-            poison.append(row)
+        if res is None or res <= 0:
+            failed.append(row)
         else:
             saved += res
-    return saved, poison
+            newly_saved.add(idx)
+    return saved, failed, newly_saved
+
+
+def _is_systemic_outage(
+    *, is_db_healthy: HealthFn | None, batch_len: int, total_saved: int
+) -> bool:
+    """Единое правило outage vs poison: при наличии health-пробы решение всегда принимает _probe_healthy."""
+    if is_db_healthy is not None:
+        return not _probe_healthy(is_db_healthy)
+    return batch_len > 1 and total_saved == 0
+
+
+def _resolve_target(target: QuarantineTarget | str) -> tuple[str, int]:
+    if isinstance(target, QuarantineTarget):
+        return target.spool_dir, target.max_bytes
+    return target, DEFAULT_QUARANTINE_MAX_BYTES
 
 
 def isolate_poison_batch(
     events: Sequence[SpoolRow],
     invoke_write: WriteFn,
-    spool_dir: str,
-    max_bytes: int = DEFAULT_QUARANTINE_MAX_BYTES,
+    target: QuarantineTarget | str,
     *,
     is_db_healthy: HealthFn | None = None,
+    saved_indices: set[int] | None = None,
 ) -> IsolationResult:
     """Построчно изолировать poison-батч, отделяя системный сбой БД от дефекта отдельных строк."""
     if not events:
         return IsolationResult(0, 0, 0, False)
-    if len(events) == 1:
-        if not _probe_healthy(is_db_healthy):
-            return IsolationResult(0, 0, 0, True)
-        saved, poison = 0, list(events)
+    prior = set(saved_indices) if saved_indices is not None else set()
+    if len(events) == 1 and 0 not in prior:
+        saved, failed, newly_saved = 0, list(events), set()
     else:
-        saved, poison = _split_rows(events, invoke_write)
-        if saved == 0 and poison:
-            return IsolationResult(0, 0, 0, True)
-    quarantined = write_quarantine_rows(spool_dir, poison, max_bytes) if poison else 0
-    return IsolationResult(saved, len(poison), quarantined, False)
+        saved, failed, newly_saved = _split_rows(events, invoke_write, prior)
+    if saved_indices is not None and newly_saved:
+        saved_indices.update(newly_saved)
+    saved_set = frozenset(newly_saved)
+    if not failed:
+        return IsolationResult(saved, 0, 0, False, saved_set)
+    if _is_systemic_outage(
+        is_db_healthy=is_db_healthy,
+        batch_len=len(events),
+        total_saved=len(prior) + len(newly_saved),
+    ):
+        return IsolationResult(saved, 0, 0, True, saved_set)
+    spool_dir, max_bytes = _resolve_target(target)
+    quarantined = write_quarantine_rows(spool_dir, failed, max_bytes)
+    return IsolationResult(saved, len(failed), quarantined, False, saved_set)

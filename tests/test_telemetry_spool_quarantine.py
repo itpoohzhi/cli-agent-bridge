@@ -82,6 +82,7 @@ def test_f001_multi_row_systemic_outage_past_min_age_drops_zero_and_recovers(
     try:
         _write_events(spool_dir, "agy-9887", ("out-0", "out-1", "out-2"))
         _patch_insert(store, monkeypatch, lambda _b: blocked["on"])
+        monkeypatch.setattr(store, "is_db_healthy", lambda: not blocked["on"])
         for ts in (100.0, 102.0, 106.0, 110.0, 115.0):
             clock["t"] = ts
             assert store.flush() == 0
