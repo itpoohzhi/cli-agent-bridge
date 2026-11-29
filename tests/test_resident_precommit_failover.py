@@ -189,6 +189,7 @@ def _agy_sse_ok(up: RecordingUpstream, handler: Any, _body: bytes) -> None:
 
 
 def test_json_precommit_resident_502_fails_over_to_agy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BRIDGE_AGY_ANTHROPIC_ENABLED", "1")
     claude_calls: list[str] = []
 
     def fail_claude(_ctx: TurnContext, _sse: StreamSink | None) -> TurnResult:
@@ -224,6 +225,7 @@ def test_json_postcommit_never_fails_over(monkeypatch: pytest.MonkeyPatch, mode:
 
 
 def test_json_exhausted_routes_returns_terminal_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BRIDGE_AGY_ANTHROPIC_ENABLED", "1")
     claude_calls: list[str] = []
 
     def fail_claude(_ctx: TurnContext, _sse: StreamSink | None) -> TurnResult:
@@ -239,7 +241,22 @@ def test_json_exhausted_routes_returns_terminal_error(monkeypatch: pytest.Monkey
     assert status == 502 and "error" in json.loads(raw)
 
 
+def test_precommit_resident_502_does_not_failover_to_agy_when_flag_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BRIDGE_AGY_ANTHROPIC_ENABLED", raising=False)
+    claude_calls: list[str] = []
+
+    def fail_claude(_ctx: TurnContext, _sse: StreamSink | None) -> TurnResult:
+        claude_calls.append("claude-p")
+        raise _resident_error(502, "resident_dispatch_failed", "claude dispatch failed")
+
+    with _routed_gateway(monkeypatch, fail_claude, _agy_json_ok) as (port, agy_up):
+        status, _hdrs, _raw = _post_chat(port, stream=False)
+    assert claude_calls == ["claude-p"] and agy_up.post_count == 0
+    assert status == 502
+
+
 def test_stream_precommit_resident_502_fails_over_to_agy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BRIDGE_AGY_ANTHROPIC_ENABLED", "1")
     claude_calls: list[str] = []
 
     def fail_claude_prechunk(_ctx: TurnContext, _sse: StreamSink | None) -> TurnResult:

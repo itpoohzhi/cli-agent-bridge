@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar, Protocol, cast, runtime_checkable
 
 from core.turn_usage import UsageUpdate
+from core.stdio_resident.turn_context_wire import sanitize_turn_context
 
 
 @dataclass(frozen=True)
@@ -131,15 +132,20 @@ class StreamJsonDriver(StdioProtocolDriver):
         prompt: str,
         turn_context: Mapping[str, Any] | None = None,
     ) -> bytes:
-        context = dict(turn_context or {})
-        raw_line = context.get("raw_line")
+        raw_line = turn_context.get("raw_line") if turn_context else None
         if raw_line is not None:
             return (str(raw_line).rstrip("\r\n") + "\n").encode()
 
         payload: dict[str, Any] = {"prompt": prompt}
-        payload.update(context)
+        payload.update(sanitize_turn_context(turn_context, reserved_keys=payload))
         return (
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+            json.dumps(
+                payload,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+            + "\n"
         ).encode()
 
     def decode_line(self, raw_line: str) -> DecodedChunk | None:

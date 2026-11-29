@@ -19,6 +19,7 @@ from core.claude_zero_canon import (
     serialize_claude_json,
 )
 from core.stdio_resident.config import suppress_builtin_tools_enabled
+from core.stdio_resident.turn_context_wire import sanitize_turn_context
 from core.stdio_resident.protocol_driver import (
     DecodedChunk,
     DriverCapabilities,
@@ -73,9 +74,8 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
             "type": "user",
             "message": {"role": "user", "content": prompt},
         }
-        if turn_context:
-            payload.update(turn_context)
-        return (json.dumps(payload, ensure_ascii=False) + "\n").encode()
+        payload.update(sanitize_turn_context(turn_context, reserved_keys=payload))
+        return (json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n").encode()
 
     @override
     def decode_line(self, raw_line: str) -> DecodedChunk | None:

@@ -41,7 +41,7 @@ SYSTEM_REASON_CODES: Final[frozenset[str]] = frozenset(
         "upstream_response_too_large",
         "upstream_stream_error",
         "tool_call_parse_error",
-        "live_prefix_invalidated",
+        "live_prefix_invalidated", "resident_precommit_refusal", "resident_dispatch_failed",
     )
 )
 
