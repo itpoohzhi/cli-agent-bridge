@@ -52,9 +52,10 @@ class TelemetryReader:
         self._c: dict[str, Any] = {key: opt(key, cfg) for key in CONFIG_KEYS}
         self._queue: queue.Queue[Mapping[str, Any]] = queue.Queue(maxsize=max(1, as_int(self._c["queue_maxsize"])))
         self._db_lock, self._stat_lock = threading.RLock(), threading.Lock()
-        self._stats = {"dropped_events": 0, "prune_errors": 0, "rollback_errors": 0}
+        self._stats = {"dropped_events": 0, "prune_errors": 0, "rollback_errors": 0, "usage_log_errors": 0}
         self._con: Any = None
         self._ready = False
+        self._split_store = False
         self.recent_limit = as_int(self._c["recent_limit"])
         self.engine, self.db_path = "disabled", str(first_truthy(db_path, opt("db_path", cfg)))
 
@@ -64,6 +65,25 @@ class TelemetryReader:
     def usage_log_status(self) -> dict[str, Any]:
         """Снимок состояния ротационного usage-лога (в базовом reader отключён)."""
         return {"enabled": False}
+
+    def spool_status(self) -> dict[str, Any]:
+        """Снимок состояния NDJSON-спула суб-мостов (в базовом reader отключён)."""
+        return {
+            "enabled": False, "spool_ingested": 0, "spool_errors": 0, "spool_lag_bytes": 0,
+            "spool_segments": 0, "spool_overflow": False, "spool_db_failures": 0,
+            "spool_poison_skipped": 0, "spool_poison_dropped_rows": 0, "spool_quarantine_errors": 0,
+        }
+
+    def is_db_healthy(self) -> bool:
+        """Лёгкая проба соединения БД (SELECT 1 под db_lock) для отличия outage от poison-строки."""
+        with self._db_lock:
+            if not self._ready or self._con is None:
+                return False
+            try:
+                self._con.execute("SELECT 1").fetchone()
+            except Exception:  # noqa: BLE001 - любой сбой пробы означает недоступность БД
+                return False
+            return True
 
     def _thresholds(self) -> AnomalyThresholds:
         """Пороги детектора всплесков prompt_tokens из конфигурации стора."""
@@ -95,15 +115,18 @@ class TelemetryReader:
         live = self.ensure_open()
         with self._stat_lock:
             stats = dict(self._stats)
+        usage_log = self.usage_log_status()
         payload: dict[str, Any] = {
-            "enabled": live, "engine": self.engine, "db_path": self.db_path,
+            "enabled": live, "disabled": not live or self.engine == "disabled",
+            "engine": self.engine, "split_store": bool(self._split_store), "db_path": self.db_path,
             "window_hours": self._window(window_hours), "generated_at": time.time(),
             "dropped_events": stats["dropped_events"], "prune_errors": stats["prune_errors"],
-            "queue_size": self._queue.qsize(),
+            "usage_log_errors": stats["usage_log_errors"] + as_int(usage_log.get("usage_log_errors")),
+            "queue_size": self._queue.qsize(), "spool_status": self.spool_status(),
             "summary": {**add_aliases(dict.fromkeys([*SUMMARY_COLS, "ok_rate_pct"], 0)), "cache_hit_pct": 0.0},
             "by_model": [], "by_backend": [], "by_client": [], "by_hour": [],
             "by_day": [], "by_role": [], "recent_requests": [],
-            "prompt_anomalies": [], "anomalies_candidates_truncated": False, "usage_log": self.usage_log_status(),
+            "prompt_anomalies": [], "anomalies_candidates_truncated": False, "usage_log": usage_log,
         }
         since = payload["generated_at"] - payload["window_hours"] * 3600.0
         with self._db_lock:  # F-006/F-021: один атомарный снимок — весь SQL в одном захвате db_lock
