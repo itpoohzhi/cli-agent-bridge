@@ -10,6 +10,7 @@ from core import manifest_dialect_dispatch as _mdd
 from core.http_post_context import PostRequestContext
 from core.http_post_ingress import begin_post, read_post_request
 from core.http_post_routing import PostRoute, PreparedPostBody, log_route, native_autonomy, native_effort, prepare_post_body, prepare_route_request, resolve_post_route, selected_route_allowed
+from core.ingress_surrogate_guard import guard_route_payload, safe_transcribe
 from core.native_turn_context import build_native_turn_payload, native_payload_scope
 from core.param_adapter import ThinkingBudgetConfigError
 from core.resident_identity import turn_ids_and_resident_ctx
@@ -150,14 +151,9 @@ def _render_native(route: PostRoute, ctx: dict[str, Any], adapter: Any) -> bool:
     )
     if instr is None:
         return False
-    ctx["prompt"] = host._messages_to_prompt(ctx["messages"], tools, choice, images)
-    transcript = host._transcribe(ctx["messages"], tools, choice, images)
-    if not transcript["runnable"]:
-        if ctx["route"] not in ("image", "title"):
-            ctx["route"] = "fallback"
-        transcript = {"system": None, "runnable": True, "items": [{
-            "role": "user", "text": ctx["prompt"], "digest": host._digest(ctx["prompt"]),
-        }]}
+    transcript = safe_transcribe(route, ctx, tools, choice, images)
+    if transcript is None:
+        return False
     ctx["rpc"] = transcript
     ctx["instr"] = instr if ctx["route"] in ("keyed", "nokey") else (0, "-", 0)
     return True
@@ -193,6 +189,7 @@ def _create_turn(route: PostRoute, ctx: dict[str, Any]) -> tuple[Any, bool]:
         resume_turn_id=ctx["resume_turn_id"] or None, stream=bool(route.request.get("stream")),
         emulate_tools=ctx["emulate_tools"], idle_timeout_s=handler._effective_idle_timeout_s(),
         safety_cap_s=handler._effective_safety_cap_s(),
+        scope_client_turn_id=True,
     )
 
 
@@ -243,7 +240,7 @@ def _run_native_scoped(route: PostRoute, ctx: dict[str, Any], adapter: Any) -> N
 
 def dispatch_route(route: PostRoute, body: PreparedPostBody | None = None) -> None:
     """Разделяет raw passthrough и CLI, не повторяя исполненный POST."""
-    if not selected_route_allowed(route):
+    if not selected_route_allowed(route) or not guard_route_payload(route):
         return
     adapter = route.host.BACKENDS.get(route.model["backend"])
     if isinstance(adapter, route.host.PassthroughAdapter):

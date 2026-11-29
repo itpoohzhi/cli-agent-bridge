@@ -25,7 +25,6 @@ import hmac
 import json
 import os
 from pathlib import Path
-import queue
 import re
 import signal
 import tempfile
@@ -35,11 +34,32 @@ from typing import Any
 import uuid
 
 from core.backend_adapter import ToolCall, TurnResult, Usage
+from core.cli_runtime_config import WatchdogConfig
+from core.ingress_surrogate_guard import validate_no_lone_surrogates
 from core.liveness_signals import FLAG_TELEMETRY, LivenessSnapshot
 from core.runtime_env import flag_enabled
 from core.stream_fsm.machine import StreamMachine
 from core.stream_fsm.types import EmitChunk, EmitSSE, EmitToolCall
-from core.cli_runtime_config import WatchdogConfig
+from core.turn_owner_policy import (
+    TURN_ID_RE as TURN_ID_RE,
+    compute_owner_hash as compute_owner_hash,
+    diagnose_snapshot_salt_mismatch,
+    generate_server_turn_id,
+    get_owner_salt_info,
+    hash_owner_token,
+    owner_mismatch,
+    qualify_turn_id,
+    redact_turn_snapshot,
+    validate_turn_id,
+)
+from core.turn_ring_policy import (
+    BufferedTurnEvent,
+    StreamSubscriber,
+    clear_ring_events,
+    evict_ring_events,
+    normalize_replay_tool_call,
+    normalize_replay_usage,
+)
 from core.watchdog import AdaptiveTimeoutController, ProcessWatchdog
 
 SNAPSHOT_SCHEMA_VERSION = "1.0"
@@ -81,8 +101,6 @@ class HistoryPrefixGuard:
                 break
         return consumed == self.count and hmac.compare_digest(head, self.head)
 
-
-TURN_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 KNOWN_EVENT_KINDS = frozenset(
     {"reasoning", "content", "tool_call", "error", "done", "status"}
@@ -127,21 +145,7 @@ _SECRET_PATTERNS = (
 )
 
 
-def validate_turn_id(turn_id: Any) -> bool:
-    """Проверяет идентификатор хода по строгому шаблону `^[a-zA-Z0-9_-]{1,64}$`."""
-    return isinstance(turn_id, str) and bool(TURN_ID_RE.fullmatch(turn_id))
-
-
-def _owner_mismatch(supplied: str | None, saved: str | None) -> bool:
-    return supplied is not None and bool(saved) and saved != supplied
-
-
-def hash_owner_token(token_or_peer: str | None) -> str:
-    """Вычисляет SHA-256 хеш токена владельца или локального пира для изоляции хода."""
-    raw = (token_or_peer or "anonymous").strip()
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
+_owner_mismatch = owner_mismatch
 hash_token = hash_owner_token
 
 
@@ -223,6 +227,7 @@ def compute_turn_key(
     default_workspace: str = "",
 ) -> str:
     """Детерминированный `turn_key` по спецификации §4.1 (включая последнее сообщение)."""
+    validate_no_lone_surrogates((cwd, model, session_id, messages, default_workspace))
     raw_cwd = (cwd or default_workspace or "").strip() or "."
     norm_cwd = os.path.normpath(raw_cwd)
     norm_model = (model or "").strip()
@@ -300,138 +305,6 @@ class GapDetectedError(Exception):
         }
 
 
-@dataclass(frozen=True)
-class BufferedTurnEvent:
-    """Событие хода в кольцевом буфере `TurnBuffer` с монотонным `seq`."""
-
-    seq: int
-    ts: float
-    kind: str
-    payload: Any
-    byte_len: int
-
-    def to_sse_frame(
-        self,
-        *,
-        completion_id: str = "",
-        created: int = 0,
-        model: str = "",
-    ) -> str:
-        """Форматирует событие в SSE-кадр с заголовком `id: <seq>`."""
-        cid = completion_id or f"chatcmpl-turn-{self.seq}"
-        ts_created = created or int(self.ts)
-        if self.kind in ("content", "reasoning"):
-            field_name = "content" if self.kind == "content" else "reasoning_content"
-            text_val = (
-                self.payload
-                if isinstance(self.payload, str)
-                else str(self.payload or "")
-            )
-            data = json.dumps(
-                {
-                    "id": cid,
-                    "object": "chat.completion.chunk",
-                    "created": ts_created,
-                    "model": model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {field_name: text_val},
-                            "finish_reason": None,
-                        }
-                    ],
-                },
-                ensure_ascii=False,
-            )
-            return f"id: {self.seq}\ndata: {data}\n\n"
-        if self.kind == "tool_call":
-            call_dict = (
-                self.payload
-                if isinstance(self.payload, dict)
-                else asdict(self.payload)
-                if hasattr(self.payload, "__dataclass_fields__")
-                else {"function": {"name": "unknown", "arguments": str(self.payload)}}
-            )
-            data = json.dumps(
-                {
-                    "id": cid,
-                    "object": "chat.completion.chunk",
-                    "created": ts_created,
-                    "model": model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {"tool_calls": [call_dict]},
-                            "finish_reason": None,
-                        }
-                    ],
-                },
-                ensure_ascii=False,
-            )
-            return f"id: {self.seq}\ndata: {data}\n\n"
-        if self.kind == "error":
-            err_obj = self.payload if isinstance(self.payload, dict) else {"message": str(self.payload), "type": "stream_error"}
-            msg = str(err_obj.get("message") or self.payload)
-            from core.stream_framing import build_stream_error_chunk
-            chunk_obj = build_stream_error_chunk(
-                message=msg, model=model, code=str(err_obj.get("code") or "stream_error"),
-                error_type=str(err_obj.get("type") or "stream_error"), completion_id=cid, created=ts_created,
-            )
-            return f"id: {self.seq}\ndata: {json.dumps(chunk_obj, ensure_ascii=False)}\n\ndata: [DONE]\n\n"
-        if self.kind == "done":
-            finish = "stop"
-            usage_payload = None
-            if isinstance(self.payload, dict):
-                finish = str(self.payload.get("finish_reason") or "stop")
-                usage_payload = self.payload.get("usage")
-            chunk_obj: dict[str, Any] = {
-                "id": cid,
-                "object": "chat.completion.chunk",
-                "created": ts_created,
-                "model": model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
-            }
-            if usage_payload:
-                chunk_obj["usage"] = usage_payload
-            data = json.dumps(chunk_obj, ensure_ascii=False)
-            return f"id: {self.seq}\ndata: {data}\n\ndata: [DONE]\n\n"
-        # Расширяемый passthrough для status и неизвестных будущих типов событий (FU-002).
-        raw_data = json.dumps(
-            self.payload
-            if isinstance(self.payload, (dict, list, str, int, float, bool))
-            or self.payload is None
-            else str(self.payload),
-            ensure_ascii=False,
-        )
-        return f"event: {self.kind}\nid: {self.seq}\ndata: {raw_data}\n\n"
-
-
-class StreamSubscriber:
-    """Подписчик живого SSE-потока с неблокирующей очередью доставки."""
-
-    def __init__(self, subscriber_id: str | None = None, maxsize: int = 4096) -> None:
-        self.subscriber_id = subscriber_id or uuid.uuid4().hex[:12]
-        self.queue: queue.Queue[BufferedTurnEvent | None] = queue.Queue(maxsize=maxsize)
-        self.closed = False
-
-    def publish(self, event: BufferedTurnEvent | None) -> bool:
-        if self.closed:
-            return False
-        try:
-            self.queue.put_nowait(event)
-            return True
-        except queue.Full:
-            self.closed = True
-            return False
-
-    def close(self) -> None:
-        self.closed = True
-        try:
-            self.queue.put_nowait(None)
-        except queue.Full:
-            pass
-
-
 class TurnBuffer:
     """Кольцевой буфер событий одного хода с лимитом `MAX_TURN_TEXT_BYTES` (10 МиБ)."""
 
@@ -444,6 +317,7 @@ class TurnBuffer:
         self.total_bytes: int = 0
         self.evicted_bytes: int = 0
         self.evicted_count: int = 0
+        self.subscriber_overflow_count: int = 0
         self.sealed: bool = False
 
         self._reasoning_chunks: deque[str] = deque()
@@ -451,7 +325,7 @@ class TurnBuffer:
         self._content_chunks: deque[str] = deque()
         self._content_bytes: int = 0
         self.tool_calls: list[dict[str, Any]] = []
-        self.usage: dict[str, int] = {
+        self.usage: dict[str, Any] = {
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "total_tokens": 0,
@@ -470,7 +344,13 @@ class TurnBuffer:
                 events.append(self.append("reasoning" if eff.is_reasoning else "content", eff.text))
             elif isinstance(eff, EmitToolCall):
                 fn_dict = {"name": eff.name, "arguments": eff.arguments} if eff.name else {"arguments": eff.arguments}
-                events.append(self.append("tool_call", {"function": fn_dict}))
+                call_payload: dict[str, Any] = {
+                    "index": int(eff.index),
+                    "id": eff.call_id or f"call_turn_{self.last_seq + 1}",
+                    "type": "function",
+                    "function": fn_dict,
+                }
+                events.append(self.append("tool_call", call_payload))
             elif isinstance(eff, EmitSSE) and eff.event == "error":
                 events.append(self.append("error", eff.data))
         return events
@@ -522,55 +402,36 @@ class TurnBuffer:
             elif kind == "content" and isinstance(payload, str):
                 self._content_bytes = self._append_bounded_text(self._content_chunks, self._content_bytes, payload)
             elif kind == "tool_call":
-                call_dict = dict(payload) if isinstance(payload, dict) else asdict(payload) if hasattr(payload, "__dataclass_fields__") else {"function": {"name": "unknown", "arguments": str(payload)}}
-                self.tool_calls.append(call_dict)
+                self.tool_calls.append(normalize_replay_tool_call(payload, fallback_seq=seq))
             elif kind == "error":
                 self.error = dict(payload) if isinstance(payload, dict) else {"message": str(payload), "type": "stream_error"}
             elif kind == "done" and isinstance(payload, dict) and isinstance(payload.get("usage"), dict):
                 self.set_usage(payload["usage"])
 
-            # Вытеснение старых событий при превышении кольцевого лимита (RW-006).
-            while self.total_bytes > self.max_bytes and self._events:
-                evicted = self._events.popleft()
-                self.total_bytes = max(0, self.total_bytes - evicted.byte_len)
-                self.evicted_bytes += evicted.byte_len
-                self.evicted_count += 1
-
-            if self._events:
-                self.oldest_available_seq = self._events[0].seq
-            else:
-                self.oldest_available_seq = self.last_seq + 1
-
+            self.total_bytes, ev_bytes, ev_cnt, self.oldest_available_seq = evict_ring_events(
+                self._events, self.total_bytes, self.max_bytes, self.last_seq
+            )
+            self.evicted_bytes += ev_bytes
+            self.evicted_count += ev_cnt
             subscribers = list(self._subscribers.values())
 
+        overflows = 0
         for sub in subscribers:
+            was_overflowed = sub.overflowed
             sub.publish(event)
+            if sub.overflowed and not was_overflowed:
+                overflows += 1
+        if overflows:
+            with self._lock:
+                self.subscriber_overflow_count += overflows
         return event
 
     def set_usage(self, usage: Usage | dict[str, Any]) -> None:
-        """Обновляет счётчики токенов хода."""
+        """Обновляет счётчики токенов хода в OpenAI wire-формате."""
+        if not isinstance(usage, (Usage, dict)):
+            return
         with self._lock:
-            if isinstance(usage, Usage):
-                in_tok = int(usage.input_tokens or 0)
-                out_tok = int(usage.output_tokens or 0)
-                cache_tok = usage.cache_read_tokens
-            elif isinstance(usage, dict):
-                in_tok = int(
-                    usage.get("prompt_tokens") or usage.get("input_tokens") or 0
-                )
-                out_tok = int(
-                    usage.get("completion_tokens") or usage.get("output_tokens") or 0
-                )
-                cache_tok = usage.get("cache_read_tokens")
-            else:
-                return
-            self.usage = {
-                "prompt_tokens": in_tok,
-                "completion_tokens": out_tok,
-                "total_tokens": in_tok + out_tok,
-            }
-            if cache_tok is not None:
-                self.usage["cache_read_tokens"] = int(cache_tok)
+            self.usage = normalize_replay_usage(usage)
 
     def get_reasoning_text(self) -> str:
         with self._lock:
@@ -594,9 +455,13 @@ class TurnBuffer:
     def clear_ring_memory(self) -> int:
         """Освобождает кольцевой список событий в памяти после сброса снапшота на диск."""
         with self._lock:
-            freed = self.total_bytes
-            self._events.clear()
+            freed, evicted, oldest = clear_ring_events(
+                self._events, self.total_bytes, self.last_seq
+            )
             self.total_bytes = 0
+            self.evicted_bytes += freed
+            self.evicted_count += evicted
+            self.oldest_available_seq = oldest
             return freed
 
     def check_gap(
@@ -679,6 +544,7 @@ class ManagedTurn:
     backend: str
     cwd: str
     owner_token_hash: str
+    owner_salt_fingerprint: str = ""
     stream: bool = True
     emulate_tools: bool = False
     status: str = STATE_QUEUED
@@ -770,7 +636,12 @@ class ManagedTurn:
             return True
         return False
 
-    def to_snapshot_dict(self, *, scrub_secrets: bool = True) -> dict[str, Any]:
+    def to_snapshot_dict(
+        self,
+        *,
+        scrub_secrets: bool = True,
+        include_owner_hash: bool = False,
+    ) -> dict[str, Any]:
         """Формирует словарь состояния версии `1.0` для `GET /v1/turns/<turn_id>` и диска."""
         with self._lock:
             reasoning = self.buffer.get_reasoning_text()
@@ -791,7 +662,7 @@ class ManagedTurn:
             tool_calls = list(self.buffer.tool_calls)
             if not tool_calls and self.result is not None and self.result.tool_calls:
                 tool_calls = [asdict(tc) for tc in self.result.tool_calls]
-            return {
+            snap: dict[str, Any] = {
                 "schema_version": SNAPSHOT_SCHEMA_VERSION,
                 "turn_id": self.turn_id,
                 "turn_key": self.turn_key,
@@ -809,9 +680,16 @@ class ManagedTurn:
                 "tool_calls": tool_calls,
                 "usage": dict(self.buffer.usage),
                 "error": err_obj,
-                "owner_token_hash": self.owner_token_hash,
                 **({"liveness": self._liveness_snapshot.to_wire()} if self._liveness_snapshot else {}),
             }
+            if include_owner_hash:
+                snap["owner_token_hash"] = self.owner_token_hash
+                snap["owner_salt_fingerprint"] = (
+                    self.owner_salt_fingerprint
+                    or get_owner_salt_info().salt_fingerprint
+                )
+                return snap
+            return redact_turn_snapshot(snap)
 
 
 def _atomic_write_json_0600(path: Path, payload: Any) -> None:
@@ -1029,7 +907,7 @@ class TurnSessionManager:
         try:
             self.ensure_state_dirs()
             path = self.turns_dir / f"{turn.turn_id}.json"
-            snapshot = turn.to_snapshot_dict(scrub_secrets=True)
+            snapshot = turn.to_snapshot_dict(scrub_secrets=True, include_owner_hash=True)
             _atomic_write_json_0600(path, snapshot)
             turn.state_dump_path = str(path)
             return path
@@ -1100,6 +978,20 @@ class TurnSessionManager:
         with self._lock:
             return sum(1 for t in self._turns_by_id.values() if t.is_active)
 
+    def _resolve_turn_locked(
+        self, turn_id: str, owner_token_hash: str | None
+    ) -> ManagedTurn | None:
+        turn = self._turns_by_id.get(turn_id)
+        if turn is not None:
+            return turn
+        if owner_token_hash and not turn_id.startswith(("client:", "srv:")):
+            try:
+                qualified = qualify_turn_id(turn_id, owner_token_hash)
+            except (ValueError, PermissionError):
+                return None
+            return self._turns_by_id.get(qualified)
+        return None
+
     def find_active_by_key(
         self, turn_key: str, owner_token_hash: str | None = None
     ) -> ManagedTurn | None:
@@ -1112,7 +1004,7 @@ class TurnSessionManager:
             if turn is None or not turn.is_active:
                 self._active_by_key.pop(turn_key, None)
                 return None
-            if _owner_mismatch(owner_token_hash, turn.owner_token_hash):
+            if owner_mismatch(turn.owner_token_hash, owner_token_hash):
                 return None
             return turn
 
@@ -1122,14 +1014,14 @@ class TurnSessionManager:
         *,
         owner_token_hash: str | None = None,
     ) -> ManagedTurn:
-        """Возвращает `ManagedTurn` по `turn_id` с проверкой формата и владельца."""
+        """Возвращает `ManagedTurn` по `turn_id` с fail-closed проверкой формата и владельца."""
         if not validate_turn_id(turn_id):
             raise InvalidTurnIdError(f"Invalid turn_id: {turn_id!r}")
         with self._lock:
-            turn = self._turns_by_id.get(turn_id)
+            turn = self._resolve_turn_locked(turn_id, owner_token_hash)
         if turn is None:
             raise TurnNotFoundError(turn_id)
-        if _owner_mismatch(owner_token_hash, turn.owner_token_hash):
+        if owner_mismatch(turn.owner_token_hash, owner_token_hash):
             raise TurnForbiddenError(turn_id)
         return turn
 
@@ -1139,26 +1031,35 @@ class TurnSessionManager:
         *,
         owner_token_hash: str | None = None,
     ) -> dict[str, Any]:
-        """Возвращает снапшот хода из памяти или с диска (`workspace/state/turns/<id>.json`)."""
+        """Возвращает редактированный снапшот хода из памяти или с диска (fail-closed по владельцу)."""
         if not validate_turn_id(turn_id):
             raise InvalidTurnIdError(f"Invalid turn_id: {turn_id!r}")
         with self._lock:
-            turn = self._turns_by_id.get(turn_id)
+            turn = self._resolve_turn_locked(turn_id, owner_token_hash)
         if turn is not None:
-            if _owner_mismatch(owner_token_hash, turn.owner_token_hash):
+            if owner_mismatch(turn.owner_token_hash, owner_token_hash):
                 raise TurnForbiddenError(turn_id)
-            return turn.to_snapshot_dict(scrub_secrets=True)
+            return redact_turn_snapshot(turn.to_snapshot_dict(scrub_secrets=True))
 
         disk_path = self.turns_dir / f"{turn_id}.json"
+        if not disk_path.is_file() and owner_token_hash and not turn_id.startswith(("client:", "srv:")):
+            try:
+                disk_path = self.turns_dir / f"{qualify_turn_id(turn_id, owner_token_hash)}.json"
+            except (ValueError, PermissionError):
+                pass
         if not disk_path.is_file():
             raise TurnNotFoundError(turn_id)
         try:
             data = json.loads(disk_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise TurnNotFoundError(turn_id) from exc
-        if _owner_mismatch(owner_token_hash, data.get("owner_token_hash")):
+        if not isinstance(data, dict) or owner_mismatch(
+            data.get("owner_token_hash"), owner_token_hash
+        ):
+            if isinstance(data, dict):
+                diagnose_snapshot_salt_mismatch(turn_id, data, log_fn=self._log)
             raise TurnForbiddenError(turn_id)
-        return data
+        return redact_turn_snapshot(data)
 
     def create_or_attach_turn(
         self,
@@ -1177,6 +1078,7 @@ class TurnSessionManager:
         idle_timeout_s: float | None = None,
         safety_cap_s: float | None = None,
         slot_release_fn: Callable[[], None] | None = None,
+        scope_client_turn_id: bool = False,
     ) -> tuple[ManagedTurn, bool]:
         """Создаёт новый `ManagedTurn` или подключается к уже идущему активному ходу.
 
@@ -1190,7 +1092,7 @@ class TurnSessionManager:
                     f"Invalid X-Turn-Resume-Id: {resume_turn_id!r}"
                 )
             existing = self.get_turn(
-                resume_turn_id, owner_token_hash=owner_token_hash or None
+                resume_turn_id, owner_token_hash=owner_token_hash
             )
             with self._lock:
                 if existing.status == STATE_RUNNING_DETACHED:
@@ -1198,9 +1100,21 @@ class TurnSessionManager:
                     existing.updated_at = time.time()
             return existing, True
 
+        qualified_requested_id: str | None = None
         if requested_turn_id is not None and requested_turn_id != "":
             if not validate_turn_id(requested_turn_id):
                 raise InvalidTurnIdError(f"Invalid X-Turn-Id: {requested_turn_id!r}")
+            if scope_client_turn_id or requested_turn_id.startswith(("client:", "srv:")):
+                try:
+                    qualified_requested_id = qualify_turn_id(
+                        requested_turn_id, owner_token_hash
+                    )
+                except PermissionError as exc:
+                    raise TurnForbiddenError(requested_turn_id) from exc
+                except ValueError as exc:
+                    raise InvalidTurnIdError(str(exc)) from exc
+            else:
+                qualified_requested_id = requested_turn_id
 
         turn_key = compute_turn_key(
             cwd=cwd,
@@ -1211,14 +1125,10 @@ class TurnSessionManager:
         )
 
         with self._lock:
-            if requested_turn_id and requested_turn_id in self._turns_by_id:
-                existing_by_id = self._turns_by_id[requested_turn_id]
-                if (
-                    owner_token_hash
-                    and existing_by_id.owner_token_hash
-                    and existing_by_id.owner_token_hash != owner_token_hash
-                ):
-                    raise TurnForbiddenError(requested_turn_id)
+            if qualified_requested_id and qualified_requested_id in self._turns_by_id:
+                existing_by_id = self._turns_by_id[qualified_requested_id]
+                if owner_mismatch(existing_by_id.owner_token_hash, owner_token_hash):
+                    raise TurnForbiddenError(qualified_requested_id)
                 if existing_by_id.is_active:
                     if existing_by_id.status == STATE_RUNNING_DETACHED:
                         existing_by_id.status = STATE_RUNNING_ATTACHED
@@ -1229,10 +1139,8 @@ class TurnSessionManager:
             if active_tid:
                 active_turn = self._turns_by_id.get(active_tid)
                 if active_turn is not None and active_turn.is_active:
-                    if active_turn.status == STATE_RUNNING_DETACHED and (
-                        not owner_token_hash
-                        or not active_turn.owner_token_hash
-                        or active_turn.owner_token_hash == owner_token_hash
+                    if active_turn.status == STATE_RUNNING_DETACHED and not owner_mismatch(
+                        active_turn.owner_token_hash, owner_token_hash
                     ):
                         active_turn.status = STATE_RUNNING_ATTACHED
                         active_turn.updated_at = time.time()
@@ -1245,9 +1153,9 @@ class TurnSessionManager:
                     self._active_by_key.pop(turn_key, None)
 
             turn_id = (
-                requested_turn_id
-                if (requested_turn_id and requested_turn_id not in self._turns_by_id)
-                else f"turn_{uuid.uuid4().hex[:16]}"
+                qualified_requested_id
+                if (qualified_requested_id and qualified_requested_id not in self._turns_by_id)
+                else generate_server_turn_id()
             )
             eff_rid = rid or f"r-{uuid.uuid4().hex[:8]}"
             eff_idle = (
@@ -1278,6 +1186,7 @@ class TurnSessionManager:
                 backend=backend,
                 cwd=cwd,
                 owner_token_hash=owner_token_hash,
+                owner_salt_fingerprint=get_owner_salt_info().salt_fingerprint,
                 stream=stream,
                 emulate_tools=emulate_tools,
                 status=STATE_RUNNING_ATTACHED,
@@ -1352,6 +1261,14 @@ class TurnSessionManager:
     ) -> ManagedTurn:
         """Явно отменяет ход (`SIGTERM -> 2s -> SIGKILL`), немедленно освобождая слот (RW-001)."""
         turn = self.get_turn(turn_id, owner_token_hash=owner_token_hash)
+        return self._cancel_managed_turn(turn, reason=reason)
+
+    def _cancel_managed_turn(
+        self,
+        turn: ManagedTurn,
+        *,
+        reason: str = "client_cancelled",
+    ) -> ManagedTurn:
         with self._lock:
             if turn.status == STATE_CANCELLED:
                 return turn
@@ -1701,11 +1618,8 @@ class TurnSessionManager:
                 if client_gone_fn is not None and client_gone_fn():
                     self.mark_detached(turn.turn_id)
                     return
-                try:
-                    ev = subscriber.queue.get(
-                        timeout=max(0.05, float(keepalive_interval_s))
-                    )
-                except queue.Empty:
+                has_item, ev = subscriber.next_event(keepalive_interval_s)
+                if not has_item:
                     if client_gone_fn is not None and client_gone_fn():
                         self.mark_detached(turn.turn_id)
                         return
@@ -1739,7 +1653,7 @@ class TurnSessionManager:
             active = [t for t in self._turns_by_id.values() if t.is_active]
         for turn in active:
             try:
-                self.cancel_turn(turn.turn_id, reason="reset")
+                self._cancel_managed_turn(turn, reason="reset")
             except Exception:  # noqa: BLE001
                 pass
         with self._cond:
