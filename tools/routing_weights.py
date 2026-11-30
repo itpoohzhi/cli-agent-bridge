@@ -2,7 +2,18 @@
 """CLI управления оперативными весами маршрутизации и безопасной пересборки каталога."""
 from __future__ import annotations
 
-import argparse, contextlib, fcntl, json, os, re, stat, subprocess, sys, time, urllib.error, urllib.request
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
