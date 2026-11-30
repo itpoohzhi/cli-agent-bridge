@@ -131,6 +131,18 @@ def _v2_action(handler: PostHandler, body: dict[str, Any], tracker: Any) -> None
             handler._reject(400, "invalid_request", "set_mode requires quarantine v2")
 
 
+def _clear_all_action(handler: PostHandler, tracker: ModelPenaltyTracker) -> None:
+    try:
+        res = tracker.reset_all()
+    except Exception as exc:  # noqa: BLE001 - ошибка хранилища не должна давать ложный 200
+        handler._send(503, {"error": {"message": str(exc), "type": "storage_error"}})
+    else:
+        payload: dict[str, Any] = {"ok": True, "action": "clear_all"}
+        if isinstance(res, dict):
+            payload.update(res)
+        handler._send(200, payload)
+
+
 def _dispatch(
     handler: PostHandler, body: dict[str, Any], tracker: ModelPenaltyTracker,
 ) -> None:
@@ -140,9 +152,7 @@ def _dispatch(
     if action in ("unban", "ban"):
         return _model_action(handler, body, tracker)
     if action == "clear_all":
-        tracker.reset_all()
-        handler._send(200, {"ok": True, "action": "clear_all"})
-        return
+        return _clear_all_action(handler, tracker)
     if action in ("tick", "gc", "set_mode"):
         return _v2_action(handler, body, tracker)
     handler._send(400, {

@@ -70,13 +70,17 @@ class QuarantineV2Tracker:
         )
         self._ticker: threading.Thread | None = None
         self.storage_path = settings.state_dir / "ledger-v2.json"
-        self.enabled: bool = settings.cfg.MODE == "enforcing"
         self.max_start_fails: int = settings.cfg.STORM_N
         self.cooldown_seconds: float = float(settings.cfg.BACKOFF_BASE_SECONDS)
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> QuarantineV2Tracker:
         return cls(QuarantineV2Settings.from_env(environ))
+
+    @property
+    def enabled(self) -> bool:
+        with self._lock:
+            return self._ctx.cfg.MODE == "enforcing"
 
     @property
     def mode(self) -> str:
@@ -115,7 +119,6 @@ class QuarantineV2Tracker:
                 model_notes_path=self._ctx.model_notes_path,
                 cfg=new_cfg,
             )
-            self.enabled = mode == "enforcing"
             return mode
 
     def set_enabled(self, enabled: bool) -> bool:
@@ -162,12 +165,10 @@ class QuarantineV2Tracker:
             rec = record_event(
                 self._ctx, Event(key, klass, quota_reset_seconds=quota_reset_seconds), now
             )
-            if rec is None:
-                st = self.get_model_status(model_id, transport)
-                return bool(st["is_penalized"]), int(st["fails"]), float(st["penalized_until"])
-            until = float(rec["quarantine_until"] or 0.0)
-            pen = rec["state"] == "PROBE" or (rec["state"] == "QUARANTINE" and until > now)
-            return pen, len(rec["fail_timestamps"]), until
+            decision = decide(self._ctx, key, now)
+            rec_dict = dict(rec) if rec is not None else safe_peek(self._ctx.state_dir, key)
+            st = format_status(key, decision, rec_dict, now, self._ctx.cfg.MODE)
+            return bool(st["is_penalized"]), int(st["fails"]), float(st["penalized_until"])
 
     def record_start_success(self, model_id: str, transport: str | None = None) -> None:
         now = float(self._clock())
@@ -190,8 +191,6 @@ class QuarantineV2Tracker:
         now = float(self._clock())
         with self._lock:
             key = self.resolve_pair_key(model_id, transport)
-            if not self.enabled:
-                self.set_mode("enforcing")
             if dur == 0.0:
                 clear(self._ctx, key, now, reset_escalation=False)
             else:
@@ -203,16 +202,28 @@ class QuarantineV2Tracker:
         with self._lock:
             clear(self._ctx, self.resolve_pair_key(model_id, transport), now, reset_escalation=True)
 
-    def reset_all(self) -> None:
+    def reset_all(self) -> dict[str, list[str]]:
         now = float(self._clock())
         with self._lock:
-            try:
-                snap = Ledger(self._ctx.state_dir).read_snapshot()
-            except LedgerError:
-                return
-            for key, rec in list(snap["records"].items()):
-                if not rec.get("legacy"):
-                    clear(self._ctx, key, now, reset_escalation=True)
+            snap = Ledger(self._ctx.state_dir).read_snapshot()
+            buckets: dict[str, list[str]] = {
+                "CLEARED": [], "LEGACY_NOOP": [], "HARD_EXCLUDED": [], "NOT_FOUND": [],
+            }
+            errors: list[str] = []
+            for key in sorted(snap["records"]):
+                res = clear(self._ctx, key, now, reset_escalation=True)
+                target = buckets.get(res.reason)
+                if target is None:
+                    errors.append(f"{key}:{res.reason}")
+                else:
+                    target.append(key)
+            if errors:
+                raise LedgerError(f"reset_all incomplete: {', '.join(errors)}")
+            return {
+                "cleared": buckets["CLEARED"],
+                "skipped_legacy": buckets["LEGACY_NOOP"],
+                "skipped_hard_excluded": buckets["HARD_EXCLUDED"],
+            }
 
     def tick_now(self) -> bool:
         with self._lock:

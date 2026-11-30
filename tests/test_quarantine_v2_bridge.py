@@ -13,7 +13,7 @@ import pytest
 
 import core.model_penalty as model_penalty
 from core.quarantine_http import handle_quarantine_get, handle_quarantine_post
-from core.quarantine_machine import QuarantineConfig, load_static_layer
+from core.quarantine_machine import LedgerError, QuarantineConfig, load_static_layer
 from core.quarantine_v2_adapter import (
     QuarantineV2Settings,
     QuarantineV2Tracker,
@@ -104,12 +104,18 @@ def test_feature_flag_and_settings_from_env(tmp_path: Path, monkeypatch: pytest.
 def test_reason_classification_matrix() -> None:
     assert classify_bridge_reason("") == "UNKNOWN"
     assert classify_bridge_reason("unrecognized custom blurb") == "UNKNOWN"
+    assert classify_bridge_reason("request_id=req429001 port:4290") == "UNKNOWN"
     assert classify_bridge_reason("manual_switch by operator") == "MANUAL_SWITCH"
+    assert classify_bridge_reason("manual_switch after 429") == "MANUAL_SWITCH"
     assert classify_bridge_reason("client_gone mid-stream") == "CLIENT_CANCEL"
     assert classify_bridge_reason("upstream_timeout after 600s") == "LATENCY_ONLY"
     assert classify_bridge_reason("http_429 rate_limit exceeded") == "QUOTA"
+    assert classify_bridge_reason("error 429 upstream timeout") == "QUOTA"
     assert classify_bridge_reason("http_502 bad gateway") == "TRANSPORT"
+    assert classify_bridge_reason("http_504 gateway timeout") == "TRANSPORT"
+    assert classify_bridge_reason("connect timeout to bridge") == "TRANSPORT"
     assert classify_bridge_reason("stream_error rc_non_zero") == "ROUTE"
+    assert classify_bridge_reason("startup timeout spawning backend") == "ROUTE"
 
 
 def test_v2_pair_isolation_grace_landing_and_ignored_errors(tmp_path: Path) -> None:
@@ -163,23 +169,26 @@ def test_v2_manual_ban_unban_and_reset(tmp_path: Path) -> None:
     assert tracker.enabled is True
     assert tracker.resolve_pair_key("m1|explicit") == "m1|explicit"
     tracker.set_enabled(False)
+    shadow_st = tracker.manually_penalize("g-neon", duration_s=120.0)
     assert tracker.enabled is False and tracker.mode == "shadow"
+    assert shadow_st["is_penalized"] is False and shadow_st["would_deny"] is True
+    tracker.set_enabled(True)
     st = tracker.manually_penalize("g-neon", duration_s=120.0)
-    assert tracker.enabled is True and st["is_penalized"] is True and st["key"] == "g-neon|agy"
+    assert st["is_penalized"] is True and st["key"] == "g-neon|agy"
     payload = tracker.get_quarantine_payload(["g-neon"])
     assert payload["engine"] == "v2" and payload["penalized_count"] == 1
-    assert payload["available_models"] == ["g-neon"]
-    assert payload["v2"]["hard_exclude_verified"] is True
+    assert payload["available_models"] == ["g-neon"] and payload["v2"]["hard_exclude_verified"] is True
     assert tracker.get_quarantine_payload()["available_models"] == []
-
-    # duration_s=0 снимает активный бан
     assert tracker.manually_penalize("g-neon", duration_s=0.0)["is_penalized"] is False
     tracker.manually_penalize("g-neon", duration_s=120.0)
     tracker.unpenalize_model("g-neon")
     assert tracker.is_penalized("g-neon")[0] is False
     tracker.manually_penalize("g-neon", duration_s=120.0)
-    tracker.reset_all()
-    assert tracker.is_penalized("g-neon")[0] is False
+    res = tracker.reset_all()
+    assert "g-neon|agy" in res["cleared"] and tracker.is_penalized("g-neon")[0] is False
+    tracker._ctx.hard_exclude_path.unlink()
+    with pytest.raises(LedgerError, match="reset_all incomplete"):
+        tracker.reset_all()
     assert tracker.gc_now() == 0
 
 
@@ -230,10 +239,12 @@ def test_v2_mode_validation_and_quota_direct_failure(tmp_path: Path) -> None:
     assert tracker.record_start_failure("m-live", "stream_error") == (False, 1, 0.0)
     assert tracker.record_start_failure("hard-m", "stream_error")[0] is True
     pen, _, until = tracker.record_start_failure("m2", "http_429", quota_reset_seconds=120.0)
-    assert pen is True
-    assert until > T0
-    assert _should_run_gc(10.0, 10.0) is True
-    assert _should_run_gc(9.9, 10.0) is False
+    assert pen is True and until > T0
+    shadow, _ = _make_tracker(tmp_path / "sh2", mode="shadow")
+    assert shadow.record_start_failure("m2", "http_429", quota_reset_seconds=120.0) == (False, 0, 0.0)
+    assert shadow.is_penalized("m2") == (False, 0.0) and shadow.get_model_status("m2")["would_deny"] is True
+    assert QuarantineV2Settings.from_env({"BRIDGE_QUARANTINE_V2_STATE_DIR": ""}).state_dir.name == "quarantine-v2"
+    assert _should_run_gc(10.0, 10.0) is True and _should_run_gc(9.9, 10.0) is False
 
 
 def test_quarantine_http_v2_actions_and_get(tmp_path: Path) -> None:
@@ -242,11 +253,16 @@ def test_quarantine_http_v2_actions_and_get(tmp_path: Path) -> None:
         ({"action": "tick"}, "ticked"),
         ({"action": "gc"}, "removed"),
         ({"action": "set_mode", "mode": "shadow"}, "mode"),
+        ({"action": "clear_all"}, "cleared"),
     ):
         h = _FakePostHandler(body)
         handle_quarantine_post(h, lambda _h: True, tracker, None)  # type: ignore[arg-type]
         assert h.status == 200 and h.body is not None and expected_key in h.body
 
+    (tracker._ctx.state_dir / "ledger-v2.json").write_text("{corrupt", encoding="utf-8")
+    h503 = _FakePostHandler({"action": "clear_all"})
+    handle_quarantine_post(h503, lambda _h: True, tracker, None)  # type: ignore[arg-type]
+    assert h503.status == 503
     h401 = _FakePostHandler({})
     handle_quarantine_get(h401, lambda _h: False, tracker, None)
     assert h401.status == 401

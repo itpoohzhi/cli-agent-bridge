@@ -57,7 +57,7 @@ def format_status(
         "fails": len(r.get("fail_timestamps", [])),
         "is_penalized": is_pen,
         "remaining_cooldown": remaining,
-        "penalized_until": until,
+        "penalized_until": until if is_pen else 0.0,
         "last_fail_at": float(r.get("last_event_at") or 0.0),
         "last_error": None if decision.allowed else decision.reason,
         "state": str(r.get("state", "LIVE")),
@@ -90,9 +90,12 @@ def wire_bridge_tracker(tracker: Any, backends_getter: Any) -> Any:
     """Подключить резолвер транспорта BACKENDS к v2-трекеру (no-op для v1)."""
     if hasattr(tracker, "set_transport_resolver"):
         def _resolve(model_id: str) -> str | None:
-            backends = backends_getter()
-            adapter = backends.adapter_for_model(model_id) if backends is not None else None
-            return getattr(adapter, "id", None) if adapter is not None else None
+            try:
+                backends = backends_getter()
+                adapter = backends.adapter_for_model(model_id) if backends is not None else None
+                return getattr(adapter, "id", None) if adapter is not None else None
+            except Exception:  # noqa: BLE001 - сбой резолвера не должен ронять горячий путь
+                return None
 
         tracker.set_transport_resolver(_resolve)
     return tracker

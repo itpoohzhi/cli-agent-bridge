@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,27 +14,41 @@ from core.quarantine_machine.config import VALID_MODES, QuarantineConfig
 
 _LOGGER = logging.getLogger(__name__)
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_QUOTA_429_RE = re.compile(r"(?:^|[^a-z0-9_:])429(?:$|[^a-z0-9_])")
 
-_REASON_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("MANUAL_SWITCH", ("manual_switch",)),
-    ("CLIENT_CANCEL", ("client_gone", "client_cancel", "cancelled", "canceled")),
-    ("LATENCY_ONLY", ("upstream_timeout", "latency_only", "timeout")),
-    ("QUOTA", ("quota", "http_429", "429", "rate_limit", "out of usage", "limit_blocked", "usage_limit")),
+_REASON_RULES: tuple[tuple[str, tuple[str, ...], re.Pattern[str] | None], ...] = (
+    ("MANUAL_SWITCH", ("manual_switch",), None),
+    ("CLIENT_CANCEL", ("client_gone", "client_cancel", "cancelled", "canceled"), None),
+    (
+        "QUOTA",
+        (
+            "http_429", "rate_limit", "rate limit", "quota", "out of usage",
+            "limit_blocked", "usage_limit", "too many requests", "503 no available accounts",
+        ),
+        _QUOTA_429_RE,
+    ),
     (
         "TRANSPORT",
         (
-            "http_502", "http_504", "bad gateway", "gateway timeout", "connection refused",
-            "connectionrefused", "connect_error", "network_error", "broken pipe",
-            "connection reset", "connectionreset", "econnreset", "transport",
+            "http_502", "http_504", "502 bad gateway", "504 gateway timeout",
+            "bad gateway", "gateway timeout", "connect timeout", "connection timeout",
+            "connection refused", "connectionrefused", "connect_error", "network_error",
+            "broken pipe", "connection reset", "connectionreset", "econnreset",
+            "econnrefused", "transport",
         ),
+        None,
     ),
     (
         "ROUTE",
         (
-            "stream_error", "rc_non_zero", "startup", "route", "http_500", "http_503",
-            "http_401", "http_403", "auth", "backend", "adapter", "spawn", "crash", "exit",
+            "stream_error", "rc_non_zero", "startup timeout", "startup_timeout",
+            "startup_fail", "startup_error", "startup", "http_500", "http_503",
+            "http_401", "http_403", "auth_error", "backend_error", "adapter_error",
+            "route_error", "spawn", "crash",
         ),
+        None,
     ),
+    ("LATENCY_ONLY", ("upstream_timeout", "latency_only", "read_timeout", "step_timeout", "timeout"), None),
 )
 
 
@@ -44,14 +59,13 @@ def is_v2_enabled(environ: Mapping[str, str] | None = None) -> bool:
 
 
 def classify_bridge_reason(error_reason: str | None) -> str:
-    """Сопоставляет строку ошибки моста с каноническим классом события v2."""
+    """Сопоставляет строку ошибки моста с каноническим классом события v2 (от специфичных к общим)."""
     lower = error_reason.strip().lower() if isinstance(error_reason, str) else ""
     if not lower:
         return "UNKNOWN"
-    for klass, tokens in _REASON_RULES:
-        for tok in tokens:
-            if tok in lower:
-                return klass
+    for klass, tokens, pattern in _REASON_RULES:
+        if any(tok in lower for tok in tokens) or (pattern is not None and pattern.search(lower)):
+            return klass
     return "UNKNOWN"
 
 
@@ -130,9 +144,8 @@ class QuarantineV2Settings:
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> QuarantineV2Settings:
         env = os.environ if environ is None else environ
-        state_dir = Path(
-            env.get("BRIDGE_QUARANTINE_V2_STATE_DIR", "~/.config/cli-agent-bridge/quarantine-v2")
-        ).expanduser()
+        raw_state = env.get("BRIDGE_QUARANTINE_V2_STATE_DIR", "").strip()
+        state_dir = Path(raw_state or "~/.config/cli-agent-bridge/quarantine-v2").expanduser()
         raw_he = env.get("BRIDGE_QUARANTINE_V2_HARD_EXCLUDE_PATH", "").strip()
         he_path = Path(raw_he).expanduser() if raw_he else state_dir / "hard-exclude.json"
         raw_notes = env.get("BRIDGE_QUARANTINE_V2_MODEL_NOTES_PATH", "").strip()
