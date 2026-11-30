@@ -191,6 +191,9 @@ class SseSnapshotDigestTests(unittest.TestCase):
         self.assertEqual(snap_raw["error"], {"msg": "secret"})
         self.assertEqual(snap["owner_salt_fingerprint"], "salt_fp")
         self.assertNotIn("sse_snapshot_digest", snap)
+        with patch("core.turn_snapshot_codec.resolved_mode", return_value="shadow"):
+            snap_empty = build_turn_snapshot(self._turn(SseSnapshotChain()), hooks, scrub_secrets=False, include_owner_hash=False)
+        self.assertNotIn("sse_snapshot_digest", snap_empty)
 
 
 if __name__ == "__main__":
