@@ -123,6 +123,7 @@ class ReceiptV2Tests(unittest.TestCase):
             }
             self.assertEqual(verify_receipt(bad), VerifyResult.INVALID)
         self.assertEqual(verify_receipt({"schema": "receipt/v2", "envelope": {}, "digest": 123}), VerifyResult.INVALID)
+        self.assertEqual(verify_receipt({"schema": "receipt/v2", "envelope": {"a": 1}, "digest": "dïgest"}), VerifyResult.INVALID)
         self.assertEqual(verify_receipt("not-a-mapping"), VerifyResult.INVALID)
 
     def test_observe_accepts_presealed_and_v2_dict(self) -> None:

@@ -76,7 +76,12 @@ class SseSnapshotChain:
             step = domain_hash("sse_chunk", [seq, kind, payload])
             digest = domain_hash("sse_chain", [digest, seq, step])
             expected_seq = seq
-        return expected_seq == current_seq and hmac.compare_digest(digest, current_digest)
+        return (
+            expected_seq == current_seq
+            and isinstance(current_digest, str)
+            and current_digest.isascii()
+            and hmac.compare_digest(digest, current_digest)
+        )
 
 
 def _decision(

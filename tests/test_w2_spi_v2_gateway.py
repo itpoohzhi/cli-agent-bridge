@@ -146,6 +146,14 @@ class GatewayTests(unittest.TestCase):
                 self.call(boom, "enforce")
         self.assertTrue(self.breaker.is_open("boom"))
 
+    def test_backends_allowlist_routes_unlisted_to_legacy(self) -> None:
+        bad_unlisted = FakeAdapter("other", result(rc="bad"))
+        allowed = FakeAdapter("allowed", result())
+        with patch.dict(os.environ, {"BRIDGE_SPI_V2_BACKENDS": "allowed"}):
+            self.assertIs(self.call(bad_unlisted, "enforce"), bad_unlisted.value)
+            self.assertFalse(self.breaker.is_open("other"))
+            self.assertIsInstance(self.call(allowed, "enforce"), TurnResultV1Ext)
+
     def test_registry_accepts_api2_and_owns_breaker(self) -> None:
         registry = AdapterRegistry()
         caps = Capabilities(

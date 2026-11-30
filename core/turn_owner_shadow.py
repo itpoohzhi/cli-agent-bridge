@@ -98,10 +98,14 @@ def require_salt_for_enforce(env: Mapping[str, str] | None = None) -> bytes:
     return value.encode("utf-8")
 
 
+def _safe_digest_eq(candidate: object, expected: str) -> bool:
+    return isinstance(candidate, str) and candidate.isascii() and hmac.compare_digest(candidate, expected)
+
+
 def _legacy_decision(stored: dict[str, Any], caller_token: str) -> OwnerCheckDecision:
     expected = str(stored.get("owner_hash") or "")
     actual = legacy_owner_sha256(caller_token)
-    if expected and hmac.compare_digest(expected, actual):
+    if expected and _safe_digest_eq(expected, actual):
         return OwnerCheckDecision(True, 200)
     return OwnerCheckDecision(False, 403, "owner_mismatch")
 
@@ -118,9 +122,8 @@ def _shadow_decision(
             "owner_policy_warning: BRIDGE_TURN_OWNER_SALT unavailable in shadow mode\n"
         )
         return decision
-    candidate = stored.get("owner_hash_v2")
     actual = compute_owner_hmac_v2(caller_token, raw_salt.encode("utf-8"))
-    v2_ok = isinstance(candidate, str) and hmac.compare_digest(candidate, actual)
+    v2_ok = _safe_digest_eq(stored.get("owner_hash_v2"), actual)
     if v2_ok != decision.allowed:
         get_metrics().bump("shadow_divergence_total")
     return decision
@@ -136,7 +139,7 @@ def _enforce_v2_record(
     turn_state: str, stored: dict[str, Any], caller_token: str, salt: bytes
 ) -> OwnerCheckDecision:
     actual = compute_owner_hmac_v2(caller_token, salt)
-    if hmac.compare_digest(stored["owner_hash_v2"], actual):
+    if _safe_digest_eq(stored.get("owner_hash_v2"), actual):
         return OwnerCheckDecision(True, 200)
     return _deny_for_state(turn_state)
 
@@ -145,7 +148,7 @@ def _enforce_legacy_grace(
     stored: dict[str, Any], caller_token: str, salt: bytes
 ) -> OwnerCheckDecision:
     expected = str(stored.get("owner_hash") or "")
-    if not hmac.compare_digest(expected, legacy_owner_sha256(caller_token)):
+    if not _safe_digest_eq(expected, legacy_owner_sha256(caller_token)):
         return OwnerCheckDecision(False, 403, "owner_mismatch")
     get_metrics().bump("owner_unsalted_accept_total")
     stored["owner_hash_v2"] = compute_owner_hmac_v2(caller_token, salt)

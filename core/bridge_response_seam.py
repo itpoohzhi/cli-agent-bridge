@@ -10,7 +10,7 @@ from core.wave2_flags import FLAG_ERROR_CODE_V2, FLAG_REQUEST_ID_V2, resolved_mo
 def _inject_request_id(
     out_headers: dict[str, str], req_headers: Mapping[str, str] | None, rid_mode: str
 ) -> None:
-    if rid_mode == "off":
+    if rid_mode != "enforce":
         return
     if any(key.lower() == HEADER.lower() for key in out_headers):
         return

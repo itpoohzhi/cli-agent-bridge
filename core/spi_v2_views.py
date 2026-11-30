@@ -26,6 +26,14 @@ def validate_backends(
     return tuple(token for token in tokens if token != PASSTHROUGH_KIND)
 
 
+def parse_allow_spec(raw: str | None) -> tuple[str, ...]:
+    return tuple(
+        token.strip()
+        for token in (raw or "").split(",")
+        if token.strip() and token.strip() != PASSTHROUGH_KIND
+    )
+
+
 def backend_selected(backend_id: str, kind: str, allow_spec: tuple[str, ...]) -> bool:
     if kind == PASSTHROUGH_KIND:
         return False

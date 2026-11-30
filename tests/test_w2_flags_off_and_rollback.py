@@ -183,9 +183,15 @@ class FlagsOffAndRollbackTests(unittest.TestCase):
         tok = request_id.current_request_id.set(None)
         try:
             with patch.dict(os.environ, {flags.FLAG_REQUEST_ID_V2: "shadow"}, clear=True):
+                t_sh = seam.begin_request({})
+                self.assertIsNone(request_id.current_request_id.get())
+                seam.end_request(t_sh)
+                t_in = seam.begin_request({request_id.HEADER: "req_inbound_1234"})
+                self.assertEqual(request_id.current_request_id.get(), "req_inbound_1234")
                 _, hdrs = seam.egress(200, {}, {"X-A": "1"})
                 self.assertEqual(hdrs, {"X-A": "1"})
                 self.assertEqual(seam.sse_headers(), [])
+                seam.end_request(t_in)
             with patch.dict(os.environ, {flags.FLAG_REQUEST_ID_V2: "enforce", flags.FLAG_ERROR_CODE_V2: "enforce"}, clear=True):
                 out, hdrs = seam.egress(500, {"error": {"code": "QUOTA"}}, {"X-Request-Id": "req_existing1"})
                 self.assertEqual(out["error"]["code"], "quota_exhausted")

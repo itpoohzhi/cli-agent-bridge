@@ -79,13 +79,10 @@ def _valid_chat_id(chat_id: str | None) -> str | None:
 
 def _maybe_set_request_id(out: dict[str, str]) -> None:
     rid_mode = resolved_mode(FLAG_REQUEST_ID_V2)
-    if rid_mode == "off":
+    if rid_mode != "enforce":
         return
-    rid = current_request_id.get(None)
-    if rid is None and rid_mode == "enforce":
-        rid = generate_request_id("enforce")
-    if rid is not None:
-        out[REQUEST_ID_HEADER] = rid
+    rid = current_request_id.get(None) or generate_request_id("enforce")
+    out[REQUEST_ID_HEADER] = rid
 
 
 def build_bridge_proxy_headers(

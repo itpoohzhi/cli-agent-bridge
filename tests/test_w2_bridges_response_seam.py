@@ -99,9 +99,12 @@ class BridgeResponseSeamTests(unittest.TestCase):
         try:
             with self._modes("off", "enforce"):
                 _, headers = seam.finalize(200, {}, {"X-Other": "1"})
+            with self._modes("off", "shadow"):
+                _, shadow_hdrs = seam.finalize(200, {}, {"X-Other": "1"})
         finally:
             seam.current_request_id.reset(tok)
         self.assertEqual(headers, {"X-Other": "1", HEADER: "req_injected_1234"})
+        self.assertEqual(shadow_hdrs, {"X-Other": "1"})
 
 
 class BridgeWiringAstTests(unittest.TestCase):

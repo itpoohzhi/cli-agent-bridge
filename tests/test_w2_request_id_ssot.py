@@ -143,11 +143,11 @@ class RequestIdSingleSourceTests(unittest.TestCase):
             result = build_bridge_proxy_headers({})
         self.assertFalse(_has_request_id_header(result))
 
-    def test_proxy_shadow_injects_only_scoped_request_id(self) -> None:
+    def test_proxy_shadow_is_observation_only_without_wire_header(self) -> None:
         scoped = "req_abcdef0123456789"
         with _request_context(scoped, "shadow"):
-            injected = build_bridge_proxy_headers({})
-        self.assertEqual(injected.get(rid.HEADER), scoped)
+            result = build_bridge_proxy_headers({})
+        self.assertFalse(_has_request_id_header(result))
 
         with _request_context(None, "shadow"):
             absent = build_bridge_proxy_headers({})

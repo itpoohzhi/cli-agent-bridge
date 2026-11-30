@@ -222,6 +222,9 @@ class OwnerB12Tests(unittest.TestCase):
         bad_v2: dict[str, object] = {"owner_hash_alg": OWNER_HASH_ALG_V2, "owner_hash_v2": 123}
         d_bad = check("RUNNING_DETACHED", bad_v2, TOKEN, intent="read_only", env=_env("enforce"))
         self.assertEqual((d_bad.allowed, d_bad.http_status), (False, 403))
+        non_ascii: dict[str, object] = {"owner_hash_alg": OWNER_HASH_ALG_V2, "owner_hash_v2": "кириллица"}
+        d_na = check("RUNNING_DETACHED", non_ascii, TOKEN, intent="read_only", env=_env("enforce"))
+        self.assertEqual((d_na.allowed, d_na.http_status), (False, 403))
 
 
 if __name__ == "__main__":

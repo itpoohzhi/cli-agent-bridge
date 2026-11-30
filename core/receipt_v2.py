@@ -61,7 +61,7 @@ def _is_ephemeral_salted(raw: Mapping[str, Any]) -> bool:
 
 
 def _compare(envelope: Any, digest: Any) -> VerifyResult:
-    if not isinstance(envelope, dict) or not isinstance(digest, str):
+    if not isinstance(envelope, dict) or not isinstance(digest, str) or not digest.isascii():
         return VerifyResult.INVALID
     expected = digest_of(envelope)
     return VerifyResult.OK if hmac.compare_digest(digest, expected) else VerifyResult.INVALID

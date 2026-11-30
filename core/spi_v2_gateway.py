@@ -11,6 +11,7 @@ from core.spi_v2_models import (
     SpiV2ContractViolation,
     TurnResultV1Ext,
 )
+from core.spi_v2_views import backend_enabled_for_v2, parse_allow_spec
 from core.wave2_flags import FLAG_SPI_V2_MODE, resolved_mode
 
 
@@ -118,7 +119,9 @@ def _breaker_of(registry: Any) -> Any:
 
 
 def _legacy_only(adapter: Any, breaker: Any, backend_id: str) -> bool:
-    if getattr(adapter, "kind", "") == "passthrough":
+    allow_spec = parse_allow_spec(os.environ.get("BRIDGE_SPI_V2_BACKENDS"))
+    kind = str(getattr(adapter, "kind", ""))
+    if not backend_enabled_for_v2(backend_id, kind, allow_spec):
         return True
     return breaker is not None and breaker.is_open(backend_id)
 

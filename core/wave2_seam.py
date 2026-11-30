@@ -9,7 +9,7 @@ from typing import Any, TypeVar
 
 from core import config_lock, spi_v2_views
 from core.error_code_v2 import rewrite_error_payload
-from core.request_id import HEADER, current_request_id, ensure, generate
+from core.request_id import HEADER, current_request_id, ensure, extract, generate
 from core.wave2_flags import (
     FLAG_CONFIG_LOCK_MODE,
     FLAG_ERROR_CODE_V2,
@@ -25,7 +25,8 @@ def begin_request(headers: Mapping[str, Any] | None) -> Token[str | None] | None
     mode = resolved_mode(FLAG_REQUEST_ID_V2)
     if mode == "off":
         return None
-    return current_request_id.set(ensure(headers, mode))
+    rid = extract(headers, "shadow") if mode == "shadow" else ensure(headers, mode)
+    return current_request_id.set(rid)
 
 
 def end_request(token: Token[str | None] | None) -> None:
@@ -48,13 +49,9 @@ def request_scope(fn: Callable[..., T]) -> Callable[..., T]:
 def _with_request_id_header(
     extra_headers: dict[str, str] | None, request_mode: str
 ) -> dict[str, str] | None:
-    if request_mode == "off":
+    if request_mode != "enforce":
         return extra_headers
-    rid = current_request_id.get()
-    if rid is None and request_mode == "enforce":
-        rid = generate("enforce")
-    if rid is None:
-        return extra_headers
+    rid = current_request_id.get() or generate("enforce")
     if extra_headers is not None and any(k.lower() == HEADER.lower() for k in extra_headers):
         return extra_headers
     out = dict(extra_headers or {})
@@ -73,12 +70,10 @@ def egress(
 
 def sse_headers() -> list[tuple[str, str]]:
     mode = resolved_mode(FLAG_REQUEST_ID_V2)
-    if mode == "off":
+    if mode != "enforce":
         return []
-    rid = current_request_id.get()
-    if rid is None and mode == "enforce":
-        rid = generate("enforce")
-    return [(HEADER, rid)] if rid is not None else []
+    rid = current_request_id.get() or generate("enforce")
+    return [(HEADER, rid)]
 
 
 def startup(fleet_path: Path, lock_path: Path, providers_dir: Path) -> dict[str, Any]:
