@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final, cast
 
+from core.request_id import sanitize_upstream_request_id
+
 if TYPE_CHECKING:
     from core.replay_policy import ReplayProof
 
@@ -36,7 +38,6 @@ _SECRET_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:sk-[a-z0-9_-]{8,}|ghp_[a-z0-9]{8,}|eyj[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+)",
     re.IGNORECASE,
 )
-_REQUEST_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _CANCELLATION_MARKERS: Final[tuple[tuple[str, str], ...]] = (
     ("client_disconnect", "client_disconnect"),
     ("client disconnected", "client_disconnect"),
@@ -203,8 +204,7 @@ def _header(headers: Mapping[str, object] | None, name: str) -> object | None:
 
 
 def _sanitize_request_id(value: object) -> str:
-    text = str(value) if isinstance(value, str) else ""
-    return text if _REQUEST_ID_RE.fullmatch(text) else ""
+    return sanitize_upstream_request_id(value)
 
 
 def _redact_secret(match: re.Match[str]) -> str:

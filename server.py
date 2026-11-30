@@ -190,6 +190,8 @@ from core.watchdog import (  # noqa: E402,F401
 )
 from core.model_penalty import get_penalty_tracker  # noqa: E402
 from core.quarantine_v2_format import LazyBridgeTracker, start_bridge_tracker  # noqa: E402
+from core import request_id as _w2_rid, wave2_seam as _w2_seam  # noqa: E402
+from core.error_code_v2 import reject_code as _w2_reject_code  # noqa: E402
 from core.cli_runtime_config import (  # noqa: E402 - импорт после настройки путей пакетов
     CliRuntimeConfig,
     WatchdogConfig,
@@ -423,45 +425,16 @@ class RequestTrace:
     request_id_source: str
 
 
-@functools.cache
-def _trace_pattern(max_len: int) -> re.Pattern[str]:
-    return re.compile(r"[A-Za-z0-9_.-]{1,%d}" % max_len)
-
-
 def _sanitize_trace_id(value: object, max_len: int) -> str | None:
-    """Пропустить только короткий ASCII-идентификатор без разделителей заголовков."""
-    if isinstance(value, str) and _trace_pattern(max_len).fullmatch(value):
-        return value
-    return None
+    return _w2_rid.sanitize_trace_id(value, max_len)
 
 
 def _resolve_trace(headers: Mapping[str, str], req: Mapping[str, Any]) -> RequestTrace:
-    """Выбрать идентификаторы по приоритету header → extra_body → body."""
-    lowered = {key.lower(): value for key, value in headers.items()}
-    extra = req.get("extra_body")
-    extra = extra if isinstance(extra, Mapping) else {}
-
-    def resolve(field: str, header: str) -> tuple[str | None, str]:
-        for source, values, name in (
-            ("header", lowered, header.lower()),
-            ("extra_body", extra, field),
-            ("body", req, field),
-        ):
-            if name not in values:
-                continue
-            value = values[name]
-            clean = _sanitize_trace_id(value, TRACE_ID_MAX_LEN)
-            if clean is not None:
-                return clean, source
-            size = len(value) if isinstance(value, (str, list, dict)) else 0
-            _log(f"trace_id_rejected field={field} source={source} len={size}")
-        return None, "generated"
-
-    rid, source = resolve("request_id", REQUEST_ID_HEADER)
-    sid, _ = resolve("subagent_id", SUBAGENT_ID_HEADER)
-    if rid is None:
-        random_id = uuid.uuid4().hex[: min(12, TRACE_ID_MAX_LEN)]
-        rid = REQUEST_ID_PREFIX[: max(0, TRACE_ID_MAX_LEN - len(random_id))] + random_id
+    opts = {"max_len": TRACE_ID_MAX_LEN, "prefix": REQUEST_ID_PREFIX, "req_header": REQUEST_ID_HEADER, "sub_header": SUBAGENT_ID_HEADER}
+    rid, sid, source = _w2_rid.resolve_trace_fields(
+        headers, req, opts=opts,
+        on_reject=lambda f, s, sz: _log(f"trace_id_rejected field={f} source={s} len={sz}"),
+    )
     return RequestTrace(rid, sid, source)
 
 
@@ -5427,6 +5400,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
         return f"{self.client_address[0]}:{self.client_address[1]}"
 
     def _send(self, code: int, payload: dict, extra_headers: dict[str, str] | None = None) -> None:
+        payload, extra_headers = _w2_seam.egress(int(code), payload, extra_headers)
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self._response_status = int(code)
         self._telemetry_error_response(int(code), payload, body)
@@ -5626,7 +5600,8 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
         self._log_reject(reason, model, model_len)
         self._telemetry_meta(model=known_model(model))
         self.close_connection = True
-        self._send(code, {"error": {"message": message, "type": reason, "code": {"model_not_found": reason}.get(reason, int(code))}}, extra_headers=extra_headers)
+        err_code = _w2_reject_code(int(code), reason, {"model_not_found": reason}.get(reason, int(code)))
+        self._send(code, {"error": {"message": message, "type": reason, "code": err_code}}, extra_headers=extra_headers)
 
     def _acquire_slot(self, keepalive):
         """Ждём слот семафора с учётом QoS (резерв слотов для UI и квота сабагентов)."""
@@ -6684,6 +6659,8 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")
             self.send_header("X-Turn-Id", turn.turn_id)
+            for hk, hv in _w2_seam.sse_headers():
+                self.send_header(hk, hv)
             self.end_headers()
             self.close_connection = True
         except (BrokenPipeError, ConnectionResetError, OSError):
@@ -6699,6 +6676,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
                 return
 
     # ---- HTTP --------------------------------------------------------------------
+    @_w2_seam.request_scope
     def do_GET(self) -> None:  # noqa: N802
         self._trace = self._req_started_mono = (
             None  # GET-ответы (_send) в телеметрию запросов не попадают
@@ -6815,6 +6793,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             },
         )
 
+    @_w2_seam.request_scope
     def do_DELETE(self) -> None:  # noqa: N802
         if not _auth_ok(self):
             self.close_connection = True
@@ -6888,6 +6867,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             return
         self._send(200, snap)
 
+    @_w2_seam.request_scope
     def do_POST(self) -> None:  # noqa: N802
         return _transport_facade.handle_post(self, sys.modules[__name__])
 
@@ -7142,6 +7122,8 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
                         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                         self.send_header("Cache-Control", "no-cache")
                         self.send_header("X-Accel-Buffering", "no")
+                        for hk, hv in _w2_seam.sse_headers():
+                            self.send_header(hk, hv)
                         self.close_connection = True
                         self.end_headers()
                     self.wfile.write(b": keepalive\n\n")
@@ -7780,6 +7762,7 @@ def main() -> None:
             reason = _image_proof_reason(model)
             if reason:
                 _log(f"image_proof_invalid model={mid} reason={reason}")
+    _w2_seam.startup(ROOT / "fleet.json", ROOT / "catalog.lock.json", ROOT / "providers.d")
     server = Server((HOST, PORT), Handler)
     emit_legacy_knob_warning(_log, server._admission_budget.limit)
     if _is_drain_enabled():

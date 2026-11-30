@@ -1,0 +1,157 @@
+from __future__ import annotations
+
+import ast
+import os
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+from unittest.mock import patch
+
+from core import request_id as rid
+from core import wave2_flags
+from core.stdio_resident.bridge_proxy_payload import build_bridge_proxy_headers
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CANONICAL_NAME = "REQUEST_ID_RE"
+FORBIDDEN_PATTERN = "[A-Za-z0-9._:-]"
+
+
+def _call_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return f"{_call_name(node.value)}.{node.attr}"
+    return ""
+
+
+def _regex_assignments(source: str, filename: str) -> list[tuple[str, int, str, str]]:
+    tree = ast.parse(source, filename=filename)
+    found: list[tuple[str, int, str, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        value = node.value
+        if not isinstance(value, ast.Call) or _call_name(value.func) != "re.compile":
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        names = [target.id for target in targets if isinstance(target, ast.Name)]
+        pattern = ""
+        if value.args and isinstance(value.args[0], ast.Constant):
+            raw_pattern = value.args[0].value
+            pattern = raw_pattern if isinstance(raw_pattern, str) else ""
+        for name in names:
+            found.append((filename, node.lineno, name, pattern))
+    return found
+
+
+@contextmanager
+def _request_context(value: str | None, mode: str) -> Iterator[None]:
+    token = rid.current_request_id.set(value)
+    try:
+        env = {wave2_flags.FLAG_REQUEST_ID_V2: mode}
+        with patch.dict(os.environ, env, clear=True):
+            yield
+    finally:
+        rid.current_request_id.reset(token)
+
+
+def _has_request_id_header(headers: dict[str, str]) -> bool:
+    return any(key.lower() == "x-request-id" for key in headers)
+
+
+class RequestIdSingleSourceTests(unittest.TestCase):
+    def test_ver009_single_regex_and_negative_detector_fixture(self) -> None:
+        paths = sorted((ROOT / "core").rglob("*.py")) + [ROOT / "server.py"]
+        rows: list[tuple[str, int, str, str]] = []
+        for path in paths:
+            rows.extend(_regex_assignments(path.read_text(encoding="utf-8"), str(path)))
+
+        canonical = [
+            row for row in rows
+            if Path(row[0]) == ROOT / "core" / "request_id.py"
+            and row[2] == CANONICAL_NAME
+        ]
+        violations = [
+            row for row in rows
+            if row not in canonical
+            and (
+                "REQUEST_ID" in row[2].upper()
+                or "TRACE_ID" in row[2].upper()
+                or (
+                    FORBIDDEN_PATTERN in row[3]
+                    and row[2] not in {"CHAT_ID_RE", "_SAFE_SLOT"}
+                )
+            )
+        ]
+        self.assertEqual(len(canonical), 1, canonical)
+        self.assertEqual(violations, [])
+
+        fixture = (
+            "import re\n"
+            "_SECOND_REQUEST_ID_RE = re.compile(r'^[A-Za-z0-9._:-]{1,128}$')\n"
+        )
+        detected = _regex_assignments(fixture, "negative_fixture.py")
+        self.assertEqual(len(detected), 1)
+        self.assertIn("REQUEST_ID", detected[0][2])
+        self.assertIn(FORBIDDEN_PATTERN, detected[0][3])
+
+    def test_generate_uses_mode_specific_golden_lengths(self) -> None:
+        self.assertRegex(rid.generate("off"), r"^req_[0-9a-f]{12}$")
+        for mode in ("shadow", "enforce"):
+            with self.subTest(mode=mode):
+                generated = rid.generate(mode)
+                self.assertRegex(generated, r"^req_[0-9a-f]{16}$")
+                self.assertTrue(rid.is_valid(generated))
+
+    def test_extract_off_rejects_colon_and_accepts_valid_id(self) -> None:
+        valid = "req_abcd1234"
+        self.assertEqual(rid.extract({rid.HEADER: valid}, "off"), valid)
+        self.assertIsNone(rid.extract({rid.HEADER: "req_:abcd1234"}, "off"))
+        self.assertEqual(rid.extract({rid.HEADER: "a" * 8}, "off"), "a" * 8)
+        self.assertEqual(rid.extract({rid.HEADER: "a" * 64}, "off"), "a" * 64)
+
+    def test_extract_enforce_rejects_malformed_values(self) -> None:
+        colon_value = "req_:abcd1234"
+        self.assertEqual(rid.extract({rid.HEADER: colon_value}, "enforce"), colon_value)
+        rejected = (
+            "req_abcd\r\n1234",
+            "req_abcd\x001234",
+            "req abcd1234",
+            "short",
+            "a" * 65,
+            "req_ábcd1234",
+        )
+        for value in rejected:
+            with self.subTest(value=repr(value)):
+                self.assertIsNone(rid.extract({rid.HEADER: value}, "enforce"))
+
+    def test_proxy_off_does_not_add_request_id(self) -> None:
+        with _request_context("req_abcdef0123456789", "off"):
+            result = build_bridge_proxy_headers({})
+        self.assertFalse(_has_request_id_header(result))
+
+    def test_proxy_shadow_injects_only_scoped_request_id(self) -> None:
+        scoped = "req_abcdef0123456789"
+        with _request_context(scoped, "shadow"):
+            injected = build_bridge_proxy_headers({})
+        self.assertEqual(injected.get(rid.HEADER), scoped)
+
+        with _request_context(None, "shadow"):
+            absent = build_bridge_proxy_headers({})
+        self.assertFalse(_has_request_id_header(absent))
+
+    def test_proxy_enforce_generates_and_never_passes_raw_inbound(self) -> None:
+        raw = "bad\r\nid"
+        with _request_context(None, "enforce"):
+            result = build_bridge_proxy_headers({rid.HEADER: raw})
+        generated = result.get(rid.HEADER)
+        self.assertIsNotNone(generated)
+        self.assertNotEqual(generated, raw)
+        self.assertRegex(generated or "", r"^req_[0-9a-f]{16}$")
+        self.assertTrue(rid.is_valid(generated))
+
+
+if __name__ == "__main__":
+    unittest.main()
