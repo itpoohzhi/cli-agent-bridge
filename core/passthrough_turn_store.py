@@ -1,0 +1,192 @@
+"""Durable-регистрация passthrough-хода и учёт его исхода (REQ-008/011, AD-005/011, CD-001).
+
+Модуль — единственный владелец отображения ``client X-Turn-Id -> qualified turn_id`` (``_records``).
+Регистрация, терминальный снапшот и owner-проверки выполняются ТОЛЬКО публичными API
+``TurnSessionManager`` (``create_or_attach_turn`` / ``complete_turn_from_result``): второго
+механизма хранения и вытеснения здесь нет — retention/TTL остаются полями менеджера.
+Сюда же перенесены чистые ``passthrough_headers`` и ``record_outcome`` из ``passthrough_facade``.
+"""
+from __future__ import annotations
+
+import json
+import threading
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Any
+
+from core.backend_adapter import TurnResult
+from core.route_attempts import BRIDGE_OWNER, build_georouter_headers
+from core.turn_session_manager import MAX_TURN_TEXT_BYTES
+
+# Метка вида backend для passthrough-ходов (не имя модели и не эксплуатационный параметр).
+PASSTHROUGH_BACKEND_KIND = "passthrough"
+_SSE_DATA = b"data:"
+_SSE_DONE = b"[DONE]"
+# Заголовки, которые нельзя пересылать upstream при hub-авторизации без собственного ключа.
+_HUB_AUTH_HEADERS = frozenset({"authorization", "x-api-key", "x-turn-owner-token"})
+# Исход -> (state, rc) для TurnResult; всё неизвестное — отказ backend.
+_OUTCOME_STATES: Mapping[str, tuple[str, int]] = MappingProxyType(
+    {"completed": ("done", 0), "client_gone": ("client_gone", 1), "timeout": ("timeout", 1)}
+)
+
+
+def passthrough_headers(handler: Any, host: Any, call: Any) -> dict[str, str]:
+    """Заголовки upstream-вызова: attribution, hub-auth очистка и маркер единственного retry-владельца."""
+    headers = dict(handler.headers.items())
+    if host.REQUEST_ATTRIBUTION_ENABLED:
+        names = {host.REQUEST_ID_HEADER.lower(), host.SUBAGENT_ID_HEADER.lower()}
+        headers = {k: v for k, v in headers.items() if k.lower() not in names} | dict(host._trace_headers(handler._trace))
+    if call.hub_auth_ok and not getattr(call.adapter, "_upstream_key", None):
+        headers = {k: v for k, v in headers.items() if k.lower() not in _HUB_AUTH_HEADERS}
+    headers.update({"X-Bridge-No-Retry": "1", **build_georouter_headers({"retry_owner": BRIDGE_OWNER})})
+    return headers
+
+
+def _canonical_model_and_err(host: Any, sink: Any, model_id: str) -> tuple[str, str]:
+    """Разрешает алиас модели и извлекает error_type из sink."""
+    models = host.FLEET.get("models", {}) if isinstance(host.FLEET, dict) else {}
+    resolved = (host._resolve_model_alias(model_id, models) or (model_id,))[0]
+    err_fn = getattr(sink, "error_type", None)
+    return resolved, (err_fn() if callable(err_fn) else "")
+
+
+def record_outcome(handler: Any, host: Any, sink: Any, model_id: str) -> None:
+    """Единственная фиксация исхода passthrough-вызова в lease и штрафном трекере (ADR-0020 §3.2)."""
+    lease = handler._current_lease()
+    model_id, error_type = _canonical_model_and_err(host, sink, model_id)
+    discard = host._passthrough_discard_reason(sink.status, error_type)
+    if sink._client_gone_flag or discard:
+        lease.record_discard("client_disconnected" if sink._client_gone_flag else discard)
+    elif 200 <= sink.status < 300 and not error_type:
+        lease.record_success()
+        host._PENALTY_TRACKER.record_start_success(model_id)
+    elif sink.status in (429, 402, 408) or 400 <= sink.status < 500:
+        lease.record_success()
+        if sink.status in (429, 402, 408):
+            host._PENALTY_TRACKER.record_start_failure(model_id, f"http_{sink.status}")
+    else:
+        lease.record_failure()
+        host._PENALTY_TRACKER.record_start_failure(model_id, error_type or f"http_{sink.status}")
+
+
+def _delta_text(frame: bytes) -> str:
+    """Текст ``choices[0].delta.content`` одного SSE-кадра; не-JSON и служебные кадры дают ''."""
+    payload = frame[len(_SSE_DATA):].strip()
+    if not payload or payload == _SSE_DONE:
+        return ""
+    try:
+        choices = json.loads(payload).get("choices") or ()
+        content = (choices[0].get("delta") or {}).get("content")
+    except (ValueError, AttributeError, IndexError, TypeError):
+        return ""
+    return content if isinstance(content, str) else ""
+
+
+class _RecordingSink:
+    """Прозрачная обёртка ResponseSink: пишет в клиент как есть и копит текст ответа (ограниченно)."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self._parts: list[str] = []
+        self._tail = b""
+        self._size = 0
+
+    def start(self, status: int, headers: list[tuple[str, str]]) -> None:
+        self._inner.start(status, headers)
+
+    def write(self, data: bytes) -> None:
+        self._inner.write(data)
+        lines = (self._tail + data).split(b"\n")
+        # Неполная последняя строка ждёт продолжения; её размер ограничен тем же лимитом хода.
+        self._tail = lines.pop()[:MAX_TURN_TEXT_BYTES]
+        for line in lines:
+            if line.startswith(_SSE_DATA):
+                self._append(_delta_text(line))
+
+    def _append(self, text: str) -> None:
+        room = MAX_TURN_TEXT_BYTES - self._size
+        if room <= 0 or not text:
+            return
+        raw = text.encode("utf-8")[:room]
+        self._parts.append(raw.decode("utf-8", errors="ignore"))
+        self._size += len(raw)
+
+    def client_gone(self) -> bool:
+        return bool(self._inner.client_gone())
+
+    def error_type(self) -> str:
+        fn = getattr(self._inner, "error_type", None)
+        return fn() if callable(fn) else ""
+
+    @property
+    def content(self) -> str:
+        return "".join(self._parts)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # Состояние обёртки — приватные поля; публичные (status, presend_*) принадлежат inner.
+        if name in {"_inner", "_parts", "_tail", "_size"}:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._inner, name, value)
+
+
+def begin_turn(manager: Any, client_turn_id: str, owner_token_hash: str, live_id: str, **meta: Any) -> Any:
+    """Регистрирует client-ход через ``create_or_attach_turn`` (контракт native-пути, F-51)."""
+    turn, _existing = manager.create_or_attach_turn(
+        model=str(meta.get("model", "")),
+        backend=str(meta.get("backend", PASSTHROUGH_BACKEND_KIND)),
+        cwd=str(manager.workspace),
+        # Уникальный live_id в messages: разные запросы не схлопываются в один turn_key.
+        messages=({"role": "system", "content": live_id},),
+        owner_token_hash=owner_token_hash,
+        requested_turn_id=client_turn_id,
+        idle_timeout_s=meta.get("ttl_s"),
+        scope_client_turn_id=True,
+    )
+    return turn
+
+
+def complete_turn(manager: Any, turn: Any, outcome: str, content: str) -> dict[str, Any]:
+    """Терминальный снапшот хода; поздний итог drain/cancel-хода менеджер не воскрешает."""
+    state, rc = _OUTCOME_STATES.get(outcome, ("error", 1))
+    result = TurnResult(state=state, rc=rc, text=content, err="" if rc == 0 else outcome)
+    return manager.complete_turn_from_result(turn, result, backend_kind=turn.backend)
+
+
+class PassthroughTurnStore:
+    """Владелец ``client X-Turn-Id -> qualified turn_id`` для in-flight passthrough-ходов."""
+
+    def __init__(self, manager: Any, *, ttl_s: float, retention_s: float) -> None:
+        if ttl_s <= 0 or retention_s <= 0:
+            raise ValueError("ttl_s и retention_s должны быть положительными")
+        self._manager = manager
+        self._ttl_s = float(ttl_s)
+        # Retention — существующее поле менеджера (F-50): вытеснение остаётся в одном месте.
+        manager.turn_retention_s = float(retention_s)
+        self._lock = threading.Lock()
+        self._records: dict[str, str] = {}
+        self._turns: dict[str, Any] = {}
+
+    def register(self, client_turn_id: str, owner_token_hash: str, live_id: str) -> str:
+        """Создаёт/подключает ход; ValueError — неверный id, PermissionError — чужой владелец."""
+        turn = begin_turn(self._manager, client_turn_id, owner_token_hash, live_id, ttl_s=self._ttl_s)
+        with self._lock:
+            self._records[client_turn_id] = turn.turn_id
+            self._turns[client_turn_id] = turn
+        return str(turn.turn_id)
+
+    def finalize(self, client_turn_id: str, *, outcome: str, content: str) -> None:
+        """Сохраняет терминальный снапшот и снимает запись; неизвестный id — no-op."""
+        with self._lock:
+            turn = self._turns.pop(client_turn_id, None)
+            self._records.pop(client_turn_id, None)
+        if turn is not None:
+            complete_turn(self._manager, turn, outcome, content)
+
+    def snapshot(self) -> Mapping[str, str]:
+        """Read-only проекция отображения; внутренний словарь наружу не отдаётся."""
+        with self._lock:
+            return MappingProxyType(dict(self._records))
