@@ -180,33 +180,29 @@ def test_zen_short_content_and_pong(zen: Any) -> None:
 def test_preflight_concrete_models_only() -> None:
     import server
 
-    text = """| Модель / транспорт | Статус | Причина |
-|---|---|---|
-| `muse-wonder-full-1.0` / `muse` (и все слоты `muse-*`) | `LIMIT BLOCKED` (`quota_window`) | quota |
-| `available` | OK | prose mentions BANNED |
-| Группа | Что | Статус |
-|---|---|---|
-| Транспорты | `cursor-agent`, все модели | BANNED |
-| Модели | `blocked-id` | BANNED |
-"""
-    assert server._parse_blocked_models(text) == frozenset(
-        {"muse-wonder-full-1.0", "blocked-id"}
+    text = (
+        "## 1. Квоты\n| Модель / транспорт | Статус | Причина | Обновлено | Условие |\n|---|---|---|---|---|\n"
+        "| `muse-wonder-full-1.0` / `muse` | LIMIT-BLOCKED | quota | 2026-11-30 | — |\n"
+        "| `available` / `bridge` | OK | prose mentions BANNED | 2026-11-30 | — |\n"
+        "| `inert-temp` / `bridge` | TEMP OFF | manual | 2026-11-30 | — |\n"
+        "## 2. Запреты\n| Группа | Что | Статус | Нюанс |\n|---|---|---|---|\n"
+        "| Транспорты | `droid`, все модели | BANNED | — |\n"
+        "| Модели | `blocked-id` | BANNED | — |\n"
     )
+    assert server._parse_blocked_models(text) == frozenset({"muse-wonder-full-1.0", "blocked-id"})
 
 
 def test_model_notes_msk_expiration() -> None:
     from datetime import datetime, timezone
     import server
 
-    text = """| Модель | Статус |
-|---|---|
-| `claude-sonnet-5-5` | LIMIT BLOCKED (до 2030-01-01 12:00 MSK) |
-"""
-    reset = datetime(2030, 1, 1, 9, tzinfo=timezone.utc).timestamp()
-    assert server._parse_blocked_models(text, reset - 1) == frozenset(
-        {"claude-sonnet-5-5"}
+    text = (
+        "## 1. Квоты\n| Модель / транспорт | Статус | Причина | Обновлено | Условие |\n|---|---|---|---|---|\n"
+        "| `claude-sonnet-5-5` / `bridge` | LIMIT-BLOCKED | quota | 2026-11-30 | (до 2030-01-01 12:00 MSK) |\n"
     )
-    assert server._parse_blocked_models(text, reset) == frozenset({"claude-sonnet-5-5"})
+    reset = datetime(2030, 1, 1, 9, tzinfo=timezone.utc).timestamp()
+    assert server._parse_blocked_models(text, reset - 1) == frozenset({"claude-sonnet-5-5"})
+    assert not server._parse_blocked_models(text, reset)
     assert not server._parse_blocked_models(text, reset + 1)
 
 
@@ -214,15 +210,13 @@ def test_model_notes_msk_expiration_without_parentheses() -> None:
     from datetime import datetime, timezone
     import server
 
-    text = """| Модель | Статус |
-|---|---|
-| `claude-sonnet-5-5` | LIMIT BLOCKED до 2030-01-01 12:00 MSK |
-"""
-    reset = datetime(2030, 1, 1, 9, tzinfo=timezone.utc).timestamp()
-    assert server._parse_blocked_models(text, reset - 1) == frozenset(
-        {"claude-sonnet-5-5"}
+    text = (
+        "## 1. Квоты\n| Модель / транспорт | Статус | Причина | Обновлено | Условие |\n|---|---|---|---|---|\n"
+        "| `claude-sonnet-5-5` / `bridge` | LIMIT-BLOCKED | quota | 2026-11-30 | до 2030-01-01 12:00 MSK |\n"
     )
-    assert server._parse_blocked_models(text, reset) == frozenset({"claude-sonnet-5-5"})
+    reset = datetime(2030, 1, 1, 9, tzinfo=timezone.utc).timestamp()
+    assert server._parse_blocked_models(text, reset - 1) == frozenset({"claude-sonnet-5-5"})
+    assert not server._parse_blocked_models(text, reset)
     assert not server._parse_blocked_models(text, reset + 1)
 
 
@@ -299,8 +293,9 @@ def test_quota_cache_ttl_and_effort_suffix(tmp_path, monkeypatch) -> None:
     assert notes.is_blocked("claude-sonnet-5-5-high")
     clock[0] = 1031.0
     assert not cache.is_blocked("claude-sonnet-5-5-high")
-    notes.blocked = frozenset({"claude-sonnet-5-5"})
-    notes.expires_at = server.time.monotonic() + 60
+    notes_file = tmp_path / "notes.md"
+    notes_file.write_text("## 1. Квоты\n| Модель / транспорт | Статус | Причина | Обновлено | Условие |\n|---|---|---|---|---|\n| `claude-sonnet-5-5` / `bridge` | LIMIT-BLOCKED | quota | 2026-11-30 | — |\n", encoding="utf-8")
+    notes = server.ModelNotesFilter(notes_file)
     assert notes.is_blocked("claude-sonnet-5-5-high")
     assert not notes.is_blocked("unrelated")
 
@@ -708,9 +703,9 @@ def test_preflight_ttl_failopen_and_budget(
     import server
 
     notes = tmp_path / "model-notes.md"
-    notes.write_text("| Модель | Статус |\n|---|---|\n| `blocked` | TEMP OFF |\n")
+    notes.write_text("## 1. Квоты\n| Модель / транспорт | Статус | Причина | Обновлено | Условие |\n|---|---|---|---|---|\n| `blocked` / `bridge` | LIMIT-BLOCKED | quota | 2026-11-30 | — |\n| `inert` / `bridge` | TEMP OFF | manual | 2026-11-30 | — |\n")
     cache = server.ModelNotesFilter(notes, ttl_s=0.04)
-    assert cache.is_blocked("blocked")
+    assert cache.is_blocked("blocked") and not cache.is_blocked("inert")
     notes.write_text("unstructured prose BANNED blocked")
     assert cache.is_blocked("blocked")
     time.sleep(0.05)

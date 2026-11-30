@@ -9,6 +9,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core.model_blocks_ssot import (
+    normalize_transport,
+    parse_section2_bans,
+    section2_denied_sets,
+    strip_effort,
+)
+
 from .models import parse_pair_key
 
 VALID_STATUSES: frozenset[str] = frozenset({"BANNED", "RETIRED", "UNDATED"})
@@ -31,6 +38,8 @@ class StaticLayer:
     digest: str
     count: int
     error: str | None = None
+    prefixes: tuple[str, ...] = ()
+    banned_transports: frozenset[str] = frozenset()
 
 
 def _validate_static_key(key: Any) -> str:
@@ -75,17 +84,34 @@ def _parse_entries_container(entries: Any) -> dict[str, dict[str, str]]:
     raise ValueError("entries must be dict or list")
 
 
-def _load_json_entries(path: Path) -> dict[str, dict[str, str]]:
+def _validate_prefix(prefix: Any) -> str:
+    if not isinstance(prefix, str) or not (clean := prefix.strip().lower()) or "*" in clean:
+        raise ValueError(f"invalid static prefix: {prefix!r}")
+    return clean
+
+
+def _parse_str_list(raw: Any, field: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError(f"hard-exclude.json {field} must be a list")
+    return tuple(sorted({_validate_prefix(item) for item in raw}))
+
+
+def _load_json_layer(path: Path) -> tuple[dict[str, dict[str, str]], tuple[str, ...], frozenset[str]]:
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("hard-exclude.json root must be an object")
     if raw == {}:
-        return {}
+        return {}, (), frozenset()
     if raw.get("version") != 1 or isinstance(raw.get("version"), bool):
         raise ValueError("hard-exclude.json version must be 1")
     if "entries" not in raw:
         raise ValueError("hard-exclude.json missing entries")
-    return _parse_entries_container(raw["entries"])
+    entries = _parse_entries_container(raw["entries"])
+    prefixes = _parse_str_list(raw.get("prefixes"), "prefixes")
+    raw_trs = _parse_str_list(raw.get("banned_transports"), "banned_transports")
+    return entries, prefixes, frozenset(normalize_transport(t) for t in raw_trs)
 
 
 def _parse_directive_line(ln: str, source_name: str) -> tuple[str, dict[str, str]]:
@@ -144,13 +170,11 @@ def _validate_notes_state(fence: tuple[str, int] | None, saw_section: bool) -> N
         raise ValueError("model-notes.md missing §1/§2 section header")
 
 
-def parse_model_notes_text(
-    text: str, source_name: str = "model-notes.md"
-) -> dict[str, dict[str, str]]:
-    """Строгий CommonMark-парсер §1/§2 model-notes.md (RO-загрузчик и офлайн-компилятор)."""
+def _scan_notes_text(text: str, source_name: str) -> tuple[dict[str, dict[str, str]], str]:
     if not text.strip():
         raise ValueError("model-notes.md is empty")
     out: dict[str, dict[str, str]] = {}
+    unfenced: list[str] = []
     section_level = 0
     saw_section = False
     fence: tuple[str, int] | None = None
@@ -158,44 +182,93 @@ def parse_model_notes_text(
         fence, skip = _step_fence(ln, fence)
         if skip:
             continue
+        unfenced.append(ln.replace("\u2028", " ").replace("\u2029", " "))
         if _heading_level(ln) > 0:
             section_level = _next_section_level(ln, section_level)
-            if section_level > 0:
-                saw_section = True
-        elif section_level > 0 and _STATUS_MARKER_RE.search(ln):
+            saw_section = saw_section or section_level > 0
+        elif section_level > 0 and not ln.lstrip().startswith("|") and _STATUS_MARKER_RE.search(ln):
             ck, item = _parse_directive_line(ln, source_name)
             out[ck] = item
     _validate_notes_state(fence, saw_section)
-    return out
+    return out, "\n".join(unfenced)
 
 
-def _compute_digest(entries: dict[str, dict[str, str]]) -> str:
-    canonical = json.dumps(entries, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
+def parse_model_notes_bundle(
+    text: str, source_name: str = "model-notes.md"
+) -> tuple[dict[str, dict[str, str]], tuple[str, ...], frozenset[str]]:
+    entries, unfenced = _scan_notes_text(text, source_name)
+    for ban in parse_section2_bans(unfenced):
+        for model in sorted(ban.models):
+            entries[_validate_static_key(model)] = {"status": ban.status, "source": source_name}
+    _, raw_prefixes, raw_transports = section2_denied_sets(unfenced)
+    prefixes = tuple(sorted(_validate_prefix(p) for p in raw_prefixes))
+    transports = frozenset(normalize_transport(t) for t in raw_transports if t.strip())
+    return entries, prefixes, transports
+
+
+def parse_model_notes_text(
+    text: str, source_name: str = "model-notes.md"
+) -> dict[str, dict[str, str]]:
+    """Строгий CommonMark-парсер §1/§2 model-notes.md (RO-загрузчик и офлайн-компилятор)."""
+    entries, _, _ = parse_model_notes_bundle(text, source_name)
+    return entries
+
+
+def _compute_digest(
+    entries: dict[str, dict[str, str]],
+    prefixes: tuple[str, ...] = (),
+    banned_transports: frozenset[str] = frozenset(),
+) -> str:
+    payload: Any = (
+        {"entries": entries, "prefixes": sorted(prefixes), "banned_transports": sorted(banned_transports)}
+        if (prefixes or banned_transports)
+        else entries
+    )
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def load_static_layer(hard_exclude_path: Path, model_notes_path: Path | None = None) -> StaticLayer:
     """Загружает hard-exclude.json и опциональный model_notes_path строго fail-closed."""
     try:
-        merged = _load_json_entries(Path(hard_exclude_path))
+        merged, prefixes, transports = _load_json_layer(Path(hard_exclude_path))
         if model_notes_path is not None:
             notes_text = Path(model_notes_path).read_text(encoding="utf-8")
-            notes_entries = parse_model_notes_text(notes_text, str(model_notes_path))
-            merged.update(notes_entries)
+            n_entries, n_prefixes, n_transports = parse_model_notes_bundle(notes_text, str(model_notes_path))
+            merged.update(n_entries)
+            prefixes = tuple(sorted(set(prefixes) | set(n_prefixes)))
+            transports = transports | n_transports
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         return StaticLayer(verified=False, entries={}, digest="", count=0, error=str(exc))
     return StaticLayer(
         verified=True,
         entries=merged,
-        digest=_compute_digest(merged),
+        digest=_compute_digest(merged, prefixes, transports),
         count=len(merged),
-        error=None,
+        prefixes=prefixes,
+        banned_transports=transports,
     )
 
 
+def _matches_normalized_entry(entries: dict[str, dict[str, str]], model: str, transport: str) -> bool:
+    low = model.strip().lower()
+    base = strip_effort(low)
+    tr_norm = normalize_transport(transport)
+    cands = (low, base, f"{low}|{transport}", f"{base}|{transport}", f"{low}|{tr_norm}", f"{base}|{tr_norm}")
+    return any(cand in entries for cand in cands)
+
+
 def is_hard_excluded(layer: StaticLayer, key: str) -> bool:
-    """Проверяет точное совпадение пары '<model>|<transport>' или '<model>' (fail-closed)."""
-    model, _ = parse_pair_key(key)
-    if not layer.verified:
+    """Проверяет совпадение пары '<model>|<transport>' со статическим слоем (fail-closed)."""
+    model, transport = parse_pair_key(key)
+    if not layer.verified or key in layer.entries or model in layer.entries:
         return True
-    return key in layer.entries or model in layer.entries
+    if _matches_normalized_entry(layer.entries, model, transport):
+        return True
+    low = model.strip().lower()
+    base = strip_effort(low)
+    if any(low.startswith(p) or base.startswith(p) for p in layer.prefixes):
+        return True
+    tr = (transport or "").strip().lower()
+    return bool(tr) and (
+        normalize_transport(tr) in layer.banned_transports or tr in layer.banned_transports
+    )

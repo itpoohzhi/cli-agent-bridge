@@ -17,6 +17,8 @@ import time
 import urllib.error
 import urllib.request
 from typing import Any, Literal, NamedTuple, overload
+str(Path(__file__).resolve().parents[1]) in sys.path or sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from core.model_notes_filter import ModelNotesFilter  # noqa: E402
 
 
 DEFAULT_MODELS_MD = Path(
@@ -262,64 +264,6 @@ def parse_models_md(path: Path) -> list[ModelEntry]:
             seen.add(key)
             unique_entries.append(entry)
     return unique_entries
-
-
-def parse_temp_off_models(notes_path: Path = DEFAULT_MODEL_NOTES_MD) -> set[str]:
-    """Return model IDs explicitly marked TEMP OFF in bullet or table rows."""
-    notes_path = Path(notes_path).expanduser()
-    if not notes_path.is_file():
-        return set()
-
-    content = notes_path.read_text(encoding="utf-8")
-    section_lines: list[str] = []
-    section_level: int | None = None
-
-    for line in content.splitlines():
-        heading = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
-        if section_level is None:
-            if heading and "temp off" in heading.group(2).lower():
-                section_level = len(heading.group(1))
-            continue
-        if heading and len(heading.group(1)) <= section_level:
-            break
-        section_lines.append(line)
-
-    if section_level is None:
-        return set()
-
-    section_clean = "\n".join(section_lines).replace("`", "")
-    if re.search(r"список\s+temp\s+off\s+пуст", section_clean, flags=re.IGNORECASE):
-        return set()
-
-    excluded = {
-        "temp-off",
-        "temp_off",
-        "limit-blocked",
-        "quota_window",
-        "transport_failures",
-        "run-id",
-    }
-    models: set[str] = set()
-    for line in section_lines:
-        line_clean = line.replace("`", "")
-        stripped = line.lstrip()
-        if not (stripped.startswith(("-", "*", "+")) or stripped.startswith("|")):
-            continue
-        if not re.search(r"\btemp\s+off\b", line_clean, flags=re.IGNORECASE):
-            continue
-        for candidate in re.findall(r"`([^`]+)`", line):
-            candidate = candidate.strip()
-            lowered = candidate.lower()
-            if re.fullmatch(r"temp\s+off", lowered, flags=re.IGNORECASE):
-                continue
-            if lowered in excluded or lowered.endswith((".md", ".json", ".tsv", ".py")):
-                continue
-            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._/-]*", candidate):
-                continue
-            if "-" not in candidate and "/" not in candidate:
-                continue
-            models.add(candidate)
-    return models
 
 
 def mask_secret(text: str) -> str:
@@ -802,10 +746,8 @@ def run_parallel_smoke(
     def execute(index: int, entry: ModelEntry) -> dict[str, Any]:
         result = base_result(index, entry)
         try:
-            if entry.model_id in blocked_models:
-                raise ModelLimitException(
-                    "model is declared TEMP OFF", entry.model_id, None
-                )
+            if fn(entry.model_id, getattr(entry, "transport", None)) if (fn := getattr(blocked_models, "is_blocked", None)) else entry.model_id in blocked_models:
+                raise ModelLimitException("model is blocked in model-notes.md", entry.model_id, None)
 
             if use_subprocesses:
                 ok, status, latency, worker_pid, worker_pgid = smoke_test_model_subprocess(
@@ -986,7 +928,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout_s=args.timeout,
             max_workers=args.max_workers,
             use_subprocesses=args.subprocesses,
-            temp_off_models=parse_temp_off_models(args.model_notes_md),
+            temp_off_models=ModelNotesFilter(args.model_notes_md),  # pyright: ignore[reportArgumentType]
             strict_limits=args.strict_limits,
         )
     else:
