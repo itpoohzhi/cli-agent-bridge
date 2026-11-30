@@ -691,21 +691,18 @@ class ModelPenaltyTracker:
 
     def reset_all(self) -> None:
         """Remove all model states while preserving quarantine configuration."""
-        def operation() -> tuple[None, bool]:
-            self._state.clear()
-            return None, True
-
-        self._run(operation)
+        self._run(lambda: (self._state.clear(), True))
 
 
-_tracker_instance: ModelPenaltyTracker | None = None
+_tracker_instance: Any = None
 _tracker_lock = threading.Lock()
 
 
-def get_penalty_tracker() -> ModelPenaltyTracker:
-    """Return the lazily initialized process-local tracker singleton."""
+def get_penalty_tracker() -> Any:
+    """Return the lazily initialized process-local tracker singleton (v1 or v2)."""
     global _tracker_instance
     with _tracker_lock:
         if _tracker_instance is None:
-            _tracker_instance = ModelPenaltyTracker()
+            from core.quarantine_v2_adapter import create_penalty_tracker
+            _tracker_instance = create_penalty_tracker(ModelPenaltyTracker)
         return _tracker_instance

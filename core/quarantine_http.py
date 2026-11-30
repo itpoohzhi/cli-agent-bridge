@@ -84,10 +84,51 @@ def _model_action(
         )
         return
     if body.get("action") == "unban":
-        tracker.unpenalize_model(model)
-        handler._send(200, {"ok": True, "action": "unban", "model": model})
-        return
-    _ban(handler, body, model, tracker)
+        try:
+            tracker.unpenalize_model(model)
+        except ValueError as exc:
+            handler._reject(400, "invalid_request", str(exc))
+        else:
+            handler._send(200, {"ok": True, "action": "unban", "model": model})
+    else:
+        _ban(handler, body, model, tracker)
+
+
+def _v2_set_mode(handler: PostHandler, body: dict[str, Any], fn: Any, tracker: Any) -> None:
+    mode = body.get("mode")
+    if not isinstance(mode, str):
+        handler._reject(400, "invalid_request", "mode must be a string")
+    else:
+        try:
+            applied = str(fn(mode.strip().lower()))
+        except ValueError as exc:
+            handler._reject(400, "invalid_request", str(exc))
+        else:
+            handler._send(
+                200, {"ok": True, "action": "set_mode", "mode": applied, "enabled": tracker.enabled},
+            )
+
+
+def _v2_action(handler: PostHandler, body: dict[str, Any], tracker: Any) -> None:
+    action = body.get("action")
+    if action == "tick":
+        fn = getattr(tracker, "tick_now", None)
+        if callable(fn):
+            handler._send(200, {"ok": True, "action": "tick", "ticked": bool(fn())})
+        else:
+            handler._reject(400, "invalid_request", "tick requires quarantine v2")
+    elif action == "gc":
+        fn = getattr(tracker, "gc_now", None)
+        if callable(fn):
+            handler._send(200, {"ok": True, "action": "gc", "removed": fn()})
+        else:
+            handler._reject(400, "invalid_request", "gc requires quarantine v2")
+    else:
+        fn = getattr(tracker, "set_mode", None)
+        if callable(fn):
+            _v2_set_mode(handler, body, fn, tracker)
+        else:
+            handler._reject(400, "invalid_request", "set_mode requires quarantine v2")
 
 
 def _dispatch(
@@ -102,6 +143,8 @@ def _dispatch(
         tracker.reset_all()
         handler._send(200, {"ok": True, "action": "clear_all"})
         return
+    if action in ("tick", "gc", "set_mode"):
+        return _v2_action(handler, body, tracker)
     handler._send(400, {
         "error": {"message": f"unknown action: {action}", "type": "invalid_request"},
     })
@@ -127,3 +170,23 @@ def handle_quarantine_post(
     if not isinstance(body, dict):
         return handler._reject(400, "invalid_request", "JSON body must be an object")
     _dispatch(handler, body, tracker)
+
+
+def handle_quarantine_get(
+    handler: Any, auth_ok: Callable[[Any], bool],
+    tracker: Any, backends: Any,
+) -> None:
+    """Возвращает снапшот карантина (GET /v1/quarantine) с проверкой авторизации."""
+    if not auth_ok(handler):
+        handler._send(401, {
+            "error": {"message": "unauthorized", "type": "auth_error", "code": 401},
+        })
+    else:
+        catalog_models: list[str] = []
+        models_source = backends.models() if hasattr(backends, "models") else []
+        for item in models_source:
+            m = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
+            mid = getattr(m, "id", None) or getattr(m, "name", None) or str(m)
+            if mid and mid not in catalog_models:
+                catalog_models.append(mid)
+        handler._send(200, tracker.get_quarantine_payload(catalog_models))
