@@ -113,6 +113,15 @@ class ReceiptV2Tests(unittest.TestCase):
             with patch("core.receipt_v2.observation_active", return_value=False):
                 self.assertEqual(observe({}, "agy"), VerifyResult.OK)
 
+    def test_salted_hmac_requires_hex16_prompt_digest(self) -> None:
+        bad = {
+            "schema": "x_bridge_loss/v2",
+            "digest_mode": "salted_hmac",
+            "prompt_digest": "not-hex-16",
+            "digest": "tampered",
+        }
+        self.assertEqual(verify_receipt(bad), VerifyResult.INVALID)
+
 
 if __name__ == "__main__":
     unittest.main()

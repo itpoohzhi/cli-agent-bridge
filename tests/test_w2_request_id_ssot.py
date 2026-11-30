@@ -163,6 +163,12 @@ class RequestIdSingleSourceTests(unittest.TestCase):
         self.assertRegex(generated or "", r"^req_[0-9a-f]{16}$")
         self.assertTrue(rid.is_valid(generated))
 
+    def test_sanitize_trace_and_upstream_helpers(self) -> None:
+        self.assertEqual(rid.sanitize_trace_id("req_ok1234"), "req_ok1234")
+        self.assertIsNone(rid.sanitize_trace_id("bad id"))
+        self.assertEqual(rid.sanitize_upstream_request_id("up:123"), "up:123")
+        self.assertEqual(rid.sanitize_upstream_request_id("bad\nid"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

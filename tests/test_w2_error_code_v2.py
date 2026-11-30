@@ -181,3 +181,12 @@ def test_build_turn_error_integration(
     assert resp.body["error"]["code"] == expected
     if mode == "enforce":
         assert ERROR_CODE_RE.fullmatch(resp.body["error"]["code"])
+
+
+def test_whitespace_type_falls_back_to_numeric_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(FLAG_ERROR_CODE_V2, "enforce")
+    res = rewrite_error_payload(401, {"error": {"code": 401, "type": "   "}})
+    assert res["error"]["code"] == "invalid_api_key"
+    assert get_metrics().snapshot()["rejected_total"] == 0

@@ -152,7 +152,7 @@ class ConfigValidatorTests(unittest.TestCase):
         for pattern in unsafe:
             with self.subTest(pattern=pattern):
                 self.assertIsNotNone(check_regex_redos(pattern))
-        for pattern in (r"^[0-9a-f]{64}$", r"a+", r"(ab)+", r"(?:a|b)+"):
+        for pattern in (r"^[0-9a-f]{64}$", r"a+", r"(ab)+", r"(?:a|b)+", r"(a\{not_quant\})+"):
             self.assertIsNone(check_regex_redos(pattern))
 
 

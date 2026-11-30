@@ -108,8 +108,15 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(effective, "shadow")
             with self.assertLogs("core.spi_v2_views", level="WARNING"):
                 self.assertEqual(validate_backends("passthrough", effective), ())
-        self.assertFalse(backend_selected("api", "passthrough", ("*",)))
-        self.assertTrue(backend_selected("api", "cli", ("*",)))
+        self.assertIs(backend_selected("api", "passthrough", ("*",)), False)
+        self.assertIs(backend_selected("api", "cli", ("*",)), True)
+
+    def test_canary_forwards_turn_rid_seed(self) -> None:
+        adapter = FakeAdapter("api", result())
+        with patch.dict(os.environ, {"BRIDGE_SPI_V2_CANARY_PCT": "50"}):
+            with patch("core.spi_v2_gateway.in_canary", return_value=True) as spy:
+                self.call(adapter, "canary")
+        spy.assert_called_once_with("api", "m", "r", 50)
 
     def test_registry_accepts_api2_and_owns_breaker(self) -> None:
         registry = AdapterRegistry()

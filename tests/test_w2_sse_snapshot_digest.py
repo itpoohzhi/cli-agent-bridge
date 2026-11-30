@@ -165,6 +165,12 @@ class SseSnapshotDigestTests(unittest.TestCase):
         self.assertEqual(snap["snapshot_format_version"], 2)
         self.assertEqual(snap["sse_snapshot_digest"], {"seq": 9})
 
+    def test_invalid_seq_string_triggers_missing_digest_policy(self) -> None:
+        bad = {"snapshot_format_version": 2, "sse_snapshot_digest": {"digest": "abc", "seq": "bad"}}
+        dec = evaluate_snapshot_restore(bad, 0, mode="enforce", grace=False)
+        self.assertEqual(dec.action, DigestAction.POISON_QUARANTINE)
+        self.assertTrue(dec.is_poison)
+
 
 if __name__ == "__main__":
     unittest.main()

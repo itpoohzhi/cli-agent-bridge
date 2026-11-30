@@ -165,6 +165,16 @@ class FlagsOffAndRollbackTests(unittest.TestCase):
     def test_off_golden_identity_and_sentinel_values(self) -> None:
         self._assert_off_golden_identities()
 
+    def test_egress_only_rewrites_errors_when_error_flag_active(self) -> None:
+        payload = {"error": {"code": "QUOTA"}}
+        with patch.dict(os.environ, {flags.FLAG_REQUEST_ID_V2: "enforce", flags.FLAG_ERROR_CODE_V2: "off"}, clear=True):
+            out, hdrs = seam.egress(500, payload, None)
+            self.assertIs(out, payload)
+            self.assertIn("X-Request-Id", hdrs or {})
+        with patch.dict(os.environ, {flags.FLAG_REQUEST_ID_V2: "enforce", flags.FLAG_ERROR_CODE_V2: "enforce"}, clear=True):
+            out2, _ = seam.egress(200, payload, None)
+            self.assertIs(out2, payload)
+
     def test_f021_off_facades_add_no_fds_and_do_not_mutate_env(self) -> None:
         if not Path("/dev/fd").exists():
             self.skipTest("/dev/fd is required for the FD rollback assertion")
