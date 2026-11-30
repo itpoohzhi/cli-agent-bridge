@@ -67,8 +67,7 @@ def egress(
 ) -> tuple[dict[str, Any], dict[str, str] | None]:
     if all(resolved_mode(f) == "off" for f in (FLAG_ERROR_CODE_V2, FLAG_REQUEST_ID_V2)):
         return payload, extra_headers
-    if status >= 400 and resolved_mode(FLAG_ERROR_CODE_V2) != "off":
-        payload = rewrite_error_payload(status, payload)
+    payload = rewrite_error_payload(status, payload)
     return payload, _with_request_id_header(extra_headers, resolved_mode(FLAG_REQUEST_ID_V2))
 
 

@@ -69,9 +69,8 @@ class SpiV2Breaker:
         if isinstance(exc, SpiV2ContractViolation):
             return enforce
         status = getattr(exc, "status_code", getattr(exc, "status", None))
-        if isinstance(status, int) and 400 <= status < 500:
-            return False
-        return isinstance(exc, SYSTEM_FAILURE_TYPES)
+        is_client_4xx = isinstance(status, int) and 400 <= status < 500
+        return not is_client_4xx and isinstance(exc, SYSTEM_FAILURE_TYPES)
 
     def record_mapping_failure(self, *, enforce: bool) -> None:
         with self._lock:
