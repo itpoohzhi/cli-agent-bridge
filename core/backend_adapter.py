@@ -38,6 +38,7 @@ from core.routing_contract import FleetViolation as FleetViolation
 
 # Версия контракта: адаптер обязан подтверждать её в qualify() (несовпадение = модели недоступны).
 ADAPTER_API = 1
+ADAPTER_APIS = (1, 2)
 
 SESSIONS_RESIDENT = "resident"
 SESSIONS_NONE = "none"
@@ -730,12 +731,7 @@ class BackendAdapter(ABC):
     def resident_identity_config(self) -> tuple[bytes, str, bool] | None:
         return None
 
-    """Интерфейс адаптера одного консольного бинарника.
-
-    `config` — запись `backends[<id>]` каталога; `catalog_source` — вызываемый объект,
-    отдающий ТЕКУЩИЙ нормализованный каталог (его подменяют стенды тестов), поэтому
-    адаптер не копирует список моделей при создании.
-    """
+    """Интерфейс адаптера; текущий каталог моделей читается через catalog_source лениво."""
 
     kind: str = ""
     adapter_api: int = ADAPTER_API
@@ -810,13 +806,7 @@ class BackendAdapter(ABC):
     def execute_turn(
         self, ctx: TurnContext, sse_writer: Optional[StreamSink]
     ) -> TurnResult:
-        """Выполнить один ход и вернуть итог.
-
-        `ctx` — типизированный контекст запроса фасада. `sse_writer` — необязательный вызываемый
-        `(kind, text)` для бэкендов с нативным потоком; None — вывод удерживается и
-        доставляется фасадом. Итог — TurnResult; блоки `<tool_call>`
-        адаптер не разбирает: это делает фасад (core.tool_emulation).
-        """
+        """Выполнить ход и вернуть TurnResult; tool_call разбирает фасад core.tool_emulation."""
 
     @abstractmethod
     def close_session(self, sid: str) -> None:
@@ -834,11 +824,20 @@ class AdapterRegistry:
         self._adapters: dict[str, BackendAdapter] = {}
         self._catalog_source: Callable[[], Mapping[str, Any]] | None = None
         self._lock = threading.Lock()
+        self._spi_v2_breaker: Any = None
+
+    @property
+    def spi_v2_breaker(self) -> Any:
+        with self._lock:
+            if self._spi_v2_breaker is None:
+                from core.spi_v2_gateway import SpiV2Breaker
+                self._spi_v2_breaker = SpiV2Breaker()
+            return self._spi_v2_breaker
 
     def register(self, adapter: BackendAdapter) -> None:
         caps = adapter.capabilities
         if (
-            adapter.adapter_api != ADAPTER_API
+            adapter.adapter_api not in ADAPTER_APIS
             or not isinstance(caps, Capabilities)
             or caps.sessions not in (SESSIONS_NONE, SESSIONS_RESIDENT)
             or caps.streaming not in (STREAMING_NATIVE, STREAMING_EMULATED)
