@@ -41,14 +41,10 @@ def close_and_wait_subscriber(sub: Any, timeout_s: float = 0.5) -> bool:
 
 
 def _mark_subscriber_detached(sub: Any) -> None:
-    if sub is None:
-        return
-    if hasattr(sub, "state"):
-        sub.state = "DETACHED"
-    if hasattr(sub, "status"):
-        sub.status = "DETACHED"
-    if hasattr(sub, "detached"):
-        sub.detached = True
+    if sub is not None:
+        for attr, val in (("state", "DETACHED"), ("status", "DETACHED"), ("detached", True)):
+            if hasattr(sub, attr):
+                setattr(sub, attr, val)
 
 
 def safe_detach(
