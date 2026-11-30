@@ -132,6 +132,9 @@ class ReceiptV2Tests(unittest.TestCase):
             self.assertEqual(observe(sealed, "agy", "shadow"), VerifyResult.OK)
             self.assertEqual(observe(v2_dict, "agy", "shadow"), VerifyResult.OK)
             self.assertEqual(observe({"schema": "x_bridge_loss/v2"}, "other", "shadow"), VerifyResult.OK)
+        from core.receipt_v2 import _normalize
+        self.assertEqual(_normalize({"n": 1}, "x_bridge_loss").source, "x_bridge_loss/v2")
+        self.assertEqual(_normalize({"schema": "x_bridge_loss/v2"}, "other").source, "x_bridge_loss/v2")
 
 
 if __name__ == "__main__":
