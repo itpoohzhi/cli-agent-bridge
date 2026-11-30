@@ -43,13 +43,10 @@ class PassthroughCall:
     hub_auth_ok: bool = False
 
 def _register_turn(handler: Any, host: Any, client_id: str, live_id: str, model_id: str) -> Any:
-    """Регистрирует client X-Turn-Id (F-51: PermissionError→403, ValueError→400); None — отказ уже отправлен."""
     try:
         return begin_turn(host.TURN_MANAGER, client_id, host._owner_token_hash(handler), live_id or client_id, model=model_id)
-    except PermissionError:
-        handler._reject(403, "forbidden", "turn owner mismatch")
-    except ValueError:
-        handler._reject(400, "invalid_request", "invalid X-Turn-Id")
+    except (PermissionError, ValueError) as exc:
+        handler._reject(403, "forbidden", "turn owner mismatch") if isinstance(exc, PermissionError) else handler._reject(400, "invalid_request", "invalid X-Turn-Id")
 
 def _turn_outcome(sink: Any) -> str:
     """Исход хода для терминального снапшота: client_gone / completed / error."""
