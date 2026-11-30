@@ -189,6 +189,7 @@ from core.watchdog import (  # noqa: E402,F401
     ProcessWatchdog,
 )
 from core.model_penalty import get_penalty_tracker  # noqa: E402
+from core.quarantine_v2_format import LazyBridgeTracker, start_bridge_tracker  # noqa: E402
 from core.cli_runtime_config import (  # noqa: E402 - импорт после настройки путей пакетов
     CliRuntimeConfig,
     WatchdogConfig,
@@ -1852,7 +1853,7 @@ class ModelNotesFilter:
 
 
 _MODEL_NOTES_FILTER = ModelNotesFilter()
-_PENALTY_TRACKER = get_penalty_tracker()
+_PENALTY_TRACKER = LazyBridgeTracker(get_penalty_tracker, lambda: globals().get("BACKENDS"))
 
 # Нейтральные к здоровью бэкенда исходы passthrough: таймаут шага модели и оборванный
 # стрим одного хода не означают недоступность апстрима, поэтому брейкер не штрафуется.
@@ -6752,21 +6753,9 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
         if path == "/v1/telemetry":
             return self._telemetry_serve_get()
         if path == "/v1/quarantine":
-            if not _auth_ok(self):
-                self._send(401, {"error": {"message": "unauthorized", "type": "auth_error", "code": 401}})
-                return
-            catalog_models = []
-            models_source = BACKENDS.models() if hasattr(BACKENDS, "models") else []
-            for item in models_source:
-                m = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
-                mid = getattr(m, "id", None) or getattr(m, "name", None) or str(m)
-                if mid and mid not in catalog_models:
-                    catalog_models.append(mid)
-            self._send(
-                200,
-                _PENALTY_TRACKER.get_quarantine_payload(catalog_models),
-            )
-            return
+            from core.quarantine_http import handle_quarantine_get
+
+            return handle_quarantine_get(self, _auth_ok, _PENALTY_TRACKER, BACKENDS)
         if _is_detached_enabled() and path.startswith("/v1/turns/"):
             m_stream = re.fullmatch(r"/v1/turns/([^/]+)/stream", path)
             if m_stream:
@@ -7783,6 +7772,7 @@ def main() -> None:
     GUARD.check_once()
     GUARD.start()
     REGISTRY.start_reaper()
+    start_bridge_tracker(_PENALTY_TRACKER, LIFECYCLE)
     _log(f"fleet_sha256={FLEET['sha256']} models={len(FLEET['order'])}")
     for mid in FLEET["order"]:
         model = FLEET["models"][mid]
