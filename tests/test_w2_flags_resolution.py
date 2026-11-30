@@ -106,6 +106,12 @@ class FlagResolutionTests(unittest.TestCase):
             with self.subTest(flag=flag, value="garbage"):
                 self.assertFalse(flags.grace_enabled(flag, {flag: "garbage"}))
 
+    def test_report_not_degraded_when_prerequisites_satisfied(self) -> None:
+        rep_ok = flags.report({flags.FLAG_SPI_V2_MODE: "enforce", flags.FLAG_ERROR_CODE_V2: "enforce"})
+        self.assertEqual(rep_ok["degraded"], [])
+        rep_shadow = flags.report({flags.FLAG_SPI_V2_MODE: "shadow", flags.FLAG_ERROR_CODE_V2: "off"})
+        self.assertEqual(rep_shadow["degraded"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

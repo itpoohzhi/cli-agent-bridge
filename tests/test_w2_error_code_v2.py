@@ -190,3 +190,14 @@ def test_whitespace_type_falls_back_to_numeric_code(
     res = rewrite_error_payload(401, {"error": {"code": 401, "type": "   "}})
     assert res["error"]["code"] == "invalid_api_key"
     assert get_metrics().snapshot()["rejected_total"] == 0
+
+
+def test_misc_edge_cases_and_sanitization(monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.error_code_v2 import sanitize_log_token
+
+    assert sanitize_log_token("") == "<invalid>"
+    assert v2_code_for(500, "custom_valid_code") == "custom_valid_code"
+    assert v2_code_for(404, None) == "model_not_found"
+    monkeypatch.setenv(FLAG_ERROR_CODE_V2, "enforce")
+    raw = {"not_error": 1}
+    assert rewrite_error_payload(500, raw) is raw

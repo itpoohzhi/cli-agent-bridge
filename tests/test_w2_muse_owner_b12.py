@@ -214,6 +214,15 @@ class OwnerB12Tests(unittest.TestCase):
         self.assertFalse(is_rb6_grace_ready(0, 1000, 86400.0, 90000.0))
         self.assertTrue(is_rb6_grace_ready(0, 1000, 90000.0, 90000.0))
 
+    def test_unknown_metric_empty_off_and_bad_v2_type(self) -> None:
+        with self.assertRaises(KeyError):
+            get_metrics().bump("unknown_metric")
+        d_off = check("RUNNING_DETACHED", {}, TOKEN, env=_env("off", salt=False))
+        self.assertEqual((d_off.allowed, d_off.http_status), (False, 403))
+        bad_v2: dict[str, object] = {"owner_hash_alg": OWNER_HASH_ALG_V2, "owner_hash_v2": 123}
+        d_bad = check("RUNNING_DETACHED", bad_v2, TOKEN, intent="read_only", env=_env("enforce"))
+        self.assertEqual((d_bad.allowed, d_bad.http_status), (False, 403))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -179,6 +179,23 @@ class FlagsOffAndRollbackTests(unittest.TestCase):
             self.assertEqual(out3["error"]["code"], "quota_exhausted")
             self.assertEqual(hdrs3, {"X-Keep": "1"})
 
+    def test_seam_egress_and_sse_headers_modes(self) -> None:
+        tok = request_id.current_request_id.set(None)
+        try:
+            with patch.dict(os.environ, {flags.FLAG_REQUEST_ID_V2: "shadow"}, clear=True):
+                _, hdrs = seam.egress(200, {}, {"X-A": "1"})
+                self.assertEqual(hdrs, {"X-A": "1"})
+                self.assertEqual(seam.sse_headers(), [])
+            with patch.dict(os.environ, {flags.FLAG_REQUEST_ID_V2: "enforce", flags.FLAG_ERROR_CODE_V2: "enforce"}, clear=True):
+                out, hdrs = seam.egress(500, {"error": {"code": "QUOTA"}}, {"X-Request-Id": "req_existing1"})
+                self.assertEqual(out["error"]["code"], "quota_exhausted")
+                self.assertEqual(hdrs, {"X-Request-Id": "req_existing1"})
+                sse = seam.sse_headers()
+                self.assertEqual(len(sse), 1)
+                self.assertEqual(sse[0][0], request_id.HEADER)
+        finally:
+            request_id.current_request_id.reset(tok)
+
     def test_f021_off_facades_add_no_fds_and_do_not_mutate_env(self) -> None:
         if not Path("/dev/fd").exists():
             self.skipTest("/dev/fd is required for the FD rollback assertion")

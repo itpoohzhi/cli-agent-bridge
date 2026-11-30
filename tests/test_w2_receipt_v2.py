@@ -114,13 +114,24 @@ class ReceiptV2Tests(unittest.TestCase):
                 self.assertEqual(observe({}, "agy"), VerifyResult.OK)
 
     def test_salted_hmac_requires_hex16_prompt_digest(self) -> None:
-        bad = {
-            "schema": "x_bridge_loss/v2",
-            "digest_mode": "salted_hmac",
-            "prompt_digest": "not-hex-16",
-            "digest": "tampered",
-        }
-        self.assertEqual(verify_receipt(bad), VerifyResult.INVALID)
+        for pd in ("not-hex-16", "z" * 16):
+            bad = {
+                "schema": "x_bridge_loss/v2",
+                "digest_mode": "salted_hmac",
+                "prompt_digest": pd,
+                "digest": "tampered",
+            }
+            self.assertEqual(verify_receipt(bad), VerifyResult.INVALID)
+        self.assertEqual(verify_receipt({"schema": "receipt/v2", "envelope": {}, "digest": 123}), VerifyResult.INVALID)
+        self.assertEqual(verify_receipt("not-a-mapping"), VerifyResult.INVALID)
+
+    def test_observe_accepts_presealed_and_v2_dict(self) -> None:
+        sealed = seal({"a": 1}, source="agy")
+        v2_dict = {"schema": "receipt/v2", "envelope": {"a": 1}, "digest": sealed.digest}
+        with patch("core.receipt_v2.observation_active", return_value=True):
+            self.assertEqual(observe(sealed, "agy", "shadow"), VerifyResult.OK)
+            self.assertEqual(observe(v2_dict, "agy", "shadow"), VerifyResult.OK)
+            self.assertEqual(observe({"schema": "x_bridge_loss/v2"}, "other", "shadow"), VerifyResult.OK)
 
 
 if __name__ == "__main__":

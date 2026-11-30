@@ -174,6 +174,12 @@ class RequestIdSingleSourceTests(unittest.TestCase):
         )
         self.assertEqual((r1, s1, src1), ("req_body_ok1", None, "body"))
         self.assertEqual(rejected, [("request_id", "header", 6)])
+        self.assertIsNone(rid.extract(None, "enforce"))
+        self.assertEqual(rid.ensure({rid.HEADER: "req_valid12345"}, "enforce"), "req_valid12345")
+        self.assertRegex(rid.ensure({}, "enforce"), r"^req_[0-9a-f]{16}$")
+        r2, s2, src2 = rid.resolve_trace_fields({}, {})
+        self.assertEqual((s2, src2), (None, "generated"))
+        self.assertRegex(r2, r"^req_[0-9a-f]{12}$")
 
 
 if __name__ == "__main__":

@@ -173,6 +173,24 @@ class SseSnapshotDigestTests(unittest.TestCase):
         ok_str = {"snapshot_format_version": 2, "sse_snapshot_digest": {"digest": "abc", "seq": "3"}}
         dec2 = evaluate_snapshot_restore(ok_str, 3, mode="enforce", grace=False)
         self.assertEqual(dec2.action, DigestAction.OK)
+        bad_bool = {"snapshot_format_version": 2, "sse_snapshot_digest": {"digest": "abc", "seq": True}}
+        self.assertEqual(evaluate_snapshot_restore(bad_bool, 0, mode="enforce", grace=False).action, DigestAction.POISON_QUARANTINE)
+        chain = SseSnapshotChain()
+        chain.append(1, "delta", "x")
+        self.assertIs(chain.verify_against_events([(0, "delta", "x")]), False)
+
+    def test_snapshot_owner_hash_error_scrub_and_empty_chain(self) -> None:
+        turn = self._turn(None)
+        turn.buffer.error = {"msg": "secret"}
+        turn.owner_salt_fingerprint = ""
+        hooks = SnapshotCodecHooks(lambda value: f"masked:{value}", lambda: "salt_fp", dict)
+        with patch("core.turn_snapshot_codec.resolved_mode", return_value="shadow"):
+            snap = build_turn_snapshot(turn, hooks, scrub_secrets=True, include_owner_hash=True)
+            snap_raw = build_turn_snapshot(turn, hooks, scrub_secrets=False, include_owner_hash=False)
+        self.assertEqual(snap["error"], {"msg": "masked:secret"})
+        self.assertEqual(snap_raw["error"], {"msg": "secret"})
+        self.assertEqual(snap["owner_salt_fingerprint"], "salt_fp")
+        self.assertNotIn("sse_snapshot_digest", snap)
 
 
 if __name__ == "__main__":

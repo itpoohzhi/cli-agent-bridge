@@ -121,6 +121,14 @@ class TurnDedupB13Tests(unittest.TestCase):
         self.assertTrue(turn.active_subscriber.detached)
         self.assertTrue(safe_detach(turn, "new-subscriber", generation=2))
 
+    def test_close_ready_and_cleanup_non_matching_owner(self) -> None:
+        ev = threading.Event()
+        ready = SimpleNamespace(superseded=False, close=ev.set, _closed_event=ev)
+        self.assertIs(close_and_wait_subscriber(ready, 0.05), True)
+        active = {"k1": "other-turn"}
+        cleanup_turn_keys(active, SimpleNamespace(turn_key="k1", turn_id="t1"))
+        self.assertEqual(active, {"k1": "other-turn"})
+
 
 if __name__ == "__main__":
     unittest.main()

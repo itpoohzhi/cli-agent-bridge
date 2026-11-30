@@ -94,6 +94,15 @@ class BridgeResponseSeamTests(unittest.TestCase):
         self.assertEqual(headers[HEADER], "req_both_active_1")
         rewrite.assert_called_once()
 
+    def test_other_headers_preserved_while_injecting_request_id(self) -> None:
+        tok = seam.current_request_id.set("req_injected_1234")
+        try:
+            with self._modes("off", "enforce"):
+                _, headers = seam.finalize(200, {}, {"X-Other": "1"})
+        finally:
+            seam.current_request_id.reset(tok)
+        self.assertEqual(headers, {"X-Other": "1", HEADER: "req_injected_1234"})
+
 
 class BridgeWiringAstTests(unittest.TestCase):
     def test_all_bridges_use_seam_without_vendoring_or_request_id_duplicate(self) -> None:

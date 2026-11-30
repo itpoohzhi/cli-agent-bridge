@@ -118,6 +118,34 @@ class GatewayTests(unittest.TestCase):
                 self.call(adapter, "canary")
         spy.assert_called_once_with("api", "m", "r", 50)
 
+    def test_breaker_edge_cases_and_passthrough_and_views(self) -> None:
+        err400 = RuntimeError("bad req")
+        err400.status_code = 400  # type: ignore[attr-defined]
+        self.assertIs(self.breaker.record_failure("b", err400), False)
+        for _ in range(4):
+            self.assertIs(self.breaker.record_failure("b", OSError("io")), False)
+        self.assertIs(self.breaker.record_failure("b", OSError("io")), True)
+        self.assertIs(self.breaker.record_failure("b", OSError("io")), True)
+        self.assertEqual(validate_backends("api,cli", "enforce"), ("api", "cli"))
+        raw = result()
+        pt = FakeAdapter("pt", raw, kind="passthrough")
+        self.assertIs(self.call(pt, "enforce"), raw)
+        with self.assertRaises(AttributeError):
+            self.call(SimpleNamespace(id="v1", kind="cli", adapter_api=1), "off")
+        no_reg = FakeAdapter("n", result(state=None))
+        self.assertIs(dispatch(no_reg, self.turn, None, registry=None, mode="shadow"), no_reg.value)
+        class _BoomAdapter(FakeAdapter):
+            def execute_turn(self, turn: object, sse_writer: object) -> object:
+                raise SpiV2ContractViolation("v2")
+        boom = _BoomAdapter("boom", raw)
+        with self.assertRaises(SpiV2ContractViolation):
+            self.call(boom, "shadow")
+        self.assertFalse(self.breaker.is_open("boom"))
+        for _ in range(5):
+            with self.assertRaises(SpiV2ContractViolation):
+                self.call(boom, "enforce")
+        self.assertTrue(self.breaker.is_open("boom"))
+
     def test_registry_accepts_api2_and_owns_breaker(self) -> None:
         registry = AdapterRegistry()
         caps = Capabilities(

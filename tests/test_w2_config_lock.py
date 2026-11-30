@@ -118,6 +118,14 @@ class ConfigLockTests(unittest.TestCase):
         self.assertEqual(report.status, "invalid")
         self.assertIn("fleet:schema_must_be_object", report.violations)
 
+    def test_missing_fleet_and_non_object_lock_fail_closed(self) -> None:
+        rep_missing = check_lock(self.root / "nope.json", self.lock, self.providers)
+        self.assertEqual((rep_missing.status, rep_missing.reason), ("missing", "fleet_missing"))
+        self.fleet.write_text("{}\n", encoding="utf-8")
+        self.lock.write_text("[]\n", encoding="utf-8")
+        rep_arr = check_lock(self.fleet, self.lock, self.providers)
+        self.assertEqual((rep_arr.status, rep_arr.reason), ("invalid", "lock_json_must_be_object"))
+
 
 if __name__ == "__main__":
     unittest.main()
