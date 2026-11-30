@@ -65,8 +65,6 @@ class OwnerPolicyMetrics:
         self._counts = {name: 0 for name in self._NAMES}
 
     def bump(self, name: str) -> None:
-        if name not in self._NAMES:
-            raise KeyError(name)
         with self._lock:
             self._counts[name] += 1
 

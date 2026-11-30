@@ -125,6 +125,8 @@ class TurnDedupB13Tests(unittest.TestCase):
         ev = threading.Event()
         ready = SimpleNamespace(superseded=False, close=ev.set, _closed_event=ev)
         self.assertIs(close_and_wait_subscriber(ready, 0.05), True)
+        no_ev = SimpleNamespace(superseded=False, close=lambda: None)
+        self.assertIs(close_and_wait_subscriber(no_ev, 0.05), True)
         active = {"k1": "other-turn"}
         cleanup_turn_keys(active, SimpleNamespace(turn_key="k1", turn_id="t1"))
         self.assertEqual(active, {"k1": "other-turn"})
