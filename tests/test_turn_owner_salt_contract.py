@@ -292,3 +292,26 @@ def test_absolute_salt_file_path_inside_git_repo_rejected(tmp_path: Path) -> Non
     assert not target.exists()
     outside = tmp_path / "outside" / "owner.salt"
     assert load_owner_salt({OWNER_SALT_FILE_ENV: str(outside)}).source == "file"
+
+
+def test_relative_traversal_and_symlink_into_git_repo_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-014: относительный traversal (`../repo/.owner-salt`) и симлинк в git-репо отклоняются."""
+    from core.turn_salt_loader import OWNER_SALT_FILE_ENV, load_owner_salt
+
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    runner = tmp_path / "runner"
+    runner.mkdir()
+    link = runner / "link"
+    link.symlink_to(repo)
+    monkeypatch.chdir(runner)
+
+    with pytest.raises(ValueError, match="git repository"):
+        load_owner_salt({OWNER_SALT_FILE_ENV: "../repo/.owner-salt"})
+    assert not (repo / ".owner-salt").exists()
+
+    with pytest.raises(ValueError, match="git repository"):
+        load_owner_salt({OWNER_SALT_FILE_ENV: "link/.owner-salt"})
+    assert not (repo / ".owner-salt").exists()

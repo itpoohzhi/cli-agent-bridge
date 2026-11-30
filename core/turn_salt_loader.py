@@ -115,16 +115,15 @@ def _inside_git_repo(start: Path) -> bool:
 
 
 def _resolve_salt_path(configured: str) -> Path:
-    """Путь secret-file; абсолютный или относительный путь внутри git-репозитория отклоняется."""
-    path = Path(configured).expanduser()
-    if path.is_absolute():
-        if _inside_git_repo(path.resolve().parent):
-            raise ValueError("owner salt file path inside a git repository is rejected")
-        return path
+    """Путь secret-file; любой путь (вкл. `..` и симлинки) внутри git-репозитория отклоняется."""
+    raw = Path(configured).expanduser()
     cwd = Path.cwd().resolve()
-    if _inside_git_repo(cwd):
+    if not raw.is_absolute() and _inside_git_repo(cwd):
         raise ValueError("relative owner salt file path inside a git repository is rejected")
-    return cwd / path
+    resolved = (raw if raw.is_absolute() else cwd / raw).resolve()
+    if _inside_git_repo(resolved.parent) or _inside_git_repo(resolved):
+        raise ValueError("owner salt file path inside a git repository is rejected")
+    return resolved
 
 
 def _decode_salt_text(text: str) -> bytes:
