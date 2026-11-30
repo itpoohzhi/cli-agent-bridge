@@ -181,6 +181,42 @@ class RequestIdSingleSourceTests(unittest.TestCase):
         self.assertEqual((s2, src2), (None, "generated"))
         self.assertRegex(r2, r"^req_[0-9a-f]{12}$")
 
+    def test_f001_enforce_trace_and_context_ssot_match(self) -> None:
+        from core import wave2_seam as seam
+
+        with patch.dict(os.environ, {wave2_flags.FLAG_REQUEST_ID_V2: "enforce"}, clear=True):
+            tok1 = seam.begin_request({"X-Request-Id": "a"})
+            try:
+                ctx1 = rid.current_request_id.get()
+                rejected: list[tuple[str, str, int]] = []
+                tr1, _, src1 = seam.resolve_trace_fields(
+                    {"X-Request-Id": "a"}, {}, on_reject=lambda f, s, n: rejected.append((f, s, n))
+                )
+                self.assertEqual(tr1, ctx1)
+                self.assertEqual(src1, "generated")
+                self.assertEqual(rejected, [("request_id", "header", 1)])
+            finally:
+                seam.end_request(tok1)
+
+            tok2 = seam.begin_request({"X-Request-Id": "abc:12345"})
+            try:
+                ctx2 = rid.current_request_id.get()
+                tr2, _, src2 = seam.resolve_trace_fields({"X-Request-Id": "abc:12345"}, {})
+                self.assertEqual(ctx2, "abc:12345")
+                self.assertEqual(tr2, "abc:12345")
+                self.assertEqual(src2, "header")
+            finally:
+                seam.end_request(tok2)
+
+            tok3 = seam.begin_request({})
+            try:
+                tr3, _, src3 = seam.resolve_trace_fields({}, {"request_id": "req_body1234"})
+                self.assertEqual(tr3, "req_body1234")
+                self.assertEqual(rid.current_request_id.get(), "req_body1234")
+                self.assertEqual(src3, "body")
+            finally:
+                seam.end_request(tok3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -431,7 +431,7 @@ def _sanitize_trace_id(value: object, max_len: int) -> str | None:
 
 def _resolve_trace(headers: Mapping[str, str], req: Mapping[str, Any]) -> RequestTrace:
     opts = {"max_len": TRACE_ID_MAX_LEN, "prefix": REQUEST_ID_PREFIX, "req_header": REQUEST_ID_HEADER, "sub_header": SUBAGENT_ID_HEADER}
-    rid, sid, source = _w2_rid.resolve_trace_fields(
+    rid, sid, source = _w2_seam.resolve_trace_fields(
         headers, req, opts=opts,
         on_reject=lambda f, s, sz: _log(f"trace_id_rejected field={f} source={s} len={sz}"),
     )

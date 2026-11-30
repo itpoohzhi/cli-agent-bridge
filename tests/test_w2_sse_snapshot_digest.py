@@ -199,7 +199,10 @@ class SseSnapshotDigestTests(unittest.TestCase):
         self.assertNotIn("sse_snapshot_digest", snap)
         with patch("core.turn_snapshot_codec.resolved_mode", return_value="shadow"):
             snap_empty = build_turn_snapshot(self._turn(SseSnapshotChain()), hooks, scrub_secrets=False, include_owner_hash=False)
+            half_chain = SimpleNamespace(seq=0, digest="abc", to_dict=lambda: {"seq": 0, "digest": "abc"})
+            snap_half = build_turn_snapshot(self._turn(half_chain), hooks, scrub_secrets=False, include_owner_hash=False)
         self.assertNotIn("sse_snapshot_digest", snap_empty)
+        self.assertEqual(snap_half["sse_snapshot_digest"], {"seq": 0, "digest": "abc"})
 
 
 if __name__ == "__main__":

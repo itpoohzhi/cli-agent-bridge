@@ -10,6 +10,7 @@ from typing import Any, TypeVar
 from core import config_lock, spi_v2_views
 from core.error_code_v2 import rewrite_error_payload
 from core.request_id import HEADER, current_request_id, ensure, extract, generate
+from core.request_id import resolve_trace_fields as _rid_resolve_trace_fields
 from core.wave2_flags import (
     FLAG_CONFIG_LOCK_MODE,
     FLAG_ERROR_CODE_V2,
@@ -74,6 +75,16 @@ def sse_headers() -> list[tuple[str, str]]:
         return []
     rid = current_request_id.get() or generate("enforce")
     return [(HEADER, rid)]
+
+
+def resolve_trace_fields(
+    headers: Mapping[str, str], req: Mapping[str, Any], *,
+    opts: Mapping[str, Any] | None = None, on_reject: Any = None,
+) -> tuple[str, str | None, str]:
+    mode = resolved_mode(FLAG_REQUEST_ID_V2)
+    if mode == "off":
+        return _rid_resolve_trace_fields(headers, req, opts=opts, on_reject=on_reject)
+    return _rid_resolve_trace_fields(headers, req, opts=opts, on_reject=on_reject, mode=mode)
 
 
 def startup(fleet_path: Path, lock_path: Path, providers_dir: Path) -> dict[str, Any]:

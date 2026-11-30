@@ -40,6 +40,7 @@ SEAM_FACADES: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
             "core.receipt_v2:observe",
             "core.turn_key_v2:resolve",
             "core.turn_owner_shadow:check",
+            "core.wave2_seam:resolve_trace_fields",
         ),
         "multi_flag": (
             "core.wave2_seam:egress",

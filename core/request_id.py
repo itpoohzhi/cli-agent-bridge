@@ -39,33 +39,31 @@ def ensure(headers: Mapping[str, Any] | None, mode: str = "off") -> str:
 
 
 def sanitize_trace_id(value: object, max_len: int = 64) -> str | None:
-    if isinstance(value, str) and 1 <= len(value) <= max_len and all(c in _TRACE_CHARS for c in value):
-        return value
-    return None
+    return value if isinstance(value, str) and 1 <= len(value) <= max_len and all(c in _TRACE_CHARS for c in value) else None
 
 
 def sanitize_upstream_request_id(value: object, max_len: int = 128) -> str:
-    if isinstance(value, str) and 1 <= len(value) <= max_len and all(c in _EXT_CHARS for c in value):
-        return value
-    return ""
+    return value if isinstance(value, str) and 1 <= len(value) <= max_len and all(c in _EXT_CHARS for c in value) else ""
+
+
+def _clean_field(value: object, max_len: int, strict: bool) -> str | None:
+    if not strict:
+        return sanitize_trace_id(value, max_len)
+    return value if isinstance(value, str) and len(value) <= max_len and is_valid(value) else None
 
 
 def _resolve_field(
     lowered: Mapping[str, str], req: Mapping[str, Any], field_hdr: tuple[str, str],
-    max_len: int, on_reject: Reject | None,
+    limits: tuple[int, bool], on_reject: Reject | None,
 ) -> tuple[str | None, str]:
     field, header_name = field_hdr
     extra = req.get("extra_body")
     extra_map = extra if isinstance(extra, Mapping) else {}
-    for source, values, name in (
-        ("header", lowered, header_name.lower()),
-        ("extra_body", extra_map, field),
-        ("body", req, field),
-    ):
+    for source, values, name in (("header", lowered, header_name.lower()), ("extra_body", extra_map, field), ("body", req, field)):
         if name not in values:
             continue
         value = values[name]
-        clean = sanitize_trace_id(value, max_len)
+        clean = _clean_field(value, limits[0], limits[1])
         if clean is not None:
             return clean, source
         if on_reject is not None:
@@ -75,16 +73,16 @@ def _resolve_field(
 
 def resolve_trace_fields(
     headers: Mapping[str, str], req: Mapping[str, Any], *,
-    opts: Mapping[str, Any] | None = None, on_reject: Reject | None = None,
+    opts: Mapping[str, Any] | None = None, on_reject: Reject | None = None, mode: str = "off",
 ) -> tuple[str, str | None, str]:
     cfg = opts or {}
-    max_len = int(cfg.get("max_len", 64))
-    prefix = str(cfg.get("prefix", "req_"))
-    req_hdr = str(cfg.get("req_header", HEADER))
-    sub_hdr = str(cfg.get("sub_header", "X-Subagent-Id"))
-    lowered = {k.lower(): v for k, v in headers.items()}
-    rid, source = _resolve_field(lowered, req, ("request_id", req_hdr), max_len, on_reject)
-    sid, _ = _resolve_field(lowered, req, ("subagent_id", sub_hdr), max_len, on_reject)
+    max_len, prefix = int(cfg.get("max_len", 64)), str(cfg.get("prefix", "req_"))
+    req_hdr, sub_hdr = str(cfg.get("req_header", HEADER)), str(cfg.get("sub_header", "X-Subagent-Id"))
+    lowered, strict = {k.lower(): v for k, v in headers.items()}, mode == "enforce"
+    rid, source = _resolve_field(lowered, req, ("request_id", req_hdr), (max_len, strict), on_reject)
+    sid, _ = _resolve_field(lowered, req, ("subagent_id", sub_hdr), (max_len, False), on_reject)
     if rid is None:
-        return generate("off", prefix=prefix, max_len=max_len), sid, "generated"
+        return (current_request_id.get() if strict else None) or generate(mode, prefix=prefix, max_len=max_len), sid, "generated"
+    if strict and current_request_id.get() not in (None, rid):
+        _ = current_request_id.set(rid)
     return rid, sid, source

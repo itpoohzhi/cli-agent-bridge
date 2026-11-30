@@ -199,6 +199,12 @@ class FlagsOffAndRollbackTests(unittest.TestCase):
                 sse = seam.sse_headers()
                 self.assertEqual(len(sse), 1)
                 self.assertEqual(sse[0][0], request_id.HEADER)
+                self.assertTrue(request_id.is_valid(sse[0][1]))
+                tok_e = request_id.current_request_id.set("req_scoped_123456")
+                try:
+                    self.assertEqual(seam.sse_headers(), [(request_id.HEADER, "req_scoped_123456")])
+                finally:
+                    request_id.current_request_id.reset(tok_e)
         finally:
             request_id.current_request_id.reset(tok)
 
