@@ -47,7 +47,7 @@ def _canonical_model_and_err(host: Any, sink: Any, model_id: str) -> tuple[str, 
     models = host.FLEET.get("models", {}) if isinstance(host.FLEET, dict) else {}
     resolved = (host._resolve_model_alias(model_id, models) or (model_id,))[0]
     err_fn = getattr(sink, "error_type", None)
-    return resolved, (err_fn() if callable(err_fn) else "")
+    return str(resolved), (str(err_fn()) if callable(err_fn) else "")
 
 
 def record_outcome(handler: Any, host: Any, sink: Any, model_id: str) -> None:
@@ -75,8 +75,8 @@ def _delta_text(frame: bytes) -> str:
     if not payload or payload == _SSE_DONE:
         return ""
     try:
-        choices = json.loads(payload).get("choices") or ()
-        content = (choices[0].get("delta") or {}).get("content")
+        choices = json.loads(payload).get("choices")
+        content = (choices[0].get("delta") or {}).get("content") if isinstance(choices, list) and choices else None
     except (ValueError, AttributeError, IndexError, TypeError):
         return ""
     return content if isinstance(content, str) else ""
@@ -116,7 +116,7 @@ class _RecordingSink:
 
     def error_type(self) -> str:
         fn = getattr(self._inner, "error_type", None)
-        return fn() if callable(fn) else ""
+        return str(fn()) if callable(fn) else ""
 
     @property
     def content(self) -> str:
