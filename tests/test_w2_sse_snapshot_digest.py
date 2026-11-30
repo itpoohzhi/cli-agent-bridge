@@ -164,6 +164,12 @@ class SseSnapshotDigestTests(unittest.TestCase):
             )
         self.assertEqual(snap["snapshot_format_version"], 2)
         self.assertEqual(snap["sse_snapshot_digest"], {"seq": 9})
+        fresh = self._turn(SseSnapshotChain())
+        fresh._extra_snapshot_fields = {}
+        with patch("core.turn_snapshot_codec.resolved_mode", return_value="off"):
+            snap_fresh = build_turn_snapshot(fresh, hooks, scrub_secrets=False, include_owner_hash=False)
+        self.assertNotIn("snapshot_format_version", snap_fresh)
+        self.assertNotIn("sse_snapshot_digest", snap_fresh)
 
     def test_invalid_seq_string_triggers_missing_digest_policy(self) -> None:
         bad = {"snapshot_format_version": 2, "sse_snapshot_digest": {"digest": "abc", "seq": "bad"}}
