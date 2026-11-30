@@ -15,12 +15,13 @@ from core.http_post_ingress import begin_post, read_post_request
 from core.http_post_routing import prepare_post_body, resolve_post_route, selected_route_allowed
 import core.passthrough_effort_map as _pem
 from core.passthrough_exchange import _validate_endpoint, internal_trace_scope
+from core.passthrough_turn_store import _RecordingSink, passthrough_headers, record_outcome, register_turn, turn_lifecycle
 from core.provider_route_scope import dispatch_scoped_single, filter_dispatch_routes
 from core.quota_classifier import QuotaRules
 from core.retry_control import MAX_RETRY_RATIO, MAX_TOTAL_ATTEMPTS_LIMIT, CircuitPolicy, RetryReservation, RetrySizing, RetryTokenBucket, RouteCandidate, validate_retry_sizing
 from core.route_cb import RouteCB, RouteCBConfig, RouteCircuitBreaker, resolve_provider
 from core.route_cb_guard import acquire_cb_guard, get_route_cb
-from core.route_attempts import BRIDGE_OWNER, STATELESS_REPLAY_ENDPOINTS, AttemptPhase, AttemptState, RouteAttempt, RouteFailover, RouteRefusal, build_georouter_headers, evaluate_replay, failover_from_mapping, normalize_replay_endpoint
+from core.route_attempts import BRIDGE_OWNER, STATELESS_REPLAY_ENDPOINTS, AttemptPhase, AttemptState, RouteAttempt, RouteFailover, RouteRefusal, evaluate_replay, failover_from_mapping, normalize_replay_endpoint
 from core.route_failure_telemetry import emit_route_failure, finalize_passthrough_serve, finalize_routes_exit
 from core.route_eligibility import EligibilityFacts, request_snapshot, route_eligible
 from core.route_health_policy import RetryBudgetConfig, compute_attempt_decision
@@ -41,39 +42,6 @@ class PassthroughCall:
     model_id: str
     hub_auth_ok: bool = False
 
-def _headers(handler: Any, host: Any, call: PassthroughCall) -> dict[str, str]:
-    headers = dict(handler.headers.items())
-    if host.REQUEST_ATTRIBUTION_ENABLED:
-        names = {host.REQUEST_ID_HEADER.lower(), host.SUBAGENT_ID_HEADER.lower()}
-        headers = {key: value for key, value in headers.items() if key.lower() not in names} | dict(host._trace_headers(handler._trace))
-    if call.hub_auth_ok and not getattr(call.adapter, "_upstream_key", None):
-        headers = {key: value for key, value in headers.items() if key.lower() not in {"authorization", "x-api-key", "x-turn-owner-token"}}
-    headers.update({"X-Bridge-No-Retry": "1", **build_georouter_headers({"retry_owner": BRIDGE_OWNER})})
-    return headers
-
-def _outcome(handler: Any, host: Any, sink: Any, model_id: str) -> None:
-    lease = handler._current_lease()
-    models = host.FLEET.get("models", {}) if isinstance(host.FLEET, dict) else {}
-    model_id = (host._resolve_model_alias(model_id, models) or (model_id,))[0]
-    error_type_fn = getattr(sink, "error_type", None)
-    error_type = error_type_fn() if callable(error_type_fn) else ""
-    discard = host._passthrough_discard_reason(sink.status, error_type)
-    quota = sink.status in (429, 402, 408)
-    # ADR-0020 §3.2: обрыв клиента, таймаут шага и оборванный стрим нейтральны.
-    if sink._client_gone_flag or discard:
-        lease.record_discard("client_disconnected" if sink._client_gone_flag else discard)
-    elif 200 <= sink.status < 300 and not error_type:
-        lease.record_success()
-        host._PENALTY_TRACKER.record_start_success(model_id)
-    elif quota or 400 <= sink.status < 500:
-        # Квота/лимит/старт-таймаут и ошибки клиента относятся к модели, не к здоровью origin.
-        lease.record_success()
-        if quota:
-            host._PENALTY_TRACKER.record_start_failure(model_id, f"http_{sink.status}")
-    else:
-        lease.record_failure()
-        host._PENALTY_TRACKER.record_start_failure(model_id, error_type or f"http_{sink.status}")
-
 def serve_passthrough(handler: Any, host: Any, call: PassthroughCall) -> None:
     """Сохраняет headers, liveness, telemetry и единственную фиксацию исхода."""
     adapter, started = call.adapter, time.monotonic()
@@ -82,21 +50,26 @@ def serve_passthrough(handler: Any, host: Any, call: PassthroughCall) -> None:
     raw, request = host._strip_passthrough_env(call.raw, call.request)
     live_id = host.new_passthrough_turn_id() if host.flag_enabled(host.FLAG_TELEMETRY) else ""
     window = host.passthrough_window(adapter.limits, handler.path, request) if live_id else None
+    client_id = handler.headers.get("X-Turn-Id") or ""
+    turn = register_turn(handler, host, client_id, live_id, call.model_id) if client_id else None
+    if client_id and turn is None:
+        return
     extra_headers = host._trace_headers(handler._trace)
-    headers = [*extra_headers, ("X-Turn-Id", live_id)] if live_id else extra_headers
+    headers = [*extra_headers, ("X-Turn-Id", client_id or live_id)] if client_id or live_id else extra_headers
     sink = host._HandlerSink(handler, extra_headers=headers)
+    sink = sink if turn is None else _RecordingSink(sink)
     attempt = getattr(handler, "_transport_attempt", None)
     sink.accepts_presend_errors, sink.presend_deadline = attempt is not None and not getattr(handler, "_headers_already_sent", False), attempt.deadline_s if attempt is not None else None
     try:
-        if live_id:
-            host.get_registry().register(live_id, host._owner_token_hash(handler), window)
-        with internal_trace_scope(extra_headers):
-            adapter.handle(path=handler.path, raw_body=raw, request=request, headers=_headers(handler, host, call), sink=sink, **({"window": window} if live_id else {}))
-        _outcome(handler, host, sink, call.model_id)
+        with turn_lifecycle(host.TURN_MANAGER, turn, sink), internal_trace_scope(extra_headers):
+            if live_id:
+                host.get_registry().register(live_id, host._owner_token_hash(handler), window)
+            adapter.handle(path=handler.path, raw_body=raw, request=request, headers=passthrough_headers(handler, host, call), sink=sink, **({"window": window} if live_id else {}))
+        record_outcome(handler, host, sink, call.model_id)
     except RouteRefusal as error:
         attempt.advance_to(AttemptPhase.RESPONSE_HEADERS, error.status_code)
         sink.status = error.status_code
-        _outcome(handler, host, sink, call.model_id)
+        record_outcome(handler, host, sink, call.model_id)
         raise
     finally:
         host.get_registry().finish(live_id)
