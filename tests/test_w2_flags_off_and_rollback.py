@@ -174,6 +174,10 @@ class FlagsOffAndRollbackTests(unittest.TestCase):
         with patch.dict(os.environ, {flags.FLAG_REQUEST_ID_V2: "enforce", flags.FLAG_ERROR_CODE_V2: "enforce"}, clear=True):
             out2, _ = seam.egress(200, payload, None)
             self.assertIs(out2, payload)
+        with patch.dict(os.environ, {flags.FLAG_REQUEST_ID_V2: "off", flags.FLAG_ERROR_CODE_V2: "enforce"}, clear=True):
+            out3, hdrs3 = seam.egress(500, payload, {"X-Keep": "1"})
+            self.assertEqual(out3["error"]["code"], "quota_exhausted")
+            self.assertEqual(hdrs3, {"X-Keep": "1"})
 
     def test_f021_off_facades_add_no_fds_and_do_not_mutate_env(self) -> None:
         if not Path("/dev/fd").exists():

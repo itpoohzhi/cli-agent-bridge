@@ -168,6 +168,12 @@ class RequestIdSingleSourceTests(unittest.TestCase):
         self.assertIsNone(rid.sanitize_trace_id("bad id"))
         self.assertEqual(rid.sanitize_upstream_request_id("up:123"), "up:123")
         self.assertEqual(rid.sanitize_upstream_request_id("bad\nid"), "")
+        rejected: list[tuple[str, str, int]] = []
+        r1, s1, src1 = rid.resolve_trace_fields(
+            {"X-Request-Id": "bad id"}, {"request_id": "req_body_ok1"}, on_reject=lambda f, s, n: rejected.append((f, s, n))
+        )
+        self.assertEqual((r1, s1, src1), ("req_body_ok1", None, "body"))
+        self.assertEqual(rejected, [("request_id", "header", 6)])
 
 
 if __name__ == "__main__":

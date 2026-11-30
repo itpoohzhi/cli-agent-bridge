@@ -80,6 +80,20 @@ class BridgeResponseSeamTests(unittest.TestCase):
         self.assertEqual(headers, {HEADER: "req_context"})
         ensure.assert_not_called()
 
+    def test_both_flags_active_rewrites_and_adds_request_id(self) -> None:
+        rewritten = {"error": {"code": "internal_error"}}
+        tok = seam.current_request_id.set("req_both_active_1")
+        try:
+            with self._modes("enforce", "enforce"), mock.patch.object(
+                seam, "rewrite_error_payload", return_value=rewritten
+            ) as rewrite:
+                payload, headers = seam.finalize(500, {"error": {"code": 500}})
+        finally:
+            seam.current_request_id.reset(tok)
+        self.assertIs(payload, rewritten)
+        self.assertEqual(headers[HEADER], "req_both_active_1")
+        rewrite.assert_called_once()
+
 
 class BridgeWiringAstTests(unittest.TestCase):
     def test_all_bridges_use_seam_without_vendoring_or_request_id_duplicate(self) -> None:

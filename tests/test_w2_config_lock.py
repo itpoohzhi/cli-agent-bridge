@@ -111,6 +111,13 @@ class ConfigLockTests(unittest.TestCase):
         self.assertEqual(report.status, "invalid")
         self.assertTrue(report.reason.startswith("fleet_json_error:"))
 
+    def test_non_object_schema_file_reports_violation(self) -> None:
+        self._write_pair({"schema_version": 3})
+        (self.schemas / "fleet.schema.json").write_text("[]", encoding="utf-8")
+        report = check_lock(self.fleet, self.lock, self.providers)
+        self.assertEqual(report.status, "invalid")
+        self.assertIn("fleet:schema_must_be_object", report.violations)
+
 
 if __name__ == "__main__":
     unittest.main()

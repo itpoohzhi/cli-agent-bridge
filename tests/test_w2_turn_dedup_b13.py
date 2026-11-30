@@ -99,7 +99,7 @@ class TurnDedupB13Tests(unittest.TestCase):
     def test_stale_finally_cannot_detach_new_subscriber(self) -> None:
         turn = self._attached_turn()
         detached = safe_detach(turn, "old-subscriber", generation=1)
-        self.assertFalse(detached)
+        self.assertIs(detached, False)
         self.assertEqual(turn.status, "ATTACHED")
         self.assertEqual(turn.active_subscriber_id, "new-subscriber")
         self.assertEqual(turn.active_subscriber.state, "ATTACHED")
@@ -107,8 +107,8 @@ class TurnDedupB13Tests(unittest.TestCase):
 
     def test_generation_mismatch_alone_cannot_detach(self) -> None:
         turn = self._attached_turn()
-        self.assertFalse(
-            safe_detach(turn, "new-subscriber", generation=1)
+        self.assertIs(
+            safe_detach(turn, "new-subscriber", generation=1), False
         )
         self.assertEqual(turn.status, "ATTACHED")
 

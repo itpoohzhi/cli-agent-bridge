@@ -170,6 +170,9 @@ class SseSnapshotDigestTests(unittest.TestCase):
         dec = evaluate_snapshot_restore(bad, 0, mode="enforce", grace=False)
         self.assertEqual(dec.action, DigestAction.POISON_QUARANTINE)
         self.assertTrue(dec.is_poison)
+        ok_str = {"snapshot_format_version": 2, "sse_snapshot_digest": {"digest": "abc", "seq": "3"}}
+        dec2 = evaluate_snapshot_restore(ok_str, 3, mode="enforce", grace=False)
+        self.assertEqual(dec2.action, DigestAction.OK)
 
 
 if __name__ == "__main__":

@@ -19,10 +19,12 @@ class CanaryTests(unittest.TestCase):
         self.assertEqual(ROUTING_ALGORITHM, "weighted-sha256-v1")
 
     def test_percentage_boundaries_and_env_clamp(self) -> None:
-        self.assertFalse(in_canary("api", "m", "s", 0))
-        self.assertFalse(in_canary("api", "m", "s", -1))
-        self.assertTrue(in_canary("api", "m", "s", 100))
-        self.assertTrue(in_canary("api", "m", "s", 101))
+        self.assertIs(in_canary("api", "m", "s", 0), False)
+        self.assertIs(in_canary("api", "m", "s", -1), False)
+        self.assertIs(in_canary("api", "m", "s", 100), True)
+        self.assertIs(in_canary("api", "m", "s", 101), True)
+        samples = {in_canary("api", "m", f"seed-{i}", 50) for i in range(40)}
+        self.assertEqual(samples, {False, True})
         self.assertEqual(canary_pct_from_env({}), 0)
         self.assertEqual(canary_pct_from_env({"BRIDGE_SPI_V2_CANARY_PCT": "-8"}), 0)
         self.assertEqual(canary_pct_from_env({"BRIDGE_SPI_V2_CANARY_PCT": "108"}), 100)
