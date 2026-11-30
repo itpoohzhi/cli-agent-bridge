@@ -49,8 +49,14 @@ def seal(envelope: Mapping[str, Any], *, source: str = "") -> ReceiptV2:
 
 
 def _is_legacy(raw: Mapping[str, Any]) -> bool:
-    schema = raw.get("schema", raw.get("type", ""))
-    return schema in {"x_bridge_loss/v2", "agy_loss_receipt", "agy_loss_receipt/v1"}
+    schema = raw.get("schema")
+    if schema is None:
+        schema = raw.get("type", "")
+    return isinstance(schema, str) and schema in {
+        "x_bridge_loss/v2",
+        "agy_loss_receipt",
+        "agy_loss_receipt/v1",
+    }
 
 
 def _is_ephemeral_salted(raw: Mapping[str, Any]) -> bool:

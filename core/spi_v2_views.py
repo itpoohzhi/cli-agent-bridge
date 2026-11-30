@@ -26,12 +26,15 @@ def validate_backends(
     return tuple(token for token in tokens if token != PASSTHROUGH_KIND)
 
 
+_EMPTY_FILTERED_SENTINEL: Final[tuple[str, ...]] = ("__spi_v2_none__",)
+
+
 def parse_allow_spec(raw: str | None) -> tuple[str, ...]:
-    return tuple(
-        token.strip()
-        for token in (raw or "").split(",")
-        if token.strip() and token.strip() != PASSTHROUGH_KIND
-    )
+    tokens = tuple(token.strip() for token in (raw or "").split(",") if token.strip())
+    if not tokens:
+        return ()
+    filtered = tuple(token for token in tokens if token != PASSTHROUGH_KIND)
+    return filtered if filtered else _EMPTY_FILTERED_SENTINEL
 
 
 def backend_selected(backend_id: str, kind: str, allow_spec: tuple[str, ...]) -> bool:
