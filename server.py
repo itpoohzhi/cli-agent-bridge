@@ -94,6 +94,7 @@ from core.canon_seen_guard import CanonPersistCfg, CanonPersistError  # noqa: E4
 from core.http_accept import AdmissionBudget, ConnectionTracker, apply_connection_phase_timeout, configure_accepted_socket, emit_legacy_knob_warning, send_overloaded_503  # noqa: E402
 from core.http_post_routing import has_valid_internal_service_key  # noqa: E402
 from core.http_server_error import handle_accept_error  # noqa: E402
+from core.model_notes_filter import ModelNotesFilter as _NotesFilterBase, parse_blocked_models as _parse_blocked_models  # noqa: E402,F401
 from core.observability_endpoint import serve_observability_get  # noqa: E402
 from core.p12_hub_cancel_seam import get_hub_p12_seam  # noqa: E402
 from adapters import ADAPTER_KINDS  # noqa: E402  - реестр видов адаптеров задан в коде
@@ -1543,11 +1544,6 @@ _CHAT_PATHS = ("/v1/chat/completions", "/chat/completions")
 _LOOPBACK_PEERS = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
 
-_MODEL_BLOCK_STATUSES = re.compile(
-    r"\b(?:TEMP\s+OFF|LIMIT\s+BLOCKED|QUOTA_EXHAUSTED|BANNED)\b", re.I
-)
-
-
 def _base_quota_model(model: str) -> str:
     return re.sub(r"-(?:minimal|low|medium|high|xhigh|max)$", "", model)
 
@@ -1655,174 +1651,9 @@ class QuotaCircuitBreakerCache:
 _QUOTA_CB_CACHE = QuotaCircuitBreakerCache()
 
 
-def _parse_blocked_models(
-    text: str,
-    now_utc: float | None = None,
-    *,
-    parsed_rules: list[tuple[frozenset[str], frozenset[str], float | None]]
-    | None = None,
-) -> frozenset[str]:
-    """Только конкретные ID в статусных колонках; prose и запреты транспортов не модели."""
-    from datetime import datetime, timedelta, timezone
-
-    now_utc = time.time() if now_utc is None else now_utc
-    blocked: set[str] = set()
-    headers: list[str] = []
-    for line in text.splitlines():
-        if not line.lstrip().startswith("|"):
-            headers = []
-            continue
-        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-        if any("статус" in cell.lower() for cell in cells):
-            headers = [cell.lower() for cell in cells]
-            continue
-        if not headers or len(cells) != len(headers):
-            continue
-        status_index = next(
-            (i for i, cell in enumerate(headers) if "статус" in cell), None
-        )
-        if status_index is None or not _MODEL_BLOCK_STATUSES.search(
-            cells[status_index]
-        ):
-            continue
-        expiration = re.search(
-            r"\b\(?до\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+MSK\)?",
-            line,
-            re.I,
-        )
-        expires = None
-        if expiration:
-            try:
-                expires = (
-                    datetime.strptime(expiration.group(1), "%Y-%m-%d %H:%M")
-                    .replace(tzinfo=timezone(timedelta(hours=3)))
-                    .timestamp()
-                )
-            except ValueError:
-                pass
-        elif re.search(r"\bдо\b.*MSK", line, re.I):
-            _log(f"warning: unparseable expiration date in model note: {line.strip()}")
-        if "группа" in headers:
-            group = cells[headers.index("группа")].lower()
-            if group not in ("модели", "models"):
-                continue
-            model_cell = cells[headers.index("что")]
-        elif "модель" in headers[0] or "model" in headers[0]:
-            model_cell = cells[0].split(" / ", 1)[0]
-        else:
-            continue
-        models = frozenset(re.findall(r"`([a-zA-Z0-9][a-zA-Z0-9._:-]*)`", model_cell))
-        if parsed_rules is not None:
-            parsed_rules.append((frozenset(), models, expires))
-        if expires is not None and now_utc > expires:
-            continue
-        blocked.update(models)
-    return frozenset(blocked)
-
-
-class ModelNotesFilter:
-    """TTL-снимок: медленный диск не задерживает HTTP, ошибки обновления — fail-open."""
-
+class ModelNotesFilter(_NotesFilterBase):
     def __init__(self, path: Path | None = None, ttl_s: float | None = None) -> None:
-        self.path = (
-            path
-            or Path(
-                os.environ.get(
-                    "BRIDGE_MODEL_NOTES_PATH", "~/Мой диск/Context/model-notes.md"
-                )
-            ).expanduser()
-        )
-        self.ttl_s = ttl_s
-        self.blocked: frozenset[str] = frozenset()
-        self.expires_at = 0.0
-        self.lock = threading.Lock()
-        self.loading: threading.Event | None = None
-        self.signature: tuple[int, int] | None = None
-        self._parsed_rules: (
-            list[tuple[frozenset[str], frozenset[str], float | None]] | None
-        ) = None
-
-    def is_blocked(self, model: str) -> bool:
-        if _QUOTA_CB_CACHE.is_blocked(model):
-            return True
-        return self._notes_blocked(model) or self._notes_blocked(
-            _base_quota_model(model)
-        )
-
-    def _notes_blocked(self, model: str) -> bool:
-        now = time.monotonic()
-        if now < self.expires_at:
-            return model in self.blocked
-        # try-lock: запрос не ждёт чужого I/O под mutex.
-        if not self.lock.acquire(blocking=False):
-            return model in self.blocked
-        try:
-            if now < self.expires_at:
-                return model in self.blocked
-            if self.loading is None:
-                done = self.loading = threading.Event()
-                try:
-                    ttl = (
-                        self.ttl_s
-                        if self.ttl_s is not None
-                        else float(
-                            os.environ.get("BRIDGE_MODEL_NOTES_CACHE_TTL_S", "10")
-                        )
-                    )
-                    if not math.isfinite(ttl) or ttl < 0:
-                        ttl = 10.0
-                    wait_s = float(
-                        os.environ.get("BRIDGE_MODEL_NOTES_READ_BUDGET_S", "0.02")
-                    )
-                    wait_s = (
-                        min(0.04, max(0.0, wait_s)) if math.isfinite(wait_s) else 0.02
-                    )
-                except ValueError:
-                    ttl, wait_s = 10.0, 0.02
-
-                def refresh() -> None:
-                    try:
-                        stat = self.path.stat()
-                        signature = (stat.st_mtime_ns, stat.st_size)
-                        now_utc = time.time()
-                        if (
-                            signature == self.signature
-                            and self._parsed_rules is not None
-                        ):
-                            rules = self._parsed_rules
-                            models = frozenset(
-                                model
-                                for _, model_ids, expiry_ts in rules
-                                if expiry_ts is None or expiry_ts >= now_utc
-                                for model in model_ids
-                            )
-                        else:
-                            rules = []
-                            models = _parse_blocked_models(
-                                self.path.read_text(encoding="utf-8"),
-                                now_utc,
-                                parsed_rules=rules,
-                            )
-                    except (OSError, UnicodeError, ValueError):
-                        signature, models, rules = None, frozenset(), None
-                    with self.lock:
-                        self.blocked, self.signature = models, signature
-                        self._parsed_rules = rules
-                        self.expires_at = time.monotonic() + ttl
-                        self.loading = None
-                    done.set()
-
-                threading.Thread(
-                    target=refresh, daemon=True, name="model-notes-refresh"
-                ).start()
-            else:
-                # Другой запрос уже обновляет; возвращаем stale кэш (F-007)
-                return model in self.blocked
-        finally:
-            self.lock.release()
-        if not done.wait(wait_s):
-            return model in self.blocked
-        return model in self.blocked
+        super().__init__(path, ttl_s, quota_check=lambda m: _QUOTA_CB_CACHE.is_blocked(m), transport_resolver=lambda m: getattr(getattr(BACKENDS, "adapter_for_model", lambda _m: None)(m), "id", None))
 
 
 _MODEL_NOTES_FILTER = ModelNotesFilter()
