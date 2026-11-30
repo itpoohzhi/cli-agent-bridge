@@ -5571,16 +5571,10 @@ class Handler(BaseHTTPRequestHandler):
         ):
             code, payload = 504, _zen_error(504)
         elif code == 200 and "choices" in payload and self._zen_prompt:
-            messages = [
-                choice.get("message") or {} for choice in payload.get("choices") or []
-            ]
+            messages = [choice.get("message") or {} for choice in payload.get("choices") or []]
             content = "".join(str(message.get("content") or "") for message in messages)
-            calls = [
-                call for message in messages for call in message.get("tool_calls") or []
-            ]
-            reasonings = [
-                str(message.get("reasoning_content") or "") for message in messages
-            ]
+            calls = [call for message in messages for call in message.get("tool_calls") or []]
+            reasonings = [str(message.get("reasoning_content") or "") for message in messages]
             if _zen_short_response(
                 self._zen_prompt,
                 content,
@@ -5590,10 +5584,16 @@ class Handler(BaseHTTPRequestHandler):
             ):
                 code, payload = 502, _zen_error(502)
                 self._exit()["exit_reason"] = "short_response"
+        from core.bridge_response_seam import finalize
+        payload, hdrs = finalize(
+            int(code), payload, req_headers=getattr(self, "headers", None)
+        )
         self._exit()["status"] = int(code)
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         try:
             self.send_response(int(code))
+            for name, value in hdrs.items():
+                self.send_header(name, value)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
