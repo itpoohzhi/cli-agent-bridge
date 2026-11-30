@@ -189,7 +189,7 @@ from core.watchdog import (  # noqa: E402,F401
     ProcessWatchdog,
 )
 from core.model_penalty import get_penalty_tracker  # noqa: E402
-from core.quarantine_v2_format import start_bridge_tracker, wire_bridge_tracker  # noqa: E402
+from core.quarantine_v2_format import LazyBridgeTracker, start_bridge_tracker  # noqa: E402
 from core.cli_runtime_config import (  # noqa: E402 - импорт после настройки путей пакетов
     CliRuntimeConfig,
     WatchdogConfig,
@@ -1853,7 +1853,7 @@ class ModelNotesFilter:
 
 
 _MODEL_NOTES_FILTER = ModelNotesFilter()
-_PENALTY_TRACKER = wire_bridge_tracker(get_penalty_tracker(), lambda: globals().get("BACKENDS"))
+_PENALTY_TRACKER = LazyBridgeTracker(get_penalty_tracker, lambda: globals().get("BACKENDS"))
 
 # Нейтральные к здоровью бэкенда исходы passthrough: таймаут шага модели и оборванный
 # стрим одного хода не означают недоступность апстрима, поэтому брейкер не штрафуется.

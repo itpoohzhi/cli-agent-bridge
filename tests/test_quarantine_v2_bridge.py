@@ -21,7 +21,7 @@ from core.quarantine_v2_adapter import (
     classify_bridge_reason,
     is_v2_enabled,
 )
-from core.quarantine_v2_format import start_bridge_tracker, wire_bridge_tracker
+from core.quarantine_v2_format import LazyBridgeTracker, start_bridge_tracker, wire_bridge_tracker
 
 T0 = 1_750_000_000.0
 
@@ -290,9 +290,11 @@ def test_quarantine_http_v2_errors_and_wiring(tmp_path: Path) -> None:
         assert h.status == 400 and h.body is not None
 
     fake_b = type("B", (), {"adapter_for_model": lambda _s, m: type("A", (), {"id": "agy"})()})()
-    assert wire_bridge_tracker(tracker, lambda: fake_b).resolve_pair_key("m1") == "m1|agy"
+    created: list[Any] = []
+    proxy = LazyBridgeTracker(lambda: (created.append(1), tracker)[1], lambda: fake_b)
+    assert created == [] and proxy.resolve_pair_key("m1") == "m1|agy" and len(created) == 1
     assert wire_bridge_tracker(v1, lambda: fake_b) is v1
     stop = threading.Event()
     stop.set()
-    start_bridge_tracker(tracker, type("L", (), {"drain_started": stop})())
+    start_bridge_tracker(proxy, type("L", (), {"drain_started": stop})())
     start_bridge_tracker(v1, None)

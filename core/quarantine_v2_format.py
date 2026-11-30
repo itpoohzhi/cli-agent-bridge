@@ -105,3 +105,25 @@ def start_bridge_tracker(tracker: Any, lifecycle: Any) -> None:
     """Запустить фоновый тикер v2-трекера с остановкой на drain_started (no-op для v1)."""
     if hasattr(tracker, "start_ticker"):
         tracker.start_ticker(getattr(lifecycle, "drain_started", None))
+
+
+class LazyBridgeTracker:
+    """Откладывает создание синглтона трекера до первого обращения, чтобы поздний env работал."""
+
+    def __init__(self, factory: Callable[[], Any], backends_getter: Callable[[], Any]) -> None:
+        object.__setattr__(self, "_factory", factory)
+        object.__setattr__(self, "_backends_getter", backends_getter)
+        object.__setattr__(self, "_wired", None)
+
+    def _target(self) -> Any:
+        target = object.__getattribute__(self, "_factory")()
+        if object.__getattribute__(self, "_wired") is not target:
+            wire_bridge_tracker(target, object.__getattribute__(self, "_backends_getter"))
+            object.__setattr__(self, "_wired", target)
+        return target
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target(), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(self._target(), name, value)
