@@ -208,7 +208,7 @@ def dispatch_turn(
     turn = _build_turn_context(handler, ctx, keepalive, managed_turn, getattr(adapter, "id", ""))
     t0 = time.monotonic()
     with ToolSchemaScope.bind(turn.tool_schemas):
-        raw_turn_result = spi_v2_dispatch(adapter, turn, sse_writer, registry=srv.BACKENDS, seed=str(ctx.get("rid") or ""))
+        raw_turn_result = spi_v2_dispatch(adapter, turn, sse_writer, registry=srv.BACKENDS)
     limits = srv.PassthroughLimits.from_env()
     result = srv.finalize_turn(
         raw_turn_result,

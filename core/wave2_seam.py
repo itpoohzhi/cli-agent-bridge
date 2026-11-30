@@ -45,26 +45,31 @@ def request_scope(fn: Callable[..., T]) -> Callable[..., T]:
     return wrapper
 
 
+def _with_request_id_header(
+    extra_headers: dict[str, str] | None, request_mode: str
+) -> dict[str, str] | None:
+    if request_mode == "off":
+        return extra_headers
+    rid = current_request_id.get()
+    if rid is None and request_mode == "enforce":
+        rid = generate("enforce")
+    if rid is None:
+        return extra_headers
+    if extra_headers is not None and any(k.lower() == HEADER.lower() for k in extra_headers):
+        return extra_headers
+    out = dict(extra_headers or {})
+    out[HEADER] = rid
+    return out
+
+
 def egress(
     status: int, payload: dict[str, Any], extra_headers: dict[str, str] | None
 ) -> tuple[dict[str, Any], dict[str, str] | None]:
     if all(resolved_mode(f) == "off" for f in (FLAG_ERROR_CODE_V2, FLAG_REQUEST_ID_V2)):
         return payload, extra_headers
-    out_headers = extra_headers
     if status >= 400 and resolved_mode(FLAG_ERROR_CODE_V2) != "off":
         payload = rewrite_error_payload(status, payload)
-    request_mode = resolved_mode(FLAG_REQUEST_ID_V2)
-    if request_mode != "off":
-        rid = current_request_id.get()
-        if rid is None and request_mode == "enforce":
-            rid = generate("enforce")
-        has_header = extra_headers is not None and any(
-            key.lower() == HEADER.lower() for key in extra_headers
-        )
-        if rid is not None and not has_header:
-            out_headers = dict(extra_headers or {})
-            out_headers[HEADER] = rid
-    return payload, out_headers
+    return payload, _with_request_id_header(extra_headers, resolved_mode(FLAG_REQUEST_ID_V2))
 
 
 def sse_headers() -> list[tuple[str, str]]:

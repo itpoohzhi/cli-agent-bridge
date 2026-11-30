@@ -35,8 +35,7 @@ def extract(headers: Mapping[str, Any] | None, mode: str = "off") -> str | None:
 
 
 def ensure(headers: Mapping[str, Any] | None, mode: str = "off") -> str:
-    found = extract(headers, mode)
-    return found if found is not None else generate(mode)
+    return extract(headers, mode) or generate(mode)
 
 
 def sanitize_trace_id(value: object, max_len: int = 64) -> str | None:
@@ -87,6 +86,5 @@ def resolve_trace_fields(
     rid, source = _resolve_field(lowered, req, ("request_id", req_hdr), max_len, on_reject)
     sid, _ = _resolve_field(lowered, req, ("subagent_id", sub_hdr), max_len, on_reject)
     if rid is None:
-        rid = generate("off", prefix=prefix, max_len=max_len)
-        source = "generated"
+        return generate("off", prefix=prefix, max_len=max_len), sid, "generated"
     return rid, sid, source

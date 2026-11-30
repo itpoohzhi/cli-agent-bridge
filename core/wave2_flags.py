@@ -36,8 +36,16 @@ SEAM_FACADES: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
             "core.error_code_v2:rewrite_error_payload",
             "core.error_code_v2:reject_code",
             "core.error_code_v2:event_code",
+            "core.spi_v2_gateway:dispatch",
+            "core.receipt_v2:observe",
+            "core.turn_key_v2:resolve",
+            "core.turn_owner_shadow:check",
         ),
-        "multi_flag": ("core.wave2_seam:egress", "core.wave2_seam:startup"),
+        "multi_flag": (
+            "core.wave2_seam:egress",
+            "core.wave2_seam:startup",
+            "core.bridge_response_seam:finalize",
+        ),
         "excluded": ("core.wave2_seam:request_scope", "core.wave2_seam:end_request"),
     }
 )

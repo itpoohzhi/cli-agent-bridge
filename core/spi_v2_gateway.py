@@ -107,8 +107,10 @@ def _validate_turn_result_v2(result: Any) -> TurnResultV1Ext:
 
 def _invoke_legacy_safe(adapter: Any, turn: Any, sse_writer: Any) -> Any:
     execute = getattr(adapter, "execute_turn", None)
-    if getattr(adapter, "adapter_api", 1) == 2 and not callable(execute):
-        raise SpiV2ContractViolation("spi_v2_contract_violation")
+    if not callable(execute):
+        if getattr(adapter, "adapter_api", 1) == 2:
+            raise SpiV2ContractViolation("spi_v2_contract_violation")
+        raise AttributeError("adapter missing execute_turn")
     return execute(turn, sse_writer)
 
 
@@ -122,11 +124,12 @@ def _legacy_only(adapter: Any, breaker: Any, backend_id: str) -> bool:
     return breaker is not None and breaker.is_open(backend_id)
 
 
-def _canary_selected(adapter: Any, turn: Any, seed: str) -> bool:
+def _canary_selected(adapter: Any, turn: Any) -> bool:
+    seed = str(getattr(turn, "rid", "") or getattr(turn, "request_id", "") or "")
     return in_canary(
         adapter.id,
         getattr(turn, "model", ""),
-        seed or getattr(turn, "rid", ""),
+        seed,
         canary_pct_from_env(),
     )
 
@@ -145,7 +148,7 @@ def _note_mapping_failure(breaker: Any, backend_id: str, exc: BaseException, enf
 
 
 def dispatch(
-    adapter: Any, turn: Any, sse_writer: Any, *, registry: Any = None, mode: str | None = None, seed: str = ""
+    adapter: Any, turn: Any, sse_writer: Any, *, registry: Any = None, mode: str | None = None
 ) -> Any:
     eff_mode = resolved_mode(FLAG_SPI_V2_MODE) if mode is None else mode
     if eff_mode == "off":
@@ -154,7 +157,7 @@ def dispatch(
     backend_id = str(getattr(adapter, "id", ""))
     if _legacy_only(adapter, breaker, backend_id):
         return _invoke_legacy_safe(adapter, turn, sse_writer)
-    if eff_mode == "canary" and not _canary_selected(adapter, turn, seed):
+    if eff_mode == "canary" and not _canary_selected(adapter, turn):
         return _invoke_legacy_safe(adapter, turn, sse_writer)
     invoked = False
     try:

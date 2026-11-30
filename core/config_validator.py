@@ -51,26 +51,28 @@ def assert_supported_schema(schema: Mapping[str, Any]) -> None:
         )
 
 
-def _group_spans(pattern: str) -> list[tuple[int, str]]:
-    stack: list[int] = []
-    spans: list[tuple[int, str]] = []
+def _iter_unmasked(pattern: str) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
     escaped = False
     in_class = False
     for index, char in enumerate(pattern):
         if escaped:
             escaped = False
-            continue
-        if char == "\\":
+        elif char == "\\":
             escaped = True
-            continue
-        if char == "[" and not in_class:
+        elif char == "[" and not in_class:
             in_class = True
-            continue
-        if char == "]" and in_class:
+        elif char == "]" and in_class:
             in_class = False
-            continue
-        if in_class:
-            continue
+        elif not in_class:
+            out.append((index, char))
+    return out
+
+
+def _group_spans(pattern: str) -> list[tuple[int, str]]:
+    stack: list[int] = []
+    spans: list[tuple[int, str]] = []
+    for index, char in _iter_unmasked(pattern):
         if char == "(":
             stack.append(index)
         elif char == ")" and stack:
@@ -80,23 +82,7 @@ def _group_spans(pattern: str) -> list[tuple[int, str]]:
 
 
 def _has_quantifier(text: str) -> bool:
-    escaped = False
-    in_class = False
-    for index, char in enumerate(text):
-        if escaped:
-            escaped = False
-            continue
-        if char == "\\":
-            escaped = True
-            continue
-        if char == "[" and not in_class:
-            in_class = True
-            continue
-        if char == "]" and in_class:
-            in_class = False
-            continue
-        if in_class:
-            continue
+    for index, char in _iter_unmasked(text):
         if char in "+*":
             return True
         if char == "{" and re.match(r"\{\d+(?:,\d*)?\}", text[index:]):
@@ -183,26 +169,50 @@ def _validate_array(doc: list[Any], schema: Mapping[str, Any], path: str) -> lis
     return violations
 
 
+def _validate_object_extras(
+    doc: Mapping[str, Any], schema: Mapping[str, Any], names: set[str], path: str
+) -> list[Violation]:
+    extras = [name for name in doc if name not in names]
+    additional = schema.get("additionalProperties", True)
+    if additional is False:
+        return [
+            Violation(f"{path}.{name}", "additionalProperties", "additional property is not allowed")
+            for name in extras
+        ]
+    if isinstance(additional, Mapping):
+        out: list[Violation] = []
+        for name in extras:
+            out.extend(validate(doc[name], additional, f"{path}.{name}"))
+        return out
+    return []
+
+
 def _validate_object(doc: Mapping[str, Any], schema: Mapping[str, Any], path: str) -> list[Violation]:
-    violations: list[Violation] = []
-    for name in schema.get("required", ()):
-        if name not in doc:
-            violations.append(Violation(path, "required", f"missing required property: {name}"))
+    violations = [
+        Violation(path, "required", f"missing required property: {name}")
+        for name in schema.get("required", ())
+        if name not in doc
+    ]
     properties = schema.get("properties")
     if isinstance(properties, Mapping):
         for name, child in properties.items():
             if name in doc and isinstance(child, Mapping):
                 violations.extend(validate(doc[name], child, f"{path}.{name}"))
     names = set(properties) if isinstance(properties, Mapping) else set()
-    extras = [name for name in doc if name not in names]
-    additional = schema.get("additionalProperties", True)
-    if additional is False:
-        for name in extras:
-            violations.append(Violation(f"{path}.{name}", "additionalProperties", "additional property is not allowed"))
-    elif isinstance(additional, Mapping):
-        for name in extras:
-            violations.extend(validate(doc[name], additional, f"{path}.{name}"))
+    violations.extend(_validate_object_extras(doc, schema, names, path))
     return violations
+
+
+def _validate_by_type(doc: Any, schema: Mapping[str, Any], path: str) -> list[Violation]:
+    if isinstance(doc, str):
+        return _validate_string(doc, schema, path)
+    if isinstance(doc, (int, float)) and not isinstance(doc, bool):
+        return _validate_number(doc, schema, path)
+    if isinstance(doc, list):
+        return _validate_array(doc, schema, path)
+    if isinstance(doc, Mapping):
+        return _validate_object(doc, schema, path)
+    return []
 
 
 def validate(doc: Any, schema: Mapping[str, Any], path: str = "$") -> list[Violation]:
@@ -218,12 +228,5 @@ def validate(doc: Any, schema: Mapping[str, Any], path: str = "$") -> list[Viola
         if not any(_matches_type(doc, kind) for kind in kinds):
             violations.append(Violation(path, "type", f"expected type {expected!r}"))
             return violations
-    if isinstance(doc, str):
-        violations.extend(_validate_string(doc, schema, path))
-    if isinstance(doc, (int, float)) and not isinstance(doc, bool):
-        violations.extend(_validate_number(doc, schema, path))
-    if isinstance(doc, list):
-        violations.extend(_validate_array(doc, schema, path))
-    if isinstance(doc, Mapping):
-        violations.extend(_validate_object(doc, schema, path))
+    violations.extend(_validate_by_type(doc, schema, path))
     return violations

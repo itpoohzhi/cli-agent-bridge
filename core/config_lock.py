@@ -63,20 +63,15 @@ def check_lock(fleet_path: Path, lock_path: Path, providers_dir: Path) -> LockRe
         return LockReport(status="invalid", reason=f"lock_json_error: {exc}", drifted=True, fleet_sha256=fleet_sha)
     if not isinstance(lock, Mapping):
         return LockReport(status="invalid", reason="lock_json_must_be_object", drifted=True, fleet_sha256=fleet_sha)
-    lock_sha = lock.get("fleet_sha256", "")
+    raw_lock_sha = lock.get("fleet_sha256", "")
+    lock_sha = raw_lock_sha if isinstance(raw_lock_sha, str) else ""
     schema_dir = providers_dir / "_schema"
     violations = _schema_violations(fleet, schema_dir / "fleet.schema.json", "fleet")
     violations += _schema_violations(lock, schema_dir / "catalog-lock.schema.json", "catalog_lock")
-    common = {
-        "drifted": True,
-        "fleet_sha256": fleet_sha,
-        "lock_fleet_sha256": lock_sha,
-        "violations": violations,
-    }
     if fleet_sha != lock_sha:
-        return LockReport(status="drift", reason="fleet_lock_sha256_mismatch", **common)
+        return LockReport("drift", "fleet_lock_sha256_mismatch", True, fleet_sha, lock_sha, violations)
     if violations:
-        return LockReport(status="invalid", reason="config_schema_violation", **common)
+        return LockReport("invalid", "config_schema_violation", True, fleet_sha, lock_sha, violations)
     return LockReport(status="ok", fleet_sha256=fleet_sha, lock_fleet_sha256=lock_sha)
 
 

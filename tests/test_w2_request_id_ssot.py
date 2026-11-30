@@ -63,7 +63,11 @@ def _has_request_id_header(headers: dict[str, str]) -> bool:
 
 class RequestIdSingleSourceTests(unittest.TestCase):
     def test_ver009_single_regex_and_negative_detector_fixture(self) -> None:
-        paths = sorted((ROOT / "core").rglob("*.py")) + [ROOT / "server.py"]
+        paths = (
+            sorted((ROOT / "core").rglob("*.py"))
+            + sorted((ROOT / "bridges").rglob("*.py"))
+            + [ROOT / "server.py"]
+        )
         rows: list[tuple[str, int, str, str]] = []
         for path in paths:
             rows.extend(_regex_assignments(path.read_text(encoding="utf-8"), str(path)))

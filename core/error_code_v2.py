@@ -139,35 +139,34 @@ def _record_divergence(status: int, legacy: object, v2: str) -> None:
     )
 
 
+def _extract_error_source(err: Mapping[str, Any]) -> tuple[object, object]:
+    raw_code = err.get("code")
+    raw_type = err.get("type")
+    if isinstance(raw_code, str) and raw_code.strip():
+        return raw_code, raw_code
+    if isinstance(raw_type, str) and raw_type.strip():
+        return raw_code, raw_type
+    return raw_code, raw_code
+
+
 def rewrite_error_payload(
     status: int, payload: dict[str, Any]
 ) -> dict[str, Any]:
     mode = resolved_mode(FLAG_ERROR_CODE_V2)
     if mode == "off":
         return payload
-    if (
-        status < 400
-        or not isinstance(payload, dict)
-        or not isinstance(payload.get("error"), dict)
-    ):
+    if status < 400 or not isinstance(payload, dict):
         return payload
-    err = payload["error"]
-    raw_code = err.get("code")
-    raw_type = err.get("type")
-    if isinstance(raw_code, str) and raw_code.strip():
-        source: object = raw_code
-    elif isinstance(raw_type, str) and raw_type.strip():
-        source = raw_type
-    else:
-        source = raw_code
+    err = payload.get("error")
+    if not isinstance(err, dict):
+        return payload
+    raw_code, source = _extract_error_source(err)
     v2 = v2_code_for(status, source)
     if mode == "shadow":
         if raw_code != v2:
             _record_divergence(status, raw_code, v2)
         return payload
-    if mode == "enforce":
-        return {**payload, "error": {**err, "code": v2}}
-    return payload
+    return {**payload, "error": {**err, "code": v2}} if mode == "enforce" else payload
 
 
 def reject_code(status: int, reason: str, legacy_code: str | int) -> str | int:
