@@ -15,7 +15,7 @@ from core.http_post_ingress import begin_post, read_post_request
 from core.http_post_routing import prepare_post_body, resolve_post_route, selected_route_allowed
 import core.passthrough_effort_map as _pem
 from core.passthrough_exchange import _validate_endpoint, internal_trace_scope
-from core.passthrough_turn_store import _RecordingSink, begin_turn, complete_turn, passthrough_headers, record_outcome
+from core.passthrough_turn_store import _RecordingSink, passthrough_headers, record_outcome, register_turn, turn_lifecycle
 from core.provider_route_scope import dispatch_scoped_single, filter_dispatch_routes
 from core.quota_classifier import QuotaRules
 from core.retry_control import MAX_RETRY_RATIO, MAX_TOTAL_ATTEMPTS_LIMIT, CircuitPolicy, RetryReservation, RetrySizing, RetryTokenBucket, RouteCandidate, validate_retry_sizing
@@ -42,18 +42,6 @@ class PassthroughCall:
     model_id: str
     hub_auth_ok: bool = False
 
-def _register_turn(handler: Any, host: Any, client_id: str, live_id: str, model_id: str) -> Any:
-    try:
-        return begin_turn(host.TURN_MANAGER, client_id, host._owner_token_hash(handler), live_id or client_id, model=model_id)
-    except (PermissionError, ValueError) as exc:
-        handler._reject(403, "forbidden", "turn owner mismatch") if isinstance(exc, PermissionError) else handler._reject(400, "invalid_request", "invalid X-Turn-Id")
-
-def _turn_outcome(sink: Any) -> str:
-    """Исход хода для терминального снапшота: client_gone / completed / error."""
-    if sink._client_gone_flag:
-        return "client_gone"
-    return "completed" if 200 <= sink.status < 300 and not sink.error_type() else "error"
-
 def serve_passthrough(handler: Any, host: Any, call: PassthroughCall) -> None:
     """Сохраняет headers, liveness, telemetry и единственную фиксацию исхода."""
     adapter, started = call.adapter, time.monotonic()
@@ -63,7 +51,7 @@ def serve_passthrough(handler: Any, host: Any, call: PassthroughCall) -> None:
     live_id = host.new_passthrough_turn_id() if host.flag_enabled(host.FLAG_TELEMETRY) else ""
     window = host.passthrough_window(adapter.limits, handler.path, request) if live_id else None
     client_id = handler.headers.get("X-Turn-Id") or ""
-    turn = _register_turn(handler, host, client_id, live_id, call.model_id) if client_id else None
+    turn = register_turn(handler, host, client_id, live_id, call.model_id) if client_id else None
     if client_id and turn is None:
         return
     extra_headers = host._trace_headers(handler._trace)
@@ -73,13 +61,11 @@ def serve_passthrough(handler: Any, host: Any, call: PassthroughCall) -> None:
     attempt = getattr(handler, "_transport_attempt", None)
     sink.accepts_presend_errors, sink.presend_deadline = attempt is not None and not getattr(handler, "_headers_already_sent", False), attempt.deadline_s if attempt is not None else None
     try:
-        if live_id:
-            host.get_registry().register(live_id, host._owner_token_hash(handler), window)
-        with internal_trace_scope(extra_headers):
+        with turn_lifecycle(host.TURN_MANAGER, turn, sink), internal_trace_scope(extra_headers):
+            if live_id:
+                host.get_registry().register(live_id, host._owner_token_hash(handler), window)
             adapter.handle(path=handler.path, raw_body=raw, request=request, headers=passthrough_headers(handler, host, call), sink=sink, **({"window": window} if live_id else {}))
         record_outcome(handler, host, sink, call.model_id)
-        if turn is not None:
-            complete_turn(host.TURN_MANAGER, turn, _turn_outcome(sink), sink.content)
     except RouteRefusal as error:
         attempt.advance_to(AttemptPhase.RESPONSE_HEADERS, error.status_code)
         sink.status = error.status_code

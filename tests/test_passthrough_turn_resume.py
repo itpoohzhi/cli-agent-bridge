@@ -306,7 +306,7 @@ class _FakeSink:
     def client_gone(self) -> bool:
         return False
 
-    def error_type(self) -> str:
+    def error_type(self) -> Any:
         return ""
 
 
@@ -318,13 +318,28 @@ def _sse(*parts: str) -> bytes:
 
 def _serve(manager: TurnSessionManager, token: str, client_id: str, parts: tuple[str, ...]) -> list[tuple[str, str]]:
     """Прогон ``serve_passthrough`` с фейковыми портами; возвращает extra_headers ответа."""
+
+    def _handle(*, sink: Any, **_kw: Any) -> None:
+        sink.start(200, [("Content-Type", "text/event-stream")])
+        sink.write(_sse(*parts))
+
+    return _run_facade(manager, token, client_id, _handle)
+
+
+def _run_facade(
+    manager: TurnSessionManager, token: str, client_id: str, handle: Any,
+    rejects: list[tuple[int, str]] | None = None, error_type: Any = lambda: "",
+) -> list[tuple[str, str]]:
+    """Общий прогон фасада: ``handle`` — тело adapter.handle, ``rejects`` копит handler._reject."""
     from core import passthrough_facade as facade
 
     _FakeSink.built = []
+    _FakeSink.error_type = lambda _self: error_type()  # type: ignore[method-assign]
     lease = SimpleNamespace(record_success=lambda: None, record_failure=lambda: None, record_discard=lambda _r: None)
     handler = SimpleNamespace(
         path="/v1/chat/completions", headers={"X-Turn-Owner-Token": token, "X-Turn-Id": client_id},
-        _trace=None, _transport_attempt=None, _headers_already_sent=False, _current_lease=lambda: lease,
+        _trace=None, _transport_attempt=SimpleNamespace(advance_to=lambda *_a: None, deadline_s=None), _headers_already_sent=False, _current_lease=lambda: lease,
+        _reject=lambda status, code, _msg: (rejects if rejects is not None else []).append((status, code)),
         _telemetry_meta=lambda **_kw: None, _trace_log_fields=lambda: "", _telemetry_passthrough_done=lambda _s: None,
     )
     registry = SimpleNamespace(register=lambda *_a: None, finish=lambda _i: None)
@@ -339,14 +354,10 @@ def _serve(manager: TurnSessionManager, token: str, client_id: str, parts: tuple
         _PENALTY_TRACKER=tracker,
     )
 
-    def _handle(*, sink: Any, **_kw: Any) -> None:
-        sink.start(200, [("Content-Type", "text/event-stream")])
-        sink.write(_sse(*parts))
-
-    adapter = SimpleNamespace(id="synthetic", limits=SimpleNamespace(), handle=_handle)
+    adapter = SimpleNamespace(id="synthetic", limits=SimpleNamespace(), handle=handle)
     call = facade.PassthroughCall(adapter=adapter, raw=b"{}", request={"model": "m", "stream": True}, model_id="m")
     facade.serve_passthrough(handler, host, call)
-    return _FakeSink.built[-1]
+    return _FakeSink.built[-1] if _FakeSink.built else []
 
 
 def _server_get(manager: TurnSessionManager, monkeypatch: pytest.MonkeyPatch, token: str, turn_id: str) -> int:
@@ -399,3 +410,86 @@ def test_http_passthrough_resume_survives_restart_with_persistent_salt(
     assert _server_get(restarted, monkeypatch, owner_token, client_id) == 200
     snap = restarted.get_turn_snapshot(client_id, owner_token_hash=hash_owner_token(owner_token))
     assert snap["content"] == "kept" and snap["status"] == "completed"
+
+
+# --------------------------------------------------------------------------- F-010 / F-011 / F-006
+def _ok_handle(calls: list[int]) -> Any:
+    def _handle(*, sink: Any, **_kw: Any) -> None:
+        calls.append(1)
+        sink.start(200, [])
+        sink.write(_sse("once"))
+
+    return _handle
+
+
+def test_http_duplicate_x_turn_id_rejected_409_without_second_upstream_call(
+    tmp_path: Path, salt_file: Path, owner_token: str
+) -> None:
+    manager, client_id, calls, rejects = _manager(tmp_path), "dup-" + secrets.token_hex(4), [], []
+    first = _ok_handle(calls)
+
+    def _first_with_concurrent_duplicate(*, sink: Any, **kw: Any) -> None:
+        # Первый ход ещё in-flight: дубликат приходит до его завершения.
+        _run_facade(manager, owner_token, client_id, _ok_handle(calls), rejects)
+        first(sink=sink, **kw)
+
+    _run_facade(manager, owner_token, client_id, _first_with_concurrent_duplicate, rejects)
+    assert calls == [1], "второй POST с тем же X-Turn-Id не должен вызывать adapter.handle"
+    assert manager.active_count() == 0
+    assert rejects == [(409, "conflict")]
+
+
+class _Boom(Exception):
+    pass
+
+
+def _raising_handle(exc: Exception | None) -> Any:
+    """exc=None -> исключение даёт сам ``sink.write`` (его патчит тест); иначе raise из handle."""
+
+    def _handle(*, sink: Any, **_kw: Any) -> None:
+        if exc is not None:
+            raise exc
+        sink.start(200, [])
+        sink.write(b"data: x\n")
+
+    return _handle
+
+
+@pytest.mark.parametrize("kind", ["route_refusal", "runtime_error", "sink_write_failure"])
+def test_http_exception_finalizes_turn_once_and_propagates(
+    tmp_path: Path, salt_file: Path, owner_token: str, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    from core import passthrough_turn_store as store
+    from core.route_attempts import RouteRefusal
+
+    manager, client_id = _manager(tmp_path), "exc-" + secrets.token_hex(4)
+    completed: list[str] = []
+    real = store.complete_turn
+    monkeypatch.setattr(store, "complete_turn", lambda m, t, o, c: completed.append(o) or real(m, t, o, c))
+    expected: type[Exception] = {"route_refusal": RouteRefusal, "runtime_error": RuntimeError}.get(kind, _Boom)
+    raised: Exception | None = {"route_refusal": RouteRefusal(503), "runtime_error": RuntimeError("upstream")}.get(kind)
+    if kind == "sink_write_failure":
+        monkeypatch.setattr(_FakeSink, "write", lambda _self, _d: (_ for _ in ()).throw(_Boom("socket")))
+    with pytest.raises(expected):
+        _run_facade(manager, owner_token, client_id, _raising_handle(raised))
+    assert completed == ["error"], "complete_turn ровно один раз на исключении"
+    assert manager.active_count() == 0, "терминальный снапшот: ход больше не активен"
+
+
+@pytest.mark.parametrize("err_value, expect_success", [(None, True), ("upstream_failure", False)])
+def test_record_outcome_none_error_type_is_not_failure(err_value: Any, expect_success: bool) -> None:
+    from core.passthrough_turn_store import record_outcome
+
+    events: list[str] = []
+    lease = SimpleNamespace(
+        record_success=lambda: events.append("success"), record_failure=lambda: events.append("failure"),
+        record_discard=lambda _r: events.append("discard"),
+    )
+    sink = SimpleNamespace(status=200, _client_gone_flag=False, error_type=lambda: err_value)
+    tracker = SimpleNamespace(record_start_success=lambda _m: None, record_start_failure=lambda *_a: None)
+    host = SimpleNamespace(
+        FLEET={}, _resolve_model_alias=lambda m, _models: (m,), _passthrough_discard_reason=lambda _s, _e: "",
+        _PENALTY_TRACKER=tracker,
+    )
+    record_outcome(SimpleNamespace(_current_lease=lambda: lease), host, sink, "m")
+    assert events == (["success"] if expect_success else ["failure"])

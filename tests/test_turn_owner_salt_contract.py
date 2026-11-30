@@ -278,3 +278,17 @@ def test_ephemeral_restart_without_env_salt_fails_closed_403_and_logs_mismatch(
     assert info_after.salt_fingerprint in msg
     assert "is_ephemeral=True" in msg
     assert info_before.salt.hex() not in msg and info_after.salt.hex() not in msg
+
+
+def test_absolute_salt_file_path_inside_git_repo_rejected(tmp_path: Path) -> None:
+    """F-001/013/015: абсолютный путь внутри git-репозитория отклоняется, файл не создаётся."""
+    from core.turn_salt_loader import OWNER_SALT_FILE_ENV, load_owner_salt
+
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    target = repo / "secrets" / "owner.salt"
+    with pytest.raises(ValueError, match="git repository"):
+        load_owner_salt({OWNER_SALT_FILE_ENV: str(target)})
+    assert not target.exists()
+    outside = tmp_path / "outside" / "owner.salt"
+    assert load_owner_salt({OWNER_SALT_FILE_ENV: str(outside)}).source == "file"

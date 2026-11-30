@@ -9,8 +9,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from types import MappingProxyType
 from typing import Any
 
@@ -47,7 +49,8 @@ def _canonical_model_and_err(host: Any, sink: Any, model_id: str) -> tuple[str, 
     models = host.FLEET.get("models", {}) if isinstance(host.FLEET, dict) else {}
     resolved = (host._resolve_model_alias(model_id, models) or (model_id,))[0]
     err_fn = getattr(sink, "error_type", None)
-    return str(resolved), (str(err_fn()) if callable(err_fn) else "")
+    raw = err_fn() if callable(err_fn) else ""
+    return str(resolved), (str(raw) if raw else "")
 
 
 def record_outcome(handler: Any, host: Any, sink: Any, model_id: str) -> None:
@@ -116,7 +119,8 @@ class _RecordingSink:
 
     def error_type(self) -> str:
         fn = getattr(self._inner, "error_type", None)
-        return str(fn()) if callable(fn) else ""
+        raw = fn() if callable(fn) else ""
+        return str(raw) if raw else ""
 
     @property
     def content(self) -> str:
@@ -133,9 +137,19 @@ class _RecordingSink:
             setattr(self._inner, name, value)
 
 
-def begin_turn(manager: Any, client_turn_id: str, owner_token_hash: str, live_id: str, **meta: Any) -> Any:
+class DuplicateTurnError(Exception):
+    """Ход с этим X-Turn-Id уже существует: повторный upstream-вызов запрещён (F-010)."""
+
+    def __init__(self, turn_id: str) -> None:
+        super().__init__(turn_id)
+        self.turn_id = turn_id
+
+
+def begin_turn(
+    manager: Any, client_turn_id: str, owner_token_hash: str, live_id: str, *, reject_existing: bool = False, **meta: Any
+) -> Any:
     """Регистрирует client-ход через ``create_or_attach_turn`` (контракт native-пути, F-51)."""
-    turn, _existing = manager.create_or_attach_turn(
+    turn, existing = manager.create_or_attach_turn(
         model=str(meta.get("model", "")),
         backend=str(meta.get("backend", PASSTHROUGH_BACKEND_KIND)),
         cwd=str(manager.workspace),
@@ -146,7 +160,30 @@ def begin_turn(manager: Any, client_turn_id: str, owner_token_hash: str, live_id
         idle_timeout_s=meta.get("ttl_s"),
         scope_client_turn_id=True,
     )
+    if existing and reject_existing:
+        raise DuplicateTurnError(str(turn.turn_id))
     return turn
+
+
+def register_turn(handler: Any, host: Any, client_id: str, live_id: str, model_id: str) -> Any:
+    """Регистрация хода для HTTP-пути; при отказе отвечает клиенту 400/403/409 и возвращает None."""
+    try:
+        owner = host._owner_token_hash(handler)
+        return begin_turn(host.TURN_MANAGER, client_id, owner, live_id or client_id, reject_existing=True, model=model_id)
+    except PermissionError:
+        handler._reject(403, "forbidden", "turn owner mismatch")
+    except DuplicateTurnError as exc:
+        handler._reject(409, "conflict", f"turn already exists: {exc.turn_id}")
+    except ValueError:
+        handler._reject(400, "invalid_request", "invalid X-Turn-Id")
+    return None
+
+
+def turn_outcome(sink: Any) -> str:
+    """Исход хода для терминального снапшота: client_gone / completed / error."""
+    if sink._client_gone_flag:
+        return "client_gone"
+    return "completed" if 200 <= sink.status < 300 and not sink.error_type() else "error"
 
 
 def complete_turn(manager: Any, turn: Any, outcome: str, content: str) -> dict[str, Any]:
@@ -154,6 +191,29 @@ def complete_turn(manager: Any, turn: Any, outcome: str, content: str) -> dict[s
     state, rc = _OUTCOME_STATES.get(outcome, ("error", 1))
     result = TurnResult(state=state, rc=rc, text=content, err="" if rc == 0 else outcome)
     return manager.complete_turn_from_result(turn, result, backend_kind=turn.backend)
+
+
+@contextmanager
+def turn_lifecycle(manager: Any, turn: Any, sink: Any) -> Iterator[None]:
+    """Ровно один терминальный снапшот на любом выходе; исходное исключение не маскируется (F-011)."""
+    failed = True
+    try:
+        yield
+        failed = False
+    finally:
+        if turn is not None:
+            _finalize_quietly(manager, turn, sink, failed)
+
+
+def _finalize_quietly(manager: Any, turn: Any, sink: Any, failed: bool) -> None:
+    """complete_turn; при уже летящем исключении сбой снапшота логируется, а не подменяет его."""
+    try:
+        outcome = "error" if failed else turn_outcome(sink)
+        complete_turn(manager, turn, outcome, str(getattr(sink, "content", "")))
+    except Exception:
+        if not failed:
+            raise
+        logging.getLogger(__name__).exception("passthrough turn finalize failed after upstream error")
 
 
 class PassthroughTurnStore:
