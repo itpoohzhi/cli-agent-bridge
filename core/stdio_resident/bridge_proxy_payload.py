@@ -9,7 +9,13 @@ from typing import cast
 
 from core.chat_key import SRC_HEADER_CHAT_ID, resolve_chat_key  # pyright: ignore[reportUnknownVariableType]
 from core.native_turn_context import NativeTurnPayload
+from core.request_id import (
+    HEADER as REQUEST_ID_HEADER,
+    current_request_id,
+    generate as generate_request_id,
+)
 from core.subbridge_zero_canon import REVIEW_PROFILE_HEADER, ZERO_CANON_PROFILE
+from core.wave2_flags import FLAG_REQUEST_ID_V2, resolved_mode
 
 CHAT_ID_HEADER = "X-DSH-Chat-Id"
 _PASS_HEADERS = {"x-subagent-id": "X-Subagent-Id", "authorization": "Authorization"}
@@ -71,6 +77,14 @@ def _valid_chat_id(chat_id: str | None) -> str | None:
     return val
 
 
+def _maybe_set_request_id(out: dict[str, str]) -> None:
+    rid_mode = resolved_mode(FLAG_REQUEST_ID_V2)
+    if rid_mode != "enforce":
+        return
+    rid = current_request_id.get(None) or generate_request_id("enforce")
+    out[REQUEST_ID_HEADER] = rid
+
+
 def build_bridge_proxy_headers(
     base_headers: Mapping[str, str] | None, *, chat_id: str | None = None
 ) -> dict[str, str]:
@@ -82,13 +96,13 @@ def build_bridge_proxy_headers(
     hdrs = base_headers if base_headers else {}
     for name, value in hdrs.items():
         target = _PASS_HEADERS.get(name.lower())
-        if target:
-            if value:
-                out[target] = value
+        if target and value:
+            out[target] = value
     env_key = next((v for n in _BRIDGE_KEY_ENVS if (v := os.environ.get(n))), "")
     if env_key:
         out["Authorization"] = f"Bearer {env_key}"
     valid = _valid_chat_id(chat_id)
     if valid:
         out[CHAT_ID_HEADER] = valid
+    _maybe_set_request_id(out)
     return out

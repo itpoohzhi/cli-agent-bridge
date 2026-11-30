@@ -94,7 +94,6 @@ import queue
 import random
 import re
 import select
-import secrets
 import shutil
 import socket
 import sqlite3
@@ -1784,15 +1783,10 @@ def _auth_ok(handler: BaseHTTPRequestHandler) -> bool:
     return handler.headers.get("x-api-key", "") == AUTH_KEY or hdr.strip() == AUTH_KEY
 
 
-_REQUEST_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
-
-
 def _request_id(headers: Mapping[str, str]) -> str:
-    """Return a safe request id without ever exposing a rejected raw value."""
-    raw = headers.get("X-Request-Id", "")
-    if isinstance(raw, str) and _REQUEST_ID_RE.fullmatch(raw):
-        return raw
-    return "req_" + secrets.token_hex(8)
+    from core.request_id import generate, sanitize_trace_id
+    clean = sanitize_trace_id(headers.get("X-Request-Id", ""), 64)
+    return clean if clean is not None else generate("enforce")
 
 
 def _flatten_content(content: Any, img_counter: list[int] | None = None) -> str:
@@ -6258,6 +6252,10 @@ class Handler(BaseHTTPRequestHandler):
         merged = dict(pending) if isinstance(pending, dict) else {}
         if extra_headers:
             merged.update(extra_headers)
+        from core.bridge_response_seam import finalize as _w2_bridge_finalize
+        payload, merged = _w2_bridge_finalize(
+            code, payload, merged, req_headers=getattr(self, "headers", None)
+        )
         try:
             if isinstance(self._registry_job, type(None)):
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")

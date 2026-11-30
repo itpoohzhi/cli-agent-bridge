@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "catalog-lock.schema.json",
+  "title": "Compiled catalogue lock",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "compiler_version",
+    "fleet_sha256"
+  ],
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "catalog-lock/1"
+    },
+    "compiler_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "compiled_at": {
+      "type": "string",
+      "minLength": 1
+    },
+    "fleet_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "inputs": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "models": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object"
+      }
+    },
+    "providers": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object"
+      }
+    },
+    "rejected": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "rejected_providers": {
+      "type": "object",
+      "additionalProperties": true
+    }
+  }
+}

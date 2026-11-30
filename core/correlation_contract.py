@@ -7,14 +7,13 @@ from collections.abc import Mapping
 from typing import Final
 
 DEFAULT_CORR_MAX_LEN: Final[int] = 64
-_ASCII_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[!-~]+$")
 
 
 def sanitize_corr_token(value: object, *, max_len: int = DEFAULT_CORR_MAX_LEN) -> str:
     """Допускает только printable ASCII 0x21..0x7E длиной <= max_len; иначе '-'."""
     limit = max(1, int(max_len))
     raw = value.strip() if isinstance(value, str) else ""
-    valid = all((bool(raw), len(raw) <= limit, bool(_ASCII_TOKEN_RE.fullmatch(raw))))
+    valid = all((bool(raw), len(raw) <= limit, bool(all(0x21 <= ord(ch) <= 0x7E for ch in raw))))
     result = raw if valid else "-"
     return result
 

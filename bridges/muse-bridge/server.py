@@ -2415,11 +2415,10 @@ class Handler(BaseHTTPRequestHandler):
                     _log("client gone during run — killing process group")
                 self._kill_current_run()
 
-    def _send(
-        self, code: int, payload: dict, headers: dict[str, str] | None = None
-    ) -> None:
+    def _send(self, code: int, payload: dict, headers: dict[str, str] | None = None) -> None:
+        from core.bridge_response_seam import finalize
+        payload, headers = finalize(int(code), payload, headers, req_headers=getattr(self, "headers", None))
         if self._sse_open:
-            # Заголовки 200 уже ушли: ошибка — кадром SSE, как у OpenAI-совместимых прокси.
             self._sse_stop_keepalive()
             if int(code) == 502:
                 self._flush_reasoning_before_error()

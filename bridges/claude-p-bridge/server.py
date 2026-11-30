@@ -652,12 +652,10 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         _log("http " + (format % args))
     def _send(self, code: int, payload: dict) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(int(code))
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        from core.bridge_response_seam import finalize, send_json
+
+        payload, hdrs = finalize(int(code), payload, req_headers=getattr(self, "headers", None))
+        send_json(self, code, payload, hdrs)
 
     def _emit(self, data: str) -> bool:
         try:

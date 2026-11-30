@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "fleet-config.schema.json",
+  "title": "Fleet source configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "default_model",
+    "image_limits",
+    "admission"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 3
+    },
+    "catalogue": {
+      "type": "string",
+      "minLength": 1
+    },
+    "aliases": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "backend_id": {
+            "type": "string"
+          },
+          "backend": {
+            "type": "string"
+          },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "default_model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "policy_ref": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "technical_ref": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "image_limits": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "admission": {
+      "type": "object",
+      "additionalProperties": true
+    }
+  }
+}

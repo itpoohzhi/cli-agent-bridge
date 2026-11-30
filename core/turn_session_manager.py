@@ -52,6 +52,8 @@ from core.turn_owner_policy import (
     redact_turn_snapshot,
     validate_turn_id,
 )
+from core.turn_attach_policy import cleanup_turn_keys, register_turn_keys
+from core.turn_key_v2 import resolve as resolve_turn_key_v2
 from core.turn_ring_policy import (
     BufferedTurnEvent,
     StreamSubscriber,
@@ -60,6 +62,7 @@ from core.turn_ring_policy import (
     normalize_replay_tool_call,
     normalize_replay_usage,
 )
+from core.turn_snapshot_codec import SnapshotCodecHooks, build_turn_snapshot
 from core.watchdog import AdaptiveTimeoutController, ProcessWatchdog
 
 SNAPSHOT_SCHEMA_VERSION = "1.0"
@@ -567,6 +570,10 @@ class ManagedTurn:
     _cancel_callbacks: list[Callable[[], None]] = field(default_factory=list)
     _lock: threading.RLock = field(default_factory=threading.RLock)
     _liveness_snapshot: LivenessSnapshot | None = None
+    turn_key_v2: str = ""
+    attach_generation: int = 0
+    active_subscriber_id: str = ""
+    _extra_snapshot_fields: dict[str, Any] = field(default_factory=dict)
 
     @property
     def is_terminal(self) -> bool:
@@ -643,53 +650,14 @@ class ManagedTurn:
         include_owner_hash: bool = False,
     ) -> dict[str, Any]:
         """Формирует словарь состояния версии `1.0` для `GET /v1/turns/<turn_id>` и диска."""
-        with self._lock:
-            reasoning = self.buffer.get_reasoning_text()
-            content = self.buffer.get_content_text()
-            if not content and self.result is not None and self.result.text:
-                content = self.result.text
-            if not reasoning and self.result is not None and self.result.reasoning:
-                reasoning = self.result.reasoning
-            if scrub_secrets:
-                reasoning = mask_secrets(reasoning)
-                content = mask_secrets(content)
-            err_obj = self.buffer.error
-            if err_obj is not None and scrub_secrets:
-                err_obj = {
-                    k: mask_secrets(v) if isinstance(v, str) else v
-                    for k, v in err_obj.items()
-                }
-            tool_calls = list(self.buffer.tool_calls)
-            if not tool_calls and self.result is not None and self.result.tool_calls:
-                tool_calls = [asdict(tc) for tc in self.result.tool_calls]
-            snap: dict[str, Any] = {
-                "schema_version": SNAPSHOT_SCHEMA_VERSION,
-                "turn_id": self.turn_id,
-                "turn_key": self.turn_key,
-                "rid": self.rid,
-                "model": self.model,
-                "backend": self.backend,
-                "status": self.status.lower(),
-                "state": self.status,
-                "created_at": self.created_at,
-                "updated_at": self.updated_at,
-                "oldest_available_seq": self.buffer.oldest_available_seq,
-                "last_seq": self.buffer.last_seq,
-                "reasoning_content": reasoning,
-                "content": content,
-                "tool_calls": tool_calls,
-                "usage": dict(self.buffer.usage),
-                "error": err_obj,
-                **({"liveness": self._liveness_snapshot.to_wire()} if self._liveness_snapshot else {}),
-            }
-            if include_owner_hash:
-                snap["owner_token_hash"] = self.owner_token_hash
-                snap["owner_salt_fingerprint"] = (
-                    self.owner_salt_fingerprint
-                    or get_owner_salt_info().salt_fingerprint
-                )
-                return snap
-            return redact_turn_snapshot(snap)
+        hooks = SnapshotCodecHooks(
+            mask_fn=mask_secrets,
+            salt_fp_fn=lambda: get_owner_salt_info().salt_fingerprint,
+            redact_fn=redact_turn_snapshot,
+        )
+        return build_turn_snapshot(
+            self, hooks, scrub_secrets=scrub_secrets, include_owner_hash=include_owner_hash
+        )
 
 
 def _atomic_write_json_0600(path: Path, payload: Any) -> None:
@@ -1195,8 +1163,13 @@ class TurnSessionManager:
                 state_dump_path=dump_path,
                 _slot_release_fn=slot_release_fn,
             )
+            primary_key, secondary_key = resolve_turn_key_v2(
+                turn_key, getattr(turn, "request_payload", None)
+            )
+            turn.turn_key = primary_key
+            turn.turn_key_v2 = secondary_key or ""
             self._turns_by_id[turn_id] = turn
-            self._active_by_key[turn_key] = turn_id
+            register_turn_keys(self._active_by_key, turn)
             self._enforce_memory_caps_locked()
             return turn, False
 
@@ -1210,7 +1183,7 @@ class TurnSessionManager:
             turn.status = STATE_CANCELLED
             turn.updated_at = time.time()
             if self._active_by_key.get(turn.turn_key) == turn.turn_id:
-                self._active_by_key.pop(turn.turn_key, None)
+                cleanup_turn_keys(self._active_by_key, turn)
             if not turn.buffer.sealed:
                 turn.buffer.seal()
             if turn.timeout_controller is not None:
@@ -1278,7 +1251,7 @@ class TurnSessionManager:
             turn.updated_at = time.time()
             turn.cancel_event.set()
             if self._active_by_key.get(turn.turn_key) == turn.turn_id:
-                self._active_by_key.pop(turn.turn_key, None)
+                cleanup_turn_keys(self._active_by_key, turn)
             pgid = turn.pgid
             callbacks = list(turn._cancel_callbacks)
 
@@ -1324,7 +1297,7 @@ class TurnSessionManager:
             turn.updated_at = time.time()
             turn.cancel_event.set()
             if self._active_by_key.get(turn.turn_key) == turn.turn_id:
-                self._active_by_key.pop(turn.turn_key, None)
+                cleanup_turn_keys(self._active_by_key, turn)
             pgid = turn.pgid
             callbacks = list(turn._cancel_callbacks)
 
@@ -1455,7 +1428,7 @@ class TurnSessionManager:
 
             turn.updated_at = time.time()
             if self._active_by_key.get(turn.turn_key) == turn.turn_id:
-                self._active_by_key.pop(turn.turn_key, None)
+                cleanup_turn_keys(self._active_by_key, turn)
             if turn.pgid is not None:
                 self.unregister_child_pgid(turn.pgid)
             if turn.timeout_controller is not None:

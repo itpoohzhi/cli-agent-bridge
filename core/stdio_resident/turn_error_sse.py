@@ -14,6 +14,7 @@ from core.codex_zero_canon_policy import (
     CodexZeroCanonPolicyError,
     classify_error,
 )
+from core.error_code_v2 import event_code as _w2_event_code
 from core.log_redaction import redact_log_text
 from core.runtime_env import env_bool, positive_int
 from core.stdio_resident.process_pool import SlotLeaseTimeoutError
@@ -242,6 +243,7 @@ def build_turn_error(
     а ошибка доставляется внутри потока.
     """
     status, error_type, code = classify_turn_error(error)
+    code = _w2_event_code(status, code)
     message = sanitize_error_message(error, max_chars=max_chars)
     body: dict[str, object] = {
         "error": {"message": message, "type": error_type, "code": code}
