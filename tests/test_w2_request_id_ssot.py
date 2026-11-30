@@ -26,23 +26,30 @@ def _call_name(node: ast.AST) -> str:
     return ""
 
 
+def _extract_compile_entry(node: ast.AST) -> tuple[int, list[str], str] | None:
+    if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+        return None
+    value = node.value
+    if not isinstance(value, ast.Call) or _call_name(value.func) != "re.compile":
+        return None
+    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+    names = [target.id for target in targets if isinstance(target, ast.Name)]
+    pattern = ""
+    if value.args and isinstance(value.args[0], ast.Constant) and isinstance(value.args[0].value, str):
+        pattern = value.args[0].value
+    return node.lineno, names, pattern
+
+
 def _regex_assignments(source: str, filename: str) -> list[tuple[str, int, str, str]]:
     tree = ast.parse(source, filename=filename)
     found: list[tuple[str, int, str, str]] = []
     for node in ast.walk(tree):
-        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+        entry = _extract_compile_entry(node)
+        if entry is None:
             continue
-        value = node.value
-        if not isinstance(value, ast.Call) or _call_name(value.func) != "re.compile":
-            continue
-        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-        names = [target.id for target in targets if isinstance(target, ast.Name)]
-        pattern = ""
-        if value.args and isinstance(value.args[0], ast.Constant):
-            raw_pattern = value.args[0].value
-            pattern = raw_pattern if isinstance(raw_pattern, str) else ""
+        lineno, names, pattern = entry
         for name in names:
-            found.append((filename, node.lineno, name, pattern))
+            found.append((filename, lineno, name, pattern))
     return found
 
 

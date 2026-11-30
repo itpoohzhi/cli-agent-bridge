@@ -77,6 +77,17 @@ def _valid_chat_id(chat_id: str | None) -> str | None:
     return val
 
 
+def _maybe_set_request_id(out: dict[str, str]) -> None:
+    rid_mode = resolved_mode(FLAG_REQUEST_ID_V2)
+    if rid_mode == "off":
+        return
+    rid = current_request_id.get(None)
+    if rid is None and rid_mode == "enforce":
+        rid = generate_request_id("enforce")
+    if rid is not None:
+        out[REQUEST_ID_HEADER] = rid
+
+
 def build_bridge_proxy_headers(
     base_headers: Mapping[str, str] | None, *, chat_id: str | None = None
 ) -> dict[str, str]:
@@ -88,20 +99,13 @@ def build_bridge_proxy_headers(
     hdrs = base_headers if base_headers else {}
     for name, value in hdrs.items():
         target = _PASS_HEADERS.get(name.lower())
-        if target:
-            if value:
-                out[target] = value
+        if target and value:
+            out[target] = value
     env_key = next((v for n in _BRIDGE_KEY_ENVS if (v := os.environ.get(n))), "")
     if env_key:
         out["Authorization"] = f"Bearer {env_key}"
     valid = _valid_chat_id(chat_id)
     if valid:
         out[CHAT_ID_HEADER] = valid
-    rid_mode = resolved_mode(FLAG_REQUEST_ID_V2)
-    if rid_mode != "off":
-        rid = current_request_id.get(None)
-        if rid is None and rid_mode == "enforce":
-            rid = generate_request_id("enforce")
-        if rid is not None:
-            out[REQUEST_ID_HEADER] = rid
+    _maybe_set_request_id(out)
     return out
