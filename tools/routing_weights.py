@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from core.drain_response import format_drain_event  # noqa: E402
+from core.restart_guard import RestartFacts, decide_restart, restart_audit_event  # noqa: E402
 from core.routing_weights_domain import WeightsOverrideDoc, build_catalog_routing_view  # noqa: E402
 from core.routing_weights_runtime import RoutingWeightsStore, WeightsCorruptError, WeightsLockTimeoutError, default_weights_path  # noqa: E402
 from core.runtime_env import DynamicFlagSource, NumSpec, parse_number  # noqa: E402
@@ -151,10 +153,9 @@ def _probe_health() -> dict[str, Any]:
         return {"url": url, "reachable": False, "ok": False, "active": None, "error": str(exc)}
 def _find_compile_python() -> str | None:
     """Подбирает Python >=3.12 с PyYAML для tools/fleet_compile.py."""
-    probe = "import sys, yaml; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)"
     for cand in (os.environ.get("BRIDGE_COMPILE_PYTHON", "").strip(), "/opt/homebrew/bin/python3", os.path.expanduser("~/work/agents/.venv/bin/python3")):
         with contextlib.suppress(OSError, subprocess.SubprocessError):
-            if cand and subprocess.run([cand, "-c", probe], capture_output=True, text=True, timeout=_env_num(_HEALTH_TIMEOUT)).returncode == 0:
+            if cand and subprocess.run([cand, "-c", "import sys, yaml; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)"], capture_output=True, text=True, timeout=_env_num(_HEALTH_TIMEOUT)).returncode == 0:
                 return cand
     return None
 def _inspect_weights(path: Path) -> tuple[dict[str, Any], WeightsOverrideDoc | None]:
@@ -221,12 +222,12 @@ def _run_compile(python_bin: str, state_dir: Path, apply: bool, sync_repo: bool)
         raise _CliError(_EXIT_ERR, f"fleet_compile_failed: {'; '.join(warnings) or proc.stdout.strip() or proc.returncode}")
     return warnings
 def _restart_hub(force_restart: bool) -> tuple[bool, int | None]:
-    """Проверяет active == 0 и вызывает launchctl kickstart -k при безопасном рестарте."""
-    active = (health := _probe_health())["active"]
-    if not force_restart and (not health["reachable"] or active is None or active > 0):
+    """Решает рестарт через restart_guard (вызывать ТОЛЬКО под _lifecycle_lock), audit в stderr."""
+    facts = RestartFacts(bool((health := _probe_health())["reachable"]), active := health["active"], force_restart, True)
+    print(format_drain_event(**restart_audit_event(facts, verdict := decide_restart(facts))), file=sys.stderr)
+    if not verdict.allowed:
         return False, active
-    service = os.environ.get("BRIDGE_LAUNCHD_LABEL", "").strip() or _DEFAULT_SERVICE
-    proc = subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{service}"], capture_output=True, text=True)
+    proc = subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{os.environ.get('BRIDGE_LAUNCHD_LABEL', '').strip() or _DEFAULT_SERVICE}"], capture_output=True, text=True)
     if proc.returncode != 0:
         raise _CliError(_EXIT_ERR, f"launchctl_failed: {proc.stderr.strip() or proc.returncode}")
     return True, active
@@ -234,10 +235,9 @@ def _apply_rebuild(ctx: _Context, args: argparse.Namespace, py: str, state: Path
     """Применяет пересборку под .lifecycle.lock с учётом RISK-007 и активных ходов."""
     with _lifecycle_lock(state):
         warnings = _run_compile(py, state, True, args.sync_repo_fleet)
-    if not ctx.compiled_enabled and not args.sync_repo_fleet:
-        msg = "BRIDGE_COMPILED_FLEET_ENABLED=false: :9882 читает fleet.json, а не state/fleet.compiled.json — рестарт пропущен"
-        return _EXIT_OK, {"ok": True, "applied": True, "python": py, "warnings": warnings, "compiled_shadowed": True, "restarted": False, "restart_deferred": False, "message": msg}
-    restarted, active = _restart_hub(args.force_restart)
+        restarted, active = (False, None) if (shadowed := not ctx.compiled_enabled and not args.sync_repo_fleet) else _restart_hub(args.force_restart)
+    if shadowed:
+        return _EXIT_OK, {"ok": True, "applied": True, "python": py, "warnings": warnings, "compiled_shadowed": True, "restarted": False, "restart_deferred": False, "message": "BRIDGE_COMPILED_FLEET_ENABLED=false: :9882 читает fleet.json, а не state/fleet.compiled.json — рестарт пропущен"}
     return (_EXIT_OK if restarted else _EXIT_BUSY), {"ok": restarted, "applied": True, "python": py, "warnings": warnings, "compiled_shadowed": False, "synced_repo_fleet": args.sync_repo_fleet, "restarted": restarted, "restart_deferred": not restarted, "active": active}
 def _cmd_rebuild(ctx: _Context, args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     """Проверяет или безопасно пересобирает каталог с защитой RISK-007 и активных ходов."""
