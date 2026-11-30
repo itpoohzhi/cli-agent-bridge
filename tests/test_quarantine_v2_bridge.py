@@ -238,8 +238,8 @@ def test_v2_mode_validation_and_quota_direct_failure(tmp_path: Path) -> None:
     assert tracker.record_start_failure("bad*", "stream_error") == (False, 0, 0.0)
     assert tracker.record_start_failure("m-live", "stream_error") == (False, 1, 0.0)
     assert tracker.record_start_failure("hard-m", "stream_error")[0] is True
-    pen, _, until = tracker.record_start_failure("m2", "http_429", quota_reset_seconds=120.0)
-    assert pen is True and until > T0
+    pen, _, until = tracker.record_start_failure("m2", "http_429", 120.0)
+    assert pen is True and until == T0 + 120.0
     shadow, _ = _make_tracker(tmp_path / "sh2", mode="shadow")
     assert shadow.record_start_failure("m2", "http_429", quota_reset_seconds=120.0) == (False, 0, 0.0)
     assert shadow.is_penalized("m2") == (False, 0.0) and shadow.get_model_status("m2")["would_deny"] is True

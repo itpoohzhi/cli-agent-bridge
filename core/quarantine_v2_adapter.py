@@ -151,8 +151,9 @@ class QuarantineV2Tracker:
         self,
         model_id: str,
         error_reason: str = "",
-        transport: str | None = None,
         quota_reset_seconds: float | None = None,
+        *,
+        transport: str | None = None,
     ) -> tuple[bool, int, float]:
         now = float(self._clock())
         with self._lock:
