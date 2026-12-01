@@ -23,7 +23,7 @@ def test_neuralwatt_standard_manifest_loaded_and_valid() -> None:
     assert m.priority == 5
     assert m.routing.weight == 100
     assert m.owned_by == "neuralwatt"
-    assert m.limits.max_concurrent == 10
+    assert m.limits.max_concurrent == 8
     assert m.limits.quota_group == "neuralwatt"
     assert m.limits.timeout_s == 900
     # Единый активный OpenCode Go остаётся включённым failover-резервом (weight 0)
@@ -42,7 +42,7 @@ def test_neuralwatt_standard_100_percent_routing_and_failover_order() -> None:
     backend = fleet["backends"]["neuralwatt"]
     assert backend["base_url"] == "http://127.0.0.1:10830/neuralwatt/v1"
     assert backend["api_key_env"] == "NEURALWATT_API_KEY"
-    assert backend["max_concurrent"] == 10
+    assert backend["max_concurrent"] == 8
 
     models_by_id = {m["id"]: m for m in fleet["models"]}
     ds = models_by_id["deepseek-v4.1-flash"]
@@ -53,15 +53,15 @@ def test_neuralwatt_standard_100_percent_routing_and_failover_order() -> None:
     assert ds["context_window"] == 1048560
     assert ds["max_tokens"] == 393216
 
+    # deepseek-direct отключён в providers.d/deepseek-direct.yaml (enabled: false, Wave B3)
     routes = {r["backend"]: (r["weight"], r["priority"]) for r in ds["routing"]["routes"]}
     assert routes == {
         "neuralwatt": (100, 5),
         "opencode-go": (0, 10),
-        "deepseek-direct": (0, 20),
     }
     for i in range(100):
         order = list(route_order("deepseek-v4.1-flash", ds, f"seed-{i}"))
-        assert order == ["neuralwatt", "opencode-go", "deepseek-direct"]
+        assert order == ["neuralwatt", "opencode-go"]
 
     # Новые модели NeuralWatt Standard и Flex
     assert models_by_id["glm-5.3-flash"]["backend"] == "neuralwatt"
@@ -189,14 +189,14 @@ def test_neuralwatt_concurrency_quota_invariants() -> None:
     loaded = load_manifests(providers_dir(), ADAPTER_KINDS)
     by_id = {m.provider_id: m for m in loaded.manifests}
     nw = by_id["neuralwatt"].limits.max_concurrent
+    nw_speed = by_id["neuralwatt-speed"].limits.max_concurrent
     nw_flex = by_id["neuralwatt-flex"].limits.max_concurrent
-    # Решение 2026-11-29: Standard поднят до 10, Flex снижен до 2 (осталась только редкая mimo-v2.6-pro-flex);
-    # floor=15 (GLM-5.3-Flash / базовый Standard), burst_ceiling=20 (DeepSeek-V4.1-Flash).
-    assert nw == 10
+    # Решение 2026-12-01: Standard 8 + Speed 5 + Flex 2 = 15 <= floor(15) <= burst_ceiling(20).
+    assert nw == 8
+    assert nw_speed == 5
     assert nw_flex == 2
-    assert nw <= 15
-    assert nw + nw_flex <= 15
-    assert nw + nw_flex <= 20
+    assert nw + nw_speed + nw_flex <= 15
+    assert nw + nw_speed + nw_flex <= 20
 
 
 def test_fleet_max_tokens_cache_does_not_poison_on_parse_error(tmp_path: Path, monkeypatch) -> None:

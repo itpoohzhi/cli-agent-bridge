@@ -153,6 +153,7 @@ BRIDGE_TELEMETRY_BACKEND_TOPOLOGY: dict[str, tuple[str, str]] = {
     "georouter": (":10830", ":10820 (xray SOCKS5)"),
     "litellm": (":10830", ":10820 (xray SOCKS5)"),
     "neuralwatt": (":10830", ":10820 (xray SOCKS5)"),
+    "neuralwatt-speed": (":10830", ":10820 (xray SOCKS5)"),
     "neuralwatt-flex": (":10830", ":10820 (xray SOCKS5)"),
     "opencode-go": (":10830", ":10820 (xray SOCKS5)"),
     "opencode-go-claude": (":10830", ":10820 (xray SOCKS5)"),
@@ -187,7 +188,7 @@ BRIDGE_TELEMETRY_TOPOLOGY: dict[str, dict] = {
             {"id": "agy-9887", "name": "agy-bridge", "port": 9887, "backends": ["agy"]},
             {"id": "muse-9886", "name": "muse-bridge", "port": 9886, "backends": ["muse"]},
             {"id": "codex-2455", "name": "codex-lb", "port": 2455, "backends": ["codex"]},
-            {"id": "georouter-10830", "name": "eye-litellm / OpenCode Go", "port": 10830, "backends": ["georouter", "litellm", "neuralwatt", "neuralwatt-flex", "opencode-go", "opencode-go-claude"]},
+            {"id": "georouter-10830", "name": "eye-litellm / OpenCode Go", "port": 10830, "backends": ["georouter", "litellm", "neuralwatt", "neuralwatt-speed", "neuralwatt-flex", "opencode-go", "opencode-go-claude"]},
         ],
     },
     "tier3_l4_egress_proxies": {

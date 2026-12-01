@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 _LOCAL_GEOROUTER_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _LOCAL_GEOROUTER_PORT = 10830
-_NEURALWATT_IDS = frozenset({"neuralwatt", "neuralwatt-flex"})
+_NEURALWATT_IDS = frozenset({"neuralwatt", "neuralwatt-speed", "neuralwatt-flex"})
 _OPENCODE_GO_IDS = frozenset({"opencode-go"})
 
 

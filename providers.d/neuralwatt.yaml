@@ -15,16 +15,17 @@ allow_base_url:
 - {scheme: http, host: 127.0.0.1, port: 10830, path_prefix: /neuralwatt/v1}
 # Квота аккаунта NeuralWatt tier=max (GET /v1/rate_limits, deepseek-ai/DeepSeek-V4.1-Flash):
 # floor=15, flex_floor=22, burst_ceiling=20 (effective_concurrency=20 для DeepSeek, 15 для GLM-5.3-Flash).
-# Ребалансировка под параллельные панели (решение владельца 2026-11-29): bridge neuralwatt 10 + neuralwatt-flex 2 = 12 <= 20 burst_ceiling
-# (внешний прямой резерв OpenCode CLI/DSH/ARL не суммируется жёстко в 15; при одновременном пике >15 GLM / >20 DeepSeek срабатывает 429 + retry/failover).
-limits: {max_concurrent: 10, quota_group: neuralwatt, timeout_s: 900}
+# Ребалансировка под Speed + Standard + Flex (решение владельца 2026-12-01): bridge neuralwatt 8 + neuralwatt-speed 5 + neuralwatt-flex 2 = 15 <= floor(15) <= 20 burst_ceiling
+# (внешний прямой резерв OpenCode CLI/DSH/ARL получает запас 5 потоков до burst_ceiling=20; при пике срабатывает 429 + retry/failover).
+limits: {max_concurrent: 8, quota_group: neuralwatt, timeout_s: 900}
 discovery:
   method: static
-  static: [deepseek-v4.1-flash, glm-5.3-flash]
+  static: [deepseek-v4.1-flash, deepseek-v4.1-flash-speed, glm-5.3-flash]
 family_rule:
   type: exact_map
   exact_map:
     deepseek-v4.1-flash: DeepSeek
+    deepseek-v4.1-flash-speed: DeepSeek
     glm-5.3-flash: Z.ai
 models_overrides:
   deepseek-v4.1-flash:
@@ -37,6 +38,17 @@ models_overrides:
     images: {cli_registry: explicit_supported, status: unverified, method: null, proof: null}
     # Входные лимиты ролей заданы в panel-backends/references/limits.json (<=204800 Б для Reviewer/ARL, <=112640 Б для Brief-review).
     policy_lines: [108, 121, 127, 133, 136]
+  deepseek-v4.1-flash-speed:
+    upstream_model: deepseek-v4.1-flash
+    route_weight: 0
+    route_priority: 5
+    name: DeepSeek V4.1 Flash Speed (NeuralWatt Standard backfill)
+    efforts: ['off', low, high, xhigh, max]
+    default_effort: xhigh
+    context_window: 1048560
+    max_tokens: 393216
+    input: [text]
+    images: {cli_registry: explicit_supported, status: unverified, method: null, proof: null}
   glm-5.3-flash:
     name: GLM 5.3 Flash (NeuralWatt)
     efforts: [low, high, max]

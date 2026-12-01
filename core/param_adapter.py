@@ -544,7 +544,7 @@ def clamp_thinking_budget(body: Mapping[str, Any]) -> Dict[str, Any]:
 
 _DEEPSEEK_FLASH_PREFIX = "deepseek-v4.1-flash"
 _REASONING_OFF_VALUES = ("none", "off", "disabled")
-_NEURALWATT_BACKENDS = ("neuralwatt", "neuralwatt-flex")
+_NEURALWATT_BACKENDS = ("neuralwatt", "neuralwatt-speed", "neuralwatt-flex")
 
 
 def _is_reasoning_disabled(body: Mapping[str, Any], logical_effort: Any) -> bool:

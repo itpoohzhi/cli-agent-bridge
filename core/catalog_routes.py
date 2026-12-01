@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol, TypedDict, cast
+from typing import NotRequired, Protocol, TypedDict, cast
 
 ROUTING_ALGORITHM = "weighted-sha256-v1"
 DEFAULT_ROUTE_WEIGHT = 100
@@ -20,6 +20,8 @@ class RouteRecord(TypedDict):
     backend: str
     weight: int
     priority: int
+    upstream_model: NotRequired[str]
+    max_tokens: NotRequired[int]
 
 
 class RoutingDocument(TypedDict):
@@ -70,18 +72,34 @@ def _priority(value: object) -> int:
     return value
 
 
+_ROUTE_REQUIRED_KEYS = frozenset({"route_id", "backend", "weight", "priority"})
+_ROUTE_ALLOWED_KEYS = _ROUTE_REQUIRED_KEYS | {"upstream_model", "max_tokens"}
+
+
+def _positive_int(value: object) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError("routing_max_tokens_invalid")
+    return value
+
+
 def parse_route(raw: object) -> RouteRecord:
     """Проверяет полную запись маршрута без неявного приведения типов."""
-    if not isinstance(raw, Mapping) or set(cast(Mapping[object, object], raw)) != set(
-        RouteRecord.__annotations__
-    ):
+    if not isinstance(raw, Mapping):
         raise ValueError("routing_route_invalid")
-    return RouteRecord(
+    keys = set(cast(Mapping[object, object], raw))
+    if not (_ROUTE_REQUIRED_KEYS <= keys <= _ROUTE_ALLOWED_KEYS):
+        raise ValueError("routing_route_invalid")
+    record = RouteRecord(
         route_id=_identifier(raw["route_id"]),
         backend=_identifier(raw["backend"]),
         weight=validate_weight(raw["weight"]),
         priority=_priority(raw["priority"]),
     )
+    if "upstream_model" in raw:
+        record["upstream_model"] = _identifier(raw["upstream_model"])
+    if "max_tokens" in raw:
+        record["max_tokens"] = _positive_int(raw["max_tokens"])
+    return record
 
 
 def parse_routes(raw: object) -> list[RouteRecord]:
@@ -236,14 +254,20 @@ def provider_route(
     Разные слоты одной модели остаются разными backend; секретные значения
     и api_key_env в route metadata и hash не попадают.
     """
-    return parse_route(
-        {
-            "route_id": provider.provider_id,
-            "backend": provider.provider_id,
-            "weight": provider_routing(provider, model_id).effective_weight,
-            "priority": _provider_priority(provider, model_id),
-        }
-    )
+    payload: dict[str, object] = {
+        "route_id": provider.provider_id,
+        "backend": provider.provider_id,
+        "weight": provider_routing(provider, model_id).effective_weight,
+        "priority": _provider_priority(provider, model_id),
+    }
+    fields = _model_override_fields(provider, model_id)
+    upstream = fields.get("upstream_model")
+    if isinstance(upstream, str) and upstream.strip():
+        payload["upstream_model"] = upstream.strip()
+    max_tok = fields.get("max_tokens")
+    if type(max_tok) is int and max_tok > 0:
+        payload["max_tokens"] = max_tok
+    return parse_route(payload)
 
 
 def compile_model_routing(
