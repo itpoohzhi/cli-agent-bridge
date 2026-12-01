@@ -171,3 +171,21 @@ def test_default_path_and_singleton(
     cache = CodexAuthMetadataCache(default_path=explicit)
     assert cache.get_metadata() == ("acc-ctor", None)
     assert get_codex_auth_metadata(str(explicit)) == ("acc-ctor", None)
+
+
+@pytest.mark.parametrize("codex_home", ["", "  "])
+def test_blank_codex_home_falls_back_to_home_dot_codex(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codex_home: str
+) -> None:
+    """F-012: пустой/пробельный CODEX_HOME не должен адресовать ./auth.json в cwd."""
+    home = tmp_path / "home"
+    dot_codex = home / ".codex"
+    dot_codex.mkdir(parents=True)
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    _ = _auth(cwd, {"account_id": "acc-cwd-decoy"})
+    _ = _auth(dot_codex, {"account_id": "acc-home"})
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("CODEX_HOME", codex_home)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    assert CodexAuthMetadataCache().get_metadata() == ("acc-home", None)

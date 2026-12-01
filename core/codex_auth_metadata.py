@@ -18,8 +18,11 @@ _AUTH_CLAIM = "https://api.openai.com/auth"
 
 
 def _default_auth_path() -> Path:
-    """auth.json из CODEX_HOME либо ~/.codex (вычисляется лениво)."""
-    return Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "auth.json"
+    """auth.json из CODEX_HOME либо ~/.codex; пустой/пробельный CODEX_HOME → ~/.codex."""
+    codex_home = (os.environ.get("CODEX_HOME") or "").strip() or str(
+        Path.home() / ".codex"
+    )
+    return Path(codex_home) / "auth.json"
 
 
 def _as_dict(value: object) -> dict[str, object]:

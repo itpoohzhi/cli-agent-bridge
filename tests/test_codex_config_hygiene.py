@@ -129,6 +129,8 @@ def test_apply_idempotent_and_preserves_mode(config: Path, tmp_path: Path) -> No
     assert second.returncode == 0, second.stderr
     report = json.loads(second.stdout)
     assert report["removed"] == [] and report["read_back_ok"] is True
+    assert report["backup"] is None
+    assert len(list(backup.iterdir())) == 1  # повторный --apply не создаёт второй бэкап
     assert config.read_bytes() == cleaned
     assert config.stat().st_mode & 0o777 == 0o640
     tomllib.loads(config.read_text(encoding="utf-8"))
@@ -158,3 +160,59 @@ def test_invalid_toml_refused_without_damage(tmp_path: Path) -> None:
         assert proc.returncode == 2
         assert cfg.read_bytes() == raw
     assert not backup.exists()
+
+
+def test_apply_preserves_project_header_with_brackets(tmp_path: Path) -> None:
+    cfg = tmp_path / "c.toml"
+    cfg.write_text(
+        '[mcp_servers.time]\ncommand = "uvx"\n[projects."/Users/dev/app/[id]"]\ntrust_level = "trusted"\n',
+        encoding="utf-8",
+    )
+    proc = _run(cfg, "--apply", "--json", backup=tmp_path / "b")
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(proc.stdout)
+    assert report["removed"] == ["time"] and report["read_back_ok"] is True
+    text = cfg.read_text(encoding="utf-8")
+    assert '[projects."/Users/dev/app/[id]"]' in text
+    data = tomllib.loads(text)
+    assert data["projects"]["/Users/dev/app/[id]"]["trust_level"] == "trusted"
+    assert "time" not in data.get("mcp_servers", {})
+
+
+def test_apply_invariant_violation_fails_closed(
+    config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    backup = tmp_path / "backups"
+    original = config.read_bytes()
+    monkeypatch.syspath_prepend(str(_SCRIPT.parent))
+    import codex_config_hygiene as mod
+
+    def corrupt(text: str) -> tuple[str, list[str]]:
+        return text.replace('model_reasoning_effort = "high"', 'model_reasoning_effort = "low"'), ["time"]
+
+    monkeypatch.setattr(mod, "strip_broken_tables", corrupt)
+    rc = mod.main(["--config", str(config), "--apply", "--json", "--backup-dir", str(backup)])
+    assert rc == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["read_back_ok"] is False and report["backup"] is None
+    assert config.read_bytes() == original
+    assert not backup.exists()
+
+
+def test_secret_heuristic_token_boundaries(tmp_path: Path) -> None:
+    secrets = {
+        "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-fake",
+        "OPENAI_API_KEY": "sk-openai-fake",
+        "MY_SECRET": "secret-fake",
+        "DB_PASSWORD": "password-fake",
+        "AUTH_TOKEN": "auth-token-fake",
+    }
+    lines = ['cli_auth_credentials_store = "file"', 'NODE_TLS_REJECT_UNAUTHORIZED = "0"']
+    lines += [f'{k} = "{v}"' for k, v in secrets.items()]
+    cfg = tmp_path / "c.toml"
+    cfg.write_text("\n".join(lines), encoding="utf-8")
+    proc = _run(cfg, "--check", "--json")
+    assert proc.returncode == 1, proc.stderr
+    report = json.loads(proc.stdout)
+    assert sorted(report["plaintext_secrets"]) == sorted(secrets)
+    assert all(v not in proc.stdout + proc.stderr for v in secrets.values())

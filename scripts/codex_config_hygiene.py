@@ -14,13 +14,13 @@ from pathlib import Path
 from typing import Any
 
 BROKEN_MCP_SERVERS = ("time", "fetch", "git", "openaiDeveloperDocs", "computer-use")
-SECRET_MARKERS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "AUTH")
+SECRET_TOKENS = frozenset({"TOKEN", "SECRET", "PASSWORD", "PASSWD", "APIKEY", "OAUTH", "BEARER", "KEY"})  # границы токенов: KEYRING ≠ KEY
 DEFAULT_CONFIG = Path.home() / ".codex" / "config.toml"
 DEFAULT_BACKUP_DIR = Path.home() / "work" / "backups" / "codex-hygiene"
 _NAME = r"(?:\"([^\"]*)\"|'([^']*)'|([A-Za-z0-9_-]+))"
 _HEADER_RE = re.compile(r"^\s*\[\s*mcp_servers\s*\.\s*" + _NAME + r"\s*(?:\.[^\]]*)?\]\s*(?:#.*)?$")
 _DOTTED_RE = re.compile(r"^\s*mcp_servers\s*\.\s*" + _NAME + r"\s*[.=]")
-_ANY_HEADER_RE = re.compile(r"^\s*\[{1,2}[^\]]*\]{1,2}\s*(?:#.*)?$")
+_ANY_HEADER_RE = re.compile(r"^\s*\[{1,2}(?:\"(?:\\.|[^\"\\])*\"|'[^']*'|[^\]])*\]{1,2}\s*(?:#.*)?$")
 
 
 def _secret_paths(node: Any, prefix: str = "") -> list[str]:
@@ -29,7 +29,7 @@ def _secret_paths(node: Any, prefix: str = "") -> list[str]:
     if isinstance(node, dict):
         for key, value in node.items():
             path = f"{prefix}.{key}" if prefix else str(key)
-            if isinstance(value, str) and value and any(m in str(key).upper() for m in SECRET_MARKERS):
+            if isinstance(value, str) and value and any(t in SECRET_TOKENS for t in re.split(r"[^A-Z0-9]+", str(key).upper())):
                 found.append(path)
             found.extend(_secret_paths(value, path))
     elif isinstance(node, list):
@@ -134,23 +134,38 @@ def _atomic_write(path: Path, text: str) -> None:
         raise
 
 
+def _expected_after(before: dict[str, Any]) -> dict[str, Any]:
+    """Копия before без сломанных MCP-секций; опустевший mcp_servers не ожидается (before не мутируется)."""
+    mcp = before.get("mcp_servers")
+    kept = {k: v for k, v in mcp.items() if k not in BROKEN_MCP_SERVERS} if isinstance(mcp, dict) else None
+    extra = {"mcp_servers": kept} if kept or (isinstance(mcp, dict) and not mcp) else {}
+    return {k: v for k, v in before.items() if k != "mcp_servers"} | extra
+
+
 def _apply(args: argparse.Namespace, raw: bytes, report: dict[str, Any]) -> int:
     cleaned, removed = strip_broken_tables(raw.decode("utf-8"))
+    if not removed:
+        report.update(backup=None, read_back_ok=True)
+        return 0
+    report["removed"] = removed
+    expected = _expected_after(tomllib.loads(raw.decode("utf-8")))
     try:
-        tomllib.loads(cleaned)  # валидация нового текста ДО записи
+        if tomllib.loads(cleaned) != expected:
+            print("error: инварианты очистки нарушены: файл не изменён", file=sys.stderr)
+            return 2
     except tomllib.TOMLDecodeError as exc:
         print(f"error: результат очистки невалиден: {exc}", file=sys.stderr)
         return 2
     report["backup"] = str(_write_backup(raw, args.backup_dir))
-    report["removed"] = removed
-    report["read_back_ok"] = True
-    if removed:
-        _atomic_write(args.config, cleaned)
-        after = tomllib.loads(args.config.read_bytes().decode("utf-8"))
-        audit = _audit(after)
-        if audit["mcp_broken_present"] or audit["mcp_working"] != report["mcp_working"]:
-            print("error: read-back: состав MCP-секций изменился недопустимо", file=sys.stderr)
+    _atomic_write(args.config, cleaned)
+    try:
+        if tomllib.loads(args.config.read_bytes().decode("utf-8")) != expected:
+            print("error: read-back: содержимое не совпадает с ожидаемым", file=sys.stderr)
             return 2
+    except (OSError, ValueError) as exc:
+        print(f"error: read-back не удался: {exc}", file=sys.stderr)
+        return 2
+    report["read_back_ok"] = True
     return 0
 
 
@@ -191,16 +206,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     report: dict[str, Any] = {"config": str(args.config), "mode": "apply" if args.apply else "check"}
     report.update(_audit(data))
-    rc = 0
     if args.apply:
         report.update(removed=[], backup=None, read_back_ok=False)
-        rc = _apply(args, raw, report)
+    rc = _apply(args, raw, report) if args.apply else 0
     _emit(report, args.as_json)
     if rc:
         return rc
-    if not args.apply and (report["mcp_broken_present"] or report["plaintext_secrets"]):
-        return 1
-    return 0
+    return 1 if not args.apply and (report["mcp_broken_present"] or report["plaintext_secrets"]) else 0
 
 
 if __name__ == "__main__":
