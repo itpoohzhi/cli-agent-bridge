@@ -141,9 +141,14 @@ def _format_head(report: Mapping[str, Any]) -> str:
     if isinstance(sources, list) and sources:
         src += "\nFiles: " + ", ".join(str(x) for x in sources)
     uncached = s.get("uncached_prompt_tokens", ua.compute_uncached_prompt_tokens(s.get("prompt_tokens"), s.get("cached_tokens")))
+    usage_present_part = (
+        f" usage_present={s['usage_present_requests']}/{s.get('ok_requests', 0)}"
+        if "usage_present_requests" in s
+        else ""
+    )
     line = (
         f"Summary: requests={s.get('total_requests', 0)} ok={s.get('ok_requests', 0)} "
-        f"err={s.get('error_requests', 0)} prompt={s.get('prompt_tokens', 0)} "
+        f"err={s.get('error_requests', 0)}{usage_present_part} prompt={s.get('prompt_tokens', 0)} "
         f"completion={s.get('completion_tokens', 0)} cached={s.get('cached_tokens', 0)} "
         f"({float(s.get('cache_hit_pct') or 0.0):.2f}%) cache_creation={s.get('cache_creation_tokens', 0)} "
         f"uncached={uncached} reasoning={s.get('reasoning_tokens', 0)} total={s.get('total_tokens', 0)}"

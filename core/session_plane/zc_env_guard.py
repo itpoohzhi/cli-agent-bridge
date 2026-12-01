@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import stat
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -115,6 +116,22 @@ def _is_allowed_codex_arg0_symlink(item: Path, home: Path) -> bool:
         return False
 
 
+def _is_allowed_muse_keychains_symlink(item: Path, home: Path) -> bool:
+    """Fail-closed allowlist macOS Keychains-симлинка Muse (`home/Library/Keychains -> ~/Library/Keychains`)."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        if item.relative_to(home).parts != ("home", "Library", "Keychains"):
+            return False
+        lib_dir = home / "home" / "Library"
+        if (home / "home").is_symlink() or lib_dir.is_symlink() or not lib_dir.is_dir():
+            return False
+        expected = (Path.home() / "Library" / "Keychains").resolve(strict=True)
+        return item.resolve(strict=True) == expected
+    except (OSError, ValueError):
+        return False
+
+
 def verify_zc_slot_home(home_dir: Path, *, base_root: Path | None = None) -> tuple[bool, str]:
     """Проверяет владельца, права, containment и отсутствие утечек в HOME."""
     try:
@@ -130,7 +147,9 @@ def verify_zc_slot_home(home_dir: Path, *, base_root: Path | None = None) -> tup
         for current, dirs, files in os.walk(home, topdown=False, followlinks=False):
             for name in (*dirs, *files):
                 item = Path(current) / name
-                if item.is_symlink() and not _is_allowed_codex_arg0_symlink(item, home):
+                if item.is_symlink() and not (
+                    _is_allowed_codex_arg0_symlink(item, home) or _is_allowed_muse_keychains_symlink(item, home)
+                ):
                     return False, "symlink_detected"
                 if item.name.lower() == "history.jsonl" or (item.name.lower().startswith("mcp") and item.name.lower().endswith(".json")):
                     return False, "forbidden_file"

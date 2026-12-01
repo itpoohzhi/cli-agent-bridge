@@ -189,6 +189,7 @@ def build_muse_env(
         zc_home = prepare_muse_zero_canon_home(
             trusted_env.get("HOME") or str(Path.home()), zero_canon_home, source_xdg_config=trusted_env.get("XDG_CONFIG_HOME")
         )
+        write_atomic_0600(zc_home / ".zc-muse-ready", b"1\n")
         env["HOME"], env["XDG_CONFIG_HOME"], env["BRIDGE_ZERO_CANON"] = str(zc_home), str(zc_home / ".config"), "1"
     elif clean_cli_home_enabled(trusted_env):
         clean_home = prepare_muse_zero_canon_home(
