@@ -34,6 +34,11 @@ EXPECTED_EFFORTS = {
     rcc.SOL_MODEL_ID: list(rcc.SOL_EFFORTS),
     rcc.TERRA_MODEL_ID: list(rcc.TERRA_EFFORTS),
 }
+# REQ-002: канонический default_effort каталога Codex — low (явные high/max допустимы).
+EXPECTED_DEFAULT_EFFORT = {
+    rcc.SOL_MODEL_ID: "low",
+    rcc.TERRA_MODEL_ID: "low",
+}
 
 
 def root_fleet() -> dict[str, Any]:
@@ -56,6 +61,7 @@ def test_codex_backend_is_stdio_resident_with_v2_route_in_fleet() -> None:
         model = models[model_id]
         assert model["backend"] == "codex"
         assert model["efforts"] == EXPECTED_EFFORTS[model_id]
+        assert model["default_effort"] == EXPECTED_DEFAULT_EFFORT[model_id]
         assert model["context_window"] == EXPECTED_CONTEXT[model_id]
         assert model["max_tokens"] == 128_000
 
@@ -74,6 +80,8 @@ def test_versioned_resident_v2_and_passthrough_routes_are_strictly_separated() -
     terra_cap = primary.capability_for(rcc.TERRA_MODEL_ID)
     assert sol_cap is not None and sol_cap.safe_input_tokens == 200_000
     assert terra_cap is not None and terra_cap.safe_input_tokens == 340_000
+    assert sol_cap.default_effort == EXPECTED_DEFAULT_EFFORT[rcc.SOL_MODEL_ID]
+    assert terra_cap.default_effort == EXPECTED_DEFAULT_EFFORT[rcc.TERRA_MODEL_ID]
     assert passthrough.is_passthrough is True
     assert passthrough.enabled is False
     assert passthrough.zero_canon_attested is False
@@ -206,10 +214,11 @@ def test_deepseek_canonical_owner_is_neuralwatt_not_local_go_fixture() -> None:
     assert model["routing"]["legacy_backend"] == "neuralwatt"
     assert model["routing"]["disabled_backend"] == "neuralwatt"
     routes = {route["backend"]: route["weight"] for route in model["routing"]["routes"]}
+    # deepseek-direct отключён в манифесте (enabled: false): компилятор маршрутов
+    # включает только enabled-провайдеров, поэтому резерв представлен opencode-go.
     assert routes == {
         "neuralwatt": 100,
         "opencode-go": 0,
-        "deepseek-direct": 0,
     }
     registry = AdapterRegistry.from_fleet(catalog, ADAPTER_KINDS, lambda: catalog)
     try:

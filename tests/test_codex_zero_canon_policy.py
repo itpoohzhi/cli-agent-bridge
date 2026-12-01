@@ -38,7 +38,7 @@ def test_effort_matrix_immutable_and_rejects_unsupported_without_clamp() -> None
         pol.CODEX_EFFORT_MATRIX[SOL] = ("high",)  # type: ignore[index]
 
     assert pol.validate_codex_model_effort("GPT-6.1-SOL", "MAX") == (SOL, "max")
-    assert pol.validate_codex_model_effort(TERRA, None) == (TERRA, "high")
+    assert pol.validate_codex_model_effort(TERRA, None) == (TERRA, "low")
     with pytest.raises(PERR, match="Effort required"):
         pol.validate_codex_model_effort(TERRA, None, default_if_missing=False)
 
@@ -231,7 +231,7 @@ def test_secret_redaction_and_fs_nofollow_gigarc(tmp_path: Path) -> None:
 
 
 def test_gpt62_sol_fail_closed_and_sol61_zero_canon_attestation() -> None:
-    """gpt-6.2-sol RETIRED 27.11.2026: прямой запрос — FAIL CLOSED; gpt-6.1-sol остаётся на high/max."""
+    """gpt-6.2-sol RETIRED 27.11.2026: прямой запрос — FAIL CLOSED; gpt-6.1-sol: default low (REQ-002), явные high/max допустимы."""
     assert "gpt-6.2-sol" not in pol.CODEX_EFFORT_MATRIX
     assert "gpt-6.2-sol" not in pol.CODEX_DEFAULT_EFFORTS
     with pytest.raises(PERR) as gone:
@@ -239,7 +239,7 @@ def test_gpt62_sol_fail_closed_and_sol61_zero_canon_attestation() -> None:
     assert gone.value.http_status == 400
     for eff in ("low", "medium", "high", "xhigh", "max"):
         assert pol.validate_codex_model_effort("gpt-6.1-sol", eff) == ("gpt-6.1-sol", eff)
-    assert pol.validate_codex_model_effort("gpt-6.1-sol", None) == ("gpt-6.1-sol", "high")
+    assert pol.validate_codex_model_effort("gpt-6.1-sol", None) == ("gpt-6.1-sol", "low")
     with pytest.raises(PERR) as exc:
         pol.validate_codex_model_effort("gpt-6.1-sol", "ultra")
     assert exc.value.http_status == 400
