@@ -1025,7 +1025,11 @@
       },
       "params": {
         "effort_field": "reasoning_effort",
-        "effort_map": {},
+        "effort_map": {
+          "off": {
+            "reasoning_effort": "none"
+          }
+        },
         "adaptive_whitelist": [
           "reasoning_effort"
         ],
@@ -1805,6 +1809,7 @@
       "backend": "opencode-go-claude",
       "name": "Claude Haiku 5.5 (OpenCode Go georouter)",
       "efforts": [
+        "off",
         "low",
         "medium",
         "high"

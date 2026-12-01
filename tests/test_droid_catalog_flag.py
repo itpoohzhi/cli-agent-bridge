@@ -25,7 +25,7 @@ _LMH = ("low", "medium", "high")
 # Эталон — актуальный fleet.json: без хардкодов моделей/алиасов, только инварианты droid_off.
 BASE_NAMES = {"gemini-3.8-flash": "Gemini 3.8 Flash (AGY bridge)"}
 BASE_DROID_BACKEND = dict(kind="droid", enabled=False, owned_by="factory-droid", max_concurrent=64)
-ALIAS_COUNT = 67  # число алиасов fleet.json; droid_off их не трогает
+ALIAS_COUNT = 78  # число алиасов fleet.json; droid_off их не трогает
 DROID_ONLY = frozenset({"claude-sonnet-5-5-droid", "gemini-3.8-flash-droid", "gpt-6.1-sol-droid"})
 
 
@@ -146,7 +146,7 @@ class DroidCatalogFlagTest(unittest.TestCase):
         raw = raw_fleet()
         gated = effective(apply_droid_catalog_gate(raw, enabled=False)["models"])
         self.assertEqual(gated, base_effective(raw))
-        self.assertEqual(gated["claude-haiku-5-5"][1:], (_LMH, "low"))
+        self.assertEqual(gated["claude-haiku-5-5"][1:], (("off",) + _LMH, "low"))
         self.assertEqual(gated["claude-opus-5-5"], effective(raw["models"])["claude-opus-5-5"])
 
     def test_load_fleet_off_matches_base_effective_catalog(self) -> None:
