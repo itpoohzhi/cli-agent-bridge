@@ -60,6 +60,7 @@ def test_keyed_muse_zero_canon_home_reuses_without_errno17_and_blocks_dirty(
     monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(tmp_path / "none.json"))
     monkeypatch.setenv("BRIDGE_MUSE_STATIC_ZC_CWD_ENABLED", "true")
     monkeypatch.setenv("BRIDGE_MUSE_STATIC_ZC_CWD_PATH", str(tmp_path / "muse-static-cwd"))
+    monkeypatch.setattr(zc_env_guard, "_FORBIDDEN_ROOTS", frozenset())
     monkeypatch.setattr(zc_env_guard, "DEFAULT_ZC_SLOTS_ROOT", tmp_path / "zc-slots")
 
     driver = MuseMspDriver()
