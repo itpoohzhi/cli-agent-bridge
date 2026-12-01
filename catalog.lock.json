@@ -1,7 +1,7 @@
 {
   "compiled_at": "2026-11-30T09:02:16+0300",
   "compiler_version": 1,
-  "fleet_sha256": "e743eeb9e3e8eb99c439c3eef7b2dd9cc8a48765e791619e3fe1b89d8cbb497f",
+  "fleet_sha256": "64cce35202d2ec9b967902d07f684bc03e2ea5e4f1da0471716c0293d9d33664",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
