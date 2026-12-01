@@ -149,11 +149,11 @@ def test_fleet_aliases_all_register_without_floor_violation(caplog: pytest.LogCa
     with caplog.at_level(logging.WARNING, logger="core.effort_policy"):
         specs = catalog_effort_specs(models, aliases)
     pinned = {a for a, (base, _) in aliases.items() if models.get(base, {}).get("efforts")}
-    assert len(aliases) == 67 and pinned <= specs.keys()
+    assert len(aliases) == 78 and pinned <= specs.keys()
     assert not [r for r in caplog.records if "alias skipped" in r.getMessage()]
     assert {a: specs[a].efforts for a in pinned} == {a: (aliases[a][1],) for a in pinned}
 
 
 def test_fleet_haiku_keeps_declared_efforts() -> None:
     haiku = next(m for m in _fleet()["models"] if m["id"] == "claude-haiku-5-5")
-    assert (haiku["efforts"], haiku["default_effort"]) == (["low", "medium", "high"], "low")
+    assert (haiku["efforts"], haiku["default_effort"]) == (["off", "low", "medium", "high"], "low")
