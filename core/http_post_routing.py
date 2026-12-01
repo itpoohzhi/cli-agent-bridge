@@ -72,6 +72,12 @@ def prepare_route_request(request: dict[str, Any], selected_model: dict[str, Any
     prepared = {**(params if isinstance(params, dict) else {}), **request}
     prepared.pop("transport_seed", None)
     prepared["model"] = resolve_target_model(selected_model, canonical_id)
+    route_cap = selected_model.get("max_tokens")
+    if isinstance(route_cap, int) and not isinstance(route_cap, bool) and route_cap > 0:
+        for tok_key in ("max_tokens", "max_completion_tokens"):
+            val = prepared.get(tok_key)
+            if isinstance(val, int) and not isinstance(val, bool) and val > route_cap:
+                prepared[tok_key] = route_cap
     options = PassthroughOptions(alias_effort=alias_effort if request.get("reasoning_effort") is None else None, effort_on=effort_on)
     prepared, _ = prepare_passthrough_request(prepared, selected_model, canonical_id, options)
     return prepared

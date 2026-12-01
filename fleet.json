@@ -297,6 +297,31 @@
       "backend": "neuralwatt-flex",
       "effort": "max"
     },
+    "deepseek-v4.1-flash-speed-off": {
+      "backend_id": "deepseek-v4.1-flash-speed",
+      "backend": "neuralwatt-speed",
+      "effort": "off"
+    },
+    "deepseek-v4.1-flash-speed-low": {
+      "backend_id": "deepseek-v4.1-flash-speed",
+      "backend": "neuralwatt-speed",
+      "effort": "low"
+    },
+    "deepseek-v4.1-flash-speed-high": {
+      "backend_id": "deepseek-v4.1-flash-speed",
+      "backend": "neuralwatt-speed",
+      "effort": "high"
+    },
+    "deepseek-v4.1-flash-speed-xhigh": {
+      "backend_id": "deepseek-v4.1-flash-speed",
+      "backend": "neuralwatt-speed",
+      "effort": "xhigh"
+    },
+    "deepseek-v4.1-flash-speed-max": {
+      "backend_id": "deepseek-v4.1-flash-speed",
+      "backend": "neuralwatt-speed",
+      "effort": "max"
+    },
     "glm-5.3-flex-low": {
       "backend_id": "glm-5.3-flex",
       "backend": "neuralwatt-flex",
@@ -454,11 +479,58 @@
     "note": "резерв байт по заявленному Content-Length ДО чтения тела; семафор исполнения (128) и TCP backlog лимитами HTTP-обработчиков и памяти не считаются"
   },
   "backends": {
+    "neuralwatt-speed": {
+      "kind": "passthrough",
+      "enabled": true,
+      "owned_by": "neuralwatt-speed",
+      "max_concurrent": 5,
+      "base_url": "http://127.0.0.1:10830/neuralwatt/v1",
+      "api_key_env": "NEURALWATT_API_KEY",
+      "failover_statuses": [
+        402,
+        403,
+        429,
+        503
+      ],
+      "failover_error_types": [
+        "permission_error",
+        "credit_exhausted",
+        "payment_required",
+        "rate_limit_error"
+      ],
+      "failover_message_markers": [
+        "credit",
+        "quota",
+        "payment",
+        "insufficient",
+        "rate limit",
+        "concurrency",
+        "overloaded"
+      ],
+      "failover_pool": "neuralwatt-speed",
+      "failover_pool_label": "NeuralWatt Speed",
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {
+          "off": {
+            "reasoning_effort": "none"
+          }
+        },
+        "adaptive_whitelist": [
+          "reasoning_effort",
+          "temperature",
+          "top_p"
+        ],
+        "strip_always": [
+          "thinking"
+        ]
+      }
+    },
     "neuralwatt": {
       "kind": "passthrough",
       "enabled": true,
       "owned_by": "neuralwatt",
-      "max_concurrent": 10,
+      "max_concurrent": 8,
       "base_url": "http://127.0.0.1:10830/neuralwatt/v1",
       "api_key_env": "NEURALWATT_API_KEY",
       "failover_statuses": [
@@ -1160,6 +1232,57 @@
   },
   "models": [
     {
+      "id": "deepseek-v4.1-flash-speed",
+      "backend": "neuralwatt-speed",
+      "name": "DeepSeek V4.1 Flash Speed (NeuralWatt)",
+      "efforts": [
+        "off",
+        "low",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": "xhigh",
+      "context_window": 1048560,
+      "max_tokens": 393216,
+      "images": {
+        "cli_registry": "explicit_supported",
+        "status": "unverified"
+      },
+      "routing": {
+        "algorithm": "weighted-sha256-v1",
+        "enabled": true,
+        "catalog_hash": "9d5eed36797a4bde388108fbc24b1d7f873e4993ef5b87267a362cd6a0771251",
+        "legacy_backend": "neuralwatt-speed",
+        "disabled_backend": "neuralwatt-speed",
+        "routes": [
+          {
+            "route_id": "neuralwatt",
+            "backend": "neuralwatt",
+            "weight": 0,
+            "priority": 5,
+            "upstream_model": "deepseek-v4.1-flash",
+            "max_tokens": 393216
+          },
+          {
+            "route_id": "neuralwatt-speed",
+            "backend": "neuralwatt-speed",
+            "weight": 100,
+            "priority": 4,
+            "max_tokens": 393216
+          },
+          {
+            "route_id": "opencode-go",
+            "backend": "opencode-go",
+            "weight": 0,
+            "priority": 10,
+            "upstream_model": "deepseek-v4.1-flash",
+            "max_tokens": 384000
+          }
+        ]
+      }
+    },
+    {
       "id": "deepseek-v4.1-flash",
       "backend": "neuralwatt",
       "name": "DeepSeek V4.1 Flash (NeuralWatt)",
@@ -1195,13 +1318,15 @@
             "route_id": "neuralwatt",
             "backend": "neuralwatt",
             "weight": 100,
-            "priority": 5
+            "priority": 5,
+            "max_tokens": 393216
           },
           {
             "route_id": "opencode-go",
             "backend": "opencode-go",
             "weight": 0,
-            "priority": 10
+            "priority": 10,
+            "max_tokens": 384000
           }
         ]
       }
@@ -1434,13 +1559,15 @@
             "route_id": "agy",
             "backend": "agy",
             "weight": 0,
-            "priority": 20
+            "priority": 20,
+            "max_tokens": 128000
           },
           {
             "route_id": "claude-p",
             "backend": "claude-p",
             "weight": 0,
-            "priority": 10
+            "priority": 10,
+            "max_tokens": 128000
           }
         ]
       }
@@ -1472,13 +1599,15 @@
             "route_id": "agy",
             "backend": "agy",
             "weight": 0,
-            "priority": 20
+            "priority": 20,
+            "max_tokens": 128000
           },
           {
             "route_id": "claude-p",
             "backend": "claude-p",
             "weight": 0,
-            "priority": 10
+            "priority": 10,
+            "max_tokens": 128000
           },
           {
             "route_id": "claude-p-bridge-http",
@@ -1567,25 +1696,29 @@
             "route_id": "dashscope-intl",
             "backend": "dashscope-intl",
             "weight": 100,
-            "priority": 10
+            "priority": 10,
+            "max_tokens": 65536
           },
           {
             "route_id": "dashscope-intl-k2",
             "backend": "dashscope-intl-k2",
             "weight": 0,
-            "priority": 11
+            "priority": 11,
+            "max_tokens": 65536
           },
           {
             "route_id": "dashscope-intl-k3",
             "backend": "dashscope-intl-k3",
             "weight": 0,
-            "priority": 12
+            "priority": 12,
+            "max_tokens": 65536
           },
           {
             "route_id": "dashscope-intl-k4",
             "backend": "dashscope-intl-k4",
             "weight": 0,
-            "priority": 13
+            "priority": 13,
+            "max_tokens": 65536
           }
         ]
       }
@@ -1617,25 +1750,29 @@
             "route_id": "dashscope-intl",
             "backend": "dashscope-intl",
             "weight": 100,
-            "priority": 10
+            "priority": 10,
+            "max_tokens": 65536
           },
           {
             "route_id": "dashscope-intl-k2",
             "backend": "dashscope-intl-k2",
             "weight": 0,
-            "priority": 11
+            "priority": 11,
+            "max_tokens": 65536
           },
           {
             "route_id": "dashscope-intl-k3",
             "backend": "dashscope-intl-k3",
             "weight": 0,
-            "priority": 12
+            "priority": 12,
+            "max_tokens": 65536
           },
           {
             "route_id": "dashscope-intl-k4",
             "backend": "dashscope-intl-k4",
             "weight": 0,
-            "priority": 13
+            "priority": 13,
+            "max_tokens": 65536
           }
         ]
       }
@@ -1831,7 +1968,8 @@
             "route_id": "claude-p",
             "backend": "claude-p",
             "weight": 0,
-            "priority": 10
+            "priority": 10,
+            "max_tokens": 128000
           },
           {
             "route_id": "claude-p-bridge-http",
@@ -1843,7 +1981,8 @@
             "route_id": "opencode-go-claude",
             "backend": "opencode-go-claude",
             "weight": 100,
-            "priority": 15
+            "priority": 15,
+            "max_tokens": 128000
           }
         ]
       }

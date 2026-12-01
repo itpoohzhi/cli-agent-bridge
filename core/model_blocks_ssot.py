@@ -26,7 +26,7 @@ _MSK = timezone(timedelta(hours=3))
 _TRANSPORTS = MappingProxyType({
     "agy": "agy", "agy-cli.sh": "agy", "agy.real": "agy", "muse": "muse", "muse-cli.sh": "muse",
     "opencode-go": "opencode-go", ":10830/go/v1": "opencode-go", ":10830/go": "opencode-go", ":10830": "opencode-go",
-    "opencode": "opencode", "neuralwatt-flex": "neuralwatt-flex",
+    "opencode": "opencode", "neuralwatt-speed": "neuralwatt-speed", "neuralwatt-flex": "neuralwatt-flex",
     "neuralwatt": "neuralwatt", ":10830/neuralwatt/v1": "neuralwatt", ":10830/neuralwatt": "neuralwatt",
     "dashscope-intl": "dashscope-intl", ":10830/sg-qwen": "dashscope-intl",
     "cloudru": "cloudru", ":10830/cloudru/v1": "cloudru", ":10830/cloudru": "cloudru",
@@ -40,6 +40,7 @@ MODEL_CLI_TRANSPORTS = (  # более специфичные префиксы �
     ("kimi-k3.1-pro-flex", ("opencode", "neuralwatt-flex")), ("kimi-", ("opencode", "dashscope-intl")),
     ("gigachat-", ("opencode", "cloudru")), ("glm-5.3-flex", ("opencode", "neuralwatt-flex")),
     ("glm-5.3-flash", ("neuralwatt", "opencode")), ("mimo-v2.6-pro-flex", ("opencode", "neuralwatt-flex")),
+    ("deepseek-v4.1-flash-speed", ("neuralwatt-speed", "neuralwatt", "opencode-go")),
     ("deepseek-v4.1-flash-flex", ("neuralwatt-flex",)), ("deepseek-", ("neuralwatt", "opencode-go")),
     ("claude-haiku-", ("opencode-go", "claude-p")), ("claude-", ("claude-p",)), ("muse-", ("muse",)),
     ("gpt-", ("codex",)), ("codex-", ("codex",)), ("openai/", ("codex",)), ("o1-", ("codex",)), ("o3-", ("codex",)), ("o4-", ("codex",)),
