@@ -1,7 +1,7 @@
 {
-  "compiled_at": "2026-11-30T09:02:16+0300",
+  "compiled_at": "2026-12-01T18:42:04+0300",
   "compiler_version": 1,
-  "fleet_sha256": "64cce35202d2ec9b967902d07f684bc03e2ea5e4f1da0471716c0293d9d33664",
+  "fleet_sha256": "da681ca9255c2cc2a550d0a32f6c824d45f7510fdc94444807f8abd9c96cb3a0",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
@@ -11,7 +11,7 @@
       "claude-p-bridge-http.yaml": "f3335d9ff465dd5790961de7db88f4ad520d8142a075766818952876db4d9a88",
       "claude-p.yaml": "8ac948e1049b2ca703b010f4f54a5bec01d334caf75fd805f54fef47561246f7",
       "cloudru.yaml": "0206cdabe31649ca6cd00a9f267e8c387732fd1e3b6e2de3c36cb458fecdc167",
-      "codex.yaml": "c40387b103ff2fd27fc738e09aecd7928defa3bf5dc6df220ac84821b2f2dbce",
+      "codex.yaml": "66f333ec768e0b8f926340f8e3144ed286a1e274dcb2b2694995c3035b6ae6dd",
       "dashscope-intl-k2.yaml": "a2094274c6e68140707cff55ebe2a5a9900251935e8cfe96319103e397392fc9",
       "dashscope-intl-k3.yaml": "5ae75195bc228384621e3b8be92c8205c73cda335450c76a111be2de8366413e",
       "dashscope-intl-k4.yaml": "817b95657f520d056498146bd4ac62e26fa0ca020a71f1317992cff86dd87527",
@@ -23,14 +23,14 @@
       "neuralwatt.yaml": "3aca362ff8300aa1097069b3a964f66575e261d527adba7ea3f8cef59f8f8624",
       "openai-key-2.yaml": "5560148e271de6a80d18dc9fb3da15ed4de3d443bb54d809efc09c912557026d",
       "openai-key-3.yaml": "7474cbd5cb076fbde24a87966b1d50a54c854f468e2ff139b7b1deb9fb295894",
-      "opencode-go-claude.yaml": "12bb2ef18d323da07bfde930af6163b37fc1eefddabb2f4b15ac72002513e89f",
+      "opencode-go-claude.yaml": "0630809fc9de6cddad2bdca35fd666b0770bb46843d12735e98a2c93ed112c03",
       "opencode-go-sub1.yaml": "cfec5e987e81f50f9e2f1db08296d7b39ce6a91c53f1ff09d52f34a31a2d9913",
       "opencode-go-sub2.yaml": "a0a9a852f7751c54d875ebb71e526a585b263e85bebd9cb9d2533f3fdb5faea7",
       "opencode-go.yaml": "8e7f64d822d952b9d659efba931b92d7667b2a44500f3498e7cc2721073979bb",
       "opencode-resident.yaml": "1e5de215d4a21aaaa3141f8d39fbd7fcc1fe4a71359e8b623d2a3e972ee1084b",
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636"
     },
-    "manifests_sha256": "30e6f84f331bc43c8900764e6fecae14507499367da9b49b6466a230bcc27e15"
+    "manifests_sha256": "759961615eafa5f6e8f026c343d54ef4a073a9fbbbdaf7006332b4170b9a8ccb"
   },
   "models": {
     "beam-free": {

@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from core import defaults as D
+from core.codex_auth_metadata import get_codex_auth_metadata
 from core.hash_dual_run import apply_hash_telemetry_defaults, begin_hash_mismatch_scope
 from core.http_accept import attach_admission_telemetry
 from core.telemetry_usage import extract_usage, tail_limit
@@ -247,6 +248,7 @@ class TelemetryHooksMixin:
         srv, headers, address = self._telemetry_srv_optional(), self.headers, self.client_address
         backends = getattr(srv, "BACKENDS", {}) if srv is not None else {}
         backend_id, route_mode = as_str(meta.get("backend_id")), as_str(meta.get("route_mode"))
+        account_id, plan = get_codex_auth_metadata() if backend_id == "codex" else (None, None)
         target, egress = resolve_backend_topology(backends, backend_id, route_mode) if backend_id else (None, None)
         auth, usage, trace, sid = as_str(header_value(headers, "Authorization")), finalize_event_usage(meta), getattr(self, "_trace", None), self._subagent_id()
         role_hdr = srv._bridge_env("SUBAGENT_ROLE_HEADER", "X-Subagent-Role") if srv is not None else "X-Subagent-Role"
@@ -262,7 +264,7 @@ class TelemetryHooksMixin:
             "outbound_target": target, "egress_proxy": egress, "queue_ms": self._req_queue_ms,
             "ttfb_ms": self._req_ttfb_ms, "total_ms": (time.monotonic() - first_truthy(self._req_started_mono, default=0.0)) * 1000.0,
             "stream_chunks": self._req_stream_chunks, "response_bytes": self._req_bytes,
-            **extra, **meta, **usage, "subagent_role": role, "status_code": status,
+            "account_id": account_id, "plan": plan, **extra, **meta, **usage, "subagent_role": role, "status_code": status,
         }
 
     def _record_telemetry(self, client_gone: bool = False, **fields: Any) -> None:

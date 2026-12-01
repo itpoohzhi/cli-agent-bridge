@@ -1,4 +1,4 @@
-"""Рантайм стора телеметрии (RW-002..RW-005): ленивое открытие, kill-switch, O(1) горячий путь, устойчивость writer."""
+"""Рантайм стора телеметрии (RW-002..RW-005): ленивое открытие, kill-switch, O(1) горячий путь, устойчивость writer; REQ-003: auth-метаданные codex."""
 
 from __future__ import annotations
 
@@ -16,13 +16,12 @@ import pytest
 
 _TESTS = Path(__file__).resolve().parent
 _ROOT = _TESTS.parent
-for _p in (str(_TESTS), str(_ROOT)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+sys.path[:0] = [p for p in (str(_ROOT), str(_TESTS)) if p not in sys.path]
 
 import core.request_telemetry as rt  # noqa: E402
-from core import defaults, runtime_env  # noqa: E402
+from core import defaults, runtime_env, telemetry_hooks as th  # noqa: E402
 from core.request_telemetry import RequestTelemetryStore  # noqa: E402
+from core.telemetry_hooks import TelemetryHooksMixin  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -48,11 +47,9 @@ def test_default_is_disabled_and_lazy(tmp_path, telemetry_event):
 def test_import_server_has_no_side_effects(tmp_path):
     db = tmp_path / "import" / "t.duckdb"
     code = (
-        "import json, sys, threading, os\n"
-        f"sys.path.insert(0, {str(_ROOT)!r})\n"
-        "import server\n"
+        f"import json, sys, threading, os; sys.path.insert(0, {str(_ROOT)!r}); import server; "
         f"print(json.dumps([os.path.exists({str(db)!r}), os.path.exists({str(db.parent)!r}),"
-        " [t.name for t in threading.enumerate()], server.REQUEST_TELEMETRY._ready]))\n"
+        " [t.name for t in threading.enumerate()], server.REQUEST_TELEMETRY._ready]))"
     )
     env = {**os.environ, "BRIDGE_TELEMETRY_DB_PATH": str(db), "BRIDGE_TELEMETRY_ENABLED": "1"}
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120, check=True)
@@ -103,8 +100,7 @@ def test_dynamic_config_file_flag_controls_unpinned_store(tmp_path, monkeypatch,
         st.close()
 
 
-def test_record_request_is_o1_without_regex_env_or_config_reads(
-        tmp_path, telemetry_make_store, telemetry_event, monkeypatch):
+def test_record_request_is_o1_without_regex_env_or_config_reads(tmp_path, telemetry_make_store, telemetry_event, monkeypatch):
     st = telemetry_make_store(queue_maxsize=20000, name="o1")
     env_reads, rows = [], []
     monkeypatch.setattr(rt, "make_row", lambda *a, **k: rows.append(a))
@@ -135,11 +131,7 @@ def test_record_request_is_o1_without_regex_env_or_config_reads(
 def test_rejected_events_are_counted_not_swallowed(telemetry_store, telemetry_event, monkeypatch):
     assert telemetry_store.record_request(123) is False  # не Mapping: учтено, без тихого pass
     assert telemetry_store.get_telemetry_payload()["dropped_events"] == 1
-
-    def bad_row(*_a, **_k):
-        raise ValueError("bad")
-
-    monkeypatch.setattr(rt, "make_row", bad_row)
+    monkeypatch.setattr(rt, "make_row", lambda *a, **k: (_ for _ in ()).throw(ValueError("bad")))
     assert telemetry_store.record_request(telemetry_event()) is True
     assert telemetry_store.flush() == 0
     assert telemetry_store.get_telemetry_payload()["dropped_events"] == 2
@@ -171,9 +163,7 @@ def test_writer_survives_flush_errors_and_flushes_on_exit(telemetry_make_store, 
 
         def flaky(max_batches=None):
             calls.append(max_batches)
-            if len(calls) == 1:
-                raise RuntimeError("db hiccup")
-            return real_flush(max_batches)
+            return real_flush(max_batches) if len(calls) > 1 else (_ for _ in ()).throw(RuntimeError("db hiccup"))
 
         st.flush = flaky
         st._stop = SimpleNamespace(wait=lambda _t: next(ticks), set=lambda: None)
@@ -187,10 +177,8 @@ def test_writer_survives_flush_errors_and_flushes_on_exit(telemetry_make_store, 
 
 
 def test_close_flushes_queue_and_is_idempotent(tmp_path, telemetry_event):
-    st = RequestTelemetryStore(str(tmp_path / "cl" / "t.duckdb"), force_sqlite=True, autostart=True, enabled=True,
-                               flush_interval_ms=60000)
-    for i in range(5):
-        assert st.record_request(telemetry_event(request_id=f"c{i}"))
+    st = RequestTelemetryStore(str(tmp_path / "cl" / "t.duckdb"), force_sqlite=True, autostart=True, enabled=True, flush_interval_ms=60000)
+    assert all(st.record_request(telemetry_event(request_id=f"c{i}")) for i in range(5))
     thread = st._thread
     st.close()
     st.close()
@@ -201,8 +189,7 @@ def test_close_flushes_queue_and_is_idempotent(tmp_path, telemetry_event):
 def test_flush_respects_max_batches(telemetry_make_store, telemetry_event):
     st = telemetry_make_store(batch_size=2, name="mb")
     try:
-        for i in range(7):
-            st.record_request(telemetry_event(request_id=f"m{i}"))
+        [st.record_request(telemetry_event(request_id=f"m{i}")) for i in range(7)]
         assert (st.flush(max_batches=1), st._queue.qsize()) == (2, 5)
         assert (st.flush(max_batches=2), st._queue.qsize()) == (4, 1)
         assert (st.flush(), st._queue.qsize()) == (1, 0)
@@ -213,8 +200,7 @@ def test_flush_respects_max_batches(telemetry_make_store, telemetry_event):
 def test_prune_runs_under_continuous_load_and_errors_are_counted(telemetry_make_store, telemetry_event, monkeypatch):
     st = telemetry_make_store(batch_size=2, flush_max_batches=1, prune_interval_s=60.0, prune_retry_s=5.0, name="pl")
     try:
-        for i in range(20):
-            st.record_request(telemetry_event(request_id=f"p{i}"))
+        [st.record_request(telemetry_event(request_id=f"p{i}")) for i in range(20)]
         pruned = []
         real = st.prune
         st.prune = lambda: (pruned.append(1), real())[1]
@@ -241,16 +227,14 @@ def test_concurrent_writers_readers_and_close(telemetry_make_store, telemetry_ev
 
     def produce(n):
         try:
-            for i in range(200):
-                st.record_request(telemetry_event(request_id=f"r{n}-{i}"))
+            [st.record_request(telemetry_event(request_id=f"r{n}-{i}")) for i in range(200)]
         except Exception as err:  # noqa: BLE001
             errors.append(err)
 
     threads = [threading.Thread(target=produce, args=(n,)) for n in range(4)]
     [t.start() for t in threads]
     try:
-        for _ in range(100):
-            st.get_telemetry_payload()
+        [st.get_telemetry_payload() for _ in range(100)]
         [t.join() for t in threads]
     finally:
         st.close()
@@ -267,8 +251,7 @@ def test_queue_maxsize_is_never_zero(telemetry_make_store):
 
 
 def test_open_is_idempotent_and_starts_single_writer(tmp_path):
-    st = RequestTelemetryStore(str(tmp_path / "io" / "t.duckdb"), force_sqlite=True, autostart=True, enabled=True,
-                               flush_interval_ms=60000)
+    st = RequestTelemetryStore(str(tmp_path / "io" / "t.duckdb"), force_sqlite=True, autostart=True, enabled=True, flush_interval_ms=60000)
     try:
         assert st.ensure_open() and st._opened is True
         thread = st._thread
@@ -281,8 +264,7 @@ def test_open_is_idempotent_and_starts_single_writer(tmp_path):
 def test_tick_writes_queued_rows_without_waiting_for_empty_queue(telemetry_make_store, telemetry_event):
     st = telemetry_make_store(batch_size=2, flush_max_batches=1, name="tick")
     try:
-        for i in range(5):
-            st.record_request(telemetry_event(request_id=f"t{i}"))
+        [st.record_request(telemetry_event(request_id=f"t{i}")) for i in range(5)]
         st._tick()
         assert st._query("SELECT COUNT(*) AS n FROM bridge_requests")[0]["n"] == 2 and st._queue.qsize() == 3
         st._tick()
@@ -295,3 +277,21 @@ def test_window_is_clamped_and_nan_falls_back(telemetry_store):
     values = [telemetry_store._window(v) for v in (float("nan"), float("inf"), float("-inf"), -5, 1e12, "junk", None)]
     assert values == [24.0, 720.0, 0.1, 0.1, 720.0, 24.0, 24.0]
     assert [telemetry_store._limit(v) for v in (-1, 0, 10**9, "x", float("nan"))] == [1, 1, 500, 100, 100]
+
+
+@pytest.mark.parametrize(("backend", "expected", "called"), [
+    ("codex", ("acc-test-1", "business", ":10809 (xray UZ)"), True), ("agy", (None, None, "direct"), False)])
+def test_telemetry_event_auth_metadata_scoped_to_codex(tmp_path, monkeypatch, backend, expected, called):
+    """REQ-003: account_id/plan только для codex (мок, без боевого auth.json); effort и egress_proxy прокидываются."""
+    calls = []
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setattr(th, "get_codex_auth_metadata", lambda *a: calls.append(1) or ("acc-test-1", "business"))
+    monkeypatch.setenv("BRIDGE_TELEMETRY_BACKEND_TOPOLOGY_JSON", '{"codex": [":9889", ":10809 (xray UZ)"], "agy": [":9887", "direct"]}')
+    class H(TelemetryHooksMixin):
+        headers = {"User-Agent": "codex-cli/1.0"}
+        command, path, client_address = "POST", "/v1/chat/completions", ("127.0.0.1", 9999)
+        _trace = SimpleNamespace(request_id="req-auth-1")
+    h = H()
+    h.set_telemetry_sink(SimpleNamespace(is_enabled=lambda: True))
+    ev = h._telemetry_event({"backend_id": backend, "route_mode": "cli", "effort": "high"}, 200)
+    assert (ev["account_id"], ev["plan"], ev["egress_proxy"], ev["effort"], bool(calls)) == (*expected, "high", called)

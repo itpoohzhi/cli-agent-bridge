@@ -7052,7 +7052,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
     def _serve_json(self, ctx: dict) -> None:
         started = time.monotonic()
         self._response_status = 0
-        self._telemetry_meta(route_mode="cli", backend_id=ctx.get("backend"), model=ctx.get("model"), stream=False)
+        self._telemetry_meta(route_mode="cli", backend_id=ctx.get("backend"), model=ctx.get("model"), stream=False, effort=ctx.get("effort"))
         try:
             self._serve_json_body(ctx)
         finally:
@@ -7168,7 +7168,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
     def _serve_sse(self, ctx: dict) -> None:
         started = time.monotonic()
         self._response_status = 0
-        self._telemetry_meta(route_mode="cli", backend_id=ctx.get("backend"), model=ctx.get("model"), stream=True)
+        self._telemetry_meta(route_mode="cli", backend_id=ctx.get("backend"), model=ctx.get("model"), stream=True, effort=ctx.get("effort"))
         try:
             self._serve_sse_body(ctx)
         finally:

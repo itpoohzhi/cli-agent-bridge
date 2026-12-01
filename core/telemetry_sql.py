@@ -22,7 +22,8 @@ SCHEMA = (
     "total_tokens INTEGER, response_bytes BIGINT, reasoning_tokens INTEGER, usage_present BOOLEAN, "
     "usage_source VARCHAR, usage_missing_reason VARCHAR, cache_creation_tokens INTEGER, "
     "turn_id VARCHAR, canon_version VARCHAR, history_digest_prefix VARCHAR, "
-    "fallback_count INTEGER, retry_count INTEGER, hash_mismatch_count INTEGER, bridge_source VARCHAR"
+    "fallback_count INTEGER, retry_count INTEGER, hash_mismatch_count INTEGER, bridge_source VARCHAR, "
+    "effort VARCHAR, account_id VARCHAR, plan VARCHAR"
 )
 COLUMNS: tuple[tuple[str, str], ...] = tuple((n, t) for n, t in (part.split() for part in SCHEMA.split(", ")))
 NAMES = tuple(name for name, _ in COLUMNS)
@@ -40,6 +41,9 @@ MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("retry_count", "INTEGER"),
     ("hash_mismatch_count", "INTEGER"),
     ("bridge_source", "VARCHAR"),
+    ("effort", "VARCHAR"),
+    ("account_id", "VARCHAR"),
+    ("plan", "VARCHAR"),
 )
 _OK = "(status_code >= 200 AND status_code < 400)"
 _Q = "quantile_cont({}, {})"
@@ -221,6 +225,9 @@ def make_row(event: Mapping[str, Any], max_len: int | None = None, scan_len: int
     vals["usage_present"] = None if present is None else bool(present)
     vals["usage_source"] = first_truthy(vals["usage_source"], None)
     vals["usage_missing_reason"] = first_truthy(vals["usage_missing_reason"], None)
+    vals["effort"] = first_truthy(vals["effort"], None)
+    vals["account_id"] = first_truthy(vals["account_id"], None)
+    vals["plan"] = first_truthy(vals["plan"], None)
     return tuple(_coerce(typ, vals[name]) for name, typ in COLUMNS)
 
 

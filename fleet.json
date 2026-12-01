@@ -500,7 +500,6 @@
     },
     "agy": {
       "kind": "passthrough",
-      "trusted_tool_sanitizer": true,
       "enabled": true,
       "owned_by": "agy-bridge",
       "max_concurrent": 128,
@@ -532,24 +531,6 @@
         "effort_field": "none",
         "effort_map": {},
         "adaptive_whitelist": [
-          "thinking",
-          "temperature",
-          "top_p"
-        ],
-        "strip_always": []
-      }
-    },
-    "codex": {
-      "kind": "stdio_resident",
-      "enabled": true,
-      "owned_by": "openai-codex",
-      "max_concurrent": 10,
-      "wrapper": "codex app-server",
-      "params": {
-        "effort_field": "reasoning_effort",
-        "effort_map": {},
-        "adaptive_whitelist": [
-          "reasoning_effort",
           "thinking",
           "temperature",
           "top_p"
@@ -600,6 +581,24 @@
         "input_includes_cache": false
       }
     },
+    "codex": {
+      "kind": "stdio_resident",
+      "enabled": true,
+      "owned_by": "openai-codex",
+      "max_concurrent": 10,
+      "wrapper": "codex app-server",
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {},
+        "adaptive_whitelist": [
+          "reasoning_effort",
+          "thinking",
+          "temperature",
+          "top_p"
+        ],
+        "strip_always": []
+      }
+    },
     "dashscope-intl": {
       "kind": "passthrough",
       "enabled": true,
@@ -630,7 +629,21 @@
       ],
       "failover_pool": "dashscope-intl",
       "failover_pool_label": "Alibaba DashScope (SG)",
-      "api_key_ref": "file:~/.config/opencode/dashscope-intl.key"
+      "api_key_ref": "file:~/.config/opencode/dashscope-intl.key",
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {
+          "off": {
+            "reasoning_effort": "none"
+          }
+        },
+        "adaptive_whitelist": [
+          "reasoning_effort",
+          "temperature",
+          "top_p"
+        ],
+        "strip_always": []
+      }
     },
     "muse": {
       "kind": "stdio_resident",
@@ -738,7 +751,21 @@
       ],
       "failover_pool": "dashscope-intl",
       "failover_pool_label": "Alibaba DashScope (SG)",
-      "api_key_ref": "file:~/.config/opencode/dashscope-intl-k2.key"
+      "api_key_ref": "file:~/.config/opencode/dashscope-intl-k2.key",
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {
+          "off": {
+            "reasoning_effort": "none"
+          }
+        },
+        "adaptive_whitelist": [
+          "reasoning_effort",
+          "temperature",
+          "top_p"
+        ],
+        "strip_always": []
+      }
     },
     "opencode-go-sub1": {
       "kind": "passthrough",
@@ -825,7 +852,21 @@
       ],
       "failover_pool": "dashscope-intl",
       "failover_pool_label": "Alibaba DashScope (SG)",
-      "api_key_ref": "file:~/.config/opencode/dashscope-intl-k3.key"
+      "api_key_ref": "file:~/.config/opencode/dashscope-intl-k3.key",
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {
+          "off": {
+            "reasoning_effort": "none"
+          }
+        },
+        "adaptive_whitelist": [
+          "reasoning_effort",
+          "temperature",
+          "top_p"
+        ],
+        "strip_always": []
+      }
     },
     "opencode-go-sub2": {
       "kind": "passthrough",
@@ -912,7 +953,29 @@
       ],
       "failover_pool": "dashscope-intl",
       "failover_pool_label": "Alibaba DashScope (SG)",
-      "api_key_ref": "file:~/.config/opencode/dashscope-intl-k4.key"
+      "api_key_ref": "file:~/.config/opencode/dashscope-intl-k4.key",
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {
+          "off": {
+            "reasoning_effort": "none"
+          }
+        },
+        "adaptive_whitelist": [
+          "reasoning_effort",
+          "temperature",
+          "top_p"
+        ],
+        "strip_always": []
+      }
+    },
+    "claude-p-bridge-http": {
+      "kind": "passthrough",
+      "enabled": true,
+      "owned_by": "claude-p-bridge",
+      "max_concurrent": 10,
+      "base_url": "http://127.0.0.1:9881/v1",
+      "api_key_env": "CLAUDE_P_BRIDGE_KEY"
     },
     "neuralwatt-flex": {
       "kind": "passthrough",
@@ -1093,14 +1156,6 @@
         ],
         "strip_always": []
       }
-    },
-    "claude-p-bridge-http": {
-      "kind": "passthrough",
-      "enabled": true,
-      "owned_by": "claude-p-bridge",
-      "max_concurrent": 10,
-      "base_url": "http://127.0.0.1:9881/v1",
-      "api_key_env": "CLAUDE_P_BRIDGE_KEY"
     }
   },
   "models": [
@@ -1136,12 +1191,6 @@
         "legacy_backend": "neuralwatt",
         "disabled_backend": "neuralwatt",
         "routes": [
-          {
-            "route_id": "deepseek-direct",
-            "backend": "deepseek-direct",
-            "weight": 0,
-            "priority": 20
-          },
           {
             "route_id": "neuralwatt",
             "backend": "neuralwatt",
@@ -1441,6 +1490,22 @@
       }
     },
     {
+      "id": "gigachat-4-708b-a41",
+      "backend": "cloudru",
+      "name": "GigaChat 4 708B A41B (Cloud.ru)",
+      "efforts": [
+        "off",
+        "high"
+      ],
+      "default_effort": "high",
+      "context_window": 524288,
+      "max_tokens": 65536,
+      "images": {
+        "status": "unverified"
+      },
+      "upstream_model": "GigaChat/GigaChat-4-708B-A41"
+    },
+    {
       "id": "gpt-6.1-sol",
       "backend": "codex",
       "name": "GPT-6.1 Sol (Codex resident)",
@@ -1451,7 +1516,7 @@
         "xhigh",
         "max"
       ],
-      "default_effort": "high",
+      "default_effort": "low",
       "context_window": 272000,
       "max_tokens": 128000,
       "images": {
@@ -1467,7 +1532,7 @@
         "medium",
         "high"
       ],
-      "default_effort": "high",
+      "default_effort": "low",
       "context_window": 500000,
       "max_tokens": 128000,
       "images": {
@@ -2029,22 +2094,6 @@
       "images": {
         "status": "unverified"
       }
-    },
-    {
-      "id": "gigachat-4-708b-a41",
-      "backend": "cloudru",
-      "name": "GigaChat 4 708B A41B (Cloud.ru)",
-      "efforts": [
-        "off",
-        "high"
-      ],
-      "default_effort": "high",
-      "context_window": 524288,
-      "max_tokens": 65536,
-      "images": {
-        "status": "unverified"
-      },
-      "upstream_model": "GigaChat/GigaChat-4-708B-A41"
     }
   ]
 }

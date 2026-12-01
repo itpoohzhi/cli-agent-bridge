@@ -1,4 +1,4 @@
-"""Миграция схемы bridge_requests 29 -> 31 (reasoning_tokens, usage_present) и Fail-Open хук usage-лога."""
+"""Миграция схемы bridge_requests 29 -> 44 (аддитивные колонки) и Fail-Open хук usage-лога."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ try:  # DuckDB опционален: миграцию проверяем и на
 except Exception:  # noqa: BLE001 - любой сбой импорта = миграция проверяется только на sqlite3
     duckdb = None
 
-LEGACY_COLUMNS = COLUMNS[:-12]
+LEGACY_COLUMNS = COLUMNS[:-15]
 LEGACY_SCHEMA = ", ".join(f"{name} {typ}" for name, typ in LEGACY_COLUMNS)
 _LEGACY_INSERT = f"INSERT INTO bridge_requests VALUES ({', '.join('?' * len(LEGACY_COLUMNS))})"
 
@@ -72,14 +72,16 @@ def _check_migrated(store: RequestTelemetryStore) -> None:
 
 
 def test_schema_contract() -> None:
-    """Схема 41 колонка: новые строго в конце, прежние 29 не тронуты, разрезы дополнены аддитивно."""
-    assert len(NAMES) == 41
-    assert NAMES[-12:] == (
+    """Схема 44 колонки: новые строго в конце, прежние 29 не тронуты, разрезы дополнены аддитивно."""
+    assert len(NAMES) == 44
+    assert NAMES[-15:] == (
         "reasoning_tokens", "usage_present", "usage_source", "usage_missing_reason", "cache_creation_tokens",
         "turn_id", "canon_version", "history_digest_prefix",
         "fallback_count", "retry_count", "hash_mismatch_count", "bridge_source",
+        "effort", "account_id", "plan",
     )
-    assert NAMES[:-12] == tuple(name for name, _ in LEGACY_COLUMNS)
+    assert NAMES[:-15] == tuple(name for name, _ in LEGACY_COLUMNS)
+    assert len(LEGACY_COLUMNS) == 29
     assert MIGRATION_COLUMNS == (
         ("reasoning_tokens", "INTEGER"),
         ("usage_present", "BOOLEAN"),
@@ -93,6 +95,9 @@ def test_schema_contract() -> None:
         ("retry_count", "INTEGER"),
         ("hash_mismatch_count", "INTEGER"),
         ("bridge_source", "VARCHAR"),
+        ("effort", "VARCHAR"),
+        ("account_id", "VARCHAR"),
+        ("plan", "VARCHAR"),
     )
     assert "reasoning_tokens" not in LEGACY_SCHEMA
     for cols in (SUMMARY_COLS, MODEL_COLS, CLIENT_COLS):

@@ -20,7 +20,7 @@ CODEX_EFFORT_MATRIX: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType({
     "gpt-6.1-sol": ("low", "medium", "high", "xhigh", "max"),
     "gpt-6.1-terra": ("low", "medium", "high"),
 })
-CODEX_DEFAULT_EFFORTS: Final[Mapping[str, str]] = MappingProxyType({"gpt-6.1-sol": "high", "gpt-6.1-terra": "high"})
+CODEX_DEFAULT_EFFORTS: Final[Mapping[str, str]] = MappingProxyType({"gpt-6.1-sol": "low", "gpt-6.1-terra": "low"})
 STRICT_STRIPPED_REQUEST_KEYS: Final[frozenset[str]] = frozenset(
     "tools tool_choice emulate_tools functions function_call parallel_tool_calls".split()
 )

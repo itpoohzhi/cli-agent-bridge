@@ -1,7 +1,8 @@
-"""Контракт схемы DuckDB/sqlite3: named INSERT_SQL, legacy-34 миграции (включая перестановку колонок), видимость ошибок и sink-порт."""
+"""Контракт схемы DuckDB/sqlite3: named INSERT_SQL, legacy-миграции (включая перестановку колонок), поля effort/account_id/plan, usage-JSONL и sink-порт."""
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,32 +13,19 @@ import pytest
 import core.request_telemetry as rt
 from core.request_telemetry import RequestTelemetryStore
 from core.telemetry_hooks import TelemetryHooksMixin
-from core.telemetry_sql import COLUMNS, INSERT_SQL, MIGRATION_COLUMNS, NAMES, make_row
+from core.telemetry_sql import COLUMNS, INSERT_SQL, MIGRATION_COLUMNS, NAMES, SCHEMA, make_row, sanitize_scalar
 
-LEGACY_34_COLUMNS = COLUMNS[:-7]
+LEGACY_34_COLUMNS = COLUMNS[:-10]
 LEGACY_34_NAMES = tuple(name for name, _ in LEGACY_34_COLUMNS)
 REORDERED_34_COLUMNS = tuple(reversed(LEGACY_34_COLUMNS))
 
 
 def _rich_event(request_id: str = "req-rich", **overrides: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
-        "request_id": request_id,
-        "model": "claude-sonnet",
-        "backend_id": "agy",
-        "route_mode": "passthrough",
-        "status_code": 200,
-        "stream": True,
-        "prompt_tokens": 120,
-        "completion_tokens": 30,
-        "cached_tokens": 20,
-        "total_tokens": 150,
-        "usage_present": True,
-        "turn_id": "turn-42",
-        "canon_version": "v1",
-        "history_digest_prefix": "a1b2c3d4e5f6",
-        "fallback_count": 2,
-        "retry_count": 3,
-        "hash_mismatch_count": 1,
+        "request_id": request_id, "model": "claude-sonnet", "backend_id": "agy", "route_mode": "passthrough",
+        "status_code": 200, "stream": True, "prompt_tokens": 120, "completion_tokens": 30, "cached_tokens": 20,
+        "total_tokens": 150, "usage_present": True, "turn_id": "turn-42", "canon_version": "v1",
+        "history_digest_prefix": "a1b2c3d4e5f6", "fallback_count": 2, "retry_count": 3, "hash_mismatch_count": 1,
         "bridge_source": "hub-9882",
     }
     return {**base, **overrides}
@@ -52,14 +40,14 @@ def _make_store(
 
 
 def _seed_legacy_table(
-    db_path: Path, cols: tuple[tuple[str, str], ...], *, force_sqlite: bool
+    db_path: Path, cols: tuple[tuple[str, str], ...], *, force_sqlite: bool, request_id: str = "legacy-34"
 ) -> None:
     schema = ", ".join(f"{name} {typ}" for name, typ in cols)
     col_names = [name for name, _ in cols]
     row_map = dict(
         zip(
             NAMES,
-            make_row({"request_id": "legacy-34", "model": "m-old", "status_code": 200}),
+            make_row({"request_id": request_id, "model": "m-old", "status_code": 200}),
             strict=True,
         )
     )
@@ -80,21 +68,12 @@ def _seed_legacy_table(
 
 
 def test_insert_sql_is_explicitly_named_for_all_columns() -> None:
-    expected_cols = ", ".join(NAMES)
-    assert INSERT_SQL.startswith(
-        f"INSERT INTO bridge_requests ({expected_cols}) VALUES ("
-    )
-    assert len(LEGACY_34_COLUMNS) == 34
-    assert len(COLUMNS) == 41
-    assert [name for name, _ in MIGRATION_COLUMNS[-7:]] == [
-        "turn_id",
-        "canon_version",
-        "history_digest_prefix",
-        "fallback_count",
-        "retry_count",
-        "hash_mismatch_count",
-        "bridge_source",
-    ]
+    assert INSERT_SQL.startswith(f"INSERT INTO bridge_requests ({', '.join(NAMES)}) VALUES (")
+    assert (len(LEGACY_34_COLUMNS), len(COLUMNS)) == (34, 44)
+    assert (NAMES.count("egress_proxy"), SCHEMA.count("egress_proxy")) == (1, 1)
+    assert all(f in NAMES and f in SCHEMA and (f, "VARCHAR") in COLUMNS and (f, "VARCHAR") in MIGRATION_COLUMNS for f in ("effort", "account_id", "plan"))
+    assert [name for name, _ in MIGRATION_COLUMNS[-10:-3]] == "turn_id canon_version history_digest_prefix fallback_count retry_count hash_mismatch_count bridge_source".split()
+    assert [name for name, _ in MIGRATION_COLUMNS[-3:]] == ["effort", "account_id", "plan"]
 
 
 @pytest.mark.parametrize(
@@ -111,40 +90,20 @@ def test_fresh_table_named_insert_and_payload_fields(
     try:
         assert store.ensure_open() and store.engine == expected_engine
         assert store.record_request(_rich_event("req-1"))
-        assert store.record_request(
-            _rich_event(
-                "req-2",
-                turn_id="turn-43",
-                fallback_count=1,
-                retry_count=0,
-                hash_mismatch_count=2,
-            )
-        )
+        assert store.record_request(_rich_event("req-2", turn_id="turn-43", fallback_count=1, retry_count=0, hash_mismatch_count=2))
         assert store.flush() == 2
         payload = store.get_telemetry_payload()
-        assert (
-            payload["engine"],
-            payload["enabled"],
-            payload["disabled"],
-            payload["split_store"],
-        ) == (expected_engine, True, False, False)
+        assert (payload["engine"], payload["enabled"], payload["disabled"], payload["split_store"]) == (expected_engine, True, False, False)
         assert payload["usage_log_errors"] == 0
         assert payload["spool_status"]["enabled"] is False
         summary = payload["summary"]
-        assert (
-            summary["fallback_count"],
-            summary["retry_count"],
-            summary["hash_mismatch_count"],
-        ) == (3, 3, 3)
+        assert (summary["fallback_count"], summary["retry_count"], summary["hash_mismatch_count"]) == (3, 3, 3)
         by_id = {row["request_id"]: row for row in payload["recent_requests"]}
         assert by_id["req-1"]["turn_id"] == "turn-42"
         assert by_id["req-1"]["canon_version"] == "v1"
         assert by_id["req-1"]["history_digest_prefix"] == "a1b2c3d4e5f6"
         assert by_id["req-1"]["bridge_source"] == "hub-9882"
-        assert (by_id["req-2"]["turn_id"], by_id["req-2"]["hash_mismatch_count"]) == (
-            "turn-43",
-            2,
-        )
+        assert (by_id["req-2"]["turn_id"], by_id["req-2"]["hash_mismatch_count"]) == ("turn-43", 2)
     finally:
         store.close()
 
@@ -283,3 +242,42 @@ def test_legacy_sqlite_sibling_does_not_trigger_split_store_on_duckdb(
         assert store.get_telemetry_payload()["split_store"] is False
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("force_sqlite", [False, True], ids=["duckdb", "sqlite3"])
+def test_legacy_41_migration_adds_auth_fields_idempotently(tmp_path: Path, force_sqlite: bool) -> None:
+    """REQ-003: legacy-таблица без effort/account_id/plan мигрирует; старая строка NULL, новая обогащённая читается."""
+    if not force_sqlite:
+        pytest.importorskip("duckdb")
+    db_path = tmp_path / "db" / "legacy41.duckdb"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    _seed_legacy_table(db_path, COLUMNS[:-3], force_sqlite=force_sqlite, request_id="legacy-41")
+    store = _make_store(db_path, force_sqlite=force_sqlite)
+    try:
+        assert store.ensure_open()
+        assert store.record_request(_rich_event("enriched", effort="high", account_id="acc-test-1", plan="business", egress_proxy=":10809 (xray UZ)"))
+        assert store.flush() == 1
+        store._migrate_schema(store._con, store.engine)  # повторная миграция идемпотентна: колонки уже на месте
+        rows = {row["request_id"]: row for row in store.get_telemetry_payload()["recent_requests"]}
+        assert (rows["legacy-41"]["effort"], rows["legacy-41"]["account_id"], rows["legacy-41"]["plan"]) == (None, None, None)
+        assert (rows["enriched"]["effort"], rows["enriched"]["account_id"], rows["enriched"]["plan"], rows["enriched"]["egress_proxy"]) == ("high", "acc-test-1", "business", ":10809 (xray UZ)")
+    finally:
+        store.close()
+
+
+def test_usage_jsonl_carries_auth_fields_and_redacts_secrets(tmp_path: Path) -> None:
+    """REQ-003: usage.jsonl через стор/RotatingUsageLogWriter несёт effort/account_id/plan/egress_proxy; секреты редактируются."""
+    usage_path = tmp_path / "usage" / "usage.jsonl"
+    store = RequestTelemetryStore(str(tmp_path / "db" / "t.duckdb"), force_sqlite=True, autostart=False, enabled=True, usage_log_path=str(usage_path), usage_log_enabled=True)
+    try:
+        assert store.record_request(_rich_event("req-usage", effort="high", account_id="acc-test-1", plan="business", egress_proxy=":10809 (xray UZ)"))
+        assert store.record_request(_rich_event("Bearer sk-usage-secret-123456"))
+        assert store.flush() == 2 and store.usage_log_status()["enabled"] is True
+    finally:
+        store.close()
+    raw = usage_path.read_text(encoding="utf-8")
+    records = [json.loads(line) for line in raw.splitlines()]
+    enriched = next(r for r in records if r["request_id"] == "req-usage")
+    assert (enriched["effort"], enriched["account_id"], enriched["plan"], enriched["egress_proxy"]) == ("high", "acc-test-1", "business", ":10809 (xray UZ)")
+    assert "sk-usage-secret" not in raw and "[REDACTED]" in raw
+    assert sanitize_scalar("Bearer sk-usage-secret-123456") == "[REDACTED]"

@@ -13,7 +13,11 @@ from typing import Any
 from core import defaults as D
 from core.runtime_env import flag_enabled
 from core.telemetry_sql import sanitize_scalar
-from core.usage_schema import USAGE_LOG_FIELDS, resolve_usage_log_source_value
+from core.usage_schema import (
+    USAGE_LOG_FIELDS,
+    USAGE_LOG_V2_OPTIONAL_FIELDS,
+    resolve_usage_log_source_value,
+)
 
 
 @dataclass(frozen=True)
@@ -34,13 +38,21 @@ def _resolve_raw(row_map: Mapping[str, Any], field: str) -> Any:
 
 
 def row_to_usage_record(row_map: Mapping[str, Any]) -> dict[str, Any]:
-    """Преобразует строку телеметрии в словарь строго из allowlist-полей USAGE_LOG_FIELDS (18)."""
+    """Строка телеметрии -> словарь: 18 обязательных полей USAGE_LOG_FIELDS плюс присутствующие V2-опциональные.
+
+    V2-опциональное поле добавляется только если после sanitize_scalar значение не None;
+    отсутствующие/None-поля не попадают в запись (обратная совместимость с базовыми 18 ключами).
+    """
     record: dict[str, Any] = {}
     for field in USAGE_LOG_FIELDS:
         clean = sanitize_scalar(_resolve_raw(row_map, field))
         if field == "elapsed_ms" and isinstance(clean, float):
             clean = round(clean, 2)
         record[field] = clean
+    for field in USAGE_LOG_V2_OPTIONAL_FIELDS:
+        clean = sanitize_scalar(_resolve_raw(row_map, field))
+        if clean is not None:
+            record[field] = clean
     return record
 
 
