@@ -110,7 +110,7 @@ class RequestTelemetryStore(TelemetryReader):
         return (con, "duckdb", base) if con is not None else _sqlite(base)
 
     def _migrate_schema(self, con: Any, engine: str) -> None:
-        """Идемпотентно добавить миграционные колонки в конец legacy-таблицы (29 -> 31) в обоих движках."""
+        """Идемпотентно добавить миграционные колонки в конец legacy-таблицы до схемы SCHEMA в обоих движках."""
         if engine == "duckdb":
             for name, typ in MIGRATION_COLUMNS:
                 con.execute(f"ALTER TABLE bridge_requests ADD COLUMN IF NOT EXISTS {name} {typ}")

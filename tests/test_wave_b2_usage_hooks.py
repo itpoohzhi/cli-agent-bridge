@@ -58,8 +58,8 @@ def test_b2_role_and_sql_schema() -> None:
         _resolve_subagent_role("bad role!", None, None),
     )
     assert roles == ("answer-review", "answer-review-repair", "answer-review", "skeptic", None)
-    assert (len(NAMES), NAMES[-12:-7], MIGRATION_COLUMNS[:5]) == (
-        41,
+    assert (len(NAMES), NAMES[-15:-10], MIGRATION_COLUMNS[:5]) == (
+        44,
         ("reasoning_tokens", "usage_present", "usage_source", "usage_missing_reason", "cache_creation_tokens"),
         (
             ("reasoning_tokens", "INTEGER"), ("usage_present", "BOOLEAN"), ("usage_source", "TEXT"),
@@ -96,7 +96,7 @@ def test_claude_p_passthrough_tail_keeps_cache_creation() -> None:
 def test_old_sqlite_db_migrates_cache_creation_tokens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """OPEN-06: реальная sqlite БД без cache_creation_tokens мигрирует, строка с 200 читается обратно."""
     monkeypatch.delenv("BRIDGE_TELEMETRY_ENABLED", raising=False)
-    legacy_cols = COLUMNS[:-8]
+    legacy_cols = COLUMNS[:NAMES.index("cache_creation_tokens")]
     assert "cache_creation_tokens" not in dict(legacy_cols)
     base = str(tmp_path / "legacy.duckdb")
     con = sqlite3.connect(str(tmp_path / "legacy.sqlite3"))
