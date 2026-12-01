@@ -53,15 +53,15 @@ def test_neuralwatt_standard_100_percent_routing_and_failover_order() -> None:
     assert ds["context_window"] == 1048560
     assert ds["max_tokens"] == 393216
 
+    # deepseek-direct отключён в providers.d/deepseek-direct.yaml (enabled: false, Wave B3)
     routes = {r["backend"]: (r["weight"], r["priority"]) for r in ds["routing"]["routes"]}
     assert routes == {
         "neuralwatt": (100, 5),
         "opencode-go": (0, 10),
-        "deepseek-direct": (0, 20),
     }
     for i in range(100):
         order = list(route_order("deepseek-v4.1-flash", ds, f"seed-{i}"))
-        assert order == ["neuralwatt", "opencode-go", "deepseek-direct"]
+        assert order == ["neuralwatt", "opencode-go"]
 
     # Новые модели NeuralWatt Standard и Flex
     assert models_by_id["glm-5.3-flash"]["backend"] == "neuralwatt"
