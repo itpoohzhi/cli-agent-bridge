@@ -116,6 +116,31 @@ def _wrap_bridge_sse_writer(
     return cast(StreamSink, write)
 
 
+def _build_header_safe_keepalive(
+    handler: Any, writer: StreamSink | None
+) -> Callable[[], bool] | None:
+    """Emit raw SSE keepalives only on active streams after HTTP headers are sent."""
+    if not handler or writer is None:
+        return None
+
+    def _keepalive() -> bool:
+        if getattr(handler, "_client_write_dead", False):
+            return False
+        if not getattr(handler, "_headers_already_sent", False):
+            return True
+        output = getattr(handler, "wfile", None)
+        if not output:
+            return False
+        try:
+            output.write(b": keepalive\n\n")
+            output.flush()
+            return True
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return False
+
+    return _keepalive
+
+
 def _emulate_tools_setup(
     adapter: Any, ctx: TurnContext, writer: StreamSink | None, *, bridge: LiveToolStreamBridge | None = None
 ) -> tuple[StreamSink | None, Callable[[str], None] | None, Callable[[], bool] | None]:
@@ -125,16 +150,9 @@ def _emulate_tools_setup(
         if handler:
             setattr(handler, "close_connection", True)
 
-    def _keepalive() -> bool:
-        output = getattr(handler, "wfile", None)
-        if output:
-            output.write(b": keepalive\n\n")
-            output.flush()
-        return bool(output)
-
     raw_cap = adapter._config.max_turn_output_bytes
     max_bytes = max(1024, int(raw_cap if raw_cap else 4194304))
-    ka = _keepalive if handler else None
+    ka = _build_header_safe_keepalive(handler, writer)
     validator = getattr(ctx, "terminal_validator", None)
     if ctx.emulate_tools:
         active_bridge = bridge if bridge is not None else _build_tool_stream_bridge(ctx, writer)
