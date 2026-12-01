@@ -17,7 +17,6 @@ from core.runtime_env import env_bool, env_first
 from core.session_plane.zc_env_guard import (
     allocate_zc_slot_home,
     is_zero_canon_keyed_resident_enabled,
-    verify_zc_slot_home,
 )
 from core.stdio_resident.bridge_proxy_payload import BridgeProxyOptions as BridgeProxyOptions
 from core.stdio_resident.proxy_policy import (
@@ -50,7 +49,7 @@ from core.zc_static_cwd_and_source import (
     CODEX_PROTOCOLS as CODEX_PROTOCOLS,
     resolve_zero_canon_cwd,
 )
-from core.zero_canon_fs import read_gigarc_bool, resolve_hub_dynamic_config, sanitize_zero_canon_env
+from core.zero_canon_fs import read_gigarc_bool, resolve_hub_dynamic_config
 
 CLAUDE_BRIDGE_URL_ENV = "HUB_ZERO_CANON_CLAUDE_BRIDGE_URL"
 DEFAULT_CLAUDE_BRIDGE_URL = "http://127.0.0.1:9881/v1"
@@ -122,11 +121,9 @@ class ZeroCanonIsolation:
     """
 
     def __init__(self, driver: object, root: str | None, *, cwd: str | None = None, persist: bool = False) -> None:
-        self.root: str | None = root
-        self.persist: bool = persist
-        self.cwd: str | None = (
-            cwd if cwd is not None else (resolve_zero_canon_cwd(driver, root) if root is not None else None)
-        )
+        self._driver: object = driver
+        self.root, self.persist = root, persist
+        self.cwd: str | None = cwd if cwd is not None else (resolve_zero_canon_cwd(driver, root) if root is not None else None)
         self._env: Callable[..., dict[str, str]] | None = getattr(driver, "build_zero_canon_env", None)
         self._argv: Callable[..., list[str]] | None = getattr(driver, "build_zero_canon_argv", None)
 
@@ -156,15 +153,9 @@ class ZeroCanonIsolation:
 
     def _persisted_env(self, base_env: Mapping[str, str]) -> dict[str, str] | None:
         """Повторный ход в уже подготовленном keyed-HOME: без перезаписи файлов (`O_EXCL`); грязный HOME → fail-closed."""
-        root = Path(str(self.root))
-        if not (root / ".codex" / "config.toml").exists():
-            return None
-        if not verify_zc_slot_home(root)[0]:
-            raise RuntimeError("zero_canon_dirty_home")
-        cleaned = sanitize_zero_canon_env(base_env, root)
-        cleaned["CODEX_HOME"] = str(root / ".codex")
-        cleaned["BRIDGE_ZERO_CANON"] = "1"
-        return cleaned
+        from core.zero_canon_persisted_home import build_persisted_zc_env
+
+        return build_persisted_zc_env(self._driver, base_env, str(self.root))
 
     def argv(self, argv: list[str], model: str, effort: str) -> list[str]:
         """Zero-Canon argv драйвера, если изоляция активна."""

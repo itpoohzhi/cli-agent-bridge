@@ -74,7 +74,7 @@ _E = {  # SQL-выражения агрегатов; одни и те же дл�
     },
 }
 SUMMARY_COLS = (
-    "total_requests ok_requests error_requests stream_requests subagent_requests interactive_requests "
+    "total_requests ok_requests error_requests stream_requests subagent_requests interactive_requests usage_present_requests "
     "avg_queue_ms avg_ttfb_ms p50_ttfb_ms p95_ttfb_ms p99_ttfb_ms avg_total_ms p50_total_ms p95_total_ms "
     "p99_total_ms max_total_ms prompt_tokens completion_tokens cached_tokens reasoning_tokens cache_creation_tokens total_tokens "
     "fallback_count retry_count hash_mismatch_count total_response_bytes"

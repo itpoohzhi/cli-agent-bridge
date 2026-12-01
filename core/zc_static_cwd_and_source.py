@@ -182,13 +182,71 @@ def is_codex_driver(driver: object) -> bool:
     return backend in CODEX_BACKEND_IDS
 
 
+MUSE_STATIC_CWD_ENABLED_ENV: Final[str] = "BRIDGE_MUSE_STATIC_ZC_CWD_ENABLED"
+MUSE_STATIC_CWD_PATH_ENV: Final[str] = "BRIDGE_MUSE_STATIC_ZC_CWD_PATH"
+DEFAULT_STATIC_MUSE_CWD: Final[str] = "/private/tmp/zc-muse-empty-cwd"
+
+
+def is_muse_driver(driver: object) -> bool:
+    """Return True for Meta Muse MSP v1 drivers eligible for static empty CWD."""
+    proto = str(getattr(driver, "protocol", "") or "").strip().lower()
+    backend = str(getattr(driver, "backend_id", "") or "").strip().lower()
+    return proto == "msp-v1" or backend == "muse" or "muse" in type(driver).__name__.lower()
+
+
+def load_dynamic_config_dict(environ: Mapping[str, str] | None = None) -> dict[str, object]:
+    """Read hub `dynamic_config.json` once via BRIDGE_DYNAMIC_CONFIG_PATH or HOME (expanded)."""
+    import json
+
+    env = os.environ if environ is None else environ
+    cfg_raw = str(env.get("BRIDGE_DYNAMIC_CONFIG_PATH") or "").strip()
+    cfg_path = (
+        Path(cfg_raw).expanduser()
+        if cfg_raw
+        else Path(str(env.get("HOME") or "").strip() or str(Path.home())) / ".config" / "cli-agent-bridge" / "dynamic_config.json"
+    )
+    try:
+        parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def is_muse_static_cwd_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """Read BRIDGE_MUSE_STATIC_ZC_CWD_ENABLED (dynamic_config.json > env > False)."""
+    env = os.environ if environ is None else environ
+    parsed = load_dynamic_config_dict(env)
+    sec = parsed.get("muse_usage")
+    if isinstance(sec, Mapping) and isinstance(sec.get("static_zc_cwd_enabled"), bool):
+        return bool(sec["static_zc_cwd_enabled"])
+    if MUSE_STATIC_CWD_ENABLED_ENV in parsed:
+        val = parsed[MUSE_STATIC_CWD_ENABLED_ENV]
+        return bool(val) if isinstance(val, bool) else False
+    raw = str(env.get(MUSE_STATIC_CWD_ENABLED_ENV, "")).strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def resolve_muse_static_cwd_path(environ: Mapping[str, str] | None = None) -> Path:
+    """Resolve safe static empty CWD path (dynamic_config.json > env > DEFAULT_STATIC_MUSE_CWD)."""
+    env = os.environ if environ is None else environ
+    parsed = load_dynamic_config_dict(env)
+    sec = parsed.get("muse_usage")
+    cfg_path = parsed.get(MUSE_STATIC_CWD_PATH_ENV) or (sec.get("static_zc_cwd_path") if isinstance(sec, Mapping) else None)
+    if isinstance(cfg_path, str) and cfg_path.strip():
+        return Path(cfg_path.strip())
+    override = str(env.get(MUSE_STATIC_CWD_PATH_ENV, "")).strip()
+    return Path(override) if override else Path(DEFAULT_STATIC_MUSE_CWD)
+
+
 def resolve_zero_canon_cwd(
     driver: object,
     root: str,
     *,
     environ: Mapping[str, str] | None = None,
 ) -> str:
-    """Return verified static 0o555 CWD for Codex Zero-Canon, else per-turn `root/cwd`."""
-    if not is_codex_driver(driver) or not is_static_cwd_enabled(environ):
-        return os.path.join(root, "cwd")
-    return str(ensure_and_verify_static_codex_cwd(resolve_static_cwd_path(environ)))
+    """Return verified static 0o555 empty CWD for enabled drivers, else per-turn `root/cwd`."""
+    if is_codex_driver(driver) and is_static_cwd_enabled(environ):
+        return str(ensure_and_verify_static_codex_cwd(resolve_static_cwd_path(environ)))
+    if is_muse_driver(driver) and is_muse_static_cwd_enabled(environ):
+        return str(ensure_and_verify_static_codex_cwd(resolve_muse_static_cwd_path(environ)))
+    return os.path.join(root, "cwd")

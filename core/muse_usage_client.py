@@ -12,6 +12,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 _DEFAULT_TTL_S = 30.0
 _DEFAULT_TIMEOUT_S = 15.0
@@ -43,8 +44,10 @@ def _unknown(error_code: str) -> MuseUsageSnapshot:
 
 
 def _positive_seconds(raw: object, default: float) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return default
     try:
-        value = float(raw)  # type: ignore[arg-type]
+        value = float(raw)
     except (TypeError, ValueError):
         return default
     if not math.isfinite(value) or value <= 0:
@@ -110,11 +113,7 @@ def parse_usage_json(text: str) -> MuseUsageSnapshot:
     allowance = _mapping(payload.get("allowance"), "allowance")
     win_used, win_reset = _window(allowance, "window")
     week_used, week_reset = _window(allowance, "weekly")
-    resets = [
-        r // 1000
-        for used, r in ((win_used, win_reset), (week_used, week_reset))
-        if used >= 100
-    ]
+    resets = [r // 1000 for used, r in ((win_used, win_reset), (week_used, week_reset)) if used >= 100]
     exhausted = bool(resets)
     return MuseUsageSnapshot(
         status="exhausted" if exhausted else "ok",
@@ -128,16 +127,9 @@ def parse_usage_json(text: str) -> MuseUsageSnapshot:
 
 
 def _default_runner(argv: list[str]) -> tuple[int, str, str]:
+    timeout_s = _positive_seconds(os.environ.get(_TIMEOUT_ENV, ""), _DEFAULT_TIMEOUT_S)
     try:
-        done = subprocess.run(
-            argv,
-            capture_output=True,
-            text=True,
-            timeout=_positive_seconds(
-                os.environ.get(_TIMEOUT_ENV, ""), _DEFAULT_TIMEOUT_S
-            ),
-            check=False,
-        )
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, check=False)
     except subprocess.TimeoutExpired as exc:
         raise TimeoutError("muse usage timed out") from exc
     return done.returncode, done.stdout, done.stderr
@@ -155,20 +147,28 @@ class MuseUsageClient:
         clock: Clock | None = None,
     ) -> None:
         self._runner: Runner = _default_runner if runner is None else runner
-        self._ttl_s = (
-            usage_ttl_s() if ttl_s is None else _positive_seconds(ttl_s, _DEFAULT_TTL_S)
-        )
+        self._ttl_s = usage_ttl_s() if ttl_s is None else _positive_seconds(ttl_s, _DEFAULT_TTL_S)
         self._wrapper_path = wrapper_path if wrapper_path else resolve_wrapper_path()
         self._clock: Clock = time.monotonic if clock is None else clock
         self._cache: tuple[MuseUsageSnapshot, float] | None = None
         self._inflight: threading.Event | None = None
         self._lock = threading.Lock()
 
-    def _fresh(self) -> MuseUsageSnapshot | None:
+    def _effective_ttl(self) -> float:
+        from core.muse_budget_breaker import load_muse_budget_config
+        cfg = load_muse_budget_config()
+        if cfg.router_enabled and cfg.max_stale_age_s is not None:
+            return min(self._ttl_s, cfg.max_stale_age_s)
+        return self._ttl_s
+
+    def _fresh_entry(self) -> tuple[MuseUsageSnapshot, float] | None:
         if self._cache is None:
             return None
         snapshot, fetched_at = self._cache
-        return snapshot if self._clock() - fetched_at < self._ttl_s else None
+        return (snapshot, fetched_at) if self._clock() - fetched_at < self._effective_ttl() else None
+
+    def _fresh(self) -> MuseUsageSnapshot | None:
+        return entry[0] if (entry := self._fresh_entry()) is not None else None
 
     def _run_refresh(self, event: threading.Event) -> MuseUsageSnapshot:
         try:
@@ -182,34 +182,44 @@ class MuseUsageClient:
                     self._inflight = None
             event.set()
 
-    def _acquire_slot(self, force_refresh: bool) -> tuple[MuseUsageSnapshot | None, MuseUsageSnapshot | None, threading.Event | None, bool]:
+    def _acquire_slot(self, force_refresh: bool) -> tuple[Any, Any, threading.Event | None, bool]:
         with self._lock:
-            if not force_refresh and (fresh := self._fresh()) is not None:
+            if not force_refresh and (fresh := self._fresh_entry()) is not None:
                 return fresh, None, None, False
-            stale = self._cache[0] if self._cache is not None else None
+            stale = self._cache
             if self._inflight is not None:
                 return None, stale, self._inflight, False
             self._inflight = threading.Event()
             return None, stale, self._inflight, True
 
+    def _latest_entry(self) -> tuple[MuseUsageSnapshot, float] | None:
+        with self._lock:
+            return self._cache
+
+    def _apply_policy(self, snapshot: MuseUsageSnapshot, *, stale_at: float | None = None) -> MuseUsageSnapshot:
+        from core.muse_budget_breaker import apply_budget_policy
+        return apply_budget_policy(snapshot, fetched_mono=stale_at, now_mono=self._clock())
+
     def get_snapshot(self, *, force_refresh: bool = False, wait_timeout_s: float | None = None) -> MuseUsageSnapshot:
         """Снимок квоты: TTL-кэш + single-flight; ``wait_timeout_s`` ограничивает блок на hot-path."""
-        while True:
-            fresh, stale, event, leader = self._acquire_slot(force_refresh)
-            if fresh is not None:
-                return fresh
-            assert event is not None
-            if leader and wait_timeout_s is None:
-                return self._run_refresh(event)
-            if leader:
-                threading.Thread(target=self._run_refresh, args=(event,), daemon=True).start()
-            if not event.wait(timeout=wait_timeout_s):
-                return stale if stale is not None else _unknown("refresh_pending")
-            with self._lock:
-                if self._cache is not None:
-                    return self._cache[0]
-            if wait_timeout_s is not None:
-                return _unknown("refresh_pending")
+        fresh, stale, event, leader = self._acquire_slot(force_refresh)
+        if fresh is not None:
+            return self._apply_policy(fresh[0], stale_at=fresh[1])
+        assert event is not None
+        if leader and wait_timeout_s is None:
+            snap = self._run_refresh(event)
+            latest = self._latest_entry()
+            return self._apply_policy(snap, stale_at=latest[1] if latest is not None else self._clock())
+        if leader:
+            threading.Thread(target=self._run_refresh, args=(event,), daemon=True).start()
+        if not event.wait(timeout=wait_timeout_s):
+            if stale is not None:
+                return self._apply_policy(stale[0], stale_at=stale[1])
+            return self._apply_policy(_unknown("refresh_pending"))
+        latest = self._latest_entry()
+        if latest is not None:
+            return self._apply_policy(latest[0], stale_at=latest[1])
+        return self._apply_policy(_unknown("refresh_pending"))
 
     def _fetch(self) -> MuseUsageSnapshot:
         try:
