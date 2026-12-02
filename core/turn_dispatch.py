@@ -19,6 +19,7 @@ from core.backend_adapter import (
 )
 from core.runtime_env import synthesize_required_bash_desc_enabled
 from core.spi_v2_gateway import dispatch as spi_v2_dispatch
+from core.spi_v2_models import TurnResultV1Ext
 from core.turn_usage_result import turn_usage_of
 from core.usage_fields import enrich_turn_usage_dict
 
@@ -209,6 +210,8 @@ def dispatch_turn(
     t0 = time.monotonic()
     with ToolSchemaScope.bind(turn.tool_schemas):
         raw_turn_result = spi_v2_dispatch(adapter, turn, sse_writer, registry=srv.BACKENDS)
+    if isinstance(raw_turn_result, TurnResultV1Ext):
+        raw_turn_result = raw_turn_result.legacy
     limits = srv.PassthroughLimits.from_env()
     result = srv.finalize_turn(
         raw_turn_result,

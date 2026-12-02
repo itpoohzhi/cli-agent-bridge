@@ -108,12 +108,12 @@ def _internal_allowed(route: PostRoute, requested_id: str) -> bool:
 
 
 def _penalty_allowed(route: PostRoute, requested_id: str) -> bool:
-    stat = route.host._PENALTY_TRACKER.get_model_status(route.model_id.strip().lower())
-    if not stat["is_penalized"]:
+    tracker, model_key = route.host._PENALTY_TRACKER, route.model_id.strip().lower()
+    stat = tracker.get_model_status(model_key)
+    if not stat["is_penalized"] or getattr(tracker, "allow_probe_if_reserved", lambda _k, _s: False)(model_key, stat):
         return True
     retry_after = max(1, math.ceil(stat["remaining_cooldown"]))
-    msg = f"Model '{requested_id}' is temporarily penalized due to start failures. Cooldown active for {retry_after}s."
-    route.handler._send(503, {"error": {"message": msg, "type": "model_penalized", "code": 503, "penalized_until": int(stat["penalized_until"])}}, extra_headers={"Retry-After": str(retry_after)})
+    route.handler._send(503, {"error": {"message": f"Model '{requested_id}' is temporarily penalized due to start failures. Cooldown active for {retry_after}s.", "type": "model_penalized", "code": 503, "penalized_until": int(stat["penalized_until"])}}, extra_headers={"Retry-After": str(retry_after)})
     return False
 
 

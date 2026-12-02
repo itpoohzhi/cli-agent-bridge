@@ -15,6 +15,7 @@ from core.quarantine_machine import (
     Event,
     Ledger,
     LedgerError,
+    acquire_probe,
     clear,
     decide,
     gc,
@@ -147,6 +148,34 @@ class QuarantineV2Tracker:
         st = self.get_model_status(model_id, transport)
         return bool(st["is_penalized"]), float(st["remaining_cooldown"])
 
+    def try_acquire_probe(
+        self, model_id: str, transport: str | None = None
+    ) -> bool:
+        """Запрашивает эксклюзивный probe-слот для модели в состоянии PROBE."""
+        now = float(self._clock())
+        with self._lock:
+            try:
+                key = self.resolve_pair_key(model_id, transport)
+            except ValueError:
+                return False
+            return bool(acquire_probe(self._ctx, key, now).granted)
+
+    def allow_probe_if_reserved(
+        self, model_id: str, stat: Mapping[str, Any], transport: str | None = None
+    ) -> bool:
+        """Пропускает ровно один probe-запрос, когда статус модели PROBE_RESERVED."""
+        if stat.get("state") == "PROBE" and stat.get("reason") == "PROBE_RESERVED":
+            return self.try_acquire_probe(model_id, transport)
+        return False
+
+    def _event_source_for_key(self, key: str, now: float) -> str:
+        rec = safe_peek(self._ctx.state_dir, key)
+        if rec is not None and rec.get("state") == "PROBE":
+            locked = rec.get("probe_locked_until")
+            if isinstance(locked, (int, float)) and now < float(locked):
+                return "probe"
+        return "traffic"
+
     def record_start_failure(
         self,
         model_id: str,
@@ -163,8 +192,11 @@ class QuarantineV2Tracker:
                 _LOGGER.warning("quarantine-v2 ignoring invalid model key %r: %s", model_id, exc)
                 return False, 0, 0.0
             klass = classify_bridge_reason(error_reason)
+            source = self._event_source_for_key(key, now)
             rec = record_event(
-                self._ctx, Event(key, klass, quota_reset_seconds=quota_reset_seconds), now
+                self._ctx,
+                Event(key, klass, source=source, quota_reset_seconds=quota_reset_seconds),
+                now,
             )
             decision = decide(self._ctx, key, now)
             rec_dict = dict(rec) if rec is not None else safe_peek(self._ctx.state_dir, key)
@@ -179,7 +211,8 @@ class QuarantineV2Tracker:
             except ValueError as exc:
                 _LOGGER.warning("quarantine-v2 ignoring invalid model key %r: %s", model_id, exc)
                 return
-            record_event(self._ctx, Event(key, "OK_200"), now)
+            source = self._event_source_for_key(key, now)
+            record_event(self._ctx, Event(key, "OK_200", source=source), now)
 
     def manually_penalize(
         self, model_id: str, duration_s: float = 300.0, transport: str | None = None
