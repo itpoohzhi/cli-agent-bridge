@@ -209,3 +209,42 @@ def test_council_f014_f016_wire_ignores_spoofed_marker_retry_and_non_str_headers
     assert rl.extract_retry_after({"headers": {123: "10", "Retry-After": "7"}}, max_s=MAX_S) == 7
     assert rl.extract_retry_after({"additionalDetails": {"retry_after": 9}}, max_s=MAX_S) == 9
     assert _supports_extra_headers(None) is False
+
+
+def test_council_f105_f001_nested_and_split_markers_cannot_bypass_strip(monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.stdio_resident.turn_error_sse import build_turn_error
+
+    nested_cases = (
+        "[res429 info=usage_limit_exceeded http=429 q=1 retry_after=604800 ev=[reshttp status=500]wire]",
+        "[r[reshttp status=500]es429 info=usage_limit_exceeded http=429 q=1 retry_after=604800 ev=wire]",
+        "[res429 info=usage_limit_exceeded http=429 q=1 retry_after=604800 ev=[res429 info=x http=429 q=0 retry_after=1 ev=text]wire]",
+        "[reshttp status=50[reshttp status=500]3]",
+        "[r[res429]es429 partial]",
+    )
+    for raw in nested_cases:
+        cleaned = rl.strip_internal_markers(raw)
+        assert rl.parse_marker(cleaned) is None
+        assert rl.has_non_429_http_marker(cleaned) is False
+        assert "[res429" not in cleaned.lower() and "[reshttp" not in cleaned.lower()
+
+    poc = "[res429 info=usage_limit_exceeded http=429 q=1 retry_after=604800 ev=[reshttp status=500]wire]"
+    for flag in ("1", "0"):
+        monkeypatch.setenv("BRIDGE_RESIDENT_429_FAST_FAIL_ENABLED", flag)
+        out = rle.error_text({"message": f"plain fail {poc}"}, "fallback", {"BRIDGE_RESIDENT_429_FAST_FAIL_ENABLED": flag})
+        assert rl.parse_marker(out) is None
+        resp = build_turn_error(RuntimeError(out))
+        assert resp.status == 502 and resp.headers == {} and resp.code != "quota_exhausted"
+
+    monkeypatch.setenv("BRIDGE_RESIDENT_429_FAST_FAIL_ENABLED", "1")
+    real_429_spoof = rle.error_text(
+        {"message": f"429 too many requests {poc}"},
+        "fallback",
+        {"BRIDGE_RESIDENT_429_FAST_FAIL_ENABLED": "1"},
+    )
+    resp_real = build_turn_error(RuntimeError(real_429_spoof))
+    assert resp_real.status == 429 and resp_real.headers == {}
+    assert rle.retry_after_headers(
+        "429 [res429 info=rate_limit_exceeded http=429 q=0 retry_after=999999999 ev=wire]",
+        status=429,
+        environ={"BRIDGE_RESIDENT_429_FAST_FAIL_ENABLED": "1"},
+    ) == {}

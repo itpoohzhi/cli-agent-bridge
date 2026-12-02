@@ -27,6 +27,7 @@ _RETRY_VALUE_RE = re.compile(r"\bretry[-_ ]after\s*[:=]\s*([^\r\n]+)$", re.IGNOR
 _TRY_AGAIN_RE = re.compile(r"\btry again in (?<![0-9.+_-])([1-9][0-9]{0,8})\s*(?:s|sec|secs|seconds)(?=$|\s|[.!?](?:\s|$))", re.IGNORECASE)
 _RES429_RE = re.compile(r"\[res429 info=(?P<info>[a-z0-9_]+) http=(?P<http>[0-9]{3}|none) q=(?P<quota>[01]) retry_after=(?P<retry>[1-9][0-9]{0,8}|none) ev=(?P<ev>wire|text)\]", re.IGNORECASE)
 _RESHTTP_RE = re.compile(r"\[reshttp status=(?P<status>[45][0-9]{2})\]", re.IGNORECASE)
+_MARKER_PREFIX_RE = re.compile(r"\[res(?:429|http)\b", re.IGNORECASE)
 
 @dataclass(frozen=True, slots=True)
 class RateLimitSignal:
@@ -45,7 +46,15 @@ def normalize_info_token(raw: object) -> str:
     return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text).lower().strip("_") or "unknown"
 
 def strip_internal_markers(text: str) -> str:
-    return _RESHTTP_RE.sub("", _RES429_RE.sub("", text))
+    while True:
+        cur = _RESHTTP_RE.sub("", _RES429_RE.sub("", text))
+        if cur != text:
+            text = cur
+            continue
+        cur = _MARKER_PREFIX_RE.sub("", text)
+        if cur == text:
+            return cur
+        text = cur
 
 def render_marker(sig: RateLimitSignal) -> str:
     status = str(sig.http_status) if sig.http_status is not None else "none"
