@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Callable, Mapping
+from functools import lru_cache
+from inspect import signature
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +54,7 @@ def _status_retry_after(
     """Целый Retry-After: cooldown для карантина и остаток probe-лизы с configured floor."""
     raw_lock = rec.get("probe_locked_until")
     if str(rec.get("state", "LIVE")) == "PROBE" and decision.reason != "ALLOWED":
-        locked_until = float(raw_lock) if isinstance(raw_lock, (int, float)) else None
+        locked_until = float(raw_lock) if isinstance(raw_lock, (int, float)) and not isinstance(raw_lock, bool) else None
         return probe_retry_after_seconds(cfg, locked_until, now)
     until = float(rec.get("quarantine_until") or 0.0)
     return math.ceil(max(0.0, until - now)) if decision.reason != "ALLOWED" else 0
@@ -60,11 +62,11 @@ def _status_retry_after(
 
 def format_status(
     key: str, decision: Any, rec: dict[str, Any] | None, now: float,
-    mode_or_cfg: str | QuarantineConfig,
+    mode: str | QuarantineConfig,
 ) -> dict[str, Any]:
     """Статус пары; принимает legacy mode либо полный cfg для Retry-After floor."""
     r = rec or {}
-    cfg = mode_or_cfg if isinstance(mode_or_cfg, QuarantineConfig) else QuarantineConfig(MODE=mode_or_cfg)
+    cfg = mode if isinstance(mode, QuarantineConfig) else QuarantineConfig(MODE=mode)
     until = float(r.get("quarantine_until") or 0.0)
     is_pen = not decision.allowed
     remaining = max(0.0, until - now) if (is_pen and until > now) else 0.0
@@ -85,6 +87,34 @@ def format_status(
         "retry_after_s": _status_retry_after(decision, r, now, cfg),
     }
     return status
+
+
+def retry_after_header_seconds(stat: Mapping[str, Any]) -> int:
+    """Целый Retry-After >= 1: ceil(retry_after_s) для конечного положительного числа, иначе cooldown."""
+    raw = stat.get("retry_after_s")
+    if not isinstance(raw, bool) and isinstance(raw, (int, float)) and math.isfinite(raw) and raw > 0:
+        return max(1, math.ceil(raw))
+    return max(1, math.ceil(float(stat["remaining_cooldown"])))
+
+
+@lru_cache(maxsize=64)
+def _accepts_request_id(probe: Any) -> bool:
+    try:
+        params = signature(probe).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "request_id" or p.kind is p.VAR_KEYWORD for p in params)
+
+
+def allow_probe_for_request(tracker: Any, model_key: str, stat: Mapping[str, Any], request_id: str | None) -> bool:
+    """Пропускает probe-запрос; request_id передаётся, только если сигнатура probe его принимает (кэш)."""
+    probe: Any = getattr(tracker, "allow_probe_if_reserved", lambda _k, _s, **_kw: False)
+    func = getattr(probe, "__func__", probe)
+    try:
+        accepts = _accepts_request_id(func)
+    except TypeError:  # нехешируемый callable
+        accepts = _accepts_request_id.__wrapped__(func)
+    return bool(probe(model_key, stat, request_id=request_id) if accepts else probe(model_key, stat))
 
 
 def snapshot_payload(

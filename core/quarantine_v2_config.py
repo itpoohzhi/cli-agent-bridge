@@ -16,6 +16,7 @@ from core.quarantine_machine.config import VALID_MODES, QuarantineConfig
 
 _LOGGER = logging.getLogger(__name__)
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _QUOTA_429_RE = re.compile(r"(?:^|[^a-z0-9_:])429(?:$|[^a-z0-9_])")
 _ENV_PREFIX = "BRIDGE_QUARANTINE_V2_"
 _CONFIG_ENV_FIELDS: tuple[tuple[str, str], ...] = (
@@ -126,7 +127,7 @@ def _env_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
         return default
     if raw in _TRUE_VALUES:
         return True
-    if raw in {"0", "false", "no", "off"}:
+    if raw in _FALSE_VALUES:
         return False
     _LOGGER.warning("Invalid %s=%r; using %s", name, raw[:64], default)
     return default
@@ -172,15 +173,23 @@ def quarantine_mode_source(env: Mapping[str, str]) -> str:
     return "env" if raw_mode.lower() in VALID_MODES else "default"
 
 
+def _valid_int_env(env: Mapping[str, str], name: str) -> bool:
+    try:
+        return int(env.get(name, "").strip()) >= 1
+    except (ValueError, OverflowError):
+        return False
+
+
 def quarantine_config_sources(env: Mapping[str, str]) -> dict[str, str]:
     """Возвращает источник каждого поля QuarantineConfig без раскрытия env-секретов."""
-    names = {field: _ENV_PREFIX + suffix for field, suffix in _CONFIG_ENV_FIELDS}
-    names["PROBE_IDLE_FAIL_OPEN"] = _ENV_PREFIX + "PROBE_IDLE_FAIL_OPEN"
-    names["MODE"] = _ENV_PREFIX + "MODE"
-    return {
-        field: "env" if env.get(name, "").strip() else "default"
-        for field, name in names.items()
+    out = {
+        field: "env" if _valid_int_env(env, _ENV_PREFIX + suffix) else "default"
+        for field, suffix in _CONFIG_ENV_FIELDS
     }
+    raw_open = env.get(_ENV_PREFIX + "PROBE_IDLE_FAIL_OPEN", "").strip().lower()
+    out["PROBE_IDLE_FAIL_OPEN"] = "env" if raw_open in _TRUE_VALUES | _FALSE_VALUES else "default"
+    out["MODE"] = quarantine_mode_source(env)
+    return out
 
 
 @dataclass(frozen=True)

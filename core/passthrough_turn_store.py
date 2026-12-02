@@ -46,8 +46,11 @@ def passthrough_headers(handler: Any, host: Any, call: Any) -> dict[str, str]:
 
 def _canonical_model_and_err(host: Any, sink: Any, model_id: str) -> tuple[str, str]:
     """Разрешает алиас модели и извлекает error_type из sink."""
-    models = host.FLEET.get("models", {}) if isinstance(host.FLEET, dict) else {}
-    resolved = (host._resolve_model_alias(model_id, models) or (model_id,))[0]
+    fleet = getattr(host, "FLEET", None)
+    models = fleet.get("models", {}) if isinstance(fleet, dict) else {}
+    found = getattr(host, "_resolve_model_alias", None)
+    resolver: Any = found if callable(found) else (lambda mid, _models: (mid,))
+    resolved = (resolver(model_id, models) or (model_id,))[0]
     err_fn = getattr(sink, "error_type", None)
     raw = err_fn() if callable(err_fn) else ""
     return str(resolved), (str(raw) if raw else "")
@@ -67,6 +70,7 @@ def begin_attempt(handler: Any, attempt: Any) -> None:
 def flush_terminal(route: Any) -> None:
     """Терминальный выход _run_routes: ровно одна запись исхода логического запроса."""
     pending, route.handler._terminal_pending = getattr(route.handler, "_terminal_pending", None), None
+    route.handler._transport_attempt = None  # keep-alive handler не должен залипать в deferred-режиме
     if pending is not None:
         apply_outcome(route.host, pending)
 
@@ -75,7 +79,8 @@ def note_attempt_error(route: Any, backend: str, error: Any) -> Any:
     """RouteRefusal не из serve_passthrough (CLI pre-commit, AD-011) -> отложенный исход симметрично."""
     if isinstance(error, RouteRefusal) and getattr(route.handler, "_terminal_pending", None) is None:
         view = refusal_view(error.status_code, error.response_headers)
-        route.handler._terminal_pending = _penalty_outcome(route.handler, view, route.model_id, backend)
+        model_id, _ = _canonical_model_and_err(route.host, view, route.model_id)
+        route.handler._terminal_pending = _penalty_outcome(route.handler, view, model_id, backend)
     return error
 
 

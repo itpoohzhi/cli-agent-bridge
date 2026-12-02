@@ -181,5 +181,6 @@ def route_order(
     )
     excluded = _excluded_backends(routing)
     if eligible is not None:
-        return RouteDraw(eligible, domain)
+        filtered = (r for r in eligible if r.backend not in excluded) if excluded else eligible
+        return RouteDraw(filtered, domain)
     return RouteDraw(_drawn_routes(routing, excluded), domain)

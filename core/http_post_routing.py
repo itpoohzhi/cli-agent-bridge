@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import hmac
-import math
-from inspect import signature
 import os
 import threading
 from collections.abc import Mapping
@@ -17,6 +15,7 @@ from core.http_post_context import PostRequestContext
 from core.http_post_ingress import clean_transport_request
 from core.muse_usage_client import MuseUsageClient
 from core.native_effort import native_effort as native_effort
+from core.quarantine_v2_format import allow_probe_for_request, retry_after_header_seconds
 from core.passthrough_autonomy import PassthroughOptions, prepare_passthrough_request, resolve_target_model
 from core.request_id import current_request_id
 from core.runtime_env import flag_enabled as _env_flag_enabled
@@ -112,11 +111,9 @@ def _internal_allowed(route: PostRoute, requested_id: str) -> bool:
 def _penalty_allowed(route: PostRoute, requested_id: str) -> bool:
     tracker, model_key = route.host._PENALTY_TRACKER, route.model_id.strip().lower()
     stat = tracker.get_model_status(model_key)
-    probe: Any = getattr(tracker, "allow_probe_if_reserved", lambda _k, _s, **_kw: False)
-    accepts = any(p.name == "request_id" or p.kind is p.VAR_KEYWORD for p in signature(probe).parameters.values()) if stat["is_penalized"] else False
-    if not stat["is_penalized"] or (probe(model_key, stat, request_id=current_request_id.get()) if accepts else probe(model_key, stat)):
+    if not stat["is_penalized"] or allow_probe_for_request(tracker, model_key, stat, current_request_id.get(None)):
         return True
-    retry_after = int(raw_retry) if isinstance((raw_retry := stat.get("retry_after_s")), (int, float)) and raw_retry > 0 else max(1, math.ceil(stat["remaining_cooldown"]))
+    retry_after = retry_after_header_seconds(stat)
     route.handler._send(503, {"error": {"message": f"Model '{requested_id}' is temporarily penalized due to start failures. Cooldown active for {retry_after}s.", "type": "model_penalized", "code": 503, "penalized_until": int(stat["penalized_until"])}}, extra_headers={"Retry-After": str(retry_after)})
     return False
 

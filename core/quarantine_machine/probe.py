@@ -42,6 +42,7 @@ def _evaluate_probe_slot(
     if request_id:
         bind_probe(rec, request_id, ts, ctx.cfg)  # AD-003: request-bound лиза
     else:
+        rec["probe_request_id"] = rec["probe_last_activity_at"] = None  # F-001: чужая лиза не переживает legacy-выдачу
         rec["probe_locked_until"] = new_lock
     rec["probe_count"] += 1
     if rec["probe_attempted_at"] is None:

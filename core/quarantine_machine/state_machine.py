@@ -22,7 +22,7 @@ from .models import (
     parse_pair_key,
     validate_now,
 )
-from .probe_lease import heartbeat_probe, is_idle_expired, owns_lease, release_probe
+from .probe_lease import heartbeat_probe, lease_expired, owns_lease, release_probe
 from .windows import (
     can_close_grace,
     clear_grace_fields,
@@ -59,16 +59,15 @@ def drop_probe_lease(rec: RecordDict) -> None:
 
 def _probe_gate(rec: RecordDict, event: Event, env: _EventEnv) -> str | None:
     """Причина отказа принять событие в PROBE либо None, если событие принимается."""
-    if env.request_id is not None and owns_lease(rec, env.request_id):
-        # владелец лизы принимается без привязки к probe_locked_until (ход >PROBE_LOCK_SECONDS)
-        idle = is_idle_expired(rec, env.now, env.idle_timeout_s)
-        return "PROBE_LATE_RESULT_IGNORED" if idle else None
     if event.source != "probe":
         return "TRAFFIC_IGNORED_IN_PROBE"
+    if rec.get("probe_request_id") is not None and env.request_id is not None and owns_lease(rec, env.request_id):
+        # владелец лизы: heartbeat продлевает probe_locked_until (ход >PROBE_LOCK_SECONDS), просроченная лиза не принимается
+        return "PROBE_LATE_RESULT_IGNORED" if lease_expired(rec, env.now, env.idle_timeout_s) else None
     locked = rec["probe_locked_until"]
     if locked is None or env.now >= locked:
         return "PROBE_LATE_RESULT_IGNORED"
-    if env.request_id is not None and rec.get("probe_request_id") is not None:
+    if env.request_id is not None:  # именованный не-владелец (owns_lease выше) никогда не владеет новым слотом
         return "PROBE_NOT_LEASE_OWNER"
     return None
 

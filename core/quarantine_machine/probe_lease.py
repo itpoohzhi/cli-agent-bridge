@@ -59,6 +59,8 @@ def release_probe(rec: RecordDict, request_id: str, reason: str) -> bool:
     rec["probe_request_id"] = None
     rec["probe_last_activity_at"] = None
     rec["probe_locked_until"] = None
+    if int(rec.get("healthy_streak", 0)) == 0:
+        rec["probe_attempted_at"] = None  # F-018: явный релиз не должен давать ложный PROBE_TIMEOUT_ESCALATED
     return True
 
 
