@@ -16,6 +16,7 @@ from adapters.stdio_drivers.muse_mcp_wire import (
     MUSE_INITIALIZE_CAPABILITIES,
     apply_scope_to_session_start,
 )
+from core.stdio_resident.muse_item_routing import extract_reasoning_summary, is_reasoning_delta
 from core.stdio_resident.protocol_driver import DecodedChunk
 from core.stdio_resident.usage_extract import extract_muse_usage
 
@@ -266,21 +267,19 @@ def decode_msp_line(raw_line: str) -> DecodedChunk:
     if method in {"item.delta", "item/delta"}:
         text = _pick_str(params, ("delta", "text", "content"))
         reasoning = _pick_str(params, ("reasoning", "thought", "reasoning_content"))
-        if (params.get("kind") or params.get("itemKind") or params.get("type")) in {"reasoning", "thought"} and not reasoning and text:
+        if is_reasoning_delta(params) and not reasoning and text:
             reasoning, text = text, ""
         return MuseDecodedChunk(text=text, reasoning=reasoning, tool_calls=_extract_tool_calls(params), raw=payload)
     if method == "item/completed":
         item = params.get("item")
-        if not isinstance(item, Mapping):
-            return MuseDecodedChunk(raw=payload)
-        kind = item.get("kind") or item.get("type")
-        if kind == "userMessage":
+        if not isinstance(item, Mapping) or (kind := item.get("kind") or item.get("type")) == "userMessage":
             return MuseDecodedChunk(raw=payload)
         text = _extract_item_text(item)
-        if kind in {"reasoning", "thought"} and text:
-            return MuseDecodedChunk(reasoning=text, raw=payload)
+        if kind in {"reasoning", "thought"}:
+            return MuseDecodedChunk(reasoning=text or extract_reasoning_summary(item), raw=payload)
         if kind in {"assistantMessage", "agentMessage", "message"} and text:
-            return MuseDecodedChunk(text=text, raw=payload)
+            is_commentary = item.get("messagePhase") == "commentary"
+            return MuseDecodedChunk(text="" if is_commentary else text, reasoning=text if is_commentary else "", raw=payload)
         return MuseDecodedChunk(raw=payload)
     usage = extract_muse_usage(method, params)
     if method == "turn/completed" and (params.get("terminal") == "failed" or params.get("error") is not None):

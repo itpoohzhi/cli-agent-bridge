@@ -17,14 +17,10 @@ from adapters.stdio_drivers.muse_codec import (
     build_session_start_msg, build_turn_start_msg, decode_msp_line, is_uuid7, uuid7,
 )
 from adapters.stdio_drivers.muse_env import (
-    build_muse_env,
-    build_muse_zero_canon_argv,
-    build_muse_zero_canon_env,
-    compute_muse_fingerprint,
-    get_fingerprint_field,
-    resolve_pinned_path,
-    verify_binary,
+    build_muse_env, build_muse_zero_canon_argv, build_muse_zero_canon_env,
+    compute_muse_fingerprint, get_fingerprint_field, resolve_pinned_path, verify_binary,
 )
+from core.stdio_resident.muse_item_routing import MuseItemRouter
 from core.stdio_resident.muse_teardown_usage import dedup_item_chunk, late_usage_from_frame
 from core.stdio_resident.process_io import StdioIoError
 from core.stdio_resident.protocol_driver import DecodedChunk, DriverCapabilities, StdioProtocolDriver
@@ -52,6 +48,7 @@ class MuseMspDriver(StdioProtocolDriver):
         self._id_lock = threading.Lock()
         self._last_session_id: str | None = None
         self._streamed_items: dict[str, set[str]] = {}
+        self._item_router = MuseItemRouter()
         self.last_late_usage: UsageUpdate | None = None
 
     @property
@@ -192,14 +189,16 @@ class MuseMspDriver(StdioProtocolDriver):
         return build_turn_start_msg(self._ensure_session_id(ctx), str(ctx.get("effort") or self._config.get("effort") or "medium"), prompt, uuid7(), rid)
 
     def decode_line(self, raw_line: str) -> DecodedChunk | None:
-        """Decode one stdout NDJSON line, deduplicating item/completed after item/delta."""
+        """Decode one stdout NDJSON line, routing item phases and deduplicating completions."""
         if not raw_line.strip() or (chunk := decode_msp_line(raw_line)) is None:
             return None
         raw = chunk.raw if isinstance(chunk.raw, Mapping) else {}
         params = raw.get("params") if isinstance(raw.get("params"), Mapping) else {}
         if sid := str(params.get("sessionId") or ""):
+            chunk = self._item_router.route_chunk(chunk, sid, raw.get("method"), params)
             chunk = dedup_item_chunk(chunk, sid, raw.get("method"), params, (self._id_lock, self._streamed_items))
             if chunk.is_terminal:
+                self._item_router.clear_session(sid)
                 with self._id_lock:
                     self._streamed_items.pop(sid, None)
         return chunk
