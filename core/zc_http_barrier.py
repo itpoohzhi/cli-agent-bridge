@@ -74,12 +74,28 @@ def _fail(
     return False
 
 
+def _requires_codex_attestation(backend: str | None) -> bool:
+    """Return True when non-stream Zero-Canon requires a Codex v2 completion proof.
+
+    Parity with ``should_defer_zero_canon_sse_headers`` in ``codex_attestation_wire.py``:
+    only ``codex`` (or unknown/omitted backend, fail-closed) requires Codex v2 proofs;
+    other stdio backends (e.g. ``muse``, ``claude-p``) enforce Zero-Canon via clean-home
+    and preset isolation and still fail closed on ``tool_calls``.
+    """
+    if backend is None:
+        return True
+    norm = str(backend).strip().lower()
+    return not norm or norm == "codex"
+
+
 def emit_nonstream_headers(
     handler: Any,
     total: int,
     trace_headers: Sequence[tuple[str, str]],
     pruned: tuple[str, str | None],
     out: Mapping[str, Any],
+    *,
+    backend: str | None = None,
 ) -> bool:
     """Frame the non-stream response; True => caller writes the 200 body, False => done.
 
@@ -90,6 +106,21 @@ def emit_nonstream_headers(
     """
     zero_canon = is_zero_canon_profile(getattr(handler, "_review_profile", None))
     if not zero_canon:
+        _frame(handler, 200, total)
+        emit_turn_headers(
+            handler, getattr(handler, "_active_managed_turn", None), trace_headers, pruned, attestation=None
+        )
+        return True
+    has_proof = (out.get("zero_canon_completion") or getattr(handler, "_zero_canon_completion", None)) is not None
+    if not _requires_codex_attestation(backend) and not has_proof:
+        if out.get("tool_calls"):
+            body = error_body(
+                "zero_canon_attestation_failed",
+                "zero_canon_tool_calls_forbidden",
+                err_type="upstream_error",
+            )
+            return _fail(handler, trace_headers, pruned, body, 502)
+        _clear_proofs(handler)
         _frame(handler, 200, total)
         emit_turn_headers(
             handler, getattr(handler, "_active_managed_turn", None), trace_headers, pruned, attestation=None

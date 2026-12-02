@@ -34,7 +34,7 @@ def _entry() -> dict:
 
 def test_manifest_declares_ember_and_family() -> None:
     manifest = _manifest()
-    assert manifest["fingerprint"]["version"] == "1.4.15"
+    assert manifest["fingerprint"]["version"] == "1.4.25-R9361.1"
     assert manifest["fingerprint"]["binary_path"] == "~/.local/bin/muse"
     assert manifest["family_rule"]["exact_map"][MODEL] == "Meta"
     override = manifest["models_overrides"][MODEL]
@@ -245,7 +245,7 @@ DSH_FIXTURE = """
         models:
           - id: muse-ember-1.0
             name: Muse Ember 1.0 (Muse)
-            contextWindow: 400000
+            contextWindow: 1048576
             maxTokens: 131072
             input: [text]
             reasoningEfforts: {off: null, minimal: minimal, low: low, medium: medium, high: high, xhigh: xhigh, max: max}
@@ -258,7 +258,7 @@ DSH_FIXTURE = """
 
 
 def _assert_dsh_ember(patch: str) -> None:
-    """Контракт DSH-патча: окно 400k, text-only, живой `xhigh`, модель в пикере сабагентов."""
+    """Контракт DSH-патча: окно 1M (1048576), text-only, живой `xhigh`, модель в пикере сабагентов."""
     # Патч содержит и `- insert:`-правки без `id` — в карту секций идут только именованные.
     sections = {
         item["id"]: item
@@ -268,7 +268,7 @@ def _assert_dsh_ember(patch: str) -> None:
     provider = sections["llm-pi-ai"]["config"]["providers"]["muse-bridge"]
     assert provider["baseURL"].endswith(":9882/v1")
     entry = next(m for m in provider["models"] if m["id"] == MODEL)
-    assert entry["contextWindow"] == 400_000
+    assert entry["contextWindow"] == 1_048_576
     assert entry["maxTokens"] == 131072
     assert entry["input"] == ["text"]
     # Ключ `off` PyYAML (YAML 1.1) читает как boolean, поэтому отключение проверяем по значению.

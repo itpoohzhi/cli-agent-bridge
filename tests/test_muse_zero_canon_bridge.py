@@ -227,7 +227,7 @@ def test_turn_stream_assembler_preserves_token_deltas_and_item_boundaries() -> N
         json.dumps({"jsonrpc": "2.0", "method": "item/completed", "params": {"sessionId": "s2", "item": {"itemId": "i3", "kind": "agentMessage", "text": "Block three."}}}),
         json.dumps({"jsonrpc": "2.0", "method": "item/delta", "params": {"sessionId": "s2", "itemId": "i4", "field": "text", "delta": "After block."}}),
     ]
-    out = "".join(asm.process_chunk(c).content for l in lines if (c := drv.decode_line(l)) is not None)
+    out = "".join(asm.process_chunk(c).content for line in lines if (c := drv.decode_line(line)) is not None)
     assert out == "PANEL-NONCE: 123\n\nSecond item.\n\nBlock three.\n\nAfter block."
 
 
@@ -257,3 +257,116 @@ def test_subbridge_prepare_muse_launch_sets_muse_bin(tmp_path: Path) -> None:
     assert env["MUSE_BIN_PATH"] == "/Users/example/.local/bin/muse"
     assert env["MUSE_NO_AUTO_UPDATE"] == "1"
     assert env["HOME"] == str(zc_home)
+
+
+def test_muse_ember_paired_zero_canon_nonstream_and_sse_usage_and_isolation() -> None:
+    """Onboarding contract: muse-ember-1.0 paired Zero-Canon vs Control in stream=false & stream=true with full usage, X-Request-Id, and trust boundary."""
+    import io
+    import server
+    from core.subbridge_zero_canon import should_forward_review_profile
+    from core.turn_usage import TurnUsage
+
+    class _Lease:
+        def record_discard(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+    usage_in = {
+        "input_tokens": 19383,
+        "cache_read_tokens": 19060,
+        "output_tokens": 296,
+        "reasoning_tokens": 209,
+    }
+    turn_usage = TurnUsage(
+        prompt_tokens=19383,
+        completion_tokens=296,
+        cache_read_tokens=19060,
+        reasoning_tokens=209,
+    )
+
+    for review_profile in ("Zero-Canon", None):
+        req_id = f"req-muse-ns-{'zc' if review_profile else 'ctrl'}"
+        statuses: list[int] = []
+        hdrs: list[tuple[str, str]] = []
+        handler = object.__new__(server.Handler)
+        handler.wfile = io.BytesIO()
+        handler._headers_already_sent = False
+        handler._response_status = None
+        handler._review_profile = review_profile
+        handler._zero_canon_admission = None
+        handler._zero_canon_completion = None
+        handler._trace = type(
+            "_Trace", (), {"request_id": req_id, "subagent_id": "onboard-zc-probe", "subagent_role": None}
+        )()
+        handler._context_pruned = None
+        handler._active_managed_turn = None
+        handler.send_response = lambda s, _st=statuses: _st.append(s)
+        handler.send_header = lambda k, v, _h=hdrs: _h.append((k, v))
+        handler.end_headers = lambda: None
+        handler._current_lease = lambda: _Lease()
+        handler._error_body = lambda _out: None
+        handler._record_turn_outcome = lambda *_a, **_kw: None
+        handler._reserve_delivery = lambda _out: None
+        handler._telemetry_note = lambda *_a, **_kw: None
+        handler._telemetry_usage = lambda *_a, **_kw: None
+        handler._dispatch = lambda _ctx, _ka: {
+            "state": "done",
+            "backend_kind": "stdio_resident",
+            "text": "PONG",
+            "reasoning": "checked",
+            "usage": dict(usage_in),
+            "turn_usage": turn_usage,
+            "tool_calls": [],
+        }
+
+        handler._serve_json_body({"model": "muse-ember-1.0", "backend": "muse", "effort": "medium"})
+        assert statuses == [200]
+        assert ("X-Request-Id", req_id) in hdrs
+        body = json.loads(handler.wfile.getvalue().decode("utf-8"))
+        assert body["model"] == "muse-ember-1.0"
+        assert body["choices"][0]["message"]["content"] == "PONG"
+        assert body["choices"][0]["finish_reason"] == "stop"
+        u = body["usage"]
+        assert u["prompt_tokens"] == 19383
+        assert u["completion_tokens"] == 296
+        assert u["total_tokens"] == 19679
+        assert u["prompt_tokens_details"]["cached_tokens"] == 19060
+        assert u["completion_tokens_details"]["reasoning_tokens"] == 209
+
+    # SSE stream=true with stream_options.include_usage=true emits usage chunk with cached & reasoning tokens
+    sse_frames: list[str] = []
+    sse_handler = object.__new__(server.Handler)
+    sse_handler._headers_already_sent = True
+    sse_handler._review_profile = "Zero-Canon"
+    sse_handler._trace = type(
+        "_Trace", (), {"request_id": "req-muse-sse-zc", "subagent_id": "onboard-zc-probe", "subagent_role": None}
+    )()
+    sse_handler._context_pruned = ""
+    sse_handler._active_managed_turn = None
+    sse_handler._current_lease = lambda: _Lease()
+    sse_handler._emit = lambda frame: sse_frames.append(frame) or True
+    sse_handler._error_body = lambda _out: None
+    sse_handler._record_turn_outcome = lambda *_a, **_kw: None
+    sse_handler._reserve_delivery = lambda _out: None
+    sse_handler._telemetry_error = lambda *_a, **_kw: None
+    sse_handler._telemetry_note = lambda *_a, **_kw: None
+    sse_handler._telemetry_usage = lambda *_a, **_kw: None
+    sse_handler.connection = type("_Conn", (), {"gettimeout": lambda self: 10.0, "settimeout": lambda self, _t: None})()
+    sse_handler._dispatch = lambda _ctx, _ka, sw: (
+        sw("content", "PONG"),
+        {"state": "done", "backend_kind": "stdio_resident", "text": "PONG", "events": [("content", "PONG")], "usage": dict(usage_in), "turn_usage": turn_usage, "tool_calls": []},
+    )[1]
+    sse_handler._serve_sse_body({"model": "muse-ember-1.0", "backend": "muse", "include_usage": True})
+    usage_chunks = [
+        json.loads(f[6:])["usage"]
+        for f in sse_frames
+        if f.startswith("data: ") and not f.startswith("data: [DONE]") and json.loads(f[6:]).get("usage")
+    ]
+    assert len(usage_chunks) == 1
+    assert usage_chunks[0]["prompt_tokens"] == 19383
+    assert usage_chunks[0]["prompt_tokens_details"]["cached_tokens"] == 19060
+    assert usage_chunks[0]["completion_tokens_details"]["reasoning_tokens"] == 209
+
+    # External provider trust boundary: X-Review-Profile never forwarded to external paths
+    for ext_path in ("/neuralwatt/v1", "/sg-qwen", "/go/v1", "/cloudru/v1"):
+        assert should_forward_review_profile(ext_path, "") is False
+        assert should_forward_review_profile(ext_path, "local") is False

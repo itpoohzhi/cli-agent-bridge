@@ -177,3 +177,55 @@ def test_zc_broken_pipe_during_200_commit_propagates():
         emit(h)
     assert h.statuses == [200]
     assert h.wfile.getvalue() == b""
+
+
+@pytest.mark.parametrize("backend", ["muse", "claude-p"])
+def test_zc_non_codex_backend_allows_200_without_codex_proof(backend):
+    h = FakeHandler(profile="Zero-Canon", proof=None)
+    res = barrier.emit_nonstream_headers(
+        h, 19, [("X-Request-Id", "req-muse-1")], ("X-Context-Pruned", None), {}, backend=backend
+    )
+    assert res is True
+    assert h.statuses == [200] and h.ended == 1
+    assert h.header("Content-Length") == "19"
+    assert h.header("X-Request-Id") == "req-muse-1"
+    assert h.header("X-Zero-Canon-Attestation") is None
+    assert h._zero_canon_admission is None and h._zero_canon_completion is None
+    assert h.wfile.getvalue() == b""
+
+
+def test_zc_non_codex_backend_still_forbids_tool_calls_502():
+    h = FakeHandler(profile="Zero-Canon", proof=None)
+    res = barrier.emit_nonstream_headers(
+        h, 19, [("X-Request-Id", "req-muse-2")], ("X-Context-Pruned", None), {"tool_calls": [{"id": "t1"}]}, backend="muse"
+    )
+    assert res is False
+    body = h.wfile.getvalue()
+    assert_framed(h, 502, body)
+    err = json.loads(body)["error"]
+    assert err["code"] == "zero_canon_attestation_failed"
+    assert "zero_canon_tool_calls_forbidden" in err["message"]
+
+
+def test_zc_non_codex_backend_still_rejects_invalid_proof_502():
+    h = FakeHandler(profile="Zero-Canon", proof=make_proof(thread_id="probe"))
+    res = barrier.emit_nonstream_headers(
+        h, 19, [("X-Request-Id", "req-muse-3")], ("X-Context-Pruned", None), {}, backend="muse"
+    )
+    assert res is False
+    body = h.wfile.getvalue()
+    assert_framed(h, 502, body)
+    assert json.loads(body)["error"]["code"] == "zero_canon_attestation_failed"
+
+
+@pytest.mark.parametrize("backend", ["codex", "CODEX", "", None])
+def test_zc_codex_and_unknown_backend_still_fail_closed_502_without_proof(backend):
+    h = FakeHandler(profile="Zero-Canon", proof=None)
+    res = barrier.emit_nonstream_headers(
+        h, 19, [("X-Request-Id", "req-codex-1")], ("X-Context-Pruned", None), {}, backend=backend
+    )
+    assert res is False
+    body = h.wfile.getvalue()
+    assert_framed(h, 502, body)
+    assert json.loads(body)["error"]["code"] == "zero_canon_attestation_failed"
+    assert "missing_completion_proof" in json.loads(body)["error"]["message"]
