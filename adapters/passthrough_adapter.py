@@ -45,6 +45,10 @@ from core.backend_adapter import (
     TurnResult,
 )
 
+from core.passthrough_error_policy import (
+    extract_stream_chunk_error,
+    stream_error_info as _stream_error_info,  # noqa: F401 -- реэкспорт для тестов
+)
 from core.passthrough_response_text import (
     _check_native as _check_native,
     _merge_parsed_calls as _merge_parsed_calls,
@@ -761,12 +765,6 @@ def _published_call_count(calls: Any) -> int:
     return sum(isinstance(call, dict) and bool(call.get("id")) for call in calls)
 
 
-def _stream_error_info(error: Any) -> tuple[str, str]:
-    info = error if isinstance(error, dict) else {}
-    code = str(info.get("code") or info.get("type") or "upstream_stream_error")
-    return code, str(info.get("message") or error)
-
-
 class _SseRelay:
     """Состояние одного relay; парсеры и буферы изолированы по choice.index."""
 
@@ -932,11 +930,10 @@ class _SseRelay:
         if meta:
             self.last_chunk = {**self.last_chunk, **meta}
             self.outcome.last_chunk = {**(self.outcome.last_chunk or {}), **meta}
-        error = chunk.get("error")
+        error = extract_stream_chunk_error(chunk)
         if error is None or not self._pending():
             return False
-        code, message = _stream_error_info(error)
-        self.error(code, message, "incomplete")
+        self.error(error[0], error[1], "incomplete")
         return True
 
     def _pending(self) -> bool:
@@ -991,6 +988,9 @@ class _SseRelay:
                     return self.outcome
                 self.write(_data_frame(chunk) if usage_modified else raw)
                 continue
+            if extract_stream_chunk_error(chunk) is not None:
+                # Помечаем ошибку, но чанк идёт ниже: finish_reason закроет choices.
+                self.outcome.error_emitted = True
             self._write_chunk(
                 raw, chunk, self._consume_chunk(chunk, choices) or usage_modified
             )

@@ -569,30 +569,23 @@ def test_strict_junk_sse_error_chunk_no_xml_leak(http_bridge):
             "messages": [{"role": "user", "content": "hi"}],
         },
     )
-    assert status == 200, body  # SSE-заголовки уже ушли; ошибка — data-кадром
+    assert status == 502, body  # Ошибка разбора до первого чанка — HTTP JSON.
     assert "<tool_call>" not in body
-    errors = [p["error"] for p in _sse_payloads(body) if "error" in p]
-    assert errors and errors[0]["type"] == "stream_error"
-    finishes = [
-        c.get("finish_reason")
-        for p in _sse_payloads(body)
-        for c in p.get("choices") or []
-    ]
-    assert finishes[-1] == "stop" and "tool_calls" not in finishes
+    assert json.loads(body)["error"]["type"] == "proxy_error"
 
 
 def test_error_stream_has_finish_reason_stop_and_done(http_bridge: tuple[object, int]) -> None:
     _bridge, port = http_bridge
+    payload = {"model": "claude-sonnet-5-5", "stream": True, "messages": [{"role": "user", "content": "hi"}]}
     FakeRun.script = [("done", -15)]
-    status, body = _post(
-        port,
-        {
-            "model": "claude-sonnet-5-5",
-            "stream": True,
-            "messages": [{"role": "user", "content": "hi"}],
-        },
-    )
+    status, body = _post(port, payload)
+    assert status == 502, body
+    assert json.loads(body)["error"]["code"] == 502
+    assert "data: [DONE]" not in body
+    FakeRun.script = [("text", "hi"), ("done", -15)]
+    status, body = _post(port, payload)
     assert status == 200, body
+    assert _sse_payloads(body)[1]["choices"][0]["delta"]["content"] == "hi"
     terminal = _sse_payloads(body)[-1]
     assert terminal["error"]["message"]
     assert terminal["choices"][0]["finish_reason"] == "stop"
@@ -615,10 +608,9 @@ def test_strict_sigterm_cut_tool_call_no_xml_leak(http_bridge):
             "messages": [{"role": "user", "content": "hi"}],
         },
     )
-    assert status == 200, body
+    assert status == 502, body  # До первого чанка ошибка остаётся HTTP JSON.
     assert "<tool_call>" not in body
-    errors = [p["error"] for p in _sse_payloads(body) if "error" in p]
-    assert errors and errors[0]["type"] == "stream_error"
+    assert json.loads(body)["error"]["type"] == "proxy_error"
 
 
 def test_strict_no_result_fallback_junk(http_bridge):

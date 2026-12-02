@@ -8,7 +8,6 @@ Reasoning нормализуется всегда; теги инструмент
 
 from __future__ import annotations
 
-import contextlib
 import hmac
 import json
 import os
@@ -19,7 +18,6 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -38,6 +36,8 @@ from core.bridge_watchdog_settings import BridgeWatchdogFacade  # noqa: E402
 from core.chat_key import SOURCES_SESSION_ID, resolve_chat_key  # noqa: E402
 from core.claude_bridge_spool_emit import emit_claude_p_turn  # noqa: E402
 from core.claude_bridge_telemetry import format_done_usage_suffix, project_wire_usage  # noqa: E402
+from core.claude_home_sync import DEFAULT_HOME_SYNC, HomeSyncSpec  # noqa: E402
+from core.claude_p_sse_policy import ClaudeSsePolicyConfig, SseStreamState, format_sanitized_stderr_tail  # noqa: E402
 from core.claude_prompt import PromptBudgetConfig, prepare_prompt_with_cap, wire_cache_creation_enabled  # noqa: E402
 from core.claude_session import (  # noqa: E402
     NO_PERSISTENCE_FLAG, SessionConfig, SessionMode, SessionPlan, SessionStore,
@@ -145,43 +145,22 @@ CLAUDE_BIN = os.environ.get(
 MCP_CONFIG = ROOT / "empty-mcp.json"
 WORKSPACE = ROOT / "workspace"
 
-_CLAUDE_HOME_LOCK = threading.Lock()
-_CLAUDE_HOME_INITIALIZED = False
 _CLAUDE_CA_FILES = tuple(sorted(CLAUDE_PRESERVED_CA_FILES))
+_write_atomic = DEFAULT_HOME_SYNC.write_atomic_0600
+_read_json_dict = DEFAULT_HOME_SYNC.read_json_dict
 
-def _write_atomic(dest: Path, body: bytes) -> None:
-    if not dest.is_symlink() and dest.is_file() and (dest.stat().st_mode & 0o777) == 0o600 and dest.read_bytes() == body:
-        return
-    fd, tmp = tempfile.mkstemp(dir=str(dest.parent), prefix=".tmp_")
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(body)
-        os.replace(tmp, dest)
-    finally:
-        Path(tmp).unlink(missing_ok=True)
 
-def _read_json_dict(path: Path) -> dict | None:
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else None
-    except (OSError, ValueError):
-        return None
+def _home_spec(home: Path, real_home: Path, use_cache: bool = True,
+               filter_settings: Callable[[dict], dict] = filter_claude_settings) -> HomeSyncSpec:
+    """Спецификация общей синхронизации с фильтрами Zero-Canon."""
+    return HomeSyncSpec(home, real_home, WORKSPACE, _CLAUDE_CA_FILES,
+                        filter_claude_state, filter_settings,
+                        lambda data: serialize_claude_json(data).encode("utf-8"), use_cache=use_cache)
+
 
 def _sync_ca_files(real_claude: Path, claude_dir: Path) -> None:
-    claude_dir.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(claude_dir, 0o700)
-    for name in _CLAUDE_CA_FILES:
-        with contextlib.suppress(OSError):
-            src = real_claude / name
-            if src.is_file():
-                _write_atomic(claude_dir / name, src.read_bytes())
-    for src in (real_claude / ".claude.json", real_claude.parent / ".claude.json"):
-        if src.is_file():
-            st = _read_json_dict(src)
-            if st is not None:
-                _write_atomic(claude_dir / ".claude.json", serialize_claude_json(filter_claude_state(st)).encode("utf-8"))
-            break
+    """Совместимая обёртка синхронизации CA и состояния."""
+    DEFAULT_HOME_SYNC.sync_claude_home_files(_home_spec(claude_dir.parent, real_claude.parent))
 
 def spawn_registered(cmd: list, **kwargs: Any) -> subprocess.Popen:
     raw = kwargs.get("env")
@@ -193,22 +172,10 @@ for _a in ("unregister", "set_blocked"):
     setattr(spawn_registered, _a, getattr(_spawn_registered, _a))
 
 def _prepare_claude_home(claude_home: Path | None = None, real_home: Path | None = None) -> Path:
-    global _CLAUDE_HOME_INITIALIZED
+    """Делегирует подготовку изолированного home общему синхронизатору."""
     use_cache = (claude_home, real_home) == (None, None)
-    real_claude = (real_home or Path.home()) / ".claude"
     home = claude_home or WORKSPACE / "runtime" / "claude-home"
-    claude_dir = home / ".claude"
-    with _CLAUDE_HOME_LOCK:
-        if use_cache and _CLAUDE_HOME_INITIALIZED and claude_dir.is_dir():
-            return home
-        _sync_ca_files(real_claude, claude_dir)
-        src = real_claude / "settings.json"
-        raw = _read_json_dict(src) if src.is_file() else {}
-        if raw is not None:
-            _write_atomic(claude_dir / "settings.json", serialize_claude_json(filter_claude_settings(raw)).encode("utf-8"))
-            if use_cache:
-                _CLAUDE_HOME_INITIALIZED = True
-        return home
+    return DEFAULT_HOME_SYNC.prepare_claude_home(_home_spec(home, real_home or Path.home(), use_cache, lambda d: filter_claude_settings(d)))
 MAX_CONCURRENT = int(os.environ.get("CLAUDE_P_BRIDGE_MAX_CONCURRENT", "32"))
 QUEUE_TIMEOUT_S = int(os.environ.get("CLAUDE_P_BRIDGE_QUEUE_TIMEOUT", "900"))
 KEEPALIVE_S = float(os.environ.get("CLAUDE_P_BRIDGE_KEEPALIVE", "15"))
@@ -489,6 +456,9 @@ class _Callbacks(NamedTuple):
     on_reasoning: Callable[[str], bool]
     on_tool_call: Callable[[dict], bool]
     keepalive: Callable[[], bool] | None = None
+    state: SseStreamState | None = None
+    cfg: ClaudeSsePolicyConfig | None = None
+    ensure_sse: Callable[[], bool] | None = None
 
 
 class _Turn(NamedTuple):
@@ -651,10 +621,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:
         _log("http " + (format % args))
-    def _send(self, code: int, payload: dict) -> None:
+    def _send(self, code: int, payload: dict, extra_headers: dict | None = None) -> None:
         from core.bridge_response_seam import finalize, send_json
 
-        payload, hdrs = finalize(int(code), payload, req_headers=getattr(self, "headers", None))
+        payload, hdrs = finalize(int(code), payload, headers=extra_headers, req_headers=getattr(self, "headers", None))
         send_json(self, code, payload, hdrs)
 
     def _emit(self, data: str) -> bool:
@@ -665,19 +635,28 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             return False
 
-    def _acquire_slot(self, keepalive):
-        """Ждём слот семафора до QUEUE_TIMEOUT_S, попутно keepalive и проверка клиента."""
-        waited = time.monotonic()
-        last_ka = 0.0
+    def _acquire_slot(self, keepalive, state: SseStreamState | None = None,
+                      cfg: ClaudeSsePolicyConfig | None = None, ensure_sse=None) -> str:
+        """Ждёт слот; до заголовков применяет политику перегрузки без преждевременного 200."""
+        started, last_ka = time.monotonic(), 0.0
         while not _slots.acquire(timeout=POLL_INTERVAL_S):
             if _client_gone(self.connection):
                 return "client_gone"
-            if time.monotonic() - waited > QUEUE_TIMEOUT_S:
+            waited = time.monotonic() - started
+            if state is not None and cfg is not None:
+                decision = state.queue_wait_decision(waited, cfg)
+                if decision == "fail_503":
+                    return "queue_wait_timeout"
+                if decision == "commit_sse" and (ensure_sse is None or not ensure_sse()):
+                    return "client_gone"
+            if waited > QUEUE_TIMEOUT_S:
                 return "queue_timeout"
             if keepalive is not None and time.monotonic() - last_ka >= KEEPALIVE_S:
                 last_ka = time.monotonic()
                 if not keepalive():
                     return "client_gone"
+        if state is not None:
+            state.enter_ttft()
         return ""
 
     def _execute(self, run: Run, callbacks: _Callbacks,
@@ -713,7 +692,8 @@ class Handler(BaseHTTPRequestHandler):
         _log(f"request model={model} effort={effort} {format_tool_mode_log(tools, req.get('tool_choice'), mode_spec)} {tag}")
         turn = _Turn(prompt, model, effort, tag, images, tools, mode_spec, getattr(chat, "digest", None))
         over = prepare_prompt_with_cap(prompt, PromptBudgetConfig.from_env()).exceeded  # страховка: 413 уже в do_POST
-        reason = "prompt_too_large" if over else self._acquire_slot(callbacks.keepalive)
+        state = getattr(callbacks, "state", None)
+        reason = "prompt_too_large" if over else self._acquire_slot(callbacks.keepalive, state, getattr(callbacks, "cfg", None), getattr(callbacks, "ensure_sse", None))
         if reason:
             _log(f"no slot ({reason}) model={model} effort={effort} {tag}")
             return _failed(reason)
@@ -765,7 +745,10 @@ class Handler(BaseHTTPRequestHandler):
     @staticmethod
     def _log_turn_done(turn: _Turn, out: dict, t0: float) -> None:
         dt = time.monotonic() - t0
-        _log(format_claude_done_fields((turn.model, turn.effort, f"{format_done_usage_suffix(out.get('usage'), getattr(turn, 'chat_digest', ''))} {turn.tag}"), out, dt, load_admission_idle_config()))  # fmt: skip
+        fields = format_claude_done_fields((turn.model, turn.effort, f"{format_done_usage_suffix(out.get('usage'), getattr(turn, 'chat_digest', ''))} {turn.tag}"), out, dt, load_admission_idle_config())  # fmt: skip
+        cfg = ClaudeSsePolicyConfig.from_env(os.environ, keepalive_s=KEEPALIVE_S)
+        tail = format_sanitized_stderr_tail(out.get("err") or "", int(out.get("rc") or 0), cfg=cfg)
+        _log(fields + (f" stderr_tail={tail}" if "stderr_tail=" not in fields and tail else ""))
         emit_claude_p_turn(turn, out, dt)
 
     @staticmethod
@@ -788,7 +771,7 @@ class Handler(BaseHTTPRequestHandler):
         if st == "image_error":
             return {"message": "image staging or spawn failed",
                     "type": "proxy_error", "code": 502}
-        if st == "queue_timeout":
+        if st in ("queue_timeout", "queue_wait_timeout"):
             return {"message": f"bridge busy: queue full over {QUEUE_TIMEOUT_S}s",
                     "type": "overloaded", "code": 503}
         if st == "client_gone":
@@ -911,8 +894,8 @@ class Handler(BaseHTTPRequestHandler):
         completion_id = f"chatcmpl-claudep-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
         shown_model = str(req.get("model") or MODEL_ID)
-        if not self._start_sse():
-            return
+        state = SseStreamState()
+        cfg = ClaudeSsePolicyConfig.from_env(os.environ, keepalive_s=KEEPALIVE_S)
 
         def chunk(delta: dict, finish=None, usage: dict | None = None) -> str:
             payload = {
@@ -924,15 +907,27 @@ class Handler(BaseHTTPRequestHandler):
                 payload["usage"] = usage
             return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
+        def ensure_sse() -> bool:
+            if state.headers_sent:
+                return True
+            if not self._start_sse():
+                return False
+            state.mark_headers_sent()
+            return self._emit(chunk({"role": "assistant", "content": ""}))
+
+        def event(delta: dict) -> bool:
+            return ensure_sse() and self._emit(chunk(delta))
+
+        def keepalive() -> bool:
+            return self._emit(": keepalive\n\n") if state.should_emit_keepalive() else True
+
         callbacks = _Callbacks(
-            lambda value: self._emit(chunk({"content": value})),
-            lambda value: self._emit(chunk({"reasoning_content": value})),
-            lambda entry: self._emit(chunk({"tool_calls": [entry]})),
-            lambda: self._emit(": keepalive\n\n"),
+            lambda value: event({"content": value}),
+            lambda value: event({"reasoning_content": value}),
+            lambda entry: event({"tool_calls": [entry]}), keepalive,
         )
-        if not self._emit(chunk({"role": "assistant", "content": ""})):
-            return
-        self._finish_sse(req, self._run_once(req, callbacks, chat), chunk)
+        callbacks = callbacks._replace(state=state, cfg=cfg, ensure_sse=ensure_sse)
+        self._finish_sse(req, self._run_once(req, callbacks, chat), chunk, state, ensure_sse)
 
     def _start_sse(self) -> bool:
         try:
@@ -947,22 +942,27 @@ class Handler(BaseHTTPRequestHandler):
             _log("client gone before headers")
             return False
 
-    def _finish_sse(self, req: dict, out: dict, chunk: Callable) -> None:
+    def _finish_sse(self, req: dict, out: dict, chunk: Callable,
+                    state: SseStreamState, ensure_sse: Callable[[], bool]) -> None:
         if out.get("state") == "client_gone":
             _log("client gone mid-stream, child killed")
             return
         err = self._error_body(out)
-        if err is None:
+        if err is not None and not state.headers_sent:
+            extra = {"Retry-After": "1"} if err["code"] == 503 else None
+            self._send(int(err["code"]), {"error": err}, extra_headers=extra)
+            return
+        if err is not None:
+            self._emit(format_stream_error_sse(str(err.get("message") or ""), finish_reason="stop"))
+            return  # Форматтер уже добавил единственный терминальный [DONE].
+        else:
+            if not ensure_sse():
+                return
             finish = "tool_calls" if out.get("tool_calls") else "stop"
             from usage_policy import should_emit_terminal_usage  # F-004: локальный импорт чистой политики
             wants_usage = should_emit_terminal_usage(req.get("stream_options"))
             final_usage = _wire_usage(out.get("usage") or {}) if wants_usage else None
             self._emit(chunk({}, finish, final_usage))
-        else:
-            error_msg = str(err.get("message") or "") if isinstance(err, dict) else str(err)
-            error_chunk = format_stream_error_sse(str(error_msg), finish_reason="stop")
-            self._emit(error_chunk)
-            return
         self._emit("data: [DONE]\n\n")
 
 
