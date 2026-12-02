@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+import math
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from core.quarantine_machine import EngineContext, Ledger, LedgerError, decide
+from core.quarantine_machine import EngineContext, Ledger, LedgerError, QuarantineConfig, decide
+from core.quarantine_machine.probe import probe_retry_after_seconds
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -44,14 +46,29 @@ def invalid_key_status(model: str, err: str, mode: str) -> dict[str, Any]:
     }
 
 
+def _status_retry_after(
+    decision: Any, rec: Mapping[str, Any], now: float, cfg: QuarantineConfig
+) -> int:
+    """Целый Retry-After: cooldown для карантина и остаток probe-лизы с configured floor."""
+    raw_lock = rec.get("probe_locked_until")
+    if str(rec.get("state", "LIVE")) == "PROBE" and decision.reason != "ALLOWED":
+        locked_until = float(raw_lock) if isinstance(raw_lock, (int, float)) else None
+        return probe_retry_after_seconds(cfg, locked_until, now)
+    until = float(rec.get("quarantine_until") or 0.0)
+    return math.ceil(max(0.0, until - now)) if decision.reason != "ALLOWED" else 0
+
+
 def format_status(
-    key: str, decision: Any, rec: dict[str, Any] | None, now: float, mode: str
+    key: str, decision: Any, rec: dict[str, Any] | None, now: float,
+    mode_or_cfg: str | QuarantineConfig,
 ) -> dict[str, Any]:
+    """Статус пары; принимает legacy mode либо полный cfg для Retry-After floor."""
     r = rec or {}
+    cfg = mode_or_cfg if isinstance(mode_or_cfg, QuarantineConfig) else QuarantineConfig(MODE=mode_or_cfg)
     until = float(r.get("quarantine_until") or 0.0)
     is_pen = not decision.allowed
     remaining = max(0.0, until - now) if (is_pen and until > now) else 0.0
-    return {
+    status = {
         "model": key.split("|", 1)[0],
         "key": key,
         "fails": len(r.get("fail_timestamps", [])),
@@ -64,8 +81,10 @@ def format_status(
         "reason": decision.reason,
         "would_deny": bool(decision.would_deny),
         "escalation_level": int(r.get("escalation_level", 0)),
-        "mode": mode,
+        "mode": cfg.MODE,
+        "retry_after_s": _status_retry_after(decision, r, now, cfg),
     }
+    return status
 
 
 def snapshot_payload(
@@ -79,7 +98,7 @@ def snapshot_payload(
     records_view: dict[str, dict[str, Any]] = {}
     for key, rec in sorted(snap["records"].items()):
         dec = decide(ctx, key, now)
-        st = format_status(key, dec, dict(rec), now, ctx.cfg.MODE)
+        st = format_status(key, dec, dict(rec), now, ctx.cfg)
         records_view[key] = st
         if not dec.allowed:
             penalized.append(st)

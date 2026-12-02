@@ -103,11 +103,11 @@ def cli_resident_refusal(exc: ResidentTurnError) -> RouteRefusal:
             raw_body, ensure_ascii=False, default=str
         ).encode("utf-8")
     extra = tuple((k, v) for k, v in _safe_headers(exc.response.headers).items() if k.lower() != "content-type")
-    return RouteRefusal(
-        status_code=status_code,
-        response_headers=(*_JSON_HEADERS, *extra),
-        response_body=response_body,
-    )
+    refusal = RouteRefusal(status_code=status_code, response_headers=(*_JSON_HEADERS, *extra), response_body=response_body)
+    # AD-011: чистые метаданные pre-commit отказа для терминального seam (wire-контракт неизменен).
+    refusal.error_code = exc.response.code  # pyright: ignore[reportAttributeAccessIssue]
+    refusal.retry_after = exc.response.headers.get("Retry-After")  # pyright: ignore[reportAttributeAccessIssue]
+    return refusal
 
 
 def _is_single_route(ctx: Mapping[str, object]) -> bool:
@@ -158,7 +158,12 @@ def _log_precommit_refusal(
         return
     raw_code = exc.response.code or ""
     safe_code = raw_code if _SAFE_CODE_RE.fullmatch(raw_code) else "unknown"
-    log_fn(f"resident_precommit_refusal status={exc.status} code={safe_code}")
+    # AD-010: единый конвейер sanitize_log_text ДО записи; коды причин (SYSTEM_REASON_CODES +
+    # extra_code) остаются видимыми, любые секреты в строке маскируются в ***.
+    line = sanitize_log_text(
+        f"resident_precommit_refusal status={exc.status} code={safe_code}", extra_code=safe_code
+    )
+    log_fn(line)
 
 
 def handle_json_resident_error(

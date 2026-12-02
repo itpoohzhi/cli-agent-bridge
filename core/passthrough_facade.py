@@ -15,7 +15,7 @@ from core.http_post_ingress import begin_post, read_post_request
 from core.http_post_routing import prepare_post_body, resolve_post_route, selected_route_allowed
 import core.passthrough_effort_map as _pem
 from core.passthrough_exchange import _validate_endpoint, internal_trace_scope
-from core.passthrough_turn_store import _RecordingSink, passthrough_headers, record_outcome, register_turn, turn_lifecycle
+from core.passthrough_turn_store import _RecordingSink, begin_attempt, flush_terminal, note_attempt_error, passthrough_headers, record_outcome, register_turn, turn_lifecycle
 from core.provider_route_scope import dispatch_scoped_single, filter_dispatch_routes
 from core.quota_classifier import QuotaRules
 from core.retry_control import MAX_RETRY_RATIO, MAX_TOTAL_ATTEMPTS_LIMIT, CircuitPolicy, RetryReservation, RetrySizing, RetryTokenBucket, RouteCandidate, validate_retry_sizing
@@ -65,11 +65,10 @@ def serve_passthrough(handler: Any, host: Any, call: PassthroughCall) -> None:
             if live_id:
                 host.get_registry().register(live_id, host._owner_token_hash(handler), window)
             adapter.handle(path=handler.path, raw_body=raw, request=request, headers=passthrough_headers(handler, host, call), sink=sink, **({"window": window} if live_id else {}))
-        record_outcome(handler, host, sink, call.model_id)
+        record_outcome(handler, host, sink, call.model_id, (adapter.id, None))
     except RouteRefusal as error:
         attempt.advance_to(AttemptPhase.RESPONSE_HEADERS, error.status_code)
-        sink.status = error.status_code
-        record_outcome(handler, host, sink, call.model_id)
+        record_outcome(handler, host, sink, call.model_id, (adapter.id, error))
         raise
     finally:
         host.get_registry().finish(live_id)
@@ -161,7 +160,7 @@ def _pin_effort(route: Any) -> Any:
 def _attempt(route: Any, spec: Any, body: Any, attempt: RouteAttempt) -> None:
     selected, adapter = _selected(route, spec)
     selected, body = _pem.apply_attempt_effort_map(selected, adapter, body)
-    route.handler._transport_attempt = attempt
+    begin_attempt(route.handler, attempt)
     try:
         if isinstance(adapter, route.host.PassthroughAdapter) and spec.credential_ref is not None:
             # Только credential overlay требует локального adapter; реестр не меняется.
@@ -273,7 +272,7 @@ def _run_routes(route: Any, routes: Any, seed: str, policy: Any) -> None:
                             declared = failover
                 # timed_out — наблюдённый факт дедлайна попытки; commit/side-effects уже в state.
                 state = replace(attempt.state, timed_out=not isinstance(error, RouteRefusal) and attempt.remaining_s() <= 0)
-                last_error = recorded_refusal if recorded_refusal is not None else error
+                last_error = note_attempt_error(route, backend, recorded_refusal if recorded_refusal is not None else error)
             except BaseException as exc:
                 guard.record_exception(exc)
                 raise
@@ -283,6 +282,7 @@ def _run_routes(route: Any, routes: Any, seed: str, policy: Any) -> None:
         emit_route_failure(route, last_error, refusals, quota_skipped, retry_after)
     finally:
         finalize_routes_exit(route, reservation)
+        flush_terminal(route)
 
 def _request_policy(route: Any) -> Any:
     """Объединяет все источники ролей: header не может скрыть роль в body."""

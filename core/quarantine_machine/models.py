@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 VALID_STATES: frozenset[str] = frozenset({"LIVE", "GRACE", "QUARANTINE", "PROBE"})
 VALID_SOURCES: frozenset[str] = frozenset({"traffic", "probe"})
@@ -37,6 +37,9 @@ class RecordDict(TypedDict):
     sparse_fail_timestamps: list[float]
     legacy: bool
     legacy_fails: int | None
+    # AD-003: additive, отсутствуют в старых ledger-v2.json (читать через .get)
+    probe_request_id: NotRequired[str | None]
+    probe_last_activity_at: NotRequired[float | None]
 
 
 class LedgerDict(TypedDict):
@@ -127,6 +130,8 @@ def make_default_record(
         "sparse_fail_timestamps": [],
         "legacy": legacy,
         "legacy_fails": legacy_fails,
+        "probe_request_id": None,
+        "probe_last_activity_at": None,
     }
 
 

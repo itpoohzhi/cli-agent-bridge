@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import cast, override
 
 import core.routing_contract as _contract
+from core.runtime_env import DynamicFlagSource
 
 _HASH_SPACE = 1 << 256
 _UINT64_SPACE = 1 << 64
 _COUNTER_BYTES = 8
+_OVERRIDE_SOURCES: frozenset[object] = frozenset({"model-override", "provider-override"})
+_ZERO_OVERRIDE_EXCLUDE = DynamicFlagSource(
+    "BRIDGE_ROUTING_ZERO_WEIGHT_OVERRIDE_EXCLUDE", default=True
+)
 
 
 def _uint64(value: int) -> bytes:
@@ -44,19 +49,76 @@ def _draw_index(routes: list[_contract.RouteSpec], domain: bytes, round_no: int)
     raise ValueError("routing_ticket_out_of_range")
 
 
+def _excluded_zero_override(route: _contract.RouteSpec) -> bool:
+    """AD-009: явный операторский weight=0 полностью исключает маршрут."""
+    return route.weight == 0 and route.params.get("weight_source") in _OVERRIDE_SOURCES
+
+
+def _excluded_backends(routing: Mapping[str, object]) -> frozenset[str]:
+    """AD-009: backend'ы с явным operator weight=0 из проекции weight_sources."""
+    if not _ZERO_OVERRIDE_EXCLUDE.enabled(fallback=True):
+        return frozenset()
+    sources = routing.get("weight_sources")
+    if not isinstance(sources, Mapping):
+        return frozenset()
+    view = cast(Mapping[str, object], sources)
+    raw = routing.get("routes")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+        return frozenset()
+    excluded: set[str] = set()
+    for item in cast(Sequence[object], raw):
+        if not isinstance(item, Mapping):
+            continue
+        route = cast(Mapping[str, object], item)
+        backend = route.get("backend")
+        if (
+            isinstance(backend, str)
+            and route.get("weight") == 0
+            and view.get(backend) in _OVERRIDE_SOURCES
+        ):
+            excluded.add(backend)
+    return frozenset(excluded)
+
+
+def _drawn_routes(
+    routing: Mapping[str, object], excluded: frozenset[str]
+) -> tuple[_contract.RouteSpec, ...]:
+    """Parse-путь жеребьёвки без исключённых маршрутов; DTO остаётся строгим."""
+    routes = _contract.parse_routes({"routing": routing})
+    if not excluded:
+        return routes
+    return tuple(route for route in routes if route.backend not in excluded)
+
+
+def _without_zero_override(
+    snapshot: Iterable[_contract.RouteSpec],
+) -> tuple[_contract.RouteSpec, ...]:
+    """AD-009: убирает маршруты с явным операторским weight=0."""
+    return tuple(r for r in snapshot if not _excluded_zero_override(r))
+
+
+def _split_routes(
+    routes: Iterable[_contract.RouteSpec],
+) -> tuple[list[_contract.RouteSpec], tuple[str, ...]]:
+    """Делит снимок на взвешенные маршруты и упорядоченные резервы (weight=0)."""
+    snapshot = _contract.normalize_routes(routes)
+    if _ZERO_OVERRIDE_EXCLUDE.enabled(fallback=True):
+        snapshot = _without_zero_override(snapshot)
+    remaining = [route for route in snapshot if route.enabled and route.weight > 0]
+    reserves = sorted(
+        (route for route in snapshot if route.enabled and route.weight == 0),
+        key=lambda route: (route.priority, route.route_id, route.backend),
+    )
+    return remaining, tuple(route.backend for route in reserves)
+
+
 class RouteDraw(Iterator[str]):
     """Владеет остатком одной жеребьёвки; следующий SHA считается лишь по next."""
 
     def __init__(self, routes: Iterable[_contract.RouteSpec], domain: bytes) -> None:
-        snapshot = _contract.normalize_routes(routes)
-        self._remaining: list[_contract.RouteSpec] = [
-            route for route in snapshot if route.enabled and route.weight > 0
-        ]
-        reserves = sorted(
-            (route for route in snapshot if route.enabled and route.weight == 0),
-            key=lambda route: (route.priority, route.route_id, route.backend),
-        )
-        self._reserves: Iterator[str] = iter(tuple(route.backend for route in reserves))
+        remaining, reserves = _split_routes(routes)
+        self._remaining: list[_contract.RouteSpec] = remaining
+        self._reserves: Iterator[str] = iter(reserves)
         self._domain: bytes = domain
         self._round_no: int = 0
 
@@ -95,7 +157,8 @@ def route_order(
     """Возвращает weighted draw, затем резервы, не меняя frozen catalog_hash.
 
     Schema/hash проверяются при загрузке каталога, eligibility снимок формируется
-    до вызова. Здесь нет env, RNG, health I/O или разрешения повторять исполнение.
+    до вызова. Kill-switch BRIDGE_ROUTING_ZERO_WEIGHT_OVERRIDE_EXCLUDE (AD-009)
+    исключает operator weight=0; fleet weight=0 резервы всегда сохраняются.
     """
     routing = model.get("routing")
     if routing is None:
@@ -116,5 +179,7 @@ def route_order(
             _contract.required_text(seed),
         ]
     )
-    routes = _contract.parse_routes(model) if eligible is None else eligible
-    return RouteDraw(routes, domain)
+    excluded = _excluded_backends(routing)
+    if eligible is not None:
+        return RouteDraw(eligible, domain)
+    return RouteDraw(_drawn_routes(routing, excluded), domain)

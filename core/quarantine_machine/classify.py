@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-COUNTING_FAILURE_CLASSES: frozenset[str] = frozenset({"ROUTE", "TRANSPORT", "QUOTA"})
+# AD-005: TRANSPORT (502/504/connection) — инфраструктурный сбой, паритет v1
+# _is_infrastructure_network_error; не считается в страйки, журналируется как ignored.
+COUNTING_FAILURE_CLASSES: frozenset[str] = frozenset({"ROUTE", "QUOTA"})
 IGNORED_CLASSES: frozenset[str] = frozenset(
-    {"MANUAL_SWITCH", "CLIENT_CANCEL", "LATENCY_ONLY", "UNKNOWN", "READ_ERROR"}
+    {"TRANSPORT", "MANUAL_SWITCH", "CLIENT_CANCEL", "LATENCY_ONLY", "UNKNOWN", "READ_ERROR"}
 )
 KNOWN_CLASSES: frozenset[str] = COUNTING_FAILURE_CLASSES | IGNORED_CLASSES | frozenset({"OK_200"})
 
