@@ -204,3 +204,114 @@ class ConfigLockAutoRecompileTests(unittest.TestCase):
             startup(self.fleet, self.lock, self.providers, mode="enforce")
         self.assertEqual(raised.exception.code, 78)
         self.assertEqual(self.fleet.read_bytes(), raw)
+
+
+class ConfigLockModeAndManagedGuardTests(unittest.TestCase):
+    """RW-002/RW-004: recompile только в enforce и только для управляемого каталога; shadow/warn — read-only."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.providers = self.root / "providers.d"
+        shutil.copytree(Path(__file__).resolve().parents[1] / "providers.d", self.providers)
+        self.fleet = self.root / "fleet.json"
+        self.lock = self.root / "catalog.lock.json"
+        env = {"BRIDGE_STATE_DIR": str(self.root / "state")}
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        os.environ.pop(flr.EXPLICIT_FLEET_ENV, None)
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.temp.cleanup)
+        self.assertTrue(flr.recompile(self.providers, self.fleet, self.lock))
+
+    def _snap(self) -> tuple[bytes | None, bytes | None, int | None, int | None]:
+        def stat(p: Path) -> int | None:
+            return p.stat().st_mtime_ns if p.exists() else None
+
+        return (
+            self.fleet.read_bytes() if self.fleet.exists() else None,
+            self.lock.read_bytes() if self.lock.exists() else None,
+            stat(self.fleet),
+            stat(self.lock),
+        )
+
+    def test_shadow_and_warn_are_read_only_and_log_drift(self) -> None:
+        for mode in ("shadow", "warn"):
+            for breakage in ("stale_lock", "missing_lock"):
+                with self.subTest(mode=mode, breakage=breakage):
+                    self.assertTrue(flr.recompile(self.providers, self.fleet, self.lock))
+                    if breakage == "stale_lock":
+                        doc = json.loads(self.lock.read_text(encoding="utf-8"))
+                        doc["fleet_sha256"] = "0" * 64
+                        self.lock.write_text(json.dumps(doc), encoding="utf-8")
+                        reason = "fleet_lock_sha256_mismatch"
+                    else:
+                        self.lock.unlink()
+                        reason = "lock_missing"
+                    before = self._snap()
+                    with mock.patch.object(flr, "recompile") as recompile, \
+                            self.assertLogs("core.config_lock", level="WARNING") as logs:
+                        report = startup(self.fleet, self.lock, self.providers, mode=mode)
+                    recompile.assert_not_called()
+                    self.assertTrue(report.drifted)
+                    self.assertEqual(report.reason, reason)
+                    self.assertIn(f"config_lock_drift reason={reason}", "\n".join(logs.output))
+                    self.assertEqual(self._snap(), before)
+
+    def test_enforce_logs_drift_then_recovers_once(self) -> None:
+        self.lock.unlink()
+        with self.assertLogs("core.config_lock", level="INFO") as logs, \
+                mock.patch.object(flr, "recompile", wraps=flr.recompile) as recompile:
+            report = startup(self.fleet, self.lock, self.providers, mode="enforce")
+        self.assertEqual(report.status, "ok")
+        self.assertEqual(recompile.call_count, 1)
+        text = "\n".join(logs.output)
+        self.assertIn("config_lock_drift reason=lock_missing", text)
+        self.assertIn("config_lock_auto_recompiled reason=lock_missing", text)
+
+    def test_unmanaged_fleet_is_never_overwritten_or_locked(self) -> None:
+        custom = self.root / "custom"
+        custom.mkdir()
+        fleet, lock = custom / "fleet.json", custom / "catalog.lock.json"
+        for variant in ("lock_missing", "lock_mismatch"):
+            for mode in ("shadow", "warn", "enforce"):
+                with self.subTest(variant=variant, mode=mode):
+                    fleet.write_bytes(b'{"operator": "custom"}\n')
+                    lock.unlink(missing_ok=True)
+                    if variant == "lock_mismatch":
+                        lock.write_text(json.dumps({"fleet_sha256": "0" * 64}), encoding="utf-8")
+                    fleet_before = fleet.read_bytes()
+                    lock_before = lock.read_bytes() if lock.exists() else None
+                    with mock.patch.dict(os.environ, {flr.EXPLICIT_FLEET_ENV: str(fleet)}), \
+                            mock.patch("core.catalog_promote.write_compiled_state") as writer, \
+                            redirect_stderr(io.StringIO()), self.assertLogs("core.config_lock", level="WARNING") as logs:
+                        if mode == "enforce":
+                            with self.assertRaises(SystemExit) as raised:
+                                startup(fleet, lock, self.providers, mode=mode)
+                            self.assertEqual(raised.exception.code, 78)
+                        else:
+                            report = startup(fleet, lock, self.providers, mode=mode)
+                            self.assertTrue(report.drifted)  # исходный дрейф не маскируется под ok
+                    writer.assert_not_called()
+                    self.assertIn("config_lock_drift", "\n".join(logs.output))
+                    self.assertEqual(fleet.read_bytes(), fleet_before)
+                    self.assertEqual(lock.read_bytes() if lock.exists() else None, lock_before)
+
+    def test_post_recompile_check_failure_restores_disk_snapshot(self) -> None:
+        self.fleet.write_bytes(self.fleet.read_bytes() + b"\n")
+        old_fleet = self.fleet.read_bytes()
+        old_lock = self.lock.read_bytes()
+        bad = LockReport(status="invalid", reason="config_schema_violation", drifted=True)
+        real_check = check_lock
+        calls: list[int] = []
+
+        def fake_check(*args, **kwargs):  # первый вызов (startup) — настоящий, повторный — «не ok»
+            calls.append(1)
+            return real_check(*args, **kwargs) if len(calls) == 1 else bad
+
+        with mock.patch("core.config_lock.check_lock", side_effect=fake_check), \
+                redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            startup(self.fleet, self.lock, self.providers, mode="enforce")
+        self.assertEqual(raised.exception.code, 78)
+        self.assertEqual(self.fleet.read_bytes(), old_fleet)
+        self.assertEqual(self.lock.read_bytes(), old_lock)

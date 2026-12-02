@@ -76,17 +76,25 @@ def check_lock(fleet_path: Path, lock_path: Path, providers_dir: Path) -> LockRe
 
 
 def _auto_recompile(rep: LockReport, fleet_path: Path, lock_path: Path, providers_dir: Path) -> LockReport | None:
-    """Одна попытка пересобрать артефакты из `providers.d/`; `None` — не вышло (fail-closed сохраняется)."""
+    """Одна попытка пересобрать управляемые артефакты из `providers.d/`; `None` — не вышло (fail-closed сохраняется).
+
+    Только для управляемого каталога (без `DROID_DSH_BRIDGE_FLEET`); при неуспешной повторной проверке
+    замка диск возвращается к исходным байтам обоих файлов.
+    """
     from core import fleet_live_reload as flr
 
     if rep.status not in ("drift", "missing") or rep.reason not in flr.RECOMPILABLE_REASONS:
         return None
-    if not flr.can_recompile(providers_dir) or not flr.recompile(providers_dir, fleet_path, lock_path):
+    if not flr.managed() or not flr.can_recompile(providers_dir):
+        return None
+    snapshot = flr.snapshot_files((fleet_path, lock_path))
+    if not flr.recompile(providers_dir, fleet_path, lock_path):
         return None
     new_rep = check_lock(fleet_path, lock_path, providers_dir)
     if new_rep.status != "ok":
+        restored = flr.restore_files(snapshot)
         logging.getLogger(__name__).warning(
-            "config_lock_auto_recompile_failed reason=%s status=%s", new_rep.reason, new_rep.status
+            "config_lock_auto_recompile_failed reason=%s status=%s restored=%s", new_rep.reason, new_rep.status, restored
         )
         return None
     logging.getLogger(__name__).info(
@@ -100,19 +108,15 @@ def startup(fleet_path: Path, lock_path: Path, providers_dir: Path, mode: str | 
     if eff_mode == "off":
         return LockReport.skipped()
     rep = check_lock(fleet_path, lock_path, providers_dir)
-    if rep.status != "ok":
-        recovered = _auto_recompile(rep, fleet_path, lock_path, providers_dir)
+    if rep.status == "ok":
+        return rep
+    logging.getLogger(__name__).warning(
+        "config_lock_drift reason=%s status=%s violations=%d", rep.reason, rep.status, len(rep.violations)
+    )
+    if eff_mode == "enforce":
+        recovered = _auto_recompile(rep, fleet_path, lock_path, providers_dir)  # единственная мутирующая ветка
         if recovered is not None:
             return recovered
-        if eff_mode in ("shadow", "warn"):
-            logging.getLogger(__name__).warning(
-                "config_lock_drift reason=%s status=%s violations=%d",
-                rep.reason,
-                rep.status,
-                len(rep.violations),
-            )
-            return rep
-        if eff_mode == "enforce":
-            sys.stderr.write(f"config_lock_error: {rep.reason}\n")
-            raise SystemExit(78)
+        sys.stderr.write(f"config_lock_error: {rep.reason}\n")
+        raise SystemExit(78)
     return rep

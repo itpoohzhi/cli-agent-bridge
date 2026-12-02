@@ -7557,6 +7557,8 @@ def main() -> None:
             "BRIDGE_KEY (or DROID_DSH_BRIDGE_KEY) is required; refusing to start\n"
         )
         raise SystemExit(1)
+    _w2_seam.startup(FLEET_PATH, _flr.lock_path_for(FLEET_PATH), _PROVIDERS_DIR)  # до любого использования FLEET
+    _flr.sync_loaded(sys.modules[__name__])  # автоперекомпиляция -> FLEET/MODEL_ID/BACKENDS = диск
     _budget = _ByteBudget(int(FLEET["admission"]["max_inflight_body_bytes"]))
     try:
         WORKSPACE.mkdir(parents=True, exist_ok=True)
@@ -7594,7 +7596,6 @@ def main() -> None:
             reason = _image_proof_reason(model)
             if reason:
                 _log(f"image_proof_invalid model={mid} reason={reason}")
-    _w2_seam.startup(FLEET_PATH, _flr.lock_path_for(FLEET_PATH), _PROVIDERS_DIR)
     server = Server((HOST, PORT), Handler)
     emit_legacy_knob_warning(_log, server._admission_budget.limit)
     if _is_drain_enabled():
