@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, cast
+from core.stdio_resident import rate_limit_policy as rl
 
 ZERO_CANON_PROFILE: Final[str] = "zero-canon"
 STANDARD_PROFILE: Final[str] = "standard"
@@ -250,15 +251,11 @@ def parse_attestation_header(header_value: str) -> dict[str, str]:
 
 
 def _is_rate_limit(lower_msg: str, status_code: int | None) -> bool:
-    return status_code == 429 or any(k in lower_msg for k in ("429", "rate limit", "quota"))
+    return status_code == 429 or rl.text_is_rate_limit(lower_msg)
 
 
 def _classify_rate_limit(lower_msg: str) -> str:
-    if any(m in lower_msg for m in _QUOTA_KEYS):
-        return "quota_exhausted"
-    if any(m in lower_msg for m in _TRANSIENT_KEYS):
-        return "rate_limit_transient"
-    return "rate_limit_unknown"
+    return rl.canon_rate_limit_kind(lower_msg)
 
 
 def _resolve_error_class(lower_msg: str, status_code: int | None, timeout_kind: str | None) -> str:

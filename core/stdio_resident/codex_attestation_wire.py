@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from core.codex_zero_canon_policy import CodexZeroCanonPolicyError
-from core.resident_failover import should_defer_sse_headers
+from core.resident_failover import send_json_with_headers, should_defer_sse_headers
 from core.stdio_resident.codex_protocol_fsm import ProtocolPhase, ProtocolState
 from core.stdio_resident.sse_error_bridge import sanitize_log_text
 from core.stdio_resident.turn_error_sse import ResidentTurnError, build_turn_error, sanitize_error_message
@@ -281,7 +281,7 @@ class ZeroCanonSseHeaderGate:
             safe_err = sanitize_log_text(resp.message, extra_code=resp.code)
             log_fn(f"sse_pre_stream_error status={status} code={resp.code} err={safe_err!r}")
         self.failed_closed, self.handler._response_status = True, status
-        self.handler._send(status, resp.body)
+        send_json_with_headers(self.handler, status, resp.body, resp.headers)
         return True
 
     def finalize_zero_chunk_headers(self, err: Mapping[str, Any] | None = None) -> bool:

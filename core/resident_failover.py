@@ -7,7 +7,7 @@ import os
 import re
 import zlib
 from collections.abc import Callable, Mapping
-from typing import Final, Protocol
+from typing import Final, Protocol, cast
 
 from core.route_attempts import RouteRefusal
 from core.runtime_env import env_bool
@@ -28,6 +28,31 @@ class _FailureLease(Protocol):
 
 class _JsonHandler(Protocol):
     def _send(self, code: int, payload: dict[str, object], /) -> None: ...
+
+
+class _JsonHandlerWithHeaders(Protocol):
+    def _send(
+        self,
+        code: int,
+        payload: dict[str, object],
+        /,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None: ...
+
+
+def _safe_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    return {k: v for k, v in headers.items() if "\r" not in k and "\n" not in k and "\r" not in v and "\n" not in v}
+
+
+def send_json_with_headers(
+    handler: object, status: int, body: dict[str, object], headers: Mapping[str, str] | None = None
+) -> None:
+    clean = _safe_headers(headers or {})
+    if not clean:
+        cast(_JsonHandler, handler)._send(status, body)  # pyright: ignore[reportPrivateUsage]
+        return
+    cast(_JsonHandlerWithHeaders, handler)._send(status, body, extra_headers=clean)  # pyright: ignore[reportPrivateUsage]
 
 
 def is_precommit(handler: object, live_sent: int = 0) -> bool:
@@ -62,9 +87,10 @@ def cli_resident_refusal(exc: ResidentTurnError) -> RouteRefusal:
         response_body = json.dumps(
             raw_body, ensure_ascii=False, default=str
         ).encode("utf-8")
+    extra = tuple((k, v) for k, v in _safe_headers(exc.response.headers).items() if k.lower() != "content-type")
     return RouteRefusal(
         status_code=status_code,
-        response_headers=_JSON_HEADERS,
+        response_headers=(*_JSON_HEADERS, *extra),
         response_body=response_body,
     )
 
@@ -136,7 +162,7 @@ def handle_json_resident_error(
         f"json_resident_error status={exc.status} code={exc.response.code} err={safe_err!r}"
     )
     lease.record_failure(exc)
-    handler._send(exc.status, exc.response.body)  # pyright: ignore[reportPrivateUsage]
+    send_json_with_headers(handler, exc.status, exc.response.body, exc.response.headers)
 
 
 def maybe_raise_sse_precommit_refusal(
