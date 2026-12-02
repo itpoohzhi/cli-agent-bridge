@@ -332,39 +332,51 @@ def test_muse_ember_paired_zero_canon_nonstream_and_sse_usage_and_isolation() ->
         assert u["prompt_tokens_details"]["cached_tokens"] == 19060
         assert u["completion_tokens_details"]["reasoning_tokens"] == 209
 
-    # SSE stream=true with stream_options.include_usage=true emits usage chunk with cached & reasoning tokens
-    sse_frames: list[str] = []
-    sse_handler = object.__new__(server.Handler)
-    sse_handler._headers_already_sent = True
-    sse_handler._review_profile = "Zero-Canon"
-    sse_handler._trace = type(
-        "_Trace", (), {"request_id": "req-muse-sse-zc", "subagent_id": "onboard-zc-probe", "subagent_role": None}
-    )()
-    sse_handler._context_pruned = ""
-    sse_handler._active_managed_turn = None
-    sse_handler._current_lease = lambda: _Lease()
-    sse_handler._emit = lambda frame: sse_frames.append(frame) or True
-    sse_handler._error_body = lambda _out: None
-    sse_handler._record_turn_outcome = lambda *_a, **_kw: None
-    sse_handler._reserve_delivery = lambda _out: None
-    sse_handler._telemetry_error = lambda *_a, **_kw: None
-    sse_handler._telemetry_note = lambda *_a, **_kw: None
-    sse_handler._telemetry_usage = lambda *_a, **_kw: None
-    sse_handler.connection = type("_Conn", (), {"gettimeout": lambda self: 10.0, "settimeout": lambda self, _t: None})()
-    sse_handler._dispatch = lambda _ctx, _ka, sw: (
-        sw("content", "PONG"),
-        {"state": "done", "backend_kind": "stdio_resident", "text": "PONG", "events": [("content", "PONG")], "usage": dict(usage_in), "turn_usage": turn_usage, "tool_calls": []},
-    )[1]
-    sse_handler._serve_sse_body({"model": "muse-ember-1.0", "backend": "muse", "include_usage": True})
-    usage_chunks = [
-        json.loads(f[6:])["usage"]
-        for f in sse_frames
-        if f.startswith("data: ") and not f.startswith("data: [DONE]") and json.loads(f[6:]).get("usage")
-    ]
-    assert len(usage_chunks) == 1
-    assert usage_chunks[0]["prompt_tokens"] == 19383
-    assert usage_chunks[0]["prompt_tokens_details"]["cached_tokens"] == 19060
-    assert usage_chunks[0]["completion_tokens_details"]["reasoning_tokens"] == 209
+    # Paired SSE stream=true (Zero-Canon + Control) running real ZeroCanonSseHeaderGate (_headers_already_sent=False)
+    for review_profile in ("Zero-Canon", None):
+        sse_req_id = f"req-muse-sse-{'zc' if review_profile else 'ctrl'}"
+        sse_frames: list[str] = []
+        sse_statuses: list[int] = []
+        sse_hdrs: list[tuple[str, str]] = []
+        sse_handler = object.__new__(server.Handler)
+        sse_handler._headers_already_sent = False
+        sse_handler._response_status = None
+        sse_handler._review_profile = review_profile
+        sse_handler._zero_canon_admission = None
+        sse_handler._zero_canon_completion = None
+        sse_handler._trace = type(
+            "_Trace", (), {"request_id": sse_req_id, "subagent_id": "onboard-zc-probe", "subagent_role": None}
+        )()
+        sse_handler._context_pruned = None
+        sse_handler._active_managed_turn = None
+        sse_handler.send_response = lambda s, _st=sse_statuses: _st.append(s)
+        sse_handler.send_header = lambda k, v, _h=sse_hdrs: _h.append((k, v))
+        sse_handler.end_headers = lambda: None
+        sse_handler._current_lease = lambda: _Lease()
+        sse_handler._emit = lambda frame, _f=sse_frames: _f.append(frame) or True
+        sse_handler._error_body = lambda _out: None
+        sse_handler._record_turn_outcome = lambda *_a, **_kw: None
+        sse_handler._reserve_delivery = lambda _out: None
+        sse_handler._telemetry_error = lambda *_a, **_kw: None
+        sse_handler._telemetry_note = lambda *_a, **_kw: None
+        sse_handler._telemetry_usage = lambda *_a, **_kw: None
+        sse_handler.connection = type("_Conn", (), {"gettimeout": lambda self: 10.0, "settimeout": lambda self, _t: None})()
+        sse_handler._dispatch = lambda _ctx, _ka, sw: (
+            sw("content", "PONG"),
+            {"state": "done", "backend_kind": "stdio_resident", "text": "PONG", "events": [("content", "PONG")], "usage": dict(usage_in), "turn_usage": turn_usage, "tool_calls": []},
+        )[1]
+        sse_handler._serve_sse_body({"model": "muse-ember-1.0", "backend": "muse", "include_usage": True})
+        assert sse_statuses == [200]
+        assert ("X-Request-Id", sse_req_id) in sse_hdrs
+        usage_chunks = [
+            json.loads(f[6:])["usage"]
+            for f in sse_frames
+            if f.startswith("data: ") and not f.startswith("data: [DONE]") and json.loads(f[6:]).get("usage")
+        ]
+        assert len(usage_chunks) == 1
+        assert usage_chunks[0]["prompt_tokens"] == 19383
+        assert usage_chunks[0]["prompt_tokens_details"]["cached_tokens"] == 19060
+        assert usage_chunks[0]["completion_tokens_details"]["reasoning_tokens"] == 209
 
     # External provider trust boundary: X-Review-Profile never forwarded to external paths
     for ext_path in ("/neuralwatt/v1", "/sg-qwen", "/go/v1", "/cloudru/v1"):
