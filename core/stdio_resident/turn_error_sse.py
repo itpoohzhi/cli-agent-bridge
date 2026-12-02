@@ -17,6 +17,8 @@ from core.codex_zero_canon_policy import (
 from core.error_code_v2 import event_code as _w2_event_code
 from core.log_redaction import redact_log_text
 from core.runtime_env import env_bool, positive_int
+from core.stdio_resident import rate_limit_env as rle
+from core.stdio_resident import rate_limit_policy as rl
 from core.stdio_resident.process_pool import SlotLeaseTimeoutError
 from core.stdio_resident.runtime_types import BridgeDrainingError
 
@@ -25,13 +27,6 @@ DEFAULT_ERROR_MAX_CHARS: Final[int] = 500
 ERROR_MAX_CHARS_ENV: Final[str] = "BRIDGE_STDIO_ERROR_MAX_CHARS"
 TURN_TIMEOUT_502_ENV: Final[str] = "BRIDGE_RESIDENT_TURN_TIMEOUT_502_ENABLED"
 
-_RATE_LIMIT_MARKERS: Final[tuple[str, ...]] = (
-    "429",
-    "rate limit",
-    "rate_limit",
-    "quota",
-    "too many requests",
-)
 _PROTOCOL_MARKERS: Final[tuple[str, ...]] = (
     "handshake",
     "malformed json",
@@ -66,6 +61,8 @@ _SAFE_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "slot_lease_timeout",
         "turn_timeout",
         "rate_limit_exceeded",
+        "usage_limit_exceeded",
+        "session_budget_exceeded",
     )
 )
 
@@ -168,7 +165,7 @@ def _classify_message_text(lower: str) -> tuple[int, str, str]:
         return 503, "service_unavailable", "slot_lease_timeout"
     if "no available accounts" in lower or "credential_unavailable" in lower:
         return 503, "service_unavailable", "credential_unavailable"
-    if _has_marker(lower, _RATE_LIMIT_MARKERS):
+    if rl.text_is_rate_limit(lower):
         classified = classify_error(lower, status_code=429)
         return classified.http_status, "rate_limit_error", classified.error_class
     if _has_marker(lower, _INCOMPLETE_MARKERS):
@@ -249,6 +246,7 @@ def build_turn_error(
         "error": {"message": message, "type": error_type, "code": code}
     }
     frame = "data: " + json.dumps(body, ensure_ascii=False) + "\n\n"
+    headers = rle.retry_after_headers(str(error), status=status) if not live_sent else {}
     return TurnErrorResponse(
         status=status if not live_sent else 200,
         error_type=error_type,
@@ -256,6 +254,7 @@ def build_turn_error(
         message=message,
         sse=frame + DONE_FRAME,
         body=body,
+        headers=headers,
     )
 
 

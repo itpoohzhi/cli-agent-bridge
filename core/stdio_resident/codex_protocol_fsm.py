@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TypeAlias, cast
+from core.stdio_resident import rate_limit_env as rle
 
 JsonMap: TypeAlias = Mapping[str, object]
 
@@ -102,8 +103,7 @@ def _term(s: ProtocolState, phase: ProtocolPhase, status: str, bump: bool = Fals
 
 
 def _err(err: object, default: str) -> str:
-    m = _as_map(err)
-    return (_str(m.get("message")) if m is not None else None) or (str(err) if err else default)
+    return rle.error_text(err, default)
 
 
 def _extract_id(res: JsonMap | None, obj: str, flat: str) -> str | None:
@@ -255,7 +255,7 @@ def _on_turn_notification(s: ProtocolState, method: str, p: JsonMap) -> Transiti
     if method in _DELTAS:
         return _on_delta(s, _DELTAS[method], p)
     if method == "error":
-        if p.get("willRetry") is True or p.get("threadId") not in (None, s.thread_id):
+        if p.get("threadId") not in (None, s.thread_id) or (p.get("willRetry") is True and rle.ignore_retry(p.get("error"))):
             return s, ()
         return _fail(s, "resident_protocol_failed", _err(p.get("error"), "upstream err"))
     if (s.zero_canon or s.suppress_tools) and _is_tool_event(method, p) and p.get("threadId") in (None, s.thread_id):
