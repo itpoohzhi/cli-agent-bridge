@@ -7,6 +7,7 @@ env/dynamic_config (fail-closed default=False), применение фазов�
 
 from __future__ import annotations
 
+import contextlib
 import os
 import socket
 import threading
@@ -255,11 +256,13 @@ def send_overloaded_503(
     line = f"reject reason=overloaded model=unknown model_len=0 client={peer}"
     if load_admission_idle_config().admission_telemetry_enabled:
         snap = tracker.snapshot(budget.limit, rejects)
-        line += (
-            f" active={snap['active']} idle={snap['idle']} total={snap['total']}"
-            f" limit={snap['limit']} max_idle_age_s={snap['max_idle_age_s']}"
-        )
+        line += f" active={snap['active']} idle={snap['idle']} total={snap['total']} limit={snap['limit']} max_idle_age_s={snap['max_idle_age_s']}"
     log_fn(line)
+    # Fail-open аудит не влияет на wire-ответ; чтения запроса здесь нет.
+    with contextlib.suppress(Exception):
+        from core.pre_dispatch_503_log import build_pre_dispatch_503_line as audit_line
+        if audit := audit_line({"request_id": "-", "model": "unknown", "source": "http_accept"}, {"error": {"type": "server_overloaded"}}, env=os.environ):
+            log_fn(audit)
     try:
         if isinstance(request, socket.socket):
             request.sendall(_OVERLOAD_503_WIRE)

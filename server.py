@@ -191,6 +191,7 @@ from core.watchdog import (  # noqa: E402,F401
 )
 from core.model_penalty import get_penalty_tracker  # noqa: E402
 from core.quarantine_v2_format import LazyBridgeTracker, start_bridge_tracker  # noqa: E402
+from core.pre_dispatch_503_log import build_pre_dispatch_503_line  # noqa: E402
 from core import request_id as _w2_rid, wave2_seam as _w2_seam  # noqa: E402
 from core.error_code_v2 import reject_code as _w2_reject_code  # noqa: E402
 from core.cli_runtime_config import (  # noqa: E402 - импорт после настройки путей пакетов
@@ -5232,6 +5233,16 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
 
     def _send(self, code: int, payload: dict, extra_headers: dict[str, str] | None = None) -> None:
         payload, extra_headers = _w2_seam.egress(int(code), payload, extra_headers)
+        if int(code) == 503 and getattr(self, "_pre_dispatch_503_scope", False):
+            try:  # Fail-open аудит: trace/context/header и метаданные запроса дают поля строки.
+                trace = getattr(self, "_trace", None)
+                rid = getattr(trace, "request_id", None) or _w2_seam.current_request_id.get() or self.headers.get("X-Request-Id")
+                req = getattr(self, "_req_meta", None) or getattr(self, "_parsed_req", None) or {}
+                ctx = {"request_id": rid, "model": req.get("model") if isinstance(req, dict) else None, "source": "http"}
+                if audit := build_pre_dispatch_503_line(ctx, payload, env=os.environ, resolve_model=lambda c: known_model(str(c.get("model") or ""))):
+                    _log(audit)
+            except Exception:
+                pass
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self._response_status = int(code)
         self._telemetry_error_response(int(code), payload, body)
@@ -5417,14 +5428,9 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
         }
         self._send(200, payload, extra_headers={"ETag": _etag(payload)})
 
-    def _log_reject(
-        self, reason: str, model: str = "unknown", model_len: int = 0
-    ) -> None:
+    def _log_reject(self, reason: str, model: str = "unknown", model_len: int = 0) -> None:
         """Строка отказа в журнал (строгий формат RW-013)."""
-        _log(
-            f"reject reason={reason} model={model or 'unknown'} "
-            f"model_len={int(model_len)} client={self._client_tag()}"
-        )
+        _log(f"reject reason={reason} model={model or 'unknown'} model_len={int(model_len)} client={self._client_tag()}")
 
     def _reject(self, code: int, reason: str, message: str, model: str = "unknown", model_len: int = 0, extra_headers: dict[str, str] | None = None) -> None:
         """Отказ (до SSE): строка `reject …` в журнал и общий формат ошибки."""
@@ -6700,6 +6706,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
 
     @_w2_seam.request_scope
     def do_POST(self) -> None:  # noqa: N802
+        self._pre_dispatch_503_scope = not self.path.startswith("/v1/quarantine")
         return _transport_facade.handle_post(self, sys.modules[__name__])
 
     def _forwarded_env(
@@ -6915,11 +6922,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
     def _serve_resilient(self, backend_id: str, serve: Callable[[], None]) -> None:
         """Допуск по QoS-квоте, брейкеру и отсеку ДО любых заголовков; отказ — честный 503."""
         trace = getattr(self, "_trace", None)
-        subagent_id = (
-            getattr(trace, "subagent_id", None)
-            if trace
-            else self.headers.get("x-subagent-id")
-        )
+        subagent_id = getattr(trace, "subagent_id", None) if trace else self.headers.get("x-subagent-id")
         is_interactive = subagent_id is None or str(subagent_id).strip() == ""
 
         def _qos_limit(env_key: str, default_val: float, fallback: float) -> float:
@@ -7013,12 +7016,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
                 res_msg = f"Backend '{backend_id}' is temporarily unavailable: {exc.reason}"
                 if headers_sent[0]:
                     self._record_telemetry(status_code=503, error_type=exc.error_type)
-                    sse_err = format_stream_error_sse(
-                        message=res_msg,
-                        model=str((req or {}).get("model") or ""),
-                        code=exc.error_code,
-                        error_type=exc.error_type,
-                    )
+                    sse_err = format_stream_error_sse(message=res_msg, model=str((req or {}).get("model") or ""), code=exc.error_code, error_type=exc.error_type)
                     try:
                         self.wfile.write(sse_err.encode("utf-8"))
                         self.wfile.flush()
@@ -7035,6 +7033,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             try:
                 with lease:
                     try:
+                        self._pre_dispatch_503_scope = False
                         serve()
                     except (BrokenPipeError, ConnectionResetError):
                         lease.record_discard("client_disconnected")
