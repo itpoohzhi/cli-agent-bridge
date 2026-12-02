@@ -24,16 +24,17 @@ class HomeSyncSpec:
     filter_state_fn: Callable[[dict], dict] | None = None
     filter_settings_fn: Callable[[dict], dict] | None = None
     serialize_fn: Callable[[dict], bytes] | None = None
+    use_cache: bool = True
 class ClaudeHomeSync:
     """Единственный владелец блокировки и флага инициализации claude-home."""
     def __init__(self) -> None:
         """Создаёт приватную блокировку и сбрасывает флаг инициализации."""
         self._lock = threading.Lock()
-        self._initialized = False
+        self._initialized_keys: set[tuple[Path, Path]] = set()
     def reset_for_tests(self) -> None:
         """Сбрасывает кеш инициализации (только для тестов)."""
         with self._lock:
-            self._initialized = False
+            self._initialized_keys.clear()
     def read_regular_nofollow(self, path: Path) -> bytes | None:
         """Читает строго regular file через O_NOFOLLOW; symlink/ошибка -> None (0 TOCTOU)."""
         try:
@@ -102,8 +103,9 @@ class ClaudeHomeSync:
     def prepare_claude_home(self, spec: HomeSyncSpec) -> Path:
         """Полная подготовка home строго под блокировкой; повторные вызовы кешируются."""
         claude_dir = spec.claude_home / ".claude"
+        key = (spec.claude_home, spec.real_home)
         with self._lock:
-            if self._initialized and claude_dir.is_dir():
+            if spec.use_cache and key in self._initialized_keys and claude_dir.is_dir():
                 return spec.claude_home
             self.sync_claude_home_files(spec)
             raw = self.read_json_dict(spec.real_home / ".claude" / "settings.json")
@@ -111,7 +113,8 @@ class ClaudeHomeSync:
             if spec.filter_settings_fn is not None:
                 data = spec.filter_settings_fn(data)
             self.write_atomic_0600(claude_dir / "settings.json", self._serialize(spec, data))
-            self._initialized = True
+            if spec.use_cache:
+                self._initialized_keys.add(key)
             return spec.claude_home
 
 DEFAULT_HOME_SYNC = ClaudeHomeSync()

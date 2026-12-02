@@ -150,11 +150,12 @@ _write_atomic = DEFAULT_HOME_SYNC.write_atomic_0600
 _read_json_dict = DEFAULT_HOME_SYNC.read_json_dict
 
 
-def _home_spec(home: Path, real_home: Path) -> HomeSyncSpec:
+def _home_spec(home: Path, real_home: Path, use_cache: bool = True,
+               filter_settings: Callable[[dict], dict] = filter_claude_settings) -> HomeSyncSpec:
     """Спецификация общей синхронизации с фильтрами Zero-Canon."""
     return HomeSyncSpec(home, real_home, WORKSPACE, _CLAUDE_CA_FILES,
-                        filter_claude_state, filter_claude_settings,
-                        lambda data: serialize_claude_json(data).encode("utf-8"))
+                        filter_claude_state, filter_settings,
+                        lambda data: serialize_claude_json(data).encode("utf-8"), use_cache=use_cache)
 
 
 def _sync_ca_files(real_claude: Path, claude_dir: Path) -> None:
@@ -172,8 +173,9 @@ for _a in ("unregister", "set_blocked"):
 
 def _prepare_claude_home(claude_home: Path | None = None, real_home: Path | None = None) -> Path:
     """Делегирует подготовку изолированного home общему синхронизатору."""
+    use_cache = (claude_home, real_home) == (None, None)
     home = claude_home or WORKSPACE / "runtime" / "claude-home"
-    return DEFAULT_HOME_SYNC.prepare_claude_home(_home_spec(home, real_home or Path.home()))
+    return DEFAULT_HOME_SYNC.prepare_claude_home(_home_spec(home, real_home or Path.home(), use_cache, lambda d: filter_claude_settings(d)))
 MAX_CONCURRENT = int(os.environ.get("CLAUDE_P_BRIDGE_MAX_CONCURRENT", "32"))
 QUEUE_TIMEOUT_S = int(os.environ.get("CLAUDE_P_BRIDGE_QUEUE_TIMEOUT", "900"))
 KEEPALIVE_S = float(os.environ.get("CLAUDE_P_BRIDGE_KEEPALIVE", "15"))
