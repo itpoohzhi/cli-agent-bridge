@@ -192,7 +192,7 @@ from core.watchdog import (  # noqa: E402,F401
 from core.model_penalty import get_penalty_tracker  # noqa: E402
 from core.quarantine_v2_format import LazyBridgeTracker, start_bridge_tracker  # noqa: E402
 from core.pre_dispatch_503_log import build_pre_dispatch_503_line  # noqa: E402
-from core import request_id as _w2_rid, wave2_seam as _w2_seam  # noqa: E402
+from core import fleet_live_reload as _flr, request_id as _w2_rid, wave2_seam as _w2_seam  # noqa: E402
 from core.error_code_v2 import reject_code as _w2_reject_code  # noqa: E402
 from core.cli_runtime_config import (  # noqa: E402 - импорт после настройки путей пакетов
     CliRuntimeConfig,
@@ -571,14 +571,9 @@ def _load_fleet() -> dict:
     return catalog
 
 
-try:
-    FLEET = _load_fleet()
-except FleetViolation as violation:
-    sys.stderr.write(
-        f"fleet_invalid model={violation.model} reason={violation.reason}\n"
-    )
-    sys.stderr.flush()
-    raise SystemExit(1)
+_PROVIDERS_DIR = ROOT / "providers.d"
+FLEET = _flr.load_or_recover(_load_fleet, FLEET_PATH, _PROVIDERS_DIR)  # routing-hash drift: 1 перекомпиляция
+_refresh_fleet = _flr.make_refresh(sys.modules[__name__], _PROVIDERS_DIR)  # POST /v1/models/refresh
 
 MODEL_ID = ENV_MODEL or FLEET["default_model"]
 # Реестр адаптеров включённых бэкендов (ADR 0002): каталог читается лениво, чтобы подмена FLEET
@@ -7562,6 +7557,8 @@ def main() -> None:
             "BRIDGE_KEY (or DROID_DSH_BRIDGE_KEY) is required; refusing to start\n"
         )
         raise SystemExit(1)
+    _w2_seam.startup(FLEET_PATH, _flr.lock_path_for(FLEET_PATH), _PROVIDERS_DIR)  # до любого использования FLEET
+    _flr.sync_loaded(sys.modules[__name__])  # автоперекомпиляция -> FLEET/MODEL_ID/BACKENDS = диск
     _budget = _ByteBudget(int(FLEET["admission"]["max_inflight_body_bytes"]))
     try:
         WORKSPACE.mkdir(parents=True, exist_ok=True)
@@ -7599,7 +7596,6 @@ def main() -> None:
             reason = _image_proof_reason(model)
             if reason:
                 _log(f"image_proof_invalid model={mid} reason={reason}")
-    _w2_seam.startup(ROOT / "fleet.json", ROOT / "catalog.lock.json", ROOT / "providers.d")
     server = Server((HOST, PORT), Handler)
     emit_legacy_knob_warning(_log, server._admission_budget.limit)
     if _is_drain_enabled():

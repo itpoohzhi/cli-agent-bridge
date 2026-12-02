@@ -600,8 +600,12 @@ class TestCatalogClassI(unittest.TestCase):
     def test_valid_catalogue(self):
         catalog = server._build_catalog(self.data)
         self.assertEqual(catalog["default_model"], "muse-wonder-full-1.0")
-        # 3 подписочных droid и 16 моделей остальных бэкендов.
-        self.assertEqual(len(catalog["order"]), 19)
+        # Инварианты вместо жёсткого числа (live fleet.json меняется): order — уникальное подмножество каталога.
+        order = catalog["order"]
+        self.assertTrue(order)
+        self.assertEqual(len(order), len(set(order)))
+        self.assertLessEqual(set(order), {m["id"] for m in self.data["models"]})
+        self.assertIn(catalog["default_model"], order)
         self.assertEqual(
             server._build_catalog(copy.deepcopy(self.data))["schema_version"], 3
         )

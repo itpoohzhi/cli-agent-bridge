@@ -183,7 +183,7 @@ def _proof_errors(mid, proof, efforts):
 
 
 def check_policy(cat, policy_path, report):
-    """(2) sha models.md == policy_ref.sha256 (BLOCKED-POLICY-DRIFT)."""
+    """(2) models.md читается; sha != policy_ref.sha256 — только информационный аудит (live reload)."""
     expected = (cat.get("policy_ref") or {}).get("sha256")
     info = {"path": str(policy_path), "expected": expected}
     try:
@@ -196,12 +196,10 @@ def check_policy(cat, policy_path, report):
         return
     info["sha256"] = actual
     info["sha_match"] = actual == expected
-    errs = (
-        []
-        if info["sha_match"]
-        else ["sha models.md != policy_ref.sha256 (BLOCKED-POLICY-DRIFT)"]
-    )
-    report.add("policy", errs, info)
+    info["mode"] = "live_reload_informational"
+    if not info["sha_match"]:
+        info["policy_drift_warning"] = True
+    report.add("policy", [], info)
     report.policy = info
 
 

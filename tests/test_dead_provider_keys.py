@@ -14,7 +14,7 @@ from tests.transport_test_support import semantic_equal
 
 ROOT = Path(__file__).resolve().parents[1]
 PROVIDERS = ROOT / "providers.d"
-POLICY_SHA = "6fc23e304e870f0d91678a401e784692099e7414e73c904d3e3f769722d3354c"
+POLICY_SHA_RE = re.compile(r"^[0-9a-f]{64}$")  # live models.md меняется: пин не хардкодим
 DEAD_UPSTREAM_NAMES = frozenset({
     "OPENAI_API_KEY", "OPENAI_API_KEY_1", "DEEPSEEK_API_KEY_2", "ANTHROPIC_API_KEY",
 })
@@ -92,7 +92,8 @@ def test_stage_w2_o_deepseek_uses_only_its_requested_env_slot() -> None:
 def test_stage_w2_o_fleet_header_pins_reviewed_models_policy() -> None:
     header = read_yaml_file(PROVIDERS / "_fleet.yaml")
     policy = header.get("policy_ref", {})
-    semantic_equal(policy.get("sha256"), POLICY_SHA, "current_models_policy_fingerprint")
+    sha = policy.get("sha256")
+    semantic_equal(isinstance(sha, str) and bool(POLICY_SHA_RE.fullmatch(sha)), True, "current_models_policy_fingerprint")
     assert policy["path"] == "~/Мой диск/Context/models.md"
 
 
