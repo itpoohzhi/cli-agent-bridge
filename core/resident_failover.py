@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -42,14 +43,28 @@ class _JsonHandlerWithHeaders(Protocol):
 
 
 def _safe_headers(headers: Mapping[str, str]) -> dict[str, str]:
-    return {k: v for k, v in headers.items() if "\r" not in k and "\n" not in k and "\r" not in v and "\n" not in v}
+    return {
+        k: v
+        for k, v in headers.items()
+        if "\r" not in k and "\n" not in k and "\r" not in v and "\n" not in v and k.lower() != "content-length"
+    }
+
+
+def _supports_extra_headers(send_fn: object) -> bool:
+    if not callable(send_fn):
+        return False
+    try:
+        params = inspect.signature(send_fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "extra_headers" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
 
 
 def send_json_with_headers(
     handler: object, status: int, body: dict[str, object], headers: Mapping[str, str] | None = None
 ) -> None:
     clean = _safe_headers(headers or {})
-    if not clean:
+    if not clean or not _supports_extra_headers(getattr(handler, "_send", None)):
         cast(_JsonHandler, handler)._send(status, body)  # pyright: ignore[reportPrivateUsage]
         return
     cast(_JsonHandlerWithHeaders, handler)._send(status, body, extra_headers=clean)  # pyright: ignore[reportPrivateUsage]

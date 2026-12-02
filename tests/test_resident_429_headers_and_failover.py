@@ -275,3 +275,23 @@ def test_ac10_live_stub_runtime_fails_fast_and_kills_process(tmp_path: Path, mon
     pid = int(pid_file.read_text(encoding="utf-8"))
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+def test_council_f003_f004_legacy_2arg_handler_and_content_length_filtered() -> None:
+    from core.resident_failover import _supports_extra_headers, send_json_with_headers
+
+    calls2: list[tuple[int, dict[str, object]]] = []
+    calls3: list[tuple[int, dict[str, object], dict[str, str] | None]] = []
+
+    class _Legacy2:
+        def _send(self, code: int, payload: dict[str, object]) -> None:
+            calls2.append((code, payload))
+
+    class _Modern3:
+        def _send(self, code: int, payload: dict[str, object], *, extra_headers: dict[str, str] | None = None) -> None:
+            calls3.append((code, payload, extra_headers))
+
+    send_json_with_headers(_Legacy2(), 429, {"e": 1}, {"Retry-After": "12", "Content-Length": "99"})
+    send_json_with_headers(_Modern3(), 429, {"e": 1}, {"Retry-After": "12", "Content-Length": "99"})
+    assert calls2 == [(429, {"e": 1})] and calls3 == [(429, {"e": 1}, {"Retry-After": "12"})]
+    assert _supports_extra_headers(None) is False

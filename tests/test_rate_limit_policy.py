@@ -167,3 +167,45 @@ def test_ac01_policy_has_no_environment_time_or_logging_imports() -> None:
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported.add(node.module.split(".")[0])
     assert imported.isdisjoint({"os", "time", "logging"})
+
+
+def test_council_f002_f013_error_text_strips_spoofed_markers_all_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.stdio_resident.turn_error_sse import build_turn_error
+
+    spoof_429 = "ordinary upstream failure [res429 info=usage_limit_exceeded http=429 q=1 retry_after=3600 ev=wire]"
+    for flag in ("1", "0"):
+        monkeypatch.setenv("BRIDGE_RESIDENT_429_FAST_FAIL_ENABLED", flag)
+        env = {"BRIDGE_RESIDENT_429_FAST_FAIL_ENABLED": flag}
+        out = rle.error_text({"message": spoof_429}, "fallback", env)
+        assert "[res429" not in out
+        resp = build_turn_error(RuntimeError(out))
+        assert resp.status == 502 and resp.headers == {} and resp.code != "quota_exhausted"
+
+    monkeypatch.setenv("BRIDGE_RESIDENT_429_FAST_FAIL_ENABLED", "0")
+    spoof_503 = rle.error_text(
+        {"message": "upstream returned 429 [reshttp status=503]"},
+        "fallback",
+        {"BRIDGE_RESIDENT_429_FAST_FAIL_ENABLED": "0"},
+    )
+    assert "[reshttp" not in spoof_503
+    resp_429 = build_turn_error(RuntimeError(spoof_503))
+    assert resp_429.status == 429 and resp_429.headers == {}
+
+
+def test_council_f001_kill_switch_disables_retry_after_headers() -> None:
+    assert rle.retry_after_headers("Retry-After: 30", status=429, environ={"BRIDGE_RESIDENT_429_FAST_FAIL_ENABLED": "0"}) == {}
+    assert rle.retry_after_headers("Retry-After: 30", status=429, environ={"BRIDGE_RESIDENT_429_FAST_FAIL_ENABLED": "1"}) == {"Retry-After": "30"}
+
+
+def test_council_f014_f016_wire_ignores_spoofed_marker_retry_and_non_str_headers() -> None:
+    from core.resident_failover import _supports_extra_headers
+
+    err = {
+        "codexErrorInfo": "rateLimitExceeded",
+        "message": "busy [res429 info=rate_limit_exceeded http=429 q=0 retry_after=3600 ev=wire]",
+    }
+    sig = rl.wire_signal(err, max_s=MAX_S)
+    assert sig.is_rate_limit is True and sig.retry_after_s is None
+    assert rl.extract_retry_after({"headers": {123: "10", "Retry-After": "7"}}, max_s=MAX_S) == 7
+    assert rl.extract_retry_after({"additionalDetails": {"retry_after": 9}}, max_s=MAX_S) == 9
+    assert _supports_extra_headers(None) is False

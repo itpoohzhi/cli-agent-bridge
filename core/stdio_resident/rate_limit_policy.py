@@ -4,7 +4,10 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, cast
+from typing import Final, Literal, cast
+
+MAX_RETRY_AFTER_WIRE_S: Final[int] = 999_999_999
+QUOTA_INFO_TOKENS: Final[frozenset[str]] = frozenset({"usage_limit_exceeded", "session_budget_exceeded"})
 
 TEXT_MARKERS = (
     "429", "too many requests", "rate limit", "rate_limit", "rate_limited",
@@ -54,7 +57,7 @@ def parse_marker(text: str) -> RateLimitSignal | None:
     if match is None:
         return None
     http = None if match.group("http").lower() == "none" else int(match.group("http"))
-    retry = parse_retry_after(match.group("retry"), max_s=999_999_999)
+    retry = parse_retry_after(match.group("retry"), max_s=MAX_RETRY_AFTER_WIRE_S)
     evidence = cast(Literal["wire", "text"], match.group("ev").lower())
     return RateLimitSignal(True, normalize_info_token(match.group("info")), http, match.group("quota") == "1", retry, evidence)
 
@@ -67,7 +70,7 @@ def has_non_429_http_marker(text: str) -> bool:
     return any(match.group("status") != "429" for match in _RESHTTP_RE.finditer(text))
 
 def parse_retry_after(raw: object, *, max_s: int) -> int | None:
-    cap = min(max_s, 999_999_999)
+    cap = min(max_s, MAX_RETRY_AFTER_WIRE_S)
     if cap < 1:
         return None
     if isinstance(raw, int) and not isinstance(raw, bool):
@@ -89,7 +92,7 @@ def _headers_retry(headers: object, *, max_s: int) -> int | None:
     if mapping is None:
         return None
     for key, value in mapping.items():
-        if key.lower() == "retry-after":
+        if isinstance(key, str) and key.lower() == "retry-after":
             return parse_retry_after(value, max_s=max_s)
     return None
 
@@ -144,17 +147,18 @@ def _mapping_retry(mapping: Mapping[str, object], *, max_s: int) -> int | None:
     return value if value is not None else _structured_retry(mapping.get("additionalDetails"), max_s=max_s)
 
 
-def extract_retry_after(err: object, *, max_s: int) -> int | None:
+def extract_retry_after(err: object, *, max_s: int, allow_marker: bool = True) -> int | None:
     mapping = _as_map(err)
     message = _message(mapping, "message") if mapping is not None else (err if isinstance(err, str) else "")
     details = _message(mapping, "additionalDetails") if mapping is not None else ""
     structured_details = mapping is not None and _details_map(mapping.get("additionalDetails")) is not None
     if mapping is not None and (value := _mapping_retry(mapping, max_s=max_s)) is not None:
         return value
-    for text in (message,) if structured_details else (details, message):
+    for raw_text in (message,) if structured_details else (details, message):
+        text = raw_text if allow_marker else strip_internal_markers(raw_text)
         if (value := _plain_retry(text, max_s=max_s)) is not None:
             return value
-    return _marker_retry((message, details), max_s=max_s)
+    return _marker_retry((message, details), max_s=max_s) if allow_marker else None
 
 def _info_token(info: object) -> str:
     if isinstance(info, str):
@@ -181,11 +185,11 @@ def _quota_text(lower_text: str) -> bool:
 
 def _classify_wire(token: str, status: int | None, clean: str, retry: int | None) -> RateLimitSignal:
     if status == 429:
-        quota = token in {"usage_limit_exceeded", "session_budget_exceeded"} or _quota_text(clean)
+        quota = token in QUOTA_INFO_TOKENS or _quota_text(clean)
         return RateLimitSignal(True, token, 429, quota, retry, "wire")
     if status is not None and 400 <= status <= 599:
         return RateLimitSignal(False, token, status, False, retry, "wire")
-    if token in {"usage_limit_exceeded", "session_budget_exceeded"}:
+    if token in QUOTA_INFO_TOKENS:
         return RateLimitSignal(True, token, None, True, retry, "wire")
     if token == "rate_limit_exceeded":
         return RateLimitSignal(True, token, None, False, retry, "wire")
@@ -202,12 +206,13 @@ def wire_signal(err: object, *, max_s: int) -> RateLimitSignal:
     message = _message(mapping, "message") if err_map is not None else (err if isinstance(err, str) else "")
     details = _message(mapping, "additionalDetails") if err_map is not None else ""
     clean = strip_internal_markers(f"{message}\n{details}").lower()
-    return _classify_wire(_info_token(info), _http_status(info), clean, extract_retry_after(err, max_s=max_s))
+    retry = extract_retry_after(err, max_s=max_s, allow_marker=False)
+    return _classify_wire(_info_token(info), _http_status(info), clean, retry)
 
 def canon_rate_limit_kind(lower_text: str) -> str:
     sig = parse_marker(lower_text)
     if sig is not None:
-        if sig.quota or sig.info_token in {"usage_limit_exceeded", "session_budget_exceeded"}:
+        if sig.quota or sig.info_token in QUOTA_INFO_TOKENS:
             return "quota_exhausted"
         if sig.info_token == "rate_limit_exceeded" or sig.retry_after_s is not None or sig.evidence == "wire":
             return "rate_limit_transient"
