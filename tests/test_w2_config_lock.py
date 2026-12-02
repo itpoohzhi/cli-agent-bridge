@@ -3,11 +3,15 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
+import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
+from unittest import mock
 
+from core import fleet_live_reload as flr
 from core.config_lock import LockReport, check_lock, startup
 
 
@@ -129,3 +133,74 @@ class ConfigLockTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ConfigLockAutoRecompileTests(unittest.TestCase):
+    """AD-002: дрейф/отсутствие lock при реальном `providers.d/` лечится одной перекомпиляцией."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.providers = self.root / "providers.d"
+        shutil.copytree(Path(__file__).resolve().parents[1] / "providers.d", self.providers)
+        self.fleet = self.root / "fleet.json"
+        self.lock = self.root / "catalog.lock.json"
+        patcher = mock.patch.dict(os.environ, {"BRIDGE_STATE_DIR": str(self.root / "state")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.temp.cleanup)
+
+    def _seed_fresh(self) -> None:
+        self.assertTrue(flr.recompile(self.providers, self.fleet, self.lock))
+        self.assertEqual(check_lock(self.fleet, self.lock, self.providers).status, "ok")
+
+    def test_stale_lock_is_recompiled_in_enforce(self) -> None:
+        self._seed_fresh()
+        lock_doc = json.loads(self.lock.read_text(encoding="utf-8"))
+        lock_doc["fleet_sha256"] = "0" * 64
+        self.lock.write_text(json.dumps(lock_doc), encoding="utf-8")
+        with self.assertLogs("core.config_lock", level="INFO") as logs:
+            report = startup(self.fleet, self.lock, self.providers, mode="enforce")
+        self.assertEqual(report.status, "ok")
+        self.assertFalse(report.drifted)
+        self.assertEqual(report.violations, ())
+        self.assertIn("config_lock_auto_recompiled reason=fleet_lock_sha256_mismatch", "\n".join(logs.output))
+        self.assertEqual(check_lock(self.fleet, self.lock, self.providers).status, "ok")
+
+    def test_missing_lock_is_recompiled_in_enforce(self) -> None:
+        self._seed_fresh()
+        self.lock.unlink()
+        report = startup(self.fleet, self.lock, self.providers, mode="enforce")
+        self.assertEqual((report.status, report.drifted, report.violations), ("ok", False, ()))
+        self.assertTrue(self.lock.is_file())
+
+    def test_missing_fleet_and_lock_are_recompiled(self) -> None:
+        report = startup(self.fleet, self.lock, self.providers, mode="enforce")
+        self.assertEqual(report.status, "ok")
+        self.assertTrue(self.fleet.is_file() and self.lock.is_file())
+
+    def test_corrupt_fleet_yaml_still_fails_closed(self) -> None:
+        self._seed_fresh()
+        self.lock.unlink()
+        before = self.fleet.read_bytes()
+        (self.providers / "_fleet.yaml").write_text("schema_version: [unclosed\n  : :\n", encoding="utf-8")
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+            startup(self.fleet, self.lock, self.providers, mode="enforce")
+        self.assertEqual(raised.exception.code, 78)
+        self.assertEqual(stderr.getvalue(), "config_lock_error: lock_missing\n")
+        self.assertEqual(self.fleet.read_bytes(), before)
+
+    def test_schema_violation_is_not_auto_recompiled(self) -> None:
+        self._seed_fresh()
+        self.fleet.write_text("[]\n", encoding="utf-8")
+        raw = self.fleet.read_bytes()
+        self.lock.write_text(
+            json.dumps({"schema": "catalog-lock/1", "compiler_version": 1,
+                        "fleet_sha256": hashlib.sha256(raw).hexdigest()}),
+            encoding="utf-8",
+        )
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            startup(self.fleet, self.lock, self.providers, mode="enforce")
+        self.assertEqual(raised.exception.code, 78)
+        self.assertEqual(self.fleet.read_bytes(), raw)

@@ -75,12 +75,35 @@ def check_lock(fleet_path: Path, lock_path: Path, providers_dir: Path) -> LockRe
     return LockReport(status="ok", fleet_sha256=fleet_sha, lock_fleet_sha256=lock_sha)
 
 
+def _auto_recompile(rep: LockReport, fleet_path: Path, lock_path: Path, providers_dir: Path) -> LockReport | None:
+    """Одна попытка пересобрать артефакты из `providers.d/`; `None` — не вышло (fail-closed сохраняется)."""
+    from core import fleet_live_reload as flr
+
+    if rep.status not in ("drift", "missing") or rep.reason not in flr.RECOMPILABLE_REASONS:
+        return None
+    if not flr.can_recompile(providers_dir) or not flr.recompile(providers_dir, fleet_path, lock_path):
+        return None
+    new_rep = check_lock(fleet_path, lock_path, providers_dir)
+    if new_rep.status != "ok":
+        logging.getLogger(__name__).warning(
+            "config_lock_auto_recompile_failed reason=%s status=%s", new_rep.reason, new_rep.status
+        )
+        return None
+    logging.getLogger(__name__).info(
+        "config_lock_auto_recompiled reason=%s fleet_sha256=%s", rep.reason, new_rep.fleet_sha256
+    )
+    return new_rep
+
+
 def startup(fleet_path: Path, lock_path: Path, providers_dir: Path, mode: str | None = None) -> LockReport:
     eff_mode = resolved_mode(FLAG_CONFIG_LOCK_MODE) if mode is None else mode
     if eff_mode == "off":
         return LockReport.skipped()
     rep = check_lock(fleet_path, lock_path, providers_dir)
     if rep.status != "ok":
+        recovered = _auto_recompile(rep, fleet_path, lock_path, providers_dir)
+        if recovered is not None:
+            return recovered
         if eff_mode in ("shadow", "warn"):
             logging.getLogger(__name__).warning(
                 "config_lock_drift reason=%s status=%s violations=%d",
