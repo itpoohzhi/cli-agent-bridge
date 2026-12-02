@@ -7,9 +7,15 @@ import io
 import json
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
-from adapters.passthrough_adapter import PassthroughLimits, relay_sse
+from adapters.passthrough_adapter import (
+    PassthroughAdapter,
+    PassthroughLimits,
+    StreamOutcome,
+    relay_sse,
+)
 from core.passthrough_error_policy import extract_stream_chunk_error
 from core.stream_framing import format_sse_event, format_stream_error_sse
 
@@ -88,12 +94,19 @@ class ExtractStreamChunkErrorTests(unittest.TestCase):
 class StreamErrorContractTests(unittest.TestCase):
     """Сквозной контракт: реальный фрейм ошибки против реального SSE-консьюмера."""
 
+    @staticmethod
+    def _stream_success(outcome: StreamOutcome) -> bool:
+        """Вызывает реальный критерий успеха без инициализации HTTP-адаптера."""
+        adapter = SimpleNamespace(_log=lambda _message: None)
+        outcome.reader_stopped = True
+        return PassthroughAdapter._stream_success(adapter, outcome)
+
     def test_error_frame_is_not_success(self) -> None:
         """Терминальный error-фрейм фиксируется как ошибка потока, а не 200 OK."""
         stream = format_stream_error_sse("claude exited rc=1", finish_reason="stop")
         outcome, frames = _relay(stream)
-        self.assertTrue(outcome.incomplete)
-        self.assertFalse(outcome.done)
+        self.assertTrue(outcome.error_emitted)
+        self.assertFalse(self._stream_success(outcome))
         payloads = _data_payloads(frames)
         errors = [p["error"] for p in payloads if p.get("error")]
         self.assertTrue(errors, "ошибка должна быть проброшена клиенту")
@@ -115,9 +128,51 @@ class StreamErrorContractTests(unittest.TestCase):
         self.assertTrue(outcome.done)
         self.assertFalse(outcome.incomplete)
         self.assertFalse(outcome.error_emitted)
+        self.assertTrue(self._stream_success(outcome))
         payloads = _data_payloads(frames)
         self.assertFalse(any(p.get("error") for p in payloads))
         self.assertIn("ok", b"".join(frames).decode("utf-8"))
+
+    def test_error_frame_after_pending_tool_call_closes_cleanly_and_marks_error(
+        self,
+    ) -> None:
+        """Ошибка после pending tool_call закрывает choices, но запрещает успех."""
+        pending = {
+            "id": "chatcmpl-tool",
+            "object": "chat.completion.chunk",
+            "model": "m",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": None,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "lookup", "arguments": "{}"},
+                            }
+                        ]
+                    },
+                }
+            ],
+        }
+        stream = format_sse_event(pending) + format_stream_error_sse(
+            "claude exited rc=1", finish_reason="error"
+        )
+        outcome, frames = _relay(stream)
+        self.assertTrue(outcome.error_emitted)
+        self.assertTrue(outcome.done)
+        self.assertFalse(outcome.incomplete)
+        self.assertFalse(self._stream_success(outcome))
+        payloads = _data_payloads(frames)
+        errors = [p["error"] for p in payloads if p.get("error")]
+        self.assertIn("claude exited rc=1", json.dumps(errors, ensure_ascii=False))
+        self.assertNotIn(
+            "upstream stream ended before finish_reason",
+            b"".join(frames).decode("utf-8"),
+        )
 
 
 class PolicyPurityAstTests(unittest.TestCase):

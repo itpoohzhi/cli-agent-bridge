@@ -988,8 +988,9 @@ class _SseRelay:
                     return self.outcome
                 self.write(_data_frame(chunk) if usage_modified else raw)
                 continue
-            if (err := extract_stream_chunk_error(chunk)) is not None:
-                return self.error(err[0], err[1], "incomplete")
+            if extract_stream_chunk_error(chunk) is not None:
+                # Помечаем ошибку, но чанк идёт ниже: finish_reason закроет choices.
+                self.outcome.error_emitted = True
             self._write_chunk(
                 raw, chunk, self._consume_chunk(chunk, choices) or usage_modified
             )
