@@ -16,6 +16,9 @@ from core.zc_admission import ZeroCanonAdmissionError, error_body, is_valid_serv
 from core.zero_canon_attestation_http import build_attestation_header, emit_turn_headers
 
 _JSON_CONTENT_TYPE = "application/json; charset=utf-8"
+# Explicit allowlist of stdio-resident backends that enforce Zero-Canon via clean-home
+# and preset isolation rather than Codex v2 completion proofs (fail-closed for everything else).
+_CLEAN_HOME_STDIO_ZC_BACKENDS: frozenset[str] = frozenset({"muse", "claude-p"})
 
 
 def _clear_proofs(handler: Any) -> None:
@@ -25,14 +28,33 @@ def _clear_proofs(handler: Any) -> None:
             setattr(handler, attr, None)
 
 
+def _attached_proof(handler: Any, out: Mapping[str, Any]) -> tuple[bool, Any]:
+    """Return ``(present, value)`` using strict ``is not None`` (never truthiness ``or``)."""
+    if "zero_canon_completion" in out and out["zero_canon_completion"] is not None:
+        return True, out["zero_canon_completion"]
+    handler_proof = getattr(handler, "_zero_canon_completion", None)
+    if handler_proof is not None:
+        return True, handler_proof
+    return False, None
+
+
+def _allows_clean_home_without_codex_proof(backend: str | None, out: Mapping[str, Any]) -> bool:
+    """Allowproof-less 200 ONLY for explicitly allowlisted stdio_resident clean-home backends."""
+    if not isinstance(backend, str):
+        return False
+    if backend.strip().lower() not in _CLEAN_HOME_STDIO_ZC_BACKENDS:
+        return False
+    return str(out.get("backend_kind") or "").strip().lower() == "stdio_resident"
+
+
 def _prevalidate(handler: Any, out: Mapping[str, Any]) -> Any:
     """Fail-closed pre-commit validation; raises before any 200 status is sent."""
     if out.get("tool_calls"):
         raise ZeroCanonAdmissionError(
             "zero_canon_attestation_failed", "zero_canon_tool_calls_forbidden", http_status=502
         )
-    proof = out.get("zero_canon_completion") or getattr(handler, "_zero_canon_completion", None)
-    if proof is None:
+    present, proof = _attached_proof(handler, out)
+    if not present:
         raise ZeroCanonAdmissionError(
             "zero_canon_attestation_failed", "missing_completion_proof", http_status=502
         )
@@ -80,6 +102,8 @@ def emit_nonstream_headers(
     trace_headers: Sequence[tuple[str, str]],
     pruned: tuple[str, str | None],
     out: Mapping[str, Any],
+    *,
+    backend: str | None = None,
 ) -> bool:
     """Frame the non-stream response; True => caller writes the 200 body, False => done.
 
@@ -90,6 +114,21 @@ def emit_nonstream_headers(
     """
     zero_canon = is_zero_canon_profile(getattr(handler, "_review_profile", None))
     if not zero_canon:
+        _frame(handler, 200, total)
+        emit_turn_headers(
+            handler, getattr(handler, "_active_managed_turn", None), trace_headers, pruned, attestation=None
+        )
+        return True
+    has_proof, _ = _attached_proof(handler, out)
+    if _allows_clean_home_without_codex_proof(backend, out) and not has_proof:
+        if out.get("tool_calls"):
+            body = error_body(
+                "zero_canon_attestation_failed",
+                "zero_canon_tool_calls_forbidden",
+                err_type="upstream_error",
+            )
+            return _fail(handler, trace_headers, pruned, body, 502)
+        _clear_proofs(handler)
         _frame(handler, 200, total)
         emit_turn_headers(
             handler, getattr(handler, "_active_managed_turn", None), trace_headers, pruned, attestation=None

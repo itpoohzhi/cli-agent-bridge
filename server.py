@@ -7133,7 +7133,14 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
         for value in values:
             for piece in _text_slices(value):
                 total += len(_escape_json_piece(piece))
-        if not _zc_barrier.emit_nonstream_headers(self, total, _trace_headers(self._trace), (ctxres.PRUNED_HEADER, self._context_pruned), out):
+        if not _zc_barrier.emit_nonstream_headers(
+            self,
+            total,
+            _trace_headers(self._trace),
+            (ctxres.PRUNED_HEADER, self._context_pruned),
+            out,
+            backend=ctx.get("backend"),
+        ):
             return
         for index, value in enumerate(values):
             self.wfile.write(segments[index] + b'"')
