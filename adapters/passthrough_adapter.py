@@ -45,7 +45,10 @@ from core.backend_adapter import (
     TurnResult,
 )
 
-from core.passthrough_error_policy import extract_stream_chunk_error
+from core.passthrough_error_policy import (
+    extract_stream_chunk_error,
+    stream_error_info as _stream_error_info,  # noqa: F401 -- реэкспорт для тестов
+)
 from core.passthrough_response_text import (
     _check_native as _check_native,
     _merge_parsed_calls as _merge_parsed_calls,
