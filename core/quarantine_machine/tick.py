@@ -9,6 +9,8 @@ from .hard_exclude import StaticLayer, load_static_layer
 from .journal import JournalRecord, append_journal
 from .ledger import Ledger, LedgerError
 from .models import LedgerDict, RecordDict, is_valid_ts, validate_now
+from .probe_lease import lease_expired
+from .state_machine import drop_probe_lease
 from .windows import (
     can_close_grace,
     clear_grace_fields,
@@ -38,6 +40,7 @@ def _step_grace(
         rec["quarantine_until"] = now + quarantine_duration(rec["escalation_level"], cfg)
         clear_grace_fields(rec)
         clear_probe_fields(rec)
+        drop_probe_lease(rec)
         logs.append(JournalRecord(now, "tick", rec["key"], "transition", "GRACE_TO_QUARANTINE"))
         return True
     if can_close_grace(rec, now, cfg):
@@ -54,14 +57,57 @@ def _step_amnesty(rec: RecordDict, now: float, logs: list[JournalRecord]) -> boo
         rec["quarantine_until"] = None
         clear_grace_fields(rec)
         clear_probe_fields(rec)
+        drop_probe_lease(rec)
         rec["amnesty_at"] = now
         logs.append(JournalRecord(now, "tick", rec["key"], "transition", "QUARANTINE_TO_PROBE"))
         return True
     return False
 
 
-def _step_probe_outcome(
+def _extend_probe_window(rec: RecordDict, now: float, logs: list[JournalRecord]) -> None:
+    rec["amnesty_at"] = now
+    rec["probe_extensions"] += 1
+    rec["probe_count"] = 0
+    rec["probe_locked_until"] = None
+    rec["probe_attempted_at"] = None
+    drop_probe_lease(rec)
+    logs.append(JournalRecord(now, "tick", rec["key"], "extended", "PROBE_WINDOW_EXTENDED"))
+
+
+def _finish_idle_probe(
     rec: RecordDict, now: float, cfg: QuarantineConfig, logs: list[JournalRecord]
+) -> None:
+    """Extensions исчерпаны без единой ошибки: fail-open (AD-006) либо легаси re-quarantine."""
+    if cfg.PROBE_IDLE_FAIL_OPEN:
+        reset_to_live(rec, reset_escalation=False)  # escalation_level сохраняется
+        drop_probe_lease(rec)
+        logs.append(JournalRecord(now, "tick", rec["key"], "transition", "PROBE_IDLE_TO_LIVE"))
+        return
+    rec["state"] = "QUARANTINE"
+    rec["quarantine_until"] = now + quarantine_duration(rec["escalation_level"], cfg)
+    clear_probe_fields(rec)
+    drop_probe_lease(rec)
+    logs.append(JournalRecord(now, "tick", rec["key"], "transition", "PROBE_IDLE_REQUARANTINE"))
+
+
+def _escalate_probe_timeout(
+    rec: RecordDict, now: float, cfg: QuarantineConfig, logs: list[JournalRecord]
+) -> None:
+    new_lvl = next_escalation_level(rec["escalation_level"], cfg)
+    rec["escalation_level"] = new_lvl
+    rec["state"] = "QUARANTINE"
+    rec["quarantine_until"] = now + quarantine_duration(new_lvl, cfg)
+    clear_probe_fields(rec)
+    drop_probe_lease(rec)
+    logs.append(JournalRecord(now, "tick", rec["key"], "transition", "PROBE_TIMEOUT_ESCALATED"))
+
+
+def _step_probe_outcome(
+    rec: RecordDict,
+    now: float,
+    cfg: QuarantineConfig,
+    logs: list[JournalRecord],
+    idle_timeout_s: float | None = None,
 ) -> None:
     amnesty = rec["amnesty_at"]
     if (
@@ -70,33 +116,19 @@ def _step_probe_outcome(
         or now < float(amnesty) + float(cfg.PROBE_WINDOW_SECONDS)
     ):
         return
-    locked = rec["probe_locked_until"]
-    if locked is not None and now < locked:
-        return
+    if rec["probe_locked_until"] is not None and not lease_expired(rec, now, idle_timeout_s):
+        return  # активная проба со свежим heartbeat не эскалируется
     if rec["healthy_streak"] >= cfg.HEALTHY_STREAK_REQUIRED:
         reset_to_live(rec, reset_escalation=True)
+        drop_probe_lease(rec)
         logs.append(JournalRecord(now, "tick", rec["key"], "transition", "PROBE_TO_LIVE"))
-        return
-    if rec["probe_attempted_at"] is None or rec["healthy_streak"] >= 1:
+    elif rec["probe_attempted_at"] is None or rec["healthy_streak"] >= 1:
         if rec["probe_extensions"] < cfg.MAX_PROBE_EXTENSIONS:
-            rec["amnesty_at"] = now
-            rec["probe_extensions"] += 1
-            rec["probe_count"] = 0
-            rec["probe_locked_until"] = None
-            rec["probe_attempted_at"] = None
-            logs.append(JournalRecord(now, "tick", rec["key"], "extended", "PROBE_WINDOW_EXTENDED"))
-            return
-        rec["state"] = "QUARANTINE"
-        rec["quarantine_until"] = now + quarantine_duration(rec["escalation_level"], cfg)
-        clear_probe_fields(rec)
-        logs.append(JournalRecord(now, "tick", rec["key"], "transition", "PROBE_IDLE_REQUARANTINE"))
-        return
-    new_lvl = next_escalation_level(rec["escalation_level"], cfg)
-    rec["escalation_level"] = new_lvl
-    rec["state"] = "QUARANTINE"
-    rec["quarantine_until"] = now + quarantine_duration(new_lvl, cfg)
-    clear_probe_fields(rec)
-    logs.append(JournalRecord(now, "tick", rec["key"], "transition", "PROBE_TIMEOUT_ESCALATED"))
+            _extend_probe_window(rec, now, logs)
+        else:
+            _finish_idle_probe(rec, now, cfg, logs)
+    else:
+        _escalate_probe_timeout(rec, now, cfg, logs)
 
 
 def _check_static_shrink(
@@ -123,7 +155,11 @@ def _check_static_shrink(
 
 
 def _apply_tick_tx(
-    data: LedgerDict, layer: StaticLayer, now: float, cfg: QuarantineConfig
+    data: LedgerDict,
+    layer: StaticLayer,
+    now: float,
+    cfg: QuarantineConfig,
+    idle_timeout_s: float | None = None,
 ) -> tuple[bool, list[JournalRecord]]:
     logs: list[JournalRecord] = []
     for rec in data["records"].values():
@@ -136,14 +172,17 @@ def _apply_tick_tx(
         elif rec["state"] == "QUARANTINE":
             _step_amnesty(rec, now, logs)
         elif rec["state"] == "PROBE":
-            _step_probe_outcome(rec, now, cfg, logs)
+            _step_probe_outcome(rec, now, cfg, logs, idle_timeout_s)
     data["meta"]["last_tick_at"] = now
     _check_static_shrink(data, layer, now, logs)
     return True, logs
 
 
-def tick(ctx: EngineContext, now: float) -> bool:
-    """Исполняет один шаг планировщика; при fail-closed ошибках не мутирует леджер."""
+def tick(ctx: EngineContext, now: float, idle_timeout_s: float | None = None) -> bool:
+    """Исполняет один шаг планировщика; при fail-closed ошибках не мутирует леджер.
+
+    idle_timeout_s — граница скользящего окна активности пробы (None — только probe_locked_until).
+    """
     ts = validate_now(now)
     layer = load_static_layer(ctx.hard_exclude_path, ctx.model_notes_path)
     if not layer.verified:
@@ -152,7 +191,9 @@ def tick(ctx: EngineContext, now: float) -> bool:
         )
         return False
     try:
-        logs = Ledger(ctx.state_dir).transact(lambda data: _apply_tick_tx(data, layer, ts, ctx.cfg))
+        logs = Ledger(ctx.state_dir).transact(
+            lambda data: _apply_tick_tx(data, layer, ts, ctx.cfg, idle_timeout_s)
+        )
     except LedgerError:
         append_journal(ctx.state_dir, JournalRecord(ts, "tick", None, "denied", "READ_ERROR"))
         return False

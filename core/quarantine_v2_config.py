@@ -7,14 +7,38 @@ import math
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
+from types import MappingProxyType
+from typing import cast
 
 from core.quarantine_machine.config import VALID_MODES, QuarantineConfig
 
 _LOGGER = logging.getLogger(__name__)
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _QUOTA_429_RE = re.compile(r"(?:^|[^a-z0-9_:])429(?:$|[^a-z0-9_])")
+_ENV_PREFIX = "BRIDGE_QUARANTINE_V2_"
+_CONFIG_ENV_FIELDS: tuple[tuple[str, str], ...] = (
+    ("STORM_N", "STORM_N"),
+    ("STORM_WINDOW_SECONDS", "STORM_WINDOW_S"),
+    ("SPARSE_M", "SPARSE_M"),
+    ("SPARSE_WINDOW_SECONDS", "SPARSE_WINDOW_S"),
+    ("LANDING_DELAY_SECONDS", "LANDING_DELAY_S"),
+    ("BACKOFF_BASE_SECONDS", "BACKOFF_BASE_S"),
+    ("BACKOFF_CAP_SECONDS", "BACKOFF_CAP_S"),
+    ("PROBE_LOCK_SECONDS", "PROBE_LOCK_S"),
+    ("PROBE_RETRY_AFTER_FLOOR_SECONDS", "PROBE_RETRY_AFTER_FLOOR_S"),
+    ("MAX_PROBE_ATTEMPTS", "MAX_PROBE_ATTEMPTS"),
+    ("MAX_PROBE_EXTENSIONS", "MAX_PROBE_EXTENSIONS"),
+    ("PROBE_WINDOW_SECONDS", "PROBE_WINDOW_S"),
+    ("HEALTHY_STREAK_REQUIRED", "HEALTHY_STREAK_REQUIRED"),
+    ("QUOTA_RESET_MIN_SECONDS", "QUOTA_RESET_MIN_S"),
+    ("QUOTA_RESET_MAX_SECONDS", "QUOTA_RESET_MAX_S"),
+    ("GC_THRESHOLD_SECONDS", "GC_THRESHOLD_S"),
+    ("LEGACY_TTL_SECONDS", "LEGACY_TTL_S"),
+    ("TICK_STALE_SECONDS", "TICK_STALE_S"),
+)
 
 _REASON_RULES: tuple[tuple[str, tuple[str, ...], re.Pattern[str] | None], ...] = (
     ("MANUAL_SWITCH", ("manual_switch",), None),
@@ -97,36 +121,75 @@ def _env_float(env: Mapping[str, str], name: str, default: float, minimum: float
     return default
 
 
+def _env_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = env.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in _TRUE_VALUES:
+        return True
+    if raw in _FALSE_VALUES:
+        return False
+    _LOGGER.warning("Invalid %s=%r; using %s", name, raw[:64], default)
+    return default
+
+
+def _quarantine_numeric_values(env: Mapping[str, str]) -> dict[str, int]:
+    base = QuarantineConfig()
+    return {
+        field: _env_int(
+            env, _ENV_PREFIX + suffix, cast(int, object.__getattribute__(base, field))
+        )
+        for field, suffix in _CONFIG_ENV_FIELDS
+    }
+
+
 def _build_quarantine_config(env: Mapping[str, str]) -> QuarantineConfig:
     base = QuarantineConfig()
-    raw_mode = env.get("BRIDGE_QUARANTINE_V2_MODE", base.MODE).strip().lower()
+    values = _quarantine_numeric_values(env)
+    fail_open = _env_bool(
+        env, _ENV_PREFIX + "PROBE_IDLE_FAIL_OPEN", base.PROBE_IDLE_FAIL_OPEN
+    )
+    raw_mode = env.get(_ENV_PREFIX + "MODE", base.MODE).strip().lower()
     mode = raw_mode if raw_mode in VALID_MODES else base.MODE
     if raw_mode and raw_mode not in VALID_MODES:
         _LOGGER.warning("Invalid BRIDGE_QUARANTINE_V2_MODE=%r; using %s", raw_mode[:32], base.MODE)
-    backoff_base = _env_int(env, "BRIDGE_QUARANTINE_V2_BACKOFF_BASE_S", base.BACKOFF_BASE_SECONDS)
-    backoff_cap = max(
-        backoff_base,
-        _env_int(env, "BRIDGE_QUARANTINE_V2_BACKOFF_CAP_S", base.BACKOFF_CAP_SECONDS),
+    quota_min = values["QUOTA_RESET_MIN_SECONDS"]
+    quota_max = values["QUOTA_RESET_MAX_SECONDS"]
+    values["QUOTA_RESET_MIN_SECONDS"] = min(quota_min, quota_max)
+    values["QUOTA_RESET_MAX_SECONDS"] = max(quota_min, quota_max)
+    values["BACKOFF_CAP_SECONDS"] = max(
+        values["BACKOFF_BASE_SECONDS"], values["BACKOFF_CAP_SECONDS"]
     )
     return QuarantineConfig(
-        STORM_N=_env_int(env, "BRIDGE_QUARANTINE_V2_STORM_N", base.STORM_N),
-        STORM_WINDOW_SECONDS=_env_int(
-            env, "BRIDGE_QUARANTINE_V2_STORM_WINDOW_S", base.STORM_WINDOW_SECONDS
-        ),
-        SPARSE_M=_env_int(env, "BRIDGE_QUARANTINE_V2_SPARSE_M", base.SPARSE_M),
-        SPARSE_WINDOW_SECONDS=_env_int(
-            env, "BRIDGE_QUARANTINE_V2_SPARSE_WINDOW_S", base.SPARSE_WINDOW_SECONDS
-        ),
-        LANDING_DELAY_SECONDS=_env_int(
-            env, "BRIDGE_QUARANTINE_V2_LANDING_DELAY_S", base.LANDING_DELAY_SECONDS
-        ),
-        BACKOFF_BASE_SECONDS=backoff_base,
-        BACKOFF_CAP_SECONDS=backoff_cap,
-        TICK_STALE_SECONDS=_env_int(
-            env, "BRIDGE_QUARANTINE_V2_TICK_STALE_S", base.TICK_STALE_SECONDS
-        ),
-        MODE=mode,
+        **values, PROBE_IDLE_FAIL_OPEN=fail_open, MODE=mode
     )
+
+
+def quarantine_mode_source(env: Mapping[str, str]) -> str:
+    """Описывает источник эффективного режима до in-memory set_mode."""
+    raw_mode = env.get(_ENV_PREFIX + "MODE", "").strip()
+    if not raw_mode:
+        return "default"
+    return "env" if raw_mode.lower() in VALID_MODES else "default"
+
+
+def _valid_int_env(env: Mapping[str, str], name: str) -> bool:
+    try:
+        return int(env.get(name, "").strip()) >= 1
+    except (ValueError, OverflowError):
+        return False
+
+
+def quarantine_config_sources(env: Mapping[str, str]) -> dict[str, str]:
+    """Возвращает источник каждого поля QuarantineConfig без раскрытия env-секретов."""
+    out = {
+        field: "env" if _valid_int_env(env, _ENV_PREFIX + suffix) else "default"
+        for field, suffix in _CONFIG_ENV_FIELDS
+    }
+    raw_open = env.get(_ENV_PREFIX + "PROBE_IDLE_FAIL_OPEN", "").strip().lower()
+    out["PROBE_IDLE_FAIL_OPEN"] = "env" if raw_open in _TRUE_VALUES | _FALSE_VALUES else "default"
+    out["MODE"] = quarantine_mode_source(env)
+    return out
 
 
 @dataclass(frozen=True)
@@ -140,6 +203,10 @@ class QuarantineV2Settings:
     tick_interval_s: float
     gc_interval_s: float
     cfg: QuarantineConfig
+    mode_source: str = "default"
+    config_sources: Mapping[str, str] = MappingProxyType({
+        field.name: "default" for field in fields(QuarantineConfig)
+    })
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> QuarantineV2Settings:
@@ -160,4 +227,6 @@ class QuarantineV2Settings:
             tick_interval_s=_env_float(env, "BRIDGE_QUARANTINE_V2_TICK_INTERVAL_S", 30.0, 1.0),
             gc_interval_s=_env_float(env, "BRIDGE_QUARANTINE_V2_GC_INTERVAL_S", 300.0, 10.0),
             cfg=_build_quarantine_config(env),
+            mode_source=quarantine_mode_source(env),
+            config_sources=quarantine_config_sources(env),
         )

@@ -187,7 +187,7 @@ def resolve_provider(route: Any, spec: Any) -> str:
     adapter = registries.get(spec.backend) if isinstance(registries, Mapping) else None
     cfg = getattr(adapter, "config", None) if adapter is not None else None
     if isinstance(cfg, Mapping):
-        for key in ("provider", "provider_id"):
+        for key in ("provider", "provider_id", "failover_pool", "owned_by"):
             val = cfg.get(key)
             if isinstance(val, str) and val:
                 return val

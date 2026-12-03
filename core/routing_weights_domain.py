@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any
+from typing import Any, cast
 
 from core.routing_contract import routes_catalog_hash, validate_weight
 
@@ -110,17 +110,23 @@ def resolve_route_weight(model_id: str, backend: str, fleet_weight: int, doc: We
 
 
 def apply_weight_overrides(model_id: str, routing: Mapping[str, object], doc: WeightsOverrideDoc | None) -> dict[str, Any]:
-    """Возвращает копию routing с эффективными весами, новым hash и legacy_backend."""
+    """Возвращает копию routing с эффективными весами, weight_source, hash и legacy_backend."""
     result: dict[str, Any] = dict(routing)
     raw_routes = routing.get("routes")
     if not isinstance(raw_routes, Sequence) or isinstance(raw_routes, (str, bytes, bytearray)):
         return result
     new_routes: list[dict[str, Any]] = []
+    weight_sources: dict[str, str] = {}
     for raw_route in raw_routes:
-        route_copy = dict(raw_route)
-        route_copy["weight"], _ = resolve_route_weight(model_id, str(route_copy["backend"]), int(route_copy["weight"]), doc)
+        if not isinstance(raw_route, Mapping):
+            raise WeightsValidationError("invalid_route_mapping")
+        route_copy: dict[str, Any] = dict(cast(Mapping[str, Any], raw_route))
+        weight, source = resolve_route_weight(model_id, str(route_copy["backend"]), int(route_copy["weight"]), doc)
+        route_copy["weight"] = weight
+        weight_sources[str(route_copy["backend"])] = source
         new_routes.append(route_copy)
     result["routes"] = new_routes
+    result["weight_sources"] = weight_sources
     result["catalog_hash"] = routes_catalog_hash(new_routes)
     if new_routes:
         enabled_routes = [route for route in new_routes if route.get("enabled") is not False]
@@ -135,15 +141,25 @@ def _is_backend_enabled(backends: Mapping[str, Any], backend: str) -> bool:
     return meta.get("enabled", True) is True if isinstance(meta, Mapping) else True
 
 
+def _alternate_name(alt: object) -> object:
+    """Имя альтернативы: provider/backend для Mapping, иначе сам элемент."""
+    if isinstance(alt, Mapping):
+        mapping = cast(Mapping[str, Any], alt)
+        return mapping.get("provider") or mapping.get("backend")
+    return alt
+
+
 def _lock_alternates(lock_data: Mapping[str, Any] | None, model_id: str, known: set[str]) -> list[str]:
     if not isinstance(lock_data, Mapping):
         return []
     lock_models = lock_data.get("models")
     entry = lock_models.get(model_id) if isinstance(lock_models, Mapping) else None
     alternates = entry.get("alternates", ()) if isinstance(entry, Mapping) else ()
+    if not isinstance(alternates, Sequence) or isinstance(alternates, (str, bytes, bytearray)):
+        return []
     extra: list[str] = []
-    for alt in alternates:
-        name = alt.get("provider") or alt.get("backend") if isinstance(alt, Mapping) else alt
+    for alt in cast(Sequence[Any], alternates):
+        name = _alternate_name(alt)
         if isinstance(name, str) and name and name not in known:
             known.add(name)
             extra.append(name)

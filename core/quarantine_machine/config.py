@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from typing import cast
 
 VALID_MODES: frozenset[str] = frozenset({"enforcing", "shadow"})
 REQUIRED_ESCALATION_MAX: int = 6
@@ -21,11 +22,13 @@ class QuarantineConfig:
     BACKOFF_CAP_SECONDS: int = 86400
     ESCALATION_MAX: int = REQUIRED_ESCALATION_MAX
     PROBE_LOCK_SECONDS: int = 300
+    PROBE_RETRY_AFTER_FLOOR_SECONDS: int = 60
+    PROBE_IDLE_FAIL_OPEN: bool = True
     MAX_PROBE_ATTEMPTS: int = 3
     MAX_PROBE_EXTENSIONS: int = 2
     PROBE_WINDOW_SECONDS: int = 3600
     HEALTHY_STREAK_REQUIRED: int = 2
-    QUOTA_RESET_MIN_SECONDS: int = 60
+    QUOTA_RESET_MIN_SECONDS: int = PROBE_RETRY_AFTER_FLOOR_SECONDS
     QUOTA_RESET_MAX_SECONDS: int = 86400
     GC_THRESHOLD_SECONDS: int = 86400
     LEGACY_TTL_SECONDS: int = 86400
@@ -37,11 +40,15 @@ class QuarantineConfig:
         self._validate_invariants()
 
     def _validate_numeric_fields(self) -> None:
-        for name, value in self.__dict__.items():
-            if name == "MODE":
-                continue
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-                raise ValueError(f"{name} must be a positive number")
+        for field in fields(self):
+            value = cast(object, object.__getattribute__(self, field.name))
+            if field.name == "PROBE_IDLE_FAIL_OPEN":
+                if type(value) is not bool:
+                    raise ValueError("PROBE_IDLE_FAIL_OPEN must be a boolean")
+            elif field.name != "MODE" and (
+                isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0
+            ):
+                raise ValueError(f"{field.name} must be a positive number")
 
     def _validate_invariants(self) -> None:
         if self.ESCALATION_MAX != REQUIRED_ESCALATION_MAX:

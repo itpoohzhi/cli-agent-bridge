@@ -1,23 +1,23 @@
 """Durable-регистрация passthrough-хода и учёт его исхода (REQ-008/011, AD-005/011, CD-001).
 
-Модуль — единственный владелец отображения ``client X-Turn-Id -> qualified turn_id`` (``_records``).
-Регистрация, терминальный снапшот и owner-проверки выполняются ТОЛЬКО публичными API
-``TurnSessionManager`` (``create_or_attach_turn`` / ``complete_turn_from_result``): второго
-механизма хранения и вытеснения здесь нет — retention/TTL остаются полями менеджера.
-Сюда же перенесены чистые ``passthrough_headers`` и ``record_outcome`` из ``passthrough_facade``.
+Единственный владелец отображения ``client X-Turn-Id -> qualified turn_id`` (``_records``); регистрация,
+снапшот и owner-проверки — только публичные API ``TurnSessionManager`` (retention/TTL остаются у него).
+Сюда же вынесены ``passthrough_headers`` и терминальный учёт исхода (``record_outcome``/``flush_terminal``).
 """
 from __future__ import annotations
 
 import json
 import logging
 import threading
+import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from types import MappingProxyType
 from typing import Any
 
 from core.backend_adapter import TurnResult
-from core.route_attempts import BRIDGE_OWNER, build_georouter_headers
+from core.quarantine_outcome import QuarantineOutcome, apply_outcome, penalty_filter, refusal_view, terminal_outcome
+from core.route_attempts import BRIDGE_OWNER, RouteRefusal, build_georouter_headers
 from core.turn_session_manager import MAX_TURN_TEXT_BYTES
 
 # Метка вида backend для passthrough-ходов (не имя модели и не эксплуатационный параметр).
@@ -46,30 +46,76 @@ def passthrough_headers(handler: Any, host: Any, call: Any) -> dict[str, str]:
 
 def _canonical_model_and_err(host: Any, sink: Any, model_id: str) -> tuple[str, str]:
     """Разрешает алиас модели и извлекает error_type из sink."""
-    models = host.FLEET.get("models", {}) if isinstance(host.FLEET, dict) else {}
-    resolved = (host._resolve_model_alias(model_id, models) or (model_id,))[0]
+    fleet = getattr(host, "FLEET", None)
+    models = fleet.get("models", {}) if isinstance(fleet, dict) else {}
+    found = getattr(host, "_resolve_model_alias", None)
+    resolver: Any = found if callable(found) else (lambda mid, _models: (mid,))
+    resolved = (resolver(model_id, models) or (model_id,))[0]
     err_fn = getattr(sink, "error_type", None)
     raw = err_fn() if callable(err_fn) else ""
     return str(resolved), (str(raw) if raw else "")
 
 
-def record_outcome(handler: Any, host: Any, sink: Any, model_id: str) -> None:
-    """Единственная фиксация исхода passthrough-вызова в lease и штрафном трекере (ADR-0020 §3.2)."""
-    lease = handler._current_lease()
+def _penalty_outcome(handler: Any, view: Any, model_id: str, transport: str) -> QuarantineOutcome | None:
+    """Исход для штрафного трекера (фильтр — ``penalty_filter``); request_id берётся из trace запроса."""
+    rid = str(getattr(getattr(handler, "_trace", None), "request_id", None) or uuid.uuid4().hex)
+    return penalty_filter(terminal_outcome(view, model_id=model_id, request_id=rid, transport=transport))
+
+
+def begin_attempt(handler: Any, attempt: Any) -> None:
+    """Старт попытки: отложенный исход предыдущей попытки не должен переживать эту."""
+    handler._terminal_pending, handler._transport_attempt = None, attempt
+
+
+def flush_terminal(route: Any) -> None:
+    """Терминальный выход _run_routes: ровно одна запись исхода логического запроса."""
+    pending, route.handler._terminal_pending = getattr(route.handler, "_terminal_pending", None), None
+    route.handler._transport_attempt = None  # keep-alive handler не должен залипать в deferred-режиме
+    if pending is not None:
+        apply_outcome(route.host, pending)
+
+
+def note_attempt_error(route: Any, backend: str, error: Any) -> Any:
+    """RouteRefusal не из serve_passthrough (CLI pre-commit, AD-011) -> отложенный исход симметрично."""
+    if isinstance(error, RouteRefusal) and getattr(route.handler, "_terminal_pending", None) is None:
+        view = refusal_view(error.status_code, error.response_headers)
+        model_id, _ = _canonical_model_and_err(route.host, view, route.model_id)
+        route.handler._terminal_pending = _penalty_outcome(route.handler, view, model_id, backend)
+    return error
+
+
+def _release_probe(handler: Any, host: Any, model_id: str, transport: str, reason: str) -> None:
+    """AD-003: client_gone/discard снимает probe-лизу владельца запроса."""
+    release = getattr(host._PENALTY_TRACKER, "release_probe", None)
+    rid = getattr(getattr(handler, "_trace", None), "request_id", None)
+    if callable(release) and rid:
+        release(model_id, transport, str(rid), reason)
+
+
+def _record_lease_result(lease: Any, status: int, error_type: str) -> None:
+    """Успех lease: 2xx без ошибки и любые 4xx; прочее — отказ lease."""
+    ok = (200 <= status < 300 and not error_type) or 400 <= status < 500
+    (lease.record_success if ok else lease.record_failure)()
+
+
+def record_outcome(handler: Any, host: Any, sink: Any, model_id: str, origin: tuple[str, Any] = ("", None)) -> None:
+    """Единственная фиксация исхода попытки (origin = transport, RouteRefusal|None): lease сразу, трекер — один терминальный раз."""
+    (transport, error), lease = origin, handler._current_lease()
+    sink.status = error.status_code if error is not None else sink.status
     model_id, error_type = _canonical_model_and_err(host, sink, model_id)
     discard = host._passthrough_discard_reason(sink.status, error_type)
     if sink._client_gone_flag or discard:
-        lease.record_discard("client_disconnected" if sink._client_gone_flag else discard)
-    elif 200 <= sink.status < 300 and not error_type:
-        lease.record_success()
-        host._PENALTY_TRACKER.record_start_success(model_id)
-    elif sink.status in (429, 402, 408) or 400 <= sink.status < 500:
-        lease.record_success()
-        if sink.status in (429, 402, 408):
-            host._PENALTY_TRACKER.record_start_failure(model_id, f"http_{sink.status}")
-    else:
-        lease.record_failure()
-        host._PENALTY_TRACKER.record_start_failure(model_id, error_type or f"http_{sink.status}")
+        reason = "client_disconnected" if sink._client_gone_flag else discard
+        lease.record_discard(reason)
+        _release_probe(handler, host, model_id, transport, reason)
+        return
+    _record_lease_result(lease, sink.status, error_type)
+    headers = error.response_headers if error is not None else getattr(sink, "response_headers", None)
+    outcome = _penalty_outcome(handler, refusal_view(sink.status, headers, error_type), model_id, transport)
+    if outcome is not None and getattr(handler, "_transport_attempt", None) is None:
+        apply_outcome(host, outcome)  # вне _run_routes терминальный выход — сама попытка
+    elif outcome is not None:
+        handler._terminal_pending = outcome
 
 
 def _delta_text(frame: bytes) -> str:

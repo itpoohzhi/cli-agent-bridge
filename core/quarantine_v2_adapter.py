@@ -10,41 +10,17 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
 
-from core.quarantine_machine import (
-    EngineContext,
-    Event,
-    Ledger,
-    LedgerError,
-    acquire_probe,
-    clear,
-    decide,
-    gc,
-    load_static_layer,
-    parse_pair_key,
-    record_event,
-    tick,
-)
+from core.quarantine_machine import EngineContext, Event, Ledger, LedgerError, acquire_probe
+from core.quarantine_machine import clear, decide, gc, load_static_layer, parse_pair_key
+from core.quarantine_machine import record_event, tick
 from core.quarantine_machine.config import VALID_MODES
-from core.quarantine_v2_config import (
-    QuarantineV2Settings,
-    classify_bridge_reason,
-    is_v2_enabled,
-)
-from core.quarantine_v2_format import (
-    format_status,
-    invalid_key_status,
-    safe_peek,
-    safe_tick_step,
-    sanitize_transport,
-    snapshot_payload,
-)
+from core.quarantine_machine.state_machine import heartbeat_probe_lease, release_probe_lease
+from core.quarantine_outcome import QuarantineOutcome, TerminalOutcomeRegistry
+from core.quarantine_v2_config import QuarantineV2Settings, classify_bridge_reason, is_v2_enabled
+from core.quarantine_v2_format import format_status, invalid_key_status, safe_peek
+from core.quarantine_v2_format import safe_tick_step, sanitize_transport, snapshot_payload
 
-__all__ = [
-    "QuarantineV2Settings",
-    "QuarantineV2Tracker",
-    "classify_bridge_reason",
-    "is_v2_enabled",
-]
+__all__ = ("QuarantineV2Settings", "QuarantineV2Tracker", "classify_bridge_reason", "is_v2_enabled")
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -70,6 +46,8 @@ class QuarantineV2Tracker:
             cfg=settings.cfg,
         )
         self._ticker: threading.Thread | None = None
+        self._registry = TerminalOutcomeRegistry()
+        self._mode_overridden = False
         self.storage_path = settings.state_dir / "ledger-v2.json"
         self.max_start_fails: int = settings.cfg.STORM_N
         self.cooldown_seconds: float = float(settings.cfg.BACKOFF_BASE_SECONDS)
@@ -113,14 +91,21 @@ class QuarantineV2Tracker:
         if mode not in VALID_MODES:
             raise ValueError(f"mode must be one of {sorted(VALID_MODES)}")
         with self._lock:
-            new_cfg = replace(self._ctx.cfg, MODE=mode)
-            self._ctx = EngineContext(
-                state_dir=self._ctx.state_dir,
-                hard_exclude_path=self._ctx.hard_exclude_path,
-                model_notes_path=self._ctx.model_notes_path,
-                cfg=new_cfg,
-            )
+            self._ctx = replace(self._ctx, cfg=replace(self._ctx.cfg, MODE=mode))
+            self._mode_overridden = True
             return mode
+
+    def _mode_meta(self) -> dict[str, Any]:
+        """Источник режима; in-memory set_mode не персистентен (AD-007)."""
+        src = "dynamic_config" if self._mode_overridden else self._settings.mode_source
+        return {"mode_source": src, "mode_persisted": not self._mode_overridden}
+
+    def _safe_key(self, model_id: str, transport: str | None) -> str | None:
+        try:
+            return self.resolve_pair_key(model_id, transport)
+        except ValueError as exc:
+            _LOGGER.warning("quarantine-v2 ignoring invalid model key %r: %s", model_id, exc)
+            return None
 
     def set_enabled(self, enabled: bool) -> bool:
         if not isinstance(enabled, bool):
@@ -128,9 +113,7 @@ class QuarantineV2Tracker:
         self.set_mode("enforcing" if enabled else "shadow")
         return self.enabled
 
-    def get_model_status(
-        self, model_id: str, transport: str | None = None
-    ) -> dict[str, Any]:
+    def get_model_status(self, model_id: str, transport: str | None = None) -> dict[str, Any]:
         now = float(self._clock())
         with self._lock:
             ctx = self._ctx
@@ -140,33 +123,58 @@ class QuarantineV2Tracker:
                 return invalid_key_status(str(model_id), str(exc), ctx.cfg.MODE)
             decision = decide(ctx, key, now)
             rec = safe_peek(ctx.state_dir, key)
-            return format_status(key, decision, rec, now, ctx.cfg.MODE)
+            return {**format_status(key, decision, rec, now, ctx.cfg), **self._mode_meta()}
 
-    def is_penalized(
-        self, model_id: str, transport: str | None = None
-    ) -> tuple[bool, float]:
+    def is_penalized(self, model_id: str, transport: str | None = None) -> tuple[bool, float]:
         st = self.get_model_status(model_id, transport)
         return bool(st["is_penalized"]), float(st["remaining_cooldown"])
 
     def try_acquire_probe(
-        self, model_id: str, transport: str | None = None
+        self, model_id: str, transport: str | None = None, request_id: str | None = None
     ) -> bool:
-        """Запрашивает эксклюзивный probe-слот для модели в состоянии PROBE."""
+        """Запрашивает эксклюзивный probe-слот; request_id привязывает лизу к запросу (AD-003)."""
         now = float(self._clock())
         with self._lock:
-            try:
-                key = self.resolve_pair_key(model_id, transport)
-            except ValueError:
-                return False
-            return bool(acquire_probe(self._ctx, key, now).granted)
+            key = self._safe_key(model_id, transport)
+            return key is not None and bool(acquire_probe(self._ctx, key, now, request_id).granted)
 
     def allow_probe_if_reserved(
-        self, model_id: str, stat: Mapping[str, Any], transport: str | None = None
+        self, model_id: str, stat: Mapping[str, Any], transport: str | None = None,
+        request_id: str | None = None,
     ) -> bool:
         """Пропускает ровно один probe-запрос, когда статус модели PROBE_RESERVED."""
         if stat.get("state") == "PROBE" and stat.get("reason") == "PROBE_RESERVED":
-            return self.try_acquire_probe(model_id, transport)
+            return self.try_acquire_probe(model_id, transport, request_id)
         return False
+
+    def heartbeat_probe(
+        self, model_id: str, transport: str | None, request_id: str, idle_timeout_s: float | None = None
+    ) -> bool:
+        """Продлевает лизу пробы владельца в sliding-окне idle_timeout_s."""
+        now = float(self._clock())
+        with self._lock:
+            key = self._safe_key(model_id, transport)
+            return key is not None and heartbeat_probe_lease(self._ctx, key, request_id, now, idle_timeout_s)
+
+    def release_probe(self, model_id: str, transport: str | None, request_id: str, reason: str) -> bool:
+        """Немедленно снимает лизу владельца (client_gone/discard)."""
+        now = float(self._clock())
+        with self._lock:
+            key = self._safe_key(model_id, transport)
+            return key is not None and release_probe_lease(self._ctx, key, request_id, now, reason)
+
+    def record_terminal_outcome(self, outcome: QuarantineOutcome) -> bool:
+        """Ровно один терминальный исход на request_id; False — повтор, штраф не усиливается."""
+        if not self._registry.record_once(outcome):
+            return False
+        kw = {"transport": outcome.transport, "request_id": outcome.request_id}
+        if outcome.error_reason or not 200 <= outcome.status < 300:
+            self.record_start_failure(
+                outcome.model_id, outcome.error_reason, outcome.quota_reset_seconds, **kw
+            )
+        else:
+            self.record_start_success(outcome.model_id, **kw)
+        return True
 
     def _event_source_for_key(self, key: str, now: float) -> str:
         rec = safe_peek(self._ctx.state_dir, key)
@@ -183,36 +191,28 @@ class QuarantineV2Tracker:
         quota_reset_seconds: float | None = None,
         *,
         transport: str | None = None,
+        request_id: str | None = None,
     ) -> tuple[bool, int, float]:
         now = float(self._clock())
         with self._lock:
-            try:
-                key = self.resolve_pair_key(model_id, transport)
-            except ValueError as exc:
-                _LOGGER.warning("quarantine-v2 ignoring invalid model key %r: %s", model_id, exc)
+            if (key := self._safe_key(model_id, transport)) is None:
                 return False, 0, 0.0
             klass = classify_bridge_reason(error_reason)
-            source = self._event_source_for_key(key, now)
-            rec = record_event(
-                self._ctx,
-                Event(key, klass, source=source, quota_reset_seconds=quota_reset_seconds),
-                now,
-            )
+            ev = Event(key, klass, source=self._event_source_for_key(key, now), quota_reset_seconds=quota_reset_seconds)
+            rec = record_event(self._ctx, ev, now, request_id)
             decision = decide(self._ctx, key, now)
             rec_dict = dict(rec) if rec is not None else safe_peek(self._ctx.state_dir, key)
             st = format_status(key, decision, rec_dict, now, self._ctx.cfg.MODE)
             return bool(st["is_penalized"]), int(st["fails"]), float(st["penalized_until"])
 
-    def record_start_success(self, model_id: str, transport: str | None = None) -> None:
+    def record_start_success(
+        self, model_id: str, transport: str | None = None, request_id: str | None = None
+    ) -> None:
         now = float(self._clock())
         with self._lock:
-            try:
-                key = self.resolve_pair_key(model_id, transport)
-            except ValueError as exc:
-                _LOGGER.warning("quarantine-v2 ignoring invalid model key %r: %s", model_id, exc)
-                return
-            source = self._event_source_for_key(key, now)
-            record_event(self._ctx, Event(key, "OK_200", source=source), now)
+            if (key := self._safe_key(model_id, transport)) is not None:
+                ev = Event(key, "OK_200", source=self._event_source_for_key(key, now))
+                record_event(self._ctx, ev, now, request_id)
 
     def manually_penalize(
         self, model_id: str, duration_s: float = 300.0, transport: str | None = None
@@ -240,9 +240,7 @@ class QuarantineV2Tracker:
         now = float(self._clock())
         with self._lock:
             snap = Ledger(self._ctx.state_dir).read_snapshot()
-            buckets: dict[str, list[str]] = {
-                "CLEARED": [], "LEGACY_NOOP": [], "HARD_EXCLUDED": [], "NOT_FOUND": [],
-            }
+            buckets: dict[str, list[str]] = {k: [] for k in ("CLEARED", "LEGACY_NOOP", "HARD_EXCLUDED", "NOT_FOUND")}
             errors: list[str] = []
             for key in sorted(snap["records"]):
                 res = clear(self._ctx, key, now, reset_escalation=True)
@@ -267,9 +265,7 @@ class QuarantineV2Tracker:
         with self._lock:
             return gc(self._ctx, float(self._clock()))
 
-    def get_quarantine_payload(
-        self, all_catalog_models: list[str] | None = None
-    ) -> dict[str, Any]:
+    def get_quarantine_payload(self, all_catalog_models: list[str] | None = None) -> dict[str, Any]:
         now = float(self._clock())
         with self._lock:
             ctx = self._ctx
@@ -293,6 +289,8 @@ class QuarantineV2Tracker:
                     "read_error": read_err,
                     "records_count": len(records_view),
                     "records": records_view,
+                    "config_sources": dict(self._settings.config_sources),
+                    **self._mode_meta(),
                 },
             }
 

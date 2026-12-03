@@ -13,13 +13,12 @@ import re
 from collections.abc import Iterable, Mapping
 from types import MappingProxyType
 from typing import Final
+from core.codex_zero_canon_policy import ERROR_TAXONOMY
 
 SAFE_TOKENS_ENV: Final[str] = "BRIDGE_LOG_SAFE_TOKENS"
 MASK: Final[str] = "***"
 
-# Литералы вместо импорта `core.agy_capacity_guard`/`core.stream_interruption_recovery`:
-# редактор логов — листовой модуль и не зависит от доменных модулей. Синхронность с
-# `TURN_REASON_CODES` и `CAPACITY_REASON` закреплена тестом.
+# Литералы turn/capacity — как раньше (синхронность закреплена тестом); дубли таксономии Codex удалены: SSOT-объединение ниже (AD-010).
 SYSTEM_REASON_CODES: Final[frozenset[str]] = frozenset(
     (
         "clean_done",
@@ -36,14 +35,13 @@ SYSTEM_REASON_CODES: Final[frozenset[str]] = frozenset(
         "graceful_partial_close",
         "graceful_blocked",
         "model_capacity_exhausted",
-        "upstream_incomplete_stream",
         "upstream_repetition_loop",
         "upstream_response_too_large",
         "upstream_stream_error",
         "tool_call_parse_error",
         "live_prefix_invalidated",
     )
-)
+) | frozenset(ERROR_TAXONOMY.keys()) | {"resident_precommit_refusal"}
 
 LONG_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_\-]{24,}")
 _CREDENTIAL_KEYS: Final[str] = (
