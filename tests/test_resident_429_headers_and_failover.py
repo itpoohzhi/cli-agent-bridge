@@ -295,3 +295,50 @@ def test_council_f003_f004_legacy_2arg_handler_and_content_length_filtered() -> 
     send_json_with_headers(_Modern3(), 429, {"e": 1}, {"Retry-After": "12", "Content-Length": "99"})
     assert calls2 == [(429, {"e": 1})] and calls3 == [(429, {"e": 1}, {"Retry-After": "12"})]
     assert _supports_extra_headers(None) is False
+
+
+_OVERLOAD_STUB = """
+import json, os, sys, time
+from pathlib import Path
+Path(sys.argv[1]).write_text(str(os.getpid()), encoding="utf-8")
+def send(obj):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", **obj}) + "\\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    meth, rid, p = msg.get("method"), msg.get("id"), msg.get("params") or {}
+    if meth == "initialize":
+        send({"id": rid, "result": {"userAgent": "codex/0.173.0"}})
+    elif meth == "thread/start":
+        send({"id": rid, "result": {"thread": {"id": "th-ovl"}}})
+    elif meth == "turn/start":
+        send({"id": rid, "result": {"turn": {"id": "tu-ovl"}}})
+        send({"method": "error", "params": {"threadId": p["threadId"], "turnId": "tu-ovl", "willRetry": True, "error": {"message": "Selected model is at capacity", "codexErrorInfo": "serverOverloaded", "additionalDetails": json.dumps({"retry_after": 15})}}})
+        time.sleep(30.0)
+"""
+
+
+def test_ac11_live_stub_overload_fails_fast_503_and_kills_process(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BRIDGE_RESIDENT_OVERLOAD_FAST_FAIL_ENABLED", "1")
+    stub_py = tmp_path / "stub_codex_overload.py"
+    pid_file = tmp_path / "stub_overload.pid"
+    _ = stub_py.write_text(_OVERLOAD_STUB, encoding="utf-8")
+    driver = CodexAppServerV2Driver()
+    pool = ResidentProcessPool(StdioPoolConfig(max_slots=2, lease_wait_s=2.0, cancel_grace_s=1.0, idle_timeout_s=IDLE_TIMEOUT_S, enabled=False))
+    rt = ResidentBridgeRuntime(pool, driver)
+    ident = resolve_resident_identity(IdentityInputs(request={}, headers={}, extra={}, secret=_SECRET, trusted_principal_hash="own", review_profile="standard", protocol="codex-app-server-v2"))
+    env = ResidentTurnEnvelope(identity=ident, backend_id="codex", model="gpt-6.1-sol", effort="low", cwd_norm=str(tmp_path), secret=_SECRET, review_profile="standard", rpc=Transcript(items=(TranscriptItem("user", "hi", "d1"),), runnable=True), full_prompt="hi")
+    started = time.monotonic()
+    try:
+        with pytest.raises(RuntimeError) as exc_info:
+            _ = list(rt.execute_turn(env, ResidentTurnOptions(argv_builder=lambda: [sys.executable, "-u", str(stub_py), str(pid_file)])))
+    finally:
+        pool.shutdown()
+    elapsed = time.monotonic() - started
+    assert "[reshttp status=503 retry_after=15]" in str(exc_info.value) and elapsed < STUB_SLEEP_S / 2
+    resp = build_turn_error(exc_info.value)
+    assert (resp.status, resp.error_type, resp.code) == (503, "service_unavailable", "server_overloaded")
+    assert resp.headers == {"Retry-After": "15"}
+    pid = int(pid_file.read_text(encoding="utf-8"))
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)

@@ -34,7 +34,7 @@ from core.stdio_resident.session_manager import SessionTurnMode, StdioSessionMan
 from core.stdio_resident.types import SlotAffinityKey
 
 DUMMY_KEY, ATTEST_LOW = "sk-dummy-test-000", ATTESTATION_HEADER.lower()
-EXPECTED_VER = os.environ.get("CODEX_L5_EXPECTED_VERSION", "0.171.0-alpha.13")
+EXPECTED_VER = os.environ.get("CODEX_L5_EXPECTED_VERSION", "0.173.0")
 TURN_TIMEOUT_S = float(os.environ.get("CODEX_L5_TURN_TIMEOUT_S", "25.0"))
 CANCEL_GRACE_S = float(os.environ.get("CODEX_L5_CANCEL_GRACE_S", "1.5"))
 PROTECTED_FILES = ("fleet.json", "providers.d/codex.yaml")

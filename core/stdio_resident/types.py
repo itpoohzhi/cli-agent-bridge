@@ -235,6 +235,15 @@ class SlotBinding:
     generation: int
 
 
+SLOT_PROFILE_DEFAULT = "default"
+SLOT_PROFILE_TOOLS_SUPPRESSED = "tools-suppressed"
+SLOT_PROFILE_EMULATE_UNSUPPRESSED = "emulate-unsuppressed"
+
+def resolve_slot_profile(emulate_tools: bool, suppress_builtin: bool) -> str:
+    if not emulate_tools:
+        return SLOT_PROFILE_DEFAULT
+    return SLOT_PROFILE_TOOLS_SUPPRESSED if suppress_builtin else SLOT_PROFILE_EMULATE_UNSUPPRESSED
+
 @dataclass(frozen=True)
 class SlotAffinityKey:
     """Stable affinity dimensions for selecting a resident slot."""
@@ -247,6 +256,7 @@ class SlotAffinityKey:
     cwd_norm: str
     env_digest: str = field(default="", kw_only=True)
     review_profile: str = "standard"
+    slot_profile: str = SLOT_PROFILE_DEFAULT
 
 
 @dataclass(frozen=True)

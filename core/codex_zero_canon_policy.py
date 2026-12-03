@@ -42,6 +42,7 @@ _TIMEOUT_MAP: Final[Mapping[str, str]] = MappingProxyType(
 # error_class -> (http_status, scope, retryable, failover_pre_byte, cancel_pgid, fail_closed)
 ERROR_TAXONOMY: Final[Mapping[str, tuple[int, str, bool, bool, bool, bool]]] = MappingProxyType({
     "credential_unavailable": (503, "credential", False, True, False, False),
+    "server_overloaded": (503, "route", True, True, False, False),
     "rate_limit_transient": (429, "credential", True, True, False, False),
     "quota_exhausted": (429, "credential", False, True, False, False),
     "rate_limit_unknown": (429, "credential", False, False, False, True),
@@ -267,6 +268,8 @@ def _resolve_error_class(lower_msg: str, status_code: int | None, timeout_kind: 
         return "credential_unavailable"
     if _is_rate_limit(lower_msg, status_code):
         return _classify_rate_limit(lower_msg)
+    if status_code == 503 or rl.text_is_overload(lower_msg):
+        return "server_overloaded"
     if any(m in lower_msg for m in _INCOMPLETE_KEYS):
         return "upstream_incomplete_stream"
     return "resident_protocol_failed"

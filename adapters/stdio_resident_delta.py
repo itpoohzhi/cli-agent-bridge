@@ -21,8 +21,8 @@ from core.stdio_resident.protocol_driver import DecodedChunk
 from core.stdio_resident.runtime_types import ResourceLimitError
 from core.stdio_resident.tool_turn_outcome import LiveToolStreamBridge
 from core.stdio_resident.turn_stream import AssembledStreamDelta, TurnStreamAssembler
-from core.stdio_resident.zero_canon_router import execute_routed_turn_result
-from core.subbridge_zero_canon import review_profile_from_headers
+from core.stdio_resident.zero_canon_router import BridgeProxyOptions, execute_routed_turn_result
+from core.subbridge_zero_canon import is_zero_canon_profile, review_profile_from_headers
 from core.turn_usage import TurnUsage
 from core.turn_usage_result import make_turn_result
 from core.usage_wire import build_turn_wire_usage
@@ -210,6 +210,21 @@ def _attach_p12_resident_cancel(request: dict[str, Any], ctx: TurnContext) -> No
             tctx.setdefault("_register_pgid", ctx.register_pgid)
 
 
+def _build_toolless_zc_proxy_options(ctx: TurnContext, profile: str) -> BridgeProxyOptions | None:
+    """Build toolless Zero-Canon proxy options; native payload is never carried."""
+    if not is_zero_canon_profile(profile):
+        return None
+    raw_eff = str(getattr(ctx, "effort", "") or "").strip()
+    effort = raw_eff if raw_eff and raw_eff.lower() != "default" else None
+    ephemeral = bool(getattr(ctx, "conversation_ephemeral", True))
+    conv_id = str(getattr(ctx, "conversation_id", "") or "").strip()
+    chat_id = conv_id if (not ephemeral and conv_id) else None
+    cache_key = str(getattr(ctx, "cache_key", "") or "").strip() or None
+    return BridgeProxyOptions(
+        reasoning_effort=effort, chat_id=chat_id, prompt_cache_key=cache_key, native_payload=None
+    )
+
+
 def execute_stdio_turn(adapter: Any, protocol: str, ctx: TurnContext, sse_writer: StreamSink | None) -> TurnResult:
     """Run one StdioResidentAdapter turn with turn-boundary kill-switch and typed TurnUsage."""
     usage_enabled = stdio_usage_contract_enabled()
@@ -231,7 +246,10 @@ def execute_stdio_turn(adapter: Any, protocol: str, ctx: TurnContext, sse_writer
     if keepalive:
         request["_keepalive"] = keepalive
     execute_chat = partial(adapter.execute_chat, trusted_owner_hash=ctx.owner_hash, trusted_identity=getattr(ctx, "resident_identity", None))
-    routed = execute_routed_turn_result(execute_chat, protocol, request, routed_writer, headers=hdr_map)
+    proxy_opts = _build_toolless_zc_proxy_options(ctx, profile)
+    routed = execute_routed_turn_result(
+        execute_chat, protocol, request, routed_writer, headers=hdr_map, proxy_options=proxy_opts
+    )
     if wire_zc:
         record_v2_turn_completion(driver, handler, model=ctx.model, effort=ctx.effort, has_sse=bool(sse_writer))
     result, active_bridge = _finalize_routed_result(routed, bridge, usage_enabled)
