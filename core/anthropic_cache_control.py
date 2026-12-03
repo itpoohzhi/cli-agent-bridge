@@ -4,21 +4,28 @@ OpenCode Go сам ставит единственный breakpoint в коне�
 и 1.25x штраф записи кэша на каждом ходу. Модуль ставит до двух `{"type": "ephemeral"}`:
 на system/developer-префикс и на префикс multi-turn истории. Чистая функция: входной payload
 не мутируется; клиентский `cache_control` уважается (идемпотентность).
+Opt-in (AD-007): `token_aware` — порог в токенах по модели; `per_block_idempotent` — остаток бюджета.
 """
 
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Final
 
+from core.anthropic_cache_tokens import content_tokens, min_cache_tokens
 from core.runtime_env import DynamicFlagSource
 
 FLAG_ANTHROPIC_CACHE_CONTROL: Final[str] = "BRIDGE_ANTHROPIC_CACHE_CONTROL_ENABLED"
+FLAG_ANTHROPIC_CACHE_TOKEN_AWARE: Final[str] = "BRIDGE_ANTHROPIC_CACHE_TOKEN_AWARE_ENABLED"
 _FLAG: Final[DynamicFlagSource] = DynamicFlagSource(FLAG_ANTHROPIC_CACHE_CONTROL, default=False)
+_TOKEN_FLAG: Final[DynamicFlagSource] = DynamicFlagSource(FLAG_ANTHROPIC_CACHE_TOKEN_AWARE, default=False)
 DEFAULT_MIN_CACHE_CHARS = 2048
+MAX_BREAKPOINTS: Final[int] = 2
 STRATEGY_ANTHROPIC_EPHEMERAL = "anthropic_ephemeral"
 _SYSTEM_ROLES = ("system", "developer")
+_SCAN_KEYS = ("messages", "tools", "system")
+_Gate = Callable[[list[Any]], bool]
 
 
 def is_anthropic_cache_control_enabled() -> bool:
@@ -26,17 +33,22 @@ def is_anthropic_cache_control_enabled() -> bool:
     return _FLAG.enabled(fallback=False)
 
 
+def is_token_aware_enabled() -> bool:
+    """Флаг token-aware порога (дефолт `false`: порог в символах, как раньше)."""
+    return _TOKEN_FLAG.enabled(fallback=False)
+
+
 def _ephemeral() -> dict[str, str]:
     return {"type": "ephemeral"}
 
 
-def _has_cache_control(node: Any) -> bool:
-    """Рекурсивный поиск клиентского `cache_control` в messages/tools/system."""
+def _count_cache_control(node: Any) -> int:
+    """Рекурсивный подсчёт клиентского `cache_control` в messages/tools/system."""
     if isinstance(node, Mapping):
-        return "cache_control" in node or any(_has_cache_control(v) for v in node.values())
+        return int("cache_control" in node) + sum(_count_cache_control(v) for v in node.values())
     if isinstance(node, list):
-        return any(_has_cache_control(item) for item in node)
-    return False
+        return sum(_count_cache_control(item) for item in node)
+    return 0
 
 
 def _is_text_block(block: Any) -> bool:
@@ -82,39 +94,74 @@ def _role_indices(messages: list[Any], *, system: bool) -> list[int]:
     ]
 
 
-def _mark_system(messages: list[Any], min_chars: int) -> None:
+def _make_gate(model: Any, min_chars: int, token_aware: bool | None) -> _Gate:
+    """Порог: токены (opt-in, известная модель) или символы (дефолт / неизвестная модель)."""
+    on = is_token_aware_enabled() if token_aware is None else token_aware
+    floor = min_cache_tokens(model) if on else None
+    if floor is None:
+        return lambda contents: sum(_text_len(c) for c in contents) >= min_chars
+    limit: int = floor
+    return lambda contents: sum(content_tokens(c) for c in contents) >= limit
+
+
+def _mark_system(messages: list[Any], gate: _Gate, per_block: bool) -> bool:
     """Breakpoint 1: последнее непустое system/developer сообщение, если суммарный текст >= порога."""
     idxs = _role_indices(messages, system=True)
-    if sum(_text_len(_content(messages[i])) for i in idxs) < min_chars:
-        return
-    for i in reversed(idxs):
-        if _mark(messages[i]):
-            return
+    if per_block and any(_count_cache_control(messages[i]) for i in idxs):
+        return False
+    if not gate([_content(messages[i]) for i in idxs]):
+        return False
+    return any(_mark(messages[i]) for i in reversed(idxs))
 
 
-def _mark_history(messages: list[Any], min_chars: int) -> None:
+def _mark_history(messages: list[Any], gate: _Gate, per_block: bool) -> bool:
     """Breakpoint 2: префикс multi-turn истории (>= 3 не-system сообщений) до `non_sys[-2]` включительно."""
     idxs = _role_indices(messages, system=False)
     if len(idxs) < 3:
-        return
+        return False
+    if per_block and any(_count_cache_control(messages[i]) for i in idxs[:-1]):
+        return False
     stop = idxs[-2]
-    if sum(_text_len(_content(messages[i])) for i in range(stop + 1)) < min_chars:
-        return
-    for i in reversed(idxs[:-1]):
-        if _mark(messages[i]):
-            return
+    if not gate([_content(messages[i]) for i in range(stop + 1)]):
+        return False
+    return any(_mark(messages[i]) for i in reversed(idxs[:-1]))
+
+
+def _remaining_budget(payload: Mapping[str, Any], per_block: bool) -> int:
+    """Сколько breakpoints можно поставить: per-block — `max(0, 2 - existing)`, иначе всё или ничего."""
+    existing = sum(_count_cache_control(payload.get(key)) for key in _SCAN_KEYS)
+    if per_block:
+        return max(0, MAX_BREAKPOINTS - existing)
+    return 0 if existing else MAX_BREAKPOINTS
+
+
+def _mark_all(messages: list[Any], gate: _Gate, budget: int, per_block: bool) -> None:
+    """System-breakpoint, затем history-breakpoint — пока не исчерпан бюджет."""
+    for mark in (_mark_system, _mark_history):
+        if budget <= 0:
+            break
+        budget -= int(mark(messages, gate, per_block))
 
 
 def inject_anthropic_cache_control(
-    payload: Mapping[str, Any], *, min_chars: int = DEFAULT_MIN_CACHE_CHARS
+    payload: Mapping[str, Any],
+    *,
+    min_chars: int = DEFAULT_MIN_CACHE_CHARS,
+    token_aware: bool | None = None,
+    per_block_idempotent: bool = False,
 ) -> dict[str, Any]:
-    """До двух `ephemeral` breakpoints; клиентский `cache_control` где-либо — payload без изменений."""
+    """До двух `ephemeral` breakpoints; клиентский `cache_control` где-либо — payload без изменений.
+
+    `token_aware` (None — флаг, дефолт off): порог в токенах по `payload["model"]`, неизвестная модель — символы.
+    `per_block_idempotent`: из бюджета 2 вычитаются существующие breakpoints, ставим только на блоки без них.
+    """
     messages = payload.get("messages")
     if not isinstance(messages, list) or not messages:
         return dict(payload)
-    if any(_has_cache_control(payload.get(key)) for key in ("messages", "tools", "system")):
+    budget = _remaining_budget(payload, per_block_idempotent)
+    if budget <= 0:
         return dict(payload)
     out = copy.deepcopy(dict(payload))
-    _mark_system(out["messages"], min_chars)
-    _mark_history(out["messages"], min_chars)
+    gate = _make_gate(payload.get("model"), min_chars, token_aware)
+    _mark_all(out["messages"], gate, budget, per_block_idempotent)
     return out

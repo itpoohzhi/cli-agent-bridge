@@ -142,7 +142,7 @@ def build_initialized_msg() -> bytes:
 
 def build_session_start_msg(
     session_id: str,
-    model_id: str = "muse-wonder-1.0",
+    model_id: str | None = None,
     approval_mode: str = "denyUnmatched",
     command_id: str | None = None,
     request_id: int | str = 2,
@@ -153,9 +153,10 @@ def build_session_start_msg(
     params: dict[str, Any] = {
         "commandId": command_id or uuid7(),
         "sessionId": session_id,
-        "modelId": model_id,
         "approvalMode": approval_mode,
     }
+    if model_id:
+        params["modelId"] = model_id
     _ = apply_scope_to_session_start(params, clear_developer_prompt=clear_developer_prompt)
     return _encode_rpc("session/start", params, request_id)
 
@@ -233,54 +234,20 @@ def _build_approval_deny(payload: Mapping[str, Any], params: Mapping[str, Any]) 
     return _encode_rpc("approval/decide", reply_params, req_id if req_id is not None else "approval-deny")
 
 
-def decode_msp_line(raw_line: str) -> DecodedChunk:
-    """Decode one NDJSON MSP v1 line into a normalized DecodedChunk."""
-    line = raw_line.strip()
-    if not line:
-        return MuseDecodedChunk()
-    try:
-        parsed = cast(object, json.loads(line))
-    except (json.JSONDecodeError, TypeError):
-        return MuseDecodedChunk(error="protocol_error", is_terminal=True)
-    if not isinstance(parsed, dict) or parsed.get("jsonrpc") != "2.0":
-        return MuseDecodedChunk(error="protocol_error", is_terminal=True, raw=cast(dict[str, Any], parsed) if isinstance(parsed, dict) else {})
-
-    payload = cast(dict[str, Any], parsed)
-    if payload.get("error") is not None:
-        return MuseDecodedChunk(error=normalize_msp_error(payload["error"]), is_terminal=True, reply_bytes=None, raw=payload)
-
-    method = payload.get("method")
-    raw_params = payload.get("params")
-    if method is None:
-        if "result" in payload and "id" in payload:
-            return MuseDecodedChunk(raw=payload)
-        return MuseDecodedChunk(error="protocol_error", is_terminal=True, raw=payload)
-    if not isinstance(method, str) or (raw_params is not None and not isinstance(raw_params, Mapping)):
-        return MuseDecodedChunk(error="protocol_error", is_terminal=True, raw=payload)
-
-    params: Mapping[str, Any] = cast(Mapping[str, Any], raw_params) if raw_params is not None else {}
-    if method not in {"run.terminal.failed", "turn/failed", "turn/completed"} and params.get("error") is not None:
-        return MuseDecodedChunk(error=normalize_msp_error(params["error"]), is_terminal=True, reply_bytes=None, raw=payload)
-
-    if method == "run.output.delta":
-        return MuseDecodedChunk(text=_pick_str(params, ("delta", "text", "content", "output")), reasoning=_pick_str(params, ("reasoning", "thought", "reasoning_content")), raw=payload)
-    if method in {"item.delta", "item/delta"}:
-        text = _pick_str(params, ("delta", "text", "content"))
-        reasoning = _pick_str(params, ("reasoning", "thought", "reasoning_content"))
-        if is_reasoning_delta(params) and not reasoning and text:
-            reasoning, text = text, ""
-        return MuseDecodedChunk(text=text, reasoning=reasoning, tool_calls=_extract_tool_calls(params), raw=payload)
-    if method == "item/completed":
-        item = params.get("item")
-        if not isinstance(item, Mapping) or (kind := item.get("kind") or item.get("type")) == "userMessage":
-            return MuseDecodedChunk(raw=payload)
-        text = _extract_item_text(item)
-        if kind in {"reasoning", "thought"}:
-            return MuseDecodedChunk(reasoning=text or extract_reasoning_summary(item), raw=payload)
-        if kind in {"assistantMessage", "agentMessage", "message"} and text:
-            is_commentary = item.get("messagePhase") == "commentary"
-            return MuseDecodedChunk(text="" if is_commentary else text, reasoning=text if is_commentary else "", raw=payload)
+def _decode_item_completed(payload: dict[str, Any], params: Mapping[str, Any]) -> DecodedChunk:
+    item = params.get("item")
+    if not isinstance(item, Mapping) or (kind := item.get("kind") or item.get("type")) == "userMessage":
         return MuseDecodedChunk(raw=payload)
+    text = _extract_item_text(item)
+    if kind in {"reasoning", "thought"}:
+        return MuseDecodedChunk(reasoning=text or extract_reasoning_summary(item), raw=payload)
+    if kind in {"assistantMessage", "agentMessage", "message"} and text:
+        is_commentary = item.get("messagePhase") == "commentary"
+        return MuseDecodedChunk(text="" if is_commentary else text, reasoning=text if is_commentary else "", raw=payload)
+    return MuseDecodedChunk(raw=payload)
+
+
+def _decode_terminal_method(payload: dict[str, Any], method: str, params: Mapping[str, Any]) -> DecodedChunk:
     usage = extract_muse_usage(method, params)
     if method == "turn/completed" and (params.get("terminal") == "failed" or params.get("error") is not None):
         return MuseDecodedChunk(error=normalize_msp_error(params.get("error") or params, default="turn_failed"), is_terminal=True, raw=payload, usage=usage)
@@ -293,3 +260,38 @@ def decode_msp_line(raw_line: str) -> DecodedChunk:
     if method in {"approval.request", "approval/request"}:
         return MuseDecodedChunk(reply_bytes=_build_approval_deny(payload, params), raw=payload)
     return MuseDecodedChunk(raw=payload, usage=usage)
+
+
+def decode_msp_line(raw_line: str) -> DecodedChunk:
+    """Decode one NDJSON MSP v1 line into a normalized DecodedChunk."""
+    line = raw_line.strip()
+    if not line:
+        return MuseDecodedChunk()
+    try:
+        parsed = cast(object, json.loads(line))
+    except (json.JSONDecodeError, TypeError):
+        return MuseDecodedChunk(error="protocol_error", is_terminal=True)
+    if not isinstance(parsed, dict) or parsed.get("jsonrpc") != "2.0":
+        return MuseDecodedChunk(error="protocol_error", is_terminal=True, raw=cast(dict[str, Any], parsed) if isinstance(parsed, dict) else {})
+    payload = cast(dict[str, Any], parsed)
+    if payload.get("error") is not None:
+        return MuseDecodedChunk(error=normalize_msp_error(payload["error"]), is_terminal=True, reply_bytes=None, raw=payload)
+    method, raw_params = payload.get("method"), payload.get("params")
+    if method is None and "result" in payload and "id" in payload:
+        return MuseDecodedChunk(raw=payload)
+    if not isinstance(method, str) or (raw_params is not None and not isinstance(raw_params, Mapping)):
+        return MuseDecodedChunk(error="protocol_error", is_terminal=True, raw=payload)
+    params: Mapping[str, Any] = cast(Mapping[str, Any], raw_params) if raw_params is not None else {}
+    if method not in {"run.terminal.failed", "turn/failed", "turn/completed"} and params.get("error") is not None:
+        return MuseDecodedChunk(error=normalize_msp_error(params["error"]), is_terminal=True, reply_bytes=None, raw=payload)
+    if method == "run.output.delta":
+        return MuseDecodedChunk(text=_pick_str(params, ("delta", "text", "content", "output")), reasoning=_pick_str(params, ("reasoning", "thought", "reasoning_content")), raw=payload)
+    if method in {"item.delta", "item/delta"}:
+        text = _pick_str(params, ("delta", "text", "content"))
+        reasoning = _pick_str(params, ("reasoning", "thought", "reasoning_content"))
+        if is_reasoning_delta(params) and not reasoning and text:
+            reasoning, text = text, ""
+        return MuseDecodedChunk(text=text, reasoning=reasoning, tool_calls=_extract_tool_calls(params), raw=payload)
+    if method == "item/completed":
+        return _decode_item_completed(payload, params)
+    return _decode_terminal_method(payload, method, params)

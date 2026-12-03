@@ -154,6 +154,10 @@ from core.chat_key import (  # noqa: E402
     resolve_chat_key,
 )
 from core.http_server_error import handle_accept_error  # noqa: E402
+from core.muse_bridge_wire import canonical_tools, resolve_usage  # noqa: E402
+from core.muse_chat_continuity import (  # noqa: E402
+    PrefixGuard, is_continuity_enabled, resolve_session_id,
+)
 from core.usage_wire import (  # noqa: E402
     extract_cache_read_tokens,
     normalize_prompt_cache_details,
@@ -534,6 +538,7 @@ def _owner_token_hash(handler: BaseHTTPRequestHandler) -> str:
 
 TURN_MANAGER = TurnSessionManager(state_root=WORKSPACE / "turns", log_fn=_log)
 LIFECYCLE = HubLifecycleManager(turn_manager=TURN_MANAGER, log_fn=_log)
+CONTINUITY_GUARD = PrefixGuard()
 
 
 def _reset_state() -> None:
@@ -2564,6 +2569,7 @@ class Handler(BaseHTTPRequestHandler):
         }
         if cache_details is not None:
             final["usage"]["prompt_tokens_details"] = cache_details
+        final["usage_source"] = getattr(self, "_usage_source", "estimate")
         if self._sse_emit(final):
             self._sse_write("data: [DONE]\n\n")
 
@@ -2914,11 +2920,7 @@ class Handler(BaseHTTPRequestHandler):
 
         raw_tools = req.get("tools")
         tool_schemas = build_tool_schemas(raw_tools)
-        tools = (
-            [t for t in raw_tools if isinstance(t, dict)]
-            if isinstance(raw_tools, list)
-            else []
-        )
+        tools = canonical_tools(raw_tools)
         tool_choice = req.get("tool_choice")
         emulate_tools = bool(tools) and not _tool_choice_none(tool_choice)
 
@@ -2959,7 +2961,7 @@ class Handler(BaseHTTPRequestHandler):
         reflected_prompts: list[str] = [prompt]
 
         effort = _map_effort(req)
-        session_id = chat.value
+        session_id = resolve_session_id(chat.value, self.headers, raw_messages, CONTINUITY_GUARD, is_continuity_enabled(os.environ))  # pyright: ignore[reportArgumentType]
         self._detach_on_disconnect = _is_detached_enabled() and bool(
             req_turn_id or resume_turn_id or session_id
         )
@@ -3529,30 +3531,21 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
 
-        prompt_tokens = _estimate_usage_tokens(prompt)
-        completion_tokens = _estimate_usage_tokens(out["text"])
         # Serve даёт настоящие токены (session/tokenUsage); exec — оценку.
         # tokenUsage serve не даёт promptTokens — фолбэк на оценку по каждому
         # полю отдельно (раньше общий if занулял prompt при пустом поле).
         ru = out.get("usage") if isinstance(out.get("usage"), dict) else {}
-        ru_prompt = ru.get("promptTokens") or ru.get("prompt_tokens") or 0
-        ru_output = ru.get("outputTokens") or ru.get("output_tokens") or 0
-        try:
-            ru_prompt = int(ru_prompt)
-        except (TypeError, ValueError):
-            ru_prompt = 0
-        try:
-            ru_output = int(ru_output)
-        except (TypeError, ValueError):
-            ru_output = 0
-        if ru_prompt > 0:
-            prompt_tokens = ru_prompt
-        if ru_output > 0:
-            completion_tokens = ru_output
+        resolved = resolve_usage(
+            ru, _estimate_usage_tokens(prompt), _estimate_usage_tokens(out["text"])
+        )
+        prompt_tokens = resolved.prompt_tokens
+        completion_tokens = resolved.completion_tokens
+        reasoning_tokens = resolved.reasoning_tokens
+        self._usage_source = resolved.usage_source
         # Кэш-метрика — только при реальных prompt-токенах апстрима (не оценке).
         cache_details, cache_inconsistent = (
             normalize_prompt_cache_details(prompt_tokens, extract_cache_read_tokens(ru))
-            if ru_prompt > 0
+            if resolved.upstream_prompt > 0
             else (None, False)
         )
         if cache_inconsistent:
@@ -3560,13 +3553,6 @@ class Handler(BaseHTTPRequestHandler):
                 "usage_cache_inconsistent prompt_tokens=%r cache_read_tokens=%r"
                 % (prompt_tokens, extract_cache_read_tokens(ru))
             )
-        ru_reasoning = ru.get("reasoningTokens") or ru.get("reasoning_tokens") or 0
-        try:
-            reasoning_tokens = int(ru_reasoning)
-        except (TypeError, ValueError):
-            reasoning_tokens = 0
-        if reasoning_tokens < 0:
-            reasoning_tokens = 0
         raw_summaries = out.get("summaries")
         summaries: list[str] = (
             [s for s in raw_summaries if isinstance(s, str)]
@@ -3588,7 +3574,7 @@ class Handler(BaseHTTPRequestHandler):
         _log(
             f"done model={model} via={via} rc={out.get('rc')} state={out.get('state')} "
             f"tools={len(tool_calls)} out_chars={len(out['text'])} "
-            f"stream={req.get('stream') is True}"
+            f"stream={req.get('stream') is True} usage_source={self._usage_source}"
         )
         if req.get("stream") is True:
             self._send_sse(
@@ -3619,6 +3605,7 @@ class Handler(BaseHTTPRequestHandler):
                 "model": model,
                 "choices": [{"index": 0, "message": message, "finish_reason": finish}],
                 "usage": usage_wire,
+                "usage_source": self._usage_source,
                 "reasoning_summaries": summaries,
             },
         )

@@ -1,6 +1,6 @@
 """Warm stdio MSP v1 клиент Muse (VER-008, AD-004/AD-006; флаг default false)."""
 from __future__ import annotations
-
+# ruff: noqa: E401, E701, E702
 import copy, json, math, os, select, subprocess, threading, time
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -154,10 +154,11 @@ class MuseWarmStdioRegistry:
             params: dict[str, Any] = {
                 "commandId": _uuid7(),
                 "sessionId": session_id,
-                "modelId": model_id or "muse-wonder-1.0",
                 "approvalMode": posture or "denyUnmatched",
                 "config": {"developerPrompt": None},
             }
+            if model_id:
+                params["modelId"] = model_id
             if posture:
                 params["posture"] = posture
             result = self._request("session/start", params)
@@ -170,6 +171,8 @@ class MuseWarmStdioRegistry:
         if effort:
             params["reasoningEffort"] = effort
             params["effort"] = effort
+        with self._lock:
+            self._last_usage = {}
         return self._request("turn/start", params, retry_once=True)
     def cancel_turn(self, session_id: str) -> dict[str, Any]:
         return self._request("turn/cancel", {"sessionId": session_id})
@@ -191,6 +194,7 @@ class MuseWarmStdioRegistry:
         with self._lock:
             if session_id not in self._sessions:
                 return {}
+            self._last_usage = {}
         try:
             return self._request("session/leave", {"commandId": _uuid7(), "sessionId": session_id, "stop": True})
         finally:
