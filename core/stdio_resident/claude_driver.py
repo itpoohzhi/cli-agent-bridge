@@ -19,6 +19,10 @@ from core.claude_zero_canon import (
     find_forbidden_claude_flags,
     serialize_claude_json,
 )
+from core.stdio_resident.claude_turn_wire import (
+    build_claude_turn_options,
+    encode_user_turn,
+)
 from core.stdio_resident.config import suppress_builtin_tools_enabled
 from core.stdio_resident.protocol_driver import (
     DecodedChunk,
@@ -76,13 +80,12 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
         prompt: str,
         turn_context: Mapping[str, Any] | None = None,
     ) -> bytes:
-        payload: dict[str, Any] = {
-            "type": "user",
-            "message": {"role": "user", "content": prompt},
-        }
-        if turn_context:
-            payload.update(turn_context)
-        return (json.dumps(payload, ensure_ascii=False) + "\n").encode()
+        return encode_user_turn(prompt, turn_context)
+
+    def build_turn_options(
+        self, base_options: Mapping[str, Any], envelope: Any
+    ) -> dict[str, Any]:
+        return build_claude_turn_options(base_options, envelope)
 
     @override
     def decode_line(self, raw_line: str) -> DecodedChunk | None:

@@ -19,7 +19,7 @@ from dataclasses import replace
 from core.stdio_resident.protocol_driver import DecodedChunk
 
 # Протоколы, для которых разрешена реконсиляция terminal-текста.
-RECONCILE_PROTOCOLS: frozenset[str] = frozenset({"agy-stream-json"})
+RECONCILE_PROTOCOLS: frozenset[str] = frozenset({"agy-stream-json", "claude-stream-json"})
 
 # Бюджет накопления progressive-текста (байты UTF-8), по умолчанию 4 MiB.
 DEFAULT_MAX_ACCUM_BYTES: int = 4 * 1024 * 1024

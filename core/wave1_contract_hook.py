@@ -12,6 +12,7 @@ from core.contract_shadow import (
 )
 from core.error_taxonomy import BridgeErrorCode
 from core.http_post_context import PostRequestContext
+from core.zc_tools_http_guard import guard_zc_tools_post
 
 _LOG = logging.getLogger(__name__)
 _CHAT_COMPLETIONS_PATHS = frozenset({"/v1/chat/completions", "/chat/completions"})
@@ -25,9 +26,11 @@ def _normalized_path(context: PostRequestContext) -> str:
 
 
 def observe_post_contract(context: PostRequestContext) -> bool:
-    """Проверяет chat-запрос по SHADOW/ENFORCE; при ENFORCE-нарушении отдаёт HTTP 400."""
+    """Проверяет chat-запрос по Zero-Canon tools guard и SHADOW/ENFORCE."""
     if _normalized_path(context) not in _CHAT_COMPLETIONS_PATHS:
         return True
+    if not guard_zc_tools_post(context):
+        return False
     mode = current_validation_mode()
     if mode is ValidationMode.OFF:
         return True
