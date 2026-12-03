@@ -14,12 +14,13 @@ from typing import Any, ClassVar
 
 from adapters.stdio_drivers.muse_codec import (
     MuseDecodedChunk, build_initialize_msg, build_initialized_msg, build_session_leave_msg,
-    build_session_start_msg, build_turn_start_msg, decode_msp_line, is_uuid7, uuid7,
+    build_turn_start_msg, decode_msp_line, is_uuid7, uuid7,
 )
 from adapters.stdio_drivers.muse_env import (
     build_muse_env, build_muse_zero_canon_argv, build_muse_zero_canon_env,
     compute_muse_fingerprint, get_fingerprint_field, resolve_pinned_path, verify_binary,
 )
+from adapters.stdio_drivers.muse_session_start import build_session_start_payload
 from core.stdio_resident.muse_item_routing import MuseItemRouter
 from core.stdio_resident.muse_teardown_usage import dedup_item_chunk, late_usage_from_frame
 from core.stdio_resident.process_io import StdioIoError
@@ -165,24 +166,15 @@ class MuseMspDriver(StdioProtocolDriver):
 
     def prepare_turn(self, handle: Any, turn_context: Any = None, timeout_s: float = 10.0) -> bool:
         """Ensure a UUIDv7 session and run MSP v1 ``session/start`` -> ack."""
+        self.last_late_usage = None
         ctx = turn_context if isinstance(turn_context, Mapping) else {}
-        model_id = str(ctx.get("model_id") or ctx.get("model") or self._config.get("model_id") or self._config.get("model") or "muse-wonder-1.0")
-        approval_mode = str(ctx.get("approval_mode") or self._config.get("approval_mode") or "denyUnmatched")
         req_id = self._allocate_id()
-        profile_norm = str(ctx.get("review_profile") or "").strip().lower().replace("_", "-")
-        is_zero_canon = profile_norm == "zero-canon" or str(ctx.get("zero_canon") or "").strip().lower() in ("1", "true")
-        payload = build_session_start_msg(
-            self._ensure_session_id(turn_context, True),
-            model_id,
-            approval_mode,
-            uuid7(),
-            req_id,
-            clear_developer_prompt=is_zero_canon,
-        )
+        payload = build_session_start_payload(ctx, self._config, self._ensure_session_id(turn_context, True), req_id)
         return self._send_and_wait_ack(handle, payload, lambda p: p.get("id") == req_id, timeout_s)
 
     def encode_turn(self, prompt: str, turn_context: Mapping[str, Any] | None = None) -> bytes:
         """Encode a user turn as an MSP v1 ``turn/start`` JSON-RPC line."""
+        self.last_late_usage = None
         ctx = turn_context or {}
         req_id = ctx.get("request_id")
         rid = req_id if ((isinstance(req_id, int) and not isinstance(req_id, bool)) or isinstance(req_id, str)) else self._allocate_id()
