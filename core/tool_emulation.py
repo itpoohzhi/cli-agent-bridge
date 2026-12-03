@@ -1344,9 +1344,9 @@ class StreamNormalizer:
         self._tail_suppressed = False
 
     def _apply_mode_spec(self, mode_spec: NormalizerModeSpec) -> None:
-        active = mode_spec.mode is not ToolMode.OFF or mode_spec.policy is ToollessTagPolicy.ERROR
         # OFF+TEXT: единственный туллесс-режим без fail-closed (REQ-P3-003).
-        self._toolless_text = not active
+        self._toolless_text = mode_spec.mode is ToolMode.OFF and mode_spec.policy is ToollessTagPolicy.TEXT
+        active = not self._toolless_text
         self._reject_tools = active and mode_spec.mode is not ToolMode.EMULATE
         # EMULATE+strict_live тоже fail-closed: голый конверт вне <tool_call> — утечка.
         self._reject_envelopes = self._reject_tools or (active and self.strict_live)

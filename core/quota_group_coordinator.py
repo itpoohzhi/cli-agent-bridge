@@ -16,23 +16,54 @@ import logging
 import os
 import stat
 import tempfile
+import threading
 import time
+import weakref
 from typing import Iterator, Optional
 
 DEFAULT_POLL_S = 0.05
 
 _LOG = logging.getLogger(__name__)
 
+# Активные lease'ы процесса. fork() без exec наследует их fd в потомке; потомок
+# закрывает свои копии (только close, без LOCK_UN), поэтому flock родителя
+# (привязан к open file description, живущему в родителе) не затрагивается.
+_active_leases: "weakref.WeakSet[QuotaLease]" = weakref.WeakSet()
+_active_lock = threading.Lock()
+
+
+def _track_lease(lease: "QuotaLease") -> None:
+    with _active_lock:
+        _active_leases.add(lease)
+
+
+def _release_inherited_leases() -> None:
+    """after_in_child: закрыть унаследованные fd; в потомке жив один поток."""
+    global _active_lock
+    _active_lock = threading.Lock()  # лок мог быть захвачен другим потоком родителя
+    try:
+        inherited = list(_active_leases)
+    except Exception:  # pragma: no cover - set мог быть изменён посреди fork
+        return
+    for lease in inherited:
+        try:
+            lease.release()
+        except Exception:  # pragma: no cover - fail-open
+            pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_release_inherited_leases)
+
 
 class QuotaLease:
     """Удерживаемый слот; освобождается закрытием fd (идемпотентно, без unlink)."""
-
-    __slots__ = ("slot", "path", "_fd")
 
     def __init__(self, slot: int, path: str, fd: int) -> None:
         self.slot = slot
         self.path = path
         self._fd = fd
+        _track_lease(self)
 
     def release(self) -> None:
         fd, self._fd = self._fd, -1

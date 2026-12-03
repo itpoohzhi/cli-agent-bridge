@@ -98,19 +98,25 @@ def test_unknown_header_degrades_to_standard(monkeypatch: pytest.MonkeyPatch, sp
     assert _captured_profile(monkeypatch, _route(_REQ, {"X-Review-Profile": spoof}), {}) == "standard"
 
 
-def test_unknown_handler_profile_degrades_to_standard(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unknown_handler_profile_falls_through_to_valid_header(monkeypatch: pytest.MonkeyPatch) -> None:
     route = _route(_REQ, {"X-Review-Profile": "zero-canon"}, handler_profile="bogus")
-    assert _captured_profile(monkeypatch, route, {}) == "standard"
+    assert _captured_profile(monkeypatch, route, {}) == "zero-canon"
 
 
 @pytest.mark.parametrize("bad", ["bogus", 123, ["zero-canon"], {"a": 1}])
-def test_unknown_extra_does_not_fall_through_to_header(monkeypatch: pytest.MonkeyPatch, bad: Any) -> None:
+def test_unknown_extra_falls_through_to_valid_lower_precedence(monkeypatch: pytest.MonkeyPatch, bad: Any) -> None:
     route = _route(_REQ, {"X-Review-Profile": "zero-canon"})
-    got = _captured_profile(monkeypatch, route, {"review_profile": bad})
-    if isinstance(bad, str):
-        assert got == "standard"
-    else:
-        assert got in {"standard", "zero-canon"}
+    assert _captured_profile(monkeypatch, route, {"review_profile": bad}) == "zero-canon"
+
+
+def test_unknown_extra_and_handler_fall_through_to_valid_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    route = _route(_REQ, {"X-Review-Profile": "zero-canon"}, handler_profile="bogus")
+    assert _captured_profile(monkeypatch, route, {"review_profile": "bogus"}) == "zero-canon"
+
+
+def test_all_unknown_candidates_default_to_standard(monkeypatch: pytest.MonkeyPatch) -> None:
+    route = _route(_REQ, {"X-Review-Profile": "bogus"}, handler_profile="bogus")
+    assert _captured_profile(monkeypatch, route, {"review_profile": "bogus"}) == "standard"
 
 
 def test_spoofed_header_does_not_produce_zero_canon_identity() -> None:

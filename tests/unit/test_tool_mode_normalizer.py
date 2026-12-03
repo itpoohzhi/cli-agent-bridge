@@ -105,6 +105,18 @@ def test_strict_modes_reject_tool_blocks_without_leaking(mode: str, text: str) -
     assert not content and not calls
 
 
+def test_off_error_stays_strict_for_unclosed_and_strict_live_orphan() -> None:
+    norm_loose, _, _, _ = _normalizer("OFF", "ERROR", strict_live=False)
+    with pytest.raises(emulation.LiveParserError, match="unclosed reasoning tag"):
+        _feed_chars(norm_loose, "\x3cthink>open")
+        norm_loose.finish()
+    norm_strict, content, _, calls = _normalizer("OFF", "ERROR", strict_live=True)
+    with pytest.raises(emulation.LiveParserError):
+        _feed_chars(norm_strict, "\x3c/think>")
+        norm_strict.finish()
+    assert not content and not calls
+
+
 @pytest.mark.parametrize("mode,policy", MODE_CASES)
 def test_non_tool_prefix_th_is_flushed_safely(mode: str, policy: str) -> None:
     norm, content, _, calls = _normalizer(mode, policy)

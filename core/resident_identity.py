@@ -432,15 +432,24 @@ _REVIEW_PROFILE_ALLOWLIST = frozenset({"standard", "zero-canon"})
 
 
 def _resolve_review_profile(route: Any, handler: Any, extra: Mapping[str, Any]) -> str:
-    """Precedence: extra > handler._review_profile > X-Review-Profile; unknown -> 'standard'."""
+    """Precedence: extra > handler._review_profile > X-Review-Profile.
+
+    The first candidate whose normalized value is allowlisted wins; unknown or
+    non-string candidates fall through to the next one. 'standard' is returned
+    only when no candidate is a valid allowlisted profile.
+    """
     try:
         from_extra = extra.get("review_profile")
     except Exception:
         from_extra = None
     candidates = (from_extra, getattr(handler, "_review_profile", None), _header_val(route, "X-Review-Profile"))
-    chosen = next((c for c in candidates if isinstance(c, str) and c.strip()), "")
-    normalized = chosen.strip().lower()
-    return normalized if normalized in _REVIEW_PROFILE_ALLOWLIST else "standard"
+    for candidate in candidates:
+        if not isinstance(candidate, str):
+            continue
+        normalized = candidate.strip().lower()
+        if normalized in _REVIEW_PROFILE_ALLOWLIST:
+            return normalized
+    return "standard"
 
 
 def populate_resident_ctx(route: Any, ctx: dict[str, Any], extra: Mapping[str, Any], *, adapter: Any = None) -> None:

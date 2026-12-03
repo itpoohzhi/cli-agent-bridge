@@ -13,16 +13,9 @@ failover: {statuses: [402, 403, 429, 503], error_types: [permission_error, credi
 transport:
   bridge: {base_url: 'http://127.0.0.1:10830/neuralwatt/v1', api_key_env: NEURALWATT_API_KEY}
   # direct.http нужен для компиляции per_request_headers в fleet.json (session-affinity, как у opencode-go-*).
-  # Схема api_key_ref {env: ...} предполагается; сверить с validate_manifest, если манифест отклонён.
   direct:
-    type: http
     http:
-      base_url: http://127.0.0.1:10830/neuralwatt/v1
-      path: /chat/completions
-      api_key_ref: {env: NEURALWATT_API_KEY}
       per_request_headers: {x-opencode-session: '{session_affinity}'}
-      stream: true
-      response: {field: 'choices[0].message.content'}
 allow_base_url:
 - {scheme: http, host: 127.0.0.1, port: 10830, path_prefix: /neuralwatt/v1}
 # Квота аккаунта NeuralWatt tier=max (GET /v1/rate_limits, deepseek-ai/DeepSeek-V4.1-Flash):

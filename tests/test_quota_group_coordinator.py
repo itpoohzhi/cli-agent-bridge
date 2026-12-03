@@ -130,6 +130,53 @@ def test_symlinked_slot_is_rejected_fail_open(tmp_path: Path) -> None:
     assert target.read_text() == "keep"
 
 
+@pytest.mark.skipif(
+    not (hasattr(os, "fork") and hasattr(os, "register_at_fork")),
+    reason="requires os.fork and os.register_at_fork",
+)
+def test_fork_without_exec_child_releases_inherited_fd_parent_lease_unaffected(tmp_path: Path) -> None:
+    c = QuotaGroupCoordinator(str(tmp_path / "q"))
+    lease = c.acquire(GROUP, 1, 0)
+    assert lease is not None
+    inherited_fd = lease._fd
+    assert inherited_fd >= 0
+    from_child_r, from_child_w = os.pipe()
+    to_child_r, to_child_w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            fd_closed = False
+            try:
+                os.fstat(inherited_fd)
+            except OSError:
+                fd_closed = True
+            code = 0 if (lease._fd == -1 and fd_closed) else 2
+            os.write(from_child_w, bytes([code]))
+            os.read(to_child_r, 1)  # потомок жив (без exec), пока родитель не отпустит
+        finally:
+            os._exit(code)
+    try:
+        assert os.read(from_child_r, 1) == b"\x00"  # в потомке fd закрыт, lease освобождён
+        # Потомок ещё жив: родительский lease цел, слот по-прежнему занят.
+        assert lease._fd == inherited_fd
+        os.fstat(inherited_fd)
+        assert c.acquire(GROUP, 1, 0) is None
+        os.write(to_child_w, b"x")
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+    finally:
+        for fd in (from_child_r, from_child_w, to_child_r, to_child_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    lease.release()
+    again = c.acquire(GROUP, 1, 0)
+    assert again is not None
+    again.release()
+
+
 def _adapter(tmp_path: Path, **extra: object) -> PassthroughAdapter:
     cfg = {"base_url": "http://127.0.0.1:10830/x/v1", **extra}
     return PassthroughAdapter("b1", cfg, lambda: {})
