@@ -225,20 +225,21 @@ _emit_route_failure = emit_route_failure
 
 
 def _run_routes(route: Any, routes: Any, seed: str, policy: Any) -> None:
+    from core.passthrough_key_failover import build_failover_walk, record_route_failure
     defaults = RetryBudgetConfig()
     config = RetryBudgetConfig(**{field.name: type(getattr(defaults, field.name))(os.environ.get("BRIDGE_TRANSPORT_" + field.name.upper(), getattr(defaults, field.name))) for field in fields(defaults)})
     config, started, last_error, state = replace(config, max_attempts=min(config.max_attempts, MAX_TOTAL_ATTEMPTS_LIMIT)), time.monotonic(), None, None
     by_backend, model = {spec.backend: spec for spec in routes}, {**route.model, "routing": {"enabled": True, "algorithm": ROUTING_ALGORITHM, **route.model["routing"]}}
     order = tuple(route_order(route.model_id, model, seed, getattr(route.handler._trace, "subagent_id", None), routes))
     route = _pin_effort(route)
-    body, count, breakers, reservation = prepare_post_body(route), 0, get_route_cb(_RUNTIME), _begin_retry_request(config, len(order))
-    refusals, quota_skipped, cb_blocked, declared, quota_rules = [], [], [], None, QuotaRules.from_config()
+    body, needs_token, breakers, reservation = prepare_post_body(route), False, get_route_cb(_RUNTIME), _begin_retry_request(config, len(order))
+    refusals, quota_skipped, cb_blocked, declared, quota_rules, walk = [], [], [], None, QuotaRules.from_config(), build_failover_walk(order, config)
     try:
-        for backend in order:
+        while (backend := walk.next_slot()) is not None:
             if route.host._client_gone(route.handler.connection):
                 return
             spec, now = by_backend[backend], time.monotonic()
-            decision = compute_attempt_decision(config, count, now - started)
+            decision = compute_attempt_decision(config, walk.transient_failures, now - started)
             if not decision.allow_retry or not _replay_gate(route, state, config, declared):
                 break
             if not _eligible(route, spec, policy):
@@ -253,9 +254,8 @@ def _run_routes(route: Any, routes: Any, seed: str, policy: Any) -> None:
                     cb_blocked.append(guard.blocked_key)
                 continue
             try:
-                if count and not _retry_token(reservation):
+                if needs_token and not _retry_token(reservation):
                     break
-                count += 1
                 attempt = RouteAttempt(decision.attempt_budget_s, now + decision.attempt_budget_s, time.monotonic)
                 attempt.advance(AttemptPhase.CONNECTING)
                 _attempt(route, spec, body, attempt)
@@ -264,13 +264,13 @@ def _run_routes(route: Any, routes: Any, seed: str, policy: Any) -> None:
                 return
             except (RouteRefusal, PreSendTransientError, AdapterPreSendError) as error:
                 recorded_refusal = guard.record_error(error, route.host, failover, quota_rules)
+                needs_token = record_route_failure(walk, backend, error)
                 if isinstance(error, RouteRefusal) and recorded_refusal is not None:
                     attempt.advance_to(AttemptPhase.RESPONSE_HEADERS, error.status_code)
                     if failover.opt_in or error.status_code == 429:
                         refusals.append((backend, recorded_refusal, failover))
-                        if failover.opt_in:
-                            declared = failover
-                # timed_out — наблюдённый факт дедлайна попытки; commit/side-effects уже в state.
+                        declared = failover if failover.opt_in else declared
+                # Обход пула — core.key_failover_policy (через passthrough_key_failover); timed_out — наблюдённый факт дедлайна попытки.
                 state = replace(attempt.state, timed_out=not isinstance(error, RouteRefusal) and attempt.remaining_s() <= 0)
                 last_error = note_attempt_error(route, backend, recorded_refusal if recorded_refusal is not None else error)
             except BaseException as exc:
@@ -278,7 +278,7 @@ def _run_routes(route: Any, routes: Any, seed: str, policy: Any) -> None:
                 raise
             finally:
                 guard.release()
-        retry_after = breakers[0].retry_after_s(cb_blocked, time.monotonic()) if breakers[0] is not None and cb_blocked and count == 0 else None
+        retry_after = breakers[0].retry_after_s(cb_blocked, time.monotonic()) if breakers[0] is not None and cb_blocked and walk.attempts == 0 else None
         emit_route_failure(route, last_error, refusals, quota_skipped, retry_after)
     finally:
         finalize_routes_exit(route, reservation)
