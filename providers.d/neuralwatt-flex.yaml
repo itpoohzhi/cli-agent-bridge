@@ -7,12 +7,16 @@ required: false
 priority: 15
 routing: {weight: 50}
 owned_by: neuralwatt-flex
+failover: {statuses: [402, 403, 429, 503], error_types: [permission_error, credit_exhausted, payment_required, rate_limit_error], message_markers: [credit, quota, payment, insufficient], pool: neuralwatt-flex, pool_label: 'NeuralWatt Flex'}
 transport:
   bridge: {base_url: 'http://127.0.0.1:10830/neuralwatt/v1', api_key_env: NEURALWATT_API_KEY}
+  direct:
+    http:
+      per_request_headers: {x-opencode-session: '{session_affinity}'}
 allow_base_url:
 - {scheme: http, host: 127.0.0.1, port: 10830, path_prefix: /neuralwatt/v1}
 # Квота аккаунта NeuralWatt tier=max: floor=15, flex_floor=22, burst_ceiling=20.
-# Ребалансировка (решение владельца 2026-11-29): neuralwatt Standard поднят до 10, flex урезан до 2 (осталась редкая mimo-v2.6-pro-flex, итого 10+2=12 <= 20 burst_ceiling).
+# Ребалансировка под Speed + Standard + Flex (решение владельца 2026-12-01): bridge neuralwatt 8 + neuralwatt-speed 5 + neuralwatt-flex 2 = 15 <= floor(15) <= 20 burst_ceiling.
 limits: {max_concurrent: 2, quota_group: neuralwatt-flex, timeout_s: 600}
 discovery:
   method: static
