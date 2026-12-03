@@ -38,6 +38,7 @@ from core.claude_bridge_spool_emit import emit_claude_p_turn  # noqa: E402
 from core.claude_bridge_telemetry import format_done_usage_suffix, project_wire_usage  # noqa: E402
 from core.claude_home_sync import DEFAULT_HOME_SYNC, HomeSyncSpec  # noqa: E402
 from core.claude_p_sse_policy import ClaudeSsePolicyConfig, SseStreamState, format_sanitized_stderr_tail  # noqa: E402
+from core.claude_system_prompt import cleanup_system_prompt_dir, prepare_system_prompt_split, stage_system_prompt_file  # noqa: E402
 from core.claude_prompt import PromptBudgetConfig, prepare_prompt_with_cap, wire_cache_creation_enabled  # noqa: E402
 from core.claude_session import (  # noqa: E402
     NO_PERSISTENCE_FLAG, SessionConfig, SessionMode, SessionPlan, SessionStore,
@@ -268,7 +269,7 @@ def _cleanup_img_dir(img_dir: Path | None) -> None:
 
 
 def _build_claude_cmd(model: str, effort: str, img_dir: Path | None = None,
-                      session_plan: SessionPlan | None = None) -> list:
+                      session_plan: SessionPlan | None = None, system_prompt_file: Path | None = None) -> list:
     """argv `claude -p`; Zero-Canon флаги из core, с картинками — Read по `--add-dir` (AD-003).
 
     Флаги сессии — `build_session_argv`; без плана -> `--no-session-persistence` (AD-004).
@@ -277,7 +278,8 @@ def _build_claude_cmd(model: str, effort: str, img_dir: Path | None = None,
         bool(img_dir), exclude_dynamic_system_prompt_sections=should_exclude_dynamic_system_prompt_sections()))
     cmd = [CLAUDE_BIN, "-p", "--model", model, "--effort", effort,
            "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-           "--mcp-config", str(MCP_CONFIG), *flags, *build_session_argv(session_plan)]
+           "--mcp-config", str(MCP_CONFIG), *flags, *build_session_argv(session_plan),
+           *(("--append-system-prompt-file", str(system_prompt_file)) if system_prompt_file else ())]
     assert_zero_canon_argv_safe(cmd, zero_canon=not session_plan)  # fail-closed до spawn_registered
     if img_dir is None:  # встроенные инструменты отключены: действия только через DSH
         return cmd + ["--permission-mode", "bypassPermissions"]
@@ -337,16 +339,22 @@ class Run:
         WORKSPACE.mkdir(parents=True, exist_ok=True)
         # С картинками Claude работает из сессионного каталога вложений: пути
         # в секции [attachments] относительные, Read ограничен этим каталогом.
-        cmd = _build_claude_cmd(model, effort, img_dir, opts.get("session_plan"))
+        staged = self._staged_sys = opts.get("staged_sys")  # владение: cleanup в close()
+        cmd = _build_claude_cmd(model, effort, img_dir, opts.get("session_plan"), staged.file_path if staged else None)
         self.cmd = cmd
         self.img_dir = img_dir
-        _log(f"exec model={model} effort={effort} prompt_bytes={len(prompt.encode())} {tag}")
+        _log(f"exec model={model} effort={effort} prompt_bytes={len(prompt.encode())} {tag}"
+             + (f" sysprompt_file=1 sysprompt_bytes={staged.byte_len}" if staged else ""))
         child_env = {**os.environ, "HOME": str(_prepare_claude_home()), "BRIDGE_ZERO_CANON": "1"}
         child_env.pop("CLAUDE_P_BRIDGE_KEY", None)
 
-        self.proc, _, self._release = acquire_claude_run_proc(ClaudeRunRequest(model, effort, img_dir, opts.get("session_plan"), cmd, child_env), lambda: spawn_registered(
-            cmd, cwd=str(img_dir if img_dir is not None else WORKSPACE), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, start_new_session=True, env=child_env))
+        def cold() -> subprocess.Popen:
+            return spawn_registered(cmd, cwd=str(img_dir if img_dir is not None else WORKSPACE), stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, env=child_env)
+        if staged:  # уникальный argv: тёплый standby не подходит -> холодный spawn мимо пула
+            self.proc, self._release = cold(), lambda: None
+        else:
+            self.proc, _, self._release = acquire_claude_run_proc(ClaudeRunRequest(model, effort, img_dir, opts.get("session_plan"), cmd, child_env), cold)
         with _active_lock:
             _active[self.proc.pid] = self.proc
         self.q = queue.Queue(maxsize=QUEUE_MAXSIZE)
@@ -434,6 +442,7 @@ class Run:
             except OSError:
                 pass
         self._release()
+        cleanup_system_prompt_dir(self._staged_sys)
 
 
 def _client_gone(sock: socket.socket) -> bool:
@@ -464,6 +473,7 @@ class _Turn(NamedTuple):
     mode_spec: NormalizerModeSpec
     chat_digest: str | None = None
     session_plan: SessionPlan | None = None
+    split: tuple[str, str] | None = None  # (system_prompt, stdin-промпт без system) для --append-system-prompt-file
 
 
 def _failed(state: str, err: str = "") -> dict:
@@ -683,7 +693,10 @@ class Handler(BaseHTTPRequestHandler):
         tag = (f"client={self.client_address[0]}:{self.client_address[1]} "
                f"ua={(self.headers.get('User-Agent') or '-')[:60]}")
         _log(f"request model={model} effort={effort} {format_tool_mode_log(tools, req.get('tool_choice'), mode_spec)} {tag}")
-        turn = _Turn(prompt, model, effort, tag, images, tools, mode_spec, getattr(chat, "digest", None))
+        raw_msgs = req.get("messages")
+        sp = prepare_system_prompt_split(raw_msgs if isinstance(raw_msgs, list) else [])
+        split = (sp.system_prompt, _prompt_for({**req, "messages": sp.messages}, tools, images, mode_spec)) if sp.active and sp.system_prompt else None
+        turn = _Turn(prompt, model, effort, tag, images, tools, mode_spec, getattr(chat, "digest", None), split=split)
         over = prepare_prompt_with_cap(prompt, PromptBudgetConfig.from_env()).exceeded  # страховка: 413 уже в do_POST
         state = getattr(callbacks, "state", None)
         reason = "prompt_too_large" if over else self._acquire_slot(callbacks.keepalive, state, getattr(callbacks, "cfg", None), getattr(callbacks, "ensure_sse", None))
@@ -712,13 +725,18 @@ class Handler(BaseHTTPRequestHandler):
         return out
 
     def _run_staged(self, turn: _Turn, callbacks: _Callbacks) -> dict:
-        img_dir = None
+        img_dir = staged = None
         can_cleanup = True
+        resume = turn.session_plan is not None and turn.session_plan.mode is SessionMode.RESUME
         try:
             try:
                 img_dir = _stage_images(turn.images)
                 kw = {"session_plan": turn.session_plan} if turn.session_plan else {}
-                run = Run(turn.prompt, turn.model, turn.effort, turn.tag, img_dir=img_dir, **kw)
+                prompt = turn.prompt
+                if turn.split and not resume:  # RESUME: system остаётся в stdin (флаги сессии не переиспользуются)
+                    staged = kw["staged_sys"] = stage_system_prompt_file(turn.split[0])
+                    prompt = turn.split[1]
+                run = Run(prompt, turn.model, turn.effort, turn.tag, img_dir=img_dir, **kw)
                 can_cleanup = False
             except OSError as exc:
                 _log(f"image stage/spawn failed model={turn.model} err={exc!r:.200} {turn.tag}")
@@ -734,6 +752,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             if can_cleanup:
                 _cleanup_img_dir(img_dir)
+                cleanup_system_prompt_dir(staged)
 
     @staticmethod
     def _log_turn_done(turn: _Turn, out: dict, t0: float) -> None:
