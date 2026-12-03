@@ -10,7 +10,7 @@ from typing import Final
 SERVICE_TIER_ENABLED_ENV: Final[str] = "BRIDGE_CODEX_SERVICE_TIER_ENABLED"
 MODEL_SERVICE_TIERS_ENV: Final[str] = "BRIDGE_CODEX_MODEL_SERVICE_TIERS"
 
-_FALSY: Final[frozenset[str]] = frozenset({"0", "false", "no", "off", "disabled"})
+_TRUTHY: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on", "enabled"})
 _RESET_TIERS: Final[frozenset[str]] = frozenset({"default", "standard", "off", "none", "disabled"})
 VALID_ACTIVE_SERVICE_TIERS: Final[frozenset[str]] = frozenset({"fast", "priority"})
 
@@ -27,12 +27,16 @@ def _norm_model(value: object) -> str:
     return value.strip().lower() if isinstance(value, str) else ""
 
 
+def _has_meaningful_raw(raw: object) -> bool:
+    return raw is not None and (not isinstance(raw, str) or bool(raw.strip()))
+
+
 def is_service_tier_enabled(env: Mapping[str, str] | None = None) -> bool:
-    """Global kill-switch for active Codex serviceTier (default ON; 0/false/no/off/disabled = OFF)."""
+    """Global kill-switch (default ON when unset/empty; only 1/true/yes/on/enabled keep ON, else fail-closed OFF)."""
     raw = _env_source(env).get(SERVICE_TIER_ENABLED_ENV)
     if raw is None or not raw.strip():
         return True
-    return raw.strip().lower() not in _FALSY
+    return raw.strip().lower() in _TRUTHY
 
 
 def effective_env_for_service_tier(ctx_env: Mapping[str, str] | None) -> Mapping[str, str] | None:
@@ -65,7 +69,9 @@ def _normalize_tier(raw: object) -> tuple[str | None, bool]:
 
 
 def validate_wire_service_tier(raw: object, *, allow_default: bool = False) -> str | None:
-    """Fail-closed wire validator at FSM boundary: allows only fast/priority (and default if requested)."""
+    """Fail-closed wire validator at FSM boundary: enforces daemon kill-switch and allows only fast/priority."""
+    if not is_service_tier_enabled(os.environ):
+        return None
     tier, recognized = _normalize_tier(raw)
     if not recognized:
         return None
@@ -105,8 +111,7 @@ def resolve_codex_service_tier(
     """Resolve active `serviceTier` (`fast`/`priority`) or `None`. Kill-switch and invalid explicit fail closed."""
     if not is_service_tier_enabled(env):
         return None
-    has_explicit = explicit is not None and (not isinstance(explicit, str) or bool(explicit.strip()))
-    if has_explicit:
+    if _has_meaningful_raw(explicit):
         explicit_tier, explicit_recognized = _normalize_tier(explicit)
         return explicit_tier if explicit_recognized else None
     norm_model = _norm_model(model)
@@ -123,16 +128,17 @@ def resolve_turn_wire_tier(
     current_model: str | None,
     policy_resolved: bool = False,
 ) -> tuple[str | None, str | None]:
-    """Return `(wire_tier, next_state_tier)` for `turn/start`, fail-closed on invalid tier or warm reset."""
+    """Return `(wire_tier, next_state_tier)` for `turn/start`, enforcing daemon kill-switch and fail-closed reset."""
     active_prev = current_tier not in (None, "default")
+    if not is_service_tier_enabled(os.environ):
+        return ("default", None) if active_prev else (None, None)
     tier, recognized = _normalize_tier(raw_tier)
     if recognized:
         if tier is not None:
             return tier, tier
         return ("default", None) if active_prev else (None, None)
-    has_invalid_raw = raw_tier is not None and (not isinstance(raw_tier, str) or bool(raw_tier.strip()))
     model_changed = _norm_model(model) != _norm_model(current_model)
-    if has_invalid_raw or policy_resolved or model_changed:
+    if _has_meaningful_raw(raw_tier) or policy_resolved or model_changed:
         return ("default", None) if active_prev else (None, None)
     return current_tier, current_tier
 

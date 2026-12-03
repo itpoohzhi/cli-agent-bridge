@@ -46,13 +46,15 @@ def test_default_policy_enables_fast_only_for_terra() -> None:
     assert st.resolve_codex_service_tier(None, env={}) is None
 
 
-@pytest.mark.parametrize("raw", ["0", "false", "FALSE", "no", "off", "disabled"])
+@pytest.mark.parametrize("raw", ["0", "false", "FALSE", "no", "off", "disabled", "disable", "offf", "2"])
 def test_global_kill_switch_disables_default_and_explicit_tiers(raw: str) -> None:
     env = {st.SERVICE_TIER_ENABLED_ENV: raw}
     assert st.is_service_tier_enabled(env) is False
     assert st.resolve_codex_service_tier("gpt-6.1-terra", env=env) is None
     assert st.resolve_codex_service_tier("gpt-6.1-sol", explicit="fast", env=env) is None
     assert st.resolve_codex_service_tier("gpt-6.1-terra", explicit="priority", env=env) is None
+    for truthy in ("1", "true", "YES", "on", "enabled", ""):
+        assert st.is_service_tier_enabled({st.SERVICE_TIER_ENABLED_ENV: truthy}) is True
 
 
 def test_env_model_overrides_and_invalid_tier_fail_closed() -> None:
@@ -223,3 +225,24 @@ def test_fresh_driver_boot_under_daemon_kill_switch_ignores_ctx_env(monkeypatch:
     assert "serviceTier" not in handle.written[2]["params"]
     turn = json.loads(drv.encode_turn("PING", ctx).decode("utf-8"))
     assert "serviceTier" not in turn["params"]
+
+
+def test_direct_fsm_enforces_daemon_kill_switch_on_thread_and_warm_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F-011 defense-in-depth: direct FSM START_THREAD/START_TURN enforce daemon=0 even without driver enrich."""
+    ev = fsm.EventKind
+    monkeypatch.setenv(st.SERVICE_TIER_ENABLED_ENV, "0")
+    s, _ = fsm.transition(fsm.ProtocolState(), fsm.ProtocolEvent(ev.START_INITIALIZE))
+    s, _ = fsm.transition(s, fsm.ProtocolEvent(ev.SERVER_FRAME, {"id": 1, "result": {"userAgent": "codex/0.173.0"}}, s.epoch))
+    s, thr_fx = fsm.transition(s, fsm.ProtocolEvent(ev.START_THREAD, {"model": "gpt-6.1-terra", "service_tier": "fast"}))
+    assert "serviceTier" not in cast(dict[str, Any], thr_fx[0].payload["params"])
+    assert s.requested_service_tier is None
+
+    monkeypatch.delenv(st.SERVICE_TIER_ENABLED_ENV, raising=False)
+    s2, _ = fsm.transition(fsm.ProtocolState(), fsm.ProtocolEvent(ev.START_INITIALIZE))
+    s2, _ = fsm.transition(s2, fsm.ProtocolEvent(ev.SERVER_FRAME, {"id": 1, "result": {"userAgent": "codex/0.173.0"}}, s2.epoch))
+    s2, _ = fsm.transition(s2, fsm.ProtocolEvent(ev.START_THREAD, {"model": "gpt-6.1-terra", "service_tier": "fast"}))
+    s2, _ = fsm.transition(s2, fsm.ProtocolEvent(ev.SERVER_FRAME, {"id": s2.pending_request_id, "result": {"thread": {"id": "thr-k"}}}, s2.epoch))
+    monkeypatch.setenv(st.SERVICE_TIER_ENABLED_ENV, "0")
+    s2, turn_fx = fsm.transition(s2, fsm.ProtocolEvent(ev.START_TURN, {"prompt": "hi", "model": "gpt-6.1-terra", "service_tier": "fast"}))
+    assert cast(dict[str, Any], turn_fx[0].payload["params"])["serviceTier"] == "default"
+    assert s2.requested_service_tier is None
