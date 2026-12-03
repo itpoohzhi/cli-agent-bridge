@@ -31,6 +31,9 @@ POSITIVE = (
     "invalid_grant",
     "No available accounts",
     "credential_unavailable",
+    "Your refresh token was revoked",
+    "auth_refresh_exhausted",
+    "Please sign in again",
 )
 NEGATIVE = (
     "processed 401 items",

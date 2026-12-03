@@ -68,6 +68,9 @@ CREDENTIAL_UNAVAILABLE_MARKERS: Final[tuple[str, ...]] = (
     "oauth token revoked",
     "revoked oauth",
     "invalid_grant",
+    "refresh token was revoked",
+    "auth_refresh_exhausted",
+    "sign in again",
 )
 # A bare "401" is NOT a marker: it must be an HTTP status/"401 unauthorized" phrase.
 _AUTH_401_RE: Final[re.Pattern[str]] = re.compile(
