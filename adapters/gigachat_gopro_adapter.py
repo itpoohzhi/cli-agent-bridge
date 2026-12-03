@@ -11,9 +11,7 @@ from pathlib import Path
 from typing import Unpack, cast, final, override
 
 from adapters.passthrough_adapter import (
-    PassthroughAdapter,
-    PassthroughLimits,
-    ResponseSink as PassthroughResponseSink,
+    PassthroughAdapter, PassthroughLimits, ResponseSink as PassthroughResponseSink,
 )
 from core.backend_adapter import (
     BackendAdapter, KindConstraints, PreSendTransientError, Qualification,
@@ -30,10 +28,9 @@ from core.gopro_limits import GoProLimits, load_gopro_limits
 from core.gopro_session import SESSION_CLASS_HEADER, GoProSessionError, derive_session
 from core.gopro_sse import GoProStreamTranscoder, SSEFrameParser
 from core.gopro_transport import GoProTransport
-from core.passthrough_adapter_runtime import (
-    HandleRequestOptions, PassthroughRouteRefusal,
-)
-from core.provider_manifest import load_manifests
+from core.catalog_flags import sidecar_allowlist
+from core.passthrough_adapter_runtime import HandleRequestOptions, PassthroughRouteRefusal
+from core.provider_manifest import AllowEntry, load_manifests
 from core.url_origin_policy import host_matches_allowlist, remote_https_origin_valid
 
 _DEFAULTS_PATH = Path(__file__).with_name("gigachat_gopro_defaults.json")
@@ -53,6 +50,10 @@ def _positive(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= int():
         raise ValueError("gopro_limit_invalid")
     return value
+
+
+def _allow_dict(entry: AllowEntry) -> Mapping[str, object]:
+    return {"scheme": entry.scheme, "host": entry.host, "port": entry.port, "path_prefix": entry.path_prefix}
 
 
 @final
@@ -100,16 +101,16 @@ class GigaChatGoProAdapter(PassthroughAdapter):
                 raise ValueError("gopro_bridge_unavailable")
             bridge = manifest.transport.bridge
             settings["safety_cap_s"] = bridge.safety_cap_s
-            allow: list[Mapping[str, object]] = [
-                {"scheme": e.scheme, "host": e.host, "port": e.port, "path_prefix": e.path_prefix}
-                for e in manifest.allow_base_url
-            ]
+            allow: list[Mapping[str, object]] = [_allow_dict(e) for e in manifest.allow_base_url]
             return bridge.base_url, bridge.idle_timeout_s, manifest.max_concurrent, allow, settings
         settings["safety_cap_s"] = config.get("safety_cap_s")
-        entries = config.get("allow_base_url")
-        if not isinstance(entries, (list, tuple)):
+        entries: object = config.get("allow_base_url")
+        if "allow_base_url" not in config:
+            sidecar = sidecar_allowlist()
+            entries = sidecar.get(backend_id) if sidecar else None
+        if not isinstance(entries, (list, tuple)) or not entries:
             raise ValueError("gopro_manifest_unavailable")
-        allow = [_mapping(e) for e in cast("list[object] | tuple[object, ...]", entries)]
+        allow = [_allow_dict(e) if isinstance(e, AllowEntry) else _mapping(e) for e in cast("list[object] | tuple[object, ...]", entries)]
         return config.get("base_url"), config.get("idle_timeout_s"), _positive(config.get("max_concurrent")), allow, settings
 
     def _validate_settings(
