@@ -34,6 +34,7 @@ for _p in (_REPO_ROOT, Path(__file__).resolve().parents[1], Path(__file__).resol
 from core.admission_idle_policy import format_claude_done_fields  # noqa: E402
 from core.bridge_watchdog_settings import BridgeWatchdogFacade  # noqa: E402
 from core.chat_key import SOURCES_SESSION_ID, resolve_chat_key  # noqa: E402
+from core.claude_resume_delta import resolve_reasoning_effort, resume_delta_turn  # noqa: E402
 from core.claude_bridge_spool_emit import emit_claude_p_turn  # noqa: E402
 from core.claude_bridge_telemetry import format_done_usage_suffix, project_wire_usage  # noqa: E402
 from core.claude_home_sync import DEFAULT_HOME_SYNC, HomeSyncSpec  # noqa: E402
@@ -474,6 +475,7 @@ class _Turn(NamedTuple):
     chat_digest: str | None = None
     session_plan: SessionPlan | None = None
     split: tuple[str, str] | None = None  # (system_prompt, stdin-промпт без system) для --append-system-prompt-file
+    req: dict | None = None
 
 
 def _failed(state: str, err: str = "") -> dict:
@@ -689,14 +691,12 @@ class Handler(BaseHTTPRequestHandler):
         except ImageInputError as exc:
             return _failed("bad_image", exc.code)
         prompt, tools, mode_spec = self.__dict__.pop("_prep", None) or self._prepare(req, images)
-        effort = _effort(req.get("reasoning_effort"), model)
+        effort = _effort(resolve_reasoning_effort(req), model)
         tag = (f"client={self.client_address[0]}:{self.client_address[1]} "
                f"ua={(self.headers.get('User-Agent') or '-')[:60]}")
         _log(f"request model={model} effort={effort} {format_tool_mode_log(tools, req.get('tool_choice'), mode_spec)} {tag}")
-        raw_msgs = req.get("messages")
-        sp = prepare_system_prompt_split(raw_msgs if isinstance(raw_msgs, list) else [])
-        split = (sp.system_prompt, _prompt_for({**req, "messages": sp.messages}, tools, images, mode_spec)) if sp.active and sp.system_prompt else None
-        turn = _Turn(prompt, model, effort, tag, images, tools, mode_spec, getattr(chat, "digest", None), split=split)
+        split = (sp.system_prompt, _prompt_for({**req, "messages": sp.messages}, tools, images, mode_spec)) if (sp := prepare_system_prompt_split(m if isinstance(m := req.get("messages"), list) else [])).active and sp.system_prompt else None
+        turn = _Turn(prompt, model, effort, tag, images, tools, mode_spec, getattr(chat, "digest", None), split=split, req=req)
         over = prepare_prompt_with_cap(prompt, PromptBudgetConfig.from_env()).exceeded  # страховка: 413 уже в do_POST
         state = getattr(callbacks, "state", None)
         reason = "prompt_too_large" if over else self._acquire_slot(callbacks.keepalive, state, getattr(callbacks, "cfg", None), getattr(callbacks, "ensure_sse", None))
@@ -717,7 +717,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._run_staged(turn, callbacks)
         store = cast("Server", self.server).session_store
         with store.lease(key_digest) as lease:
-            out = self._run_staged(turn._replace(session_plan=SessionPlan(lease.mode, lease.session_id)), callbacks)
+            out = self._run_staged(resume_delta_turn(turn, lease, key_digest, _prompt_for, _extract_request_images), callbacks)
             if self._error_body(out):
                 store.invalidate(lease.key_digest, lease.session_id)
                 if lease.mode is SessionMode.RESUME and out["state"] == "done" and not any(map(out.get, ("text", "reasoning", "tool_calls"))):
