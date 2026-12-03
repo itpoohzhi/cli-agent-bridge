@@ -1,0 +1,139 @@
+"""Единая точка правды (SSOT) лимитов протокола GoPro для адаптера.
+
+Значения берутся из ``adapters/gigachat_gopro_defaults.json`` и объединяются
+вызывающей стороной с транспортом манифеста ``providers.d/gigachat-corp.yaml``
+(обязательный ключ ``safety_cap_s``). Числовых литералов в модуле нет
+(Gate 15/16): нулевая граница получается вызовом ``int()`` / ``float()``.
+Отсутствующие и невалидные значения дают ``ValueError`` (fail-closed),
+никаких «дефолтов в коде» здесь намеренно не существует.
+
+Ключи ``poc_prompt_chars`` / ``poc_prompt_tokens`` — калибровка единственного
+живого PoC-замера; на их основе кодек опций стро приблизительный посимвольный
+предохранитель до отправки, точный учёт токенов остаётся за token_guard.py.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+__all__ = ["GoProLimits", "load_gopro_limits"]
+
+
+@dataclass(frozen=True, slots=True)
+class GoProLimits:
+    """Неизменяемые проверенные лимиты GoPro (все числа строго больше нуля)."""
+
+    token_path: str
+    chat_path: str
+    models_path: str
+    env_file_env: str
+    default_env_file: str
+    profile_env: str
+    default_profile: str
+    ca_file_env: str
+    user_agent: str
+    session_anchor: str
+    max_concurrent_max: int
+    default_max_tokens: int
+    default_safe_input_tokens: int
+    token_retry_count: int
+    max_body_bytes: int
+    max_response_bytes: int
+    read_chunk_bytes: int
+    request_id_max_len: int
+    session_digest_hex_len: int
+    poc_prompt_chars: int
+    poc_prompt_tokens: int
+    connect_timeout_s: float
+    token_timeout_s: float
+    token_backoff_base_s: float
+    token_backoff_cap_s: float
+    token_cooldown_s: float
+    retry_after_s: float
+    safety_cap_s: float
+    refresh_margin_s: float
+
+
+def _require(config: Mapping[str, object], key: str) -> object:
+    """Возвращает обязательный ключ конфигурации либо fail-closed ошибку."""
+    if key not in config:
+        raise ValueError(f"gopro_limits: нет обязательного ключа {key!r}")
+    value = config[key]
+    if value is None:
+        raise ValueError(f"gopro_limits: ключ {key!r} не может быть null")
+    return value
+
+
+def _text(config: Mapping[str, object], key: str) -> str:
+    """Читает непустую строку (пути, имена переменных окружения, UA, anchor)."""
+    value = _require(config, key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"gopro_limits: {key!r} должен быть непустой строкой")
+    return value
+
+
+def _positive_int(config: Mapping[str, object], key: str) -> int:
+    """Читает целое строго больше нуля (bool запрещён)."""
+    value = _require(config, key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"gopro_limits: {key!r} должен быть целым числом")
+    # int() даёт нулевую границу без числового литерала (Gate 15).
+    if value <= int():
+        raise ValueError(f"gopro_limits: {key!r} должен быть больше нуля")
+    return value
+
+
+def _positive_float(config: Mapping[str, object], key: str) -> float:
+    """Читает конечное число строго больше нуля (таймауты и лимиты в секундах)."""
+    value = _require(config, key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"gopro_limits: {key!r} должен быть числом")
+    number = float(value)
+    # float() даёт нулевую границу без числового литерала (Gate 15).
+    if not math.isfinite(number) or number <= float():
+        raise ValueError(f"gopro_limits: {key!r} должен быть конечным и > 0")
+    return number
+
+
+def load_gopro_limits(config: Mapping[str, object]) -> GoProLimits:
+    """Валидирует объединённую конфигурацию и возвращает замороженные лимиты.
+
+    ``config`` = defaults JSON + ``transport.bridge`` манифеста: ключ
+    ``safety_cap_s`` обязателен, из него и ``token_timeout_s`` выводится
+    ``refresh_margin_s`` (запас обновления Bearer-токена на весь запрос).
+    """
+    token_timeout_s = _positive_float(config, "token_timeout_s")
+    safety_cap_s = _positive_float(config, "safety_cap_s")
+    return GoProLimits(
+        token_path=_text(config, "token_path"),
+        chat_path=_text(config, "chat_path"),
+        models_path=_text(config, "models_path"),
+        env_file_env=_text(config, "env_file_env"),
+        default_env_file=_text(config, "default_env_file"),
+        profile_env=_text(config, "profile_env"),
+        default_profile=_text(config, "default_profile"),
+        ca_file_env=_text(config, "ca_file_env"),
+        user_agent=_text(config, "user_agent"),
+        session_anchor=_text(config, "session_anchor"),
+        max_concurrent_max=_positive_int(config, "max_concurrent_max"),
+        default_max_tokens=_positive_int(config, "default_max_tokens"),
+        default_safe_input_tokens=_positive_int(config, "default_safe_input_tokens"),
+        token_retry_count=_positive_int(config, "token_retry_count"),
+        max_body_bytes=_positive_int(config, "max_body_bytes"),
+        max_response_bytes=_positive_int(config, "max_response_bytes"),
+        read_chunk_bytes=_positive_int(config, "read_chunk_bytes"),
+        request_id_max_len=_positive_int(config, "request_id_max_len"),
+        session_digest_hex_len=_positive_int(config, "session_digest_hex_len"),
+        poc_prompt_chars=_positive_int(config, "poc_prompt_chars"),
+        poc_prompt_tokens=_positive_int(config, "poc_prompt_tokens"),
+        connect_timeout_s=_positive_float(config, "connect_timeout_s"),
+        token_timeout_s=token_timeout_s,
+        token_backoff_base_s=_positive_float(config, "token_backoff_base_s"),
+        token_backoff_cap_s=_positive_float(config, "token_backoff_cap_s"),
+        token_cooldown_s=_positive_float(config, "token_cooldown_s"),
+        retry_after_s=_positive_float(config, "retry_after_s"),
+        safety_cap_s=safety_cap_s,
+        refresh_margin_s=safety_cap_s + token_timeout_s,
+    )

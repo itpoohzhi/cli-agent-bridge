@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from string import ascii_lowercase, digits
-from typing import NotRequired, Protocol, TypedDict, Unpack
+from typing import NotRequired, Protocol, TypedDict, Unpack, runtime_checkable
 from urllib.parse import SplitResult, urlsplit
 
 from core.backend_adapter import PreSendTransientError, _base_url_allowed
@@ -77,6 +77,17 @@ class ExchangeAdapter(Protocol):
     ) -> Mapping[str, str]: ...
 
 
+@runtime_checkable
+class _EndpointPolicyAdapter(Protocol):
+    """Необязательный шов адаптера: собственная проверка origin (AD-002).
+
+    Реализация делегирует политику базового URL в `core/url_origin_policy.py`,
+    поэтому ядро не дублирует правила для удалённых https-швов семейства.
+    """
+
+    def validate_endpoint(self) -> None: ...
+
+
 class OpenRequestOptions(TypedDict, total=False):
     """Совместимые keyword-параметры прежнего _open."""
 
@@ -134,7 +145,15 @@ def _base_url_parts(base_url: str) -> SplitResult:
 
 
 def _validate_endpoint(adapter: ExchangeAdapter) -> None:
-    """Manifest не может сам разрешить remote egress или подменить endpoint."""
+    """Manifest не может сам разрешить remote egress или подменить endpoint.
+
+    Если адаптер предоставляет вызываемый `validate_endpoint()`, проверка origin
+    целиком делегируется ему (он опирается на `core/url_origin_policy.py`).
+    Для обычного PassthroughAdapter сохраняется прежняя строгая loopback-проверка.
+    """
+    if isinstance(adapter, _EndpointPolicyAdapter) and callable(adapter.validate_endpoint):
+        adapter.validate_endpoint()
+        return
     base_url = adapter.config.get("base_url")
     if not isinstance(base_url, str):
         raise ValueError("outbound_base_url_invalid")

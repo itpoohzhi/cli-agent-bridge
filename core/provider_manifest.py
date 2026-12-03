@@ -35,11 +35,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, cast
 
+from core import url_origin_policy as _origin_policy
 from core.backend_adapter import (
     EFFORT_LEVELS,
+    PASSTHROUGH_KIND,
     AllowEntry,
     KindConstraints,
-    _base_url_allowed,
 )
 from core.manifest_validation import (
     ManifestContext,
@@ -59,7 +60,7 @@ from core.routing_schema import RoutingConfig
 MANIFEST_VERSION = 1
 PROVIDER_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 QUOTA_GROUP_RE = re.compile(r"[a-z0-9-]{1,48}")
-LOOPBACK_HOSTS = ("127.0.0.1", "::1")
+LOOPBACK_HOSTS = _origin_policy.LOOPBACK_HOSTS
 PLACEHOLDERS = ("model", "slot", "effort", "prompt", "uuid4")
 _PLACEHOLDER_RE = re.compile(r"\{([^{}]*)\}")
 FAMILY_RULE_TYPES = ("exact_map", "owned_by", "prefix")
@@ -512,42 +513,27 @@ def resolve_family(
 
 
 def _parse_allow(
-    raw: Any, env: Mapping[str, str], err: _Errors
+    raw: Any, env: Mapping[str, str], err: _Errors, *, remote_https_allowed: bool = False,
 ) -> Tuple[AllowEntry, ...]:
-    if raw is None:
-        return ()
-    if not isinstance(raw, list):
-        err.add("provider_manifest_invalid")
-        return ()
+    """Allowlist базовых URL через единую политику origin (AD-002); отказ — slug класса I."""
     remote_enabled = (
         env.get("BRIDGE_PROVIDER_REMOTE_BASE_URL_ENABLED", "").strip().lower() in _TRUE
     )
-    entries: List[AllowEntry] = []
-    for item in raw:
-        if not isinstance(item, dict):
-            err.add("provider_manifest_invalid")
-            continue
-        scheme, host, port = item.get("scheme"), item.get("host"), item.get("port")
-        prefix = item.get("path_prefix", "/v1")
-        if (
-            scheme not in ("http", "https")
-            or not isinstance(host, str)
-            or not host
-            or not isinstance(port, int)
-            or isinstance(port, bool)
-            or not 1 <= port <= 65535
-            or not isinstance(prefix, str)
-            or not prefix.startswith("/")
-        ):
-            err.add("provider_manifest_invalid")
-            continue
-        if host not in LOOPBACK_HOSTS:
-            if not remote_enabled:
-                err.add("provider_allowlist_remote_forbidden")
-            if scheme == "http":
-                err.add("provider_allowlist_plaintext_remote")
-        entries.append(AllowEntry(str(scheme), host, port, prefix))
-    return tuple(entries)
+    try:
+        parsed = _origin_policy.parse_allow_entries(
+            raw, remote_https_allowed=remote_https_allowed, env_remote_enabled=remote_enabled,
+        )
+    except _origin_policy.AllowlistPolicyError as exc:
+        for slug in exc.slugs:
+            err.add(slug)
+        return ()
+    return tuple(
+        AllowEntry(
+            cast(str, item["scheme"]), cast(str, item["host"]),
+            cast(int, item["port"]), cast(str, item["path_prefix"]),
+        )
+        for item in parsed
+    )
 
 
 def _parse_direct(
@@ -912,7 +898,7 @@ def _validate_bridge_transport(
         if not constraints.base_url_allowed:
             err.add("provider_base_url_unexpected")
         else:
-            _validate_manifest_url(header.provider_id, bridge.base_url, allow, err)
+            _validate_manifest_url(header, bridge.base_url, allow, err)
     elif constraints.base_url_allowed:
         err.add("provider_base_url_missing")
     if bridge.api_key_env is not None and not constraints.api_key_env_allowed:
@@ -920,26 +906,37 @@ def _validate_bridge_transport(
     _validate_bridge_options(bridge, constraints, err)
 
 
+def _manifest_url_allowed(kind: str, url: str, *, remote_https_allowed: bool) -> bool:
+    """Единая origin-политика (AD-002); вне passthrough-семейства — только loopback-шов."""
+    family = kind if kind in _origin_policy.PASSTHROUGH_FAMILY_KINDS else PASSTHROUGH_KIND
+    return _origin_policy.base_url_allowed(
+        family, url, remote_https_allowed=remote_https_allowed
+    )
+
+
 def _validate_manifest_url(
-    provider_id: str, url: str, allow: Tuple[AllowEntry, ...], err: _Errors,
+    header: ManifestHeader, url: str, allow: Tuple[AllowEntry, ...], err: _Errors,
 ) -> None:
     allowed = (
         any(entry.matches(url) for entry in allow)
-        if allow else _base_url_allowed(provider_id, url, None)
+        if allow else _manifest_url_allowed(
+            header.kind, url,
+            remote_https_allowed=header.constraints.remote_https_allowed,
+        )
     )
     if not allowed:
         err.add("provider_base_url_invalid")
 
 
 def _validate_direct_transport(
-    provider_id: str, direct: Optional[TransportDirect],
+    header: ManifestHeader, direct: Optional[TransportDirect],
     allow: Tuple[AllowEntry, ...], err: _Errors,
 ) -> None:
     if direct is None or not direct.http:
         return
     url = direct.http.get("base_url")
     if isinstance(url, str):
-        _validate_manifest_url(provider_id, url, allow, err)
+        _validate_manifest_url(header, url, allow, err)
     elif direct.type == "http":
         err.add("provider_base_url_missing")
 
@@ -1019,7 +1016,10 @@ def _validated_manifest(
     raw = manifest_section(doc.get("transport"), err)
     bridge = _parse_bridge(raw.get("bridge"), err)
     direct = _parse_direct(raw.get("direct"), context.env, err)
-    allow = _parse_allow(doc.get("allow_base_url"), context.env, err)
+    allow = _parse_allow(
+        doc.get("allow_base_url"), context.env, err,
+        remote_https_allowed=header.constraints.remote_https_allowed,
+    )
     parsed = manifest_limits(header, context, QUOTA_GROUP_RE)
     limits = LimitsConfig(
         parsed.max_concurrent, parsed.quota_group, parsed.pin_required, parsed.timeout_s,
@@ -1028,7 +1028,7 @@ def _validated_manifest(
     if limits.pin_required and not fingerprint.binary_path:
         err.add("provider_technical_ref_missing")
     _validate_bridge_transport(header, bridge, allow, err)
-    _validate_direct_transport(header.provider_id, direct, allow, err)
+    _validate_direct_transport(header, direct, allow, err)
     manifest = _manifest_record(
         header, context, (TransportConfig(bridge, direct), allow), limits, fingerprint,
     )

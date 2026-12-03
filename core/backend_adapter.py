@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 import threading
 import inspect
@@ -28,8 +27,8 @@ from typing import (
     cast,
     get_type_hints,
 )
-from urllib.parse import unquote, urlsplit
 from core import backend_routing_models as _routing_models
+from core import url_origin_policy as _origin_policy
 from core.backend_params import validate_backend_params
 from core.effort_policy import EFFORT_LEVELS as _RANKED_EFFORT_LEVELS
 from core.stdio_resident.parallel_reap import map_parallel
@@ -205,9 +204,8 @@ _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 PIN_REQUIRED_KINDS = frozenset({"muse"})
 # Вид без собственного процесса: исполнение — raw HTTP-шов к upstream из `base_url` (ADR 0011).
 PASSTHROUGH_KIND = "passthrough"
-_LOOPBACK_BASE_URL = re.compile(
-    r"http://127\.0\.0\.1:([0-9]{1,5})(?:(?:/[a-z0-9._-]+)*/v1|/sg-[a-z0-9._-]+)"
-)
+# Корпоративный GoPro-шов того же семейства (AD-001): удалённый https-origin, credentials в RAM.
+GIGACHAT_GOPRO_KIND = "gigachat_gopro"
 
 
 def _str_list(value: Any) -> bool:
@@ -290,6 +288,8 @@ class KindConstraints:
     pin_required: bool = False
     base_url_allowed: bool = False  # для видов raw-HTTP шва
     api_key_env_allowed: bool = False
+    # Удалённый https-origin сверх loopback (манифест дополнительно требует env-разрешения).
+    remote_https_allowed: bool = False
     # ключ options -> допустимые значения; пустая схема = options запрещены
     options_schema: Mapping[str, tuple] = MappingProxyType({})
 
@@ -305,23 +305,15 @@ class AllowEntry:
 
     def matches(self, url: str) -> bool:
         """Совпадает ли `url` со схемой, хостом, портом и границей префикса пути."""
-        try:
-            parts = urlsplit(url)
-            port = parts.port
-        except ValueError:
-            return False
-        if parts.query or parts.fragment or parts.username or parts.password:
-            return False
-        if parts.scheme != self.scheme or parts.hostname != self.host:
-            return False
-        if port != self.port:
-            return False
-        prefix = self.path_prefix.rstrip("/")
-        return parts.path == prefix or parts.path.startswith(prefix + "/")
+        return _origin_policy.host_matches_allowlist(
+            url,
+            ({"scheme": self.scheme, "host": self.host, "port": self.port, "path_prefix": self.path_prefix},),
+        )
 
 
 # Дефолтная политика базового URL (env BRIDGE_DEFAULT_BASE_URL_POLICY — regex fullmatch).
-DEFAULT_BASE_URL_POLICY = _LOOPBACK_BASE_URL.pattern
+# SSOT уже отдаёт готовую строку-паттерн, а не скомпилированный `re.Pattern`.
+DEFAULT_BASE_URL_POLICY = _origin_policy.DEFAULT_BASE_URL_POLICY
 
 
 def kind_constraints(kinds: Mapping[str, Any], kind: str) -> KindConstraints:
@@ -331,39 +323,22 @@ def kind_constraints(kinds: Mapping[str, Any], kind: str) -> KindConstraints:
 
 
 def _loopback_origin_valid(base_url: str) -> bool:
-    """Проверяет обязательные ограничения origin и безопасность пути независимо от env."""
-    try:
-        parts = urlsplit(base_url)
-        port = parts.port
-    except ValueError:
-        return False
-    return all(
-        (
-            parts.scheme == "http",
-            parts.hostname in {"127.0.0.1", "localhost"},
-            parts.username is None,
-            parts.password is None,
-            not parts.query,
-            not parts.fragment,
-            port is not None and PROXY_PORT_MIN <= port <= PROXY_PORT_MAX,
-            base_url == parts.geturl(),
-            _routing_models.safe_path_segments(parts.path, unquote(parts.path)),
-        )
-    )
+    """Loopback-origin и безопасность пути по единой политике (AD-002), независимо от env."""
+    return _origin_policy.loopback_origin_valid(base_url)
 
 
 def _base_url_allowed(
     backend_id: str,
     base_url: Any,
     allowlist: Optional[Mapping[str, Sequence[AllowEntry]]],
+    *,
+    kind: str = PASSTHROUGH_KIND,
+    remote_https_allowed: bool = False,
 ) -> bool:
-    """Проверяет loopback-origin, настраиваемую политику URL и allowlist бэкенда."""
-    if not isinstance(base_url, str):
-        return False
-    if not _loopback_origin_valid(base_url):
-        return False
-    policy = os.environ.get("BRIDGE_DEFAULT_BASE_URL_POLICY") or DEFAULT_BASE_URL_POLICY
-    if not _routing_models.matches_url_policy(base_url, policy):
+    """Единая политика origin (AD-002) плюс allowlist базовых URL конкретного бэкенда."""
+    if not isinstance(base_url, str) or not _origin_policy.base_url_allowed(
+        kind, base_url, remote_https_allowed=remote_https_allowed
+    ):
         return False
     entries = (allowlist or {}).get(backend_id)
     return not entries or any(entry.matches(base_url) for entry in entries)
@@ -436,26 +411,24 @@ def backend_entry_error(
             if options.get("streaming_mode", "exec") not in ("exec", "serve"):
                 return "backend_streaming_mode_invalid"
     base_url_kind = (
-        constraints.base_url_allowed if constraints is not None else kind == PASSTHROUGH_KIND
+        constraints.base_url_allowed if constraints is not None
+        else kind in _origin_policy.PASSTHROUGH_FAMILY_KINDS
     )
     if base_url_kind:
         base_url = entry.get("base_url")
         if base_url is None:
             return "backend_base_url_missing"
         if constraints is not None:
-            if not _base_url_allowed(backend_id, base_url, allowlist):
-                return "backend_base_url_invalid"
-        else:
-            match = (
-                _LOOPBACK_BASE_URL.fullmatch(base_url)
-                if isinstance(base_url, str)
-                else None
-            )
-            if (
-                match is None
-                or not PROXY_PORT_MIN <= int(match.group(1)) <= PROXY_PORT_MAX
+            if not _base_url_allowed(
+                backend_id, base_url, allowlist,
+                kind=kind, remote_https_allowed=constraints.remote_https_allowed,
             ):
                 return "backend_base_url_invalid"
+        elif not isinstance(base_url, str) or not _origin_policy.base_url_allowed(
+            kind, base_url, remote_https_allowed=kind == GIGACHAT_GOPRO_KIND
+        ):
+            # legacy: BRIDGE_PROVIDER_CONSTRAINTS_ENABLED — та же единая политика origin.
+            return "backend_base_url_invalid"
         reason = upstream_params_error(entry)
         if reason:
             return reason
