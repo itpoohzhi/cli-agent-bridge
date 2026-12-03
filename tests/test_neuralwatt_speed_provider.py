@@ -32,6 +32,8 @@ def test_neuralwatt_speed_manifest_loaded_and_quota_invariants() -> None:
     assert m.limits.quota_group == "neuralwatt-speed"
     assert m.limits.timeout_s == 900
     assert {402, 403, 429, 503}.issubset(set(m.failover.statuses))
+    assert m.failover.pool == "neuralwatt-speed"
+    assert m.failover.pool_label == "NeuralWatt Speed"
 
     nw = by_id["neuralwatt"].limits.max_concurrent
     nw_speed = m.limits.max_concurrent
@@ -238,3 +240,20 @@ def test_compile_from_disk_accepts_neuralwatt_speed_and_usage_telemetry() -> Non
     assert u_sse["output_tokens"] == 600
     assert u_sse["cache_read_tokens"] == 2500
     assert u_sse["reasoning_tokens"] == 450
+
+
+def test_neuralwatt_speed_session_affinity_header_and_failover_compiled() -> None:
+    from core.fleet_compiler import backend_entry
+
+    loaded = load_manifests(providers_dir(), ADAPTER_KINDS)
+    manifest = next(m for m in loaded.manifests if m.provider_id == "neuralwatt-speed")
+    entry = backend_entry(manifest)
+    assert entry["per_request_headers"] == {"x-opencode-session": "{session_affinity}"}
+    assert entry["failover_pool"] == "neuralwatt-speed"
+    assert entry["failover_pool_label"] == "NeuralWatt Speed"
+    assert {402, 403, 429, 503}.issubset(set(entry["failover_statuses"]))
+
+    res = compile_from_disk(kinds=ADAPTER_KINDS)
+    backend = res.fleet["backends"]["neuralwatt-speed"]
+    assert backend["per_request_headers"] == {"x-opencode-session": "{session_affinity}"}
+    assert backend["max_concurrent"] == 5
