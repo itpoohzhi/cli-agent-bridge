@@ -75,6 +75,8 @@ aliases:
   glm-5.3-flash-low: {backend_id: glm-5.3-flash, backend: neuralwatt, effort: low}
   glm-5.3-flash-high: {backend_id: glm-5.3-flash, backend: neuralwatt, effort: high}
   glm-5.3-flash-max: {backend_id: glm-5.3-flash, backend: neuralwatt, effort: max}
+  ergo-off: {backend_id: ergo, backend: neuralwatt, effort: 'off'}
+  ergo-high: {backend_id: ergo, backend: neuralwatt, effort: high}
   qwen4-max-off: {backend_id: qwen4-max, backend: dashscope-intl, effort: 'off'}
   qwen4-max-low: {backend_id: qwen4-max, backend: dashscope-intl, effort: low}
   qwen4-max-high: {backend_id: qwen4-max, backend: dashscope-intl, effort: high}

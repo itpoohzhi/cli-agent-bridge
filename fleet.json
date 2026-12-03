@@ -362,6 +362,16 @@
       "backend": "neuralwatt",
       "effort": "max"
     },
+    "ergo-off": {
+      "backend_id": "ergo",
+      "backend": "neuralwatt",
+      "effort": "off"
+    },
+    "ergo-high": {
+      "backend_id": "ergo",
+      "backend": "neuralwatt",
+      "effort": "high"
+    },
     "qwen4-max-off": {
       "backend_id": "qwen4-max",
       "backend": "dashscope-intl",
@@ -1329,6 +1339,22 @@
             "max_tokens": 384000
           }
         ]
+      }
+    },
+    {
+      "id": "ergo",
+      "backend": "neuralwatt",
+      "name": "Amazon Ergo (NeuralWatt)",
+      "efforts": [
+        "off",
+        "high"
+      ],
+      "default_effort": "high",
+      "context_window": 1048560,
+      "max_tokens": 131072,
+      "images": {
+        "cli_registry": "explicit_unsupported",
+        "status": "unsupported"
       }
     },
     {

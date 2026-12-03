@@ -20,13 +20,14 @@ allow_base_url:
 limits: {max_concurrent: 8, quota_group: neuralwatt, timeout_s: 900}
 discovery:
   method: static
-  static: [deepseek-v4.1-flash, deepseek-v4.1-flash-speed, glm-5.3-flash]
+  static: [deepseek-v4.1-flash, deepseek-v4.1-flash-speed, glm-5.3-flash, ergo]
 family_rule:
   type: exact_map
   exact_map:
     deepseek-v4.1-flash: DeepSeek
     deepseek-v4.1-flash-speed: DeepSeek
     glm-5.3-flash: Z.ai
+    ergo: Amazon
 models_overrides:
   deepseek-v4.1-flash:
     name: DeepSeek V4.1 Flash (NeuralWatt)
@@ -57,6 +58,19 @@ models_overrides:
     max_tokens: 131072
     input: [text]
     images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+  # Amazon Ergo (Amazon-FMR/Ergo): owned_by=neuralwatt, provider=Amazon Frontier Model Research,
+  # priority_tier=standard; input=[text], vision/audio_input=false -> images unsupported.
+  # Reasoning бинарный: 'off' -> reasoning_effort=none (reasoning_tokens=0), low/high -> один режим reasoning=on.
+  # Квоты GET /v1/rate_limits (Amazon-FMR/Ergo): floor=15, flex_floor=22, burst_ceiling=20,
+  # effective_concurrency=20; лимит neuralwatt (max_concurrent: 8) не меняется: 8 + 5 + 2 = 15 <= floor(15).
+  ergo:
+    name: Amazon Ergo (NeuralWatt)
+    efforts: ['off', high]
+    default_effort: high
+    context_window: 1048560
+    max_tokens: 131072
+    input: [text]
+    images: {cli_registry: explicit_unsupported, status: unsupported, method: null, proof: null}
 params:
   effort_field: reasoning_effort
   effort_map:
