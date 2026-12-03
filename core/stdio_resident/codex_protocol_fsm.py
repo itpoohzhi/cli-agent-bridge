@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TypeAlias, cast
-from core.stdio_resident import rate_limit_env as rle
+from core.stdio_resident import codex_service_tier as cst, rate_limit_env as rle
 
 JsonMap: TypeAlias = Mapping[str, object]
 
@@ -54,8 +54,10 @@ class ProtocolState:
     suppress_tools: bool = False
     requested_model: str | None = None
     requested_effort: str | None = None
+    requested_service_tier: str | None = None
     actual_model: str | None = None
     actual_effort: str | None = None
+    actual_service_tier: str | None = None
     user_agent: str | None = None
     error_code: str | None = None
     error_message: str | None = None
@@ -134,18 +136,22 @@ def _start_thread(s: ProtocolState, p: JsonMap) -> TransitionResult:
     rid, zc = s.next_request_id, bool(p.get("zero_canon", s.zero_canon))
     st = bool(p.get("suppress_tools", p.get("emulate_tools", s.suppress_tools)))
     model, cwd = _str(p.get("model")), _str(p.get("cwd"))
+    service_tier = _str(p.get("service_tier")) or _str(p.get("serviceTier"))
     params: dict[str, object] = {"ephemeral": bool(p.get("ephemeral", True))}
     if model is not None:
         params["model"] = model
     if cwd is not None:
         params["cwd"] = cwd
+    if service_tier is not None:
+        params["serviceTier"] = service_tier
     if zc and (base_inst := _str(p.get("base_instructions"))) is not None:
         params["baseInstructions"] = base_inst
     if zc or st:
         params["sandbox"], params["approvalPolicy"] = "read-only", "never"
     nxt = ProtocolState(
         phase=ProtocolPhase.THREAD_STARTING, epoch=s.epoch + 1, next_request_id=rid + 1, pending_request_id=rid,
-        zero_canon=zc, suppress_tools=st, requested_model=model, user_agent=s.user_agent, pending_utf8=s.pending_utf8,
+        zero_canon=zc, suppress_tools=st, requested_model=model, requested_service_tier=service_tier,
+        user_agent=s.user_agent, pending_utf8=s.pending_utf8,
     )
     return nxt, (_rpc("thread/start", params, rid),)
 
@@ -158,16 +164,22 @@ def _start_turn(s: ProtocolState, p: JsonMap) -> TransitionResult:
     raw_in = p.get("input")
     items: list[object] = list(cast(list[object], raw_in)) if isinstance(raw_in, list) else [{"type": "text", "text": str(p.get("prompt", ""))}]
     model, effort = _str(p.get("model")) or s.requested_model, _str(p.get("effort")) or s.requested_effort
+    wire_tier, next_tier = cst.resolve_turn_wire_tier(
+        _str(p.get("service_tier")) or _str(p.get("serviceTier")), s.requested_service_tier, model=model, current_model=s.requested_model,
+    )
     params: dict[str, object] = {"threadId": s.thread_id, "input": items}
     if model is not None:
         params["model"] = model
     if effort is not None:
         params["effort"] = effort
+    if wire_tier is not None:
+        params["serviceTier"] = wire_tier
     if zc or st:
         params["approvalPolicy"], params["sandboxPolicy"] = "never", {"type": "readOnly", "networkAccess": False}
     nxt = replace(
         s, phase=ProtocolPhase.TURN_ACTIVE, epoch=s.epoch + 1, pending_request_id=rid, interrupt_request_id=None,
-        next_request_id=rid + 1, turn_id=None, zero_canon=zc, suppress_tools=st, requested_model=model, requested_effort=effort, error_code=None, error_message=None, retry_errors_seen=0,
+        next_request_id=rid + 1, turn_id=None, zero_canon=zc, suppress_tools=st, requested_model=model,
+        requested_effort=effort, requested_service_tier=next_tier, error_code=None, error_message=None, retry_errors_seen=0,
     )
     return nxt, (_rpc("turn/start", params, rid),)
 
@@ -202,7 +214,11 @@ def _on_handshake_frame(s: ProtocolState, frame: JsonMap) -> TransitionResult:
     tid = _extract_id(res, "thread", "threadId")
     if tid is None:
         return _fail(s, "resident_protocol_failed", "thread/start missing threadId")
-    nxt = replace(s, phase=ProtocolPhase.THREAD_READY, pending_request_id=None, thread_id=tid, actual_model=_str(res.get("model")), actual_effort=_str(res.get("reasoningEffort")))
+    nxt = replace(
+        s, phase=ProtocolPhase.THREAD_READY, pending_request_id=None, thread_id=tid,
+        actual_model=_str(res.get("model")), actual_effort=_str(res.get("reasoningEffort")),
+        actual_service_tier=_str(res.get("serviceTier")),
+    )
     return nxt, ()
 
 
