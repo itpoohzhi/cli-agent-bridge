@@ -148,6 +148,8 @@ def resume_delta_turn(
     """План сессии в turn; на RESUME с дельтой — prompt/images только из дельты. Всегда пишет в леджер."""
     book = DEFAULT_LEDGER if ledger is None else ledger
     changes: dict[str, Any] = {"session_plan": SessionPlan(lease.mode, lease.session_id)}
+    if not is_resume_delta_enabled():
+        return turn._replace(**changes)
     req = turn.req
     raw = req.get("messages") if isinstance(req, Mapping) else None
     if isinstance(req, Mapping) and isinstance(raw, list):

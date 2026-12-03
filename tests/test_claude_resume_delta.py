@@ -151,3 +151,10 @@ def test_kill_switch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CLAUDE_P_BRIDGE_RESUME_DELTA", "1")
     assert is_resume_delta_enabled() is True
     assert is_resume_delta_enabled({"CLAUDE_P_BRIDGE_RESUME_DELTA": "off"}) is False
+    monkeypatch.setenv("CLAUDE_P_BRIDGE_RESUME_DELTA", "0")
+    disabled_ledger = ResumeLedger()
+    _ = _run([_user("u1"), _asst("a1"), _user("u2")], SessionMode.RESUME, disabled_ledger, "s-off")
+    assert disabled_ledger.get("k", "s-off") is None
+    out = _run([_user("u1"), _asst("a1"), _user("u2")], SessionMode.RESUME, disabled_ledger, "s-off")
+    assert out.prompt == "u1|a1|u2"
+    assert out.session_plan == SessionPlan(SessionMode.RESUME, "s-off")

@@ -1,6 +1,6 @@
 """Warm stdio MSP v1 клиент Muse (VER-008, AD-004/AD-006; флаг default false)."""
 from __future__ import annotations
-
+# ruff: noqa: E401, E701, E702
 import copy, json, math, os, select, subprocess, threading, time
 from collections.abc import Callable, Mapping
 from typing import Any

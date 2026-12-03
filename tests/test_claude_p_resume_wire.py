@@ -176,3 +176,15 @@ def test_reasoning_effort_forwarded_and_direct_wins(wire: tuple[Any, int]) -> No
     assert nested['effort'] == mod._effort('high', MODEL)
     both = _post(port, [_u('hi')], reasoning_effort='low', reasoning={'effort': 'high'})
     assert both['effort'] == mod._effort('low', MODEL)
+
+
+def test_resume_delta_kill_switch_sends_full_prompt(
+    wire: tuple[Any, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mod, port = wire
+    monkeypatch.setenv('CLAUDE_P_BRIDGE_RESUME_DELTA', '0')
+    h1 = [_u('first question')]
+    _post(port, h1, 's-off')
+    c2 = _post(port, [*h1, _a('first answer'), _u('second question')], 's-off')
+    assert _mode(c2) == 'RESUME'
+    assert 'first question' in c2['prompt'] and 'second question' in c2['prompt']
