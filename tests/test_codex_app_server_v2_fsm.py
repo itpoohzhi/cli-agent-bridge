@@ -181,7 +181,8 @@ def test_fsm_error_paths_zero_canon_tool_block_and_transport_error() -> None:
     """ADR-001 FSM #9/#12: willRetry ignored, tool event fails closed, failed terminal."""
     s, _, _ = _boot(zero_canon=True)
     retry = _ntf("error", {"threadId": "thr-1", "willRetry": True})
-    assert _step(s, retry) == (s, ())
+    s_retry, fx_retry = _step(s, retry)
+    assert s_retry.phase is PH.TURN_ACTIVE and s_retry.retry_errors_seen == 1 and fx_retry == ()
 
     s_t, fx_t = _step(s, _ntf("item/tool/call", {"threadId": "thr-1"}))
     assert s_t.phase is PH.FAILED

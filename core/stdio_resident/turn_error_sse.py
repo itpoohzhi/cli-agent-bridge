@@ -168,6 +168,8 @@ def _classify_message_text(lower: str) -> tuple[int, str, str]:
     if rl.text_is_rate_limit(lower):
         classified = classify_error(lower, status_code=429)
         return classified.http_status, "rate_limit_error", classified.error_class
+    if rl.text_is_overload(lower):
+        return 503, "service_unavailable", "server_overloaded"
     if _has_marker(lower, _INCOMPLETE_MARKERS):
         return 502, "upstream_error", "upstream_incomplete_stream"
     if _has_marker(lower, _PROTOCOL_MARKERS):

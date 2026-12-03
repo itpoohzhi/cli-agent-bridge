@@ -22,11 +22,35 @@ _QUOTA_TEXT_MARKERS = (
 )
 _TRANSIENT_TEXT_MARKERS = ("retry-after", "retry_after", "too many requests", "temporarily", "overloaded")
 _EXPLICIT_429_MARKERS = ("429", "too many requests", "rate limit", "rate_limit", "rate_limited")
-_OVERLOAD_TOKENS = frozenset({"server_overloaded", "flex_unavailable", "policy_capacity_unavailable"})
+_OVERLOAD_TOKENS = frozenset({
+    "server_overloaded",
+    "server_is_overloaded",
+    "flex_unavailable",
+    "policy_capacity_unavailable",
+    "model_capacity_exceeded",
+    "capacity_exceeded",
+    "overloaded",
+    "overloaded_error",
+})
+_OVERLOAD_TEXT_MARKERS = (
+    "selected model is at capacity",
+    "model is at capacity",
+    "at capacity",
+    "server_is_overloaded",
+    "server is overloaded",
+    "server overloaded",
+    "server_overloaded",
+    "serveroverloaded",
+    "policy_capacity_unavailable",
+    "policycapacityunavailable",
+    "flex_unavailable",
+    "flexunavailable",
+    "overloaded_error",
+)
 _RETRY_VALUE_RE = re.compile(r"\bretry[-_ ]after\s*[:=]\s*([^\r\n]+)$", re.IGNORECASE)
 _TRY_AGAIN_RE = re.compile(r"\btry again in (?<![0-9.+_-])([1-9][0-9]{0,8})\s*(?:s|sec|secs|seconds)(?=$|\s|[.!?](?:\s|$))", re.IGNORECASE)
 _RES429_RE = re.compile(r"\[res429 info=(?P<info>[a-z0-9_]+) http=(?P<http>[0-9]{3}|none) q=(?P<quota>[01]) retry_after=(?P<retry>[1-9][0-9]{0,8}|none) ev=(?P<ev>wire|text)\]", re.IGNORECASE)
-_RESHTTP_RE = re.compile(r"\[reshttp status=(?P<status>[45][0-9]{2})\]", re.IGNORECASE)
+_RESHTTP_RE = re.compile(r"\[reshttp status=(?P<status>[45][0-9]{2})(?: retry_after=(?P<retry>[1-9][0-9]{0,8}))?\]", re.IGNORECASE)
 _MARKER_PREFIX_RE = re.compile(r"\[res(?:429|http)\b", re.IGNORECASE)
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +61,7 @@ class RateLimitSignal:
     quota: bool = False
     retry_after_s: int | None = None
     evidence: Literal["wire", "text"] = "text"
+    is_overload: bool = False
 
 def _as_map(value: object) -> Mapping[str, object] | None:
     return cast(Mapping[str, object], value) if isinstance(value, Mapping) else None
@@ -70,13 +95,23 @@ def parse_marker(text: str) -> RateLimitSignal | None:
     evidence = cast(Literal["wire", "text"], match.group("ev").lower())
     return RateLimitSignal(True, normalize_info_token(match.group("info")), http, match.group("quota") == "1", retry, evidence)
 
-def render_non_429_marker(http_status: int) -> str:
+def render_non_429_marker(http_status: int, *, retry_after_s: int | None = None) -> str:
     if not 400 <= http_status <= 599 or http_status == 429:
         raise ValueError("reshttp requires an explicit non-429 HTTP error status")
+    retry = parse_retry_after(retry_after_s, max_s=MAX_RETRY_AFTER_WIRE_S) if retry_after_s is not None else None
+    if retry is not None:
+        return f"[reshttp status={http_status} retry_after={retry}]"
     return f"[reshttp status={http_status}]"
 
+def parse_non_429_http_status(text: str) -> int | None:
+    for match in _RESHTTP_RE.finditer(text):
+        status = int(match.group("status"))
+        if status != 429:
+            return status
+    return None
+
 def has_non_429_http_marker(text: str) -> bool:
-    return any(match.group("status") != "429" for match in _RESHTTP_RE.finditer(text))
+    return parse_non_429_http_status(text) is not None
 
 def parse_retry_after(raw: object, *, max_s: int) -> int | None:
     cap = min(max_s, MAX_RETRY_AFTER_WIRE_S)
@@ -95,6 +130,14 @@ def text_is_rate_limit(lower_text: str) -> bool:
     if has_non_429_http_marker(lower_text):
         return False
     return any(marker in lower_text for marker in TEXT_MARKERS)
+
+def text_is_overload(lower_text: str) -> bool:
+    if parse_marker(lower_text) is not None:
+        return False
+    http_status = parse_non_429_http_status(lower_text)
+    if http_status is not None:
+        return http_status == 503
+    return any(marker in lower_text for marker in _OVERLOAD_TEXT_MARKERS)
 
 def _headers_retry(headers: object, *, max_s: int) -> int | None:
     mapping = _as_map(headers)
@@ -148,6 +191,9 @@ def _marker_retry(texts: tuple[str, ...], *, max_s: int) -> int | None:
         sig = parse_marker(text)
         if sig is not None and sig.retry_after_s is not None:
             return parse_retry_after(sig.retry_after_s, max_s=max_s)
+        match = _RESHTTP_RE.search(text)
+        if match is not None and match.group("retry") is not None:
+            return parse_retry_after(match.group("retry"), max_s=max_s)
     return None
 
 
@@ -197,15 +243,18 @@ def _classify_wire(token: str, status: int | None, clean: str, retry: int | None
         quota = token in QUOTA_INFO_TOKENS or _quota_text(clean)
         return RateLimitSignal(True, token, 429, quota, retry, "wire")
     if status is not None and 400 <= status <= 599:
-        return RateLimitSignal(False, token, status, False, retry, "wire")
+        return RateLimitSignal(False, token, status, False, retry, "wire", is_overload=status == 503 or token in _OVERLOAD_TOKENS)
     if token in QUOTA_INFO_TOKENS:
         return RateLimitSignal(True, token, None, True, retry, "wire")
     if token == "rate_limit_exceeded":
         return RateLimitSignal(True, token, None, False, retry, "wire")
     if token in _OVERLOAD_TOKENS and not any(marker in clean for marker in _EXPLICIT_429_MARKERS):
-        return RateLimitSignal(False, token, None, False, retry, "wire")
+        return RateLimitSignal(False, token, None, False, retry, "wire", is_overload=True)
     matched = any(marker in clean for marker in TEXT_MARKERS)
-    return RateLimitSignal(matched, token, None, matched and _quota_text(clean), retry, "text")
+    if matched:
+        return RateLimitSignal(True, token, None, _quota_text(clean), retry, "text")
+    overload = any(marker in clean for marker in _OVERLOAD_TEXT_MARKERS)
+    return RateLimitSignal(False, token, None, False, retry, "text", is_overload=overload)
 
 
 def wire_signal(err: object, *, max_s: int) -> RateLimitSignal:
@@ -233,7 +282,7 @@ def canon_rate_limit_kind(lower_text: str) -> str:
     return "rate_limit_unknown"
 
 def retry_after_headers(text: str, *, status: int, max_s: int) -> dict[str, str]:
-    if status != 429:
+    if status not in (429, 503):
         return {}
     value = extract_retry_after(text, max_s=max_s)
     return {"Retry-After": str(value)} if value is not None else {}

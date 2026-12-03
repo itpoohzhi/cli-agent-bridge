@@ -26,7 +26,7 @@ if str(ROOT) not in sys.path:
 from core.stdio_resident.process_reaper import is_pgid_alive  # noqa: E402
 from core.zero_canon_fs import ensure_private_dir  # noqa: E402
 
-DEFAULT_EXPECTED_VERSION = "0.171.0-alpha.13"
+DEFAULT_EXPECTED_VERSION = os.environ.get("CODEX_L5_EXPECTED_VERSION", "0.173.0")
 DEFAULT_TIMEOUT_S = float(os.environ.get("CODEX_L5_TIMEOUT_S", "120.0"))
 DEFAULT_VERSION_TIMEOUT_S = float(os.environ.get("CODEX_L5_VERSION_TIMEOUT_S", "15.0"))
 DEFAULT_CANCEL_GRACE_S = float(os.environ.get("CODEX_L5_CANCEL_GRACE_S", "2.0"))
