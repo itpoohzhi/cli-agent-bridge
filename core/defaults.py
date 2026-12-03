@@ -157,6 +157,11 @@ BRIDGE_TELEMETRY_BACKEND_TOPOLOGY: dict[str, tuple[str, str]] = {
     "neuralwatt-flex": (":10830", ":10820 (xray SOCKS5)"),
     "opencode-go": (":10830", ":10820 (xray SOCKS5)"),
     "opencode-go-claude": (":10830", ":10820 (xray SOCKS5)"),
+    "dashscope-intl": (":10830", "direct"),
+    "dashscope-intl-k2": (":10830", "direct"),
+    "dashscope-intl-k3": (":10830", "direct"),
+    "dashscope-intl-k4": (":10830", "direct"),
+    "cloudru": (":10830", "direct"),
 }
 # Трёхъярусная карта потока для architecture_flow; JSON-override:
 # BRIDGE_TELEMETRY_TOPOLOGY_JSON. Узлы tier1 сопоставляются первым совпадением
@@ -188,7 +193,25 @@ BRIDGE_TELEMETRY_TOPOLOGY: dict[str, dict] = {
             {"id": "agy-9887", "name": "agy-bridge", "port": 9887, "backends": ["agy"]},
             {"id": "muse-9886", "name": "muse-bridge", "port": 9886, "backends": ["muse"]},
             {"id": "codex-2455", "name": "codex-lb", "port": 2455, "backends": ["codex"]},
-            {"id": "georouter-10830", "name": "eye-litellm / OpenCode Go", "port": 10830, "backends": ["georouter", "litellm", "neuralwatt", "neuralwatt-speed", "neuralwatt-flex", "opencode-go", "opencode-go-claude"]},
+            {
+                "id": "georouter-10830",
+                "name": "eye-litellm / OpenCode Go",
+                "port": 10830,
+                "backends": [
+                    "georouter",
+                    "litellm",
+                    "neuralwatt",
+                    "neuralwatt-speed",
+                    "neuralwatt-flex",
+                    "opencode-go",
+                    "opencode-go-claude",
+                    "dashscope-intl",
+                    "dashscope-intl-k2",
+                    "dashscope-intl-k3",
+                    "dashscope-intl-k4",
+                    "cloudru",
+                ],
+            },
         ],
     },
     "tier3_l4_egress_proxies": {
