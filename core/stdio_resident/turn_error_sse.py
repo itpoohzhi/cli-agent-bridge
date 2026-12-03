@@ -13,6 +13,7 @@ from core.codex_zero_canon_policy import (
     ERROR_TAXONOMY,
     CodexZeroCanonPolicyError,
     classify_error,
+    credential_unavailable_text,
 )
 from core.error_code_v2 import event_code as _w2_event_code
 from core.log_redaction import redact_log_text
@@ -163,7 +164,7 @@ def _classify_message_text(lower: str) -> tuple[int, str, str]:
         return 502, "resource_limit_error", "output_limit_exceeded"
     if "slot_lease_timeout" in lower or "waiting for a resident process slot" in lower:
         return 503, "service_unavailable", "slot_lease_timeout"
-    if "no available accounts" in lower or "credential_unavailable" in lower:
+    if credential_unavailable_text(lower):
         return 503, "service_unavailable", "credential_unavailable"
     if rl.text_is_rate_limit(lower):
         classified = classify_error(lower, status_code=429)
