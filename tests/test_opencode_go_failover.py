@@ -624,30 +624,3 @@ def test_fleet_uses_session_affinity_and_removes_disabled_opencode_go_fallback()
     assert all(r["backend"] != "opencode-go" for r in ds["routing"]["routes"])
     assert ds["default_effort"] == "high"
 
-
-def test_opencode_go_manifest_concurrency_timeout_and_sibling_consistency() -> None:
-    path = ROOT / "providers.d" / "opencode-go.yaml"
-    result = validate_manifest(read_yaml_file(path), ADAPTER_KINDS, filename=path.name)
-    assert result.errors == ()
-    assert result.manifest is not None
-    manifest = result.manifest
-    assert manifest.limits.max_concurrent == 8
-    assert manifest.limits.timeout_s == 600
-    assert manifest.limits.quota_group == "opencode-go"
-    assert manifest.failover.pool == "opencode-go"
-    assert manifest.failover.pool_label == "OpenCode Go"
-    base_entry = backend_entry(manifest)
-    assert base_entry["max_concurrent"] == 8
-    assert base_entry["per_request_headers"] == {"x-opencode-session": "{session_affinity}"}
-
-    # Siblings (check-only): same base_url, session-affinity header and shared failover pool.
-    for sibling in ("opencode-go-sub1", "opencode-go-sub2", "opencode-go-claude"):
-        sib_path = ROOT / "providers.d" / f"{sibling}.yaml"
-        sib = validate_manifest(read_yaml_file(sib_path), ADAPTER_KINDS, filename=sib_path.name)
-        assert sib.errors == (), sibling
-        assert sib.manifest is not None
-        entry = backend_entry(sib.manifest)
-        assert entry["base_url"] == base_entry["base_url"], sibling
-        assert entry["per_request_headers"] == base_entry["per_request_headers"], sibling
-        assert sib.manifest.limits.quota_group == sibling
-

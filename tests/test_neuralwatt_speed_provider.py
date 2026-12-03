@@ -257,3 +257,32 @@ def test_neuralwatt_speed_session_affinity_header_and_failover_compiled() -> Non
     backend = res.fleet["backends"]["neuralwatt-speed"]
     assert backend["per_request_headers"] == {"x-opencode-session": "{session_affinity}"}
     assert backend["max_concurrent"] == 5
+
+
+def test_opencode_go_manifest_concurrency_timeout_and_sibling_consistency() -> None:
+    from core.fleet_compiler import backend_entry
+    from core.provider_manifest import read_yaml_file, validate_manifest
+
+    path = ROOT / "providers.d" / "opencode-go.yaml"
+    result = validate_manifest(read_yaml_file(path), ADAPTER_KINDS, filename=path.name)
+    assert result.errors == ()
+    assert result.manifest is not None
+    manifest = result.manifest
+    assert manifest.limits.max_concurrent == 8
+    assert manifest.limits.timeout_s == 600
+    assert manifest.limits.quota_group == "opencode-go"
+    assert manifest.failover.pool == "opencode-go"
+    assert manifest.failover.pool_label == "OpenCode Go"
+    base_entry = backend_entry(manifest)
+    assert base_entry["max_concurrent"] == 8
+    assert base_entry["per_request_headers"] == {"x-opencode-session": "{session_affinity}"}
+
+    for sibling in ("opencode-go-sub1", "opencode-go-sub2", "opencode-go-claude"):
+        sib_path = ROOT / "providers.d" / f"{sibling}.yaml"
+        sib = validate_manifest(read_yaml_file(sib_path), ADAPTER_KINDS, filename=sib_path.name)
+        assert sib.errors == (), sibling
+        assert sib.manifest is not None
+        entry = backend_entry(sib.manifest)
+        assert entry["base_url"] == base_entry["base_url"], sibling
+        assert entry["per_request_headers"] == base_entry["per_request_headers"], sibling
+        assert sib.manifest.limits.quota_group == sibling
