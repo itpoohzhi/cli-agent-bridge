@@ -160,9 +160,14 @@ class StreamResponseAggregator:
         if created is not None:
             self._created = created
         self._state_id = _text(event.get("tools_state_id")).strip() or self._state_id
-        usage = normalize_gopro_usage(event.get("usage"))
-        if usage is not None:
-            self._usage = usage
+        raw_usage = _as_mapping(event.get("usage"))
+        if raw_usage is not None:
+            usage = (
+                dict(raw_usage) if _text(event.get("object")) == "chat.completion.chunk"
+                else normalize_gopro_usage(raw_usage)
+            )
+            if usage is not None:
+                self._usage = usage
         finish = _text(event.get("finish_reason"))
         if finish:
             self._set_finish(finish)

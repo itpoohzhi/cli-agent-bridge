@@ -25,5 +25,9 @@
   "session_digest_hex_len": 24,
   "session_anchor": "first_user",
   "poc_prompt_chars": 71790,
-  "poc_prompt_tokens": 24820
+  "poc_prompt_tokens": 24820,
+  "ca_file_fallbacks": [
+    "/opt/homebrew/etc/ca-certificates/cert.pem",
+    "/usr/local/etc/ca-certificates/cert.pem"
+  ]
 }

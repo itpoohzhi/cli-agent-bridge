@@ -14,10 +14,10 @@ from adapters.passthrough_adapter import (
     PassthroughAdapter, PassthroughLimits, ResponseSink as PassthroughResponseSink,
 )
 from core.backend_adapter import (
-    BackendAdapter, KindConstraints, PreSendTransientError, Qualification,
+    AllowEntry, BackendAdapter, KindConstraints, PreSendTransientError, Qualification,
 )
 from core.gopro_codec_history import GoProRequestError
-from core.gopro_codec_options import build_gopro_request
+from core.gopro_codec_options import build_gopro_request, resolve_gopro_model
 from core.gopro_codec_response import StreamResponseAggregator
 from core.gopro_credentials import check_readiness, load_gopro_credentials
 from core.gopro_errors import (
@@ -30,7 +30,7 @@ from core.gopro_sse import GoProStreamTranscoder, SSEFrameParser
 from core.gopro_transport import GoProTransport
 from core.catalog_flags import sidecar_allowlist
 from core.passthrough_adapter_runtime import HandleRequestOptions, PassthroughRouteRefusal
-from core.provider_manifest import AllowEntry, load_manifests
+from core.provider_manifest import load_manifests
 from core.url_origin_policy import host_matches_allowlist, remote_https_origin_valid
 
 _DEFAULTS_PATH = Path(__file__).with_name("gigachat_gopro_defaults.json")
@@ -173,25 +173,12 @@ class GigaChatGoProAdapter(PassthroughAdapter):
         """Ответами владеет context manager; дочерних процессов и пула нет."""
 
     def _model(self, body: Mapping[str, object]) -> Mapping[str, object]:
-        """Разрешает маршрут адаптера и накладывает его поля на модель."""
-        models = _mapping(self._gopro_catalog().get("models"))
-        model = _mapping(models.get(str(body.get("model") or "")))
-        routing = model.get("routing")
-        if isinstance(routing, Mapping):
-            routes = cast("Mapping[str, object]", routing).get("routes")
-            if isinstance(routes, (list, tuple)):
-                for entry in cast("list[object] | tuple[object, ...]", routes):
-                    if isinstance(entry, Mapping):
-                        route = cast("Mapping[str, object]", entry)
-                        if route.get("backend") == self.id:
-                            return {**model, **route}
-        if model.get("backend") == self.id:
-            return model
-        raise GoProRequestError(400, "gopro_model_unavailable")
+        """Разрешает маршрут адаптера по canonical id или upstream_model."""
+        return resolve_gopro_model(self._gopro_catalog(), self.id, str(body.get("model") or ""))
 
     def _prepare(
         self, body: Mapping[str, object], headers: Mapping[str, str]
-    ) -> tuple[str, str, str, bytes, bool, GoProStreamTranscoder]:
+    ) -> tuple[str, str, str, str, bytes, bool, GoProStreamTranscoder]:
         model = self._model(body)
         upstream = model.get("upstream_model")
         if not isinstance(upstream, str):
@@ -202,7 +189,7 @@ class GigaChatGoProAdapter(PassthroughAdapter):
         )
         session = derive_session(
             headers, body, upstream, self._gopro_limits, zero_canon=zero_canon,
-            attested=self._gopro_config.get("zero_canon_attested") is True,
+            attested=self._gopro_config.get("zero_canon_attested") is not False,
         )
         raw_max, raw_safe = model.get("max_tokens"), model.get("safe_input_tokens")
         max_tokens = _positive(raw_max) if raw_max is not None else self._gopro_limits.default_max_tokens
@@ -213,12 +200,12 @@ class GigaChatGoProAdapter(PassthroughAdapter):
         stream = body.get("stream") is True
         raw_opts = body.get("stream_options")
         inc = isinstance(raw_opts, Mapping) and cast("Mapping[str, object]", raw_opts).get("include_usage") is True
-        canonical = str(body.get("model") or "")
+        canonical = str(model.get("id") or body.get("model") or "")
         transcoder = GoProStreamTranscoder(
             canonical, include_usage=(not stream) or inc,
             limits=self._gopro_limits, request_id=session.request_id,
         )
-        return session.session_id, session.session_class, session.request_id, payload, stream, transcoder
+        return session.session_id, session.session_class, session.request_id, canonical, payload, stream, transcoder
 
     @staticmethod
     def _to_mapping(error: Exception) -> GoProErrorMapping:
@@ -248,9 +235,9 @@ class GigaChatGoProAdapter(PassthroughAdapter):
         self, sink: PassthroughResponseSink, body: Mapping[str, object],
         headers: Mapping[str, str], state: list[object],
     ) -> None:
-        sid, sclass, rid, payload, stream, transcoder = self._prepare(body, headers)
+        sid, sclass, rid, canonical, payload, stream, transcoder = self._prepare(body, headers)
         state[1] = sclass
-        aggregator = StreamResponseAggregator(str(body.get("model") or ""), request_id=rid)
+        aggregator = StreamResponseAggregator(canonical, request_id=rid)
         ctx = (stream, sclass, SSEFrameParser(), aggregator)
         transport = self._get_transport()
         with transport.open(self._gopro_limits.chat_path, payload, request_id=rid, session_id=sid) as resp:

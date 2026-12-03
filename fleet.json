@@ -409,12 +409,12 @@
     },
     "gigachat-4-708b-a41-off": {
       "backend_id": "gigachat-4-708b-a41",
-      "backend": "cloudru",
+      "backend": "gigachat-corp",
       "effort": "off"
     },
     "gigachat-4-708b-a41-high": {
       "backend_id": "gigachat-4-708b-a41",
-      "backend": "cloudru",
+      "backend": "gigachat-corp",
       "effort": "high"
     }
   },
@@ -1351,24 +1351,24 @@
       "routing": {
         "algorithm": "weighted-sha256-v1",
         "enabled": true,
-        "catalog_hash": "e593ff8c6ca880f2ec3547981aec4c887a1d8ee9179565db8d84f7a02796c861",
+        "catalog_hash": "759b77ba9f74d332f6ca4ba919783d48a366ef5a2ef130a91d684a2ece7cf5bb",
         "legacy_backend": "gigachat-corp",
         "disabled_backend": "gigachat-corp",
         "routes": [
+          {
+            "route_id": "cloudru",
+            "backend": "cloudru",
+            "weight": 0,
+            "priority": 10,
+            "upstream_model": "GigaChat/GigaChat-4-708B-A41",
+            "max_tokens": 65536
+          },
           {
             "route_id": "gigachat-corp",
             "backend": "gigachat-corp",
             "weight": 100,
             "priority": 5,
             "upstream_model": "GigaChat-4-708B-A41B",
-            "max_tokens": 65536
-          },
-          {
-            "route_id": "cloudru",
-            "backend": "cloudru",
-            "weight": 100,
-            "priority": 10,
-            "upstream_model": "GigaChat/GigaChat-4-708B-A41",
             "max_tokens": 65536
           }
         ]

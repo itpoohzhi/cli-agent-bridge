@@ -90,12 +90,12 @@ def test_history_golden() -> None:
         {"role": "tool", "tool_call_id": "call_lookup", "content": "найдено"},
     ]
     assert convert_messages(messages) == [
-        {"role": "system", "content": "Правила"},
-        {"role": "user", "content": "Вопрос"},
+        {"role": "system", "content": [{"type": "text", "text": "Правила"}]},
+        {"role": "user", "content": [{"type": "text", "text": "Вопрос"}]},
         {"role": "reasoning", "content": [{"text": "Нужен инструмент"}]},
         {
             "role": "assistant",
-            "content": "Проверяю",
+            "content": [{"type": "text", "text": "Проверяю"}],
             "function_call": {
                 "id": "call_lookup",
                 "name": "lookup",
@@ -152,9 +152,9 @@ def test_options_golden(limits: GoProLimits) -> None:
         "response_format": {"type": "json_object"},
     }) == {
         "model": "GigaChat-4-708B-A41B",
-        "messages": [{"role": "user", "content": "Привет"}],
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "Привет"}]}],
         "stream": True,
-        "max_tokens": limits.default_max_tokens,
+        "model_options": {"max_tokens": limits.default_max_tokens},
         "tools": [{
             "name": "lookup",
             "description": "Поиск",
@@ -183,7 +183,10 @@ def test_effort_mapping(
         {"reasoning": {"effort": effort}},
     ):
         result = _request(limits, extra)
-        assert result["model_options"] == {"reasoning_effort": expected}
+        assert result["model_options"] == {
+            "max_tokens": limits.default_max_tokens,
+            "reasoning": {"effort": expected},
+        }
 
 
 @pytest.mark.parametrize(
@@ -209,7 +212,7 @@ def test_invalid_options_are_400(
 
 
 def test_token_presence_precedence_and_clamp(limits: GoProLimits) -> None:
-    """VER-008: отсутствие, null, приоритет и каталоговый потолок."""
+    """VER-008: отсутствие, null, приоритет и каталоговый потолок в model_options."""
     assert limits.default_max_tokens == 65536
     for extra, expected in (
         ({}, limits.default_max_tokens),
@@ -219,7 +222,9 @@ def test_token_presence_precedence_and_clamp(limits: GoProLimits) -> None:
         ({"max_tokens": 13, "max_completion_tokens": None}, 13),
         ({"max_tokens": limits.default_max_tokens + 1}, limits.default_max_tokens),
     ):
-        assert _request(limits, extra)["max_tokens"] == expected
+        req = _request(limits, extra)
+        assert "max_tokens" not in req
+        assert _mapping(req["model_options"])["max_tokens"] == expected
 
 
 def test_usage_poc_golden_and_repeatability() -> None:
@@ -268,7 +273,7 @@ def test_presend_character_guard_boundary(limits: GoProLimits) -> None:
         * limits.poc_prompt_chars // limits.poc_prompt_tokens
     )
     empty: dict[str, object] = {
-        "messages": [{"role": "user", "content": ""}],
+        "messages": [{"role": "user", "content": [{"type": "text", "text": ""}]}],
         "tools": [{"name": "lookup", "parameters": {"type": "object"}}],
     }
     overhead = len(json.dumps(
@@ -279,7 +284,9 @@ def test_presend_character_guard_boundary(limits: GoProLimits) -> None:
         "messages": [{"role": "user", "content": text}],
         "tools": empty["tools"],
     }
-    assert _request(limits, extra)["messages"] == extra["messages"]
+    assert _request(limits, extra)["messages"] == [
+        {"role": "user", "content": [{"type": "text", "text": text}]}
+    ]
     extra["messages"] = [{"role": "user", "content": text + "я"}]
     with pytest.raises(GoProRequestError) as caught:
         _ = _request(limits, extra)

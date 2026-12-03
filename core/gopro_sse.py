@@ -13,27 +13,18 @@ from core.gopro_errors import (
     upstream_invalid_response, upstream_response_filter,
 )
 from core.gopro_limits import GoProLimits
+from core.gopro_sse_messages import (
+    as_int as _integer,
+    as_list as _list,
+    as_mapping as _mapping,
+    as_text as _text,
+    extract_messages_delta,
+)
 from core.gopro_usage import normalize_gopro_usage
 
 __all__ = ["GoProStreamTranscoder", "SSEFrame", "SSEFrameParser", "iter_gopro_chunks"]
 _DONE: Final[str] = "data: [DONE]\n\n"
 _MESSAGE: Final[str] = "message"
-
-
-def _mapping(value: object) -> Mapping[str, object] | None:
-    return cast("Mapping[str, object]", value) if isinstance(value, Mapping) else None
-
-
-def _list(value: object) -> list[object]:
-    return cast("list[object]", value) if isinstance(value, list) else []
-
-
-def _text(value: object) -> str:
-    return value if isinstance(value, str) else ""
-
-
-def _integer(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _sse(payload: Mapping[str, object]) -> str:
@@ -178,7 +169,10 @@ class GoProStreamTranscoder:
         if payload is None:
             raise GoProUpstreamError(upstream_invalid_response("SSE data is not object"))
         self._upstream_id = self._upstream_id or _text(payload.get("id"))
-        if (created := _integer(payload.get("created"))) is not None:
+        created = _integer(payload.get("created"))
+        if created is None:
+            created = _integer(payload.get("created_at"))
+        if created is not None:
             self._created = created
         self._state_id = _text(payload.get("tools_state_id")).strip() or self._state_id
         kind = frame.event if frame.event != _MESSAGE else (_text(payload.get("object")) or _text(payload.get("type")) or _MESSAGE)
@@ -221,6 +215,8 @@ class GoProStreamTranscoder:
     def _resolve_delta(kind: str, payload: Mapping[str, object], choice: Mapping[str, object] | None) -> Mapping[str, object] | None:
         if (delta := _mapping(payload.get("delta"))) is not None:
             return delta
+        if (msgs := extract_messages_delta(payload.get("messages"))) is not None:
+            return msgs
         if choice is not None and (c := _mapping(choice.get("delta")) or _mapping(choice.get("message"))) is not None:
             return c
         if (msg := _mapping(payload.get("message"))) is not None:

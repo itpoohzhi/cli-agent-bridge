@@ -55,3 +55,61 @@ def test_adapter_reads_allowlist_from_sidecar_when_yaml_unavailable(
         _ = GigaChatGoProAdapter("gigachat-corp", {**cfg, "base_url": "https://evil.example.com"}, _catalog)
     with pytest.raises(ValueError, match="gopro_manifest_unavailable"):
         _ = GigaChatGoProAdapter("missing-in-sidecar", cfg, _catalog)
+
+
+def test_adapter_resolves_list_format_fleet_models_and_reserve_order() -> None:
+    """Регрессия: адаптер читает list-формат models из fleet.json, а cloudru в резерве (weight=0)."""
+    from adapters import ADAPTER_KINDS
+    from core.fleet_compiler import compile_from_disk
+
+    compiled = compile_from_disk(kinds=ADAPTER_KINDS)
+    adapter = GigaChatGoProAdapter("gigachat-corp", {"base_url": _HOST}, lambda: compiled.fleet)
+    model = next(x for x in compiled.fleet["models"] if x["id"] == "gigachat-4-708b-a41")
+    assert model["backend"] == "gigachat-corp"
+    routes = {r["backend"]: r for r in model["routing"]["routes"]}
+    assert routes["gigachat-corp"]["weight"] == 100
+    assert routes["cloudru"]["weight"] == 0
+    resolved = adapter._model({"model": "gigachat-4-708b-a41"})  # pyright: ignore[reportPrivateUsage]
+    assert resolved["backend"] == "gigachat-corp"
+    assert resolved["upstream_model"] == "GigaChat-4-708B-A41B"
+def test_adapter_resolves_rewritten_upstream_model_and_zero_canon_default() -> None:
+    """Регрессия Bug 7/8: upstream_model после prepare_route_request и Zero-Canon без явного флага."""
+    from adapters import ADAPTER_KINDS
+    from core.fleet_compiler import compile_from_disk
+
+    compiled = compile_from_disk(kinds=ADAPTER_KINDS)
+    models_dict = {m["id"]: m for m in compiled.fleet["models"]}
+    adapter = GigaChatGoProAdapter("gigachat-corp", {"base_url": _HOST}, lambda: {"models": models_dict})
+    resolved = adapter._model({"model": "GigaChat-4-708B-A41B"})  # pyright: ignore[reportPrivateUsage]
+    assert resolved["id"] == "gigachat-4-708b-a41"
+    assert resolved["backend"] == "gigachat-corp"
+    assert resolved["upstream_model"] == "GigaChat-4-708B-A41B"
+    body = {"model": "GigaChat-4-708B-A41B", "messages": [{"role": "user", "content": "ping"}], "max_tokens": 16}
+    sid, sclass, _rid, canonical, _payload, _stream, transcoder = adapter._prepare(  # pyright: ignore[reportPrivateUsage]
+        body, {"X-Review-Profile": "Zero-Canon"},
+    )
+    assert canonical == "gigachat-4-708b-a41"
+    assert sclass == "zc" and sid.startswith("bridge-zc-")
+    assert transcoder._model == "gigachat-4-708b-a41"  # pyright: ignore[reportPrivateUsage]
+def test_resolve_ca_file_priority_and_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """CA-бандл выбирается: явный путь -> env SSOT -> SSL_CERT_FILE -> fallback SSOT."""
+    from core.gopro_limits import load_gopro_limits
+    from core.gopro_token_manager import resolve_ca_file
+
+    fb = tmp_path / "ca.pem"
+    fb.write_text("dummy", encoding="utf-8")
+    raw = json.loads((Path(__file__).resolve().parents[2] / "adapters" / "gigachat_gopro_defaults.json").read_text(encoding="utf-8"))
+    raw["safety_cap_s"] = 1800.0
+    raw["ca_file_fallbacks"] = [str(tmp_path / "missing.pem"), str(fb)]
+    limits = load_gopro_limits(raw)
+
+    monkeypatch.delenv(limits.ca_file_env, raising=False)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    assert resolve_ca_file(None, limits) == str(fb)
+
+    monkeypatch.setenv("SSL_CERT_FILE", "/tmp/ssl-cert.pem")
+    assert resolve_ca_file(None, limits) == "/tmp/ssl-cert.pem"
+
+    monkeypatch.setenv(limits.ca_file_env, "/tmp/bridge-ca.pem")
+    assert resolve_ca_file(None, limits) == "/tmp/bridge-ca.pem"
+    assert resolve_ca_file("/tmp/explicit.pem", limits) == "/tmp/explicit.pem"

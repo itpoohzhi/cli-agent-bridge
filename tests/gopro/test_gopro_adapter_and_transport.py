@@ -273,7 +273,7 @@ def test_transport_chunks_and_codec_edges(limits: GoProLimits, monkeypatch: pyte
         _ = agg.finish()
     with pytest.raises(GoProUpstreamError):
         _ = build_nonstream_completion("bad", "m")
-    assert convert_messages([{"role": "assistant", "content": "hi"}]) == [{"role": "assistant", "content": "hi"}]
+    assert convert_messages([{"role": "assistant", "content": "hi"}]) == [{"role": "assistant", "content": [{"type": "text", "text": "hi"}]}]
     with pytest.raises(GoProRequestError) as eh:
         _ = convert_messages(["bad"])
     assert eh.value.status == HTTPStatus.BAD_REQUEST

@@ -215,3 +215,27 @@ def test_unmapped_http_status_retryable_flag() -> None:
     assert non_retryable.retryable is False
     assert retryable.status_code == HTTPStatus.BAD_GATEWAY
     assert retryable.retryable is True
+
+
+def test_gopro_v2_messages_array_sse_and_created_at() -> None:
+    """Реальный wire GoPro v2: messages[] (reasoning+assistant), created_at и done."""
+    codec = GoProStreamTranscoder("gigachat-4-708b-a41", include_usage=True, request_id="live-wire")
+    out: list[str] = []
+    for ev, body in (
+        ("response.message.delta", {"model": "GigaChat-4-708B-A41B:4.0.17.11", "created_at": 1796338336, "messages": [{"role": "reasoning", "content": [{"text": "Мы "}]}]}),
+        ("response.message.delta", {"model": "GigaChat-4-708B-A41B:4.0.17.11", "created_at": 1796338336, "messages": [{"role": "assistant", "content": [{"text": "323"}]}]}),
+        ("response.message.done", {"model": "GigaChat-4-708B-A41B:4.0.17.11", "created_at": 1796338336, "finish_reason": "stop", "usage": {"input_tokens": 23, "input_tokens_details": {"prompt_tokens": 23, "cached_tokens": 100}, "output_tokens": 68, "total_tokens": 91}}),
+    ):
+        out.extend(codec.feed(_wire(ev, body)))
+    out.extend(codec.close())
+    payloads = _payloads(out)
+    assert payloads[0]["created"] == 1796338336
+    assert payloads[0]["choices"] == [{"index": 0, "delta": {"role": "assistant", "reasoning_content": "Мы "}, "finish_reason": None}]
+    assert payloads[1]["choices"] == [{"index": 0, "delta": {"content": "323"}, "finish_reason": None}]
+    agg = StreamResponseAggregator("gigachat-4-708b-a41", request_id="live-wire")
+    for item in payloads:
+        agg.feed(item)
+    done = agg.finish()
+    assert done["created"] == 1796338336
+    assert done["usage"] == {"prompt_tokens": 123, "completion_tokens": 68, "total_tokens": 191, "prompt_tokens_details": {"cached_tokens": 100}}
+    assert done["choices"] == [{"index": 0, "finish_reason": "stop", "logprobs": None, "message": {"role": "assistant", "content": "323", "reasoning_content": "Мы "}}]

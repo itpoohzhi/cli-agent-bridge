@@ -36,6 +36,7 @@ from core.gopro_token_manager import (
     GigaChatTokenManager,
     GoProTokenError,
     build_secure_opener,
+    resolve_ca_file,
     filter_outbound_headers,
 )
 from core.url_origin_policy import remote_https_origin_valid
@@ -91,7 +92,7 @@ class GoProTransport:
     ) -> None:
         max_concurrent = options["max_concurrent"]
         idle_timeout_s = options["idle_timeout_s"]
-        ca_file = options.get("ca_file")
+        ca_file = resolve_ca_file(options.get("ca_file"), limits)
         token_manager = options.get("token_manager")
         if not int() < max_concurrent <= limits.max_concurrent_max:
             raise ValueError("gopro_max_concurrent_invalid")

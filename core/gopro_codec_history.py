@@ -146,6 +146,11 @@ def _tool_result(
     }
 
 
+def _content_blocks(text: str) -> list[dict[str, str]]:
+    """Кодирует текст сообщения в блочный формат ``content`` GoPro v2."""
+    return [{"type": "text", "text": text}]
+
+
 def _assistant_call(
     item: object, text: str, tool_names: dict[str, str], call_context: str
 ) -> dict[str, object]:
@@ -163,7 +168,7 @@ def _assistant_call(
     args = _arguments(function.get("arguments"), f"{call_context}.function.arguments")
     return {
         "role": "assistant",
-        "content": text,
+        "content": _content_blocks(text),
         "function_call": {"id": call_id, "name": name, "arguments": args},
     }
 
@@ -182,7 +187,7 @@ def _assistant(
     raw_calls = message.get("tool_calls")
     calls = _sequence(raw_calls, f"{context}.tool_calls") if raw_calls is not None else []
     if not calls:
-        result.append({"role": "assistant", "content": text})
+        result.append({"role": "assistant", "content": _content_blocks(text)})
         return result
     for position, item in enumerate(calls):
         result.append(_assistant_call(item, text, tool_names, f"{context}.tool_calls[{position}]"))
@@ -211,8 +216,8 @@ def convert_messages(messages: object) -> list[dict[str, object]]:
             converted.append(
                 {
                     "role": canonical,
-                    "content": _content_text(
-                        message.get("content"), f"{context}.content"
+                    "content": _content_blocks(
+                        _content_text(message.get("content"), f"{context}.content")
                     ),
                 }
             )

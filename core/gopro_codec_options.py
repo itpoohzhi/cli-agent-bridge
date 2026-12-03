@@ -104,16 +104,16 @@ def _reasoning_effort(body: Mapping[str, object]) -> str | None:
     return canonical
 
 
-def _model_options(body: Mapping[str, object]) -> dict[str, object]:
-    """Собирает model_options: сэмплирование и reasoning_effort."""
-    options: dict[str, object] = {}
+def _model_options(body: Mapping[str, object], max_tokens: int) -> dict[str, object]:
+    """Собирает model_options: max_tokens, сэмплирование и reasoning_effort."""
+    options: dict[str, object] = {"max_tokens": max_tokens}
     for key in _SAMPLING_KEYS:
         value = body.get(key)
         if value is not None:
             options[key] = _number(value, key)
     effort = _reasoning_effort(body)
     if effort is not None:
-        options["reasoning_effort"] = effort
+        options["reasoning"] = {"effort": effort}
     return options
 
 
@@ -221,9 +221,6 @@ def _attach_optional(
     tool_config: dict[str, object] | None,
 ) -> None:
     """Добавляет опциональные allowlist-поля в тело запроса GoPro v2."""
-    options = _model_options(openai_body)
-    if options:
-        request["model_options"] = options
     if tools is not None:
         request["tools"] = tools
     if tool_config is not None:
@@ -249,11 +246,12 @@ def build_gopro_request(
     history = convert_messages(openai_body.get("messages"))
     tools, tool_config = _tool_policy(openai_body)
     _guard_prompt_chars(history, tools, safe_input_tokens, limits)
+    max_tokens = _max_tokens(openai_body, catalog_max_tokens, limits)
     request: dict[str, object] = {
         "model": model,
         "messages": history,
         "stream": True,
-        "max_tokens": _max_tokens(openai_body, catalog_max_tokens, limits),
+        "model_options": _model_options(openai_body, max_tokens),
     }
     _attach_optional(request, openai_body, tools, tool_config)
     payload = json.dumps(
@@ -266,3 +264,34 @@ def build_gopro_request(
             code="request_too_large",
         )
     return payload
+def resolve_gopro_model(
+    catalog: Mapping[str, object], backend_id: str, target: str
+) -> Mapping[str, object]:
+    """Разрешает запись модели и маршрут адаптера по canonical id или upstream_model."""
+    raw = catalog.get("models")
+    if isinstance(raw, (list, tuple)):
+        items = [
+            (str(cast("Mapping[str, object]", m).get("id") or ""), cast("Mapping[str, object]", m))
+            for m in cast("list[object] | tuple[object, ...]", raw) if isinstance(m, Mapping)
+        ]
+    elif isinstance(raw, Mapping):
+        items = [
+            (str(k), cast("Mapping[str, object]", v))
+            for k, v in cast("Mapping[object, object]", raw).items() if isinstance(v, Mapping)
+        ]
+    else:
+        raise ValueError("gopro_mapping_required")
+    for by_id in (True, False):
+        for cid, model in items:
+            routing = model.get("routing")
+            routes = cast("Mapping[str, object]", routing).get("routes") if isinstance(routing, Mapping) else None
+            seq = cast("list[object] | tuple[object, ...]", routes) if isinstance(routes, (list, tuple)) else ()
+            route = next(
+                (cast("Mapping[str, object]", e) for e in seq if isinstance(e, Mapping) and cast("Mapping[str, object]", e).get("backend") == backend_id),
+                None,
+            )
+            eff_id = cid or str(model.get("id") or "")
+            merged = {**model, **route, "id": eff_id} if route is not None else ({**model, "id": eff_id} if model.get("backend") == backend_id else None)
+            if merged is not None and ((eff_id == target) if by_id else (merged.get("upstream_model") == target)):
+                return merged
+    raise GoProRequestError(400, "gopro_model_unavailable")

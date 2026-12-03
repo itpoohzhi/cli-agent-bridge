@@ -13,6 +13,7 @@ import ssl
 import threading
 import time
 from collections.abc import Mapping
+from pathlib import Path
 from http.client import HTTPResponse
 from typing import cast, final, override
 from urllib.error import HTTPError, URLError
@@ -24,7 +25,7 @@ from urllib.request import (
 from core.gopro_credentials import GoProCredentials, redact_auth_text
 from core.gopro_limits import GoProLimits
 
-__all__ = ["GigaChatTokenManager", "GoProTokenError", "NoRedirectHandler"]
+__all__ = ["GigaChatTokenManager", "GoProTokenError", "NoRedirectHandler", "resolve_ca_file"]
 
 _OUTBOUND_HEADERS = frozenset(
     "authorization content-type accept x-session-id x-request-id user-agent".split()
@@ -52,6 +53,17 @@ class NoRedirectHandler(HTTPRedirectHandler):
     def redirect_request(self, *args: object, **kwargs: object) -> None:
         code = args[2] if len(args) > 2 else kwargs.get("code", "")
         raise GoProTokenError(f"gopro_redirect_forbidden_{code}")
+
+
+def resolve_ca_file(ca_file: str | None, limits: GoProLimits) -> str | None:
+    """Выбирает CA-бандл: явный путь, env SSOT, SSL_CERT_FILE или fallback из SSOT."""
+    for candidate in (ca_file, os.environ.get(limits.ca_file_env), os.environ.get("SSL_CERT_FILE")):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    for path in limits.ca_file_fallbacks:
+        if Path(path).is_file():
+            return path
+    return None
 
 
 def build_secure_opener(ca_file: str | None = None) -> OpenerDirector:
@@ -82,7 +94,7 @@ class GigaChatTokenManager:
         self._deadline: float = float()
         self._cooldown_until: float = float()
         self._refreshing: bool = False
-        ca = ca_file or os.environ.get(limits.ca_file_env) or None
+        ca = resolve_ca_file(ca_file, limits)
         self._opener: OpenerDirector = build_secure_opener(ca)
 
     def _acquire_cached_or_slot(self) -> str | None:

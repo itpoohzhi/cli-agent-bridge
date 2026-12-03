@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import cast
 
 __all__ = ["GoProLimits", "load_gopro_limits"]
 
@@ -54,6 +55,7 @@ class GoProLimits:
     retry_after_s: float
     safety_cap_s: float
     refresh_margin_s: float
+    ca_file_fallbacks: tuple[str, ...]
 
 
 def _require(config: Mapping[str, object], key: str) -> object:
@@ -97,6 +99,19 @@ def _positive_float(config: Mapping[str, object], key: str) -> float:
     return number
 
 
+def _text_tuple(config: Mapping[str, object], key: str) -> tuple[str, ...]:
+    """Читает обязательный список непустых строк (пути CA-бандлов из SSOT)."""
+    raw = _require(config, key)
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"gopro_limits: {key!r} должен быть списком строк")
+    items: list[str] = []
+    for item in cast("list[object] | tuple[object, ...]", raw):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"gopro_limits: элементы {key!r} должны быть непустыми строками")
+        items.append(item.strip())
+    return tuple(items)
+
+
 def load_gopro_limits(config: Mapping[str, object]) -> GoProLimits:
     """Валидирует объединённую конфигурацию и возвращает замороженные лимиты.
 
@@ -136,4 +151,5 @@ def load_gopro_limits(config: Mapping[str, object]) -> GoProLimits:
         retry_after_s=_positive_float(config, "retry_after_s"),
         safety_cap_s=safety_cap_s,
         refresh_margin_s=safety_cap_s + token_timeout_s,
+        ca_file_fallbacks=_text_tuple(config, "ca_file_fallbacks"),
     )
