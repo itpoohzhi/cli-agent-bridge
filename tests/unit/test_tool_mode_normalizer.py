@@ -105,6 +105,18 @@ def test_strict_modes_reject_tool_blocks_without_leaking(mode: str, text: str) -
     assert not content and not calls
 
 
+def test_off_error_stays_strict_for_unclosed_and_strict_live_orphan() -> None:
+    norm_loose, _, _, _ = _normalizer("OFF", "ERROR", strict_live=False)
+    with pytest.raises(emulation.LiveParserError, match="unclosed reasoning tag"):
+        _feed_chars(norm_loose, "\x3cthink>open")
+        norm_loose.finish()
+    norm_strict, content, _, calls = _normalizer("OFF", "ERROR", strict_live=True)
+    with pytest.raises(emulation.LiveParserError):
+        _feed_chars(norm_strict, "\x3c/think>")
+        norm_strict.finish()
+    assert not content and not calls
+
+
 @pytest.mark.parametrize("mode,policy", MODE_CASES)
 def test_non_tool_prefix_th_is_flushed_safely(mode: str, policy: str) -> None:
     norm, content, _, calls = _normalizer(mode, policy)
@@ -333,6 +345,58 @@ def test_emulate_strict_still_extracts_call_inside_tool_call_block() -> None:
     norm.finish()
     assert norm.content == "" and not content
     assert [call["name"] for call in calls] == ["noop"]
+
+
+THINK_OPEN = "\x3cthink>"
+THINK_CLOSE = "\x3c/think>"
+
+
+@pytest.mark.parametrize("width", (1, 1000))
+@pytest.mark.parametrize(
+    "body,expected", (("plan", "plan"), ("plan \x3c/th", "plan \x3c/th"))
+)
+def test_off_text_non_strict_unclosed_reasoning_never_raises(
+    body: str, expected: str, width: int
+) -> None:
+    norm, content, reasoning, calls = _normalizer("OFF", "TEXT", strict_live=False)
+    text = THINK_OPEN + body
+    for index in range(0, len(text), width):
+        norm.feed_text(text[index : index + width])
+    norm.finish()
+    assert "".join(reasoning) == expected
+    assert not content and not calls
+    assert norm._state == "text"
+
+
+@pytest.mark.parametrize("width", (1, 1000))
+def test_off_text_non_strict_orphan_reasoning_close_never_raises(width: int) -> None:
+    norm, content, reasoning, calls = _normalizer("OFF", "TEXT", strict_live=False)
+    text = "x " + THINK_CLOSE + " y"
+    for index in range(0, len(text), width):
+        norm.feed_text(text[index : index + width])
+    norm.finish()
+    assert "".join(content) == text
+    assert not reasoning and not calls
+
+
+def test_off_text_strict_live_still_rejects_unclosed_reasoning() -> None:
+    norm, _, _, _ = _normalizer("OFF", "TEXT", strict_live=True)
+    _feed_chars(norm, THINK_OPEN + "plan")
+    with pytest.raises(emulation.LiveParserError, match="unclosed reasoning tag"):
+        norm.finish()
+
+
+@pytest.mark.parametrize(
+    "mode,policy", (("FORBID", "TEXT"), ("OFF", "ERROR"), ("EMULATE", "TEXT"))
+)
+@pytest.mark.parametrize("strict_live", (True, False))
+def test_non_lenient_modes_stay_fail_closed_on_unclosed_reasoning(
+    mode: str, policy: str, strict_live: bool
+) -> None:
+    norm, _, _, _ = _normalizer(mode, policy, strict_live=strict_live)
+    _feed_chars(norm, THINK_OPEN + "plan")
+    with pytest.raises(emulation.LiveParserError, match="unclosed reasoning tag"):
+        norm.finish()
 
 
 def test_off_text_keeps_envelope_literal_without_strict_live() -> None:

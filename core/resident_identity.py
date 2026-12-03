@@ -428,6 +428,30 @@ def _nz(val: Any, default: Any) -> Any:
     return res
 
 
+_REVIEW_PROFILE_ALLOWLIST = frozenset({"standard", "zero-canon"})
+
+
+def _resolve_review_profile(route: Any, handler: Any, extra: Mapping[str, Any]) -> str:
+    """Precedence: extra > handler._review_profile > X-Review-Profile.
+
+    The first candidate whose normalized value is allowlisted wins; unknown or
+    non-string candidates fall through to the next one. 'standard' is returned
+    only when no candidate is a valid allowlisted profile.
+    """
+    try:
+        from_extra = extra.get("review_profile")
+    except Exception:
+        from_extra = None
+    candidates = (from_extra, getattr(handler, "_review_profile", None), _header_val(route, "X-Review-Profile"))
+    for candidate in candidates:
+        if not isinstance(candidate, str):
+            continue
+        normalized = candidate.strip().lower()
+        if normalized in _REVIEW_PROFILE_ALLOWLIST:
+            return normalized
+    return "standard"
+
+
 def populate_resident_ctx(route: Any, ctx: dict[str, Any], extra: Mapping[str, Any], *, adapter: Any = None) -> None:
     handler, headers = _route_headers(route)
     raw_owner = _trusted_owner(route, handler, headers)
@@ -443,6 +467,7 @@ def populate_resident_ctx(route: Any, ctx: dict[str, Any], extra: Mapping[str, A
             trusted_principal_hash=raw_owner,
             scope=scope,
             subagent_id=subagent_id,
+            review_profile=_resolve_review_profile(route, handler, extra),
             protocol=protocol,
             require_auth=require_auth,
             force_ephemeral=any((force_ephemeral, not config_ok)),

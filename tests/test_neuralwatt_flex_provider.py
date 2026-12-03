@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import yaml
+
 from adapters import ADAPTER_KINDS
 from core.fleet_compiler import compile_from_disk
 from core.provider_manifest import load_manifests, providers_dir
@@ -69,3 +71,49 @@ def test_compile_from_disk_accepts_neuralwatt_flex() -> None:
     assert "neuralwatt-flex" in res.fleet["backends"]
     ds_entry = next(m for m in res.fleet["models"] if m["id"] == "deepseek-v4.1-flash-flex")
     assert ds_entry["backend"] == "neuralwatt-flex"
+
+
+def _load_yaml(name: str) -> dict:
+    path = ROOT / "providers.d" / f"{name}.yaml"
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def test_session_affinity_header_on_neuralwatt_and_flex() -> None:
+    for name in ("neuralwatt", "neuralwatt-flex"):
+        transport = _load_yaml(name)["transport"]
+        assert transport["bridge"]["api_key_env"] == "NEURALWATT_API_KEY"
+        http = transport["direct"]["http"]
+        assert http["per_request_headers"] == {"x-opencode-session": "{session_affinity}"}
+        assert "api_key_ref" not in http
+
+
+def test_neuralwatt_flex_has_standalone_failover_block() -> None:
+    flex = _load_yaml("neuralwatt-flex")["failover"]
+    std = _load_yaml("neuralwatt")["failover"]
+    assert 429 in flex["statuses"]
+    assert "rate_limit_error" in flex["error_types"]
+    assert flex["pool"] == "neuralwatt-flex"
+    assert flex["pool"] != std["pool"]
+
+
+def test_neuralwatt_concurrency_budget_8_5_2_is_15() -> None:
+    std = _load_yaml("neuralwatt")["limits"]["max_concurrent"]
+    speed = _load_yaml("neuralwatt-speed")["limits"]["max_concurrent"]
+    flex = _load_yaml("neuralwatt-flex")["limits"]["max_concurrent"]
+    assert (std, speed, flex) == (8, 5, 2)
+    assert std + speed + flex == 15
+
+    text = (ROOT / "providers.d" / "neuralwatt-flex.yaml").read_text(encoding="utf-8")
+    assert "neuralwatt 8 + neuralwatt-speed 5 + neuralwatt-flex 2 = 15" in text
+    assert "10+2=12" not in text
+
+
+def test_neuralwatt_three_route_backfill_invariant() -> None:
+    data = _load_yaml("neuralwatt")
+    assert data["priority"] == 5
+    assert data["routing"]["weight"] == 100
+    assert "deepseek-v4.1-flash-speed" in data["discovery"]["static"]
+    speed = data["models_overrides"]["deepseek-v4.1-flash-speed"]
+    assert speed["upstream_model"] == "deepseek-v4.1-flash"
+    assert speed["route_weight"] == 0
+    assert speed["route_priority"] == 5

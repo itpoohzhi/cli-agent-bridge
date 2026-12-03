@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hmac
 import http.client
@@ -102,6 +103,7 @@ from core.passthrough_exchange import (
     _scoped_review_profile,  # pyright: ignore[reportPrivateUsage]
     open_request,
 )
+from core.quota_group_coordinator import QuotaGroupCoordinator
 from core.passthrough_sliding_window import (
     FLAG_PASSTHROUGH_SLIDING_WINDOW,
     SlidingDeadline,
@@ -168,6 +170,12 @@ DEFAULT_TOTAL_TIMEOUT_S = 1800.0
 DEFAULT_QUEUE_TIMEOUT_S = 900.0
 
 KIND = "passthrough"
+
+# Координатор quota_group (REQ-P3-003): env читает адаптер, ядро получает аргументы.
+ENV_QUOTA_COORDINATOR = "BRIDGE_QUOTA_GROUP_COORDINATOR"
+ENV_QUOTA_DIR = "BRIDGE_QUOTA_GROUP_DIR"
+ENV_QUOTA_WAIT_S = "BRIDGE_QUOTA_GROUP_WAIT_S"
+DEFAULT_QUOTA_WAIT_S = 5.0
 
 # Loopback-upstream с `/v1` в конце либо `/sg-*`; допустимы вложенные префиксы перед `/v1`.
 _LOOPBACK_V1_RE = re.compile(
@@ -1411,11 +1419,39 @@ class PassthroughAdapter(BackendAdapter):
             lambda lim, intr: request_deadlines(lim, intr),
         )
 
+    def _quota_group_name(self) -> str:
+        group = self.config.get("quota_group")
+        limits = self.config.get("limits")
+        if not group and isinstance(limits, Mapping):
+            group = limits.get("quota_group")
+        return group.strip() if isinstance(group, str) else ""
+
+    def _quota_slots(self) -> int:
+        raw = self.config.get("quota_group_slots")
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+            return raw
+        mc = getattr(self, "max_concurrent", 1)
+        return mc if isinstance(mc, int) and not isinstance(mc, bool) and mc >= 1 else 1
+
+    def _quota_lease(self) -> Any:
+        """Fail-open lease quota_group между процессами; без группы или при ошибке — no-op."""
+        try:
+            group = self._quota_group_name()
+            if not group or not env_bool(os.environ, (ENV_QUOTA_COORDINATOR,), True):
+                return contextlib.nullcontext()
+            base_dir = os.environ.get(ENV_QUOTA_DIR) or None
+            wait_s = _positive_float(os.environ, ENV_QUOTA_WAIT_S, DEFAULT_QUOTA_WAIT_S)
+            return QuotaGroupCoordinator(base_dir).hold(group, self._quota_slots(), wait_s)
+        except Exception:
+            self._log("passthrough quota_group coordinator unavailable")
+            return contextlib.nullcontext()
+
     def handle(self, **kwargs: Unpack[HandleRequestOptions]) -> None:
         kwargs["sink"] = passthrough_precommit.wrap_sink(
             kwargs["sink"], kwargs["request"], format_stream_error_sse, ClientGone
         )
-        handle_request(self, PassthroughRequest(**kwargs), self._runtime_options())
+        with self._quota_lease():
+            handle_request(self, PassthroughRequest(**kwargs), self._runtime_options())
 
     def _open(
         self,

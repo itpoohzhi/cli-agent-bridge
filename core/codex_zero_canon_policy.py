@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -58,6 +59,28 @@ ERROR_TAXONOMY: Final[Mapping[str, tuple[int, str, bool, bool, bool, bool]]] = M
 _QUOTA_KEYS: Final[tuple[str, ...]] = ("insufficient_quota", "quota", "usage limit", "limit reached", "billing")
 _TRANSIENT_KEYS: Final[tuple[str, ...]] = ("retry-after", "retry_after", "too many requests", "temporarily", "overloaded")
 _INCOMPLETE_KEYS: Final[tuple[str, ...]] = ("eof", "empty done", "missing terminal", "incomplete stream", "unexpected end")
+# Explicit auth/OAuth failure markers only (lowercase substrings); shared with turn_error_sse.
+CREDENTIAL_UNAVAILABLE_MARKERS: Final[tuple[str, ...]] = (
+    "no available accounts",
+    "credential_unavailable",
+    "token_revoked",
+    "token has been revoked",
+    "oauth token revoked",
+    "revoked oauth",
+    "invalid_grant",
+    "refresh token was revoked",
+    "auth_refresh_exhausted",
+    "sign in again",
+)
+# A bare "401" is NOT a marker: it must be an HTTP status/"401 unauthorized" phrase.
+_AUTH_401_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:http(?:/\d(?:\.\d)?)?|status(?:[ _]code)?)[\s:=]*401\b|\b401 unauthorized\b"
+)
+
+
+def credential_unavailable_text(lower_msg: str) -> bool:
+    """True only for explicit 401 / revoked-OAuth / no-account text (input must be lowercased)."""
+    return any(m in lower_msg for m in CREDENTIAL_UNAVAILABLE_MARKERS) or _AUTH_401_RE.search(lower_msg) is not None
 
 
 class CodexZeroCanonPolicyError(ValueError):
@@ -264,7 +287,7 @@ def _resolve_error_class(lower_msg: str, status_code: int | None, timeout_kind: 
         return _TIMEOUT_MAP[timeout_kind]
     if ERR_TOOL_EVENT_FORBIDDEN in lower_msg:
         return ERR_TOOL_EVENT_FORBIDDEN
-    if status_code == 503 and "no available accounts" in lower_msg:
+    if status_code == 401 or credential_unavailable_text(lower_msg):
         return "credential_unavailable"
     if _is_rate_limit(lower_msg, status_code):
         return _classify_rate_limit(lower_msg)

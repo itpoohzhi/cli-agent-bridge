@@ -28,7 +28,7 @@ def test_cloudru_manifest_valid_and_compiled() -> None:
     assert m.owned_by == "cloudru"
     assert m.priority == 10
     assert m.routing.weight == 100
-    assert m.limits.max_concurrent == 4
+    assert m.limits.max_concurrent == 2
     assert m.limits.quota_group == "cloudru"
     assert m.limits.timeout_s == 300
     assert m.params.effort_field == "reasoning_effort"
@@ -39,6 +39,7 @@ def test_cloudru_manifest_valid_and_compiled() -> None:
     assert "cloudru" in compiled.fleet["backends"]
     backend = compiled.fleet["backends"]["cloudru"]
     assert backend["base_url"] == CLOUDRU_URL
+    assert backend["max_concurrent"] == 2
     assert backend["params"]["input_includes_cache"] is False
     model = next(x for x in compiled.fleet["models"] if x["id"] == "gigachat-4-708b-a41")
     assert model["backend"] == "cloudru"

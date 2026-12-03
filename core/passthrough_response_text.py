@@ -21,7 +21,7 @@ from core.tool_emulation import (
     has_any_unnamed_call,
     sanitize_tool_call,
 )
-from core.tool_mode import check_unexpected_tool_calls
+from core.tool_mode import ToollessTagPolicy, check_unexpected_tool_calls
 
 
 def new_call_id() -> str:
@@ -84,7 +84,12 @@ class _ResponseText:
             self.content.append, self.reasoning.append, self.calls.append
         )
         if spec.mode is not ToolMode.EMULATE:
-            self.parser = StreamNormalizer.for_mode(spec, sinks, strict_live=True)
+            toolless_text = (
+                spec.mode is ToolMode.OFF and spec.policy is ToollessTagPolicy.TEXT
+            )
+            self.parser = StreamNormalizer.for_mode(
+                spec, sinks, strict_live=not toolless_text
+            )
         elif enabled:
             self.parser = ToolCallParser(
                 self.content.append,

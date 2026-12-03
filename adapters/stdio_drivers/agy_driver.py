@@ -42,6 +42,14 @@ _EVENT_KEYS = ("type", "event")
 _THINK_TYPES = ("thinking", "reasoning")
 _THINK_KEYS = ("thinking", "reasoning", "text")
 _TOOL_TYPES = ("tool_use", "tool_call")
+# Ключи таймаутов разделены: явный print-timeout vs бюджеты (progress/idle/total/safety).
+_PRINT_TIMEOUT_KEYS = ("print_timeout", "print_timeout_s")
+_BUDGET_TIMEOUT_KEYS = (
+    "first_progress_timeout_s",
+    "idle_timeout_s",
+    "turn_total_timeout_s",
+    "safety_cap_s",
+)
 
 
 class AgyStreamJsonDriver(StreamJsonDriver):
@@ -82,8 +90,7 @@ class AgyStreamJsonDriver(StreamJsonDriver):
 
     @classmethod
     def validate_timeout(cls, options: _Map) -> int:
-        keys = ("print_timeout", "print_timeout_s", "first_progress_timeout_s", "idle_timeout_s", "turn_total_timeout_s", "safety_cap_s")
-        raw_vals = [options.get(k) for k in keys]
+        raw_vals = [options.get(k) for k in (*_PRINT_TIMEOUT_KEYS, *_BUDGET_TIMEOUT_KEYS)]
         parsed = [cls._parse_timeout_val(v) for v in raw_vals if not isinstance(v, type(None))]
         positives = [math.ceil(v) for v in parsed if v > 0]
         res = min(max(1, min(positives)), 86400) if positives else 30

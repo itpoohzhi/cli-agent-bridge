@@ -19,6 +19,7 @@ from .long_session_config import (
 )
 
 __all__ = [
+    "DEFAULT_PERSISTENT_MAX_TURNS",
     "PersistentAcquireRequest",
     "PersistentLease",
     "PersistentReleaseParams",
@@ -29,6 +30,10 @@ __all__ = [
     "compute_env_digest",
     "persistent_worker_settings",
 ]
+
+
+# SSOT дефолта max_turns постоянного воркера (= loss_contract_config.lifecycle_max_turns).
+DEFAULT_PERSISTENT_MAX_TURNS = 30
 
 
 def compute_env_digest(
@@ -62,7 +67,7 @@ class PersistentWorkerSettings:
     idle_timeout_s: float = 300.0
     ttl_s: float = 1800.0
     max_rss_mb: int = 768
-    max_turns: int = 50
+    max_turns: int = DEFAULT_PERSISTENT_MAX_TURNS
     pump_tick_s: float = 0.5
     persistent_drain_window_s: float = 0.10
     drain_window_s: float = 0.35
@@ -185,7 +190,7 @@ def _read_lifecycle_bounds(
     )
     max_turns = read_int_setting(
         "persistent_worker_max_turns", "AGY_BRIDGE_PERSISTENT_MAX_TURNS",
-        50, (1, 500), config_path=config_path,
+        DEFAULT_PERSISTENT_MAX_TURNS, (1, 500), config_path=config_path,
     )
     return idle_s, ttl_s, max_rss_mb, max_turns
 

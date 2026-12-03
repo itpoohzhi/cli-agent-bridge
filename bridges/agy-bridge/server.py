@@ -7095,8 +7095,19 @@ class Handler(BaseHTTPRequestHandler):
                         ctx["hot_resumed"], ctx["conversation_id"] = False, ""
                         ctx["prompt"] = resolve_ctx_prompt(ctx, "full_prompt")
                     record_effort_rejection(str(model), str(effort))
+                    from agy_runtime.effort_reject_fallback import build_effort_telemetry as _eff_tel
+
+                    ctx["effort_telemetry"] = _eff_tel(
+                        str(effort), "off", "effort_reject_fallback",
+                        requested_source=str(ctx.get("effort_source") or ""),
+                    )
                     effort, ctx["effort"], ctx["effort_source"], effort_fallback_used = "off", "off", "effort_reject_fallback", True
-                    _log(f"effort-reject fallback retry without --effort {tag}")
+                    _tel = ctx["effort_telemetry"]
+                    _log(
+                        f"effort-reject fallback retry without --effort "
+                        f"effort_requested={_tel['effort_requested']} effort_effective={_tel['effort_effective']} "
+                        f"effort_source={_tel['effort_source']} degraded={1 if _tel['effort_degraded'] else 0} {tag}"
+                    )
                     continue
                 if ctx.get("hot_resumed") and out["state"] != "client_gone":
                     if isinstance((exp_st := ctx.get("explicit_state")), ExplicitTurnState) and exp_st.handled:

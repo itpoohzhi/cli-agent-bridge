@@ -509,6 +509,9 @@
       ],
       "failover_pool": "neuralwatt-speed",
       "failover_pool_label": "NeuralWatt Speed",
+      "per_request_headers": {
+        "x-opencode-session": "{session_affinity}"
+      },
       "params": {
         "effort_field": "reasoning_effort",
         "effort_map": {
@@ -553,6 +556,9 @@
       ],
       "failover_pool": "neuralwatt",
       "failover_pool_label": "NeuralWatt",
+      "per_request_headers": {
+        "x-opencode-session": "{session_affinity}"
+      },
       "params": {
         "effort_field": "reasoning_effort",
         "effort_map": {
@@ -614,7 +620,7 @@
       "kind": "passthrough",
       "enabled": true,
       "owned_by": "cloudru",
-      "max_concurrent": 4,
+      "max_concurrent": 2,
       "base_url": "http://127.0.0.1:10830/cloudru/v1",
       "failover_statuses": [
         401,
@@ -742,7 +748,7 @@
       "kind": "passthrough",
       "enabled": true,
       "owned_by": "opencode-go",
-      "max_concurrent": 64,
+      "max_concurrent": 8,
       "base_url": "http://127.0.0.1:10830/go/v1",
       "failover_statuses": [
         402,
@@ -1056,6 +1062,29 @@
       "max_concurrent": 2,
       "base_url": "http://127.0.0.1:10830/neuralwatt/v1",
       "api_key_env": "NEURALWATT_API_KEY",
+      "failover_statuses": [
+        402,
+        403,
+        429,
+        503
+      ],
+      "failover_error_types": [
+        "permission_error",
+        "credit_exhausted",
+        "payment_required",
+        "rate_limit_error"
+      ],
+      "failover_message_markers": [
+        "credit",
+        "quota",
+        "payment",
+        "insufficient"
+      ],
+      "failover_pool": "neuralwatt-flex",
+      "failover_pool_label": "NeuralWatt Flex",
+      "per_request_headers": {
+        "x-opencode-session": "{session_affinity}"
+      },
       "params": {
         "effort_field": "reasoning_effort",
         "effort_map": {

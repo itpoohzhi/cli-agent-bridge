@@ -136,7 +136,21 @@ class TestPersistentWorkerConfig(unittest.TestCase):
             self.assertAlmostEqual(cfg.pump_tick_s, 0.5)
             self.assertAlmostEqual(cfg.persistent_drain_window_s, 0.10)
             self.assertAlmostEqual(cfg.drain_window_s, 0.35)
-            self.assertEqual(cfg.max_turns, 50)
+            self.assertEqual(cfg.max_turns, 30)
+
+    def test_default_max_turns_matches_loss_contract_ssot(self) -> None:
+        self.assertEqual(PersistentWorkerSettings().max_turns, 30)
+        for name in ("agy_runtime.loss_contract_config", "loss_contract_config", "core.loss_contract_config"):
+            try:
+                mod = importlib.import_module(name)
+            except ImportError:
+                continue
+            canon = getattr(mod, "lifecycle_max_turns", None)
+            if canon is None:
+                continue
+            canon = canon() if callable(canon) else canon
+            self.assertEqual(PersistentWorkerSettings().max_turns, int(canon))
+            break
 
     def test_dynamic_config_and_env_override(self) -> None:
         with tempfile.TemporaryDirectory() as td:
