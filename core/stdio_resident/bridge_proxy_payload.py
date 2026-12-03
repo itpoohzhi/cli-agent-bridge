@@ -32,11 +32,28 @@ class BridgeProxyOptions:
     native_payload: NativeTurnPayload | None = None
 
 
+def _clean_effort(value: object) -> str | None:
+    """Непустая строка после strip, иначе None."""
+    return (value.strip() or None) if isinstance(value, str) else None
+
+
+def _effective_effort(options: BridgeProxyOptions, native: NativeTurnPayload) -> str | None:
+    """Effort: options > native.reasoning_effort > native.reasoning['effort']; только непустые str."""
+    reasoning: object = getattr(native, "reasoning", None)
+    is_map = isinstance(reasoning, Mapping)
+    nested: object = cast(Mapping[str, object], reasoning).get("effort") if is_map else None
+    for raw in (options.reasoning_effort, getattr(native, "reasoning_effort", None), nested):
+        found = _clean_effort(raw)
+        if found:
+            return found
+    return None
+
+
 def _optional_fields(options: BridgeProxyOptions) -> dict[str, object]:
     native = options.native_payload if options.native_payload else NativeTurnPayload()
     candidates: dict[str, object] = {
         "prompt_cache_key": options.prompt_cache_key if options.prompt_cache_key else native.prompt_cache_key,
-        "reasoning_effort": options.reasoning_effort,
+        "reasoning_effort": _effective_effort(options, native),
         "tools": native.to_tools_list(),
         "tool_choice": native.to_tool_choice(),
         "stream_options": native.to_stream_options(),
