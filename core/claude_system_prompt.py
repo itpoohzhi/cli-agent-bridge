@@ -16,12 +16,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core.prompt_cache_policy import get_min_chars_cli, resolve_rollout_mode
 from core.prompt_prefix_stability import PrefixStabilityConfig
 from core.zero_canon_fs import read_gigarc_bool, resolve_hub_dynamic_config
 
 APPEND_SYSTEM_PROMPT_FLAG = "BRIDGE_CLAUDE_APPEND_SYSTEM_PROMPT_FILE_ENABLED"
 APPEND_SYSTEM_PROMPT_MIN_CHARS_KEY = "BRIDGE_CLAUDE_APPEND_SYSTEM_PROMPT_MIN_CHARS"
-DEFAULT_MIN_SYSTEM_PROMPT_CHARS = 6000
 SYSTEM_ROLES: frozenset[str] = frozenset({"system", "developer"})
 SYSTEM_PROMPT_FILENAME = "system_prompt.txt"
 
@@ -41,7 +41,8 @@ class SystemPromptSplit:
 
     active: bool
     system_prompt: str | None
-    messages: list[dict[str, Any]]
+    messages: Sequence[dict[str, Any]]
+    extracted_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,11 +70,18 @@ def _strict_int(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _ssot_override() -> Path | None:
+    """Bridge-prefixed override, also supported before policy aliases are available."""
+    raw = os.environ.get("BRIDGE_PROMPT_CACHE_SSOT_PATH", "").strip()
+    return Path(raw) if raw else None
+
+
 def resolve_min_system_prompt_chars(
     config_path: Path | None = None,
-    default: int = DEFAULT_MIN_SYSTEM_PROMPT_CHARS,
+    default: int | None = None,
 ) -> int:
     """Порог символов: `dynamic_config.json > env > default`; невалидное -> default, `< 0` -> 0."""
+    default = max(0, default) if default is not None else get_min_chars_cli(_ssot_override())
     path = config_path or default_dynamic_config_path()
     value: int | None
     if path.exists():
@@ -98,6 +106,14 @@ def _role(message: dict[str, Any]) -> str:
     return str(message.get("role") or "user").strip().lower() or "user"
 
 
+def _text_block(item: object) -> str | None:
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict) and item.get("type") in (None, "text") and "image_url" not in item:
+        return "" if item.get("text") is None else str(item["text"])
+    return None
+
+
 def _text_of(content: object) -> str | None:
     """Текст system-контента; `None`, если есть нетекстовый блок (вложение) — оставить в stdin."""
     if content is None:
@@ -108,12 +124,10 @@ def _text_of(content: object) -> str | None:
         return None
     parts: list[str] = []
     for item in content:
-        if isinstance(item, str):
-            parts.append(item)
-        elif isinstance(item, dict) and item.get("type") in (None, "text") and "image_url" not in item:
-            parts.append("" if item.get("text") is None else str(item["text"]))
-        else:
+        text = _text_block(item)
+        if text is None:
             return None
+        parts.append(text)
     return "\n".join(part for part in parts if part)
 
 
@@ -144,6 +158,11 @@ def prepare_system_prompt_split(
     config_path: Path | None = None,
 ) -> SystemPromptSplit:
     """Решение о выносе; system-only/RESUME/короткий/выключено -> прежний stdin-путь."""
+    environ = dict(os.environ)
+    if "BRIDGE_PROMPT_CACHE_ROLLOUT_MODE" in environ:
+        environ["PROMPT_CACHE_ROLLOUT_MODE"] = environ["BRIDGE_PROMPT_CACHE_ROLLOUT_MODE"]
+    if resolve_rollout_mode(config_path=config_path, environ=environ, ssot_path=_ssot_override()) in {"off", "shadow"}:
+        return SystemPromptSplit(False, None, tuple(messages), 0)
     inactive = SystemPromptSplit(False, None, list(messages))
     if is_resume:
         return inactive

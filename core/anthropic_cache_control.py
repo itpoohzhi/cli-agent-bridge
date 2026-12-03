@@ -14,14 +14,17 @@ from collections.abc import Callable, Mapping
 from typing import Any, Final
 
 from core.anthropic_cache_tokens import content_tokens, min_cache_tokens
+from core.prompt_cache_policy import (
+    get_breakpoint_limits,
+    is_claude_family,
+    resolve_rollout_mode,
+)
 from core.runtime_env import DynamicFlagSource
 
 FLAG_ANTHROPIC_CACHE_CONTROL: Final[str] = "BRIDGE_ANTHROPIC_CACHE_CONTROL_ENABLED"
 FLAG_ANTHROPIC_CACHE_TOKEN_AWARE: Final[str] = "BRIDGE_ANTHROPIC_CACHE_TOKEN_AWARE_ENABLED"
 _FLAG: Final[DynamicFlagSource] = DynamicFlagSource(FLAG_ANTHROPIC_CACHE_CONTROL, default=False)
 _TOKEN_FLAG: Final[DynamicFlagSource] = DynamicFlagSource(FLAG_ANTHROPIC_CACHE_TOKEN_AWARE, default=False)
-DEFAULT_MIN_CACHE_CHARS = 2048
-MAX_BREAKPOINTS: Final[int] = 2
 STRATEGY_ANTHROPIC_EPHEMERAL = "anthropic_ephemeral"
 _SYSTEM_ROLES = ("system", "developer")
 _SCAN_KEYS = ("messages", "tools", "system")
@@ -127,12 +130,12 @@ def _mark_history(messages: list[Any], gate: _Gate, per_block: bool) -> bool:
     return any(_mark(messages[i]) for i in reversed(idxs[:-1]))
 
 
-def _remaining_budget(payload: Mapping[str, Any], per_block: bool) -> int:
-    """Сколько breakpoints можно поставить: per-block — `max(0, 2 - existing)`, иначе всё или ничего."""
+def _remaining_budget(payload: Mapping[str, Any], per_block: bool, cap: int) -> int:
+    """Сколько breakpoints можно поставить: per-block — `max(0, cap - existing)`, иначе всё или ничего."""
     existing = sum(_count_cache_control(payload.get(key)) for key in _SCAN_KEYS)
     if per_block:
-        return max(0, MAX_BREAKPOINTS - existing)
-    return 0 if existing else MAX_BREAKPOINTS
+        return max(0, cap - existing)
+    return 0 if existing else cap
 
 
 def _mark_all(messages: list[Any], gate: _Gate, budget: int, per_block: bool) -> None:
@@ -143,25 +146,34 @@ def _mark_all(messages: list[Any], gate: _Gate, budget: int, per_block: bool) ->
         budget -= int(mark(messages, gate, per_block))
 
 
+def _is_rollout_allowed(model: Any) -> bool:
+    """Проверить rollout-режим SSOT и принадлежность модели к семейству Claude."""
+    mode = resolve_rollout_mode()
+    if mode in {"off", "shadow"}:
+        return False
+    return is_claude_family(model)
+
+
 def inject_anthropic_cache_control(
     payload: Mapping[str, Any],
     *,
-    min_chars: int = DEFAULT_MIN_CACHE_CHARS,
+    min_chars: int | None = None,
     token_aware: bool | None = None,
     per_block_idempotent: bool = False,
 ) -> dict[str, Any]:
-    """До двух `ephemeral` breakpoints; клиентский `cache_control` где-либо — payload без изменений.
-
-    `token_aware` (None — флаг, дефолт off): порог в токенах по `payload["model"]`, неизвестная модель — символы.
-    `per_block_idempotent`: из бюджета 2 вычитаются существующие breakpoints, ставим только на блоки без них.
-    """
+    """Breakpoints из SSOT-лимита; при off/shadow/не-Claude или клиентском `cache_control` — без изменений."""
+    if not _is_rollout_allowed(payload.get("model")):
+        return dict(payload)
     messages = payload.get("messages")
     if not isinstance(messages, list) or not messages:
         return dict(payload)
-    budget = _remaining_budget(payload, per_block_idempotent)
+    limits = get_breakpoint_limits()
+    cap = limits["max_breakpoints_legacy_cap"]
+    budget = _remaining_budget(payload, per_block_idempotent, cap)
     if budget <= 0:
         return dict(payload)
+    threshold = limits["min_chars_direct_default"] if min_chars is None else min_chars
     out = copy.deepcopy(dict(payload))
-    gate = _make_gate(payload.get("model"), min_chars, token_aware)
+    gate = _make_gate(payload.get("model"), threshold, token_aware)
     _mark_all(out["messages"], gate, budget, per_block_idempotent)
     return out

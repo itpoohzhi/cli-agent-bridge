@@ -1,0 +1,63 @@
+{
+  "schema_version": "prompt-cache-ssot/v1",
+  "stage": {
+    "min_chars_cli": 2560,
+    "system_prompt_filename": "system_prompt.txt"
+  },
+  "breakpoints": {
+    "min_chars_direct_default": 2048,
+    "min_chars_direct_sonnet_opus": 3267,
+    "min_chars_direct_haiku": 13067,
+    "max_breakpoints": 1,
+    "max_breakpoints_legacy_cap": 2,
+    "ephemeral_ttl_s": 300,
+    "ttl_1h_s": 3600
+  },
+  "min_cacheable_tokens": {
+    "haiku": 4096,
+    "sonnet": 1024,
+    "opus": 1024
+  },
+  "legacy_char_weights": {
+    "ascii": 0.25,
+    "non_ascii": 0.5,
+    "cjk_wide": 1.0
+  },
+  "calibrated_corpus_weights": {
+    "en": 0.3135,
+    "ru": 0.3861,
+    "arl": 0.4000,
+    "mixed_ru_code": 0.4167,
+    "code_py": 0.4237,
+    "json": 0.5208,
+    "cjk_wide": 1.0,
+    "unknown": 0.3135
+  },
+  "economics": {
+    "cache_write_5m_mult": 1.25,
+    "cache_write_1h_mult": 2.0,
+    "cache_read_mult": 0.1,
+    "break_even_calls_5m": 1.2778,
+    "break_even_calls_1h": 2.1111,
+    "switch_1h_hit_rate_lt": 0.9835,
+    "ev_variable_payload_p_gt": 0.2174,
+    "ab_repeat_window_s": 150
+  },
+  "rollout": {
+    "default_mode": "on",
+    "allowed_modes": ["off", "shadow", "canary", "on"],
+    "canary_family": "claude",
+    "kill_switch_key": "prompt_cache_rollout_mode",
+    "min_sample_window": 299,
+    "fast_burst_fail_count": 2,
+    "fast_burst_window": 20,
+    "error_rate_max": 0.01,
+    "p95_trigger_s": 7.34,
+    "p95_hard_cap_s": 7.5
+  },
+  "transport_caps": {
+    "stdio_chunk_bytes": 1024,
+    "stdio_frame_bytes": 4194304,
+    "stream_line_max_bytes": 204800
+  }
+}

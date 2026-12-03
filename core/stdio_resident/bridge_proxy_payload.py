@@ -8,13 +8,13 @@ from dataclasses import dataclass
 from typing import cast
 
 from core.chat_key import SRC_HEADER_CHAT_ID, resolve_chat_key  # pyright: ignore[reportUnknownVariableType]
-from core.native_turn_context import NativeTurnPayload
+from core.native_turn_context import NativeTurnPayload, get_current_native_payload
 from core.request_id import (
     HEADER as REQUEST_ID_HEADER,
     current_request_id,
     generate as generate_request_id,
 )
-from core.subbridge_zero_canon import REVIEW_PROFILE_HEADER, ZERO_CANON_PROFILE
+from core.subbridge_zero_canon import REVIEW_PROFILE_HEADER, ZERO_CANON_PROFILE, is_zero_canon_profile
 from core.wave2_flags import FLAG_REQUEST_ID_V2, resolved_mode
 
 CHAT_ID_HEADER = "X-DSH-Chat-Id"
@@ -123,3 +123,37 @@ def build_bridge_proxy_headers(
         out[CHAT_ID_HEADER] = valid
     _maybe_set_request_id(out)
     return out
+
+
+def sanitize_zc_native_payload(raw_native: NativeTurnPayload) -> NativeTurnPayload:
+    """Копирует текстовый контекст по allowlist, отсекая tools и session extras."""
+    # Пересобираем базовый DTO: extra_body (session_id/resume/fork_session) и состояние сабкласса
+    # не должны пересекать границу Zero-Canon.
+    return NativeTurnPayload(
+        messages=tuple(raw_native.to_messages_list()),
+        tools=(),
+        tool_choice=None,
+        prompt_cache_key=raw_native.prompt_cache_key,
+        stream_options=raw_native.to_stream_options(),
+    )
+
+
+def _zc_proxy_effort(ctx: object) -> str | None:
+    raw_eff = str(getattr(ctx, "effort", "") or "").strip()
+    return raw_eff if raw_eff and raw_eff.lower() != "default" else None
+
+
+def build_toolless_zc_proxy_options(ctx: object, profile: str) -> BridgeProxyOptions | None:
+    """Собирает опции toolless Zero-Canon с сохранением ролей native messages."""
+    if not is_zero_canon_profile(profile):
+        return None
+    effort = _zc_proxy_effort(ctx)
+    ephemeral = bool(getattr(ctx, "conversation_ephemeral", True))
+    conv_id = str(getattr(ctx, "conversation_id", "") or "").strip()
+    chat_id = conv_id if (not ephemeral and conv_id) else None
+    cache_key = str(getattr(ctx, "cache_key", "") or "").strip() or None
+    raw_native = getattr(ctx, "native_payload", None) or get_current_native_payload()
+    native = sanitize_zc_native_payload(raw_native) if raw_native is not None else None
+    return BridgeProxyOptions(
+        reasoning_effort=effort, chat_id=chat_id, prompt_cache_key=cache_key, native_payload=native
+    )
