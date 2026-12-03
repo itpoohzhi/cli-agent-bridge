@@ -136,7 +136,7 @@ def _start_thread(s: ProtocolState, p: JsonMap) -> TransitionResult:
     rid, zc = s.next_request_id, bool(p.get("zero_canon", s.zero_canon))
     st = bool(p.get("suppress_tools", p.get("emulate_tools", s.suppress_tools)))
     model, cwd = _str(p.get("model")), _str(p.get("cwd"))
-    service_tier = _str(p.get("service_tier")) or _str(p.get("serviceTier"))
+    service_tier = cst.validate_wire_service_tier(p.get("service_tier") or p.get("serviceTier"), allow_default=False)
     params: dict[str, object] = {"ephemeral": bool(p.get("ephemeral", True))}
     if model is not None:
         params["model"] = model
@@ -165,7 +165,8 @@ def _start_turn(s: ProtocolState, p: JsonMap) -> TransitionResult:
     items: list[object] = list(cast(list[object], raw_in)) if isinstance(raw_in, list) else [{"type": "text", "text": str(p.get("prompt", ""))}]
     model, effort = _str(p.get("model")) or s.requested_model, _str(p.get("effort")) or s.requested_effort
     wire_tier, next_tier = cst.resolve_turn_wire_tier(
-        _str(p.get("service_tier")) or _str(p.get("serviceTier")), s.requested_service_tier, model=model, current_model=s.requested_model,
+        p.get("service_tier") or p.get("serviceTier"), s.requested_service_tier,
+        model=model, current_model=s.requested_model, policy_resolved=bool(p.get("service_tier_resolved", False)),
     )
     params: dict[str, object] = {"threadId": s.thread_id, "input": items}
     if model is not None:
@@ -230,14 +231,19 @@ def _on_turn_response(s: ProtocolState, frame: JsonMap) -> TransitionResult:
         return replace(s, interrupt_request_id=None), ()
     if fid != s.pending_request_id:
         return s, ()
-    bound = _extract_id(_as_map(frame.get("result")), "turn", "turnId") or s.turn_id
-    return replace(s, pending_request_id=None, turn_id=bound), (ProtocolEffect(EffectKind.EMIT_TURN_ACK, {"thread_id": s.thread_id, "turn_id": bound}),)
+    res = _as_map(frame.get("result"))
+    bound = _extract_id(res, "turn", "turnId") or s.turn_id
+    obs_tier = _str(res.get("serviceTier")) if res is not None else None
+    actual_tier = obs_tier or s.actual_service_tier
+    return replace(s, pending_request_id=None, turn_id=bound, actual_service_tier=actual_tier), (ProtocolEffect(EffectKind.EMIT_TURN_ACK, {"thread_id": s.thread_id, "turn_id": bound}),)
 
 
 def _on_turn_completed(s: ProtocolState, p: JsonMap) -> TransitionResult:
     turn = _as_map(p.get("turn"))
     if turn is None or p.get("threadId") != s.thread_id or s.turn_id is None or turn.get("id") != s.turn_id:
         return s, ()
+    obs_tier = _str(turn.get("serviceTier")) or _str(p.get("serviceTier"))
+    s = replace(s, actual_service_tier=obs_tier) if obs_tier is not None else s
     status = turn.get("status")
     if status == "completed":
         return _term(s, ProtocolPhase.COMPLETED, "completed")

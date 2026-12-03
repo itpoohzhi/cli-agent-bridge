@@ -14,7 +14,7 @@ _FALSY: Final[frozenset[str]] = frozenset({"0", "false", "no", "off", "disabled"
 _RESET_TIERS: Final[frozenset[str]] = frozenset({"default", "standard", "off", "none", "disabled"})
 VALID_ACTIVE_SERVICE_TIERS: Final[frozenset[str]] = frozenset({"fast", "priority"})
 
-# Business promo until 2026-12-31: Fast uses included Business quota at Standard rate.
+# Bridge-local default for Business Fast promo (active until 2026-12-31, review reminder set).
 # Applied strictly per-model to gpt-6.1-terra; gpt-6.1-sol stays on default until G-1 PoC.
 DEFAULT_MODEL_SERVICE_TIERS: Final[Mapping[str, str]] = MappingProxyType({"gpt-6.1-terra": "fast"})
 
@@ -37,7 +37,7 @@ def effective_env_for_service_tier(ctx_env: Mapping[str, str] | None) -> Mapping
 
 
 def is_service_tier_enabled(env: Mapping[str, str] | None = None) -> bool:
-    """Default-on per-model serviceTier policy; kill-switch via 0/false/no/off/disabled."""
+    """Global kill-switch for active Codex serviceTier (default ON; 0/false/no/off/disabled = OFF)."""
     raw = _env_source(env).get(SERVICE_TIER_ENABLED_ENV)
     if raw is None or not raw.strip():
         return True
@@ -45,7 +45,7 @@ def is_service_tier_enabled(env: Mapping[str, str] | None = None) -> bool:
 
 
 def _normalize_tier(raw: object) -> tuple[str | None, bool]:
-    """Return `(tier_or_none, recognized)`. Unrecognized tiers fail-closed to `(None, False)`."""
+    """Return `(tier_or_none, recognized)`. Unrecognized values fail-closed to `(None, False)`."""
     if not isinstance(raw, str):
         return None, False
     cleaned = raw.strip().lower()
@@ -56,6 +56,16 @@ def _normalize_tier(raw: object) -> tuple[str | None, bool]:
     if cleaned in _RESET_TIERS:
         return None, True
     return None, False
+
+
+def validate_wire_service_tier(raw: object, *, allow_default: bool = False) -> str | None:
+    """Fail-closed wire validator used at FSM boundary: allows only fast/priority (and default if requested)."""
+    tier, recognized = _normalize_tier(raw)
+    if not recognized:
+        return None
+    if tier is not None:
+        return tier
+    return "default" if allow_default else None
 
 
 def parse_model_service_tiers(env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -88,12 +98,12 @@ def parse_model_service_tiers(env: Mapping[str, str] | None = None) -> dict[str,
 def resolve_codex_service_tier(
     model: object, *, explicit: object = None, env: Mapping[str, str] | None = None
 ) -> str | None:
-    """Resolve active Codex `serviceTier` (`fast`/`priority`) or `None` (use server default)."""
+    """Resolve active Codex `serviceTier` (`fast`/`priority`) or `None`. Global kill-switch wins first."""
+    if not is_service_tier_enabled(env):
+        return None
     explicit_tier, explicit_recognized = _normalize_tier(explicit)
     if explicit_recognized:
         return explicit_tier
-    if not is_service_tier_enabled(env):
-        return None
     if not isinstance(model, str):
         return None
     norm_model = model.strip().lower()
@@ -103,17 +113,22 @@ def resolve_codex_service_tier(
 
 
 def resolve_turn_wire_tier(
-    raw_tier: str | None,
+    raw_tier: object,
     current_tier: str | None,
     *,
     model: str | None,
     current_model: str | None,
+    policy_resolved: bool = False,
 ) -> tuple[str | None, str | None]:
-    """Return `(wire_tier, next_state_tier)` for `turn/start`, resetting to `'default'` on model switch."""
-    if raw_tier is not None:
-        return raw_tier, (None if raw_tier == "default" else raw_tier)
-    if current_tier not in (None, "default") and model != current_model:
-        return "default", None
+    """Return `(wire_tier, next_state_tier)` for `turn/start`, fail-closed and safe on warm-thread reset."""
+    validated = validate_wire_service_tier(raw_tier, allow_default=True)
+    active_prev = current_tier not in (None, "default")
+    if validated == "default":
+        return ("default", None) if active_prev else (None, None)
+    if validated is not None:
+        return validated, validated
+    if policy_resolved or model != current_model:
+        return ("default", None) if active_prev else (None, None)
     return current_tier, current_tier
 
 
@@ -123,11 +138,12 @@ def enrich_service_tier_params(
     explicit: object = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
-    """Attach validated `service_tier` when active for `params['model']`; omit otherwise."""
+    """Attach validated `service_tier` + `service_tier_resolved=True` so FSM resets warm threads when disabled."""
     out = dict(params)
     raw_explicit = explicit if explicit is not None else out.get("service_tier", out.get("serviceTier"))
     _ = out.pop("serviceTier", None)
     tier = resolve_codex_service_tier(out.get("model"), explicit=raw_explicit, env=env)
+    out["service_tier_resolved"] = True
     if tier is not None:
         out["service_tier"] = tier
     else:
