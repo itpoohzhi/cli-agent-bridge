@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar, cast, override
 
+from core.claude_effort import normalize_claude_cli_effort
 from core.claude_zero_canon import (
     CLAUDE_PRESERVED_CA_FILES,
     build_claude_zero_canon_env,
@@ -25,7 +26,13 @@ from core.stdio_resident.protocol_driver import (
     StreamJsonDriver,
 )
 from core.stdio_resident.usage_extract import extract_claude_usage
-from core.zero_canon_fs import ensure_private_dir, sanitize_zero_canon_env, write_atomic_0600, write_atomic_text_0600
+from core.zero_canon_fs import (
+    ensure_private_dir,
+    sanitize_zero_canon_env,
+    should_exclude_dynamic_system_prompt_sections,
+    write_atomic_0600,
+    write_atomic_text_0600,
+)
 
 
 class ClaudeStreamJsonDriver(StreamJsonDriver):
@@ -150,7 +157,9 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
 
     def build_zero_canon_argv(self, argv: list[str], model: str = "", effort: str = "") -> list[str]:
         """Fail-closed: отвергает запрещённые флаги (вкл. -c/-r) и вставляет Zero-Canon до `--`."""
-        zc_flags = build_claude_zero_canon_flags()
+        zc_flags = build_claude_zero_canon_flags(
+            exclude_dynamic_system_prompt_sections=should_exclude_dynamic_system_prompt_sections()
+        )
         value_flags = frozenset({"--tools", "--setting-sources"})
         bool_flags = frozenset({"--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"})
         if "--" in argv:
@@ -177,6 +186,8 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
         if forbidden:
             raise ValueError(f"forbidden_claude_zero_canon_flags:{','.join(forbidden)}")
         cleaned.extend(zc_flags)
+        if effort.strip().lower() in ("off", "none"):
+            effort = normalize_claude_cli_effort(effort, model)
         for flag, value in (("--model", model), ("--effort", effort)):
             if value and value != "default" and not self._has_flag(cleaned, flag):
                 cleaned.extend((flag, value))

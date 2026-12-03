@@ -54,7 +54,7 @@ aliases:
   claude-sonnet-5-5-max: {backend_id: claude-sonnet-5-5, backend: claude-p, effort: max}
   claude-opus-5-5-medium: {backend_id: claude-opus-5-5, backend: claude-p, effort: medium}
   claude-opus-5-5-high: {backend_id: claude-opus-5-5, backend: claude-p, effort: high}
-  claude-haiku-5-5-low: {backend_id: claude-haiku-5-5, backend: opencode-go-claude, effort: low}
+  claude-haiku-5-5-low: {backend_id: claude-haiku-5-5, backend: claude-p, effort: low}
   kimi-k3.1-pro-flex-high: {backend_id: kimi-k3.1-pro-flex, backend: neuralwatt-flex, effort: high}
   kimi-k3.1-pro-flex-max: {backend_id: kimi-k3.1-pro-flex, backend: neuralwatt-flex, effort: max}
   deepseek-v4.1-flash-flex-off: {backend_id: deepseek-v4.1-flash-flex, backend: neuralwatt-flex, effort: 'off'}

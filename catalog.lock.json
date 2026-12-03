@@ -1,15 +1,15 @@
 {
-  "compiled_at": "2026-12-03T10:05:22+0300",
+  "compiled_at": "2026-12-03T10:19:03+0300",
   "compiler_version": 1,
-  "fleet_sha256": "51fa3a9386fef3b684cc9162227e8a6905381f43d8b7cdcfa8bbd7f8ed5c2c52",
+  "fleet_sha256": "920ccef18cdde6e922160a168ed9723475d2f7cadcf8a05d34205bc3160fcc08",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
-      "_fleet.yaml": "ee24fdb8ed806362687bb6b3b04c4aa7eb89ceecdb31dcbd1bec0b746d17acf6",
+      "_fleet.yaml": "c562ac02fb4013fe38d4cab99ac1997c0cdd78a91fca277eeb89eea40d9c3014",
       "agy-passthrough.yaml": "7a05b980065274efc347c8c7b6bcce95c58a01954ac4b53083ab840d0118915f",
       "agy.yaml": "b469a3321a89a32e65a219c0de5e924ed77bf4b5a6000561b25a5e4523a06917",
       "claude-p-bridge-http.yaml": "f3335d9ff465dd5790961de7db88f4ad520d8142a075766818952876db4d9a88",
-      "claude-p.yaml": "8ac948e1049b2ca703b010f4f54a5bec01d334caf75fd805f54fef47561246f7",
+      "claude-p.yaml": "f571dab6292034634dee4e1519594af2195c5697b2b17e646ba4f7f416e24416",
       "cloudru.yaml": "0206cdabe31649ca6cd00a9f267e8c387732fd1e3b6e2de3c36cb458fecdc167",
       "codex.yaml": "66f333ec768e0b8f926340f8e3144ed286a1e274dcb2b2694995c3035b6ae6dd",
       "dashscope-intl-k2.yaml": "a2094274c6e68140707cff55ebe2a5a9900251935e8cfe96319103e397392fc9",
@@ -24,14 +24,14 @@
       "neuralwatt.yaml": "718ce5d991aa132a26412584a95f94047e25424ce15bc73f3b7516cdaaa2ead2",
       "openai-key-2.yaml": "5560148e271de6a80d18dc9fb3da15ed4de3d443bb54d809efc09c912557026d",
       "openai-key-3.yaml": "7474cbd5cb076fbde24a87966b1d50a54c854f468e2ff139b7b1deb9fb295894",
-      "opencode-go-claude.yaml": "0630809fc9de6cddad2bdca35fd666b0770bb46843d12735e98a2c93ed112c03",
+      "opencode-go-claude.yaml": "53a54fa5842ee6e074d906e4ff9e968f1e06735d416435607f63b25c43ab295b",
       "opencode-go-sub1.yaml": "cfec5e987e81f50f9e2f1db08296d7b39ce6a91c53f1ff09d52f34a31a2d9913",
       "opencode-go-sub2.yaml": "a0a9a852f7751c54d875ebb71e526a585b263e85bebd9cb9d2533f3fdb5faea7",
       "opencode-go.yaml": "5faca84497281e59615f413e09d05d0e41d3b2f7d00dd8184f72fad97b5cb552",
       "opencode-resident.yaml": "1e5de215d4a21aaaa3141f8d39fbd7fcc1fe4a71359e8b623d2a3e972ee1084b",
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636"
     },
-    "manifests_sha256": "12ac33fd2b8308ccacf63f4eb517c33015e84aa3f39dfcf87d20ca70ea5d365f"
+    "manifests_sha256": "1b221272e4673237e5ec0c7707cf2cdb91d7db09a668ea80d6da5d3fdd71500b"
   },
   "models": {
     "beam-free": {
@@ -61,10 +61,10 @@
     "claude-haiku-5-5": {
       "alternates": [
         {
-          "provider": "claude-p"
+          "provider": "claude-p-bridge-http"
         },
         {
-          "provider": "claude-p-bridge-http"
+          "provider": "opencode-go-claude"
         }
       ],
       "efforts_proven": [],
@@ -72,9 +72,9 @@
       "family_source": "owned_by",
       "history": [],
       "in_fleet": true,
-      "provider": "opencode-go-claude",
+      "provider": "claude-p",
       "quorum_eligible": false,
-      "quota_group": "opencode-go-claude",
+      "quota_group": "anthropic-claude",
       "status": "quarantine"
     },
     "claude-opus-5-5": {

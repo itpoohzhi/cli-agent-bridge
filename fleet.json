@@ -259,7 +259,7 @@
     },
     "claude-haiku-5-5-low": {
       "backend_id": "claude-haiku-5-5",
-      "backend": "opencode-go-claude",
+      "backend": "claude-p",
       "effort": "low"
     },
     "kimi-k3.1-pro-flex-high": {
@@ -1560,6 +1560,52 @@
       }
     },
     {
+      "id": "claude-haiku-5-5",
+      "backend": "claude-p",
+      "name": "Claude Haiku 5.5 (Claude-p bridge)",
+      "efforts": [
+        "off",
+        "low",
+        "medium",
+        "high"
+      ],
+      "default_effort": "low",
+      "context_window": 1000000,
+      "max_tokens": 128000,
+      "images": {
+        "status": "unverified"
+      },
+      "routing": {
+        "algorithm": "weighted-sha256-v1",
+        "enabled": true,
+        "catalog_hash": "a3f47ee2ec963cf44b9c4d559858c2e78b28961ee375ddbc07faabf7e9e7402d",
+        "legacy_backend": "claude-p",
+        "disabled_backend": "claude-p",
+        "routes": [
+          {
+            "route_id": "claude-p",
+            "backend": "claude-p",
+            "weight": 100,
+            "priority": 10,
+            "max_tokens": 128000
+          },
+          {
+            "route_id": "claude-p-bridge-http",
+            "backend": "claude-p-bridge-http",
+            "weight": 0,
+            "priority": 15
+          },
+          {
+            "route_id": "opencode-go-claude",
+            "backend": "opencode-go-claude",
+            "weight": 0,
+            "priority": 15,
+            "max_tokens": 128000
+          }
+        ]
+      }
+    },
+    {
       "id": "claude-opus-5-5",
       "backend": "claude-p",
       "name": "Claude Opus 5.5 (Claude-p bridge)",
@@ -1577,7 +1623,7 @@
       "routing": {
         "algorithm": "weighted-sha256-v1",
         "enabled": true,
-        "catalog_hash": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "catalog_hash": "a3f47ee2ec963cf44b9c4d559858c2e78b28961ee375ddbc07faabf7e9e7402d",
         "legacy_backend": "claude-p",
         "disabled_backend": "claude-p",
         "routes": [
@@ -1591,7 +1637,7 @@
           {
             "route_id": "claude-p",
             "backend": "claude-p",
-            "weight": 0,
+            "weight": 100,
             "priority": 10,
             "max_tokens": 128000
           }
@@ -1617,7 +1663,7 @@
       "routing": {
         "algorithm": "weighted-sha256-v1",
         "enabled": true,
-        "catalog_hash": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "catalog_hash": "a3f47ee2ec963cf44b9c4d559858c2e78b28961ee375ddbc07faabf7e9e7402d",
         "legacy_backend": "claude-p",
         "disabled_backend": "claude-p",
         "routes": [
@@ -1631,7 +1677,7 @@
           {
             "route_id": "claude-p",
             "backend": "claude-p",
-            "weight": 0,
+            "weight": 100,
             "priority": 10,
             "max_tokens": 128000
           },
@@ -1965,52 +2011,6 @@
       "max_tokens": 131072,
       "images": {
         "status": "unverified"
-      }
-    },
-    {
-      "id": "claude-haiku-5-5",
-      "backend": "opencode-go-claude",
-      "name": "Claude Haiku 5.5 (OpenCode Go georouter)",
-      "efforts": [
-        "off",
-        "low",
-        "medium",
-        "high"
-      ],
-      "default_effort": "low",
-      "context_window": 1000000,
-      "max_tokens": 128000,
-      "images": {
-        "status": "unverified"
-      },
-      "routing": {
-        "algorithm": "weighted-sha256-v1",
-        "enabled": true,
-        "catalog_hash": "62ec7d99822503e8d463871b583316dce26e4856bf9c6f37e351a8887e989af5",
-        "legacy_backend": "opencode-go-claude",
-        "disabled_backend": "claude-p",
-        "routes": [
-          {
-            "route_id": "claude-p",
-            "backend": "claude-p",
-            "weight": 0,
-            "priority": 10,
-            "max_tokens": 128000
-          },
-          {
-            "route_id": "claude-p-bridge-http",
-            "backend": "claude-p-bridge-http",
-            "weight": 0,
-            "priority": 15
-          },
-          {
-            "route_id": "opencode-go-claude",
-            "backend": "opencode-go-claude",
-            "weight": 100,
-            "priority": 15,
-            "max_tokens": 128000
-          }
-        ]
       }
     },
     {
