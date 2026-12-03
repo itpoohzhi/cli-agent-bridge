@@ -217,6 +217,8 @@ def test_agy_timeout_boundaries() -> None:
     from core.resident_identity import ResidentRequestError
 
     assert AgyStreamJsonDriver.validate_timeout({"print_timeout": 0}) == 30
+    assert AgyStreamJsonDriver.validate_timeout({"safety_cap_s": 3600}) == 3600
+    assert AgyStreamJsonDriver.validate_timeout({"idle_timeout_s": 60}) == 60
     assert AgyStreamJsonDriver.validate_timeout({"print_timeout": 86400}) == 86400
     with pytest.raises(ResidentRequestError):
         _ = AgyStreamJsonDriver.validate_timeout({"print_timeout": 86400.1})
