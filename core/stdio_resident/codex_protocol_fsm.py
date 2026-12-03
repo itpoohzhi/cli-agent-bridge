@@ -1,4 +1,4 @@
-"""Pure zero-I/O protocol FSM for Codex app-server v2 (0.171.0-alpha.13)."""
+"""Pure zero-I/O protocol FSM for Codex app-server v2 (0.173.0)."""
 
 from __future__ import annotations
 
@@ -60,6 +60,7 @@ class ProtocolState:
     error_code: str | None = None
     error_message: str | None = None
     pending_utf8: bytes = b""
+    retry_errors_seen: int = 0
 
 
 TransitionResult: TypeAlias = tuple[ProtocolState, tuple[ProtocolEffect, ...]]
@@ -93,12 +94,12 @@ def _rpc(method: str, params: JsonMap, rid: int | None = None) -> ProtocolEffect
 
 
 def _fail(s: ProtocolState, code: str, msg: str) -> TransitionResult:
-    nxt = replace(s, phase=ProtocolPhase.FAILED, pending_request_id=None, interrupt_request_id=None, error_code=code, error_message=msg)
+    nxt = replace(s, phase=ProtocolPhase.FAILED, pending_request_id=None, interrupt_request_id=None, error_code=code, error_message=msg, retry_errors_seen=0)
     return nxt, (ProtocolEffect(EffectKind.EMIT_ERROR, {"code": code, "message": msg}),)
 
 
 def _term(s: ProtocolState, phase: ProtocolPhase, status: str, bump: bool = False) -> TransitionResult:
-    nxt = replace(s, phase=phase, epoch=s.epoch + int(bump), pending_request_id=None, interrupt_request_id=None)
+    nxt = replace(s, phase=phase, epoch=s.epoch + int(bump), pending_request_id=None, interrupt_request_id=None, retry_errors_seen=0)
     return nxt, (ProtocolEffect(EffectKind.EMIT_TERMINAL, {"status": status, "thread_id": s.thread_id, "turn_id": s.turn_id}),)
 
 
@@ -166,7 +167,7 @@ def _start_turn(s: ProtocolState, p: JsonMap) -> TransitionResult:
         params["approvalPolicy"], params["sandboxPolicy"] = "never", {"type": "readOnly", "networkAccess": False}
     nxt = replace(
         s, phase=ProtocolPhase.TURN_ACTIVE, epoch=s.epoch + 1, pending_request_id=rid, interrupt_request_id=None,
-        next_request_id=rid + 1, turn_id=None, zero_canon=zc, suppress_tools=st, requested_model=model, requested_effort=effort, error_code=None, error_message=None,
+        next_request_id=rid + 1, turn_id=None, zero_canon=zc, suppress_tools=st, requested_model=model, requested_effort=effort, error_code=None, error_message=None, retry_errors_seen=0,
     )
     return nxt, (_rpc("turn/start", params, rid),)
 
@@ -183,7 +184,7 @@ def _cancel_turn(s: ProtocolState, _p: JsonMap) -> TransitionResult:
 def _advance_epoch(s: ProtocolState, _p: JsonMap) -> TransitionResult:
     active = s.phase in _TURN_PHASES or s.phase is ProtocolPhase.TURN_ACTIVE
     phase = ProtocolPhase.THREAD_READY if active and s.thread_id else s.phase
-    return replace(s, phase=phase, epoch=s.epoch + 1, turn_id=None, pending_request_id=None, interrupt_request_id=None), ()
+    return replace(s, phase=phase, epoch=s.epoch + 1, turn_id=None, pending_request_id=None, interrupt_request_id=None, retry_errors_seen=0), ()
 
 
 def _on_handshake_frame(s: ProtocolState, frame: JsonMap) -> TransitionResult:
@@ -255,8 +256,15 @@ def _on_turn_notification(s: ProtocolState, method: str, p: JsonMap) -> Transiti
     if method in _DELTAS:
         return _on_delta(s, _DELTAS[method], p)
     if method == "error":
-        if p.get("threadId") not in (None, s.thread_id) or (p.get("willRetry") is True and rle.ignore_retry(p.get("error"))):
+        if p.get("threadId") not in (None, s.thread_id):
             return s, ()
+        if p.get("willRetry") is True and rle.ignore_retry(p.get("error")):
+            seen = s.retry_errors_seen + 1
+            max_retries = rle.will_retry_max_count()
+            if max_retries > 0 and seen > max_retries:
+                msg = _err(p.get("error"), "upstream err")
+                return _fail(s, "resident_protocol_failed", f"{msg} (willRetry limit {max_retries} exceeded)")
+            return replace(s, retry_errors_seen=seen), ()
         return _fail(s, "resident_protocol_failed", _err(p.get("error"), "upstream err"))
     if (s.zero_canon or s.suppress_tools) and _is_tool_event(method, p) and p.get("threadId") in (None, s.thread_id):
         code = "zero_canon_tool_event_forbidden" if s.zero_canon else "builtin_tool_event_forbidden"

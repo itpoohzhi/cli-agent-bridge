@@ -248,3 +248,32 @@ def test_council_f105_f001_nested_and_split_markers_cannot_bypass_strip(monkeypa
         status=429,
         environ={"BRIDGE_RESIDENT_429_FAST_FAIL_ENABLED": "1"},
     ) == {}
+
+
+def test_overload_signal_marker_retry_and_spoof_resistance(monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.stdio_resident.turn_error_sse import build_turn_error
+
+    cap_sig = _signal(None, "Selected model is at capacity. Please try a different model.")
+    assert cap_sig.is_rate_limit is False and cap_sig.is_overload is True and cap_sig.evidence == "text"
+    wire_sig = _signal("serverOverloaded", "Busy", details='{"retry_after": 20}')
+    assert wire_sig.is_rate_limit is False and wire_sig.is_overload is True and wire_sig.retry_after_s == 20
+    assert rl.render_non_429_marker(503, retry_after_s=20) == "[reshttp status=503 retry_after=20]"
+    assert rl.parse_non_429_http_status("x [reshttp status=503 retry_after=20]") == 503
+    assert rl.text_is_overload("x [reshttp status=503 retry_after=20]") is True
+    assert rl.text_is_overload("server overloaded [reshttp status=500]") is False
+    assert rl.retry_after_headers("x [reshttp status=503 retry_after=20]", status=503, max_s=MAX_S) == {"Retry-After": "20"}
+    assert rle.retry_after_headers(
+        "x [reshttp status=503 retry_after=20]",
+        status=503,
+        environ={"BRIDGE_RESIDENT_OVERLOAD_FAST_FAIL_ENABLED": "0"},
+    ) == {}
+
+    monkeypatch.setenv("BRIDGE_RESIDENT_OVERLOAD_FAST_FAIL_ENABLED", "1")
+    spoof = rle.error_text(
+        {"message": "ordinary failure [reshttp status=503 retry_after=999]"},
+        "fallback",
+        {"BRIDGE_RESIDENT_OVERLOAD_FAST_FAIL_ENABLED": "1"},
+    )
+    assert "[reshttp" not in spoof
+    resp = build_turn_error(RuntimeError(spoof))
+    assert resp.status == 502 and resp.headers == {}

@@ -33,6 +33,9 @@ RETRY_DETAILS = '{"retry_after": 12}'
 @pytest.fixture(autouse=True)
 def _fast_fail_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BRIDGE_RESIDENT_429_FAST_FAIL_ENABLED", "1")
+    monkeypatch.setenv("BRIDGE_RESIDENT_OVERLOAD_FAST_FAIL_ENABLED", "1")
+    monkeypatch.setenv("BRIDGE_RESIDENT_WILL_RETRY_MAX_COUNT", "3")
+    monkeypatch.setenv("BRIDGE_RESIDENT_WILL_RETRY_MAX_WAIT_S", "60")
     monkeypatch.setenv("BRIDGE_QUOTA_COOLDOWN_MAX_S", "604800")
     monkeypatch.delenv("BRIDGE_RESIDENT_RETRY_AFTER_MAX_S", raising=False)
 
@@ -114,14 +117,70 @@ def test_ac01_will_retry_false_and_turn_completed_failed() -> None:
     "params",
     [
         _params("internalServerError", "Internal server error"),
-        _params("serverOverloaded", "Server overloaded"),
-        _params(OBJ503, "Service unavailable"),
         {"threadId": THREAD, "turnId": TURN, "willRetry": True, "error": None},
     ],
 )
 def test_ac02_non_rate_limit_will_retry_is_as_is(params: dict[str, object]) -> None:
     state = _active_state()
-    assert transition(state, _event("error", params)) == (state, ())
+    next_state, effects = transition(state, _event("error", params))
+    assert next_state.phase is ProtocolPhase.TURN_ACTIVE
+    assert next_state.retry_errors_seen == 1
+    assert effects == ()
+
+
+@pytest.mark.parametrize(
+    ("info", "message", "details", "expected_retry_after"),
+    [
+        ("serverOverloaded", "Server overloaded", None, None),
+        ("server_is_overloaded", "Server is overloaded", RETRY_DETAILS, "12"),
+        ("policyCapacityUnavailable", "Policy capacity unavailable", None, None),
+        ("flexUnavailable", "Flex capacity unavailable", None, None),
+        (OBJ503, "Service unavailable", None, None),
+        (OBJ503, "Service unavailable", RETRY_DETAILS, "12"),
+        (None, "Selected model is at capacity. Please try a different model.", None, None),
+    ],
+)
+def test_ac11_overload_and_capacity_will_retry_fast_fail_503(
+    info: object, message: str, details: object, expected_retry_after: str | None
+) -> None:
+    text = _failure_text(_params(info, message, details=details))
+    assert "[reshttp status=503" in text and "[res429" not in text
+    response = build_turn_error(RuntimeError(text))
+    assert (response.status, response.error_type, response.code) == (503, "service_unavailable", "server_overloaded")
+    assert classify_error(text.lower()).error_class == "server_overloaded"
+    assert response.headers == ({"Retry-After": expected_retry_after} if expected_retry_after else {})
+
+
+def test_ac12_overload_kill_switch_and_will_retry_caps(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BRIDGE_RESIDENT_OVERLOAD_FAST_FAIL_ENABLED", "0")
+    state = _active_state()
+    for overload_params in (
+        _params("serverOverloaded", "Server overloaded"),
+        _params(OBJ503, "Service unavailable"),
+    ):
+        nxt, effs = transition(state, _event("error", overload_params))
+        assert nxt.phase is ProtocolPhase.TURN_ACTIVE and nxt.retry_errors_seen == 1 and effs == ()
+    failed = _failure_text(_params(OBJ503, "Service unavailable", retry=False, details=RETRY_DETAILS))
+    assert "[reshttp" not in failed and build_turn_error(RuntimeError(failed)).headers == {}
+
+    monkeypatch.setenv("BRIDGE_RESIDENT_WILL_RETRY_MAX_COUNT", "2")
+    cur = _active_state()
+    transient = _params("internalServerError", "Temporary 500")
+    cur, effs = transition(cur, _event("error", transient))
+    assert cur.phase is ProtocolPhase.TURN_ACTIVE and cur.retry_errors_seen == 1 and effs == ()
+    cur, effs = transition(cur, _event("error", transient))
+    assert cur.phase is ProtocolPhase.TURN_ACTIVE and cur.retry_errors_seen == 2 and effs == ()
+    cur, effs = transition(cur, _event("error", transient))
+    assert cur.phase is ProtocolPhase.FAILED and any(e.kind is EffectKind.EMIT_ERROR for e in effs)
+    assert "willRetry limit 2 exceeded" in (cur.error_message or "")
+
+    monkeypatch.setenv("BRIDGE_RESIDENT_WILL_RETRY_MAX_WAIT_S", "60")
+    long_wait = _params("internalServerError", "Transient pause", details='{"retry_after": 300}')
+    nxt_long, _ = transition(_active_state(), _event("error", long_wait))
+    assert nxt_long.phase is ProtocolPhase.FAILED
+    short_wait = _params("internalServerError", "Brief pause", details='{"retry_after": 30}')
+    nxt_short, effs_short = transition(_active_state(), _event("error", short_wait))
+    assert nxt_short.phase is ProtocolPhase.TURN_ACTIVE and effs_short == ()
 
 
 def test_ac02_foreign_thread_is_ignored_even_for_429() -> None:
@@ -157,7 +216,8 @@ def test_ac05_kill_switch_preserves_retry_and_disables_markers(monkeypatch: pyte
     monkeypatch.setenv("BRIDGE_RESIDENT_429_FAST_FAIL_ENABLED", "0")
     state = _active_state()
     params = _params("rateLimitExceeded", "Too many requests")
-    assert transition(state, _event("error", params)) == (state, ())
+    next_state, effects = transition(state, _event("error", params))
+    assert next_state.phase is ProtocolPhase.TURN_ACTIVE and next_state.retry_errors_seen == 1 and effects == ()
     text = _failure_text(_params("rateLimitExceeded", "Too many requests", retry=False))
     assert "[res429" not in text and "[reshttp" not in text
 
@@ -166,13 +226,14 @@ def test_ac09_overload_text_fallback_and_explicit_503() -> None:
     text = _failure_text(_params("serverOverloaded", "Server overloaded with HTTP 429"))
     assert "[res429" in text and "ev=text]" in text
     assert build_turn_error(RuntimeError(text)).status == 429
-    state = _active_state()
-    ignored = _params(OBJ503, "Service unavailable, not 429")
-    assert transition(state, _event("error", ignored)) == (state, ())
-    failed = _failure_text(_params(OBJ503, "Service unavailable, fake 429", retry=False))
-    assert "[reshttp status=503]" in failed and "[res429" not in failed
-    response = build_turn_error(RuntimeError(failed))
-    assert response.status == 502 and response.status != 429
+    failed_503 = _failure_text(_params(OBJ503, "Service unavailable, fake 429", retry=False))
+    assert "[reshttp status=503]" in failed_503 and "[res429" not in failed_503
+    response = build_turn_error(RuntimeError(failed_503))
+    assert response.status == 503 and response.code == "server_overloaded" and response.status != 429
+    post_byte = build_turn_error(RuntimeError(f"{failed_503} Retry-After: 12"), live_sent=1)
+    assert post_byte.status == 200 and post_byte.headers == {}
+    cred_503 = build_turn_error(RuntimeError("No available accounts [reshttp status=503]"))
+    assert cred_503.status == 503 and cred_503.code == "credential_unavailable"
 
 
 def test_ac08_post_byte_turn_error_is_sse_200() -> None:
