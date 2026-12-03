@@ -14,6 +14,7 @@ from adapters.passthrough_adapter import (
     _stream_error_info,
     sanitize_choice_calls,
 )
+from core.tool_emulation import LiveParserError
 from tests.unit._passthrough_tool_branches import (
     EMULATE_SPEC,
     FORBID_SPEC,
@@ -134,6 +135,33 @@ def test_off_empty_reasoning_string_is_consumed_and_omitted() -> None:
 def test_off_non_string_reasoning_is_left_untouched(value: Any) -> None:
     text = _ResponseText(OFF_SPEC, None, True)
     assert text.feed({"reasoning_content": value}) == {"reasoning_content": value}
+
+
+THINK_OPEN = "\x3cthink>"
+THINK_CLOSE = "\x3c/think>"
+
+
+def test_off_text_unclosed_reasoning_tag_never_raises() -> None:
+    text = _ResponseText(OFF_SPEC, None, True)
+    assert text.feed({"content": THINK_OPEN + "plan"}) == {
+        "reasoning_content": "plan"
+    }
+    assert text.finish() == {}
+
+
+def test_off_text_orphan_reasoning_close_never_raises() -> None:
+    text = _ResponseText(OFF_SPEC, None, True)
+    source = "a " + THINK_CLOSE + " b"
+    result = text.feed({"content": source})
+    tail = text.finish()
+    assert result.get("content", "") + tail.get("content", "") == source
+
+
+def test_forbid_stays_fail_closed_on_unclosed_reasoning_tag() -> None:
+    text = _ResponseText(FORBID_SPEC, None, True)
+    text.feed({"content": THINK_OPEN + "plan"})
+    with pytest.raises(LiveParserError, match="unclosed reasoning tag"):
+        text.finish()
 
 
 def test_emulate_without_parser_returns_a_copy_unchanged() -> None:

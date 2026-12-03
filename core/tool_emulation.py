@@ -1345,6 +1345,8 @@ class StreamNormalizer:
 
     def _apply_mode_spec(self, mode_spec: NormalizerModeSpec) -> None:
         active = mode_spec.mode is not ToolMode.OFF or mode_spec.policy is ToollessTagPolicy.ERROR
+        # OFF+TEXT: единственный туллесс-режим без fail-closed (REQ-P3-003).
+        self._toolless_text = not active
         self._reject_tools = active and mode_spec.mode is not ToolMode.EMULATE
         # EMULATE+strict_live тоже fail-closed: голый конверт вне <tool_call> — утечка.
         self._reject_envelopes = self._reject_tools or (active and self.strict_live)
@@ -1569,6 +1571,8 @@ class StreamNormalizer:
                 self._parser._buf = ""
 
     def _handle_orphan_tag(self, literal: str, tag: str) -> bool | None:
+        if tag and self._toolless_text and not self.strict_live:
+            return None  # OFF+TEXT: одинокий закрывающий тег рассуждения остаётся литералом
         ev = _tpcp.PostCallEvent.ORPHAN_TOOL_CLOSE if literal == TOOL_CALL_CLOSE else (
             _tpcp.PostCallEvent.ORPHAN_REASONING_CLOSE if tag else _tpcp.PostCallEvent.ORPHAN_OTHER_SERVICE_TAG
         )
@@ -1613,7 +1617,11 @@ class StreamNormalizer:
         found = [i for i in (idx_open, idx_close) if i != -1]
         if not found:
             if final:
-                raise LiveParserError("unclosed reasoning tag")
+                if self.strict_live or not self._toolless_text:
+                    raise LiveParserError("unclosed reasoning tag")
+                self._emit_reasoning(self._buf)
+                self._buf, self._state, self._tag, self._depth = "", "text", "", 0
+                return False
             keep = self._partial_prefix_len((open_lit, close_lit))
             if keep:
                 self._emit_reasoning(self._buf[:-keep])
