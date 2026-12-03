@@ -64,6 +64,8 @@ def test_env_model_overrides_and_invalid_tier_fail_closed() -> None:
     assert st.resolve_codex_service_tier("gpt-6.1-sol", env={st.MODEL_SERVICE_TIERS_ENV: "gpt-6.1-sol=flex"}) is None
     assert st.resolve_codex_service_tier("gpt-6.1-terra", env={st.MODEL_SERVICE_TIERS_ENV: "gpt-6.1-terra=flex"}) is None
     assert st.resolve_codex_service_tier("gpt-6.1-terra", explicit="flex", env={}) is None
+    assert st.resolve_codex_service_tier("gpt-6.1-terra", explicit=123, env={}) is None
+    assert st.resolve_codex_service_tier("gpt-6.1-terra", explicit=True, env={}) is None
 
 
 def test_daemon_kill_switch_cannot_be_reenabled_by_ctx_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -94,6 +96,23 @@ def test_fsm_rejects_invalid_flex_tier_and_case_insensitive_model_match() -> Non
     s, turn_fx = fsm.transition(s, fsm.ProtocolEvent(ev.START_TURN, {"prompt": "hi", "model": "gpt-6.1-terra", "service_tier": "flex"}))
     assert "serviceTier" not in cast(dict[str, Any], turn_fx[0].payload["params"])
     assert st.resolve_turn_wire_tier(None, "fast", model="GPT-6.1-TERRA", current_model="gpt-6.1-terra") == ("fast", "fast")
+    # F-014: unrecognized/non-str tier on a warm fast thread fails closed to one-shot default reset.
+    assert st.resolve_turn_wire_tier("flex", "fast", model="gpt-6.1-terra", current_model="gpt-6.1-terra") == ("default", None)
+    assert st.resolve_turn_wire_tier(123, "fast", model="gpt-6.1-terra", current_model="gpt-6.1-terra") == ("default", None)
+    assert st.resolve_turn_wire_tier("flex", None, model="gpt-6.1-terra", current_model="gpt-6.1-terra") == (None, None)
+
+
+def test_fsm_warm_fast_thread_direct_invalid_tier_resets_fail_closed() -> None:
+    """F-014 regression: direct FSM START_TURN with unrecognized service_tier='flex' on warm fast thread resets to 'default'."""
+    ev = fsm.EventKind
+    s, _ = fsm.transition(fsm.ProtocolState(), fsm.ProtocolEvent(ev.START_INITIALIZE))
+    s, _ = fsm.transition(s, fsm.ProtocolEvent(ev.SERVER_FRAME, {"id": 1, "result": {"userAgent": "codex/0.173.0"}}, s.epoch))
+    s, _ = fsm.transition(s, fsm.ProtocolEvent(ev.START_THREAD, {"model": "gpt-6.1-terra", "service_tier": "fast"}))
+    s, _ = fsm.transition(s, fsm.ProtocolEvent(ev.SERVER_FRAME, {"id": s.pending_request_id, "result": {"thread": {"id": "thr-w"}}}, s.epoch))
+    assert s.requested_service_tier == "fast"
+    s, turn_fx = fsm.transition(s, fsm.ProtocolEvent(ev.START_TURN, {"prompt": "hi", "model": "gpt-6.1-terra", "service_tier": "flex"}))
+    assert cast(dict[str, Any], turn_fx[0].payload["params"])["serviceTier"] == "default"
+    assert s.requested_service_tier is None
 
 
 def test_fsm_emits_service_tier_tracks_actual_and_resets_on_model_switch() -> None:
@@ -188,3 +207,19 @@ def test_warm_thread_same_model_resets_to_default_on_kill_switch_or_override(
 
     t3 = json.loads(drv.encode_turn("T3", ctx2).decode("utf-8"))
     assert "serviceTier" not in t3["params"]
+
+
+def test_fresh_driver_boot_under_daemon_kill_switch_ignores_ctx_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F-027 regression: fresh thread/start and turn/start omit serviceTier when daemon=0 even if ctx.env='1'."""
+    monkeypatch.setenv(st.SERVICE_TIER_ENABLED_ENV, "0")
+    drv = CodexAppServerV2Driver()
+    handle = _MockHandle([
+        {"id": 1, "result": {"userAgent": "codex/0.173.0"}},
+        {"id": 2, "result": {"thread": {"id": "thr-off"}, "model": "gpt-6.1-terra", "serviceTier": "default"}},
+    ])
+    assert drv.run_handshake(handle) is True
+    ctx = {"model": "gpt-6.1-terra", "cwd": "/tmp/zc", "review_profile": "standard", "env": {st.SERVICE_TIER_ENABLED_ENV: "1"}}
+    assert drv.prepare_turn(handle, ctx) is True
+    assert "serviceTier" not in handle.written[2]["params"]
+    turn = json.loads(drv.encode_turn("PING", ctx).decode("utf-8"))
+    assert "serviceTier" not in turn["params"]

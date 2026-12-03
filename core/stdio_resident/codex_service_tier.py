@@ -105,7 +105,8 @@ def resolve_codex_service_tier(
     """Resolve active `serviceTier` (`fast`/`priority`) or `None`. Kill-switch and invalid explicit fail closed."""
     if not is_service_tier_enabled(env):
         return None
-    if isinstance(explicit, str) and explicit.strip():
+    has_explicit = explicit is not None and (not isinstance(explicit, str) or bool(explicit.strip()))
+    if has_explicit:
         explicit_tier, explicit_recognized = _normalize_tier(explicit)
         return explicit_tier if explicit_recognized else None
     norm_model = _norm_model(model)
@@ -122,15 +123,16 @@ def resolve_turn_wire_tier(
     current_model: str | None,
     policy_resolved: bool = False,
 ) -> tuple[str | None, str | None]:
-    """Return `(wire_tier, next_state_tier)` for `turn/start`, fail-closed and safe on warm-thread reset."""
-    validated = validate_wire_service_tier(raw_tier, allow_default=True)
+    """Return `(wire_tier, next_state_tier)` for `turn/start`, fail-closed on invalid tier or warm reset."""
     active_prev = current_tier not in (None, "default")
-    if validated == "default":
+    tier, recognized = _normalize_tier(raw_tier)
+    if recognized:
+        if tier is not None:
+            return tier, tier
         return ("default", None) if active_prev else (None, None)
-    if validated is not None:
-        return validated, validated
+    has_invalid_raw = raw_tier is not None and (not isinstance(raw_tier, str) or bool(raw_tier.strip()))
     model_changed = _norm_model(model) != _norm_model(current_model)
-    if policy_resolved or model_changed:
+    if has_invalid_raw or policy_resolved or model_changed:
         return ("default", None) if active_prev else (None, None)
     return current_tier, current_tier
 
@@ -144,7 +146,8 @@ def enrich_service_tier_params(
 ) -> dict[str, object]:
     """Attach validated `service_tier` + `service_tier_resolved=True` using `params['model']` or `fallback_model`."""
     out = dict(params)
-    raw_explicit = explicit if explicit is not None else out.get("service_tier", out.get("serviceTier"))
+    param_tier = out.get("service_tier") if out.get("service_tier") is not None else out.get("serviceTier")
+    raw_explicit = explicit if explicit is not None else param_tier
     _ = out.pop("serviceTier", None)
     model = out.get("model") or fallback_model
     tier = resolve_codex_service_tier(model, explicit=raw_explicit, env=env)
