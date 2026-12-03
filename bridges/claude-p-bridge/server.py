@@ -47,11 +47,13 @@ from core.http_accept import load_admission_idle_config  # noqa: E402
 from core.http_server_error import handle_accept_error  # noqa: E402
 from core.log_redaction import redact_log_text  # noqa: E402
 from core.log_rotation_adapters import emit_service_log as _emit_rotated_log  # noqa: E402
+from core.claude_effort import SUPPORTED_CLAUDE_DEFAULT_EFFORTS, normalize_claude_cli_effort  # noqa: E402
 from core.claude_zero_canon import (  # noqa: E402
     CLAUDE_PRESERVED_CA_FILES, build_claude_zero_canon_env, build_claude_zero_canon_flags,
     filter_claude_settings, filter_claude_state, serialize_claude_json,
 )
 from core.stdio_resident.claude_standby_adapter import ClaudeRunRequest, acquire_claude_run_proc  # noqa: E402
+from core.zero_canon_fs import should_exclude_dynamic_system_prompt_sections  # noqa: E402
 from core.proc_groups import live_proc_groups, spawn_registered as _spawn_registered  # noqa: E402
 from core.recovery_flags import read_diagnostic_redact_margin_chars, read_diagnostic_window_chars, read_post_call_cutoff_enabled  # noqa: E402
 from core.subbridge_lifecycle import SubbridgeHooks, SubbridgeLifecycle  # noqa: E402
@@ -137,7 +139,7 @@ PORT = int(os.environ.get("CLAUDE_P_BRIDGE_PORT", "9881"))
 AUTH_KEY = os.environ.get("CLAUDE_P_BRIDGE_KEY", "").strip()
 MODEL_ID = os.environ.get("CLAUDE_P_BRIDGE_MODEL", "claude-sonnet-5-5")
 # Поддерживаемые модели -> уровень effort по умолчанию (если reasoning_effort не задан).
-SUPPORTED_MODELS = {"claude-opus-5-5": "high", "claude-sonnet-5-5": "high", "claude-haiku-5-5": "high"}
+SUPPORTED_MODELS = dict(SUPPORTED_CLAUDE_DEFAULT_EFFORTS)
 CLAUDE_BIN = os.environ.get(
     "CLAUDE_P_BRIDGE_BIN",
     shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
@@ -193,7 +195,7 @@ MAX_IMAGES = _env_positive_int("CLAUDE_P_BRIDGE_MAX_IMAGES", DEFAULT_MAX_IMAGES)
 MAX_IMAGE_BYTES = _env_positive_int("CLAUDE_P_BRIDGE_MAX_IMAGE_BYTES", DEFAULT_MAX_IMAGE_BYTES)
 MAX_TOTAL_IMAGE_BYTES = _env_positive_int("CLAUDE_P_BRIDGE_MAX_TOTAL_IMAGE_BYTES", DEFAULT_MAX_TOTAL_IMAGE_BYTES)
 IMAGE_TMP_ROOT = Path(os.environ.get("CLAUDE_P_BRIDGE_TMPDIR", "/tmp"))
-MODEL_CONTEXT = {"claude-sonnet-5-5": 1_000_000, "claude-opus-5-5": 1_000_000, "claude-haiku-5-5": 200_000}
+MODEL_CONTEXT = {"claude-sonnet-5-5": 1_000_000, "claude-opus-5-5": 1_000_000, "claude-haiku-5-5": 1_000_000}
 CONTEXT_LENGTH = 1_000_000  # fallback для неизвестных моделей
 TOOL_CALL_OPEN = "<tool_call>"
 TOOL_CALL_CLOSE = "</tool_call>"
@@ -271,7 +273,8 @@ def _build_claude_cmd(model: str, effort: str, img_dir: Path | None = None,
 
     Флаги сессии — `build_session_argv`; без плана -> `--no-session-persistence` (AD-004).
     """
-    flags = filter(NO_PERSISTENCE_FLAG.__ne__, build_claude_zero_canon_flags(bool(img_dir)))
+    flags = filter(NO_PERSISTENCE_FLAG.__ne__, build_claude_zero_canon_flags(
+        bool(img_dir), exclude_dynamic_system_prompt_sections=should_exclude_dynamic_system_prompt_sections()))
     cmd = [CLAUDE_BIN, "-p", "--model", model, "--effort", effort,
            "--output-format", "stream-json", "--verbose", "--include-partial-messages",
            "--mcp-config", str(MCP_CONFIG), *flags, *build_session_argv(session_plan)]
@@ -283,18 +286,8 @@ def _build_claude_cmd(model: str, effort: str, img_dir: Path | None = None,
 
 
 def _effort(value: Any, model: str = MODEL_ID) -> str:
-    """Модельный reasoning_effort; неизвестное значение -> SUPPORTED_MODELS."""
-    eff = str(value or "").strip().lower()
-    default = SUPPORTED_MODELS.get(model, "high")
-    if model == "claude-haiku-5-5":
-        return eff if eff in ("low", "medium", "high", "xhigh", "max") else default
-    if model == "claude-sonnet-5-5":
-        if eff == "max":
-            return "xhigh"
-        return eff if eff in ("low", "medium", "high", "xhigh") else default
-    if eff in ("xhigh", "max"):
-        return "high"
-    return eff if eff in ("low", "medium", "high") else default
+    """Модельный reasoning_effort (`off`/`none`/неизвестное -> default модели, без `--effort off`)."""
+    return normalize_claude_cli_effort(value, model, SUPPORTED_MODELS)
 
 
 def _resolve_model(req: dict) -> tuple[str, dict | None]:

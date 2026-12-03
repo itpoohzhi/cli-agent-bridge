@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import IO, Final
 
+EXCLUDE_DYNAMIC_PROMPT_ENV_KEY: Final[str] = "BRIDGE_CLAUDE_ZC_EXCLUDE_DYNAMIC_SYSTEM_PROMPT_SECTIONS"
 _ENV_TRUE: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
 _ENV_FALSE: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
 _CFG_LOCK = threading.Lock()
@@ -319,3 +320,8 @@ def cleanup_turn_sandbox(turn_sandbox: str, lock_file: IO[str] | None, lock_path
     if lock_path is not None:
         with suppress(FileNotFoundError):
             os.unlink(lock_path)
+
+
+def should_exclude_dynamic_system_prompt_sections(environ: Mapping[str, str] | None = None) -> bool:
+    """F3 kill-switch: `dynamic_config.json > env > default True` (битый конфиг -> True)."""
+    return read_gigarc_bool(EXCLUDE_DYNAMIC_PROMPT_ENV_KEY, resolve_hub_dynamic_config(environ), environ=environ, default=True)
