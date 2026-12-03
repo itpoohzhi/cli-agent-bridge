@@ -55,9 +55,12 @@ def test_approval_and_zero_canon_parity(ctx: dict[str, Any]) -> None:
     assert mod.is_zero_canon(ctx) is _legacy_zero_canon(ctx)
 
 
-def test_no_model_returns_none() -> None:
-    assert mod.build_session_start_payload({}, {}, uuid7(), 2) is None
-    assert mod.build_session_start_payload({"model_id": " "}, {"model": ""}, uuid7(), 2) is None
+def test_no_model_omits_model_id() -> None:
+    for ctx, cfg in (({}, {}), ({"model_id": " "}, {"model": ""})):
+        raw = mod.build_session_start_payload(ctx, cfg, uuid7(), 2)
+        body = _normalized(raw)
+        assert body["id"] == 2
+        assert "modelId" not in body["params"]
 
 
 def _normalized(raw: bytes) -> dict[str, Any]:

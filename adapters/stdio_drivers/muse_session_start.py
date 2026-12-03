@@ -54,14 +54,11 @@ def build_session_start_payload(
     config: Mapping[str, Any],
     session_id: str,
     request_id: int | str,
-) -> bytes | None:
-    """Build the ``session/start`` line, or None when no model is configured."""
-    model_id = resolve_model_id(ctx, config)
-    if model_id is None:
-        return None
+) -> bytes:
+    """Build the ``session/start`` line, omitting ``modelId`` when unset."""
     return build_session_start_msg(
         session_id,
-        model_id,
+        resolve_model_id(ctx, config),
         resolve_approval_mode(ctx, config),
         uuid7(),
         request_id,
