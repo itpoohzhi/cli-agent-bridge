@@ -51,7 +51,6 @@ def test_global_kill_switch_disables_default_and_explicit_tiers(raw: str) -> Non
     env = {st.SERVICE_TIER_ENABLED_ENV: raw}
     assert st.is_service_tier_enabled(env) is False
     assert st.resolve_codex_service_tier("gpt-6.1-terra", env=env) is None
-    # F-002 regression: global kill-switch overrides explicit caller request too.
     assert st.resolve_codex_service_tier("gpt-6.1-sol", explicit="fast", env=env) is None
     assert st.resolve_codex_service_tier("gpt-6.1-terra", explicit="priority", env=env) is None
 
@@ -61,26 +60,29 @@ def test_env_model_overrides_and_invalid_tier_fail_closed() -> None:
     assert st.resolve_codex_service_tier("gpt-6.1-terra", env={st.MODEL_SERVICE_TIERS_ENV: "off"}) is None
     assert st.resolve_codex_service_tier("gpt-6.1-terra", env={st.MODEL_SERVICE_TIERS_ENV: "gpt-6.1-terra=priority"}) == "priority"
     assert st.resolve_codex_service_tier("gpt-6.1-sol", env={st.MODEL_SERVICE_TIERS_ENV: "gpt-6.1-sol=fast"}) == "fast"
+    # F-013: unrecognized tiers fail closed to default (never fall back to paid fast).
     assert st.resolve_codex_service_tier("gpt-6.1-sol", env={st.MODEL_SERVICE_TIERS_ENV: "gpt-6.1-sol=flex"}) is None
-    assert st.resolve_codex_service_tier("gpt-6.1-terra", env={st.MODEL_SERVICE_TIERS_ENV: "gpt-6.1-terra=flex"}) == "fast"
+    assert st.resolve_codex_service_tier("gpt-6.1-terra", env={st.MODEL_SERVICE_TIERS_ENV: "gpt-6.1-terra=flex"}) is None
+    assert st.resolve_codex_service_tier("gpt-6.1-terra", explicit="flex", env={}) is None
 
 
-def test_explicit_override_and_empty_ctx_env_preserve_daemon_kill_switch(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_daemon_kill_switch_cannot_be_reenabled_by_ctx_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F-001 (Cycle 2): daemon BRIDGE_CODEX_SERVICE_TIER_ENABLED=0 always beats ctx_env='1'/''."""
     assert st.resolve_codex_service_tier("gpt-6.1-terra", explicit="default", env={}) is None
     assert st.resolve_codex_service_tier("gpt-6.1-sol", explicit="fast", env={}) == "fast"
 
     monkeypatch.setenv(st.SERVICE_TIER_ENABLED_ENV, "0")
-    assert st.effective_env_for_service_tier({}) is None
-    assert st.effective_env_for_service_tier({"PATH": "/usr/bin"}) is None
-    assert st.resolve_codex_service_tier("gpt-6.1-terra", env=st.effective_env_for_service_tier({})) is None
+    for ctx_env in ({}, {"PATH": "/usr/bin"}, {st.SERVICE_TIER_ENABLED_ENV: "1"}, {st.SERVICE_TIER_ENABLED_ENV: ""}):
+        eff = st.effective_env_for_service_tier(ctx_env)
+        assert st.resolve_codex_service_tier("gpt-6.1-terra", env=eff) is None
+        assert st.resolve_codex_service_tier("gpt-6.1-terra", explicit="fast", env=eff) is None
 
-    merged = st.effective_env_for_service_tier({st.SERVICE_TIER_ENABLED_ENV: "1"})
-    assert merged is not None
-    assert st.resolve_codex_service_tier("gpt-6.1-terra", env=merged) == "fast"
+    monkeypatch.delenv(st.SERVICE_TIER_ENABLED_ENV, raising=False)
+    ctx_off = st.effective_env_for_service_tier({st.SERVICE_TIER_ENABLED_ENV: "0"})
+    assert st.resolve_codex_service_tier("gpt-6.1-terra", env=ctx_off) is None
 
 
-def test_fsm_rejects_invalid_flex_tier_at_boundary() -> None:
-    """F-003/F-005/F-008 regression: direct FSM calls must never emit invalid tier like 'flex'."""
+def test_fsm_rejects_invalid_flex_tier_and_case_insensitive_model_match() -> None:
     ev = fsm.EventKind
     s, _ = fsm.transition(fsm.ProtocolState(), fsm.ProtocolEvent(ev.START_INITIALIZE))
     s, _ = fsm.transition(s, fsm.ProtocolEvent(ev.SERVER_FRAME, {"id": 1, "result": {"userAgent": "codex/0.173.0"}}, s.epoch))
@@ -91,6 +93,7 @@ def test_fsm_rejects_invalid_flex_tier_at_boundary() -> None:
     s, _ = fsm.transition(s, fsm.ProtocolEvent(ev.SERVER_FRAME, {"id": s.pending_request_id, "result": {"thread": {"id": "thr-f"}}}, s.epoch))
     s, turn_fx = fsm.transition(s, fsm.ProtocolEvent(ev.START_TURN, {"prompt": "hi", "model": "gpt-6.1-terra", "service_tier": "flex"}))
     assert "serviceTier" not in cast(dict[str, Any], turn_fx[0].payload["params"])
+    assert st.resolve_turn_wire_tier(None, "fast", model="GPT-6.1-TERRA", current_model="gpt-6.1-terra") == ("fast", "fast")
 
 
 def test_fsm_emits_service_tier_tracks_actual_and_resets_on_model_switch() -> None:
@@ -134,14 +137,15 @@ def _complete_turn(drv: CodexAppServerV2Driver, turn_id: str) -> None:
     _ = drv.decode_line(json.dumps({"method": "turn/completed", "params": {"threadId": "thr-1", "turn": {"id": turn_id, "status": "completed"}}}))
 
 
-def test_driver_v2_wires_fast_for_terra_and_omits_for_sol(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_driver_v2_wires_fast_for_terra_inherits_model_and_omits_for_sol(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F-011 regression: encode_turn('PING') without turn_context inherits thread model and keeps 'fast'."""
     monkeypatch.delenv(st.SERVICE_TIER_ENABLED_ENV, raising=False)
     monkeypatch.delenv(st.MODEL_SERVICE_TIERS_ENV, raising=False)
     drv, handle = _boot_driver("gpt-6.1-terra", "priority")
     assert handle.written[2]["params"]["serviceTier"] == "fast"
-    assert drv.protocol_state.actual_service_tier == "priority"
-    turn = json.loads(drv.encode_turn("PING", {"model": "gpt-6.1-terra", "effort": "low", "env": {}}).decode("utf-8"))
-    assert turn["params"]["serviceTier"] == "fast"
+    t1 = json.loads(drv.encode_turn("PING").decode("utf-8"))
+    assert t1["params"]["serviceTier"] == "fast"
+    _complete_turn(drv, "trn-1")
 
     drv_sol, h_sol = _boot_driver("gpt-6.1-sol", "default")
     assert "serviceTier" not in h_sol.written[2]["params"]
@@ -153,6 +157,8 @@ def test_driver_v2_wires_fast_for_terra_and_omits_for_sol(monkeypatch: pytest.Mo
     "turn2_ctx_extra,env_key,env_val",
     [
         ({}, st.SERVICE_TIER_ENABLED_ENV, "0"),
+        ({"env": {st.SERVICE_TIER_ENABLED_ENV: "1"}}, st.SERVICE_TIER_ENABLED_ENV, "0"),
+        ({"env": {st.SERVICE_TIER_ENABLED_ENV: ""}}, st.SERVICE_TIER_ENABLED_ENV, "0"),
         ({}, st.MODEL_SERVICE_TIERS_ENV, "gpt-6.1-terra=default"),
         ({"service_tier": "default"}, None, None),
     ],
@@ -163,7 +169,7 @@ def test_warm_thread_same_model_resets_to_default_on_kill_switch_or_override(
     env_key: str | None,
     env_val: str | None,
 ) -> None:
-    """F-001/F-007/F-009 regression: warm terra thread immediately sends serviceTier='default' then omits it."""
+    """F-001/F-007/F-009/Cycle-2 F-001 regression: warm terra thread resets once to 'default', then omits."""
     monkeypatch.delenv(st.SERVICE_TIER_ENABLED_ENV, raising=False)
     monkeypatch.delenv(st.MODEL_SERVICE_TIERS_ENV, raising=False)
     drv, _ = _boot_driver("gpt-6.1-terra", "priority")

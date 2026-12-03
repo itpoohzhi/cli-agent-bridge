@@ -438,6 +438,7 @@ class CodexAppServerV2Driver(StreamJsonDriver):
         turn_p = enrich_service_tier_params(
             _build_turn_params(prompt, ctx, zc),
             explicit=ctx.get("service_tier"),
+            fallback_model=self._state.requested_model,
             env=effective_env_for_service_tier(_mapping(ctx.get("env"))),
         )
         effects = self._apply(ProtocolEvent(EventKind.START_TURN, turn_p))
