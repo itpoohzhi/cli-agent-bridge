@@ -29,6 +29,12 @@ CACHE_CREATION_KEYS: tuple[str, ...] = (
 )
 
 
+class NormalizedPromptTokens(int):
+    """Маркер: `prompt_tokens` уже нормализован (кэш учтён); ведёт себя как `int` (AD-004)."""
+
+    __slots__ = ()
+
+
 def _is_count(value: object) -> TypeGuard[int]:
     """Целое счётное значение (>= 0); `bool` допустимым числом не является."""
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
@@ -108,6 +114,36 @@ def extract_cache_creation_tokens(usage: Any) -> int | None:
     return _first_count(usage, CACHE_CREATION_KEYS)
 
 
+def _apply_cache(
+    prompt: int, read_value: int | None, extras: tuple[object, ...],
+    *, input_includes_cache: bool, normalized: bool,
+) -> tuple[int, dict[str, int] | None, bool]:
+    """Арифметика кэша: `(prompt, details, mismatch)` для `build_wire_usage`.
+
+    `input_includes_cache=True` (апстрим уже включил кэш в `input_tokens`):
+    реальная проверка апстрима — `cache_read <= input_tokens`; нарушение ->
+    `mismatch=True`, детали на wire не выдаются (clamp запрещён).
+
+    `input_includes_cache=False` (Anthropic/claude: `input_tokens` БЕЗ кэша):
+    `prompt_tokens = input_tokens + cache_read + cache_creation`,
+    `cached_tokens = cache_read`. Проверка `cached > prompt` здесь невозможна by
+    construction (cache_read сам слагаемое prompt) и НЕ вычисляется.
+    `normalized=True` — кэш уже учтён, extras не добавляются (AD-004).
+
+    Политика нуля единая: `cached_tokens=0` выдаётся, когда апстрим явно сообщил
+    нулевой cache-read; отсутствие данных (`None`) — `prompt_tokens_details`
+    не выдаётся. `cache_creation` на wire не выдаётся (AD-004).
+    """
+    if input_includes_cache:
+        details, mismatch = normalize_prompt_cache_details(prompt, read_value)
+        return prompt, details, mismatch
+    if not normalized:
+        for extra in extras:
+            if _is_count(extra):
+                prompt += extra
+    return prompt, ({"cached_tokens": read_value} if read_value is not None else None), False
+
+
 def build_wire_usage(
     input_tokens: object,
     output_tokens: object,
@@ -115,53 +151,65 @@ def build_wire_usage(
     cache_creation_tokens: int | None = None,
     *,
     input_includes_cache: bool,
+    already_normalized: bool = False,
 ) -> tuple[dict, bool]:
     """Wire-`usage` OpenAI-контракта и флаг несогласованности кэша.
 
     Единственное место арифметики кэша для мостов. OpenAI-семантика: cached
-    входит в `prompt_tokens`. Возвращает `(wire, inconsistent)`.
+    входит в `prompt_tokens`. Возвращает `(wire, inconsistent)`; ветки
+    `input_includes_cache` и политика нуля описаны в `_apply_cache`.
+    `inconsistent=True` и для заданного, но нечислового/отрицательного `cache_read`.
 
-    `input_includes_cache=True` (апстрим уже включил кэш в `input_tokens`):
-    `prompt_tokens = input_tokens`; реальная проверка апстрима —
-    `cache_read <= input_tokens`; нарушение -> `inconsistent=True`, детали на
-    wire не выдаются (clamp запрещён), вызывающий слой логирует
-    `usage_cache_inconsistent`.
-
-    `input_includes_cache=False` (Anthropic/claude: `input_tokens` БЕЗ кэша):
-    `prompt_tokens = input_tokens + cache_read + cache_creation`,
-    `cached_tokens = cache_read`. Проверка `cached > prompt` здесь невозможна by
-    construction (cache_read сам слагаемое prompt) и НЕ вычисляется; кэш-чтение
-    выдаётся как есть. `inconsistent=True` только для заданного, но
-    нечислового/отрицательного `cache_read` (мусор апстрима).
-
-    Политика нуля единая: `cached_tokens=0` выдаётся, когда апстрим явно сообщил
-    нулевой cache-read; отсутствие данных (`None`) — `prompt_tokens_details`
-    не выдаётся. `cache_creation` на wire не выдаётся (AD-004).
+    Идемпотентность (AD-004): `prompt_tokens` в wire — маркер
+    `NormalizedPromptTokens`; при `input_includes_cache=False` маркер или
+    `already_normalized=True` означают, что кэш уже учтён и повторно не прибавляется.
     """
-    prompt = input_tokens if _is_count(input_tokens) and input_tokens >= 0 else 0
-    completion = output_tokens if _is_count(output_tokens) and output_tokens >= 0 else 0
-    read_value: int | None = (
-        cache_read_tokens if _is_count(cache_read_tokens) and cache_read_tokens >= 0 else None
-    )
+    prompt = input_tokens if _is_count(input_tokens) else 0
+    completion = output_tokens if _is_count(output_tokens) else 0
+    read_value: int | None = cache_read_tokens if _is_count(cache_read_tokens) else None
     inconsistent = cache_read_tokens is not None and read_value is None
-    details: dict[str, int] | None = None
-    if input_includes_cache:
-        details, mismatch = normalize_prompt_cache_details(prompt, read_value)
-        inconsistent = inconsistent or mismatch
-    else:
-        for extra in (cache_read_tokens, cache_creation_tokens):
-            if _is_count(extra) and extra >= 0:
-                prompt += extra
-        if read_value is not None:
-            details = {"cached_tokens": read_value}
+    normalized = already_normalized or isinstance(input_tokens, NormalizedPromptTokens)
+    prompt, details, mismatch = _apply_cache(
+        prompt, read_value, (cache_read_tokens, cache_creation_tokens),
+        input_includes_cache=input_includes_cache, normalized=normalized,
+    )
     wire: dict = {
-        "prompt_tokens": prompt,
+        "prompt_tokens": NormalizedPromptTokens(prompt),
         "completion_tokens": completion,
         "total_tokens": prompt + completion,
     }
     if details is not None:
         wire["prompt_tokens_details"] = details
-    return wire, inconsistent
+    return wire, inconsistent or mismatch
+
+
+def is_normalized_wire_usage(mapping: object) -> bool:
+    """Wire-`usage` уже нормализован: маркер либо канонический `total == prompt + completion`."""
+    if not isinstance(mapping, Mapping):
+        return False
+    usage = cast(Mapping[str, Any], mapping)
+    prompt = usage.get("prompt_tokens")
+    if isinstance(prompt, NormalizedPromptTokens):
+        return True
+    completion, total = usage.get("completion_tokens"), usage.get("total_tokens")
+    return _is_count(prompt) and _is_count(completion) and _is_count(total) and total == prompt + completion
+
+
+def build_wire_usage_idempotent(
+    usage: Mapping[str, Any], *, input_includes_cache: bool
+) -> tuple[dict, bool]:
+    """`build_wire_usage` для mapping; нормализованный wire (в т.ч. после JSON) кэш не добавляет повторно."""
+    norm = is_normalized_wire_usage(usage)
+    in_keys = ("prompt_tokens",) if norm else ("input_tokens", "prompt_tokens")
+    out_keys = ("completion_tokens",) if norm else ("output_tokens", "completion_tokens")
+    return build_wire_usage(
+        _first_count(usage, in_keys),
+        _first_count(usage, out_keys),
+        extract_cache_read_tokens(usage),
+        extract_cache_creation_tokens(usage),
+        input_includes_cache=input_includes_cache,
+        already_normalized=norm,
+    )
 
 
 def positive_wire_usage(usage: object) -> dict | None:
