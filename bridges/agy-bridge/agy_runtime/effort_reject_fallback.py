@@ -55,6 +55,27 @@ def resolve_effort_with_fallback(
     return (effort, effort_source)
 
 
+def build_effort_telemetry(
+    requested: str,
+    effective: str,
+    source: str,
+    *,
+    requested_source: str = "",
+    reason: str = "effort_reject_fallback",
+) -> dict[str, object]:
+    """Явная телеметрия деградации effort: запрошено/применено/источник."""
+    req = str(requested or "").strip().lower()
+    eff = str(effective or "").strip().lower()
+    return {
+        "effort_requested": req,
+        "effort_effective": eff,
+        "effort_source": str(source or ""),
+        "effort_requested_source": str(requested_source or ""),
+        "effort_degraded": req != eff,
+        "effort_degradation_reason": str(reason or ""),
+    }
+
+
 def should_fallback_effortless(
     out: Mapping[str, object],
     effort: str,

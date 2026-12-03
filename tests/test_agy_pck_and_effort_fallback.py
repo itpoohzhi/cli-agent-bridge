@@ -21,6 +21,7 @@ from agy_runtime.chat_key_policy import (  # noqa: E402
 )
 from agy_runtime.effort_reject_fallback import (  # noqa: E402
     FLAG_EFFORT_REJECT_FALLBACK,
+    build_effort_telemetry,
     clear_effort_rejections_for_tests,
     is_effort_reject_fallback_enabled,
     record_effort_rejection,
@@ -256,3 +257,26 @@ def test_run_once_transient_then_effort_reject_then_off(tmp_path, monkeypatch):
     assert efforts == ["high", "high", "off"]
     assert res["state"] == "done"
     assert ctx["effort"] == "off" and ctx["effort_source"] == "effort_reject_fallback"
+    tel = ctx["effort_telemetry"]
+    assert tel["effort_requested"] == "high"
+    assert tel["effort_effective"] == "off"
+    assert tel["effort_source"] == "effort_reject_fallback"
+    assert tel["effort_requested_source"] == "default"
+    assert tel["effort_degraded"] is True
+
+
+def test_effort_telemetry_fields_and_fail_closed_default(tmp_path):
+    tel = build_effort_telemetry(" HIGH ", "off", "effort_reject_fallback", requested_source="default")
+    assert tel == {
+        "effort_requested": "high",
+        "effort_effective": "off",
+        "effort_source": "effort_reject_fallback",
+        "effort_requested_source": "default",
+        "effort_degraded": True,
+        "effort_degradation_reason": "effort_reject_fallback",
+    }
+    assert build_effort_telemetry("high", "high", "default")["effort_degraded"] is False
+    # fail-closed: без флага фолбэк выключен, ретрай без --effort не разрешён
+    out = {"state": "agy_error", "err": REJECT_ERR}
+    assert is_effort_reject_fallback_enabled(_cfg(tmp_path)) is False
+    assert should_fallback_effortless(out, "high", already_retried=False, config_path=_cfg(tmp_path)) is False
