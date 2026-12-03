@@ -8,6 +8,7 @@ import os
 import shlex
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
+from functools import partial
 from typing import Any, cast, override
 
 from adapters.stdio_resident_delta import (
@@ -200,7 +201,7 @@ class StdioResidentAdapter(BackendAdapter):
         raw_cap = self._config.max_turn_output_bytes
         cap = max(1024, int(raw_cap if raw_cap else 4194304))
         options = ResidentTurnOptions(
-            argv_builder=self._build_argv,
+            argv_builder=partial(self._build_argv, envelope),
             cancel_event=data.get("_cancel_event"),
             require_auth=require_auth,
             extra_turn_context=dict(raw_context) if raw_context else {},
@@ -219,10 +220,15 @@ class StdioResidentAdapter(BackendAdapter):
                 usage_sink=usage_sink,
             )
 
-    def _build_argv(self) -> list[str]:
+    def _build_argv(self, envelope: Any = None) -> list[str]:
         if not self._cli_argv:
             raise ValueError("stdio resident cli argv is not configured")
-        return self._driver.build_argv(self._cli_argv, self._options)
+        opts: Mapping[str, Any] = self._options
+        if envelope is not None:
+            builder = getattr(self._driver, "build_turn_options", None)
+            if callable(builder):
+                opts = cast(Mapping[str, Any], builder(self._options, envelope))
+        return self._driver.build_argv(self._cli_argv, opts)
 
     @override
     def get_models(self) -> list[BackendModel]:

@@ -25,7 +25,8 @@ from core.resident_canonical import (
     validate_canonical_depth as validate_canonical_depth,
 )
 from core.resident_identity import ResidentIdentity, ResidentRequestError, validate_hmac_secret
-from core.stdio_resident.types import SlotAffinityKey
+from core.stdio_resident.config import suppress_builtin_tools_enabled
+from core.stdio_resident.types import SlotAffinityKey, resolve_slot_profile
 from core.zero_canon_fs import read_gigarc_bool, resolve_hub_dynamic_config
 
 WARM_DELTA_INTEGRITY_FLAG: Final[str] = "BRIDGE_CODEX_WARM_DELTA_INTEGRITY_ENABLED"
@@ -75,6 +76,7 @@ class ResidentTurnEnvelope:
     system_digest: str = ""
     tool_contract_fingerprint: str = ""
     env_digest: str = ""
+    slot_profile: str = ""
 
     def __post_init__(self, secret: bytes) -> None:
         text_values = (
@@ -109,6 +111,10 @@ class ResidentTurnEnvelope:
         object.__setattr__(self, "system_digest", _system_digest(self.rpc, self.system_digest))
         object.__setattr__(self, "tool_contract_fingerprint", fingerprint)
         object.__setattr__(self, "env_digest", hmac.new(secret, env_payload, hashlib.sha256).hexdigest()[:32])
+        if not self.slot_profile:
+            suppress = suppress_builtin_tools_enabled() if self.emulate_tools else False
+            profile = resolve_slot_profile(self.emulate_tools, suppress)
+            object.__setattr__(self, "slot_profile", profile)
 
     def __repr__(self) -> str:
         values = ", ".join(
@@ -142,4 +148,5 @@ class ResidentTurnEnvelope:
             cwd_norm=self.cwd_norm,
             review_profile=self.review_profile,
             env_digest=self.env_digest,
+            slot_profile=self.slot_profile,
         )
