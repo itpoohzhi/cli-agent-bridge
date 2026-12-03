@@ -15,6 +15,8 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 
+from core.codex_auth_diagnostics import classify_codex_handshake_failure
+from core.codex_auth_metadata import inspect_codex_auth_status
 from core.resident_turn_envelope import ResidentTurnEnvelope
 from core.stdio_resident.codex_driver import CodexAppServerV2Driver
 from core.stdio_resident.demand_standby_pool import DemandStandbyPool
@@ -70,6 +72,22 @@ def _rm_zc_home(root: str) -> None:
         shutil.rmtree(root, ignore_errors=True)
 
 
+def _log_handshake_failure(env: Mapping[str, str], exc: Exception) -> None:
+    """Логирует только санитизированный класс сбоя handshake без секретов."""
+    with suppress(Exception):
+        codex_home = (env.get("CODEX_HOME") or "").strip() or None
+        auth_status = inspect_codex_auth_status(codex_home, env=env)
+        raw_stderr = getattr(exc, "stderr", None)
+        stderr = raw_stderr if isinstance(raw_stderr, str) else f"{type(exc).__name__} {exc}"
+        failure_class = classify_codex_handshake_failure(stderr, auth_status.status)
+        _LOGGER.warning(
+            "codex standby handshake failed class=%s auth_status=%s err=%s",
+            failure_class,
+            auth_status.status.value,
+            type(exc).__name__,
+        )
+
+
 class CodexStandbyAdapter:
     """`StandbyAdapter`: spawn_warm/is_alive/claim/dispose/rss_mb без доступа к `DemandStandbyPool._slots`."""
 
@@ -114,6 +132,7 @@ class CodexStandbyAdapter:
             if not driver.run_handshake(proc, timeout_s=timeout_s) or not proc.is_alive():
                 raise RuntimeError("codex_standby_handshake_failed")
         except Exception as exc:
+            _log_handshake_failure(env, exc)
             if warm is not None:
                 self.dispose(warm)
             else:
