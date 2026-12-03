@@ -1,11 +1,11 @@
 {
-  "compiled_at": "2026-12-01T21:35:45+0300",
+  "compiled_at": "2026-12-03T10:05:22+0300",
   "compiler_version": 1,
-  "fleet_sha256": "9f6d0122c8a47825bed34bbed124a2194215dfef391fbcb7b6dd7308f766f8da",
+  "fleet_sha256": "51fa3a9386fef3b684cc9162227e8a6905381f43d8b7cdcfa8bbd7f8ed5c2c52",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
-      "_fleet.yaml": "a5b7f0c4103c0aef7fbc2695df7d5ee54605368aef1bf608b18e5f14403a7a4b",
+      "_fleet.yaml": "ee24fdb8ed806362687bb6b3b04c4aa7eb89ceecdb31dcbd1bec0b746d17acf6",
       "agy-passthrough.yaml": "7a05b980065274efc347c8c7b6bcce95c58a01954ac4b53083ab840d0118915f",
       "agy.yaml": "b469a3321a89a32e65a219c0de5e924ed77bf4b5a6000561b25a5e4523a06917",
       "claude-p-bridge-http.yaml": "f3335d9ff465dd5790961de7db88f4ad520d8142a075766818952876db4d9a88",
@@ -21,7 +21,7 @@
       "muse.yaml": "5e7b7200e37d0bf99afd88f59a55239736617a29d096ae6729f8273bf05a81a6",
       "neuralwatt-flex.yaml": "0c60008a5addb7874549e8dae6fd49308b8d68737735ffc98888de72220b4601",
       "neuralwatt-speed.yaml": "b0b3971d6dd3521b4fac19e6a304a371d704dfc6dcc1130111f0a0ff9c7e9267",
-      "neuralwatt.yaml": "d00bde2912d4c9650a87387113f33cf222c88d26fb922989f36036da58b4189b",
+      "neuralwatt.yaml": "718ce5d991aa132a26412584a95f94047e25424ce15bc73f3b7516cdaaa2ead2",
       "openai-key-2.yaml": "5560148e271de6a80d18dc9fb3da15ed4de3d443bb54d809efc09c912557026d",
       "openai-key-3.yaml": "7474cbd5cb076fbde24a87966b1d50a54c854f468e2ff139b7b1deb9fb295894",
       "opencode-go-claude.yaml": "0630809fc9de6cddad2bdca35fd666b0770bb46843d12735e98a2c93ed112c03",
@@ -31,7 +31,7 @@
       "opencode-resident.yaml": "1e5de215d4a21aaaa3141f8d39fbd7fcc1fe4a71359e8b623d2a3e972ee1084b",
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636"
     },
-    "manifests_sha256": "242161f9a2b5657059a8ee26c72a0bae4f81fdd0a61367b7b4a969471c685f79"
+    "manifests_sha256": "12ac33fd2b8308ccacf63f4eb517c33015e84aa3f39dfcf87d20ca70ea5d365f"
   },
   "models": {
     "beam-free": {
@@ -193,6 +193,18 @@
       "provider": "neuralwatt-speed",
       "quorum_eligible": false,
       "quota_group": "neuralwatt-speed",
+      "status": "quarantine"
+    },
+    "ergo": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "Amazon",
+      "family_source": "exact_map",
+      "history": [],
+      "in_fleet": true,
+      "provider": "neuralwatt",
+      "quorum_eligible": false,
+      "quota_group": "neuralwatt",
       "status": "quarantine"
     },
     "flint-40b-free": {
