@@ -55,34 +55,42 @@ def test_dashscope_intl_compiled_fleet_and_4key_failover_order() -> None:
     assert qwen["backend"] == "dashscope-intl"
     assert qwen["efforts"] == ["off", "low", "high", "xhigh"]
     assert qwen["default_effort"] == "high"
-    assert qwen["context_window"] == 984000
-    assert qwen["max_tokens"] == 65536
-
-    kimi = models_by_id["kimi-k3.1-pro"]
-    assert kimi["backend"] == "dashscope-intl"
-    assert kimi["efforts"] == ["off", "low", "medium", "high", "xhigh"]
-    assert kimi["default_effort"] == "high"
-    assert kimi["context_window"] == 1000000
-    assert kimi["max_tokens"] == 65536
+    assert (qwen["context_window"], qwen["max_tokens"]) == (984000, 65536)
 
     expected_order = list(DASHSCOPE_PROVIDERS)
-    for model_id, entry in (("qwen4-max", qwen), ("kimi-k3.1-pro", kimi)):
-        routes = {r["backend"]: (r["weight"], r["priority"]) for r in entry["routing"]["routes"]}
-        assert routes == {
-            "dashscope-intl": (100, 10),
-            "dashscope-intl-k2": (0, 11),
-            "dashscope-intl-k3": (0, 12),
-            "dashscope-intl-k4": (0, 13),
-        }
-        for i in range(25):
-            assert list(route_order(model_id, entry, f"seed-{i}")) == expected_order
-
+    qwen_routes = {r["backend"]: (r["weight"], r["priority"]) for r in qwen["routing"]["routes"]}
+    assert qwen_routes == {
+        "dashscope-intl": (100, 10),
+        "dashscope-intl-k2": (0, 11),
+        "dashscope-intl-k3": (0, 12),
+        "dashscope-intl-k4": (0, 13),
+    }
+    for i in range(25):
+        assert list(route_order("qwen4-max", qwen, f"seed-{i}")) == expected_order
     for eff in ("off", "low", "high", "xhigh"):
-        alias = fleet["aliases"][f"qwen4-max-{eff}"]
-        assert alias == {"backend_id": "qwen4-max", "backend": "dashscope-intl", "effort": eff}
-    for eff in ("off", "low", "medium", "high", "xhigh"):
-        alias = fleet["aliases"][f"kimi-k3.1-pro-{eff}"]
-        assert alias == {"backend_id": "kimi-k3.1-pro", "backend": "dashscope-intl", "effort": eff}
+        assert fleet["aliases"][f"qwen4-max-{eff}"] == {"backend_id": "qwen4-max", "backend": "dashscope-intl", "effort": eff}
+
+
+def test_dashscope_intl_kimi_failover_routes_and_aliases() -> None:
+    fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
+    kimi = {m["id"]: m for m in fleet["models"]}["kimi-k3.1-pro"]
+    assert kimi["backend"] == "neuralwatt"
+    assert kimi["efforts"] == ["off", "low", "medium", "high", "xhigh", "max"]
+    assert (kimi["default_effort"], kimi["context_window"], kimi["max_tokens"]) == ("high", 1048560, 131072)
+
+    kimi_routes = {r["backend"]: (r["weight"], r["priority"]) for r in kimi["routing"]["routes"]}
+    assert kimi_routes == {
+        "neuralwatt": (100, 5),
+        "dashscope-intl": (0, 10),
+        "dashscope-intl-k2": (0, 11),
+        "dashscope-intl-k3": (0, 12),
+        "dashscope-intl-k4": (0, 13),
+    }
+    expected = ["neuralwatt", *DASHSCOPE_PROVIDERS]
+    for i in range(25):
+        assert list(route_order("kimi-k3.1-pro", kimi, f"seed-{i}")) == expected
+    for eff in ("off", "low", "medium", "high", "xhigh", "max"):
+        assert fleet["aliases"][f"kimi-k3.1-pro-{eff}"] == {"backend_id": "kimi-k3.1-pro", "backend": "neuralwatt", "effort": eff}
 
 
 def test_compile_from_disk_accepts_dashscope_intl() -> None:
@@ -91,4 +99,4 @@ def test_compile_from_disk_accepts_dashscope_intl() -> None:
         assert pid not in res.rejected_providers
         assert pid in res.fleet["backends"]
     assert next(m for m in res.fleet["models"] if m["id"] == "qwen4-max")["backend"] == "dashscope-intl"
-    assert next(m for m in res.fleet["models"] if m["id"] == "kimi-k3.1-pro")["backend"] == "dashscope-intl"
+    assert next(m for m in res.fleet["models"] if m["id"] == "kimi-k3.1-pro")["backend"] == "neuralwatt"

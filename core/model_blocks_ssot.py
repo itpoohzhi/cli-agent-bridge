@@ -4,72 +4,67 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import json
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta, timezone
 from difflib import unified_diff
+from functools import lru_cache
+from pathlib import Path
 from types import MappingProxyType
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 DEFAULT_STATUSES = frozenset({"LIMIT-BLOCKED", "QUOTA_EXHAUSTED"})
-PROTECTED_BASE_MODELS = frozenset({"qwen4-max"})
-_EFFORT_SUFFIX = re.compile(r"-(?:off|low|medium|high|xhigh|max)$")
-_MSK_UTC = re.compile(r"до\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+(MSK|UTC)", re.IGNORECASE)
-_ISO = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2}))")
+def derive_protected_base_models(limits_models: Mapping[str, object]) -> frozenset[str]:  # Базовые ключи limits, чьё имя само оканчивается на `-max` (иначе `max` съедался бы как effort).
+    return frozenset(k.strip().lower() for k in limits_models if k.strip().lower().endswith("-max"))
+def _limits_models() -> Mapping[str, object]:  # limits.json, затем fleet.json; недоступный/битый источник пропускается, нет данных -> {}.
+    src = globals().get("__file__")
+    root = Path(src).resolve().parent.parent if isinstance(src, str) else Path.cwd() / "panel-backends"
+    for path in (root / "references" / "limits.json", root / "fleet.json", root.parent / "cli-agent-bridge" / "fleet.json"):
+        try:
+            models = json.loads(path.read_text(encoding="utf-8")).get("models")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(models, Mapping):
+            return cast(Mapping[str, object], models)
+        if isinstance(models, list):
+            return {str(m["id"]): m for m in models if isinstance(m, Mapping) and m.get("id")}
+    return {}
+@lru_cache(maxsize=1)
+def _protected_base_models() -> frozenset[str]:
+    return derive_protected_base_models(_limits_models())
+PROTECTED_BASE_MODELS, _EFFORT_SUFFIX = _protected_base_models(), re.compile(r"-(?:off|low|medium|high|xhigh|max)$")
+_MSK_UTC, _ISO = re.compile(r"до\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+(MSK|UTC)", re.IGNORECASE), re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2}))")
 _STATUS_RES = (("LIMIT-BLOCKED", re.compile(r"\bLIMIT[ _-]+BLOCKED\b")), ("QUOTA_EXHAUSTED", re.compile(r"\bQUOTA[ _-]+EXHAUSTED\b")))
 _TOKEN = re.compile(r"`([^`]+)`|(:[0-9]+(?:/[\w.-]+)*)|([A-Za-z][\w.-]*)")
 _TICKS = re.compile(r"`([^`]+)`")
-_OUTSIDE_SLASH = re.compile(r"^((?:[^`/]|`[^`]*`)*?)/")  # первый `/` вне backticks: `openai/gpt-5` не делится
+_OUTSIDE_SLASH = re.compile(r"^((?:[^`/]|`[^`]*`)*?)/")  # первый `/` вне backticks: путь с провайдером не делится
 _BAN_STATUS = re.compile(r"\b(BANNED|RETIRED)\b")
 _CONDITIONAL = re.compile(r"кроме|Opus\s+уровн", re.IGNORECASE)
 _MSK = timezone(timedelta(hours=3))
-_TRANSPORTS = MappingProxyType({
-    "agy": "agy", "agy-cli.sh": "agy", "agy.real": "agy", "muse": "muse", "muse-cli.sh": "muse",
-    "opencode-go": "opencode-go", ":10830/go/v1": "opencode-go", ":10830/go": "opencode-go", ":10830": "opencode-go",
-    "opencode": "opencode", "neuralwatt-speed": "neuralwatt-speed", "neuralwatt-flex": "neuralwatt-flex",
-    "neuralwatt": "neuralwatt", ":10830/neuralwatt/v1": "neuralwatt", ":10830/neuralwatt": "neuralwatt",
-    "dashscope-intl": "dashscope-intl", ":10830/sg-qwen": "dashscope-intl",
-    "cloudru": "cloudru", ":10830/cloudru/v1": "cloudru", ":10830/cloudru": "cloudru",
-    ":9882": "bridge", "bridge": "bridge", "droid": "droid", "claude-p": "claude-p", "claude": "claude-p",
-    "codex": "codex", "codex-lb": "codex", ":2455": "codex",
-})
+_TRANSPORTS = MappingProxyType({"agy": "agy", "agy-cli.sh": "agy", "agy.real": "agy", "muse": "muse", "muse-cli.sh": "muse", "opencode-go": "opencode-go", ":10830/go/v1": "opencode-go", ":10830/go": "opencode-go", ":10830": "opencode-go", "opencode": "opencode", "neuralwatt-speed": "neuralwatt-speed", "neuralwatt-flex": "neuralwatt-flex", "neuralwatt": "neuralwatt", ":10830/neuralwatt/v1": "neuralwatt", ":10830/neuralwatt": "neuralwatt", "dashscope-intl": "dashscope-intl", ":10830/sg-qwen": "dashscope-intl", "cloudru": "cloudru", ":10830/cloudru/v1": "cloudru", ":10830/cloudru": "cloudru", ":9882": "bridge", "bridge": "bridge", "droid": "droid", "claude-p": "claude-p", "claude": "claude-p", "codex": "codex", "codex-lb": "codex", ":2455": "codex"})
 _COLON_PREFIXES = tuple(sorted((p for p in _TRANSPORTS if p.startswith(":")), key=lambda p: (-len(p), p)))
 _KNOWN_TRANSPORTS = frozenset(_TRANSPORTS.values())
-MODEL_CLI_TRANSPORTS = (  # более специфичные префиксы раньше общих
-    ("gemini-", ("agy",)), ("qwen4-", ("opencode", "dashscope-intl")),
-    ("kimi-k3.1-pro-flex", ("opencode", "neuralwatt-flex")), ("kimi-", ("opencode", "dashscope-intl")),
-    ("gigachat-", ("opencode", "cloudru")), ("glm-5.3-flex", ("opencode", "neuralwatt-flex")),
-    ("glm-5.3-flash", ("neuralwatt", "opencode")), ("mimo-v2.6-pro-flex", ("opencode", "neuralwatt-flex")),
-    ("deepseek-v4.1-flash-speed", ("neuralwatt-speed", "neuralwatt", "opencode-go")),
-    ("deepseek-v4.1-flash-flex", ("neuralwatt-flex",)), ("deepseek-", ("neuralwatt", "opencode-go")),
-    ("claude-haiku-", ("opencode-go", "claude-p")), ("claude-", ("claude-p",)), ("muse-", ("muse",)),
-    ("gpt-", ("codex",)), ("codex-", ("codex",)), ("openai/", ("codex",)), ("o1-", ("codex",)), ("o3-", ("codex",)), ("o4-", ("codex",)),
-)
-
-class BlockEntry(NamedTuple):  # Строка §1: шаблоны моделей, транспорты (пусто = не блокирует), статус и истечение (None = бессрочно).
+_SUFFIX_CLI_TRANSPORTS = (("deepseek-", "-speed", ("neuralwatt-speed", "neuralwatt", "opencode-go")), ("deepseek-", "-flex", ("neuralwatt-flex",)), ("glm-", "-flash", ("neuralwatt", "opencode")), ("kimi-", "-flex", ("opencode", "neuralwatt-flex")), ("glm-", "-flex", ("opencode", "neuralwatt-flex")), ("mimo-", "-flex", ("opencode", "neuralwatt-flex")), ("", "-flex", ("opencode", "neuralwatt-flex")))
+MODEL_CLI_TRANSPORTS = (("gemini-", ("agy",)), ("qwen", ("opencode", "dashscope-intl")), ("kimi-", ("opencode", "neuralwatt", "dashscope-intl")), ("gigachat-", ("opencode", "cloudru")), ("deepseek-", ("neuralwatt", "opencode-go")), ("claude-haiku-", ("opencode-go", "claude-p")), ("claude-", ("claude-p",)), ("muse-", ("muse",)), ("gpt-", ("codex",)), ("codex-", ("codex",)), ("openai/", ("codex",)), ("o1-", ("codex",)), ("o3-", ("codex",)), ("o4-", ("codex",)))
+class BlockEntry(NamedTuple):
     models: tuple[str, ...]
     transports: frozenset[str]
     status: str
     expires_utc: float | None
-
-
-class Section2Ban(NamedTuple):  # Строка §2 со статусом BANNED/RETIRED: модели, префиксы (без `*`), транспорты.
+class Section2Ban(NamedTuple):
     group: str
     models: frozenset[str]
     prefixes: tuple[str, ...]
     transports: frozenset[str]
     status: str
     raw_line: str
-
-
 class LintIssue(NamedTuple):
     code: str
     severity: str
     line_no: int
     message: str
-
-
-class BlockMutationSpec(NamedTuple):  # Мутация §1: action = block | unblock; all_transports раскрывается в bridge + CLI-транспорты модели.
+class BlockMutationSpec(NamedTuple):
     action: str
     models: tuple[str, ...] = ()
     section: int = 1
@@ -78,8 +73,6 @@ class BlockMutationSpec(NamedTuple):  # Мутация §1: action = block | unb
     status: str = "LIMIT-BLOCKED"
     expires: str = ""
     reason: str = ""
-
-
 class MutationPlan(NamedTuple):
     baseline_sha256: str
     after_sha256: str
@@ -87,19 +80,17 @@ class MutationPlan(NamedTuple):
     diff_lines: tuple[str, ...]
     lint_issues: tuple[LintIssue, ...]
     changed: bool
-def derive_protected_base_models(limits_models: Mapping[str, object]) -> frozenset[str]:  # Базовые ключи limits, чьё имя само оканчивается на `-max` (иначе `max` съедался бы как effort).
-    return frozenset(k.strip().lower() for k in limits_models if k.strip().lower().endswith("-max"))
-def strip_effort(model_id: str, protected_base_models: frozenset[str] = PROTECTED_BASE_MODELS) -> str:  # `gemini-3.8-flash-high` -> `gemini-3.8-flash`; защищённый базовый ID и ID без effort не меняются.
+def strip_effort(model_id: str, protected_base_models: frozenset[str] | None = None) -> str:  # суффикс effort снимается; защищённый базовый ID и ID без effort не меняются.
     low = str(model_id).strip().lower()
-    return low if low in protected_base_models else _EFFORT_SUFFIX.sub("", low)
-def cli_transports(model_id: str) -> tuple[str, ...]:  # CLI-транспорты модели по префиксу; неизвестный префикс -> () (fail-closed, не `codex`).
-    name = str(model_id).strip().lower()
-    return next((tr for prefix, tr in MODEL_CLI_TRANSPORTS if name.startswith(prefix)), ())
+    protected = _protected_base_models() if protected_base_models is None else protected_base_models
+    return low if low in protected else _EFFORT_SUFFIX.sub("", low)
+def cli_transports(model_id: str) -> tuple[str, ...]:  # CLI-транспорты по суффиксу варианта, затем по семейству; неизвестное семейство -> () (fail-closed, не `codex`).
+    name = strip_effort(model_id)
+    hit = next((tr for pre, suf, tr in _SUFFIX_CLI_TRANSPORTS if name.startswith(pre) and name.endswith(suf)), None)
+    return hit if hit is not None else next((tr for prefix, tr in MODEL_CLI_TRANSPORTS if name.startswith(prefix)), ())
 def all_candidate_transports(model_id: str) -> tuple[str, ...]:
-    return ("bridge", *cli_transports(strip_effort(model_id)))
-def resolve_notes_path_pure(
-    explicit: str | None, env: Mapping[str, str], real_home: str, *, models_md: str | None = None, strict_isolated: bool = False,
-) -> tuple[str, bool]:
+    return ("bridge", *cli_transports(model_id))
+def resolve_notes_path_pure(explicit: str | None, env: Mapping[str, str], real_home: str, *, models_md: str | None = None, strict_isolated: bool = False) -> tuple[str, bool]:
     """explicit > MODEL_NOTES_PATH > BRIDGE_ > LIGHT_LOOP_ > сосед models_md > HOME; (путь, задан override-источником)."""
     if chosen := (explicit or "").strip() or next((v for k in ("MODEL_NOTES_PATH", "BRIDGE_MODEL_NOTES_PATH", "LIGHT_LOOP_MODEL_NOTES_PATH") if (v := str(env.get(k) or "").strip())), ""):
         return chosen, True
@@ -115,7 +106,6 @@ def normalize_transport(token: str) -> str:  # Канонический токе
     prefix = next((p for p in _COLON_PREFIXES if key == p or key.startswith(p + "/")), "") if key.startswith(":") else ""
     head = key.split("/", 1)[0] if key.startswith(":") else key.split(" ", 1)[0]
     return _TRANSPORTS.get(key, _TRANSPORTS.get(prefix, _TRANSPORTS.get(head, key)))
-
 def _to_epoch(now_utc: float | datetime | None) -> float | None:
     return (now_utc if now_utc.tzinfo else now_utc.replace(tzinfo=UTC)).timestamp() if isinstance(now_utc, datetime) else now_utc
 def parse_expiry_utc(condition: str) -> float | None:  # момент снятия в эпохе UTC; нет даты -> None; невалидная дата -> 0.0 (истекла)
@@ -138,7 +128,6 @@ def parse_transports(part: str) -> frozenset[str]:  # Транспорты пр�
         return frozenset()
     cands = (normalize_transport(tick or port or word) for tick, port, word in _TOKEN.findall(part))
     return frozenset(c for c in cands if c in _KNOWN_TRANSPORTS)
-
 def _cells(line: str) -> list[str]:
     return [c.strip() for c in line.strip().strip("|").split("|")] if line.lstrip().startswith("|") else []
 def _section_lines(text: str, number: int) -> tuple[tuple[int, str], ...]:  # строки первой секции `## N.` (нумерация с 1, без заголовка)
@@ -151,10 +140,8 @@ def _split_cell(cell: str) -> tuple[str, str]:  # ячейка «модели / 
     return (m[1], cell[m.end():]) if m else (cell, "")
 def _row_entry(line: str, wanted: frozenset[str] | None, now: float | None) -> BlockEntry | None:
     cells = _cells(line)
-    if len(cells) < 2:
-        return None
-    status, exp = _status(cells[1]), (parse_expiry_utc(cells[4]) if len(cells) >= 5 else None)
-    if (wanted is not None and status not in wanted) or (now is not None and exp is not None and exp <= now):
+    status, exp = (_status(cells[1]), parse_expiry_utc(cells[4]) if len(cells) >= 5 else None) if len(cells) >= 2 else ("", None)
+    if len(cells) < 2 or (wanted is not None and status not in wanted) or (now is not None and exp is not None and exp <= now):
         return None
     head, tail = _split_cell(cells[0])
     models = tuple(t.strip().lower() for t in _TICKS.findall(head)) or tuple(re.findall(r"[A-Za-z0-9][A-Za-z0-9._*-]*", head.lower()))
@@ -188,13 +175,10 @@ def _classify_s2_ticks(ticks: tuple[str, ...]) -> tuple[frozenset[str], tuple[st
 def _ban_from_line(line: str) -> Section2Ban | None:
     cells = _cells(line)
     found = _BAN_STATUS.search(cells[2].replace("**", "").upper()) if len(cells) >= 3 else None
-    if found is None or _CONDITIONAL.search(line):
-        return None
-    models, prefixes, trs = _classify_s2_ticks(tuple(t.strip().lower() for t in _TICKS.findall(cells[1])))
-    return Section2Ban(cells[0], models, prefixes, trs, found[1], line.strip()) if (models or prefixes or trs) else None
+    models, prefixes, trs = _classify_s2_ticks(tuple(t.strip().lower() for t in _TICKS.findall(cells[1] if len(cells) > 1 else "")))
+    return None if found is None or _CONDITIONAL.search(line) else (Section2Ban(cells[0], models, prefixes, trs, found[1], line.strip()) if (models or prefixes or trs) else None)
 def parse_section2_bans(text: str) -> tuple[Section2Ban, ...]:  # Строки `## 2.` со статусом BANNED/RETIRED; условные допуски («кроме», «Opus уровни») пропускаются.
     return tuple(b for _, line in _section_lines(text, 2) if (b := _ban_from_line(line)) is not None)
-
 def section2_denied_sets(text: str) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:  # (модели, префиксы, транспорты) безусловных запретов §2.
     bans = parse_section2_bans(text)
     return (frozenset(m for b in bans for m in b.models), frozenset(p for b in bans for p in b.prefixes), frozenset(t for b in bans for t in b.transports))
@@ -253,7 +237,6 @@ def _spec_issues(spec: BlockMutationSpec, now: float | None = None) -> tuple[Lin
         return tuple(_err("UNRECOGNIZED_TRANSPORT", f"нераспознанный транспорт {t!r}") for t in _affected(spec, "") or () if t not in _KNOWN_TRANSPORTS)
     out = ([_err("INVALID_STATUS", spec.status)] if _status(spec.status) not in DEFAULT_STATUSES else []) + list(_expiry_issues(spec, now))
     return tuple(out) + tuple(i for m in _models(spec) for i in _model_spec_issues(spec, m))
-
 def _block_row(spec: BlockMutationSpec, model: str, now: float | None) -> str:
     trs = ", ".join(f"`{t}`" for t in _transports_for(spec, model))
     updated = datetime.fromtimestamp(now, _MSK).strftime("%Y-%m-%d %H:%M MSK") if now is not None else "n/a"
@@ -266,15 +249,13 @@ def _render(line: str, models: Sequence[str], trs: frozenset[str] | None = None)
 def _row_residual(entry: BlockEntry, spec: BlockMutationSpec) -> tuple[list[str], list[tuple[str, frozenset[str]]]]:
     hit = {m: _affected(spec, m) for m in entry.models if m in _models(spec)}
     gone = [m for m, t in hit.items() if t is None or not entry.transports or entry.transports & t]
-    left = [(m, rem) for m in gone if hit[m] is not None and (rem := entry.transports - hit[m])]
+    left = [(m, rem) for m in gone if hit[m] is not None and (rem := (entry.transports or frozenset(all_candidate_transports(m))) - hit[m])]
     return gone, left
 def _edit_row(line: str, entry: BlockEntry, spec: BlockMutationSpec) -> str | None:  # из строки уходят только пересекающиеся (модель, транспорт); остальные транспорты модели остаются отдельной строкой
     gone, left = _row_residual(entry, spec)
-    if not gone:
-        return line
     keep = [m for m in entry.models if m not in gone]
     parts = ([_render(line, keep)] if keep else []) + [_render(line, (m,), t) for m, t in left]
-    return "\n".join(parts) or None
+    return line if not gone else ("\n".join(parts) or None)
 def _apply_mutation(text: str, spec: BlockMutationSpec, now: float | None) -> str | None:
     table = [no for no, line in _section_lines(text, 1) if line.lstrip().startswith("|")]
     if not table:
@@ -291,11 +272,10 @@ def _plan(text: str, after: str, issues: tuple[LintIssue, ...]) -> MutationPlan:
     return MutationPlan(sha[0], sha[1], after, diff, issues, after != text)
 def plan_block_mutation(text: str, spec: BlockMutationSpec, *, now_utc: float | datetime | None = None) -> MutationPlan:  # Чистый план мутации §1; битая спека или новая ERROR-проблема линта -> текст не меняется (fail-closed).
     now = _to_epoch(now_utc)
-    if issues := _spec_issues(spec, now):
-        return _plan(text, text, issues)
-    after = _apply_mutation(text, spec, now)
-    if after is None:
-        return _plan(text, text, (_err("SECTION_1_MISSING", "в §1 нет таблицы"),))
+    issues = _spec_issues(spec, now)
+    after = text if issues else _apply_mutation(text, spec, now)
+    if issues or after is None:
+        return _plan(text, text, issues or (_err("SECTION_1_MISSING", "в §1 нет таблицы"),))
     seen = {(i.code, i.message) for i in lint_model_notes(text, now_utc=now)}
     issues = lint_model_notes(after, now_utc=now)
     fresh = tuple(i for i in issues if i.severity == "ERROR" and (i.code, i.message) not in seen)

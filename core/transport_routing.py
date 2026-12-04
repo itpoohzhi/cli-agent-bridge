@@ -13,9 +13,11 @@ _HASH_SPACE = 1 << 256
 _UINT64_SPACE = 1 << 64
 _COUNTER_BYTES = 8
 _OVERRIDE_SOURCES: frozenset[object] = frozenset({"model-override", "provider-override"})
+
 _ZERO_OVERRIDE_EXCLUDE = DynamicFlagSource(
     "BRIDGE_ROUTING_ZERO_WEIGHT_OVERRIDE_EXCLUDE", default=True
 )
+_PRIORITY_TIERS = DynamicFlagSource("BRIDGE_ROUTING_PRIORITY_TIERS", default=False)
 
 
 def _uint64(value: int) -> bytes:
@@ -66,7 +68,7 @@ def _excluded_backends(routing: Mapping[str, object]) -> frozenset[str]:
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
         return frozenset()
     excluded: set[str] = set()
-    for item in cast(Sequence[object], raw):
+    for item in raw:
         if not isinstance(item, Mapping):
             continue
         route = cast(Mapping[str, object], item)
@@ -97,28 +99,70 @@ def _without_zero_override(
     return tuple(r for r in snapshot if not _excluded_zero_override(r))
 
 
-def _split_routes(
+def _split_specs(
     routes: Iterable[_contract.RouteSpec],
-) -> tuple[list[_contract.RouteSpec], tuple[str, ...]]:
-    """Делит снимок на взвешенные маршруты и упорядоченные резервы (weight=0)."""
+) -> tuple[list[_contract.RouteSpec], list[_contract.RouteSpec]]:
+    """Делит снимок на взвешенные маршруты (weight>0) и резервы (weight=0)."""
     snapshot = _contract.normalize_routes(routes)
     if _ZERO_OVERRIDE_EXCLUDE.enabled(fallback=True):
         snapshot = _without_zero_override(snapshot)
     remaining = [route for route in snapshot if route.enabled and route.weight > 0]
-    reserves = sorted(
-        (route for route in snapshot if route.enabled and route.weight == 0),
-        key=lambda route: (route.priority, route.route_id, route.backend),
+    reserves = [route for route in snapshot if route.enabled and route.weight == 0]
+    return remaining, reserves
+
+
+def _legacy_key(route: _contract.RouteSpec) -> tuple[int, str, str]:
+    """Ключ порядка резервов v1: (priority, route_id, backend)."""
+    return (route.priority, route.route_id, route.backend)
+
+
+def _group_tiers(
+    routes: Iterable[_contract.RouteSpec],
+) -> list[list[_contract.RouteSpec]]:
+    """Группирует маршруты в тиры по возрастанию priority."""
+    tiers: dict[int, list[_contract.RouteSpec]] = {}
+    for route in routes:
+        tiers.setdefault(route.priority, []).append(route)
+    return [tiers[priority] for priority in sorted(tiers)]
+
+
+def _reserve_key(
+    route: _contract.RouteSpec, domain: bytes
+) -> tuple[bytes, str, str]:
+    """Детерминированно-случайный ключ резерва внутри тира Фазы B."""
+    payload = (
+        domain
+        + b"\x00"
+        + route.route_id.encode("utf-8")
+        + b"\x00"
+        + route.backend.encode("utf-8")
     )
-    return remaining, tuple(route.backend for route in reserves)
+    return (hashlib.sha256(payload).digest(), route.route_id, route.backend)
+
+
+def _reserve_order(
+    reserves: list[_contract.RouteSpec], domain: bytes, tiered: bool
+) -> tuple[str, ...]:
+    """Порядок резервов: v1 без тиров либо тиры с хеш-перемешиванием внутри."""
+    if not tiered:
+        return tuple(route.backend for route in sorted(reserves, key=_legacy_key))
+    ordered: list[str] = []
+    for tier in _group_tiers(reserves):
+        tier.sort(key=lambda route: _reserve_key(route, domain))
+        ordered.extend(route.backend for route in tier)
+    return tuple(ordered)
 
 
 class RouteDraw(Iterator[str]):
     """Владеет остатком одной жеребьёвки; следующий SHA считается лишь по next."""
 
     def __init__(self, routes: Iterable[_contract.RouteSpec], domain: bytes) -> None:
-        remaining, reserves = _split_routes(routes)
-        self._remaining: list[_contract.RouteSpec] = remaining
-        self._reserves: Iterator[str] = iter(reserves)
+        remaining, reserves = _split_specs(routes)
+        tiered = _PRIORITY_TIERS.enabled(fallback=False)
+        self._tiers: list[list[_contract.RouteSpec]] = (
+            _group_tiers(remaining) if tiered else ([remaining] if remaining else [])
+        )
+        self._reserves: Iterator[str] = iter(_reserve_order(reserves, domain, tiered))
         self._domain: bytes = domain
         self._round_no: int = 0
 
@@ -128,10 +172,13 @@ class RouteDraw(Iterator[str]):
 
     @override
     def __next__(self) -> str:
-        if not self._remaining:
+        while self._tiers and not self._tiers[0]:
+            _ = self._tiers.pop(0)
+        if not self._tiers:
             return next(self._reserves)
-        index = _draw_index(self._remaining, self._domain, self._round_no)
-        winner = self._remaining.pop(index)
+        tier = self._tiers[0]
+        index = _draw_index(tier, self._domain, self._round_no)
+        winner = tier.pop(index)
         self._round_no += 1
         return winner.backend
 

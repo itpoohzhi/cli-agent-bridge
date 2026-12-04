@@ -84,6 +84,24 @@ fi
 unset _fk 2>/dev/null || true
 mkdir -p "$ROOT/logs" "$ROOT/workspace"
 cd "$ROOT"
+PY="${PYTHON_BIN:-$HOME/.local/bin/python3}"
+# AD-002 / IF-05: fail-closed preflight-проверка PyYAML до конфигов и запуска
+YAML_PREFLIGHT="${BRIDGE_START_YAML_PREFLIGHT-enforce}"
+case "$YAML_PREFLIGHT" in
+  enforce|warn|off) ;;
+  *)
+    printf 'start_preflight invalid_mode value=%s\n' "$YAML_PREFLIGHT" >&2
+    exit 78
+    ;;
+esac
+if [ "$YAML_PREFLIGHT" != "off" ]; then
+  if ! "$PY" -c "import yaml" >/dev/null 2>&1; then
+    printf 'start_preflight yaml_unavailable python=%s\n' "$PY" >&2
+    if [ "$YAML_PREFLIGHT" = "enforce" ]; then
+      exit 78
+    fi
+  fi
+fi
 # ADR-0015: invalid BRIDGE_CLI_*/BRIDGE_NONSTREAM_*/BRIDGE_WATCHDOG_* config -> exit 78
-"${PYTHON_BIN:-$HOME/.local/bin/python3}" -c 'from core.cli_runtime_config import CliRuntimeConfig as C, NonstreamConfig as N, WatchdogConfig as W; C.from_env(); N.from_env(); W.from_env()' || exit 78
-exec "${PYTHON_BIN:-$HOME/.local/bin/python3}" server.py
+"$PY" -c 'from core.cli_runtime_config import CliRuntimeConfig as C, NonstreamConfig as N, WatchdogConfig as W; C.from_env(); N.from_env(); W.from_env()' || exit 78
+exec "$PY" server.py

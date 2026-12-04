@@ -164,7 +164,13 @@ def _probe_health() -> dict[str, Any]:
         return {"url": url, "reachable": False, "ok": False, "active": None, "error": str(exc)}
 def _find_compile_python() -> str | None:
     """Подбирает Python >=3.12 с PyYAML для tools/fleet_compile.py."""
-    for cand in (os.environ.get("BRIDGE_COMPILE_PYTHON", "").strip(), "/opt/homebrew/bin/python3", os.path.expanduser("~/work/agents/.venv/bin/python3")):
+    candidates = (
+        os.environ.get("PYTHON_BIN", "").strip(),
+        os.environ.get("BRIDGE_COMPILE_PYTHON", "").strip(),
+        "/opt/homebrew/bin/python3",
+        os.path.expanduser("~/work/agents/.venv/bin/python3"),
+    )
+    for cand in candidates:
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             if cand and subprocess.run([cand, "-c", "import sys, yaml; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)"], capture_output=True, text=True, timeout=_env_num(_HEALTH_TIMEOUT)).returncode == 0:
                 return cand
