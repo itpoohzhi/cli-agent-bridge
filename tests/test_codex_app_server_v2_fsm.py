@@ -289,3 +289,33 @@ def test_fsm_stale_epoch_same_ids_dropped() -> None:
     fail_frame = _ntf("turn/completed", {"threadId": s.thread_id, "turn": {"id": s.turn_id, "status": "failed", "error": {"message": "boom"}}})
     s_err, _ = _step(s, fail_frame)
     assert s_err.phase is PH.FAILED and s_err.error_message == "boom"
+
+
+def test_fsm_thread_start_developer_instructions_only_in_zero_canon_and_keeps_fail_closed() -> None:
+    """thread/start carries developerInstructions + baseInstructions under Zero-Canon; tool events stay fatal."""
+    init = fsm.ProtocolState(phase=PH.INITIALIZED, next_request_id=2)
+    tp = {
+        "model": SOL, "ephemeral": True, "zero_canon": True,
+        "base_instructions": "BASE", "developer_instructions": "  NO TOOLS  ",
+    }
+    s, fx = fsm.transition(init, fsm.ProtocolEvent(EV.START_THREAD, tp))
+    params = fx[0].payload["params"]
+    assert isinstance(params, dict)
+    assert params["baseInstructions"] == "BASE" and params["developerInstructions"] == "  NO TOOLS  "
+    assert params["sandbox"] == "read-only" and params["approvalPolicy"] == "never"
+    assert s.zero_canon is True
+
+    _, fx_std = fsm.transition(init, fsm.ProtocolEvent(EV.START_THREAD, {**tp, "zero_canon": False}))
+    std = fx_std[0].payload["params"]
+    assert isinstance(std, dict) and "developerInstructions" not in std and "baseInstructions" not in std
+
+    _, fx_none = fsm.transition(init, fsm.ProtocolEvent(EV.START_THREAD, {"zero_canon": True, "model": SOL}))
+    none_params = fx_none[0].payload["params"]
+    assert isinstance(none_params, dict) and "developerInstructions" not in none_params
+
+    s_boot, _, _ = _boot(zero_canon=True)
+    mcp_item = {"threadId": "thr-1", "item": {"type": "mcpToolCall", "tool": "list_mcp_resources"}}
+    for method in ("item/started", "item/completed"):
+        s_f, fx_f = _step(s_boot, _ntf(method, mcp_item))
+        assert s_f.phase is PH.FAILED
+        assert fx_f[0].payload["code"] == "zero_canon_tool_event_forbidden"
