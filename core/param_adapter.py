@@ -63,7 +63,6 @@ DEFAULT_QUORUM_PREFIXES: Tuple[str, ...] = (
     "hats",
     "brief",
 )
-DEFAULT_STATE_DIR = "~/work/cli-agent-bridge/state"
 PROFILE_FILENAME = "param-profiles.json"
 REVIEW_PROFILE_HEADER_VALUE = "zero-canon"
 
@@ -137,8 +136,11 @@ def resolve_quorum_prefixes(env: Optional[Mapping[str, str]] = None) -> Tuple[st
 
 
 def resolve_state_dir(env: Optional[Mapping[str, str]] = None) -> Path:
-    raw = _env(env).get("BRIDGE_STATE_DIR") or DEFAULT_STATE_DIR
-    return Path(os.path.expanduser(str(raw)))
+    """Каталог состояния: делегирует единому SSOT `core.catalog_flags.state_dir` (D9/F-44)."""
+    # Локальный импорт разрывает цикл catalog_flags -> backend_adapter -> backend_params -> param_adapter.
+    from core.catalog_flags import state_dir
+
+    return state_dir(env)
 
 
 # --------------------------------------------------------------------------

@@ -11,12 +11,13 @@ import pytest
 
 import server
 from adapters import ADAPTER_KINDS
-from core import catalog_flags
+from core import catalog_flags, param_adapter
 from core.backend_adapter import FleetViolation
 from core.catalog_flags import (
     CatalogFlags,
     catalog_flags as read_flags,
     resolve_fleet_path,
+    resolve_runtime_state_dir,
     sidecar_allowlist,
 )
 
@@ -201,3 +202,48 @@ def test_resolve_fleet_path_falls_back_on_invalid_or_absent(tmp_path: Path) -> N
 def test_state_dir_default_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert catalog_flags.state_dir({}).name == "state"
     assert catalog_flags.state_dir({"BRIDGE_STATE_DIR": "/x/y"}) == Path("/x/y")
+
+
+def test_state_dir_ssot_unified_when_env_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """D9/F-44: при явном BRIDGE_STATE_DIR все резолверы дают один и тот же Path."""
+    target = tmp_path / "state"
+    monkeypatch.setenv("BRIDGE_STATE_DIR", str(target))
+    assert catalog_flags.state_dir() == target
+    assert param_adapter.resolve_state_dir() == target
+    assert server._state_dir() == target
+    assert resolve_runtime_state_dir(tmp_path / "ws") == target
+    assert (
+        resolve_runtime_state_dir(tmp_path / "ws", {"BRIDGE_STATE_DIR": str(target)})
+        == target
+    )
+
+
+def test_state_dir_ssot_defaults_when_env_unset(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """D9/F-44: без BRIDGE_STATE_DIR рантайм берёт `<workspace>/state`, дефолт SSOT един."""
+    monkeypatch.delenv("BRIDGE_STATE_DIR", raising=False)
+    assert resolve_runtime_state_dir(tmp_path) == tmp_path / "state"
+    assert param_adapter.resolve_state_dir({}) == catalog_flags.state_dir({})
+
+
+def test_state_dir_strips_whitespace_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """D9/F-44: пробелы вокруг BRIDGE_STATE_DIR срезаются единообразно во всех резолверах."""
+    target = tmp_path / "state"
+    monkeypatch.setenv("BRIDGE_STATE_DIR", f"  {target}  ")
+    assert catalog_flags.state_dir() == target
+    assert param_adapter.resolve_state_dir() == target
+    assert server._state_dir() == target
+
+
+def test_server_state_dir_follows_workspace_without_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Совместимость: monkeypatch server.WORKSPACE без env даёт `<WORKSPACE>/state`."""
+    monkeypatch.delenv("BRIDGE_STATE_DIR", raising=False)
+    monkeypatch.setattr(server, "WORKSPACE", tmp_path / "ws")
+    assert server._state_dir() == tmp_path / "ws" / "state"

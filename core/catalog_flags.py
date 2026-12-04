@@ -70,8 +70,25 @@ def catalog_flags(
 
 
 def state_dir(env: Optional[Mapping[str, str]] = None) -> Path:
+    """Каталог состояния (SSOT, D9/F-44): явный `BRIDGE_STATE_DIR` > `DEFAULT_STATE_DIR`."""
     source = os.environ if env is None else env
-    return Path(os.path.expanduser(source.get("BRIDGE_STATE_DIR") or DEFAULT_STATE_DIR))
+    explicit = str(source.get("BRIDGE_STATE_DIR") or "").strip()
+    return Path(os.path.expanduser(explicit or DEFAULT_STATE_DIR))
+
+
+def resolve_runtime_state_dir(
+    workspace: Path, env: Optional[Mapping[str, str]] = None
+) -> Path:
+    """Каталог состояния рантайма: явный `BRIDGE_STATE_DIR` > `<workspace>/state`.
+
+    Единая точка разрешения для `server._state_dir` и любых рантайм-потребителей:
+    без env-переопределения состояние живёт внутри workspace моста.
+    """
+    source = os.environ if env is None else env
+    explicit = str(source.get("BRIDGE_STATE_DIR") or "").strip()
+    if explicit:
+        return Path(os.path.expanduser(explicit))
+    return Path(workspace) / "state"
 
 
 def quarantine_gate_enabled(reader: Callable[[str], bool] = flag_enabled) -> bool:

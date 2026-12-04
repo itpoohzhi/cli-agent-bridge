@@ -249,6 +249,7 @@ from core.catalog_flags import (  # noqa: E402
     load_sidecar_view,
     quarantine_gate_enabled,
     resolve_fleet_path,
+    resolve_runtime_state_dir,
     sidecar_allowlist,
 )
 from core.passthrough_autonomy import (  # noqa: E402
@@ -1021,8 +1022,12 @@ _rpc_procs: dict = {}  # pid -> RpcProcess (под _active_lock): нужен д�
 
 
 def _state_dir() -> Path:
-    """Собственное хранилище моста; _sweep_workspace его не трогает (prompt-*/img-*)."""
-    return WORKSPACE / "state"
+    """Собственное хранилище моста; _sweep_workspace его не трогает (prompt-*/img-*).
+
+    Разрешение пути — единый SSOT `core.catalog_flags` (D9/F-44):
+    явный `BRIDGE_STATE_DIR` важнее, иначе `<WORKSPACE>/state`.
+    """
+    return resolve_runtime_state_dir(WORKSPACE)
 
 
 def _work_dir_for(cwd: str, img_dir: Any) -> str:
@@ -6518,8 +6523,9 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             return serve_observability_get(self, get_hub_p12_seam())
         if path in ("/health", "/v1/health"):
             # Контракт из семи ключей прежний (расширять запрещено); ok = AND по обязательным
-            # бэкендам (droid: невалидный receipt = spawn невозможен -> ok=false, RW-015),
-            # active и max_concurrent суммируются по включённым бэкендам.
+            # бэкендам (невалидный receipt обязательного бэкенда = spawn невозможен -> ok=false,
+            # RW-015), active и max_concurrent суммируются по включённым бэкендам.
+            # transport — имя универсального шлюза, а не вендорского CLI (D7/OPEN-12).
             required = [a for a in BACKENDS.adapters() if a.required]
             draining = _shutting_down or (
                 _is_drain_enabled() and LIFECYCLE.is_draining()
@@ -6528,7 +6534,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": all(a.is_healthy() for a in required),
-                    "transport": "droid-exec",
+                    "transport": "universal-bridge",
                     "model": MODEL_ID,
                     "active": BACKENDS.active_total(),
                     "max_concurrent": BACKENDS.max_concurrent_total(),

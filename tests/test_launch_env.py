@@ -590,7 +590,8 @@ class TestHealthContractUnderFlags(_FlagEnvMixin, BridgeCase):
         body = self._health()
         self.assertEqual(set(body), HEALTH_KEYS)
         self.assertEqual(len(body), 7)
-        self.assertEqual(body["transport"], "droid-exec")
+        self.assertEqual(body["transport"], "universal-bridge")
+        self.assertNotIn("droid", body["transport"])
         self.assertIs(body["tool_emulation"], True)
 
     def test_health_unchanged_under_every_flag_combination(self):
@@ -604,7 +605,8 @@ class TestHealthContractUnderFlags(_FlagEnvMixin, BridgeCase):
                     body = self._health(path)
                     self.assertEqual(set(body), base_keys)
                     self.assertEqual(len(body), 7)
-                    self.assertEqual(body["transport"], "droid-exec")
+                    self.assertEqual(body["transport"], "universal-bridge")
+                    self.assertNotIn("droid", body["transport"])
 
     def test_health_has_no_liveness_or_runtime_config_leak(self):
         with mock.patch.dict(os.environ, {flag: "true" for flag in BEHAVIOR_FLAGS}):
