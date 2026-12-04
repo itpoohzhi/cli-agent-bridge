@@ -40,6 +40,11 @@ SYSTEM_REASON_CODES: Final[frozenset[str]] = frozenset(
         "upstream_stream_error",
         "tool_call_parse_error",
         "live_prefix_invalidated",
+        # Имена cache-полей usage (>= 24 символов) — не секреты: маскировать нельзя.
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "ephemeral_5m_input_tokens",
+        "ephemeral_1h_input_tokens",
     )
 ) | frozenset(ERROR_TAXONOMY.keys()) | {"resident_precommit_refusal"}
 
