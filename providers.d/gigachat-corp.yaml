@@ -1,0 +1,53 @@
+# Корпоративный GoPro; резервный маршрут cloudru остаётся с priority: 10.
+# В предоставленной закрытой схеме нет полей trust_profile и credential_ref.
+# Поэтому следующие требования документированы, но не являются YAML-полями:
+# trust_profile: external
+# credential_ref: null
+# Учётные данные читает адаптер из приватного .env только в память.
+# Клиентский Authorization не является источником upstream credentials:
+# контракт GigaChatGoProAdapter.validate_client_token() всегда возвращает false.
+manifest_version: 1
+provider_id: gigachat-corp
+kind: gigachat_gopro
+enabled: true
+required: false
+priority: 5
+routing: {weight: 100}
+owned_by: sber
+transport:
+  bridge:
+    base_url: https://gigachat.sberdevices.ru
+    # Скользящий таймаут чтения каждого чанка TLS размером 16 КиБ.
+    idle_timeout_s: 600.0
+    # Жёсткий верхний предел длительности запроса.
+    safety_cap_s: 1800.0
+allow_base_url:
+  - {scheme: https, host: gigachat.sberdevices.ru, port: 443, path_prefix: /}
+# Zone C: общая корпоративная квота <=10, совместно с сервисом :9888.
+# Здесь выделено 4 потока; фактическая настройка :9888 требует внешнего контроля.
+limits:
+  max_concurrent: 4
+  quota_group: gigachat-corp
+  timeout_s: 1800.0
+discovery:
+  method: static
+  static: [gigachat-4-708b-a41]
+family_rule:
+  type: exact_map
+  exact_map:
+    gigachat-4-708b-a41: Sber
+models_overrides:
+  gigachat-4-708b-a41:
+    upstream_model: GigaChat-4-708B-A41B
+    name: GigaChat 4 708B A41B (GoPro)
+    efforts: ['off', low, medium, high]
+    default_effort: high
+    context_window: 524288
+    # safe_input_tokens=393216 берётся из limits.json:
+    # предоставленная закрытая схема не допускает это поле в overrides.
+    max_tokens: 65536
+    input: [text]
+params:
+  effort_field: reasoning_effort
+  adaptive_whitelist: [reasoning_effort, temperature, top_p]
+  input_includes_cache: false

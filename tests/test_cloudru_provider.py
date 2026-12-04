@@ -27,7 +27,7 @@ def test_cloudru_manifest_valid_and_compiled() -> None:
     assert m.enabled is True
     assert m.owned_by == "cloudru"
     assert m.priority == 10
-    assert m.routing.weight == 100
+    assert m.routing.weight == 0
     assert m.limits.max_concurrent == 2
     assert m.limits.quota_group == "cloudru"
     assert m.limits.timeout_s == 300
@@ -42,26 +42,29 @@ def test_cloudru_manifest_valid_and_compiled() -> None:
     assert backend["max_concurrent"] == 2
     assert backend["params"]["input_includes_cache"] is False
     model = next(x for x in compiled.fleet["models"] if x["id"] == "gigachat-4-708b-a41")
-    assert model["backend"] == "cloudru"
-    assert model["upstream_model"] == "GigaChat/GigaChat-4-708B-A41"
-    assert model["efforts"] == ["off", "high"]
+    assert model["backend"] == "gigachat-corp"
+    cloudru_route = next(r for r in model["routing"]["routes"] if r["backend"] == "cloudru")
+    assert cloudru_route["weight"] == 0
+    assert cloudru_route["upstream_model"] == "GigaChat/GigaChat-4-708B-A41"
+    cloudru_model = {**model, **cloudru_route}
+    assert model["efforts"] == ["off", "low", "medium", "high"]
     assert model["default_effort"] == "high"
     assert model["context_window"] == 524288
     assert model["max_tokens"] == 65536
     assert compiled.fleet["aliases"]["gigachat-4-708b-a41-high"] == {
         "backend_id": "gigachat-4-708b-a41",
-        "backend": "cloudru",
+        "backend": "gigachat-corp",
         "effort": "high",
     }
     assert compiled.fleet["aliases"]["gigachat-4-708b-a41-off"] == {
         "backend_id": "gigachat-4-708b-a41",
-        "backend": "cloudru",
+        "backend": "gigachat-corp",
         "effort": "off",
     }
 
     prepared, _eff = prepare_passthrough_request(
         {"model": "gigachat-4-708b-a41", "reasoning_effort": "high", "messages": []},
-        model,
+        cloudru_model,
         "gigachat-4-708b-a41",
         PassthroughOptions(effort_on=True),
     )
@@ -69,7 +72,7 @@ def test_cloudru_manifest_valid_and_compiled() -> None:
     assert prepared["reasoning_effort"] == "high"
     alias_prepared, alias_eff = prepare_passthrough_request(
         {"model": "gigachat-4-708b-a41-high", "messages": []},
-        model,
+        cloudru_model,
         "gigachat-4-708b-a41",
         PassthroughOptions(alias=("gigachat-4-708b-a41-high", "gigachat-4-708b-a41"), alias_effort="high", effort_on=True),
     )

@@ -15,6 +15,7 @@ from core.subbridge_zero_canon import (
     STANDARD_PROFILE,
     should_forward_review_profile,
 )
+from core.url_origin_policy import remote_https_origin_valid
 from core.zc_admission import ZeroCanonAdmissionError, decide_ingress
 from core.zero_canon_attestation_http import (
     KIND_EPHEMERAL as KIND_EPHEMERAL,
@@ -61,6 +62,8 @@ _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "localhost", ":
 _GEOROUTER_PORT: Final[int] = 10830
 _STATELESS_GEOROUTER_SEGMENTS: Final[frozenset[str]] = frozenset({"neuralwatt", "go", "cloudru"})
 _SG_QWEN_PATHS: Final[frozenset[str]] = frozenset(("/sg-qwen", "/sg-qwen/", "/sg-qwen/v1"))
+# Kind удалённого корпоративного шва GoPro: допуск только по strict-https политике origin (W0-D).
+_GIGACHAT_GOPRO_KIND: Final[str] = "gigachat_gopro"
 _T = TypeVar("_T")
 
 
@@ -209,10 +212,21 @@ def _is_denied_ident(meta: _ProviderMeta) -> bool:
     return False
 
 
+def _origin_allowed(meta: _ProviderMeta) -> bool:
+    """Проверка origin по виду шва: GoPro — только strict remote https, остальные — прежние правила.
+
+    Для `gigachat_gopro` политика `should_forward_review_profile` не применяется вовсе
+    (эквивалент строгого `False`): профиль ревью никогда не уходит корпоративному апстриму.
+    """
+    if meta.kind == _GIGACHAT_GOPRO_KIND:
+        return remote_https_origin_valid(meta.base_url)
+    return _url_allowed(meta.base_url, meta.trust_profile)
+
+
 def _is_provider_allowed(meta: _ProviderMeta, v2_enabled: bool) -> bool:
     if _is_denied_ident(meta) or meta.attested is False or meta.trust_profile == EXTERNAL_TRUST_PROFILE:
         return False
-    if meta.contract.startswith(_LEGACY_CONTRACTS) or not _url_allowed(meta.base_url, meta.trust_profile):
+    if meta.contract.startswith(_LEGACY_CONTRACTS) or not _origin_allowed(meta):
         return False
     return (v2_enabled and meta.kind != "passthrough") if _is_codex_meta(meta) else True
 

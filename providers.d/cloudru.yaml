@@ -6,7 +6,8 @@ kind: passthrough
 enabled: true
 required: false
 priority: 10
-routing: {weight: 100}
+# Failover-резерв за корпоративным gigachat-corp (priority 5, weight 100); weight 0 исключает 50/50 делёж.
+routing: {weight: 0}
 owned_by: cloudru
 failover: {statuses: [401, 402, 403, 429, 503], error_types: [permission_error, credit_exhausted, payment_required, rate_limit_error, authentication_error], message_markers: [credit, quota, payment, insufficient, 'rate limit', blocked-limit], pool: cloudru, pool_label: 'Cloud.ru Evolution FM (GigaChat 4)'}
 transport:

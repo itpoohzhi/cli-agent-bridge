@@ -1,0 +1,33 @@
+{
+  "token_path": "/v1/token",
+  "chat_path": "/v2/chat/completions",
+  "models_path": "/v1/models",
+  "env_file_env": "BRIDGE_GIGACHAT_CORP_ENV_FILE",
+  "default_env_file": "~/work/gigachat-corp/.env",
+  "profile_env": "BRIDGE_GIGACHAT_CORP_PROFILE",
+  "default_profile": "prod",
+  "ca_file_env": "BRIDGE_GIGACHAT_CA_FILE",
+  "user_agent": "cli-agent-bridge-gigachat-gopro/1.0",
+  "max_concurrent_max": 16,
+  "default_max_tokens": 65536,
+  "default_safe_input_tokens": 393216,
+  "connect_timeout_s": 10,
+  "token_timeout_s": 15,
+  "token_retry_count": 3,
+  "token_backoff_base_s": 0.5,
+  "token_backoff_cap_s": 4.0,
+  "token_cooldown_s": 10.0,
+  "max_body_bytes": 16777216,
+  "max_response_bytes": 4194304,
+  "read_chunk_bytes": 16384,
+  "retry_after_s": 5,
+  "request_id_max_len": 128,
+  "session_digest_hex_len": 24,
+  "session_anchor": "first_user",
+  "poc_prompt_chars": 71790,
+  "poc_prompt_tokens": 24820,
+  "ca_file_fallbacks": [
+    "/opt/homebrew/etc/ca-certificates/cert.pem",
+    "/usr/local/etc/ca-certificates/cert.pem"
+  ]
+}
