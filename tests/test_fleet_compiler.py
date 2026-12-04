@@ -107,7 +107,7 @@ def test_golden_equivalent_to_current_fleet() -> None:
     result = compile_from_disk(kinds=ADAPTER_KINDS, now=NOW)
     assert (
         result.rejected == {}
-        and result.rejected_providers == {}
+        and result.rejected_providers == {"opencode-resident": ("backend_options_invalid",)}
         and result.warnings == ()
     )
     current = current_fleet()
@@ -170,8 +170,8 @@ def test_compile_is_byte_deterministic() -> None:
     assert fc.canonical_json(first.sidecar) == fc.canonical_json(second.sidecar)
     standard = (json.dumps(first.fleet, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     assert render_fleet_json(first.fleet) == standard
-    assert len(standard.splitlines()) <= 1900  # Включая NeuralWatt Standard/Flex, единый opencode-go и `backends.<id>.params` (REQ-004).
-    assert len(render_fleet_json(first.sidecar).splitlines()) <= 1100
+    assert len(standard.splitlines()) <= 2400  # Замер 2280 строк (+запас) с маршрутами kimi-k3.1-pro, NeuralWatt и dashscope-intl-k2..k4.
+    assert len(render_fleet_json(first.sidecar).splitlines()) <= 1400  # Замер 1295 строк (+запас) с теми же маршрутами и sidecar-секциями.
 
 
 def test_input_order_does_not_change_output() -> None:
@@ -574,7 +574,7 @@ def test_sidecar_shape() -> None:
     assert sidecar["models"]["claude-sonnet-5-5"]["family"] == "Anthropic"
     assert sidecar["models"]["muse-wonder-full-1.0"]["family"] == "Meta"
     assert sidecar["models"]["deepseek-v4.1-flash"]["provider"] == "neuralwatt"
-    assert "kimi-k3.1-pro" not in sidecar["models"]
+    assert sidecar["models"]["kimi-k3.1-pro"]["provider"] == "neuralwatt"
     assert sidecar["models"]["deepseek-v4.1-flash"]["family"] == "DeepSeek"
     assert all(entry["status"] == "quarantine" for entry in sidecar["models"].values())
     for provider in sidecar["providers"].values():

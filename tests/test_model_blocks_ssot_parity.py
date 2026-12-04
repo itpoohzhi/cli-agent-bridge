@@ -269,3 +269,11 @@ def test_behavioral_parity_with_canon() -> None:
     assert _snapshot_helpers(ssot) == _snapshot_helpers(canon)
     assert _snapshot_parsing_and_matching(ssot) == _snapshot_parsing_and_matching(canon)
     assert _snapshot_lint_and_mutation(ssot) == _snapshot_lint_and_mutation(canon)
+
+
+def test_unblock_whole_entry_without_transports() -> None:
+    """Снятие без указания транспортов удаляет запись модели со списком транспортов."""
+    spec = ssot.BlockMutationSpec(action="unblock", models=("openai/gpt-5",))
+    plan = ssot.plan_block_mutation(CORPUS_MD, spec, now_utc=FIXED_NOW)
+    assert plan.after_text != CORPUS_MD
+    assert all(e.models != ("openai/gpt-5",) for e in ssot.parse_section1_blocks(plan.after_text, now_utc=FIXED_NOW))

@@ -1,37 +1,38 @@
 {
-  "compiled_at": "2026-12-03T07:00:00+0000",
+  "compiled_at": "1970-01-01T00:00:00+0000",
   "compiler_version": 1,
-  "fleet_sha256": "d5a2368160a1852302d25f3b2f0b6a732d5abf558577285ffdf74ea59af17ed5",
+  "fleet_sha256": "ce0b129e1cc44d1ac6905e655e7a804e4ef6167bba0e4d0eb4446941ba9a4f16",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
-      "_fleet.yaml": "6c3074b7a76157a4808e1d1230c7df0f33e5f4187b760524ca5999fcf08ecc98",
+      "_fleet.yaml": "0bce3bb7625628a66c6d9b4e58a637d45703c7997dd4cda8e511e372918c247d",
       "agy-passthrough.yaml": "7a05b980065274efc347c8c7b6bcce95c58a01954ac4b53083ab840d0118915f",
       "agy.yaml": "b469a3321a89a32e65a219c0de5e924ed77bf4b5a6000561b25a5e4523a06917",
       "claude-p-bridge-http.yaml": "f3335d9ff465dd5790961de7db88f4ad520d8142a075766818952876db4d9a88",
       "claude-p.yaml": "f571dab6292034634dee4e1519594af2195c5697b2b17e646ba4f7f416e24416",
-      "cloudru.yaml": "0206cdabe31649ca6cd00a9f267e8c387732fd1e3b6e2de3c36cb458fecdc167",
+      "cloudru.yaml": "44535d6ed24909ccbb9a1a74e035cd316df4a3093cc73f782e6add0de9959dba",
       "codex.yaml": "66f333ec768e0b8f926340f8e3144ed286a1e274dcb2b2694995c3035b6ae6dd",
       "dashscope-intl-k2.yaml": "a2094274c6e68140707cff55ebe2a5a9900251935e8cfe96319103e397392fc9",
       "dashscope-intl-k3.yaml": "5ae75195bc228384621e3b8be92c8205c73cda335450c76a111be2de8366413e",
       "dashscope-intl-k4.yaml": "817b95657f520d056498146bd4ac62e26fa0ca020a71f1317992cff86dd87527",
-      "dashscope-intl.yaml": "a2e543b5ceefbf5b1e6613c571e8170fe484a4ef8abb0b89a24ab9aee44b021b",
+      "dashscope-intl.yaml": "7b2bb751f3480c549ad10ab6fff6e2e7df3709a0024b15fdb9b23d9bb7302738",
       "deepseek-direct.yaml": "0fbcbac97d6120fe4e713882fdfb9621a495057e24408cc0fedd081d083caec2",
       "droid.yaml": "d2e2381093c695824123749e302d57028a113b7a522d7b29a8cdcc6b1c661e47",
+      "gigachat-corp.yaml": "472acc839856c4f57592a32d08cbac2e32fb4572f4add01e9be519419acf6d9f",
       "muse.yaml": "5e7b7200e37d0bf99afd88f59a55239736617a29d096ae6729f8273bf05a81a6",
-      "neuralwatt-flex.yaml": "0c60008a5addb7874549e8dae6fd49308b8d68737735ffc98888de72220b4601",
-      "neuralwatt-speed.yaml": "b0b3971d6dd3521b4fac19e6a304a371d704dfc6dcc1130111f0a0ff9c7e9267",
-      "neuralwatt.yaml": "d00bde2912d4c9650a87387113f33cf222c88d26fb922989f36036da58b4189b",
+      "neuralwatt-flex.yaml": "cb7f017aa2656e897f9880b1f3194de7ca91f9b4c89c55646f785383a7538660",
+      "neuralwatt-speed.yaml": "b21668e991094ba25d20a67fcca24c99dae2bf0652c39f7e513d6d761c361fd9",
+      "neuralwatt.yaml": "0a9fece0c5590069deb95bded12030ce3082877d25ccb478b6a1ce1ea8f74483",
       "openai-key-2.yaml": "5560148e271de6a80d18dc9fb3da15ed4de3d443bb54d809efc09c912557026d",
       "openai-key-3.yaml": "7474cbd5cb076fbde24a87966b1d50a54c854f468e2ff139b7b1deb9fb295894",
       "opencode-go-claude.yaml": "53a54fa5842ee6e074d906e4ff9e968f1e06735d416435607f63b25c43ab295b",
       "opencode-go-sub1.yaml": "cfec5e987e81f50f9e2f1db08296d7b39ce6a91c53f1ff09d52f34a31a2d9913",
       "opencode-go-sub2.yaml": "a0a9a852f7751c54d875ebb71e526a585b263e85bebd9cb9d2533f3fdb5faea7",
-      "opencode-go.yaml": "5faca84497281e59615f413e09d05d0e41d3b2f7d00dd8184f72fad97b5cb552",
+      "opencode-go.yaml": "453bcc10a8c29dd29d91e7cd93729ad0eb3b7e8efae0462f66a06808c6ba677b",
       "opencode-resident.yaml": "1e5de215d4a21aaaa3141f8d39fbd7fcc1fe4a71359e8b623d2a3e972ee1084b",
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636"
     },
-    "manifests_sha256": "4091a892d1d12c14270788fe97ed95ca70a9a77a509d00a08299ff0e69b28dac"
+    "manifests_sha256": "b526ddcec88696e5238c897a6e1ba5563d3313f48e2dffe4d45d6b3cac63bcd9"
   },
   "models": {
     "beam-free": {
@@ -363,15 +364,19 @@
       "status": "quarantine"
     },
     "gigachat-4-708b-a41": {
-      "alternates": [],
+      "alternates": [
+        {
+          "provider": "cloudru"
+        }
+      ],
       "efforts_proven": [],
       "family": "Sber",
       "family_source": "exact_map",
       "history": [],
       "in_fleet": true,
-      "provider": "cloudru",
+      "provider": "gigachat-corp",
       "quorum_eligible": false,
-      "quota_group": "cloudru",
+      "quota_group": "gigachat-corp",
       "status": "quarantine"
     },
     "glm-5.3-flash": {
@@ -478,6 +483,9 @@
     "kimi-k3.1-pro": {
       "alternates": [
         {
+          "provider": "dashscope-intl"
+        },
+        {
           "provider": "dashscope-intl-k2"
         },
         {
@@ -492,9 +500,9 @@
       "family_source": "exact_map",
       "history": [],
       "in_fleet": true,
-      "provider": "dashscope-intl",
+      "provider": "neuralwatt",
       "quorum_eligible": false,
-      "quota_group": "dashscope-intl",
+      "quota_group": "neuralwatt",
       "status": "quarantine"
     },
     "kimi-k3.1-pro-flex": {
@@ -808,7 +816,7 @@
       },
       "enabled": true,
       "kind": "passthrough",
-      "max_concurrent": 4,
+      "max_concurrent": 2,
       "quota_group": "cloudru",
       "timeout_s": 300
     },
@@ -966,6 +974,22 @@
       "quota_group": "factory-droid",
       "timeout_s": 450
     },
+    "gigachat-corp": {
+      "allow_base_url": [
+        {
+          "host": "gigachat.sberdevices.ru",
+          "path_prefix": "/",
+          "port": 443,
+          "scheme": "https"
+        }
+      ],
+      "bridge": true,
+      "enabled": true,
+      "kind": "gigachat_gopro",
+      "max_concurrent": 4,
+      "quota_group": "gigachat-corp",
+      "timeout_s": 1800
+    },
     "muse": {
       "allow_base_url": [],
       "bridge": true,
@@ -985,6 +1009,14 @@
         }
       ],
       "bridge": true,
+      "direct": {
+        "http": {
+          "per_request_headers": {
+            "x-opencode-session": "{session_affinity}"
+          }
+        },
+        "type": "cli"
+      },
       "enabled": true,
       "kind": "passthrough",
       "max_concurrent": 8,
@@ -1001,6 +1033,14 @@
         }
       ],
       "bridge": true,
+      "direct": {
+        "http": {
+          "per_request_headers": {
+            "x-opencode-session": "{session_affinity}"
+          }
+        },
+        "type": "cli"
+      },
       "enabled": true,
       "kind": "passthrough",
       "max_concurrent": 2,
@@ -1017,6 +1057,14 @@
         }
       ],
       "bridge": true,
+      "direct": {
+        "http": {
+          "per_request_headers": {
+            "x-opencode-session": "{session_affinity}"
+          }
+        },
+        "type": "cli"
+      },
       "enabled": true,
       "kind": "passthrough",
       "max_concurrent": 5,
@@ -1100,9 +1148,9 @@
       },
       "enabled": true,
       "kind": "passthrough",
-      "max_concurrent": 64,
+      "max_concurrent": 8,
       "quota_group": "opencode-go",
-      "timeout_s": 180
+      "timeout_s": 600
     },
     "opencode-go-claude": {
       "allow_base_url": [
