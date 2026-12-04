@@ -159,7 +159,7 @@ class StreamResponseAggregator:
         created = _int(event.get("created"))
         if created is not None:
             self._created = created
-        self._state_id = _text(event.get("tools_state_id")).strip() or self._state_id
+        self._state_id = _text(event.get("tools_state_id")).strip() or _text(event.get("tool_state_id")).strip() or self._state_id
         raw_usage = _as_mapping(event.get("usage"))
         if raw_usage is not None:
             usage = (
@@ -237,7 +237,7 @@ class StreamResponseAggregator:
     def _set_finish(self, reason: str) -> None:
         """Фиксирует finish_reason с fail-closed проверкой цензуры."""
         _guard_censor(reason)
-        self._finish_reason = reason
+        self._finish_reason = _FINISH_TOOL_CALLS if reason == "function_call" else reason
 
     def _consume_choice(self, choice: Mapping[str, object]) -> None:
         """Обрабатывает delta стрима (или message одиночного ответа)."""
@@ -256,7 +256,7 @@ class StreamResponseAggregator:
         reasoning = _text(delta.get("reasoning_content"))
         if reasoning:
             self._reasoning.append(reasoning)
-        self._state_id = _text(delta.get("tools_state_id")).strip() or self._state_id
+        self._state_id = _text(delta.get("tools_state_id")).strip() or _text(delta.get("tool_state_id")).strip() or self._state_id
         self._consume_tools(delta.get("tool_calls"))
 
     def _consume_tools(self, raw: object) -> None:

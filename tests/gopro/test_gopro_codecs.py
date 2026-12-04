@@ -95,14 +95,11 @@ def test_history_golden() -> None:
         {"role": "reasoning", "content": [{"text": "Нужен инструмент"}]},
         {
             "role": "assistant",
-            "content": [{"type": "text", "text": "Проверяю"}],
-            "function_call": {
-                "id": "call_lookup",
-                "name": "lookup",
-                "arguments": {"city": "Москва"},
-            },
+            "content": [{"type": "text", "text": "Проверяю"}, {
+                "function_call": {"id": "call_lookup", "name": "lookup", "arguments": {"city": "Москва"}},
+            }],
         },
-        {"role": "function_result", "name": "lookup", "result": '"найдено"'},
+        {"role": "tool", "content": [{"function_result": {"name": "lookup", "result": '"найдено"'}}]},
     ]
 
 
@@ -145,21 +142,19 @@ def test_options_golden(limits: GoProLimits) -> None:
             "function": {
                 "name": "lookup",
                 "description": "Поиск",
-                "parameters": {"type": "object"},
+                "parameters": {"type": "object", "additionalProperties": False},
             },
         }],
-        "tool_config": {"mode": "auto"},
         "response_format": {"type": "json_object"},
     }) == {
         "model": "GigaChat-4-708B-A41B",
         "messages": [{"role": "user", "content": [{"type": "text", "text": "Привет"}]}],
         "stream": True,
         "model_options": {"max_tokens": limits.default_max_tokens},
-        "tools": [{
-            "name": "lookup",
-            "description": "Поиск",
-            "parameters": {"type": "object"},
-        }],
+        "tools": [{"functions": {"specifications": [{
+            "name": "lookup", "description": "Поиск",
+            "parameters": {"type": "object", "additionalProperties": False},
+        }]}}],
         "tool_config": {"mode": "auto"},
         "tools_state_id": "state_previous",
         "response_format": {"type": "json_object"},
@@ -274,7 +269,7 @@ def test_presend_character_guard_boundary(limits: GoProLimits) -> None:
     )
     empty: dict[str, object] = {
         "messages": [{"role": "user", "content": [{"type": "text", "text": ""}]}],
-        "tools": [{"name": "lookup", "parameters": {"type": "object"}}],
+        "tools": [{"functions": {"specifications": [{"name": "lookup", "parameters": {"type": "object"}}]}}],
     }
     overhead = len(json.dumps(
         empty, ensure_ascii=False, sort_keys=True, separators=(",", ":")
@@ -282,7 +277,7 @@ def test_presend_character_guard_boundary(limits: GoProLimits) -> None:
     text = "я" * (budget - overhead)
     extra: dict[str, object] = {
         "messages": [{"role": "user", "content": text}],
-        "tools": empty["tools"],
+        "tools": [{"name": "lookup", "parameters": {"type": "object"}}],
     }
     assert _request(limits, extra)["messages"] == [
         {"role": "user", "content": [{"type": "text", "text": text}]}

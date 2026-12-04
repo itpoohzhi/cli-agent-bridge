@@ -63,7 +63,8 @@ def test_history_validation_edges() -> None:
             "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": ""}}],
         }
     ])
-    assert _mapping(converted[0]["function_call"])["arguments"] == {}
+    block = _mapping(cast("list[object]", converted[int()]["content"])[int()])
+    assert _mapping(block["function_call"])["arguments"] == {}
 
 
 def test_options_validation_edges(limits: GoProLimits) -> None:
@@ -75,6 +76,8 @@ def test_options_validation_edges(limits: GoProLimits) -> None:
         {"temperature": float("nan")},
         {"tool_choice": "required"},
         {"tools": "not-a-list"},
+        {"tool_choice": "invalid"},
+        {"tool_choice": {"function": {"name": "lookup"}}},
     ):
         with pytest.raises(GoProRequestError) as caught:
             _ = build_gopro_request(
@@ -103,7 +106,46 @@ def test_options_validation_edges(limits: GoProLimits) -> None:
             ),
         )
     )
-    assert "tools" not in none_req
+    assert "tools" not in none_req and "tool_config" not in none_req
+
+
+@pytest.mark.parametrize("choice, expected", [
+    ("auto", {"mode": "auto"}),
+    ("required", {"mode": "forced"}),
+    ({"type": "function", "function": {"name": "lookup"}}, {"mode": "forced", "function_name": "lookup"}),
+    ({"function": {"name": "lookup"}}, {"mode": "forced", "function_name": "lookup"}),
+])
+def test_tool_choice_policy(limits: GoProLimits, choice: object, expected: object) -> None:
+    """Выбор инструмента преобразуется в политику GoPro v2."""
+    body: dict[str, object] = {"messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "lookup"}}], "tool_choice": choice}
+    raw = build_gopro_request(body, "m", limits.default_max_tokens, limits,
+                             safe_input_tokens=limits.default_safe_input_tokens)
+    assert _mapping(cast("object", json.loads(raw)))["tool_config"] == expected
+
+
+@pytest.mark.parametrize("choice", [False, "bad", {}, {"type": "other"}, {"function": {"name": ""}}])
+def test_invalid_choice_with_tools(limits: GoProLimits, choice: object) -> None:
+    """Наличие инструментов не скрывает ошибку выбора."""
+    with pytest.raises(GoProRequestError) as caught:
+        _ = build_gopro_request({"messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "lookup"}], "tool_choice": choice}, "m",
+            limits.default_max_tokens, limits, safe_input_tokens=limits.default_safe_input_tokens)
+    assert caught.value.status == HTTPStatus.BAD_REQUEST
+
+
+def test_multiple_history_calls() -> None:
+    """Два вызова остаются одним ходом, результаты связаны по идентификаторам."""
+    calls = [{"id": name, "function": {"name": name, "arguments": "{}"}} for name in ("lookup", "search")]
+    messages: list[object] = [{"role": "assistant", "content": "Проверяю", "tool_calls": calls}]
+    messages.extend({"role": "tool", "tool_call_id": name, "content": "ok"} for name in ("lookup", "search"))
+    assert convert_messages(messages) == [
+        {"role": "assistant", "content": [{"type": "text", "text": "Проверяю"},
+            {"function_call": {"id": "lookup", "name": "lookup", "arguments": {}}},
+            {"function_call": {"id": "search", "name": "search", "arguments": {}}}]},
+        {"role": "tool", "content": [{"function_result": {"name": "lookup", "result": '"ok"'}}]},
+        {"role": "tool", "content": [{"function_result": {"name": "search", "result": '"ok"'}}]},
+    ]
 
 
 def test_error_mapping_and_transport_failures() -> None:

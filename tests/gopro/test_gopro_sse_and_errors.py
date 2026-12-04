@@ -50,6 +50,48 @@ def _payloads(output: list[str]) -> list[Mapping[str, object]]:
     ]
 
 
+def test_real_function_call_wire() -> None:
+    """Живой блочный вызов нормализуется вместе с состоянием и завершением."""
+    codec = GoProStreamTranscoder("m")
+    payloads = _payloads(codec.feed(_wire("message", {
+        "model": "GigaChat-4-708B-A41B:4.0.17.11", "created_at": 1796350039,
+        "messages": [{"role": "assistant", "tool_state_id": "state-live", "content": [
+            {"function_call": {"id": "call-live", "name": "get_secret_code", "arguments": {"topic": "квазар"}}}]}],
+        "finish_reason": "function_call",
+    })))
+    function = {"name": "get_secret_code", "arguments": json.dumps({"topic": "квазар"}, ensure_ascii=False)}
+    assert payloads[int()]["choices"] == [{"index": int(), "delta": {"role": "assistant",
+        "tool_calls": [{"index": int(), "id": "call-live", "type": "function", "function": function}]}, "finish_reason": None}]
+    agg = StreamResponseAggregator("m")
+    for payload in payloads:
+        assert payload["tools_state_id"] == "state-live"
+        agg.feed(payload)
+    assert agg.finish()["choices"] == [{"index": int(), "finish_reason": "tool_calls", "logprobs": None,
+        "message": {"role": "assistant", "content": "", "tools_state_id": "state-live",
+                    "tool_calls": [{"id": "call-live", "type": "function", "function": function}]}}]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_cross_event_tool_indices(explicit: bool) -> None:
+    """Неявные индексы растут между кадрами и после явного индекса."""
+    codec = GoProStreamTranscoder("m")
+    agg = StreamResponseAggregator("m")
+    start = int(True) if explicit else int()
+    for position, name in enumerate(("lookup", "search")):
+        call: dict[str, object] = {"id": name, "name": name, "arguments": {}}
+        if explicit and position == int():
+            call["index"] = start
+        output = codec.feed(_wire("message", {"messages": [{"role": "assistant", "content": [{"function_call": call}]}]}))
+        payload = _payloads(output)[int()]
+        choice = _mapping(cast("list[object]", payload["choices"])[int()])
+        tools = cast("list[object]", _mapping(choice["delta"])["tool_calls"])
+        assert _mapping(tools[int()])["index"] == start + position
+        agg.feed(payload)
+    choice = _mapping(cast("list[object]", agg.finish()["choices"])[int()])
+    tools = cast("list[object]", _mapping(choice["message"])["tool_calls"])
+    assert [_mapping(tool)["id"] for tool in tools] == ["lookup", "search"]
+
+
 def test_event_reset_and_fragmented_utf8() -> None:
     """VER-010: event не наследуется следующим кадром, UTF-8 не теряется."""
     parser = SSEFrameParser()

@@ -38,14 +38,20 @@ def _extract_content_text(content: object) -> str:
     )
 
 
-def extract_messages_delta(raw: object) -> dict[str, object] | None:
-    """Преобразует GoPro v2 ``messages[]`` в плоскую OpenAI-дельту.
+def _message_tools(msg: Mapping[str, object]) -> list[object]:
+    """Принимает блочные вызовы v2 и прежние формы вызовов функций."""
+    tools = list(as_list(msg.get("tool_calls")))
+    if (call := as_mapping(msg.get("function_call"))) is not None:
+        tools.append(call)
+    for item in as_list(msg.get("content")):
+        if (part := as_mapping(item)) is not None:
+            if (call := as_mapping(part.get("function_call"))) is not None:
+                tools.append(call)
+    return tools
 
-    Элементы с ``role == "reasoning"`` маппятся в ``reasoning_content``,
-    остальные текстовые элементы — в ``content``. Поле ``role`` намеренно
-    не выставляется, чтобы транскодер опубликовал ``"role": "assistant"``
-    на первом непустом чанке.
-    """
+
+def extract_messages_delta(raw: object) -> dict[str, object] | None:
+    """Извлекает текст, reasoning и вызовы; роль выставляет транскодер."""
     if not isinstance(raw, list):
         return None
     delta: dict[str, object] = {}
@@ -59,10 +65,8 @@ def extract_messages_delta(raw: object) -> dict[str, object] | None:
         if text:
             target = reasoning_parts if as_text(msg.get("role")) == "reasoning" else content_parts
             target.append(text)
-        tools.extend(as_list(msg.get("tool_calls")))
-        if (call := as_mapping(msg.get("function_call"))) is not None:
-            tools.append(call)
-        if state_id := as_text(msg.get("tools_state_id")).strip():
+        tools.extend(_message_tools(msg))
+        if state_id := (as_text(msg.get("tools_state_id")).strip() or as_text(msg.get("tool_state_id")).strip()):
             delta["tools_state_id"] = state_id
         if finish := as_text(msg.get("finish_reason")):
             delta["finish_reason"] = finish
