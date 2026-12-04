@@ -31,6 +31,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence, Tuple, Union
 
+from core.state_paths import DEFAULT_STATE_DIR as DEFAULT_STATE_DIR, resolve_state_dir as _resolve_state_dir
+
 GLOBAL_WHITELIST: Tuple[str, ...] = (
     "reasoning_effort",
     "effort",
@@ -63,7 +65,6 @@ DEFAULT_QUORUM_PREFIXES: Tuple[str, ...] = (
     "hats",
     "brief",
 )
-DEFAULT_STATE_DIR = "~/work/cli-agent-bridge/state"
 PROFILE_FILENAME = "param-profiles.json"
 REVIEW_PROFILE_HEADER_VALUE = "zero-canon"
 
@@ -137,8 +138,8 @@ def resolve_quorum_prefixes(env: Optional[Mapping[str, str]] = None) -> Tuple[st
 
 
 def resolve_state_dir(env: Optional[Mapping[str, str]] = None) -> Path:
-    raw = _env(env).get("BRIDGE_STATE_DIR") or DEFAULT_STATE_DIR
-    return Path(os.path.expanduser(str(raw)))
+    """Каталог состояния из независимого SSOT `core.state_paths` (D9/F-44)."""
+    return _resolve_state_dir(env)
 
 
 # --------------------------------------------------------------------------

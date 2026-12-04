@@ -1743,7 +1743,7 @@ class NonstreamViaStreamHubE2ETests(BridgeCase):
                     self.assertEqual(status, 200)
                     self.assertEqual(set(data), _HEALTH_KEYS)
                     self.assertEqual(len(data), 7)
-                    self.assertEqual(data["transport"], "droid-exec")
+                    self.assertEqual(data["transport"], "universal-bridge")
                     self.assertIs(data["tool_emulation"], True)
 
     def test_error_body_keeps_droid_error_type_for_all_neutral_flag_values(self) -> None:

@@ -85,6 +85,7 @@ from core.nonstream_aggregator import (
     _wire_usage,
     aggregate_events,
     choice_index,
+    drain_reader_eof,
     normalize_completion_payload,
 )
 from core.nonstream_aggregator import request_deadlines as request_deadlines
@@ -168,6 +169,8 @@ DEFAULT_READ_TIMEOUT_S = 1800.0
 DEFAULT_IDLE_TIMEOUT_S = 600.0
 DEFAULT_TOTAL_TIMEOUT_S = 1800.0
 DEFAULT_QUEUE_TIMEOUT_S = 900.0
+# Live-замер :9882 2026-12-04 (n=15): p50=10.8ms, p95=24.2ms, max=116.5ms; запас 2.5x -> 0.3s.
+DEFAULT_EOF_DRAIN_TIMEOUT_S: float = 0.3
 
 KIND = "passthrough"
 
@@ -213,6 +216,14 @@ def _positive_float(environ: Mapping[str, str], name: str, default: float) -> fl
     except ValueError:
         return default
     return value if math.isfinite(value) and value > 0 else default
+
+
+def _non_negative_float(environ: Mapping[str, str], name: str, default: float) -> float:
+    try:
+        value = float(str(environ.get(name, "")).strip())
+    except ValueError:
+        return default
+    return max(0.0, value) if math.isfinite(value) else default
 
 
 def _without_directive(headers: Mapping[str, str]) -> Mapping[str, str]:
@@ -292,6 +303,7 @@ class PassthroughLimits:
     heartbeat_interval_s: float = 12.0
     poll_interval_s: float = 0.1
     reader_join_timeout_s: float = 0.2
+    eof_drain_timeout_s: float = DEFAULT_EOF_DRAIN_TIMEOUT_S
     read_queue_max_entries: int = 1
     repetition_max_repeats: int = DEFAULT_MAX_REPETITION_REPEATS
     repetition_max_token_len: int = DEFAULT_MAX_REPETITION_TOKEN_LEN
@@ -306,7 +318,7 @@ class PassthroughLimits:
     def from_env(
         cls, environ: Optional[Mapping[str, str]] = None
     ) -> "PassthroughLimits":
-        """Лимиты из окружения; нечисловое и неположительное значение -> default."""
+        """Нечисловое и неположительное -> default; EOF drain допускает ноль."""
         env = os.environ if environ is None else environ
         import logging
         from core.passthrough_override_warning import apply_passthrough_timeout_overrides
@@ -338,6 +350,9 @@ class PassthroughLimits:
             heartbeat_interval_s=pf(pt_env, "BRIDGE_SSE_HEARTBEAT_INTERVAL_S", 12.0),
             poll_interval_s=ns.poll_interval_s,
             reader_join_timeout_s=pf(env, "BRIDGE_PASSTHROUGH_READER_JOIN_TIMEOUT_S", 0.2),
+            eof_drain_timeout_s=_non_negative_float(
+                env, "BRIDGE_SSE_EOF_DRAIN_TIMEOUT_S", DEFAULT_EOF_DRAIN_TIMEOUT_S
+            ),
             read_queue_max_entries=pi(env, "BRIDGE_PASSTHROUGH_READ_QUEUE_MAX_ENTRIES", 1),
             repetition_max_repeats=bi(env, ENV_REPETITION_MAX_REPEATS, DEFAULT_MAX_REPETITION_REPEATS, 3, 1000),
             repetition_max_token_len=bi(env, ENV_REPETITION_MAX_TOKEN_LEN, DEFAULT_MAX_REPETITION_TOKEN_LEN, 8, 512),
@@ -654,6 +669,7 @@ class _TimedSseReader:
         window: LivenessWindow | None = None,
         enforce: bool = False,
     ) -> None:
+        self._raw_readline = readline
         self.limits = limits
         self.cell = SlidingDeadline.wrap(deadline)
         self.write = write
@@ -661,21 +677,22 @@ class _TimedSseReader:
         self.items: queue.Queue[bytes | Exception] = queue.Queue(
             maxsize=limits.read_queue_max_entries
         )
-        self.stop = threading.Event()
+        self.stop_event = threading.Event()
+        self.stop = self.stop_event  # Совместимость со старыми потребителями класса.
         self.request_read: threading.Semaphore = threading.Semaphore(0)
         self.last_input = time.monotonic()
 
         def read() -> None:
             try:
-                while not self.stop.is_set():
+                while not self.stop_event.is_set():
                     # Без чтения вперёд: после [DONE]/ошибки поток не должен
                     # удерживать lock HTTPResponse в блокирующем readline.
                     if not self.request_read.acquire(timeout=limits.poll_interval_s):
                         continue
-                    if self.stop.is_set():
+                    if self.stop_event.is_set():
                         return
                     line = readline(limits.max_body_bytes + 1)
-                    while not self.stop.is_set():
+                    while not self.stop_event.is_set():
                         try:
                             self.items.put(line, timeout=limits.poll_interval_s)
                             break
@@ -684,7 +701,7 @@ class _TimedSseReader:
                     if not line:
                         return
             except (OSError, http.client.HTTPException, ValueError) as exc:
-                while not self.stop.is_set():
+                while not self.stop_event.is_set():
                     try:
                         self.items.put(exc, timeout=limits.poll_interval_s)
                         return
@@ -726,9 +743,61 @@ class _TimedSseReader:
             return item
 
     def close(self) -> None:
-        self.stop.set()
+        self.stop_event.set()
         self.request_read.release()
         self.thread.join(timeout=self.limits.reader_join_timeout_s)
+
+    def _abort_underlying_reader(self) -> None:
+        """Пробуждает заблокированный readline только при истечении drain timeout."""
+        owner = getattr(self._raw_readline, "__self__", None)
+        fp = getattr(owner, "fp", None)
+        raw = getattr(fp, "raw", None)
+        candidates = (
+            owner,
+            fp,
+            raw,
+            getattr(raw, "_sock", None),
+            getattr(owner, "_sock", None),
+        )
+        seen: set[int] = set()
+        for candidate in candidates:
+            if candidate is None or id(candidate) in seen:
+                continue
+            seen.add(id(candidate))
+            shutdown = getattr(candidate, "shutdown", None)
+            if callable(shutdown):
+                try:
+                    shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        for stream in (fp, owner):
+            close = getattr(stream, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except (OSError, ValueError):
+                    pass
+
+    def drain_eof(self, timeout_s: float) -> bool:
+        """Дочитывает хвостовой EOF/chunked-терминатор без влияния на TTFB."""
+        if timeout_s <= 0:
+            return False
+        deadline = time.monotonic() + timeout_s
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            self.request_read.release()
+            try:
+                item = self.items.get(timeout=rem)
+            except queue.Empty:
+                self.stop_event.set()
+                self._abort_underlying_reader()
+                return False
+            if isinstance(item, Exception):
+                return False
+            if not item:
+                return True
 
 
 class _RepetitionLoop(Exception):
@@ -1020,7 +1089,10 @@ def relay_sse(
         deadline = time.monotonic() + limits.total_timeout_s
     reader = _TimedSseReader(readline, relay.write, limits, deadline, kw.get("window"))
     try:
-        return relay.run(reader)
+        outcome = relay.run(reader)
+        if outcome.done:
+            drain_reader_eof(reader, limits.eof_drain_timeout_s)
+        return outcome
     except (
         _EmptyToolCall,
         _ResponseFilterError,
@@ -1748,7 +1820,7 @@ class PassthroughAdapter(BackendAdapter):
         try:
             events = iter_sse_events(reader.readline, lim.max_body_bytes)
             events = _checked_events(events, mode_spec, lim)
-            return aggregate_events(
+            body = aggregate_events(
                 events,
                 on_sig,
                 lim.max_body_bytes,
@@ -1756,6 +1828,8 @@ class PassthroughAdapter(BackendAdapter):
                 client_gone=client_gone_fn,
                 input_includes_cache=self._input_includes_cache(),
             )
+            drain_reader_eof(reader, lim.eof_drain_timeout_s)
+            return body
         finally:
             reader.close()
 
