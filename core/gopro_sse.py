@@ -126,6 +126,7 @@ class GoProStreamTranscoder:
         self._observed_bytes, self._created = int(), int()
         self._upstream_id, self._state_id = "", ""
         self._usage: dict[str, object] | None = None
+        self._next_tool_index: int = int()
 
     def feed(self, chunk: bytes) -> list[str]:
         if self._closed:
@@ -174,7 +175,7 @@ class GoProStreamTranscoder:
             created = _integer(payload.get("created_at"))
         if created is not None:
             self._created = created
-        self._state_id = _text(payload.get("tools_state_id")).strip() or self._state_id
+        self._state_id = _text(payload.get("tools_state_id")).strip() or _text(payload.get("tool_state_id")).strip() or self._state_id
         kind = frame.event if frame.event != _MESSAGE else (_text(payload.get("object")) or _text(payload.get("type")) or _MESSAGE)
         self._raise_if_error(kind, payload)
         return kind, payload
@@ -225,7 +226,8 @@ class GoProStreamTranscoder:
 
     @staticmethod
     def _finish_reason(payload: Mapping[str, object], choice: Mapping[str, object] | None, delta: Mapping[str, object] | None) -> str:
-        return next((r for s in (payload, choice, delta) if s is not None and (r := _text(s.get("finish_reason")))), "")
+        reason = next((r for s in (payload, choice, delta) if s is not None and (r := _text(s.get("finish_reason")))), "")
+        return "tool_calls" if reason == "function_call" else reason
 
     def _finish_frames(self, finish: str, payload: Mapping[str, object]) -> list[str]:
         output = [_sse(self._chunk({}, finish, payload))]
@@ -240,17 +242,19 @@ class GoProStreamTranscoder:
     def _choice(payload: Mapping[str, object]) -> Mapping[str, object] | None:
         return next((c for i in _list(payload.get("choices")) if (c := _mapping(i)) is not None), None)
 
-    @staticmethod
-    def _tool_deltas(raw: object) -> list[object]:
+    def _tool_deltas(self, raw: object) -> list[object]:
+        """Назначает сквозные индексы, сохраняя явные индексы фрагментов."""
         tools: list[object] = []
-        for pos, item in enumerate(_list(raw)):
+        for item in _list(raw):
             if (call := _mapping(item)) is None:
                 continue
             fn = _mapping(call.get("function")) or call
             args = fn.get("arguments")
             args_text = args if isinstance(args, str) else "" if args is None else json.dumps(args, ensure_ascii=False)
             idx = _integer(call.get("index"))
-            tools.append({"index": idx if idx is not None else pos, "id": _text(call.get("id")), "type": "function",
+            idx = self._next_tool_index if idx is None else idx
+            self._next_tool_index = max(self._next_tool_index, idx + int(True))
+            tools.append({"index": idx, "id": _text(call.get("id")), "type": "function",
                           "function": {"name": _text(fn.get("name")), "arguments": args_text}})
         return tools
 
@@ -268,7 +272,7 @@ class GoProStreamTranscoder:
         role = _text(source.get("role"))
         if role or (not self._started and delta):
             delta["role"] = role or "assistant"
-        self._state_id = _text(source.get("tools_state_id")).strip() or self._state_id
+        self._state_id = _text(source.get("tools_state_id")).strip() or _text(source.get("tool_state_id")).strip() or self._state_id
         if not delta:
             return ""
         self._started = True

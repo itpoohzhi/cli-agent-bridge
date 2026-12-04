@@ -1,12 +1,4 @@
-"""Кодек опций OpenAI Chat Completions -> тело запроса GoPro v2 (без I/O).
-
-Тело собирается по allowlist-принципу: переносятся только поддержанные поля,
-OpenAI-специфичные ключи (``stream_options``, ``store``, ``metadata``, ``seed``,
-``n``, ``user`` и т. п.) отбрасываются. Upstream всегда получает ``stream=true``
-(AD-004). Все пороги берутся из SSOT: ``GoProLimits``
-(``adapters/gigachat_gopro_defaults.json``) и каталога модели манифеста
-(``catalog_max_tokens``, ``safe_input_tokens``); числовых литералов нет.
-"""
+"""Кодек опций GoPro v2: allowlist, stream=true, пороги из GoProLimits и каталога."""
 
 from __future__ import annotations
 
@@ -56,11 +48,7 @@ def _number(value: object, context: str) -> float:
 def _max_tokens(
     body: Mapping[str, object], catalog_max_tokens: int, limits: GoProLimits
 ) -> int:
-    """Приоритет max_completion_tokens > max_tokens, clamp по каталогу модели.
-
-    Явный null трактуется как отсутствие поля (семантика OpenAI); presence-check
-    не даёт «провалиться» к max_tokens, если max_completion_tokens задан неверно.
-    """
+    """Приоритет max_completion_tokens, null пропускается, потолок из каталога."""
     if catalog_max_tokens <= int():
         raise ValueError("gopro_codec_options: catalog_max_tokens должен быть > 0")
     raw: object = None
@@ -135,14 +123,14 @@ def _tool_entry(item: object, context: str) -> dict[str, object]:
 
 
 def _tools(body: Mapping[str, object]) -> list[dict[str, object]] | None:
-    """Нормализует tools в плоские дескрипторы name/description/parameters."""
+    """Оборачивает спецификации функций в контейнер GoPro v2."""
     raw = body.get("tools")
     if raw is None:
         return None
     if not isinstance(raw, list):
         raise GoProRequestError(_BAD_REQUEST, "tools: нужен JSON-массив")
     tools = [_tool_entry(item, f"tools[{i}]") for i, item in enumerate(cast("list[object]", raw))]
-    return tools or None
+    return [{"functions": {"specifications": tools}}] if tools else None
 
 
 def _tool_policy(
@@ -150,19 +138,24 @@ def _tool_policy(
 ) -> tuple[list[dict[str, object]] | None, dict[str, object] | None]:
     """Возвращает (tools, tool_config) с учётом OpenAI ``tool_choice``."""
     choice = body.get("tool_choice")
-    if choice is not None and choice != "auto":
-        if choice != "none":
-            raise GoProRequestError(
-                _BAD_REQUEST,
-                "tool_choice: поддержаны auto|none; принудительный вызов"
-                + " задаётся полем tool_config",
-            )
+    if choice == "none":
         return None, None
+    tools = _tools(body)
+    policy: dict[str, object] | None = {"mode": "auto"} if tools else None
+    if choice == "required" or isinstance(choice, Mapping):
+        if tools is None:
+            raise GoProRequestError(_BAD_REQUEST, "tool_choice: нужны tools")
+        policy = {"mode": "forced"}
+        if isinstance(choice, Mapping):
+            selected = _mapping(choice, "tool_choice")
+            if selected.get("type") not in (None, "function"):
+                raise GoProRequestError(_BAD_REQUEST, "tool_choice: нужен type=function")
+            function = _mapping(selected.get("function"), "tool_choice.function")
+            policy["function_name"] = _text(function.get("name"), "tool_choice.function.name")
+    elif choice is not None and choice != "auto":
+        raise GoProRequestError(_BAD_REQUEST, "tool_choice: неверный выбор инструмента")
     config = body.get("tool_config")
-    tool_config: dict[str, object] | None = None
-    if config is not None:
-        tool_config = dict(_mapping(config, "tool_config"))
-    return _tools(body), tool_config
+    return tools, dict(_mapping(config, "tool_config")) if config is not None else policy
 
 
 def _response_format(body: Mapping[str, object]) -> dict[str, object] | None:
@@ -294,4 +287,4 @@ def resolve_gopro_model(
             merged = {**model, **route, "id": eff_id} if route is not None else ({**model, "id": eff_id} if model.get("backend") == backend_id else None)
             if merged is not None and ((eff_id == target) if by_id else (merged.get("upstream_model") == target)):
                 return merged
-    raise GoProRequestError(400, "gopro_model_unavailable")
+    raise GoProRequestError(_BAD_REQUEST, "gopro_model_unavailable")

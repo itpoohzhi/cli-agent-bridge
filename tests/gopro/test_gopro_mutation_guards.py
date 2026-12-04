@@ -158,7 +158,7 @@ def test_codec_options_tool_description_empty_omitted(limits: GoProLimits) -> No
         limits=limits,
     )
     payload = _map(cast("object", json.loads(raw.decode("utf-8"))))
-    funcs = cast("list[dict[str, object]]", payload["tools"])
+    funcs = cast("list[dict[str, object]]", _map(_map(cast("list[object]", payload["tools"])[int()])["functions"])["specifications"])
     assert "description" not in funcs[0] and funcs[1]["description"] == "desc"
 
 

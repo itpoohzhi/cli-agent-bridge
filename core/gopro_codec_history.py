@@ -139,11 +139,8 @@ def _tool_result(
         raise GoProRequestError(
             _BAD_REQUEST, f"{context}: tool_call_id не найден среди вызовов"
         )
-    return {
-        "role": "function_result",
-        "name": name,
-        "result": _json_result(_content_text(message.get("content"), context)),
-    }
+    result = _json_result(_content_text(message.get("content"), context))
+    return {"role": "tool", "content": [{"function_result": {"name": name, "result": result}}]}
 
 
 def _content_blocks(text: str) -> list[dict[str, str]]:
@@ -152,9 +149,9 @@ def _content_blocks(text: str) -> list[dict[str, str]]:
 
 
 def _assistant_call(
-    item: object, text: str, tool_names: dict[str, str], call_context: str
+    item: object, tool_names: dict[str, str], call_context: str
 ) -> dict[str, object]:
-    """Собирает одно сообщение ассистента с ``function_call``."""
+    """Собирает контент-блок вызова функции ассистента."""
     call = _mapping(item, call_context)
     kind = call.get("type")
     if kind is not None and kind != "function":
@@ -166,11 +163,7 @@ def _assistant_call(
     name = _text(function.get("name"), f"{call_context}.function.name")
     tool_names[call_id] = name
     args = _arguments(function.get("arguments"), f"{call_context}.function.arguments")
-    return {
-        "role": "assistant",
-        "content": _content_blocks(text),
-        "function_call": {"id": call_id, "name": name, "arguments": args},
-    }
+    return {"function_call": {"id": call_id, "name": name, "arguments": args}}
 
 
 def _assistant(
@@ -189,10 +182,12 @@ def _assistant(
     if not calls:
         result.append({"role": "assistant", "content": _content_blocks(text)})
         return result
+    content: list[dict[str, object]] = []
+    if text:
+        content.append({"type": "text", "text": text})
     for position, item in enumerate(calls):
-        result.append(_assistant_call(item, text, tool_names, f"{context}.tool_calls[{position}]"))
-        # Текст ответа передаётся один раз — при первом вызове инструмента.
-        text = ""
+        content.append(_assistant_call(item, tool_names, f"{context}.tool_calls[{position}]"))
+    result.append({"role": "assistant", "content": content})
     return result
 
 
