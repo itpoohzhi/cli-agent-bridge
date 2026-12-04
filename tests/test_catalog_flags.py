@@ -11,7 +11,7 @@ import pytest
 
 import server
 from adapters import ADAPTER_KINDS
-from core import catalog_flags, param_adapter
+from core import catalog_flags, param_adapter, state_paths
 from core.backend_adapter import FleetViolation
 from core.catalog_flags import (
     CatalogFlags,
@@ -227,6 +227,11 @@ def test_state_dir_ssot_defaults_when_env_unset(
     monkeypatch.delenv("BRIDGE_STATE_DIR", raising=False)
     assert resolve_runtime_state_dir(tmp_path) == tmp_path / "state"
     assert param_adapter.resolve_state_dir({}) == catalog_flags.state_dir({})
+    assert (
+        param_adapter.DEFAULT_STATE_DIR
+        == catalog_flags.DEFAULT_STATE_DIR
+        == state_paths.DEFAULT_STATE_DIR
+    )
 
 
 def test_state_dir_strips_whitespace_env(

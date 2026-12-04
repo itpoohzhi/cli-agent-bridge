@@ -677,21 +677,22 @@ class _TimedSseReader:
         self.items: queue.Queue[bytes | Exception] = queue.Queue(
             maxsize=limits.read_queue_max_entries
         )
-        self.stop = threading.Event()
+        self.stop_event = threading.Event()
+        self.stop = self.stop_event  # Совместимость со старыми потребителями класса.
         self.request_read: threading.Semaphore = threading.Semaphore(0)
         self.last_input = time.monotonic()
 
         def read() -> None:
             try:
-                while not self.stop.is_set():
+                while not self.stop_event.is_set():
                     # Без чтения вперёд: после [DONE]/ошибки поток не должен
                     # удерживать lock HTTPResponse в блокирующем readline.
                     if not self.request_read.acquire(timeout=limits.poll_interval_s):
                         continue
-                    if self.stop.is_set():
+                    if self.stop_event.is_set():
                         return
                     line = readline(limits.max_body_bytes + 1)
-                    while not self.stop.is_set():
+                    while not self.stop_event.is_set():
                         try:
                             self.items.put(line, timeout=limits.poll_interval_s)
                             break
@@ -700,7 +701,7 @@ class _TimedSseReader:
                     if not line:
                         return
             except (OSError, http.client.HTTPException, ValueError) as exc:
-                while not self.stop.is_set():
+                while not self.stop_event.is_set():
                     try:
                         self.items.put(exc, timeout=limits.poll_interval_s)
                         return
@@ -742,40 +743,56 @@ class _TimedSseReader:
             return item
 
     def close(self) -> None:
-        self.stop.set()
+        self.stop_event.set()
         self.request_read.release()
         self.thread.join(timeout=self.limits.reader_join_timeout_s)
+
+    def _abort_underlying_reader(self) -> None:
+        """Пробуждает заблокированный readline только при истечении drain timeout."""
+        owner = getattr(self._raw_readline, "__self__", None)
+        fp = getattr(owner, "fp", None)
+        raw = getattr(fp, "raw", None)
+        candidates = (
+            owner,
+            fp,
+            raw,
+            getattr(raw, "_sock", None),
+            getattr(owner, "_sock", None),
+        )
+        seen: set[int] = set()
+        for candidate in candidates:
+            if candidate is None or id(candidate) in seen:
+                continue
+            seen.add(id(candidate))
+            shutdown = getattr(candidate, "shutdown", None)
+            if callable(shutdown):
+                try:
+                    shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        for stream in (fp, owner):
+            close = getattr(stream, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except (OSError, ValueError):
+                    pass
 
     def drain_eof(self, timeout_s: float) -> bool:
         """Дочитывает хвостовой EOF/chunked-терминатор без влияния на TTFB."""
         if timeout_s <= 0:
             return False
         deadline = time.monotonic() + timeout_s
-        owner = getattr(self._raw_readline, "__self__", None)
-        fp = getattr(owner, "fp", None)
         while True:
             rem = deadline - time.monotonic()
             if rem <= 0:
                 return False
-            if fp is not None and hasattr(fp, "fileno"):
-                try:
-                    fd = fp.fileno()
-                    ready, _, _ = select.select(
-                        [fd], [], [], min(self.limits.poll_interval_s, rem)
-                    )
-                except (OSError, ValueError):
-                    return False
-                if not ready:
-                    continue
             self.request_read.release()
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                return False
             try:
-                item = self.items.get(
-                    timeout=min(self.limits.poll_interval_s, rem)
-                )
+                item = self.items.get(timeout=rem)
             except queue.Empty:
+                self.stop_event.set()
+                self._abort_underlying_reader()
                 return False
             if isinstance(item, Exception):
                 return False
