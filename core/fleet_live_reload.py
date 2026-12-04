@@ -89,7 +89,9 @@ def _recompile_locked(providers_dir: Path, paths: tuple[Path, Path], only_if_cha
         write_compiled_state(result, *paths)
         return True
     except Exception as exc:  # noqa: BLE001 - любой сбой = fail-closed вызывающим слоем
-        _log.warning("fleet_recompile_failed err=%s", type(exc).__name__)
+        from core.compile_diagnostics import root_cause_code
+
+        _log.warning("fleet_recompile_failed err=%s cause=%s", type(exc).__name__, root_cause_code(exc))
         restore_files(snapshot)
         return False
 

@@ -118,8 +118,11 @@ def _compile_state(args: argparse.Namespace, state: Path) -> CompileResult | int
             now=now,
         )
     except CompileError as exc:
+        from core.compile_diagnostics import root_cause_code
+
         print(
-            f"FAIL: compile_error reason={exc.slug} model={exc.model}", file=sys.stderr
+            f"FAIL: compile_error reason={exc.slug} model={exc.model} cause={root_cause_code(exc)}",
+            file=sys.stderr,
         )
         return 1
     _report_rejections(result)
