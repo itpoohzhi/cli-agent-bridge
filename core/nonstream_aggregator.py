@@ -337,6 +337,16 @@ def normalize_completion_payload(
     return body
 
 
+def drain_reader_eof(reader: Any, timeout_s: float) -> bool:
+    """Дочитывает остаток SSE/chunked EOF (0\r\n\r\n) в пределах timeout_s."""
+    if timeout_s <= 0:
+        return False
+    drain_fn = getattr(reader, "drain_eof", None)
+    if callable(drain_fn):
+        return bool(drain_fn(timeout_s))
+    return False
+
+
 def aggregate_events(
     events: Iterable[tuple[bytes, str | None]],
     on_signal: SignalHook | None,
