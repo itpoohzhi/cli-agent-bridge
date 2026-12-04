@@ -147,6 +147,8 @@ def _start_thread(s: ProtocolState, p: JsonMap) -> TransitionResult:
         params["serviceTier"] = service_tier
     if zc and (base_inst := _str(p.get("base_instructions"))) is not None:
         params["baseInstructions"] = base_inst
+    if zc and (dev_inst := _str(p.get("developer_instructions"))) is not None:
+        params["developerInstructions"] = dev_inst
     if zc or st:
         params["sandbox"], params["approvalPolicy"] = "read-only", "never"
     nxt = ProtocolState(

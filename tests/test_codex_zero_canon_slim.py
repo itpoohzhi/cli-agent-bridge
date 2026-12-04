@@ -202,3 +202,79 @@ def test_codex_v2_driver_prepare_turn_sends_base_instructions_on_zero_canon(monk
     thr_req = h.sent[2]
     assert thr_req["method"] == "thread/start"
     assert thr_req["params"]["baseInstructions"] == slim.DEFAULT_ZERO_CANON_BASE_INSTRUCTIONS
+
+
+_FORBIDDEN_TOOL_NAMES = ("list_mcp_resources", "list_mcp_resource_templates", "mcp", "shell", "web_search")
+_EXTRA_DISABLED_FEATURES = (
+    "multi_agent", "shell_snapshot", "code_mode_host", "tool_call_mcp_elicitation", "mcp_connection_sharing",
+)
+
+
+def test_default_base_and_developer_instructions_forbid_all_tools_explicitly() -> None:
+    for text in (slim.DEFAULT_ZERO_CANON_BASE_INSTRUCTIONS, slim.DEFAULT_ZERO_CANON_DEVELOPER_INSTRUCTIONS):
+        for name in _FORBIDDEN_TOOL_NAMES:
+            assert name in text, name
+        assert "Do not call" in text
+
+
+def test_default_disable_features_cover_mcp_and_multi_agent_surface() -> None:
+    for feat in (*_EXTRA_DISABLED_FEATURES, "memories"):
+        assert feat in slim.DEFAULT_SLIM_DISABLE_FEATURES, feat
+    out = slim.apply_codex_zero_canon_slim({"model": "m"}, env={})
+    features = cast(dict[str, Any], out["features"])
+    for feat in _EXTRA_DISABLED_FEATURES:
+        assert features[feat] is False
+
+
+def test_forced_config_disables_memories_as_table_without_aliasing() -> None:
+    assert slim.SLIM_FORCED_CONFIG["memories"] == {"generate_memories": False, "use_memories": False}
+    out = slim.apply_codex_zero_canon_slim({"model": "m", "memories": {"extra": True}}, env={})
+    assert out["memories"] == {"generate_memories": False, "use_memories": False}
+    cast(dict[str, Any], out["memories"])["generate_memories"] = True
+    assert cast(dict[str, Any], slim.SLIM_FORCED_CONFIG["memories"])["generate_memories"] is False
+
+
+def test_prepare_home_toml_valid_with_memories_table_and_extra_features(tmp_path: Path) -> None:
+    src_codex = tmp_path / "h" / ".codex"
+    src_codex.mkdir(parents=True)
+    _ = (src_codex / "auth.json").write_text("{}\n", encoding="utf-8")
+    _ = (src_codex / "config.toml").write_text('model = "m"\n[memories]\nuse_memories = true\n', encoding="utf-8")
+    out = prepare_codex_zero_canon_home(
+        {"HOME": str(tmp_path / "h"), "CODEX_HOME": str(src_codex)}, tmp_path / "zc"
+    )
+    cfg = tomllib.loads((Path(out["CODEX_HOME"]) / "config.toml").read_text(encoding="utf-8"))
+    assert cfg["memories"] == {"generate_memories": False, "use_memories": False}
+    for feat in _EXTRA_DISABLED_FEATURES:
+        assert cfg["features"][feat] is False
+
+
+def test_resolve_developer_instructions_default_override_and_omit() -> None:
+    assert slim.resolve_developer_instructions({}) == slim.DEFAULT_ZERO_CANON_DEVELOPER_INSTRUCTIONS
+    assert slim.resolve_developer_instructions({slim.SLIM_ENABLED_ENV: "0"}) is None
+    assert slim.resolve_developer_instructions({slim.DEVELOPER_INSTRUCTIONS_ENV: " Dev. "}) == "Dev."
+    for sentinel in ("0", "off", "none"):
+        assert slim.resolve_developer_instructions({slim.DEVELOPER_INSTRUCTIONS_ENV: sentinel}) is None
+
+
+def test_enrich_attaches_developer_instructions_only_in_zero_canon() -> None:
+    base = {"ephemeral": True, "zero_canon": True}
+    out = slim.enrich_zero_canon_thread_params(base, True, env={})
+    assert out["developer_instructions"] == slim.DEFAULT_ZERO_CANON_DEVELOPER_INSTRUCTIONS
+    assert "developer_instructions" not in slim.enrich_zero_canon_thread_params(base, False, env={})
+    assert "developer_instructions" not in slim.enrich_zero_canon_thread_params(
+        base, True, env={slim.SLIM_ENABLED_ENV: "0"}
+    )
+    pre = {**base, "developer_instructions": "X"}
+    assert "developer_instructions" not in slim.enrich_zero_canon_thread_params(pre, False, env={})
+    assert slim.enrich_zero_canon_thread_params(pre, True, env={})["developer_instructions"] == "X"
+
+
+def test_driver_thread_start_sends_developer_instructions_on_zero_canon(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(slim.SLIM_ENABLED_ENV, raising=False)
+    monkeypatch.delenv(slim.DEVELOPER_INSTRUCTIONS_ENV, raising=False)
+    tp = slim.enrich_zero_canon_thread_params(build_thread_params({"model": "gpt-6.1-sol"}, True), True, env={})
+    state = fsm.ProtocolState(phase=fsm.ProtocolPhase.INITIALIZED, next_request_id=2)
+    _, fx = fsm.transition(state, fsm.ProtocolEvent(fsm.EventKind.START_THREAD, tp))
+    params = cast(dict[str, Any], fx[0].payload["params"])
+    assert params["developerInstructions"] == slim.DEFAULT_ZERO_CANON_DEVELOPER_INSTRUCTIONS
+    assert params["baseInstructions"] == slim.DEFAULT_ZERO_CANON_BASE_INSTRUCTIONS
