@@ -1,6 +1,5 @@
 """Demand-driven warm standby pool: единственный владелец `_slots` (AD-001, AD-003, AD-004, AD-006, AD-007, BND-002)."""
 from __future__ import annotations
-
 import json
 import logging
 import os
@@ -11,17 +10,15 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from typing import cast, final
-
 from core.stdio_resident import standby_pool_fsm as fsm
 from core.stdio_resident.standby_pool_fsm import (
     ActionKind, ClaimAttempt, PoolAction, PoolBudget, PoolState, ProfileKey, SlotRecord, StandbyAdapter,
     StandbyLimits, WarmSlotHandle, WarmupReport,
 )
 from core.stdio_resident.parallel_reap import map_parallel
+from core.stdio_resident.standby_events import StandbyEventKind, get_standby_events
 from core.zero_canon_fs import resolve_hub_dynamic_config
-
-_log = logging.getLogger(__name__)
-S, _SPAWNS, _DYN_SECTION = fsm.SlotLifecycleState, (ActionKind.SPAWN, ActionKind.REPLENISH), "demand_standby"
+S, _SPAWNS, _DYN_SECTION, _log = fsm.SlotLifecycleState, (ActionKind.SPAWN, ActionKind.REPLENISH), "demand_standby", logging.getLogger(__name__)
 Handle = tuple[StandbyAdapter, WarmSlotHandle]
 Doomed = tuple[str, int, Handle]
 ConfigProvider = Callable[[], tuple[Mapping[str, object], Mapping[str, object]]]
@@ -32,9 +29,8 @@ def load_dynamic_config(environ: Mapping[str, str] | None = None) -> Mapping[str
         return {}
     if not isinstance(parsed, dict):
         return {}
-    raw = cast("Mapping[str, object]", parsed)
-    sec = raw.get(_DYN_SECTION)
-    return cast("Mapping[str, object]", sec) if isinstance(sec, dict) else raw
+    sec = cast("Mapping[str, object]", parsed).get(_DYN_SECTION)
+    return cast("Mapping[str, object]", sec if isinstance(sec, dict) else parsed)
 @dataclass(frozen=True, slots=True)
 class ClaimedSlot:
     slot_id: str
@@ -58,7 +54,7 @@ class DemandStandbyPool:
         self._executor: ThreadPoolExecutor | None = None
         self._reaper: threading.Thread | None = None
         self._futures: set[Future[object]] = set()
-        self._stats = {"hits": 0, "misses": 0, "evictions": 0, "disposes": 0}
+        self._stats = {"hits": 0, "misses": 0, "evictions": 0, "disposes": 0, "spawn_failed": 0, "claim_dead": 0}
     def snapshot(self) -> dict[str, object]:
         lim = self._limits()
         with self._lock:
@@ -75,8 +71,7 @@ class DemandStandbyPool:
             doomed = self._commit(ps, acts)
         self._finish(doomed, acts)
     def claim(self, profile: ProfileKey, *, session_key: str | None = None) -> ClaimedSlot | None:
-        lim = self._gate(profile)
-        if lim is None:
+        if self._gate(profile) is None:
             return None
         cand = self._pick(profile, session_key)
         if cand is None:
@@ -92,6 +87,7 @@ class DemandStandbyPool:
             payload = adapter.claim(handle)
         except Exception as exc:
             _log.warning("claim failed env=%s err=%s", profile.env_digest[:12], type(exc).__name__)
+            self._note(StandbyEventKind.CLAIM_DEAD)
             self.release_claimed(sid, success=False)
             return None
         return ClaimedSlot(sid, won.profile, handle, payload, won.epoch)
@@ -144,8 +140,7 @@ class DemandStandbyPool:
         self._lim = fsm.parse_limits(*self._config())
         return self._lim
     def _state(self) -> PoolState:
-        return PoolState(tuple(self._slots.values()), tuple(self._demand.items()),
-                         self._epoch_seq, self._draining, self._pending)
+        return PoolState(tuple(self._slots.values()), tuple(self._demand.items()), self._epoch_seq, self._draining, self._pending)
     def _total_rss(self, exclude: str = "") -> float:
         return sum(s.rss_mb for s in self._slots.values() if s.state is not S.CLOSED and s.slot_id != exclude)
     def _prune(self) -> list[Doomed]:
@@ -199,8 +194,7 @@ class DemandStandbyPool:
     def _pick(self, profile: ProfileKey, session_key: str | None) -> tuple[str, int, Handle] | None:
         with self._lock:
             self._demand[profile] = self._clock()
-            ready = [s for s in self._slots.values()
-                     if fsm.can_claim_slot(s, profile, session_key) and s.slot_id in self._handles]
+            ready = [s for s in self._slots.values() if fsm.can_claim_slot(s, profile, session_key) and s.slot_id in self._handles]
             ready.sort(key=lambda s: s.session_key is None)
             return (ready[0].slot_id, ready[0].epoch, self._handles[ready[0].slot_id]) if ready else None
     def _commit_claim(self, sid: str, epoch: int, profile: ProfileKey, alive: bool, session_key: str | None) -> SlotRecord | None:
@@ -214,8 +208,14 @@ class DemandStandbyPool:
             cur = self._slots.get(sid)
             won = alive and cur is not None and cur.state is S.CLAIMED and cur.epoch == epoch
             self._stats["hits" if won else "misses"] += 1
+            if not alive:
+                self._note(StandbyEventKind.CLAIM_DEAD)
         self._finish(doomed, acts)
         return cur if won else None
+    def _note(self, kind: StandbyEventKind) -> None:
+        with self._lock:
+            self._stats[kind.value] += 1
+        _ = get_standby_events().record(kind)
     def _spawn(self, action: PoolAction) -> None:
         adapter, handle, rss = self._adapters[action.profile.backend_id], cast("WarmSlotHandle | None", None), 0.0
         try:
@@ -223,6 +223,7 @@ class DemandStandbyPool:
             rss = adapter.rss_mb(handle)
         except Exception as exc:
             _log.warning("spawn_warm failed env=%s err=%s", action.profile.env_digest[:12], type(exc).__name__)
+            self._note(StandbyEventKind.SPAWN_FAILED)
             if handle is not None:
                 self._dispose_many([("", 0, (adapter, handle))])
             handle = None
@@ -283,9 +284,7 @@ class DemandStandbyPool:
             entry[0].dispose(entry[1])
         except Exception as exc:
             _log.warning("dispose failed err=%s", type(exc).__name__)
-        extra, acts = self._finalize_disposed(sid, ep, entry, self._safe_dead(*entry))
-        if extra or acts:
-            self._finish(extra, acts)
+        self._finish(*self._finalize_disposed(sid, ep, entry, self._safe_dead(*entry)))
     @staticmethod
     def _safe_alive(adapter: StandbyAdapter, handle: WarmSlotHandle) -> bool:
         try:

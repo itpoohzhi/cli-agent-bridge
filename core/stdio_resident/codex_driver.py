@@ -13,6 +13,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar, Final, cast, override
 
+from core.codex_auth_diagnostics import classify_codex_handshake_failure
+from core.codex_auth_metadata import inspect_codex_auth_status
 from core.codex_zero_canon_slim import enrich_zero_canon_thread_params
 from core.stdio_resident.codex_cli_args import append_cli_args as _append_cli_args, build_codex_argv as _build_codex_argv, build_zero_canon_argv as _build_zero_canon_argv, extract_cfg_arg as _extract_cfg_arg, has_flag as _has_flag, is_denied_cfg_key as _is_denied_cfg_key, zero_canon_overrides as _zero_canon_overrides  # noqa: F401  (приватные алиасы для обратной совместимости)
 from core.stdio_resident.codex_protocol_fsm import EffectKind, EventKind, ProtocolEffect, ProtocolEvent, ProtocolPhase, ProtocolState, transition
@@ -207,6 +209,7 @@ class CodexAppServerV2Driver(StreamJsonDriver):
         self._tls: threading.local = threading.local()
         self._slot_lock: threading.Lock = threading.Lock()
         self._weak_slots: dict[int, tuple[weakref.ReferenceType[object], _V2SlotState]] = {}
+        self.last_handshake_failure: str | None = None  # sanitized class only, never secrets
 
     def _ctx(self) -> _V2SlotState:
         ctx = cast(_V2SlotState | None, getattr(self._tls, "ctx", None))
@@ -384,6 +387,7 @@ class CodexAppServerV2Driver(StreamJsonDriver):
         except Exception:
             ok = False
         slot.handshake_acked = bool(ok and slot.state.phase is ProtocolPhase.INITIALIZED)
+        self.last_handshake_failure = None if ok else classify_codex_handshake_failure("", inspect_codex_auth_status().status)
         if not ok:
             self._release_handle_state(handle)
             self._tls.ctx = None
@@ -393,10 +397,8 @@ class CodexAppServerV2Driver(StreamJsonDriver):
     def prepare_turn(self, handle: Any, turn_context: Any, timeout_s: float = 5.0) -> bool:
         if (bound := self._lookup_handle_state(handle)) is not None:
             self._tls.ctx = bound
-        elif handle is not None:
-            cur = cast(_V2SlotState | None, getattr(self._tls, "ctx", None))
-            if cur is None or cur.bound_handle is not handle:
-                self._tls.ctx = _V2SlotState(state=ProtocolState())
+        elif handle is not None and ((cur := cast(_V2SlotState | None, getattr(self._tls, "ctx", None))) is None or cur.bound_handle is not handle):
+            self._tls.ctx = _V2SlotState(state=ProtocolState())
         ctx = _mapping(turn_context) or {}
         profile_raw = ctx.get("review_profile")
         zc = is_zero_canon_profile(profile_raw) if isinstance(profile_raw, str) and profile_raw.strip() else False
@@ -491,9 +493,7 @@ class CodexAppServerV2Driver(StreamJsonDriver):
             return False
         params = _mapping(p.get("params")) or {}
         turn = _mapping(params.get("turn"))
-        if turn is None or turn.get("status") not in _TERMINAL_STATUSES:
-            return False
-        return True if self._state.phase is ProtocolPhase.IDLE else (params.get("threadId") == self._state.thread_id and turn.get("id") == self._state.turn_id)
+        return turn is not None and turn.get("status") in _TERMINAL_STATUSES and (self._state.phase is ProtocolPhase.IDLE or (params.get("threadId") == self._state.thread_id and turn.get("id") == self._state.turn_id))
 
     @override
     def is_tool_stop(self, raw_line: str, decoded: DecodedChunk | None) -> bool:

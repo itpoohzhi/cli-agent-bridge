@@ -61,6 +61,8 @@ from core.recovery_flags import read_diagnostic_redact_margin_chars, read_diagno
 from core.subbridge_lifecycle import SubbridgeHooks, SubbridgeLifecycle  # noqa: E402
 from core.tool_post_call_policy import PostCallPolicy  # noqa: E402
 from core.usage_wire import CACHE_READ_KEYS, build_wire_usage, extract_cache_creation_tokens  # noqa: E402
+__import__("sys").path.insert(0, str(Path(__file__).resolve().parent))  # noqa: E402 - соседний helper-модуль
+from run_input_diagnostics import create_run_input_tracker, feed_prompt_with_diagnostics, finalize_run_diagnostics  # noqa: E402
 
 try:
     from core.watchdog import AdaptiveTimeoutController
@@ -342,8 +344,7 @@ class Run:
         # в секции [attachments] относительные, Read ограничен этим каталогом.
         staged = self._staged_sys = opts.get("staged_sys")  # владение: cleanup в close()
         cmd = _build_claude_cmd(model, effort, img_dir, opts.get("session_plan"), staged.file_path if staged else None)
-        self.cmd = cmd
-        self.img_dir = img_dir
+        self.cmd, self.img_dir = cmd, img_dir
         _log(f"exec model={model} effort={effort} prompt_bytes={len(prompt.encode())} {tag}"
              + (f" sysprompt_file=1 sysprompt_bytes={staged.byte_len}" if staged else ""))
         child_env = {**os.environ, "HOME": str(_prepare_claude_home()), "BRIDGE_ZERO_CANON": "1"}
@@ -360,7 +361,7 @@ class Run:
             _active[self.proc.pid] = self.proc
         self.q = queue.Queue(maxsize=QUEUE_MAXSIZE)
         self._closed = threading.Event()
-        self.err_box = []
+        self.err_box, self._diag = [], create_run_input_tracker(prompt, emit_fn=lambda p: _log(f"child_diag event={p['event']} exit_code={p['exit_code']}"))
         threading.Thread(target=self._feed, args=(prompt,), daemon=True).start()
         self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
         self._stderr_thread.start()
@@ -368,11 +369,7 @@ class Run:
 
     def _feed(self, prompt: str) -> None:
         """Промпт уходит только через stdin."""
-        try:
-            self.proc.stdin.write(prompt.encode("utf-8"))
-            self.proc.stdin.close()
-        except (BrokenPipeError, OSError):
-            pass
+        feed_prompt_with_diagnostics(self.proc, prompt, self._diag)
 
     def _drain_stderr(self) -> None:
         remaining = MAX_STDERR_BYTES
@@ -389,6 +386,8 @@ class Run:
 
     def _enqueue(self, event: tuple) -> None:
         """Ограниченная очередь с прерыванием ожидания при закрытии хода."""
+        if event[0] in ("text", "thinking", "result"):  # вывод дочернего процесса замечен
+            self._diag.mark_output_seen()
         while not self._closed.is_set():
             try:
                 self.q.put(event, timeout=POLL_INTERVAL_S)
@@ -426,6 +425,7 @@ class Run:
             self._enqueue(("pump_error", repr(exc)))
             return
         self._stderr_thread.join(timeout=STDERR_DRAIN_S)  # дать стоку stderr дозавершиться
+        finalize_run_diagnostics(self._diag, exit_code=rc, stderr_text="".join(self.err_box))
         self._enqueue(("done", rc))
 
     def close(self) -> None:

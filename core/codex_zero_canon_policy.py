@@ -61,16 +61,10 @@ _TRANSIENT_KEYS: Final[tuple[str, ...]] = ("retry-after", "retry_after", "too ma
 _INCOMPLETE_KEYS: Final[tuple[str, ...]] = ("eof", "empty done", "missing terminal", "incomplete stream", "unexpected end")
 # Explicit auth/OAuth failure markers only (lowercase substrings); shared with turn_error_sse.
 CREDENTIAL_UNAVAILABLE_MARKERS: Final[tuple[str, ...]] = (
-    "no available accounts",
-    "credential_unavailable",
-    "token_revoked",
-    "token has been revoked",
-    "oauth token revoked",
-    "revoked oauth",
-    "invalid_grant",
-    "refresh token was revoked",
-    "auth_refresh_exhausted",
-    "sign in again",
+    "no available accounts", "credential_unavailable", "token_revoked", "token has been revoked", "oauth token revoked",
+    "revoked oauth", "invalid_grant", "refresh token was revoked", "auth_refresh_exhausted", "sign in again",
+    # Sanitized Codex auth markers (core.codex_auth_diagnostics labels and CLI phrasing).
+    "auth expired", "not logged in", "auth_expired", "auth_missing", "auth_unreadable",
 )
 # A bare "401" is NOT a marker: it must be an HTTP status/"401 unauthorized" phrase.
 _AUTH_401_RE: Final[re.Pattern[str]] = re.compile(

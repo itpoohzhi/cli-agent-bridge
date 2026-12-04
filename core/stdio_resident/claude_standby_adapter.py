@@ -1,6 +1,5 @@
 """Тонкий standby-адаптер Claude Code (`claude --print --input-format stream-json`) для DemandStandbyPool (AD-003, AD-005, BND-003)."""
 from __future__ import annotations
-
 import atexit
 import hashlib
 import json
@@ -19,12 +18,13 @@ from core.child_registry import register_child, unregister_child
 from core.claude_effort import normalize_claude_cli_effort
 from core.claude_zero_canon import build_claude_zero_canon_flags
 from core.proc_groups import spawn_registered
+from core.stdio_resident.child_diagnostics import BoundedStderrCollector, parse_child_diagnostics_config
 from core.stdio_resident.claude_driver import ClaudeStreamJsonDriver
 from core.stdio_resident.demand_standby_pool import DemandStandbyPool, load_dynamic_config
 from core.stdio_resident.process_reaper import get_pgid_rss_bytes, get_process_start_time, terminate_process_group
+from core.stdio_resident.standby_events import StandbyEventKind, get_standby_events
 from core.stdio_resident.standby_pool_fsm import ProfileKey, StandbyAdapter, parse_limits
 from core.zero_canon_fs import EXCLUDE_DYNAMIC_PROMPT_ENV_KEY, should_exclude_dynamic_system_prompt_sections
-
 __all__ = ("BACKEND_ID", "EXCLUDE_DYNAMIC_PROMPT_ENV_KEY", "ClaudeRunRequest", "ClaudeStandbyAdapter", "ClaudeWarmHandle",
            "acquire_claude_run_proc", "encode_claude_stdin_prompt", "shutdown_claude_standby_pool")
 _log = logging.getLogger(__name__)
@@ -36,14 +36,11 @@ _ZC_ENV_EXACT = frozenset({
     "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
 })
 _ZC_ENV_PREFIXES = ("LC_", "ANTHROPIC_", "CLAUDE_CODE_")
-
 def encode_claude_stdin_prompt(prompt: str, *, stream_json_input: bool) -> bytes:
     """stream-json: одна user-строка NDJSON; иначе сырой UTF-8 промпт."""
     if not stream_json_input:
         return prompt.encode("utf-8")
-    frame = {"type": "user", "message": {"role": "user", "content": prompt}}
-    return json.dumps(frame, ensure_ascii=False).encode("utf-8") + b"\n"
-
+    return json.dumps({"type": "user", "message": {"role": "user", "content": prompt}}, ensure_ascii=False).encode("utf-8") + b"\n"
 @dataclass
 class ClaudeWarmHandle:
     proc: subprocess.Popen[bytes]
@@ -53,11 +50,8 @@ class ClaudeWarmHandle:
     pgid: int = 0
     start_time: str = ""
     stream_json_input: bool = True
-
 def _exclude_dynamic_system_prompt_sections() -> bool:
-    """F3 kill-switch: dynamic_config.json > process env > default True (битый конфиг -> True)."""
-    return should_exclude_dynamic_system_prompt_sections()
-
+    return should_exclude_dynamic_system_prompt_sections()  # F3 kill-switch: dynamic_config.json > env > default True
 def _default_argv(claude_bin: str, profile: ProfileKey) -> list[str]:
     argv = [claude_bin, "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--include-partial-messages", "--model", profile.model, "--effort", normalize_claude_cli_effort(profile.effort, profile.model)]
@@ -65,21 +59,17 @@ def _default_argv(claude_bin: str, profile: ProfileKey) -> list[str]:
         argv.extend(build_claude_zero_canon_flags(
             has_images=False, exclude_dynamic_system_prompt_sections=_exclude_dynamic_system_prompt_sections()))
     return [*argv, "--permission-mode", "bypassPermissions"]
-
 def _filter_zc_env(raw: Mapping[str, str]) -> dict[str, str]:
     return {k: v for k, v in raw.items()
             if (k in _ZC_ENV_EXACT or k.startswith(_ZC_ENV_PREFIXES)) and not k.endswith(("_BRIDGE_KEY", "_SERVICE_KEY"))}
-
 def _host_env() -> Mapping[str, str]:
     return {k: v for k, v in os.environ.items() if k != "CLAUDE_P_BRIDGE_KEY"}
-
 def _make_private_dirs() -> tuple[str, str]:
     root = tempfile.mkdtemp(prefix="zc-claude-")
     os.chmod(root, 0o700)
     cwd = os.path.join(root, "cwd")
     os.mkdir(cwd, 0o700)
     return root, cwd
-
 @final
 class ClaudeStandbyAdapter:
     """Жизненный цикл прогретого `claude`-процесса: spawn без stdin-записи, claim, dispose."""
@@ -109,6 +99,7 @@ class ClaudeStandbyAdapter:
             _ = proc.wait(timeout=max(0.0, min(self._settle_s, timeout_s)))
         except subprocess.TimeoutExpired:
             return handle
+        _note_spawn_failure(proc)
         self.dispose(handle)
         raise RuntimeError("claude_standby_spawn_failed")
     def is_alive(self, handle: ClaudeWarmHandle) -> bool:
@@ -135,13 +126,21 @@ class ClaudeStandbyAdapter:
     def rss_mb(self, handle: ClaudeWarmHandle) -> float:
         rss = get_pgid_rss_bytes(handle.pgid)
         return rss / _BYTES_PER_MB if rss else 0.0
-
+def _note_spawn_failure(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        cfg = parse_child_diagnostics_config(os.environ)
+        col = BoundedStderrCollector(cfg.max_stderr_bytes, max_lines=cfg.max_stderr_lines)
+        _ = col.drain_nonblocking(proc.stderr.fileno()) if proc.stderr is not None else 0
+        tail, code = col.snapshot_redacted(), proc.poll()
+        _log.warning("claude standby spawn failed exit_code=%s stderr_tail=%r", code, tail)
+        get_standby_events().record_diagnostic({"event": "spawn_failed", "exit_code": code, "stderr_tail": tail, "stderr_truncated": col.truncated})
+    except Exception as exc:  # noqa: BLE001 - диагностика не должна ломать dispose
+        _log.warning("claude standby diagnostics failed err=%s", type(exc).__name__)
 def _pgid_of(proc: subprocess.Popen[bytes]) -> int:
     try:
         return os.getpgid(proc.pid)
     except OSError:
         return proc.pid
-
 @final
 class _StreamJsonStdin:
     """stdin-обёртка: сырой промпт хода Run -> stream-json user-кадр (Run не знает о warm-режиме)."""
@@ -153,7 +152,6 @@ class _StreamJsonStdin:
         return len(data)
     def close(self) -> None:
         self._raw.close()
-
 @dataclass(frozen=True)
 class ClaudeRunRequest:
     model: str
@@ -164,7 +162,6 @@ class ClaudeRunRequest:
     child_env: Mapping[str, str] | None = None
     env_digest: str = ""
     cwd_class: str = "workspace"
-
 _pool: DemandStandbyPool | None = None
 _pool_lock = threading.Lock()
 def _limits_enabled() -> bool:
@@ -213,8 +210,10 @@ def acquire_claude_run_proc(req: ClaudeRunRequest,
         claimed = pool.claim(profile)
     except Exception as exc:  # noqa: BLE001 - пул не должен ронять ход: fallback на холодный старт
         _log.warning("claude standby claim failed err=%s", type(exc).__name__)
+        _ = get_standby_events().record(StandbyEventKind.COLD_FALLBACK)
         return spawn_cold_fn(), False, _noop
     if claimed is None or not isinstance(claimed.payload, ClaudeWarmHandle):
+        _ = get_standby_events().record(StandbyEventKind.COLD_FALLBACK)
         return spawn_cold_fn(), False, _noop
     handle = claimed.payload
     if handle.stream_json_input and handle.proc.stdin is not None:
