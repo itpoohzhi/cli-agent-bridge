@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
@@ -47,6 +48,13 @@ def _load_canon_module() -> ModuleType:
     raw_path = os.environ.get("BRIDGE_MODEL_BLOCKS_SSOT_PATH", DEFAULT_CANON_PATH)
     path = Path(raw_path)
     if not path.is_file():
+        # CI Parity: внешний sibling-репозиторий skils (macOS Google Drive) отсутствует
+        # на GitHub Actions. Skip допустим только для неявного пути в CI; явный override
+        # и локальный запуск остаются fail-closed.
+        explicit_override = "BRIDGE_MODEL_BLOCKS_SSOT_PATH" in os.environ
+        in_ci = os.environ.get("CI", "").lower() in ("1", "true", "yes")
+        if not explicit_override and in_ci:
+            pytest.skip(f"External sibling repo skils unavailable in CI: {path}")
         pytest.fail(f"Canonical model_blocks_ssot.py missing (fail-closed): {path}")
     spec = importlib.util.spec_from_file_location("_canon_model_blocks_ssot", path)
     if spec is None or spec.loader is None:
@@ -167,7 +175,20 @@ def test_canon_missing_path_fails_closed(
 ) -> None:
     missing = tmp_path / "does_not_exist_model_blocks_ssot.py"
     monkeypatch.setenv("BRIDGE_MODEL_BLOCKS_SSOT_PATH", str(missing))
+    monkeypatch.setenv("CI", "true")
     with pytest.raises(pytest.fail.Exception):
+        _load_canon_module()
+
+
+def test_canon_missing_default_skips_in_ci(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """В CI без явного override отсутствующий canon-путь по умолчанию даёт skip."""
+    missing = tmp_path / "missing_default_model_blocks_ssot.py"
+    monkeypatch.delenv("BRIDGE_MODEL_BLOCKS_SSOT_PATH", raising=False)
+    monkeypatch.setenv("CI", "true")
+    monkeypatch.setattr(sys.modules[__name__], "DEFAULT_CANON_PATH", str(missing))
+    with pytest.raises(pytest.skip.Exception):
         _load_canon_module()
 
 
