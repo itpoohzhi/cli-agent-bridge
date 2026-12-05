@@ -230,6 +230,62 @@ def extract_opencode_usage(payload: Mapping[str, Any]) -> UsageUpdate | None:
     )
 
 
+_QODER_USAGE_POLICY = UsageExtractPolicy(
+    source="qoder_acp",
+    paths=(("result", "usage"), ("params", "update", "usage"), ("params", "usage")),
+    input_keys=("inputTokens", "input_tokens", "prompt_tokens"),
+    output_keys=("outputTokens", "output_tokens", "completion_tokens"),
+    cache_read_keys=("cachedReadTokens", "cacheReadTokens", "cache_read_input_tokens", "cached_tokens"),
+    cache_creation_keys=(
+        "cachedWriteTokens", "cacheWriteTokens", "cache_creation_input_tokens", "cache_creation_tokens",
+    ),
+    reasoning_keys=("thoughtTokens", "reasoningTokens", "reasoning_tokens"),
+    total_keys=("totalTokens", "total_tokens"),
+    input_includes_cache=True,
+    output_includes_reasoning=True,
+)
+
+_QODER_QUOTA_POLICY = UsageExtractPolicy(
+    source="qoder_acp_quota",
+    paths=(("result", "_meta", "quota", "token_count"),),
+    input_keys=("input_tokens", "inputTokens"),
+    output_keys=("output_tokens", "outputTokens"),
+    cache_read_keys=("cache_read_input_tokens", "cachedReadTokens", "cache_read_tokens"),
+    cache_creation_keys=("cache_creation_input_tokens", "cachedWriteTokens", "cache_creation_tokens"),
+    reasoning_keys=("thoughtTokens", "reasoning_tokens", "reasoningTokens"),
+    total_keys=("total_tokens", "totalTokens"),
+    input_includes_cache=False,
+    output_includes_reasoning=True,
+)
+
+_USAGE_COUNTER_FIELDS = (
+    "input_tokens", "output_tokens", "cache_read_tokens",
+    "cache_creation_tokens", "reasoning_tokens", "reported_total_tokens",
+)
+
+
+def _has_positive_usage(update: UsageUpdate | None) -> bool:
+    """True when any usage counter is a positive number (bools excluded)."""
+    if update is None:
+        return False
+    for name in _USAGE_COUNTER_FIELDS:
+        value = getattr(update, name, None)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            return True
+    return False
+
+
+def extract_qoder_usage(payload: Mapping[str, Any]) -> UsageUpdate | None:
+    """Extract Qoder ACP usage (extended cache/thought fields), falling back to quota token_count."""
+    primary = extract_usage_by_policy(payload, _QODER_USAGE_POLICY)
+    if _has_positive_usage(primary):
+        return primary
+    quota = extract_usage_by_policy(payload, _QODER_QUOTA_POLICY)
+    if _has_positive_usage(quota):
+        return quota
+    return primary if primary is not None else quota
+
+
 def extract_stream_json_usage(payload: Mapping[str, Any]) -> UsageUpdate | None:
     """Extract unambiguous usage from generic StreamJsonDriver frames."""
     return extract_multiprovider_usage(payload, (("usage",), ("result", "usage")), "stream_json")

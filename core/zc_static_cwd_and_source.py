@@ -238,6 +238,52 @@ def resolve_muse_static_cwd_path(environ: Mapping[str, str] | None = None) -> Pa
     return Path(override) if override else Path(DEFAULT_STATIC_MUSE_CWD)
 
 
+FLAG_QODER_STATIC_ZC_CWD: Final[str] = "BRIDGE_QODER_STATIC_ZC_CWD_ENABLED"
+ENV_QODER_STATIC_ZC_CWD: Final[str] = "BRIDGE_QODER_STATIC_ZC_CWD"
+ENV_QODER_STATIC_ZC_CWD_PATH: Final[str] = "BRIDGE_QODER_STATIC_ZC_CWD_PATH"
+DEFAULT_STATIC_QODER_CWD: Final[str] = "/private/tmp/zc-qoder-empty-cwd"
+QODER_PROTOCOLS: Final[frozenset[str]] = frozenset({"qoder-acp", "qoder_acp"})
+QODER_BACKEND_IDS: Final[frozenset[str]] = frozenset({"qoder", "qoder-acp", "qoder_acp"})
+
+
+def is_qoder_driver(driver: object) -> bool:
+    """Return True for Qoder ACP drivers eligible for static empty CWD."""
+    proto = str(getattr(driver, "protocol", "") or "").strip().lower()
+    cap_proto = str(getattr(getattr(driver, "capabilities", None), "protocol_name", "") or "").strip().lower()
+    backend = str(getattr(driver, "backend_id", "") or "").strip().lower()
+    return (
+        "qoder" in type(driver).__name__.lower()
+        or proto in QODER_PROTOCOLS
+        or cap_proto in QODER_PROTOCOLS
+        or backend in QODER_BACKEND_IDS
+    )
+
+
+def is_qoder_static_cwd_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """Read BRIDGE_QODER_STATIC_ZC_CWD_ENABLED (dynamic_config.json > env > True)."""
+    env = os.environ if environ is None else environ
+    parsed = load_dynamic_config_dict(env)
+    if isinstance(parsed.get(FLAG_QODER_STATIC_ZC_CWD), bool):
+        return bool(parsed[FLAG_QODER_STATIC_ZC_CWD])
+    raw = str(env.get(FLAG_QODER_STATIC_ZC_CWD, "")).strip().lower()
+    if not raw:
+        return True
+    return raw in {"1", "true", "yes", "on"}
+
+
+def resolve_qoder_static_cwd_path(environ: Mapping[str, str] | None = None) -> Path:
+    """Resolve Qoder static empty CWD path (dynamic_config.json > env > DEFAULT_STATIC_QODER_CWD)."""
+    env = os.environ if environ is None else environ
+    parsed = load_dynamic_config_dict(env)
+    keys = (ENV_QODER_STATIC_ZC_CWD, ENV_QODER_STATIC_ZC_CWD_PATH)
+    for source in (parsed, env):
+        for key in keys:
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                return Path(value.strip())
+    return Path(DEFAULT_STATIC_QODER_CWD)
+
+
 def resolve_zero_canon_cwd(
     driver: object,
     root: str,
@@ -249,4 +295,6 @@ def resolve_zero_canon_cwd(
         return str(ensure_and_verify_static_codex_cwd(resolve_static_cwd_path(environ)))
     if is_muse_driver(driver) and is_muse_static_cwd_enabled(environ):
         return str(ensure_and_verify_static_codex_cwd(resolve_muse_static_cwd_path(environ)))
+    if is_qoder_driver(driver) and is_qoder_static_cwd_enabled(environ):
+        return str(ensure_and_verify_static_codex_cwd(resolve_qoder_static_cwd_path(environ)))
     return os.path.join(root, "cwd")

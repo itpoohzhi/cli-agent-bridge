@@ -1,0 +1,376 @@
+"""Unit coverage for the Qoder ACP provider; no CLI or network required."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import yaml
+
+try:
+    import jsonschema
+except ModuleNotFoundError:
+    jsonschema = None  # type: ignore[assignment]
+
+from adapters import ADAPTER_KINDS
+from adapters.stdio_drivers import QoderAcpDriver
+from adapters.stdio_resident_adapter import _PROTOCOLS
+from core.provider_manifest import load_schema, validate_manifest
+from core.session_plane.capabilities import DEFAULT_CAPABILITIES
+from core.stdio_resident.rpc_drivers import create_protocol_driver
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class RpcHandle:
+    def __init__(self):
+        self.sent = []
+
+    def write(self, payload):
+        self.sent.append(json.loads(payload))
+
+    def read_line(self, timeout_s=None):
+        request = self.sent[-1]
+        result = {"sessionId": "session-1"} if request["method"] == "session/new" else {}
+        return SimpleNamespace(line=json.dumps({
+            "jsonrpc": "2.0", "id": request["id"], "result": result,
+        }))
+
+
+def test_factory():
+    assert isinstance(create_protocol_driver("qoder-acp"), QoderAcpDriver)
+    assert "qoder-acp" in _PROTOCOLS
+
+
+def test_build_argv():
+    driver = QoderAcpDriver()
+    original = ["qodercli"]
+    assert driver.build_argv(original, {}) == ["qodercli", "--acp"]
+    assert original == ["qodercli"]
+    assert driver.build_argv(["qodercli", "--acp"], {}) == ["qodercli", "--acp"]
+
+
+def test_build_env(monkeypatch):
+    source = {
+        "PATH": "/usr/bin", "QODER_PERSONAL_ACCESS_TOKEN": "test-token",
+        "OPENAI_API_KEY": "foreign-key", "AWS_SECRET_ACCESS_KEY": "foreign-secret",
+        "UNRELATED_SECRET": "foreign-value",
+    }
+    driver = QoderAcpDriver()
+    assert driver.build_env(source) == {
+        "PATH": "/usr/bin", "QODER_PERSONAL_ACCESS_TOKEN": "test-token",
+    }
+    for key, value in source.items():
+        monkeypatch.setenv(key, value)
+    inherited = driver.build_env(None)
+    assert inherited["QODER_PERSONAL_ACCESS_TOKEN"] == "test-token"
+    assert not {"OPENAI_API_KEY", "AWS_SECRET_ACCESS_KEY", "UNRELATED_SECRET"} & inherited.keys()
+
+
+def test_qwen_off_and_cancel():
+    driver, handle = QoderAcpDriver(), RpcHandle()
+    assert driver.prepare_turn(handle, cwd="/tmp", model="qwen4-max", effort="off")
+    assert [frame["method"] for frame in handle.sent] == [
+        "session/new", "session/set_model", "session/set_config_option",
+    ]
+    assert handle.sent[1]["params"] == {"sessionId": "session-1", "modelId": "qmodel_latest"}
+    assert handle.sent[2]["params"] == {
+        "sessionId": "session-1", "configId": "reasoning_effort", "value": "none",
+    }
+    assert json.loads(driver.build_cancel_payload()) == {
+        "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "session-1"},
+    }
+
+
+def test_minimax_off_rejected_before_rpc(monkeypatch):
+    driver, handle = QoderAcpDriver(), RpcHandle()
+    rpc = Mock(side_effect=AssertionError("RPC must not be sent"))
+    monkeypatch.setattr(driver, "_rpc", rpc)
+    with pytest.raises(ValueError, match="^unsupported_reasoning_effort$"):
+        driver.prepare_turn(handle, cwd="/tmp", model="minimax-m4", effort="off")
+    rpc.assert_not_called()
+    assert handle.sent == []
+
+
+@pytest.mark.parametrize("model", ["step-5", "jmodel"])
+@pytest.mark.parametrize("effort, expected", [("off", "none"), ("low", "low"), ("medium", "medium"), ("high", "high"), ("max", "max")])
+def test_step_5_model_and_effort(model, effort, expected):
+    assert QoderAcpDriver()._model_and_effort(model, effort) == ("jmodel", expected)
+
+
+@pytest.mark.parametrize("model", ["step-5", "jmodel"])
+def test_step_5_rejects_xhigh_before_rpc(monkeypatch, model):
+    driver, handle = QoderAcpDriver(), RpcHandle()
+    rpc = Mock(side_effect=AssertionError("RPC must not be sent"))
+    monkeypatch.setattr(driver, "_rpc", rpc)
+    with pytest.raises(ValueError, match="^unsupported_reasoning_effort$"):
+        driver.prepare_turn(handle, cwd="/tmp", model=model, effort="xhigh")
+    rpc.assert_not_called()
+    assert handle.sent == []
+
+
+def test_permission_default_deny():
+    chunk = QoderAcpDriver().decode_line(json.dumps({
+        "jsonrpc": "2.0", "id": 42, "method": "session/request_permission",
+        "params": {"options": [{"optionId": "allow", "kind": "allow_always"}]},
+    }))
+    assert json.loads(chunk.reply_bytes) == {
+        "jsonrpc": "2.0", "id": 42, "result": {"outcome": {"outcome": "cancelled"}},
+    }
+
+
+def test_manifest_and_capabilities():
+    path = ROOT / "providers.d" / "qoder-acp.yaml"
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    schema = load_schema(path.parent / "_schema" / "provider-manifest.schema.json")
+    if jsonschema is not None:
+        jsonschema.Draft202012Validator(schema).validate(doc)
+    result = validate_manifest(doc, ADAPTER_KINDS, filename=path.name)
+    assert result.ok, result.errors
+    assert doc["discovery"]["static"] == ["qwen4-max", "minimax-m4", "step-5"]
+    assert doc["family_rule"]["exact_map"]["step-5"] == "StepFun"
+    assert doc["models_overrides"]["step-5"] == {
+        "name": "Step 5 (Qoder ACP)",
+        "efforts": ["off", "low", "medium", "high", "max"],
+        "default_effort": "high",
+        "context_window": 1048576,
+        "max_tokens": 65536,
+        "input": ["text"],
+    }
+    caps = DEFAULT_CAPABILITIES["qoder-acp"]
+    assert (caps.vendor_id, caps.protocol, caps.transport_class) == ("qoder", "qoder-acp", "stdio_resident")
+    assert caps.supports_warm_zero_canon and caps.supports_logical_context_reset
+    assert caps.max_slots == 1
+    assert doc["models_overrides"]["qwen4-max"]["route_weight"] == 0
+    assert doc["models_overrides"]["minimax-m4"]["quorum_eligible"] is True
+
+
+import json  # noqa: E402,F811
+import os  # noqa: E402,F811
+import stat  # noqa: E402,F811
+import threading  # noqa: E402,F811
+from types import SimpleNamespace  # noqa: E402,F811
+
+_CTX = {"cwd": "/tmp/qoder-a", "model": "qwen4-max", "effort": "high"}
+
+
+class _ScriptedHandle:
+    """Minimal ACP peer: answers each RPC with an empty result (session/new gets an id)."""
+
+    def __init__(self, generation: int = 1) -> None:
+        self.pid = 4242
+        self.generation = generation
+        self.sent: list[dict] = []
+        self._out: list[str] = []
+
+    def methods(self) -> list[str]:
+        return [f["method"] for f in self.sent]
+
+    def write(self, payload: bytes) -> None:
+        frame = json.loads(payload)
+        self.sent.append(frame)
+        result: dict = {}
+        if frame["method"] == "session/new":
+            result["sessionId"] = f"s{self.methods().count('session/new')}"
+        self._out.append(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": result}))
+
+    def read_line(self, timeout_s=None):
+        return SimpleNamespace(line=self._out.pop(0)) if self._out else None
+
+
+def _qoder_driver():
+    from adapters.stdio_drivers.qoder_driver import QoderAcpDriver
+
+    return QoderAcpDriver()
+
+
+def _iso_env(tmp_path, **extra):
+    return {"HOME": str(tmp_path), "BRIDGE_DYNAMIC_CONFIG_PATH": str(tmp_path / "none.json"), **extra}
+
+
+def _result_frame(result):
+    return json.dumps({"jsonrpc": "2.0", "id": 9, "result": {"stopReason": "end_turn", **result}})
+
+
+def test_agent_thought_chunk_text_is_reasoning():
+    from adapters.stdio_drivers.opencode_driver import OpenCodeAcpDriver
+
+    update = {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "step 1"}}
+    line = json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": update}})
+    for drv in (_qoder_driver(), OpenCodeAcpDriver()):
+        assert drv.decode_line(line).reasoning == "step 1"
+
+
+def test_qoder_session_reused_across_threads():
+    drv, handle = _qoder_driver(), _ScriptedHandle(generation=1)
+    results: list[bool] = []
+    worker = threading.Thread(target=lambda: results.append(drv.prepare_turn(handle, _CTX)))
+    worker.start()
+    worker.join()
+    assert drv.prepare_turn(handle, _CTX) is True
+    assert results == [True]
+    assert handle.methods().count("session/new") == 1
+    assert drv.active_session_id == "s1"
+    assert json.loads(drv.encode_turn("hi", _CTX))["params"]["sessionId"] == "s1"
+
+
+def test_qoder_fresh_session_forced():
+    cases = [
+        ({"review_profile": "Zero-Canon"}, 1),
+        ({"new_thread": True}, 1),
+        ({}, 0),
+        ({"model": "step-5"}, 1),
+        ({"effort": "low"}, 1),
+        ({"cwd": "/tmp/qoder-b"}, 1),
+    ]
+    for override, generation in cases:
+        drv, handle = _qoder_driver(), _ScriptedHandle(generation=generation)
+        assert drv.prepare_turn(handle, _CTX)
+        assert drv.prepare_turn(handle, {**_CTX, **override})
+        assert handle.methods().count("session/new") == 2, override
+
+
+def test_zero_canon_argv_is_idempotent_and_pure():
+    drv = _qoder_driver()
+    argv = ["qodercli"]
+    out = drv.build_zero_canon_argv(argv)
+    assert argv == ["qodercli"]
+    assert out == ["qodercli", "--acp", "--tools", "", "--strict-mcp-config"]
+    assert drv.build_zero_canon_argv(out) == out
+
+
+def test_zero_canon_argv_normalizes_caller_tools_flags():
+    drv = _qoder_driver()
+    expected = ["qodercli", "--acp", "--tools", "", "--strict-mcp-config"]
+    inputs = [
+        ["qodercli", "--tools", "read"],
+        ["qodercli", "--tools=bash"],
+        ["qodercli", "--tools", "read", "--strict-mcp-config", "--tools=write"],
+    ]
+    for argv in inputs:
+        snapshot = list(argv)
+        out = drv.build_zero_canon_argv(argv)
+        assert argv == snapshot
+        assert out == expected, argv
+        assert out.count("--tools") == 1
+        assert not any(item.startswith("--tools=") for item in out)
+        assert out.count("--strict-mcp-config") == 1
+        assert drv.build_zero_canon_argv(out) == out
+
+
+def test_zero_canon_session_never_reused_by_standard_turn():
+    zc_ctx = {**_CTX, "review_profile": "Zero-Canon"}
+    drv, handle = _qoder_driver(), _ScriptedHandle(generation=1)
+    assert drv.prepare_turn(handle, zc_ctx)
+    assert drv._acp._active_session_id == "s1"
+    assert drv._get_session(handle) is None
+    assert drv.prepare_turn(handle, _CTX)
+    assert handle.methods().count("session/new") == 2
+    assert drv._acp._active_session_id == "s2"
+
+
+def test_standard_zero_canon_standard_forces_three_new_sessions():
+    zc_ctx = {**_CTX, "review_profile": "Zero-Canon"}
+    drv, handle = _qoder_driver(), _ScriptedHandle(generation=1)
+    assert drv.prepare_turn(handle, _CTX)
+    assert drv._acp._active_session_id == "s1"
+    assert drv.prepare_turn(handle, zc_ctx)
+    assert drv._acp._active_session_id == "s2"
+    assert drv._get_session(handle) is None
+    assert drv.prepare_turn(handle, _CTX)
+    assert drv._acp._active_session_id == "s3"
+    assert handle.methods().count("session/new") == 3
+
+
+def test_zero_canon_env_isolates_home_and_keeps_token(tmp_path):
+    root = tmp_path / "slot"
+    base = {"PATH": "/bin", "QODER_PERSONAL_ACCESS_TOKEN": "tok", "OPENAI_API_KEY": "leak"}
+    env = _qoder_driver().build_zero_canon_env(base, str(root))
+    r = str(root)
+    assert env["HOME"] == r and env["QODER_CLI_HOME"] == r
+    assert env["QODER_CONFIG_DIR"] == os.path.join(r, ".qoder")
+    assert env["XDG_CONFIG_HOME"] == os.path.join(r, ".config")
+    assert env["XDG_DATA_HOME"] == os.path.join(r, ".local", "share")
+    assert env["XDG_CACHE_HOME"] == os.path.join(r, ".cache")
+    assert env["XDG_STATE_HOME"] == os.path.join(r, ".local", "state")
+    assert env["BRIDGE_ZERO_CANON"] == "1"
+    assert env["QODER_PERSONAL_ACCESS_TOKEN"] == "tok"
+    assert "OPENAI_API_KEY" not in env
+    assert stat.S_IMODE((root / ".qoder").stat().st_mode) == 0o700
+
+
+def test_zero_canon_env_rejects_symlinked_qoder_dir(tmp_path):
+    import pytest
+
+    root = tmp_path / "slot"
+    root.mkdir()
+    (root / ".qoder").symlink_to(tmp_path)
+    with pytest.raises(RuntimeError, match="zero_canon_dirty_home"):
+        _qoder_driver().build_zero_canon_env({}, str(root))
+
+
+def test_qoder_static_zero_canon_cwd(tmp_path):
+    from core.zc_static_cwd_and_source import resolve_zero_canon_cwd
+
+    static = tmp_path / "static-cwd"
+    root = str(tmp_path / "root")
+    env = _iso_env(tmp_path, BRIDGE_QODER_STATIC_ZC_CWD_PATH=str(static))
+    cwd = resolve_zero_canon_cwd(_qoder_driver(), root, environ=env)
+    assert os.path.realpath(cwd) == os.path.realpath(static)
+    off = _iso_env(tmp_path, BRIDGE_QODER_STATIC_ZC_CWD_ENABLED="false")
+    assert resolve_zero_canon_cwd(_qoder_driver(), root, environ=off) == os.path.join(root, "cwd")
+
+
+def test_qoder_persisted_zero_canon_home(tmp_path, monkeypatch):
+    import pytest
+    from core.session_plane import zc_env_guard
+    from core.zero_canon_persisted_home import build_persisted_zc_env
+
+    slots_root = tmp_path / "zc-slots"
+    slots_root.mkdir(mode=0o700)
+    monkeypatch.setattr(zc_env_guard, "_FORBIDDEN_ROOTS", frozenset())
+    monkeypatch.setattr(zc_env_guard, "DEFAULT_ZC_SLOTS_ROOT", slots_root)
+
+    drv, root = _qoder_driver(), slots_root / "zc-qoder-slot"
+    root.mkdir(mode=0o700)
+    base = {"PATH": "/bin", "QODER_PERSONAL_ACCESS_TOKEN": "tok"}
+    # turn 1: home not yet initialized
+    assert build_persisted_zc_env(drv, base, root) is None
+    drv.build_zero_canon_env(base, str(root))
+    # turn 2: clean persisted home yields env
+    env = build_persisted_zc_env(drv, base, root)
+    assert env is not None
+    assert env["QODER_CONFIG_DIR"] == os.path.join(str(root), ".qoder")
+    assert "QODER_CLI_HOME" in env
+    assert env["BRIDGE_ZERO_CANON"] == "1"
+    assert env["QODER_PERSONAL_ACCESS_TOKEN"] == "tok"
+    # contamination is rejected
+    (root / "AGENTS.md").write_text("x", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="zero_canon_dirty_home"):
+        build_persisted_zc_env(drv, base, root)
+
+
+def test_qoder_usage_reads_acp_extended_fields():
+    usage_in = {
+        "inputTokens": 100, "outputTokens": 20, "cachedReadTokens": 500,
+        "cachedWriteTokens": 7, "thoughtTokens": 5,
+    }
+    usage = _qoder_driver().decode_line(_result_frame({"usage": usage_in})).usage
+    assert usage is not None
+    assert (usage.cache_read_tokens, usage.cache_creation_tokens, usage.reasoning_tokens) == (500, 7, 5)
+
+
+def test_qoder_usage_falls_back_to_quota():
+    drv = _qoder_driver()
+    meta = {"quota": {"total_credits": 0.5, "token_count": {"input_tokens": 11, "output_tokens": 4}}}
+    frame = _result_frame({"usage": {"inputTokens": 0, "outputTokens": 0}, "_meta": meta})
+    chunk = drv.decode_line(frame)
+    assert chunk.usage is not None and chunk.usage.input_tokens == 11
+    assert drv._last_quota["total_credits"] == 0.5
+
+
+def test_qoder_provider_scope_registered():
+    import server
+
+    assert server.PROVIDER_SCOPES["qoder-acp"] == ("qoder",)

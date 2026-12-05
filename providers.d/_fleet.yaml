@@ -87,6 +87,16 @@ aliases:
   kimi-k3.1-pro-max: {backend_id: kimi-k3.1-pro, backend: neuralwatt, effort: max}
   gigachat-4-708b-a41-off: {backend_id: gigachat-4-708b-a41, backend: gigachat-corp, effort: 'off'}
   gigachat-4-708b-a41-high: {backend_id: gigachat-4-708b-a41, backend: gigachat-corp, effort: high}
+  minimax-m4-low: {backend_id: minimax-m4, backend: qoder-acp, effort: low}
+  minimax-m4-medium: {backend_id: minimax-m4, backend: qoder-acp, effort: medium}
+  minimax-m4-high: {backend_id: minimax-m4, backend: qoder-acp, effort: high}
+  minimax-m4-xhigh: {backend_id: minimax-m4, backend: qoder-acp, effort: xhigh}
+  minimax-m4-max: {backend_id: minimax-m4, backend: qoder-acp, effort: max}
+  step-5-off: {backend_id: step-5, backend: qoder-acp, effort: 'off'}
+  step-5-low: {backend_id: step-5, backend: qoder-acp, effort: low}
+  step-5-medium: {backend_id: step-5, backend: qoder-acp, effort: medium}
+  step-5-high: {backend_id: step-5, backend: qoder-acp, effort: high}
+  step-5-max: {backend_id: step-5, backend: qoder-acp, effort: max}
 default_model: muse-wonder-full-1.0
 policy_ref:
   path: ~/Мой диск/Context/models.md

@@ -46,7 +46,7 @@ from core.stdio_resident.session_manager import StdioSessionManager
 ADAPTER_API = _ba.ADAPTER_API
 KIND = "stdio_resident"
 _PROTOCOLS = (
-    "stream-json", "stream-jsonrpc", "acp", "msp-v1", "opencode-acp",
+    "stream-json", "stream-jsonrpc", "acp", "msp-v1", "opencode-acp", "qoder-acp",
     "claude-stream-json", "codex-app-server", "codex-app-server-v2",
     "agy-stream-json",
 )

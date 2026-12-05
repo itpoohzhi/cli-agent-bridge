@@ -224,7 +224,7 @@ class OpenCodeAcpDriver(AcpDriver):
         if kind in ("agent_message_chunk", "message_chunk", "agent_message"):
             return self._extract_string(update, ("content", "text", "delta")), "", [], False
         if kind in ("agent_thought_chunk", "thought_chunk", "agent_thought"):
-            return "", self._extract_string(update, ("content", "thought", "reasoning", "delta")), [], False
+            return "", self._extract_string(update, ("content", "text", "thought", "reasoning", "delta")), [], False
         if kind == "tool_call":
             return "", "", [self._mapping(update.get("toolCall")) or update], True
         return "", "", [], False

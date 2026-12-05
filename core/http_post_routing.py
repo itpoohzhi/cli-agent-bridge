@@ -17,6 +17,7 @@ from core.muse_usage_client import MuseUsageClient
 from core.native_effort import native_effort as native_effort
 from core.quarantine_v2_format import allow_probe_for_request, retry_after_header_seconds
 from core.passthrough_autonomy import PassthroughOptions, prepare_passthrough_request, resolve_target_model
+from core.provider_route_scope import backend_matches_provider
 from core.request_id import current_request_id
 from core.runtime_env import flag_enabled as _env_flag_enabled
 from core.zero_canon_http import ZERO_CANON_HEADER_VALUE, ZeroCanonHttpError, filter_zero_canon_providers, parse_review_profile_headers
@@ -137,6 +138,16 @@ def _provider_allowed(route: PostRoute) -> bool:
     allowed = host.PROVIDER_SCOPES[provider_id]
     if owner in ((allowed,) if isinstance(allowed, str) else allowed):
         return True
+    routing = route.model.get("routing") if isinstance(route.model, Mapping) else None
+    routes = routing.get("routes") if isinstance(routing, Mapping) else None
+    if isinstance(routes, list) and routes:
+        raw_backends = getattr(host, "BACKENDS", None)
+        route_backends = raw_backends if callable(getattr(raw_backends, "get", None)) else None
+        for item in routes:
+            if isinstance(item, Mapping) and backend_matches_provider(
+                str(item.get("backend") or ""), provider_id, host.PROVIDER_SCOPES, route_backends
+            ):
+                return True
     route.handler._reply_error(400, f"Model '{route.raw_model}' is not available for provider '{provider_id}'", code="model_not_in_provider_scope")
     return False
 

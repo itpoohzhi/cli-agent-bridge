@@ -24,6 +24,7 @@ from adapters.stdio_drivers.agy_config import (
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from adapters.stdio_drivers.muse_driver import MuseMspDriver
 from adapters.stdio_drivers.opencode_driver import OpenCodeAcpDriver
+from adapters.stdio_drivers.qoder_driver import QoderAcpDriver
 from core.stdio_resident.config import StdioPoolConfig
 from core.stdio_resident.protocol_driver import StdioProtocolDriver
 from core.stdio_resident.rpc_drivers import (
@@ -40,6 +41,7 @@ from core.zero_canon_fs import read_gigarc_bool, resolve_hub_dynamic_config
 _REPO_DYNAMIC_CONFIG: Path = Path(__file__).resolve().parents[2] / "dynamic_config.json"
 
 register_protocol_driver("opencode-acp", OpenCodeAcpDriver)
+register_protocol_driver("qoder-acp", QoderAcpDriver)
 register_protocol_driver("agy-stream-json", AgyStreamJsonDriver)
 
 __all__ = [
@@ -48,6 +50,7 @@ __all__ = [
     "CODEX_POOL_UNIFIED_CAP_FLAG",
     "MuseMspDriver",
     "OpenCodeAcpDriver",
+    "QoderAcpDriver",
     "build_affinity_key",
     "infer_protocol",
     "is_agy_resident_enabled",
@@ -201,6 +204,8 @@ def _infer_protocol_from_id(
         return "msp-v1"
     if actual_id in ("opencode", "opencode-resident"):
         return "opencode-acp"
+    if actual_id in ("qoder", "qoder-acp"):
+        return "qoder-acp"
     lower_id = actual_id.lower()
     if lower_id in _AGY_IDS and is_agy_resident_enabled(env):
         return "agy-stream-json"
@@ -227,6 +232,8 @@ def _infer_protocol_from_wrapper(
         return "msp-v1"
     if "opencode" in name:
         return "opencode-acp"
+    if "qodercli" in name or "qoder" in name:
+        return "qoder-acp"
     base = name.split(".")[0]
     if (base in _AGY_IDS or name.startswith("agy-cli")) and is_agy_resident_enabled(env):
         return "agy-stream-json"

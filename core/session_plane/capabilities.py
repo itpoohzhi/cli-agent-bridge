@@ -38,6 +38,7 @@ DEFAULT_CAPABILITIES: Mapping[str, DriverCapabilities] = {
     "claude-stream-json": _caps("claude", "claude-stream-json", "stdio_resident", warm=True, reset=False, slots=10),
     "msp-v1": _caps("muse", "msp-v1", "stdio_resident", warm=True, reset=True, slots=10),
     "opencode-acp": _caps("opencode", "opencode-acp", "stdio_resident", warm=True, reset=True, slots=10),
+    "qoder-acp": _caps("qoder", "qoder-acp", "stdio_resident", warm=True, reset=True, slots=1),
     "agy-stream-json": _caps("agy", "agy-stream-json", "stdio_resident", warm=True, reset=True, slots=16),
     "agy-bridge": _caps("agy", "agy-bridge", "local_sub_bridge", warm=True, reset=True, slots=16),
     "opencode-zen": _caps("opencode", "opencode-zen", "local_sub_bridge", warm=False, reset=True, slots=16, affinity=True),
