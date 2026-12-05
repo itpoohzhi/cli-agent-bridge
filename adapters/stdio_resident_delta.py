@@ -120,14 +120,19 @@ def _wrap_bridge_sse_writer(
 def _build_header_safe_keepalive(
     handler: Any, writer: StreamSink | None
 ) -> Callable[[], bool] | None:
-    """Emit raw SSE keepalives only on active streams after HTTP headers are sent."""
+    """Emit raw SSE keepalives on active streams, respecting _sse_header_gate when present."""
     if not handler or writer is None:
         return None
 
     def _keepalive() -> bool:
         if getattr(handler, "_client_write_dead", False):
             return False
-        if not getattr(handler, "_headers_already_sent", False):
+        gate = getattr(handler, "_sse_header_gate", None)
+        allow_ka = getattr(gate, "allow_keepalive", None) if gate is not None else None
+        if gate is not None and callable(allow_ka):
+            if not allow_ka():
+                return True
+        elif gate is None and not getattr(handler, "_headers_already_sent", False):
             return True
         output = getattr(handler, "wfile", None)
         if not output:
@@ -153,12 +158,13 @@ def _emulate_tools_setup(
 
     raw_cap = adapter._config.max_turn_output_bytes
     max_bytes = max(1024, int(raw_cap if raw_cap else 4194304))
-    ka = _build_header_safe_keepalive(handler, writer)
+    ctx_ka = getattr(ctx, "keepalive", None)
+    ka = cast(Callable[[], bool], ctx_ka) if callable(ctx_ka) else _build_header_safe_keepalive(handler, writer)
     validator = getattr(ctx, "terminal_validator", None)
     if ctx.emulate_tools:
         active_bridge = bridge if bridge is not None else _build_tool_stream_bridge(ctx, writer)
         return _wrap_bridge_sse_writer(active_bridge, writer, max_bytes, _close_stream, ka), validator, ka
-    return writer, validator, None
+    return writer, validator, ka
 
 
 def _attach_committed_slot_sink(request: dict[str, Any]) -> list[tuple[str, Any]]:
