@@ -25,8 +25,9 @@ allow_base_url:
   - {scheme: https, host: gigachat.sberdevices.ru, port: 443, path_prefix: /}
 # Zone C: общая корпоративная квота <=10, совместно с сервисом :9888.
 # Здесь выделено 4 потока; фактическая настройка :9888 требует внешнего контроля.
+# Поправка владельца 2026-12-05: реальный потолок апстрима 10, max_concurrent=10.
 limits:
-  max_concurrent: 4
+  max_concurrent: 10
   quota_group: gigachat-corp
   timeout_s: 1800.0
 discovery:

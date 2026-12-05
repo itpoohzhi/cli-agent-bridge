@@ -538,7 +538,7 @@
       "kind": "passthrough",
       "enabled": true,
       "owned_by": "neuralwatt-speed",
-      "max_concurrent": 5,
+      "max_concurrent": 20,
       "base_url": "http://127.0.0.1:10830/neuralwatt/v1",
       "api_key_env": "NEURALWATT_API_KEY",
       "failover_statuses": [
@@ -588,7 +588,7 @@
       "kind": "gigachat_gopro",
       "enabled": true,
       "owned_by": "sber",
-      "max_concurrent": 4,
+      "max_concurrent": 10,
       "base_url": "https://gigachat.sberdevices.ru",
       "idle_timeout_s": 600.0,
       "safety_cap_s": 1800.0,
@@ -608,7 +608,7 @@
       "kind": "passthrough",
       "enabled": true,
       "owned_by": "neuralwatt",
-      "max_concurrent": 8,
+      "max_concurrent": 20,
       "base_url": "http://127.0.0.1:10830/neuralwatt/v1",
       "api_key_env": "NEURALWATT_API_KEY",
       "failover_statuses": [
@@ -678,7 +678,7 @@
       "kind": "stdio_resident",
       "enabled": true,
       "owned_by": "claude-p-bridge",
-      "max_concurrent": 10,
+      "max_concurrent": 20,
       "wrapper": "claude --print --input-format stream-json --output-format stream-json --verbose",
       "params": {
         "effort_field": "none",
@@ -695,7 +695,7 @@
       "kind": "passthrough",
       "enabled": true,
       "owned_by": "cloudru",
-      "max_concurrent": 2,
+      "max_concurrent": 10,
       "base_url": "http://127.0.0.1:10830/cloudru/v1",
       "failover_statuses": [
         401,
@@ -738,7 +738,7 @@
       "kind": "stdio_resident",
       "enabled": true,
       "owned_by": "openai-codex",
-      "max_concurrent": 10,
+      "max_concurrent": 20,
       "wrapper": "codex app-server",
       "params": {
         "effort_field": "reasoning_effort",
@@ -756,7 +756,7 @@
       "kind": "passthrough",
       "enabled": true,
       "owned_by": "dashscope-intl",
-      "max_concurrent": 4,
+      "max_concurrent": 20,
       "base_url": "http://127.0.0.1:10830/sg-qwen",
       "failover_statuses": [
         401,
@@ -823,7 +823,7 @@
       "kind": "passthrough",
       "enabled": true,
       "owned_by": "opencode-go",
-      "max_concurrent": 8,
+      "max_concurrent": 20,
       "base_url": "http://127.0.0.1:10830/go/v1",
       "failover_statuses": [
         402,
@@ -878,7 +878,7 @@
       "kind": "passthrough",
       "enabled": true,
       "owned_by": "dashscope-intl",
-      "max_concurrent": 4,
+      "max_concurrent": 20,
       "base_url": "http://127.0.0.1:10830/sg-qwen",
       "failover_statuses": [
         401,
@@ -979,7 +979,7 @@
       "kind": "passthrough",
       "enabled": true,
       "owned_by": "dashscope-intl",
-      "max_concurrent": 4,
+      "max_concurrent": 20,
       "base_url": "http://127.0.0.1:10830/sg-qwen",
       "failover_statuses": [
         401,
@@ -1080,7 +1080,7 @@
       "kind": "passthrough",
       "enabled": true,
       "owned_by": "dashscope-intl",
-      "max_concurrent": 4,
+      "max_concurrent": 20,
       "base_url": "http://127.0.0.1:10830/sg-qwen",
       "failover_statuses": [
         401,
@@ -1126,7 +1126,7 @@
       "kind": "passthrough",
       "enabled": true,
       "owned_by": "claude-p-bridge",
-      "max_concurrent": 10,
+      "max_concurrent": 20,
       "base_url": "http://127.0.0.1:9881/v1",
       "api_key_env": "CLAUDE_P_BRIDGE_KEY"
     },
@@ -1134,7 +1134,7 @@
       "kind": "passthrough",
       "enabled": true,
       "owned_by": "neuralwatt-flex",
-      "max_concurrent": 2,
+      "max_concurrent": 20,
       "base_url": "http://127.0.0.1:10830/neuralwatt/v1",
       "api_key_env": "NEURALWATT_API_KEY",
       "failover_statuses": [
@@ -1219,7 +1219,7 @@
       "kind": "passthrough",
       "enabled": false,
       "owned_by": "deepseek",
-      "max_concurrent": 1,
+      "max_concurrent": 20,
       "base_url": "http://127.0.0.1:10830/sg-deepseek",
       "api_key_env": "DEEPSEEK_API_KEY",
       "params": {
@@ -1241,7 +1241,7 @@
       "kind": "passthrough",
       "enabled": false,
       "owned_by": "openai-direct",
-      "max_concurrent": 1,
+      "max_concurrent": 20,
       "base_url": "http://127.0.0.1:10830/sg-openai",
       "api_key_env": "OPENAI_API_KEY_2",
       "params": {
@@ -1265,7 +1265,7 @@
       "kind": "passthrough",
       "enabled": false,
       "owned_by": "openai-direct",
-      "max_concurrent": 1,
+      "max_concurrent": 20,
       "base_url": "http://127.0.0.1:10830/sg-openai",
       "api_key_env": "OPENAI_API_KEY_3",
       "params": {
@@ -1289,7 +1289,7 @@
       "kind": "stdio_resident",
       "enabled": true,
       "owned_by": "qoder",
-      "max_concurrent": 1,
+      "max_concurrent": 20,
       "wrapper": "/opt/homebrew/bin/qodercli --acp",
       "params": {
         "effort_field": "reasoning_effort",

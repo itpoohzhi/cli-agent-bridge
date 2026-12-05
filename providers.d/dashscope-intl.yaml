@@ -25,7 +25,7 @@ allow_base_url:
 - {scheme: http, host: 127.0.0.1, port: 10830, path_prefix: /sg-qwen}
 # Квота (2026-11-25, /sg-qwen): DashScope не отдаёт /v1/rate_limits и x-ratelimit-* заголовки.
 # Консервативный лимит на ключ: 4 (bridge) + 3 (OpenCode CLI/судьи) + 2 (DSH) = 9 суммарно на 4 независимых ключа (<= 4 на ключ).
-limits: {max_concurrent: 4, quota_group: dashscope-intl, timeout_s: 300}
+limits: {max_concurrent: 20, quota_group: dashscope-intl, timeout_s: 300}
 discovery:
   method: static
   static: [qwen4-max, kimi-k3.1-pro]

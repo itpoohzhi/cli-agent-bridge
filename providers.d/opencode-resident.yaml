@@ -13,7 +13,7 @@ transport:
     options:
       protocol: opencode-acp
       step_dedup: arbiter
-limits: {max_concurrent: 16, quota_group: opencode, timeout_s: 600}
+limits: {max_concurrent: 20, quota_group: opencode, timeout_s: 600}
 discovery:
   method: static
   static:

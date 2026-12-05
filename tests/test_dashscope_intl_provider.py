@@ -30,7 +30,7 @@ def test_dashscope_intl_manifests_loaded_and_valid() -> None:
         assert m.owned_by == "dashscope-intl"
         assert m.priority == 10 + idx
         assert m.routing.weight == (100 if idx == 0 else 0)
-        assert m.limits.max_concurrent == 4
+        assert m.limits.max_concurrent == 20
         assert m.limits.quota_group == pid
         assert m.limits.timeout_s == 300
         assert m.transport.bridge is not None
@@ -46,7 +46,7 @@ def test_dashscope_intl_compiled_fleet_and_4key_failover_order() -> None:
         assert backend["base_url"] == "http://127.0.0.1:10830/sg-qwen"
         suffix = "" if idx == 0 else f"-k{idx + 1}"
         assert backend["api_key_ref"] == f"file:~/.config/opencode/dashscope-intl{suffix}.key"
-        assert backend["max_concurrent"] == 4
+        assert backend["max_concurrent"] == 20
         assert backend["failover_pool"] == "dashscope-intl"
         assert 429 in backend["failover_statuses"]
 

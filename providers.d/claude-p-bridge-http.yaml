@@ -12,7 +12,7 @@ transport:
   bridge: {base_url: 'http://127.0.0.1:9881/v1', api_key_env: CLAUDE_P_BRIDGE_KEY}
 allow_base_url:
 - {scheme: http, host: 127.0.0.1, port: 9881, path_prefix: /v1}
-limits: {max_concurrent: 10, quota_group: anthropic-claude, timeout_s: 180}
+limits: {max_concurrent: 20, quota_group: anthropic-claude, timeout_s: 180}
 discovery:
   method: static
   static: [claude-sonnet-5-5, claude-haiku-5-5]

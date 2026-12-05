@@ -12,7 +12,7 @@ transport:
 allow_base_url:
 - {scheme: http, host: 127.0.0.1, port: 10830, path_prefix: /sg-openai}
 # Консервативный лимит до подтверждения квот; настраивается этим манифестом.
-limits: {max_concurrent: 1, quota_group: openai-key-3, timeout_s: 180}
+limits: {max_concurrent: 20, quota_group: openai-key-3, timeout_s: 180}
 discovery:
   method: static
   static: [gpt-6.1-sol, gpt-6.1-terra]

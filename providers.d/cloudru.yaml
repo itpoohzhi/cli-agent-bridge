@@ -25,7 +25,8 @@ allow_base_url:
 - {scheme: http, host: 127.0.0.1, port: 10830, path_prefix: /cloudru}
 # Квота Cloud.ru корпоративного аккаунта: потолок 10 одновременных потоков.
 # Консервативное деление: 2 (bridge) + 3 (OpenCode CLI/судьи) + 2 (DSH) = 7 <= 10.
-limits: {max_concurrent: 2, quota_group: cloudru, timeout_s: 300}
+# Поправка владельца 2026-12-05: max_concurrent=10 (= потолок аккаунта Cloud.ru).
+limits: {max_concurrent: 10, quota_group: cloudru, timeout_s: 300}
 discovery:
   method: static
   static: [gigachat-4-708b-a41]
