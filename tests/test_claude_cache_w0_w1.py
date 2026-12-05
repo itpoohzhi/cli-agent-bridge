@@ -26,15 +26,21 @@ _SENTINEL = {"prompt_tokens": 7, "completion_tokens": 1, "total_tokens": 8}
 
 
 @pytest.fixture(autouse=True)
-def _isolate(monkeypatch: pytest.MonkeyPatch) -> None:
+def _isolate(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Deterministic defaults: stub claude_prompt reader, clear env, claude std flags off."""
     mod = types.ModuleType("core.claude_prompt")
     setattr(mod, "wire_cache_creation_enabled", lambda: False)
     monkeypatch.setitem(sys.modules, "core.claude_prompt", mod)
     monkeypatch.delenv(http_usage.WIRE_CACHE_CREATION_ENV, raising=False)
-    monkeypatch.setattr(claude_driver, "is_claude_std_strict_mcp_enabled", lambda: False)
-    monkeypatch.setattr(
-        claude_driver, "is_claude_std_disable_slash_commands_enabled", lambda: False)
+    monkeypatch.setenv("BRIDGE_DYNAMIC_FLAGS_PATH", str(tmp_path / "no-dyn.json"))
+    monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(tmp_path / "no-dyn.json"))
+    for flag in (
+        codex_std_home.CLAUDE_STD_STRICT_MCP_FLAG,
+        codex_std_home.CLAUDE_STD_DISABLE_SLASH_COMMANDS_FLAG,
+        codex_std_home.CLAUDE_STD_NEUTRAL_CWD_FLAG,
+        codex_std_home.CLAUDE_STD_DISABLE_USER_SETTINGS_FLAG,
+    ):
+        monkeypatch.delenv(flag, raising=False)
 
 
 def _turn(**over: Any) -> Any:
@@ -219,6 +225,7 @@ def test_redaction_keeps_cache_names_masks_secrets() -> None:
     ("is_claude_std_strict_mcp_enabled", "CLAUDE_STD_STRICT_MCP_FLAG"),
     ("is_claude_std_disable_slash_commands_enabled", "CLAUDE_STD_DISABLE_SLASH_COMMANDS_FLAG"),
     ("is_claude_std_neutral_cwd_enabled", "CLAUDE_STD_NEUTRAL_CWD_FLAG"),
+    ("is_claude_std_disable_user_settings_enabled", "CLAUDE_STD_DISABLE_USER_SETTINGS_FLAG"),
 ])
 def test_flag_readers_default_off(tmp_path: Path, reader: str, const: str) -> None:
     flag = getattr(codex_std_home, const)
@@ -256,9 +263,8 @@ def test_build_argv_default_unchanged(options: dict[str, Any]) -> None:
 def test_std_isolation_flags(monkeypatch: pytest.MonkeyPatch, via: str) -> None:
     options: dict[str, Any] = {}
     if via == "flag":
-        monkeypatch.setattr(claude_driver, "is_claude_std_strict_mcp_enabled", lambda: True)
-        monkeypatch.setattr(
-            claude_driver, "is_claude_std_disable_slash_commands_enabled", lambda: True)
+        monkeypatch.setenv(codex_std_home.CLAUDE_STD_STRICT_MCP_FLAG, "1")
+        monkeypatch.setenv(codex_std_home.CLAUDE_STD_DISABLE_SLASH_COMMANDS_FLAG, "1")
     else:
         options = {"strict_mcp_config": True, "disable_slash_commands": True}
     argv = _driver().build_argv(["claude"], options)
@@ -270,7 +276,7 @@ def test_std_isolation_flags(monkeypatch: pytest.MonkeyPatch, via: str) -> None:
 
 
 def test_strict_mcp_keeps_preexisting_flags(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(claude_driver, "is_claude_std_strict_mcp_enabled", lambda: True)
+    monkeypatch.setenv(codex_std_home.CLAUDE_STD_STRICT_MCP_FLAG, "1")
     argv = _driver().build_argv(
         ["claude", "--strict-mcp-config", "--mcp-config", "/tmp/host.json",
          "--exclude-dynamic-system-prompt-sections"], {})
@@ -288,6 +294,91 @@ def test_zero_canon_argv_no_mcp_duplicates(mcp: str) -> None:
     except ValueError:
         return  # fail-closed zero-canon policy is also acceptable
     assert out.count("--mcp-config") <= 1 and "/tmp/host.json" not in out
+
+
+@pytest.fixture
+def settings_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    return tmp_path / "settings.json"
+
+
+def test_filtered_settings_private_rotates(settings_home: Path) -> None:
+    settings_home.write_text(json.dumps({"env": {"HTTP_PROXY": "proxy", "CLAUDE_CODE_OAUTH_TOKEN": "secret"}, "hooks": {}}))
+    path = Path(str(codex_std_home.ensure_claude_std_filtered_settings_file()))
+    assert str(path) == codex_std_home.claude_std_filtered_settings_path()
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert set(json.loads(path.read_text())) == {"env"}
+    stamp = path.stat().st_mtime_ns
+    codex_std_home.ensure_claude_std_filtered_settings_file()
+    assert path.stat().st_mtime_ns == stamp
+    settings_home.write_text('{"env":{"HTTP_PROXY":"rotated"}}')
+    codex_std_home.ensure_claude_std_filtered_settings_file()
+    assert json.loads(path.read_text())["env"]["HTTP_PROXY"] == "rotated"
+
+
+@pytest.mark.parametrize("bad", ["symlink", "json", "array"])
+def test_settings_fail_closed(settings_home: Path, bad: str) -> None:
+    if bad == "symlink":
+        settings_home.symlink_to(settings_home.parent / "missing")
+    else:
+        settings_home.write_text("{" if bad == "json" else "[]")
+    with pytest.raises((OSError, ValueError)):
+        codex_std_home.ensure_claude_std_filtered_settings_file()
+    argv = _driver().build_argv(["claude"], {"disable_user_settings": True})
+    assert "--setting-sources" not in argv
+
+
+@pytest.mark.parametrize("base,options", [
+    (["--setting-sources", "project"], {}),
+    (["--setting-sources=user"], {}),
+    ([], {"setting_sources": "project"}),
+    ([], {"--setting-sources": "project"}),
+])
+def test_explicit_sources(settings_home: Path, base: list[str], options: dict[str, Any]) -> None:
+    argv = _driver().build_argv(["claude", *base], {"disable_user_settings": True, **options})
+    assert "" not in argv and "--settings" not in argv
+
+
+@pytest.mark.parametrize("base,options", [
+    ([], {"setting-sources": "project"}),
+    ([], {"settings": "/custom/s.json"}),
+])
+def test_explicit_option_settings(settings_home: Path, base: list[str],
+                                  options: dict[str, Any]) -> None:
+    settings_home.write_text('{"env":{"HTTP_PROXY":"proxy"}}')
+    argv = _driver().build_argv(["claude", *base], {"disable_user_settings": True, **options})
+    assert argv.count("--setting-sources") == 1
+    assert argv.count("--settings") <= 1
+    assert codex_std_home.claude_std_filtered_settings_path() not in argv
+
+
+def test_missing_and_explicit_settings(settings_home: Path) -> None:
+    driver = _driver()
+    argv = driver.build_argv(["claude"], {"disable_user_settings": True})
+    assert argv[-2:] == ["--setting-sources", ""]
+    assert "--settings" not in argv
+    settings_home.write_text("{")
+    argv = driver.build_argv(["claude", "--settings", "/custom/s.json"], {"disable_user_settings": True})
+    assert argv.count("--settings") == 1 and "/custom/s.json" in argv
+    assert argv[-2:] == ["--setting-sources", ""]
+
+
+def test_zero_canon_settings_defense(settings_home: Path) -> None:
+    settings_home.write_text('{"env":{"HTTP_PROXY":"proxy"}}')
+    driver = _driver()
+    opts = {"disable_user_settings": True}
+    standard = driver.build_argv(["claude"], opts)
+    owned = codex_std_home.claude_std_filtered_settings_path()
+    assert owned in standard
+    assert "--settings" not in driver.build_zero_canon_argv(standard)
+    assert "--settings" not in driver.build_zero_canon_argv(["claude", f"--settings={owned}"])
+    skipped = driver.build_argv(["claude"], {**opts, "review_profile": "Zero-Canon"})
+    assert "--settings" not in skipped and "--review-profile" not in skipped
+    driver.build_zero_canon_argv(skipped)
+    for args in (["--settings", "/custom/s.json"], ["--settings=/custom/s.json"]):
+        with pytest.raises(ValueError, match="forbidden_claude_zero_canon_flags:--settings"):
+            driver.build_zero_canon_argv(["claude", *args])
 
 
 @pytest.fixture

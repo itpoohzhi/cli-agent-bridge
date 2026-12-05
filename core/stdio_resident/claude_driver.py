@@ -23,17 +23,10 @@ from core.stdio_resident.claude_turn_wire import (
     build_claude_turn_options,
     encode_user_turn,
 )
-from core.stdio_resident.codex_std_home import (
-    ensure_empty_mcp_config_file,
-    is_claude_std_disable_slash_commands_enabled,
-    is_claude_std_strict_mcp_enabled,
-)
+from core.stdio_resident.claude_std_isolation import apply_claude_std_isolation
+from core.stdio_resident.codex_std_home import claude_std_filtered_settings_path
 from core.stdio_resident.config import suppress_builtin_tools_enabled
-from core.stdio_resident.protocol_driver import (
-    DecodedChunk,
-    DriverCapabilities,
-    StreamJsonDriver,
-)
+from core.stdio_resident.protocol_driver import DecodedChunk, DriverCapabilities, StreamJsonDriver
 from core.stdio_resident.usage_extract import extract_claude_usage
 from core.zero_canon_fs import (
     ensure_private_dir,
@@ -66,10 +59,10 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
         if self._should_suppress_builtin_tools(options) and not self._has_flag(argv, "--tools"):
             argv.extend(("--tools", ""))
 
-        self._apply_std_isolation(argv, options)
+        apply_claude_std_isolation(argv, options, self._has_flag)
         managed_options = {
             "print", "input_format", "output_format", "suppress_builtin_tools", "emulate_tools",
-            "strict_mcp_config", "disable_slash_commands",
+            "strict_mcp_config", "disable_slash_commands", "review_profile", "disable_user_settings",
         }
         for name, value in options.items():
             normalized_name = name.removeprefix("--").replace("-", "_")
@@ -82,29 +75,6 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
             if value is not True:
                 argv.append(str(value))
         return argv
-
-    def _apply_std_isolation(self, argv: list[str], options: Mapping[str, Any]) -> None:
-        """Изоляция Standard-маршрута claude-p (все флаги default `False`, kill-switch).
-
-        Явный per-call `options` включает изоляцию даже при OFF-флаге; уже присутствующие
-        в argv флаги не дублируются (идемпотентно).
-        """
-        strict_mcp = (
-            is_claude_std_strict_mcp_enabled() or options.get("strict_mcp_config") is True
-        )
-        if strict_mcp:
-            if not self._has_flag(argv, "--strict-mcp-config"):
-                argv.append("--strict-mcp-config")
-            if not self._has_flag(argv, "--mcp-config"):
-                argv.extend(("--mcp-config", ensure_empty_mcp_config_file()))
-            if not self._has_flag(argv, "--exclude-dynamic-system-prompt-sections"):
-                argv.append("--exclude-dynamic-system-prompt-sections")
-        disable_slash = (
-            is_claude_std_disable_slash_commands_enabled()
-            or options.get("disable_slash_commands") is True
-        )
-        if disable_slash and not self._has_flag(argv, "--disable-slash-commands"):
-            argv.append("--disable-slash-commands")
 
     @override
     def encode_turn(
@@ -203,12 +173,17 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
         else:
             head, tail = list(argv), []
         cleaned: list[str] = []
+        owned_settings = claude_std_filtered_settings_path()
         idx = 0
         while idx < len(head):
             tok = head[idx]
             if tok in ("-c", "-r"):
                 raise ValueError(f"forbidden_claude_zero_canon_flags:{tok}")
             flag_name = tok.split("=", 1)[0]
+            value = tok.split("=", 1)[1] if "=" in tok else (head[idx + 1] if idx + 1 < len(head) else None)
+            if flag_name == "--settings" and owned_settings is not None and value == owned_settings:
+                idx += 1 if "=" in tok else 2
+                continue
             if flag_name in bool_flags:
                 idx += 1
                 continue
@@ -263,10 +238,8 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
 
     def handshake(self, handle: Any, timeout_s: float = 10.0) -> bool:
         """Confirm that the resident Claude process is still alive."""
-
         _ = timeout_s
         return bool(handle.is_alive())
-
     def slot_profile_key(self, options: Mapping[str, Any]) -> str:
         """Keep `--tools ""` slots separate from default slots in the resident pool."""
         return "tools-suppressed" if self._should_suppress_builtin_tools(options) else "default"
