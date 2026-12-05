@@ -287,3 +287,70 @@ def test_unit_single_route_provider_allowed_and_dispatch_scoped_single() -> None
         lambda r, w: sent.append((r.model["backend"], w)),
     )
     assert jdo == [] and sent == [("agy", ("agy", {"b": 2}))]
+
+
+def test_provider_allowed_accepts_secondary_route_and_rejects_unrelated_provider():
+    from core.http_post_routing import _provider_allowed
+
+    primary = SimpleNamespace(id="dashscope-intl", owned_by="dashscope-intl")
+    secondary = SimpleNamespace(id="qoder-acp", owned_by="qoder")
+    adapters = {"dashscope-intl": primary, "qoder-acp": secondary}
+
+    class _Backends:
+        def get(self, key, default=None):
+            return adapters.get(key, default)
+
+        def __getitem__(self, key):
+            return adapters[key]
+
+        def __contains__(self, key):
+            return key in adapters
+
+        def models(self):
+            return [(primary, {"id": "multi-model"}), (secondary, {"id": "multi-model"})]
+
+    model = {
+        "id": "multi-model",
+        "owned_by": "dashscope-intl",
+        "backend": "dashscope-intl",
+        "routing": {
+            "routes": [
+                {"backend": "dashscope-intl", "weight": 1},
+                {"backend": "qoder-acp", "weight": 0},
+            ]
+        },
+    }
+    published = {"multi-model": (primary, model)}
+    host = SimpleNamespace(
+        PROVIDER_SCOPES={"qoder-acp": ("qoder",), "codex": ("codex",)},
+        BACKENDS=_Backends(),
+        _get_published_models=lambda: published,
+        _resolve_model_alias=lambda _mid, _pub: None,
+    )
+
+    def _make(provider_id):
+        errors = []
+        handler = SimpleNamespace(
+            _reply_error=lambda status, message, code=None: errors.append((status, code)),
+            _reject=lambda *a, **k: errors.append((a[0], a[1])),
+        )
+        return (
+            SimpleNamespace(
+                ingress=SimpleNamespace(provider_id=provider_id),
+                host=host,
+                handler=handler,
+                model_id="multi-model",
+                raw_model="multi-model",
+                model_len=len("multi-model"),
+                model=model,
+            ),
+            errors,
+        )
+
+    ok_route, ok_errors = _make("qoder-acp")
+    assert _provider_allowed(ok_route) is True
+    assert ok_errors == []
+
+    bad_route, bad_errors = _make("codex")
+    assert _provider_allowed(bad_route) is False
+    assert bad_errors == [(400, "model_not_in_provider_scope")]

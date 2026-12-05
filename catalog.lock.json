@@ -1,7 +1,7 @@
 {
-  "compiled_at": "2026-12-05T01:43:27+0300",
+  "compiled_at": "2026-12-05T09:31:24Z",
   "compiler_version": 1,
-  "fleet_sha256": "f5402bcd47cb03030ac68cfc568b1bd235f0d69ce935ae2796614f307a8c87de",
+  "fleet_sha256": "d423632d31ba9b346de69784fbe628e2996e8bcfb26253372f0001bfe00db0d4",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
@@ -31,9 +31,9 @@
       "opencode-go.yaml": "453bcc10a8c29dd29d91e7cd93729ad0eb3b7e8efae0462f66a06808c6ba677b",
       "opencode-resident.yaml": "1e5de215d4a21aaaa3141f8d39fbd7fcc1fe4a71359e8b623d2a3e972ee1084b",
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
-      "qoder-acp.yaml": "2a37a08000239cc43d5f4bd2ee55c1f39910432a0f83964be99a7e70984ca202"
+      "qoder-acp.yaml": "4e16bbb18959664e32e3d6f0dcca90833e383e830fd6ce8e834bb3d4d554be3d"
     },
-    "manifests_sha256": "31e52427454859077cdace1c11b51c730fc651d56d92dcac27360b33124b7842"
+    "manifests_sha256": "d729e60f03661ad3819981a88ae9141407aa2715e902ee06f1c4dcb73e3e659c"
   },
   "models": {
     "beam-free": {

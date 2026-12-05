@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from core.session_plane.zc_env_guard import verify_zc_slot_home
-from core.zc_static_cwd_and_source import is_muse_driver
+from core.zc_static_cwd_and_source import is_muse_driver, is_qoder_driver
 from core.zero_canon_fs import ensure_private_dir, read_regular_file_nofollow, sanitize_zero_canon_env
 
 MUSE_READY_MARKER = ".zc-muse-ready"
@@ -126,6 +126,52 @@ def _persisted_muse_env(driver: object, base_env: Mapping[str, str], root: Path)
     return env
 
 
+def _verify_qoder_slot_sterility(root: Path, qoder_dir: Path) -> None:
+    """Fail closed unless the persisted slot and its `.qoder` dir are private and canon-free."""
+    if not verify_zc_slot_home(root)[0]:
+        raise RuntimeError("zero_canon_dirty_home")
+    if (
+        qoder_dir.is_symlink()
+        or not qoder_dir.is_dir()
+        or stat.S_IMODE(qoder_dir.stat().st_mode) & 0o077
+        or not qoder_dir.resolve().is_relative_to(root.resolve())
+    ):
+        raise RuntimeError("zero_canon_dirty_home")
+    for base in (root, qoder_dir):
+        for name in _MUSE_FORBIDDEN_NAMES:
+            candidate = base / name
+            if candidate.is_symlink() or candidate.exists():
+                raise RuntimeError("zero_canon_dirty_home")
+
+
+def _persisted_qoder_env(
+    driver: object, base_env: Mapping[str, str], root: Path,
+) -> dict[str, str] | None:
+    """Return sterile persisted Qoder env, or None on the first turn (no `.qoder` yet)."""
+    qoder_dir = root / ".qoder"
+    if qoder_dir.is_symlink():
+        raise RuntimeError("zero_canon_dirty_home")
+    if not qoder_dir.exists():
+        return None
+    _verify_qoder_slot_sterility(root, qoder_dir)
+    builder = getattr(driver, "build_zero_canon_env", None)
+    if callable(builder):
+        return dict(builder(base_env, str(root)))
+    root_str = str(root)
+    env = dict(sanitize_zero_canon_env(base_env))
+    env["HOME"] = root_str
+    env["QODER_CONFIG_DIR"] = str(qoder_dir)
+    env["QODER_CLI_HOME"] = root_str
+    env["XDG_CONFIG_HOME"] = os.path.join(root_str, ".config")
+    env["XDG_DATA_HOME"] = os.path.join(root_str, ".local", "share")
+    env["XDG_CACHE_HOME"] = os.path.join(root_str, ".cache")
+    env["XDG_STATE_HOME"] = os.path.join(root_str, ".local", "state")
+    env["BRIDGE_ZERO_CANON"] = "1"
+    if "QODER_PERSONAL_ACCESS_TOKEN" in base_env:
+        env["QODER_PERSONAL_ACCESS_TOKEN"] = base_env["QODER_PERSONAL_ACCESS_TOKEN"]
+    return env
+
+
 def build_persisted_zc_env(
     driver: object, base_env: Mapping[str, str], root: str | Path,
 ) -> dict[str, str] | None:
@@ -133,4 +179,6 @@ def build_persisted_zc_env(
     root_path = Path(str(root))
     if is_muse_driver(driver):
         return _persisted_muse_env(driver, base_env, root_path)
+    if is_qoder_driver(driver):
+        return _persisted_qoder_env(driver, base_env, root_path)
     return _persisted_codex_env(base_env, root_path)

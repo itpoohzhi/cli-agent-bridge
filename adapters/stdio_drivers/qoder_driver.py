@@ -5,14 +5,23 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import threading
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, ClassVar
 
 from adapters.stdio_drivers.opencode_driver import OpenCodeAcpDriver, OpenCodeDecodedChunk
 from core.stdio_resident.protocol_driver import DecodedChunk, DriverCapabilities
 from core.stdio_resident.rpc_drivers import AcpDriver
+from core.stdio_resident.usage_extract import extract_qoder_usage
+
+_LOG = logging.getLogger(__name__)
+_MAX_CACHED_SESSIONS = 128
+_ZERO_CANON_PROFILES = frozenset({"zero-canon", "zerocanon", "zc"})
 
 _QODER_ENV_ALLOWLIST = (
     "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR",
@@ -34,6 +43,22 @@ _MODEL_EFFORTS = {
 }
 
 
+def is_zero_canon_profile(profile: str) -> bool:
+    """Return True when the review profile denotes a Zero-Canon (isolated) turn."""
+    return profile.strip().lower().replace("_", "-").replace(" ", "-") in _ZERO_CANON_PROFILES
+
+
+@dataclass(frozen=True)
+class _QoderSessionState:
+    """Configured ACP session remembered for one resident process handle."""
+
+    session_id: str
+    model_id: str
+    mapped_effort: str | None
+    eff_cwd: str
+    is_zero_canon: bool
+
+
 class QoderAcpDriver(AcpDriver):
     """Translate Qoder ACP frames, denying every permission request.
 
@@ -52,6 +77,9 @@ class QoderAcpDriver(AcpDriver):
         super().__init__()
         self._acp = OpenCodeAcpDriver(config)
         self._last_error: dict[str, Any] | None = None
+        self._last_quota: dict[str, Any] | None = None
+        self._sessions: dict[tuple[int, int | None], _QoderSessionState] = {}
+        self._sessions_lock = threading.Lock()
 
     @property
     def capabilities(self) -> DriverCapabilities:
@@ -80,24 +108,59 @@ class QoderAcpDriver(AcpDriver):
 
     def build_zero_canon_env(self, base_env: Mapping[str, str], root: str) -> dict[str, str]:
         """Isolated HOME/XDG/QODER_CONFIG_DIR for Zero-Canon judges while keeping token."""
+        qoder_dir = Path(root) / ".qoder"
+        if qoder_dir.is_symlink():
+            raise RuntimeError("zero_canon_dirty_home")
+        qoder_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        os.chmod(qoder_dir, 0o700)
         env = self.build_env(base_env, turn_sandbox=root)
         env["HOME"] = root
+        env["QODER_CONFIG_DIR"] = os.path.join(root, ".qoder")
+        env["QODER_CLI_HOME"] = root
         env["XDG_CONFIG_HOME"] = os.path.join(root, ".config")
         env["XDG_DATA_HOME"] = os.path.join(root, ".local", "share")
-        env["QODER_CONFIG_DIR"] = os.path.join(root, ".qoder")
+        env["XDG_CACHE_HOME"] = os.path.join(root, ".cache")
+        env["XDG_STATE_HOME"] = os.path.join(root, ".local", "state")
+        env["BRIDGE_ZERO_CANON"] = "1"
         return env
 
     def build_zero_canon_argv(self, argv: list[str], model: str = "", effort: str = "") -> list[str]:
         """Ensure `qodercli --acp` argv under Zero-Canon."""
         _ = (model, effort)
-        return self.build_argv(argv, {})
+        out = self.build_argv(argv, {})
+        if "--tools" not in out and not any(item.startswith("--tools=") for item in out):
+            out.extend(["--tools", ""])
+        if "--strict-mcp-config" not in out:
+            out.append("--strict-mcp-config")
+        return out
 
     def handshake_payload(self) -> tuple[int, bytes]:
         return self._acp.handshake_payload()
 
     def run_handshake(self, handle: Any, timeout_s: float = 10.0) -> bool:
         self._last_error = None
+        self._evict_session(handle)
         return self._acp.run_handshake(handle, timeout_s=timeout_s)
+
+    @staticmethod
+    def _session_key(handle: Any) -> tuple[int, int | None]:
+        return id(handle), getattr(handle, "pid", None)
+
+    def _get_session(self, handle: Any) -> _QoderSessionState | None:
+        with self._sessions_lock:
+            return self._sessions.get(self._session_key(handle))
+
+    def _evict_session(self, handle: Any) -> None:
+        with self._sessions_lock:
+            self._sessions.pop(self._session_key(handle), None)
+
+    def _store_session(self, handle: Any, state: _QoderSessionState) -> None:
+        key = self._session_key(handle)
+        with self._sessions_lock:
+            self._sessions.pop(key, None)
+            self._sessions[key] = state
+            while len(self._sessions) > _MAX_CACHED_SESSIONS:
+                self._sessions.pop(next(iter(self._sessions)))
 
     @staticmethod
     def _model_and_effort(model: str, effort: str | None) -> tuple[str, str | None]:
@@ -193,6 +256,20 @@ class QoderAcpDriver(AcpDriver):
         self._last_error = None
         # Validate before sending any RPC; MiniMax must never receive off/none.
         model_id, mapped_effort = self._model_and_effort(eff_model, eff_effort)
+        is_zc = is_zero_canon_profile(str(ctx.get("review_profile") or ""))
+        new_thread = bool(ctx.get("new_thread"))
+        handle_gen = int(getattr(handle, "generation", 0) or 0)
+        state = self._get_session(handle)
+        if (
+            state is not None
+            and handle_gen > 0
+            and not is_zc
+            and not new_thread
+            and (state.model_id, state.mapped_effort, state.eff_cwd) == (model_id, mapped_effort, eff_cwd)
+        ):
+            self._acp._active_session_id = state.session_id
+            return True
+        self._evict_session(handle)
         result = self._rpc(handle, "session/new", {"cwd": eff_cwd, "mcpServers": []}, timeout_s)
         if result is None:
             return False
@@ -213,6 +290,16 @@ class QoderAcpDriver(AcpDriver):
             ) is None:
                 return False
         # Publish only a fully configured session.
+        self._store_session(
+            handle,
+            _QoderSessionState(
+                session_id=session_id,
+                model_id=model_id,
+                mapped_effort=mapped_effort,
+                eff_cwd=eff_cwd,
+                is_zero_canon=is_zc,
+            ),
+        )
         self._acp._active_session_id = session_id
         return True
 
@@ -238,7 +325,18 @@ class QoderAcpDriver(AcpDriver):
                     "result": {"outcome": {"outcome": "cancelled"}},
                 }, ensure_ascii=False) + "\n").encode()
             return OpenCodeDecodedChunk(reply_bytes=reply)
-        return self._acp.decode_line(line)
+        chunk = self._acp.decode_line(line)
+        if parsed is not None and chunk is not None:
+            q_usage = extract_qoder_usage(parsed)
+            if q_usage is not None:
+                chunk.usage = q_usage
+            result = parsed.get("result")
+            if isinstance(result, dict):
+                meta = result.get("_meta")
+                if isinstance(meta, dict) and isinstance(meta.get("quota"), dict):
+                    self._last_quota = dict(meta["quota"])
+                    _LOG.debug("qoder quota total_credits=%s", self._last_quota.get("total_credits"))
+        return chunk
 
     def build_cancel_payload(self, request_id: str | int | None = None) -> bytes:
         session_id = self.active_session_id
