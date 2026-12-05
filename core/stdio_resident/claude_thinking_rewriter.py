@@ -153,6 +153,53 @@ def _parse_int_env(env: Mapping[str, str], name: str, default: int) -> int:
     return val if val > 0 else default
 
 
+def _resolve_upstream_target(env: Mapping[str, str]) -> tuple[str, str, int]:
+    scheme = str(env.get(UPSTREAM_SCHEME_ENV, _DEFAULT_UPSTREAM_SCHEME) or _DEFAULT_UPSTREAM_SCHEME).strip().lower()
+    if scheme not in ("https", "http"):
+        scheme = _DEFAULT_UPSTREAM_SCHEME
+    host = str(env.get(UPSTREAM_HOST_ENV, _DEFAULT_UPSTREAM_HOST) or _DEFAULT_UPSTREAM_HOST).strip().lower()
+    port = _parse_int_env(env, UPSTREAM_PORT_ENV, _DEFAULT_UPSTREAM_PORT if scheme == "https" else 80)
+    return scheme, host, port
+
+
+def _has_custom_base_url(child_env: Mapping[str, str], control_env: Mapping[str, str]) -> bool:
+    """True, если в child_env задан нестандартный ANTHROPIC_BASE_URL (не loopback и не совпадающий upstream)."""
+    raw = str(child_env.get("ANTHROPIC_BASE_URL") or "").strip()
+    if not raw:
+        return False
+    parsed = urlsplit(raw)
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return True
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return False
+    up_scheme, up_host, up_port = _resolve_upstream_target(control_env)
+    scheme = (parsed.scheme or "https").lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return (scheme, host, port) != (up_scheme, up_host, up_port)
+
+
+def maybe_wire_thinking_off_rewriter(
+    child_env: dict[str, str],
+    model: str,
+    raw_effort: str,
+    *,
+    control_env: Mapping[str, str] | None = None,
+) -> bool:
+    """Единая точка включения loopback-rewriter: control-plane из control_env (os.environ), fail-open при чужом ANTHROPIC_BASE_URL."""
+    ctrl = os.environ if control_env is None else control_env
+    if not should_use_thinking_off_rewriter(model, raw_effort, ctrl):
+        return False
+    if _has_custom_base_url(child_env, ctrl):
+        return False
+    proxy_merged = dict(ctrl)
+    for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        if child_env.get(k):
+            proxy_merged[k] = child_env[k]
+    apply_rewriter_env(child_env, get_or_start_rewriter(proxy_merged))
+    return True
+
+
 def _resolve_proxy_url(env: Mapping[str, str], scheme: str) -> str:
     keys = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy") if scheme == "https" else ("HTTP_PROXY", "http_proxy")
     for key in keys:

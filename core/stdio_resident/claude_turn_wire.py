@@ -14,7 +14,21 @@ from core.claude_effort import normalize_claude_cli_effort
 
 _WIRE_TURN_KEYS: Final[frozenset[str]] = frozenset({"session_id"})
 MULTIBLOCK_CACHE_ENV: Final[str] = "BRIDGE_CLAUDE_P_MULTIBLOCK_CACHE_ENABLED"
+MAX_CACHE_BLOCKS_ENV: Final[str] = "BRIDGE_CLAUDE_P_MAX_CACHE_BLOCKS"
+_DEFAULT_MAX_CACHE_BLOCKS: Final[int] = 4
 _FALSY: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
+
+
+def _max_cache_blocks(environ: Mapping[str, str] | None = None) -> int:
+    env = os.environ if environ is None else environ
+    raw = env.get(MAX_CACHE_BLOCKS_ENV)
+    if raw is None or not raw.strip():
+        return _DEFAULT_MAX_CACHE_BLOCKS
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return _DEFAULT_MAX_CACHE_BLOCKS
+    return val if 1 <= val <= _DEFAULT_MAX_CACHE_BLOCKS else _DEFAULT_MAX_CACHE_BLOCKS
 
 
 def is_multiblock_cache_enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -38,12 +52,14 @@ def _sanitize_cache_control(raw: object) -> dict[str, Any] | None:
     return out
 
 
-def sanitize_claude_content_blocks(blocks: object) -> list[dict[str, Any]] | None:
-    """Проверить и скопировать text-блоки с хотя бы одним cache_control=ephemeral."""
+def sanitize_claude_content_blocks(
+    blocks: object, *, environ: Mapping[str, str] | None = None
+) -> list[dict[str, Any]] | None:
+    """Проверить и скопировать text-блоки с 1..4 блоками cache_control=ephemeral."""
     if not isinstance(blocks, (list, tuple)) or not blocks:
         return None
     out: list[dict[str, Any]] = []
-    has_cache_control = False
+    cc_count = 0
     for item in blocks:
         if not isinstance(item, Mapping):
             return None
@@ -58,23 +74,25 @@ def sanitize_claude_content_blocks(blocks: object) -> list[dict[str, Any]] | Non
         cc = _sanitize_cache_control(item.get("cache_control"))
         if cc is not None:
             clean["cache_control"] = cc
-            has_cache_control = True
+            cc_count += 1
         out.append(clean)
-    return out if (out and has_cache_control) else None
+    return out if (out and 1 <= cc_count <= _max_cache_blocks(environ)) else None
 
 
 def _extract_system_blocks(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Passthrough-only: сохраняет system-текст и только явно заданный клиентом cache_control."""
     sys_blocks: list[dict[str, Any]] = []
     for msg in messages:
         content = msg.get("content")
         if isinstance(content, str) and content.strip():
-            sys_blocks.append({"type": "text", "text": content, "cache_control": {"type": "ephemeral"}})
+            sys_blocks.append({"type": "text", "text": content})
         elif isinstance(content, (list, tuple)):
             for part in content:
                 if isinstance(part, Mapping) and part.get("type") == "text" and isinstance(part.get("text"), str) and part["text"]:
                     block: dict[str, Any] = {"type": "text", "text": part["text"]}
                     cc = _sanitize_cache_control(part.get("cache_control"))
-                    block["cache_control"] = cc if cc is not None else {"type": "ephemeral"}
+                    if cc is not None:
+                        block["cache_control"] = cc
                     sys_blocks.append(block)
     return sys_blocks
 
@@ -85,7 +103,7 @@ def extract_claude_content_blocks(
     emulate_tools: bool = False,
     environ: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]] | None:
-    """Извлечь multi-block content для single-turn claude-p запроса без потери system-текста."""
+    """Извлечь multi-block content для single-turn claude-p запроса (passthrough cache_control, <= 4)."""
     if emulate_tools or not is_multiblock_cache_enabled(environ):
         return None
     if not isinstance(messages, (list, tuple)) or not messages:
@@ -102,10 +120,14 @@ def extract_claude_content_blocks(
             non_sys.append(item)
     if len(non_sys) != 1 or str(non_sys[0].get("role") or "").strip().lower() != "user":
         return None
-    user_blocks = sanitize_claude_content_blocks(non_sys[0].get("content"))
+    user_blocks = sanitize_claude_content_blocks(non_sys[0].get("content"), environ=environ)
     if not user_blocks:
         return None
-    return [*_extract_system_blocks(sys_msgs), *user_blocks]
+    combined = [*_extract_system_blocks(sys_msgs), *user_blocks]
+    cc_total = sum(1 for b in combined if "cache_control" in b)
+    if not (1 <= cc_total <= _max_cache_blocks(environ)):
+        return None
+    return combined
 
 
 def attach_claude_content_blocks(

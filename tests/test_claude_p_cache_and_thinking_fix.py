@@ -43,7 +43,8 @@ def test_multiblock_cache_positive_extract_and_encode(monkeypatch: pytest.Monkey
     blocks = claude_turn_wire.extract_claude_content_blocks(messages, emulate_tools=False)
     assert blocks is not None
     assert len(blocks) == 3
-    assert blocks[0] == {"type": "text", "text": "Review system instructions", "cache_control": {"type": "ephemeral"}}
+    assert blocks[0] == {"type": "text", "text": "Review system instructions"}
+    assert "cache_control" not in blocks[0]
     assert blocks[1] == {"type": "text", "text": "Evidence block", "cache_control": {"type": "ephemeral"}}
     assert blocks[2] == {"type": "text", "text": "Answer block"}
 
@@ -311,10 +312,11 @@ def test_loopback_rewriter_end_to_end_sse_and_no_secret_logging(caplog: pytest.L
 def test_runtime_wire_prepare_spec_wires_rewriter_only_for_haiku_off(monkeypatch: pytest.MonkeyPatch) -> None:
     driver = ClaudeStreamJsonDriver()
     iso = SimpleNamespace(active=False, cwd="", argv=lambda a, _m, _e: list(a), env=lambda e: dict(e))
-    monkeypatch.setattr(runtime_wire, "get_or_start_rewriter", lambda _env=None: "http://127.0.0.1:45678")
+    monkeypatch.setattr(claude_thinking_rewriter, "get_or_start_rewriter", lambda _env=None: "http://127.0.0.1:45678")
 
     # Haiku + effort=off -> sets ANTHROPIC_BASE_URL + NO_PROXY
     monkeypatch.delenv(claude_thinking_rewriter.OFF_REWRITER_ENABLED_ENV, raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
     env_off = SimpleNamespace(model="claude-haiku-5-5", effort="off", cwd_norm="/tmp", fwd_env={})
     _, _, spawn_env = runtime_wire.prepare_runtime_spec(driver, env_off, ["claude"], iso)
     assert spawn_env is not None
@@ -330,3 +332,88 @@ def test_runtime_wire_prepare_spec_wires_rewriter_only_for_haiku_off(monkeypatch
     monkeypatch.setenv(claude_thinking_rewriter.OFF_REWRITER_ENABLED_ENV, "0")
     _, _, spawn_disabled = runtime_wire.prepare_runtime_spec(driver, env_off, ["claude"], iso)
     assert spawn_disabled is None or spawn_disabled.get("ANTHROPIC_BASE_URL") != "http://127.0.0.1:45678"
+
+
+# ---------------------------------------------------------------------------
+# Council regression tests: F-001, F-022, F-023, F-024
+# ---------------------------------------------------------------------------
+
+
+def test_f001_passthrough_cache_control_and_max_four_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(claude_turn_wire.MULTIBLOCK_CACHE_ENV, raising=False)
+    # 4 plain system parts + 1 cached user block -> exact 1 cache_control, no invented ones
+    plain_sys_msgs = [
+        {"role": "system", "content": [{"type": "text", "text": f"S{i}"} for i in range(4)]},
+        {"role": "user", "content": [{"type": "text", "text": "EV", "cache_control": {"type": "ephemeral"}}]},
+    ]
+    blocks = claude_turn_wire.extract_claude_content_blocks(plain_sys_msgs)
+    assert blocks is not None
+    assert sum(1 for b in blocks if "cache_control" in b) == 1
+    assert all("cache_control" not in b for b in blocks[:4])
+
+    # 4 cached system parts + 1 cached user block = 5 > 4 -> fail-safe fallback None
+    over_cap_msgs = [
+        {
+            "role": "system",
+            "content": [{"type": "text", "text": f"S{i}", "cache_control": {"type": "ephemeral"}} for i in range(4)],
+        },
+        {"role": "user", "content": [{"type": "text", "text": "EV", "cache_control": {"type": "ephemeral"}}]},
+    ]
+    assert claude_turn_wire.extract_claude_content_blocks(over_cap_msgs) is None
+
+
+def test_f022_preserves_custom_anthropic_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(claude_thinking_rewriter.OFF_REWRITER_ENABLED_ENV, raising=False)
+    monkeypatch.setattr(
+        claude_thinking_rewriter,
+        "get_or_start_rewriter",
+        lambda _env=None: (_ for _ in ()).throw(AssertionError("must not start rewriter for custom gateway")),
+    )
+    child_env = {"ANTHROPIC_BASE_URL": "https://gw.internal", "ANTHROPIC_AUTH_TOKEN": "tok"}
+    activated = claude_thinking_rewriter.maybe_wire_thinking_off_rewriter(child_env, "claude-haiku-5-5", "off", control_env={})
+    assert activated is False
+    assert child_env["ANTHROPIC_BASE_URL"] == "https://gw.internal"
+
+
+def test_f023_kill_switch_honored_under_zero_canon_env_filter(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(claude_thinking_rewriter.OFF_REWRITER_ENABLED_ENV, "0")
+    monkeypatch.setattr(
+        claude_thinking_rewriter,
+        "get_or_start_rewriter",
+        lambda _env=None: (_ for _ in ()).throw(AssertionError("kill-switch=0 must never start rewriter")),
+    )
+    # ZC-filtered env strips BRIDGE_CLAUDE_P_* keys
+    zc_filtered = claude_standby_adapter._filter_zc_env({
+        "PATH": "/usr/bin",
+        claude_thinking_rewriter.OFF_REWRITER_ENABLED_ENV: "0",
+    })
+    assert claude_thinking_rewriter.OFF_REWRITER_ENABLED_ENV not in zc_filtered
+    assert claude_thinking_rewriter.maybe_wire_thinking_off_rewriter(zc_filtered, "claude-haiku-5-5", "off") is False
+    assert "ANTHROPIC_BASE_URL" not in zc_filtered
+
+    # Also verify runtime_wire.prepare_runtime_spec with active ZC isolation
+    driver = ClaudeStreamJsonDriver()
+    iso = SimpleNamespace(active=True, cwd="/tmp", argv=lambda a, _m, _e: list(a), env=lambda _e: {"PATH": "/usr/bin"})
+    env_off = SimpleNamespace(model="claude-haiku-5-5", effort="off", cwd_norm="/tmp", fwd_env={})
+    _, _, spawn_env = runtime_wire.prepare_runtime_spec(driver, env_off, ["claude"], iso)
+    assert spawn_env is not None
+    assert "ANTHROPIC_BASE_URL" not in spawn_env
+
+
+@pytest.mark.parametrize("flag_val", ["1", "0"])
+@pytest.mark.parametrize(
+    "bad_prompt",
+    [
+        [{"type": "text", "text": "plain without cache"}],
+        [{"type": "text", "text": "ev", "cache_control": {"type": "ephemeral"}}, {"type": "image", "source": {}}],
+        [{"type": "text", "text": 12345, "cache_control": {"type": "ephemeral"}}],
+    ],
+)
+def test_f024_standby_encode_always_flattens_when_sanitizer_rejects(
+    monkeypatch: pytest.MonkeyPatch, flag_val: str, bad_prompt: list[dict[str, Any]]
+) -> None:
+    monkeypatch.setenv(claude_turn_wire.MULTIBLOCK_CACHE_ENV, flag_val)
+    raw = claude_standby_adapter.encode_claude_stdin_prompt(bad_prompt, stream_json_input=True)
+    decoded = json.loads(raw.decode("utf-8"))
+    assert isinstance(decoded["message"]["content"], str)
+    assert '"image"' not in decoded["message"]["content"]
