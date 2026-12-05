@@ -21,9 +21,10 @@ allow_base_url:
 # Квота аккаунта NeuralWatt tier=max (GET /v1/rate_limits, deepseek-ai/DeepSeek-V4.1-Flash):
 # floor=15, flex_floor=22, burst_ceiling=20 (effective_concurrency=20 для DeepSeek, 15 для GLM-5.3-Flash).
 # Ребалансировка под Speed + Standard + Flex (2026-12-01): neuralwatt 8 + neuralwatt-speed 5 + neuralwatt-flex 2 = 15 <= floor(15) <= burst_ceiling(20)
+# Приказ владельца 2026-12-05: max_concurrent=20 у каждого провайдера (20+20+20 > burst_ceiling аккаунта 20): при пике upstream вернёт 429, срабатывает retry/failover; инвариант 15<=floor больше не гарантирован
 # (остаётся запас 5 потоков до burst_ceiling=20 под внешний OpenCode CLI / DSH).
 # Отдельная quota_group: neuralwatt-speed предотвращает ложную блокировку Standard backfill в legacy CB при 429/503 Speed-полосы.
-limits: {max_concurrent: 5, quota_group: neuralwatt-speed, timeout_s: 900}
+limits: {max_concurrent: 20, quota_group: neuralwatt-speed, timeout_s: 900}
 discovery:
   method: static
   static: [deepseek-v4.1-flash-speed]

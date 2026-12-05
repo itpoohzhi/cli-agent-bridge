@@ -10,7 +10,7 @@ owned_by: claude-p-bridge
 transport:
   bridge:
     wrapper: 'claude --print --input-format stream-json --output-format stream-json --verbose'
-limits: {max_concurrent: 10, quota_group: anthropic-claude, timeout_s: 180}
+limits: {max_concurrent: 20, quota_group: anthropic-claude, timeout_s: 180}
 discovery:
   method: static
   static: [claude-sonnet-5-5, claude-opus-5-5, claude-haiku-5-5]

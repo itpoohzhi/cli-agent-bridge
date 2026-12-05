@@ -13,7 +13,7 @@ transport:
 allow_base_url:
 - {scheme: http, host: 127.0.0.1, port: 10830, path_prefix: /sg-deepseek}
 # Консервативный лимит до подтверждения квоты; настраивается этим манифестом.
-limits: {max_concurrent: 1, quota_group: deepseek-direct, timeout_s: 180}
+limits: {max_concurrent: 20, quota_group: deepseek-direct, timeout_s: 180}
 discovery:
   method: static
   static: [deepseek-v4.1-flash]
