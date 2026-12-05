@@ -14,6 +14,9 @@ from pathlib import Path  # noqa: E402
 
 from core.session_plane.zc_env_guard import cleanup_zc_slot_home, is_zero_canon_keyed_resident_enabled  # noqa: E402
 from core.stdio_resident.config import StdioPoolConfig  # noqa: E402
+from core.stdio_resident.pool_tier_policy import (  # noqa: E402
+    is_stdio_pool_model_tier_protection_enabled, plan_tier_eviction,
+)
 from core.stdio_resident.process_io import ResidentProcessHandle, StdioProcessTerminated  # noqa: E402
 from core.stdio_resident.process_reaper import (  # noqa: E402
     extract_handle_pgid,
@@ -434,7 +437,14 @@ class ResidentProcessPool:
             principal_slots = [
                 e for e in hot_slots if e.affinity_key.owner_hash == affinity_key.owner_hash
             ]
-            if len(principal_slots) >= principal_limit:
+            if is_stdio_pool_model_tier_protection_enabled():
+                has_room, victim = plan_tier_eviction(
+                    hot_slots, principal_slots, affinity_key.model,
+                    (self._config.max_slots, principal_limit, self._config.high_tier_reserve_slots),
+                )
+                if has_room:
+                    return True
+            elif len(principal_slots) >= principal_limit:
                 victim = self._least_recently_used_ready(principal_slots)
             elif len(hot_slots) < self._config.max_slots:
                 return True

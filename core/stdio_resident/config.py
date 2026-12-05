@@ -66,8 +66,12 @@ class StdioPoolConfig:
     mcp_cancel_wait_s: float = 2.0
     mcp_coalesce_ms: int = 25
     mcp_max_request_bytes: int = 1048576
+    high_tier_reserve_slots: int = 2
 
     _SPECS: ClassVar[dict[str, NumSpec]] = {
+        "high_tier_reserve_slots": _S(
+            ("BRIDGE_STDIO_POOL_HIGH_TIER_RESERVE_SLOTS",), 2, 0, 63, integer=True
+        ),
         "max_slots": _S(("BRIDGE_STDIO_MAX_SLOTS",), 4, 1, 64, integer=True),
         "idle_timeout_s": _S(("BRIDGE_STDIO_IDLE_TIMEOUT_S",), 300.0, 1.0, 86400.0),
         "ttl_s": _S(("BRIDGE_STDIO_TTL_S",), 3600.0, 10.0, 86400.0),
@@ -121,6 +125,7 @@ class StdioPoolConfig:
         raw_per_principal = _i("max_slots_per_principal")
         return cls(
             max_slots=max_slots,
+            high_tier_reserve_slots=_i("high_tier_reserve_slots"),
             idle_timeout_s=_f("idle_timeout_s"),
             ttl_s=_f("ttl_s"),
             max_rss_bytes=_i("max_rss_bytes"),
