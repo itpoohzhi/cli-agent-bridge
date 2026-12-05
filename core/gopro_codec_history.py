@@ -6,7 +6,7 @@
   сообщение ``{"role": "reasoning", "content": [{"text": ...}]}``;
 * ``tool_calls[]`` -> ``function_call{id, name, arguments}``, где ``arguments``
   всегда dict (невалидный JSON даёт HTTP 400);
-* ``role="tool"`` -> ``function_result{name, result}``; имя восстанавливается по
+* ``role="tool"`` -> ``function_result{id, name, result}``; имя восстанавливается по
   ``tool_call_id`` из ранее встреченных вызовов ассистента, ``result`` всегда
   является валидной JSON-строкой.
 
@@ -140,7 +140,10 @@ def _tool_result(
             _BAD_REQUEST, f"{context}: tool_call_id не найден среди вызовов"
         )
     result = _json_result(_content_text(message.get("content"), context))
-    return {"role": "tool", "content": [{"function_result": {"name": name, "result": result}}]}
+    return {
+        "role": "tool",
+        "content": [{"function_result": {"id": call_id, "name": name, "result": result}}],
+    }
 
 
 def _content_blocks(text: str) -> list[dict[str, str]]:

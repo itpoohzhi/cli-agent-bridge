@@ -99,7 +99,7 @@ def test_history_golden() -> None:
                 "function_call": {"id": "call_lookup", "name": "lookup", "arguments": {"city": "Москва"}},
             }],
         },
-        {"role": "tool", "content": [{"function_result": {"name": "lookup", "result": '"найдено"'}}]},
+        {"role": "tool", "content": [{"function_result": {"id": "call_lookup", "name": "lookup", "result": '"найдено"'}}]},
     ]
 
 

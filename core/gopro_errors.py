@@ -49,6 +49,7 @@ _HTTP_UNAUTHORIZED: Final[int] = 401
 _HTTP_FORBIDDEN: Final[int] = 403
 _HTTP_REQUEST_TIMEOUT: Final[int] = 408
 _HTTP_PAYLOAD_TOO_LARGE: Final[int] = 413
+_HTTP_UNPROCESSABLE_ENTITY: Final[int] = 422
 _HTTP_TOO_MANY_REQUESTS: Final[int] = 429
 _HTTP_INTERNAL: Final[int] = 500
 _HTTP_BAD_GATEWAY: Final[int] = 502
@@ -185,6 +186,10 @@ _STATUS_RULES: Final[dict[int, tuple[int, str, str, str, bool, bool]]] = {
     ),
     _HTTP_BAD_REQUEST: (
         _HTTP_BAD_REQUEST, "invalid_request_error", "invalid_request_error",
+        "Upstream rejected the request", False, False,
+    ),
+    _HTTP_UNPROCESSABLE_ENTITY: (
+        _HTTP_UNPROCESSABLE_ENTITY, "invalid_request_error", "invalid_request_error",
         "Upstream rejected the request", False, False,
     ),
 }

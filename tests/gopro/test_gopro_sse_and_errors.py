@@ -13,6 +13,7 @@ from core.gopro_codec_response import (
     StreamResponseAggregator,
     build_nonstream_completion,
 )
+from core.gopro_error_detail import extract_upstream_error_detail
 from core.gopro_errors import (
     GoProUpstreamError,
     map_upstream_status,
@@ -48,6 +49,52 @@ def _payloads(output: list[str]) -> list[Mapping[str, object]]:
         for frame in _frames(output)
         if frame.data != "[DONE]"
     ]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            b'{"error_details":{"user_message":"Function calls count does not match function results count"}}',
+            "Function calls count does not match function results count",
+        ),
+        (
+            b'{"error_details":{"user_message":""},"message":"maximum allowed context"}',
+            "maximum allowed context",
+        ),
+        (b'{"message":"plain JSON"}', "plain JSON"),
+        (b'{"error":{"message":"nested error"}}', "nested error"),
+        (b' plain\r\n text\twith   spaces ', "plain text with spaces"),
+        (b'\xffbroken', "\ufffdbroken"),
+        (b'{"message":"\xff"}', "\ufffd"),
+        (b'{"message":', '{"message":'),
+        (b'["not-an-object"]', '["not-an-object"]'),
+    ],
+)
+def test_upstream_error_detail_extraction(raw: bytes, expected: str) -> None:
+    """Деталь берётся из известных полей JSON либо из безопасного сырого текста."""
+    assert extract_upstream_error_detail(raw) == expected
+
+
+def test_upstream_error_detail_redacts_secrets() -> None:
+    """Bearer, Basic, поля секретов и известные значения маскируются."""
+    raw = (
+        b'{"message":"client_secret=known-value Authorization: Bearer private-token '
+        b'Bearer standalone-token Basic c2VjcmV0 custom-secret"}'
+    )
+    detail = extract_upstream_error_detail(
+        raw, extra_secrets=("known-value", "custom-secret")
+    )
+    assert "known-value" not in detail
+    assert "private-token" not in detail
+    assert "standalone-token" not in detail
+    assert "c2VjcmV0" not in detail
+    assert "custom-secret" not in detail
+    assert "Authorization: [REDACTED]" in detail
+    assert "Bearer [REDACTED]" in detail
+    assert "Basic [REDACTED]" in detail
+    assert "client_secret=[REDACTED]" in detail
+    assert '{"message"' not in detail
 
 
 def test_real_function_call_wire() -> None:
