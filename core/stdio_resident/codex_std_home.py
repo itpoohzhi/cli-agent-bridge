@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import atexit
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -16,6 +17,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Final
 
+from core.claude_zero_canon import filter_claude_settings, serialize_claude_json
 from core.subbridge_zero_canon import dump_toml
 from core.zero_canon_fs import (
     ensure_private_dir,
@@ -34,6 +36,9 @@ CLAUDE_STD_DISABLE_SLASH_COMMANDS_FLAG: Final[str] = (
     "BRIDGE_CLAUDE_STD_DISABLE_SLASH_COMMANDS_ENABLED"
 )
 CLAUDE_STD_NEUTRAL_CWD_FLAG: Final[str] = "BRIDGE_CLAUDE_STD_NEUTRAL_CWD_ENABLED"
+CLAUDE_STD_DISABLE_USER_SETTINGS_FLAG: Final[str] = (
+    "BRIDGE_CLAUDE_STD_DISABLE_USER_SETTINGS_ENABLED"
+)
 
 # Секции хостового config.toml, которые нельзя протаскивать в Standard clean HOME на любой глубине.
 _DENIED_SECTIONS: Final[frozenset[str]] = frozenset({"mcp_servers", "plugins", "notify", "hooks"})
@@ -43,6 +48,7 @@ _OWNED_DIRS: set[Path] = set()
 _ATEXIT_STATE: dict[str, bool] = {"registered": False}
 # Сигнатуры (mtime_ns, size, ino) хостового auth.json, уже синхронизированного в слот.
 _AUTH_SYNC_SIGS: dict[Path, tuple[int, int, int]] = {}
+_SETTINGS_SYNC_SIGS: dict[Path, tuple[int, int, int]] = {}
 
 
 def _flag(name: str, environ: Mapping[str, str] | None, config_path: Path | None) -> bool:
@@ -90,6 +96,57 @@ def is_claude_std_neutral_cwd_enabled(
 ) -> bool:
     """Kill-switch нейтрального fallback-CWD claude-p Standard (default `False`)."""
     return _flag(CLAUDE_STD_NEUTRAL_CWD_FLAG, environ, config_path)
+
+
+def is_claude_std_disable_user_settings_enabled(
+    environ: Mapping[str, str] | None = None, config_path: Path | None = None
+) -> bool:
+    """Kill-switch отключения user/project/local settings (default `False`)."""
+    return _flag(CLAUDE_STD_DISABLE_USER_SETTINGS_FLAG, environ, config_path)
+
+
+def _claude_settings_source(base_env: Mapping[str, str] | None) -> Path | None:
+    env = os.environ if base_env is None else base_env
+    home = env.get("HOME", "")
+    cfg = env.get("CLAUDE_CONFIG_DIR") or (f"{home}/.claude" if home else "")
+    return Path(cfg) / "settings.json" if cfg else None
+
+
+def claude_std_filtered_settings_path(base_env: Mapping[str, str] | None = None) -> str | None:
+    """Вычисляет принадлежащий мосту путь без создания каталогов и чтения файлов."""
+    src = _claude_settings_source(base_env)
+    if src is None:
+        return None
+    tag = _scope_tag(str(os.getuid()), os.path.realpath(src))
+    base = Path(tempfile.gettempdir()) / f"codex-std-homes-{os.getuid()}"
+    return str(base / f"pid-{os.getpid()}-claude-std-settings-{tag}" / "filtered-settings.json")
+
+
+def ensure_claude_std_filtered_settings_file(base_env: Mapping[str, str] | None = None) -> str | None:
+    """Приватная filtered-копия settings.json; ошибки источника обрабатываются fail-closed."""
+    src = _claude_settings_source(base_env)
+    if src is None:
+        return None
+    try:
+        payload = read_regular_file_nofollow(src)
+    except FileNotFoundError:
+        return None
+    raw = json.loads(payload)
+    if not isinstance(raw, dict):
+        raise ValueError("Claude settings must be a JSON object")
+    filtered = serialize_claude_json(filter_claude_settings(raw)).encode("utf-8")
+    tag = _scope_tag(str(os.getuid()), os.path.realpath(src))
+    dst = _stable_owned_dir(f"claude-std-settings-{tag}") / "filtered-settings.json"
+    with _OWNED_LOCK:
+        sig = _auth_sig(src)
+        try:
+            current = read_regular_file_nofollow(dst)
+        except OSError:
+            current = None
+        if _SETTINGS_SYNC_SIGS.get(dst) != sig or current != filtered:
+            replace_atomic_0600(dst, filtered)
+            _SETTINGS_SYNC_SIGS[dst] = sig
+    return str(dst)
 
 
 def ensure_empty_mcp_config_file() -> str:

@@ -35,6 +35,9 @@ def build_claude_turn_options(
 ) -> dict[str, Any]:
     """Derive per-turn options from ``envelope`` without mutating inputs."""
     opts: dict[str, Any] = dict(base_options)
+    review_profile = str(getattr(envelope, "review_profile", "") or "").strip()
+    if review_profile:
+        opts.setdefault("review_profile", review_profile)
     model = str(getattr(envelope, "model", "") or "").strip()
     if model:
         opts.setdefault("model", model)
