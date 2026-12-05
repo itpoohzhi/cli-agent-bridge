@@ -235,6 +235,49 @@ def test_zero_canon_argv_is_idempotent_and_pure():
     assert drv.build_zero_canon_argv(out) == out
 
 
+def test_zero_canon_argv_normalizes_caller_tools_flags():
+    drv = _qoder_driver()
+    expected = ["qodercli", "--acp", "--tools", "", "--strict-mcp-config"]
+    inputs = [
+        ["qodercli", "--tools", "read"],
+        ["qodercli", "--tools=bash"],
+        ["qodercli", "--tools", "read", "--strict-mcp-config", "--tools=write"],
+    ]
+    for argv in inputs:
+        snapshot = list(argv)
+        out = drv.build_zero_canon_argv(argv)
+        assert argv == snapshot
+        assert out == expected, argv
+        assert out.count("--tools") == 1
+        assert not any(item.startswith("--tools=") for item in out)
+        assert out.count("--strict-mcp-config") == 1
+        assert drv.build_zero_canon_argv(out) == out
+
+
+def test_zero_canon_session_never_reused_by_standard_turn():
+    zc_ctx = {**_CTX, "review_profile": "Zero-Canon"}
+    drv, handle = _qoder_driver(), _ScriptedHandle(generation=1)
+    assert drv.prepare_turn(handle, zc_ctx)
+    assert drv._acp._active_session_id == "s1"
+    assert drv._get_session(handle) is None
+    assert drv.prepare_turn(handle, _CTX)
+    assert handle.methods().count("session/new") == 2
+    assert drv._acp._active_session_id == "s2"
+
+
+def test_standard_zero_canon_standard_forces_three_new_sessions():
+    zc_ctx = {**_CTX, "review_profile": "Zero-Canon"}
+    drv, handle = _qoder_driver(), _ScriptedHandle(generation=1)
+    assert drv.prepare_turn(handle, _CTX)
+    assert drv._acp._active_session_id == "s1"
+    assert drv.prepare_turn(handle, zc_ctx)
+    assert drv._acp._active_session_id == "s2"
+    assert drv._get_session(handle) is None
+    assert drv.prepare_turn(handle, _CTX)
+    assert drv._acp._active_session_id == "s3"
+    assert handle.methods().count("session/new") == 3
+
+
 def test_zero_canon_env_isolates_home_and_keeps_token(tmp_path):
     root = tmp_path / "slot"
     base = {"PATH": "/bin", "QODER_PERSONAL_ACCESS_TOKEN": "tok", "OPENAI_API_KEY": "leak"}

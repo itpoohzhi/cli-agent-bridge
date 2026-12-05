@@ -127,12 +127,26 @@ class QoderAcpDriver(AcpDriver):
     def build_zero_canon_argv(self, argv: list[str], model: str = "", effort: str = "") -> list[str]:
         """Ensure `qodercli --acp` argv under Zero-Canon."""
         _ = (model, effort)
-        out = self.build_argv(argv, {})
-        if "--tools" not in out and not any(item.startswith("--tools=") for item in out):
-            out.extend(["--tools", ""])
-        if "--strict-mcp-config" not in out:
-            out.append("--strict-mcp-config")
-        return out
+        built = self.build_argv(argv, {})
+        # Strip every caller-supplied --tools (split and =form) and any existing
+        # --strict-mcp-config, then append exactly one canonical pair.
+        cleaned: list[str] = []
+        skip_value = False
+        for item in built:
+            if skip_value:
+                skip_value = False
+                if not str(item).startswith("--"):
+                    continue
+            if item == "--tools":
+                skip_value = True
+                continue
+            if str(item).startswith("--tools="):
+                continue
+            if item == "--strict-mcp-config":
+                continue
+            cleaned.append(item)
+        cleaned.extend(["--tools", "", "--strict-mcp-config"])
+        return cleaned
 
     def handshake_payload(self) -> tuple[int, bytes]:
         return self._acp.handshake_payload()
@@ -264,6 +278,7 @@ class QoderAcpDriver(AcpDriver):
             state is not None
             and handle_gen > 0
             and not is_zc
+            and not state.is_zero_canon
             and not new_thread
             and (state.model_id, state.mapped_effort, state.eff_cwd) == (model_id, mapped_effort, eff_cwd)
         ):
@@ -290,16 +305,18 @@ class QoderAcpDriver(AcpDriver):
             ) is None:
                 return False
         # Publish only a fully configured session.
-        self._store_session(
-            handle,
-            _QoderSessionState(
-                session_id=session_id,
-                model_id=model_id,
-                mapped_effort=mapped_effort,
-                eff_cwd=eff_cwd,
-                is_zero_canon=is_zc,
-            ),
-        )
+        # Zero-Canon sessions are never stored: they must not be reusable.
+        if not is_zc:
+            self._store_session(
+                handle,
+                _QoderSessionState(
+                    session_id=session_id,
+                    model_id=model_id,
+                    mapped_effort=mapped_effort,
+                    eff_cwd=eff_cwd,
+                    is_zero_canon=is_zc,
+                ),
+            )
         self._acp._active_session_id = session_id
         return True
 
