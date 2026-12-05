@@ -37,6 +37,7 @@ from core.backend_adapter import (
     TurnResult,
 )
 from core.resident_identity import ResidentIdentity
+from core.stdio_resident.claude_turn_wire import attach_claude_content_blocks
 from core.stdio_resident.config import StdioPoolConfig
 from core.stdio_resident.process_pool import ResidentProcessPool
 from core.stdio_resident.protocol_driver import StdioProtocolDriver
@@ -198,16 +199,14 @@ class StdioResidentAdapter(BackendAdapter):
         if callable(validate_timeout):
             _ = validate_timeout(self._options)
         raw_context = _as_mapping(data.get("turn_context"))
+        extra_turn_context = attach_claude_content_blocks(self._protocol, data, envelope, dict(raw_context) if raw_context else {})
         raw_cap = self._config.max_turn_output_bytes
         cap = max(1024, int(raw_cap if raw_cap else 4194304))
         options = ResidentTurnOptions(
-            argv_builder=partial(self._build_argv, envelope),
-            cancel_event=data.get("_cancel_event"),
-            require_auth=require_auth,
-            extra_turn_context=dict(raw_context) if raw_context else {},
+            argv_builder=partial(self._build_argv, envelope), cancel_event=data.get("_cancel_event"),
+            require_auth=require_auth, extra_turn_context=extra_turn_context,
             max_output_bytes=cap if envelope.emulate_tools else None,
-            terminal_validator=data.get("_terminal_validator"),
-            keepalive=data.get("_keepalive"),
+            terminal_validator=data.get("_terminal_validator"), keepalive=data.get("_keepalive"),
         )
         raw_sink = data.get("_turn_usage_sink")
         usage_sink = raw_sink if isinstance(raw_sink, list) else None
