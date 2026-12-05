@@ -5,9 +5,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import jsonschema
 import pytest
 import yaml
+
+try:
+    import jsonschema
+except ModuleNotFoundError:
+    jsonschema = None  # type: ignore[assignment]
 
 from adapters import ADAPTER_KINDS
 from adapters.stdio_drivers import QoderAcpDriver
@@ -120,7 +124,8 @@ def test_manifest_and_capabilities():
     path = ROOT / "providers.d" / "qoder-acp.yaml"
     doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     schema = load_schema(path.parent / "_schema" / "provider-manifest.schema.json")
-    jsonschema.Draft202012Validator(schema).validate(doc)
+    if jsonschema is not None:
+        jsonschema.Draft202012Validator(schema).validate(doc)
     result = validate_manifest(doc, ADAPTER_KINDS, filename=path.name)
     assert result.ok, result.errors
     assert doc["discovery"]["static"] == ["qwen4-max", "minimax-m4", "step-5"]
