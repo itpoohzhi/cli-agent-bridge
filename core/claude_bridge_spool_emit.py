@@ -46,6 +46,10 @@ def _build_event(turn: Any, out: Mapping[str, Any], dt: float) -> dict[str, Any]
     c = as_int(u.get("output_tokens") or u.get("completion_tokens"), 0)
     rd = as_int(u.get("cache_read_input_tokens") or u.get("cached_tokens"), 0)
     cr = as_int(u.get("cache_creation_input_tokens"), 0)
+    # Anthropic `input_tokens` — только uncached-хвост: приводим к OpenAI-семантике
+    # (кэш входит в prompt_tokens). Уже нормализованный `prompt_tokens` не трогаем.
+    if "input_tokens" in u:
+        p = p + rd + cr
     dig = getattr(turn, "chat_digest", None)
     return {
         "model": str(getattr(turn, "model", "") or ""),
@@ -61,13 +65,16 @@ def _build_event(turn: Any, out: Mapping[str, Any], dt: float) -> dict[str, Any]
         "completion_tokens": c,
         "cached_tokens": rd,
         "cache_creation_tokens": cr,
-        "total_tokens": as_int(u.get("total_tokens"), 0) or (p + c + rd + cr),
+        "total_tokens": as_int(u.get("total_tokens"), 0) or (p + c),
         "usage_present": any(k in u for k in _UKEYS),
     }
 
 
 def emit_claude_p_turn(turn: Any, out: Mapping[str, Any], duration_s: float) -> bool:
     """Сбросить итог хода claude-p-bridge в NDJSON-спул (O(1) no-op при OFF)."""
+    # Хаб-проксированный ход уже учтён на :9882 — дубль в спул не пишем.
+    if getattr(turn, "hub_proxied", False) or getattr(turn, "skip_spool_emit", False):
+        return False
     try:
         if not bridge_telemetry_enabled():
             return False

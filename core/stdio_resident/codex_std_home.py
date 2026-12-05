@@ -29,6 +29,11 @@ from core.zero_canon_fs import (
 CODEX_STD_CLEAN_HOME_FLAG: Final[str] = "BRIDGE_CODEX_STD_CLEAN_HOME_ENABLED"
 CODEX_STD_NEUTRAL_CWD_FLAG: Final[str] = "BRIDGE_CODEX_STD_NEUTRAL_CWD_ENABLED"
 CODEX_USAGE_FRAME_GUARD_FLAG: Final[str] = "BRIDGE_CODEX_USAGE_FRAME_GUARD_ENABLED"
+CLAUDE_STD_STRICT_MCP_FLAG: Final[str] = "BRIDGE_CLAUDE_STD_STRICT_MCP_ENABLED"
+CLAUDE_STD_DISABLE_SLASH_COMMANDS_FLAG: Final[str] = (
+    "BRIDGE_CLAUDE_STD_DISABLE_SLASH_COMMANDS_ENABLED"
+)
+CLAUDE_STD_NEUTRAL_CWD_FLAG: Final[str] = "BRIDGE_CLAUDE_STD_NEUTRAL_CWD_ENABLED"
 
 # Секции хостового config.toml, которые нельзя протаскивать в Standard clean HOME на любой глубине.
 _DENIED_SECTIONS: Final[frozenset[str]] = frozenset({"mcp_servers", "plugins", "notify", "hooks"})
@@ -64,6 +69,44 @@ def is_codex_usage_frame_guard_enabled(
 ) -> bool:
     """Kill-switch guard-а ghost-usage кадров чужого thread/turn (default `False`)."""
     return _flag(CODEX_USAGE_FRAME_GUARD_FLAG, environ, config_path)
+
+
+def is_claude_std_strict_mcp_enabled(
+    environ: Mapping[str, str] | None = None, config_path: Path | None = None
+) -> bool:
+    """Kill-switch strict/empty MCP-конфига claude-p Standard (default `False`)."""
+    return _flag(CLAUDE_STD_STRICT_MCP_FLAG, environ, config_path)
+
+
+def is_claude_std_disable_slash_commands_enabled(
+    environ: Mapping[str, str] | None = None, config_path: Path | None = None
+) -> bool:
+    """Kill-switch отключения slash-команд claude-p Standard (default `False`)."""
+    return _flag(CLAUDE_STD_DISABLE_SLASH_COMMANDS_FLAG, environ, config_path)
+
+
+def is_claude_std_neutral_cwd_enabled(
+    environ: Mapping[str, str] | None = None, config_path: Path | None = None
+) -> bool:
+    """Kill-switch нейтрального fallback-CWD claude-p Standard (default `False`)."""
+    return _flag(CLAUDE_STD_NEUTRAL_CWD_FLAG, environ, config_path)
+
+
+def ensure_empty_mcp_config_file() -> str:
+    """Стабильный приватный `empty-mcp.json` (`0600`) с пустым списком MCP-серверов.
+
+    Идемпотентен в рамках процесса: тот же путь, перезапись только при расхождении
+    содержимого (симлинк/не-файл читается fail-closed и заменяется атомарно).
+    """
+    path = _stable_owned_dir("claude-empty-mcp") / "empty-mcp.json"
+    payload = b'{"mcpServers":{}}'
+    try:
+        current = read_regular_file_nofollow(path)
+    except OSError:
+        current = None
+    if current != payload:
+        replace_atomic_0600(path, payload)
+    return str(path)
 
 
 def _clean_value(value: Any) -> Any:

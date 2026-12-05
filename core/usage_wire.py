@@ -227,8 +227,14 @@ def positive_wire_usage(usage: object) -> dict | None:
     return dict(usage) if positive else None  # pyright: ignore[reportUnknownArgumentType]
 
 
-def build_turn_wire_usage(usage: TurnUsage) -> dict[str, Any]:
-    """Serialize canonical TurnUsage to OpenAI wire `usage` dict (single SSOT)."""
+def build_turn_wire_usage(
+    usage: TurnUsage, *, include_cache_creation: bool = False
+) -> dict[str, Any]:
+    """Serialize canonical TurnUsage to OpenAI wire `usage` dict (single SSOT).
+
+    `include_cache_creation=True` (feature flag, default `False`) дополнительно
+    выдаёт `cache_creation_input_tokens`; при OFF форма wire неизменна (AD-004).
+    """
     wire: dict[str, Any] = {
         "prompt_tokens": usage.prompt_tokens,
         "completion_tokens": usage.completion_tokens,
@@ -238,6 +244,12 @@ def build_turn_wire_usage(usage: TurnUsage) -> dict[str, Any]:
         wire["prompt_tokens_details"] = {"cached_tokens": usage.cache_read_tokens}
     if usage.reasoning_tokens is not None:
         wire["completion_tokens_details"] = {"reasoning_tokens": usage.reasoning_tokens}
+    if (
+        include_cache_creation
+        and usage.cache_creation_tokens is not None
+        and _is_count(usage.cache_creation_tokens)
+    ):
+        wire["cache_creation_input_tokens"] = usage.cache_creation_tokens
     return wire
 
 

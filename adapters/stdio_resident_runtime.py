@@ -31,6 +31,7 @@ from core.resident_turn_envelope import ResidentTurnEnvelope
 from core.stdio_resident.runtime_types import ResourceLimitError
 from core.stdio_resident.codex_std_home import (
     create_neutral_fallback_cwd,
+    is_claude_std_neutral_cwd_enabled,
     is_codex_std_neutral_cwd_enabled,
 )
 from core.subbridge_zero_canon import is_zero_canon_profile, normalize_review_profile
@@ -185,8 +186,12 @@ def _resolve_default_cwd(
     """Явный `cwd` — как есть; пустой — neutral каталог для Codex Standard (флаг on), иначе `os.getcwd()`."""
     if raw_cwd:
         return raw_cwd
-    is_codex = "codex" in str(adapter_id).lower()
-    if is_codex and not is_zero_canon_profile(review_profile) and is_codex_std_neutral_cwd_enabled():
+    if is_zero_canon_profile(review_profile):
+        return os.getcwd()
+    adapter = str(adapter_id).lower()
+    if "codex" in adapter and is_codex_std_neutral_cwd_enabled():
+        return create_neutral_fallback_cwd(principal_key)
+    if "claude" in adapter and is_claude_std_neutral_cwd_enabled():
         return create_neutral_fallback_cwd(principal_key)
     return os.getcwd()
 

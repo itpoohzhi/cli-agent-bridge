@@ -23,6 +23,11 @@ from core.stdio_resident.claude_turn_wire import (
     build_claude_turn_options,
     encode_user_turn,
 )
+from core.stdio_resident.codex_std_home import (
+    ensure_empty_mcp_config_file,
+    is_claude_std_disable_slash_commands_enabled,
+    is_claude_std_strict_mcp_enabled,
+)
 from core.stdio_resident.config import suppress_builtin_tools_enabled
 from core.stdio_resident.protocol_driver import (
     DecodedChunk,
@@ -61,7 +66,11 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
         if self._should_suppress_builtin_tools(options) and not self._has_flag(argv, "--tools"):
             argv.extend(("--tools", ""))
 
-        managed_options = {"print", "input_format", "output_format", "suppress_builtin_tools", "emulate_tools"}
+        self._apply_std_isolation(argv, options)
+        managed_options = {
+            "print", "input_format", "output_format", "suppress_builtin_tools", "emulate_tools",
+            "strict_mcp_config", "disable_slash_commands",
+        }
         for name, value in options.items():
             normalized_name = name.removeprefix("--").replace("-", "_")
             if normalized_name in managed_options or value is None or value is False:
@@ -73,6 +82,29 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
             if value is not True:
                 argv.append(str(value))
         return argv
+
+    def _apply_std_isolation(self, argv: list[str], options: Mapping[str, Any]) -> None:
+        """Изоляция Standard-маршрута claude-p (все флаги default `False`, kill-switch).
+
+        Явный per-call `options` включает изоляцию даже при OFF-флаге; уже присутствующие
+        в argv флаги не дублируются (идемпотентно).
+        """
+        strict_mcp = (
+            is_claude_std_strict_mcp_enabled() or options.get("strict_mcp_config") is True
+        )
+        if strict_mcp:
+            if not self._has_flag(argv, "--strict-mcp-config"):
+                argv.append("--strict-mcp-config")
+            if not self._has_flag(argv, "--mcp-config"):
+                argv.extend(("--mcp-config", ensure_empty_mcp_config_file()))
+            if not self._has_flag(argv, "--exclude-dynamic-system-prompt-sections"):
+                argv.append("--exclude-dynamic-system-prompt-sections")
+        disable_slash = (
+            is_claude_std_disable_slash_commands_enabled()
+            or options.get("disable_slash_commands") is True
+        )
+        if disable_slash and not self._has_flag(argv, "--disable-slash-commands"):
+            argv.append("--disable-slash-commands")
 
     @override
     def encode_turn(
@@ -163,7 +195,7 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
         zc_flags = build_claude_zero_canon_flags(
             exclude_dynamic_system_prompt_sections=should_exclude_dynamic_system_prompt_sections()
         )
-        value_flags = frozenset({"--tools", "--setting-sources"})
+        value_flags = frozenset({"--tools", "--setting-sources", "--mcp-config"})
         bool_flags = frozenset({"--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"})
         if "--" in argv:
             split_idx = argv.index("--")
