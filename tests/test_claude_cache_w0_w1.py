@@ -340,6 +340,19 @@ def test_explicit_sources(settings_home: Path, base: list[str], options: dict[st
     assert "" not in argv and "--settings" not in argv
 
 
+@pytest.mark.parametrize("base,options", [
+    ([], {"setting-sources": "project"}),
+    ([], {"settings": "/custom/s.json"}),
+])
+def test_explicit_option_settings(settings_home: Path, base: list[str],
+                                  options: dict[str, Any]) -> None:
+    settings_home.write_text('{"env":{"HTTP_PROXY":"proxy"}}')
+    argv = _driver().build_argv(["claude", *base], {"disable_user_settings": True, **options})
+    assert argv.count("--setting-sources") == 1
+    assert argv.count("--settings") <= 1
+    assert codex_std_home.claude_std_filtered_settings_path() not in argv
+
+
 def test_missing_and_explicit_settings(settings_home: Path) -> None:
     driver = _driver()
     argv = driver.build_argv(["claude"], {"disable_user_settings": True})

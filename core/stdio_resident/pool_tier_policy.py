@@ -43,10 +43,10 @@ def classify_model_tier(model: str, environ: Mapping[str, str] | None = None) ->
     tokens = set(re.split(r"[^a-z0-9]+", model.lower())) - {""}
     fast = env.get("BRIDGE_STDIO_POOL_FAST_TIER_TOKENS", "haiku,mini,flash,nano,lite")
     premium = env.get("BRIDGE_STDIO_POOL_PREMIUM_TIER_TOKENS", "opus,pro")
-    if tokens.intersection(t.strip().lower() for t in fast.split(",") if t.strip()):
-        return 0
-    if tokens.intersection(t.strip().lower() for t in premium.split(",") if t.strip()):
-        return 2
+    for tier, vocabulary in ((0, fast), (2, premium)):
+        entries = (tuple(t for t in re.split(r"[^a-z0-9]+", item.strip().lower()) if t) for item in vocabulary.split(","))
+        if any(entry_tokens and all(t in tokens for t in entry_tokens) for entry_tokens in entries):
+            return tier
     return 1
 
 

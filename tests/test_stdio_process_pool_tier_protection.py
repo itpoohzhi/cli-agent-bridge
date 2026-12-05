@@ -30,6 +30,8 @@ def entry(model: str, age: float = 0, busy: bool = False, owner: str = "a") -> A
 def test_classifier(model: str, tier: int) -> None:
     assert policy.classify_model_tier(model, {}) == tier
     assert policy.classify_model_tier("custom", {"BRIDGE_STDIO_POOL_FAST_TIER_TOKENS": "custom"}) == 0
+    assert policy.classify_model_tier("claude-3-5-haiku", {"BRIDGE_STDIO_POOL_FAST_TIER_TOKENS": "claude-haiku"}) == 0
+    assert policy.classify_model_tier("gpt-4o-mini", {"BRIDGE_STDIO_POOL_FAST_TIER_TOKENS": "gpt-4o-mini"}) == 0
 
 
 @pytest.mark.parametrize("same_owner", [True, False])
