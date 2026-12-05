@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 from core.turn_usage import UsageScope, UsageUpdate
@@ -75,6 +75,8 @@ def _build_from_mapping(
     if cache_read is None:
         cache_read = _first_present(mapping, policy.cache_read_keys)
     reasoning = _nested(mapping, "completion_tokens_details", "reasoning_tokens")
+    if reasoning is None:
+        reasoning = _nested(mapping, "output_tokens_details", "thinking_tokens")
     if reasoning is None:
         reasoning = _first_present(mapping, policy.reasoning_keys)
     update = UsageUpdate(
@@ -193,6 +195,7 @@ _CLAUDE_POLICY = UsageExtractPolicy(
     input_keys=("input_tokens",), output_keys=("output_tokens",),
     cache_read_keys=("cache_read_input_tokens", "cache_read_tokens"),
     cache_creation_keys=("cache_creation_input_tokens", "cache_creation_tokens"),
+    reasoning_keys=("thinking_tokens", "thinkingTokens", "reasoning_tokens"),
     total_keys=("total_tokens",), input_includes_cache=False, output_includes_reasoning=True,
 )
 _AGY_POLICY = UsageExtractPolicy(
@@ -213,9 +216,32 @@ def extract_muse_usage(method: str, params: Mapping[str, Any]) -> UsageUpdate | 
     return None
 
 
+def _extract_claude_model_usage_thinking(payload: Mapping[str, Any]) -> int | None:
+    model_usage = payload.get("modelUsage")
+    if not isinstance(model_usage, Mapping):
+        return None
+    total = 0
+    found = False
+    for entry in model_usage.values():
+        if not isinstance(entry, Mapping):
+            continue
+        val = entry.get("thinkingTokens")
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            total += val
+            found = True
+    return total if found else None
+
+
 def extract_claude_usage(payload: Mapping[str, Any]) -> UsageUpdate | None:
     """Extract Claude stream-json UsageUpdate from result frames."""
-    return extract_usage_by_policy(payload, _CLAUDE_POLICY) if payload.get("type") == "result" else None
+    if payload.get("type") != "result":
+        return None
+    update = extract_usage_by_policy(payload, _CLAUDE_POLICY)
+    if update is not None and update.reasoning_tokens is None:
+        thinking = _extract_claude_model_usage_thinking(payload)
+        if thinking is not None:
+            return replace(update, reasoning_tokens=thinking)
+    return update
 
 
 def extract_agy_usage(payload: Mapping[str, Any]) -> UsageUpdate | None:

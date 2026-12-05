@@ -20,6 +20,15 @@ from core.claude_zero_canon import build_claude_zero_canon_flags
 from core.proc_groups import spawn_registered
 from core.stdio_resident.child_diagnostics import BoundedStderrCollector, parse_child_diagnostics_config
 from core.stdio_resident.claude_driver import ClaudeStreamJsonDriver
+from core.stdio_resident.claude_thinking_rewriter import (
+    apply_rewriter_env,
+    get_or_start_rewriter,
+    should_use_thinking_off_rewriter,
+)
+from core.stdio_resident.claude_turn_wire import (
+    is_multiblock_cache_enabled,
+    sanitize_claude_content_blocks,
+)
 from core.stdio_resident.demand_standby_pool import DemandStandbyPool, load_dynamic_config
 from core.stdio_resident.process_reaper import get_pgid_rss_bytes, get_process_start_time, terminate_process_group
 from core.stdio_resident.standby_events import StandbyEventKind, get_standby_events
@@ -36,11 +45,26 @@ _ZC_ENV_EXACT = frozenset({
     "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
 })
 _ZC_ENV_PREFIXES = ("LC_", "ANTHROPIC_", "CLAUDE_CODE_")
-def encode_claude_stdin_prompt(prompt: str, *, stream_json_input: bool) -> bytes:
-    """stream-json: одна user-строка NDJSON; иначе сырой UTF-8 промпт."""
+def encode_claude_stdin_prompt(
+    prompt: str | Sequence[Mapping[str, object]],
+    *,
+    stream_json_input: bool,
+    content_blocks: Sequence[Mapping[str, object]] | None = None,
+) -> bytes:
+    """stream-json: одна user-строка NDJSON (с сохранением content_blocks при cache_control); иначе сырой UTF-8."""
     if not stream_json_input:
-        return prompt.encode("utf-8")
-    return json.dumps({"type": "user", "message": {"role": "user", "content": prompt}}, ensure_ascii=False).encode("utf-8") + b"\n"
+        if isinstance(prompt, str):
+            return prompt.encode("utf-8")
+        return "\n".join(str(b.get("text", "")) for b in prompt if isinstance(b, Mapping)).encode("utf-8")
+    content: object = prompt
+    if is_multiblock_cache_enabled():
+        candidate = content_blocks if content_blocks is not None else (prompt if not isinstance(prompt, str) else None)
+        sanitized = sanitize_claude_content_blocks(candidate)
+        if sanitized is not None:
+            content = sanitized
+    elif not isinstance(prompt, str):
+        content = "\n".join(str(b.get("text", "")) for b in prompt if isinstance(b, Mapping))
+    return json.dumps({"type": "user", "message": {"role": "user", "content": content}}, ensure_ascii=False).encode("utf-8") + b"\n"
 @dataclass
 class ClaudeWarmHandle:
     proc: subprocess.Popen[bytes]
@@ -86,6 +110,8 @@ class ClaudeStandbyAdapter:
             if profile.is_zero_canon:
                 root, cwd = _make_private_dirs()
                 env = self._driver.build_zero_canon_env(_filter_zc_env(env), root)
+            if should_use_thinking_off_rewriter(profile.model, profile.effort, env):
+                apply_rewriter_env(env, get_or_start_rewriter(env))
             argv = self._argv(profile)
             proc = spawn_registered(argv, cwd=cwd or None, env=env, stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)

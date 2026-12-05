@@ -13,6 +13,11 @@ from dataclasses import replace
 from typing import Any, cast
 
 from core.resident_canonical import _fail_if
+from core.stdio_resident.claude_thinking_rewriter import (
+    apply_rewriter_env,
+    get_or_start_rewriter,
+    should_use_thinking_off_rewriter,
+)
 from core.stdio_resident.config import StdioPoolConfig, mcp_tool_capture_enabled, suppress_builtin_tools_enabled
 from core.stdio_resident.mcp_capture_server import McpLoopbackServer, TurnMcpSessionSpec, TurnWireSessionScope
 from core.stdio_resident.mcp_tool_capture import McpToolCaptureSession, McpToolCaptureSpec
@@ -55,7 +60,17 @@ def prepare_runtime_spec(driver: Any, envelope: Any, base_argv: list[str], iso: 
     iso_argv = list(iso.argv(list(base_argv), envelope.model, envelope.effort))
     argv = iso_argv + [f for f in sb_args if not bool({f} & set(iso_argv))]
     cwd = str(iso.cwd) if all((bool(iso.active), bool(iso.cwd))) else str(envelope.cwd_norm)
-    return argv, cwd, _resolve_spawn_env(driver, envelope.fwd_env, iso)
+    spawn_env = _resolve_spawn_env(driver, envelope.fwd_env, iso)
+    if _driver_protocol(driver) == "claude-stream-json" and should_use_thinking_off_rewriter(
+        str(getattr(envelope, "model", "") or ""),
+        str(getattr(envelope, "effort", "") or ""),
+        spawn_env if spawn_env is not None else os.environ,
+    ):
+        if spawn_env is None:
+            spawn_env = dict(os.environ)
+            spawn_env.update(envelope.fwd_env)
+        apply_rewriter_env(spawn_env, get_or_start_rewriter(spawn_env))
+    return argv, cwd, spawn_env
 
 
 def _read_next(handle: Any, timeout_s: float) -> tuple[str, Any]:
