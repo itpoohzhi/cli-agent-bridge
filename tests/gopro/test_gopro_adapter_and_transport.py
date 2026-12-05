@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import io
 import json
+import logging
 import socket
 import ssl
 from collections.abc import Mapping
@@ -25,7 +26,11 @@ from core.backend_adapter import PreSendTransientError
 from core.gopro_codec_history import GoProRequestError, convert_messages
 from core.gopro_codec_response import StreamResponseAggregator, build_nonstream_completion
 from core.gopro_credentials import GoProCredentials
-from core.gopro_errors import GoProErrorMapping, GoProUpstreamError
+from core.gopro_errors import (
+    GoProErrorMapping,
+    GoProUpstreamError,
+    map_upstream_status,
+)
 from core.gopro_limits import GoProLimits, load_gopro_limits
 from core.gopro_session import SESSION_CLASS_HEADER
 from core.gopro_sse import GoProStreamTranscoder, SSEFrameParser
@@ -374,6 +379,78 @@ def test_transport_open_refresh_and_errors(limits: GoProLimits, monkeypatch: pyt
         with tr.open(limits.chat_path, b"{}"):
             pass
     assert tr.active_count() == 0
+
+
+def test_transport_http_error_logs_redacted_detail(
+    limits: GoProLimits, caplog: pytest.LogCaptureFixture
+) -> None:
+    """HTTP 422 читает тело до SSOT-лимита и скрывает секреты в логе и маппинге."""
+    reason = "Function calls count does not match function results count"
+    raw = (
+        '{"status":422,"message":"' + reason
+        + '; client_secret=client-secret-value; Authorization: Bearer private-token"}'
+    ).encode("utf-8")
+    creds = GoProCredentials("prod", _HOST, "client-id-value", "client-secret-value")
+    token = cast("GigaChatTokenManager", cast("object", _StaticToken("private-token")))
+    transport = GoProTransport(
+        creds, limits, _ALLOW, max_concurrent=1,
+        idle_timeout_s=limits.token_timeout_s, token_manager=token,
+    )
+    error = HTTPError(
+        _HOST + limits.chat_path,
+        int(HTTPStatus.UNPROCESSABLE_ENTITY),
+        "Unprocessable Entity",
+        Message(),
+        io.BytesIO(raw),
+    )
+    caplog.set_level(logging.WARNING)
+    with pytest.raises(GoProUpstreamError) as caught:
+        transport._raise_http(error)
+    mapping = caught.value.mapping
+    assert mapping.status_code == int(HTTPStatus.UNPROCESSABLE_ENTITY)
+    assert mapping.code == "invalid_request_error"
+    assert mapping.retryable is False and mapping.failover is False
+    assert reason in mapping.message
+    assert '"status":422' not in mapping.message
+    assert "client-id-value" not in mapping.message
+    assert "client-secret-value" not in mapping.message
+    assert "private-token" not in mapping.message
+    assert "gopro_upstream_http_error" in caplog.text
+    assert reason in caplog.text
+    assert "client-id-value" not in caplog.text
+    assert "client-secret-value" not in caplog.text
+    assert "private-token" not in caplog.text
+
+
+def test_adapter_returns_422_without_presend_failover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limits: GoProLimits
+) -> None:
+    """Не retryable/failover 422 доходит до клиента даже при presend sink."""
+    reason = "Function calls count does not match function results count"
+    env_file = tmp_path / "corp.env"
+    env_file.write_text(
+        f"GIGACHAT_CORP_PROD_URL={_HOST}\nGIGACHAT_CORP_USER=u1\nGIGACHAT_CORP_PROD_PASS=k1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(limits.env_file_env, str(env_file))
+    adapter = GigaChatGoProAdapter("gigachat-corp", {"base_url": _HOST}, _catalog)
+    mapping = map_upstream_status(int(HTTPStatus.UNPROCESSABLE_ENTITY), detail=reason)
+    monkeypatch.setattr(
+        adapter,
+        "_run_exchange",
+        lambda *_a: (_ for _ in ()).throw(GoProUpstreamError(mapping)),
+    )
+    sink = _Sink(presend=True)
+    adapter.handle(
+        request={
+            "model": "gigachat-4-708b-a41",
+            "messages": [{"role": "user", "content": "q"}],
+        },
+        headers={},
+        sink=sink,
+    )
+    assert sink.status == int(HTTPStatus.UNPROCESSABLE_ENTITY)
+    assert reason in sink.body.decode("utf-8")
 
 
 def test_transport_chunks_and_codec_edges(limits: GoProLimits, monkeypatch: pytest.MonkeyPatch) -> None:

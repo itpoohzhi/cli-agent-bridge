@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 from urllib.request import OpenerDirector, Request
 
 from core.gopro_credentials import GoProCredentials
+from core.gopro_error_detail import extract_upstream_error_detail
 from core.gopro_errors import (
     GoProUpstreamError,
     map_transport_failure,
@@ -159,9 +160,24 @@ class GoProTransport:
 
     def _raise_http(self, error: HTTPError) -> None:
         status = error.code
-        error.close()
+        try:
+            raw = error.read(self._limits.read_chunk_bytes)
+        except OSError:
+            raw = b""
+        finally:
+            error.close()
+        secrets = self._credentials.secrets()
+        detail = extract_upstream_error_detail(raw, extra_secrets=secrets)
+        _LOG.warning(
+            "gopro_upstream_http_error status=%d detail=%s", status, detail or "-"
+        )
         raise GoProUpstreamError(
-            map_upstream_status(status, retry_after_s=self._limits.retry_after_s)
+            map_upstream_status(
+                status,
+                detail=detail,
+                retry_after_s=self._limits.retry_after_s,
+                extra_secrets=secrets,
+            )
         ) from None
 
     def _open_with_refresh(
