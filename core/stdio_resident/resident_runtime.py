@@ -13,29 +13,21 @@ from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any, cast
 
-from core.resident_canonical import _fail_if
-from core.resident_history import (
-    ResidentHistoryTracker,
-    build_assistant_transcript_item,
-    plan_history_transition,
-)
-from core.resident_identity import ResidentAuthError as ResidentAuthError
-from core.resident_identity import ResidentRequestError as ResidentRequestError
 from core.p12_hub_cancel_seam import bind_resident_slot_pgid
+from core.resident_canonical import _fail_if
+from core.resident_history import ResidentHistoryTracker, build_assistant_transcript_item, plan_history_transition
+from core.resident_identity import ResidentAuthError as ResidentAuthError, ResidentRequestError as ResidentRequestError
 from core.resident_turn_envelope import ResidentTurnEnvelope
 from core.session_plane.zc_env_guard import is_zero_canon_keyed_resident_enabled
 from core.stdio_resident.codex_standby_adapter import maybe_run_codex_standby_hook
 from core.stdio_resident.config import StdioPoolConfig
 from core.stdio_resident.process_pool import ResidentProcessPool, SlotLeaseTimeoutError
 from core.stdio_resident.protocol_driver import DecodedChunk
+from core.stdio_resident.resident_poll_slice import assert_child_alive
 from core.stdio_resident.runtime_types import (
-    PreDispatchResidentError as PreDispatchResidentError,
-    ResidentCancelledError as ResidentCancelledError,
-    ResidentStreamError as ResidentStreamError,
-    ResidentTurnOptions as ResidentTurnOptions,
-    ResourceLimitError as ResourceLimitError,
-    _LockEntry,
-    _TurnState,
+    PreDispatchResidentError as PreDispatchResidentError, ResidentCancelledError as ResidentCancelledError,
+    ResidentStreamError as ResidentStreamError, ResidentTurnOptions as ResidentTurnOptions,
+    ResourceLimitError as ResourceLimitError, _LockEntry, _TurnState,
 )
 from core.stdio_resident.runtime_wire import build_turn_deadlines, cancel_driver_turn, prepare_runtime_spec, stream_driver_turn, teardown_driver_turn
 from core.stdio_resident.types import SlotAffinityKey, SlotBinding
@@ -62,12 +54,10 @@ class ResidentBridgeRuntime:
     """Single-flight session runtime over ResidentProcessPool and ResidentHistoryTracker."""
 
     def __init__(self, pool: ResidentProcessPool, driver: Any, config: StdioPoolConfig | None = None, *, clock: Callable[[], float] | None = None) -> None:
-        cfg = config if config else cast(StdioPoolConfig, getattr(pool, "_config"))
+        cfg = config or cast(StdioPoolConfig, getattr(pool, "_config"))
         self._pool, self._driver, self._config, self._clock = pool, driver, cfg, clock
         self._cap = max(cfg.max_slots * 4, 16)
-        self._tracker = ResidentHistoryTracker(max_entries=self._cap)
-        self._session_locks: dict[str, _LockEntry] = {}
-        self._locks_mutex = threading.Lock()
+        self._tracker, self._session_locks, self._locks_mutex = ResidentHistoryTracker(max_entries=self._cap), {}, threading.Lock()
 
     @contextmanager
     def session_barrier(self, session_key: str) -> Iterator[None]:
@@ -83,23 +73,17 @@ class ResidentBridgeRuntime:
 
     def execute_turn(self, envelope: ResidentTurnEnvelope, options: ResidentTurnOptions) -> Iterator[DecodedChunk]:
         """Execute one turn under bounded single-flight lock with atomic slot lifecycle."""
-        cancelled = bool(options.cancel_event.is_set()) if options.cancel_event else False
-        _fail_if(cancelled, ResidentCancelledError("resident turn cancelled"))
+        _fail_if(bool(options.cancel_event and options.cancel_event.is_set()), ResidentCancelledError("resident turn cancelled"))
         _fail_if(all((not str(envelope.identity.principal_hash or "").strip(), bool(options.require_auth))), ResidentAuthError(401, "auth_required"))
-        with self._admit_turn(envelope) as (current, session_key), zero_canon_isolation(
-            self._driver, current.review_profile, keyed_slot_id=session_key, persist=_is_keyed_zc(current)
-        ) as iso:
+        with self._admit_turn(envelope) as (current, session_key), zero_canon_isolation(self._driver, current.review_profile, keyed_slot_id=session_key, persist=_is_keyed_zc(current)) as iso:
             yield from self._run_isolated_turn(current, session_key, iso, options)
 
-    def _run_isolated_turn(
-        self, current: ResidentTurnEnvelope, session_key: str, iso: ZeroCanonIsolation, options: ResidentTurnOptions
-    ) -> Iterator[DecodedChunk]:
+    def _run_isolated_turn(self, current: ResidentTurnEnvelope, session_key: str, iso: ZeroCanonIsolation, options: ResidentTurnOptions) -> Iterator[DecodedChunk]:
         keyed_zc = bool(iso.persist)
         maybe_run_codex_standby_hook(self._driver, current, iso, options)
         committed, plan, affinity_key, eph = self._plan_and_reset_stale(current, session_key)
         argv, cwd, spawn_env = prepare_runtime_spec(self._driver, current, options.argv_builder(), iso)
-        sandbox = tempfile.mkdtemp(prefix="turn-")
-        os.chmod(sandbox, 0o700)
+        os.chmod(sandbox := tempfile.mkdtemp(prefix="turn-"), 0o700)
         turn_ctx = {**dict(options.extra_turn_context if options.extra_turn_context else {}), "turn_sandbox": sandbox, "cwd": cwd, "review_profile": current.review_profile, "zero_canon_root": iso.root, "keyed_zero_canon": keyed_zc}
         opts = replace(options, extra_turn_context=turn_ctx)
         slot_eph = eph or (bool(iso.active) and not keyed_zc)
@@ -118,8 +102,7 @@ class ResidentBridgeRuntime:
                 self._discard_unbound_zc_home(iso.root)
 
     def _discard_unbound_zc_home(self, root: str) -> None:
-        discard = getattr(self._pool, "discard_unbound_zc_home", None)
-        if callable(discard):
+        if callable(discard := getattr(self._pool, "discard_unbound_zc_home", None)):
             discard(root)
 
     @contextmanager
@@ -129,16 +112,14 @@ class ResidentBridgeRuntime:
         stale: SlotBinding | None = None
         with self._locks_mutex:
             if not envelope.identity.ephemeral:
-                existing = self._session_locks.get(session_key)
-                if existing:
+                if existing := self._session_locks.get(session_key):
                     entry = existing
                     entry.waiters += 1
                 elif len(self._session_locks) >= self._cap:
                     envelope = envelope.with_ephemeral_identity("admission_cap")
                     stale = _binding_of(self._tracker.invalidate(session_key))
                 else:
-                    entry = _LockEntry(waiters=1)
-                    self._session_locks[session_key] = entry
+                    entry = self._session_locks[session_key] = _LockEntry(waiters=1)
         self._close_binding(stale)
         if not entry:
             yield envelope, envelope.identity.scoped_session_id
@@ -166,26 +147,16 @@ class ResidentBridgeRuntime:
         plan = plan_history_transition(committed, envelope, slot_bound)
         eph = any((envelope.identity.ephemeral, plan.ephemeral_slot, bool(envelope.images)))
         if plan.requires_slot_reset:
-            c_bind = _binding_of(committed)
-            self._close_binding(c_bind)
+            self._close_binding(c_bind := _binding_of(committed))
             if bool({slot_bound} - {c_bind}):
                 self._close_binding(slot_bound)
             self._tracker.invalidate(session_key)
-            committed = None
-            plan = plan_history_transition(None, envelope, None)
+            committed, plan = None, plan_history_transition(None, envelope, None)
         return committed, plan, affinity_key, eph
 
-    def _acquire_checked_slot(
-        self,
-        envelope: ResidentTurnEnvelope,
-        committed: Any,
-        affinity_key: SlotAffinityKey,
-        spawn_cfg: tuple[bool, list[str], str, dict[str, str] | None],
-        zc_home_root: str | None = None,
-    ) -> tuple[Any, Any]:
+    def _acquire_checked_slot(self, envelope: ResidentTurnEnvelope, committed: Any, affinity_key: SlotAffinityKey, spawn_cfg: tuple[bool, list[str], str, dict[str, str] | None], zc_home_root: str | None = None) -> tuple[Any, Any]:
         ephemeral, argv, cwd, spawn_env = spawn_cfg
-        runnable = bool(envelope.rpc.runnable) if envelope.rpc else False
-        non_committable = any((ephemeral, not runnable))
+        non_committable = any((ephemeral, not (bool(envelope.rpc.runnable) if envelope.rpc else False)))
         chosen: tuple[Any, Any] | None = None
         for attempt in range(2):
             slot = self._acquire_slot(affinity_key, non_committable, (argv, cwd, spawn_env), zc_home_root)
@@ -205,12 +176,10 @@ class ResidentBridgeRuntime:
 
     def _acquire_slot(self, affinity_key: SlotAffinityKey, non_committable: bool, spec: tuple[list[str], str, dict[str, str] | None], zc_home_root: str | None = None) -> Any:
         argv, cwd, spawn_env = spec
-        extra: dict[str, Any] = {"zc_home_root": zc_home_root} if zc_home_root else {}
         try:
-            return self._pool.acquire(affinity_key, lambda: list(argv), cwd, spawn_env, is_ephemeral=non_committable, **extra)
+            return self._pool.acquire(affinity_key, lambda: list(argv), cwd, spawn_env, is_ephemeral=non_committable, **({"zc_home_root": zc_home_root} if zc_home_root else {}))
         except SlotLeaseTimeoutError as exc:
-            full = "slot_wait_queue_full" in str(exc)
-            raise PreDispatchResidentError("slot_wait_queue_full" if full else "slot_lease_timeout", 503) from exc
+            raise PreDispatchResidentError("slot_wait_queue_full" if "slot_wait_queue_full" in str(exc) else "slot_lease_timeout", 503) from exc
 
     def _stream_and_commit_turn(self, state: _TurnState) -> Iterator[DecodedChunk]:
         parts: list[str] = []
@@ -224,10 +193,8 @@ class ResidentBridgeRuntime:
                 parts.append(text)
                 tool_calls.extend(cast(list[dict[str, object]], tc) if isinstance(tc := getattr(decoded, "tool_calls", None), list) else ())
                 byte_count += encoded
-                cap = state.options.max_output_bytes
-                _fail_if(bool(cap) and byte_count > cast(int, cap), ResourceLimitError("output_limit_exceeded"))
-                ev = state.options.cancel_event
-                _fail_if(ev.is_set() if ev else False, ResidentCancelledError("resident turn cancelled"))
+                _fail_if(bool(state.options.max_output_bytes) and byte_count > cast(int, state.options.max_output_bytes), ResourceLimitError("output_limit_exceeded"))
+                _fail_if(bool(state.options.cancel_event and state.options.cancel_event.is_set()), ResidentCancelledError("resident turn cancelled"))
                 last_hb = self._tick_keepalive(state.options.keepalive, last_hb)
                 if all((decoded.is_terminal, not decoded.error)):
                     self._commit_terminal(state, "".join(parts), tool_calls or None)
@@ -271,8 +238,7 @@ class ResidentBridgeRuntime:
                 if state.dispatched:
                     cancel_driver_turn(self._driver, state.slot.handle, state.options.extra_turn_context)
                 self._pool.release(state.slot.slot_id, cancel=True, lease_id=state.slot.lease_id)
-                gen = state.slot.handle.generation
-                self._close_binding(SlotBinding(state.slot.slot_id, gen) if gen else None)
+                self._close_binding(SlotBinding(state.slot.slot_id, gen) if (gen := state.slot.handle.generation) else None)
             elif all((not state.committed_ok, isinstance(state.released_gen, int))):
                 self._pool.close_if_idle(state.slot.slot_id, cast(int, state.released_gen))
         except Exception:
@@ -285,31 +251,32 @@ class ResidentBridgeRuntime:
                 _LOGGER.exception("resident history cleanup failed")
 
     def _driver_chunks(self, state: _TurnState) -> Iterator[DecodedChunk]:
+        assert_child_alive(state.slot.handle)
         extra = state.options.extra_turn_context
         ctx: dict[str, Any] = {
-            "plan": state.plan,
-            "history_plan": state.plan,
-            "cancel_event": state.options.cancel_event,
-            "extra_turn_context": extra,
-            "prompt": state.plan.prompt_to_send,
+            "plan": state.plan, "history_plan": state.plan, "cancel_event": state.options.cancel_event,
+            "extra_turn_context": extra, "prompt": state.plan.prompt_to_send, "keepalive": state.options.keepalive,
             "timeouts": (float(getattr(self._config, "handshake_timeout_s", 10.0)), float(getattr(self._config, "idle_timeout_s", 30.0))),
-            "deadlines": build_turn_deadlines(self._config, extra if extra else {}),
-            "mcp_config": self._config,
+            "deadlines": build_turn_deadlines(self._config, extra if extra else {}), "mcp_config": self._config,
         }
 
         def mark_dispatched() -> None:
             state.dispatched = True
+            if isinstance(extra, dict):
+                extra["_post_dispatch_live"] = True
+                extra["_child_alive_fn"] = (alive_fn := getattr(state.slot.handle, "is_alive", None))
+                if callable(getattr(gate := extra.get("_sse_header_gate"), "mark_post_dispatch_live", None)):
+                    gate.mark_post_dispatch_live(alive_fn)
 
         return stream_driver_turn(self._driver, state.slot.handle, state.envelope, ctx, mark_dispatched)
 
     @staticmethod
     def _tick_keepalive(cb: Callable[[], bool] | None, last_hb: float) -> float:
         now = time.monotonic()
-        res = last_hb
-        if all((bool(cb), now - last_hb >= 15.0)):
-            _ = cast(Callable[[], bool], cb)()
-            res = now
-        return res
+        if not cb or now - last_hb < 15.0:
+            return last_hb
+        cb()
+        return now
 
     @staticmethod
     def _encoded_chunk(decoded: DecodedChunk) -> tuple[str, int]:
