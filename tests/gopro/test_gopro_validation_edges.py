@@ -143,9 +143,58 @@ def test_multiple_history_calls() -> None:
         {"role": "assistant", "content": [{"type": "text", "text": "Проверяю"},
             {"function_call": {"id": "lookup", "name": "lookup", "arguments": {}}},
             {"function_call": {"id": "search", "name": "search", "arguments": {}}}]},
-        {"role": "tool", "content": [{"function_result": {"name": "lookup", "result": '"ok"'}}]},
-        {"role": "tool", "content": [{"function_result": {"name": "search", "result": '"ok"'}}]},
+        {"role": "tool", "content": [{"function_result": {"id": "lookup", "name": "lookup", "result": '"ok"'}}]},
+        {"role": "tool", "content": [{"function_result": {"id": "search", "name": "search", "result": '"ok"'}}]},
     ]
+
+
+def test_parallel_calls_of_same_function_keep_distinct_ids() -> None:
+    """Параллельные вызовы одной функции различаются по tool_call_id."""
+    messages: list[object] = [
+        {
+            "role": "assistant",
+            "content": "Проверяю",
+            "tool_calls": [
+                {"id": "call_1", "function": {"name": "lookup", "arguments": "{}"}},
+                {"id": "call_2", "function": {"name": "lookup", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "first"},
+        {"role": "tool", "tool_call_id": "call_2", "content": "second"},
+    ]
+    assert convert_messages(messages) == [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "Проверяю"},
+                {"function_call": {"id": "call_1", "name": "lookup", "arguments": {}}},
+                {"function_call": {"id": "call_2", "name": "lookup", "arguments": {}}},
+            ],
+        },
+        {
+            "role": "tool",
+            "content": [
+                {"function_result": {"id": "call_1", "name": "lookup", "result": '"first"'}}
+            ],
+        },
+        {
+            "role": "tool",
+            "content": [
+                {"function_result": {"id": "call_2", "name": "lookup", "result": '"second"'}}
+            ],
+        },
+    ]
+
+
+def test_unprocessable_entity_is_not_retried_or_failed_over() -> None:
+    """HTTP 422 возвращается клиенту без retry/failover и сохраняет причину."""
+    detail = "Function calls count does not match function results count"
+    mapping = map_upstream_status(int(HTTPStatus.UNPROCESSABLE_ENTITY), detail=detail)
+    assert mapping.status_code == int(HTTPStatus.UNPROCESSABLE_ENTITY)
+    assert mapping.code == "invalid_request_error"
+    assert mapping.retryable is False
+    assert mapping.failover is False
+    assert detail in mapping.message
 
 
 def test_error_mapping_and_transport_failures() -> None:
