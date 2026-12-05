@@ -421,6 +421,56 @@
       "backend_id": "gigachat-4-708b-a41",
       "backend": "gigachat-corp",
       "effort": "high"
+    },
+    "minimax-m4-low": {
+      "backend_id": "minimax-m4",
+      "backend": "qoder-acp",
+      "effort": "low"
+    },
+    "minimax-m4-medium": {
+      "backend_id": "minimax-m4",
+      "backend": "qoder-acp",
+      "effort": "medium"
+    },
+    "minimax-m4-high": {
+      "backend_id": "minimax-m4",
+      "backend": "qoder-acp",
+      "effort": "high"
+    },
+    "minimax-m4-xhigh": {
+      "backend_id": "minimax-m4",
+      "backend": "qoder-acp",
+      "effort": "xhigh"
+    },
+    "minimax-m4-max": {
+      "backend_id": "minimax-m4",
+      "backend": "qoder-acp",
+      "effort": "max"
+    },
+    "step-5-off": {
+      "backend_id": "step-5",
+      "backend": "qoder-acp",
+      "effort": "off"
+    },
+    "step-5-low": {
+      "backend_id": "step-5",
+      "backend": "qoder-acp",
+      "effort": "low"
+    },
+    "step-5-medium": {
+      "backend_id": "step-5",
+      "backend": "qoder-acp",
+      "effort": "medium"
+    },
+    "step-5-high": {
+      "backend_id": "step-5",
+      "backend": "qoder-acp",
+      "effort": "high"
+    },
+    "step-5-max": {
+      "backend_id": "step-5",
+      "backend": "qoder-acp",
+      "effort": "max"
     }
   },
   "default_model": "muse-wonder-full-1.0",
@@ -1235,6 +1285,21 @@
         ]
       }
     },
+    "qoder-acp": {
+      "kind": "stdio_resident",
+      "enabled": true,
+      "owned_by": "qoder",
+      "max_concurrent": 1,
+      "wrapper": "/opt/homebrew/bin/qodercli --acp",
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {},
+        "adaptive_whitelist": [
+          "reasoning_effort"
+        ],
+        "strip_always": []
+      }
+    },
     "droid": {
       "kind": "droid",
       "enabled": false,
@@ -1877,7 +1942,7 @@
       "routing": {
         "algorithm": "weighted-sha256-v1",
         "enabled": true,
-        "catalog_hash": "faa3e07a817b6e67fea86ef65822db8fe57507c79c8a6c576dd7d8aae2445ec8",
+        "catalog_hash": "eb9e1a340754c7f3871c36f23123d81b87810bed9e49522d512ed671139e4e6b",
         "legacy_backend": "dashscope-intl",
         "disabled_backend": "dashscope-intl",
         "routes": [
@@ -1907,6 +1972,13 @@
             "backend": "dashscope-intl-k4",
             "weight": 0,
             "priority": 13,
+            "max_tokens": 65536
+          },
+          {
+            "route_id": "qoder-acp",
+            "backend": "qoder-acp",
+            "weight": 100,
+            "priority": 20,
             "max_tokens": 65536
           }
         ]
@@ -2072,6 +2144,42 @@
       "default_effort": "high",
       "context_window": 1000000,
       "max_tokens": 131072,
+      "images": {
+        "status": "unverified"
+      }
+    },
+    {
+      "id": "minimax-m4",
+      "backend": "qoder-acp",
+      "name": "MiniMax M4 (Qoder ACP)",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": "high",
+      "context_window": 1000000,
+      "max_tokens": 262144,
+      "images": {
+        "status": "unverified"
+      }
+    },
+    {
+      "id": "step-5",
+      "backend": "qoder-acp",
+      "name": "Step 5 (Qoder ACP)",
+      "efforts": [
+        "off",
+        "low",
+        "medium",
+        "high",
+        "max"
+      ],
+      "default_effort": "high",
+      "context_window": 1048576,
+      "max_tokens": 65536,
       "images": {
         "status": "unverified"
       }

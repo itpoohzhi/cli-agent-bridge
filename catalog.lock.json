@@ -1,11 +1,11 @@
 {
-  "compiled_at": "1970-01-01T00:00:00+0000",
+  "compiled_at": "2026-12-05T01:43:27+0300",
   "compiler_version": 1,
-  "fleet_sha256": "ce0b129e1cc44d1ac6905e655e7a804e4ef6167bba0e4d0eb4446941ba9a4f16",
+  "fleet_sha256": "f5402bcd47cb03030ac68cfc568b1bd235f0d69ce935ae2796614f307a8c87de",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
-      "_fleet.yaml": "0bce3bb7625628a66c6d9b4e58a637d45703c7997dd4cda8e511e372918c247d",
+      "_fleet.yaml": "0743278513e741b023ec52c0414041b2f2ef2bc4f01b118329f3e68347ed14d0",
       "agy-passthrough.yaml": "7a05b980065274efc347c8c7b6bcce95c58a01954ac4b53083ab840d0118915f",
       "agy.yaml": "b469a3321a89a32e65a219c0de5e924ed77bf4b5a6000561b25a5e4523a06917",
       "claude-p-bridge-http.yaml": "f3335d9ff465dd5790961de7db88f4ad520d8142a075766818952876db4d9a88",
@@ -30,9 +30,10 @@
       "opencode-go-sub2.yaml": "a0a9a852f7751c54d875ebb71e526a585b263e85bebd9cb9d2533f3fdb5faea7",
       "opencode-go.yaml": "453bcc10a8c29dd29d91e7cd93729ad0eb3b7e8efae0462f66a06808c6ba677b",
       "opencode-resident.yaml": "1e5de215d4a21aaaa3141f8d39fbd7fcc1fe4a71359e8b623d2a3e972ee1084b",
-      "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636"
+      "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
+      "qoder-acp.yaml": "2a37a08000239cc43d5f4bd2ee55c1f39910432a0f83964be99a7e70984ca202"
     },
-    "manifests_sha256": "b526ddcec88696e5238c897a6e1ba5563d3313f48e2dffe4d45d6b3cac63bcd9"
+    "manifests_sha256": "31e52427454859077cdace1c11b51c730fc651d56d92dcac27360b33124b7842"
   },
   "models": {
     "beam-free": {
@@ -565,6 +566,18 @@
       "quota_group": "opencode-zen",
       "status": "quarantine"
     },
+    "minimax-m4": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "MiniMax",
+      "family_source": "exact_map",
+      "history": [],
+      "in_fleet": true,
+      "provider": "qoder-acp",
+      "quorum_eligible": false,
+      "quota_group": "qoder",
+      "status": "quarantine"
+    },
     "muse-ember-1.0": {
       "alternates": [],
       "efforts_proven": [],
@@ -659,6 +672,9 @@
         },
         {
           "provider": "dashscope-intl-k4"
+        },
+        {
+          "provider": "qoder-acp"
         }
       ],
       "efforts_proven": [],
@@ -669,6 +685,18 @@
       "provider": "dashscope-intl",
       "quorum_eligible": false,
       "quota_group": "dashscope-intl",
+      "status": "quarantine"
+    },
+    "step-5": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "StepFun",
+      "family_source": "exact_map",
+      "history": [],
+      "in_fleet": true,
+      "provider": "qoder-acp",
+      "quorum_eligible": false,
+      "quota_group": "qoder",
       "status": "quarantine"
     }
   },
@@ -1304,6 +1332,15 @@
       "max_concurrent": 128,
       "quota_group": "opencode-zen",
       "timeout_s": 180
+    },
+    "qoder-acp": {
+      "allow_base_url": [],
+      "bridge": true,
+      "enabled": true,
+      "kind": "stdio_resident",
+      "max_concurrent": 1,
+      "quota_group": "qoder",
+      "timeout_s": 300
     }
   },
   "rejected": {},

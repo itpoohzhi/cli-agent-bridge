@@ -1,0 +1,251 @@
+"""Qoder ACP resident stdio protocol driver."""
+
+# pyright: reportAny=false, reportExplicitAny=false
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from collections.abc import Mapping
+from typing import Any, ClassVar
+
+from adapters.stdio_drivers.opencode_driver import OpenCodeAcpDriver, OpenCodeDecodedChunk
+from core.stdio_resident.protocol_driver import DecodedChunk, DriverCapabilities
+from core.stdio_resident.rpc_drivers import AcpDriver
+
+_QODER_ENV_ALLOWLIST = (
+    "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+    "QODER_PERSONAL_ACCESS_TOKEN", "QODER_CONFIG_DIR",
+)
+_MODEL_IDS = {
+    "qwen4-max": "qmodel_latest",
+    "minimax-m4": "mmodel_latest",
+    "step-5": "jmodel",
+    "jmodel": "jmodel",
+    "qmodel_latest": "qmodel_latest",
+    "mmodel_latest": "mmodel_latest",
+}
+_MODEL_EFFORTS = {
+    "qmodel_latest": frozenset({"xhigh", "high", "low", "none"}),
+    "mmodel_latest": frozenset({"xhigh", "high", "low", "max", "medium"}),
+    "jmodel": frozenset({"high", "max", "low", "medium", "none"}),
+}
+
+
+class QoderAcpDriver(AcpDriver):
+    """Translate Qoder ACP frames, denying every permission request.
+
+    Shared ACP initialization, prompt encoding and update decoding use the
+    existing OpenCode implementation. Qoder model selection, environment,
+    cancellation and permission decisions are handled here.
+    """
+
+    _capabilities: ClassVar[DriverCapabilities] = DriverCapabilities(
+        protocol_name="qoder-acp",
+        supports_soft_cancel=True,
+        supports_multi_turn=True,
+    )
+
+    def __init__(self, config: Mapping[str, Any] | None = None) -> None:
+        super().__init__()
+        self._acp = OpenCodeAcpDriver(config)
+        self._last_error: dict[str, Any] | None = None
+
+    @property
+    def capabilities(self) -> DriverCapabilities:
+        return self._capabilities
+
+    @property
+    def active_session_id(self) -> str | None:
+        return self._acp.active_session_id
+
+    def build_argv(self, base_argv: list[str], options: Mapping[str, Any]) -> list[str]:
+        argv = list(base_argv)
+        if "--acp" not in argv:
+            argv.append("--acp")
+        return argv
+
+    def build_env(
+        self,
+        base_env: Mapping[str, str] | None,
+        turn_sandbox: str | None = None,
+    ) -> dict[str, str]:
+        source = os.environ if base_env is None else base_env
+        env = {key: source[key] for key in _QODER_ENV_ALLOWLIST if key in source}
+        if turn_sandbox is not None:
+            env["TMPDIR"] = turn_sandbox
+        return env
+
+    def build_zero_canon_env(self, base_env: Mapping[str, str], root: str) -> dict[str, str]:
+        """Isolated HOME/XDG/QODER_CONFIG_DIR for Zero-Canon judges while keeping token."""
+        env = self.build_env(base_env, turn_sandbox=root)
+        env["HOME"] = root
+        env["XDG_CONFIG_HOME"] = os.path.join(root, ".config")
+        env["XDG_DATA_HOME"] = os.path.join(root, ".local", "share")
+        env["QODER_CONFIG_DIR"] = os.path.join(root, ".qoder")
+        return env
+
+    def build_zero_canon_argv(self, argv: list[str], model: str = "", effort: str = "") -> list[str]:
+        """Ensure `qodercli --acp` argv under Zero-Canon."""
+        _ = (model, effort)
+        return self.build_argv(argv, {})
+
+    def handshake_payload(self) -> tuple[int, bytes]:
+        return self._acp.handshake_payload()
+
+    def run_handshake(self, handle: Any, timeout_s: float = 10.0) -> bool:
+        self._last_error = None
+        return self._acp.run_handshake(handle, timeout_s=timeout_s)
+
+    @staticmethod
+    def _model_and_effort(model: str, effort: str | None) -> tuple[str, str | None]:
+        try:
+            model_id = _MODEL_IDS[model]
+        except KeyError:
+            raise ValueError("unsupported_model") from None
+        if effort is None or effort == "":
+            return model_id, None
+        mapped_effort = "none" if model_id in {"qmodel_latest", "jmodel"} and effort == "off" else effort
+        if mapped_effort not in _MODEL_EFFORTS[model_id]:
+            raise ValueError("unsupported_reasoning_effort")
+        return model_id, mapped_effort
+
+    @staticmethod
+    def _parse_frame(line: str | bytes) -> dict[str, Any] | None:
+        try:
+            parsed = json.loads(line)
+        except (ValueError, TypeError, UnicodeDecodeError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    @staticmethod
+    def _write_payload(handle: Any, payload: bytes) -> None:
+        writer = getattr(handle, "write", None)
+        if writer is None:
+            writer = handle.write_line
+        writer(payload)
+
+    def _wait_response(
+        self, handle: Any, req_id: int, timeout_s: float,
+    ) -> dict[str, Any] | None:
+        deadline = None if timeout_s <= 0 else time.monotonic() + timeout_s
+        while True:
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            if remaining == 0.0:
+                return None
+            line_obj = handle.read_line(timeout_s=remaining)
+            if line_obj is None:
+                return None
+            parsed = self._parse_frame(line_obj.line)
+            if parsed is None:
+                continue
+            if parsed.get("method") == "session/request_permission":
+                chunk = self.decode_line(line_obj.line)
+                if isinstance(chunk, OpenCodeDecodedChunk) and chunk.reply_bytes is not None:
+                    self._write_payload(handle, chunk.reply_bytes)
+                continue
+            if parsed.get("id") == req_id and "method" not in parsed:
+                return parsed
+
+    def _rpc(
+        self,
+        handle: Any,
+        method: str,
+        params: Mapping[str, Any],
+        timeout_s: float,
+    ) -> dict[str, Any] | None:
+        req_id = self._acp._allocate_id()
+        payload = {
+            "jsonrpc": "2.0", "id": req_id, "method": method, "params": dict(params),
+        }
+        self._write_payload(handle, (json.dumps(payload, ensure_ascii=False) + "\n").encode())
+        response = self._wait_response(handle, req_id, timeout_s)
+        if response is None:
+            self._last_error = {"message": "acp_rpc_timeout", "method": method}
+            return None
+        if "error" in response:
+            self._last_error = {"message": "acp_rpc_error", "method": method, "error": response["error"]}
+            return None
+        result = response.get("result")
+        if not isinstance(result, dict):
+            self._last_error = {"message": "invalid_acp_rpc_result", "method": method}
+            return None
+        return result
+
+    def prepare_turn(
+        self,
+        handle: Any,
+        turn_context: Any = None,
+        timeout_s: float = 10.0,
+        *,
+        cwd: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+    ) -> bool:
+        ctx = dict(turn_context) if isinstance(turn_context, Mapping) else {}
+        eff_cwd = str(cwd or ctx.get("cwd") or os.getcwd())
+        eff_model = str(model or ctx.get("model") or "qwen4-max")
+        eff_effort = effort if effort is not None else ctx.get("effort")
+        self._acp._active_session_id = None
+        self._acp._active_prompt_id = None
+        self._last_error = None
+        # Validate before sending any RPC; MiniMax must never receive off/none.
+        model_id, mapped_effort = self._model_and_effort(eff_model, eff_effort)
+        result = self._rpc(handle, "session/new", {"cwd": eff_cwd, "mcpServers": []}, timeout_s)
+        if result is None:
+            return False
+        session_id = result.get("sessionId")
+        if not isinstance(session_id, str) or not session_id:
+            self._last_error = {"message": "missing_acp_session_id", "method": "session/new"}
+            return False
+        if self._rpc(
+            handle, "session/set_model", {"sessionId": session_id, "modelId": model_id}, timeout_s,
+        ) is None:
+            return False
+        if mapped_effort is not None:
+            if self._rpc(
+                handle,
+                "session/set_config_option",
+                {"sessionId": session_id, "configId": "reasoning_effort", "value": mapped_effort},
+                timeout_s,
+            ) is None:
+                return False
+        # Publish only a fully configured session.
+        self._acp._active_session_id = session_id
+        return True
+
+    def encode_turn(self, prompt: str, turn_context: Mapping[str, Any] | None = None) -> bytes:
+        return self._acp.encode_turn(prompt, turn_context)
+
+    def is_terminal(self, raw_line: str, decoded: DecodedChunk | None) -> bool:
+        return self._acp.is_terminal(raw_line, decoded)
+
+    def is_tool_stop(self, raw_line: str, decoded: DecodedChunk | None) -> bool:
+        return self._acp.is_tool_stop(raw_line, decoded)
+
+    def decode_line(self, line: str | bytes) -> DecodedChunk:
+        parsed = self._parse_frame(line)
+        if parsed is not None and parsed.get("method") == "session/request_permission":
+            # ACP cancellation denies permission without trusting supplied options.
+            # Never delegate this request to a decoder that could grant access.
+            reply = None
+            if "id" in parsed:
+                reply = (json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": parsed["id"],
+                    "result": {"outcome": {"outcome": "cancelled"}},
+                }, ensure_ascii=False) + "\n").encode()
+            return OpenCodeDecodedChunk(reply_bytes=reply)
+        return self._acp.decode_line(line)
+
+    def build_cancel_payload(self, request_id: str | int | None = None) -> bytes:
+        session_id = self.active_session_id
+        if session_id is None:
+            return b""
+        return (json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": {"sessionId": session_id},
+        }, ensure_ascii=False) + "\n").encode()
