@@ -25,6 +25,10 @@ type _PrevHandler = (
     Callable[[int, FrameType | None], None] | int | signal.Handlers | None
 )
 
+# Docker parses --mount as CSV (encoding/csv, last-wins duplicate keys), so a
+# comma or double quote can inject extra fields; CR/LF/NUL break the record.
+_UNSAFE_PATH_CHARS = (",", '"', "\n", "\r", "\x00")
+
 
 @dataclass
 class _SignalState:
@@ -32,13 +36,18 @@ class _SignalState:
     sigterm: bool = False
 
 
+def _reject_unsafe_path(value: str) -> None:
+    """Fail closed on any character that could break Docker --mount CSV parsing."""
+    if any(ch in value for ch in _UNSAFE_PATH_CHARS):
+        raise ValueError("unsafe mount path")
+
+
 def _mount_flag(m: MountSpec) -> list[str]:
     """CSV-encode one bind mount; refuse paths that could break the CSV."""
     src = str(m.source)
     dst = str(m.destination)
-    for value in (src, dst):
-        if any(ch in value for ch in ("\n", "\r", "\x00")):
-            raise ValueError("unsafe mount path: newline or NUL")
+    _reject_unsafe_path(src)
+    _reject_unsafe_path(dst)
     spec = f"type=bind,src={src},dst={dst}"
     if not m.writable:
         spec += ",readonly"
@@ -115,11 +124,13 @@ def build_docker_argv(
     is_tty: bool = False,
 ) -> list[str]:
     """Assemble the read-only, cap-dropped docker argv for one CLI run."""
+    _reject_unsafe_path(cfg.container_home)
     cmd = _base_flags(cfg, decision, container_name)
     if is_tty:
         cmd += ["--tty", "--env", "TERM"]
     cmd += _label_flags(decision)
     if decision.slot_home is not None:
+        _reject_unsafe_path(str(decision.slot_home))
         home = MountSpec(decision.slot_home, Path(cfg.container_home), True)
         cmd += _mount_flag(home)
     for mount in decision.mounts:

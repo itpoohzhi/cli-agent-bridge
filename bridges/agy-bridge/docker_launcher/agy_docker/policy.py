@@ -109,6 +109,10 @@ def evaluate_policy(
     req_cwd = _safe_resolve(cwd)
     if req_cwd is None:
         return _deny_decision(cfg, snap, cwd, FallbackReason.CWD_INELIGIBLE, "cwd_resolve_failed")
+    if not cfg.extra_deny_roots_valid:
+        return _deny_decision(
+            cfg, snap, req_cwd, FallbackReason.UNSAFE_ADD_DIR, "invalid_extra_deny_roots"
+        )
     early, raw_add_dirs = _preflight(cfg, snap, req_cwd, argv)
     if early is not None:
         return early

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from docker_launcher.agy_docker import cleanup, launch, selection
+from docker_launcher.agy_docker import cleanup, contracts, launch, policy, selection
 from docker_launcher.agy_docker.contracts import DecisionKind, load_docker_config
 from docker_launcher.agy_docker.policy import evaluate_policy
 
@@ -83,6 +83,14 @@ def _workspace(cfg: object, env: dict[str, str]) -> Path:
 
 def _zc_dir(ws: Path) -> Path:
     return ws / "runtime" / "agy-zc-static-cwd"
+
+
+def _mount_spec(source: Path, writable: bool) -> object:
+    for mod in (contracts, policy, launch):
+        cls = getattr(mod, "MountSpec", None)
+        if cls is not None:
+            return cls(source, source, writable)
+    raise AssertionError("MountSpec type not found")
 
 
 def _fake_docker(tmp_path: Path, body: str) -> Path:
@@ -171,6 +179,15 @@ def test_build_docker_argv_mounts(tmp_path: Path, case: str) -> None:
     assert f"src={ws}," not in joined and f"src={home}," not in joined
 
 
+def test_mount_flag_rejects_csv_injection() -> None:
+    """P2-RW-001: commas/quotes in mount paths must raise, never inject CSV."""
+    comma = Path("/allowed/x,src=/etc,dst=/pwn")
+    quote = Path('/allowed/x"y')
+    for spec in (_mount_spec(comma, True), _mount_spec(quote, False)):
+        with pytest.raises(ValueError):
+            launch._mount_flag(spec)
+
+
 def test_launcher_refuses_non_docker_and_stale(tmp_path: Path, monkeypatch) -> None:
     env = _setup_env(tmp_path)
     cfg = load_docker_config(env)
@@ -238,6 +255,11 @@ def test_container_name_is_safe() -> None:
         assert len(uniq) <= 63 and "-4242-" in uniq
         assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", uniq)
         assert re.search(r"[-_.][0-9a-fA-F]{4,}$", uniq)
+    name = cleanup.make_container_name("slot", 123, random_bytes=32)
+    assert len(name) <= 63 and "-123-" in name
+    assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name)
+    tail = re.search(r"[0-9a-fA-F]+$", name)
+    assert tail is not None and tail.group(0) != ""
 
 
 def test_remove_container_missing_is_success(tmp_path: Path) -> None:

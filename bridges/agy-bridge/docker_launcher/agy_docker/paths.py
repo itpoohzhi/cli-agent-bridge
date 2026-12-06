@@ -13,7 +13,7 @@ from .contracts import DockerConfig, MountSpec
 
 _SAFE_ID = re.compile(r"[A-Za-z0-9._-]+")
 _IMG_NAME = re.compile(r"img-[A-Za-z0-9_-]+")
-_BAD_CHARS = re.compile(r"[\x00-\x1f\x7f,]")
+_BAD_CHARS = re.compile(r'[\x00-\x1f\x7f,"]')
 _DENY_NAMES: tuple[str, ...] = (
     ".dsh", ".config", ".gemini", ".ssh", ".aws", ".gnupg", ".kube", ".docker",
     "Library/Keychains", ".netrc", ".git-credentials", ".npmrc",
@@ -73,7 +73,7 @@ def _empty_owned_dir(path: Path) -> bool:
 
 
 def parse_add_dirs(argv: Sequence[str]) -> tuple[list[str], str | None]:
-    """Collect --add-dir values; reject empty/control/comma values (mount injection)."""
+    """Collect --add-dir values; reject empty/control/comma/quote values (injection)."""
     dirs: list[str] = []
     index = 0
     while index < len(argv):
@@ -244,11 +244,7 @@ def _dir_target_ok(path: Path) -> bool:
 
 
 def _add_dir_scope(
-    cfg: DockerConfig,
-    resolved: Path,
-    workspace: Path,
-    primary: Path,
-    primary_writable: bool,
+    cfg: DockerConfig, resolved: Path, workspace: Path, primary: Path, primary_writable: bool
 ) -> bool:
     if resolved.parent == workspace and _IMG_NAME.fullmatch(resolved.name) is not None:
         return _owned_dir(resolved)
@@ -268,7 +264,10 @@ def validate_add_dirs(
     """Validate extra RO mounts; fail closed ((), reason) on any unsafe entry."""
     workspace = _resolved(cfg.workspace)
     primary = _resolved(primary_mount)
-    guarded = _deny_roots(cfg)
+    base_deny = mandatory_deny_roots(cfg.real_home, cfg.extra_deny_roots)
+    dsh_root = _resolved(cfg.real_home) / ".dsh"
+    infra = (_resolved(cfg.slots_root), _resolved(cfg.launch_root))
+    ws_deny = (workspace / "runtime", *infra, *(_resolved(x) for x in cfg.extra_deny_roots))
     mounts: list[MountSpec] = []
     seen: set[Path] = set()
     for raw in raw_dirs:
@@ -278,6 +277,10 @@ def validate_add_dirs(
         resolved = _resolved(candidate)
         if candidate.is_symlink() or not _dir_target_ok(resolved):
             return (), "add_dir_unsafe"
+        is_img = _IMG_NAME.fullmatch(resolved.name) is not None and _owned_dir(resolved)
+        guarded = (*base_deny, *infra)
+        if resolved.parent == workspace and is_img and _contained(workspace, dsh_root):
+            guarded = (*ws_deny, *(r for r in base_deny if r != dsh_root))
         if any(_overlaps(resolved, item) for item in guarded):
             return (), "add_dir_deny_root"
         if not _add_dir_scope(cfg, resolved, workspace, primary, primary_writable):

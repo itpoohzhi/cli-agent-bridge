@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -37,11 +38,24 @@ def _mod(*names: str) -> Any:
 
 deploy = _mod("docker_launcher.agy_docker.deploy", "agy_docker.deploy")
 
+REAL_LAUNCHER_DIR = _BRIDGE / "docker_launcher"
 _EXEC = (
     "agy-docker-dispatch.sh",
     "agy-docker-launcher",
     "dispatch_main.py",
     "launch_main.py",
+)
+_REQUIRED_MODULES = (
+    "__init__.py",
+    "audit.py",
+    "cleanup.py",
+    "contracts.py",
+    "deploy.py",
+    "dispatch.py",
+    "launch.py",
+    "paths.py",
+    "policy.py",
+    "selection.py",
 )
 _LEGACY = (
     "bridges/agy-bridge/server.py",
@@ -52,11 +66,13 @@ _LIMIT = 300
 
 def _source(root: Path) -> Path:
     src = root / "src"
-    (src / "agy_docker").mkdir(parents=True)
+    pkg = src / "agy_docker"
+    pkg.mkdir(parents=True)
     for name in _EXEC:
         (src / name).write_text(f"#!/bin/sh\n# {name}\nexit 0\n", encoding="utf-8")
-    (src / "agy_docker" / "__init__.py").write_text('"""pkg"""\n', encoding="utf-8")
-    (src / "agy_docker" / "contracts.py").write_text("VALUE = 1\n", encoding="utf-8")
+    for name in _REQUIRED_MODULES:
+        body = '"""pkg"""\n' if name == "__init__.py" else "VALUE = 1\n"
+        (pkg / name).write_text(body, encoding="utf-8")
     return src
 
 
@@ -110,6 +126,26 @@ def test_deploy_and_parity_fail_on_incomplete_source(tmp_path: Path) -> None:
             deploy.verify_deploy_parity(src, dst)
     kept = (dst / "agy-docker-dispatch.sh").read_text(encoding="utf-8")
     assert kept == "old dispatch\n"
+
+
+def test_deploy_and_parity_real_repo_and_missing_module(tmp_path: Path) -> None:
+    """F-012: real launcher tree deploys at parity; missing module fails closed."""
+    assert REAL_LAUNCHER_DIR.is_dir()
+    target = tmp_path / "real-dst"
+    target.mkdir()
+    deploy.deploy_launcher(REAL_LAUNCHER_DIR, target)
+    assert deploy.verify_deploy_parity(REAL_LAUNCHER_DIR, target) == []
+    tmp_src = tmp_path / "tmp-src"
+    shutil.copytree(
+        REAL_LAUNCHER_DIR, tmp_src, ignore=shutil.ignore_patterns("__pycache__")
+    )
+    (tmp_src / "agy_docker" / "policy.py").unlink()
+    tmp_dst = tmp_path / "tmp-dst"
+    tmp_dst.mkdir()
+    with pytest.raises(deploy.DeployParityError):
+        deploy.deploy_launcher(tmp_src, tmp_dst)
+    with pytest.raises(deploy.DeployParityError):
+        deploy.verify_deploy_parity(tmp_src, tmp_dst)
 
 
 def test_mmod_module_line_budgets() -> None:

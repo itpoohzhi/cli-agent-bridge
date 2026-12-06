@@ -17,7 +17,7 @@ from typing import cast
 _MIN_DURATION_S: float = 0.01
 _MAX_DURATION_S: float = 600.0
 _MIN_NAME_BYTES: int = 1
-_MAX_NAME_BYTES: int = 32
+_MAX_NAME_BYTES: int = 12
 _IMAGE_RE = re.compile(r"[A-Za-z0-9._/:@-]+")
 
 
@@ -71,6 +71,7 @@ class DockerConfig:
     cleanup_timeout_s: float
     cleanup_retry_interval_s: float
     name_random_bytes: int
+    extra_deny_roots_valid: bool = True
 
 
 @dataclass(frozen=True)
@@ -187,21 +188,26 @@ def _image(src: Mapping[str, str], launch_root: Path) -> str:
         return ""
 
 
-def _extra_deny_roots(src: Mapping[str, str]) -> tuple[Path, ...]:
+def _extra_deny_roots(src: Mapping[str, str]) -> tuple[tuple[Path, ...], bool]:
+    """Parse extra deny roots; malformed/unsafe input fails closed as ((), False)."""
     raw = src.get("AGY_DOCKER_EXTRA_DENY_ROOTS_JSON", "").strip()
     if not raw:
-        return ()
+        return (), True
     try:
         parsed = cast("object", json.loads(raw))
     except ValueError:
-        return ()
+        return (), False
     if not isinstance(parsed, list):
-        return ()
+        return (), False
     roots: list[Path] = []
     for item in cast("list[object]", parsed):
-        if isinstance(item, str) and item.strip():
-            roots.append(Path(item.strip()).expanduser())
-    return tuple(roots)
+        if not isinstance(item, str) or not item.strip():
+            return (), False
+        text = item.strip()
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+            return (), False
+        roots.append(Path(text).expanduser())
+    return tuple(roots), True
 
 
 def _real_home(env: Mapping[str, str]) -> Path:
@@ -225,6 +231,7 @@ def load_docker_config(env: Mapping[str, str] | None = None) -> DockerConfig:
     sandbox_dir = _path(eff_env, "AGY_DOCKER_SANDBOX", workspace / "sandbox")
     mode_norm = _text(eff_env, "AGY_DOCKER_MODE", "auto").strip().lower()
     mode = "auto" if mode_norm == "auto" else "off"
+    deny_roots, deny_valid = _extra_deny_roots(eff_env)
     return DockerConfig(
         bridge_root=bridge_root,
         real_home=home,
@@ -242,7 +249,7 @@ def load_docker_config(env: Mapping[str, str] | None = None) -> DockerConfig:
         docker_bin=_text(eff_env, "AGY_DOCKER_BIN", "docker"),
         image=_image(eff_env, launch_root),
         container_home=_text(eff_env, "AGY_DOCKER_CONTAINER_HOME", "/home/agy"),
-        extra_deny_roots=_extra_deny_roots(eff_env),
+        extra_deny_roots=deny_roots,
         use_proxy=_text(eff_env, "AGY_LIVE_USE_PROXY", "1") == "1",
         proxy_url=_text(eff_env, "AGY_LIVE_PROXY", "http://host.docker.internal:10820"),
         network=_text(eff_env, "AGY_LIVE_NETWORK", "bridge"),
@@ -250,4 +257,5 @@ def load_docker_config(env: Mapping[str, str] | None = None) -> DockerConfig:
         cleanup_timeout_s=_duration(eff_env, "AGY_DOCKER_CLEANUP_TIMEOUT_S", 5.0),
         cleanup_retry_interval_s=_duration(eff_env, "AGY_DOCKER_CLEANUP_RETRY_INTERVAL_S", 0.1),
         name_random_bytes=_name_bytes(eff_env, "AGY_DOCKER_NAME_RANDOM_BYTES", 6),
+        extra_deny_roots_valid=deny_valid,
     )

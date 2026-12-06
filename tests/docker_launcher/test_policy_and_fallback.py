@@ -335,3 +335,65 @@ def test_dispatch_rejects_stale_expected_id_on_host_and_docker_flip(
     env["AGY_DOCKER_MODE"] = "off"
     env["AGY_DOCKER_EXPECTED_ID"] = "stale-docker-id"
     assert dispatch.run_dispatch([], cwd=ws, env=env) == 75
+
+
+@pytest.mark.parametrize(
+    "text", ['["/tmp/a",]', '{"a": 1}', '["/tmp/a", 123]', '["/tmp/a", ""]']
+)
+def test_extra_deny_roots_malformed_fails_closed(tmp_path: Path, text: str) -> None:
+    """F-010: malformed extra deny roots must invalidate config and deny."""
+    env = _setup_env(tmp_path)
+    env["AGY_DOCKER_EXTRA_DENY_ROOTS_JSON"] = text
+    cfg = load_docker_config(env)
+    assert cfg.extra_deny_roots_valid is False
+    ws = _workspace(cfg, env)
+    assert policy.evaluate_policy(cfg, ws, []).kind is DecisionKind.DENY
+
+
+def test_default_dsh_workspace_img_add_dir_allowed_and_other_dsh_denied(
+    tmp_path: Path,
+) -> None:
+    """F-013: default .dsh workspace allows img-* add-dirs, denies other .dsh."""
+    root = tmp_path.resolve()
+    home = _mkdir(root / "home")
+    env = {
+        "HOME": str(home),
+        "AGY_REAL_HOME": str(home),
+        "AGY_DOCKER_IMAGE": "test-img:1",
+    }
+    cfg = load_docker_config(env)
+    bridge = home / ".dsh/bridges/agy-bridge"
+    launch = home / ".config/agy-launch"
+    ws = _mkdir(bridge / "workspace")
+    _mkdir(home / ".gemini")
+    host_token = home / ".gemini" / TOKEN_NAME
+    host_token.write_text("HOST-SECRET\n")
+    host_token.chmod(0o600)
+    for base in (bridge, launch):
+        _mkdir(base)
+        (base / "cli-slot").write_text(SLOT + "\n")
+        (base / "image-id").write_text("test-img:1\n")
+    for slot in _slot_dirs(cfg, root, home, bridge, launch):
+        _make_slot(slot)
+    snap = selection.read_slot_snapshot(cfg)
+    if snap.slot_dir is not None:
+        _make_slot(snap.slot_dir)
+    img = _mkdir(ws / "img-test1")
+    other = _mkdir(home / ".dsh/other")
+    _mkdir(ws / "runtime")
+    allowed = policy.evaluate_policy(cfg, ws, ["--add-dir", str(img)])
+    assert allowed.kind is DecisionKind.DOCKER
+    outside = policy.evaluate_policy(cfg, ws, ["--add-dir", str(other)])
+    assert outside.kind is DecisionKind.DENY
+    runtime = policy.evaluate_policy(cfg, ws, ["--add-dir", str(ws / "runtime")])
+    assert runtime.kind is DecisionKind.DENY
+
+
+def test_quote_in_add_dir_denied(tmp_path: Path) -> None:
+    """P2-RW-001: double quotes in add-dir paths must never reach docker argv."""
+    env = _setup_env(tmp_path)
+    cfg = load_docker_config(env)
+    ws = _workspace(cfg, env)
+    quoted = ws / 'img-a"b'
+    dec = policy.evaluate_policy(cfg, ws, ["--add-dir", str(quoted)])
+    assert dec.kind is DecisionKind.DENY

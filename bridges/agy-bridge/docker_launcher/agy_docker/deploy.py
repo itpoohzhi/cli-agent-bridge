@@ -22,6 +22,19 @@ _TOP_LEVEL: tuple[str, ...] = (
 )
 EXEC_FILES: frozenset[str] = frozenset(_TOP_LEVEL)
 _PACKAGE_DIR = "agy_docker"
+_REQUIRED_PACKAGE_MODULES: tuple[str, ...] = (
+    "agy_docker/__init__.py",
+    "agy_docker/audit.py",
+    "agy_docker/cleanup.py",
+    "agy_docker/contracts.py",
+    "agy_docker/deploy.py",
+    "agy_docker/dispatch.py",
+    "agy_docker/launch.py",
+    "agy_docker/paths.py",
+    "agy_docker/policy.py",
+    "agy_docker/selection.py",
+)
+_EMPTY_ALLOWED: frozenset[str] = frozenset({"agy_docker/__init__.py"})
 _PRESERVED: frozenset[str] = frozenset(
     {"cli-slot", "image-id", "docker-slots", "agy-cli.sh", "sync-slots.sh", "docker-dispatch.log"}
 )
@@ -100,18 +113,24 @@ def _atomic_write(dst: Path, data: bytes, mode: int) -> None:
 
 def collect_source_files(source_dir: Path) -> list[str]:
     """Полный список исходников; неполный/пустой источник -> DeployParityError."""
-    missing: list[str] = [name for name in _TOP_LEVEL if not _regular_file(source_dir / name)]
     package = source_dir / _PACKAGE_DIR
-    modules = sorted(
+    required = (*_TOP_LEVEL, *_REQUIRED_PACKAGE_MODULES)
+    present = {
         f"{_PACKAGE_DIR}/{path.name}" for path in package.glob("*.py") if _regular_file(path)
-    )
-    if not modules:
-        missing.append(f"{_PACKAGE_DIR}/*.py")
-    missing.extend(rel for rel in modules if _file_size(source_dir / rel) == 0)
-    if missing:
-        msg = f"incomplete source_dir: missing={missing}"
+    }
+    extras = sorted(present - set(_REQUIRED_PACKAGE_MODULES))
+    files = [*required, *extras]
+    absent = [rel for rel in required if not _regular_file(source_dir / rel)]
+    empty = [
+        rel
+        for rel in files
+        if rel not in absent and rel not in _EMPTY_ALLOWED and _file_size(source_dir / rel) == 0
+    ]
+    problems = [*absent, *empty]
+    if problems:
+        msg = f"incomplete source_dir: missing={problems}"
         raise DeployParityError(msg)
-    return [*_TOP_LEVEL, *modules]
+    return files
 
 
 def deploy_launcher(

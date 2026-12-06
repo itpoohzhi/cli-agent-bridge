@@ -15,15 +15,23 @@ import time
 _SLOT_STRIP_RE = re.compile(r"[^a-zA-Z0-9_.-]")
 _MAX_NAME_LEN = 63
 _NAME_PREFIX = "agy-iso-"
+_MIN_HEX = 4
+_HEX_TARGET = 12
+_MAX_SLOT_CHARS = 24
 
 
 def make_container_name(slot: str, pid: int, random_bytes: int = 6) -> str:
-    """Build a collision-resistant, docker-safe name; the pid+random tail is never cut."""
+    """Build a docker-safe name <= 63 chars; the -<pid>-<hex> tail is never cut."""
     clean_slot = _SLOT_STRIP_RE.sub("", slot)
-    suffix = secrets.token_hex(max(1, random_bytes))
-    tail = f"-{pid}-{suffix}"
-    budget = max(1, _MAX_NAME_LEN - len(_NAME_PREFIX) - len(tail))
-    return f"{_NAME_PREFIX}{clean_slot[:budget]}{tail}"
+    prefix = _NAME_PREFIX
+    pid_part = f"-{pid}-"
+    raw_hex = secrets.token_hex(max(1, random_bytes))
+    max_slot_and_hex = _MAX_NAME_LEN - len(prefix) - len(pid_part)
+    hex_target = max(_MIN_HEX, min(len(raw_hex), _HEX_TARGET))
+    slot_part = clean_slot[: min(_MAX_SLOT_CHARS, max(1, max_slot_and_hex - hex_target))]
+    hex_budget = max(1, max_slot_and_hex - len(slot_part))
+    suffix = raw_hex[:hex_budget]
+    return f"{prefix}{slot_part}{pid_part}{suffix}"
 
 
 def remove_container_bounded(
