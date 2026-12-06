@@ -1,7 +1,8 @@
 """Slot selection snapshot + non-secret runtime identity derivation.
 
 Security invariants enforced here:
-- OAuth token *contents* are never read, hashed or logged: only stat() metadata.
+- Selection reads only token stat metadata. token_guard reads token contents
+  once into memory for structural validation, never logging or hashing them.
 - A slot token sharing ``(st_dev, st_ino)`` with the host desktop token (hardlink
   or symlink) is unsafe and must fail closed.
 - ``selection_epoch`` is derived from stat() of the slot file, so an atomic
@@ -21,6 +22,7 @@ from .contracts import DockerConfig, FallbackReason, RuntimeIdentity, SlotSnapsh
 
 _SLOT_NAME_RE = re.compile(r"[A-Za-z0-9._-]+")
 _TOKEN_REL: tuple[str, ...] = (".gemini", "jetski-standalone-oauth-token")
+TOKEN_REL = _TOKEN_REL
 _GENERATION_NAME = ".slot-generation"
 _GENERATION_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _MAX_SLOT_NAME = 32

@@ -140,7 +140,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from agy_runtime import (  # noqa: E402
-    long_session_config as _lsc, loss_contract_config as _lcc, midstream_resilience, slot_and_session, sqlite_ro_pool as _ro_pool,
+    deadline_ingress, timeout_phase_render, effort_capability as _effort_cap, long_session_config as _lsc, loss_contract_config as _lcc, midstream_resilience, slot_and_session, sqlite_ro_pool as _ro_pool,
     sqlite_tail_lifecycle, sse_body_runner, sse_stream_helpers, tool_turn_helpers, turn_usage_finalize as _u_fin, zc_static_cwd, zero_canon_profile,
 )
 from agy_runtime.drain_policy import run_post_eof_drain  # noqa: E402
@@ -238,11 +238,11 @@ from core.agy_capacity_guard import (  # noqa: E402
     summarize_capacity_text,
 )
 from agy_runtime.chat_key_policy import resolve_agy_chat_key  # noqa: E402
-from agy_runtime.effort_reject_fallback import record_effort_rejection, resolve_effort_with_fallback, should_fallback_effortless  # noqa: E402
+from agy_runtime.effort_reject_fallback import record_effort_rejection, should_fallback_effortless  # noqa: E402
 from core.session_continuity import ContinuityConfig, ContinuityIndex  # noqa: E402
 from core.prompt_truncation_notice import HISTORY_PRUNED_MARKER, MIDDLE_PRUNED_MARKER, NoticePolicy, with_truncation_notice  # noqa: E402
 from core.cli_rejection import is_deterministic_cli_rejection  # noqa: E402
-from core.effortless_policy import effort_cli_args, resolve_request_effort  # noqa: E402
+from core.effortless_policy import effort_cli_args  # noqa: E402
 from core.proc_groups import spawn_registered  # noqa: E402
 from core.subbridge_lifecycle import SubbridgeHooks, SubbridgeLifecycle  # noqa: E402
 from core.stream_interruption_recovery import (  # noqa: E402
@@ -1172,6 +1172,7 @@ def _build_catalog(data: Any) -> dict:
             "id": mid,
             "name": str(item.get("name") or mid),
             "efforts": [str(e) for e in efforts],
+            "effort_supported": _effort_cap.declared_support(item),
             "default_effort": str(item["default_effort"]),
             "context_window": int(item.get("context_window") or 0),
             "max_tokens": int(item.get("max_tokens") or 0),
@@ -5435,7 +5436,7 @@ class Run:
         cmd = [
             launcher, "--input-format", "stream-json", "--output-format", "stream-json",
             *(["--dangerously-skip-permissions"] if launch_dec.skip_permissions else []),
-            "--mode", cli_mode, "--model", model, *effort_cli_args(effort),
+            "--mode", cli_mode, "--model", model, *effort_cli_args(_effort_cap.cli_effort(FLEET["models"].get(model), effort)),
             "--print-timeout=" + _format_print_timeout(PRINT_TIMEOUT),
             *_build_turn_cli_flags(cli_mode, zero_canon=zero_canon),
         ]
@@ -6723,7 +6724,7 @@ class Handler(BaseHTTPRequestHandler):
             f"done req_id={req_id} model={model} rc={out.get('rc')} state={out.get('state')} "
             f"conversation={conversation} "
             f"turns={out.get('num_turns')} tool_events={out.get('tool_events')} "
-            f"out_bytes={out_bytes} had_progress={out.get('had_progress')} "
+            f"out_bytes={out_bytes} had_progress={out.get('had_progress')}{(' timeout_phase=' + str(out['timeout_phase'])) if out.get('timeout_phase') else ''} "
             f"wall_s={time.monotonic() - t0:.1f} "
             f"queue_wait_ms={getattr(self, '_last_queue_wait_ms', '-')} "
             f"spawn_ms={getattr(run, 'spawn_ms', '-')} "
@@ -6952,7 +6953,7 @@ class Handler(BaseHTTPRequestHandler):
                         }
                     break
                 _log(
-                    f"exec model={model} effort={effort} effort_source={ctx['effort_source']} "
+                    f"exec model={model} effort={effort} effort_source={ctx['effort_source']} {_effort_cap.log_fields(ctx)} "
                     f"prompt_bytes={len(ctx['prompt'].encode())} "
                     f"tools={ctx['tools_count']} resume={1 if ctx.get('conversation_id') else 0} "
                     f"sess={'agentic' if ctx.get('sess_key') else 'plain'} "
@@ -7193,12 +7194,7 @@ class Handler(BaseHTTPRequestHandler):
         limit = out.get("timeout_limit_s")
         has_limit = isinstance(limit, (int, float))
         if st == "timeout":
-            shown = f"{limit:g}" if has_limit else str(TIMEOUT_S)
-            return {
-                "message": f"agy timed out after {shown}s",
-                "type": "timeout",
-                "code": 504,
-            }
+            return timeout_phase_render.timeout_error_body(out, TIMEOUT_S)
         if st == "idle_timeout":
             shown = f"{limit:g}" if has_limit else f"{IDLE_TIMEOUT_S:g}"
             return {
@@ -7296,6 +7292,7 @@ class Handler(BaseHTTPRequestHandler):
             }
             health.update(_sqlite_health_fields())
             health.update(_runtime_build_fields())
+            health.update(deadline_ingress.health_fields())
             self._send(
                 200,
                 health,
@@ -7480,20 +7477,10 @@ class Handler(BaseHTTPRequestHandler):
                 effort, effort_source = "off", "anthropic_effortless"
                 extra_env = ar.extra_env
             else:
-                model = FLEET["models"][model_id]
-                decision = resolve_request_effort(
-                    req.get("reasoning_effort"), model, EFFORT_LEVELS
-                )
-                if decision.error:
-                    self._reject(
-                        400,
-                        "unsupported_reasoning_effort",
-                        decision.error,
-                        model_id,
-                        model_len,
-                    )
-                    return
-                effort, effort_source = resolve_effort_with_fallback(model_id, decision.effort, decision.source, config_path=DYNAMIC_CONFIG_PATH)
+                effort, effort_source, effort_err = _effort_cap.apply_request_effort(
+                    req, model_id, FLEET["models"][model_id], DYNAMIC_CONFIG_PATH)
+                if effort_err:
+                    return self._send(400, {"error": effort_err})
             if "reasoning" in req and req.get("reasoning") is not None:
                 self._reject(
                     400,
@@ -7735,6 +7722,7 @@ class Handler(BaseHTTPRequestHandler):
                 "model_len": model_len,
                 "effort": effort,
                 "effort_source": effort_source,
+                "effort_telemetry": _effort_cap.ingress_telemetry(req.get("reasoning_effort"), FLEET["models"][model_id], effort, effort_source),
                 "extra_env": extra_env,
                 "prompt": prompt,
                 "cwd": cwd,
@@ -7742,6 +7730,7 @@ class Handler(BaseHTTPRequestHandler):
                 "conversation_id": conversation_id,
                 "cid_re": _CID_RE,
                 "dynamic_config_path": DYNAMIC_CONFIG_PATH,
+                "resilience_config": deadline_ingress.config_for_request(self.headers),
                 "register_post_turn": lambda om: _lsc.register_post_turn_if_committed(om, ctx, _CONTINUITY, _anchor_meta, config_path=DYNAMIC_CONFIG_PATH),
                 "tag": f"client={self._client_tag()} ua={(self.headers.get('User-Agent') or '-')[:60]}{format_log_corr_suffix(req_id, sub_id)}",
                 "stream": bool(req.get("stream")),
@@ -7957,10 +7946,10 @@ class Handler(BaseHTTPRequestHandler):
         if callable(reg):
             reg(out)
         if all((not out.get("tool_turn_stop"), dict(done=True).get(str(out.get("state", "")), False))):
-            self._pending_response_headers = _lsc.build_conv_headers(
+            self._pending_response_headers = {**_lsc.build_conv_headers(
                 out.get("conversation_id"), _CID_RE,
                 peer_is_loopback=_lsc.is_loopback_peer(self), config_path=DYNAMIC_CONFIG_PATH,
-            )
+            ), **_effort_cap.response_headers(ctx.get("effort_telemetry"), self.client_address[0] if getattr(self, "client_address", None) else "")}
         if tool_turn is None:
             self._send(
                 200, build_payload(out, str(out.get("text") or ""), reasoning, "stop")

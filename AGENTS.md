@@ -72,3 +72,9 @@ pytest tests/ -v
    - Проверка конфигурации: `python3 scripts/smoke_models.py --dry-run`.
    - Сквозной смоук-тест реальных бэкендов: `python3 scripts/smoke_models.py --live --hub-url http://127.0.0.1:9882/v1`.
    - Санитизация: все токены и секреты в смоук-логах и отчётах обязательно маскируются.
+
+## Храповик инвариантов agy
+
+- **RATCHET-EFFORT-001** — физическая поддержка `--effort` определяется только каталогом исполнителя (`effort_supported`); CLI не получает `--effort` при `effort_supported:false`; requested/effective/stripped/degraded пишутся явно; `off` не засчитывается как запрошенный уровень (`tests/test_agy_effort_capability.py`, `tests/test_effort_catalog_parity.py`).
+- **RATCHET-DEADLINE-001** — `first_event`/`idle`/`safety_cap` разрешаются одним контрактом (заголовок -> конфиг) без литералов; admission сокращает попытки без молчаливого обрезания `first_event` (единственный кламп `first_event > T_total - reserve` с `reason="first_event_exceeds_total"`); причина — `timeout_phase` (`tests/test_stream_deadline_contract.py`, `tests/test_stream_admission_window.py`, `tests/test_agy_deadline_ingress.py`).
+- **RATCHET-TOKEN-001** — канонический OAuth-токен слота публикуется атомарно под общим flock владельца; контейнер получает read-only снимок (HOME read-only, writable только `.gemini/antigravity-cli`); `AGY_DOCKER_TOKEN_GUARD=check_only|off` — только аварийный kill-switch; токен не логируется и не бэкапится (`tests/docker_launcher/test_token_guard.py`, `tests/docker_launcher/test_slot_publish_atomic.py`, `tests/docker_launcher/test_sync_slots_atomic.py`).

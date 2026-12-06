@@ -9,7 +9,7 @@ import os
 import time
 from collections.abc import Callable, Mapping
 from typing import Any, cast, final
-
+from agy_runtime import deadline_ingress
 from agy_runtime.process_supervisor import ProcessSupervisor
 from core.stream_resilience_policy import (
     MidstreamStepLedger,
@@ -39,7 +39,7 @@ def _first_event_limit(legacy_resolved_default: float) -> float:
     if not is_present(raw):
         raw = os.environ.get( "AGY_BRIDGE_FIRST_TOKEN_TIMEOUT_S",
             os.environ.get("AGY_BRIDGE_FIRST_TOKEN_TIMEOUT"), )
-    fallback = 120.0 if any((enabled, is_present(raw))) else legacy_resolved_default
+    fallback = deadline_ingress.resolve_first_event_timeout_s() if any((enabled, is_present(raw))) else legacy_resolved_default
     limit = _number(key, "first_event_timeout_s", fallback, raw)
     return limit
 def _flag(snapshot: Mapping[str, object], name: str) -> bool:

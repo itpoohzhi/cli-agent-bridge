@@ -9,9 +9,12 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+
+from docker_launcher.agy_docker import slot_publish as sp, token_guard as tg
 
 
 def _find_root() -> Path:
@@ -57,6 +60,8 @@ _REQUIRED_MODULES = (
     "policy.py",
     "selection.py",
     "slot_keepalive.py",
+    "slot_publish.py",
+    "token_guard.py",
 )
 _LEGACY = (
     "bridges/agy-bridge/server.py",
@@ -192,3 +197,102 @@ def test_legacy_files_do_not_grow() -> None:
         assert added - deleted <= 0, f"{path}: +{added}/-{deleted}"
     for rel in _LEGACY:
         assert (_ROOT / rel).is_file()
+
+
+def _assert_slot_unsafe(fn: Any, *args: Any) -> None:
+    with pytest.raises(ValueError, match="SLOT_UNSAFE"):
+        fn(*args)
+
+
+def _mmod_slot(root: Path) -> tuple[Path, Path, Path]:
+    s = root / "slot1"
+    cli = s / ".gemini/antigravity-cli"
+    cli.mkdir(parents=True)
+    for path in (s, s / ".gemini", cli):
+        path.chmod(0o700)
+    token, alias = s / ".gemini/jetski-standalone-oauth-token", cli / "antigravity-oauth-token"
+    _ = token.write_text('{"a":1}'), token.chmod(0o600), alias.symlink_to("../jetski-standalone-oauth-token")
+    return s, token, alias
+
+
+def _mmod_stat(st: Any, field: str) -> Any:
+    return SimpleNamespace(**{k: getattr(st, k) + (k == field) for k in dir(st) if k.startswith("st_")})
+
+
+def _mmod_error(code: int, fn: Any, *args: Any) -> None:
+    with pytest.raises(sp.PublishError) as error:
+        fn(*args)
+    assert code in vars(error.value).values()
+
+
+def test_token_guard_surface_and_toctou_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    vanished = SimpleNamespace(name=".slot-publish-1", stat=lambda **k: (_ for _ in ()).throw(FileNotFoundError()))
+    assert tg._entry_stat(vanished) is None
+    pytest.raises(FileNotFoundError, tg._entry_stat, SimpleNamespace(name="other", stat=vanished.stat))
+    _assert_slot_unsafe(tg._check_alias, SimpleNamespace(name="x", is_symlink=lambda: False), 0)
+    s, token, alias = _mmod_slot(tmp_path)
+    assert tg.check_slot(cfg := SimpleNamespace(slots_dir=tmp_path), "slot1") is None
+    _ = alias.unlink(), alias.symlink_to("../wrong")
+    _assert_slot_unsafe(tg.check_slot, cfg, "slot1")
+    _ = alias.unlink(), alias.symlink_to("../jetski-standalone-oauth-token")
+    (badlink := s / ".gemini/badlink").symlink_to("x")
+    _assert_slot_unsafe(tg.check_slot, cfg, "slot1")
+    _ = badlink.unlink(), token.unlink(), os.mkfifo(token, 0o600)
+    _assert_slot_unsafe(tg.check_slot, cfg, "slot1")
+    _ = token.unlink(), token.write_text('{"a":1}'), token.chmod(0o600)
+    import stat
+    real_fstat = os.fstat
+    for field in ("st_ino", "st_dev"):
+        reg: list[int] = []
+        monkeypatch.setattr(tg.os, "fstat", lambda fd: (_mmod_stat(st := real_fstat(fd), field if stat.S_ISREG(st.st_mode) and (reg.append(fd) or len(reg) == 2) else "")))
+        _assert_slot_unsafe(tg.check_slot, cfg, "slot1")
+
+
+def test_token_guard_sweep_and_slot_home_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _ = (root := tmp_path / "snaps").mkdir(0o700), (root / "other-dir").mkdir(), (root / "snap-999999-f").write_text("x"), (root / "snap-999999-l").symlink_to("other-dir")
+    for suffix in ("fifo", "uid"):
+        _ = (d := root / f"snap-999999-{suffix}").mkdir(0o700), os.mkfifo(d / ".lock", 0o600) if suffix == "fifo" else (d / ".lock").touch(mode=0o600)
+    real_open, real_close, real_fstat, opened, closed = os.open, os.close, os.fstat, [], []
+    monkeypatch.setattr(tg.os, "open", lambda path, *a, **k: (opened.append((fd := real_open(path, *a, **k), str(path))), fd)[1])
+    monkeypatch.setattr(tg.os, "close", lambda fd: (closed.append(fd), real_close(fd))[1])
+    monkeypatch.setattr(tg.os, "fstat", lambda fd: _mmod_stat(real_fstat(fd), "st_uid" if dict(opened).get(fd, "").endswith("snap-999999-uid/.lock") else ""))
+    tg.sweep_stale(root)
+    for name in ("other-dir", "snap-999999-f", "snap-999999-l", "snap-999999-fifo", "snap-999999-uid"):
+        assert (root / name).exists()
+    monkeypatch.setattr(tg.os, "fstat", real_fstat)
+    valid_slot, _, _alias = _mmod_slot(tmp_path)
+    opened.clear()
+    monkeypatch.setattr(tg.os, "fsync", lambda *_a: (_ for _ in ()).throw(OSError("disk")))
+    with pytest.raises(OSError, match="disk"):
+        tg.create_snapshot(valid_slot, root)
+    assert any(path.endswith(".lock") and fd in closed for fd, path in opened)
+    assert tg._slot_home(cfg := SimpleNamespace(slots_dir=tmp_path), "slot1") == valid_slot
+    for bad in (".", "..", "a/b"):
+        _assert_slot_unsafe(tg._slot_home, cfg, bad)
+
+
+def test_slot_publish_edge_and_lock_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _mmod_error(74, sp.absolute_path, Path("a/../b"))
+    with contextlib.ExitStack() as st:
+        _mmod_error(74, sp.parent_fd, st, Path("/"))
+        for value in ("bad", "inf", "-1"):
+            monkeypatch.setenv("AGY_SLOT_PUBLISH_LOCK_TIMEOUT_S", value)
+            _mmod_error(74, sp._lock_timeout_s)
+        monkeypatch.delenv("AGY_SLOT_PUBLISH_LOCK_TIMEOUT_S")
+        _ = (d := tmp_path / "p").mkdir(0o700), os.mkfifo(d / ".lock", 0o600)
+        _mmod_error(74, sp.acquire_lock, st, d)
+    _ = _mmod_error(65, sp._validate_json, b"[]", "state"), _mmod_error(65, sp._validate_json, b"{}", "token")
+    assert sp._validate_json(b"{}", "state") == b"{}"
+
+
+def test_slot_publish_read_and_write_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _ = (d := tmp_path / "rw").mkdir(0o700), (s_ok := d / "s.json").write_text("{}"), s_ok.chmod(0o640)
+    _ = os.mkfifo(d / "f", 0o600), (d / "e").touch(), (d / "big").write_bytes(b"x" * 65537)
+    with contextlib.ExitStack() as st:
+        assert sp.read_source(st, s_ok, "state") == b"{}"
+        for path, kind, code in ((s_ok, "token", 74), (d / "f", "state", 74), (d / "e", "state", 65), (d / "big", "state", 65)):
+            _mmod_error(code, sp.read_source, st, path, kind)
+        _ = s_ok.chmod(0o600), monkeypatch.setattr(sp.os, "read", lambda *_a: b"")
+        _mmod_error(65, sp.read_source, st, s_ok, "state")
+    monkeypatch.setattr(sp.os, "write", lambda *_a: 0)
+    _mmod_error(74, sp.write_all, 1, b"x")

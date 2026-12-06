@@ -9,7 +9,7 @@ import os
 import re
 import uuid
 from typing import Any, cast, final
-
+from agy_runtime import effort_capability as _effort_cap
 from agy_runtime.content_arbiter import _ContentArbiter
 from agy_runtime.long_session_config import build_conv_headers, is_loopback_peer
 from agy_runtime.midstream_resilience import _owner_time
@@ -107,11 +107,11 @@ class SseStreamSession:
         h = self.handler
         cid_pat = self.ctx.get("cid_re")
         pat = cid_pat if isinstance(cid_pat, re.Pattern) else re.compile(r"^[0-9a-f-]{8,64}$")
-        conv_hdrs = build_conv_headers(
+        conv_hdrs = {**build_conv_headers(
             next(filter(None, (self.ctx.get("conversation_id"), getattr(h, "_observed_cid", ""))), ""),
             pat,
             peer_is_loopback=is_loopback_peer(h), config_path=self.ctx.get("dynamic_config_path"),
-        )
+        ), **_effort_cap.response_headers(self.ctx.get("effort_telemetry"), h.client_address[0] if getattr(h, "client_address", None) else "")}
         seen = {k.lower() for k, _ in headers}
         extra = [(k, v) for k, v in conv_hdrs.items() if not seen.__contains__(k.lower())]
         seen.update(k.lower() for k, _ in extra)

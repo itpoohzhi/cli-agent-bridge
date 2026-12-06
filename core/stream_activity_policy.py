@@ -42,6 +42,7 @@ class FinalStreamOutcome:
     elapsed_s: float
     req_id: str
     cid: str
+    timeout_phase: str = ""
 
 
 @dataclass(frozen=True)
@@ -218,6 +219,8 @@ build_final_outcome = render_final_outcome
 
 def _expired_outcome(raw_out: Mapping[str, object], snapshot: ActivitySnapshot, *,
                      req_id: str, cid: str) -> FinalStreamOutcome:
+    from core.stream_deadline_contract import timeout_phase_for
+
     return FinalStreamOutcome(
         state="timeout",
         rc=124,
@@ -230,6 +233,9 @@ def _expired_outcome(raw_out: Mapping[str, object], snapshot: ActivitySnapshot, 
         ),
         cid=routes.redact_diagnostic_text(
             cid if cid else str(raw_out.get("cid", ""))
+        ),
+        timeout_phase=timeout_phase_for(
+            snapshot.timeout_reason, has_progress=snapshot.had_progress
         ),
     )
 
@@ -254,4 +260,5 @@ def _final_outcome(raw_out: Mapping[str, object], snapshot: ActivitySnapshot, *,
         cid=routes.redact_diagnostic_text(
             cid if cid else str(raw_out.get("cid", ""))
         ),
+        timeout_phase=str(raw_out.get("timeout_phase", "")),
     )
