@@ -10256,7 +10256,7 @@ class UniversalImageFallbackTests(unittest.TestCase):
                                 rec = env.records()[-1]
                                 self.assertEqual(len(env.records()), spawned)
                                 a = _argv_of(rec)
-                                if effort == "off" or _dict(models[model_id]).get("effort_supported") is False:
+                                if effort == "off":
                                     self.assertNotIn("--effort", a)
                                 else:
                                     self.assertEqual(a[a.index("--effort") + 1], effort)
