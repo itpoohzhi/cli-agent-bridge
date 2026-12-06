@@ -49,10 +49,11 @@ class AgyPersistentWorkerPool:
     def _detach_current_locked(self) -> ResidentProcessPool | None:
         old, self._pool, self._pool_sig = self._pool, None, None
         self._standby.clear(drop_aliases=True)
+        self._cid_to_chat_key.clear()
+        self._slot_bindings.clear()
         if old is None:
             return None
-        pid_key = id(old)
-        if self._pool_active.get(pid_key, 0) <= 0:
+        if self._pool_active.get(pid_key := id(old), 0) <= 0:
             _ = self._pool_active.pop(pid_key, None)
             return old
         self._detached_pools[pid_key] = old
@@ -72,8 +73,7 @@ class AgyPersistentWorkerPool:
             if not cfg.enabled:
                 to_shutdown, pool = self._detach_current_locked(), None
             else:
-                sig = pool_sig_of(cfg)
-                if self._pool is None or self._pool_sig != sig:
+                if self._pool_sig != (sig := pool_sig_of(cfg)) or self._pool is None:
                     to_shutdown = self._detach_current_locked()
                     self._pool, self._pool_sig = build_pool(cfg), sig
                 pool = self._pool
@@ -261,16 +261,16 @@ class AgyPersistentWorkerPool:
                 )
         self._safe_shutdown_pool(to_shutdown)
 
-    def health_snapshot(self, *, enabled: bool) -> dict[str, object]:
+    def health_snapshot(self, *, enabled: bool, cfg: PersistentWorkerSettings | None = None) -> dict[str, object]:
         to_shutdown: ResidentProcessPool | None = None
         with self._lock:
-            if not enabled and self._pool is not None:
+            stale_sig = enabled and cfg is not None and self._pool_sig != pool_sig_of(cfg)
+            if self._pool is not None and (not enabled or stale_sig):
                 to_shutdown = self._detach_current_locked()
             pool = self._pool
             c = (
                 self._hits, self._misses, self._fallbacks, self._teardowns_error, self._teardowns_cancel,
-                self._desync_evictions, self._cold_rotations, self._fresh_rotations,
-            )
+                self._desync_evictions, self._cold_rotations, self._fresh_rotations)
         self._safe_shutdown_pool(to_shutdown)
         slots = busy = idle = 0
         if pool is not None:
