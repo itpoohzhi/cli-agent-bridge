@@ -1,0 +1,166 @@
+"""Чистая трансляция профиля исполнения в кадры Codex app-server v2."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import Field, replace
+from functools import wraps
+from typing import ClassVar, Protocol, cast
+
+from core.exec_profile_types import ExecPlan as ExecPlan
+
+_TOOL_METHODS = frozenset((
+    "item/tool/call item/tool/requestUserInput applyPatchApproval execCommandApproval "
+    "item/commandExecution/requestApproval item/fileChange/requestApproval item/permissions/requestApproval "
+    "item/commandExecution/outputDelta item/fileChange/outputDelta item/commandExecution/terminalInteraction "
+    "item/fileChange/patchUpdated item/mcpToolCall/progress"
+).split())
+_TOOL_ITEMS = frozenset("commandExecution fileChange mcpToolCall dynamicToolCall collabAgentToolCall webSearch".split())
+
+
+def is_server_exec_plan(plan: object) -> bool:
+    return isinstance(plan, ExecPlan) and plan.execution_mode == "server"
+
+
+def thread_policy_params(
+    exec_plan: ExecPlan | None, *, zero_canon: bool, suppress_tools: bool,
+) -> dict[str, object]:
+    if zero_canon:
+        return {"sandbox": "read-only", "approvalPolicy": "never"}
+    if exec_plan is not None and is_server_exec_plan(exec_plan):
+        sandbox = {"ro": "read-only", "coder": "workspace-write", "direct-full": "danger-full-access"}.get(exec_plan.effective_profile)
+        if sandbox is None:
+            raise ValueError("unsupported_exec_profile")
+        return {"sandbox": sandbox, "approvalPolicy": "never"}
+    return {"sandbox": "read-only", "approvalPolicy": "never"} if suppress_tools else {}
+
+
+def turn_policy_params(
+    exec_plan: ExecPlan | None, *, zero_canon: bool, suppress_tools: bool,
+) -> dict[str, object]:
+    readonly: dict[str, object] = {"approvalPolicy": "never", "sandboxPolicy": {"type": "readOnly", "networkAccess": False}}
+    if zero_canon:
+        return readonly
+    if exec_plan is not None and is_server_exec_plan(exec_plan):
+        if exec_plan.effective_profile == "ro":
+            return readonly
+        if exec_plan.effective_profile == "coder":
+            if not exec_plan.canonical_cwd:
+                raise ValueError("unsupported_exec_profile")
+            return {"approvalPolicy": "never", "sandboxPolicy": {"type": "workspaceWrite", "writableRoots": [exec_plan.canonical_cwd], "networkAccess": False}}
+        if exec_plan.effective_profile == "direct-full":
+            return {"approvalPolicy": "never", "sandboxPolicy": {"type": "dangerFullAccess"}}
+        raise ValueError("unsupported_exec_profile")
+    return readonly if suppress_tools else {}
+
+
+def is_tool_event(method: str, params: Mapping[str, object]) -> bool:
+    if method in _TOOL_METHODS or method.startswith(("item/commandExecution/", "item/fileChange/")):
+        return True
+    item = params.get("item") if method in ("item/started", "item/completed") else None
+    kind = _mapping(item).get("type")
+    return isinstance(kind, str) and kind in _TOOL_ITEMS
+
+
+def format_native_tool_progress(method: str, params: Mapping[str, object]) -> str | None:
+    """Служебное событие остаётся reasoning; вывод команды сюда не копируется."""
+    if not is_tool_event(method, params):
+        return None
+    item = params.get("item")
+    kind = str(_mapping(item).get("type") or method.partition("/")[2].partition("/")[0] or method)
+    return f"[native {kind}: {method.rsplit('/', 1)[-1]}]\n"
+
+
+class _Dataclass(Protocol):
+    __dataclass_fields__: ClassVar[dict[str, Field[object]]]
+
+
+class _State(_Dataclass, Protocol):
+    @property
+    def exec_plan(self) -> ExecPlan | None: ...
+    @property
+    def zero_canon(self) -> bool: ...
+    @property
+    def suppress_tools(self) -> bool: ...
+    @property
+    def thread_id(self) -> str | None: ...
+    @property
+    def turn_id(self) -> str | None: ...
+
+
+class _Payload(_Dataclass, Protocol):
+    @property
+    def payload(self) -> Mapping[str, object]: ...
+
+
+def _mapping(value: object) -> Mapping[str, object]:
+    return cast(Mapping[str, object], value) if isinstance(value, Mapping) else {}
+
+
+def _plan(state: _State, payload: Mapping[str, object]) -> ExecPlan | None:
+    plan = payload.get("exec_plan", state.exec_plan)
+    if plan is not None and not isinstance(plan, ExecPlan):
+        raise ValueError("unsupported_exec_profile")
+    return plan
+
+
+def _policy_frame[E: _Payload](
+    state: _State, effect: E, plan: ExecPlan | None, thread: bool,
+) -> E:
+    frame = dict(effect.payload)
+    params = dict(_mapping(frame.get("params")))
+    policy = thread_policy_params if thread else turn_policy_params
+    if is_server_exec_plan(plan) and not state.zero_canon:
+        params.update(policy(plan, zero_canon=False, suppress_tools=state.suppress_tools))
+    if is_server_exec_plan(plan) and not state.zero_canon and thread and plan is not None:
+        if plan.canonical_cwd is not None:
+            params["cwd"] = plan.canonical_cwd
+    frame["params"] = params
+    return replace(effect, payload=frame)
+
+
+def start_policy[S: _State, E: _Payload, V: _Payload](
+    fail: Callable[[S, str, str], tuple[S, tuple[E, ...]]], *, thread: bool,
+) -> Callable[[Callable[[S, V], tuple[S, tuple[E, ...]]]], Callable[[S, V], tuple[S, tuple[E, ...]]]]:
+    """Оборачивает сборку кадра, не импортируя FSM и её фабрики состояний."""
+    def decorate(handler: Callable[[S, V], tuple[S, tuple[E, ...]]]) -> Callable[[S, V], tuple[S, tuple[E, ...]]]:
+        @wraps(handler)
+        def wrapped(state: S, event: V) -> tuple[S, tuple[E, ...]]:
+            nxt, effects = handler(state, event)
+            method = "thread/start" if thread else "turn/start"
+            if not effects or effects[0].payload.get("method") != method:
+                return nxt, effects
+            try:
+                plan = _plan(state, event.payload)
+                frames = tuple(_policy_frame(nxt, effect, plan, thread) for effect in effects)
+                return replace(nxt, exec_plan=plan), frames
+            except ValueError:
+                return fail(state, "exec_profile_unsupported_by_backend", "unsupported execution policy")
+        return wrapped
+    return decorate
+
+
+def native_notifications[S: _State, E](
+    delta: Callable[[S, str, Mapping[str, object]], tuple[S, tuple[E, ...]]],
+    fail: Callable[[S, str, str], tuple[S, tuple[E, ...]]],
+) -> Callable[[Callable[[S, str, Mapping[str, object]], tuple[S, tuple[E, ...]]]], Callable[[S, str, Mapping[str, object]], tuple[S, tuple[E, ...]]]]:
+    """Потребляет native-события серверного хода до legacy suppression guard."""
+    def decorate(handler: Callable[[S, str, Mapping[str, object]], tuple[S, tuple[E, ...]]]) -> Callable[[S, str, Mapping[str, object]], tuple[S, tuple[E, ...]]]:
+        @wraps(handler)
+        def wrapped(state: S, method: str, params: Mapping[str, object]) -> tuple[S, tuple[E, ...]]:
+            if not is_tool_event(method, params):
+                return handler(state, method, params)
+            server = is_server_exec_plan(state.exec_plan)
+            if state.zero_canon or (state.suppress_tools and not server):
+                if params.get("threadId") in (None, state.thread_id):
+                    code = "zero_canon_tool_event_forbidden" if state.zero_canon else "builtin_tool_event_forbidden"
+                    return fail(state, code, f"forbidden tool: {method}")
+                return state, ()
+            if not server:
+                return handler(state, method, params)
+            if params.get("threadId") != state.thread_id or params.get("turnId") != state.turn_id:
+                return state, ()
+            progress = format_native_tool_progress(method, params)
+            return delta(state, "reasoning", {**params, "delta": progress}) if progress else (state, ())
+        return wrapped
+    return decorate

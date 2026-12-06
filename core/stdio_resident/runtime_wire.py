@@ -12,7 +12,7 @@ from contextlib import ExitStack, suppress
 from dataclasses import replace
 from typing import Any, cast
 
-from core.resident_canonical import _fail_if
+from core.resident_canonical import _fail_if, strip_bridge_secrets
 from core.stdio_resident.claude_thinking_rewriter import maybe_wire_thinking_off_rewriter, should_use_thinking_off_rewriter
 from core.stdio_resident.config import StdioPoolConfig, mcp_tool_capture_enabled, suppress_builtin_tools_enabled
 from core.stdio_resident.mcp_capture_server import McpLoopbackServer, TurnMcpSessionSpec, TurnWireSessionScope
@@ -20,7 +20,7 @@ from core.stdio_resident.mcp_tool_capture import McpToolCaptureSession, McpToolC
 from core.stdio_resident.process_io import TIMEOUT
 from core.stdio_resident.protocol_driver import DecodedChunk
 from core.stdio_resident.resident_poll_slice import PollSliceOptions, assert_child_alive, read_next_with_poll_slice, resolve_keepalive_interval_s
-from core.stdio_resident.runtime_types import PreDispatchResidentError, ResidentStreamError, TurnTimeoutError
+from core.stdio_resident.runtime_types import PreDispatchResidentError, ResidentCancelledError, ResidentStreamError, TurnTimeoutError
 from core.stdio_resident.session_manager import _build_cancel_payload, _track_fsm_ids
 from core.stdio_resident.terminal_reconcile import TerminalTextReconciler, should_reconcile_protocol
 from core.stdio_resident.turn_deadlines import _TurnDeadlines, _resolve_deadlines
@@ -28,7 +28,6 @@ from core.timeout_ladder import ActivityKind
 from core.tool_mode import ToolMode, resolve_tool_mode
 
 logger = logging.getLogger(__name__)
-
 def _resolve_spawn_env(driver: Any, fwd_env: Mapping[str, str], iso: Any) -> dict[str, str] | None:
     base_env = {**os.environ, **fwd_env}
     if iso.active:
@@ -37,7 +36,6 @@ def _resolve_spawn_env(driver: Any, fwd_env: Mapping[str, str], iso: Any) -> dic
         built = dict(cast(Mapping[str, str], build_env(base_env, turn_sandbox=None)))
         return built if fwd_env or built != base_env else None
     return dict(fwd_env) if fwd_env else None
-
 def prepare_runtime_spec(driver: Any, envelope: Any, base_argv: list[str], iso: Any) -> tuple[list[str], str, dict[str, str] | None]:
     ver = getattr(driver, "verify_environment", None)
     if callable(ver):
@@ -55,12 +53,14 @@ def prepare_runtime_spec(driver: Any, envelope: Any, base_argv: list[str], iso: 
         candidate_env = {**os.environ, **envelope.fwd_env} if spawn_env is None else spawn_env
         if maybe_wire_thinking_off_rewriter(candidate_env, model, effort, control_env=os.environ):
             spawn_env = candidate_env
+    exec_plan = getattr(envelope, "exec_plan", None)
+    if exec_plan is not None and exec_plan.execution_mode == "server":
+        _fail_if(not exec_plan.canonical_cwd, PreDispatchResidentError("invalid_exec_cwd", 400))
+        cwd, spawn_env = exec_plan.canonical_cwd, strip_bridge_secrets(os.environ if spawn_env is None else spawn_env)
     return argv, cwd, spawn_env
-
 def _read_next(handle: Any, timeout_s: float) -> tuple[str, Any]:
     fn = next((getattr(handle, a, None) for a in ("read_line_outcome", "read_stdout_line_outcome") if callable(getattr(handle, a, None))), None)
     return cast(tuple[str, Any], fn(timeout_s=timeout_s)) if callable(fn) else ("", handle.read_line(timeout_s=timeout_s))
-
 def _call_driver_stream(driver: Any, handle: Any, envelope: Any, ctx: dict[str, Any]) -> Iterator[DecodedChunk] | None:
     method = next((c for n in ("stream_turn", "execute_turn", "run_turn") if callable(c := getattr(driver, n, None))), None)
     out: Iterator[DecodedChunk] | None = None
@@ -70,7 +70,6 @@ def _call_driver_stream(driver: Any, handle: Any, envelope: Any, ctx: dict[str, 
         kwargs = {k: v for k, v in ctx.items() if any((accepts_extra, bool({k} & set(params))))}
         out = cast(Iterator[DecodedChunk], cast(Any, method)(handle, envelope, **kwargs))
     return out
-
 def teardown_driver_turn(driver: Any, handle: Any, turn_context: Mapping[str, object] | None, timeout_s: float) -> None:
     fn = getattr(driver, "perform_turn_teardown", None)
     if callable(fn):
@@ -80,17 +79,21 @@ def teardown_driver_turn(driver: Any, handle: Any, turn_context: Mapping[str, ob
         else:
             ok = fn(handle, dict(turn_context if turn_context else {}), timeout_s=timeout_s)
             _fail_if(ok is False, ResidentStreamError("turn teardown failed", code="resident_turn_failed"))
-
 def _run_hook(driver: Any, name: str, args: tuple[Any, ...], timeout_s: float, err_msg: str) -> None:
     fn = getattr(driver, name, None)
     _fail_if(callable(fn) and fn(*args, timeout_s=timeout_s) is False, PreDispatchResidentError(err_msg))
-
 def _send_turn_input(driver: Any, handle: Any, prompt: str, turn_context: dict[str, Any], handshake_s: float) -> None:
     if not handle.generation:
         _run_hook(driver, "run_handshake", (handle,), handshake_s, "protocol_handshake_failed")
     _run_hook(driver, "prepare_turn", (handle, turn_context), handshake_s, "turn_preparation_failed")
+    if (lease := turn_context.get("_exec_lease")) is not None:
+        if (svc := turn_context.get("_exec_service")) is None or not svc.revalidate_lease(lease):
+            raise PreDispatchResidentError("exec_profile_forbidden", 403)
+        if lease.phase == "AUTHORIZED" and not lease.mark_possible_effect():
+            raise PreDispatchResidentError("exec_lease_revoked", 403)
+        elif lease.phase != "POSSIBLE_EFFECT":
+            raise PreDispatchResidentError("exec_lease_revoked", 403)
     handle.write(driver.encode_turn(prompt, turn_context))
-
 def _decode_tagged_line(driver: Any, handle: Any, tagged: Any, turn_ctx: dict[str, Any]) -> tuple[DecodedChunk | None, bool, bool]:
     chunk: DecodedChunk | None = None
     is_term = False
@@ -109,10 +112,8 @@ def _decode_tagged_line(driver: Any, handle: Any, tagged: Any, turn_ctx: dict[st
         if is_term:
             cast(DecodedChunk, chunk).is_terminal = True
     return chunk, is_term, bool(chunk)
-
 def build_turn_deadlines(cfg: object, ctx: Mapping[str, Any], *, now: float | None = None, environ: Mapping[str, str] | None = None) -> _TurnDeadlines:
     return _resolve_deadlines(cfg, ctx, time.monotonic() if now is None else now, environ=environ)
-
 def _useful_activity_kind(chunk: DecodedChunk | None, is_term: bool) -> ActivityKind | None:
     if is_term:
         return ActivityKind.CONTENT
@@ -123,36 +124,32 @@ def _useful_activity_kind(chunk: DecodedChunk | None, is_term: bool) -> Activity
     if getattr(chunk, "text", ""):
         return ActivityKind.CONTENT
     return ActivityKind.REASONING if (getattr(chunk, "reasoning", "") or getattr(chunk, "reasoning_text", "")) else None
-
-def _is_useful_chunk(chunk: DecodedChunk | None, is_term: bool) -> bool:
+def _is_useful_chunk(chunk: DecodedChunk | None, is_term: bool) -> bool:  # pyright: ignore[reportUnusedFunction]
     return _useful_activity_kind(chunk, is_term) is not None
-
 def _read_decoded_step(
     driver: Any, handle: Any, idle_or_dl: float | _TurnDeadlines, turn_ctx: dict[str, Any],
-    *, now_fn: Callable[[], float] = time.monotonic, keepalive: Callable[[], bool] | None = None, last_ka_ref: list[float] | None = None,
+    opts: PollSliceOptions,
 ) -> tuple[DecodedChunk | None, bool, bool]:
-    opts = PollSliceOptions(keepalive=keepalive, now_fn=now_fn, last_ka_ref=last_ka_ref)
     if not isinstance(idle_or_dl, _TurnDeadlines):
         kind, tagged = read_next_with_poll_slice(_read_next, handle, idle_or_dl, opts)
         _fail_if(kind == TIMEOUT, TurnTimeoutError("resident_turn_timeout"))
         _fail_if(isinstance(tagged, type(None)), ResidentStreamError("resident process ended before the terminal marker", code="upstream_incomplete_stream"))
         return _decode_tagged_line(driver, handle, tagged, turn_ctx)
     while True:
-        rem = max(0.01, idle_or_dl.next_timeout(now_fn()))
+        rem = max(0.01, idle_or_dl.next_timeout(opts.now_fn()))
         kind, tagged = read_next_with_poll_slice(_read_next, handle, rem, opts)
         if kind == TIMEOUT:
-            idle_or_dl.next_timeout(now_fn())
+            _ = idle_or_dl.next_timeout(opts.now_fn())
             continue
         _fail_if(isinstance(tagged, type(None)), ResidentStreamError("resident process ended before the terminal marker", code="upstream_incomplete_stream"))
         chunk, is_term, emit = _decode_tagged_line(driver, handle, tagged, turn_ctx)
         if (activity_kind := _useful_activity_kind(chunk, is_term)) is not None:
-            idle_or_dl.record_useful(now_fn(), activity_kind)
+            idle_or_dl.record_useful(opts.now_fn(), activity_kind)
         return chunk, is_term, emit
-
 def _build_turn_mcp_context(
     envelope: Any, ctx: Mapping[str, Any]
 ) -> tuple[McpLoopbackServer | None, McpToolCaptureSession | None, TurnMcpSessionSpec | None]:
-    if not bool(getattr(envelope, "emulate_tools", False)):
+    if getattr(getattr(envelope, "exec_plan", None), "execution_mode", None) == "server" or not bool(getattr(envelope, "emulate_tools", False)):
         return (None, None, None)
     cfg = ctx.get("mcp_config")
     mcp_on = bool(getattr(cfg, "mcp_tool_capture_enabled", False)) if cfg is not None else mcp_tool_capture_enabled()
@@ -169,12 +166,10 @@ def _build_turn_mcp_context(
         wire = TurnMcpSessionSpec(bearer_token=spec_cap.bearer_token, server_name=spec_cap.server_name, suppress_host_tools=suppress_on, emulate_tools=True)
         return (srv, sess, wire)
     return (None, None, TurnMcpSessionSpec(suppress_host_tools=True, emulate_tools=True)) if suppress_on else (None, None, None)
-
 def _resolve_cancel_payload(driver: Any, turn_ctx: Mapping[str, object]) -> bytes | None:
     scope = TurnWireSessionScope.current()
     payload = scope.build_cancel_payload(turn_ctx) if scope is not None else None
     return payload if payload is not None else _build_cancel_payload(driver, turn_ctx)
-
 def _drain_after_cancel(driver: Any, handle: Any, turn_ctx: dict[str, Any], wait_s: float) -> None:
     deadline = time.monotonic() + max(0.05, wait_s)
     while time.monotonic() < deadline:
@@ -191,7 +186,6 @@ def _drain_after_cancel(driver: Any, handle: Any, turn_ctx: dict[str, Any], wait
             _track_fsm_ids(decoded, turn_ctx)
         if driver.is_terminal(raw_line, decoded):
             break
-
 def _write_cancel_payload(driver: object, handle: object, turn_ctx: Mapping[str, object]) -> None:
     if payload := _resolve_cancel_payload(driver, turn_ctx):
         try:
@@ -199,7 +193,6 @@ def _write_cancel_payload(driver: object, handle: object, turn_ctx: Mapping[str,
                 _ = write_fn(payload)
         except Exception as exc:
             logger.warning("resident_cancel_write_failed: %s", type(exc).__name__)
-
 def _finish_mcp_capture(driver: Any, handle: Any, turn_ctx: dict[str, Any], srv: McpLoopbackServer, *, cancel: bool = True) -> DecodedChunk:
     srv.wait_for_coalesce()
     if cancel:
@@ -208,16 +201,29 @@ def _finish_mcp_capture(driver: Any, handle: Any, turn_ctx: dict[str, Any], srv:
     if cancel:
         _drain_after_cancel(driver, handle, turn_ctx, srv.cancel_wait_s)
     return DecodedChunk(is_terminal=True, is_tool_stop=True, tool_calls=srv.session.snapshot_captured_calls())
-
+def _mcp_timeout_tick(idle_or_dl: float | _TurnDeadlines, last_activity: float, cfg: PollSliceOptions) -> None:
+    now = cfg.now_fn()
+    if isinstance(idle_or_dl, _TurnDeadlines):
+        _ = idle_or_dl.next_timeout(now)
+    else:
+        _fail_if(now - last_activity >= idle_or_dl, TurnTimeoutError("resident_turn_timeout"))
+    if cfg.keepalive is not None and cfg.last_ka_ref is not None and now - cfg.last_ka_ref[0] >= resolve_keepalive_interval_s():
+        if cfg.keepalive() is False:
+            raise ResidentStreamError("client disconnected during keepalive", code="client_disconnected")
+        cfg.last_ka_ref[0] = now
+def _keepalive_ref(cfg: PollSliceOptions, now: float) -> list[float] | None:
+    if cfg.last_ka_ref is not None:
+        if not cfg.last_ka_ref:
+            cfg.last_ka_ref.append(now)
+        return cfg.last_ka_ref
+    return [now] if cfg.keepalive is not None else None
 def _stream_with_mcp(
-    driver: Any, handle: Any, turn_ctx: dict[str, Any], idle_or_dl: float | _TurnDeadlines, srv: McpLoopbackServer,
-    *, now_fn: Callable[[], float] = time.monotonic, keepalive: Callable[[], bool] | None = None, last_ka_ref: list[float] | None = None,
+    driver: Any, handle: Any, turn_ctx: dict[str, Any], stream_cfg: tuple[float | _TurnDeadlines, PollSliceOptions], srv: McpLoopbackServer,
 ) -> Iterator[DecodedChunk]:
+    idle_or_dl, cfg = stream_cfg
+    now_fn = cfg.now_fn
     last_activity, done = now_fn(), False
-    if last_ka_ref is not None and not last_ka_ref:
-        last_ka_ref.append(last_activity)
-    last_ka_ref = last_ka_ref if last_ka_ref is not None else ([last_activity] if keepalive is not None else None)
-    ka_interval = resolve_keepalive_interval_s()
+    last_ka_ref = _keepalive_ref(cfg, last_activity)
     while not done and not srv.captured_event.is_set():
         assert_child_alive(handle)
         rem_idle = max(0.01, idle_or_dl.next_timeout(now_fn())) if isinstance(idle_or_dl, _TurnDeadlines) else max(0.01, idle_or_dl - (now_fn() - last_activity))
@@ -226,12 +232,7 @@ def _stream_with_mcp(
             if srv.captured_event.is_set():
                 break
             assert_child_alive(handle)
-            now = now_fn()
-            idle_or_dl.next_timeout(now) if isinstance(idle_or_dl, _TurnDeadlines) else _fail_if(now - last_activity >= idle_or_dl, TurnTimeoutError("resident_turn_timeout"))
-            if keepalive is not None and last_ka_ref is not None and now - last_ka_ref[0] >= ka_interval:
-                if keepalive() is False:
-                    raise ResidentStreamError("client disconnected during keepalive", code="client_disconnected")
-                last_ka_ref[0] = now
+            _mcp_timeout_tick(idle_or_dl, last_activity, replace(cfg, last_ka_ref=last_ka_ref))
             continue
         if tagged is None:
             if srv.captured_event.is_set():
@@ -247,26 +248,30 @@ def _stream_with_mcp(
             yield cast(DecodedChunk, chunk)
     if srv.captured_event.is_set():
         yield _finish_mcp_capture(driver, handle, turn_ctx, srv, cancel=not done)
-
 def _stream_plain(
-    driver: Any, handle: Any, turn_ctx: dict[str, Any], idle_or_dl: float | _TurnDeadlines,
-    *, now_fn: Callable[[], float] = time.monotonic, keepalive: Callable[[], bool] | None = None, last_ka_ref: list[float] | None = None,
+    driver: Any, handle: Any, turn_ctx: dict[str, Any], idle_or_dl: float | _TurnDeadlines, **options: Any,
 ) -> Iterator[DecodedChunk]:
-    done, last_ka_ref = False, (last_ka_ref if last_ka_ref is not None else ([now_fn()] if keepalive is not None else None))
+    cfg = PollSliceOptions(**options)
+    def checked_now() -> float:
+        if (lease := turn_ctx.get("_exec_lease")) is not None:
+            svc = turn_ctx.get("_exec_service")
+            if lease.cancelled or lease.revoked or svc is None or not svc.revalidate_lease(lease):
+                raise ResidentCancelledError("exec_lease_revoked")
+        return cfg.now_fn()
+    done, last_ka_ref = False, (cfg.last_ka_ref if cfg.last_ka_ref is not None else ([checked_now()] if cfg.keepalive is not None else None))
     while not done:
-        chunk, done, emit = _read_decoded_step(driver, handle, idle_or_dl, turn_ctx, now_fn=now_fn, keepalive=keepalive, last_ka_ref=last_ka_ref)
+        _ = checked_now()
+        chunk, done, emit = _read_decoded_step(driver, handle, idle_or_dl, turn_ctx, replace(cfg, now_fn=checked_now, last_ka_ref=last_ka_ref))
+        _ = checked_now()
         if emit:
             yield cast(DecodedChunk, chunk)
-
 def _driver_protocol(driver: Any) -> str | None:
     proto = getattr(driver, "protocol", None)
     if not isinstance(proto, str):
         proto = getattr(getattr(driver, "capabilities", None), "protocol_name", None)
     return proto if isinstance(proto, str) else None
-
 def _reconciled_chunks(reconciler: TerminalTextReconciler, chunks: Iterator[DecodedChunk]) -> Iterator[DecodedChunk]:
     return (reconciler.apply(chunk) for chunk in chunks)
-
 def stream_driver_turn(
     driver: Any, handle: Any, envelope: Any, ctx: dict[str, Any], on_dispatched: Callable[[], None]
 ) -> Iterator[DecodedChunk]:
@@ -289,8 +294,7 @@ def stream_driver_turn(
         last_ka_ref = cast(list[float], raw_ref) if isinstance(raw_ref := ctx.get("last_ka_ref"), list) else None
         _send_turn_input(driver, handle, str(ctx["prompt"]), turn_ctx, timeouts[0])
         on_dispatched()
-        stream = _stream_with_mcp(driver, handle, turn_ctx, dl_or_idle, srv, keepalive=keepalive, last_ka_ref=last_ka_ref) if srv is not None else _stream_plain(driver, handle, turn_ctx, dl_or_idle, keepalive=keepalive, last_ka_ref=last_ka_ref)
+        stream = _stream_with_mcp(driver, handle, turn_ctx, (dl_or_idle, PollSliceOptions(keepalive=keepalive, last_ka_ref=last_ka_ref)), srv) if srv is not None else _stream_plain(driver, handle, turn_ctx, dl_or_idle, keepalive=keepalive, last_ka_ref=last_ka_ref)
         yield from _reconciled_chunks(reconciler, stream)
-
 def cancel_driver_turn(driver: Any, handle: Any, turn_context: Mapping[str, object] | None) -> None:
     _write_cancel_payload(driver, handle, turn_context if turn_context else {})

@@ -7,14 +7,15 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Set as AbstractSet
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
 from agy_runtime.long_session_config import read_float_setting, read_int_setting
 from core.agy_zero_canon import (
     AGY_CANON_FILE_NAMES, AGY_ZERO_CANON_FLAG, AgyZeroCanonPlan,
-    build_agy_zero_canon_plan, filter_agy_settings, serialize_agy_json,
+    build_agy_zero_canon_plan, filter_agy_settings, is_zero_canon_review_profile, serialize_agy_json,
 )
 from core.env_hot_reload import file_signature
+from core.zc_tools_request_policy import decide_zc_tools, read_tools_facts, sanitize_toolless_payload
 from core.zero_canon_fs import (
     cleanup_ephemeral_zc_cwd,
     make_ephemeral_zc_cwd,
@@ -44,6 +45,38 @@ def is_agy_zero_canon_enabled(config_path: Path | None = None, *, environ: Mappi
 def resolve_turn_plan(headers: object, config_path: Path | None = None, *, environ: Mapping[str, str] | None = None) -> AgyZeroCanonPlan:
     """Построить план изоляции хода по `X-Review-Profile` и GigaRC-флагу."""
     return build_agy_zero_canon_plan(headers, flag_enabled=is_agy_zero_canon_enabled(config_path, environ=environ))
+
+
+def resolve_agy_mode(req: Mapping[str, object], *, zc_active: bool = False) -> str:
+    """Выбирает прежний режим CLI, принудительно ограничивая Zero-Canon режимом ask."""
+    if zc_active:
+        return "ask"
+    return "agent" if req.get("tools") or req.get("functions") or req.get("agent_tools") is True else "ask"
+
+
+def prepare_http_turn(headers: object, req: object, send_error_fn: Callable[[int, str, str], None], config_path: Path | None = None, *, environ: Mapping[str, str] | None = None) -> AgyZeroCanonPlan | None:
+    """Применяет общий барьер до сессии; очищает принадлежащий HTTP-обработчику запрос."""
+    if not isinstance(req, dict):
+        send_error_fn(400, "invalid_request", "request must be a JSON object")
+        return None
+    req = cast(dict[str, object], req)
+    plan = resolve_turn_plan(headers, config_path, environ=environ)
+    requested = is_zero_canon_review_profile(headers)
+    if not (requested or plan.enabled):
+        return plan
+    facts = read_tools_facts(req, headers=None if isinstance(headers, str) else cast(Mapping[str, object] | None, headers))
+    decision = decide_zc_tools(True, facts, req)
+    if not decision.allow:
+        send_error_fn(400, decision.code or "zero_canon_capability_forbidden", decision.reason)
+        return None
+    if not plan.enabled:
+        send_error_fn(503, "zero_canon_unsupported_by_driver", "Zero-Canon isolation is disabled for this driver")
+        return None
+    if decision.strip_keys or decision.strip_extra_body_keys:
+        cleaned = sanitize_toolless_payload(req, decision.strip_keys, decision.strip_extra_body_keys)
+        req.clear()
+        req.update(cleaned)
+    return plan
 
 
 def agy_gemini_files(real_gemini: Path, real_cli: Path, clean_gemini: Path, clean_cli: Path, *, zero_canon_only: bool = False) -> tuple[tuple[Path, Path], ...]:

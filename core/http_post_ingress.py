@@ -1,24 +1,24 @@
 """Механически выделенные auth, admission и чтение POST из HTTP-фасада."""
 
+# Legacy-порты фасада используют Any и приватные методы существующего handler.
+# pyright: reportAny=false, reportExplicitAny=false, reportPrivateUsage=false
+# pyright: reportUnknownVariableType=false, reportUnknownMemberType=false, reportUnknownArgumentType=false
+
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Iterable
+from typing import Any, cast
 from urllib.parse import urlparse
 
+from core import exec_profile_http
 from core.http_post_context import PostHandler, PostHost, PostRequestContext
 from core.message_history_sanitizer import sanitize_request_payload
 from core.p12_hub_cancel_seam import strip_http_message_turn_mode
 from core.passthrough_autonomy import strip_passthrough_request
 from core.passthrough_exchange import internal_trace_scope
-from core.zero_canon_http import (
-    ZERO_CANON_HEADER_VALUE,
-    ZeroCanonHttpError,
-    parse_review_profile_headers,
-    parse_strict_review_profile,
-)
+from core.zero_canon_http import ZERO_CANON_HEADER_VALUE
 
 
 def clean_transport_request(
@@ -100,7 +100,7 @@ def _serve_control_endpoint(context: PostRequestContext) -> bool:
 
 def begin_post(handler: PostHandler, host: PostHost) -> PostRequestContext | None:
     """Инициализирует POST; None означает уже отправленный ранний ответ."""
-    strip_http_message_turn_mode(getattr(handler, "headers", None))
+    _ = strip_http_message_turn_mode(getattr(handler, "headers", None))
     handler._headers_already_sent = False
     handler._trace = None
     handler._response_status = 0
@@ -118,7 +118,8 @@ def begin_post(handler: PostHandler, host: PostHost) -> PostRequestContext | Non
     handler._trace = None
     handler._response_status = 0
     host._enforce_forward_kill_switch()
-    handler._active_managed_turn = handler._turn_mode = handler._context_pruned = None
+    handler._active_managed_turn = handler._context_pruned = None
+    setattr(handler, "_turn_mode", None)
     return context
 
 
@@ -201,7 +202,7 @@ def _serve_fallback_alias(context: PostRequestContext) -> bool:
         )
 
     trace_fn: Any = getattr(context.host, "_trace_headers", None)
-    trace_hdrs: list[tuple[str, str]] = list(trace_fn(handler._trace)) if callable(trace_fn) else []
+    trace_hdrs: list[tuple[str, str]] = list(cast(Iterable[tuple[str, str]], trace_fn(handler._trace))) if callable(trace_fn) else []
     scoped = [
         *trace_hdrs,
         *(
@@ -213,20 +214,6 @@ def _serve_fallback_alias(context: PostRequestContext) -> bool:
         return fallback_http_hook.dispatch(
             handler, context.request, context.host, upstream, context.provider_id,
         )
-
-
-def _validate_review_profile(context: PostRequestContext) -> bool:
-    """Строго валидирует X-Review-Profile до выбора провайдера и роутинга."""
-    handler = context.handler
-    try:
-        profile = parse_strict_review_profile(
-            parse_review_profile_headers(getattr(handler, "headers", None)),
-        )
-    except ZeroCanonHttpError as exc:
-        handler._reject(exc.status_code, exc.code, str(exc))
-        return False
-    setattr(handler, "_review_profile", profile)
-    return True
 
 
 def _resolve_chat_path(context: PostRequestContext) -> bool:
@@ -246,7 +233,7 @@ def _resolve_chat_path(context: PostRequestContext) -> bool:
     if context.path not in ("/v1/chat/completions", "/chat/completions"):
         context.send_error(404, "not_found", f"not found: {context.path}")
         return False
-    if not _validate_review_profile(context):
+    if not exec_profile_http.admit_chat_ingress(context):
         return False
     return not _serve_fallback_alias(context)
 
