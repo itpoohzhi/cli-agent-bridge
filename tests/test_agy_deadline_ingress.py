@@ -233,3 +233,53 @@ def test_wiring_midstream_no_hardcoded_120_literal() -> None:
         for node in ast.walk(tree)
     )
     assert not has_120_float, f"{path} must not contain hardcoded literal 120.0"
+
+
+def test_resolve_resilience_config_clamps_by_safety_cap():
+    di = _import_module("agy_runtime.deadline_ingress")
+    cfg = di.resolve_resilience_config(
+        env={
+            "BRIDGE_STREAM_FIRST_EVENT_TIMEOUT_S": "600",
+            "BRIDGE_STREAM_IDLE_TIMEOUT_S": "100",
+            "BRIDGE_STREAM_SAFETY_CAP_S": "30",
+        }
+    )
+    assert (
+        cfg.first_event_timeout_s,
+        cfg.idle_timeout_s,
+        cfg.safety_cap_s,
+        cfg.pre_output_budget_s,
+    ) == (30.0, 30.0, 30.0, 30.0)
+    cfg = di.resolve_resilience_config(
+        headers={
+            "x-first-event-timeout-seconds": "600",
+            "x-timeout-seconds": "100",
+            "x-watchdog-cap-seconds": "30",
+        }
+    )
+    assert (
+        cfg.first_event_timeout_s,
+        cfg.idle_timeout_s,
+        cfg.safety_cap_s,
+        cfg.pre_output_budget_s,
+    ) == (30.0, 30.0, 30.0, 30.0)
+
+
+def test_timeout_phase_render_derives_phase_without_explicit_timeout_phase():
+    tpr = _import_module("agy_runtime.timeout_phase_render")
+    assert tpr.timeout_error_body(
+        {
+            "state": "idle_timeout",
+            "timeout_reason": "idle_timeout",
+            "had_progress": True,
+        },
+        60.0,
+    )["timeout_phase"] == "idle_timeout"
+    assert tpr.timeout_error_body(
+        {"state": "timeout", "timeout_reason": "safety_cap", "had_progress": True},
+        60.0,
+    )["timeout_phase"] == "safety_cap"
+    assert tpr.timeout_error_body(
+        {"state": "timeout", "timeout_reason": "idle", "had_progress": False},
+        60.0,
+    )["timeout_phase"] == "first_event_timeout"

@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import inspect
 import logging
 import os
 import threading
 from collections.abc import Mapping
 from dataclasses import replace
 
-from core.stream_deadline_contract import parse_seconds, resolve_deadlines
+from core.stream_deadline_contract import DeadlineInputs, parse_seconds, resolve_deadlines
 from core.stream_resilience_runtime import StreamResilienceConfig
 
 
@@ -64,37 +63,6 @@ def _seconds(value: object) -> float | None:
     return None
 
 
-def _contract_resolution(
-    headers: Mapping[str, str],
-    env: Mapping[str, str],
-    dynamic_config: Mapping[str, object],
-    defaults: StreamResilienceConfig,
-) -> object:
-    """Support contract versions with different optional input names."""
-    inputs = {
-        "headers": headers,
-        "env": env,
-        "environ": env,
-        "dynamic_config": dynamic_config,
-        "dynamic": dynamic_config,
-        "defaults": defaults,
-        "config": defaults,
-        "base_config": defaults,
-    }
-    parameters = inspect.signature(resolve_deadlines).parameters
-    kwargs = {name: inputs[name] for name in parameters if name in inputs}
-    try:
-        return resolve_deadlines(**kwargs)
-    except (TypeError, ValueError, AttributeError):
-        return None
-
-
-def _resolved_value(resolved: object, field: str) -> float | None:
-    if isinstance(resolved, Mapping):
-        return _seconds(resolved.get(field))
-    return _seconds(getattr(resolved, field, None))
-
-
 def _choose_value(
     field: tuple[str, str, str],
     headers: Mapping[str, str],
@@ -132,29 +100,31 @@ def resolve_resilience_config(
     normalized = {str(k).lower(): v for k, v in (headers or {}).items()}
     dynamic = {} if dynamic_config is None else dynamic_config
     baseline = StreamResilienceConfig.from_env()
-    resolved = _contract_resolution(normalized, environment, dynamic, baseline)
     values: dict[str, float] = {}
     sources: dict[str, str] = {}
     for field in _FIELDS:
         name = field[0]
-        fallback = _resolved_value(resolved, name)
-        if fallback is None:
-            fallback = getattr(baseline, name)
-        value, source = _choose_value(
-            field, normalized, environment, dynamic, fallback
-        )
+        value, source = _choose_value(field, normalized, environment, dynamic, getattr(baseline, name))
         if value is not None:
             values[name] = value
         sources[name] = source
-    if "first_event_timeout_s" in values:
-        values["pre_output_budget_s"] = values["first_event_timeout_s"]
-        sources["pre_output_budget_s"] = sources["first_event_timeout_s"]
+    resolved = resolve_deadlines(DeadlineInputs(
+        config_first_event_s=values.get("first_event_timeout_s"),
+        config_idle_s=values.get("idle_timeout_s"),
+        config_safety_cap_s=values.get("safety_cap_s"),
+        header_first_event_s=normalized.get("x-first-event-timeout-seconds"),
+        header_idle_s=normalized.get("x-timeout-seconds"),
+        header_safety_cap_s=normalized.get("x-watchdog-cap-seconds"),
+    ))
+    values.update(
+        first_event_timeout_s=resolved.first_event_s,
+        idle_timeout_s=resolved.idle_s,
+        safety_cap_s=resolved.safety_cap_s,
+        pre_output_budget_s=resolved.first_event_s,
+    )
+    sources["pre_output_budget_s"] = sources["first_event_timeout_s"]
     config = replace(baseline, **values)
-    _STATE.record({
-        "dynamic_config_path": environment.get("BRIDGE_DYNAMIC_CONFIG_PATH"),
-        "sources": sources,
-        **values,
-    })
+    _STATE.record({"dynamic_config_path": environment.get("BRIDGE_DYNAMIC_CONFIG_PATH"), "sources": sources, **values})
     return config
 
 

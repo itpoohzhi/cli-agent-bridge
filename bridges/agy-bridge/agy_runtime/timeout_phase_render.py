@@ -17,11 +17,9 @@ def _phase(out: object) -> str:
     explicit = _field(out, "timeout_phase")
     if explicit:
         return str(explicit)
-    try:
-        phase = timeout_phase_for(out)
-    except (TypeError, ValueError, AttributeError):
-        phase = None
-    return str(phase or "first_event_timeout")
+    reason = str(_field(out, "timeout_reason") or _field(out, "state") or "")
+    has_progress = bool(_field(out, "had_progress", False))
+    return timeout_phase_for(reason, has_progress=has_progress)
 
 
 def _limit(out: object, default_limit: float, phase: str) -> float:

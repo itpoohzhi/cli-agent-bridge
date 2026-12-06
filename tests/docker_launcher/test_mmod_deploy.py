@@ -239,10 +239,11 @@ def test_token_guard_surface_and_toctou_branches(tmp_path: Path, monkeypatch: py
     _ = badlink.unlink(), token.unlink(), os.mkfifo(token, 0o600)
     _assert_slot_unsafe(tg.check_slot, cfg, "slot1")
     _ = token.unlink(), token.write_text('{"a":1}'), token.chmod(0o600)
+    import stat
     real_fstat = os.fstat
     for field in ("st_ino", "st_dev"):
-        calls: list[int] = []
-        monkeypatch.setattr(tg.os, "fstat", lambda fd: (calls.append(fd), _mmod_stat(real_fstat(fd), field if len(calls) == 5 else ""))[1])
+        reg: list[int] = []
+        monkeypatch.setattr(tg.os, "fstat", lambda fd: (_mmod_stat(st := real_fstat(fd), field if stat.S_ISREG(st.st_mode) and (reg.append(fd) or len(reg) == 2) else "")))
         _assert_slot_unsafe(tg.check_slot, cfg, "slot1")
 
 

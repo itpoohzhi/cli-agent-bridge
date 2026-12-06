@@ -59,48 +59,28 @@ def scripts(tmp_path):
     harness = tmp_path / "sync-slots.sh"
     harness.write_text(HARNESS, encoding="utf-8")
     harness.chmod(0o700)
-    result = [harness]
     external = os.environ.get("AGY_SYNC_SLOTS_SH")
-    if external:
-        path = Path(external).expanduser().resolve(strict=True)
-        assert path.is_file()
-        result.append(path)
-    return result
+    if not external:
+        return [harness]
+    path = Path(external).expanduser().resolve(strict=True)
+    assert path.is_file()
+    return [harness, path]
 
 
 def _setup(root: Path, script: Path):
     root = _private_dir(root)
     state = _private_dir(root / "state")
-    slots = _private_dir(state / "slots")
-    sources = _private_dir(state / "src")
+    slots, sources = _private_dir(state / "slots"), _private_dir(state / "src")
     source = _private_dir(sources / SLOT) / "token.json"
     home = _private_dir(slots / SLOT)
     gemini = _private_dir(home / ".gemini")
     cli = _private_dir(gemini / "antigravity-cli")
-    env = os.environ.copy()
-    env.update(
-        ANTIGRAVITY_ACCOUNT_SWITCH_STATE_DIR=str(state),
-        LAB=str(LAUNCHER_DIR),
-        SRC=str(sources),
-        SLOTS=str(slots),
-        HOME=str(root),
-    )
-    return SimpleNamespace(
-        script=script,
-        root=root,
-        source=source,
-        dst=gemini / "jetski-standalone-oauth-token",
-        alias=cli / "antigravity-oauth-token",
-        env=env,
-        cfg=SimpleNamespace(slots_root=slots),
-    )
+    env = {**os.environ, "ANTIGRAVITY_ACCOUNT_SWITCH_STATE_DIR": str(state), "LAB": str(LAUNCHER_DIR), "SRC": str(sources), "SLOTS": str(slots), "HOME": str(root)}
+    return SimpleNamespace(script=script, root=root, source=source, dst=gemini / "jetski-standalone-oauth-token", alias=cli / "antigravity-oauth-token", env=env, cfg=SimpleNamespace(slots_root=slots))
 
 
 def _payload(index: int) -> dict:
-    return {
-        "refresh_token": f"SYNTH-REFRESH-{index}",
-        "synthetic": str(index) * 1024,
-    }
+    return {"refresh_token": f"SYNTH-REFRESH-{index}", "synthetic": str(index) * 1024}
 
 
 def _write_source(case, index: int) -> None:
@@ -109,15 +89,7 @@ def _write_source(case, index: int) -> None:
 
 
 def _sync(case):
-    return subprocess.run(
-        ["bash", str(case.script)],
-        cwd=case.root,
-        env=case.env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
+    return subprocess.run(["bash", str(case.script)], cwd=case.root, env=case.env, capture_output=True, text=True, timeout=30, check=False)
 
 
 def _assert_success(result) -> None:
@@ -177,7 +149,7 @@ def test_prepare_guard_modes(monkeypatch, capsys):
 
     cfg, dec, check_slot = MagicMock(name_random_bytes=2), MagicMock(identity=MagicMock(slot="slot1")), MagicMock()
     monkeypatch.setattr(launch.token_guard, "check_slot", check_slot)
-    monkeypatch.setattr(launch.token_guard, "create_snapshot", lambda _s, _r: "SNAP")
+    monkeypatch.setattr(launch.token_guard, "create_snapshot", lambda _s, _r, **_kw: "SNAP")
     assert launch._prepare_guard(cfg, dec, {"AGY_DOCKER_TOKEN_GUARD": ""}) == ("SNAP", 0)
     capsys.readouterr()
     assert launch._prepare_guard(cfg, dec, {"AGY_DOCKER_TOKEN_GUARD": "off"}) == (None, 0)
@@ -198,3 +170,29 @@ def test_prepare_guard_modes(monkeypatch, capsys):
     for obj, name, value in ((launch, "_supervise", lambda *_a: 0), (launch.sys.stdin, "isatty", lambda: True), (launch.sys.stdout, "isatty", lambda: False)):
         monkeypatch.setattr(obj, name, value)
     assert launch.run_launcher([], env={}) == 0 and not seen["opts"].is_tty and seen["opts"].home_writable
+
+
+def test_run_launcher_snapshot_rw_uses_injected_env(monkeypatch):
+    from unittest.mock import MagicMock
+    from docker_launcher.agy_docker import launch
+    monkeypatch.setenv("AGY_DOCKER_TOKEN_SNAPSHOT_RW", "1")
+    seen, dec = [], MagicMock(kind=launch.DecisionKind.DOCKER, identity=MagicMock(slot="slot1"))
+    for name, res in (("load_docker_config", MagicMock(name_random_bytes=2)), ("evaluate_policy", dec), ("build_docker_argv", ["docker"]), ("_supervise", 0)):
+        monkeypatch.setattr(launch, name, MagicMock(return_value=res))
+    monkeypatch.setattr(launch.token_guard, "create_snapshot", lambda *a, **kw: seen.append(kw["snapshot_rw"]) or MagicMock())
+    assert launch.run_launcher([], env={}) == 0 and seen == [False]
+    assert launch.run_launcher([], env={"AGY_DOCKER_TOKEN_SNAPSHOT_RW": "1"}) == 0 and seen == [False, True]
+
+
+def test_token_guard_rejects_unsafe_ancestors(tmp_path, token_guard):
+    parent = _private_dir(tmp_path / "p")
+    gemini = _private_dir(_private_dir(parent / "slot1") / ".gemini")
+    cli = _private_dir(gemini / "antigravity-cli")
+    _ = (tok := gemini / "jetski-standalone-oauth-token").write_text(json.dumps(_payload(1))), tok.chmod(0o600), (cli / "antigravity-oauth-token").symlink_to(ALIAS_TARGET)
+    assert token_guard.check_slot(SimpleNamespace(slots_root=parent), "slot1") is None
+    parent.chmod(0o777)
+    with pytest.raises(ValueError, match="SLOT_UNSAFE"):
+        token_guard.check_slot(SimpleNamespace(slots_root=parent), "slot1")
+    _ = parent.chmod(0o700), (link_p := tmp_path / "lp").symlink_to(parent)
+    with pytest.raises(ValueError, match="SLOT_UNSAFE"):
+        token_guard.check_slot(SimpleNamespace(slots_root=link_p), "slot1")

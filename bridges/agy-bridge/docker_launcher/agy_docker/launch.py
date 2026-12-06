@@ -209,7 +209,8 @@ def _prepare_guard(
         snap_root = Path(eff_env.get("AGY_DOCKER_TOKEN_SNAPSHOT_ROOT") or (cfg.launch_root / "token-snapshots"))
         snap_root.mkdir(parents=True, exist_ok=True)
         snap_root.chmod(0o700)
-        return token_guard.create_snapshot(decision.slot_home, snap_root), 0
+        rw = eff_env.get("AGY_DOCKER_TOKEN_SNAPSHOT_RW") == "1"
+        return token_guard.create_snapshot(decision.slot_home, snap_root, snapshot_rw=rw), 0
     except ValueError as exc:
         _ = sys.stderr.write(f"agy-docker-launcher REFUSE: {exc}\n")
         return None, 78

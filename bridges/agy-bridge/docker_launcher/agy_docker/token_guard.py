@@ -16,21 +16,32 @@ _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _ALIAS_REL = "../jetski-standalone-oauth-token"
 def _private(st: os.stat_result, directory: bool) -> None:
-    valid = stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode)
-    mode = 0o700 if directory else 0o600
-    if not valid or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != mode:
+    if not (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode)) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != (0o700 if directory else 0o600):
         raise ValueError("SLOT_UNSAFE")
     if not directory and st.st_nlink != 1:
+        raise ValueError("SLOT_UNSAFE")
+def _canonical_slot_path(slot_home: Path) -> Path:
+    path = Path(os.path.abspath(slot_home))
+    if len(path.parts) >= 2 and path.parts[1] in ("var", "tmp") and os.path.islink(f"/{path.parts[1]}"):
+        return Path("/private", *path.parts[1:])
+    return path
+def _ancestor_safe(fd: int, uid: int) -> None:
+    st = os.fstat(fd)
+    sticky_root = st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, uid) or ((st.st_mode & 0o022) != 0 and not sticky_root):
         raise ValueError("SLOT_UNSAFE")
 def open_slot_dir_chain(slot_home: Path) -> tuple[int, int, int]:
     opened: list[int] = []
     try:
-        path = Path(os.path.abspath(slot_home))
+        path = _canonical_slot_path(slot_home)
+        uid = os.geteuid()
         opened.append(os.open(path.anchor, _DIR_FLAGS))
+        _ancestor_safe(opened[0], uid)
         for part in path.parts[1:]:
             child = os.open(part, _DIR_FLAGS, dir_fd=opened[-1])
             os.close(opened.pop())
             opened.append(child)
+            _ancestor_safe(child, uid)
         _private(os.fstat(opened[-1]), True)
         for name in (".gemini", "antigravity-cli"):
             opened.append(os.open(name, _DIR_FLAGS, dir_fd=opened[-1]))
@@ -72,8 +83,7 @@ def _check_entry(entry: os.DirEntry[str], cur_fd: int, seen_alias: bool, top: bo
     if seen_alias and name == "antigravity-oauth-token":
         _check_alias(entry, cur_fd)
         return
-    lower = name.lower()
-    suspicious = name != TOKEN_REL[-1] and ("oauth" in lower or "token" in lower)
+    suspicious = name != TOKEN_REL[-1] and ("oauth" in name.lower() or "token" in name.lower())
     if stat.S_ISLNK(st.st_mode) or suspicious:
         raise ValueError("SLOT_UNSAFE")
     if stat.S_ISDIR(st.st_mode):
@@ -107,8 +117,7 @@ def _checked(slot_home: Path) -> tuple[bytes, dict[str, object]]:
     fds = open_slot_dir_chain(slot_home)
     try:
         check_alias_surface(fds[1], fds[2])
-        raw = read_token_once(fds[1])
-        return raw, validate_token_bytes(raw)
+        return (raw := read_token_once(fds[1])), validate_token_bytes(raw)
     finally:
         for fd in fds:
             os.close(fd)
@@ -122,11 +131,7 @@ class TokenSnapshot:
     def path(self) -> Path:
         return self._paths[1] / "token"
     def mounts(self, container_home: Path) -> tuple[MountSpec, MountSpec]:
-        home = Path(container_home)
-        return (
-            MountSpec(self._paths[0] / ".gemini" / "antigravity-cli", home / ".gemini" / "antigravity-cli", writable=True),
-            MountSpec(self.path, home.joinpath(*TOKEN_REL), writable=self.snapshot_rw),
-        )
+        return (MountSpec(self._paths[0] / ".gemini" / "antigravity-cli", Path(container_home) / ".gemini" / "antigravity-cli", writable=True), MountSpec(self.path, Path(container_home).joinpath(*TOKEN_REL), writable=self.snapshot_rw))
     def cleanup(self) -> None:
         if self._lock_fd < 0:
             return
@@ -139,16 +144,13 @@ class TokenSnapshot:
             shutil.rmtree(self._paths[1])
         finally:
             os.close(self._lock_fd)
-            self._lock_fd = -1
-            self._refresh = None
+            self._lock_fd, self._refresh = -1, None
 def _sweep_one(path: Path) -> None:
     fd = -1
     try:
         fd = os.open(path / ".lock", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
-            return
-        if (st.st_mode & 0o022) != 0:
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o022) != 0:
             return
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
@@ -162,10 +164,9 @@ def _sweep_one(path: Path) -> None:
             os.close(fd)
 def sweep_stale(snapshot_root: Path) -> None:
     for path in Path(snapshot_root).iterdir():
-        match = re.fullmatch(r"snap-([1-9][0-9]*)-.+", path.name)
-        if match is not None and not path.is_symlink() and path.is_dir():
+        if re.fullmatch(r"snap-([1-9][0-9]*)-.+", path.name) is not None and not path.is_symlink() and path.is_dir():
             _sweep_one(path)
-def create_snapshot(slot_home: Path, snapshot_root: Path) -> TokenSnapshot:
+def create_snapshot(slot_home: Path, snapshot_root: Path, *, snapshot_rw: bool | None = None) -> TokenSnapshot:
     raw, parsed = _checked(Path(slot_home))
     root_fd = os.open(snapshot_root, _DIR_FLAGS)
     try:
@@ -181,7 +182,8 @@ def create_snapshot(slot_home: Path, snapshot_root: Path) -> TokenSnapshot:
         with (directory / "token").open("xb") as handle:
             os.chmod(directory / "token", 0o600)
             handle.write(raw)
-        return TokenSnapshot((Path(slot_home), directory), lock_fd, os.environ.get("AGY_DOCKER_TOKEN_SNAPSHOT_RW") == "1", parsed.get("refresh_token"))
+        rw = (os.environ.get("AGY_DOCKER_TOKEN_SNAPSHOT_RW") == "1") if snapshot_rw is None else snapshot_rw
+        return TokenSnapshot((_canonical_slot_path(Path(slot_home)), directory), lock_fd, rw, parsed.get("refresh_token"))
     except BaseException:
         shutil.rmtree(directory)
         if lock_fd >= 0:
@@ -190,9 +192,7 @@ def create_snapshot(slot_home: Path, snapshot_root: Path) -> TokenSnapshot:
 def _slot_home(cfg: object, slot: str) -> Path:
     if slot in (".", "..") or re.fullmatch(r"[A-Za-z0-9._-]{1,32}", slot) is None:
         raise ValueError("SLOT_UNSAFE")
-    homes = getattr(cfg, "slot_homes", ())
-    root = getattr(cfg, "slots_root", getattr(cfg, "slots_dir", None))
-    return Path(homes[slot]) if slot in homes else Path(root) / slot
+    return Path(getattr(cfg, "slot_homes")[slot]) if slot in getattr(cfg, "slot_homes", ()) else Path(getattr(cfg, "slots_root", getattr(cfg, "slots_dir", None))) / slot
 def check_slot(cfg: object, slot: str) -> None:
     _checked(_slot_home(cfg, slot))
 def prepare(cfg: object, slot: str) -> TokenSnapshot:
