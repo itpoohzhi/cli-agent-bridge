@@ -1,11 +1,11 @@
 {
-  "extraPaths": ["tools"],
+  "extraPaths": ["tools", "bridges/agy-bridge"],
   "reportMissingTypeArgument": false,
   "reportOptionalMemberAccess": false,
   "executionEnvironments": [
     {"root": "core", "extraPaths": [".", "tools"]},
     {"root": "scripts", "extraPaths": [".", "tools"]},
-    {"root": ".", "extraPaths": [".", "tools"], "reportImplicitRelativeImport": false,
+    {"root": ".", "extraPaths": [".", "tools", "bridges/agy-bridge"], "reportImplicitRelativeImport": false,
      "reportArgumentType": false, "reportCallIssue": false, "reportOptionalSubscript": false,
      "reportIncompatibleMethodOverride": false, "reportConstantRedefinition": false,
      "reportUninitializedInstanceVariable": false}

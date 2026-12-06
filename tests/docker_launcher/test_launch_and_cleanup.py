@@ -224,6 +224,7 @@ def test_launcher_normal_exit_zero(tmp_path: Path, monkeypatch) -> None:
         assert "readonly" not in mounts[parsed.index(overlay)].split(",")
         alias = Path(overlay["src"]) / "antigravity-cli/antigravity-oauth-token"
         assert alias.is_symlink() and os.readlink(alias) == "../jetski-standalone-oauth-token"
+        assert dec.slot_home is not None
         snapshot = next(m for m in parsed if m.get("dst") == f"{home}/{TOKEN}")
         assert Path(snapshot["src"]).read_bytes() == sanitize_token_bytes((dec.slot_home / TOKEN).read_bytes())
         assert snapshot["src"] != str(dec.slot_home / TOKEN)
@@ -297,3 +298,12 @@ def test_reap_orphan_containers(tmp_path: Path) -> None:
     docker = _fake_docker(tmp_path, f'if [ "$1" = "ps" ]; then cat "{listing}"; exit 0; fi\nexit 0')
     removed = cleanup.reap_orphan_containers(str(docker), timeout_s=5.0)
     assert dead in removed and live not in removed
+
+
+def test_prepare_slot_gemini_prefers_cfg_real_home_over_overridden_home(tmp_path: Path) -> None:
+    slot, real = tmp_path / "slot", tmp_path / "real"
+    _make_slot(slot)
+    (_mkdir(real / ".config/antigravity-account-switch") / "state.json").write_text('{"active_id": "host-other-slot"}\n')
+    decision = type("D", (), {"slot_home": slot, "identity": type("I", (), {"slot": SLOT})})()
+    out = launch._prepare_slot_gemini(decision, {"HOME": str(_mkdir(tmp_path / "agy-home"))}, real_home=real)  # pyright: ignore
+    assert out is not None and launch.shutil.rmtree(out) is None
