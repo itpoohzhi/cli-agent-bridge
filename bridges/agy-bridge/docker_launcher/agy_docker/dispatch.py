@@ -14,6 +14,7 @@ from .contracts import (
     AuditWriteError,
     DecisionKind,
     DockerConfig,
+    FallbackReason,
     PolicyDecision,
     load_docker_config,
 )
@@ -57,8 +58,7 @@ def _child_env(
     """Clean child env: drop caller-supplied input paths, pin identity."""
     child = dict(eff_env)
     _ = child.pop("AGY_INPUT_PATHS_JSON", None)
-    expected = child.get("AGY_DOCKER_EXPECTED_ID", "").strip()
-    child["AGY_DOCKER_EXPECTED_ID"] = expected or decision.identity.digest
+    child["AGY_DOCKER_EXPECTED_ID"] = decision.identity.digest
     child["AGY_DOCKER_REQ_ID"] = req_id
     child["AGY_ISO_SLOT"] = decision.identity.slot
     return child
@@ -97,6 +97,22 @@ def run_dispatch(
             f"agy-docker-dispatch DENY: {decision.reason.value} ({decision.detail})\n"
         )
         return 126
+    expected = eff_env.get("AGY_DOCKER_EXPECTED_ID", "").strip()
+    if expected and expected != decision.identity.digest:
+        try:
+            append_fallback_log(
+                cfg.dispatch_log,
+                reason=FallbackReason.STALE_SELECTION,
+                slot=decision.identity.slot,
+                cwd=str(work_cwd),
+                req_id=req_id,
+            )
+        except (AuditWriteError, OSError):
+            pass
+        _ = sys.stderr.write(
+            "agy-docker-dispatch stale_selection: runtime identity changed\n"
+        )
+        return 75
     if decision.kind is DecisionKind.HOST:
         return _exec_host(cfg, decision, argv, work_cwd, req_id)
     return _exec_docker(cfg, decision, argv, eff_env, req_id)

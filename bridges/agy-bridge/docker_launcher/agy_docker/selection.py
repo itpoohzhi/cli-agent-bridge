@@ -22,7 +22,8 @@ from .contracts import DockerConfig, FallbackReason, RuntimeIdentity, SlotSnapsh
 _SLOT_NAME_RE = re.compile(r"[A-Za-z0-9._-]+")
 _TOKEN_REL: tuple[str, ...] = (".gemini", "jetski-standalone-oauth-token")
 _GENERATION_NAME = ".slot-generation"
-_GENERATION_CHARS = 64
+_GENERATION_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_MAX_SLOT_NAME = 32
 _CONFIG_DIGEST_CHARS = 12
 _IDENTITY_DIGEST_CHARS = 16
 
@@ -45,14 +46,14 @@ def _is_off(raw: str) -> bool:
 
 
 def _is_safe_name(raw: str) -> bool:
-    if raw in {".", ".."}:
+    if raw in {".", ".."} or not (1 <= len(raw) <= _MAX_SLOT_NAME):
         return False
     return _SLOT_NAME_RE.fullmatch(raw) is not None
 
 
 def _slot_dir_reason(slot_dir: Path) -> FallbackReason:
     """A slot dir must be a real, private (0o700) directory owned by the caller."""
-    if slot_dir.is_symlink():
+    if slot_dir.is_symlink() or (slot_dir / ".gemini").is_symlink():
         return FallbackReason.SLOT_UNSAFE
     try:
         st = slot_dir.stat()
@@ -86,15 +87,15 @@ def _token_reason(token: Path, host_token_path: Path | None) -> FallbackReason:
 
 
 def _read_generation(slot_dir: Path) -> str:
-    """Read the non-secret generation marker; absent/unreadable means ``0``."""
+    """Read the non-secret generation marker; absent/unreadable/invalid means ``0``."""
     path = slot_dir / _GENERATION_NAME
     try:
         if path.is_symlink() or not path.is_file():
             return "0"
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return "0"
-    return text[:_GENERATION_CHARS].strip() or "0"
+    return text if _GENERATION_RE.fullmatch(text) is not None else "0"
 
 
 def read_slot_snapshot(cfg: DockerConfig, host_token_path: Path | None = None) -> SlotSnapshot:

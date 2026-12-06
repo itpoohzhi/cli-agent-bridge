@@ -21,6 +21,14 @@ from .paths import classify_cwd, parse_add_dirs, validate_add_dirs
 from .selection import build_runtime_identity, read_slot_snapshot
 
 
+def _safe_resolve(cwd: Path) -> Path | None:
+    """resolve() may raise (symlink loops, EACCES); never let it escape."""
+    try:
+        return cwd.resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
 def _host_decision(
     cfg: DockerConfig,
     snap: SlotSnapshot,
@@ -73,13 +81,17 @@ def _preflight(
 ) -> tuple[PolicyDecision | None, list[str]]:
     """Ordered gates 1-5; returns an early decision or the raw add-dirs."""
     if cfg.mode == "off":
-        return _host_decision(cfg, snap, req_cwd, FallbackReason.MODE_OFF, "AGY_DOCKER_MODE=off"), []
+        early = _host_decision(cfg, snap, req_cwd, FallbackReason.MODE_OFF, "AGY_DOCKER_MODE=off")
+        return early, []
     if snap.deny:
         return _deny_decision(cfg, snap, req_cwd, snap.error_reason, "unsafe_or_invalid_slot"), []
     if snap.error_reason is not FallbackReason.NONE:
         return _host_decision(cfg, snap, req_cwd, snap.error_reason, snap.error_reason.value), []
     if not cfg.image:
-        return _host_decision(cfg, snap, req_cwd, FallbackReason.IMAGE_UNCONFIGURED, "missing_docker_image"), []
+        early = _host_decision(
+            cfg, snap, req_cwd, FallbackReason.IMAGE_UNCONFIGURED, "missing_docker_image"
+        )
+        return early, []
     raw_add_dirs, add_err = parse_add_dirs(argv)
     if add_err is not None:
         return _deny_decision(cfg, snap, req_cwd, FallbackReason.UNSAFE_ADD_DIR, add_err), []
@@ -94,7 +106,9 @@ def evaluate_policy(
 ) -> PolicyDecision:
     """Evaluate the dispatch policy for ``cwd``/``argv`` under ``cfg``."""
     snap = snapshot if snapshot is not None else read_slot_snapshot(cfg)
-    req_cwd = cwd.resolve()
+    req_cwd = _safe_resolve(cwd)
+    if req_cwd is None:
+        return _deny_decision(cfg, snap, cwd, FallbackReason.CWD_INELIGIBLE, "cwd_resolve_failed")
     early, raw_add_dirs = _preflight(cfg, snap, req_cwd, argv)
     if early is not None:
         return early
@@ -106,7 +120,10 @@ def evaluate_policy(
     add_mounts, val_err = validate_add_dirs(cfg, raw_add_dirs, mount_root, writable)
     if val_err is not None:
         return _deny_decision(cfg, snap, req_cwd, FallbackReason.UNSAFE_ADD_DIR, val_err)
-    assert snap.slot_dir is not None
+    if snap.slot_dir is None:
+        return _deny_decision(
+            cfg, snap, req_cwd, FallbackReason.SLOT_UNPROVISIONED, "missing_slot_dir"
+        )
     mounts = (MountSpec(mount_root, mount_root, writable), *add_mounts)
     conv_dir = snap.slot_dir / ".gemini" / "antigravity-cli" / "conversations"
     brain_dir = snap.slot_dir / ".gemini" / "antigravity-cli" / "brain"

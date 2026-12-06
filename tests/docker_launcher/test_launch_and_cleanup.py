@@ -231,6 +231,13 @@ def test_container_name_is_safe() -> None:
     assert "4321" in name and SLOT in name
     long = cleanup.make_container_name("../" + "x" * 200, 7)
     assert len(long) <= 63 and "/" not in long
+    n1 = cleanup.make_container_name("a" * 80, 4242)
+    n2 = cleanup.make_container_name("a" * 80, 4242)
+    assert n1 != n2
+    for uniq in (n1, n2):
+        assert len(uniq) <= 63 and "-4242-" in uniq
+        assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", uniq)
+        assert re.search(r"[-_.][0-9a-fA-F]{4,}$", uniq)
 
 
 def test_remove_container_missing_is_success(tmp_path: Path) -> None:

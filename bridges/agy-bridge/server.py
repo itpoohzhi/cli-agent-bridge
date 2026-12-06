@@ -5466,7 +5466,7 @@ class Run:
         if self.run_cid and not _cid_acquire(self.run_cid, self.turn_id):
             plan.anchored = False
             plan.reason = "cid_busy"
-        merged_env = {**rt.extra_env, **(dict(extra_env) if extra_env else {})} if rt.extra_env else extra_env
+        merged_env = {**(dict(extra_env) if extra_env else {}), **rt.extra_env} if rt.extra_env else extra_env
         launch_env = _launch_env(zero_canon=zero_canon, req_id=req_id, extra_env=merged_env)
         self.stdin_line = prepare_run_lossless_state(
             self, prompt, head_pruning_enabled=AGY_BRIDGE_ENABLE_HEAD_PRUNING,

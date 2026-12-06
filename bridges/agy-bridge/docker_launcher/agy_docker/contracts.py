@@ -6,6 +6,8 @@ import json
 import math
 import os
 import pwd
+import re
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -16,6 +18,7 @@ _MIN_DURATION_S: float = 0.01
 _MAX_DURATION_S: float = 600.0
 _MIN_NAME_BYTES: int = 1
 _MAX_NAME_BYTES: int = 32
+_IMAGE_RE = re.compile(r"[A-Za-z0-9._/:@-]+")
 
 
 class DecisionKind(str, Enum):
@@ -160,17 +163,28 @@ def _name_bytes(src: Mapping[str, str], key: str, default: int) -> int:
     return min(max(value, _MIN_NAME_BYTES), _MAX_NAME_BYTES)
 
 
+def _valid_image(value: str) -> str:
+    """Only docker-safe image references; never an option-looking token."""
+    text = value.strip()
+    if not text or text.startswith("-") or _IMAGE_RE.fullmatch(text) is None:
+        return ""
+    return text
+
+
 def _image(src: Mapping[str, str], launch_root: Path) -> str:
     direct = src.get("AGY_DOCKER_IMAGE", "").strip()
     if direct:
-        return direct
+        return _valid_image(direct)
+    marker = launch_root / "image-id"
     try:
-        marker = launch_root / "image-id"
-        if marker.is_file():
-            return marker.read_text(encoding="utf-8").strip()
+        info = marker.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            return ""
+        if info.st_uid != os.getuid() or (info.st_mode & 0o022) != 0:
+            return ""
+        return _valid_image(marker.read_text(encoding="utf-8"))
     except (OSError, UnicodeError):
         return ""
-    return ""
 
 
 def _extra_deny_roots(src: Mapping[str, str]) -> tuple[Path, ...]:
@@ -209,7 +223,8 @@ def load_docker_config(env: Mapping[str, str] | None = None) -> DockerConfig:
     launch_root = _path(eff_env, "AGY_LAUNCH_ROOT", home / ".config/agy-launch")
     workspace = _path(eff_env, "AGY_WORKSPACE", bridge_root / "workspace")
     sandbox_dir = _path(eff_env, "AGY_DOCKER_SANDBOX", workspace / "sandbox")
-    mode_raw = _text(eff_env, "AGY_DOCKER_MODE", "auto")
+    mode_norm = _text(eff_env, "AGY_DOCKER_MODE", "auto").strip().lower()
+    mode = "auto" if mode_norm == "auto" else "off"
     return DockerConfig(
         bridge_root=bridge_root,
         real_home=home,
@@ -221,7 +236,7 @@ def load_docker_config(env: Mapping[str, str] | None = None) -> DockerConfig:
         dispatch_log=_path(
             eff_env, "AGY_DOCKER_DISPATCH_LOG", launch_root / "docker-dispatch.log"
         ),
-        mode=mode_raw if mode_raw in {"auto", "off"} else "auto",
+        mode=mode,
         launcher_bin=_path(eff_env, "AGY_DOCKER_LAUNCHER", launch_root / "agy-docker-launcher"),
         host_cli=_path(eff_env, "AGY_HOST_CLI", launch_root / "agy-cli.sh"),
         docker_bin=_text(eff_env, "AGY_DOCKER_BIN", "docker"),

@@ -131,14 +131,15 @@ def build_docker_argv(
 
 def _install_handlers(
     cfg: DockerConfig,
-    proc: subprocess.Popen[bytes],
+    proc_box: list[subprocess.Popen[bytes] | None],
     name: str,
     state: _SignalState,
 ) -> dict[int, _PrevHandler]:
     def handler(signum: int, _frame: FrameType | None) -> None:
         state.terminated = True
         state.sigterm = state.sigterm or signum == signal.SIGTERM
-        if proc.poll() is None:
+        proc = proc_box[0]
+        if proc is not None and proc.poll() is None:
             proc.terminate()
         _ = remove_container_bounded(
             cfg.docker_bin,
@@ -172,15 +173,21 @@ def _reap(proc: subprocess.Popen[bytes], cfg: DockerConfig, name: str) -> None:
 
 def _supervise(cfg: DockerConfig, docker_cmd: Sequence[str], name: str) -> int:
     """Run docker as a child and guarantee no zombie or orphan container."""
-    proc = subprocess.Popen(list(docker_cmd))
     state = _SignalState()
-    previous = _install_handlers(cfg, proc, name, state)
+    proc_box: list[subprocess.Popen[bytes] | None] = [None]
+    previous = _install_handlers(cfg, proc_box, name, state)
     try:
-        _ = proc.wait()
+        started = subprocess.Popen(list(docker_cmd))
+        proc_box[0] = started
+        _ = started.wait()
     finally:
         _restore_handlers(previous)
-        if state.terminated or proc.poll() is None:
+        proc = proc_box[0]
+        if proc is not None and (state.terminated or proc.poll() is None):
             _reap(proc, cfg, name)
+    proc = proc_box[0]
+    if proc is None:
+        return 1
     code = proc.returncode
     if state.sigterm:
         return 143

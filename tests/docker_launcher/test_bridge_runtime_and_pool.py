@@ -7,6 +7,7 @@ import dataclasses
 import importlib
 import inspect
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -169,6 +170,11 @@ def test_host_dirs(env: dict[str, str]) -> None:
         assert _pick(ctx, "allow_host_checkpoint") is True
         assert Path(_pick(ctx, "conv_dir")).resolve() == base / "conversations"
         assert Path(_pick(ctx, "brain_dir")).resolve() == base / "brain"
+        extra = _pick(ctx, "extra_env") or {}
+        if script == "agy-docker-dispatch.sh":
+            assert "AGY_DOCKER_EXPECTED_ID" in extra
+        else:
+            assert extra == {}
 
 
 def test_docker_dirs(env: dict[str, str]) -> None:
@@ -192,6 +198,27 @@ def test_docker_dirs(env: dict[str, str]) -> None:
             assert eff == (ws / "sandbox").resolve()
         else:
             assert eff == zc.resolve()
+
+
+def test_server_extra_env_cannot_override_expected_id(env: dict[str, str]) -> None:
+    """Caller extra_env can never wipe the pinned digest (P2-F-002)."""
+    _provision(env, "slotA", 1)
+    _select(env, "slotA")
+    ws = Path(env["AGY_WORKSPACE"]).resolve()
+    rt = _fill(dsr.resolve_turn_runtime, _values(env, "agy-docker-dispatch.sh", ws))
+    extra = _pick(rt, "extra_env") or {}
+    pinned = extra["AGY_DOCKER_EXPECTED_ID"]
+    assert pinned
+    caller = {"AGY_DOCKER_EXPECTED_ID": "", "AGY_CALLER_FLAG": "1"}
+    merged = {**(dict(caller) if caller else {}), **extra}
+    assert merged["AGY_DOCKER_EXPECTED_ID"] == pinned
+    assert merged["AGY_CALLER_FLAG"] == "1"
+    src = (_BRIDGE / "server.py").read_text(encoding="utf-8")
+    flat = " ".join(src[src.index("resolve_turn_runtime") :].split())
+    hit = re.search(r"\*\*\s*\w+\.extra_env", flat)
+    assert hit is not None, "server.py must spread runtime extra_env"
+    head = flat[max(0, hit.start() - 240) : hit.start()]
+    assert re.search(r"\*\*\s*\(?\s*(dict\(\s*)?extra_env\b", head)
 
 
 def test_scope_session_profile(env: dict[str, str]) -> None:

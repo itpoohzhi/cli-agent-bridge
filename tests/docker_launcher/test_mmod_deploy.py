@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 
 def _find_root() -> Path:
     for cand in Path(__file__).resolve().parents:
@@ -92,6 +94,22 @@ def test_deploy_preserves_runtime_state(tmp_path: Path) -> None:
     assert module.stat().st_mode & 0o777 == 0o600
     (dst / "dispatch_main.py").write_text("tampered\n", encoding="utf-8")
     assert deploy.verify_deploy_parity(src, dst) == ["dispatch_main.py"]
+
+
+def test_deploy_and_parity_fail_on_incomplete_source(tmp_path: Path) -> None:
+    """Empty/partial sources raise DeployParityError instead of no-oping."""
+    dst = _target(tmp_path)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    partial = _source(tmp_path / "partial")
+    (partial / "agy-docker-dispatch.sh").unlink()
+    for src in (empty, partial):
+        with pytest.raises(deploy.DeployParityError):
+            deploy.deploy_launcher(src, dst)
+        with pytest.raises(deploy.DeployParityError):
+            deploy.verify_deploy_parity(src, dst)
+    kept = (dst / "agy-docker-dispatch.sh").read_text(encoding="utf-8")
+    assert kept == "old dispatch\n"
 
 
 def test_mmod_module_line_budgets() -> None:

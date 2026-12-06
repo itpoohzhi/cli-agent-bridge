@@ -138,7 +138,9 @@ def resolve_turn_runtime(
             req.work_dir, None, None, False, {},
         )
     conv, brain = _host_dirs(req)
-    extra = {"AGY_DOCKER_REQ_ID": req.req_id} if req.req_id else {}
+    extra = {"AGY_DOCKER_EXPECTED_ID": dec.identity.digest}
+    if req.req_id:
+        extra["AGY_DOCKER_REQ_ID"] = req.req_id
     return TurnRuntimeContext(
         "host", dec.reason.value, "off", dec.identity.slot_sig, dec.identity.digest,
         req.work_dir, conv, brain, True, extra,

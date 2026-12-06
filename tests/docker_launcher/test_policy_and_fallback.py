@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 from pathlib import Path
@@ -48,10 +49,9 @@ def _slot_dirs(cfg: object, root: Path, home: Path, bridge: Path, launch: Path) 
     bases = [bridge, launch, home, root, home / ".gemini", home / ".config/agy-launch"]
     out = [b / "docker-slots" / SLOT for b in bases]
     out += [bridge / "slots" / SLOT, launch / "slots" / SLOT]
-    for name in getattr(cfg, "__dataclass_fields__", {}):
-        value = getattr(cfg, name)
-        if isinstance(value, Path) and "slots" in name:
-            out.append(value if value.name == SLOT else value / SLOT)
+    fields = getattr(cfg, "__dataclass_fields__", {})
+    out += [v if v.name == SLOT else v / SLOT for n in fields
+            for v in [getattr(cfg, n)] if isinstance(v, Path) and "slots" in n]
     return out
 
 
@@ -60,10 +60,9 @@ def _setup_env(tmp_path: Path) -> dict[str, str]:
     home, bridge, launch = (_mkdir(root / n) for n in ("home", "bridge", "launch"))
     _mkdir(bridge / "workspace")
     for rel in ("Desktop", ".gemini"):
-        host_token = home / rel / TOKEN_NAME
-        _mkdir(host_token.parent)
-        host_token.write_text("HOST-SECRET\n")
-        host_token.chmod(0o600)
+        _mkdir(home / rel)
+        (home / rel / TOKEN_NAME).write_text("HOST-SECRET\n")
+        (home / rel / TOKEN_NAME).chmod(0o600)
     host_cli = root / "host-cli"
     host_cli.write_text("#!/bin/sh\nexit 0\n")
     host_cli.chmod(0o700)
@@ -86,11 +85,9 @@ def _setup_env(tmp_path: Path) -> dict[str, str]:
 
 
 def _workspace(cfg: object, env: dict[str, str]) -> Path:
-    for name in getattr(cfg, "__dataclass_fields__", {}):
-        value = getattr(cfg, name)
-        if isinstance(value, Path) and value.name == "workspace":
-            return value.resolve()
-    return Path(env["AGY_BRIDGE_ROOT"]) / "workspace"
+    vals = [getattr(cfg, n) for n in getattr(cfg, "__dataclass_fields__", {})]
+    hits = [v for v in vals if isinstance(v, Path) and v.name == "workspace"]
+    return hits[0].resolve() if hits else Path(env["AGY_BRIDGE_ROOT"]) / "workspace"
 
 
 def _write_cli_slot(env: dict[str, str], text: str | None) -> None:
@@ -104,11 +101,8 @@ def _write_cli_slot(env: dict[str, str], text: str | None) -> None:
 
 
 def _zc_hits(ws: Path) -> list[Path]:
-    return [
-        ws / "runtime" / "agy-zc-static-cwd",
-        ws / "runtime" / "agy-zc-cwd" / "turn-1",
-        ws / "runtime" / "agy-zc-cwd" / "turn-2",
-    ]
+    rt = ws / "runtime"
+    return [rt / "agy-zc-static-cwd", rt / "agy-zc-cwd/turn-1", rt / "agy-zc-cwd/turn-2"]
 
 
 @pytest.mark.parametrize("index", [0, -1])
@@ -281,3 +275,63 @@ def test_dispatch_docker_scrubs_child_env(tmp_path: Path, monkeypatch) -> None:
     assert "AGY_INPUT_PATHS_JSON" not in child
     expected = policy.evaluate_policy(cfg, repo, ["--help"]).identity.digest
     assert child["AGY_DOCKER_EXPECTED_ID"] == expected
+
+
+def test_git_core_worktree_and_gitdir_file_denied(tmp_path: Path) -> None:
+    env = _setup_env(tmp_path)
+    cfg = load_docker_config(env)
+    repo = _git_init(_mkdir(tmp_path.resolve() / "parent/repo"))
+    subprocess.run(["git", "-C", str(repo), "config", "core.worktree", ".."], check=True)
+    assert policy.evaluate_policy(cfg, repo, []).kind is DecisionKind.DENY
+    fake = _mkdir(repo.parent / "fake_wt")
+    (fake / ".git").write_text("gitdir: ../repo/.git\n")
+    assert policy.evaluate_policy(cfg, fake, []).kind is not DecisionKind.DOCKER
+
+
+def test_sandbox_symlink_to_runtime_denied(tmp_path: Path) -> None:
+    env = _setup_env(tmp_path)
+    cfg = load_docker_config(env)
+    ws = _workspace(cfg, env)
+    target = _mkdir(ws / "runtime" / "agy-home-x")
+    shutil.rmtree(cfg.sandbox_dir, ignore_errors=True)
+    cfg.sandbox_dir.symlink_to(target, target_is_directory=True)
+    dec = policy.evaluate_policy(cfg, ws, [])
+    assert dec.kind is DecisionKind.DENY and dec.detail == "sandbox_unsafe"
+
+
+def test_workspace_unknown_subdir_denied(tmp_path: Path) -> None:
+    env = _setup_env(tmp_path)
+    cfg = load_docker_config(env)
+    sub = _mkdir(_workspace(cfg, env) / "runtime" / "agy-home-1")
+    assert policy.evaluate_policy(cfg, sub, []).kind is DecisionKind.DENY
+
+
+@pytest.mark.parametrize("mode", ["OFF", "Off", "0", "false", "bogus"])
+def test_mode_off_case_insensitive_and_unknown_fail_closed(
+    tmp_path: Path, mode: str
+) -> None:
+    env = _setup_env(tmp_path)
+    env["AGY_DOCKER_MODE"] = mode
+    cfg = load_docker_config(env)
+    assert cfg.mode == "off"
+    dec = policy.evaluate_policy(cfg, _workspace(cfg, env), [])
+    assert dec.kind is DecisionKind.HOST
+    assert dec.reason is FallbackReason.MODE_OFF
+
+
+def test_dispatch_rejects_stale_expected_id_on_host_and_docker_flip(
+    tmp_path: Path, monkeypatch
+) -> None:
+    env = _setup_env(tmp_path)
+    ws = _workspace(load_docker_config(env), env)
+
+    def _boom(*_a: object, **_k: object) -> None:
+        raise AssertionError("stale expected id must not exec")
+
+    monkeypatch.setattr(dispatch.os, "execv", _boom)
+    monkeypatch.setattr(dispatch.os, "execve", _boom)
+    env["AGY_DOCKER_EXPECTED_ID"] = "stale-host-id"
+    assert dispatch.run_dispatch([], cwd=ws, env=env) == 75
+    env["AGY_DOCKER_MODE"] = "off"
+    env["AGY_DOCKER_EXPECTED_ID"] = "stale-docker-id"
+    assert dispatch.run_dispatch([], cwd=ws, env=env) == 75

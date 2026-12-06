@@ -13,13 +13,17 @@ import subprocess
 import time
 
 _SLOT_STRIP_RE = re.compile(r"[^a-zA-Z0-9_.-]")
+_MAX_NAME_LEN = 63
+_NAME_PREFIX = "agy-iso-"
 
 
 def make_container_name(slot: str, pid: int, random_bytes: int = 6) -> str:
-    """Build a collision-resistant, docker-safe container name (<=63 chars)."""
+    """Build a collision-resistant, docker-safe name; the pid+random tail is never cut."""
     clean_slot = _SLOT_STRIP_RE.sub("", slot)
-    suffix = secrets.token_hex(max(4, random_bytes))
-    return f"agy-iso-{clean_slot}-{pid}-{suffix}"[:63]
+    suffix = secrets.token_hex(max(1, random_bytes))
+    tail = f"-{pid}-{suffix}"
+    budget = max(1, _MAX_NAME_LEN - len(_NAME_PREFIX) - len(tail))
+    return f"{_NAME_PREFIX}{clean_slot[:budget]}{tail}"
 
 
 def remove_container_bounded(
@@ -85,7 +89,11 @@ def _parse_ps_line(line: str) -> tuple[str | None, int | None]:
 
 
 def reap_orphan_containers(docker_bin: str, *, timeout_s: float = 5.0) -> list[str]:
-    """Remove managed containers whose owner pid is gone; never raise."""
+    """Remove managed containers whose owner pid is gone; one overall deadline."""
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        return []
     try:
         proc = subprocess.run(
             [
@@ -99,7 +107,7 @@ def reap_orphan_containers(docker_bin: str, *, timeout_s: float = 5.0) -> list[s
             ],
             capture_output=True,
             text=True,
-            timeout=timeout_s,
+            timeout=remaining,
             check=False,
         )
     except (subprocess.TimeoutExpired, OSError):
@@ -108,11 +116,14 @@ def reap_orphan_containers(docker_bin: str, *, timeout_s: float = 5.0) -> list[s
         return []
     removed: list[str] = []
     for line in (proc.stdout or "").splitlines():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            break
         name, owner_pid = _parse_ps_line(line)
         if name is None or owner_pid is None:
             continue
         if _pid_alive(owner_pid):
             continue
-        if remove_container_bounded(docker_bin, name, timeout_s=timeout_s):
+        if remove_container_bounded(docker_bin, name, timeout_s=remaining):
             removed.append(name)
     return removed
