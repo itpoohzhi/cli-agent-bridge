@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+# pyright: reportAny=false, reportExplicitAny=false
+
 import logging
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -10,6 +12,7 @@ from typing import Any, cast
 
 from adapters.stdio_resident_runtime import DEFAULT_HEARTBEAT_S, build_turn_request_from_ctx
 from core.backend_adapter import StreamSink, TurnContext, TurnResult
+from core.exec_profile_resident import build_trusted_execution_trust
 from core.resident_canonical import thaw_frozen_value
 from core.runtime_env import stdio_usage_contract_enabled
 from core.stdio_resident.bridge_proxy_payload import build_toolless_zc_proxy_options
@@ -191,7 +194,7 @@ def _rebind_tool_turn_slot(
     if bridge is None or not result.tool_calls:
         return
     slot_ref = committed_slots[-1] if committed_slots else request.get("_committed_slot")
-    if not (isinstance(slot_ref, tuple) and len(slot_ref) == 2):
+    if not (isinstance(slot_ref, tuple) and len(cast(tuple[object, ...], slot_ref)) == 2):
         return
     runtime = getattr(adapter, "_runtime", None)
     rebind = getattr(runtime, "rebind_assistant_item", None) or getattr(adapter, "rebind_assistant_item", None)
@@ -215,7 +218,7 @@ def _attach_p12_resident_cancel(request: dict[str, Any], ctx: TurnContext) -> No
             tctx = {}
             request["turn_context"] = tctx
         if isinstance(tctx, dict):
-            tctx.setdefault("_register_pgid", ctx.register_pgid)
+            cast(dict[str, Any], tctx).setdefault("_register_pgid", ctx.register_pgid)
 
 
 def execute_stdio_turn(adapter: Any, protocol: str, ctx: TurnContext, sse_writer: StreamSink | None) -> TurnResult:
@@ -238,7 +241,7 @@ def execute_stdio_turn(adapter: Any, protocol: str, ctx: TurnContext, sse_writer
         request["_terminal_validator"] = validator
     if keepalive:
         request["_keepalive"] = keepalive
-    execute_chat = partial(adapter.execute_chat, trusted_owner_hash=ctx.owner_hash, trusted_identity=getattr(ctx, "resident_identity", None))
+    execute_chat = partial(adapter.execute_chat, trusted_owner_hash=ctx.owner_hash, trusted_identity=build_trusted_execution_trust(getattr(ctx, "resident_identity", None), handler))
     proxy_opts = build_toolless_zc_proxy_options(ctx, profile)
     routed = execute_routed_turn_result(
         execute_chat, protocol, request, routed_writer, headers=hdr_map, proxy_options=proxy_opts
