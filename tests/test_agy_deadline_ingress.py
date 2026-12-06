@@ -18,7 +18,7 @@ def _ensure_import_paths() -> None:
     for candidate in (REPO_ROOT, AGY_BRIDGE_DIR):
         path_str = str(candidate)
         if path_str not in sys.path:
-            sys.path.insert(0, path_str)
+            sys.path.append(path_str)
 
 
 def _import_module(name: str) -> ModuleType:

@@ -10,8 +10,9 @@ import pytest
 
 _ROOT = Path(__file__).resolve().parents[1]
 _BRIDGE = _ROOT / "bridges" / "agy-bridge"
-for _path in (_BRIDGE, _BRIDGE / "src"):
-    sys.path.insert(0, str(_path))
+for _path in (_ROOT, _BRIDGE, _BRIDGE / "src"):
+    if str(_path) not in sys.path:
+        sys.path.append(str(_path))
 
 _effort = importlib.import_module("agy_runtime.effort_capability")
 

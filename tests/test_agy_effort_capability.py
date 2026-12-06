@@ -19,9 +19,9 @@ _FALLBACK_ENVS = (
     "EFFORT_REJECT_FALLBACK_ENABLED",
 )
 _VAR_KINDS = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-for _path in (str(AGY_BRIDGE_DIR), str(REPO_ROOT)):
+for _path in (str(REPO_ROOT), str(AGY_BRIDGE_DIR)):
     if _path not in sys.path:
-        sys.path.insert(0, _path)
+        sys.path.append(_path)
 
 
 def _import_server_mod():

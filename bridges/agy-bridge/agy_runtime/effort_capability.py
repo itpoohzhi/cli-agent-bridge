@@ -128,20 +128,19 @@ def _enabled(value: object) -> bool:
     )
 
 
+def _headers_enabled(ctx_or_outcome: object) -> bool:
+    configured = ctx_or_outcome.get("expose_effort_headers", True) if isinstance(ctx_or_outcome, Mapping) else getattr(ctx_or_outcome, "expose_effort_headers", True)
+    env_value = os.getenv("AGY_BRIDGE_EXPOSE_EFFORT_HEADERS")
+    return _enabled(env_value if env_value is not None else configured)
+
+
 def response_headers(ctx_or_outcome: object, client_host: str = "127.0.0.1") -> dict[str, str]:
-    if client_host not in ("127.0.0.1", "::1"):
+    if ctx_or_outcome is None or client_host not in ("127.0.0.1", "::1"):
         return {}
     fields = _mapping_fields(ctx_or_outcome)
-    if fields is None and isinstance(ctx_or_outcome, Mapping):
-        if not (ctx_or_outcome.get("effort_telemetry") or ctx_or_outcome.get("outcome")):
-            return {}
-    configured = (
-        ctx_or_outcome.get("expose_effort_headers", True)
-        if isinstance(ctx_or_outcome, Mapping)
-        else getattr(ctx_or_outcome, "expose_effort_headers", True)
-    )
-    env_value = os.getenv("AGY_BRIDGE_EXPOSE_EFFORT_HEADERS")
-    if not _enabled(env_value if env_value is not None else configured):
+    if fields is None and isinstance(ctx_or_outcome, Mapping) and not (ctx_or_outcome.get("effort_telemetry") or ctx_or_outcome.get("outcome")):
+        return {}
+    if not _headers_enabled(ctx_or_outcome):
         return {}
     if fields is not None:
         return {f"X-{key.replace('_', '-').title()}": value for key, value in fields.items()}

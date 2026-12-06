@@ -92,29 +92,32 @@ def _network_flags(cfg: DockerConfig) -> list[str]:
     return flags
 
 
+@dataclass(frozen=True, slots=True)
+class DockerArgvOptions:
+    """Optional container argv flags beyond core policy/command."""
+
+    is_tty: bool = False
+    extra_mounts: Sequence[MountSpec] = ()
+    home_writable: bool = True
+
+
 def build_docker_argv(
     cfg: DockerConfig,
     decision: PolicyDecision,
     container_name: str,
     cli_argv: Sequence[str],
-    *,
-    is_tty: bool = False,
-    extra_mounts: Sequence[MountSpec] = (),
-    home_writable: bool = True,
+    opts: DockerArgvOptions = DockerArgvOptions(),
 ) -> list[str]:
     """Assemble the read-only, cap-dropped docker argv for one CLI run."""
     _reject_unsafe_path(cfg.container_home)
     cmd = _base_flags(cfg, decision, container_name)
-    if is_tty:
+    if opts.is_tty:
         cmd += ["--tty", "--env", "TERM"]
     cmd += _label_flags(decision)
     if decision.slot_home is not None:
         _reject_unsafe_path(str(decision.slot_home))
-        home = MountSpec(decision.slot_home, Path(cfg.container_home), home_writable)
-        cmd += _mount_flag(home)
-    for mount in decision.mounts:
-        cmd += _mount_flag(mount)
-    for mount in extra_mounts:
+        cmd += _mount_flag(MountSpec(decision.slot_home, Path(cfg.container_home), opts.home_writable))
+    for mount in (*decision.mounts, *opts.extra_mounts):
         cmd += _mount_flag(mount)
     cmd += _network_flags(cfg)
     cmd += [cfg.image, *cli_argv]
@@ -237,8 +240,8 @@ def run_launcher(argv: Sequence[str], *, cwd: Path | None = None, env: Mapping[s
         if decision.effective_cwd == cfg.sandbox_dir.resolve():
             decision.effective_cwd.mkdir(parents=True, exist_ok=True)
         cmd = build_docker_argv(
-            cfg, decision, (name := make_container_name(decision.identity.slot, os.getpid(), cfg.name_random_bytes)), argv, is_tty=sys.stdin.isatty() and sys.stdout.isatty(),
-            extra_mounts=extra_mounts, home_writable=home_writable)
+            cfg, decision, (name := make_container_name(decision.identity.slot, os.getpid(), cfg.name_random_bytes)), argv,
+            DockerArgvOptions(is_tty=sys.stdin.isatty() and sys.stdout.isatty(), extra_mounts=extra_mounts, home_writable=home_writable))
         return _supervise(cfg, cmd, name)
     finally:
         if snap is not None:

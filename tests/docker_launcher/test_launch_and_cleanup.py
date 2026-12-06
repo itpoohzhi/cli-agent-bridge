@@ -144,7 +144,7 @@ def test_build_docker_argv_is_hardened(tmp_path: Path) -> None:
     repo = _mkdir(Path(env["AGY_REAL_HOME"]) / "projects/repo")
     _git_init(repo)
     dec = evaluate_policy(cfg, repo, [])
-    cmd = launch.build_docker_argv(cfg, dec, "agy-name", ["--help"], is_tty=False)
+    cmd = launch.build_docker_argv(cfg, dec, "agy-name", ["--help"], launch.DockerArgvOptions(is_tty=False))
     assert cmd[:2] == [cfg.docker_bin, "run"]
     for flag in ("--rm", "--init", "--read-only", "--tmpfs", "--pull=never"):
         assert flag in cmd

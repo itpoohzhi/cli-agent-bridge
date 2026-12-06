@@ -142,25 +142,30 @@ def test_new_prod_function_budgets() -> None:
     assert not violations, "Function budget violations:\n" + "\n".join(violations)
 
 
+def _i3_node_violations(rel: str, node: ast.AST) -> list[str]:
+    violations: list[str] = []
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            if set(alias.name.split(".")) & FORBIDDEN_I3_NAMES:
+                violations.append(f"{rel}:{node.lineno}: import {alias.name}")
+    elif isinstance(node, ast.ImportFrom):
+        mod = node.module or ""
+        if set(mod.split(".")) & FORBIDDEN_I3_NAMES:
+            violations.append(f"{rel}:{node.lineno}: from {mod} import ...")
+        for alias in node.names:
+            if alias.name in FORBIDDEN_I3_NAMES or (mod == "os" and alias.name == "environ"):
+                violations.append(f"{rel}:{node.lineno}: from {mod} import {alias.name}")
+    elif isinstance(node, ast.Attribute):
+        if isinstance(node.value, ast.Name) and node.value.id == "os" and node.attr == "environ":
+            violations.append(f"{rel}:{node.lineno}: os.environ")
+    return violations
+
+
 def test_i3_forbidden_imports_in_core() -> None:
     violations: list[str] = []
     for rel in I3_PURE_MODULES:
-        tree = _parse_module(rel)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if set(alias.name.split(".")) & FORBIDDEN_I3_NAMES:
-                        violations.append(f"{rel}:{node.lineno}: import {alias.name}")
-            elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
-                if set(mod.split(".")) & FORBIDDEN_I3_NAMES:
-                    violations.append(f"{rel}:{node.lineno}: from {mod} import ...")
-                for alias in node.names:
-                    if alias.name in FORBIDDEN_I3_NAMES or (mod == "os" and alias.name == "environ"):
-                        violations.append(f"{rel}:{node.lineno}: from {mod} import {alias.name}")
-            elif isinstance(node, ast.Attribute):
-                if isinstance(node.value, ast.Name) and node.value.id == "os" and node.attr == "environ":
-                    violations.append(f"{rel}:{node.lineno}: os.environ")
+        for node in ast.walk(_parse_module(rel)):
+            violations.extend(_i3_node_violations(rel, node))
     assert not violations, "I3 import violations:\n" + "\n".join(violations)
 
 
