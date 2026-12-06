@@ -171,6 +171,11 @@ from agy_runtime.legacy_session_helpers import (  # noqa: E402
 from agy_runtime.session_resume_adapter import (  # noqa: E402
     ExplicitResumeAdapter, ExplicitTurnState, TurnHttpMeta, TurnPayloadMeta, get_explicit_adapter,
 )
+from agy_runtime.docker_slot_runtime import (  # noqa: E402
+    TurnRuntimeRequest, active_docker_slot_label, docker_allow_host_checkpoint, reap_stale_docker_orphans,
+    resolve_turn_runtime, scope_session_profile,
+)
+from agy_runtime.persistent_run_hooks import reconcile_persistent_pool  # noqa: E402
 from agy_runtime.zc_runtime_paths import collect_protected_zc_cids, resolve_agy_runtime_dirs  # noqa: E402
 from core.adaptive_admission import AdmissionKey, OutcomeKind  # noqa: E402
 from core.prompt_rendering import render_tools_section  # noqa: E402
@@ -2924,7 +2929,7 @@ def _session_key_for(
 ) -> tuple[str, ...]:
     """Ключ горячей сессии: токен чата, иначе cwd; без обоих ключ пуст."""
     return slot_and_session.hot_session_key(
-        model, cwd, effort, raw_chat_id, CWD_MAX_LEN, review_profile=review_profile
+        model, cwd, effort, raw_chat_id, CWD_MAX_LEN, review_profile=scope_session_profile(review_profile, LAUNCHER)
     )
 
 
@@ -3992,13 +3997,8 @@ class _TurnPlan:
         self.transcript_path: Path | None = None
 
 
-def _prespawn_plan(cid: str, resumed: bool, usage_enabled: bool = False, *, zero_canon: bool = False) -> _TurnPlan:
-    """Якорь хода ДО spawn: байтовый водяной знак транскрипта и максимум idx в БД.
-
-    Свежий разговор: base_idx=0. Продолжение треда (resume): оба водяных знака
-    обязательны, иначе SQLite-опрос на весь ход выключается (resume_unanchored),
-    а мышление идёт из транскрипта с pre-spawn смещением.
-    """
+def _prespawn_plan(cid: str, resumed: bool, usage_enabled: bool = False, *, zero_canon: bool = False, runtime_dirs: tuple[Path | None, Path | None] | None = None) -> _TurnPlan:
+    """Якорь хода ДО spawn: водяной знак транскрипта и максимум idx в БД (resume)."""
     plan = _TurnPlan()
     if not resumed:
         return plan
@@ -4007,7 +4007,7 @@ def _prespawn_plan(cid: str, resumed: bool, usage_enabled: bool = False, *, zero
         plan.reason = "cid"
         plan.offset = -1
         return plan
-    conv_dir, brain_dir = resolve_agy_runtime_dirs(True, clean_home=CLEAN_HOME_DIR, zc_home=_zc_manager().zc_home, default_conv_dir=CONV_DIR, default_brain_dir=BRAIN_DIR) if zero_canon else (None, None)
+    conv_dir, brain_dir = runtime_dirs if runtime_dirs is not None else (resolve_agy_runtime_dirs(True, clean_home=CLEAN_HOME_DIR, zc_home=_zc_manager().zc_home, default_conv_dir=CONV_DIR, default_brain_dir=BRAIN_DIR) if zero_canon else (None, None))
     if usage_enabled:
         # Выбранный файл (full, иначе transcript.jsonl) и его водяной знак — на попытку.
         plan.transcript_path = _select_transcript_path(cid, brain_dir=brain_dir) if brain_dir is not None else _select_transcript_path(cid)
@@ -4317,7 +4317,8 @@ class _TranscriptTail(InterruptionTailState):
         self._open_fail_logged: bool = False
         self._oversize_logged: set[int] = set()
         self._finished: bool = False
-        self._conv_dir, self._brain_dir = resolve_agy_runtime_dirs(True, clean_home=CLEAN_HOME_DIR, zc_home=_zc_manager().zc_home, default_conv_dir=CONV_DIR, default_brain_dir=BRAIN_DIR) if zero_canon else (None, None)
+        rt_dirs = cast("tuple[Path | None, Path | None] | None", getattr(run_ref, "_runtime_dirs", None))
+        self._conv_dir, self._brain_dir = rt_dirs if rt_dirs is not None else (resolve_agy_runtime_dirs(True, clean_home=CLEAN_HOME_DIR, zc_home=_zc_manager().zc_home, default_conv_dir=CONV_DIR, default_brain_dir=BRAIN_DIR) if zero_canon else (None, None))
         # Закреплённый на попытку файл транскрипта (только при usage_enabled).
         self._path: Path | None = self.plan.transcript_path
         # Счётчики шагов хода: единственный писатель — поток tail; наружу — снимок.
@@ -5448,25 +5449,25 @@ class Run:
             cmd += ["--tools", ""]
         if zero_canon:
             cmd += ["--settings", settings_arg]
-        # Изображения хода: каталог файлов отдельным аргументом, cwd не подменяется.
-        if add_dir is not None:
+        if add_dir is not None:  # каталог файлов хода отдельным аргументом, cwd не трогаем
             cmd += ["--add-dir", str(add_dir)]
-        # RESUME: продолжение треда — отдельным флагом, промпт всё равно через stdin.
-        self.run_cid = conversation_id or ""
+        self.run_cid = conversation_id or ""  # RESUME отдельным флагом, промпт через stdin
         self.turn_id: str = turn_id or uuid.uuid4().hex
         if self.run_cid:
             cmd += ["--conversation", self.run_cid]
-        # Флаг usage по окну шага фиксируется на попытку: коллектор счётчиков и выбор
-        # файла транскрипта живут весь ход, финальный выбор формы usage — в _run_once.
-        self.usage_enabled: bool = _new_flag("step_scoped_usage_enabled")
-        # Единая монотонная точка отсчёта terminal drain попытки (<= DRAIN_MAX_S).
-        self._drain_t0: float | None = None
-        # Водяной знак resume снимается ДО spawn: история разговора не переотдаётся.
-        plan = _prespawn_plan(self.run_cid, bool(self.run_cid), self.usage_enabled, zero_canon=zero_canon)
+        rt = resolve_turn_runtime(TurnRuntimeRequest(launcher, work_dir, tuple(cmd[1:]), zero_canon, CLEAN_HOME_DIR, _zc_manager().zc_home, CONV_DIR, BRAIN_DIR, req_id))
+        if rt.decision_kind == "deny":
+            raise RuntimeError(f"docker_policy_deny:{rt.reason}")
+        work_dir = self.work_dir = rt.effective_cwd
+        self._runtime_dirs = (rt.conv_dir, rt.brain_dir)
+        self.usage_enabled: bool = _new_flag("step_scoped_usage_enabled")  # флаг на попытку
+        self._drain_t0: float | None = None  # монотонный отсчёт terminal drain
+        plan = _prespawn_plan(self.run_cid, bool(self.run_cid), self.usage_enabled, zero_canon=zero_canon, runtime_dirs=self._runtime_dirs)
         if self.run_cid and not _cid_acquire(self.run_cid, self.turn_id):
             plan.anchored = False
             plan.reason = "cid_busy"
-        launch_env = _launch_env(zero_canon=zero_canon, req_id=req_id, extra_env=extra_env)
+        merged_env = {**rt.extra_env, **(dict(extra_env) if extra_env else {})} if rt.extra_env else extra_env
+        launch_env = _launch_env(zero_canon=zero_canon, req_id=req_id, extra_env=merged_env)
         self.stdin_line = prepare_run_lossless_state(
             self, prompt, head_pruning_enabled=AGY_BRIDGE_ENABLE_HEAD_PRUNING,
             ensure_fit_fn=_ensure_prompt_fits_ndjson, ndjson_user_line_fn=_ndjson_user_line,
@@ -6365,7 +6366,8 @@ class Handler(BaseHTTPRequestHandler):
         )
         self._last_queue_wait_ms = int(wait_ms)
         if dict(ok=True).get(outcome, False):
-            _maybe_checkpoint_sqlite_wal()
+            if docker_allow_host_checkpoint(LAUNCHER):
+                _maybe_checkpoint_sqlite_wal()
             return ""
         getattr(slots, "cancel_wait", lambda: None)()
         return {"client_gone": "client_gone"}.get(outcome, "queue_timeout")
@@ -6961,7 +6963,7 @@ class Handler(BaseHTTPRequestHandler):
                     f"tools={ctx['tools_count']} resume={1 if ctx.get('conversation_id') else 0} "
                     f"sess={'agentic' if ctx.get('sess_key') else 'plain'} "
                     f"queue_wait_ms={getattr(self, '_last_queue_wait_ms', 0)} "
-                    f"cloud_mode={_lsc.classify_cloud_mode(os.environ)} {tag}"
+                    f"cloud_mode={_lsc.classify_cloud_mode(os.environ)} docker_slot={active_docker_slot_label(LAUNCHER)} {tag}"
                 )
                 try:
                     run = Run(
@@ -7287,23 +7289,15 @@ class Handler(BaseHTTPRequestHandler):
             with _active_lock:
                 active = len(_active)
             fallback_info, effective = _image_fallback_view()
+            reconcile_persistent_pool(_PERSISTENT_POOL, DYNAMIC_CONFIG_PATH)
             health: dict[str, object] = {
-                "ok": True,
-                "transport": "agy-stream-json",
-                "model": MODEL_ID,
-                "active": active,
-                "max_concurrent": MAX_CONCURRENT,
-                "hot_sessions": len(_session_store),
-                "tool_emulation": True,
-                "max_tool_calls": _safe_int_env("AGY_MAX_TOOL_CALLS", 64),
-                "tool_translation": False,
-                "native_tools": True,
-                "images": any(effective.values()),
+                "ok": True, "transport": "agy-stream-json", "model": MODEL_ID,
+                "active": active, "max_concurrent": MAX_CONCURRENT, "hot_sessions": len(_session_store),
+                "tool_emulation": True, "max_tool_calls": _safe_int_env("AGY_MAX_TOOL_CALLS", 64),
+                "tool_translation": False, "native_tools": True, "images": any(effective.values()),
                 "image_fallback": fallback_info,
-                "image_input_mode": (
-                    "enabled" if _is_image_input_enabled() else "disabled"
-                ),
-                "uptime_s": int(time.time() - _started),
+                "image_input_mode": "enabled" if _is_image_input_enabled() else "disabled",
+                "docker_slot": active_docker_slot_label(LAUNCHER), "uptime_s": int(time.time() - _started),
                 "hygiene_health": _hygiene_rt().health_snapshot(DYNAMIC_CONFIG_PATH),
             }
             health.update(_sqlite_health_fields())
@@ -8102,11 +8096,17 @@ def _sweep_workspace(cutoff_s: float = SWEEP_CUTOFF_S) -> int:
 
 def _sweep_loop() -> None:
     """Периодическая зачистка осиротевших каталогов (daemon-поток)."""
+    try:
+        _ = reap_stale_docker_orphans(LAUNCHER)
+    except Exception as exc:  # noqa: BLE001 — стартовая зачистка не должна убивать поток
+        _log(f"sweep_startup_reap_error err={type(exc).__name__}")
     while True:
         time.sleep(SWEEP_INTERVAL_S)
         try:
             _ = _sweep_workspace()
             _ = _gc_retained_img_dirs()
+            reconcile_persistent_pool(_PERSISTENT_POOL, DYNAMIC_CONFIG_PATH)
+            _ = reap_stale_docker_orphans(LAUNCHER)
         except Exception as exc:  # noqa: BLE001 — поток зачистки не должен умирать
             _log(f"sweep_error err={type(exc).__name__}")
 
@@ -8133,8 +8133,7 @@ def main() -> None:
     server = Server((HOST, PORT), Handler)
     _log(
         f"listen {HOST}:{PORT} model={MODEL_ID} max_concurrent={MAX_CONCURRENT} "
-        f"queue_timeout={QUEUE_TIMEOUT_S}s timeout={TIMEOUT_S}s keepalive={KEEPALIVE_S}s "
-        f"api_key={api_key_present}"
+        f"queue_timeout={QUEUE_TIMEOUT_S}s timeout={TIMEOUT_S}s keepalive={KEEPALIVE_S}s api_key={api_key_present}"
     )
     print(f"[agy-bridge] listening on http://{HOST}:{PORT}/v1", flush=True)
     raise SystemExit(_LIFECYCLE.serve_forever(server))

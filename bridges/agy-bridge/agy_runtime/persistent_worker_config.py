@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from pathlib import Path
 from core.stdio_resident.process_io import ResidentProcessHandle
 from core.stdio_resident.process_pool import ResidentProcessPool
 
+from .docker_slot_runtime import active_docker_slot_sig
 from .long_session_config import (
     classify_cloud_mode,
     read_bool_setting,
@@ -79,6 +81,7 @@ class PersistentWorkerSettings:
     fast_drain_min_s: float = 0.015
     fresh_rotate_enabled: bool = False
     strict_cold_rotation: bool = True
+    docker_slot_sig: str = ""
 
 
 @dataclass(frozen=True)
@@ -241,15 +244,10 @@ def _read_standby_and_fast_drain(
     return st_en, st_max, st_init, st_ttl, fd_en, fd_min
 
 
-def persistent_worker_settings(
-    *, config_path: Path | None = None
-) -> PersistentWorkerSettings:
-    """Читает kill-switch и параметры пула постоянных воркеров без хардкода."""
+def _read_pool_limits(config_path: Path | None) -> tuple[bool, int, float]:
     enabled = read_bool_setting(
-        "BRIDGE_AGY_PERSISTENT_WORKER_ENABLED",
-        "AGY_BRIDGE_PERSISTENT_WORKER_ENABLED",
-        False,
-        config_path=config_path,
+        "BRIDGE_AGY_PERSISTENT_WORKER_ENABLED", "AGY_BRIDGE_PERSISTENT_WORKER_ENABLED",
+        False, config_path=config_path,
     )
     max_slots = read_int_setting(
         "persistent_worker_max_slots", "AGY_BRIDGE_PERSISTENT_MAX_SLOTS",
@@ -259,6 +257,14 @@ def persistent_worker_settings(
         "persistent_worker_lease_wait_s", "AGY_BRIDGE_PERSISTENT_LEASE_WAIT_S",
         0.25, (0.05, 30.0), config_path=config_path,
     )
+    return enabled, max_slots, lease_wait_s
+
+
+def persistent_worker_settings(
+    *, config_path: Path | None = None
+) -> PersistentWorkerSettings:
+    """Читает kill-switch и параметры пула постоянных воркеров без хардкода."""
+    enabled, max_slots, lease_wait_s = _read_pool_limits(config_path)
     idle_s, ttl_s, max_rss_mb, max_turns = _read_lifecycle_bounds(config_path)
     pump_tick_s, persistent_drain_s, drain_s = _read_drain_windows(config_path)
     strict_cold = read_bool_setting(
@@ -272,6 +278,7 @@ def persistent_worker_settings(
         False,
         config_path=config_path,
     )
+    docker_slot_sig = active_docker_slot_sig(os.environ.get("AGY_LAUNCHER", ""))
     return PersistentWorkerSettings(
         enabled=enabled, max_slots=max_slots, lease_wait_s=lease_wait_s,
         idle_timeout_s=idle_s, ttl_s=ttl_s, max_rss_mb=max_rss_mb,
@@ -282,4 +289,5 @@ def persistent_worker_settings(
         standby_init_timeout_s=st_init, standby_ttl_s=st_ttl,
         fast_drain_enabled=fd_en, fast_drain_min_s=fd_min,
         fresh_rotate_enabled=fresh_rotate_enabled,
+        docker_slot_sig=docker_slot_sig,
     )

@@ -28,7 +28,7 @@ from .persistent_worker_config import (
 __all__ = [
     "RunCloseContext", "RunPumpDrainContext", "RunSpawnContext", "cancel_run_persistent",
     "close_run_resources", "drain_run_stderr", "feed_run_stdin", "finish_run_pump_drain",
-    "iter_run_stdout_lines", "join_run_source", "release_run_persistent",
+    "iter_run_stdout_lines", "join_run_source", "reconcile_persistent_pool", "release_run_persistent",
     "resolve_run_chat_key", "start_run_process",
 ]
 
@@ -50,8 +50,7 @@ def start_run_process(run: object, ctx: RunSpawnContext) -> float:
     for k, v in (
         ("_release_lock", threading.Lock()), ("_persistent_lease", None),
         ("_persistent_mode", False), ("_persistent_reused", False),
-        ("_persistent_turn_ok", False), ("_persistent_cancelled", False),
-        ("_persistent_resolved_cid", run_cid),
+        ("_persistent_turn_ok", False), ("_persistent_cancelled", False), ("_persistent_resolved_cid", run_cid),
     ):
         setattr(run, k, v)
     cfg_path = ctx.config_path
@@ -69,9 +68,9 @@ def start_run_process(run: object, ctx: RunSpawnContext) -> float:
                 restrict_tools_in_plan=str(ctx.launch_env.get("AGY_BRIDGE_RESTRICT_TOOLS_IN_PLAN", "")).lower() in {"1", "true", "yes", "on"},
             )
             pol_seg = decide_launch(str(getattr(run, "mode", "agent")), ctx.cli_mode, ctx.zero_canon, pol_cfg).policy_digest_segment
+            pol_seg += f"|slot={pw_cfg.docker_slot_sig}" if pw_cfg.docker_slot_sig else ""
             digest = compute_env_digest(
-                ctx.cli_mode, ctx.zero_canon, home, ctx.settings_arg, launch_env=ctx.launch_env, policy_segment=pol_seg
-            )
+                ctx.cli_mode, ctx.zero_canon, home, ctx.settings_arg, launch_env=ctx.launch_env, policy_segment=pol_seg)
             req = PersistentAcquireRequest(
                 chat_key=ctx.chat_key, cid=run_cid, model=ctx.model, effort=ctx.effort,
                 cwd=ctx.work_dir, env_digest=digest,
@@ -237,10 +236,7 @@ def release_run_persistent(
             return
         if cancel:
             setattr(run, "_persistent_cancelled", True)
-        cid = str(
-            cast(object, getattr(run, "_persistent_resolved_cid", ""))
-            or cast(object, getattr(run, "run_cid", ""))
-        )
+        cid = str(cast(object, getattr(run, "_persistent_resolved_cid", "")) or cast(object, getattr(run, "run_cid", "")))
         cancelled_now = bool(getattr(run, "_persistent_cancelled", False))
     pw_cfg = persistent_worker_settings(config_path=config_path)
     pool.release(
@@ -268,14 +264,9 @@ def close_run_resources(run: object, ctx: RunCloseContext) -> None:
     cast(Callable[[], None], getattr(cast(object, getattr(run, "controller")), "close"))()
     if _lease_of(run) is not None:
         cancelled = bool(getattr(run, "_persistent_cancelled", False))
-        turn_ok = bool(
-            getattr(run, "_persistent_turn_ok", False)
-            and not cancelled
-            and not bool(getattr(run, "capacity_exhausted", ""))
-        )
-        cast(Callable[..., None], getattr(run, "_release_persistent"))(
-            success=turn_ok, cancel=cancelled
-        )
+        exhausted = bool(getattr(run, "capacity_exhausted", ""))
+        turn_ok = bool(getattr(run, "_persistent_turn_ok", False) and not cancelled and not exhausted)
+        cast(Callable[..., None], getattr(run, "_release_persistent"))(success=turn_ok, cancel=cancelled)
     else:
         proc = _proc_of(run)
         ctx.kill_group(proc)
@@ -309,3 +300,9 @@ def resolve_run_chat_key(ctx: Mapping[str, object]) -> str:
         if exp_key := str(cast(object, getattr(exp_st, "session_key", "")) or "").strip():
             return exp_key
     return str(ctx.get("chat_id") or "").strip()
+
+
+def reconcile_persistent_pool(pool: AgyPersistentWorkerPool, config_path: Path) -> None:
+    """Evict idle persistent pool immediately when flag or docker slot changes."""
+    cfg = worker_bounds(persistent_worker_settings(config_path=config_path), config_path=config_path)
+    _ = pool.health_snapshot(enabled=cfg.enabled, cfg=cfg)

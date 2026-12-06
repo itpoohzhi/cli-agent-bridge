@@ -1,0 +1,169 @@
+"""Bridge-side SSOT facade docker-слотов agy (AD-002 / BUG-B2, RISK-B3).
+
+Решения dispatch/identity/каталогов делегируются пакету ``docker_launcher.agy_docker``:
+модуль лишь адаптирует их к turn-контракту моста и не дублирует политику.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+from docker_launcher.agy_docker.cleanup import reap_orphan_containers
+from docker_launcher.agy_docker.contracts import DecisionKind, load_docker_config
+from docker_launcher.agy_docker.policy import evaluate_policy
+from docker_launcher.agy_docker.selection import build_runtime_identity, read_slot_snapshot
+
+from .zc_runtime_paths import resolve_agy_runtime_dirs
+
+__all__ = [
+    "TurnRuntimeContext",
+    "TurnRuntimeRequest",
+    "active_docker_slot_label",
+    "active_docker_slot_sig",
+    "docker_allow_host_checkpoint",
+    "is_docker_launcher",
+    "reap_stale_docker_orphans",
+    "resolve_turn_runtime",
+    "scope_session_profile",
+]
+
+_DOCKER_LAUNCHER_NAME = "agy-docker-dispatch.sh"
+
+
+@dataclass(frozen=True)
+class TurnRuntimeRequest:
+    """Вход одного turn: launcher, cwd, argv и zero_canon-каталоги."""
+
+    launcher_path: str
+    work_dir: str
+    argv: tuple[str, ...]
+    zero_canon: bool
+    clean_home: Path
+    zc_home: Path | None = None
+    default_conv_dir: Path | None = None
+    default_brain_dir: Path | None = None
+    req_id: str = ""
+
+
+@dataclass(frozen=True)
+class TurnRuntimeContext:
+    """Результат разрешения runtime для turn (docker / host / deny)."""
+
+    decision_kind: str
+    reason: str
+    docker_slot: str
+    slot_sig: str
+    identity_digest: str
+    effective_cwd: str
+    conv_dir: Path | None
+    brain_dir: Path | None
+    allow_host_checkpoint: bool
+    extra_env: dict[str, str]
+
+
+def is_docker_launcher(launcher_path: str, env: Mapping[str, str] | None = None) -> bool:
+    """True только для docker-dispatch launcher при не выключенном AGY_DOCKER_MODE."""
+    if Path(launcher_path).name != _DOCKER_LAUNCHER_NAME:
+        return False
+    src = os.environ if env is None else env
+    return src.get("AGY_DOCKER_MODE", "auto").strip().lower() != "off"
+
+
+def _slot_state(launcher_path: str, env: Mapping[str, str] | None) -> tuple[str, str]:
+    """Пара (метка слота, slot_sig): единый источник для label/sig-хелперов."""
+    if not is_docker_launcher(launcher_path, env):
+        return ("off", "")
+    cfg = load_docker_config(env)
+    snap = read_slot_snapshot(cfg)
+    usable = snap.error_reason.value == "none" and not snap.deny and bool(cfg.image)
+    identity = build_runtime_identity("docker" if usable else "host", snap, cfg)
+    return (snap.slot if usable else "off", identity.slot_sig)
+
+
+def active_docker_slot_sig(launcher_path: str, env: Mapping[str, str] | None = None) -> str:
+    """Сигнатура активного runtime; "" для не-docker launcher."""
+    return _slot_state(launcher_path, env)[1]
+
+
+def active_docker_slot_label(launcher_path: str, env: Mapping[str, str] | None = None) -> str:
+    """Имя активного docker-слота или "off"."""
+    return _slot_state(launcher_path, env)[0]
+
+
+def _host_dirs(req: TurnRuntimeRequest) -> tuple[Path | None, Path | None]:
+    """Host conversations/brain: только для zero_canon, иначе (None, None)."""
+    if not req.zero_canon:
+        return (None, None)
+    return resolve_agy_runtime_dirs(
+        True,
+        clean_home=req.clean_home,
+        zc_home=req.zc_home,
+        default_conv_dir=req.default_conv_dir,
+        default_brain_dir=req.default_brain_dir,
+    )
+
+
+def resolve_turn_runtime(
+    req: TurnRuntimeRequest, env: Mapping[str, str] | None = None
+) -> TurnRuntimeContext:
+    """Единая точка выбора docker/host/deny runtime для одного turn."""
+    if not is_docker_launcher(req.launcher_path, env):
+        conv, brain = _host_dirs(req)
+        return TurnRuntimeContext(
+            "host", "launcher_not_docker", "off", "", "", req.work_dir, conv, brain, True, {}
+        )
+    cfg = load_docker_config(env)
+    dec = evaluate_policy(cfg, Path(req.work_dir), req.argv)
+    if dec.kind is DecisionKind.DOCKER:
+        if dec.effective_cwd == cfg.sandbox_dir.resolve():
+            dec.effective_cwd.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return TurnRuntimeContext(
+            "docker",
+            dec.reason.value,
+            dec.identity.slot,
+            dec.identity.slot_sig,
+            dec.identity.digest,
+            str(dec.effective_cwd),
+            dec.conv_dir,
+            dec.brain_dir,
+            False,
+            {"AGY_DOCKER_EXPECTED_ID": dec.identity.digest, "AGY_DOCKER_REQ_ID": req.req_id},
+        )
+    if dec.kind is DecisionKind.DENY:
+        return TurnRuntimeContext(
+            "deny", dec.reason.value, "off", dec.identity.slot_sig, dec.identity.digest,
+            req.work_dir, None, None, False, {},
+        )
+    conv, brain = _host_dirs(req)
+    extra = {"AGY_DOCKER_REQ_ID": req.req_id} if req.req_id else {}
+    return TurnRuntimeContext(
+        "host", dec.reason.value, "off", dec.identity.slot_sig, dec.identity.digest,
+        req.work_dir, conv, brain, True, extra,
+    )
+
+
+def reap_stale_docker_orphans(
+    launcher_path: str, env: Mapping[str, str] | None = None
+) -> list[str]:
+    """Сбор осиротевших контейнеров только для docker-dispatch launcher."""
+    if Path(launcher_path).name != _DOCKER_LAUNCHER_NAME:
+        return []
+    return list(reap_orphan_containers(load_docker_config(env).docker_bin))
+
+
+def scope_session_profile(
+    review_profile: str, launcher_path: str, env: Mapping[str, str] | None = None
+) -> str:
+    """Скоупит review-профиль сигнатурой слота, чтобы не смешивать runtime."""
+    sig = active_docker_slot_sig(launcher_path, env)
+    return f"{review_profile}|{sig}" if sig else review_profile
+
+
+def docker_allow_host_checkpoint(
+    launcher_path: str, env: Mapping[str, str] | None = None
+) -> bool:
+    """Host-checkpoint разрешён только когда активного docker-слота нет."""
+    return active_docker_slot_label(launcher_path, env) == "off"

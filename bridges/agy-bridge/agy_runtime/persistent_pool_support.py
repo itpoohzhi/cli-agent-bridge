@@ -17,13 +17,16 @@ __all__ = [
     "has_stale_stdout_or_eof", "pool_sig_of",
 ]
 
-PoolSig = tuple[int, float, float, int, float]
+PoolSig = tuple[int, float, float, int, float, str]
 _LOGGER = logging.getLogger(__name__)
 
 
 def pool_sig_of(cfg: PersistentWorkerSettings) -> PoolSig:
     """Сигнатура параметров пула: смена => пересоздание пула."""
-    return (cfg.max_slots, cfg.idle_timeout_s, cfg.ttl_s, cfg.max_rss_mb, cfg.lease_wait_s)
+    return (
+        cfg.max_slots, cfg.idle_timeout_s, cfg.ttl_s,
+        cfg.max_rss_mb, cfg.lease_wait_s, cfg.docker_slot_sig,
+    )
 
 
 def build_pool(cfg: PersistentWorkerSettings) -> ResidentProcessPool:
