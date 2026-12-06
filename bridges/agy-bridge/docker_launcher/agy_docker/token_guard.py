@@ -6,7 +6,6 @@ import re
 import shutil
 import stat
 import sys
-import tempfile
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,35 +20,36 @@ def _private(st: os.stat_result, directory: bool) -> None:
     if not directory and st.st_nlink != 1:
         raise ValueError("SLOT_UNSAFE")
 def _canonical_slot_path(slot_home: Path) -> Path:
-    path = Path(os.path.abspath(slot_home))
-    if len(path.parts) >= 2 and path.parts[1] in ("var", "tmp") and os.path.islink(f"/{path.parts[1]}"):
+    if len((path := Path(os.path.abspath(slot_home))).parts) >= 2 and path.parts[1] in ("var", "tmp") and os.path.islink(f"/{path.parts[1]}"):
         return Path("/private", *path.parts[1:])
     return path
 def _ancestor_safe(fd: int, uid: int) -> None:
-    st = os.fstat(fd)
-    sticky_root = st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX)
+    sticky_root = (st := os.fstat(fd)).st_uid == 0 and bool(st.st_mode & stat.S_ISVTX)
     if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, uid) or ((st.st_mode & 0o022) != 0 and not sticky_root):
         raise ValueError("SLOT_UNSAFE")
-def open_slot_dir_chain(slot_home: Path) -> tuple[int, int, int]:
-    opened: list[int] = []
+def _open_dir_chain(target: Path) -> int:
+    cur, uid = -1, os.geteuid()
     try:
-        path = _canonical_slot_path(slot_home)
-        uid = os.geteuid()
-        opened.append(os.open(path.anchor, _DIR_FLAGS))
-        _ancestor_safe(opened[0], uid)
-        for part in path.parts[1:]:
-            child = os.open(part, _DIR_FLAGS, dir_fd=opened[-1])
-            os.close(opened.pop())
-            opened.append(child)
-            _ancestor_safe(child, uid)
-        _private(os.fstat(opened[-1]), True)
+        cur = os.open("/", _DIR_FLAGS)
+        _ancestor_safe(cur, uid)
+        for part in target.parts[1:]:
+            child = os.open(part, _DIR_FLAGS, dir_fd=cur)
+            _, cur = os.close(cur), child
+            _ancestor_safe(cur, uid)
+        _private(os.fstat(cur), True)
+        return cur
+    except (OSError, ValueError):
+        _ = os.close(cur) if cur >= 0 else None
+        raise ValueError("SLOT_UNSAFE") from None
+def open_slot_dir_chain(slot_home: Path) -> tuple[int, int, int]:
+    opened = [_open_dir_chain(_canonical_slot_path(slot_home))]
+    try:
         for name in (".gemini", "antigravity-cli"):
             opened.append(os.open(name, _DIR_FLAGS, dir_fd=opened[-1]))
             _private(os.fstat(opened[-1]), True)
         return tuple(opened)
     except (OSError, ValueError):
-        for fd in opened:
-            os.close(fd)
+        _ = [os.close(fd) for fd in opened]
         raise ValueError("SLOT_UNSAFE") from None
 def read_token_once(gem_fd: int) -> bytes:
     try:
@@ -58,8 +58,7 @@ def read_token_once(gem_fd: int) -> bytes:
                 if (before := os.fstat(handle.fileno())).st_nlink == 0:
                     continue
                 _private(before, False)
-                raw = handle.read()
-                after = os.fstat(handle.fileno())
+                raw, after = handle.read(), os.fstat(handle.fileno())
             if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) or len(raw) != after.st_size:
                 raise ValueError("SLOT_UNSAFE")
             return raw
@@ -77,13 +76,12 @@ def _entry_stat(entry: os.DirEntry[str]) -> os.stat_result | None:
             return None
         raise
 def _check_entry(entry: os.DirEntry[str], cur_fd: int, seen_alias: bool, top: bool) -> None:
-    name, st = entry.name, _entry_stat(entry)
-    if st is None:
+    if (st := _entry_stat(entry)) is None:
         return
-    if seen_alias and name == "antigravity-oauth-token":
+    if seen_alias and entry.name == "antigravity-oauth-token":
         _check_alias(entry, cur_fd)
         return
-    suspicious = name != TOKEN_REL[-1] and ("oauth" in name.lower() or "token" in name.lower())
+    suspicious = (name := entry.name) != TOKEN_REL[-1] and ("oauth" in name.lower() or "token" in name.lower())
     if stat.S_ISLNK(st.st_mode) or suspicious:
         raise ValueError("SLOT_UNSAFE")
     if stat.S_ISDIR(st.st_mode):
@@ -107,8 +105,7 @@ def check_alias_surface(gem_fd: int, cli_fd: int) -> None:
         raise ValueError("SLOT_UNSAFE") from None
 def validate_token_bytes(raw: bytes) -> dict[str, object]:
     try:
-        parsed = json.loads(raw.decode("utf-8"))
-        if not isinstance(parsed, dict):
+        if not isinstance(parsed := json.loads(raw.decode("utf-8")), dict):
             raise ValueError
         return parsed
     except (UnicodeError, ValueError, RecursionError):
@@ -138,8 +135,7 @@ class TokenSnapshot:
         try:
             if self.snapshot_rw:
                 with suppress(OSError, ValueError):
-                    current = validate_token_bytes(self.path.read_bytes())
-                    if current.get("refresh_token") != self._refresh:
+                    if validate_token_bytes(self.path.read_bytes()).get("refresh_token") != self._refresh:
                         print("SNAPSHOT_REFRESH_ROTATED", file=sys.stderr)
             shutil.rmtree(self._paths[1])
         finally:
@@ -148,8 +144,7 @@ class TokenSnapshot:
 def _sweep_one(path: Path) -> None:
     fd = -1
     try:
-        fd = os.open(path / ".lock", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
-        st = os.fstat(fd)
+        st = os.fstat(fd := os.open(path / ".lock", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK))
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o022) != 0:
             return
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -166,29 +161,34 @@ def sweep_stale(snapshot_root: Path) -> None:
     for path in Path(snapshot_root).iterdir():
         if re.fullmatch(r"snap-([1-9][0-9]*)-.+", path.name) is not None and not path.is_symlink() and path.is_dir():
             _sweep_one(path)
-def create_snapshot(slot_home: Path, snapshot_root: Path, *, snapshot_rw: bool | None = None) -> TokenSnapshot:
-    raw, parsed = _checked(Path(slot_home))
-    root_fd = os.open(snapshot_root, _DIR_FLAGS)
-    try:
-        _private(os.fstat(root_fd), True)
-    finally:
-        os.close(root_fd)
-    sweep_stale(snapshot_root)
-    directory = Path(tempfile.mkdtemp(prefix=f"snap-{os.getpid()}-", dir=snapshot_root))
+def _write_snapshot_files(snap_fd: int, raw: bytes) -> int:
     lock_fd = -1
     try:
-        lock_fd = os.open(directory / ".lock", os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        lock_fd = os.open(".lock", os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_RDWR, 0o600, dir_fd=snap_fd)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        with (directory / "token").open("xb") as handle:
-            os.chmod(directory / "token", 0o600)
-            handle.write(raw)
-        rw = (os.environ.get("AGY_DOCKER_TOKEN_SNAPSHOT_RW") == "1") if snapshot_rw is None else snapshot_rw
-        return TokenSnapshot((_canonical_slot_path(Path(slot_home)), directory), lock_fd, rw, parsed.get("refresh_token"))
+        with os.fdopen(os.open("token", os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600, dir_fd=snap_fd), "wb") as handle:
+            _ = os.fchmod(handle.fileno(), 0o600), handle.write(raw), handle.flush(), os.fsync(handle.fileno())
     except BaseException:
-        shutil.rmtree(directory)
-        if lock_fd >= 0:
-            os.close(lock_fd)
+        _ = os.close(lock_fd) if lock_fd >= 0 else None
         raise
+    return lock_fd
+def create_snapshot(slot_home: Path, snapshot_root: Path, *, snapshot_rw: bool | None = None) -> TokenSnapshot:
+    raw, parsed = _checked(Path(slot_home))
+    root_fd = _open_dir_chain(canon_root := _canonical_slot_path(Path(snapshot_root)))
+    try:
+        sweep_stale(canon_root)
+        os.mkdir(snap_name := f"snap-{os.getpid()}-{os.urandom(6).hex()}", 0o700, dir_fd=root_fd)
+        snap_fd = os.open(snap_name, _DIR_FLAGS, dir_fd=root_fd)
+        try:
+            lock_fd = _write_snapshot_files(snap_fd, raw)
+        except BaseException:
+            shutil.rmtree(canon_root / snap_name, ignore_errors=True)
+            raise
+        finally:
+            os.close(snap_fd)
+    finally:
+        os.close(root_fd)
+    return TokenSnapshot((_canonical_slot_path(Path(slot_home)), canon_root / snap_name), lock_fd, os.environ.get("AGY_DOCKER_TOKEN_SNAPSHOT_RW") == "1" if snapshot_rw is None else snapshot_rw, parsed.get("refresh_token"))
 def _slot_home(cfg: object, slot: str) -> Path:
     if slot in (".", "..") or re.fullmatch(r"[A-Za-z0-9._-]{1,32}", slot) is None:
         raise ValueError("SLOT_UNSAFE")

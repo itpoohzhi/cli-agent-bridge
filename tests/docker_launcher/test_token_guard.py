@@ -292,7 +292,7 @@ def test_check_slot_does_not_create_snapshot_or_popen(
     closed, os = [], __import__("os")
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(os, "close", lambda fd, close=os.close: (closed.append(fd), close(fd))[1])
-        patch.setattr(__import__("pathlib").Path, "open", lambda *a, **k: (_ for _ in ()).throw(OSError("disk")))
+        patch.setattr(os, "fsync", lambda *_a: (_ for _ in ()).throw(OSError("disk")))
         with pytest.raises(OSError, match="disk"):
             tg.create_snapshot(slot_home, snap_root)
     assert closed and list(snap_root.iterdir()) == []

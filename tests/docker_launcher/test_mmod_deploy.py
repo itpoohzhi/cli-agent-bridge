@@ -251,20 +251,20 @@ def test_token_guard_sweep_and_slot_home_branches(tmp_path: Path, monkeypatch: p
     _ = (root := tmp_path / "snaps").mkdir(0o700), (root / "other-dir").mkdir(), (root / "snap-999999-f").write_text("x"), (root / "snap-999999-l").symlink_to("other-dir")
     for suffix in ("fifo", "uid"):
         _ = (d := root / f"snap-999999-{suffix}").mkdir(0o700), os.mkfifo(d / ".lock", 0o600) if suffix == "fifo" else (d / ".lock").touch(mode=0o600)
-    real_open, real_close, real_fstat, opened, closed = os.open, os.close, os.fstat, {}, []
-    monkeypatch.setattr(tg.os, "open", lambda path, *a, **k: (opened.__setitem__(fd := real_open(path, *a, **k), str(path)), fd)[1])
+    real_open, real_close, real_fstat, opened, closed = os.open, os.close, os.fstat, [], []
+    monkeypatch.setattr(tg.os, "open", lambda path, *a, **k: (opened.append((fd := real_open(path, *a, **k), str(path))), fd)[1])
     monkeypatch.setattr(tg.os, "close", lambda fd: (closed.append(fd), real_close(fd))[1])
-    monkeypatch.setattr(tg.os, "fstat", lambda fd: _mmod_stat(real_fstat(fd), "st_uid" if opened.get(fd, "").endswith("snap-999999-uid/.lock") else ""))
+    monkeypatch.setattr(tg.os, "fstat", lambda fd: _mmod_stat(real_fstat(fd), "st_uid" if dict(opened).get(fd, "").endswith("snap-999999-uid/.lock") else ""))
     tg.sweep_stale(root)
     for name in ("other-dir", "snap-999999-f", "snap-999999-l", "snap-999999-fifo", "snap-999999-uid"):
         assert (root / name).exists()
     monkeypatch.setattr(tg.os, "fstat", real_fstat)
     valid_slot, _, _alias = _mmod_slot(tmp_path)
     opened.clear()
-    monkeypatch.setattr(Path, "open", lambda *a, **k: (_ for _ in ()).throw(OSError("disk")))
+    monkeypatch.setattr(tg.os, "fsync", lambda *_a: (_ for _ in ()).throw(OSError("disk")))
     with pytest.raises(OSError, match="disk"):
         tg.create_snapshot(valid_slot, root)
-    assert any(path.endswith(".lock") and fd in closed for fd, path in opened.items())
+    assert any(path.endswith(".lock") and fd in closed for fd, path in opened)
     assert tg._slot_home(cfg := SimpleNamespace(slots_dir=tmp_path), "slot1") == valid_slot
     for bad in (".", "..", "a/b"):
         _assert_slot_unsafe(tg._slot_home, cfg, bad)

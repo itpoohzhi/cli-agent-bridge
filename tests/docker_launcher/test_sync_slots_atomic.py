@@ -107,15 +107,10 @@ def _sample(case, token_guard) -> None:
 def test_sync_and_reader_are_atomic(tmp_path, scripts, token_guard):
     for index, script in enumerate(scripts):
         case = _setup(tmp_path / f"concurrent-{index}", script)
-        _write_source(case, 0)
-        _assert_success(_sync(case))
-        _sample(case, token_guard)
-
+        _ = _write_source(case, 0), _assert_success(_sync(case)), _sample(case, token_guard)
         def publish():
             for generation in range(16):
-                _write_source(case, generation % 2)
-                _assert_success(_sync(case))
-
+                _ = _write_source(case, generation % 2), _assert_success(_sync(case))
         samples = 0
         with ThreadPoolExecutor(max_workers=1) as executor:
             writer = executor.submit(publish)
@@ -130,16 +125,12 @@ def test_sync_and_reader_are_atomic(tmp_path, scripts, token_guard):
 def test_invalid_source_preserves_destination(tmp_path, scripts, token_guard):
     for index, script in enumerate(scripts):
         case = _setup(tmp_path / f"invalid-{index}", script)
-        _write_source(case, 0)
-        _assert_success(_sync(case))
+        _ = _write_source(case, 0), _assert_success(_sync(case))
         original = case.dst.read_bytes()
-
         for invalid in (b'{"refresh_token":', b"[]"):
             case.source.write_bytes(invalid)
             result = _sync(case)
-            assert result.returncode != 0, result.stdout + result.stderr
-            assert case.dst.read_bytes() == original
-            assert os.readlink(case.alias) == ALIAS_TARGET
+            assert result.returncode != 0 and case.dst.read_bytes() == original and os.readlink(case.alias) == ALIAS_TARGET
             token_guard.check_slot(case.cfg, SLOT)
 
 
@@ -175,20 +166,16 @@ def test_prepare_guard_modes(monkeypatch, capsys):
 def test_run_launcher_snapshot_rw_uses_injected_env(monkeypatch):
     from unittest.mock import MagicMock
     from docker_launcher.agy_docker import launch
-    monkeypatch.setenv("AGY_DOCKER_TOKEN_SNAPSHOT_RW", "1")
+    _ = monkeypatch.setenv("AGY_DOCKER_TOKEN_SNAPSHOT_RW", "1")
     seen, dec = [], MagicMock(kind=launch.DecisionKind.DOCKER, identity=MagicMock(slot="slot1"))
     for name, res in (("load_docker_config", MagicMock(name_random_bytes=2)), ("evaluate_policy", dec), ("build_docker_argv", ["docker"]), ("_supervise", 0)):
         monkeypatch.setattr(launch, name, MagicMock(return_value=res))
     monkeypatch.setattr(launch.token_guard, "create_snapshot", lambda *a, **kw: seen.append(kw["snapshot_rw"]) or MagicMock())
-    assert launch.run_launcher([], env={}) == 0 and seen == [False]
-    assert launch.run_launcher([], env={"AGY_DOCKER_TOKEN_SNAPSHOT_RW": "1"}) == 0 and seen == [False, True]
+    assert launch.run_launcher([], env={}) == 0 and seen == [False] and launch.run_launcher([], env={"AGY_DOCKER_TOKEN_SNAPSHOT_RW": "1"}) == 0 and seen == [False, True]
 
 
 def test_token_guard_rejects_unsafe_ancestors(tmp_path, token_guard):
-    parent = _private_dir(tmp_path / "p")
-    gemini = _private_dir(_private_dir(parent / "slot1") / ".gemini")
-    cli = _private_dir(gemini / "antigravity-cli")
-    _ = (tok := gemini / "jetski-standalone-oauth-token").write_text(json.dumps(_payload(1))), tok.chmod(0o600), (cli / "antigravity-oauth-token").symlink_to(ALIAS_TARGET)
+    _ = (parent := _private_dir(tmp_path / "p")), (gemini := _private_dir(_private_dir(parent / "slot1") / ".gemini")), (cli := _private_dir(gemini / "antigravity-cli")), (tok := gemini / "jetski-standalone-oauth-token").write_text(json.dumps(_payload(1))), tok.chmod(0o600), (cli / "antigravity-oauth-token").symlink_to(ALIAS_TARGET)
     assert token_guard.check_slot(SimpleNamespace(slots_root=parent), "slot1") is None
     parent.chmod(0o777)
     with pytest.raises(ValueError, match="SLOT_UNSAFE"):
@@ -196,3 +183,16 @@ def test_token_guard_rejects_unsafe_ancestors(tmp_path, token_guard):
     _ = parent.chmod(0o700), (link_p := tmp_path / "lp").symlink_to(parent)
     with pytest.raises(ValueError, match="SLOT_UNSAFE"):
         token_guard.check_slot(SimpleNamespace(slots_root=link_p), "slot1")
+
+
+def test_create_snapshot_umask_and_root_ancestors(tmp_path, token_guard):
+    _ = (parent := _private_dir(tmp_path / "p")), (snap_root := _private_dir(parent / "snaps")), (slot := _private_dir(parent / "slot1")), (gemini := _private_dir(slot / ".gemini")), (cli := _private_dir(gemini / "antigravity-cli")), (tok := gemini / "jetski-standalone-oauth-token").write_text(json.dumps(_payload(1))), tok.chmod(0o600), (cli / "antigravity-oauth-token").symlink_to(ALIAS_TARGET), (old_umask := os.umask(0o022))
+    try:
+        assert (((snap := token_guard.create_snapshot(slot, snap_root)).path.stat().st_mode & 0o777) == 0o600, snap.cleanup())[0]
+    finally:
+        _ = os.umask(old_umask), parent.chmod(0o777)
+    with pytest.raises(ValueError, match="SLOT_UNSAFE"):
+        token_guard.create_snapshot(slot, snap_root)
+    _ = parent.chmod(0o700), (link_r := tmp_path / "lr").symlink_to(snap_root)
+    with pytest.raises(ValueError, match="SLOT_UNSAFE"):
+        token_guard.create_snapshot(slot, link_r)
