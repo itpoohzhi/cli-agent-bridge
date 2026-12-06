@@ -19,6 +19,7 @@ from core.stdio_resident.codex_attestation_wire import (
     wrap_v2_sse_writer,
 )
 from core.stdio_resident.protocol_driver import DecodedChunk
+from core.stdio_resident.resident_poll_slice import effective_pre_header_keepalive_enabled
 from core.stdio_resident.runtime_types import ResourceLimitError
 from core.stdio_resident.tool_turn_outcome import LiveToolStreamBridge
 from core.stdio_resident.turn_stream import AssembledStreamDelta, TurnStreamAssembler
@@ -164,7 +165,7 @@ def _emulate_tools_setup(
     if ctx.emulate_tools:
         active_bridge = bridge if bridge is not None else _build_tool_stream_bridge(ctx, writer)
         return _wrap_bridge_sse_writer(active_bridge, writer, max_bytes, _close_stream, ka), validator, ka
-    return writer, validator, ka
+    return writer, validator, (ka if (callable(ctx_ka) or effective_pre_header_keepalive_enabled()) else None)
 
 
 def _attach_committed_slot_sink(request: dict[str, Any]) -> list[tuple[str, Any]]:

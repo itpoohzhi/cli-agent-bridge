@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from adapters.stdio_resident_delta import _build_header_safe_keepalive
+from adapters.stdio_resident_delta import _build_header_safe_keepalive, _emulate_tools_setup
 from core.stdio_resident.codex_attestation_wire import ZeroCanonSseHeaderGate
 from core.stdio_resident.runtime_types import ResidentStreamError
 
@@ -50,23 +51,8 @@ class _FakeLease:
         self.failures.append(exc)
 
 
-def _make_gate(
-    handler: _FakeHandler,
-    *,
-    defer_zc_headers: bool,
-    defer_routed_headers: bool,
-    initial_frame_fn: Any = None,
-) -> ZeroCanonSseHeaderGate:
-    return ZeroCanonSseHeaderGate(
-        handler=handler,
-        ctx={},
-        managed_turn=None,
-        trace_headers=(),
-        pruned=("", None),
-        defer_zc_headers=defer_zc_headers,
-        initial_frame_fn=initial_frame_fn,
-        defer_routed_headers=defer_routed_headers,
-    )
+def _make_gate(handler: _FakeHandler, *, defer_zc_headers: bool, defer_routed_headers: bool, initial_frame_fn: Any = None) -> ZeroCanonSseHeaderGate:
+    return ZeroCanonSseHeaderGate(handler=handler, ctx={}, managed_turn=None, trace_headers=(), pruned=("", None), defer_zc_headers=defer_zc_headers, initial_frame_fn=initial_frame_fn, defer_routed_headers=defer_routed_headers)
 
 
 def test_zero_canon_fail_closed_never_emits_early_200(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -76,29 +62,21 @@ def test_zero_canon_fail_closed_never_emits_early_200(monkeypatch: pytest.Monkey
     handler = _FakeHandler()
     gate = _make_gate(handler, defer_zc_headers=True, defer_routed_headers=True)
     gate.mark_post_dispatch_live(lambda: True)
-
     assert gate.allow_keepalive() is False
     assert handler.responses == []
     assert handler._headers_already_sent is False
 
 
-def test_pre_dispatch_error_sends_502_or_503_without_early_200(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_pre_dispatch_error_sends_502_or_503_without_early_200(monkeypatch: pytest.MonkeyPatch) -> None:
     """Before post_dispatch, allow_keepalive is False and pre-stream error sends 502/503."""
     monkeypatch.setenv("BRIDGE_PRE_HEADER_KEEPALIVE_ENABLED", "true")
     monkeypatch.delenv("BRIDGE_KEEPALIVE_KILLSWITCH_PATH", raising=False)
     handler = _FakeHandler()
     lease = _FakeLease()
     gate = _make_gate(handler, defer_zc_headers=False, defer_routed_headers=True)
-
     assert gate.allow_keepalive() is False
     assert handler.responses == []
-
-    handled = gate.handle_pre_stream_error(
-        ResidentStreamError("upstream exited", code="resident_process_exited"),
-        lease,
-    )
+    handled = gate.handle_pre_stream_error(ResidentStreamError("upstream exited", code="resident_process_exited"), lease)
     assert handled is True
     assert gate.failed_closed is True
     assert handler._response_status in (502, 503)
@@ -126,13 +104,10 @@ def test_flag_false_zero_byte_difference(monkeypatch: pytest.MonkeyPatch) -> Non
     assert handler_false.wfile.getvalue() == b""
 
 
-def test_five_signal_predicate_and_pre_header_live_header(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_five_signal_predicate_and_pre_header_live_header(monkeypatch: pytest.MonkeyPatch) -> None:
     """5-signal predicate emits 200 + X-Bridge-Keepalive-Mode without initial_frame_fn."""
     monkeypatch.setenv("BRIDGE_PRE_HEADER_KEEPALIVE_ENABLED", "true")
     monkeypatch.delenv("BRIDGE_KEEPALIVE_KILLSWITCH_PATH", raising=False)
-
     initial_calls = 0
 
     def _initial_frame() -> bool:
@@ -141,24 +116,14 @@ def test_five_signal_predicate_and_pre_header_live_header(
         return True
 
     handler_dead = _FakeHandler()
-    gate_dead = _make_gate(
-        handler_dead,
-        defer_zc_headers=False,
-        defer_routed_headers=True,
-        initial_frame_fn=_initial_frame,
-    )
+    gate_dead = _make_gate(handler_dead, defer_zc_headers=False, defer_routed_headers=True, initial_frame_fn=_initial_frame)
     gate_dead.mark_post_dispatch_live(lambda: False)
     assert gate_dead.allow_keepalive() is False
     assert handler_dead.responses == []
     assert initial_calls == 0
 
     handler_live = _FakeHandler()
-    gate_live = _make_gate(
-        handler_live,
-        defer_zc_headers=False,
-        defer_routed_headers=True,
-        initial_frame_fn=_initial_frame,
-    )
+    gate_live = _make_gate(handler_live, defer_zc_headers=False, defer_routed_headers=True, initial_frame_fn=_initial_frame)
     gate_live.mark_post_dispatch_live(lambda: True)
     assert gate_live.allow_keepalive() is True
     assert handler_live.responses == [200]
@@ -170,15 +135,12 @@ def test_five_signal_predicate_and_pre_header_live_header(
     assert handler_live.responses == [200]
 
 
-def test_killswitch_file_disables_gate_without_restart(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_killswitch_file_disables_gate_without_restart(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Creating BRIDGE_KEEPALIVE_KILLSWITCH_PATH immediately disables gate.allow_keepalive()."""
     ks_path = tmp_path / "keepalive.killswitch"
     monkeypatch.setenv("BRIDGE_PRE_HEADER_KEEPALIVE_ENABLED", "true")
     monkeypatch.setenv("BRIDGE_KEEPALIVE_KILLSWITCH_PATH", str(ks_path))
     ks_path.write_text("stop", encoding="utf-8")
-
     handler = _FakeHandler()
     gate = _make_gate(handler, defer_zc_headers=False, defer_routed_headers=True)
     gate.mark_post_dispatch_live(lambda: True)
@@ -230,4 +192,23 @@ def test_delta_keepalive_gate_without_allow_keepalive_fails_closed() -> None:
     ka = _build_header_safe_keepalive(handler, writer)
     assert ka is not None
     assert ka() is True
+    assert handler.wfile.getvalue() == b""
+
+
+def test_emulate_tools_setup_plain_flag_off_returns_none_keepalive(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Plain non-emulated turns return None keepalive and 0 bytes when flag is 0."""
+    monkeypatch.setenv("BRIDGE_PRE_HEADER_KEEPALIVE_ENABLED", "0")
+    monkeypatch.delenv("BRIDGE_KEEPALIVE_KILLSWITCH_PATH", raising=False)
+
+    def writer(_k: str, _v: str) -> bool:
+        return True
+
+    handler = _FakeHandler()
+    handler._headers_already_sent = True
+    adapter = SimpleNamespace(_config=SimpleNamespace(max_turn_output_bytes=4096))
+    ctx: Any = SimpleNamespace(handler=handler, keepalive=None, terminal_validator=None, emulate_tools=False)
+    got_writer, got_validator, got_ka = _emulate_tools_setup(adapter, ctx, writer)
+    assert got_writer is writer
+    assert got_validator is None
+    assert got_ka is None
     assert handler.wfile.getvalue() == b""
