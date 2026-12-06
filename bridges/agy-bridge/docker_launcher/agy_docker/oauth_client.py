@@ -11,6 +11,8 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
+from .contracts import _real_home
+
 
 def _pairs(value: Any) -> Iterator[tuple[str, str]]:
     if not isinstance(value, Mapping):
@@ -24,7 +26,7 @@ def _pairs(value: Any) -> Iterator[tuple[str, str]]:
             )
 
 
-def _sources(token: Mapping[str, Any], root: Path) -> Iterator[Any]:
+def _sources(token: Mapping[str, Any], root: Path, home: Path) -> Iterator[Any]:
     yield token.get("token")
     yield token
     yield {
@@ -41,7 +43,7 @@ def _sources(token: Mapping[str, Any], root: Path) -> Iterator[Any]:
         except (OSError, ValueError, UnicodeError):
             continue
     path = (
-        Path.home() / ".dsh" / "profiles" / "desktop" / "node_modules"
+        home / ".dsh" / "profiles" / "desktop" / "node_modules"
         / "dsh-plugin-subscriptions" / "lib" / "providers" / "antigravity-oauth-client.js"
     )
     try:
@@ -56,11 +58,13 @@ def _sources(token: Mapping[str, Any], root: Path) -> Iterator[Any]:
 
 
 def resolve_oauth_client(
-    token: Mapping[str, Any], auth_root: Path | None = None
+    token: Mapping[str, Any], auth_root: Path | None = None, *,
+    real_home: Path | None = None,
 ) -> tuple[str, str]:
-    root = auth_root or Path.home() / ".config" / "antigravity-account-switch"
+    home = real_home if real_home is not None else _real_home(os.environ)
+    root = auth_root or home / ".config" / "antigravity-account-switch"
     cid = csec = ""
-    for source in _sources(token, root):
+    for source in _sources(token, root, home):
         for candidate_id, candidate_secret in _pairs(source):
             cid, csec = cid or candidate_id, csec or candidate_secret
             if cid and csec:

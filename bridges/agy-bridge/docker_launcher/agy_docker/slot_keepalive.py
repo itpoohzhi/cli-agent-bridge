@@ -17,6 +17,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, cast
 
+from .contracts import _real_home
 from .oauth_client import oauth_opener, resolve_oauth_client
 
 TOKEN_NAME = "jetski-standalone-oauth-token"
@@ -39,12 +40,13 @@ class KeepaliveResult:
     token_path: Path | None = None
 
 
-def _default_auth_root() -> Path:
+def _default_auth_root(real_home: Path | None = None) -> Path:
     raw_root = (
         os.environ.get("ANTIGRAVITY_ACCOUNT_SWITCH_STATE_DIR", "").strip()
         or os.environ.get("AGY_AUTH_ROOT", "").strip()
     )
-    return Path(raw_root) if raw_root else (Path.home() / ".config" / "antigravity-account-switch")
+    home = real_home or _real_home(os.environ)
+    return Path(raw_root) if raw_root else home / ".config" / "antigravity-account-switch"
 
 
 def _inner_token(token: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -59,8 +61,7 @@ def _wrap_updated(orig: Mapping[str, Any], inner: dict[str, Any]) -> dict[str, A
 def _read_json(path: Path) -> dict[str, Any] | None:
     try:
         value: object = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(value, dict):
-            return cast(dict[str, Any], value)
+        return cast(dict[str, Any], value) if isinstance(value, dict) else None
     except (OSError, ValueError, UnicodeError):
         pass
     return None
@@ -69,9 +70,7 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 def read_active_slot_id(auth_root: Path) -> str | None:
     state = _read_json(auth_root / "state.json")
     active_id = state.get("active_id") if state is not None else None
-    if isinstance(active_id, str) and active_id.strip():
-        return active_id
-    return None
+    return active_id if isinstance(active_id, str) and active_id.strip() else None
 
 
 def _expiry_value(key: str, value: Any) -> float:
@@ -82,8 +81,7 @@ def _expiry_value(key: str, value: Any) -> float:
             return float(value)
         except ValueError:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=timezone.utc)
+            parsed = parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
             return parsed.timestamp()
     result = float(value)
     return result / 1000.0 if key == "expiry_date" and result > 1e12 else result
@@ -99,6 +97,29 @@ def _expiry(token: Mapping[str, Any]) -> float | None:
         except (ValueError, TypeError, OverflowError, OSError):
             continue
     return None
+
+
+def _sanitized_token(token: Mapping[str, Any]) -> dict[str, Any]:
+    inner = _inner_token(token)
+    sanitized = {
+        key: inner[key] for key in ("access_token", "token_type", "expiry", "expiry_date")
+        if key in inner
+    }
+    sanitized.setdefault("token_type", "Bearer")
+    sanitized.setdefault("expiry", _expiry(inner))
+    if isinstance(token.get("token"), Mapping):
+        exported = {k: token[k] for k in ("auth_method", "id_token_email") if k in token}
+        exported["token"] = sanitized
+        return exported
+    return sanitized
+
+
+def sanitize_token_bytes(raw: bytes) -> bytes:
+    token: object = json.loads(raw.decode("utf-8"))
+    if not isinstance(token, dict):
+        raise ValueError("invalid_token")
+    sanitized = _sanitized_token(cast(dict[str, Any], token))
+    return (json.dumps(sanitized, allow_nan=False) + "\n").encode("utf-8")
 
 
 def _valid_token(path: Path) -> dict[str, Any] | None:
@@ -149,8 +170,7 @@ def default_oauth_refresh(
         "grant_type": "refresh_token", "refresh_token": refresh_token,
         "client_id": client_id, "client_secret": client_secret,
     }).encode("ascii")
-    request = urllib.request.Request(
-        OAUTH_ENDPOINT, data=payload,
+    request = urllib.request.Request(OAUTH_ENDPOINT, data=payload,
         headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST",
     )
     with oauth_opener(OAUTH_ENDPOINT).open(request, timeout=timeout_s) as response:
@@ -160,15 +180,14 @@ def default_oauth_refresh(
     return cast(dict[str, Any], result)
 
 
-def _refreshed_token(
-    token: Mapping[str, Any], refresh_fn: Callable[..., Mapping[str, Any]],
-    now_fn: Callable[[], float], auth_root: Path | None = None,
+def _refreshed_token(token: Mapping[str, Any], refresh_fn: Callable[..., Mapping[str, Any]],
+    now_fn: Callable[[], float], auth_root: Path | None = None, real_home: Path | None = None,
 ) -> dict[str, Any]:
     inner = _inner_token(token)
     refresh = inner.get("refresh_token")
     if not isinstance(refresh, str) or not refresh.strip():
         raise ValueError("refresh_token_missing")
-    cid, csec = resolve_oauth_client(token, auth_root)
+    cid, csec = resolve_oauth_client(token, auth_root, real_home=real_home)
     response = refresh_fn(refresh, client_id=cid, client_secret=csec)
     access = response.get("access_token")
     if not isinstance(access, str) or not access.strip():
@@ -196,9 +215,7 @@ def _refreshed_token(
     return _wrap_updated(token, updated_inner)
 
 
-def _sync_active(
-    slot: str, host_path: Path, target: Path, now: float, threshold_s: float
-) -> KeepaliveResult:
+def _sync_active(slot: str, host_path: Path, target: Path, now: float, threshold_s: float) -> KeepaliveResult:
     token = _valid_token(host_path)
     expiry = _expiry(token) if token is not None else None
     if token is None or expiry is None or expiry - now <= threshold_s:
@@ -209,9 +226,10 @@ def _sync_active(
 
 def _maintain_inactive(
     slot: str, target: Path, host_path: Path, threshold_s: float,
-    callbacks: tuple[Callable[..., Mapping[str, Any]], Callable[[], float], Path | None],
+    callbacks: tuple[
+        Callable[..., Mapping[str, Any]], Callable[[], float], Path | None, Path | None],
 ) -> KeepaliveResult:
-    refresh_fn, now_fn, auth_root = callbacks
+    refresh_fn, now_fn, auth_root, real_home = callbacks
     backup = target.with_name(f"{TOKEN_NAME}.bak")
     token = _valid_token(target)
     recovered = token is None
@@ -226,18 +244,18 @@ def _maintain_inactive(
         if recovered:
             _atomic_write(target, token)
         return KeepaliveResult(KeepaliveStatus.FRESH, slot, expiry_epoch=expiry, token_path=target)
-    updated = _refreshed_token(token, refresh_fn, now_fn, auth_root)
+    updated = _refreshed_token(token, refresh_fn, now_fn, auth_root, real_home)
     _atomic_write(backup, token)
     _atomic_write(target, updated)
     return KeepaliveResult(
-        KeepaliveStatus.REFRESHED, slot, expiry_epoch=_expiry(updated), token_path=target,
-    )
+        KeepaliveStatus.REFRESHED, slot, expiry_epoch=_expiry(updated), token_path=target)
 
 
 def ensure_slot_token_fresh(
     slot: str, slot_home: Path, *, auth_root: Path | None = None,
-    threshold_s: float = 3000.0, **options: Any,
+    real_home: Path | None = None, **options: Any,
 ) -> KeepaliveResult:
+    threshold_s = options.pop("threshold_s", 3000.0)
     allow_missing_state = options.pop("allow_missing_state", False)
     refresh_fn = options.pop("refresh_fn", None) or default_oauth_refresh
     now_fn = options.pop("now_fn", time.time)
@@ -247,7 +265,7 @@ def ensure_slot_token_fresh(
         return KeepaliveResult(KeepaliveStatus.ERROR, slot, reason="invalid_slot")
     if not math.isfinite(threshold_s) or threshold_s < 0:
         return KeepaliveResult(KeepaliveStatus.ERROR, slot, reason="invalid_threshold")
-    root = auth_root if auth_root is not None else _default_auth_root()
+    root = auth_root if auth_root is not None else _default_auth_root(real_home)
     gemini_dir = slot_home / ".gemini"
     target = gemini_dir / TOKEN_NAME
     host_path = root / "profiles" / slot / "token.json"
@@ -259,33 +277,17 @@ def ensure_slot_token_fresh(
             if active_id == slot:
                 return _sync_active(slot, host_path, target, now_fn(), threshold_s)
             return _maintain_inactive(
-                slot, target, host_path, threshold_s, (refresh_fn, now_fn, root),
-            )
+                slot, target, host_path, threshold_s, (refresh_fn, now_fn, root, real_home))
     except Exception as exc:
         return KeepaliveResult(
-            KeepaliveStatus.ERROR, slot, reason=f"keepalive_failed:{type(exc).__name__}"
-        )
+            KeepaliveStatus.ERROR, slot, reason=f"keepalive_failed:{type(exc).__name__}")
 
 
-def prepare_container_gemini_dir(
-    slot_home: Path, *, parent_dir: Path | None = None
-) -> Path:
+def prepare_container_gemini_dir(slot_home: Path, *, parent_dir: Path | None = None) -> Path:
     token = _valid_token(slot_home / ".gemini" / TOKEN_NAME)
     if token is None:
         raise ValueError("token_unavailable")
-    inner = _inner_token(token)
-    sanitized = {
-        key: inner[key]
-        for key in ("access_token", "token_type", "expiry", "expiry_date")
-        if key in inner
-    }
-    sanitized.setdefault("token_type", "Bearer")
-    sanitized.setdefault("expiry", _expiry(inner))
-    if isinstance(token.get("token"), Mapping):
-        exported = {k: token[k] for k in ("auth_method", "id_token_email") if k in token}
-        exported["token"] = sanitized
-    else:
-        exported = sanitized
+    exported = _sanitized_token(token)
     directory = Path(tempfile.mkdtemp(prefix="agy-gemini-", dir=parent_dir))
     try:
         os.chmod(directory, 0o700)
