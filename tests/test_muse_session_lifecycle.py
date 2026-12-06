@@ -403,3 +403,191 @@ def test_base_teardown_sends_session_leave_with_stop_true() -> None:
         and message.get("params", {}).get("stop") is True
         for message in messages
     )
+
+
+def test_rw001_immutable_mapping_abort_and_cancel_leave_once() -> None:
+    for cancel in (False, True):
+        driver = MuseRetainingDriver()
+        handle = Handle()
+        ctx = MappingProxyType({"conversation_key": "conv-rw001"})
+        with (
+            patch.object(MuseMspDriver, "prepare_turn", return_value=True),
+            patch.object(
+                MuseMspDriver, "perform_turn_teardown", return_value=True
+            ) as leave,
+            patch.object(
+                MuseMspDriver, "build_cancel_payload", return_value=b"cancel"
+            ),
+        ):
+            assert driver.prepare_turn(handle, ctx)
+            plan = active_plan(driver, handle)
+            if cancel:
+                assert driver.build_cancel_payload() == b"cancel"
+            else:
+                driver.abort_turn(ctx, handle)
+            driver.perform_turn_teardown(handle, ctx)
+
+            assert leave.call_count == 1
+            assert leave.call_args.args[1]["_msp_session_id"] == plan.sid
+            assert driver.lifecycle.drain() == []
+
+            assert driver.prepare_turn(handle, ctx)
+            next_plan = active_plan(driver, handle)
+            assert next_plan.start_new
+            assert next_plan.sid != plan.sid
+            driver.abort_turn(ctx, handle)
+            driver.perform_turn_teardown(handle, ctx)
+
+
+def test_f011_adapter_early_close_and_midturn_error_do_not_retain(
+    monkeypatch,
+) -> None:
+    from adapters.stdio_resident_adapter import StdioResidentAdapter
+    from core.stdio_resident.config import StdioPoolConfig
+
+    for midturn_error in (False, True):
+        driver = MuseRetainingDriver()
+        handle = Handle()
+        started_sids: list[str] = []
+
+        def execute_turn(*args, **kwargs):
+            options = next(
+                value
+                for value in (*args, *kwargs.values())
+                if hasattr(value, "extra_turn_context")
+            )
+
+            def raw_stream():
+                try:
+                    assert driver.prepare_turn(handle, options.extra_turn_context)
+                    started_sids.append(active_plan(driver, handle).sid)
+                    yield "chunk"
+                    if midturn_error:
+                        raise RuntimeError("midturn")
+                finally:
+                    driver.perform_turn_teardown(handle, options.extra_turn_context)
+
+            return raw_stream()
+
+        adapter = object.__new__(StdioResidentAdapter)
+        adapter.id = "muse"
+        adapter._protocol = "msp-v1"
+        adapter._hmac_secret = b"k"
+        adapter._require_auth = False
+        adapter._options = {}
+        adapter._driver_config = {}
+        adapter._config = StdioPoolConfig()
+        adapter._driver = driver
+        adapter._session_manager = SimpleNamespace()
+        adapter._runtime = SimpleNamespace(execute_turn=execute_turn)
+        adapter._sync_protocol = lambda: "msp-v1"
+        adapter._cli_argv = ["muse"]
+
+        envelope = SimpleNamespace(
+            identity=SimpleNamespace(
+                ephemeral=False,
+                principal_hash="p-f011",
+                scoped_session_id="conv-f011",
+            ),
+            emulate_tools=False,
+            messages=[],
+        )
+        monkeypatch.setattr(
+            "adapters.stdio_resident_adapter.build_resident_envelope_from_chat",
+            lambda *args, envelope=envelope, **kwargs: (envelope, "FULL"),
+        )
+        monkeypatch.setattr(
+            "adapters.stdio_resident_adapter.stream_assembled_deltas",
+            lambda raw_stream, *args, **kwargs: raw_stream,
+        )
+
+        with (
+            patch.object(MuseMspDriver, "prepare_turn", return_value=True),
+            patch.object(MuseMspDriver, "perform_turn_teardown", return_value=True),
+        ):
+            gen = adapter.execute_chat({
+                "model": "muse-ember-1.0",
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+            if midturn_error:
+                with pytest.raises(RuntimeError, match="midturn"):
+                    list(gen)
+            else:
+                next(gen)
+                gen.close()
+
+            assert len(started_sids) == 1
+            assert driver.lifecycle.drain() == []
+            next_ctx = context(
+                conversation_key="conv-f011",
+                principal_hash="p-f011",
+                tracker_action="delta",
+            )
+            assert driver.prepare_turn(handle, next_ctx)
+            next_plan = active_plan(driver, handle)
+            assert next_plan.start_new
+            assert next_plan.sid != started_sids[0]
+            driver.abort_turn(next_ctx, handle)
+            driver.perform_turn_teardown(handle, next_ctx)
+
+
+def test_f013_fresh_sid_delta_always_requires_full_prompt() -> None:
+    store = MuseSessionLifecycleStore()
+    ephemeral_plan = store.plan_turn(
+        key(), ephemeral=True, tracker_action="delta"
+    )
+    assert ephemeral_plan.start_new is True
+    assert ephemeral_plan.require_full_prompt is True
+
+    new_thread_plan = store.plan_turn(
+        key(), ephemeral=False, new_thread=True, tracker_action="delta"
+    )
+    assert new_thread_plan.start_new is True
+    assert new_thread_plan.require_full_prompt is True
+
+    empty_key = SessionKey("handle", 0, "", "", "principal|", "")
+    empty_plan = store.plan_turn(empty_key, ephemeral=False, tracker_action="delta")
+    assert empty_plan.start_new is True
+    assert empty_plan.require_full_prompt is True
+
+    driver = MuseRetainingDriver()
+    handle = Handle()
+    with (
+        patch.object(MuseMspDriver, "prepare_turn", return_value=True),
+        patch.object(MuseMspDriver, "perform_turn_teardown", return_value=True),
+    ):
+        first_ctx = context()
+        assert driver.prepare_turn(handle, first_ctx)
+        first_sid = active_plan(driver, handle).sid
+        assert driver.perform_turn_teardown(handle, first_ctx)
+
+        delta_ctx = context(tracker_action="delta")
+        assert driver.prepare_turn(handle, delta_ctx)
+        retained_plan = active_plan(driver, handle)
+        assert retained_plan.sid == first_sid
+        assert retained_plan.start_new is False
+        assert retained_plan.require_full_prompt is False
+        assert driver.perform_turn_teardown(handle, delta_ctx)
+
+        for flag in ("ephemeral", "new_thread"):
+            fresh_ctx = context(
+                **{
+                    flag: True,
+                    "tracker_action": "delta",
+                    "_full_prompt_fallback": "FULL_PREFIX_PAYLOAD",
+                }
+            )
+            assert driver.prepare_turn(handle, fresh_ctx)
+            fresh_plan = active_plan(driver, handle)
+            assert fresh_plan.start_new is True
+            assert fresh_plan.require_full_prompt is True
+            payload = driver.encode_turn("DELTA_ONLY", fresh_ctx)
+            messages = [
+                json.loads(line)
+                for line in payload.decode("utf-8").splitlines()
+                if line.strip()
+            ]
+            wire = json.dumps(messages)
+            assert "FULL_PREFIX_PAYLOAD" in wire
+            assert "DELTA_ONLY" not in wire
+            assert driver.perform_turn_teardown(handle, fresh_ctx)

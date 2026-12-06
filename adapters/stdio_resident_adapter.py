@@ -174,7 +174,10 @@ class StdioResidentAdapter(BackendAdapter):
         return (self._hmac_secret, self._protocol, self._effective_require_auth())
 
     def _abort_turn(self, turn_context: dict[str, Any]) -> None:
-        """Mark the turn failed and let the driver evict any in-flight session."""
+        """Mark the turn failed and evict the in-flight session (idempotent)."""
+        if turn_context.get("_abort_done"):
+            return
+        turn_context["_abort_done"] = True
         turn_context["_turn_ok"] = False
         abort_fn = getattr(self._driver, "abort_turn", None)
         if callable(abort_fn):
@@ -240,11 +243,13 @@ class StdioResidentAdapter(BackendAdapter):
             try:
                 raw_stream = mock_stream() if callable(mock_stream) else self._runtime.execute_turn(envelope, options)
                 with closing(raw_stream) as stream:
-                    yield from stream_assembled_deltas(
-                        stream,
-                        usage_enabled=sample_usage_enabled(data),
-                        usage_sink=usage_sink,
-                    )
+                    try:
+                        yield from stream_assembled_deltas(
+                            stream, usage_enabled=sample_usage_enabled(data), usage_sink=usage_sink
+                        )
+                    except BaseException:
+                        self._abort_turn(extra_turn_context)
+                        raise
             except BaseException:
                 self._abort_turn(extra_turn_context)
                 raise

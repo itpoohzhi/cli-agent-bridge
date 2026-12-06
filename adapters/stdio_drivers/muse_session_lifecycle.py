@@ -42,9 +42,9 @@ class SessionPlan:
 
     sid: str
     start_new: bool
-    evict_old_sid: str | None
-    leave_after_turn: bool
-    require_full_prompt: bool
+    evict_old_sid: str | None = None
+    leave_after_turn: bool = False
+    require_full_prompt: bool = False
 
 
 def is_zero_canon(ctx: Mapping[str, Any], handle: Any = None) -> bool:
@@ -103,11 +103,7 @@ class MuseSessionLifecycleStore:
         return old[1] if old is not None else None
 
     def plan_turn(
-        self,
-        key: SessionKey,
-        *,
-        ephemeral: bool,
-        new_thread: bool = False,
+        self, key: SessionKey, *, ephemeral: bool, new_thread: bool = False,
         tracker_action: str = "full",
     ) -> SessionPlan:
         """Plan one turn: retain an identical live session or start a fresh one."""
@@ -115,13 +111,7 @@ class MuseSessionLifecycleStore:
         with self._lock:
             existing = self._sessions.get(key.handle_id)
             if retainable and existing is not None and existing[0] == key and key.generation >= 0:
-                return SessionPlan(
-                    sid=existing[1],
-                    start_new=False,
-                    evict_old_sid=None,
-                    leave_after_turn=False,
-                    require_full_prompt=False,
-                )
+                return SessionPlan(sid=existing[1], start_new=False, require_full_prompt=False)
             old = self._sessions.pop(key.handle_id, None)
         delta = tracker_action == _DELTA_ACTION
         return SessionPlan(
@@ -129,7 +119,7 @@ class MuseSessionLifecycleStore:
             start_new=True,
             evict_old_sid=old[1] if old is not None else None,
             leave_after_turn=not retainable,
-            require_full_prompt=delta and not ephemeral and not new_thread,
+            require_full_prompt=delta,
         )
 
     def commit_turn(self, key: SessionKey, plan: SessionPlan, *, ok: bool) -> str | None:
@@ -168,7 +158,7 @@ class MuseRetainingDriver(MuseMspDriver):
     def __init__(self, config: Mapping[str, Any] | None = None) -> None:
         super().__init__(config)
         self._lifecycle = MuseSessionLifecycleStore()
-        self._in_flight: dict[str, tuple[SessionKey, SessionPlan]] = {}
+        self._in_flight: dict[str, tuple[SessionKey, SessionPlan, bool]] = {}
         self._tls = threading.local()
 
     @property
@@ -185,40 +175,38 @@ class MuseRetainingDriver(MuseMspDriver):
         conv = "" if ctx.get("ephemeral") else str(ctx.get("conversation_key") or "").strip()
         scope = f"{ctx.get('principal_hash') or ''}|{ctx.get('review_profile') or ''}"
         return SessionKey(
-            _handle_id(handle),
-            _handle_generation(handle),
+            _handle_id(handle), _handle_generation(handle),
             resolve_model_id(ctx, self._config) or "",
-            str(ctx.get("cwd") or ""),
-            scope,
-            conv,
+            str(ctx.get("cwd") or ""), scope, conv,
         )
 
     @staticmethod
     def _as_ctx(turn_context: Any) -> dict[str, Any]:
-        if isinstance(turn_context, dict):
-            return turn_context
         if isinstance(turn_context, Mapping):
-            return dict(turn_context)
+            return turn_context if isinstance(turn_context, dict) else dict(turn_context)
         return {}
 
-    def _clear_in_flight(self, handle_id: str) -> tuple[SessionKey, SessionPlan] | None:
+    def _clear_in_flight(self, handle_id: str) -> tuple[SessionKey, SessionPlan, bool] | None:
         with self._lifecycle.lock:
             entry = self._in_flight.pop(handle_id, None)
         self._tls.active = None
         return entry
 
     def prepare_turn(self, handle: Any, turn_context: Any = None, timeout_s: float = 5.0) -> bool:
-        """Retain a live session, or evict the old one and run ``session/start``.
-
-        Never commits: the session becomes reusable only in ``perform_turn_teardown``.
-        """
+        """Retain a live session or evict + ``session/start``; commit only in teardown."""
         self.last_late_usage = None
         ctx = self._as_ctx(turn_context)
         key = self._build_key(handle, ctx)
+        stale = self._clear_in_flight(key.handle_id)
+        if stale is not None and stale[2]:
+            try:
+                _ = super().perform_turn_teardown(
+                    handle, {**ctx, "_msp_session_id": stale[1].sid}, timeout_s
+                )
+            except Exception:  # noqa: BLE001 - best effort leave of an aborted session
+                _LOG.debug("muse stale session leave failed", exc_info=True)
         plan = self._lifecycle.plan_turn(
-            key,
-            ephemeral=is_zero_canon(ctx, handle),
-            new_thread=bool(ctx.get("new_thread")),
+            key, ephemeral=is_zero_canon(ctx, handle), new_thread=bool(ctx.get("new_thread")),
             tracker_action=str(ctx.get("tracker_action") or "full"),
         )
         if plan.evict_old_sid:
@@ -237,11 +225,12 @@ class MuseRetainingDriver(MuseMspDriver):
                 _ = self._clear_in_flight(key.handle_id)
                 return False
         with self._lifecycle.lock:
-            self._in_flight[key.handle_id] = (key, plan)
+            self._in_flight[key.handle_id] = (key, plan, False)
         self._tls.active = (key.handle_id, plan)
         self._last_session_id = plan.sid
         if isinstance(turn_context, dict):
             turn_context["_msp_session_id"] = plan.sid
+            turn_context["_muse_handle_id"] = key.handle_id
             turn_context["_muse_require_full_prompt"] = plan.require_full_prompt
         return True
 
@@ -259,19 +248,23 @@ class MuseRetainingDriver(MuseMspDriver):
             full = work_ctx.get("_full_prompt_fallback")
             if isinstance(full, str) and full:
                 prompt = full
+            else:
+                _LOG.warning("muse_full_prompt_fallback_missing sid=%s", work_ctx.get("_msp_session_id"))
         return super().encode_turn(prompt, work_ctx)
 
     def abort_turn(self, turn_context: Mapping[str, Any] | None = None, handle: Any = None) -> None:
-        """Evict the in-flight session after an error or cancellation."""
-        _ = turn_context
+        """Invalidate now; keep the in-flight entry (marked aborted) for teardown."""
         active = getattr(self._tls, "active", None)
-        handle_id = _handle_id(handle) if handle is not None else (active[0] if active else None)
+        ctx_hid = turn_context.get("_muse_handle_id") if isinstance(turn_context, Mapping) else None
+        handle_id = _handle_id(handle) if handle is not None else (active[0] if active else ctx_hid)
         self._tls.active = None
-        if handle_id is None:
+        if not handle_id:
             return
-        with self._lifecycle.lock:
-            _ = self._in_flight.pop(handle_id, None)
         _ = self._lifecycle.invalidate(handle_id)
+        with self._lifecycle.lock:
+            entry = self._in_flight.get(handle_id)
+            if entry is not None:
+                self._in_flight[handle_id] = (entry[0], entry[1], True)
 
     def build_cancel_payload(self, *args: Any, **kwargs: Any) -> bytes | None:
         """Evict the in-flight session, then build the base cancel payload."""
@@ -288,9 +281,9 @@ class MuseRetainingDriver(MuseMspDriver):
             if ctx.get("_msp_session_id"):
                 return super().perform_turn_teardown(handle, dict(ctx), timeout_s)
             return False
-        key, plan = entry
+        key, plan, aborted = entry
         turn_ok = bool(ctx.get("_turn_ok", True))
-        if turn_ok and not plan.leave_after_turn and not is_zero_canon(ctx, handle):
+        if not aborted and turn_ok and not plan.leave_after_turn and not is_zero_canon(ctx, handle):
             _ = self._lifecycle.commit_turn(key, plan, ok=True)
             return True
         _ = self._lifecycle.invalidate(key.handle_id)
