@@ -76,10 +76,25 @@ class QoderAcpDriver(AcpDriver):
     def __init__(self, config: Mapping[str, Any] | None = None) -> None:
         super().__init__()
         self._acp = OpenCodeAcpDriver(config)
-        self._last_error: dict[str, Any] | None = None
-        self._last_quota: dict[str, Any] | None = None
+        self._turn_local = threading.local()
         self._sessions: dict[tuple[int, int | None], _QoderSessionState] = {}
         self._sessions_lock = threading.Lock()
+
+    @property
+    def _last_error(self) -> dict[str, Any] | None:
+        return getattr(self._turn_local, "error", None)
+
+    @_last_error.setter
+    def _last_error(self, value: dict[str, Any] | None) -> None:
+        self._turn_local.error = value
+
+    @property
+    def _last_quota(self) -> dict[str, Any] | None:
+        return getattr(self._turn_local, "quota", None)
+
+    @_last_quota.setter
+    def _last_quota(self, value: dict[str, Any] | None) -> None:
+        self._turn_local.quota = value
 
     @property
     def capabilities(self) -> DriverCapabilities:
@@ -96,9 +111,7 @@ class QoderAcpDriver(AcpDriver):
         return argv
 
     def build_env(
-        self,
-        base_env: Mapping[str, str] | None,
-        turn_sandbox: str | None = None,
+        self, base_env: Mapping[str, str] | None, turn_sandbox: str | None = None,
     ) -> dict[str, str]:
         source = os.environ if base_env is None else base_env
         env = {key: source[key] for key in _QODER_ENV_ALLOWLIST if key in source}
@@ -128,8 +141,6 @@ class QoderAcpDriver(AcpDriver):
         """Ensure `qodercli --acp` argv under Zero-Canon."""
         _ = (model, effort)
         built = self.build_argv(argv, {})
-        # Strip every caller-supplied --tools (split and =form) and any existing
-        # --strict-mcp-config, then append exactly one canonical pair.
         cleaned: list[str] = []
         skip_value = False
         for item in built:
@@ -227,11 +238,7 @@ class QoderAcpDriver(AcpDriver):
                 return parsed
 
     def _rpc(
-        self,
-        handle: Any,
-        method: str,
-        params: Mapping[str, Any],
-        timeout_s: float,
+        self, handle: Any, method: str, params: Mapping[str, Any], timeout_s: float,
     ) -> dict[str, Any] | None:
         req_id = self._acp._allocate_id()
         payload = {
@@ -252,14 +259,8 @@ class QoderAcpDriver(AcpDriver):
         return result
 
     def prepare_turn(
-        self,
-        handle: Any,
-        turn_context: Any = None,
-        timeout_s: float = 10.0,
-        *,
-        cwd: str | None = None,
-        model: str | None = None,
-        effort: str | None = None,
+        self, handle: Any, turn_context: Any = None, timeout_s: float = 10.0, *,
+        cwd: str | None = None, model: str | None = None, effort: str | None = None,
     ) -> bool:
         ctx = dict(turn_context) if isinstance(turn_context, Mapping) else {}
         eff_cwd = str(cwd or ctx.get("cwd") or os.getcwd())
@@ -337,8 +338,7 @@ class QoderAcpDriver(AcpDriver):
             reply = None
             if "id" in parsed:
                 reply = (json.dumps({
-                    "jsonrpc": "2.0",
-                    "id": parsed["id"],
+                    "jsonrpc": "2.0", "id": parsed["id"],
                     "result": {"outcome": {"outcome": "cancelled"}},
                 }, ensure_ascii=False) + "\n").encode()
             return OpenCodeDecodedChunk(reply_bytes=reply)
@@ -360,7 +360,6 @@ class QoderAcpDriver(AcpDriver):
         if session_id is None:
             return b""
         return (json.dumps({
-            "jsonrpc": "2.0",
-            "method": "session/cancel",
+            "jsonrpc": "2.0", "method": "session/cancel",
             "params": {"sessionId": session_id},
         }, ensure_ascii=False) + "\n").encode()

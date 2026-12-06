@@ -141,7 +141,7 @@ def test_manifest_and_capabilities():
     caps = DEFAULT_CAPABILITIES["qoder-acp"]
     assert (caps.vendor_id, caps.protocol, caps.transport_class) == ("qoder", "qoder-acp", "stdio_resident")
     assert caps.supports_warm_zero_canon and caps.supports_logical_context_reset
-    assert caps.max_slots == 1
+    assert caps.max_slots == 4
     assert doc["models_overrides"]["qwen4-max"]["route_weight"] == 0
     assert doc["models_overrides"]["minimax-m4"]["quorum_eligible"] is True
 
