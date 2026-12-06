@@ -1,5 +1,6 @@
 import importlib
 import json
+import shutil
 import stat
 import sys
 from functools import partial
@@ -86,9 +87,7 @@ def test_inactive_fresh_token_does_not_refresh_or_write_profiles(setup):
     profiles_before = snapshot(setup.profiles)
     target_before = setup.target.read_bytes()
     target_mtime = setup.target.stat().st_mtime_ns
-
     result = setup.ensure()
-
     assert result.status == KeepaliveStatus.FRESH
     assert result.token_path == setup.target
     setup.refresh.assert_not_called()
@@ -120,7 +119,6 @@ def test_inactive_refresh_is_atomic_and_preserves_profiles(
 
     monkeypatch.setattr(keepalive.os, "replace", replace)
     result = setup.ensure()
-
     assert result.status == KeepaliveStatus.REFRESHED
     assert result.expiry_epoch == NOW + 7200
     setup.refresh.assert_called_once_with(
@@ -138,9 +136,7 @@ def test_corrupt_slot_recovers_from_backup_before_host_profile(setup):
     backup = token(access="backup")
     write_json(setup.backup, backup)
     profiles_before = snapshot(setup.profiles)
-
     result = setup.ensure()
-
     assert result.status == KeepaliveStatus.FRESH
     assert read_json(setup.target) == backup
     assert mode(setup.target) == 0o600
@@ -158,9 +154,7 @@ def test_corrupt_slot_recovers_expired_read_only_host_token(setup, backup_state)
     write_json(setup.host, expired)
     setup.host.chmod(0o400)
     profiles_before = snapshot(setup.profiles)
-
     result = setup.ensure()
-
     assert result.status == KeepaliveStatus.REFRESHED
     setup.refresh.assert_called_once_with(
         "refresh-secret", client_id="test-client", client_secret="client-secret",
@@ -188,9 +182,7 @@ def test_active_slot_uses_host_without_refreshing(
     setup.host.chmod(0o400)
     profiles_before = snapshot(setup.profiles)
     target_before = setup.target.read_bytes()
-
     result = setup.ensure()
-
     assert result.status == expected
     assert result.reason == reason
     setup.refresh.assert_not_called()
@@ -208,9 +200,7 @@ def test_missing_state_requires_explicit_opt_in(setup, allow_missing):
     write_json(setup.target, token(-1))
     profiles_before = snapshot(setup.profiles)
     target_before = setup.target.read_bytes()
-
     result = setup.ensure(allow_missing_state=allow_missing)
-
     assert snapshot(setup.profiles) == profiles_before
     if allow_missing:
         assert result.status == KeepaliveStatus.REFRESHED
@@ -228,11 +218,9 @@ def test_container_directory_has_private_sanitized_token(setup, tmp_path):
     original = read_json(setup.target)
     profiles_before = snapshot(setup.profiles)
     target_before = setup.target.read_bytes()
-
     directory = keepalive.prepare_container_gemini_dir(
         setup.home, parent_dir=tmp_path,
     )
-
     assert directory.parent == tmp_path
     assert directory != setup.target.parent
     assert mode(directory) == 0o700
@@ -263,15 +251,52 @@ def test_build_docker_argv_mounts_slot_home_readonly_and_gemini_overlay(tmp_path
         slot_home=slot_home, effective_cwd=tmp_path, mounts=(),
         identity=SimpleNamespace(slot=SLOT, digest="test"),
     )
-
     argv = launch.build_docker_argv(
         cfg, decision, "agy-test", ["--version"],
         container_gemini_dir=ephemeral_gemini,
     )
-
     mounts = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--mount"]
     assert f"type=bind,src={slot_home},dst={cfg.container_home},readonly" in mounts
     assert (
         f"type=bind,src={ephemeral_gemini},dst={cfg.container_home}/.gemini"
     ) in mounts
     assert "refresh_token" not in read_json(ephemeral_gemini / TOKEN_NAME)
+
+
+@pytest.mark.parametrize("flag", ("AGY_DOCKER_SKIP_KEEPALIVE", "AGY_DOCKER_KEEPALIVE_OFF"))
+def test_keepalive_off_flags_still_mask_backup_refresh_token(tmp_path, flag):
+    slot_home = tmp_path / "slot-home"
+    backup = slot_home / ".gemini" / f"{TOKEN_NAME}.bak"
+    write_json(backup, {"refresh_token": "SECRET-BAK-REFRESH"})
+    cfg = SimpleNamespace(
+        docker_bin="docker", container_home="/home/agy", tmpfs_size="64m",
+        network="none", use_proxy=False, image="agy:test",
+    )
+    decision = SimpleNamespace(
+        slot_home=slot_home, effective_cwd=tmp_path, mounts=(),
+        identity=SimpleNamespace(slot=SLOT, digest="test"),
+    )
+    overlay_dir = launch._prepare_slot_gemini(decision, {flag: "1"})
+    try:
+        assert overlay_dir is not None
+        assert overlay_dir.is_dir()
+        assert overlay_dir.resolve() != backup.parent.resolve()
+        assert mode(overlay_dir) == 0o700
+        assert not (slot_home / ".gemini" / TOKEN_NAME).exists()
+        assert not (overlay_dir / backup.name).exists()
+        assert list(overlay_dir.iterdir()) == []
+        assert all(
+            b"SECRET-BAK-REFRESH" not in path.read_bytes()
+            for path in overlay_dir.rglob("*") if path.is_file()
+        )
+        argv = launch.build_docker_argv(
+            cfg, decision, "agy-test", ["--version"],
+            container_gemini_dir=overlay_dir,
+        )
+        mounts = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--mount"]
+        assert f"type=bind,src={slot_home},dst={cfg.container_home},readonly" in mounts
+        assert f"type=bind,src={overlay_dir},dst={cfg.container_home}/.gemini" in mounts
+        assert read_json(backup)["refresh_token"] == "SECRET-BAK-REFRESH"
+    finally:
+        if overlay_dir is not None:
+            shutil.rmtree(overlay_dir)

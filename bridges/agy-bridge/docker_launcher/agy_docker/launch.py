@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,9 +28,7 @@ from .slot_keepalive import (
     prepare_container_gemini_dir,
 )
 
-type _PrevHandler = (
-    Callable[[int, FrameType | None], None] | int | signal.Handlers | None
-)
+type _PrevHandler = Callable[[int, FrameType | None], None] | int | signal.Handlers | None
 
 # Docker parses --mount as CSV (encoding/csv, last-wins duplicate keys), so a
 # comma or double quote can inject extra fields; CR/LF/NUL break the record.
@@ -224,16 +223,21 @@ def _supervise(cfg: DockerConfig, docker_cmd: Sequence[str], name: str) -> int:
 def _prepare_slot_gemini(
     decision: PolicyDecision, env: Mapping[str, str]
 ) -> Path | None:
-    """Check credentials before preparing an ephemeral, sanitized token mount."""
+    """Always mask slot credentials with an ephemeral, sanitized directory."""
     slot_home = decision.slot_home
     if slot_home is None:
         return None
-    token_path = slot_home / ".gemini" / "jetski-standalone-oauth-token"
-    if not token_path.exists() and (
+    skip_keepalive = (
         env.get("AGY_DOCKER_SKIP_KEEPALIVE") == "1"
         or env.get("AGY_DOCKER_KEEPALIVE_OFF") == "1"
-    ):
-        return None
+    )
+    if skip_keepalive:
+        token_path = slot_home / ".gemini" / "jetski-standalone-oauth-token"
+        if token_path.exists():
+            return prepare_container_gemini_dir(slot_home)
+        directory = Path(tempfile.mkdtemp(prefix="agy-gemini-empty-"))
+        os.chmod(directory, 0o700)
+        return directory
     auth_root = (
         Path(env.get("AGY_REAL_HOME") or env.get("HOME") or Path.home())
         / ".config" / "agy-auth"
