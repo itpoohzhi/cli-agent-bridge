@@ -59,6 +59,7 @@ _REQUIRED_MODULES = (
     "paths.py",
     "policy.py",
     "selection.py",
+    "slot_keepalive.py",
     "slot_publish.py",
     "token_guard.py",
 )

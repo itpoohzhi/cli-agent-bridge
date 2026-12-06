@@ -33,6 +33,7 @@ _REQUIRED_PACKAGE_MODULES: tuple[str, ...] = (
     "agy_docker/paths.py",
     "agy_docker/policy.py",
     "agy_docker/selection.py",
+    "agy_docker/slot_keepalive.py",
     "agy_docker/slot_publish.py",
     "agy_docker/token_guard.py",
 )

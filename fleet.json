@@ -1573,48 +1573,6 @@
       }
     },
     {
-      "id": "gemini-3.8-flash",
-      "backend": "agy",
-      "name": "Gemini 3.8 Flash (AGY bridge)",
-      "efforts": [
-        "low",
-        "medium",
-        "high"
-      ],
-      "default_effort": "high",
-      "context_window": 1048576,
-      "max_tokens": 65536,
-      "input": [
-        "text",
-        "tools"
-      ],
-      "images": {
-        "status": "unverified"
-      },
-      "upstream_model": "gemini-3.8-flash"
-    },
-    {
-      "id": "gemini-3.8-flash-agy",
-      "backend": "agy",
-      "name": "Gemini 3.8 Flash (AGY bridge)",
-      "efforts": [
-        "low",
-        "medium",
-        "high"
-      ],
-      "default_effort": "high",
-      "context_window": 1048576,
-      "max_tokens": 65536,
-      "input": [
-        "text",
-        "tools"
-      ],
-      "images": {
-        "status": "unverified"
-      },
-      "upstream_model": "gemini-3.8-flash"
-    },
-    {
       "id": "gemini-4-argon",
       "backend": "agy",
       "name": "Gemini 4 Argon (AGY bridge)",
@@ -1702,11 +1660,9 @@
       "backend": "agy",
       "name": "Gemini Pro Orchestrator (AGY)",
       "efforts": [
-        "low",
-        "medium",
-        "high"
+        "off"
       ],
-      "default_effort": "high",
+      "default_effort": "off",
       "context_window": 1048576,
       "max_tokens": 65536,
       "input": [
@@ -1722,11 +1678,9 @@
       "backend": "agy",
       "name": "Gemini Pro Orchestrator Argon (AGY)",
       "efforts": [
-        "low",
-        "medium",
-        "high"
+        "off"
       ],
-      "default_effort": "high",
+      "default_effort": "off",
       "context_window": 1048576,
       "max_tokens": 65536,
       "input": [
@@ -1742,12 +1696,9 @@
       "backend": "agy",
       "name": "Gemini Pro Orchestrator Neon (AGY)",
       "efforts": [
-        "low",
-        "medium",
-        "high",
-        "xhigh"
+        "off"
       ],
-      "default_effort": "high",
+      "default_effort": "off",
       "context_window": 1048576,
       "max_tokens": 65536,
       "input": [
@@ -2208,6 +2159,29 @@
         435
       ],
       "upstream_model": "claude-sonnet-5-5"
+    },
+    {
+      "id": "gemini-3.8-flash",
+      "backend": "droid",
+      "name": "Gemini 3.8 Flash (Droid bridge)",
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "default_effort": "high",
+      "context_window": 1048576,
+      "max_tokens": 65536,
+      "images": {
+        "status": "unverified"
+      },
+      "policy_lines": [
+        100,
+        142,
+        174,
+        431
+      ],
+      "upstream_model": "gemini-3.8-flash"
     },
     {
       "id": "gemini-3.8-flash-droid",

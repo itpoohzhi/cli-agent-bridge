@@ -1,13 +1,13 @@
 {
-  "compiled_at": "2026-12-05T21:21:44+0300",
+  "compiled_at": "2026-12-06T15:59:56+0300",
   "compiler_version": 1,
-  "fleet_sha256": "5d2225a37043faf871621f70a3f68e7bcdfcee883cf5df102e97e5133a42ffec",
+  "fleet_sha256": "24898aca70ab334908fdf598a33b62babaae5662977b2b0dfb03ea9a5f0fe2d2",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
       "_fleet.yaml": "0743278513e741b023ec52c0414041b2f2ef2bc4f01b118329f3e68347ed14d0",
       "agy-passthrough.yaml": "7a05b980065274efc347c8c7b6bcce95c58a01954ac4b53083ab840d0118915f",
-      "agy.yaml": "b469a3321a89a32e65a219c0de5e924ed77bf4b5a6000561b25a5e4523a06917",
+      "agy.yaml": "309fcb4caa55857d63c983033bad73a5c79ae068d1fdb11d07c99b18566feed9",
       "claude-p-bridge-http.yaml": "86f7b8213391cc6f2def54ed12a840b64dc879309579f8b2056750eb2468fc69",
       "claude-p.yaml": "2750b4b51e153a3d87049a08299388a48f781da630096cd08a5b1219e4d0164a",
       "cloudru.yaml": "a7aab04805e15df2a34eb33a3f5c9ff826c16c070e6b29aa680c6c891f35802f",
@@ -19,8 +19,8 @@
       "deepseek-direct.yaml": "acc2f259ee2b16053286dff1bae3fbcd6ebc036059600b4f78a25a6964528690",
       "droid.yaml": "d2e2381093c695824123749e302d57028a113b7a522d7b29a8cdcc6b1c661e47",
       "gigachat-corp.yaml": "f8c7e756520819ed74d28a613a594261f9b8ed871cfd5ecfea5fef20094014a7",
-      "muse.yaml": "5e7b7200e37d0bf99afd88f59a55239736617a29d096ae6729f8273bf05a81a6",
-      "neuralwatt-flex.yaml": "a6daebbacaaab8b9cd100bfdedb7c107e5e72b7092c31513c609b9b1f82fc1fa",
+      "muse.yaml": "350c43ad001cbdd38b460ce103fb2b7c08273fa2f056494c191676e84f9f7da7",
+      "neuralwatt-flex.yaml": "41fa727cca3e849c88c3cdc41bf1882489c1bfeb908c809ffe604ab945894b53",
       "neuralwatt-speed.yaml": "a5aea4d3c0e8ba3e796319e05700415bce0d29aea407312b8b8e1cf72b00527d",
       "neuralwatt.yaml": "de011ead7c580ee1dc8bd829d97c31ef84f697469b3f1576b8ea3d9344ce45db",
       "openai-key-2.yaml": "1478a3b76bf106fe3ba224f4a29302eadd142aa81de628d465b9b9cdb71e78d6",
@@ -31,9 +31,9 @@
       "opencode-go.yaml": "4a13fc284365591e4db0195da784c029d65374d85c8482c7f3f14545195687e8",
       "opencode-resident.yaml": "8453a5d1911744e0b15096215fc3dbf9d9415f33d1b948a6d0672e24c29295c7",
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
-      "qoder-acp.yaml": "dfb043bc654a873c9f16472385bd098fac99c47ae738ba3d9e225d741bb4edd8"
+      "qoder-acp.yaml": "e153de603fdfc2424b19acf0951859e56761138953b3d2ea13ee1a7d403a4180"
     },
-    "manifests_sha256": "db5c8802f13cf9c542c6acd4d4e29ba1a06a5620831ea7b9387b183d3595d3c8"
+    "manifests_sha256": "88066cd6008811dba1dc6df5223e0a1e1a6f73dd5fafc3afcb69fa358b7ec7b3"
   },
   "models": {
     "beam-free": {
@@ -1338,7 +1338,7 @@
       "bridge": true,
       "enabled": true,
       "kind": "stdio_resident",
-      "max_concurrent": 20,
+      "max_concurrent": 4,
       "quota_group": "qoder",
       "timeout_s": 300
     }

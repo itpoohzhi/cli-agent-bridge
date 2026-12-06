@@ -4,37 +4,35 @@
 
 from __future__ import annotations
 
-import json
+import tempfile
+import threading
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any, ClassVar, cast, override
 
 from core.claude_effort import normalize_claude_cli_effort
 from core.claude_zero_canon import (
-    CLAUDE_PRESERVED_CA_FILES,
-    build_claude_zero_canon_env,
     build_claude_zero_canon_flags,
-    filter_claude_settings,
-    filter_claude_state,
     find_forbidden_claude_flags,
-    serialize_claude_json,
 )
-from core.stdio_resident.claude_turn_wire import (
-    build_claude_turn_options,
-    encode_user_turn,
+from core.exec_profile_claude_wire import (
+    build_claude_exec_argv,
+    build_claude_exec_turn_options,
+    build_claude_isolated_env,
+    build_exec_env,
+    clean_claude_zero_canon_head,
+    format_claude_server_tool_progress,
+    is_claude_server_exec,
 )
-from core.stdio_resident.claude_std_isolation import apply_claude_std_isolation
+from core.stdio_resident.claude_turn_wire import encode_user_turn
 from core.stdio_resident.codex_std_home import claude_std_filtered_settings_path
 from core.stdio_resident.config import suppress_builtin_tools_enabled
-from core.stdio_resident.protocol_driver import DecodedChunk, DriverCapabilities, StreamJsonDriver
-from core.stdio_resident.usage_extract import extract_claude_usage
-from core.zero_canon_fs import (
-    ensure_private_dir,
-    sanitize_zero_canon_env,
-    should_exclude_dynamic_system_prompt_sections,
-    write_atomic_0600,
-    write_atomic_text_0600,
+from core.stdio_resident.protocol_driver import (
+    DecodedChunk,
+    DriverCapabilities,
+    StreamJsonDriver,
 )
+from core.stdio_resident.usage_extract import extract_claude_usage
+from core.zero_canon_fs import should_exclude_dynamic_system_prompt_sections
 
 
 class ClaudeStreamJsonDriver(StreamJsonDriver):
@@ -47,34 +45,56 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
     )
     FAST_FAIL_STATUSES: ClassVar[frozenset[int]] = frozenset({429})
 
+    def __init__(self) -> None:
+        self._turn: threading.local = threading.local()
+
     @override
     def build_argv(self, base_argv: list[str], options: Mapping[str, Any]) -> list[str]:
-        argv = list(base_argv)
-        if not self._has_flag(argv, "--print"):
-            argv.append("--print")
-        if not self._has_flag(argv, "--input-format"):
-            argv.extend(("--input-format", "stream-json"))
-        if not self._has_flag(argv, "--output-format"):
-            argv.extend(("--output-format", "stream-json"))
-        if self._should_suppress_builtin_tools(options) and not self._has_flag(argv, "--tools"):
-            argv.extend(("--tools", ""))
-
-        apply_claude_std_isolation(argv, options, self._has_flag)
-        managed_options = {
-            "print", "input_format", "output_format", "suppress_builtin_tools", "emulate_tools",
-            "strict_mcp_config", "disable_slash_commands", "review_profile", "disable_user_settings",
-        }
-        for name, value in options.items():
-            normalized_name = name.removeprefix("--").replace("-", "_")
-            if normalized_name in managed_options or value is None or value is False:
-                continue
-            flag = name if name.startswith("--") else f"--{name.replace('_', '-')}"
-            if self._has_flag(argv, flag):
-                continue
-            argv.append(flag)
-            if value is not True:
-                argv.append(str(value))
+        argv = build_claude_exec_argv(
+            base_argv,
+            options,
+            self._has_flag,
+            self._should_suppress_builtin_tools(options),
+        )
+        previous = getattr(self._turn, "home", None)
+        if previous is not None:
+            previous.cleanup()
+            self._turn.home = None
+        self._turn.exec_plan = options.get("exec_plan")
         return argv
+
+    @override
+    def build_env(self, base_env: dict[str, str], turn_sandbox: str | None = None) -> dict[str, str]:
+        """ro получает приватный HOME, принадлежащий текущему потоку."""
+        plan: object = getattr(self._turn, "exec_plan", None)
+        if not is_claude_server_exec(plan) or plan.effective_profile != "ro":
+            return dict(base_env)
+        root = tempfile.TemporaryDirectory(prefix="claude-exec-ro-")
+        try:
+            env = build_exec_env(base_env, plan, root.name)
+        except BaseException:
+            root.cleanup()
+            raise
+        self._turn.home = root
+        return env
+
+    @override
+    def prepare_turn(self, handle: Any, turn_context: Any, timeout_s: float = 5.0) -> bool:
+        """Серверный контекст определяет режим декодирования этого потока."""
+        self._turn.exec_plan = (
+            cast(Mapping[str, Any], turn_context).get("exec_plan") if isinstance(turn_context, Mapping) else None
+        )
+        return True
+
+    @override
+    def perform_turn_teardown(self, handle: Any, turn_context: Any, timeout_s: float = 2.0) -> bool:
+        """Сбрасывает режим и удаляет изолированный HOME после хода."""
+        self._turn.exec_plan = None
+        root = getattr(self._turn, "home", None)
+        if root is not None:
+            root.cleanup()
+            self._turn.home = None
+        return True
 
     @override
     def encode_turn(
@@ -84,10 +104,8 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
     ) -> bytes:
         return encode_user_turn(prompt, turn_context)
 
-    def build_turn_options(
-        self, base_options: Mapping[str, Any], envelope: Any
-    ) -> dict[str, Any]:
-        return build_claude_turn_options(base_options, envelope)
+    def build_turn_options(self, base_options: Mapping[str, Any], envelope: Any) -> dict[str, Any]:
+        return build_claude_exec_turn_options(base_options, envelope)
 
     @override
     def decode_line(self, raw_line: str) -> DecodedChunk | None:
@@ -95,8 +113,7 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
         if payload is None:
             return None
 
-        text = ""
-        reasoning = ""
+        text = reasoning = ""
         event = self._mapping(payload.get("event"))
         if payload.get("type") == "stream_event" and event is not None:
             if event.get("type") == "content_block_delta":
@@ -114,6 +131,11 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
 
         tool_calls = self._extract_claude_tool_calls(payload, event)
         tool_stop = bool(tool_calls) or self._has_tool_stop(payload, event)
+        if is_claude_server_exec(getattr(self._turn, "exec_plan", None)):
+            reasoning += format_claude_server_tool_progress(payload, event)
+            tool_calls, tool_stop = [], False
+            if not is_terminal:
+                reasoning, text = reasoning + text, ""
         error = self._fast_error(payload, text, is_error)
         return DecodedChunk(
             text=text,
@@ -140,58 +162,16 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
 
     def build_zero_canon_env(self, base_env: Mapping[str, str], root: str) -> dict[str, str]:
         """Изолированные HOME/CLAUDE_CONFIG_DIR с отфильтрованными settings.json/.claude.json."""
-        home = base_env.get("HOME", "")
-        config = base_env.get("CLAUDE_CONFIG_DIR") or (f"{home}/.claude" if home else "")
-        src = Path(config) if config else None
-        dst = Path(root) / ".claude"
-        ensure_private_dir(dst, 0o700)
-        if src is not None:
-            states = (src / ".claude.json", src.parent / ".claude.json")
-            for name, keep, paths in (
-                ("settings.json", filter_claude_settings, (src / "settings.json",)),
-                (".claude.json", filter_claude_state, states),
-            ):
-                raw = next((r for r in map(self._read_json, paths) if r is not None), None)
-                if raw is not None:
-                    write_atomic_text_0600(dst / name, serialize_claude_json(keep(raw)))
-            for name in (*CLAUDE_PRESERVED_CA_FILES, ".credentials.json", "credentials.json", "auth.json"):
-                ca_src = src / name
-                if ca_src.is_file() and not ca_src.is_symlink():
-                    write_atomic_0600(dst / name, ca_src.read_bytes())
-        return build_claude_zero_canon_env(sanitize_zero_canon_env(base_env, root), root, profile="strict", config_dir=str(dst))
+        return build_claude_isolated_env(base_env, root)
 
     def build_zero_canon_argv(self, argv: list[str], model: str = "", effort: str = "") -> list[str]:
         """Fail-closed: отвергает запрещённые флаги (вкл. -c/-r) и вставляет Zero-Canon до `--`."""
         zc_flags = build_claude_zero_canon_flags(
             exclude_dynamic_system_prompt_sections=should_exclude_dynamic_system_prompt_sections()
         )
-        value_flags = frozenset({"--tools", "--setting-sources", "--mcp-config"})
-        bool_flags = frozenset({"--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"})
-        if "--" in argv:
-            split_idx = argv.index("--")
-            head, tail = list(argv[:split_idx]), list(argv[split_idx:])
-        else:
-            head, tail = list(argv), []
-        cleaned: list[str] = []
-        owned_settings = claude_std_filtered_settings_path()
-        idx = 0
-        while idx < len(head):
-            tok = head[idx]
-            if tok in ("-c", "-r"):
-                raise ValueError(f"forbidden_claude_zero_canon_flags:{tok}")
-            flag_name = tok.split("=", 1)[0]
-            value = tok.split("=", 1)[1] if "=" in tok else (head[idx + 1] if idx + 1 < len(head) else None)
-            if flag_name == "--settings" and owned_settings is not None and value == owned_settings:
-                idx += 1 if "=" in tok else 2
-                continue
-            if flag_name in bool_flags:
-                idx += 1
-                continue
-            if flag_name in value_flags:
-                idx += 2 if ("=" not in tok and idx + 1 < len(head)) else 1
-                continue
-            cleaned.append(tok)
-            idx += 1
+        split_idx = argv.index("--") if "--" in argv else len(argv)
+        cleaned = clean_claude_zero_canon_head(argv[:split_idx], claude_std_filtered_settings_path())
+        tail = argv[split_idx:]
         forbidden = find_forbidden_claude_flags(cleaned)
         if forbidden:
             raise ValueError(f"forbidden_claude_zero_canon_flags:{','.join(forbidden)}")
@@ -203,16 +183,6 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
                 cleaned.extend((flag, value))
         return [*cleaned, *tail]
 
-    @staticmethod
-    def _read_json(path: Path) -> dict[str, Any] | None:
-        if path.is_symlink():
-            return None
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        return cast(dict[str, Any], raw) if isinstance(raw, dict) else None
-
     @override
     def is_terminal(self, raw_line: str, decoded: DecodedChunk | None) -> bool:
         if decoded is not None and decoded.is_terminal:
@@ -222,15 +192,15 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
 
     @override
     def is_tool_stop(self, raw_line: str, decoded: DecodedChunk | None) -> bool:
+        if is_claude_server_exec(getattr(self._turn, "exec_plan", None)):
+            return False
         if decoded is not None:
             return decoded.is_tool_stop
         payload = self._parse_object(raw_line)
         if payload is None:
             return False
         event = self._mapping(payload.get("event"))
-        return bool(self._extract_claude_tool_calls(payload, event)) or self._has_tool_stop(
-            payload, event
-        )
+        return bool(self._extract_claude_tool_calls(payload, event)) or self._has_tool_stop(payload, event)
 
     @override
     def build_cancel_payload(self) -> bytes | None:
@@ -240,8 +210,12 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
         """Confirm that the resident Claude process is still alive."""
         _ = timeout_s
         return bool(handle.is_alive())
+
     def slot_profile_key(self, options: Mapping[str, Any]) -> str:
         """Keep `--tools ""` slots separate from default slots in the resident pool."""
+        plan = options.get("exec_plan")
+        if is_claude_server_exec(plan):
+            return f"exec:{plan.effective_profile}:{plan.authorization_scope}"
         return "tools-suppressed" if self._should_suppress_builtin_tools(options) else "default"
 
     @staticmethod
@@ -290,8 +264,4 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
             delta = cls._mapping(event.get("delta"))
             if delta is not None:
                 containers.append(delta)
-        return any(
-            item.get("type") == "tool_turn_stop"
-            or item.get("stop_reason") == "tool_use"
-            for item in containers
-        )
+        return any(item.get("type") == "tool_turn_stop" or item.get("stop_reason") == "tool_use" for item in containers)

@@ -142,8 +142,8 @@ def test_log_sanitization_env_gate_single_event(monkeypatch: pytest.MonkeyPatch,
         maybe_raise_sse_precommit_refusal(_log_handler(logs), lease, exc, 0)
     assert len(logs) == (1 if enabled == "true" else 0)
     for line in logs:
-        assert line == "resident_precommit_refusal status=502 code=unknown"
-        assert "sk-ant" not in line and "\n" not in line and "prompt" not in line
+        assert line.startswith("resident_precommit_refusal status=502 code=unknown exc_class=ResidentTurnError reason=")
+        assert "sk-ant" not in line and "0123456789" not in line and "\n" not in line and "\r" not in line and "code=200" not in line
 
 
 def test_log_ineligible_errors_emit_nothing(monkeypatch: pytest.MonkeyPatch) -> None:

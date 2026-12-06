@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-# pyright: reportAny=false, reportExplicitAny=false
+# pyright: reportAny=false, reportExplicitAny=false, reportPrivateUsage=false
 
 import os
 import time
@@ -21,13 +21,11 @@ from core.resident_canonical import (
     validate_canonical_depth,
 )
 from core.resident_identity import (
-    IdentityInputs,
     ResidentIdentity,
     ResidentRequestError,
-    resolve_resident_identity,
     validate_hmac_secret,
 )
-from core.resident_turn_envelope import ResidentTurnEnvelope
+from core.resident_turn_envelope import ResidentExecutionTrust, ResidentTurnEnvelope, resolve_chat_identity, resolve_exec_cwd, unwrap_resident_trust
 from core.stdio_resident.runtime_types import ResourceLimitError
 from core.stdio_resident.codex_std_home import (
     create_neutral_fallback_cwd,
@@ -56,7 +54,7 @@ _CONTENT_KINDS = frozenset({"content", "reasoning_content"})
 @dataclass(frozen=True, slots=True)
 class ResidentTrustConfig:
     trusted_owner_hash: Any = None
-    trusted_identity: ResidentIdentity | None = None
+    trusted_identity: ResidentIdentity | ResidentExecutionTrust | None = None
     require_auth: bool = False
     protocol: str = ""
     allowed_env_keys: frozenset[str] = DEFAULT_SAFE_FWD_ENV_KEYS
@@ -108,8 +106,8 @@ def resolve_raw_argv(
 
 
 def request_mapping(request: dict[str, Any] | Any) -> Mapping[str, Any]:
-    raw = request if isinstance(request, Mapping) else getattr(request, "__dict__", None)
-    out = cast(Mapping[str, Any], raw) if isinstance(raw, Mapping) else {}
+    raw = cast(object, request if isinstance(request, Mapping) else getattr(request, "__dict__", None))
+    out: Mapping[str, Any] = cast(Mapping[str, Any], raw) if isinstance(raw, Mapping) else {}
     return out
 
 
@@ -120,7 +118,7 @@ def _prompt(data: Mapping[str, Any]) -> str:
         messages = data.get("messages")
         items = reversed(cast(list[object], messages)) if isinstance(messages, list) else ()
         contents = (m.get("content") for item in items if (m := _as_mapping(item)))
-        out = next((cast(str, c) for c in contents if isinstance(c, str)), "")
+        out = next((c for c in contents if isinstance(c, str)), "")
     return out
 
 
@@ -154,26 +152,7 @@ def _validated_tools_and_env(
 
 
 def _resolve_identity_for_chat(data: Mapping[str, Any], secret: bytes, trust: ResidentTrustConfig) -> ResidentIdentity:
-    res: ResidentIdentity | None = trust.trusted_identity
-    if not res:
-        headers = _as_mapping(data.get("_headers"))
-        res = resolve_resident_identity(
-            IdentityInputs(
-                request=data,
-                headers=cast(Mapping[str, str] | None, headers),
-                extra=data,
-                secret=secret,
-                trusted_principal_hash=trust.trusted_owner_hash,
-                scope=data.get("scope", ""),
-                subagent_id=data.get("subagent_id", ""),
-                review_profile=normalize_review_profile(_text(data.get("review_profile"), "")),
-                protocol=trust.protocol,
-                require_auth=bool(trust.require_auth),
-                force_ephemeral=bool(data.get("force_ephemeral", False)),
-                turn_id=_text(data.get("turn_id"), ""),
-            )
-        )
-    return res
+    return resolve_chat_identity(data, secret, trust)
 
 
 def _principal_key(scope: object, principal_hash: object, subagent_id: object) -> str:
@@ -202,17 +181,18 @@ def build_resident_envelope_from_chat(
     secret: bytes,
     trust_cfg: ResidentTrustConfig | None = None,
 ) -> tuple[ResidentTurnEnvelope, str]:
-    validate_hmac_secret(secret)
+    _ = validate_hmac_secret(secret)
     trust = _pick(trust_cfg, ResidentTrustConfig())
     raw_ctx = _pick(_as_mapping(data.get("turn_context")), {})
     review_profile = normalize_review_profile(_text(data.get("review_profile"), ""))
     identity = _resolve_identity_for_chat(data, secret, trust)
-    cwd = _resolve_default_cwd(
+    _, exec_plan, _, _ = unwrap_resident_trust(trust.trusted_identity)
+    cwd = resolve_exec_cwd(exec_plan, lambda: _resolve_default_cwd(
         adapter_id,
         _text(data.get("cwd"), ""),
         review_profile,
         _principal_key(identity.scope, identity.principal_hash, identity.subagent_id),
-    )
+    ))
     raw_rpc = data.get("rpc", raw_ctx.get("rpc"))
     rpc = raw_rpc if isinstance(raw_rpc, Transcript) else Transcript()
     raw_prompt = _prompt(data)
@@ -231,7 +211,7 @@ def build_resident_envelope_from_chat(
         tool_choice=choice,
         tool_schemas=schemas,
         images=images,
-        fwd_env=child_env,
+        fwd_env=child_env, exec_plan=exec_plan,
     )
     return envelope, raw_prompt
 

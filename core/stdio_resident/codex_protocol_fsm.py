@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TypeAlias, cast
+from core import exec_profile_codex_wire as codex_wire
 from core.stdio_resident import codex_service_tier as cst, rate_limit_env as rle
 
 JsonMap: TypeAlias = Mapping[str, object]
@@ -64,6 +65,7 @@ class ProtocolState:
     retry_errors_seen: int = 0
     requested_service_tier: str | None = None
     actual_service_tier: str | None = None
+    exec_plan: codex_wire.ExecPlan | None = None
 
 
 TransitionResult: TypeAlias = tuple[ProtocolState, tuple[ProtocolEffect, ...]]
@@ -71,13 +73,6 @@ _Handler: TypeAlias = Callable[[ProtocolState, JsonMap], TransitionResult]
 _CmdHandler: TypeAlias = Callable[[ProtocolState, ProtocolEvent], TransitionResult]
 
 _DELTAS: Mapping[str, str] = {"item/agentMessage/delta": "content", "item/reasoning/textDelta": "reasoning", "item/reasoning/summaryTextDelta": "reasoning_summary"}
-_TOOL_METHODS = frozenset((
-    "item/tool/call item/tool/requestUserInput applyPatchApproval execCommandApproval "
-    + "item/commandExecution/requestApproval item/fileChange/requestApproval item/permissions/requestApproval "
-    + "item/commandExecution/outputDelta item/fileChange/outputDelta item/commandExecution/terminalInteraction "
-    + "item/fileChange/patchUpdated item/mcpToolCall/progress"
-).split())
-_TOOL_ITEMS = frozenset("commandExecution fileChange mcpToolCall dynamicToolCall collabAgentToolCall webSearch".split())
 _THREAD_PHASES = frozenset((ProtocolPhase.INITIALIZED, ProtocolPhase.THREAD_READY, ProtocolPhase.COMPLETED, ProtocolPhase.CANCELLED))
 _TURN_PHASES = frozenset((ProtocolPhase.THREAD_READY, ProtocolPhase.COMPLETED, ProtocolPhase.CANCELLED))
 
@@ -118,13 +113,6 @@ def _extract_id(res: JsonMap | None, obj: str, flat: str) -> str | None:
     return _str(nested.get("id")) if nested is not None else _str(res.get(flat))
 
 
-def _is_tool_event(method: str, params: JsonMap) -> bool:
-    if method in _TOOL_METHODS:
-        return True
-    item = _as_map(params.get("item")) if method in ("item/started", "item/completed") else None
-    return item is not None and item.get("type") in _TOOL_ITEMS
-
-
 def _start_initialize(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
     if s.phase is not ProtocolPhase.IDLE:
         return _fail(s, "resident_protocol_failed", "initialize requires IDLE")
@@ -133,6 +121,7 @@ def _start_initialize(s: ProtocolState, event: ProtocolEvent) -> TransitionResul
     return replace(s, phase=ProtocolPhase.INITIALIZING, pending_request_id=1, next_request_id=2), (_rpc("initialize", {"clientInfo": info}, 1),)
 
 
+@codex_wire.start_policy(_fail, thread=True)
 def _start_thread(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
     if s.phase not in _THREAD_PHASES:
         return _fail(s, "resident_protocol_failed", "thread/start invalid phase")
@@ -163,6 +152,7 @@ def _start_thread(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
     return nxt, (_rpc("thread/start", params, rid),)
 
 
+@codex_wire.start_policy(_fail, thread=False)
 def _start_turn(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
     if s.phase not in _TURN_PHASES or s.thread_id is None:
         return _fail(s, "resident_protocol_failed", "turn/start needs server threadId")
@@ -285,6 +275,7 @@ def _on_turn_started(s: ProtocolState, p: JsonMap) -> TransitionResult:
     return s, ()
 
 
+@codex_wire.native_notifications(_on_delta, _fail)
 def _on_turn_notification(s: ProtocolState, method: str, p: JsonMap) -> TransitionResult:
     if method == "turn/started":
         return _on_turn_started(s, p)
@@ -303,9 +294,6 @@ def _on_turn_notification(s: ProtocolState, method: str, p: JsonMap) -> Transiti
                 return _fail(s, "resident_protocol_failed", f"{msg} (willRetry limit {max_retries} exceeded)")
             return replace(s, retry_errors_seen=seen), ()
         return _fail(s, "resident_protocol_failed", _err(p.get("error"), "upstream err"))
-    if (s.zero_canon or s.suppress_tools) and _is_tool_event(method, p) and p.get("threadId") in (None, s.thread_id):
-        code = "zero_canon_tool_event_forbidden" if s.zero_canon else "builtin_tool_event_forbidden"
-        return _fail(s, code, f"forbidden tool: {method}")
     return s, ()
 
 

@@ -26,9 +26,19 @@ from adapters.stdio_drivers.muse_session_lifecycle import (
 class Handle:
     """Weak-referenceable resident handle with identity-based equality."""
 
-    def __init__(self, generation: int = 0) -> None:
+    def __init__(
+        self,
+        generation: int = 0,
+        *,
+        slot_id: str | None = None,
+        pid: int | None = None,
+    ) -> None:
         self.generation = generation
         self.ephemeral = False
+        if slot_id is not None:
+            self.slot_id = slot_id
+        if pid is not None:
+            self.pid = pid
 
 
 def context(**updates: object) -> dict[str, object]:
@@ -96,7 +106,48 @@ def test_standard_turn_commits_only_after_successful_teardown() -> None:
 
 def test_generation_change_encodes_full_history_in_new_session() -> None:
     driver = MuseRetainingDriver()
-    handle = Handle()
+    handle = Handle(slot_id="slot-gen", pid=1001, generation=0)
+    first = context()
+    with (
+        patch.object(MuseMspDriver, "prepare_turn", return_value=True),
+        patch.object(MuseMspDriver, "perform_turn_teardown", return_value=True) as leave,
+    ):
+        assert driver.prepare_turn(handle, first)
+        plan = active_plan(driver, handle)
+        assert plan.start_new is True
+        first_sid = plan.sid
+        first_payload = driver.encode_turn("FACT-991", first)
+        assert b"FACT-991" in first_payload
+        assert driver.perform_turn_teardown(handle, first)
+
+        handle.generation += 1
+        ctx = context()
+        assert driver.prepare_turn(handle, ctx)
+        plan = active_plan(driver, handle)
+        assert plan.start_new is False
+        assert plan.sid == first_sid
+        assert leave.call_count == 0
+        payload = driver.encode_turn("DELTA_TURN_2", ctx)
+        assert b"DELTA_TURN_2" in payload
+        assert driver.perform_turn_teardown(handle, ctx)
+
+        respawned = Handle(slot_id="slot-gen", pid=2002, generation=0)
+        second = context(_full_prompt_fallback="FULL HISTORY: FACT-991")
+        assert driver.prepare_turn(respawned, second)
+        plan = active_plan(driver, respawned)
+        assert plan.start_new is True
+        assert plan.sid != first_sid
+        payload = driver.encode_turn("DELTA_ONLY", second)
+        assert b"turn/start" in payload
+        assert b"FULL HISTORY: FACT-991" in payload
+        assert b"DELTA_ONLY" not in payload
+        assert plan.sid.encode() in payload
+        assert leave.call_count == 0
+
+
+def test_generation_rollback_starts_new_session() -> None:
+    driver = MuseRetainingDriver()
+    handle = Handle(slot_id="slot-gen", pid=1001, generation=1)
     first = context()
     with (
         patch.object(MuseMspDriver, "prepare_turn", return_value=True),
@@ -104,25 +155,17 @@ def test_generation_change_encodes_full_history_in_new_session() -> None:
     ):
         assert driver.prepare_turn(handle, first)
         first_sid = active_plan(driver, handle).sid
-        first_payload = driver.encode_turn("FACT-991", first)
-        assert b"FACT-991" in first_payload
+        driver.encode_turn("FACT-991", first)
         assert driver.perform_turn_teardown(handle, first)
+        assert leave.call_count == 0
 
-        handle.generation += 1
-        second = context(
-            tracker_action="delta",
-            _full_prompt_fallback="FULL HISTORY: FACT-991",
-        )
+        handle.generation = 0
+        second = context(_full_prompt_fallback="FULL HISTORY: FACT-991")
         assert driver.prepare_turn(handle, second)
         plan = active_plan(driver, handle)
-        assert plan.start_new
-        assert plan.require_full_prompt
+        assert plan.start_new is True
         assert plan.sid != first_sid
-        payload = driver.encode_turn("delta only", second)
-        assert b"turn/start" in payload
-        assert b"FULL HISTORY: FACT-991" in payload
-        assert b"delta only" not in payload
-        assert plan.sid.encode() in payload
+        assert leave.call_count == 1
         assert leave.call_args.args[1]["_msp_session_id"] == first_sid
 
 

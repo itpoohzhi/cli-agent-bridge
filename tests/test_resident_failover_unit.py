@@ -227,3 +227,57 @@ def test_maybe_raise_sse_precommit_refusal_returns_none_when_ineligible(
     result = maybe_raise_sse_precommit_refusal(handler, lease, exc, live_sent=live_sent)
     assert result is None
     assert lease.failures == []
+
+
+def _precommit_logs(exc: ResidentTurnError, *, sse: bool) -> list[str]:
+    handler = _FakeHandler(attempt=_attempt(), headers_sent=False)
+    logs: list[str] = []
+    with pytest.raises(RouteRefusal):
+        if sse:
+            maybe_raise_sse_precommit_refusal(handler, _FakeLease(), exc, 0, logs.append)
+        else:
+            handle_json_resident_error(handler, _FakeLease(), exc, logs.append)
+    return logs
+
+
+@pytest.mark.parametrize("sse", [False, True])
+def test_precommit_refusal_logs_cause_class_and_reason(sse: bool) -> None:
+    msg = "qoder_acp_rpc_error: bad frame"
+    exc = _resident_error(502, "resident_turn_failed", msg)
+    exc.__cause__ = ValueError(msg)
+    logs = _precommit_logs(exc, sse=sse)
+    assert len(logs) == 1
+    assert "resident_precommit_refusal status=502 code=resident_turn_failed" in logs[0]
+    assert "exc_class=ValueError" in logs[0]
+    assert "reason='qoder_acp_rpc_error: bad frame'" in logs[0]
+
+
+@pytest.mark.parametrize("sse", [False, True])
+def test_precommit_refusal_without_cause_uses_own_class(sse: bool) -> None:
+    exc = _resident_error(503, "slot_lease_timeout", "slot busy")
+    logs = _precommit_logs(exc, sse=sse)
+    assert len(logs) == 1
+    assert "status=503 code=slot_lease_timeout" in logs[0]
+    assert "exc_class=ResidentTurnError" in logs[0]
+    assert "reason='slot busy'" in logs[0]
+
+
+@pytest.mark.parametrize("sse", [False, True])
+def test_precommit_refusal_scrubs_secrets_and_newlines(sse: bool) -> None:
+    bad_code = "bad\nsk-ant-api03-abcdefghijklmnopqrstuvwxyz012345"
+    bad_msg = (
+        "boom sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345\r\n"
+        "Authorization: Bearer abcdef.ghijkl.mnopqr\tapi_key=hunter2hunter2\nINJECT"
+    )
+    exc = _resident_error(502, bad_code, bad_msg)
+    logs = _precommit_logs(exc, sse=sse)
+    assert len(logs) == 1
+    line = logs[0]
+    assert "\n" not in line
+    assert "\r" not in line
+    assert "code=unknown" in line
+    assert "exc_class=ResidentTurnError" in line
+    assert "reason=" in line
+    assert "sk-ant" not in line
+    assert "abcdef.ghijkl" not in line
+    assert "hunter2" not in line

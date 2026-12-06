@@ -32,6 +32,7 @@ family_rule:
 models_overrides:
   kimi-k3.1-pro-flex:
     name: Kimi K3.1 Pro Flex (NeuralWatt)
+    route_weight: 0
     efforts: [high, max]
     default_effort: high
     context_window: 1000000
@@ -48,6 +49,7 @@ models_overrides:
     images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
   glm-5.3-flex:
     name: GLM 5.3 Flex (NeuralWatt)
+    route_weight: 0
     efforts: [low, high, max]
     default_effort: high
     context_window: 1000000

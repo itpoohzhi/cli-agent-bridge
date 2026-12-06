@@ -138,7 +138,7 @@ def test_prepare_guard_modes(monkeypatch, capsys):
     from unittest.mock import MagicMock
     from docker_launcher.agy_docker import launch
 
-    cfg, dec, check_slot = MagicMock(name_random_bytes=2), MagicMock(identity=MagicMock(slot="slot1")), MagicMock()
+    cfg, dec, check_slot = MagicMock(name_random_bytes=2), MagicMock(identity=MagicMock(slot="slot1"), slot_home=None), MagicMock()
     monkeypatch.setattr(launch.token_guard, "check_slot", check_slot)
     monkeypatch.setattr(launch.token_guard, "create_snapshot", lambda _s, _r, **_kw: "SNAP")
     assert launch._prepare_guard(cfg, dec, {"AGY_DOCKER_TOKEN_GUARD": ""}) == ("SNAP", 0)

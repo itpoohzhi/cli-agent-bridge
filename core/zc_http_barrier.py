@@ -11,14 +11,16 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from core.session_plane.capabilities import clean_home_stdio_zc_backends
 from core.subbridge_zero_canon import is_zero_canon_profile
 from core.zc_admission import ZeroCanonAdmissionError, error_body, is_valid_server_thread_id
 from core.zero_canon_attestation_http import build_attestation_header, emit_turn_headers
 
 _JSON_CONTENT_TYPE = "application/json; charset=utf-8"
-# Explicit allowlist of stdio-resident backends that enforce Zero-Canon via clean-home
-# and preset isolation rather than Codex v2 completion proofs (fail-closed for everything else).
-_CLEAN_HOME_STDIO_ZC_BACKENDS: frozenset[str] = frozenset({"muse", "claude-p"})
+# Allowlist of stdio-resident backends that enforce Zero-Canon via clean-home and preset
+# isolation rather than Codex v2 completion proofs; derived from the capabilities registry
+# so the barrier never hardcodes backend names (fail-closed for everything else).
+_CLEAN_HOME_STDIO_ZC_BACKENDS: frozenset[str] = clean_home_stdio_zc_backends()
 
 
 def _clear_proofs(handler: Any) -> None:
@@ -39,12 +41,17 @@ def _attached_proof(handler: Any, out: Mapping[str, Any]) -> tuple[bool, Any]:
 
 
 def _allows_clean_home_without_codex_proof(backend: str | None, out: Mapping[str, Any]) -> bool:
-    """Allowproof-less 200 ONLY for explicitly allowlisted stdio_resident clean-home backends."""
+    """Allow proof-less 200 ONLY for explicitly allowlisted stdio_resident clean-home backends."""
     if not isinstance(backend, str):
         return False
-    if backend.strip().lower() not in _CLEAN_HOME_STDIO_ZC_BACKENDS:
+    norm = backend.strip().lower()
+    if norm not in _CLEAN_HOME_STDIO_ZC_BACKENDS:
         return False
-    return str(out.get("backend_kind") or "").strip().lower() == "stdio_resident"
+    if str(out.get("backend_kind") or "").strip().lower() != "stdio_resident":
+        return False
+    if norm == "qoder-acp" and out.get("zero_canon_clean_home") is False:
+        return False
+    return True
 
 
 def _prevalidate(handler: Any, out: Mapping[str, Any]) -> Any:

@@ -11,10 +11,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from docker_launcher.agy_docker import slot_keepalive
 from docker_launcher.agy_docker.cleanup import reap_orphan_containers
 from docker_launcher.agy_docker.contracts import DecisionKind, load_docker_config
 from docker_launcher.agy_docker.policy import evaluate_policy
-from docker_launcher.agy_docker.selection import build_runtime_identity, read_slot_snapshot
+from docker_launcher.agy_docker.selection import (
+    build_runtime_identity,
+    read_slot_snapshot,
+)
+from docker_launcher.agy_docker.slot_keepalive import KeepaliveResult
 
 from .zc_runtime_paths import resolve_agy_runtime_dirs
 
@@ -24,6 +29,7 @@ __all__ = [
     "active_docker_slot_label",
     "active_docker_slot_sig",
     "docker_allow_host_checkpoint",
+    "ensure_docker_slot_ready",
     "is_docker_launcher",
     "reap_stale_docker_orphans",
     "resolve_turn_runtime",
@@ -62,6 +68,19 @@ class TurnRuntimeContext:
     brain_dir: Path | None
     allow_host_checkpoint: bool
     extra_env: dict[str, str]
+
+
+def ensure_docker_slot_ready(
+    slot: str,
+    slot_home: Path,
+    *,
+    auth_root: Path | None = None,
+    threshold_s: float = 3000.0,
+) -> KeepaliveResult:
+    """Вернуть результат keepalive без подмены ошибки переходом на host."""
+    return slot_keepalive.ensure_slot_token_fresh(
+        slot, slot_home, auth_root=auth_root, threshold_s=threshold_s
+    )
 
 
 def is_docker_launcher(launcher_path: str, env: Mapping[str, str] | None = None) -> bool:
@@ -109,7 +128,7 @@ def _host_dirs(req: TurnRuntimeRequest) -> tuple[Path | None, Path | None]:
 def resolve_turn_runtime(
     req: TurnRuntimeRequest, env: Mapping[str, str] | None = None
 ) -> TurnRuntimeContext:
-    """Единая точка выбора docker/host/deny runtime для одного turn."""
+    """Единая точка выбора docker/host/deny; keepalive проверяется launcher-ом."""
     if not is_docker_launcher(req.launcher_path, env):
         conv, brain = _host_dirs(req)
         return TurnRuntimeContext(

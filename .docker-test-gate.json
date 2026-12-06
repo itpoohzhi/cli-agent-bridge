@@ -1,0 +1,4 @@
+{
+  "schema": "docker-test-gate-repo/v1",
+  "profile": "cli-agent-bridge"
+}

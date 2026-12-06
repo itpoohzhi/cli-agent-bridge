@@ -1,5 +1,4 @@
 """Тонкий адаптер резидентных stdio-процессов."""
-
 # pyright: reportAny=false, reportExplicitAny=false
 
 from __future__ import annotations
@@ -7,21 +6,17 @@ from __future__ import annotations
 import os
 import shlex
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import closing, nullcontext
-from functools import partial
+from contextlib import closing
 from typing import Any, cast, override
 
-from adapters.stdio_drivers.pool_slot_alignment import effective_active_cap
-from adapters.stdio_drivers.qoder_admission import GATE
 from adapters.stdio_resident_delta import (
     execute_stdio_turn,
-    format_stream_delta as _format_delta,  # noqa: F401
+    format_stream_delta as _format_delta,  # noqa: F401  # pyright: ignore[reportUnusedImport]
     sample_usage_enabled,
     stream_assembled_deltas,
 )
 from adapters.stdio_resident_runtime import (
     ResidentTrustConfig,
-    build_resident_envelope_from_chat,
     extract_adapter_options,
     parse_require_auth_env,
     request_mapping,
@@ -38,12 +33,13 @@ from core.backend_adapter import (
     TurnContext,
     TurnResult,
 )
+from core.exec_profile_resident import prepare_resident_chat, resident_chat_gate
 from core.resident_identity import ResidentIdentity
-from core.stdio_resident.claude_turn_wire import attach_claude_content_blocks
+from core.resident_turn_envelope import ResidentExecutionTrust
 from core.stdio_resident.config import StdioPoolConfig
 from core.stdio_resident.process_pool import ResidentProcessPool
-from core.stdio_resident.protocol_driver import StdioProtocolDriver
-from core.stdio_resident.resident_runtime import ResidentBridgeRuntime, ResidentTurnOptions
+from core.stdio_resident.protocol_driver import DecodedChunk, StdioProtocolDriver
+from core.stdio_resident.resident_runtime import ResidentBridgeRuntime
 from core.stdio_resident.session_manager import StdioSessionManager
 
 ADAPTER_API = _ba.ADAPTER_API
@@ -53,32 +49,16 @@ _PROTOCOLS = (
     "claude-stream-json", "codex-app-server", "codex-app-server-v2",
     "agy-stream-json",
 )
+
+
 def _empty_catalog() -> Mapping[str, Any]:
     return {}
 
-
-def _as_mapping(value: object) -> Mapping[str, Any] | None:
-    return cast(Mapping[str, Any], value) if isinstance(value, Mapping) else None
-
-
-def _resolve_str(
-    data: Mapping[str, Any],
-    fallback: Mapping[str, Any] | None,
-    key: str,
-    default: str,
-) -> str:
-    for src in (data, fallback):
-        if src is not None:
-            val = src.get(key)
-            if isinstance(val, str) and val:
-                return val
-    return default
 
 
 class StdioResidentAdapter(BackendAdapter):
     uses_resident_identity: bool = True
     """Связывает контракт адаптера с универсальным resident-ядром."""
-
     CONSTRAINTS: KindConstraints = KindConstraints(
         max_concurrent_max=None,
         pin_required=False,
@@ -88,24 +68,16 @@ class StdioResidentAdapter(BackendAdapter):
     )
     kind: str = KIND
     adapter_api: int = ADAPTER_API
-    capabilities: Capabilities = Capabilities(
-        sessions=_ba.SESSIONS_RESIDENT, streaming=_ba.STREAMING_NATIVE
-    )
+    capabilities: Capabilities = Capabilities(sessions=_ba.SESSIONS_RESIDENT, streaming=_ba.STREAMING_NATIVE)
 
     def __init__(
-        self,
-        backend_id: str | Mapping[str, Any] = KIND,
-        provider_config: Mapping[str, Any] | None = None,
-        catalog_source: Callable[[], Mapping[str, Any]] | None = None,
-        host: object | None = None,
-        *,
-        cli_argv: list[str] | tuple[str, ...] | str | None = None,
+        self, backend_id: str | Mapping[str, Any] = KIND, provider_config: Mapping[str, Any] | None = None,
+        catalog_source: Callable[[], Mapping[str, Any]] | None = None, host: object | None = None,
+        *, cli_argv: list[str] | tuple[str, ...] | str | None = None,
     ) -> None:
         if isinstance(backend_id, Mapping):
             actual_config: dict[str, Any] = dict(backend_id)
-            actual_id = (
-                str(provider_config or KIND) if isinstance(provider_config, str) else KIND
-            )
+            actual_id = str(provider_config or KIND) if isinstance(provider_config, str) else KIND
         else:
             actual_id, actual_config = str(backend_id), dict(provider_config or {})
         super().__init__(actual_id, actual_config, catalog_source or _empty_catalog, host)
@@ -120,10 +92,10 @@ class StdioResidentAdapter(BackendAdapter):
         self._config, self._driver = resolve_pool_and_driver(
             self._protocol, driver_config=actual_config
         )
-        self._require_auth = parse_require_auth_env()
+        self._require_auth: bool = parse_require_auth_env()
         self._hmac_secret: bytes = os.urandom(32)
         self._pool: ResidentProcessPool = ResidentProcessPool(self._config)
-        self._runtime = ResidentBridgeRuntime(self._pool, self._driver, self._config)
+        self._runtime: ResidentBridgeRuntime = ResidentBridgeRuntime(self._pool, self._driver, self._config)
         self._session_manager: StdioSessionManager = StdioSessionManager(
             self._pool, self._driver
         )
@@ -144,9 +116,7 @@ class StdioResidentAdapter(BackendAdapter):
         resolved = infer_protocol(self.id, self.config, self._options)
         if resolved != self._protocol:
             self._protocol = resolved
-            _, self._driver = resolve_pool_and_driver(
-                resolved, driver_config=self.config
-            )
+            _, self._driver = resolve_pool_and_driver(resolved, driver_config=self.config)
             self._runtime = ResidentBridgeRuntime(self._pool, self._driver, self._config)
             self._session_manager = StdioSessionManager(self._pool, self._driver)
         return self._protocol
@@ -170,8 +140,24 @@ class StdioResidentAdapter(BackendAdapter):
     def _effective_require_auth(self) -> bool:
         return bool(self._require_auth)
 
+    @override
     def resident_identity_config(self) -> tuple[bytes, str, bool]:
         return (self._hmac_secret, self._protocol, self._effective_require_auth())
+
+    def _is_qoder_clean_home_zc(self, turn_context: Mapping[str, Any]) -> bool:
+        return (
+            self._protocol == "qoder-acp"
+            and bool(turn_context.get("zero_canon"))
+            and callable(getattr(self._driver, "build_zero_canon_env", None))
+            and callable(getattr(self._driver, "build_zero_canon_argv", None))
+        )
+
+    def annotate_zero_canon_out(self, out: dict[str, Any], turn_context: Mapping[str, Any] | None) -> dict[str, Any]:
+        if self._is_qoder_clean_home_zc(turn_context or {}):
+            out["zero_canon_clean_home"] = True
+        else:
+            _ = out.pop("zero_canon_clean_home", None)
+        return out
 
     def _abort_turn(self, turn_context: dict[str, Any]) -> None:
         """Mark the turn failed and evict the in-flight session (idempotent)."""
@@ -192,66 +178,35 @@ class StdioResidentAdapter(BackendAdapter):
         *,
         trusted_owner_hash: Any = None,
         auth_owner_hash: Any = None,
-        trusted_identity: ResidentIdentity | None = None,
+        trusted_identity: ResidentIdentity | ResidentExecutionTrust | None = None,
         **_kwargs: Any,
     ) -> Iterator[dict[str, Any]]:
         """Выполняет ход и выдаёт OpenAI-совместимые потоковые дельты."""
         _ = self._sync_protocol()
         data = request_mapping(request)
-        trusted = auth_owner_hash if trusted_owner_hash is None else trusted_owner_hash
-        require_auth = self._effective_require_auth()
-        envelope, _raw_prompt = build_resident_envelope_from_chat(
-            self.id,
-            data,
-            self._hmac_secret,
-            ResidentTrustConfig(
-                trusted_owner_hash=trusted,
-                trusted_identity=trusted_identity,
-                require_auth=require_auth,
-                protocol=self._protocol,
-            ),
+        prepared = prepare_resident_chat(self, data, ResidentTrustConfig(
+            trusted_owner_hash=auth_owner_hash if trusted_owner_hash is None else trusted_owner_hash,
+            trusted_identity=trusted_identity, require_auth=self._effective_require_auth(),
+            protocol=self._protocol,
+        ))
+        prepared.extra_turn_context["zero_canon_clean_home"] = self._is_qoder_clean_home_zc(
+            prepared.extra_turn_context
         )
         validate_timeout = getattr(self._driver, "validate_timeout", None)
         if callable(validate_timeout):
             _ = validate_timeout(self._options)
-        raw_context = _as_mapping(data.get("turn_context"))
-        extra_turn_context = attach_claude_content_blocks(self._protocol, data, envelope, dict(raw_context) if raw_context else {})
-        identity = envelope.identity
-        is_ephemeral = bool(identity.ephemeral)
-        extra_turn_context["ephemeral"] = is_ephemeral
-        extra_turn_context["zero_canon"] = is_ephemeral or bool(getattr(identity, "zero_canon", False))
-        extra_turn_context["principal_hash"] = identity.principal_hash
-        extra_turn_context["conversation_key"] = "" if is_ephemeral else identity.scoped_session_id
-        extra_turn_context["_full_prompt_fallback"] = _raw_prompt
-        raw_cap = self._config.max_turn_output_bytes
-        cap = max(1024, int(raw_cap if raw_cap else 4194304))
-        options = ResidentTurnOptions(
-            argv_builder=partial(self._build_argv, envelope), cancel_event=data.get("_cancel_event"),
-            require_auth=require_auth, extra_turn_context=extra_turn_context,
-            max_output_bytes=cap if envelope.emulate_tools else None,
-            terminal_validator=data.get("_terminal_validator"), keepalive=data.get("_keepalive"),
-        )
-        raw_sink = data.get("_turn_usage_sink")
-        usage_sink = raw_sink if isinstance(raw_sink, list) else None
         mock_stream = vars(self._session_manager).get("execute_turn_stream")
-        active_cap = effective_active_cap(self._protocol, self._driver_config)
-        gate = nullcontext() if active_cap is None or callable(mock_stream) else GATE.permit(
-            self._protocol, active_cap, timeout_s=float(self._config.lease_wait_s),
-            trace_id=identity.scoped_session_id[:16],
-        )
-        with gate:
+        with resident_chat_gate(self, prepared):
             try:
-                raw_stream = mock_stream() if callable(mock_stream) else self._runtime.execute_turn(envelope, options)
-                with closing(raw_stream) as stream:
-                    try:
-                        yield from stream_assembled_deltas(
-                            stream, usage_enabled=sample_usage_enabled(data), usage_sink=usage_sink
-                        )
-                    except BaseException:
-                        self._abort_turn(extra_turn_context)
-                        raise
+                raw_stream = mock_stream() if callable(mock_stream) else self._runtime.execute_turn(
+                    prepared.envelope, prepared.options
+                )
+                with closing(raw_stream):
+                    yield from stream_assembled_deltas(
+                        cast(Iterator[DecodedChunk], raw_stream), usage_enabled=sample_usage_enabled(data), usage_sink=prepared.usage_sink
+                    )
             except BaseException:
-                self._abort_turn(extra_turn_context)
+                self._abort_turn(prepared.extra_turn_context)
                 raise
 
     def _build_argv(self, envelope: Any = None) -> list[str]:

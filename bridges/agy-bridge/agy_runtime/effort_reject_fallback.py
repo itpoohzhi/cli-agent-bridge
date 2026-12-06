@@ -4,9 +4,12 @@ from __future__ import annotations
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
+from agy_runtime.live_catalog_guard import CatalogAdmission, admit_agy_request
 from agy_runtime.long_session_config import read_bool_setting
+from core.agy_catalog_probe import AgyCatalogProbe, CatalogScope
 
 FLAG_EFFORT_REJECT_FALLBACK = "AGY_BRIDGE_EFFORT_REJECT_FALLBACK_ENABLED"
 CONFIG_KEY_EFFORT_REJECT_FALLBACK = "effort_reject_fallback_enabled"
@@ -91,3 +94,43 @@ def should_fallback_effortless(
     if _EFFORT_REJECT_MARKER not in str(out.get("err") or "").lower():
         return False
     return is_effort_reject_fallback_enabled(config_path)
+
+
+def preflight_agy_request(
+    *,
+    model_id: str,
+    requested_effort: str | None,
+    scope: CatalogScope,
+    probe: AgyCatalogProbe,
+    static_policy: Mapping[str, object],
+    config_path: Path | None = None,
+) -> CatalogAdmission:
+    """Preflight: live-каталог (admit_agy_request) + кэш отказов effort (flag OFF по умолчанию).
+
+    ``scope`` обязателен (non-optional): доступность модели всегда проверяется
+    в явном каталожном scope. Кэш отказов применяется только к разрешённому
+    запросу с эффективным effort и только при включённом флаге.
+    """
+    admission = admit_agy_request(
+        model_id=model_id,
+        requested_effort=requested_effort,
+        scope=scope,
+        probe=probe,
+        static_policy=static_policy,
+    )
+    effective = admission.effective_effort
+    if not admission.allowed or effective is None:
+        return admission
+    if not is_effort_reject_fallback_enabled(config_path):
+        return admission
+    resolved_effort, resolved_source = resolve_effort_with_fallback(
+        model_id, effective, admission.effort_source, config_path=config_path
+    )
+    if resolved_effort != "off" or effective.strip().lower() == "off":
+        return admission
+    return replace(
+        admission,
+        effective_effort="off",
+        effort_source=resolved_source,
+        cli_effort_args=(),
+    )

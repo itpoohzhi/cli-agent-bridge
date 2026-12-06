@@ -36,7 +36,7 @@ def _make_slot(slot: Path) -> None:
     _mkdir(slot)
     _mkdir(slot / ".gemini")
     token = slot / TOKEN
-    token.write_text('{"synthetic": "SLOT-SECRET"}\n')
+    token.write_text('{"access_token": "tok-test", "refresh_token": "ref-test", "token_type": "Bearer", "expiry": 4102444800}\n')
     token.chmod(0o600)
     alias = _mkdir(slot / ".gemini" / "antigravity-cli") / "antigravity-oauth-token"
     if not alias.is_symlink():
@@ -50,6 +50,8 @@ def _setup_env(tmp_path: Path) -> dict[str, str]:
     host_cli.write_text("#!/bin/sh\nexit 0\n")
     host_cli.chmod(0o700)
     env = {"HOME": str(home), "AGY_REAL_HOME": str(home)}
+    auth_root = _mkdir(Path(env["AGY_REAL_HOME"]) / ".config" / "agy-auth")
+    (auth_root / "state.json").write_text('{"active_id": "host-other-slot"}\n')
     env["AGY_BRIDGE_ROOT"] = str(bridge)
     env["AGY_LAUNCH_ROOT"] = str(launch_root)
     env["AGY_HOST_CLI"] = str(host_cli)
@@ -282,10 +284,7 @@ def test_remove_container_retries_transient(tmp_path: Path) -> None:
         "echo removed\n"
     )
     docker = _fake_docker(tmp_path, body)
-    ok = cleanup.remove_container_bounded(
-        str(docker), "c1", timeout_s=5.0, retry_interval_s=0.01
-    )
-    assert ok is True and int(count.read_text().strip()) >= 3
+    assert cleanup.remove_container_bounded(str(docker), "c1", timeout_s=5.0, retry_interval_s=0.01) is True and int(count.read_text().strip()) >= 3
 
 
 def test_reap_orphan_containers(tmp_path: Path) -> None:

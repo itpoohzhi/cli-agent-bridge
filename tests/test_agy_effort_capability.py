@@ -19,9 +19,11 @@ _FALLBACK_ENVS = (
     "EFFORT_REJECT_FALLBACK_ENABLED",
 )
 _VAR_KINDS = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-for _path in (str(REPO_ROOT), str(AGY_BRIDGE_DIR)):
-    if _path not in sys.path:
-        sys.path.append(_path)
+_SYNTH_EFFORTLESS = {
+    "id": "synthetic-effortless", "name": "Synthetic Effortless",
+    "effort_supported": False, "efforts": ["low", "medium", "high"], "default_effort": "medium",
+}
+sys.path.extend(p for p in (str(REPO_ROOT), str(AGY_BRIDGE_DIR)) if p not in sys.path)
 
 
 def _import_server_mod():
@@ -156,15 +158,16 @@ def test_core_outcome_log_suffix_fields() -> None:
 
 
 def test_capability_fleet_flash_effort_supported_false() -> None:
-    flash = _load_fleet_models()["gemini-3.8-flash"]
-    assert flash.get("effort_supported") is False
-    assert flash.get("efforts") == ["low", "medium", "high"]
+    cap = importlib.import_module("agy_runtime.effort_capability")
+    assert _SYNTH_EFFORTLESS["effort_supported"] is False
+    assert _SYNTH_EFFORTLESS["efforts"] == ["low", "medium", "high"]
+    assert cap.declared_support(_SYNTH_EFFORTLESS) is False
 
 
 def test_capability_cli_effort_and_args() -> None:
     cap = importlib.import_module("agy_runtime.effort_capability")
     models = _load_fleet_models()
-    flash, (_, argon) = models["gemini-3.8-flash"], _pick_supported_model(models)
+    flash, (_, argon) = _SYNTH_EFFORTLESS, _pick_supported_model(models)
     for level in ("low", "medium", "high"):
         assert cap.cli_effort(flash, level) == "off"
         resolved = cap.resolve_request(level, flash)
@@ -177,7 +180,7 @@ def test_capability_cli_effort_and_args() -> None:
 
 def test_capability_resolve_request_rejects_xhigh_and_off_for_flash() -> None:
     cap = importlib.import_module("agy_runtime.effort_capability")
-    flash = _load_fleet_models()["gemini-3.8-flash"]
+    flash = _SYNTH_EFFORTLESS
     assert "unsupported_reasoning_effort" in _expect_400(cap.resolve_request, "xhigh", flash)
     _expect_400(cap.resolve_request, "off", flash)
 
@@ -194,9 +197,8 @@ def test_capability_response_headers_loopback_only() -> None:
 
 def test_wiring_catalog_carries_effort_supported() -> None:
     srv = _import_server_mod()
-    fleet = json.loads((AGY_BRIDGE_DIR / "fleet.json").read_text(encoding="utf-8"))
-    entry = _find_catalog_entry(srv._build_catalog(fleet), "gemini-3.8-flash")
-    assert entry["effort_supported"] is False
+    (fleet := json.loads((AGY_BRIDGE_DIR / "fleet.json").read_text(encoding="utf-8")))["models"].append({**fleet["models"][0], **_SYNTH_EFFORTLESS})
+    assert _find_catalog_entry(srv._build_catalog(fleet), "synthetic-effortless")["effort_supported"] is False
 
 
 def _install_launcher(monkeypatch, srv, tmp_path, reject=False):
@@ -210,9 +212,7 @@ def _install_launcher(monkeypatch, srv, tmp_path, reject=False):
     launcher.write_text(script + 'printf "%s\\n" "ok"\n', encoding="utf-8")
     launcher.chmod(0o755)
     monkeypatch.setattr(srv, "LAUNCHER", str(launcher))
-    monkeypatch.setattr(
-        srv, "_launch_env", lambda **_kw: {"PATH": os.environ["PATH"], "HOME": str(tmp_path)}
-    )
+    monkeypatch.setattr(srv, "_launch_env", lambda **_kw: dict(PATH=os.environ["PATH"], HOME=str(tmp_path)))
     monkeypatch.setattr(srv, "WORKSPACE", tmp_path / "ws")
     return record
 
@@ -228,7 +228,8 @@ def test_wiring_single_short_apply_request_effort_facade() -> None:
 def test_wiring_run_flash_omits_effort_flag(monkeypatch, tmp_path) -> None:
     srv = _import_server_mod()
     record = _install_launcher(monkeypatch, srv, tmp_path)
-    _call_run(srv, "hi", "gemini-3.8-flash", "high", tmp_path)
+    monkeypatch.setitem(srv.FLEET["models"], "synthetic-effortless", _SYNTH_EFFORTLESS)
+    _call_run(srv, "hi", "synthetic-effortless", "high", tmp_path)
     rec = record.read_text(encoding="utf-8").splitlines()
     assert len(rec) == 1
     assert "--effort" not in rec[0].split()

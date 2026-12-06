@@ -9,7 +9,7 @@ import threading
 import uuid
 import weakref
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from adapters.stdio_drivers.muse_codec import uuid7
@@ -57,21 +57,25 @@ def is_zero_canon(ctx: Mapping[str, Any], handle: Any = None) -> bool:
     )
 
 
-def _handle_id(handle: Any) -> str:
-    """Stable per-handle identity that is never reused across GC'd objects."""
+def _handle_base(handle: Any) -> str:
     for attr in ("slot_id", "handle_id"):
         val = getattr(handle, attr, None)
         if val is not None and str(val):
             return str(val)
     try:
         with _HANDLE_LOCK:
-            token = _HANDLE_TOKENS.get(handle)
-            if token is None:
-                token = uuid.uuid4().hex
-                _HANDLE_TOKENS[handle] = token
-            return token
+            return _HANDLE_TOKENS.setdefault(handle, uuid.uuid4().hex)
     except TypeError:
-        return f"obj-{id(handle)}-{getattr(handle, 'pid', None)}"
+        return f"obj-{id(handle)}"
+
+
+def _handle_id(handle: Any) -> str:
+    """Handle identity incl. OS pid/start time so a respawn never aliases a dead process."""
+    base = _handle_base(handle)
+    pid, start = getattr(handle, "pid", None), getattr(handle, "_start_time", None)
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return base
+    return f"{base}:pid={pid}" if start is None else f"{base}:pid={pid}:st={start}"
 
 
 def _handle_generation(handle: Any) -> int:
@@ -106,24 +110,29 @@ class MuseSessionLifecycleStore:
         self, key: SessionKey, *, ephemeral: bool, new_thread: bool = False,
         tracker_action: str = "full",
     ) -> SessionPlan:
-        """Plan one turn: retain an identical live session or start a fresh one."""
+        """Plan one turn: reuse a live session on monotonic generation, else start fresh."""
         retainable = not ephemeral and not new_thread and bool(key.conversation_key.strip())
         with self._lock:
             existing = self._sessions.get(key.handle_id)
-            if retainable and existing is not None and existing[0] == key and key.generation >= 0:
+            # Same (handle_id, model_id, eff_cwd, scope_key, conversation_key) and the
+            # generation never moved backwards (0 -> 1 -> 2 on one living process).
+            if (
+                retainable and existing is not None and key.generation >= 0
+                and key.generation >= existing[0].generation
+                and replace(existing[0], generation=key.generation) == key
+            ):
                 return SessionPlan(sid=existing[1], start_new=False, require_full_prompt=False)
             old = self._sessions.pop(key.handle_id, None)
-        delta = tracker_action == _DELTA_ACTION
         return SessionPlan(
             sid=uuid7(),
             start_new=True,
             evict_old_sid=old[1] if old is not None else None,
             leave_after_turn=not retainable,
-            require_full_prompt=delta,
+            require_full_prompt=tracker_action == _DELTA_ACTION,
         )
 
     def commit_turn(self, key: SessionKey, plan: SessionPlan, *, ok: bool) -> str | None:
-        """Store the plan's session for reuse, or return the sid that must be retired."""
+        """Store the plan's session (latest generation key) or return the sid to retire."""
         if not ok or plan.leave_after_turn:
             _ = self._pop_existing(key.handle_id)
             return plan.sid
@@ -235,20 +244,20 @@ class MuseRetainingDriver(MuseMspDriver):
         return True
 
     def encode_turn(self, prompt: str, turn_context: Mapping[str, Any] | None = None) -> bytes:
-        """Encode a turn, forcing the full prompt when the session is fresh."""
+        """Encode a turn, replaying the full prompt whenever the Muse session is fresh."""
         active = getattr(self._tls, "active", None)
         plan: SessionPlan | None = active[1] if active else None
         work_ctx: dict[str, Any] = dict(turn_context) if isinstance(turn_context, Mapping) else {}
         if plan is not None:
             work_ctx["_msp_session_id"] = plan.sid
-        needs_full = (plan is not None and plan.require_full_prompt) or bool(
+        explicit = (plan is not None and plan.require_full_prompt) or bool(
             work_ctx.get("_muse_require_full_prompt")
         )
-        if needs_full:
-            full = work_ctx.get("_full_prompt_fallback")
+        full = work_ctx.get("_full_prompt_fallback")
+        if explicit or (plan is not None and plan.start_new):
             if isinstance(full, str) and full:
-                prompt = full
-            else:
+                prompt = full  # never send an orphan delta into an empty session
+            elif explicit:
                 _LOG.warning("muse_full_prompt_fallback_missing sid=%s", work_ctx.get("_msp_session_id"))
         return super().encode_turn(prompt, work_ctx)
 
@@ -287,6 +296,4 @@ class MuseRetainingDriver(MuseMspDriver):
             _ = self._lifecycle.commit_turn(key, plan, ok=True)
             return True
         _ = self._lifecycle.invalidate(key.handle_id)
-        return super().perform_turn_teardown(
-            handle, {**ctx, "_msp_session_id": plan.sid}, timeout_s
-        )
+        return super().perform_turn_teardown(handle, {**ctx, "_msp_session_id": plan.sid}, timeout_s)

@@ -131,6 +131,10 @@ def align_pool_config(
     into ``max_slots = target - eph_cap = 3`` and ``max_ephemeral_slots = eph_cap = 1`` so
     that ``3 + 1 = 4`` equals the provider ceiling. Codex v2 is delegated to
     ``align_codex_v2_pool_slots`` which keeps its legacy ``target`` clamp.
+
+    Hard-ceiling invariant: explicit env slot overrides never bypass the provider ceiling. Each
+    field resolves to ``min(env_slots, cap)``: an unset/blank env takes the cap, a set env above
+    the cap is clamped down to it, and a stricter (lower) env value is preserved.
     """
     if protocol in ("codex-app-server-v2", "codex_app_server_v2"):
         return align_codex_v2_pool_slots(pool_cfg, env, driver_config)
@@ -146,5 +150,9 @@ def align_pool_config(
         ("max_ephemeral_slots", eph_cap, "BRIDGE_STDIO_MAX_EPHEMERAL_SLOTS"),
     ):
         if _env_unset(env, name):
+            updates[field] = value
+            continue
+        current: int = getattr(pool_cfg, field)
+        if current > value:
             updates[field] = value
     return dataclasses.replace(pool_cfg, **updates) if updates else pool_cfg

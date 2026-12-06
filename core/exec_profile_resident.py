@@ -1,0 +1,147 @@
+"""Сборка resident-хода и проверка внутреннего execution-ticket."""
+
+from __future__ import annotations
+
+# pyright: reportAny=false, reportExplicitAny=false, reportPrivateUsage=false
+
+from collections.abc import Mapping
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass
+from functools import partial
+from typing import TYPE_CHECKING, Any, cast
+
+from core.exec_profile_host import ExecProfileService, get_exec_service
+from core.exec_profile_sessions import ExecTurnLease
+from core.exec_profile_types import ExecPlan
+from core.resident_identity import ResidentIdentity
+from core.resident_turn_envelope import (
+    ResidentExecutionTrust,
+    ResidentTurnEnvelope,
+    unwrap_resident_trust,
+)
+from core.stdio_resident.claude_turn_wire import attach_claude_content_blocks
+from core.stdio_resident.runtime_types import ResidentTurnOptions
+
+
+if TYPE_CHECKING:
+    from adapters.stdio_resident_runtime import ResidentTrustConfig
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedResidentChat:
+    """Подготовленные данные одного хода, не сериализуемые в клиентский запрос."""
+
+    envelope: ResidentTurnEnvelope
+    options: ResidentTurnOptions
+    extra_turn_context: dict[str, Any]
+    usage_sink: list[Any] | None
+
+
+def build_trusted_execution_trust(
+    identity: ResidentIdentity | None, handler: Any
+) -> ResidentIdentity | ResidentExecutionTrust | None:
+    """Берёт доверие исключительно с серверного HTTP-handler."""
+    plan: object = getattr(handler, "_exec_plan", None)
+    lease: object = getattr(handler, "_exec_lease", None)
+    svc = get_exec_service(handler)
+    if plan is None and lease is None:
+        return identity
+    if not isinstance(plan, ExecPlan) or not isinstance(lease, ExecTurnLease):
+        raise PermissionError("exec_profile_forbidden")
+    trusted = ResidentExecutionTrust(
+        identity=identity, exec_plan=plan, exec_lease=lease, exec_service=svc
+    )
+    _ = verify_internal_exec_trust(trusted)
+    return trusted
+
+
+def verify_internal_exec_trust(
+    trusted: ResidentIdentity | ResidentExecutionTrust | None,
+) -> tuple[ExecPlan | None, ExecTurnLease | None, Any]:
+    """Проверяет принадлежность ticket сервису, а не только наличие плана."""
+    _, plan, lease, svc = unwrap_resident_trust(trusted)
+    if plan is None:
+        if lease is not None or svc is not None:
+            raise PermissionError("exec_profile_forbidden")
+        return None, None, None
+    if not isinstance(cast(object, plan), ExecPlan):
+        raise PermissionError("exec_profile_forbidden")
+    if plan.execution_mode != "server":
+        return plan, None, None
+    if (
+        not isinstance(lease, ExecTurnLease)
+        or not isinstance(svc, ExecProfileService)
+        or lease.plan != plan
+        or not svc.revalidate_lease(lease)
+    ):
+        raise PermissionError("exec_profile_forbidden")
+    return plan, lease, svc
+
+
+def _resident_context(
+    adapter: Any, data: Mapping[str, Any], envelope: ResidentTurnEnvelope, prompt: str
+) -> dict[str, Any]:
+    """Копирует клиентский контекст, удаляя недоверенные execution-поля."""
+    raw: object = data.get("turn_context")
+    context = dict(cast(Mapping[str, Any], raw)) if isinstance(raw, Mapping) else {}
+    for key in ("exec_plan", "_exec_plan", "_exec_lease", "_exec_service"):
+        _ = context.pop(key, None)
+    context = attach_claude_content_blocks(adapter._protocol, data, envelope, context)
+    identity = envelope.identity
+    context["ephemeral"] = bool(identity.ephemeral)
+    context["zero_canon"] = identity.ephemeral or bool(getattr(identity, "zero_canon", False))
+    context["principal_hash"] = identity.principal_hash
+    context["conversation_key"] = "" if identity.ephemeral else identity.scoped_session_id
+    context["_full_prompt_fallback"] = prompt
+    return context
+
+
+def prepare_resident_chat(
+    adapter: Any, data: Mapping[str, Any], trust: ResidentTrustConfig
+) -> PreparedResidentChat:
+    """Собирает envelope/options после проверки внутреннего доверия."""
+    from adapters.stdio_resident_runtime import build_resident_envelope_from_chat
+
+    exec_plan, exec_lease, exec_service = verify_internal_exec_trust(trust.trusted_identity)
+    envelope, raw_prompt = build_resident_envelope_from_chat(
+        adapter.id, data, adapter._hmac_secret, trust
+    )
+    context = _resident_context(adapter, data, envelope, raw_prompt)
+    native = exec_plan is not None and exec_plan.execution_mode == "server"
+    if native:
+        assert exec_plan is not None
+        context.update(
+            _exec_plan=exec_plan, _exec_lease=exec_lease, _exec_service=exec_service,
+            exec_plan=exec_plan, cwd=exec_plan.canonical_cwd or envelope.cwd_norm,
+        )
+    cancel_event = data.get("_cancel_event")
+    if exec_lease is not None and cancel_event is None:
+        cancel_event = exec_lease._cancel
+    raw_cap = adapter._config.max_turn_output_bytes
+    cap = max(1024, int(raw_cap if raw_cap else 4194304))
+    options = ResidentTurnOptions(
+        argv_builder=partial(adapter._build_argv, envelope), cancel_event=cancel_event,
+        require_auth=trust.require_auth, extra_turn_context=context,
+        max_output_bytes=cap if envelope.emulate_tools or native else None,
+        terminal_validator=data.get("_terminal_validator"), keepalive=data.get("_keepalive"),
+    )
+    raw_sink = data.get("_turn_usage_sink")
+    sink = cast(list[Any], raw_sink) if isinstance(raw_sink, list) else None
+    return PreparedResidentChat(envelope, options, context, sink)
+
+
+def resident_chat_gate(
+    adapter: Any, prepared: PreparedResidentChat
+) -> AbstractContextManager[Any]:
+    """Сохраняет прежний admission и обход для локального mock-stream."""
+    from adapters.stdio_drivers.pool_slot_alignment import effective_active_cap
+    from adapters.stdio_drivers.qoder_admission import GATE
+
+    mock_stream: object = cast(dict[str, Any], vars(adapter._session_manager)).get("execute_turn_stream")
+    active_cap = effective_active_cap(adapter._protocol, adapter._driver_config)
+    if active_cap is None or callable(mock_stream):
+        return nullcontext()
+    return GATE.permit(
+        adapter._protocol, active_cap, timeout_s=float(adapter._config.lease_wait_s),
+        trace_id=prepared.envelope.identity.scoped_session_id[:16],
+    )
