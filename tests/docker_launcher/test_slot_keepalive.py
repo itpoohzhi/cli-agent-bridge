@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "bridges" / "agy-bridge" / "docker_launcher"))
 
 keepalive = importlib.import_module("agy_docker.slot_keepalive")
+launch = importlib.import_module("agy_docker.launch")
 KeepaliveStatus = keepalive.KeepaliveStatus
 TOKEN_NAME = keepalive.TOKEN_NAME
 NOW = 1_800_000_000.0
@@ -246,3 +247,31 @@ def test_container_directory_has_private_sanitized_token(setup, tmp_path):
     assert setup.target.read_bytes() == target_before
     assert snapshot(setup.profiles) == profiles_before
     setup.refresh.assert_not_called()
+
+
+def test_build_docker_argv_mounts_slot_home_readonly_and_gemini_overlay(tmp_path):
+    slot_home = tmp_path / "slot-home"
+    write_json(slot_home / ".gemini" / TOKEN_NAME, token())
+    ephemeral_gemini = keepalive.prepare_container_gemini_dir(
+        slot_home, parent_dir=tmp_path,
+    )
+    cfg = SimpleNamespace(
+        docker_bin="docker", container_home="/home/agy", tmpfs_size="64m",
+        network="none", use_proxy=False, image="agy:test",
+    )
+    decision = SimpleNamespace(
+        slot_home=slot_home, effective_cwd=tmp_path, mounts=(),
+        identity=SimpleNamespace(slot=SLOT, digest="test"),
+    )
+
+    argv = launch.build_docker_argv(
+        cfg, decision, "agy-test", ["--version"],
+        container_gemini_dir=ephemeral_gemini,
+    )
+
+    mounts = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--mount"]
+    assert f"type=bind,src={slot_home},dst={cfg.container_home},readonly" in mounts
+    assert (
+        f"type=bind,src={ephemeral_gemini},dst={cfg.container_home}/.gemini"
+    ) in mounts
+    assert "refresh_token" not in read_json(ephemeral_gemini / TOKEN_NAME)

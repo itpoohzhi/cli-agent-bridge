@@ -139,12 +139,15 @@ def build_docker_argv(
     if decision.slot_home is not None:
         _reject_unsafe_path(str(decision.slot_home))
         cmd += _mount_flag(
-            MountSpec(decision.slot_home, Path(cfg.container_home), False)
+            MountSpec(decision.slot_home, Path(cfg.container_home), writable=False)
         )
         if container_gemini_dir is not None:
             _reject_unsafe_path(str(container_gemini_dir))
             cmd += _mount_flag(
-                MountSpec(container_gemini_dir, Path(cfg.container_home) / ".gemini", True)
+                MountSpec(
+                    container_gemini_dir, Path(cfg.container_home) / ".gemini",
+                    writable=True,
+                )
             )
     for mount in decision.mounts:
         cmd += _mount_flag(mount)
