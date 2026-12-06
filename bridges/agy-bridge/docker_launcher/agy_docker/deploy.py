@@ -30,6 +30,7 @@ _REQUIRED_PACKAGE_MODULES: tuple[str, ...] = (
     "agy_docker/deploy.py",
     "agy_docker/dispatch.py",
     "agy_docker/launch.py",
+    "agy_docker/oauth_client.py",
     "agy_docker/paths.py",
     "agy_docker/policy.py",
     "agy_docker/selection.py",

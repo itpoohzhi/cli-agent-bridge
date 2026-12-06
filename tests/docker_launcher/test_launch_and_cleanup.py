@@ -1,4 +1,5 @@
 """Hardened docker argv, supervised launch and bounded container cleanup."""
+# pyright: reportMissingImports=false
 
 from __future__ import annotations
 
@@ -50,7 +51,7 @@ def _setup_env(tmp_path: Path) -> dict[str, str]:
     host_cli.chmod(0o700)
     env = {"HOME": str(home), "AGY_REAL_HOME": str(home), "AGY_BRIDGE_ROOT": str(bridge),
            "AGY_LAUNCH_ROOT": str(launch_root), "AGY_HOST_CLI": str(host_cli), "AGY_DOCKER_IMAGE": "test-img:1"}
-    auth_root = _mkdir(Path(env["AGY_REAL_HOME"]) / ".config" / "agy-auth")
+    auth_root = _mkdir(Path(env["AGY_REAL_HOME"]) / ".config" / "antigravity-account-switch")
     (auth_root / "state.json").write_text('{"active_id": "host-other-slot"}\n')
     for base in (launch_root, bridge, home / ".config/agy-launch"):
         _mkdir(base)
