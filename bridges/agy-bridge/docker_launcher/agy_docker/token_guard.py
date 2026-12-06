@@ -127,8 +127,8 @@ class TokenSnapshot:
     @property
     def path(self) -> Path:
         return self._paths[1] / "token"
-    def mounts(self, container_home: Path) -> tuple[MountSpec, MountSpec]:
-        return (MountSpec(self._paths[0] / ".gemini" / "antigravity-cli", Path(container_home) / ".gemini" / "antigravity-cli", writable=True), MountSpec(self.path, Path(container_home).joinpath(*TOKEN_REL), writable=self.snapshot_rw))
+    def mounts(self, container_home: Path) -> tuple[MountSpec, ...]:
+        return (MountSpec(self.path, Path(container_home).joinpath(*TOKEN_REL), writable=self.snapshot_rw),)
     def cleanup(self) -> None:
         if self._lock_fd < 0:
             return

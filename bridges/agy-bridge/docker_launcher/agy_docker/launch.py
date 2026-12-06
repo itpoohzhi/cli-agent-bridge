@@ -48,9 +48,8 @@ def _mount_flag(m: MountSpec) -> list[str]:
 def _base_flags(cfg: DockerConfig, decision: PolicyDecision, name: str) -> list[str]:
     return [
         cfg.docker_bin, "run", "--rm", "--init", "--interactive", "--pull=never",
-        "--name", name, "--user", f"{os.getuid()}:{os.getgid()}",
-        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--workdir", str(decision.effective_cwd), "--read-only",
+        "--name", name, "--user", f"{os.getuid()}:{os.getgid()}", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges", "--workdir", str(decision.effective_cwd), "--read-only",
         "--tmpfs", f"/tmp:rw,mode=1777,size={cfg.tmpfs_size}",
         "--env", f"HOME={cfg.container_home}", "--env", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
     ]
@@ -58,19 +57,15 @@ def _base_flags(cfg: DockerConfig, decision: PolicyDecision, name: str) -> list[
 
 def _label_flags(decision: PolicyDecision) -> list[str]:
     ident = decision.identity
-    return [
-        "--label", "agy.iso.managed=1", "--label", f"agy.iso.slot={ident.slot}",
-        "--label", f"agy.iso.owner_pid={os.getpid()}", "--label", f"agy.iso.identity={ident.digest}",
-    ]
+    return ["--label", "agy.iso.managed=1", "--label", f"agy.iso.slot={ident.slot}",
+            "--label", f"agy.iso.owner_pid={os.getpid()}", "--label", f"agy.iso.identity={ident.digest}"]
 
 
 def _network_flags(cfg: DockerConfig) -> list[str]:
     flags = ["--add-host", "host.docker.internal:host-gateway", "--network", cfg.network]
     if cfg.use_proxy:
-        flags += [
-            "--env", f"HTTPS_PROXY={cfg.proxy_url}", "--env", f"HTTP_PROXY={cfg.proxy_url}",
-            "--env", "NO_PROXY=127.0.0.1,localhost",
-        ]
+        flags += ["--env", f"HTTPS_PROXY={cfg.proxy_url}", "--env", f"HTTP_PROXY={cfg.proxy_url}",
+                  "--env", "NO_PROXY=127.0.0.1,localhost"]
     return flags
 
 
@@ -78,20 +73,23 @@ def _network_flags(cfg: DockerConfig) -> list[str]:
 class DockerArgvOptions:
     is_tty: bool = False
     extra_mounts: Sequence[MountSpec] = ()
-    home_writable: bool = True
+    home_writable: bool = False
     container_gemini_dir: Path | None = None
 
 
-def build_docker_argv(
-    cfg: DockerConfig, decision: PolicyDecision, container_name: str,
-    cli_argv: Sequence[str], opts: DockerArgvOptions | None = None, **kw: Any,
-) -> list[str]:
+def build_docker_argv(cfg: DockerConfig, decision: PolicyDecision, container_name: str,
+                      cli_argv: Sequence[str], opts: DockerArgvOptions | None = None, **kw: Any) -> list[str]:
     eff = opts or DockerArgvOptions()
-    gem_dir = kw.get("container_gemini_dir", eff.container_gemini_dir)
-    home_rw = False if gem_dir is not None else eff.home_writable
+    is_tty = bool(kw.pop("is_tty", eff.is_tty))
+    extra_mounts = tuple(kw.pop("extra_mounts", eff.extra_mounts))
+    gem_dir = kw.pop("container_gemini_dir", eff.container_gemini_dir)
+    home_rw_arg = kw.pop("home_writable", eff.home_writable)
+    if kw:
+        raise TypeError(f"unexpected keyword argument(s): {', '.join(sorted(kw))}")
+    home_rw = False if gem_dir is not None else bool(home_rw_arg)
     _reject_unsafe_path(cfg.container_home)
     cmd = _base_flags(cfg, decision, container_name)
-    if eff.is_tty:
+    if is_tty:
         cmd += ["--tty", "--env", "TERM"]
     cmd += _label_flags(decision)
     if decision.slot_home is not None:
@@ -99,28 +97,20 @@ def build_docker_argv(
         cmd += _mount_flag(MountSpec(decision.slot_home, Path(cfg.container_home), writable=home_rw))
         if gem_dir is not None:
             _reject_unsafe_path(str(gem_dir))
-            cmd += _mount_flag(
-                MountSpec(gem_dir, Path(cfg.container_home) / ".gemini", writable=True)
-            )
-    for mount in (*decision.mounts, *eff.extra_mounts):
+            cmd += _mount_flag(MountSpec(gem_dir, Path(cfg.container_home) / ".gemini", writable=True))
+    for mount in (*decision.mounts, *extra_mounts):
         cmd += _mount_flag(mount)
     return cmd + _network_flags(cfg) + [cfg.image, *cli_argv]
 
 
-def _install_handlers(
-    cfg: DockerConfig, proc_box: list[subprocess.Popen[bytes] | None],
-    name: str, state: _SignalState,
-) -> dict[int, _PrevHandler]:
+def _install_handlers(cfg: DockerConfig, proc_box: list[subprocess.Popen[bytes] | None], name: str, state: _SignalState) -> dict[int, _PrevHandler]:
     def handler(signum: int, _frame: FrameType | None) -> None:
         state.terminated = True
         state.sigterm = state.sigterm or signum == signal.SIGTERM
         proc = proc_box[0]
         if proc is not None and proc.poll() is None:
             proc.terminate()
-        _ = remove_container_bounded(
-            cfg.docker_bin, name, timeout_s=cfg.cleanup_timeout_s,
-            retry_interval_s=cfg.cleanup_retry_interval_s,
-        )
+        _ = remove_container_bounded(cfg.docker_bin, name, timeout_s=cfg.cleanup_timeout_s, retry_interval_s=cfg.cleanup_retry_interval_s)
 
     previous: dict[int, _PrevHandler] = {}
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -136,10 +126,7 @@ def _restore_handlers(previous: Mapping[int, _PrevHandler]) -> None:
 def _reap(proc: subprocess.Popen[bytes], cfg: DockerConfig, name: str) -> None:
     if proc.poll() is None:
         proc.terminate()
-    _ = remove_container_bounded(
-        cfg.docker_bin, name, timeout_s=cfg.cleanup_timeout_s,
-        retry_interval_s=cfg.cleanup_retry_interval_s,
-    )
+    _ = remove_container_bounded(cfg.docker_bin, name, timeout_s=cfg.cleanup_timeout_s, retry_interval_s=cfg.cleanup_retry_interval_s)
     _ = proc.wait()
 
 
@@ -178,6 +165,8 @@ def _prepare_guard(cfg: DockerConfig, decision: PolicyDecision, eff_env: Mapping
     if mode != "snapshot":
         _ = sys.stderr.write("agy-docker-launcher REFUSE: TOKEN_GUARD_MODE_INVALID\n")
         return None, 78
+    if decision.slot_home is None:
+        return None, 0
     try:
         root = eff_env.get("AGY_DOCKER_TOKEN_SNAPSHOT_ROOT")
         snap_root = Path(root or (cfg.launch_root / "token-snapshots"))
@@ -197,19 +186,26 @@ def _prepare_slot_gemini(decision: PolicyDecision, env: Mapping[str, str]) -> Pa
     slot_home = decision.slot_home
     if slot_home is None:
         return None
-    if env.get("AGY_DOCKER_SKIP_KEEPALIVE") == "1" or env.get("AGY_DOCKER_KEEPALIVE_OFF") == "1":
-        if (slot_home / ".gemini" / "jetski-standalone-oauth-token").exists():
-            return prepare_container_gemini_dir(slot_home)
+    skip = env.get("AGY_DOCKER_SKIP_KEEPALIVE") == "1" or env.get("AGY_DOCKER_KEEPALIVE_OFF") == "1"
+    if not skip:
+        auth_root = Path(env.get("AGY_REAL_HOME") or env.get("HOME") or Path.home()) / ".config" / "agy-auth"
+        res = ensure_slot_token_fresh(decision.identity.slot, slot_home, threshold_s=3000.0, auth_root=auth_root)
+        if res.status is KeepaliveStatus.ERROR:
+            raise ValueError(f"slot keepalive failed: {res.reason}")
+    if skip and not (slot_home / ".gemini" / "jetski-standalone-oauth-token").exists():
         directory = Path(tempfile.mkdtemp(prefix="agy-gemini-empty-"))
+    else:
+        directory = prepare_container_gemini_dir(slot_home)
+    try:
         os.chmod(directory, 0o700)
+        if (directory / "jetski-standalone-oauth-token").exists():
+            cli_dir = directory / "antigravity-cli"
+            cli_dir.mkdir(mode=0o700, exist_ok=True)
+            (cli_dir / "antigravity-oauth-token").symlink_to("../jetski-standalone-oauth-token")
         return directory
-    auth_root = Path(env.get("AGY_REAL_HOME") or env.get("HOME") or Path.home()) / ".config" / "agy-auth"
-    res = ensure_slot_token_fresh(
-        decision.identity.slot, slot_home, threshold_s=3000.0, auth_root=auth_root
-    )
-    if res.status is KeepaliveStatus.ERROR:
-        raise ValueError(f"slot keepalive failed: {res.reason}")
-    return prepare_container_gemini_dir(slot_home)
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
 
 
 def run_launcher(argv: Sequence[str], *, cwd: Path | None = None, env: Mapping[str, str] | None = None) -> int:
@@ -223,24 +219,27 @@ def run_launcher(argv: Sequence[str], *, cwd: Path | None = None, env: Mapping[s
     if expected and expected != decision.identity.digest:
         _ = sys.stderr.write("agy-docker-launcher stale_selection: identity mismatch\n")
         return 75
-    snap, code = _prepare_guard(cfg, decision, eff_env)
-    if code:
-        return code
+    snap = None
     container_gemini_dir: Path | None = None
     try:
-        if snap is None and decision.slot_home is not None:
+        if decision.slot_home is not None:
             try:
                 container_gemini_dir = _prepare_slot_gemini(decision, eff_env)
             except (OSError, ValueError) as exc:
                 _ = sys.stderr.write(f"agy-docker-launcher REFUSE: {exc}\n")
                 return 75
+        snap, code = _prepare_guard(cfg, decision, eff_env)
+        if code:
+            return code
         if decision.effective_cwd == cfg.sandbox_dir.resolve():
             decision.effective_cwd.mkdir(parents=True, exist_ok=True)
         name = make_container_name(decision.identity.slot, os.getpid(), cfg.name_random_bytes)
-        opts = DockerArgvOptions(is_tty=sys.stdin.isatty() and sys.stdout.isatty(), extra_mounts=snap.mounts(cfg.container_home) if snap is not None else (), home_writable=snap is None, container_gemini_dir=container_gemini_dir)
+        opts = DockerArgvOptions(is_tty=sys.stdin.isatty() and sys.stdout.isatty(), extra_mounts=snap.mounts(cfg.container_home) if snap is not None else (), home_writable=False, container_gemini_dir=container_gemini_dir)
         return _supervise(cfg, build_docker_argv(cfg, decision, name, argv, opts), name)
     finally:
-        if snap is not None:
-            snap.cleanup()
-        if container_gemini_dir is not None:
-            shutil.rmtree(container_gemini_dir, ignore_errors=True)
+        try:
+            if snap is not None:
+                snap.cleanup()
+        finally:
+            if container_gemini_dir is not None:
+                shutil.rmtree(container_gemini_dir, ignore_errors=True)

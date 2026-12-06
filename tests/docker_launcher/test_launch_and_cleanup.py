@@ -32,15 +32,14 @@ def _git_init(repo: Path) -> Path:
 
 
 def _make_slot(slot: Path) -> None:
-    _mkdir(slot.parent)
-    _mkdir(slot)
-    _mkdir(slot / ".gemini")
+    _ = _mkdir(slot.parent), _mkdir(slot), _mkdir(slot / ".gemini")
     token = slot / TOKEN
     token.write_text('{"access_token": "tok-test", "refresh_token": "ref-test", "token_type": "Bearer", "expiry": 4102444800}\n')
     token.chmod(0o600)
     alias = _mkdir(slot / ".gemini" / "antigravity-cli") / "antigravity-oauth-token"
     if not alias.is_symlink():
         alias.symlink_to("../jetski-standalone-oauth-token")
+
 
 def _setup_env(tmp_path: Path) -> dict[str, str]:
     root = tmp_path.resolve()
@@ -49,20 +48,16 @@ def _setup_env(tmp_path: Path) -> dict[str, str]:
     host_cli = root / "host-cli"
     host_cli.write_text("#!/bin/sh\nexit 0\n")
     host_cli.chmod(0o700)
-    env = {"HOME": str(home), "AGY_REAL_HOME": str(home)}
+    env = {"HOME": str(home), "AGY_REAL_HOME": str(home), "AGY_BRIDGE_ROOT": str(bridge),
+           "AGY_LAUNCH_ROOT": str(launch_root), "AGY_HOST_CLI": str(host_cli), "AGY_DOCKER_IMAGE": "test-img:1"}
     auth_root = _mkdir(Path(env["AGY_REAL_HOME"]) / ".config" / "agy-auth")
     (auth_root / "state.json").write_text('{"active_id": "host-other-slot"}\n')
-    env["AGY_BRIDGE_ROOT"] = str(bridge)
-    env["AGY_LAUNCH_ROOT"] = str(launch_root)
-    env["AGY_HOST_CLI"] = str(host_cli)
-    env["AGY_DOCKER_IMAGE"] = "test-img:1"
     for base in (launch_root, bridge, home / ".config/agy-launch"):
         _mkdir(base)
         (base / "cli-slot").write_text(SLOT + "\n")
         (base / "image-id").write_text("test-img:1\n")
     cfg = load_docker_config(env)
-    bases = [bridge, launch_root, home, root, home / ".gemini"]
-    slots = [b / "docker-slots" / SLOT for b in bases]
+    slots = [b / "docker-slots" / SLOT for b in (bridge, launch_root, home, root, home / ".gemini")]
     slots.append(home / ".config/agy-launch/docker-slots" / SLOT)
     for name in getattr(cfg, "__dataclass_fields__", {}):
         value = getattr(cfg, name)
@@ -74,6 +69,7 @@ def _setup_env(tmp_path: Path) -> dict[str, str]:
     if snap.slot_dir is not None:
         _make_slot(snap.slot_dir)
     return env
+
 
 def _workspace(cfg: object, env: dict[str, str]) -> Path:
     for name in getattr(cfg, "__dataclass_fields__", {}):
@@ -122,8 +118,7 @@ def _no_popen(cmd: list[str], *a: object, **k: object) -> object:
 
 class _Proc:
     def __init__(self, sig: int | None = None) -> None:
-        self.sig = sig
-        self.returncode: int | None = None
+        self.sig, self.returncode = sig, None
 
     def poll(self) -> int | None:
         return self.returncode
@@ -142,9 +137,7 @@ class _Proc:
 
 def test_build_docker_argv_is_hardened(tmp_path: Path) -> None:
     env = _setup_env(tmp_path)
-    cfg = load_docker_config(env)
-    repo = _mkdir(Path(env["AGY_REAL_HOME"]) / "projects/repo")
-    _git_init(repo)
+    cfg, repo = load_docker_config(env), _git_init(_mkdir(Path(env["AGY_REAL_HOME"]) / "projects/repo"))
     dec = evaluate_policy(cfg, repo, [])
     cmd = launch.build_docker_argv(cfg, dec, "agy-name", ["--help"], launch.DockerArgvOptions(is_tty=False))
     assert cmd[:2] == [cfg.docker_bin, "run"]
@@ -157,19 +150,28 @@ def test_build_docker_argv_is_hardened(tmp_path: Path) -> None:
     assert f"agy.iso.slot={dec.identity.slot}" in cmd
     assert f"agy.iso.owner_pid={os.getpid()}" in cmd
     assert "--tty" not in cmd and cmd[-2:] == [cfg.image, "--help"]
+    assert launch.DockerArgvOptions().home_writable is False
+    assert dec.slot_home is not None
+    default = launch.build_docker_argv(cfg, dec, "agy-name", ["--help"])
+    mounts = [default[i + 1] for i, tok in enumerate(default) if tok == "--mount"]
+    assert any(f"src={dec.slot_home}," in mount and mount.endswith(",readonly") for mount in mounts)
+    tty = launch.build_docker_argv(cfg, dec, "agy-name", ["--help"], is_tty=True)
+    explicit = launch.build_docker_argv(cfg, dec, "agy-name", ["--help"], launch.DockerArgvOptions(is_tty=True))
+    assert "--tty" in tty and tty == explicit
+    assert "--tty" not in launch.build_docker_argv(cfg, dec, "agy-name", ["--help"], is_tty=False)
+    with pytest.raises(TypeError):
+        launch.build_docker_argv(cfg, dec, "agy-name", ["--help"], unknown_kw=1)
 
 
 @pytest.mark.parametrize("case", ["zc", "sandbox", "git"])
 def test_build_docker_argv_mounts(tmp_path: Path, case: str) -> None:
     env = _setup_env(tmp_path)
     cfg = load_docker_config(env)
-    ws = _workspace(cfg, env)
-    home = Path(env["AGY_REAL_HOME"])
+    ws, home = _workspace(cfg, env), Path(env["AGY_REAL_HOME"])
     cwd = {"zc": _zc_dir(ws), "sandbox": ws, "git": _mkdir(home / "projects/repo")}[case]
     if case == "git":
         _git_init(cwd)
-    source = cfg.sandbox_dir.resolve() if case == "sandbox" else cwd
-    writable = case != "zc"
+    source, writable = cfg.sandbox_dir.resolve() if case == "sandbox" else cwd, case != "zc"
     _mkdir(cwd)
     dec = evaluate_policy(cfg, cwd, [])
     assert dec.kind is DecisionKind.DOCKER
@@ -183,8 +185,7 @@ def test_build_docker_argv_mounts(tmp_path: Path, case: str) -> None:
 
 def test_mount_flag_rejects_csv_injection() -> None:
     """P2-RW-001: commas/quotes in mount paths must raise, never inject CSV."""
-    comma = Path("/allowed/x,src=/etc,dst=/pwn")
-    quote = Path('/allowed/x"y')
+    comma, quote = Path("/allowed/x,src=/etc,dst=/pwn"), Path('/allowed/x"y')
     for spec in (_mount_spec(comma, True), _mount_spec(quote, False)):
         with pytest.raises(ValueError):
             launch._mount_flag(spec)
@@ -192,9 +193,7 @@ def test_mount_flag_rejects_csv_injection() -> None:
 
 def test_launcher_refuses_non_docker_and_stale(tmp_path: Path, monkeypatch) -> None:
     env = _setup_env(tmp_path)
-    cfg = load_docker_config(env)
-    repo = _mkdir(Path(env["AGY_REAL_HOME"]) / "projects/repo")
-    _git_init(repo)
+    cfg, repo = load_docker_config(env), _git_init(_mkdir(Path(env["AGY_REAL_HOME"]) / "projects/repo"))
     monkeypatch.setattr(launch.subprocess, "Popen", _no_popen)
     env["AGY_DOCKER_EXPECTED_ID"] = "stale-digest"
     assert launch.run_launcher([], cwd=repo, env=env) == 75
@@ -205,15 +204,28 @@ def test_launcher_refuses_non_docker_and_stale(tmp_path: Path, monkeypatch) -> N
 
 def test_launcher_normal_exit_zero(tmp_path: Path, monkeypatch) -> None:
     env = _setup_env(tmp_path)
-    cfg = load_docker_config(env)
-    repo = _mkdir(Path(env["AGY_REAL_HOME"]) / "projects/repo")
-    _git_init(repo)
+    env["AGY_DOCKER_TOKEN_GUARD"] = "snapshot"
+    cfg, repo = load_docker_config(env), _git_init(_mkdir(Path(env["AGY_REAL_HOME"]) / "projects/repo"))
+    dec = evaluate_policy(cfg, repo, [])
+    assert dec.slot_home is not None
     made: list[list[str]] = []
 
     def _popen(cmd: list[str], *a: object, **k: object) -> object:
         if not _is_docker(cmd):
             return _REAL_POPEN(cmd, *a, **k)
         made.append(cmd)
+        mounts = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--mount"]
+        parsed = [dict(part.split("=", 1) for part in m.split(",") if "=" in part) for m in mounts]
+        home = next(m["dst"] for m in parsed if m.get("src") == str(dec.slot_home))
+        assert f"type=bind,src={dec.slot_home},dst={home},readonly" in mounts
+        overlay = next(m for m in parsed if m.get("dst") == f"{home}/.gemini")
+        assert "readonly" not in mounts[parsed.index(overlay)].split(",")
+        alias = Path(overlay["src"]) / "antigravity-cli/antigravity-oauth-token"
+        assert alias.is_symlink() and os.readlink(alias) == "../jetski-standalone-oauth-token"
+        snapshot = next(m for m in parsed if m.get("dst") == f"{home}/{TOKEN}")
+        assert Path(snapshot["src"]).read_bytes() == (dec.slot_home / TOKEN).read_bytes()
+        assert snapshot["src"] != str(dec.slot_home / TOKEN)
+        assert all(m.get("src") != str(dec.slot_home / ".gemini/antigravity-cli") for m in parsed)
         return _Proc()
 
     monkeypatch.setattr(launch.subprocess, "Popen", _popen)
@@ -224,8 +236,7 @@ def test_launcher_normal_exit_zero(tmp_path: Path, monkeypatch) -> None:
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
 def test_launcher_signal_removes_container(tmp_path: Path, monkeypatch, sig: int) -> None:
     env = _setup_env(tmp_path)
-    repo = _mkdir(Path(env["AGY_REAL_HOME"]) / "projects/repo")
-    _git_init(repo)
+    repo = _git_init(_mkdir(Path(env["AGY_REAL_HOME"]) / "projects/repo"))
     removed: list[str] = []
 
     def _popen(cmd: list[str], *a: object, **k: object) -> object:
@@ -250,8 +261,7 @@ def test_container_name_is_safe() -> None:
     assert "4321" in name and SLOT in name
     long = cleanup.make_container_name("../" + "x" * 200, 7)
     assert len(long) <= 63 and "/" not in long
-    n1 = cleanup.make_container_name("a" * 80, 4242)
-    n2 = cleanup.make_container_name("a" * 80, 4242)
+    n1, n2 = cleanup.make_container_name("a" * 80, 4242), cleanup.make_container_name("a" * 80, 4242)
     assert n1 != n2
     for uniq in (n1, n2):
         assert len(uniq) <= 63 and "-4242-" in uniq
@@ -265,34 +275,23 @@ def test_container_name_is_safe() -> None:
 
 
 def test_remove_container_missing_is_success(tmp_path: Path) -> None:
-    body = 'echo "Error: No such container: gone" >&2; exit 1'
-    docker = _fake_docker(tmp_path, body)
-    ok = cleanup.remove_container_bounded(
-        str(docker), "gone", timeout_s=2.0, retry_interval_s=0.01
-    )
+    docker = _fake_docker(tmp_path, 'echo "Error: No such container: gone" >&2; exit 1')
+    ok = cleanup.remove_container_bounded(str(docker), "gone", timeout_s=2.0, retry_interval_s=0.01)
     assert ok is True
 
 
 def test_remove_container_retries_transient(tmp_path: Path) -> None:
-    count = tmp_path / "count"
-    err = "Error response from daemon: temporary daemon error"
-    body = (
-        f'n=$(cat "{count}" 2>/dev/null || echo 0)\n'
-        'n=$((n + 1))\n'
-        f'echo "$n" > "{count}"\n'
-        f'if [ "$n" -lt 3 ]; then echo "{err}" >&2; exit 1; fi\n'
-        "echo removed\n"
-    )
+    count, err = tmp_path / "count", "Error response from daemon: temporary daemon error"
+    body = (f'n=$(cat "{count}" 2>/dev/null || echo 0)\nn=$((n + 1))\necho "$n" > "{count}"\n'
+            f'if [ "$n" -lt 3 ]; then echo "{err}" >&2; exit 1; fi\necho removed\n')
     docker = _fake_docker(tmp_path, body)
     assert cleanup.remove_container_bounded(str(docker), "c1", timeout_s=5.0, retry_interval_s=0.01) is True and int(count.read_text().strip()) >= 3
 
 
 def test_reap_orphan_containers(tmp_path: Path) -> None:
-    dead = cleanup.make_container_name(SLOT, 999999999)
-    live = cleanup.make_container_name(SLOT, os.getpid())
+    dead, live = cleanup.make_container_name(SLOT, 999999999), cleanup.make_container_name(SLOT, os.getpid())
     listing = tmp_path / "ps.txt"
     listing.write_text(_ps_line(dead, 999999999) + "\n" + _ps_line(live, os.getpid()))
-    body = f'if [ "$1" = "ps" ]; then cat "{listing}"; exit 0; fi\nexit 0'
-    docker = _fake_docker(tmp_path, body)
+    docker = _fake_docker(tmp_path, f'if [ "$1" = "ps" ]; then cat "{listing}"; exit 0; fi\nexit 0')
     removed = cleanup.reap_orphan_containers(str(docker), timeout_s=5.0)
     assert dead in removed and live not in removed
