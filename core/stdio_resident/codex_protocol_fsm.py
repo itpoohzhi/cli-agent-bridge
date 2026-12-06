@@ -33,6 +33,7 @@ class ProtocolEvent:
     kind: EventKind
     payload: JsonMap = field(default_factory=dict[str, object])
     epoch: int | None = None
+    flag_state: cst.LiveFastFlagState | None = None
 
 
 @dataclass(frozen=True)
@@ -67,6 +68,7 @@ class ProtocolState:
 
 TransitionResult: TypeAlias = tuple[ProtocolState, tuple[ProtocolEffect, ...]]
 _Handler: TypeAlias = Callable[[ProtocolState, JsonMap], TransitionResult]
+_CmdHandler: TypeAlias = Callable[[ProtocolState, ProtocolEvent], TransitionResult]
 
 _DELTAS: Mapping[str, str] = {"item/agentMessage/delta": "content", "item/reasoning/textDelta": "reasoning", "item/reasoning/summaryTextDelta": "reasoning_summary"}
 _TOOL_METHODS = frozenset((
@@ -123,21 +125,23 @@ def _is_tool_event(method: str, params: JsonMap) -> bool:
     return item is not None and item.get("type") in _TOOL_ITEMS
 
 
-def _start_initialize(s: ProtocolState, p: JsonMap) -> TransitionResult:
+def _start_initialize(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
     if s.phase is not ProtocolPhase.IDLE:
         return _fail(s, "resident_protocol_failed", "initialize requires IDLE")
+    p = event.payload
     info = {"name": _str(p.get("client_name")) or "cli-agent-bridge", "version": _str(p.get("client_version")) or "1.0"}
     return replace(s, phase=ProtocolPhase.INITIALIZING, pending_request_id=1, next_request_id=2), (_rpc("initialize", {"clientInfo": info}, 1),)
 
 
-def _start_thread(s: ProtocolState, p: JsonMap) -> TransitionResult:
+def _start_thread(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
     if s.phase not in _THREAD_PHASES:
         return _fail(s, "resident_protocol_failed", "thread/start invalid phase")
+    p = event.payload
     rid, zc = s.next_request_id, bool(p.get("zero_canon", s.zero_canon))
     st = bool(p.get("suppress_tools", p.get("emulate_tools", s.suppress_tools)))
     model, cwd = _str(p.get("model")), _str(p.get("cwd"))
     raw_tier = p.get("service_tier") if p.get("service_tier") is not None else p.get("serviceTier")
-    service_tier = cst.validate_wire_service_tier(raw_tier, allow_default=False)
+    service_tier = cst.validate_wire_service_tier(raw_tier, allow_default=False, flag_state=event.flag_state)
     params: dict[str, object] = {"ephemeral": bool(p.get("ephemeral", True))}
     if model is not None:
         params["model"] = model
@@ -159,18 +163,25 @@ def _start_thread(s: ProtocolState, p: JsonMap) -> TransitionResult:
     return nxt, (_rpc("thread/start", params, rid),)
 
 
-def _start_turn(s: ProtocolState, p: JsonMap) -> TransitionResult:
+def _start_turn(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
     if s.phase not in _TURN_PHASES or s.thread_id is None:
         return _fail(s, "resident_protocol_failed", "turn/start needs server threadId")
+    p = event.payload
     rid, zc = s.next_request_id, bool(p.get("zero_canon", s.zero_canon))
     st = bool(p.get("suppress_tools", p.get("emulate_tools", s.suppress_tools)))
     raw_in = p.get("input")
     items: list[object] = list(cast(list[object], raw_in)) if isinstance(raw_in, list) else [{"type": "text", "text": str(p.get("prompt", ""))}]
     model, effort = _str(p.get("model")) or s.requested_model, _str(p.get("effort")) or s.requested_effort
     raw_tier = p.get("service_tier") if p.get("service_tier") is not None else p.get("serviceTier")
-    wire_tier, next_tier = cst.resolve_turn_wire_tier(
-        raw_tier, s.requested_service_tier,
-        model=model, current_model=s.requested_model, policy_resolved=bool(p.get("service_tier_resolved", False)),
+    wire_tier, next_tier = cst.resolve_turn_wire_tier_with_flag(
+        raw_tier,
+        s.requested_service_tier,
+        cst.TurnWireTierRequest(
+            model=model,
+            current_model=s.requested_model,
+            policy_resolved=bool(p.get("service_tier_resolved", False)),
+            flag_state=event.flag_state,
+        ),
     )
     params: dict[str, object] = {"threadId": s.thread_id, "input": items}
     if model is not None:
@@ -189,7 +200,7 @@ def _start_turn(s: ProtocolState, p: JsonMap) -> TransitionResult:
     return nxt, (_rpc("turn/start", params, rid),)
 
 
-def _cancel_turn(s: ProtocolState, _p: JsonMap) -> TransitionResult:
+def _cancel_turn(s: ProtocolState, _event: ProtocolEvent) -> TransitionResult:
     if s.phase is not ProtocolPhase.TURN_ACTIVE:
         return s, ()
     if s.thread_id and s.turn_id:
@@ -198,7 +209,7 @@ def _cancel_turn(s: ProtocolState, _p: JsonMap) -> TransitionResult:
     return _term(s, ProtocolPhase.CANCELLED, "interrupted", bump=True)
 
 
-def _advance_epoch(s: ProtocolState, _p: JsonMap) -> TransitionResult:
+def _advance_epoch(s: ProtocolState, _event: ProtocolEvent) -> TransitionResult:
     active = s.phase in _TURN_PHASES or s.phase is ProtocolPhase.TURN_ACTIVE
     phase = ProtocolPhase.THREAD_READY if active and s.thread_id else s.phase
     return replace(s, phase=phase, epoch=s.epoch + 1, turn_id=None, pending_request_id=None, interrupt_request_id=None, retry_errors_seen=0), ()
@@ -306,7 +317,7 @@ def _on_turn_frame(s: ProtocolState, frame: JsonMap) -> TransitionResult:
 
 
 _FRAMES: Mapping[ProtocolPhase, _Handler] = {ProtocolPhase.INITIALIZING: _on_handshake_frame, ProtocolPhase.THREAD_STARTING: _on_handshake_frame, ProtocolPhase.TURN_ACTIVE: _on_turn_frame}
-_CMDS: Mapping[EventKind, _Handler] = {
+_CMDS: Mapping[EventKind, _CmdHandler] = {
     EventKind.START_INITIALIZE: _start_initialize, EventKind.START_THREAD: _start_thread,
     EventKind.START_TURN: _start_turn, EventKind.CANCEL_TURN: _cancel_turn, EventKind.ADVANCE_EPOCH: _advance_epoch,
 }
@@ -329,4 +340,4 @@ def transition(state: ProtocolState, event: ProtocolEvent) -> TransitionResult:
         code = _str(event.payload.get("code")) or "upstream_incomplete_stream"
         return _fail(state, code, _str(event.payload.get("message")) or "transport err")
     cmd = _CMDS.get(event.kind)
-    return cmd(state, event.payload) if cmd is not None else _fail(state, "resident_protocol_failed", f"unknown event: {event.kind!r}")
+    return cmd(state, event) if cmd is not None else _fail(state, "resident_protocol_failed", f"unknown event: {event.kind!r}")

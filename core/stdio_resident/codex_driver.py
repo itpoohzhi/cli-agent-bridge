@@ -17,6 +17,7 @@ from core.codex_auth_diagnostics import classify_codex_handshake_failure
 from core.codex_auth_metadata import inspect_codex_auth_status
 from core.codex_zero_canon_slim import enrich_zero_canon_thread_params
 from core.stdio_resident.codex_cli_args import append_cli_args as _append_cli_args, build_codex_argv as _build_codex_argv, build_zero_canon_argv as _build_zero_canon_argv, extract_cfg_arg as _extract_cfg_arg, has_flag as _has_flag, is_denied_cfg_key as _is_denied_cfg_key, zero_canon_overrides as _zero_canon_overrides  # noqa: F401  (приватные алиасы для обратной совместимости)
+from core.stdio_resident.codex_fast_flag_store import read_live_fast_flag
 from core.stdio_resident.codex_protocol_fsm import EffectKind, EventKind, ProtocolEffect, ProtocolEvent, ProtocolPhase, ProtocolState, transition
 from core.stdio_resident.codex_service_tier import effective_env_for_service_tier, enrich_service_tier_params
 from core.stdio_resident.codex_std_home import is_codex_std_clean_home_enabled, is_codex_usage_frame_guard_enabled, prepare_codex_std_home
@@ -413,9 +414,11 @@ class CodexAppServerV2Driver(StreamJsonDriver):
             return True
         try:
             ctx_env = _mapping(ctx.get("env"))
+            eff_env = effective_env_for_service_tier(ctx_env)
+            flag_state = read_live_fast_flag(eff_env)
             tp = enrich_zero_canon_thread_params(_build_thread_params(ctx, zc), zc, env=ctx_env)
-            tp = enrich_service_tier_params(tp, explicit=ctx.get("service_tier"), env=effective_env_for_service_tier(ctx_env))
-            effects = self._apply(ProtocolEvent(EventKind.START_THREAD, tp))
+            tp = enrich_service_tier_params(tp, explicit=ctx.get("service_tier"), env=eff_env, flag_state=flag_state)
+            effects = self._apply(ProtocolEvent(EventKind.START_THREAD, tp, flag_state=flag_state))
             if self._state.phase is ProtocolPhase.FAILED:
                 return False
             self._send_effects(handle, effects)
@@ -437,13 +440,16 @@ class CodexAppServerV2Driver(StreamJsonDriver):
         ctx = dict(turn_context or {})
         profile_raw = ctx.get("review_profile")
         zc = is_zero_canon_profile(profile_raw) if isinstance(profile_raw, str) and profile_raw.strip() else self._state.zero_canon
+        eff_env = effective_env_for_service_tier(_mapping(ctx.get("env")))
+        flag_state = read_live_fast_flag(eff_env)
         turn_p = enrich_service_tier_params(
             _build_turn_params(prompt, ctx, zc),
             explicit=ctx.get("service_tier"),
             fallback_model=self._state.requested_model,
-            env=effective_env_for_service_tier(_mapping(ctx.get("env"))),
+            env=eff_env,
+            flag_state=flag_state,
         )
-        effects = self._apply(ProtocolEvent(EventKind.START_TURN, turn_p))
+        effects = self._apply(ProtocolEvent(EventKind.START_TURN, turn_p, flag_state=flag_state))
         if (rec := self._ctx().turn_proof) is not None:
             rec.turn_epoch = self._state.epoch
         frame = _first_send_frame(effects)
