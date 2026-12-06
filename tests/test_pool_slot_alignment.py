@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import ast
 import inspect
+import sys
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
 
 from adapters.stdio_drivers import pool_slot_alignment as alignment
 from core.stdio_resident.config import StdioPoolConfig
+from core.stdio_resident.process_pool import ResidentProcessPool, SlotLeaseTimeoutError
+from core.stdio_resident.types import SlotAffinityKey
 
 
 def test_capacity_tables_are_literal_dictionaries() -> None:
@@ -117,3 +121,42 @@ def test_codex_unified_total_cap_and_env_precedence() -> None:
     assert result.max_slots == 6
     assert result.max_slots_per_principal == 6
     assert result.max_ephemeral_slots == 3
+
+
+@pytest.mark.parametrize("overflow_ephemeral", [False, True])
+def test_real_qoder_pool_has_three_regular_and_one_ephemeral_slot(
+    tmp_path,
+    overflow_ephemeral: bool,
+) -> None:
+    config = alignment.align_pool_config(
+        "qoder-acp", StdioPoolConfig.from_env({}), {},
+    )
+    config = replace(config, lease_wait_s=0.1)
+    pool = ResidentProcessPool(config)
+    command = [sys.executable, "-c", "import time; time.sleep(5)"]
+
+    def acquire(chat_key: str, ephemeral: bool):
+        return pool.acquire(
+            affinity_key=SlotAffinityKey(
+                owner_hash="pool-alignment-principal",
+                chat_key=chat_key,
+                backend_id="qoder-acp",
+                model="step-5",
+                effort="low",
+                cwd_norm=str(tmp_path),
+            ),
+            argv_builder=lambda: list(command),
+            cwd=str(tmp_path),
+            env={},
+            is_ephemeral=ephemeral,
+        )
+
+    try:
+        entries = [acquire(f"r-{index}", False) for index in range(3)]
+        entries.append(acquire("e-0", True))
+        assert len(entries) == 4
+        assert len({entry.slot_id for entry in entries}) == 4
+        with pytest.raises(SlotLeaseTimeoutError):
+            acquire("e-1" if overflow_ephemeral else "r-3", overflow_ephemeral)
+    finally:
+        pool.shutdown()

@@ -1,296 +1,405 @@
-"""Unit tests for the Muse MSP v1 session lifecycle store and retaining driver."""
+"""Muse session retention, invalidation, identity, and concurrency regressions."""
 
-# pyright: reportAny=false, reportExplicitAny=false, reportPrivateUsage=false
 from __future__ import annotations
 
-from dataclasses import FrozenInstanceError
-from types import MappingProxyType
-from typing import Any
+import gc
+import importlib
+import json
+import threading
+import weakref
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from adapters.stdio_drivers.muse_driver import MuseMspDriver
 from adapters.stdio_drivers.muse_session_lifecycle import (
-    MuseRetainingDriver, MuseSessionLifecycleStore, SessionKey, SessionPlan, select_final_usage,
+    MuseRetainingDriver,
+    MuseSessionLifecycleStore,
+    SessionKey,
 )
 
 
-def _key(**overrides: Any) -> SessionKey:
-    base = dict(handle_id="h1:42", generation=1, model_id="m", eff_cwd="/tmp",
-                scope_key="ph|", conversation_key="conv-1")
-    return SessionKey(**(base | overrides))
+class Handle:
+    """Weak-referenceable resident handle with identity-based equality."""
 
-
-def _plan(store: MuseSessionLifecycleStore, key: SessionKey, **kwargs: Any) -> SessionPlan:
-    return store.plan_turn(key, **({"zero_canon": False, "new_thread": False} | kwargs))
-
-
-class _FakeHandle:
-    def __init__(self, pid: int = 42, generation: int = 1) -> None:
-        self.pid = pid
+    def __init__(self, generation: int = 0) -> None:
         self.generation = generation
+        self.ephemeral = False
 
 
-class _BaseDriverSpy(MuseRetainingDriver):
-    """Keep lifecycle methods real; record calls at the base driver boundary."""
-
-    def __init__(self, start_ok: bool = True) -> None:
-        super().__init__({"model_id": "cfg-model"})
-        self.start_ok = start_ok
-        self.super_prepare_calls: list[dict[str, Any]] = []
-        self.teardown_calls: list[Any] = []
-        self.retire_calls: list[bytes] = []
-
-    def _super_prepare(self, handle: Any, ctx: Any, timeout_s: float = 10.0) -> bool:
-        self.super_prepare_calls.append(dict(ctx))
-        return self.start_ok
-
-    def _super_teardown(self, handle: Any, ctx: Any, timeout_s: float = 2.0) -> bool:
-        self.teardown_calls.append(ctx)
-        return True
-
-    def _send_and_wait_ack(self, handle: Any, payload: bytes, match_fn: Any, timeout_s: float) -> bool:
-        self.retire_calls.append(payload)
-        return True
+def context(**updates: object) -> dict[str, object]:
+    result: dict[str, object] = {
+        "conversation_key": "conversation",
+        "principal_hash": "principal",
+        "tracker_action": "full",
+    }
+    result.update(updates)
+    return result
 
 
-_StubDriver = _BaseDriverSpy
+def key(handle_id: str = "handle", generation: int = 0) -> SessionKey:
+    return SessionKey(handle_id, generation, "", "", "principal|", "conversation")
 
 
-@pytest.fixture(autouse=True)
-def _stub_base_driver(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(MuseMspDriver, "prepare_turn", _BaseDriverSpy._super_prepare)
-    monkeypatch.setattr(MuseMspDriver, "perform_turn_teardown", _BaseDriverSpy._super_teardown)
+def active_plan(driver: MuseRetainingDriver, handle: Handle) -> object:
+    return driver._in_flight[driver._handle_id(handle)][1]
 
 
-def test_plan_turn_starts_new_for_empty_conversation_key() -> None:
-    plan = _plan(MuseSessionLifecycleStore(), _key(conversation_key="  "))
-    assert plan.start_new and plan.leave_after_turn
-    assert plan.retire_sid is None
-    assert plan.require_full_prompt is False
+def find_adapter_symbol(name: str) -> object:
+    """Find public bridge entry points without depending on their module layout."""
+    import adapters
+
+    root = Path(adapters.__file__).parent
+    for path in sorted(root.rglob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        if f"class {name}" not in source and f"def {name}(" not in source:
+            continue
+        relative = path.relative_to(root).with_suffix("")
+        parts = relative.parts
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        module = importlib.import_module(".".join(("adapters", *parts)))
+        symbol = getattr(module, name, None)
+        if symbol is not None:
+            return symbol
+    raise AssertionError(f"Could not locate bridge symbol {name}")
 
 
-def test_plan_turn_empty_key_requires_full_prompt_for_delta() -> None:
-    plan = _plan(MuseSessionLifecycleStore(), _key(conversation_key=""), tracker_action="delta")
-    assert plan.require_full_prompt and plan.leave_after_turn
+def test_standard_turn_commits_only_after_successful_teardown() -> None:
+    driver = MuseRetainingDriver()
+    handle = Handle()
+    first = context()
+    with (
+        patch.object(MuseMspDriver, "prepare_turn", return_value=True) as prepare,
+        patch.object(MuseMspDriver, "perform_turn_teardown", return_value=True) as leave,
+    ):
+        assert driver.prepare_turn(handle, first)
+        plan = active_plan(driver, handle)
+        assert plan.start_new
+        assert driver.lifecycle._sessions == {}
+        assert driver.perform_turn_teardown(handle, first)
+        assert driver._in_flight == {}
+        second = context(tracker_action="delta")
+        assert driver.prepare_turn(handle, second)
+        retained = active_plan(driver, handle)
+        assert retained.sid == plan.sid
+        assert not retained.start_new
+        assert not retained.require_full_prompt
+        assert driver.perform_turn_teardown(handle, second)
+        assert prepare.call_count == 1
+        leave.assert_not_called()
 
 
-def test_plan_turn_zero_canon_never_requires_full_prompt() -> None:
-    plan = _plan(MuseSessionLifecycleStore(), _key(), zero_canon=True, tracker_action="delta")
-    assert plan.require_full_prompt is False
-    assert plan.leave_after_turn is True
+def test_generation_change_encodes_full_history_in_new_session() -> None:
+    driver = MuseRetainingDriver()
+    handle = Handle()
+    first = context()
+    with (
+        patch.object(MuseMspDriver, "prepare_turn", return_value=True),
+        patch.object(MuseMspDriver, "perform_turn_teardown", return_value=True) as leave,
+    ):
+        assert driver.prepare_turn(handle, first)
+        first_sid = active_plan(driver, handle).sid
+        first_payload = driver.encode_turn("FACT-991", first)
+        assert b"FACT-991" in first_payload
+        assert driver.perform_turn_teardown(handle, first)
+
+        handle.generation += 1
+        second = context(
+            tracker_action="delta",
+            _full_prompt_fallback="FULL HISTORY: FACT-991",
+        )
+        assert driver.prepare_turn(handle, second)
+        plan = active_plan(driver, handle)
+        assert plan.start_new
+        assert plan.require_full_prompt
+        assert plan.sid != first_sid
+        payload = driver.encode_turn("delta only", second)
+        assert b"turn/start" in payload
+        assert b"FULL HISTORY: FACT-991" in payload
+        assert b"delta only" not in payload
+        assert plan.sid.encode() in payload
+        assert leave.call_args.args[1]["_msp_session_id"] == first_sid
 
 
-def test_plan_turn_new_thread_retires_existing_and_is_ephemeral() -> None:
-    store, key = MuseSessionLifecycleStore(), _key()
-    first = _plan(store, key)
-    store.commit_turn(key, first, ok=True)
-    second = _plan(store, key, new_thread=True)
-    assert second.start_new and second.leave_after_turn
-    assert second.retire_sid == first.sid
-    assert second.require_full_prompt is False
+def test_failed_prepare_never_commits_or_reuses_sid() -> None:
+    driver = MuseRetainingDriver()
+    handle = Handle()
+    failed = context()
+    with (
+        patch.object(MuseMspDriver, "prepare_turn", side_effect=[False, True]) as prepare,
+        patch.object(MuseMspDriver, "perform_turn_teardown", return_value=True),
+    ):
+        assert not driver.prepare_turn(handle, failed)
+        failed_sid = prepare.call_args.args[1]["_msp_session_id"]
+        driver.perform_turn_teardown(handle, failed)
+        assert driver.lifecycle._sessions == {}
+        assert driver._in_flight == {}
+        assert driver.prepare_turn(handle, context(tracker_action="delta"))
+        plan = active_plan(driver, handle)
+        assert plan.start_new
+        assert plan.require_full_prompt
+        assert plan.sid != failed_sid
 
 
-def test_plan_turn_retains_identical_key_with_positive_generation() -> None:
-    store, key = MuseSessionLifecycleStore(), _key()
-    first = _plan(store, key)
-    store.commit_turn(key, first, ok=True)
-    assert _plan(store, key) == SessionPlan(first.sid, False, None, False, False)
+@pytest.mark.parametrize("failure", ["abort", "cancel", "teardown"])
+def test_failed_turn_invalidates_and_requires_full_prompt(failure: str) -> None:
+    driver = MuseRetainingDriver()
+    handle = Handle()
+    first = context()
+    with (
+        patch.object(MuseMspDriver, "prepare_turn", return_value=True),
+        patch.object(MuseMspDriver, "perform_turn_teardown", return_value=True) as leave,
+        patch.object(MuseMspDriver, "build_cancel_payload", return_value=b"cancel"),
+    ):
+        assert driver.prepare_turn(handle, first)
+        assert driver.perform_turn_teardown(handle, first)
+        failed = context(tracker_action="delta")
+        assert driver.prepare_turn(handle, failed)
+        old_sid = active_plan(driver, handle).sid
+        if failure == "abort":
+            driver.abort_turn(failed, handle)
+        elif failure == "cancel":
+            assert driver.build_cancel_payload() == b"cancel"
+        failed["_turn_ok"] = False
+        assert driver.perform_turn_teardown(handle, failed)
+        assert driver.lifecycle._sessions == {}
+        assert driver._in_flight == {}
+        assert leave.call_args.args[1]["_msp_session_id"] == old_sid
+        assert leave.call_args.args[1]["_turn_ok"] is False
+        assert driver.prepare_turn(handle, context(tracker_action="delta"))
+        plan = active_plan(driver, handle)
+        assert plan.start_new
+        assert plan.require_full_prompt
+        assert plan.sid != old_sid
 
 
-def test_plan_turn_generation_zero_never_retains() -> None:
-    store, key = MuseSessionLifecycleStore(), _key(generation=0)
-    first = _plan(store, key)
-    store.commit_turn(key, first, ok=True)
-    second = _plan(store, key)
-    assert second.start_new is True
-    assert second.retire_sid == first.sid
-    assert second.leave_after_turn is False
+@pytest.mark.parametrize("ephemeral", [False, True])
+def test_immutable_mapping_context_uses_exact_session_id(ephemeral: bool) -> None:
+    driver = MuseRetainingDriver()
+    handle = Handle()
+    ctx = MappingProxyType(context(ephemeral=ephemeral, zero_canon=ephemeral))
+    with (
+        patch.object(MuseMspDriver, "prepare_turn", return_value=True) as prepare,
+        patch.object(MuseMspDriver, "perform_turn_teardown", return_value=True) as leave,
+    ):
+        assert driver.prepare_turn(handle, ctx)
+        plan = active_plan(driver, handle)
+        assert prepare.call_args.args[1]["_msp_session_id"] == plan.sid
+        assert plan.sid.encode() in driver.encode_turn("hello", ctx)
+        assert driver.perform_turn_teardown(handle, ctx)
+        assert "_msp_session_id" not in ctx
+        if ephemeral:
+            assert plan.leave_after_turn
+            assert leave.call_args.args[1]["_msp_session_id"] == plan.sid
+            assert driver.lifecycle.drain() == []
+        else:
+            leave.assert_not_called()
+            assert driver.prepare_turn(handle, ctx)
+            assert active_plan(driver, handle).sid == plan.sid
+            assert not active_plan(driver, handle).start_new
 
 
-def test_plan_turn_changed_key_retires_and_requires_full_for_delta() -> None:
+def test_gc_handle_tokens_do_not_alias_and_generation_zero_retains() -> None:
+    driver = MuseRetainingDriver()
+    handle = Handle(0)
+    old_token = driver._handle_id(handle)
+    assert driver._handle_id(handle) == old_token
+    reference = weakref.ref(handle)
+    del handle
+    gc.collect()
+    assert reference() is None
+
+    replacements = [Handle(0) for _ in range(256)]
+    tokens = {driver._handle_id(item) for item in replacements}
+    assert len(tokens) == len(replacements)
+    assert old_token not in tokens
+
     store = MuseSessionLifecycleStore()
-    first = _plan(store, _key())
-    store.commit_turn(_key(), first, ok=True)
-    second = _plan(store, _key(model_id="other"), tracker_action="delta")
-    assert second.start_new and second.require_full_prompt
-    assert second.retire_sid == first.sid
-    assert second.leave_after_turn is False
+    valid = key(generation=0)
+    plan = store.plan_turn(valid, ephemeral=False)
+    assert store.commit_turn(valid, plan, ok=True) is None
+    assert not store.plan_turn(valid, ephemeral=False).start_new
+
+    invalid = key(generation=-1)
+    first = store.plan_turn(invalid, ephemeral=False)
+    store.commit_turn(invalid, first, ok=True)
+    second = store.plan_turn(invalid, ephemeral=False, tracker_action="delta")
+    assert second.start_new
+    assert second.require_full_prompt
+    assert second.sid != first.sid
 
 
-def test_plan_turn_standard_full_action_does_not_require_full_prompt() -> None:
-    plan = _plan(MuseSessionLifecycleStore(), _key(), tracker_action="full")
-    assert plan.require_full_prompt is False
-    assert plan.leave_after_turn is False
-
-
-def test_plan_turn_ephemeral_branch_never_stores_session() -> None:
+def test_concurrent_plan_and_drain_never_returns_a_previously_drained_sid() -> None:
     store = MuseSessionLifecycleStore()
-    plan = _plan(store, _key(), zero_canon=True)
-    assert store.commit_turn(_key(), plan, ok=True) == plan.sid
+    workers = 4
+    rounds = 100
+    ready = threading.Barrier(workers + 1, timeout=10.0)
+    drained = threading.Barrier(workers + 1, timeout=10.0)
+    checked = threading.Barrier(workers + 1, timeout=10.0)
+    retired: set[str] = set()
+
+    def worker(index: int) -> None:
+        session_key = key(f"handle-{index}")
+        for _ in range(rounds):
+            plan = store.plan_turn(session_key, ephemeral=False)
+            store.commit_turn(session_key, plan, ok=True)
+            ready.wait()
+            drained.wait()
+            after = store.plan_turn(session_key, ephemeral=False)
+            assert after.start_new
+            assert after.sid not in retired
+            checked.wait()
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(worker, index) for index in range(workers)]
+        for _ in range(rounds):
+            ready.wait()
+            retired.update(store.drain())
+            drained.wait()
+            checked.wait()
+        for future in futures:
+            future.result(timeout=10.0)
     assert store.drain() == []
 
 
-def test_commit_turn_stores_when_ok_and_not_leaving() -> None:
-    store, key = MuseSessionLifecycleStore(), _key()
-    plan = _plan(store, key)
-    assert store.commit_turn(key, plan, ok=True) is None
-    assert store.invalidate(key.handle_id) == plan.sid
+def test_protocol_registration_controls_resolved_driver() -> None:
+    from adapters.stdio_drivers import resolve_pool_and_driver
+    from core.stdio_resident.rpc_drivers import register_protocol_driver
+
+    class CustomDriver(MuseRetainingDriver):
+        pass
+
+    try:
+        register_protocol_driver("msp-v1", CustomDriver)
+        resolved = resolve_pool_and_driver("msp-v1")
+        assert any(
+            value is CustomDriver or isinstance(value, CustomDriver)
+            for value in resolved
+        )
+    finally:
+        register_protocol_driver("msp-v1", MuseRetainingDriver)
 
 
-def test_commit_turn_not_ok_pops_and_returns_sid() -> None:
-    store, key = MuseSessionLifecycleStore(), _key()
-    plan = _plan(store, key)
-    store.commit_turn(key, plan, ok=True)
-    assert store.commit_turn(key, plan, ok=False) == plan.sid
-    assert store.invalidate(key.handle_id) is None
+def test_ephemeral_envelope_overrides_hostile_context_and_isolates_principals(
+    monkeypatch,
+) -> None:
+    from adapters.stdio_resident_adapter import StdioResidentAdapter
+    from core.stdio_resident.config import StdioPoolConfig
+    captured: list[dict[str, object]] = []
+    hostile = {
+        "ephemeral": False,
+        "zero_canon": False,
+        "conversation_key": "shared",
+        "principal_hash": "const",
+    }
+
+    def execute_turn(*args: object, **kwargs: object) -> MagicMock:
+        candidates = [*args, *kwargs.values()]
+        options = next(
+            candidate
+            for candidate in candidates
+            if isinstance(getattr(candidate, "extra_turn_context", None), Mapping)
+        )
+        captured.append(dict(options.extra_turn_context))
+        return MagicMock()
+
+    adapter = object.__new__(StdioResidentAdapter)
+    adapter.id = "muse"
+    adapter._protocol = "msp-v1"
+    adapter._hmac_secret = b"k"
+    adapter._require_auth = False
+    adapter._options = {}
+    adapter._driver_config = {}
+    adapter._config = StdioPoolConfig()
+    adapter._driver = MuseRetainingDriver()
+    adapter._session_manager = SimpleNamespace()
+    adapter._runtime = SimpleNamespace(execute_turn=execute_turn)
+    adapter._sync_protocol = lambda: "msp-v1"
+    adapter._cli_argv = ["muse"]
+    monkeypatch.setattr(
+        "adapters.stdio_resident_adapter.stream_assembled_deltas",
+        lambda *args, **kwargs: iter(()),
+    )
+
+    for principal in ("principal-a", "principal-b"):
+        envelope = SimpleNamespace(
+            identity=SimpleNamespace(
+                ephemeral=True,
+                principal_hash=principal,
+                scoped_session_id="shared",
+            ),
+            emulate_tools=False,
+            messages=[],
+        )
+        monkeypatch.setattr(
+            "adapters.stdio_resident_adapter.build_resident_envelope_from_chat",
+            lambda *args, envelope=envelope, **kwargs: (envelope, "FULL"),
+        )
+        list(adapter.execute_chat({
+            "model": "muse-ember-1.0",
+            "messages": [{"role": "user", "content": "hi"}],
+            "turn_context": dict(hostile),
+        }))
+        assert len(captured) == (1 if principal == "principal-a" else 2)
+        assert captured[-1]["ephemeral"] is True
+        assert captured[-1]["zero_canon"] is True
+        assert captured[-1]["conversation_key"] == ""
+        assert captured[-1]["principal_hash"] == principal
+
+    driver = MuseRetainingDriver()
+    handle = Handle()
+    session_ids: list[str] = []
+    with (
+        patch.object(MuseMspDriver, "prepare_turn", return_value=True),
+        patch.object(MuseMspDriver, "perform_turn_teardown", return_value=True) as leave,
+    ):
+        for ctx in (captured[0], captured[0], captured[1]):
+            assert driver.prepare_turn(handle, ctx)
+            plan = active_plan(driver, handle)
+            assert plan.start_new
+            assert plan.leave_after_turn
+            session_ids.append(plan.sid)
+            assert driver.perform_turn_teardown(handle, ctx)
+            assert leave.call_args.args[1]["_msp_session_id"] == plan.sid
+            assert driver.lifecycle._sessions == {}
+    assert len(set(session_ids)) == 3
 
 
-def test_invalidate_returns_none_for_unknown_handle() -> None:
-    assert MuseSessionLifecycleStore().invalidate("missing") is None
+def test_base_teardown_sends_session_leave_with_stop_true() -> None:
+    """Exercise the real leave encoder while replacing transport I/O."""
 
+    class FakeHandle:
+        def __init__(self) -> None:
+            self.written: list[bytes] = []
 
-def test_drain_returns_all_sids_and_clears_store() -> None:
-    store = MuseSessionLifecycleStore()
-    a, b = _key(handle_id="a"), _key(handle_id="b")
-    plan_a, plan_b = _plan(store, a), _plan(store, b)
-    store.commit_turn(a, plan_a, ok=True)
-    store.commit_turn(b, plan_b, ok=True)
-    assert sorted(store.drain()) == sorted([plan_a.sid, plan_b.sid])
-    assert store.drain() == []
+        def write(self, data: bytes) -> None:
+            self.written.append(data)
 
+        def read_line(self, timeout_s: float = 0.0) -> tuple[bool, str | None]:
+            return False, None
 
-def test_select_final_usage_prefers_last_late_frame() -> None:
-    late = [{"total": 2}, {"total": 3}]
-    assert select_final_usage({"total": 1}, late) is late[-1]
+        def is_alive(self) -> bool:
+            return True
 
+    driver = MuseMspDriver()
+    handle = FakeHandle()
+    sid = "00000000-0000-7000-8000-000000000001"
+    driver.perform_turn_teardown(handle, {"_msp_session_id": sid}, timeout_s=0.01)
 
-def test_select_final_usage_falls_back_to_terminal() -> None:
-    terminal = {"total": 1}
-    assert select_final_usage(terminal, []) is terminal
-    assert select_final_usage(None, []) is None
-
-
-def test_select_final_usage_never_sums_cumulative_counters() -> None:
-    terminal = {"prompt_tokens": 10, "completion_tokens": 5}
-    late = [{"prompt_tokens": 12, "completion_tokens": 7}]
-    assert select_final_usage(terminal, late) == {"prompt_tokens": 12, "completion_tokens": 7}
-
-
-def test_build_key_from_context() -> None:
-    driver, handle = _StubDriver(), _FakeHandle(pid=7, generation=3)
-    key = driver._build_key(handle, {
-        "model_id": " ctx-model ", "cwd": "/work", "principal_hash": "ph",
-        "review_profile": "default", "conversation_key": " c1 ",
-    })
-    assert key == SessionKey(f"{id(handle)}:7", 3, "ctx-model", "/work", "ph|default", "c1")
-
-
-def test_build_key_ephemeral_and_fallbacks() -> None:
-    driver, handle = _StubDriver(), _FakeHandle(pid=7, generation=0)
-    key = driver._build_key(handle, {"ephemeral": True, "conversation_key": "c1"})
-    assert key == SessionKey(f"{id(handle)}:7", 0, "cfg-model", "", "|", "")
-
-
-def test_prepare_turn_starts_new_and_commits_session() -> None:
-    driver, handle = _BaseDriverSpy(), _FakeHandle()
-    ctx: dict[str, Any] = {"conversation_key": "c1", "cwd": "/w"}
-    assert driver.prepare_turn(handle, ctx, 5.0) is True
-    plan = ctx["_muse_session_plan"]
-    assert isinstance(plan, SessionPlan) and plan.start_new
-    assert ctx["_msp_session_id"] == driver._last_session_id == plan.sid
-    assert isinstance(ctx["_muse_session_key"], SessionKey)
-    assert len(driver.super_prepare_calls) == 1
-    assert driver.lifecycle.invalidate(ctx["_muse_session_key"].handle_id) == plan.sid
-
-
-def test_prepare_turn_retains_session_without_session_start() -> None:
-    driver, handle = _BaseDriverSpy(), _FakeHandle()
-    ctx: dict[str, Any] = {"conversation_key": "c1", "cwd": "/w"}
-    assert driver.prepare_turn(handle, ctx, 5.0) is True
-    first_plan = ctx["_muse_session_plan"]
-    assert len(driver.super_prepare_calls) == 1
-    driver.super_prepare_calls.clear()
-    second_ctx: dict[str, Any] = {"conversation_key": "c1", "cwd": "/w"}
-    assert driver.prepare_turn(handle, second_ctx, 5.0) is True
-    assert second_ctx["_muse_session_plan"].sid == first_plan.sid
-    assert second_ctx["_muse_session_plan"].start_new is False
-    assert driver.super_prepare_calls == []
-
-
-def test_prepare_turn_failed_start_does_not_retain_session() -> None:
-    driver = _BaseDriverSpy(start_ok=False)
-    assert driver.prepare_turn(_FakeHandle(), {"conversation_key": "c1"}, 1.0) is False
-    assert len(driver.super_prepare_calls) == 1
-    assert driver.lifecycle.drain() == []
-
-
-def test_prepare_turn_accepts_non_dict_mapping_and_none() -> None:
-    driver, handle = _BaseDriverSpy(), _FakeHandle()
-    assert driver.prepare_turn(handle, None, 1.0) is True
-    assert driver.prepare_turn(handle, MappingProxyType({"conversation_key": "c1"}), 1.0) is True
-
-
-def test_prepare_turn_resets_late_usage() -> None:
-    driver = _BaseDriverSpy()
-    driver.last_late_usage = {"total": 5}
-    driver.prepare_turn(_FakeHandle(), {"conversation_key": "c1"}, 1.0)
-    assert driver.last_late_usage is None
-
-
-def test_prepare_turn_retires_old_session_best_effort() -> None:
-    driver, handle = _StubDriver(), _FakeHandle()
-    driver.prepare_turn(handle, {"conversation_key": "c1"}, 5.0)
-    assert driver.retire_calls == []
-    driver.prepare_turn(handle, {"conversation_key": "c2"}, 5.0)
-    assert len(driver.retire_calls) == 1
-    assert len(driver.super_prepare_calls) == 2
-
-
-def test_perform_turn_teardown_retains_without_session_leave() -> None:
-    driver, handle = _StubDriver(), _FakeHandle()
-    ctx: dict[str, Any] = {"conversation_key": "c1"}
-    assert driver.prepare_turn(handle, ctx, 5.0) is True
-    assert driver.perform_turn_teardown(handle, ctx, 2.0) is True
-    assert driver.teardown_calls == []
-    assert driver.lifecycle.invalidate(ctx["_muse_session_key"].handle_id) == ctx["_muse_session_plan"].sid
-
-
-def test_perform_turn_teardown_falls_back_for_ephemeral_plan() -> None:
-    driver, handle = _StubDriver(), _FakeHandle()
-    ctx: dict[str, Any] = {"conversation_key": "c1", "new_thread": True}
-    driver.prepare_turn(handle, ctx, 5.0)
-    assert ctx["_muse_session_plan"].leave_after_turn is True
-    assert driver.perform_turn_teardown(handle, ctx, 2.0) is True
-    assert driver.teardown_calls == [ctx]
-
-
-def test_perform_turn_teardown_invalidates_for_zero_canon() -> None:
-    driver, handle = _StubDriver(), _FakeHandle()
-    ctx: dict[str, Any] = {"conversation_key": "c1"}
-    driver.prepare_turn(handle, ctx, 5.0)
-    ctx["review_profile"] = "zero_canon"
-    assert driver.perform_turn_teardown(handle, ctx, 2.0) is True
-    assert driver.teardown_calls == [ctx]
-    assert driver.lifecycle.drain() == []
-
-
-def test_perform_turn_teardown_without_plan_invalidates_handle() -> None:
-    driver, handle = _StubDriver(), _FakeHandle()
-    driver.prepare_turn(handle, {"conversation_key": "c1"}, 1.0)
-    assert driver.perform_turn_teardown(handle, {}, 2.0) is True
-    assert driver.lifecycle.drain() == []
-    assert driver.perform_turn_teardown(handle, "not-a-mapping", 2.0) is True
-    assert driver.teardown_calls == [{}, "not-a-mapping"]
-
-
-def test_lifecycle_property_exposes_store() -> None:
-    assert isinstance(_StubDriver().lifecycle, MuseSessionLifecycleStore)
-
-
-def test_session_key_and_plan_are_frozen() -> None:
-    key, plan = _key(), SessionPlan("s", True, None, True, False)
-    with pytest.raises(FrozenInstanceError):
-        key.generation = 5  # type: ignore[misc]
-    with pytest.raises(FrozenInstanceError):
-        plan.sid = "other"  # type: ignore[misc]
+    messages = [
+        json.loads(line)
+        for line in b"".join(handle.written).decode("utf-8").splitlines()
+        if line.strip()
+    ]
+    assert any(
+        message.get("jsonrpc") == "2.0"
+        and message.get("method") == "session/leave"
+        and message.get("params", {}).get("sessionId") == sid
+        and message.get("params", {}).get("stop") is True
+        for message in messages
+    )

@@ -1,4 +1,20 @@
-"""Provider capacity ceilings and resident pool slot alignment."""
+"""Provider capacity ceilings and resident pool slot alignment.
+
+``StdioProcessPool`` slot accounting is additive (verified in
+``core/stdio_resident/process_pool.py:430-450``): hot/regular slots are checked
+against ``max_slots`` while ephemeral slots are checked *separately* against
+``max_ephemeral_slots``. Therefore the maximum number of live handles is
+``total_handles = max_slots + max_ephemeral_slots``.
+
+Consequences for alignment:
+
+* ``qoder-acp`` has a hard provider ceiling of 4 concurrent processes. We map it
+  to ``max_slots=3`` and ``max_ephemeral_slots=1`` so that ``3 + 1 = 4`` never
+  exceeds the ceiling (see ``align_pool_config``).
+* ``codex-app-server-v2`` keeps its legacy ``target`` clamp (see
+  ``align_codex_v2_pool_slots``) for backwards compatibility; it is intentionally
+  not re-derived from the additive model.
+"""
 
 # pyright: reportAny=false, reportExplicitAny=false
 
@@ -64,6 +80,11 @@ def align_codex_v2_pool_slots(
 ) -> StdioPoolConfig:
     """Align Codex v2 ephemeral/hot slot caps with provider max_concurrent unless env overrides.
 
+    Legacy semantics are retained for backwards compatibility: ``max_slots`` is raised to
+    ``target`` and ``max_ephemeral_slots`` is clamped to ``min(target, max_slots)``. Because the
+    pool is additive (``max_slots + max_ephemeral_slots`` handles), this does NOT cap total
+    handles at ``target``; Codex deployments rely on that existing behaviour, so it is kept as is.
+
     Плоское поле `max_concurrent` (реальный fleet.json) читается только при
     `BRIDGE_CODEX_POOL_UNIFIED_CAP_ENABLED`; иначе поведение прежнее (`limits.max_concurrent`).
     """
@@ -103,7 +124,14 @@ def align_pool_config(
     env: Mapping[str, str],
     driver_config: Mapping[str, Any] | None = None,
 ) -> StdioPoolConfig:
-    """Return a pool snapshot aligned with the provider's capacity."""
+    """Return a pool snapshot aligned with the provider's capacity.
+
+    The pool is additive (``process_pool.py:430-450``): ``total_handles = max_slots +
+    max_ephemeral_slots``. For ``qoder-acp`` (cap ``target = 4``) we therefore split the cap
+    into ``max_slots = target - eph_cap = 3`` and ``max_ephemeral_slots = eph_cap = 1`` so
+    that ``3 + 1 = 4`` equals the provider ceiling. Codex v2 is delegated to
+    ``align_codex_v2_pool_slots`` which keeps its legacy ``target`` clamp.
+    """
     if protocol in ("codex-app-server-v2", "codex_app_server_v2"):
         return align_codex_v2_pool_slots(pool_cfg, env, driver_config)
     target = effective_active_cap(protocol, driver_config)

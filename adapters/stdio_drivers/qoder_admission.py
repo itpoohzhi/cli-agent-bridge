@@ -37,16 +37,20 @@ class ProviderAdmissionGate:
     def permit(
         self, provider_id: str, limit: int, timeout_s: float = 30.0, trace_id: str = "",
     ) -> Iterator[None]:
-        """Hold one provider permit until context exit, including exceptional exit."""
+        """Hold one provider permit until context exit, including exceptional exit.
+
+        ``timeout_s == 0`` performs an immediate non-blocking acquire and raises
+        ``SlotLeaseTimeoutError`` when the provider is already at its limit.
+        """
         if limit < 1:
             raise ValueError("limit must be at least one")
-        if not timeout_s > 0:
-            raise ValueError("timeout_s must be positive")
+        if not timeout_s >= 0:
+            raise ValueError("timeout_s must be non-negative")
         with self._cond:
             deadline = time.monotonic() + timeout_s
             while self._active.get(provider_id, 0) >= limit:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if timeout_s == 0 or remaining <= 0:
                     _log("timeout", provider_id, self._active.get(provider_id, 0), limit, trace_id)
                     raise SlotLeaseTimeoutError("timed out waiting for a provider admission permit")
                 _ = self._cond.wait(remaining)

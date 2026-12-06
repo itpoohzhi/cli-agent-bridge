@@ -56,11 +56,8 @@ _REPO_DYNAMIC_CONFIG: Path = Path(__file__).resolve().parents[2] / "dynamic_conf
 register_protocol_driver("opencode-acp", OpenCodeAcpDriver)
 register_protocol_driver("qoder-acp", QoderAcpDriver)
 register_protocol_driver("agy-stream-json", AgyStreamJsonDriver)
-
-_PROTOCOLS: dict[str, type[StdioProtocolDriver]] = {
-    "msp-v1": MuseRetainingDriver,
-    "muse": MuseRetainingDriver,
-}
+register_protocol_driver("msp-v1", MuseRetainingDriver)
+register_protocol_driver("muse", MuseRetainingDriver)
 
 _align_codex_v2_pool_slots = align_codex_v2_pool_slots
 
@@ -305,16 +302,17 @@ def resolve_pool_and_driver(
     *,
     driver_config: Mapping[str, Any] | None = None,
 ) -> tuple[StdioPoolConfig, StdioProtocolDriver]:
-    """Создаёт `StdioPoolConfig` и драйвер; для `agy-stream-json` применяет `AgyResidentConfig`."""
+    """Создаёт `StdioPoolConfig` и драйвер; для `agy-stream-json` применяет `AgyResidentConfig`.
+
+    Драйвер всегда создаётся через реестр `create_protocol_driver`, поэтому
+    переопределения `register_protocol_driver` действуют для всех протоколов.
+    """
     env = os.environ if environ is None else environ
     if protocol in ("agy-stream-json", "agy_stream_json"):
         agy_cfg = load_agy_resident_config(env)
         agy_cfg = apply_canary_limits(agy_cfg, load_agy_canary_config(env))
         return build_agy_pool_config(agy_cfg), create_protocol_driver(protocol, config=agy_cfg)
     pool_cfg = align_pool_config(protocol, StdioPoolConfig.from_env(environ), env, driver_config)
-    driver_cls = _PROTOCOLS.get(protocol)
-    if driver_cls is not None:
-        return pool_cfg, driver_cls(config=driver_config)
     return pool_cfg, create_protocol_driver(protocol, config=driver_config)
 
 

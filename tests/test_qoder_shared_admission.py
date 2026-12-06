@@ -23,11 +23,25 @@ def test_singleton_and_provider_isolation() -> None:
     assert gate.active("qoder-acp") == gate.active("other") == 0
 
 
-@pytest.mark.parametrize("limit, timeout", [(0, 1.0), (-1, 1.0), (1, 0.0), (1, -1.0)])
+@pytest.mark.parametrize("limit, timeout", [(0, 1.0), (-1, 1.0), (1, -1.0)])
 def test_invalid_arguments(limit: int, timeout: float) -> None:
     gate = ProviderAdmissionGate()
     with pytest.raises(ValueError), gate.permit("qoder-acp", limit, timeout):
         pytest.fail("invalid permit entered")
+    assert gate.active("qoder-acp") == 0
+
+
+def test_zero_timeout_acquires_available_permit_and_rejects_full_gate() -> None:
+    gate = ProviderAdmissionGate()
+    with gate.permit("qoder-acp", 1, timeout_s=0.0):
+        assert gate.active("qoder-acp") == 1
+        with pytest.raises(SlotLeaseTimeoutError):
+            with gate.permit("qoder-acp", 1, timeout_s=0.0):
+                pytest.fail("non-blocking acquire entered a full gate")
+        assert gate.active("qoder-acp") == 1
+    assert gate.active("qoder-acp") == 0
+    with gate.permit("qoder-acp", 1, timeout_s=0.0):
+        assert gate.active("qoder-acp") == 1
     assert gate.active("qoder-acp") == 0
 
 
@@ -87,7 +101,7 @@ def test_resident_and_ephemeral_share_four_permits() -> None:
 
     def worker(path: str) -> None:
         with gate.permit("qoder-acp", 4, 2.0, path):
-            _ = ready.wait()
+            ready.wait()
             assert release.wait(2.0)
 
     with ThreadPoolExecutor(max_workers=4) as executor:
@@ -96,7 +110,7 @@ def test_resident_and_ephemeral_share_four_permits() -> None:
             for path in ("resident-1", "resident-2", "resident-3", "ephemeral")
         ]
         try:
-            _ = ready.wait()
+            ready.wait()
             assert gate.active("qoder-acp") == 4
             with pytest.raises(SlotLeaseTimeoutError):
                 with gate.permit("qoder-acp", 4, 0.01, "overflow"):
