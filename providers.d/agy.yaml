@@ -57,6 +57,7 @@ models_overrides:
     max_tokens: 65536
     input: [text, tools]
     images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    route_weight: 0
   gemini-4-carbon:
     name: Gemini 4 Carbon (AGY)
     efforts: [low, medium, high, 'off']

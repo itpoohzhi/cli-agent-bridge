@@ -18,7 +18,7 @@ from core.zero_canon_attestation_http import build_attestation_header, emit_turn
 _JSON_CONTENT_TYPE = "application/json; charset=utf-8"
 # Explicit allowlist of stdio-resident backends that enforce Zero-Canon via clean-home
 # and preset isolation rather than Codex v2 completion proofs (fail-closed for everything else).
-_CLEAN_HOME_STDIO_ZC_BACKENDS: frozenset[str] = frozenset({"muse", "claude-p"})
+_CLEAN_HOME_STDIO_ZC_BACKENDS: frozenset[str] = frozenset({"muse", "claude-p", "qoder-acp"})
 
 
 def _clear_proofs(handler: Any) -> None:

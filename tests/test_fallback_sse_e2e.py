@@ -271,10 +271,10 @@ def test_kill_switch_off_hook_is_inert_for_alias(gateway: Any, monkeypatch: pyte
 def test_disabled_target_avoids_exhausted_provider() -> None:
     """F-017: disabled_target — не исчерпанный opencode-go, у каждого кандидата есть quota_scope."""
     chain = load_chains(ROOT / "fallback_chains.d", env={}).chains[ALIAS]
-    assert chain.disabled_target == "gemini-4-argon"
+    assert chain.disabled_target == "claude-haiku-5-5"
     assert {c.model: c.quota_scope for c in chain.candidates} == {
-        "gemini-4-argon": "agy", "claude-haiku-5-5": "claude",
-        "gpt-6.1-sol": "codex", "deepseek-v4.1-flash": "opencode-go",
+        "claude-haiku-5-5": "claude", "gpt-6.1-sol": "codex",
+        "deepseek-v4.1-flash": "opencode-go",
     }
 
 
