@@ -52,6 +52,7 @@ class ClaudeSsePolicyConfig:
     queue_overload_action: str
     log_stderr_on_fail: bool
     stderr_tail_bytes: int
+    pre_header_keepalive_enabled: bool = False
 
     @classmethod
     def from_env(
@@ -70,11 +71,14 @@ class ClaudeSsePolicyConfig:
                 src, "BRIDGE_CLAUDE_P_LOG_STDERR_ON_FAIL_ENABLED", True
             ),
             stderr_tail_bytes=_env_int(src, "BRIDGE_CLAUDE_P_STDERR_TAIL_BYTES", 512),
+            pre_header_keepalive_enabled=_env_bool(
+                src, "BRIDGE_CLAUDE_P_PRE_HEADER_KEEPALIVE_ENABLED", False
+            ),
         )
 
 
 class SseStreamState:
-    """Фазы SSE-стрима: queue_wait -> ttft_pre_header -> post_header (0 байт до 200 OK)."""
+    """Фазы SSE-стрима: queue_wait -> ttft_pre_header -> post_dispatch_live -> post_header."""
 
     def __init__(self) -> None:
         """Начальное состояние: заголовки не отправлены, фаза ожидания очереди."""
@@ -96,14 +100,33 @@ class SseStreamState:
         if self._phase == "queue_wait":
             self._phase = "ttft_pre_header"
 
+    def enter_post_dispatch_live(self) -> None:
+        """Переход в post_dispatch_live после диспатча, не меняя _headers_sent."""
+        if self._phase in ("queue_wait", "ttft_pre_header"):
+            self._phase = "post_dispatch_live"
+
     def mark_headers_sent(self) -> None:
         """Фиксирует отправку заголовков: дальше допустимы только SSE-байты."""
         self._headers_sent = True
         self._phase = "post_header"
 
-    def should_emit_keepalive(self) -> bool:
-        """Keepalive разрешён строго после заголовков: 0 байт до HTTP/1.1 200 OK."""
-        return self._headers_sent
+    def should_emit_keepalive(
+        self,
+        *,
+        cfg: ClaudeSsePolicyConfig | None = None,
+        child_alive: bool = True,
+    ) -> bool:
+        """Keepalive после заголовков всегда True; до заголовков — только в post_dispatch_live."""
+        if self._headers_sent:
+            return True
+        if (
+            self._phase == "post_dispatch_live"
+            and cfg is not None
+            and cfg.pre_header_keepalive_enabled
+            and child_alive
+        ):
+            return True
+        return False
 
     def queue_wait_decision(self, waited_s: float, cfg: ClaudeSsePolicyConfig) -> str:
         """Решение по перегрузке очереди: ждать либо действие из конфига."""

@@ -4,22 +4,18 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from core.codex_zero_canon_policy import CodexZeroCanonPolicyError
-from core.resident_failover import send_json_with_headers, should_defer_sse_headers
+from core.resident_failover import pre_header_keepalive_allowed, send_json_with_headers, should_defer_sse_headers
 from core.stdio_resident.codex_protocol_fsm import ProtocolPhase, ProtocolState
 from core.stdio_resident.sse_error_bridge import sanitize_log_text
 from core.stdio_resident.turn_error_sse import ResidentTurnError, build_turn_error, sanitize_error_message
 from core.subbridge_zero_canon import is_zero_canon_profile
 from core.zc_admission import TurnProofRecorder, ZeroCanonAdmissionError, evaluate_admission
 from core.zero_canon_attestation_http import (
-    KIND_EPHEMERAL,
-    ZeroCanonAdmissionProof,
-    ZeroCanonCompletionProof,
-    ZeroCanonHttpError,
-    build_attestation_header,
-    emit_turn_headers,
+    KIND_EPHEMERAL, ZeroCanonAdmissionProof, ZeroCanonCompletionProof,
+    ZeroCanonHttpError, build_attestation_header, emit_turn_headers,
 )
 
 StreamWriter = Callable[[str, str], bool]
@@ -43,7 +39,8 @@ def _consume_last_proof(driver: object) -> TurnProofRecorder | None:
     if callable(consume):
         rec = consume()
     else:
-        rec, driver.last_turn_proof = getattr(driver, "last_turn_proof", None), None  # single-use
+        rec = getattr(driver, "last_turn_proof", None)
+        setattr(driver, "last_turn_proof", None)  # single-use
     return rec if isinstance(rec, TurnProofRecorder) else None
 
 
@@ -64,9 +61,7 @@ def _proof_from_state(state: ProtocolState | None, recorder: TurnProofRecorder |
         evaluate_admission(recorder, state.thread_id, state.turn_id, state.epoch, require_zero_tools=True)
     except ZeroCanonAdmissionError:
         return None
-    return ZeroCanonAdmissionProof(
-        model=model, effort=effort, thread_id=(state.thread_id or "").strip(), turn_id=(state.turn_id or "").strip(), execution_kind=KIND_EPHEMERAL,
-        clean_home_verified=recorder.clean_home_verified, handshake_acked=recorder.handshake_acked, requested_model=model, requested_effort=effort)
+    return ZeroCanonAdmissionProof(model=model, effort=effort, thread_id=(state.thread_id or "").strip(), turn_id=(state.turn_id or "").strip(), execution_kind=KIND_EPHEMERAL, clean_home_verified=recorder.clean_home_verified, handshake_acked=recorder.handshake_acked, requested_model=model, requested_effort=effort)
 
 
 def build_v2_admission_proof(driver: object, *, model: str, effort: str) -> ZeroCanonAdmissionProof | None:
@@ -86,9 +81,7 @@ def build_v2_completion_proof(driver: object, *, model: str, effort: str) -> Zer
     return ZeroCanonCompletionProof(admission=adm, terminal_status="completed", tool_events_seen=rec.tool_events_seen, error_code=None)
 
 
-def wrap_v2_sse_writer(
-    sse_writer: StreamWriter | None, driver: object, handler: object | None, model: str, effort: str
-) -> StreamWriter | None:
+def wrap_v2_sse_writer(sse_writer: StreamWriter | None, driver: object, handler: object | None, model: str, effort: str) -> StreamWriter | None:
     """Attach verified admission proof before the first SSE event, failing closed if absent."""
     if sse_writer is None or handler is None:
         return sse_writer
@@ -107,9 +100,7 @@ def wrap_v2_sse_writer(
     return _wrapped
 
 
-def record_v2_turn_completion(
-    driver: object, handler: object | None, *, model: str, effort: str, has_sse: bool = False
-) -> None:
+def record_v2_turn_completion(driver: object, handler: object | None, *, model: str, effort: str, has_sse: bool = False) -> None:
     """Attach verified ProtocolPhase.COMPLETED proof after clean return."""
     _ = has_sse
     if handler is None:
@@ -161,40 +152,45 @@ class ZeroCanonSseHeaderGate:
     header_write_failed: bool = False
     failed_closed: bool = False
     defer_routed_headers: bool = False
+    _post_dispatch_live: bool = False
+    _child_alive_fn: Callable[[], bool] | None = None
 
     @property
     def _defer_any(self) -> bool:
         return self.defer_zc_headers or self.defer_routed_headers
 
     @classmethod
-    def for_request(
-        cls, handler: Any, ctx: Mapping[str, Any], trace_headers: Sequence[tuple[str, str]] = (),
-        pruned: tuple[str, str | None] = ("", None), *, initial_frame_fn: Callable[[], bool] | None = None,
-    ) -> ZeroCanonSseHeaderGate:
+    def for_request(cls, handler: Any, ctx: Mapping[str, Any], trace_headers: Sequence[tuple[str, str]] = (), pruned: tuple[str, str | None] = ("", None), *, initial_frame_fn: Callable[[], bool] | None = None) -> ZeroCanonSseHeaderGate:
         """Create a request-scoped SSE header gate."""
         managed = ctx.get("managed_turn") or getattr(handler, "_active_managed_turn", None)
-        return cls(
-            handler, ctx, managed, trace_headers, pruned,
-            should_defer_zero_canon_sse_headers(handler, ctx),
-            initial_frame_fn,
-            defer_routed_headers=should_defer_sse_headers(handler, ctx),
-        )
+        return cls(handler, ctx, managed, trace_headers, pruned, should_defer_zero_canon_sse_headers(handler, ctx), initial_frame_fn, defer_routed_headers=should_defer_sse_headers(handler, ctx))
+
+    def mark_post_dispatch_live(self, child_alive_fn: Callable[[], bool] | None = None) -> None:
+        """Mark the upstream turn as dispatched and record its child liveness probe."""
+        self._post_dispatch_live = True
+        if child_alive_fn is not None:
+            self._child_alive_fn = child_alive_fn
+
+    def _is_post_dispatch_live(self) -> bool:
+        tc = self.ctx.get("turn_context")
+        return bool(self._post_dispatch_live or getattr(self.handler, "_post_dispatch_live", False) or self.ctx.get("_post_dispatch_live") or (isinstance(tc, Mapping) and tc.get("_post_dispatch_live")))
+
+    def _resolve_child_alive_fn(self) -> Callable[[], bool] | None:
+        tc = self.ctx.get("turn_context")
+        cands = (self._child_alive_fn, self.ctx.get("_child_alive_fn"), tc.get("_child_alive_fn") if isinstance(tc, Mapping) else None, getattr(self.handler, "_child_alive_fn", None))
+        return next((cast("Callable[[], bool]", fn) for fn in cands if callable(fn)), None)
 
     def _optional_admission(self) -> tuple[Any, str] | None:
         adm = self.ctx.get("zero_canon_admission") or getattr(self.handler, "_zero_canon_admission", None)
         return (adm, "admitted") if adm is not None else None
 
     def _resolve_verified_proof(self, phase: str) -> tuple[Any, str | None]:
-        if phase == "admitted":
-            proof = self.ctx.get("zero_canon_admission") or getattr(self.handler, "_zero_canon_admission", None)
-            if not isinstance(proof, ZeroCanonAdmissionProof):
-                return None, "missing verified Zero-Canon admission proof"
-        elif phase == "completed":
-            proof = self.ctx.get("zero_canon_completion") or getattr(self.handler, "_zero_canon_completion", None)
-            if not isinstance(proof, ZeroCanonCompletionProof):
-                return None, "missing verified Zero-Canon completion proof"
-        else:
+        if phase not in ("admitted", "completed"):
             return None, f"unsupported attestation phase: {phase}"
+        is_adm = phase == "admitted"
+        proof = self.ctx.get("zero_canon_admission" if is_adm else "zero_canon_completion") or getattr(self.handler, "_zero_canon_admission" if is_adm else "_zero_canon_completion", None)
+        if not isinstance(proof, ZeroCanonAdmissionProof if is_adm else ZeroCanonCompletionProof):
+            return None, f"missing verified Zero-Canon {'admission' if is_adm else 'completion'} proof"
         try:
             build_attestation_header(proof, phase=phase)
         except CodexZeroCanonPolicyError as exc:
@@ -212,12 +208,12 @@ class ZeroCanonSseHeaderGate:
             self.handler._headers_already_sent = True
         return False
 
-    def _emit_sse_200(self, attestation: tuple[Any, str] | None) -> bool:
+    def _emit_sse_200(self, attestation: tuple[Any, str] | None, *, extra_headers: Sequence[tuple[str, str]] = ()) -> bool:
         h = self.handler
         try:
             h._response_status = 200
             h.send_response(200)
-            for k, v in (("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"), ("X-Accel-Buffering", "no")):
+            for k, v in (("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"), ("X-Accel-Buffering", "no"), *extra_headers):
                 h.send_header(k, v)
             emit_turn_headers(h, self.managed_turn, self.trace_headers, self.pruned, attestation=attestation)
             h._headers_already_sent, h.close_connection = True, True
@@ -255,31 +251,32 @@ class ZeroCanonSseHeaderGate:
         return self.ensure_headers(phase="admitted", emit_initial=True)
 
     def allow_keepalive(self) -> bool:
-        """Return False while deferred headers remain unsent or after fail-closed."""
+        """Return False while deferred headers remain unsent, unless pre-header-live flush is safe."""
         if self.failed_closed:
             return False
-        return not self._defer_any or bool(getattr(self.handler, "_headers_already_sent", False))
-
-    def handle_pre_stream_error(
-        self, exc: BaseException, lease: Any, *, log_fn: Callable[[str], None] | None = None
-    ) -> bool:
-        """Send pre-stream HTTP error JSON when deferred SSE headers were never flushed."""
-        if not self._defer_any or self.failed_closed:
+        if not self._defer_any or bool(getattr(self.handler, "_headers_already_sent", False)):
+            return True
+        if self.defer_zc_headers or not pre_header_keepalive_allowed(self.ctx) or not self._is_post_dispatch_live():
             return False
-        if getattr(self.handler, "_headers_already_sent", False) or getattr(self.handler, "_client_write_dead", False):
+        alive_fn = self._resolve_child_alive_fn()
+        if alive_fn is None or not alive_fn():
+            return False
+        return self._emit_sse_200(self._optional_admission(), extra_headers=(("X-Bridge-Keepalive-Mode", "pre-header-live"),))
+
+    def handle_pre_stream_error(self, exc: BaseException, lease: Any, *, log_fn: Callable[[str], None] | None = None) -> bool:
+        """Send pre-stream HTTP error JSON when deferred SSE headers were never flushed."""
+        if not self._defer_any or self.failed_closed or getattr(self.handler, "_headers_already_sent", False) or getattr(self.handler, "_client_write_dead", False):
             return False
         lease.record_failure(exc)
         if _is_attestation_error(exc):
             if log_fn is not None:
-                safe_err = sanitize_log_text(str(exc), extra_code=_ATTESTATION_CODE)
-                log_fn(f"sse_pre_stream_error status=502 code={_ATTESTATION_CODE} err={safe_err!r}")
+                log_fn(f"sse_pre_stream_error status=502 code={_ATTESTATION_CODE} err={sanitize_log_text(str(exc), extra_code=_ATTESTATION_CODE)!r}")
             self._fail_closed(sanitize_error_message(exc))
             return True
         resp = exc.response if isinstance(exc, ResidentTurnError) else build_turn_error(exc, live_sent=0)
         status = resp.status if resp.status >= 400 else 502
         if log_fn is not None:
-            safe_err = sanitize_log_text(resp.message, extra_code=resp.code)
-            log_fn(f"sse_pre_stream_error status={status} code={resp.code} err={safe_err!r}")
+            log_fn(f"sse_pre_stream_error status={status} code={resp.code} err={sanitize_log_text(resp.message, extra_code=resp.code)!r}")
         self.failed_closed, self.handler._response_status = True, status
         send_json_with_headers(self.handler, status, resp.body, resp.headers)
         return True

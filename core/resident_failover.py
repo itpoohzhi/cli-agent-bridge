@@ -12,6 +12,7 @@ from typing import Final, Protocol, cast
 
 from core.route_attempts import RouteRefusal
 from core.runtime_env import env_bool
+from core.stdio_resident.resident_poll_slice import effective_pre_header_keepalive_enabled
 from core.stdio_resident.sse_error_bridge import sanitize_log_text
 from core.stdio_resident.turn_error_sse import ResidentTurnError
 
@@ -115,6 +116,15 @@ def _is_single_route(ctx: Mapping[str, object]) -> bool:
     if isinstance(routes, (list, tuple, set, frozenset)):
         return len(routes) == 1
     return ctx.get("route_count") == 1
+
+
+def pre_header_keepalive_allowed(
+    ctx: Mapping[str, object], *, environ: Mapping[str, str] | None = None
+) -> bool:
+    """Возвращает True, если разрешён pre-header SSE keepalive (с учётом флага и killswitch)."""
+    if ctx is not None and bool(ctx.get("attached_existing")):
+        return False
+    return effective_pre_header_keepalive_enabled(environ)
 
 
 def should_defer_sse_headers(
