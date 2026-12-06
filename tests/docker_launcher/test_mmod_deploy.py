@@ -193,3 +193,99 @@ def test_legacy_files_do_not_grow() -> None:
         assert added - deleted <= 0, f"{path}: +{added}/-{deleted}"
     for rel in _LEGACY:
         assert (_ROOT / rel).is_file()
+
+
+def _assert_slot_unsafe(fn: Any, *args: Any) -> None:
+    with pytest.raises(ValueError, match="SLOT_UNSAFE"):
+        fn(*args)
+
+
+def _assert_slot_unsafe(fn: Any, *args: Any) -> None:
+    with pytest.raises(ValueError, match="SLOT_UNSAFE"):
+        fn(*args)
+
+
+def test_token_guard_surface_and_toctou_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    from types import SimpleNamespace
+
+    from docker_launcher.agy_docker import token_guard as tg
+
+    e_tmp = SimpleNamespace(name=".slot-publish-1", stat=lambda **k: (_ for _ in ()).throw(FileNotFoundError()))
+    assert tg._entry_stat(e_tmp) is None
+    e_other = SimpleNamespace(name="other", stat=e_tmp.stat)
+    pytest.raises(FileNotFoundError, tg._entry_stat, e_other)
+    s = tmp_path / "slot1"
+    cli = s / ".gemini/antigravity-cli"
+    cli.mkdir(parents=True)
+    for path in (s, s / ".gemini", cli):
+        path.chmod(0o700)
+    token = s / ".gemini/jetski-standalone-oauth-token"
+    token.write_text('{"a":1}')
+    token.chmod(0o600)
+    alias = cli / "antigravity-oauth-token"
+    alias.symlink_to("../wrong")
+    cfg = SimpleNamespace(slots_dir=tmp_path)
+    _assert_slot_unsafe(tg.check_slot, cfg, "slot1")
+    alias.unlink()
+    alias.symlink_to("../jetski-standalone-oauth-token")
+    badlink = s / ".gemini/badlink"
+    badlink.symlink_to("x")
+    _assert_slot_unsafe(tg.check_slot, cfg, "slot1")
+    badlink.unlink()
+    token.unlink()
+    token.mkdir()
+    _assert_slot_unsafe(tg.check_slot, cfg, "slot1")
+    token.rmdir()
+    token.write_text('{"a":1}')
+    token.chmod(0o600)
+    real_fstat, calls = os.fstat, []
+    def changed_fstat(fd):
+        st = real_fstat(fd)
+        calls.append(fd)
+        return SimpleNamespace(**{k: getattr(st, k) + (k == "st_ino" and len(calls) == 5) for k in dir(st) if k.startswith("st_")})
+    monkeypatch.setattr(tg.os, "fstat", changed_fstat)
+    _assert_slot_unsafe(tg.check_slot, cfg, "slot1")
+
+
+def test_token_guard_sweep_and_slot_home_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    from types import SimpleNamespace
+
+    from docker_launcher.agy_docker import token_guard as tg
+
+    root = tmp_path / "snaps"
+    root.mkdir(0o700)
+    (root / "other-dir").mkdir()
+    (root / "snap-999999-f").write_text("x")
+    (root / "snap-999999-l").symlink_to("other-dir")
+    d = root / "snap-999999-fifo"
+    d.mkdir(0o700)
+    os.mkfifo(d / ".lock", 0o600)
+    tg.sweep_stale(root)
+    for name in ("other-dir", "snap-999999-f", "snap-999999-l", "snap-999999-fifo"):
+        assert (root / name).exists()
+    valid_slot = tmp_path / "slot1"
+    cli = valid_slot / ".gemini/antigravity-cli"
+    cli.mkdir(parents=True)
+    for path in (valid_slot, valid_slot / ".gemini", cli):
+        path.chmod(0o700)
+    token = valid_slot / ".gemini/jetski-standalone-oauth-token"
+    token.write_text('{"a":1}')
+    token.chmod(0o600)
+    (cli / "antigravity-oauth-token").symlink_to("../jetski-standalone-oauth-token")
+    real_open, real_close, lock_fds, closed = os.open, os.close, [], []
+    def record_open(path, *args, **kwargs):
+        fd = real_open(path, *args, **kwargs)
+        if str(path).endswith(".lock"):
+            lock_fds.append(fd)
+        return fd
+    monkeypatch.setattr(tg.os, "open", record_open)
+    monkeypatch.setattr(tg.os, "close", lambda fd: (closed.append(fd), real_close(fd))[1])
+    monkeypatch.setattr(Path, "open", lambda *a, **k: (_ for _ in ()).throw(OSError("disk")))
+    with pytest.raises(OSError, match="disk"):
+        tg.create_snapshot(valid_slot, root)
+    assert lock_fds and lock_fds[-1] in closed
+    assert tg._slot_home(SimpleNamespace(slots_dir=tmp_path), "slot1") == valid_slot
+    for bad in (".", "..", "a/b"):
+        _assert_slot_unsafe(tg._slot_home, SimpleNamespace(slots_dir=tmp_path), bad)

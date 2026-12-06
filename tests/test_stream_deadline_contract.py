@@ -170,3 +170,29 @@ def test_timeout_phase_for_mapping(
 ) -> None:
     contract = _load_contract()
     assert contract.timeout_phase_for(reason, has_progress=has_progress) == expected
+
+
+def test_remaining_deadline_contract_edge_cases():
+    contract = _load_contract()
+    for bad in (
+        True,
+        False,
+        None,
+        "",
+        "   ",
+        "abc",
+        object(),
+        float("inf"),
+        float("-inf"),
+        -1,
+        0,
+    ):
+        assert contract.parse_seconds(bad) is None
+    assert contract.parse_seconds(" 2.5 ") == 2.5
+
+    with pytest.raises(ValueError, match="x must be a positive finite number"):
+        contract._require_positive("x", "bad")
+
+    assert contract.timeout_phase_for("first_event", has_progress=True) == "first_event_timeout"
+    assert contract.timeout_phase_for("first_event_timeout", has_progress=True) == "first_event_timeout"
+    assert contract.timeout_phase_for("idle_timeout", has_progress=False) == "idle_timeout"

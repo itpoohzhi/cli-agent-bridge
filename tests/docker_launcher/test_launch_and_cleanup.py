@@ -297,3 +297,37 @@ def test_reap_orphan_containers(tmp_path: Path) -> None:
     docker = _fake_docker(tmp_path, body)
     removed = cleanup.reap_orphan_containers(str(docker), timeout_s=5.0)
     assert dead in removed and live not in removed
+
+
+def test_prepare_guard_modes(monkeypatch, capsys):
+    from unittest.mock import MagicMock
+
+    cfg, dec = MagicMock(), MagicMock()
+    check_slot = MagicMock()
+    monkeypatch.setattr(launch.token_guard, "check_slot", check_slot)
+    monkeypatch.setattr(
+        launch.token_guard, "create_snapshot", lambda slot_home, snap_root: "SNAP"
+    )
+
+    assert launch._prepare_guard(cfg, dec, {"AGY_DOCKER_TOKEN_GUARD": ""}) == (
+        "SNAP", 0
+    )
+
+    check_slot.reset_mock()
+    capsys.readouterr()
+    assert launch._prepare_guard(cfg, dec, {"AGY_DOCKER_TOKEN_GUARD": "off"}) == (
+        None, 0
+    )
+    assert "TOKEN_GUARD_DISABLED" in capsys.readouterr().err
+    check_slot.assert_not_called()
+
+    assert launch._prepare_guard(
+        cfg, dec, {"AGY_DOCKER_TOKEN_GUARD": "check_only"}
+    ) == (None, 0)
+    check_slot.assert_called_once_with(cfg, dec.identity.slot)
+
+    capsys.readouterr()
+    assert launch._prepare_guard(
+        cfg, dec, {"AGY_DOCKER_TOKEN_GUARD": "invalid"}
+    ) == (None, 78)
+    assert "TOKEN_GUARD_MODE_INVALID" in capsys.readouterr().err

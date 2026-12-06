@@ -273,7 +273,7 @@ def test_directory_fd_rejects_foreign_owner(tmp_path, monkeypatch):
     from pathlib import Path
     from types import SimpleNamespace
 
-    from agy_docker import slot_publish
+    from docker_launcher.agy_docker import slot_publish
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "other_home")
     monkeypatch.setattr(
         os, "fstat", lambda _fd: SimpleNamespace(

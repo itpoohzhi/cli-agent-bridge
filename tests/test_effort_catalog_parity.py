@@ -144,3 +144,55 @@ def test_response_headers_mapping_and_disabled_headers(monkeypatch):
 
     monkeypatch.setenv("AGY_BRIDGE_EXPOSE_EFFORT_HEADERS", "0")
     assert _effort.response_headers({"outcome": out}) == {}
+
+
+def test_effort_capability_dynamic_defaults_and_outcomes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _effort._dynamic_default(None, "m") is None
+    assert _effort._dynamic_default(tmp_path / "missing.json", "m") is None
+    bad = tmp_path / "bad.json"
+    bad.write_text("{", encoding="utf-8")
+    assert _effort._dynamic_default(bad, "m") is None
+    arr = tmp_path / "arr.json"
+    arr.write_text("[]", encoding="utf-8")
+    assert _effort._dynamic_default(arr, "m") is None
+    bad_d = tmp_path / "bd.json"
+    bad_d.write_text('{"default_efforts": []}', encoding="utf-8")
+    assert _effort._dynamic_default(bad_d, "m") is None
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(
+        json.dumps({"default_efforts": {"m1": "high"}, "default_effort": "low"}),
+        encoding="utf-8",
+    )
+    item = {"efforts": ["low", "high"], "default_effort": "low"}
+    req = {"reasoning_effort": "low"}
+    assert _effort.apply_request_effort(req, "m1", item, cfg) == ("low", "request", None)
+    assert _effort.apply_request_effort(
+        {"reasoning_effort": "bogus"}, "m1", item, cfg
+    )[:2] == (None, "request")
+    assert _effort.apply_request_effort({}, "m1", {"efforts": []})[:2] == (None, "default")
+    with pytest.raises(TypeError):
+        _effort._outcome("bad")
+
+
+def test_effort_outcome_and_telemetry_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    out = _effort.build_effort_outcome(
+        "high", logical="high", source="request", cli_supported=True
+    )
+    assert _effort.log_fields({"outcome": out}) != ""
+    monkeypatch.setenv("AGY_BRIDGE_EXPOSE_EFFORT_HEADERS", "1")
+    assert _effort.response_headers(
+        {"effort_telemetry": {"effort_requested": "low", "effort_effective": "low"}}
+    ) == {
+        "X-Effort-Requested": "low", "X-Effort-Effective": "low",
+        "X-Effort-Stripped": "0", "X-Effort-Degraded": "0",
+    }
+    out_empty = _effort.build_effort_outcome(
+        "", logical="low", source="default", cli_supported=True
+    )
+    out_nonascii = _effort.build_effort_outcome(
+        "высокий", logical="low", source="default", cli_supported=True
+    )
+    assert _effort.response_headers({"outcome": out_empty})["X-Effort-Requested"] == ""
+    assert _effort.response_headers({"outcome": out_nonascii})["X-Effort-Requested"] == "invalid"
