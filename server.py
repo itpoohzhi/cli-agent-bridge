@@ -222,6 +222,7 @@ from core.http_usage import (  # noqa: E402
 )
 from core.turn_dispatch import ToolSchemaScope, dispatch_turn  # noqa: E402
 from core.request_telemetry import RequestTelemetryStore  # noqa: E402
+from core.agy_auth_metadata import capture_agy_slot_header  # noqa: E402
 from core.telemetry_hooks import (  # noqa: E402
     TelemetryHooksMixin,
     known_model,
@@ -1788,6 +1789,7 @@ class _HandlerSink(ResponseSink):
         if attempt is not None:
             attempt.advance_to(AttemptPhase.COMMITTED)
         telemetry_note(self._handler, first_byte=True)
+        capture_agy_slot_header(self._handler, headers)
         if getattr(self._handler, "_headers_already_sent", False):
             return
         try:

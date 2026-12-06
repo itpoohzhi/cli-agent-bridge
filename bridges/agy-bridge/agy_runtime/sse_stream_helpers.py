@@ -11,6 +11,7 @@ import uuid
 from typing import Any, cast, final
 from agy_runtime import effort_capability as _effort_cap
 from agy_runtime.content_arbiter import _ContentArbiter
+from agy_runtime.docker_slot_runtime import slot_response_headers
 from agy_runtime.long_session_config import build_conv_headers, is_loopback_peer
 from agy_runtime.midstream_resilience import _owner_time
 from agy_runtime.stream_delivery_fsm import (
@@ -20,6 +21,7 @@ from agy_runtime.stream_delivery_fsm import (
 )
 from agy_runtime.stream_relay import StreamRelay
 from agy_runtime.tool_progress import _ToolProgress
+from core.bridge_response_seam import consume_turn_response_headers
 from core.content_delivery_tracker import ContentDeliveryTracker
 from core.route_health_policy import redact_diagnostic_text
 from core.stream_interruption_recovery import evaluate_graceful_interruption
@@ -104,14 +106,24 @@ class SseStreamSession:
     def client_gone(self) -> bool:
         return self.disconnected
     def start(self, status: int, headers: list[tuple[str, str]]) -> None:
+        turn_hdrs = consume_turn_response_headers()
         h = self.handler
+        loopback = is_loopback_peer(h)
+        slot_hdrs = slot_response_headers(self.ctx.get("docker_slot"), peer_is_loopback=loopback)
+        if not slot_hdrs and loopback:
+            slot_hdrs = slot_response_headers(
+                next((v for k, v in turn_hdrs.items() if k.lower() == "x-agy-slot-id"), None),
+                peer_is_loopback=True,
+            )
         cid_pat = self.ctx.get("cid_re")
         pat = cid_pat if isinstance(cid_pat, re.Pattern) else re.compile(r"^[0-9a-f-]{8,64}$")
         conv_hdrs = {**build_conv_headers(
             next(filter(None, (self.ctx.get("conversation_id"), getattr(h, "_observed_cid", ""))), ""),
             pat,
-            peer_is_loopback=is_loopback_peer(h), config_path=self.ctx.get("dynamic_config_path"),
+            peer_is_loopback=loopback, config_path=self.ctx.get("dynamic_config_path"),
         ), **_effort_cap.response_headers(self.ctx.get("effort_telemetry"), h.client_address[0] if getattr(h, "client_address", None) else "")}
+        conv_seen = {k.lower() for k in conv_hdrs}
+        conv_hdrs.update((k, v) for k, v in slot_hdrs.items() if k.lower() not in conv_seen)
         seen = {k.lower() for k, _ in headers}
         extra = [(k, v) for k, v in conv_hdrs.items() if not seen.__contains__(k.lower())]
         seen.update(k.lower() for k, _ in extra)

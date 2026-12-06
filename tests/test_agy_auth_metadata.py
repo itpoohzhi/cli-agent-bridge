@@ -8,6 +8,9 @@ import pytest
 
 from core import telemetry_hooks
 from core.agy_auth_metadata import (
+    AGY_SLOT_HEADER,
+    capture_agy_slot_header,
+    extract_agy_slot_header,
     get_agy_auth_metadata,
     sanitize_agy_account_id,
 )
@@ -55,8 +58,47 @@ def test_metadata_extracts_only_supplied_identity(meta, headers, raw_id):
     account_id, plan = get_agy_auth_metadata(meta, headers)
 
     assert account_id == sanitize_agy_account_id(raw_id)
+    assert account_id is not None
     assert "@" not in account_id
     assert plan == "agy"
+
+
+@pytest.mark.parametrize("headers", [
+    {"x-agy-slot-id": " slot-2 "}, [("X-AGY-SLOT-ID", " slot-2 ")],
+])
+def test_extract_slot_header_containers(headers):
+    assert extract_agy_slot_header(headers) == "slot-2"
+
+
+@pytest.mark.parametrize("value", ["off", "OFF", " off ", "", "../secret", None])
+def test_disabled_or_unsafe_slot_is_ignored(value):
+    assert extract_agy_slot_header({AGY_SLOT_HEADER: value}) is None
+    assert get_agy_auth_metadata({}, {AGY_SLOT_HEADER: value}) == (None, None)
+    assert get_agy_auth_metadata({"agy_slot_id": value}, {}) == (None, None)
+    assert get_agy_auth_metadata({"agy_account_id": value}, {}) == (None, None)
+
+
+def test_capture_slot_updates_metadata_and_overrides_client_identity():
+    meta = {"agy_account_id": "stale"}
+    handler = SimpleNamespace(_telemetry_meta=lambda **values: meta.update(values))
+    assert capture_agy_slot_header(handler, [(AGY_SLOT_HEADER, " upstream ")]) == "upstream"
+    assert get_agy_auth_metadata(meta, {AGY_SLOT_HEADER: "spoofed"}) == (
+        "agy-slot:upstream", "agy",
+    )
+
+
+def test_capture_slot_without_callback_and_invalid_header():
+    assert capture_agy_slot_header(object(), {AGY_SLOT_HEADER: "slot-2"}) == "slot-2"
+    handler = SimpleNamespace(_telemetry_meta=lambda **kw: pytest.fail(str(kw)))
+    assert capture_agy_slot_header(handler, {AGY_SLOT_HEADER: "OFF"}) is None
+
+
+def test_extract_email_returns_raw_value_for_single_hashing():
+    email = "user@example.com"
+    assert extract_agy_slot_header({AGY_SLOT_HEADER: email}) == email
+    assert get_agy_auth_metadata({}, {AGY_SLOT_HEADER: email}) == (
+        sanitize_agy_account_id(email), "agy",
+    )
 
 
 def test_metadata_without_identity_returns_none_pair():
