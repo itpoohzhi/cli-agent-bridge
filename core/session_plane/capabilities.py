@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 TransportClass = Literal["stdio_resident", "local_sub_bridge", "http_passthrough"]
+ZeroCanonAttestation = Literal["none", "codex_v2_proof", "clean_home_stdio"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,26 +24,94 @@ class DriverCapabilities:
     max_wait_queue: int = 0
     max_rss_mb: int = 512
     certified_binary_hash: str = ""
+    zero_canon_attestation: ZeroCanonAttestation = "none"
+    backend_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.max_wait_queue <= 0 and self.max_slots > 0:
             object.__setattr__(self, "max_wait_queue", 2 * self.max_slots)
 
 
-def _caps(vendor: str, protocol: str, transport: TransportClass, *, warm: bool, reset: bool, slots: int, affinity: bool = False, certified: str = "") -> DriverCapabilities:
-    return DriverCapabilities(vendor, protocol, transport, warm, reset, True, warm, affinity, slots, 2 * slots, certified_binary_hash=certified)
+def _caps(
+    vendor: str,
+    protocol: str,
+    transport: TransportClass,
+    *,
+    warm: bool,
+    reset: bool,
+    slots: int,
+    affinity: bool = False,
+    certified: str = "",
+    zc: ZeroCanonAttestation = "none",
+    backends: tuple[str, ...] = (),
+) -> DriverCapabilities:
+    return DriverCapabilities(
+        vendor,
+        protocol,
+        transport,
+        warm,
+        reset,
+        True,
+        warm,
+        affinity,
+        slots,
+        2 * slots,
+        certified_binary_hash=certified,
+        zero_canon_attestation=zc,
+        backend_ids=backends,
+    )
 
 
 DEFAULT_CAPABILITIES: Mapping[str, DriverCapabilities] = {
-    "codex-app-server-v2": _caps("codex", "codex-app-server-v2", "stdio_resident", warm=True, reset=True, slots=10),
-    "claude-stream-json": _caps("claude", "claude-stream-json", "stdio_resident", warm=True, reset=False, slots=10),
-    "msp-v1": _caps("muse", "msp-v1", "stdio_resident", warm=True, reset=True, slots=10),
+    "codex-app-server-v2": _caps(
+        "codex",
+        "codex-app-server-v2",
+        "stdio_resident",
+        warm=True,
+        reset=True,
+        slots=10,
+        zc="codex_v2_proof",
+        backends=("codex",),
+    ),
+    "claude-stream-json": _caps(
+        "claude",
+        "claude-stream-json",
+        "stdio_resident",
+        warm=True,
+        reset=False,
+        slots=10,
+        zc="clean_home_stdio",
+        backends=("claude-p",),
+    ),
+    "msp-v1": _caps(
+        "muse",
+        "msp-v1",
+        "stdio_resident",
+        warm=True,
+        reset=True,
+        slots=10,
+        zc="clean_home_stdio",
+        backends=("muse",),
+    ),
     "opencode-acp": _caps("opencode", "opencode-acp", "stdio_resident", warm=True, reset=True, slots=10),
-    "qoder-acp": _caps("qoder", "qoder-acp", "stdio_resident", warm=True, reset=True, slots=4),
+    "qoder-acp": _caps(
+        "qoder",
+        "qoder-acp",
+        "stdio_resident",
+        warm=True,
+        reset=True,
+        slots=4,
+        zc="clean_home_stdio",
+        backends=("qoder-acp",),
+    ),
     "agy-stream-json": _caps("agy", "agy-stream-json", "stdio_resident", warm=True, reset=True, slots=16),
     "agy-bridge": _caps("agy", "agy-bridge", "local_sub_bridge", warm=True, reset=True, slots=16),
-    "opencode-zen": _caps("opencode", "opencode-zen", "local_sub_bridge", warm=False, reset=True, slots=16, affinity=True),
-    "http-passthrough": _caps("http", "http-passthrough", "http_passthrough", warm=False, reset=True, slots=64, affinity=True),
+    "opencode-zen": _caps(
+        "opencode", "opencode-zen", "local_sub_bridge", warm=False, reset=True, slots=16, affinity=True
+    ),
+    "http-passthrough": _caps(
+        "http", "http-passthrough", "http_passthrough", warm=False, reset=True, slots=64, affinity=True
+    ),
 }
 
 
@@ -62,9 +131,32 @@ def effective_capabilities(
         return DriverCapabilities(key, key, "http_passthrough")
     if found.certified_binary_hash and runtime_binary_hash and runtime_binary_hash != found.certified_binary_hash:
         return DriverCapabilities(
-            found.vendor_id, found.protocol, found.transport_class, found.supports_warm_zero_canon,
-            False, found.supports_keyed_single_turn, found.supports_clean_home_attest,
-            found.supports_affinity_routing, found.max_slots, found.max_wait_queue,
-            found.max_rss_mb, found.certified_binary_hash,
+            found.vendor_id,
+            found.protocol,
+            found.transport_class,
+            found.supports_warm_zero_canon,
+            False,
+            found.supports_keyed_single_turn,
+            found.supports_clean_home_attest,
+            found.supports_affinity_routing,
+            found.max_slots,
+            found.max_wait_queue,
+            found.max_rss_mb,
+            found.certified_binary_hash,
+            found.zero_canon_attestation,
+            found.backend_ids,
         )
     return found
+
+
+def clean_home_stdio_zc_backends(
+    registry: Mapping[str, DriverCapabilities] | None = None,
+) -> frozenset[str]:
+    """Собирает backend_ids всех драйверов с clean-home stdio Zero-Canon аттестацией."""
+    table = DEFAULT_CAPABILITIES if registry is None else registry
+    return frozenset(
+        backend_id
+        for caps in table.values()
+        if caps.zero_canon_attestation == "clean_home_stdio"
+        for backend_id in caps.backend_ids
+    )

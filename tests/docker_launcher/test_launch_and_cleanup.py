@@ -37,7 +37,10 @@ def _make_slot(slot: Path) -> None:
     _mkdir(slot)
     _mkdir(slot / ".gemini")
     token = slot / TOKEN
-    token.write_text("SLOT-SECRET\n")
+    token.write_text(
+        '{"access_token": "tok-test", "refresh_token": "ref-test", '
+        '"token_type": "Bearer", "expiry": 4102444800}\n'
+    )
     token.chmod(0o600)
 
 
@@ -49,6 +52,8 @@ def _setup_env(tmp_path: Path) -> dict[str, str]:
     host_cli.write_text("#!/bin/sh\nexit 0\n")
     host_cli.chmod(0o700)
     env = {"HOME": str(home), "AGY_REAL_HOME": str(home)}
+    auth_root = _mkdir(Path(env["AGY_REAL_HOME"]) / ".config" / "agy-auth")
+    (auth_root / "state.json").write_text('{"active_id": "host-other-slot"}\n')
     env["AGY_BRIDGE_ROOT"] = str(bridge)
     env["AGY_LAUNCH_ROOT"] = str(launch_root)
     env["AGY_HOST_CLI"] = str(host_cli)

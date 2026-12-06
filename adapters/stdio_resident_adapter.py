@@ -1,5 +1,4 @@
 """Тонкий адаптер резидентных stdio-процессов."""
-
 # pyright: reportAny=false, reportExplicitAny=false
 
 from __future__ import annotations
@@ -50,14 +49,16 @@ _PROTOCOLS = (
     "claude-stream-json", "codex-app-server", "codex-app-server-v2",
     "agy-stream-json",
 )
+
+
 def _empty_catalog() -> Mapping[str, Any]:
     return {}
+
 
 
 class StdioResidentAdapter(BackendAdapter):
     uses_resident_identity: bool = True
     """Связывает контракт адаптера с универсальным resident-ядром."""
-
     CONSTRAINTS: KindConstraints = KindConstraints(
         max_concurrent_max=None,
         pin_required=False,
@@ -67,24 +68,16 @@ class StdioResidentAdapter(BackendAdapter):
     )
     kind: str = KIND
     adapter_api: int = ADAPTER_API
-    capabilities: Capabilities = Capabilities(
-        sessions=_ba.SESSIONS_RESIDENT, streaming=_ba.STREAMING_NATIVE
-    )
+    capabilities: Capabilities = Capabilities(sessions=_ba.SESSIONS_RESIDENT, streaming=_ba.STREAMING_NATIVE)
 
     def __init__(
-        self,
-        backend_id: str | Mapping[str, Any] = KIND,
-        provider_config: Mapping[str, Any] | None = None,
-        catalog_source: Callable[[], Mapping[str, Any]] | None = None,
-        host: object | None = None,
-        *,
-        cli_argv: list[str] | tuple[str, ...] | str | None = None,
+        self, backend_id: str | Mapping[str, Any] = KIND, provider_config: Mapping[str, Any] | None = None,
+        catalog_source: Callable[[], Mapping[str, Any]] | None = None, host: object | None = None,
+        *, cli_argv: list[str] | tuple[str, ...] | str | None = None,
     ) -> None:
         if isinstance(backend_id, Mapping):
             actual_config: dict[str, Any] = dict(backend_id)
-            actual_id = (
-                str(provider_config or KIND) if isinstance(provider_config, str) else KIND
-            )
+            actual_id = str(provider_config or KIND) if isinstance(provider_config, str) else KIND
         else:
             actual_id, actual_config = str(backend_id), dict(provider_config or {})
         super().__init__(actual_id, actual_config, catalog_source or _empty_catalog, host)
@@ -123,9 +116,7 @@ class StdioResidentAdapter(BackendAdapter):
         resolved = infer_protocol(self.id, self.config, self._options)
         if resolved != self._protocol:
             self._protocol = resolved
-            _, self._driver = resolve_pool_and_driver(
-                resolved, driver_config=self.config
-            )
+            _, self._driver = resolve_pool_and_driver(resolved, driver_config=self.config)
             self._runtime = ResidentBridgeRuntime(self._pool, self._driver, self._config)
             self._session_manager = StdioSessionManager(self._pool, self._driver)
         return self._protocol
@@ -152,6 +143,21 @@ class StdioResidentAdapter(BackendAdapter):
     @override
     def resident_identity_config(self) -> tuple[bytes, str, bool]:
         return (self._hmac_secret, self._protocol, self._effective_require_auth())
+
+    def _is_qoder_clean_home_zc(self, turn_context: Mapping[str, Any]) -> bool:
+        return (
+            self._protocol == "qoder-acp"
+            and bool(turn_context.get("zero_canon"))
+            and callable(getattr(self._driver, "build_zero_canon_env", None))
+            and callable(getattr(self._driver, "build_zero_canon_argv", None))
+        )
+
+    def annotate_zero_canon_out(self, out: dict[str, Any], turn_context: Mapping[str, Any] | None) -> dict[str, Any]:
+        if self._is_qoder_clean_home_zc(turn_context or {}):
+            out["zero_canon_clean_home"] = True
+        else:
+            _ = out.pop("zero_canon_clean_home", None)
+        return out
 
     def _abort_turn(self, turn_context: dict[str, Any]) -> None:
         """Mark the turn failed and evict the in-flight session (idempotent)."""
@@ -183,6 +189,9 @@ class StdioResidentAdapter(BackendAdapter):
             trusted_identity=trusted_identity, require_auth=self._effective_require_auth(),
             protocol=self._protocol,
         ))
+        prepared.extra_turn_context["zero_canon_clean_home"] = self._is_qoder_clean_home_zc(
+            prepared.extra_turn_context
+        )
         validate_timeout = getattr(self._driver, "validate_timeout", None)
         if callable(validate_timeout):
             _ = validate_timeout(self._options)
