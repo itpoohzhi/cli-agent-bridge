@@ -11,7 +11,7 @@ import uuid
 from typing import Any, cast, final
 from agy_runtime import effort_capability as _effort_cap
 from agy_runtime.content_arbiter import _ContentArbiter
-from agy_runtime.docker_slot_runtime import slot_response_headers
+from core.agy_auth_metadata import AGY_SLOT_HEADER, is_safe_agy_slot_id
 from agy_runtime.long_session_config import build_conv_headers, is_loopback_peer
 from agy_runtime.midstream_resilience import _owner_time
 from agy_runtime.stream_delivery_fsm import (
@@ -109,12 +109,11 @@ class SseStreamSession:
         turn_hdrs = consume_turn_response_headers()
         h = self.handler
         loopback = is_loopback_peer(h)
-        slot_hdrs = slot_response_headers(self.ctx.get("docker_slot"), peer_is_loopback=loopback)
-        if not slot_hdrs and loopback:
-            slot_hdrs = slot_response_headers(
-                next((v for k, v in turn_hdrs.items() if k.lower() == "x-agy-slot-id"), None),
-                peer_is_loopback=True,
-            )
+        raw_ctx_slot = self.ctx.get("docker_slot")
+        slot = is_safe_agy_slot_id(raw_ctx_slot)
+        slot_hdrs = {AGY_SLOT_HEADER: slot} if loopback and slot is not None else {}
+        if raw_ctx_slot is None and loopback:
+            slot_hdrs = turn_hdrs
         cid_pat = self.ctx.get("cid_re")
         pat = cid_pat if isinstance(cid_pat, re.Pattern) else re.compile(r"^[0-9a-f-]{8,64}$")
         conv_hdrs = {**build_conv_headers(

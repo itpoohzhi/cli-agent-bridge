@@ -1,6 +1,7 @@
 import builtins
 import io
 import re
+from http.client import HTTPMessage
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,6 +13,7 @@ from core.agy_auth_metadata import (
     capture_agy_slot_header,
     extract_agy_slot_header,
     get_agy_auth_metadata,
+    is_safe_agy_slot_id,
     sanitize_agy_account_id,
 )
 
@@ -83,8 +85,37 @@ def test_capture_slot_updates_metadata_and_overrides_client_identity():
     handler = SimpleNamespace(_telemetry_meta=lambda **values: meta.update(values))
     assert capture_agy_slot_header(handler, [(AGY_SLOT_HEADER, " upstream ")]) == "upstream"
     assert get_agy_auth_metadata(meta, {AGY_SLOT_HEADER: "spoofed"}) == (
+        "agy-slot:stale", "agy",
+    )
+    del meta["agy_account_id"]
+    assert get_agy_auth_metadata(meta, {AGY_SLOT_HEADER: "spoofed"}) == (
         "agy-slot:upstream", "agy",
     )
+
+
+@pytest.mark.parametrize("key", ["X-Agy-Slot-Id", "x-AGY-slot-ID"])
+def test_http_message_slot_metadata(key):
+    headers = HTTPMessage()
+    headers[key] = " upstream "
+    meta = {}
+    handler = SimpleNamespace(_telemetry_meta=lambda **values: meta.update(values))
+    assert extract_agy_slot_header(headers) == "upstream"
+    assert get_agy_auth_metadata({}, headers) == ("agy-slot:upstream", "agy")
+    assert capture_agy_slot_header(handler, headers) == "upstream"
+    assert meta == {"agy_slot_id": "upstream"}
+    assert get_agy_auth_metadata(meta, {AGY_SLOT_HEADER: "spoofed"}) == (
+        "agy-slot:upstream", "agy",
+    )
+
+
+@pytest.mark.parametrize("raw", [None, "", " ", "OFF", " off ", "a@b", "../x", "a\nb", "a" * 65])
+def test_safe_slot_validator_rejects_invalid_values(raw):
+    assert is_safe_agy_slot_id(raw) is None
+
+
+@pytest.mark.parametrize("raw", ["slot-2", " a._- ", "a" * 64])
+def test_safe_slot_validator_strips_valid_values(raw):
+    assert is_safe_agy_slot_id(raw) == raw.strip()
 
 
 def test_capture_slot_without_callback_and_invalid_header():

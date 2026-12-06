@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Generator
-from contextlib import contextmanager
-from contextvars import ContextVar
-from typing import Protocol, cast
+from collections.abc import Callable
+from contextlib import ContextDecorator
+from contextvars import ContextVar, Token
+from functools import wraps
+from types import TracebackType
+from typing import Any, ParamSpec, Protocol, TypeVar, cast
 
+from core.bridge_response_seam import (
+    clear_turn_peer_loopback,
+    clear_turn_response_headers,
+    set_turn_peer_loopback,
+)
 from core.turn_usage_fsm import should_emit_wire_usage
 
 from .input_guard_policy import ClientCompactionRequired
+from .long_session_config import is_loopback_peer
 from .loss_contract_config import read_loss_contract_settings
 from .loss_receipt import LossReceipt, merge_conservative
 
@@ -51,15 +59,47 @@ class LossReceiptCollector:
         return merge_conservative(tuple(self._receipts))
 
 
-@contextmanager
-def begin_request_scope() -> Generator[LossReceiptCollector]:
-    """Установить новый collector и гарантированно восстановить родительский."""
-    collector = LossReceiptCollector()
-    token = _CURRENT.set(collector)
-    try:
-        yield collector
-    finally:
-        _CURRENT.reset(token)
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+class _RequestScope(ContextDecorator):
+    def __init__(self) -> None:
+        self._token: Token[LossReceiptCollector | None] | None = None
+
+    def __enter__(self) -> LossReceiptCollector:
+        clear_turn_response_headers()
+        clear_turn_peer_loopback()
+        collector = LossReceiptCollector()
+        self._token = _CURRENT.set(collector)
+        return collector
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None,
+        exc: BaseException | None, traceback: TracebackType | None,
+    ) -> None:
+        try:
+            if self._token is not None:
+                _CURRENT.reset(self._token)
+                self._token = None
+        finally:
+            clear_turn_response_headers()
+            clear_turn_peer_loopback()
+
+    def __call__(self, func: Callable[_P, _R]) -> Callable[_P, _R]:
+        @wraps(func)
+        def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+            with _RequestScope():
+                if args and hasattr(args[0], "client_address"):
+                    set_turn_peer_loopback(is_loopback_peer(cast(Any, args[0])))
+                return func(*args, **kwargs)
+
+        return wrapped
+
+
+def begin_request_scope() -> _RequestScope:
+    """Создать очищаемый scope для with или декоратора HTTP-обработчика."""
+    return _RequestScope()
 
 
 def record_build(receipt: LossReceipt) -> None:

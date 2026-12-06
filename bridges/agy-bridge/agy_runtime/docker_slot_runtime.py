@@ -7,11 +7,11 @@
 from __future__ import annotations
 
 import os
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.agy_auth_metadata import AGY_SLOT_HEADER, is_safe_agy_slot_id
 from core.bridge_response_seam import clear_turn_response_headers, set_turn_response_headers
 from docker_launcher.agy_docker import slot_keepalive
 from docker_launcher.agy_docker.cleanup import reap_orphan_containers
@@ -37,7 +37,6 @@ __all__ = [
     "resolve_turn_runtime",
     "scope_session_profile",
     "slot_response_headers",
-    "merge_slot_response_headers",
 ]
 
 _DOCKER_LAUNCHER_NAME = "agy-docker-dispatch.sh"
@@ -45,22 +44,8 @@ _DOCKER_LAUNCHER_NAME = "agy-docker-dispatch.sh"
 
 def slot_response_headers(docker_slot: object, *, peer_is_loopback: bool) -> dict[str, str]:
     """Раскрывать безопасный идентификатор активного слота только loopback peer."""
-    if not peer_is_loopback or not isinstance(docker_slot, str):
-        return {}
-    slot = docker_slot.strip()
-    if not slot or slot.lower() == "off" or "@" in slot:
-        return {}
-    return {"X-Agy-Slot-Id": slot} if re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", slot) else {}
-
-
-def merge_slot_response_headers(
-    base: Mapping[str, str] | None, docker_slot: object, *, peer_is_loopback: bool,
-) -> dict[str, str]:
-    """Добавить слот, сохраняя явно переданный заголовок без учёта регистра."""
-    merged = dict(base or {})
-    if not any(key.lower() == "x-agy-slot-id" for key in merged):
-        merged.update(slot_response_headers(docker_slot, peer_is_loopback=peer_is_loopback))
-    return merged
+    slot = is_safe_agy_slot_id(docker_slot)
+    return {AGY_SLOT_HEADER: slot} if peer_is_loopback and slot is not None else {}
 
 
 @dataclass(frozen=True)
@@ -153,8 +138,8 @@ def resolve_turn_runtime(
     req: TurnRuntimeRequest, env: Mapping[str, str] | None = None
 ) -> TurnRuntimeContext:
     """Единая точка выбора docker/host/deny; keepalive проверяется launcher-ом."""
+    clear_turn_response_headers()
     if not is_docker_launcher(req.launcher_path, env):
-        clear_turn_response_headers()
         conv, brain = _host_dirs(req)
         return TurnRuntimeContext(
             "host", "launcher_not_docker", "off", "", "", req.work_dir, conv, brain, True, {}
@@ -162,7 +147,8 @@ def resolve_turn_runtime(
     cfg = load_docker_config(env)
     dec = evaluate_policy(cfg, Path(req.work_dir), req.argv)
     if dec.kind is DecisionKind.DOCKER:
-        set_turn_response_headers(slot_response_headers(dec.identity.slot, peer_is_loopback=True))
+        if (slot := is_safe_agy_slot_id(dec.identity.slot)) is not None:
+            set_turn_response_headers({AGY_SLOT_HEADER: slot})
         if dec.effective_cwd == cfg.sandbox_dir.resolve():
             dec.effective_cwd.mkdir(mode=0o700, parents=True, exist_ok=True)
         return TurnRuntimeContext(

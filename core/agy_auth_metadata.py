@@ -11,6 +11,16 @@ AGY_SLOT_HEADER = "X-Agy-Slot-Id"
 _SAFE_ID_RE = re.compile(r"[a-zA-Z0-9._-]{1,64}")
 
 
+def is_safe_agy_slot_id(raw: object) -> str | None:
+    """Вернуть только безопасную неперсональную метку активного слота."""
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    if not value or value.lower() == "off" or "@" in value:
+        return None
+    return value if _SAFE_ID_RE.fullmatch(value) else None
+
+
 def sanitize_agy_account_id(raw: object) -> str | None:
     """Вернуть идентификатор слота или псевдоним вместо email."""
     if not isinstance(raw, str):
@@ -28,9 +38,13 @@ def sanitize_agy_account_id(raw: object) -> str | None:
 
 def extract_agy_slot_header(headers: object) -> str | None:
     """Вернуть сырой безопасный slot из mapping или последовательности пар."""
-    if isinstance(headers, Mapping):
-        entries = headers.items()
-    elif isinstance(headers, Iterable) and not isinstance(headers, (str, bytes)):
+    items_fn = getattr(headers, "items", None)
+    if callable(items_fn):
+        raw_entries = items_fn()
+        if not isinstance(raw_entries, Iterable) or isinstance(raw_entries, (str, bytes, bytearray)):
+            return None
+        entries: Iterable[object] = raw_entries
+    elif isinstance(headers, Iterable) and not isinstance(headers, (str, bytes, bytearray)):
         entries = headers
     else:
         return None
@@ -59,7 +73,7 @@ def get_agy_auth_metadata(
     """Извлечь account_id и plan только из переданных метаданных и заголовка."""
     fields = meta if meta is not None else {}
     account_id = None
-    for key in ("agy_slot_id", "agy_account_id"):
+    for key in ("agy_account_id", "agy_slot_id"):
         account_id = sanitize_agy_account_id(fields.get(key))
         if account_id is not None:
             break
@@ -74,5 +88,5 @@ def get_agy_auth_metadata(
 
 __all__ = [
     "AGY_SLOT_HEADER", "capture_agy_slot_header", "extract_agy_slot_header",
-    "get_agy_auth_metadata", "sanitize_agy_account_id",
+    "get_agy_auth_metadata", "is_safe_agy_slot_id", "sanitize_agy_account_id",
 ]
