@@ -7,10 +7,12 @@ from __future__ import annotations
 import os
 import shlex
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import closing
+from contextlib import closing, nullcontext
 from functools import partial
 from typing import Any, cast, override
 
+from adapters.stdio_drivers.pool_slot_alignment import effective_active_cap
+from adapters.stdio_drivers.qoder_admission import GATE
 from adapters.stdio_resident_delta import (
     execute_stdio_turn,
     format_stream_delta as _format_delta,  # noqa: F401
@@ -109,6 +111,7 @@ class StdioResidentAdapter(BackendAdapter):
         super().__init__(actual_id, actual_config, catalog_source or _empty_catalog, host)
         self._has_catalog_source: bool = catalog_source is not None
         self._options: dict[str, Any] = extract_adapter_options(actual_config)
+        self._driver_config: Mapping[str, Any] = actual_config
         from adapters.stdio_drivers import infer_protocol, resolve_pool_and_driver
 
         self._protocol: str = infer_protocol(actual_id, actual_config, self._options)
@@ -170,6 +173,19 @@ class StdioResidentAdapter(BackendAdapter):
     def resident_identity_config(self) -> tuple[bytes, str, bool]:
         return (self._hmac_secret, self._protocol, self._effective_require_auth())
 
+    def _abort_turn(self, turn_context: dict[str, Any]) -> None:
+        """Mark the turn failed and evict the in-flight session (idempotent)."""
+        if turn_context.get("_abort_done"):
+            return
+        turn_context["_abort_done"] = True
+        turn_context["_turn_ok"] = False
+        abort_fn = getattr(self._driver, "abort_turn", None)
+        if callable(abort_fn):
+            try:
+                _ = abort_fn(turn_context)
+            except Exception:  # noqa: BLE001 - never mask the original error
+                pass
+
     def execute_chat(
         self,
         request: dict[str, Any] | Any,
@@ -200,6 +216,13 @@ class StdioResidentAdapter(BackendAdapter):
             _ = validate_timeout(self._options)
         raw_context = _as_mapping(data.get("turn_context"))
         extra_turn_context = attach_claude_content_blocks(self._protocol, data, envelope, dict(raw_context) if raw_context else {})
+        identity = envelope.identity
+        is_ephemeral = bool(identity.ephemeral)
+        extra_turn_context["ephemeral"] = is_ephemeral
+        extra_turn_context["zero_canon"] = is_ephemeral or bool(getattr(identity, "zero_canon", False))
+        extra_turn_context["principal_hash"] = identity.principal_hash
+        extra_turn_context["conversation_key"] = "" if is_ephemeral else identity.scoped_session_id
+        extra_turn_context["_full_prompt_fallback"] = _raw_prompt
         raw_cap = self._config.max_turn_output_bytes
         cap = max(1024, int(raw_cap if raw_cap else 4194304))
         options = ResidentTurnOptions(
@@ -211,13 +234,25 @@ class StdioResidentAdapter(BackendAdapter):
         raw_sink = data.get("_turn_usage_sink")
         usage_sink = raw_sink if isinstance(raw_sink, list) else None
         mock_stream = vars(self._session_manager).get("execute_turn_stream")
-        raw_stream = mock_stream() if callable(mock_stream) else self._runtime.execute_turn(envelope, options)
-        with closing(raw_stream) as stream:
-            yield from stream_assembled_deltas(
-                stream,
-                usage_enabled=sample_usage_enabled(data),
-                usage_sink=usage_sink,
-            )
+        active_cap = effective_active_cap(self._protocol, self._driver_config)
+        gate = nullcontext() if active_cap is None or callable(mock_stream) else GATE.permit(
+            self._protocol, active_cap, timeout_s=float(self._config.lease_wait_s),
+            trace_id=identity.scoped_session_id[:16],
+        )
+        with gate:
+            try:
+                raw_stream = mock_stream() if callable(mock_stream) else self._runtime.execute_turn(envelope, options)
+                with closing(raw_stream) as stream:
+                    try:
+                        yield from stream_assembled_deltas(
+                            stream, usage_enabled=sample_usage_enabled(data), usage_sink=usage_sink
+                        )
+                    except BaseException:
+                        self._abort_turn(extra_turn_context)
+                        raise
+            except BaseException:
+                self._abort_turn(extra_turn_context)
+                raise
 
     def _build_argv(self, envelope: Any = None) -> list[str]:
         if not self._cli_argv:

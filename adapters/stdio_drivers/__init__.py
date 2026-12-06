@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import os
 import re
 import uuid
@@ -23,7 +22,21 @@ from adapters.stdio_drivers.agy_config import (
 )
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from adapters.stdio_drivers.muse_driver import MuseMspDriver
+from adapters.stdio_drivers.muse_session_lifecycle import MuseRetainingDriver
 from adapters.stdio_drivers.opencode_driver import OpenCodeAcpDriver
+from adapters.stdio_drivers.pool_slot_alignment import (
+    CODEX_POOL_UNIFIED_CAP_FLAG,
+    _DEFAULT_CODEX_POOL_TOTAL_CAP as _DEFAULT_CODEX_POOL_TOTAL_CAP,
+    _ENV_CODEX_POOL_TOTAL_CAP as _ENV_CODEX_POOL_TOTAL_CAP,
+    _codex_pool_target as _codex_pool_target,
+    _env_unset as _env_unset,
+    _is_codex_pool_unified_cap_enabled as _is_codex_pool_unified_cap_enabled,
+    _provider_max_concurrent as _provider_max_concurrent,
+    _total_cap as _total_cap,
+    align_codex_v2_pool_slots,
+    align_pool_config,
+    effective_active_cap,
+)
 from adapters.stdio_drivers.qoder_driver import QoderAcpDriver
 from core.stdio_resident.config import StdioPoolConfig
 from core.stdio_resident.protocol_driver import StdioProtocolDriver
@@ -43,15 +56,22 @@ _REPO_DYNAMIC_CONFIG: Path = Path(__file__).resolve().parents[2] / "dynamic_conf
 register_protocol_driver("opencode-acp", OpenCodeAcpDriver)
 register_protocol_driver("qoder-acp", QoderAcpDriver)
 register_protocol_driver("agy-stream-json", AgyStreamJsonDriver)
+register_protocol_driver("msp-v1", MuseRetainingDriver)
+register_protocol_driver("muse", MuseRetainingDriver)
+
+_align_codex_v2_pool_slots = align_codex_v2_pool_slots
 
 __all__ = [
     "AgyStreamJsonDriver",
     "CODEX_APP_SERVER_V2_FLAG",
     "CODEX_POOL_UNIFIED_CAP_FLAG",
     "MuseMspDriver",
+    "MuseRetainingDriver",
     "OpenCodeAcpDriver",
     "QoderAcpDriver",
+    "align_pool_config",
     "build_affinity_key",
+    "effective_active_cap",
     "infer_protocol",
     "is_agy_resident_enabled",
     "is_claude_codex_resident_protocol_enabled",
@@ -69,9 +89,6 @@ _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}\Z")
 _ENV_MUSE_RESIDENT_ENABLED = "BRIDGE_MUSE_RESIDENT_ENABLED"
 _ENV_OPENCODE_RESIDENT_ENABLED = "BRIDGE_OPENCODE_RESIDENT_ENABLED"
 CODEX_APP_SERVER_V2_FLAG = "BRIDGE_CODEX_APP_SERVER_V2_ENABLED"
-CODEX_POOL_UNIFIED_CAP_FLAG = "BRIDGE_CODEX_POOL_UNIFIED_CAP_ENABLED"
-_ENV_CODEX_POOL_TOTAL_CAP = "BRIDGE_CODEX_POOL_TOTAL_CAP"
-_DEFAULT_CODEX_POOL_TOTAL_CAP = 20
 _AGY_IDS = frozenset({"agy", "antigravity", "agy-bridge", "agy-cli"})
 _CLAUDE_IDS = frozenset({"claude", "claude-p", "claude_p"})
 _CODEX_IDS = frozenset({"codex", "codex-cli", "codex-app-server"})
@@ -279,86 +296,24 @@ def infer_protocol(
     )
 
 
-def _is_codex_pool_unified_cap_enabled(env: Mapping[str, str]) -> bool:
-    return read_gigarc_bool(
-        CODEX_POOL_UNIFIED_CAP_FLAG,
-        resolve_hub_dynamic_config(env),
-        environ=env,
-        default=False,
-    )
-
-
-def _provider_max_concurrent(driver_config: Mapping[str, Any], *, flat: bool) -> int | None:
-    """`limits.max_concurrent`; при `flat=True` — также плоское `max_concurrent` fleet.json."""
-    limits = driver_config.get("limits")
-    raw = limits.get("max_concurrent") if isinstance(limits, Mapping) else None
-    if raw is None and flat:
-        raw = driver_config.get("max_concurrent")
-    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 2:
-        return None
-    return raw
-
-
-def _total_cap(env: Mapping[str, str]) -> int:
-    raw = (env.get(_ENV_CODEX_POOL_TOTAL_CAP) or "").strip()
-    return max(2, min(int(raw), 64)) if raw.isascii() and raw.isdigit() else _DEFAULT_CODEX_POOL_TOTAL_CAP
-
-
-def _codex_pool_target(env: Mapping[str, str], driver_config: Mapping[str, Any]) -> int | None:
-    unified = _is_codex_pool_unified_cap_enabled(env)
-    raw_mc = _provider_max_concurrent(driver_config, flat=unified)
-    if raw_mc is None:
-        return None
-    target = max(2, min(raw_mc, 64))
-    return min(target, _total_cap(env)) if unified else target
-
-
-def _env_unset(env: Mapping[str, str], name: str) -> bool:
-    return not (env.get(name) or "").strip()
-
-
-def _align_codex_v2_pool_slots(
-    pool_cfg: StdioPoolConfig,
-    env: Mapping[str, str],
-    driver_config: Mapping[str, Any] | None,
-) -> StdioPoolConfig:
-    """Align Codex v2 ephemeral/hot slot caps with provider max_concurrent unless env overrides.
-
-    Плоское поле `max_concurrent` (реальный fleet.json) читается только при
-    `BRIDGE_CODEX_POOL_UNIFIED_CAP_ENABLED`; иначе поведение прежнее (`limits.max_concurrent`).
-    """
-    target = _codex_pool_target(env, driver_config) if isinstance(driver_config, Mapping) else None
-    if target is None:
-        return pool_cfg
-    updates: dict[str, Any] = {}
-    if _env_unset(env, "BRIDGE_STDIO_MAX_SLOTS"):
-        new_max = max(pool_cfg.max_slots, target)
-        updates["max_slots"] = new_max
-        if _env_unset(env, "BRIDGE_STDIO_MAX_SLOTS_PER_PRINCIPAL"):
-            updates["max_slots_per_principal"] = new_max
-    if _env_unset(env, "BRIDGE_STDIO_MAX_EPHEMERAL_SLOTS"):
-        updates["max_ephemeral_slots"] = min(target, updates.get("max_slots", pool_cfg.max_slots))
-    return dataclasses.replace(pool_cfg, **updates) if updates else pool_cfg
-
-
 def resolve_pool_and_driver(
     protocol: str,
     environ: Mapping[str, str] | None = None,
     *,
     driver_config: Mapping[str, Any] | None = None,
 ) -> tuple[StdioPoolConfig, StdioProtocolDriver]:
-    """Создаёт `StdioPoolConfig` и драйвер; для `agy-stream-json` применяет `AgyResidentConfig`."""
+    """Создаёт `StdioPoolConfig` и драйвер; для `agy-stream-json` применяет `AgyResidentConfig`.
+
+    Драйвер всегда создаётся через реестр `create_protocol_driver`, поэтому
+    переопределения `register_protocol_driver` действуют для всех протоколов.
+    """
     env = os.environ if environ is None else environ
     if protocol in ("agy-stream-json", "agy_stream_json"):
         agy_cfg = load_agy_resident_config(env)
         agy_cfg = apply_canary_limits(agy_cfg, load_agy_canary_config(env))
         return build_agy_pool_config(agy_cfg), create_protocol_driver(protocol, config=agy_cfg)
-    pool_cfg = StdioPoolConfig.from_env(environ)
-    if protocol in ("codex-app-server-v2", "codex_app_server_v2"):
-        pool_cfg = _align_codex_v2_pool_slots(pool_cfg, env, driver_config)
-    return pool_cfg, create_protocol_driver(
-        protocol, config=driver_config
-    )
+    pool_cfg = align_pool_config(protocol, StdioPoolConfig.from_env(environ), env, driver_config)
+    return pool_cfg, create_protocol_driver(protocol, config=driver_config)
 
 
 def validate_cwd(data: Mapping[str, Any]) -> str:
