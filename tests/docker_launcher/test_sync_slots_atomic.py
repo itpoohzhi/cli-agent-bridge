@@ -169,3 +169,22 @@ def test_invalid_source_preserves_destination(tmp_path, scripts, token_guard):
             assert case.dst.read_bytes() == original
             assert os.readlink(case.alias) == ALIAS_TARGET
             token_guard.check_slot(case.cfg, SLOT)
+
+
+def test_prepare_guard_modes(monkeypatch, capsys):
+    from unittest.mock import MagicMock
+    from docker_launcher.agy_docker import launch
+
+    cfg, dec, check_slot = MagicMock(), MagicMock(), MagicMock()
+    monkeypatch.setattr(launch.token_guard, "check_slot", check_slot)
+    monkeypatch.setattr(launch.token_guard, "create_snapshot", lambda _s, _r: "SNAP")
+    assert launch._prepare_guard(cfg, dec, {"AGY_DOCKER_TOKEN_GUARD": ""}) == ("SNAP", 0)
+    capsys.readouterr()
+    assert launch._prepare_guard(cfg, dec, {"AGY_DOCKER_TOKEN_GUARD": "off"}) == (None, 0)
+    assert "TOKEN_GUARD_DISABLED" in capsys.readouterr().err
+    check_slot.assert_not_called()
+    assert launch._prepare_guard(cfg, dec, {"AGY_DOCKER_TOKEN_GUARD": "check_only"}) == (None, 0)
+    check_slot.assert_called_once_with(cfg, dec.identity.slot)
+    capsys.readouterr()
+    assert launch._prepare_guard(cfg, dec, {"AGY_DOCKER_TOKEN_GUARD": "invalid"}) == (None, 78)
+    assert "TOKEN_GUARD_MODE_INVALID" in capsys.readouterr().err
