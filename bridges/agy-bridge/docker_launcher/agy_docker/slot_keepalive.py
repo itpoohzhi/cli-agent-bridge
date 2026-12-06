@@ -17,6 +17,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, cast
 
+from .oauth_client import oauth_opener, resolve_oauth_client
+
 TOKEN_NAME = "jetski-standalone-oauth-token"
 OAUTH_ENDPOINT = "https://oauth2.googleapis.com/token"
 
@@ -37,6 +39,23 @@ class KeepaliveResult:
     token_path: Path | None = None
 
 
+def _default_auth_root() -> Path:
+    raw_root = (
+        os.environ.get("ANTIGRAVITY_ACCOUNT_SWITCH_STATE_DIR", "").strip()
+        or os.environ.get("AGY_AUTH_ROOT", "").strip()
+    )
+    return Path(raw_root) if raw_root else (Path.home() / ".config" / "antigravity-account-switch")
+
+
+def _inner_token(token: Mapping[str, Any]) -> Mapping[str, Any]:
+    inner = token.get("token")
+    return inner if isinstance(inner, Mapping) else token
+
+
+def _wrap_updated(orig: Mapping[str, Any], inner: dict[str, Any]) -> dict[str, Any]:
+    return {**dict(orig), "token": inner} if isinstance(orig.get("token"), Mapping) else inner
+
+
 def _read_json(path: Path) -> dict[str, Any] | None:
     try:
         value: object = json.loads(path.read_text(encoding="utf-8"))
@@ -55,26 +74,26 @@ def read_active_slot_id(auth_root: Path) -> str | None:
     return None
 
 
-def _expiry(token: Mapping[str, Any]) -> float | None:
-    for key in ("expiry", "expiry_date"):
-        value = token.get(key)
-        if value is None or isinstance(value, bool):
-            continue
+def _expiry_value(key: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ValueError("invalid_expiry")
+    if key == "expiry" and isinstance(value, str):
         try:
-            if key == "expiry" and isinstance(value, str):
-                try:
-                    result = float(value)
-                except ValueError:
-                    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-                    if parsed.tzinfo is None:
-                        parsed = parsed.replace(tzinfo=timezone.utc)
-                    result = parsed.timestamp()
-            elif isinstance(value, (str, int, float)):
-                result = float(value)
-            else:
-                continue
-            if key == "expiry_date" and result > 1e12:
-                result /= 1000.0
+            return float(value)
+        except ValueError:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.timestamp()
+    result = float(value)
+    return result / 1000.0 if key == "expiry_date" and result > 1e12 else result
+
+
+def _expiry(token: Mapping[str, Any]) -> float | None:
+    inner = _inner_token(token)
+    for key in ("expiry", "expiry_date"):
+        try:
+            result = _expiry_value(key, inner.get(key))
             if math.isfinite(result):
                 return result
         except (ValueError, TypeError, OverflowError, OSError):
@@ -86,10 +105,11 @@ def _valid_token(path: Path) -> dict[str, Any] | None:
     token = _read_json(path)
     if token is None:
         return None
-    access = token.get("access_token")
+    inner = _inner_token(token)
+    access = inner.get("access_token")
     if not isinstance(access, str) or not access.strip():
         return None
-    return token if _expiry(token) is not None else None
+    return token if _expiry(inner) is not None else None
 
 
 def _atomic_write(path: Path, token: Mapping[str, Any]) -> None:
@@ -133,34 +153,23 @@ def default_oauth_refresh(
         OAUTH_ENDPOINT, data=payload,
         headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST",
     )
-    with urllib.request.urlopen(request, timeout=timeout_s) as response:
+    with oauth_opener(OAUTH_ENDPOINT).open(request, timeout=timeout_s) as response:
         result: object = json.load(response)
     if not isinstance(result, dict):
         raise ValueError("invalid_oauth_response")
     return cast(dict[str, Any], result)
 
 
-def _credential(token: Mapping[str, Any], name: str) -> str:
-    value = token.get(name)
-    if isinstance(value, str) and value:
-        return value
-    return (
-        os.environ.get(f"AGY_OAUTH_{name.upper()}")
-        or os.environ.get(f"GOOGLE_{name.upper()}") or ""
-    )
-
-
 def _refreshed_token(
     token: Mapping[str, Any], refresh_fn: Callable[..., Mapping[str, Any]],
-    now_fn: Callable[[], float],
+    now_fn: Callable[[], float], auth_root: Path | None = None,
 ) -> dict[str, Any]:
-    refresh = token.get("refresh_token")
+    inner = _inner_token(token)
+    refresh = inner.get("refresh_token")
     if not isinstance(refresh, str) or not refresh.strip():
         raise ValueError("refresh_token_missing")
-    response = refresh_fn(
-        refresh, client_id=_credential(token, "client_id"),
-        client_secret=_credential(token, "client_secret"),
-    )
+    cid, csec = resolve_oauth_client(token, auth_root)
+    response = refresh_fn(refresh, client_id=cid, client_secret=csec)
     access = response.get("access_token")
     if not isinstance(access, str) or not access.strip():
         raise ValueError("invalid_oauth_response")
@@ -172,13 +181,19 @@ def _refreshed_token(
         expiry = now_fn() + float(lifetime)
     if not math.isfinite(expiry) or expiry <= now_fn():
         raise ValueError("invalid_oauth_expiry")
-    updated = dict(token)
-    updated.update(
+    updated_inner = dict(inner)
+    updated_inner.update(
         access_token=access, refresh_token=response.get("refresh_token") or refresh,
-        token_type=response.get("token_type") or token.get("token_type") or "Bearer",
-        expiry=expiry, expiry_date=expiry * 1000.0,
+        token_type=response.get("token_type") or inner.get("token_type") or "Bearer",
     )
-    return updated
+    if isinstance(token.get("token"), Mapping):
+        updated_inner.update(
+            expiry=datetime.fromtimestamp(expiry, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            expires_in=response.get("expires_in", int(expiry - now_fn())),
+        )
+    else:
+        updated_inner.update(expiry=expiry, expiry_date=expiry * 1000.0)
+    return _wrap_updated(token, updated_inner)
 
 
 def _sync_active(
@@ -189,15 +204,14 @@ def _sync_active(
     if token is None or expiry is None or expiry - now <= threshold_s:
         return KeepaliveResult(KeepaliveStatus.ERROR, slot, reason="owned_by_host_active_id")
     _atomic_write(target, token)
-    return KeepaliveResult(
-        KeepaliveStatus.SYNCED, slot, expiry_epoch=expiry, token_path=target
-    )
+    return KeepaliveResult(KeepaliveStatus.SYNCED, slot, expiry_epoch=expiry, token_path=target)
 
 
 def _maintain_inactive(
     slot: str, target: Path, host_path: Path, threshold_s: float,
-    refresh_fn: Callable[..., Mapping[str, Any]], now_fn: Callable[[], float],
+    callbacks: tuple[Callable[..., Mapping[str, Any]], Callable[[], float], Path | None],
 ) -> KeepaliveResult:
+    refresh_fn, now_fn, auth_root = callbacks
     backup = target.with_name(f"{TOKEN_NAME}.bak")
     token = _valid_token(target)
     recovered = token is None
@@ -211,10 +225,8 @@ def _maintain_inactive(
     if expiry is not None and expiry - now_fn() > threshold_s:
         if recovered:
             _atomic_write(target, token)
-        return KeepaliveResult(
-            KeepaliveStatus.FRESH, slot, expiry_epoch=expiry, token_path=target
-        )
-    updated = _refreshed_token(token, refresh_fn, now_fn)
+        return KeepaliveResult(KeepaliveStatus.FRESH, slot, expiry_epoch=expiry, token_path=target)
+    updated = _refreshed_token(token, refresh_fn, now_fn, auth_root)
     _atomic_write(backup, token)
     _atomic_write(target, updated)
     return KeepaliveResult(
@@ -224,15 +236,18 @@ def _maintain_inactive(
 
 def ensure_slot_token_fresh(
     slot: str, slot_home: Path, *, auth_root: Path | None = None,
-    threshold_s: float = 3000.0, allow_missing_state: bool = False,
-    refresh_fn: Callable[..., Mapping[str, Any]] | None = None,
-    now_fn: Callable[[], float] = time.time,
+    threshold_s: float = 3000.0, **options: Any,
 ) -> KeepaliveResult:
+    allow_missing_state = options.pop("allow_missing_state", False)
+    refresh_fn = options.pop("refresh_fn", None) or default_oauth_refresh
+    now_fn = options.pop("now_fn", time.time)
+    if options:
+        raise TypeError(f"unexpected keyword argument(s): {', '.join(sorted(options))}")
     if not slot or slot in (".", "..") or "/" in slot or "\\" in slot:
         return KeepaliveResult(KeepaliveStatus.ERROR, slot, reason="invalid_slot")
     if not math.isfinite(threshold_s) or threshold_s < 0:
         return KeepaliveResult(KeepaliveStatus.ERROR, slot, reason="invalid_threshold")
-    root = auth_root if auth_root is not None else Path.home() / ".config" / "agy-auth"
+    root = auth_root if auth_root is not None else _default_auth_root()
     gemini_dir = slot_home / ".gemini"
     target = gemini_dir / TOKEN_NAME
     host_path = root / "profiles" / slot / "token.json"
@@ -240,14 +255,11 @@ def ensure_slot_token_fresh(
         with _slot_lock(gemini_dir):
             active_id = read_active_slot_id(root)
             if active_id is None and not allow_missing_state:
-                return KeepaliveResult(
-                    KeepaliveStatus.ERROR, slot, reason="active_id_unknown"
-                )
+                return KeepaliveResult(KeepaliveStatus.ERROR, slot, reason="active_id_unknown")
             if active_id == slot:
                 return _sync_active(slot, host_path, target, now_fn(), threshold_s)
             return _maintain_inactive(
-                slot, target, host_path, threshold_s,
-                refresh_fn or default_oauth_refresh, now_fn,
+                slot, target, host_path, threshold_s, (refresh_fn, now_fn, root),
             )
     except Exception as exc:
         return KeepaliveResult(
@@ -261,17 +273,23 @@ def prepare_container_gemini_dir(
     token = _valid_token(slot_home / ".gemini" / TOKEN_NAME)
     if token is None:
         raise ValueError("token_unavailable")
+    inner = _inner_token(token)
     sanitized = {
-        key: token[key]
+        key: inner[key]
         for key in ("access_token", "token_type", "expiry", "expiry_date")
-        if key in token
+        if key in inner
     }
     sanitized.setdefault("token_type", "Bearer")
-    sanitized.setdefault("expiry", _expiry(token))
+    sanitized.setdefault("expiry", _expiry(inner))
+    if isinstance(token.get("token"), Mapping):
+        exported = {k: token[k] for k in ("auth_method", "id_token_email") if k in token}
+        exported["token"] = sanitized
+    else:
+        exported = sanitized
     directory = Path(tempfile.mkdtemp(prefix="agy-gemini-", dir=parent_dir))
     try:
         os.chmod(directory, 0o700)
-        _atomic_write(directory / TOKEN_NAME, sanitized)
+        _atomic_write(directory / TOKEN_NAME, exported)
     except BaseException:
         shutil.rmtree(directory)
         raise

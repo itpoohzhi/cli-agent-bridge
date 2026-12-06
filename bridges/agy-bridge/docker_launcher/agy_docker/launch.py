@@ -188,7 +188,11 @@ def _prepare_slot_gemini(decision: PolicyDecision, env: Mapping[str, str]) -> Pa
         return None
     skip = env.get("AGY_DOCKER_SKIP_KEEPALIVE") == "1" or env.get("AGY_DOCKER_KEEPALIVE_OFF") == "1"
     if not skip:
-        auth_root = Path(env.get("AGY_REAL_HOME") or env.get("HOME") or Path.home()) / ".config" / "agy-auth"
+        raw_root = env.get("ANTIGRAVITY_ACCOUNT_SWITCH_STATE_DIR", "").strip() or env.get("AGY_AUTH_ROOT", "").strip()
+        auth_root = Path(raw_root) if raw_root else (
+            Path(env.get("AGY_REAL_HOME") or env.get("HOME") or Path.home())
+            / ".config" / "antigravity-account-switch"
+        )
         res = ensure_slot_token_fresh(decision.identity.slot, slot_home, threshold_s=3000.0, auth_root=auth_root)
         if res.status is KeepaliveStatus.ERROR:
             raise ValueError(f"slot keepalive failed: {res.reason}")
@@ -222,12 +226,11 @@ def run_launcher(argv: Sequence[str], *, cwd: Path | None = None, env: Mapping[s
     snap = None
     container_gemini_dir: Path | None = None
     try:
-        if decision.slot_home is not None:
-            try:
-                container_gemini_dir = _prepare_slot_gemini(decision, eff_env)
-            except (OSError, ValueError) as exc:
-                _ = sys.stderr.write(f"agy-docker-launcher REFUSE: {exc}\n")
-                return 75
+        try:
+            container_gemini_dir = _prepare_slot_gemini(decision, eff_env)
+        except (OSError, ValueError) as exc:
+            _ = sys.stderr.write(f"agy-docker-launcher REFUSE: {exc}\n")
+            return 75
         snap, code = _prepare_guard(cfg, decision, eff_env)
         if code:
             return code

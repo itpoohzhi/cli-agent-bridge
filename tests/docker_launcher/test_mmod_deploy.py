@@ -1,4 +1,5 @@
 """Deploy parity and M-MOD line-budget guards for the docker launcher."""
+# pyright: reportMissingImports=false
 
 from __future__ import annotations
 
@@ -56,6 +57,7 @@ _REQUIRED_MODULES = (
     "deploy.py",
     "dispatch.py",
     "launch.py",
+    "oauth_client.py",
     "paths.py",
     "policy.py",
     "selection.py",
