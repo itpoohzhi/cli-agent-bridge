@@ -73,7 +73,11 @@ def _resolve_zero_canon(inp: ExecPolicyInput) -> ExecDecision:
                 decision.reason,
             ),
         )
-    if request.header_raw_values or request.requested_profile is not None:
+    if (
+        request.header_raw_values
+        or request.header_invalid
+        or request.requested_profile is not None
+    ):
         return _deny(ZC_CAPABILITY_FORBIDDEN_CODE)
     plan = ExecPlan(
         requested_profile=None,
@@ -140,7 +144,8 @@ def _check_cwd(inp: ExecPolicyInput, effective: str) -> ExecDecision | None:
 
 def _check_cwd_location(inp: ExecPolicyInput, effective: str) -> ExecDecision | None:
     facts = inp.cwd_facts
-    assert facts is not None
+    if facts is None:
+        return _deny(ERR_INVALID_EXEC_CWD)
     if facts.canonical_cwd is None or not facts.canonical_cwd:
         return _deny(ERR_INVALID_EXEC_CWD)
     if (

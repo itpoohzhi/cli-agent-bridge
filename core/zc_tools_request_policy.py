@@ -122,24 +122,39 @@ def _review_conflicts(payload: Mapping[str, object]) -> bool:
     return not isinstance(value, str) or value.strip().lower() != "zero-canon"
 
 
-def _capability_forbidden(payload: Mapping[str, object]) -> bool:
+def _mapping_capability_forbidden(mapping: Mapping[str, object]) -> bool:
     if any(
-        payload.get(key) is not None and payload[key] is not False
+        mapping.get(key) is not None and mapping[key] is not False
         for key in ("agent_tools", "emulate_tools")
     ):
         return True
-    autonomy: object = payload.get("autonomy")
+    autonomy: object = mapping.get("autonomy")
     if autonomy is not None and (
         not isinstance(autonomy, str) or autonomy.strip().lower() != "off"
     ):
         return True
+    return _review_conflicts(mapping)
+
+
+def _nested_tools_active(nested: Mapping[str, object]) -> bool:
+    tools_declared, tools_invalid = _collection_facts(nested, "tools")
+    functions_declared, functions_invalid = _collection_facts(nested, "functions")
+    return ToolsFacts(
+        tools_declared, tools_invalid, _tool_choice_fact(nested),
+        functions_declared, functions_invalid, _function_call_fact(nested),
+    ).active
+
+
+def _capability_forbidden(payload: Mapping[str, object]) -> bool:
+    if _mapping_capability_forbidden(payload):
+        return True
     extra: object = payload.get("extra_body")
     if extra is not None and not isinstance(extra, dict):
         return True
-    nested: Mapping[str, object] = (
-        cast(Mapping[str, object], extra) if isinstance(extra, dict) else {}
-    )
-    return _review_conflicts(payload) or _review_conflicts(nested)
+    if isinstance(extra, dict):
+        nested = cast(Mapping[str, object], extra)
+        return _mapping_capability_forbidden(nested) or _nested_tools_active(nested)
+    return False
 
 
 def _exec_header_present(
@@ -170,8 +185,10 @@ def read_tools_facts(
         capability_forbidden=_capability_forbidden(payload),
         exec_profile_header_present=_exec_header_present(headers),
         capability_keys=tuple(key for key in _CAPABILITY_KEYS if key in payload),
-        strip_extra_body_keys=("cwd",)
-        if isinstance(extra, dict) and "cwd" in extra
+        strip_extra_body_keys=tuple(
+            key for key in (*TOOL_REQUEST_KEYS, *_CAPABILITY_KEYS) if key in extra
+        )
+        if isinstance(extra, dict)
         else (),
     )
 

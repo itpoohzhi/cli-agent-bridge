@@ -27,10 +27,12 @@ def _decision(payload: Mapping[str, Any]) -> ZcToolsDecision:
 
 @pytest.mark.parametrize("key", ("agent_tools", "emulate_tools"))
 @pytest.mark.parametrize("value", (True, 0, 1, "false", "", [], {}, (), 0.0))
+@pytest.mark.parametrize("nested", (False, True))
 def test_native_selector_rejects_active_or_ambiguous_value(
-    key: str, value: Any
+    key: str, value: Any, nested: bool
 ) -> None:
-    decision = _decision({key: value})
+    payload = {key: value}
+    decision = _decision({"extra_body": payload} if nested else payload)
     assert not decision.allow
     assert decision.code == ZC_CAPABILITY_FORBIDDEN_CODE
     assert decision.strip_keys == ()
@@ -48,10 +50,12 @@ def test_native_selector_inactive_residue_is_removed(key: str, value: Any) -> No
 
 
 @pytest.mark.parametrize(
-    "value", ("", " ", "low", "medium", "high", "auto", "false", False, True, 0, [], {})
+    "value", ("", " ", "low", "medium", "high", "full", "auto", "false", False, True, 0, [], {})
 )
-def test_autonomy_rejects_active_or_ambiguous_value(value: Any) -> None:
-    decision = _decision({"autonomy": value})
+@pytest.mark.parametrize("nested", (False, True))
+def test_autonomy_rejects_active_or_ambiguous_value(value: Any, nested: bool) -> None:
+    payload = {"autonomy": value}
+    decision = _decision({"extra_body": payload} if nested else payload)
     assert not decision.allow
     assert decision.code == ZC_CAPABILITY_FORBIDDEN_CODE
 
@@ -228,24 +232,29 @@ def test_standard_remains_passthrough(payload: dict[str, Any]) -> None:
     assert payload == before
 
 
-def test_combined_inactive_fields_are_stripped() -> None:
+@pytest.mark.parametrize("emulate_tools", (False, None))
+def test_combined_inactive_fields_are_stripped(emulate_tools: Any) -> None:
     payload: dict[str, Any] = {
         "tools": [],
         "tool_choice": "none",
         "functions": None,
         "function_call": None,
         "agent_tools": False,
-        "emulate_tools": False,
+        "emulate_tools": emulate_tools,
         "autonomy": "off",
         "cwd": "/repo",
-        "extra_body": {"cwd": "/repo", "keep": True},
     }
+    payload["extra_body"] = {**payload, "keep": True}
+    before = deepcopy(payload)
     decision = _decision(payload)
     assert decision.allow
+    assert decision.code is None
     assert set(decision.strip_keys) == set(payload) - {"extra_body"}
+    assert set(decision.strip_extra_body_keys) == set(payload) - {"extra_body"}
     assert sanitize_toolless_payload(
         payload, decision.strip_keys, decision.strip_extra_body_keys
     ) == {"extra_body": {"keep": True}}
+    assert payload == before
 
 
 def test_combined_capabilities_reject_without_legacy_tools() -> None:
@@ -266,3 +275,23 @@ def test_frozen_facts_can_express_exec_header_presence() -> None:
         False, False, "absent", False, False, "absent", exec_profile_header_present=True
     )
     assert decide_zc_tools(True, facts).code == ZC_CAPABILITY_FORBIDDEN_CODE
+
+
+@pytest.mark.parametrize(
+    "nested",
+    (
+        {"tools": [{}]}, {"tools": True}, {"tools": [None]},
+        {"tool_choice": "required"}, {"tool_choice": {"name": "run"}},
+        {"tool_choice": True}, {"tools": [{}], "tool_choice": "auto"},
+        {"functions": [{}]}, {"functions": True}, {"functions": [None]},
+        {"function_call": {"name": "run"}}, {"function_call": True},
+        {"functions": [{}], "function_call": "auto"},
+    ),
+)
+def test_nested_active_or_invalid_legacy_tools_reject(nested: dict[str, Any]) -> None:
+    payload = {"extra_body": nested}
+    facts = read_tools_facts(payload)
+    assert facts.capability_forbidden
+    for decision in (decide_zc_tools(True, facts), decide_zc_tools(True, read_tools_facts({}), payload)):
+        assert not decision.allow
+        assert decision.code == ZC_CAPABILITY_FORBIDDEN_CODE
