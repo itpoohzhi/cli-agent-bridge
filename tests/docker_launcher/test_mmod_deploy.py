@@ -56,6 +56,7 @@ _REQUIRED_MODULES = (
     "paths.py",
     "policy.py",
     "selection.py",
+    "slot_keepalive.py",
 )
 _LEGACY = (
     "bridges/agy-bridge/server.py",

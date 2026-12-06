@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -20,6 +21,11 @@ from .contracts import (
     load_docker_config,
 )
 from .policy import evaluate_policy
+from .slot_keepalive import (
+    KeepaliveStatus,
+    ensure_slot_token_fresh,
+    prepare_container_gemini_dir,
+)
 
 type _PrevHandler = (
     Callable[[int, FrameType | None], None] | int | signal.Handlers | None
@@ -122,6 +128,7 @@ def build_docker_argv(
     cli_argv: Sequence[str],
     *,
     is_tty: bool = False,
+    container_gemini_dir: Path | None = None,
 ) -> list[str]:
     """Assemble the read-only, cap-dropped docker argv for one CLI run."""
     _reject_unsafe_path(cfg.container_home)
@@ -131,8 +138,14 @@ def build_docker_argv(
     cmd += _label_flags(decision)
     if decision.slot_home is not None:
         _reject_unsafe_path(str(decision.slot_home))
-        home = MountSpec(decision.slot_home, Path(cfg.container_home), True)
-        cmd += _mount_flag(home)
+        cmd += _mount_flag(
+            MountSpec(decision.slot_home, Path(cfg.container_home), False)
+        )
+        if container_gemini_dir is not None:
+            _reject_unsafe_path(str(container_gemini_dir))
+            cmd += _mount_flag(
+                MountSpec(container_gemini_dir, Path(cfg.container_home) / ".gemini", True)
+            )
     for mount in decision.mounts:
         cmd += _mount_flag(mount)
     cmd += _network_flags(cfg)
@@ -205,6 +218,31 @@ def _supervise(cfg: DockerConfig, docker_cmd: Sequence[str], name: str) -> int:
     return code if code is not None else 1
 
 
+def _prepare_slot_gemini(
+    decision: PolicyDecision, env: Mapping[str, str]
+) -> Path | None:
+    """Check credentials before preparing an ephemeral, sanitized token mount."""
+    slot_home = decision.slot_home
+    if slot_home is None:
+        return None
+    token_path = slot_home / ".gemini" / "jetski-standalone-oauth-token"
+    if not token_path.exists() and (
+        env.get("AGY_DOCKER_SKIP_KEEPALIVE") == "1"
+        or env.get("AGY_DOCKER_KEEPALIVE_OFF") == "1"
+    ):
+        return None
+    auth_root = (
+        Path(env.get("AGY_REAL_HOME") or env.get("HOME") or Path.home())
+        / ".config" / "agy-auth"
+    )
+    res = ensure_slot_token_fresh(
+        decision.identity.slot, slot_home, threshold_s=3000.0, auth_root=auth_root
+    )
+    if res.status is KeepaliveStatus.ERROR:
+        raise ValueError(f"slot keepalive failed: {res.reason}")
+    return prepare_container_gemini_dir(slot_home)
+
+
 def run_launcher(
     argv: Sequence[str],
     *,
@@ -223,11 +261,21 @@ def run_launcher(
     if expected and expected != decision.identity.digest:
         _ = sys.stderr.write("agy-docker-launcher stale_selection: identity mismatch\n")
         return 75
-    if decision.effective_cwd == cfg.sandbox_dir.resolve():
-        decision.effective_cwd.mkdir(parents=True, exist_ok=True)
-    name = make_container_name(
-        decision.identity.slot, os.getpid(), cfg.name_random_bytes
-    )
-    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
-    docker_cmd = build_docker_argv(cfg, decision, name, argv, is_tty=is_tty)
-    return _supervise(cfg, docker_cmd, name)
+    try:
+        container_gemini_dir = _prepare_slot_gemini(decision, eff_env)
+    except (OSError, ValueError) as exc:
+        _ = sys.stderr.write(f"agy-docker-launcher REFUSE: {exc}\n")
+        return 75
+    try:
+        if decision.effective_cwd == cfg.sandbox_dir.resolve():
+            decision.effective_cwd.mkdir(parents=True, exist_ok=True)
+        name = make_container_name(decision.identity.slot, os.getpid(), cfg.name_random_bytes)
+        is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+        docker_cmd = build_docker_argv(
+            cfg, decision, name, argv, is_tty=is_tty,
+            container_gemini_dir=container_gemini_dir,
+        )
+        return _supervise(cfg, docker_cmd, name)
+    finally:
+        if container_gemini_dir is not None:
+            shutil.rmtree(container_gemini_dir, ignore_errors=True)

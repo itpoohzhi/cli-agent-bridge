@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from core import defaults as D
+from core.agy_auth_metadata import get_agy_auth_metadata
 from core.codex_auth_metadata import get_codex_auth_metadata
 from core.hash_dual_run import apply_hash_telemetry_defaults, begin_hash_mismatch_scope
 from core.http_accept import attach_admission_telemetry
@@ -249,6 +250,8 @@ class TelemetryHooksMixin:
         backends = getattr(srv, "BACKENDS", {}) if srv is not None else {}
         backend_id, route_mode = as_str(meta.get("backend_id")), as_str(meta.get("route_mode"))
         account_id, plan = get_codex_auth_metadata() if backend_id == "codex" else (None, None)
+        if backend_id.startswith("agy"):
+            account_id, plan = get_agy_auth_metadata(meta, headers)
         target, egress = resolve_backend_topology(backends, backend_id, route_mode) if backend_id else (None, None)
         auth, usage, trace, sid = as_str(header_value(headers, "Authorization")), finalize_event_usage(meta), getattr(self, "_trace", None), self._subagent_id()
         role_hdr = srv._bridge_env("SUBAGENT_ROLE_HEADER", "X-Subagent-Role") if srv is not None else "X-Subagent-Role"
