@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -267,22 +268,25 @@ def test_held_flock_returns_75_and_leaves_dst_untouched(tmp_path: Path) -> None:
 
 
 def test_directory_fd_rejects_foreign_owner(tmp_path, monkeypatch):
-    import os
-    import stat
     from contextlib import ExitStack
-    from pathlib import Path
-    from types import SimpleNamespace
-
     from docker_launcher.agy_docker import slot_publish
-    monkeypatch.setattr(Path, "home", lambda: tmp_path / "other_home")
-    monkeypatch.setattr(
-        os, "fstat", lambda _fd: SimpleNamespace(
-            st_mode=stat.S_IFDIR | 0o700, st_uid=os.getuid() + 1, st_size=0
-        )
-    )
+    monkeypatch.setattr(os, "fstat", lambda _fd: SimpleNamespace(st_mode=0o40700, st_uid=os.getuid() + 1, st_size=0))
     with ExitStack() as stack, pytest.raises(slot_publish.PublishError) as exc:
         slot_publish.directory_fd(stack, tmp_path)
     assert exc.value.status == 74
+
+
+def test_directory_fd_rejects_nonsticky_0777_and_accepts_sticky_root(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from docker_launcher.agy_docker import slot_publish
+    real_fstat, calls = os.fstat, [0]
+    monkeypatch.setattr(os, "fstat", lambda _fd: SimpleNamespace(st_mode=0o40777, st_uid=0, st_size=0))
+    with ExitStack() as stack, pytest.raises(slot_publish.PublishError) as exc:
+        slot_publish.directory_fd(stack, tmp_path)
+    assert exc.value.status == 74
+    monkeypatch.setattr(os, "fstat", lambda fd: SimpleNamespace(st_mode=0o41777, st_uid=0, st_size=0) if (calls.__setitem__(0, calls[0] + 1) or calls[0] <= 2) else real_fstat(fd))
+    with ExitStack() as stack:
+        assert slot_publish.directory_fd(stack, tmp_path) >= 0
 
 
 def test_publish_rejects_fifo_lock(tmp_path):

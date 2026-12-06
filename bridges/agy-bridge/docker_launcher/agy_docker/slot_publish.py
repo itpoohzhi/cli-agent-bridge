@@ -39,27 +39,36 @@ def absolute_path(path: Path) -> Path:
         raise PublishError(74)
     return path if path.is_absolute() else Path.cwd() / path
 
-def directory_fd(stack: ExitStack, path: Path) -> int:
-    path = absolute_path(path)
-    home = absolute_path(Path.home())
-    try:
-        remainder = path.relative_to(home)
-        anchor = home
-        strict = True
-    except ValueError:
-        anchor = Path(path.anchor)
-        remainder = path.relative_to(anchor)
-        strict = False
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = owned_fd(stack, str(anchor), flags)
-    for name in (None, *remainder.parts):
-        if name is not None:
-            fd = owned_fd(stack, name, flags, fd)
-        strict = strict or os.fstat(fd).st_uid == os.getuid()
-        if strict:
-            check_directory(fd)
-    if not strict:
+def _canonical_path(path: Path) -> Path:
+    if len(path.parts) >= 2 and path.parts[1] in ("var", "tmp") and os.path.islink(f"/{path.parts[1]}"):
+        return Path("/private", *path.parts[1:])
+    return path
+
+
+def _ancestor_safe(fd: int, uid: int) -> bool:
+    info = os.fstat(fd)
+    sticky_root = info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid not in (0, uid)
+        or ((info.st_mode & 0o022) != 0 and not sticky_root)
+    ):
         raise PublishError(74)
+    return info.st_uid == uid
+
+
+def directory_fd(stack: ExitStack, path: Path) -> int:
+    path = _canonical_path(absolute_path(path))
+    uid = os.getuid()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = owned_fd(stack, path.anchor, flags)
+    seen_owner = _ancestor_safe(fd, uid)
+    for name in path.parts[1:]:
+        fd = owned_fd(stack, name, flags, fd)
+        seen_owner = _ancestor_safe(fd, uid) or seen_owner
+    if not seen_owner:
+        raise PublishError(74)
+    check_directory(fd)
     return fd
 
 def parent_fd(stack: ExitStack, path: Path) -> tuple:
