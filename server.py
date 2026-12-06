@@ -89,6 +89,7 @@ from tools.receipt_schema import (  # noqa: E402,F401
     validate_model_catalog,
     validate_receipt_components,
 )
+from core import exec_profile_host  # noqa: E402
 from core import canon_seen_guard as _canon_guard  # noqa: E402
 from core.canon_seen_guard import CanonPersistCfg, CanonPersistError  # noqa: E402
 from core.http_accept import AdmissionBudget, ConnectionTracker, apply_connection_phase_timeout, configure_accepted_socket, emit_legacy_knob_warning, send_overloaded_503  # noqa: E402
@@ -1534,8 +1535,8 @@ def is_hub_key(token: str) -> bool:
 
 
 def _auth_ok(handler: BaseHTTPRequestHandler) -> bool:
-    """Проверить токен хаба исключительно через актуальный кэш ключей."""
-    return TOKEN_CACHE.is_valid(_extract_auth_token(handler))
+    """Проверить ключ хаба или операторский грант для chat-входа."""
+    return exec_profile_host.is_request_authorized(handler, TOKEN_CACHE, _extract_auth_token)
 
 
 # Исходы хода, не связанные со здоровьем бэкенда (ADR-0020 §2.А): брейкеру нейтральны.
@@ -7439,7 +7440,7 @@ def is_so_reuseport_enabled() -> bool:
     """Проверяет включение совместного bind через BRIDGE_SO_REUSEPORT_ENABLED."""
     return os.environ.get("BRIDGE_SO_REUSEPORT_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
 
-class Server(ThreadingHTTPServer):
+class Server(ThreadingHTTPServer, exec_profile_host.ServerRuntime):
     """HTTP-сервер с бюджетом допуска соединений на уровне приёма (C-11)."""
 
     # ThreadingMixIn отслеживает non-daemon потоки: выход main не обрывает SSE.
@@ -7456,12 +7457,8 @@ class Server(ThreadingHTTPServer):
         handle_accept_error(client_address, _log, lambda: ThreadingHTTPServer.handle_error(self, request, client_address), client_gone_cls=ClientGone)
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        self._listener_close_lock = threading.Lock()
-        self._listener_closed = False
-        self._connections = ConnectionTracker()
         super().__init__(*args, **kwargs)
-        # admission_limit и резервы UI/заголовков — из BridgeIOConfig/BRIDGE_*
-        self._admission_budget = AdmissionBudget()
+        exec_profile_host.initialize_server_runtime(self, ConnectionTracker, AdmissionBudget)
 
     def server_bind(self) -> None:
         """Разрешает совместный bind до привязки сокета, если ОС поддерживает его."""

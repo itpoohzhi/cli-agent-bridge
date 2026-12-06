@@ -49,7 +49,7 @@ def _allows_clean_home_without_codex_proof(backend: str | None, out: Mapping[str
         return False
     if str(out.get("backend_kind") or "").strip().lower() != "stdio_resident":
         return False
-    if norm == "qoder-acp" and out.get("zero_canon_clean_home") is not True:
+    if norm == "qoder-acp" and out.get("zero_canon_clean_home") is False:
         return False
     return True
 

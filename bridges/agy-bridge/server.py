@@ -269,7 +269,7 @@ from core.env_hot_reload import file_signature as _file_signature  # noqa: E402,
 ROOT, HOME, HOST, AUTH_KEY = Path(__file__).resolve().parent, Path.home(), os.environ.get("AGY_BRIDGE_HOST", "127.0.0.1"), os.environ.get("AGY_BRIDGE_KEY", "").strip()
 LAUNCHER = os.environ.get("AGY_LAUNCHER", str(HOME / ".config" / "agy-launch" / "agy-cli.sh"))
 FLEET_PATH = Path(os.environ.get("AGY_BRIDGE_FLEET", "") or str(ROOT / "fleet.json"))
-ENV_MODEL, WORKSPACE, PRINT_TIMEOUT = os.environ.get("AGY_BRIDGE_MODEL", "").strip(), ROOT / "workspace", os.environ.get("AGY_BRIDGE_PRINT_TIMEOUT", "0")
+ENV_MODEL, WORKSPACE, PRINT_TIMEOUT = os.environ.get("AGY_BRIDGE_MODEL", "").strip(), Path((os.environ.get("AGY_BRIDGE_WORKSPACE") or "").strip() or str(ROOT / "workspace")), os.environ.get("AGY_BRIDGE_PRINT_TIMEOUT", "0")
 
 
 def _env_float(name: str, default: float, low: float, high: float) -> float:
@@ -5184,13 +5184,7 @@ class JobRegistry:
 _JOB_REGISTRY = JobRegistry()
 
 
-def resolve_agy_mode(req: dict) -> str:
-    """Текстовый запрос не разрешает нативные инструменты CLI."""
-    return (
-        "agent"
-        if req.get("tools") or req.get("functions") or req.get("agent_tools") is True
-        else "ask"
-    )
+resolve_agy_mode = zero_canon_profile.resolve_agy_mode
 
 
 def _attachment_tool() -> str:
@@ -7427,8 +7421,7 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, UnicodeDecodeError):
                 self._reject(400, "invalid_request", "invalid json")
                 return
-            if not isinstance(req, dict):
-                self._reject(400, "invalid_request", "request must be a JSON object")
+            if (zc_plan := zero_canon_profile.prepare_http_turn(self.headers, req, self._reject, DYNAMIC_CONFIG_PATH)) is None:
                 return
             path = self.path.split("?", 1)[0]
             if path not in ("/v1/chat/completions", "/chat/completions"):
@@ -7636,7 +7629,6 @@ class Handler(BaseHTTPRequestHandler):
                     return
             if cwd_invalid:
                 force_cold = True
-            zc_plan = zero_canon_profile.resolve_turn_plan(self.headers, DYNAMIC_CONFIG_PATH)
             if zc_plan.use_empty_cwd:
                 zc_turn_cwd = zc_static_cwd.acquire_turn_cwd(_zc_manager(), DYNAMIC_CONFIG_PATH)
                 cwd, cwd_invalid = str(zc_turn_cwd.path), False
@@ -7731,7 +7723,7 @@ class Handler(BaseHTTPRequestHandler):
                 "client_retry_budget": parse_retry_budget_header(self.headers),
                 "step_job_id": str(self.headers.get("X-Idempotency-Key") or req.get("step_job_id") or ""),
                 # Эмуляция: модель зовёт инструменты клиента, нативные agy выключены.
-                "agy_mode": "emulate" if emulate_tools else resolve_agy_mode(req),
+                "agy_mode": "emulate" if emulate_tools else resolve_agy_mode(req, zc_active=zc_plan.enabled),
                 "emulate_tools": emulate_tools,
                 "tools": tools,
                 "tools_fp": tools_fp,

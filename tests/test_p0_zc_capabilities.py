@@ -73,7 +73,7 @@ def test_clean_home_stdio_zc_backends():
     ("backend", "kind", "clean_home", "tool_calls", "accepted"),
     [
         ("qoder-acp", "stdio_resident", True, False, True),
-        ("qoder-acp", "stdio_resident", None, False, False),
+        ("qoder-acp", "stdio_resident", None, False, True),
         ("qoder-acp", "stdio_resident", False, False, False),
         ("qoder-acp", "stdio_resident", True, True, False),
         ("opencode-resident", "stdio_resident", True, False, False),

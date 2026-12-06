@@ -1,11 +1,10 @@
 """OpenAI Codex CLI app-server JSON-RPC drivers (legacy & v2 FSM) for resident stdio."""
 
-# pyright: reportAny=false, reportExplicitAny=false
+# pyright: reportAny=false, reportExplicitAny=false, reportUnusedImport=false, reportUnusedCallResult=false, reportUnknownMemberType=false
 
 from __future__ import annotations
 
 import json
-import os
 import threading
 import time
 import weakref
@@ -15,16 +14,13 @@ from typing import Any, ClassVar, Final, cast, override
 
 from core.codex_auth_diagnostics import classify_codex_handshake_failure
 from core.codex_auth_metadata import inspect_codex_auth_status
-from core.codex_zero_canon_slim import enrich_zero_canon_thread_params
+from core.exec_profile_codex_context import encode_codex_v2_turn, prepare_codex_v2_turn, verify_codex_clean_home as _verify_zc_clean_home  # noqa: F401
 from core.stdio_resident.codex_cli_args import append_cli_args as _append_cli_args, build_codex_argv as _build_codex_argv, build_zero_canon_argv as _build_zero_canon_argv, extract_cfg_arg as _extract_cfg_arg, has_flag as _has_flag, is_denied_cfg_key as _is_denied_cfg_key, zero_canon_overrides as _zero_canon_overrides  # noqa: F401  (приватные алиасы для обратной совместимости)
-from core.stdio_resident.codex_fast_flag_store import read_live_fast_flag
 from core.stdio_resident.codex_protocol_fsm import EffectKind, EventKind, ProtocolEffect, ProtocolEvent, ProtocolPhase, ProtocolState, transition
-from core.stdio_resident.codex_service_tier import effective_env_for_service_tier, enrich_service_tier_params
 from core.stdio_resident.codex_std_home import is_codex_std_clean_home_enabled, is_codex_usage_frame_guard_enabled, prepare_codex_std_home
 from core.stdio_resident.codex_usage import codex_v2_effects_to_chunk, extract_codex_legacy_usage
 from core.stdio_resident.protocol_driver import DecodedChunk, DriverCapabilities, StreamJsonDriver
-from core.subbridge_zero_canon import is_zero_canon_profile
-from core.zc_admission import TurnProofRecorder, build_thread_params as _build_thread_params, build_turn_params as _build_turn_params
+from core.zc_admission import TurnProofRecorder, build_thread_params as _build_thread_params, build_turn_params as _build_turn_params  # noqa: F401
 from core.zero_canon_fs import prepare_codex_zero_canon_home
 
 _TERMINAL_STATUSES = frozenset({"completed", "failed", "interrupted"})
@@ -66,22 +62,6 @@ def _legacy_error_text(payload: Mapping[str, Any]) -> tuple[dict[str, Any] | Non
 
 def _is_legacy_terminal(payload: Mapping[str, Any]) -> bool:
     return payload.get("method") == "turn/completed" or ("id" in payload and ("result" in payload or "error" in payload))
-
-
-def _verify_zc_clean_home(ctx: Mapping[str, Any]) -> bool:
-    raw = ctx.get("zero_canon_root")
-    if not (isinstance(raw, str) and raw.strip()):
-        cwd = ctx.get("cwd")
-        raw = cwd if isinstance(cwd, str) and os.path.basename(cwd.rstrip("/\\")).startswith("zc-") else ""
-    p = raw.strip().rstrip("/\\") if isinstance(raw, str) else ""
-    name = os.path.basename(p)
-    if not p or not name.startswith("zc-") or name == "zc-codex-empty-cwd":
-        return False
-    leaf = os.path.join(os.path.realpath(os.path.dirname(p)), name)
-    cdir = os.path.join(leaf, ".codex")
-    cfg, auth = os.path.join(cdir, "config.toml"), os.path.join(cdir, "auth.json")
-    return (os.path.isdir(leaf) and not os.path.islink(leaf) and os.path.isdir(cdir) and not os.path.islink(cdir)
-            and os.path.isfile(cfg) and not os.path.islink(cfg) and not os.path.islink(auth))
 
 
 class CodexAppServerDriver(StreamJsonDriver):
@@ -396,66 +376,11 @@ class CodexAppServerV2Driver(StreamJsonDriver):
 
     @override
     def prepare_turn(self, handle: Any, turn_context: Any, timeout_s: float = 5.0) -> bool:
-        if (bound := self._lookup_handle_state(handle)) is not None:
-            self._tls.ctx = bound
-        elif handle is not None and ((cur := cast(_V2SlotState | None, getattr(self._tls, "ctx", None))) is None or cur.bound_handle is not handle):
-            self._tls.ctx = _V2SlotState(state=ProtocolState())
-        ctx = _mapping(turn_context) or {}
-        profile_raw = ctx.get("review_profile")
-        zc = is_zero_canon_profile(profile_raw) if isinstance(profile_raw, str) and profile_raw.strip() else False
-        self._last_turn_state = None
-        slot = self._ctx()
-        slot.last_turn_proof = None
-        slot.turn_proof = None
-        slot.usage_guard_enabled = is_codex_usage_frame_guard_enabled()
-        if self._state.phase is ProtocolPhase.IDLE:
-            return False
-        if not zc and not self._state.zero_canon and self._state.thread_id is not None and not ctx.get("new_thread"):
-            return True
-        try:
-            ctx_env = _mapping(ctx.get("env"))
-            eff_env = effective_env_for_service_tier(ctx_env)
-            flag_state = read_live_fast_flag(eff_env)
-            tp = enrich_zero_canon_thread_params(_build_thread_params(ctx, zc), zc, env=ctx_env)
-            tp = enrich_service_tier_params(tp, explicit=ctx.get("service_tier"), env=eff_env, flag_state=flag_state)
-            effects = self._apply(ProtocolEvent(EventKind.START_THREAD, tp, flag_state=flag_state))
-            if self._state.phase is ProtocolPhase.FAILED:
-                return False
-            self._send_effects(handle, effects)
-            ok = self._await_phase(handle, ProtocolPhase.THREAD_READY, timeout_s)
-            if zc and ok:
-                rec = TurnProofRecorder(handshake_acked=slot.handshake_acked, clean_home_verified=_verify_zc_clean_home(ctx))
-                rec.record_thread(self._state.thread_id or "", self._state.epoch)
-                slot.turn_proof = rec
-            return ok
-        except Exception:
-            return False
+        return prepare_codex_v2_turn(self, handle, turn_context, timeout_s, is_codex_usage_frame_guard_enabled())
 
     @override
     def encode_turn(self, prompt: str, turn_context: Mapping[str, Any] | None = None) -> bytes:
-        if self._state.thread_id is None:
-            raise ValueError("codex_v2_missing_server_thread_id")
-        self._last_turn_state = None
-        self._ctx().last_turn_proof = None
-        ctx = dict(turn_context or {})
-        profile_raw = ctx.get("review_profile")
-        zc = is_zero_canon_profile(profile_raw) if isinstance(profile_raw, str) and profile_raw.strip() else self._state.zero_canon
-        eff_env = effective_env_for_service_tier(_mapping(ctx.get("env")))
-        flag_state = read_live_fast_flag(eff_env)
-        turn_p = enrich_service_tier_params(
-            _build_turn_params(prompt, ctx, zc),
-            explicit=ctx.get("service_tier"),
-            fallback_model=self._state.requested_model,
-            env=eff_env,
-            flag_state=flag_state,
-        )
-        effects = self._apply(ProtocolEvent(EventKind.START_TURN, turn_p, flag_state=flag_state))
-        if (rec := self._ctx().turn_proof) is not None:
-            rec.turn_epoch = self._state.epoch
-        frame = _first_send_frame(effects)
-        if frame is None or self._state.phase is ProtocolPhase.FAILED:
-            raise RuntimeError(self._state.error_code or "resident_protocol_failed")
-        return frame
+        return encode_codex_v2_turn(self, prompt, turn_context)
 
     def _probe_effects(self, payload: Mapping[str, Any]) -> tuple[ProtocolEffect, ...]:
         if "id" in payload and ("result" in payload or "error" in payload):

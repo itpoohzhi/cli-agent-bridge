@@ -77,19 +77,27 @@ def test_lower_yaml_limit(cap: int, regular: int) -> None:
     ],
 )
 def test_individual_env_overrides(name: str, field: str) -> None:
-    original = StdioPoolConfig(max_slots=8, max_slots_per_principal=2, max_ephemeral_slots=5)
-    result = alignment.align_pool_config("qoder-acp", original, {name: "explicit"})
-    assert getattr(result, field) == getattr(original, field)
+    original = StdioPoolConfig(max_slots=20, max_slots_per_principal=20, max_ephemeral_slots=20)
+    result = alignment.align_pool_config("qoder-acp", original, {name: "20"})
+    caps = {"max_slots": 3, "max_slots_per_principal": 3, "max_ephemeral_slots": 1}
+    assert getattr(result, field) == caps[field]
+    assert (result.max_slots, result.max_slots_per_principal, result.max_ephemeral_slots) == (3, 3, 1)
+    assert result.max_slots + result.max_ephemeral_slots == 4
 
 
 def test_all_overrides_preserve_identity_and_blank_is_unset() -> None:
-    original = StdioPoolConfig()
+    original = StdioPoolConfig(max_slots=2, max_slots_per_principal=2, max_ephemeral_slots=1)
     env = {
-        "BRIDGE_STDIO_MAX_SLOTS": "4",
-        "BRIDGE_STDIO_MAX_SLOTS_PER_PRINCIPAL": "4",
-        "BRIDGE_STDIO_MAX_EPHEMERAL_SLOTS": "2",
+        "BRIDGE_STDIO_MAX_SLOTS": "2",
+        "BRIDGE_STDIO_MAX_SLOTS_PER_PRINCIPAL": "2",
+        "BRIDGE_STDIO_MAX_EPHEMERAL_SLOTS": "1",
     }
     assert alignment.align_pool_config("qoder-acp", original, env) is original
+    high = StdioPoolConfig(max_slots=20, max_slots_per_principal=20, max_ephemeral_slots=20)
+    high_env = dict.fromkeys(env, "20")
+    clamped = alignment.align_pool_config("qoder-acp", high, high_env)
+    assert (clamped.max_slots, clamped.max_slots_per_principal, clamped.max_ephemeral_slots) == (3, 3, 1)
+    assert clamped.max_slots + clamped.max_ephemeral_slots == 4
     assert alignment.align_pool_config(
         "qoder-acp", original, dict.fromkeys(env, " \t"),
     ).max_slots == 3

@@ -11,14 +11,10 @@ quota_rules:
 chains:
   compaction-resilient:
     declared_context_window: 272000
-    disabled_target: "gemini-4-argon"
+    disabled_target: "claude-haiku-5-5"
     preserve_alias_in_response: true
     exhausted_status_code: 429
     candidates:
-      - model: "gemini-4-argon"
-        quota_scope: "agy"
-        cost_class: "subscription"
-        context_window: 1048576
       - model: "claude-haiku-5-5"
         quota_scope: "claude"
         cost_class: "subscription"

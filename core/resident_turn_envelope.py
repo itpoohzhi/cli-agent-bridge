@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+# pyright: reportPrivateUsage=false
+
 import dataclasses
 import hashlib
 import hmac
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final, cast
+from typing import Final, Protocol, cast, override
 
 from core.backend_routing_models import ImageAttachment, Transcript
+from core.exec_profile_types import ExecPlan
 from core.resident_canonical import (
     DEFAULT_SAFE_FWD_ENV_KEYS as DEFAULT_SAFE_FWD_ENV_KEYS,
     _canon_key as _canon_key,
@@ -24,12 +27,93 @@ from core.resident_canonical import (
     thaw_frozen_value as thaw_frozen_value,
     validate_canonical_depth as validate_canonical_depth,
 )
-from core.resident_identity import ResidentIdentity, ResidentRequestError, validate_hmac_secret
+from core.resident_identity import IdentityInputs, ResidentIdentity, ResidentRequestError, resolve_resident_identity, validate_hmac_secret
+from core.subbridge_zero_canon import normalize_review_profile
 from core.stdio_resident.config import suppress_builtin_tools_enabled
 from core.stdio_resident.types import SlotAffinityKey, resolve_slot_profile
 from core.zero_canon_fs import read_gigarc_bool, resolve_hub_dynamic_config
 
 WARM_DELTA_INTEGRITY_FLAG: Final[str] = "BRIDGE_CODEX_WARM_DELTA_INTEGRITY_ENABLED"
+
+
+@dataclass(frozen=True, slots=True)
+class ResidentExecutionTrust:
+    """Внутренний доверенный контекст, не принимаемый из тела запроса."""
+
+    identity: ResidentIdentity | None = None
+    exec_plan: ExecPlan | None = None
+    exec_lease: object | None = field(default=None, repr=False)
+    exec_service: object | None = field(default=None, repr=False)
+
+
+class ResidentIdentityTrust(Protocol):
+    @property
+    def trusted_identity(self) -> ResidentIdentity | ResidentExecutionTrust | None: ...
+    @property
+    def trusted_owner_hash(self) -> object: ...
+    @property
+    def require_auth(self) -> bool: ...
+    @property
+    def protocol(self) -> str: ...
+
+
+def unwrap_resident_trust(
+    trusted: ResidentIdentity | ResidentExecutionTrust | None,
+) -> tuple[ResidentIdentity | None, ExecPlan | None, object | None, object | None]:
+    """Разворачивает только типизированные серверные объекты."""
+    if isinstance(trusted, ResidentExecutionTrust):
+        return trusted.identity, trusted.exec_plan, trusted.exec_lease, trusted.exec_service
+    return trusted if isinstance(trusted, ResidentIdentity) else None, None, None, None
+
+
+def scope_identity_for_exec(identity: ResidentIdentity, exec_plan: ExecPlan | None) -> ResidentIdentity:
+    """Разделяет историю по полномочиям и отключает тёплое переиспользование."""
+    if exec_plan is None or exec_plan.execution_mode != "server":
+        return identity
+    return dataclasses.replace(
+        identity,
+        scoped_session_id=f"{identity.scoped_session_id}|exec:{exec_plan.authorization_scope}",
+        ephemeral=identity.ephemeral or not exec_plan.allow_warm_reuse,
+    )
+
+
+def resolve_exec_cwd(exec_plan: ExecPlan | None, fallback: Callable[[], str]) -> str:
+    """Проверенный серверный cwd имеет приоритет над данными клиента."""
+    if exec_plan is not None and exec_plan.execution_mode == "server":
+        if not exec_plan.canonical_cwd:
+            raise ResidentRequestError(400, "invalid_exec_cwd")
+        return exec_plan.canonical_cwd
+    return fallback()
+
+
+def _identity_text(data: Mapping[str, object], key: str) -> str:
+    value = data.get(key)
+    _fail_if(value is not None and not isinstance(value, str), ResidentRequestError(400, "invalid_request"))
+    return cast(str, value) if value is not None else ""
+
+
+def resolve_chat_identity(data: Mapping[str, object], secret: bytes, trust: ResidentIdentityTrust) -> ResidentIdentity:
+    """Разрешает прежнюю идентичность и добавляет доверенный execution scope."""
+    identity, exec_plan, _, _ = unwrap_resident_trust(trust.trusted_identity)
+    if identity is None:
+        headers = data.get("_headers")
+        identity = resolve_resident_identity(
+            IdentityInputs(
+                request=data,
+                headers=cast(Mapping[str, str], headers) if isinstance(headers, Mapping) else None,
+                extra=data,
+                secret=secret,
+                trusted_principal_hash=trust.trusted_owner_hash,
+                scope=data.get("scope", ""),
+                subagent_id=data.get("subagent_id", ""),
+                review_profile=normalize_review_profile(_identity_text(data, "review_profile")),
+                protocol=trust.protocol,
+                require_auth=bool(trust.require_auth),
+                force_ephemeral=bool(data.get("force_ephemeral", False)),
+                turn_id=_identity_text(data, "turn_id"),
+            )
+        )
+    return scope_identity_for_exec(identity, exec_plan)
 
 
 def is_warm_delta_integrity_enabled(
@@ -70,13 +154,14 @@ class ResidentTurnEnvelope:
     full_prompt: str = ""
     emulate_tools: bool = False
     tool_choice: object = None
-    tool_schemas: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    tool_schemas: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
     images: tuple[ImageAttachment, ...] = ()
     fwd_env: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}), repr=False)
     system_digest: str = ""
     tool_contract_fingerprint: str = ""
     env_digest: str = ""
     slot_profile: str = ""
+    exec_plan: ExecPlan | None = field(default=None, repr=False)
 
     def __post_init__(self, secret: bytes) -> None:
         text_values = (
@@ -88,15 +173,15 @@ class ResidentTurnEnvelope:
             self.full_prompt,
             self.system_digest,
         )
-        _fail_if(not all(isinstance(value, str) for value in text_values), TypeError("resident envelope text fields must be str"))
-        validate_hmac_secret(secret)
+        _fail_if(not all(isinstance(cast(object, value), str) for value in text_values), TypeError("resident envelope text fields must be str"))
+        _ = validate_hmac_secret(secret)
         try:
             fingerprint = compute_tool_contract_fingerprint(
                 self.emulate_tools,
                 self.tool_schemas,
                 self.tool_choice,
             )
-            schemas = cast(Mapping[str, Any], deep_freeze(self.tool_schemas))
+            schemas = cast(Mapping[str, object], deep_freeze(self.tool_schemas))
             choice = deep_freeze(self.tool_choice)
             images = cast(tuple[ImageAttachment, ...], deep_freeze(self.images))
         except ValueError as exc:
@@ -111,11 +196,18 @@ class ResidentTurnEnvelope:
         object.__setattr__(self, "system_digest", _system_digest(self.rpc, self.system_digest))
         object.__setattr__(self, "tool_contract_fingerprint", fingerprint)
         object.__setattr__(self, "env_digest", hmac.new(secret, env_payload, hashlib.sha256).hexdigest()[:32])
-        if not self.slot_profile:
+        self._resolve_slot_profile()
+
+    def _resolve_slot_profile(self) -> None:
+        if self.exec_plan is not None and self.exec_plan.execution_mode == "server":
+            profile = f"exec:{self.exec_plan.effective_profile}:{self.exec_plan.authorization_scope}"
+            object.__setattr__(self, "slot_profile", profile)
+        elif not self.slot_profile:
             suppress = suppress_builtin_tools_enabled() if self.emulate_tools else False
             profile = resolve_slot_profile(self.emulate_tools, suppress)
             object.__setattr__(self, "slot_profile", profile)
 
+    @override
     def __repr__(self) -> str:
         values = ", ".join(
             f"{item.name}={getattr(self, item.name)!r}"

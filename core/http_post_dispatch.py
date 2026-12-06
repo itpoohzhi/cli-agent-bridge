@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+# pyright: reportAny=false, reportExplicitAny=false
+
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from core import manifest_dialect_dispatch as _mdd
+from core.exec_profile_dispatch import apply_exec_plan_to_ctx, authorize_route_execution, bind_managed_execution, cleanup_post_execution, execution_session_id, finalize_route_execution, serve_native_with_exec
 from core.http_post_context import PostRequestContext
 from core.http_post_ingress import begin_post, read_post_request
 from core.http_post_routing import PostRoute, PreparedPostBody, log_route, native_autonomy, native_effort, prepare_post_body, prepare_route_request, resolve_post_route, selected_route_allowed
@@ -30,7 +33,7 @@ def _passthrough(route: PostRoute, adapter: Any, body: PreparedPostBody | None) 
         try:
             host.validate_autonomy_request(route.request.get("autonomy"))
         except host.AutonomyViolation as error:
-            route.reject(400, error.reason, str(error))
+            _ = route.reject(400, error.reason, str(error))
             return
     if route.raw_model != route.model_id and route.alias is None:
         handler._reject(400, "model_not_allowed", "passthrough requires an exact model id")
@@ -43,10 +46,10 @@ def _passthrough(route: PostRoute, adapter: Any, body: PreparedPostBody | None) 
             prepared = _prepare_legacy_passthrough(route, body)
         prepared = _apply_passthrough_transforms(prepared, route, body, adapter)
     except host.EffortValidationError as exc:
-        route.reject(400, "unsupported_reasoning_effort", str(exc))
+        _ = route.reject(400, "unsupported_reasoning_effort", str(exc))
         return
     except ThinkingBudgetConfigError as exc:
-        route.reject(400, "invalid_request", str(exc))
+        _ = route.reject(400, "invalid_request", str(exc))
         return
     except _mdd.ParamDegradedError as exc:
         _mdd.handle_param_degraded(route, exc)
@@ -74,7 +77,7 @@ def _native_parameters(route: PostRoute) -> dict[str, Any] | None:
     if autonomy is None:
         return None
     if route.request.get("reasoning") is not None:
-        route.reject(400, "unsupported_parameter", "reasoning parameter is not supported")
+        _ = route.reject(400, "unsupported_parameter", "reasoning parameter is not supported")
         return None
     return {
         "model": route.model_id,
@@ -93,7 +96,7 @@ def _native_backend(route: PostRoute) -> Any:
     ok, why = (False, "backend_disabled") if adapter is None else adapter.preflight()
     if not ok:
         msg = "canonical launcher is missing or not executable" if why == "launcher_unavailable" else f"backend {route.model['backend']} is unavailable: {why}"
-        route.reject(503, "launcher_unavailable", msg)
+        _ = route.reject(503, "launcher_unavailable", msg)
         return None
     return adapter
 
@@ -107,13 +110,13 @@ def _native_inputs(route: PostRoute, ctx: dict[str, Any]) -> Any:
     try:
         ctx["images"] = host._collect_images(route.request, route.model, ctx["effort"])
     except host.ImageReject as error:
-        route.reject(400, error.reason, f"image rejected: {error.reason}")
+        _ = route.reject(400, error.reason, f"image rejected: {error.reason}")
         return None
     adapter = _native_backend(route)
     if adapter is None:
         return None
     extra = route.request.get("extra_body")
-    extra = extra if isinstance(extra, dict) else {}
+    extra = cast(dict[str, Any], extra) if isinstance(extra, dict) else {}
     ctx["cwd"] = str(extra.get("cwd") or "")
     ctx["fwd_env"] = handler._forwarded_env(extra, route.model_id, route.model_len)
     valid = turn_ids_and_resident_ctx(route, ctx, extra, adapter=adapter)
@@ -125,7 +128,7 @@ def _native_tools(route: PostRoute, ctx: dict[str, Any]) -> list[dict[str, Any]]
     messages = request.get("messages")
     ctx["messages"] = messages if isinstance(messages, list) else []
     raw_tools = request.get("tools")
-    tools = [item for item in raw_tools if isinstance(item, dict)] if isinstance(raw_tools, list) else []
+    tools: list[dict[str, Any]] = [cast(dict[str, Any], item) for item in cast(list[object], raw_tools) if isinstance(item, dict)] if isinstance(raw_tools, list) else []
     ctx["native_payload"] = build_native_turn_payload(request)
     ctx["emulate_tools"] = bool(tools) and not host._tool_choice_none(request.get("tool_choice"))
     ctx["tool_schemas"] = host.build_tool_schemas(raw_tools)
@@ -181,7 +184,7 @@ def _create_turn(route: PostRoute, ctx: dict[str, Any]) -> tuple[Any, bool]:
     handler = route.handler
     return route.host.TURN_MANAGER.create_or_attach_turn(
         model=route.model_id, backend=route.model["backend"], cwd=ctx["cwd"],
-        messages=ctx["messages"], session_id=ctx["raw_key"] if ctx["keyed"] else "",
+        messages=ctx["messages"], session_id=execution_session_id(ctx),
         owner_token_hash=route.host._owner_token_hash(handler),
         requested_turn_id=ctx["requested_turn_id"] or None,
         resume_turn_id=ctx["resume_turn_id"] or None, stream=bool(route.request.get("stream")),
@@ -208,7 +211,7 @@ def _attach_native(route: PostRoute, ctx: dict[str, Any], adapter: Any) -> bool:
         managed.is_subagent = handler._is_subagent_request()
         managed.subagent_id = handler._subagent_id()
     ctx["turn_id"] = managed.turn_id if managed is not None else ""
-    return True
+    return bind_managed_execution(route, ctx)
 
 
 def _serve_native(route: PostRoute, ctx: dict[str, Any]) -> None:
@@ -221,10 +224,7 @@ def _serve_native(route: PostRoute, ctx: dict[str, Any]) -> None:
     log_route(route, "cli")
     turn_ctx = {k: v for k, v in ctx.items() if k not in _NATIVE_SCRATCH}
     serve = partial(handler._serve_sse if ctx["stream"] else handler._serve_json, turn_ctx)
-    if ctx["attached_existing"]:
-        serve()
-    else:
-        handler._serve_resilient(route.model["backend"], serve)
+    serve_native_with_exec(route, ctx, serve)
 
 
 def _run_native_scoped(route: PostRoute, ctx: dict[str, Any], adapter: Any) -> None:
@@ -242,33 +242,29 @@ def dispatch_route(route: PostRoute, body: PreparedPostBody | None = None) -> No
     """Разделяет raw passthrough и CLI, не повторяя исполненный POST."""
     if not selected_route_allowed(route) or not guard_route_payload(route):
         return
-    adapter = route.host.BACKENDS.get(route.model["backend"])
-    if isinstance(adapter, route.host.PassthroughAdapter):
-        _passthrough(route, adapter, body)
-        return
-    ctx = _native_parameters(route)
-    if ctx is None:
-        return
-    adapter = _native_inputs(route, ctx)
-    if adapter is None or not _render_native(route, ctx, adapter):
-        return
+    ctx: dict[str, Any] = {}
     try:
-        _run_native_scoped(route, ctx, adapter)
+        adapter = route.host.BACKENDS.get(route.model["backend"])
+        exec_bound = authorize_route_execution(route, adapter)
+        if exec_bound is None:
+            return
+        if isinstance(adapter, route.host.PassthroughAdapter):
+            _passthrough(route, adapter, body)
+            return
+        ctx = _native_parameters(route) or {}
+        if not ctx:
+            return
+        adapter = _native_inputs(route, ctx)
+        if adapter is None or not apply_exec_plan_to_ctx(route, ctx, exec_bound[0]):
+            return
+        if _render_native(route, ctx, adapter):
+            _run_native_scoped(route, ctx, adapter)
     finally:
-        managed = ctx.get("managed_turn")
-        if managed is not None and not ctx["attached_existing"] and managed.is_active:
-            route.host.TURN_MANAGER.finalize_abandoned_turn(managed)
+        finalize_route_execution(route, ctx)
 
 
 def _cleanup_post(context: PostRequestContext) -> None:
-    handler: Any = context.handler
-    host: Any = context.host
-    handler._active_managed_turn = None
-    try:
-        context.release_body()
-    finally:
-        host._DELIVERY_BUDGET.release(handler._delivery_reserved)
-        handler._delivery_reserved = 0
+    cleanup_post_execution(context)
 
 
 def dispatch_post(context: PostRequestContext) -> None:
