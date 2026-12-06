@@ -6,11 +6,15 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import replace
+from http import HTTPStatus
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
 
+from core import http_post_dispatch as dispatch
+from core.exec_profile_dispatch import apply_exec_plan_to_ctx, bind_managed_execution
 from core.exec_profile_host import is_request_authorized
 from core.exec_profile_http import build_exec_request
 from core.exec_profile_policy import resolve_exec_plan
@@ -19,11 +23,13 @@ from core.http_post_ingress import begin_post
 from tests.test_exec_profile_http import (
     Harness,
     _error,
+    _route,
     _run,
     _wire,
     harness as harness,  # noqa: F401
 )
 from tests.test_exec_profile_internal_wire import _policy
+from tests.test_exec_profile_sessions import plan
 
 
 def _is_master_key(token: str) -> bool:
@@ -101,7 +107,7 @@ def test_hash_is_not_a_bearer(monkeypatch: pytest.MonkeyPatch, harness: Harness)
     harness.host._LOOPBACK_PEERS = ()
     assert begin_post(harness.handler, harness.host) is None
     harness.handler._send.assert_called_once()
-    assert harness.handler._send.call_args.args[0] == 401
+    assert harness.handler._send.call_args.args[0] == HTTPStatus.UNAUTHORIZED
 
 
 @pytest.mark.parametrize(
@@ -215,7 +221,8 @@ def test_secrets_absent_from_public_state_and_errors(
 
     harness.handler._serve_json.side_effect = serve
     _run(harness, _wire(harness, {"model": "test"}, (("X-Exec-Profile", "ro"),)))
-    assert len(captured) == 3
+    expected_entries = 3
+    assert len(captured) == expected_entries
     harness.host._extract_auth_token.return_value = digest
     _run(harness, _wire(harness, {"model": "test"}, (("X-Exec-Profile", "ro"),)))
     output = "".join(captured) + repr(snapshot) + repr(harness.handler._send.call_args) + caplog.text
@@ -229,4 +236,62 @@ def test_undergrant_cannot_be_promoted_by_autonomy() -> None:
     grant = replace(inp.grant, allowed_profiles=frozenset({"ro"}))
     decision = resolve_exec_plan(replace(inp, request=request, grant=grant))
     assert decision.plan is None and decision.reject is not None
-    assert decision.reject.http_status == 403
+    assert decision.reject.http_status == HTTPStatus.FORBIDDEN
+
+
+@pytest.mark.parametrize("headers", [(), (("X-Review-Profile", "Zero-Canon"),), (("X-Subagent-Id", "judge"),)])
+@pytest.mark.parametrize("enabled", ["0", "1"])
+def test_unscoped_request_cannot_attach_managed_exec(
+    monkeypatch: pytest.MonkeyPatch, harness: Harness, headers: tuple[tuple[str, str], ...], enabled: str,
+) -> None:
+    monkeypatch.setenv("BRIDGE_EXEC_PROFILES_ENABLED", enabled)
+    managed = SimpleNamespace(exec_authorization_scope="v1:active", turn_id="managed-turn", is_active=True)
+    harness.host._is_detached_enabled.return_value = True
+    harness.host.TURN_MANAGER.create_or_attach_turn.return_value = managed, True
+    monkeypatch.setattr(dispatch, "_native_parameters", Mock(return_value={
+        "cwd": "", "images": [], "requested_turn_id": "managed-turn", "resume_turn_id": "", "emulate_tools": False,
+    }))
+    _run(harness, _wire(harness, {"model": "test"}, headers))
+    _error(harness, 403, "exec_profile_forbidden")
+    harness.host.TURN_MANAGER.create_or_attach_turn.assert_called_once()
+    assert managed.exec_authorization_scope == "v1:active"
+    harness.load.assert_not_called()
+
+
+@pytest.mark.parametrize("existing,scope,attached,allowed", [
+    ("v1:active", "v1:other", True, False), ("v1:active", "v1:active", True, True),
+    (None, "v1:active", True, False), (None, None, True, True), ("", None, True, True),
+    (None, "v1:new", False, True), (None, None, False, True),
+])
+def test_managed_attach_scope_is_symmetric(
+    harness: Harness, existing: str | None, scope: str | None, attached: bool, allowed: bool,
+) -> None:
+    route = _route(_wire(harness, {"model": "test"}))
+    managed = SimpleNamespace(exec_authorization_scope=existing)
+    ctx = {"managed_turn": managed, "attached_existing": attached, "exec_authorization_scope": scope}
+    assert bind_managed_execution(route, ctx) is allowed
+    assert managed.exec_authorization_scope == (scope if not attached and scope else existing)
+    if not allowed:
+        _error(harness, 403, "exec_profile_forbidden")
+    else:
+        harness.handler._send.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["requested_turn_id", "resume_turn_id"])
+@pytest.mark.parametrize("enabled", ["0", "1"])
+@pytest.mark.parametrize("registered", [False, True])
+def test_unscoped_attach_checks_active_lease(
+    monkeypatch: pytest.MonkeyPatch, harness: Harness, field: str, enabled: str, registered: bool,
+) -> None:
+    monkeypatch.setenv("BRIDGE_EXEC_PROFILES_ENABLED", enabled)
+    lease = harness.service.sessions.acquire(plan())
+    route = _route(_wire(harness, {"model": "test"}))
+    try:
+        assert apply_exec_plan_to_ctx(route, {field: lease.lease_id if registered else "ordinary-turn"}, None) is not registered
+        if registered:
+            _error(harness, 403, "exec_profile_forbidden")
+        else:
+            harness.handler._send.assert_not_called()
+        harness.load.assert_not_called()
+    finally:
+        harness.service.release_lease(lease)

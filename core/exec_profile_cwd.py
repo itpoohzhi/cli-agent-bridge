@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -35,12 +36,7 @@ def close_fd_safely(fd: int | None) -> None:
 
 
 def _valid_path(path: str) -> bool:
-    return (
-        bool(path)
-        and os.path.isabs(path)
-        and "\x00" not in path
-        and ".." not in path.split("/")
-    )
+    return bool(path) and os.path.isabs(path) and "\x00" not in path and ".." not in path.split("/")
 
 
 def _system_path(path: str) -> str:
@@ -75,18 +71,14 @@ def verify_ancestor_chain_safe(path: str) -> bool:
         return False
 
 
-def open_dir_nofollow(
-    base_root: str, relative_parts: Sequence[str]
-) -> tuple[int, tuple[int, int]]:
+def open_dir_nofollow(base_root: str, relative_parts: Sequence[str]) -> tuple[int, tuple[int, int]]:
     """Спускается без симлинков; при успехе передаёт владение конечным fd."""
     fd: int | None = os.open(base_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for part in relative_parts:
             if not part or part in (".", "..") or "/" in part or "\x00" in part:
                 raise ValueError(ERR_INVALID_EXEC_CWD)
-            child_fd = os.open(
-                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
-            )
+            child_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child_fd
         info = os.fstat(fd)
@@ -97,14 +89,65 @@ def open_dir_nofollow(
         close_fd_safely(fd)
 
 
-def _sensitive(path: str, roots: tuple[str, ...]) -> bool:
+def _ancestor_ids(fd: int) -> frozenset[tuple[int, int]]:
+    identities: set[tuple[int, int]] = set()
+    current = os.dup(fd)
+    try:
+        while True:
+            info = os.fstat(current)
+            identity = (info.st_dev, info.st_ino)
+            if identity in identities:
+                return frozenset(identities)
+            identities.add(identity)
+            parent = os.open("..", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
+            os.close(current)
+            current = parent
+    finally:
+        close_fd_safely(current)
+
+
+def _sensitive(path: str, roots: tuple[str, ...], fd: int) -> bool:
+    ancestors = _ancestor_ids(fd)
+    cwd_info = os.fstat(fd)
+    cwd_id = (cwd_info.st_dev, cwd_info.st_ino)
     for root in roots:
         if not _valid_path(root):
             raise ValueError(ERR_INVALID_EXEC_CWD)
         canonical = os.path.realpath(root)
-        if _within(path, canonical) or _within(canonical, path):
+        candidate = path
+        if sys.platform == "darwin":
+            candidate, canonical = candidate.casefold(), canonical.casefold()
+        if _within(candidate, canonical) or _within(canonical, candidate):
             return True
+        try:
+            root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        except FileNotFoundError:
+            continue
+        try:
+            info = os.fstat(root_fd)
+            if (info.st_dev, info.st_ino) in ancestors or cwd_id in _ancestor_ids(root_fd):
+                return True
+        finally:
+            close_fd_safely(root_fd)
     return False
+
+
+def _create_neutral(path: str) -> None:
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in path.strip("/").split("/"):
+            info = os.fstat(fd)
+            if info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
+                raise ValueError(ERR_CWD_OUTSIDE_ROOTS)
+            try:
+                os.mkdir(part, mode=0o700, dir_fd=fd)
+            except FileExistsError:
+                pass
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    finally:
+        close_fd_safely(fd)
 
 
 def _rooted_path(path: str, roots: tuple[str, ...]) -> tuple[str, str]:
@@ -126,11 +169,15 @@ def _resolve_path(check: CwdCheckInput) -> tuple[str, str]:
             raise ValueError(ERR_EXEC_CWD_REQUIRED)
         path = check.default_cwd
         if path is None and check.profile == "ro":
-            path = os.path.expanduser("~/.config/cli-agent-bridge/neutral")
+            path = os.path.expanduser("~/.cache/cli-agent-bridge/neutral")
     if path is None or not _valid_path(path):
         raise ValueError(ERR_INVALID_EXEC_CWD)
     path = _system_path(path)
-    if check.profile in ("coder", "ro") and check.requested_cwd is not None:
+    if check.profile == "ro" and check.requested_cwd is None and check.default_cwd is None:
+        _create_neutral(path)
+    if (check.profile in ("coder", "ro") and check.requested_cwd is not None) or (
+        check.profile == "direct-full" and check.allowed_cwd_roots
+    ):
         return _rooted_path(path, check.allowed_cwd_roots)
     if check.profile not in ("ro", "direct-full"):
         raise ValueError(ERR_INVALID_EXEC_CWD)
@@ -139,14 +186,14 @@ def _resolve_path(check: CwdCheckInput) -> tuple[str, str]:
 
 def _inspect_open(check: CwdCheckInput) -> tuple[str, int, tuple[int, int]]:
     root, path = _resolve_path(check)
-    if _sensitive(os.path.realpath(path), check.sensitive_roots):
-        raise ValueError(ERR_SENSITIVE_CWD)
     if not verify_ancestor_chain_safe(root):
         raise ValueError(ERR_CWD_OUTSIDE_ROOTS)
     relative = os.path.relpath(path, root)
     parts = () if relative == "." else tuple(relative.split("/"))
     fd, identity = open_dir_nofollow(root, parts)
     try:
+        if _sensitive(path, check.sensitive_roots, fd):
+            raise ValueError(ERR_SENSITIVE_CWD)
         if not verify_ancestor_chain_safe(path) or os.path.realpath(path) != path:
             raise ValueError(ERR_CWD_OUTSIDE_ROOTS)
         current = os.stat(path, follow_symlinks=False)
@@ -172,9 +219,7 @@ def inspect_exec_cwd(check: CwdCheckInput, *, keep_dir_fd: bool = False) -> CwdF
             ERR_SENSITIVE_CWD,
         ):
             code = ERR_INVALID_EXEC_CWD
-        return CwdFacts(
-            provided, False, error_code=code, is_sensitive=code == ERR_SENSITIVE_CWD
-        )
+        return CwdFacts(provided, False, error_code=code, is_sensitive=code == ERR_SENSITIVE_CWD)
     except OSError:
         return CwdFacts(provided, False, error_code=ERR_CWD_OUTSIDE_ROOTS)
     if not keep_dir_fd:

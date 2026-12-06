@@ -50,19 +50,7 @@ def test_header_valid_and_absent(profile: str | None) -> None:
 
 @pytest.mark.parametrize(
     "raw",
-    (
-        ("ro", "ro"),
-        ("ro", "coder"),
-        ("standard",),
-        ("",),
-        (" ",),
-        (" coder",),
-        ("coder ",),
-        ("coder\n",),
-        ("ro,coder",),
-        ("CODER",),
-        ("unknown",),
-    ),
+    (("ro", "ro"), ("ro", "coder"), ("standard",), ("",), (" ",), (" coder",), ("coder ",), ("coder\n",), ("ro,coder",), ("CODER",), ("unknown",)),
 )
 def test_invalid_headers_reject(raw: tuple[str, ...]) -> None:
     profile, invalid = parse_exec_profile_header(raw)
@@ -222,6 +210,17 @@ def test_direct_full_needs_no_allowed_roots_and_ro_can_use_neutral_cwd() -> None
         assert decision.plan.canonical_cwd == "/neutral"
 
 
+@pytest.mark.parametrize("roots", (("/repo",), ()))
+def test_direct_full_enforces_explicit_allowed_roots(roots: tuple[str, ...]) -> None:
+    inp = replace(_input("direct-full"), grant=ExecGrant("grant", ALLOWED_EXEC_PROFILES, roots), cwd_facts=CwdFacts(True, True, "/outside", False))
+    decision = resolve_exec_plan(inp)
+    if roots:
+        _reject(decision, "cwd_outside_roots", 400)
+    else:
+        assert decision.allowed and decision.plan is not None
+        assert decision.plan.canonical_cwd == "/outside"
+
+
 @pytest.mark.parametrize("field", ("principal", "grant", "generation", "requested", "effective", "cwd", "fingerprint"))
 def test_scope_partitions_each_authorization_fact(field: str) -> None:
     inp = _input()
@@ -237,7 +236,8 @@ def test_scope_partitions_each_authorization_fact(field: str) -> None:
     }
     original = build_authorization_scope(inp, "coder")
     assert original == build_authorization_scope(inp, "coder")
-    assert original.startswith("v1:") and len(original) == 67
+    expected_length = 67
+    assert original.startswith("v1:") and len(original) == expected_length
     assert build_authorization_scope(variants[field], "ro" if field == "effective" else "coder") != original
 
 
@@ -283,7 +283,7 @@ def test_authorization_precedes_backend_and_narrowing() -> None:
         ({"agent_tools": True}, "zero_canon_capability_forbidden"),
         ({"emulate_tools": True}, "zero_canon_capability_forbidden"),
         ({"autonomy": "high"}, "zero_canon_capability_forbidden"),
-        ({"tools": [{}]}, "zero_canon_tools_forbidden"),
+        ({"tools": [dict[str, object]()]}, "zero_canon_tools_forbidden"),
     ),
 )
 def test_zero_canon_delegates_capability_guard(payload: dict[str, object], code: str) -> None:

@@ -97,8 +97,10 @@ def _mapping(value: object) -> Mapping[str, object]:
     return cast(Mapping[str, object], value) if isinstance(value, Mapping) else {}
 
 
-def _plan(state: _State, payload: Mapping[str, object]) -> ExecPlan | None:
-    plan = payload.get("exec_plan", state.exec_plan)
+def _plan(state: _State, payload: Mapping[str, object], thread: bool) -> ExecPlan | None:
+    if bool(payload.get("zero_canon", state.zero_canon)):
+        return None
+    plan = payload.get("exec_plan") if thread else payload.get("exec_plan", state.exec_plan)
     if plan is not None and not isinstance(plan, ExecPlan):
         raise ValueError("unsupported_exec_profile")
     return plan
@@ -131,7 +133,7 @@ def start_policy[S: _State, E: _Payload, V: _Payload](
             if not effects or effects[0].payload.get("method") != method:
                 return nxt, effects
             try:
-                plan = _plan(state, event.payload)
+                plan = _plan(state, event.payload, thread)
                 frames = tuple(_policy_frame(nxt, effect, plan, thread) for effect in effects)
                 return replace(nxt, exec_plan=plan), frames
             except ValueError:

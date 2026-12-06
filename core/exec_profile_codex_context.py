@@ -70,8 +70,8 @@ def _thread_event(ctx: Mapping[str, Any], zc: bool) -> ProtocolEvent:
     params = enrich_zero_canon_thread_params(build_thread_params(ctx, zc), zc, env=ctx_env)
     params = enrich_service_tier_params(params, explicit=ctx.get("service_tier"), env=eff_env, flag_state=flag_state)
     plan = ctx.get("exec_plan")
+    params["exec_plan"] = plan if (is_server_exec_plan(plan) and not zc) else None
     if is_server_exec_plan(plan) and not zc and isinstance(plan, ExecPlan):
-        params["exec_plan"] = plan
         params["suppress_tools"] = False
         params["cwd"] = plan.canonical_cwd or params.get("cwd")
     return ProtocolEvent(EventKind.START_THREAD, params, flag_state=flag_state)
@@ -88,7 +88,8 @@ def prepare_codex_v2_turn(
     state = driver._state
     if state.phase is ProtocolPhase.IDLE:
         return False
-    if not server_exec and not zc and not state.zero_canon and state.thread_id is not None and not ctx.get("new_thread"):
+    if (not server_exec and not is_server_exec_plan(state.exec_plan)
+            and not zc and not state.zero_canon and state.thread_id is not None and not ctx.get("new_thread")):
         return True
     try:
         effects = driver._apply(_thread_event(ctx, zc))
@@ -119,9 +120,9 @@ def encode_codex_v2_turn(driver: Any, prompt: str, turn_context: Mapping[str, An
         build_turn_params(prompt, ctx, zc), explicit=ctx.get("service_tier"),
         fallback_model=driver._state.requested_model, env=eff_env, flag_state=flag_state,
     )
-    plan = ctx.get("exec_plan", driver._state.exec_plan)
+    plan = ctx.get("exec_plan")
+    params["exec_plan"] = plan if (is_server_exec_plan(plan) and not zc) else None
     if is_server_exec_plan(plan) and not zc:
-        params["exec_plan"] = plan
         params["suppress_tools"] = False
     effects = driver._apply(ProtocolEvent(EventKind.START_TURN, params, flag_state=flag_state))
     if (rec := driver._ctx().turn_proof) is not None:

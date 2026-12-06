@@ -14,9 +14,10 @@ from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any, cast
 
-from core.exec_profile_cwd import CwdCheckInput, close_fd_safely, inspect_exec_cwd
-from core.exec_profile_sessions import ExecTurnLease
+from core.exec_profile_cwd import CwdCheckInput, inspect_exec_cwd
 from core.exec_profile_host import ExecProfileService
+from core.exec_profile_sessions import ExecTurnLease
+from core.exec_profile_types import ExecPlan
 from core.p12_hub_cancel_seam import bind_resident_slot_pgid
 from core.resident_canonical import _fail_if
 from core.resident_history import ResidentHistoryTracker, build_assistant_transcript_item, plan_history_transition
@@ -33,16 +34,12 @@ from core.stdio_resident.runtime_wire import build_turn_deadlines, cancel_driver
 from core.stdio_resident.types import SlotAffinityKey, SlotBinding
 from core.stdio_resident.zero_canon_router import ZeroCanonIsolation, zero_canon_isolation
 from core.subbridge_zero_canon import is_zero_canon_profile
-
 _LOGGER = logging.getLogger(__name__)
-
 def _binding_of(item: Any) -> SlotBinding | None:
     return SlotBinding(item.slot_id, item.generation) if item else None
-
 def _is_keyed_zc(envelope: ResidentTurnEnvelope) -> bool:
     """Keyed Zero-Canon: ZC-профиль + неэфемерная идентичность + kill-switch ON (иначе 100% legacy)."""
     return all((is_zero_canon_profile(envelope.review_profile), not envelope.identity.ephemeral, is_zero_canon_keyed_resident_enabled()))
-
 class ResidentBridgeRuntime:
     """Single-flight session runtime over ResidentProcessPool and ResidentHistoryTracker."""
     def __init__(self, pool: ResidentProcessPool, driver: Any, config: StdioPoolConfig | None = None, *, clock: Callable[[], float] | None = None) -> None:
@@ -91,11 +88,7 @@ class ResidentBridgeRuntime:
                 if not isinstance(lease, ExecTurnLease) or not isinstance(svc, ExecProfileService) or lease.plan != exec_plan or not svc.revalidate_lease(lease):
                     raise PreDispatchResidentError("exec_profile_forbidden", 403)
                 assert exec_plan is not None
-                facts = inspect_exec_cwd(CwdCheckInput("direct-full", exec_plan.canonical_cwd), keep_dir_fd=True)
-                try:
-                    _fail_if(not facts.valid or facts.canonical_cwd != exec_plan.canonical_cwd, PreDispatchResidentError("invalid_exec_cwd", 400))
-                finally:
-                    close_fd_safely(facts.dir_fd)
+                self._check_exec_cwd(exec_plan, svc)
                 turn_ctx["exec_plan"], cwd = exec_plan, exec_plan.canonical_cwd or cwd
             slot, plan = self._acquire_checked_slot(current, committed, affinity_key, (slot_eph, argv, cwd, spawn_env), iso.root if keyed_zc else None)
             turn_ctx["new_thread"] = bool(plan.logical_context_reset)
@@ -108,6 +101,16 @@ class ResidentBridgeRuntime:
             shutil.rmtree(sandbox, ignore_errors=True)
             if keyed_zc and slot is None and iso.root:
                 self._discard_unbound_zc_home(iso.root)
+    @staticmethod
+    def _check_exec_cwd(plan: ExecPlan, svc: ExecProfileService) -> None:
+        snap = svc.load_snapshot()
+        grant = next((g for g in snap.grants.values() if g.grant_id == plan.grant_id), None)
+        roots = grant.allowed_cwd_roots if grant else ()
+        check = CwdCheckInput(plan.effective_profile, plan.canonical_cwd, roots, snap.sensitive_roots)
+        facts = inspect_exec_cwd(check, keep_dir_fd=False)
+        restricted = plan.effective_profile in ("ro", "coder") or bool(roots)
+        if not facts.valid or (restricted and not facts.inside_allowed_roots) or facts.canonical_cwd != plan.canonical_cwd:
+            raise PreDispatchResidentError(facts.error_code or "invalid_exec_cwd", 400)
     def _discard_unbound_zc_home(self, root: str) -> None:
         if callable(discard := getattr(self._pool, "discard_unbound_zc_home", None)):
             _ = discard(root)

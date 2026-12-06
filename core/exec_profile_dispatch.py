@@ -76,17 +76,19 @@ def authorize_route_execution(route: PostRoute, adapter: Any) -> tuple[ExecPlan 
     if rejection is not None:
         reject_exec_error(route.handler, rejection.http_status, rejection.code, rejection.reason)
         return None
-    assert plan is not None
+    if plan is None:
+        reject_exec_error(route.handler, 403, ERR_EXEC_PROFILE_FORBIDDEN, "execution plan is missing")
+        return None
     try:
         lease = service.acquire_lease(plan)
     except ExecBusyError:
         reject_exec_error(route.handler, 503, ERR_EXEC_BUSY, "execution capacity is busy")
-        return None
     except RuntimeError:
         reject_exec_error(route.handler, 403, ERR_EXEC_PROFILE_FORBIDDEN, "execution lease revoked")
-        return None
-    route.handler._exec_plan, route.handler._exec_lease = plan, lease
-    return plan, lease
+    else:
+        route.handler._exec_plan, route.handler._exec_lease = plan, lease
+        return plan, lease
+    return None
 
 
 def _attach_scope_matches(route: PostRoute, turn_id: str, scope: str) -> bool:
@@ -100,9 +102,23 @@ def _attach_scope_matches(route: PostRoute, turn_id: str, scope: str) -> bool:
     return getattr(turn, "exec_authorization_scope", None) == scope
 
 
+def _unscoped_attach_allowed(route: PostRoute, ctx: dict[str, Any]) -> bool:
+    """Не позволяет обычному запросу использовать зарегистрированный exec lease."""
+    service = get_exec_service(route.handler)
+    if service is None:
+        return True
+    turn_ids = (ctx.get("requested_turn_id"), ctx.get("resume_turn_id"))
+    if any(lease_id in turn_ids for lease_id, _, _ in service.sessions.active_leases_snapshot()):
+        reject_exec_error(route.handler, 403, ERR_EXEC_PROFILE_FORBIDDEN, "turn attach scope mismatch")
+        return False
+    return True
+
+
 def apply_exec_plan_to_ctx(route: PostRoute, ctx: dict[str, Any], plan: ExecPlan | None) -> bool:
     """Заменяет клиентский cwd каноническим и закрывает чужое attach."""
-    if plan is None or plan.execution_mode != "server":
+    if plan is None:
+        return _unscoped_attach_allowed(route, ctx)
+    if plan.execution_mode != "server":
         return True
     ctx["cwd"] = plan.canonical_cwd or ""
     for key in ("requested_turn_id", "resume_turn_id"):
@@ -117,14 +133,16 @@ def apply_exec_plan_to_ctx(route: PostRoute, ctx: dict[str, Any], plan: ExecPlan
 
 def bind_managed_execution(route: PostRoute, ctx: dict[str, Any]) -> bool:
     """Повторяет проверку после атомарного create/attach менеджера."""
-    scope = ctx.get("exec_authorization_scope")
     managed = ctx.get("managed_turn")
-    if not scope or managed is None:
+    if managed is None:
         return True
-    if ctx["attached_existing"] and getattr(managed, "exec_authorization_scope", None) != scope:
+    scope: str | None = ctx.get("exec_authorization_scope") or None
+    existing_scope: str | None = getattr(managed, "exec_authorization_scope", None) or None
+    if ctx.get("attached_existing") and existing_scope != scope:
         reject_exec_error(route.handler, 403, ERR_EXEC_PROFILE_FORBIDDEN, "turn attach scope mismatch")
         return False
-    managed.exec_authorization_scope = scope
+    if not ctx.get("attached_existing") and scope:
+        managed.exec_authorization_scope = scope
     return True
 
 

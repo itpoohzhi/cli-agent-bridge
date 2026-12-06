@@ -135,10 +135,16 @@ def _check_cwd(inp: ExecPolicyInput, effective: str) -> ExecDecision | None:
         return _deny(ERR_SENSITIVE_CWD)
     if not facts.valid:
         return _deny(facts.error_code or ERR_INVALID_EXEC_CWD)
+    return _check_cwd_location(inp, effective)
+
+
+def _check_cwd_location(inp: ExecPolicyInput, effective: str) -> ExecDecision | None:
+    facts = inp.cwd_facts
+    assert facts is not None
     if facts.canonical_cwd is None or not facts.canonical_cwd:
         return _deny(ERR_INVALID_EXEC_CWD)
     if (
-        effective in ("coder", "ro")
+        (effective in ("coder", "ro") or (inp.grant is not None and bool(inp.grant.allowed_cwd_roots)))
         and facts.provided
         and not facts.inside_allowed_roots
     ):
@@ -194,7 +200,7 @@ def resolve_exec_plan(inp: ExecPolicyInput) -> ExecDecision:
     return _resolve_explicit(inp)
 
 
-def _resolve_explicit(inp: ExecPolicyInput) -> ExecDecision:
+def _check_authorization(inp: ExecPolicyInput) -> ExecDecision | None:
     request = inp.request
     if request.requested_profile not in ALLOWED_EXEC_PROFILES:
         return _deny(ERR_INVALID_EXEC_PROFILE)
@@ -208,8 +214,15 @@ def _resolve_explicit(inp: ExecPolicyInput) -> ExecDecision:
         or request.requested_profile not in inp.grant.allowed_profiles
     ):
         return _deny(ERR_EXEC_PROFILE_FORBIDDEN, 403)
+    return None
+
+
+def _resolve_explicit(inp: ExecPolicyInput) -> ExecDecision:
+    rejection = _check_authorization(inp)
+    if rejection is not None:
+        return rejection
     effective = _effective_profile(inp)
-    if request.has_client_tools:
+    if inp.request.has_client_tools:
         return _deny(ERR_EXEC_TOOLS_CONFLICT)
     rejection = _check_backend(inp, effective)
     if rejection is not None:
