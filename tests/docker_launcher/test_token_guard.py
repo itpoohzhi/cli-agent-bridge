@@ -278,3 +278,21 @@ def test_check_slot_does_not_create_snapshot_or_popen(
     )
     tg.check_slot(cfg, "slot_check")
     assert list(snap_root.iterdir()) == []
+    alias = slot_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    (target := alias.readlink(), alias.unlink(), alias.write_text(""), alias.chmod(0o600))
+    for bad in (slot_home.name, ".", "..", "a/b"):
+        with pytest.raises(ValueError, match="SLOT_UNSAFE"):
+            tg.check_slot(__import__("types").SimpleNamespace(slots_dir=slot_home.parent), bad)
+    (alias.unlink(), alias.symlink_to(target))
+    d = snap_root / "snap-999999-w"
+    (d.mkdir(0o700), (d / ".lock").write_text(""), (d / ".lock").chmod(0o622))
+    tg.sweep_stale(snap_root)
+    assert d.exists()
+    ((d / ".lock").unlink(), d.rmdir())
+    closed, os = [], __import__("os")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "close", lambda fd, close=os.close: (closed.append(fd), close(fd))[1])
+        patch.setattr(__import__("pathlib").Path, "open", lambda *a, **k: (_ for _ in ()).throw(OSError("disk")))
+        with pytest.raises(OSError, match="disk"):
+            tg.create_snapshot(slot_home, snap_root)
+    assert closed and list(snap_root.iterdir()) == []

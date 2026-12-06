@@ -264,3 +264,33 @@ def test_held_flock_returns_75_and_leaves_dst_untouched(tmp_path: Path) -> None:
     assert proc.returncode == 75
     assert dst.read_bytes() == orig_bytes
     assert dst.stat().st_ino == orig_ino
+
+
+def test_directory_fd_rejects_foreign_owner(tmp_path, monkeypatch):
+    import os
+    import stat
+    from contextlib import ExitStack
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from agy_docker import slot_publish
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "other_home")
+    monkeypatch.setattr(
+        os, "fstat", lambda _fd: SimpleNamespace(
+            st_mode=stat.S_IFDIR | 0o700, st_uid=os.getuid() + 1, st_size=0
+        )
+    )
+    with ExitStack() as stack, pytest.raises(slot_publish.PublishError) as exc:
+        slot_publish.directory_fd(stack, tmp_path)
+    assert exc.value.status == 74
+
+
+def test_publish_rejects_fifo_lock(tmp_path):
+    import os
+
+    state_dir = tmp_path
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.write_bytes(b"payload")
+    os.mkfifo(state_dir / ".lock", 0o600)
+    proc = _run_publish(state_dir, ["--src", str(src), "--dst", str(dst)])
+    assert proc.returncode == 74

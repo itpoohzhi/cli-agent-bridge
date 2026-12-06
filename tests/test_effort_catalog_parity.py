@@ -103,3 +103,44 @@ def test_effort_catalog_parity_rejects_string_false():
 
     with pytest.raises((AssertionError, TypeError, ValueError)):
         _assert_model_parity(fleet_item, agy_item)
+
+
+def test_dynamic_config_model_default_effort(tmp_path):
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(
+        '{"default_efforts": {"m1": "high"}, "default_effort": "low"}',
+        encoding="utf-8",
+    )
+
+    assert _effort.apply_request_effort(
+        {},
+        "m1",
+        {"efforts": ["low", "high"], "default_effort": "low"},
+        dynamic_config_path=cfg,
+    ) == ("high", "default", None)
+
+
+def test_log_fields_empty_mapping():
+    assert _effort.log_fields({}) == ""
+
+
+def test_response_headers_mapping_and_disabled_headers(monkeypatch):
+    monkeypatch.setenv("AGY_BRIDGE_EXPOSE_EFFORT_HEADERS", "1")
+    out = _effort.build_effort_outcome(
+        "high", logical="high", source="request", cli_supported=True
+    )
+
+    assert _effort.response_headers({"outcome": out}) == {
+        "X-Effort-Requested": "high",
+        "X-Effort-Effective": "high",
+        "X-Effort-Stripped": "false",
+        "X-Effort-Degraded": "false",
+    }
+    assert _effort.response_headers({}) == {}
+    monkeypatch.delenv("AGY_BRIDGE_EXPOSE_EFFORT_HEADERS", raising=False)
+    assert _effort.response_headers(
+        {"outcome": out, "expose_effort_headers": False}
+    ) == {}
+
+    monkeypatch.setenv("AGY_BRIDGE_EXPOSE_EFFORT_HEADERS", "0")
+    assert _effort.response_headers({"outcome": out}) == {}
