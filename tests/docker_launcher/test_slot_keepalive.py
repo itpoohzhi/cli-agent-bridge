@@ -15,14 +15,13 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "bridges" / "agy-bridge" / "docker_launcher"))
 keepalive = importlib.import_module("agy_docker.slot_keepalive")
 launch = importlib.import_module("agy_docker.launch")
+oauth_client = importlib.import_module("agy_docker.oauth_client")
 KeepaliveStatus, TOKEN_NAME = keepalive.KeepaliveStatus, keepalive.TOKEN_NAME
 NOW, SLOT = 1_800_000_000.0, "slot-a"
 
 
 def token(remaining=7200, access="original"):
-    return {"access_token": access, "refresh_token": "refresh-secret",
-            "client_id": "test-client", "client_secret": "client-secret",
-            "token_type": "Bearer", "expiry": NOW + remaining}
+    return {"access_token": access, "refresh_token": "refresh-secret", "client_id": "test-client", "client_secret": "client-secret", "token_type": "Bearer", "expiry": NOW + remaining}
 
 
 def write_json(path, value):
@@ -39,9 +38,7 @@ def mode(path):
 
 
 def snapshot(directory):
-    return {str(path.relative_to(directory)): (path.stat().st_mtime_ns,
-        mode(path), path.read_bytes() if path.is_file() else None)
-        for path in [directory, *sorted(directory.rglob("*"))]}
+    return {str(path.relative_to(directory)): (path.stat().st_mtime_ns, mode(path), path.read_bytes() if path.is_file() else None) for path in [directory, *sorted(directory.rglob("*"))]}
 
 
 def write_host(path, value):
@@ -51,14 +48,11 @@ def write_host(path, value):
 
 
 def assert_mounts(slot_home, cwd, overlay):
-    cfg = SimpleNamespace(docker_bin="docker", container_home="/home/agy", tmpfs_size="64m",
-                          network="none", use_proxy=False, image="agy:test")
-    decision = SimpleNamespace(slot_home=slot_home, effective_cwd=cwd, mounts=(),
-                               identity=SimpleNamespace(slot=SLOT, digest="test"))
+    cfg = SimpleNamespace(docker_bin="docker", container_home="/home/agy", tmpfs_size="64m", network="none", use_proxy=False, image="agy:test")
+    decision = SimpleNamespace(slot_home=slot_home, effective_cwd=cwd, mounts=(), identity=SimpleNamespace(slot=SLOT, digest="test"))
     argv = launch.build_docker_argv(cfg, decision, "agy-test", ["--version"], container_gemini_dir=overlay)
     mounts = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--mount"]
-    assert (f"type=bind,src={slot_home},dst={cfg.container_home},readonly" in mounts
-            and f"type=bind,src={overlay},dst={cfg.container_home}/.gemini" in mounts)
+    assert f"type=bind,src={slot_home},dst={cfg.container_home},readonly" in mounts and f"type=bind,src={overlay},dst={cfg.container_home}/.gemini" in mounts
 
 
 @pytest.fixture
@@ -70,10 +64,8 @@ def setup(tmp_path):
     host.chmod(0o400)
     write_json(target, token())
     refresh = Mock(return_value={"access_token": "renewed", "expires_in": 7200, "token_type": "Bearer"})
-    ensure = partial(keepalive.ensure_slot_token_fresh, SLOT, home, auth_root=root,
-                     refresh_fn=refresh, now_fn=lambda: NOW)
-    return SimpleNamespace(root=root, home=home, target=target, host=host, profiles=root / "profiles",
-                           backup=target.with_name(f"{TOKEN_NAME}.bak"), refresh=refresh, ensure=ensure)
+    ensure = partial(keepalive.ensure_slot_token_fresh, SLOT, home, auth_root=root, refresh_fn=refresh, now_fn=lambda: NOW)
+    return SimpleNamespace(root=root, home=home, target=target, host=host, profiles=root / "profiles", backup=target.with_name(f"{TOKEN_NAME}.bak"), refresh=refresh, ensure=ensure)
 
 
 def test_inactive_fresh_token_does_not_refresh_or_write_profiles(setup):
@@ -83,8 +75,7 @@ def test_inactive_fresh_token_does_not_refresh_or_write_profiles(setup):
     result = setup.ensure()
     assert result.status == KeepaliveStatus.FRESH and result.token_path == setup.target
     setup.refresh.assert_not_called()
-    assert (setup.target.read_bytes() == target_before and setup.target.stat().st_mtime_ns == target_mtime
-            and not setup.backup.exists() and snapshot(setup.profiles) == profiles_before)
+    assert (setup.target.read_bytes() == target_before and setup.target.stat().st_mtime_ns == target_mtime and not setup.backup.exists() and snapshot(setup.profiles) == profiles_before)
 
 
 @pytest.mark.parametrize("remaining", [3000, 0, -1])
@@ -105,16 +96,14 @@ def test_inactive_refresh_is_atomic_and_preserves_profiles(setup, monkeypatch, r
     assert result.status == KeepaliveStatus.REFRESHED and result.expiry_epoch == NOW + 7200
     setup.refresh.assert_called_once_with("refresh-secret", client_id="test-client", client_secret="client-secret")
     assert (replacements == [setup.backup, setup.target] and read_json(setup.backup) == original
-            and read_json(setup.target)["access_token"] == "renewed" and mode(setup.backup) == mode(setup.target) == 0o600
-            and snapshot(setup.profiles) == profiles_before)
+            and read_json(setup.target)["access_token"] == "renewed" and mode(setup.backup) == mode(setup.target) == 0o600 and snapshot(setup.profiles) == profiles_before)
 
 
 def test_corrupt_slot_recovers_from_backup_before_host_profile(setup):
     setup.target.write_text("{broken", encoding="utf-8")
     backup, profiles_before = token(access="backup"), snapshot(setup.profiles)
     write_json(setup.backup, backup)
-    assert (setup.ensure().status == KeepaliveStatus.FRESH
-            and read_json(setup.target) == backup and mode(setup.target) == 0o600)
+    assert setup.ensure().status == KeepaliveStatus.FRESH and read_json(setup.target) == backup and mode(setup.target) == 0o600
     setup.refresh.assert_not_called()
     assert snapshot(setup.profiles) == profiles_before
 
@@ -129,13 +118,10 @@ def test_corrupt_slot_recovers_expired_read_only_host_token(setup, backup_state)
     profiles_before = snapshot(setup.profiles)
     assert setup.ensure().status == KeepaliveStatus.REFRESHED
     setup.refresh.assert_called_once_with("refresh-secret", client_id="test-client", client_secret="client-secret")
-    assert (read_json(setup.backup) == expired and read_json(setup.target)["access_token"] == "renewed"
-            and mode(setup.backup) == mode(setup.target) == 0o600
-            and snapshot(setup.profiles) == profiles_before)
+    assert (read_json(setup.backup) == expired and read_json(setup.target)["access_token"] == "renewed" and mode(setup.backup) == mode(setup.target) == 0o600 and snapshot(setup.profiles) == profiles_before)
 
 
-@pytest.mark.parametrize(("remaining", "expected", "reason"), [
-    (7200, KeepaliveStatus.SYNCED, ""), (-1, KeepaliveStatus.ERROR, "owned_by_host_active_id")])
+@pytest.mark.parametrize(("remaining", "expected", "reason"), [(7200, KeepaliveStatus.SYNCED, ""), (-1, KeepaliveStatus.ERROR, "owned_by_host_active_id")])
 def test_active_slot_uses_host_without_refreshing(setup, remaining, expected, reason):
     write_json(setup.root / "state.json", {"active_id": SLOT})
     host_token = token(remaining, access="host-owned")
@@ -159,40 +145,31 @@ def test_missing_state_requires_explicit_opt_in(setup, allow_missing):
     result = setup.ensure(allow_missing_state=allow_missing)
     assert snapshot(setup.profiles) == profiles_before
     if allow_missing:
-        assert (result.status == KeepaliveStatus.REFRESHED
-                and read_json(setup.target)["access_token"] == "renewed"
-                and mode(setup.backup) == mode(setup.target) == 0o600)
+        assert result.status == KeepaliveStatus.REFRESHED and read_json(setup.target)["access_token"] == "renewed" and mode(setup.backup) == mode(setup.target) == 0o600
         setup.refresh.assert_called_once()
     else:
-        assert (result.status == KeepaliveStatus.ERROR and result.reason == "active_id_unknown"
-                and setup.target.read_bytes() == target_before)
+        assert result.status == KeepaliveStatus.ERROR and result.reason == "active_id_unknown" and setup.target.read_bytes() == target_before
         setup.refresh.assert_not_called()
 
 
 def test_container_directory_has_private_sanitized_token(setup, tmp_path):
-    original, profiles_before = read_json(setup.target), snapshot(setup.profiles)
-    target_before = setup.target.read_bytes()
+    original, profiles_before, target_before = read_json(setup.target), snapshot(setup.profiles), setup.target.read_bytes()
     directory = keepalive.prepare_container_gemini_dir(setup.home, parent_dir=tmp_path)
-    assert (directory.parent == tmp_path and directory != setup.target.parent
-            and mode(directory) == 0o700 and mode(directory / TOKEN_NAME) == 0o600)
+    assert directory.parent == tmp_path and directory != setup.target.parent and mode(directory) == 0o700 and mode(directory / TOKEN_NAME) == 0o600
     exported = read_json(directory / TOKEN_NAME)
     for key in ("access_token", "token_type", "expiry"):
         assert exported[key] == original[key]
-    assert ("refresh_token" not in exported and "client_secret" not in exported
-            and setup.target.read_bytes() == target_before and snapshot(setup.profiles) == profiles_before)
+    assert ("refresh_token" not in exported and "client_secret" not in exported and setup.target.read_bytes() == target_before and snapshot(setup.profiles) == profiles_before)
     setup.refresh.assert_not_called()
 
 
 def test_nested_container_export_excludes_secrets_at_both_levels(setup, tmp_path):
-    original = {"auth_method": "oauth", "id_token_email": "u@example.com",
-                "refresh_token": "outer-refresh", "client_secret": "outer-secret",
-                "arbitrary": {"refresh_token": "hidden-refresh", "client_secret": "hidden-secret"},
-                "token": token(access="nested-access")}
+    original = {"auth_method": "oauth", "id_token_email": "u@example.com", "refresh_token": "outer-refresh", "client_secret": "outer-secret",
+                "arbitrary": {"refresh_token": "hidden-refresh", "client_secret": "hidden-secret"}, "token": token(access="nested-access")}
     write_json(setup.target, original)
     directory = keepalive.prepare_container_gemini_dir(setup.home, parent_dir=tmp_path)
     exported = read_json(directory / TOKEN_NAME)
-    assert exported == {"auth_method": "oauth", "id_token_email": "u@example.com",
-                        "token": {"access_token": "nested-access", "token_type": "Bearer", "expiry": NOW + 7200}}
+    assert exported == {"auth_method": "oauth", "id_token_email": "u@example.com", "token": {"access_token": "nested-access", "token_type": "Bearer", "expiry": NOW + 7200}}
     for value in (exported, exported["token"]):
         assert "refresh_token" not in value and "client_secret" not in value
 
@@ -211,12 +188,10 @@ def test_keepalive_off_flags_still_mask_backup_refresh_token(tmp_path, flag):
     write_json(backup, {"refresh_token": "SECRET-BAK-REFRESH"})
     overlay = launch._prepare_slot_gemini(SimpleNamespace(slot_home=slot_home), {flag: "1"})
     try:
-        assert (overlay is not None and overlay.is_dir()
-                and overlay.resolve() != backup.parent.resolve() and mode(overlay) == 0o700
+        assert (overlay is not None and overlay.is_dir() and overlay.resolve() != backup.parent.resolve() and mode(overlay) == 0o700
                 and not (slot_home / ".gemini" / TOKEN_NAME).exists()
                 and not (overlay / backup.name).exists() and list(overlay.iterdir()) == [])
-        assert all(b"SECRET-BAK-REFRESH" not in path.read_bytes()
-                   for path in overlay.rglob("*") if path.is_file())
+        assert all(b"SECRET-BAK-REFRESH" not in path.read_bytes() for path in overlay.rglob("*") if path.is_file())
         assert_mounts(slot_home, tmp_path, overlay)
         assert read_json(backup)["refresh_token"] == "SECRET-BAK-REFRESH"
     finally:
@@ -242,10 +217,8 @@ def test_default_auth_root_and_environment_overrides(setup, tmp_path, monkeypatc
 
 @pytest.mark.parametrize("expired", [False, True])
 def test_nested_wrapper_validation_keepalive_and_export(setup, tmp_path, expired):
-    token_inner = {"access_token": "tok", "expiry": "2099-01-01T00:00:00Z",
-                   "refresh_token": "ref", "token_type": "Bearer", "expires_in": 123}
-    original = {"auth_method": "oauth", "id_token_email": "u@example.com", "token": token_inner}
-    tok_path = tmp_path / "tok.json"
+    token_inner = {"access_token": "tok", "expiry": "2099-01-01T00:00:00Z", "refresh_token": "ref", "token_type": "Bearer", "expires_in": 123}
+    original, tok_path = {"auth_method": "oauth", "id_token_email": "u@example.com", "token": token_inner}, tmp_path / "tok.json"
     write_json(tok_path, original)
     assert keepalive._valid_token(tok_path) == original
     updated = {**original, "token": {**token_inner, "expiry": "2000-01-01T00:00:00Z"}} if expired else original
@@ -290,10 +263,35 @@ def test_expiry_validation_and_naive_utc(setup, monkeypatch, expiry):
 
 
 def test_millisecond_expiry_and_token_type_fallback(setup):
-    value = {key: item for key, item in token().items() if key != "expiry"}
-    write_json(setup.target, {**value, "expiry_date": (NOW + 7200) * 1000})
+    write_json(setup.target, {**{k: v for k, v in token().items() if k != "expiry"}, "expiry_date": (NOW + 7200) * 1000})
     assert setup.ensure().expiry_epoch == NOW + 7200
     setup.refresh.assert_not_called()
     write_json(setup.target, {**token(-1), "token_type": "Custom"})
     setup.refresh.return_value = {"access_token": "renewed", "expires_in": 7200}
     assert setup.ensure().status == KeepaliveStatus.REFRESHED and read_json(setup.target)["token_type"] == "Custom"
+
+
+def test_real_home_ignores_container_home(setup, tmp_path, monkeypatch):
+    real_root = tmp_path / "real-home"
+    monkeypatch.setenv("HOME", "/tmp/zc-test")
+    for name in ("AGY_REAL_HOME", "AGY_AUTH_ROOT", "ANTIGRAVITY_ACCOUNT_SWITCH_STATE_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(oauth_client, "_real_home", lambda _env: real_root)
+    monkeypatch.setattr(keepalive, "_real_home", lambda _env: real_root)
+    root = real_root / ".config/antigravity-account-switch"
+    write_json(root / "state.json", {"active_id": SLOT})
+    write_json(root / "profiles" / SLOT / "token.json", token(access="real-host"))
+    assert oauth_client.resolve_oauth_client({}, real_home=real_root) == oauth_client.resolve_oauth_client({})
+    result = keepalive.ensure_slot_token_fresh(SLOT, setup.home, real_home=real_root, refresh_fn=setup.refresh, now_fn=lambda: NOW)
+    assert result.status == KeepaliveStatus.SYNCED
+    assert read_json(setup.target) == token(access="real-host")
+    setup.refresh.assert_not_called()
+
+
+def test_sanitize_token_bytes_strips_outer_and_nested_secrets():
+    original = {"auth_method": "oauth", "id_token_email": "u@example.com", "refresh_token": "outer-refresh",
+                "client_secret": "outer-secret", "token": token(access="nested-access")}
+    sanitized = keepalive.sanitize_token_bytes(json.dumps(original).encode("utf-8"))
+    assert json.loads(sanitized) == {"auth_method": "oauth", "id_token_email": "u@example.com",
+                                   "token": {"access_token": "nested-access", "token_type": "Bearer", "expiry": NOW + 7200}}
+    assert b"refresh_token" not in sanitized and b"client_secret" not in sanitized

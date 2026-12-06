@@ -1,5 +1,4 @@
 """Hardened docker launch with independent policy re-check and bounded cleanup."""
-
 from __future__ import annotations
 
 import os
@@ -16,9 +15,9 @@ from typing import Any
 
 from . import token_guard
 from .cleanup import make_container_name, remove_container_bounded
-from .contracts import DecisionKind, DockerConfig, MountSpec, PolicyDecision, load_docker_config
+from .contracts import DecisionKind, DockerConfig, MountSpec, PolicyDecision, _real_home, load_docker_config
 from .policy import evaluate_policy
-from .slot_keepalive import KeepaliveStatus, ensure_slot_token_fresh, prepare_container_gemini_dir
+from .slot_keepalive import KeepaliveStatus, ensure_slot_token_fresh, prepare_container_gemini_dir, sanitize_token_bytes
 
 type _PrevHandler = Callable[[int, FrameType | None], None] | int | signal.Handlers | None
 _UNSAFE_PATH_CHARS = (",", '"', "\n", "\r", "\x00")
@@ -111,7 +110,6 @@ def _install_handlers(cfg: DockerConfig, proc_box: list[subprocess.Popen[bytes] 
         if proc is not None and proc.poll() is None:
             proc.terminate()
         _ = remove_container_bounded(cfg.docker_bin, name, timeout_s=cfg.cleanup_timeout_s, retry_interval_s=cfg.cleanup_retry_interval_s)
-
     previous: dict[int, _PrevHandler] = {}
     for sig in (signal.SIGTERM, signal.SIGINT):
         previous[sig] = signal.signal(sig, handler)
@@ -173,7 +171,7 @@ def _prepare_guard(cfg: DockerConfig, decision: PolicyDecision, eff_env: Mapping
         snap_root.mkdir(parents=True, exist_ok=True)
         snap_root.chmod(0o700)
         rw = eff_env.get("AGY_DOCKER_TOKEN_SNAPSHOT_RW") == "1"
-        return token_guard.create_snapshot(decision.slot_home, snap_root, snapshot_rw=rw), 0
+        return token_guard.create_snapshot(decision.slot_home, snap_root, snapshot_rw=rw, sanitize_fn=sanitize_token_bytes), 0
     except ValueError as exc:
         _ = sys.stderr.write(f"agy-docker-launcher REFUSE: {exc}\n")
         return None, 78
@@ -182,18 +180,16 @@ def _prepare_guard(cfg: DockerConfig, decision: PolicyDecision, eff_env: Mapping
         return None, 74
 
 
-def _prepare_slot_gemini(decision: PolicyDecision, env: Mapping[str, str]) -> Path | None:
+def _prepare_slot_gemini(decision: PolicyDecision, env: Mapping[str, str], real_home: Path | None = None) -> Path | None:
     slot_home = decision.slot_home
     if slot_home is None:
         return None
+    home = real_home if real_home is not None else _real_home(env)
     skip = env.get("AGY_DOCKER_SKIP_KEEPALIVE") == "1" or env.get("AGY_DOCKER_KEEPALIVE_OFF") == "1"
     if not skip:
         raw_root = env.get("ANTIGRAVITY_ACCOUNT_SWITCH_STATE_DIR", "").strip() or env.get("AGY_AUTH_ROOT", "").strip()
-        auth_root = Path(raw_root) if raw_root else (
-            Path(env.get("AGY_REAL_HOME") or env.get("HOME") or Path.home())
-            / ".config" / "antigravity-account-switch"
-        )
-        res = ensure_slot_token_fresh(decision.identity.slot, slot_home, threshold_s=3000.0, auth_root=auth_root)
+        auth_root = Path(raw_root) if raw_root else home / ".config" / "antigravity-account-switch"
+        res = ensure_slot_token_fresh(decision.identity.slot, slot_home, threshold_s=3000.0, auth_root=auth_root, real_home=home)
         if res.status is KeepaliveStatus.ERROR:
             raise ValueError(f"slot keepalive failed: {res.reason}")
     if skip and not (slot_home / ".gemini" / "jetski-standalone-oauth-token").exists():
@@ -227,7 +223,7 @@ def run_launcher(argv: Sequence[str], *, cwd: Path | None = None, env: Mapping[s
     container_gemini_dir: Path | None = None
     try:
         try:
-            container_gemini_dir = _prepare_slot_gemini(decision, eff_env)
+            container_gemini_dir = _prepare_slot_gemini(decision, eff_env, cfg.real_home)
         except (OSError, ValueError) as exc:
             _ = sys.stderr.write(f"agy-docker-launcher REFUSE: {exc}\n")
             return 75

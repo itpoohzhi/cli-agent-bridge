@@ -15,6 +15,7 @@ import pytest
 from docker_launcher.agy_docker import cleanup, contracts, launch, policy, selection
 from docker_launcher.agy_docker.contracts import DecisionKind, load_docker_config
 from docker_launcher.agy_docker.policy import evaluate_policy
+from docker_launcher.agy_docker.slot_keepalive import sanitize_token_bytes
 
 _REAL_POPEN = subprocess.Popen
 SLOT = "slot-a"
@@ -224,7 +225,7 @@ def test_launcher_normal_exit_zero(tmp_path: Path, monkeypatch) -> None:
         alias = Path(overlay["src"]) / "antigravity-cli/antigravity-oauth-token"
         assert alias.is_symlink() and os.readlink(alias) == "../jetski-standalone-oauth-token"
         snapshot = next(m for m in parsed if m.get("dst") == f"{home}/{TOKEN}")
-        assert Path(snapshot["src"]).read_bytes() == (dec.slot_home / TOKEN).read_bytes()
+        assert Path(snapshot["src"]).read_bytes() == sanitize_token_bytes((dec.slot_home / TOKEN).read_bytes())
         assert snapshot["src"] != str(dec.slot_home / TOKEN)
         assert all(m.get("src") != str(dec.slot_home / ".gemini/antigravity-cli") for m in parsed)
         return _Proc()

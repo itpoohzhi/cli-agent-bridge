@@ -1,3 +1,4 @@
+# pyright: reportMissingImports=false
 """Exercise atomic slot publication through a bash sync harness."""
 from __future__ import annotations
 
@@ -157,7 +158,7 @@ def test_refresh_precedes_snapshot(tmp_path, monkeypatch, error):
     _ = monkeypatch.setattr(launch, "ensure_slot_token_fresh", refresh), monkeypatch.setattr(launch, "KeepaliveStatus", KeepaliveStatus), monkeypatch.setattr(launch.token_guard, "create_snapshot", create := MagicMock(side_effect=snapshot))
     assert launch.run_launcher([], env={"AGY_DOCKER_TOKEN_SNAPSHOT_ROOT": str(root)}) == (75 if error else 0)
     assert events == (["refresh"] if error else ["refresh", "snapshot"])
-    assert snapshots == ([] if error else [refreshed])
+    assert snapshots == ([] if error else [{k: v for k, v in refreshed.items() if k != "refresh_token"}])
     if error:
         create.assert_not_called()
 
