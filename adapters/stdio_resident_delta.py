@@ -128,11 +128,11 @@ def _build_header_safe_keepalive(
         if getattr(handler, "_client_write_dead", False):
             return False
         gate = getattr(handler, "_sse_header_gate", None)
-        allow_ka = getattr(gate, "allow_keepalive", None) if gate is not None else None
-        if gate is not None and callable(allow_ka):
-            if not allow_ka():
+        if gate is not None:
+            allow_ka = getattr(gate, "allow_keepalive", None)
+            if not callable(allow_ka) or not allow_ka():
                 return True
-        elif gate is None and not getattr(handler, "_headers_already_sent", False):
+        elif not getattr(handler, "_headers_already_sent", False):
             return True
         output = getattr(handler, "wfile", None)
         if not output:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 
@@ -12,7 +13,9 @@ from core.stdio_resident.process_io import TIMEOUT
 from core.stdio_resident.resident_poll_slice import (
     PollSliceOptions,
     effective_pre_header_keepalive_enabled,
+    keepalive_killswitch_active,
     read_next_with_poll_slice,
+    resolve_keepalive_interval_s,
     resolve_poll_slice_s,
 )
 from core.stdio_resident.runtime_types import ResidentStreamError
@@ -91,6 +94,56 @@ def test_poll_slice_s_clamp_and_killswitch(tmp_path: Path) -> None:
     assert effective_pre_header_keepalive_enabled(env) is True
     ks_path.write_text("stop", encoding="utf-8")
     assert effective_pre_header_keepalive_enabled(env) is False
+
+
+def test_keepalive_false_raises_client_disconnected_without_updating_ref() -> None:
+    """keepalive() returning False raises ResidentStreamError(client_disconnected) and keeps last_ka_ref."""
+    handle = _FakeHandle([True, True, True], _FakeProc(rc=None))
+    clock = [0.0]
+    last_ka_ref = [0.0]
+
+    def _now() -> float:
+        return clock[0]
+
+    def _read_next(_h: object, _step: float) -> tuple[str, object]:
+        clock[0] += 5.0
+        return TIMEOUT, None
+
+    opts = PollSliceOptions(
+        keepalive=lambda: False,
+        now_fn=_now,
+        last_ka_ref=last_ka_ref,
+        environ={"BRIDGE_KEEPALIVE_INTERVAL_S": "5.0"},
+    )
+    with pytest.raises(ResidentStreamError) as exc_info:
+        read_next_with_poll_slice(_read_next, handle, 30.0, opts)
+
+    assert exc_info.value.code == "client_disconnected"
+    assert last_ka_ref == [0.0]
+
+
+def test_killswitch_permission_error_is_fail_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """PermissionError from os.lstat in keepalive_killswitch_active fails closed (returns True)."""
+    def _raise_permission_error(_path: str) -> os.stat_result:
+        raise PermissionError("access denied")
+
+    monkeypatch.setattr(os, "lstat", _raise_permission_error)
+    assert keepalive_killswitch_active(
+        {"BRIDGE_KEEPALIVE_KILLSWITCH_PATH": str(tmp_path / "blocked.ks")}
+    ) is True
+
+
+def test_resolve_keepalive_interval_s_clamps_and_defaults() -> None:
+    """BRIDGE_KEEPALIVE_INTERVAL_S defaults to 15.0, clamps to [1.0, 300.0], handles non-finite."""
+    assert resolve_keepalive_interval_s({}) == 15.0
+    assert resolve_keepalive_interval_s({"BRIDGE_KEEPALIVE_INTERVAL_S": "0.1"}) == 1.0
+    assert resolve_keepalive_interval_s({"BRIDGE_KEEPALIVE_INTERVAL_S": "999"}) == 300.0
+    assert resolve_keepalive_interval_s({"BRIDGE_KEEPALIVE_INTERVAL_S": "42.5"}) == 42.5
+    assert resolve_keepalive_interval_s({"BRIDGE_KEEPALIVE_INTERVAL_S": "nan"}) == 15.0
+    assert resolve_keepalive_interval_s({"BRIDGE_KEEPALIVE_INTERVAL_S": "inf"}) == 15.0
+    assert resolve_keepalive_interval_s({"BRIDGE_KEEPALIVE_INTERVAL_S": "bad"}) == 15.0
 
 
 def test_claude_p_sse_policy_queue_wait_and_post_dispatch_live() -> None:

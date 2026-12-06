@@ -217,3 +217,17 @@ def test_delta_keepalive_delegates_to_gate() -> None:
     assert ka_open() is True
     assert gate_open.calls == 1
     assert handler_open.wfile.getvalue() == b": keepalive\n\n"
+
+
+def test_delta_keepalive_gate_without_allow_keepalive_fails_closed() -> None:
+    """_build_header_safe_keepalive fails closed when gate lacks allow_keepalive."""
+    def writer(_k: str, _v: str) -> bool:
+        return True
+
+    handler = _FakeHandler()
+    handler._headers_already_sent = True
+    handler._sse_header_gate = object()
+    ka = _build_header_safe_keepalive(handler, writer)
+    assert ka is not None
+    assert ka() is True
+    assert handler.wfile.getvalue() == b""

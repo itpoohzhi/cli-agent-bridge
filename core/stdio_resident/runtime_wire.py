@@ -19,7 +19,12 @@ from core.stdio_resident.mcp_capture_server import McpLoopbackServer, TurnMcpSes
 from core.stdio_resident.mcp_tool_capture import McpToolCaptureSession, McpToolCaptureSpec
 from core.stdio_resident.process_io import TIMEOUT
 from core.stdio_resident.protocol_driver import DecodedChunk
-from core.stdio_resident.resident_poll_slice import PollSliceOptions, assert_child_alive, read_next_with_poll_slice
+from core.stdio_resident.resident_poll_slice import (
+    PollSliceOptions,
+    assert_child_alive,
+    read_next_with_poll_slice,
+    resolve_keepalive_interval_s,
+)
 from core.stdio_resident.runtime_types import PreDispatchResidentError, ResidentStreamError, TurnTimeoutError
 from core.stdio_resident.session_manager import _build_cancel_payload, _track_fsm_ids
 from core.stdio_resident.terminal_reconcile import TerminalTextReconciler, should_reconcile_protocol
@@ -214,6 +219,7 @@ def _stream_with_mcp(
 ) -> Iterator[DecodedChunk]:
     last_activity, done = now_fn(), False
     last_ka_ref = [last_activity] if keepalive is not None else None
+    ka_interval = resolve_keepalive_interval_s()
     while not done and not srv.captured_event.is_set():
         assert_child_alive(handle)
         rem_idle = max(0.01, idle_or_dl.next_timeout(now_fn())) if isinstance(idle_or_dl, _TurnDeadlines) else max(0.01, idle_or_dl - (now_fn() - last_activity))
@@ -224,8 +230,9 @@ def _stream_with_mcp(
             assert_child_alive(handle)
             now = now_fn()
             idle_or_dl.next_timeout(now) if isinstance(idle_or_dl, _TurnDeadlines) else _fail_if(now - last_activity >= idle_or_dl, TurnTimeoutError("resident_turn_timeout"))
-            if keepalive is not None and last_ka_ref is not None and now - last_ka_ref[0] >= 15.0:
-                keepalive()
+            if keepalive is not None and last_ka_ref is not None and now - last_ka_ref[0] >= ka_interval:
+                if keepalive() is False:
+                    raise ResidentStreamError("client disconnected during keepalive", code="client_disconnected")
                 last_ka_ref[0] = now
             continue
         if tagged is None:

@@ -7,9 +7,8 @@ from dataclasses import dataclass
 from typing import Any, Final, cast
 
 from core.codex_zero_canon_policy import CodexZeroCanonPolicyError
-from core.resident_failover import send_json_with_headers, should_defer_sse_headers
+from core.resident_failover import pre_header_keepalive_allowed, send_json_with_headers, should_defer_sse_headers
 from core.stdio_resident.codex_protocol_fsm import ProtocolPhase, ProtocolState
-from core.stdio_resident.resident_poll_slice import effective_pre_header_keepalive_enabled
 from core.stdio_resident.sse_error_bridge import sanitize_log_text
 from core.stdio_resident.turn_error_sse import ResidentTurnError, build_turn_error, sanitize_error_message
 from core.subbridge_zero_canon import is_zero_canon_profile
@@ -257,7 +256,7 @@ class ZeroCanonSseHeaderGate:
             return False
         if not self._defer_any or bool(getattr(self.handler, "_headers_already_sent", False)):
             return True
-        if self.defer_zc_headers or not effective_pre_header_keepalive_enabled() or not self._is_post_dispatch_live():
+        if self.defer_zc_headers or not pre_header_keepalive_allowed(self.ctx) or not self._is_post_dispatch_live():
             return False
         alive_fn = self._resolve_child_alive_fn()
         if alive_fn is None or not alive_fn():

@@ -23,7 +23,7 @@ from core.stdio_resident.codex_standby_adapter import maybe_run_codex_standby_ho
 from core.stdio_resident.config import StdioPoolConfig
 from core.stdio_resident.process_pool import ResidentProcessPool, SlotLeaseTimeoutError
 from core.stdio_resident.protocol_driver import DecodedChunk
-from core.stdio_resident.resident_poll_slice import assert_child_alive
+from core.stdio_resident.resident_poll_slice import assert_child_alive, resolve_keepalive_interval_s
 from core.stdio_resident.runtime_types import (
     PreDispatchResidentError as PreDispatchResidentError, ResidentCancelledError as ResidentCancelledError,
     ResidentStreamError as ResidentStreamError, ResidentTurnOptions as ResidentTurnOptions,
@@ -275,7 +275,7 @@ class ResidentBridgeRuntime:
     @staticmethod
     def _tick_keepalive(cb: Callable[[], bool] | None, last_hb: float) -> float:
         now = time.monotonic()
-        if not cb or now - last_hb < 15.0:
+        if not cb or now - last_hb < resolve_keepalive_interval_s():
             return last_hb
         cb()
         return now

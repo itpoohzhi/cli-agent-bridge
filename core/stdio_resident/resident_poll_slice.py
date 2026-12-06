@@ -8,7 +8,6 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from core.stdio_resident.process_io import TIMEOUT
@@ -19,6 +18,9 @@ _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _DEFAULT_POLL_SLICE_S = 0.5
 _MIN_POLL_SLICE_S = 0.05
 _MAX_POLL_SLICE_S = 1.0
+_DEFAULT_KEEPALIVE_INTERVAL_S = 15.0
+_MIN_KEEPALIVE_INTERVAL_S = 1.0
+_MAX_KEEPALIVE_INTERVAL_S = 300.0
 
 
 @runtime_checkable
@@ -38,7 +40,7 @@ class PollSliceOptions:
     """Configuration for bounded poll-slice reads and pre-header keepalive ticks."""
 
     keepalive: Callable[[], bool] | None = None
-    keepalive_interval_s: float = 15.0
+    keepalive_interval_s: float | None = None
     now_fn: Callable[[], float] = time.monotonic
     last_ka_ref: list[float] | None = None
     environ: Mapping[str, str] | None = None
@@ -60,19 +62,40 @@ def _parse_bool_flag(environ: Mapping[str, str] | None, key: str, default: bool)
     return default
 
 
+def _resolve_clamped_float(
+    environ: Mapping[str, str] | None,
+    key: str,
+    default: float,
+    min_val: float,
+    max_val: float,
+) -> float:
+    raw = _env_map(environ).get(key)
+    val = default
+    if raw is not None and raw.strip():
+        with suppress(ValueError, TypeError):
+            val = float(raw.strip())
+    if not math.isfinite(val):
+        val = default
+    return min(max_val, max(min_val, val))
+
+
 def pre_header_keepalive_enabled(environ: Mapping[str, str] | None = None) -> bool:
     """Return True if BRIDGE_PRE_HEADER_KEEPALIVE_ENABLED is enabled (default False)."""
     return _parse_bool_flag(environ, "BRIDGE_PRE_HEADER_KEEPALIVE_ENABLED", False)
 
 
 def keepalive_killswitch_active(environ: Mapping[str, str] | None = None) -> bool:
-    """Return True if BRIDGE_KEEPALIVE_KILLSWITCH_PATH points to an existing file."""
+    """Return True if BRIDGE_KEEPALIVE_KILLSWITCH_PATH exists or cannot be safely checked."""
     raw = _env_map(environ).get("BRIDGE_KEEPALIVE_KILLSWITCH_PATH", "").strip()
     if not raw:
         return False
-    with suppress(OSError):
-        return Path(raw).is_file()
-    return False
+    try:
+        _ = os.lstat(os.path.abspath(os.path.expanduser(raw)))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, ValueError):
+        return True
+    return True
 
 
 def effective_pre_header_keepalive_enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -87,14 +110,24 @@ def poll_slice_enabled(environ: Mapping[str, str] | None = None) -> bool:
 
 def resolve_poll_slice_s(environ: Mapping[str, str] | None = None) -> float:
     """Resolve BRIDGE_RESIDENT_POLL_SLICE_S clamped to [0.05, 1.0], defaulting to 0.5."""
-    raw = _env_map(environ).get("BRIDGE_RESIDENT_POLL_SLICE_S")
-    val = _DEFAULT_POLL_SLICE_S
-    if raw is not None and raw.strip():
-        with suppress(ValueError, TypeError):
-            val = float(raw.strip())
-    if not math.isfinite(val):
-        val = _DEFAULT_POLL_SLICE_S
-    return min(_MAX_POLL_SLICE_S, max(_MIN_POLL_SLICE_S, val))
+    return _resolve_clamped_float(
+        environ,
+        "BRIDGE_RESIDENT_POLL_SLICE_S",
+        _DEFAULT_POLL_SLICE_S,
+        _MIN_POLL_SLICE_S,
+        _MAX_POLL_SLICE_S,
+    )
+
+
+def resolve_keepalive_interval_s(environ: Mapping[str, str] | None = None) -> float:
+    """Resolve BRIDGE_KEEPALIVE_INTERVAL_S clamped to [1.0, 300.0], defaulting to 15.0."""
+    return _resolve_clamped_float(
+        environ,
+        "BRIDGE_KEEPALIVE_INTERVAL_S",
+        _DEFAULT_KEEPALIVE_INTERVAL_S,
+        _MIN_KEEPALIVE_INTERVAL_S,
+        _MAX_KEEPALIVE_INTERVAL_S,
+    )
 
 
 def assert_child_alive(handle: object) -> None:
@@ -122,6 +155,11 @@ def read_next_with_poll_slice(
     ka_ref = cfg.last_ka_ref if cfg.last_ka_ref is not None else [now]
     if not ka_ref:
         ka_ref.append(now)
+    ka_interval = (
+        cfg.keepalive_interval_s
+        if cfg.keepalive_interval_s is not None
+        else resolve_keepalive_interval_s(cfg.environ)
+    )
     while now < deadline:
         assert_child_alive(handle)
         step = min(resolve_poll_slice_s(cfg.environ), max(0.01, deadline - now))
@@ -130,7 +168,10 @@ def read_next_with_poll_slice(
             return kind, tagged
         assert_child_alive(handle)
         now = cfg.now_fn()
-        if cfg.keepalive is not None and now - ka_ref[0] >= cfg.keepalive_interval_s:
-            _ = cfg.keepalive()
+        if cfg.keepalive is not None and now - ka_ref[0] >= ka_interval:
+            if cfg.keepalive() is False:
+                raise ResidentStreamError(
+                    "client disconnected during keepalive", code="client_disconnected"
+                )
             ka_ref[0] = now
     return TIMEOUT, None
