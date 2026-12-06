@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-# pyright: reportAny=false, reportExplicitAny=false
 import math
 import os
 import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Protocol, runtime_checkable
 
 from core.stdio_resident.process_io import TIMEOUT
 from core.stdio_resident.runtime_types import ResidentStreamError
@@ -19,6 +19,29 @@ _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _DEFAULT_POLL_SLICE_S = 0.5
 _MIN_POLL_SLICE_S = 0.05
 _MAX_POLL_SLICE_S = 1.0
+
+
+@runtime_checkable
+class ChildHandle(Protocol):
+    """Protocol for a child process handle exposing a liveness probe."""
+
+    def is_alive(self) -> bool: ...
+
+
+@runtime_checkable
+class _PollableProc(Protocol):
+    def poll(self) -> int | None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class PollSliceOptions:
+    """Configuration for bounded poll-slice reads and pre-header keepalive ticks."""
+
+    keepalive: Callable[[], bool] | None = None
+    keepalive_interval_s: float = 15.0
+    now_fn: Callable[[], float] = time.monotonic
+    last_ka_ref: list[float] | None = None
+    environ: Mapping[str, str] | None = None
 
 
 def _env_map(environ: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -74,45 +97,40 @@ def resolve_poll_slice_s(environ: Mapping[str, str] | None = None) -> float:
     return min(_MAX_POLL_SLICE_S, max(_MIN_POLL_SLICE_S, val))
 
 
-def assert_child_alive(handle: Any) -> None:
+def assert_child_alive(handle: object) -> None:
     """Raise ResidentStreamError if child exited, reaping zombie if proc.poll exists."""
-    is_alive = getattr(handle, "is_alive", None)
-    if callable(is_alive) and not is_alive():
-        proc = getattr(handle, "proc", None)
-        if proc is not None:
+    if isinstance(handle, ChildHandle) and not handle.is_alive():
+        proc: object = getattr(handle, "proc", None)
+        if isinstance(proc, _PollableProc):
             with suppress(Exception):
-                proc.poll()
+                _ = proc.poll()
         raise ResidentStreamError("resident child process exited", code="resident_process_exited")
 
 
 def read_next_with_poll_slice(
-    read_next_fn: Callable[[Any, float], tuple[str, Any]],
-    handle: Any,
+    read_next_fn: Callable[[object, float], tuple[str, object]],
+    handle: object,
     timeout_s: float,
-    *,
-    keepalive: Callable[[], bool] | None = None,
-    keepalive_interval_s: float = 15.0,
-    now_fn: Callable[[], float] = time.monotonic,
-    last_ka_ref: list[float] | None = None,
-    environ: Mapping[str, str] | None = None,
-) -> tuple[str, Any]:
+    opts: PollSliceOptions | None = None,
+) -> tuple[str, object]:
     """Read next tagged line in bounded poll slices, checking child liveness and ticking keepalive."""
-    if not poll_slice_enabled(environ):
+    cfg = opts if opts is not None else PollSliceOptions()
+    if not poll_slice_enabled(cfg.environ):
         return read_next_fn(handle, timeout_s)
-    now = now_fn()
+    now = cfg.now_fn()
     deadline = now + max(0.01, timeout_s)
-    ka_ref = last_ka_ref if last_ka_ref is not None else [now]
+    ka_ref = cfg.last_ka_ref if cfg.last_ka_ref is not None else [now]
     if not ka_ref:
         ka_ref.append(now)
     while now < deadline:
         assert_child_alive(handle)
-        step = min(resolve_poll_slice_s(environ), max(0.01, deadline - now))
+        step = min(resolve_poll_slice_s(cfg.environ), max(0.01, deadline - now))
         kind, tagged = read_next_fn(handle, step)
         if kind != TIMEOUT:
             return kind, tagged
         assert_child_alive(handle)
-        now = now_fn()
-        if keepalive is not None and now - ka_ref[0] >= keepalive_interval_s:
-            keepalive()
+        now = cfg.now_fn()
+        if cfg.keepalive is not None and now - ka_ref[0] >= cfg.keepalive_interval_s:
+            _ = cfg.keepalive()
             ka_ref[0] = now
     return TIMEOUT, None

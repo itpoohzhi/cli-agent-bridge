@@ -265,8 +265,10 @@ class ResidentBridgeRuntime:
             if isinstance(extra, dict):
                 extra["_post_dispatch_live"] = True
                 extra["_child_alive_fn"] = (alive_fn := getattr(state.slot.handle, "is_alive", None))
-                if callable(getattr(gate := extra.get("_sse_header_gate"), "mark_post_dispatch_live", None)):
-                    gate.mark_post_dispatch_live(alive_fn)
+                gate = extra.get("_sse_header_gate")
+                mark_fn = getattr(gate, "mark_post_dispatch_live", None)
+                if callable(mark_fn):
+                    _ = mark_fn(alive_fn)
 
         return stream_driver_turn(self._driver, state.slot.handle, state.envelope, ctx, mark_dispatched)
 

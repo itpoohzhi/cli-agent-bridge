@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from core.codex_zero_canon_policy import CodexZeroCanonPolicyError
 from core.resident_failover import send_json_with_headers, should_defer_sse_headers
@@ -40,7 +40,8 @@ def _consume_last_proof(driver: object) -> TurnProofRecorder | None:
     if callable(consume):
         rec = consume()
     else:
-        rec, driver.last_turn_proof = getattr(driver, "last_turn_proof", None), None  # single-use
+        rec = getattr(driver, "last_turn_proof", None)
+        setattr(driver, "last_turn_proof", None)  # single-use
     return rec if isinstance(rec, TurnProofRecorder) else None
 
 
@@ -178,7 +179,7 @@ class ZeroCanonSseHeaderGate:
     def _resolve_child_alive_fn(self) -> Callable[[], bool] | None:
         tc = self.ctx.get("turn_context")
         cands = (self._child_alive_fn, self.ctx.get("_child_alive_fn"), tc.get("_child_alive_fn") if isinstance(tc, Mapping) else None, getattr(self.handler, "_child_alive_fn", None))
-        return next((fn for fn in cands if callable(fn)), None)
+        return next((cast("Callable[[], bool]", fn) for fn in cands if callable(fn)), None)
 
     def _optional_admission(self) -> tuple[Any, str] | None:
         adm = self.ctx.get("zero_canon_admission") or getattr(self.handler, "_zero_canon_admission", None)

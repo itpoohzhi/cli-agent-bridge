@@ -19,7 +19,7 @@ from core.stdio_resident.mcp_capture_server import McpLoopbackServer, TurnMcpSes
 from core.stdio_resident.mcp_tool_capture import McpToolCaptureSession, McpToolCaptureSpec
 from core.stdio_resident.process_io import TIMEOUT
 from core.stdio_resident.protocol_driver import DecodedChunk
-from core.stdio_resident.resident_poll_slice import assert_child_alive, read_next_with_poll_slice
+from core.stdio_resident.resident_poll_slice import PollSliceOptions, assert_child_alive, read_next_with_poll_slice
 from core.stdio_resident.runtime_types import PreDispatchResidentError, ResidentStreamError, TurnTimeoutError
 from core.stdio_resident.session_manager import _build_cancel_payload, _track_fsm_ids
 from core.stdio_resident.terminal_reconcile import TerminalTextReconciler, should_reconcile_protocol
@@ -131,14 +131,15 @@ def _read_decoded_step(
     driver: Any, handle: Any, idle_or_dl: float | _TurnDeadlines, turn_ctx: dict[str, Any],
     *, now_fn: Callable[[], float] = time.monotonic, keepalive: Callable[[], bool] | None = None, last_ka_ref: list[float] | None = None,
 ) -> tuple[DecodedChunk | None, bool, bool]:
+    opts = PollSliceOptions(keepalive=keepalive, now_fn=now_fn, last_ka_ref=last_ka_ref)
     if not isinstance(idle_or_dl, _TurnDeadlines):
-        kind, tagged = read_next_with_poll_slice(_read_next, handle, idle_or_dl, keepalive=keepalive, now_fn=now_fn, last_ka_ref=last_ka_ref)
+        kind, tagged = read_next_with_poll_slice(_read_next, handle, idle_or_dl, opts)
         _fail_if(kind == TIMEOUT, TurnTimeoutError("resident_turn_timeout"))
         _fail_if(isinstance(tagged, type(None)), ResidentStreamError("resident process ended before the terminal marker", code="upstream_incomplete_stream"))
         return _decode_tagged_line(driver, handle, tagged, turn_ctx)
     while True:
         rem = max(0.01, idle_or_dl.next_timeout(now_fn()))
-        kind, tagged = read_next_with_poll_slice(_read_next, handle, rem, keepalive=keepalive, now_fn=now_fn, last_ka_ref=last_ka_ref)
+        kind, tagged = read_next_with_poll_slice(_read_next, handle, rem, opts)
         if kind == TIMEOUT:
             idle_or_dl.next_timeout(now_fn())
             continue
