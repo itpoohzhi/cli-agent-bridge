@@ -19,12 +19,7 @@ from core.stdio_resident.mcp_capture_server import McpLoopbackServer, TurnMcpSes
 from core.stdio_resident.mcp_tool_capture import McpToolCaptureSession, McpToolCaptureSpec
 from core.stdio_resident.process_io import TIMEOUT
 from core.stdio_resident.protocol_driver import DecodedChunk
-from core.stdio_resident.resident_poll_slice import (
-    PollSliceOptions,
-    assert_child_alive,
-    read_next_with_poll_slice,
-    resolve_keepalive_interval_s,
-)
+from core.stdio_resident.resident_poll_slice import PollSliceOptions, assert_child_alive, read_next_with_poll_slice, resolve_keepalive_interval_s
 from core.stdio_resident.runtime_types import PreDispatchResidentError, ResidentStreamError, TurnTimeoutError
 from core.stdio_resident.session_manager import _build_cancel_payload, _track_fsm_ids
 from core.stdio_resident.terminal_reconcile import TerminalTextReconciler, should_reconcile_protocol
@@ -197,10 +192,11 @@ def _drain_after_cancel(driver: Any, handle: Any, turn_ctx: dict[str, Any], wait
         if driver.is_terminal(raw_line, decoded):
             break
 
-def _write_cancel_payload(driver: Any, handle: Any, turn_ctx: Mapping[str, object]) -> None:
+def _write_cancel_payload(driver: object, handle: object, turn_ctx: Mapping[str, object]) -> None:
     if payload := _resolve_cancel_payload(driver, turn_ctx):
         try:
-            handle.write(payload)
+            if callable(write_fn := getattr(handle, "write", None)):
+                _ = write_fn(payload)
         except Exception as exc:
             logger.warning("resident_cancel_write_failed: %s", type(exc).__name__)
 
@@ -215,10 +211,12 @@ def _finish_mcp_capture(driver: Any, handle: Any, turn_ctx: dict[str, Any], srv:
 
 def _stream_with_mcp(
     driver: Any, handle: Any, turn_ctx: dict[str, Any], idle_or_dl: float | _TurnDeadlines, srv: McpLoopbackServer,
-    *, now_fn: Callable[[], float] = time.monotonic, keepalive: Callable[[], bool] | None = None,
+    *, now_fn: Callable[[], float] = time.monotonic, keepalive: Callable[[], bool] | None = None, last_ka_ref: list[float] | None = None,
 ) -> Iterator[DecodedChunk]:
     last_activity, done = now_fn(), False
-    last_ka_ref = [last_activity] if keepalive is not None else None
+    if last_ka_ref is not None and not last_ka_ref:
+        last_ka_ref.append(last_activity)
+    last_ka_ref = last_ka_ref if last_ka_ref is not None else ([last_activity] if keepalive is not None else None)
     ka_interval = resolve_keepalive_interval_s()
     while not done and not srv.captured_event.is_set():
         assert_child_alive(handle)
@@ -252,9 +250,9 @@ def _stream_with_mcp(
 
 def _stream_plain(
     driver: Any, handle: Any, turn_ctx: dict[str, Any], idle_or_dl: float | _TurnDeadlines,
-    *, now_fn: Callable[[], float] = time.monotonic, keepalive: Callable[[], bool] | None = None,
+    *, now_fn: Callable[[], float] = time.monotonic, keepalive: Callable[[], bool] | None = None, last_ka_ref: list[float] | None = None,
 ) -> Iterator[DecodedChunk]:
-    done, last_ka_ref = False, ([now_fn()] if keepalive is not None else None)
+    done, last_ka_ref = False, (last_ka_ref if last_ka_ref is not None else ([now_fn()] if keepalive is not None else None))
     while not done:
         chunk, done, emit = _read_decoded_step(driver, handle, idle_or_dl, turn_ctx, now_fn=now_fn, keepalive=keepalive, last_ka_ref=last_ka_ref)
         if emit:
@@ -278,8 +276,7 @@ def stream_driver_turn(
         if srv is not None:
             _ = stack.enter_context(srv)
         if wire_spec is not None:
-            eff_spec = replace(wire_spec, mcp_url=srv.url) if srv is not None else wire_spec
-            _ = stack.enter_context(TurnWireSessionScope.bind(eff_spec))
+            _ = stack.enter_context(TurnWireSessionScope.bind(replace(wire_spec, mcp_url=srv.url) if srv is not None else wire_spec))
         custom = _call_driver_stream(driver, handle, envelope, ctx)
         if custom:
             yield from _reconciled_chunks(reconciler, custom)
@@ -289,9 +286,10 @@ def stream_driver_turn(
         timeouts = cast(tuple[float, float], ctx.get("timeouts", (30.0, 120.0)))
         dl_or_idle: float | _TurnDeadlines = ctx["deadlines"] if isinstance(ctx.get("deadlines"), _TurnDeadlines) else timeouts[1]
         keepalive = cast(Callable[[], bool], raw_ka) if callable(raw_ka := ctx.get("keepalive")) else None
+        last_ka_ref = cast(list[float], raw_ref) if isinstance(raw_ref := ctx.get("last_ka_ref"), list) else None
         _send_turn_input(driver, handle, str(ctx["prompt"]), turn_ctx, timeouts[0])
         on_dispatched()
-        stream = _stream_with_mcp(driver, handle, turn_ctx, dl_or_idle, srv, keepalive=keepalive) if srv is not None else _stream_plain(driver, handle, turn_ctx, dl_or_idle, keepalive=keepalive)
+        stream = _stream_with_mcp(driver, handle, turn_ctx, dl_or_idle, srv, keepalive=keepalive, last_ka_ref=last_ka_ref) if srv is not None else _stream_plain(driver, handle, turn_ctx, dl_or_idle, keepalive=keepalive, last_ka_ref=last_ka_ref)
         yield from _reconciled_chunks(reconciler, stream)
 
 def cancel_driver_turn(driver: Any, handle: Any, turn_context: Mapping[str, object] | None) -> None:

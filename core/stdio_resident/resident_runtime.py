@@ -185,9 +185,9 @@ class ResidentBridgeRuntime:
         parts: list[str] = []
         tool_calls: list[dict[str, object]] = []
         byte_count = 0
-        last_hb = time.monotonic()
+        last_ka_ref = [time.monotonic()]
         try:
-            for decoded in self._driver_chunks(state):
+            for decoded in self._driver_chunks(state, last_ka_ref):
                 state.dispatched = any((state.dispatched, bool(getattr(decoded, "dispatched", False))))
                 text, encoded = self._encoded_chunk(decoded)
                 parts.append(text)
@@ -195,7 +195,7 @@ class ResidentBridgeRuntime:
                 byte_count += encoded
                 _fail_if(bool(state.options.max_output_bytes) and byte_count > cast(int, state.options.max_output_bytes), ResourceLimitError("output_limit_exceeded"))
                 _fail_if(bool(state.options.cancel_event and state.options.cancel_event.is_set()), ResidentCancelledError("resident turn cancelled"))
-                last_hb = self._tick_keepalive(state.options.keepalive, last_hb)
+                last_ka_ref[0] = self._tick_keepalive(state.options.keepalive, last_ka_ref[0])
                 if all((decoded.is_terminal, not decoded.error)):
                     self._commit_terminal(state, "".join(parts), tool_calls or None)
                 yield decoded
@@ -250,12 +250,13 @@ class ResidentBridgeRuntime:
             except Exception:
                 _LOGGER.exception("resident history cleanup failed")
 
-    def _driver_chunks(self, state: _TurnState) -> Iterator[DecodedChunk]:
+    def _driver_chunks(self, state: _TurnState, last_ka_ref: list[float] | None = None) -> Iterator[DecodedChunk]:
         assert_child_alive(state.slot.handle)
         extra = state.options.extra_turn_context
         ctx: dict[str, Any] = {
             "plan": state.plan, "history_plan": state.plan, "cancel_event": state.options.cancel_event,
             "extra_turn_context": extra, "prompt": state.plan.prompt_to_send, "keepalive": state.options.keepalive,
+            "last_ka_ref": last_ka_ref,
             "timeouts": (float(getattr(self._config, "handshake_timeout_s", 10.0)), float(getattr(self._config, "idle_timeout_s", 30.0))),
             "deadlines": build_turn_deadlines(self._config, extra if extra else {}), "mcp_config": self._config,
         }
