@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import random
 import threading
@@ -52,6 +53,8 @@ class StreamResilienceConfig:
     mutating_tools: frozenset[str] = policy.DEFAULT_MUTATING_TOOLS
     sliding_activity_window_enabled: bool = False
     sliding_idle_timeout_s: float = 300.0
+    admission_contract_enabled: bool = False
+    pre_output_budget_s: float = 0.0
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> Self:
         env = environ if policy.is_present(environ) else os.environ
@@ -92,9 +95,7 @@ SHARED_PASSTHROUGH_TIMEOUT_KEYS: tuple[tuple[str, str], ...] = (
     ("heartbeat_interval_s", "BRIDGE_SSE_HEARTBEAT_INTERVAL_S"),
     ("passthrough_read_timeout_s", "BRIDGE_PASSTHROUGH_READ_TIMEOUT_S"),
 )
-def read_passthrough_timeout_overrides(
-    environ: Mapping[str, str],
-) -> tuple[dict[str, str], bool]:
+def read_passthrough_timeout_overrides(environ: Mapping[str, str]) -> tuple[dict[str, str], bool]:
     """Читает 4 общих таймаута passthrough из кэшированного dynamic_config.json."""
     snap, broken = _snapshot(environ)
     if broken or not snap:
@@ -140,19 +141,24 @@ class MidstreamReplayOrchestrator:
         self.config, self._window = config, window
         self.clock, self.sleeper = clock, sleeper
         self.start_s, self.buffer = clock(), policy.UncommittedTurnBuffer()
-    def attempt_budget_s( self, attempt_index: int, elapsed_s: float | None = None
-    ) -> float:
+    def _admission(self):
+        from core.stream_deadline_contract import AdmissionInput, admit_attempts
         c = self.config
-        elapsed = ( elapsed_s if policy.is_present(elapsed_s)
-            else self.clock() - self.start_s )
+        return admit_attempts(AdmissionInput(c.retry_total_budget_s, c.retry_reserve_s, c.backoff_cap_s, c.max_retries + 1, c.first_event_timeout_s, c.pre_output_budget_s))
+    def attempt_budget_s(self, attempt_index: int, elapsed_s: float | None = None) -> float:
+        c = self.config
+        if c.flag_enabled("admission_contract_enabled") and c.flag_enabled("sliding_activity_window_enabled"):
+            return self._admission().attempt_budget_s
+        elapsed = elapsed_s if policy.is_present(elapsed_s) else self.clock() - self.start_s
         return activity.compute_sliding_attempt_budget_s(activity.SlidingBudgetInput(
             c.retry_total_budget_s, c.retry_reserve_s, elapsed,
             c.flag_enabled("sliding_activity_window_enabled"), c.max_retries + 1,
             attempt_index, c.first_event_timeout_s, c.backoff_cap_s, ))
     def arm_attempt(self, budget: float) -> activity.SlidingActivityWindow:
         c = self.config
-        window = activity.SlidingActivityWindow( self.clock(), c.first_event_timeout_s,
-            c.sliding_idle_timeout_s, budget, )
+        admission = c.flag_enabled("admission_contract_enabled") and c.flag_enabled("sliding_activity_window_enabled")
+        window = activity.SlidingActivityWindow(self.clock(), min(c.first_event_timeout_s, budget) if admission else c.first_event_timeout_s,
+            c.sliding_idle_timeout_s, c.safety_cap_s if admission else budget)
         self._window = window
         return window
     def deadline_s(self) -> float:
@@ -168,8 +174,7 @@ class MidstreamReplayOrchestrator:
     def backoff_s(self, retry_index: int) -> float:
         c = self.config
         base = c.backoff_base_s * 2.0 ** min(max(0, retry_index), c.max_retries)
-        return min( c.backoff_cap_s, base
-            * random.uniform(1 - c.backoff_jitter_ratio, 1 + c.backoff_jitter_ratio), )
+        return min(c.backoff_cap_s, base * random.uniform(1 - c.backoff_jitter_ratio, 1 + c.backoff_jitter_ratio))
     def record_upstream_activity(self, is_useful_chunk: bool) -> None:
         window = self._window
         if isinstance(window, SlidingDeadline):
@@ -182,12 +187,17 @@ class MidstreamReplayOrchestrator:
         c = self.config
         self.start_s = self.clock()
         result: policy.Record = {"state": "error", "err": "retry_budget_exhausted"}
-        for i in range(c.max_retries + 1):
+        admission = c.flag_enabled("admission_contract_enabled")
+        sliding = c.flag_enabled("sliding_activity_window_enabled") if admission else False
+        if admission and not sliding:
+            logging.getLogger(__name__).info("admission_contract_ignored reason=sliding_disabled")
+        admitted_attempts = self._admission().admitted_attempts if admission and sliding else c.max_retries + 1
+        for i in range(admitted_attempts):
             enabled = c.flag_enabled("midstream_retry_enabled")
             if any((cancelled(), all((i, not enabled)))):
                 result = {"state": "cancelled"}
                 break
-            budget = self.attempt_budget_s(i) if enabled else c.first_event_timeout_s
+            budget = self.attempt_budget_s(i) if enabled or (admission and sliding) else c.first_event_timeout_s
             if not budget:
                 result = {"state": "error", "err": "retry_budget_exhausted"}
                 break
@@ -197,13 +207,11 @@ class MidstreamReplayOrchestrator:
                 status if isinstance(status, int) else 0, str(result.get("err", "")))
             if not all( ( enabled, c.flag_enabled("midstream_retry_enabled"),
                     category == routes.FailureCategory.CAPACITY_EXHAUSTED,
-                    i < c.max_retries,
-                    policy.can_safely_replay_turn(
-                        ledger.snapshot(), ledger.last_committed_step_idx ), ) ):
+                    i < admitted_attempts - 1,
+                    policy.can_safely_replay_turn(ledger.snapshot(), ledger.last_committed_step_idx), ) ):
                 break
             self.buffer.rollback_uncommitted()
-            if not sleep_with_keepalive( self.backoff_s(i), emit_keepalive, c,
-                (self.clock, self.sleeper, cancelled), ):
+            if not sleep_with_keepalive(self.backoff_s(i), emit_keepalive, c, (self.clock, self.sleeper, cancelled)):
                 result = {"state": "cancelled"}
                 break
         return result
@@ -248,8 +256,7 @@ class EarlyCommitSinkCoordinator:
                 boundary = max(
                     (p + len(d) if (p := self._pending.rfind(d)) >= 0 else 0)
                     for d in (b"\n\n", b"\r\n\r\n") )
-                frame, self._pending = (self._pending[:boundary],
-                                       self._pending[boundary:])
+                frame, self._pending = (self._pending[:boundary], self._pending[boundary:])
                 ok = self._write_locked(frame) if frame else True
                 if frame.replace(b"\r\n", b"\n").count(b"data: [DONE]\n\n"):
                     self._closed = True
@@ -257,25 +264,21 @@ class EarlyCommitSinkCoordinator:
     def write_keepalive(self) -> bool:
         with self._sink_lock:
             return self._write_locked(b": keepalive\n\n")
-    def await_headers_or_flush(
-        self, ready: ReadyEvent, *, flush_after_s: float | None = None ) -> None:
-        threshold = ( flush_after_s if policy.is_present(flush_after_s)
-            else self.config.precommit_flush_s )
+    def await_headers_or_flush(self, ready: ReadyEvent, *, flush_after_s: float | None = None) -> None:
+        threshold = flush_after_s if policy.is_present(flush_after_s) else self.config.precommit_flush_s
         start = pulse = self.clock()
         while not any((ready.is_set(), self.cancelled, self._closed)):
             if getattr(self.sink, "client_gone", False):
                 self.cancel()
                 break
             elapsed = self.clock() - start
-            enabled = any( ( self.config.flag_enabled("precommit_flush_enabled"),
-                    self.config.flag_enabled("passthrough_early_flush_enabled"), ) )
+            enabled = any((self.config.flag_enabled("precommit_flush_enabled"), self.config.flag_enabled("passthrough_early_flush_enabled")))
             flush = policy.should_flush_precommit_headers(elapsed, threshold, False)
             if all((enabled, flush, self.clock() >= pulse)):
                 _ = self.write_keepalive()
                 pulse = self.clock() + self.config.heartbeat_interval_s
             _ = ready.wait(self.config.early_poll_interval_s)
-    def emit_error_and_done(self, message: str, *, model: str = "bridge-stream"
-                            ) -> None:
+    def emit_error_and_done(self, message: str, *, model: str = "bridge-stream") -> None:
         with self._sink_lock:
             self._pending = b""
             clean = routes.redact_diagnostic_text(message)

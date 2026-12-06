@@ -16,7 +16,6 @@ from docker_launcher.agy_docker.contracts import DecisionKind, load_docker_confi
 from docker_launcher.agy_docker.policy import evaluate_policy
 
 _REAL_POPEN = subprocess.Popen
-
 SLOT = "slot-a"
 TOKEN = ".gemini/jetski-standalone-oauth-token"
 
@@ -37,9 +36,11 @@ def _make_slot(slot: Path) -> None:
     _mkdir(slot)
     _mkdir(slot / ".gemini")
     token = slot / TOKEN
-    token.write_text("SLOT-SECRET\n")
+    token.write_text('{"synthetic": "SLOT-SECRET"}\n')
     token.chmod(0o600)
-
+    alias = _mkdir(slot / ".gemini" / "antigravity-cli") / "antigravity-oauth-token"
+    if not alias.is_symlink():
+        alias.symlink_to("../jetski-standalone-oauth-token")
 
 def _setup_env(tmp_path: Path) -> dict[str, str]:
     root = tmp_path.resolve()
@@ -71,7 +72,6 @@ def _setup_env(tmp_path: Path) -> dict[str, str]:
     if snap.slot_dir is not None:
         _make_slot(snap.slot_dir)
     return env
-
 
 def _workspace(cfg: object, env: dict[str, str]) -> Path:
     for name in getattr(cfg, "__dataclass_fields__", {}):

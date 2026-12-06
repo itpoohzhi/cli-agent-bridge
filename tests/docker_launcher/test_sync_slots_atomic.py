@@ -1,0 +1,171 @@
+"""Exercise atomic slot publication through a bash sync harness."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+LAUNCHER_DIR = (
+    Path(__file__).resolve().parents[2] / "bridges/agy-bridge/docker_launcher"
+)
+SLOT = "slot1"
+ALIAS_TARGET = "../jetski-standalone-oauth-token"
+HARNESS = r"""#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+: "${ANTIGRAVITY_ACCOUNT_SWITCH_STATE_DIR:?}"
+: "${LAB:?}"
+: "${SRC:?}"
+: "${SLOTS:?}"
+PUB=(python3 -I "$LAB/agy_docker/slot_publish.py")
+one() {
+  local id="$1" d="$SLOTS/$1"
+  mkdir -p "$d/.gemini/antigravity-cli"
+  "${PUB[@]}" --kind token --src "$SRC/$id/token.json" --dst "$d/.gemini/jetski-standalone-oauth-token" || { echo "slot FAIL $id"; return 1; }
+  if [ -f "$SRC/$id/settings.json" ]; then "${PUB[@]}" --kind settings --src "$SRC/$id/settings.json" --dst "$d/.gemini/antigravity-cli/settings.json" || { echo "settings FAIL $id"; return 1; }; fi
+  [ -L "$d/.gemini/antigravity-cli/antigravity-oauth-token" ] || ln -s ../jetski-standalone-oauth-token "$d/.gemini/antigravity-cli/antigravity-oauth-token"
+}
+sync() {
+  one slot1
+}
+sync
+"""
+
+
+def _private_dir(path: Path) -> Path:
+    path.mkdir(mode=0o700)
+    path.chmod(0o700)
+    assert not path.is_symlink()
+    return path
+
+
+@pytest.fixture
+def token_guard():
+    if str(LAUNCHER_DIR) not in sys.path:
+        sys.path.insert(0, str(LAUNCHER_DIR))
+    return importlib.import_module("agy_docker.token_guard")
+
+
+@pytest.fixture
+def scripts(tmp_path):
+    harness = tmp_path / "sync-slots.sh"
+    harness.write_text(HARNESS, encoding="utf-8")
+    harness.chmod(0o700)
+    result = [harness]
+    external = os.environ.get("AGY_SYNC_SLOTS_SH")
+    if external:
+        path = Path(external).expanduser().resolve(strict=True)
+        assert path.is_file()
+        result.append(path)
+    return result
+
+
+def _setup(root: Path, script: Path):
+    root = _private_dir(root)
+    state = _private_dir(root / "state")
+    slots = _private_dir(state / "slots")
+    sources = _private_dir(state / "src")
+    source = _private_dir(sources / SLOT) / "token.json"
+    home = _private_dir(slots / SLOT)
+    gemini = _private_dir(home / ".gemini")
+    cli = _private_dir(gemini / "antigravity-cli")
+    env = os.environ.copy()
+    env.update(
+        ANTIGRAVITY_ACCOUNT_SWITCH_STATE_DIR=str(state),
+        LAB=str(LAUNCHER_DIR),
+        SRC=str(sources),
+        SLOTS=str(slots),
+        HOME=str(root),
+    )
+    return SimpleNamespace(
+        script=script,
+        root=root,
+        source=source,
+        dst=gemini / "jetski-standalone-oauth-token",
+        alias=cli / "antigravity-oauth-token",
+        env=env,
+        cfg=SimpleNamespace(slots_root=slots),
+    )
+
+
+def _payload(index: int) -> dict:
+    return {
+        "refresh_token": f"SYNTH-REFRESH-{index}",
+        "synthetic": str(index) * 1024,
+    }
+
+
+def _write_source(case, index: int) -> None:
+    case.source.write_text(json.dumps(_payload(index)), encoding="utf-8")
+    case.source.chmod(0o600)
+
+
+def _sync(case):
+    return subprocess.run(
+        ["bash", str(case.script)],
+        cwd=case.root,
+        env=case.env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+def _assert_success(result) -> None:
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _sample(case, token_guard) -> None:
+    parsed = json.loads(case.dst.read_bytes())
+    assert parsed in (_payload(0), _payload(1))
+    assert os.readlink(case.alias) == ALIAS_TARGET
+    assert json.loads(case.alias.read_bytes()) in (_payload(0), _payload(1))
+    token_guard.check_slot(case.cfg, SLOT)
+
+
+def test_sync_and_reader_are_atomic(tmp_path, scripts, token_guard):
+    for index, script in enumerate(scripts):
+        case = _setup(tmp_path / f"concurrent-{index}", script)
+        _write_source(case, 0)
+        _assert_success(_sync(case))
+        _sample(case, token_guard)
+
+        def publish():
+            for generation in range(16):
+                _write_source(case, generation % 2)
+                _assert_success(_sync(case))
+
+        samples = 0
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            writer = executor.submit(publish)
+            while not writer.done():
+                _sample(case, token_guard)
+                samples += 1
+            writer.result()
+        assert samples > 0
+        _sample(case, token_guard)
+
+
+def test_invalid_source_preserves_destination(tmp_path, scripts, token_guard):
+    for index, script in enumerate(scripts):
+        case = _setup(tmp_path / f"invalid-{index}", script)
+        _write_source(case, 0)
+        _assert_success(_sync(case))
+        original = case.dst.read_bytes()
+
+        for invalid in (b'{"refresh_token":', b"[]"):
+            case.source.write_bytes(invalid)
+            result = _sync(case)
+            assert result.returncode != 0, result.stdout + result.stderr
+            assert case.dst.read_bytes() == original
+            assert os.readlink(case.alias) == ALIAS_TARGET
+            token_guard.check_slot(case.cfg, SLOT)

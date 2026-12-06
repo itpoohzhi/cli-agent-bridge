@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
 
+from . import token_guard
 from .cleanup import make_container_name, remove_container_bounded
 from .contracts import (
     DecisionKind,
@@ -56,61 +57,37 @@ def _mount_flag(m: MountSpec) -> list[str]:
 
 def _base_flags(cfg: DockerConfig, decision: PolicyDecision, name: str) -> list[str]:
     return [
-        cfg.docker_bin,
-        "run",
-        "--rm",
-        "--init",
-        "--interactive",
-        "--pull=never",
-        "--name",
-        name,
-        "--user",
-        f"{os.getuid()}:{os.getgid()}",
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges",
-        "--workdir",
-        str(decision.effective_cwd),
+        cfg.docker_bin, "run",
+        "--rm", "--init", "--interactive", "--pull=never",
+        "--name", name,
+        "--user", f"{os.getuid()}:{os.getgid()}",
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges",
+        "--workdir", str(decision.effective_cwd),
         "--read-only",
-        "--tmpfs",
-        f"/tmp:rw,mode=1777,size={cfg.tmpfs_size}",
-        "--env",
-        f"HOME={cfg.container_home}",
-        "--env",
-        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
+        "--tmpfs", f"/tmp:rw,mode=1777,size={cfg.tmpfs_size}",
+        "--env", f"HOME={cfg.container_home}",
+        "--env", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
     ]
 
 
 def _label_flags(decision: PolicyDecision) -> list[str]:
     ident = decision.identity
     return [
-        "--label",
-        "agy.iso.managed=1",
-        "--label",
-        f"agy.iso.slot={ident.slot}",
-        "--label",
-        f"agy.iso.owner_pid={os.getpid()}",
-        "--label",
-        f"agy.iso.identity={ident.digest}",
+        "--label", "agy.iso.managed=1",
+        "--label", f"agy.iso.slot={ident.slot}",
+        "--label", f"agy.iso.owner_pid={os.getpid()}",
+        "--label", f"agy.iso.identity={ident.digest}",
     ]
 
 
 def _network_flags(cfg: DockerConfig) -> list[str]:
-    flags = [
-        "--add-host",
-        "host.docker.internal:host-gateway",
-        "--network",
-        cfg.network,
-    ]
+    flags = ["--add-host", "host.docker.internal:host-gateway", "--network", cfg.network]
     if cfg.use_proxy:
         flags += [
-            "--env",
-            f"HTTPS_PROXY={cfg.proxy_url}",
-            "--env",
-            f"HTTP_PROXY={cfg.proxy_url}",
-            "--env",
-            "NO_PROXY=127.0.0.1,localhost",
+            "--env", f"HTTPS_PROXY={cfg.proxy_url}",
+            "--env", f"HTTP_PROXY={cfg.proxy_url}",
+            "--env", "NO_PROXY=127.0.0.1,localhost",
         ]
     return flags
 
@@ -122,6 +99,8 @@ def build_docker_argv(
     cli_argv: Sequence[str],
     *,
     is_tty: bool = False,
+    extra_mounts: Sequence[MountSpec] = (),
+    home_writable: bool = True,
 ) -> list[str]:
     """Assemble the read-only, cap-dropped docker argv for one CLI run."""
     _reject_unsafe_path(cfg.container_home)
@@ -131,9 +110,11 @@ def build_docker_argv(
     cmd += _label_flags(decision)
     if decision.slot_home is not None:
         _reject_unsafe_path(str(decision.slot_home))
-        home = MountSpec(decision.slot_home, Path(cfg.container_home), True)
+        home = MountSpec(decision.slot_home, Path(cfg.container_home), home_writable)
         cmd += _mount_flag(home)
     for mount in decision.mounts:
+        cmd += _mount_flag(mount)
+    for mount in extra_mounts:
         cmd += _mount_flag(mount)
     cmd += _network_flags(cfg)
     cmd += [cfg.image, *cli_argv]
@@ -205,29 +186,60 @@ def _supervise(cfg: DockerConfig, docker_cmd: Sequence[str], name: str) -> int:
     return code if code is not None else 1
 
 
-def run_launcher(
-    argv: Sequence[str],
-    *,
-    cwd: Path | None = None,
-    env: Mapping[str, str] | None = None,
-) -> int:
+def _prepare_guard(
+    cfg: DockerConfig, decision: PolicyDecision, eff_env: Mapping[str, str],
+):
+    mode = eff_env.get("AGY_DOCKER_TOKEN_GUARD", "snapshot").strip().lower() or "snapshot"
+    if mode in ("off", "check_only"):
+        _ = sys.stderr.write("agy-docker-launcher WARN: TOKEN_GUARD_DISABLED\n")
+        if mode == "check_only":
+            try:
+                token_guard.check_slot(cfg, decision.identity.slot)
+            except (ValueError, OSError) as exc:
+                _ = sys.stderr.write(f"agy-docker-launcher REFUSE: {exc}\n")
+                return None, 78
+        return None, 0
+    if mode != "snapshot":
+        _ = sys.stderr.write("agy-docker-launcher REFUSE: TOKEN_GUARD_MODE_INVALID\n")
+        return None, 78
+    try:
+        snap_root = Path(eff_env.get("AGY_DOCKER_TOKEN_SNAPSHOT_ROOT") or (cfg.launch_root / "token-snapshots"))
+        snap_root.mkdir(parents=True, exist_ok=True)
+        snap_root.chmod(0o700)
+        return token_guard.create_snapshot(decision.slot_home, snap_root), 0
+    except ValueError as exc:
+        _ = sys.stderr.write(f"agy-docker-launcher REFUSE: {exc}\n")
+        return None, 78
+    except OSError:
+        _ = sys.stderr.write("agy-docker-launcher REFUSE: TOKEN_SNAPSHOT_UNAVAILABLE\n")
+        return None, 74
+
+
+def run_launcher(argv: Sequence[str], *, cwd: Path | None = None, env: Mapping[str, str] | None = None) -> int:
     """Re-evaluate policy independently, then launch docker under supervision."""
     eff_env = dict(os.environ if env is None else env)
     cfg = load_docker_config(eff_env)
-    work_cwd = (Path.cwd() if cwd is None else cwd).resolve()
-    decision = evaluate_policy(cfg, work_cwd, argv)
+    decision = evaluate_policy(cfg, (Path.cwd() if cwd is None else cwd).resolve(), argv)
     if decision.kind is not DecisionKind.DOCKER:
         _ = sys.stderr.write(f"agy-docker-launcher REFUSE: {decision.reason.value}\n")
         return 126
-    expected = eff_env.get("AGY_DOCKER_EXPECTED_ID", "").strip()
-    if expected and expected != decision.identity.digest:
+    if (expected := eff_env.get("AGY_DOCKER_EXPECTED_ID", "").strip()) and expected != decision.identity.digest:
         _ = sys.stderr.write("agy-docker-launcher stale_selection: identity mismatch\n")
         return 75
-    if decision.effective_cwd == cfg.sandbox_dir.resolve():
-        decision.effective_cwd.mkdir(parents=True, exist_ok=True)
-    name = make_container_name(
-        decision.identity.slot, os.getpid(), cfg.name_random_bytes
-    )
-    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
-    docker_cmd = build_docker_argv(cfg, decision, name, argv, is_tty=is_tty)
-    return _supervise(cfg, docker_cmd, name)
+    snap, code = _prepare_guard(cfg, decision, eff_env)
+    if code:
+        return code
+    extra_mounts: Sequence[MountSpec] = ()
+    home_writable = True
+    try:
+        if snap is not None:
+            extra_mounts, home_writable = snap.mounts(cfg.container_home), False
+        if decision.effective_cwd == cfg.sandbox_dir.resolve():
+            decision.effective_cwd.mkdir(parents=True, exist_ok=True)
+        cmd = build_docker_argv(
+            cfg, decision, (name := make_container_name(decision.identity.slot, os.getpid(), cfg.name_random_bytes)), argv, is_tty=sys.stdin.isatty() and sys.stdout.isatty(),
+            extra_mounts=extra_mounts, home_writable=home_writable)
+        return _supervise(cfg, cmd, name)
+    finally:
+        if snap is not None:
+            snap.cleanup()

@@ -14,8 +14,8 @@
     "launcher_egress": "xray HTTP 127.0.0.1:10815 (резерв hy2 :10811; прямой вызов запрещён — гео РФ)",
     "models_source": "agy models (agy.real 1.5.7 pinned to images.proof; carbon/neon efforts re-verified 2026-11-20 on agy.real 1.5.13)",
     "invocation": "printf NDJSON | launcher --input-format stream-json --output-format stream-json --dangerously-skip-permissions --model <BASE_MODEL_ID> --effort <EFFORT> --print-timeout=0",
-    "note": "effort-суффикс (-high/-medium/-low) в fleet.json БОЛЬШЕ НЕ часть id: id = база (`gemini-3.8-flash`), уровень — отдельная ось `--effort`, значение берётся из `efforts` модели. Мост передаёт `--effort` ВСЕГДА (в т.ч. при пустом reasoning_effort — `default_effort`): база без effort у agy отвергается (`--model \"gemini-3.8-flash\" requires --effort (available: low, medium, high)`).",
-    "effort_ladders": "agy models 1.5.13: gemini-4-neon = low|medium|high|xhigh; gemini-4-hydrogen = low|medium|high|xhigh; gemini-4-carbon = low|medium|high|off; gemini-4-argon = low|medium|high; gemini-3.8/3.7/3.6-flash = low|medium|high; gemini-3.1-pro = low|high; gpt-oss-120b = medium (только)",
+    "note": "effort-суффикс (-high/-medium/-low) в fleet.json не часть id: id = база, reasoning_effort проверяется по efforts модели и при отсутствии берётся default_effort. CLI получает --effort только при effort_supported != false и уровне != off. У gemini-3.8-flash effort_supported=false: логические low/medium/high сохраняются, эффективный CLI effort=off, флаг --effort опускается.",
+    "effort_ladders": "Логические efforts: gemini-4-neon = low|medium|high|xhigh; gemini-4-hydrogen = low|medium|high|xhigh; gemini-4-carbon = low|medium|high|off; gemini-4-argon = low|medium|high; gemini-3.8/3.7/3.6-flash = low|medium|high; gemini-3.1-pro = low|high; gpt-oss-120b = medium (только). gemini-3.8-flash: CLI effort не поддерживается, effective=off; модели с efforts=[off] запускаются без --effort.",
     "agy_binary_sha256": "e872cc54b5381f401c798fc947937a0a930876b849bc3fee654996ba4ab236a8"
   },
   "image_limits": {
@@ -155,6 +155,7 @@
     {
       "id": "gemini-3.8-flash",
       "name": "Gemini 3.8 Flash (agy)",
+      "effort_supported": false,
       "efforts": [
         "low",
         "medium",
