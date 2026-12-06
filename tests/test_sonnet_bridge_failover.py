@@ -289,8 +289,8 @@ def test_precommit_log_fallback_handler_port_and_env_gate(monkeypatch: pytest.Mo
         maybe_raise_sse_precommit_refusal(_precommit_handler(logs), lease, exc, 0)
     assert len(logs) == (1 if enabled == "true" else 0)
     if logs:
-        assert logs[0] == "resident_precommit_refusal status=502 code=resident_dispatch_failed"
-        assert "sk-ant" not in logs[0]
+        assert logs[0].startswith("resident_precommit_refusal status=502 code=resident_dispatch_failed exc_class=ResidentTurnError reason=")
+        assert "sk-ant" not in logs[0] and "0123456789" not in logs[0]
 
 
 def test_precommit_handler_without_log_port_still_raises() -> None:

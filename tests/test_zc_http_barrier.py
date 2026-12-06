@@ -179,7 +179,7 @@ def test_zc_broken_pipe_during_200_commit_propagates():
     assert h.wfile.getvalue() == b""
 
 
-@pytest.mark.parametrize("backend", ["muse", "claude-p"])
+@pytest.mark.parametrize("backend", ["muse", "claude-p", "qoder-acp"])
 def test_zc_non_codex_backend_allows_200_without_codex_proof(backend):
     h = FakeHandler(profile="Zero-Canon", proof=None)
     res = barrier.emit_nonstream_headers(
@@ -199,7 +199,8 @@ def test_zc_non_codex_backend_allows_200_without_codex_proof(backend):
     assert h.wfile.getvalue() == b""
 
 
-def test_zc_non_codex_backend_still_forbids_tool_calls_502():
+@pytest.mark.parametrize("backend", ["muse", "qoder-acp"])
+def test_zc_non_codex_backend_still_forbids_tool_calls_502(backend):
     h = FakeHandler(profile="Zero-Canon", proof=None)
     res = barrier.emit_nonstream_headers(
         h,
@@ -207,7 +208,7 @@ def test_zc_non_codex_backend_still_forbids_tool_calls_502():
         [("X-Request-Id", "req-muse-2")],
         ("X-Context-Pruned", None),
         {"backend_kind": "stdio_resident", "tool_calls": [{"id": "t1"}]},
-        backend="muse",
+        backend=backend,
     )
     assert res is False
     body = h.wfile.getvalue()
@@ -217,7 +218,8 @@ def test_zc_non_codex_backend_still_forbids_tool_calls_502():
     assert "zero_canon_tool_calls_forbidden" in err["message"]
 
 
-def test_zc_non_codex_backend_still_rejects_invalid_proof_502():
+@pytest.mark.parametrize("backend", ["muse", "qoder-acp"])
+def test_zc_non_codex_backend_still_rejects_invalid_proof_502(backend):
     h = FakeHandler(profile="Zero-Canon", proof=make_proof(thread_id="probe"))
     res = barrier.emit_nonstream_headers(
         h,
@@ -225,7 +227,7 @@ def test_zc_non_codex_backend_still_rejects_invalid_proof_502():
         [("X-Request-Id", "req-muse-3")],
         ("X-Context-Pruned", None),
         {"backend_kind": "stdio_resident"},
-        backend="muse",
+        backend=backend,
     )
     assert res is False
     body = h.wfile.getvalue()
@@ -262,12 +264,13 @@ def test_zc_non_codex_falsy_attached_proof_fails_closed_502(falsy_proof):
     assert json.loads(h_attr.wfile.getvalue())["error"]["code"] == "zero_canon_attestation_failed"
 
 
+@pytest.mark.parametrize("backend", ["muse", "qoder-acp"])
 @pytest.mark.parametrize("backend_kind", [None, "", "passthrough", "droid"])
-def test_zc_muse_non_stdio_backend_kind_fails_closed_502(backend_kind):
+def test_zc_muse_non_stdio_backend_kind_fails_closed_502(backend_kind, backend):
     h = FakeHandler(profile="Zero-Canon", proof=None)
     out = {} if backend_kind is None else {"backend_kind": backend_kind}
     res = barrier.emit_nonstream_headers(
-        h, 19, [("X-Request-Id", "req-kind")], ("X-Context-Pruned", None), out, backend="muse"
+        h, 19, [("X-Request-Id", "req-kind")], ("X-Context-Pruned", None), out, backend=backend
     )
     assert res is False
     assert_framed(h, 502, h.wfile.getvalue())

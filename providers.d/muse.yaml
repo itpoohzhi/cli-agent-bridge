@@ -44,6 +44,7 @@ models_overrides:
     input: [text]
     images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
     policy_lines: [321]
+    route_weight: 0
   muse-spark-1.3-contributor:
     name: Muse Spark 1.3 Contributor (Muse Meta bridge)
     efforts: [max]

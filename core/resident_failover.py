@@ -158,6 +158,16 @@ def check_precommit_drain_refusal(
     )
 
 
+def _safe_exc_class(exc: BaseException) -> str:
+    name = type(exc).__name__
+    return name if name.isascii() and name.isidentifier() and len(name) <= 64 else "Exception"
+
+
+def _safe_precommit_reason(exc: ResidentTurnError, safe_code: str) -> str:
+    raw_msg = " ".join((exc.response.message or "").split())
+    return sanitize_log_text(raw_msg, extra_code=safe_code, max_chars=96) if raw_msg else ""
+
+
 def _log_precommit_refusal(
     exc: ResidentTurnError,
     log_fn: Callable[[str], None] | None,
@@ -168,10 +178,14 @@ def _log_precommit_refusal(
         return
     raw_code = exc.response.code or ""
     safe_code = raw_code if _SAFE_CODE_RE.fullmatch(raw_code) else "unknown"
+    safe_exc_class = _safe_exc_class(exc.__cause__ if exc.__cause__ is not None else exc)
+    safe_reason = _safe_precommit_reason(exc, safe_code)
     # AD-010: единый конвейер sanitize_log_text ДО записи; коды причин (SYSTEM_REASON_CODES +
     # extra_code) остаются видимыми, любые секреты в строке маскируются в ***.
     line = sanitize_log_text(
-        f"resident_precommit_refusal status={exc.status} code={safe_code}", extra_code=safe_code
+        f"resident_precommit_refusal status={exc.status} code={safe_code} "
+        f"exc_class={safe_exc_class} reason={safe_reason!r}",
+        extra_code=safe_code,
     )
     log_fn(line)
 
