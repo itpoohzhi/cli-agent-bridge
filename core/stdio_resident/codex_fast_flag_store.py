@@ -13,24 +13,15 @@ from typing import Final, cast
 
 from core.state_paths import resolve_state_dir
 from core.stdio_resident.codex_service_tier import (
-    FAST_FLAG_PATH_ENV,
-    FAST_KILLSWITCH_PATH_ENV,
-    CodexFastStatus,
-    LiveFastFlagState,
-    is_fast_all_enabled,
-    is_service_tier_enabled,
+    FAST_FLAG_PATH_ENV, FAST_KILLSWITCH_PATH_ENV, CodexFastStatus,
+    LiveFastFlagState, is_fast_all_enabled, is_service_tier_enabled,
 )
 
 __all__ = [
-    "FAST_FLAG_PATH_ENV",
-    "CodexFastStatus",
-    "LiveFastFlagState",
-    "is_fast_killswitch_file_active",
-    "read_codex_fast_status",
-    "read_live_fast_flag",
-    "read_raw_live_fast_flag",
-    "resolve_fast_flag_path",
-    "write_live_fast_flag",
+    "FAST_FLAG_PATH_ENV", "CodexFastStatus", "LiveFastFlagState",
+    "is_fast_killswitch_file_active", "read_codex_fast_status",
+    "read_live_fast_flag", "read_raw_live_fast_flag",
+    "resolve_fast_flag_path", "write_live_fast_flag",
 ]
 
 _MAX_FLAG_FILE_BYTES: Final[int] = 4096
@@ -69,6 +60,44 @@ def is_fast_killswitch_file_active(env: Mapping[str, str] | None = None) -> bool
         return False
 
 
+def _fstat_regular(fd: int) -> tuple[int, int, int] | None:
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_FLAG_FILE_BYTES:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _read_bounded_fd(fd: int, limit: int) -> bytes | None:
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while total <= limit:
+            chunk = os.read(fd, limit + 1 - total)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+            total += len(chunk)
+    except OSError:
+        return None
+    return None
+
+
+def _parse_flag_bytes(raw_bytes: bytes | None) -> LiveFastFlagState | None:
+    if raw_bytes is None:
+        return None
+    try:
+        raw_obj = cast("object", json.loads(raw_bytes.decode("utf-8")))
+    except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(raw_obj, dict):
+        return None
+    raw = cast("dict[object, object]", raw_obj)
+    return LiveFastFlagState(fast_all=raw.get("fast_all") is True, killswitch=raw.get("killswitch") is True)
+
+
 def _read_cached_flag_file(flag_path: Path) -> LiveFastFlagState:
     flags = os.O_RDONLY | _os_flag("O_NOFOLLOW") | _os_flag("O_NONBLOCK") | _os_flag("O_CLOEXEC")
     try:
@@ -77,38 +106,21 @@ def _read_cached_flag_file(flag_path: Path) -> LiveFastFlagState:
         _clear_cache(flag_path)
         return LiveFastFlagState()
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_FLAG_FILE_BYTES:
-            _clear_cache(flag_path)
-            return LiveFastFlagState()
-        sig = (st.st_ino, st.st_mtime_ns, st.st_size)
-        with _FLAG_CACHE_LOCK:
-            cached = _FLAG_CACHE.get(flag_path)
+        sig = _fstat_regular(fd)
+        if sig is not None:
+            with _FLAG_CACHE_LOCK:
+                cached = _FLAG_CACHE.get(flag_path)
             if cached is not None and cached[0] == sig:
                 return cached[1]
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, _MAX_FLAG_FILE_BYTES + 1 - total)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-            if total > _MAX_FLAG_FILE_BYTES:
-                _clear_cache(flag_path)
-                return LiveFastFlagState()
-        raw_obj = cast("object", json.loads(b"".join(chunks).decode("utf-8")))
-    except (OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError):
-        return LiveFastFlagState()
+            state = _parse_flag_bytes(_read_bounded_fd(fd, _MAX_FLAG_FILE_BYTES))
+            if state is not None:
+                with _FLAG_CACHE_LOCK:
+                    _FLAG_CACHE[flag_path] = (sig, state)
+                return state
     finally:
         os.close(fd)
-    if not isinstance(raw_obj, dict):
-        return LiveFastFlagState()
-    raw = cast("dict[object, object]", raw_obj)
-    state = LiveFastFlagState(fast_all=raw.get("fast_all") is True, killswitch=raw.get("killswitch") is True)
-    with _FLAG_CACHE_LOCK:
-        _FLAG_CACHE[flag_path] = (sig, state)
-    return state
+    _clear_cache(flag_path)
+    return LiveFastFlagState()
 
 
 def read_raw_live_fast_flag(env: Mapping[str, str] | None = None) -> LiveFastFlagState:
@@ -127,8 +139,7 @@ def read_codex_fast_status(env: Mapping[str, str] | None = None) -> CodexFastSta
     """Return live fast-flag status snapshot evaluated against L0 policy."""
     state = read_live_fast_flag(env)
     return CodexFastStatus(
-        fast_all=is_fast_all_enabled(env, flag_state=state),
-        killswitch=state.killswitch,
+        fast_all=is_fast_all_enabled(env, flag_state=state), killswitch=state.killswitch,
         service_tier_enabled=is_service_tier_enabled(env, flag_state=state),
         flag_path=str(resolve_fast_flag_path(env)),
     )
@@ -139,10 +150,9 @@ def write_live_fast_flag(path: Path, state: LiveFastFlagState) -> LiveFastFlagSt
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     tmp_path = Path(tmp_name)
-    payload = {"fast_all": state.fast_all, "killswitch": state.killswitch}
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True)
+            json.dump({"fast_all": state.fast_all, "killswitch": state.killswitch}, handle, indent=2, sort_keys=True)
             _ = handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
