@@ -175,7 +175,7 @@ def test_prepare_guard_modes(monkeypatch, capsys):
     from unittest.mock import MagicMock
     from docker_launcher.agy_docker import launch
 
-    cfg, dec, check_slot = MagicMock(), MagicMock(), MagicMock()
+    cfg, dec, check_slot = MagicMock(name_random_bytes=2), MagicMock(identity=MagicMock(slot="slot1")), MagicMock()
     monkeypatch.setattr(launch.token_guard, "check_slot", check_slot)
     monkeypatch.setattr(launch.token_guard, "create_snapshot", lambda _s, _r: "SNAP")
     assert launch._prepare_guard(cfg, dec, {"AGY_DOCKER_TOKEN_GUARD": ""}) == ("SNAP", 0)
@@ -188,3 +188,13 @@ def test_prepare_guard_modes(monkeypatch, capsys):
     capsys.readouterr()
     assert launch._prepare_guard(cfg, dec, {"AGY_DOCKER_TOKEN_GUARD": "invalid"}) == (None, 78)
     assert "TOKEN_GUARD_MODE_INVALID" in capsys.readouterr().err
+    check_slot.side_effect = ValueError("bad")
+    assert launch._prepare_guard(cfg, dec, {"AGY_DOCKER_TOKEN_GUARD": "check_only"}) == (None, 78)
+    dec.kind, _ = launch.DecisionKind.DOCKER, monkeypatch.setattr(launch, "load_docker_config", lambda _e: cfg)
+    monkeypatch.setattr(launch, "evaluate_policy", lambda _c, _w, _a, _e=None: dec)
+    monkeypatch.setattr(launch, "_prepare_guard", lambda *_a, _results=iter(((None, 78), (None, 0))): next(_results))
+    assert launch.run_launcher([], env={"AGY_DOCKER_TOKEN_GUARD": "off"}) == 78
+    monkeypatch.setattr(launch, "build_docker_argv", lambda _c, _d, _n, _a, opts, _seen=(seen := {}): _seen.setdefault("opts", opts) and ["ok"])
+    for obj, name, value in ((launch, "_supervise", lambda *_a: 0), (launch.sys.stdin, "isatty", lambda: True), (launch.sys.stdout, "isatty", lambda: False)):
+        monkeypatch.setattr(obj, name, value)
+    assert launch.run_launcher([], env={}) == 0 and not seen["opts"].is_tty and seen["opts"].home_writable

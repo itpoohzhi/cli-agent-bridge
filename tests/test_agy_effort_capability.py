@@ -288,3 +288,12 @@ def test_fallback_disabled_by_default(monkeypatch, tmp_path) -> None:
     rec = record.read_text(encoding="utf-8").splitlines()
     assert len(rec) == 1
     assert "--effort" in rec[0].split()
+
+
+def test_dynamic_default_and_request_override(tmp_path: Path) -> None:
+    (cfg_bad := tmp_path / "b.json").write_text('{"default_efforts": ["x"], "default_effort": "low"}', encoding="utf-8")
+    assert (cap := importlib.import_module("agy_runtime.effort_capability"))._dynamic_default(cfg_bad, "m1") == "low"
+    (cfg_hi := tmp_path / "h.json").write_text('{"default_efforts": {"m1": "high"}}', encoding="utf-8")
+    item = {"efforts": ["low", "high"], "default_effort": "low"}
+    assert cap.apply_request_effort({"reasoning_effort": "low"}, "m1", item, cfg_hi) == ("low", "request", None)
+    assert cap.apply_request_effort({}, "m1", item, tmp_path / "missing.json") == ("low", "default", None)
