@@ -269,7 +269,7 @@ from core.env_hot_reload import file_signature as _file_signature  # noqa: E402,
 ROOT, HOME, HOST, AUTH_KEY = Path(__file__).resolve().parent, Path.home(), os.environ.get("AGY_BRIDGE_HOST", "127.0.0.1"), os.environ.get("AGY_BRIDGE_KEY", "").strip()
 LAUNCHER = os.environ.get("AGY_LAUNCHER", str(HOME / ".config" / "agy-launch" / "agy-cli.sh"))
 FLEET_PATH = Path(os.environ.get("AGY_BRIDGE_FLEET", "") or str(ROOT / "fleet.json"))
-ENV_MODEL, WORKSPACE, PRINT_TIMEOUT = os.environ.get("AGY_BRIDGE_MODEL", "").strip(), ROOT / "workspace", os.environ.get("AGY_BRIDGE_PRINT_TIMEOUT", "0")
+ENV_MODEL, WORKSPACE, PRINT_TIMEOUT = os.environ.get("AGY_BRIDGE_MODEL", "").strip(), Path((os.environ.get("AGY_BRIDGE_WORKSPACE") or "").strip() or str(ROOT / "workspace")), os.environ.get("AGY_BRIDGE_PRINT_TIMEOUT", "0")
 
 
 def _env_float(name: str, default: float, low: float, high: float) -> float:

@@ -149,7 +149,7 @@ CLAUDE_BIN = os.environ.get(
     shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
 )
 MCP_CONFIG = ROOT / "empty-mcp.json"
-WORKSPACE = ROOT / "workspace"
+WORKSPACE = Path((os.environ.get("CLAUDE_P_BRIDGE_WORKSPACE") or "").strip() or str(ROOT / "workspace"))
 
 _CLAUDE_CA_FILES = tuple(sorted(CLAUDE_PRESERVED_CA_FILES))
 _write_atomic = DEFAULT_HOME_SYNC.write_atomic_0600
