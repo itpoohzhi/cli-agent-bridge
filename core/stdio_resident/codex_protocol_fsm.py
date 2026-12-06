@@ -136,8 +136,10 @@ def _start_thread(s: ProtocolState, p: JsonMap) -> TransitionResult:
     rid, zc = s.next_request_id, bool(p.get("zero_canon", s.zero_canon))
     st = bool(p.get("suppress_tools", p.get("emulate_tools", s.suppress_tools)))
     model, cwd = _str(p.get("model")), _str(p.get("cwd"))
+    raw_flag = p.get("service_tier_flag_state")
+    flag_state = raw_flag if isinstance(raw_flag, cst.LiveFastFlagState) else None
     raw_tier = p.get("service_tier") if p.get("service_tier") is not None else p.get("serviceTier")
-    service_tier = cst.validate_wire_service_tier(raw_tier, allow_default=False)
+    service_tier = cst.validate_wire_service_tier(raw_tier, allow_default=False, flag_state=flag_state)
     params: dict[str, object] = {"ephemeral": bool(p.get("ephemeral", True))}
     if model is not None:
         params["model"] = model
@@ -167,10 +169,13 @@ def _start_turn(s: ProtocolState, p: JsonMap) -> TransitionResult:
     raw_in = p.get("input")
     items: list[object] = list(cast(list[object], raw_in)) if isinstance(raw_in, list) else [{"type": "text", "text": str(p.get("prompt", ""))}]
     model, effort = _str(p.get("model")) or s.requested_model, _str(p.get("effort")) or s.requested_effort
+    raw_flag = p.get("service_tier_flag_state")
+    flag_state = raw_flag if isinstance(raw_flag, cst.LiveFastFlagState) else None
     raw_tier = p.get("service_tier") if p.get("service_tier") is not None else p.get("serviceTier")
     wire_tier, next_tier = cst.resolve_turn_wire_tier(
         raw_tier, s.requested_service_tier,
         model=model, current_model=s.requested_model, policy_resolved=bool(p.get("service_tier_resolved", False)),
+        flag_state=flag_state,
     )
     params: dict[str, object] = {"threadId": s.thread_id, "input": items}
     if model is not None:

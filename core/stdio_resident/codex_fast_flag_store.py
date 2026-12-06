@@ -7,33 +7,20 @@ import os
 import tempfile
 import threading
 from collections.abc import Mapping
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, cast
 
 from core.state_paths import resolve_state_dir
+from core.stdio_resident.codex_service_tier import (
+    FAST_FLAG_PATH_ENV,
+    FAST_KILLSWITCH_PATH_ENV,
+    CodexFastStatus,
+    LiveFastFlagState,
+    is_fast_all_enabled,
+    is_service_tier_enabled,
+)
 
-FAST_FLAG_PATH_ENV: Final[str] = "BRIDGE_CODEX_FAST_FLAG_PATH"
-FAST_KILLSWITCH_PATH_ENV: Final[str] = "BRIDGE_CODEX_FAST_KILLSWITCH_PATH"
 _LIVE_FLAG_ENV_KEYS: Final[tuple[str, ...]] = (FAST_FLAG_PATH_ENV, "BRIDGE_STATE_DIR", FAST_KILLSWITCH_PATH_ENV)
-
-
-@dataclass(frozen=True, slots=True)
-class LiveFastFlagState:
-    """Typed live fast-flag state shared across policy (L0), store (L1), and CLI (L2)."""
-    fast_all: bool = False
-    killswitch: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class CodexFastStatus:
-    """Typed status snapshot returned by store and CLI operations."""
-    fast_all: bool
-    killswitch: bool
-    service_tier_enabled: bool
-    flag_path: str
-
-
 _FLAG_CACHE_LOCK = threading.Lock()
 _FLAG_CACHE: dict[Path, tuple[tuple[int, int], LiveFastFlagState]] = {}
 
@@ -63,11 +50,7 @@ def is_fast_killswitch_file_active(env: Mapping[str, str] | None = None) -> bool
         return False
 
 
-def read_live_fast_flag(env: Mapping[str, str] | None = None) -> LiveFastFlagState:
-    """Read live fast-flag JSON with thread-safe `(st_mtime_ns, st_size)` caching."""
-    if not _should_read_live_flag(env):
-        return LiveFastFlagState()
-    flag_path = resolve_fast_flag_path(env)
+def _read_cached_flag_file(flag_path: Path) -> LiveFastFlagState:
     try:
         st = flag_path.stat()
     except OSError:
@@ -90,6 +73,26 @@ def read_live_fast_flag(env: Mapping[str, str] | None = None) -> LiveFastFlagSta
     with _FLAG_CACHE_LOCK:
         _FLAG_CACHE[flag_path] = (sig, state)
     return state
+
+
+def read_live_fast_flag(env: Mapping[str, str] | None = None) -> LiveFastFlagState:
+    """Read live fast-flag JSON with thread-safe `(st_mtime_ns, st_size)` caching."""
+    if is_fast_killswitch_file_active(env):
+        return LiveFastFlagState(fast_all=False, killswitch=True)
+    if not _should_read_live_flag(env):
+        return LiveFastFlagState()
+    return _read_cached_flag_file(resolve_fast_flag_path(env))
+
+
+def read_codex_fast_status(env: Mapping[str, str] | None = None) -> CodexFastStatus:
+    """Return live fast-flag status snapshot evaluated against L0 policy."""
+    state = read_live_fast_flag(env)
+    return CodexFastStatus(
+        fast_all=is_fast_all_enabled(env, flag_state=state),
+        killswitch=state.killswitch,
+        service_tier_enabled=is_service_tier_enabled(env, flag_state=state),
+        flag_path=str(resolve_fast_flag_path(env)),
+    )
 
 
 def write_live_fast_flag(path: Path, state: LiveFastFlagState) -> LiveFastFlagState:

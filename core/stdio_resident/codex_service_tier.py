@@ -4,26 +4,47 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final
-
-from core.stdio_resident.codex_fast_flag_store import (
-    FAST_FLAG_PATH_ENV as FAST_FLAG_PATH_ENV,
-    FAST_KILLSWITCH_PATH_ENV as FAST_KILLSWITCH_PATH_ENV,
-    LiveFastFlagState as LiveFastFlagState,
-    is_fast_killswitch_file_active,
-    read_live_fast_flag,
-)
 
 SERVICE_TIER_ENABLED_ENV: Final[str] = "BRIDGE_CODEX_SERVICE_TIER_ENABLED"
 MODEL_SERVICE_TIERS_ENV: Final[str] = "BRIDGE_CODEX_MODEL_SERVICE_TIERS"
 FAST_ALL_ENV: Final[str] = "BRIDGE_CODEX_FAST_ALL_MODELS"
+FAST_FLAG_PATH_ENV: Final[str] = "BRIDGE_CODEX_FAST_FLAG_PATH"
+FAST_KILLSWITCH_PATH_ENV: Final[str] = "BRIDGE_CODEX_FAST_KILLSWITCH_PATH"
+_SERVICE_TIER_ENV_KEYS: Final[tuple[str, ...]] = (
+    SERVICE_TIER_ENABLED_ENV,
+    MODEL_SERVICE_TIERS_ENV,
+    FAST_ALL_ENV,
+    FAST_FLAG_PATH_ENV,
+    FAST_KILLSWITCH_PATH_ENV,
+    "BRIDGE_STATE_DIR",
+)
 
 _TRUTHY: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on", "enabled"})
 _RESET_TIERS: Final[frozenset[str]] = frozenset({"default", "standard", "off", "none", "disabled"})
 VALID_ACTIVE_SERVICE_TIERS: Final[frozenset[str]] = frozenset({"fast", "priority"})
 # Business Fast promo default (active until 2026-12-31): gpt-6.1-terra=fast, gpt-6.1-sol=default.
 DEFAULT_MODEL_SERVICE_TIERS: Final[Mapping[str, str]] = MappingProxyType({"gpt-6.1-terra": "fast"})
+
+
+@dataclass(frozen=True, slots=True)
+class LiveFastFlagState:
+    """Typed live fast-flag state shared across policy (L0), store (L1), FSM (L0), and CLI (L2)."""
+
+    fast_all: bool = False
+    killswitch: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CodexFastStatus:
+    """Typed status snapshot returned by store and CLI operations."""
+
+    fast_all: bool
+    killswitch: bool
+    service_tier_enabled: bool
+    flag_path: str
 
 
 def _env_source(env: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -38,47 +59,40 @@ def _has_meaningful_raw(raw: object) -> bool:
     return raw is not None and (not isinstance(raw, str) or bool(raw.strip()))
 
 
-def _resolve_flag_state(
-    flag_state: LiveFastFlagState | None, env: Mapping[str, str] | None
-) -> LiveFastFlagState:
-    return flag_state if flag_state is not None else read_live_fast_flag(env)
-
-
 def is_service_tier_enabled(
     env: Mapping[str, str] | None = None, *, flag_state: LiveFastFlagState | None = None
 ) -> bool:
-    """Global kill-switch (env falsy > killswitch file / live flag killswitch > default ON)."""
+    """Global kill-switch (env falsy > live flag killswitch > default ON)."""
     raw = _env_source(env).get(SERVICE_TIER_ENABLED_ENV)
     if raw is not None and raw.strip() and raw.strip().lower() not in _TRUTHY:
         return False
-    if is_fast_killswitch_file_active(env):
+    if flag_state is not None and flag_state.killswitch:
         return False
-    return not _resolve_flag_state(flag_state, env).killswitch
+    return True
 
 
 def is_fast_all_enabled(
     env: Mapping[str, str] | None = None, *, flag_state: LiveFastFlagState | None = None
 ) -> bool:
-    """Return True when `fast` tier is enabled for all Codex models via env or live flag file."""
-    state = _resolve_flag_state(flag_state, env)
-    if not is_service_tier_enabled(env, flag_state=state):
+    """Return True when `fast` tier is enabled for all Codex models via env or live flag state."""
+    if not is_service_tier_enabled(env, flag_state=flag_state):
         return False
     raw = _env_source(env).get(FAST_ALL_ENV)
     if raw is not None and raw.strip():
         return raw.strip().lower() in _TRUTHY
-    return state.fast_all
+    return flag_state.fast_all if flag_state is not None else False
 
 
 def effective_env_for_service_tier(
     ctx_env: Mapping[str, str] | None, *, flag_state: LiveFastFlagState | None = None
 ) -> Mapping[str, str] | None:
-    """Resolve effective 2-key tier env: daemon kill-switch in os.environ ALWAYS wins over ctx_env."""
+    """Resolve effective 6-key tier env: daemon kill-switch in os.environ ALWAYS wins over ctx_env."""
     if not is_service_tier_enabled(os.environ, flag_state=flag_state):
         return {SERVICE_TIER_ENABLED_ENV: "0"}
-    if not ctx_env or (SERVICE_TIER_ENABLED_ENV not in ctx_env and MODEL_SERVICE_TIERS_ENV not in ctx_env):
+    if not ctx_env or not any(key in ctx_env for key in _SERVICE_TIER_ENV_KEYS):
         return None
     out: dict[str, str] = {}
-    for key in (SERVICE_TIER_ENABLED_ENV, MODEL_SERVICE_TIERS_ENV):
+    for key in _SERVICE_TIER_ENV_KEYS:
         if key in ctx_env:
             out[key] = str(ctx_env[key])
         elif key in os.environ:
@@ -110,11 +124,8 @@ def validate_wire_service_tier(
     return tier if tier is not None else ("default" if allow_default else None)
 
 
-def parse_model_service_tiers(
-    env: Mapping[str, str] | None = None, *, flag_state: LiveFastFlagState | None = None
-) -> dict[str, str]:
+def parse_model_service_tiers(env: Mapping[str, str] | None = None) -> dict[str, str]:
     """Merge default per-model tiers with `model=tier,...` overrides; invalid tier fails closed to default."""
-    _ = flag_state
     tiers = dict(DEFAULT_MODEL_SERVICE_TIERS)
     raw = _env_source(env).get(MODEL_SERVICE_TIERS_ENV)
     if raw is None or not raw.strip():
@@ -145,8 +156,7 @@ def resolve_codex_service_tier(
     flag_state: LiveFastFlagState | None = None,
 ) -> str | None:
     """Resolve active `serviceTier` (`fast`/`priority`) or `None`. Kill-switch and invalid explicit fail closed."""
-    state = _resolve_flag_state(flag_state, env)
-    if not is_service_tier_enabled(env, flag_state=state):
+    if not is_service_tier_enabled(env, flag_state=flag_state):
         return None
     if _has_meaningful_raw(explicit):
         explicit_tier, explicit_recognized = _normalize_tier(explicit)
@@ -154,9 +164,9 @@ def resolve_codex_service_tier(
     norm_model = _norm_model(model)
     if not norm_model or norm_model == "default":
         return None
-    if is_fast_all_enabled(env, flag_state=state):
+    if is_fast_all_enabled(env, flag_state=flag_state):
         return "fast"
-    return parse_model_service_tiers(env, flag_state=state).get(norm_model)
+    return parse_model_service_tiers(env).get(norm_model)
 
 
 def resolve_turn_wire_tier(
@@ -199,6 +209,8 @@ def enrich_service_tier_params(
         out.get("model") or fallback_model, explicit=raw_explicit, env=env, flag_state=flag_state
     )
     out["service_tier_resolved"] = True
+    if flag_state is not None:
+        out["service_tier_flag_state"] = flag_state
     if tier is not None:
         out["service_tier"] = tier
     else:

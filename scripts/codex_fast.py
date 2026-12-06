@@ -15,13 +15,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from core.stdio_resident.codex_fast_flag_store import (  # noqa: E402
-    CodexFastStatus,
     read_live_fast_flag,
     resolve_fast_flag_path,
     write_live_fast_flag,
 )
 from core.stdio_resident.codex_service_tier import (  # noqa: E402
     FAST_FLAG_PATH_ENV,
+    CodexFastStatus,
     LiveFastFlagState,
     is_service_tier_enabled,
 )
