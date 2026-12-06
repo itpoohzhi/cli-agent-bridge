@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
 
@@ -15,6 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from core.stdio_resident import codex_fast_flag_store as store  # noqa: E402
+from core.stdio_resident import codex_protocol_fsm as fsm  # noqa: E402
 from core.stdio_resident import codex_service_tier as st  # noqa: E402
 from core.stdio_resident.codex_driver import CodexAppServerV2Driver  # noqa: E402
 from scripts import codex_fast  # noqa: E402
@@ -96,8 +99,8 @@ def test_live_killswitch_and_killswitch_file_reset_warm_fsm(
     assert st.is_service_tier_enabled(flag_state=s1) is False
     assert st.resolve_codex_service_tier("gpt-6.1-terra", flag_state=s1) is None
     assert st.resolve_codex_service_tier("gpt-6.1-sol", flag_state=s1) is None
-    assert st.resolve_turn_wire_tier(
-        None, "fast", model="gpt-6.1-terra", current_model="gpt-6.1-terra", flag_state=s1
+    assert st.resolve_turn_wire_tier_with_flag(
+        None, "fast", st.TurnWireTierRequest(model="gpt-6.1-terra", current_model="gpt-6.1-terra", flag_state=s1)
     ) == ("default", None)
 
     _write_flag(flag_path, {"fast_all": True, "killswitch": False})
@@ -111,8 +114,8 @@ def test_live_killswitch_and_killswitch_file_reset_warm_fsm(
     assert st.is_service_tier_enabled(flag_state=s3) is False
     assert st.resolve_codex_service_tier("gpt-6.1-terra", flag_state=s3) is None
     assert st.resolve_codex_service_tier("gpt-6.1-sol", flag_state=s3) is None
-    assert st.resolve_turn_wire_tier(
-        None, "fast", model="gpt-6.1-sol", current_model="gpt-6.1-sol", flag_state=s3
+    assert st.resolve_turn_wire_tier_with_flag(
+        None, "fast", st.TurnWireTierRequest(model="gpt-6.1-sol", current_model="gpt-6.1-sol", flag_state=s3)
     ) == ("default", None)
 
 
@@ -268,3 +271,125 @@ def test_cli_codex_fast_lifecycle(tmp_path: Path, capsys: pytest.CaptureFixture[
     assert s4.killswitch is False
     assert s4.service_tier_enabled is True
     assert st.resolve_codex_service_tier("gpt-6.1-terra", env=env, flag_state=store.read_live_fast_flag(env)) == "fast"
+
+
+def test_fast_blk_01_ctx_env_without_path_keys_reads_default_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key in (
+        "BRIDGE_STATE_DIR",
+        st.FAST_FLAG_PATH_ENV,
+        st.FAST_KILLSWITCH_PATH_ENV,
+        st.SERVICE_TIER_ENABLED_ENV,
+        st.FAST_ALL_ENV,
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    def _state_dir(env: Mapping[str, str] | None = None) -> Path:
+        _ = env
+        return tmp_path
+
+    monkeypatch.setattr(store, "resolve_state_dir", _state_dir)
+
+    default_flag = tmp_path / "codex-fast-flag.json"
+    _write_flag(default_flag, {"fast_all": True, "killswitch": False})
+    ctx_env = {st.SERVICE_TIER_ENABLED_ENV: "1"}
+    handle = _FakeHandle(
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"userAgent": "codex-test"}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"thread": {"id": "th-blk01"}}}),
+        ]
+    )
+    driver = CodexAppServerV2Driver()
+    assert driver.run_handshake(handle, timeout_s=1.0) is True
+    assert driver.prepare_turn(handle, {"model": "gpt-6.1-sol", "env": ctx_env}, timeout_s=1.0) is True
+    assert cast("dict[str, object]", handle.written[2]["params"])["serviceTier"] == "fast"
+
+    _write_flag(default_flag, {"fast_all": True, "killswitch": True})
+    frame_kill = cast(
+        "dict[str, object]",
+        json.loads(driver.encode_turn("t-kill", {"model": "gpt-6.1-sol", "env": ctx_env}).decode("utf-8")),
+    )
+    assert cast("dict[str, object]", frame_kill["params"])["serviceTier"] == "default"
+
+
+def test_fast_blk_02_fd_security_and_killswitch_lstat(tmp_path: Path) -> None:
+    real_flag = tmp_path / "real.json"
+    _write_flag(real_flag, {"fast_all": True, "killswitch": False})
+    link_flag = tmp_path / "link.json"
+    link_flag.symlink_to(real_flag)
+    assert store.read_live_fast_flag({st.FAST_FLAG_PATH_ENV: str(link_flag)}) == st.LiveFastFlagState()
+
+    fifo_flag = tmp_path / "fifo.json"
+    os.mkfifo(fifo_flag)
+    assert store.read_live_fast_flag({st.FAST_FLAG_PATH_ENV: str(fifo_flag)}) == st.LiveFastFlagState()
+
+    big_flag = tmp_path / "big.json"
+    _ = big_flag.write_text(json.dumps({"fast_all": True, "pad": "x" * 5000}), encoding="utf-8")
+    assert store.read_live_fast_flag({st.FAST_FLAG_PATH_ENV: str(big_flag)}) == st.LiveFastFlagState()
+
+    deep_flag = tmp_path / "deep.json"
+    _ = deep_flag.write_text("[" * 1500 + "1" + "]" * 1500, encoding="utf-8")
+    assert store.read_live_fast_flag({st.FAST_FLAG_PATH_ENV: str(deep_flag)}) == st.LiveFastFlagState()
+
+    assert store.read_live_fast_flag({st.FAST_FLAG_PATH_ENV: str(tmp_path / "bad\x00.json")}) == st.LiveFastFlagState()
+    assert store.is_fast_killswitch_file_active({st.FAST_KILLSWITCH_PATH_ENV: str(tmp_path / "bad\x00.ks")}) is False
+
+    real_ks = tmp_path / "real.ks"
+    _ = real_ks.write_text("1", encoding="utf-8")
+    link_ks = tmp_path / "link.ks"
+    link_ks.symlink_to(real_ks)
+    assert store.is_fast_killswitch_file_active({st.FAST_KILLSWITCH_PATH_ENV: str(real_ks)}) is True
+    assert store.is_fast_killswitch_file_active({st.FAST_KILLSWITCH_PATH_ENV: str(link_ks)}) is False
+
+
+def test_fast_blk_03_cli_does_not_import_codex_service_tier() -> None:
+    tree = ast.parse((ROOT / "scripts/codex_fast.py").read_text(encoding="utf-8"))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[-1] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                imported.update(node.module.split("."))
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+    assert "codex_service_tier" not in imported
+
+
+def test_fast_blk_04_unkill_preserves_fast_all_with_external_killswitch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    flag_path = tmp_path / "codex-fast-flag.json"
+    ks_file = tmp_path / "external.killswitch"
+    _ = ks_file.write_text("1", encoding="utf-8")
+    _write_flag(flag_path, {"fast_all": True, "killswitch": True})
+    monkeypatch.delenv(st.SERVICE_TIER_ENABLED_ENV, raising=False)
+    monkeypatch.delenv(st.FAST_ALL_ENV, raising=False)
+    monkeypatch.setenv(st.FAST_KILLSWITCH_PATH_ENV, str(ks_file))
+
+    assert codex_fast.main(["status", "--flag-path", str(flag_path)]) == 0
+    st_out = cast("dict[str, object]", json.loads(capsys.readouterr().out))
+    assert st_out["service_tier_enabled"] is False
+
+    assert codex_fast.main(["unkill", "--flag-path", str(flag_path)]) == 0
+    unkill_out = cast("dict[str, object]", json.loads(capsys.readouterr().out))
+    assert unkill_out["service_tier_enabled"] is False
+    assert store.read_raw_live_fast_flag({st.FAST_FLAG_PATH_ENV: str(flag_path)}) == st.LiveFastFlagState(
+        fast_all=True, killswitch=False
+    )
+
+    ks_file.unlink()
+    assert codex_fast.main(["status", "--flag-path", str(flag_path)]) == 0
+    after_out = cast("dict[str, object]", json.loads(capsys.readouterr().out))
+    assert after_out["fast_all"] is True
+    assert after_out["killswitch"] is False
+    assert after_out["service_tier_enabled"] is True
+
+
+def test_fast_blk_05_protocol_event_flag_state_and_no_dict_leak() -> None:
+    flag_state = st.LiveFastFlagState(fast_all=True, killswitch=False)
+    enriched = st.enrich_service_tier_params({"model": "gpt-6.1-sol"}, flag_state=flag_state)
+    assert "service_tier_flag_state" not in enriched
+    assert enriched["service_tier"] == "fast"
+    ev = fsm.ProtocolEvent(fsm.EventKind.START_TURN, enriched, flag_state=flag_state)
+    assert ev.flag_state == flag_state

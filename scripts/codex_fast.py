@@ -15,15 +15,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from core.stdio_resident.codex_fast_flag_store import (  # noqa: E402
-    read_live_fast_flag,
+    FAST_FLAG_PATH_ENV,
+    LiveFastFlagState,
+    read_codex_fast_status,
+    read_raw_live_fast_flag,
     resolve_fast_flag_path,
     write_live_fast_flag,
-)
-from core.stdio_resident.codex_service_tier import (  # noqa: E402
-    FAST_FLAG_PATH_ENV,
-    CodexFastStatus,
-    LiveFastFlagState,
-    is_service_tier_enabled,
 )
 
 
@@ -59,28 +56,19 @@ def main(argv: list[str] | None = None) -> int:
     command = str(getattr(ns, "command", "status"))
     path = _target_path(_opt_str(ns, "flag_path"), _opt_str(ns, "state_dir"))
     env = {**os.environ, FAST_FLAG_PATH_ENV: str(path)}
-    current = read_live_fast_flag(env)
 
-    next_state = current
     if command == "on":
-        next_state = LiveFastFlagState(fast_all=True, killswitch=False)
+        _ = write_live_fast_flag(path, LiveFastFlagState(fast_all=True, killswitch=False))
     elif command == "off":
-        next_state = LiveFastFlagState(fast_all=False, killswitch=current.killswitch)
+        raw = read_raw_live_fast_flag(env)
+        _ = write_live_fast_flag(path, LiveFastFlagState(fast_all=False, killswitch=raw.killswitch))
     elif command == "kill":
-        next_state = LiveFastFlagState(fast_all=False, killswitch=True)
+        _ = write_live_fast_flag(path, LiveFastFlagState(fast_all=False, killswitch=True))
     elif command == "unkill":
-        next_state = LiveFastFlagState(fast_all=current.fast_all, killswitch=False)
+        raw = read_raw_live_fast_flag(env)
+        _ = write_live_fast_flag(path, LiveFastFlagState(fast_all=raw.fast_all, killswitch=False))
 
-    if command != "status":
-        next_state = write_live_fast_flag(path, next_state)
-
-    status = CodexFastStatus(
-        fast_all=next_state.fast_all,
-        killswitch=next_state.killswitch,
-        service_tier_enabled=is_service_tier_enabled(env, flag_state=next_state),
-        flag_path=str(path),
-    )
-    print(json.dumps(asdict(status), sort_keys=True))
+    print(json.dumps(asdict(read_codex_fast_status(env)), sort_keys=True))
     return 0
 
 

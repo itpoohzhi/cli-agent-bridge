@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tempfile
 import threading
 from collections.abc import Mapping
@@ -20,17 +21,35 @@ from core.stdio_resident.codex_service_tier import (
     is_service_tier_enabled,
 )
 
-_LIVE_FLAG_ENV_KEYS: Final[tuple[str, ...]] = (FAST_FLAG_PATH_ENV, "BRIDGE_STATE_DIR", FAST_KILLSWITCH_PATH_ENV)
+__all__ = [
+    "FAST_FLAG_PATH_ENV",
+    "CodexFastStatus",
+    "LiveFastFlagState",
+    "is_fast_killswitch_file_active",
+    "read_codex_fast_status",
+    "read_live_fast_flag",
+    "read_raw_live_fast_flag",
+    "resolve_fast_flag_path",
+    "write_live_fast_flag",
+]
+
+_MAX_FLAG_FILE_BYTES: Final[int] = 4096
 _FLAG_CACHE_LOCK = threading.Lock()
-_FLAG_CACHE: dict[Path, tuple[tuple[int, int], LiveFastFlagState]] = {}
+_FLAG_CACHE: dict[Path, tuple[tuple[int, int, int], LiveFastFlagState]] = {}
 
 
 def _env_source(env: Mapping[str, str] | None) -> Mapping[str, str]:
     return os.environ if env is None else env
 
 
-def _should_read_live_flag(env: Mapping[str, str] | None) -> bool:
-    return env is None or any(key in env for key in _LIVE_FLAG_ENV_KEYS)
+def _os_flag(name: str) -> int:
+    val: object = getattr(os, name, 0)
+    return val if isinstance(val, int) else 0
+
+
+def _clear_cache(flag_path: Path) -> None:
+    with _FLAG_CACHE_LOCK:
+        _ = _FLAG_CACHE.pop(flag_path, None)
 
 
 def resolve_fast_flag_path(env: Mapping[str, str] | None = None) -> Path:
@@ -40,47 +59,67 @@ def resolve_fast_flag_path(env: Mapping[str, str] | None = None) -> Path:
 
 
 def is_fast_killswitch_file_active(env: Mapping[str, str] | None = None) -> bool:
-    """Return True when the external kill-switch file path is configured and exists."""
-    if not _should_read_live_flag(env):
-        return False
+    """Return True when the external kill-switch file path is configured and is a regular file (no symlinks)."""
     raw = str(_env_source(env).get(FAST_KILLSWITCH_PATH_ENV) or "").strip()
+    if not raw:
+        return False
     try:
-        return bool(raw) and Path(os.path.expanduser(raw)).exists()
-    except OSError:
+        return stat.S_ISREG(os.lstat(os.path.abspath(os.path.expanduser(raw))).st_mode)
+    except (OSError, ValueError):
         return False
 
 
 def _read_cached_flag_file(flag_path: Path) -> LiveFastFlagState:
+    flags = os.O_RDONLY | _os_flag("O_NOFOLLOW") | _os_flag("O_NONBLOCK") | _os_flag("O_CLOEXEC")
     try:
-        st = flag_path.stat()
-    except OSError:
+        fd = os.open(os.path.abspath(flag_path), flags)
+    except (OSError, ValueError):
+        _clear_cache(flag_path)
+        return LiveFastFlagState()
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_FLAG_FILE_BYTES:
+            _clear_cache(flag_path)
+            return LiveFastFlagState()
+        sig = (st.st_ino, st.st_mtime_ns, st.st_size)
         with _FLAG_CACHE_LOCK:
-            _ = _FLAG_CACHE.pop(flag_path, None)
+            cached = _FLAG_CACHE.get(flag_path)
+            if cached is not None and cached[0] == sig:
+                return cached[1]
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, _MAX_FLAG_FILE_BYTES + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > _MAX_FLAG_FILE_BYTES:
+                _clear_cache(flag_path)
+                return LiveFastFlagState()
+        raw_obj = cast("object", json.loads(b"".join(chunks).decode("utf-8")))
+    except (OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError):
         return LiveFastFlagState()
-    sig = (st.st_mtime_ns, st.st_size)
-    with _FLAG_CACHE_LOCK:
-        cached = _FLAG_CACHE.get(flag_path)
-        if cached is not None and cached[0] == sig:
-            return cached[1]
-    try:
-        raw_obj = cast("object", json.loads(flag_path.read_text(encoding="utf-8")))
-    except (OSError, ValueError, TypeError):
-        return LiveFastFlagState()
+    finally:
+        os.close(fd)
     if not isinstance(raw_obj, dict):
         return LiveFastFlagState()
     raw = cast("dict[object, object]", raw_obj)
-    state = LiveFastFlagState(fast_all=bool(raw.get("fast_all") is True), killswitch=bool(raw.get("killswitch") is True))
+    state = LiveFastFlagState(fast_all=raw.get("fast_all") is True, killswitch=raw.get("killswitch") is True)
     with _FLAG_CACHE_LOCK:
         _FLAG_CACHE[flag_path] = (sig, state)
     return state
 
 
+def read_raw_live_fast_flag(env: Mapping[str, str] | None = None) -> LiveFastFlagState:
+    """Read raw live fast-flag JSON without external kill-switch file masking."""
+    return _read_cached_flag_file(resolve_fast_flag_path(env))
+
+
 def read_live_fast_flag(env: Mapping[str, str] | None = None) -> LiveFastFlagState:
-    """Read live fast-flag JSON with thread-safe `(st_mtime_ns, st_size)` caching."""
+    """Read live fast-flag JSON with thread-safe `(st_ino, st_mtime_ns, st_size)` caching."""
     if is_fast_killswitch_file_active(env):
         return LiveFastFlagState(fast_all=False, killswitch=True)
-    if not _should_read_live_flag(env):
-        return LiveFastFlagState()
     return _read_cached_flag_file(resolve_fast_flag_path(env))
 
 
@@ -111,6 +150,5 @@ def write_live_fast_flag(path: Path, state: LiveFastFlagState) -> LiveFastFlagSt
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
-    with _FLAG_CACHE_LOCK:
-        _ = _FLAG_CACHE.pop(path, None)
+    _clear_cache(path)
     return state

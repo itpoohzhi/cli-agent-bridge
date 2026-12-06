@@ -47,6 +47,16 @@ class CodexFastStatus:
     flag_path: str
 
 
+@dataclass(frozen=True, slots=True)
+class TurnWireTierRequest:
+    """Typed request bundle for `resolve_turn_wire_tier_with_flag`."""
+
+    model: str | None = None
+    current_model: str | None = None
+    policy_resolved: bool = False
+    flag_state: LiveFastFlagState | None = None
+
+
 def _env_source(env: Mapping[str, str] | None) -> Mapping[str, str]:
     return os.environ if env is None else env
 
@@ -173,15 +183,14 @@ def resolve_turn_wire_tier(
     raw_tier: object,
     current_tier: str | None,
     *,
-    model: str | None,
-    current_model: str | None,
+    model: str | None = None,
+    current_model: str | None = None,
     policy_resolved: bool = False,
-    flag_state: LiveFastFlagState | None = None,
 ) -> tuple[str | None, str | None]:
     """Return `(wire_tier, next_state_tier)` for `turn/start`, enforcing daemon kill-switch and fail-closed reset."""
     active_prev = current_tier not in (None, "default")
     reset = ("default", None) if active_prev else (None, None)
-    if not is_service_tier_enabled(os.environ, flag_state=flag_state):
+    if not is_service_tier_enabled(os.environ):
         return reset
     tier, recognized = _normalize_tier(raw_tier)
     if recognized:
@@ -190,6 +199,22 @@ def resolve_turn_wire_tier(
     if _has_meaningful_raw(raw_tier) or policy_resolved or model_changed:
         return reset
     return current_tier, current_tier
+
+
+def resolve_turn_wire_tier_with_flag(
+    raw_tier: object, current_tier: str | None, req: TurnWireTierRequest
+) -> tuple[str | None, str | None]:
+    """Resolve `turn/start` wire tier with live `flag_state` kill-switch enforcement."""
+    if req.flag_state is not None and req.flag_state.killswitch:
+        active_prev = current_tier not in (None, "default")
+        return ("default", None) if active_prev else (None, None)
+    return resolve_turn_wire_tier(
+        raw_tier,
+        current_tier,
+        model=req.model,
+        current_model=req.current_model,
+        policy_resolved=req.policy_resolved,
+    )
 
 
 def enrich_service_tier_params(
@@ -209,8 +234,6 @@ def enrich_service_tier_params(
         out.get("model") or fallback_model, explicit=raw_explicit, env=env, flag_state=flag_state
     )
     out["service_tier_resolved"] = True
-    if flag_state is not None:
-        out["service_tier_flag_state"] = flag_state
     if tier is not None:
         out["service_tier"] = tier
     else:

@@ -418,7 +418,7 @@ class CodexAppServerV2Driver(StreamJsonDriver):
             flag_state = read_live_fast_flag(eff_env)
             tp = enrich_zero_canon_thread_params(_build_thread_params(ctx, zc), zc, env=ctx_env)
             tp = enrich_service_tier_params(tp, explicit=ctx.get("service_tier"), env=eff_env, flag_state=flag_state)
-            effects = self._apply(ProtocolEvent(EventKind.START_THREAD, tp))
+            effects = self._apply(ProtocolEvent(EventKind.START_THREAD, tp, flag_state=flag_state))
             if self._state.phase is ProtocolPhase.FAILED:
                 return False
             self._send_effects(handle, effects)
@@ -449,7 +449,7 @@ class CodexAppServerV2Driver(StreamJsonDriver):
             env=eff_env,
             flag_state=flag_state,
         )
-        effects = self._apply(ProtocolEvent(EventKind.START_TURN, turn_p))
+        effects = self._apply(ProtocolEvent(EventKind.START_TURN, turn_p, flag_state=flag_state))
         if (rec := self._ctx().turn_proof) is not None:
             rec.turn_epoch = self._state.epoch
         frame = _first_send_frame(effects)
