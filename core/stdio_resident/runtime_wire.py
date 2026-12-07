@@ -12,7 +12,8 @@ from contextlib import ExitStack, suppress
 from dataclasses import replace
 from typing import Any, cast
 
-from core.resident_canonical import _fail_if, strip_bridge_secrets
+from core.exec_profile_resident import sanitize_exec_spawn_env
+from core.resident_canonical import _fail_if
 from core.stdio_resident.claude_thinking_rewriter import maybe_wire_thinking_off_rewriter, should_use_thinking_off_rewriter
 from core.stdio_resident.config import StdioPoolConfig, mcp_tool_capture_enabled, suppress_builtin_tools_enabled
 from core.stdio_resident.mcp_capture_server import McpLoopbackServer, TurnMcpSessionSpec, TurnWireSessionScope
@@ -56,7 +57,7 @@ def prepare_runtime_spec(driver: Any, envelope: Any, base_argv: list[str], iso: 
     exec_plan = getattr(envelope, "exec_plan", None)
     if exec_plan is not None and exec_plan.execution_mode == "server":
         _fail_if(not exec_plan.canonical_cwd, PreDispatchResidentError("invalid_exec_cwd", 400))
-        cwd, spawn_env = exec_plan.canonical_cwd, strip_bridge_secrets(os.environ if spawn_env is None else spawn_env)
+        cwd, spawn_env = exec_plan.canonical_cwd, sanitize_exec_spawn_env(os.environ if spawn_env is None else spawn_env)
     return argv, cwd, spawn_env
 def _read_next(handle: Any, timeout_s: float) -> tuple[str, Any]:
     fn = next((getattr(handle, a, None) for a in ("read_line_outcome", "read_stdout_line_outcome") if callable(getattr(handle, a, None))), None)
@@ -146,9 +147,7 @@ def _read_decoded_step(
         if (activity_kind := _useful_activity_kind(chunk, is_term)) is not None:
             idle_or_dl.record_useful(opts.now_fn(), activity_kind)
         return chunk, is_term, emit
-def _build_turn_mcp_context(
-    envelope: Any, ctx: Mapping[str, Any]
-) -> tuple[McpLoopbackServer | None, McpToolCaptureSession | None, TurnMcpSessionSpec | None]:
+def _build_turn_mcp_context(envelope: Any, ctx: Mapping[str, Any]) -> tuple[McpLoopbackServer | None, McpToolCaptureSession | None, TurnMcpSessionSpec | None]:
     if getattr(getattr(envelope, "exec_plan", None), "execution_mode", None) == "server" or not bool(getattr(envelope, "emulate_tools", False)):
         return (None, None, None)
     cfg = ctx.get("mcp_config")
