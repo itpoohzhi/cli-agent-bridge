@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -42,8 +43,8 @@ def test_opener_timeout_routing(monkeypatch: pytest.MonkeyPatch) -> None:
     assert calls == [None, limits.safety_cap_s]
 
 
-@pytest.mark.parametrize("wrapped", [True, False])
-def test_open_failure_log_is_safe(wrapped: bool, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("case", ["wrapped", "reset", "etimedout"])
+def test_open_failure_log_is_safe(case: str, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> None:
     from urllib.error import URLError
     from urllib.request import OpenerDirector
     from core.backend_adapter import PreSendTransientError
@@ -58,7 +59,28 @@ def test_open_failure_log_is_safe(wrapped: bool, caplog: pytest.LogCaptureFixtur
         [{"scheme": "https", "host": "gigachat.sberdevices.ru", "port": 443}],
         max_concurrent=1, idle_timeout_s=limits.token_timeout_s,
     )
-    error = URLError(TimeoutError("Bearer SECRET-TOK\r\nINJECT")) if wrapped else OSError(54, "Basic c2VjcmV0\nBAD")
+    class _ErrnoOnlyError(OSError):
+        pass
+
+    error: URLError | OSError
+    if case == "wrapped":
+        error = URLError(TimeoutError("Bearer SECRET-TOK\r\nINJECT"))
+        expected = "err_type=URLError reason_type=TimeoutError errno=None is_timeout=True"
+    elif case == "reset":
+        error = ConnectionResetError(errno.ECONNRESET, "Basic c2VjcmV0\nBAD")
+        expected = (
+            "err_type=ConnectionResetError reason_type=none "
+            f"errno={errno.ECONNRESET} is_timeout=False"
+        )
+    else:
+        assert case == "etimedout"
+        err = _ErrnoOnlyError("Basic c2VjcmV0\nBAD")
+        err.errno = errno.ETIMEDOUT
+        error = err
+        expected = (
+            "err_type=_ErrnoOnlyError reason_type=none "
+            f"errno={errno.ETIMEDOUT} is_timeout=True"
+        )
 
     def fail(_self: OpenerDirector, _request: object, timeout: float) -> None:
         assert timeout == limits.connect_timeout_s
@@ -67,9 +89,12 @@ def test_open_failure_log_is_safe(wrapped: bool, caplog: pytest.LogCaptureFixtur
     monkeypatch.setattr(OpenerDirector, "open", fail)
     with pytest.raises(PreSendTransientError, match="gopro_connect_failed"):
         _ = transport._open_once(limits.chat_path, b"{}", "tok", "request_id", "")  # pyright: ignore[reportPrivateUsage]
-    expected = "err_type=URLError reason_type=TimeoutError errno=None is_timeout=True" if wrapped else "err_type=ConnectionResetError reason_type=none errno=54 is_timeout=False"
     assert "gopro_open_failed " + expected in caplog.text
-    assert not any(secret in caplog.text for secret in ("SECRET-TOK", "Bearer", "Basic", "c2VjcmV0", "INJECT", "BAD", "\r", "request_id"))
+    assert not any(secret in caplog.text for secret in (
+        "SECRET-TOK", "Bearer", "Basic", "c2VjcmV0", "INJECT", "BAD",
+        "\r", "\r\n", "\nBAD", "request_id",
+    ))
+    assert len(caplog.text.splitlines()) == 1
 
 
 def _catalog() -> dict[str, object]:

@@ -78,7 +78,12 @@ class _SplitTimeoutHTTPSConnection(HTTPSConnection):
         timeout = self._headers_timeout_s
         sock = cast("object", self.sock)
         if timeout is not None and isinstance(sock, socket.socket):
+            previous = sock.gettimeout()
             sock.settimeout(timeout)
+            try:
+                return super().getresponse()
+            finally:
+                sock.settimeout(previous)
         return super().getresponse()
 
 
@@ -98,6 +103,8 @@ class _SplitTimeoutHTTPSHandler(HTTPSHandler):
 
     @override
     def https_open(self, req: Request) -> HTTPResponse:
+        if cast("object", getattr(req, "_tunnel_host", None)):
+            raise URLError("Tunnel connection not supported")
         return self.do_open(self._connection_cls, req, context=self._tls_context)
 
 

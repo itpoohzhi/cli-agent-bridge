@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPSHandler, OpenerDirector, ProxyHandler
+from urllib.request import HTTPSHandler, OpenerDirector, ProxyHandler, Request
 
 import pytest
 import yaml
@@ -30,7 +30,7 @@ from core.gopro_session import SESSION_CLASS_HEADER
 from core.gopro_sse import GoProStreamTranscoder, SSEFrameParser
 from core.gopro_token_manager import (
     GigaChatTokenManager, GoProTokenError, NoRedirectHandler,
-    _SplitTimeoutHTTPSConnection, build_secure_opener,
+    _SplitTimeoutHTTPSConnection, _SplitTimeoutHTTPSHandler, build_secure_opener,
 )
 from core.gopro_transport import GoProTransport
 from core.passthrough_adapter_runtime import PassthroughRouteRefusal
@@ -219,6 +219,16 @@ def test_secure_opener_timeouts(limits: GoProLimits, monkeypatch: pytest.MonkeyP
     assert isinstance(handle_open["http"], list)
     assert not any(isinstance(h, ProxyHandler) and cast("dict[str, str]", getattr(h, proxies_attr)) for h in handlers)
     assert any(isinstance(h, NoRedirectHandler) for h in handlers)
+    handler = next(h for h in handlers if isinstance(h, _SplitTimeoutHTTPSHandler))
+    tunnel_req = Request("https://unused.invalid/v1/chat/completions")
+    setattr(tunnel_req, "_tunnel_host", "proxy.invalid:443")
+
+    def forbidden_open(*_args: object, **_kwargs: object) -> HTTPResponse:
+        pytest.fail("do_open must not be called for a tunnel request")
+
+    monkeypatch.setattr(handler, "do_open", forbidden_open)
+    with pytest.raises(URLError, match="Tunnel connection not supported"):
+        _ = handler.https_open(tunnel_req)
     assert contexts[0].verify_mode == ssl.CERT_REQUIRED and contexts[0].check_hostname
     default_handlers = cast("list[object]", getattr(build_secure_opener(), handlers_attr))
     assert any(type(h) is HTTPSHandler for h in default_handlers)
@@ -230,6 +240,7 @@ def test_secure_opener_timeouts(limits: GoProLimits, monkeypatch: pytest.MonkeyP
     response = cast("HTTPResponse", cast("object", _Resp(b"")))
 
     with socket.socket() as sock:
+        sock.settimeout(limits.connect_timeout_s)
         monkeypatch.setattr(connection, "sock", sock)
 
         def getresponse(_self: HTTPSConnection) -> HTTPResponse:
@@ -240,7 +251,36 @@ def test_secure_opener_timeouts(limits: GoProLimits, monkeypatch: pytest.MonkeyP
         monkeypatch.setattr(HTTPSConnection, "getresponse", getresponse)
         assert connection.timeout == limits.connect_timeout_s
         assert connection.getresponse() is response
+        assert sock.gettimeout() == limits.connect_timeout_s
     assert events == [response]
+
+
+def test_gopro_real_ssot_timeouts() -> None:
+    root = Path(__file__).resolve().parents[2]
+    defaults = _map(cast("object", json.loads(
+        (root / "adapters/gigachat_gopro_defaults.json").read_text("utf-8")
+    )))
+    manifest = _map(cast("object", yaml.safe_load(
+        (root / "providers.d/gigachat-corp.yaml").read_text("utf-8")
+    )))
+    bridge = _map(_map(manifest["transport"])["bridge"])
+    assert defaults["connect_timeout_s"] == 10
+    assert bridge["idle_timeout_s"] == 600.0
+    assert bridge["safety_cap_s"] == 1800.0
+    limits = load_gopro_limits({**defaults, **bridge})
+    idle_timeout_s = cast("float", bridge["idle_timeout_s"])
+    assert 0 < idle_timeout_s <= limits.safety_cap_s
+    transport = GoProTransport(
+        GoProCredentials("prod", _HOST, "u", "k"), limits, _ALLOW,
+        max_concurrent=1, idle_timeout_s=idle_timeout_s,
+    )
+    opener_attr, handlers_attr = "_opener", "handlers"
+    opener = cast("OpenerDirector", getattr(transport, opener_attr))
+    handlers = cast("list[object]", getattr(opener, handlers_attr))
+    handler = next(h for h in handlers if isinstance(h, _SplitTimeoutHTTPSHandler))
+    connection_attr, timeout_attr = "_connection_cls", "_headers_timeout_s"
+    connection_cls = cast("type[HTTPSConnection]", getattr(handler, connection_attr))
+    assert cast("float", getattr(connection_cls, timeout_attr)) == 600.0
 
 
 def test_transport_guards_and_path_allowlist(limits: GoProLimits) -> None:

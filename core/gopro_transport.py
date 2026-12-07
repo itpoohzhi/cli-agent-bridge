@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import socket
 import threading
@@ -50,11 +51,14 @@ def _log_open_failure(error: URLError | OSError) -> None:
     reason_type = type(reason).__name__ if reason is not None else "none"
     target = reason if isinstance(reason, BaseException) else error
     err_no = cast("object", getattr(target, "errno", None))
+    clean_errno = err_no if isinstance(err_no, int) and not isinstance(err_no, bool) else None
+    is_timeout = (
+        isinstance(error, TimeoutError) or isinstance(reason, TimeoutError)
+        or clean_errno == errno.ETIMEDOUT
+    )
     _LOG.warning(
         "gopro_open_failed err_type=%s reason_type=%s errno=%s is_timeout=%s",
-        type(error).__name__, reason_type,
-        err_no if isinstance(err_no, int) and not isinstance(err_no, bool) else None,
-        isinstance(error, TimeoutError) or isinstance(reason, TimeoutError),
+        type(error).__name__, reason_type, clean_errno, is_timeout,
     )
 
 
