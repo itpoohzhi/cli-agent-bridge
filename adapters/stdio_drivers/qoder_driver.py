@@ -70,6 +70,9 @@ def _select_capture_permission_option(
     meta = tool_call.get("_meta")
     qoder_meta = meta.get("qoder") if isinstance(meta, dict) else None
     tool_name = qoder_meta.get("toolName") if isinstance(qoder_meta, dict) else None
+    if tool_name == "mcp_call":
+        raw_input = tool_call.get("rawInput")
+        tool_name = raw_input.get("toolName") if isinstance(raw_input, dict) else None
     allowed_names = {f"mcp__{scope.spec.server_name}__{name}" for name in scope.spec.allowed_tool_names}
     if not isinstance(tool_name, str) or tool_name not in allowed_names:
         return None

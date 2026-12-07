@@ -308,6 +308,12 @@ def test_incomplete_capture_scope_preserves_session_reuse(missing):
 
 
 @pytest.mark.parametrize("tool_call, options, allowed", [
+    ({"_meta": {"qoder": {"toolName": "mcp_call"}}, "rawInput": {"toolName": "mcp__bridge__read_file", "arguments": {"path": "a.py"}}}, [{"optionId": "proceed_once"}], True),
+    ({"_meta": {"qoder": {"toolName": "mcp_call"}}, "rawInput": {"toolName": "mcp__bridge__Bash"}}, [{"optionId": "proceed_once"}], False),
+    ({"_meta": {"qoder": {"toolName": "mcp_call"}}, "rawInput": {"toolName": "mcp__other__read_file"}}, [{"optionId": "proceed_once"}], False),
+    ({"_meta": {"qoder": {"toolName": "mcp_call"}}}, [{"optionId": "proceed_once"}], False),
+    ({"_meta": {"qoder": {"toolName": "mcp_call"}}, "rawInput": "mcp__bridge__read_file"}, [{"optionId": "proceed_once"}], False),
+    ({"_meta": {"qoder": {"toolName": "Bash"}}, "rawInput": {"toolName": "mcp__bridge__read_file"}}, [{"optionId": "proceed_once"}], False),
     ({"_meta": {"qoder": {"toolName": "mcp__bridge__read_file"}}}, [{"optionId": "proceed_once"}], True),
     ({"_meta": {"qoder": {"toolName": "mcp__bridge__read_file"}}}, [{"optionId": "proceed_once", "kind": "allow_once"}], True),
     ({"_meta": {"toolName": "mcp__bridge__read_file"}}, [{"optionId": "proceed_once"}], False),
