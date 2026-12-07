@@ -24,7 +24,7 @@ def test_cloudru_manifest_valid_and_compiled() -> None:
     assert "cloudru" in by_id
     m = by_id["cloudru"]
     assert m.kind == "passthrough"
-    assert m.enabled is True
+    assert m.enabled is False
     assert m.owned_by == "cloudru"
     assert m.priority == 10
     assert m.routing.weight == 0
@@ -36,17 +36,19 @@ def test_cloudru_manifest_valid_and_compiled() -> None:
 
     compiled = compile_from_disk(kinds=ADAPTER_KINDS)
     assert "cloudru" not in compiled.rejected_providers
-    assert "cloudru" in compiled.fleet["backends"]
-    backend = compiled.fleet["backends"]["cloudru"]
-    assert backend["base_url"] == CLOUDRU_URL
-    assert backend["max_concurrent"] == 10
-    assert backend["params"]["input_includes_cache"] is False
+    assert compiled.fleet["backends"]["cloudru"]["enabled"] is False
     model = next(x for x in compiled.fleet["models"] if x["id"] == "gigachat-4-708b-a41")
     assert model["backend"] == "gigachat-corp"
-    cloudru_route = next(r for r in model["routing"]["routes"] if r["backend"] == "cloudru")
-    assert cloudru_route["weight"] == 0
-    assert cloudru_route["upstream_model"] == "GigaChat/GigaChat-4-708B-A41"
-    cloudru_model = {**model, **cloudru_route}
+    assert "routing" not in model
+    cloudru_model = {
+        **model,
+        **next(
+            rule.fields
+            for rule in m.models_overrides
+            if rule.model_id == "gigachat-4-708b-a41"
+        ),
+    }
+    assert cloudru_model["upstream_model"] == "GigaChat/GigaChat-4-708B-A41"
     assert model["efforts"] == ["off", "low", "medium", "high"]
     assert model["default_effort"] == "high"
     assert model["context_window"] == 524288

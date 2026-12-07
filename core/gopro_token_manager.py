@@ -7,14 +7,16 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import random
+import socket
 import ssl
 import threading
 import time
 from collections.abc import Mapping
+from http.client import HTTPSConnection, HTTPResponse
 from pathlib import Path
-from http.client import HTTPResponse
 from typing import cast, final, override
 from urllib.error import HTTPError, URLError
 from urllib.request import (
@@ -66,12 +68,57 @@ def resolve_ca_file(ca_file: str | None, limits: GoProLimits) -> str | None:
     return None
 
 
-def build_secure_opener(ca_file: str | None = None) -> OpenerDirector:
-    """Строгий TLS-контекст, отсутствие прокси и полный запрет редиректов."""
+class _SplitTimeoutHTTPSConnection(HTTPSConnection):
+    """Connect использует исходный timeout; заголовки — отдельный per-read timeout."""
+
+    _headers_timeout_s: float | None = None
+
+    @override
+    def getresponse(self) -> HTTPResponse:
+        timeout = self._headers_timeout_s
+        sock = cast("object", self.sock)
+        if timeout is not None and isinstance(sock, socket.socket):
+            sock.settimeout(timeout)
+        return super().getresponse()
+
+
+@final
+class _SplitTimeoutHTTPSHandler(HTTPSHandler):
+    """Сохраняет стандартный urllib opener и его механизм открытия соединения."""
+
+    def __init__(self, context: ssl.SSLContext, headers_timeout_s: float) -> None:
+        super().__init__(context=context)
+        self._tls_context: ssl.SSLContext = context
+
+        @final
+        class _Bound(_SplitTimeoutHTTPSConnection):
+            _headers_timeout_s: float | None = headers_timeout_s
+
+        self._connection_cls: type[HTTPSConnection] = _Bound
+
+    @override
+    def https_open(self, req: Request) -> HTTPResponse:
+        return self.do_open(self._connection_cls, req, context=self._tls_context)
+
+
+def build_secure_opener(
+    ca_file: str | None = None, *, headers_timeout_s: float | None = None,
+) -> OpenerDirector:
+    """Строгий TLS, без прокси/редиректов; отдельный timeout заголовков опционален."""
+    raw_timeout: object = cast('object', headers_timeout_s)
+    timeout_val: float | None = None
+    if raw_timeout is not None:
+        if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+            raise ValueError("gopro_headers_timeout_invalid")
+        timeout_val = float(raw_timeout)
+        if not math.isfinite(timeout_val) or timeout_val <= 0:
+            raise ValueError("gopro_headers_timeout_invalid")
     context = ssl.create_default_context(cafile=ca_file or None)
-    return build_opener(
-        ProxyHandler({}), HTTPSHandler(context=context), NoRedirectHandler()
+    handler = (
+        HTTPSHandler(context=context) if timeout_val is None
+        else _SplitTimeoutHTTPSHandler(context, timeout_val)
     )
+    return build_opener(ProxyHandler({}), handler, NoRedirectHandler())
 
 
 def filter_outbound_headers(headers: Mapping[str, str]) -> dict[str, str]:

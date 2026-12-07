@@ -1,16 +1,16 @@
 {
-  "compiled_at": "2026-12-06T15:59:56+0300",
+  "compiled_at": "2026-12-07T10:05:50+0300",
   "compiler_version": 1,
-  "fleet_sha256": "24898aca70ab334908fdf598a33b62babaae5662977b2b0dfb03ea9a5f0fe2d2",
+  "fleet_sha256": "60e716b92239333481b6e3aaa71c2dc4b99b940e16eb6838ee9ed1958351db13",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
       "_fleet.yaml": "0743278513e741b023ec52c0414041b2f2ef2bc4f01b118329f3e68347ed14d0",
       "agy-passthrough.yaml": "7a05b980065274efc347c8c7b6bcce95c58a01954ac4b53083ab840d0118915f",
-      "agy.yaml": "309fcb4caa55857d63c983033bad73a5c79ae068d1fdb11d07c99b18566feed9",
+      "agy.yaml": "f21782744cd069bb20b990c9d2e870e33f6aa49b17414f88b6a10de91cb2c1ce",
       "claude-p-bridge-http.yaml": "86f7b8213391cc6f2def54ed12a840b64dc879309579f8b2056750eb2468fc69",
       "claude-p.yaml": "2750b4b51e153a3d87049a08299388a48f781da630096cd08a5b1219e4d0164a",
-      "cloudru.yaml": "a7aab04805e15df2a34eb33a3f5c9ff826c16c070e6b29aa680c6c891f35802f",
+      "cloudru.yaml": "81fc64c0f71362d4ccb08a453e59e8b9ebe0d5880226958e2b936f7e85ec6ab5",
       "codex.yaml": "a0eb39dfc7f165cfcde1c18d22a0c72fed56801dc3da11778fa51c62100d76a5",
       "dashscope-intl-k2.yaml": "ca41f670761df17cda3bb91c6b1f37630f02323c1c8f8b7f2ec4e00098559203",
       "dashscope-intl-k3.yaml": "6fb73ed3f555f155f9414c51d85fb795b2606aeffe0ae821730930ca5edd807a",
@@ -33,7 +33,7 @@
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
       "qoder-acp.yaml": "e153de603fdfc2424b19acf0951859e56761138953b3d2ea13ee1a7d403a4180"
     },
-    "manifests_sha256": "88066cd6008811dba1dc6df5223e0a1e1a6f73dd5fafc3afcb69fa358b7ec7b3"
+    "manifests_sha256": "7d8c624a6175385daf9bb6918b8aa460f9987b24afe8c021eacca16646e72301"
   },
   "models": {
     "beam-free": {
@@ -212,32 +212,17 @@
     "gemini-3.8-flash": {
       "alternates": [
         {
-          "provider": "droid"
-        },
-        {
           "provider": "agy-passthrough"
         }
       ],
       "efforts_proven": [],
       "family": "Google",
-      "family_source": "prefix",
+      "family_source": "exact_map",
       "history": [],
       "in_fleet": true,
-      "provider": "agy",
+      "provider": "droid",
       "quorum_eligible": false,
-      "quota_group": "google-agy",
-      "status": "quarantine"
-    },
-    "gemini-3.8-flash-agy": {
-      "alternates": [],
-      "efforts_proven": [],
-      "family": "Google",
-      "family_source": "prefix",
-      "history": [],
-      "in_fleet": true,
-      "provider": "agy",
-      "quorum_eligible": false,
-      "quota_group": "google-agy",
+      "quota_group": "factory-droid",
       "status": "quarantine"
     },
     "gemini-3.8-flash-droid": {
@@ -842,7 +827,7 @@
         },
         "type": "http"
       },
-      "enabled": true,
+      "enabled": false,
       "kind": "passthrough",
       "max_concurrent": 10,
       "quota_group": "cloudru",

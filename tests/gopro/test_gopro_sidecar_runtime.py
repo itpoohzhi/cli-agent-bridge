@@ -15,6 +15,63 @@ from core.gopro_limits import load_gopro_limits
 _HOST = "https://gigachat.sberdevices.ru"
 
 
+def test_opener_timeout_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from urllib.request import OpenerDirector
+    from core import gopro_token_manager, gopro_transport
+    from core.gopro_credentials import GoProCredentials
+
+    raw = json.loads((Path(gopro_adapter_mod.__file__).with_name("gigachat_gopro_defaults.json")).read_text("utf-8"))
+    raw["safety_cap_s"] = 1800.0
+    limits = load_gopro_limits(raw)
+    calls: list[float | None] = []
+
+    def opener(ca_file: str | None = None, *, headers_timeout_s: float | None = None) -> OpenerDirector:
+        _ = ca_file
+        calls.append(headers_timeout_s)
+        return OpenerDirector()
+
+    monkeypatch.setattr(gopro_token_manager, "build_secure_opener", opener)
+    monkeypatch.setattr(gopro_transport, "build_secure_opener", opener)
+    credentials = GoProCredentials("prod", _HOST, "u", "k")
+    manager = gopro_token_manager.GigaChatTokenManager(credentials, limits)
+    _ = gopro_transport.GoProTransport(
+        credentials, limits,
+        [{"scheme": "https", "host": "gigachat.sberdevices.ru", "port": 443}],
+        max_concurrent=1, idle_timeout_s=limits.safety_cap_s, token_manager=manager,
+    )
+    assert calls == [None, limits.safety_cap_s]
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_open_failure_log_is_safe(wrapped: bool, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    from urllib.error import URLError
+    from urllib.request import OpenerDirector
+    from core.backend_adapter import PreSendTransientError
+    from core.gopro_credentials import GoProCredentials
+    from core.gopro_transport import GoProTransport
+
+    raw = json.loads(Path(gopro_adapter_mod.__file__).with_name("gigachat_gopro_defaults.json").read_text("utf-8"))
+    raw["safety_cap_s"] = 1800.0
+    limits = load_gopro_limits(raw)
+    transport = GoProTransport(
+        GoProCredentials("prod", _HOST, "u", "k"), limits,
+        [{"scheme": "https", "host": "gigachat.sberdevices.ru", "port": 443}],
+        max_concurrent=1, idle_timeout_s=limits.token_timeout_s,
+    )
+    error = URLError(TimeoutError("Bearer SECRET-TOK\r\nINJECT")) if wrapped else OSError(54, "Basic c2VjcmV0\nBAD")
+
+    def fail(_self: OpenerDirector, _request: object, timeout: float) -> None:
+        assert timeout == limits.connect_timeout_s
+        raise error
+
+    monkeypatch.setattr(OpenerDirector, "open", fail)
+    with pytest.raises(PreSendTransientError, match="gopro_connect_failed"):
+        _ = transport._open_once(limits.chat_path, b"{}", "tok", "request_id", "")  # pyright: ignore[reportPrivateUsage]
+    expected = "err_type=URLError reason_type=TimeoutError errno=None is_timeout=True" if wrapped else "err_type=ConnectionResetError reason_type=none errno=54 is_timeout=False"
+    assert "gopro_open_failed " + expected in caplog.text
+    assert not any(secret in caplog.text for secret in ("SECRET-TOK", "Bearer", "Basic", "c2VjcmV0", "INJECT", "BAD", "\r", "request_id"))
+
+
 def _catalog() -> dict[str, object]:
     return {"backends": {"gigachat-corp": {"kind": "gigachat_gopro", "base_url": _HOST}}, "models": []}
 
@@ -58,7 +115,7 @@ def test_adapter_reads_allowlist_from_sidecar_when_yaml_unavailable(
 
 
 def test_adapter_resolves_list_format_fleet_models_and_reserve_order() -> None:
-    """Регрессия: адаптер читает list-формат models из fleet.json, а cloudru в резерве (weight=0)."""
+    """Адаптер читает list-формат models; отключённый cloudru отсутствует в маршрутах."""
     from adapters import ADAPTER_KINDS
     from core.fleet_compiler import compile_from_disk
 
@@ -66,9 +123,8 @@ def test_adapter_resolves_list_format_fleet_models_and_reserve_order() -> None:
     adapter = GigaChatGoProAdapter("gigachat-corp", {"base_url": _HOST}, lambda: compiled.fleet)
     model = next(x for x in compiled.fleet["models"] if x["id"] == "gigachat-4-708b-a41")
     assert model["backend"] == "gigachat-corp"
-    routes = {r["backend"]: r for r in model["routing"]["routes"]}
-    assert routes["gigachat-corp"]["weight"] == 100
-    assert routes["cloudru"]["weight"] == 0
+    assert "routing" not in model
+    assert compiled.fleet["backends"]["cloudru"]["enabled"] is False
     resolved = adapter._model({"model": "gigachat-4-708b-a41"})  # pyright: ignore[reportPrivateUsage]
     assert resolved["backend"] == "gigachat-corp"
     assert resolved["upstream_model"] == "GigaChat-4-708B-A41B"

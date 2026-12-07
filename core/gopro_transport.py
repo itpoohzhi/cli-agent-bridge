@@ -45,6 +45,19 @@ _LOG = logging.getLogger(__name__)
 _HTTPS_PORT = 443  # Стандартный порт протокола HTTPS.
 
 
+def _log_open_failure(error: URLError | OSError) -> None:
+    reason = error.reason if isinstance(error, URLError) else None
+    reason_type = type(reason).__name__ if reason is not None else "none"
+    target = reason if isinstance(reason, BaseException) else error
+    err_no = cast("object", getattr(target, "errno", None))
+    _LOG.warning(
+        "gopro_open_failed err_type=%s reason_type=%s errno=%s is_timeout=%s",
+        type(error).__name__, reason_type,
+        err_no if isinstance(err_no, int) and not isinstance(err_no, bool) else None,
+        isinstance(error, TimeoutError) or isinstance(reason, TimeoutError),
+    )
+
+
 def build_outbound_headers(
     authorization: str,
     limits: GoProLimits,
@@ -109,7 +122,9 @@ class GoProTransport:
         self._token_manager: GigaChatTokenManager = (
             token_manager or GigaChatTokenManager(credentials, limits, ca_file=ca_file)
         )
-        self._opener: OpenerDirector = build_secure_opener(ca_file)
+        self._opener: OpenerDirector = build_secure_opener(
+            ca_file, headers_timeout_s=self._idle_timeout_s,
+        )
 
     def validate_endpoint(self) -> None:
         """Проверяет точный origin до получения токена и перед отправкой."""
@@ -229,7 +244,8 @@ class GoProTransport:
             raise GoProUpstreamError(
                 upstream_invalid_response("gopro_redirect_forbidden")
             ) from None
-        except (URLError, OSError):
+        except (URLError, OSError) as error:
+            _log_open_failure(error)
             raise presend_transport_error("gopro_connect_failed") from None
 
     def chunks(self, response: HTTPResponse) -> Iterator[bytes]:

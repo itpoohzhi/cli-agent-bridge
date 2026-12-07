@@ -5,15 +5,16 @@ from __future__ import annotations
 import io
 import json
 import socket
+import ssl
 from collections.abc import Mapping
 from email.message import Message
 from http import HTTPStatus
-from http.client import HTTPResponse
+from http.client import HTTPSConnection, HTTPResponse
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from urllib.error import HTTPError, URLError
-from urllib.request import OpenerDirector
+from urllib.request import HTTPSHandler, OpenerDirector, ProxyHandler
 
 import pytest
 import yaml
@@ -27,7 +28,10 @@ from core.gopro_errors import GoProErrorMapping, GoProUpstreamError
 from core.gopro_limits import GoProLimits, load_gopro_limits
 from core.gopro_session import SESSION_CLASS_HEADER
 from core.gopro_sse import GoProStreamTranscoder, SSEFrameParser
-from core.gopro_token_manager import GigaChatTokenManager, GoProTokenError
+from core.gopro_token_manager import (
+    GigaChatTokenManager, GoProTokenError, NoRedirectHandler,
+    _SplitTimeoutHTTPSConnection, build_secure_opener,
+)
 from core.gopro_transport import GoProTransport
 from core.passthrough_adapter_runtime import PassthroughRouteRefusal
 from core.url_origin_policy import base_url_allowed
@@ -190,6 +194,53 @@ def test_adapter_stream_and_client_gone(
     s_gone = _Sink(gone=True)
     adapter.handle(request={"model": "gigachat-4-708b-a41", "stream": True, "messages": [{"role": "user", "content": "q"}]}, headers={}, sink=s_gone)
     assert s_gone.status == 0
+
+
+@pytest.mark.parametrize("value", [0, -1.0, float("nan"), float("inf"), True])
+def test_headers_timeout_invalid(value: float) -> None:
+    with pytest.raises(ValueError, match="^gopro_headers_timeout_invalid$"):
+        _ = build_secure_opener(headers_timeout_s=value)
+
+
+def test_secure_opener_timeouts(limits: GoProLimits, monkeypatch: pytest.MonkeyPatch) -> None:
+    contexts: list[ssl.SSLContext] = []
+    original = ssl.create_default_context
+
+    def context(*, cafile: str | None = None) -> ssl.SSLContext:
+        result = original(cafile=cafile)
+        contexts.append(result)
+        return result
+
+    monkeypatch.setattr(ssl, "create_default_context", context)
+    opener = build_secure_opener(headers_timeout_s=limits.token_timeout_s)
+    handle_open_attr, handlers_attr, proxies_attr = "handle_open", "handlers", "proxies"
+    handle_open = cast("dict[str, object]", getattr(opener, handle_open_attr))
+    handlers = cast("list[object]", getattr(opener, handlers_attr))
+    assert isinstance(handle_open["http"], list)
+    assert not any(isinstance(h, ProxyHandler) and cast("dict[str, str]", getattr(h, proxies_attr)) for h in handlers)
+    assert any(isinstance(h, NoRedirectHandler) for h in handlers)
+    assert contexts[0].verify_mode == ssl.CERT_REQUIRED and contexts[0].check_hostname
+    default_handlers = cast("list[object]", getattr(build_secure_opener(), handlers_attr))
+    assert any(type(h) is HTTPSHandler for h in default_handlers)
+    events: list[object] = []
+    connection = _SplitTimeoutHTTPSConnection(
+        "unused.invalid", timeout=limits.connect_timeout_s,
+    )
+    monkeypatch.setattr(connection, "_headers_timeout_s", limits.token_timeout_s)
+    response = cast("HTTPResponse", cast("object", _Resp(b"")))
+
+    with socket.socket() as sock:
+        monkeypatch.setattr(connection, "sock", sock)
+
+        def getresponse(_self: HTTPSConnection) -> HTTPResponse:
+            assert sock.gettimeout() == limits.token_timeout_s
+            events.append(response)
+            return response
+
+        monkeypatch.setattr(HTTPSConnection, "getresponse", getresponse)
+        assert connection.timeout == limits.connect_timeout_s
+        assert connection.getresponse() is response
+    assert events == [response]
 
 
 def test_transport_guards_and_path_allowlist(limits: GoProLimits) -> None:

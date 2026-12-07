@@ -3,7 +3,7 @@
 manifest_version: 1
 provider_id: cloudru
 kind: passthrough
-enabled: true
+enabled: false  # LIMIT-BLOCKED: model-notes.md; включение — отдельным решением владельца.
 required: false
 priority: 10
 # Failover-резерв за корпоративным gigachat-corp (priority 5, weight 100); weight 0 исключает 50/50 делёж.
