@@ -27,6 +27,7 @@ class GoProLimits:
     """Неизменяемые проверенные лимиты GoPro (все числа строго больше нуля)."""
 
     token_path: str
+    openai_chat_path: str
     chat_path: str
     models_path: str
     env_file_env: str
@@ -123,9 +124,8 @@ def load_gopro_limits(config: Mapping[str, object]) -> GoProLimits:
     safety_cap_s = _positive_float(config, "safety_cap_s")
     return GoProLimits(
         token_path=_text(config, "token_path"),
-        chat_path=_text(config, "chat_path"),
-        models_path=_text(config, "models_path"),
-        env_file_env=_text(config, "env_file_env"),
+        chat_path=_text(config, "chat_path"), openai_chat_path=_text(config, "openai_chat_path"),
+        models_path=_text(config, "models_path"), env_file_env=_text(config, "env_file_env"),
         default_env_file=_text(config, "default_env_file"),
         profile_env=_text(config, "profile_env"),
         default_profile=_text(config, "default_profile"),

@@ -1,11 +1,11 @@
 {
-  "compiled_at": "2026-12-07T14:12:58+0300",
+  "compiled_at": "2026-12-07T15:40:09+0300",
   "compiler_version": 1,
-  "fleet_sha256": "60e716b92239333481b6e3aaa71c2dc4b99b940e16eb6838ee9ed1958351db13",
+  "fleet_sha256": "900cf3aec2c94ae38f8ebe229465c1088ecc6b46dc0e76e868a79cf422b55970",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
-      "_fleet.yaml": "0743278513e741b023ec52c0414041b2f2ef2bc4f01b118329f3e68347ed14d0",
+      "_fleet.yaml": "36b75cb5904d5cb58035176d4a65fd56636e2f3f2225db9e5a0a4043e3b04db2",
       "agy-passthrough.yaml": "7a05b980065274efc347c8c7b6bcce95c58a01954ac4b53083ab840d0118915f",
       "agy.yaml": "f21782744cd069bb20b990c9d2e870e33f6aa49b17414f88b6a10de91cb2c1ce",
       "claude-p-bridge-http.yaml": "86f7b8213391cc6f2def54ed12a840b64dc879309579f8b2056750eb2468fc69",
@@ -18,6 +18,7 @@
       "dashscope-intl.yaml": "fba36e2004cb19f4c60bb6e185e8c9e3c80b56d8a27db9646cb060f67e59e2e4",
       "deepseek-direct.yaml": "acc2f259ee2b16053286dff1bae3fbcd6ebc036059600b4f78a25a6964528690",
       "droid.yaml": "d2e2381093c695824123749e302d57028a113b7a522d7b29a8cdcc6b1c661e47",
+      "gigachat-corp-openai.yaml": "2b4df72de74aa20b65b746d59d8bfc7a1b6a85964f29b29bff739a2eaf07c704",
       "gigachat-corp.yaml": "f8c7e756520819ed74d28a613a594261f9b8ed871cfd5ecfea5fef20094014a7",
       "muse.yaml": "350c43ad001cbdd38b460ce103fb2b7c08273fa2f056494c191676e84f9f7da7",
       "neuralwatt-flex.yaml": "41fa727cca3e849c88c3cdc41bf1882489c1bfeb908c809ffe604ab945894b53",
@@ -33,7 +34,7 @@
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
       "qoder-acp.yaml": "0bf859496dbfa48f4d83a795ada715164fa15402d6fbd8724e0ef6058cdd05c5"
     },
-    "manifests_sha256": "f71308876f1dfa813a9465f6d2f5e875fe094c64af4f90cd1b28d2df3b5b15e7"
+    "manifests_sha256": "181320ee1797f6967eeabda10c5f69397b7fb5241996d0f5374a0ae3d74a57a2"
   },
   "models": {
     "beam-free": {
@@ -361,6 +362,18 @@
       "history": [],
       "in_fleet": true,
       "provider": "gigachat-corp",
+      "quorum_eligible": false,
+      "quota_group": "gigachat-corp",
+      "status": "quarantine"
+    },
+    "gigachat-4-708b-a41-openai": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "Sber",
+      "family_source": "exact_map",
+      "history": [],
+      "in_fleet": true,
+      "provider": "gigachat-corp-openai",
       "quorum_eligible": false,
       "quota_group": "gigachat-corp",
       "status": "quarantine"
@@ -999,6 +1012,22 @@
       "bridge": true,
       "enabled": true,
       "kind": "gigachat_gopro",
+      "max_concurrent": 10,
+      "quota_group": "gigachat-corp",
+      "timeout_s": 1800
+    },
+    "gigachat-corp-openai": {
+      "allow_base_url": [
+        {
+          "host": "gigachat.sberdevices.ru",
+          "path_prefix": "/",
+          "port": 443,
+          "scheme": "https"
+        }
+      ],
+      "bridge": true,
+      "enabled": true,
+      "kind": "gigachat_gopro_openai",
       "max_concurrent": 10,
       "quota_group": "gigachat-corp",
       "timeout_s": 1800

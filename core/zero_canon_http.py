@@ -218,7 +218,7 @@ def _origin_allowed(meta: _ProviderMeta) -> bool:
     Для `gigachat_gopro` политика `should_forward_review_profile` не применяется вовсе
     (эквивалент строгого `False`): профиль ревью никогда не уходит корпоративному апстриму.
     """
-    if meta.kind == _GIGACHAT_GOPRO_KIND:
+    if meta.kind in (_GIGACHAT_GOPRO_KIND, "gigachat_gopro_openai"):
         return remote_https_origin_valid(meta.base_url)
     return _url_allowed(meta.base_url, meta.trust_profile)
 

@@ -192,7 +192,7 @@ class GoProTransport:
             raise  # unreachable
 
     def _precheck_open(self, path: str, body: bytes) -> None:
-        if path not in (self._limits.chat_path, self._limits.models_path):
+        if path not in (self._limits.chat_path, self._limits.openai_chat_path, self._limits.models_path):
             raise ValueError("gopro_path_denied")
         if len(body) > self._limits.max_body_bytes:
             raise GoProUpstreamError(request_body_too_large(len(body), self._limits.max_body_bytes))

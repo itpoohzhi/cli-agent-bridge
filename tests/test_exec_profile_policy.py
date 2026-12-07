@@ -144,7 +144,7 @@ def test_supported_profiles(protocol: str, fingerprint: str, profile: str) -> No
         *(
             (k, p)
             for k in ("http_upstream", "openai_compat")
-            for p in ("http_upstream", "openai_compat", "neuralwatt", "dashscope", "gigachat_gopro", "cloudru", "opencode-go")
+            for p in ("http_upstream", "openai_compat", "neuralwatt", "dashscope", "gigachat_gopro", "gigachat_gopro_openai", "cloudru", "opencode-go")
         ),
     ),
 )

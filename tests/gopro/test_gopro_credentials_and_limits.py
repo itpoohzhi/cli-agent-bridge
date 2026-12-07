@@ -270,7 +270,7 @@ def redirect_pair() -> Iterator[tuple[FakeUpstream, FakeUpstream]]:
 
 
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
-@pytest.mark.parametrize("endpoint", ["token_path", "models_path", "chat_path"])
+@pytest.mark.parametrize("endpoint", ["token_path", "models_path", "chat_path", "openai_chat_path"])
 def test_ver014_redirect_never_forwards_authorization(
     limits: GoProLimits, redirect_pair: tuple[FakeUpstream, FakeUpstream], status: int, endpoint: str
 ) -> None:

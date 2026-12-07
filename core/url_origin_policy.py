@@ -10,7 +10,7 @@ from urllib.parse import SplitResult, unquote, urlsplit
 
 from core import backend_routing_models as _routing_models
 
-PASSTHROUGH_FAMILY_KINDS = frozenset({"passthrough", "gigachat_gopro"})
+PASSTHROUGH_FAMILY_KINDS = frozenset({"passthrough", "gigachat_gopro", "gigachat_gopro_openai"})
 PORT_MIN, PORT_MAX = 1, 65535  # границы TCP-порта: протокольный инвариант, не порог
 HTTPS_DEFAULT_PORT = 443  # стандартный порт протокола HTTPS (RFC 9110)
 LOOPBACK_HOSTS = ("127.0.0.1", "::1")

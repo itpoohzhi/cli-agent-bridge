@@ -206,7 +206,7 @@ PIN_REQUIRED_KINDS = frozenset({"muse"})
 PASSTHROUGH_KIND = "passthrough"
 # Корпоративный GoPro-шов того же семейства (AD-001): удалённый https-origin, credentials в RAM.
 GIGACHAT_GOPRO_KIND = "gigachat_gopro"
-
+GIGACHAT_GOPRO_OPENAI_KIND = "gigachat_gopro_openai"
 
 def _str_list(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(v, str) and v for v in value)
@@ -425,7 +425,7 @@ def backend_entry_error(
             ):
                 return "backend_base_url_invalid"
         elif not isinstance(base_url, str) or not _origin_policy.base_url_allowed(
-            kind, base_url, remote_https_allowed=kind == GIGACHAT_GOPRO_KIND
+            kind, base_url, remote_https_allowed=kind in (GIGACHAT_GOPRO_KIND, GIGACHAT_GOPRO_OPENAI_KIND)
         ):
             # legacy: BRIDGE_PROVIDER_CONSTRAINTS_ENABLED — та же единая политика origin.
             return "backend_base_url_invalid"

@@ -170,7 +170,7 @@ def test_compile_is_byte_deterministic() -> None:
     assert fc.canonical_json(first.sidecar) == fc.canonical_json(second.sidecar)
     standard = (json.dumps(first.fleet, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     assert render_fleet_json(first.fleet) == standard
-    assert len(standard.splitlines()) <= 2400  # Замер 2280 строк (+запас) с маршрутами kimi-k3.1-pro, NeuralWatt и dashscope-intl-k2..k4.
+    assert len(standard.splitlines()) <= 2550  # Замер 2432 строк (+запас) после добавления маршрута gigachat-corp-openai (2026-12-07).
     assert len(render_fleet_json(first.sidecar).splitlines()) <= 1400  # Замер 1295 строк (+запас) с теми же маршрутами и sidecar-секциями.
 
 

@@ -125,14 +125,19 @@ class StdioResidentAdapter(BackendAdapter):
         """Сообщает фасаду, разрешён ли resident-путь флагом."""
         if not self._config.enabled:
             return False
-        from adapters import stdio_drivers as drivers
+        from adapters.stdio_drivers import (
+            is_agy_resident_enabled,
+            is_codex_app_server_v2_enabled,
+            is_opencode_resident_enabled,
+            is_resident_enabled,
+        )
 
         protocol = self._sync_protocol()
         checks: dict[str, Callable[[], bool]] = {
-            "opencode-acp": drivers.is_opencode_resident_enabled,
-            "msp-v1": drivers.is_resident_enabled,
-            "codex-app-server-v2": drivers.is_codex_app_server_v2_enabled,
-            "agy-stream-json": lambda: drivers.is_agy_resident_enabled(os.environ),
+            "opencode-acp": is_opencode_resident_enabled,
+            "msp-v1": is_resident_enabled,
+            "codex-app-server-v2": is_codex_app_server_v2_enabled,
+            "agy-stream-json": lambda: is_agy_resident_enabled(os.environ),
         }
         check = checks.get(protocol)
         return check() if check is not None else True
