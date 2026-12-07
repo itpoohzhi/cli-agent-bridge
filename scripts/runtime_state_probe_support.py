@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import tempfile
 import urllib.error
@@ -32,14 +33,12 @@ class ProbeConfig:
     expected_slots: int
     restart_between_turns: bool
     require_cache_hit: bool
-
 def _mapping(value: object) -> dict[str, object]:
     if isinstance(value, Mapping):
         return {str(k): v for k, v in cast(Mapping[object, object], value).items()}
     if is_dataclass(value) and not isinstance(value, type):
         return cast(dict[str, object], asdict(value))
     raise ValueError("Expected a mapping or dataclass")
-
 def _layout(root: Path, slot: str) -> dict[str, object]:
     config = load_runtime_state_config(env={
         "BRIDGE_RUNTIME_STATE_ENABLED": "1", "BRIDGE_RUNTIME_STATE_ROOT": str(root),
@@ -48,7 +47,6 @@ def _layout(root: Path, slot: str) -> dict[str, object]:
         config, RuntimeStateIdentity(slot_name=slot, generation="0"),
         Path("/home/agy"), AGY_CLI_STATE_PROFILE,
     ))
-
 def _write_report(directory: Path, name: str, report: dict[str, object]) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stream:
@@ -59,32 +57,27 @@ def _write_report(directory: Path, name: str, report: dict[str, object]) -> None
         temporary.replace(directory / name)
     finally:
         temporary.unlink(missing_ok=True)
-
 def _guard_slot(docker_cfg: object, slot: str) -> bool:
     try:
         result = cast(Callable[..., object], token_guard.check_slot)(docker_cfg, slot)
         return result is None or result is True
     except (OSError, ValueError):
         return False
-
 def _safe_mode(path: Path, mode: int, directory: bool = False) -> bool:
     info = path.lstat()
     correct_type = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
     return correct_type and stat.S_IMODE(info.st_mode) == mode
-
 def _slot_metadata(path: Path) -> dict[str, object]:
     token = path / ".gemini" / "jetski-standalone-oauth-token"
     return {
         "slot": path.name, "directory_ok": _safe_mode(path, 0o700, True),
         "token_mode_ok": _safe_mode(token, 0o600),
     }
-
 def _in_generation(path: Path, root: Path) -> bool:
     parts = path.relative_to(root).parts
     if path.name == ".lock":
         return len(parts) == 4 and parts[0] == "v1"
     return any(name == "gen" and index + 2 < len(parts) for index, name in enumerate(parts))
-
 def _runtime_scan(root: Path) -> dict[str, int]:
     symlinks, misplaced = int(root.is_symlink()), 0
     if root.is_symlink():
@@ -99,32 +92,25 @@ def _runtime_scan(root: Path) -> dict[str, int]:
             if sensitive and not _in_generation(path, root):
                 misplaced += 1
     return {"symlinks": symlinks, "misplaced_tokens": misplaced}
-
 def _dead_snapshot(path: Path) -> int:
+    if path.is_symlink() or not path.is_dir():
+        return 1
+    match = re.fullmatch(r"snap-([1-9][0-9]*)-.+", path.name)
+    if match is None:
+        return 1
     try:
-        metadata = _mapping(cast(object, json.loads(path.read_text(encoding="utf-8"))))
-        pid = metadata.get("pid")
-        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-            return 1
-        os.kill(pid, 0)
+        os.kill(int(match.group(1)), 0)
     except ProcessLookupError:
         return 1
     except PermissionError:
         return 0
-    except (OSError, ValueError, TypeError):
-        return 1
     return 0
-
-def _snapshot_scan(root: Path) -> int:
-    if root.is_symlink():
+def _snapshot_scan(snapshots_root: Path) -> int:
+    if snapshots_root.is_symlink():
         raise ValueError("Symlinked snapshot root")
-    stale = 0
-    for directory, directories, files in os.walk(root, followlinks=False):
-        for name in directories + files:
-            if (Path(directory) / name).is_symlink():
-                raise ValueError("Symlinked snapshot entry")
-        stale += sum(_dead_snapshot(Path(directory) / name) for name in files)
-    return stale
+    if not snapshots_root.exists():
+        return 0
+    return sum(_dead_snapshot(entry) for entry in snapshots_root.iterdir())
 
 def _audit_scan(root: Path, enabled: bool, launch: Path) -> dict[str, int]:
     scan = {"symlinks": 0, "misplaced_tokens": 0}
@@ -252,6 +238,11 @@ def _synthetic_slot(slot: Path) -> None:
     token.chmod(0o600)
     (cli / "antigravity-oauth-token").symlink_to("../jetski-standalone-oauth-token")
 
+def _check_audit(cfg: ProbeConfig, ok: bool, stale: int) -> None:
+    report = run_r5_audit(cfg)
+    if report["ok"] is not ok or _mapping(report["scan"])["stale_dead_pid_snapshots"] != stale:
+        raise ValueError("Unexpected synthetic audit result")
+
 def _audit_self_test(target: Path) -> None:
     overrides = {
         "BRIDGE_RUNTIME_STATE_ENABLED": "1", "BRIDGE_RUNTIME_STATE_ROOT": str(target / "state"),
@@ -269,8 +260,13 @@ def _audit_self_test(target: Path) -> None:
         root = Path(docker_cfg.runtime_state.root)
         root.mkdir(parents=True, exist_ok=True)
         cfg = ProbeConfig("", "", "", slot.name, target / "reports", 1, False, False)
-        if run_r5_audit(cfg)["ok"] is not True:
-            raise ValueError("Valid synthetic audit failed")
+        snapshots = target / "launch" / "token-snapshots"
+        (snapshots / f"snap-{os.getpid()}-live").mkdir(parents=True)
+        _check_audit(cfg, True, 0)
+        dead = snapshots / "snap-999999-dead"
+        dead.mkdir()
+        _check_audit(cfg, False, 1)
+        dead.rmdir()
         (root / "unsafe-link").symlink_to(slot, target_is_directory=True)
         if run_r5_audit(cfg)["ok"] is not False:
             raise ValueError("Symlinked synthetic audit passed")
