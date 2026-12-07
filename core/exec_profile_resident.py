@@ -10,7 +10,9 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
+from core.backend_adapter import strip_bridge_secrets
 from core.subbridge_zero_canon import is_zero_canon_profile
+from core.zero_canon_fs import _SECRET_ENV_EXACT, _SECRET_ENV_SUFFIXES
 from core.exec_profile_host import ExecProfileService, get_exec_service
 from core.exec_profile_sessions import ExecTurnLease
 from core.exec_profile_types import ExecPlan
@@ -26,6 +28,22 @@ from core.stdio_resident.runtime_types import ResidentTurnOptions
 
 if TYPE_CHECKING:
     from adapters.stdio_resident_runtime import ResidentTrustConfig
+
+
+def sanitize_exec_spawn_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Возвращает копию окружения exec-процесса без сервисных секретов моста.
+
+    Вход и ``os.environ`` не мутируются. Имена сверяются без учёта регистра:
+    удаляются ``BRIDGE_KEY``, ``BRIDGE_API_KEY``, ``INTERNAL_SERVICE_KEY``,
+    ``META_API_KEY``, ``*_BRIDGE_KEY``, ``*_SERVICE_KEY`` и всё, что убирает
+    ``strip_bridge_secrets``. Runtime-переменные (``PATH``, ``HOME``, прокси,
+    ``FACTORY_API_KEY``, ``OPENAI_*``, ``CODEX_HOME`` и т.д.) сохраняются.
+    """
+    cleaned = strip_bridge_secrets(dict(env))
+    return {
+        k: v for k, v in cleaned.items()
+        if (u := k.upper()) not in _SECRET_ENV_EXACT and not u.endswith(_SECRET_ENV_SUFFIXES)
+    }
 
 
 @dataclass(frozen=True, slots=True)
