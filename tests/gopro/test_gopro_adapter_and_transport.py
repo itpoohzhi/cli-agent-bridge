@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import socket
@@ -253,6 +254,47 @@ def test_secure_opener_timeouts(limits: GoProLimits, monkeypatch: pytest.MonkeyP
         assert connection.getresponse() is response
         assert sock.gettimeout() == limits.connect_timeout_s
     assert events == [response]
+
+
+def test_split_timeout_getresponse_closed_socket_does_not_mask_errors(
+    limits: GoProLimits, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typing import cast
+
+    from core.gopro_token_manager import _SplitTimeoutHTTPSConnection
+
+    response = cast("HTTPResponse", object())
+
+    def exercise(close_connection: bool, error: str | None) -> None:
+        connection = _SplitTimeoutHTTPSConnection(
+            "unused.invalid", timeout=limits.connect_timeout_s
+        )
+        connection._headers_timeout_s = limits.token_timeout_s
+        with socket.socket() as sock:
+            sock.settimeout(limits.connect_timeout_s)
+            monkeypatch.setattr(connection, "sock", sock)
+
+            def getresponse(self: HTTPSConnection) -> HTTPResponse:
+                if close_connection:
+                    self.close()
+                else:
+                    sock.close()
+                if error is not None:
+                    raise ConnectionResetError(errno.ECONNRESET, error)
+                return response
+
+            monkeypatch.setattr(HTTPSConnection, "getresponse", getresponse)
+            if error is None:
+                assert connection.getresponse() is response
+            else:
+                with pytest.raises(ConnectionResetError) as caught:
+                    _ = connection.getresponse()
+                assert caught.value.errno == errno.ECONNRESET
+                assert caught.value.strerror == error
+
+    exercise(close_connection=True, error="reset")
+    exercise(close_connection=True, error=None)
+    exercise(close_connection=False, error="closed-fd")
 
 
 def test_gopro_real_ssot_timeouts() -> None:

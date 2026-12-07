@@ -83,7 +83,11 @@ class _SplitTimeoutHTTPSConnection(HTTPSConnection):
             try:
                 return super().getresponse()
             finally:
-                sock.settimeout(previous)
+                if cast("object", self.sock) is sock and sock.fileno() != -1:
+                    try:
+                        sock.settimeout(previous)
+                    except OSError:
+                        pass
         return super().getresponse()
 
 
