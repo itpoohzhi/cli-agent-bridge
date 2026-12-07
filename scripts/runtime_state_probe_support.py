@@ -1,7 +1,6 @@
 # pyright: reportMissingImports=false
 from __future__ import annotations
 
-import importlib
 import json
 import os
 import stat
@@ -14,13 +13,14 @@ from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import cast
 
+from docker_launcher.agy_docker import token_guard
+from docker_launcher.agy_docker.contracts import load_docker_config
 from docker_launcher.agy_docker.state_profile import AGY_CLI_STATE_PROFILE
 from runtime_state import (
     RuntimeStateIdentity,
     build_runtime_state_layout,
     load_runtime_state_config,
 )
-
 
 @dataclass(frozen=True)
 class ProbeConfig:
@@ -33,7 +33,6 @@ class ProbeConfig:
     restart_between_turns: bool
     require_cache_hit: bool
 
-
 def _mapping(value: object) -> dict[str, object]:
     if isinstance(value, Mapping):
         return {str(k): v for k, v in cast(Mapping[object, object], value).items()}
@@ -41,39 +40,18 @@ def _mapping(value: object) -> dict[str, object]:
         return cast(dict[str, object], asdict(value))
     raise ValueError("Expected a mapping or dataclass")
 
-
-def _layout(
-    root: Path | None = None, slot: str = "synthetic-slot"
-) -> dict[str, object]:
-    cfg = load_runtime_state_config(
-        env={
-            "BRIDGE_RUNTIME_STATE_ENABLED": "1",
-            "BRIDGE_RUNTIME_STATE_ROOT": str(
-                root or Path(tempfile.gettempdir()) / "rs-selftest"
-            ),
-        }
-    )
-    identity = RuntimeStateIdentity(slot_name=slot, generation="0")
-    return _mapping(
-        build_runtime_state_layout(
-            cfg, identity, Path("/home/agy"), AGY_CLI_STATE_PROFILE
-        )
-    )
-
-
-def _path(layout: Mapping[str, object], names: tuple[str, ...]) -> Path:
-    for name in names:
-        value = layout.get(name)
-        if isinstance(value, (str, Path)):
-            return Path(value)
-    raise ValueError("Missing runtime_state path projection")
-
+def _layout(root: Path, slot: str) -> dict[str, object]:
+    config = load_runtime_state_config(env={
+        "BRIDGE_RUNTIME_STATE_ENABLED": "1", "BRIDGE_RUNTIME_STATE_ROOT": str(root),
+    })
+    return _mapping(build_runtime_state_layout(
+        config, RuntimeStateIdentity(slot_name=slot, generation="0"),
+        Path("/home/agy"), AGY_CLI_STATE_PROFILE,
+    ))
 
 def _write_report(directory: Path, name: str, report: dict[str, object]) -> None:
     directory.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=directory, delete=False
-    ) as stream:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stream:
         temporary = Path(stream.name)
         json.dump(report, stream, sort_keys=True, indent=2)
         stream.write("\n")
@@ -82,78 +60,45 @@ def _write_report(directory: Path, name: str, report: dict[str, object]) -> None
     finally:
         temporary.unlink(missing_ok=True)
 
-
-def _guard_slot(slot_dir: Path) -> bool:
-    module = importlib.import_module("token_guard")
-    check = cast(Callable[..., object], getattr(module, "check_slot"))
-    result = check(slot_dir)
-    if isinstance(result, bool):
-        return result
-    metadata = _mapping(result)
-    valid = metadata.get("status") == "VALID_JSON"
-    return valid and metadata.get("ok", True) is True
-
-
-def _token_valid(path: Path) -> bool:
-    module = importlib.import_module("token_guard")
-    sanitize = cast(Callable[..., object], getattr(module, "sanitize_token_bytes"))
-    raw = path.read_bytes()
+def _guard_slot(docker_cfg: object, slot: str) -> bool:
     try:
-        result = sanitize(raw)
-        if isinstance(result, bool):
-            return result
-        if isinstance(result, str):
-            return result == "VALID_JSON"
-        if isinstance(result, Mapping):
-            metadata = _mapping(result)
-            return metadata.get("status") == "VALID_JSON"
-        if isinstance(result, tuple):
-            return any(item == "VALID_JSON" for item in cast(tuple[object, ...], result))
+        result = cast(Callable[..., object], token_guard.check_slot)(docker_cfg, slot)
+        return result is None or result is True
+    except (OSError, ValueError):
         return False
-    finally:
-        del raw
 
+def _safe_mode(path: Path, mode: int, directory: bool = False) -> bool:
+    info = path.lstat()
+    correct_type = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+    return correct_type and stat.S_IMODE(info.st_mode) == mode
 
 def _slot_metadata(path: Path) -> dict[str, object]:
-    info = path.lstat()
-    directory_ok = stat.S_ISDIR(info.st_mode) and not path.is_symlink()
-    token = path / "token.json"
-    token_ok = False
-    if directory_ok and token.exists() and not token.is_symlink():
-        token_info = token.lstat()
-        token_ok = (
-            stat.S_ISREG(token_info.st_mode)
-            and stat.S_IMODE(token_info.st_mode) == 0o600
-            and _token_valid(token)
-        )
+    token = path / ".gemini" / "jetski-standalone-oauth-token"
     return {
-        "directory_ok": directory_ok,
-        "token_mode_ok": token_ok,
-        "valid_json": token_ok,
-        "guard_ok": directory_ok and _guard_slot(path),
+        "slot": path.name, "directory_ok": _safe_mode(path, 0o700, True),
+        "token_mode_ok": _safe_mode(token, 0o600),
     }
 
+def _in_generation(path: Path, root: Path) -> bool:
+    parts = path.relative_to(root).parts
+    if path.name == ".lock":
+        return len(parts) == 4 and parts[0] == "v1"
+    return any(name == "gen" and index + 2 < len(parts) for index, name in enumerate(parts))
 
-def _negative_scan(root: Path, slots: Path) -> dict[str, object]:
-    symlinks = 0
-    misplaced_tokens = 0
-    stale = 0
+def _runtime_scan(root: Path) -> dict[str, int]:
+    symlinks, misplaced = int(root.is_symlink()), 0
+    if root.is_symlink():
+        return {"symlinks": symlinks, "misplaced_tokens": misplaced}
     for directory, directories, files in os.walk(root, followlinks=False):
         for name in directories + files:
             path = Path(directory) / name
-            if path.is_symlink():
-                symlinks += 1
-                continue
-            if name == "token.json" and path.parent.parent != slots:
-                misplaced_tokens += 1
-            if "snapshot" in name.lower() and path.is_file():
-                stale += _dead_snapshot(path)
-    return {
-        "symlinks": symlinks,
-        "misplaced_tokens": misplaced_tokens,
-        "stale_dead_pid_snapshots": stale,
-    }
-
+            symlinks += int(path.is_symlink())
+            sensitive = name in {
+                "token.json", "jetski-standalone-oauth-token", "oauth", ".env", ".lock",
+            }
+            if sensitive and not _in_generation(path, root):
+                misplaced += 1
+    return {"symlinks": symlinks, "misplaced_tokens": misplaced}
 
 def _dead_snapshot(path: Path) -> int:
     try:
@@ -170,47 +115,71 @@ def _dead_snapshot(path: Path) -> int:
         return 1
     return 0
 
+def _snapshot_scan(root: Path) -> int:
+    if root.is_symlink():
+        raise ValueError("Symlinked snapshot root")
+    stale = 0
+    for directory, directories, files in os.walk(root, followlinks=False):
+        for name in directories + files:
+            if (Path(directory) / name).is_symlink():
+                raise ValueError("Symlinked snapshot entry")
+        stale += sum(_dead_snapshot(Path(directory) / name) for name in files)
+    return stale
+
+def _audit_scan(root: Path, enabled: bool, launch: Path) -> dict[str, int]:
+    scan = {"symlinks": 0, "misplaced_tokens": 0}
+    if enabled and (root.exists() or root.is_symlink()):
+        scan.update(_runtime_scan(root))
+    scan["stale_dead_pid_snapshots"] = _snapshot_scan(launch / "token-snapshots")
+    return scan
+
+def _slots_ok(metadata: list[dict[str, object]], cfg: ProbeConfig) -> bool:
+    return (
+        len(metadata) == cfg.expected_slots
+        and any(item["slot"] == cfg.slot for item in metadata)
+        and all(item["directory_ok"] and item["token_mode_ok"] for item in metadata)
+    )
 
 def run_r5_audit(cfg: ProbeConfig) -> dict[str, object]:
     report: dict[str, object] = {"ok": False, "kind": "r5"}
     try:
-        layout = _layout(slot=cfg.slot)
-        root = _path(layout, ("runtime_root", "root"))
-        slots = _path(layout, ("slots_dir", "slots_root", "slots"))
-        if root.is_symlink() or slots.is_symlink():
-            raise ValueError("Symlinked runtime layout")
-        if not root.is_dir() or not slots.is_dir() or not slots.is_relative_to(root):
-            raise ValueError("Invalid runtime layout")
-        entries = sorted(slots.iterdir())
-        metadata = [_slot_metadata(path) for path in entries]
-        scan = _negative_scan(root, slots)
-        report.update({"slots": metadata, "scan": scan})
-        report["ok"] = (
-            len(entries) == cfg.expected_slots
-            and any(path.name == cfg.slot for path in entries)
-            and all(all(value is True for value in item.values()) for item in metadata)
-            and all(value == 0 for value in scan.values())
+        docker_cfg = load_docker_config()
+        layout = build_runtime_state_layout(
+            docker_cfg.runtime_state, RuntimeStateIdentity(slot_name=cfg.slot, generation="0"),
+            Path(docker_cfg.container_home), AGY_CLI_STATE_PROFILE,
         )
+        report["layout"] = {
+            "root": str(layout.root), "mount_specs": [str(spec) for spec in layout.mount_specs],
+            "reader_dirs": [str(path) for path in layout.reader_dirs],
+        }
+        slots = Path(docker_cfg.slots_root)
+        if slots.is_symlink() or not slots.is_dir():
+            raise ValueError("Invalid slots root")
+        metadata = [_slot_metadata(path) for path in sorted(slots.iterdir())]
+        scan = _audit_scan(
+            Path(docker_cfg.runtime_state.root), docker_cfg.runtime_state.enabled,
+            Path(docker_cfg.launch_root),
+        )
+        guard_ok = _guard_slot(docker_cfg, cfg.slot)
+        report.update({"slots": metadata, "scan": scan, "guard_ok": guard_ok})
+        report["ok"] = _slots_ok(metadata, cfg) and guard_ok and all(value == 0 for value in scan.values())
     except Exception:
         report["error"] = "audit_failed"
     _write_report(cfg.report_dir, "r5-report.json", report)
     return report
 
-
 def _post(url: str, payload: dict[str, object]) -> tuple[int, dict[str, object]]:
-    data = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
-        url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+        url, data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST",
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(request, timeout=120) as response:
-            status = response.status
             body: object = json.loads(response.read(4 * 1024 * 1024))
-            return status, _mapping(body)
+            return response.status, _mapping(body)
     except urllib.error.HTTPError as error:
         return error.code, {}
-
 
 def _cid(response: dict[str, object]) -> str | None:
     for key in ("conversation_id", "cid"):
@@ -218,7 +187,6 @@ def _cid(response: dict[str, object]) -> str | None:
         if isinstance(value, str) and value:
             return value
     return None
-
 
 def _cached(response: dict[str, object]) -> int:
     usage = response.get("usage")
@@ -230,20 +198,15 @@ def _cached(response: dict[str, object]) -> int:
     value = _mapping(details).get("cached_tokens")
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
-
 def _restart(cfg: ProbeConfig) -> bool:
     slot = urllib.parse.quote(cfg.slot, safe="")
-    status, _ = _post(
-        f"{cfg.bridge_url.rstrip('/')}/admin/slots/{slot}/restart", {}
-    )
+    status, _ = _post(f"{cfg.bridge_url.rstrip('/')}/admin/slots/{slot}/restart", {})
     return status == 200
-
 
 def _probe_mode(cfg: ProbeConfig, mode: str) -> dict[str, object]:
     messages: list[dict[str, object]] = [{"role": "user", "content": "Reply: ready"}]
     payload: dict[str, object] = {
-        "model": cfg.model, "slot": cfg.slot, "mode": mode,
-        "messages": messages, "stream": False,
+        "model": cfg.model, "slot": cfg.slot, "mode": mode, "messages": messages, "stream": False,
     }
     endpoint = f"{cfg.hub_url.rstrip('/')}/v1/chat/completions"
     first_status, first = _post(endpoint, payload)
@@ -252,21 +215,18 @@ def _probe_mode(cfg: ProbeConfig, mode: str) -> dict[str, object]:
     choices = first.get("choices")
     if not isinstance(choices, list) or not choices:
         raise ValueError("Missing first-turn assistant message")
-    choice = _mapping(cast(list[object], choices)[0])
-    assistant = _mapping(choice.get("message"))
+    assistant = _mapping(_mapping(cast(list[object], choices)[0]).get("message"))
     messages.extend([assistant, {"role": "user", "content": "Repeat your answer."}])
     if cid is not None:
         payload["conversation_id"] = cid
     second_status, second = _post(endpoint, payload)
-    same_cid = cid is not None and cid == _cid(second)
-    cached = _cached(second)
+    same_cid, cached = cid is not None and cid == _cid(second), _cached(second)
     return {
         "mode": mode, "http_status": [first_status, second_status],
         "same_cid": same_cid, "cached_tokens": cached, "restart_ok": restart_ok,
         "ok": first_status == second_status == 200 and same_cid and restart_ok
         and (not cfg.require_cache_hit or cached > 0),
     }
-
 
 def run_matrix_probe(cfg: ProbeConfig) -> dict[str, object]:
     rows: list[dict[str, object]] = []
@@ -275,24 +235,63 @@ def run_matrix_probe(cfg: ProbeConfig) -> dict[str, object]:
             rows.append(_probe_mode(cfg, mode))
         except Exception:
             rows.append({"mode": mode, "ok": False, "error": "probe_failed"})
-    report: dict[str, object] = {
-        "ok": all(row.get("ok") is True for row in rows), "matrix": rows,
-    }
+    report: dict[str, object] = {"ok": all(row.get("ok") is True for row in rows), "matrix": rows}
     _write_report(cfg.report_dir, "resume-report.json", report)
     return report
 
+def _synthetic_slot(slot: Path) -> None:
+    cli = slot / ".gemini" / "antigravity-cli"
+    cli.mkdir(parents=True, mode=0o700)
+    for path in (slot.parent, slot, slot / ".gemini", cli):
+        path.chmod(0o700)
+    token = slot / ".gemini" / "jetski-standalone-oauth-token"
+    token.write_text(json.dumps({
+        "access_token": "synthetic", "refresh_token": "synthetic",
+        "token_type": "Bearer", "expiry": 4102444800,
+    }), encoding="utf-8")
+    token.chmod(0o600)
+    (cli / "antigravity-oauth-token").symlink_to("../jetski-standalone-oauth-token")
+
+def _audit_self_test(target: Path) -> None:
+    overrides = {
+        "BRIDGE_RUNTIME_STATE_ENABLED": "1", "BRIDGE_RUNTIME_STATE_ROOT": str(target / "state"),
+        "AGY_DOCKER_SLOTS_ROOT": str(target / "slots"), "AGY_LAUNCH_ROOT": str(target / "launch"),
+    }
+    previous = {key: os.environ.get(key) for key in overrides}
+    try:
+        os.environ.update(overrides)
+        docker_cfg = load_docker_config()
+        slots = Path(docker_cfg.slots_root)
+        if slots != target / "slots" or Path(docker_cfg.launch_root) != target / "launch":
+            raise ValueError("Synthetic configuration was not isolated")
+        slot = slots / "synthetic-slot"
+        _synthetic_slot(slot)
+        root = Path(docker_cfg.runtime_state.root)
+        root.mkdir(parents=True, exist_ok=True)
+        cfg = ProbeConfig("", "", "", slot.name, target / "reports", 1, False, False)
+        if run_r5_audit(cfg)["ok"] is not True:
+            raise ValueError("Valid synthetic audit failed")
+        (root / "unsafe-link").symlink_to(slot, target_is_directory=True)
+        if run_r5_audit(cfg)["ok"] is not False:
+            raise ValueError("Symlinked synthetic audit passed")
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 def run_self_test() -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="runtime-probe-") as directory:
-        target = Path(directory)
-        first = _layout(target / "state", "synthetic-slot")
-        second = _layout(target / "state", "synthetic-slot-other")
-        if first == second:
+        target = Path(directory).resolve()
+        if _layout(target / "state", "synthetic-slot") == _layout(
+            target / "state", "synthetic-slot-other"
+        ):
             raise ValueError("Slot identity did not affect layout")
         for name in ("r5-report.json", "resume-report.json"):
             sample: dict[str, object] = {"ok": True, "synthetic": True}
             _write_report(target, name, sample)
-            restored: object = json.loads((target / name).read_text(encoding="utf-8"))
-            if restored != sample:
+            if json.loads((target / name).read_text(encoding="utf-8")) != sample:
                 raise ValueError("Report serialization failed")
-    return {"ok": True, "layout": True, "identity": True, "serialization": True}
+        _audit_self_test(target)
+    return {"ok": True, "layout": True, "identity": True, "serialization": True, "r5": True}
