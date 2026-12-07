@@ -203,12 +203,18 @@ class StdioResidentAdapter(BackendAdapter):
         mock_stream = vars(self._session_manager).get("execute_turn_stream")
         with resident_chat_gate(self, prepared):
             try:
-                raw_stream = mock_stream() if callable(mock_stream) else self._runtime.execute_turn(
-                    prepared.envelope, prepared.options
+                raw_stream: Iterator[DecodedChunk | None] | Any = (
+                    mock_stream()
+                    if callable(mock_stream)
+                    else self._runtime.execute_turn(prepared.envelope, prepared.options)
                 )
                 with closing(raw_stream):
+                    credits_sink = data.get("_turn_credits_sink")
                     yield from stream_assembled_deltas(
-                        cast(Iterator[DecodedChunk], raw_stream), usage_enabled=sample_usage_enabled(data), usage_sink=prepared.usage_sink
+                        (chunk for chunk in raw_stream if chunk is not None),
+                        usage_enabled=sample_usage_enabled(data),
+                        usage_sink=prepared.usage_sink,
+                        credits_sink=credits_sink if isinstance(credits_sink, list) else None,
                     )
             except BaseException:
                 self._abort_turn(prepared.extra_turn_context)

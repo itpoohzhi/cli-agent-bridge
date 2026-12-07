@@ -37,6 +37,7 @@ class RoutedTurnResult:
     reasoning: str
     usage: TurnUsage | None = None
     tool_calls: tuple[dict[str, Any], ...] = ()
+    total_credits: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +204,16 @@ def _consume_delta(
     return live_sent
 
 
+def _pick_last_credits(
+    sink: list[float], usage: TurnUsage | None, enabled: bool
+) -> float | None:
+    if not enabled:
+        return None
+    if sink:
+        return sink[-1]
+    return getattr(usage, "total_credits", None) if usage is not None else None
+
+
 def execute_routed_turn_result(
     execute_chat: Callable[[dict[str, Any]], Iterator[dict[str, Any]]],
     route: Any,
@@ -214,6 +225,7 @@ def execute_routed_turn_result(
     parts: dict[str, list[str]] = {"content": [], "reasoning_content": []}
     tool_calls: list[dict[str, Any]] = []
     usage_sink: list[TurnUsage] = []
+    credits_sink: list[float] = []
     live_sent, wire_fallback = 0, None
     try:
         if route.kind == KIND_BRIDGE:
@@ -225,6 +237,7 @@ def execute_routed_turn_result(
             "is_ephemeral": bool(request.get("is_ephemeral")) or route.is_ephemeral,
             "_usage_enabled": options.usage_enabled,
             "_turn_usage_sink": usage_sink,
+            "_turn_credits_sink": credits_sink,
         }
         for chunk in execute_chat(routed_req):
             if (parsed_u := _extract_chunk_usage(chunk, options.usage_enabled)) is not None:
@@ -238,4 +251,5 @@ def execute_routed_turn_result(
         last_u = _pick_last_usage(usage_sink, wire_fallback, options.usage_enabled)
         raise _attach_error_usage(build_routed_turn_error(exc, live_sent), last_u, live_sent) from exc
     final_u = _pick_last_usage(usage_sink, wire_fallback, options.usage_enabled)
-    return RoutedTurnResult("".join(parts["content"]), "".join(parts["reasoning_content"]), final_u, tuple(tool_calls))
+    final_credits = _pick_last_credits(credits_sink, final_u, options.usage_enabled)
+    return RoutedTurnResult("".join(parts["content"]), "".join(parts["reasoning_content"]), final_u, tuple(tool_calls), final_credits)

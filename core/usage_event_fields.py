@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any, TypeGuard
 
@@ -109,6 +110,14 @@ def _total_tokens(prompt: Any, completion: Any, reported_total: Any = None) -> i
     return total if total > 0 else None
 
 
+def extract_total_credits(value: Any) -> float | None:
+    """Неотрицательное конечное float-значение total_credits (bool и мусор -> None)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    credits = float(value)
+    return credits if math.isfinite(credits) and credits >= 0.0 else None
+
+
 def finalize_event_usage(meta: dict[str, Any]) -> dict[str, Any]:
     """Блок usage события: pop полей из meta, total_tokens и вывод usage_present по положительным токенам."""
     prompt = meta.pop("prompt_tokens", None)
@@ -120,6 +129,8 @@ def finalize_event_usage(meta: dict[str, Any]) -> dict[str, Any]:
     explicit_present = meta.pop("usage_present", None)
     raw_source = meta.pop("usage_source", None)
     raw_reason = meta.pop("usage_missing_reason", None)
+    total_credits = extract_total_credits(meta.pop("total_credits", None))
+    extra_credits = {"total_credits": total_credits} if total_credits is not None else {}
     total = _total_tokens(prompt, completion, reported_total)
     has_positive = any(_is_positive(value) for value in (prompt, completion, cached, reasoning, cache_creation, total))
     if explicit_present is not False and has_positive:
@@ -128,6 +139,7 @@ def finalize_event_usage(meta: dict[str, Any]) -> dict[str, Any]:
             "reasoning_tokens": reasoning, "cache_creation_tokens": cache_creation,
             "total_tokens": total, "usage_present": True,
             "usage_source": _resolve_usage_source(raw_source) or "upstream_report", "usage_missing_reason": None,
+            **extra_credits,
         }
     zero_fields = (prompt, completion, cached, reasoning, cache_creation, reported_total)
     has_zero_num = any(_is_number(value) for value in zero_fields) and not has_positive
@@ -135,4 +147,5 @@ def finalize_event_usage(meta: dict[str, Any]) -> dict[str, Any]:
     return {
         "prompt_tokens": None, "completion_tokens": None, "cached_tokens": None, "reasoning_tokens": None,
         "cache_creation_tokens": None, "total_tokens": None, "usage_present": False, "usage_source": None, "usage_missing_reason": reason,
+        **extra_credits,
     }

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Final, cast
 
 from core.runtime_env import (
@@ -65,6 +66,7 @@ class AssembledStreamDelta:
     is_terminal: bool = False
     is_tool_stop: bool = False
     usage: TurnUsage | None = None
+    total_credits: float | None = None
 
 
 def _parse_positive_int(raw: object) -> int | None:
@@ -178,6 +180,7 @@ class TurnStreamAssembler:
         self._step_separator: str = step_separator
         self._usage_enabled: bool = usage_enabled
         self._usage_accumulator: UsageAccumulator = UsageAccumulator()
+        self._total_credits: float | None = None
         self._saw_tool_calls: bool = False
         self._has_emitted_content: bool = False
         self._pending_step_separator: str = ""
@@ -189,7 +192,17 @@ class TurnStreamAssembler:
     @property
     def current_usage(self) -> TurnUsage | None:
         """Latest valid TurnUsage observed in this turn (None if disabled/absent)."""
-        return self._usage_accumulator.current if self._usage_enabled else None
+        if not self._usage_enabled:
+            return None
+        current = self._usage_accumulator.current
+        if current is not None and self._total_credits is not None:
+            return replace(current, total_credits=self._total_credits)
+        return current
+
+    @property
+    def current_total_credits(self) -> float | None:
+        """Latest valid quota total_credits observed in this turn (None if disabled/absent)."""
+        return self._total_credits if self._usage_enabled else None
 
     @property
     def aggregate_bytes(self) -> int:
@@ -221,15 +234,22 @@ class TurnStreamAssembler:
             if self._on_activity is not None:
                 self._on_activity()
 
-        if self._usage_enabled and chunk.usage is not None:
-            self._usage_accumulator.observe(chunk.usage)
+        if self._usage_enabled:
+            raw_credits = getattr(chunk, "total_credits", None)
+            if raw_credits is None and chunk.usage is not None:
+                raw_credits = getattr(chunk.usage, "total_credits", None)
+            if not isinstance(raw_credits, bool) and isinstance(raw_credits, (int, float)):
+                credits_val = float(raw_credits)
+                if math.isfinite(credits_val) and credits_val >= 0.0:
+                    self._total_credits = round((self._total_credits or 0.0) + credits_val, 10)
+            if chunk.usage is not None:
+                self._usage_accumulator.observe(chunk.usage)
 
         delta = AssembledStreamDelta(
             is_terminal=chunk.is_terminal,
             is_tool_stop=chunk.is_tool_stop,
-            usage=self._usage_accumulator.current
-            if (self._usage_enabled and chunk.is_terminal)
-            else None,
+            usage=self.current_usage if chunk.is_terminal else None,
+            total_credits=self.current_total_credits if chunk.is_terminal else None,
         )
         if chunk.tool_calls:
             self._saw_tool_calls = True

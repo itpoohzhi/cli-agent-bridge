@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from statistics import median
@@ -15,7 +16,7 @@ from core.usage_schema import (
 
 __all__: tuple[str, ...] = (
     "AnomalyThresholds", "aggregate_records", "compute_cache_hit_pct", "compute_cache_hit_pct_strict", "compute_uncached_prompt_tokens",
-    "detect_prompt_anomalies", "enrich_with_cache_hit", "int_or_zero", "normalize_usage_record_aliases",
+    "detect_prompt_anomalies", "enrich_with_cache_hit", "float_or_zero", "int_or_zero", "normalize_usage_record_aliases",
 )
 
 _TOKEN_FIELDS: tuple[str, ...] = (
@@ -52,6 +53,14 @@ def _as_int(value: Any) -> int:
 def int_or_zero(value: Any) -> int:
     """Публичное безопасное приведение к int (None, bool и мусор -> 0)."""
     return _as_int(value)
+
+
+def float_or_zero(value: Any) -> float:
+    """Безопасное приведение неотрицательного конечного числа к float (иначе 0.0)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    val = float(value)
+    return val if math.isfinite(val) and val >= 0.0 else 0.0
 
 
 def compute_cache_hit_pct(cached_tokens: int | None, prompt_tokens: int | None) -> float:
@@ -106,7 +115,7 @@ def _extract_day(record: Mapping[str, Any]) -> str:
 
 def _new_bucket(keys: Mapping[str, Any], with_status: bool = False) -> dict[str, Any]:
     """Создать пустой словарь-счётчик агрегата по заданным ключам."""
-    bucket: dict[str, Any] = {**keys, "requests": 0, **{field: 0 for field in _TOKEN_FIELDS}}
+    bucket: dict[str, Any] = {**keys, "requests": 0, **{field: 0 for field in _TOKEN_FIELDS}, "total_credits": 0.0}
     if with_status:
         bucket["ok_requests"] = 0
         bucket["error_requests"] = 0
@@ -147,6 +156,7 @@ def _accumulate(
         _accumulate_status(bucket, record)
     for field in _TOKEN_FIELDS:
         bucket[field] += _as_int(record.get(field))
+    bucket["total_credits"] = round(bucket["total_credits"] + float_or_zero(record.get("total_credits")), 6)
 
 
 def _detect_day_spikes(

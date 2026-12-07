@@ -33,6 +33,7 @@ class DecodedChunk:
     raw: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
     usage: UsageUpdate | None = None
+    total_credits: float | None = None
 
 
 @runtime_checkable

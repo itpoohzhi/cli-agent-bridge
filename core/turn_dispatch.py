@@ -194,6 +194,8 @@ def _format_turn_output(result: Any, backend_kind: str) -> dict[str, Any]:
         if isinstance((present := getattr(result.usage, "usage_present", None)), bool):
             u["usage_present"] = present
         out["usage"] = enrich_turn_usage_dict(u, None)
+    if (credits := getattr(result, "total_credits", None)) is not None:
+        out["usage"].setdefault("total_credits", credits)
     return out
 
 

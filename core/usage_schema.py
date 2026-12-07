@@ -18,7 +18,7 @@ USAGE_LOG_FIELDS: tuple[str, ...] = (
 USAGE_LOG_V2_OPTIONAL_FIELDS: tuple[str, ...] = (
     "session_mode", "review_profile", "uncached_prompt_tokens", "cache_eligible",
     "transport_kind", "usage_validity", "pck_digest",
-    "effort", "account_id", "plan", "egress_proxy",
+    "effort", "account_id", "plan", "egress_proxy", "total_credits",
 )
 
 USAGE_DB_SOURCE_MAP: dict[str, str] = {

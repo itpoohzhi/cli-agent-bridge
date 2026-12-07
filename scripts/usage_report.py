@@ -53,15 +53,23 @@ def _fetch_url_json(url: str, token_env: str | None) -> dict[str, Any]:
 
 
 def _enrich_url_group(raw_items: Any) -> list[dict[str, Any]]:
-    """Обогатить группу /v1/telemetry полями cache_hit_pct и cache_creation_tokens."""
+    """Обогатить группу /v1/telemetry полями cache_hit_pct, cache_creation_tokens и total_credits."""
     enriched = ua.enrich_with_cache_hit(_as_dict_list(raw_items))
-    return [{**r, "cache_creation_tokens": ua.int_or_zero(r.get("cache_creation_tokens"))} for r in enriched]
+    return [
+        {
+            **r,
+            "cache_creation_tokens": ua.int_or_zero(r.get("cache_creation_tokens")),
+            "total_credits": round(ua.float_or_zero(r.get("total_credits")), 6),
+        }
+        for r in enriched
+    ]
 
 
 def _normalize_url_summary(raw_summary: Mapping[str, Any]) -> dict[str, Any]:
-    """Нормализовать summary из /v1/telemetry с расчётом cache_hit_pct и cache_creation_tokens."""
+    """Нормализовать summary из /v1/telemetry с расчётом cache_hit_pct, cache_creation_tokens и total_credits."""
     summary: dict[str, Any] = {str(k): v for k, v in raw_summary.items()}
     summary["cache_creation_tokens"] = ua.int_or_zero(summary.get("cache_creation_tokens"))
+    summary["total_credits"] = round(ua.float_or_zero(summary.get("total_credits")), 6)
     summary["cache_hit_pct"] = ua.compute_cache_hit_pct(
         int(summary.get("cached_tokens") or 0), int(summary.get("prompt_tokens") or 0)
     )

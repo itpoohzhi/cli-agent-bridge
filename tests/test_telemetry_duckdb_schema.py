@@ -15,7 +15,7 @@ from core.request_telemetry import RequestTelemetryStore
 from core.telemetry_hooks import TelemetryHooksMixin
 from core.telemetry_sql import COLUMNS, INSERT_SQL, MIGRATION_COLUMNS, NAMES, SCHEMA, make_row, sanitize_scalar
 
-LEGACY_34_COLUMNS = COLUMNS[:-10]
+LEGACY_34_COLUMNS = COLUMNS[:-11]
 LEGACY_34_NAMES = tuple(name for name, _ in LEGACY_34_COLUMNS)
 REORDERED_34_COLUMNS = tuple(reversed(LEGACY_34_COLUMNS))
 
@@ -69,11 +69,13 @@ def _seed_legacy_table(
 
 def test_insert_sql_is_explicitly_named_for_all_columns() -> None:
     assert INSERT_SQL.startswith(f"INSERT INTO bridge_requests ({', '.join(NAMES)}) VALUES (")
-    assert (len(LEGACY_34_COLUMNS), len(COLUMNS)) == (34, 44)
+    assert (len(LEGACY_34_COLUMNS), len(COLUMNS)) == (34, 45)
     assert (NAMES.count("egress_proxy"), SCHEMA.count("egress_proxy")) == (1, 1)
     assert all(f in NAMES and f in SCHEMA and (f, "VARCHAR") in COLUMNS and (f, "VARCHAR") in MIGRATION_COLUMNS for f in ("effort", "account_id", "plan"))
-    assert [name for name, _ in MIGRATION_COLUMNS[-10:-3]] == "turn_id canon_version history_digest_prefix fallback_count retry_count hash_mismatch_count bridge_source".split()
-    assert [name for name, _ in MIGRATION_COLUMNS[-3:]] == ["effort", "account_id", "plan"]
+    assert ("total_credits", "DOUBLE") in COLUMNS and ("total_credits", "DOUBLE") in MIGRATION_COLUMNS
+    assert [name for name, _ in MIGRATION_COLUMNS[-11:-4]] == "turn_id canon_version history_digest_prefix fallback_count retry_count hash_mismatch_count bridge_source".split()
+    assert [name for name, _ in MIGRATION_COLUMNS[-4:-1]] == ["effort", "account_id", "plan"]
+    assert MIGRATION_COLUMNS[-1] == ("total_credits", "DOUBLE")
 
 
 @pytest.mark.parametrize(
@@ -251,7 +253,7 @@ def test_legacy_41_migration_adds_auth_fields_idempotently(tmp_path: Path, force
         pytest.importorskip("duckdb")
     db_path = tmp_path / "db" / "legacy41.duckdb"
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    _seed_legacy_table(db_path, COLUMNS[:-3], force_sqlite=force_sqlite, request_id="legacy-41")
+    _seed_legacy_table(db_path, COLUMNS[:-4], force_sqlite=force_sqlite, request_id="legacy-41")
     store = _make_store(db_path, force_sqlite=force_sqlite)
     try:
         assert store.ensure_open()
@@ -281,3 +283,36 @@ def test_usage_jsonl_carries_auth_fields_and_redacts_secrets(tmp_path: Path) -> 
     assert (enriched["effort"], enriched["account_id"], enriched["plan"], enriched["egress_proxy"]) == ("high", "acc-test-1", "business", ":10809 (xray UZ)")
     assert "sk-usage-secret" not in raw and "[REDACTED]" in raw
     assert sanitize_scalar("Bearer sk-usage-secret-123456") == "[REDACTED]"
+
+
+@pytest.mark.parametrize("force_sqlite", [False, True], ids=["duckdb", "sqlite3"])
+def test_total_credits_aggregates_recent_and_usage_jsonl(tmp_path: Path, force_sqlite: bool) -> None:
+    if not force_sqlite:
+        pytest.importorskip("duckdb")
+    usage_path = tmp_path / "usage" / "usage.jsonl"
+    store = RequestTelemetryStore(
+        str(tmp_path / "db" / "credits.duckdb"),
+        force_sqlite=force_sqlite,
+        autostart=False,
+        enabled=True,
+        usage_log_path=str(usage_path),
+        usage_log_enabled=True,
+    )
+    try:
+        assert store.record_request(_rich_event("req-qoder", model="minimax-m4", backend_id="qoder-acp", prompt_tokens=0, completion_tokens=0, total_tokens=0, usage_present=False, total_credits=0.4195))
+        assert store.record_request(_rich_event("req-noncredit", model="gpt-5", backend_id="codex"))
+        assert store.flush() == 2
+        payload = store.get_telemetry_payload()
+        assert payload["summary"]["total_credits"] == pytest.approx(0.4195)
+        for group_key in ("by_model", "by_backend", "by_client", "by_hour", "by_day", "by_role"):
+            assert payload[group_key], group_key
+            assert sum(row["total_credits"] for row in payload[group_key]) == pytest.approx(0.4195)
+        recent = {row["request_id"]: row for row in payload["recent_requests"]}
+        assert recent["req-qoder"]["total_credits"] == pytest.approx(0.4195)
+        assert recent["req-noncredit"]["total_credits"] is None
+    finally:
+        store.close()
+    records = [json.loads(line) for line in usage_path.read_text(encoding="utf-8").splitlines()]
+    by_id = {r["request_id"]: r for r in records}
+    assert by_id["req-qoder"]["total_credits"] == pytest.approx(0.4195)
+    assert "total_credits" not in by_id["req-noncredit"]

@@ -121,11 +121,7 @@ def test_ver004_legacy_router_and_proxy_9881_usage(monkeypatch: pytest.MonkeyPat
     }).encode("utf-8")
 
     class _FakeResp(io.BytesIO):
-        def __enter__(self) -> "_FakeResp":
-            return self
-
-        def __exit__(self, *_args: object) -> None:
-            return None
+        pass
 
     class _FakeOpener:
         def open(self, _req: object, timeout: float = 10.0) -> _FakeResp:
@@ -196,3 +192,97 @@ def test_ver005_dynamic_kill_switch_true_false_true_end_to_end(
     assert r_back.usage == Usage(500, 100, 200, 50)
     chunks_on = list(adapter.execute_chat({"prompt": "test", "cwd": str(tmp_path)}))
     assert sum(1 for c in chunks_on if "usage" in c) == 1
+
+
+def test_stdio_resident_propagates_total_credits_without_breaking_zero_usage_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from core.usage_fields import telemetry_usage_updates
+
+    adapter = StdioResidentAdapter(
+        "qoder-acp",
+        {"protocol": "qoder-acp", "cli_argv": ["qodercli", "--acp"]},
+    )
+
+    def credit_with_zero_tokens(**_kwargs: Any) -> Iterator[DecodedChunk]:
+        yield DecodedChunk(
+            text="ok",
+            is_terminal=True,
+            usage=UsageUpdate(0, 0, source="qoder_acp", total_credits=0.4195),
+            total_credits=0.4195,
+        )
+
+    monkeypatch.setattr(adapter._session_manager, "execute_turn_stream", credit_with_zero_tokens)
+    ctx = TurnContext(model="minimax-m4", effort="high", prompt="test", cwd=str(tmp_path))
+    res = adapter.execute_turn(ctx, None)
+    assert res.total_credits == pytest.approx(0.4195)
+    out = _format_turn_output(res, "stdio_resident")
+    assert out["usage"]["total_credits"] == pytest.approx(0.4195)
+    assert out["usage"]["usage_present"] is False
+    assert telemetry_usage_updates(out["usage"])["total_credits"] == pytest.approx(0.4195)
+    assert telemetry_usage_updates(out["usage"])["usage_present"] is False
+
+    def credit_only_no_usage(**_kwargs: Any) -> Iterator[DecodedChunk]:
+        yield DecodedChunk(text="ok2", is_terminal=True, usage=None, total_credits=0.0256)
+
+    monkeypatch.setattr(adapter._session_manager, "execute_turn_stream", credit_only_no_usage)
+    res2 = adapter.execute_turn(ctx, None)
+    assert res2.total_credits == pytest.approx(0.0256)
+    out2 = _format_turn_output(res2, "stdio_resident")
+    assert out2["usage"]["total_credits"] == pytest.approx(0.0256)
+    assert out2["usage"]["usage_present"] is False
+
+
+def test_stdio_resident_multi_quota_frames_and_none_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from adapters.stdio_drivers.qoder_driver import QoderAcpDriver
+
+    drv = QoderAcpDriver()
+    drv._acp._active_session_id = "s-multi"
+    adapter = StdioResidentAdapter(
+        "qoder-acp",
+        {"protocol": "qoder-acp", "cli_argv": ["qodercli", "--acp"]},
+    )
+
+    def multi_quota_and_none_stream(**_kwargs: Any) -> Iterator[DecodedChunk | None]:
+        # Non-JSON line returns None from decode_line
+        yield drv.decode_line("not-json-noise")
+        # Permission request returns OpenCodeDecodedChunk(reply_bytes=...)
+        yield drv.decode_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/request_permission",
+            "params": {"options": []},
+        }))
+        # Frame 1: quota 1.0 -> delta 1.0
+        c1 = drv.decode_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2,
+            "result": {"stopReason": "tool_use", "usage": {"inputTokens": 0, "outputTokens": 0}, "_meta": {"quota": {"total_credits": 1.0}}},
+        }))
+        assert c1 is not None
+        c1.is_terminal = False
+        yield c1
+        # Frame 2: quota 1.4 -> delta 0.4
+        c2 = drv.decode_line(json.dumps({
+            "jsonrpc": "2.0", "id": 3,
+            "result": {"stopReason": "tool_use", "usage": {"inputTokens": 0, "outputTokens": 0}, "_meta": {"quota": {"total_credits": 1.4}}},
+        }))
+        assert c2 is not None
+        c2.is_terminal = False
+        yield c2
+        # Frame 3: duplicate cumulative snapshot quota 1.4 -> delta 0.0 (must NOT zero turn credits)
+        c3 = drv.decode_line(json.dumps({
+            "jsonrpc": "2.0", "id": 4,
+            "result": {"stopReason": "end_turn", "usage": {"inputTokens": 0, "outputTokens": 0}, "_meta": {"quota": {"total_credits": 1.4}}},
+        }))
+        assert c3 is not None
+        c3.text = "done"
+        c3.is_terminal = True
+        yield c3
+
+    monkeypatch.setattr(adapter._session_manager, "execute_turn_stream", multi_quota_and_none_stream)
+    ctx = TurnContext(model="minimax-m4", effort="high", prompt="test", cwd=str(tmp_path))
+    res = adapter.execute_turn(ctx, None)
+    assert res.text == "done"
+    assert res.total_credits == pytest.approx(1.4)
+    assert getattr(res, "turn_usage", None) is not None
+    assert getattr(res, "turn_usage").total_credits == pytest.approx(1.4)

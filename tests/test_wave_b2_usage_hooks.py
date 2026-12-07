@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -35,16 +36,17 @@ def test_b2_codex_broken_and_telemetry_hooks() -> None:
 
     class _H(TelemetryHooksMixin):
         def __init__(self) -> None:
-            self._req_meta: dict[str, object] = {"stream": False}
+            self._req_meta: dict[str, Any] | None = {"stream": False}
 
     h = _H()
     h._telemetry_usage(None)
+    assert h._req_meta is not None
     assert (h._req_meta["usage_present"], h._req_meta["usage_missing_reason"]) == (False, "usage_missing_in_stream")
     h._telemetry_usage({"prompt_tokens": 5})
     assert (h._req_meta["usage_present"], "usage_missing_reason" not in h._req_meta) == (True, True)
     h._telemetry_usage(None)
     assert (h._req_meta["usage_present"], h._req_meta["prompt_tokens"]) == (True, 5)
-    h._req_meta = None  # type: ignore[assignment]
+    h._req_meta = None
     h._telemetry_usage({"prompt_tokens": 5})
     assert h._req_meta is None
 
@@ -58,8 +60,8 @@ def test_b2_role_and_sql_schema() -> None:
         _resolve_subagent_role("bad role!", None, None),
     )
     assert roles == ("answer-review", "answer-review-repair", "answer-review", "skeptic", None)
-    assert (len(NAMES), NAMES[-15:-10], MIGRATION_COLUMNS[:5]) == (
-        44,
+    assert (len(NAMES), NAMES[-16:-11], MIGRATION_COLUMNS[:5]) == (
+        45,
         ("reasoning_tokens", "usage_present", "usage_source", "usage_missing_reason", "cache_creation_tokens"),
         (
             ("reasoning_tokens", "INTEGER"), ("usage_present", "BOOLEAN"), ("usage_source", "TEXT"),
