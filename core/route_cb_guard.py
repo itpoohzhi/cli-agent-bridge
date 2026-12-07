@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from core.refusal_policy import canonical_local_refusal
+from core.refusal_policy import canonical_local_refusal, is_canonical_local_refusal
 from core.quota_classifier import QuotaRules, classify_429
 from core.retry_control import CircuitPolicy, CircuitProbe, HealthDomain, RouteCandidate, RouteCircuitBreaker
 from core.route_attempts import RouteFailover, RouteRefusal
@@ -202,7 +202,7 @@ class CBAttemptGuard:
             return None, None, ""
         recorded = canonical_local_refusal(error)
         status = recorded.status_code
-        detail = "admission_backpressure" if recorded is not error else refusal_detail(recorded)
+        detail = "admission_backpressure" if is_canonical_local_refusal(recorded) else refusal_detail(recorded)
         if status == 429:
             qdec = classify_429(dict(error.response_headers), error.response_body, quota_rules)
             if qdec.is_quota:

@@ -15,7 +15,7 @@ from core.passthrough_turn_store import flush_terminal, note_attempt_error, reco
 from core.quarantine_v2_adapter import QuarantineV2Settings, QuarantineV2Tracker
 from core.quota_classifier import QuotaRules
 from core.refusal_error_view import extract_refusal_error_view, is_loopback_base_url
-from core.refusal_policy import emit_local_refusal, quarantine_sink_view, transport_refusal
+from core.refusal_policy import emit_local_refusal, is_canonical_local_refusal, quarantine_sink_view, transport_refusal
 from core.retry_control import RouteCandidate
 from core.route_attempts import RouteFailover, RouteRefusal
 from core.route_cb import RouteCB
@@ -94,11 +94,13 @@ def test_slot_lease_timeout_does_not_penalize(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("url,code,local", [("http://127.0.0.1:9887", "admission_overloaded", True),
+    (None, "admission_overloaded", True),
     ("https://api.example.com", "admission_overloaded", False), ("https://api.example.com", "insufficient_quota", False)])
-def test_transport_cb_quarantine(tmp_path: Path, url: str, code: str, local: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_transport_cb_quarantine(tmp_path: Path, url: str | None, code: str, local: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     route = _route(tmp_path)
     raw = _error(code)
-    error = transport_refusal(raw, url)
+    raw.local_trusted = local  # pyright: ignore[reportAttributeAccessIssue]
+    error = raw if url is None else transport_refusal(raw, url)
     assert is_trusted_local_backpressure(extract_refusal_error_view(error)) is local
     cb = RouteCB(RouteCBConfig(enabled=True, failure_threshold=1, single_route_protect=True))
     key = ("provider", "m", "bridge")
@@ -106,13 +108,14 @@ def test_transport_cb_quarantine(tmp_path: Path, url: str, code: str, local: boo
     guard = acquire_cb_guard((cb, None), candidate, key, 1000, route_count=1)
     if local:
         monkeypatch.setattr("core.route_cb_guard.classify_429", Mock(side_effect=AssertionError("quota cache must not be touched")))
-    if local:
-        raw.local_trusted = True  # pyright: ignore[reportAttributeAccessIssue]
-    recorded = guard.record_error(raw if local else error, route.host, RouteFailover(), QuotaRules.from_config(env={}))
+        assert guard._route_error_details(error, route.host, QuotaRules.from_config(env={}))[2] == "admission_backpressure"
+    recorded = guard.record_error(error, route.host, RouteFailover(), QuotaRules.from_config(env={}))
     assert recorded is not None
     if local:
         assert recorded.status_code == 503
         assert dict(recorded.response_headers)["Retry-After"] == "7"
+        assert dict(recorded.response_headers)["Content-Length"] == str(len(recorded.response_body))
+        assert getattr(recorded, "retry_after", None) == "7"
         assert extract_refusal_error_view(recorded).error_code == "admission_backpressure"
         assert cb.try_acquire(key, route_count=1) is not None
     else:
@@ -124,13 +127,28 @@ def test_transport_cb_quarantine(tmp_path: Path, url: str, code: str, local: boo
     assert bool(_records(route)) is not local
 
 
-def test_nonrouting_local_response_is_canonical() -> None:
+@pytest.mark.parametrize("extra_headers", [(), (("content-length", "0"), ("CONTENT-LENGTH", "999"))])
+def test_nonrouting_local_response_is_canonical(extra_headers: tuple[tuple[str, str], ...]) -> None:
     refusal = transport_refusal(_error(), "http://127.0.0.1:9887")
+    refusal.response_headers = (*refusal.response_headers, *extra_headers)
     sink = Mock()
     assert emit_local_refusal(refusal, sink)
+    assert is_canonical_local_refusal(refusal)
     assert sink.start.call_args.args[0] == 503
+    lengths = [value for name, value in sink.start.call_args.args[1] if name.lower() == "content-length"]
+    assert lengths == [str(len(refusal.response_body))]
     assert json.loads(sink.write.call_args.args[0])["error"]["code"] == "admission_backpressure"
     assert build_local_backpressure_refusal("slot_lease_timeout", 0.1)[1][1] == ("Retry-After", "1")
+
+
+@pytest.mark.parametrize("trusted,status,code", [
+    (False, 503, "admission_backpressure"), (True, 429, "admission_backpressure"),
+    (True, 503, "admission_overloaded"),
+])
+def test_noncanonical_local_refusal(trusted: bool, status: int, code: str) -> None:
+    error = _error(code, status=status)
+    error.local_trusted = trusted  # pyright: ignore[reportAttributeAccessIssue]
+    assert not is_canonical_local_refusal(error)
 
 
 @pytest.mark.parametrize("routing", [False, True])
@@ -148,6 +166,7 @@ def test_runtime_normalizes_before_respond_or_raise(routing: bool) -> None:
             runtime.respond()
         assert caught.value.status_code == 503
         assert dict(caught.value.response_headers)["Retry-After"] == "7"
+        assert dict(caught.value.response_headers)["Content-Length"] == str(len(caught.value.response_body))
     else:
         runtime.respond()
         assert sink.start.call_args.args[0] == 503

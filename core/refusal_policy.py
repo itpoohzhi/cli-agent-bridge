@@ -22,7 +22,13 @@ def canonical_local_refusal(error: RouteRefusal) -> RouteRefusal:
     result = type(error)(*build_local_backpressure_refusal(view.error_code, view.retry_after_s))
     result.local_trusted = True  # pyright: ignore[reportAttributeAccessIssue]
     result.error_code = "admission_backpressure"  # pyright: ignore[reportAttributeAccessIssue]
+    result.retry_after = dict(result.response_headers)["Retry-After"]  # pyright: ignore[reportAttributeAccessIssue]
     return result
+
+
+def is_canonical_local_refusal(error: RouteRefusal) -> bool:
+    view = extract_refusal_error_view(error)
+    return view.local_trusted and view.status_code == 503 and view.error_code == "admission_backpressure"
 
 
 def transport_refusal(error: RouteRefusal, base_url: str | None) -> RouteRefusal:
@@ -46,7 +52,9 @@ def emit_local_refusal(error: RouteRefusal, sink: Any) -> bool:
     view = extract_refusal_error_view(error)
     if view.error_code != "admission_backpressure" or not is_trusted_local_backpressure(view):
         return False
-    sink.start(error.status_code, [*error.response_headers, ("Content-Length", str(len(error.response_body)))])
+    headers = [h for h in error.response_headers if h[0].lower() != "content-length"]
+    headers.append(("Content-Length", str(len(error.response_body))))
+    sink.start(error.status_code, headers)
     sink.write(error.response_body)
     return True
 

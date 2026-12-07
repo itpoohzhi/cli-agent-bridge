@@ -98,4 +98,4 @@ def build_local_backpressure_refusal(
         "message": "local admission capacity unavailable", "upstream_code": upstream_code,
         "retry_after_s": retry}}).encode()
     return policy.status_code, (("Content-Type", "application/json"), ("Retry-After", str(retry)),
-        ("X-Bridge-Error-Scope", OutcomeScope.LOCAL_BACKPRESSURE.value)), body
+        ("X-Bridge-Error-Scope", OutcomeScope.LOCAL_BACKPRESSURE.value), ("Content-Length", str(len(body)))), body
