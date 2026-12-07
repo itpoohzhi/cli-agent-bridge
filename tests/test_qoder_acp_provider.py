@@ -391,6 +391,43 @@ def test_qoder_credits_zero_tokens_and_session_delta():
     assert c3.total_credits == pytest.approx(0.12)
 
 
+def test_qoder_evict_session_retains_credit_baseline_and_active_retention():
+    from adapters.stdio_drivers.qoder_driver import _MAX_CACHED_SESSIONS
+
+    drv, handle = _qoder_driver(), _ScriptedHandle(generation=1)
+    assert drv.prepare_turn(handle, _CTX)
+    assert drv.decode_line(_result_frame({"_meta": {"quota": {"total_credits": 1.0}}})).total_credits == pytest.approx(1.0)
+    assert drv.decode_line(_result_frame({"_meta": {"quota": {"total_credits": 2.5}}})).total_credits == pytest.approx(1.5)
+    # _evict_session drops handle mapping but retains per-session credit baseline
+    drv._evict_session(handle)
+    assert drv.decode_line(_result_frame({"_meta": {"quota": {"total_credits": 3.0}}})).total_credits == pytest.approx(0.5)
+
+    # Interleaved sessions & active session retention across _MAX_CACHED_SESSIONS
+    drv2 = _qoder_driver()
+    h_active = _ScriptedHandle(generation=1)
+    assert drv2.prepare_turn(h_active, _CTX)
+    active_sid = drv2.active_session_id
+    assert active_sid is not None
+    assert drv2.decode_line(_result_frame({"_meta": {"quota": {"total_credits": 2.0}}})).total_credits == pytest.approx(2.0)
+
+    # Fill _session_credits beyond _MAX_CACHED_SESSIONS using inactive sessions
+    for idx in range(_MAX_CACHED_SESSIONS + 5):
+        h_other = _ScriptedHandle(generation=1)
+        assert drv2.prepare_turn(h_other, _CTX)
+        drv2._evict_session(h_other)
+        drv2._acp._active_session_id = f"other-{idx}"
+        assert drv2.decode_line(_result_frame({"_meta": {"quota": {"total_credits": 0.1 * (idx + 1)}}})).total_credits == pytest.approx(0.1 * (idx + 1))
+
+    # Re-activating h_active's session keeps its 2.0 baseline
+    drv2._acp._active_session_id = active_sid
+    assert drv2.decode_line(_result_frame({"_meta": {"quota": {"total_credits": 2.7}}})).total_credits == pytest.approx(0.7)
+
+    # Standalone calls without active_session_id still compute deltas under sentinel key
+    drv_anon = _qoder_driver()
+    assert drv_anon.decode_line(_result_frame({"_meta": {"quota": {"total_credits": 1.0}}})).total_credits == pytest.approx(1.0)
+    assert drv_anon.decode_line(_result_frame({"_meta": {"quota": {"total_credits": 1.5}}})).total_credits == pytest.approx(0.5)
+
+
 def test_qoder_provider_scope_registered():
     import server
 

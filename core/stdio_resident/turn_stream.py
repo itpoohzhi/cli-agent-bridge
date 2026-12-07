@@ -195,7 +195,7 @@ class TurnStreamAssembler:
         if not self._usage_enabled:
             return None
         current = self._usage_accumulator.current
-        if current is not None and current.total_credits is None and self._total_credits is not None:
+        if current is not None and self._total_credits is not None:
             return replace(current, total_credits=self._total_credits)
         return current
 
@@ -241,7 +241,7 @@ class TurnStreamAssembler:
             if not isinstance(raw_credits, bool) and isinstance(raw_credits, (int, float)):
                 credits_val = float(raw_credits)
                 if math.isfinite(credits_val) and credits_val >= 0.0:
-                    self._total_credits = credits_val
+                    self._total_credits = round((self._total_credits or 0.0) + credits_val, 10)
             if chunk.usage is not None:
                 self._usage_accumulator.observe(chunk.usage)
 

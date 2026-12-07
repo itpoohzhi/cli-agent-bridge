@@ -22,6 +22,7 @@ from core.stdio_resident.usage_extract import extract_qoder_usage
 
 _LOG = logging.getLogger(__name__)
 _MAX_CACHED_SESSIONS = 128
+_ANON_SESSION_CREDITS_KEY = "__anon__"
 _ZERO_CANON_PROFILES = frozenset({"zero-canon", "zerocanon", "zc"})
 
 _QODER_ENV_ALLOWLIST = (
@@ -179,9 +180,7 @@ class QoderAcpDriver(AcpDriver):
 
     def _evict_session(self, handle: Any) -> None:
         with self._sessions_lock:
-            state = self._sessions.pop(self._session_key(handle), None)
-            if state is not None:
-                self._session_credits.pop(state.session_id, None)
+            self._sessions.pop(self._session_key(handle), None)
 
     def _record_turn_credits(self, quota: Mapping[str, Any]) -> float | None:
         raw = quota.get("total_credits")
@@ -190,16 +189,23 @@ class QoderAcpDriver(AcpDriver):
         total = float(raw)
         if not math.isfinite(total) or total < 0.0:
             return None
-        sid = self.active_session_id
-        if not sid:
-            return total
         with self._sessions_lock:
+            active_sid = self.active_session_id
+            sid = active_sid or _ANON_SESSION_CREDITS_KEY
             prev = self._session_credits.get(sid, 0.0)
             delta = round(total - prev, 10) if total >= prev else total
             self._session_credits.pop(sid, None)
             self._session_credits[sid] = total
-            while len(self._session_credits) > _MAX_CACHED_SESSIONS:
-                self._session_credits.pop(next(iter(self._session_credits)))
+            if len(self._session_credits) > _MAX_CACHED_SESSIONS:
+                active_sids = {st.session_id for st in self._sessions.values()}
+                if active_sid:
+                    active_sids.add(active_sid)
+                while len(self._session_credits) > _MAX_CACHED_SESSIONS:
+                    victim = next(
+                        (k for k in self._session_credits if k not in active_sids),
+                        next(iter(self._session_credits)),
+                    )
+                    self._session_credits.pop(victim, None)
         return delta
 
     def _store_session(self, handle: Any, state: _QoderSessionState) -> None:
