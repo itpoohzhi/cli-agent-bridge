@@ -3,7 +3,6 @@
 Проектные правила для агентов. Общие правила владельца — канон `~/Мой диск/Context/AGENTS.md` (здесь не дублируются).
 
 ## ⭐ Главный архитектурный принцип: универсальность и независимость от вендоров
-
 1. **Максимальная универсальность:** все доработки делаются максимально универсальными, чтобы не зависеть от вендоров и сторонних сред исполнения.
 2. **Запрет на правку вендорского исходного кода:** категорически запрещено модифицировать, патчить или внедрять оверлеи в исходный код и бинарные сборки внешних вендорских приложений и сред (включая DeepSeek Harness, Claude Code, Cursor, Factory Droid и др.) — ни напрямую в исходники/бинари/asar, ни через подмену исполняемых модулей. **Правка пользовательских конфигураций и профилей РАЗРЕШЕНА:** редактирование пользовательских настроек, профилей интеграции и переменных окружения (например, `~/.dsh/profiles/*/cordis.patch.yml`, `~/.dsh/.env`, `~/.dsh/.credentials.yaml`) является штатным методом настройки и полностью разрешено.
 3. **Реализация только на нашем универсальном слое:** любые исправления дефектов интеграции, нормализация протоколов, санитизация параметров вызова инструментов (tool calls), эмуляция API и адаптация форматов выполняются **только в нашем собственном коде (`cli-agent-bridge`)** на том слое абстракции (фасад, ядро эмуляции, адаптеры), где решение работает единообразно и универсально для всех потребителей.
@@ -14,13 +13,12 @@
    - **Специфичная логика допускается только как доказанное исключение:** прежде чем добавлять частную обработку в адаптер, необходимо доказать невозможность системного решения в общем слое и зафиксировать непреодолимое ограничение внешнего CLI-транспорта. Такая логика должна быть строго изолирована внутри адаптера и не нарушать инварианты универсального ядра.
 
 ## О проекте cli-agent-bridge
-
 Универсальный шлюз (мост/фасад), объединяющий CLI-агентов и LLM различных провайдеров в единый OpenAI-совместимый эндпоинт (`POST /v1/chat/completions`, `GET /v1/models`, SSE-стриминг, `tools`/`tool_calls`).
 
 ### Архитектурные слои
 - `server.py` — единый HTTP-фасад (OpenAI-compatible API, маршрутизация запросов, управление подключениями).
 - `core/` — универсальное ядро:
-  - `core/tool_emulation.py` — протокол и эмуляция function calling, парсинг и санитизация `<tool_call>`.
+  - `core/tool_emulation.py` — протокол и эмуляция function calling, парсинг и санитизация `\\<tool_call>`.
   - `core/backend_adapter.py` — базовые абстракции и контракты адаптеров бэкендов.
   - `core/turn_session_manager.py` — управление сессиями, контекстом и процессами.
   - `core/context_resilience.py` — устойчивость к переполнению контекста и сжатие.
@@ -28,7 +26,6 @@
 - `bridges/` — специализированные мосты (`agy-bridge`, `muse-bridge`, `opencode-zen-bridge`).
 
 ## Верификация и тесты
-
 Перед фиксацией любых изменений запускать набор тестов:
 ```bash
 pytest tests/ -v
@@ -36,7 +33,6 @@ pytest tests/ -v
 Код должен следовать правилам строгой типизации, не ломать обратную совместимость API и изолировать особенности конкретных вендоров внутри соответствующих адаптеров.
 
 ## Локальный Docker-гейт тестов и управляемые хуки $WORK
-
 Локальный Docker-гейт обязателен перед коммитом и пушем. Он дополняет удалённый CI, а не заменяет его.
 
 - **Единый универсальный фасад:** `~/work/ai_harness/skils/tools/docker-test-gate/run_docker_test_gate.py --repo <WORK> --tier {pre-commit,pre-push,full}`. Согласно Gate 18 дублировать движок гейта в этом репозитории запрещено: репозиторий хранит только корневой маркер.
@@ -49,9 +45,7 @@ pytest tests/ -v
   - `pre-push` (`--cpus=14`): 9 Linux `BASE_TESTS`, изменённые `tests/test_*.py`, прогон `kill_switch` с `BRIDGE_DRAIN_POLICY_ENABLED=0`, а также `ruff`, `basedpyright` и `fleet_compile.py --check`.
 - **Remote CI:** job `drain-macos` сохраняется без изменений (`OPEN-16`).
 
-
 ## Регламент комплексного тестирования мостов и стриминга (L1 / L2 / L3)
-
 Каждая доработка мостов обязана сопровождаться трехуровневым контролем качества:
 
 1. **Уровень L1 (Детерминированные Unit-тесты):**
@@ -74,10 +68,10 @@ pytest tests/ -v
    - Санитизация: все токены и секреты в смоук-логах и отчётах обязательно маскируются.
 
 ## Храповик инвариантов agy
-
 - **RATCHET-EFFORT-001** — физическая поддержка `--effort` определяется только каталогом исполнителя (`effort_supported`); CLI не получает `--effort` при `effort_supported:false`; requested/effective/stripped/degraded пишутся явно; `off` не засчитывается как запрошенный уровень (`tests/test_agy_effort_capability.py`, `tests/test_effort_catalog_parity.py`).
 - **RATCHET-DEADLINE-001** — `first_event`/`idle`/`safety_cap` разрешаются одним контрактом (заголовок -> конфиг) без литералов; admission сокращает попытки без молчаливого обрезания `first_event` (единственный кламп `first_event > T_total - reserve` с `reason="first_event_exceeds_total"`); причина — `timeout_phase` (`tests/test_stream_deadline_contract.py`, `tests/test_stream_admission_window.py`, `tests/test_agy_deadline_ingress.py`).
 - **RATCHET-TOKEN-001** — канонический OAuth-токен слота публикуется атомарно под общим flock владельца; контейнер получает read-only снимок (HOME read-only, writable только `.gemini/antigravity-cli`); `AGY_DOCKER_TOKEN_GUARD=check_only|off` — только аварийный kill-switch; токен не логируется и не бэкапится (`tests/docker_launcher/test_token_guard.py`, `tests/docker_launcher/test_slot_publish_atomic.py`, `tests/docker_launcher/test_sync_slots_atomic.py`).
+- **RATCHET-STATE-001** — общее долговечное состояние `runtime_state/` (`BRIDGE_RUNTIME_STATE_ENABLED`, дефолт `false`) монтирует RW только `conversations`/`brain`/`implicit` в `.gemini/antigravity-cli`, оставляя `HOME` и `token_snapshot` `:ro`; `fd_walk` от `/` (`O_NOFOLLOW`, `(st_mode & 0o022)==0`) + `.lock` `0600` + `flock` обязательны до запуска и чтения без fallback на host (`tests/test_runtime_state_contract.py`, `tests/test_runtime_state_security.py`, `tests/test_agy_runtime_resume.py`, `tests/docker_launcher/test_mmod_deploy.py`).
 - **RATCHET-CONV-001** — в persistent Docker-режиме `conv_dir` и `brain_dir` слота проверяются под коротким setup-flock (`scan_runtime_dir`) и монтируются `:rw` поверх эфемерного `.gemini`, сохраняя `slot_home` и OAuth-токен `:ro`; неполная пара или unsafe-каталог дают `126` до Docker; в ephemeral/seat режиме (`ephemeral_ro` / `AGY_DOCKER_EPHEMERAL_STATE=1`) каталоги не монтируются (`tests/docker_launcher/test_conv_persistence.py`).
 - **RATCHET-SEAT-ISO-001** — при `AGY_DOCKER_REQUIRE_SLOT=1` любой `DecisionKind.HOST` отказывается fail-closed с кодом `126` (`seat_host_refused`) без `os.execv(host_cli)`; допустимые read-only эфемерные CWD (`cel-runs/<slug>/...`, `zc-agy-*/clean-cwd`, `light-loop-*/cwd`) классифицируются только через `ephemeral_cwd.py` без расширения на произвольные non-git каталоги (`tests/docker_launcher/test_ephemeral_cwd_and_seat.py`).
 - **RATCHET-NO-RECURSE-001** — при `AGY_DOCKER_FROM_CLI=1` и `host_cli.name == "agy-cli.sh"` (или симлинк на `agy-cli.sh`) диспетчер всегда отказывает с кодом `126` (`recursion_refused`) до любого `exec` независимо от `AGY_DOCKER_REQUIRE_SLOT` (`tests/docker_launcher/test_ephemeral_cwd_and_seat.py`).
