@@ -1,8 +1,4 @@
-"""Атомарный deploy docker-launcher agy с SHA-256 parity-проверкой (AD-002).
-
-Копируются только исходники launcher; runtime-артефакты (cli-slot, image-id,
-docker-slots/, agy-cli.sh, sync-slots.sh, docker-dispatch.log) не затрагиваются.
-"""
+"""Atomic source-only launcher deployment with SHA-256 and mode verification."""
 
 from __future__ import annotations
 
@@ -12,7 +8,24 @@ import stat
 import tempfile
 from pathlib import Path
 
-__all__ = ["EXEC_FILES", "collect_source_files", "deploy_launcher", "verify_deploy_parity"]
+from .bundle_sources import (
+    DeployParityError,
+    _file_mode,
+    _regular_file,
+    collect_source_files,
+    default_launcher_source_dir,
+    default_repo_root,
+    deploy_runtime_state_files,
+    verify_runtime_state_parity,
+)
+
+__all__ = [
+    "EXEC_FILES",
+    "DeployParityError",
+    "collect_source_files",
+    "deploy_launcher",
+    "verify_deploy_parity",
+]
 
 _TOP_LEVEL: tuple[str, ...] = (
     "agy-docker-dispatch.sh",
@@ -44,67 +57,31 @@ _EMPTY_ALLOWED: frozenset[str] = frozenset({"agy_docker/__init__.py"})
 _PRESERVED: frozenset[str] = frozenset(
     {"cli-slot", "image-id", "docker-slots", "agy-cli.sh", "sync-slots.sh", "docker-dispatch.log"}
 )
-_EXEC_MODE = 0o700
-_DATA_MODE = 0o600
-_DIR_MODE = 0o700
-
-
-class DeployParityError(RuntimeError):
-    """Неполный источник, небезопасный target или несовпадение SHA-256/mode."""
 
 
 def _sha256(path: Path) -> str:
-    """SHA-256 содержимого файла в виде hex-строки."""
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _file_mode(rel: str) -> int:
-    """0o700 для исполняемых файлов launcher, 0o600 для прочих модулей."""
-    return _EXEC_MODE if Path(rel).name in EXEC_FILES else _DATA_MODE
-
-
-def _regular_file(path: Path) -> bool:
-    """Только настоящий regular file (symlink/каталог/спецфайл отвергаются)."""
-    try:
-        info = path.lstat()
-    except OSError:
-        return False
-    return stat.S_ISREG(info.st_mode)
-
-
-def _file_size(path: Path) -> int:
-    try:
-        return path.stat().st_size
-    except OSError:
-        return 0
-
-
 def _check_dir(path: Path) -> None:
-    """Каталог назначения: не symlink, владелец = текущий uid, без g/o-write."""
     try:
         info = path.lstat()
     except OSError as exc:
-        msg = f"unsafe target dir: {path}"
-        raise DeployParityError(msg) from exc
+        raise DeployParityError(f"unsafe target dir: {path}") from exc
     if not stat.S_ISDIR(info.st_mode):
-        msg = f"unsafe target dir (not a real dir): {path}"
-        raise DeployParityError(msg)
+        raise DeployParityError(f"unsafe target dir (not a real dir): {path}")
     if info.st_uid != os.getuid() or (info.st_mode & 0o022) != 0:
-        msg = f"unsafe target dir (owner/mode): {path}"
-        raise DeployParityError(msg)
+        raise DeployParityError(f"unsafe target dir (owner/mode): {path}")
 
 
 def _ensure_dir(path: Path) -> None:
-    """Создаёт отсутствующие каталоги с mode=0o700, существующие проверяет."""
     if not path.exists() and not path.is_symlink():
         _ensure_dir(path.parent)
-        path.mkdir(mode=_DIR_MODE, exist_ok=True)
-        return
+        path.mkdir(mode=0o700, exist_ok=True)
     _check_dir(path)
 
 
 def _atomic_write(dst: Path, data: bytes, mode: int) -> None:
-    """Запись во временный файл рядом + атомарная замена (os.replace семантика)."""
     _ensure_dir(dst.parent)
     fd, tmp_name = tempfile.mkstemp(dir=str(dst.parent), prefix=f".{dst.name}.", suffix=".tmp")
     tmp = Path(tmp_name)
@@ -117,68 +94,58 @@ def _atomic_write(dst: Path, data: bytes, mode: int) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def collect_source_files(source_dir: Path) -> list[str]:
-    """Полный список исходников; неполный/пустой источник -> DeployParityError."""
-    package = source_dir / _PACKAGE_DIR
-    required = (*_TOP_LEVEL, *_REQUIRED_PACKAGE_MODULES)
-    present = {
-        f"{_PACKAGE_DIR}/{path.name}" for path in package.glob("*.py") if _regular_file(path)
-    }
-    extras = sorted(present - set(_REQUIRED_PACKAGE_MODULES))
-    files = [*required, *extras]
-    absent = [rel for rel in required if not _regular_file(source_dir / rel)]
-    empty = [
-        rel
-        for rel in files
-        if rel not in absent and rel not in _EMPTY_ALLOWED and _file_size(source_dir / rel) == 0
-    ]
-    problems = [*absent, *empty]
-    if problems:
-        msg = f"incomplete source_dir: missing={problems}"
-        raise DeployParityError(msg)
-    return files
+def _locations(source_or_target: Path, target_dir: Path | None) -> tuple[Path, Path, Path]:
+    if target_dir is None:
+        return default_launcher_source_dir(), source_or_target, default_repo_root()
+    source = source_or_target.resolve()
+    return source, target_dir, source.parents[2]
 
 
 def deploy_launcher(
-    source_dir: Path, target_dir: Path, backup_dir: Path | None = None
+    source_or_target: Path, target_dir: Path | None = None, backup_dir: Path | None = None
 ) -> dict[str, str]:
-    """Атомарно разворачивает launcher и возвращает {rel_path: sha256}."""
-    files = collect_source_files(source_dir)
+    """Deploy launcher and runtime_state sources; never back up runtime state."""
+    source, target, root = _locations(source_or_target, target_dir)
+    files = collect_source_files(source)
+    # Validate runtime sources before making any destination changes.
+    _ = verify_runtime_state_parity(root, target)
     digests: dict[str, str] = {}
-    _ensure_dir(target_dir)
+    _ensure_dir(target)
     for rel in files:
-        if rel in _PRESERVED or Path(rel).parts[0] in _PRESERVED:
-            msg = f"refusing to overwrite preserved artifact: {rel}"
-            raise DeployParityError(msg)
-        dst = target_dir / rel
-        data = (source_dir / rel).read_bytes()
+        if Path(rel).parts[0] in _PRESERVED:
+            raise DeployParityError(f"refusing to overwrite preserved artifact: {rel}")
+        dst = target / rel
+        data = (source / rel).read_bytes()
         mode = _file_mode(rel)
-        if backup_dir is not None and dst.is_file():
+        if backup_dir is not None and _regular_file(dst):
             _atomic_write(backup_dir / rel, dst.read_bytes(), mode)
         _atomic_write(dst, data, mode)
         digest = hashlib.sha256(data).hexdigest()
         if _sha256(dst) != digest:
-            msg = f"deploy parity mismatch: {rel}"
-            raise DeployParityError(msg)
+            raise DeployParityError(f"deploy parity mismatch: {rel}")
         digests[rel] = digest
+    digests.update(deploy_runtime_state_files(root, target, _atomic_write))
     return digests
 
 
-def verify_deploy_parity(source_dir: Path, target_dir: Path) -> list[str]:
-    """Список отсутствующих/несовпадающих путей ([] = полный parity по hash+mode)."""
+def verify_deploy_parity(
+    source_or_target: Path, target_dir: Path | None = None
+) -> list[str]:
+    """Return missing or differing paths; an empty list means full parity."""
+    source, target, root = _locations(source_or_target, target_dir)
     problems: list[str] = []
-    for rel in collect_source_files(source_dir):
-        src = source_dir / rel
-        dst = target_dir / rel
+    for rel in collect_source_files(source):
+        src, dst = source / rel, target / rel
         try:
             ok = (
                 _regular_file(src)
                 and _regular_file(dst)
                 and _sha256(src) == _sha256(dst)
-                and (dst.lstat().st_mode & 0o777) == _file_mode(rel)
+                and (dst.lstat().st_mode & 0o7777) == _file_mode(rel)
             )
         except OSError:
             ok = False
         if not ok:
             problems.append(rel)
+    problems.extend(verify_runtime_state_parity(root, target))
     return problems

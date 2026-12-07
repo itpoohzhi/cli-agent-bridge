@@ -24,7 +24,7 @@ from core.hot_session_policy import (
 )
 from core.session_plane.directive_codec import DIRECTIVE_HEADER, SignedDirectivePayload, verify_directive
 from core.session_plane.zc_env_guard import load_or_create_directive_key
-
+from runtime_state.contracts import RuntimeStateLayout
 _LOOPBACK_HOSTS = frozenset(("127.0.0.1", "::1", "::ffff:127.0.0.1"))
 _CID_RE = re.compile(r"[0-9A-Fa-f-]{8,64}")
 _EMPTY_SNAP = SlotSnapshot(SlotState.EMPTY, "", "", 0, 0, 0, 0, 0.0, 0.0, 0, 0.0, 0.0)
@@ -32,6 +32,10 @@ _TOGGLE_EPOCH_STEP = 1_000_007
 _WARM_CONTEXTS = frozenset(("CONTEXT_CONTINUE", "CONTEXT_RESET_LOGICAL"))
 _INT_BOUNDS = (("guard_max_bytes", "BRIDGE_HOT_GUARD_MAX_BYTES", 2097152, (1024, 67_108_864)), ("guard_max_messages", "BRIDGE_HOT_GUARD_MAX_MESSAGES", 512, (4, 100_000)), ("max_turns", "BRIDGE_HOT_MAX_TURNS", 30, (1, 1000)), ("supersede_max_per_min", "BRIDGE_HOT_SUPERSEDE_MAX_PER_MIN", 3, (0, 1000)))
 _FLT_BOUNDS = (("idle_ttl_s", "BRIDGE_HOT_IDLE_TTL_S", 2700.0, (1.0, 604_800.0)), ("max_ttl_s", "BRIDGE_HOT_MAX_TTL_S", 86400.0, (1.0, 2_592_000.0)), ("in_flight_max_s", "BRIDGE_HOT_IN_FLIGHT_MAX_S", 960.0, (1.0, 86_400.0)))
+def runtime_state_reader_dirs(layout: RuntimeStateLayout) -> tuple[tuple[str, Path], ...]:
+    return layout.reader_dirs
+def can_reuse_runtime_state(baseline: RuntimeStateLayout, candidate: RuntimeStateLayout) -> bool:
+    return baseline.root == candidate.root and baseline.identity.safe_slot == candidate.identity.safe_slot and baseline.storage_scope_key == candidate.storage_scope_key and baseline.layout_digest == candidate.layout_digest
 @dataclass(frozen=True, slots=True)
 class RuntimeFlags:
     explicit_plain_enabled: bool = False
@@ -174,7 +178,6 @@ def compute_context_digest(messages: Sequence[object], tools: Sequence[object], 
     sys_items = [{"role": r, "name": str(d.get("name") or ""), "text": extract_message_text(d.get("content"), [0])} for d in (cast("dict[str, object]", m) for m in messages if isinstance(m, dict)) if (r := str(d.get("role") or "").strip().lower()) in ("system", "developer")]
     ordered = sorted(tools, key=_tool_sort_key) if sort_keys else list(tools)
     return hashlib.sha256(encode_length_prefixed((_cjson(sys_items), _cjson(ordered), _cjson(tool_choice), "1" if sort_keys else "0"))).hexdigest()
-
 def _cid_value_bad(raw_cid: object) -> tuple[str, bool]:
     if raw_cid is None:
         return "", False

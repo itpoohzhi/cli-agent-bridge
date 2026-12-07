@@ -7,6 +7,7 @@ import contextlib
 import importlib
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -41,41 +42,17 @@ def _mod(*names: str) -> Any:
 
 
 deploy = _mod("docker_launcher.agy_docker.deploy", "agy_docker.deploy")
-
 REAL_LAUNCHER_DIR = _BRIDGE / "docker_launcher"
-_EXEC = (
-    "agy-docker-dispatch.sh",
-    "agy-docker-launcher",
-    "dispatch_main.py",
-    "launch_main.py",
-)
-_REQUIRED_MODULES = (
-    "__init__.py",
-    "audit.py",
-    "cleanup.py",
-    "contracts.py",
-    "deploy.py",
-    "dispatch.py",
-    "ephemeral_cwd.py",
-    "launch.py",
-    "oauth_client.py",
-    "paths.py",
-    "policy.py",
-    "selection.py",
-    "slot_keepalive.py",
-    "slot_publish.py",
-    "token_guard.py",
-    "token_guard_runtime.py",
-)
-_LEGACY = (
-    "bridges/agy-bridge/server.py",
-    "bridges/agy-bridge/agy_runtime/persistent_run_hooks.py",
-)
+_EXEC = ("agy-docker-dispatch.sh", "agy-docker-launcher", "dispatch_main.py", "launch_main.py")
+_REQUIRED_MODULES = ("__init__.py", "audit.py", "bundle_sources.py", "cleanup.py", "contracts.py", "deploy.py", "dispatch.py", "ephemeral_cwd.py", "launch.py", "oauth_client.py", "paths.py", "policy.py", "selection.py", "slot_keepalive.py", "slot_publish.py", "state_profile.py", "state_runtime.py", "token_guard.py", "token_guard_runtime.py")
+_RUNTIME_MODULES = ("__init__.py", "config.py", "contracts.py", "fd_walk.py", "filesystem.py", "layout.py")
+_LEGACY = ("bridges/agy-bridge/server.py", "bridges/agy-bridge/agy_runtime/persistent_run_hooks.py")
 _LIMIT = 300
 
 
 def _source(root: Path) -> Path:
-    src = root / "src"
+    repo = root / "repo"
+    src = repo / "bridges" / "agy-bridge" / "docker_launcher"
     pkg = src / "agy_docker"
     pkg.mkdir(parents=True)
     for name in _EXEC:
@@ -83,6 +60,10 @@ def _source(root: Path) -> Path:
     for name in _REQUIRED_MODULES:
         body = '"""pkg"""\n' if name == "__init__.py" else "VALUE = 1\n"
         (pkg / name).write_text(body, encoding="utf-8")
+    rs = repo / "runtime_state"
+    rs.mkdir()
+    for name in _RUNTIME_MODULES:
+        (rs / name).write_text('"""Runtime state fixture."""\n', encoding="utf-8")
     return src
 
 
@@ -104,7 +85,7 @@ def test_deploy_preserves_runtime_state(tmp_path: Path) -> None:
     dst = _target(tmp_path)
     backup = tmp_path / "backup"
     digests = deploy.deploy_launcher(src, dst, backup_dir=backup)
-    assert set(digests) == set(deploy.collect_source_files(src))
+    assert set(digests) >= set(deploy.collect_source_files(src))
     assert deploy.verify_deploy_parity(src, dst) == []
     assert (dst / "cli-slot").read_text(encoding="utf-8") == "slotA\n"
     assert (dst / "image-id").read_text(encoding="utf-8") == "test-img:1\n"
@@ -146,9 +127,7 @@ def test_deploy_and_parity_real_repo_and_missing_module(tmp_path: Path) -> None:
     deploy.deploy_launcher(REAL_LAUNCHER_DIR, target)
     assert deploy.verify_deploy_parity(REAL_LAUNCHER_DIR, target) == []
     tmp_src = tmp_path / "tmp-src"
-    shutil.copytree(
-        REAL_LAUNCHER_DIR, tmp_src, ignore=shutil.ignore_patterns("__pycache__")
-    )
+    shutil.copytree(REAL_LAUNCHER_DIR, tmp_src, ignore=shutil.ignore_patterns("__pycache__"))
     (tmp_src / "agy_docker" / "policy.py").unlink()
     tmp_dst = tmp_path / "tmp-dst"
     tmp_dst.mkdir()
@@ -158,29 +137,38 @@ def test_deploy_and_parity_real_repo_and_missing_module(tmp_path: Path) -> None:
         deploy.verify_deploy_parity(tmp_src, tmp_dst)
 
 
+def test_deployed_bundle_imports_runtime_state_outside_checkout(tmp_path: Path) -> None:
+    """VER-014: runtime_state imports from the deployed standalone bundle."""
+    bundle = tmp_path / "bundle"
+    deploy.deploy_launcher(REAL_LAUNCHER_DIR, bundle)
+    proc = subprocess.run(
+        [sys.executable, "-c", "import runtime_state; print(runtime_state.__file__)"], cwd=tmp_path, env={"PYTHONPATH": str(bundle)}, capture_output=True, text=True, check=True, timeout=60)
+    assert proc.stdout.strip().startswith(str(bundle))
+    assert Path(proc.stdout.strip()).is_relative_to(bundle)
+
+
 def test_mmod_module_line_budgets() -> None:
-    """docker_launcher modules and slot runtime stay within 300 lines."""
+    """Launcher, runtime state and slot runtime obey their module budgets."""
     pkg = _BRIDGE / "docker_launcher"
     files = [p for p in sorted(pkg.rglob("*.py")) if "__pycache__" not in p.parts]
-    files.append(_BRIDGE / "agy_runtime" / "docker_slot_runtime.py")
-    files.append(_BRIDGE / "agy_runtime" / "persistent_worker_adapter.py")
+    files.extend(_BRIDGE / "agy_runtime" / name for name in ("docker_slot_runtime.py", "persistent_worker_adapter.py"))
+    runtime = _ROOT / "runtime_state"
+    files.extend(sorted(runtime.glob("*.py")))
+    assert all((runtime / name).is_file() for name in _RUNTIME_MODULES)
+    limits = {"state_profile.py": 120, "state_runtime.py": 200, "bundle_sources.py": 200, "deploy.py": 200}
     assert files
     for path in files:
         assert path.is_file(), str(path)
+        limit = limits.get(path.name, _LIMIT)
+        if path.parent == runtime:
+            limit = 20 if path.name == "__init__.py" else 200
         size = len(path.read_text(encoding="utf-8").splitlines())
-        assert size <= _LIMIT, f"{path}: {size}"
+        assert size <= limit, f"{path}: {size} > {limit}"
 
 
 def _numstat(base: str) -> list[tuple[str, int, int]] | None:
     proc = subprocess.run(
-        ["git", "diff", "--numstat", base, "--", *_LEGACY],
-        cwd=str(_ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-        env={**os.environ, "GIT_PAGER": "cat", "GIT_OPTIONAL_LOCKS": "0"},
-    )
+        ["git", "diff", "--numstat", base, "--", *_LEGACY], cwd=str(_ROOT), capture_output=True, text=True, check=False, timeout=60, env={**os.environ, "GIT_PAGER": "cat", "GIT_OPTIONAL_LOCKS": "0"})
     if proc.returncode != 0:
         return None
     rows: list[tuple[str, int, int]] = []
@@ -223,6 +211,10 @@ def _mmod_stat(st: Any, field: str) -> Any:
     return SimpleNamespace(**{k: getattr(st, k) + (k == field) for k in dir(st) if k.startswith("st_")})
 
 
+def _mmod_config(root: Path) -> SimpleNamespace:
+    return SimpleNamespace(slots_dir=root, conv_dir=root / "conversations", brain_dir=root / "brain")
+
+
 def _mmod_error(code: int, fn: Any, *args: Any) -> None:
     with pytest.raises(sp.PublishError) as error:
         fn(*args)
@@ -235,7 +227,7 @@ def test_token_guard_surface_and_toctou_branches(tmp_path: Path, monkeypatch: py
     pytest.raises(FileNotFoundError, tg._entry_stat, SimpleNamespace(name="other", stat=vanished.stat))
     _assert_slot_unsafe(tg._check_alias, SimpleNamespace(name="x", is_symlink=lambda: False), 0)
     s, token, alias = _mmod_slot(tmp_path)
-    assert tg.check_slot(cfg := SimpleNamespace(slots_dir=tmp_path), "slot1") is None
+    assert tg.check_slot(cfg := _mmod_config(tmp_path), "slot1") is None
     _ = alias.unlink(), alias.symlink_to("../wrong")
     _assert_slot_unsafe(tg.check_slot, cfg, "slot1")
     _ = alias.unlink(), alias.symlink_to("../jetski-standalone-oauth-token")
@@ -244,7 +236,6 @@ def test_token_guard_surface_and_toctou_branches(tmp_path: Path, monkeypatch: py
     _ = badlink.unlink(), token.unlink(), os.mkfifo(token, 0o600)
     _assert_slot_unsafe(tg.check_slot, cfg, "slot1")
     _ = token.unlink(), token.write_text('{"a":1}'), token.chmod(0o600)
-    import stat
     real_fstat = os.fstat
     for field in ("st_ino", "st_dev"):
         reg: list[int] = []
@@ -256,7 +247,9 @@ def test_token_guard_sweep_and_slot_home_branches(tmp_path: Path, monkeypatch: p
     _ = (root := tmp_path / "snaps").mkdir(0o700), (root / "other-dir").mkdir(), (root / "snap-999999-f").write_text("x"), (root / "snap-999999-l").symlink_to("other-dir")
     for suffix in ("fifo", "uid"):
         _ = (d := root / f"snap-999999-{suffix}").mkdir(0o700), os.mkfifo(d / ".lock", 0o600) if suffix == "fifo" else (d / ".lock").touch(mode=0o600)
-    real_open, real_close, real_fstat, opened, closed = os.open, os.close, os.fstat, [], []
+    real_open, real_close, real_fstat = os.open, os.close, os.fstat
+    opened: list[tuple[int, str]] = []
+    closed: list[int] = []
     monkeypatch.setattr(tg.os, "open", lambda path, *a, **k: (opened.append((fd := real_open(path, *a, **k), str(path))), fd)[1])
     monkeypatch.setattr(tg.os, "close", lambda fd: (closed.append(fd), real_close(fd))[1])
     monkeypatch.setattr(tg.os, "fstat", lambda fd: _mmod_stat(real_fstat(fd), "st_uid" if dict(opened).get(fd, "").endswith("snap-999999-uid/.lock") else ""))
@@ -270,7 +263,7 @@ def test_token_guard_sweep_and_slot_home_branches(tmp_path: Path, monkeypatch: p
     with pytest.raises(OSError, match="disk"):
         tg.create_snapshot(valid_slot, root)
     assert any(path.endswith(".lock") and fd in closed for fd, path in opened)
-    assert tg._slot_home(cfg := SimpleNamespace(slots_dir=tmp_path), "slot1") == valid_slot
+    assert tg._slot_home(cfg := _mmod_config(tmp_path), "slot1") == valid_slot
     for bad in (".", "..", "a/b"):
         _assert_slot_unsafe(tg._slot_home, cfg, bad)
 
