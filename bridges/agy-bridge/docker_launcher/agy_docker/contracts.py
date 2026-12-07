@@ -9,10 +9,13 @@ import pwd
 import re
 import stat
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import cast
+
+from runtime_state.config import load_runtime_state_config
+from runtime_state.contracts import RuntimeStateConfig, RuntimeStatePlan
 
 _MIN_DURATION_S: float = 0.01
 _MAX_DURATION_S: float = 600.0
@@ -43,6 +46,7 @@ class FallbackReason(str, Enum):
     UNSAFE_ADD_DIR = "unsafe_add_dir"
     STALE_SELECTION = "stale_selection"
     AUDIT_UNSAFE = "audit_unsafe"
+    STATE_PATH_UNSAFE = "state_path_unsafe"
 
 
 @dataclass(frozen=True)
@@ -72,6 +76,11 @@ class DockerConfig:
     cleanup_retry_interval_s: float
     name_random_bytes: int
     extra_deny_roots_valid: bool = True
+    runtime_state: RuntimeStateConfig = field(
+        default_factory=lambda: RuntimeStateConfig(
+            enabled=False, root=Path("/tmp/runtime-state-disabled")
+        )
+    )
 
 
 @dataclass(frozen=True)
@@ -86,6 +95,7 @@ class SlotSnapshot:
     selection_epoch: str
     error_reason: FallbackReason
     deny: bool
+    runtime_state_plan: RuntimeStatePlan | None = None
 
 
 @dataclass(frozen=True)
@@ -114,6 +124,14 @@ class MountSpec:
     destination: Path
     writable: bool
 
+    @property
+    def readonly(self) -> bool:
+        return not self.writable
+
+    @property
+    def target(self) -> Path:
+        return self.destination
+
 
 @dataclass(frozen=True)
 class PolicyDecision:
@@ -130,6 +148,8 @@ class PolicyDecision:
     brain_dir: Path | None
     allow_host_checkpoint: bool
     detail: str = ""
+    runtime_state_plan: RuntimeStatePlan | None = None
+    process_identity: str = ""
 
 
 class AuditWriteError(RuntimeError):
@@ -165,7 +185,6 @@ def _name_bytes(src: Mapping[str, str], key: str, default: int) -> int:
 
 
 def _valid_image(value: str) -> str:
-    """Only docker-safe image references; never an option-looking token."""
     text = value.strip()
     if not text or text.startswith("-") or _IMAGE_RE.fullmatch(text) is None:
         return ""
@@ -189,7 +208,6 @@ def _image(src: Mapping[str, str], launch_root: Path) -> str:
 
 
 def _extra_deny_roots(src: Mapping[str, str]) -> tuple[tuple[Path, ...], bool]:
-    """Parse extra deny roots; malformed/unsafe input fails closed as ((), False)."""
     raw = src.get("AGY_DOCKER_EXTRA_DENY_ROOTS_JSON", "").strip()
     if not raw:
         return (), True
@@ -211,7 +229,6 @@ def _extra_deny_roots(src: Mapping[str, str]) -> tuple[tuple[Path, ...], bool]:
 
 
 def _real_home(env: Mapping[str, str]) -> Path:
-    """Resolve the operator home, ignoring sandbox-injected HOME values."""
     override = env.get("AGY_REAL_HOME", "").strip()
     if override:
         return Path(override).expanduser()
@@ -221,16 +238,24 @@ def _real_home(env: Mapping[str, str]) -> Path:
     return Path(pwd.getpwuid(os.getuid()).pw_dir)
 
 
+def _launch_paths(src: Mapping[str, str]) -> tuple[Path, Path, Path, Path, Path]:
+    home = _real_home(src)
+    bridge_root = _path(src, "AGY_BRIDGE_ROOT", home / ".dsh/bridges/agy-bridge")
+    launch_root = _path(
+        src, "AGY_LAUNCH_ROOT",
+        _path(src, "AGY_DOCKER_LAUNCH_ROOT", home / ".config/agy-launch"),
+    )
+    workspace = _path(src, "AGY_WORKSPACE", bridge_root / "workspace")
+    sandbox_dir = _path(src, "AGY_DOCKER_SANDBOX", workspace / "sandbox")
+    return home, bridge_root, launch_root, workspace, sandbox_dir
+
+
 def load_docker_config(env: Mapping[str, str] | None = None) -> DockerConfig:
     """Build a DockerConfig from env (or os.environ) with safe defaults."""
     eff_env: Mapping[str, str] = os.environ if env is None else env
-    home = _real_home(eff_env)
-    bridge_root = _path(eff_env, "AGY_BRIDGE_ROOT", home / ".dsh/bridges/agy-bridge")
-    launch_root = _path(eff_env, "AGY_LAUNCH_ROOT", home / ".config/agy-launch")
-    workspace = _path(eff_env, "AGY_WORKSPACE", bridge_root / "workspace")
-    sandbox_dir = _path(eff_env, "AGY_DOCKER_SANDBOX", workspace / "sandbox")
+    home, bridge_root, launch_root, workspace, sandbox_dir = _launch_paths(eff_env)
+    runtime_state = load_runtime_state_config(eff_env, launch_root=launch_root)
     mode_norm = _text(eff_env, "AGY_DOCKER_MODE", "auto").strip().lower()
-    mode = "auto" if mode_norm == "auto" else "off"
     deny_roots, deny_valid = _extra_deny_roots(eff_env)
     return DockerConfig(
         bridge_root=bridge_root,
@@ -243,7 +268,7 @@ def load_docker_config(env: Mapping[str, str] | None = None) -> DockerConfig:
         dispatch_log=_path(
             eff_env, "AGY_DOCKER_DISPATCH_LOG", launch_root / "docker-dispatch.log"
         ),
-        mode=mode,
+        mode="auto" if mode_norm == "auto" else "off",
         launcher_bin=_path(eff_env, "AGY_DOCKER_LAUNCHER", launch_root / "agy-docker-launcher"),
         host_cli=_path(eff_env, "AGY_HOST_CLI", launch_root / "agy-cli.sh"),
         docker_bin=_text(eff_env, "AGY_DOCKER_BIN", "docker"),
@@ -258,4 +283,5 @@ def load_docker_config(env: Mapping[str, str] | None = None) -> DockerConfig:
         cleanup_retry_interval_s=_duration(eff_env, "AGY_DOCKER_CLEANUP_RETRY_INTERVAL_S", 0.1),
         name_random_bytes=_name_bytes(eff_env, "AGY_DOCKER_NAME_RANDOM_BYTES", 6),
         extra_deny_roots_valid=deny_valid,
+        runtime_state=runtime_state,
     )

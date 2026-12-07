@@ -1,7 +1,7 @@
 """Policy evaluation: decide docker execution, host fallback, or deny.
 
-Checks run in a strict order so that unsafe slots and unsafe paths always
-short-circuit before any docker launch decision is produced.
+Unsafe slots and paths short-circuit before docker launch decisions.
+Enabled runtime state must have a valid guarded plan for docker execution.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from .contracts import (
 )
 from .paths import classify_cwd, parse_add_dirs, validate_add_dirs
 from .selection import build_runtime_identity, read_slot_snapshot
+from .state_runtime import assemble_runtime_state_plan
 
 
 def _safe_resolve(cwd: Path) -> Path | None:
@@ -36,10 +37,11 @@ def _host_decision(
     reason: FallbackReason,
     detail: str,
 ) -> PolicyDecision:
+    ident = build_runtime_identity("host", snap, cfg)
     return PolicyDecision(
         DecisionKind.HOST,
         reason,
-        build_runtime_identity("host", snap, cfg),
+        ident,
         req_cwd,
         req_cwd,
         (),
@@ -48,6 +50,8 @@ def _host_decision(
         None,
         True,
         detail,
+        runtime_state_plan=None,
+        process_identity=ident.digest,
     )
 
 
@@ -58,10 +62,11 @@ def _deny_decision(
     reason: FallbackReason,
     detail: str,
 ) -> PolicyDecision:
+    ident = build_runtime_identity("host", snap, cfg)
     return PolicyDecision(
         DecisionKind.DENY,
         reason,
-        build_runtime_identity("host", snap, cfg),
+        ident,
         req_cwd,
         req_cwd,
         (),
@@ -70,6 +75,8 @@ def _deny_decision(
         None,
         False,
         detail,
+        runtime_state_plan=None,
+        process_identity=ident.digest,
     )
 
 
@@ -98,10 +105,71 @@ def _preflight(
     return None, raw_add_dirs
 
 
+def _docker_decision(
+    cfg: DockerConfig,
+    snap: SlotSnapshot,
+    req_cwd: Path,
+    context: tuple[Path, tuple[MountSpec, ...], str],
+) -> PolicyDecision:
+    """Construct a docker decision after all policy gates have passed."""
+    eff_cwd, mounts, detail = context
+    slot_dir = snap.slot_dir
+    if slot_dir is None:
+        return _deny_decision(
+            cfg, snap, req_cwd, FallbackReason.SLOT_UNPROVISIONED, "missing_slot_dir"
+        )
+    ident = build_runtime_identity("docker", snap, cfg)
+    plan = snap.runtime_state_plan
+    process_identity = ident.digest
+    if plan is not None:
+        process_identity = (
+            f"{ident.digest}:{cfg.runtime_state.config_digest}:{plan.layout.layout_digest}"
+        )
+    if cfg.runtime_state.enabled and plan is not None:
+        translated = assemble_runtime_state_plan(
+            plan.layout, config_digest=cfg.runtime_state.config_digest
+        )
+        mounts = (*mounts, *translated.mount_specs)
+    return PolicyDecision(
+        DecisionKind.DOCKER, FallbackReason.NONE, ident, req_cwd, eff_cwd,
+        mounts, slot_dir,
+        slot_dir / ".gemini" / "antigravity-cli" / "conversations",
+        slot_dir / ".gemini" / "antigravity-cli" / "brain",
+        False, detail,
+        runtime_state_plan=plan,
+        process_identity=process_identity,
+    )
+
+
+def _evaluate_paths(
+    cfg: DockerConfig,
+    snap: SlotSnapshot,
+    req_cwd: Path,
+    cwd: Path,
+    raw_add_dirs: list[str],
+) -> PolicyDecision:
+    """Validate working paths and state before constructing a docker decision."""
+    cls, eff_cwd, mount_root, writable, detail = classify_cwd(cfg, cwd)
+    if cls == "deny":
+        return _deny_decision(cfg, snap, req_cwd, FallbackReason.CWD_INELIGIBLE, detail)
+    if cls == "ineligible":
+        return _host_decision(cfg, snap, req_cwd, FallbackReason.CWD_INELIGIBLE, detail)
+    add_mounts, val_err = validate_add_dirs(cfg, raw_add_dirs, mount_root, writable)
+    if val_err is not None:
+        return _deny_decision(cfg, snap, req_cwd, FallbackReason.UNSAFE_ADD_DIR, val_err)
+    plan = snap.runtime_state_plan
+    if cfg.runtime_state.enabled and (plan is None or not plan.guard_ok):
+        return _deny_decision(
+            cfg, snap, req_cwd, FallbackReason.STATE_PATH_UNSAFE, "runtime_state_plan_invalid"
+        )
+    mounts = (MountSpec(mount_root, mount_root, writable), *add_mounts)
+    return _docker_decision(cfg, snap, req_cwd, (eff_cwd, mounts, detail))
+
+
 def evaluate_policy(
     cfg: DockerConfig,
     cwd: Path,
-    argv: Sequence[str],
+    argv: Sequence[str] = (),
     snapshot: SlotSnapshot | None = None,
 ) -> PolicyDecision:
     """Evaluate the dispatch policy for ``cwd``/``argv`` under ``cfg``."""
@@ -116,31 +184,4 @@ def evaluate_policy(
     early, raw_add_dirs = _preflight(cfg, snap, req_cwd, argv)
     if early is not None:
         return early
-    cls, eff_cwd, mount_root, writable, detail = classify_cwd(cfg, cwd)
-    if cls == "deny":
-        return _deny_decision(cfg, snap, req_cwd, FallbackReason.CWD_INELIGIBLE, detail)
-    if cls == "ineligible":
-        return _host_decision(cfg, snap, req_cwd, FallbackReason.CWD_INELIGIBLE, detail)
-    add_mounts, val_err = validate_add_dirs(cfg, raw_add_dirs, mount_root, writable)
-    if val_err is not None:
-        return _deny_decision(cfg, snap, req_cwd, FallbackReason.UNSAFE_ADD_DIR, val_err)
-    if snap.slot_dir is None:
-        return _deny_decision(
-            cfg, snap, req_cwd, FallbackReason.SLOT_UNPROVISIONED, "missing_slot_dir"
-        )
-    mounts = (MountSpec(mount_root, mount_root, writable), *add_mounts)
-    conv_dir = snap.slot_dir / ".gemini" / "antigravity-cli" / "conversations"
-    brain_dir = snap.slot_dir / ".gemini" / "antigravity-cli" / "brain"
-    return PolicyDecision(
-        DecisionKind.DOCKER,
-        FallbackReason.NONE,
-        build_runtime_identity("docker", snap, cfg),
-        req_cwd,
-        eff_cwd,
-        mounts,
-        snap.slot_dir,
-        conv_dir,
-        brain_dir,
-        False,
-        detail,
-    )
+    return _evaluate_paths(cfg, snap, req_cwd, cwd, raw_add_dirs)

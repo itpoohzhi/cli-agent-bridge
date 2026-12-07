@@ -110,7 +110,8 @@ def mandatory_deny_roots(home: Path, extra: Sequence[Path] = ()) -> tuple[Path, 
 
 def _deny_roots(cfg: DockerConfig) -> tuple[Path, ...]:
     guarded = mandatory_deny_roots(cfg.real_home, cfg.extra_deny_roots)
-    return (*guarded, _resolved(cfg.slots_root), _resolved(cfg.launch_root))
+    state = (_resolved(cfg.runtime_state.root),) if cfg.runtime_state.enabled else ()
+    return (*guarded, _resolved(cfg.slots_root), _resolved(cfg.launch_root), *state)
 
 
 def _is_zc_path(resolved: Path, workspace: Path) -> bool:
@@ -147,22 +148,16 @@ def _sandbox_ok(cfg: DockerConfig, workspace: Path) -> bool:
 
 def _git_env(cfg: DockerConfig) -> dict[str, str]:
     return {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(cfg.real_home),
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(cfg.real_home),
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
     }
 
 
 def _git_out(cfg: DockerConfig, cwd: Path, args: Sequence[str]) -> str | None:
     try:
         proc = subprocess.run(
-            ["git", "-C", str(cwd), *args],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=cfg.cleanup_timeout_s,
-            env=_git_env(cfg),
+            ["git", "-C", str(cwd), *args], capture_output=True, text=True,
+            check=False, timeout=cfg.cleanup_timeout_s, env=_git_env(cfg),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -188,9 +183,7 @@ def _fs_git_root(resolved: Path) -> tuple[Path | None, str]:
     return None, "none"
 
 
-def _classify_git(
-    cfg: DockerConfig, resolved: Path, workspace: Path
-) -> tuple[str, Path, Path, bool, str]:
+def _classify_git(cfg: DockerConfig, resolved: Path, workspace: Path) -> tuple[str, Path, Path, bool, str]:
     fs_root, state = _fs_git_root(resolved)
     if fs_root is None:
         return "ineligible", resolved, resolved, False, "not_git_repo"
@@ -210,9 +203,7 @@ def _classify_git(
     return "git", resolved, fs_root, True, "git_repo"
 
 
-def _classify(
-    cfg: DockerConfig, cwd: Path, resolved: Path, workspace: Path
-) -> tuple[str, Path, Path, bool, str]:
+def _classify(cfg: DockerConfig, cwd: Path, resolved: Path, workspace: Path) -> tuple[str, Path, Path, bool, str]:
     zc = _zc_state(cwd, resolved, workspace)
     if zc is not None:
         detail = "zc_empty_cwd" if zc == "zc" else "zc_cwd_unsafe"
@@ -243,9 +234,7 @@ def _dir_target_ok(path: Path) -> bool:
     return _symlink_free(path, Path(path.anchor))
 
 
-def _add_dir_scope(
-    cfg: DockerConfig, resolved: Path, workspace: Path, primary: Path, primary_writable: bool
-) -> bool:
+def _add_dir_scope(cfg: DockerConfig, resolved: Path, workspace: Path, primary: Path, primary_writable: bool) -> bool:
     if resolved.parent == workspace and _IMG_NAME.fullmatch(resolved.name) is not None:
         return _owned_dir(resolved)
     if not primary_writable or resolved == primary:
@@ -255,36 +244,46 @@ def _add_dir_scope(
     return _contained(resolved, primary)
 
 
-def validate_add_dirs(
-    cfg: DockerConfig,
-    raw_dirs: Sequence[str],
-    primary_mount: Path,
-    primary_writable: bool,
+def _add_dir_deny_roots(cfg: DockerConfig, resolved: Path, workspace: Path) -> tuple[Path, ...]:
+    base_deny = mandatory_deny_roots(cfg.real_home, cfg.extra_deny_roots)
+    dsh_root = _resolved(cfg.real_home) / ".dsh"
+    state = (_resolved(cfg.runtime_state.root),) if cfg.runtime_state.enabled else ()
+    infra = (_resolved(cfg.slots_root), _resolved(cfg.launch_root), *state)
+    is_img = _IMG_NAME.fullmatch(resolved.name) is not None and _owned_dir(resolved)
+    if resolved.parent == workspace and is_img and _contained(workspace, dsh_root):
+        ws_deny = (workspace / "runtime", *infra)
+        extra = tuple(_resolved(x) for x in cfg.extra_deny_roots)
+        return (*ws_deny, *extra, *(r for r in base_deny if r != dsh_root))
+    return (*base_deny, *infra)
+
+
+def _validate_single_add_dir(cfg: DockerConfig, raw: str, workspace: Path, primary: Path, primary_writable: bool) -> tuple[Path | None, str | None]:
+    if _unsafe_text(raw):
+        return None, "add_dir_invalid_value"
+    candidate = Path(raw).expanduser()
+    resolved = _resolved(candidate)
+    if candidate.is_symlink() or not _dir_target_ok(resolved):
+        return None, "add_dir_unsafe"
+    guarded = _add_dir_deny_roots(cfg, resolved, workspace)
+    if any(_overlaps(resolved, item) for item in guarded):
+        return None, "add_dir_deny_root"
+    if not _add_dir_scope(cfg, resolved, workspace, primary, primary_writable):
+        return None, "add_dir_out_of_scope"
+    return resolved, None
+
+
+def validate_add_dirs(cfg: DockerConfig, raw_dirs: Sequence[str],
+    primary_mount: Path, primary_writable: bool,
 ) -> tuple[tuple[MountSpec, ...], str | None]:
     """Validate extra RO mounts; fail closed ((), reason) on any unsafe entry."""
     workspace = _resolved(cfg.workspace)
     primary = _resolved(primary_mount)
-    base_deny = mandatory_deny_roots(cfg.real_home, cfg.extra_deny_roots)
-    dsh_root = _resolved(cfg.real_home) / ".dsh"
-    infra = (_resolved(cfg.slots_root), _resolved(cfg.launch_root))
-    ws_deny = (workspace / "runtime", *infra, *(_resolved(x) for x in cfg.extra_deny_roots))
     mounts: list[MountSpec] = []
     seen: set[Path] = set()
     for raw in raw_dirs:
-        if _unsafe_text(raw):
-            return (), "add_dir_invalid_value"
-        candidate = Path(raw).expanduser()
-        resolved = _resolved(candidate)
-        if candidate.is_symlink() or not _dir_target_ok(resolved):
-            return (), "add_dir_unsafe"
-        is_img = _IMG_NAME.fullmatch(resolved.name) is not None and _owned_dir(resolved)
-        guarded = (*base_deny, *infra)
-        if resolved.parent == workspace and is_img and _contained(workspace, dsh_root):
-            guarded = (*ws_deny, *(r for r in base_deny if r != dsh_root))
-        if any(_overlaps(resolved, item) for item in guarded):
-            return (), "add_dir_deny_root"
-        if not _add_dir_scope(cfg, resolved, workspace, primary, primary_writable):
-            return (), "add_dir_out_of_scope"
+        resolved, reason = _validate_single_add_dir(cfg, raw, workspace, primary, primary_writable)
+        if resolved is None:
+            return (), reason
         if resolved not in seen:
             seen.add(resolved)
             mounts.append(MountSpec(source=resolved, destination=resolved, writable=False))

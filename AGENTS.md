@@ -20,7 +20,7 @@
 ### Архитектурные слои
 - `server.py` — единый HTTP-фасад (OpenAI-compatible API, маршрутизация запросов, управление подключениями).
 - `core/` — универсальное ядро:
-  - `core/tool_emulation.py` — протокол и эмуляция function calling, парсинг и санитизация `<tool_call>`.
+  - `core/tool_emulation.py` — протокол и эмуляция function calling, парсинг и санитизация `\<tool_call>`.
   - `core/backend_adapter.py` — базовые абстракции и контракты адаптеров бэкендов.
   - `core/turn_session_manager.py` — управление сессиями, контекстом и процессами.
   - `core/context_resilience.py` — устойчивость к переполнению контекста и сжатие.
@@ -78,3 +78,5 @@ pytest tests/ -v
 - **RATCHET-EFFORT-001** — физическая поддержка `--effort` определяется только каталогом исполнителя (`effort_supported`); CLI не получает `--effort` при `effort_supported:false`; requested/effective/stripped/degraded пишутся явно; `off` не засчитывается как запрошенный уровень (`tests/test_agy_effort_capability.py`, `tests/test_effort_catalog_parity.py`).
 - **RATCHET-DEADLINE-001** — `first_event`/`idle`/`safety_cap` разрешаются одним контрактом (заголовок -> конфиг) без литералов; admission сокращает попытки без молчаливого обрезания `first_event` (единственный кламп `first_event > T_total - reserve` с `reason="first_event_exceeds_total"`); причина — `timeout_phase` (`tests/test_stream_deadline_contract.py`, `tests/test_stream_admission_window.py`, `tests/test_agy_deadline_ingress.py`).
 - **RATCHET-TOKEN-001** — канонический OAuth-токен слота публикуется атомарно под общим flock владельца; контейнер получает read-only снимок (HOME read-only, writable только `.gemini/antigravity-cli`); `AGY_DOCKER_TOKEN_GUARD=check_only|off` — только аварийный kill-switch; токен не логируется и не бэкапится (`tests/docker_launcher/test_token_guard.py`, `tests/docker_launcher/test_slot_publish_atomic.py`, `tests/docker_launcher/test_sync_slots_atomic.py`).
+
+- **RATCHET-STATE-001** — общее долговечное состояние `runtime_state/` (`BRIDGE_RUNTIME_STATE_ENABLED`, дефолт `false`) монтирует RW только `conversations`/`brain`/`implicit` в `.gemini/antigravity-cli`, оставляя `HOME` и `token_snapshot` `:ro`; `fd_walk` от `/` (`O_NOFOLLOW`, `(st_mode & 0o022)==0`) + `.lock` `0600` + `flock` обязательны до запуска и чтения без fallback на host (`tests/test_runtime_state_contract.py`, `tests/test_runtime_state_security.py`, `tests/test_agy_runtime_resume.py`, `tests/docker_launcher/test_mmod_deploy.py`).

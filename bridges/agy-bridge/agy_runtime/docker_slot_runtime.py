@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from core.agy_auth_metadata import AGY_SLOT_HEADER, is_safe_agy_slot_id
@@ -22,6 +22,7 @@ from docker_launcher.agy_docker.selection import (
     read_slot_snapshot,
 )
 from docker_launcher.agy_docker.slot_keepalive import KeepaliveResult
+from runtime_state.contracts import RuntimeStateLayout
 
 from .zc_runtime_paths import resolve_agy_runtime_dirs
 
@@ -35,11 +36,16 @@ __all__ = [
     "is_docker_launcher",
     "reap_stale_docker_orphans",
     "resolve_turn_runtime",
+    "runtime_state_reader_dirs",
     "scope_session_profile",
     "slot_response_headers",
 ]
 
 _DOCKER_LAUNCHER_NAME = "agy-docker-dispatch.sh"
+
+
+def runtime_state_reader_dirs(layout: RuntimeStateLayout) -> tuple[tuple[str, Path], ...]:
+    return layout.reader_dirs
 
 
 def slot_response_headers(docker_slot: object, *, peer_is_loopback: bool) -> dict[str, str]:
@@ -134,6 +140,31 @@ def _host_dirs(req: TurnRuntimeRequest) -> tuple[Path | None, Path | None]:
     )
 
 
+def _docker_turn_context(
+    sandbox_dir: Path,
+    context: TurnRuntimeContext,
+    layout: RuntimeStateLayout | None,
+) -> TurnRuntimeContext:
+    """Применить docker-каталоги, scope и заголовки к контексту turn."""
+    if (slot := is_safe_agy_slot_id(context.docker_slot)) is not None:
+        set_turn_response_headers({AGY_SLOT_HEADER: slot})
+    cwd = Path(context.effective_cwd)
+    if cwd == sandbox_dir.resolve():
+        cwd.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if layout is None:
+        return context
+    dirs = dict(runtime_state_reader_dirs(layout))
+    return replace(
+        context,
+        conv_dir=dirs.get("conversations", context.conv_dir),
+        brain_dir=dirs.get("brain", context.brain_dir),
+        extra_env={
+            **context.extra_env,
+            "AGY_DOCKER_RUNTIME_SCOPE": layout.storage_scope_key,
+        },
+    )
+
+
 def resolve_turn_runtime(
     req: TurnRuntimeRequest, env: Mapping[str, str] | None = None
 ) -> TurnRuntimeContext:
@@ -147,22 +178,13 @@ def resolve_turn_runtime(
     cfg = load_docker_config(env)
     dec = evaluate_policy(cfg, Path(req.work_dir), req.argv)
     if dec.kind is DecisionKind.DOCKER:
-        if (slot := is_safe_agy_slot_id(dec.identity.slot)) is not None:
-            set_turn_response_headers({AGY_SLOT_HEADER: slot})
-        if dec.effective_cwd == cfg.sandbox_dir.resolve():
-            dec.effective_cwd.mkdir(mode=0o700, parents=True, exist_ok=True)
-        return TurnRuntimeContext(
-            "docker",
-            dec.reason.value,
-            dec.identity.slot,
-            dec.identity.slot_sig,
-            dec.identity.digest,
-            str(dec.effective_cwd),
-            dec.conv_dir,
-            dec.brain_dir,
-            False,
+        context = TurnRuntimeContext(
+            "docker", dec.reason.value, dec.identity.slot, dec.identity.slot_sig,
+            dec.identity.digest, str(dec.effective_cwd), dec.conv_dir, dec.brain_dir, False,
             {"AGY_DOCKER_EXPECTED_ID": dec.identity.digest, "AGY_DOCKER_REQ_ID": req.req_id},
         )
+        layout = dec.runtime_state_plan.layout if dec.runtime_state_plan is not None else None
+        return _docker_turn_context(cfg.sandbox_dir, context, layout)
     if dec.kind is DecisionKind.DENY:
         clear_turn_response_headers()
         return TurnRuntimeContext(

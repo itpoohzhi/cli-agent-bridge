@@ -18,6 +18,7 @@ from .cleanup import make_container_name, remove_container_bounded
 from .contracts import DecisionKind, DockerConfig, MountSpec, PolicyDecision, _real_home, load_docker_config
 from .policy import evaluate_policy
 from .slot_keepalive import KeepaliveStatus, ensure_slot_token_fresh, prepare_container_gemini_dir, sanitize_token_bytes
+from .state_runtime import acquire_verified_state_lease
 
 type _PrevHandler = Callable[[int, FrameType | None], None] | int | signal.Handlers | None
 _UNSAFE_PATH_CHARS = (",", '"', "\n", "\r", "\x00")
@@ -208,17 +209,8 @@ def _prepare_slot_gemini(decision: PolicyDecision, env: Mapping[str, str], real_
         raise
 
 
-def run_launcher(argv: Sequence[str], *, cwd: Path | None = None, env: Mapping[str, str] | None = None) -> int:
-    eff_env = dict(os.environ if env is None else env)
-    cfg = load_docker_config(eff_env)
-    decision = evaluate_policy(cfg, (Path.cwd() if cwd is None else cwd).resolve(), argv)
-    if decision.kind is not DecisionKind.DOCKER:
-        _ = sys.stderr.write(f"agy-docker-launcher REFUSE: {decision.reason.value}\n")
-        return 126
-    expected = eff_env.get("AGY_DOCKER_EXPECTED_ID", "").strip()
-    if expected and expected != decision.identity.digest:
-        _ = sys.stderr.write("agy-docker-launcher stale_selection: identity mismatch\n")
-        return 75
+def _launch_with_state(cfg: DockerConfig, decision: PolicyDecision, argv: Sequence[str],
+                       eff_env: Mapping[str, str]) -> int:
     snap = None
     container_gemini_dir: Path | None = None
     try:
@@ -242,3 +234,28 @@ def run_launcher(argv: Sequence[str], *, cwd: Path | None = None, env: Mapping[s
         finally:
             if container_gemini_dir is not None:
                 shutil.rmtree(container_gemini_dir, ignore_errors=True)
+
+
+def run_launcher(argv: Sequence[str], *, cwd: Path | None = None, env: Mapping[str, str] | None = None) -> int:
+    eff_env = dict(os.environ if env is None else env)
+    cfg = load_docker_config(eff_env)
+    decision = evaluate_policy(cfg, (Path.cwd() if cwd is None else cwd).resolve(), argv)
+    if decision.kind is not DecisionKind.DOCKER:
+        _ = sys.stderr.write(f"agy-docker-launcher REFUSE: {decision.reason.value}\n")
+        return 126
+    expected = eff_env.get("AGY_DOCKER_EXPECTED_ID", "").strip()
+    if expected and expected != decision.identity.digest:
+        _ = sys.stderr.write("agy-docker-launcher stale_selection: identity mismatch\n")
+        return 75
+    state_lease = None
+    if decision.runtime_state_plan is not None:
+        try:
+            state_lease = acquire_verified_state_lease(decision.runtime_state_plan, blocking=True)
+        except (OSError, ValueError, PermissionError):
+            _ = sys.stderr.write("agy-docker-launcher REFUSE: STATE_PATH_UNSAFE\n")
+            return 78
+    try:
+        return _launch_with_state(cfg, decision, argv, eff_env)
+    finally:
+        if state_lease is not None:
+            state_lease.release()

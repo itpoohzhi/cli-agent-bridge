@@ -95,8 +95,7 @@ def _pick(obj: Any, *names: str) -> Any:
     return None
 
 
-@pytest.fixture
-def env(tmp_path: Path) -> dict[str, str]:
+def _runtime_env(tmp_path: Path) -> dict[str, str]:
     home = tmp_path / "home"
     launch = home / ".config" / "agy-launch"
     bridge = tmp_path / "bridge"
@@ -105,14 +104,16 @@ def env(tmp_path: Path) -> dict[str, str]:
     for name in ("conversations", "brain"):
         (home / ".gemini" / "antigravity-cli" / name).mkdir(parents=True)
     return {
-        "HOME": str(home),
-        "AGY_REAL_HOME": str(home),
-        "AGY_BRIDGE_ROOT": str(bridge),
-        "AGY_LAUNCH_ROOT": str(launch),
+        "HOME": str(home), "AGY_REAL_HOME": str(home),
+        "AGY_BRIDGE_ROOT": str(bridge), "AGY_LAUNCH_ROOT": str(launch),
         "AGY_WORKSPACE": str(bridge / "workspace"),
-        "AGY_DOCKER_IMAGE": "test-img:1",
-        "AGY_DOCKER_MODE": "auto",
+        "AGY_DOCKER_IMAGE": "test-img:1", "AGY_DOCKER_MODE": "auto",
     }
+
+
+@pytest.fixture
+def env(tmp_path: Path) -> dict[str, str]:
+    return _runtime_env(tmp_path)
 
 
 def _provision(env: dict[str, str], slot: str, gen: int) -> None:
@@ -145,15 +146,10 @@ def _values(env: dict[str, str], script: str, cwd: Path) -> dict[str, Any]:
     launcher.chmod(0o700)
     base = Path(env["AGY_REAL_HOME"]) / ".gemini" / "antigravity-cli"
     return {
-        "launcher_path": str(launcher),
-        "env": env,
-        "cwd": cwd,
-        "work_dir": str(cwd),
-        "home": Path(env["AGY_REAL_HOME"]),
-        "workspace": Path(env["AGY_WORKSPACE"]),
-        "conv_dir": base / "conversations",
-        "brain_dir": base / "brain",
-        "add_dirs": [],
+        "launcher_path": str(launcher), "env": env, "cwd": cwd,
+        "work_dir": str(cwd), "home": Path(env["AGY_REAL_HOME"]),
+        "workspace": Path(env["AGY_WORKSPACE"]), "conv_dir": base / "conversations",
+        "brain_dir": base / "brain", "add_dirs": [],
     }
 
 
@@ -200,6 +196,19 @@ def test_docker_dirs(env: dict[str, str]) -> None:
             assert eff == zc.resolve()
 
 
+def test_resolve_turn_runtime_uses_runtime_state_reader_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BRIDGE_RUNTIME_STATE_ENABLED", "1")
+    values = {**_runtime_env(tmp_path), "BRIDGE_RUNTIME_STATE_ENABLED": "1"}
+    _provision(values, "slotA", 1)
+    _select(values, "slotA")
+    ctx = _fill(dsr.resolve_turn_runtime, _values(values, "agy-docker-dispatch.sh", _ROOT))
+    conv, brain = Path(ctx.conv_dir), Path(ctx.brain_dir)
+    assert conv.name == "conversations" and brain.name == "brain"
+    assert conv.parent == brain.parent
+    assert ("runtime-state", "v1") in tuple(zip(conv.parts, conv.parts[1:]))
+    assert ctx.extra_env["AGY_DOCKER_RUNTIME_SCOPE"]
+
+
 def test_server_extra_env_cannot_override_expected_id(env: dict[str, str]) -> None:
     """Caller extra_env can never wipe the pinned digest (P2-F-002)."""
     _provision(env, "slotA", 1)
@@ -243,12 +252,10 @@ def test_scope_session_profile(env: dict[str, str]) -> None:
 @pytest.fixture
 def pools(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     created: list[Any] = []
-
     def build(cfg: Any) -> Any:
         pool = MagicMock(name=str(getattr(cfg, "docker_slot_sig", "pool")))
         created.append(pool)
         return pool
-
     monkeypatch.setattr(adapter, "build_pool", build, raising=False)
     monkeypatch.setattr(support, "build_pool", build, raising=False)
     return created

@@ -9,6 +9,7 @@ import signal
 import subprocess
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -21,18 +22,13 @@ _REAL_POPEN = subprocess.Popen
 SLOT = "slot-a"
 TOKEN = ".gemini/jetski-standalone-oauth-token"
 
-
 def _mkdir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     path.chmod(0o700)
     return path
-
-
 def _git_init(repo: Path) -> Path:
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     return repo
-
-
 def _make_slot(slot: Path) -> None:
     _ = _mkdir(slot.parent), _mkdir(slot), _mkdir(slot / ".gemini")
     token = slot / TOKEN
@@ -41,8 +37,6 @@ def _make_slot(slot: Path) -> None:
     alias = _mkdir(slot / ".gemini" / "antigravity-cli") / "antigravity-oauth-token"
     if not alias.is_symlink():
         alias.symlink_to("../jetski-standalone-oauth-token")
-
-
 def _setup_env(tmp_path: Path) -> dict[str, str]:
     root = tmp_path.resolve()
     home, bridge, launch_root = (_mkdir(root / n) for n in ("home", "bridge", "launch"))
@@ -71,63 +65,46 @@ def _setup_env(tmp_path: Path) -> dict[str, str]:
     if snap.slot_dir is not None:
         _make_slot(snap.slot_dir)
     return env
-
-
 def _workspace(cfg: object, env: dict[str, str]) -> Path:
     for name in getattr(cfg, "__dataclass_fields__", {}):
         value = getattr(cfg, name)
         if isinstance(value, Path) and value.name == "workspace":
             return value.resolve()
     return Path(env["AGY_BRIDGE_ROOT"]) / "workspace"
-
-
 def _zc_dir(ws: Path) -> Path:
     return ws / "runtime" / "agy-zc-static-cwd"
-
-
-def _mount_spec(source: Path, writable: bool) -> object:
+def _mount_spec(source: Path, writable: bool) -> Any:
     for mod in (contracts, policy, launch):
         cls = getattr(mod, "MountSpec", None)
         if cls is not None:
             return cls(source, source, writable)
     raise AssertionError("MountSpec type not found")
-
-
 def _fake_docker(tmp_path: Path, body: str) -> Path:
     script = tmp_path / "fake-docker"
     script.write_text("#!/bin/sh\n" + body + "\n")
     script.chmod(0o755)
     return script
-
-
 def _ps_line(name: str, pid: int) -> str:
     for sep in ("\t", " ", "|", ","):
         line = f"{name}{sep}{pid}"
         if cleanup._parse_ps_line(line) == (name, pid):
             return line
     raise AssertionError("unparsable ps line")
-
-
 def _is_docker(cmd: list[str]) -> bool:
     return bool(cmd) and str(cmd[0]).endswith("docker")
-
-
-def _no_popen(cmd: list[str], *a: object, **k: object) -> object:
+def _no_popen(cmd: list[str], *a: Any, **k: Any) -> Any:
     if not _is_docker(cmd):
         return _REAL_POPEN(cmd, *a, **k)
     raise AssertionError("docker must not be spawned")
 
-
 class _Proc:
     def __init__(self, sig: int | None = None) -> None:
-        self.sig, self.returncode = sig, None
-
+        self.sig = sig
+        self.returncode: int | None = None
     def poll(self) -> int | None:
         return self.returncode
-
     def terminate(self) -> None:
         self.returncode = -15
-
     def wait(self) -> int:
         if self.sig is not None and self.returncode is None:
             signal.raise_signal(self.sig)
@@ -135,7 +112,6 @@ class _Proc:
         if self.returncode is None:
             self.returncode = 0
         return self.returncode
-
 
 def test_build_docker_argv_is_hardened(tmp_path: Path) -> None:
     env = _setup_env(tmp_path)
@@ -162,8 +138,7 @@ def test_build_docker_argv_is_hardened(tmp_path: Path) -> None:
     assert "--tty" in tty and tty == explicit
     assert "--tty" not in launch.build_docker_argv(cfg, dec, "agy-name", ["--help"], is_tty=False)
     with pytest.raises(TypeError):
-        launch.build_docker_argv(cfg, dec, "agy-name", ["--help"], unknown_kw=1)
-
+        launch.build_docker_argv(cfg, dec, "agy-name", ["--help"], unknown_kw=1)  # pyright: ignore[reportCallIssue]
 
 @pytest.mark.parametrize("case", ["zc", "sandbox", "git"])
 def test_build_docker_argv_mounts(tmp_path: Path, case: str) -> None:
@@ -184,7 +159,6 @@ def test_build_docker_argv_mounts(tmp_path: Path, case: str) -> None:
     joined = " ".join(mounts)
     assert f"src={ws}," not in joined and f"src={home}," not in joined
 
-
 def test_mount_flag_rejects_csv_injection() -> None:
     """P2-RW-001: commas/quotes in mount paths must raise, never inject CSV."""
     comma, quote = Path("/allowed/x,src=/etc,dst=/pwn"), Path('/allowed/x"y')
@@ -192,8 +166,7 @@ def test_mount_flag_rejects_csv_injection() -> None:
         with pytest.raises(ValueError):
             launch._mount_flag(spec)
 
-
-def test_launcher_refuses_non_docker_and_stale(tmp_path: Path, monkeypatch) -> None:
+def test_launcher_refuses_non_docker_and_stale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env = _setup_env(tmp_path)
     cfg, repo = load_docker_config(env), _git_init(_mkdir(Path(env["AGY_REAL_HOME"]) / "projects/repo"))
     monkeypatch.setattr(launch.subprocess, "Popen", _no_popen)
@@ -203,16 +176,14 @@ def test_launcher_refuses_non_docker_and_stale(tmp_path: Path, monkeypatch) -> N
     env["AGY_DOCKER_MODE"] = "off"
     assert launch.run_launcher([], cwd=_workspace(cfg, env), env=env) == 126
 
-
-def test_launcher_normal_exit_zero(tmp_path: Path, monkeypatch) -> None:
+def test_launcher_normal_exit_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env = _setup_env(tmp_path)
     env["AGY_DOCKER_TOKEN_GUARD"] = "snapshot"
     cfg, repo = load_docker_config(env), _git_init(_mkdir(Path(env["AGY_REAL_HOME"]) / "projects/repo"))
     dec = evaluate_policy(cfg, repo, [])
     assert dec.slot_home is not None
     made: list[list[str]] = []
-
-    def _popen(cmd: list[str], *a: object, **k: object) -> object:
+    def _popen(cmd: list[str], *a: Any, **k: Any) -> Any:
         if not _is_docker(cmd):
             return _REAL_POPEN(cmd, *a, **k)
         made.append(cmd)
@@ -230,33 +201,27 @@ def test_launcher_normal_exit_zero(tmp_path: Path, monkeypatch) -> None:
         assert snapshot["src"] != str(dec.slot_home / TOKEN)
         assert all(m.get("src") != str(dec.slot_home / ".gemini/antigravity-cli") for m in parsed)
         return _Proc()
-
     monkeypatch.setattr(launch.subprocess, "Popen", _popen)
     assert launch.run_launcher(["--help"], cwd=repo, env=env) == 0
     assert made[0][0] == cfg.docker_bin and "--rm" in made[0]
 
-
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
-def test_launcher_signal_removes_container(tmp_path: Path, monkeypatch, sig: int) -> None:
+def test_launcher_signal_removes_container(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sig: int) -> None:
     env = _setup_env(tmp_path)
     repo = _git_init(_mkdir(Path(env["AGY_REAL_HOME"]) / "projects/repo"))
     removed: list[str] = []
-
-    def _popen(cmd: list[str], *a: object, **k: object) -> object:
+    def _popen(cmd: list[str], *a: Any, **k: Any) -> Any:
         if not _is_docker(cmd):
             return _REAL_POPEN(cmd, *a, **k)
         return _Proc(sig)
-
     def _remove(_bin: str, name: str, **_k: object) -> bool:
         removed.append(name)
         return True
-
     monkeypatch.setattr(launch.subprocess, "Popen", _popen)
     monkeypatch.setattr(launch, "remove_container_bounded", _remove)
     code = launch.run_launcher([], cwd=repo, env=env)
     assert removed and all(len(n) <= 63 for n in removed)
     assert code == (143 if sig == signal.SIGTERM else -15)
-
 
 def test_container_name_is_safe() -> None:
     name = cleanup.make_container_name(SLOT, 4321)
@@ -276,12 +241,10 @@ def test_container_name_is_safe() -> None:
     tail = re.search(r"[0-9a-fA-F]+$", name)
     assert tail is not None and tail.group(0) != ""
 
-
 def test_remove_container_missing_is_success(tmp_path: Path) -> None:
     docker = _fake_docker(tmp_path, 'echo "Error: No such container: gone" >&2; exit 1')
     ok = cleanup.remove_container_bounded(str(docker), "gone", timeout_s=2.0, retry_interval_s=0.01)
     assert ok is True
-
 
 def test_remove_container_retries_transient(tmp_path: Path) -> None:
     count, err = tmp_path / "count", "Error response from daemon: temporary daemon error"
@@ -290,7 +253,6 @@ def test_remove_container_retries_transient(tmp_path: Path) -> None:
     docker = _fake_docker(tmp_path, body)
     assert cleanup.remove_container_bounded(str(docker), "c1", timeout_s=5.0, retry_interval_s=0.01) is True and int(count.read_text().strip()) >= 3
 
-
 def test_reap_orphan_containers(tmp_path: Path) -> None:
     dead, live = cleanup.make_container_name(SLOT, 999999999), cleanup.make_container_name(SLOT, os.getpid())
     listing = tmp_path / "ps.txt"
@@ -298,7 +260,6 @@ def test_reap_orphan_containers(tmp_path: Path) -> None:
     docker = _fake_docker(tmp_path, f'if [ "$1" = "ps" ]; then cat "{listing}"; exit 0; fi\nexit 0')
     removed = cleanup.reap_orphan_containers(str(docker), timeout_s=5.0)
     assert dead in removed and live not in removed
-
 
 def test_prepare_slot_gemini_prefers_cfg_real_home_over_overridden_home(tmp_path: Path) -> None:
     slot, real = tmp_path / "slot", tmp_path / "real"

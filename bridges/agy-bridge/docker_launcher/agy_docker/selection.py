@@ -1,13 +1,8 @@
-"""Slot selection snapshot + non-secret runtime identity derivation.
+"""Slot selection snapshots and non-secret runtime identity derivation.
 
-Security invariants enforced here:
-- Selection reads only token stat metadata. token_guard reads token contents
-  once into memory for structural validation, never logging or hashing them.
-- A slot token sharing ``(st_dev, st_ino)`` with the host desktop token (hardlink
-  or symlink) is unsafe and must fail closed.
-- ``selection_epoch`` is derived from stat() of the slot file, so an atomic
-  ``mv`` replacement (or an A -> OFF -> A flip) always yields a fresh epoch even
-  when the textual content is identical.
+Token validation uses stat metadata only, never token contents.
+Tokens sharing an inode with the host token fail closed.
+Selection file replacements produce fresh selection epochs.
 """
 
 from __future__ import annotations
@@ -19,6 +14,7 @@ import stat
 from pathlib import Path
 
 from .contracts import DockerConfig, FallbackReason, RuntimeIdentity, SlotSnapshot
+from .state_runtime import build_slot_runtime_state_plan
 
 _SLOT_NAME_RE = re.compile(r"[A-Za-z0-9._-]+")
 _TOKEN_REL: tuple[str, ...] = (".gemini", "jetski-standalone-oauth-token")
@@ -89,7 +85,7 @@ def _token_reason(token: Path, host_token_path: Path | None) -> FallbackReason:
 
 
 def _read_generation(slot_dir: Path) -> str:
-    """Read the non-secret generation marker; absent/unreadable/invalid means ``0``."""
+    """Read the non-secret generation marker; invalid or absent means ``0``."""
     path = slot_dir / _GENERATION_NAME
     try:
         if path.is_symlink() or not path.is_file():
@@ -100,18 +96,13 @@ def _read_generation(slot_dir: Path) -> str:
     return text if _GENERATION_RE.fullmatch(text) is not None else "0"
 
 
-def read_slot_snapshot(cfg: DockerConfig, host_token_path: Path | None = None) -> SlotSnapshot:
-    """Read and validate the CLI slot selection, failing closed on unsafe state."""
-    try:
-        st = cfg.slot_file.stat()
-    except OSError:
-        return SlotSnapshot("", "", None, None, "", "absent", FallbackReason.NO_SLOT, False)
-    epoch = _epoch_of(st)
-    raw = _first_line(cfg.slot_file)
-    if raw is None:
-        return SlotSnapshot("", "", None, None, "", epoch, FallbackReason.NO_SLOT, False)
-    if _is_off(raw):
-        return SlotSnapshot(raw, "", None, None, "", f"off:{epoch}", FallbackReason.NO_SLOT, False)
+def _select_slot(
+    cfg: DockerConfig,
+    raw: str,
+    epoch: str,
+    host_token_path: Path | None,
+) -> SlotSnapshot:
+    """Apply identical validation to file-based and explicit selections."""
     if not _is_safe_name(raw):
         return SlotSnapshot(raw, raw, None, None, "", epoch, FallbackReason.INVALID_SLOT, True)
     slot_dir = cfg.slots_root / raw
@@ -126,12 +117,45 @@ def read_slot_snapshot(cfg: DockerConfig, host_token_path: Path | None = None) -
         deny = tok_reason is FallbackReason.SLOT_UNSAFE
         return SlotSnapshot(raw, raw, slot_dir, token, "", epoch, tok_reason, deny)
     generation = _read_generation(slot_dir)
-    return SlotSnapshot(raw, raw, slot_dir, token, generation, epoch, FallbackReason.NONE, False)
+    plan = build_slot_runtime_state_plan(cfg, raw, generation)
+    return SlotSnapshot(
+        raw, raw, slot_dir, token, generation, epoch, FallbackReason.NONE, False,
+        runtime_state_plan=plan,
+    )
+
+
+def read_slot_snapshot(cfg: DockerConfig, host_token_path: Path | None = None) -> SlotSnapshot:
+    """Read and validate the CLI slot selection, failing closed on unsafe state."""
+    try:
+        st = cfg.slot_file.stat()
+    except OSError:
+        return SlotSnapshot("", "", None, None, "", "absent", FallbackReason.NO_SLOT, False)
+    epoch = _epoch_of(st)
+    raw = _first_line(cfg.slot_file)
+    if raw is None:
+        return SlotSnapshot("", "", None, None, "", epoch, FallbackReason.NO_SLOT, False)
+    if _is_off(raw):
+        return SlotSnapshot(raw, "", None, None, "", f"off:{epoch}", FallbackReason.NO_SLOT, False)
+    return _select_slot(cfg, raw, epoch, host_token_path)
+
+
+def select_slot(
+    cfg: DockerConfig,
+    slot_name: str,
+    host_token_path: Path | None = None,
+) -> SlotSnapshot:
+    """Validate an explicit slot without reading the selection file."""
+    return _select_slot(cfg, slot_name, f"explicit:{slot_name}", host_token_path)
 
 
 def build_runtime_identity(mode: str, snapshot: SlotSnapshot, cfg: DockerConfig) -> RuntimeIdentity:
-    """Derive short non-secret digests describing config + slot selection."""
-    config_basis = f"{cfg.mode}|{cfg.image}|{cfg.network}|{int(cfg.use_proxy)}|{cfg.proxy_url}"
+    """Derive short non-secret digests describing config, layout and selection."""
+    plan = snapshot.runtime_state_plan
+    layout_digest = plan.layout.layout_digest if plan is not None else ""
+    config_basis = (
+        f"{cfg.mode}|{cfg.image}|{cfg.network}|{int(cfg.use_proxy)}|{cfg.proxy_url}|"
+        f"{cfg.runtime_state.config_digest}|{layout_digest}"
+    )
     config_digest = hashlib.sha256(config_basis.encode("utf-8")).hexdigest()[:_CONFIG_DIGEST_CHARS]
     basis = (
         f"{mode}|{snapshot.slot}|{snapshot.slot_generation}|"
