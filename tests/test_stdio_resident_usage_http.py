@@ -16,6 +16,7 @@ from core.backend_adapter import TurnContext, TurnResult, Usage
 from core.http_usage import SseUsageMeta, error_wire_usage, nonstream_wire_usage, sse_usage_chunk
 from core.runtime_env import _SNAPSHOTS, FLAG_STDIO_USAGE_CONTRACT, stdio_usage_contract_enabled
 from core.stdio_resident.protocol_driver import DecodedChunk
+from core.stdio_resident.tool_turn_outcome import LiveToolStreamBridge
 from core.stdio_resident.turn_error_sse import ResidentTurnError
 from core.stdio_resident.zero_canon_router import (
     execute_routed_turn,
@@ -27,6 +28,78 @@ from core.turn_dispatch import _format_turn_output
 from core.turn_usage import TurnUsage, UsageUpdate
 from core.turn_usage_result import make_turn_result
 from core.usage_wire import build_wire_usage
+
+
+@pytest.mark.parametrize("structural_call", [
+    {"title": "Read", "kind": "read"},
+    {"function": {"name": "   ", "arguments": "{}"}},
+])
+@pytest.mark.parametrize("emulated_call", [False, True])
+@pytest.mark.parametrize("via_delta", [False, True])
+def test_invalid_structural_calls_preserve_normalizer_tail(
+    structural_call: dict[str, Any], emulated_call: bool, via_delta: bool,
+) -> None:
+    emitted: list[tuple[str, str]] = []
+    bridge = LiveToolStreamBridge(
+        emulate_tools=True, sse_writer=lambda k, v: emitted.append((k, v)),
+        tool_schemas={"read_file": {"type": "object", "properties": {"path": {"type": "string"}}}},
+    )
+    text = 'Проверю файл.\n<tool_call>{"name":"read_file","arguments":{"path":"README.md"}}</tool_call>' if emulated_call else "Ответ сохранён."
+    bridge.on_sse_event("content", text)
+    if via_delta:
+        bridge.on_delta_tool_calls([structural_call])
+    result = bridge.finalize(structural_calls=None if via_delta else [structural_call])
+    if emulated_call:
+        assert result.text == ""
+        assert len(result.tool_calls) == 1
+        assert result.tool_calls[0].function.name == "read_file"
+        assert json.loads(result.tool_calls[0].function.arguments) == {"path": "README.md"}
+        assert result.reasoning == "Проверю файл.\n"
+    else:
+        assert result.text == text
+        assert result.tool_calls == ()
+        assert emitted == [("content", text)]
+
+
+def test_valid_structural_call_suppresses_tail_and_preserves_reasoning() -> None:
+    emitted: list[tuple[str, str]] = []
+    bridge = LiveToolStreamBridge(
+        emulate_tools=True, sse_writer=lambda k, v: emitted.append((k, v)),
+        tool_schemas={"read_file": {"type": "object", "properties": {"path": {"type": "string"}}}},
+    )
+    bridge.on_sse_event("content", "Проверю файл.")
+    result = bridge.finalize(structural_calls=[
+        {"title": "Read", "kind": "read"},
+        {"function": {"name": "read_file", "arguments": '{"path":"README.md"}'}},
+    ])
+    assert result.text == ""
+    assert result.reasoning == "Проверю файл."
+    assert emitted == [("reasoning", "Проверю файл.")]
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].index == 0
+    assert result.tool_calls[0].function.name == "read_file"
+
+
+def test_sanitizer_rejected_structural_call_preserves_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.stdio_resident import tool_turn_outcome
+
+    rejected: list[object] = []
+
+    def reject_call(call: object, _schemas: object) -> list[object]:
+        rejected.append(call)
+        return []
+
+    monkeypatch.setattr(tool_turn_outcome, "sanitize_tool_call", reject_call)
+    bridge = LiveToolStreamBridge(
+        emulate_tools=True, sse_writer=None, tool_schemas={"read_file": {}},
+    )
+    bridge.on_sse_event("content", "Ответ сохранён.")
+    result = bridge.finalize(structural_calls=[
+        {"function": {"name": "foreign_builtin", "arguments": "{}"}},
+    ])
+    assert len(rejected) == 1
+    assert result.text == "Ответ сохранён."
+    assert result.tool_calls == ()
 
 
 def _legacy_wire(inp: object, out: object, cached: object) -> dict[str, Any]:

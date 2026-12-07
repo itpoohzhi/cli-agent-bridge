@@ -133,10 +133,10 @@ class LiveToolStreamBridge:
         for call in tool_calls:
             self._structural_calls.append(dict(call))
 
-    def _flush_normalizer(self) -> None:
+    def _flush_normalizer(self, valid_structural_calls: Sequence[ToolCall]) -> None:
         if self._normalizer is None:
             return
-        if self._structural_calls:
+        if valid_structural_calls:
             pending = cast(list[object] | None, getattr(self._normalizer, "_pending_content", None))
             if isinstance(pending, list) and pending:
                 preamble = "".join(str(piece) for piece in pending)
@@ -146,14 +146,7 @@ class LiveToolStreamBridge:
             return
         self._normalizer.finish()
 
-    def _normalize_calls(self) -> list[ToolCall]:
-        raw_calls: Sequence[Mapping[str, object]]
-        if self._structural_calls:
-            raw_calls = self._structural_calls
-        elif self._normalizer is not None:
-            raw_calls = cast(Sequence[Mapping[str, object]], self._normalizer.tool_calls)
-        else:
-            raw_calls = ()
+    def _normalize_raw_calls(self, raw_calls: Sequence[Mapping[str, object]]) -> list[ToolCall]:
         final_calls: list[ToolCall] = []
         seen_ids: set[str] = set()
         for raw_idx, raw_call in enumerate(raw_calls):
@@ -191,8 +184,13 @@ class LiveToolStreamBridge:
         """Finalize stream state, flush remaining content, and build TurnResult."""
         if structural_calls:
             self.on_delta_tool_calls(structural_calls)
-        self._flush_normalizer()
-        final_calls = self._normalize_calls()
+        valid_structural_calls = self._normalize_raw_calls(self._structural_calls)
+        self._flush_normalizer(valid_structural_calls)
+        final_calls = valid_structural_calls
+        if not final_calls and self._normalizer is not None:
+            final_calls = self._normalize_raw_calls(
+                cast(Sequence[Mapping[str, object]], self._normalizer.tool_calls),
+            )
         final_reasoning = "".join(self._emitted_reasoning) or raw_reasoning
         final_text = "" if final_calls else ("".join(self._emitted_content) or raw_text)
         events: list[TurnEvent] = []

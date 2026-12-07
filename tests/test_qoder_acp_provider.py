@@ -16,7 +16,7 @@ except ModuleNotFoundError:
 from adapters import ADAPTER_KINDS
 from adapters.stdio_drivers import QoderAcpDriver
 from adapters.stdio_drivers.opencode_driver import OpenCodeDecodedChunk
-from adapters.stdio_resident_adapter import _PROTOCOLS
+from adapters.stdio_resident_adapter import StdioResidentAdapter, _PROTOCOLS
 from core.provider_manifest import load_schema, validate_manifest
 from core.session_plane.capabilities import DEFAULT_CAPABILITIES
 from core.stdio_resident.rpc_drivers import create_protocol_driver
@@ -50,6 +50,55 @@ def test_build_argv():
     assert driver.build_argv(original, {}) == ["qodercli", "--acp"]
     assert original == ["qodercli"]
     assert driver.build_argv(["qodercli", "--acp"], {}) == ["qodercli", "--acp"]
+
+
+@pytest.mark.parametrize("emulate,profile,base,suppressed", [
+    (True, "", {}, True),
+    (False, "tools-suppressed", {}, True),
+    (False, "", {"suppress_builtin_tools": True}, True),
+    (True, "", {"suppress_builtin_tools": False}, False),
+    (False, "", {}, False),
+])
+def test_turn_options_suppress_builtin_tools(emulate, profile, base, suppressed):
+    driver = QoderAcpDriver()
+    original = dict(base)
+    options = driver.build_turn_options(
+        base, SimpleNamespace(emulate_tools=emulate, slot_profile=profile),
+    )
+    assert base == original
+    assert options["emulate_tools"] is emulate
+    argv = driver.build_argv(["qodercli"], options)
+    assert driver.slot_profile_key(options) == ("tools-suppressed" if suppressed else "default")
+    if suppressed:
+        assert argv == ["qodercli", "--acp", "--tools", "", "--strict-mcp-config"]
+        assert driver.build_argv(argv, options) == argv
+        assert driver.build_zero_canon_argv(argv) == argv
+    else:
+        assert argv == ["qodercli", "--acp"]
+
+
+@pytest.mark.parametrize("flags", [
+    ["--tools", "Read", "--strict-mcp-config"],
+    ["--tools=Read", "--tools", "Grep", "--strict-mcp-config"],
+    ["--tools", "--strict-mcp-config"],
+])
+def test_emulated_argv_replaces_existing_tools_flags(flags):
+    driver = QoderAcpDriver()
+    original = ["qodercli", "--acp", *flags]
+    assert driver.build_argv(original, {"emulate_tools": True}) == [
+        "qodercli", "--acp", "--tools", "", "--strict-mcp-config",
+    ]
+    assert original == ["qodercli", "--acp", *flags]
+
+
+def test_adapter_argv_uses_emulated_turn_options():
+    adapter = StdioResidentAdapter(
+        "qoder-acp", {"protocol": "qoder-acp", "cli_argv": ["qodercli"]},
+    )
+    envelope = SimpleNamespace(emulate_tools=True, slot_profile="")
+    assert adapter._build_argv(envelope) == [
+        "qodercli", "--acp", "--tools", "", "--strict-mcp-config",
+    ]
 
 
 def test_build_env(monkeypatch):

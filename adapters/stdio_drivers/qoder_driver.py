@@ -107,10 +107,32 @@ class QoderAcpDriver(AcpDriver):
     def active_session_id(self) -> str | None:
         return self._acp.active_session_id
 
+    def build_turn_options(self, base_options: Mapping[str, Any], envelope: Any) -> dict[str, Any]:
+        """Дополняет опции контекстом хода, сохраняя явные переопределения."""
+        options = dict(base_options)
+        options.setdefault("emulate_tools", bool(getattr(envelope, "emulate_tools", False)))
+        options.setdefault("slot_profile", str(getattr(envelope, "slot_profile", "") or ""))
+        if options["slot_profile"] == "tools-suppressed":
+            options.setdefault("suppress_builtin_tools", True)
+        return options
+
+    def slot_profile_key(self, options: Mapping[str, Any]) -> str:
+        """Разделяет процессы с доступными и отключёнными инструментами."""
+        return "tools-suppressed" if self._should_suppress_builtin_tools(options) else "default"
+
+    @staticmethod
+    def _should_suppress_builtin_tools(options: Mapping[str, Any]) -> bool:
+        """Явный выбор приоритетнее автоматического подавления при эмуляции."""
+        if "suppress_builtin_tools" in options:
+            return bool(options["suppress_builtin_tools"])
+        return bool(options.get("emulate_tools"))
+
     def build_argv(self, base_argv: list[str], options: Mapping[str, Any]) -> list[str]:
         argv = list(base_argv)
         if "--acp" not in argv:
             argv.append("--acp")
+        if self._should_suppress_builtin_tools(options):
+            return self._with_suppressed_tools(argv)
         return argv
 
     def build_env(
@@ -143,10 +165,14 @@ class QoderAcpDriver(AcpDriver):
     def build_zero_canon_argv(self, argv: list[str], model: str = "", effort: str = "") -> list[str]:
         """Ensure `qodercli --acp` argv under Zero-Canon."""
         _ = (model, effort)
-        built = self.build_argv(argv, {})
+        return self._with_suppressed_tools(self.build_argv(argv, {}))
+
+    @staticmethod
+    def _with_suppressed_tools(argv: list[str]) -> list[str]:
+        """Отключает встроенные инструменты и MCP без повторения флагов."""
         cleaned: list[str] = []
         skip_value = False
-        for item in built:
+        for item in argv:
             if skip_value:
                 skip_value = False
                 if not str(item).startswith("--"):
