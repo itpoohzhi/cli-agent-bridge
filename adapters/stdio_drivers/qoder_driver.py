@@ -13,9 +13,10 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 from adapters.stdio_drivers.opencode_driver import OpenCodeAcpDriver, OpenCodeDecodedChunk
+from core.stdio_resident.mcp_capture_server import TurnWireSessionScope
 from core.stdio_resident.protocol_driver import DecodedChunk, DriverCapabilities
 from core.stdio_resident.rpc_drivers import AcpDriver
 from core.stdio_resident.usage_extract import extract_qoder_usage
@@ -50,6 +51,37 @@ def is_zero_canon_profile(profile: str) -> bool:
     return profile.strip().lower().replace("_", "-").replace(" ", "-") in _ZERO_CANON_PROFILES
 
 
+def _should_allow_capture_permission(parsed: Mapping[str, Any]) -> bool:
+    """Разрешает однократный вызов только MCP-сервера текущего хода."""
+    scope = TurnWireSessionScope.current()
+    if scope is None or not (scope.spec.mcp_url and scope.spec.bearer_token and scope.spec.server_name):
+        return False
+    params = parsed.get("params")
+    if not isinstance(params, dict):
+        return False
+    tool_call = cast(dict[str, Any], params).get("toolCall")
+    if not isinstance(tool_call, dict):
+        return False
+    tool_call = cast(dict[str, Any], tool_call)
+    tool_name = tool_call.get("title")
+    meta = tool_call.get("_meta")
+    pending: list[dict[str, Any]] = [cast(dict[str, Any], meta)] if isinstance(meta, dict) else []
+    while pending:
+        node = pending.pop()
+        if "toolName" in node:
+            tool_name = node["toolName"]
+            break
+        pending.extend(cast(dict[str, Any], value) for value in node.values() if isinstance(value, dict))
+    prefix = f"mcp__{scope.spec.server_name}__"
+    if not isinstance(tool_name, str) or not tool_name.startswith(prefix) or len(tool_name) == len(prefix):
+        return False
+    options = cast(dict[str, Any], params).get("options")
+    return isinstance(options, list) and any(
+        isinstance(option, dict) and cast(dict[str, Any], option).get("optionId") == "proceed_once"
+        for option in cast(list[Any], options)
+    )
+
+
 @dataclass(frozen=True)
 class _QoderSessionState:
     """Configured ACP session remembered for one resident process handle."""
@@ -62,11 +94,11 @@ class _QoderSessionState:
 
 
 class QoderAcpDriver(AcpDriver):
-    """Translate Qoder ACP frames, denying every permission request.
+    """Транслирует Qoder ACP, разрешая только MCP-захват текущего хода.
 
-    Shared ACP initialization, prompt encoding and update decoding use the
-    existing OpenCode implementation. Qoder model selection, environment,
-    cancellation and permission decisions are handled here.
+    Инициализация ACP, кодирование промпта и декодирование обновлений используют
+    реализацию OpenCode. Выбор модели Qoder, окружение, отмена и разрешения
+    обрабатываются здесь.
     """
 
     _capabilities: ClassVar[DriverCapabilities] = DriverCapabilities(
@@ -330,9 +362,18 @@ class QoderAcpDriver(AcpDriver):
         # Validate before sending any RPC; MiniMax must never receive off/none.
         model_id, mapped_effort = self._model_and_effort(eff_model, eff_effort)
         is_zc = is_zero_canon_profile(str(ctx.get("review_profile") or ""))
+        scope = TurnWireSessionScope.current()
+        mcp_servers: list[dict[str, Any]] = []
+        if scope is not None and scope.spec.mcp_url and scope.spec.bearer_token and scope.spec.server_name:
+            spec = scope.spec
+            mcp_servers = [{
+                "name": spec.server_name, "type": "http", "url": spec.mcp_url,
+                "headers": [{"name": "Authorization", "value": f"Bearer {spec.bearer_token}"}],
+            }]
+            scope.register_cancel_builder(lambda _ctx: self.build_cancel_payload())
         new_thread = bool(ctx.get("new_thread"))
         handle_gen = int(getattr(handle, "generation", 0) or 0)
-        state = self._get_session(handle)
+        state = self._get_session(handle) if not mcp_servers else None
         if (
             state is not None
             and handle_gen > 0
@@ -344,7 +385,7 @@ class QoderAcpDriver(AcpDriver):
             self._acp._active_session_id = state.session_id
             return True
         self._evict_session(handle)
-        result = self._rpc(handle, "session/new", {"cwd": eff_cwd, "mcpServers": []}, timeout_s)
+        result = self._rpc(handle, "session/new", {"cwd": eff_cwd, "mcpServers": mcp_servers}, timeout_s)
         if result is None:
             return False
         session_id = result.get("sessionId")
@@ -363,9 +404,8 @@ class QoderAcpDriver(AcpDriver):
                 timeout_s,
             ) is None:
                 return False
-        # Publish only a fully configured session.
-        # Zero-Canon sessions are never stored: they must not be reusable.
-        if not is_zc:
+        # Кэшируем только настроенные сессии без эфемерного MCP и Zero-Canon.
+        if not is_zc and not mcp_servers:
             self._store_session(
                 handle,
                 _QoderSessionState(
@@ -391,13 +431,16 @@ class QoderAcpDriver(AcpDriver):
     def decode_line(self, line: str | bytes) -> DecodedChunk | None:
         parsed = self._parse_frame(line)
         if parsed is not None and parsed.get("method") == "session/request_permission":
-            # ACP cancellation denies permission without trusting supplied options.
-            # Never delegate this request to a decoder that could grant access.
+            # Встроенные и чужие инструменты отклоняются независимо от options.
             reply = None
             if "id" in parsed:
+                outcome = (
+                    {"outcome": "selected", "optionId": "proceed_once"}
+                    if _should_allow_capture_permission(parsed) else {"outcome": "cancelled"}
+                )
                 reply = (json.dumps({
                     "jsonrpc": "2.0", "id": parsed["id"],
-                    "result": {"outcome": {"outcome": "cancelled"}},
+                    "result": {"outcome": outcome},
                 }, ensure_ascii=False) + "\n").encode()
             return OpenCodeDecodedChunk(reply_bytes=reply)
         chunk = self._acp.decode_line(line)

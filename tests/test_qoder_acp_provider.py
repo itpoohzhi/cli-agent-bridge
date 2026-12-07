@@ -19,6 +19,7 @@ from adapters.stdio_drivers.opencode_driver import OpenCodeDecodedChunk
 from adapters.stdio_resident_adapter import StdioResidentAdapter, _PROTOCOLS
 from core.provider_manifest import load_schema, validate_manifest
 from core.session_plane.capabilities import DEFAULT_CAPABILITIES
+from core.stdio_resident.mcp_capture_server import TurnMcpSessionSpec, TurnWireSessionScope
 from core.stdio_resident.rpc_drivers import create_protocol_driver
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -263,7 +264,92 @@ def test_qoder_session_reused_across_threads():
     assert results == [True]
     assert handle.methods().count("session/new") == 1
     assert drv.active_session_id == "s1"
+    assert handle.sent[0]["params"]["mcpServers"] == []
     assert json.loads(drv.encode_turn("hi", _CTX))["params"]["sessionId"] == "s1"
+
+
+def test_capture_session_is_ephemeral_and_registers_cancel():
+    drv, handle = _qoder_driver(), _ScriptedHandle(generation=1)
+    assert drv.prepare_turn(handle, _CTX)
+    spec = TurnMcpSessionSpec(
+        mcp_url="http://127.0.0.1:12345/mcp", bearer_token="test-capture-token", server_name="bridge",
+    )
+    for session_id in ("s2", "s3"):
+        with TurnWireSessionScope.bind(spec) as scope:
+            assert drv.prepare_turn(handle, _CTX)
+            assert drv.active_session_id == session_id
+            assert drv._get_session(handle) is None
+            new_frame = [frame for frame in handle.sent if frame["method"] == "session/new"][-1]
+            assert new_frame["params"] == {"cwd": _CTX["cwd"], "mcpServers": [{
+                "name": "bridge", "type": "http", "url": spec.mcp_url,
+                "headers": [{"name": "Authorization", "value": "Bearer test-capture-token"}],
+            }]}
+            assert json.loads(scope.build_cancel_payload({})) == {
+                "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id},
+            }
+    assert drv.prepare_turn(handle, _CTX)
+    assert drv.active_session_id == "s4"
+    assert handle.sent[-3]["params"]["mcpServers"] == []
+    assert drv.prepare_turn(handle, _CTX)
+    assert handle.methods().count("session/new") == 4
+
+
+@pytest.mark.parametrize("missing", ["mcp_url", "bearer_token", "server_name"])
+def test_incomplete_capture_scope_preserves_session_reuse(missing):
+    drv, handle = _qoder_driver(), _ScriptedHandle(generation=1)
+    fields = {"mcp_url": "http://127.0.0.1:12345/mcp", "bearer_token": "test-token", "server_name": "bridge"}
+    fields[missing] = ""
+    with TurnWireSessionScope.bind(TurnMcpSessionSpec(**fields)) as scope:
+        assert drv.prepare_turn(handle, _CTX)
+        assert drv.prepare_turn(handle, _CTX)
+        assert handle.methods().count("session/new") == 1
+        assert handle.sent[0]["params"]["mcpServers"] == []
+        assert scope.build_cancel_payload({}) is None
+
+
+@pytest.mark.parametrize("tool_call, options, allowed", [
+    ({"_meta": {"qoder": {"toolName": "mcp__bridge__read_file"}}}, [{"optionId": "proceed_once"}], True),
+    ({"_meta": {"toolName": "mcp__bridge__read_file"}}, [{"optionId": "proceed_once"}], True),
+    ({"title": "mcp__bridge__read_file"}, [{"optionId": "proceed_once"}], True),
+    ({"title": "Bash"}, [{"optionId": "proceed_once"}], False),
+    ({"title": "Read"}, [{"optionId": "proceed_once"}], False),
+    ({"title": "mcp__other__read_file"}, [{"optionId": "proceed_once"}], False),
+    ({"title": "mcp__bridge__"}, [{"optionId": "proceed_once"}], False),
+    ({"title": "prefix_mcp__bridge__read_file"}, [{"optionId": "proceed_once"}], False),
+    ({"title": "mcp__bridge__read_file"}, [{"optionId": "allow_always"}], False),
+    ({"title": "mcp__bridge__read_file"}, None, False),
+    ({"title": {"toolName": "mcp__bridge__read_file"}}, [{"optionId": "proceed_once"}], False),
+    ({"title": "mcp__bridge__read_file"}, [None, "proceed_once"], False),
+    ({"_meta": {"qoder": {"toolName": "Bash"}}, "title": "mcp__bridge__read_file"}, [{"optionId": "proceed_once"}], False),
+])
+def test_capture_permission_is_scoped(tool_call, options, allowed):
+    drv = _qoder_driver()
+    frame = json.dumps({
+        "jsonrpc": "2.0", "id": 42, "method": "session/request_permission",
+        "params": {"toolCall": tool_call, "options": options},
+    })
+    spec = TurnMcpSessionSpec(mcp_url="http://127.0.0.1:12345/mcp", bearer_token="test-token")
+    with TurnWireSessionScope.bind(spec):
+        chunk = drv.decode_line(frame)
+        assert isinstance(chunk, OpenCodeDecodedChunk) and chunk.reply_bytes is not None
+        outcome = {"outcome": "selected", "optionId": "proceed_once"} if allowed else {"outcome": "cancelled"}
+        assert json.loads(chunk.reply_bytes) == {"jsonrpc": "2.0", "id": 42, "result": {"outcome": outcome}}
+    chunk = drv.decode_line(frame)
+    assert isinstance(chunk, OpenCodeDecodedChunk) and chunk.reply_bytes is not None
+    assert json.loads(chunk.reply_bytes)["result"]["outcome"] == {"outcome": "cancelled"}
+
+
+@pytest.mark.parametrize("missing", ["mcp_url", "bearer_token", "server_name"])
+def test_incomplete_capture_scope_denies_permission(missing):
+    fields = {"mcp_url": "http://127.0.0.1:12345/mcp", "bearer_token": "test-token", "server_name": "bridge"}
+    fields[missing] = ""
+    with TurnWireSessionScope.bind(TurnMcpSessionSpec(**fields)):
+        chunk = _qoder_driver().decode_line(json.dumps({
+            "jsonrpc": "2.0", "id": 42, "method": "session/request_permission",
+            "params": {"toolCall": {"title": "mcp__bridge__read_file"}, "options": [{"optionId": "proceed_once"}]},
+        }))
+        assert isinstance(chunk, OpenCodeDecodedChunk) and chunk.reply_bytes is not None
+        assert json.loads(chunk.reply_bytes)["result"]["outcome"] == {"outcome": "cancelled"}
 
 
 def test_qoder_fresh_session_forced():
