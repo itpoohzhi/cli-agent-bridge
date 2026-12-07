@@ -428,6 +428,40 @@ def test_qoder_evict_session_retains_credit_baseline_and_active_retention():
     assert drv_anon.decode_line(_result_frame({"_meta": {"quota": {"total_credits": 1.5}}})).total_credits == pytest.approx(0.5)
 
 
+def test_qoder_protected_sids_preserve_anon_and_active_at_capacity():
+    from adapters.stdio_drivers.qoder_driver import _ANON_SESSION_CREDITS_KEY, _MAX_CACHED_SESSIONS
+
+    drv = _qoder_driver()
+    handles: list[_ScriptedHandle] = []
+    for idx in range(_MAX_CACHED_SESSIONS):
+        h_named = _ScriptedHandle(generation=1)
+        handles.append(h_named)
+        assert drv.prepare_turn(h_named, _CTX)
+        sid = f"named-{idx}"
+        drv._sessions[drv._session_key(h_named)] = drv._sessions[drv._session_key(h_named)].__class__(
+            session_id=sid, model_id="qmodel_latest", mapped_effort="high", eff_cwd="/tmp/qoder-a", is_zero_canon=False,
+        )
+        drv._acp._active_session_id = sid
+        assert drv.decode_line(_result_frame({"_meta": {"quota": {"total_credits": 0.5}}})).total_credits == pytest.approx(0.5)
+
+    # 128 named active sessions + active_session_id=None -> __anon__ protected & deltas [1.0, 0.5, 0.0]
+    drv._acp._active_session_id = None
+    deltas = [
+        drv.decode_line(_result_frame({"_meta": {"quota": {"total_credits": val}}})).total_credits
+        for val in (1.0, 1.5, 1.5)
+    ]
+    assert deltas == [pytest.approx(1.0), pytest.approx(0.5), pytest.approx(0.0)]
+    assert _ANON_SESSION_CREDITS_KEY in drv._session_credits
+    assert len(drv._session_credits) <= _MAX_CACHED_SESSIONS + 1
+
+    # 129th active named SID also protects old active baselines without evicting them
+    drv._acp._active_session_id = "named-129"
+    assert drv.decode_line(_result_frame({"_meta": {"quota": {"total_credits": 0.8}}})).total_credits == pytest.approx(0.8)
+    assert len(drv._session_credits) <= _MAX_CACHED_SESSIONS + 2
+    drv._acp._active_session_id = "named-0"
+    assert drv.decode_line(_result_frame({"_meta": {"quota": {"total_credits": 0.9}}})).total_credits == pytest.approx(0.4)
+
+
 def test_qoder_provider_scope_registered():
     import server
 

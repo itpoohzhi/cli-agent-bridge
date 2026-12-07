@@ -197,14 +197,17 @@ class QoderAcpDriver(AcpDriver):
             self._session_credits.pop(sid, None)
             self._session_credits[sid] = total
             if len(self._session_credits) > _MAX_CACHED_SESSIONS:
-                active_sids = {st.session_id for st in self._sessions.values()}
+                protected_sids = {st.session_id for st in self._sessions.values()}
+                protected_sids.add(sid)
                 if active_sid:
-                    active_sids.add(active_sid)
+                    protected_sids.add(active_sid)
                 while len(self._session_credits) > _MAX_CACHED_SESSIONS:
                     victim = next(
-                        (k for k in self._session_credits if k not in active_sids),
-                        next(iter(self._session_credits)),
+                        (k for k in self._session_credits if k not in protected_sids),
+                        None,
                     )
+                    if victim is None:
+                        break
                     self._session_credits.pop(victim, None)
         return delta
 
