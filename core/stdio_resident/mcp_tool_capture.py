@@ -72,6 +72,15 @@ def _as_mapping(value: Any) -> Mapping[str, Any] | None:
     return None
 
 
+def _thaw_json_value(value: Any) -> Any:
+    """Рекурсивно переводит замороженные JSON-контейнеры в dict и list."""
+    if isinstance(value, Mapping):
+        return {str(k): _thaw_json_value(v) for k, v in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_thaw_json_value(item) for item in value]
+    return value
+
+
 def normalize_mcp_tool_name(
     raw_name: str, tool_schemas: Mapping[str, Any], server_name: str = "bridge"
 ) -> str:
@@ -103,7 +112,7 @@ def openai_schemas_to_mcp_tools(tool_schemas: Mapping[str, Any]) -> list[dict[st
         name = str(fn.get("name") or key)
         desc = str(fn.get("description") or "")
         params_map = _as_mapping(fn.get("parameters") or fn.get("inputSchema"))
-        schema: dict[str, Any] = dict(params_map) if params_map is not None else {}
+        schema: dict[str, Any] = _thaw_json_value(params_map) if params_map is not None else {}
         if "type" not in schema:
             schema["type"] = "object"
         if not isinstance(schema.get("properties"), dict):

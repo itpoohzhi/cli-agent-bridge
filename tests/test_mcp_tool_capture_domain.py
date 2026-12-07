@@ -4,11 +4,13 @@ from __future__ import annotations
 
 # pyright: reportAny=false, reportExplicitAny=false
 import json
+from types import MappingProxyType
 from typing import Any
 
 from core.stdio_resident.mcp_tool_capture import (
     McpToolCaptureSession,
     McpToolCaptureSpec,
+    openai_schemas_to_mcp_tools,
 )
 from core.tool_mode import ToolMode
 
@@ -108,6 +110,49 @@ def test_tools_list_empty_in_forbid_and_off_modes() -> None:
     for mode in (ToolMode.FORBID, ToolMode.OFF):
         body = _body(_session(mode), {"jsonrpc": "2.0", "id": 6, "method": "tools/list"})
         assert body["result"]["tools"] == []
+
+
+def test_frozen_schemas_preserve_properties_and_serialize() -> None:
+    nested = MappingProxyType({
+        "type": "object",
+        "properties": MappingProxyType({"name": MappingProxyType({"type": "string"})}),
+        "required": ("name",),
+    })
+    parameters = MappingProxyType({
+        "type": "object",
+        "properties": MappingProxyType({
+            "path": MappingProxyType({"type": "string"}),
+            "offset": MappingProxyType({"type": "integer"}),
+            "limit": MappingProxyType({"type": "integer"}),
+            "entries": MappingProxyType({"type": "array", "items": nested}),
+        }),
+        "required": ("path",),
+        "additionalProperties": False,
+        "allOf": [MappingProxyType({"required": ("path",)})],
+    })
+    for schema_key in ("parameters", "inputSchema"):
+        schemas = MappingProxyType({"read_file": MappingProxyType({
+            "function": MappingProxyType({"name": "read_file", schema_key: parameters}),
+        })})
+        tools = openai_schemas_to_mcp_tools(schemas)
+        session = McpToolCaptureSession(McpToolCaptureSpec.create(schemas))
+        response = _body(session, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert response["result"]["tools"] == tools
+        schema = tools[0]["inputSchema"]
+        assert isinstance(schema, dict)
+        assert isinstance(schema["properties"], dict)
+        for name in ("path", "offset", "limit"):
+            assert isinstance(schema["properties"][name], dict)
+        assert schema["required"] == ["path"]
+        assert schema["additionalProperties"] is False
+        assert schema["properties"]["entries"]["items"] == {
+            "type": "object", "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        }
+        assert schema["allOf"] == [{"required": ["path"]}]
+        assert json.loads(json.dumps(response)) == response
+        assert isinstance(parameters["properties"], MappingProxyType)
+        assert parameters["required"] == ("path",)
 
 
 def test_tools_call_captures_with_prefix_stripping() -> None:
