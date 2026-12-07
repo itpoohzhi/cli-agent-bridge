@@ -98,6 +98,16 @@ def report_sink_usage(sink: object, usage: dict[str, object] | None) -> None:
         cast("Callable[[dict[str, object]], None]", callback)(dict(usage))
 
 
+def thinking_disabled_effort(body: Mapping[str, object]) -> str | None:
+    """Распознаёт явное отключение thinking без догадок о прочих значениях."""
+    raw = body.get("thinking")
+    if isinstance(raw, Mapping):
+        kind = cast("Mapping[object, object]", raw).get("type")
+        if isinstance(kind, str) and kind.strip().lower() == "disabled":
+            return "off"
+    return None
+
+
 def mapping(value: object) -> Mapping[str, object]:
     if not isinstance(value, Mapping):
         raise ValueError("gopro_mapping_required")

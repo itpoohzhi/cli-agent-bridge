@@ -10,6 +10,7 @@ from typing import cast
 
 from core.gopro_codec_history import GoProRequestError, convert_messages
 from core.gopro_limits import GoProLimits
+from core.gopro_shared import thinking_disabled_effort
 
 __all__ = ["build_gopro_request"]
 
@@ -76,7 +77,7 @@ def _reasoning_effort(body: Mapping[str, object]) -> str | None:
         if reasoning is not None:
             raw = _mapping(reasoning, "reasoning").get("effort")
     if raw is None:
-        return None
+        return thinking_disabled_effort(body)
     if not isinstance(raw, str) or not raw.strip():
         raise GoProRequestError(
             _BAD_REQUEST, "reasoning_effort: нужна непустая строка"

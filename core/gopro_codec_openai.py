@@ -10,6 +10,7 @@ from typing import cast
 
 from core.gopro_codec_history import GoProRequestError
 from core.gopro_limits import GoProLimits
+from core.gopro_shared import thinking_disabled_effort
 
 __all__ = ["build_gopro_openai_request"]
 
@@ -110,7 +111,7 @@ def _messages(raw: object) -> list[dict[str, object]]:
 def _effort(body: Mapping[str, object]) -> str | None:
     """Нормализует reasoning в off/high: upstream не выключает мысль через none."""
     if body.get("reasoning_effort") is None and body.get("reasoning") is None:
-        return None
+        return thinking_disabled_effort(body)
     raw = body.get("reasoning_effort")
     if raw is None:
         raw = body.get("reasoning")
