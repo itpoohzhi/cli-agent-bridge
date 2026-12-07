@@ -12,6 +12,9 @@ from typing import Any, SupportsFloat, TypeAlias
 from core.local_backpressure import (
     OutcomeScope,
     classify_outcome_scope,
+    is_local_backpressure_exception,
+    is_local_backpressure_reason,
+    local_backpressure_policy,
 )
 from core.quarantine_machine.config import QuarantineConfig
 
@@ -99,6 +102,13 @@ def terminal_outcome(
     error_fn = getattr(sink, "error_type", None)
     raw_error = error_fn() if callable(error_fn) else ""
     error_reason = str(raw_error) if raw_error else ""
+    sink_exc = getattr(sink, "exception", None) or getattr(sink, "error", None)
+    if (
+        isinstance(sink_exc, BaseException)
+        and is_local_backpressure_exception(sink_exc)
+        and not is_local_backpressure_reason(error_reason)
+    ):
+        error_reason = local_backpressure_policy().error_type
     if not error_reason and not 200 <= status < 300:
         error_reason = f"http_{status}"
     raw_retry_after = _finite_seconds(_header_value(_sink_headers(sink)))

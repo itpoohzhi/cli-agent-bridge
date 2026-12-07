@@ -48,7 +48,7 @@ def can_close_grace(record: RecordDict, now: float, cfg: QuarantineConfig) -> bo
 
 def apply_grace_ok(rec: RecordDict, now: float, cfg: QuarantineConfig) -> bool:
     """Закрывает GRACE по серии успехов или опустевшим окнам, отменяя посадку."""
-    rec["healthy_streak"] += 1
+    rec["healthy_streak"] = int(rec.get("healthy_streak") or 0) + 1
     if rec["healthy_streak"] >= cfg.HEALTHY_STREAK_REQUIRED or can_close_grace(rec, now, cfg):
         reset_to_live(rec, reset_escalation=False)
         return True

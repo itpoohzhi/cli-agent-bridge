@@ -25,6 +25,7 @@ class LocalBackpressurePolicy:
 
 
 LOCAL_BACKPRESSURE_TOKENS: tuple[str, ...] = (
+    "admission_backpressure",
     "slot_lease_timeout",
     "slot_wait_queue_full",
     "timed out waiting for a provider admission permit",

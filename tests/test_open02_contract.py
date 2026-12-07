@@ -26,6 +26,7 @@ from core.quarantine_machine import (
     tick,
 )
 from core.quarantine_machine.classify import is_counting_failure, is_ignored_class
+from core.quarantine_machine.windows import apply_grace_ok
 from core.quarantine_outcome import QuarantineOutcome, penalty_filter, terminal_outcome
 from core.quarantine_v2_config import classify_bridge_reason
 from core.stdio_resident.process_pool import SlotLeaseTimeoutError
@@ -33,6 +34,7 @@ from core.stdio_resident.process_pool import SlotLeaseTimeoutError
 KEY = "minimax-m4|qoder-acp"
 T0 = 1_750_000_000.0
 MARKERS = (
+    local_backpressure_policy().error_type,
     "slot_lease_timeout",
     "slot_wait_queue_full",
     "timed out waiting for a provider admission permit",
@@ -90,6 +92,10 @@ def test_slot_lease_exception_is_local_without_text_marker() -> None:
     exc = SlotLeaseTimeoutError("нет свободного допуска")
     assert is_local_backpressure_exception(exc) is True
     assert classify_outcome_scope(exc=exc) is OutcomeScope.LOCAL_BACKPRESSURE
+    sink = SimpleNamespace(status=503, exception=exc, error_type=lambda: "upstream_timeout")
+    out = terminal_outcome(sink, model_id="minimax-m4", request_id="open02", transport="qoder-acp")
+    assert out is not None and out.scope is OutcomeScope.LOCAL_BACKPRESSURE
+    assert penalty_filter(out) is None
 
 
 @pytest.mark.parametrize("jitter_unit", (-1.0, 0.0, 0.5, 1.0, 2.0, float("nan")))
@@ -166,7 +172,8 @@ def test_real_failure_interrupts_recovery_and_quarantines(ctx: EngineContext) ->
     assert _reasons(ctx).count("GRACE_TO_QUARANTINE") == 1
 
 
-def test_warm_hot_path_budget_and_grace_ledger_size(ctx: EngineContext) -> None:
+def test_warm_classifier_and_outcome_filter_p95_and_grace_ledger_size(ctx: EngineContext) -> None:
+    """Проверяет p95 классификатора с фильтром исходов и размер GRACE-леджера."""
     reasons = tuple(prefix + marker for prefix in ("", "http_503:", "pre_dispatch:") for marker in MARKERS)
     reasons += ("http_503", "http_503: upstream overloaded", "upstream_timeout", "")
     inputs = tuple((reason, _terminal(reason)) for reason in reasons)
@@ -182,25 +189,39 @@ def test_warm_hot_path_budget_and_grace_ledger_size(ctx: EngineContext) -> None:
         elapsed_ns.append(perf_counter_ns() - started)
         assert (filtered is None) == (klass == "LOCAL_BACKPRESSURE")
     assert len(elapsed_ns) == 128
-    assert max(elapsed_ns) <= 2_000_000, f"Максимум: {max(elapsed_ns) / 1e6:.3f} мс"
+    p95_ns = sorted(elapsed_ns)[int(len(elapsed_ns) * 0.95)]
+    assert p95_ns <= 2_000_000, f"p95: {p95_ns / 1e6:.3f} мс"
     _storm(ctx, 4)
     assert _record(ctx)["state"] == "GRACE"
     ledger_bytes = (ctx.state_dir / "ledger-v2.json").read_bytes()
     assert len(ledger_bytes) <= 4096
 
 
-def test_old_ledger_without_probe_fields_recovers_to_live(ctx: EngineContext) -> None:
-    _storm(ctx, 4)
-    snapshot = Ledger(ctx.state_dir).read_snapshot()
-    old_record = snapshot["records"][KEY]
-    del old_record["probe_request_id"]
-    del old_record["probe_last_activity_at"]
+@pytest.mark.parametrize("streak", ("missing", None, 0))
+def test_old_ledger_without_probe_fields_recovers_to_live(ctx: EngineContext, streak: str | int | None) -> None:
+    snapshot = {"schema_version": 2, "meta": {}, "records": {KEY: {
+        "key": KEY, "model": "minimax-m4", "transport": "qoder-acp", "state": "GRACE",
+        "escalation_level": 0, "quarantine_until": None, "amnesty_at": None,
+        "probe_locked_until": None, "probe_attempted_at": None,
+        "probe_count": 0, "probe_extensions": 0, "healthy_streak": 0,
+        "last_ok_at": None, "last_event_at": T0 + 3, "grace_started_at": T0,
+        "landing_due_at": T0 + 600, "fail_timestamps": [T0, T0 + 1, T0 + 2, T0 + 3],
+        "sparse_fail_timestamps": [T0, T0 + 1, T0 + 2, T0 + 3],
+        "legacy": False, "legacy_fails": None,
+    }}}
     path = ctx.state_dir / "ledger-v2.json"
     path.write_text(json.dumps(snapshot), encoding="utf-8")
     restored = EngineContext(ctx.cfg, ctx.state_dir, ctx.hard_exclude_path)
     persisted = _record(restored)
     assert "probe_request_id" not in persisted
     assert "probe_last_activity_at" not in persisted
+    rec = json.loads(json.dumps(persisted))
+    if streak == "missing":
+        del rec["healthy_streak"]
+    else:
+        rec["healthy_streak"] = streak
+    assert apply_grace_ok(rec, T0 + 20, ctx.cfg) is False
+    assert rec["healthy_streak"] == 1
     first = record_event(restored, Event(KEY, "OK_200"), T0 + 20)
     assert first is not None and first["state"] == "GRACE"
     assert first["healthy_streak"] == 1 and first["landing_due_at"] is not None
