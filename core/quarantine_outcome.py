@@ -9,6 +9,10 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, SupportsFloat, TypeAlias
 
+from core.local_backpressure import (
+    OutcomeScope,
+    classify_outcome_scope,
+)
 from core.quarantine_machine.config import QuarantineConfig
 
 # Наследует эксплуатационный default BRIDGE_TRANSPORT_RETRY_BUCKET_CAPACITY.
@@ -29,6 +33,11 @@ class QuarantineOutcome:
     status: int
     error_reason: str
     quota_reset_seconds: float | None
+
+    @property
+    def scope(self) -> OutcomeScope:
+        """Типизированная область исхода: локальный backpressure или здоровье upstream."""
+        return classify_outcome_scope(self.error_reason)
 
 
 def _find_retry_after(pairs: Iterable[tuple[object, object]]) -> object:
@@ -105,9 +114,11 @@ def refusal_view(status: int, headers: object, error_type: str = "") -> SimpleNa
 
 def penalty_filter(outcome: QuarantineOutcome | None) -> QuarantineOutcome | None:
     """Исход для штрафного трекера: 2xx/5xx/квотные коды; прочие 4xx штрафа не несут."""
-    if outcome is not None and outcome.status in _QUOTA_STATUSES:
+    if outcome is None or outcome.scope is OutcomeScope.LOCAL_BACKPRESSURE:
+        return None
+    if outcome.status in _QUOTA_STATUSES:
         return replace(outcome, error_reason=f"http_{outcome.status}")
-    return None if outcome is None or 400 <= outcome.status < 500 else outcome
+    return None if 400 <= outcome.status < 500 else outcome
 
 
 def apply_outcome(host: Any, outcome: QuarantineOutcome) -> None:
