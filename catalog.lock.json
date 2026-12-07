@@ -1,7 +1,7 @@
 {
-  "compiled_at": "2026-12-07T20:12:56+0300",
+  "compiled_at": "2026-12-07T21:01:00+0300",
   "compiler_version": 1,
-  "fleet_sha256": "629fa0941ae5bcc6bd74e427fd491eb14371ff44f701a323a69041356b939c98",
+  "fleet_sha256": "43f3c96303eb083969687aacf41b51c9a9328e7bac9c7bc2a7a9e60a0407d617",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
@@ -18,7 +18,7 @@
       "dashscope-intl.yaml": "5090b4f0f50799411334d708ec1e87fd18ef13566f3243782c2b86bf56cbc234",
       "deepseek-direct.yaml": "acc2f259ee2b16053286dff1bae3fbcd6ebc036059600b4f78a25a6964528690",
       "droid.yaml": "d2e2381093c695824123749e302d57028a113b7a522d7b29a8cdcc6b1c661e47",
-      "gigachat-corp.yaml": "886daca8d8b2d67d4ff634ad72aaa888e18f3a898902079f6d00c3c96e9ed1e1",
+      "gigachat-corp.yaml": "77a75b8b6c329a2d08746f9bf17dddeeaef372b1c8cb8f78575b31a26a87199b",
       "muse.yaml": "350c43ad001cbdd38b460ce103fb2b7c08273fa2f056494c191676e84f9f7da7",
       "neuralwatt-flex.yaml": "41fa727cca3e849c88c3cdc41bf1882489c1bfeb908c809ffe604ab945894b53",
       "neuralwatt-speed.yaml": "a5aea4d3c0e8ba3e796319e05700415bce0d29aea407312b8b8e1cf72b00527d",
@@ -33,7 +33,7 @@
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
       "qoder-acp.yaml": "0bf859496dbfa48f4d83a795ada715164fa15402d6fbd8724e0ef6058cdd05c5"
     },
-    "manifests_sha256": "944983501d52cae2f7e974de9767fb4b4fda494baf5265ad8f017fa086e72306"
+    "manifests_sha256": "a47b333df180249a29c14b2d0d1d66e154bac0df389dab6f210ca459f9e4066f"
   },
   "models": {
     "beam-free": {
@@ -355,6 +355,18 @@
           "provider": "cloudru"
         }
       ],
+      "efforts_proven": [],
+      "family": "Sber",
+      "family_source": "exact_map",
+      "history": [],
+      "in_fleet": true,
+      "provider": "gigachat-corp",
+      "quorum_eligible": false,
+      "quota_group": "gigachat-corp",
+      "status": "quarantine"
+    },
+    "gigachat-4-708b-a41-openai": {
+      "alternates": [],
       "efforts_proven": [],
       "family": "Sber",
       "family_source": "exact_map",

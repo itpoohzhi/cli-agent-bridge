@@ -16,20 +16,25 @@ from dataclasses import replace
 from http.client import HTTPResponse
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TypeVar, cast, final
+from typing import Any, TypeVar, cast, final
 
 import pytest
 
+import server
 from adapters import ADAPTER_KINDS
 from adapters.gigachat_gopro_adapter import GigaChatGoProAdapter
+from adapters.gigachat_gopro_openai_adapter import GigaChatGoProOpenAIAdapter
 from core import passthrough_facade as facade
-from core.backend_adapter import PreSendTransientError
+from core.backend_adapter import PreSendTransientError, build_catalog
+from core.fleet_compiler import compile_from_disk
 from core.gopro_credentials import GoProCredentials
 from core.gopro_errors import GoProUpstreamError
 from core.gopro_limits import GoProLimits, load_gopro_limits
 from core.gopro_sse import iter_gopro_chunks
 from core.gopro_token_manager import GigaChatTokenManager
 from core.gopro_transport import GoProTransport
+from core.http_post_context import PostHandler, PostHost, PostRequestContext
+from core.http_post_routing import resolve_post_route
 from core.provider_manifest import load_manifests
 
 _T = TypeVar("_T")
@@ -44,6 +49,56 @@ def _const(value: _T) -> Callable[..., _T]:
 
 def _identity(value: object) -> object:
     return value
+
+
+@pytest.mark.parametrize("model_id", ["gigachat-4-708b-a41-openai", "gigachat-4-708b-a41"])
+def test_catalog_models_get_and_openai_route(
+    model_id: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Оба публичных ID доступны через GET и ведут в корпоративный OpenAI."""
+    compiled = compile_from_disk(kinds=ADAPTER_KINDS)
+    catalog = build_catalog(compiled.fleet, ADAPTER_KINDS)
+    model = catalog["models"].get(model_id)
+    assert model is not None, f"{model_id} отсутствует в каталоге"
+    assert model["backend"] == "gigachat-corp"
+    config = catalog["backends"][model["backend"]]
+    assert config["kind"] == "gigachat_gopro_openai"
+    adapter = GigaChatGoProOpenAIAdapter("gigachat-corp", config, lambda: catalog)
+    monkeypatch.setattr(server, "FLEET", catalog)
+    monkeypatch.setattr(server, "BACKENDS", SimpleNamespace(
+        models=lambda: [(adapter, item) for item in adapter.get_models()],
+    ))
+    monkeypatch.setattr(server, "_auth_ok", _const(True))
+    monkeypatch.setattr(server, "ADVERTISED_EFFORT_ALIASES", ())
+    monkeypatch.setattr(server, "_EFFORT_SPECS_CACHE", (None, {}))
+    replies: list[tuple[int, dict[str, object]]] = []
+
+    def send(status: int, payload: dict[str, object], **_kwargs: object) -> None:
+        replies.append((status, payload))
+
+    handler = SimpleNamespace(path="/v1/models", headers={}, _send=send)
+    assert server.Handler._handle_models_get(handler)
+    status, payload = replies.pop()
+    assert status == 200 and payload["object"] == "list"
+    cards = cast("list[dict[str, object]]", payload["data"])
+    assert model_id in {card["id"] for card in cards}
+    body = {
+        "model": model_id, "messages": [{"role": "user", "content": "Привет"}],
+    }
+    handler.path = "/v1/chat/completions"
+    handler._telemetry_meta = _const(None)
+    server_any: Any = server
+    context = PostRequestContext(
+        cast("PostHandler", cast("object", handler)),
+        cast("PostHost", server_any),
+    )
+    context.prepare_route(json.dumps(body).encode(), body)
+    route = resolve_post_route(context)
+    assert route is not None and route.model_id == model_id and route.alias is None
+    assert route.model["backend"] == "gigachat-corp"
+    prepared = adapter._prepare(route.request, {})
+    assert prepared[3] == model_id
+    assert json.loads(prepared[4])["model"] == "GigaChat-4-708B-A41B"
 
 
 @pytest.fixture
