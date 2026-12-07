@@ -98,6 +98,24 @@ class TestRepetitionGuard(unittest.TestCase):
         _, detected = guard.feed("\n\n_placeholder" * 100)
         self.assertFalse(detected)
 
+    def test_repetition_guard_repeated_markdown_table_not_detected(self):
+        table = "| Status | Count | Result |\n| --- | --- | --- |\n"
+        table += "| OK | 0 | PASS |\n" * 40
+        guard = RepetitionGuard()
+        self.assertFalse(guard.feed(table)[1])
+        self.assertFalse(guard.detect(table))
+        self.assertTrue(guard.feed("_placeholder " * 25)[1])
+
+    def test_repetition_guard_numeric_vectors_not_detected(self):
+        for vector in (", ".join(["0"] * 40), " ".join(["0.0"] * 40)):
+            with self.subTest(vector=vector):
+                guard = RepetitionGuard()
+                self.assertFalse(guard.feed(vector)[1])
+                self.assertFalse(guard.detect(vector))
+        for loop in ("_placeholder ", "hello, ", "repeat this phrase ", "@tag "):
+            with self.subTest(loop=loop):
+                self.assertTrue(RepetitionGuard().feed(loop * 25)[1])
+
     def test_repetition_guard_false_positive_protections(self):
         guard = RepetitionGuard()
         code_block = "```python\n" + "_placeholder\n" * 40 + "```\n"

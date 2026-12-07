@@ -315,6 +315,8 @@ class _SseBodyRunner:
             proceed = not self.cancelled() and (s.tool_turn.ok or bool(s.tool_turn.error))
             if s.tool_turn.error:
                 err = s.tool_turn.error_body()
+            elif getattr(s.tool_turn, "_cap_cutoff", False):
+                reason = "length"
             elif s.tool_turn.calls:
                 reason = "tool_calls"
         if s.ctx.get("defer_explicit_finalize"):

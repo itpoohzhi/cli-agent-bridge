@@ -533,7 +533,8 @@ class RepetitionLoopDetected(LiveParserError):
     code = "upstream_repetition_loop"
 
 
-_SEPARATOR_LINE_RE = re.compile(r"^[-=*_]{3,}$")
+_GUARD_DATA_LINE_RE = re.compile(
+    r"^(?:[-=*_]{3,}|\|.*|.*\||.*\|.*\|.*|[\d\s.,;:+()\[\]{}%−-]+)$")
 
 
 def _unpack_guard_state(
@@ -597,10 +598,9 @@ def _strip_code_for_guard(
             fence_char, fence_len = char, run
             inline_ticks = 0
             continue
-        if not inline_ticks and _SEPARATOR_LINE_RE.match(line.strip()):
-            continue
         stripped_line, inline_ticks = _strip_inline_code_line(raw_line, inline_ticks)
-        out.append(stripped_line)
+        if not _GUARD_DATA_LINE_RE.fullmatch(stripped_line.strip()):
+            out.append(stripped_line)
     return "".join(out), _pack_guard_state(fence_char, fence_len, inline_ticks)
 
 

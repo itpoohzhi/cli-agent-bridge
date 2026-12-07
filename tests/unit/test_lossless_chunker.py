@@ -46,22 +46,33 @@ def test_bnd001_zero_io_imports_in_core_lossless_modules() -> None:
         assert not (found & FORBIDDEN_IO_IMPORTS), f"Forbidden I/O import in {rel}: {found & FORBIDDEN_IO_IMPORTS}"
 
 
-def test_resolve_lossless_limits_defaults_all_safe_off() -> None:
+def test_resolve_lossless_limits_defaults_lossless_on() -> None:
     direct = LosslessLimits()
-    assert direct.lossless_enabled is False
-    assert direct.muse_lossless_enabled is False
-    assert direct.muse_refuse_status_mode is RefuseStatusMode.LEGACY_502
+    assert direct.lossless_enabled is True
+    assert direct.muse_lossless_enabled is True
+    assert direct.muse_refuse_status_mode is RefuseStatusMode.FAIL_CLOSED_413
 
     limits = resolve_lossless_limits({})
-    assert limits.lossless_enabled is False
-    assert limits.muse_lossless_enabled is False
-    assert limits.muse_refuse_status_mode is RefuseStatusMode.LEGACY_502
+    assert limits.lossless_enabled is True
+    assert limits.muse_lossless_enabled is True
+    assert limits.muse_refuse_status_mode is RefuseStatusMode.FAIL_CLOSED_413
     assert limits.safe_frame_bytes == DEFAULT_SAFE_FRAME_BYTES
     assert limits.hard_frame_clamp_bytes == HARD_FRAME_CLAMP_BYTES
     assert limits.max_chunks == DEFAULT_MAX_CHUNKS
     assert limits.max_concurrency == 4
     assert limits.max_queue == 2
     assert limits.queue_wait_s == 10.0
+
+    kill_switch = resolve_lossless_limits(
+        {
+            "AGY_BRIDGE_LOSSLESS_ENABLED": "false",
+            "MUSE_BRIDGE_LOSSLESS_ENABLED": "false",
+            "MUSE_BRIDGE_REFUSE_STATUS_MODE": "legacy_502",
+        }
+    )
+    assert kill_switch.lossless_enabled is False
+    assert kill_switch.muse_lossless_enabled is False
+    assert kill_switch.muse_refuse_status_mode is RefuseStatusMode.LEGACY_502
 
 
 def test_resolve_lossless_limits_priority_and_clamping() -> None:
@@ -82,6 +93,7 @@ def test_resolve_lossless_limits_priority_and_clamping() -> None:
         "AGY_BRIDGE_SAFE_FRAME_BYTES": "9999999",
         "AGY_BRIDGE_LOSSLESS_MAX_CHUNKS": "0",
         "AGY_BRIDGE_LOSSLESS_QUEUE_WAIT_S": "nan",
+        "MUSE_BRIDGE_LOSSLESS_ENABLED": "false",
         "MUSE_BRIDGE_REFUSE_STATUS_MODE": "legacy_502",
         "BRIDGE_LOSS_RECEIPT_DIGEST_MODE": "omitted",
     }
@@ -90,6 +102,7 @@ def test_resolve_lossless_limits_priority_and_clamping() -> None:
     assert over.safe_frame_bytes == HARD_FRAME_CLAMP_BYTES
     assert over.max_chunks == 1
     assert over.queue_wait_s == 10.0
+    assert over.muse_lossless_enabled is False
     assert over.muse_refuse_status_mode is RefuseStatusMode.LEGACY_502
     assert over.digest_mode == "omitted"
 
