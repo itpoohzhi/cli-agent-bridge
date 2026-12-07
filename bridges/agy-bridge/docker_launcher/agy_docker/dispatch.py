@@ -30,6 +30,30 @@ def _request_id(eff_env: Mapping[str, str]) -> str:
     )
 
 
+def _audit_refusal(
+    cfg: DockerConfig,
+    reason: FallbackReason,
+    slot: str,
+    work_cwd: Path,
+    req_id: str,
+) -> None:
+    """Best-effort audit of a refusal; the caller always returns without exec.
+
+    Audit errors are swallowed only because every caller refuses (126/75)
+    afterwards, so a failed audit write can never lead to a host exec.
+    """
+    try:
+        append_fallback_log(
+            cfg.dispatch_log,
+            reason=reason,
+            slot=slot,
+            cwd=str(work_cwd),
+            req_id=req_id,
+        )
+    except (AuditWriteError, OSError):
+        pass
+
+
 def _exec_host(
     cfg: DockerConfig,
     decision: PolicyDecision,
@@ -97,22 +121,41 @@ def run_dispatch(
             f"agy-docker-dispatch DENY: {decision.reason.value} ({decision.detail})\n"
         )
         return 126
+    # RATCHET-NO-RECURSE-001: independent of require_slot.
+    if (
+        eff_env.get("AGY_DOCKER_FROM_CLI", "").strip() == "1"
+        and cfg.host_cli.name == "agy-cli.sh"
+    ):
+        _audit_refusal(
+            cfg, FallbackReason.RECURSION_REFUSED, decision.identity.slot, work_cwd, req_id
+        )
+        _ = sys.stderr.write(
+            "agy-docker-dispatch REFUSE: recursion_refused (host_cli points to agy-cli.sh)\n"
+        )
+        return 126
     expected = eff_env.get("AGY_DOCKER_EXPECTED_ID", "").strip()
     if expected and expected != decision.identity.digest:
-        try:
-            append_fallback_log(
-                cfg.dispatch_log,
-                reason=FallbackReason.STALE_SELECTION,
-                slot=decision.identity.slot,
-                cwd=str(work_cwd),
-                req_id=req_id,
-            )
-        except (AuditWriteError, OSError):
-            pass
+        _audit_refusal(
+            cfg, FallbackReason.STALE_SELECTION, decision.identity.slot, work_cwd, req_id
+        )
         _ = sys.stderr.write(
             "agy-docker-dispatch stale_selection: runtime identity changed\n"
         )
         return 75
     if decision.kind is DecisionKind.HOST:
+        # RATCHET-SEAT-ISO-001: seat mode never degrades to a host run.
+        if cfg.require_slot:
+            _audit_refusal(
+                cfg,
+                FallbackReason.SEAT_HOST_REFUSED,
+                decision.identity.slot,
+                work_cwd,
+                req_id,
+            )
+            _ = sys.stderr.write(
+                "agy-docker-dispatch REFUSE: seat_host_refused "
+                f"({decision.reason.value}: {decision.detail})\n"
+            )
+            return 126
         return _exec_host(cfg, decision, argv, work_cwd, req_id)
     return _exec_docker(cfg, decision, argv, eff_env, req_id)

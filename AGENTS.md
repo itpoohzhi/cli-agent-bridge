@@ -20,7 +20,7 @@
 ### Архитектурные слои
 - `server.py` — единый HTTP-фасад (OpenAI-compatible API, маршрутизация запросов, управление подключениями).
 - `core/` — универсальное ядро:
-  - `core/tool_emulation.py` — протокол и эмуляция function calling, парсинг и санитизация `<tool_call>`.
+  - `core/tool_emulation.py` — протокол и эмуляция function calling, парсинг и санитизация `\<tool_call>`.
   - `core/backend_adapter.py` — базовые абстракции и контракты адаптеров бэкендов.
   - `core/turn_session_manager.py` — управление сессиями, контекстом и процессами.
   - `core/context_resilience.py` — устойчивость к переполнению контекста и сжатие.
@@ -78,3 +78,7 @@ pytest tests/ -v
 - **RATCHET-EFFORT-001** — физическая поддержка `--effort` определяется только каталогом исполнителя (`effort_supported`); CLI не получает `--effort` при `effort_supported:false`; requested/effective/stripped/degraded пишутся явно; `off` не засчитывается как запрошенный уровень (`tests/test_agy_effort_capability.py`, `tests/test_effort_catalog_parity.py`).
 - **RATCHET-DEADLINE-001** — `first_event`/`idle`/`safety_cap` разрешаются одним контрактом (заголовок -> конфиг) без литералов; admission сокращает попытки без молчаливого обрезания `first_event` (единственный кламп `first_event > T_total - reserve` с `reason="first_event_exceeds_total"`); причина — `timeout_phase` (`tests/test_stream_deadline_contract.py`, `tests/test_stream_admission_window.py`, `tests/test_agy_deadline_ingress.py`).
 - **RATCHET-TOKEN-001** — канонический OAuth-токен слота публикуется атомарно под общим flock владельца; контейнер получает read-only снимок (HOME read-only, writable только `.gemini/antigravity-cli`); `AGY_DOCKER_TOKEN_GUARD=check_only|off` — только аварийный kill-switch; токен не логируется и не бэкапится (`tests/docker_launcher/test_token_guard.py`, `tests/docker_launcher/test_slot_publish_atomic.py`, `tests/docker_launcher/test_sync_slots_atomic.py`).
+- **RATCHET-CONV-001** — в persistent Docker-режиме `conv_dir` и `brain_dir` слота проверяются под коротким setup-flock (`scan_runtime_dir`) и монтируются `:rw` поверх эфемерного `.gemini`, сохраняя `slot_home` и OAuth-токен `:ro`; неполная пара или unsafe-каталог дают `126` до Docker; в ephemeral/seat режиме (`ephemeral_ro` / `AGY_DOCKER_EPHEMERAL_STATE=1`) каталоги не монтируются (`tests/docker_launcher/test_conv_persistence.py`).
+- **RATCHET-SEAT-ISO-001** — при `AGY_DOCKER_REQUIRE_SLOT=1` любой `DecisionKind.HOST` отказывается fail-closed с кодом `126` (`seat_host_refused`) без `os.execv(host_cli)`; допустимые read-only эфемерные CWD (`cel-runs/<slug>/...`, `zc-agy-*/clean-cwd`, `light-loop-*/cwd`) классифицируются только через `ephemeral_cwd.py` без расширения на произвольные non-git каталоги (`tests/docker_launcher/test_ephemeral_cwd_and_seat.py`).
+- **RATCHET-NO-RECURSE-001** — при `AGY_DOCKER_FROM_CLI=1` и `host_cli.name == "agy-cli.sh"` диспетчер всегда отказывает с кодом `126` (`recursion_refused`) до любого `exec` независимо от `AGY_DOCKER_REQUIRE_SLOT` (`tests/docker_launcher/test_ephemeral_cwd_and_seat.py`).
+- **RATCHET-ZC-HOME-001** — `_real_home` игнорирует подменённые Zero-Canon/light-loop `HOME` под любым `$TMPDIR` (`/agy-home`, `/tmp/zc-`, `/zc-agy-`, `/light-loop-`), сохраняя приоритет явного `AGY_REAL_HOME` (`tests/docker_launcher/test_ephemeral_cwd_and_seat.py`).

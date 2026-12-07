@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from .contracts import DockerConfig, MountSpec
+from .ephemeral_cwd import classify_ephemeral_cwd
 
 _SAFE_ID = re.compile(r"[A-Za-z0-9._-]+")
 _IMG_NAME = re.compile(r"img-[A-Za-z0-9_-]+")
@@ -224,6 +225,9 @@ def _classify(
         return "deny", sandbox, sandbox, False, "sandbox_unsafe"
     if _contained(resolved, workspace):
         return "deny", resolved, resolved, False, "workspace_path_unsafe"
+    ephem = classify_ephemeral_cwd(cfg, cwd, resolved, workspace, _deny_roots(cfg))
+    if ephem is not None:
+        return ephem
     return _classify_git(cfg, resolved, workspace)
 
 

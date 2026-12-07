@@ -129,8 +129,16 @@ def evaluate_policy(
             cfg, snap, req_cwd, FallbackReason.SLOT_UNPROVISIONED, "missing_slot_dir"
         )
     mounts = (MountSpec(mount_root, mount_root, writable), *add_mounts)
-    conv_dir = snap.slot_dir / ".gemini" / "antigravity-cli" / "conversations"
-    brain_dir = snap.slot_dir / ".gemini" / "antigravity-cli" / "brain"
+    conv_dir: Path | None
+    brain_dir: Path | None
+    if cls == "ephemeral_ro" or cfg.ephemeral_state:
+        # One-shot panel seeds / Zero-Canon runs must not pollute slot conversation state.
+        conv_dir = None
+        brain_dir = None
+    else:
+        state_dir = snap.slot_dir / ".gemini" / "antigravity-cli"
+        conv_dir = state_dir / "conversations"
+        brain_dir = state_dir / "brain"
     return PolicyDecision(
         DecisionKind.DOCKER,
         FallbackReason.NONE,

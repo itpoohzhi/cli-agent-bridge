@@ -29,6 +29,7 @@ _REQUIRED_PACKAGE_MODULES: tuple[str, ...] = (
     "agy_docker/contracts.py",
     "agy_docker/deploy.py",
     "agy_docker/dispatch.py",
+    "agy_docker/ephemeral_cwd.py",
     "agy_docker/launch.py",
     "agy_docker/oauth_client.py",
     "agy_docker/paths.py",
@@ -37,6 +38,7 @@ _REQUIRED_PACKAGE_MODULES: tuple[str, ...] = (
     "agy_docker/slot_keepalive.py",
     "agy_docker/slot_publish.py",
     "agy_docker/token_guard.py",
+    "agy_docker/token_guard_runtime.py",
 )
 _EMPTY_ALLOWED: frozenset[str] = frozenset({"agy_docker/__init__.py"})
 _PRESERVED: frozenset[str] = frozenset(

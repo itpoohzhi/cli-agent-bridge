@@ -19,6 +19,8 @@ _MAX_DURATION_S: float = 600.0
 _MIN_NAME_BYTES: int = 1
 _MAX_NAME_BYTES: int = 12
 _IMAGE_RE = re.compile(r"[A-Za-z0-9._/:@-]+")
+# Substrings marking a sandbox-injected HOME (never the operator's real home).
+_SANDBOX_HOME_MARKERS: tuple[str, ...] = ("/agy-home", "/tmp/zc-", "/zc-agy-", "/light-loop-")
 
 
 class DecisionKind(str, Enum):
@@ -43,6 +45,8 @@ class FallbackReason(str, Enum):
     UNSAFE_ADD_DIR = "unsafe_add_dir"
     STALE_SELECTION = "stale_selection"
     AUDIT_UNSAFE = "audit_unsafe"
+    RECURSION_REFUSED = "recursion_refused"
+    SEAT_HOST_REFUSED = "seat_host_refused"
 
 
 @dataclass(frozen=True)
@@ -72,6 +76,8 @@ class DockerConfig:
     cleanup_retry_interval_s: float
     name_random_bytes: int
     extra_deny_roots_valid: bool = True
+    require_slot: bool = False
+    ephemeral_state: bool = False
 
 
 @dataclass(frozen=True)
@@ -216,7 +222,7 @@ def _real_home(env: Mapping[str, str]) -> Path:
     if override:
         return Path(override).expanduser()
     home = env.get("HOME", "").strip()
-    if home and "/agy-home" not in home and "/tmp/zc-" not in home:
+    if home and not any(marker in home for marker in _SANDBOX_HOME_MARKERS):
         return Path(home).expanduser()
     return Path(pwd.getpwuid(os.getuid()).pw_dir)
 
@@ -258,4 +264,6 @@ def load_docker_config(env: Mapping[str, str] | None = None) -> DockerConfig:
         cleanup_retry_interval_s=_duration(eff_env, "AGY_DOCKER_CLEANUP_RETRY_INTERVAL_S", 0.1),
         name_random_bytes=_name_bytes(eff_env, "AGY_DOCKER_NAME_RANDOM_BYTES", 6),
         extra_deny_roots_valid=deny_valid,
+        require_slot=_text(eff_env, "AGY_DOCKER_REQUIRE_SLOT", "0") == "1",
+        ephemeral_state=_text(eff_env, "AGY_DOCKER_EPHEMERAL_STATE", "0") == "1",
     )

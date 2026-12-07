@@ -18,6 +18,7 @@ from .cleanup import make_container_name, remove_container_bounded
 from .contracts import DecisionKind, DockerConfig, MountSpec, PolicyDecision, _real_home, load_docker_config
 from .policy import evaluate_policy
 from .slot_keepalive import KeepaliveStatus, ensure_slot_token_fresh, prepare_container_gemini_dir, sanitize_token_bytes
+from .token_guard_runtime import prepare_persistent_runtime_dirs
 
 type _PrevHandler = Callable[[int, FrameType | None], None] | int | signal.Handlers | None
 _UNSAFE_PATH_CHARS = (",", '"', "\n", "\r", "\x00")
@@ -27,6 +28,15 @@ _UNSAFE_PATH_CHARS = (",", '"', "\n", "\r", "\x00")
 class _SignalState:
     terminated: bool = False
     sigterm: bool = False
+
+
+def _persistent_dirs(decision: PolicyDecision) -> tuple[Path | None, Path | None]:
+    raw_conv: object = getattr(decision, "conv_dir", None)
+    raw_brain: object = getattr(decision, "brain_dir", None)
+    return (
+        raw_conv if isinstance(raw_conv, Path) else None,
+        raw_brain if isinstance(raw_brain, Path) else None,
+    )
 
 
 def _reject_unsafe_path(value: str) -> None:
@@ -95,8 +105,17 @@ def build_docker_argv(cfg: DockerConfig, decision: PolicyDecision, container_nam
         _reject_unsafe_path(str(decision.slot_home))
         cmd += _mount_flag(MountSpec(decision.slot_home, Path(cfg.container_home), writable=home_rw))
         if gem_dir is not None:
+            conv_dir, brain_dir = _persistent_dirs(decision)
+            if (conv_dir is None) != (brain_dir is None):
+                raise ValueError("incomplete_persistent_state_dirs")
             _reject_unsafe_path(str(gem_dir))
             cmd += _mount_flag(MountSpec(gem_dir, Path(cfg.container_home) / ".gemini", writable=True))
+            if conv_dir is not None and brain_dir is not None:
+                _reject_unsafe_path(str(conv_dir))
+                _reject_unsafe_path(str(brain_dir))
+                cli_home = Path(cfg.container_home) / ".gemini/antigravity-cli"
+                cmd += _mount_flag(MountSpec(conv_dir, cli_home / "conversations", writable=True))
+                cmd += _mount_flag(MountSpec(brain_dir, cli_home / "brain", writable=True))
     for mount in (*decision.mounts, *extra_mounts):
         cmd += _mount_flag(mount)
     return cmd + _network_flags(cfg) + [cfg.image, *cli_argv]
@@ -198,14 +217,36 @@ def _prepare_slot_gemini(decision: PolicyDecision, env: Mapping[str, str], real_
         directory = prepare_container_gemini_dir(slot_home)
     try:
         os.chmod(directory, 0o700)
-        if (directory / "jetski-standalone-oauth-token").exists():
+        has_token = (directory / "jetski-standalone-oauth-token").exists()
+        has_persistent = all(d is not None for d in _persistent_dirs(decision))
+        if has_token or has_persistent:
             cli_dir = directory / "antigravity-cli"
             cli_dir.mkdir(mode=0o700, exist_ok=True)
-            (cli_dir / "antigravity-oauth-token").symlink_to("../jetski-standalone-oauth-token")
+            if has_persistent:
+                (cli_dir / "conversations").mkdir(mode=0o700, exist_ok=True)
+                (cli_dir / "brain").mkdir(mode=0o700, exist_ok=True)
+            if has_token:
+                (cli_dir / "antigravity-oauth-token").symlink_to("../jetski-standalone-oauth-token")
         return directory
     except BaseException:
         shutil.rmtree(directory, ignore_errors=True)
         raise
+
+
+def _prepare_persistent_state(decision: PolicyDecision) -> int:
+    if decision.slot_home is None:
+        return 0
+    conv_dir, brain_dir = _persistent_dirs(decision)
+    if (conv_dir is None) != (brain_dir is None):
+        _ = sys.stderr.write("agy-docker-launcher REFUSE: incomplete_persistent_state_dirs\n")
+        return 126
+    if conv_dir is not None and brain_dir is not None:
+        try:
+            prepare_persistent_runtime_dirs(decision.slot_home, conv_dir, brain_dir)
+        except (ValueError, OSError) as exc:
+            _ = sys.stderr.write(f"agy-docker-launcher REFUSE: {exc}\n")
+            return 126
+    return 0
 
 
 def run_launcher(argv: Sequence[str], *, cwd: Path | None = None, env: Mapping[str, str] | None = None) -> int:
@@ -227,6 +268,9 @@ def run_launcher(argv: Sequence[str], *, cwd: Path | None = None, env: Mapping[s
         except (OSError, ValueError) as exc:
             _ = sys.stderr.write(f"agy-docker-launcher REFUSE: {exc}\n")
             return 75
+        persist_code = _prepare_persistent_state(decision)
+        if persist_code:
+            return persist_code
         snap, code = _prepare_guard(cfg, decision, eff_env)
         if code:
             return code

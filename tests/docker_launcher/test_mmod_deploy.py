@@ -56,6 +56,7 @@ _REQUIRED_MODULES = (
     "contracts.py",
     "deploy.py",
     "dispatch.py",
+    "ephemeral_cwd.py",
     "launch.py",
     "oauth_client.py",
     "paths.py",
@@ -64,6 +65,7 @@ _REQUIRED_MODULES = (
     "slot_keepalive.py",
     "slot_publish.py",
     "token_guard.py",
+    "token_guard_runtime.py",
 )
 _LEGACY = (
     "bridges/agy-bridge/server.py",
