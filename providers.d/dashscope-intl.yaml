@@ -1,5 +1,5 @@
 # Alibaba DashScope International (qwen4-max, kimi-k3.1-pro) строго через model-georouter :10830/sg-qwen -> пул SG-прокси route-sg.
-# Первичный ключ 1/4 (priority 10, weight 100); автоматический failover -> dashscope-intl-k2 -> k3 -> k4 (failover.pool=dashscope-intl).
+# Ключ 1/4 (priority 10, weight 0): резерв по команде владельца 2026-12-07; failover -> dashscope-intl-k2 -> k3 -> k4 (failover.pool=dashscope-intl).
 # Ключ хранится только в файле 0600 вне Google Drive: ~/.config/opencode/dashscope-intl.key.
 manifest_version: 1
 provider_id: dashscope-intl
@@ -7,7 +7,7 @@ kind: passthrough
 enabled: true
 required: false
 priority: 10
-routing: {weight: 100}
+routing: {weight: 0}
 owned_by: dashscope-intl
 failover: {statuses: [401, 402, 403, 429, 503], error_types: [permission_error, credit_exhausted, payment_required, rate_limit_error, authentication_error], message_markers: [credit, quota, payment, insufficient, 'rate limit', Arrearage], pool: dashscope-intl, pool_label: 'Alibaba DashScope (SG)'}
 transport:

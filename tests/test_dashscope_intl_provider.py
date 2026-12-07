@@ -7,6 +7,7 @@ from pathlib import Path
 from adapters import ADAPTER_KINDS
 from core.fleet_compiler import compile_from_disk
 from core.provider_manifest import load_manifests, providers_dir
+from core.routing_weights_domain import WeightsOverrideDoc, apply_weight_overrides
 from core.transport_routing import route_order
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,7 +30,7 @@ def test_dashscope_intl_manifests_loaded_and_valid() -> None:
         assert m.enabled is True
         assert m.owned_by == "dashscope-intl"
         assert m.priority == 10 + idx
-        assert m.routing.weight == (100 if idx == 0 else 0)
+        assert m.routing.weight == 0
         assert m.limits.max_concurrent == 20
         assert m.limits.quota_group == pid
         assert m.limits.timeout_s == 300
@@ -57,18 +58,29 @@ def test_dashscope_intl_compiled_fleet_and_4key_failover_order() -> None:
     assert qwen["default_effort"] == "high"
     assert (qwen["context_window"], qwen["max_tokens"]) == (984000, 65536)
 
-    expected_order = list(DASHSCOPE_PROVIDERS)
+    expected_order = [*DASHSCOPE_PROVIDERS, "qoder-acp"]
     qwen_routes = {r["backend"]: (r["weight"], r["priority"]) for r in qwen["routing"]["routes"]}
     assert qwen_routes == {
-        "dashscope-intl": (100, 10),
+        "dashscope-intl": (0, 10),
         "dashscope-intl-k2": (0, 11),
         "dashscope-intl-k3": (0, 12),
         "dashscope-intl-k4": (0, 13),
+        "qoder-acp": (0, 20),
     }
     for i in range(25):
         assert list(route_order("qwen4-max", qwen, f"seed-{i}")) == expected_order
     for eff in ("off", "low", "high", "xhigh"):
         assert fleet["aliases"][f"qwen4-max-{eff}"] == {"backend_id": "qwen4-max", "backend": "dashscope-intl", "effort": eff}
+
+
+def test_provider_zero_overrides_exclude_dashscope_pool(monkeypatch) -> None:
+    monkeypatch.setenv("BRIDGE_ROUTING_ZERO_WEIGHT_OVERRIDE_EXCLUDE", "1")
+    fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
+    qwen = next(m for m in fleet["models"] if m["id"] == "qwen4-max")
+    overrides = WeightsOverrideDoc(providers=dict.fromkeys(DASHSCOPE_PROVIDERS, 0))
+    routing = apply_weight_overrides("qwen4-max", qwen["routing"], overrides)
+    assert all(routing["weight_sources"][pid] == "provider-override" for pid in DASHSCOPE_PROVIDERS)
+    assert list(route_order("qwen4-max", {**qwen, "routing": routing}, "seed")) == ["qoder-acp"]
 
 
 def test_dashscope_intl_kimi_failover_routes_and_aliases() -> None:

@@ -1,7 +1,7 @@
 {
-  "compiled_at": "2026-12-07T15:58:51+0300",
+  "compiled_at": "2026-12-07T16:22:48+0300",
   "compiler_version": 1,
-  "fleet_sha256": "f772d2c17cb0c7e3b8f80445ca627dc4b5ed806003755fc5b17d84ea7f65c7a2",
+  "fleet_sha256": "f3e9189db56b4081c74e0f40b5bca4580976aacf7ad6e712823fbdcc3075e80b",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
@@ -15,7 +15,7 @@
       "dashscope-intl-k2.yaml": "ca41f670761df17cda3bb91c6b1f37630f02323c1c8f8b7f2ec4e00098559203",
       "dashscope-intl-k3.yaml": "6fb73ed3f555f155f9414c51d85fb795b2606aeffe0ae821730930ca5edd807a",
       "dashscope-intl-k4.yaml": "2c7980065dcb8f52a85f59b6ec41abf08a65552ee06ea0da4a030e75f67d6946",
-      "dashscope-intl.yaml": "fba36e2004cb19f4c60bb6e185e8c9e3c80b56d8a27db9646cb060f67e59e2e4",
+      "dashscope-intl.yaml": "5090b4f0f50799411334d708ec1e87fd18ef13566f3243782c2b86bf56cbc234",
       "deepseek-direct.yaml": "acc2f259ee2b16053286dff1bae3fbcd6ebc036059600b4f78a25a6964528690",
       "droid.yaml": "d2e2381093c695824123749e302d57028a113b7a522d7b29a8cdcc6b1c661e47",
       "gigachat-corp-openai.yaml": "2b4df72de74aa20b65b746d59d8bfc7a1b6a85964f29b29bff739a2eaf07c704",
@@ -34,7 +34,7 @@
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
       "qoder-acp.yaml": "0bf859496dbfa48f4d83a795ada715164fa15402d6fbd8724e0ef6058cdd05c5"
     },
-    "manifests_sha256": "54dd1f14889686510829d91f620c43df91843e403692d128d179d930db058758"
+    "manifests_sha256": "16b2930aeebeae784d90689b1b79e8f000fb6b59e8e5ed556d4b86ffe2cd7999"
   },
   "models": {
     "beam-free": {
