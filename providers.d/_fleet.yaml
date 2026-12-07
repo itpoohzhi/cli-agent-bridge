@@ -87,8 +87,9 @@ aliases:
   kimi-k3.1-pro-max: {backend_id: kimi-k3.1-pro, backend: neuralwatt, effort: max}
   gigachat-4-708b-a41-off: {backend_id: gigachat-4-708b-a41, backend: gigachat-corp, effort: 'off'}
   gigachat-4-708b-a41-high: {backend_id: gigachat-4-708b-a41, backend: gigachat-corp, effort: high}
-  gigachat-4-708b-a41-openai-off: {backend_id: gigachat-4-708b-a41-openai, backend: gigachat-corp-openai, effort: 'off'}
-  gigachat-4-708b-a41-openai-high: {backend_id: gigachat-4-708b-a41-openai, backend: gigachat-corp-openai, effort: high}
+  gigachat-4-708b-a41-openai: {backend_id: gigachat-4-708b-a41, backend: gigachat-corp, effort: high}
+  gigachat-4-708b-a41-openai-off: {backend_id: gigachat-4-708b-a41, backend: gigachat-corp, effort: 'off'}
+  gigachat-4-708b-a41-openai-high: {backend_id: gigachat-4-708b-a41, backend: gigachat-corp, effort: high}
   minimax-m4-low: {backend_id: minimax-m4, backend: qoder-acp, effort: low}
   minimax-m4-medium: {backend_id: minimax-m4, backend: qoder-acp, effort: medium}
   minimax-m4-high: {backend_id: minimax-m4, backend: qoder-acp, effort: high}

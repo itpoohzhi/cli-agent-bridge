@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 import json
-import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, cast, final
 
@@ -20,6 +19,7 @@ from core.gopro_sse_messages import (
     as_text as _text,
     extract_messages_delta,
 )
+from core.gopro_sse_helpers import iter_gopro_chunks, tool_deltas
 from core.gopro_usage import normalize_gopro_usage
 
 __all__ = ["GoProStreamTranscoder", "SSEFrame", "SSEFrameParser", "iter_gopro_chunks"]
@@ -92,33 +92,13 @@ class SSEFrameParser:
         self._data_lines.clear()
 
 
-def iter_gopro_chunks(
-    read_chunk: Callable[[int, float], bytes], limits: GoProLimits, *,
-    idle_timeout_s: float, clock: Callable[[], float] = time.monotonic,
-) -> Iterator[bytes]:
-    """Обновляет idle на каждом чтении, соблюдая общий safety cap из SSOT."""
-    if idle_timeout_s <= float():
-        raise ValueError("idle_timeout_s must be positive")
-    started = clock()
-    while True:
-        remaining = limits.safety_cap_s - (clock() - started)
-        try:
-            if remaining <= float():
-                raise TimeoutError("Upstream SSE safety cap exceeded")
-            chunk = read_chunk(limits.read_chunk_bytes, min(idle_timeout_s, remaining))
-        except TimeoutError as error:
-            raise GoProUpstreamError(map_transport_failure(error)) from error
-        if not chunk:
-            return
-        yield chunk
-
-
 @final
 class GoProStreamTranscoder:
     """Переводит delta/done/completed в OpenAI; ошибки завершаются без stop."""
 
     def __init__(self, canonical_model: str, *, include_usage: bool = False,
-                 limits: GoProLimits | None = None, request_id: str = "") -> None:
+                 limits: GoProLimits | None = None, request_id: str = "",
+                 input_includes_cache: bool = False) -> None:
         self._model, self._include_usage = canonical_model, include_usage
         self._limits, self._request_id = limits, request_id
         self._parser: SSEFrameParser = SSEFrameParser()
@@ -126,7 +106,13 @@ class GoProStreamTranscoder:
         self._observed_bytes, self._created = int(), int()
         self._upstream_id, self._state_id = "", ""
         self._usage: dict[str, object] | None = None
+        self._pending_finish = False
+        self._input_includes_cache = input_includes_cache
         self._next_tool_index: int = int()
+
+    @property
+    def usage(self) -> dict[str, object] | None:
+        return dict(self._usage) if self._usage is not None else None
 
     def feed(self, chunk: bytes) -> list[str]:
         if self._closed:
@@ -147,6 +133,9 @@ class GoProStreamTranscoder:
             output = self._render(self._parser.close())
         except Exception as error:
             return self._failure(error)
+        if self._pending_finish and not self._closed:
+            self._closed = True
+            output.append(_DONE)
         if not self._closed:
             output.extend(self._fail(upstream_invalid_response("Upstream SSE stream truncated before completion")))
         return output
@@ -196,10 +185,12 @@ class GoProStreamTranscoder:
             self._closed = True
             return [_DONE]
         kind, payload = self._parse_event(frame)
+        self._usage = normalize_gopro_usage(payload.get("usage"), input_includes_cache=self._input_includes_cache) or self._usage
+        if self._pending_finish and payload.get("choices") == [] and self._usage is not None:
+            return self._usage_frames(payload)
         delta, finish, terminal = self._extract_step(kind, payload)
-        self._usage = normalize_gopro_usage(payload.get("usage")) or self._usage
         out = [r] if (delta is not None and (r := self._delta(delta, payload))) else []
-        return out + (self._finish_frames(finish or "stop", payload) if terminal else [])
+        return out + (self._finish_frames(finish or "stop", payload, defer=not kind.endswith((".done", ".completed"))) if terminal else [])
 
     @staticmethod
     def _raise_if_error(kind: str, payload: Mapping[str, object]) -> None:
@@ -229,34 +220,24 @@ class GoProStreamTranscoder:
         reason = next((r for s in (payload, choice, delta) if s is not None and (r := _text(s.get("finish_reason")))), "")
         return "tool_calls" if reason == "function_call" else reason
 
-    def _finish_frames(self, finish: str, payload: Mapping[str, object]) -> list[str]:
+    def _finish_frames(self, finish: str, payload: Mapping[str, object], *, defer: bool) -> list[str]:
         output = [_sse(self._chunk({}, finish, payload))]
-        if self._include_usage and self._usage is not None:
-            u = self._chunk({}, None, payload)
-            u.update({"choices": [], "usage": self._usage})
-            output.append(_sse(u))
+        if self._usage is None and defer:
+            self._pending_finish = True
+            return output
         self._closed = True
-        return output + [_DONE]
+        return output + self._usage_frames(payload) + [_DONE]
+
+    def _usage_frames(self, payload: Mapping[str, object]) -> list[str]:
+        if not self._include_usage or self._usage is None:
+            return []
+        chunk = self._chunk({}, None, payload)
+        chunk.update({"choices": [], "usage": self._usage})
+        return [_sse(chunk)]
 
     @staticmethod
     def _choice(payload: Mapping[str, object]) -> Mapping[str, object] | None:
         return next((c for i in _list(payload.get("choices")) if (c := _mapping(i)) is not None), None)
-
-    def _tool_deltas(self, raw: object) -> list[object]:
-        """Назначает сквозные индексы, сохраняя явные индексы фрагментов."""
-        tools: list[object] = []
-        for item in _list(raw):
-            if (call := _mapping(item)) is None:
-                continue
-            fn = _mapping(call.get("function")) or call
-            args = fn.get("arguments")
-            args_text = args if isinstance(args, str) else "" if args is None else json.dumps(args, ensure_ascii=False)
-            idx = _integer(call.get("index"))
-            idx = self._next_tool_index if idx is None else idx
-            self._next_tool_index = max(self._next_tool_index, idx + int(True))
-            tools.append({"index": idx, "id": _text(call.get("id")), "type": "function",
-                          "function": {"name": _text(fn.get("name")), "arguments": args_text}})
-        return tools
 
     @staticmethod
     def _text_fields(source: Mapping[str, object]) -> dict[str, object]:
@@ -267,7 +248,8 @@ class GoProStreamTranscoder:
 
     def _delta(self, source: Mapping[str, object], payload: Mapping[str, object]) -> str:
         delta = self._text_fields(source)
-        if tools := self._tool_deltas(source.get("tool_calls")):
+        tools, self._next_tool_index = tool_deltas(source.get("tool_calls"), self._next_tool_index)
+        if tools:
             delta["tool_calls"] = tools
         role = _text(source.get("role"))
         if role or (not self._started and delta):

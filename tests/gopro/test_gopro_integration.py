@@ -20,6 +20,7 @@ from typing import TypeVar, cast, final
 
 import pytest
 
+from adapters import ADAPTER_KINDS
 from adapters.gigachat_gopro_adapter import GigaChatGoProAdapter
 from core import passthrough_facade as facade
 from core.backend_adapter import PreSendTransientError
@@ -52,7 +53,7 @@ def settings() -> tuple[GoProLimits, dict[str, object]]:
     raw = cast("object", json.loads(defaults_path.read_text("utf-8")))
     assert isinstance(raw, Mapping)
     defaults = dict(cast("Mapping[str, object]", raw))
-    manifests = load_manifests(kinds={"gigachat_gopro": GigaChatGoProAdapter}).manifests
+    manifests = load_manifests(kinds=ADAPTER_KINDS).manifests
     manifest = next(m for m in manifests if m.provider_id == "gigachat-corp")
     bridge = manifest.transport.bridge
     assert bridge is not None

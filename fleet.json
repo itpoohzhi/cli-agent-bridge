@@ -422,14 +422,19 @@
       "backend": "gigachat-corp",
       "effort": "high"
     },
+    "gigachat-4-708b-a41-openai": {
+      "backend_id": "gigachat-4-708b-a41",
+      "backend": "gigachat-corp",
+      "effort": "high"
+    },
     "gigachat-4-708b-a41-openai-off": {
-      "backend_id": "gigachat-4-708b-a41-openai",
-      "backend": "gigachat-corp-openai",
+      "backend_id": "gigachat-4-708b-a41",
+      "backend": "gigachat-corp",
       "effort": "off"
     },
     "gigachat-4-708b-a41-openai-high": {
-      "backend_id": "gigachat-4-708b-a41-openai",
-      "backend": "gigachat-corp-openai",
+      "backend_id": "gigachat-4-708b-a41",
+      "backend": "gigachat-corp",
       "effort": "high"
     },
     "minimax-m4-low": {
@@ -595,26 +600,6 @@
       }
     },
     "gigachat-corp": {
-      "kind": "gigachat_gopro",
-      "enabled": true,
-      "owned_by": "sber",
-      "max_concurrent": 10,
-      "base_url": "https://gigachat.sberdevices.ru",
-      "idle_timeout_s": 600.0,
-      "safety_cap_s": 1800.0,
-      "params": {
-        "effort_field": "reasoning_effort",
-        "effort_map": {},
-        "adaptive_whitelist": [
-          "reasoning_effort",
-          "temperature",
-          "top_p"
-        ],
-        "strip_always": [],
-        "input_includes_cache": false
-      }
-    },
-    "gigachat-corp-openai": {
       "kind": "gigachat_gopro_openai",
       "enabled": true,
       "owned_by": "sber",
@@ -1434,24 +1419,6 @@
     {
       "id": "gigachat-4-708b-a41",
       "backend": "gigachat-corp",
-      "name": "GigaChat 4 708B A41B (GoPro)",
-      "efforts": [
-        "off",
-        "low",
-        "medium",
-        "high"
-      ],
-      "default_effort": "high",
-      "context_window": 524288,
-      "max_tokens": 65536,
-      "images": {
-        "status": "unverified"
-      },
-      "upstream_model": "GigaChat-4-708B-A41B"
-    },
-    {
-      "id": "gigachat-4-708b-a41-openai",
-      "backend": "gigachat-corp-openai",
       "name": "GigaChat 4 708B A41B (Corp OpenAI API)",
       "efforts": [
         "off",

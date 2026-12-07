@@ -78,6 +78,18 @@ def _guard_prompt_chars(
         raise GoProRequestError(HTTPStatus.BAD_REQUEST, "messages: превышен бюджет", code="context_length_exceeded")
 
 
+def _content(value: object, role: str) -> None:
+    """Допускает только текстовый ввод; null разрешён для assistant/tool."""
+    if isinstance(value, str) or (value is None and role in ("assistant", "tool")):
+        return
+    if not isinstance(value, list):
+        raise _invalid("messages.content")
+    for item in cast("list[object]", value):
+        block = _mapping(item, "messages.content")
+        if block.get("type") != "text" or not isinstance(block.get("text"), str):
+            raise _invalid("messages.content")
+
+
 def _messages(raw: object) -> list[dict[str, object]]:
     """Сохраняет стандартные сообщения без преобразования GoPro v2."""
     if not isinstance(raw, list) or not raw:
@@ -88,6 +100,7 @@ def _messages(raw: object) -> list[dict[str, object]]:
         role = message.get("role")
         if not isinstance(role, str) or role not in ("system", "developer", "user", "assistant", "tool"):
             raise _invalid("messages.role")
+        _content(message.get("content"), role)
         messages.append({k: v for k, v in message.items() if k in (
             "role", "content", "tool_calls", "tool_call_id", "name", "reasoning_content", "reasoning",
         )})
@@ -158,6 +171,11 @@ def _choice(body: Mapping[str, object], tools: list[dict[str, object]] | None) -
 
 def _optional(body: Mapping[str, object], request: dict[str, object]) -> None:
     """Копирует только проверенные стандартные параметры."""
+    for key in ("parallel_tool_calls", "profanity_check"):
+        if key in body:
+            if not isinstance(body[key], bool):
+                raise _invalid(key)
+            request[key] = body[key]
     for key in ("temperature", "top_p", "repetition_penalty"):
         if (val := body.get(key)) is not None:
             request[key] = _number(val, key)

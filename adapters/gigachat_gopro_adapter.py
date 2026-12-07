@@ -26,6 +26,10 @@ from core.gopro_errors import (
 )
 from core.gopro_limits import GoProLimits, load_gopro_limits
 from core.gopro_session import SESSION_CLASS_HEADER, GoProSessionError, derive_session
+from core.gopro_shared import (
+    allow_dict as _allow_dict, mapping as _mapping, positive as _positive,
+    report_sink_usage, shared_slots, shared_token_manager,
+)
 from core.gopro_sse import GoProStreamTranscoder, SSEFrameParser
 from core.gopro_transport import GoProTransport
 from core.catalog_flags import sidecar_allowlist
@@ -36,24 +40,8 @@ from core.url_origin_policy import host_matches_allowlist, remote_https_origin_v
 _DEFAULTS_PATH = Path(__file__).with_name("gigachat_gopro_defaults.json")
 
 
-def _mapping(value: object) -> Mapping[str, object]:
-    if not isinstance(value, Mapping):
-        raise ValueError("gopro_mapping_required")
-    return cast("Mapping[str, object]", value)
-
-
 def _defaults() -> Mapping[str, object]:
     return _mapping(cast("object", json.loads(_DEFAULTS_PATH.read_text("utf-8"))))
-
-
-def _positive(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= int():
-        raise ValueError("gopro_limit_invalid")
-    return value
-
-
-def _allow_dict(entry: AllowEntry) -> Mapping[str, object]:
-    return {"scheme": entry.scheme, "host": entry.host, "port": entry.port, "path_prefix": entry.path_prefix}
 
 
 class GigaChatGoProAdapter(PassthroughAdapter):
@@ -79,6 +67,7 @@ class GigaChatGoProAdapter(PassthroughAdapter):
         assert isinstance(base, str) and isinstance(idle, (int, float))
         self._base_url: str = base
         self._gopro_concurrent: int = concurrency
+        self._gopro_slots: threading.Semaphore = shared_slots(self._quota_group_name(), concurrency)
         self._allow: tuple[Mapping[str, object], ...] = tuple(dict(e) for e in allow)
         self._gopro_idle: float = float(idle)
         self._transport: GoProTransport | None = None
@@ -93,16 +82,19 @@ class GigaChatGoProAdapter(PassthroughAdapter):
     def _resolve_settings(
         self, backend_id: str, config: Mapping[str, object]
     ) -> tuple[object, object, int, list[Mapping[str, object]], dict[str, object]]:
-        manifests = load_manifests(kinds={self.kind: type(self)}).manifests
+        manifests = load_manifests(kinds={k: type(self) for k in ("gigachat_gopro", "gigachat_gopro_openai")}).manifests
         manifest = next((m for m in manifests if m.provider_id == backend_id), None)
         settings = dict(_defaults())
         if manifest is not None:
             if manifest.transport.bridge is None:
                 raise ValueError("gopro_bridge_unavailable")
             bridge = manifest.transport.bridge
+            self._gopro_config = dict(config) | {"quota_group": manifest.quota_group,
+                                               "input_includes_cache": manifest.params.input_includes_cache}
             settings["safety_cap_s"] = bridge.safety_cap_s
             allow: list[Mapping[str, object]] = [_allow_dict(e) for e in manifest.allow_base_url]
-            return bridge.base_url, bridge.idle_timeout_s, manifest.max_concurrent, allow, settings
+            cap = min(manifest.max_concurrent, _positive(config.get("max_concurrent", manifest.max_concurrent)))
+            return bridge.base_url, bridge.idle_timeout_s, cap, allow, settings
         settings["safety_cap_s"] = config.get("safety_cap_s")
         entries: object = config.get("allow_base_url")
         if "allow_base_url" not in config:
@@ -161,6 +153,8 @@ class GigaChatGoProAdapter(PassthroughAdapter):
                     creds, self._gopro_limits, self._allow,
                     max_concurrent=self._gopro_concurrent, idle_timeout_s=self._gopro_idle,
                     ca_file=os.environ.get(self._gopro_limits.ca_file_env),
+                    slots=self._gopro_slots,
+                    token_manager=shared_token_manager(creds, self._gopro_limits),
                 )
             return self._transport
 
@@ -202,6 +196,7 @@ class GigaChatGoProAdapter(PassthroughAdapter):
         transcoder = GoProStreamTranscoder(
             canonical, include_usage=(not stream) or inc,
             limits=self._gopro_limits, request_id=session.request_id,
+            input_includes_cache=self._gopro_config.get("input_includes_cache") is True,
         )
         return session.session_id, session.session_class, session.request_id, canonical, payload, stream, transcoder
 
@@ -241,6 +236,14 @@ class GigaChatGoProAdapter(PassthroughAdapter):
             ) from None
         return mapping
 
+    @override
+    def _quota_group_name(self) -> str:
+        return str(self._gopro_config.get("quota_group") or super()._quota_group_name())
+
+    @override
+    def _quota_slots(self) -> int:
+        return self._gopro_concurrent
+
     def _run_exchange(
         self, sink: PassthroughResponseSink, body: Mapping[str, object],
         headers: Mapping[str, str], state: list[object],
@@ -250,12 +253,13 @@ class GigaChatGoProAdapter(PassthroughAdapter):
         aggregator = StreamResponseAggregator(canonical, request_id=rid)
         ctx = (stream, sclass, SSEFrameParser(), aggregator)
         transport = self._get_transport()
-        with transport.open(self._chat_path(), payload, request_id=rid, session_id=sid) as resp:
+        with self._quota_lease(), transport.open(self._chat_path(), payload, request_id=rid, session_id=sid) as resp:
             for piece in transport.chunks(resp):
                 if sink.client_gone():
                     return
                 self._emit(sink, transcoder.feed(piece), ctx, state)
             self._emit(sink, transcoder.close(), ctx, state)
+            report_sink_usage(sink, transcoder.usage)
         if not stream:
             raw = json.dumps(aggregator.finish(), ensure_ascii=False).encode("utf-8")
             sink.start(200, [("Content-Type", "application/json"), ("Content-Length", str(len(raw))), (SESSION_CLASS_HEADER, sclass)])

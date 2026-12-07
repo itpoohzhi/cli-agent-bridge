@@ -1,4 +1,4 @@
-# Корпоративный GoPro; резервный маршрут cloudru остаётся с priority: 10.
+# Корпоративный OpenAI API; резервный маршрут cloudru остаётся с priority: 10.
 # В предоставленной закрытой схеме нет полей trust_profile и credential_ref.
 # Поэтому следующие требования документированы, но не являются YAML-полями:
 # trust_profile: external
@@ -8,7 +8,7 @@
 # контракт GigaChatGoProAdapter.validate_client_token() всегда возвращает false.
 manifest_version: 1
 provider_id: gigachat-corp
-kind: gigachat_gopro
+kind: gigachat_gopro_openai
 enabled: true
 required: false
 priority: 5
@@ -24,7 +24,6 @@ transport:
 allow_base_url:
   - {scheme: https, host: gigachat.sberdevices.ru, port: 443, path_prefix: /}
 # Zone C: общая корпоративная квота <=10, совместно с сервисом :9888.
-# Здесь выделено 4 потока; фактическая настройка :9888 требует внешнего контроля.
 # Поправка владельца 2026-12-05: реальный потолок апстрима 10, max_concurrent=10.
 limits:
   max_concurrent: 10
@@ -40,7 +39,7 @@ family_rule:
 models_overrides:
   gigachat-4-708b-a41:
     upstream_model: GigaChat-4-708B-A41B
-    name: GigaChat 4 708B A41B (GoPro)
+    name: GigaChat 4 708B A41B (Corp OpenAI API)
     efforts: ['off', low, medium, high]
     default_effort: high
     context_window: 524288

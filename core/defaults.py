@@ -143,6 +143,7 @@ BRIDGE_CONTRACT_ENFORCE: bool = False
 # Карта backend_id -> (outbound_target, egress_proxy); JSON-override:
 # BRIDGE_TELEMETRY_BACKEND_TOPOLOGY_JSON='{"agy": [":9887", "direct"]}'.
 BRIDGE_TELEMETRY_BACKEND_TOPOLOGY: dict[str, tuple[str, str]] = {
+    "gigachat-corp": ("https://gigachat.sberdevices.ru", "direct"),
     "droid": ("cli:droid", "direct"),
     "muse": (":9886", ":10820 (xray SOCKS5)"),
     "claude-p": (":9881", "direct"),

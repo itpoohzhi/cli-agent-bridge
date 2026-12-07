@@ -103,8 +103,8 @@ def _build_wire_usage(
     return usage
 
 
-def normalize_gopro_usage(raw_usage: object) -> dict[str, object] | None:
-    """Нормализует usage GoPro при ``input_includes_cache=False``.
+def normalize_gopro_usage(raw_usage: object, *, input_includes_cache: bool = False) -> dict[str, object] | None:
+    """Нормализует usage с явной семантикой учёта кэша во входе.
 
     Возвращает ``None``, если上游 не прислал распознаваемых счётчиков входа
     или выхода (fail-closed: нули и reasoning не фабрикуются). Поле
@@ -132,5 +132,5 @@ def normalize_gopro_usage(raw_usage: object) -> dict[str, object] | None:
         cached_tokens=_or_zero(cached_tokens),
         completion_tokens=_or_zero(completion_tokens),
         reasoning_tokens=reasoning_tokens,
-        input_includes_cache=False,
+        input_includes_cache=input_includes_cache,
     )

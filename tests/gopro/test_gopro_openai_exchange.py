@@ -31,8 +31,8 @@ from tests.gopro.test_gopro_openai_adapter import BODY, ROOT, TOOL, limits, mapp
 
 __all__ = ["limits"]
 HOST = "https://gigachat.sberdevices.ru"
-MODEL = "gigachat-4-708b-a41-openai"
-BACKEND = "gigachat-corp-openai"
+MODEL = "gigachat-4-708b-a41"
+BACKEND = "gigachat-corp"
 KIND = "gigachat_gopro_openai"
 
 

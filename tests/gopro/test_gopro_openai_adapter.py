@@ -31,7 +31,7 @@ def mapping(value: object) -> dict[str, object]:
 def limits() -> GoProLimits:
     """Читает лимиты из тех же файлов, что production."""
     defaults = mapping(cast("object", json.loads((ROOT / "adapters/gigachat_gopro_defaults.json").read_text())))
-    manifest = mapping(cast("object", read_yaml_file(ROOT / "providers.d/gigachat-corp-openai.yaml")))
+    manifest = mapping(cast("object", read_yaml_file(ROOT / "providers.d/gigachat-corp.yaml")))
     return load_gopro_limits(defaults | mapping(mapping(manifest["transport"])["bridge"]))
 
 
@@ -91,8 +91,8 @@ def test_null_effort_falls_back_to_reasoning(limits: GoProLimits) -> None:
 
 @pytest.mark.parametrize("effort", ["low", "medium"])
 def test_catalog_preserves_enabled_effort(limits: GoProLimits, effort: str) -> None:
-    manifest = mapping(cast("object", read_yaml_file(ROOT / "providers.d/gigachat-corp-openai.yaml")))
-    model = mapping(mapping(manifest["models_overrides"])["gigachat-4-708b-a41-openai"])
+    manifest = mapping(cast("object", read_yaml_file(ROOT / "providers.d/gigachat-corp.yaml")))
+    model = mapping(mapping(manifest["models_overrides"])["gigachat-4-708b-a41"])
     allowed = model["efforts"]
     assert allowed == ["off", "low", "medium", "high"]
     assert model["default_effort"] == "high"

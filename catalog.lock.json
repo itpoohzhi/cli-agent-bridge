@@ -1,11 +1,11 @@
 {
-  "compiled_at": "2026-12-07T16:22:48+0300",
+  "compiled_at": "2026-12-07T20:12:56+0300",
   "compiler_version": 1,
-  "fleet_sha256": "f3e9189db56b4081c74e0f40b5bca4580976aacf7ad6e712823fbdcc3075e80b",
+  "fleet_sha256": "629fa0941ae5bcc6bd74e427fd491eb14371ff44f701a323a69041356b939c98",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
-      "_fleet.yaml": "36b75cb5904d5cb58035176d4a65fd56636e2f3f2225db9e5a0a4043e3b04db2",
+      "_fleet.yaml": "589c01e832727a4e8097f3b25c7bab8cdc8ba624a29d502cabc02189ac1095b5",
       "agy-passthrough.yaml": "7a05b980065274efc347c8c7b6bcce95c58a01954ac4b53083ab840d0118915f",
       "agy.yaml": "f21782744cd069bb20b990c9d2e870e33f6aa49b17414f88b6a10de91cb2c1ce",
       "claude-p-bridge-http.yaml": "86f7b8213391cc6f2def54ed12a840b64dc879309579f8b2056750eb2468fc69",
@@ -18,8 +18,7 @@
       "dashscope-intl.yaml": "5090b4f0f50799411334d708ec1e87fd18ef13566f3243782c2b86bf56cbc234",
       "deepseek-direct.yaml": "acc2f259ee2b16053286dff1bae3fbcd6ebc036059600b4f78a25a6964528690",
       "droid.yaml": "d2e2381093c695824123749e302d57028a113b7a522d7b29a8cdcc6b1c661e47",
-      "gigachat-corp-openai.yaml": "2b4df72de74aa20b65b746d59d8bfc7a1b6a85964f29b29bff739a2eaf07c704",
-      "gigachat-corp.yaml": "f8c7e756520819ed74d28a613a594261f9b8ed871cfd5ecfea5fef20094014a7",
+      "gigachat-corp.yaml": "886daca8d8b2d67d4ff634ad72aaa888e18f3a898902079f6d00c3c96e9ed1e1",
       "muse.yaml": "350c43ad001cbdd38b460ce103fb2b7c08273fa2f056494c191676e84f9f7da7",
       "neuralwatt-flex.yaml": "41fa727cca3e849c88c3cdc41bf1882489c1bfeb908c809ffe604ab945894b53",
       "neuralwatt-speed.yaml": "a5aea4d3c0e8ba3e796319e05700415bce0d29aea407312b8b8e1cf72b00527d",
@@ -34,7 +33,7 @@
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
       "qoder-acp.yaml": "0bf859496dbfa48f4d83a795ada715164fa15402d6fbd8724e0ef6058cdd05c5"
     },
-    "manifests_sha256": "16b2930aeebeae784d90689b1b79e8f000fb6b59e8e5ed556d4b86ffe2cd7999"
+    "manifests_sha256": "944983501d52cae2f7e974de9767fb4b4fda494baf5265ad8f017fa086e72306"
   },
   "models": {
     "beam-free": {
@@ -362,18 +361,6 @@
       "history": [],
       "in_fleet": true,
       "provider": "gigachat-corp",
-      "quorum_eligible": false,
-      "quota_group": "gigachat-corp",
-      "status": "quarantine"
-    },
-    "gigachat-4-708b-a41-openai": {
-      "alternates": [],
-      "efforts_proven": [],
-      "family": "Sber",
-      "family_source": "exact_map",
-      "history": [],
-      "in_fleet": true,
-      "provider": "gigachat-corp-openai",
       "quorum_eligible": false,
       "quota_group": "gigachat-corp",
       "status": "quarantine"
@@ -1001,22 +988,6 @@
       "timeout_s": 450
     },
     "gigachat-corp": {
-      "allow_base_url": [
-        {
-          "host": "gigachat.sberdevices.ru",
-          "path_prefix": "/",
-          "port": 443,
-          "scheme": "https"
-        }
-      ],
-      "bridge": true,
-      "enabled": true,
-      "kind": "gigachat_gopro",
-      "max_concurrent": 10,
-      "quota_group": "gigachat-corp",
-      "timeout_s": 1800
-    },
-    "gigachat-corp-openai": {
       "allow_base_url": [
         {
           "host": "gigachat.sberdevices.ru",

@@ -87,6 +87,7 @@ class TransportOptions(TypedDict):
     max_concurrent: int
     idle_timeout_s: float
     ca_file: NotRequired[str | None]
+    slots: NotRequired[threading.Semaphore | None]
     token_manager: NotRequired[GigaChatTokenManager | None]
 
 
@@ -113,7 +114,7 @@ class GoProTransport:
         self._limits: GoProLimits = limits
         self._allow: tuple[Mapping[str, object], ...] = tuple(dict(e) for e in allow_base_url)
         self._idle_timeout_s: float = idle_timeout_s
-        self._slots: threading.Semaphore = threading.Semaphore(max_concurrent)
+        self._slots: threading.Semaphore = options.get("slots") or threading.Semaphore(max_concurrent)
         self._lock: threading.Lock = threading.Lock()
         self._active: int = int()
         self.validate_endpoint()
