@@ -190,9 +190,11 @@ def _hygiene_rt() -> HygieneRuntime:
     if (rt := _HYGIENE_RT) is not None:
         return rt
     with _HYGIENE_LOCK:
-        if _HYGIENE_RT is None:
-            _HYGIENE_RT = slot_and_session.start_orphan_reaper(HygieneRuntime(config_path=DYNAMIC_CONFIG_PATH))
-        return _HYGIENE_RT
+        rt = _HYGIENE_RT
+        if rt is None:
+            rt = slot_and_session.start_orphan_reaper(HygieneRuntime(config_path=DYNAMIC_CONFIG_PATH))
+            _HYGIENE_RT = rt
+        return rt
 
 def _p12_seam() -> AgyP12CleanupSeam:
     global _P12_SEAM
@@ -758,7 +760,7 @@ FIRST_TOKEN_TIMEOUT_S = _config.first_token_timeout_s
 
 
 # ADR-0008: kill-switch'и защиты истории, персистентности сессий и повтора на 502/503.
-AGY_BRIDGE_ENABLE_HEAD_PRUNING = _env_bool("AGY_BRIDGE_ENABLE_HEAD_PRUNING", True)
+AGY_BRIDGE_ENABLE_HEAD_PRUNING = _env_bool("AGY_BRIDGE_ENABLE_HEAD_PRUNING", False)
 AGY_BRIDGE_ENABLE_SESSION_PERSISTENCE = _env_bool(
     "AGY_BRIDGE_ENABLE_SESSION_PERSISTENCE", True
 )
@@ -3302,9 +3304,9 @@ class _RuntimeFlags(NamedTuple):
     tool_emulation_enabled: bool = True
     self_heal_interrupted_turn: bool = False
     graceful_interruption_on_partial: bool = True
-    graceful_timeout_finish_reason: str = "stop"
+    graceful_timeout_finish_reason: str = "length"
     session_continuity_enabled: bool = False
-    truncation_notice_enabled: bool = False
+    truncation_notice_enabled: bool = True
     history_compaction_enabled: bool = False
     resumed_compact_tools_enabled: bool = True
     emit_tool_start_trace: bool = False
@@ -3469,7 +3471,7 @@ def _graceful_finish_reason() -> str:
     """Возвращает finish_reason graceful-таймаута: 'stop' или 'length'.
 
     Приоритет: валидный AGY_GRACEFUL_TIMEOUT_FINISH_REASON, затем
-    graceful_timeout_finish_reason из dynamic_config.json, затем 'stop'.
+    graceful_timeout_finish_reason из dynamic_config.json, затем 'length'.
     Значение 'max_tokens' нормализуется в 'length'. Невалидный непустой env
     не переопределяет конфиг.
     """
@@ -3482,9 +3484,9 @@ def _graceful_finish_reason() -> str:
             return "stop"
     snap = _runtime_snapshot()
     val = snap.graceful_timeout_finish_reason.strip().lower()
-    if val in ("length", "max_tokens"):
-        return "length"
-    return "stop"
+    if val == "stop":
+        return "stop"
+    return "length"
 
 
 AGY_BRIDGE_STREAM_RESILIENCE_ENABLED = _new_flag(
@@ -3921,8 +3923,8 @@ def _sqlite_ro_pool() -> _ro_pool.SqliteRoPool | None:
     with _sqlite_guard_lock:
         if _sqlite_ro_pool_cached is None or _sqlite_ro_pool_cached[0] != config:
             pool = ManagedSqliteRoPool(_ro_pool.SqliteRoPool(config), hygiene_enabled=enabled)
-            _sqlite_ro_pool_cached = (config, cast(_ro_pool.SqliteRoPool, pool))
-        cast(ManagedSqliteRoPool, _sqlite_ro_pool_cached[1]).set_enabled(enabled)
+            _sqlite_ro_pool_cached = (config, cast(_ro_pool.SqliteRoPool, cast(object, pool)))
+        cast(ManagedSqliteRoPool, cast(object, _sqlite_ro_pool_cached[1])).set_enabled(enabled)
         return _sqlite_ro_pool_cached[1]
 
 
@@ -5402,6 +5404,11 @@ class Run:
     ("done", …) — оба события кладутся под `_emit_lock`.
     """
 
+    proc: subprocess.Popen[bytes]
+    _persistent_reused: bool
+    _persistent_lease: object
+    _persistent_cancelled: bool
+
     def __init__(
         self,
         prompt: str,
@@ -5787,7 +5794,8 @@ class Run:
     def usage_snapshot(self) -> _UsageSnapshot:
         """Снимок счётчиков хода; пока поток tail жив, полнота суммы не гарантируется."""
         getter = getattr(self._tail, "usage_snapshot", None)
-        snap = getter() if callable(getter) else _EMPTY_USAGE_SNAPSHOT
+        raw = getter() if callable(getter) else _EMPTY_USAGE_SNAPSHOT
+        snap = raw if isinstance(raw, _UsageSnapshot) else _EMPTY_USAGE_SNAPSHOT
         thread = getattr(self._tail, "thread", None)
         if (
             snap.completeness
@@ -6092,7 +6100,7 @@ class Run:
         def _unreg(proc: subprocess.Popen[bytes]) -> None:
             with _active_lock:
                 _active.pop(proc.pid, None)
-            spawn_registered.unregister(proc)
+            getattr(spawn_registered, "unregister")(proc)
         close_run_resources(self, RunCloseContext(
             kill_group=lambda proc: _kill_group(proc, send_sigint=True),
             unregister_proc=_unreg, join_timeout_s=JOIN_TIMEOUT_S,
@@ -6297,7 +6305,12 @@ class Handler(BaseHTTPRequestHandler):
             return False
         if not self._flush_socket_dirty:
             get_to = getattr(self.connection, "gettimeout", None)
-            self._saved_socket_timeout = get_to() if callable(get_to) else None
+            raw_to = get_to() if callable(get_to) else None
+            self._saved_socket_timeout = (
+                float(raw_to)
+                if isinstance(raw_to, (int, float)) and not isinstance(raw_to, bool)
+                else None
+            )
             self._flush_socket_dirty = True
         self.connection.settimeout(min(T_FINAL_FLUSH_S, remaining))
         return True

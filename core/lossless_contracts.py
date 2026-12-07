@@ -61,7 +61,7 @@ class RefuseStatusMode(str, Enum):
 class LosslessLimits:
     """Single source of truth for bridge lossless delivery and admission limits."""
 
-    lossless_enabled: bool = False
+    lossless_enabled: bool = True
     safe_frame_bytes: int = DEFAULT_SAFE_FRAME_BYTES
     hard_frame_clamp_bytes: int = HARD_FRAME_CLAMP_BYTES
     max_chunks: int = DEFAULT_MAX_CHUNKS
@@ -69,8 +69,8 @@ class LosslessLimits:
     max_queue: int = DEFAULT_MAX_QUEUE
     queue_wait_s: float = DEFAULT_QUEUE_WAIT_S
     kill_grace_s: float = DEFAULT_KILL_GRACE_S
-    muse_lossless_enabled: bool = False
-    muse_refuse_status_mode: RefuseStatusMode = RefuseStatusMode.LEGACY_502
+    muse_lossless_enabled: bool = True
+    muse_refuse_status_mode: RefuseStatusMode = RefuseStatusMode.FAIL_CLOSED_413
     digest_mode: str = DEFAULT_DIGEST_MODE
     chunk_ack_timeout_s: float = DEFAULT_CHUNK_ACK_TIMEOUT_S
     final_turn_idle_timeout_s: float = DEFAULT_FINAL_TURN_IDLE_TIMEOUT_S
@@ -181,9 +181,9 @@ def _parse_refuse_mode(raw: object) -> RefuseStatusMode:
     if isinstance(raw, RefuseStatusMode):
         return raw
     text = str(raw or "").strip().lower()
-    if text in ("413", "fail_closed_413", "payload_too_large"):
-        return RefuseStatusMode.FAIL_CLOSED_413
-    return RefuseStatusMode.LEGACY_502
+    if text in ("legacy_502", "502"):
+        return RefuseStatusMode.LEGACY_502
+    return RefuseStatusMode.FAIL_CLOSED_413
 
 
 def _parse_digest_mode(raw: object) -> str:
@@ -218,7 +218,7 @@ def resolve_lossless_limits(
     return LosslessLimits(
         lossless_enabled=_parse_bool(
             _pick_raw(env, dynamic_cfg, "AGY_BRIDGE_LOSSLESS_ENABLED", "lossless_delivery_enabled"),
-            False,
+            True,
         ),
         safe_frame_bytes=safe_frame,
         hard_frame_clamp_bytes=clamp,
@@ -229,7 +229,7 @@ def resolve_lossless_limits(
         kill_grace_s=kill_grace,
         muse_lossless_enabled=_parse_bool(
             _pick_raw(env, dynamic_cfg, "MUSE_BRIDGE_LOSSLESS_ENABLED", "muse_lossless_enabled"),
-            False,
+            True,
         ),
         muse_refuse_status_mode=_parse_refuse_mode(
             _pick_raw(env, dynamic_cfg, "MUSE_BRIDGE_REFUSE_STATUS_MODE", "muse_refuse_status_mode")

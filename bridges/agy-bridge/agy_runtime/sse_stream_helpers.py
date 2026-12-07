@@ -276,8 +276,22 @@ class SseStreamSession:
             self.tool_turn.finish()
         callback = dict(content=self.on_text).get(
             str(decision.target_channel), self.on_reasoning )
-        _ = callback(decision.notice_text)
-        out.update(state="done", rc=0, err="", graceful_interruption_closed=True)
+        ok = callback(decision.notice_text)
+        if ok:
+            ok = self.commit()
+        if ok:
+            cid = str(next(filter(None, (out.get("conversation_id"),)), ""))
+            finish_reason = str(getattr(decision, "finish_reason", "") or self.hooks[2]())
+            ok = self.emit(self.chunk({}, finish_reason, conversation_id=cid))
+        if ok:
+            _ = self.emit("data: [DONE]\n\n")
+        out.update(
+            state="done",
+            rc=0,
+            err="",
+            graceful_interruption_closed=True,
+            graceful_done=True,
+        )
         self.hooks[1](f"stream-graceful-interruption target={decision.target_channel}")
     def finalize_timeout(self, out: dict[str, Any]) -> None:
         eligible = all( ( not out.get("graceful_done"),

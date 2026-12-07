@@ -290,10 +290,10 @@ class _GracefulFacts:
     notice_text: str = DEFAULT_INTERRUPTION_NOTICE
 
 def evaluate_graceful_interruption(**kw: object) -> GracefulInterruptionDecision:
-    """Мягко закрывает стрим с `finish_reason=stop`, если выдан частичный ответ без tool_calls."""
+    """Мягко закрывает стрим с `finish_reason=length`, если выдан частичный ответ без tool_calls."""
     f = _GracefulFacts(**kw)  # pyright: ignore[reportArgumentType]  # Legacy kwargs без Any.
     transient = is_transient_stream_interruption(f.error_text, source=f.source)
     partial = f.delivered_content or f.delivered_reasoning
     ok = f.graceful_enabled and partial and transient and not f.delivered_tool_calls and not f.has_unclosed_tool_call
     channel = "content" if f.delivered_content else "reasoning_content"
-    return GracefulInterruptionDecision(ok, f.notice_text if ok else "", channel if ok else "none", "stop" if ok else "error", "graceful_partial_close" if ok else "graceful_blocked")
+    return GracefulInterruptionDecision(ok, f.notice_text if ok else "", channel if ok else "none", "length" if ok else "error", "graceful_partial_close" if ok else "graceful_blocked")

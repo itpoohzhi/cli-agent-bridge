@@ -213,7 +213,7 @@ class StreamInterruptedRecoveryTests(unittest.TestCase):
             error_text=_INTERRUPTED, delivered_content=True
         )
         self.assertIs(dec.should_gracefully_close, True)
-        self.assertEqual(dec.finish_reason, "stop")
+        self.assertEqual(dec.finish_reason, "length")
         self.assertEqual(dec.target_channel, "content")
 
         frames, out = _serve_partial_interrupted_sse()
@@ -224,7 +224,8 @@ class StreamInterruptedRecoveryTests(unittest.TestCase):
         self.assertIn(
             json.dumps(DEFAULT_INTERRUPTION_NOTICE, ensure_ascii=False)[1:-1], joined
         )
-        self.assertIn('"finish_reason": "stop"', joined)
+        self.assertIn('"finish_reason": "length"', joined)
+        self.assertNotIn('"finish_reason": "stop"', joined)
         self.assertEqual(frames[-1], "data: [DONE]\n\n")
         self.assertNotIn('"error"', joined)
 

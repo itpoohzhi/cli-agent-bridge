@@ -390,6 +390,10 @@ def _parse_tool_call_blocks(
 _OPAQUE_BLOCK = "￼"  # в `_history` на месте разобранного блока вызова
 
 
+# CommonMark §4.5: >= 3 символов забора и <= 3 пробелов отступа.
+_COMMONMARK_FENCE_MIN_RUN = 3
+
+
 def _fence_run(line: str) -> tuple[str, int, str]:
     """Строка -> (символ, длина серии, остаток), если это строка-забор fenced-блока.
 
@@ -397,12 +401,15 @@ def _fence_run(line: str) -> tuple[str, int, str]:
     ("", 0, "") — не забор.
     """
     stripped = line.lstrip(" ")
-    if len(line) - len(stripped) > 3 or stripped[:1] not in ("`", "~"):
+    if (
+        len(line) - len(stripped) > _COMMONMARK_FENCE_MIN_RUN
+        or stripped[:1] not in ("`", "~")
+    ):
         return "", 0, ""
     char = stripped[0]
     rest = stripped.lstrip(char)
     run = len(stripped) - len(rest)
-    return (char, run, rest) if run >= 3 else ("", 0, "")
+    return (char, run, rest) if run >= _COMMONMARK_FENCE_MIN_RUN else ("", 0, "")
 
 
 def _is_fence_open(char: str, run: int, rest: str) -> bool:
@@ -534,24 +541,113 @@ class RepetitionLoopDetected(LiveParserError):
 
 
 _SEPARATOR_LINE_RE = re.compile(r"^[-=*_]{3,}$")
+_TABLE_SEP_LINE_RE = re.compile(
+    r"^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?$"
+)
+_NUMERIC_VECTOR_LINE_RE = re.compile(r"^(?=.*\d)[\d\s.,;:+()\[\]{}%−-]+$")
+# SSOT-лимит буфера RepetitionGuard для незавершённых строк и числовых векторов.
+_GUARD_MAX_BUFFER_CHARS = 32768
+# Разбиение только по \r\n, \n, \r (без \v, \f, \u0085, \u2028, \u2029).
+_CRLF_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+")
+_GuardState = tuple[str, int, int, bool, str, bool, bool, int]
 
 
-def _unpack_guard_state(
-    state: tuple[Any, ...] | None,
-) -> tuple[str, int, int]:
+def _is_guard_data_line(stripped: str, in_table: bool) -> tuple[bool, bool]:
+    """Определить, нужно ли пропустить строку и активна ли Markdown-таблица."""
+    if _TABLE_SEP_LINE_RE.fullmatch(stripped):
+        return True, True
+    if in_table:
+        if (
+            stripped
+            and "|" in stripped
+            and (
+                stripped.startswith("|")
+                or stripped.endswith("|")
+                or " || " not in stripped
+            )
+        ):
+            return True, True
+        in_table = False
+    if len(stripped) < _GUARD_MAX_BUFFER_CHARS and (
+        _SEPARATOR_LINE_RE.fullmatch(stripped)
+        or _NUMERIC_VECTOR_LINE_RE.fullmatch(stripped)
+    ):
+        return True, in_table
+    return False, in_table
+
+
+def _unpack_guard_state(state: tuple[Any, ...] | None) -> _GuardState:
     if not state:
-        return "", 0, 0
-    if len(state) == 2:
-        return str(state[0] or ""), int(state[1] or 0), 0
-    return str(state[0] or ""), int(state[1] or 0), int(state[2] or 0)
+        return "", 0, 0, False, "", False, False, 0
+    fence_char = str(state[0] or "")
+    fence_len = int(state[1] or 0) if len(state) >= 2 else 0
+    inline_ticks = int(state[2] or 0) if len(state) >= 3 else 0
+    in_table = bool(state[3]) if len(state) >= 4 else False
+    pending_line = str(state[4] or "") if len(state) >= 5 else ""
+    line_mid = bool(state[5]) if len(state) >= 6 else False
+    skip_table_eol = bool(state[6]) if len(state) >= 7 else False
+    last_cr = int(state[7]) if len(state) >= 8 else 0
+    return (
+        fence_char,
+        fence_len,
+        inline_ticks,
+        in_table,
+        pending_line,
+        line_mid,
+        skip_table_eol,
+        last_cr,
+    )
 
 
 def _pack_guard_state(
-    fence_char: str, fence_len: int, inline_ticks: int
-) -> tuple[str, int, int] | None:
-    if fence_len or inline_ticks:
-        return (fence_char, fence_len, inline_ticks)
+    fence_char: str,
+    fence_len: int,
+    inline_ticks: int,
+    in_table: bool = False,
+    pending_line: str = "",
+    line_mid: bool = False,
+    skip_table_eol: bool = False,
+    last_cr: int = 0,
+) -> _GuardState | None:
+    if (
+        fence_len
+        or inline_ticks
+        or in_table
+        or pending_line
+        or line_mid
+        or skip_table_eol
+        or last_cr
+    ):
+        return (
+            fence_char,
+            fence_len,
+            inline_ticks,
+            in_table,
+            pending_line,
+            line_mid,
+            skip_table_eol,
+            last_cr,
+        )
     return None
+
+
+def _may_be_exempt_prefix(raw_line: str, in_table: bool) -> bool:
+    """Проверить, может ли неполная строка стать таблицей, разделителем или fence."""
+    s = raw_line.lstrip(" \t")
+    if not s:
+        return True
+    if in_table:
+        return ("|" in s) or (len(s) <= DEFAULT_MAX_REPETITION_TOKEN_LEN)
+    if (
+        all(ch in "|:- \t" for ch in s)
+        or all(ch in "-=*_ \t" for ch in s)
+        or all(ch in "0123456789.,;:+()[]{}%−- \t" for ch in s)
+    ):
+        return True
+    return s.startswith(("```", "~~~")) or (
+        len(s) < _COMMONMARK_FENCE_MIN_RUN
+        and (all(ch == "`" for ch in s) or all(ch == "~" for ch in s))
+    )
 
 
 def _strip_inline_code_line(raw_line: str, inline_ticks: int) -> tuple[str, int]:
@@ -580,28 +676,174 @@ def _strip_inline_code_line(raw_line: str, inline_ticks: int) -> tuple[str, int]
     return "".join(out), inline_ticks
 
 
-def _strip_code_for_guard(
-    text: str, state: tuple[Any, ...] | None = None
-) -> tuple[str, tuple[str, int, int] | None]:
-    """Текст без fenced/inline-кода и строк-разделителей Markdown (защита от FP)."""
-    out: list[str] = []
-    fence_char, fence_len, inline_ticks = _unpack_guard_state(state)
-    for raw_line in text.splitlines(keepends=True):
-        line = raw_line.rstrip("\r\n")
-        char, run, rest = _fence_run(line)
-        if fence_len:
-            if char == fence_char and run >= fence_len and not rest.strip(" \t\r"):
-                fence_char, fence_len = "", 0
-            continue
-        if _is_fence_open(char, run, rest):
-            fence_char, fence_len = char, run
-            inline_ticks = 0
-            continue
-        if not inline_ticks and _SEPARATOR_LINE_RE.match(line.strip()):
-            continue
+def _collapse_incomplete_fence_line(
+    raw_line: str, fence_char: str, fence_len: int
+) -> str:
+    """Схлопнуть хвостовые пробелы потенциального закрывающего fence."""
+    char, run, rest = _fence_run(raw_line)
+    if char == fence_char and run >= fence_len and not rest.strip(" \t"):
+        return fence_char * fence_len + (" " if rest else "")
+    return raw_line
+
+
+def _can_buffer_incomplete_line(
+    raw_line: str,
+    fence_char: str,
+    fence_len: int,
+    inline_ticks: int,
+    in_table: bool,
+) -> bool:
+    """Проверить, можно ли отложить неполную строку до следующего чанка."""
+    if len(raw_line) >= _GUARD_MAX_BUFFER_CHARS:
+        return False
+    if fence_len:
+        stripped_indent = raw_line.lstrip(" ")
+        return (
+            len(raw_line) - len(stripped_indent) <= _COMMONMARK_FENCE_MIN_RUN
+            and (not stripped_indent or stripped_indent.startswith(fence_char))
+        )
+    return not inline_ticks and _may_be_exempt_prefix(raw_line, in_table)
+
+
+def _strip_complete_guard_line(
+    raw_line: str,
+    fence_char: str,
+    fence_len: int,
+    inline_ticks: int,
+    in_table: bool,
+) -> tuple[str | None, str, int, int, bool]:
+    """Обработать завершённую логическую строку и обновить состояние забора/таблицы."""
+    line = raw_line.rstrip("\r\n")
+    char, run, rest = _fence_run(line)
+    if fence_len:
+        if char == fence_char and run >= fence_len and not rest.strip(" \t\r"):
+            fence_char, fence_len = "", 0
+        return None, fence_char, fence_len, inline_ticks, in_table
+    if len(line) >= _GUARD_MAX_BUFFER_CHARS and not (
+        in_table and line.lstrip(" \t").startswith("|")
+    ):
         stripped_line, inline_ticks = _strip_inline_code_line(raw_line, inline_ticks)
-        out.append(stripped_line)
-    return "".join(out), _pack_guard_state(fence_char, fence_len, inline_ticks)
+        return stripped_line, fence_char, fence_len, inline_ticks, False
+    if _is_fence_open(char, run, rest):
+        return None, char, run, 0, False
+    stripped_line, inline_ticks = _strip_inline_code_line(raw_line, inline_ticks)
+    if inline_ticks:
+        return stripped_line, fence_char, fence_len, inline_ticks, False
+    skip, in_table = _is_guard_data_line(stripped_line.strip(), in_table)
+    return (
+        None if skip else stripped_line,
+        fence_char,
+        fence_len,
+        inline_ticks,
+        in_table,
+    )
+
+
+def _strip_code_for_guard(
+    text: str,
+    state: tuple[Any, ...] | None = None,
+    *,
+    final: bool = False,
+) -> tuple[str, _GuardState | None]:
+    """Текст без fenced/inline-кода, разделителей, таблиц и числовых векторов."""
+    out: list[str] = []
+    (
+        fence_char,
+        fence_len,
+        inline_ticks,
+        in_table,
+        pending_line,
+        line_mid,
+        skip_table_eol,
+        last_cr,
+    ) = _unpack_guard_state(state)
+    if last_cr and not pending_line and text:
+        prev_cr = last_cr
+        last_cr = 0
+        if text.startswith("\n"):
+            if prev_cr == 2:
+                out.append("\n")
+            text = text[1:]
+    if pending_line:
+        text = pending_line + text
+        pending_line = ""
+    parts = _CRLF_LINE_RE.findall(text)
+    last_idx = len(parts) - 1
+    last_line_emitted = False
+    for idx, raw_line in enumerate(parts):
+        if skip_table_eol:
+            if raw_line.endswith(("\n", "\r")):
+                skip_table_eol = False
+            last_line_emitted = False
+            continue
+        is_incomplete = (
+            idx == last_idx and not final and not raw_line.endswith(("\n", "\r"))
+        )
+        if not line_mid and is_incomplete:
+            if (
+                in_table
+                and not fence_len
+                and not inline_ticks
+                and len(raw_line) >= _GUARD_MAX_BUFFER_CHARS
+                and raw_line.lstrip(" \t").startswith("|")
+            ):
+                skip_table_eol = True
+                last_line_emitted = False
+                continue
+            if fence_len:
+                raw_line = _collapse_incomplete_fence_line(
+                    raw_line, fence_char, fence_len
+                )
+            if _can_buffer_incomplete_line(
+                raw_line, fence_char, fence_len, inline_ticks, in_table
+            ):
+                pending_line = raw_line
+                last_line_emitted = False
+                continue
+            line_mid = True
+            if not fence_len:
+                in_table = False
+        if line_mid:
+            if raw_line.endswith(("\n", "\r")):
+                line_mid = False
+            if not fence_len:
+                stripped_line, inline_ticks = _strip_inline_code_line(
+                    raw_line, inline_ticks
+                )
+                out.append(stripped_line)
+                last_line_emitted = True
+            else:
+                last_line_emitted = False
+            continue
+        emit, fence_char, fence_len, inline_ticks, in_table = (
+            _strip_complete_guard_line(
+                raw_line, fence_char, fence_len, inline_ticks, in_table
+            )
+        )
+        if emit is not None:
+            out.append(emit)
+            last_line_emitted = True
+        else:
+            last_line_emitted = False
+    if final:
+        line_mid = False
+        skip_table_eol = False
+        last_cr = 0
+    elif text:
+        if not pending_line and text.endswith("\r"):
+            last_cr = 2 if last_line_emitted else 1
+        else:
+            last_cr = 0
+    return "".join(out), _pack_guard_state(
+        fence_char,
+        fence_len,
+        inline_ticks,
+        in_table,
+        pending_line,
+        line_mid,
+        skip_table_eol,
+        last_cr,
+    )
 
 
 class RepetitionGuard:
@@ -625,7 +867,7 @@ class RepetitionGuard:
             else DEFAULT_MAX_REPETITION_TOKEN_LEN
         )
         self._max_buffer = max(
-            32768, (self.max_repeats + 10) * (self.max_token_len + 4)
+            _GUARD_MAX_BUFFER_CHARS, (self.max_repeats + 10) * (self.max_token_len + 4)
         )
         self._keep_buffer = self._max_buffer // 2
         self._buffer_fence: tuple[Any, ...] | None = None
@@ -670,7 +912,7 @@ class RepetitionGuard:
         """Разовая проверка целого текста без изменения состояния guard."""
         if not self.enabled or not text:
             return False
-        cleaned, _ = _strip_code_for_guard(text, None)
+        cleaned, _ = _strip_code_for_guard(text, None, final=True)
         if not cleaned:
             return False
         temp = StreamRepetitionGuard(

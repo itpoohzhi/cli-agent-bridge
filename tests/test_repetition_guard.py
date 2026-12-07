@@ -98,6 +98,24 @@ class TestRepetitionGuard(unittest.TestCase):
         _, detected = guard.feed("\n\n_placeholder" * 100)
         self.assertFalse(detected)
 
+    def test_repetition_guard_repeated_markdown_table_not_detected(self):
+        table = "| Status | Count | Result |\n| --- | --- | --- |\n"
+        table += "| OK | 0 | PASS |\n" * 40
+        guard = RepetitionGuard()
+        self.assertFalse(guard.feed(table)[1])
+        self.assertFalse(guard.detect(table))
+        self.assertTrue(guard.feed("_placeholder " * 25)[1])
+
+    def test_repetition_guard_numeric_vectors_not_detected(self):
+        for vector in (", ".join(["0"] * 40), " ".join(["0.0"] * 40)):
+            with self.subTest(vector=vector):
+                guard = RepetitionGuard()
+                self.assertFalse(guard.feed(vector)[1])
+                self.assertFalse(guard.detect(vector))
+        for loop in ("_placeholder ", "hello, ", "repeat this phrase ", "@tag "):
+            with self.subTest(loop=loop):
+                self.assertTrue(RepetitionGuard().feed(loop * 25)[1])
+
     def test_repetition_guard_false_positive_protections(self):
         guard = RepetitionGuard()
         code_block = "```python\n" + "_placeholder\n" * 40 + "```\n"
@@ -123,6 +141,246 @@ class TestRepetitionGuard(unittest.TestCase):
         plain_tags = ", ".join(f"@user_{i}" for i in range(30))
         _, detected = guard.feed(plain_tags)
         self.assertFalse(detected, "список обычных тегов через запятую не должен триггерить FP")
+
+    def test_repetition_guard_markdown_table_across_arbitrary_chunk_sizes(self):
+        table = "| ColA | ColB |\n| --- | --- |\n" + ("| val | 0 |\n" * 40)
+        prose = "The expression a || b is true.\n" * 100
+        for chunk_size in (1, 7, 11, 13, 17, 19, 23, 31):
+            with self.subTest(chunk_size=chunk_size):
+                guard = RepetitionGuard()
+                detected = False
+                for idx in range(0, len(table), chunk_size):
+                    _, hit = guard.feed(table[idx : idx + chunk_size])
+                    detected = detected or hit
+                self.assertFalse(detected)
+
+                prose_detected = False
+                for idx in range(0, len(prose), chunk_size):
+                    _, hit = guard.feed(prose[idx : idx + chunk_size])
+                    prose_detected = prose_detected or hit
+                self.assertTrue(prose_detected)
+
+    def test_repetition_guard_pipe_prose_and_non_table_pipes_detected(self):
+        samples = (
+            ("double_pipe_prose", "The expression a || b is true.\n" * 100),
+            ("single_pipe_loop", "| repeated loop line\n" * 30),
+        )
+        for name, text in samples:
+            with self.subTest(case=name):
+                self.assertTrue(RepetitionGuard().detect(text))
+                self.assertTrue(RepetitionGuard().feed(text)[1])
+                chunked = RepetitionGuard()
+                detected = False
+                for idx in range(0, len(text), 17):
+                    _, hit = chunked.feed(text[idx : idx + 17])
+                    detected = detected or hit
+                self.assertTrue(detected)
+
+        table = "| ColA | ColB |\n| --- | --- |\n" + ("| val | 0 |\n" * 40)
+        chunked_table = RepetitionGuard()
+        table_detected = False
+        for line in table.splitlines(keepends=True):
+            _, hit = chunked_table.feed(line)
+            table_detected = table_detected or hit
+        self.assertFalse(table_detected)
+        self.assertFalse(RepetitionGuard().detect(table))
+        self.assertTrue(
+            chunked_table.feed("The expression a || b is true.\n" * 100)[1]
+        )
+
+        zeros = ", ".join(["0"] * 40)
+        self.assertFalse(RepetitionGuard().feed(zeros)[1])
+        self.assertFalse(RepetitionGuard().detect(zeros))
+
+    def test_repetition_guard_chunk_invariance_numeric_tails_and_prose_pipes(self):
+        from core.tool_emulation import (
+            _strip_code_for_guard as strip_code_for_guard,
+        )
+
+        ids_text = "".join(f"id {i}\n" for i in range(1, 41))
+        prose_pipes = "Total | --- | --- |\n" + ("| same line\n" * 100)
+        cases = (
+            ("ids_text", ids_text, False),
+            ("prose_pipes", prose_pipes, True),
+        )
+        chunk_sizes = (1, 7, 11, 13, 17, 19, 23, 31)
+        for name, text, expected_detected in cases:
+            expected_cleaned, expected_state = strip_code_for_guard(
+                text, None, final=True
+            )
+            self.assertIsNone(expected_state)
+            self.assertEqual(RepetitionGuard().detect(text), expected_detected)
+            for chunk_size in chunk_sizes:
+                with self.subTest(case=name, chunk_size=chunk_size):
+                    state = None
+                    parts: list[str] = []
+                    guard = RepetitionGuard()
+                    detected = False
+                    for idx in range(0, len(text), chunk_size):
+                        chunk = text[idx : idx + chunk_size]
+                        cleaned_chunk, state = strip_code_for_guard(chunk, state)
+                        parts.append(cleaned_chunk)
+                        _, hit = guard.feed(chunk)
+                        detected = detected or hit
+                    tail_cleaned, tail_state = strip_code_for_guard(
+                        "", state, final=True
+                    )
+                    parts.append(tail_cleaned)
+                    self.assertIsNone(tail_state)
+                    self.assertEqual("".join(parts), expected_cleaned)
+                    self.assertEqual(detected, expected_detected)
+
+    def test_repetition_guard_unicode_line_separators_after_table(self):
+        table = "| ColA | ColB |\n| --- | --- |\n" + ("| val | 0 |\n" * 40)
+        for sep in ("\v", "\f", "\u0085", "\u2028", "\u2029"):
+            with self.subTest(sep=repr(sep)):
+                guard = RepetitionGuard()
+                _, table_hit = guard.feed(table)
+                self.assertFalse(table_hit)
+                _, detected = guard.feed(
+                    sep + ("The expression a || b is true.\n" * 100)
+                )
+                self.assertTrue(detected)
+
+    def _assert_guard_chunk_invariance(
+        self,
+        text: str,
+        chunk_sizes: tuple[int, ...],
+        expected_detected: bool,
+        *,
+        expect_in_table: bool = False,
+        followup: str = "",
+        followup_detected: bool = False,
+    ) -> None:
+        from core.tool_emulation import _strip_code_for_guard as strip_code_for_guard
+
+        expected_cleaned, expected_state = strip_code_for_guard(text, None, final=True)
+        if expect_in_table:
+            self.assertIsNotNone(expected_state)
+            assert expected_state is not None
+            self.assertTrue(expected_state[3])
+        else:
+            self.assertIsNone(expected_state)
+        self.assertEqual(RepetitionGuard().detect(text), expected_detected)
+        for chunk_size in chunk_sizes:
+            with self.subTest(chunk_size=chunk_size):
+                state, parts, guard, detected = None, [], RepetitionGuard(), False
+                for idx in range(0, len(text), chunk_size):
+                    chunk = text[idx : idx + chunk_size]
+                    cleaned, state = strip_code_for_guard(chunk, state)
+                    parts.append(cleaned)
+                    _, hit = guard.feed(chunk)
+                    detected = detected or hit
+                tail, tail_state = strip_code_for_guard("", state, final=True)
+                parts.append(tail)
+                self.assertEqual("".join(parts), expected_cleaned)
+                self.assertEqual(tail_state, expected_state)
+                self.assertEqual(detected, expected_detected)
+                if followup:
+                    self.assertEqual(guard.feed(followup)[1], followup_detected)
+
+    def test_repetition_guard_chunk_invariance_long_numeric_and_fence(self):
+        from core.tool_emulation import _strip_code_for_guard as strip_code_for_guard
+
+        numeric = ("1 " * 640) + "\n"
+        self._assert_guard_chunk_invariance(numeric, (1279, 1280, 1281), False)
+        out1, state = strip_code_for_guard("1 " * 640, None)
+        out2, state = strip_code_for_guard("\n", state)
+        out3, state = strip_code_for_guard("", state, final=True)
+        self.assertEqual(out1 + out2 + out3, "")
+        self.assertIsNone(state)
+
+        fence_text = "```\n" + ("```" + " " * 1277) + "\nhello\n"
+        self._assert_guard_chunk_invariance(fence_text, (1279, 1280, 1281), False)
+        state, parts = None, []
+        for chunk in ("```\n", "```" + " " * 1277, "\n", "hello\n"):
+            cleaned, state = strip_code_for_guard(chunk, state)
+            parts.append(cleaned)
+        tail, state = strip_code_for_guard("", state, final=True)
+        self.assertEqual("".join(parts) + tail, "hello\n")
+        self.assertIsNone(state)
+
+    def test_repetition_guard_chunk_invariance_long_table_row(self):
+        long_row = "| " + ("1 | " * 400) + "\n"
+        table = "| ColA | ColB |\n| --- | --- |\n" + (long_row * 40)
+        self._assert_guard_chunk_invariance(
+            table, (1, 7, 64, 127), False, expect_in_table=True
+        )
+
+    def test_repetition_guard_chunk_invariance_empty_table_cells(self):
+        table = "| A | B | C |\n| --- | --- | --- |\n" + ("| a || b |\n" * 100)
+        self._assert_guard_chunk_invariance(
+            table,
+            (1, 3, 5, 11),
+            False,
+            expect_in_table=True,
+            followup="The expression a || b is true.\n" * 100,
+            followup_detected=True,
+        )
+
+    def test_repetition_guard_chunk_invariance_crlf_table(self):
+        table = "| ColA | ColB |\r\n| --- | --- |\r\n" + ("| val | 0 |\r\n" * 40)
+        self._assert_guard_chunk_invariance(
+            table,
+            (1, 7, 13),
+            False,
+            expect_in_table=True,
+            followup="The expression a || b is true.\r\n" * 100,
+            followup_detected=True,
+        )
+
+    def test_repetition_guard_cr_emitted_then_skipped_table_separator(self) -> None:
+        text = "hello\r| --- | --- |\r\n"
+        expected_text, expected_state = _strip_code_for_guard(text, final=True)
+        self.assertEqual(expected_text, "hello\r")
+
+        state, parts = None, []
+        for chunk in ("hello\r| --- | --- |\r", "\n"):
+            cleaned, state = _strip_code_for_guard(chunk, state)
+            parts.append(cleaned)
+        self.assertEqual("".join(parts), expected_text)
+        self.assertEqual(state, expected_state)
+        tail, state = _strip_code_for_guard("", state, final=True)
+        self.assertEqual("".join(parts) + tail, expected_text)
+        self.assertEqual(state, expected_state)
+
+        seq = "alpha\r\n| --- | --- |\r\nbeta\r\n| --- | --- |\r\n"
+        seq_expected_text, seq_expected_state = _strip_code_for_guard(seq, final=True)
+        self.assertEqual(seq_expected_text, "alpha\r\nbeta\r\n")
+        seq_state, seq_parts = None, []
+        seq_chunks = (
+            "alpha\r",
+            "\n| --- | --- |\r",
+            "\nbeta\r",
+            "\n| --- | --- |\r",
+            "\n",
+        )
+        for chunk in seq_chunks:
+            cleaned, seq_state = _strip_code_for_guard(chunk, seq_state)
+            seq_parts.append(cleaned)
+        seq_tail, seq_state = _strip_code_for_guard("", seq_state, final=True)
+        self.assertEqual("".join(seq_parts) + seq_tail, seq_expected_text)
+        self.assertEqual(seq_state, seq_expected_state)
+
+    def test_repetition_guard_trailing_pipe_table_row_chunk_invariance(self) -> None:
+        sep = "| --- | --- |\n"
+        body = "a || b " * 300
+        text = sep + body + "|\n"
+        expected_text, expected_state = _strip_code_for_guard(text, final=True)
+        self.assertEqual(expected_text, "")
+        self.assertIsNotNone(expected_state)
+        if expected_state is not None:
+            self.assertTrue(expected_state[3])
+
+        state, parts = None, []
+        for chunk in (sep, body, "|\n"):
+            cleaned, state = _strip_code_for_guard(chunk, state)
+            parts.append(cleaned)
+        self.assertEqual("".join(parts), expected_text)
+        self.assertEqual(state, expected_state)
+        tail, state = _strip_code_for_guard("", state, final=True)
+        self.assertEqual("".join(parts) + tail, expected_text)
+        self.assertEqual(state, expected_state)
 
     def test_repetition_guard_exact_session_73c65940_step_95_reproduction(self):
         # Дословный фрагмент шага 95 из сессии session-73c65940
