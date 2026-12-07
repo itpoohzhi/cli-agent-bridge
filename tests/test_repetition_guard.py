@@ -242,6 +242,93 @@ class TestRepetitionGuard(unittest.TestCase):
                 )
                 self.assertTrue(detected)
 
+    def _assert_guard_chunk_invariance(
+        self,
+        text: str,
+        chunk_sizes: tuple[int, ...],
+        expected_detected: bool,
+        *,
+        expect_in_table: bool = False,
+        followup: str = "",
+        followup_detected: bool = False,
+    ) -> None:
+        from core.tool_emulation import _strip_code_for_guard as strip_code_for_guard
+
+        expected_cleaned, expected_state = strip_code_for_guard(text, None, final=True)
+        if expect_in_table:
+            self.assertIsNotNone(expected_state)
+            assert expected_state is not None
+            self.assertTrue(expected_state[3])
+        else:
+            self.assertIsNone(expected_state)
+        self.assertEqual(RepetitionGuard().detect(text), expected_detected)
+        for chunk_size in chunk_sizes:
+            with self.subTest(chunk_size=chunk_size):
+                state, parts, guard, detected = None, [], RepetitionGuard(), False
+                for idx in range(0, len(text), chunk_size):
+                    chunk = text[idx : idx + chunk_size]
+                    cleaned, state = strip_code_for_guard(chunk, state)
+                    parts.append(cleaned)
+                    _, hit = guard.feed(chunk)
+                    detected = detected or hit
+                tail, tail_state = strip_code_for_guard("", state, final=True)
+                parts.append(tail)
+                self.assertEqual("".join(parts), expected_cleaned)
+                self.assertEqual(tail_state, expected_state)
+                self.assertEqual(detected, expected_detected)
+                if followup:
+                    self.assertEqual(guard.feed(followup)[1], followup_detected)
+
+    def test_repetition_guard_chunk_invariance_long_numeric_and_fence(self):
+        from core.tool_emulation import _strip_code_for_guard as strip_code_for_guard
+
+        numeric = ("1 " * 640) + "\n"
+        self._assert_guard_chunk_invariance(numeric, (1279, 1280, 1281), False)
+        out1, state = strip_code_for_guard("1 " * 640, None)
+        out2, state = strip_code_for_guard("\n", state)
+        out3, state = strip_code_for_guard("", state, final=True)
+        self.assertEqual(out1 + out2 + out3, "")
+        self.assertIsNone(state)
+
+        fence_text = "```\n" + ("```" + " " * 1277) + "\nhello\n"
+        self._assert_guard_chunk_invariance(fence_text, (1279, 1280, 1281), False)
+        state, parts = None, []
+        for chunk in ("```\n", "```" + " " * 1277, "\n", "hello\n"):
+            cleaned, state = strip_code_for_guard(chunk, state)
+            parts.append(cleaned)
+        tail, state = strip_code_for_guard("", state, final=True)
+        self.assertEqual("".join(parts) + tail, "hello\n")
+        self.assertIsNone(state)
+
+    def test_repetition_guard_chunk_invariance_long_table_row(self):
+        long_row = "| " + ("1 | " * 400) + "\n"
+        table = "| ColA | ColB |\n| --- | --- |\n" + (long_row * 40)
+        self._assert_guard_chunk_invariance(
+            table, (1, 7, 64, 127), False, expect_in_table=True
+        )
+
+    def test_repetition_guard_chunk_invariance_empty_table_cells(self):
+        table = "| A | B | C |\n| --- | --- | --- |\n" + ("| a || b |\n" * 100)
+        self._assert_guard_chunk_invariance(
+            table,
+            (1, 3, 5, 11),
+            False,
+            expect_in_table=True,
+            followup="The expression a || b is true.\n" * 100,
+            followup_detected=True,
+        )
+
+    def test_repetition_guard_chunk_invariance_crlf_table(self):
+        table = "| ColA | ColB |\r\n| --- | --- |\r\n" + ("| val | 0 |\r\n" * 40)
+        self._assert_guard_chunk_invariance(
+            table,
+            (1, 7, 13),
+            False,
+            expect_in_table=True,
+            followup="The expression a || b is true.\r\n" * 100,
+            followup_detected=True,
+        )
+
     def test_repetition_guard_exact_session_73c65940_step_95_reproduction(self):
         # Дословный фрагмент шага 95 из сессии session-73c65940
         verbatim_step_95 = (
