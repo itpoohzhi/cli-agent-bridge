@@ -80,7 +80,7 @@ def _resolve_clamped_from(raw: object, clamp_enabled: bool | None) -> str | None
         raise EffortValidationError(_MSG_NOT_STRING)
     candidate = raw.strip().lower()
     clamped_from = None
-    if candidate and candidate != OFF:
+    if candidate and candidate not in (OFF, "none"):
         if not _clamps_to_off(candidate, (OFF,), EFFORT_LEVELS, clamp_enabled):
             raise EffortValidationError(_MSG_NOT_ALLOWED)
         clamped_from = candidate

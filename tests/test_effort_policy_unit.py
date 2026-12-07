@@ -26,6 +26,7 @@ from core.effort_policy import (  # noqa: E402
     resolve_passthrough_effort,
 )
 from core.effort_errors import EffortValidationError  # noqa: E402
+from core.effortless_policy import strip_effortless_effort  # noqa: E402
 
 LMH = ("low", "medium", "high")
 
@@ -33,6 +34,9 @@ LMH = ("low", "medium", "high")
 @pytest.mark.parametrize(
     "candidate,allowed,default,expected",
     [
+        ("none", ("off", *LMH), "high", ("off", False)),
+        ("NONE", ("off", *LMH), "high", ("off", False)),
+        ("none", ["none", "high"], "high", ("none", False)),
         ("HIGH", ["low", "high"], "x", ("high", False)),
         ("high", ["High"], "x", ("High", False)),
         ("bogus", ["bogus"], "x", ("bogus", False)),
@@ -53,7 +57,7 @@ def test_clamp_effort_downward_boundaries(
 
 @pytest.mark.parametrize(
     "candidate,allowed",
-    [("off", LMH), ("off", ["high"]), ("low", ["high"]), ("minimal", ["low", "high"])],
+    [("none", LMH), ("off", LMH), ("off", ["high"]), ("low", ["high"]), ("minimal", ["low", "high"])],
 )
 def test_clamp_below_floor_fails_closed(candidate: str, allowed: list[str]) -> None:
     """Известный уровень ниже min(allowed) не повышается молча (AD-006)."""
@@ -172,11 +176,16 @@ def test_passthrough_pins_alias_before_clamping_explicit_effort() -> None:
 
 
 def test_effort_resolution_defaults_are_transparent() -> None:
-    assert (
-        EffortResolution().value,
-        EffortResolution().apply,
-        EffortResolution().clamped_from,
-    ) == (None, False, None)
+    assert EffortResolution() == EffortResolution(None, False, None)
+
+
+def test_none_effort_resolves_without_clamp_warning() -> None:
+    spec = ModelEffortSpec(("off", *LMH), "high")
+    expected = EffortResolution("off", True, None)
+    assert resolve_passthrough_effort("none", None, spec, enabled=True) == expected
+    assert strip_effortless_effort(
+        {"reasoning_effort": "none"}, ModelEffortSpec(("off",), "off"), EffortResolution()
+    ) == ({}, expected)
 
 
 @pytest.mark.parametrize(

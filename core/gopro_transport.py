@@ -23,23 +23,16 @@ from urllib.request import OpenerDirector, Request
 from core.gopro_credentials import GoProCredentials
 from core.gopro_error_detail import extract_upstream_error_detail
 from core.gopro_errors import (
-    GoProUpstreamError,
-    map_transport_failure,
-    map_upstream_status,
-    presend_concurrency_error,
-    presend_transport_error,
-    request_body_too_large,
-    response_body_too_large,
+    GoProUpstreamError, map_transport_failure, map_upstream_status,
+    presend_concurrency_error, presend_transport_error,
+    request_body_too_large, response_body_too_large,
     upstream_invalid_response,
 )
 from core.gopro_limits import GoProLimits
 from core.gopro_sse import iter_gopro_chunks
 from core.gopro_token_manager import (
-    GigaChatTokenManager,
-    GoProTokenError,
-    build_secure_opener,
-    resolve_ca_file,
-    filter_outbound_headers,
+    GigaChatTokenManager, GoProTokenError, build_secure_opener,
+    filter_outbound_headers, resolve_ca_file,
 )
 from core.url_origin_policy import remote_https_origin_valid
 

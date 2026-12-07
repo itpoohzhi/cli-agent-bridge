@@ -13,6 +13,7 @@ FLAG_EFFORT_CATALOG = "BRIDGE_EFFORT_CATALOG_ENABLED"
 EFFORT_LEVELS: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh", "max")
 EFFORT_ORDER: tuple[str, ...] = ("off", *EFFORT_LEVELS, "ultra")
 _RANK = {name: rank for rank, name in enumerate(EFFORT_ORDER)}
+_EFFORT_ALIASES: Mapping[str, str] = {"none": "off"}
 DEFAULT_LOG_EFFORT_MAX_CHARS = 32
 _LOG = logging.getLogger(__name__)
 
@@ -28,16 +29,17 @@ def clamp_effort_downward(
     key = candidate.lower()
     named = {item.lower(): item for item in reversed(allowed)}
     ranked = {_RANK[name]: item for name, item in named.items() if name in _RANK}
-    try:
+    if key in named:
         return named[key], False
-    except KeyError:
-        pass
+    key = _EFFORT_ALIASES.get(key, key)
+    if key in named:
+        return named[key], False
     try:
         ranks = sorted(ranked)
         if _RANK[key] < ranks[0]:
             raise EffortBelowFloorError(
                 f"reasoning_effort '{sanitize_effort_for_log(candidate)}' is below "
-                f"the minimum '{ranked[ranks[0]]}' supported by this model"
+                + f"the minimum '{ranked[ranks[0]]}' supported by this model"
             )
         return ranked[ranks[max(bisect_left(ranks, _RANK[key]) - 1, 0)]], True
     except (KeyError, IndexError):
