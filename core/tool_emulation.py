@@ -557,14 +557,15 @@ def _is_guard_data_line(stripped: str, in_table: bool) -> tuple[bool, bool]:
 
 def _unpack_guard_state(
     state: tuple[Any, ...] | None,
-) -> tuple[str, int, int, bool]:
+) -> tuple[str, int, int, bool, str]:
     if not state:
-        return "", 0, 0, False
+        return "", 0, 0, False, ""
     fence_char = str(state[0] or "")
     fence_len = int(state[1] or 0) if len(state) >= 2 else 0
     inline_ticks = int(state[2] or 0) if len(state) >= 3 else 0
     in_table = bool(state[3]) if len(state) >= 4 else False
-    return fence_char, fence_len, inline_ticks, in_table
+    pending_line = str(state[4] or "") if len(state) >= 5 else ""
+    return fence_char, fence_len, inline_ticks, in_table, pending_line
 
 
 def _pack_guard_state(
@@ -572,10 +573,29 @@ def _pack_guard_state(
     fence_len: int,
     inline_ticks: int,
     in_table: bool = False,
-) -> tuple[str, int, int, bool] | None:
-    if fence_len or inline_ticks or in_table:
-        return (fence_char, fence_len, inline_ticks, in_table)
+    pending_line: str = "",
+) -> tuple[str, int, int, bool, str] | None:
+    if fence_len or inline_ticks or in_table or pending_line:
+        return (fence_char, fence_len, inline_ticks, in_table, pending_line)
     return None
+
+
+def _may_be_exempt_prefix(raw_line: str, in_table: bool) -> bool:
+    """Проверить, может ли неполная строка стать таблицей, разделителем или fence."""
+    s = raw_line.lstrip(" \t")
+    if not s:
+        return True
+    if in_table:
+        return ("||" not in s) and ("|" in s or len(s) <= 64)
+    if (
+        all(ch in "|:- \t" for ch in s)
+        or all(ch in "-=*_ \t" for ch in s)
+        or all(ch in "0123456789.,;:+()[]{}%−- \t" for ch in s)
+    ):
+        return True
+    return s.startswith(("```", "~~~")) or (
+        len(s) < 3 and (all(ch == "`" for ch in s) or all(ch == "~" for ch in s))
+    )
 
 
 def _strip_inline_code_line(raw_line: str, inline_ticks: int) -> tuple[str, int]:
@@ -605,12 +625,30 @@ def _strip_inline_code_line(raw_line: str, inline_ticks: int) -> tuple[str, int]
 
 
 def _strip_code_for_guard(
-    text: str, state: tuple[Any, ...] | None = None
-) -> tuple[str, tuple[str, int, int, bool] | None]:
+    text: str,
+    state: tuple[Any, ...] | None = None,
+    *,
+    final: bool = False,
+) -> tuple[str, tuple[str, int, int, bool, str] | None]:
     """Текст без fenced/inline-кода, разделителей, таблиц и числовых векторов."""
     out: list[str] = []
-    fence_char, fence_len, inline_ticks, in_table = _unpack_guard_state(state)
+    fence_char, fence_len, inline_ticks, in_table, pending_line = _unpack_guard_state(
+        state
+    )
+    if pending_line:
+        text = pending_line + text
+        pending_line = ""
     for raw_line in text.splitlines(keepends=True):
+        if (
+            not final
+            and not raw_line.endswith(("\n", "\r"))
+            and not fence_len
+            and not inline_ticks
+            and len(raw_line) < 4096
+            and _may_be_exempt_prefix(raw_line, in_table)
+        ):
+            pending_line = raw_line
+            break
         line = raw_line.rstrip("\r\n")
         char, run, rest = _fence_run(line)
         if fence_len:
@@ -631,7 +669,7 @@ def _strip_code_for_guard(
         if not skip:
             out.append(stripped_line)
     return "".join(out), _pack_guard_state(
-        fence_char, fence_len, inline_ticks, in_table
+        fence_char, fence_len, inline_ticks, in_table, pending_line
     )
 
 
@@ -701,7 +739,7 @@ class RepetitionGuard:
         """Разовая проверка целого текста без изменения состояния guard."""
         if not self.enabled or not text:
             return False
-        cleaned, _ = _strip_code_for_guard(text, None)
+        cleaned, _ = _strip_code_for_guard(text, None, final=True)
         if not cleaned:
             return False
         temp = StreamRepetitionGuard(

@@ -142,6 +142,24 @@ class TestRepetitionGuard(unittest.TestCase):
         _, detected = guard.feed(plain_tags)
         self.assertFalse(detected, "список обычных тегов через запятую не должен триггерить FP")
 
+    def test_repetition_guard_markdown_table_across_arbitrary_chunk_sizes(self):
+        table = "| ColA | ColB |\n| --- | --- |\n" + ("| val | 0 |\n" * 40)
+        prose = "The expression a || b is true.\n" * 100
+        for chunk_size in (1, 7, 11, 13, 17, 19, 23, 31):
+            with self.subTest(chunk_size=chunk_size):
+                guard = RepetitionGuard()
+                detected = False
+                for idx in range(0, len(table), chunk_size):
+                    _, hit = guard.feed(table[idx : idx + chunk_size])
+                    detected = detected or hit
+                self.assertFalse(detected)
+
+                prose_detected = False
+                for idx in range(0, len(prose), chunk_size):
+                    _, hit = guard.feed(prose[idx : idx + chunk_size])
+                    prose_detected = prose_detected or hit
+                self.assertTrue(prose_detected)
+
     def test_repetition_guard_pipe_prose_and_non_table_pipes_detected(self):
         samples = (
             ("double_pipe_prose", "The expression a || b is true.\n" * 100),
