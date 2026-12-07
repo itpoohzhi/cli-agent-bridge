@@ -1,9 +1,4 @@
-"""Slot selection snapshots and non-secret runtime identity derivation.
-
-Token validation uses stat metadata only, never token contents.
-Tokens sharing an inode with the host token fail closed.
-Selection file replacements produce fresh selection epochs.
-"""
+"""Slot selection snapshots and non-secret runtime identity derivation."""
 
 from __future__ import annotations
 
@@ -27,7 +22,6 @@ _IDENTITY_DIGEST_CHARS = 16
 
 
 def _epoch_of(st: os.stat_result) -> str:
-    """Identity of the selection file instance (mtime_ns + inode + size)."""
     return f"{st.st_mtime_ns}:{st.st_ino}:{st.st_size}"
 
 
@@ -50,7 +44,6 @@ def _is_safe_name(raw: str) -> bool:
 
 
 def _slot_dir_reason(slot_dir: Path) -> FallbackReason:
-    """A slot dir must be a real, private (0o700) directory owned by the caller."""
     if slot_dir.is_symlink() or (slot_dir / ".gemini").is_symlink():
         return FallbackReason.SLOT_UNSAFE
     try:
@@ -65,7 +58,6 @@ def _slot_dir_reason(slot_dir: Path) -> FallbackReason:
 
 
 def _token_reason(token: Path, host_token_path: Path | None) -> FallbackReason:
-    """Classify the slot token by metadata only; the file is never opened."""
     if token.is_symlink():
         return FallbackReason.SLOT_UNSAFE
     try:
@@ -85,7 +77,6 @@ def _token_reason(token: Path, host_token_path: Path | None) -> FallbackReason:
 
 
 def _read_generation(slot_dir: Path) -> str:
-    """Read the non-secret generation marker; invalid or absent means ``0``."""
     path = slot_dir / _GENERATION_NAME
     try:
         if path.is_symlink() or not path.is_file():
@@ -97,12 +88,8 @@ def _read_generation(slot_dir: Path) -> str:
 
 
 def _select_slot(
-    cfg: DockerConfig,
-    raw: str,
-    epoch: str,
-    host_token_path: Path | None,
+    cfg: DockerConfig, raw: str, epoch: str, host_token_path: Path | None,
 ) -> SlotSnapshot:
-    """Apply identical validation to file-based and explicit selections."""
     if not _is_safe_name(raw):
         return SlotSnapshot(raw, raw, None, None, "", epoch, FallbackReason.INVALID_SLOT, True)
     slot_dir = cfg.slots_root / raw
@@ -117,15 +104,13 @@ def _select_slot(
         deny = tok_reason is FallbackReason.SLOT_UNSAFE
         return SlotSnapshot(raw, raw, slot_dir, token, "", epoch, tok_reason, deny)
     generation = _read_generation(slot_dir)
-    plan = build_slot_runtime_state_plan(cfg, raw, generation)
     return SlotSnapshot(
         raw, raw, slot_dir, token, generation, epoch, FallbackReason.NONE, False,
-        runtime_state_plan=plan,
+        runtime_state_plan=build_slot_runtime_state_plan(cfg, raw, generation),
     )
 
 
 def read_slot_snapshot(cfg: DockerConfig, host_token_path: Path | None = None) -> SlotSnapshot:
-    """Read and validate the CLI slot selection, failing closed on unsafe state."""
     try:
         st = cfg.slot_file.stat()
     except OSError:
@@ -140,16 +125,12 @@ def read_slot_snapshot(cfg: DockerConfig, host_token_path: Path | None = None) -
 
 
 def select_slot(
-    cfg: DockerConfig,
-    slot_name: str,
-    host_token_path: Path | None = None,
+    cfg: DockerConfig, slot_name: str, host_token_path: Path | None = None,
 ) -> SlotSnapshot:
-    """Validate an explicit slot without reading the selection file."""
     return _select_slot(cfg, slot_name, f"explicit:{slot_name}", host_token_path)
 
 
 def build_runtime_identity(mode: str, snapshot: SlotSnapshot, cfg: DockerConfig) -> RuntimeIdentity:
-    """Derive short non-secret digests describing config, layout and selection."""
     plan = snapshot.runtime_state_plan
     layout_digest = plan.layout.layout_digest if plan is not None else ""
     config_basis = (
@@ -163,10 +144,6 @@ def build_runtime_identity(mode: str, snapshot: SlotSnapshot, cfg: DockerConfig)
     )
     digest = hashlib.sha256(basis.encode("utf-8")).hexdigest()[:_IDENTITY_DIGEST_CHARS]
     return RuntimeIdentity(
-        mode=mode,
-        slot=snapshot.slot,
-        slot_generation=snapshot.slot_generation,
-        selection_epoch=snapshot.selection_epoch,
-        config_digest=config_digest,
-        digest=digest,
+        mode=mode, slot=snapshot.slot, slot_generation=snapshot.slot_generation,
+        selection_epoch=snapshot.selection_epoch, config_digest=config_digest, digest=digest,
     )

@@ -40,32 +40,23 @@ def _mount_flag(m: MountSpec) -> list[str]:
     _reject_unsafe_path(src)
     _reject_unsafe_path(dst)
     spec = f"type=bind,src={src},dst={dst}"
-    if not m.writable:
-        spec += ",readonly"
+    spec += "" if m.writable else ",readonly"
     return ["--mount", spec]
 
 
 def _base_flags(cfg: DockerConfig, decision: PolicyDecision, name: str) -> list[str]:
-    return [
-        cfg.docker_bin, "run", "--rm", "--init", "--interactive", "--pull=never",
-        "--name", name, "--user", f"{os.getuid()}:{os.getgid()}", "--cap-drop", "ALL",
-        "--security-opt", "no-new-privileges", "--workdir", str(decision.effective_cwd), "--read-only",
-        "--tmpfs", f"/tmp:rw,mode=1777,size={cfg.tmpfs_size}",
-        "--env", f"HOME={cfg.container_home}", "--env", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
-    ]
+    return [cfg.docker_bin, "run", "--rm", "--init", "--interactive", "--pull=never", "--name", name, "--user", f"{os.getuid()}:{os.getgid()}", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--workdir", str(decision.effective_cwd), "--read-only", "--tmpfs", f"/tmp:rw,mode=1777,size={cfg.tmpfs_size}", "--env", f"HOME={cfg.container_home}", "--env", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"]
 
 
 def _label_flags(decision: PolicyDecision) -> list[str]:
     ident = decision.identity
-    return ["--label", "agy.iso.managed=1", "--label", f"agy.iso.slot={ident.slot}",
-            "--label", f"agy.iso.owner_pid={os.getpid()}", "--label", f"agy.iso.identity={ident.digest}"]
+    return ["--label", "agy.iso.managed=1", "--label", f"agy.iso.slot={ident.slot}", "--label", f"agy.iso.owner_pid={os.getpid()}", "--label", f"agy.iso.identity={ident.digest}"]
 
 
 def _network_flags(cfg: DockerConfig) -> list[str]:
     flags = ["--add-host", "host.docker.internal:host-gateway", "--network", cfg.network]
     if cfg.use_proxy:
-        flags += ["--env", f"HTTPS_PROXY={cfg.proxy_url}", "--env", f"HTTP_PROXY={cfg.proxy_url}",
-                  "--env", "NO_PROXY=127.0.0.1,localhost"]
+        flags += ["--env", f"HTTPS_PROXY={cfg.proxy_url}", "--env", f"HTTP_PROXY={cfg.proxy_url}", "--env", "NO_PROXY=127.0.0.1,localhost"]
     return flags
 
 
@@ -89,8 +80,7 @@ def build_docker_argv(cfg: DockerConfig, decision: PolicyDecision, container_nam
     home_rw = False if gem_dir is not None else bool(home_rw_arg)
     _reject_unsafe_path(cfg.container_home)
     cmd = _base_flags(cfg, decision, container_name)
-    if is_tty:
-        cmd += ["--tty", "--env", "TERM"]
+    cmd += ["--tty", "--env", "TERM"] if is_tty else []
     cmd += _label_flags(decision)
     if decision.slot_home is not None:
         _reject_unsafe_path(str(decision.slot_home))
@@ -134,8 +124,7 @@ def _supervise(cfg: DockerConfig, docker_cmd: Sequence[str], name: str) -> int:
     proc_box: list[subprocess.Popen[bytes] | None] = [None]
     previous = _install_handlers(cfg, proc_box, name, state)
     try:
-        started = subprocess.Popen(list(docker_cmd))
-        proc_box[0] = started
+        started = proc_box[0] = subprocess.Popen(list(docker_cmd))
         _ = started.wait()
     finally:
         _restore_handlers(previous)
@@ -143,11 +132,7 @@ def _supervise(cfg: DockerConfig, docker_cmd: Sequence[str], name: str) -> int:
         if proc is not None and (state.terminated or proc.poll() is None):
             _reap(proc, cfg, name)
     proc = proc_box[0]
-    if proc is None:
-        return 1
-    if state.sigterm:
-        return 143
-    return proc.returncode if proc.returncode is not None else 1
+    return 1 if proc is None else 143 if state.sigterm else proc.returncode if proc.returncode is not None else 1
 
 
 def _prepare_guard(cfg: DockerConfig, decision: PolicyDecision, eff_env: Mapping[str, str]):
@@ -167,8 +152,7 @@ def _prepare_guard(cfg: DockerConfig, decision: PolicyDecision, eff_env: Mapping
     if decision.slot_home is None:
         return None, 0
     try:
-        root = eff_env.get("AGY_DOCKER_TOKEN_SNAPSHOT_ROOT")
-        snap_root = Path(root or (cfg.launch_root / "token-snapshots"))
+        snap_root = Path(eff_env.get("AGY_DOCKER_TOKEN_SNAPSHOT_ROOT") or (cfg.launch_root / "token-snapshots"))
         snap_root.mkdir(parents=True, exist_ok=True)
         snap_root.chmod(0o700)
         rw = eff_env.get("AGY_DOCKER_TOKEN_SNAPSHOT_RW") == "1"
@@ -188,8 +172,7 @@ def _prepare_slot_gemini(decision: PolicyDecision, env: Mapping[str, str], real_
     home = real_home if real_home is not None else _real_home(env)
     skip = env.get("AGY_DOCKER_SKIP_KEEPALIVE") == "1" or env.get("AGY_DOCKER_KEEPALIVE_OFF") == "1"
     if not skip:
-        raw_root = env.get("ANTIGRAVITY_ACCOUNT_SWITCH_STATE_DIR", "").strip() or env.get("AGY_AUTH_ROOT", "").strip()
-        auth_root = Path(raw_root) if raw_root else home / ".config" / "antigravity-account-switch"
+        auth_root = Path(raw_root) if (raw_root := env.get("ANTIGRAVITY_ACCOUNT_SWITCH_STATE_DIR", "").strip() or env.get("AGY_AUTH_ROOT", "").strip()) else home / ".config" / "antigravity-account-switch"
         res = ensure_slot_token_fresh(decision.identity.slot, slot_home, threshold_s=3000.0, auth_root=auth_root, real_home=home)
         if res.status is KeepaliveStatus.ERROR:
             raise ValueError(f"slot keepalive failed: {res.reason}")

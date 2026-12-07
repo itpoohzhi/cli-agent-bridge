@@ -79,6 +79,6 @@ def acquire_verified_state_lease(
     plan: RuntimeStatePlan | None, *, blocking: bool = True
 ) -> RuntimeStateLease | None:
     """Acquire the shared runtime state lease when state is enabled."""
-    if plan is None or not plan.config.enabled:
+    if not isinstance(plan, RuntimeStatePlan) or not plan.config.enabled:
         return None
     return acquire_runtime_state_lease(plan.layout, blocking=blocking)
