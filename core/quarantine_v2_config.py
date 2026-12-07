@@ -12,6 +12,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import cast
 
+from core.local_backpressure import is_local_backpressure_reason
 from core.quarantine_machine.config import VALID_MODES, QuarantineConfig
 
 _LOGGER = logging.getLogger(__name__)
@@ -87,6 +88,8 @@ def classify_bridge_reason(error_reason: str | None) -> str:
     lower = error_reason.strip().lower() if isinstance(error_reason, str) else ""
     if not lower:
         return "UNKNOWN"
+    if is_local_backpressure_reason(lower):
+        return "LOCAL_BACKPRESSURE"
     for klass, tokens, pattern in _REASON_RULES:
         if any(tok in lower for tok in tokens) or (pattern is not None and pattern.search(lower)):
             return klass
