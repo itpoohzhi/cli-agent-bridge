@@ -14,7 +14,7 @@ import pytest
 
 BRIDGE = Path(__file__).resolve().parents[1] / "bridges" / "claude-p-bridge"
 sys.path.insert(0, str(BRIDGE))
-from claude_rate_limit import parse_claude_rate_limit  # noqa: E402 # pyright: ignore[reportMissingImports]
+from claude_rate_limit import RateLimitInfo, _reset_epoch, error_headers, parse_claude_rate_limit, rate_limit_error_body  # noqa: E402 # pyright: ignore[reportMissingImports]
 
 
 @pytest.fixture()
@@ -87,3 +87,86 @@ def test_http_send_wire(bridge: ModuleType, reset: int, retry: str | None, strea
     headers = dict(line.split(": ", 1) for line in lines[1:])
     assert headers.get("Retry-After") == retry
     assert json.loads(body)["error"]["type"] == "rate_limit_error"
+
+
+@pytest.mark.parametrize("raw,expected", [
+    (1796828400, 1796828400.0), (1796828400.25, 1796828400.25),
+    ("1796828400", None), ("1796828400.25", None),
+    (True, None), (False, None), ([], None), ("abc", None), (None, None),
+    (float("nan"), None), (float("inf"), None),
+])
+def test_reset_epoch_boundaries(raw: object, expected: float | None) -> None:
+    assert _reset_epoch(raw) == expected
+
+
+@pytest.mark.parametrize("result", ["text", ["x"]])
+def test_nonmapping_result(result: object) -> None:
+    assert parse_claude_rate_limit({"result": result}) is None
+
+
+@pytest.mark.parametrize("result,code", [
+    ({"is_error": True, "api_error_status": 429, "api_error": ""}, ""),
+    ({"is_error": True, "api_error": "rate_limit_exceeded"}, "rate_limit_exceeded"),
+    ({"is_error": True, "api_error": "overloaded"}, "overloaded"),
+    ({"is_error": False, "api_error_params": {"rate_limit_info": {"status": "rejected"}}}, ""),
+])
+def test_independent_quota_triggers(result: dict[str, Any], code: str) -> None:
+    assert parse_claude_rate_limit({"result": result}, now_epoch=1700000000) == RateLimitInfo(
+        code, 0, None, code or "upstream rate limit")
+
+
+@pytest.mark.parametrize("result", [
+    {"is_error": False, "api_error_status": 429, "api_error": "usage_limit_reached"},
+    {"is_error": True, "api_error_status": 500, "api_error": "other_error",
+     "api_error_params": {"rate_limit_info": {"status": "allowed"}}},
+])
+def test_nonquota_flags(result: dict[str, Any]) -> None:
+    assert parse_claude_rate_limit({"result": result}) is None
+
+
+@pytest.mark.parametrize("reset,retry", [(1700000000.1, 1), (1700000000, 0), (1699999995, 0)])
+def test_retry_rounding_and_body_omission(monkeypatch: pytest.MonkeyPatch, reset: float, retry: int) -> None:
+    monkeypatch.setattr("claude_rate_limit.time.time", lambda: 1700000000.0)
+    info = parse_claude_rate_limit(_out(reset), now_epoch=1700000000)
+    assert info is not None
+    assert info.retry_after_s == retry
+    assert info.resets_at_epoch == reset
+    body = rate_limit_error_body(_out(reset))
+    assert body is not None
+    if retry:
+        assert body["retry_after_s"] == 1
+    else:
+        assert "retry_after_s" not in body
+
+
+@pytest.mark.parametrize("message,stderr,code,expected", [
+    ('<tool_call name="x">secret</tool_call>', "stderr", "overloaded", "upstream rate limit"),
+    ("", "cli stderr limit", "overloaded", "cli stderr limit"),
+    ("", "", "overloaded", "overloaded"),
+    ("", "", "", "upstream rate limit"),
+    ("quota message", "stderr", "overloaded", "quota message"),
+])
+def test_message_priority_and_sanitization(message: str, stderr: str, code: str, expected: str) -> None:
+    result = {"is_error": True, "api_error_status": 429, "api_error": code, "result": message}
+    info = parse_claude_rate_limit({"result": result, "err": stderr})
+    assert info is not None and info.message == expected
+
+
+@pytest.mark.parametrize("out", [{}, {"result": None}])
+def test_no_rate_limit_body(out: dict[str, Any]) -> None:
+    assert rate_limit_error_body(out) is None
+
+
+@pytest.mark.parametrize("error,expected", [
+    ({"retry_after_s": 1.2}, {"Retry-After": "2"}),
+    ({"retry_after_s": 0.5, "code": 429}, {"Retry-After": "1"}),
+    ({"retry_after_s": True, "code": 429}, None),
+    ({"retry_after_s": float("inf"), "code": 429}, None),
+    ({"retry_after_s": float("nan"), "code": 429}, None),
+    ({"retry_after_s": 0, "code": 429}, None),
+    ({"retry_after_s": -1, "code": 429}, None),
+    ({"retry_after_s": "2", "code": 429}, None),
+    ({"code": 503}, {"Retry-After": "1"}), ({"code": 502}, None),
+])
+def test_error_headers_boundaries(error: dict[str, Any], expected: dict[str, str] | None) -> None:
+    assert error_headers(error) == expected

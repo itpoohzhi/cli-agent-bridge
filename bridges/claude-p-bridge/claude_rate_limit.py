@@ -46,7 +46,7 @@ def parse_claude_rate_limit(out: Mapping[str, Any], *, now_epoch: float | None =
         return None
     reset = _reset_epoch(info.get("resetsAt"))
     now = time.time() if now_epoch is None else now_epoch
-    retry = max(1, math.ceil(reset - now)) if reset is not None and reset > now else 0
+    retry = math.ceil(reset - now) if reset is not None and reset > now else 0
     message = str(res.get("result") or out.get("err") or code or "upstream rate limit")
     if "<tool_call" in message:
         message = "upstream rate limit"
@@ -63,6 +63,6 @@ def rate_limit_error_body(out: Mapping[str, Any]) -> dict[str, Any] | None:
 
 def error_headers(error: Mapping[str, Any]) -> dict[str, str] | None:
     retry = error.get("retry_after_s")
-    if isinstance(retry, (int, float)) and retry > 0:
+    if not isinstance(retry, bool) and isinstance(retry, (int, float)) and math.isfinite(retry) and retry > 0:
         return {"Retry-After": str(math.ceil(retry))}
     return {"Retry-After": "1"} if error.get("code") == 503 else None

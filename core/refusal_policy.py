@@ -19,7 +19,7 @@ def canonical_local_refusal(error: RouteRefusal) -> RouteRefusal:
     view = extract_refusal_error_view(error)
     if not is_trusted_local_backpressure(view) or (view.status_code == 503 and view.error_code == "admission_backpressure"):
         return error
-    result = RouteRefusal(*build_local_backpressure_refusal(view.error_code, view.retry_after_s))
+    result = type(error)(*build_local_backpressure_refusal(view.error_code, view.retry_after_s))
     result.local_trusted = True  # pyright: ignore[reportAttributeAccessIssue]
     result.error_code = "admission_backpressure"  # pyright: ignore[reportAttributeAccessIssue]
     return result
