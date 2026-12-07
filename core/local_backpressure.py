@@ -93,7 +93,7 @@ def build_local_backpressure_refusal(
 ) -> tuple[int, tuple[tuple[str, str], ...], bytes]:
     """Canonical public refusal for admission owned by this host."""
     policy = local_backpressure_policy()
-    retry = max(1, math.ceil(retry_after_s)) if retry_after_s and math.isfinite(retry_after_s) and retry_after_s > 0 else policy.retry_after_s
+    retry = math.ceil(retry_after_s) if retry_after_s and math.isfinite(retry_after_s) and retry_after_s > 0 else policy.retry_after_s
     body = json.dumps({"error": {"type": policy.error_type, "code": policy.error_type,
         "message": "local admission capacity unavailable", "upstream_code": upstream_code,
         "retry_after_s": retry}}).encode()
