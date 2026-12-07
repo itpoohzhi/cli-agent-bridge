@@ -9,7 +9,6 @@ import tempfile
 from pathlib import Path
 
 from .bundle_sources import (
-    EXEC_FILES,
     DeployParityError,
     _file_mode,
     _regular_file,
@@ -28,7 +27,34 @@ __all__ = [
     "verify_deploy_parity",
 ]
 
-_PRESERVED = frozenset(
+_TOP_LEVEL: tuple[str, ...] = (
+    "agy-docker-dispatch.sh",
+    "agy-docker-launcher",
+    "dispatch_main.py",
+    "launch_main.py",
+)
+EXEC_FILES: frozenset[str] = frozenset(_TOP_LEVEL)
+_PACKAGE_DIR = "agy_docker"
+_REQUIRED_PACKAGE_MODULES: tuple[str, ...] = (
+    "agy_docker/__init__.py",
+    "agy_docker/audit.py",
+    "agy_docker/cleanup.py",
+    "agy_docker/contracts.py",
+    "agy_docker/deploy.py",
+    "agy_docker/dispatch.py",
+    "agy_docker/ephemeral_cwd.py",
+    "agy_docker/launch.py",
+    "agy_docker/oauth_client.py",
+    "agy_docker/paths.py",
+    "agy_docker/policy.py",
+    "agy_docker/selection.py",
+    "agy_docker/slot_keepalive.py",
+    "agy_docker/slot_publish.py",
+    "agy_docker/token_guard.py",
+    "agy_docker/token_guard_runtime.py",
+)
+_EMPTY_ALLOWED: frozenset[str] = frozenset({"agy_docker/__init__.py"})
+_PRESERVED: frozenset[str] = frozenset(
     {"cli-slot", "image-id", "docker-slots", "agy-cli.sh", "sync-slots.sh", "docker-dispatch.log"}
 )
 

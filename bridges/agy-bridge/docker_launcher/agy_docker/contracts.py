@@ -22,6 +22,8 @@ _MAX_DURATION_S: float = 600.0
 _MIN_NAME_BYTES: int = 1
 _MAX_NAME_BYTES: int = 12
 _IMAGE_RE = re.compile(r"[A-Za-z0-9._/:@-]+")
+# Substrings marking a sandbox-injected HOME (never the operator's real home).
+_SANDBOX_HOME_MARKERS: tuple[str, ...] = ("/agy-home", "/tmp/zc-", "/zc-agy-", "/light-loop-")
 
 
 class DecisionKind(str, Enum):
@@ -47,6 +49,8 @@ class FallbackReason(str, Enum):
     STALE_SELECTION = "stale_selection"
     AUDIT_UNSAFE = "audit_unsafe"
     STATE_PATH_UNSAFE = "state_path_unsafe"
+    RECURSION_REFUSED = "recursion_refused"
+    SEAT_HOST_REFUSED = "seat_host_refused"
 
 
 @dataclass(frozen=True)
@@ -81,6 +85,9 @@ class DockerConfig:
             enabled=False, root=Path("/tmp/runtime-state-disabled")
         )
     )
+    require_slot: bool = False
+    ephemeral_state: bool = False
+    tmpdir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -233,7 +240,7 @@ def _real_home(env: Mapping[str, str]) -> Path:
     if override:
         return Path(override).expanduser()
     home = env.get("HOME", "").strip()
-    if home and "/agy-home" not in home and "/tmp/zc-" not in home:
+    if home and not any(marker in home for marker in _SANDBOX_HOME_MARKERS):
         return Path(home).expanduser()
     return Path(pwd.getpwuid(os.getuid()).pw_dir)
 
@@ -242,7 +249,8 @@ def _launch_paths(src: Mapping[str, str]) -> tuple[Path, Path, Path, Path, Path]
     home = _real_home(src)
     bridge_root = _path(src, "AGY_BRIDGE_ROOT", home / ".dsh/bridges/agy-bridge")
     launch_root = _path(
-        src, "AGY_LAUNCH_ROOT",
+        src,
+        "AGY_LAUNCH_ROOT",
         _path(src, "AGY_DOCKER_LAUNCH_ROOT", home / ".config/agy-launch"),
     )
     workspace = _path(src, "AGY_WORKSPACE", bridge_root / "workspace")
@@ -257,6 +265,8 @@ def load_docker_config(env: Mapping[str, str] | None = None) -> DockerConfig:
     runtime_state = load_runtime_state_config(eff_env, launch_root=launch_root)
     mode_norm = _text(eff_env, "AGY_DOCKER_MODE", "auto").strip().lower()
     deny_roots, deny_valid = _extra_deny_roots(eff_env)
+    raw_tmp = eff_env.get("TMPDIR", "").strip()
+    tmpdir = Path(raw_tmp).expanduser() if raw_tmp else None
     return DockerConfig(
         bridge_root=bridge_root,
         real_home=home,
@@ -284,4 +294,7 @@ def load_docker_config(env: Mapping[str, str] | None = None) -> DockerConfig:
         name_random_bytes=_name_bytes(eff_env, "AGY_DOCKER_NAME_RANDOM_BYTES", 6),
         extra_deny_roots_valid=deny_valid,
         runtime_state=runtime_state,
+        require_slot=_text(eff_env, "AGY_DOCKER_REQUIRE_SLOT", "0") == "1",
+        ephemeral_state=_text(eff_env, "AGY_DOCKER_EPHEMERAL_STATE", "0") == "1",
+        tmpdir=tmpdir,
     )

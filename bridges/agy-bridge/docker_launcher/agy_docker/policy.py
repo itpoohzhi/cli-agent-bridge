@@ -105,38 +105,72 @@ def _preflight(
     return None, raw_add_dirs
 
 
-def _docker_decision(
+def _state_dirs(
     cfg: DockerConfig,
     snap: SlotSnapshot,
-    req_cwd: Path,
-    context: tuple[Path, tuple[MountSpec, ...], str],
-) -> PolicyDecision:
-    """Construct a docker decision after all policy gates have passed."""
-    eff_cwd, mounts, detail = context
-    slot_dir = snap.slot_dir
-    if slot_dir is None:
-        return _deny_decision(
-            cfg, snap, req_cwd, FallbackReason.SLOT_UNPROVISIONED, "missing_slot_dir"
-        )
-    ident = build_runtime_identity("docker", snap, cfg)
+    cls: str,
+) -> tuple[Path | None, Path | None]:
+    """Use guarded runtime readers when enabled, otherwise preserve legacy state."""
     plan = snap.runtime_state_plan
-    process_identity = ident.digest
+    if cfg.runtime_state.enabled and plan is not None:
+        readers = dict(plan.layout.reader_dirs)
+        return readers["conversations"], readers["brain"]
+    if cls == "ephemeral_ro" or cfg.ephemeral_state or snap.slot_dir is None:
+        return None, None
+    state_dir = snap.slot_dir / ".gemini" / "antigravity-cli"
+    return state_dir / "conversations", state_dir / "brain"
+
+
+def _runtime_context(
+    cfg: DockerConfig,
+    snap: SlotSnapshot,
+    mounts: tuple[MountSpec, ...],
+    identity_digest: str,
+) -> tuple[tuple[MountSpec, ...], str]:
+    """Attach runtime mounts and include the layout in process identity."""
+    plan = snap.runtime_state_plan
+    process_identity = identity_digest
     if plan is not None:
         process_identity = (
-            f"{ident.digest}:{cfg.runtime_state.config_digest}:{plan.layout.layout_digest}"
+            f"{identity_digest}:{cfg.runtime_state.config_digest}:{plan.layout.layout_digest}"
         )
     if cfg.runtime_state.enabled and plan is not None:
         translated = assemble_runtime_state_plan(
             plan.layout, config_digest=cfg.runtime_state.config_digest
         )
         mounts = (*mounts, *translated.mount_specs)
+    return mounts, process_identity
+
+
+def _docker_decision(
+    cfg: DockerConfig,
+    snap: SlotSnapshot,
+    req_cwd: Path,
+    context: tuple[Path, tuple[MountSpec, ...], str, str],
+) -> PolicyDecision:
+    """Construct a docker decision after all policy gates have passed."""
+    eff_cwd, mounts, detail, cls = context
+    slot_dir = snap.slot_dir
+    if slot_dir is None:
+        return _deny_decision(
+            cfg, snap, req_cwd, FallbackReason.SLOT_UNPROVISIONED, "missing_slot_dir"
+        )
+    ident = build_runtime_identity("docker", snap, cfg)
+    mounts, process_identity = _runtime_context(cfg, snap, mounts, ident.digest)
+    conv_dir, brain_dir = _state_dirs(cfg, snap, cls)
     return PolicyDecision(
-        DecisionKind.DOCKER, FallbackReason.NONE, ident, req_cwd, eff_cwd,
-        mounts, slot_dir,
-        slot_dir / ".gemini" / "antigravity-cli" / "conversations",
-        slot_dir / ".gemini" / "antigravity-cli" / "brain",
-        False, detail,
-        runtime_state_plan=plan,
+        DecisionKind.DOCKER,
+        FallbackReason.NONE,
+        ident,
+        req_cwd,
+        eff_cwd,
+        mounts,
+        slot_dir,
+        conv_dir,
+        brain_dir,
+        False,
+        detail,
+        runtime_state_plan=snap.runtime_state_plan,
         process_identity=process_identity,
     )
 
@@ -163,7 +197,7 @@ def _evaluate_paths(
             cfg, snap, req_cwd, FallbackReason.STATE_PATH_UNSAFE, "runtime_state_plan_invalid"
         )
     mounts = (MountSpec(mount_root, mount_root, writable), *add_mounts)
-    return _docker_decision(cfg, snap, req_cwd, (eff_cwd, mounts, detail))
+    return _docker_decision(cfg, snap, req_cwd, (eff_cwd, mounts, detail, cls))
 
 
 def evaluate_policy(
