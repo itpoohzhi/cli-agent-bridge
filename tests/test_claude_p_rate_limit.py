@@ -39,12 +39,13 @@ def test_reset_formats(reset: object) -> None:
     assert info and info.retry_after_s == 120 and info.resets_at_epoch == 1700000120
 
 
-@pytest.mark.parametrize("reset,retry", [(1700000120, 120), (1700000000, 0), (None, 0)])
+@pytest.mark.parametrize("reset,retry", [(1700000120, 120), (1700000000, 1), (1699999995, 1), (None, 1)])
 @pytest.mark.parametrize("stream", [False, True])
 def test_error_body_and_http_headers(bridge: ModuleType, reset: object, retry: int, stream: bool) -> None:
     out = _out(reset)
     error = bridge.Handler._error_body(out)
     assert error["code"] == 429 and error["type"] == "rate_limit_error"
+    assert error["retry_after_s"] == retry
     sent: list[Any] = []
     handler = SimpleNamespace(_error_body=bridge.Handler._error_body, _run_once=lambda *a: out,
                               _send=lambda *a, **kw: sent.append((a, kw)))
@@ -53,7 +54,7 @@ def test_error_body_and_http_headers(bridge: ModuleType, reset: object, retry: i
     else:
         bridge.Handler._serve_json(handler, {})
     assert sent[0][0][0] == 429
-    assert sent[0][1]["extra_headers"] == ({"Retry-After": str(retry)} if retry else None)
+    assert sent[0][1]["extra_headers"] == {"Retry-After": str(retry)}
 
 
 def test_ordinary_error_and_nonquota(bridge: ModuleType) -> None:
@@ -63,12 +64,12 @@ def test_ordinary_error_and_nonquota(bridge: ModuleType) -> None:
 
 
 @pytest.mark.parametrize("out,retry", [
-    (_out(1700000120), "120"), (_out(1700000000), None),
-    ({"result": {"api_error": "overloaded"}}, None),
-    ({"result": {"api_error_status": 429}}, None),
+    (_out(1700000120), "120"), (_out(1700000000), "1"), (_out(1699999995), "1"), (_out(None), "1"),
+    ({"result": {"api_error": "overloaded"}}, "1"),
+    ({"result": {"api_error_status": 429}}, "1"),
 ])
 @pytest.mark.parametrize("stream", [False, True])
-def test_http_send_wire(bridge: ModuleType, out: dict[str, Any], retry: str | None, stream: bool) -> None:
+def test_http_send_wire(bridge: ModuleType, out: dict[str, Any], retry: str, stream: bool) -> None:
     error = rate_limit_error_body(out)
     assert error is not None and error["code"] == 429
 
@@ -93,6 +94,7 @@ def test_http_send_wire(bridge: ModuleType, out: dict[str, Any], retry: str | No
     assert headers.get("Retry-After") == retry
     wire_error = json.loads(body)["error"]
     assert wire_error["type"] == "rate_limit_error" and wire_error["code"] == 429
+    assert wire_error["retry_after_s"] == int(retry)
 
 
 @pytest.mark.parametrize("raw,expected", [
@@ -137,7 +139,7 @@ def test_nonquota_flags(result: dict[str, Any]) -> None:
 
 
 @pytest.mark.parametrize("reset,retry", [(1700000000.1, 1), (1700000000, 0), (1699999995, 0)])
-def test_retry_rounding_and_body_omission(monkeypatch: pytest.MonkeyPatch, reset: float, retry: int) -> None:
+def test_retry_rounding_and_body_fallback(monkeypatch: pytest.MonkeyPatch, reset: float, retry: int) -> None:
     monkeypatch.setattr("claude_rate_limit.time.time", lambda: 1700000000.0)
     info = parse_claude_rate_limit(_out(reset), now_epoch=1700000000)
     assert info is not None
@@ -145,10 +147,8 @@ def test_retry_rounding_and_body_omission(monkeypatch: pytest.MonkeyPatch, reset
     assert info.resets_at_epoch == reset
     body = rate_limit_error_body(_out(reset))
     assert body is not None
-    if retry:
-        assert body["retry_after_s"] == 1
-    else:
-        assert "retry_after_s" not in body
+    assert body["retry_after_s"] == 1
+    assert error_headers(body) == {"Retry-After": "1"}
 
 
 @pytest.mark.parametrize("message,stderr,code,expected", [
@@ -170,14 +170,21 @@ def test_no_rate_limit_body(out: dict[str, Any]) -> None:
 
 
 @pytest.mark.parametrize("error,expected", [
-    ({"retry_after_s": 1.2}, {"Retry-After": "2"}),
-    ({"retry_after_s": 0.5, "code": 429}, {"Retry-After": "1"}),
-    ({"retry_after_s": True, "code": 429}, None),
-    ({"retry_after_s": float("inf"), "code": 429}, None),
-    ({"retry_after_s": float("nan"), "code": 429}, None),
-    ({"retry_after_s": 0, "code": 429}, None),
-    ({"retry_after_s": -1, "code": 429}, None),
-    ({"retry_after_s": "2", "code": 429}, None),
+    ({"retry_after_s": 1.2, "code": 502}, {"Retry-After": "2"}),
+    ({"retry_after_s": 0.5, "code": 502}, {"Retry-After": "1"}),
+    ({"retry_after_s": True, "code": 429}, {"Retry-After": "1"}),
+    ({"retry_after_s": float("inf"), "code": 429}, {"Retry-After": "1"}),
+    ({"retry_after_s": float("nan"), "code": 429}, {"Retry-After": "1"}),
+    ({"retry_after_s": 0, "code": 429}, {"Retry-After": "1"}),
+    ({"retry_after_s": -1, "code": 429}, {"Retry-After": "1"}),
+    ({"retry_after_s": "2", "code": 429}, {"Retry-After": "1"}),
+    ({"code": 429}, {"Retry-After": "1"}),
+    ({"retry_after_s": True, "code": 502}, None),
+    ({"retry_after_s": float("inf"), "code": 502}, None),
+    ({"retry_after_s": float("nan"), "code": 502}, None),
+    ({"retry_after_s": 0, "code": 502}, None),
+    ({"retry_after_s": -1, "code": 502}, None),
+    ({"retry_after_s": "2", "code": 502}, None),
     ({"code": 503}, {"Retry-After": "1"}), ({"code": 502}, None),
 ])
 def test_error_headers_boundaries(error: dict[str, Any], expected: dict[str, str] | None) -> None:
