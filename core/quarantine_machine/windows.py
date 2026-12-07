@@ -46,6 +46,26 @@ def can_close_grace(record: RecordDict, now: float, cfg: QuarantineConfig) -> bo
     )
 
 
+def apply_grace_ok(rec: RecordDict, now: float, cfg: QuarantineConfig) -> bool:
+    """Закрывает GRACE по серии успехов или опустевшим окнам, отменяя посадку."""
+    rec["healthy_streak"] += 1
+    if rec["healthy_streak"] >= cfg.HEALTHY_STREAK_REQUIRED or can_close_grace(rec, now, cfg):
+        reset_to_live(rec, reset_escalation=False)
+        return True
+    return False
+
+
+def record_grace_failure(rec: RecordDict, now: float, cfg: QuarantineConfig) -> str | None:
+    """Прерывает восстановление и учитывает ошибку в обоих окнах GRACE."""
+    if rec["state"] == "LIVE":
+        rec["state"] = "GRACE"
+        rec["grace_started_at"] = now
+    rec["healthy_streak"] = 0
+    rec["fail_timestamps"].append(now)
+    rec["sparse_fail_timestamps"].append(now)
+    return evaluate_grace_trigger(rec, now, cfg)
+
+
 def clear_grace_fields(record: RecordDict) -> None:
     """Гигиена GRACE/окон (AD-002(5))."""
     record["grace_started_at"] = None

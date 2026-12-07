@@ -24,10 +24,10 @@ from .models import (
 )
 from .probe_lease import heartbeat_probe, lease_expired, owns_lease, release_probe
 from .windows import (
-    can_close_grace,
+    apply_grace_ok,
     clear_grace_fields,
     clear_probe_fields,
-    evaluate_grace_trigger,
+    record_grace_failure,
     reset_to_live,
 )
 
@@ -112,17 +112,11 @@ def _apply_live_or_grace(
         return True, "transition", "QUOTA_QUARANTINE"
     if klass == "OK_200":
         rec["last_ok_at"] = now
-        if rec["state"] == "GRACE" and can_close_grace(rec, now, cfg):
-            reset_to_live(rec, reset_escalation=False)
+        if rec["state"] == "GRACE" and apply_grace_ok(rec, now, cfg):
             return True, "transition", "GRACE_CLOSED_TO_LIVE"
         return True, "updated", "OK_200"
     if is_counting_failure(klass):
-        if rec["state"] == "LIVE":
-            rec["state"] = "GRACE"
-            rec["grace_started_at"] = now
-        rec["fail_timestamps"].append(now)
-        rec["sparse_fail_timestamps"].append(now)
-        trig = evaluate_grace_trigger(rec, now, cfg)
+        trig = record_grace_failure(rec, now, cfg)
         return True, "updated", f"GRACE_TRIGGER_{trig}" if trig else "GRACE_FAILURE"
     return False, "ignored", klass
 
