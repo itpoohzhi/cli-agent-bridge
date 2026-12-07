@@ -1304,7 +1304,7 @@
       "kind": "stdio_resident",
       "enabled": true,
       "owned_by": "qoder",
-      "max_concurrent": 4,
+      "max_concurrent": 20,
       "wrapper": "/opt/homebrew/bin/qodercli --acp",
       "params": {
         "effort_field": "reasoning_effort",

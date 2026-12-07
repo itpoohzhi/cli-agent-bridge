@@ -100,7 +100,7 @@ DEFAULT_CAPABILITIES: Mapping[str, DriverCapabilities] = {
         "stdio_resident",
         warm=True,
         reset=True,
-        slots=4,
+        slots=20,
         zc="clean_home_stdio",
         backends=("qoder-acp",),
     ),

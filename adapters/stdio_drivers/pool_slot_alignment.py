@@ -8,8 +8,8 @@ against ``max_slots`` while ephemeral slots are checked *separately* against
 
 Consequences for alignment:
 
-* ``qoder-acp`` has a hard provider ceiling of 4 concurrent processes. We map it
-  to ``max_slots=3`` and ``max_ephemeral_slots=1`` so that ``3 + 1 = 4`` never
+* ``qoder-acp`` has a hard provider ceiling of 20 concurrent processes. We map it
+  to ``max_slots=19`` and ``max_ephemeral_slots=1`` so that ``19 + 1 = 20`` never
   exceeds the ceiling (see ``align_pool_config``).
 * ``codex-app-server-v2`` keeps its legacy ``target`` clamp (see
   ``align_codex_v2_pool_slots``) for backwards compatibility; it is intentionally
@@ -27,7 +27,7 @@ from typing import Any
 from core.stdio_resident.config import StdioPoolConfig
 from core.zero_canon_fs import read_gigarc_bool, resolve_hub_dynamic_config
 
-PROVIDER_ACTIVE_CAPS: dict[str, int] = {"qoder-acp": 4}
+PROVIDER_ACTIVE_CAPS: dict[str, int] = {"qoder-acp": 20}
 PROVIDER_EPHEMERAL_CAPS: dict[str, int] = {"qoder-acp": 1}
 
 CODEX_POOL_UNIFIED_CAP_FLAG = "BRIDGE_CODEX_POOL_UNIFIED_CAP_ENABLED"
@@ -127,9 +127,9 @@ def align_pool_config(
     """Return a pool snapshot aligned with the provider's capacity.
 
     The pool is additive (``process_pool.py:430-450``): ``total_handles = max_slots +
-    max_ephemeral_slots``. For ``qoder-acp`` (cap ``target = 4``) we therefore split the cap
-    into ``max_slots = target - eph_cap = 3`` and ``max_ephemeral_slots = eph_cap = 1`` so
-    that ``3 + 1 = 4`` equals the provider ceiling. Codex v2 is delegated to
+    max_ephemeral_slots``. For ``qoder-acp`` (cap ``target = 20``) we therefore split the cap
+    into ``max_slots = target - eph_cap = 19`` and ``max_ephemeral_slots = eph_cap = 1`` so
+    that ``19 + 1 = 20`` equals the provider ceiling. Codex v2 is delegated to
     ``align_codex_v2_pool_slots`` which keeps its legacy ``target`` clamp.
 
     Hard-ceiling invariant: explicit env slot overrides never bypass the provider ceiling. Each

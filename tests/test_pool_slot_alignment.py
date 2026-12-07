@@ -25,16 +25,16 @@ def test_capacity_tables_are_literal_dictionaries() -> None:
         and isinstance(node.target, ast.Name)
         and isinstance(node.value, ast.Dict)
     }
-    assert values["PROVIDER_ACTIVE_CAPS"] == {"qoder-acp": 4}
+    assert values["PROVIDER_ACTIVE_CAPS"] == {"qoder-acp": 20}
     assert values["PROVIDER_EPHEMERAL_CAPS"] == {"qoder-acp": 1}
 
 
 @pytest.mark.parametrize("raw", [None, True, False, 0, -1, "2", 2.5])
 def test_invalid_active_caps_use_ceiling(raw: object) -> None:
-    assert alignment.effective_active_cap("qoder-acp", {"max_concurrent": raw}) == 4
+    assert alignment.effective_active_cap("qoder-acp", {"max_concurrent": raw}) == 20
 
 
-@pytest.mark.parametrize("cap, expected", [(1, 1), (2, 2), (3, 3), (4, 4), (99, 4)])
+@pytest.mark.parametrize("cap, expected", [(1, 1), (2, 2), (3, 3), (4, 4), (20, 20), (99, 20)])
 @pytest.mark.parametrize("nested", [False, True])
 def test_active_caps(cap: int, expected: int, nested: bool) -> None:
     config = {"limits": {"max_concurrent": cap}} if nested else {"max_concurrent": cap}
@@ -44,15 +44,15 @@ def test_active_caps(cap: int, expected: int, nested: bool) -> None:
 def test_nested_limit_precedence_and_unknown_provider() -> None:
     config = {"limits": {"max_concurrent": 2}, "max_concurrent": 3}
     assert alignment.effective_active_cap("qoder-acp", config) == 2
-    assert alignment.effective_active_cap("qoder-acp") == 4
+    assert alignment.effective_active_cap("qoder-acp") == 20
     assert alignment.effective_active_cap("unknown", config) is None
 
 
 def test_qoder_slots_and_input_immutability() -> None:
     original = StdioPoolConfig()
     result = alignment.align_pool_config("qoder-acp", original, {})
-    assert (result.max_slots, result.max_slots_per_principal, result.max_ephemeral_slots) == (3, 3, 1)
-    assert result.max_slots + result.max_ephemeral_slots == 4
+    assert (result.max_slots, result.max_slots_per_principal, result.max_ephemeral_slots) == (19, 19, 1)
+    assert result.max_slots + result.max_ephemeral_slots == 20
     assert original == StdioPoolConfig()
     assert result is not original
     assert alignment.align_pool_config("unknown", original, {}) is original
@@ -79,10 +79,10 @@ def test_lower_yaml_limit(cap: int, regular: int) -> None:
 def test_individual_env_overrides(name: str, field: str) -> None:
     original = StdioPoolConfig(max_slots=20, max_slots_per_principal=20, max_ephemeral_slots=20)
     result = alignment.align_pool_config("qoder-acp", original, {name: "20"})
-    caps = {"max_slots": 3, "max_slots_per_principal": 3, "max_ephemeral_slots": 1}
+    caps = {"max_slots": 19, "max_slots_per_principal": 19, "max_ephemeral_slots": 1}
     assert getattr(result, field) == caps[field]
-    assert (result.max_slots, result.max_slots_per_principal, result.max_ephemeral_slots) == (3, 3, 1)
-    assert result.max_slots + result.max_ephemeral_slots == 4
+    assert (result.max_slots, result.max_slots_per_principal, result.max_ephemeral_slots) == (19, 19, 1)
+    assert result.max_slots + result.max_ephemeral_slots == 20
 
 
 def test_all_overrides_preserve_identity_and_blank_is_unset() -> None:
@@ -96,11 +96,11 @@ def test_all_overrides_preserve_identity_and_blank_is_unset() -> None:
     high = StdioPoolConfig(max_slots=20, max_slots_per_principal=20, max_ephemeral_slots=20)
     high_env = dict.fromkeys(env, "20")
     clamped = alignment.align_pool_config("qoder-acp", high, high_env)
-    assert (clamped.max_slots, clamped.max_slots_per_principal, clamped.max_ephemeral_slots) == (3, 3, 1)
-    assert clamped.max_slots + clamped.max_ephemeral_slots == 4
+    assert (clamped.max_slots, clamped.max_slots_per_principal, clamped.max_ephemeral_slots) == (19, 19, 1)
+    assert clamped.max_slots + clamped.max_ephemeral_slots == 20
     assert alignment.align_pool_config(
         "qoder-acp", original, dict.fromkeys(env, " \t"),
-    ).max_slots == 3
+    ).max_slots == 19
 
 
 @pytest.mark.parametrize("protocol", ["codex-app-server-v2", "codex_app_server_v2"])
@@ -132,7 +132,7 @@ def test_codex_unified_total_cap_and_env_precedence() -> None:
 
 
 @pytest.mark.parametrize("overflow_ephemeral", [False, True])
-def test_real_qoder_pool_has_three_regular_and_one_ephemeral_slot(
+def test_real_qoder_pool_has_nineteen_regular_and_one_ephemeral_slot(
     tmp_path,
     overflow_ephemeral: bool,
 ) -> None:
@@ -160,11 +160,11 @@ def test_real_qoder_pool_has_three_regular_and_one_ephemeral_slot(
         )
 
     try:
-        entries = [acquire(f"r-{index}", False) for index in range(3)]
+        entries = [acquire(f"r-{index}", False) for index in range(19)]
         entries.append(acquire("e-0", True))
-        assert len(entries) == 4
-        assert len({entry.slot_id for entry in entries}) == 4
+        assert len(entries) == 20
+        assert len({entry.slot_id for entry in entries}) == 20
         with pytest.raises(SlotLeaseTimeoutError):
-            acquire("e-1" if overflow_ephemeral else "r-3", overflow_ephemeral)
+            acquire("e-1" if overflow_ephemeral else "r-19", overflow_ephemeral)
     finally:
         pool.shutdown()
