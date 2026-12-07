@@ -34,6 +34,8 @@ _TURN_OMIT_KEYS = frozenset(
         "on_activity",
         "register_pgid",
         "cancel_event",
+        "exec_authorization_scope",
+        "exec_effective_profile",
     }
 )
 

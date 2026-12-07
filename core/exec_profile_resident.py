@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
+from core.subbridge_zero_canon import is_zero_canon_profile
 from core.exec_profile_host import ExecProfileService, get_exec_service
 from core.exec_profile_sessions import ExecTurnLease
 from core.exec_profile_types import ExecPlan
@@ -89,7 +90,9 @@ def _resident_context(
     context = attach_claude_content_blocks(adapter._protocol, data, envelope, context)
     identity = envelope.identity
     context["ephemeral"] = bool(identity.ephemeral)
-    context["zero_canon"] = identity.ephemeral or bool(getattr(identity, "zero_canon", False))
+    # Zero-Canon определяется профилем ревью, а не запретом warm reuse (ephemeral).
+    profile = str(getattr(envelope, "review_profile", "") or "")
+    context["zero_canon"] = is_zero_canon_profile(profile) or bool(getattr(identity, "zero_canon", False))
     context["principal_hash"] = identity.principal_hash
     context["conversation_key"] = "" if identity.ephemeral else identity.scoped_session_id
     context["_full_prompt_fallback"] = prompt

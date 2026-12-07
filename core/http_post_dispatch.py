@@ -20,7 +20,11 @@ from core.param_adapter import ThinkingBudgetConfigError
 from core.resident_identity import turn_ids_and_resident_ctx
 from core.wave1_contract_hook import observe_post_contract
 
-_NATIVE_SCRATCH = frozenset({"requested_turn_id", "resume_turn_id", "messages", "raw_key", "keyed"})
+# Служебные ключи ExecPlan читаются только до _serve_native и не должны попадать в ход.
+_NATIVE_SCRATCH = frozenset(
+    {"requested_turn_id", "resume_turn_id", "messages", "raw_key", "keyed",
+     "exec_authorization_scope", "exec_effective_profile"}
+)
 
 
 def _apply_passthrough_transforms(prepared: dict[str, Any], route: PostRoute, body: PreparedPostBody, adapter: Any) -> dict[str, Any]:

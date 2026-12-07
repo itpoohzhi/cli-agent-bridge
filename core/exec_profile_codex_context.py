@@ -59,8 +59,10 @@ def _bind_turn_slot(driver: Any, handle: Any, usage_guard_enabled: bool | None) 
 
 
 def _zero_canon(ctx: Mapping[str, Any], fallback: bool = False) -> bool:
+    """Fail-closed: Zero-Canon не понижается ни fallback-ом, ни флагом ctx, ни профилем."""
     profile = ctx.get("review_profile")
-    return is_zero_canon_profile(profile) if isinstance(profile, str) and profile.strip() else fallback
+    profile_zc = is_zero_canon_profile(profile) if isinstance(profile, str) and profile.strip() else False
+    return bool(fallback) or profile_zc or bool(ctx.get("zero_canon", False))
 
 
 def _thread_event(ctx: Mapping[str, Any], zc: bool) -> ProtocolEvent:
