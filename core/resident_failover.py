@@ -106,6 +106,7 @@ def cli_resident_refusal(exc: ResidentTurnError) -> RouteRefusal:
     extra = tuple((k, v) for k, v in _safe_headers(exc.response.headers).items() if k.lower() != "content-type")
     refusal = RouteRefusal(status_code=status_code, response_headers=(*_JSON_HEADERS, *extra), response_body=response_body)
     # AD-011: чистые метаданные pre-commit отказа для терминального seam (wire-контракт неизменен).
+    refusal.local_trusted = True  # pyright: ignore[reportAttributeAccessIssue]
     refusal.error_code = exc.response.code  # pyright: ignore[reportAttributeAccessIssue]
     refusal.retry_after = exc.response.headers.get("Retry-After")  # pyright: ignore[reportAttributeAccessIssue]
     return refusal

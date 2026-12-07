@@ -1,6 +1,5 @@
 """Per-attempt circuit-breaker guard, bounded events, and runtime lookup."""
 
-# Compact legacy guard stays within the mandated extraction LOC cap.
 # fmt: off
 from __future__ import annotations
 
@@ -15,6 +14,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from core.refusal_policy import canonical_local_refusal
 from core.quota_classifier import QuotaRules, classify_429
 from core.retry_control import CircuitPolicy, CircuitProbe, HealthDomain, RouteCandidate, RouteCircuitBreaker
 from core.route_attempts import RouteFailover, RouteRefusal
@@ -200,9 +200,9 @@ class CBAttemptGuard:
     def _route_error_details(self, error: BaseException, host: Any, quota_rules: QuotaRules) -> tuple[RouteRefusal | None, int | None, str]:
         if not isinstance(error, RouteRefusal):
             return None, None, ""
-        recorded: RouteRefusal = error
-        status = error.status_code
-        detail = refusal_detail(error)
+        recorded = canonical_local_refusal(error)
+        status = recorded.status_code
+        detail = "admission_backpressure" if recorded is not error else refusal_detail(recorded)
         if status == 429:
             qdec = classify_429(dict(error.response_headers), error.response_body, quota_rules)
             if qdec.is_quota:
@@ -212,7 +212,7 @@ class CBAttemptGuard:
         if self.done:
             return None
         if self.legacy is not None:
-            return self._record_legacy_error(error, host, failover, quota_rules, now)
+            return self._record_legacy_error(canonical_local_refusal(error) if isinstance(error, RouteRefusal) else error, host, failover, quota_rules, now)
         try:
             recorded, status, detail = self._route_error_details(error, host, quota_rules)
             outcome = FailureOutcome(status=status, error=error, detail=detail, route_count=self.route_count)

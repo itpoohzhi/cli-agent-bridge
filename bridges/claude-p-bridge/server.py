@@ -30,6 +30,7 @@ for _p in (_REPO_ROOT, Path(__file__).resolve().parents[1], Path(__file__).resol
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from claude_rate_limit import error_headers, rate_limit_error_body  # noqa: E402
 from core.admission_idle_policy import format_claude_done_fields  # noqa: E402
 from core.bridge_watchdog_settings import BridgeWatchdogFacade  # noqa: E402
 from core.chat_key import SOURCES_SESSION_ID, resolve_chat_key  # noqa: E402
@@ -761,9 +762,10 @@ class Handler(BaseHTTPRequestHandler):
         tail = format_sanitized_stderr_tail(out.get("err") or "", int(out.get("rc") or 0), cfg=cfg)
         _log(fields + (f" stderr_tail={tail}" if "stderr_tail=" not in fields and tail else ""))
         emit_claude_p_turn(turn, out, dt)
-
     @staticmethod
     def _error_body(out: dict) -> Any:
+        if quota := rate_limit_error_body(out):
+            return quota
         st = str(out.get("state") or "")
         if st == "timeout":
             return {
@@ -799,7 +801,6 @@ class Handler(BaseHTTPRequestHandler):
             return {"message": f"claude exited rc={out.get('rc')}",
                     "detail": str(out.get("err"))[:500], "type": "proxy_error", "code": 502}
         return None
-
     # ---- HTTP --------------------------------------------------------------------
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
@@ -877,14 +878,13 @@ class Handler(BaseHTTPRequestHandler):
             self._serve_sse(req, chat)
         else:
             self._serve_json(req, chat)
-
     def _serve_json(self, req: dict, chat: Any = None) -> None:
         out = self._run_once(req, _Callbacks(lambda _v: True, lambda _v: True, lambda _e: True), chat)
         if out.get("state") == "client_gone":
             return
         err = self._error_body(out)
         if err is not None:
-            self._send(err["code"], {"error": err})
+            self._send(err["code"], {"error": err}, extra_headers=error_headers(err))
             return
         usage = out.get("usage") or {}
         wire_usage = _wire_usage(usage)
@@ -961,8 +961,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         err = self._error_body(out)
         if err is not None and not state.headers_sent:
-            extra = {"Retry-After": "1"} if err["code"] == 503 else None
-            self._send(int(err["code"]), {"error": err}, extra_headers=extra)
+            self._send(int(err["code"]), {"error": err}, extra_headers=error_headers(err))
             return
         if err is not None:
             self._emit(format_stream_error_sse(str(err.get("message") or ""), finish_reason="stop"))

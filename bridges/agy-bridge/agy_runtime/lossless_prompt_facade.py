@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import threading
@@ -284,7 +285,10 @@ def release_run_lossless_resources(run: Any) -> None:
 def send_rejection_response(handler: Any, error: Exception) -> None:
     """Send HTTP 413/429/400 for lossless/admission rejections or delegate to legacy 400 compaction."""
     if isinstance(error, AdmissionOverloadError):
-        handler._send(429, {"error": {"type": "rate_limit_error", "code": "admission_overloaded", "message": str(error), "retry_after_s": error.retry_after_s}})  # noqa: SLF001
+        params = inspect.signature(handler._send).parameters.values()
+        headers = {"Retry-After": str(error.retry_after_s), "X-Bridge-Error-Scope": "local_backpressure"}
+        kwargs = {"extra_headers": headers} if any(p.name == "extra_headers" or p.kind == p.VAR_KEYWORD for p in params) else {}
+        handler._send(429, {"error": {"type": "rate_limit_error", "code": "admission_overloaded", "message": str(error), "retry_after_s": error.retry_after_s}}, **kwargs)  # noqa: SLF001
         return
     if isinstance(error, LosslessRejectionError):
         handler._send(error.http_status, error.body)  # noqa: SLF001

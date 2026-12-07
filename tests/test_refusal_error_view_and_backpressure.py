@@ -1,0 +1,151 @@
+"""Trust boundary regressions across transport, CB and terminal quarantine seams."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+
+from core.local_backpressure import build_local_backpressure_refusal, is_trusted_local_backpressure
+from core.passthrough_adapter_runtime import PassthroughRouteRefusal, _RequestRuntime
+from core.passthrough_turn_store import flush_terminal, note_attempt_error, record_outcome
+from core.quarantine_v2_adapter import QuarantineV2Settings, QuarantineV2Tracker
+from core.quota_classifier import QuotaRules
+from core.refusal_error_view import extract_refusal_error_view, is_loopback_base_url
+from core.refusal_policy import emit_local_refusal, quarantine_sink_view, transport_refusal
+from core.retry_control import RouteCandidate
+from core.route_attempts import RouteFailover, RouteRefusal
+from core.route_cb import RouteCB
+from core.route_cb_guard import acquire_cb_guard
+from core.route_cb_policy import RouteCBConfig
+
+
+def _error(code: str = "admission_overloaded", *, status: int = 429) -> PassthroughRouteRefusal:
+    body = json.dumps({"error": {"code": code, "message": code, "retry_after_s": 7}}).encode()
+    return PassthroughRouteRefusal(status, (("X-Bridge-Error-Scope", "local_backpressure"),) if code == "admission_overloaded" else (), body)
+
+
+def test_extraction_priority_scope_and_retry() -> None:
+    error: Any = _error()
+    error.response_headers = (("rEtRy-AfTeR", "12.5"), ("x-bridge-error-scope", " LOCAL_BACKPRESSURE "))
+    error.error_code = "slot_lease_timeout"
+    view = extract_refusal_error_view(error, local_trusted=True)
+    assert (view.error_code, view.error_message, view.scope, view.retry_after_s, view.local_trusted) == (
+        "slot_lease_timeout", "admission_overloaded", "local_backpressure", 12.5, True)
+    del error.error_code
+    assert extract_refusal_error_view(error).error_code == "admission_overloaded"
+    error.response_body = b'{"error":{"type":"quota","message":"limited","retry_after_s":4}}'
+    error.response_headers = (("Retry-After", "nan"),)
+    view = extract_refusal_error_view(error)
+    assert (view.error_code, view.error_message, view.retry_after_s) == ("quota", "limited", 4)
+    error.response_body = b'broken'
+    view = extract_refusal_error_view(error)
+    assert (view.error_code, view.error_message, view.retry_after_s) == ("", "", None)
+
+
+@pytest.mark.parametrize("raw", ["nan", "inf", "-1", True, None])
+def test_invalid_retry_values(raw: object) -> None:
+    error = RouteRefusal(503, (), json.dumps({"error": {"retry_after_s": raw}}).encode())
+    assert extract_refusal_error_view(error).retry_after_s is None
+
+
+@pytest.mark.parametrize("url,expected", [("http://127.0.0.1:9887", True), ("http://[::1]:90", True),
+    ("http://localhost", True), ("https://api.example.com", False), ("http://localhost.evil", False), (None, False)])
+def test_loopback_boundary(url: str | None, expected: bool) -> None:
+    assert is_loopback_base_url(url) is expected
+
+
+def _route(tmp_path: Path) -> Any:
+    state = tmp_path / "qv2"
+    state.mkdir()
+    hard = state / "he.json"
+    hard.write_text('{"version":1,"entries":{}}')
+    settings = QuarantineV2Settings.from_env({"BRIDGE_QUARANTINE_V2_STATE_DIR": str(state),
+                                            "BRIDGE_QUARANTINE_V2_HARD_EXCLUDE_PATH": str(hard)})
+    host = SimpleNamespace(_PENALTY_TRACKER=QuarantineV2Tracker(settings),
+                           _passthrough_discard_reason=lambda *_: "")
+    handler = SimpleNamespace(_terminal_pending=None, _transport_attempt=object(),
+                              _trace=SimpleNamespace(request_id="req"), _current_lease=lambda: Mock())
+    return SimpleNamespace(host=host, handler=handler, model_id="m")
+
+
+def _records(route: Any) -> Any:
+    return route.host._PENALTY_TRACKER.get_quarantine_payload()["v2"]["records"]
+
+
+def test_slot_lease_timeout_does_not_penalize(tmp_path: Path) -> None:
+    route = _route(tmp_path)
+    error: Any = RouteRefusal(503)
+    error.error_code, error.local_trusted = "slot_lease_timeout", True
+    note_attempt_error(route, "bridge", error)
+    flush_terminal(route)
+    assert not _records(route)
+
+
+@pytest.mark.parametrize("url,code,local", [("http://127.0.0.1:9887", "admission_overloaded", True),
+    ("https://api.example.com", "admission_overloaded", False), ("https://api.example.com", "insufficient_quota", False)])
+def test_transport_cb_quarantine(tmp_path: Path, url: str, code: str, local: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    route = _route(tmp_path)
+    raw = _error(code)
+    error = transport_refusal(raw, url)
+    assert is_trusted_local_backpressure(extract_refusal_error_view(error)) is local
+    cb = RouteCB(RouteCBConfig(enabled=True, failure_threshold=1, single_route_protect=True))
+    key = ("provider", "m", "bridge")
+    candidate = RouteCandidate("r", "origin", "node", "scope", "id")
+    guard = acquire_cb_guard((cb, None), candidate, key, 1000, route_count=1)
+    if local:
+        monkeypatch.setattr("core.route_cb_guard.classify_429", Mock(side_effect=AssertionError("quota cache must not be touched")))
+    if local:
+        raw.local_trusted = True  # pyright: ignore[reportAttributeAccessIssue]
+    recorded = guard.record_error(raw if local else error, route.host, RouteFailover(), QuotaRules.from_config(env={}))
+    assert recorded is not None
+    if local:
+        assert recorded.status_code == 503
+        assert dict(recorded.response_headers)["Retry-After"] == "7"
+        assert extract_refusal_error_view(recorded).error_code == "admission_backpressure"
+        assert cb.try_acquire(key, route_count=1) is not None
+    else:
+        assert recorded.status_code == 429
+        assert cb.try_acquire(key, route_count=1) is None
+    sink = SimpleNamespace(status=429, _client_gone_flag=False, error_type=lambda: "")
+    record_outcome(route.handler, route.host, sink, "m", ("bridge", recorded))
+    flush_terminal(route)
+    assert bool(_records(route)) is not local
+
+
+def test_nonrouting_local_response_is_canonical() -> None:
+    refusal = transport_refusal(_error(), "http://127.0.0.1:9887")
+    sink = Mock()
+    assert emit_local_refusal(refusal, sink)
+    assert sink.start.call_args.args[0] == 503
+    assert json.loads(sink.write.call_args.args[0])["error"]["code"] == "admission_backpressure"
+    assert build_local_backpressure_refusal("slot_lease_timeout", 0.1)[1][1] == ("Retry-After", "1")
+
+
+@pytest.mark.parametrize("routing", [False, True])
+def test_runtime_normalizes_before_respond_or_raise(routing: bool) -> None:
+    original = _error()
+    sink = SimpleNamespace(accepts_presend_errors=routing, start=Mock(), write=Mock())
+    runtime: Any = object.__new__(_RequestRuntime)
+    runtime.adapter = SimpleNamespace(config={"base_url": "http://127.0.0.1:9887"},
+        _read_presend_body=lambda _: original.response_body, _response_headers=lambda _: original.response_headers)
+    runtime.exchange = SimpleNamespace(sink=sink)
+    runtime.response = SimpleNamespace(status=429)
+    runtime._check = lambda: None
+    if routing:
+        with pytest.raises(RouteRefusal) as caught:
+            runtime.respond()
+        assert caught.value.status_code == 503
+        assert dict(caught.value.response_headers)["Retry-After"] == "7"
+    else:
+        runtime.respond()
+        assert sink.start.call_args.args[0] == 503
+        assert json.loads(sink.write.call_args.args[0])["error"]["upstream_code"] == "admission_overloaded"
+
+
+def test_successful_sink_keeps_empty_error_reason() -> None:
+    view = quarantine_sink_view(SimpleNamespace(status=200), "")
+    assert view.status == 200 and view.error_type() == ""

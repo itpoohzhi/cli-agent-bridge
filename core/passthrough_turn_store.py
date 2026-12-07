@@ -16,11 +16,11 @@ from types import MappingProxyType
 from typing import Any
 
 from core.backend_adapter import TurnResult
-from core.quarantine_outcome import QuarantineOutcome, apply_outcome, penalty_filter, refusal_view, terminal_outcome
+from core.quarantine_outcome import QuarantineOutcome, apply_outcome, penalty_filter, terminal_outcome
+from core.refusal_policy import quarantine_refusal_view, quarantine_sink_view
 from core.route_attempts import BRIDGE_OWNER, RouteRefusal, build_georouter_headers
 from core.turn_session_manager import MAX_TURN_TEXT_BYTES
 
-# Метка вида backend для passthrough-ходов (не имя модели и не эксплуатационный параметр).
 PASSTHROUGH_BACKEND_KIND = "passthrough"
 _SSE_DATA = b"data:"
 _SSE_DONE = b"[DONE]"
@@ -78,7 +78,7 @@ def flush_terminal(route: Any) -> None:
 def note_attempt_error(route: Any, backend: str, error: Any) -> Any:
     """RouteRefusal не из serve_passthrough (CLI pre-commit, AD-011) -> отложенный исход симметрично."""
     if isinstance(error, RouteRefusal) and getattr(route.handler, "_terminal_pending", None) is None:
-        view = refusal_view(error.status_code, error.response_headers)
+        view = quarantine_refusal_view(error)
         model_id, _ = _canonical_model_and_err(route.host, view, route.model_id)
         route.handler._terminal_pending = _penalty_outcome(route.handler, view, model_id, backend)
     return error
@@ -110,8 +110,8 @@ def record_outcome(handler: Any, host: Any, sink: Any, model_id: str, origin: tu
         _release_probe(handler, host, model_id, transport, reason)
         return
     _record_lease_result(lease, sink.status, error_type)
-    headers = error.response_headers if error is not None else getattr(sink, "response_headers", None)
-    outcome = _penalty_outcome(handler, refusal_view(sink.status, headers, error_type), model_id, transport)
+    view = quarantine_refusal_view(error, error_type) if error is not None else quarantine_sink_view(sink, error_type)
+    outcome = _penalty_outcome(handler, view, model_id, transport)
     if outcome is not None and getattr(handler, "_transport_attempt", None) is None:
         apply_outcome(host, outcome)  # вне _run_routes терминальный выход — сама попытка
     elif outcome is not None:

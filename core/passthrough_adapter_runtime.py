@@ -1,6 +1,5 @@
 """Одна физическая попытка passthrough с единственным владельцем cleanup."""
 
-# Legacy-порт адаптера и JSON-поля намеренно Any, без обратного импорта адаптера.
 # pyright: reportAny=false, reportExplicitAny=false
 from __future__ import annotations
 
@@ -13,7 +12,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import Any, NotRequired, Protocol, TypedDict, cast, final
+from typing import Any, Protocol, TypedDict, cast, final
 
 from core import defaults as D, passthrough_precommit
 from core.backend_adapter import PreSendTransientError
@@ -23,27 +22,26 @@ from core.nonstream_usage import internal_usage_injected
 from core.passthrough_abort_fsm import PassthroughAbortFSM, abort_socket_locked, fsm_enabled, pick_reopen_fn
 from core.passthrough_sliding_window import FLAG_PASSTHROUGH_SLIDING_WINDOW, open_sliding_deadline
 from core.passthrough_stream_options import (BoundedNegativeCache, model_scope_hash, prepare_stream_usage_body, should_retry_stream_options, strip_stream_options)
+from core.refusal_policy import emit_local_refusal, transport_refusal
 from core.route_attempts import RouteRefusal, evaluate_presend_candidate, failover_from_mapping
 from core.runtime_env import flag_enabled
 from core.slot_acquire import acquire_slot_cancellable
 from core.transport_credentials import credential_ready
 
-
 class ResponseSink(Protocol):
     """Структурный порт ответа, не зависящий от реализации адаптера."""
 
     def client_gone(self) -> bool: ...
+class _OptionalRequestOptions(TypedDict, total=False):
+    window: LivenessWindow | None
 
-
-class HandleRequestOptions(TypedDict):
+class HandleRequestOptions(_OptionalRequestOptions):
     """Прежние keyword-аргументы handle; неизвестные ключи отклоняет DTO."""
     path: str
     raw_body: bytes
     request: Mapping[str, Any]
     headers: Mapping[str, str]
     sink: ResponseSink
-    window: NotRequired[LivenessWindow | None]
-
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PassthroughRequest:
@@ -55,7 +53,6 @@ class PassthroughRequest:
     sink: ResponseSink
     window: LivenessWindow | None = None
 
-
 @dataclass(frozen=True, slots=True)
 class RuntimeOptions:
     """Порты прежних настроек, включая живую функцию флага фасада."""
@@ -64,7 +61,6 @@ class RuntimeOptions:
     deadlines_fn: Callable[..., tuple[float, float]] = request_deadlines
 
 
-# Оба catch-контракта обязательны; поля отказа задаёт только PreSendTransientError.
 class PassthroughRouteRefusal(RouteRefusal, PreSendTransientError):  # pyright: ignore[reportUnsafeMultipleInheritance]
     """Отдельный HTTP-отказ с совместимостью старого catch PreSendTransientError."""
 
@@ -212,7 +208,7 @@ class _RequestRuntime:
     def _is_timeout_error(self, error: BaseException) -> bool:
         deadline_passed, expired = time.monotonic() >= self.slide.deadline_s, (self.exchange.window is not None and self.exchange.window.expired())
         if fsm_enabled():
-            return self._fsm.classify_timeout(error, client_gone=self.exchange.sink.client_gone(), deadline_passed=deadline_passed, window_expired=expired)
+            return self._fsm.classify_timeout(error, client_gone=self.exchange.sink.client_gone(), deadline_passed=deadline_passed, window_expired=bool(expired))
         return bool(isinstance(error, TimeoutError) or self._aborted.is_set() or deadline_passed or expired)
 
     def _reopen_response(self) -> http.client.HTTPResponse:
@@ -257,14 +253,18 @@ class _RequestRuntime:
                 return
             request = self.exchange
         failover = failover_from_mapping(getattr(adapter, "config", None))
-        if not 200 <= response.status < 300 and getattr(request.sink, "accepts_presend_errors", False):
+        if not 200 <= response.status < 300:
             evaluation = evaluate_presend_candidate(response.status, lambda: adapter._read_presend_body(response), failover)
             if evaluation.body is not None:
                 body = evaluation.body
                 headers = tuple(adapter._response_headers(response)) + (("Content-Length", str(len(body))),)
                 self._check()
-                if evaluation.is_refusal:
-                    raise PassthroughRouteRefusal(response.status, headers, body)
+                refusal = transport_refusal(PassthroughRouteRefusal(response.status, headers, body), getattr(adapter, "base_url", None) or (getattr(adapter, "config", None) or {}).get("base_url"))
+                setattr(request.sink, "local_trusted", getattr(refusal, "local_trusted", False))
+                if (evaluation.is_refusal or refusal.status_code == 503) and getattr(request.sink, "accepts_presend_errors", False):
+                    raise refusal
+                if emit_local_refusal(refusal, request.sink):
+                    return
                 self.successful = adapter._emit_response(response, request.sink, (body, False))
                 return
         self.successful = adapter._respond(
