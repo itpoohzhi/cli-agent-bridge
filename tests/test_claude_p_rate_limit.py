@@ -62,10 +62,15 @@ def test_ordinary_error_and_nonquota(bridge: ModuleType) -> None:
     assert bridge.Handler._error_body(out) == {"message": "ordinary failure", "type": "claude_error", "code": 502}
 
 
-@pytest.mark.parametrize("reset,retry", [(1700000120, "120"), (1700000000, None)])
+@pytest.mark.parametrize("out,retry", [
+    (_out(1700000120), "120"), (_out(1700000000), None),
+    ({"result": {"api_error": "overloaded"}}, None),
+    ({"result": {"api_error_status": 429}}, None),
+])
 @pytest.mark.parametrize("stream", [False, True])
-def test_http_send_wire(bridge: ModuleType, reset: int, retry: str | None, stream: bool) -> None:
-    out = _out(reset)
+def test_http_send_wire(bridge: ModuleType, out: dict[str, Any], retry: str | None, stream: bool) -> None:
+    error = rate_limit_error_body(out)
+    assert error is not None and error["code"] == 429
 
     class Handler(bridge.Handler):
         def _run_once(self, *args: object) -> dict[str, Any]:
@@ -86,7 +91,8 @@ def test_http_send_wire(bridge: ModuleType, reset: int, retry: str | None, strea
     assert lines[0].startswith("HTTP/1.1 429")
     headers = dict(line.split(": ", 1) for line in lines[1:])
     assert headers.get("Retry-After") == retry
-    assert json.loads(body)["error"]["type"] == "rate_limit_error"
+    wire_error = json.loads(body)["error"]
+    assert wire_error["type"] == "rate_limit_error" and wire_error["code"] == 429
 
 
 @pytest.mark.parametrize("raw,expected", [
@@ -105,6 +111,12 @@ def test_nonmapping_result(result: object) -> None:
 
 
 @pytest.mark.parametrize("result,code", [
+    ({"api_error_status": 429}, ""),
+    ({"api_error": "usage_limit_reached"}, "usage_limit_reached"),
+    ({"api_error": "rate_limit_exceeded"}, "rate_limit_exceeded"),
+    ({"api_error": "overloaded"}, "overloaded"),
+    ({"api_error_params": {"rate_limit_info": {"status": "rejected"}}}, ""),
+    ({"is_error": False, "api_error_status": 429, "api_error": "usage_limit_reached"}, "usage_limit_reached"),
     ({"is_error": True, "api_error_status": 429, "api_error": ""}, ""),
     ({"is_error": True, "api_error": "rate_limit_exceeded"}, "rate_limit_exceeded"),
     ({"is_error": True, "api_error": "overloaded"}, "overloaded"),
@@ -116,7 +128,7 @@ def test_independent_quota_triggers(result: dict[str, Any], code: str) -> None:
 
 
 @pytest.mark.parametrize("result", [
-    {"is_error": False, "api_error_status": 429, "api_error": "usage_limit_reached"},
+    {}, {"is_error": False},
     {"is_error": True, "api_error_status": 500, "api_error": "other_error",
      "api_error_params": {"rate_limit_info": {"status": "allowed"}}},
 ])

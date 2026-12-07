@@ -38,8 +38,6 @@ def parse_claude_rate_limit(out: Mapping[str, Any], *, now_epoch: float | None =
     info = params.get("rate_limit_info") if isinstance(params, Mapping) else None
     info = info if isinstance(info, Mapping) else {}
     code = str(res.get("api_error") or "")
-    if not (res.get("is_error") is True or info):
-        return None
     if not (res.get("api_error_status") == 429 or code in {
         "usage_limit_reached", "rate_limit_exceeded", "overloaded",
     } or info.get("status") == "rejected"):
