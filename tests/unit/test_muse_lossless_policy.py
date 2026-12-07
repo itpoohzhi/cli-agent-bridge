@@ -6,6 +6,13 @@ import importlib
 import json
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    # muse_runtime is loaded via the bridge's dynamic sys.path below.
+    from muse_runtime.lossless_policy import (  # type: ignore[import-not-found]  # pyright: ignore[reportMissingImports]
+        MusePromptDecision,
+    )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MUSE_DIR = REPO_ROOT / "bridges" / "muse-bridge"
@@ -30,6 +37,24 @@ def _make_long_conversation(n_turns: int = 40) -> list[dict[str, str]]:
     return msgs
 
 
+def _evaluate_policy(
+    msgs: list[dict[str, str]], limit: int, target: int, env: dict[str, str]
+) -> MusePromptDecision:
+    return evaluate_muse_prompt_policy(
+        msgs,
+        limit=limit,
+        target=target,
+        tools=None,
+        tool_choice=None,
+        raw_tools=None,
+        prune_fn=_prune_messages,
+        assemble_fn=_assemble_prompt,
+        estimate_fn=_estimate_tokens,
+        redact_fn=lambda s: s,
+        env=env,
+    )
+
+
 def test_context_pruner_loc_untouched_at_277() -> None:
     loc = len((MUSE_DIR / "muse_runtime" / "context_pruner.py").read_text(encoding="utf-8").splitlines())
     assert loc == 277
@@ -42,43 +67,27 @@ def test_default_flags_fail_closed_413_and_legacy_kill_switch() -> None:
 
     msgs = _make_long_conversation(40)
     # Default lossless mode refuses oversized conversation fail-closed with 413
-    dec_default = evaluate_muse_prompt_policy(
-        msgs,
-        limit=2000,
-        target=1600,
-        tools=None,
-        tool_choice=None,
-        raw_tools=None,
-        prune_fn=_prune_messages,
-        assemble_fn=_assemble_prompt,
-        estimate_fn=_estimate_tokens,
-        redact_fn=lambda s: s,
-        env={},
-    )
+    dec_default = _evaluate_policy(msgs, 2000, 1600, {})
     assert dec_default.ok is False
     assert dec_default.http_status == 413
     assert dec_default.log_reason == "refused_lossless"
 
     # Mandatory refusal returns fail-closed HTTP 413 by default
     huge_mandatory = [{"role": "system", "content": "A" * 15_000}, {"role": "user", "content": "hi"}]
-    refused_413 = evaluate_muse_prompt_policy(
-        huge_mandatory,
-        limit=100,
-        target=80,
-        tools=None,
-        tool_choice=None,
-        raw_tools=None,
-        prune_fn=_prune_messages,
-        assemble_fn=_assemble_prompt,
-        estimate_fn=_estimate_tokens,
-        redact_fn=lambda s: s,
-        env={},
-    )
+    refused_413 = _evaluate_policy(huge_mandatory, 100, 80, {})
     assert refused_413.ok is False
     assert refused_413.http_status == 413
     assert refused_413.error_body is not None
-    assert refused_413.error_body["error"]["code"] == "prompt_too_large"  # type: ignore[index]
+    error = refused_413.error_body["error"]
+    assert error["code"] == "context_length_exceeded"
+    assert "Prompt is too long: exceeds the context window" in error["message"]
+    assert error["x_bridge_loss"]["truncated"] is False
+    assert isinstance(error["x_bridge_loss"]["truncated"], bool)
 
+
+async def test_legacy_kill_switch_restores_prune_retry_and_502() -> None:
+    msgs = _make_long_conversation(40)
+    huge_mandatory = [{"role": "system", "content": "A" * 15_000}, {"role": "user", "content": "hi"}]
     # Explicit kill-switch restores legacy proactive prune, reactive retry, and HTTP 502
     legacy_env = {
         "MUSE_BRIDGE_LOSSLESS_ENABLED": "false",
@@ -89,36 +98,12 @@ def test_default_flags_fail_closed_413_and_legacy_kill_switch() -> None:
     assert legacy_mode.value == "legacy_502"
     assert allow_reactive_prune_retry(legacy_env) is True
 
-    dec = evaluate_muse_prompt_policy(
-        msgs,
-        limit=2000,
-        target=1600,
-        tools=None,
-        tool_choice=None,
-        raw_tools=None,
-        prune_fn=_prune_messages,
-        assemble_fn=_assemble_prompt,
-        estimate_fn=_estimate_tokens,
-        redact_fn=lambda s: s,
-        env=legacy_env,
-    )
+    dec = _evaluate_policy(msgs, 2000, 1600, legacy_env)
     assert dec.ok is True
     assert dec.log_reason == "proactive_prune"
     assert dec.prune_result.msgs_dropped > 0
 
-    refused = evaluate_muse_prompt_policy(
-        huge_mandatory,
-        limit=100,
-        target=80,
-        tools=None,
-        tool_choice=None,
-        raw_tools=None,
-        prune_fn=_prune_messages,
-        assemble_fn=_assemble_prompt,
-        estimate_fn=_estimate_tokens,
-        redact_fn=lambda s: s,
-        env=legacy_env,
-    )
+    refused = _evaluate_policy(huge_mandatory, 100, 80, legacy_env)
     assert refused.ok is False
     assert refused.http_status == 502
     assert refused.error_body is not None
@@ -131,19 +116,7 @@ def test_lossless_kill_switch_disables_proactive_prune_and_reactive_retry() -> N
     msgs = _make_long_conversation(10)
 
     # Fits within limit -> full prompt delivered with 0 dropped messages
-    ok_dec = evaluate_muse_prompt_policy(
-        msgs,
-        limit=50_000,
-        target=40_000,
-        tools=None,
-        tool_choice=None,
-        raw_tools=None,
-        prune_fn=_prune_messages,
-        assemble_fn=_assemble_prompt,
-        estimate_fn=_estimate_tokens,
-        redact_fn=lambda s: s,
-        env=env,
-    )
+    ok_dec = _evaluate_policy(msgs, 50_000, 40_000, env)
     assert ok_dec.ok is True
     assert ok_dec.log_reason == ""
     assert ok_dec.prune_result.msgs_dropped == 0
@@ -151,64 +124,32 @@ def test_lossless_kill_switch_disables_proactive_prune_and_reactive_retry() -> N
         assert f"MK_{i:02d}" in ok_dec.prompt
 
     # Exceeds limit -> fail-closed refused (0 silent pruning!); defaults to 413 unless kill-switched to legacy_502
-    ref_default = evaluate_muse_prompt_policy(
-        msgs,
-        limit=500,
-        target=400,
-        tools=None,
-        tool_choice=None,
-        raw_tools=None,
-        prune_fn=_prune_messages,
-        assemble_fn=_assemble_prompt,
-        estimate_fn=_estimate_tokens,
-        redact_fn=lambda s: s,
-        env=env,
-    )
+    ref_default = _evaluate_policy(msgs, 500, 400, env)
     assert ref_default.ok is False
     assert ref_default.http_status == 413
     assert ref_default.log_reason == "refused_lossless"
 
-    ref_502 = evaluate_muse_prompt_policy(
-        msgs,
-        limit=500,
-        target=400,
-        tools=None,
-        tool_choice=None,
-        raw_tools=None,
-        prune_fn=_prune_messages,
-        assemble_fn=_assemble_prompt,
-        estimate_fn=_estimate_tokens,
-        redact_fn=lambda s: s,
-        env={**env, "MUSE_BRIDGE_REFUSE_STATUS_MODE": "legacy_502"},
-    )
+    ref_502 = _evaluate_policy(msgs, 500, 400, {**env, "MUSE_BRIDGE_REFUSE_STATUS_MODE": "legacy_502"})
     assert ref_502.ok is False
     assert ref_502.http_status == 502
     assert ref_502.log_reason == "refused_lossless"
 
 
-def test_decoupled_opt_in_413_returns_prompt_too_large_and_redacted_receipt() -> None:
+def test_decoupled_opt_in_413_returns_context_length_exceeded_and_redacted_receipt() -> None:
     env = {
         "MUSE_BRIDGE_LOSSLESS_ENABLED": "true",
         "MUSE_BRIDGE_REFUSE_STATUS_MODE": "413",
     }
     msgs = [{"role": "user", "content": "SECRET_MUSE_TOKEN_777 " + ("Z" * 9_000)}]
-    ref_413 = evaluate_muse_prompt_policy(
-        msgs,
-        limit=500,
-        target=400,
-        tools=None,
-        tool_choice=None,
-        raw_tools=None,
-        prune_fn=_prune_messages,
-        assemble_fn=_assemble_prompt,
-        estimate_fn=_estimate_tokens,
-        redact_fn=lambda s: s,
-        env=env,
-    )
+    ref_413 = _evaluate_policy(msgs, 500, 400, env)
     assert ref_413.ok is False
     assert ref_413.http_status == 413
     assert ref_413.error_body is not None
     serialized = json.dumps(ref_413.error_body)
     assert "SECRET_MUSE_TOKEN_777" not in serialized
-    assert ref_413.error_body["error"]["code"] == "prompt_too_large"  # type: ignore[index]
+    error = ref_413.error_body["error"]
+    assert error["code"] == "context_length_exceeded"
+    assert "Prompt is too long: exceeds the context window" in error["message"]
+    assert error["x_bridge_loss"]["truncated"] is False
+    assert isinstance(error["x_bridge_loss"]["truncated"], bool)
     assert "x_bridge_loss" in ref_413.error_body["error"]  # type: ignore[operator]

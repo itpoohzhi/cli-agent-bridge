@@ -7,12 +7,13 @@ import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[3])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from core.context_overflow_wire import build_context_overflow_from_receipt  # noqa: E402
 from core.lossless_contracts import (  # noqa: E402
     RefuseStatusMode,
     build_loss_receipt,
@@ -65,20 +66,14 @@ def _build_refused_response(
         chunk_count=1,
         chunk_index=0,
         digest_mode=digest_mode,
+        truncated=False,
     )
     if mode is RefuseStatusMode.FAIL_CLOSED_413:
-        return (
-            413,
-            {
-                "error": {
-                    "message": redact_fn(err_msg),
-                    "detail": redact_fn(detail)[:500],
-                    "type": "invalid_request_error",
-                    "code": "prompt_too_large",
-                    "x_bridge_loss": receipt.to_wire_dict(),
-                }
-            },
-        )
+        status, body = build_context_overflow_from_receipt(receipt)
+        error = cast(dict[str, object], body["error"])
+        error["message"] = f"{error['message']}: {redact_fn(err_msg)}"
+        error["detail"] = redact_fn(detail)[:500]
+        return status, body
     return (
         502,
         {

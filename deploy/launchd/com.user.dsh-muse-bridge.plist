@@ -8,8 +8,12 @@
 		<string>180</string>
 		<key>HOME</key>
 		<string>/Users/aazhiry1</string>
+		<key>MUSE_BRIDGE_LOSSLESS_ENABLED</key>
+		<string>true</string>
 		<key>MUSE_BRIDGE_MAX_CONCURRENT</key>
 		<string>128</string>
+		<key>MUSE_BRIDGE_REFUSE_STATUS_MODE</key>
+		<string>413</string>
 		<key>PATH</key>
 		<string>/Users/aazhiry1/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
 	</dict>

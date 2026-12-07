@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """OpenAI-совместимый мост к CLI `claude -p` (Claude Code).
-Один запрос = один stream-json ход; протокол только из core (AD-002).
-Reasoning нормализуется всегда; теги инструментов в OFF+TEXT буквальны,
-в EMULATE/FORBID/OFF+ERROR — fail-closed без result-fallback (AD-004/005).
+Один запрос = один stream-json ход; протокол только из core (AD-002). Reasoning нормализуется всегда;
+теги инструментов в OFF+TEXT буквальны, в EMULATE/FORBID/OFF+ERROR — fail-closed без result-fallback (AD-004/005).
 Вложения: изоляция 0700/0600, Read через --add-dir, cleanup после reap (AD-003).
 """
 
@@ -45,6 +44,7 @@ from core.claude_session import (  # noqa: E402
     NO_PERSISTENCE_FLAG, SessionConfig, SessionMode, SessionPlan, SessionStore,
     assert_zero_canon_argv_safe, build_session_argv, is_session_reuse_allowed_profile,
 )
+from core.context_overflow_wire import build_context_overflow_wire  # noqa: E402
 from core.http_accept import load_admission_idle_config  # noqa: E402
 from core.http_server_error import handle_accept_error  # noqa: E402
 from core.log_redaction import redact_log_text  # noqa: E402
@@ -83,7 +83,6 @@ try:
     )
 except ImportError as exc:
     # Fail-closed (AD-002): без согласованного core мост не запускается;
-    # встроенной запасной копии парсера не существует.
     sys.stderr.write(
         "claude-p-bridge: core.tool_emulation is required "
         f"(repo root {_REPO_ROOT}): {exc}\n"
@@ -853,7 +852,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def _dispatch(self, req: dict) -> None:
         """Валидация до SSE-заголовков и spawn (модель, картинки, лимит prompt), затем ответ."""
-        # Идентичность чата — для лога/корреляции; невалидный ключ — как без ключа (без 400).
         extra_body = req.get("extra_body")
         chat = resolve_chat_key(req, self.headers, extra_body if isinstance(extra_body, dict) else None)
         if chat.keyed:
@@ -869,10 +867,12 @@ class Handler(BaseHTTPRequestHandler):
                                        "type": "invalid_request_error"}})
             return
         prep = self._prepare(req, images)  # AD-006: лимит prompt -> 413 до SSE и spawn, без усечения
-        cap_err = prepare_prompt_with_cap(prep[0], PromptBudgetConfig.from_env()).error_body
-        self._prep = None if cap_err else prep
-        if cap_err:
-            self._send(413, cap_err)
+        prepared = prepare_prompt_with_cap(prep[0], PromptBudgetConfig.from_env())
+        self._prep = None if prepared.exceeded else prep
+        if prepared.exceeded:
+            self._send(*build_context_overflow_wire(
+                detail=f"prompt is {prepared.byte_length} bytes, exceeds limit {prepared.max_prompt_bytes} bytes",
+                prompt_raw=prep[0].encode("utf-8"), reason="claude_prompt_exceeds_limit"))
         elif req.get("stream"):
             self._serve_sse(req, chat)
         else:

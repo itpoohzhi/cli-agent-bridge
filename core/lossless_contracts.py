@@ -111,6 +111,7 @@ class LossReceipt:
     chunk_index: int
     digest_mode: str
     prompt_digest: str
+    truncated: bool = False
 
     def to_wire_dict(self) -> dict[str, object]:
         """Serialize strictly allow-listed metadata for x_bridge_loss."""
@@ -124,6 +125,7 @@ class LossReceipt:
             "chunk_index": self.chunk_index,
             "digest_mode": self.digest_mode,
             "prompt_digest": self.prompt_digest,
+            "truncated": self.truncated,
         }
 
 
@@ -252,6 +254,7 @@ def build_loss_receipt(
     chunk_index: int = 0,
     digest_mode: str = DEFAULT_DIGEST_MODE,
     salt: bytes | None = None,
+    truncated: bool = False,
 ) -> LossReceipt:
     """Create a THREAT-001 redacted LossReceipt with zero raw prompt bytes."""
     mode = _parse_digest_mode(digest_mode)
@@ -269,4 +272,5 @@ def build_loss_receipt(
         chunk_index=max(0, chunk_index),
         digest_mode=mode,
         prompt_digest=digest,
+        truncated=bool(truncated),
     )

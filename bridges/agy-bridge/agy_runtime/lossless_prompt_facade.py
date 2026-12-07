@@ -11,6 +11,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from core.context_overflow_wire import build_context_overflow_from_receipt
 from core.lossless_chunk_framing import iter_framed_ndjson_frames
 from core.lossless_chunker import ChunkLimitExceededError
 from core.lossless_contracts import LosslessLimits, LossReceipt, build_loss_receipt, resolve_lossless_limits
@@ -38,14 +39,14 @@ class LosslessRejectionError(ClientCompactionRequired):
         Exception.__init__(self, f"lossless_rejected:{receipt.reason}")
         self.http_status: int = receipt.http_status
         self.receipt: LossReceipt = receipt
-        code = "prompt_too_large" if receipt.http_status == 413 else "context_length_exceeded"
-        msg = f"Lossless delivery refused ({receipt.reason}): prompt_bytes={receipt.prompt_bytes}, chunks={receipt.chunk_count}"
-        self.body: dict[str, object] = {
-            "error": {
-                "type": "invalid_request_error", "code": code, "param": "messages",
-                "x_reason": receipt.reason, "message": msg, "x_bridge_loss": receipt.to_wire_dict(),
-            }
-        }
+        _, self.body = build_context_overflow_from_receipt(
+            receipt,
+            detail=(
+                f"Lossless delivery refused ({receipt.reason}): "
+                f"prompt_bytes={receipt.prompt_bytes}, chunks={receipt.chunk_count}"
+            ),
+            extra_error_fields={"param": "messages", "x_reason": receipt.reason},
+        )
 
 
 @dataclass(frozen=True)

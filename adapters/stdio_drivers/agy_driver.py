@@ -9,6 +9,8 @@ from dataclasses import asdict, replace
 from typing import ClassVar, SupportsFloat, cast, override
 
 from core.cli_turn_flags import format_print_timeout
+from core.context_overflow_wire import OVERFLOW_ERROR_CODE, OVERFLOW_MESSAGE_PREFIX
+from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES
 from core.resident_identity import ResidentRequestError
 
 from adapters.stdio_drivers.agy_config import (
@@ -121,7 +123,17 @@ class AgyStreamJsonDriver(StreamJsonDriver):
         for key, value in (turn_context or {}).items():
             if key not in _INTERNAL_CTX_KEYS and key not in payload:
                 payload[key] = value
-        return encode_json_bytes(payload) + b"\n"
+        frame = encode_json_bytes(payload) + b"\n"
+        if len(frame) > HARD_FRAME_CLAMP_BYTES:
+            raise ResidentRequestError(
+                http_status=413,
+                code=OVERFLOW_ERROR_CODE,
+                message=(
+                    f"{OVERFLOW_MESSAGE_PREFIX}: resident single-line stdin frame "
+                    f"({len(frame)} B) exceeds HARD_FRAME_CLAMP_BYTES ({HARD_FRAME_CLAMP_BYTES} B)"
+                ),
+            )
+        return frame
 
     @override
     def decode_line(self, raw_line: str) -> DecodedChunk | None:
