@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Final
@@ -31,6 +32,7 @@ class UsageUpdate:
     source: str = ""
     scope: UsageScope = UsageScope.TURN_SNAPSHOT
     rejection_reason: str | None = None
+    total_credits: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +45,7 @@ class TurnUsage:
     cache_creation_tokens: int | None = None
     reasoning_tokens: int | None = None
     source: str = ""
+    total_credits: float | None = None
 
     @property
     def total_tokens(self) -> int:
@@ -137,6 +140,13 @@ def _soften_cache_creation(update: UsageUpdate) -> UsageUpdate | None:
     return replace(update, cache_creation_tokens=None)
 
 
+def _validate_credits(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    credits = float(value)
+    return credits if math.isfinite(credits) and credits >= 0.0 else None
+
+
 def normalize_usage_update(update: UsageUpdate) -> NormalizeResult:
     """Validate and normalize a raw UsageUpdate into canonical TurnUsage."""
     if update.rejection_reason:
@@ -165,6 +175,7 @@ def normalize_usage_update(update: UsageUpdate) -> NormalizeResult:
             cache_creation_tokens=update.cache_creation_tokens,
             reasoning_tokens=update.reasoning_tokens,
             source=update.source,
+            total_credits=_validate_credits(update.total_credits),
         ),
         None,
         advisory,

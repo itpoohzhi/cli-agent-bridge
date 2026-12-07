@@ -189,6 +189,8 @@ class TelemetryHooksMixin:
         """Токены из usage-блока ответа бэкенда (input/output/cache_read/reasoning/usage_present)."""
         updates = telemetry_usage_updates(usage)
         if not updates.get("usage_present") and (self._req_meta or {}).get("usage_present") is True:
+            if "total_credits" in updates:
+                self._telemetry_meta(total_credits=updates["total_credits"])
             return
         if updates.get("usage_present") and isinstance(self._req_meta, dict):
             self._req_meta.pop("usage_missing_reason", None)

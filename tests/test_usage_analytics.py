@@ -229,3 +229,20 @@ def test_usage_missing_reasons_summary() -> None:
     ]
     assert aggregate_records(records)["summary"]["usage_missing_reasons"] == {"no_usage": 2, "parse_error": 1}
     assert aggregate_records([])["summary"]["usage_missing_reasons"] == {}
+
+
+def test_total_credits_aggregation_across_dimensions() -> None:
+    records: list[dict[str, Any]] = [
+        {"ts": "2026-12-07T10:00:00Z", "model": "minimax-m4", "backend_id": "qoder-acp", "route": "cli",
+         "subagent_role": "panel", "prompt_tokens": 0, "completion_tokens": 0, "usage_present": False, "total_credits": 0.4195},
+        {"ts": "2026-12-07T11:00:00Z", "model": "minimax-m4", "backend_id": "qoder-acp", "route": "cli",
+         "subagent_role": "panel", "prompt_tokens": 0, "completion_tokens": 0, "usage_present": False, "total_credits": 0.0256},
+        {"ts": "2026-12-07T12:00:00Z", "model": "gpt-5", "backend_id": "codex", "route": "cli",
+         "subagent_role": "coder", "prompt_tokens": 100, "completion_tokens": 20, "usage_present": True, "total_credits": None},
+    ]
+    report = aggregate_records(records)
+    assert report["summary"]["total_credits"] == pytest.approx(0.4451)
+    assert {r["model"]: r["total_credits"] for r in report["by_model"]} == {"minimax-m4": pytest.approx(0.4451), "gpt-5": 0.0}
+    assert {r["subagent_role"]: r["total_credits"] for r in report["by_role"]} == {"panel": pytest.approx(0.4451), "coder": 0.0}
+    assert report["by_day"][0]["total_credits"] == pytest.approx(0.4451)
+    assert {r["backend_id"]: r["total_credits"] for r in report["by_route"]} == {"qoder-acp": pytest.approx(0.4451), "codex": 0.0}

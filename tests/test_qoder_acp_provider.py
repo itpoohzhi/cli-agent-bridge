@@ -15,6 +15,7 @@ except ModuleNotFoundError:
 
 from adapters import ADAPTER_KINDS
 from adapters.stdio_drivers import QoderAcpDriver
+from adapters.stdio_drivers.opencode_driver import OpenCodeDecodedChunk
 from adapters.stdio_resident_adapter import _PROTOCOLS
 from core.provider_manifest import load_schema, validate_manifest
 from core.session_plane.capabilities import DEFAULT_CAPABILITIES
@@ -115,6 +116,7 @@ def test_permission_default_deny():
         "jsonrpc": "2.0", "id": 42, "method": "session/request_permission",
         "params": {"options": [{"optionId": "allow", "kind": "allow_always"}]},
     }))
+    assert isinstance(chunk, OpenCodeDecodedChunk) and chunk.reply_bytes is not None
     assert json.loads(chunk.reply_bytes) == {
         "jsonrpc": "2.0", "id": 42, "result": {"outcome": {"outcome": "cancelled"}},
     }
@@ -143,7 +145,7 @@ def test_manifest_and_capabilities():
     assert caps.supports_warm_zero_canon and caps.supports_logical_context_reset
     assert caps.max_slots == 4
     assert doc["models_overrides"]["qwen4-max"]["route_weight"] == 0
-    assert doc["models_overrides"]["minimax-m4"]["quorum_eligible"] is True
+    assert "quorum_eligible" not in doc["models_overrides"]["minimax-m4"]
 
 
 import json  # noqa: E402,F811
@@ -367,7 +369,26 @@ def test_qoder_usage_falls_back_to_quota():
     frame = _result_frame({"usage": {"inputTokens": 0, "outputTokens": 0}, "_meta": meta})
     chunk = drv.decode_line(frame)
     assert chunk.usage is not None and chunk.usage.input_tokens == 11
+    assert chunk.total_credits == 0.5
+    assert chunk.usage.total_credits == 0.5
     assert drv._last_quota["total_credits"] == 0.5
+
+
+def test_qoder_credits_zero_tokens_and_session_delta():
+    drv, handle = _qoder_driver(), _ScriptedHandle(generation=1)
+    assert drv.prepare_turn(handle, _CTX)
+    c1 = drv.decode_line(_result_frame({"usage": {"inputTokens": 0, "outputTokens": 0}, "_meta": {"quota": {"total_credits": 0.25}}}))
+    assert c1.total_credits == 0.25
+    assert c1.usage is not None and c1.usage.total_credits == 0.25
+    # Reused ACP session reports cumulative quota; driver emits per-turn delta
+    assert drv.prepare_turn(handle, _CTX)
+    c2 = drv.decode_line(_result_frame({"_meta": {"quota": {"total_credits": 0.40}}}))
+    assert c2.usage is None
+    assert c2.total_credits == pytest.approx(0.15)
+    # New ACP session resets baseline
+    assert drv.prepare_turn(handle, {**_CTX, "new_thread": True})
+    c3 = drv.decode_line(_result_frame({"_meta": {"quota": {"total_credits": 0.12}}}))
+    assert c3.total_credits == pytest.approx(0.12)
 
 
 def test_qoder_provider_scope_registered():

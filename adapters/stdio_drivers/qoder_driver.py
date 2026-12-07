@@ -6,11 +6,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -78,6 +79,7 @@ class QoderAcpDriver(AcpDriver):
         self._acp = OpenCodeAcpDriver(config)
         self._turn_local = threading.local()
         self._sessions: dict[tuple[int, int | None], _QoderSessionState] = {}
+        self._session_credits: dict[str, float] = {}
         self._sessions_lock = threading.Lock()
 
     @property
@@ -177,7 +179,28 @@ class QoderAcpDriver(AcpDriver):
 
     def _evict_session(self, handle: Any) -> None:
         with self._sessions_lock:
-            self._sessions.pop(self._session_key(handle), None)
+            state = self._sessions.pop(self._session_key(handle), None)
+            if state is not None:
+                self._session_credits.pop(state.session_id, None)
+
+    def _record_turn_credits(self, quota: Mapping[str, Any]) -> float | None:
+        raw = quota.get("total_credits")
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        total = float(raw)
+        if not math.isfinite(total) or total < 0.0:
+            return None
+        sid = self.active_session_id
+        if not sid:
+            return total
+        with self._sessions_lock:
+            prev = self._session_credits.get(sid, 0.0)
+            delta = round(total - prev, 10) if total >= prev else total
+            self._session_credits.pop(sid, None)
+            self._session_credits[sid] = total
+            while len(self._session_credits) > _MAX_CACHED_SESSIONS:
+                self._session_credits.pop(next(iter(self._session_credits)))
+        return delta
 
     def _store_session(self, handle: Any, state: _QoderSessionState) -> None:
         key = self._session_key(handle)
@@ -330,7 +353,7 @@ class QoderAcpDriver(AcpDriver):
     def is_tool_stop(self, raw_line: str, decoded: DecodedChunk | None) -> bool:
         return self._acp.is_tool_stop(raw_line, decoded)
 
-    def decode_line(self, line: str | bytes) -> DecodedChunk:
+    def decode_line(self, line: str | bytes) -> DecodedChunk | None:
         parsed = self._parse_frame(line)
         if parsed is not None and parsed.get("method") == "session/request_permission":
             # ACP cancellation denies permission without trusting supplied options.
@@ -352,6 +375,11 @@ class QoderAcpDriver(AcpDriver):
                 meta = result.get("_meta")
                 if isinstance(meta, dict) and isinstance(meta.get("quota"), dict):
                     self._last_quota = dict(meta["quota"])
+                    turn_credits = self._record_turn_credits(self._last_quota)
+                    if turn_credits is not None:
+                        chunk.total_credits = turn_credits
+                        if chunk.usage is not None:
+                            chunk.usage = replace(chunk.usage, total_credits=turn_credits)
                     _LOG.debug("qoder quota total_credits=%s", self._last_quota.get("total_credits"))
         return chunk
 

@@ -20,6 +20,7 @@ from core.usage_event_fields import (  # noqa: F401
     _resolve_usage_source,
     _total_tokens,
     extract_cache_creation,
+    extract_total_credits,
     finalize_event_usage,
 )
 
@@ -93,6 +94,8 @@ def normalize_usage_fields(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         }
     counters = _extract_raw_counters(raw)
     prompt, completion, cached, reasoning, _total, cache_creation = counters
+    credits = extract_total_credits(raw.get("total_credits"))
+    extra = {"total_credits": credits} if credits is not None else {}
     has_positive = any(_is_positive(value) for value in counters)
     explicit_false = raw.get("usage_present") is False
     if explicit_false or not has_positive:
@@ -101,13 +104,13 @@ def normalize_usage_fields(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         return {
             "input_tokens": None, "output_tokens": None, "cache_read_tokens": None,
             "reasoning_tokens": None, "cache_creation_tokens": None, "usage_present": False,
-            "usage_source": None, "usage_missing_reason": reason,
+            "usage_source": None, "usage_missing_reason": reason, **extra,
         }
     source = _resolve_usage_source(raw.get("usage_source")) or _resolve_usage_source(raw.get("source")) or "upstream_report"
     return {
         "input_tokens": prompt, "output_tokens": completion, "cache_read_tokens": cached,
         "reasoning_tokens": reasoning, "cache_creation_tokens": cache_creation, "usage_present": True,
-        "usage_source": source, "usage_missing_reason": None,
+        "usage_source": source, "usage_missing_reason": None, **extra,
     }
 
 
@@ -118,6 +121,8 @@ def _merge_turn_usage_fields(enriched: dict[str, Any], turn_usage: Any) -> None:
         value = getattr(turn_usage, attr, None)
         if value is not None:
             enriched[key] = value
+    if (credits := extract_total_credits(getattr(turn_usage, "total_credits", None))) is not None:
+        enriched["total_credits"] = credits
 
 
 def _resolve_turn_source(enriched: Mapping[str, Any], turn_usage: Any) -> str:
@@ -131,6 +136,11 @@ def enrich_turn_usage_dict(base_usage: Mapping[str, Any], turn_usage: Any) -> di
     """Копия базового usage хода, дополненная полями TurnUsage (None не перезаписывает базу); без воскрешения нулей."""
     enriched = dict(base_usage)
     _merge_turn_usage_fields(enriched, turn_usage)
+    if "total_credits" in enriched:
+        if (credits := extract_total_credits(enriched.get("total_credits"))) is not None:
+            enriched["total_credits"] = credits
+        else:
+            enriched.pop("total_credits", None)
     counters = tuple(enriched.get(key) for key in _COUNTER_KEYS)
     has_positive = any(_is_positive(value) for value in counters)
     explicit_false = turn_usage is None and enriched.get("usage_present") is False
@@ -155,6 +165,8 @@ def telemetry_usage_updates(usage: Mapping[str, Any] | None) -> dict[str, Any]:
     reported_total = usage.get("total_tokens")
     if fields["usage_present"] and _is_counter(reported_total) and reported_total > 0:
         updates["total_tokens"] = reported_total
+    if (credits := fields.get("total_credits")) is not None:
+        updates["total_credits"] = credits
     updates["usage_present"] = bool(fields["usage_present"])
     updates["usage_source"] = fields["usage_source"]
     updates["usage_missing_reason"] = fields["usage_missing_reason"]

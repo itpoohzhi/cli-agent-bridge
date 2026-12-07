@@ -23,7 +23,7 @@ SCHEMA = (
     "usage_source VARCHAR, usage_missing_reason VARCHAR, cache_creation_tokens INTEGER, "
     "turn_id VARCHAR, canon_version VARCHAR, history_digest_prefix VARCHAR, "
     "fallback_count INTEGER, retry_count INTEGER, hash_mismatch_count INTEGER, bridge_source VARCHAR, "
-    "effort VARCHAR, account_id VARCHAR, plan VARCHAR"
+    "effort VARCHAR, account_id VARCHAR, plan VARCHAR, total_credits DOUBLE"
 )
 COLUMNS: tuple[tuple[str, str], ...] = tuple((n, t) for n, t in (part.split() for part in SCHEMA.split(", ")))
 NAMES = tuple(name for name, _ in COLUMNS)
@@ -44,6 +44,7 @@ MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("effort", "VARCHAR"),
     ("account_id", "VARCHAR"),
     ("plan", "VARCHAR"),
+    ("total_credits", "DOUBLE"),
 )
 _OK = "(status_code >= 200 AND status_code < 400)"
 _Q = "quantile_cont({}, {})"
@@ -70,6 +71,7 @@ _E = {  # SQL-выражения агрегатов; одни и те же дл�
         for t in (
             "prompt_tokens", "completion_tokens", "cached_tokens", "reasoning_tokens",
             "cache_creation_tokens", "total_tokens", "fallback_count", "retry_count", "hash_mismatch_count",
+            "total_credits",
         )
     },
 }
@@ -77,13 +79,13 @@ SUMMARY_COLS = (
     "total_requests ok_requests error_requests stream_requests subagent_requests interactive_requests usage_present_requests "
     "avg_queue_ms avg_ttfb_ms p50_ttfb_ms p95_ttfb_ms p99_ttfb_ms avg_total_ms p50_total_ms p95_total_ms "
     "p99_total_ms max_total_ms prompt_tokens completion_tokens cached_tokens reasoning_tokens cache_creation_tokens total_tokens "
-    "fallback_count retry_count hash_mismatch_count total_response_bytes"
+    "total_credits fallback_count retry_count hash_mismatch_count total_response_bytes"
 ).split()
-MODEL_COLS = "outbound_target egress_proxy requests ok_requests error_requests avg_ttfb_ms p50_total_ms p95_total_ms avg_total_ms max_total_ms prompt_tokens completion_tokens cached_tokens reasoning_tokens cache_creation_tokens total_tokens".split()
-BACKEND_COLS = "requests ok_requests error_requests avg_ttfb_ms p50_total_ms p95_total_ms avg_total_ms max_total_ms total_tokens".split()
-CLIENT_COLS = "requests ok_requests error_requests avg_total_ms total_tokens reasoning_tokens last_seen_ts".split()
-HOUR_COLS = "requests ok_requests error_requests total_tokens cache_creation_tokens avg_total_ms".split()
-ROLE_COLS = "requests ok_requests error_requests prompt_tokens completion_tokens cached_tokens reasoning_tokens cache_creation_tokens total_tokens avg_total_ms".split()
+MODEL_COLS = "outbound_target egress_proxy requests ok_requests error_requests avg_ttfb_ms p50_total_ms p95_total_ms avg_total_ms max_total_ms prompt_tokens completion_tokens cached_tokens reasoning_tokens cache_creation_tokens total_tokens total_credits".split()
+BACKEND_COLS = "requests ok_requests error_requests avg_ttfb_ms p50_total_ms p95_total_ms avg_total_ms max_total_ms total_tokens total_credits".split()
+CLIENT_COLS = "requests ok_requests error_requests avg_total_ms total_tokens reasoning_tokens total_credits last_seen_ts".split()
+HOUR_COLS = "requests ok_requests error_requests total_tokens cache_creation_tokens total_credits avg_total_ms".split()
+ROLE_COLS = "requests ok_requests error_requests prompt_tokens completion_tokens cached_tokens reasoning_tokens cache_creation_tokens total_tokens total_credits avg_total_ms".split()
 DAY_COLS = ROLE_COLS
 
 
@@ -251,7 +253,10 @@ def add_aliases(row: dict[str, Any]) -> dict[str, Any]:
 
 def clean_row(row: dict[str, Any], rate: bool = False) -> dict[str, Any]:
     """Ответ SQL -> скаляры с округлением и алиасами; для агрегатов — ещё и ok_rate_pct."""
-    out = {key: round(value, 2) if isinstance(value, float) else value for key, value in row.items()}
+    out = {
+        key: round(value, 6 if key == "total_credits" else 2) if isinstance(value, float) else value
+        for key, value in row.items()
+    }
     if rate:
         total = as_int(first_truthy(out.get("requests"), out.get("total_requests")))
         out["ok_rate_pct"] = round(100.0 * as_int(out.get("ok_requests")) / total, 2) if total else 0.0

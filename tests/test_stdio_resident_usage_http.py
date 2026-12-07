@@ -121,11 +121,7 @@ def test_ver004_legacy_router_and_proxy_9881_usage(monkeypatch: pytest.MonkeyPat
     }).encode("utf-8")
 
     class _FakeResp(io.BytesIO):
-        def __enter__(self) -> "_FakeResp":
-            return self
-
-        def __exit__(self, *_args: object) -> None:
-            return None
+        pass
 
     class _FakeOpener:
         def open(self, _req: object, timeout: float = 10.0) -> _FakeResp:
@@ -196,3 +192,42 @@ def test_ver005_dynamic_kill_switch_true_false_true_end_to_end(
     assert r_back.usage == Usage(500, 100, 200, 50)
     chunks_on = list(adapter.execute_chat({"prompt": "test", "cwd": str(tmp_path)}))
     assert sum(1 for c in chunks_on if "usage" in c) == 1
+
+
+def test_stdio_resident_propagates_total_credits_without_breaking_zero_usage_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from core.usage_fields import telemetry_usage_updates
+
+    adapter = StdioResidentAdapter(
+        "qoder-acp",
+        {"protocol": "qoder-acp", "cli_argv": ["qodercli", "--acp"]},
+    )
+
+    def credit_with_zero_tokens(**_kwargs: Any) -> Iterator[DecodedChunk]:
+        yield DecodedChunk(
+            text="ok",
+            is_terminal=True,
+            usage=UsageUpdate(0, 0, source="qoder_acp", total_credits=0.4195),
+            total_credits=0.4195,
+        )
+
+    monkeypatch.setattr(adapter._session_manager, "execute_turn_stream", credit_with_zero_tokens)
+    ctx = TurnContext(model="minimax-m4", effort="high", prompt="test", cwd=str(tmp_path))
+    res = adapter.execute_turn(ctx, None)
+    assert res.total_credits == pytest.approx(0.4195)
+    out = _format_turn_output(res, "stdio_resident")
+    assert out["usage"]["total_credits"] == pytest.approx(0.4195)
+    assert out["usage"]["usage_present"] is False
+    assert telemetry_usage_updates(out["usage"])["total_credits"] == pytest.approx(0.4195)
+    assert telemetry_usage_updates(out["usage"])["usage_present"] is False
+
+    def credit_only_no_usage(**_kwargs: Any) -> Iterator[DecodedChunk]:
+        yield DecodedChunk(text="ok2", is_terminal=True, usage=None, total_credits=0.0256)
+
+    monkeypatch.setattr(adapter._session_manager, "execute_turn_stream", credit_only_no_usage)
+    res2 = adapter.execute_turn(ctx, None)
+    assert res2.total_credits == pytest.approx(0.0256)
+    out2 = _format_turn_output(res2, "stdio_resident")
+    assert out2["usage"]["total_credits"] == pytest.approx(0.0256)
+    assert out2["usage"]["usage_present"] is False

@@ -84,7 +84,7 @@ def open_all_route_breakers(backends: Sequence[str]) -> None:
 
 
 def _assert_columns(row: dict[str, Any], rec: dict[str, Any], model: str) -> None:
-    assert len(row) == len(NAMES) == 44
+    assert len(row) == len(NAMES) == 45
     assert set(USAGE_LOG_FIELDS) <= set(rec) <= set(USAGE_LOG_FIELDS) | set(USAGE_LOG_V2_OPTIONAL_FIELDS)
     assert len(rec) >= len(USAGE_LOG_FIELDS)
     assert row["model"] == model and rec["model"] == model
@@ -93,7 +93,7 @@ def _assert_columns(row: dict[str, Any], rec: dict[str, Any], model: str) -> Non
 def assert_single_record(
     gw: Gateway, *, status: int, error_type: str | None, model: str = MODEL_ID
 ) -> dict[str, Any]:
-    """Ровно одна запись в БД (44 колонки) и в usage.jsonl (18 обязательных полей + V2-опциональные) с одним request_id."""
+    """Ровно одна запись в БД (45 колонок) и в usage.jsonl (18 обязательных полей + V2-опциональные) с одним request_id."""
     rows, usage = gw.rows(), gw.usage()
     assert len(rows) == 1, rows
     assert len(usage) == 1, usage

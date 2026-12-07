@@ -186,6 +186,7 @@ class LiveToolStreamBridge:
         raw_reasoning: str = "",
         usage: TurnUsage | None = None,
         structural_calls: Sequence[Mapping[str, object]] | None = None,
+        total_credits: float | None = None,
     ) -> TurnResult:
         """Finalize stream state, flush remaining content, and build TurnResult."""
         if structural_calls:
@@ -200,7 +201,10 @@ class LiveToolStreamBridge:
         if final_text and not final_calls:
             events.append(TurnEvent("content", final_text))
         events.extend(TurnEvent("tool_call", tc) for tc in final_calls)
-        base = make_turn_result(final_text, final_reasoning, usage)
+        extra: dict[str, object] = {}
+        if total_credits is not None:
+            extra["total_credits"] = total_credits
+        base = make_turn_result(final_text, final_reasoning, usage, **extra)
         return replace(base, tool_calls=tuple(final_calls), events=tuple(events))
 
     def committed_assistant_item(self, result: TurnResult) -> TranscriptItem | None:

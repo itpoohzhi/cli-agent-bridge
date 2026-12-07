@@ -185,3 +185,4 @@ class TurnResult:
     err: str = ""
     events: tuple[TurnEvent, ...] | None = None
     tool_calls: tuple[ToolCall, ...] = ()
+    total_credits: float | None = None

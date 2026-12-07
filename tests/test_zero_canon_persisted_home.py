@@ -64,7 +64,7 @@ def test_keyed_muse_zero_canon_home_reuses_without_errno17_and_blocks_dirty(
     monkeypatch.setattr(zc_env_guard, "DEFAULT_ZC_SLOTS_ROOT", tmp_path / "zc-slots")
 
     driver = MuseMspDriver()
-    driver._verified_binary_path = "/opt/bin/muse"  # type: ignore[attr-defined]
+    setattr(driver, "_verified_binary_path", "/opt/bin/muse")
     base_env = {"HOME": str(src_home), "XDG_CONFIG_HOME": str(src_home / ".config"), "PATH": "/usr/bin:/bin", "OPENAI_API_KEY": "secret"}
 
     # Turn 1 initializes home + auth.json + .zc-muse-ready
@@ -98,3 +98,40 @@ def test_keyed_muse_zero_canon_home_reuses_without_errno17_and_blocks_dirty(
         kc.unlink()
         kc.symlink_to(evil_target)
         assert zc_env_guard.verify_zc_slot_home(Path(str(iso2.root))) == (False, "symlink_detected")
+
+
+def test_keyed_qoder_zero_canon_home_allows_logs_latest_and_rejects_abuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from adapters.stdio_drivers.qoder_driver import QoderAcpDriver
+
+    slots_root = tmp_path / "zc-slots"
+    slots_root.mkdir(mode=0o700)
+    monkeypatch.setattr(zc_env_guard, "_FORBIDDEN_ROOTS", frozenset())
+    monkeypatch.setattr(zc_env_guard, "DEFAULT_ZC_SLOTS_ROOT", slots_root)
+
+    driver = QoderAcpDriver()
+    slot_root = slots_root / "qoder-slot-1"
+    slot_root.mkdir(mode=0o700)
+    base_env = {"PATH": "/usr/bin:/bin", "QODER_PERSONAL_ACCESS_TOKEN": "tok-qoder"}
+    driver.build_zero_canon_env(base_env, str(slot_root))
+
+    # qodercli creates .qoder/logs/latest -> runs/<ts> on turn 1
+    run_ts = slot_root / ".qoder" / "logs" / "runs" / "2026-12-07T14-05-00"
+    run_ts.mkdir(parents=True)
+    latest = slot_root / ".qoder" / "logs" / "latest"
+    latest.symlink_to("runs/2026-12-07T14-05-00", target_is_directory=True)
+
+    assert zc_env_guard.verify_zc_slot_home(slot_root, base_root=slots_root) == (True, "ok")
+    persisted = build_persisted_zc_env(driver, base_env, slot_root)
+    assert persisted is not None
+    assert persisted["QODER_CONFIG_DIR"] == str(slot_root / ".qoder")
+
+    # Evil symlink outside runs/ MUST fail-closed
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    latest.unlink()
+    latest.symlink_to(outside, target_is_directory=True)
+    assert zc_env_guard.verify_zc_slot_home(slot_root, base_root=slots_root) == (False, "symlink_detected")
+    with pytest.raises(RuntimeError, match="zero_canon_dirty_home"):
+        build_persisted_zc_env(driver, base_env, slot_root)

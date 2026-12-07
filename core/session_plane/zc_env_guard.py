@@ -132,6 +132,27 @@ def _is_allowed_muse_keychains_symlink(item: Path, home: Path) -> bool:
         return False
 
 
+def _is_allowed_qoder_logs_symlink(item: Path, home: Path) -> bool:
+    """Fail-closed allowlist ротационного лога Qoder (`.qoder/logs/latest -> runs/<ts>`)."""
+    try:
+        if item.relative_to(home).parts != (".qoder", "logs", "latest"):
+            return False
+        qoder_dir = home / ".qoder"
+        logs_dir = qoder_dir / "logs"
+        runs_dir = logs_dir / "runs"
+        if qoder_dir.is_symlink() or not qoder_dir.is_dir():
+            return False
+        if logs_dir.is_symlink() or not logs_dir.is_dir():
+            return False
+        if runs_dir.is_symlink() or not runs_dir.is_dir():
+            return False
+        expected_runs = runs_dir.resolve(strict=True)
+        resolved = item.resolve(strict=True)
+        return resolved.is_dir() and resolved.parent == expected_runs
+    except (OSError, ValueError):
+        return False
+
+
 def verify_zc_slot_home(home_dir: Path, *, base_root: Path | None = None) -> tuple[bool, str]:
     """Проверяет владельца, права, containment и отсутствие утечек в HOME."""
     try:
@@ -148,7 +169,9 @@ def verify_zc_slot_home(home_dir: Path, *, base_root: Path | None = None) -> tup
             for name in (*dirs, *files):
                 item = Path(current) / name
                 if item.is_symlink() and not (
-                    _is_allowed_codex_arg0_symlink(item, home) or _is_allowed_muse_keychains_symlink(item, home)
+                    _is_allowed_codex_arg0_symlink(item, home)
+                    or _is_allowed_muse_keychains_symlink(item, home)
+                    or _is_allowed_qoder_logs_symlink(item, home)
                 ):
                     return False, "symlink_detected"
                 if item.name.lower() == "history.jsonl" or (item.name.lower().startswith("mcp") and item.name.lower().endswith(".json")):

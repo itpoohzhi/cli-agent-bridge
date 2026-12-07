@@ -202,8 +202,12 @@ class StdioResidentAdapter(BackendAdapter):
                     prepared.envelope, prepared.options
                 )
                 with closing(raw_stream):
+                    credits_sink = data.get("_turn_credits_sink")
                     yield from stream_assembled_deltas(
-                        cast(Iterator[DecodedChunk], raw_stream), usage_enabled=sample_usage_enabled(data), usage_sink=prepared.usage_sink
+                        cast(Iterator[DecodedChunk], raw_stream),
+                        usage_enabled=sample_usage_enabled(data),
+                        usage_sink=prepared.usage_sink,
+                        credits_sink=credits_sink if isinstance(credits_sink, list) else None,
                     )
             except BaseException:
                 self._abort_turn(prepared.extra_turn_context)

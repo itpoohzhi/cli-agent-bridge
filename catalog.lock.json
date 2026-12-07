@@ -1,5 +1,5 @@
 {
-  "compiled_at": "2026-12-07T10:05:50+0300",
+  "compiled_at": "2026-12-07T14:12:58+0300",
   "compiler_version": 1,
   "fleet_sha256": "60e716b92239333481b6e3aaa71c2dc4b99b940e16eb6838ee9ed1958351db13",
   "inputs": {
@@ -31,9 +31,9 @@
       "opencode-go.yaml": "4a13fc284365591e4db0195da784c029d65374d85c8482c7f3f14545195687e8",
       "opencode-resident.yaml": "8453a5d1911744e0b15096215fc3dbf9d9415f33d1b948a6d0672e24c29295c7",
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
-      "qoder-acp.yaml": "e153de603fdfc2424b19acf0951859e56761138953b3d2ea13ee1a7d403a4180"
+      "qoder-acp.yaml": "0bf859496dbfa48f4d83a795ada715164fa15402d6fbd8724e0ef6058cdd05c5"
     },
-    "manifests_sha256": "7d8c624a6175385daf9bb6918b8aa460f9987b24afe8c021eacca16646e72301"
+    "manifests_sha256": "f71308876f1dfa813a9465f6d2f5e875fe094c64af4f90cd1b28d2df3b5b15e7"
   },
   "models": {
     "beam-free": {

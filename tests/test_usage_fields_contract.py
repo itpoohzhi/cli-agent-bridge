@@ -109,3 +109,26 @@ def test_extract_cache_creation_nested_usage_and_details() -> None:
     upd = telemetry_usage_updates({"prompt_tokens": 600, "usage": {"cache_creation_input_tokens": 200}})
     assert upd["usage_present"] is True
     assert upd["cache_creation_tokens"] == 200
+
+
+def test_total_credits_preserves_zero_token_usage_present_semantics() -> None:
+    raw_zero = {"prompt_tokens": 0, "completion_tokens": 0, "total_credits": 0.4195}
+    norm = normalize_usage_fields(raw_zero)
+    assert norm["usage_present"] is False
+    assert norm["usage_missing_reason"] == "empty_zero_usage"
+    assert norm["total_credits"] == 0.4195
+    upd = telemetry_usage_updates(raw_zero)
+    assert upd == {
+        "usage_present": False,
+        "usage_source": None,
+        "usage_missing_reason": "empty_zero_usage",
+        "total_credits": 0.4195,
+    }
+    ev = finalize_event_usage(dict(upd))
+    assert ev["usage_present"] is False
+    assert ev["total_tokens"] is None
+    assert ev["total_credits"] == 0.4195
+    # Bool/negative/non-finite credits are rejected fail-closed
+    for bad in (True, -0.1, float("nan"), "0.5"):
+        bad_upd = telemetry_usage_updates({"prompt_tokens": 0, "completion_tokens": 0, "total_credits": bad})
+        assert "total_credits" not in bad_upd

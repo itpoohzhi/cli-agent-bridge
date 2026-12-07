@@ -118,14 +118,15 @@ def _format_table_row(item: Mapping[str, Any], keys: tuple[str, ...]) -> tuple[s
     pre = tuple(str(int(item.get(k) or 0)) for k in _PRE_PCT_COLS)
     pct = (f"{float(item.get('cache_hit_pct') or 0.0):.2f}%",)
     post = tuple(str(int(item.get(k) or 0)) for k in _POST_PCT_COLS)
-    return dims + pre + pct + post
+    credits = (f"{ua.float_or_zero(item.get('total_credits')):.4f}",)
+    return dims + pre + pct + post + credits
 
 
 def render_table(title: str, headers: tuple[str, ...], keys: tuple[str, ...], items: Sequence[Mapping[str, Any]]) -> str:
     """Отрисовать компактную текстовую таблицу по заголовкам и записям."""
     if not items:
         return f"{title}:\n  (empty)"
-    hdrs = (*headers, "reqs", "prompt", "compl", "cached", "create", "cache%", "reason", "total")
+    hdrs = (*headers, "reqs", "prompt", "compl", "cached", "create", "cache%", "reason", "total", "credits")
     rows = [_format_table_row(r, keys) for r in items]
     widths = [max(len(hdrs[i]), *(len(row[i]) for row in rows)) for i in range(len(hdrs))]
     fmt = "  " + "  ".join(f"{{:<{w}}}" for w in widths)
@@ -151,7 +152,8 @@ def _format_head(report: Mapping[str, Any]) -> str:
         f"err={s.get('error_requests', 0)}{usage_present_part} prompt={s.get('prompt_tokens', 0)} "
         f"completion={s.get('completion_tokens', 0)} cached={s.get('cached_tokens', 0)} "
         f"({float(s.get('cache_hit_pct') or 0.0):.2f}%) cache_creation={s.get('cache_creation_tokens', 0)} "
-        f"uncached={uncached} reasoning={s.get('reasoning_tokens', 0)} total={s.get('total_tokens', 0)}"
+        f"uncached={uncached} reasoning={s.get('reasoning_tokens', 0)} total={s.get('total_tokens', 0)} "
+        f"credits={ua.float_or_zero(s.get('total_credits')):.4f}"
     )
     reasons = s.get("usage_missing_reasons")
     if isinstance(reasons, Mapping) and reasons:

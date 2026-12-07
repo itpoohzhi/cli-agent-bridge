@@ -35,6 +35,8 @@ def make_turn_result(
     """Build TurnResultWithUsage when turn_usage is present, else plain TurnResult."""
     if turn_usage is None:
         return TurnResult(text=text, reasoning=reasoning, **kwargs)
+    if turn_usage.total_credits is not None and "total_credits" not in kwargs:
+        kwargs["total_credits"] = turn_usage.total_credits
     return TurnResultWithUsage(
         text=text,
         reasoning=reasoning,

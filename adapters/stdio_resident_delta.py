@@ -62,6 +62,7 @@ def stream_assembled_deltas(
     *,
     usage_enabled: bool = True,
     usage_sink: list[TurnUsage] | None = None,
+    credits_sink: list[float] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Assemble DecodedChunks, record lossless TurnUsage into usage_sink, and yield OpenAI chunks."""
     assembler = TurnStreamAssembler(usage_enabled=usage_enabled)
@@ -70,6 +71,9 @@ def stream_assembled_deltas(
         if usage_enabled and usage_sink is not None and assembler.current_usage is not None:
             if not usage_sink or usage_sink[-1] != assembler.current_usage:
                 usage_sink.append(assembler.current_usage)
+        if usage_enabled and credits_sink is not None and assembler.current_total_credits is not None:
+            if not credits_sink or credits_sink[-1] != assembler.current_total_credits:
+                credits_sink.append(assembler.current_total_credits)
         yield format_stream_delta(delta, usage_enabled=usage_enabled)
 
 
@@ -182,10 +186,13 @@ def _finalize_routed_result(
     routed: Any, bridge: LiveToolStreamBridge | None, usage_enabled: bool
 ) -> tuple[TurnResult, LiveToolStreamBridge | None]:
     usage = routed.usage if usage_enabled else None
+    credits = getattr(routed, "total_credits", None) if usage_enabled else None
+    if credits is None and usage is not None:
+        credits = getattr(usage, "total_credits", None)
     active = bridge if bridge is not None else (LiveToolStreamBridge(emulate_tools=False, sse_writer=None) if routed.tool_calls else None)
     if active is None:
-        return make_turn_result(routed.text, routed.reasoning, usage), None
-    return active.finalize(raw_text=routed.text, raw_reasoning=routed.reasoning, usage=usage, structural_calls=routed.tool_calls), active
+        return make_turn_result(routed.text, routed.reasoning, usage, total_credits=credits), None
+    return active.finalize(raw_text=routed.text, raw_reasoning=routed.reasoning, usage=usage, structural_calls=routed.tool_calls, total_credits=credits), active
 
 
 def _rebind_tool_turn_slot(
