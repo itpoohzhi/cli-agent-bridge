@@ -329,6 +329,59 @@ class TestRepetitionGuard(unittest.TestCase):
             followup_detected=True,
         )
 
+    def test_repetition_guard_cr_emitted_then_skipped_table_separator(self) -> None:
+        text = "hello\r| --- | --- |\r\n"
+        expected_text, expected_state = _strip_code_for_guard(text, final=True)
+        self.assertEqual(expected_text, "hello\r")
+
+        state, parts = None, []
+        for chunk in ("hello\r| --- | --- |\r", "\n"):
+            cleaned, state = _strip_code_for_guard(chunk, state)
+            parts.append(cleaned)
+        self.assertEqual("".join(parts), expected_text)
+        self.assertEqual(state, expected_state)
+        tail, state = _strip_code_for_guard("", state, final=True)
+        self.assertEqual("".join(parts) + tail, expected_text)
+        self.assertEqual(state, expected_state)
+
+        seq = "alpha\r\n| --- | --- |\r\nbeta\r\n| --- | --- |\r\n"
+        seq_expected_text, seq_expected_state = _strip_code_for_guard(seq, final=True)
+        self.assertEqual(seq_expected_text, "alpha\r\nbeta\r\n")
+        seq_state, seq_parts = None, []
+        seq_chunks = (
+            "alpha\r",
+            "\n| --- | --- |\r",
+            "\nbeta\r",
+            "\n| --- | --- |\r",
+            "\n",
+        )
+        for chunk in seq_chunks:
+            cleaned, seq_state = _strip_code_for_guard(chunk, seq_state)
+            seq_parts.append(cleaned)
+        seq_tail, seq_state = _strip_code_for_guard("", seq_state, final=True)
+        self.assertEqual("".join(seq_parts) + seq_tail, seq_expected_text)
+        self.assertEqual(seq_state, seq_expected_state)
+
+    def test_repetition_guard_trailing_pipe_table_row_chunk_invariance(self) -> None:
+        sep = "| --- | --- |\n"
+        body = "a || b " * 300
+        text = sep + body + "|\n"
+        expected_text, expected_state = _strip_code_for_guard(text, final=True)
+        self.assertEqual(expected_text, "")
+        self.assertIsNotNone(expected_state)
+        if expected_state is not None:
+            self.assertTrue(expected_state[3])
+
+        state, parts = None, []
+        for chunk in (sep, body, "|\n"):
+            cleaned, state = _strip_code_for_guard(chunk, state)
+            parts.append(cleaned)
+        self.assertEqual("".join(parts), expected_text)
+        self.assertEqual(state, expected_state)
+        tail, state = _strip_code_for_guard("", state, final=True)
+        self.assertEqual("".join(parts) + tail, expected_text)
+        self.assertEqual(state, expected_state)
+
     def test_repetition_guard_exact_session_73c65940_step_95_reproduction(self):
         # Дословный фрагмент шага 95 из сессии session-73c65940
         verbatim_step_95 = (

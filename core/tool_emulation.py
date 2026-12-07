@@ -637,9 +637,7 @@ def _may_be_exempt_prefix(raw_line: str, in_table: bool) -> bool:
     if not s:
         return True
     if in_table:
-        if s.startswith("|") or ("|" in s and " || " not in s):
-            return True
-        return len(s) <= DEFAULT_MAX_REPETITION_TOKEN_LEN
+        return ("|" in s) or (len(s) <= DEFAULT_MAX_REPETITION_TOKEN_LEN)
     if (
         all(ch in "|:- \t" for ch in s)
         or all(ch in "-=*_ \t" for ch in s)
@@ -771,10 +769,12 @@ def _strip_code_for_guard(
         pending_line = ""
     parts = _CRLF_LINE_RE.findall(text)
     last_idx = len(parts) - 1
+    last_line_emitted = False
     for idx, raw_line in enumerate(parts):
         if skip_table_eol:
             if raw_line.endswith(("\n", "\r")):
                 skip_table_eol = False
+            last_line_emitted = False
             continue
         is_incomplete = (
             idx == last_idx and not final and not raw_line.endswith(("\n", "\r"))
@@ -784,9 +784,11 @@ def _strip_code_for_guard(
                 in_table
                 and not fence_len
                 and not inline_ticks
+                and len(raw_line) >= _GUARD_MAX_BUFFER_CHARS
                 and raw_line.lstrip(" \t").startswith("|")
             ):
                 skip_table_eol = True
+                last_line_emitted = False
                 continue
             if fence_len:
                 raw_line = _collapse_incomplete_fence_line(
@@ -796,6 +798,7 @@ def _strip_code_for_guard(
                 raw_line, fence_char, fence_len, inline_ticks, in_table
             ):
                 pending_line = raw_line
+                last_line_emitted = False
                 continue
             line_mid = True
             if not fence_len:
@@ -808,6 +811,9 @@ def _strip_code_for_guard(
                     raw_line, inline_ticks
                 )
                 out.append(stripped_line)
+                last_line_emitted = True
+            else:
+                last_line_emitted = False
             continue
         emit, fence_char, fence_len, inline_ticks, in_table = (
             _strip_complete_guard_line(
@@ -816,13 +822,16 @@ def _strip_code_for_guard(
         )
         if emit is not None:
             out.append(emit)
+            last_line_emitted = True
+        else:
+            last_line_emitted = False
     if final:
         line_mid = False
         skip_table_eol = False
         last_cr = 0
     elif text:
         if not pending_line and text.endswith("\r"):
-            last_cr = 2 if (out and out[-1].endswith("\r")) else 1
+            last_cr = 2 if last_line_emitted else 1
         else:
             last_cr = 0
     return "".join(out), _pack_guard_state(
