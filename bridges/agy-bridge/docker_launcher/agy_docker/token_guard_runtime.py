@@ -43,24 +43,39 @@ def check_cli_log(cur_fd: int, dir_flags: int) -> None:
         raise ValueError("SLOT_UNSAFE") from None
 
 
+def _scan_child_dir(fd: int, name: str, dir_flags: int) -> None:
+    """Open and recurse into a subdir; a vanished entry is skipped (SQLite churn)."""
+    try:
+        child = os.open(name, dir_flags, dir_fd=fd)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise ValueError("SLOT_UNSAFE") from None
+    try:
+        cst = os.fstat(child)
+        _check_owner(cst)
+        if not stat.S_ISDIR(cst.st_mode):
+            raise ValueError("SLOT_UNSAFE")
+        scan_runtime_dir(child, dir_flags)
+    finally:
+        os.close(child)
+
+
 def scan_runtime_dir(fd: int, dir_flags: int) -> None:
     with os.scandir(fd) as entries:
         for entry in entries:
-            st = entry.stat(follow_symlinks=False)
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise ValueError("SLOT_UNSAFE") from None
             name = entry.name.lower()
             if stat.S_ISLNK(st.st_mode) or "oauth" in name or "token" in name:
                 raise ValueError("SLOT_UNSAFE")
             if stat.S_ISDIR(st.st_mode):
                 _check_owner(st)
-                child = os.open(entry.name, dir_flags, dir_fd=fd)
-                try:
-                    cst = os.fstat(child)
-                    _check_owner(cst)
-                    if not stat.S_ISDIR(cst.st_mode):
-                        raise ValueError("SLOT_UNSAFE")
-                    scan_runtime_dir(child, dir_flags)
-                finally:
-                    os.close(child)
+                _scan_child_dir(fd, entry.name, dir_flags)
             elif stat.S_ISREG(st.st_mode):
                 _check_owner(st)
             else:
@@ -92,9 +107,11 @@ def _scan_dir_path(path: Path) -> None:
 
 
 def prepare_persistent_runtime_dirs(slot_home: Path, conv_dir: Path, brain_dir: Path) -> None:
-    """Create/verify persistent conversations/brain dirs under a short-lived flock.
+    """Create/verify persistent conversations/brain dirs, then scan their content.
 
-    The lock is released before returning, so it is never held while the container runs.
+    The flock is held only while creating/verifying the directories and is
+    released before the (potentially long) history scan and before the
+    container runs, so parallel launches do not serialize on the full scan.
     """
     gem = slot_home / ".gemini"
     cli = gem / "antigravity-cli"
@@ -108,9 +125,9 @@ def prepare_persistent_runtime_dirs(slot_home: Path, conv_dir: Path, brain_dir: 
         try:
             for directory in (cli, conv_dir, brain_dir):
                 _ensure_dir(directory)
-            for directory in (conv_dir, brain_dir):
-                _scan_dir_path(directory)
         finally:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
     finally:
         os.close(lock_fd)
+    for directory in (conv_dir, brain_dir):
+        _scan_dir_path(directory)

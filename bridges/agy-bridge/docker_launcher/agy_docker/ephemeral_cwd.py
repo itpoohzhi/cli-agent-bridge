@@ -39,21 +39,27 @@ def _overlaps(left: Path, right: Path) -> bool:
     return _contained(left, right) or _contained(right, left)
 
 
-def _temp_names() -> list[str]:
+def _temp_roots(cfg: DockerConfig) -> list[str]:
     """Кандидаты системного temp root; первый элемент всегда /tmp."""
     names = ["/tmp", tempfile.gettempdir()]
-    env = os.environ.get("TMPDIR")
-    if env:
-        names.append(env)
+    if cfg.tmpdir is not None:
+        names.append(str(cfg.tmpdir))
+    else:
+        env = os.environ.get("TMPDIR")
+        if env:
+            names.append(env)
     return names
 
 
 def _match(path: Path, roots: Sequence[Path], tmp: Path) -> Path | None:
-    """Структурная проверка трёх узких форм; возвращает trusted base или None."""
+    """Структурная проверка трёх узких форм; возвращает temp root или None.
+
+    Для cel-runs возвращается сам temp root, чтобы цепочка включала cel-runs.
+    """
     cel = tmp / "cel-runs"
     parts = path.relative_to(cel).parts if cel in path.parents else ()
     if parts and _SLUG.fullmatch(parts[0]) is not None:
-        return cel
+        return tmp
     pattern = _FORMS.get(path.name)
     if pattern is None or pattern.fullmatch(path.parent.name) is None:
         return None
@@ -61,20 +67,8 @@ def _match(path: Path, roots: Sequence[Path], tmp: Path) -> Path | None:
     return next((root for root in roots if root in (holder, holder.parent)), None)
 
 
-def _chain_ok(path: Path, base: Path) -> bool:
-    """Цепочка от path до base (base исключён) не содержит симлинков."""
-    if base not in path.parents:
-        return False
-    current = path
-    while current != base:
-        if current.is_symlink():
-            return False
-        current = current.parent
-    return True
-
-
 def _dir_ok(path: Path) -> bool:
-    """Реальный каталог владельца uid без прав записи для group/other."""
+    """Реальный каталог (не symlink) владельца uid без g/o write."""
     try:
         info = path.lstat()
     except OSError:
@@ -82,6 +76,31 @@ def _dir_ok(path: Path) -> bool:
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
         return False
     return (info.st_mode & 0o022) == 0
+
+
+def _root_ok(path: Path) -> bool:
+    """Системный temp root: root-owned sticky ИЛИ собственный без g/o write."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        return False
+    if info.st_uid == 0 and (info.st_mode & stat.S_ISVTX) != 0:
+        return True
+    return info.st_uid == os.getuid() and (info.st_mode & 0o022) == 0
+
+
+def _chain_ok(path: Path, base: Path) -> bool:
+    """Каждый каталог от path вверх до base (base исключён) безопасен."""
+    if base not in path.parents:
+        return False
+    current = path
+    while current != base:
+        if not _dir_ok(current):
+            return False
+        current = current.parent
+    return True
 
 
 def classify_ephemeral_cwd(
@@ -95,7 +114,7 @@ def classify_ephemeral_cwd(
 
     Fail-closed: при структурном совпадении любая неудачная проверка даёт deny.
     """
-    names = _temp_names()
+    names = _temp_roots(cfg)
     raw_roots = [_abs(Path(name)) for name in names]
     res_roots = [_real(Path(name)) for name in names]
     raw = _abs(cwd)
@@ -115,9 +134,9 @@ def classify_ephemeral_cwd(
     )
     ok = (
         not cwd.is_symlink()
+        and _root_ok(res_base)
         and _chain_ok(resolved, res_base)
         and (raw_base is None or _chain_ok(raw, raw_base))
-        and _dir_ok(resolved)
         and not any(_overlaps(resolved, guard) for guard in guards)
     )
     if not ok:

@@ -232,3 +232,63 @@ def test_real_home_ignores_zc_and_light_loop_under_tmpdir(tmp_path: Path) -> Non
         assert Path(real_home({"HOME": fake})) == expected
         explicit = {"HOME": fake, "AGY_REAL_HOME": str(tmp_path)}
         assert Path(real_home(explicit)) == tmp_path
+
+
+def test_tmpdir_from_explicit_env_without_os_environ_mutation(
+    tmp_path: Path,
+) -> None:
+    """F-001: TMPDIR is taken from the explicit env mapping, not os.environ."""
+    tmpdir = str(tmp_path.resolve())
+    environ_before = dict(os.environ)
+    _, cfg, _ = _setup(tmp_path, TMPDIR=tmpdir)
+    zc_cwd = _ro_dir(tmp_path / "zc-agy-explicit" / "clean-cwd")
+    decision = policy.evaluate_policy(cfg, zc_cwd, _ARGV)
+    assert decision.kind is DK.DOCKER, (decision.reason, decision.detail)
+    assert decision.mounts[0].writable is False
+    assert decision.conv_dir is None
+    assert decision.brain_dir is None
+    assert dict(os.environ) == environ_before
+
+
+def test_group_writable_intermediate_parent_denied(tmp_path: Path) -> None:
+    """F-002 / F-007: unsafe intermediate parent is rejected fail-closed."""
+    _, cfg, _ = _setup(tmp_path, TMPDIR=str(tmp_path.resolve()))
+
+    holder = tmp_path / "zc-agy-parentgw"
+    holder.mkdir()
+    holder.chmod(0o775)
+    leaf = holder / "clean-cwd"
+    leaf.mkdir()
+    leaf.chmod(0o700)
+    decision = policy.evaluate_policy(cfg, leaf, _ARGV)
+    assert decision.kind is DK.DENY, (decision.reason, decision.detail)
+
+    loop_holder = tmp_path / "light-loop-parentgw"
+    loop_holder.mkdir()
+    loop_holder.chmod(0o775)
+    loop_cwd = loop_holder / "cwd"
+    loop_cwd.mkdir()
+    loop_cwd.chmod(0o700)
+    loop_decision = policy.evaluate_policy(cfg, loop_cwd, _ARGV)
+    assert loop_decision.kind is DK.DENY, (loop_decision.reason, loop_decision.detail)
+
+    # Positive control: once the parent is tightened, the same leaf is accepted.
+    holder.chmod(0o700)
+    _assert_ephemeral(cfg, leaf)
+
+
+def test_anti_recursion_catches_symlink_to_agy_cli_sh(
+    tmp_path: Path, spy: _ExecSpy
+) -> None:
+    """F-003: a symlink alias resolving to agy-cli.sh is still refused."""
+    env, cfg, kb = _setup(
+        tmp_path, host_name="agy-cli.sh", AGY_DOCKER_FROM_CLI="1"
+    )
+    real_cli = tmp_path / "bin" / "agy-cli.sh"
+    assert real_cli.is_file()
+    alias = tmp_path / "bin" / "agy-alias"
+    alias.symlink_to(real_cli)
+    env = {**env, "AGY_HOST_CLI": str(alias), "AGY_DOCKER_FROM_CLI": "1"}
+    assert dispatch.run_dispatch(_ARGV, cwd=kb, env=env) == 126
+    assert FR.RECURSION_REFUSED.value in _log(cfg)
+    assert spy.calls == []

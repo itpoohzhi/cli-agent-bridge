@@ -78,6 +78,7 @@ class DockerConfig:
     extra_deny_roots_valid: bool = True
     require_slot: bool = False
     ephemeral_state: bool = False
+    tmpdir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -238,6 +239,8 @@ def load_docker_config(env: Mapping[str, str] | None = None) -> DockerConfig:
     mode_norm = _text(eff_env, "AGY_DOCKER_MODE", "auto").strip().lower()
     mode = "auto" if mode_norm == "auto" else "off"
     deny_roots, deny_valid = _extra_deny_roots(eff_env)
+    raw_tmp = eff_env.get("TMPDIR", "").strip()
+    tmpdir = Path(raw_tmp).expanduser() if raw_tmp else None
     return DockerConfig(
         bridge_root=bridge_root,
         real_home=home,
@@ -266,4 +269,5 @@ def load_docker_config(env: Mapping[str, str] | None = None) -> DockerConfig:
         extra_deny_roots_valid=deny_valid,
         require_slot=_text(eff_env, "AGY_DOCKER_REQUIRE_SLOT", "0") == "1",
         ephemeral_state=_text(eff_env, "AGY_DOCKER_EPHEMERAL_STATE", "0") == "1",
+        tmpdir=tmpdir,
     )

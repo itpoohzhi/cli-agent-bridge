@@ -20,6 +20,8 @@ from .contracts import (
 )
 from .policy import evaluate_policy
 
+_CLI_WRAPPER_NAME = "agy-cli.sh"
+
 
 def _request_id(eff_env: Mapping[str, str]) -> str:
     """Reuse a bridge-provided request id, else mint a short random one."""
@@ -28,6 +30,22 @@ def _request_id(eff_env: Mapping[str, str]) -> str:
         or eff_env.get("AGY_REQUEST_ID")
         or uuid.uuid4().hex[:12]
     )
+
+
+def _is_cli_recursion(cfg: DockerConfig, eff_env: Mapping[str, str]) -> bool:
+    """RATCHET-NO-RECURSE-001: host_cli must not (even via symlink) be agy-cli.sh.
+
+    Only active when the call originates from the CLI wrapper. A symlink that
+    cannot be resolved (broken/cyclic) is treated fail-closed as recursion.
+    """
+    if eff_env.get("AGY_DOCKER_FROM_CLI", "").strip() != "1":
+        return False
+    if cfg.host_cli.name == _CLI_WRAPPER_NAME:
+        return True
+    try:
+        return cfg.host_cli.resolve().name == _CLI_WRAPPER_NAME
+    except (OSError, RuntimeError):
+        return True
 
 
 def _audit_refusal(
@@ -122,10 +140,7 @@ def run_dispatch(
         )
         return 126
     # RATCHET-NO-RECURSE-001: independent of require_slot.
-    if (
-        eff_env.get("AGY_DOCKER_FROM_CLI", "").strip() == "1"
-        and cfg.host_cli.name == "agy-cli.sh"
-    ):
+    if _is_cli_recursion(cfg, eff_env):
         _audit_refusal(
             cfg, FallbackReason.RECURSION_REFUSED, decision.identity.slot, work_cwd, req_id
         )

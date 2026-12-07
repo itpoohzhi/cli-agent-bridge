@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import dataclasses
 import fcntl
+import importlib
 import json
 import os
+import pkgutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -323,3 +325,146 @@ def test_setup_lock_released_before_docker_run(
     _fake_docker(monkeypatch, probe)
     assert launch.run_launcher(_ARGV, cwd=slot.repo, env=slot.env) == 0
     assert acquired == [True]
+
+
+_TRANSIENT_SUFFIX = "-wal"
+
+
+def _find_scan_runtime_dir() -> Callable[..., Any]:
+    """Locate `scan_runtime_dir` in the agy_docker package (module-agnostic lookup)."""
+    for module in (launch, policy, contracts):
+        found = getattr(module, "scan_runtime_dir", None)
+        if callable(found):
+            return found
+    package = importlib.import_module("docker_launcher.agy_docker")
+    for info in pkgutil.iter_modules(package.__path__):
+        module = importlib.import_module(f"{package.__name__}.{info.name}")
+        found = getattr(module, "scan_runtime_dir", None)
+        if callable(found):
+            return found
+    raise AssertionError("scan_runtime_dir not found in docker_launcher.agy_docker")
+
+
+class _VanishingEntry:
+    """DirEntry proxy: transient `-wal` entry disappears between scandir() and stat()."""
+
+    def __init__(self, entry: Any) -> None:
+        self._entry = entry
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._entry, item)
+
+    def _vanishing(self) -> bool:
+        return str(self._entry.name).endswith(_TRANSIENT_SUFFIX)
+
+    def stat(self, *args: Any, **kwargs: Any) -> Any:
+        if self._vanishing():
+            raise FileNotFoundError(self._entry.name)
+        return self._entry.stat(*args, **kwargs)
+
+    def is_file(self, *args: Any, **kwargs: Any) -> bool:
+        if self._vanishing():
+            raise FileNotFoundError(self._entry.name)
+        return bool(self._entry.is_file(*args, **kwargs))
+
+    def is_dir(self, *args: Any, **kwargs: Any) -> bool:
+        if self._vanishing():
+            raise FileNotFoundError(self._entry.name)
+        return bool(self._entry.is_dir(*args, **kwargs))
+
+    def is_symlink(self) -> bool:
+        return bool(self._entry.is_symlink())
+
+
+class _VanishingScandir:
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def __enter__(self) -> _VanishingScandir:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._inner.close()
+
+    def __iter__(self) -> Any:
+        for entry in self._inner:
+            yield _VanishingEntry(entry)
+
+    def close(self) -> None:
+        self._inner.close()
+
+
+def test_scan_runtime_dir_tolerates_vanishing_transient_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scan = _find_scan_runtime_dir()
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    good = tmp_path / "conv-good"
+    good.mkdir()
+    good.chmod(0o700)
+    (good / "conv.db").write_bytes(b"db")
+    (good / ("conv.db" + _TRANSIENT_SUFFIX)).write_bytes(b"wal")
+
+    real_scandir: Any = os.scandir
+    real_stat: Any = os.stat
+    real_lstat: Any = os.lstat
+
+    def vanishing_scandir(*args: Any, **kwargs: Any) -> Any:
+        return _VanishingScandir(real_scandir(*args, **kwargs))
+
+    def _gone(path: Any) -> bool:
+        try:
+            return os.fspath(path).endswith(_TRANSIENT_SUFFIX)
+        except TypeError:
+            return False
+
+    def vanishing_stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if _gone(path):
+            raise FileNotFoundError(os.fspath(path))
+        return real_stat(path, *args, **kwargs)
+
+    def vanishing_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if _gone(path):
+            raise FileNotFoundError(os.fspath(path))
+        return real_lstat(path, *args, **kwargs)
+
+    good_fd = os.open(good, dir_flags)
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "scandir", vanishing_scandir)
+            patched.setattr(os, "stat", vanishing_stat)
+            patched.setattr(os, "lstat", vanishing_lstat)
+            try:
+                scan(good_fd, dir_flags)
+            except ValueError as exc:  # pragma: no cover - regression guard
+                raise AssertionError(
+                    f"vanishing transient file must not be SLOT_UNSAFE: {exc}"
+                ) from exc
+    finally:
+        os.close(good_fd)
+
+    # Genuinely unsafe content is still refused (the tolerance is FileNotFoundError-only).
+    linked = tmp_path / "conv-symlink"
+    linked.mkdir()
+    linked.chmod(0o700)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (linked / "conv.db").symlink_to(elsewhere)
+    linked_fd = os.open(linked, dir_flags)
+    try:
+        with pytest.raises(ValueError, match="SLOT_UNSAFE"):
+            scan(linked_fd, dir_flags)
+    finally:
+        os.close(linked_fd)
+
+    oauth = tmp_path / "conv-oauth"
+    oauth.mkdir()
+    oauth.chmod(0o700)
+    (oauth / "oauth.txt").write_text("secret")
+    oauth_fd = os.open(oauth, dir_flags)
+    try:
+        with pytest.raises(ValueError, match="SLOT_UNSAFE"):
+            scan(oauth_fd, dir_flags)
+    finally:
+        os.close(oauth_fd)
