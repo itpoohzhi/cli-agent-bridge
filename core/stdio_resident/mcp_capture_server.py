@@ -26,6 +26,7 @@ class TurnMcpSessionSpec:
     suppress_host_tools: bool = False
     emulate_tools: bool = False
     clean_cli_home: bool = False
+    allowed_tool_names: frozenset[str] = frozenset()
 
     @override
     def __repr__(self) -> str:

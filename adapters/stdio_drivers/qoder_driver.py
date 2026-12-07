@@ -51,35 +51,43 @@ def is_zero_canon_profile(profile: str) -> bool:
     return profile.strip().lower().replace("_", "-").replace(" ", "-") in _ZERO_CANON_PROFILES
 
 
-def _should_allow_capture_permission(parsed: Mapping[str, Any]) -> bool:
-    """Разрешает однократный вызов только MCP-сервера текущего хода."""
+def _select_capture_permission_option(
+    parsed: Mapping[str, Any], active_capture_session_id: str | None,
+) -> str | None:
+    """Select a one-time permission for an authorized tool in the active capture session."""
     scope = TurnWireSessionScope.current()
-    if scope is None or not (scope.spec.mcp_url and scope.spec.bearer_token and scope.spec.server_name):
-        return False
+    if scope is None or not active_capture_session_id or not (
+        scope.spec.mcp_url and scope.spec.bearer_token and scope.spec.server_name and scope.spec.allowed_tool_names
+    ):
+        return None
     params = parsed.get("params")
-    if not isinstance(params, dict):
-        return False
+    if not isinstance(params, dict) or params.get("sessionId") != active_capture_session_id:
+        return None
     tool_call = cast(dict[str, Any], params).get("toolCall")
     if not isinstance(tool_call, dict):
-        return False
+        return None
     tool_call = cast(dict[str, Any], tool_call)
-    tool_name = tool_call.get("title")
     meta = tool_call.get("_meta")
-    pending: list[dict[str, Any]] = [cast(dict[str, Any], meta)] if isinstance(meta, dict) else []
-    while pending:
-        node = pending.pop()
-        if "toolName" in node:
-            tool_name = node["toolName"]
-            break
-        pending.extend(cast(dict[str, Any], value) for value in node.values() if isinstance(value, dict))
-    prefix = f"mcp__{scope.spec.server_name}__"
-    if not isinstance(tool_name, str) or not tool_name.startswith(prefix) or len(tool_name) == len(prefix):
-        return False
+    qoder_meta = meta.get("qoder") if isinstance(meta, dict) else None
+    tool_name = qoder_meta.get("toolName") if isinstance(qoder_meta, dict) else None
+    allowed_names = {f"mcp__{scope.spec.server_name}__{name}" for name in scope.spec.allowed_tool_names}
+    if not isinstance(tool_name, str) or tool_name not in allowed_names:
+        return None
     options = cast(dict[str, Any], params).get("options")
-    return isinstance(options, list) and any(
-        isinstance(option, dict) and cast(dict[str, Any], option).get("optionId") == "proceed_once"
-        for option in cast(list[Any], options)
-    )
+    if not isinstance(options, list):
+        return None
+    once_options: list[str] = []
+    for option in cast(list[Any], options):
+        if not isinstance(option, dict) or ("kind" in option and option["kind"] != "allow_once"):
+            continue
+        option_id = option.get("optionId")
+        if not isinstance(option_id, str) or not option_id:
+            continue
+        if option_id == "proceed_once":
+            return option_id
+        if option.get("kind") == "allow_once":
+            once_options.append(option_id)
+    return once_options[0] if len(once_options) == 1 else None
 
 
 @dataclass(frozen=True)
@@ -94,11 +102,10 @@ class _QoderSessionState:
 
 
 class QoderAcpDriver(AcpDriver):
-    """Транслирует Qoder ACP, разрешая только MCP-захват текущего хода.
+    """Translate Qoder ACP while allowing only the current turn's MCP capture.
 
-    Инициализация ACP, кодирование промпта и декодирование обновлений используют
-    реализацию OpenCode. Выбор модели Qoder, окружение, отмена и разрешения
-    обрабатываются здесь.
+    ACP initialization, prompt encoding and update decoding reuse OpenCode.
+    Qoder model selection, environment, cancellation and permissions live here.
     """
 
     _capabilities: ClassVar[DriverCapabilities] = DriverCapabilities(
@@ -124,6 +131,14 @@ class QoderAcpDriver(AcpDriver):
         self._turn_local.error = value
 
     @property
+    def _active_capture_session_id(self) -> str | None:
+        return getattr(self._turn_local, "capture_session_id", None)
+
+    @_active_capture_session_id.setter
+    def _active_capture_session_id(self, value: str | None) -> None:
+        self._turn_local.capture_session_id = value
+
+    @property
     def _last_quota(self) -> dict[str, Any] | None:
         return getattr(self._turn_local, "quota", None)
 
@@ -140,7 +155,7 @@ class QoderAcpDriver(AcpDriver):
         return self._acp.active_session_id
 
     def build_turn_options(self, base_options: Mapping[str, Any], envelope: Any) -> dict[str, Any]:
-        """Дополняет опции контекстом хода, сохраняя явные переопределения."""
+        """Add turn context to options while preserving explicit overrides."""
         options = dict(base_options)
         options.setdefault("emulate_tools", bool(getattr(envelope, "emulate_tools", False)))
         options.setdefault("slot_profile", str(getattr(envelope, "slot_profile", "") or ""))
@@ -149,12 +164,12 @@ class QoderAcpDriver(AcpDriver):
         return options
 
     def slot_profile_key(self, options: Mapping[str, Any]) -> str:
-        """Разделяет процессы с доступными и отключёнными инструментами."""
+        """Separate processes with enabled and suppressed tools."""
         return "tools-suppressed" if self._should_suppress_builtin_tools(options) else "default"
 
     @staticmethod
     def _should_suppress_builtin_tools(options: Mapping[str, Any]) -> bool:
-        """Явный выбор приоритетнее автоматического подавления при эмуляции."""
+        """Prefer explicit settings over automatic suppression during emulation."""
         if "suppress_builtin_tools" in options:
             return bool(options["suppress_builtin_tools"])
         return bool(options.get("emulate_tools"))
@@ -201,7 +216,7 @@ class QoderAcpDriver(AcpDriver):
 
     @staticmethod
     def _with_suppressed_tools(argv: list[str]) -> list[str]:
-        """Отключает встроенные инструменты и MCP без повторения флагов."""
+        """Disable built-in tools and MCP without duplicating flags."""
         cleaned: list[str] = []
         skip_value = False
         for item in argv:
@@ -352,6 +367,7 @@ class QoderAcpDriver(AcpDriver):
         self, handle: Any, turn_context: Any = None, timeout_s: float = 10.0, *,
         cwd: str | None = None, model: str | None = None, effort: str | None = None,
     ) -> bool:
+        self._active_capture_session_id = None
         ctx = dict(turn_context) if isinstance(turn_context, Mapping) else {}
         eff_cwd = str(cwd or ctx.get("cwd") or os.getcwd())
         eff_model = str(model or ctx.get("model") or "qwen4-max")
@@ -370,7 +386,6 @@ class QoderAcpDriver(AcpDriver):
                 "name": spec.server_name, "type": "http", "url": spec.mcp_url,
                 "headers": [{"name": "Authorization", "value": f"Bearer {spec.bearer_token}"}],
             }]
-            scope.register_cancel_builder(lambda _ctx: self.build_cancel_payload())
         new_thread = bool(ctx.get("new_thread"))
         handle_gen = int(getattr(handle, "generation", 0) or 0)
         state = self._get_session(handle) if not mcp_servers else None
@@ -404,7 +419,7 @@ class QoderAcpDriver(AcpDriver):
                 timeout_s,
             ) is None:
                 return False
-        # Кэшируем только настроенные сессии без эфемерного MCP и Zero-Canon.
+        # Cache only configured sessions without ephemeral MCP or Zero-Canon.
         if not is_zc and not mcp_servers:
             self._store_session(
                 handle,
@@ -417,6 +432,9 @@ class QoderAcpDriver(AcpDriver):
                 ),
             )
         self._acp._active_session_id = session_id
+        if mcp_servers and scope is not None:
+            self._active_capture_session_id = session_id
+            scope.register_cancel_builder(lambda _ctx, sid=session_id: self._build_cancel_payload_for(sid))
         return True
 
     def encode_turn(self, prompt: str, turn_context: Mapping[str, Any] | None = None) -> bytes:
@@ -431,12 +449,13 @@ class QoderAcpDriver(AcpDriver):
     def decode_line(self, line: str | bytes) -> DecodedChunk | None:
         parsed = self._parse_frame(line)
         if parsed is not None and parsed.get("method") == "session/request_permission":
-            # Встроенные и чужие инструменты отклоняются независимо от options.
+            # Deny built-in and foreign tools regardless of the offered options.
             reply = None
             if "id" in parsed:
+                option_id = _select_capture_permission_option(parsed, self._active_capture_session_id)
                 outcome = (
-                    {"outcome": "selected", "optionId": "proceed_once"}
-                    if _should_allow_capture_permission(parsed) else {"outcome": "cancelled"}
+                    {"outcome": "selected", "optionId": option_id}
+                    if option_id is not None else {"outcome": "cancelled"}
                 )
                 reply = (json.dumps({
                     "jsonrpc": "2.0", "id": parsed["id"],
@@ -465,6 +484,11 @@ class QoderAcpDriver(AcpDriver):
         session_id = self.active_session_id
         if session_id is None:
             return b""
+        return self._build_cancel_payload_for(session_id)
+
+    @staticmethod
+    def _build_cancel_payload_for(session_id: str) -> bytes:
+        """Build cancellation without consulting mutable active-session state."""
         return (json.dumps({
             "jsonrpc": "2.0", "method": "session/cancel",
             "params": {"sessionId": session_id},

@@ -162,7 +162,7 @@ def _build_turn_mcp_context(envelope: Any, ctx: Mapping[str, Any]) -> tuple[McpL
             sess, max_request_bytes=int(getattr(cfg_eff, "mcp_max_request_bytes", 1048576)),
             cancel_wait_s=float(getattr(cfg_eff, "mcp_cancel_wait_s", 2.0)), coalesce_ms=int(getattr(cfg_eff, "mcp_coalesce_ms", 25)),
         )
-        wire = TurnMcpSessionSpec(bearer_token=spec_cap.bearer_token, server_name=spec_cap.server_name, suppress_host_tools=suppress_on, emulate_tools=True)
+        wire = TurnMcpSessionSpec(bearer_token=spec_cap.bearer_token, server_name=spec_cap.server_name, suppress_host_tools=suppress_on, emulate_tools=True, allowed_tool_names=frozenset(spec_cap.tool_schemas.keys()))
         return (srv, sess, wire)
     return (None, None, TurnMcpSessionSpec(suppress_host_tools=True, emulate_tools=True)) if suppress_on else (None, None, None)
 def _resolve_cancel_payload(driver: Any, turn_ctx: Mapping[str, object]) -> bytes | None:
