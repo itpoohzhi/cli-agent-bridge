@@ -1435,6 +1435,24 @@
       "upstream_model": "GigaChat-4-708B-A41B"
     },
     {
+      "id": "gigachat-4-708b-a41-openai",
+      "backend": "gigachat-corp",
+      "name": "GigaChat 4 708B A41B (Corp OpenAI API)",
+      "efforts": [
+        "off",
+        "low",
+        "medium",
+        "high"
+      ],
+      "default_effort": "high",
+      "context_window": 524288,
+      "max_tokens": 65536,
+      "images": {
+        "status": "unverified"
+      },
+      "upstream_model": "GigaChat-4-708B-A41B"
+    },
+    {
       "id": "deepseek-v4.1-flash",
       "backend": "neuralwatt",
       "name": "DeepSeek V4.1 Flash (NeuralWatt)",
