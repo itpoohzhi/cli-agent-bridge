@@ -20,12 +20,20 @@ from core.retry_control import RouteCandidate
 from core.route_attempts import RouteFailover, RouteRefusal
 from core.route_cb import RouteCB
 from core.route_cb_guard import acquire_cb_guard
+from core.route_cb_legacy import legacy_failure_action
 from core.route_cb_policy import RouteCBConfig
 
 
 def _error(code: str = "admission_overloaded", *, status: int = 429) -> PassthroughRouteRefusal:
     body = json.dumps({"error": {"code": code, "message": code, "retry_after_s": 7}}).encode()
     return PassthroughRouteRefusal(status, (("X-Bridge-Error-Scope", "local_backpressure"),) if code == "admission_overloaded" else (), body)
+
+
+@pytest.mark.parametrize("trusted,expected", [(True, "ignore"), (False, "quota")])
+def test_legacy_local_backpressure_trust_boundary(trusted: bool, expected: str) -> None:
+    raw_local = _error()
+    raw_local.local_trusted = trusted  # pyright: ignore[reportAttributeAccessIssue]
+    assert legacy_failure_action(raw_local, RouteFailover()) == expected
 
 
 def test_extraction_priority_scope_and_retry() -> None:

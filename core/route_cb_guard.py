@@ -212,7 +212,7 @@ class CBAttemptGuard:
         if self.done:
             return None
         if self.legacy is not None:
-            return self._record_legacy_error(canonical_local_refusal(error) if isinstance(error, RouteRefusal) else error, host, failover, quota_rules, now)
+            return self._record_legacy_error(error, host, failover, quota_rules, now)
         try:
             recorded, status, detail = self._route_error_details(error, host, quota_rules)
             outcome = FailureOutcome(status=status, error=error, detail=detail, route_count=self.route_count)
