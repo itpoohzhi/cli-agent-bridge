@@ -188,6 +188,13 @@ def test_runtime_normalizes_before_respond_or_raise(
         assert json.loads(sink.write.call_args.args[0])["error"]["upstream_code"] == "admission_overloaded"
 
 
+def test_runtime_fsm_classifies_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    rt: Any = object.__new__(_RequestRuntime)
+    rt.slide, rt.exchange, rt._fsm = SimpleNamespace(deadline_s=float("inf")), SimpleNamespace(window=None, sink=Mock(client_gone=lambda: False)), Mock(classify_timeout=Mock(return_value=True))
+    monkeypatch.setattr("core.passthrough_adapter_runtime.fsm_enabled", lambda: True)
+    assert rt._is_timeout_error(TimeoutError()) is True
+
+
 def test_successful_sink_keeps_empty_error_reason() -> None:
     view = quarantine_sink_view(SimpleNamespace(status=200), "")
     assert view.status == 200 and view.error_type() == ""
