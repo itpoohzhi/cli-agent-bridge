@@ -73,14 +73,18 @@ def test_dashscope_intl_compiled_fleet_and_4key_failover_order() -> None:
         assert fleet["aliases"][f"qwen4-max-{eff}"] == {"backend_id": "qwen4-max", "backend": "dashscope-intl", "effort": eff}
 
 
-def test_provider_zero_overrides_exclude_dashscope_pool(monkeypatch) -> None:
-    monkeypatch.setenv("BRIDGE_ROUTING_ZERO_WEIGHT_OVERRIDE_EXCLUDE", "1")
+def test_provider_zero_overrides_exclude_dashscope_pool(monkeypatch, tmp_path) -> None:
+    monkeypatch.delenv("BRIDGE_ROUTING_ZERO_WEIGHT_OVERRIDE_EXCLUDE", raising=False)
+    monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(tmp_path / "missing-dynamic-config.json"))
     fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
     qwen = next(m for m in fleet["models"] if m["id"] == "qwen4-max")
     overrides = WeightsOverrideDoc(providers=dict.fromkeys(DASHSCOPE_PROVIDERS, 0))
     routing = apply_weight_overrides("qwen4-max", qwen["routing"], overrides)
     assert all(routing["weight_sources"][pid] == "provider-override" for pid in DASHSCOPE_PROVIDERS)
     assert list(route_order("qwen4-max", {**qwen, "routing": routing}, "seed")) == ["qoder-acp"]
+    kimi = next(m for m in fleet["models"] if m["id"] == "kimi-k3.1-pro")
+    routing = apply_weight_overrides("kimi-k3.1-pro", kimi["routing"], overrides)
+    assert list(route_order("kimi-k3.1-pro", {**kimi, "routing": routing}, "seed")) == ["neuralwatt"]
 
 
 def test_dashscope_intl_kimi_failover_routes_and_aliases() -> None:
