@@ -22,7 +22,7 @@ from core.nonstream_usage import internal_usage_injected
 from core.passthrough_abort_fsm import PassthroughAbortFSM, abort_socket_locked, fsm_enabled, pick_reopen_fn
 from core.passthrough_sliding_window import FLAG_PASSTHROUGH_SLIDING_WINDOW, open_sliding_deadline
 from core.passthrough_stream_options import (BoundedNegativeCache, model_scope_hash, prepare_stream_usage_body, should_retry_stream_options, strip_stream_options)
-from core.refusal_policy import emit_local_refusal, transport_refusal
+from core.refusal_policy import emit_local_refusal, is_canonical_local_refusal, transport_refusal
 from core.route_attempts import RouteRefusal, evaluate_presend_candidate, failover_from_mapping
 from core.runtime_env import flag_enabled
 from core.slot_acquire import acquire_slot_cancellable
@@ -261,7 +261,7 @@ class _RequestRuntime:
                 self._check()
                 refusal = transport_refusal(PassthroughRouteRefusal(response.status, headers, body), getattr(adapter, "base_url", None) or (getattr(adapter, "config", None) or {}).get("base_url"))
                 setattr(request.sink, "local_trusted", getattr(refusal, "local_trusted", False))
-                if (evaluation.is_refusal or refusal.status_code == 503) and getattr(request.sink, "accepts_presend_errors", False):
+                if (evaluation.is_refusal or is_canonical_local_refusal(refusal)) and getattr(request.sink, "accepts_presend_errors", False):
                     raise refusal
                 if emit_local_refusal(refusal, request.sink):
                     return

@@ -152,21 +152,36 @@ def test_noncanonical_local_refusal(trusted: bool, status: int, code: str) -> No
 
 
 @pytest.mark.parametrize("routing", [False, True])
-def test_runtime_normalizes_before_respond_or_raise(routing: bool) -> None:
-    original = _error()
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("is_refusal", [False, True])
+def test_runtime_normalizes_before_respond_or_raise(
+    routing: bool, remote: bool, is_refusal: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = PassthroughRouteRefusal(503, (), b"upstream outage") if remote else _error()
     sink = SimpleNamespace(accepts_presend_errors=routing, start=Mock(), write=Mock())
     runtime: Any = object.__new__(_RequestRuntime)
-    runtime.adapter = SimpleNamespace(config={"base_url": "http://127.0.0.1:9887"},
-        _read_presend_body=lambda _: original.response_body, _response_headers=lambda _: original.response_headers)
+    runtime.adapter = SimpleNamespace(config={"base_url": "https://api.example.com" if remote else "http://127.0.0.1:9887"},
+        _read_presend_body=lambda _: original.response_body, _response_headers=lambda _: original.response_headers,
+        _emit_response=Mock(return_value=True))
     runtime.exchange = SimpleNamespace(sink=sink)
-    runtime.response = SimpleNamespace(status=429)
+    runtime.response = SimpleNamespace(status=original.status_code)
     runtime._check = lambda: None
-    if routing:
-        with pytest.raises(RouteRefusal) as caught:
+    # Isolate the runtime decision from the presend classifier's failover policy.
+    monkeypatch.setattr("core.passthrough_adapter_runtime.evaluate_presend_candidate",
+        lambda *_: SimpleNamespace(is_refusal=is_refusal, body=original.response_body))
+    if remote and not (routing and is_refusal):
+        runtime.respond()
+        runtime.adapter._emit_response.assert_called_once_with(runtime.response, sink, (b"upstream outage", False))
+        assert runtime.successful is True
+        sink.start.assert_not_called()
+        sink.write.assert_not_called()
+    elif routing:
+        with pytest.raises(PassthroughRouteRefusal) as caught:
             runtime.respond()
         assert caught.value.status_code == 503
-        assert dict(caught.value.response_headers)["Retry-After"] == "7"
+        assert dict(caught.value.response_headers).get("Retry-After") == (None if remote else "7")
         assert dict(caught.value.response_headers)["Content-Length"] == str(len(caught.value.response_body))
+        runtime.adapter._emit_response.assert_not_called()
     else:
         runtime.respond()
         assert sink.start.call_args.args[0] == 503
