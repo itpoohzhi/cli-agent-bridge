@@ -142,6 +142,38 @@ class TestRepetitionGuard(unittest.TestCase):
         _, detected = guard.feed(plain_tags)
         self.assertFalse(detected, "список обычных тегов через запятую не должен триггерить FP")
 
+    def test_repetition_guard_pipe_prose_and_non_table_pipes_detected(self):
+        samples = (
+            ("double_pipe_prose", "The expression a || b is true.\n" * 100),
+            ("single_pipe_loop", "| repeated loop line\n" * 30),
+        )
+        for name, text in samples:
+            with self.subTest(case=name):
+                self.assertTrue(RepetitionGuard().detect(text))
+                self.assertTrue(RepetitionGuard().feed(text)[1])
+                chunked = RepetitionGuard()
+                detected = False
+                for idx in range(0, len(text), 17):
+                    _, hit = chunked.feed(text[idx : idx + 17])
+                    detected = detected or hit
+                self.assertTrue(detected)
+
+        table = "| ColA | ColB |\n| --- | --- |\n" + ("| val | 0 |\n" * 40)
+        chunked_table = RepetitionGuard()
+        table_detected = False
+        for line in table.splitlines(keepends=True):
+            _, hit = chunked_table.feed(line)
+            table_detected = table_detected or hit
+        self.assertFalse(table_detected)
+        self.assertFalse(RepetitionGuard().detect(table))
+        self.assertTrue(
+            chunked_table.feed("The expression a || b is true.\n" * 100)[1]
+        )
+
+        zeros = ", ".join(["0"] * 40)
+        self.assertFalse(RepetitionGuard().feed(zeros)[1])
+        self.assertFalse(RepetitionGuard().detect(zeros))
+
     def test_repetition_guard_exact_session_73c65940_step_95_reproduction(self):
         # Дословный фрагмент шага 95 из сессии session-73c65940
         verbatim_step_95 = (

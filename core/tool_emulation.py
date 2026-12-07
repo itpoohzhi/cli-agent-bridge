@@ -533,25 +533,48 @@ class RepetitionLoopDetected(LiveParserError):
     code = "upstream_repetition_loop"
 
 
-_GUARD_DATA_LINE_RE = re.compile(
-    r"^(?:[-=*_]{3,}|\|.*|.*\||.*\|.*\|.*|[\d\s.,;:+()\[\]{}%−-]+)$")
+_SEPARATOR_LINE_RE = re.compile(r"^[-=*_]{3,}$")
+_TABLE_SEP_LINE_RE = re.compile(
+    r"^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?$"
+)
+_NUMERIC_VECTOR_LINE_RE = re.compile(r"^(?=.*\d)[\d\s.,;:+()\[\]{}%−-]+$")
+
+
+def _is_guard_data_line(stripped: str, in_table: bool) -> tuple[bool, bool]:
+    """Определить, нужно ли пропустить строку и активна ли Markdown-таблица."""
+    if _TABLE_SEP_LINE_RE.fullmatch(stripped):
+        return True, True
+    if in_table:
+        if stripped and "|" in stripped and "||" not in stripped:
+            return True, True
+        in_table = False
+    if _SEPARATOR_LINE_RE.fullmatch(stripped) or _NUMERIC_VECTOR_LINE_RE.fullmatch(
+        stripped
+    ):
+        return True, in_table
+    return False, in_table
 
 
 def _unpack_guard_state(
     state: tuple[Any, ...] | None,
-) -> tuple[str, int, int]:
+) -> tuple[str, int, int, bool]:
     if not state:
-        return "", 0, 0
-    if len(state) == 2:
-        return str(state[0] or ""), int(state[1] or 0), 0
-    return str(state[0] or ""), int(state[1] or 0), int(state[2] or 0)
+        return "", 0, 0, False
+    fence_char = str(state[0] or "")
+    fence_len = int(state[1] or 0) if len(state) >= 2 else 0
+    inline_ticks = int(state[2] or 0) if len(state) >= 3 else 0
+    in_table = bool(state[3]) if len(state) >= 4 else False
+    return fence_char, fence_len, inline_ticks, in_table
 
 
 def _pack_guard_state(
-    fence_char: str, fence_len: int, inline_ticks: int
-) -> tuple[str, int, int] | None:
-    if fence_len or inline_ticks:
-        return (fence_char, fence_len, inline_ticks)
+    fence_char: str,
+    fence_len: int,
+    inline_ticks: int,
+    in_table: bool = False,
+) -> tuple[str, int, int, bool] | None:
+    if fence_len or inline_ticks or in_table:
+        return (fence_char, fence_len, inline_ticks, in_table)
     return None
 
 
@@ -583,10 +606,10 @@ def _strip_inline_code_line(raw_line: str, inline_ticks: int) -> tuple[str, int]
 
 def _strip_code_for_guard(
     text: str, state: tuple[Any, ...] | None = None
-) -> tuple[str, tuple[str, int, int] | None]:
-    """Текст без fenced/inline-кода и строк-разделителей Markdown (защита от FP)."""
+) -> tuple[str, tuple[str, int, int, bool] | None]:
+    """Текст без fenced/inline-кода, разделителей, таблиц и числовых векторов."""
     out: list[str] = []
-    fence_char, fence_len, inline_ticks = _unpack_guard_state(state)
+    fence_char, fence_len, inline_ticks, in_table = _unpack_guard_state(state)
     for raw_line in text.splitlines(keepends=True):
         line = raw_line.rstrip("\r\n")
         char, run, rest = _fence_run(line)
@@ -597,11 +620,19 @@ def _strip_code_for_guard(
         if _is_fence_open(char, run, rest):
             fence_char, fence_len = char, run
             inline_ticks = 0
+            in_table = False
             continue
         stripped_line, inline_ticks = _strip_inline_code_line(raw_line, inline_ticks)
-        if not _GUARD_DATA_LINE_RE.fullmatch(stripped_line.strip()):
+        if inline_ticks:
+            in_table = False
             out.append(stripped_line)
-    return "".join(out), _pack_guard_state(fence_char, fence_len, inline_ticks)
+            continue
+        skip, in_table = _is_guard_data_line(stripped_line.strip(), in_table)
+        if not skip:
+            out.append(stripped_line)
+    return "".join(out), _pack_guard_state(
+        fence_char, fence_len, inline_ticks, in_table
+    )
 
 
 class RepetitionGuard:
