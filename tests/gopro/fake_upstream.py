@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import ssl
+import socket
 import threading
 import time
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import BaseServer
 from typing import final, override
 
 from core.gopro_limits import GoProLimits
@@ -84,7 +86,7 @@ class _BaseFakeHandler(BaseHTTPRequestHandler):
             self._reply(HTTPStatus.OK, json.dumps({"tok": owner.token, "exp": int(expiry)}).encode())
         elif self.path == owner.limits.models_path:
             self._reply(HTTPStatus.OK, b'{"object":"list","data":[]}')
-        elif self.path == owner.limits.chat_path:
+        elif self.path in (owner.limits.chat_path, owner.limits.openai_chat_path):
             self._stream()
         else:
             self._reply(HTTPStatus.NOT_FOUND, b'{"error":"not_found"}')
@@ -171,6 +173,13 @@ class FakeUpstream:
             owner = self
 
         return BoundHandler
+
+    def serve_connection(self, connection: socket.socket) -> None:
+        """Обслуживает один настоящий HTTP-запрос без TCP bind (socketpair для CI)."""
+        handler = self._handler()
+        server = BaseServer(("127.0.0.1", 0), handler)
+        with connection:
+            _ = handler(connection, ("127.0.0.1", 0), server)
 
     @staticmethod
     def frame(event: str, payload: dict[str, object]) -> bytes:

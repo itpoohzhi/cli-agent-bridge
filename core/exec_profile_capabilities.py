@@ -52,6 +52,7 @@ _HTTP_PROTOCOLS: Final[tuple[str, ...]] = (
     "neuralwatt",
     "dashscope",
     "gigachat_gopro",
+    "gigachat_gopro_openai",
     "cloudru",
     "opencode-go",
 )

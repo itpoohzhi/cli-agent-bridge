@@ -31,7 +31,6 @@ models_overrides:
     input: [text]
   minimax-m4:
     name: MiniMax M4 (Qoder ACP)
-    quorum_eligible: true
     efforts: [low, medium, high, xhigh, max]
     default_effort: high
     context_window: 1000000

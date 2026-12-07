@@ -8,7 +8,7 @@ import threading
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Unpack, cast, final, override
+from typing import Unpack, cast, override
 
 from adapters.passthrough_adapter import (
     PassthroughAdapter, PassthroughLimits, ResponseSink as PassthroughResponseSink,
@@ -56,7 +56,6 @@ def _allow_dict(entry: AllowEntry) -> Mapping[str, object]:
     return {"scheme": entry.scheme, "host": entry.host, "port": entry.port, "path_prefix": entry.path_prefix}
 
 
-@final
 class GigaChatGoProAdapter(PassthroughAdapter):
     """Passthrough-семейство без loopback-пула и клиентского upstream auth."""
 
@@ -78,12 +77,13 @@ class GigaChatGoProAdapter(PassthroughAdapter):
         self._gopro_limits: GoProLimits = load_gopro_limits(settings)
         self._validate_settings(base, idle, concurrency, allow)
         assert isinstance(base, str) and isinstance(idle, (int, float))
-        self._base_url, self._gopro_concurrent = base, concurrency
+        self._base_url: str = base
+        self._gopro_concurrent: int = concurrency
         self._allow: tuple[Mapping[str, object], ...] = tuple(dict(e) for e in allow)
         self._gopro_idle: float = float(idle)
         self._transport: GoProTransport | None = None
         self._transport_lock: threading.RLock = threading.RLock()
-        self._limits = replace(
+        self._limits: PassthroughLimits = replace(
             PassthroughLimits.from_env(), idle_timeout_s=self._gopro_idle,
             total_timeout_s=self._gopro_limits.safety_cap_s,
             stream_safety_cap_s=self._gopro_limits.safety_cap_s,
@@ -194,9 +194,7 @@ class GigaChatGoProAdapter(PassthroughAdapter):
         raw_max, raw_safe = model.get("max_tokens"), model.get("safe_input_tokens")
         max_tokens = _positive(raw_max) if raw_max is not None else self._gopro_limits.default_max_tokens
         safe_in = _positive(raw_safe) if raw_safe is not None else self._gopro_limits.default_safe_input_tokens
-        payload = build_gopro_request(
-            session.sanitized_body, upstream, max_tokens, self._gopro_limits, safe_input_tokens=safe_in,
-        )
+        payload = self._build_payload(session.sanitized_body, upstream, max_tokens, safe_in)
         stream = body.get("stream") is True
         raw_opts = body.get("stream_options")
         inc = isinstance(raw_opts, Mapping) and cast("Mapping[str, object]", raw_opts).get("include_usage") is True
@@ -206,6 +204,18 @@ class GigaChatGoProAdapter(PassthroughAdapter):
             limits=self._gopro_limits, request_id=session.request_id,
         )
         return session.session_id, session.session_class, session.request_id, canonical, payload, stream, transcoder
+
+    def _chat_path(self) -> str:
+        """Выбирает путь протокола из SSOT."""
+        return self._gopro_limits.chat_path
+
+    def _build_payload(
+        self, sanitized_body: Mapping[str, object], upstream: str, max_tokens: int, safe_in: int,
+    ) -> bytes:
+        """Делегирует сериализацию чистому кодеку протокола."""
+        return build_gopro_request(
+            sanitized_body, upstream, max_tokens, self._gopro_limits, safe_input_tokens=safe_in,
+        )
 
     @staticmethod
     def _to_mapping(error: Exception) -> GoProErrorMapping:
@@ -240,7 +250,7 @@ class GigaChatGoProAdapter(PassthroughAdapter):
         aggregator = StreamResponseAggregator(canonical, request_id=rid)
         ctx = (stream, sclass, SSEFrameParser(), aggregator)
         transport = self._get_transport()
-        with transport.open(self._gopro_limits.chat_path, payload, request_id=rid, session_id=sid) as resp:
+        with transport.open(self._chat_path(), payload, request_id=rid, session_id=sid) as resp:
             for piece in transport.chunks(resp):
                 if sink.client_gone():
                     return

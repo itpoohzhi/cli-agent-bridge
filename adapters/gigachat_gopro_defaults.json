@@ -1,5 +1,6 @@
 {
   "token_path": "/v1/token",
+  "openai_chat_path": "/openai/v1/chat/completions",
   "chat_path": "/v2/chat/completions",
   "models_path": "/v1/models",
   "env_file_env": "BRIDGE_GIGACHAT_CORP_ENV_FILE",
