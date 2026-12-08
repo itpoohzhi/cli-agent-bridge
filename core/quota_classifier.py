@@ -181,8 +181,6 @@ def classify_429(
             if name == "retry-after":
                 retry_after = max(retry_after or 0, seconds)
     is_quota = _quota_body(text, rules) or max(resets, default=0) > rules.reset_threshold_s
-    if is_quota and max(resets, default=0) <= 1:
-        resets = [rules.cooldown_default_s]
     reset_s = min(rules.cooldown_max_s, max(resets, default=rules.cooldown_default_s))
     return QuotaClassification(
         is_quota,

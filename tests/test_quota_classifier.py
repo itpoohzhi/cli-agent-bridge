@@ -139,8 +139,8 @@ def test_quota_never_retries_even_with_zero_retry_after() -> None:
         ({"Retry-After": formatdate(NOW + 7200, usegmt=True)}, 7200),
         ({"X-RateLimit-Reset-Requests": str(NOW + 7200)}, 7200),
         ({"x-ratelimit-reset-tokens": "2h"}, 7200),
-        ({"Retry-After": "-10"}, 3600),
-        ({"Retry-After": formatdate(NOW - 10, usegmt=True)}, 3600),
+        ({"Retry-After": "-10"}, 0),
+        ({"Retry-After": formatdate(NOW - 10, usegmt=True)}, 0),
     ],
 )
 def test_reset_from_headers(headers: dict[str, str], expected: float) -> None:
@@ -280,3 +280,11 @@ def test_epoch_threshold_is_configurable() -> None:
     relative = classify_429(headers={"x-ratelimit-reset-requests": "999"}, body=b"b", rules=rules, now_s=2000)
     absolute = classify_429(headers={"x-ratelimit-reset-requests": "2500"}, body=b"b", rules=rules, now_s=2000)
     assert (relative.reset_s, absolute.reset_s) == (999, 500)
+
+
+def test_usage_limit_without_retry_after_uses_default() -> None:
+    from core.quota_classifier import QuotaRules, classify_429
+
+    rules = QuotaRules.from_config({}, env={"BRIDGE_QUOTA_COOLDOWN_DEFAULT_S": "123"})
+    result = classify_429({}, b"usage_limit_reached", rules)
+    assert result.is_quota and result.reset_s == 123

@@ -118,9 +118,8 @@ class QuarantineV2Tracker:
                 key = self.resolve_pair_key(model_id, transport)
             except ValueError as exc:
                 return invalid_key_status(str(model_id), str(exc), ctx.cfg.MODE)
-            decision = decide(ctx, key, now)
-            rec = safe_peek(ctx.state_dir, key)
-            mirror_quarantine(key, rec, now, ctx.cfg.MODE, self._quota_cache)
+            decision = decide(ctx, key, now, journal=False)
+            rec = safe_peek(ctx.state_dir, key, read_only=True)
             return {**format_status(key, decision, rec, now, ctx.cfg), **self._mode_meta()}
 
     def is_penalized(self, model_id: str, transport: str | None = None) -> tuple[bool, float]:
@@ -200,9 +199,10 @@ class QuarantineV2Tracker:
             rec = record_event(self._ctx, ev, now, request_id)
             decision = decide(self._ctx, key, now)
             rec_dict = dict(rec) if rec is not None else safe_peek(self._ctx.state_dir, key)
-            mirror_quarantine(key, rec_dict, now, self._ctx.cfg.MODE, self._quota_cache)
+            mode, quota_cache = self._ctx.cfg.MODE, self._quota_cache
             st = format_status(key, decision, rec_dict, now, self._ctx.cfg.MODE)
-            return bool(st["is_penalized"]), int(st["fails"]), float(st["penalized_until"])
+        mirror_quarantine(key, rec_dict, now, mode, quota_cache)
+        return bool(st["is_penalized"]), int(st["fails"]), float(st["penalized_until"])
 
     def record_start_success(
         self, model_id: str, transport: str | None = None, request_id: str | None = None

@@ -1,13 +1,16 @@
 """Единые транспортные ключи и зеркало активного карантина в quota cache."""
 from __future__ import annotations
 
+import fcntl
 import json
+import logging
 import os
 import sys
 import tempfile
+import threading
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, cast
 
 
 class QuotaCache(Protocol):
@@ -26,23 +29,38 @@ def cooldown_floor() -> float:
     return max(0.0, float(os.environ.get("BRIDGE_QUOTA_CACHE_MIN_TTL_S", "60")))
 
 
-def _record_file_429(path: Path, scope: str, ttl_s: float, reason: str, now: float) -> None:
-    """Атомарно обновляет файл квот без загрузки HTTP-фасада."""
+_LOGGER = logging.getLogger(__name__)
+_mirror_failures = 0
+_FAILURE_LOCK = threading.Lock()
+
+
+def get_mirror_failure_count() -> int:
+    """Возвращает число неудачных записей файлового зеркала."""
+    with _FAILURE_LOCK:
+        return _mirror_failures
+
+
+def _expiry(value: object) -> int | float | None:
+    if not isinstance(value, dict):
+        return None
+    expires = cast(dict[str, object], value).get("expires_at")
+    return expires if isinstance(expires, (int, float)) and not isinstance(expires, bool) else None
+
+
+def _live_entries(path: Path, now: float) -> dict[str, object]:
+    try:
+        data = cast(object, json.loads(path.read_bytes()))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("quota cache must contain an object")
+    return {k: v for k, v in cast(dict[str, object], data).items()
+            if (expires := _expiry(v)) is None or not expires <= now}
+
+
+def _replace_entries(path: Path, entries: dict[str, object]) -> None:
     temporary = None
     try:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeDecodeError):
-            data = {}
-        if not isinstance(data, dict):
-            data = {}
-        entries = {
-            k: v for k, v in data.items()
-            if isinstance(v, dict) and isinstance(v.get("expires_at"), (int, float))
-            and v["expires_at"] > now
-        }
-        expires = max(entries.get(scope, {}).get("expires_at", 0), now + ttl_s)
-        entries[scope] = {"expires_at": expires, "reason": reason}
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=path.parent, prefix=path.name + ".", delete=False,
         ) as stream:
@@ -50,11 +68,26 @@ def _record_file_429(path: Path, scope: str, ttl_s: float, reason: str, now: flo
             os.fchmod(stream.fileno(), 0o600)
             json.dump(entries, stream)
         os.replace(temporary, path)
-    except (OSError, ValueError):
-        pass
     finally:
         if temporary is not None:
             Path(temporary).unlink(missing_ok=True)
+
+
+def _record_file_429(path: Path, scope: str, ttl_s: float, reason: str, now: float) -> None:
+    """Сериализует весь read-modify-replace через постоянный lock-файл."""
+    global _mirror_failures
+    try:
+        lock_path = path.with_name(path.name + ".lock")
+        with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600), "a+b") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            entries = _live_entries(path, now)
+            expires = _expiry(entries.get(scope)) or 0
+            entries[scope] = {"expires_at": max(expires, now + ttl_s), "reason": reason}
+            _replace_entries(path, entries)
+    except (OSError, ValueError) as exc:
+        with _FAILURE_LOCK:
+            _mirror_failures += 1
+        _LOGGER.warning("quota cache mirror failed for %s: %s", scope, exc)
 
 
 def mirror_quarantine(

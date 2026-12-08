@@ -24,7 +24,9 @@ def _is_tick_stale(snap: LedgerDict, now: float, stale_seconds: float) -> bool:
     return (now - float(last_tick)) > stale_seconds
 
 
-def _decide_dynamic(ctx: EngineContext, snap: LedgerDict, rec: RecordDict, now: float) -> Decision:
+def _decide_dynamic(
+    ctx: EngineContext, snap: LedgerDict, rec: RecordDict, now: float, journal: bool = True,
+) -> Decision:
     state = rec["state"]
     if state == "QUARANTINE":
         until = rec["quarantine_until"]
@@ -46,38 +48,34 @@ def _decide_dynamic(ctx: EngineContext, snap: LedgerDict, rec: RecordDict, now: 
     if ctx.cfg.MODE == "shadow":
         return Decision(allowed=True, reason="SHADOW", would_deny=True)
     if expired and _is_tick_stale(snap, now, float(ctx.cfg.TICK_STALE_SECONDS)):
-        append_journal(
-            ctx.state_dir,
-            JournalRecord(
-                now,
-                "preflight",
-                rec["key"],
-                "downgraded",
-                "TICK_STALE_DOWNGRADE",
+        if journal:
+            append_journal(ctx.state_dir, JournalRecord(
+                now, "preflight", rec["key"], "downgraded", "TICK_STALE_DOWNGRADE",
                 {"base_reason": base_reason},
-            ),
-        )
+            ))
         return Decision(allowed=True, reason="TICK_STALE", would_deny=True)
     return Decision(allowed=False, reason=base_reason, would_deny=True)
 
 
-def decide(ctx: EngineContext, key: str, now: float) -> Decision:
+def decide(ctx: EngineContext, key: str, now: float, *, journal: bool = True) -> Decision:
     """Принимает решение допуска без мутации леджера по строгому порядку AD-007."""
     parse_pair_key(key)
     ts = validate_now(now)
     layer = load_static_layer(ctx.hard_exclude_path, ctx.model_notes_path)
     if not layer.verified:
-        append_journal(
-            ctx.state_dir, JournalRecord(ts, "preflight", key, "denied", "HARD_EXCLUDE_UNVERIFIED")
-        )
+        if journal:
+            append_journal(
+                ctx.state_dir, JournalRecord(ts, "preflight", key, "denied", "HARD_EXCLUDE_UNVERIFIED")
+            )
         return Decision(allowed=False, reason="HARD_EXCLUDE_UNVERIFIED", would_deny=True)
     if is_hard_excluded(layer, key):
         return Decision(allowed=False, reason="HARD_EXCLUDED", would_deny=True)
     try:
-        snap, rec = Ledger(ctx.state_dir).peek_record(key)
+        snap, rec = Ledger(ctx.state_dir).peek_record(key, read_only=not journal)
     except LedgerError:
-        append_journal(ctx.state_dir, JournalRecord(ts, "preflight", key, "denied", "READ_ERROR"))
+        if journal:
+            append_journal(ctx.state_dir, JournalRecord(ts, "preflight", key, "denied", "READ_ERROR"))
         return Decision(allowed=False, reason="READ_ERROR", would_deny=True)
     if rec is None or rec["legacy"] or rec["state"] in {"LIVE", "GRACE"}:
         return Decision(allowed=True, reason="ALLOWED", would_deny=False)
-    return _decide_dynamic(ctx, snap, rec, ts)
+    return _decide_dynamic(ctx, snap, rec, ts, journal)

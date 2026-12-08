@@ -55,12 +55,15 @@ def rate_limit_error_body(out: Mapping[str, Any]) -> dict[str, Any] | None:
     info = parse_claude_rate_limit(out)
     if info is None:
         return None
-    return {"message": info.message[:500], "type": "rate_limit_error", "code": 429,
-            "upstream_code": info.code, "retry_after_s": info.retry_after_s or None}
+    error = {"message": info.message[:500], "type": "rate_limit_error", "code": 429,
+             "upstream_code": info.code}
+    if info.retry_after_s > 0:
+        error["retry_after_s"] = info.retry_after_s
+    return error
 
 
 def error_headers(error: Mapping[str, Any]) -> dict[str, str] | None:
     retry = error.get("retry_after_s")
     if not isinstance(retry, bool) and isinstance(retry, (int, float)) and math.isfinite(retry) and retry > 0:
         return {"Retry-After": str(math.ceil(retry))}
-    return None
+    return {"Retry-After": "1"} if error.get("code") == 503 else None

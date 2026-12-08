@@ -31,9 +31,9 @@ def safe_tick_step(fn: Callable[[], Any]) -> None:
         _LOGGER.warning("quarantine-v2 ticker step failed: %s", exc)
 
 
-def safe_peek(state_dir: Path, key: str) -> dict[str, Any] | None:
+def safe_peek(state_dir: Path, key: str, *, read_only: bool = False) -> dict[str, Any] | None:
     try:
-        _, rec = Ledger(state_dir).peek_record(key)
+        _, rec = Ledger(state_dir).peek_record(key, read_only=read_only)
         return dict(rec) if rec is not None else None
     except LedgerError:
         return None

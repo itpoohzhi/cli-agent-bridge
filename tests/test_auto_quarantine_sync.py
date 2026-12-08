@@ -9,10 +9,9 @@ from core.quota_classifier import QuotaRules, classify_429
 from test_quarantine_v2_bridge import _make_tracker
 
 
-@pytest.mark.parametrize("retry", ["0", "1"])
-def test_synthetic_retry_uses_configured_default(retry: str) -> None:
+def test_missing_retry_uses_configured_default() -> None:
     rules = QuotaRules.from_config(env={"BRIDGE_QUOTA_COOLDOWN_DEFAULT_S": "123"})
-    assert classify_429({"Retry-After": retry}, b"usage_limit_reached", rules).reset_s == 123
+    assert classify_429({}, b"usage_limit_reached", rules).reset_s == 123
 
 
 def test_route_and_preflight_share_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -25,7 +24,7 @@ def test_route_and_preflight_share_probe(tmp_path: Path, monkeypatch: pytest.Mon
     assert entry["expires_at"] - clock[0] == pytest.approx(120)
     cache_path.unlink()
     tracker.get_model_status("m")
-    assert "m@claude-p" in json.loads(cache_path.read_text())
+    assert not cache_path.exists()
     clock[0] += 121
     tracker.tick_now()
     status = tracker.get_model_status("m")
@@ -92,4 +91,149 @@ def test_mirror_file_without_importing_server(tmp_path: Path, monkeypatch: pytes
         "m@custom": {"expires_at": 200, "reason": "quarantine_v2"},
     }
     assert path.stat().st_mode & 0o777 == 0o600
-    assert list(tmp_path.iterdir()) == [path]
+    assert set(tmp_path.glob("quota.json*")) == {path, path.with_name(path.name + ".lock")}
+
+
+def test_status_is_read_only_and_outcome_mirrors_outside_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import Mock
+
+    from core import quarantine_cache_sync as sync
+    from core import quarantine_v2_adapter as adapter
+
+    path = tmp_path / "quota.json"
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(path))
+    tracker, _ = _make_tracker(tmp_path)
+    original = sync.mirror_quarantine
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def mirror(*args: object) -> None:
+            assert pool.submit(lambda: tracker.mode).result(timeout=5) == "enforcing"
+            original(*args)
+
+        monkeypatch.setattr(adapter, "mirror_quarantine", mirror)
+        tracker.record_start_failure("m", "quota", 120)
+    assert "m@bridge" in json.loads(path.read_text())
+    replace = Mock(side_effect=AssertionError("status wrote a file"))
+    file_mirror = Mock(side_effect=AssertionError("status mirrored quota"))
+    monkeypatch.setattr(sync.os, "replace", replace)
+    monkeypatch.setattr(sync, "_record_file_429", file_mirror)
+    assert tracker.get_model_status("m")["state"] == "QUARANTINE"
+    replace.assert_not_called()
+    file_mirror.assert_not_called()
+
+
+@pytest.mark.parametrize("second_scope,first_ttl,second_ttl", [
+    ("B", 100, 200), ("A", 100, 200), ("A", 200, 100),
+])
+def test_concurrent_file_writers_preserve_scopes_and_maximum(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    second_scope: str, first_ttl: float, second_ttl: float,
+) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from core import quarantine_cache_sync as sync
+
+    path = tmp_path / "quota.json"
+    first_read, second_attempt = threading.Event(), threading.Event()
+    load, flock = sync._live_entries, sync.fcntl.flock
+
+    def locked(fd: int, operation: int) -> None:
+        assert sync.os.fstat(fd).st_ino == path.with_name(path.name + ".lock").stat().st_ino
+        if first_read.is_set():
+            second_attempt.set()
+        flock(fd, operation)
+
+    def read(cache_path: Path, now: float) -> dict[str, object]:
+        if not first_read.is_set():
+            first_read.set()
+            assert second_attempt.wait(timeout=5)
+        return load(cache_path, now)
+
+    monkeypatch.setattr(sync.fcntl, "flock", locked)
+    monkeypatch.setattr(sync, "_live_entries", read)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(sync._record_file_429, path, "A", first_ttl, "quota", 100)
+        assert first_read.wait(timeout=5)
+        second = pool.submit(sync._record_file_429, path, second_scope, second_ttl, "quota", 100)
+        first.result(timeout=5)
+        second.result(timeout=5)
+    data = json.loads(path.read_text())
+    expected = {"A": {"expires_at": 100 + first_ttl, "reason": "quota"}}
+    expected[second_scope] = {"expires_at": 100 + max(first_ttl if second_scope == "A" else 0, second_ttl), "reason": "quota"}
+    assert data == expected
+
+
+def test_foreign_schema_entries_survive_mirror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.quarantine_cache_sync import mirror_quarantine
+
+    path = tmp_path / "quota.json"
+    foreign = {"legacy": {"until": 123}, "bool": {"expires_at": True}, "text": "unknown",
+               "string": {"expires_at": "100"}, "null": None}
+    path.write_text(json.dumps({**foreign, "expired": {"expires_at": 100}}))
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(path))
+    mirror_quarantine("m|custom", {"state": "QUARANTINE", "quarantine_until": 200}, 100, "enforcing")
+    assert json.loads(path.read_text()) == {
+        **foreign, "m@custom": {"expires_at": 200, "reason": "quarantine_v2"},
+    }
+
+
+def test_write_failure_is_logged_and_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    from core import quarantine_cache_sync as sync
+
+    path = tmp_path / "quota.json"
+    path.write_text('{"legacy": {"until": 123}}')
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(path))
+
+    def fail_replace(*args: object) -> None:
+        raise PermissionError("write denied")
+
+    monkeypatch.setattr(sync.os, "replace", fail_replace)
+    before = sync.get_mirror_failure_count()
+    sync.mirror_quarantine("m|custom", {"state": "QUARANTINE", "quarantine_until": 200}, 100, "enforcing")
+    assert sync.get_mirror_failure_count() == before + 1
+    assert "quota cache mirror failed for m@custom: write denied" in caplog.text
+    assert json.loads(path.read_text()) == {"legacy": {"until": 123}}
+    assert set(tmp_path.glob("quota.json*")) == {path, path.with_name(path.name + ".lock")}
+
+
+@pytest.mark.parametrize("case", ["fresh", "missing_lock", "stale", "invalid_static", "invalid_ledger"])
+def test_status_never_creates_locks_or_appends_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    import os
+    from unittest.mock import Mock
+
+    from core.quarantine_machine import preflight
+
+    tracker, clock = _make_tracker(tmp_path)
+    state_dir = tmp_path / "qv2-state"
+    if case != "fresh":
+        tracker.record_start_failure("m", "quota", 120)
+    if case == "missing_lock":
+        (state_dir / "ledger-v2.lock").unlink()
+    if case == "stale":
+        clock[0] += 100000
+    if case == "invalid_static":
+        (state_dir / "hard-exclude.json").write_text("invalid")
+    if case == "invalid_ledger":
+        (state_dir / "ledger-v2.json").write_text("invalid")
+    before = {p.name: p.read_bytes() for p in state_dir.iterdir() if p.is_file()}
+    journal = Mock(side_effect=AssertionError("status appended journal"))
+    monkeypatch.setattr(preflight, "append_journal", journal)
+    original_open = os.open
+
+    def read_only_open(path: str, flags: int, mode: int = 0o777, **kwargs: object) -> int:
+        assert not flags & (os.O_CREAT | os.O_WRONLY | os.O_RDWR | os.O_TRUNC | os.O_APPEND)
+        return original_open(path, flags, mode, **kwargs)
+
+    monkeypatch.setattr(os, "open", read_only_open)
+    status = tracker.get_model_status("m")
+    assert status["reason"] == {"stale": "TICK_STALE", "invalid_static": "HARD_EXCLUDE_UNVERIFIED",
+                                "invalid_ledger": "READ_ERROR"}.get(case, "ALLOWED" if case == "fresh" else "QUARANTINED")
+    assert before == {p.name: p.read_bytes() for p in state_dir.iterdir() if p.is_file()}
+    journal.assert_not_called()

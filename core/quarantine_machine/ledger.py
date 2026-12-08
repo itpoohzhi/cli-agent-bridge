@@ -223,9 +223,9 @@ class Ledger:
             raise LedgerError(f"cannot stat ledger: {exc}") from exc
         return self._run_locked(fcntl.LOCK_SH, self._read_unlocked)
 
-    def peek_record(self, key: str) -> tuple[LedgerDict, RecordDict | None]:
-        """Возвращает снимок леджера и запись по ключу под LOCK_SH."""
-        snap = self.read_snapshot()
+    def peek_record(self, key: str, *, read_only: bool = False) -> tuple[LedgerDict, RecordDict | None]:
+        """Читает запись; read_only использует атомарный снимок без создания lock-файла."""
+        snap = self._read_unlocked() if read_only else self.read_snapshot()
         return snap, snap["records"].get(key)
 
     def transact(self, mutator: Callable[[LedgerDict], tuple[bool, T]]) -> T:

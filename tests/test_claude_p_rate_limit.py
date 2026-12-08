@@ -45,7 +45,8 @@ def test_error_body_and_http_headers(bridge: ModuleType, reset: object, retry: i
     out = _out(reset)
     error = bridge.Handler._error_body(out)
     assert error["code"] == 429 and error["type"] == "rate_limit_error"
-    assert error["retry_after_s"] == retry
+    assert error.get("retry_after_s") == retry
+    assert "retry_after_s" not in error if retry is None else type(error["retry_after_s"]) is int and retry > 0
     sent: list[Any] = []
     handler = SimpleNamespace(_error_body=bridge.Handler._error_body, _run_once=lambda *a: out,
                               _send=lambda *a, **kw: sent.append((a, kw)))
@@ -94,7 +95,8 @@ def test_http_send_wire(bridge: ModuleType, out: dict[str, Any], retry: str | No
     assert headers.get("Retry-After") == retry
     wire_error = json.loads(body)["error"]
     assert wire_error["type"] == "rate_limit_error" and wire_error["code"] == 429
-    assert wire_error["retry_after_s"] == (int(retry) if retry else None)
+    assert wire_error.get("retry_after_s") == (int(retry) if retry else None)
+    assert "retry_after_s" not in wire_error if retry is None else type(wire_error["retry_after_s"]) is int
 
 
 @pytest.mark.parametrize("raw,expected", [
@@ -147,7 +149,8 @@ def test_retry_rounding_and_body_fallback(monkeypatch: pytest.MonkeyPatch, reset
     assert info.resets_at_epoch == reset
     body = rate_limit_error_body(_out(reset))
     assert body is not None
-    assert body["retry_after_s"] == (retry or None)
+    assert body.get("retry_after_s") == (retry or None)
+    assert "retry_after_s" not in body if retry == 0 else type(body["retry_after_s"]) is int
     assert error_headers(body) == ({"Retry-After": "1"} if retry else None)
 
 
@@ -185,7 +188,7 @@ def test_no_rate_limit_body(out: dict[str, Any]) -> None:
     ({"retry_after_s": 0, "code": 502}, None),
     ({"retry_after_s": -1, "code": 502}, None),
     ({"retry_after_s": "2", "code": 502}, None),
-    ({"code": 503}, None), ({"code": 502}, None),
+    ({"code": 503}, {"Retry-After": "1"}), ({"code": 502}, None),
 ])
 def test_error_headers_boundaries(error: dict[str, Any], expected: dict[str, str] | None) -> None:
     assert error_headers(error) == expected
