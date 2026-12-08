@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
+from .aliases import merge_alias_record, migrate_alias_records
 from .models import (
     VALID_STATES,
     LedgerDict,
@@ -226,15 +227,24 @@ class Ledger:
     def peek_record(self, key: str, *, read_only: bool = False) -> tuple[LedgerDict, RecordDict | None]:
         """Читает запись; read_only использует атомарный снимок без создания lock-файла."""
         snap = self._read_unlocked() if read_only else self.read_snapshot()
-        return snap, snap["records"].get(key)
+        rec = snap["records"].get(key)
+        alias = snap["records"].get(f"{key}-bridge-http")
+        return snap, merge_alias_record(key, rec, alias) if alias is not None else rec
+
+    def migrate_alias_records(self) -> None:
+        """Migrate at startup only if aliases exist; recheck under the write lock."""
+        snap = self._read_unlocked()  # Atomic file snapshot; no lock-file creation on the fast path.
+        if any(key.split("|", 1)[1].endswith("-bridge-http") for key in snap["records"]):
+            self.transact(lambda _data: (False, None))
 
     def transact(self, mutator: Callable[[LedgerDict], tuple[bool, T]]) -> T:
-        """Выполняет read-modify-write под LOCK_EX; пишет файл только при changed=True."""
+        """Read-modify-write под LOCK_EX; пишет только при изменении или миграции alias."""
 
         def _body() -> T:
             data = self._read_unlocked()
+            migrated = migrate_alias_records(data)
             changed, result = mutator(data)
-            if changed:
+            if changed or migrated:
                 _atomic_write_json(self.path, data)
             return result
 

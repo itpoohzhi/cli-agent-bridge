@@ -99,6 +99,32 @@ def test_http_send_wire(bridge: ModuleType, out: dict[str, Any], retry: str | No
     assert "retry_after_s" not in wire_error if retry is None else type(wire_error["retry_after_s"]) is int
 
 
+@pytest.mark.parametrize("state", ["queue_timeout", "queue_wait_timeout"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_queue_overload_http_wire(bridge: ModuleType, state: str, stream: bool) -> None:
+    out = {"state": state}
+    assert rate_limit_error_body(out) is None
+    error = bridge.Handler._error_body(out)
+    assert error["code"] == 503 and error["type"] == "overloaded"
+
+    class Handler(bridge.Handler):
+        def _run_once(self, *args: object) -> dict[str, Any]:
+            return out
+
+    handler = object.__new__(Handler)
+    handler.requestline, handler.request_version, handler.command = "GET / HTTP/1.1", "HTTP/1.1", "GET"
+    handler.headers, handler.wfile = {}, io.BytesIO()
+    if stream:
+        handler._finish_sse({}, out, None, SimpleNamespace(headers_sent=False), None)
+    else:
+        handler._serve_json({})
+    head, body = handler.wfile.getvalue().split(b"\r\n\r\n", 1)
+    lines = head.decode().split("\r\n")
+    assert lines[0].startswith("HTTP/1.1 503")
+    assert dict(line.split(": ", 1) for line in lines[1:])["Retry-After"] == "1"
+    assert json.loads(body)["error"] == error
+
+
 @pytest.mark.parametrize("raw,expected", [
     (1796828400, 1796828400.0), (1796828400.25, 1796828400.25),
     ("1796828400", None), ("1796828400.25", None),

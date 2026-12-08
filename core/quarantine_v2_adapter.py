@@ -53,6 +53,7 @@ class QuarantineV2Tracker:
         self.storage_path = settings.state_dir / "ledger-v2.json"
         self.max_start_fails: int = settings.cfg.STORM_N
         self.cooldown_seconds: float = float(settings.cfg.BACKOFF_BASE_SECONDS)
+        safe_tick_step(lambda: Ledger(settings.state_dir).migrate_alias_records())
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> QuarantineV2Tracker:

@@ -29,7 +29,7 @@ def canonical_transport(transport: str) -> str:
 
 
 def cooldown_floor() -> float:
-    """Настраиваемая нижняя граница TTL зеркала и legacy Retry-After."""
+    """Настраиваемая нижняя граница upstream reset TTL и legacy Retry-After."""
     return _nonnegative_env("BRIDGE_QUOTA_CACHE_MIN_TTL_S", 60.0)
 
 
@@ -145,8 +145,13 @@ def _record_file_429(path: Path, scope: str, ttl_s: float, reason: str, now: flo
         try:
             _acquire_lock(fd)
             entries = _live_entries(path, now)
-            expires = _expiry(entries.get(scope)) or 0
-            entries[scope] = {"expires_at": max(expires, now + ttl_s), "reason": reason}
+            existing = entries.get(scope)
+            expires = _expiry(existing) or 0
+            existing_reason = cast(dict[str, object], existing).get("reason") if isinstance(existing, dict) else None
+            if reason == "quarantine_v2" and existing_reason == reason:
+                expires = 0  # An earlier mirror cannot outlive the authoritative deadline.
+            if not (reason == "quarantine_v2" and expires > now + ttl_s):
+                entries[scope] = {"expires_at": max(expires, now + ttl_s), "reason": reason}
             _replace_entries(path, entries)
         finally:
             os.close(fd)
@@ -165,7 +170,7 @@ def mirror_quarantine(
     if not isinstance(until, (int, float)) or until <= now:
         return
     model, transport = key.split("|", 1)
-    scope, ttl_s = f"{model}@{canonical_transport(transport)}", max(cooldown_floor(), until - now)
+    scope, ttl_s = f"{model}@{canonical_transport(transport)}", until - now
     path = os.environ.get("BRIDGE_QUOTA_CACHE_PATH")
     if cache is None and not path:
         for name in ("__main__", "server"):

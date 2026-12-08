@@ -13,7 +13,153 @@ from threading import Timer
 import pytest
 
 from core.quota_classifier import QuotaRules, classify_429
+from core.quarantine_machine import Ledger
+from core.quarantine_machine.models import RecordDict, make_default_record
 from test_quarantine_v2_bridge import _make_tracker
+
+
+def _persist_records(tmp_path: Path, records: list[RecordDict]) -> None:
+    # Write the legacy on-disk schema directly, as a pre-upgrade process would.
+    from core.quarantine_machine.models import make_empty_ledger
+
+    data = make_empty_ledger()
+    data["records"] = {rec["key"]: rec for rec in records}
+    (tmp_path / "qv2-state" / "ledger-v2.json").write_text(json.dumps(data))
+
+
+@pytest.mark.parametrize("canonical_state", [None, "LIVE", "GRACE", "QUARANTINE"])
+def test_persisted_http_alias_migrates_to_single_probe_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, canonical_state: str | None,
+) -> None:
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(tmp_path / "quota.json"))
+    _, clock = _make_tracker(tmp_path)
+    model, key = "claude-sonnet-5-5", "claude-sonnet-5-5|claude-p"
+    alias = make_default_record(key + "-bridge-http")
+    alias.update(state="QUARANTINE", quarantine_until=clock[0] + 120,
+                 amnesty_at=clock[0] + 120, fail_timestamps=[clock[0]])
+    records = [alias]
+    if canonical_state is not None:
+        canonical = make_default_record(key)
+        canonical.update(state=canonical_state, fail_timestamps=[clock[0] - 2, clock[0] - 1])
+        if canonical_state == "QUARANTINE":
+            canonical.update(quarantine_until=clock[0] + 180, amnesty_at=clock[0] + 180)
+        records.append(canonical)
+    _persist_records(tmp_path, records)
+    tracker, _ = _make_tracker(tmp_path, clock_ref=clock)
+    until = clock[0] + (180 if canonical_state == "QUARANTINE" else 120)
+    for transport in ("claude-p-bridge-http", "claude-p"):
+        status = tracker.get_model_status(model, transport)
+        assert status["state"] == "QUARANTINE" and status["is_penalized"] is True
+        assert status["penalized_until"] == until
+    ledger = Ledger(tmp_path / "qv2-state")
+    snapshot = ledger.read_snapshot()
+    assert set(snapshot["records"]) == {key}
+    assert snapshot["records"][key]["transport"] == "claude-p"
+    assert len(snapshot["records"][key]["fail_timestamps"]) >= len(records[-1]["fail_timestamps"])
+    clock[0] = until + 1
+    tracker.tick_now()
+    assert tracker.try_acquire_probe(model, "claude-p-bridge-http", request_id="probe")
+    assert not tracker.try_acquire_probe(model, "claude-p", request_id="other")
+    tracker.record_start_failure(model, "quota", 120, transport="claude-p", request_id="probe")
+    assert set(ledger.read_snapshot()["records"]) == {key}
+    assert tracker.get_model_status(model, "claude-p-bridge-http")["state"] == "QUARANTINE"
+
+
+@pytest.mark.parametrize("has_canonical", [False, True])
+def test_late_http_alias_status_is_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_canonical: bool,
+) -> None:
+    tracker, clock = _make_tracker(tmp_path)
+    key = "m|claude-p"
+    alias = make_default_record(key + "-bridge-http")
+    alias.update(state="QUARANTINE", quarantine_until=clock[0] + 120, amnesty_at=clock[0] + 120)
+    _persist_records(tmp_path, [alias, make_default_record(key)] if has_canonical else [alias])
+    state_dir = tmp_path / "qv2-state"
+    before = {p.name: p.read_bytes() for p in state_dir.iterdir()}
+    original_open = os.open
+
+    def read_only_open(path: str, flags: int, mode: int = 0o777, **kwargs: object) -> int:
+        assert not flags & (os.O_CREAT | os.O_WRONLY | os.O_RDWR | os.O_TRUNC | os.O_APPEND)
+        return original_open(path, flags, mode, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", read_only_open)
+        for transport in ("claude-p", "claude-p-bridge-http"):
+            status = tracker.get_model_status("m", transport)
+            assert status["state"] == "QUARANTINE" and status["is_penalized"] is True
+    assert before == {p.name: p.read_bytes() for p in state_dir.iterdir()}
+    tracker.record_start_failure("m", "quota", 120, transport="claude-p")
+    assert set(Ledger(state_dir).read_snapshot()["records"]) == {key}
+
+
+def test_alias_merge_preserves_intact_probe_reservation(tmp_path: Path) -> None:
+    _, clock = _make_tracker(tmp_path)
+    key = "m|claude-p"
+    canonical, alias = make_default_record(key), make_default_record(key + "-bridge-http")
+    for rec, owner, duration in ((canonical, "short", 20), (alias, "long", 60)):
+        rec.update(state="PROBE", amnesty_at=clock[0], probe_count=1,
+                   probe_locked_until=clock[0] + duration, probe_request_id=owner,
+                   probe_last_activity_at=clock[0], probe_attempted_at=clock[0])
+    _persist_records(tmp_path, [canonical, alias])
+    tracker, _ = _make_tracker(tmp_path, clock_ref=clock)
+    rec = Ledger(tmp_path / "qv2-state").read_snapshot()["records"][key]
+    assert rec["probe_locked_until"] == clock[0] + 60
+    assert rec.get("probe_request_id") == "long" and rec.get("probe_last_activity_at") == clock[0]
+    assert not tracker.try_acquire_probe("m", "claude-p", request_id="new")
+    assert not tracker.release_probe("m", "claude-p", "short", "discard")
+    assert tracker.release_probe("m", "claude-p-bridge-http", "long", "discard")
+
+
+def test_startup_without_alias_does_not_write_ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.quarantine_machine import ledger
+
+    tracker, clock = _make_tracker(tmp_path)
+    tracker.record_start_success("m")
+    before = tracker.storage_path.read_bytes()
+    lock_path = tracker.storage_path.with_suffix(".lock")
+    lock_path.unlink()
+
+    def forbidden(*args: object) -> None:
+        raise AssertionError("startup rewrote alias-free ledger")
+
+    monkeypatch.setattr(ledger, "_atomic_write_json", forbidden)
+    _make_tracker(tmp_path, clock_ref=clock)
+    assert tracker.storage_path.read_bytes() == before
+    assert not lock_path.exists()
+
+
+@pytest.mark.parametrize("duration", [1, 5])
+def test_mirror_expires_at_authoritative_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, duration: float,
+) -> None:
+    from core.quarantine_cache_sync import _live_entries, mirror_quarantine
+
+    path = tmp_path / "quota.json"
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(path))
+    monkeypatch.delenv("BRIDGE_QUOTA_CACHE_MIN_TTL_S", raising=False)
+    now, until = 100.0, 100.0 + duration
+    record = {"state": "QUARANTINE", "quarantine_until": until}
+    mirror_quarantine("m|claude-p", record, now, "enforcing")
+    assert json.loads(path.read_text())["m@claude-p"]["expires_at"] == pytest.approx(until)
+    assert "m@claude-p" in _live_entries(path, until - 0.1)
+    mirror_quarantine("m|claude-p", record, until + 0.1, "enforcing")
+    assert "m@claude-p" not in _live_entries(path, until + 0.1)
+
+
+@pytest.mark.parametrize("existing_reason,expected", [("quarantine_v2", 101), ("upstream_429", 200)])
+def test_mirror_deadline_preserves_only_unrelated_longer_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing_reason: str, expected: float,
+) -> None:
+    from core.quarantine_cache_sync import mirror_quarantine
+
+    path = tmp_path / "quota.json"
+    path.write_text(json.dumps({"m@claude-p": {"expires_at": 200, "reason": existing_reason}}))
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(path))
+    for now in (100.0, 100.5):
+        mirror_quarantine("m|claude-p", {"state": "QUARANTINE", "quarantine_until": 101}, now, "enforcing")
+        entry = json.loads(path.read_text())["m@claude-p"]
+        assert entry["expires_at"] == expected
+        assert entry["reason"] == existing_reason
 
 
 def test_fifo_cache_is_rejected_without_blocking(
