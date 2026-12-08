@@ -12,6 +12,7 @@ from core.runtime_env import NumSpec, env_bool, flag_enabled, parse_number
 
 FLAG_RESIDENT_ENABLED = "BRIDGE_STDIO_RESIDENT_ENABLED"
 FLAG_MCP_TOOL_CAPTURE_ENABLED = "BRIDGE_STDIO_MCP_TOOL_CAPTURE_ENABLED"
+FLAG_PERSISTENT_MCP_GATEWAY_ENABLED = "BRIDGE_STDIO_PERSISTENT_MCP_GATEWAY_ENABLED"
 FLAG_SUPPRESS_BUILTIN_TOOLS_ENABLED = "BRIDGE_STDIO_SUPPRESS_BUILTIN_TOOLS_ENABLED"
 FLAG_CLEAN_CLI_HOME_ENABLED = "BRIDGE_STDIO_CLEAN_CLI_HOME_ENABLED"
 ENV_CLEAN_CLI_HOME_ROOT = "BRIDGE_STDIO_CLEAN_CLI_HOME_ROOT"
@@ -26,6 +27,11 @@ def _read_flag(flag: str, environ: Mapping[str, str] | None = None) -> bool:
 def mcp_tool_capture_enabled(environ: Mapping[str, str] | None = None) -> bool:
     """Return whether resident MCP tool capture is enabled."""
     return _read_flag(FLAG_MCP_TOOL_CAPTURE_ENABLED, environ)
+
+
+def persistent_mcp_gateway_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """Return whether the persistent stdio MCP gateway is enabled."""
+    return _read_flag(FLAG_PERSISTENT_MCP_GATEWAY_ENABLED, environ)
 
 
 def suppress_builtin_tools_enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -60,6 +66,7 @@ class StdioPoolConfig:
     leave_timeout_s: float = 2.0
     reap_interval_s: float = 5.0
     mcp_tool_capture_enabled: bool = False
+    persistent_mcp_gateway_enabled: bool = False
     suppress_builtin_tools_enabled: bool = False
     clean_cli_home_enabled: bool = False
     clean_cli_home_root: str = ""
@@ -121,34 +128,21 @@ class StdioPoolConfig:
         def _f(key: str) -> float:
             return cast(float, parse_number(env, cls._SPECS[key]))
 
-        max_slots = _i("max_slots")
-        raw_per_principal = _i("max_slots_per_principal")
+        max_slots, raw_per_principal = _i("max_slots"), _i("max_slots_per_principal")
         return cls(
-            max_slots=max_slots,
-            high_tier_reserve_slots=_i("high_tier_reserve_slots"),
-            idle_timeout_s=_f("idle_timeout_s"),
-            ttl_s=_f("ttl_s"),
-            max_rss_bytes=_i("max_rss_bytes"),
-            lease_wait_s=_f("lease_wait_s"),
-            cancel_grace_s=_f("cancel_grace_s"),
-            shutdown_timeout_s=_f("shutdown_timeout_s"),
+            max_slots=max_slots, high_tier_reserve_slots=_i("high_tier_reserve_slots"),
+            idle_timeout_s=_f("idle_timeout_s"), ttl_s=_f("ttl_s"), max_rss_bytes=_i("max_rss_bytes"),
+            lease_wait_s=_f("lease_wait_s"), cancel_grace_s=_f("cancel_grace_s"), shutdown_timeout_s=_f("shutdown_timeout_s"),
             enabled=_read_flag(FLAG_RESIDENT_ENABLED, environ),
-            max_slots_per_principal=(
-                max_slots if raw_per_principal <= 0 else min(raw_per_principal, max_slots)
-            ),
-            max_ephemeral_slots=_i("max_ephemeral_slots"),
-            handshake_timeout_s=_f("handshake_timeout_s"),
-            turn_idle_timeout_s=_f("turn_idle_timeout_s"),
-            turn_total_timeout_s=_f("turn_total_timeout_s"),
-            max_turn_output_bytes=_i("max_turn_output_bytes"),
-            rss_check_interval_s=_f("rss_check_interval_s"),
-            leave_timeout_s=_f("leave_timeout_s"),
-            reap_interval_s=_f("reap_interval_s"),
+            max_slots_per_principal=max_slots if raw_per_principal <= 0 else min(raw_per_principal, max_slots),
+            max_ephemeral_slots=_i("max_ephemeral_slots"), handshake_timeout_s=_f("handshake_timeout_s"),
+            turn_idle_timeout_s=_f("turn_idle_timeout_s"), turn_total_timeout_s=_f("turn_total_timeout_s"),
+            max_turn_output_bytes=_i("max_turn_output_bytes"), rss_check_interval_s=_f("rss_check_interval_s"),
+            leave_timeout_s=_f("leave_timeout_s"), reap_interval_s=_f("reap_interval_s"),
             mcp_tool_capture_enabled=_read_flag(FLAG_MCP_TOOL_CAPTURE_ENABLED, environ),
+            persistent_mcp_gateway_enabled=_read_flag(FLAG_PERSISTENT_MCP_GATEWAY_ENABLED, environ),
             suppress_builtin_tools_enabled=_read_flag(FLAG_SUPPRESS_BUILTIN_TOOLS_ENABLED, environ),
             clean_cli_home_enabled=_read_flag(FLAG_CLEAN_CLI_HOME_ENABLED, environ),
             clean_cli_home_root=str(env.get(ENV_CLEAN_CLI_HOME_ROOT) or "").strip(),
-            mcp_cancel_wait_s=_f("mcp_cancel_wait_s"),
-            mcp_coalesce_ms=_i("mcp_coalesce_ms"),
-            mcp_max_request_bytes=_i("mcp_max_request_bytes"),
+            mcp_cancel_wait_s=_f("mcp_cancel_wait_s"), mcp_coalesce_ms=_i("mcp_coalesce_ms"), mcp_max_request_bytes=_i("mcp_max_request_bytes"),
         )

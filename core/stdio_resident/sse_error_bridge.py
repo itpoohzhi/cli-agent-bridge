@@ -10,6 +10,7 @@ from typing import Final, Protocol
 from core.codex_zero_canon_policy import ERROR_TAXONOMY
 from core.log_redaction import redact_log_text
 from core.runtime_env import positive_int
+from core.stdio_resident.disconnect_guard import is_client_disconnected_error
 from core.stdio_resident.turn_error_sse import (
     DONE_FRAME,
     ResidentTurnError,
@@ -115,7 +116,8 @@ def handle_sse_stream_exception(
     exc: BaseException, live_sent: int, ctx: SseErrorContext
 ) -> bool:
     """Handle an SSE dispatch failure, returning whether the caller should return."""
-    if bool(getattr(ctx.handler, "_client_write_dead", False)):
+    if bool(getattr(ctx.handler, "_client_write_dead", False)) or is_client_disconnected_error(exc):
+        setattr(ctx.handler, "_client_write_dead", True)
         safe_err = _sanitize_log_text(repr(exc))
         ctx.log_fn(f"client_write_dead: dispatch error suppressed err={safe_err!r}")
         ctx.lease.record_discard("client_disconnected")

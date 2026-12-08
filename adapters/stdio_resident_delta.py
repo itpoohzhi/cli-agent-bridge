@@ -21,6 +21,7 @@ from core.stdio_resident.codex_attestation_wire import (
     should_wire_v2_zero_canon,
     wrap_v2_sse_writer,
 )
+from core.stdio_resident.disconnect_guard import tick_keepalive_or_raise
 from core.stdio_resident.protocol_driver import DecodedChunk
 from core.stdio_resident.resident_poll_slice import effective_pre_header_keepalive_enabled
 from core.stdio_resident.runtime_types import ResourceLimitError
@@ -116,10 +117,7 @@ def _wrap_bridge_sse_writer(
         if accumulated > limit:
             close_stream()
             raise ResourceLimitError("output_limit_exceeded")
-        now = time.monotonic()
-        if keepalive is not None and now - last_hb >= DEFAULT_HEARTBEAT_S:
-            _ = keepalive()
-            last_hb = now
+        last_hb = tick_keepalive_or_raise(keepalive, time.monotonic(), last_hb, DEFAULT_HEARTBEAT_S)
         return bridge.on_sse_event(norm_kind, val)
 
     return cast(StreamSink, write)
@@ -150,6 +148,7 @@ def _build_header_safe_keepalive(
             output.flush()
             return True
         except (BrokenPipeError, ConnectionResetError, OSError):
+            setattr(handler, "_client_write_dead", True)
             return False
 
     return _keepalive

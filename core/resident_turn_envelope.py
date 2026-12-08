@@ -18,7 +18,7 @@ from core.resident_canonical import (
     DEFAULT_SAFE_FWD_ENV_KEYS as DEFAULT_SAFE_FWD_ENV_KEYS,
     _canon_key as _canon_key,
     _canonical as _canonical,
-    _fail_if,
+    _fail_if as _fail_if,
     assert_emulate_tools_bool as assert_emulate_tools_bool,
     compute_tool_contract_fingerprint as compute_tool_contract_fingerprint,
     deep_freeze as deep_freeze,
@@ -30,7 +30,7 @@ from core.resident_canonical import (
 from core.resident_identity import IdentityInputs, ResidentIdentity, ResidentRequestError, resolve_resident_identity, validate_hmac_secret
 from core.subbridge_zero_canon import normalize_review_profile
 from core.stdio_resident.config import suppress_builtin_tools_enabled
-from core.stdio_resident.types import SlotAffinityKey, resolve_slot_profile
+from core.stdio_resident.types import SLOT_PROFILE_TOOLS_SUPPRESSED, SlotAffinityKey, resolve_slot_profile
 from core.zero_canon_fs import read_gigarc_bool, resolve_hub_dynamic_config
 
 WARM_DELTA_INTEGRITY_FLAG: Final[str] = "BRIDGE_CODEX_WARM_DELTA_INTEGRITY_ENABLED"
@@ -203,8 +203,11 @@ class ResidentTurnEnvelope:
             profile = f"exec:{self.exec_plan.effective_profile}:{self.exec_plan.authorization_scope}"
             object.__setattr__(self, "slot_profile", profile)
         elif not self.slot_profile:
-            suppress = suppress_builtin_tools_enabled() if self.emulate_tools else False
-            profile = resolve_slot_profile(self.emulate_tools, suppress)
+            suppress = suppress_builtin_tools_enabled()
+            if suppress is True:
+                profile = SLOT_PROFILE_TOOLS_SUPPRESSED
+            else:
+                profile = resolve_slot_profile(self.emulate_tools, False)
             object.__setattr__(self, "slot_profile", profile)
 
     @override

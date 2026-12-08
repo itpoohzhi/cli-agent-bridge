@@ -25,10 +25,10 @@ from core.stdio_resident.process_reaper import (  # noqa: E402
     join_maintenance_thread,
     terminate_entries,
 )
+from core.stdio_resident.slot_mcp_gateway import close_slot_mcp_gateway  # noqa: E402
 from core.stdio_resident.types import (  # noqa: E402
     SlotAffinityKey, SlotBinding, SlotEffect, SlotEvent, SlotState, step_slot_fsm,
 )
-
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -600,7 +600,7 @@ class ResidentProcessPool:
         next_state, effects = step_slot_fsm(entry.state, event)
         entry.state = next_state
         return effects
-
     @staticmethod
     def _terminate(entry: _SlotEntry, grace_s: float) -> None:
+        close_slot_mcp_gateway(entry.handle)
         _ = entry.handle.terminate_gracefully(grace_s=max(0.0, grace_s))

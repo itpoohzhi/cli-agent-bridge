@@ -1,7 +1,5 @@
 """Thread-safe resident runtime orchestrating single-flight locks, pool, and FSM."""
-
 from __future__ import annotations
-
 # pyright: reportAny=false, reportExplicitAny=false, reportPrivateUsage=false
 import logging
 import os
@@ -26,6 +24,7 @@ from core.resident_turn_envelope import ResidentTurnEnvelope
 from core.session_plane.zc_env_guard import is_zero_canon_keyed_resident_enabled
 from core.stdio_resident.codex_standby_adapter import maybe_run_codex_standby_hook
 from core.stdio_resident.config import StdioPoolConfig
+from core.stdio_resident.disconnect_guard import tick_keepalive_or_raise
 from core.stdio_resident.process_pool import ResidentProcessPool, SlotLeaseTimeoutError
 from core.stdio_resident.protocol_driver import DecodedChunk
 from core.stdio_resident.resident_poll_slice import assert_child_alive, resolve_keepalive_interval_s
@@ -279,11 +278,7 @@ class ResidentBridgeRuntime:
         return stream_driver_turn(self._driver, state.slot.handle, state.envelope, ctx, mark_dispatched)
     @staticmethod
     def _tick_keepalive(cb: Callable[[], bool] | None, last_hb: float) -> float:
-        now = time.monotonic()
-        if not cb or now - last_hb < resolve_keepalive_interval_s():
-            return last_hb
-        _ = cb()
-        return now
+        return tick_keepalive_or_raise(cb, time.monotonic(), last_hb, resolve_keepalive_interval_s())
     @staticmethod
     def _encoded_chunk(decoded: DecodedChunk, include_reasoning: bool = False) -> tuple[str, int]:
         text = str(decoded.text) if decoded.text else ""

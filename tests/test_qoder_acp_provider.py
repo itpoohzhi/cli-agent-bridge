@@ -725,3 +725,69 @@ def test_qoder_provider_scope_registered():
     import server
 
     assert server.PROVIDER_SCOPES["qoder-acp"] == ("qoder",)
+
+
+def test_persistent_mcp_gateway_reuses_acp_session_and_rebinds_cancel():
+    spec = TurnMcpSessionSpec(mcp_url="http://example.local/mcp", bearer_token="tok", server_name="srv", allowed_tool_names=frozenset(["tool_a"]), tool_schemas_digest="d1", persistent_gateway=True)
+    drv = _qoder_driver()
+    handle = _ScriptedHandle(generation=1)
+    with TurnWireSessionScope.bind(spec) as scope:
+        assert drv.prepare_turn(handle, {**_CTX, "review_profile": "default"})
+        sid1 = drv._acp._active_session_id
+        assert sid1
+        assert drv._active_capture_session_id == sid1
+        assert drv._get_session(handle) is not None
+        assert scope.build_cancel_payload({}) == drv._build_cancel_payload_for(sid1)
+        # second warm turn on the same handle: session/new must NOT be called again
+        assert drv.prepare_turn(handle, {**_CTX, "review_profile": "default"})
+        sid2 = drv._acp._active_session_id
+        assert sid2 == sid1
+        assert drv._active_capture_session_id == sid1
+        assert scope.build_cancel_payload({}) == drv._build_cancel_payload_for(sid1)
+        assert drv._get_session(handle).session_id == sid1
+
+
+def test_persistent_mcp_digest_change_triggers_new_session_and_full_prompt_fallback():
+    spec_d1 = TurnMcpSessionSpec(mcp_url="http://example.local/mcp", bearer_token="tok", server_name="srv", allowed_tool_names=frozenset(["tool_a"]), tool_schemas_digest="d1", persistent_gateway=True)
+    spec_d2 = TurnMcpSessionSpec(mcp_url="http://example.local/mcp", bearer_token="tok", server_name="srv", allowed_tool_names=frozenset(["tool_a"]), tool_schemas_digest="d2", persistent_gateway=True)
+    drv = _qoder_driver()
+    handle = _ScriptedHandle(generation=1)
+    with TurnWireSessionScope.bind(spec_d1) as scope:
+        assert drv.prepare_turn(handle, {**_CTX, "review_profile": "default"})
+        sid1 = drv._acp._active_session_id
+        assert drv._active_capture_session_id == sid1
+        assert scope.build_cancel_payload({}) == drv._build_cancel_payload_for(sid1)
+    with TurnWireSessionScope.bind(spec_d2) as scope:
+        # digest changed -> fingerprint mismatch -> session/new called again
+        assert drv.prepare_turn(handle, {**_CTX, "review_profile": "default"})
+        sid2 = drv._acp._active_session_id
+        assert sid2 != sid1
+        assert drv._active_capture_session_id == sid2
+        assert scope.build_cancel_payload({}) == drv._build_cancel_payload_for(sid2)
+    # fresh warm-turn session must trigger the full-prompt fallback substitution
+    encoded = drv.encode_turn("DELTA_ONLY", {**_CTX, "_full_prompt_fallback": "FULL_CONTEXT_PROMPT"})
+    assert b"FULL_CONTEXT_PROMPT" in encoded
+    assert b"DELTA_ONLY" not in encoded
+
+
+def test_persistent_mcp_zero_canon_never_caches_or_reuses():
+    spec = TurnMcpSessionSpec(mcp_url="http://example.local/mcp", bearer_token="tok", server_name="srv", allowed_tool_names=frozenset(["tool_a"]), tool_schemas_digest="d1", persistent_gateway=True)
+    drv = _qoder_driver()
+    handle = _ScriptedHandle(generation=1)
+    with TurnWireSessionScope.bind(spec) as scope:
+        assert drv.prepare_turn(handle, {**_CTX, "review_profile": "zero-canon"})
+        sid1 = drv._acp._active_session_id
+        assert sid1
+        assert drv._get_session(handle) is None
+        assert drv._active_capture_session_id is None
+        assert scope.build_cancel_payload({}) is None
+    with TurnWireSessionScope.bind(spec) as scope:
+        # Zero-Canon is strictly isolated: no reuse, no cache, session/new again
+        assert drv.prepare_turn(handle, {**_CTX, "review_profile": "zero-canon"})
+        sid2 = drv._acp._active_session_id
+        assert sid2 != sid1
+        assert drv._get_session(handle) is None
+        assert drv._active_capture_session_id is None
+        assert scope.build_cancel_payload({}) is None
+    # Zero-Canon never registers an MCP scope: cancel goes through the driver
+    assert isinstance(drv.build_cancel_payload(), bytes)

@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, cast
 
+from core.stdio_resident.disconnect_guard import is_client_disconnected_error, raise_client_disconnected
 from core.stdio_resident.bridge_proxy_payload import (
     BridgeProxyOptions, build_bridge_proxy_body, build_bridge_proxy_headers,
 )
@@ -136,7 +137,8 @@ def _emit_part(
 ) -> int:
     parts[kind].append(value)
     if sse_writer is not None:
-        _ = sse_writer(kind, value)
+        if sse_writer(kind, value) is False:
+            raise_client_disconnected("client_disconnected: sse_writer returned False")
         return live_sent + 1
     return live_sent
 
@@ -169,6 +171,8 @@ def _run_bridge_route(
     except ResidentTurnError:
         raise
     except Exception as exc:
+        if is_client_disconnected_error(exc):
+            raise
         err = build_routed_turn_error(exc, tracker.live_sent)
         raise _attach_error_usage(err, None, tracker.live_sent) from exc
     _emit_unstreamed(proxied, tracker, parts, sse_writer)
@@ -232,13 +236,7 @@ def execute_routed_turn_result(
             return _run_bridge_route(route, request, sse_writer, options)
         if is_zero_canon_profile(str(request.get("review_profile") or "")) and route.kind == KIND_RESIDENT:
             raise RuntimeError("zero_canon_resident_route_forbidden")
-        routed_req: dict[str, Any] = {
-            **request,
-            "is_ephemeral": bool(request.get("is_ephemeral")) or route.is_ephemeral,
-            "_usage_enabled": options.usage_enabled,
-            "_turn_usage_sink": usage_sink,
-            "_turn_credits_sink": credits_sink,
-        }
+        routed_req: dict[str, Any] = {**request, "is_ephemeral": bool(request.get("is_ephemeral")) or route.is_ephemeral, "_usage_enabled": options.usage_enabled, "_turn_usage_sink": usage_sink, "_turn_credits_sink": credits_sink}
         for chunk in execute_chat(routed_req):
             if (parsed_u := _extract_chunk_usage(chunk, options.usage_enabled)) is not None:
                 wire_fallback = parsed_u
@@ -248,8 +246,9 @@ def execute_routed_turn_result(
     except ResidentTurnError:
         raise
     except Exception as exc:
-        last_u = _pick_last_usage(usage_sink, wire_fallback, options.usage_enabled)
-        raise _attach_error_usage(build_routed_turn_error(exc, live_sent), last_u, live_sent) from exc
+        if is_client_disconnected_error(exc):
+            raise
+        raise _attach_error_usage(build_routed_turn_error(exc, live_sent), _pick_last_usage(usage_sink, wire_fallback, options.usage_enabled), live_sent) from exc
     final_u = _pick_last_usage(usage_sink, wire_fallback, options.usage_enabled)
     final_credits = _pick_last_credits(credits_sink, final_u, options.usage_enabled)
     return RoutedTurnResult("".join(parts["content"]), "".join(parts["reasoning_content"]), final_u, tuple(tool_calls), final_credits)

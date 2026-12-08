@@ -9,6 +9,7 @@ import json
 import secrets
 from typing import cast
 
+from core.stdio_resident.disconnect_guard import raise_client_disconnected
 from core.backend_routing_models import (
     ToolCall,
     ToolFunction,
@@ -103,14 +104,16 @@ class LiveToolStreamBridge:
             return
         self._emitted_content.append(text)
         if self._writer is not None:
-            _ = self._writer("content", text)
+            if self._writer("content", text) is False:
+                raise_client_disconnected("client_disconnected: sse_writer returned False")
 
     def _emit_reasoning(self, text: str) -> None:
         if not text:
             return
         self._emitted_reasoning.append(text)
         if self._writer is not None:
-            _ = self._writer("reasoning", text)
+            if self._writer("reasoning", text) is False:
+                raise_client_disconnected("client_disconnected: sse_writer returned False")
 
     def on_sse_event(self, kind: str, chunk: str) -> bool:
         """Route a live SSE reasoning/content chunk through the active normalizer."""
