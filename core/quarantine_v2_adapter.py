@@ -200,9 +200,9 @@ class QuarantineV2Tracker:
             rec = record_event(self._ctx, ev, now, request_id)
             decision = decide(self._ctx, key, now)
             rec_dict = dict(rec) if rec is not None else safe_peek(self._ctx.state_dir, key)
-            mode, quota_cache = self._ctx.cfg.MODE, self._quota_cache
+            mode, quota_cache, state_dir = self._ctx.cfg.MODE, self._quota_cache, self._ctx.state_dir
             st = format_status(key, decision, rec_dict, now, self._ctx.cfg.MODE)
-        mirror_quarantine(key, rec_dict, now, mode, quota_cache)
+        mirror_quarantine(key, rec_dict, now, mode, quota_cache, state_dir=state_dir)
         return bool(st["is_penalized"]), int(st["fails"]), float(st["penalized_until"])
 
     def record_start_success(

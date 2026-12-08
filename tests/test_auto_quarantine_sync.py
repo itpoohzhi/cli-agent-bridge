@@ -154,6 +154,7 @@ def test_mirror_deadline_preserves_only_unrelated_longer_block(
 
     path = tmp_path / "quota.json"
     path.write_text(json.dumps({"m@claude-p": {"expires_at": 200, "reason": existing_reason}}))
+    path.chmod(0o600)
     monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(path))
     for now in (100.0, 100.5):
         mirror_quarantine("m|claude-p", {"state": "QUARANTINE", "quarantine_until": 101}, now, "enforcing")
@@ -428,6 +429,7 @@ def test_mirror_file_without_importing_server(tmp_path: Path, monkeypatch: pytes
         "live": {"expires_at": 300, "reason": "existing"},
         "expired": {"expires_at": 100, "reason": "old"},
     }))
+    path.chmod(0o600)
     monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(path))
     monkeypatch.delitem(sys.modules, "server", raising=False)
     record = {"state": "QUARANTINE", "quarantine_until": 200.0}
@@ -457,9 +459,9 @@ def test_status_is_read_only_and_outcome_mirrors_outside_lock(
     tracker, _ = _make_tracker(tmp_path)
     original = sync.mirror_quarantine
     with ThreadPoolExecutor(max_workers=1) as pool:
-        def mirror(*args: object) -> None:
+        def mirror(*args: object, state_dir: Path | None = None) -> None:
             assert pool.submit(lambda: tracker.mode).result(timeout=5) == "enforcing"
-            original(*args)
+            original(*args, state_dir=state_dir)
 
         monkeypatch.setattr(adapter, "mirror_quarantine", mirror)
         tracker.record_start_failure("m", "quota", 120)
@@ -522,6 +524,7 @@ def test_foreign_schema_entries_survive_mirror(tmp_path: Path, monkeypatch: pyte
     foreign = {"legacy": {"until": 123}, "bool": {"expires_at": True}, "text": "unknown",
                "string": {"expires_at": "100"}, "null": None}
     path.write_text(json.dumps({**foreign, "expired": {"expires_at": 100}}))
+    path.chmod(0o600)
     monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(path))
     mirror_quarantine("m|custom", {"state": "QUARANTINE", "quarantine_until": 200}, 100, "enforcing")
     assert json.loads(path.read_text()) == {
@@ -536,6 +539,7 @@ def test_write_failure_is_logged_and_counted(
 
     path = tmp_path / "quota.json"
     path.write_text('{"legacy": {"until": 123}}')
+    path.chmod(0o600)
     monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(path))
 
     def fail_replace(*args: object) -> None:
@@ -586,3 +590,157 @@ def test_status_never_creates_locks_or_appends_journal(
                                 "invalid_ledger": "READ_ERROR"}.get(case, "ALLOWED" if case == "fresh" else "QUARANTINED")
     assert before == {p.name: p.read_bytes() for p in state_dir.iterdir() if p.is_file()}
     journal.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o640, 0o660, 0o666])
+def test_cache_permissions_do_not_launder_poison(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, mode: int,
+) -> None:
+    from core import quarantine_cache_sync as sync
+
+    path = tmp_path / "quota.json"
+    poison = b'{"victim@claude-p": {"expires_at": 9999999999, "reason": "poison"}}'
+    path.write_bytes(poison)
+    path.chmod(mode)
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(path))
+    before = sync.get_mirror_failure_count()
+    sync.mirror_quarantine("m|claude-p", {"state": "QUARANTINE", "quarantine_until": 200}, 100, "enforcing")
+    if mode == 0o600:
+        assert json.loads(path.read_text())["m@claude-p"]["expires_at"] == 200
+        assert sync.get_mirror_failure_count() == before
+    else:
+        assert path.read_bytes() == poison
+        assert stat.S_IMODE(path.stat().st_mode) == mode
+        assert sync.get_mirror_failure_count() == before + 1
+        assert "untrusted quota cache file" in caplog.text
+
+
+class _DeadlineCache:
+    def __init__(self) -> None:
+        self.until = 0.0
+
+    def record_429(self, model_id: str, ttl_s: float, reason: str) -> None:
+        self.until = 100 + ttl_s
+
+
+@pytest.mark.parametrize("memory", [False, True])
+def test_delayed_mirror_refreshes_authority_and_allows_shortening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory: bool,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from core import quarantine_cache_sync as sync
+
+    path, state_dir = tmp_path / "quota.json", tmp_path / "qv2-state"
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(path))
+    _make_tracker(tmp_path)
+    cache = _DeadlineCache() if memory else None
+    old = make_default_record("m|claude-p")
+    old.update(state="QUARANTINE", quarantine_until=120, last_event_at=100)
+    _persist_records(tmp_path, [old])
+    paused, resume = Event(), Event()
+    def delayed() -> None:
+        paused.set()
+        assert resume.wait(5)
+        sync.mirror_quarantine("m|claude-p", old, 100, "enforcing", cache, state_dir)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(delayed)
+        try:
+            assert paused.wait(5)
+            newer = dict(old, quarantine_until=180, last_event_at=101)
+            _persist_records(tmp_path, [newer])
+            sync.mirror_quarantine("m|claude-p", newer, 100, "enforcing", cache, state_dir)
+        finally:
+            resume.set()
+        pending.result(5)
+    assert (cache.until if cache else json.loads(path.read_text())["m@claude-p"]["expires_at"]) == 180
+    newer.update(quarantine_until=150, last_event_at=102)
+    _persist_records(tmp_path, [newer])
+    sync.mirror_quarantine("m|claude-p", old, 100, "enforcing", cache, state_dir)
+    assert (cache.until if cache else json.loads(path.read_text())["m@claude-p"]["expires_at"]) == 150
+
+
+@pytest.mark.parametrize("memory", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_mirror_version_rejects_stale_and_permits_shortening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory: bool, explicit: bool,
+) -> None:
+    from core import quarantine_cache_sync as sync
+
+    path = tmp_path / "quota.json"
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(path))
+    cache = _DeadlineCache() if memory else None
+    for until, version, expected in [(180, 2, 180), (120, 1, 180), (150, 3, 150)]:
+        record = {"state": "QUARANTINE", "quarantine_until": until}
+        if not explicit:
+            record["last_event_at"] = version
+        sync.mirror_quarantine("m|custom", record, 100, "enforcing", cache, version=version if explicit else None)
+        assert (cache.until if cache else json.loads(path.read_text())["m@custom"]["expires_at"]) == expected
+
+
+@pytest.mark.parametrize("floor,expected", [(0.5, "1"), (1.5, "2"), (0, None)])
+def test_fractional_retry_after_rounds_up(
+    monkeypatch: pytest.MonkeyPatch, floor: float, expected: str | None,
+) -> None:
+    from types import SimpleNamespace
+
+    from core.route_attempts import RouteRefusal
+    from core.route_cb_legacy import apply_quota_429
+
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_MIN_TTL_S", str(floor))
+    cache = _DeadlineCache()
+    result = apply_quota_429(RouteRefusal(429, (), b"quota"), SimpleNamespace(reset_s=0, reason="quota"),
+                             SimpleNamespace(_QUOTA_CB_CACHE=cache), "m")
+    assert cache.until == 100 + floor
+    assert dict(result.response_headers).get("Retry-After") == expected
+
+
+@pytest.mark.parametrize("state", ["LIVE", "GRACE"])
+@pytest.mark.parametrize("memory", [False, True])
+def test_fresh_non_quarantine_record_does_not_publish_stale_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, memory: bool,
+) -> None:
+    from core import quarantine_cache_sync as sync
+
+    _make_tracker(tmp_path)
+    fresh = make_default_record("m|custom")
+    fresh.update(state=state)
+    _persist_records(tmp_path, [fresh])
+    path = tmp_path / "quota.json"
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(path))
+    cache = _DeadlineCache() if memory else None
+    sync.mirror_quarantine("m|custom", {"state": "QUARANTINE", "quarantine_until": 200},
+                           100, "enforcing", cache, tmp_path / "qv2-state")
+    assert cache.until == 0 if cache else not path.exists()
+
+
+def test_real_quota_cache_allows_authoritative_shortening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import server
+    from core.quarantine_cache_sync import mirror_quarantine
+
+    monkeypatch.setattr(server.time, "time", lambda: 100.0)
+    cache = server.QuotaCircuitBreakerCache(tmp_path / "quota.json")
+    for until, version in [(180, 2), (120, 1), (150, 3)]:
+        mirror_quarantine("m|custom", {"state": "QUARANTINE", "quarantine_until": until},
+                           100, "enforcing", cache, version=version)
+        assert cache.entries["m@custom"]["expires_at"] == (180 if version < 3 else 150)
+
+
+def test_file_versions_fence_separate_processes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    path = tmp_path / "quota.json"
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(path))
+    script = (
+        'import sys; from core.quarantine_cache_sync import mirror_quarantine; '
+        'mirror_quarantine("m|custom", {"state": "QUARANTINE", '
+        '"quarantine_until": float(sys.argv[1])}, 100, "enforcing", version=float(sys.argv[2]))'
+    )
+    for until, version, expected in [(180, 2, 180), (120, 1, 180), (150, 3, 150)]:
+        subprocess.run([sys.executable, "-c", script, str(until), str(version)], check=True, timeout=5)
+        entry = json.loads(path.read_text())["m@custom"]
+        assert entry["expires_at"] == expected
+        assert entry["mirror_version"] == max(2, version)

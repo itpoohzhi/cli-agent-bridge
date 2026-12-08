@@ -1639,7 +1639,8 @@ class QuotaCircuitBreakerCache:
             except (OSError, ValueError, UnicodeDecodeError):
                 pass
             for key in {model_id, _base_quota_model(model_id)}:
-                old = self.entries.get(key, {}).get("expires_at", 0)
+                previous = self.entries.get(key, {})
+                old = 0 if reason == previous.get("reason") == "quarantine_v2" else previous.get("expires_at", 0)
                 self.entries[key] = {"expires_at": max(old, expires), "reason": reason}
             self._save()
 
