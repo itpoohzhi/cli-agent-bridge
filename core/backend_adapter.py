@@ -659,7 +659,7 @@ def build_catalog(
         "backend_order": list(backends),
         "order": order,
         "models": models,
-        "aliases": data.get("aliases", {}),
+        "aliases": _routing_models.validate_aliases(data.get("aliases", {}), seen) if schema == 3 else data.get("aliases", {}),
         "image_limits": {**limits, "max_types": [t.lower() for t in limits["types"]]},
         "admission": {
             key: int(admission[key])

@@ -13,7 +13,7 @@ import pytest
 
 from adapters import ADAPTER_KINDS
 from core import fleet_compiler as fc
-from core.backend_adapter import build_catalog
+from core.backend_adapter import FleetViolation, build_catalog
 from core.compile_model_records import model_record
 from core.fleet_compiler import (
     CompileError,
@@ -694,3 +694,187 @@ def test_compile_does_not_mutate_manifests_or_header() -> None:
     snapshot = copy.deepcopy(hdr)
     compile_catalog(hdr, build_manifests(manifest_doc()), kinds=ADAPTER_KINDS, now=NOW)
     assert hdr == snapshot
+
+
+# ---- валидация aliases в build_catalog (schema 3) ----------------------------------
+
+
+def _minimal_v3_fleet(**overrides: Any) -> Dict[str, Any]:
+    """Минимальный валидный каталог schema 3 для тестов валидации `aliases`."""
+    cur = current_fleet()
+    fleet: Dict[str, Any] = {
+        "schema_version": 3,
+        "catalogue": "test-fleet",
+        "default_model": "alpha-one",
+        "image_limits": copy.deepcopy(cur["image_limits"]),
+        "admission": copy.deepcopy(cur["admission"]),
+        "backends": {
+            "alpha": {
+                "kind": "passthrough",
+                "enabled": True,
+                "owned_by": "alpha",
+                "max_concurrent": 2,
+                "base_url": "http://127.0.0.1:9100/v1",
+                "api_key_env": "ALPHA_KEY",
+            },
+            "disabled-be": {
+                "kind": "passthrough",
+                "enabled": False,
+                "owned_by": "disabled-be",
+                "max_concurrent": 1,
+                "base_url": "http://127.0.0.1:9101/v1",
+                "api_key_env": "DISABLED_KEY",
+            },
+        },
+        "models": [
+            {
+                "id": "alpha-one",
+                "backend": "alpha",
+                "name": "Alpha One",
+                "efforts": ["low", "high"],
+                "default_effort": "high",
+                "context_window": 1000,
+                "input": ["text"],
+                "images": {"status": "unverified", "method": None, "proof": None},
+            },
+            {
+                "id": "disabled-model",
+                "backend": "disabled-be",
+                "name": "Disabled Model",
+                "efforts": ["high"],
+                "default_effort": "high",
+                "context_window": 1000,
+                "input": ["text"],
+                "images": {"status": "unverified", "method": None, "proof": None},
+            },
+        ],
+        "aliases": {
+            "alpha-one-low": {
+                "backend_id": "alpha-one",
+                "backend": "alpha",
+                "effort": "low",
+            },
+            "disabled-model-high": {
+                "backend_id": "disabled-model",
+                "backend": "disabled-be",
+                "effort": "high",
+            },
+        },
+    }
+    fleet.update(overrides)
+    return fleet
+
+
+def test_build_catalog_accepts_valid_aliases_and_current_fleet() -> None:
+    fleet = _minimal_v3_fleet()
+    catalog = build_catalog(fleet, ADAPTER_KINDS)
+    assert catalog["aliases"] == fleet["aliases"]
+    cur = current_fleet()
+    cur_catalog = build_catalog(cur, ADAPTER_KINDS)
+    assert cur_catalog["aliases"] == cur["aliases"]
+
+
+@pytest.mark.parametrize(
+    "colliding_key",
+    [
+        "alpha-one",
+        "ALPHA-ONE",
+        "  Alpha-One  ",
+        "disabled-model",
+        " DISABLED-MODEL ",
+    ],
+)
+def test_build_catalog_rejects_alias_colliding_with_model(colliding_key: str) -> None:
+    fleet = _minimal_v3_fleet(
+        aliases={
+            colliding_key: {
+                "backend_id": "alpha-one",
+                "backend": "alpha",
+                "effort": "high",
+            }
+        }
+    )
+    with pytest.raises(FleetViolation) as exc:
+        build_catalog(fleet, ADAPTER_KINDS)
+    assert exc.value.reason == "alias_collides_with_model"
+    assert exc.value.model == colliding_key
+
+
+def test_build_catalog_isolate_rejects_alias_colliding_with_rejected_model() -> None:
+    fleet = _minimal_v3_fleet(
+        aliases={
+            "BROKEN-MODEL": {
+                "backend_id": "alpha-one",
+                "backend": "alpha",
+                "effort": "high",
+            }
+        }
+    )
+    fleet["models"].append(
+        {
+            "id": "broken-model",
+            "backend": "alpha",
+            "name": "Broken",
+            "efforts": ["turbo"],
+            "default_effort": "turbo",
+            "context_window": 1000,
+            "input": ["text"],
+            "images": {"status": "unverified", "method": None, "proof": None},
+        }
+    )
+    with pytest.raises(FleetViolation) as exc:
+        build_catalog(fleet, ADAPTER_KINDS, mode="isolate")
+    assert exc.value.reason == "alias_collides_with_model"
+    assert exc.value.model == "BROKEN-MODEL"
+
+
+@pytest.mark.parametrize(
+    ("first_key", "second_key"),
+    [
+        ("alpha-alias", "ALPHA-ALIAS"),
+        ("alpha-alias", "  alpha-alias  "),
+        ("Alpha-Alias", " alpha-alias"),
+    ],
+)
+def test_build_catalog_rejects_duplicate_normalized_alias(
+    first_key: str, second_key: str
+) -> None:
+    entry = {"backend_id": "alpha-one", "backend": "alpha", "effort": "high"}
+    fleet = _minimal_v3_fleet(aliases={first_key: entry, second_key: entry})
+    with pytest.raises(FleetViolation) as exc:
+        build_catalog(fleet, ADAPTER_KINDS)
+    assert exc.value.reason == "duplicate_alias"
+    assert exc.value.model == second_key
+
+
+@pytest.mark.parametrize(
+    "bad_aliases",
+    [
+        None,
+        [],
+        "alpha-one-low",
+        123,
+        {"": {"backend_id": "alpha-one", "backend": "alpha", "effort": "low"}},
+        {"   ": {"backend_id": "alpha-one", "backend": "alpha", "effort": "low"}},
+        {123: {"backend_id": "alpha-one", "backend": "alpha", "effort": "low"}},
+    ],
+)
+def test_build_catalog_rejects_invalid_aliases_structure(bad_aliases: Any) -> None:
+    fleet = _minimal_v3_fleet(aliases=bad_aliases)
+    with pytest.raises(FleetViolation) as exc:
+        build_catalog(fleet, ADAPTER_KINDS)
+    assert exc.value.reason == "aliases_invalid"
+
+
+def test_build_catalog_schema_2_keeps_aliases_backward_compatible() -> None:
+    fleet = _minimal_v3_fleet(
+        schema_version=2,
+        aliases={"alpha-one": {"backend_id": "alpha-one", "effort": "high"}},
+    )
+    fleet.pop("backends")
+    fleet["models"] = [
+        {k: v for k, v in fleet["models"][0].items() if k != "backend"}
+    ]
+    catalog = build_catalog(fleet, ADAPTER_KINDS)
+    assert catalog["schema_version"] == 2
+    assert catalog["aliases"] == fleet["aliases"]

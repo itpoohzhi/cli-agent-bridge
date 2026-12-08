@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import NotRequired, Protocol, TypedDict, TypeVar, cast
 
 from core.fleet_model_validation import FLEET_MODEL_KEYS as FLEET_MODEL_KEYS
 from core.fleet_model_validation import normalize_model as normalize_model
 from core.fleet_model_validation import validate_proof as validate_proof
+from core.routing_contract import FleetViolation
 from core.routing_schema import RoutingDocument
 
 _Model = TypeVar("_Model")
@@ -41,6 +42,28 @@ class _CatalogAdapter(Protocol):
 
 
 _Adapter = TypeVar("_Adapter", bound=_CatalogAdapter)
+
+
+def validate_aliases(
+    raw_aliases: object,
+    seen_models: Iterable[str],
+) -> dict[str, object]:
+    """Проверяет `aliases` schema 3: тип, непустые ключи, дубли и коллизии с `models`."""
+    if not isinstance(raw_aliases, dict):
+        raise FleetViolation("aliases_invalid")
+    aliases = cast(dict[object, object], raw_aliases)
+    seen_norm_models = {model_id.strip().lower() for model_id in seen_models}
+    seen_aliases: set[str] = set()
+    for key in aliases:
+        if not isinstance(key, str) or not key.strip():
+            raise FleetViolation("aliases_invalid")
+        norm_key = key.strip().lower()
+        if norm_key in seen_norm_models:
+            raise FleetViolation("alias_collides_with_model", key)
+        if norm_key in seen_aliases:
+            raise FleetViolation("duplicate_alias", key)
+        seen_aliases.add(norm_key)
+    return cast(dict[str, object], raw_aliases)
 
 
 def safe_path_segments(raw_path: str, decoded_path: str) -> bool:
