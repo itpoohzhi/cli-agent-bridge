@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from core.quarantine_cache_sync import canonical_transport, cooldown_floor
 from core.local_backpressure import is_trusted_local_backpressure
 from core.refusal_error_view import extract_refusal_error_view
 from core.route_attempts import RouteFailover, RouteRefusal
@@ -35,8 +36,10 @@ def _with_retry_after(error: RouteRefusal, retry_after_s: int) -> RouteRefusal:
 def apply_quota_429(error: RouteRefusal, qdec: Any, host: Any, origin_route_id: str) -> RouteRefusal:
     """Record quota cooldown in the host cache and augment the refusal with Retry-After."""
     if (cache := getattr(host, "_QUOTA_CB_CACHE", None)) is not None and hasattr(cache, "record_429"):
-        cache.record_429(origin_route_id, ttl_s=qdec.reset_s, reason=qdec.reason)
-    return _with_retry_after(error, max(60, int(qdec.reset_s)))
+        cache.record_429(origin_route_id, ttl_s=max(cooldown_floor(), qdec.reset_s), reason=qdec.reason)
+        if (canonical := canonical_transport(origin_route_id)) != origin_route_id:
+            cache.record_429(canonical, ttl_s=max(cooldown_floor(), qdec.reset_s), reason=qdec.reason)
+    return _with_retry_after(error, max(int(cooldown_floor()), int(qdec.reset_s)))
 
 
 def legacy_failure_action(error: BaseException, failover: RouteFailover) -> str:

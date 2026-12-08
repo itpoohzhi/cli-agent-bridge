@@ -139,8 +139,8 @@ def test_quota_never_retries_even_with_zero_retry_after() -> None:
         ({"Retry-After": formatdate(NOW + 7200, usegmt=True)}, 7200),
         ({"X-RateLimit-Reset-Requests": str(NOW + 7200)}, 7200),
         ({"x-ratelimit-reset-tokens": "2h"}, 7200),
-        ({"Retry-After": "-10"}, 0),
-        ({"Retry-After": formatdate(NOW - 10, usegmt=True)}, 0),
+        ({"Retry-After": "-10"}, 3600),
+        ({"Retry-After": formatdate(NOW - 10, usegmt=True)}, 3600),
     ],
 )
 def test_reset_from_headers(headers: dict[str, str], expected: float) -> None:

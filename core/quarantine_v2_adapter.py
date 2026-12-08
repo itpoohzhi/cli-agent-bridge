@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
 
+from core.quarantine_cache_sync import QuotaCache, canonical_transport, mirror_quarantine
 from core.quarantine_machine import EngineContext, Event, Ledger, LedgerError, acquire_probe
 from core.quarantine_machine import clear, decide, gc, load_static_layer, parse_pair_key
 from core.quarantine_machine import record_event, tick
@@ -27,18 +28,19 @@ _LOGGER = logging.getLogger(__name__)
 
 class QuarantineV2Tracker:
     """Потокобезопасный фасад quarantine-machine v2 с обратной совместимостью API моста."""
-
     def __init__(
         self,
         settings: QuarantineV2Settings,
         *,
         clock: Callable[[], float] | None = None,
         transport_resolver: Callable[[str], str | None] | None = None,
+        quota_cache: QuotaCache | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._settings = settings
         self._clock = clock or time.time
         self._transport_resolver = transport_resolver
+        self._quota_cache = quota_cache
         self._ctx = EngineContext(
             state_dir=settings.state_dir,
             hard_exclude_path=settings.hard_exclude_path,
@@ -65,11 +67,9 @@ class QuarantineV2Tracker:
     def mode(self) -> str:
         with self._lock:
             return self._ctx.cfg.MODE
-
     def set_transport_resolver(self, resolver: Callable[[str], str | None] | None) -> None:
         with self._lock:
             self._transport_resolver = resolver
-
     def resolve_pair_key(self, model_id: str, transport: str | None = None) -> str:
         if not isinstance(model_id, str) or not model_id.strip():
             raise ValueError("model must not be empty")
@@ -78,15 +78,14 @@ class QuarantineV2Tracker:
             raise ValueError("'_meta' is reserved for quarantine metadata")
         if "|" in raw:
             parse_pair_key(raw)
-            return raw
+            raw, transport = raw.split("|", 1)
         resolved = transport
         if resolved is None and self._transport_resolver is not None:
             resolved = self._transport_resolver(raw)
-        tr = sanitize_transport(resolved, self._settings.default_transport)
+        tr = canonical_transport(sanitize_transport(resolved, self._settings.default_transport))
         key = f"{raw}|{tr}"
         parse_pair_key(key)
         return key
-
     def set_mode(self, mode: str) -> str:
         if mode not in VALID_MODES:
             raise ValueError(f"mode must be one of {sorted(VALID_MODES)}")
@@ -94,12 +93,10 @@ class QuarantineV2Tracker:
             self._ctx = replace(self._ctx, cfg=replace(self._ctx.cfg, MODE=mode))
             self._mode_overridden = True
             return mode
-
     def _mode_meta(self) -> dict[str, Any]:
         """Источник режима; in-memory set_mode не персистентен (AD-007)."""
         src = "dynamic_config" if self._mode_overridden else self._settings.mode_source
         return {"mode_source": src, "mode_persisted": not self._mode_overridden}
-
     def _safe_key(self, model_id: str, transport: str | None) -> str | None:
         try:
             return self.resolve_pair_key(model_id, transport)
@@ -123,6 +120,7 @@ class QuarantineV2Tracker:
                 return invalid_key_status(str(model_id), str(exc), ctx.cfg.MODE)
             decision = decide(ctx, key, now)
             rec = safe_peek(ctx.state_dir, key)
+            mirror_quarantine(key, rec, now, ctx.cfg.MODE, self._quota_cache)
             return {**format_status(key, decision, rec, now, ctx.cfg), **self._mode_meta()}
 
     def is_penalized(self, model_id: str, transport: str | None = None) -> tuple[bool, float]:
@@ -202,6 +200,7 @@ class QuarantineV2Tracker:
             rec = record_event(self._ctx, ev, now, request_id)
             decision = decide(self._ctx, key, now)
             rec_dict = dict(rec) if rec is not None else safe_peek(self._ctx.state_dir, key)
+            mirror_quarantine(key, rec_dict, now, self._ctx.cfg.MODE, self._quota_cache)
             st = format_status(key, decision, rec_dict, now, self._ctx.cfg.MODE)
             return bool(st["is_penalized"]), int(st["fails"]), float(st["penalized_until"])
 
