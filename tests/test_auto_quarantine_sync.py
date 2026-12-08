@@ -4,6 +4,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import stat
 import sys
 import time
 from pathlib import Path
@@ -13,6 +14,71 @@ import pytest
 
 from core.quota_classifier import QuotaRules, classify_429
 from test_quarantine_v2_bridge import _make_tracker
+
+
+def test_fifo_cache_is_rejected_without_blocking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    from core import quarantine_cache_sync as sync
+
+    path = tmp_path / "quota.json"
+    os.mkfifo(path)
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(path))
+    tracker, _ = _make_tracker(tmp_path)
+    before = sync.get_mirror_failure_count()
+
+    started = time.monotonic()
+    tracker.record_start_failure("m", "quota", 120)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 1.0
+    assert stat.S_ISFIFO(path.lstat().st_mode)
+    assert sync.get_mirror_failure_count() == before + 1
+    assert "quota cache mirror failed for m@bridge" in caplog.text
+    assert "untrusted quota cache file" in caplog.text
+    assert tracker.get_model_status("m")["state"] == "QUARANTINE"
+
+
+def test_fifo_lock_is_rejected_without_blocking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    from core import quarantine_cache_sync as sync
+
+    path = tmp_path / "quota.json"
+    lock_path = path.with_name(path.name + ".lock")
+    os.mkfifo(lock_path, 0o600)
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(path))
+    before = sync.get_mirror_failure_count()
+
+    started = time.monotonic()
+    sync.mirror_quarantine("m|custom", {"state": "QUARANTINE", "quarantine_until": 200}, 100, "enforcing")
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 1.0
+    assert stat.S_ISFIFO(lock_path.lstat().st_mode)
+    assert not path.exists()
+    assert sync.get_mirror_failure_count() == before + 1
+    assert "quota cache mirror failed for m@custom" in caplog.text
+    assert "untrusted quota cache lock file" in caplog.text
+
+
+@pytest.mark.parametrize("error", [OSError, ValueError, RuntimeError])
+def test_injected_cache_failure_is_logged(
+    caplog: pytest.LogCaptureFixture, error: type[Exception],
+) -> None:
+    from core import quarantine_cache_sync as sync
+
+    class Cache:
+        def record_429(self, model_id: str, ttl_s: float, reason: str) -> None:
+            raise error("cache unavailable")
+
+    before = sync.get_mirror_failure_count()
+    sync.mirror_quarantine(
+        "m|custom", {"state": "QUARANTINE", "quarantine_until": 200}, 100, "enforcing", Cache(),
+    )
+
+    assert sync.get_mirror_failure_count() == before + 1
+    assert "quota cache mirror failed for m@custom: cache unavailable" in caplog.text
 
 
 @pytest.mark.parametrize("kind", ["symlink", "permissions", "hardlink"])

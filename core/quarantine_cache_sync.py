@@ -67,8 +67,10 @@ def _expiry(value: object) -> int | float | None:
 
 
 def _live_entries(path: Path, now: float) -> dict[str, object]:
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0))
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(path, flags)
     except FileNotFoundError:
         return {}
     with os.fdopen(fd, "rb") as stream:
@@ -83,7 +85,9 @@ def _live_entries(path: Path, now: float) -> dict[str, object]:
 
 
 def _open_lock_fd(lock_path: Path) -> int:
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+    flags = (os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0))
+    fd = os.open(lock_path, flags, 0o600)
     try:
         st = os.fstat(fd)
         if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
@@ -126,9 +130,15 @@ def _replace_entries(path: Path, entries: dict[str, object]) -> None:
             Path(temporary).unlink(missing_ok=True)
 
 
+def _record_mirror_failure(scope: str, exc: Exception) -> None:
+    global _mirror_failures
+    with _FAILURE_LOCK:
+        _mirror_failures += 1
+    _LOGGER.warning("quota cache mirror failed for %s: %s", scope, exc)
+
+
 def _record_file_429(path: Path, scope: str, ttl_s: float, reason: str, now: float) -> None:
     """Сериализует весь read-modify-replace через постоянный lock-файл."""
-    global _mirror_failures
     try:
         lock_path = path.with_name(path.name + ".lock")
         fd = _open_lock_fd(lock_path)
@@ -140,10 +150,8 @@ def _record_file_429(path: Path, scope: str, ttl_s: float, reason: str, now: flo
             _replace_entries(path, entries)
         finally:
             os.close(fd)
-    except (OSError, ValueError) as exc:
-        with _FAILURE_LOCK:
-            _mirror_failures += 1
-        _LOGGER.warning("quota cache mirror failed for %s: %s", scope, exc)
+    except (OSError, ValueError, RuntimeError) as exc:
+        _record_mirror_failure(scope, exc)
 
 
 def mirror_quarantine(
@@ -165,6 +173,9 @@ def mirror_quarantine(
             if cache is not None:
                 break
     if cache is not None:
-        cache.record_429(scope, ttl_s, "quarantine_v2")
+        try:
+            cache.record_429(scope, ttl_s, "quarantine_v2")
+        except (OSError, ValueError, RuntimeError) as exc:
+            _record_mirror_failure(scope, exc)
     else:
         _record_file_429(Path(path or "/tmp/cli-agent-bridge-429-cache.json"), scope, ttl_s, "quarantine_v2", now)
