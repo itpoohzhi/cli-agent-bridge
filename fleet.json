@@ -1310,6 +1310,61 @@
         "strip_always": []
       }
     },
+    "opencode-go-step": {
+      "kind": "passthrough",
+      "enabled": true,
+      "owned_by": "opencode-go",
+      "max_concurrent": 20,
+      "base_url": "http://127.0.0.1:10830/go/v1",
+      "failover_statuses": [
+        402,
+        403
+      ],
+      "failover_error_types": [
+        "permission_error",
+        "credit_exhausted",
+        "payment_required"
+      ],
+      "failover_message_markers": [
+        "credit",
+        "subscription",
+        "usage limit",
+        "go usage",
+        "payment"
+      ],
+      "failover_pool": "opencode-go",
+      "failover_pool_label": "OpenCode Go",
+      "api_key_ref": "file:~/.config/opencode/opencode-go.key",
+      "headers_from_json": {
+        "file": "~/.config/opencode/opencode.json",
+        "json_path": [
+          "provider",
+          "opencode-go",
+          "options",
+          "headers"
+        ],
+        "pick": [
+          "User-Agent"
+        ]
+      },
+      "per_request_headers": {
+        "x-opencode-session": "{session_affinity}"
+      },
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {
+          "off": {
+            "reasoning_effort": "none"
+          }
+        },
+        "adaptive_whitelist": [
+          "reasoning_effort"
+        ],
+        "strip_always": [
+          "thinking"
+        ]
+      }
+    },
     "droid": {
       "kind": "droid",
       "enabled": false,
@@ -2136,6 +2191,29 @@
       "max_tokens": 65536,
       "images": {
         "status": "unverified"
+      },
+      "routing": {
+        "algorithm": "weighted-sha256-v1",
+        "enabled": true,
+        "catalog_hash": "86e83bc28983f0c971b793a750678567e214898054a003de8357e2ca569ceb60",
+        "legacy_backend": "qoder-acp",
+        "disabled_backend": "qoder-acp",
+        "routes": [
+          {
+            "route_id": "opencode-go-step",
+            "backend": "opencode-go-step",
+            "weight": 0,
+            "priority": 25,
+            "max_tokens": 65536
+          },
+          {
+            "route_id": "qoder-acp",
+            "backend": "qoder-acp",
+            "weight": 100,
+            "priority": 20,
+            "max_tokens": 65536
+          }
+        ]
       }
     },
     {
