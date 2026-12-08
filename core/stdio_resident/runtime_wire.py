@@ -9,8 +9,10 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, suppress
 from dataclasses import replace
 from typing import Any, cast
+from core.exec_profile_claude_wire import is_claude_server_exec
 from core.exec_profile_resident import sanitize_exec_spawn_env
 from core.resident_canonical import _fail_if
+from core.stdio_resident.claude_rewriter_proxy import SettingsMode
 from core.stdio_resident.claude_thinking_rewriter import maybe_wire_thinking_off_rewriter, should_use_thinking_off_rewriter
 from core.stdio_resident.disconnect_guard import check_cancel_event
 from core.stdio_resident.mcp_capture_server import McpLoopbackServer, TurnMcpSessionSpec, TurnWireSessionScope
@@ -45,14 +47,15 @@ def prepare_runtime_spec(driver: Any, envelope: Any, base_argv: list[str], iso: 
     cwd = str(iso.cwd) if all((bool(iso.active), bool(iso.cwd))) else str(envelope.cwd_norm)
     spawn_env = _resolve_spawn_env(driver, envelope.fwd_env, iso)
     model, effort = str(getattr(envelope, "model", "") or ""), str(getattr(envelope, "effort", "") or "")
+    exec_plan = getattr(envelope, "exec_plan", None)
+    settings_mode: SettingsMode = "explicit_only" if (is_claude_server_exec(exec_plan) and exec_plan.effective_profile == "ro") else "standard"
     if _driver_protocol(driver) == "claude-stream-json" and should_use_thinking_off_rewriter(model, effort, os.environ):
         candidate_env = {**os.environ, **envelope.fwd_env} if spawn_env is None else spawn_env
-        if maybe_wire_thinking_off_rewriter(candidate_env, model, effort, control_env=os.environ):
+        if maybe_wire_thinking_off_rewriter(candidate_env, model, effort, control_env=os.environ, settings_mode=settings_mode):
             spawn_env = candidate_env
-    exec_plan = getattr(envelope, "exec_plan", None)
     if exec_plan is not None and exec_plan.execution_mode == "server":
         _fail_if(not exec_plan.canonical_cwd, PreDispatchResidentError("invalid_exec_cwd", 400))
-        cwd, spawn_env = exec_plan.canonical_cwd, sanitize_exec_spawn_env(os.environ if spawn_env is None else spawn_env)
+        cwd, spawn_env = cast(str, exec_plan.canonical_cwd), sanitize_exec_spawn_env(os.environ if spawn_env is None else spawn_env)
     return argv, cwd, spawn_env
 def _read_next(handle: Any, timeout_s: float) -> tuple[str, Any]:
     fn = next((getattr(handle, a, None) for a in ("read_line_outcome", "read_stdout_line_outcome") if callable(getattr(handle, a, None))), None)
