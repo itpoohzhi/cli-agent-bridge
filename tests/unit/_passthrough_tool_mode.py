@@ -37,6 +37,7 @@ BACKENDS = (
     "openai-key-3",
     "opencode-go",
     "opencode-go-claude",
+    "opencode-go-step",
     "opencode-go-sub1",
     "opencode-go-sub2",
     "opencode-zen",

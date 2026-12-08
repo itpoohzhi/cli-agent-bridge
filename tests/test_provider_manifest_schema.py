@@ -90,7 +90,7 @@ def test_shipped_manifests_all_valid() -> None:
             "agy agy-passthrough claude-p claude-p-bridge-http cloudru codex dashscope-intl dashscope-intl-k2 "
             "dashscope-intl-k3 dashscope-intl-k4 deepseek-direct droid gigachat-corp muse "
             "neuralwatt neuralwatt-flex neuralwatt-speed openai-key-2 openai-key-3 opencode-go opencode-go-claude "
-            "opencode-go-sub1 opencode-go-sub2 opencode-resident opencode-zen qoder-acp"
+            "opencode-go-step opencode-go-sub1 opencode-go-sub2 opencode-resident opencode-zen qoder-acp"
         ).split()
     )
 
@@ -256,7 +256,7 @@ def test_options_invalid() -> None:
     doc = base()
     doc["transport"]["bridge"]["options"] = {"streaming_mode": "exec"}
     assert "provider_options_invalid" in errors_of(doc)
-    muse = {
+    muse: Dict[str, Any] = {
         "manifest_version": 1,
         "provider_id": "mus",
         "kind": "muse",

@@ -31,6 +31,7 @@ ALLOWED: tuple[tuple[str, str], ...] = (
     ("neuralwatt-flex", NEURALWATT_URL),
     ("opencode-go", GO_URL),
     ("opencode-go-claude", GO_URL),
+    ("opencode-go-step", GO_URL),
 )
 BACKEND_URLS: dict[str, str] = dict(ALLOWED)
 
