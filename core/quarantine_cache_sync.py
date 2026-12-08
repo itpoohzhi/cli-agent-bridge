@@ -1,13 +1,17 @@
 """Единые транспортные ключи и зеркало активного карантина в quota cache."""
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import logging
+import math
 import os
+import stat
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Protocol, cast
@@ -26,7 +30,22 @@ def canonical_transport(transport: str) -> str:
 
 def cooldown_floor() -> float:
     """Настраиваемая нижняя граница TTL зеркала и legacy Retry-After."""
-    return max(0.0, float(os.environ.get("BRIDGE_QUOTA_CACHE_MIN_TTL_S", "60")))
+    return _nonnegative_env("BRIDGE_QUOTA_CACHE_MIN_TTL_S", 60.0)
+
+
+def _nonnegative_env(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, str(default)))
+        if math.isfinite(value) and value >= 0:
+            return value
+    except ValueError:
+        pass
+    _LOGGER.warning("invalid %s; using default %s", name, default)
+    return default
+
+
+def _lock_timeout_s() -> float:
+    return _nonnegative_env("BRIDGE_QUOTA_CACHE_LOCK_TIMEOUT_S", 0.5)
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -49,13 +68,47 @@ def _expiry(value: object) -> int | float | None:
 
 def _live_entries(path: Path, now: float) -> dict[str, object]:
     try:
-        data = cast(object, json.loads(path.read_bytes()))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
     except FileNotFoundError:
         return {}
+    with os.fdopen(fd, "rb") as stream:
+        st = os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1:
+            raise PermissionError("untrusted quota cache file")
+        data = cast(object, json.load(stream))
     if not isinstance(data, dict):
         raise ValueError("quota cache must contain an object")
     return {k: v for k, v in cast(dict[str, object], data).items()
             if (expires := _expiry(v)) is None or not expires <= now}
+
+
+def _open_lock_fd(lock_path: Path) -> int:
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
+                or st.st_nlink != 1 or st.st_mode & 0o077):
+            raise PermissionError("untrusted quota cache lock file")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _acquire_lock(fd: int) -> None:
+    deadline = time.monotonic() + _lock_timeout_s()
+    poll = _nonnegative_env("BRIDGE_QUOTA_CACHE_LOCK_POLL_INTERVAL_S", 0.02)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as exc:
+            if not isinstance(exc, BlockingIOError) and exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("quota cache lock busy") from exc
+            time.sleep(min(poll, remaining))
 
 
 def _replace_entries(path: Path, entries: dict[str, object]) -> None:
@@ -78,12 +131,15 @@ def _record_file_429(path: Path, scope: str, ttl_s: float, reason: str, now: flo
     global _mirror_failures
     try:
         lock_path = path.with_name(path.name + ".lock")
-        with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600), "a+b") as lock:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        fd = _open_lock_fd(lock_path)
+        try:
+            _acquire_lock(fd)
             entries = _live_entries(path, now)
             expires = _expiry(entries.get(scope)) or 0
             entries[scope] = {"expires_at": max(expires, now + ttl_s), "reason": reason}
             _replace_entries(path, entries)
+        finally:
+            os.close(fd)
     except (OSError, ValueError) as exc:
         with _FAILURE_LOCK:
             _mirror_failures += 1

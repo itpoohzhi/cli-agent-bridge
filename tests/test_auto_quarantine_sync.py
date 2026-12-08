@@ -1,12 +1,149 @@
 """Регрессии короткого TTL, зеркала карантина и единой probe-пары."""
+from __future__ import annotations
+
+import fcntl
 import json
+import os
 import sys
+import time
 from pathlib import Path
+from threading import Timer
 
 import pytest
 
 from core.quota_classifier import QuotaRules, classify_429
 from test_quarantine_v2_bridge import _make_tracker
+
+
+@pytest.mark.parametrize("kind", ["symlink", "permissions", "hardlink"])
+def test_untrusted_lock_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kind: str,
+) -> None:
+    from core import quarantine_cache_sync as sync
+
+    path = tmp_path / "quota.json"
+    lock_path = path.with_name(path.name + ".lock")
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"sentinel")
+    victim.chmod(0o600)
+    if kind == "symlink":
+        lock_path.symlink_to(victim)
+    elif kind == "hardlink":
+        os.link(victim, lock_path)
+    else:
+        lock_path.write_bytes(b"sentinel")
+        lock_path.chmod(0o644)
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(path))
+    before = sync.get_mirror_failure_count()
+
+    sync.mirror_quarantine("m|custom", {"state": "QUARANTINE", "quarantine_until": 200}, 100, "enforcing")
+
+    assert victim.read_bytes() == b"sentinel"
+    assert lock_path.read_bytes() == b"sentinel"
+    assert not path.exists()
+    assert sync.get_mirror_failure_count() == before + 1
+    assert "quota cache mirror failed for m@custom" in caplog.text
+
+
+def test_held_lock_bounds_tracker_hot_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    from core import quarantine_cache_sync as sync
+
+    path = tmp_path / "quota.json"
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(path))
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_LOCK_TIMEOUT_S", "0.1")
+    tracker, _ = _make_tracker(tmp_path)
+    fd = os.open(path.with_name(path.name + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    # Release even with the old blocking implementation so the regression fails without hanging.
+    release = Timer(2, fcntl.flock, args=(fd, fcntl.LOCK_UN))
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        release.start()
+        before = sync.get_mirror_failure_count()
+        started = time.monotonic()
+        tracker.record_start_failure("m", "quota", 120)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.0
+        assert sync.get_mirror_failure_count() == before + 1
+        assert not path.exists()
+        assert "quota cache lock busy" in caplog.text
+        assert tracker.get_model_status("m")["state"] == "QUARANTINE"
+    finally:
+        release.cancel()
+        release.join()
+        os.close(fd)
+    # Once contention is gone, the next mirror must write normally.
+    sync.mirror_quarantine("m|custom", {"state": "QUARANTINE", "quarantine_until": 200}, 100, "enforcing")
+    assert json.loads(path.read_text())["m@custom"]["expires_at"] == 200
+
+
+@pytest.mark.parametrize("kind", ["symlink", "foreign_uid", "hardlink"])
+def test_untrusted_cache_is_not_overwritten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kind: str,
+) -> None:
+    from core import quarantine_cache_sync as sync
+
+    path = tmp_path / "quota.json"
+    target = tmp_path / "target.json"
+    sentinel = b'{"legacy": {"until": 123}}'
+    target.write_bytes(sentinel)
+    if kind == "symlink":
+        path.symlink_to(target)
+    elif kind == "hardlink":
+        os.link(target, path)
+    else:
+        path.write_bytes(sentinel)
+        cache_inode = path.stat().st_ino
+        original_fstat = os.fstat
+
+        def foreign_cache_stat(fd: int) -> os.stat_result:
+            st = original_fstat(fd)
+            if st.st_ino == cache_inode:
+                fields = list(st)
+                fields[4] = os.geteuid() + 1
+                return os.stat_result(fields)
+            return st
+
+        monkeypatch.setattr(sync.os, "fstat", foreign_cache_stat)
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(path))
+    before = sync.get_mirror_failure_count()
+
+    sync.mirror_quarantine("m|custom", {"state": "QUARANTINE", "quarantine_until": 200}, 100, "enforcing")
+
+    assert path.read_bytes() == sentinel
+    assert target.read_bytes() == sentinel
+    assert path.is_symlink() == (kind == "symlink")
+    assert sync.get_mirror_failure_count() == before + 1
+    assert "quota cache mirror failed for m@custom" in caplog.text
+    if kind != "symlink":
+        assert "untrusted quota cache file" in caplog.text
+
+
+@pytest.mark.parametrize("value", ["not-a-number", "nan", "inf", "-inf", "-1"])
+@pytest.mark.parametrize("setting,expected", [
+    ("BRIDGE_QUOTA_CACHE_MIN_TTL_S", 60.0), ("BRIDGE_QUOTA_CACHE_LOCK_TIMEOUT_S", 0.5),
+])
+def test_invalid_cache_env_uses_safe_default(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    value: str, setting: str, expected: float,
+) -> None:
+    from core import quarantine_cache_sync as sync
+
+    monkeypatch.setenv(setting, value)
+    actual = sync.cooldown_floor() if setting.endswith("MIN_TTL_S") else sync._lock_timeout_s()
+    assert actual == expected
+    assert setting in caplog.text
+
+
+@pytest.mark.parametrize("value", ["0", "0.125"])
+def test_valid_cache_env_is_honored(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    from core import quarantine_cache_sync as sync
+
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_MIN_TTL_S", value)
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_LOCK_TIMEOUT_S", value)
+    assert sync.cooldown_floor() == float(value)
+    assert sync._lock_timeout_s() == float(value)
 
 
 def test_missing_retry_uses_configured_default() -> None:
