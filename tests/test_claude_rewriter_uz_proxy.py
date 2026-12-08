@@ -33,8 +33,7 @@ def _settings(root: Path, value: object) -> Path:
 @pytest.mark.parametrize("setting_key", KEYS)
 @pytest.mark.parametrize("generic_key", KEYS[:4])
 def test_policy_precedence(tmp_path: Path, setting_key: str, generic_key: str) -> None:
-    env = _env(tmp_path, PROXY_ALLOW_GENERIC_ENV="1")
-    env[generic_key] = B
+    env = {**_env(tmp_path, PROXY_ALLOW_GENERIC_ENV="1"), generic_key: B}
     path = _settings(tmp_path, {"env": {setting_key: A}})
     def resolve() -> p.ResolvedRewriter:
         return p.resolve_rewriter_config(p.make_rewriter_request({}, env))
@@ -65,8 +64,7 @@ def test_policy_precedence(tmp_path: Path, setting_key: str, generic_key: str) -
 def test_policy_fail_closed(tmp_path: Path, options: dict[str, str], code: str) -> None:
     with pytest.raises(p.ClaudeProxyPolicyError, match=code):
         p.resolve_rewriter_config(p.make_rewriter_request({}, {**_env(tmp_path, **options), "NO_PROXY": "*"}))
-    env = _env(tmp_path, PROXY_REQUIRE="0")
-    key = p.resolve_rewriter_config(p.make_rewriter_request({}, env)).key
+    key = p.resolve_rewriter_config(p.make_rewriter_request({}, _env(tmp_path, PROXY_REQUIRE="0"))).key
     assert key.proxy is None and key.direct_mode == "explicit"
     _ = _settings(tmp_path, {"env": {"HTTPS_PROXY": A}, "approved": True, "checksum": "approved"})
     with pytest.raises(p.ClaudeProxyPolicyError, match="disallowed_proxy"):
@@ -88,18 +86,16 @@ def test_policy_ro(tmp_path: Path) -> None:
     with pytest.raises(p.ClaudeProxyPolicyError, match="^invalid_proxy_policy$"):
         p.resolve_rewriter_config(p.RewriterRequest((), (), cast(Any, "bogus")))
     _ = _settings(tmp_path, {"env": {"HTTPS_PROXY": A, "ALIEN": "secret"}, "apiKeyHelper": "never-run"})
-    child = {"HOME": str(tmp_path / "child")}
-    env = {**_env(tmp_path, PROXY_REQUIRE="0", PROXY_ALLOW_GENERIC_ENV="1"), "HTTPS_PROXY": B}
+    child, env = {"HOME": str(tmp_path / "child")}, {**_env(tmp_path, PROXY_REQUIRE="0", PROXY_ALLOW_GENERIC_ENV="1"), "HTTPS_PROXY": B}
     with pytest.raises(p.ClaudeProxyPolicyError, match="missing_required_claude_proxy"):
         p.resolve_rewriter_config(p.make_rewriter_request(child, env, "explicit_only"))
     env[P + "UPSTREAM_PROXY"] = A
     assert (endpoint := p.resolve_rewriter_config(p.make_rewriter_request(child, env, "explicit_only")).key.proxy) is not None and endpoint.port == 18080
     assert child == {"HOME": str(tmp_path / "child")}
-@pytest.mark.parametrize("kind", ("symlink", "directory", "fifo", "json", "array", "value", "env", "denied", "missing", "zc"))
+@pytest.mark.parametrize("kind", ("symlink", "directory", "fifo", "json", "array", "value", "env", "denied", "missing", "zc", "nofollow"))
 def test_settings_nofollow(tmp_path: Path, kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    control = _env(tmp_path / "control")
+    control, child = _env(tmp_path / "control"), _env(tmp_path / "child")
     _ = _settings(tmp_path / "control", {"env": {"HTTPS_PROXY": B}})
-    child = _env(tmp_path / "child")
     path = _settings(tmp_path / "child", {"env": {"HTTPS_PROXY": A}})
     if kind in ("symlink", "directory", "fifo", "missing"):
         path.unlink()
@@ -108,6 +104,8 @@ def test_settings_nofollow(tmp_path: Path, kind: str, monkeypatch: pytest.Monkey
         actions[kind]()
     if kind in ("json", "array", "value", "env"):
         _ = path.write_text({"json": "{", "array": "[]", "value": '{"env":{"HTTPS_PROXY":42}}', "env": '{"env":[]}' }[kind])
+    if kind == "nofollow":
+        monkeypatch.setattr(os, "O_NOFOLLOW", 0)
     if kind == "denied":
         original = os.open
         def deny(file: str | bytes | os.PathLike[str] | os.PathLike[bytes], flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
@@ -121,10 +119,22 @@ def test_settings_nofollow(tmp_path: Path, kind: str, monkeypatch: pytest.Monkey
     else:
         with pytest.raises(p.ClaudeProxyPolicyError, match="invalid_claude_proxy_settings"):
             p.resolve_rewriter_config(p.make_rewriter_request(child, control))
+def test_facade_explicit_empty_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "environ", _env(tmp_path))
+    monkeypatch.setenv(P + "OFF_REWRITER_MODELS", "m1")
+    assert facade.parse_allowed_models(None) == frozenset({"m1"})
+    assert facade.parse_allowed_models({}) == frozenset({"claude-haiku-5-5"})
+    monkeypatch.setenv(P + "UPSTREAM_HOST", "127.0.0.1")
+    monkeypatch.setenv(P + "UPSTREAM_SCHEME", "http")
+    monkeypatch.setattr(facade, "_REGISTRY", p.ClaudeRewriterRegistry())
+    try:
+        with pytest.raises(p.ClaudeProxyPolicyError, match="^missing_required_claude_proxy$"):
+            _ = facade.get_or_start_rewriter({})
+        assert facade.get_or_start_rewriter(None).startswith("http://127.0.0.1:")
+    finally:
+        facade.shutdown_rewriter()
 def test_credentials_masking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    raw = "http://alice:s3cr3t@127.0.0.1:18080"
-    env = _env(tmp_path, UPSTREAM_PROXY=raw)
-    key = p.resolve_rewriter_config(p.make_rewriter_request({}, env)).key
+    key = p.resolve_rewriter_config(p.make_rewriter_request({}, env := _env(tmp_path, UPSTREAM_PROXY=(raw := "http://alice:s3cr3t@127.0.0.1:18080")))).key
     conn = Mock(spec=http.client.HTTPSConnection)
     monkeypatch.setattr(http.client, "HTTPSConnection", Mock(return_value=conn))
     assert p.open_upstream(key) is conn
@@ -132,19 +142,15 @@ def test_credentials_masking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ca
     conn.getresponse.return_value.configure_mock(status=200, reason="OK")
     conn.getresponse.return_value.getheaders.return_value = [("X-Upstream", "ok"), ("Transfer-Encoding", "chunked")]
     conn.getresponse.return_value.read.return_value = b""
-    server = facade.ClaudeThinkingRewriterServer(config=key)
-    client = http.client.HTTPConnection("127.0.0.1", urlsplit(server.url).port, timeout=3)
+    client = http.client.HTTPConnection("127.0.0.1", urlsplit((server := facade.ClaudeThinkingRewriterServer(config=key)).url).port, timeout=3)
     try:
         client.request("POST", "/v1/messages", body=b"{}", headers={"Proxy-Authorization": "origin-secret"})
         response = client.getresponse()
-        assert response.status == 200 and response.getheader("X-Upstream") == "ok"
-        assert response.getheader("Transfer-Encoding") is None
-        assert response.read() == b""
+        assert response.status == 200 and response.getheader("X-Upstream") == "ok" and response.getheader("Transfer-Encoding") is None and response.read() == b""
         assert "proxy-authorization" not in {h.lower() for h in conn.request.call_args.kwargs["headers"]}
         assert conn.request.call_args.kwargs["headers"]["Host"] == "api.anthropic.com"
     finally:
-        client.close()
-        server.shutdown()
+        _ = client.close(), server.shutdown()
     conn.close.assert_called_once()
     env[P + "PROXY_ALLOWLIST"] = B
     with pytest.raises(p.ClaudeProxyPolicyError) as caught:
@@ -159,8 +165,7 @@ class _Server:
     def shutdown(self) -> None:
         self.closed += 1
 def test_registry_isolation_and_bound(tmp_path: Path) -> None:
-    registry = p.ClaudeRewriterRegistry()
-    env = _env(tmp_path, UPSTREAM_PROXY=A, REWRITER_MAX_INSTANCES="12")
+    registry, env = p.ClaudeRewriterRegistry(), _env(tmp_path, UPSTREAM_PROXY=A, REWRITER_MAX_INSTANCES="12")
     servers: list[_Server] = []
     def factory(_key: p.RewriterKey) -> _Server:
         server = _Server(f"http://fixture/{len(servers)}")
@@ -183,8 +188,7 @@ def test_registry_isolation_and_bound(tmp_path: Path) -> None:
         registry.close_all()
 def test_registry_concurrency_shutdown() -> None:
     registry, server, barrier = p.ClaudeRewriterRegistry(), _Server(), threading.Barrier(8)
-    request = p.make_rewriter_request({}, {P + "UPSTREAM_PROXY": A})
-    factory = Mock(return_value=server)
+    request, factory = p.make_rewriter_request({}, {P + "UPSTREAM_PROXY": A}), Mock(return_value=server)
     def acquire(_index: int) -> str:
         _ = barrier.wait(timeout=5)
         return registry.get_or_start(request, factory)
@@ -196,8 +200,7 @@ def test_registry_concurrency_shutdown() -> None:
             assert len(set(pool.map(acquire, range(8)))) == 1
         factory.assert_called_once()
     finally:
-        registry.close_all()
-        registry.close_all()
+        _ = registry.close_all(), registry.close_all()
     assert server.closed == 1 and registry.snapshot_keys() == ()
     racing, entered, release, other = p.ClaudeRewriterRegistry(), threading.Event(), threading.Event(), _Server()
     def slow_factory(_key: p.RewriterKey) -> _Server:
@@ -237,8 +240,7 @@ class _Proxy(socketserver.ThreadingTCPServer):
         self.thread = threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self.thread.start()
     def close(self) -> None:
-        self.shutdown()
-        self.server_close()
+        _ = self.shutdown(), self.server_close()
         self.thread.join(timeout=2)
         assert not self.thread.is_alive()
 def _route_env(root: Path, mode: str, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
@@ -293,8 +295,6 @@ def test_l2_connect_route(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode:
         conn = http.client.HTTPConnection(target.hostname, target.port, timeout=3)
         _ = stack.callback(conn.close)
         conn.request("POST", "/v1/messages", body=b'{"model":"claude-haiku-5-5","messages":[]}', headers={"Content-Type": "application/json", "Proxy-Authorization": "must-not-reach-origin"})
-        response = conn.getresponse()
-        assert response.status == 502
+        assert (response := conn.getresponse()).status == 502
         _ = response.read()
-        assert a.lines == [f"CONNECT origin.invalid:{env[P + 'UPSTREAM_PORT']} HTTP/1.1"]
-        assert b.lines == [] and direct == []
+        assert a.lines == [f"CONNECT origin.invalid:{env[P + 'UPSTREAM_PORT']} HTTP/1.1"] and b.lines == [] and direct == []
