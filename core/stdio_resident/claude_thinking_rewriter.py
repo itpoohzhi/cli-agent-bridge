@@ -238,7 +238,7 @@ class ClaudeThinkingRewriterServer:
         self._server = _RewriterHTTPServer(("127.0.0.1", 0), config)
         self._thread = threading.Thread(
             target=self._server.serve_forever,
-            kwargs={"poll_interval": self._config.io.poll_interval_s},
+            kwargs={"poll_interval": min(self._config.io.poll_interval_s, self._config.io.join_timeout_s / 4.0)},
             name="claude-thinking-rewriter",
             daemon=True,
         )
@@ -254,9 +254,13 @@ class ClaudeThinkingRewriterServer:
         return f"http://{host}:{port}"
 
     def shutdown(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=self._config.io.join_timeout_s)
+        try:
+            self._server.shutdown()
+        finally:
+            try:
+                self._server.server_close()
+            finally:
+                self._thread.join(timeout=self._config.io.join_timeout_s)
 
 
 _REGISTRY = ClaudeRewriterRegistry()

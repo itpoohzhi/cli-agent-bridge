@@ -9,6 +9,7 @@ import socket
 import socketserver
 import subprocess
 import threading
+from time import monotonic
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -26,8 +27,7 @@ KEYS = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "
 def _env(root: Path, **options: str) -> dict[str, str]:
     return {"HOME": str(root), "CLAUDE_CONFIG_DIR": str(root / "config"), **{P + k: v for k, v in options.items()}}
 def _settings(root: Path, value: object) -> Path:
-    path = root / "config" / "settings.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
+    (path := root / "config" / "settings.json").parent.mkdir(parents=True, exist_ok=True)
     _ = path.write_text(json.dumps(value), encoding="utf-8")
     return path
 @pytest.mark.parametrize("setting_key", KEYS)
@@ -39,8 +39,7 @@ def test_policy_precedence(tmp_path: Path, setting_key: str, generic_key: str) -
         return p.resolve_rewriter_config(p.make_rewriter_request({}, env))
     assert resolve().key.proxy == p.ProxyEndpoint("http", "127.0.0.1", 18080, None)
     env[P + "UPSTREAM_PROXY"] = B
-    assert resolve().source == "explicit_env"
-    assert (endpoint := resolve().key.proxy) is not None and endpoint.port == 18081
+    assert resolve().source == "explicit_env" and (endpoint := resolve().key.proxy) is not None and endpoint.port == 18081
     env[P + "UPSTREAM_PROXY"] = "broken"
     with pytest.raises(p.ClaudeProxyPolicyError, match="invalid_proxy_url"):
         resolve()
@@ -55,12 +54,7 @@ def test_policy_precedence(tmp_path: Path, setting_key: str, generic_key: str) -
         env[P + "UPSTREAM_HOST"] = host
         key = resolve().key
         assert key.proxy is None and key.direct_mode == "loopback"
-@pytest.mark.parametrize("options,code", [
-    ({}, "missing_required_claude_proxy"), ({"UPSTREAM_SCHEME": "http"}, "missing_required_claude_proxy"), *[({"UPSTREAM_PROXY": v}, "invalid_proxy_url") for v in ("broken", "http://:80", "http://host", "http://host:0", "http://host:65536", "http://[bad:80", "http://host:80/path", "http://host:80?q=x", "http://ho st:80", "http://a@b@127.0.0.1:18080", "http://127.0.0.1:18080\n", "http://:pw@127.0.0.1:18080", "http://u%zz:pw@127.0.0.1:18080", "http://a%3Ab:pw@127.0.0.1:18080", "http://u:p%0a@127.0.0.1:18080")],
-    *[({"UPSTREAM_PROXY": v}, "unsupported_proxy_scheme") for v in ("https://host:443", "socks5://host:80")],
-    ({"UPSTREAM_PROXY": A, "PROXY_ALLOWLIST": B}, "disallowed_proxy"), *[({"UPSTREAM_PROXY": A, "PROXY_ALLOWLIST": v}, "invalid_proxy_policy") for v in (",", "*", "http://alice:secret@host:80", "host")],
-    ({"PROXY_REQUIRE": "maybe"}, "invalid_proxy_policy"), ({"PROXY_ALLOW_GENERIC_ENV": "yes"}, "invalid_proxy_policy"), *[({"UPSTREAM_PROXY": A, name: value}, "invalid_rewriter_config") for name, value in (("REWRITER_MAX_INSTANCES", "0"), ("OFF_REWRITER_TIMEOUT_S", "nan"), ("OFF_REWRITER_CHUNK_BYTES", "-1"), ("OFF_REWRITER_POLL_INTERVAL_S", "inf"), ("OFF_REWRITER_JOIN_TIMEOUT_S", "bad"))],
-])
+@pytest.mark.parametrize("options,code", [({}, "missing_required_claude_proxy"), ({"UPSTREAM_SCHEME": "http"}, "missing_required_claude_proxy"), *[({"UPSTREAM_PROXY": v}, "invalid_proxy_url") for v in ("broken", "http://:80", "http://host", "http://host:0", "http://host:65536", "http://[bad:80", "http://host:80/path", "http://host:80?q=x", "http://ho st:80", "http://a@b@127.0.0.1:18080", "http://127.0.0.1:18080\n", "http://:pw@127.0.0.1:18080", "http://u%zz:pw@127.0.0.1:18080", "http://a%3Ab:pw@127.0.0.1:18080", "http://u:p%0a@127.0.0.1:18080")],*[({"UPSTREAM_PROXY": v}, "unsupported_proxy_scheme") for v in ("https://host:443", "socks5://host:80")],({"UPSTREAM_PROXY": A, "PROXY_ALLOWLIST": B}, "disallowed_proxy"), *[({"UPSTREAM_PROXY": A, "PROXY_ALLOWLIST": v}, "invalid_proxy_policy") for v in (",", "*", "http://alice:secret@host:80", "host")],({"PROXY_REQUIRE": "maybe"}, "invalid_proxy_policy"), ({"PROXY_ALLOW_GENERIC_ENV": "yes"}, "invalid_proxy_policy"), *[({"UPSTREAM_PROXY": A, name: value}, "invalid_rewriter_config") for name, value in (("REWRITER_MAX_INSTANCES", "0"), ("OFF_REWRITER_TIMEOUT_S", "nan"), ("OFF_REWRITER_CHUNK_BYTES", "-1"), ("OFF_REWRITER_POLL_INTERVAL_S", "inf"), ("OFF_REWRITER_JOIN_TIMEOUT_S", "bad"))],])
 def test_policy_fail_closed(tmp_path: Path, options: dict[str, str], code: str) -> None:
     with pytest.raises(p.ClaudeProxyPolicyError, match=code):
         p.resolve_rewriter_config(p.make_rewriter_request({}, {**_env(tmp_path, **options), "NO_PROXY": "*"}))
@@ -76,8 +70,7 @@ def test_invalid_target(name: str, value: str) -> None:
         p.resolve_target({P + name: value})
 @pytest.mark.parametrize("timeout,proxy,code", [(0.0, None, "invalid_rewriter_config"), (10.0, None, "missing_required_claude_proxy"), (10.0, p.ProxyEndpoint("http", "127.0.0.1", 18080, "Bearer bad"), "invalid_proxy_url"), (10.0, p.ProxyEndpoint("http", "127.0.0.1", 70000, None), "invalid_proxy_url")])
 def test_open_upstream_revalidates(timeout: float, proxy: p.ProxyEndpoint | None, code: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    constructor = Mock(side_effect=AssertionError("invalid key reached transport"))
-    monkeypatch.setattr(http.client, "HTTPSConnection", constructor)
+    monkeypatch.setattr(http.client, "HTTPSConnection", (constructor := Mock(side_effect=AssertionError("invalid key reached transport"))))
     key = p.RewriterKey(p.UpstreamTarget("https", "api.anthropic.com", 443), proxy, frozenset(), p.RewriterIO(timeout, 8192, 0.2, 2.0), "none")
     with pytest.raises(p.ClaudeProxyPolicyError, match=f"^{code}$"):
         p.open_upstream(key)
@@ -90,8 +83,7 @@ def test_policy_ro(tmp_path: Path) -> None:
     with pytest.raises(p.ClaudeProxyPolicyError, match="missing_required_claude_proxy"):
         p.resolve_rewriter_config(p.make_rewriter_request(child, env, "explicit_only"))
     env[P + "UPSTREAM_PROXY"] = A
-    assert (endpoint := p.resolve_rewriter_config(p.make_rewriter_request(child, env, "explicit_only")).key.proxy) is not None and endpoint.port == 18080
-    assert child == {"HOME": str(tmp_path / "child")}
+    assert (endpoint := p.resolve_rewriter_config(p.make_rewriter_request(child, env, "explicit_only")).key.proxy) is not None and endpoint.port == 18080 and child == {"HOME": str(tmp_path / "child")}
 @pytest.mark.parametrize("kind", ("symlink", "directory", "fifo", "json", "array", "value", "env", "denied", "missing", "zc", "nofollow"))
 def test_settings_nofollow(tmp_path: Path, kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
     control, child = _env(tmp_path / "control"), _env(tmp_path / "child")
@@ -120,8 +112,7 @@ def test_settings_nofollow(tmp_path: Path, kind: str, monkeypatch: pytest.Monkey
         with pytest.raises(p.ClaudeProxyPolicyError, match="invalid_claude_proxy_settings"):
             p.resolve_rewriter_config(p.make_rewriter_request(child, control))
 def test_facade_explicit_empty_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(os, "environ", _env(tmp_path))
-    monkeypatch.setenv(P + "OFF_REWRITER_MODELS", "m1")
+    monkeypatch.setattr(os, "environ", {**_env(tmp_path), P + "OFF_REWRITER_MODELS": "m1"})
     assert facade.parse_allowed_models(None) == frozenset({"m1"})
     assert facade.parse_allowed_models({}) == frozenset({"claude-haiku-5-5"})
     monkeypatch.setenv(P + "UPSTREAM_HOST", "127.0.0.1")
@@ -178,8 +169,7 @@ def test_registry_isolation_and_bound(tmp_path: Path) -> None:
         assert acquire(env) == first and len(servers) == 1
         for change in ({"UPSTREAM_PROXY": B}, {"UPSTREAM_PROXY": "http://u:p@127.0.0.1:18080"}, {"OFF_REWRITER_MODELS": "other"}, {"OFF_REWRITER_TIMEOUT_S": "3"}, {"UPSTREAM_HOST": "other.invalid"}, {"UPSTREAM_PROXY": "", "PROXY_REQUIRE": "0"}, {"OFF_REWRITER_CHUNK_BYTES": "64"}, {"UPSTREAM_PROXY": "http://u:q@127.0.0.1:18080"}, {"OFF_REWRITER_POLL_INTERVAL_S": "0.01"}, {"OFF_REWRITER_JOIN_TIMEOUT_S": "0.1"}, {"UPSTREAM_HOST": "localhost"}):
             assert acquire({**env, **{P + k: v for k, v in change.items()}}) != first
-        before = registry.snapshot_keys()
-        assert isinstance(before, tuple) and len(before) == 12
+        assert isinstance(before := registry.snapshot_keys(), tuple) and len(before) == 12
         for change, code in (({"UPSTREAM_PROXY": "http://third:80"}, "rewriter_registry_full"), ({"REWRITER_MAX_INSTANCES": "13"}, "rewriter_registry_policy_changed"), ({"PROXY_ALLOWLIST": B}, "disallowed_proxy")):
             with pytest.raises(p.ClaudeProxyPolicyError, match=code):
                 acquire({**env, **{P + k: v for k, v in change.items()}})
@@ -216,10 +206,24 @@ def test_registry_concurrency_shutdown() -> None:
     assert other.closed == 1 and racing.snapshot_keys() == ()
     with pytest.raises(p.ClaudeProxyPolicyError, match="rewriter_registry_closed"):
         registry.get_or_start(request, factory)
+def test_registry_shutdown_deadline(tmp_path: Path) -> None:
+    registry, servers = p.ClaudeRewriterRegistry(), list[facade.ClaudeThinkingRewriterServer]()
+    env = _env(tmp_path, UPSTREAM_HOST="127.0.0.1", OFF_REWRITER_POLL_INTERVAL_S="5.0", OFF_REWRITER_JOIN_TIMEOUT_S="0.05")
+    def factory(key: p.RewriterKey) -> facade.ClaudeThinkingRewriterServer:
+        servers.append(facade.ClaudeThinkingRewriterServer(config=key))
+        return servers[-1]
+    try:
+        assert (port := urlsplit(registry.get_or_start(p.make_rewriter_request({}, env), factory)).port) is not None
+        started = monotonic()
+        registry.close_all()
+        assert monotonic() - started < 0.5 and not servers[0]._thread.is_alive() and servers[0]._thread.daemon
+        with pytest.raises(OSError), socket.create_connection(("127.0.0.1", port), timeout=0.2):
+            pytest.fail("listener survived registry shutdown")
+    finally:
+        registry.close_all()
 def test_hook_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
     from core import hub_shutdown_hooks as hooks
-    called = threading.Event()
-    monkeypatch.setattr(facade, "shutdown_rewriter", called.set)
+    monkeypatch.setattr(facade, "shutdown_rewriter", (called := threading.Event()).set)
     monkeypatch.setattr(hooks, "shutdown_rewriter", called.set, raising=False)
     for name in ("shutdown_claude_standby_pool", "shutdown_codex_standby_pool", "terminate_proc_groups_parallel", "spawn_registered"):
         monkeypatch.setattr(hooks, name, Mock())
@@ -269,10 +273,8 @@ def test_l2_connect_route(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode:
     _ = importlib.reload(p), importlib.reload(facade)
     with ExitStack() as stack:
         _ = stack.callback(lambda: (importlib.reload(p), importlib.reload(facade)))
-        a = _Proxy()
-        _ = stack.callback(a.close)
-        b = _Proxy()
-        _ = stack.callback(b.close)
+        _ = stack.callback((a := _Proxy()).close)
+        _ = stack.callback((b := _Proxy()).close)
         _ = stack.callback(facade.shutdown_rewriter)
         proxy_b = f"http://127.0.0.1:{b.server_address[1]}"
         _ = _settings(tmp_path, {"env": {"HTTPS_PROXY": f"http://127.0.0.1:{a.server_address[1]}"}})
@@ -289,11 +291,9 @@ def test_l2_connect_route(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode:
             return original(address, timeout, source_address, all_errors=all_errors)
         monkeypatch.setattr(socket, "create_connection", guard)
         child = _route_env(tmp_path, mode, monkeypatch)
-        target = urlsplit(child["ANTHROPIC_BASE_URL"])
-        assert target.hostname == "127.0.0.1" and target.port is not None
+        assert (target := urlsplit(child["ANTHROPIC_BASE_URL"])).hostname == "127.0.0.1" and target.port is not None
         allowed.add((target.hostname, target.port))
-        conn = http.client.HTTPConnection(target.hostname, target.port, timeout=3)
-        _ = stack.callback(conn.close)
+        _ = stack.callback((conn := http.client.HTTPConnection(target.hostname, target.port, timeout=3)).close)
         conn.request("POST", "/v1/messages", body=b'{"model":"claude-haiku-5-5","messages":[]}', headers={"Content-Type": "application/json", "Proxy-Authorization": "must-not-reach-origin"})
         assert (response := conn.getresponse()).status == 502
         _ = response.read()
