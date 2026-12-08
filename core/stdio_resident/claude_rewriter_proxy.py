@@ -77,8 +77,6 @@ def make_rewriter_request(child_env: Mapping[str, str], control_env: Mapping[str
     return RewriterRequest(tuple(child_env.items()), tuple(control_env.items()), settings_mode)
 
 def _host(raw: str) -> str:
-    if not raw or any(c.isspace() or ord(c) < 33 or ord(c) == 127 for c in raw):
-        raise ValueError
     try:
         return str(ipaddress.ip_address(raw))
     except ValueError:

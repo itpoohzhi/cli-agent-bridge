@@ -15,7 +15,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast, final, override
+from typing import Any, cast, final, override
 from unittest.mock import Mock
 from urllib.parse import urlsplit
 import pytest
@@ -57,13 +57,10 @@ def test_policy_precedence(tmp_path: Path, setting_key: str, generic_key: str) -
         key = resolve().key
         assert key.proxy is None and key.direct_mode == "loopback"
 @pytest.mark.parametrize("options,code", [
-    ({}, "missing_required_claude_proxy"), ({"UPSTREAM_SCHEME": "http"}, "missing_required_claude_proxy"),
-    *[({"UPSTREAM_PROXY": v}, "invalid_proxy_url") for v in ("broken", "http://host", "http://host:0", "http://host:65536", "http://[bad:80", "http://host:80/path", "http://host:80?q=x", "http://ho st:80", "http://a@b@127.0.0.1:18080", "http://127.0.0.1:18080\n", "http://:pw@127.0.0.1:18080", "http://u%zz:pw@127.0.0.1:18080", "http://a%3Ab:pw@127.0.0.1:18080", "http://u:p%0a@127.0.0.1:18080")],
+    ({}, "missing_required_claude_proxy"), ({"UPSTREAM_SCHEME": "http"}, "missing_required_claude_proxy"), *[({"UPSTREAM_PROXY": v}, "invalid_proxy_url") for v in ("broken", "http://:80", "http://host", "http://host:0", "http://host:65536", "http://[bad:80", "http://host:80/path", "http://host:80?q=x", "http://ho st:80", "http://a@b@127.0.0.1:18080", "http://127.0.0.1:18080\n", "http://:pw@127.0.0.1:18080", "http://u%zz:pw@127.0.0.1:18080", "http://a%3Ab:pw@127.0.0.1:18080", "http://u:p%0a@127.0.0.1:18080")],
     *[({"UPSTREAM_PROXY": v}, "unsupported_proxy_scheme") for v in ("https://host:443", "socks5://host:80")],
-    ({"UPSTREAM_PROXY": A, "PROXY_ALLOWLIST": B}, "disallowed_proxy"),
-    *[({"UPSTREAM_PROXY": A, "PROXY_ALLOWLIST": v}, "invalid_proxy_policy") for v in (",", "*", "http://alice:secret@host:80", "host")],
-    ({"PROXY_REQUIRE": "maybe"}, "invalid_proxy_policy"), ({"PROXY_ALLOW_GENERIC_ENV": "yes"}, "invalid_proxy_policy"),
-    *[({"UPSTREAM_PROXY": A, name: value}, "invalid_rewriter_config") for name, value in (("REWRITER_MAX_INSTANCES", "0"), ("OFF_REWRITER_TIMEOUT_S", "nan"), ("OFF_REWRITER_CHUNK_BYTES", "-1"), ("OFF_REWRITER_POLL_INTERVAL_S", "inf"), ("OFF_REWRITER_JOIN_TIMEOUT_S", "bad"))],
+    ({"UPSTREAM_PROXY": A, "PROXY_ALLOWLIST": B}, "disallowed_proxy"), *[({"UPSTREAM_PROXY": A, "PROXY_ALLOWLIST": v}, "invalid_proxy_policy") for v in (",", "*", "http://alice:secret@host:80", "host")],
+    ({"PROXY_REQUIRE": "maybe"}, "invalid_proxy_policy"), ({"PROXY_ALLOW_GENERIC_ENV": "yes"}, "invalid_proxy_policy"), *[({"UPSTREAM_PROXY": A, name: value}, "invalid_rewriter_config") for name, value in (("REWRITER_MAX_INSTANCES", "0"), ("OFF_REWRITER_TIMEOUT_S", "nan"), ("OFF_REWRITER_CHUNK_BYTES", "-1"), ("OFF_REWRITER_POLL_INTERVAL_S", "inf"), ("OFF_REWRITER_JOIN_TIMEOUT_S", "bad"))],
 ])
 def test_policy_fail_closed(tmp_path: Path, options: dict[str, str], code: str) -> None:
     with pytest.raises(p.ClaudeProxyPolicyError, match=code):
@@ -74,20 +71,22 @@ def test_policy_fail_closed(tmp_path: Path, options: dict[str, str], code: str) 
     _ = _settings(tmp_path, {"env": {"HTTPS_PROXY": A}, "approved": True, "checksum": "approved"})
     with pytest.raises(p.ClaudeProxyPolicyError, match="disallowed_proxy"):
         p.resolve_rewriter_config(p.make_rewriter_request({}, _env(tmp_path, PROXY_ALLOWLIST=B)))
-@pytest.mark.parametrize("name,value", [("UPSTREAM_HOST", "bad host"), ("UPSTREAM_SCHEME", "ftp")])
+@pytest.mark.parametrize("name,value", [("UPSTREAM_HOST", "bad host"), ("UPSTREAM_SCHEME", "ftp"), ("UPSTREAM_PORT", "70000")])
 def test_invalid_target(name: str, value: str) -> None:
+    assert p.resolve_target({P + "UPSTREAM_SCHEME": "http"}).port == 80 and p.resolve_target({}).port == 443
     with pytest.raises(p.ClaudeProxyPolicyError, match="^invalid_rewriter_config$"):
         p.resolve_target({P + name: value})
-@pytest.mark.parametrize("timeout,proxy,code", [(0.0, None, "invalid_rewriter_config"), (10.0, None, "missing_required_claude_proxy"), (10.0, "Bearer bad", "invalid_proxy_url")])
-def test_open_upstream_revalidates(timeout: float, proxy: str | None, code: str, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("timeout,proxy,code", [(0.0, None, "invalid_rewriter_config"), (10.0, None, "missing_required_claude_proxy"), (10.0, p.ProxyEndpoint("http", "127.0.0.1", 18080, "Bearer bad"), "invalid_proxy_url"), (10.0, p.ProxyEndpoint("http", "127.0.0.1", 70000, None), "invalid_proxy_url")])
+def test_open_upstream_revalidates(timeout: float, proxy: p.ProxyEndpoint | None, code: str, monkeypatch: pytest.MonkeyPatch) -> None:
     constructor = Mock(side_effect=AssertionError("invalid key reached transport"))
     monkeypatch.setattr(http.client, "HTTPSConnection", constructor)
-    endpoint = p.ProxyEndpoint("http", "127.0.0.1", 18080, proxy) if proxy else None
-    key = p.RewriterKey(p.UpstreamTarget("https", "api.anthropic.com", 443), endpoint, frozenset(), p.RewriterIO(timeout, 8192, 0.2, 2.0), "none")
+    key = p.RewriterKey(p.UpstreamTarget("https", "api.anthropic.com", 443), proxy, frozenset(), p.RewriterIO(timeout, 8192, 0.2, 2.0), "none")
     with pytest.raises(p.ClaudeProxyPolicyError, match=f"^{code}$"):
         p.open_upstream(key)
     constructor.assert_not_called()
 def test_policy_ro(tmp_path: Path) -> None:
+    with pytest.raises(p.ClaudeProxyPolicyError, match="^invalid_proxy_policy$"):
+        p.resolve_rewriter_config(p.RewriterRequest((), (), cast(Any, "bogus")))
     _ = _settings(tmp_path, {"env": {"HTTPS_PROXY": A, "ALIEN": "secret"}, "apiKeyHelper": "never-run"})
     child = {"HOME": str(tmp_path / "child")}
     env = {**_env(tmp_path, PROXY_REQUIRE="0", PROXY_ALLOW_GENERIC_ENV="1"), "HTTPS_PROXY": B}
@@ -142,6 +141,7 @@ def test_credentials_masking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ca
         assert response.getheader("Transfer-Encoding") is None
         assert response.read() == b""
         assert "proxy-authorization" not in {h.lower() for h in conn.request.call_args.kwargs["headers"]}
+        assert conn.request.call_args.kwargs["headers"]["Host"] == "api.anthropic.com"
     finally:
         client.close()
         server.shutdown()
