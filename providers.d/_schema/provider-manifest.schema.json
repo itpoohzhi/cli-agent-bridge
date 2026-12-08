@@ -13,6 +13,7 @@
     "enabled": {"type": "boolean", "default": true},
     "required": {"type": "boolean", "default": false},
     "owned_by": {"type": "string", "minLength": 1},
+    "trust_profile": {"type": "string", "enum": ["local", "external"]},
     "priority": {"type": "integer", "minimum": 0, "maximum": 1000, "default": 100},
     "routing": {
       "type": "object",

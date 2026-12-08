@@ -159,6 +159,7 @@ BRIDGE_TELEMETRY_BACKEND_TOPOLOGY: dict[str, tuple[str, str]] = {
     "opencode-go": (":10830", ":10820 (xray SOCKS5)"),
     "opencode-go-claude": (":10830", ":10820 (xray SOCKS5)"),
     "opencode-go-step": (":10830", ":10820 (xray SOCKS5)"),
+    "quotio-opencode-go": (":8317", "direct (Quotio CLIProxyAPI)"),
     "dashscope-intl": (":10830", "direct"),
     "dashscope-intl-k2": (":10830", "direct"),
     "dashscope-intl-k3": (":10830", "direct"),
@@ -195,6 +196,7 @@ BRIDGE_TELEMETRY_TOPOLOGY: dict[str, dict] = {
             {"id": "agy-9887", "name": "agy-bridge", "port": 9887, "backends": ["agy"]},
             {"id": "muse-9886", "name": "muse-bridge", "port": 9886, "backends": ["muse"]},
             {"id": "codex-2455", "name": "codex-lb", "port": 2455, "backends": ["codex"]},
+            {"id": "quotio-8317", "name": "Quotio CLIProxyAPI", "port": 8317, "backends": ["quotio-opencode-go"]},
             {
                 "id": "georouter-10830",
                 "name": "eye-litellm / OpenCode Go",

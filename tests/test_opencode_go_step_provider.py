@@ -71,9 +71,9 @@ def test_compiled_routes(fleet: dict[str, Any], manifest: dict[str, Any]) -> Non
     model = next(m for m in fleet["models"] if m["id"] == "step-5")
     assert model["backend"] == "qoder-acp"
     routes = model["routing"]["routes"]
-    assert len(routes) == 2
+    assert len(routes) == 3
     assert {r["backend"]: (r["weight"], r["priority"]) for r in routes} == {
-        "qoder-acp": (100, 20), PROVIDER: (0, 25),
+        "qoder-acp": (50, 20), "quotio-opencode-go": (50, 22), PROVIDER: (0, 25),
     }
     backend = fleet["backends"][PROVIDER]
     assert backend["base_url"] == GO_URL
@@ -87,7 +87,7 @@ def test_fleet_projection(fleet: dict[str, Any]) -> None:
     assert fleet["backends"][PROVIDER]["failover_pool"] == "opencode-go"
     step_model = next(m for m in fleet["models"] if m["id"] == "step-5")
     assert step_model["backend"] == "qoder-acp"
-    assert {route["backend"] for route in step_model["routing"]["routes"]} == {"qoder-acp", PROVIDER}
+    assert {route["backend"] for route in step_model["routing"]["routes"]} == {"qoder-acp", "quotio-opencode-go", PROVIDER}
     path = Path.home() / "work/ai_harness/skils/panel-backends/scripts/model_fleet_routes.py"
     if path.is_file():
         spec = importlib.util.spec_from_file_location("step_go_fleet_routes", path)
@@ -96,7 +96,7 @@ def test_fleet_projection(fleet: dict[str, Any]) -> None:
         spec.loader.exec_module(module)
         projection = module.project_fleet(fleet)
         assert projection.backend_transports[PROVIDER] == "opencode-go"
-        assert set(projection.model_routes["step-5"]) == {"qoder-acp", "opencode-go"}
+        assert set(projection.model_routes["step-5"]) == {"qoder-acp", "quotio-opencode-go", "opencode-go"}
 
 
 def test_off_patch(fleet: dict[str, Any]) -> None:
