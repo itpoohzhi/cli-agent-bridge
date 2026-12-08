@@ -1336,6 +1336,7 @@
         "payment",
         "auth_unavailable"
       ],
+      "api_key_ref": "file:~/.config/quotio-client/api.key",
       "per_request_headers": {
         "x-opencode-session": "{session_affinity}"
       },
