@@ -39,6 +39,7 @@ from core.adapter_kinds_registry import get_adapter_kinds
 from core.backend_adapter import FleetViolation, build_catalog
 from core.backend_params import extract_backend_params, serialize_sidecar_params
 from core.compile_model_records import CompileOptions, CompileResult, model_record as model_record
+from core.compile_model_records import normalize_api_key_ref
 from core.compile_routes_pipeline import compile_catalog as _compile_catalog
 from core.compile_routes_pipeline import render_fleet_json as _render_fleet_json
 from core.model_lifecycle import (
@@ -153,13 +154,9 @@ def _upstream_params(manifest: ProviderManifest) -> Dict[str, Any]:
     if bridge is None or bridge.base_url is None or not http:
         return {}
     out: Dict[str, Any] = {}
-    ref = http.get("api_key_ref")
-    if isinstance(ref, str) and ref.startswith("file:"):
+    ref = normalize_api_key_ref(http.get("api_key_ref"))
+    if ref is not None:
         out["api_key_ref"] = ref
-    elif isinstance(ref, Mapping):
-        fallback = ref.get("fallback_file")
-        if isinstance(fallback, str) and fallback:
-            out["api_key_ref"] = "file:" + fallback
     headers = http.get("headers_from_json")
     if isinstance(headers, Mapping):
         path = headers.get("path")
@@ -200,6 +197,8 @@ def backend_entry(manifest: ProviderManifest) -> Dict[str, Any]:
         "owned_by": manifest.owned_by,
         "max_concurrent": manifest.limits.max_concurrent,
     }
+    if manifest.trust_profile:
+        entry["trust_profile"] = manifest.trust_profile
     if bridge.base_url is not None:
         entry["base_url"] = bridge.base_url
     if bridge.api_key_env is not None:

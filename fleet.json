@@ -1310,6 +1310,51 @@
         "strip_always": []
       }
     },
+    "quotio-opencode-go": {
+      "kind": "passthrough",
+      "enabled": true,
+      "owned_by": "quotio-opencode-go",
+      "max_concurrent": 20,
+      "base_url": "http://127.0.0.1:8317/v1",
+      "failover_statuses": [
+        402,
+        403,
+        429,
+        503
+      ],
+      "failover_error_types": [
+        "permission_error",
+        "credit_exhausted",
+        "payment_required",
+        "rate_limit_error"
+      ],
+      "failover_message_markers": [
+        "credit",
+        "subscription",
+        "usage limit",
+        "go usage",
+        "payment",
+        "auth_unavailable"
+      ],
+      "api_key_ref": "file:~/.config/quotio-client/api.key",
+      "per_request_headers": {
+        "x-opencode-session": "{session_affinity}"
+      },
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {
+          "off": {
+            "reasoning_effort": "none"
+          }
+        },
+        "adaptive_whitelist": [
+          "reasoning_effort"
+        ],
+        "strip_always": [
+          "thinking"
+        ]
+      }
+    },
     "opencode-go-step": {
       "kind": "passthrough",
       "enabled": true,
@@ -2017,6 +2062,29 @@
       ]
     },
     {
+      "id": "muse-ember-1.1",
+      "backend": "muse",
+      "name": "Muse Ember 1.1 (Muse Meta bridge)",
+      "efforts": [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": "high",
+      "context_window": 1048576,
+      "max_tokens": 131072,
+      "images": {
+        "cli_registry": "explicit_unsupported",
+        "status": "unsupported"
+      },
+      "policy_lines": [
+        321
+      ]
+    },
+    {
       "id": "muse-spark-1.3",
       "backend": "muse",
       "name": "Muse Spark 1.3 (Muse Meta bridge)",
@@ -2173,6 +2241,29 @@
       "max_tokens": 262144,
       "images": {
         "status": "unverified"
+      },
+      "routing": {
+        "algorithm": "weighted-sha256-v1",
+        "enabled": true,
+        "catalog_hash": "47bd5acdb94f95d615687ff695e9fcf7c33fb0b252ca9f9012304291af25fab9",
+        "legacy_backend": "qoder-acp",
+        "disabled_backend": "qoder-acp",
+        "routes": [
+          {
+            "route_id": "qoder-acp",
+            "backend": "qoder-acp",
+            "weight": 50,
+            "priority": 20,
+            "max_tokens": 262144
+          },
+          {
+            "route_id": "quotio-opencode-go",
+            "backend": "quotio-opencode-go",
+            "weight": 50,
+            "priority": 22,
+            "max_tokens": 262144
+          }
+        ]
       }
     },
     {
@@ -2195,7 +2286,7 @@
       "routing": {
         "algorithm": "weighted-sha256-v1",
         "enabled": true,
-        "catalog_hash": "86e83bc28983f0c971b793a750678567e214898054a003de8357e2ca569ceb60",
+        "catalog_hash": "47bd5acdb94f95d615687ff695e9fcf7c33fb0b252ca9f9012304291af25fab9",
         "legacy_backend": "qoder-acp",
         "disabled_backend": "qoder-acp",
         "routes": [
@@ -2209,8 +2300,15 @@
           {
             "route_id": "qoder-acp",
             "backend": "qoder-acp",
-            "weight": 100,
+            "weight": 50,
             "priority": 20,
+            "max_tokens": 65536
+          },
+          {
+            "route_id": "quotio-opencode-go",
+            "backend": "quotio-opencode-go",
+            "weight": 50,
+            "priority": 22,
             "max_tokens": 65536
           }
         ]
