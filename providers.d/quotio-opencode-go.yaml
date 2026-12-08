@@ -18,7 +18,7 @@ transport:
     http:
       base_url: http://127.0.0.1:8317/v1
       path: /chat/completions
-      api_key_ref: {file: ~/.config/quotio-client/api.key}
+      api_key_ref: {fallback_file: ~/.config/quotio-client/api.key}
       per_request_headers: {x-opencode-session: '{session_affinity}'}
       stream: true
       response: {field: 'choices[0].message.content'}

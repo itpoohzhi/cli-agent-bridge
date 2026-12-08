@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock
@@ -13,11 +14,14 @@ import yaml
 
 from adapters import ADAPTER_KINDS
 from adapters.passthrough_adapter import PassthroughAdapter
+from core import fleet_compiler as compiler
 from core import passthrough_effort_map as effort
 from core import passthrough_exchange as exchange
+from core.compile_model_records import normalize_api_key_ref
 from core.defaults import BRIDGE_TELEMETRY_BACKEND_TOPOLOGY, BRIDGE_TELEMETRY_TOPOLOGY
 from core.provider_manifest import validate_manifest
 from core.subbridge_zero_canon import should_forward_review_profile
+from core.transport_credentials import resolve_credential
 from core.zero_canon_http import filter_zero_canon_providers
 from tests.unit._passthrough_tool_sink import _CollectSink, _MemorySocket
 
@@ -86,7 +90,7 @@ def test_transport_contract(manifest: dict[str, Any]) -> None:
         "http": {
             "base_url": BASE_URL,
             "path": "/chat/completions",
-            "api_key_ref": {"file": "~/.config/quotio-client/api.key"},
+            "api_key_ref": {"fallback_file": "~/.config/quotio-client/api.key"},
             "per_request_headers": {"x-opencode-session": "{session_affinity}"},
             "stream": True,
             "response": {"field": "choices[0].message.content"},
@@ -141,6 +145,50 @@ def test_compiled_routes(fleet: dict[str, Any], manifest: dict[str, Any], model_
     assert backend["base_url"] == BASE_URL
     assert backend["max_concurrent"] == 20
     assert backend["params"] == manifest["params"]
+
+
+def test_compiled_api_key_ref(fleet: dict[str, Any]) -> None:
+    expected = "file:~/.config/quotio-client/api.key"
+    assert fleet["backends"][PROVIDER]["api_key_ref"] == expected
+    compiled = compiler.compile_fleet(ROOT / "providers.d")
+    assert compiled["backends"][PROVIDER]["api_key_ref"] == expected
+
+
+@pytest.mark.parametrize("ref", [
+    {"file": "~/.config/example/api.key"},
+    {"file": "file:~/.config/example/api.key"},
+    {"fallback_file": "~/.config/example/api.key"},
+    {"fallback_file": "file:~/.config/example/api.key"},
+    {"file": "~/.config/example/api.key", "fallback_file": "~/.config/other/api.key"},
+    {"file": "", "fallback_file": "~/.config/example/api.key"},
+    {"file": None, "fallback_file": "~/.config/example/api.key"},
+    "file:~/.config/example/api.key",
+])
+def test_compile_api_key_ref(manifest: dict[str, Any], ref: object) -> None:
+    document = deepcopy(manifest)
+    document["transport"]["direct"]["http"]["api_key_ref"] = ref
+    result = validate_manifest(document, ADAPTER_KINDS, filename=f"{PROVIDER}.yaml")
+    assert result.ok, result.errors
+    assert result.manifest is not None
+    header = compiler.load_header(ROOT / "providers.d" / "_fleet.yaml")
+    header["default_model"] = MODELS[0]
+    compiled = compiler.compile_catalog(header, [result.manifest], kinds=ADAPTER_KINDS)
+    expected = "file:~/.config/example/api.key"
+    assert compiled.fleet["backends"][PROVIDER]["api_key_ref"] == expected
+    assert compiler._upstream_params(result.manifest)["api_key_ref"] == expected
+
+
+@pytest.mark.parametrize("field", ["file", "fallback_file"])
+@pytest.mark.parametrize("prefix", ["", "file:"])
+def test_resolve_api_key_ref(tmp_path: Path, field: str, prefix: str) -> None:
+    key_file = tmp_path / "api.key"
+    key_file.write_text("test-quotio-key\n", encoding="utf-8")
+    config = {"api_key_ref": normalize_api_key_ref({field: prefix + str(key_file)})}
+    assert resolve_credential(config, env={}) == "test-quotio-key"
+    key_file.write_text("rotated-test-key\n", encoding="utf-8")
+    assert resolve_credential(config, env={}) == "rotated-test-key"
+    key_file.unlink()
+    assert resolve_credential(config, env={}) == ""
 
 
 def test_telemetry_topology() -> None:

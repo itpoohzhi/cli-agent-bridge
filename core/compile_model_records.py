@@ -162,16 +162,24 @@ def model_record(
     return record
 
 
+def normalize_api_key_ref(ref: object) -> str | None:
+    """Нормализует файловую ссылку без чтения ключа."""
+    if isinstance(ref, str):
+        return ref if ref.startswith("file:") else None
+    if isinstance(ref, Mapping):
+        for key in ("file", "fallback_file"):
+            path = ref.get(key)
+            if isinstance(path, str) and path:
+                return path if path.startswith("file:") else "file:" + path
+    return None
+
+
 def _http_references(http: Mapping[str, Any]) -> dict[str, Any]:
     """Копирует ссылки, не читая файлы с ключами и заголовками."""
     out: dict[str, Any] = {}
-    ref = http.get("api_key_ref")
-    if isinstance(ref, str) and ref.startswith("file:"):
+    ref = normalize_api_key_ref(http.get("api_key_ref"))
+    if ref is not None:
         out["api_key_ref"] = ref
-    elif isinstance(ref, Mapping):
-        fallback = ref.get("fallback_file")
-        if isinstance(fallback, str) and fallback:
-            out["api_key_ref"] = "file:" + fallback
     out.update(_header_reference(http.get("headers_from_json")))
     per_request = http.get("per_request_headers")
     if isinstance(per_request, Mapping) and per_request:

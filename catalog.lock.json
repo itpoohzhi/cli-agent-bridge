@@ -1,7 +1,7 @@
 {
-  "compiled_at": "2026-12-08T21:00:56+0300",
+  "compiled_at": "2026-12-09T00:07:59+0300",
   "compiler_version": 1,
-  "fleet_sha256": "1263928555ee9079e03c549f41017ba360b8a1c774205703e3585ae99b55ff79",
+  "fleet_sha256": "360d0b0ca44588d01d248488bc8daabcc43f7b862853de21ee5fc49a66cbf357",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
@@ -19,7 +19,7 @@
       "deepseek-direct.yaml": "acc2f259ee2b16053286dff1bae3fbcd6ebc036059600b4f78a25a6964528690",
       "droid.yaml": "d2e2381093c695824123749e302d57028a113b7a522d7b29a8cdcc6b1c661e47",
       "gigachat-corp.yaml": "ce7996395c027b2a0bd5ce0d04efcae0843e8ba0b3d93223698124e76d9bfba0",
-      "muse.yaml": "350c43ad001cbdd38b460ce103fb2b7c08273fa2f056494c191676e84f9f7da7",
+      "muse.yaml": "eed248dd37bacb8353a29444d7d846026eb835c5e5325022e7f493ca39012cb9",
       "neuralwatt-flex.yaml": "41fa727cca3e849c88c3cdc41bf1882489c1bfeb908c809ffe604ab945894b53",
       "neuralwatt-speed.yaml": "a5aea4d3c0e8ba3e796319e05700415bce0d29aea407312b8b8e1cf72b00527d",
       "neuralwatt.yaml": "de011ead7c580ee1dc8bd829d97c31ef84f697469b3f1576b8ea3d9344ce45db",
@@ -33,9 +33,9 @@
       "opencode-resident.yaml": "8453a5d1911744e0b15096215fc3dbf9d9415f33d1b948a6d0672e24c29295c7",
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
       "qoder-acp.yaml": "7449c31995666247f750edcdda6fe01b549a96bdb83b29b9301417f12ef241f6",
-      "quotio-opencode-go.yaml": "ed10917f799648ee41762ac196232fc0b38bfd8d7f1b82a3ea619c20cca395c3"
+      "quotio-opencode-go.yaml": "6f7cefe7dfc2a125d47da6bb674621ab058d0035e266a8ce8601a8c8876648e6"
     },
-    "manifests_sha256": "1822e3bb054d15d3a2f1fc7531085e13d5d240056258964c92cc201b903c5486"
+    "manifests_sha256": "c49cf12916c568d7767f963373729970e262313bf9b0753c253d599b3c26f478"
   },
   "models": {
     "beam-free": {
@@ -582,6 +582,18 @@
       "status": "quarantine"
     },
     "muse-ember-1.0": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "Meta",
+      "family_source": "exact_map",
+      "history": [],
+      "in_fleet": true,
+      "provider": "muse",
+      "quorum_eligible": false,
+      "quota_group": "meta-muse",
+      "status": "quarantine"
+    },
+    "muse-ember-1.1": {
       "alternates": [],
       "efforts_proven": [],
       "family": "Meta",
@@ -1414,7 +1426,7 @@
       "direct": {
         "http": {
           "api_key_ref": {
-            "file": "~/.config/quotio-client/api.key"
+            "fallback_file": "~/.config/quotio-client/api.key"
           },
           "base_url": "http://127.0.0.1:8317/v1",
           "path": "/chat/completions",

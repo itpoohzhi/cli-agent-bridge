@@ -1336,6 +1336,7 @@
         "payment",
         "auth_unavailable"
       ],
+      "api_key_ref": "file:~/.config/quotio-client/api.key",
       "per_request_headers": {
         "x-opencode-session": "{session_affinity}"
       },
@@ -2041,6 +2042,29 @@
       "id": "muse-ember-1.0",
       "backend": "muse",
       "name": "Muse Ember 1.0 (Muse Meta bridge)",
+      "efforts": [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": "high",
+      "context_window": 1048576,
+      "max_tokens": 131072,
+      "images": {
+        "cli_registry": "explicit_unsupported",
+        "status": "unsupported"
+      },
+      "policy_lines": [
+        321
+      ]
+    },
+    {
+      "id": "muse-ember-1.1",
+      "backend": "muse",
+      "name": "Muse Ember 1.1 (Muse Meta bridge)",
       "efforts": [
         "minimal",
         "low",
