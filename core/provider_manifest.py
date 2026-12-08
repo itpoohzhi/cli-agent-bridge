@@ -295,6 +295,7 @@ class ProviderManifest:
     provider_id: str
     kind: str
     owned_by: str
+    trust_profile: str = ""
     enabled: bool = True
     required: bool = False
     priority: int = 100
@@ -694,6 +695,13 @@ def _parse_family(raw: Any, err: _Errors) -> FamilyRule:
     return FamilyRule(rtype, exact, owned_by, verified, pmap)
 
 
+def _parse_trust_profile(raw: Any, err: _Errors) -> str:
+    if not isinstance(raw, str) or raw not in ("", "local", "external"):
+        err.add("provider_manifest_invalid")
+        return ""
+    return raw
+
+
 def _parse_models_defaults(
     raw: Any, defaults: Defaults, err: _Errors
 ) -> ModelsDefaults:
@@ -988,6 +996,7 @@ def _manifest_record(
 ) -> ProviderManifest:
     doc, defaults, err = context.doc, context.defaults, context.errors
     return ProviderManifest(
+        trust_profile=_parse_trust_profile(doc.get("trust_profile", ""), err),
         provider_id=header.provider_id,
         kind=header.kind,
         owned_by=header.owned_by,

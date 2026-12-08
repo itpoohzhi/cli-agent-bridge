@@ -200,6 +200,8 @@ def backend_entry(manifest: ProviderManifest) -> Dict[str, Any]:
         "owned_by": manifest.owned_by,
         "max_concurrent": manifest.limits.max_concurrent,
     }
+    if manifest.trust_profile:
+        entry["trust_profile"] = manifest.trust_profile
     if bridge.base_url is not None:
         entry["base_url"] = bridge.base_url
     if bridge.api_key_env is not None:
