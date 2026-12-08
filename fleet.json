@@ -422,11 +422,6 @@
       "backend": "gigachat-corp",
       "effort": "high"
     },
-    "gigachat-4-708b-a41-openai": {
-      "backend_id": "gigachat-4-708b-a41",
-      "backend": "gigachat-corp",
-      "effort": "high"
-    },
     "gigachat-4-708b-a41-openai-off": {
       "backend_id": "gigachat-4-708b-a41",
       "backend": "gigachat-corp",
