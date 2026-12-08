@@ -7,17 +7,21 @@ output_config/context_management. Секреты, заголовки и тела
 
 from __future__ import annotations
 
-import atexit
 import http.client
 import json
 import logging
 import os
-import ssl
 import threading
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
+
+from core.stdio_resident.claude_rewriter_proxy import (
+    HOP_BY_HOP_HEADERS, ClaudeRewriterRegistry, RewriterKey, RewriterRequest,
+    SettingsMode, make_rewriter_request, open_upstream, parse_models, resolve_rewriter_config,
+    resolve_target,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -29,26 +33,9 @@ UPSTREAM_SCHEME_ENV = "BRIDGE_CLAUDE_P_UPSTREAM_SCHEME"
 UPSTREAM_TIMEOUT_ENV = "BRIDGE_CLAUDE_P_OFF_REWRITER_TIMEOUT_S"
 CHUNK_SIZE_ENV = "BRIDGE_CLAUDE_P_OFF_REWRITER_CHUNK_BYTES"
 
-_DEFAULT_MODELS = "claude-haiku-5-5"
-_DEFAULT_UPSTREAM_HOST = "api.anthropic.com"
-_DEFAULT_UPSTREAM_PORT = 443
-_DEFAULT_UPSTREAM_SCHEME = "https"
-_DEFAULT_TIMEOUT_S = 120.0
-_DEFAULT_CHUNK_BYTES = 8192
-
 _FALSY = frozenset({"0", "false", "no", "off"})
 _OFF_EFFORTS = frozenset({"off", "none"})
-_HOP_BY_HOP = frozenset({
-    "host",
-    "content-length",
-    "transfer-encoding",
-    "connection",
-    "proxy-connection",
-    "keep-alive",
-    "te",
-    "trailers",
-    "upgrade",
-})
+_HOP_BY_HOP = HOP_BY_HOP_HEADERS
 
 
 def is_off_rewriter_enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -62,10 +49,7 @@ def is_off_rewriter_enabled(environ: Mapping[str, str] | None = None) -> bool:
 
 def parse_allowed_models(environ: Mapping[str, str] | None = None) -> frozenset[str]:
     """Разбирает список моделей из BRIDGE_CLAUDE_P_OFF_REWRITER_MODELS."""
-    env = os.environ if environ is None else environ
-    raw = env.get(OFF_REWRITER_MODELS_ENV, _DEFAULT_MODELS)
-    items = [part.strip().lower() for part in str(raw or "").split(",") if part.strip()]
-    return frozenset(items)
+    return parse_models(os.environ if environ is None else environ)
 
 
 def model_matches_allowlist(model: str, allowed_models: frozenset[str]) -> bool:
@@ -131,37 +115,6 @@ def apply_rewriter_env(spawn_env: dict[str, str], rewriter_url: str) -> dict[str
     return spawn_env
 
 
-def _parse_float_env(env: Mapping[str, str], name: str, default: float) -> float:
-    raw = env.get(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        val = float(raw.strip())
-    except ValueError:
-        return default
-    return val if val > 0.0 else default
-
-
-def _parse_int_env(env: Mapping[str, str], name: str, default: int) -> int:
-    raw = env.get(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        val = int(raw.strip())
-    except ValueError:
-        return default
-    return val if val > 0 else default
-
-
-def _resolve_upstream_target(env: Mapping[str, str]) -> tuple[str, str, int]:
-    scheme = str(env.get(UPSTREAM_SCHEME_ENV, _DEFAULT_UPSTREAM_SCHEME) or _DEFAULT_UPSTREAM_SCHEME).strip().lower()
-    if scheme not in ("https", "http"):
-        scheme = _DEFAULT_UPSTREAM_SCHEME
-    host = str(env.get(UPSTREAM_HOST_ENV, _DEFAULT_UPSTREAM_HOST) or _DEFAULT_UPSTREAM_HOST).strip().lower()
-    port = _parse_int_env(env, UPSTREAM_PORT_ENV, _DEFAULT_UPSTREAM_PORT if scheme == "https" else 80)
-    return scheme, host, port
-
-
 def _has_custom_base_url(child_env: Mapping[str, str], control_env: Mapping[str, str]) -> bool:
     """True, если в child_env задан нестандартный ANTHROPIC_BASE_URL (не loopback и не совпадающий upstream)."""
     raw = str(child_env.get("ANTHROPIC_BASE_URL") or "").strip()
@@ -173,10 +126,10 @@ def _has_custom_base_url(child_env: Mapping[str, str], control_env: Mapping[str,
         return True
     if host in ("127.0.0.1", "localhost", "::1"):
         return False
-    up_scheme, up_host, up_port = _resolve_upstream_target(control_env)
+    target = resolve_target(control_env)
     scheme = (parsed.scheme or "https").lower()
     port = parsed.port or (443 if scheme == "https" else 80)
-    return (scheme, host, port) != (up_scheme, up_host, up_port)
+    return (scheme, host, port) != (target.scheme, target.host, target.port)
 
 
 def maybe_wire_thinking_off_rewriter(
@@ -185,6 +138,7 @@ def maybe_wire_thinking_off_rewriter(
     raw_effort: str,
     *,
     control_env: Mapping[str, str] | None = None,
+    settings_mode: SettingsMode = "standard",
 ) -> bool:
     """Единая точка включения loopback-rewriter: control-plane из control_env (os.environ), fail-open при чужом ANTHROPIC_BASE_URL."""
     ctrl = os.environ if control_env is None else control_env
@@ -192,46 +146,17 @@ def maybe_wire_thinking_off_rewriter(
         return False
     if _has_custom_base_url(child_env, ctrl):
         return False
-    proxy_merged = dict(ctrl)
-    for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
-        if child_env.get(k):
-            proxy_merged[k] = child_env[k]
-    apply_rewriter_env(child_env, get_or_start_rewriter(proxy_merged))
+    request = make_rewriter_request(child_env, ctrl, settings_mode)
+    _ = apply_rewriter_env(child_env, get_or_start_rewriter(request))
     return True
-
-
-def _resolve_proxy_url(env: Mapping[str, str], scheme: str) -> str:
-    keys = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy") if scheme == "https" else ("HTTP_PROXY", "http_proxy")
-    for key in keys:
-        val = str(env.get(key, "") or "").strip()
-        if val:
-            return val
-    return ""
 
 
 class _RewriterHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(
-        self,
-        server_address: tuple[str, int],
-        *,
-        upstream_host: str,
-        upstream_port: int,
-        upstream_scheme: str,
-        proxy_url: str,
-        timeout_s: float,
-        chunk_bytes: int,
-        allowed_models: frozenset[str],
-    ) -> None:
-        self.upstream_host = upstream_host
-        self.upstream_port = upstream_port
-        self.upstream_scheme = upstream_scheme
-        self.proxy_url = proxy_url
-        self.timeout_s = timeout_s
-        self.chunk_bytes = chunk_bytes
-        self.allowed_models = allowed_models
+    def __init__(self, server_address: tuple[str, int], config: RewriterKey) -> None:
+        self.config: RewriterKey = config
         super().__init__(server_address, _RewriterHandler)
 
 
@@ -241,69 +166,59 @@ class _RewriterHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return None  # никогда не логировать пути/заголовки/тела
 
-    def _open_upstream(self) -> http.client.HTTPConnection:
-        srv: _RewriterHTTPServer = self.server  # type: ignore[assignment]
-        if srv.upstream_scheme == "http":
-            return http.client.HTTPConnection(srv.upstream_host, srv.upstream_port, timeout=srv.timeout_s)
-        ctx = ssl.create_default_context()
-        if srv.proxy_url:
-            parsed = urlsplit(srv.proxy_url if "://" in srv.proxy_url else f"http://{srv.proxy_url}")
-            if parsed.hostname:
-                p_port = parsed.port or (443 if parsed.scheme == "https" else 80)
-                conn = http.client.HTTPSConnection(parsed.hostname, p_port, timeout=srv.timeout_s, context=ctx)
-                conn.set_tunnel(srv.upstream_host, srv.upstream_port)
-                return conn
-        return http.client.HTTPSConnection(srv.upstream_host, srv.upstream_port, timeout=srv.timeout_s, context=ctx)
-
     def _forward(self, method: str) -> None:
-        srv: _RewriterHTTPServer = self.server  # type: ignore[assignment]
+        srv = cast(_RewriterHTTPServer, self.server)
         length = int(self.headers.get("Content-Length") or "0")
         raw_body = self.rfile.read(length) if length > 0 else b""
         path_only = urlsplit(self.path).path
         body = raw_body
         if method == "POST" and path_only.rstrip("/").endswith("/v1/messages"):
-            body, _ = rewrite_anthropic_messages_body(raw_body, srv.allowed_models)
+            body, _ = rewrite_anthropic_messages_body(raw_body, srv.config.models)
 
         fwd_headers: dict[str, str] = {}
         for k, v in self.headers.items():
             if k.lower() not in _HOP_BY_HOP:
                 fwd_headers[k] = v
-        default_port = 443 if srv.upstream_scheme == "https" else 80
-        fwd_headers["Host"] = srv.upstream_host if srv.upstream_port == default_port else f"{srv.upstream_host}:{srv.upstream_port}"
+        default_port = 443 if srv.config.target.scheme == "https" else 80
+        fwd_headers["Host"] = srv.config.target.host if srv.config.target.port == default_port else f"{srv.config.target.host}:{srv.config.target.port}"
         if body or method in ("POST", "PUT", "PATCH"):
             fwd_headers["Content-Length"] = str(len(body))
 
-        conn = self._open_upstream()
+        conn: http.client.HTTPConnection | None = None
         try:
+            conn = open_upstream(srv.config)
             conn.request(method, self.path, body=body if body else None, headers=fwd_headers)
-            resp = conn.getresponse()
-            self.send_response(resp.status, resp.reason)
-            for k, v in resp.getheaders():
-                if k.lower() not in _HOP_BY_HOP:
-                    self.send_header(k, v)
+            self._send_upstream_response(conn.getresponse(), srv.config.io.chunk_bytes)
+        except Exception as exc:  # noqa: BLE001 - возвращаем 502 без утечки секретов
+            self._send_upstream_error(exc)
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def _send_upstream_response(self, resp: http.client.HTTPResponse, chunk_bytes: int) -> None:
+        self.send_response(resp.status, resp.reason)
+        for k, v in resp.getheaders():
+            if k.lower() not in _HOP_BY_HOP:
+                self.send_header(k, v)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        while chunk := resp.read(chunk_bytes):
+            self.wfile.write(chunk)
+            self.wfile.flush()
+
+    def _send_upstream_error(self, exc: Exception) -> None:
+        _LOGGER.warning("claude_thinking_rewriter upstream error: %s", type(exc).__name__)
+        try:
+            msg = json.dumps({"error": {"type": "api_error", "message": f"rewriter_upstream_error:{type(exc).__name__}"}}).encode("utf-8")
+            self.send_response(502, "Bad Gateway")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(msg)))
             self.send_header("Connection", "close")
             self.end_headers()
-            while True:
-                chunk = resp.read(srv.chunk_bytes)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                self.wfile.flush()
-        except Exception as exc:  # noqa: BLE001 - возвращаем 502 без утечки секретов
-            _LOGGER.warning("claude_thinking_rewriter upstream error: %s", type(exc).__name__)
-            try:
-                msg = json.dumps({"error": {"type": "api_error", "message": f"rewriter_upstream_error:{type(exc).__name__}"}}).encode("utf-8")
-                self.send_response(502, "Bad Gateway")
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(msg)))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.write(msg)
-                self.wfile.flush()
-            except OSError:
-                pass
-        finally:
-            conn.close()
+            self.wfile.write(msg)
+            self.wfile.flush()
+        except OSError:
+            pass
 
     def do_POST(self) -> None: self._forward("POST")
     def do_GET(self) -> None: self._forward("GET")
@@ -316,32 +231,22 @@ class _RewriterHandler(BaseHTTPRequestHandler):
 class ClaudeThinkingRewriterServer:
     """Управляемый локальный loopback-сервер переписывания thinking=disabled."""
 
-    def __init__(self, environ: Mapping[str, str] | None = None) -> None:
-        env = os.environ if environ is None else environ
-        scheme = str(env.get(UPSTREAM_SCHEME_ENV, _DEFAULT_UPSTREAM_SCHEME) or _DEFAULT_UPSTREAM_SCHEME).strip().lower()
-        if scheme not in ("https", "http"):
-            scheme = _DEFAULT_UPSTREAM_SCHEME
-        host = str(env.get(UPSTREAM_HOST_ENV, _DEFAULT_UPSTREAM_HOST) or _DEFAULT_UPSTREAM_HOST).strip()
-        port = _parse_int_env(env, UPSTREAM_PORT_ENV, _DEFAULT_UPSTREAM_PORT if scheme == "https" else 80)
-        timeout_s = _parse_float_env(env, UPSTREAM_TIMEOUT_ENV, _DEFAULT_TIMEOUT_S)
-        chunk_bytes = _parse_int_env(env, CHUNK_SIZE_ENV, _DEFAULT_CHUNK_BYTES)
-        self._server = _RewriterHTTPServer(
-            ("127.0.0.1", 0),
-            upstream_host=host,
-            upstream_port=port,
-            upstream_scheme=scheme,
-            proxy_url=_resolve_proxy_url(env, scheme),
-            timeout_s=timeout_s,
-            chunk_bytes=chunk_bytes,
-            allowed_models=parse_allowed_models(env),
-        )
+    def __init__(self, environ: Mapping[str, str] | None = None, *, config: RewriterKey | None = None) -> None:
+        if config is None:
+            config = resolve_rewriter_config(make_rewriter_request({}, os.environ if environ is None else environ)).key
+        self._config = config
+        self._server = _RewriterHTTPServer(("127.0.0.1", 0), config)
         self._thread = threading.Thread(
             target=self._server.serve_forever,
-            kwargs={"poll_interval": 0.2},
+            kwargs={"poll_interval": min(self._config.io.poll_interval_s, self._config.io.join_timeout_s / 4.0)},
             name="claude-thinking-rewriter",
             daemon=True,
         )
-        self._thread.start()
+        try:
+            self._thread.start()
+        except Exception:
+            self._server.server_close()
+            raise
 
     @property
     def url(self) -> str:
@@ -349,33 +254,24 @@ class ClaudeThinkingRewriterServer:
         return f"http://{host}:{port}"
 
     def shutdown(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=2.0)
+        try:
+            self._server.shutdown()
+        finally:
+            try:
+                self._server.server_close()
+            finally:
+                self._thread.join(timeout=self._config.io.join_timeout_s)
 
 
-_SINGLETON_LOCK = threading.Lock()
-_SINGLETON: ClaudeThinkingRewriterServer | None = None
-_ATEXIT_REGISTERED = False
+_REGISTRY = ClaudeRewriterRegistry()
 
 
-def get_or_start_rewriter(environ: Mapping[str, str] | None = None) -> str:
-    """Лениво запустить singleton loopback-rewriter и вернуть его http://127.0.0.1:<port> URL."""
-    global _SINGLETON, _ATEXIT_REGISTERED
-    with _SINGLETON_LOCK:
-        if _SINGLETON is None:
-            _SINGLETON = ClaudeThinkingRewriterServer(environ)
-            if not _ATEXIT_REGISTERED:
-                _ = atexit.register(shutdown_rewriter)
-                _ATEXIT_REGISTERED = True
-        return _SINGLETON.url
+def get_or_start_rewriter(environ: Mapping[str, str] | RewriterRequest | None = None) -> str:
+    """Acquire a loopback URL pinned to the validated effective configuration."""
+    request = environ if isinstance(environ, RewriterRequest) else make_rewriter_request({}, os.environ if environ is None else environ)
+    return _REGISTRY.get_or_start(request, lambda key: ClaudeThinkingRewriterServer(config=key))
 
 
 def shutdown_rewriter() -> None:
-    """Остановить singleton loopback-rewriter (идемпотентно)."""
-    global _SINGLETON
-    with _SINGLETON_LOCK:
-        srv = _SINGLETON
-        _SINGLETON = None
-    if srv is not None:
-        srv.shutdown()
+    """Terminal, idempotent shutdown of every owned loopback server."""
+    _REGISTRY.close_all()

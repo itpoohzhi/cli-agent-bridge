@@ -21,6 +21,7 @@ from core.proc_groups import (
     _ChildGroup, child_process_groups, spawn_registered, terminate_proc_groups_parallel,
 )
 from core.stdio_resident.claude_standby_adapter import shutdown_claude_standby_pool
+from core.stdio_resident.claude_thinking_rewriter import shutdown_rewriter
 from core.stdio_resident.codex_standby_adapter import shutdown_codex_standby_pool
 from core.stdio_resident.process_reaper import sweep_orphan_sandboxes
 
@@ -98,7 +99,7 @@ def shutdown_hub_children(
     _best_effort(lambda: getattr(spawn_registered, "set_blocked")(True))  # новый spawn после снимка не плодит сирот
     steps: tuple[Callable[[], object], ...] = (
         turn_manager.kill_all_active, shutdown_all_fn, shutdown_codex_standby_pool,
-        shutdown_claude_standby_pool, lambda: backends.shutdown(exclude=("droid",)),
+        shutdown_claude_standby_pool, shutdown_rewriter, lambda: backends.shutdown(exclude=("droid",)),
     )
     threads = [
         threading.Thread(target=_best_effort, args=(step,), daemon=True, name="hub-shutdown") for step in steps
