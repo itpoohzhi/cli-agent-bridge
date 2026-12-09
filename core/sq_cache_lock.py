@@ -36,7 +36,7 @@ _STAMP_FIELDS = ("mirror_boot_id", "mirror_epoch", "mirror_version")
 
 def _stamp(record: Record) -> Stamp | None:
     """Проверяет полное поколение; старый формат без поколения допустим."""
-    if not any(field in record for field in _STAMP_FIELDS):
+    if "mirror_boot_id" not in record and "mirror_epoch" not in record:
         return None
     boot, epoch, version = (record.get(field) for field in _STAMP_FIELDS)
     if not isinstance(boot, str) or not boot.strip():

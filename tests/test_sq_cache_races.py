@@ -129,6 +129,9 @@ def test_symlinks_fail_closed(tmp_path: Path, target: str, dangling: bool) -> No
     "{", "[]", '{"k":null}', '{"k":{"expires_at":true,"reason":"r"}}',
     '{"k":{"expires_at":NaN,"reason":"r"}}',
     '{"k":{"expires_at":99,"reason":"r","mirror_epoch":1}}',
+    '{"k":{"expires_at":99,"reason":"r","mirror_version":1.5,"mirror_boot_id":"b"}}',
+    '{"k":{"expires_at":99,"reason":"r","mirror_version":1.5,"mirror_epoch":null}}',
+    '{"k":{"expires_at":99,"reason":"r","mirror_version":1.5,"mirror_boot_id":null}}',
     '{"_tombstones":{"k":{}}}', '{"k":{},"k":{}}',
 ])
 def test_corruption_preserved(tmp_path: Path, payload: str) -> None:
@@ -171,6 +174,25 @@ def test_expiry_retains_version_and_legacy_entries(tmp_path: Path) -> None:
     assert mirror.apply_deltas((_delta("k", "set", ("b", 1, 9), 10),), 10).applied == 1
     assert "k" not in mirror.read_active(10)
     assert mirror.apply_deltas((_delta("k", "set", ("b", 1, 8)),), 10).rejected == 1
+
+
+@pytest.mark.parametrize("action", ["set", "clear"])
+def test_legacy_quarantine_version_can_be_replaced(tmp_path: Path, action: str) -> None:
+    """Legacy mirror_version не мешает чтению, обновлению и удалению через SQ."""
+    path = tmp_path / "quota.json"
+    legacy = {"expires_at": 999.0, "reason": "quarantine_v2", "mirror_version": 1234.5}
+    path.write_text(json.dumps({"k": legacy}))
+    mirror = LockedCacheMirror(path)
+    assert mirror.read_active(1) == {"k": legacy}
+    assert mirror.apply_deltas((_delta("k", action, ("b", 1, 0)),), 1).applied == 1
+    stamp = {"mirror_boot_id": "b", "mirror_epoch": 1, "mirror_version": 0}
+    if action == "set":
+        expected = {**stamp, "expires_at": 1000.0, "reason": "sliding_quarantine"}
+        assert mirror.read_active(1) == {"k": expected}
+        assert _json(path)["k"] == expected
+    else:
+        assert mirror.read_active(1) == {}
+        assert _json(path) == {"_tombstones": {"k": stamp}}
 
 
 def test_equal_versions_and_boot_conflict(tmp_path: Path) -> None:
