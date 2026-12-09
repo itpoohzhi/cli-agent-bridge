@@ -1215,33 +1215,43 @@
         "strip_always": []
       }
     },
-    "quotio-opencode-go": {
+    "opencode-go-step": {
       "kind": "passthrough",
       "enabled": true,
-      "owned_by": "quotio-opencode-go",
+      "owned_by": "opencode-go",
       "max_concurrent": 20,
-      "base_url": "http://127.0.0.1:8317/v1",
+      "base_url": "http://127.0.0.1:10830/go/v1",
       "failover_statuses": [
         402,
-        403,
-        429,
-        503
+        403
       ],
       "failover_error_types": [
         "permission_error",
         "credit_exhausted",
-        "payment_required",
-        "rate_limit_error"
+        "payment_required"
       ],
       "failover_message_markers": [
         "credit",
         "subscription",
         "usage limit",
         "go usage",
-        "payment",
-        "auth_unavailable"
+        "payment"
       ],
-      "api_key_ref": "file:~/.config/quotio-client/api.key",
+      "failover_pool": "opencode-go",
+      "failover_pool_label": "OpenCode Go",
+      "api_key_ref": "file:~/.config/opencode/opencode-go.key",
+      "headers_from_json": {
+        "file": "~/.config/opencode/opencode.json",
+        "json_path": [
+          "provider",
+          "opencode-go",
+          "options",
+          "headers"
+        ],
+        "pick": [
+          "User-Agent"
+        ]
+      },
       "per_request_headers": {
         "x-opencode-session": "{session_affinity}"
       },
@@ -1260,7 +1270,7 @@
         ]
       }
     },
-    "opencode-go-step": {
+    "opencode-go-subq": {
       "kind": "passthrough",
       "enabled": true,
       "owned_by": "opencode-go",
@@ -2125,29 +2135,6 @@
       "max_tokens": 262144,
       "images": {
         "status": "unverified"
-      },
-      "routing": {
-        "algorithm": "weighted-sha256-v1",
-        "enabled": true,
-        "catalog_hash": "47bd5acdb94f95d615687ff695e9fcf7c33fb0b252ca9f9012304291af25fab9",
-        "legacy_backend": "qoder-acp",
-        "disabled_backend": "qoder-acp",
-        "routes": [
-          {
-            "route_id": "qoder-acp",
-            "backend": "qoder-acp",
-            "weight": 50,
-            "priority": 20,
-            "max_tokens": 262144
-          },
-          {
-            "route_id": "quotio-opencode-go",
-            "backend": "quotio-opencode-go",
-            "weight": 50,
-            "priority": 22,
-            "max_tokens": 262144
-          }
-        ]
       }
     },
     {
@@ -2170,7 +2157,7 @@
       "routing": {
         "algorithm": "weighted-sha256-v1",
         "enabled": true,
-        "catalog_hash": "47bd5acdb94f95d615687ff695e9fcf7c33fb0b252ca9f9012304291af25fab9",
+        "catalog_hash": "86e83bc28983f0c971b793a750678567e214898054a003de8357e2ca569ceb60",
         "legacy_backend": "qoder-acp",
         "disabled_backend": "qoder-acp",
         "routes": [
@@ -2184,15 +2171,8 @@
           {
             "route_id": "qoder-acp",
             "backend": "qoder-acp",
-            "weight": 50,
+            "weight": 100,
             "priority": 20,
-            "max_tokens": 65536
-          },
-          {
-            "route_id": "quotio-opencode-go",
-            "backend": "quotio-opencode-go",
-            "weight": 50,
-            "priority": 22,
             "max_tokens": 65536
           }
         ]
@@ -2200,8 +2180,8 @@
     },
     {
       "id": "subq-savant-1.4-free",
-      "backend": "quotio-opencode-go",
-      "name": "SubQ Savant 1.4 Free (Quotio OpenCode Go)",
+      "backend": "opencode-go-subq",
+      "name": "SubQ Savant 1.4 Free (OpenCode Go georouter)",
       "efforts": [
         "off",
         "low",
@@ -2214,7 +2194,6 @@
       "context_window": 4194304,
       "max_tokens": 262144,
       "images": {
-        "cli_registry": "explicit_supported",
         "status": "unverified"
       }
     },
