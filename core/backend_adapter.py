@@ -403,12 +403,22 @@ def backend_entry_error(
         else:
             # legacy: BRIDGE_PROVIDER_CONSTRAINTS_ENABLED
             if kind == "stdio_resident":
-                schema = kind_constraints(kinds, kind).options_schema
-                if not schema or not isinstance(options, dict) or set(options) - set(schema):
+                if not isinstance(options, dict):
                     return "backend_options_invalid"
-                for opt_key, opt_value in options.items():
-                    if opt_value not in schema[opt_key]:
-                        return f"backend_{opt_key}_invalid"
+                kc = kind_constraints(kinds, kind)
+                schema = kc.options_schema if kc is not None else {}
+                if not options:
+                    pass
+                elif not schema or set(options) - set(schema):
+                    return "backend_options_invalid"
+                else:
+                    for opt_key, opt_value in options.items():
+                        try:
+                            valid = opt_value in schema[opt_key]
+                        except TypeError:
+                            valid = False
+                        if not valid:
+                            return f"backend_{opt_key}_invalid"
             elif (
                 kind != "muse"
                 or not isinstance(options, dict)

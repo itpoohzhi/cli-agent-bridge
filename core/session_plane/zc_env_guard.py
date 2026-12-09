@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
@@ -70,8 +71,47 @@ def load_or_create_directive_key(path: Path | None = None) -> bytes:
     return data
 
 
+_OWNER_META_NAME = ".owner.json"
+
+
+def record_zc_slot_owner(
+    slot_dir: Path,
+    *,
+    hub_pid: int | None = None,
+    slot_pgid: int | None = None,
+    base_root: Path | None = None,
+) -> None:
+    """Атомарно фиксирует владельца (hub_pid/slot_pgid) в `<slot>/.owner.json` (0600)."""
+    root = _checked_root(base_root or DEFAULT_ZC_SLOTS_ROOT)
+    target_dir = Path(slot_dir)
+    if target_dir.is_symlink() or not target_dir.is_dir() or not _inside(target_dir, root):
+        raise ValueError("refusing owner metadata outside base_root")
+    meta: dict[str, int] = {}
+    if hub_pid is not None and int(hub_pid) > 0:
+        meta["hub_pid"] = int(hub_pid)
+    if slot_pgid is not None and int(slot_pgid) > 0:
+        meta["slot_pgid"] = int(slot_pgid)
+    if not meta:
+        return
+    meta_path = target_dir / _OWNER_META_NAME
+    if meta_path.is_symlink():
+        raise ValueError("owner metadata must not be a symlink")
+    payload = json.dumps(meta, sort_keys=True).encode("utf-8")
+    tmp_path = target_dir / f".tmp_{_OWNER_META_NAME}_{secrets.token_hex(8)}"
+    fd = os.open(os.fspath(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, payload)
+    finally:
+        os.close(fd)
+    try:
+        os.replace(os.fspath(tmp_path), os.fspath(meta_path))
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def allocate_zc_slot_home(slot_id: str, *, base_root: Path | None = None) -> Path:
-    """Выделяет `<base>/<slot>/home` с правами 0700."""
+    """Выделяет `<base>/<slot>/home` с правами 0700 и метаданными владельца."""
     if not isinstance(slot_id, str) or _SAFE_SLOT.fullmatch(slot_id) is None:
         raise ValueError("unsafe slot_id")
     root = _checked_root(base_root or DEFAULT_ZC_SLOTS_ROOT)
@@ -85,6 +125,7 @@ def allocate_zc_slot_home(slot_id: str, *, base_root: Path | None = None) -> Pat
         raise ValueError("slot home must not be a symlink")
     home.mkdir(mode=0o700, exist_ok=True)
     os.chmod(home, 0o700)
+    record_zc_slot_owner(slot_dir, hub_pid=os.getpid(), base_root=root)
     return home
 
 
@@ -207,25 +248,83 @@ ENV_ZC_ORPHAN_STALE_AGE_S = "BRIDGE_ZC_ORPHAN_STALE_AGE_S"
 def _resolve_zc_orphan_stale_age_s(
     stale_age_s: float | None = None, environ: Mapping[str, str] | None = None
 ) -> float:
+    """Порог возраста (с) для уборки сирот; <= 0 выключает уборку (kill-switch)."""
     if stale_age_s is not None:
-        return max(0.0, float(stale_age_s))
+        return float(stale_age_s)
     source = os.environ if environ is None else environ
     raw = str(source.get(ENV_ZC_ORPHAN_STALE_AGE_S, "")).strip()
     if raw:
         try:
-            parsed = float(raw)
-            if parsed >= 0.0:
-                return parsed
+            return float(raw)
         except ValueError:
             pass
     return DEFAULT_ZC_ORPHAN_STALE_AGE_S
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _is_pgid_alive(pgid: int) -> bool:
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _has_live_owner(entry: Path) -> bool:
+    """Возвращает True, если в `<slot>/.owner.json` указан живой hub_pid или slot_pgid (fail-safe при ошибке чтения)."""
+    meta_path = entry / _OWNER_META_NAME
+    if not meta_path.exists() and not meta_path.is_symlink():
+        return False
+    try:
+        raw = read_regular_file_nofollow(meta_path)
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            return True
+    except (OSError, ValueError):
+        return True
+    hub_pid = data.get("hub_pid")
+    slot_pgid = data.get("slot_pgid")
+    if isinstance(hub_pid, int) and not isinstance(hub_pid, bool) and _is_pid_alive(hub_pid):
+        return True
+    if isinstance(slot_pgid, int) and not isinstance(slot_pgid, bool) and _is_pgid_alive(slot_pgid):
+        return True
+    return False
+
+
 def _entry_latest_mtime(entry: Path) -> float:
+    """Самый свежий mtime по всему поддереву слота без перехода по симлинкам."""
     latest = entry.stat(follow_symlinks=False).st_mtime
-    home = entry / "home"
-    if home.exists() and not home.is_symlink():
-        latest = max(latest, home.stat(follow_symlinks=False).st_mtime)
+    for current, dirs, files in os.walk(entry, topdown=True, followlinks=False):
+        cur_path = Path(current)
+        try:
+            latest = max(latest, cur_path.stat(follow_symlinks=False).st_mtime)
+        except OSError:
+            pass
+        for name in (*dirs, *files):
+            item = cur_path / name
+            try:
+                latest = max(latest, item.stat(follow_symlinks=False).st_mtime)
+            except OSError:
+                continue
     return latest
 
 
@@ -236,19 +335,26 @@ def sweep_orphan_zc_slots(
     now: float | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> int:
-    """Стартовая уборка устаревших осиротевших `zc-*` каталогов в `zc-slots` (best-effort)."""
+    """Стартовая уборка устаревших осиротевших `zc-*` каталогов в `zc-slots` (best-effort, fail-safe)."""
+    min_age = _resolve_zc_orphan_stale_age_s(stale_age_s, environ)
+    if min_age <= 0.0:
+        return 0
     root_raw = Path(base_root or DEFAULT_ZC_SLOTS_ROOT).expanduser()
     if not root_raw.exists() or root_raw.is_symlink() or not root_raw.is_dir():
         return 0
-    root = _checked_root(root_raw)
-    min_age = _resolve_zc_orphan_stale_age_s(stale_age_s, environ)
+    try:
+        root = _checked_root(root_raw)
+    except (OSError, ValueError):
+        return 0
     now_ts = time.time() if now is None else float(now)
     swept = 0
     for entry in sorted(root.iterdir()):
         if not entry.name.startswith("zc-") or entry.is_symlink() or not entry.is_dir():
             continue
         try:
-            if min_age > 0.0 and (now_ts - _entry_latest_mtime(entry)) < min_age:
+            if _has_live_owner(entry):
+                continue
+            if (now_ts - _entry_latest_mtime(entry)) < min_age:
                 continue
             cleanup_zc_slot_home(entry, base_root=root)
             swept += 1

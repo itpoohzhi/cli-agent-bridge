@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable, Mapping  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 from pathlib import Path  # noqa: E402
 
-from core.session_plane.zc_env_guard import cleanup_zc_slot_home, is_zero_canon_keyed_resident_enabled  # noqa: E402
+from core.session_plane.zc_env_guard import cleanup_zc_slot_home, record_zc_slot_owner, is_zero_canon_keyed_resident_enabled  # noqa: E402
 from core.stdio_resident.config import StdioPoolConfig  # noqa: E402
 from core.stdio_resident.pool_tier_policy import (  # noqa: E402
     is_stdio_pool_model_tier_protection_enabled, plan_tier_eviction,
@@ -522,6 +522,16 @@ class ResidentProcessPool:
         zc_home_root: str | None = None,
     ) -> _SlotEntry:
         handle = ResidentProcessHandle.spawn(argv_builder(), cwd=cwd, env=env)
+        if zc_home_root:
+            slot_dir = Path(zc_home_root).parent
+            if slot_dir.name == "home":
+                slot_dir = slot_dir.parent
+            if slot_dir.name.startswith("zc-"):
+                try:
+                    pgid = getattr(handle, "_pgid", getattr(handle, "pid", 0))
+                    record_zc_slot_owner(slot_dir, hub_pid=os.getpid(), slot_pgid=pgid)
+                except (OSError, ValueError):
+                    pass
         entry = _SlotEntry(
             slot_id=uuid.uuid4().hex, affinity_key=affinity_key, handle=handle,
             state=SlotState.SPAWNING, last_used_mono=time.monotonic(),
@@ -582,6 +592,10 @@ class ResidentProcessPool:
             home = Path(root).parent
             for parent in (home, home.parent):  # `<slot>/home` и `<slot>`: оба создаёт `allocate_zc_slot_home`
                 if parent.name == "home" or parent.name.startswith("zc-"):
+                    if parent.name.startswith("zc-"):
+                        owner_meta = parent / ".owner.json"
+                        if owner_meta.exists() and not owner_meta.is_symlink():
+                            owner_meta.unlink(missing_ok=True)
                     try:
                         os.rmdir(parent)
                     except FileNotFoundError:

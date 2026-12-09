@@ -1,4 +1,4 @@
-"""Регрессионные тесты автоуборки Zero-Canon слотов (`zc-slots`): Q4."""
+"""Регрессионные тесты автоуборки Zero-Canon слотов (`zc-slots`, Q4) и legacy-паритета `stdio_resident` (C6)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,9 @@ from typing import Any
 
 import pytest
 
+from adapters import ADAPTER_KINDS
 from core import hub_shutdown_hooks
+from core.backend_adapter import backend_entry_error
 from core.session_plane import zc_env_guard
 from core.stdio_resident import process_pool
 from core.stdio_resident.config import StdioPoolConfig
@@ -29,15 +31,24 @@ def _slot_key(name: str) -> SlotAffinityKey:
     )
 
 
+def _age_tree(root: Path, ts: float) -> None:
+    for current, dirs, files in os.walk(root, topdown=False, followlinks=False):
+        cur = Path(current)
+        for name in (*files, *dirs):
+            os.utime(cur / name, (ts, ts), follow_symlinks=False)
+        os.utime(cur, (ts, ts), follow_symlinks=False)
+
+
 def test_reap_quarantined_slots_cleans_up_zc_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Мёртвый карантинный слот после гибели PGID обязан удалять свой `zc_home_root`."""
+    """Мёртвый карантинный слот после гибели PGID обязан удалять свой `zc_home_root` и `.owner.json`."""
     monkeypatch.setattr(zc_env_guard, "_FORBIDDEN_ROOTS", set())
     slots_root = tmp_path / "zc-slots"
     monkeypatch.setattr(zc_env_guard, "DEFAULT_ZC_SLOTS_ROOT", slots_root)
     home = zc_env_guard.allocate_zc_slot_home("zc-qoder-quarantine-1", base_root=slots_root)
     (home / "payload.bin").write_bytes(b"stale-data")
+    assert (slots_root / "zc-qoder-quarantine-1" / ".owner.json").exists()
 
     pool = ResidentProcessPool(StdioPoolConfig(enabled=True))
     fake_handle: Any = SimpleNamespace(_pgid=999999, pid=999999, _pgid_dead=False)
@@ -61,16 +72,39 @@ def test_reap_quarantined_slots_cleans_up_zc_home(
     assert not (slots_root / "zc-qoder-quarantine-1").exists()
 
 
-def test_sweep_orphan_zc_slots_removes_stale_only(
+def test_sweep_orphan_zc_slots_preserves_live_owner_and_recent_nested_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Стартовая уборка удаляет только устаревшие `zc-*`, не трогая свежие, ключ и симлинки."""
+    """Стартовая уборка удаляет только устаревшие слоты с мёртвым владельцем и старым поддеревом."""
     monkeypatch.setattr(zc_env_guard, "_FORBIDDEN_ROOTS", set())
     slots_root = tmp_path / "zc-slots"
-    stale_home = zc_env_guard.allocate_zc_slot_home("zc-stale-1", base_root=slots_root)
-    (stale_home / "blob.bin").write_bytes(b"old")
+
+    # 1. Осиротевший слот с мёртвым владельцем -> должен быть удалён.
+    dead_home = zc_env_guard.allocate_zc_slot_home("zc-dead-stale", base_root=slots_root)
+    (dead_home / "blob.bin").write_bytes(b"old")
+    zc_env_guard.record_zc_slot_owner(
+        dead_home.parent, hub_pid=999999, slot_pgid=999998, base_root=slots_root
+    )
+
+    # 2. Живой слот старше 600 с (текущий PID жив) -> ОБЯЗАН сохраниться.
+    live_home = zc_env_guard.allocate_zc_slot_home("zc-live-old", base_root=slots_root)
+    (live_home / "session.db").write_bytes(b"active")
+
+    # 3. Слот без живого владельца, но со свежим вложенным файлом -> ОБЯЗАН сохраниться.
+    nested_home = zc_env_guard.allocate_zc_slot_home("zc-nested-fresh", base_root=slots_root)
+    nested_dir = nested_home / "sub"
+    nested_dir.mkdir()
+    nested_file = nested_dir / "active.log"
+    nested_file.write_bytes(b"writing")
+    zc_env_guard.record_zc_slot_owner(
+        nested_home.parent, hub_pid=999997, base_root=slots_root
+    )
+
+    # 4. Свежий слот без живого владельца -> ОБЯЗАН сохраниться.
     fresh_home = zc_env_guard.allocate_zc_slot_home("zc-fresh-1", base_root=slots_root)
-    (fresh_home / "blob.bin").write_bytes(b"new")
+    zc_env_guard.record_zc_slot_owner(
+        fresh_home.parent, hub_pid=999996, base_root=slots_root
+    )
 
     key_file = slots_root / "internal_directive.key"
     key_file.write_bytes(b"k" * 32)
@@ -80,20 +114,105 @@ def test_sweep_orphan_zc_slots_removes_stale_only(
     symlink_slot.symlink_to(outside)
 
     now_ts = time.time()
-    old_ts = now_ts - 1200.0
-    os.utime(stale_home, (old_ts, old_ts))
-    os.utime(stale_home.parent, (old_ts, old_ts))
+    old_ts = now_ts - 3600.0
+    _age_tree(dead_home.parent, old_ts)
+    _age_tree(live_home.parent, old_ts)
+    _age_tree(nested_home.parent, old_ts)
+    os.utime(nested_file, (now_ts - 10.0, now_ts - 10.0))
+
+    monkeypatch.setattr(zc_env_guard, "_is_pid_alive", lambda pid: pid == os.getpid())
+    monkeypatch.setattr(zc_env_guard, "_is_pgid_alive", lambda _pgid: False)
 
     swept = zc_env_guard.sweep_orphan_zc_slots(
         base_root=slots_root, stale_age_s=600.0, now=now_ts
     )
 
     assert swept == 1
-    assert not (slots_root / "zc-stale-1").exists()
+    assert not (slots_root / "zc-dead-stale").exists()
+    assert (slots_root / "zc-live-old").exists()
+    assert (slots_root / "zc-nested-fresh").exists()
     assert (slots_root / "zc-fresh-1").exists()
     assert key_file.exists()
     assert symlink_slot.is_symlink()
     assert outside.exists()
+
+
+@pytest.mark.parametrize(
+    ("stale_age_s", "env_val"),
+    [(0.0, None), (-1.0, None), (None, "0"), (None, "-10")],
+)
+def test_sweep_orphan_zc_slots_zero_and_negative_disable_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stale_age_s: float | None,
+    env_val: str | None,
+) -> None:
+    """`stale_age_s <= 0` и `BRIDGE_ZC_ORPHAN_STALE_AGE_S <= 0` отключают уборку (kill-switch)."""
+    monkeypatch.setattr(zc_env_guard, "_FORBIDDEN_ROOTS", set())
+    slots_root = tmp_path / "zc-slots"
+    stale_home = zc_env_guard.allocate_zc_slot_home("zc-kill-switch-1", base_root=slots_root)
+    zc_env_guard.record_zc_slot_owner(
+        stale_home.parent, hub_pid=999999, base_root=slots_root
+    )
+    now_ts = time.time()
+    _age_tree(stale_home.parent, now_ts - 7200.0)
+    monkeypatch.setattr(zc_env_guard, "_is_pid_alive", lambda _pid: False)
+    monkeypatch.setattr(zc_env_guard, "_is_pgid_alive", lambda _pgid: False)
+
+    env = {"BRIDGE_ZC_ORPHAN_STALE_AGE_S": env_val} if env_val is not None else {}
+    swept = zc_env_guard.sweep_orphan_zc_slots(
+        base_root=slots_root, stale_age_s=stale_age_s, now=now_ts, environ=env
+    )
+
+    assert swept == 0
+    assert (slots_root / "zc-kill-switch-1").exists()
+
+
+def test_sweep_orphan_zc_slots_rejects_forbidden_tmp_root(tmp_path: Path) -> None:
+    """Без отключения `_FORBIDDEN_ROOTS` корень под `/tmp` безопасно отклоняется (0 удалений)."""
+    slots_root = tmp_path / "zc-slots-forbidden"
+    victim = slots_root / "zc-should-survive"
+    victim.mkdir(parents=True)
+    now_ts = time.time()
+    _age_tree(victim, now_ts - 7200.0)
+
+    # pytest tmp_path на macOS (/private/var/folders/...) может быть вне /tmp; явно проверяем /tmp.
+    forbidden = Path("/tmp")
+    assert zc_env_guard.sweep_orphan_zc_slots(base_root=forbidden, stale_age_s=600.0, now=now_ts) == 0
+    assert victim.exists()
+
+
+def test_backend_adapter_legacy_stdio_resident_options_parity() -> None:
+    """Legacy-ветка (`constraints_enabled=False`) согласована с `KindConstraints` для `stdio_resident`."""
+    base = {"kind": "stdio_resident", "enabled": True, "max_concurrent": 4, "wrapper": "echo"}
+    assert backend_entry_error("opencode-resident", {**base, "options": {}}, ADAPTER_KINDS, constraints_enabled=False) == ""
+    assert (
+        backend_entry_error(
+            "opencode-resident",
+            {**base, "options": {"protocol": "opencode-acp", "step_dedup": "off"}},
+            ADAPTER_KINDS,
+            constraints_enabled=False,
+        )
+        == ""
+    )
+    assert (
+        backend_entry_error(
+            "opencode-resident",
+            {**base, "options": {"protocol": ["unhashable"]}},
+            ADAPTER_KINDS,
+            constraints_enabled=False,
+        )
+        == "backend_protocol_invalid"
+    )
+    assert (
+        backend_entry_error(
+            "opencode-resident",
+            {**base, "options": {"unknown_key": "x"}},
+            ADAPTER_KINDS,
+            constraints_enabled=False,
+        )
+        == "backend_options_invalid"
+    )
 
 
 def test_reap_hub_startup_artifacts_invokes_zc_slots_sweep(
