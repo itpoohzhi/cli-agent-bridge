@@ -38,7 +38,7 @@ BACKENDS = (
     "opencode-go",
     "opencode-go-claude",
     "opencode-go-step",
-    "quotio-opencode-go",
+    "opencode-go-subq",
     "opencode-go-sub1",
     "opencode-go-sub2",
     "opencode-zen",
