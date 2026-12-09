@@ -26,13 +26,13 @@ _BRIDGE_PY = (
 _ENV = "AGY_ALLOWED_MODELS_FILE"
 _ALLOWLIST = """\
 # канонический allowlist (комментарий и пустые строки игнорируются)
-gemini-4-argon-high
-gemini-4-argon
+gemini-4-hydrogen-high
+gemini-4-hydrogen
 
-gemini-3.8-flash-low
-gemini-3.8-flash
+gemini-4-carbon-low
+gemini-4-carbon
 """
-_SERVED = {"gemini-4-argon", "gemini-3.8-flash"}
+_SERVED = {"gemini-4-hydrogen", "gemini-4-carbon"}
 
 
 def _load_bridge() -> Any:
@@ -102,10 +102,10 @@ class CatalogGuardTests(unittest.TestCase):
     def test_model_id_is_first(self) -> None:
         self._allowlist(_ALLOWLIST)
         # Модель по умолчанию не первая в fleet.order: порядок задаёт именно MODEL_ID.
-        with mock.patch.object(self.srv, "MODEL_ID", "gemini-3.8-flash"):
+        with mock.patch.object(self.srv, "MODEL_ID", "gemini-4-carbon"):
             ids = [item["id"] for item in self._catalog()["data"]]
-        self.assertEqual(ids[0], "gemini-3.8-flash")
-        self.assertEqual(ids, ["gemini-3.8-flash", "gemini-4-argon"])
+        self.assertEqual(ids[0], "gemini-4-carbon")
+        self.assertEqual(ids, ["gemini-4-carbon", "gemini-4-hydrogen"])
 
     def test_response_shape_is_unchanged(self) -> None:
         self._allowlist(_ALLOWLIST)
@@ -214,7 +214,7 @@ class CatalogGuardTests(unittest.TestCase):
         """catalog_model_order() fail-closed при OFF и отсекает все запрещённые ID при ON."""
         self._allowlist(_ALLOWLIST)
         candidates = [
-            "gemini-3.8-flash",
+            "gemini-4-carbon",
             "claude-sonnet-5-5-high",
             "claude-opus-5-5",
             "claude-sonnet-4-6",
@@ -225,15 +225,15 @@ class CatalogGuardTests(unittest.TestCase):
             "claude-unknown-9-9",
         ]
         order_off = self.srv._ant_rt.catalog_model_order(
-            "gemini-3.8-flash",
+            "gemini-4-carbon",
             candidates,
             self.srv._allowed_models_file(),
             self.logs.append,
             env={"BRIDGE_AGY_ANTHROPIC_ENABLED": "false"},
         )
-        self.assertEqual(order_off, ["gemini-3.8-flash"])
+        self.assertEqual(order_off, ["gemini-4-carbon"])
         order_on = self.srv._ant_rt.catalog_model_order(
-            "gemini-3.8-flash",
+            "gemini-4-carbon",
             candidates,
             self.srv._allowed_models_file(),
             self.logs.append,
@@ -241,7 +241,7 @@ class CatalogGuardTests(unittest.TestCase):
         )
         self.assertEqual(
             order_on,
-            ["gemini-3.8-flash", "claude-sonnet-5-5-high", "claude-opus-5-5"],
+            ["gemini-4-carbon", "claude-sonnet-5-5-high", "claude-opus-5-5"],
         )
 
     def test_catalog_model_order_missing_and_polluted_allowlist_fail_closed(
@@ -249,7 +249,7 @@ class CatalogGuardTests(unittest.TestCase):
     ) -> None:
         """Отсутствующий/пустой или загрязнённый claude-* allowlist не обходит флаг."""
         candidates = [
-            "gemini-3.8-flash",
+            "gemini-4-carbon",
             "claude-sonnet-5-5-high",
             "claude-sonnet-4-6",
             "claude-haiku-5-5",
@@ -257,42 +257,42 @@ class CatalogGuardTests(unittest.TestCase):
         # 1) Отсутствующий allowlist: OFF скрывает все claude-*, ON пускает только 5.5.
         self._allowlist(None)
         missing_off = self.srv._ant_rt.catalog_model_order(
-            "gemini-3.8-flash",
+            "gemini-4-carbon",
             candidates,
             self.srv._allowed_models_file(),
             self.logs.append,
             env={"BRIDGE_AGY_ANTHROPIC_ENABLED": "false"},
         )
-        self.assertEqual(missing_off, ["gemini-3.8-flash"])
+        self.assertEqual(missing_off, ["gemini-4-carbon"])
         missing_on = self.srv._ant_rt.catalog_model_order(
-            "gemini-3.8-flash",
+            "gemini-4-carbon",
             candidates,
             self.srv._allowed_models_file(),
             self.logs.append,
             env={"BRIDGE_AGY_ANTHROPIC_ENABLED": "true"},
         )
-        self.assertEqual(missing_on, ["gemini-3.8-flash", "claude-sonnet-5-5-high"])
+        self.assertEqual(missing_on, ["gemini-4-carbon", "claude-sonnet-5-5-high"])
 
         # 2) Загрязнённый allowlist с claude-sonnet-5-5-high и claude-sonnet-4-6.
         self._allowlist(
             _ALLOWLIST + "claude-sonnet-5-5-high\nclaude-sonnet-4-6\nclaude-haiku-5-5\n"
         )
         polluted_off = self.srv._ant_rt.catalog_model_order(
-            "gemini-3.8-flash",
+            "gemini-4-carbon",
             candidates,
             self.srv._allowed_models_file(),
             self.logs.append,
             env={"BRIDGE_AGY_ANTHROPIC_ENABLED": "false"},
         )
-        self.assertEqual(polluted_off, ["gemini-3.8-flash"])
+        self.assertEqual(polluted_off, ["gemini-4-carbon"])
         polluted_on = self.srv._ant_rt.catalog_model_order(
-            "gemini-3.8-flash",
+            "gemini-4-carbon",
             candidates,
             self.srv._allowed_models_file(),
             self.logs.append,
             env={"BRIDGE_AGY_ANTHROPIC_ENABLED": "true"},
         )
-        self.assertEqual(polluted_on, ["gemini-3.8-flash", "claude-sonnet-5-5-high"])
+        self.assertEqual(polluted_on, ["gemini-4-carbon", "claude-sonnet-5-5-high"])
 
 
 if __name__ == "__main__":

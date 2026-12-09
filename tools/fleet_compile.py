@@ -45,7 +45,7 @@ SIDECAR_FILE = "catalog.lock.json"
 
 def _normalized(data: dict) -> dict:
     """Нормализованный каталог без порядка (для сверки эквивалентности)."""
-    catalog = build_catalog(data, default_kinds())
+    catalog = build_catalog(data, default_kinds(), constraints_enabled=True)
     catalog.pop("order", None)
     catalog.pop("backend_order", None)
     catalog.pop("rejected", None)

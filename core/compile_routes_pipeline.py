@@ -96,7 +96,13 @@ def _check(state: CompileState, backends: Mapping[str, Any], models: list[Any]) 
     synthetic = dict(state.header, backends=dict(backends), models=models)
     synthetic["default_model"] = models[0]["id"] if models else "-"
     try:
-        build_catalog(synthetic, state.kinds, mode="strict", image_probe=False)
+        build_catalog(
+            synthetic,
+            state.kinds,
+            mode="strict",
+            image_probe=False,
+            constraints_enabled=True,
+        )
     except FleetViolation as violation:
         return violation.reason
     return ""
@@ -223,7 +229,7 @@ def _fleet(state: CompileState) -> dict[str, Any]:
     ]
     fleet = dict(state.header, backends=state.backends, models=models)
     try:
-        build_catalog(fleet, state.kinds, mode="strict", constraints_enabled=False)
+        build_catalog(fleet, state.kinds, mode="strict", constraints_enabled=True)
     except FleetViolation as violation:
         error = state.options.get("error_factory", records.CompileError)
         raise error(violation.reason, violation.model) from violation

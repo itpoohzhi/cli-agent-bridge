@@ -39,9 +39,6 @@ aliases:
   gemini-pro-orchestrator-neon-medium: {backend_id: gemini-pro-orchestrator-neon, backend: agy, effort: medium}
   gemini-pro-orchestrator-neon-high: {backend_id: gemini-pro-orchestrator-neon, backend: agy, effort: high}
   gemini-pro-orchestrator-neon-xhigh: {backend_id: gemini-pro-orchestrator-neon, backend: agy, effort: xhigh}
-  gemini-4-argon-low: {backend_id: gemini-4-argon, backend: agy, effort: low}
-  gemini-4-argon-medium: {backend_id: gemini-4-argon, backend: agy, effort: medium}
-  gemini-4-argon-high: {backend_id: gemini-4-argon, backend: agy, effort: high}
   gemini-3.8-flash-low: {backend_id: gemini-3.8-flash, backend: agy, effort: low}
   gemini-3.8-flash-agy-low: {backend_id: gemini-3.8-flash-agy, backend: agy, effort: low}
   gemini-3.8-flash-medium: {backend_id: gemini-3.8-flash, backend: agy, effort: medium}

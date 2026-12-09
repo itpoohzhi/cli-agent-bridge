@@ -272,7 +272,13 @@ def _check_single(
         "models": [dict(record)],
     }
     try:
-        build_catalog(synthetic, kinds, mode="strict", image_probe=False)
+        build_catalog(
+            synthetic,
+            kinds,
+            mode="strict",
+            image_probe=False,
+            constraints_enabled=True,
+        )
     except FleetViolation as violation:
         return violation.reason
     return ""

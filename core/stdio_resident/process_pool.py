@@ -500,6 +500,7 @@ class ResidentProcessPool:
                 if hasattr(entry.handle, "_pgid_dead"):
                     entry.handle._pgid_dead = True
                 _ = self._slots.pop(entry.slot_id, None)
+                self._cleanup_zc_home(entry)
 
     def _remove_dead_ready_slots(self) -> None:
         dead = [

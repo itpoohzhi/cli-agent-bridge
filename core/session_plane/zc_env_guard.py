@@ -14,6 +14,7 @@ import re
 import secrets
 import stat
 import sys
+import time
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -197,6 +198,63 @@ def cleanup_zc_slot_home(home_dir: Path, *, base_root: Path | None = None) -> No
             elif item.is_dir():
                 item.rmdir()
     home.rmdir()
+
+
+DEFAULT_ZC_ORPHAN_STALE_AGE_S = 600.0
+ENV_ZC_ORPHAN_STALE_AGE_S = "BRIDGE_ZC_ORPHAN_STALE_AGE_S"
+
+
+def _resolve_zc_orphan_stale_age_s(
+    stale_age_s: float | None = None, environ: Mapping[str, str] | None = None
+) -> float:
+    if stale_age_s is not None:
+        return max(0.0, float(stale_age_s))
+    source = os.environ if environ is None else environ
+    raw = str(source.get(ENV_ZC_ORPHAN_STALE_AGE_S, "")).strip()
+    if raw:
+        try:
+            parsed = float(raw)
+            if parsed >= 0.0:
+                return parsed
+        except ValueError:
+            pass
+    return DEFAULT_ZC_ORPHAN_STALE_AGE_S
+
+
+def _entry_latest_mtime(entry: Path) -> float:
+    latest = entry.stat(follow_symlinks=False).st_mtime
+    home = entry / "home"
+    if home.exists() and not home.is_symlink():
+        latest = max(latest, home.stat(follow_symlinks=False).st_mtime)
+    return latest
+
+
+def sweep_orphan_zc_slots(
+    base_root: Path | None = None,
+    stale_age_s: float | None = None,
+    *,
+    now: float | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> int:
+    """Стартовая уборка устаревших осиротевших `zc-*` каталогов в `zc-slots` (best-effort)."""
+    root_raw = Path(base_root or DEFAULT_ZC_SLOTS_ROOT).expanduser()
+    if not root_raw.exists() or root_raw.is_symlink() or not root_raw.is_dir():
+        return 0
+    root = _checked_root(root_raw)
+    min_age = _resolve_zc_orphan_stale_age_s(stale_age_s, environ)
+    now_ts = time.time() if now is None else float(now)
+    swept = 0
+    for entry in sorted(root.iterdir()):
+        if not entry.name.startswith("zc-") or entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            if min_age > 0.0 and (now_ts - _entry_latest_mtime(entry)) < min_age:
+                continue
+            cleanup_zc_slot_home(entry, base_root=root)
+            swept += 1
+        except (OSError, ValueError):
+            continue
+    return swept
 
 
 def _flag(name: str, environ: Mapping[str, str] | None, config_path: Path | None) -> bool:
