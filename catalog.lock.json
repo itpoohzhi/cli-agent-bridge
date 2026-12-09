@@ -1,13 +1,12 @@
 {
-  "compiled_at": "2026-12-10T00:27:59+0300",
+  "compiled_at": "2026-12-10T00:44:04+0300",
   "compiler_version": 1,
-  "fleet_sha256": "edda0991678763a2339304e14de4c544bda6ca4ac12df9953d142e667aa9ce46",
+  "fleet_sha256": "98213bfe93df8eb763fa09daaaa483c557071fedffea84afe9dbf5611178db64",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
-      "_fleet.yaml": "3d6104224c49b7561fde313d7e9d520686d4e6324865f9516447e3be05199667",
-      "agy-passthrough.yaml": "7a05b980065274efc347c8c7b6bcce95c58a01954ac4b53083ab840d0118915f",
-      "agy.yaml": "f21782744cd069bb20b990c9d2e870e33f6aa49b17414f88b6a10de91cb2c1ce",
+      "_fleet.yaml": "44082d576bdfb5d2ba374c0560c14b9bdd3c8bd4d66749c3edaea6a8f3ccc333",
+      "agy.yaml": "723eb01b9ce3f0c59d9aa8767412e21ec43ec42d1f2b105316915d3909f0f79e",
       "claude-p-bridge-http.yaml": "86f7b8213391cc6f2def54ed12a840b64dc879309579f8b2056750eb2468fc69",
       "claude-p.yaml": "2750b4b51e153a3d87049a08299388a48f781da630096cd08a5b1219e4d0164a",
       "cloudru.yaml": "81fc64c0f71362d4ccb08a453e59e8b9ebe0d5880226958e2b936f7e85ec6ab5",
@@ -35,7 +34,7 @@
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
       "qoder-acp.yaml": "7f6bd8ca259b56c98a0841ea3f8d833d9a64f3d3689dd474be6f190863736335"
     },
-    "manifests_sha256": "01462149af46d66ea339fe4f1e4e1ae4999dce06279650ef56fc86a9c1872f92"
+    "manifests_sha256": "0ea0dff06ec5c23c54db827ecad696ffece2110d1c9d8ce043a8729a753672b9"
   },
   "models": {
     "beam-free": {
@@ -212,11 +211,7 @@
       "status": "quarantine"
     },
     "gemini-3.8-flash": {
-      "alternates": [
-        {
-          "provider": "agy-passthrough"
-        }
-      ],
+      "alternates": [],
       "efforts_proven": [],
       "family": "Google",
       "family_source": "exact_map",
@@ -239,28 +234,8 @@
       "quota_group": "factory-droid",
       "status": "quarantine"
     },
-    "gemini-4-argon": {
-      "alternates": [
-        {
-          "provider": "agy-passthrough"
-        }
-      ],
-      "efforts_proven": [],
-      "family": "Google",
-      "family_source": "prefix",
-      "history": [],
-      "in_fleet": true,
-      "provider": "agy",
-      "quorum_eligible": false,
-      "quota_group": "google-agy",
-      "status": "quarantine"
-    },
     "gemini-4-carbon": {
-      "alternates": [
-        {
-          "provider": "agy-passthrough"
-        }
-      ],
+      "alternates": [],
       "efforts_proven": [],
       "family": "Google",
       "family_source": "prefix",
@@ -272,11 +247,7 @@
       "status": "quarantine"
     },
     "gemini-4-hydrogen": {
-      "alternates": [
-        {
-          "provider": "agy-passthrough"
-        }
-      ],
+      "alternates": [],
       "efforts_proven": [],
       "family": "Google",
       "family_source": "prefix",
@@ -288,11 +259,7 @@
       "status": "quarantine"
     },
     "gemini-4-neon": {
-      "alternates": [
-        {
-          "provider": "agy-passthrough"
-        }
-      ],
+      "alternates": [],
       "efforts_proven": [],
       "family": "Google",
       "family_source": "prefix",
@@ -304,11 +271,7 @@
       "status": "quarantine"
     },
     "gemini-pro-orchestrator": {
-      "alternates": [
-        {
-          "provider": "agy-passthrough"
-        }
-      ],
+      "alternates": [],
       "efforts_proven": [],
       "family": "Google",
       "family_source": "prefix",
@@ -320,11 +283,7 @@
       "status": "quarantine"
     },
     "gemini-pro-orchestrator-argon": {
-      "alternates": [
-        {
-          "provider": "agy-passthrough"
-        }
-      ],
+      "alternates": [],
       "efforts_proven": [],
       "family": "Google",
       "family_source": "prefix",
@@ -336,11 +295,7 @@
       "status": "quarantine"
     },
     "gemini-pro-orchestrator-neon": {
-      "alternates": [
-        {
-          "provider": "agy-passthrough"
-        }
-      ],
+      "alternates": [],
       "efforts_proven": [],
       "family": "Google",
       "family_source": "prefix",
@@ -673,6 +628,30 @@
       "quota_group": "opencode-zen",
       "status": "quarantine"
     },
+    "opencode-go/claude-haiku-5-5": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "Anthropic",
+      "family_source": "prefix",
+      "history": [],
+      "in_fleet": true,
+      "provider": "opencode-resident",
+      "quorum_eligible": false,
+      "quota_group": "opencode",
+      "status": "quarantine"
+    },
+    "opencode-go/deepseek-v4.1-flash": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "DeepSeek",
+      "family_source": "prefix",
+      "history": [],
+      "in_fleet": true,
+      "provider": "opencode-resident",
+      "quorum_eligible": false,
+      "quota_group": "opencode",
+      "status": "quarantine"
+    },
     "qwen4-max": {
       "alternates": [
         {
@@ -769,52 +748,6 @@
         "type": "cli"
       },
       "enabled": true,
-      "kind": "passthrough",
-      "max_concurrent": 128,
-      "quota_group": "google-agy",
-      "timeout_s": 600
-    },
-    "agy-passthrough": {
-      "allow_base_url": [
-        {
-          "host": "127.0.0.1",
-          "path_prefix": "/v1",
-          "port": 9887,
-          "scheme": "http"
-        }
-      ],
-      "bridge": true,
-      "direct": {
-        "argv_by_executable": {
-          "~/.config/agy-launch/agy-cli.sh": [
-            "-p",
-            "{prompt}",
-            "--model",
-            "{slot}",
-            "--output-format",
-            "text"
-          ],
-          "~/.local/bin/agy.real": [
-            "--model",
-            "{slot}",
-            "--effort",
-            "{effort}",
-            "--disable-slash-commands",
-            "--output-format",
-            "text"
-          ]
-        },
-        "executables": [
-          "~/.config/agy-launch/agy-cli.sh",
-          "~/.local/bin/agy.real"
-        ],
-        "output": {
-          "format": "text"
-        },
-        "prompt_via": "argv",
-        "type": "cli"
-      },
-      "enabled": false,
       "kind": "passthrough",
       "max_concurrent": 128,
       "quota_group": "google-agy",
@@ -1442,6 +1375,15 @@
       "quota_group": "opencode-go",
       "timeout_s": 600
     },
+    "opencode-resident": {
+      "allow_base_url": [],
+      "bridge": true,
+      "enabled": true,
+      "kind": "stdio_resident",
+      "max_concurrent": 20,
+      "quota_group": "opencode",
+      "timeout_s": 600
+    },
     "opencode-zen": {
       "allow_base_url": [
         {
@@ -1469,10 +1411,6 @@
     }
   },
   "rejected": {},
-  "rejected_providers": {
-    "opencode-resident": [
-      "backend_options_invalid"
-    ]
-  },
+  "rejected_providers": {},
   "schema": "catalog-lock/1"
 }

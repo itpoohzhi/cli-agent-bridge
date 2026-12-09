@@ -1130,6 +1130,28 @@
         "cache_control_strategy": "anthropic_ephemeral"
       }
     },
+    "opencode-resident": {
+      "kind": "stdio_resident",
+      "enabled": true,
+      "owned_by": "opencode",
+      "max_concurrent": 20,
+      "wrapper": "opencode acp",
+      "options": {
+        "protocol": "opencode-acp",
+        "step_dedup": "arbiter"
+      },
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {},
+        "adaptive_whitelist": [
+          "reasoning_effort",
+          "thinking",
+          "temperature",
+          "top_p"
+        ],
+        "strip_always": []
+      }
+    },
     "deepseek-direct": {
       "kind": "passthrough",
       "enabled": false,
@@ -1346,29 +1368,6 @@
           "thinking",
           "temperature",
           "top_p"
-        ],
-        "strip_always": []
-      }
-    },
-    "agy-passthrough": {
-      "kind": "passthrough",
-      "enabled": false,
-      "owned_by": "agy-bridge",
-      "max_concurrent": 128,
-      "base_url": "http://127.0.0.1:9887/v1",
-      "api_key_env": "AGY_BRIDGE_KEY",
-      "params": {
-        "effort_field": "reasoning_effort",
-        "effort_map": {},
-        "adaptive_whitelist": [
-          "reasoning_effort",
-          "thinking",
-          "temperature",
-          "top_p",
-          "max_tokens",
-          "max_completion_tokens",
-          "tools",
-          "tool_choice"
         ],
         "strip_always": []
       }
@@ -2115,6 +2114,38 @@
       "default_effort": "high",
       "context_window": 1000000,
       "max_tokens": 131072,
+      "images": {
+        "status": "unverified"
+      }
+    },
+    {
+      "id": "opencode-go/claude-haiku-5-5",
+      "backend": "opencode-resident",
+      "name": "Claude Haiku 5.5 (OpenCode resident)",
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "default_effort": "medium",
+      "context_window": 1000000,
+      "max_tokens": 128000,
+      "images": {
+        "status": "unverified"
+      }
+    },
+    {
+      "id": "opencode-go/deepseek-v4.1-flash",
+      "backend": "opencode-resident",
+      "name": "DeepSeek V4.1 Flash (OpenCode resident)",
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "default_effort": "medium",
+      "context_window": 1000000,
+      "max_tokens": 384000,
       "images": {
         "status": "unverified"
       }

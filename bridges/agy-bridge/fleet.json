@@ -2,9 +2,9 @@
   "schema_version": 2,
   "catalogue": "agy-bridge-fleet",
   "policy_ref": {
-    "path": "~/Мой диск/Context/models.md",
-    "sha256": "6fc23e304e870f0d91678a401e784692099e7414e73c904d3e3f769722d3354c",
-    "reviewed_at": "2026-12-09T23:30:00+03:00"
+    "path": "~/work/ai_harness/agent-canon/models.md",
+    "sha256": "4aaf88452de305b754c9763edb1faf8161b80208a6ec4eca8da523ab60570d63",
+    "reviewed_at": "2026-12-09T23:55:00+03:00"
   },
   "default_model": "gemini-4-hydrogen",
   "technical_ref": {
@@ -12,7 +12,7 @@
     "agy_binary_path": "~/.local/bin/agy.real",
     "launcher_path": "~/.config/agy-launch/agy-cli.sh",
     "launcher_egress": "xray HTTP 127.0.0.1:10820 / georouter :10830 (прямой вызов запрещён — гео РФ)",
-    "models_source": "agy models + agy acp (agy.real 1.5.27 verified 2026-12-09)",
+    "models_source": "agy models + agy acp (agy.real 1.5.27 pinned to live 11/11 PNG/JPEG/GIF/WebP image-probe 2026-12-10)",
     "invocation": "printf NDJSON | launcher --input-format stream-json --output-format stream-json --model <BASE_MODEL_ID> --effort <EFFORT> --print-timeout=0",
     "note": "effort-суффикс (-high/-medium/-low) в fleet.json БОЛЬШЕ НЕ часть id: id = база (`gemini-4-hydrogen`), уровень — отдельная ось `--effort`, значение берётся из `efforts` модели. Мост передаёт `--effort` ВСЕГДА (в т.ч. при пустом reasoning_effort — `default_effort`): база без effort у agy отвергается (`--model \"gemini-4-hydrogen\" requires --effort (available: low, medium, high, xhigh)`).",
     "effort_ladders": "agy models 1.5.27: gemini-4-neon = low|medium|high|xhigh; gemini-4-hydrogen = low|medium|high|xhigh; gemini-4-carbon = low|medium|high; gemini-pro-orchestrator* = off; claude-sonnet-5-5 / claude-opus-5-5 = low|medium|high (gated off-by-default)",
@@ -50,13 +50,13 @@
         "cli_registry": "implicit_supported",
         "status": "confirmed",
         "method": "workspace-read",
-        "verified_at": "2026-12-09",
+        "verified_at": "2026-12-10",
         "proof": {
           "agy_binary_sha256": "55432efe2bd326182fcdba1d7492a31e2e5b10ce8282beee6e3951e25131ffd3",
           "impl_version": 1,
           "formats": ["image/png", "image/jpeg", "image/gif", "image/webp"],
           "efforts_proven": ["low", "medium", "high", "xhigh"],
-          "command": "agy.real -p 'Read img-1.png' --add-dir <img_dir> --model <model> --effort <effort>"
+          "command": "POST :9882/v1/chat/completions -> :9887 workspace-read (PNG/JPEG/GIF/WebP) --model gemini-4-hydrogen --effort <effort>"
         }
       }
     },
@@ -72,13 +72,13 @@
         "cli_registry": "implicit_supported",
         "status": "confirmed",
         "method": "workspace-read",
-        "verified_at": "2026-12-09",
+        "verified_at": "2026-12-10",
         "proof": {
           "agy_binary_sha256": "55432efe2bd326182fcdba1d7492a31e2e5b10ce8282beee6e3951e25131ffd3",
           "impl_version": 1,
           "formats": ["image/png", "image/jpeg", "image/gif", "image/webp"],
           "efforts_proven": ["low", "medium", "high", "xhigh"],
-          "command": "agy.real -p 'Read img-1.png' --add-dir <img_dir> --model <model> --effort <effort>"
+          "command": "POST :9882/v1/chat/completions -> :9887 workspace-read (PNG/JPEG/GIF/WebP) --model gemini-4-neon --effort <effort>"
         }
       }
     },
@@ -95,13 +95,13 @@
         "cli_registry": "implicit_supported",
         "status": "confirmed",
         "method": "workspace-read",
-        "verified_at": "2026-12-09",
+        "verified_at": "2026-12-10",
         "proof": {
           "agy_binary_sha256": "55432efe2bd326182fcdba1d7492a31e2e5b10ce8282beee6e3951e25131ffd3",
           "impl_version": 1,
           "formats": ["image/png", "image/jpeg", "image/gif", "image/webp"],
           "efforts_proven": ["low", "medium", "high"],
-          "command": "agy.real -p 'Read img-1.png' --add-dir <img_dir> --model <model> --effort <effort>"
+          "command": "POST :9882/v1/chat/completions -> :9887 workspace-read (PNG/JPEG/GIF/WebP) --model gemini-4-carbon --effort <effort>"
         }
       }
     },

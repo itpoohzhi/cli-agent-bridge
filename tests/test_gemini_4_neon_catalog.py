@@ -35,7 +35,7 @@ def test_model_modalities_include_neon_and_orchestrator() -> None:
 
 
 def test_provider_manifests_include_gemini_4_neon_and_orchestrators() -> None:
-    for rel in ("providers.d/agy.yaml", "providers.d/agy-passthrough.yaml"):
+    for rel in ("providers.d/agy.yaml",):
         doc = _load_yaml(rel)
         static = doc["discovery"]["static"]
         overrides = doc["models_overrides"]
