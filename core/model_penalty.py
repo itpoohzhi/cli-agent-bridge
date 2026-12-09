@@ -11,6 +11,9 @@ import threading
 import time
 from typing import Any, Callable, TypeVar
 
+from core.sq_composition import get_runtime
+from core.sq_transition import PairHealthRecord
+from core.sq_types import Outcome, PairKey
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,19 +60,11 @@ DEFAULT_MAX_START_FAILS = parse_env_int_safe(("BRIDGE_MAX_START_FAILS",), 3)
 DEFAULT_INITIAL_COOLDOWN_SECONDS = parse_env_float_safe(
     ("BRIDGE_INITIAL_COOLDOWN_SECONDS", "BRIDGE_COOLDOWN_SECONDS"), 10.0
 )
-DEFAULT_STEP2_COOLDOWN_SECONDS = parse_env_float_safe(
-    ("BRIDGE_STEP2_COOLDOWN_SECONDS",), 30.0
-)
-DEFAULT_STEP3_COOLDOWN_SECONDS = parse_env_float_safe(
-    ("BRIDGE_STEP3_COOLDOWN_SECONDS",), 120.0
-)
-DEFAULT_MAX_COOLDOWN_SECONDS = parse_env_float_safe(
-    ("BRIDGE_MAX_COOLDOWN_SECONDS",), 300.0
-)
+DEFAULT_STEP2_COOLDOWN_SECONDS = parse_env_float_safe(("BRIDGE_STEP2_COOLDOWN_SECONDS",), 30.0)
+DEFAULT_STEP3_COOLDOWN_SECONDS = parse_env_float_safe(("BRIDGE_STEP3_COOLDOWN_SECONDS",), 120.0)
+DEFAULT_MAX_COOLDOWN_SECONDS = parse_env_float_safe(("BRIDGE_MAX_COOLDOWN_SECONDS",), 300.0)
 DEFAULT_COOLDOWN_SECONDS = DEFAULT_INITIAL_COOLDOWN_SECONDS
-DEFAULT_STORAGE_PATH = Path(
-    "~/.config/cli-agent-bridge/model_penalties.json"
-).expanduser()
+DEFAULT_STORAGE_PATH = Path("~/.config/cli-agent-bridge/model_penalties.json").expanduser()
 
 _T = TypeVar("_T")
 _State = dict[str, dict[str, Any]]
@@ -125,11 +120,7 @@ def _configured_max_start_fails(value: int | None) -> int:
             raise ValueError("failure count must be positive")
         return result
     except (TypeError, ValueError, OverflowError):
-        _LOGGER.warning(
-            "Invalid max_start_fails %r; using %d",
-            candidate,
-            DEFAULT_MAX_START_FAILS,
-        )
+        _LOGGER.warning("Invalid max_start_fails %r; using %d", candidate, DEFAULT_MAX_START_FAILS)
         return DEFAULT_MAX_START_FAILS
 
 
@@ -147,11 +138,7 @@ def _configured_cooldown(value: float | None) -> float:
             raise ValueError("cooldown must be finite and nonnegative")
         return result
     except (TypeError, ValueError, OverflowError):
-        _LOGGER.warning(
-            "Invalid cooldown_seconds %r; using %s",
-            candidate,
-            DEFAULT_COOLDOWN_SECONDS,
-        )
+        _LOGGER.warning("Invalid cooldown_seconds %r; using %s", candidate, DEFAULT_COOLDOWN_SECONDS)
         return DEFAULT_COOLDOWN_SECONDS
 
 
@@ -191,9 +178,7 @@ class ModelPenaltyTracker:
             max_start_fails is not None
             or bool(os.environ.get("BRIDGE_MAX_START_FAILS", "").strip())
         )
-        self.configured_max_start_fails = _configured_max_start_fails(
-            max_start_fails
-        )
+        self.configured_max_start_fails = _configured_max_start_fails(max_start_fails)
         self.max_start_fails = self.configured_max_start_fails
         self.enabled = True
         self._has_custom_cooldown = (
@@ -213,20 +198,13 @@ class ModelPenaltyTracker:
         except FileNotFoundError:
             return {}
         except (OSError, ValueError, UnicodeError, RecursionError) as exc:
-            _LOGGER.warning(
-                "Cannot load model penalties from %s: %s",
-                self.storage_path,
-                exc,
-            )
+            _LOGGER.warning("Cannot load model penalties from %s: %s", self.storage_path, exc)
             if isinstance(exc, OSError):
                 return None
             return {}
 
         if not isinstance(raw, dict):
-            _LOGGER.warning(
-                "Invalid model penalties document in %s; using empty state",
-                self.storage_path,
-            )
+            _LOGGER.warning("Invalid model penalties document in %s; using empty state", self.storage_path)
             return {}
 
         meta = raw.get("_meta")
@@ -235,10 +213,7 @@ class ModelPenaltyTracker:
             if not isinstance(enabled, bool):
                 enabled = True
 
-            configured = meta.get(
-                "configured_max_start_fails",
-                self.configured_max_start_fails,
-            )
+            configured = meta.get("configured_max_start_fails", self.configured_max_start_fails)
             if (
                 isinstance(configured, bool)
                 or not isinstance(configured, int)
@@ -300,10 +275,7 @@ class ModelPenaltyTracker:
             }
 
         if invalid_entries:
-            _LOGGER.warning(
-                "Ignored invalid model penalty entries in %s",
-                self.storage_path,
-            )
+            _LOGGER.warning("Ignored invalid model penalty entries in %s", self.storage_path)
         return state
 
     def _save_state(self) -> None:
@@ -354,11 +326,7 @@ class ModelPenaltyTracker:
             os.replace(temporary_path, self.storage_path)
             temporary_path = None
         except (OSError, ValueError, OverflowError, RecursionError) as exc:
-            _LOGGER.warning(
-                "Cannot persist model penalties to %s: %s",
-                self.storage_path,
-                exc,
-            )
+            _LOGGER.warning("Cannot persist model penalties to %s: %s", self.storage_path, exc)
         finally:
             if temporary_path is not None:
                 try:
@@ -366,11 +334,7 @@ class ModelPenaltyTracker:
                 except FileNotFoundError:
                     pass
                 except OSError as exc:
-                    _LOGGER.warning(
-                        "Cannot remove model penalties temp file %s: %s",
-                        temporary_path,
-                        exc,
-                    )
+                    _LOGGER.warning("Cannot remove model penalties temp file %s: %s", temporary_path, exc)
 
     def _run(self, operation: Callable[[], tuple[_T, bool]]) -> _T:
         """Reload, execute, and optionally save in one locked transaction."""
@@ -380,9 +344,7 @@ class ModelPenaltyTracker:
             try:
                 try:
                     self.storage_path.parent.mkdir(parents=True, exist_ok=True)
-                    lock_fd = os.open(
-                        self.lock_path, os.O_RDWR | os.O_CREAT, 0o600
-                    )
+                    lock_fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
                     fcntl.flock(lock_fd, fcntl.LOCK_EX)
                     locked = True
                 except OSError as exc:
@@ -408,15 +370,11 @@ class ModelPenaltyTracker:
                         try:
                             fcntl.flock(lock_fd, fcntl.LOCK_UN)
                         except OSError as exc:
-                            _LOGGER.warning(
-                                "Cannot unlock model penalties: %s", exc
-                            )
+                            _LOGGER.warning("Cannot unlock model penalties: %s", exc)
                     try:
                         os.close(lock_fd)
                     except OSError as exc:
-                        _LOGGER.warning(
-                            "Cannot close model penalties lock file: %s", exc
-                        )
+                        _LOGGER.warning("Cannot close model penalties lock file: %s", exc)
 
     @staticmethod
     def _normalize_model_id(model_id: str) -> str:
@@ -424,6 +382,27 @@ class ModelPenaltyTracker:
         if norm_id == "_meta":
             raise ValueError("'_meta' is reserved for quarantine metadata")
         return norm_id
+
+    @staticmethod
+    def _sq_pair(model_id: str) -> PairKey:
+        model, separator, transport = model_id.partition("|")
+        return PairKey(model, transport if separator else (
+            os.environ.get("BRIDGE_QUARANTINE_V2_DEFAULT_TRANSPORT", "bridge").strip() or "bridge"))
+
+    def _sq_status(self, model: str) -> dict[str, Any]:
+        """Project runtime state onto the legacy response shape without expiring it."""
+        runtime, pair = get_runtime(), self._sq_pair(model)
+        decision = runtime.decide_route(pair.model_id, pair.transport_id)
+        record = runtime.owner.snapshot(pair) or PairHealthRecord(pair)
+        return {
+            "model": model,
+            "fails": record.consecutive_failures,
+            "is_penalized": not decision.allow,
+            "remaining_cooldown": max(0.0, record.quarantine_until_s - time.time()) if not decision.allow else 0.0,
+            "penalized_until": record.quarantine_until_s,
+            "last_fail_at": 0.0,
+            "last_error": record.last_outcome.value if record.last_outcome not in (None, Outcome.SUCCESS) else None,
+        }
 
     @staticmethod
     def _expire(entry: dict[str, Any], now: float) -> bool:
@@ -464,16 +443,17 @@ class ModelPenaltyTracker:
     ) -> tuple[bool, int, float]:
         """Record a failure unless a cooldown is already active."""
         norm_id = self._normalize_model_id(model_id)
+        if (runtime := get_runtime()).is_enabled():
+            runtime.record_outcome(self._sq_pair(norm_id), Outcome.FAIL_OTHER)
+            status = self._sq_status(norm_id)
+            return bool(status["is_penalized"]), int(status["fails"]), float(status["penalized_until"])
 
         def operation() -> tuple[tuple[bool, int, float], bool]:
             now = time.time()
             entry = self._state.setdefault(norm_id, _empty_entry())
 
             if now < entry["penalized_until"]:
-                return (
-                    (True, entry["fails"], entry["penalized_until"]),
-                    False,
-                )
+                return (True, entry["fails"], entry["penalized_until"]), False
 
             if _is_infrastructure_network_error(error_reason):
                 _LOGGER.info(
@@ -491,9 +471,7 @@ class ModelPenaltyTracker:
             self._expire(entry, now)
             entry["fails"] += 1
             entry["last_fail_at"] = now
-            entry["last_error"] = (
-                str(error_reason).strip()[:120] if error_reason else None
-            )
+            entry["last_error"] = str(error_reason).strip()[:120] if error_reason else None
 
             threshold_reached = entry["fails"] >= self.max_start_fails
             if threshold_reached:
@@ -529,6 +507,9 @@ class ModelPenaltyTracker:
     def record_start_success(self, model_id: str) -> None:
         """Clear failures, error, cooldown, and escalation after success."""
         norm_id = self._normalize_model_id(model_id)
+        if (runtime := get_runtime()).is_enabled():
+            runtime.record_outcome(self._sq_pair(norm_id), Outcome.SUCCESS)
+            return
 
         def operation() -> tuple[None, bool]:
             entry = self._state.get(norm_id)
@@ -550,6 +531,9 @@ class ModelPenaltyTracker:
     def is_penalized(self, model_id: str) -> tuple[bool, float]:
         """Return effective penalty state, clearing expired penalties."""
         norm_id = self._normalize_model_id(model_id)
+        if get_runtime().is_enabled():
+            status = self._sq_status(norm_id)
+            return bool(status["is_penalized"]), float(status["remaining_cooldown"])
 
         def operation() -> tuple[tuple[bool, float], bool]:
             if not self.enabled:
@@ -568,6 +552,8 @@ class ModelPenaltyTracker:
     def get_model_status(self, model_id: str) -> dict[str, Any]:
         """Atomically retrieve the stored model status."""
         norm_id = self._normalize_model_id(model_id)
+        if get_runtime().is_enabled():
+            return self._sq_status(norm_id)
 
         def operation() -> tuple[dict[str, Any], bool]:
             now = time.time()
@@ -591,9 +577,13 @@ class ModelPenaltyTracker:
 
         return self._run(operation)
 
-    def get_all_penalties(self) -> dict:
+    def get_all_penalties(self) -> dict[str, Any]:
         """Return detached statuses keyed by normalized model ID."""
-        def operation() -> tuple[dict, bool]:
+        if (runtime := get_runtime()).is_enabled():
+            pairs = (f"{r.pair.model_id}|{r.pair.transport_id}" for r in runtime.owner.snapshots())
+            return {key: self._sq_status(key) for key in pairs}
+
+        def operation() -> tuple[dict[str, Any], bool]:
             now = time.time()
             changed = False
             result = {}
@@ -658,12 +648,20 @@ class ModelPenaltyTracker:
 
     def unpenalize_model(self, model_id: str) -> None:
         """Clear a model's penalty and failure history."""
+        if (runtime := get_runtime()).is_enabled():
+            runtime.unban(self._sq_pair(self._normalize_model_id(model_id)))
+            return
         self.record_start_success(model_id)
 
     def get_quarantine_payload(
         self, all_catalog_models: list[str] | None = None
     ) -> dict[str, Any]:
         """Return quarantine configuration and active stored penalties."""
+        if (runtime := get_runtime()).is_enabled():
+            config = runtime.config_adapter.current()
+            statuses = [status for status in self.get_all_penalties().values() if status["is_penalized"]]
+            return {"enabled": True, "max_start_fails": config.failure_threshold, "cooldown_seconds": config.quarantine_ttl_s,
+                    "penalized_count": len(statuses), "penalized_models": statuses, "available_models": all_catalog_models or []}
         def operation() -> tuple[dict[str, Any], bool]:
             now = time.time()
             penalized_models = []
@@ -674,9 +672,7 @@ class ModelPenaltyTracker:
                 if self._expire(entry, now):
                     changed = True
                 if entry.get("penalized_until", 0.0) > now:
-                    penalized_models.append(
-                        self._status(model_id, entry, now)
-                    )
+                    penalized_models.append(self._status(model_id, entry, now))
 
             return {
                 "enabled": self.enabled,
@@ -691,6 +687,10 @@ class ModelPenaltyTracker:
 
     def reset_all(self) -> None:
         """Remove all model states while preserving quarantine configuration."""
+        if (runtime := get_runtime()).is_enabled():
+            for record in runtime.owner.snapshots():
+                runtime.unban(record.pair)
+            return
         self._run(lambda: (self._state.clear(), True))
 
 
