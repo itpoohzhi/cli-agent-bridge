@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from collections.abc import Callable, Iterator
 from typing import cast
@@ -58,8 +59,40 @@ def get_or_create_channel(run: object) -> LosslessDeliveryChannel:
         return ch
 
 
+def _make_phase_a_init_forwarder(run: object) -> Callable[[str], None]:
+    """Capture Phase A `init` line and bind conversation_id to _tail immediately."""
+
+    def _on_line(line: str) -> None:
+        if not line.startswith("{"):
+            return
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            return
+        if not isinstance(ev, dict):
+            return
+        if (ev.get("event") or ev.get("type")) != "init":
+            return
+        if getattr(run, "_phase_a_init_line", None) is not None:
+            return
+        setattr(run, "_phase_a_init_line", line)
+        init_obj = ev.get("init") if isinstance(ev.get("init"), dict) else {}
+        cid = str(ev.get("conversation_id") or init_obj.get("conversation_id") or "").strip()
+        if cid:
+            setattr(run, "_phase_a_cid", cid)
+            tail = getattr(run, "_tail", None)
+            bind_fn = getattr(tail, "bind", None)
+            if callable(bind_fn):
+                try:
+                    bind_fn(cid)
+                except Exception:
+                    pass
+
+    return _on_line
+
+
 def build_delivery_options(run: object, limits: LosslessLimits) -> ChunkDeliveryOptions:
-    """Build ChunkDeliveryOptions bound to run's channel and cancellation flag."""
+    """Build ChunkDeliveryOptions bound to run's channel, cancellation flag, and Phase A init forwarder."""
     ch = get_or_create_channel(run)
     valid = [
         cast(CancelFlag, c)
@@ -73,7 +106,11 @@ def build_delivery_options(run: object, limits: LosslessLimits) -> ChunkDelivery
         request_id=run_request_id(run),
         log_fn=resolve_log_fn(run),
         epoch=int(getattr(run, "_lossless_epoch", 1)),
-        hooks=DeliveryHooks(cancel_event=cancel, on_snapshot=ch.record_snapshot),
+        hooks=DeliveryHooks(
+            cancel_event=cancel,
+            on_snapshot=ch.record_snapshot,
+            on_line=_make_phase_a_init_forwarder(run),
+        ),
     )
     setattr(run, "_lossless_options", opts)
     return opts
@@ -210,17 +247,25 @@ def stream_final_turn(
     wait_timeout_s: float | None = None,
 ) -> Iterator[str]:
     """Await Phase A completion and stream the final turn under an idle watchdog."""
-    signalled, res = _await_phase_a_result(ctx, wait_timeout_s)
-    log = ctx.options.log_fn
-    if not signalled:
-        _handle_ack_phase_timeout(run, ctx)
-    elif not res:
-        _teardown(ctx.guard, run)
-        _emit(log, "delivery_result", run, ok=False)
-    elif not res.ok:
-        _emit(log, "delivery_result", run, state=res.state.value, ok=False)
-    else:
-        snap = ctx.channel.latest_snapshot()
-        if not isinstance(snap, SessionSnapshot):
-            snap = _fallback_snap(ctx, SessionState.AWAITING_ACK)
-        yield from _stream_under_watchdog(run, base_iter, ctx, snap)
+    try:
+        signalled, res = _await_phase_a_result(ctx, wait_timeout_s)
+        log = ctx.options.log_fn
+        if not signalled:
+            _handle_ack_phase_timeout(run, ctx)
+        elif not res:
+            _teardown(ctx.guard, run)
+            _emit(log, "delivery_result", run, ok=False)
+        elif not res.ok:
+            _emit(log, "delivery_result", run, state=res.state.value, ok=False)
+        else:
+            snap = ctx.channel.latest_snapshot()
+            if not isinstance(snap, SessionSnapshot):
+                snap = _fallback_snap(ctx, SessionState.AWAITING_ACK)
+            init_line = getattr(run, "_phase_a_init_line", None)
+            if isinstance(init_line, str) and init_line:
+                setattr(run, "_phase_a_init_line", None)
+                yield init_line
+            yield from _stream_under_watchdog(run, base_iter, ctx, snap)
+    finally:
+        setattr(run, "_phase_a_init_line", None)
+        setattr(run, "_phase_a_cid", "")

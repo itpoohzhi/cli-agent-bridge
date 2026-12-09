@@ -129,7 +129,11 @@ def _iter_proc_stdout(run: object) -> Iterator[str]:
         yield raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
 
 
-def test_chunked_delivery_350kib_cyrillic_emoji_byte_exact_without_pipe_deadlock() -> None:
+def test_chunked_delivery_350kib_cyrillic_emoji_byte_exact_without_pipe_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Тест проверяет побайтовый sha256 сырого промпта в unframed-режиме (kill-switch=0).
+    monkeypatch.setenv("AGY_BRIDGE_LOSSLESS_CHUNK_FRAMING_ENABLED", "0")
     markers = [f"MK_{i:02d}" for i in range(1, 13)]
     block = 'Кириллица "quoted"\nline\\slash 🚀🧪 — ' * 55
     payload = "\n".join(f"[{mk}] " + block * 11 for mk in markers)

@@ -1,11 +1,11 @@
 {
-  "compiled_at": "2026-12-09T23:46:08+0300",
+  "compiled_at": "2026-12-10T00:44:04+0300",
   "compiler_version": 1,
-  "fleet_sha256": "3272f2fc342ed1d26fc794755028820f8b61ad47149c5b3db91f36996d5b6138",
+  "fleet_sha256": "98213bfe93df8eb763fa09daaaa483c557071fedffea84afe9dbf5611178db64",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
-      "_fleet.yaml": "5d7313f7e232f004befa100116b96597bfc4469e6de6027d9c9784d0f094c3b5",
+      "_fleet.yaml": "44082d576bdfb5d2ba374c0560c14b9bdd3c8bd4d66749c3edaea6a8f3ccc333",
       "agy.yaml": "723eb01b9ce3f0c59d9aa8767412e21ec43ec42d1f2b105316915d3909f0f79e",
       "claude-p-bridge-http.yaml": "86f7b8213391cc6f2def54ed12a840b64dc879309579f8b2056750eb2468fc69",
       "claude-p.yaml": "2750b4b51e153a3d87049a08299388a48f781da630096cd08a5b1219e4d0164a",
@@ -28,13 +28,13 @@
       "opencode-go-step.yaml": "049d5af1dfe280466d0d511bb3293d459af976358473f3977927048ab01fdcb7",
       "opencode-go-sub1.yaml": "cfec5e987e81f50f9e2f1db08296d7b39ce6a91c53f1ff09d52f34a31a2d9913",
       "opencode-go-sub2.yaml": "a0a9a852f7751c54d875ebb71e526a585b263e85bebd9cb9d2533f3fdb5faea7",
+      "opencode-go-subq.yaml": "03388acb85ebee2f315108cf6385871dbea9548573524d336f98e5305fcc4e94",
       "opencode-go.yaml": "4a13fc284365591e4db0195da784c029d65374d85c8482c7f3f14545195687e8",
       "opencode-resident.yaml": "8453a5d1911744e0b15096215fc3dbf9d9415f33d1b948a6d0672e24c29295c7",
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
-      "qoder-acp.yaml": "7449c31995666247f750edcdda6fe01b549a96bdb83b29b9301417f12ef241f6",
-      "quotio-opencode-go.yaml": "1c28c2ab955b7573dbfdd8e116471e0bacc76057491b9cc8a3feed3c40ba41b4"
+      "qoder-acp.yaml": "7f6bd8ca259b56c98a0841ea3f8d833d9a64f3d3689dd474be6f190863736335"
     },
-    "manifests_sha256": "204ff812cfa5a3880a2bbf6c24e33cb7dcbdf32b2d552f6c54c2f818b70dc11b"
+    "manifests_sha256": "0ea0dff06ec5c23c54db827ecad696ffece2110d1c9d8ce043a8729a753672b9"
   },
   "models": {
     "beam-free": {
@@ -521,11 +521,7 @@
       "status": "quarantine"
     },
     "minimax-m4": {
-      "alternates": [
-        {
-          "provider": "quotio-opencode-go"
-        }
-      ],
+      "alternates": [],
       "efforts_proven": [],
       "family": "MiniMax",
       "family_source": "exact_map",
@@ -684,9 +680,6 @@
     "step-5": {
       "alternates": [
         {
-          "provider": "quotio-opencode-go"
-        },
-        {
           "provider": "opencode-go-step"
         }
       ],
@@ -707,9 +700,9 @@
       "family_source": "exact_map",
       "history": [],
       "in_fleet": true,
-      "provider": "quotio-opencode-go",
+      "provider": "opencode-go-subq",
       "quorum_eligible": false,
-      "quota_group": "quotio-opencode-go",
+      "quota_group": "opencode-go",
       "status": "quarantine"
     }
   },
@@ -1333,6 +1326,55 @@
       "quota_group": "opencode-go-sub2",
       "timeout_s": 180
     },
+    "opencode-go-subq": {
+      "allow_base_url": [
+        {
+          "host": "127.0.0.1",
+          "path_prefix": "/go/v1",
+          "port": 10830,
+          "scheme": "http"
+        }
+      ],
+      "bridge": true,
+      "direct": {
+        "http": {
+          "api_key_ref": {
+            "fallback_file": "~/.config/opencode/opencode-go.key",
+            "file_from_json": {
+              "key": "provider.opencode-go.options.apiKey",
+              "path": "~/.config/opencode/opencode.json",
+              "unwrap_file_ref": true
+            }
+          },
+          "base_url": "http://127.0.0.1:10830/go/v1",
+          "headers_from_json": {
+            "forbid_ua_prefix": [
+              "python"
+            ],
+            "key": "provider.opencode-go.options.headers",
+            "path": "~/.config/opencode/opencode.json",
+            "pick": [
+              "User-Agent"
+            ],
+            "required": []
+          },
+          "path": "/chat/completions",
+          "per_request_headers": {
+            "x-opencode-session": "{session_affinity}"
+          },
+          "response": {
+            "field": "choices[0].message.content"
+          },
+          "stream": true
+        },
+        "type": "http"
+      },
+      "enabled": true,
+      "kind": "passthrough",
+      "max_concurrent": 20,
+      "quota_group": "opencode-go",
+      "timeout_s": 600
+    },
     "opencode-resident": {
       "allow_base_url": [],
       "bridge": true,
@@ -1366,39 +1408,6 @@
       "max_concurrent": 20,
       "quota_group": "qoder",
       "timeout_s": 300
-    },
-    "quotio-opencode-go": {
-      "allow_base_url": [
-        {
-          "host": "127.0.0.1",
-          "path_prefix": "/v1",
-          "port": 8317,
-          "scheme": "http"
-        }
-      ],
-      "bridge": true,
-      "direct": {
-        "http": {
-          "api_key_ref": {
-            "fallback_file": "~/.config/quotio-client/api.key"
-          },
-          "base_url": "http://127.0.0.1:8317/v1",
-          "path": "/chat/completions",
-          "per_request_headers": {
-            "x-opencode-session": "{session_affinity}"
-          },
-          "response": {
-            "field": "choices[0].message.content"
-          },
-          "stream": true
-        },
-        "type": "http"
-      },
-      "enabled": true,
-      "kind": "passthrough",
-      "max_concurrent": 20,
-      "quota_group": "quotio-opencode-go",
-      "timeout_s": 600
     }
   },
   "rejected": {},

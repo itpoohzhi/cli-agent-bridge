@@ -29,22 +29,6 @@ aliases:
   gemini-4-carbon-low: {backend_id: gemini-4-carbon, backend: agy, effort: low}
   gemini-4-carbon-medium: {backend_id: gemini-4-carbon, backend: agy, effort: medium}
   gemini-4-carbon-high: {backend_id: gemini-4-carbon, backend: agy, effort: high}
-  gemini-pro-orchestrator-low: {backend_id: gemini-pro-orchestrator, backend: agy, effort: low}
-  gemini-pro-orchestrator-medium: {backend_id: gemini-pro-orchestrator, backend: agy, effort: medium}
-  gemini-pro-orchestrator-high: {backend_id: gemini-pro-orchestrator, backend: agy, effort: high}
-  gemini-pro-orchestrator-argon-low: {backend_id: gemini-pro-orchestrator-argon, backend: agy, effort: low}
-  gemini-pro-orchestrator-argon-medium: {backend_id: gemini-pro-orchestrator-argon, backend: agy, effort: medium}
-  gemini-pro-orchestrator-argon-high: {backend_id: gemini-pro-orchestrator-argon, backend: agy, effort: high}
-  gemini-pro-orchestrator-neon-low: {backend_id: gemini-pro-orchestrator-neon, backend: agy, effort: low}
-  gemini-pro-orchestrator-neon-medium: {backend_id: gemini-pro-orchestrator-neon, backend: agy, effort: medium}
-  gemini-pro-orchestrator-neon-high: {backend_id: gemini-pro-orchestrator-neon, backend: agy, effort: high}
-  gemini-pro-orchestrator-neon-xhigh: {backend_id: gemini-pro-orchestrator-neon, backend: agy, effort: xhigh}
-  gemini-3.8-flash-low: {backend_id: gemini-3.8-flash, backend: agy, effort: low}
-  gemini-3.8-flash-agy-low: {backend_id: gemini-3.8-flash-agy, backend: agy, effort: low}
-  gemini-3.8-flash-medium: {backend_id: gemini-3.8-flash, backend: agy, effort: medium}
-  gemini-3.8-flash-agy-medium: {backend_id: gemini-3.8-flash-agy, backend: agy, effort: medium}
-  gemini-3.8-flash-high: {backend_id: gemini-3.8-flash, backend: agy, effort: high}
-  gemini-3.8-flash-agy-high: {backend_id: gemini-3.8-flash-agy, backend: agy, effort: high}
   claude-sonnet-5-5-low: {backend_id: claude-sonnet-5-5, backend: claude-p, effort: low}
   claude-sonnet-5-5-medium: {backend_id: claude-sonnet-5-5, backend: claude-p, effort: medium}
   claude-sonnet-5-5-high: {backend_id: claude-sonnet-5-5, backend: claude-p, effort: high}

@@ -90,7 +90,7 @@ def test_shipped_manifests_all_valid() -> None:
             "agy claude-p claude-p-bridge-http cloudru codex dashscope-intl dashscope-intl-k2 "
             "dashscope-intl-k3 dashscope-intl-k4 deepseek-direct droid gigachat-corp muse "
             "neuralwatt neuralwatt-flex neuralwatt-speed openai-key-2 openai-key-3 opencode-go opencode-go-claude "
-            "opencode-go-step opencode-go-sub1 opencode-go-sub2 opencode-resident opencode-zen qoder-acp quotio-opencode-go"
+            "opencode-go-step opencode-go-sub1 opencode-go-sub2 opencode-go-subq opencode-resident opencode-zen qoder-acp"
         ).split()
     )
 
