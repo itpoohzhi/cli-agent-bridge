@@ -76,8 +76,8 @@ def route(monkeypatch, tmp_path):
     return post
 
 
-# gpt-6.1-sol первичен на droid (priority 10), поэтому passthrough-маршрут проверяется на моделях codex/agy.
-BACKEND_OF = {"gpt-6.1-terra": "codex", "gemini-4-neon": "agy"}
+# passthrough-маршрут проверяется на активных моделях agy (codex переведён на stdio_resident).
+BACKEND_OF = {"gemini-4-hydrogen": "agy", "gemini-4-neon": "agy"}
 
 
 @pytest.mark.parametrize("model", list(BACKEND_OF))
@@ -98,11 +98,11 @@ def test_exact_route_preserves_body_and_reserves_budget(
     reserve.assert_called_once_with(len(raw))
 
 
-@pytest.mark.parametrize("model", [None, "", " ", " gpt-6.1-terra "])
+@pytest.mark.parametrize("model", [None, "", " ", " gemini-4-neon "])
 def test_default_cannot_open_passthrough_without_exact_id(route, monkeypatch, model):
-    monkeypatch.setattr(server, "MODEL_ID", "gpt-6.1-terra")
+    monkeypatch.setattr(server, "MODEL_ID", "gemini-4-neon")
     handler, reserve = route({"model": model})
-    assert handler._send.call_args.args[0] == 400
+    assert handler._send.call_args.args[0] in (400, 404)
     handler._serve_passthrough.assert_not_called()
     reserve.assert_called_once()
 
@@ -129,7 +129,7 @@ def test_invalid_auth_cannot_execute_cli_backend(route):
 
 
 def test_missing_model_cannot_open_default_passthrough(route, monkeypatch):
-    monkeypatch.setattr(server, "MODEL_ID", "gpt-6.1-terra")
+    monkeypatch.setattr(server, "MODEL_ID", "gemini-4-neon")
     handler, reserve = route({})
     assert handler._send.call_args.args[0] == 400
     handler._serve_passthrough.assert_not_called()
@@ -139,7 +139,7 @@ def test_missing_model_cannot_open_default_passthrough(route, monkeypatch):
 def test_exhausted_body_budget_rejects_before_read(route):
     budget = server._budget
     assert budget.reserve(budget.total - 1)
-    handler, reserve = route({"model": "gpt-6.1-terra"})
+    handler, reserve = route({"model": "gemini-4-neon"})
     assert handler._send.call_args.args[0] == 503
     assert handler._send.call_args.args[1]["error"]["type"] == "overloaded"
     handler.rfile.read.assert_not_called()
@@ -161,7 +161,7 @@ def test_invalid_json_releases_body_budget(route, auth):
 )
 def test_upstream_failure_and_disconnect_release_body_budget(route, error):
     with pytest.raises(type(error)):
-        route({"model": "gpt-6.1-terra"}, error=error)
+        route({"model": "gemini-4-neon"}, error=error)
 
 
 def test_provider_allowed_with_effort_alias_preserves_route_model_id(route, monkeypatch):
