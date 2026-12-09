@@ -177,7 +177,12 @@ def catalog_model_order(
     *,
     env: Mapping[str, str] | None = None,
 ) -> list[str]:
-    order = [default_model] + [mid for mid in fleet_order if mid != default_model]
+    fleet_set = set(fleet_order)
+    order = (
+        [default_model] + [mid for mid in fleet_order if mid != default_model]
+        if default_model in fleet_set
+        else list(fleet_order)
+    )
     allowed = read_allowed_models(allowed_path)
     if not allowed:
         log_fn(

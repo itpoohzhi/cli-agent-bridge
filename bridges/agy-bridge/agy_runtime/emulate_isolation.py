@@ -48,12 +48,19 @@ def resolve_emulate_settings_arg(
     mode: str,
     zero_canon: bool,
     has_attachments: bool,
+    restrict_tools: bool = False,
     zero_canon_settings_arg: str = "{}",
     environ: Mapping[str, str] | None = None,
 ) -> str:
     """Return inline JSON for `agy.real --settings`, or '' when no override applies."""
     if zero_canon:
         return zero_canon_settings_arg
+    if restrict_tools:
+        return (
+            EMULATE_SETTINGS_WITH_ATTACHMENTS_JSON
+            if has_attachments
+            else EMULATE_SETTINGS_NO_ATTACHMENTS_JSON
+        )
     if (mode or "").strip().lower() != "emulate":
         return ""
     if not is_emulate_settings_isolation_enabled(environ):

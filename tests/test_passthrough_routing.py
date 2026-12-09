@@ -77,7 +77,7 @@ def route(monkeypatch, tmp_path):
 
 
 # gpt-6.1-sol первичен на droid (priority 10), поэтому passthrough-маршрут проверяется на моделях codex/agy.
-BACKEND_OF = {"gpt-6.1-terra": "codex", "gemini-4-argon": "agy"}
+BACKEND_OF = {"gpt-6.1-terra": "codex", "gemini-4-neon": "agy"}
 
 
 @pytest.mark.parametrize("model", list(BACKEND_OF))
@@ -167,14 +167,14 @@ def test_upstream_failure_and_disconnect_release_body_budget(route, error):
 def test_provider_allowed_with_effort_alias_preserves_route_model_id(route, monkeypatch):
     """F-004/F-006: _provider_allowed допускает модели с effort-суффиксами и не мутирует route.model_id."""
     monkeypatch.setattr(server, "PROVIDER_SCOPES", {"test-provider": "agy"})
-    body = {"model": "gemini-4-argon-high"}
+    body = {"model": "gemini-4-neon-high"}
     handler, _ = route(body, auth="Bearer hub-test-key")
     handler._send.assert_not_called()
     handler._serve_passthrough.assert_called_once()
     _, _, req, resolved = handler._serve_passthrough.call_args.args
-    assert resolved == "gemini-4-argon"
-    assert req["model"] == "gemini-4-argon"
-    assert body["model"] == "gemini-4-argon-high"
+    assert resolved == "gemini-4-neon"
+    assert req["model"] == "gemini-4-neon"
+    assert body["model"] == "gemini-4-neon-high"
 
 
 def test_provider_allowed_rejects_unknown_model_with_suffix(route, monkeypatch):

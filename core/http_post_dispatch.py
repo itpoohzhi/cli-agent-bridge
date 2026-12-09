@@ -333,17 +333,27 @@ def _passthrough(
     )
     req_eff = body.request.get("reasoning_effort")
     eff_eff = prepared.get("reasoning_effort")
+    effort_clamp: tuple[str, str] | None = None
     if (
         isinstance(req_eff, str)
-        and req_eff.strip()
         and isinstance(eff_eff, str)
-        and eff_eff.strip()
         and req_eff.strip().lower() != eff_eff.strip().lower()
     ):
-        handler._passthrough_effort_clamp = (req_eff.strip(), eff_eff.strip())
-    else:
-        handler._passthrough_effort_clamp = None
+        req_clean = req_eff.strip().lower()
+        eff_clean = eff_eff.strip().lower()
+        if (
+            req_clean
+            and eff_clean
+            and req_clean.isascii()
+            and eff_clean.isascii()
+            and all(ch.isalnum() or ch in "_-" for ch in req_clean)
+            and all(ch.isalnum() or ch in "_-" for ch in eff_clean)
+        ):
+            effort_clamp = (req_clean, eff_clean)
     log_route(route, "passthrough")
+    serve_kwargs: dict[str, Any] = {"_hub_auth_ok": route.ingress.hub_auth_ok}
+    if effort_clamp is not None:
+        serve_kwargs["_effort_clamp"] = effort_clamp
     handler._serve_resilient(
         route.model["backend"],
         partial(
@@ -352,7 +362,7 @@ def _passthrough(
             raw,
             prepared,
             route.model_id,
-            _hub_auth_ok=route.ingress.hub_auth_ok,
+            **serve_kwargs,
         ),
     )
 

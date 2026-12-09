@@ -149,7 +149,7 @@ def test_fleet_aliases_all_register_without_floor_violation(caplog: pytest.LogCa
     with caplog.at_level(logging.WARNING, logger="core.effort_policy"):
         specs = catalog_effort_specs(models, aliases)
     pinned = {a for a, (base, _) in aliases.items() if models.get(base, {}).get("efforts")}
-    assert len(aliases) == 78 and pinned <= specs.keys()
+    assert len(aliases) == 77 and pinned <= specs.keys()
     assert not [r for r in caplog.records if "alias skipped" in r.getMessage()]
     assert {a: specs[a].efforts for a in pinned} == {a: (aliases[a][1],) for a in pinned}
 

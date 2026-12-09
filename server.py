@@ -7049,9 +7049,19 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
         finally:
             qos.release_slot(is_interactive=is_interactive)
 
-    def _serve_passthrough(self, adapter: PassthroughAdapter, raw: bytes, req: dict, model_id: str, _hub_auth_ok: bool = False) -> None:
+    def _serve_passthrough(
+        self,
+        adapter: PassthroughAdapter,
+        raw: bytes,
+        req: dict,
+        model_id: str,
+        _hub_auth_ok: bool = False,
+        _effort_clamp: tuple[str, str] | None = None,
+    ) -> None:
         """Passthrough-маршрут: шов пишет ответ клиенту сам (значения заголовков в журнал не идут)."""
-        call = _transport_facade.PassthroughCall(adapter, raw, req, model_id, _hub_auth_ok)
+        call = _transport_facade.PassthroughCall(
+            adapter, raw, req, model_id, _hub_auth_ok, effort_clamp=_effort_clamp
+        )
         return _transport_facade.serve_passthrough(self, sys.modules[__name__], call)
 
     def _serve_json(self, ctx: dict) -> None:

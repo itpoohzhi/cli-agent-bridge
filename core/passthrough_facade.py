@@ -1,6 +1,7 @@
 """Композиция HTTP и passthrough через живые порты server, без обратного импорта."""
 from __future__ import annotations
 import os
+import re
 import threading
 import time
 from collections.abc import Mapping
@@ -33,6 +34,17 @@ from core.transport_routing import route_order
 from core.transport_settings import ROUTING_FLAG, resolve_transport_seed
 from core.wave1_contract_hook import observe_post_contract
 
+_SAFE_EFFORT_HEADER_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+
+
+def _sanitize_effort_header_token(value: object) -> str:
+    """Строгий ASCII-токен для HTTP-заголовков X-Effort-* (без CR/LF и не-ASCII)."""
+    if not isinstance(value, str):
+        return ""
+    norm = value.strip().lower()
+    return norm if _SAFE_EFFORT_HEADER_RE.fullmatch(norm) else ""
+
+
 @dataclass(frozen=True)
 class PassthroughCall:
     """Прежние аргументы HTTP-шва без изменения публичного метода handler."""
@@ -41,6 +53,7 @@ class PassthroughCall:
     request: dict[str, Any]
     model_id: str
     hub_auth_ok: bool = False
+    effort_clamp: tuple[str, str] | None = None
 
 def serve_passthrough(handler: Any, host: Any, call: PassthroughCall) -> None:
     """Сохраняет headers, liveness, telemetry и единственную фиксацию исхода."""
@@ -56,14 +69,15 @@ def serve_passthrough(handler: Any, host: Any, call: PassthroughCall) -> None:
         return
     extra_headers = host._trace_headers(handler._trace)
     headers = [*extra_headers, ("X-Turn-Id", client_id or live_id)] if client_id or live_id else list(extra_headers)
-    effort_clamp = getattr(handler, "_passthrough_effort_clamp", None)
-    if isinstance(effort_clamp, tuple) and len(effort_clamp) == 2:
-        req_e, eff_e = str(effort_clamp[0]), str(effort_clamp[1])
-        headers.extend((
-            ("X-Effort-Requested", req_e),
-            ("X-Effort-Effective", eff_e),
-            ("X-Effort-Degraded", "true"),
-        ))
+    if call.effort_clamp is not None and len(call.effort_clamp) == 2:
+        req_e = _sanitize_effort_header_token(call.effort_clamp[0])
+        eff_e = _sanitize_effort_header_token(call.effort_clamp[1])
+        if req_e and eff_e and req_e != eff_e:
+            headers.extend((
+                ("X-Effort-Requested", req_e),
+                ("X-Effort-Effective", eff_e),
+                ("X-Effort-Degraded", "true"),
+            ))
     sink = host._HandlerSink(handler, extra_headers=headers)
     sink = sink if turn is None else _RecordingSink(sink)
     attempt = getattr(handler, "_transport_attempt", None)

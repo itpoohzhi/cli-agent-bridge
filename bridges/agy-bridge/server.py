@@ -5444,17 +5444,18 @@ class Run:
         self.mode = mode
         self.tag = tag
         cli_mode = slot_and_session.resolve_cli_mode(mode)
-        settings_arg = emulate_isolation.resolve_emulate_settings_arg(
-            mode=mode,
-            zero_canon=zero_canon,
-            has_attachments=add_dir is not None,
-            zero_canon_settings_arg=zero_canon_settings_cli_arg(),
-        )
         pol_cfg = PolicyConfig(
             skip_permissions_policy=os.environ.get("AGY_BRIDGE_SKIP_PERMISSIONS_POLICY", "scoped"),
             restrict_tools_in_plan=os.environ.get("AGY_BRIDGE_RESTRICT_TOOLS_IN_PLAN", "").lower() in {"1", "true", "yes", "on"},
         )
         launch_dec = decide_launch(mode, cli_mode, zero_canon, pol_cfg)
+        settings_arg = emulate_isolation.resolve_emulate_settings_arg(
+            mode=mode,
+            zero_canon=zero_canon,
+            has_attachments=add_dir is not None,
+            restrict_tools=launch_dec.restrict_tools,
+            zero_canon_settings_arg=zero_canon_settings_cli_arg(),
+        )
         cmd = [
             launcher, "--input-format", "stream-json", "--output-format", "stream-json",
             *(["--dangerously-skip-permissions"] if launch_dec.skip_permissions else []),
@@ -6828,6 +6829,9 @@ class Handler(BaseHTTPRequestHandler):
                     use_cid or str(worker_ctx.get("registry_owned_cid") or ""),
                     str(worker_ctx.get("turn_id") or ""),
                 )
+                turn_cwd = worker_ctx.get("zc_turn_cwd")
+                if turn_cwd is not None:
+                    turn_cwd.release()
         ctx["job_owns_cid"] = True
         try:
             threading.Thread(target=produce, daemon=True, name="agy-job").start()
@@ -7347,8 +7351,10 @@ class Handler(BaseHTTPRequestHandler):
             image_flags: list[bool] = []
             fallback_info, effective = _image_fallback_view()
             for mid in order:
-                model = FLEET["models"][mid]
-                supports = effective[cast(str, mid)]
+                model = FLEET["models"].get(mid)
+                if model is None:
+                    continue
+                supports = effective.get(cast(str, mid), False)
                 image_flags.append(supports)
                 data.append(
                     {
@@ -7503,6 +7509,10 @@ class Handler(BaseHTTPRequestHandler):
                 effort, effort_source = "off", "anthropic_effortless"
                 extra_env = ar.extra_env
             else:
+                model_meta = FLEET["models"].get(model_id)
+                if model_meta is None:
+                    self._reject(503, "model_unavailable", "model missing from fleet catalogue", model_id, model_len)
+                    return
                 if _live_catalog_preflight_enabled():
                     slot_label = active_docker_slot_label(LAUNCHER)
                     scope = CatalogScope(
@@ -7517,7 +7527,7 @@ class Handler(BaseHTTPRequestHandler):
                         requested_effort=raw_eff if isinstance(raw_eff, str) else None,
                         scope=scope,
                         probe=_LIVE_CATALOG_PROBE,
-                        static_policy=FLEET["models"][model_id],
+                        static_policy=model_meta,
                         config_path=DYNAMIC_CONFIG_PATH,
                     )
                     if not preflight_adm.allowed:
@@ -7527,7 +7537,7 @@ class Handler(BaseHTTPRequestHandler):
                         self._reject(status_code, err_type, err_msg, model_id, model_len)
                         return
                 effort, effort_source, effort_err = _effort_cap.apply_request_effort(
-                    req, model_id, FLEET["models"][model_id], DYNAMIC_CONFIG_PATH)
+                    req, model_id, model_meta, DYNAMIC_CONFIG_PATH)
                 if effort_err:
                     return self._send(400, {"error": effort_err})
             if "reasoning" in req and req.get("reasoning") is not None:
@@ -7798,6 +7808,7 @@ class Handler(BaseHTTPRequestHandler):
                 "universal_fallback": universal,
                 "stripped_full_prompt": stripped_val,
                 "zero_canon": zc_plan.enabled,
+                "zc_turn_cwd": zc_turn_cwd,
             }
             if ctx["stream"]:
                 self._serve_sse(ctx)

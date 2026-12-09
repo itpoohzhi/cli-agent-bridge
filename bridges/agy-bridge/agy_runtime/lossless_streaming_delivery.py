@@ -83,7 +83,10 @@ def _make_phase_a_init_forwarder(run: object) -> Callable[[str], None]:
             tail = getattr(run, "_tail", None)
             bind_fn = getattr(tail, "bind", None)
             if callable(bind_fn):
-                bind_fn(cid)
+                try:
+                    bind_fn(cid)
+                except Exception:
+                    pass
 
     return _on_line
 
@@ -244,21 +247,25 @@ def stream_final_turn(
     wait_timeout_s: float | None = None,
 ) -> Iterator[str]:
     """Await Phase A completion and stream the final turn under an idle watchdog."""
-    signalled, res = _await_phase_a_result(ctx, wait_timeout_s)
-    log = ctx.options.log_fn
-    if not signalled:
-        _handle_ack_phase_timeout(run, ctx)
-    elif not res:
-        _teardown(ctx.guard, run)
-        _emit(log, "delivery_result", run, ok=False)
-    elif not res.ok:
-        _emit(log, "delivery_result", run, state=res.state.value, ok=False)
-    else:
-        snap = ctx.channel.latest_snapshot()
-        if not isinstance(snap, SessionSnapshot):
-            snap = _fallback_snap(ctx, SessionState.AWAITING_ACK)
-        init_line = getattr(run, "_phase_a_init_line", None)
-        if isinstance(init_line, str) and init_line:
-            setattr(run, "_phase_a_init_line", None)
-            yield init_line
-        yield from _stream_under_watchdog(run, base_iter, ctx, snap)
+    try:
+        signalled, res = _await_phase_a_result(ctx, wait_timeout_s)
+        log = ctx.options.log_fn
+        if not signalled:
+            _handle_ack_phase_timeout(run, ctx)
+        elif not res:
+            _teardown(ctx.guard, run)
+            _emit(log, "delivery_result", run, ok=False)
+        elif not res.ok:
+            _emit(log, "delivery_result", run, state=res.state.value, ok=False)
+        else:
+            snap = ctx.channel.latest_snapshot()
+            if not isinstance(snap, SessionSnapshot):
+                snap = _fallback_snap(ctx, SessionState.AWAITING_ACK)
+            init_line = getattr(run, "_phase_a_init_line", None)
+            if isinstance(init_line, str) and init_line:
+                setattr(run, "_phase_a_init_line", None)
+                yield init_line
+            yield from _stream_under_watchdog(run, base_iter, ctx, snap)
+    finally:
+        setattr(run, "_phase_a_init_line", None)
+        setattr(run, "_phase_a_cid", "")

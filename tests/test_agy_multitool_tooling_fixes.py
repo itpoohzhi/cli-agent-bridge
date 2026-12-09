@@ -212,11 +212,66 @@ def test_emulate_empty_cwd_policy() -> None:
     )
 
 
-def test_agy_run_argv_omits_unsupported_tools_flag_and_passes_emulate_settings() -> None:
-    src = (BRIDGE_DIR / "server.py").read_text(encoding="utf-8")
-    assert 'cmd += ["--tools", ""]' not in src
-    assert "resolve_emulate_settings_arg" in src
-    assert "should_use_emulate_empty_cwd" in src
+def test_agy_run_argv_omits_unsupported_tools_flag_and_passes_emulate_and_plan_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """F-019: поведенческий тест сборки argv в Run.__init__ для emulate и plan+restrict_tools."""
+    srv = _load_agy_bridge_server()
+    captured_cmds: list[list[str]] = []
+
+    class _StopAfterCapture(Exception):
+        pass
+
+    def _fake_start_run_process(_run: Any, ctx: Any) -> float:
+        captured_cmds.append(list(ctx.cmd))
+        raise _StopAfterCapture()
+
+    monkeypatch.setattr(srv, "_launcher", lambda: "/usr/bin/true")
+    monkeypatch.setattr(srv, "start_run_process", _fake_start_run_process)
+    monkeypatch.setattr(
+        srv,
+        "resolve_turn_runtime",
+        lambda req: SimpleNamespace(
+            decision_kind="host",
+            reason="",
+            effective_cwd=str(tmp_path),
+            conv_dir=tmp_path,
+            brain_dir=tmp_path,
+            extra_env={},
+        ),
+    )
+
+    # 1. mode=emulate -> --settings с request-review и без --tools
+    monkeypatch.delenv("AGY_BRIDGE_RESTRICT_TOOLS_IN_PLAN", raising=False)
+    monkeypatch.delenv(emulate_isolation.FLAG_EMULATE_SETTINGS_ISOLATION, raising=False)
+    with pytest.raises(_StopAfterCapture):
+        srv.Run("hello", "gemini-4-neon", "low", "request", "", "tag=test", mode="emulate")
+    cmd_emulate = captured_cmds[-1]
+    assert "--tools" not in cmd_emulate
+    assert "--dangerously-skip-permissions" not in cmd_emulate
+    assert "--settings" in cmd_emulate
+    emulate_cfg = json.loads(cmd_emulate[cmd_emulate.index("--settings") + 1])
+    assert emulate_cfg["toolPermission"] == "request-review"
+    assert emulate_cfg["allowNonWorkspaceAccess"] is False
+
+    # 2. mode=plan + AGY_BRIDGE_RESTRICT_TOOLS_IN_PLAN=1 -> --settings вместо --tools ""
+    monkeypatch.setenv("AGY_BRIDGE_RESTRICT_TOOLS_IN_PLAN", "1")
+    with pytest.raises(_StopAfterCapture):
+        srv.Run("hello", "gemini-4-neon", "low", "request", "", "tag=test", mode="plan")
+    cmd_plan_restricted = captured_cmds[-1]
+    assert "--tools" not in cmd_plan_restricted
+    assert "--dangerously-skip-permissions" not in cmd_plan_restricted
+    assert "--settings" in cmd_plan_restricted
+    plan_cfg = json.loads(cmd_plan_restricted[cmd_plan_restricted.index("--settings") + 1])
+    assert plan_cfg["toolPermission"] == "request-review"
+
+    # 3. mode=plan + AGY_BRIDGE_RESTRICT_TOOLS_IN_PLAN=0 -> без --settings и без --tools
+    monkeypatch.setenv("AGY_BRIDGE_RESTRICT_TOOLS_IN_PLAN", "0")
+    with pytest.raises(_StopAfterCapture):
+        srv.Run("hello", "gemini-4-neon", "low", "request", "", "tag=test", mode="plan")
+    cmd_plan_open = captured_cmds[-1]
+    assert "--tools" not in cmd_plan_open
+    assert "--settings" not in cmd_plan_open
 
 
 # --- 3. Phase A init capture + _tail.bind(cid) + Phase B replay ---
@@ -281,6 +336,38 @@ def test_phase_a_init_forwarder_binds_tail_and_replays_first_in_phase_b() -> Non
     assert out[0] == init_line
     assert out[1:] == phase_b_lines
     assert run._phase_a_init_line is None
+    assert run._phase_a_cid == ""
+
+    # F-025 + F-009: сбой bind_fn не роняет Phase A, а состояние чистится даже при ошибке доставки
+    class _BrokenTail:
+        def bind(self, _cid: str) -> None:
+            raise RuntimeError("tail bind failed")
+
+    run_err = SimpleNamespace(
+        _tail=_BrokenTail(),
+        _phase_a_init_line=None,
+        _phase_a_cid="",
+        _lossless_result=None,
+        proc=SimpleNamespace(poll=lambda: None),
+    )
+    _make_phase_a_init_forwarder(run_err)(init_line)
+    assert run_err._phase_a_init_line == init_line
+    assert run_err._phase_a_cid == cid
+    fail_ch = LosslessDeliveryChannel()
+    fail_ch.publish(
+        ChunkDeliveryResult(
+            ok=False,
+            state=SessionState.FAILED,
+            chunks_delivered=0,
+            stdout_lines=(),
+            anchor_committed=False,
+            reason="chunk_ack_timeout",
+        )
+    )
+    fail_ctx = FinalTurnContext(fail_ch, guard, limits, opts, 3)
+    assert list(stream_final_turn(run_err, lambda _r: iter(()), fail_ctx, wait_timeout_s=1.0)) == []
+    assert run_err._phase_a_init_line is None
+    assert run_err._phase_a_cid == ""
 
 
 # --- 4. Live catalog preflight + tool_trace_channel default ---
@@ -460,7 +547,6 @@ def test_passthrough_facade_emits_honest_effort_clamp_headers() -> None:
     handler = SimpleNamespace(
         path="/v1/chat/completions",
         _trace=SimpleNamespace(request_id="req_clamp_1", subagent_id=""),
-        _passthrough_effort_clamp=("xhigh", "high"),
         _transport_attempt=None,
         headers={},
         _request_meta=None,
@@ -493,9 +579,24 @@ def test_passthrough_facade_emits_honest_effort_clamp_headers() -> None:
         raw=b"{}",
         request={"model": "gemini-4-carbon", "reasoning_effort": "high", "messages": []},
         model_id="gemini-4-carbon",
+        effort_clamp=("xhigh", "high"),
     )
     serve_passthrough(handler, host, call)
     hdr_map = dict(captured_headers)
     assert hdr_map["X-Effort-Requested"] == "xhigh"
     assert hdr_map["X-Effort-Effective"] == "high"
     assert hdr_map["X-Effort-Degraded"] == "true"
+
+    # F-015: CR/LF и не-ASCII значения не попадают в заголовки ответа
+    captured_headers.clear()
+    bad_call = PassthroughCall(
+        adapter=_FakeAdapter(),
+        raw=b"{}",
+        request={"model": "gemini-4-carbon", "reasoning_effort": "high", "messages": []},
+        model_id="gemini-4-carbon",
+        effort_clamp=("xhigh\r\nX-Injected: 1", "high"),
+    )
+    serve_passthrough(handler, host, bad_call)
+    bad_hdrs = dict(captured_headers)
+    assert "X-Effort-Requested" not in bad_hdrs
+    assert "X-Effort-Degraded" not in bad_hdrs
