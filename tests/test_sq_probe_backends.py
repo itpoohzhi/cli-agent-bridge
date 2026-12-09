@@ -1,0 +1,225 @@
+"""Контрактные проверки маршрутизации и изоляции коротких проб бэкендов."""
+
+import re
+
+import pytest
+
+from core.sq_probe_contract import ProbeBackendAdapter, ProbeTarget
+from core.sq_probe_dispatch import ProbeDispatcher
+from core.sq_probe_gigachat import GigaChatProbeAdapter
+from core.sq_probe_http import PassthroughProbeAdapter
+from core.sq_probe_stdio import StdioProbeAdapter, build_stdio_probe_request
+from core.sq_types import Outcome, PairKey
+
+KINDS = ("passthrough", "gigachat_gopro_openai", "stdio_resident")
+
+
+class ProbeRecorder:
+    """Заменяет транспорт и записывает параметры единственной попытки."""
+
+    def __init__(self, reply: int | Exception = 200) -> None:
+        """Сохраняет ответ либо исключение без обращения к реальному бэкенду."""
+        self.reply = reply
+        self.calls: list[tuple[ProbeTarget, dict[str, object], float]] = []
+
+    def run(
+        self, target: ProbeTarget, payload: dict[str, object], timeout_s: float
+    ) -> tuple[int, str]:
+        """Записывает вызов и возвращает настроенный код либо ошибку."""
+        self.calls.append((target, payload, timeout_s))
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply, "private backend output"
+
+    def send(
+        self, target: ProbeTarget, payload: dict[str, object], timeout_s: float
+    ) -> tuple[int, dict[str, str], str]:
+        """Адаптирует записывающий исполнитель к HTTP-контракту."""
+        code, output = self.run(target, payload, timeout_s)
+        return code, {}, output
+
+
+def make_target(kind: str, enabled: bool = True, deadline_s: float = 5.0) -> ProbeTarget:
+    """Создаёт цель с отдельными идентификаторами модели и маршрута."""
+    return ProbeTarget(
+        pair=PairKey("probe-model", "probe-route"),
+        backend_kind=kind,
+        enabled=enabled,
+        epoch=7,
+        deadline_s=deadline_s,
+    )
+
+
+def make_adapter(kind: str, recorder: ProbeRecorder) -> ProbeBackendAdapter:
+    """Подключает записывающий транспорт к адаптеру нужного вида."""
+    if kind == "passthrough":
+        return PassthroughProbeAdapter(recorder.send)
+    if kind == "gigachat_gopro_openai":
+        return GigaChatProbeAdapter(recorder.send)
+    return StdioProbeAdapter(recorder.run)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        (200, Outcome.SUCCESS),
+        (429, Outcome.FAIL_429),
+        (503, Outcome.FAIL_503),
+        (TimeoutError("private timeout"), Outcome.FAIL_TIMEOUT),
+        (PermissionError("private permission"), Outcome.FAIL_TRANSPORT),
+        (OSError("private transport"), Outcome.FAIL_TRANSPORT),
+        (1, Outcome.FAIL_TRANSPORT),
+    ],
+)
+def test_dispatch_outcomes(kind: str, reply: int | Exception, expected: Outcome) -> None:
+    """Проверяет исход, эпоху и отсутствие повторов для всех трёх транспортов."""
+    target = make_target(kind)
+    recorder = ProbeRecorder(reply)
+    dispatcher = ProbeDispatcher()
+    dispatcher.register(kind, make_adapter(kind, recorder))
+    result = dispatcher.dispatch(target, 42.0)
+    assert result.outcome == expected
+    assert (result.pair, result.epoch, result.at_s) == (target.pair, 7, 42.0)
+    assert len(recorder.calls) == 1
+    assert result.status_code == (reply if isinstance(reply, int) else None)
+    assert "private" not in result.detail
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("deadline_s", [0.25, 5.0])
+def test_dispatch_minimal_requests(kind: str, deadline_s: float) -> None:
+    """Проверяет параметры пробы и передачу короткого таймаута исполнителю."""
+    target = make_target(kind, deadline_s=deadline_s)
+    recorder = ProbeRecorder()
+    dispatcher = ProbeDispatcher()
+    dispatcher.register(kind, make_adapter(kind, recorder))
+    assert dispatcher.dispatch(target, 1.0).outcome == Outcome.SUCCESS
+    assert len(recorder.calls) == 1
+    received, payload, timeout_s = recorder.calls[0]
+    assert received is target
+    assert timeout_s == deadline_s <= 5.0
+    if kind == "stdio_resident":
+        assert_stdio_options(payload, deadline_s)
+    else:
+        assert payload["max_tokens"] == 1
+        assert "tools" not in payload
+        assert payload["model"] == target.pair.model_id
+        if kind == "gigachat_gopro_openai":
+            assert payload["reasoning_effort"] == "off"
+        else:
+            assert_probe_key(payload["session_affinity"])
+
+
+def assert_probe_key(value: object) -> None:
+    """Проверяет префикс служебной сессии и случайный двенадцатизначный суффикс."""
+    assert isinstance(value, str)
+    assert re.fullmatch(r"sq-probe-[0-9a-f]{12}", value)
+
+
+def assert_stdio_options(payload: dict[str, object], deadline_s: float) -> None:
+    """Проверяет изоляцию stdio и явное отключение инструментов и рассуждений."""
+    assert payload["prompt"] == "Reply OK"
+    assert payload["effort"] == "off"
+    assert payload["emulate_tools"] is False
+    assert payload["tools"] is None
+    assert payload["ephemeral"] is True
+    assert payload["trusted_owner_hash"] == "internal-quarantine-probe"
+    assert payload["timeout_s"] == deadline_s
+    assert_probe_key(payload["chat_key"])
+
+
+@pytest.mark.parametrize("kind", ["passthrough", "stdio_resident"])
+def test_dispatch_fresh_sessions(kind: str) -> None:
+    """Повторные пробы одного маршрута используют разные временные сессии."""
+    recorder = ProbeRecorder()
+    dispatcher = ProbeDispatcher()
+    dispatcher.register(kind, make_adapter(kind, recorder))
+    target = make_target(kind)
+    assert dispatcher.dispatch(target, 1.0).outcome == Outcome.SUCCESS
+    assert dispatcher.dispatch(target, 2.0).outcome == Outcome.SUCCESS
+    key = "chat_key" if kind == "stdio_resident" else "session_affinity"
+    assert recorder.calls[0][1][key] != recorder.calls[1][1][key]
+
+
+def test_stdio_zero_exit_success() -> None:
+    """Нулевой код выхода stdio считается успехом через диспетчер."""
+    recorder = ProbeRecorder(0)
+    dispatcher = ProbeDispatcher()
+    dispatcher.register("stdio_resident", StdioProbeAdapter(recorder.run))
+    result = dispatcher.dispatch(make_target("stdio_resident"), 1.0)
+    assert result.outcome == Outcome.SUCCESS
+    assert result.status_code == 0
+    assert len(recorder.calls) == 1
+
+
+@pytest.mark.parametrize("reply", [-1, 201, 500])
+def test_stdio_other_codes_fail_transport(reply: int) -> None:
+    """Непредусмотренные коды stdio не принимаются за успешный выход."""
+    dispatcher = ProbeDispatcher()
+    recorder = ProbeRecorder(reply)
+    dispatcher.register("stdio_resident", StdioProbeAdapter(recorder.run))
+    result = dispatcher.dispatch(make_target("stdio_resident"), 1.0)
+    assert result.outcome == Outcome.FAIL_TRANSPORT
+    assert len(recorder.calls) == 1
+
+
+def test_stdio_unconfigured_fails_closed() -> None:
+    """Без исполнителя stdio безопасно отказывает даже при прямом вызове."""
+    result = StdioProbeAdapter().probe(make_target("stdio_resident"), 1.0)
+    assert result.outcome == Outcome.FAIL_TRANSPORT
+    assert result.detail == "probe_transport_error"
+    assert result.status_code is None
+
+
+@pytest.mark.parametrize(
+    ("kind", "enabled"),
+    [(kind, False) for kind in KINDS] + [("droid", False), ("droid", True)],
+)
+def test_dispatch_disabled_skips_adapters(kind: str, enabled: bool) -> None:
+    """Droid и выключенные цели пропускаются до вызова любого адаптера."""
+    recorder = ProbeRecorder()
+    dispatcher = ProbeDispatcher()
+    for registered in (*KINDS, "droid"):
+        dispatcher.register(registered, make_adapter(registered, recorder))
+    result = dispatcher.dispatch(make_target(kind, enabled), 42.0)
+    assert result.outcome == Outcome.FAIL_OTHER
+    assert result.detail == "probe_skipped_disabled"
+    assert result.at_s == 42.0
+    assert recorder.calls == []
+
+
+@pytest.mark.parametrize(
+    ("deadline_s", "cleanup_s", "retries", "field"),
+    [
+        (5.01, 1.0, 0, "deadline_s"),
+        (5.0, 1.01, 0, "cleanup_s"),
+        (5.0, 1.0, 1, "retries"),
+        (5.0, 1.0, -1, "retries"),
+    ],
+)
+def test_target_rejects_invalid_limits(
+    deadline_s: float, cleanup_s: float, retries: int, field: str
+) -> None:
+    """Контракт запрещает долгие пробы, долгую очистку и любые повторы."""
+    with pytest.raises(ValueError, match=field):
+        ProbeTarget(
+            pair=PairKey("probe-model", "probe-route"),
+            backend_kind="stdio_resident",
+            enabled=True,
+            epoch=7,
+            deadline_s=deadline_s,
+            cleanup_s=cleanup_s,
+            retries=retries,
+        )
+
+
+def test_stdio_builder_does_not_reuse_options() -> None:
+    """Каждый вызов строителя возвращает собственные параметры и ключ сессии."""
+    target = make_target("stdio_resident", deadline_s=0.25)
+    first = build_stdio_probe_request(target)
+    second = build_stdio_probe_request(target)
+    assert first is not second
+    assert first["chat_key"] != second["chat_key"]
+    assert_stdio_options(first, 0.25)
+    assert_stdio_options(second, 0.25)
