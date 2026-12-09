@@ -1,7 +1,7 @@
 {
-  "compiled_at": "2026-12-09T00:07:59+0300",
+  "compiled_at": "2026-12-09T23:16:24+0300",
   "compiler_version": 1,
-  "fleet_sha256": "360d0b0ca44588d01d248488bc8daabcc43f7b862853de21ee5fc49a66cbf357",
+  "fleet_sha256": "f6eb97ac9bd9a974cddbf6ceba9e37320edaeea8ab5c1a7c8e64e61b6b236ed3",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
@@ -33,9 +33,9 @@
       "opencode-resident.yaml": "8453a5d1911744e0b15096215fc3dbf9d9415f33d1b948a6d0672e24c29295c7",
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
       "qoder-acp.yaml": "7449c31995666247f750edcdda6fe01b549a96bdb83b29b9301417f12ef241f6",
-      "quotio-opencode-go.yaml": "6f7cefe7dfc2a125d47da6bb674621ab058d0035e266a8ce8601a8c8876648e6"
+      "quotio-opencode-go.yaml": "1c28c2ab955b7573dbfdd8e116471e0bacc76057491b9cc8a3feed3c40ba41b4"
     },
-    "manifests_sha256": "c49cf12916c568d7767f963373729970e262313bf9b0753c253d599b3c26f478"
+    "manifests_sha256": "4de2126fc4367f2dffa6ac86ed207195207f69002f3184a5897e3c41f076ba47"
   },
   "models": {
     "beam-free": {
@@ -719,6 +719,18 @@
       "provider": "qoder-acp",
       "quorum_eligible": false,
       "quota_group": "qoder",
+      "status": "quarantine"
+    },
+    "subq-savant-1.4-free": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "SubQ",
+      "family_source": "exact_map",
+      "history": [],
+      "in_fleet": true,
+      "provider": "quotio-opencode-go",
+      "quorum_eligible": false,
+      "quota_group": "quotio-opencode-go",
       "status": "quarantine"
     }
   },
