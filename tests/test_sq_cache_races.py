@@ -244,7 +244,9 @@ def test_hardlinked_lock_refused(tmp_path: Path) -> None:
 
 def test_replace_failure_preserves_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Сбой публикации сохраняет исходный файл и удаляет временный."""
-    mirror = LockedCacheMirror(tmp_path / "quota.json")
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    mirror = LockedCacheMirror(cache_dir / "quota.json")
     assert mirror.clear_key("k", ("b", 1, 1), 1)
     before = mirror.cache_path.read_bytes()
 
@@ -256,4 +258,4 @@ def test_replace_failure_preserves_cache(tmp_path: Path, monkeypatch: pytest.Mon
     with pytest.raises(CacheLockError):
         mirror.apply_deltas((_delta("k", "set", ("b", 1, 2)),), 1)
     assert mirror.cache_path.read_bytes() == before
-    assert set(tmp_path.iterdir()) == {mirror.cache_path, mirror.lock_path}
+    assert set(cache_dir.iterdir()) == {mirror.cache_path, mirror.lock_path}
