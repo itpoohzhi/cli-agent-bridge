@@ -116,6 +116,12 @@ import anthropic_runtime as _ant_rt  # noqa: E402
 import stat_sha_cache as _stat_sha_cache  # noqa: E402
 
 _ANTHROPIC_PROBE = _ant_rt.AgyAnthropicProbe()
+_LIVE_CATALOG_PREFLIGHT_ENV = "AGY_LIVE_CATALOG_PREFLIGHT_ENABLED"
+
+
+def _live_catalog_preflight_enabled() -> bool:
+    raw = str(os.environ.get(_LIVE_CATALOG_PREFLIGHT_ENV, "")).strip().lower()
+    return raw not in ("0", "false", "no", "off")
 
 from agy_runtime.process_supervisor import ProcessSupervisor, ProcessSupervisorConfig  # noqa: E402 # pyright: ignore[reportImplicitRelativeImport]
 from agy_runtime.retry_budget import should_allow_retry_attempt  # noqa: E402 # pyright: ignore[reportImplicitRelativeImport]
@@ -140,9 +146,13 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from agy_runtime import (  # noqa: E402
-    deadline_ingress, timeout_phase_render, effort_capability as _effort_cap, long_session_config as _lsc, loss_contract_config as _lcc, midstream_resilience, slot_and_session, sqlite_ro_pool as _ro_pool,
+    deadline_ingress, timeout_phase_render, effort_capability as _effort_cap, emulate_isolation, long_session_config as _lsc, loss_contract_config as _lcc, midstream_resilience, slot_and_session, sqlite_ro_pool as _ro_pool,
     sqlite_tail_lifecycle, sse_body_runner, sse_stream_helpers, tool_turn_helpers, turn_usage_finalize as _u_fin, zc_static_cwd, zero_canon_profile,
 )
+from agy_runtime.effort_reject_fallback import preflight_agy_request as _preflight_agy_request  # noqa: E402
+from core.agy_catalog_probe import AgyCatalogProbe, CatalogScope  # noqa: E402
+
+_LIVE_CATALOG_PROBE = AgyCatalogProbe()
 from agy_runtime.drain_policy import run_post_eof_drain  # noqa: E402
 from agy_runtime.explicit_turn_commit import abort_explicit_turn_safe, finalize_deferred_explicit_turn  # noqa: E402
 from agy_runtime.hygiene_runtime import HygieneRuntime, ManagedSqliteRoPool  # noqa: E402
@@ -5434,7 +5444,12 @@ class Run:
         self.mode = mode
         self.tag = tag
         cli_mode = slot_and_session.resolve_cli_mode(mode)
-        settings_arg = zero_canon_settings_cli_arg() if zero_canon else ""
+        settings_arg = emulate_isolation.resolve_emulate_settings_arg(
+            mode=mode,
+            zero_canon=zero_canon,
+            has_attachments=add_dir is not None,
+            zero_canon_settings_arg=zero_canon_settings_cli_arg(),
+        )
         pol_cfg = PolicyConfig(
             skip_permissions_policy=os.environ.get("AGY_BRIDGE_SKIP_PERMISSIONS_POLICY", "scoped"),
             restrict_tools_in_plan=os.environ.get("AGY_BRIDGE_RESTRICT_TOOLS_IN_PLAN", "").lower() in {"1", "true", "yes", "on"},
@@ -5447,9 +5462,7 @@ class Run:
             "--print-timeout=" + _format_print_timeout(PRINT_TIMEOUT),
             *_build_turn_cli_flags(cli_mode, zero_canon=zero_canon),
         ]
-        if launch_dec.restrict_tools:
-            cmd += ["--tools", ""]
-        if zero_canon:
+        if settings_arg:
             cmd += ["--settings", settings_arg]
         if add_dir is not None:  # каталог файлов хода отдельным аргументом, cwd не трогаем
             cmd += ["--add-dir", str(add_dir)]
@@ -7490,6 +7503,29 @@ class Handler(BaseHTTPRequestHandler):
                 effort, effort_source = "off", "anthropic_effortless"
                 extra_env = ar.extra_env
             else:
+                if _live_catalog_preflight_enabled():
+                    slot_label = active_docker_slot_label(LAUNCHER)
+                    scope = CatalogScope(
+                        execution_kind="docker" if slot_label != "off" else "host",
+                        slot_id=None if slot_label == "off" else slot_label,
+                        binary_fingerprint=str(_cached_agy_binary_sha256() or ""),
+                        config_generation=str(FLEET.get("sha256", "")),
+                    )
+                    raw_eff = req.get("reasoning_effort")
+                    preflight_adm = _preflight_agy_request(
+                        model_id=model_id,
+                        requested_effort=raw_eff if isinstance(raw_eff, str) else None,
+                        scope=scope,
+                        probe=_LIVE_CATALOG_PROBE,
+                        static_policy=FLEET["models"][model_id],
+                        config_path=DYNAMIC_CONFIG_PATH,
+                    )
+                    if not preflight_adm.allowed:
+                        status_code = preflight_adm.http_status or 503
+                        err_type = preflight_adm.error_type or "model_unavailable"
+                        err_msg = preflight_adm.reason or "model unavailable in live catalog"
+                        self._reject(status_code, err_type, err_msg, model_id, model_len)
+                        return
                 effort, effort_source, effort_err = _effort_cap.apply_request_effort(
                     req, model_id, FLEET["models"][model_id], DYNAMIC_CONFIG_PATH)
                 if effort_err:
@@ -7629,9 +7665,19 @@ class Handler(BaseHTTPRequestHandler):
                     return
             if cwd_invalid:
                 force_cold = True
+            spawn_cwd = cwd
             if zc_plan.use_empty_cwd:
                 zc_turn_cwd = zc_static_cwd.acquire_turn_cwd(_zc_manager(), DYNAMIC_CONFIG_PATH)
                 cwd, cwd_invalid = str(zc_turn_cwd.path), False
+                spawn_cwd = cwd
+            elif emulate_isolation.should_use_emulate_empty_cwd(
+                emulate_tools=emulate_tools,
+                zero_canon=zc_plan.enabled,
+                has_attachments=bool(images),
+            ):
+                # Изоляция subprocess CWD в emulate-режиме без поломки логического cwd ключа сессии.
+                zc_turn_cwd = zc_static_cwd.acquire_turn_cwd(_zc_manager(), DYNAMIC_CONFIG_PATH)
+                spawn_cwd = str(zc_turn_cwd.path)
             raw_cid = extra.get("conversation_id") if "conversation_id" in extra else (req.get("conversation_id") if isinstance(req, dict) else None)
             cid_clean, cid_bad = validate_clean_cid(raw_cid, _CID_RE, _log)
             if cid_bad:
@@ -7738,7 +7784,7 @@ class Handler(BaseHTTPRequestHandler):
                 "effort_telemetry": _effort_cap.ingress_telemetry(req.get("reasoning_effort"), FLEET["models"][model_id], effort, effort_source),
                 "extra_env": extra_env,
                 "prompt": prompt,
-                "cwd": cwd,
+                "cwd": spawn_cwd,
                 "tools_count": tools_count,
                 "conversation_id": conversation_id,
                 "cid_re": _CID_RE,

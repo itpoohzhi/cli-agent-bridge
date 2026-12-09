@@ -55,7 +55,15 @@ def serve_passthrough(handler: Any, host: Any, call: PassthroughCall) -> None:
     if client_id and turn is None:
         return
     extra_headers = host._trace_headers(handler._trace)
-    headers = [*extra_headers, ("X-Turn-Id", client_id or live_id)] if client_id or live_id else extra_headers
+    headers = [*extra_headers, ("X-Turn-Id", client_id or live_id)] if client_id or live_id else list(extra_headers)
+    effort_clamp = getattr(handler, "_passthrough_effort_clamp", None)
+    if isinstance(effort_clamp, tuple) and len(effort_clamp) == 2:
+        req_e, eff_e = str(effort_clamp[0]), str(effort_clamp[1])
+        headers.extend((
+            ("X-Effort-Requested", req_e),
+            ("X-Effort-Effective", eff_e),
+            ("X-Effort-Degraded", "true"),
+        ))
     sink = host._HandlerSink(handler, extra_headers=headers)
     sink = sink if turn is None else _RecordingSink(sink)
     attempt = getattr(handler, "_transport_attempt", None)

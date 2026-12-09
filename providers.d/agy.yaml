@@ -24,25 +24,16 @@ limits: {max_concurrent: 128, quota_group: google-agy, timeout_s: 600}
 fingerprint: {binary_path: ~/.local/bin/agy.real}
 discovery:
   method: static
-  static: [gemini-4-argon, gemini-4-carbon, gemini-4-hydrogen, gemini-4-neon, gemini-pro-orchestrator, gemini-pro-orchestrator-argon, gemini-pro-orchestrator-neon]
+  static: [gemini-4-carbon, gemini-4-hydrogen, gemini-4-neon, gemini-pro-orchestrator, gemini-pro-orchestrator-argon, gemini-pro-orchestrator-neon]
 family_rule:
   type: prefix
   prefix:
     verified: true
     map: {gemini-: Google, claude-: Anthropic}
 models_overrides:
-  gemini-4-argon:
-    name: Gemini 4 Argon (AGY bridge)
-    efforts: [low, medium, high]
-    default_effort: high
-    context_window: 1048576
-    max_tokens: 65536
-    input: [text, tools]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
-    route_weight: 0
   gemini-4-carbon:
     name: Gemini 4 Carbon (AGY)
-    efforts: [low, medium, high, 'off']
+    efforts: [low, medium, high]
     default_effort: high
     context_window: 1048576
     max_tokens: 65536

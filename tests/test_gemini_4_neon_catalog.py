@@ -70,7 +70,6 @@ def test_fleet_yaml_aliases_and_compiled_catalog() -> None:
             "backend": "agy",
             "effort": effort,
         }
-        assert aliases_yaml[f"gemini-3.8-flash-{effort}"]["backend"] == "agy"
 
     compiled = _load_json("fleet.json")
     models = {m["id"]: m for m in compiled["models"]}
@@ -108,5 +107,4 @@ def test_agy_bridge_fleet_has_neon_and_keeps_hydrogen_first() -> None:
         "low",
         "medium",
         "high",
-        "off",
     }

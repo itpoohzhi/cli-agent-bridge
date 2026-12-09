@@ -331,6 +331,18 @@ def _passthrough(
         if prepared == body.request
         else host.json.dumps(prepared, ensure_ascii=False).encode("utf-8")
     )
+    req_eff = body.request.get("reasoning_effort")
+    eff_eff = prepared.get("reasoning_effort")
+    if (
+        isinstance(req_eff, str)
+        and req_eff.strip()
+        and isinstance(eff_eff, str)
+        and eff_eff.strip()
+        and req_eff.strip().lower() != eff_eff.strip().lower()
+    ):
+        handler._passthrough_effort_clamp = (req_eff.strip(), eff_eff.strip())
+    else:
+        handler._passthrough_effort_clamp = None
     log_route(route, "passthrough")
     handler._serve_resilient(
         route.model["backend"],
