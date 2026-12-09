@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from core.lossless_ack_policy import ack_sliding_enabled
-from core.lossless_chunk_framing import iter_framed_ndjson_frames
+from core.lossless_chunk_framing import is_chunk_framing_enabled, iter_framed_ndjson_frames
 from core.lossless_chunker import ChunkLimitExceededError
 from core.lossless_contracts import LosslessLimits, LossReceipt, build_loss_receipt
 from core.lossless_delivery_policy import (
@@ -249,6 +249,7 @@ def deliver_chunked_prompt(
     guard: ProcessAdmissionGuard,
     *,
     options: ChunkDeliveryOptions | None = None,
+    tool_emulation: bool = False,
 ) -> ChunkDeliveryResult:
     """Deliver prompt_text as NDJSON frames; Phase A drains K = N - 1 ACKs."""
     opts = options if options else _default_options(limits)
@@ -256,7 +257,7 @@ def deliver_chunked_prompt(
     snap = SessionSnapshot(
         state=SessionState.INIT, active_epoch=opts.epoch, max_chunks=limits.max_chunks
     )
-    framing_on = os.environ.get(_FRAMING_ENV, "").strip().lower() in _TRUTHY
+    framing_on = is_chunk_framing_enabled()
     nonce = uuid.uuid4().hex[:12]
     cn = nonce if framing_on else None
     ctx = _DeliveryContext(raw_bytes, limits, guard, proc, [], opts, None, cn)
@@ -269,6 +270,7 @@ def deliver_chunked_prompt(
                 epoch=opts.epoch,
                 nonce=nonce,
                 framing_enabled=framing_on,
+                tool_emulation=tool_emulation,
             )
         )
         return _execute_delivery(ctx, snap, frames)

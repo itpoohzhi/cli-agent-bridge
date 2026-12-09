@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from core.context_overflow_wire import build_context_overflow_from_receipt
-from core.lossless_chunk_framing import iter_framed_ndjson_frames
+from core.lossless_chunk_framing import is_chunk_framing_enabled, iter_framed_ndjson_frames
 from core.lossless_chunker import ChunkLimitExceededError
 from core.lossless_contracts import LosslessLimits, LossReceipt, build_loss_receipt, resolve_lossless_limits
 from core.lossless_delivery_policy import lossless_owns_process
@@ -158,16 +158,18 @@ def ensure_prompt_fits_or_pass(
 def build_run_stdin_line(
     prompt: str, *, head_pruning_enabled: bool, ensure_fit_fn: Callable[[str], str],
     ndjson_user_line_fn: Callable[[str], str], config_path: Path,
+    tool_emulation: bool = False,
 ) -> str:
     """Build NDJSON stdin payload (single line in legacy or validated NDJSON sequence in lossless)."""
     limits = read_agy_lossless_limits(config_path)
     if limits.lossless_enabled:
         try:
-            framing_on = os.environ.get("AGY_BRIDGE_LOSSLESS_CHUNK_FRAMING_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
+            framing_on = is_chunk_framing_enabled()
             return "".join(
                 f.ndjson_bytes.decode("utf-8")
                 for f in iter_framed_ndjson_frames(
-                    prompt, safe_frame_bytes=limits.safe_frame_bytes, max_chunks=limits.max_chunks, framing_enabled=framing_on
+                    prompt, safe_frame_bytes=limits.safe_frame_bytes, max_chunks=limits.max_chunks,
+                    framing_enabled=framing_on, tool_emulation=tool_emulation,
                 )
             )
         except ChunkLimitExceededError as exc:
@@ -202,6 +204,7 @@ def prepare_run_lossless_state(
         stdin_payload = build_run_stdin_line(
             prompt, head_pruning_enabled=False, ensure_fit_fn=ensure_fit_fn,
             ndjson_user_line_fn=ndjson_user_line_fn, config_path=config_path,
+            tool_emulation=(str(getattr(run, "mode", "")).strip().lower() == "emulate"),
         )
     except BaseException:
         guard.release()
@@ -231,6 +234,7 @@ def feed_run_stdin_or_lossless(run: Any, legacy_feed_fn: Callable[[Any], None]) 
         try:
             res = deliver_chunked_prompt(
                 getattr(run, "proc"), getattr(run, "_lossless_prompt"), limits, guard, options=opts,
+                tool_emulation=(str(getattr(run, "mode", "")).strip().lower() == "emulate"),
             )
         except Exception as exc:
             res = finalize_delivery_exception(run, exc)

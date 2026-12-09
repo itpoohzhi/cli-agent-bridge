@@ -10,9 +10,6 @@ from core.fleet_compiler import compile_from_disk
 
 ROOT = Path(__file__).resolve().parents[1]
 AGY_MODELS = {
-    "gemini-3.8-flash",
-    "gemini-3.8-flash-agy",
-    "gemini-4-argon",
     "gemini-4-carbon",
     "gemini-4-hydrogen",
     "gemini-4-neon",

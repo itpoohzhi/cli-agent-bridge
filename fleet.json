@@ -132,101 +132,6 @@
       "backend": "agy",
       "effort": "high"
     },
-    "gemini-pro-orchestrator-low": {
-      "backend_id": "gemini-pro-orchestrator",
-      "backend": "agy",
-      "effort": "low"
-    },
-    "gemini-pro-orchestrator-medium": {
-      "backend_id": "gemini-pro-orchestrator",
-      "backend": "agy",
-      "effort": "medium"
-    },
-    "gemini-pro-orchestrator-high": {
-      "backend_id": "gemini-pro-orchestrator",
-      "backend": "agy",
-      "effort": "high"
-    },
-    "gemini-pro-orchestrator-argon-low": {
-      "backend_id": "gemini-pro-orchestrator-argon",
-      "backend": "agy",
-      "effort": "low"
-    },
-    "gemini-pro-orchestrator-argon-medium": {
-      "backend_id": "gemini-pro-orchestrator-argon",
-      "backend": "agy",
-      "effort": "medium"
-    },
-    "gemini-pro-orchestrator-argon-high": {
-      "backend_id": "gemini-pro-orchestrator-argon",
-      "backend": "agy",
-      "effort": "high"
-    },
-    "gemini-pro-orchestrator-neon-low": {
-      "backend_id": "gemini-pro-orchestrator-neon",
-      "backend": "agy",
-      "effort": "low"
-    },
-    "gemini-pro-orchestrator-neon-medium": {
-      "backend_id": "gemini-pro-orchestrator-neon",
-      "backend": "agy",
-      "effort": "medium"
-    },
-    "gemini-pro-orchestrator-neon-high": {
-      "backend_id": "gemini-pro-orchestrator-neon",
-      "backend": "agy",
-      "effort": "high"
-    },
-    "gemini-pro-orchestrator-neon-xhigh": {
-      "backend_id": "gemini-pro-orchestrator-neon",
-      "backend": "agy",
-      "effort": "xhigh"
-    },
-    "gemini-4-argon-low": {
-      "backend_id": "gemini-4-argon",
-      "backend": "agy",
-      "effort": "low"
-    },
-    "gemini-4-argon-medium": {
-      "backend_id": "gemini-4-argon",
-      "backend": "agy",
-      "effort": "medium"
-    },
-    "gemini-4-argon-high": {
-      "backend_id": "gemini-4-argon",
-      "backend": "agy",
-      "effort": "high"
-    },
-    "gemini-3.8-flash-low": {
-      "backend_id": "gemini-3.8-flash",
-      "backend": "agy",
-      "effort": "low"
-    },
-    "gemini-3.8-flash-agy-low": {
-      "backend_id": "gemini-3.8-flash-agy",
-      "backend": "agy",
-      "effort": "low"
-    },
-    "gemini-3.8-flash-medium": {
-      "backend_id": "gemini-3.8-flash",
-      "backend": "agy",
-      "effort": "medium"
-    },
-    "gemini-3.8-flash-agy-medium": {
-      "backend_id": "gemini-3.8-flash-agy",
-      "backend": "agy",
-      "effort": "medium"
-    },
-    "gemini-3.8-flash-high": {
-      "backend_id": "gemini-3.8-flash",
-      "backend": "agy",
-      "effort": "high"
-    },
-    "gemini-3.8-flash-agy-high": {
-      "backend_id": "gemini-3.8-flash-agy",
-      "backend": "agy",
-      "effort": "high"
-    },
     "claude-sonnet-5-5-low": {
       "backend_id": "claude-sonnet-5-5",
       "backend": "claude-p",
@@ -1676,34 +1581,13 @@
       }
     },
     {
-      "id": "gemini-4-argon",
-      "backend": "agy",
-      "name": "Gemini 4 Argon (AGY bridge)",
-      "efforts": [
-        "low",
-        "medium",
-        "high"
-      ],
-      "default_effort": "high",
-      "context_window": 1048576,
-      "max_tokens": 65536,
-      "input": [
-        "text",
-        "tools"
-      ],
-      "images": {
-        "status": "unverified"
-      }
-    },
-    {
       "id": "gemini-4-carbon",
       "backend": "agy",
       "name": "Gemini 4 Carbon (AGY)",
       "efforts": [
         "low",
         "medium",
-        "high",
-        "off"
+        "high"
       ],
       "default_effort": "high",
       "context_window": 1048576,

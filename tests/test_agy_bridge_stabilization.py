@@ -162,9 +162,9 @@ def test_job_registry_detach_cancels_toolless_immediately() -> None:
 def test_effort_contract_carbon_neon_hydrogen_and_no_default_override() -> None:
     agy_fleet = json.loads((ROOT / "bridges/agy-bridge/fleet.json").read_text(encoding="utf-8"))
     by_id = {m["id"]: m for m in agy_fleet["models"]}
-    assert "1.5.13" in agy_fleet["technical_ref"]["models_source"]
+    assert "1.5.27" in agy_fleet["technical_ref"]["models_source"]
     assert by_id["gemini-4-carbon"]["default_effort"] == "high"
-    assert set(by_id["gemini-4-carbon"]["efforts"]) == {"low", "medium", "high", "off"}
+    assert set(by_id["gemini-4-carbon"]["efforts"]) == {"low", "medium", "high"}
     assert by_id["gemini-4-neon"]["efforts"] == ["low", "medium", "high", "xhigh"]
     assert by_id["gemini-4-hydrogen"]["efforts"] == ["low", "medium", "high", "xhigh"]
     for model_id, req_eff, expected in (
@@ -172,10 +172,11 @@ def test_effort_contract_carbon_neon_hydrogen_and_no_default_override() -> None:
         ("gemini-4-neon", "medium", "medium"),
         ("gemini-4-hydrogen", "medium", "medium"),
         ("gemini-4-carbon", "high", "high"),
-        ("gemini-4-carbon", "off", "off"),
     ):
         dec = resolve_request_effort(req_eff, by_id[model_id], EFFORT_LEVELS)
         assert dec.error is None and dec.effort == expected
+    dec_off = resolve_request_effort("off", by_id["gemini-4-carbon"], EFFORT_LEVELS)
+    assert dec_off.error is not None
     root_fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
     root_models = {m["id"]: m for m in root_fleet["models"]}
     for model_id, alias_eff, explicit_eff, expected in (
