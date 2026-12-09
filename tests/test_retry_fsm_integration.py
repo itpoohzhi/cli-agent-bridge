@@ -134,3 +134,85 @@ def test_turn_started_initializes_retry_policy() -> None:
     assert len(_of_kind(effects, fsm.EffectKind.EMIT_TURN_ACK)) == 1
     state, _ = fsm.transition(state, _will_retry())
     assert state.retry_errors_seen == 1
+
+
+def test_warm_multiturn_rebinds_retry_policy_on_env_toggle(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(_FLAG, "1")
+    state = fsm.ProtocolState(
+        phase=fsm.ProtocolPhase.THREAD_READY,
+        epoch=_EPOCH,
+        next_request_id=7,
+        thread_id=_THREAD,
+        zero_canon=True,
+    )
+    start = fsm.ProtocolEvent(kind=fsm.EventKind.START_TURN, payload={"prompt": "hello", "zero_canon": True})
+    state, effects = fsm.transition(state, start)
+    assert state.phase is fsm.ProtocolPhase.TURN_ACTIVE
+    assert len(_of_kind(effects, fsm.EffectKind.SEND_FRAME)) == 1
+    first_policy = state.retry_policy
+    assert first_policy is not None
+    assert first_policy.max_will_retry_count == 2
+    state, _ = fsm.transition(state, _frame("turn/started", {"threadId": _THREAD, "turn": {"id": _TURN}}, epoch=state.epoch))
+    for expected_seen in (1, 2):
+        state, effects = fsm.transition(state, _will_retry(epoch=state.epoch))
+        assert state.phase is fsm.ProtocolPhase.TURN_ACTIVE
+        assert state.retry_errors_seen == expected_seen
+        assert state.retry_policy is first_policy
+        assert effects == ()
+    state, effects = fsm.transition(
+        state,
+        _frame("turn/completed", {"threadId": _THREAD, "turn": {"id": _TURN, "status": "completed"}}, epoch=state.epoch),
+    )
+    assert state.phase is fsm.ProtocolPhase.COMPLETED
+    assert state.thread_id == _THREAD
+    assert state.zero_canon is True
+    assert state.retry_errors_seen == 0
+    assert state.retry_policy is None
+    assert len(_of_kind(effects, fsm.EffectKind.EMIT_TERMINAL)) == 1
+
+    monkeypatch.setenv(_FLAG, "0")
+    previous_epoch = state.epoch
+    state, effects = fsm.transition(state, start)
+    assert state.phase is fsm.ProtocolPhase.TURN_ACTIVE
+    assert state.thread_id == _THREAD
+    assert state.zero_canon is True
+    assert state.epoch == previous_epoch + 1
+    assert len(_of_kind(effects, fsm.EffectKind.SEND_FRAME)) == 1
+    second_policy = state.retry_policy
+    assert second_policy is not None
+    assert second_policy is not first_policy
+    assert second_policy.max_will_retry_count == 3
+    state, _ = fsm.transition(
+        state,
+        _frame("turn/started", {"threadId": _THREAD, "turn": {"id": "turn-2"}}, epoch=state.epoch),
+    )
+    assert state.turn_id == "turn-2"
+    assert state.retry_policy is second_policy
+
+    monkeypatch.setenv(_FLAG, "1")
+    for expected_seen in (1, 2, 3):
+        state, effects = fsm.transition(
+            state,
+            _frame(
+                "error",
+                {"threadId": _THREAD, "turnId": "turn-2", "willRetry": True, "error": {"message": "upstream reconnect"}},
+                epoch=state.epoch,
+            ),
+        )
+        assert state.phase is fsm.ProtocolPhase.TURN_ACTIVE
+        assert state.retry_errors_seen == expected_seen
+        assert state.retry_policy is second_policy
+        assert effects == ()
+    state, effects = fsm.transition(
+        state,
+        _frame(
+            "error",
+            {"threadId": _THREAD, "turnId": "turn-2", "willRetry": True, "error": {"message": "upstream reconnect"}},
+            epoch=state.epoch,
+        ),
+    )
+    assert state.phase is fsm.ProtocolPhase.FAILED
+    assert state.retry_policy is None
+    assert state.error_code == "resident_protocol_failed"
+    assert "willRetry limit 3 exceeded" in (state.error_message or "")
+    assert len(_of_kind(effects, fsm.EffectKind.EMIT_ERROR)) == 1

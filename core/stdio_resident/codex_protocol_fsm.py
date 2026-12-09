@@ -95,12 +95,12 @@ def _rpc(method: str, params: JsonMap, rid: int | None = None) -> ProtocolEffect
 
 
 def _fail(s: ProtocolState, code: str, msg: str) -> TransitionResult:
-    nxt = replace(s, phase=ProtocolPhase.FAILED, pending_request_id=None, interrupt_request_id=None, error_code=code, error_message=msg, retry_errors_seen=0)
+    nxt = replace(s, phase=ProtocolPhase.FAILED, pending_request_id=None, interrupt_request_id=None, error_code=code, error_message=msg, retry_errors_seen=0, retry_policy=None)
     return nxt, (ProtocolEffect(EffectKind.EMIT_ERROR, {"code": code, "message": msg}),)
 
 
 def _term(s: ProtocolState, phase: ProtocolPhase, status: str, bump: bool = False) -> TransitionResult:
-    nxt = replace(s, phase=phase, epoch=s.epoch + int(bump), pending_request_id=None, interrupt_request_id=None, retry_errors_seen=0)
+    nxt = replace(s, phase=phase, epoch=s.epoch + int(bump), pending_request_id=None, interrupt_request_id=None, retry_errors_seen=0, retry_policy=None)
     return nxt, (ProtocolEffect(EffectKind.EMIT_TERMINAL, {"status": status, "thread_id": s.thread_id, "turn_id": s.turn_id}),)
 
 
@@ -171,7 +171,7 @@ def _start_turn(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
         params["serviceTier"] = wire_tier
     if zc or st:
         params["approvalPolicy"], params["sandboxPolicy"] = "never", {"type": "readOnly", "networkAccess": False}
-    policy = s.retry_policy if s.retry_policy is not None else rle.load_retry_policy_snapshot(zero_canon=zc)
+    policy = rle.load_retry_policy_snapshot(zero_canon=zc)
     nxt = replace(s, phase=ProtocolPhase.TURN_ACTIVE, epoch=s.epoch + 1, pending_request_id=rid, interrupt_request_id=None, next_request_id=rid + 1, turn_id=None, zero_canon=zc, suppress_tools=st, requested_model=model, requested_effort=effort, requested_service_tier=next_tier, error_code=None, error_message=None, retry_errors_seen=0, retry_policy=policy)
     return nxt, (_rpc("turn/start", params, rid),)
 
@@ -274,8 +274,8 @@ def _on_turn_notification(s: ProtocolState, method: str, p: JsonMap) -> Transiti
             policy = s.retry_policy if s.retry_policy is not None else rle.load_retry_policy_snapshot(zero_canon=s.zero_canon)
             dec = rs.on_will_retry(rs.ReconnectState(seen=s.retry_errors_seen, terminal=s.phase in _TERMINAL_PHASES, thread_id=s.thread_id, turn_id=s.turn_id, epoch=s.epoch), policy, thread_id=s.thread_id, turn_id=s.turn_id, epoch=s.epoch)
             if dec.should_fail:
-                return _fail(replace(s, retry_errors_seen=dec.state.seen), "resident_protocol_failed", f"{_err(p.get('error'), 'upstream err')} (willRetry limit {policy.max_will_retry_count} exceeded)")
-            return replace(s, retry_errors_seen=dec.state.seen), ()
+                return _fail(replace(s, retry_errors_seen=dec.state.seen, retry_policy=policy), "resident_protocol_failed", f"{_err(p.get('error'), 'upstream err')} (willRetry limit {policy.max_will_retry_count} exceeded)")
+            return replace(s, retry_errors_seen=dec.state.seen, retry_policy=policy), ()
         return _fail(s, "resident_protocol_failed", _err(p.get("error"), "upstream err"))
     return s, ()
 
