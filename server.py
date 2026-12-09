@@ -90,6 +90,8 @@ from tools.receipt_schema import (  # noqa: E402,F401
     validate_receipt_components,
 )
 from core import exec_profile_host  # noqa: E402
+from core.sq_cache_lock import LockedCacheMirror  # noqa: E402
+from core.sq_composition import get_runtime as get_sq_runtime  # noqa: E402
 from core import canon_seen_guard as _canon_guard  # noqa: E402
 from core.canon_seen_guard import CanonPersistCfg, CanonPersistError  # noqa: E402
 from core.http_accept import AdmissionBudget, ConnectionTracker, apply_connection_phase_timeout, configure_accepted_socket, emit_legacy_knob_warning, send_overloaded_503  # noqa: E402
@@ -1541,9 +1543,7 @@ def _auth_ok(handler: BaseHTTPRequestHandler) -> bool:
 
 
 # Исходы хода, не связанные со здоровьем бэкенда (ADR-0020 §2.А): брейкеру нейтральны.
-_RESILIENCE_NEUTRAL_STATES = frozenset(
-    {"queue_timeout", "spool_error", "persist_error", "delivery_budget", "client_gone"}
-)
+_RESILIENCE_NEUTRAL_STATES = frozenset({"queue_timeout", "spool_error", "persist_error", "delivery_budget", "client_gone"})
 _CHAT_PATHS = ("/v1/chat/completions", "/chat/completions")
 _LOOPBACK_PEERS = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
@@ -1551,17 +1551,11 @@ _LOOPBACK_PEERS = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 def _base_quota_model(model: str) -> str:
     return re.sub(r"-(?:minimal|low|medium|high|xhigh|max)$", "", model)
 
-
 class QuotaCircuitBreakerCache:
     """Thread-safe quota deadlines, persisted best-effort using wall-clock time."""
-
     def __init__(self, path: Path | None = None) -> None:
-        self.path = Path(
-            path
-            or os.environ.get(
-                "BRIDGE_QUOTA_CACHE_PATH", "/tmp/cli-agent-bridge-429-cache.json"
-            )
-        )
+        self.path = Path(path or os.environ.get(
+            "BRIDGE_QUOTA_CACHE_PATH", "/tmp/cli-agent-bridge-429-cache.json"))
         self.lock = threading.Lock()
         self.entries: dict[str, dict] = {}
         self._file_sig: tuple[int, int] | None = None
@@ -1569,7 +1563,6 @@ class QuotaCircuitBreakerCache:
             self._load()
         except (OSError, ValueError, UnicodeDecodeError):
             pass
-
     def _load(self) -> None:
         try:
             st = self.path.stat()
@@ -1584,49 +1577,61 @@ class QuotaCircuitBreakerCache:
                     if isinstance(entry, dict):
                         expires = float(entry.get("expires_at", 0))
                         if math.isfinite(expires) and expires > now:
-                            entries[str(model)] = {
-                                "expires_at": expires,
-                                "reason": str(entry.get("reason", "429_quota")),
-                            }
+                            entries[str(model)] = dict(entry, expires_at=expires,
+                                                       reason=str(entry.get("reason", "429_quota")))
             self.entries, self._file_sig = entries, signature
         except FileNotFoundError:
-            self.entries, self._file_sig = {}, None
+            if self._file_sig is not None:
+                self.entries, self._file_sig = {}, None
         except (OSError, ValueError, UnicodeDecodeError, TypeError):
             pass
-
-    def _save(self) -> None:
-        now = time.time()
-        self.entries = {
-            key: entry
-            for key, entry in self.entries.items()
-            if entry["expires_at"] > now
-        }
+    def _save(self, updates: dict[str, dict] | None = None, *, remove: str | None = None, clear: bool = False) -> None:
         temporary = None
         try:
             import tempfile
-
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=self.path.parent,
-                prefix=self.path.name + ".",
-                delete=False,
-            ) as stream:
-                temporary = stream.name
-                json.dump(self.entries, stream)
-                stream.flush()
-                st = os.fstat(stream.fileno())
-            os.replace(temporary, self.path)
-            self._file_sig = (st.st_mtime_ns, st.st_size)
-        except (OSError, ValueError):
+            with LockedCacheMirror(self.path)._locked():
+                try:
+                    entries = json.loads(self.path.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    entries = {}
+                if not isinstance(entries, dict):
+                    return
+                now = time.time()
+                if clear:
+                    entries = {}
+                for key, entry in (self.entries if updates is None else updates).items():
+                    previous = entries.get(key, {})
+                    previous = previous if isinstance(previous, dict) else {}
+                    old = previous.get("expires_at", 0)
+                    if entry.get("reason") == previous.get("reason") == "quarantine_v2":
+                        old = 0
+                    entries[key] = dict(entry, expires_at=max(old, entry["expires_at"]))
+                if remove is not None:
+                    entries.pop(remove, None)
+                entries = {key: entry for key, entry in entries.items()
+                           if not isinstance(entry, dict) or "expires_at" not in entry or entry["expires_at"] > now}
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
+                                                 prefix=self.path.name + ".", delete=False) as stream:
+                    temporary = stream.name
+                    json.dump(entries, stream)
+                    stream.flush()
+                os.replace(temporary, self.path)
+                self._file_sig = None
+                self._load()
+        except (OSError, ValueError, TypeError):
             pass
         finally:
             if temporary is not None:
                 try:
-                    os.unlink(temporary)
+                    Path(temporary).unlink(missing_ok=True)
                 except OSError:
                     pass
-
+    def clear(self) -> None:
+        with self.lock:
+            self._save({}, clear=True)
+    def remove(self, key: str) -> None:
+        with self.lock:
+            self._save({}, remove=key)
     def record_429(
         self, model_id: str, ttl_s: float = 1800.0, reason: str = "429_quota"
     ) -> None:
@@ -1634,42 +1639,32 @@ class QuotaCircuitBreakerCache:
             ttl_s = 1800.0
         expires = time.time() + max(0.0, ttl_s)
         with self.lock:
-            try:
-                self._load()
-            except (OSError, ValueError, UnicodeDecodeError):
-                pass
-            for key in {model_id, _base_quota_model(model_id)}:
-                previous = self.entries.get(key, {})
-                old = 0 if reason == previous.get("reason") == "quarantine_v2" else previous.get("expires_at", 0)
-                self.entries[key] = {"expires_at": max(old, expires), "reason": reason}
-            self._save()
-
+            updates = {key: {"expires_at": expires, "reason": reason}
+                       for key in {model_id, _base_quota_model(model_id)}}
+            for key, entry in updates.items():
+                old = self.entries.get(key, {})
+                self.entries[key] = dict(entry, expires_at=max(0 if reason == old.get("reason") == "quarantine_v2" else old.get("expires_at", 0), expires))
+            self._save(updates)
     def is_blocked(self, model_id: str) -> bool:
         with self.lock:
+            self._load()
             now = time.time()
             return any(
                 self.entries.get(key, {}).get("expires_at", 0) > now
                 for key in {model_id, _base_quota_model(model_id)}
             )
-
-
 _QUOTA_CB_CACHE = QuotaCircuitBreakerCache()
-
 
 class ModelNotesFilter(_NotesFilterBase):
     def __init__(self, path: Path | None = None, ttl_s: float | None = None) -> None:
         super().__init__(path, ttl_s, quota_check=lambda m: _QUOTA_CB_CACHE.is_blocked(m), transport_resolver=lambda m: getattr(getattr(BACKENDS, "adapter_for_model", lambda _m: None)(m), "id", None))
-
 
 _MODEL_NOTES_FILTER = ModelNotesFilter()
 _PENALTY_TRACKER = LazyBridgeTracker(get_penalty_tracker, lambda: globals().get("BACKENDS"))
 
 # Нейтральные к здоровью бэкенда исходы passthrough: таймаут шага модели и оборванный
 # стрим одного хода не означают недоступность апстрима, поэтому брейкер не штрафуется.
-_PASSTHROUGH_NEUTRAL_ERROR_TYPES = frozenset(
-    {"upstream_timeout", "upstream_incomplete_stream", "client_gone"}
-)
-
+_PASSTHROUGH_NEUTRAL_ERROR_TYPES = frozenset({"upstream_timeout", "upstream_incomplete_stream", "client_gone"})
 
 _DEFAULT_PASSTHROUGH_ERROR_CAPTURE_BYTES = 8192
 _MAX_PASSTHROUGH_ERROR_CAPTURE_BYTES = 65536
@@ -7616,10 +7611,15 @@ def main() -> None:
         f"queue_timeout={QUEUE_TIMEOUT_S}s timeout={TIMEOUT_S}s keepalive={KEEPALIVE_S}s"
     )
     print(f"[{cli_label('bridge')}] listening on http://{HOST}:{PORT}/v1", flush=True)
+    sq_runtime = get_sq_runtime()
+    if sq_runtime.is_enabled():
+        sq_runtime.mirror = LockedCacheMirror(_QUOTA_CB_CACHE.path, sq_runtime.mirror.max_keys)
+        sq_runtime.start()
     try:
         server.serve_forever()
     finally:
         server.server_close()
+        sq_runtime.stop()
         if LIFECYCLE.is_draining():
             LIFECYCLE.drain_completed.wait()
 
