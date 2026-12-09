@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TypeAlias, cast
 from core import exec_profile_codex_wire as codex_wire
-from core.stdio_resident import codex_service_tier as cst, rate_limit_env as rle
+from core.stdio_resident import codex_service_tier as cst, rate_limit_env as rle, retry_strategy as rs
 
 JsonMap: TypeAlias = Mapping[str, object]
 
@@ -63,6 +63,7 @@ class ProtocolState:
     error_message: str | None = None
     pending_utf8: bytes = b""
     retry_errors_seen: int = 0
+    retry_policy: rs.RetryPolicySnapshot | None = None
     requested_service_tier: str | None = None
     actual_service_tier: str | None = None
     exec_plan: codex_wire.ExecPlan | None = None
@@ -75,6 +76,7 @@ _CmdHandler: TypeAlias = Callable[[ProtocolState, ProtocolEvent], TransitionResu
 _DELTAS: Mapping[str, str] = {"item/agentMessage/delta": "content", "item/reasoning/textDelta": "reasoning", "item/reasoning/summaryTextDelta": "reasoning_summary"}
 _THREAD_PHASES = frozenset((ProtocolPhase.INITIALIZED, ProtocolPhase.THREAD_READY, ProtocolPhase.COMPLETED, ProtocolPhase.CANCELLED))
 _TURN_PHASES = frozenset((ProtocolPhase.THREAD_READY, ProtocolPhase.COMPLETED, ProtocolPhase.CANCELLED))
+_TERMINAL_PHASES = frozenset((ProtocolPhase.FAILED, ProtocolPhase.COMPLETED, ProtocolPhase.CANCELLED))
 
 
 def _as_map(val: object) -> JsonMap | None:
@@ -144,11 +146,7 @@ def _start_thread(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
         params["developerInstructions"] = dev_inst
     if zc or st:
         params["sandbox"], params["approvalPolicy"] = "read-only", "never"
-    nxt = ProtocolState(
-        phase=ProtocolPhase.THREAD_STARTING, epoch=s.epoch + 1, next_request_id=rid + 1, pending_request_id=rid,
-        zero_canon=zc, suppress_tools=st, requested_model=model, requested_service_tier=service_tier,
-        user_agent=s.user_agent, pending_utf8=s.pending_utf8,
-    )
+    nxt = ProtocolState(phase=ProtocolPhase.THREAD_STARTING, epoch=s.epoch + 1, next_request_id=rid + 1, pending_request_id=rid, zero_canon=zc, suppress_tools=st, requested_model=model, requested_service_tier=service_tier, user_agent=s.user_agent, pending_utf8=s.pending_utf8)
     return nxt, (_rpc("thread/start", params, rid),)
 
 
@@ -163,16 +161,7 @@ def _start_turn(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
     items: list[object] = list(cast(list[object], raw_in)) if isinstance(raw_in, list) else [{"type": "text", "text": str(p.get("prompt", ""))}]
     model, effort = _str(p.get("model")) or s.requested_model, _str(p.get("effort")) or s.requested_effort
     raw_tier = p.get("service_tier") if p.get("service_tier") is not None else p.get("serviceTier")
-    wire_tier, next_tier = cst.resolve_turn_wire_tier_with_flag(
-        raw_tier,
-        s.requested_service_tier,
-        cst.TurnWireTierRequest(
-            model=model,
-            current_model=s.requested_model,
-            policy_resolved=bool(p.get("service_tier_resolved", False)),
-            flag_state=event.flag_state,
-        ),
-    )
+    wire_tier, next_tier = cst.resolve_turn_wire_tier_with_flag(raw_tier, s.requested_service_tier, cst.TurnWireTierRequest(model=model, current_model=s.requested_model, policy_resolved=bool(p.get("service_tier_resolved", False)), flag_state=event.flag_state))
     params: dict[str, object] = {"threadId": s.thread_id, "input": items}
     if model is not None:
         params["model"] = model
@@ -182,11 +171,8 @@ def _start_turn(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
         params["serviceTier"] = wire_tier
     if zc or st:
         params["approvalPolicy"], params["sandboxPolicy"] = "never", {"type": "readOnly", "networkAccess": False}
-    nxt = replace(
-        s, phase=ProtocolPhase.TURN_ACTIVE, epoch=s.epoch + 1, pending_request_id=rid, interrupt_request_id=None,
-        next_request_id=rid + 1, turn_id=None, zero_canon=zc, suppress_tools=st, requested_model=model,
-        requested_effort=effort, requested_service_tier=next_tier, error_code=None, error_message=None, retry_errors_seen=0,
-    )
+    policy = s.retry_policy if s.retry_policy is not None else rle.load_retry_policy_snapshot(zero_canon=zc)
+    nxt = replace(s, phase=ProtocolPhase.TURN_ACTIVE, epoch=s.epoch + 1, pending_request_id=rid, interrupt_request_id=None, next_request_id=rid + 1, turn_id=None, zero_canon=zc, suppress_tools=st, requested_model=model, requested_effort=effort, requested_service_tier=next_tier, error_code=None, error_message=None, retry_errors_seen=0, retry_policy=policy)
     return nxt, (_rpc("turn/start", params, rid),)
 
 
@@ -220,11 +206,7 @@ def _on_handshake_frame(s: ProtocolState, frame: JsonMap) -> TransitionResult:
     tid = _extract_id(res, "thread", "threadId")
     if tid is None:
         return _fail(s, "resident_protocol_failed", "thread/start missing threadId")
-    nxt = replace(
-        s, phase=ProtocolPhase.THREAD_READY, pending_request_id=None, thread_id=tid,
-        actual_model=_str(res.get("model")), actual_effort=_str(res.get("reasoningEffort")),
-        actual_service_tier=_str(res.get("serviceTier")),
-    )
+    nxt = replace(s, phase=ProtocolPhase.THREAD_READY, pending_request_id=None, thread_id=tid, actual_model=_str(res.get("model")), actual_effort=_str(res.get("reasoningEffort")), actual_service_tier=_str(res.get("serviceTier")))
     return nxt, ()
 
 
@@ -264,14 +246,16 @@ def _on_delta(s: ProtocolState, channel: str, p: JsonMap) -> TransitionResult:
     delta = p.get("delta")
     if s.turn_id is None or p.get("threadId") != s.thread_id or p.get("turnId") != s.turn_id or not isinstance(delta, str):
         return s, ()
+    dec = rs.on_useful_progress(rs.ReconnectState(seen=s.retry_errors_seen, terminal=s.phase in _TERMINAL_PHASES, thread_id=s.thread_id, turn_id=s.turn_id, epoch=s.epoch), thread_id=s.thread_id, turn_id=s.turn_id, epoch=s.epoch)
     data: dict[str, object] = {"channel": channel, "delta": delta, "item_id": str(p.get("itemId", "")), "thread_id": s.thread_id, "turn_id": s.turn_id}
-    return s, (ProtocolEffect(EffectKind.EMIT_DELTA, data),)
+    return replace(s, retry_errors_seen=dec.state.seen), (ProtocolEffect(EffectKind.EMIT_DELTA, data),)
 
 
 def _on_turn_started(s: ProtocolState, p: JsonMap) -> TransitionResult:
     tid = _extract_id(p, "turn", "turnId")
     if p.get("threadId") == s.thread_id and s.turn_id is None and tid is not None:
-        return replace(s, turn_id=tid), (ProtocolEffect(EffectKind.EMIT_TURN_ACK, {"thread_id": s.thread_id, "turn_id": tid}),)
+        policy = s.retry_policy if s.retry_policy is not None else rle.load_retry_policy_snapshot(zero_canon=s.zero_canon)
+        return replace(s, turn_id=tid, retry_policy=policy), (ProtocolEffect(EffectKind.EMIT_TURN_ACK, {"thread_id": s.thread_id, "turn_id": tid}),)
     return s, ()
 
 
@@ -287,12 +271,11 @@ def _on_turn_notification(s: ProtocolState, method: str, p: JsonMap) -> Transiti
         if p.get("threadId") not in (None, s.thread_id):
             return s, ()
         if p.get("willRetry") is True and rle.ignore_retry(p.get("error")):
-            seen = s.retry_errors_seen + 1
-            max_retries = rle.will_retry_max_count()
-            if max_retries > 0 and seen > max_retries:
-                msg = _err(p.get("error"), "upstream err")
-                return _fail(s, "resident_protocol_failed", f"{msg} (willRetry limit {max_retries} exceeded)")
-            return replace(s, retry_errors_seen=seen), ()
+            policy = s.retry_policy if s.retry_policy is not None else rle.load_retry_policy_snapshot(zero_canon=s.zero_canon)
+            dec = rs.on_will_retry(rs.ReconnectState(seen=s.retry_errors_seen, terminal=s.phase in _TERMINAL_PHASES, thread_id=s.thread_id, turn_id=s.turn_id, epoch=s.epoch), policy, thread_id=s.thread_id, turn_id=s.turn_id, epoch=s.epoch)
+            if dec.should_fail:
+                return _fail(replace(s, retry_errors_seen=dec.state.seen), "resident_protocol_failed", f"{_err(p.get('error'), 'upstream err')} (willRetry limit {policy.max_will_retry_count} exceeded)")
+            return replace(s, retry_errors_seen=dec.state.seen), ()
         return _fail(s, "resident_protocol_failed", _err(p.get("error"), "upstream err"))
     return s, ()
 

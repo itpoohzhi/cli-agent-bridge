@@ -277,3 +277,55 @@ def test_overload_signal_marker_retry_and_spoof_resistance(monkeypatch: pytest.M
     assert "[reshttp" not in spoof
     resp = build_turn_error(RuntimeError(spoof))
     assert resp.status == 502 and resp.headers == {}
+
+
+def _clear_retry_policy_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        rle.ZC_RECONNECT_FAST_FAIL_ENV,
+        rle.ZC_WILL_RETRY_MAX_COUNT_ENV,
+        rle.WILL_RETRY_MAX_COUNT_ENV,
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_w08_zc_reconnect_fast_fail_defaults_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_retry_policy_env(monkeypatch)
+    assert rle.zc_reconnect_fast_fail_enabled() is False
+    snap = rle.load_retry_policy_snapshot(zero_canon=True)
+    assert snap.enabled is False
+    assert snap.max_will_retry_count == 3
+    assert snap.policy_revision == "baseline"
+    assert snap.standard_profile_parity is True
+
+
+def test_w08_zc_reconnect_fast_fail_enabled_for_zero_canon(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_retry_policy_env(monkeypatch)
+    monkeypatch.setenv(rle.ZC_RECONNECT_FAST_FAIL_ENV, "1")
+    assert rle.zc_reconnect_fast_fail_enabled() is True
+    snap = rle.load_retry_policy_snapshot(zero_canon=True)
+    assert snap.enabled is True
+    assert snap.max_will_retry_count == 2
+    assert snap.policy_revision == "zc-fast-fail-v1"
+    assert snap.standard_profile_parity is True
+
+    override = rle.load_retry_policy_snapshot(
+        zero_canon=True,
+        environ={
+            rle.ZC_RECONNECT_FAST_FAIL_ENV: "1",
+            rle.ZC_WILL_RETRY_MAX_COUNT_ENV: "1",
+        },
+    )
+    assert override.enabled is True
+    assert override.max_will_retry_count == 1
+    assert override.policy_revision == "zc-fast-fail-v1"
+    assert override.standard_profile_parity is True
+
+
+def test_w08_zc_reconnect_fast_fail_standard_profile_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_retry_policy_env(monkeypatch)
+    monkeypatch.setenv(rle.ZC_RECONNECT_FAST_FAIL_ENV, "1")
+    snap = rle.load_retry_policy_snapshot(zero_canon=False)
+    assert snap.enabled is False
+    assert snap.max_will_retry_count == 3
+    assert snap.policy_revision == "baseline"
+    assert snap.standard_profile_parity is True
