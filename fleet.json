@@ -2315,6 +2315,26 @@
       }
     },
     {
+      "id": "subq-savant-1.4-free",
+      "backend": "quotio-opencode-go",
+      "name": "SubQ Savant 1.4 Free (Quotio OpenCode Go)",
+      "efforts": [
+        "off",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": "high",
+      "context_window": 4194304,
+      "max_tokens": 262144,
+      "images": {
+        "cli_registry": "explicit_supported",
+        "status": "unverified"
+      }
+    },
+    {
       "id": "claude-sonnet-5-5-droid",
       "backend": "droid",
       "name": "Claude Sonnet 5.5 (Droid bridge)",

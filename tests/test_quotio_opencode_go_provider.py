@@ -28,7 +28,8 @@ from tests.unit._passthrough_tool_sink import _CollectSink, _MemorySocket
 ROOT = Path(__file__).resolve().parents[1]
 PROVIDER = "quotio-opencode-go"
 BASE_URL = "http://127.0.0.1:8317/v1"
-MODELS = ("minimax-m4", "step-5")
+MODELS = ("minimax-m4", "step-5", "subq-savant-1.4-free")
+QODER_SHARED_MODELS = ("minimax-m4", "step-5")
 USAGE = {
     "prompt_tokens": 4150,
     "completion_tokens": 80,
@@ -74,7 +75,8 @@ def test_manifest_contract(manifest: dict[str, Any]) -> None:
     assert manifest["limits"] == {"max_concurrent": 20, "quota_group": PROVIDER, "timeout_s": 600}
     assert manifest["discovery"] == {"method": "static", "static": list(MODELS)}
     assert manifest["family_rule"] == {
-        "type": "exact_map", "exact_map": {"minimax-m4": "MiniMax", "step-5": "StepFun"},
+        "type": "exact_map",
+        "exact_map": {"minimax-m4": "MiniMax", "step-5": "StepFun", "subq-savant-1.4-free": "SubQ"},
     }
     assert manifest["failover"] == {
         "statuses": [402, 403, 429, 503],
@@ -105,19 +107,22 @@ def test_transport_contract(manifest: dict[str, Any]) -> None:
     }
 
 
-@pytest.mark.parametrize(("model", "name", "efforts", "max_tokens"), [
-    ("minimax-m4", "MiniMax 4", ["low", "medium", "high", "xhigh", "max"], 262144),
-    ("step-5", "Step 5", ["off", "low", "medium", "high", "max"], 65536),
+@pytest.mark.parametrize(("model", "name", "efforts", "max_tokens", "context_window"), [
+    ("minimax-m4", "MiniMax 4", ["low", "medium", "high", "xhigh", "max"], 262144, 1000000),
+    ("step-5", "Step 5", ["off", "low", "medium", "high", "max"], 65536, 1000000),
+    ("subq-savant-1.4-free", "SubQ Savant 1.4 Free",
+     ["off", "low", "medium", "high", "xhigh", "max"], 262144, 4194304),
 ])
 def test_model_contract(
-    manifest: dict[str, Any], model: str, name: str, efforts: list[str], max_tokens: int,
+    manifest: dict[str, Any], model: str, name: str, efforts: list[str],
+    max_tokens: int, context_window: int,
 ) -> None:
     assert set(manifest["models_overrides"]) == set(MODELS)
     assert manifest["models_overrides"][model] == {
         "name": f"{name} (Quotio OpenCode Go)",
         "efforts": efforts,
         "default_effort": "high",
-        "context_window": 1000000,
+        "context_window": context_window,
         "max_tokens": max_tokens,
         "input": ["text"],
         "images": {"cli_registry": "explicit_supported", "status": "unverified", "method": None, "proof": None},
@@ -128,11 +133,11 @@ def test_qoder_weights() -> None:
     qoder = _manifest("qoder-acp")
     assert qoder["routing"] == {"weight": 100}
     assert qoder["models_overrides"]["qwen4-max"]["route_weight"] == 0
-    for model in MODELS:
+    for model in QODER_SHARED_MODELS:
         assert qoder["models_overrides"][model]["route_weight"] == 50
 
 
-@pytest.mark.parametrize("model_id", MODELS)
+@pytest.mark.parametrize("model_id", QODER_SHARED_MODELS)
 def test_compiled_routes(fleet: dict[str, Any], manifest: dict[str, Any], model_id: str) -> None:
     model = next(m for m in fleet["models"] if m["id"] == model_id)
     assert model["backend"] == "qoder-acp"
@@ -145,6 +150,25 @@ def test_compiled_routes(fleet: dict[str, Any], manifest: dict[str, Any], model_
     assert backend["base_url"] == BASE_URL
     assert backend["max_concurrent"] == 20
     assert backend["params"] == manifest["params"]
+
+
+def test_subq_compiled_route(fleet: dict[str, Any]) -> None:
+    model = next(m for m in fleet["models"] if m["id"] == "subq-savant-1.4-free")
+    assert model["backend"] == PROVIDER
+    assert model["context_window"] == 4194304
+    assert model["max_tokens"] == 262144
+    assert model["efforts"] == ["off", "low", "medium", "high", "xhigh", "max"]
+    assert model["default_effort"] == "high"
+    if "owned_by" in model:
+        assert model["owned_by"] == PROVIDER
+    assert PROVIDER in fleet["backends"]
+    # With a single backend, fleet_compile.py does not emit a `routing` key.
+    if "routing" in model:
+        routes = [r for r in model["routing"]["routes"] if r["backend"] == PROVIDER]
+        assert len(routes) == 1
+        route = routes[0]
+        assert route["priority"] == 22
+        assert route["weight"] == 50
 
 
 def test_compiled_api_key_ref(fleet: dict[str, Any]) -> None:
@@ -198,17 +222,18 @@ def test_telemetry_topology() -> None:
     assert len(matches) == 1 and matches[0]["port"] == 8317
 
 
-def test_step_off_patch(fleet: dict[str, Any]) -> None:
+@pytest.mark.parametrize("model", ["step-5", "subq-savant-1.4-free"])
+def test_step_off_patch(fleet: dict[str, Any], model: str) -> None:
     adapter = PassthroughAdapter(PROVIDER, _config(fleet), lambda: {})
     try:
         assert effort.resolve_provider_off_patch(adapter, PROVIDER) == {"reasoning_effort": "none"}
         prepared: dict[str, Any] = {
-            "model": "step-5", "reasoning_effort": "high", "thinking": {"type": "disabled"},
+            "model": model, "reasoning_effort": "high", "thinking": {"type": "disabled"},
         }
         result = effort.apply_prepared_off_patch(
             prepared, {"reasoning_effort": "off"}, None, adapter, PROVIDER,
         )
-        assert result == {"model": "step-5", "reasoning_effort": "none"}
+        assert result == {"model": model, "reasoning_effort": "none"}
         assert prepared["reasoning_effort"] == "high"
     finally:
         adapter.shutdown()
