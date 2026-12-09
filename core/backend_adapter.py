@@ -17,15 +17,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import (
-    Any,
-    Callable,
-    Literal,
-    Mapping,
-    NamedTuple,
-    Optional,
-    Sequence,
-    cast,
-    get_type_hints,
+    Any, Callable, Literal, Mapping, NamedTuple, Optional, Sequence, cast, get_type_hints,
 )
 from core import backend_routing_models as _routing_models
 from core import url_origin_policy as _origin_policy
@@ -34,6 +26,7 @@ from core.effort_policy import EFFORT_LEVELS as _RANKED_EFFORT_LEVELS
 from core.stdio_resident.parallel_reap import map_parallel
 from core.route_attempts import ALLOWED_FAILOVER_STATUSES
 from core.routing_contract import FleetViolation as FleetViolation
+from core.sq_types import Outcome, PairKey
 
 # Версия контракта: адаптер обязан подтверждать её в qualify() (несовпадение = модели недоступны).
 ADAPTER_API = 1
@@ -798,6 +791,12 @@ class AdapterRegistry:
         self._catalog_source: Callable[[], Mapping[str, Any]] | None = None
         self._lock = threading.Lock()
         self._spi_v2_breaker: Any = None
+
+    def notify_sq_outcome(self, pair: PairKey, outcome: Outcome) -> None:
+        from core.sq_composition import get_runtime
+        runtime = get_runtime()
+        if runtime.is_enabled():
+            runtime.record_outcome(pair, outcome)
 
     @property
     def spi_v2_breaker(self) -> Any:

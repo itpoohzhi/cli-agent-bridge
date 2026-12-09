@@ -1,14 +1,14 @@
+# pyright: reportImportCycles=false
 """Разрешение модели и ограничений POST без исполнения транспорта."""
-
 from __future__ import annotations
 
 import hmac
 import os
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any
+from typing import Any, cast
 
 from core import zero_canon_routing as _zcr
 from core.http_post_context import PostRequestContext
@@ -110,6 +110,10 @@ def _internal_allowed(route: PostRoute, requested_id: str) -> bool:
 
 
 def _penalty_allowed(route: PostRoute, requested_id: str) -> bool:
+    from core.sq_composition import get_runtime
+    runtime = get_runtime()
+    if runtime.is_enabled() and not runtime.decide_route(route.model_id, route.ingress.provider_id or "bridge").allow:
+        return route.reject(503, "model_penalized", f"Model '{requested_id}' is temporarily quarantined")
     tracker, model_key = route.host._PENALTY_TRACKER, route.model_id.strip().lower()
     stat = tracker.get_model_status(model_key)
     if not stat["is_penalized"] or allow_probe_for_request(tracker, model_key, stat, current_request_id.get(None)):
@@ -230,7 +234,7 @@ def _lookup_backend(backends: Any, name: str | None) -> Any:
     return getattr(backends, "get", lambda _n: None)(name) if isinstance(name, str) and backends is not None else None
 
 
-def _backend_configs(host: Any) -> dict[str, Mapping[str, Any]]:
+def _backend_configs(host: Any) -> Mapping[str, Mapping[str, Any]]:
     return _zcr.backend_configs(host)
 
 
@@ -246,7 +250,7 @@ def _selected_backend_in_provider_scope(route: PostRoute, kept: list[Any] | None
     scopes = getattr(route.host, "PROVIDER_SCOPES", None)
     allowed = scopes.get(pid) if isinstance(scopes, Mapping) else None
     if allowed is not None:
-        allowed_owners = (allowed,) if isinstance(allowed, str) else tuple(allowed)
+        allowed_owners = (allowed,) if isinstance(allowed, str) else tuple(cast(Iterable[str], allowed))
         backends = getattr(route.host, "BACKENDS", None)
         for item in kept or (route.model,):
             adapter = _lookup_backend(backends, item.get("backend") if isinstance(item, dict) else None)
@@ -335,9 +339,7 @@ def selected_route_allowed(route: PostRoute) -> bool:
     """Сохраняет post-selection deny и проверку отложенной авторизации."""
     handler, host = route.handler, route.host
     if str(route.model.get("backend") or "").strip().lower() == "droid":
-        trace = getattr(handler, "_trace", None) or host._resolve_trace(
-            dict(handler.headers.items()), route.request,
-        )
+        trace = getattr(handler, "_trace", None) or host._resolve_trace(dict(handler.headers.items()), route.request)
         if host.denied_subagent(
             "DROID", str(handler.headers.get("X-Subagent-Id") or ""), trace.subagent_id,
         ):
@@ -351,9 +353,7 @@ def selected_route_allowed(route: PostRoute) -> bool:
         return False
     if route.ingress.deferred_passthrough_auth:
         selected = host.BACKENDS.get(route.model["backend"])
-        if not isinstance(selected, host.PassthroughAdapter) or not (
-            selected.validate_client_token(host._extract_auth_token(handler))
-        ):
+        if not isinstance(selected, host.PassthroughAdapter) or not selected.validate_client_token(host._extract_auth_token(handler)):
             route.ingress.send_error(401, "auth_error", "unauthorized")
             return False
     return True
