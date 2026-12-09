@@ -526,12 +526,17 @@ class ResidentProcessPool:
             slot_dir = Path(zc_home_root).parent
             if slot_dir.name == "home":
                 slot_dir = slot_dir.parent
-            if slot_dir.name.startswith("zc-"):
+            if slot_dir.name.startswith("zc-") and slot_dir.name != "zc-slots":
                 try:
-                    pgid = getattr(handle, "_pgid", getattr(handle, "pid", 0))
-                    record_zc_slot_owner(slot_dir, hub_pid=os.getpid(), slot_pgid=pgid)
-                except (OSError, ValueError):
-                    pass
+                    pgid = getattr(handle, "_pgid", None) or getattr(handle, "pid", 0)
+                    record_zc_slot_owner(
+                        slot_dir,
+                        hub_pid=os.getpid(),
+                        slot_pgid=pgid,
+                        base_root=slot_dir.parent,
+                    )
+                except (OSError, ValueError) as exc:
+                    _LOGGER.warning("zero-canon slot owner metadata update failed: %s (%s)", slot_dir, exc)
         entry = _SlotEntry(
             slot_id=uuid.uuid4().hex, affinity_key=affinity_key, handle=handle,
             state=SlotState.SPAWNING, last_used_mono=time.monotonic(),
@@ -591,11 +596,14 @@ class ResidentProcessPool:
             cleanup_zc_slot_home(Path(root))
             home = Path(root).parent
             for parent in (home, home.parent):  # `<slot>/home` и `<slot>`: оба создаёт `allocate_zc_slot_home`
-                if parent.name == "home" or parent.name.startswith("zc-"):
-                    if parent.name.startswith("zc-"):
-                        owner_meta = parent / ".owner.json"
-                        if owner_meta.exists() and not owner_meta.is_symlink():
-                            owner_meta.unlink(missing_ok=True)
+                is_slot_dir = parent.name.startswith("zc-") and parent.name != "zc-slots"
+                if parent.name == "home" or is_slot_dir:
+                    if is_slot_dir:
+                        entries = [p.name for p in parent.iterdir()] if parent.is_dir() else []
+                        if entries == [".owner.json"]:
+                            owner_meta = parent / ".owner.json"
+                            if not owner_meta.is_symlink():
+                                owner_meta.unlink(missing_ok=True)
                     try:
                         os.rmdir(parent)
                     except FileNotFoundError:

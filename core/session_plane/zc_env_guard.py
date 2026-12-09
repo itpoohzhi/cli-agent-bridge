@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import secrets
@@ -100,10 +101,10 @@ def record_zc_slot_owner(
     tmp_path = target_dir / f".tmp_{_OWNER_META_NAME}_{secrets.token_hex(8)}"
     fd = os.open(os.fspath(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        os.write(fd, payload)
-    finally:
-        os.close(fd)
-    try:
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
         os.replace(os.fspath(tmp_path), os.fspath(meta_path))
     except OSError:
         tmp_path.unlink(missing_ok=True)
@@ -248,16 +249,18 @@ ENV_ZC_ORPHAN_STALE_AGE_S = "BRIDGE_ZC_ORPHAN_STALE_AGE_S"
 def _resolve_zc_orphan_stale_age_s(
     stale_age_s: float | None = None, environ: Mapping[str, str] | None = None
 ) -> float:
-    """Порог возраста (с) для уборки сирот; <= 0 выключает уборку (kill-switch)."""
+    """Порог возраста (с) для уборки сирот; <= 0 или нефинитное значение (NaN/inf) выключает уборку (fail-safe)."""
     if stale_age_s is not None:
-        return float(stale_age_s)
+        val = float(stale_age_s)
+        return 0.0 if not math.isfinite(val) else val
     source = os.environ if environ is None else environ
     raw = str(source.get(ENV_ZC_ORPHAN_STALE_AGE_S, "")).strip()
     if raw:
         try:
-            return float(raw)
+            parsed = float(raw)
         except ValueError:
-            pass
+            return DEFAULT_ZC_ORPHAN_STALE_AGE_S
+        return 0.0 if not math.isfinite(parsed) else parsed
     return DEFAULT_ZC_ORPHAN_STALE_AGE_S
 
 
@@ -290,7 +293,7 @@ def _is_pgid_alive(pgid: int) -> bool:
 
 
 def _has_live_owner(entry: Path) -> bool:
-    """Возвращает True, если в `<slot>/.owner.json` указан живой hub_pid или slot_pgid (fail-safe при ошибке чтения)."""
+    """Возвращает True, если в `<slot>/.owner.json` указан живой hub_pid или slot_pgid (fail-safe при ошибке чтения/схемы)."""
     meta_path = entry / _OWNER_META_NAME
     if not meta_path.exists() and not meta_path.is_symlink():
         return False
@@ -301,11 +304,21 @@ def _has_live_owner(entry: Path) -> bool:
             return True
     except (OSError, ValueError):
         return True
+    has_id = False
+    for key in ("hub_pid", "slot_pgid"):
+        if key not in data:
+            continue
+        val = data[key]
+        if not isinstance(val, int) or isinstance(val, bool) or val <= 0:
+            return True
+        has_id = True
+    if not has_id:
+        return True
     hub_pid = data.get("hub_pid")
     slot_pgid = data.get("slot_pgid")
-    if isinstance(hub_pid, int) and not isinstance(hub_pid, bool) and _is_pid_alive(hub_pid):
+    if isinstance(hub_pid, int) and _is_pid_alive(hub_pid):
         return True
-    if isinstance(slot_pgid, int) and not isinstance(slot_pgid, bool) and _is_pgid_alive(slot_pgid):
+    if isinstance(slot_pgid, int) and _is_pgid_alive(slot_pgid):
         return True
     return False
 
@@ -337,7 +350,7 @@ def sweep_orphan_zc_slots(
 ) -> int:
     """Стартовая уборка устаревших осиротевших `zc-*` каталогов в `zc-slots` (best-effort, fail-safe)."""
     min_age = _resolve_zc_orphan_stale_age_s(stale_age_s, environ)
-    if min_age <= 0.0:
+    if not math.isfinite(min_age) or min_age <= 0.0:
         return 0
     root_raw = Path(base_root or DEFAULT_ZC_SLOTS_ROOT).expanduser()
     if not root_raw.exists() or root_raw.is_symlink() or not root_raw.is_dir():

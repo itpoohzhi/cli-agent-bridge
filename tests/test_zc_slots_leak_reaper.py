@@ -70,6 +70,7 @@ def test_reap_quarantined_slots_cleans_up_zc_home(
     assert fake_handle._pgid_dead is True
     assert not home.exists()
     assert not (slots_root / "zc-qoder-quarantine-1").exists()
+    assert slots_root.exists()
 
 
 def test_sweep_orphan_zc_slots_preserves_live_owner_and_recent_nested_file(
@@ -139,7 +140,16 @@ def test_sweep_orphan_zc_slots_preserves_live_owner_and_recent_nested_file(
 
 @pytest.mark.parametrize(
     ("stale_age_s", "env_val"),
-    [(0.0, None), (-1.0, None), (None, "0"), (None, "-10")],
+    [
+        (0.0, None),
+        (-1.0, None),
+        (float("nan"), None),
+        (float("inf"), None),
+        (None, "0"),
+        (None, "-10"),
+        (None, "nan"),
+        (None, "inf"),
+    ],
 )
 def test_sweep_orphan_zc_slots_zero_and_negative_disable_cleanup(
     tmp_path: Path,
@@ -168,17 +178,53 @@ def test_sweep_orphan_zc_slots_zero_and_negative_disable_cleanup(
     assert (slots_root / "zc-kill-switch-1").exists()
 
 
-def test_sweep_orphan_zc_slots_rejects_forbidden_tmp_root(tmp_path: Path) -> None:
-    """Без отключения `_FORBIDDEN_ROOTS` корень под `/tmp` безопасно отклоняется (0 удалений)."""
+def test_sweep_orphan_zc_slots_preserves_corrupt_owner_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Повреждённая схема `.owner.json` (`{}`, строковый/булевый/неположительный PID) обрабатывается fail-safe."""
+    monkeypatch.setattr(zc_env_guard, "_FORBIDDEN_ROOTS", set())
+    slots_root = tmp_path / "zc-slots"
+    now_ts = time.time()
+    bad_payloads = [
+        ("zc-bad-empty", "{}"),
+        ("zc-bad-str", '{"hub_pid": "123"}'),
+        ("zc-bad-bool", '{"hub_pid": true}'),
+        ("zc-bad-zero", '{"slot_pgid": 0}'),
+        ("zc-bad-json", "{not-json"),
+    ]
+    for name, raw in bad_payloads:
+        home = zc_env_guard.allocate_zc_slot_home(name, base_root=slots_root)
+        (home.parent / ".owner.json").write_text(raw, encoding="utf-8")
+        _age_tree(home.parent, now_ts - 7200.0)
+
+    monkeypatch.setattr(zc_env_guard, "_is_pid_alive", lambda _pid: False)
+    monkeypatch.setattr(zc_env_guard, "_is_pgid_alive", lambda _pgid: False)
+
+    swept = zc_env_guard.sweep_orphan_zc_slots(
+        base_root=slots_root, stale_age_s=600.0, now=now_ts
+    )
+    assert swept == 0
+    for name, _ in bad_payloads:
+        assert (slots_root / name).exists()
+
+
+def test_sweep_orphan_zc_slots_rejects_forbidden_tmp_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Корень из `_FORBIDDEN_ROOTS` отклоняется `_checked_root` (0 удалений, жертва внутри корня цела)."""
     slots_root = tmp_path / "zc-slots-forbidden"
     victim = slots_root / "zc-should-survive"
     victim.mkdir(parents=True)
     now_ts = time.time()
     _age_tree(victim, now_ts - 7200.0)
 
-    # pytest tmp_path на macOS (/private/var/folders/...) может быть вне /tmp; явно проверяем /tmp.
-    forbidden = Path("/tmp")
-    assert zc_env_guard.sweep_orphan_zc_slots(base_root=forbidden, stale_age_s=600.0, now=now_ts) == 0
+    monkeypatch.setattr(zc_env_guard, "_FORBIDDEN_ROOTS", {slots_root.resolve()})
+    assert (
+        zc_env_guard.sweep_orphan_zc_slots(
+            base_root=slots_root, stale_age_s=600.0, now=now_ts
+        )
+        == 0
+    )
     assert victim.exists()
 
 
