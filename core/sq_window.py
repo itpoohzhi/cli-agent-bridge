@@ -29,15 +29,7 @@ def prune_window(
         if incomplete_until == state.window_incomplete_until_s:
             return state
         return WindowState((), state.consecutive_failures, incomplete_until)
-    cutoff = at_s - config.window_s
-    retained = tuple(
-        sample
-        for sample in state.samples
-        if cutoff < sample.at_s <= at_s
-    )
-    overflow = max(0, len(retained) - config.max_window_samples)
-    if overflow:
-        retained = retained[overflow:]
+    retained = _prune_samples(state.samples, at_s, config)
     if at_s >= incomplete_until:
         incomplete_until = 0.0
     if retained == state.samples and incomplete_until == state.window_incomplete_until_s:
@@ -53,17 +45,45 @@ def record_outcome(
     A success resets only the streak. Even incomplete windows collect outcomes.
     Time is supplied in the same time domain as the existing sample timestamps.
     """
-    current = prune_window(state, at_s, config)
-    updated = WindowState(
-        (*current.samples, OutcomeSample(at_s, outcome)),
-        (
-            0 if outcome is Outcome.SUCCESS else current.consecutive_failures + 1
-        ),
-        current.window_incomplete_until_s,
+    return _record_outcome(
+        state.samples, state.consecutive_failures, state.window_incomplete_until_s,
+        outcome, at_s, config,
     )
-    if len(updated.samples) <= config.max_window_samples:
-        return updated
-    return prune_window(updated, at_s, config)
+
+
+def _prune_samples(
+    samples: tuple[OutcomeSample, ...], at_s: float, config: ConfigSnapshot
+) -> tuple[OutcomeSample, ...]:
+    """Reuse valid tuples; filter arbitrary observation order before capacity."""
+    cutoff = at_s - config.window_s
+    for index, sample in enumerate(samples):
+        if not cutoff < sample.at_s <= at_s:
+            retained = list(samples[:index])
+            for candidate in samples[index + 1:]:
+                if cutoff < candidate.at_s <= at_s:
+                    retained.append(candidate)
+            samples = tuple(retained)
+            break
+    overflow = len(samples) - config.max_window_samples
+    return samples[overflow:] if overflow > 0 else samples
+
+
+def _record_outcome(
+    samples: tuple[OutcomeSample, ...], consecutive_failures: int,
+    incomplete_until: float, outcome: Outcome, at_s: float, config: ConfigSnapshot,
+) -> WindowState:
+    """Collect traffic without allocating an input WindowState wrapper."""
+    samples = _prune_samples(samples, at_s, config) if samples else ()
+    if at_s >= incomplete_until:
+        incomplete_until = 0.0
+    samples += (OutcomeSample(at_s, outcome),)
+    if len(samples) > config.max_window_samples:
+        # Preserve pruning semantics even for non-positive/non-finite windows.
+        samples = _prune_samples(samples, at_s, config)
+    return WindowState(
+        samples, 0 if outcome is Outcome.SUCCESS else consecutive_failures + 1,
+        incomplete_until,
+    )
 
 
 def should_quarantine(state: WindowState, at_s: float, config: ConfigSnapshot) -> bool:
@@ -73,10 +93,25 @@ def should_quarantine(state: WindowState, at_s: float, config: ConfigSnapshot) -
     blocks only the rate branch. Enablement is applied by the runtime.
     """
     current = prune_window(state, at_s, config)
-    count = len(current.samples)
+    return _should_quarantine(
+        current.samples, current.consecutive_failures,
+        current.window_incomplete_until_s, config,
+    )
+
+
+def _should_quarantine(
+    samples: tuple[OutcomeSample, ...], consecutive_failures: int,
+    incomplete_until: float, config: ConfigSnapshot,
+) -> bool:
+    """Evaluate already pruned evidence without another scan or wrapper."""
+    count = len(samples)
     if count < config.min_samples:
-        return current.consecutive_failures >= config.failure_threshold
-    if current.window_incomplete_until_s > 0.0:
+        return consecutive_failures >= config.failure_threshold
+    if incomplete_until > 0.0:
         return False
-    failures = sum(sample.outcome is not Outcome.SUCCESS for sample in current.samples)
+    failures = 0
+    success = Outcome.SUCCESS
+    for sample in samples:
+        if sample.outcome is not success:
+            failures += 1
     return failures / count > config.error_rate_threshold

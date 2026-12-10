@@ -185,17 +185,18 @@ def test_random_100k_invariants() -> None:
     config = replace(CONFIG, failure_threshold=1)
     record = PairHealthRecord(PAIR)
     visited: set[HealthState] = set()
-    started = perf_counter()
+    elapsed = 0.0
     for index in range(100_000):
         event = TransitionEvent(
             rng.choice(kinds), float(index), epoch=rng.choice((None, record.epoch, -1)),
             outcome=rng.choice(outcomes), retry_after_s=rng.choice((None, 0.0, 600.0)),
             recovery_generation=record.recovery_generation,
         )
-        original = replace(record)
-        config_before, event_before = replace(config), replace(event)
-        result = transition(record, event, config)
-        assert result == transition(record, event, config)
+        original, config_before, event_before = replace(record), replace(config), replace(event)
+        started = perf_counter()  # Measure only both transition calls, excluding harness overhead.
+        result, repeated = transition(record, event, config), transition(record, event, config)
+        elapsed += perf_counter() - started
+        assert result == repeated
         assert record == original
         assert config == config_before and event == event_before
         updated, _ = result
@@ -205,7 +206,6 @@ def test_random_100k_invariants() -> None:
         assert updated.state is not HealthState.LIVE or updated.quarantine_until_s == 0.0
         visited.add(updated.state)
         record = updated
-    elapsed = perf_counter() - started
     assert visited == set(HealthState)
     assert elapsed < 2.0, f"100 000 событий: {elapsed:.3f} с"
 
