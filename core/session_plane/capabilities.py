@@ -62,6 +62,9 @@ def _caps(
     )
 
 
+# SSOT: providers.d/codex.yaml:13, providers.d/claude-p.yaml:13,
+# providers.d/muse.yaml:14, providers.d/opencode-resident.yaml:16,
+# providers.d/qoder-acp.yaml:13.
 DEFAULT_CAPABILITIES: Mapping[str, DriverCapabilities] = {
     "codex-app-server-v2": _caps(
         "codex",
@@ -69,7 +72,7 @@ DEFAULT_CAPABILITIES: Mapping[str, DriverCapabilities] = {
         "stdio_resident",
         warm=True,
         reset=True,
-        slots=10,
+        slots=20,
         zc="codex_v2_proof",
         backends=("codex",),
     ),
@@ -79,7 +82,7 @@ DEFAULT_CAPABILITIES: Mapping[str, DriverCapabilities] = {
         "stdio_resident",
         warm=True,
         reset=False,
-        slots=10,
+        slots=20,
         zc="clean_home_stdio",
         backends=("claude-p",),
     ),
@@ -89,11 +92,19 @@ DEFAULT_CAPABILITIES: Mapping[str, DriverCapabilities] = {
         "stdio_resident",
         warm=True,
         reset=True,
-        slots=10,
+        slots=64,
         zc="clean_home_stdio",
         backends=("muse",),
     ),
-    "opencode-acp": _caps("opencode", "opencode-acp", "stdio_resident", warm=True, reset=True, slots=10),
+    "opencode-acp": _caps(
+        "opencode",
+        "opencode-acp",
+        "stdio_resident",
+        warm=True,
+        reset=True,
+        slots=20,
+        backends=("opencode-resident",),
+    ),
     "qoder-acp": _caps(
         "qoder",
         "qoder-acp",
