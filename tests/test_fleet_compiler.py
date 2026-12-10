@@ -170,8 +170,8 @@ def test_compile_is_byte_deterministic() -> None:
     assert fc.canonical_json(first.sidecar) == fc.canonical_json(second.sidecar)
     standard = (json.dumps(first.fleet, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     assert render_fleet_json(first.fleet) == standard
-    assert len(standard.splitlines()) <= 2650  # Замер 2603 строк (+запас) после допуска opencode-resident (2026-12-09).
-    assert len(render_fleet_json(first.sidecar).splitlines()) <= 1500  # Замер 1407 строк (+запас) с opencode-resident и теми же маршрутами/sidecar-секциями.
+    assert len(standard.splitlines()) <= 2720  # Замер 2667 строк (+запас) после допуска opencode-zen-muse и stepfun-plan (2026-12-10).
+    assert len(render_fleet_json(first.sidecar).splitlines()) <= 1580  # Замер 1519 строк (+запас) с opencode-zen-muse и stepfun-plan (2026-12-10).
 
 
 def test_input_order_does_not_change_output() -> None:

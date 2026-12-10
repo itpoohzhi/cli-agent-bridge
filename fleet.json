@@ -364,27 +364,27 @@
     },
     "step-5-off": {
       "backend_id": "step-5",
-      "backend": "qoder-acp",
+      "backend": "stepfun-plan",
       "effort": "off"
     },
     "step-5-low": {
       "backend_id": "step-5",
-      "backend": "qoder-acp",
+      "backend": "stepfun-plan",
       "effort": "low"
     },
     "step-5-medium": {
       "backend_id": "step-5",
-      "backend": "qoder-acp",
+      "backend": "stepfun-plan",
       "effort": "medium"
     },
     "step-5-high": {
       "backend_id": "step-5",
-      "backend": "qoder-acp",
+      "backend": "stepfun-plan",
       "effort": "high"
     },
     "step-5-max": {
       "backend_id": "step-5",
-      "backend": "qoder-acp",
+      "backend": "stepfun-plan",
       "effort": "max"
     }
   },
@@ -785,6 +785,54 @@
           "thinking"
         ],
         "strip_always": []
+      }
+    },
+    "stepfun-plan": {
+      "kind": "passthrough",
+      "enabled": true,
+      "owned_by": "stepfun-plan",
+      "max_concurrent": 10,
+      "base_url": "http://127.0.0.1:10830/step-plan/v1",
+      "failover_statuses": [
+        401,
+        402,
+        403,
+        429,
+        503
+      ],
+      "failover_error_types": [
+        "permission_error",
+        "credit_exhausted",
+        "payment_required",
+        "rate_limit_error",
+        "authentication_error"
+      ],
+      "failover_message_markers": [
+        "credit",
+        "quota",
+        "payment",
+        "insufficient",
+        "rate limit",
+        "balance"
+      ],
+      "failover_pool": "stepfun-plan",
+      "failover_pool_label": "StepFun Step Plan",
+      "api_key_ref": "file:~/.config/opencode/stepfun-plan.key",
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {
+          "off": {
+            "reasoning_effort": "none"
+          }
+        },
+        "adaptive_whitelist": [
+          "reasoning_effort",
+          "temperature",
+          "top_p"
+        ],
+        "strip_always": [
+          "thinking"
+        ]
       }
     },
     "dashscope-intl-k2": {
@@ -2091,6 +2139,127 @@
       ]
     },
     {
+      "id": "step-3.5-flash",
+      "backend": "stepfun-plan",
+      "name": "Step 3.5 Flash (StepFun Step Plan)",
+      "efforts": [
+        "off",
+        "low",
+        "medium",
+        "high"
+      ],
+      "default_effort": "high",
+      "context_window": 262144,
+      "max_tokens": 65536,
+      "images": {
+        "cli_registry": "explicit_unsupported",
+        "status": "unsupported"
+      }
+    },
+    {
+      "id": "step-3.5-flash-2603",
+      "backend": "stepfun-plan",
+      "name": "Step 3.5 Flash 2603 (StepFun Step Plan)",
+      "efforts": [
+        "off",
+        "low",
+        "medium",
+        "high"
+      ],
+      "default_effort": "high",
+      "context_window": 262144,
+      "max_tokens": 65536,
+      "images": {
+        "cli_registry": "explicit_unsupported",
+        "status": "unsupported"
+      }
+    },
+    {
+      "id": "step-3.7-flash",
+      "backend": "stepfun-plan",
+      "name": "Step 3.7 Flash (StepFun Step Plan)",
+      "efforts": [
+        "off",
+        "low",
+        "medium",
+        "high"
+      ],
+      "default_effort": "high",
+      "context_window": 262144,
+      "max_tokens": 65536,
+      "images": {
+        "cli_registry": "explicit_supported",
+        "status": "unverified"
+      }
+    },
+    {
+      "id": "step-5",
+      "backend": "stepfun-plan",
+      "name": "Step 5 (StepFun Step Plan)",
+      "efforts": [
+        "off",
+        "low",
+        "medium",
+        "high",
+        "max"
+      ],
+      "default_effort": "high",
+      "context_window": 1024000,
+      "max_tokens": 128000,
+      "images": {
+        "cli_registry": "explicit_supported",
+        "status": "unverified"
+      },
+      "routing": {
+        "algorithm": "weighted-sha256-v1",
+        "enabled": true,
+        "catalog_hash": "dba004d0f91695267fef9bdab4d62fe8e0e7e17f0e682e6a571fe1b67b1071df",
+        "legacy_backend": "stepfun-plan",
+        "disabled_backend": "stepfun-plan",
+        "routes": [
+          {
+            "route_id": "opencode-go-step",
+            "backend": "opencode-go-step",
+            "weight": 0,
+            "priority": 25,
+            "max_tokens": 65536
+          },
+          {
+            "route_id": "qoder-acp",
+            "backend": "qoder-acp",
+            "weight": 0,
+            "priority": 20,
+            "max_tokens": 65536
+          },
+          {
+            "route_id": "stepfun-plan",
+            "backend": "stepfun-plan",
+            "weight": 100,
+            "priority": 10,
+            "max_tokens": 128000
+          }
+        ]
+      }
+    },
+    {
+      "id": "step-5-preview",
+      "backend": "stepfun-plan",
+      "name": "Step 5 Preview (StepFun Step Plan)",
+      "efforts": [
+        "off",
+        "low",
+        "medium",
+        "high"
+      ],
+      "default_effort": "high",
+      "context_window": 1024000,
+      "max_tokens": 64000,
+      "images": {
+        "cli_registry": "explicit_supported",
+        "status": "unverified"
+      }
+    },
+    {
       "id": "deepseek-v4.1-flash-flex",
       "backend": "neuralwatt-flex",
       "name": "DeepSeek V4.1 Flash Flex (NeuralWatt)",
@@ -2203,47 +2372,6 @@
       "max_tokens": 262144,
       "images": {
         "status": "unverified"
-      }
-    },
-    {
-      "id": "step-5",
-      "backend": "qoder-acp",
-      "name": "Step 5 (Qoder ACP)",
-      "efforts": [
-        "off",
-        "low",
-        "medium",
-        "high",
-        "max"
-      ],
-      "default_effort": "high",
-      "context_window": 1048576,
-      "max_tokens": 65536,
-      "images": {
-        "status": "unverified"
-      },
-      "routing": {
-        "algorithm": "weighted-sha256-v1",
-        "enabled": true,
-        "catalog_hash": "86e83bc28983f0c971b793a750678567e214898054a003de8357e2ca569ceb60",
-        "legacy_backend": "qoder-acp",
-        "disabled_backend": "qoder-acp",
-        "routes": [
-          {
-            "route_id": "opencode-go-step",
-            "backend": "opencode-go-step",
-            "weight": 0,
-            "priority": 25,
-            "max_tokens": 65536
-          },
-          {
-            "route_id": "qoder-acp",
-            "backend": "qoder-acp",
-            "weight": 100,
-            "priority": 20,
-            "max_tokens": 65536
-          }
-        ]
       }
     },
     {

@@ -165,6 +165,7 @@ BRIDGE_TELEMETRY_BACKEND_TOPOLOGY: dict[str, tuple[str, str]] = {
     "dashscope-intl-k3": (":10830", "direct"),
     "dashscope-intl-k4": (":10830", "direct"),
     "cloudru": (":10830", "direct"),
+    "stepfun-plan": (":10830", "direct"),
 }
 # Трёхъярусная карта потока для architecture_flow; JSON-override:
 # BRIDGE_TELEMETRY_TOPOLOGY_JSON. Узлы tier1 сопоставляются первым совпадением
@@ -215,6 +216,7 @@ BRIDGE_TELEMETRY_TOPOLOGY: dict[str, dict] = {
                     "dashscope-intl-k3",
                     "dashscope-intl-k4",
                     "cloudru",
+                    "stepfun-plan",
                 ],
             },
         ],

@@ -184,6 +184,7 @@ def test_manifest_and_capabilities():
     assert doc["family_rule"]["exact_map"]["step-5"] == "StepFun"
     assert doc["models_overrides"]["step-5"] == {
         "name": "Step 5 (Qoder ACP)",
+        "route_weight": 0,
         "efforts": ["off", "low", "medium", "high", "max"],
         "default_effort": "high",
         "context_window": 1048576,

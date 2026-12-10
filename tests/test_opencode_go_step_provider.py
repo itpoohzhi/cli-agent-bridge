@@ -69,11 +69,11 @@ def test_manifest_contract(manifest: dict[str, Any]) -> None:
 def test_compiled_routes(fleet: dict[str, Any], manifest: dict[str, Any]) -> None:
     """Тёплый primary сохранён, резерв компилируется с собственными параметрами."""
     model = next(m for m in fleet["models"] if m["id"] == "step-5")
-    assert model["backend"] == "qoder-acp"
+    assert model["backend"] == "stepfun-plan"
     routes = model["routing"]["routes"]
-    assert len(routes) == 2
+    assert len(routes) == 3
     assert {r["backend"]: (r["weight"], r["priority"]) for r in routes} == {
-        "qoder-acp": (100, 20), PROVIDER: (0, 25),
+        "stepfun-plan": (100, 10), "qoder-acp": (0, 20), PROVIDER: (0, 25),
     }
     backend = fleet["backends"][PROVIDER]
     assert backend["base_url"] == GO_URL
@@ -86,8 +86,8 @@ def test_fleet_projection(fleet: dict[str, Any]) -> None:
     """Реальная проекция парка сводит выделенный backend к общему транспорту."""
     assert fleet["backends"][PROVIDER]["failover_pool"] == "opencode-go"
     step_model = next(m for m in fleet["models"] if m["id"] == "step-5")
-    assert step_model["backend"] == "qoder-acp"
-    assert {route["backend"] for route in step_model["routing"]["routes"]} == {"qoder-acp", PROVIDER}
+    assert step_model["backend"] == "stepfun-plan"
+    assert {route["backend"] for route in step_model["routing"]["routes"]} == {"stepfun-plan", "qoder-acp", PROVIDER}
     path = Path.home() / "work/ai_harness/skils/panel-backends/scripts/model_fleet_routes.py"
     if path.is_file():
         spec = importlib.util.spec_from_file_location("step_go_fleet_routes", path)
@@ -96,7 +96,7 @@ def test_fleet_projection(fleet: dict[str, Any]) -> None:
         spec.loader.exec_module(module)
         projection = module.project_fleet(fleet)
         assert projection.backend_transports[PROVIDER] == "opencode-go"
-        assert set(projection.model_routes["step-5"]) == {"qoder-acp", "opencode-go"}
+        assert set(projection.model_routes["step-5"]) == {"stepfun-plan", "qoder-acp", "opencode-go"}
 
 
 def test_off_patch(fleet: dict[str, Any]) -> None:

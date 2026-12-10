@@ -26,12 +26,14 @@ from core.subbridge_zero_canon import should_forward_review_profile
 ZC = "Zero-Canon"
 NEURALWATT_URL = "http://127.0.0.1:10830/neuralwatt/v1"
 GO_URL = "http://127.0.0.1:10830/go/v1"
+STEPFUN_URL = "http://127.0.0.1:10830/step-plan/v1"
 ALLOWED: tuple[tuple[str, str], ...] = (
     ("neuralwatt", NEURALWATT_URL),
     ("neuralwatt-flex", NEURALWATT_URL),
     ("opencode-go", GO_URL),
     ("opencode-go-claude", GO_URL),
     ("opencode-go-step", GO_URL),
+    ("stepfun-plan", STEPFUN_URL),
 )
 BACKEND_URLS: dict[str, str] = dict(ALLOWED)
 
