@@ -76,6 +76,7 @@ def stream_assembled_deltas(
             if not credits_sink or credits_sink[-1] != assembler.current_total_credits:
                 credits_sink.append(assembler.current_total_credits)
         yield format_stream_delta(delta, usage_enabled=usage_enabled)
+    assembler.finalize()
 
 
 def sample_usage_enabled(data: Mapping[str, Any]) -> bool:
