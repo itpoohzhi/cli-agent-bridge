@@ -328,6 +328,53 @@ def test_warm_up_and_close_stop_new_refreshes(scope, clock):
     assert runner.call_count == 1
 
 
+def test_close_waits_for_active_refresh_using_config_timeout(scope: CatalogScope) -> None:
+    import threading
+    import time
+    from unittest.mock import patch
+
+    entered = threading.Event()
+    release = threading.Event()
+    joined: list[threading.Thread] = []
+    config = CatalogProbeConfig(background_refresh=True, wait_timeout_s=6.0)
+
+    def run(*_args: object, **_kwargs: object) -> tuple[int, str]:
+        entered.set()
+        release.wait()
+        return 0, f"{MODEL}-high"
+
+    runner = Mock(side_effect=run)
+    probe = AgyCatalogProbe(runner, time.monotonic, config)
+    original_join = threading.Thread.join
+
+    def join(thread: threading.Thread, timeout: float | None = None) -> None:
+        joined.append(thread)
+        assert entered.is_set()
+        assert thread.is_alive()
+        assert not release.is_set()
+        assert timeout == config.wait_timeout_s
+        release.set()
+        original_join(thread, timeout)
+        assert not thread.is_alive()
+
+    try:
+        assert probe.warm_up(scope) is True
+        assert entered.wait(config.wait_timeout_s)
+        with (
+            patch("core.agy_catalog_probe.time.monotonic", return_value=100.0),
+            patch.object(threading.Thread, "join", new=join),
+        ):
+            probe.close()
+        assert len(joined) == 1
+        assert not joined[0].is_alive()
+        assert release.is_set()
+        assert probe.get(scope).status == "ok"
+        assert runner.call_count == 1
+    finally:
+        release.set()
+        probe.close(config.wait_timeout_s)
+
+
 def test_config_from_env_reads_overrides(monkeypatch):
     assert CatalogProbeConfig.from_env({}) == CatalogProbeConfig()
     assert CatalogProbeConfig.from_env({}, default_bg=True).background_refresh

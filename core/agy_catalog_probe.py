@@ -158,12 +158,14 @@ class AgyCatalogProbe:
         """Start a non-blocking background refresh; True if one was started."""
         return self._background(scope)[1]
 
-    def close(self, timeout_s: float = 1.0) -> None:
+    def close(self, timeout_s: float | None = None) -> None:
         """Stop scheduling refreshes and wait (bounded) for active ones."""
         with self._condition:
             self._closed = True
             threads = tuple(self._threads)
-        deadline = time.monotonic() + timeout_s
+        deadline = time.monotonic() + (
+            self._config.wait_timeout_s if timeout_s is None else timeout_s
+        )
         for thread in threads:
             thread.join(max(0.0, deadline - time.monotonic()))
 
