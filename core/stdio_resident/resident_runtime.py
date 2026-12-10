@@ -74,10 +74,13 @@ class ResidentBridgeRuntime:
         keyed_zc = bool(iso.persist)
         if not server_exec:
             maybe_run_codex_standby_hook(self._driver, current, iso, options)
+        from core.stdio_resident.request_lane import route_request_lane
+        lane = route_request_lane(current, session_key, self._tracker.get(session_key))
+        current, session_key = lane.envelope, lane.session_key
         committed, plan, affinity_key, eph = self._plan_and_reset_stale(current, session_key)
         argv, cwd, spawn_env = prepare_runtime_spec(self._driver, current, options.argv_builder(), iso)
         os.chmod(sandbox := tempfile.mkdtemp(prefix="turn-"), 0o700)
-        turn_ctx = {**dict(options.extra_turn_context if options.extra_turn_context else {}), "turn_sandbox": sandbox, "cwd": cwd, "review_profile": current.review_profile, "zero_canon_root": iso.root, "keyed_zero_canon": keyed_zc}
+        turn_ctx = {**dict(options.extra_turn_context if options.extra_turn_context else {}), "turn_sandbox": sandbox, "cwd": cwd, "review_profile": current.review_profile, "zero_canon_root": iso.root, "keyed_zero_canon": keyed_zc, "request_lane": lane.lane}
         opts = replace(options, extra_turn_context=turn_ctx)
         slot_eph = server_exec or eph or (bool(iso.active) and not keyed_zc)
         slot: Any = None

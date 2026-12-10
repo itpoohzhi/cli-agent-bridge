@@ -42,6 +42,7 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from core.canonical_hash import canonical_str, domain_hash, has_lone_surrogate
 from core.hash_dual_run import compute_dual_digest
@@ -127,7 +128,7 @@ def _is_valid(value: object, max_len: int, lenient: bool) -> bool:
     )
 
 
-def _header(headers: Mapping | None, name: str) -> object:
+def _header(headers: Mapping[Any, Any] | None, name: str) -> object:
     if headers is None:
         return None
     value = headers.get(name)
@@ -140,8 +141,84 @@ def _header(headers: Mapping | None, name: str) -> object:
     return None
 
 
+_HDR_OK = "ok"
+_HDR_ABSENT = "absent"
+_HDR_INVALID = "invalid"
+_BODY_SOURCES = (SRC_PROMPT_CACHE_KEY, SRC_EXTRA_CHAT_ID, SRC_REQ_CHAT_ID)
+
+
+def _get_all_values(headers: object, name: str) -> list[object] | None:
+    """Все значения из `get_all(name)`; `None`, если контейнер их не отдает."""
+    getter = getattr(headers, "get_all", None)
+    if not callable(getter):
+        return None
+    raw = getter(name)
+    if not isinstance(raw, (list, tuple)):
+        return None
+    return list(raw)
+
+
+def _header_values(headers: Mapping[Any, Any] | None, name: str) -> list[object]:
+    """Все значения заголовка `name`: имя без учета регистра, значения как есть."""
+    if headers is None:
+        return []
+    collected = _get_all_values(headers, name)
+    if collected is None:
+        target = name.lower()
+        collected = [
+            headers[key]
+            for key in headers
+            if isinstance(key, str) and key.lower() == target
+        ]
+    return [item for item in collected if item is not None]
+
+
+def _resolve_header_candidate(
+    headers: Mapping[Any, Any] | None, name: str, limit: int, lenient: bool
+) -> tuple[str, str | None]:
+    """Статус и значение заголовка; конфликт дубликатов — invalid."""
+    values = _header_values(headers, name)
+    if not values:
+        return (_HDR_ABSENT, None)
+    normalized: list[str] = []
+    for raw in values:
+        if not _is_valid(raw, limit, lenient):
+            return (_HDR_INVALID, None)
+        normalized.append(str(raw) if lenient else str(raw).strip())
+    first = normalized[0]
+    if any(other != first for other in normalized[1:]):
+        return (_HDR_INVALID, None)
+    return (_HDR_OK, first)
+
+
+def _keyed_chat_key(value: str, namespace: str, source: str) -> ChatKey:
+    """ChatKey для валидного значения источника."""
+    dual = compute_dual_digest(
+        "chat_key",
+        {"namespace": namespace, "value": value},
+        lambda: digest_of(value, namespace),
+        legacy_equiv_fn=lambda: digest_of(
+            canonical_str(value), canonical_str(namespace)
+        ),
+    )
+    return ChatKey(
+        True,
+        ROUTE_KEYED,
+        value,
+        dual.active_digest,
+        False,
+        source,
+        dual.canon_digest,
+        dual.canon_version,
+        dual.legacy_digest,
+    )
+
+
 def _pick(
-    source: str, req: Mapping, headers: Mapping | None, extra: Mapping | None
+    source: str,
+    req: Mapping[Any, Any],
+    headers: Mapping[Any, Any] | None,
+    extra: Mapping[Any, Any] | None,
 ) -> object:
     if source == SRC_PROMPT_CACHE_KEY:
         return req.get("prompt_cache_key")
@@ -153,9 +230,9 @@ def _pick(
 
 
 def resolve_chat_key(
-    req: Mapping | None,
-    headers: Mapping | None = None,
-    extra: Mapping | None = None,
+    req: Mapping[Any, Any] | None,
+    headers: Mapping[Any, Any] | None = None,
+    extra: Mapping[Any, Any] | None = None,
     *,
     namespace: str = "",
     sources: Sequence[str] = SOURCES_DEFAULT,
@@ -169,32 +246,24 @@ def resolve_chat_key(
     совместимости (фасад, muse; см. docstring модуля); `max_len` — явный предел
     длины вместо `BRIDGE_CHAT_KEY_MAX_LEN` (`NO_MAX_LEN` — без предела).
     """
-    body: Mapping = req if isinstance(req, Mapping) else {}
+    body: Mapping[Any, Any] = req if isinstance(req, Mapping) else {}
     limit = key_max_len() if max_len is None else max_len
     for source in sources:
-        raw = _pick(source, body, headers, extra)
-        if raw is None:
+        if source in _BODY_SOURCES:
+            raw = _pick(source, body, headers, extra)
+            if raw is None:
+                continue
+            if not _is_valid(raw, limit, lenient):
+                return ChatKey(False, ROUTE_NOKEY, "", "", True, source)
+            return _keyed_chat_key(
+                str(raw) if lenient else str(raw).strip(), namespace, source
+            )
+        status, candidate = _resolve_header_candidate(
+            headers, source, limit, lenient
+        )
+        if status == _HDR_ABSENT:
             continue
-        if not _is_valid(raw, limit, lenient):
+        if status != _HDR_OK or candidate is None:
             return ChatKey(False, ROUTE_NOKEY, "", "", True, source)
-        value = str(raw) if lenient else str(raw).strip()
-        dual = compute_dual_digest(
-            "chat_key",
-            {"namespace": namespace, "value": value},
-            lambda: digest_of(value, namespace),
-            legacy_equiv_fn=lambda: digest_of(
-                canonical_str(value), canonical_str(namespace)
-            ),
-        )
-        return ChatKey(
-            True,
-            ROUTE_KEYED,
-            value,
-            dual.active_digest,
-            False,
-            source,
-            dual.canon_digest,
-            dual.canon_version,
-            dual.legacy_digest,
-        )
+        return _keyed_chat_key(candidate, namespace, source)
     return ChatKey(False, ROUTE_NOKEY, "", "", False, "")

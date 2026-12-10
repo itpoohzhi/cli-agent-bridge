@@ -24,6 +24,7 @@ from core.stdio_resident.runtime_types import PreDispatchResidentError, Resident
 from core.stdio_resident.session_manager import _build_cancel_payload, _track_fsm_ids
 from core.stdio_resident.slot_mcp_gateway import build_or_reuse_turn_mcp_context, default_slot_mcp_registry
 from core.stdio_resident.terminal_reconcile import TerminalTextReconciler, should_reconcile_protocol
+from core.stdio_resident.turn_binding import TurnBindingError, verify_binding_receipt
 from core.stdio_resident.turn_deadlines import _TurnDeadlines, _resolve_deadlines
 from core.timeout_ladder import ActivityKind
 logger = logging.getLogger(__name__)
@@ -85,6 +86,8 @@ def _send_turn_input(driver: Any, handle: Any, prompt: str, turn_context: dict[s
     if not handle.generation:
         _run_hook(driver, "run_handshake", (handle,), handshake_s, "protocol_handshake_failed")
     _run_hook(driver, "prepare_turn", (handle, turn_context), handshake_s, "turn_preparation_failed")
+    if (scope := TurnWireSessionScope.current()) is not None and scope.spec.mcp_url and bool(getattr(driver, "requires_scoped_mcp_binding", False)) and not verify_binding_receipt(scope.binding_receipt(), mcp_active=True, expected_lease_token=scope.lease_token, expected_gateway_epoch=scope.spec.gateway_epoch):
+        raise TurnBindingError("missing_or_stale_turn_binding")
     if (lease := turn_context.get("_exec_lease")) is not None:
         svc = turn_context.get("_exec_service")
         if svc is None or not svc.revalidate_lease(lease):
@@ -146,14 +149,18 @@ def _read_decoded_step(driver: Any, handle: Any, idle_or_dl: float | _TurnDeadli
 def _build_turn_mcp_context(envelope: Any, ctx: Mapping[str, Any]) -> tuple[McpLoopbackServer | None, McpToolCaptureSession | None, TurnMcpSessionSpec | None]:
     srv, sess, wire, _ = build_or_reuse_turn_mcp_context(envelope, ctx)
     return (srv, sess, wire)
-def _unbind_persistent_mcp(handle: Any, seq: int, wait_s: float) -> None:
-    ok = default_slot_mcp_registry().unbind_turn(handle, seq, drain_timeout_s=wait_s)
-    if not ok and callable(term := getattr(handle, "terminate_gracefully", None)):
+def _unbind_persistent_mcp(handle: Any, seq: int, wait_s: float, registry: Any = None) -> None:
+    reg = registry if registry is not None else default_slot_mcp_registry()
+    if not reg.unbind_turn(handle, seq, drain_timeout_s=wait_s) and callable(term := getattr(handle, "terminate_gracefully", None)):
         _ = term(grace_s=0.1)
 def _resolve_cancel_payload(driver: Any, turn_ctx: Mapping[str, object]) -> bytes | None:
     scope = TurnWireSessionScope.current()
-    payload = scope.build_cancel_payload(turn_ctx) if scope is not None else None
-    return payload if payload is not None else _build_cancel_payload(driver, turn_ctx)
+    lease = raw if isinstance(raw := turn_ctx.get("_turn_lease_token"), str) else None
+    if scope is not None:
+        payload = scope.build_cancel_payload(turn_ctx, lease_token=lease)
+        if payload is not None or (lease is not None and lease != scope.lease_token):
+            return payload
+    return _build_cancel_payload(driver, turn_ctx)
 def _drain_after_cancel(driver: Any, handle: Any, turn_ctx: dict[str, Any], wait_s: float) -> None:
     deadline = time.monotonic() + max(0.05, wait_s)
     while time.monotonic() < deadline:
@@ -257,22 +264,24 @@ def _driver_protocol(driver: Any) -> str | None:
 def _reconciled_chunks(reconciler: TerminalTextReconciler, chunks: Iterator[DecodedChunk]) -> Iterator[DecodedChunk]:
     return (reconciler.apply(chunk) for chunk in chunks)
 def stream_driver_turn(driver: Any, handle: Any, envelope: Any, ctx: dict[str, Any], on_dispatched: Callable[[], None]) -> Iterator[DecodedChunk]:
-    srv, _sess, wire_spec, persistent_seq = build_or_reuse_turn_mcp_context(envelope, ctx, handle=handle)
+    registry = ctx.get("mcp_registry")
+    srv, _sess, wire_spec, persistent_seq = build_or_reuse_turn_mcp_context(envelope, ctx, handle=handle, registry=registry)
     reconciler = TerminalTextReconciler(enabled=should_reconcile_protocol(_driver_protocol(driver)))
     with ExitStack() as stack:
         if srv is not None:
             if persistent_seq is None:
                 _ = stack.enter_context(srv)
             else:
-                stack.callback(_unbind_persistent_mcp, handle, persistent_seq, srv.cancel_wait_s)
-        if wire_spec is not None:
-            _ = stack.enter_context(TurnWireSessionScope.bind(replace(wire_spec, mcp_url=srv.url) if srv is not None else wire_spec))
+                stack.callback(_unbind_persistent_mcp, handle, persistent_seq, srv.cancel_wait_s, registry=registry)
+        scope: TurnWireSessionScope | None = stack.enter_context(TurnWireSessionScope.bind(replace(wire_spec, mcp_url=srv.url) if srv is not None else wire_spec)) if wire_spec is not None else None
         custom = _call_driver_stream(driver, handle, envelope, ctx)
         if custom:
             yield from _reconciled_chunks(reconciler, custom)
             return
         raw_ctx = ctx.get("extra_turn_context")
         turn_ctx = cast(dict[str, Any], raw_ctx) if isinstance(raw_ctx, dict) else (dict(cast(Mapping[str, Any], raw_ctx)) if raw_ctx else {})
+        if scope is not None:
+            turn_ctx.update({"_turn_lease_token": scope.lease_token, "_gateway_epoch": scope.spec.gateway_epoch, "_gateway_kind": scope.spec.gateway_kind})
         if ctx.get("cancel_event") is not None:
             turn_ctx.setdefault("cancel_event", ctx["cancel_event"])
         timeouts = cast(tuple[float, float], ctx.get("timeouts", (30.0, 120.0)))
