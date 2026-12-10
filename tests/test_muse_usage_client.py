@@ -234,3 +234,64 @@ def test_module_has_no_global_mutable_state_or_bare_binary() -> None:
             assert not isinstance(node.value, (ast.Dict, ast.List, ast.Set))
             if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
                 assert node.value.func.id not in {"dict", "list", "set"}
+
+
+def _wait_until(predicate: Any, timeout_s: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline and not predicate():
+        time.sleep(0.01)
+    assert predicate()
+
+
+def test_bg_refresh_and_hot_wait_timeout_env() -> None:
+    mod = _mod()
+    assert mod.bg_refresh_enabled({}) is True
+    assert all(mod.bg_refresh_enabled({"MUSE_USAGE_BG_REFRESH_ENABLED": v}) is False for v in ("0", "false", "FALSE", "off", "no"))
+    assert mod.hot_wait_timeout_s({}) == 0.0
+    assert mod.hot_wait_timeout_s({"MUSE_USAGE_BG_REFRESH_ENABLED": "0"}) == 0.25
+    assert mod.hot_wait_timeout_s({"MUSE_USAGE_HOT_WAIT_TIMEOUT_S": "0.1"}) == 0.1
+    assert mod.hot_wait_timeout_s({"MUSE_USAGE_HOT_WAIT_TIMEOUT_S": "-1"}) == 0.0
+    assert mod.hot_wait_timeout_s({"MUSE_USAGE_BG_REFRESH_ENABLED": "0", "MUSE_USAGE_HOT_WAIT_TIMEOUT_S": "0"}) == 0.0
+
+
+def test_warm_up_populates_cache_in_background() -> None:
+    gate, calls = threading.Event(), []
+
+    def gated_runner(argv: list[str]) -> tuple[int, str, str]:
+        calls.append(argv)
+        gate.wait(timeout=2.0)
+        return 0, SAMPLE, ""
+
+    client = _mod().MuseUsageClient(runner=gated_runner)
+    t0 = time.monotonic()
+    client.warm_up()
+    client.warm_up()
+    assert time.monotonic() - t0 < 0.05
+    gate.set()
+    _wait_until(lambda: client.get_snapshot(wait_timeout_s=0.0).status == "ok")
+    client.warm_up()
+    assert len(calls) == 1
+
+
+def test_zero_wait_returns_cold_unknown_and_hot_stale_nonblocking() -> None:
+    clock, gates, idx = FakeClock(), [threading.Event(), threading.Event()], [0]
+    payloads = [_usage_json(10, 10, WIN_RESET_MS, WEEK_RESET_MS, AS_OF_MS), _usage_json(42, 10, WIN_RESET_MS, WEEK_RESET_MS, AS_OF_MS)]
+
+    def gated_runner(_argv: list[str]) -> tuple[int, str, str]:
+        cur = idx[0]
+        idx[0] += 1
+        gates[cur].wait(timeout=2.0)
+        return 0, payloads[cur], ""
+
+    client = _mod().MuseUsageClient(runner=gated_runner, clock=clock)
+    t0 = time.monotonic()
+    cold = client.get_snapshot(wait_timeout_s=0.0)
+    assert time.monotonic() - t0 < 0.05 and cold.status == "unknown" and cold.error_code == "refresh_pending"
+    gates[0].set()
+    _wait_until(lambda: client.get_snapshot(wait_timeout_s=0.0).window_used_percent == 10)
+    clock.advance(35)
+    t1 = time.monotonic()
+    stale = client.get_snapshot(wait_timeout_s=0.0)
+    assert time.monotonic() - t1 < 0.05 and stale.status == "ok" and stale.window_used_percent == 10
+    gates[1].set()
+    _wait_until(lambda: client.get_snapshot(wait_timeout_s=0.0).window_used_percent == 42)

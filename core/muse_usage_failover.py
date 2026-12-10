@@ -8,7 +8,7 @@ import threading
 from collections.abc import Mapping
 from typing import Any, Final, Protocol
 
-from core.muse_usage_client import MuseUsageClient
+from core.muse_usage_client import MuseUsageClient, bg_refresh_enabled, hot_wait_timeout_s
 from core.provider_route_scope import backend_matches_provider
 from core.runtime_env import ConfigError, NumSpec, flag_enabled, parse_number
 from core.zero_canon_routing import apply_filtered_routes
@@ -42,12 +42,15 @@ class _MuseUsageGate:
         self._client: MuseUsageClient | None = None
         self._lock = threading.Lock()
 
+    def _get(self, host: Any) -> Any:
+        if (client := getattr(host, "_MUSE_USAGE_CLIENT", None) or getattr(host, "muse_usage_client", None)) is not None:
+            return client
+        with self._lock:
+            self._client = self._client or MuseUsageClient()
+            return self._client
+
     def snapshot(self, host: Any) -> Any:
-        client = getattr(host, "_MUSE_USAGE_CLIENT", None) or getattr(host, "muse_usage_client", None)
-        if client is None:
-            with self._lock:
-                self._client = self._client or MuseUsageClient()
-                client = self._client
+        client = self._get(host)
         if isinstance(client, MuseUsageClient):
             return client.get_snapshot(wait_timeout_s=_wait_timeout(host))
         return client.get_snapshot()
@@ -56,14 +59,24 @@ class _MuseUsageGate:
 _MUSE_USAGE_GATE = _MuseUsageGate()
 
 
+def warm_up_muse_usage(host: Any = None) -> None:
+    """Безопасно прогревает кэш квоты Muse в фоне при старте сервера."""
+    try:
+        if bg_refresh_enabled() and isinstance(client := _MUSE_USAGE_GATE._get(host), MuseUsageClient):
+            client.warm_up()
+    except Exception:
+        pass
+
+
 def _wait_timeout(host: Any) -> float:
     name = "MUSE_USAGE_ROUTER_WAIT_S"
+    default_wait = hot_wait_timeout_s()
     reader = getattr(host, "_env_float", None)
-    raw = reader(name, _MUSE_USAGE_WAIT_DEFAULT_S) if callable(reader) else os.environ.get(name, "")
+    raw = reader(name, default_wait) if callable(reader) else os.environ.get(name, "")
     try:
-        return parse_number({name: str(raw)}, NumSpec((name,), _MUSE_USAGE_WAIT_DEFAULT_S, 0, _MUSE_USAGE_WAIT_MAX_S))
+        return parse_number({name: str(raw)}, NumSpec((name,), default_wait, 0, _MUSE_USAGE_WAIT_MAX_S))
     except ConfigError:
-        return _MUSE_USAGE_WAIT_DEFAULT_S
+        return default_wait
 
 
 def _enabled(host: Any, name: str) -> bool:
