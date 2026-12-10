@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import random
+import re
 import threading
 import time
 from collections.abc import Callable, Collection, Mapping
@@ -17,6 +18,7 @@ import core.runtime_env as cfg
 import core.stream_activity_policy as activity
 import core.stream_resilience_policy as policy
 from core.passthrough_sliding_window import SlidingDeadline
+from core.v2_sse import DEFAULT_MAX_EVENT_BYTES, SseEvent, SseFrameFsm, SseLimits, SseOutcome
 
 Headers = Collection[tuple[str, str]]
 _SSE_HEADERS = (("Content-Type", "text/event-stream"),)
@@ -221,6 +223,62 @@ def _error_sse(message: str, model: str) -> str:
     chunk: dict[str, object] = { "model": model,
         "choices": [{"index": 0, "delta": {}, "finish_reason": None}], "error": error, }
     return "data: " + json.dumps(chunk, ensure_ascii=False) + "\n\ndata: [DONE]\n\n"
+class _SseWireFsm(SseFrameFsm):
+    """Сохраняет исходные байты кадров; семантику и лимиты проверяет FSM."""
+
+    def __init__(self, write: Callable[[bytes], bool]) -> None:
+        limits = SseLimits.from_env()
+        self._wire_limit = min(limits.max_event_bytes, DEFAULT_MAX_EVENT_BYTES)
+        super().__init__(SseLimits(min(limits.max_line_bytes, self._wire_limit), self._wire_limit))
+        self._write = write
+        self._wire_pending = bytearray()
+        self._trailing_cr = False
+        self.write_failed = False
+
+    def _dispatch(self) -> SseEvent | None:
+        event = super()._dispatch()
+        self.write_failed = not self._write(bytes(self._wire_pending))
+        self._wire_pending.clear()
+        return event
+
+    def _feed_wire_piece(self, piece: bytes) -> bool:
+        if len(self._wire_pending) + len(piece) > self._wire_limit:
+            self._outcome = SseOutcome.SSE_LIMIT_EXCEEDED
+        else:
+            self._wire_pending.extend(piece)
+            _ = self.feed(piece)
+        if self.terminal or self.write_failed:
+            self._wire_pending.clear()
+            return False
+        return True
+
+    def feed_wire(self, data: bytes) -> bool:
+        # CR в конце chunk удерживается до следующего байта, чтобы сохранить CRLF.
+        if self._trailing_cr and data:
+            self._trailing_cr = False
+            crlf = data.startswith(b"\n")
+            if not self._feed_wire_piece(b"\r\n" if crlf else b"\r"):
+                return self.done and not self.write_failed
+            if crlf:
+                data = data[1:]
+        if data.endswith(b"\r"):
+            data, self._trailing_cr = data[:-1], True
+        pos = 0
+        for match in re.finditer(rb"\r\n|\r|\n", data):
+            if not self._feed_wire_piece(data[pos:match.end()]):
+                self._trailing_cr = False
+                return self.done and not self.write_failed
+            pos = match.end()
+        if not self._feed_wire_piece(data[pos:]):
+            self._trailing_cr = False
+            return False
+        if len(self._wire_pending) + self._trailing_cr > self._wire_limit:
+            self._outcome = SseOutcome.SSE_LIMIT_EXCEEDED
+            self._wire_pending.clear()
+            self._trailing_cr = False
+            return False
+        return True
+
 @final
 class EarlyCommitSinkCoordinator:
     def __init__( self, sink: StreamSink, config: StreamResilienceConfig,
@@ -230,7 +288,7 @@ class EarlyCommitSinkCoordinator:
         self.clock, self.error_formatter = clock, error_formatter
         self._sink_lock = threading.Lock()
         self.headers_committed = self.cancelled = self._closed = False
-        self._pending = b""
+        self._frames = _SseWireFsm(self._write_locked)
     def _write_locked(self, data: bytes | None, status: int = 200,
                       headers: Headers = _SSE_HEADERS) -> bool:
         ok = False
@@ -244,22 +302,19 @@ class EarlyCommitSinkCoordinator:
                 ok = True
                 if policy.is_present(data):
                     ok = self.sink.write(data) is not False
+                    if not ok:
+                        self.cancelled = self._closed = True
             except (OSError, ValueError):
-                self.cancelled, self._closed, self._pending = True, True, b""
+                self.cancelled, self._closed = True, True
                 ok = False
         return ok
     def emit_chunk(self, data: bytes) -> bool:
         with self._sink_lock:
             ok = False
             if not any((self.cancelled, self._closed)):
-                self._pending += data
-                boundary = max(
-                    (p + len(d) if (p := self._pending.rfind(d)) >= 0 else 0)
-                    for d in (b"\n\n", b"\r\n\r\n") )
-                frame, self._pending = (self._pending[:boundary], self._pending[boundary:])
-                ok = self._write_locked(frame) if frame else True
-                if frame.replace(b"\r\n", b"\n").count(b"data: [DONE]\n\n"):
-                    self._closed = True
+                ok = self._frames.feed_wire(data)
+                self._closed = self._frames.terminal or not ok
+                self.cancelled = self.cancelled or not ok
         return ok
     def write_keepalive(self) -> bool:
         with self._sink_lock:
@@ -280,13 +335,12 @@ class EarlyCommitSinkCoordinator:
             _ = ready.wait(self.config.early_poll_interval_s)
     def emit_error_and_done(self, message: str, *, model: str = "bridge-stream") -> None:
         with self._sink_lock:
-            self._pending = b""
             clean = routes.redact_diagnostic_text(message)
             _ = self._write_locked(self.error_formatter(clean, model=model).encode())
             self._closed = True
     def cancel(self) -> None:
         with self._sink_lock:
-            self.cancelled, self._closed, self._pending = True, True, b""
+            self.cancelled, self._closed = True, True
     cancel_on_disconnect = cancel
     write_chunk = emit_chunk
     def start_headers(self, status: int = 200, headers: Headers = _SSE_HEADERS) -> bool:
@@ -294,4 +348,4 @@ class EarlyCommitSinkCoordinator:
             return self._write_locked(None, status, headers)
     def close(self) -> None:
         with self._sink_lock:
-            self._closed, self._pending = True, b""
+            self._closed = True

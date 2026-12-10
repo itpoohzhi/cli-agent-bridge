@@ -1,0 +1,56 @@
+"""Integration tests: TurnStreamAssembler terminal classification via classify_turn_result."""
+
+from __future__ import annotations
+
+from core.stdio_resident.protocol_driver import DecodedChunk
+from core.stdio_resident.turn_stream import TurnStreamAssembler
+from core.v2_attempt import BridgeResult
+
+
+def test_empty_terminal_without_content_yields_empty_result() -> None:
+    assembler = TurnStreamAssembler()
+
+    delta = assembler.process_chunk(DecodedChunk(is_terminal=True))
+
+    assert delta.bridge_result == BridgeResult.EMPTY_RESULT
+    assert assembler.bridge_result == BridgeResult.EMPTY_RESULT
+
+
+def test_tool_only_turn_yields_success() -> None:
+    assembler = TurnStreamAssembler()
+    tool_calls = [{"id": "call-1", "function": {"name": "lookup"}}]
+
+    _ = assembler.process_chunk(DecodedChunk(tool_calls=tool_calls))
+    delta = assembler.process_chunk(DecodedChunk(is_terminal=True))
+
+    assert delta.bridge_result == BridgeResult.SUCCESS
+    assert assembler.bridge_result == BridgeResult.SUCCESS
+
+
+def test_reasoning_only_turn_yields_success() -> None:
+    assembler = TurnStreamAssembler()
+
+    _ = assembler.process_chunk(DecodedChunk(reasoning="Checking inputs"))
+    delta = assembler.process_chunk(DecodedChunk(is_terminal=True))
+
+    assert delta.bridge_result == BridgeResult.SUCCESS
+    assert assembler.bridge_result == BridgeResult.SUCCESS
+
+
+def test_terminal_with_error_yields_failed() -> None:
+    assembler = TurnStreamAssembler()
+
+    _ = assembler.process_chunk(DecodedChunk(text="Partial answer"))
+    delta = assembler.process_chunk(DecodedChunk(is_terminal=True, error="boom"))
+
+    assert delta.bridge_result == BridgeResult.FAILED
+    assert assembler.bridge_result == BridgeResult.FAILED
+
+
+def test_bridge_result_is_none_before_terminal_chunk() -> None:
+    assembler = TurnStreamAssembler()
+
+    delta = assembler.process_chunk(DecodedChunk(text="Still streaming"))
+
+    assert delta.bridge_result is None
+    assert assembler.bridge_result is None
