@@ -156,6 +156,7 @@ class _RequestRuntime:
         self._stop, self._aborted = threading.Event(), threading.Event()
         self._transport_lock = threading.Lock()
         self._fsm = PassthroughAbortFSM(self._abort_io)
+        self.attempt_index = 0
         self.watcher = threading.Thread(target=self._watch, daemon=True, name="passthrough-deadline")
 
     def _abort_io(self) -> None:
@@ -219,7 +220,7 @@ class _RequestRuntime:
     def retry_allowed(self) -> bool:
         """Повтор требует отсутствия отправки либо явного отказа исполнения."""
         return AttemptFsm.decide_retry(
-            self.delivery, attempt_index=0,
+            self.delivery, attempt_index=self.attempt_index,
             remaining_budget_s=self.open_deadline - time.monotonic(),
         )
 
@@ -230,6 +231,7 @@ class _RequestRuntime:
         return bool(isinstance(error, TimeoutError) or self._aborted.is_set() or deadline_passed or expired)
 
     def _reopen_response(self) -> http.client.HTTPResponse:
+        self.attempt_index += 1
         request, adapter = self.exchange, self.adapter
         response, self.response = self.response, None
         connection, self.connection = self.connection, None
@@ -297,7 +299,7 @@ class _RequestRuntime:
             window=request.window, slide=self.slide, headers=request.headers,
             affinity_uuid=self.affinity_info.get("affinity_uuid"),
             affinity_scope=self.affinity_info.get("affinity_scope"),
-            reopen=pick_reopen_fn(self.internal, request.sink, self._reopen_response) if self.retry_allowed() else None,
+            reopen=pick_reopen_fn(self.internal, request.sink, self._reopen_response) if getattr(request.sink, "accepts_presend_errors", False) and self.attempt_index < 1 else None,
         )
 
     def trigger_client_gone(self) -> None:
