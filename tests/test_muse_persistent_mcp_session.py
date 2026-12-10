@@ -59,6 +59,8 @@ def _spec(url: str, digest: str, persistent: bool) -> TurnMcpSessionSpec:
         allowed_tool_names=frozenset({"alpha"}),
         tool_schemas_digest=digest,
         persistent_gateway=persistent,
+        gateway_kind="persistent" if persistent else "ephemeral",
+        gateway_epoch=1,
     )
 
 

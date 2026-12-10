@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -16,7 +15,6 @@ from core.stdio_resident.retained_contract import (
     evaluate_retained_decision,
 )
 from core.stdio_resident.turn_binding import (
-    TurnBindingError,
     TurnBindingReceipt,
     require_valid_binding,
 )
@@ -119,18 +117,10 @@ def bind_muse_turn_scope(
         return None
     receipt = register_muse_turn_cancel(scope, session_id)
     if scope.spec.mcp_url:
-        if scope.spec.gateway_epoch > 0:
-            require_valid_binding(
-                receipt,
-                mcp_active=True,
-                expected_lease_token=scope.lease_token,
-                expected_gateway_epoch=scope.spec.gateway_epoch,
-            )
-        elif not (
-            receipt is not None
-            and receipt.has_cancel_builder
-            and bool(receipt.session_id.strip())
-            and hmac.compare_digest(receipt.lease_token, scope.lease_token)
-        ):
-            raise TurnBindingError("missing_or_stale_turn_binding")
+        require_valid_binding(
+            receipt,
+            mcp_active=True,
+            expected_lease_token=scope.lease_token,
+            expected_gateway_epoch=scope.spec.gateway_epoch,
+        )
     return receipt

@@ -1,17 +1,25 @@
 """Live policy switches and deterministic same-endpoint gateway epochs."""
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import FrozenInstanceError, dataclass, field, replace
-from typing import Literal
+from types import SimpleNamespace
+from typing import Literal, cast
+from unittest.mock import Mock, patch
 
 import pytest
 
+from adapters.stdio_drivers import muse_session_lifecycle as lifecycle
+from adapters.stdio_drivers.muse_driver import MuseMspDriver
 from core.stdio_resident.config import (
     FLAG_PERSISTENT_MCP_GATEWAY_ENABLED,
     StdioPoolConfig,
 )
-from core.stdio_resident.mcp_capture_server import McpLoopbackServer
+from core.stdio_resident.mcp_capture_server import (
+    McpLoopbackServer,
+    TurnMcpSessionSpec,
+    TurnWireSessionScope,
+)
 from core.stdio_resident.mcp_tool_capture import (
     McpToolCaptureSession,
     McpToolCaptureSpec,
@@ -210,6 +218,78 @@ def test_persistent_same_port_aba_requires_full_prompt(harness: _Harness) -> Non
     assert decision.reason == "gateway_epoch_changed"
     assert decision.require_full_prompt is True
     assert decision.retire_sid == "sid"
+
+
+def _token_listener(token: str) -> Callable[..., McpLoopbackServer]:
+    def listener(
+        session: McpToolCaptureSession, *, max_request_bytes: int,
+        cancel_wait_s: float, coalesce_ms: int, gateway_epoch: int,
+    ) -> McpLoopbackServer:
+        return cast(McpLoopbackServer, Mock(
+            spec=McpLoopbackServer, session=session, url=_FIXED_URL,
+            gateway_epoch=gateway_epoch, anomalous=False,
+            auth_spec=SimpleNamespace(bearer_token=token, server_name="bridge"),
+        ))
+    return listener
+
+
+def _gateway_spec(server: McpLoopbackServer) -> TurnMcpSessionSpec:
+    return TurnMcpSessionSpec(
+        mcp_url=server.url, bearer_token=server.auth_spec.bearer_token,
+        server_name="bridge", persistent_gateway=True,
+        gateway_kind="persistent", gateway_epoch=server.gateway_epoch,
+    )
+
+
+def test_registry_switch_at_same_endpoint_retires_and_replays() -> None:
+    handle = SimpleNamespace(slot_id="resident-1", generation=1)
+    reg1 = SlotMcpGatewayRegistry(listener_factory=_token_listener("tok-a"))
+    reg2 = SlotMcpGatewayRegistry(listener_factory=_token_listener("tok-b"))
+    driver = lifecycle.MuseRetainingDriver()
+    ctx: dict[str, object] = {"conversation_key": "chat-1"}
+    try:
+        with (
+            patch.object(lifecycle, "uuid7", side_effect=["sid-1", "sid-2"]),
+            patch.object(MuseMspDriver, "prepare_turn", return_value=True) as start,
+            patch.object(MuseMspDriver, "perform_turn_teardown", return_value=True) as leave,
+            patch.object(MuseMspDriver, "encode_turn", return_value=b"full") as encode,
+        ):
+            first, _ = reg1.acquire_and_bind(handle, _session(), _config())
+            with TurnWireSessionScope.bind(_gateway_spec(first)):
+                assert driver.prepare_turn(handle, ctx)
+                assert driver.perform_turn_teardown(handle, ctx)
+            reg1.close_slot(handle)
+            second, _ = reg2.acquire_and_bind(handle, _session(), _config())
+            _assert_registry_switch(first, second)
+            ctx.update(tracker_action="delta", _full_prompt_fallback="full replay")
+            with TurnWireSessionScope.bind(_gateway_spec(second)):
+                assert driver.prepare_turn(handle, ctx)
+                assert driver.encode_turn("delta", ctx) == b"full"
+            assert start.call_count == 2
+            assert start.call_args_list[1].args[1]["_msp_session_id"] == "sid-2"
+            leave.assert_called_once_with(handle, {**ctx, "_msp_session_id": "sid-1", "_muse_require_full_prompt": False}, 5.0)
+            assert encode.call_args is not None
+            assert encode.call_args.args[0] == "full replay"
+    finally:
+        reg1.close_slot(handle)
+        reg2.close_slot(handle)
+
+
+def _assert_registry_switch(
+    first: McpLoopbackServer, second: McpLoopbackServer,
+) -> None:
+    assert first.url == second.url == _FIXED_URL
+    assert first.auth_spec.bearer_token == "tok-a"
+    assert second.auth_spec.bearer_token == "tok-b"
+    assert second.gateway_epoch > first.gateway_epoch > 0
+    original = _fingerprint(first, "persistent")
+    current = _fingerprint(second, "persistent")
+    assert mismatch_reason(original, current) == "gateway_epoch_changed"
+    decision = evaluate_retained_decision(original, "sid-1", _contract(current))
+    assert decision.kind == "fresh"
+    assert decision.reason == "gateway_epoch_changed"
+    assert decision.retire_sid == "sid-1"
+    assert decision.require_full_prompt is True
 
 
 def test_ephemeral_same_port_aba_forbids_reuse(harness: _Harness) -> None:

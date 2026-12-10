@@ -166,6 +166,8 @@ def select_final_usage(terminal: UsageUpdate | None, late: Sequence[UsageUpdate]
 class MuseRetainingDriver(MuseMspDriver):
     """Muse MSP v1 driver that retains sessions across multi-turn conversations."""
 
+    requires_scoped_mcp_binding: bool = True
+
     def __init__(self, config: Mapping[str, Any] | None = None) -> None:
         super().__init__(config)
         self._lifecycle = MuseSessionLifecycleStore()

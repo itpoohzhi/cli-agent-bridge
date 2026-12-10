@@ -49,7 +49,7 @@ def _start_mcp_server(
     return McpLoopbackServer(session, max_request_bytes=max_bytes, cancel_wait_s=cancel_wait, coalesce_ms=coalesce, gateway_epoch=epoch).start()
 
 
-class _EphemeralEpochCounter:
+class _EpochCounter:
     def __init__(self) -> None:
         self._lock: threading.Lock = threading.Lock()
         self._next_epoch: int = 0
@@ -60,7 +60,7 @@ class _EphemeralEpochCounter:
             return self._next_epoch
 
 
-_EPHEMERAL_EPOCHS = _EphemeralEpochCounter()
+_GATEWAY_EPOCHS = _EpochCounter()
 
 
 def create_ephemeral_mcp_server(
@@ -69,7 +69,7 @@ def create_ephemeral_mcp_server(
     *,
     listener_factory: Callable[..., McpLoopbackServer] | None = None,
 ) -> McpLoopbackServer:
-    epoch = _EPHEMERAL_EPOCHS.next_epoch()
+    epoch = _GATEWAY_EPOCHS.next_epoch()
     return _start_mcp_server(session, cfg, epoch, listener_factory)
 
 
@@ -86,7 +86,6 @@ class SlotMcpGatewayRegistry:
     def __init__(self, *, listener_factory: Callable[..., McpLoopbackServer] | None = None) -> None:
         self._entries: dict[int, _SlotGatewayEntry] = {}
         self._lock: threading.Lock = threading.Lock()
-        self._next_gateway_epoch: int = 0
         self._listener_factory: Callable[..., McpLoopbackServer] | None = listener_factory
 
     def acquire_and_bind(self, handle: object, session: McpToolCaptureSession, cfg: Any) -> tuple[McpLoopbackServer, int]:
@@ -101,8 +100,7 @@ class SlotMcpGatewayRegistry:
                 return (entry.server, entry.turn_seq)
             if entry is not None:
                 stale = self._entries.pop(key, None)
-            self._next_gateway_epoch += 1
-            epoch = self._next_gateway_epoch
+            epoch = _GATEWAY_EPOCHS.next_epoch()
         if stale is not None:
             stale.server.close()
         srv = _start_mcp_server(session, cfg, epoch, self._listener_factory)

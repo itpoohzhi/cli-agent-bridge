@@ -5,10 +5,13 @@ import urllib.request
 from collections.abc import Mapping
 from dataclasses import FrozenInstanceError
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
+from adapters.stdio_drivers.muse_retained_turn import bind_muse_turn_scope
+from adapters.stdio_drivers.muse_session_lifecycle import MuseRetainingDriver
+from core.stdio_resident import runtime_wire
 from core.stdio_resident.mcp_capture_server import (
     McpLoopbackServer,
     TurnMcpSessionSpec,
@@ -25,6 +28,36 @@ from core.stdio_resident.turn_binding import (
     require_valid_binding,
     verify_binding_receipt,
 )
+
+
+def test_muse_wire_rejects_unbound_cancel_before_sending() -> None:
+    driver = MuseRetainingDriver()
+    handle = Mock(generation=1)
+    spec = TurnMcpSessionSpec(
+        mcp_url="http://127.0.0.1:49999/mcp", gateway_epoch=1,
+    )
+    with (
+        TurnWireSessionScope.bind(spec) as scope,
+        patch.object(driver, "prepare_turn", return_value=True) as prepare,
+        patch.object(driver, "encode_turn", return_value=b"prompt") as encode,
+    ):
+        assert not scope.binding_receipt().has_cancel_builder
+        with pytest.raises(TurnBindingError, match="missing_or_stale_turn_binding"):
+            runtime_wire._send_turn_input(driver, handle, "prompt", {}, 1.0)  # pyright: ignore[reportPrivateUsage]
+        prepare.assert_called_once_with(handle, {}, timeout_s=1.0)
+        encode.assert_not_called()
+        handle.write.assert_not_called()
+
+
+@pytest.mark.parametrize("gateway_epoch", [0, -1])
+def test_muse_binding_rejects_active_mcp_invalid_epoch(gateway_epoch: int) -> None:
+    spec = TurnMcpSessionSpec(
+        mcp_url="http://127.0.0.1:49999/mcp", gateway_epoch=gateway_epoch,
+        persistent_gateway=True, gateway_kind="persistent",
+    )
+    with TurnWireSessionScope.bind(spec) as scope:
+        with pytest.raises(TurnBindingError):
+            _ = bind_muse_turn_scope(scope, "sid-1")
 
 
 def test_gateway_epoch_is_read_only() -> None:

@@ -137,6 +137,20 @@ def test_zero_canon_always_starts_fresh_and_leaves(existing_sid: str | None) -> 
     assert decision.require_full_prompt
 
 
+@pytest.mark.parametrize("gateway_epoch", [0, -1])
+@pytest.mark.parametrize("existing_sid", [None, "sid-1"])
+def test_active_mcp_invalid_epoch_never_reuses(
+    gateway_epoch: int, existing_sid: str | None,
+) -> None:
+    fp = fingerprint(gateway_epoch=gateway_epoch)
+    decision = evaluate_retained_decision(fp, existing_sid, contract(fp))
+    assert decision.kind == "fresh"
+    assert decision.reason == "invalid_gateway_epoch"
+    assert decision.retire_sid == existing_sid
+    assert decision.leave_after_turn is True
+    assert decision.require_full_prompt is True
+
+
 def test_active_mcp_rejects_missing_binding() -> None:
     fp = fingerprint()
     decision = evaluate_retained_decision(fp, "sid-1", contract(fp, binding_valid=False))

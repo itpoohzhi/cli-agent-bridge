@@ -95,6 +95,8 @@ def _nonretained_reason(contract: RetainedTurnContract) -> str | None:
         or contract.fingerprint.gateway_kind != "persistent"
     ):
         return "ephemeral_mcp_forbidden"
+    if contract.mcp_active and contract.fingerprint.gateway_epoch <= 0:
+        return "invalid_gateway_epoch"
     if not contract.allow_retain:
         return "not_retainable"
     return None
