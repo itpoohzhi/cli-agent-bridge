@@ -126,8 +126,9 @@ def _step(
         return state, []
     if not isinstance(event, Mapping):
         raise ValueError("Responses event must be an object")
-    response = validate_responses_response(event.get("response", {}))
-    if "item" in event:
+    raw_response = event.get("response")
+    response = validate_responses_response({} if raw_response is None else raw_response)
+    if event.get("item") is not None:
         validate_responses_item(event["item"])
     state = replace(
         state,
@@ -158,7 +159,7 @@ def _step(
         if kind == "response.incomplete":
             response["status"] = "incomplete"
         has_calls = bool(state.calls) or any(
-            item.get("type") == "function_call" for item in response.get("output", [])
+            item.get("type") == "function_call" for item in response.get("output") or []
         )
         chunk = _chunk(state, {}, response_finish_reason(response, has_calls))
         if isinstance(response.get("usage"), Mapping):
@@ -262,7 +263,9 @@ class ResponsesSseLineReader:
                 event = json.loads(data)
             except (ValueError, UnicodeError):
                 return b"\n"
-            kind = str(event.get("type") or name) if isinstance(event, Mapping) else name
+            if not isinstance(event, Mapping):
+                return b"\n"
+            kind = str(event.get("type") or name)
             self._pending.extend(
                 self._transcoder.transcode(kind, event)
             )

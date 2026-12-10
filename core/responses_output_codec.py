@@ -12,8 +12,8 @@ def validate_responses_item(item: Any) -> None:
     if not isinstance(item, Mapping):
         raise ValueError("Responses output item must be an object")
     for key in ("content", "summary"):
-        if key in item:
-            parts = item[key]
+        parts = item.get(key)
+        if parts is not None:
             if not isinstance(parts, list) or not all(
                 isinstance(part, Mapping) for part in parts
             ):
@@ -24,11 +24,12 @@ def validate_responses_response(doc: Any) -> Mapping[str, Any]:
     """Проверяет контейнеры, общие для статического ответа и SSE-события."""
     if not isinstance(doc, Mapping):
         raise ValueError("Responses response must be an object")
-    output = doc.get("output", [])
-    if not isinstance(output, list):
-        raise ValueError("Responses output must be a list")
-    for item in output:
-        validate_responses_item(item)
+    output = doc.get("output")
+    if output is not None:
+        if not isinstance(output, list):
+            raise ValueError("Responses output must be a list")
+        for item in output:
+            validate_responses_item(item)
     if "incomplete_details" in doc and doc["incomplete_details"] is not None:
         if not isinstance(doc["incomplete_details"], Mapping):
             raise ValueError("Responses incomplete_details must be an object")
@@ -92,7 +93,7 @@ def responses_json_to_chat_completion(
     texts: list[str] = []
     reasoning: list[str] = []
     calls: list[dict[str, Any]] = []
-    for item in doc.get("output", []):
+    for item in doc.get("output") or []:
         kind = item.get("type")
         if kind == "function_call":
             calls.append(
@@ -108,14 +109,14 @@ def responses_json_to_chat_completion(
         elif kind == "message":
             texts.extend(
                 part["text"]
-                for part in item.get("content", [])
+                for part in item.get("content") or []
                 if part.get("type") == "output_text"
                 and isinstance(part.get("text"), str)
             )
         elif kind == "reasoning":
             reasoning.extend(
                 part["text"]
-                for part in item.get("summary", []) + item.get("content", [])
+                for part in (item.get("summary") or []) + (item.get("content") or [])
                 if isinstance(part.get("text"), str)
             )
     message: dict[str, Any] = {

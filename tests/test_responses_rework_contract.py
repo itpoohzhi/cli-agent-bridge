@@ -35,9 +35,7 @@ MALFORMED_EVENTS = [
     {"type": "response.completed", "response": {"output": "x"}},
     {"type": "response.created", "response": "x"},
     {"type": "response.completed", "response": {"output": 1}},
-    {"type": "response.completed", "response": {"output": None}},
     {"type": "response.completed", "response": {"output": [1]}},
-    {"type": "response.created", "response": None},
     {"type": "response.output_item.added", "item": "x"},
     {"type": "response.output_item.done", "item": {"content": "x"}},
     {"type": "response.output_item.done", "item": {"content": [None]}},
@@ -68,12 +66,45 @@ def test_invalid_utf8_event_name_is_replaced() -> None:
     assert b"".join(iter(reader.readline, b""))
 
 
-@pytest.mark.parametrize("data", [b"[]", b"null", b"1", b'"x"'])
-def test_non_object_event_is_terminal_reader_error(data: bytes) -> None:
-    reader = ResponsesSseLineReader(io.BytesIO(b"data: " + data + b"\n\n").readline)
-    output = b"".join(iter(reader.readline, b""))
-    assert b"upstream_invalid_response" in output
-    assert output.count(b"data: [DONE]") == 1
+@pytest.mark.parametrize(
+    ("output", "expected_reasoning"),
+    [
+        (None, None),
+        ([{"type": "message", "content": None}], None),
+        ([{"type": "reasoning", "summary": [], "content": None}], None),
+        ([{"type": "reasoning", "summary": None, "content": []}], None),
+        ([{"type": "reasoning", "summary": [{"text": "why"}], "content": None}], "why"),
+        ([{"type": "reasoning", "summary": None, "content": [{"text": "why"}]}], "why"),
+    ],
+)
+def test_nullable_output_containers(output: Any, expected_reasoning: str | None) -> None:
+    result = responses_json_to_chat_completion({"status": "completed", "output": output})
+    choice = result["choices"][0]
+    assert choice["finish_reason"] == "stop"
+    assert choice["message"]["content"] == ""
+    assert choice["message"].get("reasoning_content") == expected_reasoning
+
+
+@pytest.mark.parametrize("response", [None, {"output": None}])
+def test_nullable_event_containers_do_not_interrupt_stream(response: Any) -> None:
+    transcoder = ResponsesSseTranscoder()
+    events = [
+        {"type": "response.created", "response": response},
+        {"type": "response.output_item.added", "item": None},
+        {"type": "response.output_text.delta", "delta": "yes"},
+        {"type": "response.output_item.done", "item": None},
+        {"type": "response.completed", "response": response},
+    ]
+    lines = [
+        line
+        for event in events
+        for line in transcoder.transcode(event["type"], {**event, "response": response})
+    ]
+    chunks = [json.loads(line[6:]) for line in lines if line.startswith(b"data: {")]
+    assert all("error" not in chunk for chunk in chunks)
+    assert chunks[1]["choices"][0]["delta"]["content"] == "yes"
+    assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+    assert lines.count(b"data: [DONE]\n") == 1
 
 
 @pytest.mark.parametrize(
