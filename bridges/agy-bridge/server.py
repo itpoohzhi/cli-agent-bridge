@@ -150,9 +150,14 @@ from agy_runtime import (  # noqa: E402
     sqlite_tail_lifecycle, sse_body_runner, sse_stream_helpers, tool_turn_helpers, turn_usage_finalize as _u_fin, zc_static_cwd, zero_canon_profile,
 )
 from agy_runtime.effort_reject_fallback import preflight_agy_request as _preflight_agy_request  # noqa: E402
-from core.agy_catalog_probe import AgyCatalogProbe, CatalogScope  # noqa: E402
+from core.agy_catalog_probe import AgyCatalogProbe, CatalogProbeConfig, CatalogScope  # noqa: E402
 
-_LIVE_CATALOG_PROBE = AgyCatalogProbe()
+_LIVE_CATALOG_PROBE = AgyCatalogProbe(config=CatalogProbeConfig.from_env(default_bg=True))
+
+
+def _catalog_scope() -> CatalogScope:
+    slot_label = active_docker_slot_label(LAUNCHER)
+    return CatalogScope("docker" if slot_label != "off" else "host", None if slot_label == "off" else slot_label, str(_cached_agy_binary_sha256() or ""), str(FLEET.get("sha256", "")))
 from agy_runtime.drain_policy import run_post_eof_drain  # noqa: E402
 from agy_runtime.explicit_turn_commit import abort_explicit_turn_safe, finalize_deferred_explicit_turn  # noqa: E402
 from agy_runtime.hygiene_runtime import HygieneRuntime, ManagedSqliteRoPool  # noqa: E402
@@ -7514,13 +7519,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._reject(503, "model_unavailable", "model missing from fleet catalogue", model_id, model_len)
                     return
                 if _live_catalog_preflight_enabled():
-                    slot_label = active_docker_slot_label(LAUNCHER)
-                    scope = CatalogScope(
-                        execution_kind="docker" if slot_label != "off" else "host",
-                        slot_id=None if slot_label == "off" else slot_label,
-                        binary_fingerprint=str(_cached_agy_binary_sha256() or ""),
-                        config_generation=str(FLEET.get("sha256", "")),
-                    )
+                    scope = _catalog_scope()
                     raw_eff = req.get("reasoning_effort")
                     preflight_adm = _preflight_agy_request(
                         model_id=model_id,
@@ -8174,6 +8173,8 @@ def main() -> None:
     _ = _sweep_workspace()
     threading.Thread(target=_sweep_loop, daemon=True).start()
     _stat_sha_cache.DEFAULT_STAT_SHA_CACHE.warm_up(AGY_BIN)
+    if _live_catalog_preflight_enabled():
+        _ = _LIVE_CATALOG_PROBE.warm_up(_catalog_scope())
     _log(f"fleet_sha256={FLEET['sha256']} models={len(FLEET['order'])}")
     lossless_failure_bridge.log_startup_timeouts(DYNAMIC_CONFIG_PATH, _log)
     try:
@@ -8187,7 +8188,10 @@ def main() -> None:
         f"queue_timeout={QUEUE_TIMEOUT_S}s timeout={TIMEOUT_S}s keepalive={KEEPALIVE_S}s api_key={api_key_present}"
     )
     print(f"[agy-bridge] listening on http://{HOST}:{PORT}/v1", flush=True)
-    raise SystemExit(_LIFECYCLE.serve_forever(server))
+    try:
+        raise SystemExit(_LIFECYCLE.serve_forever(server))
+    finally:
+        _LIVE_CATALOG_PROBE.close()
 
 
 if __name__ == "__main__":

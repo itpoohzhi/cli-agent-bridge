@@ -2,6 +2,7 @@ import importlib
 import inspect
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock
@@ -253,3 +254,155 @@ def test_preflight_requires_scope_and_matches_admission(scope):
 
     expected = guard.admit_agy_request(scope=scope, **kwargs)
     assert preflight(scope=scope, **kwargs) == expected
+
+
+def _gated(entered, release, skip=0):
+    outputs, left = iter([f"{MODEL}-high", f"{MODEL}-low"]), [skip]
+
+    def run(*_args):
+        output = next(outputs)
+        if left[0] > 0:
+            left[0] -= 1
+        else:
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("runner was not released")
+        return 0, output
+
+    return Mock(side_effect=run)
+
+
+def _bg(**kwargs):
+    return CatalogProbeConfig(background_refresh=True, **kwargs)
+
+
+def test_background_stale_while_revalidate_singleflight(scope, clock):
+    entered, release = threading.Event(), threading.Event()
+    runner = _gated(entered, release, skip=1)
+    probe = AgyCatalogProbe(runner, clock, _bg(positive_ttl_s=10))
+    first = probe.get(scope, force=True)
+    clock.return_value = 111.0
+    try:
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            started = time.perf_counter()
+            seen = list(executor.map(lambda _: probe.get(scope), range(8)))
+            assert time.perf_counter() - started < 0.1
+        assert entered.wait(5)
+        assert all(item is first for item in seen)
+    finally:
+        release.set()
+        probe.close(5)
+    assert runner.call_count == 2
+    assert probe.get(scope).efforts_by_model == {MODEL: ("low",)}
+
+
+def test_background_cold_miss_returns_warming_up(scope, clock):
+    entered, release = threading.Event(), threading.Event()
+    runner = _gated(entered, release)
+    probe = AgyCatalogProbe(runner, clock, _bg())
+    try:
+        started = time.perf_counter()
+        cold = probe.get(scope)
+        assert time.perf_counter() - started < 0.1
+        assert (cold.status, cold.reason_code) == ("error", "warming_up")
+        assert entered.wait(5)
+        assert probe.get(scope).reason_code == "warming_up"
+        assert probe.warm_up(scope) is False
+        assert runner.call_count == 1
+    finally:
+        release.set()
+        probe.close(5)
+    assert probe.get(scope).status == "ok"
+
+
+def test_warm_up_and_close_stop_new_refreshes(scope, clock):
+    runner = Mock(return_value=(0, f"{MODEL}-high"))
+    probe = AgyCatalogProbe(runner, clock, _bg())
+    assert probe.warm_up(scope) is True
+    probe.close(5)
+    assert probe.get(scope).status == "ok"
+    assert probe.warm_up(scope) is False
+    other = CatalogScope("host", "slot-b", "binary-a", "generation-a")
+    assert probe.warm_up(other) is False
+    assert probe.get(other).reason_code == "warming_up"
+    assert runner.call_count == 1
+
+
+def test_close_waits_for_active_refresh_using_config_timeout(scope: CatalogScope) -> None:
+    import threading
+    import time
+    from unittest.mock import patch
+
+    entered = threading.Event()
+    release = threading.Event()
+    joined: list[threading.Thread] = []
+    config = CatalogProbeConfig(background_refresh=True, wait_timeout_s=6.0)
+
+    def run(*_args: object, **_kwargs: object) -> tuple[int, str]:
+        entered.set()
+        release.wait()
+        return 0, f"{MODEL}-high"
+
+    runner = Mock(side_effect=run)
+    probe = AgyCatalogProbe(runner, time.monotonic, config)
+    original_join = threading.Thread.join
+
+    def join(thread: threading.Thread, timeout: float | None = None) -> None:
+        joined.append(thread)
+        assert entered.is_set()
+        assert thread.is_alive()
+        assert not release.is_set()
+        assert timeout == config.wait_timeout_s
+        release.set()
+        original_join(thread, timeout)
+        assert not thread.is_alive()
+
+    try:
+        assert probe.warm_up(scope) is True
+        assert entered.wait(config.wait_timeout_s)
+        with (
+            patch("core.agy_catalog_probe.time.monotonic", return_value=100.0),
+            patch.object(threading.Thread, "join", new=join),
+        ):
+            probe.close()
+        assert len(joined) == 1
+        assert not joined[0].is_alive()
+        assert release.is_set()
+        assert probe.get(scope).status == "ok"
+        assert runner.call_count == 1
+    finally:
+        release.set()
+        probe.close(config.wait_timeout_s)
+
+
+def test_config_from_env_reads_overrides(monkeypatch):
+    assert CatalogProbeConfig.from_env({}) == CatalogProbeConfig()
+    assert CatalogProbeConfig.from_env({}, default_bg=True).background_refresh
+    config = CatalogProbeConfig.from_env({
+        "AGY_LIVE_CATALOG_BG_REFRESH_ENABLED": "1",
+        "AGY_LIVE_CATALOG_TTL_S": "30",
+        "AGY_LIVE_CATALOG_NEGATIVE_TTL_S": "0",
+        "AGY_LIVE_CATALOG_ERROR_TTL_S": "2.5",
+        "AGY_LIVE_CATALOG_RUNNER_TIMEOUT_S": "7",
+    })
+    assert config == CatalogProbeConfig(
+        30.0, 0.0, 2.5, runner_timeout_s=7.0, background_refresh=True,
+    )
+    monkeypatch.setenv("AGY_LIVE_CATALOG_TTL_S", "42")
+    assert CatalogProbeConfig.from_env().positive_ttl_s == 42.0
+
+
+def test_config_from_env_kill_switch_and_invalid_values():
+    off = {"AGY_LIVE_CATALOG_BG_REFRESH_ENABLED": "0"}
+    assert not CatalogProbeConfig.from_env(off, default_bg=True).background_refresh
+    bad = {
+        "AGY_LIVE_CATALOG_BG_REFRESH_ENABLED": "maybe",
+        "AGY_LIVE_CATALOG_TTL_S": "0",
+        "AGY_LIVE_CATALOG_NEGATIVE_TTL_S": "-1",
+        "AGY_LIVE_CATALOG_ERROR_TTL_S": "nan",
+        "AGY_LIVE_CATALOG_RUNNER_TIMEOUT_S": "abc",
+    }
+    assert CatalogProbeConfig.from_env(bad) == CatalogProbeConfig()
+    assert CatalogProbeConfig.from_env(bad, default_bg=True) == CatalogProbeConfig(
+        background_refresh=True,
+    )
