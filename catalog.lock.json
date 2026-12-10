@@ -1,7 +1,7 @@
 {
-  "compiled_at": "2026-12-10T09:37:51+0300",
+  "compiled_at": "2026-12-10T11:46:26+0300",
   "compiler_version": 1,
-  "fleet_sha256": "6c22ba2add31503395c66e6a2bbf0cad0340609f7d760aa52f4602e8858bdaf4",
+  "fleet_sha256": "1a9151f8cc9a336361295c797b17416ecf2f2825001771d8b138053df832e3ee",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
@@ -28,13 +28,13 @@
       "opencode-go-step.yaml": "049d5af1dfe280466d0d511bb3293d459af976358473f3977927048ab01fdcb7",
       "opencode-go-sub1.yaml": "cfec5e987e81f50f9e2f1db08296d7b39ce6a91c53f1ff09d52f34a31a2d9913",
       "opencode-go-sub2.yaml": "a0a9a852f7751c54d875ebb71e526a585b263e85bebd9cb9d2533f3fdb5faea7",
-      "opencode-go-subq.yaml": "d1774466bf8b9c4c76e154eff9d68445090b04c66f186763feaf7a96f8f8733c",
+      "opencode-go-subq.yaml": "ade0d58068e1265c36142f8fa95a9abf758a2a9711c69b63cf8294ba41f24e41",
       "opencode-go.yaml": "4a13fc284365591e4db0195da784c029d65374d85c8482c7f3f14545195687e8",
       "opencode-resident.yaml": "8453a5d1911744e0b15096215fc3dbf9d9415f33d1b948a6d0672e24c29295c7",
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
       "qoder-acp.yaml": "7f6bd8ca259b56c98a0841ea3f8d833d9a64f3d3689dd474be6f190863736335"
     },
-    "manifests_sha256": "f8c236aa56450b8807a8c18a7f6d6a1dfd38d3133415f85f100b0affd4b124e6"
+    "manifests_sha256": "5f42c2bddb5304b5951b0cff49f356126c9cd5a791a6912690d3af9d629720fd"
   },
   "models": {
     "beam-free": {

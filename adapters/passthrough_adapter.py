@@ -24,6 +24,7 @@ import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping, Optional, TypedDict, Unpack, cast
 
 from adapters.passthrough_pool import (
@@ -31,6 +32,8 @@ from adapters.passthrough_pool import (
 )
 
 from core import passthrough_precommit
+from core.responses_request_codec import ResponsesRequestError, encode_responses_request
+from core.responses_sse_transcoder import ResponsesSseLineReader, responses_json_to_chat_completion
 from core.backend_adapter import (
     SESSIONS_NONE,
     STREAMING_NATIVE,
@@ -1219,7 +1222,8 @@ class PassthroughAdapter(BackendAdapter):
     """Бэкенд `kind=passthrough`: модели каталога, раw-шов исполнения вместо `execute_turn`."""
 
     kind = KIND
-    CONSTRAINTS = KindConstraints(base_url_allowed=True, api_key_env_allowed=True)
+    CONSTRAINTS = KindConstraints(base_url_allowed=True, api_key_env_allowed=True,
+        options_schema=MappingProxyType({"upstream_api": ("chat_completions", "responses")}))
     capabilities = Capabilities(
         sessions=SESSIONS_NONE, streaming=STREAMING_NATIVE, usage="exact"
     )
@@ -1379,7 +1383,25 @@ class PassthroughAdapter(BackendAdapter):
 
     def _supports_stream_options(self, path: str, request: Mapping[str, Any]) -> bool:
         from core.passthrough_stream_options import supports_stream_options
-        return supports_stream_options(path, getattr(self, "config", None))
+        return not PassthroughAdapter._uses_responses_api(self) and supports_stream_options(path, getattr(self, "config", None))
+
+    def _uses_responses_api(self) -> bool:
+        return ((getattr(self, "config", None) or {}).get("options") or {}).get("upstream_api") == "responses"
+
+    def _prepare_wire_exchange(self, path: str, raw: bytes, request: Mapping[str, Any], *, internal_stream: bool) -> tuple[str, bytes]:
+        """Тонкий шов декларативного Responses-транспорта; request остаётся Chat."""
+        route, separator, query = path.partition("?")
+        if route not in ("/v1/chat/completions", "/chat/completions"):
+            raise ResponsesRequestError("responses upstream requires chat completions input")
+        try:
+            body = json.loads(raw)
+        except (ValueError, UnicodeError) as exc:
+            raise ResponsesRequestError("request must be valid JSON") from exc
+        encoded = encode_responses_request(body, force_stream=internal_stream or bool(request.get("stream")))
+        return "/v1/responses" + (separator + query if separator else ""), json.dumps(encoded, ensure_ascii=False).encode("utf-8")
+
+    def _response_readline(self, resp: http.client.HTTPResponse, model: str = "") -> Callable[[int], bytes]:
+        return ResponsesSseLineReader(resp.readline, default_model=model).readline if self._uses_responses_api() else resp.readline
 
     def _upstream_headers(
         self,
@@ -1639,9 +1661,18 @@ class PassthroughAdapter(BackendAdapter):
                 deadline=deadline,
                 mode_spec=options["mode_spec"],
                 client_gone_fn=options.get("client_gone_fn"),
+                default_model=options.get("default_model", ""),
             )
         else:
             body = _read_bounded(resp, self.limits.max_body_bytes)
+            if self._uses_responses_api() and resp.status == 200 and not sse and "json" in (resp.getheader("Content-Type") or "").lower() and (resp.getheader("Content-Encoding") or "identity").lower() == "identity":
+                try:
+                    doc = json.loads(body)
+                    if not isinstance(doc, dict):
+                        raise ValueError("expected a Responses object")
+                    body = json.dumps(responses_json_to_chat_completion(doc, options.get("default_model", "")), ensure_ascii=False).encode("utf-8")
+                except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                    raise NonstreamError(502, "upstream_invalid_response", "invalid Responses JSON") from exc
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("upstream total deadline exceeded")
         return body, aggregate
@@ -1751,6 +1782,7 @@ class PassthroughAdapter(BackendAdapter):
         deadline = context[1] if len(context) > 1 else kw.get("deadline")
         sanitize = self._sanitize_enabled()
         kw.update(
+            default_model=str(request.get("model") or ""),
             deadline=deadline,
             sanitize=sanitize,
             mode_spec=self._request_mode(request),
@@ -1806,6 +1838,7 @@ class PassthroughAdapter(BackendAdapter):
         mode_spec: NormalizerModeSpec = DEFAULT_EMULATE_SPEC,
         *,
         client_gone_fn: Callable[[], bool] | None = None,
+        default_model: str = "",
     ) -> bytes:
         lim = self.limits
 
@@ -1815,7 +1848,7 @@ class PassthroughAdapter(BackendAdapter):
             window.record_signal(kind, keys)
 
         reader = _TimedSseReader(
-            resp.readline, lambda _f: None, lim, math.inf, window, True
+            self._response_readline(resp, default_model), lambda _f: None, lim, math.inf, window, True
         )
         try:
             events = iter_sse_events(reader.readline, lim.max_body_bytes)
@@ -1853,6 +1886,7 @@ class PassthroughAdapter(BackendAdapter):
                 [0],
                 options.get("mode_spec", DEFAULT_EMULATE_SPEC),
                 client_gone_fn=options.get("client_gone_fn"),
+                default_model=options.get("default_model", ""),
             ),
         )
 
@@ -1873,6 +1907,7 @@ class PassthroughAdapter(BackendAdapter):
                 sig_box,
                 kw.get("mode_spec", DEFAULT_EMULATE_SPEC),
                 client_gone_fn=kw.get("client_gone_fn"),
+                default_model=kw.get("default_model", ""),
             )
         except NonstreamError as exc:
             if exc.status == 499:
@@ -1980,7 +2015,7 @@ class PassthroughAdapter(BackendAdapter):
         )
         try:
             sink.start(200, headers)
-            outcome = relay_sse(resp.readline, sink.write, **kw)
+            outcome = relay_sse(self._response_readline(resp, kw.get("default_model", "")), sink.write, **kw)
         except (socket.timeout, OSError, http.client.HTTPException) as exc:
             return self._stream_io_error(sink, outcome, {**kw, "error": exc})
         finally:

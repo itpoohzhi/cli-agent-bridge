@@ -395,7 +395,7 @@ def backend_entry_error(
                     return f"backend_{opt_key}_invalid"
         else:
             # legacy: BRIDGE_PROVIDER_CONSTRAINTS_ENABLED
-            if kind == "stdio_resident":
+            if kind in ("stdio_resident", PASSTHROUGH_KIND):
                 if not isinstance(options, dict):
                     return "backend_options_invalid"
                 kc = kind_constraints(kinds, kind)

@@ -1,7 +1,7 @@
 # Провайдер opencode-go-subq: subq-savant-1.4-free напрямую из подписки OpenCode Go через геороутер :10830/go/v1.
 # Выделенный backend не трогает default_body_extra (thinking disabled) провайдера deepseek-v4.1-flash.
-# Нативный апстрим https://opencode.ai/inference/go/openai/v1 принимает function_call_output
-# через /responses; шлюз :9882 пока проксирует /chat/completions.
+# Шлюз :9882 переводит клиентские /v1/chat/completions в нативный /responses
+# через transport.bridge.options.upstream_api: responses, включая function_call_output.
 manifest_version: 1
 provider_id: opencode-go-subq
 kind: passthrough
@@ -12,7 +12,7 @@ routing: {weight: 100}
 owned_by: opencode-go
 failover: {statuses: [402, 403], error_types: [permission_error, credit_exhausted, payment_required], message_markers: [credit, subscription, 'usage limit', 'go usage', payment], pool: opencode-go, pool_label: 'OpenCode Go'}
 transport:
-  bridge: {base_url: 'http://127.0.0.1:10830/go/v1'}
+  bridge: {base_url: 'http://127.0.0.1:10830/go/v1', options: {upstream_api: responses}}
   direct:
     type: http
     http:
@@ -48,8 +48,5 @@ models_overrides:
     input: [text]
 params:
   effort_field: reasoning_effort
-  effort_map:
-    'off':
-      reasoning_effort: none
   adaptive_whitelist: [reasoning_effort]
   strip_always: [thinking]
