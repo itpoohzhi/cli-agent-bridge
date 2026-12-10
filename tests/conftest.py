@@ -168,7 +168,7 @@ def _reset_singletons(full: bool, dirty: list[str]) -> None:
             _drain_procs(mod, tag, dirty)
         _run_hooks(mod, full)
         if full and not tag and hasattr(mod, "_active_turns"):
-            mod._active_turns = None
+            setattr(mod, "_active_turns", None)
 
 
 @pytest_asyncio.fixture(autouse=True, loop_scope="session")
@@ -229,7 +229,7 @@ def isolated_gateway_policy(
 ) -> Generator[None, None, None]:
     """Не читать и не изменять карантин, квоты и runtime-флаги рабочего стенда."""
     from core.model_penalty import ModelPenaltyTracker
-
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(tmp_path / "quota.json"))
     srv = sys.modules.get("server")
     if srv is not None:
         monkeypatch.setattr(srv, "_PENALTY_TRACKER", ModelPenaltyTracker(tmp_path / "penalties.json"))

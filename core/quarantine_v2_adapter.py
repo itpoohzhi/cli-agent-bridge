@@ -20,6 +20,8 @@ from core.quarantine_outcome import QuarantineOutcome, TerminalOutcomeRegistry
 from core.quarantine_v2_config import QuarantineV2Settings, classify_bridge_reason, is_v2_enabled
 from core.quarantine_v2_format import format_status, invalid_key_status, safe_peek
 from core.quarantine_v2_format import safe_tick_step, sanitize_transport, snapshot_payload
+from core.sq_composition import get_runtime
+from core.sq_types import Outcome, PairKey
 
 __all__ = ("QuarantineV2Settings", "QuarantineV2Tracker", "classify_bridge_reason", "is_v2_enabled")
 
@@ -110,7 +112,6 @@ class QuarantineV2Tracker:
             raise ValueError("enabled must be a boolean")
         self.set_mode("enforcing" if enabled else "shadow")
         return self.enabled
-
     def get_model_status(self, model_id: str, transport: str | None = None) -> dict[str, Any]:
         now = float(self._clock())
         with self._lock:
@@ -122,11 +123,9 @@ class QuarantineV2Tracker:
             decision = decide(ctx, key, now, journal=False)
             rec = safe_peek(ctx.state_dir, key, read_only=True)
             return {**format_status(key, decision, rec, now, ctx.cfg), **self._mode_meta()}
-
     def is_penalized(self, model_id: str, transport: str | None = None) -> tuple[bool, float]:
         st = self.get_model_status(model_id, transport)
         return bool(st["is_penalized"]), float(st["remaining_cooldown"])
-
     def try_acquire_probe(
         self, model_id: str, transport: str | None = None, request_id: str | None = None
     ) -> bool:
@@ -135,7 +134,6 @@ class QuarantineV2Tracker:
         with self._lock:
             key = self._safe_key(model_id, transport)
             return key is not None and bool(acquire_probe(self._ctx, key, now, request_id).granted)
-
     def allow_probe_if_reserved(
         self, model_id: str, stat: Mapping[str, Any], transport: str | None = None,
         request_id: str | None = None,
@@ -144,7 +142,6 @@ class QuarantineV2Tracker:
         if stat.get("state") == "PROBE" and stat.get("reason") == "PROBE_RESERVED":
             return self.try_acquire_probe(model_id, transport, request_id)
         return False
-
     def heartbeat_probe(
         self, model_id: str, transport: str | None, request_id: str, idle_timeout_s: float | None = None
     ) -> bool:
@@ -153,14 +150,12 @@ class QuarantineV2Tracker:
         with self._lock:
             key = self._safe_key(model_id, transport)
             return key is not None and heartbeat_probe_lease(self._ctx, key, request_id, now, idle_timeout_s)
-
     def release_probe(self, model_id: str, transport: str | None, request_id: str, reason: str) -> bool:
         """Немедленно снимает лизу владельца (client_gone/discard)."""
         now = float(self._clock())
         with self._lock:
             key = self._safe_key(model_id, transport)
             return key is not None and release_probe_lease(self._ctx, key, request_id, now, reason)
-
     def record_terminal_outcome(self, outcome: QuarantineOutcome) -> bool:
         """Ровно один терминальный исход на request_id; False — повтор, штраф не усиливается."""
         if not self._registry.record_once(outcome):
@@ -173,7 +168,6 @@ class QuarantineV2Tracker:
         else:
             self.record_start_success(outcome.model_id, **kw)
         return True
-
     def _event_source_for_key(self, key: str, now: float) -> str:
         rec = safe_peek(self._ctx.state_dir, key)
         if rec is not None and rec.get("state") == "PROBE":
@@ -181,7 +175,6 @@ class QuarantineV2Tracker:
             if isinstance(locked, (int, float)) and now < float(locked):
                 return "probe"
         return "traffic"
-
     def record_start_failure(
         self,
         model_id: str,
@@ -195,6 +188,11 @@ class QuarantineV2Tracker:
         with self._lock:
             if (key := self._safe_key(model_id, transport)) is None:
                 return False, 0, 0.0
+            if (runtime := get_runtime()).is_enabled():
+                runtime.record_outcome(pair := PairKey(*key.split("|", 1)), Outcome.FAIL_OTHER, now, quota_reset_seconds)
+                rec_sq = runtime.owner.snapshot(pair)
+                return (not runtime.decide_route(pair.model_id, pair.transport_id, now).allow,
+                        rec_sq.consecutive_failures if rec_sq else 0, rec_sq.quarantine_until_s if rec_sq else 0.0)
             klass = classify_bridge_reason(error_reason)
             ev = Event(key, klass, source=self._event_source_for_key(key, now), quota_reset_seconds=quota_reset_seconds)
             rec = record_event(self._ctx, ev, now, request_id)
@@ -204,16 +202,16 @@ class QuarantineV2Tracker:
             st = format_status(key, decision, rec_dict, now, self._ctx.cfg.MODE)
         mirror_quarantine(key, rec_dict, now, mode, quota_cache, state_dir=state_dir)
         return bool(st["is_penalized"]), int(st["fails"]), float(st["penalized_until"])
-
     def record_start_success(
         self, model_id: str, transport: str | None = None, request_id: str | None = None
     ) -> None:
         now = float(self._clock())
         with self._lock:
             if (key := self._safe_key(model_id, transport)) is not None:
+                if (runtime := get_runtime()).is_enabled():
+                    return runtime.record_outcome(PairKey(*key.split("|", 1)), Outcome.SUCCESS, now)
                 ev = Event(key, "OK_200", source=self._event_source_for_key(key, now))
                 record_event(self._ctx, ev, now, request_id)
-
     def manually_penalize(
         self, model_id: str, duration_s: float = 300.0, transport: str | None = None
     ) -> dict[str, Any]:
@@ -230,15 +228,20 @@ class QuarantineV2Tracker:
             else:
                 record_event(self._ctx, Event(key, "QUOTA", quota_reset_seconds=dur), now)
             return self.get_model_status(model_id, transport)
-
     def unpenalize_model(self, model_id: str, transport: str | None = None) -> None:
         now = float(self._clock())
         with self._lock:
+            if (runtime := get_runtime()).is_enabled():
+                return runtime.unban(PairKey(*self.resolve_pair_key(model_id, transport).split("|", 1)), now)
             clear(self._ctx, self.resolve_pair_key(model_id, transport), now, reset_escalation=True)
-
     def reset_all(self) -> dict[str, list[str]]:
         now = float(self._clock())
         with self._lock:
+            if (runtime := get_runtime()).is_enabled():
+                pairs = [r.pair for r in runtime.owner.snapshots()]
+                for pair in pairs:
+                    runtime.unban(pair, now)
+                return {"cleared": [f"{p.model_id}|{p.transport_id}" for p in pairs], "skipped_legacy": [], "skipped_hard_excluded": []}
             snap = Ledger(self._ctx.state_dir).read_snapshot()
             buckets: dict[str, list[str]] = {k: [] for k in ("CLEARED", "LEGACY_NOOP", "HARD_EXCLUDED", "NOT_FOUND")}
             errors: list[str] = []
@@ -256,15 +259,14 @@ class QuarantineV2Tracker:
                 "skipped_legacy": buckets["LEGACY_NOOP"],
                 "skipped_hard_excluded": buckets["HARD_EXCLUDED"],
             }
-
     def tick_now(self) -> bool:
+        if (runtime := get_runtime()).is_enabled():
+            return bool(runtime.tick(float(self._clock())))
         with self._lock:
             return tick(self._ctx, float(self._clock()))
-
     def gc_now(self) -> int:
         with self._lock:
             return gc(self._ctx, float(self._clock()))
-
     def get_quarantine_payload(self, all_catalog_models: list[str] | None = None) -> dict[str, Any]:
         now = float(self._clock())
         with self._lock:
@@ -293,7 +295,6 @@ class QuarantineV2Tracker:
                     **self._mode_meta(),
                 },
             }
-
     def start_ticker(self, stop_event: threading.Event | None = None) -> threading.Thread:
         """Запускает фоновый поток tick/gc v2; останавливается по stop_event."""
         with self._lock:
@@ -301,7 +302,6 @@ class QuarantineV2Tracker:
                 return self._ticker
             stopper = stop_event or threading.Event()
             tick_s, gc_s = self._settings.tick_interval_s, self._settings.gc_interval_s
-
             def _loop() -> None:
                 last_gc = time.monotonic()
                 safe_tick_step(self.tick_now)

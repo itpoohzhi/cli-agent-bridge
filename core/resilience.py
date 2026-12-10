@@ -29,6 +29,9 @@ from datetime import datetime, timezone
 from types import TracebackType
 from typing import Any, Protocol
 
+from core.sq_composition import get_runtime
+from core.sq_scheduler import ProbeLease
+
 # --------------------------------------------------------------------------- исключения
 
 
@@ -63,9 +66,6 @@ class BulkheadCapacityExceeded(ResilienceError):
 
     def __init__(self, backend_id: str, retry_after: int) -> None:
         super().__init__(backend_id, retry_after, "bulkhead capacity exceeded")
-
-
-# --------------------------------------------------------------------------- настройки и флаги
 
 _TRUE = frozenset({"1", "true", "yes", "on"})
 _FALSE = frozenset({"0", "false", "no", "off"})
@@ -357,7 +357,6 @@ class ResilienceFlags:
         )
 
 
-# --------------------------------------------------------------------------- Circuit Breaker
 
 
 class CircuitBreakerState(enum.Enum):
@@ -510,7 +509,6 @@ class CircuitBreaker:
             }
 
 
-# --------------------------------------------------------------------------- Bulkhead
 
 
 class BulkheadLease:
@@ -559,7 +557,6 @@ class Bulkhead:
         self._sem.release()
 
 
-# --------------------------------------------------------------------------- RetryPolicy
 
 
 def is_transient_backend_error(exc: BaseException | None) -> bool:
@@ -646,7 +643,6 @@ class RetryPolicy:
         return delay
 
 
-# --------------------------------------------------------------------------- Lease и Manager
 
 
 class ResilienceLease:
@@ -785,14 +781,18 @@ class ResilienceManager:
                 self._bulkheads[backend_id] = bulkhead
             return bulkhead
 
-    def acquire(self, backend_id: str) -> ResilienceLease:
+    def acquire(self, backend_id: str, *, probe_reservation: ProbeLease | None = None) -> ResilienceLease:
         """Допуск запроса к бэкенду либо `CircuitBreakerOpen`/`BulkheadCapacityExceeded`."""
         settings = self._flags.current()
         if not settings.enabled or not (settings.circuit_breaker or settings.bulkhead):
             return ResilienceLease(backend_id)
         breaker: CircuitBreaker | None = None
-        generation, is_probe = 0, False
-        if settings.circuit_breaker:
+        reserved = bool(probe_reservation and (runtime := get_runtime()).is_enabled()
+                        and backend_id == probe_reservation.pair.transport_id
+                        and runtime.epoch_owner.is_current(probe_reservation.epoch)
+                        and not probe_reservation.hung and probe_reservation in runtime.scheduler.active_leases())
+        generation, is_probe = 0, reserved
+        if settings.circuit_breaker and not reserved:
             breaker = self._breaker_for(backend_id, settings)
             allowed, generation, is_probe = breaker.acquire()
             if not allowed:

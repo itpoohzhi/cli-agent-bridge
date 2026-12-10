@@ -39,6 +39,7 @@ from core.drain_policy import (
     resolve_drain_hold_timeout_s,
 )
 from core.drain_response import build_drain_http_response, format_drain_event
+from core.sq_composition import get_runtime
 from core.turn_session_manager import (
     SNAPSHOT_SCHEMA_VERSION,
     TurnSessionManager,
@@ -435,13 +436,11 @@ class HubLifecycleManager:
         self._log_fn = log_fn
         self._on_shutdown_complete = on_shutdown_complete or force_kill_fn
         self._on_drain_start_fn = on_drain_start_fn
-
         self.shutdown_requested = threading.Event()
         self.drain_started = threading.Event()
         self.drain_completed = threading.Event()
         self.state: str = DrainState.READY
         self.last_signal: int | None = None
-
         self._lock = threading.Lock()
         self._server: Any = None
         self._drain_thread: threading.Thread | None = None
@@ -529,11 +528,8 @@ class HubLifecycleManager:
         with self._lock:
             if self._drain_thread is not None and self._drain_thread.is_alive():
                 return self._drain_thread
-            worker = threading.Thread(
-                target=self._drain_worker_loop,
-                name="hub-drain-coordinator",
-                daemon=True,
-            )
+            get_runtime().start()
+            worker = threading.Thread(target=self._drain_worker_loop, name="hub-drain-coordinator", daemon=True)
             self._drain_thread = worker
             worker.start()
             return worker
@@ -579,6 +575,10 @@ class HubLifecycleManager:
             srv = self._server
 
         try:
+            try:
+                get_runtime().stop()
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"sliding_quarantine_stop_error error={exc}")
             if self._on_drain_start_fn is not None:
                 self._on_drain_start_fn()
             eff_timeout, clamped, exit_timeout_s = (

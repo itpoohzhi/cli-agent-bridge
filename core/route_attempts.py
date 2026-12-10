@@ -12,6 +12,8 @@ from core.replay_policy import quota_failover_eligibility
 from core.retry_control import MAX_TOTAL_ATTEMPTS_LIMIT
 from core.route_health_policy import AttemptDecision, RetryBudgetConfig, RetryReason, compute_attempt_decision, validate_retry_config
 from core.routing_contract import PreSendTransientError
+from core.sq_composition import get_runtime
+from core.sq_types import Outcome, PairKey
 
 DEFAULT_ROUTE_FAILOVER_STATUSES = frozenset({401, 503})
 ALLOWED_FAILOVER_STATUSES = frozenset({401, 402, 403, 429, 503})
@@ -27,7 +29,6 @@ _SAFE_REASONS = {
     503: "upstream unavailable (HTTP 503)",
 }
 
-
 def parse_upstream_error(body: bytes) -> tuple[str, str]:
     """Извлекает `(error.type|code, error.message)` из JSON-тела отказа; мусор — пустые строки."""
     try:
@@ -41,7 +42,6 @@ def parse_upstream_error(body: bytes) -> tuple[str, str]:
     kind = node.get("type") or node.get("code") or ""
     message = node.get("message") or ""
     return (kind if isinstance(kind, str) else "", message if isinstance(message, str) else "")
-
 
 def is_route_refusal_status(
     status: int,
@@ -76,14 +76,12 @@ def is_route_refusal_status(
     lowered = message.lower()
     return any(marker in lowered for marker in markers)
 
-
 def effective_failover_statuses(
     allowed_statuses: Iterable[int] = DEFAULT_ROUTE_FAILOVER_STATUSES,
     extra_statuses: Iterable[int] = (),
 ) -> frozenset[int]:
     """Итоговое множество replay-статусов с per-route opt-in провайдера."""
     return (frozenset(allowed_statuses) | frozenset(extra_statuses)) & ALLOWED_FAILOVER_STATUSES
-
 
 @dataclass(frozen=True, slots=True)
 class RouteFailover:
@@ -128,12 +126,10 @@ class RouteFailover:
             return self.matches(status, body)
         return True
 
-
 def _str_values(raw: object) -> tuple[str, ...]:
     if not isinstance(raw, (list, tuple, frozenset, set)):
         return ()
     return tuple(value for value in raw if isinstance(value, str) and value)
-
 
 def failover_from_mapping(config: Mapping[str, object] | None) -> RouteFailover:
     """Читает per-backend `failover_*` из конфига бэкенда; мусор игнорируется."""
@@ -149,23 +145,17 @@ def failover_from_mapping(config: Mapping[str, object] | None) -> RouteFailover:
     return RouteFailover(
         statuses=statuses,
         error_types=frozenset(_str_values(config.get("failover_error_types"))),
-        message_markers=tuple(
-            marker.lower() for marker in _str_values(config.get("failover_message_markers"))
-        ),
+        message_markers=tuple(marker.lower() for marker in _str_values(config.get("failover_message_markers"))),
         pool=pool if isinstance(pool, str) else "",
         pool_label=pool_label if isinstance(pool_label, str) else "",
-        quota_group=config.get("quota_group") if isinstance(config.get("quota_group"), str) else "",
+        quota_group=str(config.get("quota_group") or "") if isinstance(config.get("quota_group"), str) else "",
         quota_failover_opt_in=config.get("quota_failover_opt_in") is True,
     )
 
-
-def failover_config_from_mapping(
-    config: Mapping[str, object] | None,
-) -> tuple[frozenset[int], frozenset[str]]:
+def failover_config_from_mapping(config: Mapping[str, object] | None) -> tuple[frozenset[int], frozenset[str]]:
     """Совместимая пара `(statuses, error_types)` поверх `failover_from_mapping`."""
     failover = failover_from_mapping(config)
     return failover.statuses, failover.error_types
-
 
 @dataclass(frozen=True, slots=True)
 class PresendEvaluation:
@@ -173,7 +163,6 @@ class PresendEvaluation:
 
     is_refusal: bool
     body: bytes | None = None
-
 
 def evaluate_presend_candidate(
     status: int, read_body: Callable[[], bytes], failover: RouteFailover,
@@ -190,7 +179,6 @@ def evaluate_presend_candidate(
     body = read_body()
     return PresendEvaluation(failover.is_refusal(status, body), body)
 
-
 def _retry_after_s(headers: Sequence[tuple[str, str]]) -> int | None:
     for name, value in headers:
         if name.lower() == "retry-after":
@@ -200,7 +188,6 @@ def _retry_after_s(headers: Sequence[tuple[str, str]]) -> int | None:
                 return None
             return parsed if parsed > 0 else None
     return None
-
 
 def build_pool_exhausted_error(
     refusals: Sequence[tuple[str, "RouteRefusal"]],
@@ -224,21 +211,13 @@ def build_pool_exhausted_error(
         [default_retry] + [value for _, error in refusals
                            if (value := _retry_after_s(error.response_headers)) is not None]
     )
-    parts = [
-        f"[{slot}: {_SAFE_REASONS.get(error.status_code, f'upstream HTTP {error.status_code}')}]"
-        for slot, error in refusals
-    ]
+    parts = [f"[{slot}: {_SAFE_REASONS.get(error.status_code, f'upstream HTTP {error.status_code}')}]"
+             for slot, error in refusals]
     message = f"All {pool_label} slots exhausted: " + ", ".join(parts)
-    body = json.dumps(
-        {"error": {"type": "rate_limit_error", "message": message}}, ensure_ascii=False,
-    ).encode("utf-8")
-    headers = (
-        ("Content-Type", "application/json"),
-        ("Retry-After", str(retry_after)),
-        ("Content-Length", str(len(body))),
-    )
+    body = json.dumps({"error": {"type": "rate_limit_error", "message": message}}, ensure_ascii=False).encode("utf-8")
+    headers = (("Content-Type", "application/json"), ("Retry-After", str(retry_after)),
+               ("Content-Length", str(len(body))))
     return 429, headers, body
-
 
 BRIDGE_OWNER: Final[str] = "BRIDGE_OWNER"
 GEOROUTER_NO_RETRY_HEADER: Final[str] = "X-Georouter-No-Retry"
@@ -274,9 +253,7 @@ def transition(state: AttemptState, phase: AttemptPhase, status_code: int = 0) -
         raise ValueError("attempt_phase_transition_invalid")
     return replace(state, phase=phase, body_sent=state.body_sent or phase == AttemptPhase.SENDING, committed=state.committed or phase == AttemptPhase.COMMITTED, status_code=status_code or state.status_code)
 
-def _replay_safe(
-    outcome: AttemptState | Mapping[str, object], statuses: Iterable[int],
-) -> bool:
+def _replay_safe(outcome: AttemptState | Mapping[str, object], statuses: Iterable[int]) -> bool:
     if isinstance(outcome, AttemptState):
         phase, sent, committed, status = outcome.phase, outcome.body_sent, outcome.committed, outcome.status_code
     else:
@@ -288,7 +265,6 @@ def _replay_safe(
     if phase == AttemptPhase.RESPONSE_HEADERS:
         return status in frozenset(statuses)
     return False
-
 
 def decide_attempt(
     config: RetryBudgetConfig,
@@ -363,6 +339,22 @@ class RouteAttempt:
         """Порт перепроверяет остаток перед connect/send и после ожиданий."""
         return max(0.0, self.deadline_s - self._clock())
 
+def _record_sq_outcome(model: str, transport: str, state: AttemptState,
+                       error: BaseException | None = None) -> None:
+    """Deliver physical outcomes; local cancellation and unstarted attempts are neutral."""
+    runtime = get_runtime()
+    if not runtime.is_enabled() or not model or not transport or state.phase is AttemptPhase.ELIGIBLE:
+        return
+    if isinstance(error, (AttemptCancelled, RouteUnavailable, BrokenPipeError)):
+        return
+    status = error.status_code if isinstance(error, RouteRefusal) else state.status_code
+    outcome = (Outcome.FAIL_TIMEOUT if state.timed_out or isinstance(error, TimeoutError) else
+               Outcome.FAIL_TRANSPORT if state.truncated or isinstance(error, (OSError, PreSendTransientError)) else
+               Outcome.FAIL_429 if status == 429 else Outcome.FAIL_503 if status == 503 else
+               Outcome.SUCCESS if error is None and 200 <= status < 300 else Outcome.FAIL_OTHER)
+    runtime.record_outcome(PairKey(model, transport), outcome, retry_after_s=
+                           _retry_after_s(error.response_headers) if isinstance(error, RouteRefusal) else None)
+
 class RouteAttemptRunner:
     """Одноразовый request owner, без общего списка посещённых маршрутов."""
 
@@ -372,7 +364,9 @@ class RouteAttemptRunner:
         allowed_statuses: Iterable[int] = DEFAULT_ROUTE_FAILOVER_STATUSES,
         extra_statuses: Iterable[int] = (),
         failover_by_backend: Mapping[str, RouteFailover] | None = None,
+        model_id: str = "",
     ) -> None:
+        self._model_id = model_id
         self._routes = iter(routes)
         self._ports = ports
         self._config = validate_retry_config(config)
@@ -400,10 +394,8 @@ class RouteAttemptRunner:
     def _context(self) -> RouteAttempt:
         self._check_cancelled()
         now = self._clock()
-        decision = decide_attempt(
-            self._config, self._attempts, now - self._started_s, self._last_state,
-            self._active_statuses,
-        )
+        decision = decide_attempt(self._config, self._attempts, now - self._started_s,
+                                  self._last_state, self._active_statuses)
         if not decision.allow_retry:
             raise RouteUnavailable(decision.reason.value)
         return RouteAttempt(decision.attempt_budget_s, now + decision.attempt_budget_s, self._clock)
@@ -427,7 +419,10 @@ class RouteAttemptRunner:
             self._last_state = attempt.state
             raise
         finally:
-            self._release(lease, attempt, error)
+            try:
+                _record_sq_outcome(self._model_id, backend, attempt.state, error)
+            finally:
+                self._release(lease, attempt, error)
     def _release(self, lease: AttemptLease, attempt: RouteAttempt, error: BaseException | None) -> None:
         # Ошибка cleanup не является разрешением повторить даже безопасный POST.
         state, last_state = attempt.state, self._last_state
@@ -578,6 +573,11 @@ def run_failover(facts: Mapping[str, object], attempt: Callable[[str, str], Mapp
     while attempts < cap:
         last = dict(attempt(identity.canonical_model_id, identity.effort))
         attempts += 1
+        if get_runtime().is_enabled():
+            status = last.get("status_code")
+            _record_sq_outcome(identity.canonical_model_id, str(last.get("transport_id") or facts.get("transport_id") or ""),
+                               AttemptState(phase=AttemptPhase.TERMINAL, status_code=status if type(status) is int else 0,
+                                            timed_out=last.get("timed_out") is True, truncated=last.get("truncated") is True))
         fsm.observe(last)
         if attempts >= cap or not _is_failure(last):
             break
