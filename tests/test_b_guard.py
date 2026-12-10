@@ -589,24 +589,121 @@ class TestRw002Profiles(unittest.TestCase):
         """RW-002: каталог профилей по умолчанию - ~/.dsh/profiles (через expanduser); FU-008: боевые пути тоже от ~."""
         self.assertEqual(bg.PROFILES_DIR, os.path.expanduser("~/.dsh/profiles"))
         self.assertEqual(
-            bg.CANON_PATH, os.path.expanduser("~/Мой диск/Context/AGENTS.md")
+            bg.CANON_PATH, os.path.expanduser("~/work/ai_harness/agent-canon/AGENTS.md")
         )
         self.assertEqual(
-            bg.KB_CWD, os.path.expanduser("~/Мой диск/Работа/Sber/knowledge-base")
+            bg.KB_CWD, os.path.expanduser("~/work/ai_harness/knowledge-base")
         )
         self.assertEqual(
             bg.AB_CWD, os.path.expanduser("~/Мой диск/Workshop/aibunker-workshop")
         )
-        self.assertEqual(
-            bg.WA_CWD,
-            os.path.expanduser(
-                "~/Мой диск/src/saluteeye/gigabus/gigawebaccess/webaccess"
-            ),
-        )
+        self.assertEqual(bg.WA_CWD, os.path.expanduser("~/work/webaccess"))
         self.assertEqual(
             bg.DW_CWD,
             os.path.expanduser("~/Documents/deepseek-harness/default-workspace"),
         )
+
+    def test_rw002_presetless_top_level_agent_instructions_parsed(self):
+        """RW-002: профиль без пресета (headless) читает top-level agent-instructions -> config -> maxBytes."""
+        patch_yml = (
+            "- id: llm-deepseek\n"
+            "  config:\n"
+            "    maxBytes: 999999\n"
+            "- id: agent-instructions\n"
+            "  name: '@deepseek-ai/dsh-agent-instructions'\n"
+            "  config:\n"
+            "    maxBytes: 500000\n"
+            "- id: session-title-llm\n"
+            "  config:\n"
+            "    maxBytes: 4096\n"
+        )
+        self.assertEqual(bg.parse_profile_maxbytes(patch_yml), 500000)
+
+        patch_with_disabled_false = (
+            "# headless patch\n"
+            "- id: agent-instructions\n"
+            "  name: '@deepseek-ai/dsh-agent-instructions'\n"
+            "  disabled: false\n"
+            "  config:\n"
+            "    maxBytes: 500000\n"
+        )
+        self.assertEqual(bg.parse_profile_maxbytes(patch_with_disabled_false), 500000)
+
+    def test_rw002_presetless_ambiguity_returns_none(self):
+        """RW-002: неоднозначность, disabled: true, другие preset-* или сломанный preset-standard дают None."""
+        cases = [
+            (
+                "duplicate_top_level",
+                "- id: agent-instructions\n"
+                "  config:\n"
+                "    maxBytes: 500000\n"
+                "- id: agent-instructions\n"
+                "  config:\n"
+                "    maxBytes: 500000\n",
+            ),
+            (
+                "flow_config",
+                "- id: agent-instructions\n"
+                "  name: '@deepseek-ai/dsh-agent-instructions'\n"
+                "  config: {maxBytes: 500000}\n",
+            ),
+            (
+                "stray_maxbytes_in_top_level",
+                "- id: agent-instructions\n"
+                "  config:\n"
+                "    maxBytes: 500000\n"
+                "  extra:\n"
+                "    maxBytes: 106496\n",
+            ),
+            (
+                "duplicate_maxbytes_in_top_level",
+                "- id: agent-instructions\n"
+                "  config:\n"
+                "    maxBytes: 500000\n"
+                "    maxBytes: 106496\n",
+            ),
+            (
+                "disabled_true",
+                "- id: agent-instructions\n"
+                "  name: '@deepseek-ai/dsh-agent-instructions'\n"
+                "  disabled: true\n"
+                "  config:\n"
+                "    maxBytes: 500000\n",
+            ),
+            (
+                "preset_minimal_without_preset_standard",
+                "- id: preset-minimal\n"
+                "  plugins: []\n"
+                "- id: agent-instructions\n"
+                "  config:\n"
+                "    maxBytes: 500000\n",
+            ),
+            (
+                "broken_preset_standard_no_fallback",
+                "- id: preset-standard\n"
+                "  plugins:\n"
+                "    - id: other-plugin\n"
+                "- id: agent-instructions\n"
+                "  config:\n"
+                "    maxBytes: 500000\n",
+            ),
+            (
+                "duplicate_preset_standard_no_fallback",
+                "- id: preset-standard\n"
+                "  plugins:\n"
+                "    - id: agent-instructions\n"
+                "      config:\n"
+                "        maxBytes: 106496\n"
+                "- id: preset-standard\n"
+                "  plugins: []\n"
+                "- id: agent-instructions\n"
+                "  config:\n"
+                "    maxBytes: 500000\n",
+            ),
+        ]
+        for label, patch_yml in cases:
+            with self.subTest(label=label):
+                self.assertIsNone(bg.parse_profile_maxbytes(patch_yml))
 
 
 class TestTm018Guard(unittest.TestCase):
