@@ -91,7 +91,8 @@ def test_post_send_errors_never_retry_and_release_slot(adapter, monkeypatch, err
     caught = raised.value
     assert not isinstance(caught, PreSendTransientError)
     if isinstance(error, PreSendTransientError):
-        assert isinstance(caught, OSError) and caught.__cause__ is error
+        assert isinstance(caught, OSError) and caught.__cause__ is None
+        assert caught.__suppress_context__
     else:
         assert caught is error
     assert respond.call_count == 1
@@ -119,6 +120,38 @@ def test_response_close_failure_still_releases_connection_and_slot(adapter, monk
         runtime.handle_request(adapter, exchange)
     released.assert_called_once()
     _assert_released(adapter, tracker)
+
+
+def test_slot_release_failure_still_releases_tracker(adapter, monkeypatch) -> None:
+    tracker = SlotTracker()
+    monkeypatch.setattr(runtime, "SlotTracker", lambda: tracker)
+    real_error = ValueError("real upstream failure")
+    response = http_response(200, [("Content-Type", "application/json")])
+    monkeypatch.setattr(
+        runtime.passthrough_precommit, "open_response", Mock(return_value=(Mock(), response)),
+    )
+    monkeypatch.setattr(adapter, "_respond", Mock(side_effect=real_error))
+    monkeypatch.setattr(adapter._pool, "release_connection", Mock())
+    semaphore = adapter._slots
+    release_error = RuntimeError("slot release failed")
+
+    def failing_release() -> None:
+        semaphore.release()
+        raise release_error
+
+    monkeypatch.setattr(adapter, "_slots", Mock(
+        acquire=semaphore.acquire, release=Mock(side_effect=failing_release),
+    ))
+    exchange = runtime.PassthroughRequest(
+        path="/v1/chat/completions", raw_body=b"{}", request={}, headers={}, sink=_RetrySink(),
+    )
+    with pytest.raises(RuntimeError) as raised:
+        runtime.handle_request(adapter, exchange)
+    # Счётчик освобождён в finally, исходная ошибка не потеряна (сохранена в __context__).
+    assert raised.value is release_error
+    assert raised.value.__context__ is real_error
+    assert tracker.leaked_total == 0
+    assert adapter.active_count() == 0
 
 
 def test_legacy_nonstream_cannot_reopen_after_eof(adapter, monkeypatch) -> None:

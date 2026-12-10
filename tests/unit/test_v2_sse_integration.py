@@ -3,7 +3,7 @@
 import pytest
 
 from core.stream_resilience_runtime import EarlyCommitSinkCoordinator, StreamResilienceConfig
-from core.v2_sse import DEFAULT_MAX_EVENT_BYTES
+from core.v2_sse import DEFAULT_MAX_EVENT_BYTES, SseOutcome
 
 
 class Sink:
@@ -69,3 +69,23 @@ def test_false_write_cancels_coordinator(keepalive: bool) -> None:
     assert coordinator.emit_chunk(b"data: late\n\n") is False
     assert coordinator.write_keepalive() is False
     assert len(sink.frames) == 1
+
+
+def test_done_on_final_piece_does_not_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
+    sink = Sink()
+    coordinator = EarlyCommitSinkCoordinator(sink, StreamResilienceConfig())
+    frames = coordinator._frames
+    original = frames._feed_wire_piece
+
+    def feed_piece(piece: bytes) -> bool:
+        if piece:
+            return original(piece)
+        # Финальный (хвостовой) кусок завершает поток маркером [DONE].
+        frames._outcome = SseOutcome.DONE
+        return False
+
+    monkeypatch.setattr(frames, "_feed_wire_piece", feed_piece)
+    assert coordinator.emit_chunk(b"data: x\n\n") is True
+    assert frames.done and frames.terminal
+    assert coordinator.cancelled is False
+    assert sink.frames == [b"data: x\n\n"]

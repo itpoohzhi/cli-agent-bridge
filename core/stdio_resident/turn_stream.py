@@ -275,17 +275,26 @@ class TurnStreamAssembler:
             self._saw_error = True
 
         if chunk.is_terminal:
-            result = classify_turn_result(
-                has_text=self._has_emitted_content,
-                has_reasoning=self._saw_reasoning_content,
-                has_tool_calls=self._saw_tool_calls,
-                has_error=self._saw_error,
-            )
-            self._bridge_result = result
-            delta.bridge_result = result
+            delta.bridge_result = self._classify()
 
         self._account_bytes(delta)
         return delta
+
+    def finalize(self) -> BridgeResult:
+        """Классифицирует ход при EOF без терминального чанка (идемпотентно)."""
+        if self._bridge_result is not None:
+            return self._bridge_result
+        return self._classify()
+
+    def _classify(self) -> BridgeResult:
+        result = classify_turn_result(
+            has_text=self._has_emitted_content,
+            has_reasoning=self._saw_reasoning_content,
+            has_tool_calls=self._saw_tool_calls,
+            has_error=self._saw_error,
+        )
+        self._bridge_result = result
+        return result
 
     def _apply_muse_item_boundary(self, chunk: DecodedChunk) -> None:
         if self._saw_tool_calls:

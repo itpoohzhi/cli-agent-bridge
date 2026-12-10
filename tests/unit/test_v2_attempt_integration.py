@@ -54,3 +54,27 @@ def test_bridge_result_is_none_before_terminal_chunk() -> None:
 
     assert delta.bridge_result is None
     assert assembler.bridge_result is None
+
+
+def test_finalize_classifies_eof_without_terminal_chunk() -> None:
+    assembler = TurnStreamAssembler()
+    _ = assembler.process_chunk(DecodedChunk(text="Partial answer"))
+    assert assembler.bridge_result is None
+
+    assert assembler.finalize() == BridgeResult.SUCCESS
+    assert assembler.bridge_result == BridgeResult.SUCCESS
+
+
+def test_finalize_empty_eof_yields_empty_result() -> None:
+    assembler = TurnStreamAssembler()
+
+    assert assembler.finalize() == BridgeResult.EMPTY_RESULT
+    assert assembler.bridge_result == BridgeResult.EMPTY_RESULT
+
+
+def test_finalize_keeps_terminal_classification() -> None:
+    assembler = TurnStreamAssembler()
+    _ = assembler.process_chunk(DecodedChunk(text="Answer"))
+    _ = assembler.process_chunk(DecodedChunk(is_terminal=True, error="boom"))
+
+    assert assembler.finalize() == BridgeResult.FAILED

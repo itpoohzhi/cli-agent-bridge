@@ -360,10 +360,10 @@ def handle_request(
             try:
                 if runtime.open_response():
                     runtime.respond()
-            except PreSendTransientError as error:
+            except PreSendTransientError:
                 if runtime.retry_allowed():
                     raise
-                raise OSError("upstream failure after possible delivery") from error
+                raise OSError("upstream failure after possible delivery") from None
             except Exception as error:
                 if not isinstance(error, type(adapter._client_gone_exc())):
                     raise

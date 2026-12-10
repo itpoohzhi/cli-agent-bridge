@@ -271,7 +271,7 @@ class _SseWireFsm(SseFrameFsm):
             pos = match.end()
         if not self._feed_wire_piece(data[pos:]):
             self._trailing_cr = False
-            return False
+            return self.done and not self.write_failed
         if len(self._wire_pending) + self._trailing_cr > self._wire_limit:
             self._outcome = SseOutcome.SSE_LIMIT_EXCEEDED
             self._wire_pending.clear()
