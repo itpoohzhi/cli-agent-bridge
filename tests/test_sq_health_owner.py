@@ -103,18 +103,74 @@ def test_capacity_prefers_oldest_live() -> None:
     assert owner.snapshot(PairKey("model", "route_3")) is not None
 
 
-def test_all_quarantined_evicts_oldest_insertion() -> None:
-    """Если доступных пар нет, обновление старой пары не меняет её возраст."""
+@pytest.mark.parametrize("capacity", (2, 128))
+@pytest.mark.parametrize("state", (HealthState.QUARANTINED, HealthState.PROBING))
+def test_protected_capacity_rejects_new_pair(capacity: int, state: HealthState) -> None:
+    """Переполнение сохраняет активные запреты и отклоняет несохранённую пару."""
+    owner = PairHealthOwner(replace(_config(), max_pairs=capacity))
+    pairs = tuple(PairKey("model", str(index)) for index in range(capacity))
+    for pair in pairs:
+        _quarantine(owner, pair)
+        if state is HealthState.PROBING:
+            owner.acquire_probe(pair, 304.0, 0)
+    before = owner.snapshots()
+    overflow = PairKey("model", "overflow")
+    assert not owner.decide(overflow, 305.0, 0).allow
+    owner.record_traffic_success(overflow, 305.0, 0)
+    owner.record_traffic_failure(overflow, Outcome.FAIL_503, 306.0, 0)
+    owner.restore_records((PairHealthRecord(overflow),))
+    assert owner.snapshots() == before
+    assert owner.pair_count() == capacity
+    assert owner.snapshot(overflow) is None
+    decision = owner.decide(overflow, 307.0, 0)
+    assert (decision.allow, decision.reason) == (False, "capacity_exhausted")
+    assert all(not owner.decide(pair, 307.0, 0).allow for pair in pairs)
+    owner.manual_unban(pairs[0], 308.0, 0)
+    assert owner.decide(overflow, 309.0, 0).allow
+    owner.record_traffic_success(overflow, 309.0, 0)
+    assert owner.snapshot(pairs[0]) is None
+    assert owner.snapshot(overflow) is not None
+    assert owner.pair_count() == capacity
+
+
+def test_capacity_evicts_oldest_live_among_protected_records() -> None:
+    """Возраст LIVE определяется вставкой, защищённые записи не вытесняются."""
+    owner = PairHealthOwner(replace(_config(), max_pairs=4))
+    quarantined, oldest, probing, newest, overflow = (
+        PairKey("model", str(index)) for index in range(5)
+    )
+    _quarantine(owner, quarantined)
+    owner.record_traffic_success(oldest, 0.0, 0)
+    _quarantine(owner, probing)
+    owner.acquire_probe(probing, 304.0, 0)
+    owner.record_traffic_success(newest, 305.0, 0)
+    owner.record_traffic_success(oldest, 306.0, 0)
+    owner.record_traffic_success(overflow, 307.0, 0)
+    assert owner.snapshot(oldest) is None
+    assert tuple(record.pair for record in owner.snapshots()) == (
+        quarantined, probing, newest, overflow,
+    )
+    assert not owner.decide(quarantined, 308.0, 0).allow
+    assert not owner.decide(probing, 308.0, 0).allow
+
+
+@pytest.mark.parametrize("state", (HealthState.QUARANTINED, HealthState.PROBING))
+def test_config_shrink_preserves_protected_records(state: HealthState) -> None:
+    """Невозможное уменьшение ёмкости отвергается до изменения состояния."""
     owner = PairHealthOwner(replace(_config(), max_pairs=2))
-    first, second, third = (PairKey("model", route) for route in ("a", "b", "c"))
-    _quarantine(owner, first)
-    _quarantine(owner, second)
-    owner.record_traffic_failure(first, Outcome.FAIL_TIMEOUT, 20.0, 0)
-    _quarantine(owner, third)
+    for index in range(2):
+        pair = PairKey("model", str(index))
+        _quarantine(owner, pair)
+        if state is HealthState.PROBING:
+            owner.acquire_probe(pair, 304.0, 0)
+    before = owner.snapshots()
+    with pytest.raises(PolicyValidationError):
+        owner.update_config(replace(_config(), max_pairs=1), 1, 305.0)
+    assert owner.snapshots() == before
     assert owner.pair_count() == 2
-    assert owner.snapshot(first) is None
-    assert owner.snapshot(second) is not None
-    assert owner.snapshot(third) is not None
+    assert owner.update_config(replace(_config(), enabled=False, max_pairs=1), 1, 306.0)
+    assert owner.pair_count() == 1
+    assert all(record.state is HealthState.LIVE for record in owner.snapshots())
 
 
 def test_read_only_snapshots() -> None:

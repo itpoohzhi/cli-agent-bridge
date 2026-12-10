@@ -3,7 +3,7 @@
 from dataclasses import asdict, replace
 from threading import RLock
 
-from core.sq_policy import validate_policy_config
+from core.sq_policy import PolicyValidationError, validate_policy_config
 from core.sq_transition import EventKind, PairHealthRecord, TransitionEvent, transition
 from core.sq_types import (
     ConfigSnapshot,
@@ -50,23 +50,35 @@ class PairHealthOwner:
             if not self._config.enabled:
                 return Decision(True, "disabled", epoch, pair, HealthState.LIVE)
             record = self._records.get(pair)
+            if (record is None and len(self._records) >= self._config.max_pairs
+                    and self._oldest_live() is None):
+                return Decision(False, "capacity_exhausted", epoch, pair, HealthState.QUARANTINED)
             state = record.state if record is not None else HealthState.LIVE
             return Decision(state is HealthState.LIVE, state.value.lower(), epoch, pair, state)
 
-    def _evict_oldest(self) -> None:
-        """Вытесняет старейшую доступную пару, иначе старейшую из всех."""
-        victim = next(
+    def _oldest_live(self) -> PairKey | None:
+        """Находит старейшую доступную пару без изменения защищённых записей."""
+        return next(
             (pair for pair, record in self._records.items()
              if record.state is HealthState.LIVE),
-            next(iter(self._records)),
+            None,
         )
-        del self._records[victim]
 
-    def _store(self, record: PairHealthRecord) -> None:
+    def _evict_oldest(self) -> bool:
+        """Вытесняет только LIVE; при полной защищённой ёмкости отказывает."""
+        victim = self._oldest_live()
+        if victim is None:
+            return False
+        del self._records[victim]
+        return True
+
+    def _store(self, record: PairHealthRecord) -> bool:
         """Сохраняет запись под внешней блокировкой, соблюдая предел ёмкости."""
         if record.pair not in self._records and len(self._records) >= self._config.max_pairs:
-            self._evict_oldest()
+            if not self._evict_oldest():
+                return False
         self._records[record.pair] = record
+        return True
 
     def apply_event(
         self, pair: PairKey, event: TransitionEvent
@@ -79,8 +91,8 @@ class PairHealthOwner:
                     pair=pair, epoch=self._epoch if event.epoch is None else event.epoch
                 )
             updated, effects = transition(record, event, self._config)
-            self._store(updated)
-            return updated, effects
+            stored = self._store(updated)
+            return updated, effects if stored else ()
 
     def record_traffic_success(
         self, pair: PairKey, at_s: float, epoch: int
@@ -138,6 +150,10 @@ class PairHealthOwner:
         """Меняет настройки и эпоху; отключение снимает карантин у всех пар."""
         validated = validate_policy_config(asdict(config))
         with self._lock:
+            if validated.enabled and sum(
+                record.state is not HealthState.LIVE for record in self._records.values()
+            ) > validated.max_pairs:
+                raise PolicyValidationError("max_pairs: ёмкость меньше числа защищённых пар")
             self._config = validated
             self._epoch = new_epoch
             effects: list[Effect] = []

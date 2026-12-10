@@ -86,6 +86,28 @@ def test_295_rps_across_128_pairs(runtime: SlidingQuarantineRuntime) -> None:
     _assert_latency(samples)
 
 
+@pytest.mark.parametrize("state", (HealthState.QUARANTINED, HealthState.PROBING))
+def test_overflow_preserves_128_protected_pairs(
+    runtime: SlidingQuarantineRuntime, state: HealthState,
+) -> None:
+    """129-я пара не снимает запреты и сама получает явный отказ в допуске."""
+    now = time.time()
+    pairs = _quarantine(runtime, now)
+    if state is HealthState.PROBING:
+        for pair in pairs:
+            runtime.owner.acquire_probe(pair, now, runtime.epoch_owner.epoch)
+    before = runtime.owner.snapshots()
+    overflow = PairKey("model-128", "load")
+    runtime.record_outcome(overflow, Outcome.FAIL_429, now)
+    decision = runtime.decide_route(overflow.model_id, overflow.transport_id, now)
+    assert (decision.allow, decision.reason) == (False, "capacity_exhausted")
+    assert runtime.owner.snapshot(overflow) is None
+    assert runtime.owner.pair_count() == 128
+    assert runtime.owner.snapshots() == before
+    assert all(not runtime.decide_route(pair.model_id, pair.transport_id, now).allow
+               for pair in pairs)
+
+
 def test_probe_queue_and_user_path_are_bounded(runtime: SlidingQuarantineRuntime) -> None:
     """QA-002: восемь физических аренд и полная очередь не блокируют трафик."""
     now = time.time()
