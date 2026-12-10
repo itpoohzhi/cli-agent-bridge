@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import http.client
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -172,4 +173,62 @@ def test_legacy_nonstream_cannot_reopen_after_eof(adapter, monkeypatch) -> None:
     assert respond.call_args.kwargs["reopen"] is None
     assert opened.call_count == 1
     assert opened.call_args.args[4][3] is True
+    _assert_released(adapter, tracker)
+
+
+@pytest.mark.parametrize("status", [401, 503])
+def test_explicit_http_refusal_reaches_retry_owner(adapter, monkeypatch, status) -> None:
+    tracker = SlotTracker()
+    monkeypatch.setattr(runtime, "SlotTracker", lambda: tracker)
+    body = b'{"error":{"message":"slot unavailable"}}'
+    response = http_response(status, [("Content-Type", "application/json")], body)
+    monkeypatch.setattr(runtime.passthrough_precommit, "open_response", Mock(return_value=(Mock(), response)))
+    monkeypatch.setattr(adapter._pool, "release_connection", Mock())
+    sink = _RetrySink()
+    exchange = runtime.PassthroughRequest(
+        path="/v1/chat/completions", raw_body=b"{}", request={}, headers={}, sink=sink,
+    )
+
+    with pytest.raises(runtime.PassthroughRouteRefusal) as raised:
+        runtime.handle_request(adapter, exchange)
+
+    assert raised.value.status_code == status
+    assert raised.value.response_body == body
+    assert not sink.body
+    _assert_released(adapter, tracker)
+
+
+@pytest.mark.parametrize("retry_error", [None, PreSendTransientError("ambiguous second send")])
+def test_stream_options_rejection_retries_once_and_resets_delivery(adapter, monkeypatch, retry_error) -> None:
+    monkeypatch.setenv("BRIDGE_PASSTHROUGH_STREAM_USAGE_ENABLED", "1")
+    tracker = SlotTracker()
+    monkeypatch.setattr(runtime, "SlotTracker", lambda: tracker)
+    rejection = http_response(400, [("Content-Type", "application/json")], b'{"error":"unsupported stream_options"}')
+    accepted = http_response(200, [("Content-Type", "application/json")])
+    first_connection, second_connection = Mock(), Mock()
+    monkeypatch.setattr(runtime.passthrough_precommit, "open_response", Mock(return_value=(first_connection, rejection)))
+    reopened = Mock(side_effect=retry_error, return_value=second_connection)
+    monkeypatch.setattr(adapter, "_open", reopened)
+    monkeypatch.setattr(adapter._pool, "release_connection", Mock())
+    respond = Mock(return_value=True)
+    monkeypatch.setattr(adapter, "_respond", respond)
+    sink = _RetrySink()
+    sink.read_response = Mock(return_value=accepted)
+    request = {"stream": True}
+    exchange = runtime.PassthroughRequest(
+        path="/v1/chat/completions", raw_body=json.dumps(request).encode(), request=request, headers={}, sink=sink,
+    )
+
+    if retry_error is None:
+        runtime.handle_request(adapter, exchange)
+        respond.assert_called_once()
+        assert respond.call_args.kwargs["reopen"] is None
+    else:
+        with pytest.raises(OSError, match="upstream failure after possible delivery"):
+            runtime.handle_request(adapter, exchange)
+        respond.assert_not_called()
+    reopened.assert_called_once()
+    assert "stream_options" not in json.loads(reopened.call_args.args[1])
+    first_connection.close.assert_called_once()
+    assert rejection.isclosed()
     _assert_released(adapter, tracker)

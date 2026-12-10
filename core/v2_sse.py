@@ -117,11 +117,6 @@ class SseFrameFsm:
         """``True``, когда автомат больше ничего не принимает."""
         return self._outcome is not SseOutcome.STREAMING
 
-    @property
-    def retry_allowed(self) -> bool:
-        """Повтор запроса допустим только после ``INCOMPLETE_STREAM``."""
-        return self._outcome is SseOutcome.INCOMPLETE_STREAM
-
     # ---- основной ввод ------------------------------------------------------
 
     def feed(self, chunk: bytes) -> list[SseEvent]:

@@ -15,7 +15,7 @@ from core.v2_attempt import AttemptFsm, BridgeResult, DeliveryState, SlotTracker
 def test_retry_matrix(
     delivery: DeliveryState, attempt_index: int, max_attempts: int, remaining_budget_s: float
 ) -> None:
-    expected = delivery == DeliveryState.NOT_SENT and attempt_index < max_attempts and remaining_budget_s > 0
+    expected = delivery in {DeliveryState.NOT_SENT, DeliveryState.REJECTED_BEFORE_EXECUTION} and attempt_index < max_attempts and remaining_budget_s > 0
     assert AttemptFsm.decide_retry(delivery, attempt_index, max_attempts, remaining_budget_s) is expected
 
 

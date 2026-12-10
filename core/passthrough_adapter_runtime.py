@@ -217,7 +217,7 @@ class _RequestRuntime:
         return True
 
     def retry_allowed(self) -> bool:
-        """Внешний роутер повторяет только гарантированно неотправленный запрос."""
+        """Повтор требует отсутствия отправки либо явного отказа исполнения."""
         return AttemptFsm.decide_retry(
             self.delivery, attempt_index=0,
             remaining_budget_s=self.open_deadline - time.monotonic(),
@@ -240,28 +240,32 @@ class _RequestRuntime:
             if connection is not None:
                 connection.close()
         self._check()
+        self.delivery = DeliveryState.MAYBE_SENT
         self.connection = cast(http.client.HTTPConnection, adapter._open(
             request.path, request.raw_body, request.headers, deadline=self.open_deadline,
             on_socket=self._on_socket, presend_deadline=getattr(request.sink, "presend_deadline", None),
             on_pooling=self._on_pooling, fresh=True, upstream_headers=self.computed_upstream_headers,
         ))
         self.response = cast(passthrough_precommit.PrecommitSink, request.sink).read_response(self.connection, self.slide, adapter.limits.reader_join_timeout_s)
+        self.delivery = DeliveryState.RESPONSE_STARTED
         self.slide.relax_socket(self.connection.sock, adapter.limits.read_timeout_s, self.internal)
         self._check()
         return self.response
 
     def _handle_stream_options_400(self, response: http.client.HTTPResponse) -> tuple[http.client.HTTPResponse, bool]:
         body_400 = self.adapter._read_presend_body(response)
-        if self.retry_allowed() and should_retry_stream_options(status_code=400, body=body_400, committed_to_client=False, injected_by_hub=True, attempt_index=0):
-            self._stream_opt_cache.mark_rejected(self._stream_opt_key, time.monotonic())
-            self._stream_options_injected = False
-            self.exchange = replace(self.exchange, raw_body=strip_stream_options(self.exchange.raw_body))
-            return self._reopen_response(), False
+        if should_retry_stream_options(status_code=400, body=body_400, committed_to_client=False, injected_by_hub=True, attempt_index=0):
+            self.delivery = DeliveryState.REJECTED_BEFORE_EXECUTION
+            if self.retry_allowed():
+                self._stream_opt_cache.mark_rejected(self._stream_opt_key, time.monotonic())
+                self._stream_options_injected = False
+                self.exchange = replace(self.exchange, raw_body=strip_stream_options(self.exchange.raw_body))
+                return self._reopen_response(), False
         self.successful = self.adapter._emit_response(response, self.exchange.sink, (body_400, False))
         return response, True
 
     def respond(self) -> None:
-        """Отдаёт ответ без повторов после возможной доставки запроса."""
+        """Повторяет только явные HTTP-отказы до передачи тела клиенту."""
         response, request, adapter = self.response, self.exchange, self.adapter
         if response is None:
             raise RuntimeError("missing_upstream_response")
@@ -279,7 +283,9 @@ class _RequestRuntime:
                 self._check()
                 refusal = transport_refusal(PassthroughRouteRefusal(response.status, headers, body), getattr(adapter, "base_url", None) or (getattr(adapter, "config", None) or {}).get("base_url"))
                 setattr(request.sink, "local_trusted", getattr(refusal, "local_trusted", False))
-                if self.retry_allowed() and (evaluation.is_refusal or is_canonical_local_refusal(refusal)) and getattr(request.sink, "accepts_presend_errors", False):
+                if evaluation.is_refusal or is_canonical_local_refusal(refusal):
+                    self.delivery = DeliveryState.REJECTED_BEFORE_EXECUTION
+                if self.retry_allowed() and getattr(request.sink, "accepts_presend_errors", False):
                     raise refusal
                 if emit_local_refusal(refusal, request.sink):
                     return

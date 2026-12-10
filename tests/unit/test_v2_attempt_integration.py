@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import pytest
+
+from adapters import stdio_resident_delta
 from core.stdio_resident.protocol_driver import DecodedChunk
 from core.stdio_resident.turn_stream import TurnStreamAssembler
 from core.v2_attempt import BridgeResult
@@ -78,3 +81,23 @@ def test_finalize_keeps_terminal_classification() -> None:
     _ = assembler.process_chunk(DecodedChunk(is_terminal=True, error="boom"))
 
     assert assembler.finalize() == BridgeResult.FAILED
+
+
+@pytest.mark.parametrize("chunks,expected", [
+    ([], BridgeResult.EMPTY_RESULT),
+    ([DecodedChunk(text="Answer")], BridgeResult.SUCCESS),
+    ([DecodedChunk(reasoning="Thinking")], BridgeResult.SUCCESS),
+    ([DecodedChunk(tool_calls=[{"id": "call-1"}])], BridgeResult.SUCCESS),
+    ([DecodedChunk(text="Partial"), DecodedChunk(error="boom")], BridgeResult.FAILED),
+    ([DecodedChunk(is_terminal=True, error="boom")], BridgeResult.FAILED),
+])
+def test_production_stream_classifies_eof(monkeypatch, chunks, expected) -> None:
+    assembler = TurnStreamAssembler()
+    monkeypatch.setattr(stdio_resident_delta, "TurnStreamAssembler", lambda **kwargs: assembler)
+
+    emitted = list(stdio_resident_delta.stream_assembled_deltas(iter(chunks)))
+
+    assert len(emitted) == len(chunks)
+    assert assembler.bridge_result is expected
+    if chunks and chunks[0].text:
+        assert emitted[0]["choices"][0]["delta"]["content"] == chunks[0].text

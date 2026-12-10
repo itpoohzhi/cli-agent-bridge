@@ -133,7 +133,7 @@ def test_done_ignores_trailing_bytes_in_same_chunk(sep: bytes) -> None:
     assert [e.data for e in events] == ["[DONE]"]
     assert fsm.done
     assert fsm.terminal
-    assert fsm.retry_allowed is False
+    assert not hasattr(fsm, "retry_allowed")
 
 
 def test_done_ignores_later_chunks_and_second_done() -> None:
@@ -169,7 +169,8 @@ def test_eof_before_done_with_pending_buffer_is_incomplete(tail: bytes) -> None:
     events, fsm = _run([b'data: {"a":1}\n\n', tail])
     assert [e.data for e in events] == ['{"a":1}']
     assert fsm.finish() is SseOutcome.INCOMPLETE_STREAM
-    assert fsm.retry_allowed is True
+    assert fsm.terminal and not fsm.done
+    assert not hasattr(fsm, "retry_allowed")
 
 
 def test_eof_on_event_boundary_without_done_is_not_incomplete() -> None:
@@ -208,7 +209,7 @@ def test_line_limit_exceeded_by_default(terminated: bool) -> None:
     payload = b"data: " + b"a" * DEFAULT_MAX_LINE_BYTES + (b"\n\n" if terminated else b"")
     _, fsm = _run([payload])
     assert fsm.finish() is SseOutcome.SSE_LIMIT_EXCEEDED
-    assert fsm.retry_allowed is False
+    assert fsm.terminal
 
 
 @pytest.mark.parametrize("splitter_name,splitter", SPLITTERS, ids=[s[0] for s in SPLITTERS])
@@ -248,7 +249,7 @@ def test_limit_exceeded_keeps_prior_events_and_is_terminal() -> None:
     events = fsm.feed(b"data: a\n\ndata: " + b"q" * 50 + b"\n\n")
     assert [e.data for e in events] == ["a"]
     assert fsm.outcome is SseOutcome.SSE_LIMIT_EXCEEDED
-    assert fsm.terminal and not fsm.done and not fsm.retry_allowed
+    assert fsm.terminal and not fsm.done
     assert fsm.feed(b"data: [DONE]\n\n") == []  # терминал: вход игнорируется
     assert fsm.finish() is SseOutcome.SSE_LIMIT_EXCEEDED  # EOF не меняет исход
 

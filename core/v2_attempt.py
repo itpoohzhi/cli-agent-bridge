@@ -12,6 +12,7 @@ class DeliveryState(Enum):
     NOT_SENT = "not_sent"
     MAYBE_SENT = "maybe_sent"
     RESPONSE_STARTED = "response_started"
+    REJECTED_BEFORE_EXECUTION = "rejected_before_execution"
 
 
 class BridgeResult(Enum):
@@ -24,7 +25,7 @@ class BridgeResult(Enum):
 
 
 class AttemptFsm:
-    """Разрешает повтор только до возможной доставки запроса."""
+    """Разрешает повтор до доставки или после доказанного отказа исполнения."""
 
     @staticmethod
     def decide_retry(
@@ -35,7 +36,7 @@ class AttemptFsm:
     ) -> bool:
         """Проверяет безопасность повтора и остаток выделенных ресурсов."""
         return (
-            delivery == DeliveryState.NOT_SENT
+            delivery in {DeliveryState.NOT_SENT, DeliveryState.REJECTED_BEFORE_EXECUTION}
             and attempt_index < max_attempts
             and remaining_budget_s > 0
         )
