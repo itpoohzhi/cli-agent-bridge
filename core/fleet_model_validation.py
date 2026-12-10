@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from types import MappingProxyType
 from typing import NotRequired, TypedDict, TypeGuard, cast
 
@@ -13,15 +14,8 @@ from core.routing_schema import RoutingDocument, validate_model_routing
 
 FLEET_MODEL_KEYS = frozenset(
     {
-        "id",
-        "backend",
-        "name",
-        "efforts",
-        "default_effort",
-        "context_window",
-        "max_tokens",
-        "input",
-        "images",
+        "id", "backend", "name", "efforts", "default_effort",
+        "context_window", "max_tokens", "input", "images",
         "policy_lines",
         "upstream_model",
         "resident",
@@ -32,16 +26,13 @@ FLEET_MODEL_KEYS = frozenset(
 )
 EFFORT_LEVELS = ("off", *_RANKED_EFFORT_LEVELS)
 IMAGE_STATUSES = ("unsupported", "unverified", "probe", "confirmed")
-IMPLEMENTED_METHODS = MappingProxyType({"workspace-read": 1})
-_PROOF_KEYS = frozenset(
-    {
-        "droid_version",
-        "droid_binary_sha256",
-        "method",
-        "impl_version",
-        "formats",
-    }
-)
+IMPLEMENTED_METHODS = MappingProxyType({"workspace-read": 1, "passthrough-image-url": 1})
+_PROOF_KEYS = frozenset({
+    "droid_version", "droid_binary_sha256", "method", "impl_version", "formats",
+})
+_PASSTHROUGH_PROOF_KEYS = frozenset({
+    "method", "impl_version", "formats", "efforts_proven", "verified_at",
+})
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
@@ -108,10 +99,34 @@ def _model_efforts(item: Mapping[str, object], mid: str) -> list[str]:
     return efforts
 
 
+def _passthrough_proof_header(proof: Mapping[str, object], mid: str) -> None:
+    if not _PASSTHROUGH_PROOF_KEYS.issubset(proof):
+        raise FleetViolation("confirmed_proof_malformed", mid)
+    version, formats, verified = (
+        proof.get("impl_version"), proof.get("formats"), proof.get("verified_at")
+    )
+    if (type(version) is not int or version != IMPLEMENTED_METHODS["passthrough-image-url"]
+        or not _str_list(formats) or not formats
+        or any(not item.startswith("image/") for item in formats)
+        or not isinstance(verified, str) or not re.match(r"^\d{4}-\d{2}-\d{2}(?:$|T)", verified)
+        or any(not isinstance(value, str) for key, value in proof.items()
+               if key not in _PASSTHROUGH_PROOF_KEYS)):
+        raise FleetViolation("confirmed_proof_malformed", mid)
+    try:
+        _ = datetime.fromisoformat(verified)
+    except ValueError as error:
+        raise FleetViolation("confirmed_proof_malformed", mid) from error
+
+
 def _proof_header(raw: object, mid: str, method: object) -> Mapping[str, object]:
     if not isinstance(raw, dict):
         raise FleetViolation("confirmed_proof_malformed", mid)
     proof = cast(Mapping[str, object], raw)
+    if method == "passthrough-image-url":
+        _passthrough_proof_header(proof, mid)
+        if proof.get("method") != method:
+            raise FleetViolation("confirmed_proof_malformed", mid)
+        return proof
     if not _PROOF_KEYS.issubset(proof):
         raise FleetViolation("confirmed_proof_malformed", mid)
     if not isinstance(proof.get("droid_version"), str):

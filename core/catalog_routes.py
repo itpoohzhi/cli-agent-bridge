@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch as _fnmatch
 import hashlib
 import json
 from collections.abc import Iterable, Mapping, Sequence
@@ -22,6 +23,7 @@ class RouteRecord(TypedDict):
     priority: int
     upstream_model: NotRequired[str]
     max_tokens: NotRequired[int]
+    input: NotRequired[list[str]]
 
 
 class RoutingDocument(TypedDict):
@@ -73,13 +75,22 @@ def _priority(value: object) -> int:
 
 
 _ROUTE_REQUIRED_KEYS = frozenset({"route_id", "backend", "weight", "priority"})
-_ROUTE_ALLOWED_KEYS = _ROUTE_REQUIRED_KEYS | {"upstream_model", "max_tokens"}
+_ROUTE_ALLOWED_KEYS = _ROUTE_REQUIRED_KEYS | {"upstream_model", "max_tokens", "input"}
 
 
 def _positive_int(value: object) -> int:
     if type(value) is not int or value < 1:
         raise ValueError("routing_max_tokens_invalid")
     return value
+
+
+def _route_input(value: object) -> list[str]:
+    if not isinstance(value, (list, tuple)) or not value:
+        raise ValueError("routing_input_invalid")
+    try:
+        return [_identifier(item) for item in cast(Sequence[object], value)]
+    except ValueError as error:
+        raise ValueError("routing_input_invalid") from error
 
 
 def parse_route(raw: object) -> RouteRecord:
@@ -99,6 +110,8 @@ def parse_route(raw: object) -> RouteRecord:
         record["upstream_model"] = _identifier(raw["upstream_model"])
     if "max_tokens" in raw:
         record["max_tokens"] = _positive_int(raw["max_tokens"])
+    if "input" in raw:
+        record["input"] = _route_input(raw["input"])
     return record
 
 
@@ -187,41 +200,34 @@ class RouteProvider(Protocol):
     def routing(self) -> RoutingWeight: ...
 
 
-def _model_override_fields(
-    provider: RouteProvider, model_id: str | None
-) -> dict[str, object]:
+def _model_override_fields(provider: RouteProvider, model_id: str | None) -> dict[str, object]:
     if not model_id:
         return {}
-    overrides = getattr(provider, "models_overrides", None)
+    overrides = cast(object, getattr(provider, "models_overrides", None))
     if not overrides:
         return {}
-    from collections.abc import Mapping as _Mapping
-    import fnmatch as _fnmatch
-
-    if isinstance(overrides, _Mapping):
-        entry = overrides.get(model_id)
+    if isinstance(overrides, Mapping):
+        entry = cast(Mapping[str, object], overrides).get(model_id)
         if entry is None:
             return {}
-        fields = getattr(entry, "fields", None)
-        if isinstance(fields, _Mapping):
-            return dict(fields)
-        return dict(entry) if isinstance(entry, _Mapping) else {}
+        fields = cast(object, getattr(entry, "fields", None))
+        if isinstance(fields, Mapping):
+            return dict(cast(Mapping[str, object], fields))
+        return dict(cast(Mapping[str, object], entry)) if isinstance(entry, Mapping) else {}
     merged: dict[str, object] = {}
-    for rule in overrides:
+    for rule in cast(Iterable[object], overrides):
         matcher = getattr(rule, "matches", None)
         if callable(matcher):
             matched = bool(matcher(model_id))
         else:
-            pattern = getattr(rule, "pattern", None) or getattr(
-                rule, "model_id", None
-            )
+            pattern = getattr(rule, "pattern", None) or getattr(rule, "model_id", None)
             matched = pattern == model_id or (
                 isinstance(pattern, str) and _fnmatch.fnmatchcase(model_id, pattern)
             )
         if matched:
             fields = getattr(rule, "fields", None)
-            if isinstance(fields, _Mapping):
-                merged.update(fields)
+            if isinstance(fields, Mapping):
+                merged.update(cast(Mapping[str, object], fields))
     return merged
 
 
@@ -231,29 +237,21 @@ def provider_routing(
     """Поддерживает старый DTO без routing, но не маскирует плохой вес."""
     fields = _model_override_fields(provider, model_id)
     if "route_weight" in fields:
-        return RoutingConfig(fields["route_weight"])  # type: ignore[arg-type]
+        return RoutingConfig(cast(int | None, fields["route_weight"]))
     declared: RoutingWeight = getattr(provider, "routing", RoutingConfig())
     return RoutingConfig(declared.weight)
 
 
-def _provider_priority(
-    provider: RouteProvider, model_id: str | None = None
-) -> int:
+def _provider_priority(provider: RouteProvider, model_id: str | None = None) -> int:
     fields = _model_override_fields(provider, model_id)
     raw = fields.get("route_priority")
     if raw is not None:
-        return int(raw)  # type: ignore[call-overload]
+        return int(cast(int | str, raw))
     return provider.priority
 
 
-def provider_route(
-    provider: RouteProvider, model_id: str | None = None
-) -> RouteRecord:
-    """Сохраняет backend как идентификатор credential/transport слота.
-
-    Разные слоты одной модели остаются разными backend; секретные значения
-    и api_key_env в route metadata и hash не попадают.
-    """
+def provider_route(provider: RouteProvider, model_id: str | None = None) -> RouteRecord:
+    """Сохраняет backend как идентификатор слота, не включая секреты в metadata."""
     payload: dict[str, object] = {
         "route_id": provider.provider_id,
         "backend": provider.provider_id,
@@ -267,6 +265,11 @@ def provider_route(
     max_tok = fields.get("max_tokens")
     if type(max_tok) is int and max_tok > 0:
         payload["max_tokens"] = max_tok
+    raw_input = fields.get("input")
+    if isinstance(raw_input, (list, tuple)) and raw_input and all(
+        isinstance(item, str) for item in cast(Sequence[object], raw_input)
+    ):
+        payload["input"] = [str(item) for item in cast(Sequence[str], raw_input)]
     return parse_route(payload)
 
 
@@ -275,28 +278,21 @@ def compile_model_routing(
     legacy_backend: str,
     model_id: str | None = None,
 ) -> RoutingDocument:
-    """Компилирует owner и route-set, сохраняя старый owner для kill-switch.
-
-    На входе только провайдеры одной модели. Direct-only и disabled записи
-    не исполнимы; дубликаты в исполняемом наборе считаются ошибкой входа.
-    """
-    eligible = tuple(
-        provider
-        for provider in providers
-        if provider.enabled and provider.transport.bridge is not None
-    )
+    """Компилирует owner и route-set исполнимых провайдеров одной модели."""
+    eligible = tuple(provider for provider in providers
+                     if provider.enabled and provider.transport.bridge is not None)
     routes = parse_routes([provider_route(provider, model_id) for provider in eligible])
     if not routes:
         raise ValueError("routing_routes_empty")
+    if any(item.lower() == "image" for route in routes for item in route.get("input", ())):
+        for route in routes:
+            _ = route.setdefault("input", ["text"])
     owner = min(routes, key=route_owner_key)["backend"]
     backends = {route["backend"] for route in routes}
     disabled_backend = legacy_backend if legacy_backend in backends else owner
     return RoutingDocument(
         algorithm=ROUTING_ALGORITHM,
-        enabled=any(
-            provider_routing(provider, model_id).weight is not None
-            for provider in eligible
-        ),
+        enabled=any(provider_routing(p, model_id).weight is not None for p in eligible),
         catalog_hash=routes_catalog_hash(routes),
         legacy_backend=owner,
         disabled_backend=disabled_backend,

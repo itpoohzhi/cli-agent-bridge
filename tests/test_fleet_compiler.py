@@ -143,14 +143,19 @@ def test_fleet_json_schema_keys_not_extended() -> None:
     fleet = compile_from_disk(kinds=ADAPTER_KINDS, now=NOW).fleet
     assert set(fleet) <= FLEET_TOP_KEYS
     assert all(set(m) <= FLEET_MODEL_KEYS for m in fleet["models"])
-    assert all(
-        m.get("input", ["text"])
-        == (["text", "tools"] if m["backend"] == "agy" else ["text"])
-        for m in fleet["models"]
-    )
     assert all("required" not in b for b in fleet["backends"].values())
     for model in fleet["models"]:
-        assert not {"method", "proof"} & model["images"].keys()
+        status = model["images"]["status"]
+        inputs = model.get("input", ["text"])
+        if status == "confirmed":
+            assert inputs == (
+                ["text", "image", "tools"] if model["backend"] == "agy" else ["text", "image"]
+            )
+            assert model["images"].get("method") == "passthrough-image-url"
+            assert isinstance(model["images"].get("proof"), dict)
+        else:
+            assert inputs == (["text", "tools"] if model["backend"] == "agy" else ["text"])
+            assert not {"method", "proof"} & model["images"].keys()
         assert model["images"].get("cli_registry") != "implicit_supported"
         assert "routing" not in model or len(model["routing"]["routes"]) > 1
     normalized = build_catalog(fleet, ADAPTER_KINDS, mode="strict", constraints_enabled=False)
@@ -170,7 +175,7 @@ def test_compile_is_byte_deterministic() -> None:
     assert fc.canonical_json(first.sidecar) == fc.canonical_json(second.sidecar)
     standard = (json.dumps(first.fleet, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     assert render_fleet_json(first.fleet) == standard
-    assert len(standard.splitlines()) <= 2720  # Замер 2667 строк (+запас) после допуска opencode-zen-muse и stepfun-plan (2026-12-10).
+    assert len(standard.splitlines()) <= 3000  # Замер 2939 строк (+запас) после включения подтверждённых мультимодальных маршрутов (2026-12-10).
     assert len(render_fleet_json(first.sidecar).splitlines()) <= 1580  # Замер 1519 строк (+запас) с opencode-zen-muse и stepfun-plan (2026-12-10).
 
 

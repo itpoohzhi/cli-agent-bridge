@@ -45,8 +45,17 @@ models_overrides:
     default_effort: high
     context_window: 1048560
     max_tokens: 393216
-    input: [text]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png]
+        efforts_proven: [high]
+        verified_at: '2026-12-10'
   glm-5.3-flex:
     name: GLM 5.3 Flex (NeuralWatt)
     route_weight: 0
@@ -62,8 +71,17 @@ models_overrides:
     default_effort: high
     context_window: 1000000
     max_tokens: 131072
-    input: [text]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png]
+        efforts_proven: [high]
+        verified_at: '2026-12-10'
 params:
   effort_field: reasoning_effort
   effort_map:

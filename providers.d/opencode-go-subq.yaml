@@ -45,7 +45,17 @@ models_overrides:
     default_effort: high
     context_window: 4194304
     max_tokens: 262144
-    input: [text]
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png]
+        efforts_proven: [high]
+        verified_at: '2026-12-10'
 params:
   effort_field: reasoning_effort
   adaptive_whitelist: [reasoning_effort]
