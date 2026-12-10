@@ -106,6 +106,9 @@ def extract_cache_read_tokens(usage: Any) -> int | None:
     )
     if canonical is not None:
         return canonical
+    responses = _first_count(_value(usage, "input_tokens_details"), ("cached_tokens",))
+    if responses is not None:
+        return responses
     return _first_count(usage, CACHE_READ_KEYS)
 
 

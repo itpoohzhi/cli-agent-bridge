@@ -25,6 +25,7 @@ from core.passthrough_stream_options import (BoundedNegativeCache, model_scope_h
 from core.refusal_policy import emit_local_refusal, is_canonical_local_refusal, transport_refusal
 from core.route_attempts import RouteRefusal, evaluate_presend_candidate, failover_from_mapping
 from core.runtime_env import flag_enabled
+from core.responses_request_codec import ResponsesRequestError
 from core.slot_acquire import acquire_slot_cancellable
 from core.transport_credentials import credential_ready
 
@@ -134,12 +135,17 @@ class _RequestRuntime:
                 exchange.path, exchange.request, raw, enabled=enabled,
                 supports=supports, negative_hit=cache.is_rejected(self._stream_opt_key, time.monotonic()),
             )
+        path = exchange.path
+        prepare_wire = getattr(adapter, "_prepare_wire_exchange", None)
+        uses_responses = getattr(adapter, "_uses_responses_api", None)
+        if callable(prepare_wire) and callable(uses_responses) and uses_responses():
+            path, raw = cast(tuple[str, bytes], prepare_wire(path, raw, exchange.request, internal_stream=self.internal))
         self.affinity_info: dict[str, str] = {}
         self.computed_upstream_headers = adapter._upstream_headers(raw, exchange.headers, affinity_out=self.affinity_info)
         self.deadline, self.open_deadline = options.deadlines_fn(adapter.limits, self.internal)
         self.slide = open_sliding_deadline(self.deadline, adapter.limits, self.internal, exchange.request, options.sliding_enabled)
         window, self.slide = passthrough_precommit.request_window(window, self.slide)
-        self.exchange = replace(exchange, raw_body=raw, window=window)
+        self.exchange = replace(exchange, path=path, raw_body=raw, window=window)
         self.connection: http.client.HTTPConnection | None = None
         self.response: http.client.HTTPResponse | None = None
         self.successful, self.pooling = False, False
@@ -317,7 +323,12 @@ def handle_request(
         adapter._fail(exchange.sink, 503, "route_unavailable", "upstream credential unavailable", model=model, request_id=request_id)
         return
     settings = options or RuntimeOptions()
-    runtime = _RequestRuntime(adapter, exchange, settings)
+    try:
+        runtime = _RequestRuntime(adapter, exchange, settings)
+    except ResponsesRequestError as exc:
+        model, request_id = fail_context(exchange.request, exchange.headers, adapter.host)
+        adapter._fail(exchange.sink, exc.status, "invalid_request_error", str(exc), model=model, request_id=request_id)
+        return
     queue_default = float(getattr(adapter.host, "QUEUE_TIMEOUT_S", settings.queue_timeout_s))
     timeout_s = max(0.0, min(queue_default, runtime.open_deadline - time.monotonic()))
     status = acquire_slot_cancellable(adapter._slots, timeout_s, exchange.sink.client_gone)

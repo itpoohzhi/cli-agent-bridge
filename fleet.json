@@ -1296,6 +1296,9 @@
       "owned_by": "opencode-go",
       "max_concurrent": 20,
       "base_url": "http://127.0.0.1:10830/go/v1",
+      "options": {
+        "upstream_api": "responses"
+      },
       "failover_statuses": [
         402,
         403
@@ -1332,11 +1335,7 @@
       },
       "params": {
         "effort_field": "reasoning_effort",
-        "effort_map": {
-          "off": {
-            "reasoning_effort": "none"
-          }
-        },
+        "effort_map": {},
         "adaptive_whitelist": [
           "reasoning_effort"
         ],
