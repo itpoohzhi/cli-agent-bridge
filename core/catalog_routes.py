@@ -251,7 +251,8 @@ def _provider_priority(provider: RouteProvider, model_id: str | None = None) -> 
 
 
 def provider_route(provider: RouteProvider, model_id: str | None = None) -> RouteRecord:
-    """Сохраняет backend как идентификатор слота, не включая секреты в metadata."""
+    """Сохраняет backend слота; metadata исключает секреты и api_key_env.
+    Дубликаты route_id/backend отклоняются при сборке через parse_routes."""
     payload: dict[str, object] = {
         "route_id": provider.provider_id,
         "backend": provider.provider_id,
@@ -265,11 +266,8 @@ def provider_route(provider: RouteProvider, model_id: str | None = None) -> Rout
     max_tok = fields.get("max_tokens")
     if type(max_tok) is int and max_tok > 0:
         payload["max_tokens"] = max_tok
-    raw_input = fields.get("input")
-    if isinstance(raw_input, (list, tuple)) and raw_input and all(
-        isinstance(item, str) for item in cast(Sequence[object], raw_input)
-    ):
-        payload["input"] = [str(item) for item in cast(Sequence[str], raw_input)]
+    if "input" in fields and fields["input"] is not None:
+        payload["input"] = fields["input"]
     return parse_route(payload)
 
 
@@ -278,7 +276,8 @@ def compile_model_routing(
     legacy_backend: str,
     model_id: str | None = None,
 ) -> RoutingDocument:
-    """Компилирует owner и route-set исполнимых провайдеров одной модели."""
+    """Компилирует owner и маршруты без секретов и api_key_env в metadata.
+    Дубликаты route_id/backend отклоняются через parse_routes."""
     eligible = tuple(provider for provider in providers
                      if provider.enabled and provider.transport.bridge is not None)
     routes = parse_routes([provider_route(provider, model_id) for provider in eligible])

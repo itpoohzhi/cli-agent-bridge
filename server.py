@@ -686,13 +686,18 @@ MULTIMODAL_MODELS = (
 
 def _model_modalities(model_entry: Any, model_id: str) -> list[str]:
     """Объявляет image по input, legacy id или включённому маршруту каталога."""
+    catalog = FLEET.get("models", {}) if isinstance(FLEET, dict) else {}
+    if isinstance(catalog, dict):
+        entry = catalog.get(model_id)
+    elif isinstance(catalog, list):
+        entry = next((m for m in catalog if isinstance(m, dict) and m.get("id") == model_id), None)
+    else:
+        entry = None
     if isinstance(model_entry, dict):
         raw = model_entry.get("input")
     else:
         raw = getattr(model_entry, "input", None)
-    if not raw and isinstance(FLEET, dict):
-        catalog_models = FLEET.get("models", {})
-        entry = catalog_models.get(model_id) if isinstance(catalog_models, dict) else None
+    if not raw:
         raw = entry.get("input") if isinstance(entry, dict) else None
     has_image = (
         isinstance(raw, (list, tuple, set, frozenset))
@@ -700,8 +705,6 @@ def _model_modalities(model_entry: Any, model_id: str) -> list[str]:
     )
     from core.model_modalities import has_image_route
 
-    catalog = FLEET.get("models", {}) if isinstance(FLEET, dict) else {}
-    entry = catalog.get(model_id, {}) if isinstance(catalog, dict) else {}
     backends = FLEET.get("backends", {}) if isinstance(FLEET, dict) else {}
     route_image = has_image_route(model_entry, backends) or has_image_route(entry, backends)
     return ["text", "image"] if has_image or model_id in MULTIMODAL_MODELS or route_image else ["text"]
@@ -1408,11 +1411,12 @@ def _image_proof_reason(model: dict, effort: str = "") -> str:
         return ""
     method = proof.get("method")
     if method == "passthrough-image-url":
-        if proof.get("impl_version") != IMPLEMENTED_METHODS.get(method):
+        if type(proof.get("impl_version")) is not int or proof.get("impl_version") != IMPLEMENTED_METHODS.get(method):
             return "impl_version"
         if not proof.get("formats"):
             return "formats"
-        return "effort" if effort and effort not in (proof.get("efforts_proven") or []) else ""
+        proven = proof.get("efforts_proven")
+        return "effort" if not isinstance(proven, list) or (effort and effort not in proven) else ""
     ref = FLEET.get("technical_ref") or {}
     path = os.path.expanduser(str(ref.get("droid_binary_path") or ""))
     if not path or _file_sha256(path) != str(proof.get("droid_binary_sha256") or ""):

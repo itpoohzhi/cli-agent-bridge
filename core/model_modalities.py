@@ -61,7 +61,10 @@ def has_image_route(model_entry: object, backends: object) -> bool:
     """Каталожное объявление модальностей; не используется для eligibility."""
     routing = (_route_mapping(cast(object, model_entry)).get("routing") if isinstance(model_entry, Mapping)
                else cast(object, getattr(model_entry, "routing", None)))
-    routes = _route_mapping(routing).get("routes", ())
+    routing_map = _route_mapping(routing)
+    if routing_map.get("enabled") is False:
+        return False
+    routes = routing_map.get("routes", ())
     if not isinstance(routes, (list, tuple)):
         return False
     known_backends = _route_mapping(backends)

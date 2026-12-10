@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import json
+from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import server
 
+from core.backend_adapter import build_catalog
+from core.fleet_compiler import default_kinds
 from core.catalog_routes import (
     RoutingConfig, compile_model_routing, parse_route, provider_route,
     routes_catalog_hash,
@@ -23,7 +28,7 @@ METHOD = "passthrough-image-url"
 MODEL = "vision-route-test"
 
 
-def proof() -> dict:
+def proof() -> dict[str, object]:
     return dict(method=METHOD, impl_version=1, formats=["image/png"],
                 efforts_proven=["high"], verified_at="2026-12-10", probe_source="unit")
 
@@ -54,7 +59,7 @@ def test_passthrough_proof_and_shared_registry() -> None:
     ("efforts_proven", ["low"], "confirmed_efforts_proven_invalid"),
     ("efforts_proven", "high", "confirmed_proof_malformed"),
 ])
-def test_invalid_passthrough_proof(field, value, reason) -> None:
+def test_invalid_passthrough_proof(field: str, value: object, reason: str) -> None:
     """AC1: malformed proof and unproven efforts fail closed."""
     record = {**proof(), field: value}
     with pytest.raises(FleetViolation, match=reason):
@@ -62,7 +67,7 @@ def test_invalid_passthrough_proof(field, value, reason) -> None:
 
 
 @pytest.mark.parametrize("field", list(proof()))
-def test_missing_proof_fields(field) -> None:
+def test_missing_proof_fields(field: str) -> None:
     """AC1: every mandatory field is required, optional metadata is allowed."""
     record = proof()
     del record[field]
@@ -79,7 +84,7 @@ def test_missing_proof() -> None:
 
 
 @pytest.mark.parametrize("field", ["droid_version", "droid_binary_sha256"])
-def test_workspace_proof_still_requires_binary_metadata(field) -> None:
+def test_workspace_proof_still_requires_binary_metadata(field: str) -> None:
     """AC1: workspace-read retains its binary proof contract."""
     record = {**proof(), "method": "workspace-read", "droid_version": "1",
               "droid_binary_sha256": "a" * 64}
@@ -89,7 +94,7 @@ def test_workspace_proof_still_requires_binary_metadata(field) -> None:
         validate_proof(MODEL, {"proof": record}, "workspace-read", ["high"])
 
 
-def provider(name, weight, inputs=None):
+def provider(name: str, weight: int, inputs: object = None) -> SimpleNamespace:
     fields = {} if inputs is None else {"input": inputs}
     return SimpleNamespace(provider_id=name, enabled=True, priority=1,
                            transport=SimpleNamespace(bridge=True),
@@ -97,7 +102,7 @@ def provider(name, weight, inputs=None):
 
 
 @pytest.mark.parametrize("inputs", [["text", "image"], ("text", "image")])
-def test_route_input_roundtrip_and_hash(inputs) -> None:
+def test_route_input_roundtrip_and_hash(inputs: Sequence[str]) -> None:
     """AC3: compiler preserves input while hash excludes modalities."""
     p = provider("vision", 100, inputs)
     record = provider_route(p, MODEL)
@@ -112,7 +117,7 @@ def test_route_input_roundtrip_and_hash(inputs) -> None:
 
 
 @pytest.mark.parametrize("value", [[], (), "image", None, [""], [" image"], [1], ["a\n"]])
-def test_invalid_route_input(value) -> None:
+def test_invalid_route_input(value: object) -> None:
     with pytest.raises(ValueError, match="routing_input_invalid"):
         parse_route(dict(route_id="r", backend="b", weight=100, priority=1, input=value))
 
@@ -129,29 +134,29 @@ class FakeAdapter:
     kind = "test"
     config = {"enabled": True}
 
-    def preflight(self):
+    def preflight(self) -> tuple[bool, str]:
         return True, ""
 
-    def is_healthy(self):
+    def is_healthy(self) -> bool:
         return True
 
-    def get_models(self):
+    def get_models(self) -> list[SimpleNamespace]:
         return [SimpleNamespace(id=MODEL)]
 
 
 class FakeResilience:
-    def snapshot(self, backends):
+    def snapshot(self, backends: Sequence[str]) -> dict[str, object]:
         return {"backends": {b: {"state": "CLOSED"} for b in backends}}
 
 
 @dataclass
 class Route:
     host: object
-    model: dict
+    model: dict[str, object]
     model_id: str = MODEL
 
 
-def route_fixture(entries):
+def route_fixture(entries: Sequence[tuple[str, int, object]]) -> Route:
     model = {"input": ["text", "image"], "routing": compile_model_routing(
         [provider(*entry) for entry in entries], entries[0][0], MODEL)}
     host = SimpleNamespace(BACKENDS={e[0]: FakeAdapter() for e in entries},
@@ -164,7 +169,7 @@ def route_fixture(entries):
     (False, ["claude-p", "claude-p-bridge-http"]),
     (True, ["claude-p-bridge-http"]),
 ])
-def test_selected_eligibility_reserve_fallback(image, expected) -> None:
+def test_selected_eligibility_reserve_fallback(image: bool, expected: list[str]) -> None:
     """AC4: image requests select reserve after filtering text owner."""
     route = route_fixture([("claude-p", 100, ["text"]),
                            ("claude-p-bridge-http", 0, ["text", "image"])])
@@ -193,25 +198,33 @@ def test_step_routes_exclude_text_reserve() -> None:
         "stepfun-plan", "opencode-go-step"]
 
 
-@pytest.mark.parametrize("route_enabled,backend_enabled,inputs,expected", [
-    (True, True, ["text", "image"], ["text", "image"]),
-    (False, True, ["text", "image"], ["text"]),
-    (True, False, ["text", "image"], ["text"]),
-    (True, True, ["text"], ["text"]),
+@pytest.mark.parametrize("routing_enabled,route_enabled,backend_enabled,inputs,expected", [
+    (True, True, True, ["text", "image"], ["text", "image"]),
+    (False, True, True, ["text", "image"], ["text"]),
+    (True, False, True, ["text", "image"], ["text"]),
+    (True, True, False, ["text", "image"], ["text"]),
+    (True, True, True, ["text"], ["text"]),
 ])
-def test_catalog_modalities(monkeypatch, route_enabled, backend_enabled, inputs, expected) -> None:
+def test_catalog_modalities(
+    monkeypatch: pytest.MonkeyPatch, routing_enabled: bool, route_enabled: bool,
+    backend_enabled: bool, inputs: list[str], expected: list[str],
+) -> None:
     """AC2: GET models advertises enabled multimodal reserves only."""
 
-    model = {"input": ["text"], "routing": {"routes": [
-        {"backend": "reserve", "enabled": route_enabled, "input": inputs}]}}
-    monkeypatch.setattr(server, "FLEET", {"backends": {"reserve": {"enabled": backend_enabled}},
+    model = {"input": ["text"], "routing": {"enabled": routing_enabled, "routes": [
+        {"route_id": "r", "backend": "r", "weight": 0, "priority": 15,
+         "enabled": route_enabled, "input": inputs}]}}
+    monkeypatch.setattr(server, "FLEET", {"backends": {"r": {"enabled": backend_enabled}},
                                              "models": {MODEL: model}})
     assert server._model_modalities(model, MODEL) == expected
     assert server._model_modalities({}, MODEL) == expected
     assert not supports_images(model, MODEL)
+    if not routing_enabled:
+        del model["routing"]["routes"][0]["enabled"]
+        assert server._model_modalities({}, MODEL) == ["text"]
 
 
-def test_runtime_passthrough_proof(monkeypatch) -> None:
+def test_runtime_passthrough_proof(monkeypatch: pytest.MonkeyPatch) -> None:
     """AC2: passthrough runtime proof ignores local Droid binary and format limits."""
 
     monkeypatch.setattr(server, "FLEET", {"technical_ref": {"droid_binary_path": "/absent"},
@@ -227,7 +240,7 @@ def test_runtime_passthrough_proof(monkeypatch) -> None:
 
 @pytest.mark.parametrize("verified", ["2026-12-10", "2026-12-10T12:30:45Z",
                                      "2026-12-10T12:30:45+03:00"])
-def test_normalize_confirmed_passthrough_model(verified) -> None:
+def test_normalize_confirmed_passthrough_model(verified: str) -> None:
     """AC1: full fleet normalization accepts confirmed API image models."""
     from core.fleet_model_validation import normalize_model
 
@@ -241,10 +254,61 @@ def test_normalize_confirmed_passthrough_model(verified) -> None:
     assert result["input"] == ["text", "image"]
 
 
-def test_catalog_route_with_unlisted_backend(monkeypatch) -> None:
+def test_catalog_route_with_unlisted_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     """AC2: missing backend metadata does not hide an enabled route."""
 
     monkeypatch.setattr(server, "FLEET", {"backends": {}})
     model = {"input": ["text"], "routing": {"routes": [
         {"backend": "unlisted", "input": ["text", "image"]}]}}
     assert server._model_modalities(model, MODEL) == ["text", "image"]
+
+
+@pytest.mark.parametrize("value", ["text,image", ["text", 1], [], [" image"]])
+def test_provider_route_rejects_invalid_input(value: object) -> None:
+    """F-006/018/027: declared invalid input reaches strict route validation."""
+    with pytest.raises(ValueError, match="routing_input_invalid"):
+        provider_route(provider("invalid", 100, value), MODEL)
+
+
+@pytest.mark.parametrize("field,value,reason", [
+    ("impl_version", True, "impl_version"),
+    ("impl_version", 1.0, "impl_version"),
+    ("efforts_proven", "high", "effort"),
+])
+def test_runtime_proof_rejects_invalid_types(field: str, value: object, reason: str) -> None:
+    """F-017: runtime proof rejects bool/float versions and string efforts."""
+    model = {"images": {"proof": {**proof(), field: value}}}
+    assert server._image_proof_reason(model, "high") == reason
+    if field == "efforts_proven":
+        assert server._image_proof_reason(model, "hi") == reason
+        assert server._image_proof_reason(model) == reason
+
+
+def test_real_fleet_modalities(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F-001: real raw and normalized fleet expose image reserves consistently."""
+    raw = json.loads((Path(__file__).resolve().parents[1] / "fleet.json").read_text())
+    compiled = build_catalog(raw, default_kinds(), mode="strict", constraints_enabled=False)
+    expected = {
+        "claude-sonnet-5-5": ["text", "image"],
+        "claude-opus-5-5": ["text", "image"],
+        "claude-haiku-5-5": ["text", "image"],
+        "step-5": ["text", "image"],
+        "glm-5.3-flash": ["text"],
+        "step-3.5-flash": ["text"],
+        "minimax-m4": ["text"],
+    }
+    for fleet in (compiled, raw):
+        monkeypatch.setattr(server, "FLEET", fleet)
+        for model_id, modalities in expected.items():
+            assert server._model_modalities({}, model_id) == modalities, model_id
+    for model_id, route_inputs in {
+        "claude-sonnet-5-5": {"claude-p": ["text"],
+                               "claude-p-bridge-http": ["text", "image"]},
+        "step-5": {"qoder-acp": ["text"], "stepfun-plan": ["text", "image"],
+                   "opencode-go-step": ["text", "image"]},
+    }.items():
+        routes = {route["backend"]: route
+                  for route in compiled["models"][model_id]["routing"]["routes"]}
+        for backend, inputs in route_inputs.items():
+            assert routes[backend]["input"] == inputs
+            assert supports_images(routes[backend]) is ("image" in inputs)
