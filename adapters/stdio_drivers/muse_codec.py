@@ -167,12 +167,14 @@ def build_turn_start_msg(
     prompt: str,
     command_id: str | None = None,
     request_id: int | str = 3,
+    images: list[dict[str, object]] | None = None,
 ) -> bytes:
     """Build an MSP v1 ``turn/start`` JSON-RPC request line."""
+    from core.stdio_resident.inline_image_wire import msp_image_parts
     params = {
         "commandId": command_id or uuid7(),
         "sessionId": session_id,
-        "input": [{"type": "text", "text": prompt}],
+        "input": [{"type": "text", "text": prompt}, *msp_image_parts(images)],
         "reasoningEffort": effort,
     }
     return _encode_rpc("turn/start", params, request_id)

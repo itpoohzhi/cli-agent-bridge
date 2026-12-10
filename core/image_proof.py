@@ -1,0 +1,131 @@
+"""Применимость proof изображений (класс II): пустая строка либо код причины."""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Callable, Mapping
+from typing import cast
+
+from core.fleet_model_validation import IMPLEMENTED_METHODS
+
+INLINE_IMAGE_METHODS = frozenset({"passthrough-image-url", "msp-inline-image"})
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_Hasher = Callable[[str], str]
+
+
+def _mapping(value: object) -> Mapping[str, object]:
+    return cast(Mapping[str, object], value) if isinstance(value, Mapping) else {}
+
+
+def _items(value: object) -> list[object]:
+    return list(cast(list[object], value)) if isinstance(value, (list, tuple)) else []
+
+
+def _impl_ok(proof: Mapping[str, object], method: str) -> bool:
+    version = proof.get("impl_version")
+    return type(version) is int and version == IMPLEMENTED_METHODS.get(method)
+
+
+def _effort_ok(proof: Mapping[str, object], effort: str) -> bool:
+    proven = proof.get("efforts_proven")
+    return isinstance(proven, list) and (not effort or effort in cast(list[object], proven))
+
+
+def _formats_cover(proof: Mapping[str, object], fleet: Mapping[str, object]) -> bool:
+    formats = _items(proof.get("formats"))
+    types = _items(_mapping(fleet.get("image_limits")).get("types"))
+    return all(kind in formats for kind in types)
+
+
+def _passthrough_reason(proof: Mapping[str, object], effort: str) -> str:
+    if not _impl_ok(proof, "passthrough-image-url"):
+        return "impl_version"
+    if not proof.get("formats"):
+        return "formats"
+    return "" if _effort_ok(proof, effort) else "effort"
+
+
+def _binary_sha_ok(
+    model: Mapping[str, object],
+    proof: Mapping[str, object],
+    fleet: Mapping[str, object],
+    file_sha256: _Hasher,
+) -> bool:
+    backends = _mapping(fleet.get("backends"))
+    backend = _mapping(backends.get(str(model.get("backend") or "")))
+    raw_path = _mapping(backend.get("fingerprint")).get("binary_path")
+    path = os.path.expanduser(str(raw_path or ""))
+    digest = proof.get("binary_sha256")
+    if not path or not isinstance(digest, str) or not _SHA256_HEX.fullmatch(digest):
+        return False
+    try:
+        return file_sha256(path) == digest
+    except OSError:
+        return False
+
+
+def _msp_reason(
+    model: Mapping[str, object],
+    proof: Mapping[str, object],
+    effort: str,
+    fleet: Mapping[str, object],
+    file_sha256: _Hasher,
+) -> str:
+    if not _impl_ok(proof, "msp-inline-image"):
+        return "impl_version"
+    formats = _items(proof.get("formats"))
+    if not formats or not all(isinstance(kind, str) for kind in formats):
+        return "formats"
+    if not _formats_cover(proof, fleet):
+        return "formats"
+    if not _effort_ok(proof, effort):
+        return "effort"
+    return "" if _binary_sha_ok(model, proof, fleet, file_sha256) else "binary_sha"
+
+
+def _legacy_reason(
+    proof: Mapping[str, object],
+    effort: str,
+    fleet: Mapping[str, object],
+    file_sha256: _Hasher,
+    method_impl_version: object,
+) -> str:
+    ref = _mapping(fleet.get("technical_ref"))
+    path = os.path.expanduser(str(ref.get("droid_binary_path") or ""))
+    if not path or file_sha256(path) != str(proof.get("droid_binary_sha256") or ""):
+        return "droid_binary_sha"
+    if proof.get("impl_version") != method_impl_version:
+        return "impl_version"
+    if not _formats_cover(proof, fleet):
+        return "formats"
+    if effort and effort not in _items(proof.get("efforts_proven")):
+        return "effort"
+    return ""
+
+
+def image_proof_reason(
+    model: Mapping[str, object],
+    effort: str = "",
+    *,
+    fleet: Mapping[str, object],
+    file_sha256: _Hasher,
+    method_impl_version: object,
+) -> str:
+    """Применимость proof (класс II) -> пустая строка (ок) или причина деградации.
+
+    Ветки: passthrough-image-url, msp-inline-image и прежняя (workspace-read и прочие).
+    Ошибка чтения бинаря — тоже несовпадение.
+    """
+    raw = _mapping(model.get("images")).get("proof")
+    if not raw:
+        return ""
+    if not isinstance(raw, Mapping):
+        return "proof"
+    proof = cast(Mapping[str, object], raw)
+    method = proof.get("method")
+    if method == "passthrough-image-url":
+        return _passthrough_reason(proof, effort)
+    if method == "msp-inline-image":
+        return _msp_reason(model, proof, effort, fleet, file_sha256)
+    return _legacy_reason(proof, effort, fleet, file_sha256, method_impl_version)
