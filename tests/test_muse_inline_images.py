@@ -222,6 +222,12 @@ def test_workspace_read_keeps_attachments_section(monkeypatch: pytest.MonkeyPatc
     assert seen["overhead_images"] is True
 
 
+def test_passthrough_image_url_keeps_attachments_section(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen, ctx = _dispatch("passthrough-image-url", monkeypatch)
+    assert seen["transcribed_images"] == ctx["images"]
+    assert seen["overhead_images"] is True
+
+
 def _image_parts(node: object) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
     if isinstance(node, dict):
