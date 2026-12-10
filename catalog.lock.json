@@ -1,12 +1,12 @@
 {
-  "compiled_at": "2026-12-10T00:44:04+0300",
+  "compiled_at": "2026-12-10T09:37:51+0300",
   "compiler_version": 1,
-  "fleet_sha256": "98213bfe93df8eb763fa09daaaa483c557071fedffea84afe9dbf5611178db64",
+  "fleet_sha256": "6c22ba2add31503395c66e6a2bbf0cad0340609f7d760aa52f4602e8858bdaf4",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
       "_fleet.yaml": "44082d576bdfb5d2ba374c0560c14b9bdd3c8bd4d66749c3edaea6a8f3ccc333",
-      "agy.yaml": "723eb01b9ce3f0c59d9aa8767412e21ec43ec42d1f2b105316915d3909f0f79e",
+      "agy.yaml": "d51eab08379ead15e9761dcca5d7c7d76ed0d28f27f6f5e6ef70f52dc17da8dc",
       "claude-p-bridge-http.yaml": "86f7b8213391cc6f2def54ed12a840b64dc879309579f8b2056750eb2468fc69",
       "claude-p.yaml": "2750b4b51e153a3d87049a08299388a48f781da630096cd08a5b1219e4d0164a",
       "cloudru.yaml": "81fc64c0f71362d4ccb08a453e59e8b9ebe0d5880226958e2b936f7e85ec6ab5",
@@ -28,13 +28,13 @@
       "opencode-go-step.yaml": "049d5af1dfe280466d0d511bb3293d459af976358473f3977927048ab01fdcb7",
       "opencode-go-sub1.yaml": "cfec5e987e81f50f9e2f1db08296d7b39ce6a91c53f1ff09d52f34a31a2d9913",
       "opencode-go-sub2.yaml": "a0a9a852f7751c54d875ebb71e526a585b263e85bebd9cb9d2533f3fdb5faea7",
-      "opencode-go-subq.yaml": "03388acb85ebee2f315108cf6385871dbea9548573524d336f98e5305fcc4e94",
+      "opencode-go-subq.yaml": "d1774466bf8b9c4c76e154eff9d68445090b04c66f186763feaf7a96f8f8733c",
       "opencode-go.yaml": "4a13fc284365591e4db0195da784c029d65374d85c8482c7f3f14545195687e8",
       "opencode-resident.yaml": "8453a5d1911744e0b15096215fc3dbf9d9415f33d1b948a6d0672e24c29295c7",
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
       "qoder-acp.yaml": "7f6bd8ca259b56c98a0841ea3f8d833d9a64f3d3689dd474be6f190863736335"
     },
-    "manifests_sha256": "0ea0dff06ec5c23c54db827ecad696ffece2110d1c9d8ce043a8729a753672b9"
+    "manifests_sha256": "f8c236aa56450b8807a8c18a7f6d6a1dfd38d3133415f85f100b0affd4b124e6"
   },
   "models": {
     "beam-free": {

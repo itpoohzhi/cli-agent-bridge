@@ -47,6 +47,36 @@ def test_named_whitelist_param_retry_without(status):
     assert d == pa.RetryWithout("reasoning_effort")
 
 
+@pytest.mark.parametrize("param", ["tools", "tool_choice"])
+def test_tooling_excluded_from_global_whitelist(param: str) -> None:
+    assert param not in pa.GLOBAL_WHITELIST
+
+
+@pytest.mark.parametrize("raw", [None, "tools,tool_choice,temperature"])
+def test_tooling_excluded_from_resolved_whitelist(
+    monkeypatch: pytest.MonkeyPatch, raw: str | None
+) -> None:
+    if raw is not None:
+        monkeypatch.setenv("BRIDGE_PARAM_ADAPTER_WHITELIST", raw)
+    whitelist = pa.resolve_whitelist()
+    assert "tools" not in whitelist
+    assert "tool_choice" not in whitelist
+    assert "temperature" in whitelist
+
+
+@pytest.mark.parametrize("param", ["tools", "tool_choice"])
+@pytest.mark.parametrize("status", [400, 422])
+@pytest.mark.parametrize("quorum_call", [False, True])
+def test_tooling_error_passthrough(param: str, status: int, quorum_call: bool) -> None:
+    sent = {"model": "m", "tools": [{"type": "function", "function": {"name": "f"}}]}
+    if param == "tool_choice":
+        sent["tool_choice"] = "auto"
+    body = json.dumps({"error": {"message": f"unsupported parameter: {param}"}}).encode()
+    assert pa.decide(
+        status, body, sent, pa.ParamProfile(), pa.GLOBAL_WHITELIST, quorum_call
+    ) == pa.Passthrough()
+
+
 def test_retry_saves_profile_and_apply_profile(tmp_path):
     clock = Clock()
     store = pa.ParamProfileStore(
