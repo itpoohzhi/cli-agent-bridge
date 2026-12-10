@@ -16,6 +16,7 @@ class ProbeIntent:
     pair: PairKey
     epoch: int
     enqueued_at_s: float
+    recovery_generation: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +30,7 @@ class ProbeLease:
     deadline_s: float
     cleanup_deadline_s: float
     hung: bool = False
+    recovery_generation: int = 0
 
 
 class ProbeScheduler:
@@ -41,14 +43,15 @@ class ProbeScheduler:
         self._leases: dict[PairKey, ProbeLease] = {}
         self._queue: deque[ProbeIntent] = deque()
 
-    def enqueue(self, pair: PairKey, epoch: int, now_s: float) -> bool:
+    def enqueue(self, pair: PairKey, epoch: int, now_s: float,
+                recovery_generation: int = 0) -> bool:
         """Добавляет намерение, исключая дубликаты пары и переполнение."""
         with self._lock:
             if pair in self._leases or any(i.pair == pair for i in self._queue):
                 return False
             if len(self._queue) >= self._config.max_probe_intents:
                 return False
-            self._queue.append(ProbeIntent(pair, epoch, now_s))
+            self._queue.append(ProbeIntent(pair, epoch, now_s, recovery_generation))
             return True
 
     def reap_expired_and_hung(
@@ -95,6 +98,7 @@ class ProbeScheduler:
                     started_at_s=now_s,
                     deadline_s=now_s + self._config.probe_deadline_s,
                     cleanup_deadline_s=self._config.probe_cleanup_s,
+                    recovery_generation=intent.recovery_generation,
                 )
                 self._leases[intent.pair] = lease
                 return lease
@@ -123,3 +127,22 @@ class ProbeScheduler:
         """Атомарно возвращает число занятых слотов и ожидающих намерений."""
         with self._lock:
             return len(self._leases), len(self._queue)
+
+    def cancel_pair(self, pair: PairKey) -> tuple[ProbeLease, ...]:
+        """Drop queued work; physical leases remain occupied until release."""
+        with self._lock:
+            self._queue = deque(i for i in self._queue if i.pair != pair)
+            return tuple(lease for lease in self._leases.values() if lease.pair == pair)
+
+    def cancel_transport(self, transport_id: str) -> tuple[ProbeLease, ...]:
+        """Invalidate pending binding work without freeing physical resources."""
+        with self._lock:
+            self._queue = deque(i for i in self._queue if i.pair.transport_id != transport_id)
+            return tuple(lease for lease in self._leases.values()
+                         if lease.pair.transport_id == transport_id)
+
+    def cancel_all(self) -> tuple[ProbeLease, ...]:
+        """Discard every intent while retaining occupied physical capacity."""
+        with self._lock:
+            self._queue.clear()
+            return tuple(self._leases.values())

@@ -1,11 +1,7 @@
 """W24: горячее переключение, барьер старых проб и совместимость трекеров."""
 
-import builtins
-import io
 import json
-import os
 import time
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -22,48 +18,36 @@ from core.quarantine_machine import QuarantineConfig
 from core.quarantine_v2_adapter import QuarantineV2Settings, QuarantineV2Tracker
 from core.sq_composition import SlidingQuarantineRuntime
 from core.sq_probe_contract import ProbeTarget
+from core.sq_runtime_lifecycle import RuntimeLifecycle
+from sq_test_support import SqPaths, Stoppable, sq_isolation as sq_isolation, sq_runtimes as sq_runtimes
 from core.sq_types import HealthState, Outcome, PairKey, ProbeResult
 
 _PAIR = PairKey("w24-model", "bridge")
-_SHARED = Path("/tmp/cli-agent-bridge-429-cache.json").resolve()
 
 
-def _guard(operation: Callable[..., Any]) -> Callable[..., Any]:
-    """Запрещает доступ к общему кэшу, включая атомарную подмену файла."""
-    def checked(*args: Any, **kwargs: Any) -> Any:
-        """Останавливает тест до любой операции над общим файлом."""
-        for value in (*args, *kwargs.values()):
-            if isinstance(value, (str, Path)) and str(value).startswith("/"):
-                if Path(value).resolve() == _SHARED:
-                    pytest.fail("Обращение к общему 429-кэшу")
-        return operation(*args, **kwargs)
-    return checked
+def _wait_for_stop(lifecycle: RuntimeLifecycle) -> None:
+    """Keep the worker controlled; tests explicitly dispatch each wave."""
+    lifecycle.stop_event.wait()
 
 
 @pytest.fixture(autouse=True)
-def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Изолирует все файлы и запрещает даже кратковременную запись в общий кэш."""
-    for key in tuple(os.environ):
-        if key.startswith("BRIDGE_SQ_") or key == "BRIDGE_SLIDING_QUARANTINE_ENABLED":
-            monkeypatch.delenv(key)
-    config = tmp_path / "dynamic.json"
-    config.write_text("{}", encoding="utf-8")
-    monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(config))
-    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(tmp_path / "quota.json"))
+def _isolate(sq_isolation: SqPaths, monkeypatch: pytest.MonkeyPatch) -> None:
+    """VER-010: protect shared cache and pause automatic dispatch."""
+    sq_isolation.dynamic_config.write_text("{}", encoding="utf-8")
     monkeypatch.setenv("BRIDGE_QUARANTINE_V2_DEFAULT_TRANSPORT", "bridge")
-    for module, name in ((builtins, "open"), (io, "open"), (os, "open"),
-                         (os, "replace"), (os, "rename")):
-        monkeypatch.setattr(module, name, _guard(getattr(module, name)))
+    monkeypatch.setattr(RuntimeLifecycle, "_run", _wait_for_stop)
 
 
 @pytest.fixture
-def runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SlidingQuarantineRuntime:
+def runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+            sq_runtimes: list[Stoppable]) -> SlidingQuarantineRuntime:
     """Подключает изолированный runtime к настоящим фасадам трекеров."""
     from core import sq_composition
 
     result = SlidingQuarantineRuntime(
         cache_path=tmp_path / "quota.json", checkpoint_path=tmp_path / "checkpoint.json",
     )
+    sq_runtimes.append(result)
     monkeypatch.setattr(sq_composition, "_runtime", result)
     return result
 
@@ -142,7 +126,7 @@ def _off_during_probe(runtime: SlidingQuarantineRuntime, config: Path,
 
 
 def _assert_restart(runtime: SlidingQuarantineRuntime, tmp_path: Path,
-                    stale: ProbeResult) -> None:
+                    stale: ProbeResult, runtimes: list[Stoppable]) -> None:
     """Восстанавливает карантин в новой загрузке и проверяет оба барьера отдельно."""
     before = runtime.owner.snapshot(_PAIR)
     saved = runtime.checkpoint.load()
@@ -152,6 +136,8 @@ def _assert_restart(runtime: SlidingQuarantineRuntime, tmp_path: Path,
     restarted = SlidingQuarantineRuntime(
         cache_path=tmp_path / "quota.json", checkpoint_path=tmp_path / "checkpoint.json",
     )
+    runtimes.append(restarted)
+    runtime.stop()
     restarted.start()
     assert restarted.epoch_owner.boot_id != old_boot
     assert restarted.epoch_owner.epoch > saved.epoch
@@ -176,7 +162,8 @@ def _assert_restart(runtime: SlidingQuarantineRuntime, tmp_path: Path,
 
 
 def test_on_off_on_restart(runtime: SlidingQuarantineRuntime, tmp_path: Path,
-                           monkeypatch: pytest.MonkeyPatch) -> None:
+                           monkeypatch: pytest.MonkeyPatch,
+                           sq_runtimes: list[Stoppable]) -> None:
     """QA-003: живой цикл OFF → ON → OFF → ON → restart без старых повышений."""
     config = tmp_path / "dynamic.json"
     assert not runtime.is_enabled()
@@ -186,7 +173,7 @@ def test_on_off_on_restart(runtime: SlidingQuarantineRuntime, tmp_path: Path,
     _flip(runtime, config, True)
     runtime.record_outcome(_PAIR, Outcome.FAIL_429)
     assert not runtime.decide_route(_PAIR.model_id, _PAIR.transport_id).allow
-    _assert_restart(runtime, tmp_path, stale)
+    _assert_restart(runtime, tmp_path, stale, sq_runtimes)
 
 
 def _trackers(tmp_path: Path) -> tuple[ModelPenaltyTracker, QuarantineV2Tracker]:

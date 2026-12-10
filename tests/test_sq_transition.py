@@ -10,20 +10,20 @@ import pytest
 from core.sq_transition import (
     TRANSITION_TABLE, EventKind, PairHealthRecord, TransitionEvent, transition,
 )
-from core.sq_types import ConfigSnapshot, Effect, EffectKind, HealthState, Outcome, PairKey
+from core.sq_types import ConfigSnapshot, Effect, EffectKind, HealthState, Outcome, OutcomeSample, PairKey
 
 PAIR = PairKey("model", "transport")
 CONFIG = ConfigSnapshot(True, 5, 300.0, 60.0)
-SET_EFFECTS = (EffectKind.MIRROR_CACHE_SET, EffectKind.PERSIST_CHECKPOINT)
+SET_EFFECTS = (EffectKind.PERSIST_CHECKPOINT, EffectKind.MIRROR_CACHE_SET)
 CLEAR_EFFECTS = (
-    EffectKind.MIRROR_CACHE_CLEAR, EffectKind.PERSIST_CHECKPOINT, EffectKind.EMIT_METRIC,
+    EffectKind.PERSIST_CHECKPOINT, EffectKind.MIRROR_CACHE_CLEAR, EffectKind.EMIT_METRIC,
 )
 
 
 def test_exhaustive_table() -> None:
-    """Все 24 комбинации явно присутствуют и исполняются без мутаций."""
+    """Все 27 комбинаций явно присутствуют и исполняются без мутаций."""
     combinations = set(product(HealthState, EventKind))
-    assert len(combinations) == 24
+    assert len(combinations) == 27
     assert set(TRANSITION_TABLE) == combinations
     for state, kind in combinations:
         record = PairHealthRecord(PAIR, state=state)
@@ -47,23 +47,23 @@ def test_stale_epoch(state: HealthState, kind: EventKind, epoch: int) -> None:
 
 
 def test_sliding_deadline_and_recovery() -> None:
-    """Пятая ошибка закрывает пару; новая ошибка сдвигает срок, успех пробы открывает."""
+    """Четвёртая ошибка закрывает пару; новая ошибка сдвигает срок, успех пробы открывает."""
     record = PairHealthRecord(PAIR)
     event = TransitionEvent(EventKind.TRAFFIC_FAILURE, 0.0,
                             outcome=Outcome.FAIL_429, detail="перегрузка")
     effects: tuple[Effect, ...] = ()
-    for index in range(1, 6):
+    for index in range(1, 5):
         event = replace(event, at_s=float(index))
         record, effects = transition(record, event, CONFIG)
         assert record.consecutive_failures == index
         assert record.version == index
-        assert record.state == (HealthState.LIVE if index < 5 else HealthState.QUARANTINED)
-    assert record.quarantine_until_s == 305.0
+        assert record.state == (HealthState.LIVE if index < 4 else HealthState.QUARANTINED)
+    assert record.quarantine_until_s == 304.0
     assert tuple(effect.kind for effect in effects) == SET_EFFECTS + (EffectKind.EMIT_METRIC,)
     record, effects = transition(record, replace(event, at_s=20.0), CONFIG)
     assert record.quarantine_until_s == 320.0
     assert tuple(effect.kind for effect in effects) == SET_EFFECTS
-    assert effects[0].ttl_s == 300.0
+    assert effects[1].ttl_s == 300.0
     record, effects = transition(
         record, TransitionEvent(EventKind.PROBE_RESULT, 21.0, outcome=Outcome.SUCCESS), CONFIG,
     )
@@ -133,16 +133,17 @@ def test_probe_lease_and_noops() -> None:
     """Аренда запускает пробу; лишние события не прерывают её и не открывают пару."""
     record = PairHealthRecord(PAIR, state=HealthState.QUARANTINED,
                               consecutive_failures=5, quarantine_until_s=300.0)
-    assert transition(record, TransitionEvent(EventKind.TRAFFIC_SUCCESS, 10.0), CONFIG) == (
-        record, (),
-    )
+    observed, effects = transition(record, TransitionEvent(EventKind.TRAFFIC_SUCCESS, 10.0), CONFIG)
+    assert observed.state is HealthState.QUARANTINED
+    assert observed.samples == (OutcomeSample(10.0, Outcome.SUCCESS),)
+    assert tuple(effect.kind for effect in effects) == (EffectKind.PERSIST_CHECKPOINT,)
     record, effects = transition(record, TransitionEvent(EventKind.PROBE_LEASE_ACQUIRED, 20.0),
                                  CONFIG)
     assert record.state is HealthState.PROBING
     assert record.last_probe_at_s == 20.0
     assert record.version == 1
     assert effects == ()
-    for kind in (EventKind.TRAFFIC_SUCCESS, EventKind.PROBE_DUE, EventKind.PROBE_LEASE_ACQUIRED):
+    for kind in (EventKind.PROBE_DUE, EventKind.PROBE_LEASE_ACQUIRED):
         result, effects = transition(record, TransitionEvent(kind, 30.0), CONFIG)
         assert result is record
         assert effects == ()
@@ -160,20 +161,21 @@ def test_resets(state: HealthState, kind: EventKind) -> None:
     assert result.quarantine_until_s == 0.0
     assert result.epoch == 7 + int(kind is not EventKind.MANUAL_UNBAN)
     assert result.version == 1
-    expected = () if state is HealthState.LIVE else (EffectKind.MIRROR_CACHE_CLEAR,)
-    assert tuple(effect.kind for effect in effects) == expected + (EffectKind.PERSIST_CHECKPOINT,)
+    assert result.recovery_generation == 1
+    assert tuple(effect.kind for effect in effects) == CLEAR_EFFECTS
 
 
 def test_success_versions_and_immutability() -> None:
-    """Изменение серии увеличивает версию; повторный успех и пустая проба ничего не меняют."""
+    """Успех сбрасывает серию и пополняет историю; пустая проба ничего не меняет."""
     record = PairHealthRecord(PAIR, consecutive_failures=2)
     event = TransitionEvent(EventKind.TRAFFIC_SUCCESS, 10.0)
     result, effects = transition(record, event, CONFIG)
     assert record.consecutive_failures == 2
     assert result.consecutive_failures == 0
     assert result.version == 1
-    assert effects == ()
-    assert transition(result, event, CONFIG)[0] is result
+    assert tuple(effect.kind for effect in effects) == (EffectKind.PERSIST_CHECKPOINT,)
+    repeated, _ = transition(result, event, CONFIG)
+    assert repeated.samples == result.samples + (OutcomeSample(10.0, Outcome.SUCCESS),)
     for state in HealthState:
         original = replace(result, state=state)
         assert transition(original, TransitionEvent(EventKind.PROBE_RESULT, 20.0), CONFIG) == (
@@ -198,6 +200,7 @@ def test_random_100k_invariants() -> None:
         event = TransitionEvent(
             rng.choice(kinds), float(index), epoch=rng.choice((None, record.epoch, -1)),
             outcome=rng.choice(outcomes), retry_after_s=rng.choice((None, 0.0, 600.0)),
+            recovery_generation=record.recovery_generation,
         )
         original = replace(record)
         config_before, event_before = replace(config), replace(event)
@@ -215,3 +218,78 @@ def test_random_100k_invariants() -> None:
     elapsed = perf_counter() - started
     assert visited == set(HealthState)
     assert elapsed < 2.0, f"100 000 событий: {elapsed:.3f} с"
+
+
+@pytest.mark.parametrize("state", tuple(HealthState))
+@pytest.mark.parametrize("at_s", (299.999, 300.0, 300.001))
+@pytest.mark.parametrize("kind", (EventKind.QUARANTINE_EXPIRED, EventKind.TRAFFIC_SUCCESS))
+def test_expiry_matrix(state: HealthState, at_s: float, kind: EventKind) -> None:
+    """VER-007: expiry protects a physical probe; eligible success recovers either ban."""
+    record = PairHealthRecord(
+        PAIR, state=state, consecutive_failures=3, version=8, recovery_generation=2,
+        quarantine_until_s=0.0 if state is HealthState.LIVE else 300.0,
+        samples=(OutcomeSample(10.0, Outcome.FAIL_503),), window_incomplete_until_s=310.0,
+    )
+    result, effects = transition(record, TransitionEvent(kind, at_s), CONFIG)
+    recover = state is not HealthState.LIVE and at_s >= 300.0 and (
+        kind is EventKind.TRAFFIC_SUCCESS or state is HealthState.QUARANTINED
+    )
+    if recover:
+        assert (result.state, result.quarantine_until_s) == (HealthState.LIVE, 0.0)
+        assert (result.samples, result.consecutive_failures, result.window_incomplete_until_s) == (
+            (), 0, 0.0,
+        )
+        assert (result.version, result.recovery_generation) == (9, 3)
+        assert tuple(effect.kind for effect in effects) == CLEAR_EFFECTS
+    elif kind is EventKind.QUARANTINE_EXPIRED:
+        assert result is record and effects == ()
+    else:
+        assert result.state is state and result.quarantine_until_s == record.quarantine_until_s
+        assert result.recovery_generation == 2
+        assert result.samples[-1] == OutcomeSample(at_s, Outcome.SUCCESS)
+        assert tuple(effect.kind for effect in effects) == (EffectKind.PERSIST_CHECKPOINT,)
+
+
+@pytest.mark.parametrize("kind", (EventKind.PROBE_LEASE_ACQUIRED, EventKind.PROBE_RESULT))
+@pytest.mark.parametrize("generation", (None, 0, 1, 3))
+def test_stale_recovery_generation(kind: EventKind, generation: int | None) -> None:
+    """VER-007: old or untagged work cannot affect a newly quarantined generation."""
+    record = PairHealthRecord(PAIR, state=HealthState.QUARANTINED, epoch=7,
+                              quarantine_until_s=400.0, recovery_generation=2)
+    event = TransitionEvent(kind, 200.0, epoch=7, outcome=Outcome.FAIL_503,
+                            recovery_generation=generation)
+    assert transition(record, event, CONFIG) == (record, ())
+    current, _ = transition(record, replace(event, recovery_generation=2), CONFIG)
+    assert current.state is (HealthState.PROBING if kind is EventKind.PROBE_LEASE_ACQUIRED
+                             else HealthState.QUARANTINED)
+    assert current.version == 1
+
+
+def test_sparse_streak_and_old_result_after_requarantine() -> None:
+    """VER-001/007: sparse failures retain the fallback, recovery fences an old probe."""
+    record = PairHealthRecord(PAIR)
+    for index in range(5):
+        record, _ = transition(record, TransitionEvent(
+            EventKind.TRAFFIC_FAILURE, float(index * 301), outcome=Outcome.FAIL_503,
+        ), CONFIG)
+        assert record.state is (HealthState.LIVE if index < 4 else HealthState.QUARANTINED)
+    assert record.consecutive_failures == 5 and len(record.samples) == 1
+    old = TransitionEvent(EventKind.PROBE_RESULT, 1505.0, outcome=Outcome.FAIL_TIMEOUT,
+                          recovery_generation=0)
+    record, _ = transition(record, TransitionEvent(EventKind.QUARANTINE_EXPIRED, 1504.0), CONFIG)
+    assert record.state is HealthState.LIVE and record.recovery_generation == 1
+    for at_s in range(1505, 1509):
+        record, _ = transition(record, TransitionEvent(
+            EventKind.TRAFFIC_FAILURE, float(at_s), outcome=Outcome.FAIL_503,
+        ), CONFIG)
+    assert record.state is HealthState.QUARANTINED
+    assert transition(record, replace(old, at_s=1509.0), CONFIG) == (record, ())
+    current, _ = transition(record, TransitionEvent(
+        EventKind.PROBE_LEASE_ACQUIRED, 1509.0, recovery_generation=1,
+    ), CONFIG)
+    assert current.state is HealthState.PROBING
+    recovered, effects = transition(current, replace(
+        old, at_s=1510.0, outcome=Outcome.SUCCESS, recovery_generation=1,
+    ), CONFIG)
+    assert recovered.state is HealthState.LIVE and recovered.recovery_generation == 2
+    assert tuple(effect.kind for effect in effects) == CLEAR_EFFECTS

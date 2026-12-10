@@ -15,6 +15,20 @@ DEFAULT_MAX_CONCURRENT_PROBES = 8
 DEFAULT_MAX_PROBE_INTENTS = 128
 DEFAULT_QUEUE_TIMEOUT_S = 96.0
 DEFAULT_MAX_PAIRS = 128
+DEFAULT_WINDOW_S = 300.0
+DEFAULT_ERROR_RATE_THRESHOLD = 0.25
+DEFAULT_MIN_SAMPLES = 4
+DEFAULT_MAX_WINDOW_SAMPLES = 512
+DEFAULT_TICK_INTERVAL_S = 1.0
+DEFAULT_CHECKPOINT_FLUSH_INTERVAL_S = 1.0
+DEFAULT_PROBE_MAX_TOKENS = 1
+DEFAULT_PROBE_RESPONSE_MAX_BYTES = 65536
+DEFAULT_CHECKPOINT_MAX_BYTES = 8388608
+DEFAULT_FILE_LOCK_TIMEOUT_S = 0.5
+DEFAULT_FILE_LOCK_POLL_S = 0.02
+DEFAULT_TICKER_JOIN_TIMEOUT_S = (
+    DEFAULT_PROBE_DEADLINE_S + DEFAULT_PROBE_CLEANUP_S + DEFAULT_TICK_INTERVAL_S
+)
 
 _DEFAULTS: Mapping[str, object] = {
     "enabled": DEFAULT_ENABLED,
@@ -27,6 +41,18 @@ _DEFAULTS: Mapping[str, object] = {
     "max_probe_intents": DEFAULT_MAX_PROBE_INTENTS,
     "queue_timeout_s": DEFAULT_QUEUE_TIMEOUT_S,
     "max_pairs": DEFAULT_MAX_PAIRS,
+    "window_s": DEFAULT_WINDOW_S,
+    "error_rate_threshold": DEFAULT_ERROR_RATE_THRESHOLD,
+    "min_samples": DEFAULT_MIN_SAMPLES,
+    "max_window_samples": DEFAULT_MAX_WINDOW_SAMPLES,
+    "tick_interval_s": DEFAULT_TICK_INTERVAL_S,
+    "checkpoint_flush_interval_s": DEFAULT_CHECKPOINT_FLUSH_INTERVAL_S,
+    "probe_max_tokens": DEFAULT_PROBE_MAX_TOKENS,
+    "probe_response_max_bytes": DEFAULT_PROBE_RESPONSE_MAX_BYTES,
+    "checkpoint_max_bytes": DEFAULT_CHECKPOINT_MAX_BYTES,
+    "file_lock_timeout_s": DEFAULT_FILE_LOCK_TIMEOUT_S,
+    "file_lock_poll_s": DEFAULT_FILE_LOCK_POLL_S,
+    "ticker_join_timeout_s": DEFAULT_TICKER_JOIN_TIMEOUT_S,
 }
 
 
@@ -77,6 +103,14 @@ def require_float(
     return result
 
 
+def _positive(value: object, name: str) -> float:
+    """Проверяет строго положительную длительность."""
+    result = require_float(value, name)
+    if result <= 0.0:
+        raise PolicyValidationError(f"{name}: требуется значение > 0")
+    return result
+
+
 def validate_policy_config(raw: Mapping[str, object] | None = None) -> ConfigSnapshot:
     """Применяет проверенные переопределения к значениям по умолчанию."""
     if raw is not None and not isinstance(raw, Mapping):
@@ -87,17 +121,51 @@ def validate_policy_config(raw: Mapping[str, object] | None = None) -> ConfigSna
             if key not in _DEFAULTS:
                 raise PolicyValidationError(f"Неизвестный параметр: {key!r}")
             values[key] = value
+    probe_deadline = _positive(values["probe_deadline_s"], "probe_deadline_s")
+    probe_cleanup = _positive(values["probe_cleanup_s"], "probe_cleanup_s")
+    tick_interval = _positive(values["tick_interval_s"], "tick_interval_s")
+    join_timeout = (
+        raw["ticker_join_timeout_s"]
+        if raw is not None and "ticker_join_timeout_s" in raw
+        else probe_deadline + probe_cleanup + tick_interval
+    )
+    min_samples = require_int(values["min_samples"], "min_samples")
+    max_samples = require_int(values["max_window_samples"], "max_window_samples")
+    if max_samples < min_samples:
+        raise PolicyValidationError("max_window_samples: требуется >= min_samples")
     return ConfigSnapshot(
         enabled=require_bool(values["enabled"], "enabled"),
         failure_threshold=require_int(values["failure_threshold"], "failure_threshold"),
         quarantine_ttl_s=require_float(values["quarantine_ttl_s"], "quarantine_ttl_s"),
         probe_interval_s=require_float(values["probe_interval_s"], "probe_interval_s"),
-        probe_deadline_s=require_float(values["probe_deadline_s"], "probe_deadline_s"),
-        probe_cleanup_s=require_float(values["probe_cleanup_s"], "probe_cleanup_s"),
+        probe_deadline_s=probe_deadline,
+        probe_cleanup_s=probe_cleanup,
         max_concurrent_probes=require_int(
             values["max_concurrent_probes"], "max_concurrent_probes"
         ),
         max_probe_intents=require_int(values["max_probe_intents"], "max_probe_intents"),
         queue_timeout_s=require_float(values["queue_timeout_s"], "queue_timeout_s"),
         max_pairs=require_int(values["max_pairs"], "max_pairs"),
+        window_s=_positive(values["window_s"], "window_s"),
+        error_rate_threshold=require_float(
+            values["error_rate_threshold"], "error_rate_threshold", max_value=1.0
+        ),
+        min_samples=min_samples,
+        max_window_samples=max_samples,
+        tick_interval_s=tick_interval,
+        checkpoint_flush_interval_s=_positive(
+            values["checkpoint_flush_interval_s"], "checkpoint_flush_interval_s"
+        ),
+        probe_max_tokens=require_int(values["probe_max_tokens"], "probe_max_tokens"),
+        probe_response_max_bytes=require_int(
+            values["probe_response_max_bytes"], "probe_response_max_bytes"
+        ),
+        checkpoint_max_bytes=require_int(
+            values["checkpoint_max_bytes"], "checkpoint_max_bytes"
+        ),
+        file_lock_timeout_s=_positive(
+            values["file_lock_timeout_s"], "file_lock_timeout_s"
+        ),
+        file_lock_poll_s=_positive(values["file_lock_poll_s"], "file_lock_poll_s"),
+        ticker_join_timeout_s=_positive(join_timeout, "ticker_join_timeout_s"),
     )

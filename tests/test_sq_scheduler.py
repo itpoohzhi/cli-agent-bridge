@@ -173,3 +173,36 @@ def test_concurrent_enqueue_acquire_and_release() -> None:
         released = list(pool.map(scheduler.release, ids))
         assert sum(released) == 8
     assert scheduler.stats() == (0, 8)
+
+
+@pytest.mark.parametrize("scope", ["pair", "transport", "all"])
+def test_cancellation_retains_physical_lease_and_removes_stale_intents(scope: str) -> None:
+    """VER-007: cancellation fences queued work without releasing running resources."""
+    scheduler = ProbeScheduler()
+    active, queued, other = pair(0), pair(1), PairKey("other", "other-transport")
+    assert scheduler.enqueue(active, 1, 0.0, recovery_generation=4)
+    lease = scheduler.acquire_next(0.0)
+    assert lease is not None and lease.recovery_generation == 4
+    assert scheduler.enqueue(queued, 1, 0.0, recovery_generation=4)
+    assert scheduler.enqueue(other, 1, 0.0)
+    if scope == "pair":
+        assert scheduler.cancel_pair(active) == (lease,)
+        assert scheduler.cancel_pair(queued) == ()
+    elif scope == "transport":
+        assert scheduler.cancel_transport("transport") == (lease,)
+    else:
+        assert scheduler.cancel_all() == (lease,)
+    expected = () if scope == "all" else (ProbeIntent(other, 1, 0.0),)
+    assert scheduler.queued_intents() == expected
+    assert scheduler.active_leases() == (lease,)
+    assert not scheduler.enqueue(active, 2, 1.0, recovery_generation=5)
+    assert scheduler.release(lease.lease_id)
+    assert scheduler.enqueue(queued, 2, 1.0, recovery_generation=5)
+    if scope != "all":
+        next_lease = scheduler.acquire_next(1.0)
+        assert next_lease is not None and next_lease.pair == other
+    fresh = scheduler.acquire_next(1.0)
+    assert fresh is not None
+    assert (fresh.pair, fresh.epoch, fresh.recovery_generation) == (queued, 2, 5)
+    assert not scheduler.release(lease.lease_id)
+    assert fresh in scheduler.active_leases()

@@ -17,9 +17,9 @@ def _config() -> ConfigSnapshot:
 
 
 def _quarantine(owner: PairHealthOwner, pair: PairKey, epoch: int = 0) -> PairHealthRecord:
-    """Доводит новую пару до порога пятью последовательными ошибками."""
+    """Доводит новую пару до порога четырьмя последовательными ошибками."""
     record = PairHealthRecord(pair)
-    for at_s in range(5):
+    for at_s in range(4):
         record, _ = owner.record_traffic_failure(pair, Outcome.FAIL_503, float(at_s), epoch)
     assert record.state is HealthState.QUARANTINED
     return record
@@ -39,35 +39,46 @@ def test_pair_isolation() -> None:
     owner.acquire_probe(first, 304.0, 0)
     owner.apply_probe_result(ProbeResult(first, 0, Outcome.FAIL_TIMEOUT, 305.0))
     assert owner.snapshot(second) == second_before
-    owner.manual_unban(first, 306.0, 0)
+    assert owner.reconcile_expiries(604.999, 0, first) == ()
+    assert owner.reconcile_expiries(605.0, 1, first) == ()
+    assert owner.due_probes(605.0, 0) == (first,)
+    effects = owner.reconcile_expiries(605.0, 0, first)
+    assert {e.kind for e in effects} >= {EffectKind.PERSIST_CHECKPOINT, EffectKind.MIRROR_CACHE_CLEAR}
+    assert owner.decide(first, 605.0, 0).allow
+    assert owner.reconcile_expiries(606.0, 0) == ()
     assert owner.snapshot(second) == second_before
     assert owner.pair_count() == 2
 
 
 def test_sliding_deadline_and_probe_success() -> None:
     """Ошибки сдвигают срок, а успех пробы восстанавливает пару и зеркало."""
-    owner = PairHealthOwner(_config())
+    owner = PairHealthOwner(_config(), epoch=7)
     pair = PairKey("model", "route")
-    record = _quarantine(owner, pair, 7)
-    assert record.quarantine_until_s == 304.0
+    assert _quarantine(owner, pair, 7).quarantine_until_s == 303.0
     assert owner.due_probes(299.0, 7) == ()
     record, effects = owner.record_traffic_failure(pair, Outcome.FAIL_429, 100.0, 7)
     assert record.quarantine_until_s == 400.0
     assert EffectKind.MIRROR_CACHE_SET in {effect.kind for effect in effects}
     assert owner.due_probes(300.0, 7) == (pair,)
     assert owner.due_probes(400.0, 8) == ()
+    before = owner.snapshot(pair)
     assert owner.decide(pair, 500.0, 7).reason == "quarantined"
-    record, _ = owner.acquire_probe(pair, 400.0, 7)
+    assert owner.snapshot(pair) == before
+    assert owner.reconcile_expiries(399.999, 7, pair) == ()
+    record, _ = owner.acquire_probe(pair, 400.0, 7, recovery_generation=record.recovery_generation)
     assert record.state is HealthState.PROBING
     assert record.last_probe_at_s == 400.0
     decision = owner.decide(pair, 400.0, 7)
     assert (decision.allow, decision.reason) == (False, "probing")
     assert owner.due_probes(900.0, 7) == ()
-    record, effects = owner.apply_probe_result(ProbeResult(pair, 7, Outcome.SUCCESS, 401.0))
+    assert owner.reconcile_expiries(900.0, 7, pair) == ()
+    record, effects = owner.apply_probe_result(ProbeResult(pair, 7, Outcome.SUCCESS, 401.0), record.recovery_generation)
     assert record.state is HealthState.LIVE
     assert record.consecutive_failures == 0
     assert record.quarantine_until_s == 0.0
     assert EffectKind.MIRROR_CACHE_CLEAR in {effect.kind for effect in effects}
+    assert record.recovery_generation == 1
+    assert record.samples == ()
     assert owner.decide(pair, 402.0, 7).reason == "live"
 
 
@@ -81,10 +92,10 @@ def test_outcome_matrix(outcome: Outcome) -> None:
         record, _ = owner.record_traffic_success(pair, 1.0, 0)
         assert record.consecutive_failures == 0
     else:
-        for at_s in range(1, 5):
+        for at_s in range(1, 4):
             record, _ = owner.record_traffic_failure(pair, outcome, float(at_s), 0)
         assert record.state is HealthState.QUARANTINED
-        assert record.consecutive_failures == 5
+        assert record.consecutive_failures == 4
     assert record.last_outcome is outcome
 
 
@@ -259,6 +270,7 @@ def test_retry_after_stale_result_and_manual_unban() -> None:
 
 def test_defaults_and_invalid_capacity() -> None:
     """По умолчанию политика отключена; нулевая ёмкость недопустима."""
+    assert _config().min_samples == 4
     owner = PairHealthOwner()
     pair = PairKey("model", "route")
     decision = owner.decide(pair, 0.0, 3)

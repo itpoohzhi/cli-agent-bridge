@@ -136,7 +136,21 @@ def snapshot_payload(
 
 
 def wire_bridge_tracker(tracker: Any, backends_getter: Any) -> Any:
-    """Подключить резолвер транспорта BACKENDS к v2-трекеру (no-op для v1)."""
+    """Install lazy SQ registry discovery for both tracker generations."""
+    from core.sq_composition import get_runtime
+    from core.sq_probe_wiring import ProbeRegistryWiring
+
+    def _probe_registry() -> Any:
+        registry = backends_getter()
+        return registry if callable(getattr(registry, "adapters", None)) else None
+
+    runtime = get_runtime()
+    if runtime.wiring is None:
+        runtime.wiring = ProbeRegistryWiring(
+            _probe_registry, runtime.dispatcher, runtime.invalidate_transport,
+            register_transport=runtime.register_transport,
+            cache_path=runtime._explicit_cache_path,
+        )
     if hasattr(tracker, "set_transport_resolver"):
         def _resolve(model_id: str) -> str | None:
             try:
@@ -151,7 +165,13 @@ def wire_bridge_tracker(tracker: Any, backends_getter: Any) -> Any:
 
 
 def start_bridge_tracker(tracker: Any, lifecycle: Any) -> None:
-    """Запустить фоновый тикер v2-трекера с остановкой на drain_started (no-op для v1)."""
+    """Start SQ independently of optional v2 ticking, sharing facade drain."""
+    from core.sq_composition import get_runtime
+
+    # Resolve LazyBridgeTracker first, so its registry binding is installed.
+    if isinstance(tracker, LazyBridgeTracker):
+        tracker = tracker._target()
+    get_runtime().lifecycle.start(drain_event=getattr(lifecycle, "drain_started", None))
     if hasattr(tracker, "start_ticker"):
         tracker.start_ticker(getattr(lifecycle, "drain_started", None))
 

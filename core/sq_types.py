@@ -39,6 +39,14 @@ class Outcome(str, Enum):
 
 
 @dataclass(frozen=True, slots=True)
+class OutcomeSample:
+    """Наблюдение принятого исхода трафика с переданным временем."""
+
+    at_s: float
+    outcome: Outcome
+
+
+@dataclass(frozen=True, slots=True)
 class ProbeResult:
     """Результат пробы с эпохой для отбрасывания устаревших событий."""
 
@@ -55,16 +63,28 @@ class ProbeResult:
 class ConfigSnapshot:
     """Снимок настроек политики, планировщика и владельца состояния."""
 
-    enabled: bool
-    failure_threshold: int
-    quarantine_ttl_s: float
-    probe_interval_s: float
+    enabled: bool = False
+    failure_threshold: int = 5
+    quarantine_ttl_s: float = 300.0
+    probe_interval_s: float = 300.0
     probe_deadline_s: float = 5.0
     probe_cleanup_s: float = 1.0
     max_concurrent_probes: int = 8
     max_probe_intents: int = 128
     queue_timeout_s: float = 96.0
     max_pairs: int = 128
+    window_s: float = 300.0
+    error_rate_threshold: float = 0.25
+    min_samples: int = 4
+    max_window_samples: int = 512
+    tick_interval_s: float = 1.0
+    checkpoint_flush_interval_s: float = 1.0
+    probe_max_tokens: int = 1
+    probe_response_max_bytes: int = 65536
+    checkpoint_max_bytes: int = 8388608
+    file_lock_timeout_s: float = 0.5
+    file_lock_poll_s: float = 0.02
+    ticker_join_timeout_s: float = 7.0
 
 
 @dataclass(frozen=True, slots=True)

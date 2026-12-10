@@ -2,7 +2,6 @@
 
 import json
 import math
-import os
 import resource
 import sys
 import time
@@ -13,6 +12,11 @@ import pytest
 
 from core.sq_composition import SlidingQuarantineRuntime
 from core.sq_probe_contract import ProbeTarget
+from core.sq_runtime_lifecycle import RuntimeLifecycle
+from sq_test_support import (
+    FakeClock, SqPaths, Stoppable, sq_clock as sq_clock,
+    sq_isolation as sq_isolation, sq_runtimes as sq_runtimes,
+)
 from core.sq_types import HealthState, Outcome, PairKey, ProbeResult
 
 
@@ -24,12 +28,16 @@ class _FailedProbe:
         return ProbeResult(target.pair, target.epoch, Outcome.FAIL_429, now_s)
 
 
+def _wait_for_stop(lifecycle: RuntimeLifecycle) -> None:
+    """Keep ticker dispatch under test control without wall-clock races."""
+    lifecycle.stop_event.wait()
+
+
 @pytest.fixture
-def runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SlidingQuarantineRuntime:
-    """Создаёт включённый runtime с изолированными настройками и файлами."""
-    for key in tuple(os.environ):
-        if key.startswith("BRIDGE_SQ_") or key == "BRIDGE_SLIDING_QUARANTINE_ENABLED":
-            monkeypatch.delenv(key)
+def runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+            sq_isolation: SqPaths, sq_runtimes: list[Stoppable]) -> SlidingQuarantineRuntime:
+    """VER-010: isolate persistence and always join the controlled ticker."""
+    monkeypatch.setattr(RuntimeLifecycle, "_run", _wait_for_stop)
     config = tmp_path / "load-config.json"
     config.write_text(json.dumps({"sliding_quarantine": {
         "enabled": True, "failure_threshold": 1, "probe_interval_s": 300.0,
@@ -40,6 +48,7 @@ def runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SlidingQuarantin
         cache_path=tmp_path / "quota.json", checkpoint_path=tmp_path / "checkpoint.json",
     )
     result.register_transport("load", "other", _FailedProbe())
+    sq_runtimes.append(result)
     result.start()
     return result
 
@@ -74,9 +83,9 @@ def _assert_latency(samples: list[float]) -> None:
     assert ordered[-1] <= 20.0, f"max={ordered[-1]:.3f} мс"
 
 
-def test_295_rps_across_128_pairs(runtime: SlidingQuarantineRuntime) -> None:
+def test_295_rps_across_128_pairs(runtime: SlidingQuarantineRuntime, sq_clock: FakeClock) -> None:
     """QA-001: 2950 решений занимают не более 10 секунд при 128 парах."""
-    now = time.time()
+    now = sq_clock()
     _quarantine(runtime, now)
     started = time.perf_counter()
     samples = _burst(runtime, 2950, now)
@@ -88,10 +97,10 @@ def test_295_rps_across_128_pairs(runtime: SlidingQuarantineRuntime) -> None:
 
 @pytest.mark.parametrize("state", (HealthState.QUARANTINED, HealthState.PROBING))
 def test_overflow_preserves_128_protected_pairs(
-    runtime: SlidingQuarantineRuntime, state: HealthState,
+    runtime: SlidingQuarantineRuntime, state: HealthState, sq_clock: FakeClock,
 ) -> None:
     """129-я пара не снимает запреты и сама получает явный отказ в допуске."""
-    now = time.time()
+    now = sq_clock()
     pairs = _quarantine(runtime, now)
     if state is HealthState.PROBING:
         for pair in pairs:
@@ -108,9 +117,9 @@ def test_overflow_preserves_128_protected_pairs(
                for pair in pairs)
 
 
-def test_probe_queue_and_user_path_are_bounded(runtime: SlidingQuarantineRuntime) -> None:
+def test_probe_queue_and_user_path_are_bounded(runtime: SlidingQuarantineRuntime, sq_clock: FakeClock) -> None:
     """QA-002: восемь физических аренд и полная очередь не блокируют трафик."""
-    now = time.time()
+    now = sq_clock()
     pairs = _quarantine(runtime, now)
     scheduler, epoch = runtime.scheduler, runtime.epoch_owner.epoch
     for pair in pairs:
@@ -142,9 +151,9 @@ def _rss_bytes() -> int:
     return int(peak) * (1 if sys.platform == "darwin" else 1024)
 
 
-def test_rss_growth_under_10000_decisions_and_ticks(runtime: SlidingQuarantineRuntime) -> None:
+def test_rss_growth_under_10000_decisions_and_ticks(runtime: SlidingQuarantineRuntime, sq_clock: FakeClock) -> None:
     """Десять тысяч решений и тиков удерживают прирост пикового RSS ниже 32 МиБ."""
-    now = time.time()
+    now = sq_clock()
     _quarantine(runtime, now)
     before = _rss_bytes()
     probes = 0
@@ -159,3 +168,24 @@ def test_rss_growth_under_10000_decisions_and_ticks(runtime: SlidingQuarantineRu
     assert runtime.owner.pair_count() == 128
     assert runtime.scheduler.stats() == (0, 0)
     assert all(record.state is HealthState.QUARANTINED for record in runtime.owner.snapshots())
+
+
+def test_bounded_history_under_traffic_updates(runtime: SlidingQuarantineRuntime, sq_clock: FakeClock) -> None:
+    """VER-003: actual observations saturate bounded history within load budgets."""
+    now = sq_clock()
+    before = _rss_bytes()
+    samples: list[float] = []
+    started = time.perf_counter()
+    for index in range(10_000):
+        pair = PairKey(f"model-{index % 8}", "load")
+        observed = time.perf_counter_ns()
+        runtime.record_outcome(pair, Outcome.SUCCESS, now)
+        samples.append((time.perf_counter_ns() - observed) / 1_000_000)
+    assert time.perf_counter() - started <= 10.0
+    _assert_latency(samples)
+    records = runtime.owner.snapshots()
+    assert len(records) == 8
+    assert all(len(record.samples) == 512 for record in records)
+    assert all(record.window_incomplete_until_s == now + 300.0 for record in records)
+    assert all(record.state is HealthState.LIVE for record in records)
+    assert _rss_bytes() - before < 32 * 1024 * 1024

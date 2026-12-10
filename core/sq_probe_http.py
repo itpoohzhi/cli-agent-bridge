@@ -1,10 +1,11 @@
 """Однократные HTTP-пробы с коротким таймаутом и изоляцией сессий."""
 
+import json
 from collections.abc import Callable
 from math import isfinite
 from uuid import uuid4
 
-from core.sq_probe_contract import ProbeBackendAdapter, ProbeTarget
+from core.sq_probe_contract import ProbeBackendAdapter, ProbeTarget, ProbeUnavailable
 from core.sq_types import Outcome, ProbeResult
 
 ProbeSender = Callable[
@@ -23,11 +24,19 @@ def build_passthrough_probe_request(target: ProbeTarget) -> dict[str, object]:
     }
 
 
-def unconfigured_probe_sender(
-    target: ProbeTarget, payload: dict[str, object], timeout_s: float
-) -> tuple[int, dict[str, str], str]:
-    """Отказывает без сетевого вызова, пока отправитель маршрута не настроен."""
-    raise OSError("probe_endpoint_not_configured")
+class _UnavailableSender:
+    """The default sender has no credentials, endpoint, or physical attempt."""
+
+    def ready(self, target: ProbeTarget) -> bool:
+        return False
+
+    def __call__(
+        self, target: ProbeTarget, payload: dict[str, object], timeout_s: float
+    ) -> tuple[int, dict[str, str], str]:
+        raise ProbeUnavailable("probe_endpoint_not_configured")
+
+
+unconfigured_probe_sender = _UnavailableSender()
 
 
 def _retry_after_seconds(headers: dict[str, str]) -> float | None:
@@ -65,9 +74,8 @@ def execute_probe_request(
     retry_after_s: float | None = None
     detail = ""
     try:
-        status_code, headers, _body = sender(
-            target, payload, min(target.deadline_s, 5.0)
-        )
+        target.check_cancelled()
+        status_code, headers, _body = sender(target, payload, target.deadline_s)
         outcome = _http_outcome(status_code)
         if outcome == Outcome.FAIL_429:
             retry_after_s = _retry_after_seconds(headers)
@@ -77,6 +85,7 @@ def execute_probe_request(
     except OSError:
         outcome = Outcome.FAIL_TRANSPORT
         detail = "probe_transport_error"
+    target.check_cancelled()
     return ProbeResult(
         pair=target.pair,
         epoch=target.epoch,
@@ -97,8 +106,42 @@ class PassthroughProbeAdapter(ProbeBackendAdapter):
             unconfigured_probe_sender if sender is None else sender
         )
 
+    def ready(self, target: ProbeTarget) -> bool:
+        """No endpoint means no lease or health observation."""
+        return self._sender is not unconfigured_probe_sender and super().ready(target)
+
     def probe(self, target: ProbeTarget, now_s: float) -> ProbeResult:
-        """Выполняет ровно одну попытку с таймаутом не более пяти секунд."""
+        """Выполняет ровно одну попытку с таймаутом из настроек."""
         return execute_probe_request(
             target, now_s, build_passthrough_probe_request(target), self._sender
         )
+
+
+def completed_probe_response(body: str) -> bool:
+    """Accept only a completed model response with useful generated output."""
+    try:
+        frames = (
+            [json.loads(body)]
+            if not body.lstrip().startswith("data:")
+            else [
+                json.loads(line[5:].strip())
+                for line in body.splitlines()
+                if line.startswith("data:") and line[5:].strip() != "[DONE]"
+            ]
+        )
+        text, finished = False, False
+        for frame in frames:
+            if not isinstance(frame, dict) or frame.get("error"):
+                return False
+            for choice in frame.get("choices", []):
+                message = choice.get("message", choice.get("delta", {}))
+                if message.get("tool_calls"):
+                    return False
+                text |= any(
+                    isinstance(message.get(k), str) and bool(message[k].strip())
+                    for k in ("content", "reasoning_content")
+                )
+                finished |= choice.get("finish_reason") in ("stop", "length")
+        return text and finished
+    except (ValueError, TypeError, AttributeError):
+        return False

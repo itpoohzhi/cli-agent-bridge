@@ -1,10 +1,11 @@
 """Контрактные проверки маршрутизации и изоляции коротких проб бэкендов."""
 
 import re
+from dataclasses import replace
 
 import pytest
 
-from core.sq_probe_contract import ProbeBackendAdapter, ProbeTarget
+from core.sq_probe_contract import ProbeBackendAdapter, ProbeTarget, ProbeUnavailable
 from core.sq_probe_dispatch import ProbeDispatcher
 from core.sq_probe_gigachat import GigaChatProbeAdapter
 from core.sq_probe_http import PassthroughProbeAdapter
@@ -166,10 +167,15 @@ def test_stdio_other_codes_fail_transport(reply: int) -> None:
 
 def test_stdio_unconfigured_fails_closed() -> None:
     """Без исполнителя stdio безопасно отказывает даже при прямом вызове."""
-    result = StdioProbeAdapter().probe(make_target("stdio_resident"), 1.0)
-    assert result.outcome == Outcome.FAIL_TRANSPORT
-    assert result.detail == "probe_transport_error"
-    assert result.status_code is None
+    target = make_target("stdio_resident")
+    adapter = StdioProbeAdapter()
+    assert not adapter.ready(target)
+    with pytest.raises(ProbeUnavailable, match="probe_runner_not_configured"):
+        adapter.probe(target, 1.0)
+    dispatcher = ProbeDispatcher()
+    dispatcher.register("stdio_resident", adapter)
+    with pytest.raises(ProbeUnavailable, match="probe_unavailable"):
+        dispatcher.dispatch(target, 1.0)
 
 
 @pytest.mark.parametrize(
@@ -192,8 +198,10 @@ def test_dispatch_disabled_skips_adapters(kind: str, enabled: bool) -> None:
 @pytest.mark.parametrize(
     ("deadline_s", "cleanup_s", "retries", "field"),
     [
-        (5.01, 1.0, 0, "deadline_s"),
-        (5.0, 1.01, 0, "cleanup_s"),
+        (0.0, 1.0, 0, "deadline_s"),
+        (float("nan"), 1.0, 0, "deadline_s"),
+        (5.0, -1.0, 0, "cleanup_s"),
+        (5.0, float("inf"), 0, "cleanup_s"),
         (5.0, 1.0, 1, "retries"),
         (5.0, 1.0, -1, "retries"),
     ],
@@ -201,7 +209,7 @@ def test_dispatch_disabled_skips_adapters(kind: str, enabled: bool) -> None:
 def test_target_rejects_invalid_limits(
     deadline_s: float, cleanup_s: float, retries: int, field: str
 ) -> None:
-    """Контракт запрещает долгие пробы, долгую очистку и любые повторы."""
+    """VER-006: неконечные и неположительные лимиты и повторы запрещены."""
     with pytest.raises(ValueError, match=field):
         ProbeTarget(
             pair=PairKey("probe-model", "probe-route"),
@@ -223,3 +231,29 @@ def test_stdio_builder_does_not_reuse_options() -> None:
     assert first["chat_key"] != second["chat_key"]
     assert_stdio_options(first, 0.25)
     assert_stdio_options(second, 0.25)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_configurable_probe_limits(kind: str) -> None:
+    """VER-006: limits above former constants reach the configured executor."""
+    target = replace(make_target(kind), deadline_s=7.0, cleanup_s=2.0,
+                     max_tokens=3, response_max_bytes=2048)
+    recorder = ProbeRecorder()
+    result = make_adapter(kind, recorder).probe(target, 1.0)
+    assert result.outcome is Outcome.SUCCESS
+    received, payload, timeout = recorder.calls[0]
+    assert received is target and timeout == 7.0
+    assert payload["max_tokens"] == 3
+    if kind == "stdio_resident":
+        assert payload["max_output_bytes"] == 2048
+        assert payload["cancel_event"] is target.cancel_event
+        assert payload["suppress_builtin_tools"] is True
+        assert payload["idle_timeout_s"] == payload["safety_cap_s"] == 7.0
+
+
+@pytest.mark.parametrize("field,value", [("max_tokens", 0), ("max_tokens", 1.5),
+    ("response_max_bytes", -1), ("response_max_bytes", True)])
+def test_target_rejects_invalid_buffer_limits(field: str, value: object) -> None:
+    """VER-006: buffer limits are strictly positive integers."""
+    with pytest.raises(ValueError, match=field):
+        replace(make_target("stdio_resident"), **{field: value})

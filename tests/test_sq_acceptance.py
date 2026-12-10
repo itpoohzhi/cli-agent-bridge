@@ -20,6 +20,7 @@ from core.sq_composition import SlidingQuarantineRuntime
 from core.sq_config_adapter import SlidingQuarantineConfigAdapter
 from core.sq_probe_contract import ProbeTarget
 from core.sq_types import HealthState, Outcome, PairKey, ProbeResult
+from sq_test_support import SqPaths, sq_isolation as sq_isolation
 
 _BRIDGE = Path(__file__).resolve().parents[1]
 _SKILS = Path("/Users/aazhiry1/tmp/skils/feat-no-ticket-sliding-quarantine--sq")
@@ -72,15 +73,10 @@ def _live_stat() -> tuple[int, int, int, int] | None:
 
 
 @pytest.fixture(autouse=True)
-def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sq_isolation: SqPaths) -> Iterator[None]:
     """Каждый тест получает свои пути, окружение и модули внешнего селектора."""
     before = _live_stat()
     modules = {key: value for key, value in sys.modules.items() if key.startswith("pol_")}
-    for key in tuple(os.environ):
-        if key.startswith("BRIDGE_SQ_") or key == "BRIDGE_SLIDING_QUARANTINE_ENABLED":
-            monkeypatch.delenv(key)
-    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(tmp_path / "quota.json"))
-    monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(tmp_path / "dynamic.json"))
     for key in modules:
         monkeypatch.delitem(sys.modules, key)
     try:
@@ -110,7 +106,7 @@ def _runtime(tmp_path: Path) -> SlidingQuarantineRuntime:
     """Включает SQ через JSON и использует пути окружения для зеркала и настроек."""
     (tmp_path / "dynamic.json").write_text(json.dumps({
         "BRIDGE_SLIDING_QUARANTINE_ENABLED": True,
-        "sliding_quarantine": {"failure_threshold": 1, "probe_interval_s": 0.0,
+        "sliding_quarantine": {"probe_interval_s": 0.0,
                                "quarantine_ttl_s": 300.0},
     }), encoding="utf-8")
     runtime = SlidingQuarantineRuntime(
@@ -150,6 +146,10 @@ def test_cross_repo_quarantine_and_probe_recovery(tmp_path: Path, transport: str
     mirror = LockedCacheMirror(tmp_path / "quota.json")
     assert mirror.read_active(now) == {}
     assert _selected(selector, now) == set()
+    for outcome in (Outcome.SUCCESS, Outcome.FAIL_429, Outcome.SUCCESS):
+        runtime.record_outcome(pair, outcome, now)
+    assert runtime.decide_route(_MODEL, transport, now).allow
+    assert mirror.read_active(now) == {}
     runtime.record_outcome(pair, Outcome.FAIL_429, now)
     key = f"{_MODEL}@{transport}"
     entry = mirror.read_active(now)[key]

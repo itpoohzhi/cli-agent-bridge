@@ -1,14 +1,18 @@
-"""Общий контракт однократной пробы доступности бэкенда."""
+"""Readiness and cancellation contract for one physical quarantine probe."""
 
-from dataclasses import dataclass
+# pyright: reportAny=false, reportExplicitAny=false, reportPrivateUsage=false
+
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import Protocol
+from math import isfinite
+from threading import Event
+from typing import Any, Protocol, cast
 
-from core.sq_types import PairKey, ProbeResult
+from core.sq_types import ConfigSnapshot, PairKey, ProbeResult
 
 
 class BackendKind(str, Enum):
-    """Виды транспортов для маршрутизации проб."""
+    """Semantic transport kinds, independent of registry IDs."""
 
     PASSTHROUGH = "passthrough"
     GIGACHAT_GOPRO_OPENAI = "gigachat_gopro_openai"
@@ -17,39 +21,71 @@ class BackendKind(str, Enum):
     OTHER = "other"
 
 
+class ProbeUnavailable(RuntimeError):
+    """No physical attempt: never feed this into backend health history."""
+
+
 @dataclass(frozen=True, slots=True)
 class ProbeTarget:
-    """Неизменяемая цель пробы с ограничениями времени и без повторов."""
+    """Immutable attempt limits; defaults come from the policy snapshot."""
 
     pair: PairKey
     backend_kind: str
     enabled: bool
     epoch: int
-    deadline_s: float = 5.0
-    cleanup_s: float = 1.0
-    max_tokens: int = 1
+    deadline_s: float = ConfigSnapshot().probe_deadline_s
+    cleanup_s: float = ConfigSnapshot().probe_cleanup_s
+    max_tokens: int = ConfigSnapshot().probe_max_tokens
     retries: int = 0
+    response_max_bytes: int = ConfigSnapshot().probe_response_max_bytes
+    cancel_event: Event = field(default_factory=Event, compare=False, repr=False)
 
     def __post_init__(self) -> None:
-        """Проверяет допустимые длительности, число токенов и запрет повторов."""
-        if not 0 < self.deadline_s <= 5.0:
-            raise ValueError("deadline_s: требуется 0 < значение <= 5.0")
-        if not 0 < self.cleanup_s <= 1.0:
-            raise ValueError("cleanup_s: требуется 0 < значение <= 1.0")
+        for name in ("deadline_s", "cleanup_s", "max_tokens", "response_max_bytes"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(f"{name}: expected a finite positive value")
+            if name in ("max_tokens", "response_max_bytes") and not isinstance(
+                value, int
+            ):
+                raise ValueError(f"{name}: expected an integer")
         if self.retries != 0:
-            raise ValueError("retries: внутренние повторы пробы запрещены")
-        if not self.max_tokens >= 1:
-            raise ValueError("max_tokens: требуется значение >= 1")
+            raise ValueError("retries: probe retries are forbidden")
+
+    def check_cancelled(self) -> None:
+        """Cancellation is neutral, including cancellation before dispatch."""
+        if self.cancel_event.is_set():
+            raise ProbeUnavailable("probe_cancelled")
 
 
 class ProbeBackendAdapter(Protocol):
-    """Контракт транспорта, исполняющего ровно одну попытку пробы."""
+    """One attempt; readiness must be checked before acquiring a lease."""
 
-    def probe(self, target: ProbeTarget, now_s: float) -> ProbeResult:
-        """Возвращает результат однократной пробы указанной цели."""
-        ...
+    def ready(self, target: ProbeTarget) -> bool:
+        """Legacy injected callables are configured; defaults are unavailable."""
+        executor = getattr(self, "_sender", getattr(self, "_runner", None))
+        check = getattr(executor, "ready", None)
+        return bool(check(target)) if callable(check) else callable(executor)
+
+    def probe(self, target: ProbeTarget, now_s: float) -> ProbeResult: ...
 
 
 def is_probe_eligible(target: ProbeTarget) -> bool:
-    """Разрешает пробы включённых целей, исключая транспорт Droid."""
+    """Retain the deliberate Droid exclusion using semantic kind identity."""
     return target.enabled and target.backend_kind != BackendKind.DROID.value
+
+
+def resolve_probe_model(adapter: Any, target: ProbeTarget) -> dict[str, Any]:
+    """Resolve current catalog membership before each attempt."""
+    if not any(model.id == target.pair.model_id for model in adapter.get_models()):
+        raise ProbeUnavailable("probe_model_removed")
+    catalog = adapter._catalog_source()
+    model = (catalog.get("models") or {}).get(target.pair.model_id)
+    if not isinstance(model, dict):
+        raise ProbeUnavailable("probe_model_unavailable")
+    return cast(dict[str, Any], model)

@@ -1,6 +1,5 @@
 """Атомарное зеркало карантина с отдельным flock и долговечными поколениями."""
 
-import fcntl
 import json
 import math
 import os
@@ -10,9 +9,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from threading import RLock
 from typing import cast
 
 from core.sq_cache_projection import CacheProjectionDelta
+from core.sq_file_lock import file_lock, open_regular
+from core.sq_types import ConfigSnapshot
 
 
 class CacheLockError(OSError):
@@ -32,6 +34,8 @@ Record = dict[str, object]
 Records = dict[str, Record]
 Stamp = tuple[str, int, int]
 _STAMP_FIELDS = ("mirror_boot_id", "mirror_epoch", "mirror_version")
+_THREAD_LOCK = RLock()
+_SQ_REASONS = ("sliding_quarantine", "quarantine_v2")
 
 
 def _stamp(record: Record) -> Stamp | None:
@@ -46,6 +50,11 @@ def _stamp(record: Record) -> Stamp | None:
     if epoch < 0 or version < 0:
         raise CacheLockError("Отрицательное поколение")
     return boot, epoch, version
+
+
+def _owned(record: Record) -> bool:
+    """Recognize SQ generations and the migrated legacy quarantine projection."""
+    return _stamp(record) is not None or record.get("reason") in _SQ_REASONS
 
 
 def _expiry(record: Record) -> float:
@@ -99,7 +108,9 @@ def _allowed(delta: CacheProjectionDelta, previous: Record | None) -> bool:
         return delta.epoch > old[1]
     if delta.boot_id != old[0]:
         return False
-    return delta.pair_version >= old[2] if delta.action == "clear" else delta.pair_version > old[2]
+    return delta.pair_version > old[2] or (
+        delta.action == "clear" and delta.pair_version == old[2]
+    )
 
 
 class LockedCacheMirror:
@@ -111,61 +122,68 @@ class LockedCacheMirror:
     Каталог принадлежит вызывающему и не должен заменяться сторонними писателями.
     """
 
-    def __init__(self, cache_path: str | Path, max_keys: int = 128) -> None:
+    def __init__(
+        self,
+        cache_path: str | Path,
+        max_keys: int = ConfigSnapshot().max_pairs,
+        *,
+        file_lock_timeout_s: float = ConfigSnapshot().file_lock_timeout_s,
+        file_lock_poll_s: float = ConfigSnapshot().file_lock_poll_s,
+    ) -> None:
         """Задаёт путь и настраиваемый предел активных ключей вместе с tombstone."""
         if type(max_keys) is not int or max_keys < 1:
             raise ValueError("max_keys должен быть положительным целым")
-        self.cache_path = Path(cache_path)
-        self.lock_path = Path(f"{self.cache_path}.lock")
+        self._cache_path = Path(cache_path)
+        self.lock_path = Path(f"{self._cache_path}.lock")
+        self._thread_lock = _THREAD_LOCK
         self.max_keys = max_keys
+        self.file_lock_timeout_s = file_lock_timeout_s
+        self.file_lock_poll_s = file_lock_poll_s
 
-    @staticmethod
-    def _check_path(path: Path) -> None:
+    @property
+    def cache_path(self) -> Path:
+        """Return the explicitly bound cache location."""
+        return self._cache_path
+
+    @cache_path.setter
+    def cache_path(self, path: str | Path) -> None:
+        """Keep the lock beside the cache when the facade rebinds its location."""
+        self._cache_path = Path(path)
+        self.lock_path = Path(f"{self._cache_path}.lock")
+
+    def _check_path(self, path: Path) -> None:
         """Отклоняет симлинки и любые существующие нерегулярные цели."""
         try:
-            mode = path.lstat().st_mode
+            info = path.lstat()
         except FileNotFoundError:
             return
-        if not stat.S_ISREG(mode):
+        if not stat.S_ISREG(info.st_mode):
             raise CacheLockError(f"Небезопасный файл: {path}")
+        if path == self.cache_path and os.path.samestat(info, self.lock_path.stat()):
+            raise CacheLockError("Кэш и блокировка должны иметь разные inode")
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
         """Держит отдельный inode блокировки на протяжении всей транзакции."""
-        try:
-            self._check_path(self.lock_path)
-            flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
-            with os.fdopen(os.open(self.lock_path, flags, 0o600), "r+") as lock:
-                if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
-                    raise CacheLockError("Небезопасная блокировка")
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-                try:
+        with self._thread_lock:
+            try:
+                with file_lock(
+                    self.lock_path,
+                    file_lock_timeout_s=self.file_lock_timeout_s,
+                    file_lock_poll_s=self.file_lock_poll_s,
+                ):
                     self._check_path(self.cache_path)
-                    self._check_separate(lock.fileno())
                     yield
-                finally:
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-        except (OSError, ValueError, OverflowError) as exc:
-            raise CacheLockError(str(exc)) from exc
-
-    def _check_separate(self, lock_fd: int) -> None:
-        """Не позволяет жёсткой ссылке превратить JSON в inode блокировки."""
-        try:
-            cache_stat = self.cache_path.lstat()
-        except FileNotFoundError:
-            return
-        if os.path.samestat(cache_stat, os.fstat(lock_fd)):
-            raise CacheLockError("Кэш и блокировка должны иметь разные inode")
+            except (OSError, ValueError, OverflowError) as exc:
+                raise CacheLockError(str(exc)) from exc
 
     def _read(self) -> tuple[Records, Records]:
         """Читает без следования симлинкам; повреждение никогда не затирается."""
         try:
-            fd = os.open(self.cache_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = open_regular(self.cache_path, os.O_RDONLY)
         except FileNotFoundError:
             return {}, {}
         with os.fdopen(fd, "r") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise CacheLockError("Небезопасный кэш")
             value: object = json.load(stream, object_pairs_hook=_pairs)
         if not isinstance(value, dict):
             raise CacheLockError("Корень кэша должен быть объектом")
@@ -174,8 +192,6 @@ class LockedCacheMirror:
         entries = _records(raw)
         if entries.keys() & tombstones.keys():
             raise CacheLockError("Ключ одновременно активен и удалён")
-        if len(entries) + len(tombstones) > self.max_keys:
-            raise CacheLockError("Превышен max_keys")
         return entries, tombstones
 
     def _write(self, entries: Records, tombstones: Records) -> None:
@@ -184,8 +200,9 @@ class LockedCacheMirror:
         data["_tombstones"] = tombstones
         temporary: Path | None = None
         try:
-            with tempfile.NamedTemporaryFile(mode="w", dir=self.cache_path.parent,
-                                             delete=False) as stream:
+            with tempfile.NamedTemporaryFile(
+                mode="w", dir=self.cache_path.parent, delete=False
+            ) as stream:
                 temporary = Path(stream.name)
                 os.fchmod(stream.fileno(), 0o600)
                 json.dump(data, stream, allow_nan=False, separators=(",", ":"))
@@ -200,27 +217,40 @@ class LockedCacheMirror:
     @staticmethod
     def _prune(entries: Records, tombstones: Records, now_s: float) -> int:
         """Удаляет просроченные значения, сохраняя известные поколения."""
-        expired = [key for key, record in entries.items() if _expiry(record) <= now_s]
+        expired = [
+            key
+            for key, record in entries.items()
+            if _owned(record) and _expiry(record) <= now_s
+        ]
         for key in expired:
             record = entries.pop(key)
             if _stamp(record) is not None:
                 tombstones[key] = {field: record[field] for field in _STAMP_FIELDS}
         return len(expired)
 
-    def _apply(self, delta: CacheProjectionDelta, state: tuple[Records, Records],
-               now_s: float) -> bool:
+    def _apply(
+        self,
+        delta: CacheProjectionDelta,
+        state: tuple[Records, Records, set[str]],
+        now_s: float,
+    ) -> bool:
         """Применяет одно допущенное намерение в памяти под общей блокировкой."""
-        entries, tombstones = state
+        entries, tombstones, owned_keys = state
         if delta.cache_key == "_tombstones":
             raise CacheLockError("Зарезервированный ключ")
         if not isinstance(delta.reason, str):
             raise CacheLockError("Некорректный reason")
         previous = entries.get(delta.cache_key, tombstones.get(delta.cache_key))
+        if delta.cache_key in entries and not _owned(entries[delta.cache_key]):
+            return False
         if not _allowed(delta, previous):
             return False
-        if previous is None and len(entries) + len(tombstones) >= self.max_keys:
+        if previous is None and len(owned_keys) >= self.max_keys:
             raise CacheLockError("Превышен max_keys; защита не вытесняется")
-        record: Record = dict(zip(_STAMP_FIELDS, (delta.boot_id, delta.epoch, delta.pair_version)))
+        record: Record = dict(
+            zip(_STAMP_FIELDS, (delta.boot_id, delta.epoch, delta.pair_version))
+        )
+        owned_keys.add(delta.cache_key)
         entries.pop(delta.cache_key, None)
         tombstones.pop(delta.cache_key, None)
         if delta.action == "set" and delta.expires_at_s > now_s:
@@ -230,15 +260,19 @@ class LockedCacheMirror:
             tombstones[delta.cache_key] = record
         return True
 
-    def apply_deltas(self, deltas: tuple[CacheProjectionDelta, ...],
-                     now_s: float) -> CacheApplyResult:
+    def apply_deltas(
+        self, deltas: tuple[CacheProjectionDelta, ...], now_s: float
+    ) -> CacheApplyResult:
         """Атомарно читает, проверяет, сравнивает и публикует пакет изменений."""
         if not math.isfinite(now_s):
             raise ValueError("now_s должен быть конечным")
         with self._locked():
             entries, tombstones = self._read()
             pruned = self._prune(entries, tombstones, now_s)
-            applied = sum(self._apply(delta, (entries, tombstones), now_s) for delta in deltas)
+            owned_keys = set(tombstones)
+            owned_keys.update(key for key, record in entries.items() if _owned(record))
+            state = (entries, tombstones, owned_keys)
+            applied = sum(self._apply(delta, state, now_s) for delta in deltas)
             if applied or pruned:
                 self._write(entries, tombstones)
             return CacheApplyResult(applied, len(deltas) - applied, pruned)
@@ -249,7 +283,16 @@ class LockedCacheMirror:
             raise ValueError("now_s должен быть конечным")
         with self._locked():
             entries, _ = self._read()
-            return {key: record for key, record in entries.items() if _expiry(record) > now_s}
+            return {k: v for k, v in entries.items() if _expiry(v) > now_s}
+
+    def generation_high_water_mark(self) -> int:
+        """Read the persisted epoch fence, including expired entries and tombstones."""
+        with self._locked():
+            entries, tombstones = self._read()
+            stamps = (
+                _stamp(record) for record in (*entries.values(), *tombstones.values())
+            )
+            return max((stamp[1] for stamp in stamps if stamp is not None), default=0)
 
     def clear_key(self, cache_key: str, stamp: Stamp, now_s: float) -> bool:
         """Возвращает признак принятого удаления, включая создание tombstone."""
