@@ -18,6 +18,10 @@ _Parsed = tuple[list[_sc.SpoolRow], list[str], int, int]
 _SegOut = tuple[list[_sc.SpoolRow], list[str], int, _sc.SpoolOffset | None]
 
 
+class SinkDeliveryPending(Exception):
+    """Пачка не подтверждена всеми sink-ами; retry без poison-quarantine и commit."""
+
+
 class SpoolIngester:
     """Читатель сегментов спула для единого писателя БД с liveness-prune и bounded poison-quarantine."""
 
@@ -120,6 +124,27 @@ class SpoolIngester:
             )
         return ev, sids, errs, ((st.st_ino, off + used) if used > 0 else None)
 
+    def spool_lag_bytes(self) -> int:
+        """Байты спула, ещё не прочитанные по чекпойнту ino/offset (gauge spool_lag, DoD-6): одиночный снимок, без записи."""
+        try:
+            with self._lock:
+                self._load_ckpt()
+                _offsets = dict(self._offsets)
+            total = 0
+            for name in _sc.list_segments(self._cfg.spool_dir):
+                try:
+                    st = os.stat(os.path.join(self._cfg.spool_dir, name))
+                except OSError:
+                    continue
+                ino, off = _offsets.get(name, (st.st_ino, 0))
+                if ino == st.st_ino:
+                    total += max(0, st.st_size - off)
+                else:  # файл заменён под тем же именем — весь новый файл непрочитан
+                    total += st.st_size
+            return total
+        except Exception:  # noqa: BLE001 - gauge никогда не роняет writer
+            return 0
+
     def read_batch(self, max_events: int | None = None) -> _sc.SpoolBatch:
         if not self.is_enabled():
             return [], {}, 0, []
@@ -173,6 +198,8 @@ class SpoolIngester:
             return 0
         try:
             res = fn(events)
+        except SinkDeliveryPending:
+            raise
         except Exception:  # noqa: BLE001 - явный сбой БД должен ретраиться ограниченно
             return None
         return None if res is None else max(0, int(res))
@@ -243,7 +270,12 @@ class SpoolIngester:
                     break
                 with self._lock:
                     already = self._poison_gate.saved_indices(self._hol_key(b[1]))
-                w = self._invoke_write(fn, _sq.filter_unsaved_rows(b[0], already))
+                try:
+                    w = self._invoke_write(fn, _sq.filter_unsaved_rows(b[0], already))
+                except SinkDeliveryPending:
+                    with self._lock:
+                        self._db_failures += 1
+                    break
                 if w is None:
                     resolved, saved = self._handle_write_failure(
                         b, fn, on_drop, is_db_healthy

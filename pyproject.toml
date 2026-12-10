@@ -5,6 +5,7 @@ description = "Unified OpenAI-compatible gateway bridging CLI agents and LLM pro
 requires-python = ">=3.13"
 dependencies = [
     "PyYAML==6.0.3",
+    "duckdb==2.0.1",
 ]
 
 [project.optional-dependencies]

@@ -8,22 +8,49 @@ from datetime import datetime, timezone
 from typing import Any, TypeGuard
 
 USAGE_LOG_FIELDS: tuple[str, ...] = (
-    "ts", "request_id", "model", "subagent_id", "subagent_role",
-    "route", "backend_id", "stream", "http_status", "elapsed_ms",
-    "prompt_tokens", "completion_tokens", "total_tokens",
-    "cached_tokens", "reasoning_tokens", "usage_present",
-    "cache_creation_tokens", "usage_missing_reason",
+    "ts",
+    "request_id",
+    "model",
+    "subagent_id",
+    "subagent_role",
+    "route",
+    "backend_id",
+    "stream",
+    "http_status",
+    "elapsed_ms",
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "cached_tokens",
+    "reasoning_tokens",
+    "usage_present",
+    "cache_creation_tokens",
+    "usage_missing_reason",
 )
 
 USAGE_LOG_V2_OPTIONAL_FIELDS: tuple[str, ...] = (
-    "session_mode", "review_profile", "uncached_prompt_tokens", "cache_eligible",
-    "transport_kind", "usage_validity", "pck_digest",
-    "effort", "account_id", "plan", "egress_proxy", "total_credits",
+    "session_mode",
+    "review_profile",
+    "uncached_prompt_tokens",
+    "cache_eligible",
+    "transport_kind",
+    "usage_validity",
+    "pck_digest",
+    "effort",
+    "account_id",
+    "plan",
+    "egress_proxy",
+    "total_credits",
+    "session_id",
+    "skill_id",
+    "event_type",
 )
 
 USAGE_DB_SOURCE_MAP: dict[str, str] = {
-    "ts": "ts_iso", "route": "route_mode",
-    "http_status": "status_code", "elapsed_ms": "total_ms",
+    "ts": "ts_iso",
+    "route": "route_mode",
+    "http_status": "status_code",
+    "elapsed_ms": "total_ms",
 }
 
 USAGE_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
@@ -125,7 +152,9 @@ def is_cache_eligible(prompt_tokens: Any, min_tokens: int = 1024) -> bool:
     return _is_int(prompt_tokens) and prompt_tokens >= min_tokens
 
 
-def compute_cache_hit_pct_strict(cached_tokens: int | None, prompt_tokens: int | None) -> float | None:
+def compute_cache_hit_pct_strict(
+    cached_tokens: int | None, prompt_tokens: int | None
+) -> float | None:
     """Строгая доля кэша: None при отсутствии счётчика или битом usage (cached > prompt), без кламп до 100."""
     if prompt_tokens is None or cached_tokens is None:
         return None
@@ -141,7 +170,12 @@ def eligible_cache_stats(records: Iterable[Mapping[str, Any]]) -> tuple[int, int
         validity = classify_usage_validity(rec)
         invalid += int(validity == "invalid_cached_gt_prompt")
         cached, prompt = rec.get("cached_tokens"), rec.get("prompt_tokens")
-        if validity != "valid" or not _is_int(cached) or not _is_int(prompt) or not is_cache_eligible(prompt):
+        if (
+            validity != "valid"
+            or not _is_int(cached)
+            or not _is_int(prompt)
+            or not is_cache_eligible(prompt)
+        ):
             continue
         if 0 <= cached <= prompt:
             eligible_cached += cached
@@ -173,9 +207,18 @@ def normalize_usage_record_aliases(record: Mapping[str, Any]) -> dict[str, Any]:
 
 
 __all__: tuple[str, ...] = (
-    "USAGE_LOG_FIELDS", "USAGE_LOG_V2_OPTIONAL_FIELDS", "USAGE_DB_SOURCE_MAP", "USAGE_FIELD_ALIASES",
-    "resolve_usage_log_source_value", "parse_ts_epoch", "normalize_status_code",
-    "normalize_elapsed_ms", "compute_uncached_prompt_tokens",
-    "normalize_usage_record_aliases", "classify_usage_validity", "is_cache_eligible",
-    "compute_cache_hit_pct_strict", "eligible_cache_stats",
+    "USAGE_LOG_FIELDS",
+    "USAGE_LOG_V2_OPTIONAL_FIELDS",
+    "USAGE_DB_SOURCE_MAP",
+    "USAGE_FIELD_ALIASES",
+    "resolve_usage_log_source_value",
+    "parse_ts_epoch",
+    "normalize_status_code",
+    "normalize_elapsed_ms",
+    "compute_uncached_prompt_tokens",
+    "normalize_usage_record_aliases",
+    "classify_usage_validity",
+    "is_cache_eligible",
+    "compute_cache_hit_pct_strict",
+    "eligible_cache_stats",
 )

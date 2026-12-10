@@ -101,6 +101,10 @@ BRIDGE_MUSE_STARTUP_TIMEOUT_S: float = get_env_float(
 # BRIDGE_TELEMETRY_ENABLED — GigaRC-флаг (kill-switch без рестарта): читается на каждом запросе
 # через core.runtime_env.flag_enabled (dynamic_config.json > env > false); дефолт false.
 BRIDGE_TELEMETRY_ENABLED: bool = False
+BRIDGE_TELEMETRY_SKILL_EVENTS: bool = False
+BRIDGE_TELEMETRY_SKILL_MAX_CALLS: int = 128
+BRIDGE_TELEMETRY_SKILL_ARGUMENT_BYTES: int = 65536
+BRIDGE_TELEMETRY_SKILL_FRAME_BYTES: int = 1048576
 BRIDGE_TELEMETRY_DB_PATH: str = "~/.dsh/telemetry/bridge_telemetry.duckdb"
 BRIDGE_TELEMETRY_QUEUE_MAXSIZE: int = 4096
 BRIDGE_TELEMETRY_FLUSH_INTERVAL_MS: int = 500
@@ -110,6 +114,13 @@ BRIDGE_TELEMETRY_MAX_ROWS: int = 500000
 BRIDGE_TELEMETRY_RECENT_LIMIT: int = 100
 BRIDGE_TELEMETRY_PRUNE_INTERVAL_S: float = 60.0
 BRIDGE_TELEMETRY_MAX_FIELD_LEN: int = 160
+BRIDGE_TELEMETRY_SINKS: list[str] = ["usage_jsonl", "duckdb"]  # post-spool sink-список; spool вне списка и всегда при master-флаге ON (DoD-1)
+BRIDGE_TELEMETRY_DB_BACKEND: str = "duckdb"  # duckdb|sqlite; sqlite = force_sqlite фолбэк; причина фолбэка логируется (DoD-2)
+BRIDGE_TELEMETRY_HASH_COVERAGE_SUB_MIN: float = 95.0  # hash-покрытие саб-мосты, % (DoD-4)
+BRIDGE_TELEMETRY_HASH_COVERAGE_ALL_MIN: float = 80.0  # hash-покрытие все строки, % (DoD-4)
+BRIDGE_TELEMETRY_ERROR_CLASSES: bool = True  # 502-класс недельного лимита отдельным классом (DoD-4)
+BRIDGE_CLI_USAGE_LOG_ENABLED: bool = False  # kill-switch cli_usage_jsonl sink (волна 1, opt-in)
+BRIDGE_CLI_USAGE_LOG_PATH: str = "~/.dsh/telemetry/cli-usage.jsonl"
 BRIDGE_TELEMETRY_WINDOW_MIN_H: float = 0.1
 BRIDGE_TELEMETRY_WINDOW_MAX_H: float = 720.0
 BRIDGE_TELEMETRY_LIMIT_MAX: int = 500
@@ -248,6 +259,7 @@ __all__ = [
     "BRIDGE_EFFORT_LEVELS",
     "BRIDGE_MUSE_STARTUP_TIMEOUT_S",
     "BRIDGE_TELEMETRY_ENABLED",
+    "BRIDGE_TELEMETRY_SKILL_EVENTS",
     "BRIDGE_TELEMETRY_DB_PATH",
     "BRIDGE_TELEMETRY_QUEUE_MAXSIZE",
     "BRIDGE_TELEMETRY_FLUSH_INTERVAL_MS",
