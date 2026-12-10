@@ -2,8 +2,37 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import Any
+
+
+def validate_responses_item(item: Any) -> None:
+    """Отклоняет неверную вложенную структуру до чтения полей элемента."""
+    if not isinstance(item, Mapping):
+        raise ValueError("Responses output item must be an object")
+    for key in ("content", "summary"):
+        if key in item:
+            parts = item[key]
+            if not isinstance(parts, list) or not all(
+                isinstance(part, Mapping) for part in parts
+            ):
+                raise ValueError(f"Responses item {key} must be a list of objects")
+
+
+def validate_responses_response(doc: Any) -> Mapping[str, Any]:
+    """Проверяет контейнеры, общие для статического ответа и SSE-события."""
+    if not isinstance(doc, Mapping):
+        raise ValueError("Responses response must be an object")
+    output = doc.get("output", [])
+    if not isinstance(output, list):
+        raise ValueError("Responses output must be a list")
+    for item in output:
+        validate_responses_item(item)
+    if "incomplete_details" in doc and doc["incomplete_details"] is not None:
+        if not isinstance(doc["incomplete_details"], Mapping):
+            raise ValueError("Responses incomplete_details must be an object")
+    return doc
 
 
 def normalize_responses_usage(usage: Any) -> dict[str, Any]:
@@ -55,6 +84,11 @@ def responses_json_to_chat_completion(
     doc: Mapping[str, Any], default_model: str = ""
 ) -> dict[str, Any]:
     """Переводит статический Responses-ответ без I/O и изменения входа."""
+    doc = validate_responses_response(doc)
+    error = doc.get("error")
+    if doc.get("status") in ("failed", "error") or error:
+        failure_message = error.get("message") if isinstance(error, Mapping) else error
+        raise ValueError(str(failure_message or "upstream Responses response failed"))
     texts: list[str] = []
     reasoning: list[str] = []
     calls: list[dict[str, Any]] = []
@@ -108,3 +142,18 @@ def responses_json_to_chat_completion(
     if isinstance(doc.get("usage"), Mapping):
         result["usage"] = normalize_responses_usage(doc["usage"])
     return result
+
+
+def responses_body_to_chat_completion(
+    body: bytes, content_type: str, encoding: str, default_model: str = ""
+) -> bytes:
+    """Принимает только несжатый JSON; сырой Responses никогда не уходит в Chat."""
+    if encoding.strip().lower() != "identity":
+        raise ValueError("unsupported Responses Content-Encoding")
+    media = content_type.partition(";")[0].strip().lower()
+    if media != "application/json" and not (
+        media.startswith("application/") and media.endswith("+json")
+    ):
+        raise ValueError("expected a JSON Responses Content-Type")
+    result = responses_json_to_chat_completion(json.loads(body), default_model)
+    return json.dumps(result, ensure_ascii=False).encode("utf-8")

@@ -13,6 +13,8 @@ from core.responses_output_codec import (
     normalize_responses_usage as normalize_responses_usage,
     response_finish_reason,
     responses_json_to_chat_completion as responses_json_to_chat_completion,
+    validate_responses_item,
+    validate_responses_response,
 )
 
 
@@ -117,12 +119,16 @@ def _call_event(
 
 
 def _step(
-    state: _State, kind: str, event: Mapping[str, Any]
+    state: _State, kind: str, event: Any
 ) -> tuple[_State, list[dict[str, Any] | str]]:
     """Один переход автомата; состояние неизменно, эффекты описывают Chat-фреймы."""
     if state.terminal:
         return state, []
-    response = event.get("response") or {}
+    if not isinstance(event, Mapping):
+        raise ValueError("Responses event must be an object")
+    response = validate_responses_response(event.get("response", {}))
+    if "item" in event:
+        validate_responses_item(event["item"])
     state = replace(
         state,
         response_id=response.get("id") or state.response_id,
@@ -188,9 +194,22 @@ class ResponsesSseTranscoder:
     def __init__(self, default_model: str = "") -> None:
         self._state = _State(model=default_model)
 
-    def transcode(self, kind: str, event: Mapping[str, Any]) -> list[bytes]:
+    def transcode(self, kind: str, event: Any) -> list[bytes]:
         """Возвращает последовательность полных строк SSE без выполнения I/O."""
-        self._state, chunks = _step(self._state, kind, event)
+        try:
+            self._state, chunks = _step(self._state, kind, event)
+        except ValueError as exc:
+            self._state = replace(self._state, terminal=True)
+            chunks = [
+                {
+                    "error": {
+                        "message": str(exc),
+                        "type": "server_error",
+                        "code": "upstream_invalid_response",
+                    }
+                },
+                "[DONE]",
+            ]
         lines: list[bytes] = []
         for chunk in chunks:
             value = (
@@ -230,7 +249,9 @@ class ResponsesSseLineReader:
                     value = text[5:]
                     self._data.append(value[1:] if value.startswith(b" ") else value)
                 elif text.startswith(b"event:"):
-                    self._event_name = text[6:].strip().decode("utf-8")
+                    self._event_name = (
+                        text[6:].strip().decode("utf-8", errors="replace")
+                    )
                 # Каждая исходная строка отдаёт управление внешнему watchdog.
                 return b": responses keepalive\n"
             data, name = b"\n".join(self._data), self._event_name
@@ -241,10 +262,9 @@ class ResponsesSseLineReader:
                 event = json.loads(data)
             except (ValueError, UnicodeError):
                 return b"\n"
-            if not isinstance(event, dict):
-                return b"\n"
+            kind = str(event.get("type") or name) if isinstance(event, Mapping) else name
             self._pending.extend(
-                self._transcoder.transcode(str(event.get("type") or name), event)
+                self._transcoder.transcode(kind, event)
             )
             if not self._pending:
                 return b"\n"

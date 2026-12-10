@@ -33,7 +33,8 @@ from adapters.passthrough_pool import (
 
 from core import passthrough_precommit
 from core.responses_request_codec import ResponsesRequestError, encode_responses_request
-from core.responses_sse_transcoder import ResponsesSseLineReader, responses_json_to_chat_completion
+from core.responses_sse_transcoder import ResponsesSseLineReader
+from core.responses_output_codec import responses_body_to_chat_completion
 from core.backend_adapter import (
     SESSIONS_NONE,
     STREAMING_NATIVE,
@@ -1665,14 +1666,11 @@ class PassthroughAdapter(BackendAdapter):
             )
         else:
             body = _read_bounded(resp, self.limits.max_body_bytes)
-            if self._uses_responses_api() and resp.status == 200 and not sse and "json" in (resp.getheader("Content-Type") or "").lower() and (resp.getheader("Content-Encoding") or "identity").lower() == "identity":
+            if self._uses_responses_api() and resp.status == 200 and not sse:
                 try:
-                    doc = json.loads(body)
-                    if not isinstance(doc, dict):
-                        raise ValueError("expected a Responses object")
-                    body = json.dumps(responses_json_to_chat_completion(doc, options.get("default_model", "")), ensure_ascii=False).encode("utf-8")
+                    body = responses_body_to_chat_completion(body, resp.getheader("Content-Type") or "", resp.getheader("Content-Encoding") or "identity", options.get("default_model", ""))
                 except (ValueError, TypeError, KeyError, AttributeError) as exc:
-                    raise NonstreamError(502, "upstream_invalid_response", "invalid Responses JSON") from exc
+                    raise NonstreamError(502, "upstream_invalid_response", str(exc)) from exc
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("upstream total deadline exceeded")
         return body, aggregate

@@ -126,6 +126,26 @@ def _function(value: Any) -> dict[str, Any]:
 
 
 def _controls(body: Mapping[str, Any], result: dict[str, Any]) -> None:
+    n = body.get("n")
+    if n is not None and (isinstance(n, bool) or n != 1):
+        raise ResponsesRequestError("Responses supports only n=1")
+    stop = body.get("stop")
+    if isinstance(stop, (str, list, tuple)) and stop:
+        raise ResponsesRequestError("stop is not supported by Responses")
+    for key in ("logprobs", "logit_bias"):
+        if body.get(key):
+            raise ResponsesRequestError(f"{key} is not supported by Responses")
+    for key in ("top_logprobs", "seed"):
+        if body.get(key) is not None:
+            raise ResponsesRequestError(f"{key} is not supported by Responses")
+    for key in ("presence_penalty", "frequency_penalty"):
+        if body.get(key) is not None and body[key] != 0:
+            raise ResponsesRequestError(f"{key} is not supported by Responses")
+    metadata = body.get("metadata")
+    if isinstance(metadata, Mapping):
+        result["metadata"] = copy.deepcopy(dict(metadata))
+    if isinstance(body.get("service_tier"), str):
+        result["service_tier"] = body["service_tier"]
     for key in (
         "parallel_tool_calls",
         "temperature",

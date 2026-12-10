@@ -26,6 +26,7 @@ class _Response:
         self.will_close = True
         self._data = io.BytesIO(body)
         self._media = "text/event-stream" if sse else "application/json"
+        self.headers = {"Content-Type": self._media, "Content-Length": str(len(body))}
         self.closed = False
 
     def getheader(self, name: str, default: Any = None) -> Any:
@@ -34,7 +35,7 @@ class _Response:
         )
 
     def getheaders(self) -> list[tuple[str, str]]:
-        return [("Content-Type", self._media)]
+        return list(self.headers.items())
 
     def read(self, size: int = -1) -> bytes:
         return self._data.read(size)
@@ -53,10 +54,12 @@ class _Sink(ResponseSink):
     def __init__(self, accepts: bool = False) -> None:
         self.status = 0
         self.chunks: list[bytes] = []
+        self.headers: list[tuple[str, str]] = []
         self.accepts_presend_errors = accepts
 
     def start(self, status: int, headers: list[tuple[str, str]]) -> None:
         self.status = status
+        self.headers = headers
 
     def write(self, data: bytes) -> None:
         self.chunks.append(data)
@@ -89,6 +92,7 @@ def transport(monkeypatch: pytest.MonkeyPatch):
             self, method: str, path: str, *, body: bytes, headers: dict
         ) -> None:
             assert method == "POST"
+            assert int(headers["Content-Length"]) == len(body)
             sent.append((path, json.loads(body), headers))
 
         def getresponse(self) -> _Response:
@@ -176,7 +180,7 @@ def test_http_tool_history_affinity_and_usage(transport, stream: bool) -> None:
         "output": "42",
     }
     assert headers["x-opencode-session"] == session_affinity(
-        json.dumps(body).encode(), {}, adapter.id
+        json.dumps(outbound).encode(), {}, adapter.id
     )
     if stream:
         assert b"answer: 42" in sink.body and b"[DONE]" in sink.body

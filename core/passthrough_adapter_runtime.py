@@ -135,13 +135,13 @@ class _RequestRuntime:
                 exchange.path, exchange.request, raw, enabled=enabled,
                 supports=supports, negative_hit=cache.is_rejected(self._stream_opt_key, time.monotonic()),
             )
-        self.affinity_info: dict[str, str] = {}
-        self.computed_upstream_headers = adapter._upstream_headers(raw, exchange.headers, affinity_out=self.affinity_info)
         path = exchange.path
         prepare_wire = getattr(adapter, "_prepare_wire_exchange", None)
         uses_responses = getattr(adapter, "_uses_responses_api", None)
         if callable(prepare_wire) and callable(uses_responses) and uses_responses():
             path, raw = cast(tuple[str, bytes], prepare_wire(path, raw, exchange.request, internal_stream=self.internal))
+        self.affinity_info: dict[str, str] = {}
+        self.computed_upstream_headers = adapter._upstream_headers(raw, exchange.headers, affinity_out=self.affinity_info)
         self.deadline, self.open_deadline = options.deadlines_fn(adapter.limits, self.internal)
         self.slide = open_sliding_deadline(self.deadline, adapter.limits, self.internal, exchange.request, options.sliding_enabled)
         window, self.slide = passthrough_precommit.request_window(window, self.slide)
