@@ -232,3 +232,37 @@ def test_stream_options_rejection_retries_once_and_resets_delivery(adapter, monk
     first_connection.close.assert_called_once()
     assert rejection.isclosed()
     _assert_released(adapter, tracker)
+
+
+def test_reopen_respects_presend_flag_budget_and_attempt_limit(adapter, monkeypatch) -> None:
+    """reopen запрещён при accepts_presend_errors=False, исчерпанном бюджете и attempt_index>=1."""
+    no_retry_sink = _CollectSink()
+    no_retry_sink.accepts_presend_errors = False
+    ex_no = runtime.PassthroughRequest(
+        path="/v1/chat/completions", raw_body=b"{}", request={}, headers={}, sink=no_retry_sink,
+    )
+    rt_no = runtime._RequestRuntime(adapter, ex_no, runtime.RuntimeOptions())
+    rt_no.response = http_response(200, [("Content-Type", "text/event-stream")])
+    respond = Mock(return_value=True)
+    monkeypatch.setattr(adapter, "_respond", respond)
+    rt_no.respond()
+    assert respond.call_args.kwargs["reopen"] is None
+
+    sink_reopen = _RetrySink()
+    monkeypatch.setattr(sink_reopen, "read_response", Mock(return_value=http_response(200, [])), raising=False)
+    rt = runtime._RequestRuntime(adapter, runtime.PassthroughRequest(
+        path="/v1/chat/completions", raw_body=b"{}", request={}, headers={}, sink=sink_reopen,
+    ), runtime.RuntimeOptions())
+    monkeypatch.setattr(adapter, "_open", Mock(return_value=Mock()))
+    rt._reopen_response()
+    assert rt.attempt_index == 1
+    assert rt.retry_allowed() is False
+    with pytest.raises(RuntimeError, match="reopen blocked"):
+        rt._reopen_response()
+
+    rt_exp = runtime._RequestRuntime(adapter, runtime.PassthroughRequest(
+        path="/v1/chat/completions", raw_body=b"{}", request={}, headers={}, sink=_RetrySink(),
+    ), runtime.RuntimeOptions())
+    rt_exp.open_deadline = 0.0
+    with pytest.raises(RuntimeError, match="reopen blocked"):
+        rt_exp._reopen_response()

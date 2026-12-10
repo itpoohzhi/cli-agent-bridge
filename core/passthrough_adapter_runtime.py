@@ -231,6 +231,9 @@ class _RequestRuntime:
         return bool(isinstance(error, TimeoutError) or self._aborted.is_set() or deadline_passed or expired)
 
     def _reopen_response(self) -> http.client.HTTPResponse:
+        self.delivery = DeliveryState.REJECTED_BEFORE_EXECUTION
+        if self.attempt_index >= 1 or not self.retry_allowed():
+            raise RuntimeError("reopen blocked by AttemptFsm")
         self.attempt_index += 1
         request, adapter = self.exchange, self.adapter
         response, self.response = self.response, None
