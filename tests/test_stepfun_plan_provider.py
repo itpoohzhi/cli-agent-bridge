@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 from adapters.passthrough_adapter import PassthroughAdapter
+from core import model_blocks_ssot as blocks
 from core import passthrough_effort_map as effort
 from core import passthrough_exchange as exchange
 from core.provider_manifest import validate_manifest
@@ -285,3 +286,15 @@ def test_failover(fleet: dict[str, Any]) -> None:
                 extra_error_types=failover.error_types,
                 message_markers=failover.message_markers,
             )
+
+
+def test_model_blocks_ssot_transports_parity() -> None:
+    for _, transports in blocks.MODEL_CLI_TRANSPORTS:
+        for transport in transports:
+            assert transport in blocks._KNOWN_TRANSPORTS
+
+    assert blocks.normalize_transport("stepfun-plan") == "stepfun-plan"
+    assert blocks.normalize_transport(":10830/step-plan/v1") == "stepfun-plan"
+    assert blocks.normalize_transport("qoder-acp") == "qoder-acp"
+    assert blocks.normalize_transport("qodercli") == "qoder-acp"
+    assert blocks.normalize_transport("opencode-go-step") == "opencode-go"

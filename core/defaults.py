@@ -216,7 +216,7 @@ BRIDGE_TELEMETRY_TOPOLOGY: dict[str, dict] = {
                     "dashscope-intl-k3",
                     "dashscope-intl-k4",
                     "cloudru",
-        "stepfun-plan",
+                    "stepfun-plan",
                 ],
             },
         ],
