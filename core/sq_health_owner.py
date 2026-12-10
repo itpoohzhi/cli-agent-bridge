@@ -9,12 +9,12 @@ from core.sq_types import (
     ConfigSnapshot,
     Decision,
     Effect,
-    EffectKind,
     HealthState,
     Outcome,
     PairKey,
     ProbeResult,
 )
+from core.sq_window import WindowState, prune_window
 
 
 class PairHealthOwner:
@@ -45,24 +45,28 @@ class PairHealthOwner:
             return len(self._records)
 
     def decide(self, pair: PairKey, now_s: float, epoch: int) -> Decision:
-        """Проверяет допуск; истечение срока само по себе карантин не снимает."""
+        """Проверяет допуск без мутаций; вызывающий сначала согласует время."""
         with self._lock:
             if not self._config.enabled:
                 return Decision(True, "disabled", epoch, pair, HealthState.LIVE)
             record = self._records.get(pair)
-            if (record is None and len(self._records) >= self._config.max_pairs
-                    and self._oldest_live() is None):
-                return Decision(False, "capacity_exhausted", epoch, pair, HealthState.QUARANTINED)
+            if (
+                record is None
+                and len(self._records) >= self._config.max_pairs
+                and self._oldest_live() is None
+            ):
+                return Decision(
+                    False, "capacity_exhausted", epoch, pair, HealthState.QUARANTINED
+                )
             state = record.state if record is not None else HealthState.LIVE
-            return Decision(state is HealthState.LIVE, state.value.lower(), epoch, pair, state)
+            return Decision(
+                state is HealthState.LIVE, state.value.lower(), epoch, pair, state
+            )
 
     def _oldest_live(self) -> PairKey | None:
         """Находит старейшую доступную пару без изменения защищённых записей."""
-        return next(
-            (pair for pair, record in self._records.items()
-             if record.state is HealthState.LIVE),
-            None,
-        )
+        live = (r.pair for r in self._records.values() if r.state is HealthState.LIVE)
+        return next(live, None)
 
     def _evict_oldest(self) -> bool:
         """Вытесняет только LIVE; при полной защищённой ёмкости отказывает."""
@@ -74,7 +78,10 @@ class PairHealthOwner:
 
     def _store(self, record: PairHealthRecord) -> bool:
         """Сохраняет запись под внешней блокировкой, соблюдая предел ёмкости."""
-        if record.pair not in self._records and len(self._records) >= self._config.max_pairs:
+        if (
+            record.pair not in self._records
+            and len(self._records) >= self._config.max_pairs
+        ):
             if not self._evict_oldest():
                 return False
         self._records[record.pair] = record
@@ -91,6 +98,8 @@ class PairHealthOwner:
                     pair=pair, epoch=self._epoch if event.epoch is None else event.epoch
                 )
             updated, effects = transition(record, event, self._config)
+            if updated is record and not effects:
+                return record, ()
             stored = self._store(updated)
             return updated, effects if stored else ()
 
@@ -98,51 +107,110 @@ class PairHealthOwner:
         self, pair: PairKey, at_s: float, epoch: int
     ) -> tuple[PairHealthRecord, tuple[Effect, ...]]:
         """Передаёт автомату успешный исход пользовательского запроса."""
-        return self.apply_event(pair, TransitionEvent(EventKind.TRAFFIC_SUCCESS, at_s, epoch))
+        return self.apply_event(
+            pair, TransitionEvent(EventKind.TRAFFIC_SUCCESS, at_s, epoch)
+        )
 
     def record_traffic_failure(
-        self, pair: PairKey, outcome: Outcome, at_s: float, epoch: int,
+        self,
+        pair: PairKey,
+        outcome: Outcome,
+        at_s: float,
+        epoch: int,
         retry_after_s: float | None = None,
     ) -> tuple[PairHealthRecord, tuple[Effect, ...]]:
         """Передаёт ошибку вместе с рекомендуемым сроком повторного запроса."""
-        return self.apply_event(pair, TransitionEvent(
-            EventKind.TRAFFIC_FAILURE, at_s, epoch, outcome, retry_after_s
-        ))
+        return self.apply_event(
+            pair,
+            TransitionEvent(
+                EventKind.TRAFFIC_FAILURE, at_s, epoch, outcome, retry_after_s
+            ),
+        )
 
     def due_probes(self, now_s: float, epoch: int) -> tuple[PairKey, ...]:
         """Возвращает пары с намерением пробы, не захватывая аренду."""
         with self._lock:
             if not self._config.enabled:
                 return ()
-            due: list[PairKey] = []
-            for pair in self._records:
-                _, effects = self.apply_event(
-                    pair, TransitionEvent(EventKind.PROBE_DUE, now_s, epoch)
+            event = TransitionEvent(EventKind.PROBE_DUE, now_s, epoch)
+            return tuple(
+                r.pair
+                for r in self._records.values()
+                if transition(r, event, self._config)[1]
+            )
+
+    def reconcile_expiries(
+        self,
+        now_s: float,
+        epoch: int,
+        pair: PairKey | None = None,
+    ) -> tuple[Effect, ...]:
+        """Recover expired cooldowns explicitly; physical PROBING leases remain protected.
+
+        The caller executes returned effects before publishing admission changes.
+        A recovered record's generation fences queued work and active completions.
+        """
+        with self._lock:
+            if not self._config.enabled or epoch != self._epoch:
+                return ()
+            records = (
+                self._records.values()
+                if pair is None
+                else (r for r in (self._records.get(pair),) if r is not None)
+            )
+            effects: list[Effect] = []
+            for record in records:
+                _, emitted = self.apply_event(
+                    record.pair,
+                    TransitionEvent(EventKind.QUARANTINE_EXPIRED, now_s, epoch),
                 )
-                if any(effect.kind is EffectKind.SCHEDULE_PROBE for effect in effects):
-                    due.append(pair)
-            return tuple(due)
+                effects.extend(emitted)
+            return tuple(effects)
 
     def acquire_probe(
-        self, pair: PairKey, at_s: float, epoch: int
+        self,
+        pair: PairKey,
+        at_s: float,
+        epoch: int,
+        recovery_generation: int = 0,
     ) -> tuple[PairHealthRecord, tuple[Effect, ...]]:
-        """Отмечает уже полученную внешним планировщиком аренду пробы."""
-        return self.apply_event(pair, TransitionEvent(EventKind.PROBE_LEASE_ACQUIRED, at_s, epoch))
+        """Validate the queued generation and return the dispatch generation snapshot."""
+        return self.apply_event(
+            pair,
+            TransitionEvent(
+                EventKind.PROBE_LEASE_ACQUIRED,
+                at_s,
+                epoch,
+                recovery_generation=recovery_generation,
+            ),
+        )
 
     def apply_probe_result(
-        self, result: ProbeResult
+        self,
+        result: ProbeResult,
+        recovery_generation: int = 0,
     ) -> tuple[PairHealthRecord, tuple[Effect, ...]]:
-        """Передаёт результат пробы с исходной эпохой и деталями."""
-        return self.apply_event(result.pair, TransitionEvent(
-            EventKind.PROBE_RESULT, result.at_s, result.epoch, result.outcome,
-            result.retry_after_s, result.detail,
-        ))
+        """Require the captured generation after recovery; untagged legacy work is gen 0."""
+        return self.apply_event(
+            result.pair,
+            TransitionEvent(
+                EventKind.PROBE_RESULT,
+                result.at_s,
+                result.epoch,
+                result.outcome,
+                result.retry_after_s,
+                result.detail,
+                recovery_generation=recovery_generation,
+            ),
+        )
 
     def manual_unban(
         self, pair: PairKey, at_s: float, epoch: int
     ) -> tuple[PairHealthRecord, tuple[Effect, ...]]:
         """Передаёт явное снятие карантина чистому автомату."""
-        return self.apply_event(pair, TransitionEvent(EventKind.MANUAL_UNBAN, at_s, epoch))
+        return self.apply_event(
+            pair, TransitionEvent(EventKind.MANUAL_UNBAN, at_s, epoch)
+        )
 
     def update_config(
         self, config: ConfigSnapshot, new_epoch: int, at_s: float
@@ -150,20 +218,46 @@ class PairHealthOwner:
         """Меняет настройки и эпоху; отключение снимает карантин у всех пар."""
         validated = validate_policy_config(asdict(config))
         with self._lock:
-            if validated.enabled and sum(
-                record.state is not HealthState.LIVE for record in self._records.values()
-            ) > validated.max_pairs:
-                raise PolicyValidationError("max_pairs: ёмкость меньше числа защищённых пар")
+            if (
+                validated.enabled
+                and sum(
+                    record.state is not HealthState.LIVE
+                    for record in self._records.values()
+                )
+                > validated.max_pairs
+            ):
+                raise PolicyValidationError(
+                    "max_pairs: ёмкость меньше числа защищённых пар"
+                )
+            previous = self._config
             self._config = validated
             self._epoch = new_epoch
+            # Expansion may expose history already pruned under the previous horizon.
+            incomplete_until = at_s + validated.window_s if validated.window_s > previous.window_s else 0.0
             effects: list[Effect] = []
             for pair, record in self._records.items():
-                if not validated.enabled:
-                    record, emitted = self.apply_event(
-                        pair, TransitionEvent(EventKind.CONFIG_OFF, at_s, record.epoch)
+                if not validated.enabled and (previous.enabled or record.state is not HealthState.LIVE):
+                    record, emitted = transition(
+                        record,
+                        TransitionEvent(EventKind.CONFIG_OFF, at_s, record.epoch),
+                        validated,
                     )
                     effects.extend(emitted)
-                self._records[pair] = replace(record, epoch=new_epoch)
+                window = prune_window(
+                    WindowState(
+                        record.samples,
+                        record.consecutive_failures,
+                        max(record.window_incomplete_until_s, incomplete_until),
+                    ),
+                    at_s,
+                    validated,
+                )
+                self._records[pair] = replace(
+                    record,
+                    epoch=new_epoch,
+                    samples=window.samples,
+                    window_incomplete_until_s=window.window_incomplete_until_s,
+                )
             while len(self._records) > validated.max_pairs:
                 self._evict_oldest()
             return tuple(effects)

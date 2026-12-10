@@ -3,7 +3,6 @@
 import json
 import os
 import time
-from dataclasses import asdict
 from threading import RLock
 from typing import cast
 
@@ -11,7 +10,43 @@ from core.runtime_env import ConfigSnapshotError, read_config_snapshot
 from core.sq_policy import PolicyValidationError, validate_policy_config
 from core.sq_types import ConfigSnapshot
 
-_ENABLED = "BRIDGE_SLIDING_QUARANTINE_ENABLED"
+# Ordered aliases: long JSON, short JSON, field JSON, nested JSON, then env.
+_ALIASES: dict[str, tuple[str, ...]] = {
+    "enabled": ("BRIDGE_SLIDING_QUARANTINE_ENABLED", "BRIDGE_SQ_ENABLED"),
+    "window_s": ("BRIDGE_SLIDING_QUARANTINE_WINDOW_S", "BRIDGE_SQ_WINDOW_S"),
+    "error_rate_threshold": (
+        "BRIDGE_SLIDING_QUARANTINE_ERROR_RATE_THRESHOLD",
+        "BRIDGE_SQ_ERROR_RATE_THRESHOLD",
+    ),
+    "min_samples": ("BRIDGE_SLIDING_QUARANTINE_MIN_SAMPLES", "BRIDGE_SQ_MIN_SAMPLES"),
+    "failure_threshold": (
+        "BRIDGE_SLIDING_QUARANTINE_FAIL_THRESHOLD",
+        "BRIDGE_SQ_FAILURE_THRESHOLD",
+    ),
+    "quarantine_ttl_s": (
+        "BRIDGE_SLIDING_QUARANTINE_TTL_S",
+        "BRIDGE_SQ_QUARANTINE_TTL_S",
+    ),
+    "probe_interval_s": (
+        "BRIDGE_SLIDING_QUARANTINE_PROBE_INTERVAL_S",
+        "BRIDGE_SQ_PROBE_INTERVAL_S",
+    ),
+    "probe_deadline_s": ("BRIDGE_SQ_PROBE_DEADLINE_S",),
+    "probe_cleanup_s": ("BRIDGE_SQ_PROBE_CLEANUP_S",),
+    "max_concurrent_probes": ("BRIDGE_SQ_MAX_CONCURRENT_PROBES",),
+    "max_probe_intents": ("BRIDGE_SQ_MAX_PROBE_INTENTS",),
+    "queue_timeout_s": ("BRIDGE_SQ_QUEUE_TIMEOUT_S",),
+    "max_pairs": ("BRIDGE_SQ_MAX_PAIRS",),
+    "max_window_samples": ("BRIDGE_SQ_MAX_WINDOW_SAMPLES",),
+    "tick_interval_s": ("BRIDGE_SQ_TICK_INTERVAL_S",),
+    "checkpoint_flush_interval_s": ("BRIDGE_SQ_CHECKPOINT_FLUSH_INTERVAL_S",),
+    "probe_max_tokens": ("BRIDGE_SQ_PROBE_MAX_TOKENS",),
+    "probe_response_max_bytes": ("BRIDGE_SQ_PROBE_RESPONSE_MAX_BYTES",),
+    "checkpoint_max_bytes": ("BRIDGE_SQ_CHECKPOINT_MAX_BYTES",),
+    "file_lock_timeout_s": ("BRIDGE_SQ_FILE_LOCK_TIMEOUT_S",),
+    "file_lock_poll_s": ("BRIDGE_SQ_FILE_LOCK_POLL_S",),
+    "ticker_join_timeout_s": ("BRIDGE_SQ_TICKER_JOIN_TIMEOUT_S",),
+}
 _TRUE = frozenset(("1", "true", "yes", "on"))
 _FALSE = frozenset(("0", "false", "no", "off"))
 
@@ -27,19 +62,26 @@ def _env_value(name: str, raw: str) -> object:
 
 
 def _overrides(data: dict[str, object]) -> dict[str, object]:
-    """Совмещает окружение, короткие JSON-ключи и полные имена переменных."""
+    """Выбирает единственное значение поля без fallback при ошибке победителя."""
     nested = data.get("sliding_quarantine", {})
     if not isinstance(nested, dict):
         raise PolicyValidationError("sliding_quarantine: требуется объект")
     values = dict(cast(dict[str, object], nested))
-    for key in asdict(validate_policy_config()):
-        env_key = _ENABLED if key == "enabled" else f"BRIDGE_SQ_{key.upper()}"
-        if env_key in data:
-            values[key] = data[env_key]
-        elif key in data:
-            values[key] = data[key]
-        elif key not in values and env_key in os.environ:
-            values[key] = _env_value(key, os.environ[env_key])
+    unknown = values.keys() - _ALIASES.keys()
+    if unknown:
+        raise PolicyValidationError(f"Неизвестные параметры: {sorted(unknown)!r}")
+    environment = dict(os.environ)
+    for key, aliases in _ALIASES.items():
+        for json_key in (*aliases, key):
+            if json_key in data:
+                values[key] = data[json_key]
+                break
+        else:
+            if key not in values:
+                for env_key in aliases:
+                    if env_key in environment:
+                        values[key] = _env_value(key, environment[env_key])
+                        break
     return values
 
 
@@ -63,7 +105,10 @@ class SlidingQuarantineConfigAdapter:
         )
         with self._lock:
             now = time.monotonic() if now_s is None else now_s
-            if self._checked_at is not None and 0 <= now - self._checked_at < self._stat_ttl_s:
+            if (
+                self._checked_at is not None
+                and 0 <= now - self._checked_at < self._stat_ttl_s
+            ):
                 return self._last_valid
             self._checked_at = now
             try:
@@ -73,7 +118,9 @@ class SlidingQuarantineConfigAdapter:
                     data = {}
                 else:
                     self._seen_paths.add(path)
-                candidate = validate_policy_config(_overrides(cast(dict[str, object], data)))
+                candidate = validate_policy_config(
+                    _overrides(cast(dict[str, object], data))
+                )
             except (ConfigSnapshotError, OSError, ValueError, TypeError, OverflowError):
                 return self._last_valid
             self._last_valid = candidate
