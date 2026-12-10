@@ -497,10 +497,7 @@ def _render_native(
     tools = _native_tools(route, ctx)
     choice, images = request.get("tool_choice"), ctx["images"]
     chat = host.resolve_chat_key(
-        request,
-        namespace=host.RPC_NAMESPACE,
-        sources=host.SOURCES_CACHE_KEY_ONLY,
-        lenient=True,
+        request, namespace=host.RPC_NAMESPACE, sources=host.SOURCES_CACHE_KEY_ONLY, lenient=True
     )
     ctx["raw_key"] = (
         chat.value if chat.keyed else request.get("prompt_cache_key")
@@ -508,7 +505,9 @@ def _render_native(
     ctx["keyed"], ctx["route"] = chat.keyed, chat.route
     if images or host._is_title_request(ctx["messages"], tools, request):
         ctx["route"] = "image" if images else "title"
-    overhead = host.compute_tools_budget_overhead(tools, choice, bool(images))
+    image_method = (route.model.get("images") or {}).get("method")
+    prompt_images = [] if image_method == "msp-inline-image" else images
+    overhead = host.compute_tools_budget_overhead(tools, choice, bool(prompt_images))
     handler._instr_truncated = False
     instr = handler._prompt_guard(
         ctx["messages"],
@@ -522,7 +521,7 @@ def _render_native(
     )
     if instr is None:
         return False
-    transcript = safe_transcribe(route, ctx, tools, choice, images)
+    transcript = safe_transcribe(route, ctx, tools, choice, prompt_images)
     if transcript is None:
         return False
     ctx["rpc"] = transcript

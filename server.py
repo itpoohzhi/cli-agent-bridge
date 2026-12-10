@@ -1406,30 +1406,9 @@ def _image_proof_reason(model: dict, effort: str = "") -> str:
     метода, форматы image_limits.types ⊆ proof.formats и применимый effort
     запроса ∈ proof.efforts_proven. Ошибка чтения бинаря — тоже несовпадение.
     """
-    proof = (model.get("images") or {}).get("proof")
-    if not proof:
-        return ""
-    method = proof.get("method")
-    if method == "passthrough-image-url":
-        if type(proof.get("impl_version")) is not int or proof.get("impl_version") != IMPLEMENTED_METHODS.get(method):
-            return "impl_version"
-        if not proof.get("formats"):
-            return "formats"
-        proven = proof.get("efforts_proven")
-        return "effort" if not isinstance(proven, list) or (effort and effort not in proven) else ""
-    ref = FLEET.get("technical_ref") or {}
-    path = os.path.expanduser(str(ref.get("droid_binary_path") or ""))
-    if not path or _file_sha256(path) != str(proof.get("droid_binary_sha256") or ""):
-        return "droid_binary_sha"
-    if proof.get("impl_version") != METHOD_IMPL_VERSION:
-        return "impl_version"
-    formats = proof.get("formats") or []
-    types = (FLEET.get("image_limits") or {}).get("types") or []
-    if not set(types).issubset(set(formats)):
-        return "formats"
-    if effort and effort not in (proof.get("efforts_proven") or []):
-        return "effort"
-    return ""
+    from core.image_proof import image_proof_reason
+
+    return image_proof_reason(model, effort, fleet=FLEET, file_sha256=_file_sha256, method_impl_version=METHOD_IMPL_VERSION)
 
 
 def _extract_auth_token(handler: BaseHTTPRequestHandler) -> str:

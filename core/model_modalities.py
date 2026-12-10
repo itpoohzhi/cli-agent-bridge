@@ -13,6 +13,8 @@ MULTIMODAL_MODELS: tuple[str, ...] = (
     "gemini-4-neon",
     "gemini-pro-orchestrator",
     "gemini-3.8-flash",
+    "muse-ember-1.0",
+    "muse-ember-1.1",
 )
 
 

@@ -103,9 +103,15 @@ def _resident_context(
     """Копирует клиентский контекст, удаляя недоверенные execution-поля."""
     raw: object = data.get("turn_context")
     context = dict(cast(Mapping[str, Any], raw)) if isinstance(raw, Mapping) else {}
-    for key in ("exec_plan", "_exec_plan", "_exec_lease", "_exec_service"):
+    for key in ("exec_plan", "_exec_plan", "_exec_lease", "_exec_service", "images"):
         _ = context.pop(key, None)
     context = attach_claude_content_blocks(adapter._protocol, data, envelope, context)
+    from core.stdio_resident.inline_image_wire import normalize_inline_images
+
+    # Только серверно-валидированные изображения (data[images]); клиентский turn_context[images] отброшен.
+    images = normalize_inline_images(data.get("images"))
+    if images:
+        context["images"] = images
     identity = envelope.identity
     context["ephemeral"] = bool(identity.ephemeral)
     # Zero-Canon определяется профилем ревью, а не запретом warm reuse (ephemeral).
