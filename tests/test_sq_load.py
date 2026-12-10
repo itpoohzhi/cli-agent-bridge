@@ -186,6 +186,6 @@ def test_bounded_history_under_traffic_updates(runtime: SlidingQuarantineRuntime
     records = runtime.owner.snapshots()
     assert len(records) == 8
     assert all(len(record.samples) == 512 for record in records)
-    assert all(record.window_incomplete_until_s == now + 300.0 for record in records)
+    assert all(record.window_incomplete_until_s == 0.0 for record in records)
     assert all(record.state is HealthState.LIVE for record in records)
     assert _rss_bytes() - before < 32 * 1024 * 1024

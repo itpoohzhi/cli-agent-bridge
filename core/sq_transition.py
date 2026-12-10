@@ -152,7 +152,7 @@ def _traffic(
     if record.state is not HealthState.LIVE:
         if event.kind is EventKind.TRAFFIC_FAILURE:
             return _slide(updated, event, config)
-        if event.at_s >= record.quarantine_until_s:
+        if record.state is HealthState.QUARANTINED and event.at_s >= record.quarantine_until_s:
             return _reset(updated, event, config)
         return updated, _effects(updated, event, (EffectKind.PERSIST_CHECKPOINT,))
     window = WindowState(
@@ -229,15 +229,10 @@ def _reset(
         epoch=record.epoch
         + int(event.kind in (EventKind.CONFIG_OFF, EventKind.EPOCH_RESET)),
     )
-    return updated, _effects(
-        updated,
-        event,
-        (
-            EffectKind.PERSIST_CHECKPOINT,
-            EffectKind.MIRROR_CACHE_CLEAR,
-            EffectKind.EMIT_METRIC,
-        ),
-    )
+    kinds = (EffectKind.PERSIST_CHECKPOINT,)
+    if record.state is not HealthState.LIVE:
+        kinds += (EffectKind.MIRROR_CACHE_CLEAR, EffectKind.EMIT_METRIC)
+    return updated, _effects(updated, event, kinds)
 
 
 TRANSITION_TABLE: dict[tuple[HealthState, EventKind], Handler] = {

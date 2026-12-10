@@ -95,7 +95,7 @@ def test_restore_prunes_expired_samples(
 
 
 def test_reduced_capacity_marks_dropped_evidence_incomplete(sq_isolation: SqPaths) -> None:
-    """VER-003/004: shrinking bounds retains the suffix and fences biased rate decisions."""
+    """VER-003/004, F-001: shrinking capacity retains an evaluable suffix."""
     envelope = _envelope()
     entry = replace(envelope.records[0], samples=tuple(
         OutcomeSample(at_s, Outcome.SUCCESS) for at_s in (490.0, 492.0, 494.0, 496.0, 498.0, 500.0)
@@ -107,7 +107,7 @@ def test_reduced_capacity_marks_dropped_evidence_incomplete(sq_isolation: SqPath
     loaded = store.load(now_s=500.0)
     assert loaded is not None
     assert loaded.records[0].samples == entry.samples[2:]
-    assert loaded.records[0].window_incomplete_until_s == 792.0
+    assert loaded.records[0].window_incomplete_until_s == 0.0
     assert path.read_bytes() == before
     complete = store.load(now_s=792.0)
     assert complete is not None and complete.records[0].window_incomplete_until_s == 0.0

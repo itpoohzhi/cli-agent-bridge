@@ -140,22 +140,24 @@ def test_prune_before_capacity() -> None:
     assert state.window_incomplete_until_s == 0.0
 
 
-def test_saturated_suffix_cannot_quarantine() -> None:
-    """VER-003: an unexpired dropped success forbids a biased suffix decision."""
-    config = replace(validate_policy_config(), max_window_samples=4)
-    state = collect([SUCCESS] * 4, config, 100.0)
-    for at_s in (101.0, 102.0, 103.0, 104.0, 105.0):
-        state = record_outcome(state, FAILURE, at_s, config)
-        assert len(state.samples) == 4
-        assert state.window_incomplete_until_s >= 400.0
-        assert not should_quarantine(state, at_s, config)
-    assert state.consecutive_failures == 5  # N >= min_samples forbids fallback.
-    assert state.window_incomplete_until_s == 401.0
-    assert not should_quarantine(state, 400.999, config)
-    recovered = prune_window(state, 401.0, config)
-    assert recovered.window_incomplete_until_s == 0.0
-    assert len(recovered.samples) == 4
-    assert should_quarantine(recovered, 401.0, config)
+@pytest.mark.parametrize(("capacity", "interval", "count"), [(4, 1.0, 600), (512, 0.5, 1200)])
+def test_sustained_capacity_overflow_quarantines(
+    capacity: int, interval: float, count: int,
+) -> None:
+    """F-001: retained evidence still triggers the rate rule after saturation."""
+    config = validate_policy_config({"max_window_samples": capacity})
+    state = WindowState()
+    quarantined_after_overflow = False
+    for index in range(count):
+        at_s = index * interval
+        state = record_outcome(state, FAILURE if index % 2 else SUCCESS, at_s, config)
+        verdict = should_quarantine(state, at_s, config)
+        if index >= capacity:
+            quarantined_after_overflow |= verdict
+            assert verdict  # Alternating suffixes stay above 25% throughout overflow.
+        assert len(state.samples) <= capacity
+        assert state.window_incomplete_until_s == 0.0
+    assert quarantined_after_overflow
 
 
 def test_incomplete_window_still_allows_sparse_fallback() -> None:
@@ -164,6 +166,7 @@ def test_incomplete_window_still_allows_sparse_fallback() -> None:
     state = collect([SUCCESS] * 4, config, 100.0)
     for at_s in (101.0, 102.0, 103.0, 104.0, 105.0):
         state = record_outcome(state, FAILURE, at_s, config)
+    state = replace(state, window_incomplete_until_s=401.0)
     config = replace(config, min_samples=5, max_window_samples=5)
     assert len(state.samples) == 4
     assert state.window_incomplete_until_s > 106.0
@@ -171,13 +174,14 @@ def test_incomplete_window_still_allows_sparse_fallback() -> None:
 
 
 def test_configured_shrink_and_pair_independence() -> None:
-    """VER-003: shrinking bounds history, marks loss, and does not mutate other pairs."""
+    """VER-003: shrinking bounds history without disabling rate or mutating other pairs."""
     config = validate_policy_config()
     healthy = collect([SUCCESS] * 8, config)
     failing = collect([FAILURE] * 8, config)
     shrunk = prune_window(failing, 101.0, replace(config, max_window_samples=4))
     assert len(shrunk.samples) == 4
-    assert shrunk.window_incomplete_until_s == 400.0
+    assert shrunk.window_incomplete_until_s == 0.0
+    assert should_quarantine(shrunk, 101.0, replace(config, max_window_samples=4))
     assert shrunk.consecutive_failures == 8
     assert len(failing.samples) == len(healthy.samples) == 8
     assert not should_quarantine(healthy, 101.0, config)

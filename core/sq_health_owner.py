@@ -229,11 +229,14 @@ class PairHealthOwner:
                 raise PolicyValidationError(
                     "max_pairs: ёмкость меньше числа защищённых пар"
                 )
+            previous = self._config
             self._config = validated
             self._epoch = new_epoch
+            # Expansion may expose history already pruned under the previous horizon.
+            incomplete_until = at_s + validated.window_s if validated.window_s > previous.window_s else 0.0
             effects: list[Effect] = []
             for pair, record in self._records.items():
-                if not validated.enabled:
+                if not validated.enabled and (previous.enabled or record.state is not HealthState.LIVE):
                     record, emitted = transition(
                         record,
                         TransitionEvent(EventKind.CONFIG_OFF, at_s, record.epoch),
@@ -244,7 +247,7 @@ class PairHealthOwner:
                     WindowState(
                         record.samples,
                         record.consecutive_failures,
-                        record.window_incomplete_until_s,
+                        max(record.window_incomplete_until_s, incomplete_until),
                     ),
                     at_s,
                     validated,

@@ -5,6 +5,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -140,17 +141,20 @@ class HeldProbe:
 def test_probe_at_expiry_and_traffic_recovery(
     runtime: SlidingQuarantineRuntime,
     sq_clock: FakeClock,
-    sq_isolation: SqPaths,
     traffic_offset: float | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """VER-007: expiry protects a lease; successful traffic fences its completion."""
+    """VER-007, F-009: traffic at/after expiry preserves an active probe lease."""
     until = quarantine(runtime, sq_clock)
+    monkeypatch.setattr("core.sq_composition.time", SimpleNamespace(time=sq_clock))
+    sq_clock.advance(until - 1 - sq_clock())
     probe = HeldProbe()
     runtime.register_transport(PAIR.transport_id, "other", probe)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(runtime.tick, until - 1)
+        future = pool.submit(runtime.tick)
         try:
             assert probe.entered.wait(1)
+            sq_clock.advance(1 + (traffic_offset or 0.0))
             assert record(runtime).state is HealthState.PROBING
             assert not runtime.decide_route(
                 PAIR.model_id, PAIR.transport_id, until
@@ -158,18 +162,15 @@ def test_probe_at_expiry_and_traffic_recovery(
             assert record(runtime).state is HealthState.PROBING
             if traffic_offset is not None:
                 runtime.record_outcome(PAIR, Outcome.SUCCESS, until + traffic_offset)
-                assert record(runtime).state is HealthState.LIVE
-                assert probe.target is not None and probe.target.cancel_event.is_set()
-                assert_durable_live(sq_isolation, until + traffic_offset)
+                assert record(runtime).state is HealthState.PROBING
+                assert probe.target is not None and not probe.target.cancel_event.is_set()
         finally:
             probe.release.set()
         future.result(timeout=1)
     assert not runtime.scheduler.active_leases()
-    if traffic_offset is not None:
-        assert record(runtime).state is HealthState.LIVE
-    else:
-        # A completed failed probe slides TTL; only the physical lease deferred expiry.
-        assert record(runtime).state is HealthState.QUARANTINED
+    # A completed failed probe slides TTL; only the physical lease deferred expiry.
+    assert record(runtime).state is HealthState.QUARANTINED
+    assert record(runtime).quarantine_until_s > until
 
 
 def test_stale_generation_after_recovery_and_requarantine(
@@ -183,7 +184,10 @@ def test_stale_generation_after_recovery_and_requarantine(
         PAIR, until - 1, old.epoch, old.recovery_generation
     )
     assert acquired.state is HealthState.PROBING
-    runtime.record_outcome(PAIR, Outcome.SUCCESS, until)
+    recovered, _ = runtime.owner.apply_probe_result(
+        ProbeResult(PAIR, old.epoch, Outcome.SUCCESS, until), old.recovery_generation
+    )
+    assert recovered.state is HealthState.LIVE
     runtime.record_outcome(PAIR, Outcome.FAIL_429, until + 1)
     current = record(runtime)
     assert current.state is HealthState.QUARANTINED and current.epoch == old.epoch

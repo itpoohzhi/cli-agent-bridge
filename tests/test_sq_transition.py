@@ -35,16 +35,13 @@ def test_exhaustive_table() -> None:
         assert transition(record, event, CONFIG) == (result, effects)
         assert record == PairHealthRecord(PAIR, state=state)
 
-
 @pytest.mark.parametrize("state,kind", list(product(HealthState, EventKind)))
 @pytest.mark.parametrize("epoch", [6, 8])
 def test_stale_epoch(state: HealthState, kind: EventKind, epoch: int) -> None:
     """Любая несовпадающая эпоха блокирует даже сброс и административные события."""
     record = PairHealthRecord(PAIR, state=state, epoch=7)
     result, effects = transition(record, TransitionEvent(kind, 10.0, epoch=epoch), CONFIG)
-    assert result is record
-    assert effects == ()
-
+    assert result is record and effects == ()
 
 def test_sliding_deadline_and_recovery() -> None:
     """Четвёртая ошибка закрывает пару; новая ошибка сдвигает срок, успех пробы открывает."""
@@ -72,7 +69,6 @@ def test_sliding_deadline_and_recovery() -> None:
     assert record.quarantine_until_s == 0.0
     assert tuple(effect.kind for effect in effects) == CLEAR_EFFECTS
 
-
 @pytest.mark.parametrize("state", [HealthState.QUARANTINED, HealthState.PROBING])
 @pytest.mark.parametrize("retry,deadline", [(None, 400.0), (600.0, 700.0), (0.0, 400.0)])
 def test_failure_never_shortens_deadline(
@@ -88,7 +84,6 @@ def test_failure_never_shortens_deadline(
     assert all(effect.pair == PAIR and effect.at_s == 100.0 for effect in effects)
     result, _ = transition(result, replace(event, at_s=50.0), CONFIG)
     assert result.quarantine_until_s == deadline
-
 
 @pytest.mark.parametrize("state", [HealthState.QUARANTINED, HealthState.PROBING])
 @pytest.mark.parametrize("outcome", list(Outcome))
@@ -112,7 +107,6 @@ def test_probe_results(state: HealthState, outcome: Outcome) -> None:
         extra = (EffectKind.EMIT_METRIC,) if state is HealthState.PROBING else ()
         assert tuple(effect.kind for effect in effects) == SET_EFFECTS + extra
 
-
 @pytest.mark.parametrize("at_s,due", [(149.0, False), (150.0, True), (200.0, True)])
 def test_probe_interval(at_s: float, due: bool) -> None:
     """Интервал пробы проверяется включительно и не меняет запись."""
@@ -128,7 +122,6 @@ def test_probe_interval(at_s: float, due: bool) -> None:
     assert result is record
     assert effects[0].kind is EffectKind.SCHEDULE_PROBE
 
-
 def test_probe_lease_and_noops() -> None:
     """Аренда запускает пробу; лишние события не прерывают её и не открывают пару."""
     record = PairHealthRecord(PAIR, state=HealthState.QUARANTINED,
@@ -140,14 +133,12 @@ def test_probe_lease_and_noops() -> None:
     record, effects = transition(record, TransitionEvent(EventKind.PROBE_LEASE_ACQUIRED, 20.0),
                                  CONFIG)
     assert record.state is HealthState.PROBING
-    assert record.last_probe_at_s == 20.0
-    assert record.version == 1
+    assert record.last_probe_at_s == 20.0 and record.version == 1
     assert effects == ()
     for kind in (EventKind.PROBE_DUE, EventKind.PROBE_LEASE_ACQUIRED):
         result, effects = transition(record, TransitionEvent(kind, 30.0), CONFIG)
         assert result is record
         assert effects == ()
-
 
 @pytest.mark.parametrize("state", list(HealthState))
 @pytest.mark.parametrize("kind", [EventKind.MANUAL_UNBAN, EventKind.CONFIG_OFF, EventKind.EPOCH_RESET])
@@ -162,8 +153,8 @@ def test_resets(state: HealthState, kind: EventKind) -> None:
     assert result.epoch == 7 + int(kind is not EventKind.MANUAL_UNBAN)
     assert result.version == 1
     assert result.recovery_generation == 1
-    assert tuple(effect.kind for effect in effects) == CLEAR_EFFECTS
-
+    expected = (EffectKind.PERSIST_CHECKPOINT,) if state is HealthState.LIVE else CLEAR_EFFECTS
+    assert tuple(effect.kind for effect in effects) == expected
 
 def test_success_versions_and_immutability() -> None:
     """Успех сбрасывает серию и пополняет историю; пустая проба ничего не меняет."""
@@ -185,7 +176,6 @@ def test_success_versions_and_immutability() -> None:
         setattr(record, "epoch", 10)
     with pytest.raises(FrozenInstanceError):
         setattr(event, "at_s", 20.0)
-
 
 def test_random_100k_invariants() -> None:
     """Сто тысяч воспроизводимых событий сохраняют инварианты быстрее двух секунд."""
@@ -219,21 +209,18 @@ def test_random_100k_invariants() -> None:
     assert visited == set(HealthState)
     assert elapsed < 2.0, f"100 000 событий: {elapsed:.3f} с"
 
-
 @pytest.mark.parametrize("state", tuple(HealthState))
 @pytest.mark.parametrize("at_s", (299.999, 300.0, 300.001))
 @pytest.mark.parametrize("kind", (EventKind.QUARANTINE_EXPIRED, EventKind.TRAFFIC_SUCCESS))
 def test_expiry_matrix(state: HealthState, at_s: float, kind: EventKind) -> None:
-    """VER-007: expiry protects a physical probe; eligible success recovers either ban."""
+    """VER-007: expiry protects a physical probe; eligible success recovers only QUARANTINED."""
     record = PairHealthRecord(
         PAIR, state=state, consecutive_failures=3, version=8, recovery_generation=2,
         quarantine_until_s=0.0 if state is HealthState.LIVE else 300.0,
         samples=(OutcomeSample(10.0, Outcome.FAIL_503),), window_incomplete_until_s=310.0,
     )
     result, effects = transition(record, TransitionEvent(kind, at_s), CONFIG)
-    recover = state is not HealthState.LIVE and at_s >= 300.0 and (
-        kind is EventKind.TRAFFIC_SUCCESS or state is HealthState.QUARANTINED
-    )
+    recover = state is HealthState.QUARANTINED and at_s >= 300.0
     if recover:
         assert (result.state, result.quarantine_until_s) == (HealthState.LIVE, 0.0)
         assert (result.samples, result.consecutive_failures, result.window_incomplete_until_s) == (
@@ -249,7 +236,6 @@ def test_expiry_matrix(state: HealthState, at_s: float, kind: EventKind) -> None
         assert result.samples[-1] == OutcomeSample(at_s, Outcome.SUCCESS)
         assert tuple(effect.kind for effect in effects) == (EffectKind.PERSIST_CHECKPOINT,)
 
-
 @pytest.mark.parametrize("kind", (EventKind.PROBE_LEASE_ACQUIRED, EventKind.PROBE_RESULT))
 @pytest.mark.parametrize("generation", (None, 0, 1, 3))
 def test_stale_recovery_generation(kind: EventKind, generation: int | None) -> None:
@@ -263,7 +249,6 @@ def test_stale_recovery_generation(kind: EventKind, generation: int | None) -> N
     assert current.state is (HealthState.PROBING if kind is EventKind.PROBE_LEASE_ACQUIRED
                              else HealthState.QUARANTINED)
     assert current.version == 1
-
 
 def test_sparse_streak_and_old_result_after_requarantine() -> None:
     """VER-001/007: sparse failures retain the fallback, recovery fences an old probe."""
@@ -293,3 +278,18 @@ def test_sparse_streak_and_old_result_after_requarantine() -> None:
     ), CONFIG)
     assert recovered.state is HealthState.LIVE and recovered.recovery_generation == 2
     assert tuple(effect.kind for effect in effects) == CLEAR_EFFECTS
+
+def test_traffic_success_preserves_expired_probe_lease() -> None:
+    """F-009: late traffic cannot invalidate the active probe's failure result."""
+    record = PairHealthRecord(PAIR, state=HealthState.QUARANTINED,
+                              quarantine_until_s=300.0, recovery_generation=2)
+    record, _ = transition(record, TransitionEvent(
+        EventKind.PROBE_LEASE_ACQUIRED, 300.0, recovery_generation=2,
+    ), CONFIG)
+    assert record.state is HealthState.PROBING
+    record, _ = transition(record, TransitionEvent(EventKind.TRAFFIC_SUCCESS, 301.0), CONFIG)
+    assert record.state is HealthState.PROBING and record.recovery_generation == 2
+    record, _ = transition(record, TransitionEvent(
+        EventKind.PROBE_RESULT, 302.0, outcome=Outcome.FAIL_429, recovery_generation=2,
+    ), CONFIG)
+    assert record.state is HealthState.QUARANTINED and record.quarantine_until_s == 602.0
