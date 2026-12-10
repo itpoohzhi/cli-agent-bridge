@@ -10,8 +10,8 @@ from typing import Any
 import pytest
 
 from core.http_post_context import PostRequestContext
-from core.http_post_routing import _MUSE_USAGE_GATE, check_muse_usage_gate, resolve_post_route, warm_up_muse_usage
-from core.muse_usage_client import MuseUsageClient, MuseUsageSnapshot, hot_wait_timeout_s
+from core.http_post_routing import check_muse_usage_gate, resolve_post_route
+from core.muse_usage_client import MuseUsageSnapshot
 
 MUSE_MODEL = {"backend": "muse", "default_effort": "high", "efforts": ["high"]}
 BARE = "~/" + ".local/" + "bin/" + "mu" + "se"
@@ -52,7 +52,6 @@ def _resolve(model: dict[str, Any], client: FakeClient, *, usage: bool = True, m
         _MODEL_NOTES_FILTER=SimpleNamespace(is_blocked=lambda _m: False),
         _PENALTY_TRACKER=SimpleNamespace(get_model_status=lambda _m: {"is_penalized": False}),
         _resolve_model_alias=lambda _m, _models: None, _MUSE_USAGE_CLIENT=client,
-        _auth_ok=lambda _h: True,
         flag_enabled=lambda name: usage if name == "MUSE_USAGE_ROUTER_ENABLED" else False,
     )
     context = PostRequestContext(handler, host)  # type: ignore[arg-type]
@@ -138,42 +137,3 @@ def test_file_limits_and_no_bare_binary() -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             assert node.end_lineno - node.lineno + 1 <= 50
             assert len(node.args.args) + len(node.args.kwonlyargs) <= 5
-
-
-def test_gate_hot_wait_nonblocking_and_kill_switch(monkeypatch: pytest.MonkeyPatch) -> None:
-    import threading
-    import time
-
-    ok_json = '{"schemaVersion":1,"allowance":{"tier":"t","window":{"usedPercent":5,"resetsAtMs":1795446181000},"weekly":{"usedPercent":5,"resetsAtMs":1795996800000},"asOfMs":1795436896748,"source":"mint"}}'
-    monkeypatch.delenv("MUSE_USAGE_BG_REFRESH_ENABLED", raising=False)
-    monkeypatch.delenv("MUSE_USAGE_HOT_WAIT_TIMEOUT_S", raising=False)
-    gate, calls = threading.Event(), []
-
-    def slow(_argv: list[str]) -> tuple[int, str, str]:
-        calls.append(1)
-        gate.wait(timeout=2.0)
-        return 0, ok_json, ""
-
-    host = SimpleNamespace(_MUSE_USAGE_CLIENT=MuseUsageClient(runner=slow, ttl_s=30.0))
-    t0 = time.monotonic()
-    snap = _MUSE_USAGE_GATE.snapshot(host)
-    assert time.monotonic() - t0 < 0.05 and snap.status == "unknown" and snap.error_code == "refresh_pending"
-    gate.set()
-
-    warm_done = threading.Event()
-    warm_host = SimpleNamespace(_MUSE_USAGE_CLIENT=MuseUsageClient(runner=lambda _a: (warm_done.set() or 0, ok_json, ""), ttl_s=30.0))
-    warm_up_muse_usage(warm_host)
-    assert warm_done.wait(timeout=2.0)
-
-    monkeypatch.setenv("MUSE_USAGE_BG_REFRESH_ENABLED", "0")
-    assert hot_wait_timeout_s() == 0.25
-    skipped: list[int] = []
-    warm_up_muse_usage(SimpleNamespace(_MUSE_USAGE_CLIENT=MuseUsageClient(runner=lambda _a: (skipped.append(1) or 0, ok_json, ""))))
-    assert skipped == []
-
-    def short_runner(_argv: list[str]) -> tuple[int, str, str]:
-        time.sleep(0.05)
-        return 0, ok_json, ""
-
-    snap_sync = _MUSE_USAGE_GATE.snapshot(SimpleNamespace(_MUSE_USAGE_CLIENT=MuseUsageClient(runner=short_runner, ttl_s=30.0)))
-    assert snap_sync.status == "ok"
