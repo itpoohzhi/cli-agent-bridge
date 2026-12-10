@@ -1,0 +1,106 @@
+manifest_version: 1
+provider_id: stepfun-plan
+kind: passthrough
+enabled: true
+required: false
+priority: 10
+routing:
+  weight: 100
+owned_by: stepfun-plan
+
+failover:
+  statuses: [401, 402, 403, 429, 503]
+  error_types: [permission_error, credit_exhausted, payment_required, rate_limit_error, authentication_error]
+  message_markers: [credit, quota, payment, insufficient, 'rate limit', balance]
+  pool: stepfun-plan
+  pool_label: 'StepFun Step Plan'
+
+transport:
+  bridge:
+    base_url: http://127.0.0.1:10830/step-plan/v1
+  direct:
+    type: http
+    http:
+      base_url: http://127.0.0.1:10830/step-plan/v1
+      path: /chat/completions
+      api_key_ref:
+        fallback_file: ~/.config/opencode/stepfun-plan.key
+      stream: true
+      response:
+        field: 'choices[0].message.content'
+
+allow_base_url:
+  - scheme: http
+    host: 127.0.0.1
+    port: 10830
+    path_prefix: /step-plan
+
+limits:
+  # GET /step_plan/v1/rate_limits вернул 404; заголовки лимитов отсутствуют.
+  # Консервативный лимит: 4 bridge + 3 DSH через bridge + 3 OpenCode/резерв = 10.
+  # timeout_s=900 согласован с neuralwatt и limits.json.
+  max_concurrent: 10
+  quota_group: stepfun-plan
+  timeout_s: 900
+
+discovery:
+  method: static
+  static: [step-5, step-5-preview, step-3.7-flash, step-3.5-flash-2603, step-3.5-flash]
+
+family_rule:
+  type: exact_map
+  exact_map:
+    step-5: StepFun
+    step-5-preview: StepFun
+    step-3.7-flash: StepFun
+    step-3.5-flash-2603: StepFun
+    step-3.5-flash: StepFun
+
+models_overrides:
+  step-5:
+    name: Step 5 (StepFun Step Plan)
+    efforts: ['off', low, medium, high, max]
+    default_effort: high
+    context_window: 1024000
+    max_tokens: 128000
+    input: [text]
+    images: {cli_registry: explicit_supported, status: unverified, method: null, proof: null}
+  step-5-preview:
+    name: Step 5 Preview (StepFun Step Plan)
+    efforts: ['off', low, medium, high]
+    default_effort: high
+    context_window: 1024000
+    max_tokens: 64000
+    input: [text]
+    images: {cli_registry: explicit_supported, status: unverified, method: null, proof: null}
+  step-3.7-flash:
+    name: Step 3.7 Flash (StepFun Step Plan)
+    efforts: ['off', low, medium, high]
+    default_effort: high
+    context_window: 262144
+    max_tokens: 65536
+    input: [text]
+    images: {cli_registry: explicit_supported, status: unverified, method: null, proof: null}
+  step-3.5-flash-2603:
+    name: Step 3.5 Flash 2603 (StepFun Step Plan)
+    efforts: ['off', low, medium, high]
+    default_effort: high
+    context_window: 262144
+    max_tokens: 65536
+    input: [text]
+    images: {cli_registry: explicit_unsupported, status: unsupported, method: null, proof: null}
+  step-3.5-flash:
+    name: Step 3.5 Flash (StepFun Step Plan)
+    efforts: ['off', low, medium, high]
+    default_effort: high
+    context_window: 262144
+    max_tokens: 65536
+    input: [text]
+    images: {cli_registry: explicit_unsupported, status: unsupported, method: null, proof: null}
+
+params:
+  effort_field: reasoning_effort
+  effort_map:
+    'off': {reasoning_effort: none}
+  adaptive_whitelist: [reasoning_effort, temperature, top_p]
+  strip_always: [thinking]

@@ -1,11 +1,11 @@
 {
-  "compiled_at": "2026-12-10T11:46:26+0300",
+  "compiled_at": "2026-12-10T18:12:48+0300",
   "compiler_version": 1,
-  "fleet_sha256": "1a9151f8cc9a336361295c797b17416ecf2f2825001771d8b138053df832e3ee",
+  "fleet_sha256": "855ab8b16dd69ead9779ba4dea379a56f7d251a1a24a28862faecc0f724a0a7c",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
-      "_fleet.yaml": "44082d576bdfb5d2ba374c0560c14b9bdd3c8bd4d66749c3edaea6a8f3ccc333",
+      "_fleet.yaml": "bcf7e064d83b2df00781d129fcbfb59b580d59206171a69b8b7b1542dc17ad0d",
       "agy.yaml": "d51eab08379ead15e9761dcca5d7c7d76ed0d28f27f6f5e6ef70f52dc17da8dc",
       "claude-p-bridge-http.yaml": "86f7b8213391cc6f2def54ed12a840b64dc879309579f8b2056750eb2468fc69",
       "claude-p.yaml": "2750b4b51e153a3d87049a08299388a48f781da630096cd08a5b1219e4d0164a",
@@ -32,9 +32,10 @@
       "opencode-go.yaml": "4a13fc284365591e4db0195da784c029d65374d85c8482c7f3f14545195687e8",
       "opencode-resident.yaml": "8453a5d1911744e0b15096215fc3dbf9d9415f33d1b948a6d0672e24c29295c7",
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
-      "qoder-acp.yaml": "7f6bd8ca259b56c98a0841ea3f8d833d9a64f3d3689dd474be6f190863736335"
+      "qoder-acp.yaml": "09742c647f173a20bc454e3e2b597af10b760f09c1e0653f1330bb756f059879",
+      "stepfun-plan.yaml": "28d11b1449f64786e8c9bdc2b459c085eb636d065ebd1c897496be616cf705ba"
     },
-    "manifests_sha256": "5f42c2bddb5304b5951b0cff49f356126c9cd5a791a6912690d3af9d629720fd"
+    "manifests_sha256": "edd81f8a906347fb6e48d7b1c8eb2a763854c1c7c4ed1a7d9ef49891fb15b535"
   },
   "models": {
     "beam-free": {
@@ -677,8 +678,47 @@
       "quota_group": "dashscope-intl",
       "status": "quarantine"
     },
+    "step-3.5-flash": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "StepFun",
+      "family_source": "exact_map",
+      "history": [],
+      "in_fleet": true,
+      "provider": "stepfun-plan",
+      "quorum_eligible": false,
+      "quota_group": "stepfun-plan",
+      "status": "quarantine"
+    },
+    "step-3.5-flash-2603": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "StepFun",
+      "family_source": "exact_map",
+      "history": [],
+      "in_fleet": true,
+      "provider": "stepfun-plan",
+      "quorum_eligible": false,
+      "quota_group": "stepfun-plan",
+      "status": "quarantine"
+    },
+    "step-3.7-flash": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "StepFun",
+      "family_source": "exact_map",
+      "history": [],
+      "in_fleet": true,
+      "provider": "stepfun-plan",
+      "quorum_eligible": false,
+      "quota_group": "stepfun-plan",
+      "status": "quarantine"
+    },
     "step-5": {
       "alternates": [
+        {
+          "provider": "qoder-acp"
+        },
         {
           "provider": "opencode-go-step"
         }
@@ -688,9 +728,21 @@
       "family_source": "exact_map",
       "history": [],
       "in_fleet": true,
-      "provider": "qoder-acp",
+      "provider": "stepfun-plan",
       "quorum_eligible": false,
-      "quota_group": "qoder",
+      "quota_group": "stepfun-plan",
+      "status": "quarantine"
+    },
+    "step-5-preview": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "StepFun",
+      "family_source": "exact_map",
+      "history": [],
+      "in_fleet": true,
+      "provider": "stepfun-plan",
+      "quorum_eligible": false,
+      "quota_group": "stepfun-plan",
       "status": "quarantine"
     },
     "subq-savant-1.4-free": {
@@ -1408,6 +1460,36 @@
       "max_concurrent": 20,
       "quota_group": "qoder",
       "timeout_s": 300
+    },
+    "stepfun-plan": {
+      "allow_base_url": [
+        {
+          "host": "127.0.0.1",
+          "path_prefix": "/step-plan",
+          "port": 10830,
+          "scheme": "http"
+        }
+      ],
+      "bridge": true,
+      "direct": {
+        "http": {
+          "api_key_ref": {
+            "fallback_file": "~/.config/opencode/stepfun-plan.key"
+          },
+          "base_url": "http://127.0.0.1:10830/step-plan/v1",
+          "path": "/chat/completions",
+          "response": {
+            "field": "choices[0].message.content"
+          },
+          "stream": true
+        },
+        "type": "http"
+      },
+      "enabled": true,
+      "kind": "passthrough",
+      "max_concurrent": 10,
+      "quota_group": "stepfun-plan",
+      "timeout_s": 900
     }
   },
   "rejected": {},

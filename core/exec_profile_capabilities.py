@@ -55,6 +55,7 @@ _HTTP_PROTOCOLS: Final[tuple[str, ...]] = (
     "gigachat_gopro_openai",
     "cloudru",
     "opencode-go",
+    "stepfun-plan",
 )
 _UNSUPPORTED: Final[tuple[BackendExecCapabilities, ...]] = (
     *(_unsupported("stdio_resident", protocol) for protocol in _CLI_PROTOCOLS),

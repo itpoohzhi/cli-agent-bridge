@@ -38,6 +38,7 @@ models_overrides:
     input: [text]
   step-5:
     name: Step 5 (Qoder ACP)
+    route_weight: 0
     efforts: ['off', low, medium, high, max]
     default_effort: high
     context_window: 1048576
