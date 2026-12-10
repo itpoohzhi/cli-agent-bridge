@@ -638,7 +638,7 @@ def facade(monkeypatch, tmp_path):
             conn.request(
                 method,
                 path,
-                body=json.dumps(body or {"model": "gemini-4-argon"})
+                body=json.dumps(body or {"model": "gemini-4-neon"})
                 if method == "POST"
                 else None,
                 headers=headers,
@@ -1186,7 +1186,7 @@ def test_interactive_request_not_starved_by_background_subagents(facade):
         assert (snap["active_total"], snap["active_background"]) == (6, 6)
         # Интерактивный запрос из DSH (без subagent_id) — сразу 200, без 503.
         # Фасадный HTTP-запрос занимает зарезервированный интерактивный слот, обходя очередь фоновых.
-        status, _, _ = facade.call({"model": "gemini-4-argon"})
+        status, _, _ = facade.call({"model": "gemini-4-neon"})
         assert status == 200
     finally:
         release_upstream.set()
@@ -1224,7 +1224,7 @@ def test_bounded_queue_timeout_and_sse_keepalive(facade):
         assert snap["waiting_interactive"] == 0 and snap["active_total"] == 1
         mgr.release_slot(is_interactive=False)
         # После таймаута очереди мост здоров: интерактивный HTTP-запрос — 200.
-        status, _, _ = facade.call({"model": "gemini-4-argon"})
+        status, _, _ = facade.call({"model": "gemini-4-neon"})
         assert status == 200
     finally:
         if mgr.snapshot()["active_total"]:
@@ -1249,7 +1249,7 @@ def test_graceful_drain_headers_and_rejection(facade):
 
     # HTTP-уровень: настоящий Handler при shutdown — 503 + Retry-After + X-Bridge-Draining.
     facade.monkeypatch.setattr(server, "_shutting_down", True)
-    status, headers, body = facade.call({"model": "gemini-4-argon"})
+    status, headers, body = facade.call({"model": "gemini-4-neon"})
     assert status == 503
     assert headers["x-bridge-draining"] in ("1", "true")
     assert headers["retry-after"] == "5"  # дефолт интерактивного клиента
@@ -1257,7 +1257,7 @@ def test_graceful_drain_headers_and_rejection(facade):
     assert facade.state.hits == 0  # upstream не вызывался
     # При переопределении BRIDGE_RETRY_AFTER_S через env заголовок меняется соответственно:
     facade.monkeypatch.setenv("BRIDGE_RETRY_AFTER_S", "3")
-    status, headers, _ = facade.call({"model": "gemini-4-argon"})
+    status, headers, _ = facade.call({"model": "gemini-4-neon"})
     assert status == 503
     assert headers["retry-after"] == "3"
     assert headers["x-bridge-draining"] in ("1", "true")
@@ -1304,7 +1304,7 @@ def test_stream_drain_after_keepalive_frames_sse_error(facade):
         conn.request(
             "POST",
             "/v1/chat/completions",
-            body=json.dumps({"model": "gemini-4-argon", "stream": True}),
+            body=json.dumps({"model": "gemini-4-neon", "stream": True}),
             headers={
                 "Authorization": "Bearer hub-test-key",
                 "Content-Type": "application/json",
@@ -1331,7 +1331,7 @@ def test_malformed_env_resilience(facade):
     facade.monkeypatch.setenv("BRIDGE_RETRY_AFTER_S", "not_a_number")
     facade.monkeypatch.setenv("BRIDGE_RESERVED_INTERACTIVE_SLOTS", "-5")
     facade.monkeypatch.setenv("BRIDGE_KEEPALIVE_INTERVAL_S", "nan")
-    status, _, _ = facade.call({"model": "gemini-4-argon"})
+    status, _, _ = facade.call({"model": "gemini-4-neon"})
     assert status == 200
 
 
@@ -1406,7 +1406,7 @@ def test_http_sse_streaming_with_keepalive_no_duplicate_headers(facade):
 
     conn = http.client.HTTPConnection("127.0.0.1", facade.port, timeout=5)
     try:
-        body = json.dumps({"model": "gemini-4-argon", "stream": True})
+        body = json.dumps({"model": "gemini-4-neon", "stream": True})
         headers = {"Authorization": "Bearer hub-test-key", "Content-Type": "application/json"}
         conn.request("POST", "/v1/chat/completions", body=body, headers=headers)
         # Ждем отправки keepalive

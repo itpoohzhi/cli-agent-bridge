@@ -20,6 +20,7 @@ from core.child_registry import own_registered_pgids
 from core.proc_groups import (
     _ChildGroup, child_process_groups, spawn_registered, terminate_proc_groups_parallel,
 )
+from core.session_plane.zc_env_guard import sweep_orphan_zc_slots
 from core.stdio_resident.claude_standby_adapter import shutdown_claude_standby_pool
 from core.stdio_resident.claude_thinking_rewriter import shutdown_rewriter
 from core.stdio_resident.codex_standby_adapter import shutdown_codex_standby_pool
@@ -122,9 +123,14 @@ def shutdown_hub_children(
 
 
 def reap_hub_startup_artifacts() -> int:
-    """Стартовая уборка осиротевших `turn-*` песочниц после краша хаба (best-effort)."""
+    """Стартовая уборка осиротевших `turn-*` и `zc-*` песочниц после краша хаба (best-effort)."""
+    swept = 0
     try:
-        return sweep_orphan_sandboxes(tempfile.gettempdir())
+        swept += sweep_orphan_sandboxes(tempfile.gettempdir())
     except Exception as exc:  # noqa: BLE001
         _LOGGER.warning("hub startup artifact sweep failed err=%s", type(exc).__name__)
-        return 0
+    try:
+        swept += sweep_orphan_zc_slots()
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.warning("hub startup zc-slots sweep failed err=%s", type(exc).__name__)
+    return swept

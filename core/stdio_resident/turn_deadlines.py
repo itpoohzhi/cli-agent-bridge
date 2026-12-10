@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
+from core.first_progress_policy import FirstProgressSnapshot
 from core.runtime_env import ConfigError, env_bool
 from core.stdio_resident.config import StdioPoolConfig
 from core.stdio_resident.runtime_types import TurnTimeoutError as _BaseTurnTimeoutError
@@ -68,6 +69,8 @@ class _TurnDeadlines:
         return None
 
     def record_useful(self, now: float, kind: ActivityKind = ActivityKind.CONTENT) -> None:
+        if kind == ActivityKind.KEEPALIVE:
+            return
         if (policy := self._sync_policy(now)) is not None:
             self.idle_deadline = policy.record(kind)
             if kind in (ActivityKind.CONTENT, ActivityKind.REASONING, ActivityKind.TOOL_CALLS):
@@ -75,7 +78,10 @@ class _TurnDeadlines:
             return
         self.has_progress = True
         if now < self.safety_deadline:
-            self.idle_deadline = max(self.idle_deadline, min(self.safety_deadline, now + self.idle_s))
+            self.idle_deadline = max(
+                self.idle_deadline,
+                min(self.safety_deadline, now + self.idle_s),
+            )
 
     def next_timeout(self, now: float) -> float:
         if (policy := self._sync_policy(now)) is not None:
@@ -84,7 +90,10 @@ class _TurnDeadlines:
             return policy.remaining()
         if now >= self.safety_deadline:
             raise TurnTimeoutError("safety_cap", "turn safety cap exceeded")
-        active = min(self.idle_deadline if self.has_progress else self.first_progress_deadline, self.safety_deadline)
+        active = min(
+            self.idle_deadline if self.has_progress else self.first_progress_deadline,
+            self.safety_deadline,
+        )
         if now >= active:
             kind = "idle" if self.has_progress else "first_progress"
             raise TurnTimeoutError(kind, f"resident process {kind} timeout exceeded")
@@ -97,7 +106,10 @@ class _TurnDeadlines:
                 return TurnTimeoutError("safety_cap", "turn safety cap exceeded")
             if reason == "idle_timeout" or (reason is None and self.has_progress):
                 return TurnTimeoutError("idle", "resident process idle timeout exceeded")
-            return TurnTimeoutError("first_progress", "resident process first_progress timeout exceeded")
+            return TurnTimeoutError(
+                "first_progress",
+                "resident process first_progress timeout exceeded",
+            )
         active = self.idle_deadline if self.has_progress else self.first_progress_deadline
         if now >= self.safety_deadline or self.safety_deadline <= active:
             return TurnTimeoutError("safety_cap", "turn safety cap exceeded")
@@ -115,8 +127,23 @@ def _parse_pos_float(value: object) -> float | None:
     return parsed if math.isfinite(parsed) and parsed > 0.0 else None
 
 
+def _trusted_first_progress_override(ctx: Mapping[str, Any]) -> float | None:
+    snap = ctx.get("first_progress_snapshot")
+    if (
+        isinstance(snap, FirstProgressSnapshot)
+        and snap.enabled
+        and snap.header_override_s is not None
+    ):
+        return _parse_pos_float(snap.header_override_s)
+    return None
+
+
 def _pick_timeout(
-    ctx: Mapping[str, Any], cfg: object, names: tuple[str, ...], env_key: str, env: Mapping[str, str]
+    ctx: Mapping[str, Any],
+    cfg: object,
+    names: tuple[str, ...],
+    env_key: str,
+    env: Mapping[str, str],
 ) -> float | None:
     for name in names:
         if (val := _parse_pos_float(ctx.get(name))) is not None:
@@ -168,7 +195,9 @@ def _parse_strict_total_timeout(ctx: Mapping[str, Any], cfg: object) -> tuple[fl
     return None, False
 
 
-def _pick_legacy_idle_timeout(ctx: Mapping[str, Any], cfg: object, env: Mapping[str, str]) -> float | None:
+def _pick_legacy_idle_timeout(
+    ctx: Mapping[str, Any], cfg: object, env: Mapping[str, str]
+) -> float | None:
     if (val := _parse_pos_float(ctx.get("turn_idle_timeout_s"))) is not None:
         return val
     if (val := _parse_pos_float(ctx.get("idle_timeout_s"))) is not None:
@@ -194,9 +223,21 @@ def _resolve_deadlines(
     if not ladder.enabled:
         idle_s = _pick_legacy_idle_timeout(ctx, cfg, env)
         idle_val = DEFAULT_TURN_IDLE_TIMEOUT_S if idle_s is None else idle_s
-        first_raw = _pick_timeout(ctx, cfg, ("first_progress_timeout_s", "turn_first_progress_timeout_s"), "BRIDGE_STDIO_FIRST_PROGRESS_TIMEOUT_S", env)
+        first_raw = _pick_timeout(
+            ctx,
+            cfg,
+            ("first_progress_timeout_s", "turn_first_progress_timeout_s"),
+            "BRIDGE_STDIO_FIRST_PROGRESS_TIMEOUT_S",
+            env,
+        )
         first_base = DEFAULT_FIRST_PROGRESS_TIMEOUT_S if first_raw is None else first_raw
-        cap_raw = _pick_timeout(ctx, cfg, ("safety_cap_s", "turn_safety_cap_s"), "BRIDGE_STDIO_SAFETY_CAP_S", env)
+        cap_raw = _pick_timeout(
+            ctx,
+            cfg,
+            ("safety_cap_s", "turn_safety_cap_s"),
+            "BRIDGE_STDIO_SAFETY_CAP_S",
+            env,
+        )
         if cap_raw is not None:
             cap_val = min(cap_raw, explicit_total) if explicit_total is not None else cap_raw
         elif explicit_total is not None:
@@ -204,11 +245,25 @@ def _resolve_deadlines(
         else:
             cap_val = max(DEFAULT_SAFETY_CAP_S, idle_val, first_base)
         first_val = min(first_base, cap_val)
+        if (trusted_ov := _trusted_first_progress_override(ctx)) is not None:
+            first_val = min(trusted_ov, cap_val)
         eff_idle = min(idle_val, cap_val)
         safety_dl = now + cap_val
-        return _TurnDeadlines(eff_idle, safety_dl, min(safety_dl, now + first_val), min(safety_dl, now + eff_idle))
+        return _TurnDeadlines(
+            eff_idle,
+            safety_dl,
+            min(safety_dl, now + first_val),
+            min(safety_dl, now + eff_idle),
+        )
 
-    idle_ov = _pick_ladder_override(ctx, cfg, ("turn_idle_timeout_s",), "BRIDGE_STDIO_TURN_IDLE_TIMEOUT_S", env, _DEFAULT_POOL_TURN_IDLE_S)
+    idle_ov = _pick_ladder_override(
+        ctx,
+        cfg,
+        ("turn_idle_timeout_s",),
+        "BRIDGE_STDIO_TURN_IDLE_TIMEOUT_S",
+        env,
+        _DEFAULT_POOL_TURN_IDLE_S,
+    )
     ctx_turn_idle = _parse_pos_float(ctx.get("turn_idle_timeout_s"))
     ctx_idle = _parse_pos_float(ctx.get("idle_timeout_s"))
     if ctx_turn_idle is not None:
@@ -219,14 +274,28 @@ def _resolve_deadlines(
         idle_val = idle_ov
     else:
         idle_val = ladder.effective_idle_s
-    first_ov = _pick_ladder_override(ctx, cfg, ("first_progress_timeout_s", "turn_first_progress_timeout_s"), "BRIDGE_STDIO_FIRST_PROGRESS_TIMEOUT_S", env)
+    first_ov = _pick_ladder_override(
+        ctx,
+        cfg,
+        ("first_progress_timeout_s", "turn_first_progress_timeout_s"),
+        "BRIDGE_STDIO_FIRST_PROGRESS_TIMEOUT_S",
+        env,
+    )
     first_val = ladder.effective_first_event_s if first_ov is None else first_ov
-    cap_ov = _pick_ladder_override(ctx, cfg, ("safety_cap_s", "turn_safety_cap_s"), "BRIDGE_STDIO_SAFETY_CAP_S", env)
+    cap_ov = _pick_ladder_override(
+        ctx,
+        cfg,
+        ("safety_cap_s", "turn_safety_cap_s"),
+        "BRIDGE_STDIO_SAFETY_CAP_S",
+        env,
+    )
     if cap_ov is None:
         base_cap = max(ladder.safety_cap_s, first_val, idle_val)
         cap_val = min(base_cap, explicit_total) if explicit_total is not None else base_cap
     else:
         cap_val = min(cap_ov, explicit_total) if (total_from_ctx and explicit_total is not None) else cap_ov
+    if (trusted_ov := _trusted_first_progress_override(ctx)) is not None:
+        first_val = trusted_ov
     eff_first = min(first_val, cap_val)
     eff_idle = min(idle_val, cap_val)
     effective_cfg = TimeoutLadderConfig(

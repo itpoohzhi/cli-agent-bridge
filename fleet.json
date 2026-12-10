@@ -132,101 +132,6 @@
       "backend": "agy",
       "effort": "high"
     },
-    "gemini-pro-orchestrator-low": {
-      "backend_id": "gemini-pro-orchestrator",
-      "backend": "agy",
-      "effort": "low"
-    },
-    "gemini-pro-orchestrator-medium": {
-      "backend_id": "gemini-pro-orchestrator",
-      "backend": "agy",
-      "effort": "medium"
-    },
-    "gemini-pro-orchestrator-high": {
-      "backend_id": "gemini-pro-orchestrator",
-      "backend": "agy",
-      "effort": "high"
-    },
-    "gemini-pro-orchestrator-argon-low": {
-      "backend_id": "gemini-pro-orchestrator-argon",
-      "backend": "agy",
-      "effort": "low"
-    },
-    "gemini-pro-orchestrator-argon-medium": {
-      "backend_id": "gemini-pro-orchestrator-argon",
-      "backend": "agy",
-      "effort": "medium"
-    },
-    "gemini-pro-orchestrator-argon-high": {
-      "backend_id": "gemini-pro-orchestrator-argon",
-      "backend": "agy",
-      "effort": "high"
-    },
-    "gemini-pro-orchestrator-neon-low": {
-      "backend_id": "gemini-pro-orchestrator-neon",
-      "backend": "agy",
-      "effort": "low"
-    },
-    "gemini-pro-orchestrator-neon-medium": {
-      "backend_id": "gemini-pro-orchestrator-neon",
-      "backend": "agy",
-      "effort": "medium"
-    },
-    "gemini-pro-orchestrator-neon-high": {
-      "backend_id": "gemini-pro-orchestrator-neon",
-      "backend": "agy",
-      "effort": "high"
-    },
-    "gemini-pro-orchestrator-neon-xhigh": {
-      "backend_id": "gemini-pro-orchestrator-neon",
-      "backend": "agy",
-      "effort": "xhigh"
-    },
-    "gemini-4-argon-low": {
-      "backend_id": "gemini-4-argon",
-      "backend": "agy",
-      "effort": "low"
-    },
-    "gemini-4-argon-medium": {
-      "backend_id": "gemini-4-argon",
-      "backend": "agy",
-      "effort": "medium"
-    },
-    "gemini-4-argon-high": {
-      "backend_id": "gemini-4-argon",
-      "backend": "agy",
-      "effort": "high"
-    },
-    "gemini-3.8-flash-low": {
-      "backend_id": "gemini-3.8-flash",
-      "backend": "agy",
-      "effort": "low"
-    },
-    "gemini-3.8-flash-agy-low": {
-      "backend_id": "gemini-3.8-flash-agy",
-      "backend": "agy",
-      "effort": "low"
-    },
-    "gemini-3.8-flash-medium": {
-      "backend_id": "gemini-3.8-flash",
-      "backend": "agy",
-      "effort": "medium"
-    },
-    "gemini-3.8-flash-agy-medium": {
-      "backend_id": "gemini-3.8-flash-agy",
-      "backend": "agy",
-      "effort": "medium"
-    },
-    "gemini-3.8-flash-high": {
-      "backend_id": "gemini-3.8-flash",
-      "backend": "agy",
-      "effort": "high"
-    },
-    "gemini-3.8-flash-agy-high": {
-      "backend_id": "gemini-3.8-flash-agy",
-      "backend": "agy",
-      "effort": "high"
-    },
     "claude-sonnet-5-5-low": {
       "backend_id": "claude-sonnet-5-5",
       "backend": "claude-p",
@@ -1225,6 +1130,28 @@
         "cache_control_strategy": "anthropic_ephemeral"
       }
     },
+    "opencode-resident": {
+      "kind": "stdio_resident",
+      "enabled": true,
+      "owned_by": "opencode",
+      "max_concurrent": 20,
+      "wrapper": "opencode acp",
+      "options": {
+        "protocol": "opencode-acp",
+        "step_dedup": "arbiter"
+      },
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {},
+        "adaptive_whitelist": [
+          "reasoning_effort",
+          "thinking",
+          "temperature",
+          "top_p"
+        ],
+        "strip_always": []
+      }
+    },
     "deepseek-direct": {
       "kind": "passthrough",
       "enabled": false,
@@ -1310,33 +1237,43 @@
         "strip_always": []
       }
     },
-    "quotio-opencode-go": {
+    "opencode-go-step": {
       "kind": "passthrough",
       "enabled": true,
-      "owned_by": "quotio-opencode-go",
+      "owned_by": "opencode-go",
       "max_concurrent": 20,
-      "base_url": "http://127.0.0.1:8317/v1",
+      "base_url": "http://127.0.0.1:10830/go/v1",
       "failover_statuses": [
         402,
-        403,
-        429,
-        503
+        403
       ],
       "failover_error_types": [
         "permission_error",
         "credit_exhausted",
-        "payment_required",
-        "rate_limit_error"
+        "payment_required"
       ],
       "failover_message_markers": [
         "credit",
         "subscription",
         "usage limit",
         "go usage",
-        "payment",
-        "auth_unavailable"
+        "payment"
       ],
-      "api_key_ref": "file:~/.config/quotio-client/api.key",
+      "failover_pool": "opencode-go",
+      "failover_pool_label": "OpenCode Go",
+      "api_key_ref": "file:~/.config/opencode/opencode-go.key",
+      "headers_from_json": {
+        "file": "~/.config/opencode/opencode.json",
+        "json_path": [
+          "provider",
+          "opencode-go",
+          "options",
+          "headers"
+        ],
+        "pick": [
+          "User-Agent"
+        ]
+      },
       "per_request_headers": {
         "x-opencode-session": "{session_affinity}"
       },
@@ -1355,7 +1292,7 @@
         ]
       }
     },
-    "opencode-go-step": {
+    "opencode-go-subq": {
       "kind": "passthrough",
       "enabled": true,
       "owned_by": "opencode-go",
@@ -1431,29 +1368,6 @@
           "thinking",
           "temperature",
           "top_p"
-        ],
-        "strip_always": []
-      }
-    },
-    "agy-passthrough": {
-      "kind": "passthrough",
-      "enabled": false,
-      "owned_by": "agy-bridge",
-      "max_concurrent": 128,
-      "base_url": "http://127.0.0.1:9887/v1",
-      "api_key_env": "AGY_BRIDGE_KEY",
-      "params": {
-        "effort_field": "reasoning_effort",
-        "effort_map": {},
-        "adaptive_whitelist": [
-          "reasoning_effort",
-          "thinking",
-          "temperature",
-          "top_p",
-          "max_tokens",
-          "max_completion_tokens",
-          "tools",
-          "tool_choice"
         ],
         "strip_always": []
       }
@@ -1676,34 +1590,13 @@
       }
     },
     {
-      "id": "gemini-4-argon",
-      "backend": "agy",
-      "name": "Gemini 4 Argon (AGY bridge)",
-      "efforts": [
-        "low",
-        "medium",
-        "high"
-      ],
-      "default_effort": "high",
-      "context_window": 1048576,
-      "max_tokens": 65536,
-      "input": [
-        "text",
-        "tools"
-      ],
-      "images": {
-        "status": "unverified"
-      }
-    },
-    {
       "id": "gemini-4-carbon",
       "backend": "agy",
       "name": "Gemini 4 Carbon (AGY)",
       "efforts": [
         "low",
         "medium",
-        "high",
-        "off"
+        "high"
       ],
       "default_effort": "high",
       "context_window": 1048576,
@@ -2226,6 +2119,38 @@
       }
     },
     {
+      "id": "opencode-go/claude-haiku-5-5",
+      "backend": "opencode-resident",
+      "name": "Claude Haiku 5.5 (OpenCode resident)",
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "default_effort": "medium",
+      "context_window": 1000000,
+      "max_tokens": 128000,
+      "images": {
+        "status": "unverified"
+      }
+    },
+    {
+      "id": "opencode-go/deepseek-v4.1-flash",
+      "backend": "opencode-resident",
+      "name": "DeepSeek V4.1 Flash (OpenCode resident)",
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "default_effort": "medium",
+      "context_window": 1000000,
+      "max_tokens": 384000,
+      "images": {
+        "status": "unverified"
+      }
+    },
+    {
       "id": "minimax-m4",
       "backend": "qoder-acp",
       "name": "MiniMax M4 (Qoder ACP)",
@@ -2241,29 +2166,6 @@
       "max_tokens": 262144,
       "images": {
         "status": "unverified"
-      },
-      "routing": {
-        "algorithm": "weighted-sha256-v1",
-        "enabled": true,
-        "catalog_hash": "47bd5acdb94f95d615687ff695e9fcf7c33fb0b252ca9f9012304291af25fab9",
-        "legacy_backend": "qoder-acp",
-        "disabled_backend": "qoder-acp",
-        "routes": [
-          {
-            "route_id": "qoder-acp",
-            "backend": "qoder-acp",
-            "weight": 50,
-            "priority": 20,
-            "max_tokens": 262144
-          },
-          {
-            "route_id": "quotio-opencode-go",
-            "backend": "quotio-opencode-go",
-            "weight": 50,
-            "priority": 22,
-            "max_tokens": 262144
-          }
-        ]
       }
     },
     {
@@ -2286,7 +2188,7 @@
       "routing": {
         "algorithm": "weighted-sha256-v1",
         "enabled": true,
-        "catalog_hash": "47bd5acdb94f95d615687ff695e9fcf7c33fb0b252ca9f9012304291af25fab9",
+        "catalog_hash": "86e83bc28983f0c971b793a750678567e214898054a003de8357e2ca569ceb60",
         "legacy_backend": "qoder-acp",
         "disabled_backend": "qoder-acp",
         "routes": [
@@ -2300,18 +2202,30 @@
           {
             "route_id": "qoder-acp",
             "backend": "qoder-acp",
-            "weight": 50,
+            "weight": 100,
             "priority": 20,
-            "max_tokens": 65536
-          },
-          {
-            "route_id": "quotio-opencode-go",
-            "backend": "quotio-opencode-go",
-            "weight": 50,
-            "priority": 22,
             "max_tokens": 65536
           }
         ]
+      }
+    },
+    {
+      "id": "subq-savant-1.4-free",
+      "backend": "opencode-go-subq",
+      "name": "SubQ Savant 1.4 Free (OpenCode Go georouter)",
+      "efforts": [
+        "off",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": "high",
+      "context_window": 4194304,
+      "max_tokens": 262144,
+      "images": {
+        "status": "unverified"
       }
     },
     {

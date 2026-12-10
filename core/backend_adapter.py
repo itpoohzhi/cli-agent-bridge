@@ -395,13 +395,30 @@ def backend_entry_error(
                     return f"backend_{opt_key}_invalid"
         else:
             # legacy: BRIDGE_PROVIDER_CONSTRAINTS_ENABLED
-            if (
+            if kind == "stdio_resident":
+                if not isinstance(options, dict):
+                    return "backend_options_invalid"
+                kc = kind_constraints(kinds, kind)
+                schema = kc.options_schema if kc is not None else {}
+                if not options:
+                    pass
+                elif not schema or set(options) - set(schema):
+                    return "backend_options_invalid"
+                else:
+                    for opt_key, opt_value in options.items():
+                        try:
+                            valid = opt_value in schema[opt_key]
+                        except TypeError:
+                            valid = False
+                        if not valid:
+                            return f"backend_{opt_key}_invalid"
+            elif (
                 kind != "muse"
                 or not isinstance(options, dict)
                 or set(options) - {"streaming_mode"}
             ):
                 return "backend_options_invalid"
-            if options.get("streaming_mode", "exec") not in ("exec", "serve"):
+            elif options.get("streaming_mode", "exec") not in ("exec", "serve"):
                 return "backend_streaming_mode_invalid"
     base_url_kind = (
         constraints.base_url_allowed if constraints is not None

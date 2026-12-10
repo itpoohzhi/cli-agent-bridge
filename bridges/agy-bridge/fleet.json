@@ -2,21 +2,21 @@
   "schema_version": 2,
   "catalogue": "agy-bridge-fleet",
   "policy_ref": {
-    "path": "~/Мой диск/Context/models.md",
-    "sha256": "6fc23e304e870f0d91678a401e784692099e7414e73c904d3e3f769722d3354c",
-    "reviewed_at": "2026-11-13T03:30:00+03:00"
+    "path": "~/work/ai_harness/agent-canon/models.md",
+    "sha256": "4aaf88452de305b754c9763edb1faf8161b80208a6ec4eca8da523ab60570d63",
+    "reviewed_at": "2026-12-09T23:55:00+03:00"
   },
   "default_model": "gemini-4-hydrogen",
   "technical_ref": {
-    "agy_version": "1.5.7",
+    "agy_version": "1.5.27",
     "agy_binary_path": "~/.local/bin/agy.real",
     "launcher_path": "~/.config/agy-launch/agy-cli.sh",
-    "launcher_egress": "xray HTTP 127.0.0.1:10815 (резерв hy2 :10811; прямой вызов запрещён — гео РФ)",
-    "models_source": "agy models (agy.real 1.5.7 pinned to images.proof; carbon/neon efforts re-verified 2026-11-20 on agy.real 1.5.13)",
-    "invocation": "printf NDJSON | launcher --input-format stream-json --output-format stream-json --dangerously-skip-permissions --model <BASE_MODEL_ID> --effort <EFFORT> --print-timeout=0",
+    "launcher_egress": "xray HTTP 127.0.0.1:10820 / georouter :10830 (прямой вызов запрещён — гео РФ)",
+    "models_source": "agy models + agy acp (agy.real 1.5.27 pinned to live 11/11 PNG/JPEG/GIF/WebP image-probe 2026-12-10)",
+    "invocation": "printf NDJSON | launcher --input-format stream-json --output-format stream-json --model <BASE_MODEL_ID> --effort <EFFORT> --print-timeout=0",
     "note": "effort-суффикс (-high/-medium/-low) в fleet.json БОЛЬШЕ НЕ часть id: id = база (`gemini-4-hydrogen`), уровень — отдельная ось `--effort`, значение берётся из `efforts` модели. Мост передаёт `--effort` ВСЕГДА (в т.ч. при пустом reasoning_effort — `default_effort`): база без effort у agy отвергается (`--model \"gemini-4-hydrogen\" requires --effort (available: low, medium, high, xhigh)`).",
-    "effort_ladders": "agy models 1.5.13: gemini-4-neon = low|medium|high|xhigh; gemini-4-hydrogen = low|medium|high|xhigh; gemini-4-carbon = low|medium|high|off; gemini-4-argon = low|medium|high; gemini-3.7/3.6-flash = low|medium|high; gemini-3.1-pro = low|high; gpt-oss-120b = medium (только)",
-    "agy_binary_sha256": "e872cc54b5381f401c798fc947937a0a930876b849bc3fee654996ba4ab236a8"
+    "effort_ladders": "agy models 1.5.27: gemini-4-neon = low|medium|high|xhigh; gemini-4-hydrogen = low|medium|high|xhigh; gemini-4-carbon = low|medium|high; gemini-pro-orchestrator* = off; claude-sonnet-5-5 / claude-opus-5-5 = low|medium|high (gated off-by-default)",
+    "agy_binary_sha256": "55432efe2bd326182fcdba1d7492a31e2e5b10ce8282beee6e3951e25131ffd3"
   },
   "image_limits": {
     "max_images": 16,
@@ -50,13 +50,35 @@
         "cli_registry": "implicit_supported",
         "status": "confirmed",
         "method": "workspace-read",
-        "verified_at": "2026-11-13",
+        "verified_at": "2026-12-10",
         "proof": {
-          "agy_binary_sha256": "e872cc54b5381f401c798fc947937a0a930876b849bc3fee654996ba4ab236a8",
+          "agy_binary_sha256": "55432efe2bd326182fcdba1d7492a31e2e5b10ce8282beee6e3951e25131ffd3",
           "impl_version": 1,
           "formats": ["image/png", "image/jpeg", "image/gif", "image/webp"],
           "efforts_proven": ["low", "medium", "high", "xhigh"],
-          "command": "agy.real -p 'Read img-1.png' --add-dir <img_dir> --model <model> --effort <effort>"
+          "command": "POST :9882/v1/chat/completions -> :9887 workspace-read (PNG/JPEG/GIF/WebP) --model gemini-4-hydrogen --effort <effort>"
+        }
+      }
+    },
+    {
+      "id": "gemini-4-neon",
+      "name": "Gemini 4 Neon (AGY)",
+      "efforts": ["low", "medium", "high", "xhigh"],
+      "default_effort": "high",
+      "context_window": 1048576,
+      "max_tokens": 65536,
+      "input": ["text", "image"],
+      "images": {
+        "cli_registry": "implicit_supported",
+        "status": "confirmed",
+        "method": "workspace-read",
+        "verified_at": "2026-12-10",
+        "proof": {
+          "agy_binary_sha256": "55432efe2bd326182fcdba1d7492a31e2e5b10ce8282beee6e3951e25131ffd3",
+          "impl_version": 1,
+          "formats": ["image/png", "image/jpeg", "image/gif", "image/webp"],
+          "efforts_proven": ["low", "medium", "high", "xhigh"],
+          "command": "POST :9882/v1/chat/completions -> :9887 workspace-read (PNG/JPEG/GIF/WebP) --model gemini-4-neon --effort <effort>"
         }
       }
     },
@@ -64,28 +86,6 @@
       "id": "gemini-4-carbon",
       "name": "Gemini 4 Carbon (AGY)",
       "enabled": true,
-      "efforts": ["low", "medium", "high", "off"],
-      "default_effort": "high",
-      "context_window": 1048576,
-      "max_tokens": 65536,
-      "input": ["text", "image"],
-      "images": {
-        "cli_registry": "implicit_supported",
-        "status": "confirmed",
-        "method": "workspace-read",
-        "verified_at": "2026-11-13",
-        "proof": {
-          "agy_binary_sha256": "e872cc54b5381f401c798fc947937a0a930876b849bc3fee654996ba4ab236a8",
-          "impl_version": 1,
-          "formats": ["image/png", "image/jpeg", "image/gif", "image/webp"],
-          "efforts_proven": ["low", "medium", "high", "off"],
-          "command": "agy.real -p 'Read img-1.png' --add-dir <img_dir> --model <model>"
-        }
-      }
-    },
-    {
-      "id": "gemini-4-argon",
-      "name": "Gemini 4 Argon (agy)",
       "efforts": ["low", "medium", "high"],
       "default_effort": "high",
       "context_window": 1048576,
@@ -95,77 +95,16 @@
         "cli_registry": "implicit_supported",
         "status": "confirmed",
         "method": "workspace-read",
-        "verified_at": "2026-11-13",
+        "verified_at": "2026-12-10",
         "proof": {
-          "agy_binary_sha256": "e872cc54b5381f401c798fc947937a0a930876b849bc3fee654996ba4ab236a8",
+          "agy_binary_sha256": "55432efe2bd326182fcdba1d7492a31e2e5b10ce8282beee6e3951e25131ffd3",
           "impl_version": 1,
           "formats": ["image/png", "image/jpeg", "image/gif", "image/webp"],
           "efforts_proven": ["low", "medium", "high"],
-          "command": "agy.real -p 'Read img-1.png' --add-dir <img_dir> --model <model> --effort <effort>"
+          "command": "POST :9882/v1/chat/completions -> :9887 workspace-read (PNG/JPEG/GIF/WebP) --model gemini-4-carbon --effort <effort>"
         }
       }
     },
-    {
-      "id": "gemini-3.7-flash",
-      "name": "Gemini 3.7 Flash (agy)",
-      "efforts": ["low", "medium", "high"],
-      "default_effort": "high",
-      "context_window": 1048576,
-      "max_tokens": 65536,
-      "input": ["text"],
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported",
-        "method": null,
-        "proof": "agy 1.3.1 stream-json принимает только текстовые блоки контента; image_url отвергается: error: stream input content block type \"image_url\" is not supported (only \"text\") — проверено 2026-10-07"
-      }
-    },
-    {
-      "id": "gemini-3.6-flash",
-      "name": "Gemini 3.6 Flash (agy)",
-      "efforts": ["low", "medium", "high"],
-      "default_effort": "high",
-      "context_window": 1048576,
-      "max_tokens": 65536,
-      "input": ["text"],
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported",
-        "method": null,
-        "proof": "agy 1.3.1 stream-json принимает только текстовые блоки контента; image_url отвергается: error: stream input content block type \"image_url\" is not supported (only \"text\") — проверено 2026-10-07"
-      }
-    },
-    {
-      "id": "gemini-3.1-pro",
-      "name": "Gemini 3.1 Pro (agy)",
-      "efforts": ["low", "high"],
-      "default_effort": "high",
-      "context_window": 2097152,
-      "max_tokens": 65536,
-      "input": ["text"],
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported",
-        "method": null,
-        "proof": "agy 1.3.1 stream-json принимает только текстовые блоки контента; image_url отвергается: error: stream input content block type \"image_url\" is not supported (only \"text\") — проверено 2026-10-07"
-      }
-    },
-    {
-      "id": "gpt-oss-120b",
-      "name": "GPT-OSS 120B (agy)",
-      "efforts": ["medium"],
-      "default_effort": "medium",
-      "context_window": 131072,
-      "max_tokens": 32768,
-      "input": ["text"],
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported",
-        "method": null,
-        "proof": "agy 1.3.1 stream-json принимает только текстовые блоки контента; image_url отвергается: error: stream input content block type \"image_url\" is not supported (only \"text\") — проверено 2026-10-07"
-      }
-    },
-    {"id": "gemini-4-neon", "name": "Gemini 4 Neon (AGY)", "efforts": ["low", "medium", "high", "xhigh"], "default_effort": "high", "context_window": 1048576, "max_tokens": 65536, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not yet image-verified for workspace-read"}},
     {"id": "gemini-pro-orchestrator", "name": "Gemini Pro Orchestrator (AGY)", "efforts": ["off"], "default_effort": "off", "context_window": 1048576, "max_tokens": 65536, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not yet image-verified for workspace-read"}},
     {"id": "gemini-pro-orchestrator-argon", "name": "Gemini Pro Orchestrator Argon (AGY)", "efforts": ["off"], "default_effort": "off", "context_window": 1048576, "max_tokens": 65536, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not yet image-verified for workspace-read"}},
     {"id": "gemini-pro-orchestrator-neon", "name": "Gemini Pro Orchestrator Neon (AGY)", "efforts": ["off"], "default_effort": "off", "context_window": 1048576, "max_tokens": 65536, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not yet image-verified for workspace-read"}},

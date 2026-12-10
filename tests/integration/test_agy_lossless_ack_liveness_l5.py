@@ -117,7 +117,7 @@ def _deliver(
 def test_l5_progress_survives_idle_window_and_phase_b_streams_final(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("AGY_BRIDGE_LOSSLESS_CHUNK_FRAMING_ENABLED", raising=False)
+    monkeypatch.setenv("AGY_BRIDGE_LOSSLESS_CHUNK_FRAMING_ENABLED", "0")
     monkeypatch.setenv("AGY_BRIDGE_LOSSLESS_ACK_SLIDING_ENABLED", "1")
     guard, logs, channel = (
         ProcessAdmissionGuard(kill_grace_s=KILL_GRACE_S),
@@ -152,7 +152,7 @@ def test_l5_progress_survives_idle_window_and_phase_b_streams_final(
 def test_l5_silent_cli_fails_at_idle_window_and_tears_down_pgid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("AGY_BRIDGE_LOSSLESS_CHUNK_FRAMING_ENABLED", raising=False)
+    monkeypatch.setenv("AGY_BRIDGE_LOSSLESS_CHUNK_FRAMING_ENABLED", "0")
     monkeypatch.setenv("AGY_BRIDGE_LOSSLESS_ACK_SLIDING_ENABLED", "1")
     guard, logs, channel = (
         ProcessAdmissionGuard(kill_grace_s=KILL_GRACE_S),

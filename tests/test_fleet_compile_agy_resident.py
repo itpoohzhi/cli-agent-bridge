@@ -10,9 +10,6 @@ from core.fleet_compiler import compile_from_disk
 
 ROOT = Path(__file__).resolve().parents[1]
 AGY_MODELS = {
-    "gemini-3.8-flash",
-    "gemini-3.8-flash-agy",
-    "gemini-4-argon",
     "gemini-4-carbon",
     "gemini-4-hydrogen",
     "gemini-4-neon",
@@ -23,7 +20,7 @@ AGY_MODELS = {
 
 
 def test_agy_manifests_compile_resident_primary_and_disabled_alternate() -> None:
-    """W2j-AC3 / AD-001: AGY компилируется в passthrough primary (max_concurrent=128) с выключенным alternate."""
+    """W2j-AC3 / AD-001: AGY компилируется в passthrough primary (max_concurrent=128) без дубля agy-passthrough."""
 
     compiled = compile_from_disk(
         ROOT / "providers.d",
@@ -39,5 +36,4 @@ def test_agy_manifests_compile_resident_primary_and_disabled_alternate() -> None
     assert {model_id for model_id in models if models[model_id]["backend"] == "agy"} == (
         AGY_MODELS
     )
-    assert backends["agy-passthrough"]["kind"] == "passthrough"
-    assert backends["agy-passthrough"]["enabled"] is False
+    assert "agy-passthrough" not in backends

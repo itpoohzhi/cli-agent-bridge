@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import os
 import stat
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import cast
 
+from core.runtime_env import env_bool
 from core.session_plane.zc_env_guard import verify_zc_slot_home
+from core.sterile_runtime_tree import verify_qoder_runtime_plugins_tree
 from core.zc_static_cwd_and_source import is_muse_driver, is_qoder_driver
 from core.zero_canon_fs import ensure_private_dir, read_regular_file_nofollow, sanitize_zero_canon_env
 
@@ -19,6 +22,7 @@ MUSE_ENV_KEYS: tuple[str, ...] = (
 _MUSE_FORBIDDEN_NAMES: tuple[str, ...] = (
     "AGENTS.md", "CLAUDE.md", "hooks", "hooks.json", "plugins", "skills",
 )
+_QODER_PLUGINS_NAME = "plugins"
 
 
 def _verify_regular_0600_if_present(path: Path, *, required: bool) -> bool:
@@ -137,11 +141,21 @@ def _verify_qoder_slot_sterility(root: Path, qoder_dir: Path) -> None:
         or not qoder_dir.resolve().is_relative_to(root.resolve())
     ):
         raise RuntimeError("zero_canon_dirty_home")
-    for base in (root, qoder_dir):
-        for name in _MUSE_FORBIDDEN_NAMES:
-            candidate = base / name
-            if candidate.is_symlink() or candidate.exists():
+    for name in _MUSE_FORBIDDEN_NAMES:
+        candidate = root / name
+        if candidate.is_symlink() or candidate.exists():
+            raise RuntimeError("zero_canon_dirty_home")
+    sterile_runtime_tree = env_bool(
+        os.environ, ("BRIDGE_QODER_STERILE_RUNTIME_TREE_ENABLED",), False
+    )
+    for name in _MUSE_FORBIDDEN_NAMES:
+        candidate = qoder_dir / name
+        if name == _QODER_PLUGINS_NAME and sterile_runtime_tree:
+            if not verify_qoder_runtime_plugins_tree(qoder_dir)[0]:
                 raise RuntimeError("zero_canon_dirty_home")
+            continue
+        if candidate.is_symlink() or candidate.exists():
+            raise RuntimeError("zero_canon_dirty_home")
 
 
 def _persisted_qoder_env(
@@ -156,9 +170,13 @@ def _persisted_qoder_env(
     _verify_qoder_slot_sterility(root, qoder_dir)
     builder = getattr(driver, "build_zero_canon_env", None)
     if callable(builder):
-        return dict(builder(base_env, str(root)))
+        return dict(
+            cast(Callable[[Mapping[str, str], str], Mapping[str, str]], builder)(
+                base_env, str(root)
+            )
+        )
     root_str = str(root)
-    env = dict(sanitize_zero_canon_env(base_env))
+    env: dict[str, str] = sanitize_zero_canon_env(base_env, root)
     env["HOME"] = root_str
     env["QODER_CONFIG_DIR"] = str(qoder_dir)
     env["QODER_CLI_HOME"] = root_str

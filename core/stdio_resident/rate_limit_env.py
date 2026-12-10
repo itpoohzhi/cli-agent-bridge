@@ -7,14 +7,21 @@ from typing import Final, cast
 from core.quota_classifier import QuotaRules
 from core.runtime_env import bounded_int, env_bool
 from core.stdio_resident import rate_limit_policy as rl
+from core.stdio_resident.retry_strategy import RetryPolicySnapshot
 
 FAST_FAIL_ENV: Final[str] = "BRIDGE_RESIDENT_429_FAST_FAIL_ENABLED"
 OVERLOAD_FAST_FAIL_ENV: Final[str] = "BRIDGE_RESIDENT_OVERLOAD_FAST_FAIL_ENABLED"
 RETRY_AFTER_MAX_ENV: Final[str] = "BRIDGE_RESIDENT_RETRY_AFTER_MAX_S"
 WILL_RETRY_MAX_COUNT_ENV: Final[str] = "BRIDGE_RESIDENT_WILL_RETRY_MAX_COUNT"
 WILL_RETRY_MAX_WAIT_S_ENV: Final[str] = "BRIDGE_RESIDENT_WILL_RETRY_MAX_WAIT_S"
+ZC_RECONNECT_FAST_FAIL_ENV: Final[str] = "BRIDGE_CODEX_ZC_RECONNECT_FAST_FAIL_ENABLED"
+ZC_WILL_RETRY_MAX_COUNT_ENV: Final[str] = "BRIDGE_CODEX_ZC_WILL_RETRY_MAX_COUNT"
 DEFAULT_WILL_RETRY_MAX_COUNT: Final[int] = 3
 DEFAULT_WILL_RETRY_MAX_WAIT_S: Final[int] = 60
+DEFAULT_ZC_WILL_RETRY_MAX_COUNT: Final[int] = 2
+
+ZC_FAST_FAIL_POLICY_REVISION: Final[str] = "zc-fast-fail-v1"
+BASELINE_POLICY_REVISION: Final[str] = "baseline"
 
 
 def fast_fail_enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -33,6 +40,34 @@ def will_retry_max_count(environ: Mapping[str, str] | None = None) -> int:
 def will_retry_max_wait_s(environ: Mapping[str, str] | None = None) -> int:
     env = os.environ if environ is None else environ
     return bounded_int(env, WILL_RETRY_MAX_WAIT_S_ENV, DEFAULT_WILL_RETRY_MAX_WAIT_S, 0, rl.MAX_RETRY_AFTER_WIRE_S)
+
+
+def zc_reconnect_fast_fail_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    env = os.environ if environ is None else environ
+    return env_bool(env, (ZC_RECONNECT_FAST_FAIL_ENV,), False)
+
+
+def zc_will_retry_max_count(environ: Mapping[str, str] | None = None) -> int:
+    env = os.environ if environ is None else environ
+    return bounded_int(env, ZC_WILL_RETRY_MAX_COUNT_ENV, DEFAULT_ZC_WILL_RETRY_MAX_COUNT, 0, 1000)
+
+
+def load_retry_policy_snapshot(
+    *, zero_canon: bool, environ: Mapping[str, str] | None = None
+) -> RetryPolicySnapshot:
+    if zero_canon and zc_reconnect_fast_fail_enabled(environ):
+        return RetryPolicySnapshot(
+            enabled=True,
+            max_will_retry_count=zc_will_retry_max_count(environ),
+            policy_revision=ZC_FAST_FAIL_POLICY_REVISION,
+            standard_profile_parity=True,
+        )
+    return RetryPolicySnapshot(
+        enabled=False,
+        max_will_retry_count=will_retry_max_count(environ),
+        policy_revision=BASELINE_POLICY_REVISION,
+        standard_profile_parity=True,
+    )
 
 
 def retry_after_max_s(environ: Mapping[str, str] | None = None) -> int:

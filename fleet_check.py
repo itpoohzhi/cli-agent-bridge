@@ -133,6 +133,7 @@ def check_catalogue(cat, report):
             ADAPTER_KINDS,
             env_model=os.environ.get("DROID_DSH_BRIDGE_MODEL", "").strip(),
             image_probe=os.environ.get("DROID_DSH_BRIDGE_IMAGE_PROBE") == "1",
+            constraints_enabled=True,
         )
     except FleetViolation as exc:
         report.add("catalogue", ["%s: %s" % (exc.reason, exc.model)])
@@ -686,8 +687,6 @@ def check_image_census(path, cat, profiles, report):
     report.add("image_census", errs, info)
 
 
-
-import hashlib
 
 PI_PROVIDER_KIND = "llm-pi-ai"
 DEFAULT_DSH_ENV = "~/.dsh/.env"
