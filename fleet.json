@@ -582,9 +582,7 @@
           "temperature",
           "top_p",
           "max_tokens",
-          "max_completion_tokens",
-          "tools",
-          "tool_choice"
+          "max_completion_tokens"
         ],
         "strip_always": []
       }
