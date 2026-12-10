@@ -1416,6 +1416,22 @@
         ],
         "strip_always": []
       }
+    },
+    "opencode-zen-muse": {
+      "kind": "passthrough",
+      "enabled": true,
+      "owned_by": "opencode-zen-bridge",
+      "max_concurrent": 128,
+      "base_url": "http://127.0.0.1:9883/v1",
+      "api_key_env": "OPENCODE_ZEN_BRIDGE_KEY",
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {},
+        "adaptive_whitelist": [
+          "reasoning_effort"
+        ],
+        "strip_always": []
+      }
     }
   },
   "models": [
@@ -2020,7 +2036,31 @@
       },
       "policy_lines": [
         321
-      ]
+      ],
+      "routing": {
+        "algorithm": "weighted-sha256-v1",
+        "enabled": true,
+        "catalog_hash": "925b46d695a9f1aab7ae2de7ba055a95cf1032d0d99cd974e806d8e11f64fc8b",
+        "legacy_backend": "muse",
+        "disabled_backend": "muse",
+        "routes": [
+          {
+            "route_id": "muse",
+            "backend": "muse",
+            "weight": 100,
+            "priority": 10,
+            "max_tokens": 131072
+          },
+          {
+            "route_id": "opencode-zen-muse",
+            "backend": "opencode-zen-muse",
+            "weight": 0,
+            "priority": 50,
+            "upstream_model": "muse-ember-1.1-free",
+            "max_tokens": 131072
+          }
+        ]
+      }
     },
     {
       "id": "muse-spark-1.3",

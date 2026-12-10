@@ -1,7 +1,7 @@
 {
-  "compiled_at": "2026-12-10T18:12:48+0300",
+  "compiled_at": "2026-12-10T19:34:39+0300",
   "compiler_version": 1,
-  "fleet_sha256": "855ab8b16dd69ead9779ba4dea379a56f7d251a1a24a28862faecc0f724a0a7c",
+  "fleet_sha256": "41ba2a0865930826b0346464d6df1061a076ef3653268171a533b5b8b797ba28",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
@@ -31,11 +31,12 @@
       "opencode-go-subq.yaml": "ade0d58068e1265c36142f8fa95a9abf758a2a9711c69b63cf8294ba41f24e41",
       "opencode-go.yaml": "4a13fc284365591e4db0195da784c029d65374d85c8482c7f3f14545195687e8",
       "opencode-resident.yaml": "8453a5d1911744e0b15096215fc3dbf9d9415f33d1b948a6d0672e24c29295c7",
+      "opencode-zen-muse.yaml": "52531c95fddaca92bebcba28558365315504c76f4a016b78f9a7e8153f9fa4ff",
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
       "qoder-acp.yaml": "09742c647f173a20bc454e3e2b597af10b760f09c1e0653f1330bb756f059879",
-      "stepfun-plan.yaml": "28d11b1449f64786e8c9bdc2b459c085eb636d065ebd1c897496be616cf705ba"
+      "stepfun-plan.yaml": "d6ba6ea8e88b5a700620afa1551521f8b857983e5e9179f05e1fecbf9d0c0062"
     },
-    "manifests_sha256": "edd81f8a906347fb6e48d7b1c8eb2a763854c1c7c4ed1a7d9ef49891fb15b535"
+    "manifests_sha256": "1ab550420f594e47c3a29b2e50a6140f5ad233125feaa0b9d24316b3e68e8eef"
   },
   "models": {
     "beam-free": {
@@ -546,7 +547,11 @@
       "status": "quarantine"
     },
     "muse-ember-1.1": {
-      "alternates": [],
+      "alternates": [
+        {
+          "provider": "opencode-zen-muse"
+        }
+      ],
       "efforts_proven": [],
       "family": "Meta",
       "family_source": "exact_map",
@@ -1451,6 +1456,22 @@
       "max_concurrent": 128,
       "quota_group": "opencode-zen",
       "timeout_s": 180
+    },
+    "opencode-zen-muse": {
+      "allow_base_url": [
+        {
+          "host": "127.0.0.1",
+          "path_prefix": "/v1",
+          "port": 9883,
+          "scheme": "http"
+        }
+      ],
+      "bridge": true,
+      "enabled": true,
+      "kind": "passthrough",
+      "max_concurrent": 128,
+      "quota_group": "opencode-zen",
+      "timeout_s": 600
     },
     "qoder-acp": {
       "allow_base_url": [],

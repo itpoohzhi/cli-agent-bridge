@@ -91,9 +91,9 @@ import re
 import sys
 from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
-CANON_PATH = os.path.expanduser("~/Мой диск/Context/AGENTS.md")
-KB_CWD = os.path.expanduser("~/Мой диск/Работа/Sber/knowledge-base")
-WA_CWD = os.path.expanduser("~/Мой диск/src/saluteeye/gigabus/gigawebaccess/webaccess")
+CANON_PATH = os.path.expanduser("~/work/ai_harness/agent-canon/AGENTS.md")
+KB_CWD = os.path.expanduser("~/work/ai_harness/knowledge-base")
+WA_CWD = os.path.expanduser("~/work/webaccess")
 AB_CWD = os.path.expanduser("~/Мой диск/Workshop/aibunker-workshop")
 DW_CWD = os.path.expanduser("~/Documents/deepseek-harness/default-workspace")
 try:
@@ -979,32 +979,41 @@ def check_installed(
     )
 
 
-def parse_profile_maxbytes(text: str) -> Optional[int]:
-    """maxBytes плагина agent-instructions внутри пресета `preset-standard` (YAML-патч профиля DSH).
+def _scan_agent_instructions_maxbytes(
+    lines: Sequence[str], *, require_preset_standard: bool
+) -> Tuple[int, Optional[int]]:
+    """Сканирует YAML-патч на `agent-instructions -> config -> maxBytes`.
 
-    Построчный разбор без YAML-библиотеки: пресет - элемент верхнего уровня `- id: preset-standard`,
-    плагин - `- id: agent-instructions` глубже, значение - единственная строка `maxBytes: <число>`
-    пресета. Комментарии и другие пресеты игнорируются; ключи могут быть в кавычках. Принимается только
-    точный путь `agent-instructions -> config -> maxBytes` (прямой потомок `config` плагина). Неоднозначность
-    (повтор пресета, плагина или `config`, второй maxBytes в любом месте пресета, maxBytes вне этого пути
-    - в другом плагине, на другой глубине, вложенный `config.extra.maxBytes`, нечисловое значение) и отсутствие
-    значения - None: охранник считает такой профиль нечитаемым, а не берёт первое попавшееся число.
+    При `require_preset_standard=True` ищет блок `- id: preset-standard` и внутри него плагин
+    `- id: agent-instructions`; при `False` — верхнеуровневый элемент `- id: agent-instructions`
+    без пресета. Возвращает `(число_совпавших_корневых_элементов, maxBytes_или_None)`.
     """
-    in_preset = False
+    in_scope = False
     in_plugin = False
-    presets = plugins = configs = 0
+    disabled = False
+    scope_count = plugins = configs = 0
     flow_config = False
     plugin_indent = config_indent = child_indent = -1
     hits: List[Tuple[str, bool]] = []
-    for line in text.splitlines():
-        if re.match(r"^- id:", line):
-            in_preset = re.match(r"^- id:\s*preset-standard\s*$", line) is not None
-            presets += in_preset
-            in_plugin = False
+    for line in lines:
+        if re.match(r"^-(?:\s|$)", line):
+            if require_preset_standard:
+                in_scope = re.match(r"^- id:\s*preset-standard\s*$", line) is not None
+                in_plugin = False
+            else:
+                in_scope = (
+                    re.match(r"^- id:\s*[\"']?agent-instructions[\"']?\s*$", line)
+                    is not None
+                )
+                in_plugin = in_scope
+                plugins += in_plugin
+                plugin_indent = 0
+            scope_count += in_scope
+            config_indent = child_indent = -1
             continue
-        if not in_preset:
+        if not in_scope:
             continue
-        if re.match(r"^\s+- id:", line):
+        if require_preset_standard and re.match(r"^\s+- id:", line):
             in_plugin = (
                 re.match(r"^\s+- id:\s*[\"']?agent-instructions[\"']?\s*$", line)
                 is not None
@@ -1017,6 +1026,26 @@ def parse_profile_maxbytes(text: str) -> Optional[int]:
         if not stripped or stripped.startswith("#"):
             continue
         indent = len(line) - len(line.lstrip())
+        if in_plugin and indent <= plugin_indent:
+            in_plugin = False
+            config_indent = child_indent = -1
+        if config_indent >= 0 and indent <= config_indent:
+            config_indent = child_indent = -1  # блок config закрыт
+        if (
+            in_plugin
+            and indent == plugin_indent + 2
+            and re.match(r"^[\"']?disabled[\"']?\s*:", stripped)
+        ):
+            if (
+                re.match(
+                    r"^[\"']?disabled[\"']?\s*:\s*[\"']?false[\"']?\s*$",
+                    stripped,
+                    re.IGNORECASE,
+                )
+                is None
+            ):
+                disabled = True
+            continue
         if (
             in_plugin
             and indent == plugin_indent + 2
@@ -1028,8 +1057,6 @@ def parse_profile_maxbytes(text: str) -> Optional[int]:
                 re.match(r"^[\"']?config[\"']?\s*:\s*$", stripped) is None
             )  # не блочная форма: неоднозначно
             continue
-        if config_indent >= 0 and indent <= config_indent:
-            config_indent = child_indent = -1  # блок config закрыт
         if config_indent >= 0 and child_indent < 0:
             child_indent = indent
         found = re.match(r"^[\"']?maxBytes[\"']?\s*:\s*(.*?)\s*$", stripped)
@@ -1038,16 +1065,42 @@ def parse_profile_maxbytes(text: str) -> Optional[int]:
                 (found.group(1), in_plugin and configs == 1 and indent == child_indent)
             )
     if (
-        presets != 1
+        scope_count != 1
         or plugins != 1
+        or disabled
         or configs != 1
         or flow_config
         or len(hits) != 1
         or not hits[0][1]
         or not (hits[0][0].isascii() and hits[0][0].isdigit())
     ):
+        return scope_count, None
+    return scope_count, int(hits[0][0])
+
+
+def parse_profile_maxbytes(text: str) -> Optional[int]:
+    """maxBytes плагина agent-instructions в YAML-патче профиля DSH (`preset-standard` или без пресета).
+
+    Построчный разбор без YAML-библиотеки: сначала ищется пресет `- id: preset-standard` и в нём плагин
+    `- id: agent-instructions`; если есть хотя бы один `preset-standard`, возвращается только его результат
+    (без отката на верхний уровень), а при наличии любого другого `^- id: preset-*` возвращается None.
+    Только в профилях без пресетов (например `headless`) допускается верхнеуровневый `- id: agent-instructions`
+    без `disabled: true`. Принимается только единственный путь `agent-instructions -> config -> maxBytes`
+    (прямой потомок блочного `config`), без других `maxBytes` внутри выбранного корневого элемента; при
+    любой неоднозначности возвращается None.
+    """
+    lines = text.splitlines()
+    preset_count, preset_value = _scan_agent_instructions_maxbytes(
+        lines, require_preset_standard=True
+    )
+    if preset_count > 0:
+        return preset_value
+    if any(re.match(r"^- id:\s*[\"']?preset-", line) for line in lines):
         return None
-    return int(hits[0][0])
+    _, top_value = _scan_agent_instructions_maxbytes(
+        lines, require_preset_standard=False
+    )
+    return top_value
 
 
 def find_profiles(profiles_dir: str) -> List[Tuple[str, str, Optional[int]]]:
