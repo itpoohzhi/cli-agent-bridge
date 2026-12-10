@@ -9,18 +9,10 @@ from types import MappingProxyType
 from typing import Any, cast
 
 from core import zero_canon_routing as _zcr
-from core.http_post_access import (
-    _auth_allowed as _auth_allowed,
-    _internal_allowed as _internal_allowed,
-    _notes_allow as _notes_allow,
-    _penalty_allowed as _penalty_allowed,
-    _provider_allowed as _provider_allowed,
-    _request_allowed as _request_allowed,
-    has_valid_internal_service_key as has_valid_internal_service_key,
-)
+from core.http_post_access import _auth_allowed as _auth_allowed, _internal_allowed as _internal_allowed, _notes_allow as _notes_allow, _penalty_allowed as _penalty_allowed, _provider_allowed as _provider_allowed, _request_allowed as _request_allowed, has_valid_internal_service_key as has_valid_internal_service_key
 from core.http_post_context import PostRequestContext
 from core.http_post_ingress import clean_transport_request
-from core.muse_usage_client import MuseUsageClient
+from core.muse_usage_client import MuseUsageClient, bg_refresh_enabled, hot_wait_timeout_s
 from core.native_effort import native_effort as native_effort
 from core.passthrough_autonomy import PassthroughOptions, prepare_passthrough_request, resolve_target_model
 from core.provider_route_scope import backend_matches_provider as backend_matches_provider
@@ -119,16 +111,28 @@ class _MuseUsageGate:
         self._client: MuseUsageClient | None = None
         self._lock = threading.Lock()
 
+    def _get(self, host: Any) -> Any:
+        if (client := getattr(host, "_MUSE_USAGE_CLIENT", None) or getattr(host, "muse_usage_client", None)) is not None:
+            return client
+        with self._lock:
+            self._client = self._client or MuseUsageClient()
+            return self._client
+
     def snapshot(self, host: Any) -> Any:
-        client = getattr(host, "_MUSE_USAGE_CLIENT", None) or getattr(host, "muse_usage_client", None)
-        if client is None:
-            with self._lock:
-                self._client = self._client or MuseUsageClient()
-                client = self._client
-        return client.get_snapshot(wait_timeout_s=0.25) if isinstance(client, MuseUsageClient) else client.get_snapshot()
+        client = self._get(host)
+        return client.get_snapshot(wait_timeout_s=hot_wait_timeout_s()) if isinstance(client, MuseUsageClient) else client.get_snapshot()
 
 
 _MUSE_USAGE_GATE = _MuseUsageGate()
+
+
+def warm_up_muse_usage(host: Any = None) -> None:
+    """Безопасно прогревает кэш квоты Muse в фоне при старте сервера."""
+    try:
+        if bg_refresh_enabled() and isinstance(client := _MUSE_USAGE_GATE._get(host), MuseUsageClient):
+            client.warm_up()
+    except Exception:
+        pass
 
 
 def check_muse_usage_gate(route: PostRoute) -> bool:
@@ -280,8 +284,4 @@ def selected_route_allowed(route: PostRoute) -> bool:
     return True
 
 
-__all__ = (
-    "PostRoute", "PreparedPostBody", "prepare_post_body", "prepare_route_request",
-    "_notes_allow", "_internal_allowed", "_penalty_allowed", "_provider_allowed",
-    "selected_route_allowed",
-)
+__all__ = ("PostRoute", "PreparedPostBody", "prepare_post_body", "prepare_route_request", "_notes_allow", "_internal_allowed", "_penalty_allowed", "_provider_allowed", "selected_route_allowed", "warm_up_muse_usage")

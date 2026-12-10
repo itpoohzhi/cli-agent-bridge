@@ -95,7 +95,7 @@ from core.sq_composition import get_runtime as get_sq_runtime  # noqa: E402
 from core import canon_seen_guard as _canon_guard  # noqa: E402
 from core.canon_seen_guard import CanonPersistCfg, CanonPersistError  # noqa: E402
 from core.http_accept import AdmissionBudget, ConnectionTracker, apply_connection_phase_timeout, configure_accepted_socket, emit_legacy_knob_warning, send_overloaded_503  # noqa: E402
-from core.http_post_routing import has_valid_internal_service_key  # noqa: E402
+from core.http_post_routing import has_valid_internal_service_key, warm_up_muse_usage  # noqa: E402
 from core.http_server_error import handle_accept_error  # noqa: E402
 from core.model_notes_filter import ModelNotesFilter as _NotesFilterBase, parse_blocked_models as _parse_blocked_models  # noqa: E402,F401
 from core.observability_endpoint import serve_observability_get  # noqa: E402
@@ -7601,6 +7601,7 @@ def main() -> None:
     GUARD.start()
     REGISTRY.start_reaper()
     start_bridge_tracker(_PENALTY_TRACKER, LIFECYCLE)
+    warm_up_muse_usage(sys.modules[__name__])
     _log(f"fleet_sha256={FLEET['sha256']} models={len(FLEET['order'])}")
     for mid in FLEET["order"]:
         model = FLEET["models"][mid]
@@ -7616,10 +7617,8 @@ def main() -> None:
     else:
         signal.signal(signal.SIGTERM, _kill_all)
         signal.signal(signal.SIGINT, _kill_all)
-    _log(
-        f"listen {HOST}:{PORT} model={MODEL_ID} max_concurrent={MAX_CONCURRENT} "
-        f"queue_timeout={QUEUE_TIMEOUT_S}s timeout={TIMEOUT_S}s keepalive={KEEPALIVE_S}s"
-    )
+    _log(f"listen {HOST}:{PORT} model={MODEL_ID} max_concurrent={MAX_CONCURRENT} "
+         f"queue_timeout={QUEUE_TIMEOUT_S}s timeout={TIMEOUT_S}s keepalive={KEEPALIVE_S}s")
     print(f"[{cli_label('bridge')}] listening on http://{HOST}:{PORT}/v1", flush=True)
     sq_runtime = get_sq_runtime()
     if sq_runtime.is_enabled():
