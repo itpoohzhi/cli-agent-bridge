@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar, cast, final, override
 from core.stdio_resident.mcp_tool_capture import McpToolCaptureSession, McpToolCaptureSpec
+from core.stdio_resident.turn_binding import ScopedCancelBinding, TurnBindingError, TurnBindingReceipt, mint_lease_token
+CancelBuilder = Callable[[Mapping[str, object]], bytes | None]
 
 @dataclass(frozen=True, slots=True)
 class TurnMcpSessionSpec:
@@ -25,23 +27,40 @@ class TurnMcpSessionSpec:
     allowed_tool_names: frozenset[str] = frozenset()
     tool_schemas_digest: str = ""
     persistent_gateway: bool = False
+    gateway_kind: str = "ephemeral"
+    gateway_epoch: int = 0
     @override
     def __repr__(self) -> str:
         return (f"TurnMcpSessionSpec(mcp_url=<redacted>, bearer_token=<redacted>, server_name={self.server_name!r}, "
                 f"suppress_host_tools={self.suppress_host_tools!r}, emulate_tools={self.emulate_tools!r}, clean_cli_home={self.clean_cli_home!r})")
 
 class TurnWireSessionScope:
-    """Single owner of turn-scoped MCP metadata and cancel payload builder."""
+    """Single owner of turn-scoped MCP metadata and cancel binding."""
     _var: ClassVar[ContextVar[TurnWireSessionScope | None]] = ContextVar("turn_wire_session_scope", default=None)
     def __init__(self, spec: TurnMcpSessionSpec) -> None:
         self.spec: TurnMcpSessionSpec = spec
-        self._cancel_builder: Callable[[Mapping[str, object]], bytes | None] | None = None
-    def register_cancel_builder(self, builder: Callable[[Mapping[str, object]], bytes | None]) -> None:
-        self._cancel_builder = builder
-    def build_cancel_payload(self, turn_context: Mapping[str, object] | None = None) -> bytes | None:
-        if self._cancel_builder is None:
+        self._lease_token: str = mint_lease_token()
+        self._cancel_binding: ScopedCancelBinding | None = None
+        self._active: bool = True
+    @property
+    def lease_token(self) -> str:
+        return self._lease_token
+    def register_cancel_builder(self, builder: CancelBuilder, *, session_id: str = "") -> TurnBindingReceipt:
+        if not self._active:
+            raise TurnBindingError("scope_unbound")
+        self._cancel_binding = ScopedCancelBinding(self._lease_token, session_id, builder)
+        return self.binding_receipt()
+    def binding_receipt(self) -> TurnBindingReceipt:
+        kind = "persistent" if self.spec.persistent_gateway else ("none" if not self.spec.mcp_url else self.spec.gateway_kind)
+        return TurnBindingReceipt(self._lease_token, self._cancel_binding.session_id if self._cancel_binding else "", kind, self.spec.gateway_epoch, self._cancel_binding is not None and self._active)
+    def build_cancel_payload(self, turn_context: Mapping[str, object] | None = None, *, lease_token: str | None = None) -> bytes | None:
+        if not self._active or self._cancel_binding is None:
             return None
-        return self._cancel_builder(turn_context if turn_context is not None else {})
+        token = self._lease_token if lease_token is None else lease_token
+        return self._cancel_binding.dispatch(turn_context if turn_context is not None else {}, active_lease_token=token)
+    def unbind(self) -> None:
+        self._active = False
+        self._cancel_binding = None
     @classmethod
     def current(cls) -> TurnWireSessionScope | None:
         return cls._var.get()
@@ -53,6 +72,7 @@ class TurnWireSessionScope:
         try:
             yield scope
         finally:
+            scope.unbind()
             cls._var.reset(token)
 
 @final
@@ -129,9 +149,10 @@ def _make_handler(owner: McpLoopbackServer) -> type[BaseHTTPRequestHandler]:
 @final
 class McpLoopbackServer:
     """Ephemeral 127.0.0.1 HTTP loopback server for MCP tool-call capture (W1-C1 slot gateway)."""
-    def __init__(self, session: McpToolCaptureSession, *, max_request_bytes: int = 1048576, cancel_wait_s: float = 2.0, coalesce_ms: int = 25) -> None:
+    def __init__(self, session: McpToolCaptureSession, *, max_request_bytes: int = 1048576, cancel_wait_s: float = 2.0, coalesce_ms: int = 25, gateway_epoch: int = 0) -> None:
         self._auth_spec: McpToolCaptureSpec = session.spec
-        self._session: McpToolCaptureSession | None = session
+        self._active_capture: McpToolCaptureSession | None = session
+        self._gateway_epoch: int = int(gateway_epoch)
         self._max_request_bytes: int = max(1, max_request_bytes)
         self._cancel_wait_s: float = max(0.0, cancel_wait_s)
         self._coalesce_ms: int = max(0, coalesce_ms)
@@ -147,7 +168,10 @@ class McpLoopbackServer:
         self._port: int = 0
     @property
     def session(self) -> McpToolCaptureSession | None:
-        return self._session
+        return self._active_capture
+    @property
+    def gateway_epoch(self) -> int:
+        return self._gateway_epoch
     @property
     def auth_spec(self) -> McpToolCaptureSpec:
         return self._auth_spec
@@ -172,9 +196,8 @@ class McpLoopbackServer:
     @property
     def captured_event(self) -> threading.Event:
         return self._captured_event
-    def release(self) -> None:
-        """Release any handler threads waiting at the tool-capture barrier."""
-        self._release_event.set()
+    def release_turn(self) -> None: self._release_event.set()
+    def release(self) -> None: self.release_turn()
     def wait_for_release(self) -> bool:
         """Wait for release signal up to cancel_wait_s."""
         return self._release_event.wait(timeout=self._cancel_wait_s)
@@ -254,7 +277,7 @@ class McpLoopbackServer:
     def swap_session(self, new_session: McpToolCaptureSession | None) -> None:
         """Atomically replace (or clear) the bound turn capture session."""
         with self._lock:
-            self._session = new_session
+            self._active_capture = new_session
             if new_session is not None:
                 self._captured_event.clear()
                 self._release_event.clear()

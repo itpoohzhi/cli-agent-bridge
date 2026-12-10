@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from typing import Any, cast
 
 from core.stdio_resident.mcp_capture_server import TurnWireSessionScope
+from core.stdio_resident.turn_binding import TurnBindingReceipt
 
 MUSE_INITIALIZE_CAPABILITIES: dict[str, list[str]] = {
     "requestedCapabilities": ["sessionMcp"],
@@ -55,6 +56,19 @@ def _cancel_from_ctx(session_id: str, turn_ctx: Mapping[str, object]) -> bytes |
     return build_turn_cancel_msg(session_id, turn_id)
 
 
+def register_muse_turn_cancel(
+    scope: TurnWireSessionScope | None,
+    session_id: str,
+) -> TurnBindingReceipt | None:
+    """Bind a turn-scoped MSP v1 ``turn/cancel`` builder on the active wire scope."""
+    if scope is None or not session_id:
+        return None
+    return scope.register_cancel_builder(
+        lambda turn_ctx: _cancel_from_ctx(session_id, turn_ctx),
+        session_id=session_id,
+    )
+
+
 def apply_scope_to_session_start(
     params: dict[str, Any],
     *,
@@ -81,7 +95,7 @@ def apply_scope_to_session_start(
             }
             params["approvalMode"] = "allowAll"
         sid = str(params.get("sessionId") or "")
-        scope.register_cancel_builder(lambda turn_ctx: _cancel_from_ctx(sid, turn_ctx))
+        _ = register_muse_turn_cancel(scope, sid)
     if cfg:
         params["config"] = cfg
     return params
