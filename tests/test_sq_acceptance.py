@@ -23,6 +23,9 @@ from core.sq_types import HealthState, Outcome, PairKey, ProbeResult
 
 _BRIDGE = Path(__file__).resolve().parents[1]
 _SKILS = Path("/Users/aazhiry1/tmp/skils/feat-no-ticket-sliding-quarantine--sq")
+_SKILS = Path(os.environ.get("SKILS_ROOT") or (
+    _SKILS if _SKILS.exists() else Path.home() / "work/ai_harness/skils"
+))
 _PANEL = _SKILS / "panel-backends/scripts"
 _GATE = _SKILS / "ai-sdlc/universal/teamlead-gate/scripts"
 _LIVE_CACHE = Path("/tmp/cli-agent-bridge-429-cache.json")
@@ -130,6 +133,11 @@ def _selected(selector: _Selector, now: float) -> set[str]:
             )}
 
 
+@pytest.mark.skipif(
+    not (_PANEL / "model_blocks_ssot.py").is_file()
+    or not (_GATE / "sq_http_failure.py").is_file(),
+    reason="external skils repo unavailable in CI",
+)
 @pytest.mark.parametrize("transport", ["claude-p", "claude-p-bridge-http"])
 def test_cross_repo_quarantine_and_probe_recovery(tmp_path: Path, transport: str) -> None:
     """Блок появляется в skils и снимается успешной пробой до истечения TTL."""
@@ -160,6 +168,11 @@ def test_cross_repo_quarantine_and_probe_recovery(tmp_path: Path, transport: str
     assert _selected(selector, now + 1) == set()
 
 
+@pytest.mark.skipif(
+    not (_PANEL / "model_blocks_ssot.py").is_file()
+    or not (_GATE / "sq_http_failure.py").is_file(),
+    reason="external skils repo unavailable in CI",
+)
 @pytest.mark.parametrize(("status", "body", "expected"), [
     (429, '{"error":{"type":"model_penalized"}}', True),
     (503, '{"error":{"type":"model_penalized"}}', True),
