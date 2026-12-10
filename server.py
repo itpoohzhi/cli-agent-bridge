@@ -90,6 +90,7 @@ from tools.receipt_schema import (  # noqa: E402,F401
     validate_receipt_components,
 )
 from core import exec_profile_host  # noqa: E402
+from core.fleet_model_validation import IMPLEMENTED_METHODS as IMPLEMENTED_METHODS  # noqa: E402
 from core.sq_cache_lock import LockedCacheMirror  # noqa: E402
 from core.sq_composition import get_runtime as get_sq_runtime  # noqa: E402
 from core import canon_seen_guard as _canon_guard  # noqa: E402
@@ -508,9 +509,6 @@ IMAGE_SIGNATURES = (
     (b"GIF8", "image/gif"),
 )
 KNOWN_IMAGE_MIMES = ("image/png", "image/jpeg", "image/gif", "image/webp")
-# Реализован ровно один метод хранения вложений (C-09); расширение — только
-# новым delta-пакетом Architect.
-IMPLEMENTED_METHODS = {"workspace-read": 1}
 METHOD_IMPL_VERSION = IMPLEMENTED_METHODS["workspace-read"]
 IMAGE_EXTENSIONS = {
     "image/png": "png",
@@ -687,26 +685,29 @@ MULTIMODAL_MODELS = (
 
 
 def _model_modalities(model_entry: Any, model_id: str) -> list[str]:
-    """Модальности модели: `["text", "image"]`, если `image` есть в `input` ИЛИ id входит в MULTIMODAL_MODELS.
-
-    `input` берётся из самой записи (dict/объект) либо из каталога FLEET по id. Результат —
-    объединение (union) каталожного `input` и списка MULTIMODAL_MODELS: наличие id в
-    MULTIMODAL_MODELS добавляет `image`, даже если `input` записи его не содержит;
-    отсутствие id в списке `image` не отнимает. Иначе — `["text"]`.
-    """
+    """Объявляет image по input, legacy id или включённому маршруту каталога."""
+    catalog = FLEET.get("models", {}) if isinstance(FLEET, dict) else {}
+    if isinstance(catalog, dict):
+        entry = catalog.get(model_id)
+    elif isinstance(catalog, list):
+        entry = next((m for m in catalog if isinstance(m, dict) and m.get("id") == model_id), None)
+    else:
+        entry = None
     if isinstance(model_entry, dict):
         raw = model_entry.get("input")
     else:
         raw = getattr(model_entry, "input", None)
-    if not raw and isinstance(FLEET, dict):
-        catalog_models = FLEET.get("models", {})
-        entry = catalog_models.get(model_id) if isinstance(catalog_models, dict) else None
+    if not raw:
         raw = entry.get("input") if isinstance(entry, dict) else None
     has_image = (
         isinstance(raw, (list, tuple, set, frozenset))
         and any(str(item).strip().lower() == "image" for item in raw)
     )
-    return ["text", "image"] if has_image or model_id in MULTIMODAL_MODELS else ["text"]
+    from core.model_modalities import has_image_route
+
+    backends = FLEET.get("backends", {}) if isinstance(FLEET, dict) else {}
+    route_image = has_image_route(model_entry, backends) or has_image_route(entry, backends)
+    return ["text", "image"] if has_image or model_id in MULTIMODAL_MODELS or route_image else ["text"]
 
 
 _PROVIDER_MODELS_RE = re.compile(r"^/v1/providers/([^/]+)/v1/models$")
@@ -1408,6 +1409,14 @@ def _image_proof_reason(model: dict, effort: str = "") -> str:
     proof = (model.get("images") or {}).get("proof")
     if not proof:
         return ""
+    method = proof.get("method")
+    if method == "passthrough-image-url":
+        if type(proof.get("impl_version")) is not int or proof.get("impl_version") != IMPLEMENTED_METHODS.get(method):
+            return "impl_version"
+        if not proof.get("formats"):
+            return "formats"
+        proven = proof.get("efforts_proven")
+        return "effort" if not isinstance(proven, list) or (effort and effort not in proven) else ""
     ref = FLEET.get("technical_ref") or {}
     path = os.path.expanduser(str(ref.get("droid_binary_path") or ""))
     if not path or _file_sha256(path) != str(proof.get("droid_binary_sha256") or ""):

@@ -39,8 +39,17 @@ models_overrides:
     default_effort: high
     context_window: 1048560
     max_tokens: 393216
-    input: [text]
-    images: {cli_registry: explicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png]
+        efforts_proven: [high]
+        verified_at: '2026-12-10'
     # Входные лимиты ролей заданы в panel-backends/references/limits.json (<=204800 Б для Reviewer/ARL, <=112640 Б для Brief-review).
     policy_lines: [108, 121, 127, 133, 136]
   deepseek-v4.1-flash-speed:
@@ -52,8 +61,17 @@ models_overrides:
     default_effort: xhigh
     context_window: 1048560
     max_tokens: 393216
-    input: [text]
-    images: {cli_registry: explicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png]
+        efforts_proven: [xhigh]
+        verified_at: '2026-12-10'
   glm-5.3-flash:
     name: GLM 5.3 Flash (NeuralWatt)
     efforts: [low, high, max]
@@ -61,15 +79,24 @@ models_overrides:
     context_window: 1000000
     max_tokens: 131072
     input: [text]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    images: {cli_registry: explicit_unsupported, status: unsupported, method: null, proof: null}
   kimi-k3.1-pro:
     name: Kimi K3.1 Pro (NeuralWatt)
     efforts: ['off', low, medium, high, xhigh, max]
     default_effort: high
     context_window: 1048560
     max_tokens: 131072
-    input: [text]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png]
+        efforts_proven: [high]
+        verified_at: '2026-12-10'
 params:
   effort_field: reasoning_effort
   effort_map:

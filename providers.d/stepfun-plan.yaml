@@ -65,24 +65,51 @@ models_overrides:
     default_effort: high
     context_window: 1024000
     max_tokens: 128000
-    input: [text]
-    images: {cli_registry: explicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png]
+        efforts_proven: [high]
+        verified_at: '2026-12-10'
   step-5-preview:
     name: Step 5 Preview (StepFun Step Plan)
     efforts: ['off', low, medium, high]
     default_effort: high
     context_window: 1024000
     max_tokens: 64000
-    input: [text]
-    images: {cli_registry: explicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png]
+        efforts_proven: [high]
+        verified_at: '2026-12-10'
   step-3.7-flash:
     name: Step 3.7 Flash (StepFun Step Plan)
     efforts: ['off', low, medium, high]
     default_effort: high
     context_window: 262144
     max_tokens: 65536
-    input: [text]
-    images: {cli_registry: explicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png]
+        efforts_proven: ['off', low]
+        verified_at: '2026-12-10'
   step-3.5-flash-2603:
     name: Step 3.5 Flash 2603 (StepFun Step Plan)
     efforts: ['off', low, medium, high]

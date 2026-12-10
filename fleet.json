@@ -1449,9 +1449,25 @@
       "default_effort": "xhigh",
       "context_window": 1048560,
       "max_tokens": 393216,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
         "cli_registry": "explicit_supported",
-        "status": "unverified"
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "xhigh"
+          ],
+          "verified_at": "2026-12-10"
+        }
       },
       "routing": {
         "algorithm": "weighted-sha256-v1",
@@ -1466,14 +1482,22 @@
             "weight": 0,
             "priority": 5,
             "upstream_model": "deepseek-v4.1-flash",
-            "max_tokens": 393216
+            "max_tokens": 393216,
+            "input": [
+              "text",
+              "image"
+            ]
           },
           {
             "route_id": "neuralwatt-speed",
             "backend": "neuralwatt-speed",
             "weight": 100,
             "priority": 4,
-            "max_tokens": 393216
+            "max_tokens": 393216,
+            "input": [
+              "text",
+              "image"
+            ]
           },
           {
             "route_id": "opencode-go",
@@ -1481,7 +1505,11 @@
             "weight": 0,
             "priority": 10,
             "upstream_model": "deepseek-v4.1-flash",
-            "max_tokens": 384000
+            "max_tokens": 384000,
+            "input": [
+              "text",
+              "image"
+            ]
           }
         ]
       }
@@ -1536,9 +1564,25 @@
       "default_effort": "high",
       "context_window": 1048560,
       "max_tokens": 393216,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
         "cli_registry": "explicit_supported",
-        "status": "unverified"
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "high"
+          ],
+          "verified_at": "2026-12-10"
+        }
       },
       "policy_lines": [
         108,
@@ -1559,14 +1603,22 @@
             "backend": "neuralwatt",
             "weight": 100,
             "priority": 5,
-            "max_tokens": 393216
+            "max_tokens": 393216,
+            "input": [
+              "text",
+              "image"
+            ]
           },
           {
             "route_id": "opencode-go",
             "backend": "opencode-go",
             "weight": 0,
             "priority": 10,
-            "max_tokens": 384000
+            "max_tokens": 384000,
+            "input": [
+              "text",
+              "image"
+            ]
           }
         ]
       }
@@ -1584,7 +1636,8 @@
       "context_window": 1000000,
       "max_tokens": 131072,
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_unsupported",
+        "status": "unsupported"
       }
     },
     {
@@ -1602,8 +1655,25 @@
       "default_effort": "high",
       "context_window": 1048560,
       "max_tokens": 131072,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "high"
+          ],
+          "verified_at": "2026-12-10"
+        }
       },
       "routing": {
         "algorithm": "weighted-sha256-v1",
@@ -1617,35 +1687,51 @@
             "backend": "dashscope-intl",
             "weight": 0,
             "priority": 10,
-            "max_tokens": 65536
+            "max_tokens": 65536,
+            "input": [
+              "text"
+            ]
           },
           {
             "route_id": "dashscope-intl-k2",
             "backend": "dashscope-intl-k2",
             "weight": 0,
             "priority": 11,
-            "max_tokens": 65536
+            "max_tokens": 65536,
+            "input": [
+              "text"
+            ]
           },
           {
             "route_id": "dashscope-intl-k3",
             "backend": "dashscope-intl-k3",
             "weight": 0,
             "priority": 12,
-            "max_tokens": 65536
+            "max_tokens": 65536,
+            "input": [
+              "text"
+            ]
           },
           {
             "route_id": "dashscope-intl-k4",
             "backend": "dashscope-intl-k4",
             "weight": 0,
             "priority": 13,
-            "max_tokens": 65536
+            "max_tokens": 65536,
+            "input": [
+              "text"
+            ]
           },
           {
             "route_id": "neuralwatt",
             "backend": "neuralwatt",
             "weight": 100,
             "priority": 5,
-            "max_tokens": 131072
+            "max_tokens": 131072,
+            "input": [
+              "text",
+              "image"
+            ]
           }
         ]
       }
@@ -1685,10 +1771,24 @@
       "max_tokens": 65536,
       "input": [
         "text",
+        "image",
         "tools"
       ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "high"
+          ],
+          "verified_at": "2026-12-10"
+        }
       }
     },
     {
@@ -1794,20 +1894,32 @@
             "backend": "claude-p",
             "weight": 100,
             "priority": 10,
-            "max_tokens": 128000
+            "max_tokens": 128000,
+            "input": [
+              "text"
+            ]
           },
           {
             "route_id": "claude-p-bridge-http",
             "backend": "claude-p-bridge-http",
             "weight": 0,
-            "priority": 15
+            "priority": 15,
+            "max_tokens": 128000,
+            "input": [
+              "text",
+              "image"
+            ]
           },
           {
             "route_id": "opencode-go-claude",
             "backend": "opencode-go-claude",
             "weight": 0,
             "priority": 15,
-            "max_tokens": 128000
+            "max_tokens": 128000,
+            "input": [
+              "text",
+              "image"
+            ]
           }
         ]
       }
@@ -1839,14 +1951,31 @@
             "backend": "agy",
             "weight": 0,
             "priority": 20,
-            "max_tokens": 128000
+            "max_tokens": 128000,
+            "input": [
+              "text"
+            ]
           },
           {
             "route_id": "claude-p",
             "backend": "claude-p",
             "weight": 100,
             "priority": 10,
-            "max_tokens": 128000
+            "max_tokens": 128000,
+            "input": [
+              "text"
+            ]
+          },
+          {
+            "route_id": "claude-p-bridge-http",
+            "backend": "claude-p-bridge-http",
+            "weight": 0,
+            "priority": 15,
+            "max_tokens": 128000,
+            "input": [
+              "text",
+              "image"
+            ]
           }
         ]
       }
@@ -1879,20 +2008,31 @@
             "backend": "agy",
             "weight": 0,
             "priority": 20,
-            "max_tokens": 128000
+            "max_tokens": 128000,
+            "input": [
+              "text"
+            ]
           },
           {
             "route_id": "claude-p",
             "backend": "claude-p",
             "weight": 100,
             "priority": 10,
-            "max_tokens": 128000
+            "max_tokens": 128000,
+            "input": [
+              "text"
+            ]
           },
           {
             "route_id": "claude-p-bridge-http",
             "backend": "claude-p-bridge-http",
             "weight": 0,
-            "priority": 15
+            "priority": 15,
+            "max_tokens": 128000,
+            "input": [
+              "text",
+              "image"
+            ]
           }
         ]
       }
@@ -1959,35 +2099,50 @@
             "backend": "dashscope-intl",
             "weight": 0,
             "priority": 10,
-            "max_tokens": 65536
+            "max_tokens": 65536,
+            "input": [
+              "text"
+            ]
           },
           {
             "route_id": "dashscope-intl-k2",
             "backend": "dashscope-intl-k2",
             "weight": 0,
             "priority": 11,
-            "max_tokens": 65536
+            "max_tokens": 65536,
+            "input": [
+              "text"
+            ]
           },
           {
             "route_id": "dashscope-intl-k3",
             "backend": "dashscope-intl-k3",
             "weight": 0,
             "priority": 12,
-            "max_tokens": 65536
+            "max_tokens": 65536,
+            "input": [
+              "text"
+            ]
           },
           {
             "route_id": "dashscope-intl-k4",
             "backend": "dashscope-intl-k4",
             "weight": 0,
             "priority": 13,
-            "max_tokens": 65536
+            "max_tokens": 65536,
+            "input": [
+              "text"
+            ]
           },
           {
             "route_id": "qoder-acp",
             "backend": "qoder-acp",
             "weight": 0,
             "priority": 20,
-            "max_tokens": 65536
+            "max_tokens": 65536,
+            "input": [
+              "text"
+            ]
           }
         ]
       }
@@ -2049,7 +2204,10 @@
             "backend": "muse",
             "weight": 100,
             "priority": 10,
-            "max_tokens": 131072
+            "max_tokens": 131072,
+            "input": [
+              "text"
+            ]
           },
           {
             "route_id": "opencode-zen-muse",
@@ -2057,7 +2215,10 @@
             "weight": 0,
             "priority": 50,
             "upstream_model": "muse-ember-1.1-free",
-            "max_tokens": 131072
+            "max_tokens": 131072,
+            "input": [
+              "text"
+            ]
           }
         ]
       }
@@ -2187,9 +2348,26 @@
       "default_effort": "high",
       "context_window": 262144,
       "max_tokens": 65536,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
         "cli_registry": "explicit_supported",
-        "status": "unverified"
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "off",
+            "low"
+          ],
+          "verified_at": "2026-12-10"
+        }
       }
     },
     {
@@ -2206,9 +2384,25 @@
       "default_effort": "high",
       "context_window": 1024000,
       "max_tokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
         "cli_registry": "explicit_supported",
-        "status": "unverified"
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "high"
+          ],
+          "verified_at": "2026-12-10"
+        }
       },
       "routing": {
         "algorithm": "weighted-sha256-v1",
@@ -2222,21 +2416,32 @@
             "backend": "opencode-go-step",
             "weight": 0,
             "priority": 25,
-            "max_tokens": 65536
+            "max_tokens": 65536,
+            "input": [
+              "text",
+              "image"
+            ]
           },
           {
             "route_id": "qoder-acp",
             "backend": "qoder-acp",
             "weight": 0,
             "priority": 20,
-            "max_tokens": 65536
+            "max_tokens": 65536,
+            "input": [
+              "text"
+            ]
           },
           {
             "route_id": "stepfun-plan",
             "backend": "stepfun-plan",
             "weight": 100,
             "priority": 10,
-            "max_tokens": 128000
+            "max_tokens": 128000,
+            "input": [
+              "text",
+              "image"
+            ]
           }
         ]
       }
@@ -2254,9 +2459,25 @@
       "default_effort": "high",
       "context_window": 1024000,
       "max_tokens": 64000,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
         "cli_registry": "explicit_supported",
-        "status": "unverified"
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "high"
+          ],
+          "verified_at": "2026-12-10"
+        }
       }
     },
     {
@@ -2273,8 +2494,25 @@
       "default_effort": "high",
       "context_window": 1048560,
       "max_tokens": 393216,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "high"
+          ],
+          "verified_at": "2026-12-10"
+        }
       }
     },
     {
@@ -2320,8 +2558,25 @@
       "default_effort": "high",
       "context_window": 1000000,
       "max_tokens": 131072,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "high"
+          ],
+          "verified_at": "2026-12-10"
+        }
       }
     },
     {
@@ -2389,8 +2644,25 @@
       "default_effort": "high",
       "context_window": 4194304,
       "max_tokens": 262144,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "high"
+          ],
+          "verified_at": "2026-12-10"
+        }
       }
     },
     {
