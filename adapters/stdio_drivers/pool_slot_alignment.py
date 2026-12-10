@@ -21,16 +21,21 @@ Consequences for alignment:
 from __future__ import annotations
 
 import dataclasses
+import json
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
+from core.session_plane.capabilities import DEFAULT_CAPABILITIES
 from core.stdio_resident.config import StdioPoolConfig
+from core.stdio_resident.provider_capacity import ProviderCapacityPool
 from core.zero_canon_fs import read_gigarc_bool, resolve_hub_dynamic_config
 
 PROVIDER_ACTIVE_CAPS: dict[str, int] = {"qoder-acp": 20}
 PROVIDER_EPHEMERAL_CAPS: dict[str, int] = {"qoder-acp": 1}
 
 CODEX_POOL_UNIFIED_CAP_FLAG = "BRIDGE_CODEX_POOL_UNIFIED_CAP_ENABLED"
+PROVIDER_CEILING_CLAMP_FLAG = "BRIDGE_PROVIDER_CEILING_CLAMP_ENABLED"
 _ENV_CODEX_POOL_TOTAL_CAP = "BRIDGE_CODEX_POOL_TOTAL_CAP"
 _DEFAULT_CODEX_POOL_TOTAL_CAP = 20
 
@@ -102,13 +107,58 @@ def align_codex_v2_pool_slots(
     return dataclasses.replace(pool_cfg, **updates) if updates else pool_cfg
 
 
+def _dynamic_ceiling_override(
+    provider_id: str, env: Mapping[str, str] | None,
+) -> int | None:
+    """Read a positive provider or backend ceiling from dynamic configuration."""
+    try:
+        config_path: Path = resolve_hub_dynamic_config(env)
+        document: Any = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    ceilings: Any = document.get("provider_ceilings")
+    if not isinstance(ceilings, dict):
+        return None
+    candidates: list[str] = [provider_id]
+    for proto, cap in DEFAULT_CAPABILITIES.items():
+        if provider_id == proto or provider_id in cap.backend_ids:
+            candidates.extend(cap.backend_ids)
+    for candidate in candidates:
+        raw: Any = ceilings.get(candidate)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            return raw
+    return None
+
+
+def _provider_ceiling(
+    provider_id: str, env: Mapping[str, str] | None = None,
+) -> int | None:
+    """Resolve dynamic, legacy, then declared resident capacity."""
+    override = _dynamic_ceiling_override(provider_id, env)
+    if override is not None:
+        return override
+    legacy = PROVIDER_ACTIVE_CAPS.get(provider_id)
+    if legacy is not None:
+        return legacy
+    for proto, cap in DEFAULT_CAPABILITIES.items():
+        if cap.transport_class == "stdio_resident" and (
+            provider_id == proto or provider_id in cap.backend_ids
+        ):
+            return cap.max_slots
+    return None
+
+
 def effective_active_cap(
-    provider_id: str, driver_config: Mapping[str, Any] | None = None,
+    provider_id: str,
+    driver_config: Mapping[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> int | None:
     """Apply a positive provider configuration limit below the hard ceiling."""
-    if provider_id not in PROVIDER_ACTIVE_CAPS:
+    ceil_val = _provider_ceiling(provider_id, env)
+    if ceil_val is None:
         return None
-    ceil_val = PROVIDER_ACTIVE_CAPS[provider_id]
     config = driver_config if driver_config is not None else {}
     limits = config.get("limits")
     raw = limits.get("max_concurrent") if isinstance(limits, Mapping) else None
@@ -118,30 +168,35 @@ def effective_active_cap(
     return min(ceil_val, yaml_cap) if yaml_cap is not None else ceil_val
 
 
+def _is_provider_ceiling_clamp_enabled(env: Mapping[str, str]) -> bool:
+    return read_gigarc_bool(
+        PROVIDER_CEILING_CLAMP_FLAG,
+        resolve_hub_dynamic_config(env),
+        environ=env,
+        default=False,
+    )
+
+
 def align_pool_config(
     protocol: str,
     pool_cfg: StdioPoolConfig,
     env: Mapping[str, str],
     driver_config: Mapping[str, Any] | None = None,
 ) -> StdioPoolConfig:
-    """Return a pool snapshot aligned with the provider's capacity.
+    """Split provider capacity between regular and ephemeral handles.
 
-    The pool is additive (``process_pool.py:430-450``): ``total_handles = max_slots +
-    max_ephemeral_slots``. For ``qoder-acp`` (cap ``target = 20``) we therefore split the cap
-    into ``max_slots = target - eph_cap = 19`` and ``max_ephemeral_slots = eph_cap = 1`` so
-    that ``19 + 1 = 20`` equals the provider ceiling. Codex v2 is delegated to
-    ``align_codex_v2_pool_slots`` which keeps its legacy ``target`` clamp.
-
-    Hard-ceiling invariant: explicit env slot overrides never bypass the provider ceiling. Each
-    field resolves to ``min(env_slots, cap)``: an unset/blank env takes the cap, a set env above
-    the cap is clamped down to it, and a stricter (lower) env value is preserved.
+    Legacy providers remain enabled unconditionally. Other resident providers
+    require the ceiling clamp flag. Explicit lower slot overrides are preserved.
+    Codex v2 retains its dedicated alignment behavior.
     """
     if protocol in ("codex-app-server-v2", "codex_app_server_v2"):
         return align_codex_v2_pool_slots(pool_cfg, env, driver_config)
-    target = effective_active_cap(protocol, driver_config)
+    if protocol not in PROVIDER_ACTIVE_CAPS and not _is_provider_ceiling_clamp_enabled(env):
+        return pool_cfg
+    target = effective_active_cap(protocol, driver_config, env)
     if target is None:
         return pool_cfg
-    eph_cap = min(PROVIDER_EPHEMERAL_CAPS.get(protocol, 1), max(1, target - 1))
+    eph_cap = min(PROVIDER_EPHEMERAL_CAPS.get(protocol, 1), max(0, target - 1))
     reg_cap = max(1, target - eph_cap)
     updates: dict[str, int] = {}
     for field, value, name in (
@@ -156,3 +211,24 @@ def align_pool_config(
         if current > value:
             updates[field] = value
     return dataclasses.replace(pool_cfg, **updates) if updates else pool_cfg
+
+
+def align_pool_slots(pool: ProviderCapacityPool) -> dict[str, int]:
+    """Return the provider pool's current free-slot mapping."""
+    return pool.snapshot_free_slots()
+
+
+def alignment_violations(
+    pool: ProviderCapacityPool, mapping: Mapping[str, int],
+) -> list[str]:
+    """Report missing, extra, or differing entries against the current snapshot."""
+    snapshot = pool.snapshot_free_slots()
+    return [
+        f"{provider_id}: expected {snapshot.get(provider_id)}, got {mapping.get(provider_id)}"
+        for provider_id in sorted(snapshot.keys() | mapping.keys())
+        if snapshot.get(provider_id) != mapping.get(provider_id)
+    ]
+
+
+def claim_aligned_slot(pool: ProviderCapacityPool, provider_id: str) -> bool:
+    return pool.claim(provider_id)

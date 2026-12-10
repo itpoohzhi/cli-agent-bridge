@@ -6,6 +6,7 @@ import ast
 import inspect
 import sys
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -58,14 +59,31 @@ def test_qoder_slots_and_input_immutability() -> None:
     assert alignment.align_pool_config("unknown", original, {}) is original
 
 
-@pytest.mark.parametrize("cap, regular", [(1, 1), (2, 1), (3, 2), (4, 3)])
-def test_lower_yaml_limit(cap: int, regular: int) -> None:
+@pytest.mark.parametrize("cap, regular, eph", [(1, 1, 0), (2, 1, 1), (3, 2, 1), (4, 3, 1)])
+def test_lower_yaml_limit(cap: int, regular: int, eph: int) -> None:
     result = alignment.align_pool_config(
         "qoder-acp", StdioPoolConfig(), {}, {"limits": {"max_concurrent": cap}},
     )
     assert result.max_slots == regular
     assert result.max_slots_per_principal == regular
-    assert result.max_ephemeral_slots == 1
+    assert result.max_ephemeral_slots == eph
+    assert result.max_slots + result.max_ephemeral_slots <= cap
+
+
+@pytest.mark.parametrize("target_cap", [1, 2, 3])
+def test_small_target_additive_invariant(target_cap: int) -> None:
+    for provider_spec in ({}, {"limits": {"max_concurrent": target_cap}}):
+        for env in ({}, {"BRIDGE_STDIO_MAX_SLOTS": str(target_cap)}):
+            result = alignment.align_pool_config(
+                "qoder-acp",
+                StdioPoolConfig(max_slots=target_cap),
+                env,
+                provider_spec,
+            )
+            assert result.max_slots + result.max_ephemeral_slots <= (
+                alignment.effective_active_cap("qoder-acp", provider_spec, env)
+                or target_cap
+            )
 
 
 @pytest.mark.parametrize(
@@ -168,3 +186,186 @@ def test_real_qoder_pool_has_nineteen_regular_and_one_ephemeral_slot(
             acquire("e-1" if overflow_ephemeral else "r-19", overflow_ephemeral)
     finally:
         pool.shutdown()
+
+
+def test_declared_provider_ceilings(tmp_path: "Path") -> None:
+    from pathlib import Path
+
+    from adapters.stdio_drivers.pool_slot_alignment import (
+        PROVIDER_ACTIVE_CAPS,
+        _provider_ceiling,
+        effective_active_cap,
+    )
+    from core.session_plane.capabilities import DEFAULT_CAPABILITIES
+
+    config_path = Path(tmp_path) / "dynamic.json"
+    config_path.write_text("{}", encoding="utf-8")
+    env = {"BRIDGE_DYNAMIC_CONFIG_PATH": str(config_path)}
+    resident_count = 0
+    for proto, cap in DEFAULT_CAPABILITIES.items():
+        if cap.transport_class != "stdio_resident":
+            continue
+        resident_count += 1
+        for provider_id in (proto, *cap.backend_ids):
+            expected = PROVIDER_ACTIVE_CAPS.get(provider_id, cap.max_slots)
+            assert _provider_ceiling(provider_id, env) == expected
+            assert effective_active_cap(provider_id, env=env) == expected
+            assert effective_active_cap(
+                provider_id, {"limits": {"max_concurrent": 1}}, env,
+            ) == min(expected, 1)
+            assert effective_active_cap(
+                provider_id, {"max_concurrent": expected + 1}, env,
+            ) == expected
+    assert resident_count > 0
+    assert _provider_ceiling("__unknown_provider__", env) is None
+
+
+@pytest.mark.parametrize("enabled", ["0", "1"])
+def test_dynamic_provider_ceiling_clamp(tmp_path: "Path", enabled: str) -> None:
+    import json
+    from pathlib import Path
+
+    from adapters.stdio_drivers.pool_slot_alignment import (
+        _provider_ceiling,
+        align_pool_config,
+        effective_active_cap,
+    )
+    from core.stdio_resident.config import StdioPoolConfig
+
+    config_path = Path(tmp_path) / "dynamic.json"
+    config_path.write_text(
+        json.dumps({"provider_ceilings": {"test-resident": 3}}),
+        encoding="utf-8",
+    )
+    env = {
+        "BRIDGE_DYNAMIC_CONFIG_PATH": str(config_path),
+        "BRIDGE_PROVIDER_CEILING_CLAMP_ENABLED": enabled,
+        "BRIDGE_STDIO_MAX_SLOTS": "10",
+        "BRIDGE_STDIO_MAX_SLOTS_PER_PRINCIPAL": "10",
+        "BRIDGE_STDIO_MAX_EPHEMERAL_SLOTS": "10",
+    }
+    original = StdioPoolConfig(
+        max_slots=10, max_slots_per_principal=10, max_ephemeral_slots=10,
+    )
+    assert _provider_ceiling("test-resident", env) == 3
+    assert effective_active_cap("test-resident", {"max_concurrent": 2}, env) == 2
+    aligned = align_pool_config("test-resident", original, env)
+    if enabled == "0":
+        assert aligned is original
+    else:
+        assert aligned.max_slots == 2
+        assert aligned.max_slots_per_principal == 2
+        assert aligned.max_ephemeral_slots == 1
+
+
+def test_dynamic_backend_ceiling(tmp_path: "Path") -> None:
+    import json
+    from pathlib import Path
+
+    from adapters.stdio_drivers.pool_slot_alignment import _provider_ceiling
+    from core.session_plane.capabilities import DEFAULT_CAPABILITIES
+
+    proto, cap = next(
+        (proto, cap)
+        for proto, cap in DEFAULT_CAPABILITIES.items()
+        if cap.transport_class == "stdio_resident" and cap.backend_ids
+    )
+    backend_id = cap.backend_ids[0]
+    config_path = Path(tmp_path) / "dynamic.json"
+    env = {"BRIDGE_DYNAMIC_CONFIG_PATH": str(config_path)}
+    config_path.write_text(
+        json.dumps({"provider_ceilings": {backend_id: 7}}), encoding="utf-8",
+    )
+    assert _provider_ceiling(proto, env) == 7
+    assert _provider_ceiling(backend_id, env) == 7
+    if backend_id != proto:
+        config_path.write_text(
+            json.dumps({"provider_ceilings": {proto: 3, backend_id: 7}}),
+            encoding="utf-8",
+        )
+        assert _provider_ceiling(proto, env) == 3
+
+
+@pytest.mark.parametrize("raw", [True, False, 0, -1, 1.5, "3", None])
+def test_invalid_dynamic_ceiling(tmp_path: "Path", raw: object) -> None:
+    import json
+    from pathlib import Path
+
+    from adapters.stdio_drivers.pool_slot_alignment import _provider_ceiling
+
+    config_path = Path(tmp_path) / "dynamic.json"
+    config_path.write_text(
+        json.dumps({"provider_ceilings": {"qoder-acp": raw}}), encoding="utf-8",
+    )
+    assert _provider_ceiling(
+        "qoder-acp", {"BRIDGE_DYNAMIC_CONFIG_PATH": str(config_path)},
+    ) == 20
+
+
+@pytest.mark.parametrize("contents", ["{", "[]", "null", "{\"provider_ceilings\": []}"])
+def test_invalid_dynamic_document(tmp_path: "Path", contents: str) -> None:
+    from pathlib import Path
+
+    from adapters.stdio_drivers.pool_slot_alignment import _provider_ceiling
+
+    config_path = Path(tmp_path) / "dynamic.json"
+    env = {"BRIDGE_DYNAMIC_CONFIG_PATH": str(config_path)}
+    assert _provider_ceiling("qoder-acp", env) == 20
+    config_path.write_text(contents, encoding="utf-8")
+    assert _provider_ceiling("qoder-acp", env) == 20
+
+
+def test_single_slot_dynamic_ceiling(tmp_path: "Path") -> None:
+    from pathlib import Path
+
+    from adapters.stdio_drivers.pool_slot_alignment import align_pool_config
+    from core.stdio_resident.config import StdioPoolConfig
+
+    config_path = Path(tmp_path) / "dynamic.json"
+    config_path.write_text(
+        '{"provider_ceilings": {"test-resident": 1}}', encoding="utf-8",
+    )
+    aligned = align_pool_config(
+        "test-resident",
+        StdioPoolConfig(max_slots=10, max_slots_per_principal=10, max_ephemeral_slots=10),
+        {
+            "BRIDGE_DYNAMIC_CONFIG_PATH": str(config_path),
+            "BRIDGE_PROVIDER_CEILING_CLAMP_ENABLED": "1",
+        },
+    )
+    assert aligned.max_slots == 1
+    assert aligned.max_slots_per_principal == 1
+    assert aligned.max_ephemeral_slots == 0
+    assert aligned.max_slots + aligned.max_ephemeral_slots <= 1
+
+
+def test_provider_capacity_alignment_helpers() -> None:
+    from typing import cast
+    from unittest.mock import Mock
+
+    from adapters.stdio_drivers.pool_slot_alignment import (
+        align_pool_slots,
+        alignment_violations,
+        claim_aligned_slot,
+    )
+    from core.stdio_resident.provider_capacity import ProviderCapacityPool
+
+    pool_mock = Mock(spec=ProviderCapacityPool)
+    pool_mock.snapshot_free_slots.return_value = {"provider-a": 2, "provider-b": 0}
+    pool = cast(ProviderCapacityPool, pool_mock)
+    assert align_pool_slots(pool) == {"provider-a": 2, "provider-b": 0}
+    pool_mock.snapshot_free_slots.assert_called_once_with()
+    assert alignment_violations(pool, {"provider-a": 2, "provider-b": 0}) == []
+    assert alignment_violations(pool, {"provider-a": 1, "provider-c": 0}) == [
+        "provider-a: expected 2, got 1",
+        "provider-b: expected 0, got None",
+        "provider-c: expected None, got 0",
+    ]
+    pool_mock.snapshot_free_slots.return_value = {"provider-a": 1}
+    assert align_pool_slots(pool) == {"provider-a": 1}
+    assert alignment_violations(pool, {"provider-a": 1}) == []
+    pool_mock.claim.return_value = True
+    assert claim_aligned_slot(pool, "provider-a") is True
+    pool_mock.claim.assert_called_once_with("provider-a")
+    pool_mock.claim.return_value = False
+    assert claim_aligned_slot(pool, "provider-a") is False
