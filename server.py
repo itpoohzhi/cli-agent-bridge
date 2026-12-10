@@ -95,7 +95,8 @@ from core.sq_composition import get_runtime as get_sq_runtime  # noqa: E402
 from core import canon_seen_guard as _canon_guard  # noqa: E402
 from core.canon_seen_guard import CanonPersistCfg, CanonPersistError  # noqa: E402
 from core.http_accept import AdmissionBudget, ConnectionTracker, apply_connection_phase_timeout, configure_accepted_socket, emit_legacy_knob_warning, send_overloaded_503  # noqa: E402
-from core.http_post_routing import has_valid_internal_service_key, warm_up_muse_usage  # noqa: E402
+from core.http_post_routing import has_valid_internal_service_key  # noqa: E402
+from core.muse_usage_failover import warm_up_muse_usage  # noqa: E402
 from core.http_server_error import handle_accept_error  # noqa: E402
 from core.model_notes_filter import ModelNotesFilter as _NotesFilterBase, parse_blocked_models as _parse_blocked_models  # noqa: E402,F401
 from core.observability_endpoint import serve_observability_get  # noqa: E402

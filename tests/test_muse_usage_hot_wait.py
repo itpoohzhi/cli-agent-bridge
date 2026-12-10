@@ -8,8 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from core.http_post_routing import _MUSE_USAGE_GATE, warm_up_muse_usage
 from core.muse_usage_client import MuseUsageClient, hot_wait_timeout_s
+from core.muse_usage_failover import _MUSE_USAGE_GATE, warm_up_muse_usage
 
 OK_JSON = (
     '{"schemaVersion":1,"allowance":{"tier":"t","window":{"usedPercent":5,"resetsAtMs":1795446181000},'

@@ -2,27 +2,31 @@
 """Разрешение модели и ограничений POST без исполнения транспорта."""
 from __future__ import annotations
 
-import threading
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, cast
 
 from core import zero_canon_routing as _zcr
-from core.http_post_access import _auth_allowed as _auth_allowed, _internal_allowed as _internal_allowed, _notes_allow as _notes_allow, _penalty_allowed as _penalty_allowed, _provider_allowed as _provider_allowed, _request_allowed as _request_allowed, has_valid_internal_service_key as has_valid_internal_service_key
+from core.http_post_access import (
+    _auth_allowed as _auth_allowed,
+    _internal_allowed as _internal_allowed,
+    _notes_allow as _notes_allow,
+    _penalty_allowed as _penalty_allowed,
+    _provider_allowed as _provider_allowed,
+    _request_allowed as _request_allowed,
+    has_valid_internal_service_key as has_valid_internal_service_key,
+)
 from core.http_post_context import PostRequestContext
 from core.http_post_ingress import clean_transport_request
-from core.muse_usage_client import MuseUsageClient, bg_refresh_enabled, hot_wait_timeout_s
+from core.muse_usage_failover import check_muse_usage_gate as check_muse_usage_gate
 from core.native_effort import native_effort as native_effort
 from core.passthrough_autonomy import PassthroughOptions, prepare_passthrough_request, resolve_target_model
 from core.provider_route_scope import backend_matches_provider as backend_matches_provider
 from core.quarantine_v2_format import allow_probe_for_request as allow_probe_for_request, retry_after_header_seconds as retry_after_header_seconds
 from core.request_id import current_request_id as current_request_id
-from core.runtime_env import flag_enabled as _env_flag_enabled
 from core.sq_route_gate import selected_pair_allowed
 from core.zero_canon_http import ZERO_CANON_HEADER_VALUE, ZeroCanonHttpError, filter_zero_canon_providers, parse_review_profile_headers
-
-_MUSE_USAGE_FLAG = "MUSE_USAGE_ROUTER_ENABLED"
 
 
 @dataclass(slots=True)
@@ -102,55 +106,6 @@ def _resolve_alias(route: PostRoute, models: Mapping[str, Any]) -> None:
         route.alias = resolved
         route.model_id = resolved[0]
         route.alias_effort = resolved[1] if len(resolved) > 1 else None
-
-
-class _MuseUsageGate:
-    """Единственный владелец ленивого клиента квоты Muse (lock + bounded hot wait)."""
-
-    def __init__(self) -> None:
-        self._client: MuseUsageClient | None = None
-        self._lock = threading.Lock()
-
-    def _get(self, host: Any) -> Any:
-        if (client := getattr(host, "_MUSE_USAGE_CLIENT", None) or getattr(host, "muse_usage_client", None)) is not None:
-            return client
-        with self._lock:
-            self._client = self._client or MuseUsageClient()
-            return self._client
-
-    def snapshot(self, host: Any) -> Any:
-        client = self._get(host)
-        return client.get_snapshot(wait_timeout_s=hot_wait_timeout_s()) if isinstance(client, MuseUsageClient) else client.get_snapshot()
-
-
-_MUSE_USAGE_GATE = _MuseUsageGate()
-
-
-def warm_up_muse_usage(host: Any = None) -> None:
-    """Безопасно прогревает кэш квоты Muse в фоне при старте сервера."""
-    try:
-        if bg_refresh_enabled() and isinstance(client := _MUSE_USAGE_GATE._get(host), MuseUsageClient):
-            client.warm_up()
-    except Exception:
-        pass
-
-
-def check_muse_usage_gate(route: PostRoute) -> bool:
-    """Fail-Closed при `exhausted`, Fail-Open при `unknown`/ошибках; только Muse-слоты и включённый флаг."""
-    if str(route.model.get("backend") or "").strip().lower() != "muse":
-        return True
-    try:
-        reader = getattr(route.host, "flag_enabled", None)
-        if not (reader(_MUSE_USAGE_FLAG) if callable(reader) else _env_flag_enabled(_MUSE_USAGE_FLAG)):
-            return True
-        snapshot = _MUSE_USAGE_GATE.snapshot(route.host)
-    except Exception:
-        return True
-    field = snapshot.get if isinstance(snapshot, Mapping) else lambda k, d=None: getattr(snapshot, k, d)
-    if field("status") != "exhausted":
-        return True
-    route.handler._send(503, {"error": {"message": "Muse quota exhausted", "type": "muse_usage_exhausted", "code": 503, "reset_at": field("reset_at")}})
-    return False
 
 
 def _lookup_backend(backends: Any, name: str | None) -> Any:
@@ -284,4 +239,8 @@ def selected_route_allowed(route: PostRoute) -> bool:
     return True
 
 
-__all__ = ("PostRoute", "PreparedPostBody", "prepare_post_body", "prepare_route_request", "_notes_allow", "_internal_allowed", "_penalty_allowed", "_provider_allowed", "selected_route_allowed", "warm_up_muse_usage")
+__all__ = (
+    "PostRoute", "PreparedPostBody", "prepare_post_body", "prepare_route_request",
+    "_notes_allow", "_internal_allowed", "_penalty_allowed", "_provider_allowed",
+    "selected_route_allowed",
+)
