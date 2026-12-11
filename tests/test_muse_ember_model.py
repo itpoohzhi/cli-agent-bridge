@@ -42,7 +42,7 @@ def test_manifest_declares_ember_and_family() -> None:
     assert override["default_effort"] == "high"
     assert override["context_window"] == 1048576
     assert override["max_tokens"] == 131072
-    assert override["input"] == ["text"]
+    assert override["input"] == ["text", "image"]
     assert override["policy_lines"] == [321]
 
 
@@ -53,7 +53,7 @@ def test_compiler_matches_fleet_and_sidecar_family() -> None:
     record = next(m for m in raw["models"] if m["id"] == MODEL)
     assert record["max_tokens"] == 131072
     assert record["policy_lines"] == [321]
-    assert record["images"]["cli_registry"] == "explicit_unsupported"
+    assert record["images"]["cli_registry"] == "explicit_supported"
     assert compiled.sidecar["models"][MODEL]["family"] == "Meta"
 
 
@@ -63,8 +63,10 @@ def test_catalog_entry_and_models_card() -> None:
     assert entry["efforts"] == list(TIERS)
     assert entry["default_effort"] == "high"
     assert entry["context_window"] == 1048576
-    assert entry["input"] == ["text"]
-    assert entry["images"]["status"] == "unsupported"
+    assert entry["input"] == ["text", "image"]
+    assert entry["images"]["status"] == "confirmed"
+    assert entry["images"]["cli_registry"] == "explicit_supported"
+    assert entry["images"]["method"] == "msp-inline-image"
     assert server.FLEET["default_model"] == "muse-wonder-full-1.0"
 
 
@@ -247,7 +249,7 @@ DSH_FIXTURE = """
             name: Muse Ember 1.0 (Muse)
             contextWindow: 1048576
             maxTokens: 131072
-            input: [text]
+            input: [text, image]
             reasoningEfforts: {off: null, minimal: minimal, low: low, medium: medium, high: high, xhigh: xhigh, max: max}
 - id: subagent-model-selection-settings
   config:
@@ -258,7 +260,7 @@ DSH_FIXTURE = """
 
 
 def _assert_dsh_ember(patch: str) -> None:
-    """Контракт DSH-патча: окно 1M (1048576), text-only, живой `xhigh`, модель в пикере сабагентов."""
+    """Контракт DSH-патча: окно 1M (1048576), text+image, живой `xhigh`, модель в пикере сабагентов."""
     # Патч содержит и `- insert:`-правки без `id` — в карту секций идут только именованные.
     sections = {
         item["id"]: item
@@ -270,7 +272,7 @@ def _assert_dsh_ember(patch: str) -> None:
     entry = next(m for m in provider["models"] if m["id"] == MODEL)
     assert entry["contextWindow"] == 1_048_576
     assert entry["maxTokens"] == 131072
-    assert entry["input"] == ["text"]
+    assert entry["input"] == ["text", "image"]
     # Ключ `off` PyYAML (YAML 1.1) читает как boolean, поэтому отключение проверяем по значению.
     efforts = entry["reasoningEfforts"]
     assert {k: v for k, v in efforts.items() if isinstance(k, str)} == {

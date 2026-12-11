@@ -54,7 +54,8 @@ def _binary_sha_ok(
 ) -> bool:
     backends = _mapping(fleet.get("backends"))
     backend = _mapping(backends.get(str(model.get("backend") or "")))
-    raw_path = _mapping(backend.get("fingerprint")).get("binary_path")
+    ref = _mapping(backend.get("technical_ref")) or _mapping(backend.get("fingerprint"))
+    raw_path = ref.get("binary_path")
     path = os.path.expanduser(str(raw_path or ""))
     digest = proof.get("binary_sha256")
     if not path or not isinstance(digest, str) or not _SHA256_HEX.fullmatch(digest):
