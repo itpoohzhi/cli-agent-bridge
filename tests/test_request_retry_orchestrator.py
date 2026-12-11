@@ -187,3 +187,20 @@ def test_original_sliding_deadline_is_not_reset_between_attempts():
     assert scope.retry_deadline(85) == 40
     first.deadline_s = 60
     assert scope.retry_deadline(85) == 60
+
+
+def test_open_circuit_body_does_not_consume_retry_tokens(monkeypatch):
+    scope = RequestRetryScope(flags(), "/v1/chat/completions", "m", "")
+    reservation = RetryTokenBucket(RetrySizing(100, .2, 3)).reserve(3, allow_borrow=True)
+    retry = RequestRetryOrchestrator(scope, RetryBudgetConfig(), reservation, RetryPolicy(), lambda: False)
+    calls = []
+    def execute(backend):
+        calls.append(backend)
+        raise RouteRefusal(503, response_body=b'{"error":{"code":"all_routes_open"}}')
+    def forbidden_pause():
+        pytest.fail("open circuits must not wait for a same-route retry")
+    monkeypatch.setattr(retry, "_pause", forbidden_pause)
+    with pytest.raises(RouteRefusal):
+        retry.run(("a",), execute)
+    assert calls == ["a"]
+    assert reservation.release_unused() == 2

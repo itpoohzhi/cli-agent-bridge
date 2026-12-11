@@ -34,6 +34,8 @@ def failure_kind(error: BaseException) -> str:
     if not isinstance(error, RouteRefusal):
         return "internal"
     code = getattr(error, "error_code", "") or parse_upstream_error(error.response_body or b"")[0]
+    if code == "all_routes_open":
+        return "circuit_open"
     if error.status_code == 502:
         if code == "empty_result":
             return "empty_result"
@@ -70,11 +72,11 @@ class RequestRetryOrchestrator:
             return False
         if kind == "maybe_sent" and not (scope.flags.maybe_sent_retry_enabled and flag_enabled("maybe_sent_retry_enabled")):
             return False
-        if kind not in ("presend", "transport", "transient", "empty_result", "maybe_sent"):
+        if kind not in ("presend", "transport", "transient", "empty_result", "maybe_sent", "circuit_open"):
             return False
         if kind in ("empty_result", "maybe_sent") and (scope.endpoint not in STATELESS_REPLAY_ENDPOINTS or not self.tools_safe or scope.execution_mode == "server"):
             return False
-        presend = kind == "presend"
+        presend = kind in ("presend", "circuit_open")
         facts = {"status_code": 502, "wire_send_started": not presend, "endpoint": scope.endpoint,
                  "tool_side_effects": not self.tools_safe, "downstream_committed": scope.content_committed,
                  "retry_owner": BRIDGE_OWNER, "max_total_attempts": self.reservation.max_total_attempts,
@@ -124,4 +126,4 @@ class RequestRetryOrchestrator:
                 return None
         if flags.request_retry_failover_enabled and remaining:
             return remaining.pop(0)
-        return backend if flags.request_retry_same_route_enabled and self._allowed(error) else None
+        return backend if flags.request_retry_same_route_enabled and failure_kind(error) != "circuit_open" and self._allowed(error) else None

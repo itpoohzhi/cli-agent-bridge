@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Sequence
 from dataclasses import fields, replace
 from typing import Any
 
@@ -13,8 +14,8 @@ from core.resilience import ResilienceFlags, RetryPolicy
 from core.retry_control import MAX_TOTAL_ATTEMPTS_LIMIT, RouteCandidate
 from core.route_attempts import AttemptPhase, RouteAttempt, RouteRefusal
 from core.route_cb import resolve_provider
-from core.route_cb_guard import acquire_cb_guard, get_route_cb
-from core.route_failure_telemetry import emit_route_failure, finalize_routes_exit
+from core.route_cb_guard import CBAttemptGuard, acquire_cb_guard, get_route_cb
+from core.route_failure_telemetry import ALL_ROUTES_OPEN_BODY, emit_route_failure, finalize_routes_exit
 from core.route_health_policy import RetryBudgetConfig
 from core.routing_contract import RouteSpec
 from core.routing_contract import PreSendTransientError
@@ -22,7 +23,7 @@ from core.backend_adapter import PreSendTransientError as AdapterPreSendError
 from core.request_retry_orchestrator import RetryFailure
 
 
-def run_routes_if_enabled(route: Any, routes: Any, seed: str, policy: Any, ports: Any) -> bool:
+def run_routes_if_enabled(route: Any, routes: Sequence[RouteSpec], seed: str, policy: Any, ports: Any) -> bool:
     if not RequestRetryFlags.read().request_retry_orchestrator_enabled:
         return False
     from core.routing_contract import ROUTING_ALGORITHM
@@ -71,14 +72,28 @@ def _key_failover(ports: Any, route: Any, source: str, target: str, error: BaseE
     return source != target
 
 
-def _execute(route: Any, spec: Any, body: Any, runtime: RequestRetryOrchestrator, policy: Any, ports: Any) -> None:
+def _blocked_refusal(guard: CBAttemptGuard, now: float) -> RouteRefusal:
+    if guard.quota_refusal is not None:
+        return guard.quota_refusal
+    headers = (("Content-Type", "application/json"),)
+    retry_after = None
+    if guard.route_cb is not None:
+        retry_after = str(guard.route_cb.retry_after_s((guard.key,), now))
+        headers += (("Retry-After", retry_after),)
+    error = RouteRefusal(503, headers, ALL_ROUTES_OPEN_BODY)
+    error.error_code = "all_routes_open"  # pyright: ignore[reportAttributeAccessIssue]
+    error.retry_after = retry_after  # pyright: ignore[reportAttributeAccessIssue]
+    return error
+
+
+def _execute(route: Any, spec: Any, body: Any, runtime: RequestRetryOrchestrator, policy: Any, ports: Any, route_count: int) -> None:
     if policy is not None and not ports._eligible(route, spec, policy):
         raise RouteRefusal(503)
     now = time.monotonic()
     candidate = RouteCandidate(spec.backend, route.model_id, spec.backend, ports._credential_scope(route, spec), f"{route.model_id}:{ports._effort(route)}")
-    guard = acquire_cb_guard(get_route_cb(ports._RUNTIME), candidate, (resolve_provider(route, spec), route.model_id, spec.backend), now, 0)
+    guard = acquire_cb_guard(get_route_cb(ports._RUNTIME), candidate, (resolve_provider(route, spec), route.model_id, spec.backend), now, route_count)
     if guard.blocked:
-        raise RouteRefusal(503)
+        raise _blocked_refusal(guard, now)
     budget = min(runtime.attempt_timeout_s, runtime.deadline - now)
     attempt = RouteAttempt(budget, now + budget, time.monotonic)
     attempt.advance(AttemptPhase.CONNECTING)
@@ -102,7 +117,7 @@ def _execute(route: Any, spec: Any, body: Any, runtime: RequestRetryOrchestrator
         guard.release()
 
 
-def run_request(route: Any, routes: Any, *, ports: Any, order: Any = None, policy: Any = None) -> None:
+def run_request(route: Any, routes: Sequence[RouteSpec], *, ports: Any, order: Any = None, policy: Any = None) -> None:
     flags, config = RequestRetryFlags.read(), _config()
     route = ports._pin_effort(route)
     scope = RequestRetryScope(flags, route.handler.path, route.model_id, ports._effort(route))
@@ -116,7 +131,7 @@ def run_request(route: Any, routes: Any, *, ports: Any, order: Any = None, polic
     route.handler._request_retry_scope = scope
     try:
         body = ports.prepare_post_body(route)
-        runtime.run(order, lambda backend: _execute(route, by_backend[backend], body, runtime, policy, ports))
+        runtime.run(order, lambda backend: _execute(route, by_backend[backend], body, runtime, policy, ports, len(routes)))
     except (RouteRefusal, PreSendTransientError, AdapterPreSendError) as error:
         refusal = error if isinstance(error, RouteRefusal) else RetryFailure("presend")
         # Headers cannot be replaced after a keepalive flush.

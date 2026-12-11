@@ -1,6 +1,8 @@
 """Pure route circuit-breaker policy: auth taxonomy and recordability rules."""
 from __future__ import annotations
 
+from core.local_backpressure import is_trusted_local_backpressure
+from core.refusal_error_view import extract_refusal_error_view
 from core.route_cb_config import (  # noqa: F401
     PROVIDER_AUTH_MARKERS,
     ROUTE_LOCAL_MARKERS,
@@ -53,6 +55,8 @@ def classify_auth_failure(status: int, detail: str = "") -> str:
 
 def is_recordable_failure(status: int | None = None, error: BaseException | None = None, reason: str = "") -> bool:
     """Return True only for record_fail-class outcomes; excludes 400/404/422/client_gone/499."""
+    if reason == "admission_backpressure" or (error is not None and is_trusted_local_backpressure(extract_refusal_error_view(error))):
+        return False
     if is_client_gone(error, status, reason):
         return False
     if status is not None:

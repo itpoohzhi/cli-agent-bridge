@@ -212,7 +212,7 @@ class RouteCB:
         rc = eff.route_count or (lease.route_count if lease else 0)
         was_open = self._any_open(key)
         was_active = self._tuple_cooldown_active(key, ts)
-        if not is_recordable_failure(eff.status, eff.error, eff.reason):
+        if not is_recordable_failure(eff.status, eff.error, eff.detail if eff.detail == "admission_backpressure" else eff.reason):
             res = "ignored"
         elif eff.status in (401, 402, 403):
             res = handle_auth_failure(self._ctx, key, eff, eff_lease, ts)
