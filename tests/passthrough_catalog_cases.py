@@ -41,8 +41,8 @@ def droidify_test_fleet(data: dict, stand_models: tuple, legacy_models: tuple) -
     legacy = {entry["id"]: entry for entry in legacy_models}
     for index, model in enumerate(data["models"]):
         if model["id"] in stand_models:
-            model.update(backend="droid", efforts=list(_FAKE_EFFORTS[model["id"]]))
-            model["default_effort"] = "high"
+            model.update(backend="droid", efforts=list(_FAKE_EFFORTS[model["id"]]), default_effort="high", input=["text"])
+            model["images"] = {"cli_registry": "explicit_supported", "status": "unverified", "method": None, "proof": None}
             model.pop("routing", None)
         elif model["id"] in legacy:
             data["models"][index] = copy.deepcopy(legacy[model["id"]])

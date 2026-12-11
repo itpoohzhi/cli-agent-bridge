@@ -1,4 +1,9 @@
-"""Нормализация серверно-валидированных инлайн-изображений для MSP v1."""
+"""Нормализация серверно-валидированных инлайн-изображений.
+
+Один фасад для двух проводных форматов: MSP v1 (`msp_image_parts`:
+base64Data + mediaType) и Codex app-server v2 (`codex_image_parts`:
+UserInput `{"type": "image", "url": "data:<mime>;base64,<b64>"}`).
+"""
 
 from __future__ import annotations
 
@@ -58,6 +63,18 @@ def msp_image_parts(images: object) -> list[dict[str, str]]:
             "type": "image",
             "base64Data": base64.b64encode(cast(bytes, image["data"])).decode("ascii"),
             "mediaType": cast(str, image["mime"]),
+        }
+        for image in normalize_inline_images(images)
+    ]
+
+
+def codex_image_parts(images: object) -> list[dict[str, str]]:
+    """Транслирует изображения в Codex app-server v2 UserInput (data URL)."""
+    return [
+        {
+            "type": "image",
+            "url": f"data:{cast(str, image['mime'])};base64,"
+            f"{base64.b64encode(cast(bytes, image['data'])).decode('ascii')}",
         }
         for image in normalize_inline_images(images)
     ]

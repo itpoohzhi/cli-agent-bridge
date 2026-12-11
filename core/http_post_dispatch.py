@@ -506,7 +506,7 @@ def _render_native(
     if images or host._is_title_request(ctx["messages"], tools, request):
         ctx["route"] = "image" if images else "title"
     image_method = (route.model.get("images") or {}).get("method")
-    prompt_images = [] if image_method == "msp-inline-image" else images
+    prompt_images = [] if image_method in ("msp-inline-image", "codex-inline-image") else images
     overhead = host.compute_tools_budget_overhead(tools, choice, bool(prompt_images))
     handler._instr_truncated = False
     instr = handler._prompt_guard(

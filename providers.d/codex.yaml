@@ -11,6 +11,7 @@ transport:
   bridge:
     wrapper: 'codex app-server'
 limits: {max_concurrent: 20, quota_group: openai-codex, timeout_s: 180}
+fingerprint: {version: '0.173.0', binary_path: '~/.local/bin/codex', binary_sha256: c47950395fa4e9ba426d654b5b09ab9f6b6b2f47e2f81ee2df87b02329de57f2}
 discovery:
   method: static
   static: [gpt-6.1-sol, gpt-6.1-terra]
@@ -26,16 +27,36 @@ models_overrides:
     default_effort: low
     context_window: 500000
     max_tokens: 64000
-    input: [text]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: codex-inline-image
+      proof:
+        method: codex-inline-image
+        impl_version: 1
+        binary_sha256: c47950395fa4e9ba426d654b5b09ab9f6b6b2f47e2f81ee2df87b02329de57f2
+        formats: [image/png]
+        efforts_proven: [low, medium, high, xhigh, max]
+        verified_at: '2026-12-11'
   gpt-6.1-terra:
     name: GPT-6.1 Terra (Codex resident)
     efforts: [low, medium, high]
     default_effort: low
     context_window: 500000
     max_tokens: 128000
-    input: [text]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: codex-inline-image
+      proof:
+        method: codex-inline-image
+        impl_version: 1
+        binary_sha256: c47950395fa4e9ba426d654b5b09ab9f6b6b2f47e2f81ee2df87b02329de57f2
+        formats: [image/png]
+        efforts_proven: [low, medium, high]
+        verified_at: '2026-12-11'
 params:
   effort_field: reasoning_effort
   adaptive_whitelist: [reasoning_effort, thinking, temperature, top_p]

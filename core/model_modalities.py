@@ -7,6 +7,7 @@ from typing import cast
 
 MULTIMODAL_MODELS: tuple[str, ...] = (
     "gpt-6.1-sol",
+    "gpt-6.1-terra",
     "gemini-4-argon",
     "gemini-4-carbon",
     "gemini-4-hydrogen",

@@ -20,9 +20,9 @@ FLEET_MODEL_KEYS = frozenset({
 EFFORT_LEVELS = ("off", *_RANKED_EFFORT_LEVELS)
 IMAGE_STATUSES = ("unsupported", "unverified", "probe", "confirmed")
 IMPLEMENTED_METHODS = MappingProxyType(
-    {"workspace-read": 1, "passthrough-image-url": 1, "msp-inline-image": 1}
+    {"workspace-read": 1, "passthrough-image-url": 1, "msp-inline-image": 1, "codex-inline-image": 1}
 )
-_FLAT_PROOF_METHODS = ("passthrough-image-url", "msp-inline-image")
+_FLAT_PROOF_METHODS = ("passthrough-image-url", "msp-inline-image", "codex-inline-image")
 _PROOF_KEYS = frozenset({
     "droid_version", "droid_binary_sha256", "method", "impl_version", "formats",
 })
@@ -107,7 +107,7 @@ def _passthrough_proof_header(proof: Mapping[str, object], mid: str, method: str
         or not isinstance(verified, str) or not re.match(r"^\d{4}-\d{2}-\d{2}(?:$|T)", verified)
         or any(not isinstance(value, str) for key, value in proof.items()
                if key not in _PASSTHROUGH_PROOF_KEYS)
-        or (method == "msp-inline-image"
+        or (method in ("msp-inline-image", "codex-inline-image")
             and not _SHA256_HEX.fullmatch(str(proof.get("binary_sha256"))))):
         raise FleetViolation("confirmed_proof_malformed", mid)
     try:

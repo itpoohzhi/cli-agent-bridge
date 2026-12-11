@@ -653,6 +653,11 @@
       "owned_by": "openai-codex",
       "max_concurrent": 20,
       "wrapper": "codex app-server",
+      "technical_ref": {
+        "version": "0.173.0",
+        "binary_sha256": "c47950395fa4e9ba426d654b5b09ab9f6b6b2f47e2f81ee2df87b02329de57f2",
+        "binary_path": "~/.local/bin/codex"
+      },
       "params": {
         "effort_field": "reasoning_effort",
         "effort_map": {},
@@ -2051,8 +2056,30 @@
       "default_effort": "low",
       "context_window": 500000,
       "max_tokens": 64000,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "codex-inline-image",
+        "proof": {
+          "method": "codex-inline-image",
+          "impl_version": 1,
+          "binary_sha256": "c47950395fa4e9ba426d654b5b09ab9f6b6b2f47e2f81ee2df87b02329de57f2",
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "verified_at": "2026-12-11"
+        }
       }
     },
     {
@@ -2067,8 +2094,28 @@
       "default_effort": "low",
       "context_window": 500000,
       "max_tokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "codex-inline-image",
+        "proof": {
+          "method": "codex-inline-image",
+          "impl_version": 1,
+          "binary_sha256": "c47950395fa4e9ba426d654b5b09ab9f6b6b2f47e2f81ee2df87b02329de57f2",
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "verified_at": "2026-12-11"
+        }
       }
     },
     {
