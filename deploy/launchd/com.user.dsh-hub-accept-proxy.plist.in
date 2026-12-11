@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>Label</key>
+	<string>com.user.dsh-hub-accept-proxy</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>@PYTHON_BIN@</string>
+		<string>@PROXY_RELEASE_DIR@/deploy/accept_proxy.py</string>
+		<string>--listen-port</string>
+		<string>9882</string>
+		<string>--backend-port</string>
+		<string>@ACTIVE_BACKEND_PORT@</string>
+		<string>--control-file</string>
+		<string>@CONTROL_FILE@</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>@PROXY_LOG_DIR@/stderr.log</string>
+	<key>StandardOutPath</key>
+	<string>@PROXY_LOG_DIR@/stdout.log</string>
+</dict>
+</plist>
