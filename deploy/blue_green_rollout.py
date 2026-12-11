@@ -69,9 +69,15 @@ def generation(path: Path) -> Generation:
     timeout = data["ExitTimeOut"]
     if type(timeout) is not int or timeout <= 0 or not re.fullmatch(r"[\w.-]+", cast(str, data["Label"])):
         raise RolloutError("STOP: invalid generation label or ExitTimeOut")
-    return Generation(cast(str, data["Label"]), int(env["BRIDGE_PORT"]),
-                      Path(env["BRIDGE_STATE_DIR"]).resolve(), path, Path(args[1]).resolve().parent,
-                      Path(cast(str, data["WorkingDirectory"])).resolve(), timeout)
+    if "BRIDGE_EXIT_TIMEOUT_S" in env and int(env["BRIDGE_EXIT_TIMEOUT_S"]) != timeout:
+        raise RolloutError("BRIDGE_EXIT_TIMEOUT_S must match ExitTimeOut")
+    return Generation(cast(str, data["Label"]), int(env["BRIDGE_PORT"]), Path(env["BRIDGE_STATE_DIR"]).resolve(),
+                      path, Path(args[1]).resolve().parent, Path(cast(str, data["WorkingDirectory"])).resolve(), timeout)
+def check_exit_timeout(print_timeout: int, plist_timeout: int) -> None:
+    if not 0 < print_timeout <= plist_timeout:
+        raise RolloutError(f"candidate ExitTimeOut mismatch (launchd {print_timeout}s, plist {plist_timeout}s)")
+    if print_timeout < plist_timeout:
+        print(f"WARNING: effective launchd exit timeout {print_timeout}s < plist ExitTimeOut {plist_timeout}s")
 def argument_index(args: list[str], flag: str) -> int:
     if args.count(flag) != 1 or any(arg.startswith(flag + "=") for arg in args):
         raise RolloutError(f"STOP: ambiguous proxy {flag}")
@@ -116,8 +122,7 @@ def run_command(argv: Sequence[str], timeout: float) -> str:
     except (OSError, subprocess.SubprocessError):
         raise RolloutError(f"{argv[0]} {argv[1]} failed") from None
 def open_local(request: Request, timeout: float) -> HTTPResponse:
-    # Без редиректов и прокси из окружения.
-    director = OpenerDirector()
+    director = OpenerDirector()  # Без редиректов и прокси из окружения.
     director.add_handler(HTTPHandler())
     return cast(HTTPResponse, director.open(request, timeout=timeout))
 def auth_token() -> str:
@@ -132,8 +137,7 @@ class Rollout:
     opener: Opener
     _snapshots: tuple[Snapshot, ...] = field(init=False, default=(), repr=False)
     phase: str = field(init=False, default="A")
-    def probe(self, port: int, path: str, timeout: float, token: str = "", data: bytes | None = None
-              ) -> tuple[object, Identity, bool]:
+    def probe(self, port: int, path: str, timeout: float, token: str = "", data: bytes | None = None) -> tuple[object, Identity, bool]:
         headers = {"Connection": "close", "Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
@@ -143,8 +147,7 @@ class Rollout:
                 if response.status != 200:
                     error = NotReady if response.status >= 500 else RolloutError
                     raise error(f"{path}: HTTP {response.status}")
-                identity = (response.headers.get("X-Bridge-Git-Head-Sha", ""),
-                            response.headers.get("X-Bridge-Boot-Ts", ""))
+                identity = (response.headers.get("X-Bridge-Git-Head-Sha", ""), response.headers.get("X-Bridge-Boot-Ts", ""))
                 if len(raw := response.read(self.config.response_bytes + 1)) > self.config.response_bytes:
                     raise RolloutError(f"{path}: response too large")
                 return json.loads(raw), identity, response.headers.get("X-Bridge-Draining", "false").lower() != "false"
@@ -153,8 +156,7 @@ class Rollout:
         except ValueError:
             raise RolloutError(f"{path}: invalid response") from None
     def wait(self, probe: Callable[[float], T]) -> T:
-        # Каждый завершённый этап пробы заново открывает окно готовности.
-        deadline = time.monotonic() + self.config.ready_timeout_s
+        deadline = time.monotonic() + self.config.ready_timeout_s  # Новое окно готовности на каждом этапе.
         while True:
             try:
                 return probe(max(0.0, deadline - time.monotonic()))
@@ -210,8 +212,8 @@ class Rollout:
         aligned, candidate_bytes = plistlib.dumps(proxy, sort_keys=False), candidate.plist_path.read_bytes()
         _ = self.runner(["launchctl", "bootstrap", c.domain, str(candidate.plist_path)], c.ready_timeout_s)
         try:
-            if self.metadata(candidate.label, "exit timeout") != candidate.exit_timeout:
-                raise RolloutError("candidate ExitTimeOut mismatch")
+            print_timeout = self.metadata(candidate.label, "exit timeout")
+            check_exit_timeout(print_timeout, candidate.exit_timeout)
             identity = self.readiness(candidate.port, sha, auth_token)
             if identity == old or tuple(Snapshot.read(path) for path in paths) != self._snapshots:
                 raise RolloutError("STOP: ambiguous candidate identity or rollout files changed")
@@ -224,8 +226,7 @@ class Rollout:
             replace(installed[1], candidate_bytes)
             self.validate_new(identity)
             self.phase = "C"
-            _ = self.runner(["launchctl", "bootout", f"{c.domain}/{active.label}"],
-                            active.exit_timeout + c.ready_timeout_s)
+            _ = self.runner(["launchctl", "bootout", f"{c.domain}/{active.label}"], active.exit_timeout + c.ready_timeout_s)
             installed[0].unlink(missing_ok=True)
         except (Exception, KeyboardInterrupt):
             self.rollback(candidate, old, pid, aligned, candidate_bytes)
@@ -280,10 +281,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     for name, kind, fallback in (
         ("control-file", Path, None), ("proxy-plist", Path, None), ("blue-plist", Path, None),
-        ("green-plist", Path, None), ("launch-agents", Path, None),
-        ("domain", str, f"gui/{os.getuid()}"), ("public-port", int, "9882"), ("proxy-pid", int, None),
-        ("ready-timeout-s", float, "30"), ("poll-interval-s", float, "0.5"),
-        ("response-bytes", int, "1048576"), ("chat-probe-model", str, None),
+        ("green-plist", Path, None), ("launch-agents", Path, None), ("domain", str, f"gui/{os.getuid()}"),
+        ("public-port", int, "9882"), ("proxy-pid", int, None), ("ready-timeout-s", float, "30"),
+        ("poll-interval-s", float, "0.5"), ("response-bytes", int, "1048576"), ("chat-probe-model", str, None),
     ):
         default = os.environ.get("BRIDGE_ROLLOUT_" + name.upper().replace("-", "_"), fallback)
         _ = parser.add_argument(f"--{name}", type=kind, default=default, required=kind is Path and default is None)

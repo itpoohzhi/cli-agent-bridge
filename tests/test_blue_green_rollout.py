@@ -20,13 +20,10 @@ class Response:
         self.headers["X-Bridge-Git-Head-Sha"] = sha
         self.headers["X-Bridge-Boot-Ts"] = boot
         self.body = json.dumps({"ok": ok, "data": [{"id": "test"}]}).encode()
-
     def __enter__(self):
         return self
-
     def __exit__(self, *_):
         return False
-
     def read(self, size: int) -> bytes:
         return self.body[:size]
 
@@ -38,19 +35,18 @@ class Host:
         self.ready = True
         self.sha = "b" * 40
         self.models_status = 200
-        self.exit_timeout = 300
+        self.print_timeout = 300
         self.reject_hup = False
         self.fail_bootout = ""
         self.loaded_labels: set[str] = {"generation-blue"}
         self.plist_at_bootout: bytes | None = None
-
     def run(self, argv: Sequence[str], timeout: float) -> str:
         assert timeout > 0
         self.events.append(tuple(argv))
         if argv[0] == "git":
             return "b" * 40 + "\n"
         if argv[1] == "print":
-            return f"\tpid = 42\n\texit timeout = {self.exit_timeout}\n"
+            return f"\tpid = 42\n\texit timeout = {self.print_timeout}\n"
         if argv[1] == "bootstrap":
             label = plistlib.loads(Path(argv[3]).read_bytes())["Label"]
             if label in self.loaded_labels:
@@ -123,11 +119,23 @@ def files(config: bg.Config) -> dict[Path, bytes]:
     return {path: path.read_bytes() for path in config.control_file.parent.rglob("*")
             if path.is_file() and path.name != "rollout.lock"}
 
-def test_inverts_active_generation(host):
+@pytest.mark.parametrize("print_timeout", [300, 60])
+def test_inverts_active_generation(host, capsys, print_timeout):
     config = host.config
+    host.print_timeout = print_timeout
     assert [item.port for item in bg.active_generation(config)] == [19882, 19883]
     host.rollout()
     assert [item.port for item in bg.active_generation(config)] == [19883, 19882]
+    warning = "WARNING: effective launchd exit timeout 60s < plist ExitTimeOut 300s\n"
+    assert capsys.readouterr().out == (warning if print_timeout == 60 else "")
+
+def test_generation_rejects_mismatched_env_exit_timeout(host):
+    green = host.config.green_plist
+    rendered = plistlib.loads(green.read_bytes())
+    rendered["EnvironmentVariables"]["BRIDGE_EXIT_TIMEOUT_S"] = "60"
+    green.write_bytes(plistlib.dumps(rendered))
+    with pytest.raises(bg.RolloutError, match="BRIDGE_EXIT_TIMEOUT_S must match ExitTimeOut"):
+        bg.generation(green)
 
 def test_mismatch_stops_before_mutations(host):
     config = host.config
@@ -143,7 +151,8 @@ def test_mismatch_stops_before_mutations(host):
     ("ready", False, "ok is not true"),
     ("sha", "c" * 40, "SHA mismatch"),
     ("models_status", 401, "HTTP 401"),
-    ("exit_timeout", 60, "ExitTimeOut mismatch"),
+    ("print_timeout", 301, "ExitTimeOut mismatch"),
+    ("print_timeout", 0, "ExitTimeOut mismatch"),
 ])
 def test_phase_a_preserves_route_and_unloads_candidate(host, field, value, message):
     setattr(host, field, value)
@@ -160,7 +169,6 @@ def test_phase_a_preserves_route_and_unloads_candidate(host, field, value, messa
 def test_publish_is_atomic_and_bootout_follows_validation(host, monkeypatch):
     config = host.config
     actual_replace = bg.os.replace
-
     def record_replace(source, destination):
         if destination == config.control_file:
             assert source.parent == destination.parent and source != destination
@@ -168,7 +176,6 @@ def test_publish_is_atomic_and_bootout_follows_validation(host, monkeypatch):
             assert destination.read_bytes() == b"19882\n"
             host.events.append(("replace-control",))
         actual_replace(source, destination)
-
     monkeypatch.setattr(bg.os, "replace", record_replace)
     host.rollout(chat_probe_model="test")
     readiness = host.events.index(("GET", 19883, "/v1/models"))
@@ -256,7 +263,6 @@ def test_dry_run_cli_accepts_env_and_prints_drift_plan(host, monkeypatch, capsys
     assert not host.events
     assert files(config) == before
 
-
 def test_shared_workspace_warns_and_continues(host, capsys):
     green = host.config.green_plist
     rendered = plistlib.loads(green.read_bytes())
@@ -266,35 +272,29 @@ def test_shared_workspace_warns_and_continues(host, capsys):
     assert "WARNING: shared workspace" in capsys.readouterr().out
     assert host.routed_port == 19883
 
-
 def test_align_write_failure_after_hup_rolls_back(host, monkeypatch):
     config = host.config
     original = bg.replace
     before = files(config)
-
     def fail_install(path, data):
         if path == config.launch_agents / "generation-green.plist":
             raise OSError("injected write failure")
         original(path, data)
-
     monkeypatch.setattr(bg, "replace", fail_install)
     with pytest.raises(bg.RolloutError):
         host.rollout()
     assert files(config) == before
     assert [event[-1] for event in host.events if event[0] == "HUP"] == [19883, 19882]
 
-
 def test_progress_renews_readiness_window(host, monkeypatch):
     now = [0.0]
     monkeypatch.setattr(bg.time, "monotonic", lambda: now[0])
-
     def slow_probe(request, limit):
         if request.host.endswith(":19883"):
             elapsed = host.config.ready_timeout_s * 0.75
             assert elapsed < limit
             now[0] += elapsed
         return host.open(request, limit)
-
     bg.rollout(host.config, host.run, slow_probe)
     assert now[0] > host.config.ready_timeout_s
     assert host.routed_port == 19883
