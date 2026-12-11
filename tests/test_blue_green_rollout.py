@@ -13,7 +13,6 @@ import pytest
 
 from deploy import blue_green_rollout as bg
 
-
 class Response:
     def __init__(self, status: int, sha: str, ok: bool = True, boot: str = "1.0") -> None:
         self.status = status
@@ -31,7 +30,6 @@ class Response:
     def read(self, size: int) -> bytes:
         return self.body[:size]
 
-
 class Host:
     def __init__(self, config: bg.Config) -> None:
         self.config = config
@@ -42,7 +40,9 @@ class Host:
         self.models_status = 200
         self.exit_timeout = 300
         self.reject_hup = False
-        self.fail_bootout = False
+        self.fail_bootout = ""
+        self.loaded_labels: set[str] = {"generation-blue"}
+        self.plist_at_bootout: bytes | None = None
 
     def run(self, argv: Sequence[str], timeout: float) -> str:
         assert timeout > 0
@@ -51,8 +51,17 @@ class Host:
             return "b" * 40 + "\n"
         if argv[1] == "print":
             return f"\tpid = 42\n\texit timeout = {self.exit_timeout}\n"
-        if argv[1:] == ["bootout", "gui/123/generation-blue"] and self.fail_bootout:
-            raise bg.RolloutError("bootout failed")
+        if argv[1] == "bootstrap":
+            label = plistlib.loads(Path(argv[3]).read_bytes())["Label"]
+            if label in self.loaded_labels:
+                raise bg.RolloutError(f"{label} already loaded")
+            self.loaded_labels.add(label)
+        if argv[1] == "bootout":
+            label = argv[2].rsplit("/", 1)[-1]
+            self.plist_at_bootout = bg.Snapshot.read(self.config.launch_agents / f"{label}.plist").data
+            if label == self.fail_bootout:
+                raise bg.RolloutError("bootout failed")
+            self.loaded_labels.remove(label)
         return ""
 
     def open(self, request: Request, timeout: float) -> Response:
@@ -76,7 +85,6 @@ class Host:
     def rollout(self, **overrides) -> None:
         bg.rollout(replace(self.config, **overrides), self.run, self.open)
 
-
 def write_generation(path: Path, label: str, port: int) -> None:
     release = path.parent / label
     path.write_bytes(plistlib.dumps({
@@ -87,7 +95,6 @@ def write_generation(path: Path, label: str, port: int) -> None:
         "EnvironmentVariables": {"BRIDGE_PORT": str(port), "BRIDGE_STATE_DIR": str(release / "state")},
         "KeepAlive": True,
     }))
-
 
 @pytest.fixture
 def host(tmp_path, monkeypatch):
@@ -112,18 +119,15 @@ def host(tmp_path, monkeypatch):
     monkeypatch.setenv("BRIDGE_KEY", "test-secret")
     return instance
 
-
 def files(config: bg.Config) -> dict[Path, bytes]:
     return {path: path.read_bytes() for path in config.control_file.parent.rglob("*")
             if path.is_file() and path.name != "rollout.lock"}
-
 
 def test_inverts_active_generation(host):
     config = host.config
     assert [item.port for item in bg.active_generation(config)] == [19882, 19883]
     host.rollout()
     assert [item.port for item in bg.active_generation(config)] == [19883, 19882]
-
 
 def test_mismatch_stops_before_mutations(host):
     config = host.config
@@ -134,7 +138,6 @@ def test_mismatch_stops_before_mutations(host):
     assert files(config) == before
     assert not list(config.control_file.parent.glob("rollout.lock"))
     assert not host.events
-
 
 @pytest.mark.parametrize(("field", "value", "message"), [
     ("ready", False, "ok is not true"),
@@ -153,7 +156,6 @@ def test_phase_a_preserves_route_and_unloads_candidate(host, field, value, messa
     assert host.config.control_file.stat().st_ino == inode
     assert not any(event[0] == "HUP" for event in host.events)
     assert host.events[-1] == ("launchctl", "bootout", "gui/123/generation-green")
-
 
 def test_publish_is_atomic_and_bootout_follows_validation(host, monkeypatch):
     config = host.config
@@ -181,7 +183,6 @@ def test_publish_is_atomic_and_bootout_follows_validation(host, monkeypatch):
     ]
     assert config.control_file.read_bytes() == b"19883\n"
 
-
 def test_align_preserves_other_proxy_keys_and_installs_rendered_candidate(host):
     config = host.config
     expected = plistlib.loads(config.proxy_plist.read_bytes())
@@ -194,32 +195,44 @@ def test_align_preserves_other_proxy_keys_and_installs_rendered_candidate(host):
     assert (config.launch_agents / "generation-green.plist").read_bytes() == config.green_plist.read_bytes()
     assert not (config.launch_agents / "generation-blue.plist").exists()
 
-
-@pytest.mark.parametrize("existing", [False, True])
-def test_phase_b_restores_exact_snapshots_and_signals(host, existing):
+@pytest.mark.parametrize(("existing", "fail_bootout"), [(False, False), (True, False), (False, True)])
+def test_phase_b_restores_snapshots_and_allows_retry(host, existing, fail_bootout):
+    config = host.config
+    target = config.launch_agents / "generation-green.plist"
+    rendered = config.green_plist.read_bytes()
     if existing:
-        target = host.config.launch_agents / "generation-green.plist"
         target.write_bytes(plistlib.dumps({"Label": "generation-green", "stored": "original"}))
     host.reject_hup = True
-    before = files(host.config)
-    with pytest.raises(bg.RolloutError, match="proxy route identity mismatch"):
+    before = files(config)
+    host.fail_bootout = "generation-green" if fail_bootout else ""
+    message = "rollback failed: bootout failed" if fail_bootout else "proxy route identity mismatch"
+    with pytest.raises(bg.RolloutError, match=message):
         host.rollout()
-    assert files(host.config) == before
     assert [event for event in host.events if event[0] == "HUP"] == [
         ("HUP", 42, signal.SIGHUP, 19883), ("HUP", 42, signal.SIGHUP, 19882),
     ]
-    assert not any(event[:2] == ("launchctl", "bootout") for event in host.events)
-
+    assert host.events[-2:] == [("GET", 9882, "/health"), ("launchctl", "bootout", "gui/123/generation-green")]
+    assert host.plist_at_bootout == rendered
+    if fail_bootout:
+        before[target] = rendered
+        assert files(config) == before
+        assert host.loaded_labels == {"generation-blue", "generation-green"}
+        return
+    assert files(config) == before
+    assert host.loaded_labels == {"generation-blue"}
+    host.reject_hup = False
+    host.rollout()
+    assert host.loaded_labels == {"generation-green"}
+    assert host.routed_port == 19883
 
 def test_phase_c_never_restores_old_port(host):
     config = host.config
-    host.fail_bootout = True
+    host.fail_bootout = "generation-blue"
     with pytest.raises(bg.RolloutError, match="phase C: old bootout started"):
         host.rollout()
     assert config.control_file.read_bytes() == b"19883\n"
     assert [event for event in host.events if event[0] == "HUP"] == [("HUP", 42, signal.SIGHUP, 19883)]
     assert bg.active_generation(config)[0].port == 19883
-
 
 def test_flock_refuses_parallel_rollout(host):
     lock = host.config.control_file.with_name("rollout.lock")
@@ -230,7 +243,6 @@ def test_flock_refuses_parallel_rollout(host):
             host.rollout()
     assert not host.events
     assert files(host.config) == before
-
 
 def test_dry_run_cli_accepts_env_and_prints_drift_plan(host, monkeypatch, capsys):
     config = host.config

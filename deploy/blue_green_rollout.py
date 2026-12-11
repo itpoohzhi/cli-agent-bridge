@@ -61,7 +61,7 @@ def choose_generation(port: int, blue: Generation, green: Generation) -> tuple[G
     raise ValueError("STOP: control port does not identify a unique generation")
 def decide_recovery(phase: str) -> bool:
     if phase == "C":
-        raise RuntimeError("phase C: old bootout started; recovery required")
+        raise RolloutError("phase C: old bootout started; recovery required")
     return phase == "B"
 def generation(path: Path) -> Generation:
     data = cast(dict[str, object], plistlib.loads(path.read_bytes()))
@@ -231,30 +231,30 @@ class Rollout:
             self.rollback(candidate, old, pid, aligned, candidate_bytes)
             raise
     def rollback(self, candidate: Generation, old: Identity, pid: int, proxy: bytes, rendered: bytes) -> None:
+        bootout = ["launchctl", "bootout", f"{self.config.domain}/{candidate.label}"]
         try:
             if not decide_recovery(self.phase):
-                _ = self.runner(["launchctl", "bootout", f"{self.config.domain}/{candidate.label}"],
-                                self.config.ready_timeout_s)
+                _ = self.runner(bootout, self.config.ready_timeout_s)
                 return
             control, startup, active, installed = self._snapshots
             assert control.data is not None
             if self.health(int(control.data), self.config.ready_timeout_s) != old:
                 raise RolloutError("old generation changed")
-            for snapshot, written in ((active, active.data), (installed, rendered), (startup, proxy),
-                                      (control, f"{candidate.port}\n".encode("ascii"))):
-                current = Snapshot.read(snapshot.path).data
-                if current == snapshot.data:
-                    continue
-                if current != written:
+            for snapshot, written in ((active, active.data), (startup, proxy),
+                                      (control, f"{candidate.port}\n".encode("ascii")), (installed, rendered)):
+                if snapshot is installed:
+                    os.kill(pid, signal.SIGHUP)
+                    self.validate_new(old)
+                    _ = self.runner(bootout, self.config.ready_timeout_s)
+                if (current := Snapshot.read(snapshot.path).data) not in (snapshot.data, written):
                     raise RolloutError("rollout file changed externally")
-                if snapshot.data is None:
-                    snapshot.path.unlink()
-                    continue
-                replace(snapshot.path, snapshot.data)
-            os.kill(pid, signal.SIGHUP)
-            self.validate_new(old)
+                if current != snapshot.data:
+                    if snapshot.data is None:
+                        snapshot.path.unlink()
+                    else:
+                        replace(snapshot.path, snapshot.data)
         except (RuntimeError, OSError) as exc:
-            raise RolloutError(f"rollback failed: {exc}") from None
+            raise RolloutError(f"rollback failed: {exc}") from exc
 def rollout(config: Config, runner: Runner = run_command, opener: Opener = open_local) -> None:
     if not all(math.isfinite(x) and x > 0 for x in (config.ready_timeout_s, config.poll_interval_s, config.response_bytes)):
         raise RolloutError("timeouts, poll interval and response size must be positive and finite")
