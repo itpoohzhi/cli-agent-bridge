@@ -78,7 +78,8 @@ def _blocked_refusal(guard: CBAttemptGuard, now: float) -> RouteRefusal:
     headers = (("Content-Type", "application/json"),)
     retry_after = None
     if guard.route_cb is not None:
-        retry_after = str(guard.route_cb.retry_after_s((guard.key,), now))
+        # Защитный clamp: гонка истечения cooldown или альтернативный CB не должны дать `Retry-After: 0`.
+        retry_after = str(max(1, int(guard.route_cb.retry_after_s((guard.key,), now))))
         headers += (("Retry-After", retry_after),)
     error = RouteRefusal(503, headers, ALL_ROUTES_OPEN_BODY)
     error.error_code = "all_routes_open"  # pyright: ignore[reportAttributeAccessIssue]

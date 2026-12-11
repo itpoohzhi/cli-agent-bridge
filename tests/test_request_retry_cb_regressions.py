@@ -121,3 +121,22 @@ def test_backpressure_detail_is_not_recordable():
     lease = cb.try_acquire(key)
     assert lease is not None
     cb.release_lease(lease)
+
+
+@pytest.mark.parametrize("value", [0, -3])
+def test_blocked_refusal_retry_after_is_clamped_to_one(value):
+    guard = SimpleNamespace(quota_refusal=None, key=("p", "m", "b"),
+                            route_cb=SimpleNamespace(retry_after_s=Mock(return_value=value)))
+    error = dispatch._blocked_refusal(guard, 1000.0)
+    assert dict(error.response_headers)["Retry-After"] == "1"
+    assert error.retry_after == "1"
+
+
+def test_route_cb_policy_stays_pure_of_backpressure_imports():
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse((Path(__file__).parents[1] / "core/route_cb_policy.py").read_text())
+    imported = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+    imported |= {a.name for node in ast.walk(tree) if isinstance(node, ast.Import) for a in node.names}
+    assert not imported & {"core.local_backpressure", "core.refusal_error_view"}

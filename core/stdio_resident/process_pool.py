@@ -156,11 +156,11 @@ class ResidentProcessPool:
                 start_ev = SlotEvent.CancelRequested if cancel else SlotEvent.WriteError
                 end_ev = SlotEvent.CancelConfirmed if cancel else SlotEvent.TeardownDone
                 _ = self._transition(entry, start_ev)
-                _ = self._slots.pop(entry.slot_id, None)
+                self._detach_for_teardown(entry)
                 teardown_entry = entry
             elif entry.rss_evict_pending:
                 _ = self._transition(entry, SlotEvent.Shutdown)
-                _ = self._slots.pop(entry.slot_id, None)
+                self._detach_for_teardown(entry)
                 teardown_entry = entry
             else:
                 effects = self._transition(entry, SlotEvent.TurnTerminal)
@@ -173,7 +173,7 @@ class ResidentProcessPool:
                     if entry.state is SlotState.READY:
                         ev = SlotEvent.TtlExpired if expired else SlotEvent.Shutdown
                         _ = self._transition(entry, ev)
-                    _ = self._slots.pop(entry.slot_id, None)
+                    self._detach_for_teardown(entry)
                     teardown_entry = entry
                 else:
                     self._cv.notify_all()
@@ -184,7 +184,7 @@ class ResidentProcessPool:
             with self._cv:
                 if end_ev is not None:
                     _ = self._transition(teardown_entry, end_ev)
-                if teardown_entry.dead and not self._closed:
+                if teardown_entry.dead and not self._closed and self._config.max_total_slots is None:
                     self._slots[teardown_entry.slot_id] = teardown_entry
                 self._cv.notify_all()
         return True
@@ -324,7 +324,7 @@ class ResidentProcessPool:
                     and (now - entry.last_used_mono) > self._config.idle_timeout_s
                 ):
                     _ = self._transition(entry, SlotEvent.Shutdown)
-                    _ = self._slots.pop(entry.slot_id, None)
+                    self._detach_for_teardown(entry)
                     idle_victims.append(entry)
                     closed_any = True
             if closed_any:
@@ -368,7 +368,7 @@ class ResidentProcessPool:
                     continue
                 if entry.state is SlotState.READY and entry.lease_id is None:
                     _ = self._transition(entry, SlotEvent.Shutdown)
-                    _ = self._slots.pop(slot_id, None)
+                    self._detach_for_teardown(entry)
                     rss_victims.append(entry)
                 elif entry.lease_id is not None:
                     entry.rss_evict_pending = True
@@ -395,7 +395,7 @@ class ResidentProcessPool:
                 if self._slots.get(entry.slot_id) is entry:
                     entry.lease_id = None
                     _ = self._transition(entry, SlotEvent.Shutdown)
-                    _ = self._slots.pop(entry.slot_id, None)
+                    self._detach_for_teardown(entry)
                     changed = True
             if changed:
                 self._cv.notify_all()
@@ -412,6 +412,10 @@ class ResidentProcessPool:
         failed_ids = {id(e) for e in failed_entries}
         for entry in entries:
             if id(entry) not in failed_ids:
+                if self._config.max_total_slots is not None:
+                    with self._cv:
+                        _ = self._slots.pop(entry.slot_id, None)
+                        self._cv.notify_all()
                 self._cleanup_zc_home(entry)
         return first_error
 
@@ -428,6 +432,8 @@ class ResidentProcessPool:
                 self._cv.notify_all()
 
     def _try_make_room(self, affinity_key: SlotAffinityKey, is_ephemeral: bool) -> bool:
+        if self._config.max_total_slots is not None:
+            return self._try_make_shared_room(affinity_key, is_ephemeral, self._config.max_total_slots)
         if is_ephemeral:
             eph_count = sum(1 for e in self._slots.values() if e.is_ephemeral)
             return eph_count < self._config.max_ephemeral_slots
@@ -454,6 +460,41 @@ class ResidentProcessPool:
                 return False
             self._close_slot(victim, self._config.cancel_grace_s)
 
+    def _try_make_shared_room(
+        self, affinity_key: SlotAffinityKey, is_ephemeral: bool, total_cap: int,
+    ) -> bool:
+        """Keep every tracked process, including quarantined teardown, in one budget."""
+        eph_count = sum(e.is_ephemeral for e in self._slots.values())
+        if is_ephemeral and eph_count >= self._config.max_ephemeral_slots:
+            return False
+        maximum = min(self._config.max_slots, max(0, total_cap - eph_count))
+        if not is_ephemeral and maximum == 0:
+            return False
+        principal_limit = min(self._config.max_slots_per_principal or maximum, maximum)
+        while True:
+            hot_slots = [e for e in self._slots.values() if not e.is_ephemeral]
+            principal_slots = [e for e in hot_slots if e.affinity_key.owner_hash == affinity_key.owner_hash]
+            if is_ephemeral and len(self._slots) < total_cap:
+                return True
+            capacity = len(hot_slots) if is_ephemeral else maximum
+            if is_stdio_pool_model_tier_protection_enabled():
+                has_room, victim = plan_tier_eviction(
+                    hot_slots, [] if is_ephemeral else principal_slots, affinity_key.model,
+                    (capacity, capacity if is_ephemeral else principal_limit,
+                     min(self._config.high_tier_reserve_slots, capacity)),
+                )
+                if has_room and len(self._slots) < total_cap:
+                    return True
+            elif not is_ephemeral and len(principal_slots) >= principal_limit:
+                victim = self._least_recently_used_ready(principal_slots)
+            elif not is_ephemeral and len(hot_slots) < maximum and len(self._slots) < total_cap:
+                return True
+            else:
+                victim = self._least_recently_used_ready(hot_slots)
+            if victim is None:
+                return False
+            self._close_slot(victim, self._config.cancel_grace_s)
+
     def idle_binding(self, affinity_key: SlotAffinityKey) -> SlotBinding | None:
         res: SlotBinding | None = None
         with self._cv:
@@ -463,10 +504,15 @@ class ResidentProcessPool:
                     res = SlotBinding(entry.slot_id, entry.handle.generation)
         return res
 
+    def _detach_for_teardown(self, entry: _SlotEntry) -> None:
+        """Shared capacity stays reserved while termination runs outside the lock."""
+        if self._config.max_total_slots is None:
+            _ = self._slots.pop(entry.slot_id, None)
+
     def _detach_entry_locked(self, entry: _SlotEntry) -> None:
         entry.lease_id = "__closing__"
         self._transition(entry, SlotEvent.Shutdown)
-        self._slots.pop(entry.slot_id, None)
+        self._detach_for_teardown(entry)
         self._cv.notify_all()
 
     def close_if_idle(self, slot_id: str, generation: int) -> bool:
@@ -474,7 +520,10 @@ class ResidentProcessPool:
         with self._cv:
             entry = self._slots.get(slot_id)
             if entry:
-                if all((not entry.dead, not entry.lease_id, entry.handle.generation == generation)):
+                if (
+                    all((not entry.dead, not entry.lease_id, entry.handle.generation == generation))
+                    and (self._config.max_total_slots is None or entry.state is SlotState.READY)
+                ):
                     self._detach_entry_locked(entry)
                     target = entry
         if target:
