@@ -11,6 +11,16 @@ from core.turn_session_manager import MAX_TURN_TEXT_BYTES
 from core.v2_attempt import BridgeResult
 
 
+def _sse_frame_payload(frame: bytes) -> bytes | None:
+    """Извлекает объединённый payload из строк data: одного SSE-кадра."""
+    data_lines: list[bytes] = []
+    for line in frame.splitlines():
+        if not line.startswith(b"data:"):
+            continue
+        data_lines.append(line[6:] if line.startswith(b"data: ") else line[5:])
+    return b"\n".join(data_lines) if data_lines else None
+
+
 class RequestAttemptSink:
     """Keep one downstream stream across attempts; suppress empty terminal success."""
 
@@ -77,11 +87,12 @@ class RequestAttemptSink:
         """Перехватывает некоммитнутый SSE-кадр с ошибкой и поднимает UpstreamStreamRefusal."""
         if self.scope.content_committed:
             return
-        for frame in data.split(b"\n\n"):
-            if not frame.startswith(b"data: "):
+        for frame in data.replace(b"\r\n", b"\n").split(b"\n\n"):
+            raw_payload = _sse_frame_payload(frame)
+            if raw_payload is None or raw_payload.strip() == b"[DONE]":
                 continue
             try:
-                obj = json.loads(frame[6:])
+                obj = json.loads(raw_payload)
             except (ValueError, UnicodeError):
                 continue
             if not isinstance(obj, dict):
