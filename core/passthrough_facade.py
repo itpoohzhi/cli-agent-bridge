@@ -1,6 +1,7 @@
 """Композиция HTTP и passthrough через живые порты server, без обратного импорта."""
 from __future__ import annotations
 import os
+import sys
 import re
 import threading
 import time
@@ -19,16 +20,15 @@ from core.passthrough_exchange import _validate_endpoint, internal_trace_scope
 from core.passthrough_turn_store import _RecordingSink, begin_attempt, flush_terminal, note_attempt_error, passthrough_headers, record_outcome, register_turn, turn_lifecycle
 from core.provider_route_scope import dispatch_scoped_single, filter_dispatch_routes
 from core.quota_classifier import QuotaRules
-from core.retry_control import MAX_RETRY_RATIO, MAX_TOTAL_ATTEMPTS_LIMIT, CircuitPolicy, RetryReservation, RetrySizing, RetryTokenBucket, RouteCandidate, validate_retry_sizing
+from core.retry_control import MAX_TOTAL_ATTEMPTS_LIMIT, CircuitPolicy, RetryReservation, RetrySizing, RetryTokenBucket, RouteCandidate
 from core.route_cb import RouteCB, RouteCBConfig, RouteCircuitBreaker, resolve_provider
 from core.route_cb_guard import acquire_cb_guard, get_route_cb
-from core.route_attempts import BRIDGE_OWNER, STATELESS_REPLAY_ENDPOINTS, AttemptPhase, AttemptState, RouteAttempt, RouteFailover, RouteRefusal, evaluate_replay, failover_from_mapping, normalize_replay_endpoint
+from core.route_attempts import AttemptPhase, AttemptState, RouteAttempt, RouteFailover, RouteRefusal, failover_from_mapping
 from core.route_failure_telemetry import emit_route_failure, finalize_passthrough_serve, finalize_routes_exit
 from core.route_eligibility import EligibilityFacts, request_snapshot, route_eligible
 from core.route_health_policy import RetryBudgetConfig, compute_attempt_decision
 from core.routing_contract import ROUTING_ALGORITHM, PreSendTransientError, parse_routes
 from core.routing_weights_runtime import base_model_routing as _model_routing, effective_model_routing  # noqa: F401
-from core.runtime_env import NumSpec, parse_number
 from core.transport_credentials import credential_ready
 from core.transport_routing import route_order
 from core.transport_settings import ROUTING_FLAG, resolve_transport_seed
@@ -82,11 +82,19 @@ def serve_passthrough(handler: Any, host: Any, call: PassthroughCall) -> None:
     sink = sink if turn is None else _RecordingSink(sink)
     attempt = getattr(handler, "_transport_attempt", None)
     sink.accepts_presend_errors, sink.presend_deadline = attempt is not None and not getattr(handler, "_headers_already_sent", False), attempt.deadline_s if attempt is not None else None
+    from core.request_retry_scope import current_scope
+    from core.request_retry_sink import RequestAttemptSink
+    retry_scope = current_scope()
+    if retry_scope is not None:
+        sink = RequestAttemptSink(sink, retry_scope)
+        sink.accepts_presend_errors = not retry_scope.content_committed
     try:
         with turn_lifecycle(host.TURN_MANAGER, turn, sink), internal_trace_scope(extra_headers):
             if live_id:
                 host.get_registry().register(live_id, host._owner_token_hash(handler), window)
             adapter.handle(path=handler.path, raw_body=raw, request=request, headers=passthrough_headers(handler, host, call), sink=sink, **({"window": window} if live_id else {}))
+            if isinstance(sink, RequestAttemptSink):
+                sink.finish()
         record_outcome(handler, host, sink, call.model_id, (adapter.id, None))
     except RouteRefusal as error:
         attempt.advance_to(AttemptPhase.RESPONSE_HEADERS, error.status_code)
@@ -141,17 +149,9 @@ class _RuntimeState:
 
 _RUNTIME = _RuntimeState()
 
-def _begin_retry_request(config: RetryBudgetConfig, eligible_routes: int) -> RetryReservation:
-    """Старт logical request: sizing из окружения, admit_primary и upfront-резервация."""
-    prefix, env = "BRIDGE_TRANSPORT_RETRY_BUCKET_", os.environ
-    capacity = parse_number(env, NumSpec((prefix + "CAPACITY",), 100, 1, float("inf")))
-    ratio = parse_number(env, NumSpec((prefix + "RATIO",), MAX_RETRY_RATIO, 0, float("inf")))
-    with _RUNTIME.lock:
-        sizing = validate_retry_sizing({"capacity": capacity, "retry_ratio": ratio, "max_total_attempts": min(config.max_attempts, MAX_TOTAL_ATTEMPTS_LIMIT)})
-        if _RUNTIME.bucket is None or sizing != _RUNTIME.sizing:
-            _RUNTIME.bucket, _RUNTIME.sizing = RetryTokenBucket(sizing), sizing
-        _RUNTIME.bucket.admit_primary()
-        return _RUNTIME.bucket.reserve(eligible_routes)
+def _begin_retry_request(config: RetryBudgetConfig, eligible_routes: int, *, allow_borrow: bool = False) -> RetryReservation:
+    from core.request_retry_budget import begin_retry_request
+    return begin_retry_request(_RUNTIME, config, eligible_routes, allow_borrow=allow_borrow)
 
 def _retry_token(reservation: RetryReservation | None) -> bool:
     """Только расход собственной резервации запроса; без неё — отказ."""
@@ -193,30 +193,9 @@ def _attempt(route: Any, spec: Any, body: Any, attempt: RouteAttempt) -> None:
     finally:
         route.handler._transport_attempt = None
 
-def _replay_gate(
-    route: Any, state: AttemptState | None, config: RetryBudgetConfig,
-    declared: RouteFailover | None = None,
-) -> bool:
-    """Fail-closed: без известного effort и без реальных фактов попытки replay запрещён."""
-    if state is None:
-        return True
-    if (
-        not _effort(route)
-        and declared is not None
-        and declared.opt_in
-        and (state.status_code in declared.statuses or state.status_code in (401, 429, 503))
-        and not state.committed
-    ):
-        # Маршрут явно объявил этот статус отказом слота: переход к следующему
-        # слоту того же объявления — не replay исполненного запроса, а failover.
-        return True
-    path = getattr(route.handler, "path", None)
-    effort = _effort(route)
-    endpoint = normalize_replay_endpoint(path) if isinstance(path, str) else ""
-    if not effort:
-        return False
-    facts: dict[str, object] = {"status_code": state.status_code, "timed_out": state.timed_out, "truncated": state.truncated, "wire_send_started": state.body_sent, "endpoint": endpoint, "tool_side_effects": state.tool_side_effects or endpoint not in STATELESS_REPLAY_ENDPOINTS, "downstream_committed": state.committed, "retry_owner": BRIDGE_OWNER, "max_total_attempts": config.max_attempts, "canonical_model_id": route.model_id, "effort": effort}
-    return evaluate_replay(facts)["replay_allowed"] is True
+def _replay_gate(route: Any, state: AttemptState | None, config: RetryBudgetConfig, declared: RouteFailover | None = None) -> bool:
+    from core.request_retry_replay import replay_gate
+    return replay_gate(route, state, config, declared, _effort(route))
 
 def _route_failover(route: Any, backend: str) -> RouteFailover:
     """Per-route opt-in: контракт только этого бэкенда, без объединения по модели."""
@@ -247,6 +226,9 @@ _emit_route_failure = emit_route_failure
 
 
 def _run_routes(route: Any, routes: Any, seed: str, policy: Any) -> None:
+    from core.request_retry_dispatch import run_routes_if_enabled
+    if run_routes_if_enabled(route, routes, seed, policy, sys.modules[__name__]):
+        return
     from core.passthrough_key_failover import build_failover_walk, record_route_failure
     defaults = RetryBudgetConfig()
     config = RetryBudgetConfig(**{field.name: type(getattr(defaults, field.name))(os.environ.get("BRIDGE_TRANSPORT_" + field.name.upper(), getattr(defaults, field.name))) for field in fields(defaults)})
@@ -318,6 +300,9 @@ def _request_policy(route: Any) -> Any:
 def _dispatch(route: Any) -> None:
     routing = effective_model_routing(route.model_id, route.model)
     if not (route.host.flag_enabled(ROUTING_FLAG) and routing and routing.get("enabled", True)):
+        from core.request_retry_dispatch import run_single_if_enabled
+        if run_single_if_enabled(route, routing, sys.modules[__name__]):
+            return
         dispatch_scoped_single(route, routing, _pem.apply_attempt_effort_map, prepare_post_body, dispatch_route)
         return
     route = replace(route, model={**route.model, "routing": routing})

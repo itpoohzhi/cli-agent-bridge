@@ -78,6 +78,9 @@ def is_precommit(handler: object, live_sent: int = 0) -> bool:
     attempt: object = getattr(handler, "_transport_attempt", None)
     if attempt is None:
         return False
+    scope = getattr(handler, "_request_retry_scope", None)
+    if scope is not None:
+        return not scope.content_committed and (not scope.headers_committed or scope.flags.retry_after_keepalive_headers_enabled)
     if bool(getattr(handler, "_headers_already_sent", False)):
         return False
     state: object = getattr(attempt, "state", None)

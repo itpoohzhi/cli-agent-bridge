@@ -1769,9 +1769,8 @@ class _HandlerSink(ResponseSink):
 
     def start(self, status: int, headers: list[tuple[str, str]]) -> None:
         self.status = int(status)
-        # Клиентский ответ реально записывается здесь: с этого момента replay запрещён.
         attempt = getattr(self._handler, "_transport_attempt", None)
-        if attempt is not None:
+        if attempt is not None and getattr(self._handler, "_request_retry_scope", None) is None:
             attempt.advance_to(AttemptPhase.COMMITTED)
         telemetry_note(self._handler, first_byte=True)
         capture_agy_slot_header(self._handler, headers)
@@ -1782,7 +1781,7 @@ class _HandlerSink(ResponseSink):
             _zc_http.emit_passthrough_headers(self._handler, headers, self._DROP | self._extra_names, self._extra_headers, lambda k, b: allow_hub_client_response_header(k, b, self._handler, _LOOPBACK_PEERS))
             if not any(key.lower() == "content-length" for key, _ in headers):
                 self._handler.close_connection = (
-                    True  # тело без длины (SSE) — конец по закрытию
+                    True
                 )
             self._handler.end_headers()
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
@@ -5251,8 +5250,9 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             from core.turn_mode_cancel_policy import TurnMode
             if self._turn_mode is not TurnMode.DETACHED:
                 raise
-
     def _emit(self, data: str) -> bool:
+        from core.request_retry_sink import note_native_frame
+        note_native_frame(self, data)
         try:
             self.wfile.write(data.encode("utf-8"))
             self.wfile.flush()
