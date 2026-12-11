@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "BRIDGE_SQ_PROBE_DEADLINE_S": 45.0,
+  "config_key": "probe_deadline_s",
+  "env_alias": "BRIDGE_SQ_PROBE_DEADLINE_S",
+  "rollback_value": 5.0,
+  "derivation": "ceil(1.5 * 29.90s) = 45.0s vs observed_max=37.10s (+7.90s margin)",
+  "notes": "Выведено из измеренных квантилей проб (n=275, p50=5.10s, max=37.10s): прежнее значение 5.0s < p50 вызывало >50% ложных обрывов. Интервалы карантина (300.0s) и лимит параллельных проб (8) сохраняются; ticker_join_timeout_s автоматически пересчитывается до 47.0s.",
+  "rollback_target": ":9882",
+  "rollback_steps": [
+    "Для горячего отката на :9882 установить в активном dynamic config JSON ключ \"BRIDGE_SQ_PROBE_DEADLINE_S\": 5.0 (перезапуск процесса не требуется).",
+    "Проверить, что адаптер настроек карантина применил новый снимок с probe_deadline_s=5.0 и пересчитанным ticker_join_timeout_s=7.0.",
+    "При управлении через переменные окружения выставить BRIDGE_SQ_PROBE_DEADLINE_S=5.0 и перезапустить инстанс на :9882."
+  ]
+}

@@ -4,11 +4,10 @@ from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
-from core.backend_adapter import PreSendTransientError as AdapterPreSendError
 from core.routing_contract import PreSendTransientError
 from core.sq_types import Outcome
 
-_TRANSPORT_ERRORS = (OSError, PreSendTransientError, AdapterPreSendError)
+_TRANSPORT_ERRORS = (OSError, PreSendTransientError)
 _STATUS_OUTCOMES: dict[int, Outcome] = {429: Outcome.FAIL_429, 503: Outcome.FAIL_503}
 
 

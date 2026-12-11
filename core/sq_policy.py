@@ -10,7 +10,10 @@ DEFAULT_QUARANTINE_TTL_S = 300.0
 DEFAULT_PROBE_INTERVAL_S = 300.0
 DEFAULT_ENABLED = False
 DEFAULT_SINGLE_ROUTE_PROTECTION_ENABLED = False
-DEFAULT_PROBE_DEADLINE_S = 5.0
+# Выведено из измеренных квантилей проб (n=275):
+# ceil(1.5 * 29.90s) = 45.0s > max 37.10s (запас +7.90s).
+# Прежнее 5.0s < p50 5.10s вызывало >50% ложных обрывов; не хардкод под модель.
+DEFAULT_PROBE_DEADLINE_S = 45.0
 DEFAULT_PROBE_CLEANUP_S = 1.0
 DEFAULT_MAX_CONCURRENT_PROBES = 8
 DEFAULT_MAX_PROBE_INTENTS = 128
