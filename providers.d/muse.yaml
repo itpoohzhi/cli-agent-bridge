@@ -68,8 +68,13 @@ models_overrides:
     default_effort: max
     context_window: 1048576
     max_tokens: 131072
-    input: [text]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    # Живой двухцветный vision-ценз (RED->'red' AND BLUE->'blue') 2/2 на уровне max.
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: msp-inline-image
+      proof: {method: msp-inline-image, impl_version: 1, binary_sha256: ffb95b823e2a71f49ce98f9ddcb7cd7c731b77615aae9f5f253819c69453079f, formats: [image/png], efforts_proven: [max], verified_at: '2026-12-11'}
     policy_lines: [321]
   muse-wonder-1.0:
     name: Muse Wonder 1.0 (Muse Meta bridge)
@@ -77,8 +82,13 @@ models_overrides:
     default_effort: high
     context_window: 1048576
     max_tokens: 131072
-    input: [text]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    # Живой двухцветный vision-ценз 10/10 по 5 уровням effort.
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: msp-inline-image
+      proof: {method: msp-inline-image, impl_version: 1, binary_sha256: ffb95b823e2a71f49ce98f9ddcb7cd7c731b77615aae9f5f253819c69453079f, formats: [image/png], efforts_proven: [minimal, low, medium, high, max], verified_at: '2026-12-11'}
     policy_lines: [321]
   muse-wonder-full-1.0:
     name: Muse Wonder Full 1.0 (Muse Meta bridge)
@@ -86,8 +96,13 @@ models_overrides:
     default_effort: high
     context_window: 1048576
     max_tokens: 131072
-    input: [text]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    # Живой двухцветный vision-ценз 10/10 по 5 уровням effort.
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: msp-inline-image
+      proof: {method: msp-inline-image, impl_version: 1, binary_sha256: ffb95b823e2a71f49ce98f9ddcb7cd7c731b77615aae9f5f253819c69453079f, formats: [image/png], efforts_proven: [minimal, low, medium, high, max], verified_at: '2026-12-11'}
     policy_lines: [321]
 params:
   effort_field: reasoning_effort

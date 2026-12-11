@@ -2342,8 +2342,26 @@
       "default_effort": "max",
       "context_window": 1048576,
       "max_tokens": 131072,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "msp-inline-image",
+        "proof": {
+          "method": "msp-inline-image",
+          "impl_version": 1,
+          "binary_sha256": "ffb95b823e2a71f49ce98f9ddcb7cd7c731b77615aae9f5f253819c69453079f",
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "max"
+          ],
+          "verified_at": "2026-12-11"
+        }
       },
       "policy_lines": [
         321
@@ -2363,8 +2381,30 @@
       "default_effort": "high",
       "context_window": 1048576,
       "max_tokens": 131072,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "msp-inline-image",
+        "proof": {
+          "method": "msp-inline-image",
+          "impl_version": 1,
+          "binary_sha256": "ffb95b823e2a71f49ce98f9ddcb7cd7c731b77615aae9f5f253819c69453079f",
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "max"
+          ],
+          "verified_at": "2026-12-11"
+        }
       },
       "policy_lines": [
         321
@@ -2384,8 +2424,30 @@
       "default_effort": "high",
       "context_window": 1048576,
       "max_tokens": 131072,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "msp-inline-image",
+        "proof": {
+          "method": "msp-inline-image",
+          "impl_version": 1,
+          "binary_sha256": "ffb95b823e2a71f49ce98f9ddcb7cd7c731b77615aae9f5f253819c69453079f",
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "max"
+          ],
+          "verified_at": "2026-12-11"
+        }
       },
       "policy_lines": [
         321

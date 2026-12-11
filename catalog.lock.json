@@ -1,7 +1,7 @@
 {
-  "compiled_at": "2026-12-10T23:05:49+0300",
+  "compiled_at": "2026-12-11T17:55:11+0300",
   "compiler_version": 1,
-  "fleet_sha256": "d7166a1a59cb1a45f26454cbbd4876386fce91cd1570ae1444cf61d09cab98d1",
+  "fleet_sha256": "9e184e005f2774a1a29187d1045af845dc3b4857ea10841fa1139c0dfb6befbc",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
@@ -10,7 +10,7 @@
       "claude-p-bridge-http.yaml": "6f3bf33fffcb0ad12807103d54767bebff6acde08edcb5b08f093cf076c5ea05",
       "claude-p.yaml": "2750b4b51e153a3d87049a08299388a48f781da630096cd08a5b1219e4d0164a",
       "cloudru.yaml": "81fc64c0f71362d4ccb08a453e59e8b9ebe0d5880226958e2b936f7e85ec6ab5",
-      "codex.yaml": "f8ac17e6b3289391d9075dfc6651556c358232b6cce9e69315260e248e4709f2",
+      "codex.yaml": "a5fbf0eefdbca781bcb7b057034945b9a7ad036161076b09da632eebb87a93d0",
       "dashscope-intl-k2.yaml": "ca41f670761df17cda3bb91c6b1f37630f02323c1c8f8b7f2ec4e00098559203",
       "dashscope-intl-k3.yaml": "6fb73ed3f555f155f9414c51d85fb795b2606aeffe0ae821730930ca5edd807a",
       "dashscope-intl-k4.yaml": "2c7980065dcb8f52a85f59b6ec41abf08a65552ee06ea0da4a030e75f67d6946",
@@ -18,7 +18,7 @@
       "deepseek-direct.yaml": "acc2f259ee2b16053286dff1bae3fbcd6ebc036059600b4f78a25a6964528690",
       "droid.yaml": "d2e2381093c695824123749e302d57028a113b7a522d7b29a8cdcc6b1c661e47",
       "gigachat-corp.yaml": "ce7996395c027b2a0bd5ce0d04efcae0843e8ba0b3d93223698124e76d9bfba0",
-      "muse.yaml": "eed248dd37bacb8353a29444d7d846026eb835c5e5325022e7f493ca39012cb9",
+      "muse.yaml": "c987867b4126e807cce5cbff7ca76bd7ac6de21a3afe47925498fe91bbb4b155",
       "neuralwatt-flex.yaml": "fc6264b9ff09069f9f9936d2bd364cf313ab5a992562ac048684b55bd692112d",
       "neuralwatt-speed.yaml": "2f9606892d6cd4f4a39ed725cf426fbca6fcf4ed2d4731c4ca47ba2a6e6d4453",
       "neuralwatt.yaml": "3d9bc16c2323dd95aaa7e56a9d45a538de904a661146d23800c7a606cf5fb010",
@@ -36,7 +36,7 @@
       "qoder-acp.yaml": "09742c647f173a20bc454e3e2b597af10b760f09c1e0653f1330bb756f059879",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "4c2ad9caa4e07efca3e7af76fec8a85c53b4cb46d5ef7c332c75ab671424d5d6"
+    "manifests_sha256": "cfe741edc7d08558585386fbf322496d7460b580e1beb379e8a941dbe9d97cf6"
   },
   "models": {
     "beam-free": {
