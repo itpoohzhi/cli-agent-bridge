@@ -84,7 +84,7 @@ class RetryReservation:
             return unused
 
 class RetryTokenBucket:
-    """Владелец токенов: старт пустой, restart/reload токены не досыпает."""
+    """Empty start; optional debt floor -(max_total_attempts-1), repaid by primary credits; reload adds no tokens."""
 
     def __init__(self, sizing: RetrySizing | Mapping[str, object] | None) -> None:
         self._sizing: RetrySizing = validate_retry_sizing(sizing)
@@ -109,12 +109,13 @@ class RetryTokenBucket:
         with self._lock:
             self._credit(Decimal(str(self._sizing.retry_ratio)))
 
-    def reserve(self, eligible_routes: int) -> RetryReservation:
+    def reserve(self, eligible_routes: int, *, allow_borrow: bool = False) -> RetryReservation:
         """Списывает upfront не больше attempt-cap, маршрутов и целых токенов."""
         with self._lock:
             reserved = 0
             if self.enabled and type(eligible_routes) is int:
-                whole = int(self._tokens.to_integral_value(rounding=ROUND_FLOOR))
+                allowance = self._sizing.max_total_attempts - 1 if allow_borrow else 0
+                whole = int((self._tokens + Decimal(allowance)).to_integral_value(rounding=ROUND_FLOOR))
                 reserved = max(0, min(whole, eligible_routes - 1, self._sizing.max_total_attempts - 1))
             self._tokens -= Decimal(reserved)
             return RetryReservation(self, reserved, self._generation)
@@ -125,7 +126,6 @@ class RetryTokenBucket:
             self._generation += 1
             self._sizing = validate_retry_sizing(sizing)
             self._tokens = Decimal(0) if not self.enabled else min(Decimal(str(self._sizing.capacity)), self._tokens)
-
 class CircuitState(str, Enum):
     CLOSED = "closed"
     OPEN = "open"

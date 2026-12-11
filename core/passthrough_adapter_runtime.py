@@ -15,6 +15,7 @@ from functools import partial
 from typing import Any, Protocol, TypedDict, cast, final
 
 from core import defaults as D, passthrough_precommit
+from core.request_retry_transport import bind_scoped_deadline, raise_scoped_open_error, raise_scoped_refusal
 from core.backend_adapter import PreSendTransientError
 from core.liveness_signals import LivenessWindow, passthrough_window
 from core.nonstream_aggregator import internal_stream_body, request_deadlines
@@ -148,6 +149,7 @@ class _RequestRuntime:
         self.deadline, self.open_deadline = options.deadlines_fn(adapter.limits, self.internal)
         self.slide = open_sliding_deadline(self.deadline, adapter.limits, self.internal, exchange.request, options.sliding_enabled)
         window, self.slide = passthrough_precommit.request_window(window, self.slide)
+        self.slide = bind_scoped_deadline(exchange.sink, self.slide)
         self.exchange = replace(exchange, path=path, raw_body=raw, window=window)
         self.connection: http.client.HTTPConnection | None = None
         self.response: http.client.HTTPResponse | None = None
@@ -180,7 +182,6 @@ class _RequestRuntime:
             self._socket = sock
             self._check()
             self.delivery = DeliveryState.MAYBE_SENT
-
     def _on_pooling(self, enabled: bool) -> None:
         self.pooling = enabled
 
@@ -191,7 +192,6 @@ class _RequestRuntime:
             raise TimeoutError("upstream deadline exceeded")
 
     def open_response(self) -> bool:
-        """Только connect-ошибка может выйти как PreSendTransientError."""
         request, adapter = self.exchange, self.adapter
         try:
             self._check()
@@ -208,15 +208,15 @@ class _RequestRuntime:
             model, request_id = fail_context(request.request, request.headers, adapter.host)
             adapter._fail_io(request.sink, error.status_code == 504 or isinstance(error.__cause__, TimeoutError), model=model, request_id=request_id)
             return False
-        except (OSError, http.client.HTTPException) as error:
+        except (OSError, EOFError, http.client.HTTPException) as error:
             if fsm_enabled() and (self._fsm.is_client_cancelled() or request.sink.client_gone()):
                 self._fsm.on_client_gone()
                 raise adapter._client_gone_exc() from error
+            raise_scoped_open_error(self, error)
             model, request_id = fail_context(request.request, request.headers, adapter.host)
             adapter._fail_io(request.sink, self._is_timeout_error(error), model=model, request_id=request_id)
             return False
         return True
-
     def retry_allowed(self) -> bool:
         """Повтор требует отсутствия отправки либо явного отказа исполнения."""
         return AttemptFsm.decide_retry(
@@ -268,13 +268,12 @@ class _RequestRuntime:
                 return self._reopen_response(), False
         self.successful = self.adapter._emit_response(response, self.exchange.sink, (body_400, False))
         return response, True
-
     def respond(self) -> None:
-        """Повторяет только явные HTTP-отказы до передачи тела клиенту."""
         response, request, adapter = self.response, self.exchange, self.adapter
         if response is None:
             raise RuntimeError("missing_upstream_response")
-        if response.status == 400 and self._stream_options_injected:
+        scoped = getattr(request.sink, "scope", None) is not None
+        if response.status == 400 and self._stream_options_injected and not scoped:
             response, emitted = self._handle_stream_options_400(response)
             if emitted:
                 return
@@ -287,6 +286,7 @@ class _RequestRuntime:
                 headers = tuple(adapter._response_headers(response)) + (("Content-Length", str(len(body))),)
                 self._check()
                 refusal = transport_refusal(PassthroughRouteRefusal(response.status, headers, body), getattr(adapter, "base_url", None) or (getattr(adapter, "config", None) or {}).get("base_url"))
+                raise_scoped_refusal(request.sink, refusal, response.status, body)
                 setattr(request.sink, "local_trusted", getattr(refusal, "local_trusted", False))
                 if evaluation.is_refusal or is_canonical_local_refusal(refusal):
                     self.delivery = DeliveryState.REJECTED_BEFORE_EXECUTION
@@ -302,7 +302,7 @@ class _RequestRuntime:
             window=request.window, slide=self.slide, headers=request.headers,
             affinity_uuid=self.affinity_info.get("affinity_uuid"),
             affinity_scope=self.affinity_info.get("affinity_scope"),
-            reopen=pick_reopen_fn(self.internal, request.sink, self._reopen_response) if getattr(request.sink, "accepts_presend_errors", False) and self.attempt_index < 1 else None,
+            reopen=pick_reopen_fn(self.internal, request.sink, self._reopen_response) if not scoped and getattr(request.sink, "accepts_presend_errors", False) and self.attempt_index < 1 else None,
         )
 
     def trigger_client_gone(self) -> None:
@@ -372,7 +372,7 @@ def handle_request(
                 if runtime.open_response():
                     runtime.respond()
             except PreSendTransientError:
-                if runtime.retry_allowed():
+                if runtime.retry_allowed() or getattr(exchange.sink, "scope", None) is not None:
                     raise
                 raise OSError("upstream failure after possible delivery") from None
             except Exception as error:

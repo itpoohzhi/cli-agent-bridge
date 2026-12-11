@@ -59,6 +59,7 @@ _SAFE_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "warm_slot_mismatch_after_retry",
         "invalid_upstream_encoding",
         "resident_turn_failed",
+        "empty_result",
         "slot_lease_timeout",
         "turn_timeout",
         "rate_limit_exceeded",

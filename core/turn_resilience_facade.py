@@ -70,6 +70,11 @@ def _facts(ctx: Mapping[str, object]) -> DeliveryFacts:
     return tracker.snapshot() if isinstance(tracker, ContentDeliveryTracker) else DeliveryFacts()
 
 
+def hub_content_committed(tracker: ContentDeliveryTracker, latched: bool) -> bool:
+    """Hub retry owner shares AD-002 delivery facts; the semantic latch never resets."""
+    return latched or tracker.snapshot().delivered
+
+
 def _network_transient(out: Mapping[str, object]) -> bool:
     text = out.get("err")
     kind = classify_transport_failure(text, read_transport_failure_config()).kind

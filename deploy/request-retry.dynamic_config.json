@@ -1,0 +1,10 @@
+{
+  "request_retry_orchestrator_enabled": false,
+  "request_retry_same_route_enabled": false,
+  "request_retry_failover_enabled": false,
+  "retry_after_keepalive_headers_enabled": false,
+  "retry_replay_gate_fix_enabled": false,
+  "retry_bucket_cold_start_fix_enabled": false,
+  "empty_result_detection_enabled": false,
+  "maybe_sent_retry_enabled": false
+}

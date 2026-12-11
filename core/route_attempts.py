@@ -558,9 +558,9 @@ def evaluate_replay(facts: Mapping[str, object]) -> dict[str, object]:
     identity, fsm, cap = RequestIdentity.from_facts(facts), FailoverFSM.from_facts(facts), _cap_attempts(facts.get("max_total_attempts"))
     wire = facts.get("wire_send_started")
     endpoint_ok = wire is False or (wire is True and facts.get("endpoint") in STATELESS_REPLAY_ENDPOINTS)
-    allowed = facts.get("retry_owner") == BRIDGE_OWNER and identity.is_valid and not fsm.fenced and endpoint_ok and cap >= 2 and _is_failure(facts)
+    identity_ok = identity.is_valid or (facts.get("allow_empty_effort") is True and bool(identity.canonical_model_id) and isinstance(facts.get("effort"), str))
+    allowed = facts.get("retry_owner") == BRIDGE_OWNER and identity_ok and not fsm.fenced and endpoint_ok and cap >= 2 and _is_failure(facts)
     return {"evaluator_invoked": True, "replay_allowed": allowed, "max_total_attempts": cap, "canonical_model_id": identity.canonical_model_id, "effort": identity.effort, "retry_owner": facts.get("retry_owner"), "nested_retry_allowed": False, "downstream_committed": fsm.downstream_committed, "tool_side_effects": fsm.tool_side_effects, "wire_send_started": fsm.wire_send_started}
-
 def build_georouter_headers(facts: Mapping[str, object]) -> dict[str, str]:
     """BRIDGE_OWNER запрещает вложенный retry геороутера одним заголовком."""
     return {GEOROUTER_NO_RETRY_HEADER: "1"} if facts.get("retry_owner") == BRIDGE_OWNER else {}
