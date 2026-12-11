@@ -45,7 +45,7 @@ class Model(TypedDict):
     max_tokens: int
     policy_lines: list[int]
     input: list[str]
-    images: dict[str, str | None]
+    images: dict[str, object]
 
 class Manifest(TypedDict):
     provider_id: str
@@ -111,13 +111,18 @@ def test_ember_11_manifest_and_compiled_catalog() -> None:
         assert model["context_window"] == 1048576
         assert model["max_tokens"] == 131072
         assert model["policy_lines"] == [321]
-        assert model["images"]["status"] == "unsupported"
-        assert model["images"]["cli_registry"] == "explicit_unsupported"
-    assert overrides[MODEL]["input"] == ["text"]
-    assert overrides[MODEL]["images"] == {
-        "cli_registry": "explicit_unsupported", "status": "unsupported",
-        "method": None, "proof": None,
-    }
+        assert model["images"]["status"] == "confirmed"
+        assert model["images"]["cli_registry"] == "explicit_supported"
+        assert model["images"]["method"] == "msp-inline-image"
+        proof = model["images"]["proof"]
+        assert isinstance(proof, dict)
+        assert proof["method"] == "msp-inline-image"
+        assert proof["impl_version"] == 1
+        assert proof["binary_sha256"] == manifest["fingerprint"]["binary_sha256"]
+        assert proof["efforts_proven"] == EFFORTS
+        assert proof["formats"] == ["image/png"]
+    assert overrides[MODEL]["input"] == ["text", "image"]
+    assert models[MODEL]["input"] == ["text", "image"]
     assert manifest["fingerprint"]["binary_sha256"] == (
         "ffb95b823e2a71f49ce98f9ddcb7cd7c731b77615aae9f5f253819c69453079f"
     )

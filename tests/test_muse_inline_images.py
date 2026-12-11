@@ -264,3 +264,36 @@ def test_image_attachment_invalid_is_dropped_fail_closed() -> None:
     empty = ImageAttachment(name="e.png", mime="image/png", data=b"")
     text = ImageAttachment(name="t.txt", mime="text/plain", data=PNG)
     assert msp_image_parts(thaw_frozen_value((empty, text))) == []
+
+
+def test_compiled_fleet_json_muse_ember_image_proof_passes() -> None:
+    import json
+    from pathlib import Path
+    from typing import Any, cast
+    from core.adapter_kinds_registry import get_adapter_kinds
+    from core.backend_adapter import build_catalog
+    root = Path(__file__).resolve().parents[1]
+    raw = json.loads((root / "fleet.json").read_text(encoding="utf-8"))
+    kinds = get_adapter_kinds()
+    cat = cast(
+        dict[str, Any],
+        build_catalog(raw, kinds, mode="strict", constraints_enabled=False),
+    )
+    expected_sha = str(cat["backends"]["muse"]["technical_ref"]["binary_sha256"])
+
+    def ok_sha(p: str) -> str:
+        return expected_sha if p.endswith("/.local/bin/muse") else ""
+
+    def bad_sha(_p: str) -> str:
+        return "0" * 64
+
+    for mid in ("muse-ember-1.0", "muse-ember-1.1"):
+        for effort in EFFORTS:
+            assert image_proof_reason(
+                cat["models"][mid], effort, fleet=cat,
+                file_sha256=ok_sha, method_impl_version=1,
+            ) == ""
+    assert image_proof_reason(
+        cat["models"]["muse-ember-1.1"], "high", fleet=cat,
+        file_sha256=bad_sha, method_impl_version=1,
+    ) == "binary_sha"
