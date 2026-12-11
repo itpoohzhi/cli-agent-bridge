@@ -41,8 +41,6 @@ SSE_BRIDGE_EXTRA_SAFE_CODES: Final[frozenset[str]] = frozenset(
         "unsupported_model_effort",
         "output_limit_exceeded",
         "resident_turn_failed",
-        "slot_lease_timeout",
-        "turn_timeout",
         "rate_limit_exceeded",
     )
 )
@@ -79,25 +77,17 @@ CLAUDE_CACHE_FIELD_CODES: Final[frozenset[str]] = frozenset(
     )
 )
 
-# Копия `core.stdio_resident.turn_error_sse._SAFE_ERROR_CODES` без ключей таксономии.
-TURN_ERROR_EXTRA_SAFE_CODES: Final[frozenset[str]] = frozenset(
+# Копия `core.stdio_resident.turn_error_sse._SAFE_ERROR_CODES` без ключей таксономии
+# (надмножество `SSE_BRIDGE_EXTRA_SAFE_CODES`; дубли литералов не повторяем).
+TURN_ERROR_EXTRA_SAFE_CODES: Final[frozenset[str]] = SSE_BRIDGE_EXTRA_SAFE_CODES | frozenset(
     (
-        "zero_canon_unsupported_by_driver",
-        "zero_canon_attestation_failed",
-        "invalid_review_profile",
-        "unsupported_model_effort",
-        "output_limit_exceeded",
         "auth_required",
         "forbidden",
         "invalid_request",
         "invalid_principal_hash",
         "warm_slot_mismatch_after_retry",
         "invalid_upstream_encoding",
-        "resident_turn_failed",
         "empty_result",
-        "slot_lease_timeout",
-        "turn_timeout",
-        "rate_limit_exceeded",
         "usage_limit_exceeded",
         "session_budget_exceeded",
     )
@@ -129,21 +119,12 @@ AGY_LOG_EVENT_NAMES: Final[frozenset[str]] = frozenset(
     )
 )
 
+# Прочие коды, не входящие в подмножества выше (их дубли здесь не повторяем).
 _MISC_SYSTEM_CODES: Final[frozenset[str]] = frozenset(
     (
         "PROFILE_MAXBYTES_UNREADABLE",
-        "unsupported_reasoning_effort",
         "drain_subagents_grace_start",
-        "warm_slot_mismatch_after_retry",
-        "invalid_upstream_encoding",
         "spi_v2_contract_violation",
-        "image_input_not_supported",
-        "invalid_reasoning_effort",
-        "sqlite_transcript_divergence",
-        "sqlite_snapshot_divergence",
-        "usage-step-ledger-incomplete",
-        "media-degradation-reserve",
-        "usage-cumulative-fallback",
         "BULKHEAD_CAPACITY_EXCEEDED",
         "context_required_exceeds_budget",
         "model_not_in_provider_scope",

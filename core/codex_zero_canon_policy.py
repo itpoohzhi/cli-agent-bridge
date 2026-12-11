@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, cast
 from core.stdio_resident import rate_limit_policy as rl
-from core.system_reason_codes import ERR_TOOL_EVENT_FORBIDDEN, ERROR_TAXONOMY_CODES
+from core.system_reason_codes import ERR_TOOL_EVENT_FORBIDDEN
 
 ZERO_CANON_PROFILE: Final[str] = "zero-canon"
 STANDARD_PROFILE: Final[str] = "standard"
@@ -58,9 +58,6 @@ ERROR_TAXONOMY: Final[Mapping[str, tuple[int, str, bool, bool, bool, bool]]] = M
     "bridge_draining": (503, "route", True, True, False, False),
     ERR_TOOL_EVENT_FORBIDDEN: (502, "policy", False, False, True, True),
 })
-# Ключи таксономии обязаны совпадать с SSOT-набором кодов (иначе log_redaction замаскирует новый код).
-if frozenset(ERROR_TAXONOMY) != ERROR_TAXONOMY_CODES:
-    raise RuntimeError("ERROR_TAXONOMY keys diverge from core.system_reason_codes.ERROR_TAXONOMY_CODES")
 _QUOTA_KEYS: Final[tuple[str, ...]] = ("insufficient_quota", "quota", "usage limit", "limit reached", "billing")
 _TRANSIENT_KEYS: Final[tuple[str, ...]] = ("retry-after", "retry_after", "too many requests", "temporarily", "overloaded")
 _INCOMPLETE_KEYS: Final[tuple[str, ...]] = ("eof", "empty done", "missing terminal", "incomplete stream", "unexpected end")

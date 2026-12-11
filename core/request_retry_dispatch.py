@@ -1,6 +1,7 @@
 """Hub composition for the opt-in request retry owner; legacy stays separate."""
 from __future__ import annotations
 
+import math
 import os
 import time
 from collections.abc import Sequence
@@ -72,6 +73,14 @@ def _key_failover(ports: Any, route: Any, source: str, target: str, error: BaseE
     return source != target
 
 
+def _retry_after_seconds(raw: Any) -> int:
+    """Дробные секунды округляем вверх; `None`/нечисло/NaN/inf -> 1."""
+    try:
+        return max(1, math.ceil(float(raw)))
+    except (TypeError, ValueError, OverflowError):
+        return 1
+
+
 def _blocked_refusal(guard: CBAttemptGuard, now: float) -> RouteRefusal:
     if guard.quota_refusal is not None:
         return guard.quota_refusal
@@ -79,7 +88,7 @@ def _blocked_refusal(guard: CBAttemptGuard, now: float) -> RouteRefusal:
     retry_after = None
     if guard.route_cb is not None:
         # Защитный clamp: гонка истечения cooldown или альтернативный CB не должны дать `Retry-After: 0`.
-        retry_after = str(max(1, int(guard.route_cb.retry_after_s((guard.key,), now))))
+        retry_after = str(_retry_after_seconds(guard.route_cb.retry_after_s((guard.key,), now)))
         headers += (("Retry-After", retry_after),)
     error = RouteRefusal(503, headers, ALL_ROUTES_OPEN_BODY)
     error.error_code = "all_routes_open"  # pyright: ignore[reportAttributeAccessIssue]

@@ -132,6 +132,15 @@ def test_blocked_refusal_retry_after_is_clamped_to_one(value):
     assert error.retry_after == "1"
 
 
+@pytest.mark.parametrize(("value", "expected"), [(0.2, "1"), (1.2, "2"), (2.0, "2"), (None, "1"), ("n/a", "1"), (float("nan"), "1"), (float("inf"), "1")])
+def test_blocked_refusal_retry_after_rounds_fractions_up(value, expected):
+    guard = SimpleNamespace(quota_refusal=None, key=("p", "m", "b"),
+                            route_cb=SimpleNamespace(retry_after_s=Mock(return_value=value)))
+    error = dispatch._blocked_refusal(guard, 1000.0)
+    assert dict(error.response_headers)["Retry-After"] == expected
+    assert error.retry_after == expected
+
+
 def test_route_cb_policy_stays_pure_of_backpressure_imports():
     import ast
     from pathlib import Path
