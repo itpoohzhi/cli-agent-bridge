@@ -9,6 +9,7 @@ DEFAULT_FAILURE_THRESHOLD = 5
 DEFAULT_QUARANTINE_TTL_S = 300.0
 DEFAULT_PROBE_INTERVAL_S = 300.0
 DEFAULT_ENABLED = False
+DEFAULT_SINGLE_ROUTE_PROTECTION_ENABLED = False
 DEFAULT_PROBE_DEADLINE_S = 5.0
 DEFAULT_PROBE_CLEANUP_S = 1.0
 DEFAULT_MAX_CONCURRENT_PROBES = 8
@@ -32,6 +33,7 @@ DEFAULT_TICKER_JOIN_TIMEOUT_S = (
 
 _DEFAULTS: Mapping[str, object] = {
     "enabled": DEFAULT_ENABLED,
+    "single_route_protection_enabled": DEFAULT_SINGLE_ROUTE_PROTECTION_ENABLED,
     "failure_threshold": DEFAULT_FAILURE_THRESHOLD,
     "quarantine_ttl_s": DEFAULT_QUARANTINE_TTL_S,
     "probe_interval_s": DEFAULT_PROBE_INTERVAL_S,
@@ -135,6 +137,9 @@ def validate_policy_config(raw: Mapping[str, object] | None = None) -> ConfigSna
         raise PolicyValidationError("max_window_samples: требуется >= min_samples")
     return ConfigSnapshot(
         enabled=require_bool(values["enabled"], "enabled"),
+        single_route_protection_enabled=require_bool(
+            values["single_route_protection_enabled"], "single_route_protection_enabled"
+        ),
         failure_threshold=require_int(values["failure_threshold"], "failure_threshold"),
         quarantine_ttl_s=require_float(values["quarantine_ttl_s"], "quarantine_ttl_s"),
         probe_interval_s=require_float(values["probe_interval_s"], "probe_interval_s"),

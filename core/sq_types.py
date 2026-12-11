@@ -85,6 +85,7 @@ class ConfigSnapshot:
     file_lock_timeout_s: float = 0.5
     file_lock_poll_s: float = 0.02
     ticker_join_timeout_s: float = 7.0
+    single_route_protection_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)

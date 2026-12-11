@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -185,3 +186,104 @@ def test_repeated_denied_admissions_create_no_failure_samples(
         assert not selected_route_allowed(route)
         assert len(cast(Handler, route.handler).terminals) == 1
     assert runtime.owner.snapshot(pair) == before
+
+
+PROTECTION_KEY = "single_route_protection_enabled"
+LONG_PROTECTION = "BRIDGE_SLIDING_QUARANTINE_SINGLE_ROUTE_PROTECTION_ENABLED"
+SHORT_PROTECTION = "BRIDGE_SQ_SINGLE_ROUTE_PROTECTION_ENABLED"
+
+
+def protection_config(enabled: bool = True) -> dict[str, object]:
+    return {
+        "enabled": True,
+        "failure_threshold": 1,
+        "tick_interval_s": 1000.0,
+        PROTECTION_KEY: enabled,
+    }
+
+
+@pytest.mark.parametrize("source", ["nested", "long", "short", "env-true", "env-1"])
+@pytest.mark.parametrize("backends", [None, ["catalog-a"], ["catalog-a", "catalog-a"]])
+@pytest.mark.parametrize("transport", ["agy", "bridge"])
+def test_single_route_protection_preserves_quarantine_history(
+    runtime: SlidingQuarantineRuntime,
+    sq_publish_config: Callable[[object], Path],
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    backends: list[str] | None,
+    transport: str,
+) -> None:
+    route = resolved()
+    if backends is not None:
+        route.model["routing"] = {"routes": [{"backend": b} for b in backends]}
+    config = protection_config()
+    if source != "nested":
+        del config[PROTECTION_KEY]
+    payload: dict[str, object] = {"sliding_quarantine": config}
+    if source in ("long", "short"):
+        payload[LONG_PROTECTION if source == "long" else SHORT_PROTECTION] = True
+    elif source.startswith("env-"):
+        monkeypatch.setenv(LONG_PROTECTION, source.removeprefix("env-"))
+    sq_publish_config(payload)
+    pair = PairKey(MODEL, transport)
+    runtime.record_outcome(pair, Outcome.FAIL_503)
+    before = runtime.owner.snapshots()
+    assert before and before[0].state.value == "QUARANTINED"
+    assert aggregate_route_allowed(route, MODEL) is True
+    assert selected_route_allowed(route)
+    assert cast(Handler, route.handler).terminals == []
+    assert runtime.owner.snapshots() == before
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_protection_counts_provider_eligible_routes(
+    runtime: SlidingQuarantineRuntime,
+    sq_publish_config: Callable[[object], Path],
+    scoped: bool,
+) -> None:
+    route = resolved("provider-scope" if scoped else None)
+    route.model["routing"] = {
+        "routes": [{"backend": "catalog-a"}, {"backend": "catalog-b"}]
+    }
+    route.host.PROVIDER_SCOPES = {"provider-scope": ("catalog-a",)}
+    sq_publish_config({"sliding_quarantine": protection_config()})
+    runtime.record_outcome(PairKey(MODEL, "agy"), Outcome.FAIL_429)
+    before = runtime.owner.snapshots()
+    assert aggregate_route_allowed(route, MODEL) is True
+    assert selected_route_allowed(route) is scoped
+    handler = cast(Handler, route.handler)
+    if scoped:
+        assert handler.terminals == []
+    else:
+        assert handler.terminals[0][:2] == (503, "model_penalized")
+        route.model["backend"] = "catalog-b"
+        assert selected_route_allowed(route)
+    assert runtime.owner.snapshots() == before
+
+
+@pytest.mark.parametrize("transport", ["agy", "bridge"])
+def test_protection_restartless_kill_switch(
+    runtime: SlidingQuarantineRuntime,
+    sq_publish_config: Callable[[object], Path],
+    monkeypatch: pytest.MonkeyPatch,
+    transport: str,
+) -> None:
+    from core import runtime_env
+
+    route = resolved()
+    path = sq_publish_config({"sliding_quarantine": protection_config()})
+    runtime.record_outcome(PairKey(MODEL, transport), Outcome.FAIL_503)
+    before = runtime.owner.snapshots()
+    assert aggregate_route_allowed(route, MODEL) is True
+    assert selected_route_allowed(route)
+    # Advance only the shared snapshot cache clock; overwrite the same config path.
+    checked_at = runtime_env.time.monotonic()
+    path.write_text(json.dumps({"sliding_quarantine": protection_config(False)}))
+    monkeypatch.setattr(runtime_env.time, "monotonic", lambda: checked_at + 1)
+    if transport == "bridge":
+        assert aggregate_route_allowed(route, MODEL) is False
+    else:
+        assert aggregate_route_allowed(route, MODEL) is True
+        assert not selected_route_allowed(route)
+    assert cast(Handler, route.handler).terminals[0][:2] == (503, "model_penalized")
+    assert runtime.owner.snapshots() == before
