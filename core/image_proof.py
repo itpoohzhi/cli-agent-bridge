@@ -9,7 +9,8 @@ from typing import cast
 
 from core.fleet_model_validation import IMPLEMENTED_METHODS
 
-INLINE_IMAGE_METHODS = frozenset({"passthrough-image-url", "msp-inline-image"})
+INLINE_IMAGE_METHODS = frozenset({"passthrough-image-url", "msp-inline-image", "codex-inline-image"})
+_RESIDENT_INLINE_METHODS = frozenset({"msp-inline-image", "codex-inline-image"})
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _Hasher = Callable[[str], str]
 
@@ -66,14 +67,15 @@ def _binary_sha_ok(
         return False
 
 
-def _msp_reason(
+def _resident_inline_reason(
     model: Mapping[str, object],
     proof: Mapping[str, object],
+    method: str,
     effort: str,
     fleet: Mapping[str, object],
     file_sha256: _Hasher,
 ) -> str:
-    if not _impl_ok(proof, "msp-inline-image"):
+    if not _impl_ok(proof, method):
         return "impl_version"
     formats = _items(proof.get("formats"))
     if not formats or not all(isinstance(kind, str) for kind in formats):
@@ -127,6 +129,6 @@ def image_proof_reason(
     method = proof.get("method")
     if method == "passthrough-image-url":
         return _passthrough_reason(proof, effort)
-    if method == "msp-inline-image":
-        return _msp_reason(model, proof, effort, fleet, file_sha256)
+    if isinstance(method, str) and method in _RESIDENT_INLINE_METHODS:
+        return _resident_inline_reason(model, proof, method, effort, fleet, file_sha256)
     return _legacy_reason(proof, effort, fleet, file_sha256, method_impl_version)
