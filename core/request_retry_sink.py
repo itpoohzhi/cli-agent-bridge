@@ -4,9 +4,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from core.refusal_policy import UpstreamStreamRefusal
 from core.request_retry_orchestrator import RetryFailure
 from core.request_retry_scope import RequestRetryScope, semantic_frame
-from core.route_attempts import RouteRefusal
 from core.turn_session_manager import MAX_TURN_TEXT_BYTES
 from core.v2_attempt import BridgeResult
 
@@ -74,6 +74,7 @@ class RequestAttemptSink:
                 self._flush()
 
     def _stream_failure(self, data: bytes) -> None:
+        """Перехватывает некоммитнутый SSE-кадр с ошибкой и поднимает UpstreamStreamRefusal."""
         if self.scope.content_committed:
             return
         for frame in data.split(b"\n\n"):
@@ -83,8 +84,23 @@ class RequestAttemptSink:
                 obj = json.loads(frame[6:])
             except (ValueError, UnicodeError):
                 continue
-            if isinstance(obj, dict) and obj.get("error"):
-                raise RouteRefusal(502, (("Content-Type", "application/json"),), json.dumps(obj).encode())
+            if not isinstance(obj, dict):
+                continue
+            err_node = obj.get("error")
+            if not err_node:
+                continue
+            # Безопасно извлекаем код и тип ошибки только если error представлен словарём.
+            raw_code = err_node.get("code") if isinstance(err_node, dict) else None
+            raw_type = err_node.get("type") if isinstance(err_node, dict) else None
+            error_code = raw_code.strip() if isinstance(raw_code, str) else ""
+            error_type = raw_type.strip() if isinstance(raw_type, str) else ""
+            raise UpstreamStreamRefusal(
+                502,
+                (("Content-Type", "application/json"),),
+                json.dumps(obj).encode(),
+                error_code=error_code,
+                error_type=error_type,
+            )
 
     def _json_semantic(self, data: bytes) -> bool:
         try:
