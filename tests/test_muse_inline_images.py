@@ -280,20 +280,22 @@ def test_compiled_fleet_json_muse_ember_image_proof_passes() -> None:
         build_catalog(raw, kinds, mode="strict", constraints_enabled=False),
     )
     expected_sha = str(cat["backends"]["muse"]["technical_ref"]["binary_sha256"])
+    wonder = ("minimal", "low", "medium", "high", "max")
+    proven = {
+        "muse-ember-1.0": EFFORTS, "muse-ember-1.1": EFFORTS,
+        "muse-wonder-1.0": wonder, "muse-wonder-full-1.0": wonder,
+        "muse-spark-1.3-contributor": ("max",),
+    }
 
-    def ok_sha(p: str) -> str:
-        return expected_sha if p.endswith("/.local/bin/muse") else ""
-
-    def bad_sha(_p: str) -> str:
-        return "0" * 64
-
-    for mid in ("muse-ember-1.0", "muse-ember-1.1"):
-        for effort in EFFORTS:
-            assert image_proof_reason(
-                cat["models"][mid], effort, fleet=cat,
-                file_sha256=ok_sha, method_impl_version=1,
-            ) == ""
-    assert image_proof_reason(
-        cat["models"]["muse-ember-1.1"], "high", fleet=cat,
-        file_sha256=bad_sha, method_impl_version=1,
-    ) == "binary_sha"
+    def reason(m: str, e: str, ok: bool = True) -> str:
+        def sha(p: str) -> str:
+            good = expected_sha if p.endswith("/.local/bin/muse") else ""
+            return good if ok else "0" * 64
+        return image_proof_reason(
+            cat["models"][m], e, fleet=cat, file_sha256=sha, method_impl_version=1)
+    for mid, efforts in proven.items():
+        assert all(reason(mid, e) == "" for e in efforts)
+        assert reason(mid, efforts[-1], ok=False) == "binary_sha"
+    for mid in ("muse-wonder-1.0", "muse-wonder-full-1.0"):
+        assert reason(mid, "xhigh") == "effort"
+    assert "image" not in cat["models"]["muse-spark-1.3"]["input"]
