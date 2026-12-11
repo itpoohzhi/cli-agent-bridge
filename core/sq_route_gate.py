@@ -1,15 +1,19 @@
-"""SQ admission for catalog model identities and selected transport pairs."""
+"""SQ-допуск для канонических моделей каталога и выбранных транспортных пар."""
 
 from __future__ import annotations
 
+import inspect
 import time
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from core.provider_route_scope import backend_matches_provider
+from core.refusal_policy import SQGateRefusal
 from core.sq_types import PairKey
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from core.http_post_routing import PostRoute
     from core.sq_composition import SlidingQuarantineRuntime
 
@@ -45,22 +49,45 @@ def _available_route_count(route: PostRoute) -> int:
     return int(bool(route.model))
 
 
-def _pairs_allowed(
+def build_sq_gate_refusal(retry_after_s: int, message: str) -> SQGateRefusal:
+    """Формирует локальный SQ-отказ с Retry-After без учёта в SQ-исходах."""
+    headers = {"Retry-After": str(max(1, retry_after_s))}
+    return SQGateRefusal(
+        status_code=503,
+        response_headers=headers,
+        response_body=message,
+        error_code="model_penalized",
+        local_trusted=True,
+    )
+
+
+def _supports_extra_headers(reject_fn: Callable[..., object]) -> bool:
+    """Проверяет поддержку именованного параметра extra_headers в reject."""
+    try:
+        params = inspect.signature(reject_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "extra_headers" in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
+def _evaluate_pairs(
     runtime: SlidingQuarantineRuntime,
     model_id: str,
     transport_id: str | None,
     *,
     route_count: int | None = None,
-) -> bool:
-    """Reconcile and publish expiry effects before deciding, under the runtime lock.
+) -> tuple[bool, int | None]:
+    """Сверяет истечения и решает допуск пар под блокировкой runtime.
 
-    The bridge record is a compatibility restriction only. Its history stays
-    separate from the selected transport's samples and admission capacity.
+    Запись bridge служит только для совместимости. Её история изолирована
+    от выборок и лимита допуска выбранного транспорта.
     """
     with runtime._lock:
         now = time.time()
         if not runtime._reload(now):
-            return True
+            return True, None
         aggregate = PairKey(model_id, "bridge")
         pairs = [aggregate] if runtime.owner.snapshot(aggregate) is not None else []
         if transport_id is not None:
@@ -77,31 +104,56 @@ def _pairs_allowed(
             and route_count is not None
             and route_count <= 1
         ):
-            return True
-        return all(runtime.owner.decide(pair, now, epoch).allow for pair in pairs)
+            return True, None
+        for pair in pairs:
+            if not runtime.owner.decide(pair, now, epoch).allow:
+                retry_after = max(1, runtime.owner.min_review_after_s(pairs, now))
+                return False, retry_after
+        return True, None
+
+
+def _reject_quarantined(
+    route: PostRoute,
+    message: str,
+    retry_after_s: int,
+) -> bool:
+    """Отклоняет запрос на SQ-гейте и пробрасывает заголовок Retry-After."""
+    refusal = build_sq_gate_refusal(retry_after_s, message)
+    headers = dict(refusal.response_headers)
+    if _supports_extra_headers(route.reject):
+        return route.reject(
+            refusal.status_code,
+            refusal.error_code,
+            message,
+            extra_headers=headers,
+        )
+    return route.reject(refusal.status_code, refusal.error_code, message)
 
 
 def aggregate_route_allowed(route: PostRoute, requested_id: str) -> bool | None:
-    """Check only an existing bridge record; None delegates to legacy policy."""
+    """Проверяет существующую bridge-запись; None делегирует legacy-политике."""
     from core.sq_composition import get_runtime
 
     runtime = get_runtime()
     if not runtime.is_enabled():
         return None
-    if _pairs_allowed(
+    allowed, retry_after_s = _evaluate_pairs(
         runtime, route.model_id, None, route_count=_available_route_count(route)
-    ):
+    )
+    if allowed:
         return True
-    return route.reject(
-        503, "model_penalized", f"Model '{requested_id}' is temporarily quarantined"
+    return _reject_quarantined(
+        route,
+        f"Model '{requested_id}' is temporarily quarantined",
+        retry_after_s if retry_after_s is not None else 1,
     )
 
 
 def selected_pair_allowed(route: PostRoute) -> bool:
-    """Check the actual adapter ID for canonical and provider-scoped ingress alike.
+    """Проверяет фактический адаптер для канонического и провайдерного входа.
 
-    Rejections use the existing HTTP terminal path; no transport has run and no
-    failure observation is recorded by admission.
+    Отказы идут по существующему HTTP-пути; транспорт не запускается и
+    наблюдение сбоя при допуске не записывается.
     """
     from core.sq_composition import get_runtime
 
@@ -110,10 +162,16 @@ def selected_pair_allowed(route: PostRoute) -> bool:
         return True
     selected = route.host.BACKENDS.get(route.model["backend"])
     transport_id = getattr(selected, "id", None)
-    if _pairs_allowed(
-        runtime, route.model_id, transport_id, route_count=_available_route_count(route)
-    ):
+    allowed, retry_after_s = _evaluate_pairs(
+        runtime,
+        route.model_id,
+        transport_id,
+        route_count=_available_route_count(route),
+    )
+    if allowed:
         return True
-    return route.reject(
-        503, "model_penalized", f"Model '{route.model_id}' is temporarily quarantined"
+    return _reject_quarantined(
+        route,
+        f"Model '{route.model_id}' is temporarily quarantined",
+        retry_after_s if retry_after_s is not None else 1,
     )
