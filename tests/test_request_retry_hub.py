@@ -40,7 +40,7 @@ def test_real_single_dispatch_uses_owner(enabled, monkeypatch):
     from core import request_retry_dispatch as dispatch
     r, calls = route(), []
     monkeypatch.setattr(facade, "prepare_post_body", lambda r: None)
-    def execute(r, spec, body, runtime, policy, ports):
+    def execute(r, spec, body, runtime, policy, ports, route_count):
         calls.append(spec.backend)
         if len(calls) == 1:
             raise RouteRefusal(503)
@@ -58,7 +58,7 @@ def test_multi_route_shared_cap(enabled, monkeypatch):
     r, calls = route(), []
     monkeypatch.setattr(facade, "prepare_post_body", lambda r: None)
     monkeypatch.setattr(dispatch, "emit_route_failure", lambda *a: None)
-    def execute(r, spec, body, runtime, policy, ports):
+    def execute(r, spec, body, runtime, policy, ports, route_count):
         calls.append(spec.backend)
         raise RouteRefusal(503)
     monkeypatch.setattr(dispatch, "_execute", execute)
@@ -182,7 +182,7 @@ def test_fleet_every_model_enters_same_request_owner(enabled, monkeypatch):
     monkeypatch.setattr(facade, "prepare_post_body", lambda r: None)
     monkeypatch.setattr(facade, "_eligible", lambda *a: True)
     monkeypatch.setattr(facade, "selected_route_allowed", lambda r: True)
-    def execute(r, spec, body, runtime, policy, ports):
+    def execute(r, spec, body, runtime, policy, ports, route_count):
         seen[r.model_id] = seen.get(r.model_id, 0) + 1
         if seen[r.model_id] == 1:
             raise RouteRefusal(503)
@@ -230,7 +230,7 @@ def test_single_route_retains_generation_params(enabled, monkeypatch):
     r, selected_params = route(), []
     r.model["params"] = {"temperature": .2}
     monkeypatch.setattr(facade, "prepare_post_body", lambda r: None)
-    def execute(r, spec, body, runtime, policy, ports):
+    def execute(r, spec, body, runtime, policy, ports, route_count):
         selected, _ = facade._selected(r, spec)
         selected_params.append(selected.model["params"])
     monkeypatch.setattr(dispatch, "_execute", execute)
@@ -250,7 +250,7 @@ def test_rollout_one_extra_attempt_is_configuration(enabled, monkeypatch):
     monkeypatch.setenv("BRIDGE_TRANSPORT_MAX_ATTEMPTS", "2")
     monkeypatch.setattr(facade, "prepare_post_body", lambda r: None)
     monkeypatch.setattr(dispatch, "emit_route_failure", lambda *a: None)
-    def execute(r, spec, body, runtime, policy, ports):
+    def execute(r, spec, body, runtime, policy, ports, route_count):
         calls.append(spec.backend)
         raise RouteRefusal(503)
     monkeypatch.setattr(dispatch, "_execute", execute)
