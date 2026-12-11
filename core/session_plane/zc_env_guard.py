@@ -146,12 +146,12 @@ def _is_allowed_codex_arg0_symlink(item: Path, home: Path) -> bool:
     try:
         if item.name not in _CODEX_ARG0_LINK_NAMES:
             return False
-        rel = item.relative_to(home).parts
+        rel = item.relative_to(home).parts[-5:]
         if len(rel) != 5 or rel[0] != ".codex" or rel[1] != "tmp":
             return False
         if not rel[2].startswith("arg0-") or not rel[3].startswith("codex-arg0") or rel[4] != item.name:
             return False
-        parents = (home / rel[0], home / rel[0] / rel[1], home / rel[0] / rel[1] / rel[2], home / rel[0] / rel[1] / rel[2] / rel[3])
+        parents = tuple(item.parents[index] for index in range(4))
         if any(p.is_symlink() or not p.is_dir() for p in parents):
             return False
         return item.is_file() and not item.is_dir()
@@ -164,10 +164,11 @@ def _is_allowed_muse_keychains_symlink(item: Path, home: Path) -> bool:
     if sys.platform != "darwin":
         return False
     try:
-        if item.relative_to(home).parts != ("home", "Library", "Keychains"):
+        if item.relative_to(home).parts[-3:] != ("home", "Library", "Keychains"):
             return False
-        lib_dir = home / "home" / "Library"
-        if (home / "home").is_symlink() or lib_dir.is_symlink() or not lib_dir.is_dir():
+        lib_dir = item.parent
+        home_parent = lib_dir.parent
+        if any(p.is_symlink() or not p.is_dir() for p in (home_parent, lib_dir)):
             return False
         expected = (Path.home() / "Library" / "Keychains").resolve(strict=True)
         return item.resolve(strict=True) == expected
@@ -178,10 +179,10 @@ def _is_allowed_muse_keychains_symlink(item: Path, home: Path) -> bool:
 def _is_allowed_qoder_logs_symlink(item: Path, home: Path) -> bool:
     """Fail-closed allowlist ротационного лога Qoder (`.qoder/logs/latest -> runs/<ts>`)."""
     try:
-        if item.relative_to(home).parts != (".qoder", "logs", "latest"):
+        if item.relative_to(home).parts[-3:] != (".qoder", "logs", "latest"):
             return False
-        qoder_dir = home / ".qoder"
-        logs_dir = qoder_dir / "logs"
+        logs_dir = item.parent
+        qoder_dir = logs_dir.parent
         runs_dir = logs_dir / "runs"
         if qoder_dir.is_symlink() or not qoder_dir.is_dir():
             return False
