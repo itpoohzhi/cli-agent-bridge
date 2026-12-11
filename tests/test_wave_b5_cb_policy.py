@@ -45,3 +45,8 @@ def test_b5_is_recordable_failure_matrix() -> None:
     )
     assert all(is_recordable_failure(**kw) is False for kw in excluded)
     assert all(is_recordable_failure(**kw) is True for kw in included)
+
+
+def test_b5_admission_backpressure_reason_is_not_recordable() -> None:
+    assert is_recordable_failure(status=503, reason="admission_backpressure") is False
+    assert is_recordable_failure(status=503, reason="http_503") is True

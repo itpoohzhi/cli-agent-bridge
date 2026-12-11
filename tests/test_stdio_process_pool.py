@@ -7,6 +7,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
+
 from core.stdio_resident.config import StdioPoolConfig
 from core.stdio_resident.process_pool import (
     ResidentProcessPool,
@@ -127,3 +129,241 @@ def test_pool_configurable_shutdown() -> None:
 
     assert not first.handle.is_alive()
     assert not second.handle.is_alive()
+
+
+def test_shared_config_normalization_and_legacy_default() -> None:
+    from dataclasses import replace
+
+    assert StdioPoolConfig().max_total_slots is None
+    assert StdioPoolConfig.from_env({}).max_total_slots is None
+    for raw, expected in ((-1, 1), (0, 1), (1, 1), (20, 20), (64, 64), (99, 64)):
+        config = StdioPoolConfig(max_slots=2, max_slots_per_principal=99, max_total_slots=raw)
+        assert config.max_total_slots == expected
+        assert config.max_slots_per_principal == 2
+        assert replace(config, max_slots_per_principal=0).max_slots_per_principal == 2
+
+
+def test_real_shared_pool_cross_bucket_lru_eviction() -> None:
+    from dataclasses import replace
+
+    pool = ResidentProcessPool(replace(_config(max_slots=20), max_total_slots=20, max_ephemeral_slots=20))
+    try:
+        entries = [pool.acquire(_key(str(i)), _argv, str(ROOT)) for i in range(20)]
+        for i, entry in enumerate(entries):
+            pool.release(entry.slot_id)
+            entry.last_used_mono = float(i)
+        replacement = pool.acquire(_key("ephemeral"), _argv, str(ROOT), is_ephemeral=True)
+        assert replacement.is_ephemeral
+        assert len(pool._slots) == 20
+        assert not entries[0].handle.is_alive()
+        assert all(entry.handle.is_alive() for entry in entries[1:])
+    finally:
+        pool.shutdown()
+
+
+@pytest.mark.parametrize("teardown", ["cancel", "failure", "ephemeral", "idle", "maintenance"])
+def test_shared_budget_remains_reserved_during_teardown(monkeypatch, teardown) -> None:
+    import threading
+    from dataclasses import replace
+
+    pool = ResidentProcessPool(replace(_config(max_slots=1), max_total_slots=1))
+    held = pool.acquire(_key("held"), _argv, str(ROOT), is_ephemeral=teardown == "ephemeral")
+    if teardown in ("idle", "maintenance"):
+        pool.release(held.slot_id)
+    if teardown == "maintenance":
+        held.last_used_mono = -1000.0
+    terminating, proceed = threading.Event(), threading.Event()
+    terminate = pool._terminate
+
+    def blocked_terminate(entry, grace_s):
+        terminating.set()
+        assert proceed.wait(2)
+        terminate(entry, grace_s)
+
+    monkeypatch.setattr(pool, "_terminate", blocked_terminate)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            if teardown == "idle":
+                future = executor.submit(pool.close_if_idle, held.slot_id, held.handle.generation)
+            elif teardown == "maintenance":
+                future = executor.submit(pool._maintenance_step)
+            else:
+                future = executor.submit(
+                    pool.release, held.slot_id, cancel=teardown == "cancel", success=teardown != "failure",
+                )
+            try:
+                assert terminating.wait(2)
+                with pytest.raises(SlotLeaseTimeoutError):
+                    pool.acquire(_key("overflow"), _argv, str(ROOT), is_ephemeral=True)
+                assert len(pool._slots) + len(pool._closing_slot_ids) == 1
+                assert pool.close_if_idle(held.slot_id, held.handle.generation) is False
+            finally:
+                proceed.set()
+            result = future.result(timeout=2)
+            assert result is (None if teardown == "maintenance" else True)
+        assert len(pool._slots) == 0
+        monkeypatch.setattr(pool, "_terminate", terminate)
+        replacement = pool.acquire(_key("replacement"), _argv, str(ROOT), is_ephemeral=True)
+        assert replacement.handle.pid != held.handle.pid
+        assert len(pool._slots) == 1
+    finally:
+        proceed.set()
+        monkeypatch.setattr(pool, "_terminate", terminate)
+        pool.shutdown()
+
+
+def test_shared_release_does_not_restore_reaped_quarantine(monkeypatch) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from core.stdio_resident import process_pool
+    from core.stdio_resident.types import SlotState
+
+    pool = ResidentProcessPool(StdioPoolConfig(max_total_slots=1))
+    held = process_pool._SlotEntry(
+        slot_id="held", affinity_key=_key("held"), handle=SimpleNamespace(),
+        state=SlotState.BUSY, last_used_mono=0, lease_id="lease",
+    )
+    replacement = replace(held, slot_id="replacement")
+    pool._slots[held.slot_id] = held
+
+    def finish_teardown(entry, grace):
+        entry.dead = True
+        # Another acquire reaps the now-dead group and uses its capacity
+        # before release's final bookkeeping regains the condition lock.
+        pool._slots.pop(entry.slot_id, None)
+        pool._closing_slot_ids.discard(entry.slot_id)
+        pool._slots[replacement.slot_id] = replacement
+
+    monkeypatch.setattr(pool, "_finish_teardown", finish_teardown)
+    assert pool.release(held.slot_id, cancel=True)
+    assert list(pool._slots) == [replacement.slot_id]
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_shared_teardown_events(monkeypatch, cancel):
+    from dataclasses import replace
+    from core.stdio_resident.types import SlotEvent
+
+    pool = ResidentProcessPool(replace(_config(), max_total_slots=2))
+    held = pool.acquire(_key("events"), _argv, str(ROOT))
+    events = []
+    transition = pool._transition
+
+    def record(entry, event):
+        events.append(event)
+        return transition(entry, event)
+
+    monkeypatch.setattr(pool, "_transition", record)
+    try:
+        pool.release(held.slot_id, cancel=cancel, success=False)
+        assert events == ([SlotEvent.CancelRequested, SlotEvent.CancelConfirmed] if cancel
+                          else [SlotEvent.WriteError, SlotEvent.TeardownDone])
+    finally:
+        pool.shutdown()
+
+
+def test_shared_shutdown_during_teardown(monkeypatch):
+    import threading
+    from dataclasses import replace
+
+    pool = ResidentProcessPool(replace(_config(), max_total_slots=2))
+    held = pool.acquire(_key("shutdown"), _argv, str(ROOT))
+    entered, proceed = threading.Event(), threading.Event()
+    calls = []
+    terminate = pool._terminate
+
+    def blocked(entry, grace):
+        calls.append(entry.slot_id)
+        entered.set()
+        assert proceed.wait(3)
+        terminate(entry, grace)
+
+    monkeypatch.setattr(pool, "_terminate", blocked)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(pool.release, held.slot_id, cancel=True)
+        try:
+            assert entered.wait(3)
+            pool.shutdown()
+        finally:
+            proceed.set()
+        assert future.result(timeout=3)
+    assert calls == [held.slot_id]
+    assert not pool._closing_slot_ids
+
+
+def test_shared_unexpected_terminate_error(monkeypatch):
+    from dataclasses import replace
+
+    pool = ResidentProcessPool(replace(_config(), max_total_slots=1))
+    held = pool.acquire(_key("error"), _argv, str(ROOT))
+    terminate = pool._terminate
+
+    def broken(entry, grace):
+        terminate(entry, grace)
+        raise RuntimeError("unexpected teardown failure")
+
+    monkeypatch.setattr(pool, "_terminate", broken)
+    try:
+        pool.release(held.slot_id, cancel=True)
+        assert not pool._closing_slot_ids
+        monkeypatch.setattr(pool, "_terminate", terminate)
+        replacement = pool.acquire(_key("after-error"), _argv, str(ROOT))
+        assert replacement.slot_id != held.slot_id
+    finally:
+        monkeypatch.setattr(pool, "_terminate", terminate)
+        pool.shutdown()
+
+
+def test_shared_multithread_live_budget(monkeypatch):
+    import threading
+    from dataclasses import replace
+    from core.stdio_resident import process_pool
+
+    lock = threading.Lock()
+    live = peak = 0
+
+    class Handle:
+        generation = 0
+        created_at_mono = time.monotonic()
+        _pgid_dead = True
+
+        def __init__(self):
+            nonlocal live, peak
+            self.alive = True
+            with lock:
+                live += 1
+                peak = max(peak, live)
+
+        def is_alive(self):
+            return self.alive
+
+        def advance_generation(self):
+            self.generation += 1
+
+        def terminate_gracefully(self, grace_s):
+            nonlocal live
+            with lock:
+                assert self.alive
+                self.alive = False
+                live -= 1
+
+    monkeypatch.setattr(process_pool.ResidentProcessHandle, "spawn", lambda *a, **kw: Handle())
+    pool = ResidentProcessPool(replace(_config(max_slots=20, lease_wait_s=10),
+                                       enabled=False, max_total_slots=20, max_ephemeral_slots=20))
+    barrier = threading.Barrier(30)
+
+    def worker(index):
+        barrier.wait(timeout=5)
+        for turn in range(10):
+            entry = pool.acquire(_key(f"{index}-{turn}"), _argv, str(ROOT), is_ephemeral=index % 2 == 0)
+            pool.release(entry.slot_id, cancel=True)
+
+    try:
+        with ThreadPoolExecutor(max_workers=30) as executor:
+            list(executor.map(worker, range(30)))
+        assert 0 < peak <= 20
+        assert live == 0
+        assert not pool._closing_slot_ids
+    finally:
+        pool.shutdown()

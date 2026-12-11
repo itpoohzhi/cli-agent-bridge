@@ -27,7 +27,7 @@ def test_capacity_tables_are_literal_dictionaries() -> None:
         and isinstance(node.value, ast.Dict)
     }
     assert values["PROVIDER_ACTIVE_CAPS"] == {"qoder-acp": 20}
-    assert values["PROVIDER_EPHEMERAL_CAPS"] == {"qoder-acp": 1}
+    assert values["PROVIDER_EPHEMERAL_CAPS"] == {"qoder-acp": 20}
 
 
 @pytest.mark.parametrize("raw", [None, True, False, 0, -1, "2", 2.5])
@@ -52,14 +52,14 @@ def test_nested_limit_precedence_and_unknown_provider() -> None:
 def test_qoder_slots_and_input_immutability() -> None:
     original = StdioPoolConfig()
     result = alignment.align_pool_config("qoder-acp", original, {})
-    assert (result.max_slots, result.max_slots_per_principal, result.max_ephemeral_slots) == (19, 19, 1)
-    assert result.max_slots + result.max_ephemeral_slots == 20
+    assert (result.max_slots, result.max_slots_per_principal, result.max_ephemeral_slots) == (20, 20, 20)
+    assert result.max_total_slots == 20
     assert original == StdioPoolConfig()
     assert result is not original
     assert alignment.align_pool_config("unknown", original, {}) is original
 
 
-@pytest.mark.parametrize("cap, regular, eph", [(1, 1, 0), (2, 1, 1), (3, 2, 1), (4, 3, 1)])
+@pytest.mark.parametrize("cap, regular, eph", [(1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4)])
 def test_lower_yaml_limit(cap: int, regular: int, eph: int) -> None:
     result = alignment.align_pool_config(
         "qoder-acp", StdioPoolConfig(), {}, {"limits": {"max_concurrent": cap}},
@@ -67,11 +67,11 @@ def test_lower_yaml_limit(cap: int, regular: int, eph: int) -> None:
     assert result.max_slots == regular
     assert result.max_slots_per_principal == regular
     assert result.max_ephemeral_slots == eph
-    assert result.max_slots + result.max_ephemeral_slots <= cap
+    assert result.max_total_slots == cap
 
 
 @pytest.mark.parametrize("target_cap", [1, 2, 3])
-def test_small_target_additive_invariant(target_cap: int) -> None:
+def test_small_target_shared_budget_invariant(target_cap: int) -> None:
     for provider_spec in ({}, {"limits": {"max_concurrent": target_cap}}):
         for env in ({}, {"BRIDGE_STDIO_MAX_SLOTS": str(target_cap)}):
             result = alignment.align_pool_config(
@@ -80,7 +80,7 @@ def test_small_target_additive_invariant(target_cap: int) -> None:
                 env,
                 provider_spec,
             )
-            assert result.max_slots + result.max_ephemeral_slots <= (
+            assert result.max_total_slots == (
                 alignment.effective_active_cap("qoder-acp", provider_spec, env)
                 or target_cap
             )
@@ -97,28 +97,28 @@ def test_small_target_additive_invariant(target_cap: int) -> None:
 def test_individual_env_overrides(name: str, field: str) -> None:
     original = StdioPoolConfig(max_slots=20, max_slots_per_principal=20, max_ephemeral_slots=20)
     result = alignment.align_pool_config("qoder-acp", original, {name: "20"})
-    caps = {"max_slots": 19, "max_slots_per_principal": 19, "max_ephemeral_slots": 1}
+    caps = {"max_slots": 20, "max_slots_per_principal": 20, "max_ephemeral_slots": 20}
     assert getattr(result, field) == caps[field]
-    assert (result.max_slots, result.max_slots_per_principal, result.max_ephemeral_slots) == (19, 19, 1)
-    assert result.max_slots + result.max_ephemeral_slots == 20
+    assert (result.max_slots, result.max_slots_per_principal, result.max_ephemeral_slots) == (20, 20, 20)
+    assert result.max_total_slots == 20
 
 
-def test_all_overrides_preserve_identity_and_blank_is_unset() -> None:
+def test_all_overrides_preserve_limits_and_blank_is_unset() -> None:
     original = StdioPoolConfig(max_slots=2, max_slots_per_principal=2, max_ephemeral_slots=1)
     env = {
         "BRIDGE_STDIO_MAX_SLOTS": "2",
         "BRIDGE_STDIO_MAX_SLOTS_PER_PRINCIPAL": "2",
         "BRIDGE_STDIO_MAX_EPHEMERAL_SLOTS": "1",
     }
-    assert alignment.align_pool_config("qoder-acp", original, env) is original
+    assert alignment.align_pool_config("qoder-acp", original, env) == replace(original, max_total_slots=20)
     high = StdioPoolConfig(max_slots=20, max_slots_per_principal=20, max_ephemeral_slots=20)
     high_env = dict.fromkeys(env, "20")
     clamped = alignment.align_pool_config("qoder-acp", high, high_env)
-    assert (clamped.max_slots, clamped.max_slots_per_principal, clamped.max_ephemeral_slots) == (19, 19, 1)
-    assert clamped.max_slots + clamped.max_ephemeral_slots == 20
+    assert (clamped.max_slots, clamped.max_slots_per_principal, clamped.max_ephemeral_slots) == (20, 20, 20)
+    assert clamped.max_total_slots == 20
     assert alignment.align_pool_config(
         "qoder-acp", original, dict.fromkeys(env, " \t"),
-    ).max_slots == 19
+    ).max_slots == 20
 
 
 @pytest.mark.parametrize("protocol", ["codex-app-server-v2", "codex_app_server_v2"])
@@ -130,6 +130,7 @@ def test_codex_dispatch_and_legacy_growth(protocol: str) -> None:
         )
         assert (result.max_slots, result.max_slots_per_principal) == (8, 8)
         assert result.max_ephemeral_slots == 8
+        assert result.max_total_slots is None
         assert alignment.align_pool_config(
             protocol, original, {}, {"max_concurrent": 8},
         ) is original
@@ -149,10 +150,12 @@ def test_codex_unified_total_cap_and_env_precedence() -> None:
     assert result.max_ephemeral_slots == 3
 
 
+@pytest.mark.parametrize("regular_count", [0, 10, 20])
 @pytest.mark.parametrize("overflow_ephemeral", [False, True])
-def test_real_qoder_pool_has_nineteen_regular_and_one_ephemeral_slot(
+def test_real_qoder_pool_shares_twenty_slots(
     tmp_path,
     overflow_ephemeral: bool,
+    regular_count: int,
 ) -> None:
     config = alignment.align_pool_config(
         "qoder-acp", StdioPoolConfig.from_env({}), {},
@@ -178,9 +181,9 @@ def test_real_qoder_pool_has_nineteen_regular_and_one_ephemeral_slot(
         )
 
     try:
-        entries = [acquire(f"r-{index}", False) for index in range(19)]
-        entries.append(acquire("e-0", True))
-        assert len(entries) == 20
+        entries = [acquire(f"r-{index}", False) for index in range(regular_count)]
+        entries.extend(acquire(f"e-{index}", True) for index in range(20 - regular_count))
+        assert len(pool._slots) == len(entries) == 20
         assert len({entry.slot_id for entry in entries}) == 20
         with pytest.raises(SlotLeaseTimeoutError):
             acquire("e-1" if overflow_ephemeral else "r-19", overflow_ephemeral)
@@ -253,9 +256,10 @@ def test_dynamic_provider_ceiling_clamp(tmp_path: "Path", enabled: str) -> None:
     if enabled == "0":
         assert aligned is original
     else:
-        assert aligned.max_slots == 2
-        assert aligned.max_slots_per_principal == 2
-        assert aligned.max_ephemeral_slots == 1
+        assert aligned.max_slots == 3
+        assert aligned.max_slots_per_principal == 3
+        assert aligned.max_ephemeral_slots == 3
+        assert aligned.max_total_slots == 3
 
 
 def test_dynamic_backend_ceiling(tmp_path: "Path") -> None:
@@ -335,8 +339,8 @@ def test_single_slot_dynamic_ceiling(tmp_path: "Path") -> None:
     )
     assert aligned.max_slots == 1
     assert aligned.max_slots_per_principal == 1
-    assert aligned.max_ephemeral_slots == 0
-    assert aligned.max_slots + aligned.max_ephemeral_slots <= 1
+    assert aligned.max_ephemeral_slots == 1
+    assert aligned.max_total_slots == 1
 
 
 def test_provider_capacity_alignment_helpers() -> None:
@@ -369,3 +373,22 @@ def test_provider_capacity_alignment_helpers() -> None:
     pool_mock.claim.assert_called_once_with("provider-a")
     pool_mock.claim.return_value = False
     assert claim_aligned_slot(pool, "provider-a") is False
+
+
+@pytest.mark.parametrize("first_ephemeral", [False, True])
+@pytest.mark.parametrize("overflow_ephemeral", [False, True])
+def test_real_qoder_single_total_slot(tmp_path, first_ephemeral, overflow_ephemeral) -> None:
+    config = alignment.align_pool_config(
+        "qoder-acp", StdioPoolConfig(), {}, {"limits": {"max_concurrent": 1}},
+    )
+    pool = ResidentProcessPool(replace(config, lease_wait_s=0.01, cancel_grace_s=0.1))
+    command = [sys.executable, "-c", "import time; time.sleep(5)"]
+    key = SlotAffinityKey("owner", "chat", "qoder-acp", "step-5", "low", str(tmp_path))
+    try:
+        held = pool.acquire(key, lambda: command, str(tmp_path), is_ephemeral=first_ephemeral)
+        assert held.is_ephemeral is first_ephemeral
+        with pytest.raises(SlotLeaseTimeoutError):
+            pool.acquire(replace(key, chat_key="overflow"), lambda: command, str(tmp_path), is_ephemeral=overflow_ephemeral)
+        assert len(pool._slots) == 1
+    finally:
+        pool.shutdown()

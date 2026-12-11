@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, cast
 from core.stdio_resident import rate_limit_policy as rl
+from core.system_reason_codes import ERR_TOOL_EVENT_FORBIDDEN
 
 ZERO_CANON_PROFILE: Final[str] = "zero-canon"
 STANDARD_PROFILE: Final[str] = "standard"
@@ -16,7 +17,6 @@ CODEX_V2_ROUTE_ID: Final[str] = "codex-app-server-v2"
 EXECUTION_KIND_EPHEMERAL: Final[str] = "ephemeral"
 ATTESTATION_HEADER: Final[str] = "X-Zero-Canon-Attestation"
 ATTESTATION_PHASES: Final[frozenset[str]] = frozenset({"admitted", "completed"})
-ERR_TOOL_EVENT_FORBIDDEN: Final[str] = "zero_canon_tool_event_forbidden"
 
 CODEX_EFFORT_MATRIX: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType({
     "gpt-6.1-sol": ("low", "medium", "high", "xhigh", "max"),

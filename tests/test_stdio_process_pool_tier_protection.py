@@ -111,3 +111,83 @@ def test_config_and_restartless_flag(tmp_path: Path, monkeypatch: pytest.MonkeyP
         path.write_text(json.dumps({flag: enabled}))
         os.utime(path, ns=(1_000_000_000 + i, 1_000_000_000 + i))
         assert policy.is_stdio_pool_model_tier_protection_enabled({flag: "0"}, path) is enabled
+
+
+@pytest.mark.parametrize("protected", [False, True])
+@pytest.mark.parametrize("ephemeral", [False, True])
+@pytest.mark.parametrize("dead_ephemeral", [False, True])
+def test_shared_budget_counts_quarantined_slots(monkeypatch, protected, ephemeral, dead_ephemeral) -> None:
+    pool = process_pool.ResidentProcessPool(StdioPoolConfig(
+        max_slots=20, max_ephemeral_slots=20, max_total_slots=1,
+    ))
+    quarantined = entry("sonnet")
+    quarantined.dead = True
+    quarantined.is_ephemeral = dead_ephemeral
+    pool._slots = {"quarantined": quarantined}
+    monkeypatch.setattr(process_pool, "is_stdio_pool_model_tier_protection_enabled", lambda: protected)
+    assert pool._try_make_room(entry("sonnet").affinity_key, ephemeral) is False
+    assert pool._slots == {"quarantined": quarantined}
+
+
+@pytest.mark.parametrize("protected", [False, True])
+@pytest.mark.parametrize("ephemeral", [False, True])
+def test_shared_eviction_failure_does_not_free_capacity(monkeypatch, protected, ephemeral) -> None:
+    pool = process_pool.ResidentProcessPool(StdioPoolConfig(max_slots=2, max_total_slots=1))
+    victim = entry("sonnet")
+    pool._slots = {"victim": victim}
+
+    def quarantine(victim, grace):
+        victim.dead = True
+
+    monkeypatch.setattr(pool, "_close_slot", quarantine)
+    monkeypatch.setattr(process_pool, "is_stdio_pool_model_tier_protection_enabled", lambda: protected)
+    assert pool._try_make_room(entry("sonnet").affinity_key, ephemeral) is False
+    assert pool._slots == {"victim": victim}
+    assert victim.dead is True
+
+
+@pytest.mark.parametrize("protected", [False, True])
+@pytest.mark.parametrize("ephemeral", [False, True])
+def test_shared_eviction_preserves_tier_order(monkeypatch, protected, ephemeral) -> None:
+    pool = process_pool.ResidentProcessPool(StdioPoolConfig(
+        max_slots=20, max_ephemeral_slots=20, max_total_slots=2, high_tier_reserve_slots=1,
+    ))
+    warm, fast = entry("opus"), entry("haiku", 1)
+    pool._slots = {"warm": warm, "fast": fast}
+    closed = []
+
+    def close(victim, grace):
+        closed.append(victim)
+        pool._slots = {k: v for k, v in pool._slots.items() if v is not victim}
+
+    monkeypatch.setattr(pool, "_close_slot", close)
+    monkeypatch.setattr(process_pool, "is_stdio_pool_model_tier_protection_enabled", lambda: protected)
+    assert pool._try_make_room(entry("haiku").affinity_key, ephemeral)
+    assert closed == ([fast] if protected else [warm])
+    assert len(pool._slots) == 1
+    assert (warm in pool._slots.values()) is protected
+
+
+@pytest.mark.parametrize("ephemeral", [False, True])
+def test_shared_budget_respects_high_tier_reserve(monkeypatch, ephemeral) -> None:
+    pool = process_pool.ResidentProcessPool(StdioPoolConfig(
+        max_slots=2, max_total_slots=2, high_tier_reserve_slots=1,
+    ))
+    warm, busy = entry("opus"), entry("haiku", busy=True)
+    pool._slots = {"warm": warm, "busy": busy}
+    monkeypatch.setattr(process_pool, "is_stdio_pool_model_tier_protection_enabled", lambda: True)
+    assert pool._try_make_room(entry("haiku").affinity_key, ephemeral) is False
+    assert pool._slots == {"warm": warm, "busy": busy}
+
+
+@pytest.mark.parametrize("ephemeral", [False, True])
+def test_shared_bucket_limits_are_independent_upper_bounds(monkeypatch, ephemeral) -> None:
+    pool = process_pool.ResidentProcessPool(StdioPoolConfig(
+        max_slots=2, max_slots_per_principal=1, max_ephemeral_slots=1, max_total_slots=20,
+    ))
+    occupied = entry("sonnet", busy=True)
+    occupied.is_ephemeral = ephemeral
+    pool._slots = {"occupied": occupied}
+    monkeypatch.setattr(process_pool, "is_stdio_pool_model_tier_protection_enabled", lambda: False)
+    assert pool._try_make_room(occupied.affinity_key, ephemeral) is False
+    assert pool._try_make_room(entry("sonnet", owner="other").affinity_key, False) is True

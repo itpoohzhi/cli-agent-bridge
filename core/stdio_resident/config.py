@@ -74,6 +74,7 @@ class StdioPoolConfig:
     mcp_coalesce_ms: int = 25
     mcp_max_request_bytes: int = 1048576
     high_tier_reserve_slots: int = 2
+    max_total_slots: int | None = None
 
     _SPECS: ClassVar[dict[str, NumSpec]] = {
         "high_tier_reserve_slots": _S(
@@ -111,7 +112,9 @@ class StdioPoolConfig:
     }
 
     def __post_init__(self) -> None:
-        """Normalize max_slots_per_principal to [1, min(max_slots, 64)]."""
+        """Normalize principal capacity and the optional shared process ceiling."""
+        if self.max_total_slots is not None:
+            object.__setattr__(self, "max_total_slots", max(1, min(self.max_total_slots, 64)))
         raw = self.max_slots_per_principal
         upper = max(1, min(self.max_slots, 64))
         normalized = upper if raw is None or raw <= 0 else max(1, min(raw, upper))

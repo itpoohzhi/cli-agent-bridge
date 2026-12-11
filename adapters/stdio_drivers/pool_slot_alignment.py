@@ -1,19 +1,7 @@
 """Provider capacity ceilings and resident pool slot alignment.
 
-``StdioProcessPool`` slot accounting is additive (verified in
-``core/stdio_resident/process_pool.py:430-450``): hot/regular slots are checked
-against ``max_slots`` while ephemeral slots are checked *separately* against
-``max_ephemeral_slots``. Therefore the maximum number of live handles is
-``total_handles = max_slots + max_ephemeral_slots``.
-
-Consequences for alignment:
-
-* ``qoder-acp`` has a hard provider ceiling of 20 concurrent processes. We map it
-  to ``max_slots=19`` and ``max_ephemeral_slots=1`` so that ``19 + 1 = 20`` never
-  exceeds the ceiling (see ``align_pool_config``).
-* ``codex-app-server-v2`` keeps its legacy ``target`` clamp (see
-  ``align_codex_v2_pool_slots``) for backwards compatibility; it is intentionally
-  not re-derived from the additive model.
+Aligned providers share a total budget across regular and ephemeral slots.
+Codex v2 retains its dedicated legacy additive alignment.
 """
 
 # pyright: reportAny=false, reportExplicitAny=false
@@ -32,7 +20,8 @@ from core.stdio_resident.provider_capacity import ProviderCapacityPool
 from core.zero_canon_fs import read_gigarc_bool, resolve_hub_dynamic_config
 
 PROVIDER_ACTIVE_CAPS: dict[str, int] = {"qoder-acp": 20}
-PROVIDER_EPHEMERAL_CAPS: dict[str, int] = {"qoder-acp": 1}
+# Legacy public capacity table; shared alignment uses the resolved total target.
+PROVIDER_EPHEMERAL_CAPS: dict[str, int] = {"qoder-acp": 20}
 
 CODEX_POOL_UNIFIED_CAP_FLAG = "BRIDGE_CODEX_POOL_UNIFIED_CAP_ENABLED"
 PROVIDER_CEILING_CLAMP_FLAG = "BRIDGE_PROVIDER_CEILING_CLAMP_ENABLED"
@@ -183,7 +172,7 @@ def align_pool_config(
     env: Mapping[str, str],
     driver_config: Mapping[str, Any] | None = None,
 ) -> StdioPoolConfig:
-    """Split provider capacity between regular and ephemeral handles.
+    """Share provider capacity between regular and ephemeral handles.
 
     Legacy providers remain enabled unconditionally. Other resident providers
     require the ceiling clamp flag. Explicit lower slot overrides are preserved.
@@ -196,21 +185,18 @@ def align_pool_config(
     target = effective_active_cap(protocol, driver_config, env)
     if target is None:
         return pool_cfg
-    eph_cap = min(PROVIDER_EPHEMERAL_CAPS.get(protocol, 1), max(0, target - 1))
-    reg_cap = max(1, target - eph_cap)
-    updates: dict[str, int] = {}
-    for field, value, name in (
-        ("max_slots", reg_cap, "BRIDGE_STDIO_MAX_SLOTS"),
-        ("max_slots_per_principal", reg_cap, "BRIDGE_STDIO_MAX_SLOTS_PER_PRINCIPAL"),
-        ("max_ephemeral_slots", eph_cap, "BRIDGE_STDIO_MAX_EPHEMERAL_SLOTS"),
-    ):
-        if _env_unset(env, name):
-            updates[field] = value
-            continue
-        current: int = getattr(pool_cfg, field)
-        if current > value:
-            updates[field] = value
-    return dataclasses.replace(pool_cfg, **updates) if updates else pool_cfg
+    target = max(1, min(target, 64))
+    regular = target if _env_unset(env, "BRIDGE_STDIO_MAX_SLOTS") else min(pool_cfg.max_slots, target)
+    principal = regular if _env_unset(env, "BRIDGE_STDIO_MAX_SLOTS_PER_PRINCIPAL") else min(
+        pool_cfg.max_slots_per_principal or regular, regular,
+    )
+    ephemeral = target if _env_unset(env, "BRIDGE_STDIO_MAX_EPHEMERAL_SLOTS") else min(
+        pool_cfg.max_ephemeral_slots, target,
+    )
+    return dataclasses.replace(
+        pool_cfg, max_slots=regular, max_slots_per_principal=principal,
+        max_ephemeral_slots=ephemeral, max_total_slots=target,
+    )
 
 
 def align_pool_slots(pool: ProviderCapacityPool) -> dict[str, int]:
