@@ -15,7 +15,7 @@ from core.request_telemetry import RequestTelemetryStore
 from core.telemetry_hooks import TelemetryHooksMixin
 from core.telemetry_sql import COLUMNS, INSERT_SQL, MIGRATION_COLUMNS, NAMES, SCHEMA, make_row, sanitize_scalar
 
-LEGACY_34_COLUMNS = COLUMNS[:-11]
+LEGACY_34_COLUMNS = COLUMNS[:34]
 LEGACY_34_NAMES = tuple(name for name, _ in LEGACY_34_COLUMNS)
 REORDERED_34_COLUMNS = tuple(reversed(LEGACY_34_COLUMNS))
 
@@ -69,13 +69,14 @@ def _seed_legacy_table(
 
 def test_insert_sql_is_explicitly_named_for_all_columns() -> None:
     assert INSERT_SQL.startswith(f"INSERT INTO bridge_requests ({', '.join(NAMES)}) VALUES (")
-    assert (len(LEGACY_34_COLUMNS), len(COLUMNS)) == (34, 45)
+    assert (len(LEGACY_34_COLUMNS), len(COLUMNS)) == (34, 50)
     assert (NAMES.count("egress_proxy"), SCHEMA.count("egress_proxy")) == (1, 1)
     assert all(f in NAMES and f in SCHEMA and (f, "VARCHAR") in COLUMNS and (f, "VARCHAR") in MIGRATION_COLUMNS for f in ("effort", "account_id", "plan"))
     assert ("total_credits", "DOUBLE") in COLUMNS and ("total_credits", "DOUBLE") in MIGRATION_COLUMNS
-    assert [name for name, _ in MIGRATION_COLUMNS[-11:-4]] == "turn_id canon_version history_digest_prefix fallback_count retry_count hash_mismatch_count bridge_source".split()
-    assert [name for name, _ in MIGRATION_COLUMNS[-4:-1]] == ["effort", "account_id", "plan"]
-    assert MIGRATION_COLUMNS[-1] == ("total_credits", "DOUBLE")
+    assert [name for name, _ in MIGRATION_COLUMNS[-16:-9]] == "turn_id canon_version history_digest_prefix fallback_count retry_count hash_mismatch_count bridge_source".split()
+    assert [name for name, _ in MIGRATION_COLUMNS[-9:-6]] == ["effort", "account_id", "plan"]
+    assert MIGRATION_COLUMNS[-6] == ("total_credits", "DOUBLE")
+    assert [name for name, _ in MIGRATION_COLUMNS[-5:]] == ["transport_kind", "ts_quality", "session_id", "skill_id", "event_type"]
 
 
 @pytest.mark.parametrize(
@@ -95,7 +96,7 @@ def test_fresh_table_named_insert_and_payload_fields(
         assert store.record_request(_rich_event("req-2", turn_id="turn-43", fallback_count=1, retry_count=0, hash_mismatch_count=2))
         assert store.flush() == 2
         payload = store.get_telemetry_payload()
-        assert (payload["engine"], payload["enabled"], payload["disabled"], payload["split_store"]) == (expected_engine, True, False, False)
+        assert (payload["engine"], payload["enabled"], payload["disabled"], payload["split_store"]) == (expected_engine, True, False, expected_engine == "sqlite3")
         assert payload["usage_log_errors"] == 0
         assert payload["spool_status"]["enabled"] is False
         summary = payload["summary"]
@@ -180,8 +181,11 @@ def test_disabled_split_store_and_usage_log_errors_visibility(
             close=lambda: None,
         )
         assert split_store.record_request(_rich_event("split-1"))
-        assert split_store.flush() == 1
+        # per-sink ACK: usage-лог упал, поэтому flush не подтверждает пачку (0) — строка ждёт повтора,
+        # но в БД она уже записана и не потеряна (fail-open, DoD-1).
+        assert split_store.flush() == 0
         payload = split_store.get_telemetry_payload()
+        assert [row["request_id"] for row in payload["recent_requests"]] == ["split-1"]
         assert payload["split_store"] is True and payload["disabled"] is False
         assert payload["usage_log_errors"] == 3
     finally:

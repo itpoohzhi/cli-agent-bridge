@@ -60,8 +60,8 @@ def test_b2_role_and_sql_schema() -> None:
         _resolve_subagent_role("bad role!", None, None),
     )
     assert roles == ("answer-review", "answer-review-repair", "answer-review", "skeptic", None)
-    assert (len(NAMES), NAMES[-16:-11], MIGRATION_COLUMNS[:5]) == (
-        45,
+    assert (len(NAMES), NAMES[-21:-16], MIGRATION_COLUMNS[:5]) == (
+        50,
         ("reasoning_tokens", "usage_present", "usage_source", "usage_missing_reason", "cache_creation_tokens"),
         (
             ("reasoning_tokens", "INTEGER"), ("usage_present", "BOOLEAN"), ("usage_source", "TEXT"),

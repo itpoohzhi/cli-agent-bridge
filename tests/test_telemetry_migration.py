@@ -28,7 +28,7 @@ try:  # DuckDB опционален: миграцию проверяем и на
 except Exception:  # noqa: BLE001 - любой сбой импорта = миграция проверяется только на sqlite3
     duckdb = None
 
-LEGACY_COLUMNS = COLUMNS[:-16]
+LEGACY_COLUMNS = COLUMNS[:-21]
 LEGACY_SCHEMA = ", ".join(f"{name} {typ}" for name, typ in LEGACY_COLUMNS)
 _LEGACY_INSERT = f"INSERT INTO bridge_requests VALUES ({', '.join('?' * len(LEGACY_COLUMNS))})"
 
@@ -72,15 +72,16 @@ def _check_migrated(store: RequestTelemetryStore) -> None:
 
 
 def test_schema_contract() -> None:
-    """Схема 45 колонок: новые строго в конце, прежние 29 не тронуты, разрезы дополнены аддитивно."""
-    assert len(NAMES) == 45
-    assert NAMES[-16:] == (
+    """Схема 50 колонок: новые строго в конце, прежние 39 не тронуты, разрезы дополнены аддитивно."""
+    assert len(NAMES) == 50
+    assert NAMES[-21:] == (
         "reasoning_tokens", "usage_present", "usage_source", "usage_missing_reason", "cache_creation_tokens",
         "turn_id", "canon_version", "history_digest_prefix",
         "fallback_count", "retry_count", "hash_mismatch_count", "bridge_source",
         "effort", "account_id", "plan", "total_credits",
+        "transport_kind", "ts_quality", "session_id", "skill_id", "event_type",
     )
-    assert NAMES[:-16] == tuple(name for name, _ in LEGACY_COLUMNS)
+    assert NAMES[:-21] == tuple(name for name, _ in LEGACY_COLUMNS)
     assert len(LEGACY_COLUMNS) == 29
     assert MIGRATION_COLUMNS == (
         ("reasoning_tokens", "INTEGER"),
@@ -99,6 +100,11 @@ def test_schema_contract() -> None:
         ("account_id", "VARCHAR"),
         ("plan", "VARCHAR"),
         ("total_credits", "DOUBLE"),
+        ("transport_kind", "VARCHAR"),
+        ("ts_quality", "VARCHAR"),
+        ("session_id", "VARCHAR"),
+        ("skill_id", "VARCHAR"),
+        ("event_type", "VARCHAR"),
     )
     assert "reasoning_tokens" not in LEGACY_SCHEMA
     for cols in (SUMMARY_COLS, MODEL_COLS, CLIENT_COLS):
@@ -198,7 +204,8 @@ def test_usage_log_hook_fail_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert store.ensure_open()
     store._usage_log = _BoomUsageLog()
     assert store.record_request(_new_event())
-    assert store.flush() == 1
+    # per-sink ACK: сломанный usage-лог не подтверждает пачку (flush 0), но строка в БД и стор живы.
+    assert store.flush() == 0
     assert len(_recent_by_id(store)) == 1
     assert store.usage_log_status() == {"enabled": True, "rotations": 0}
     store.close()  # close() лога бросает — close стора не падает

@@ -84,7 +84,7 @@ def open_all_route_breakers(backends: Sequence[str]) -> None:
 
 
 def _assert_columns(row: dict[str, Any], rec: dict[str, Any], model: str) -> None:
-    assert len(row) == len(NAMES) == 45
+    assert len(row) == len(NAMES)
     assert set(USAGE_LOG_FIELDS) <= set(rec) <= set(USAGE_LOG_FIELDS) | set(USAGE_LOG_V2_OPTIONAL_FIELDS)
     assert len(rec) >= len(USAGE_LOG_FIELDS)
     assert row["model"] == model and rec["model"] == model

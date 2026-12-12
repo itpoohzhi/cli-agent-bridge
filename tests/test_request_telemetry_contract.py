@@ -143,7 +143,7 @@ def test_duckdb_and_sqlite_aggregate_parity(tmp_path, telemetry_event):
     """F-027: DuckDB и sqlite3-фолбэк отдают одинаковый снимок агрегатов на одинаковых событиях."""
     pytest.importorskip("duckdb")
     duck, sqlite = _parity_snapshots(tmp_path, _parity_events(telemetry_event))
-    volatile = {"engine", "db_path", "generated_at"}
+    volatile = {"engine", "db_path", "generated_at", "split_store"}
     assert set(duck) == set(sqlite)
     assert {k: v for k, v in duck.items() if k not in volatile} == {k: v for k, v in sqlite.items() if k not in volatile}
     summary = duck["summary"]
