@@ -64,11 +64,16 @@ class RuntimeOptions:
     deadlines_fn: Callable[..., tuple[float, float]] = request_deadlines
 
 
-class PassthroughRouteRefusal(RouteRefusal, PreSendTransientError):  # pyright: ignore[reportUnsafeMultipleInheritance]
-    """Отдельный HTTP-отказ с совместимостью старого catch PreSendTransientError."""
+class PassthroughRouteRefusal(RouteRefusal):
+    """HTTP-отказ до commit; намеренно не является транспортной ошибкой.
+
+    Ранее класс наследовал ``PreSendTransientError`` ради старого catch, из-за
+    чего классификация исхода записывала отказ 503/429 как FAIL_TRANSPORT.
+    Все места перехвата уже ловят ``RouteRefusal`` вместе с транспортом.
+    """
 
     def __init__(self, status: int, headers: tuple[tuple[str, str], ...], body: bytes) -> None:
-        PreSendTransientError.__init__(self, "route_refused", status_code=status, response_headers=headers, response_body=body)
+        RouteRefusal.__init__(self, status, headers, body)
 
 
 _FAIL_TOKEN_RE = re.compile(r"[A-Za-z0-9_.:@/-]{1,128}")

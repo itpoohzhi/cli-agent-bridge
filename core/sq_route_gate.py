@@ -117,16 +117,24 @@ def _reject_quarantined(
     message: str,
     retry_after_s: int,
 ) -> bool:
-    """Отклоняет запрос на SQ-гейте и пробрасывает заголовок Retry-After."""
+    """Отклоняет запрос на SQ-гейте и пробрасывает заголовок Retry-After.
+
+    Обработчик вызывается напрямую: его ``_reject`` уже принимает extra_headers,
+    а обёртка маршрута заголовки не пробрасывает.
+    """
     refusal = build_sq_gate_refusal(retry_after_s, message)
     headers = dict(refusal.response_headers)
-    if _supports_extra_headers(route.reject):
-        return route.reject(
+    reject_fn = getattr(route.handler, "_reject", None)
+    if callable(reject_fn) and _supports_extra_headers(reject_fn):
+        reject_fn(
             refusal.status_code,
             refusal.error_code,
             message,
+            route.model_id,
+            route.model_len,
             extra_headers=headers,
         )
+        return False
     return route.reject(refusal.status_code, refusal.error_code, message)
 
 

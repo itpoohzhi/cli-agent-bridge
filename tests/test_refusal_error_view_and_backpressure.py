@@ -237,7 +237,7 @@ def test_canonical_local_refusal_preserves_class(cls: type[RouteRefusal]) -> Non
     error.local_trusted = True
     result = canonical_local_refusal(error)
     assert type(result) is cls
-    assert isinstance(result, PreSendTransientError) is (cls is PassthroughRouteRefusal)
+    assert isinstance(result, PreSendTransientError) is False
     assert result is not error
     assert result.status_code == 503
     assert dict(result.response_headers)["Retry-After"] == "7"

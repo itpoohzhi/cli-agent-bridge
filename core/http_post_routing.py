@@ -2,7 +2,6 @@
 """Разрешение модели и ограничений POST без исполнения транспорта."""
 from __future__ import annotations
 
-import inspect
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -51,36 +50,8 @@ class PostRoute:
     def handler(self) -> Any:
         return self.ingress.handler
 
-    def reject(
-        self,
-        status: int,
-        kind: str,
-        message: str,
-        extra_headers: dict[str, str] | None = None,
-    ) -> bool:
-        """Отклоняет запрос и передаёт extra_headers при поддержке обработчиком."""
-        reject_fn = self.handler._reject
-        if extra_headers is not None:
-            params: Mapping[str, inspect.Parameter]
-            try:
-                params = inspect.signature(reject_fn).parameters
-            except (TypeError, ValueError):
-                params = {}
-            supports_extra = "extra_headers" in params or any(
-                param.kind == inspect.Parameter.VAR_KEYWORD
-                for param in params.values()
-            )
-            if supports_extra:
-                reject_fn(
-                    status,
-                    kind,
-                    message,
-                    self.model_id,
-                    self.model_len,
-                    extra_headers=extra_headers,
-                )
-                return False
-        reject_fn(status, kind, message, self.model_id, self.model_len)
+    def reject(self, status: int, kind: str, message: str) -> bool:
+        self.handler._reject(status, kind, message, self.model_id, self.model_len)
         return False
 
 

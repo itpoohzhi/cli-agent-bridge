@@ -53,6 +53,7 @@ TOUCHED_MONOLITHS = (
     "core/stdio_resident/codex_driver.py",
     "core/stdio_resident/zero_canon_router.py",
     "adapters/stdio_resident_adapter.py",
+    "core/route_attempts.py",
     "server.py",
 )
 
