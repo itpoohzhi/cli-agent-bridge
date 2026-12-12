@@ -47,6 +47,15 @@ __all__ = [
 _KNOWN_SINKS = frozenset({"duckdb", "usage_jsonl", "cli_usage_jsonl"})
 log = logging.getLogger("bridge.telemetry")
 
+_DATA_ERROR_MARKERS = ("Constraint", "Conversion", "InvalidInput", "Binder", "TypeMismatch")
+
+
+def _is_data_error(exc: BaseException) -> bool:
+    """Отличить ядовитую строку (данные) от транзиентного отказа БД: только данные идут в poison-quarantine."""
+    if isinstance(exc, (ValueError, UnicodeError, sqlite3.IntegrityError)):
+        return True
+    return any(marker in type(exc).__name__ for marker in _DATA_ERROR_MARKERS)
+
 
 def sinks_from_env() -> list[str]:
     """BRIDGE_TELEMETRY_SINKS -> post-spool sink-список (DoD-1). Ключ НЕ задан -> дефолт [usage_jsonl,duckdb]; ключ есть, пусто -> явный пустой список (spool вне списка и всегда). Пустой элемент не отключает spool."""
@@ -133,6 +142,8 @@ class RequestTelemetryStore(TelemetryReader):
         self._gauges: dict[str, float] = {"rows_per_flush": 0.0, "spool_lag_bytes": 0.0}
         # ACK по пачкам: какие sink-и уже сохранили пачку (F-001, повторная доставка).
         self._sink_acks: dict[str, set[str]] = {}
+        self._last_store_ok = False
+        self._store_failure_is_data = False
         self._cli_init_failed = False
         self._cli_usage_log = self._init_cli_usage_log(cfg)
         self._spool = SpoolIngester(
@@ -330,9 +341,10 @@ class RequestTelemetryStore(TelemetryReader):
                 with self._db_lock:
                     self._insert(batch)
                 delivered["duckdb"] = True
-            except Exception:  # noqa: BLE001 - продолжить остальные sink-и
+            except Exception as exc:  # noqa: BLE001 - продолжить остальные sink-и
                 self._bump("store_errors")
                 delivered["duckdb"] = False
+                self._store_failure_is_data = _is_data_error(exc)
         if "usage_jsonl" in self._sinks and "usage_jsonl" not in _acked:
             delivered["usage_jsonl"] = self._write_usage_log(batch)
         if "cli_usage_jsonl" in self._sinks and "cli_usage_jsonl" not in _acked:
@@ -467,9 +479,13 @@ class RequestTelemetryStore(TelemetryReader):
         if not rows:
             return 0
         written = self._persist_batch(rows)
-        if written is None:
-            raise SinkDeliveryPending
-        return written
+        if written is not None:
+            return written
+        if self._last_store_ok:
+            raise SinkDeliveryPending  # строка уже в БД: чекпойнт не двигаем, ждём остальные sink-и
+        if self._store_failure_is_data:
+            return None  # ядовитая строка: прежний путь bounded poison-quarantine, без HOL-stall
+        raise SinkDeliveryPending  # транзиентный отказ БД: держим чекпойнт и повторяем
 
     def _ingest_spool(self, max_batches: int | None = None) -> int:
         if not self._ready:
