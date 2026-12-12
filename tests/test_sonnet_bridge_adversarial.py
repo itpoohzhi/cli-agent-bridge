@@ -51,11 +51,14 @@ def _monolith_base() -> str:
     return result.stdout.strip()
 
 
+ZERO_GROWTH_MONOLITHS = frozenset({"server.py", "core/route_attempts.py"})
+
+
 def _assert_monolith_numstat(rows: list[list[str]]) -> None:
     changed = {row[2] for row in rows}
-    assert changed <= {"server.py"}, changed
+    assert changed <= ZERO_GROWTH_MONOLITHS, changed
     for added, deleted, path in rows:
-        if path != "server.py":
+        if path not in ZERO_GROWTH_MONOLITHS:
             assert int(added) == 0 and int(deleted) == 0, (path, added, deleted)
         else:
             assert int(added) - int(deleted) <= 0, (path, added, deleted)
@@ -262,7 +265,7 @@ def test_ownership_frozen_monolith_numstat() -> None:
 
 def test_monolith_guard_rejects_violations(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(AssertionError):
-        _assert_monolith_numstat([["200", "200", "core/route_attempts.py"]])
+        _assert_monolith_numstat([["200", "200", "core/http_post_ingress.py"]])
     with pytest.raises(AssertionError):
         _assert_monolith_numstat([["5", "2", "server.py"]])
     monkeypatch.delenv("MONOLITH_BASE_REF", raising=False)

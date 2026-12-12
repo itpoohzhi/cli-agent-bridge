@@ -6,6 +6,9 @@ import time
 from collections.abc import Callable, Sequence
 
 from core.backend_adapter import PreSendTransientError as AdapterPreSendError
+from core.error_taxonomy import BridgeErrorCode, map_bridge_failure_code
+from core.refusal_error_view import extract_refusal_error_view
+from core.refusal_policy import UpstreamStreamRefusal
 from core.request_retry_scope import RequestRetryScope
 from core.resilience import RetryPolicy
 from core.retry_control import RetryReservation
@@ -15,6 +18,41 @@ from core.routing_contract import PreSendTransientError
 from core.runtime_env import flag_enabled
 from core.turn_resilience_facade import hub_content_committed
 from core.stream_resilience_runtime import StreamResilienceConfig
+
+_NON_RETRYABLE_BRIDGE_CODES: frozenset[BridgeErrorCode] = frozenset({
+    BridgeErrorCode.INVALID_REQUEST,
+    BridgeErrorCode.CONTEXT_LENGTH_EXCEEDED,
+    BridgeErrorCode.PROMPT_TOO_LARGE,
+    BridgeErrorCode.AUTHENTICATION_FAILED,
+    BridgeErrorCode.PERMISSION_DENIED,
+    BridgeErrorCode.MODEL_NOT_FOUND,
+    BridgeErrorCode.CONTRACT_VIOLATION,
+})
+
+_NON_RETRYABLE_STREAM_TOKENS: frozenset[str] = frozenset({
+    "content_filter",
+    "invalid_request",
+    "invalid_request_error",
+    "context_length_exceeded",
+    "prompt_too_large",
+    "authentication_error",
+    "authentication_failed",
+    "invalid_api_key",
+    "permission_error",
+    "permission_denied",
+    "model_not_found",
+    "contract_violation",
+})
+
+_LEGACY_TRANSPORT_502_CODES: frozenset[str] = frozenset({
+    "upstream_http_502",
+    "upstream_unavailable",
+    "upstream_stream_error",
+    "passthrough_stream_incomplete",
+    "resident_stream_incomplete",
+    "resident_protocol_failed",
+    "turn_timeout",
+})
 
 
 class RetryFailure(RouteRefusal):
@@ -26,22 +64,44 @@ class RetryFailure(RouteRefusal):
         self.error_code = kind
 
 
+def _is_non_retryable_stream_client_error(code: str, err_type: str) -> bool:
+    """Проверяет, относится ли stream-отказ к неретраимой клиентской ошибке."""
+    for raw_token in (code, err_type):
+        token = raw_token.strip()
+        if not token:
+            continue
+        lowered = token.lower()
+        if lowered in _NON_RETRYABLE_STREAM_TOKENS:
+            return True
+        if map_bridge_failure_code(token) in _NON_RETRYABLE_BRIDGE_CODES:
+            return True
+        if lowered != token and map_bridge_failure_code(lowered) in _NON_RETRYABLE_BRIDGE_CODES:
+            return True
+    return False
+
+
 def failure_kind(error: BaseException) -> str:
+    """Классифицирует отказ попытки для политики повторов и failover."""
     if isinstance(error, RetryFailure):
         return error.kind
     if isinstance(error, (PreSendTransientError, AdapterPreSendError)) and not isinstance(error, RouteRefusal):
         return "presend"
     if not isinstance(error, RouteRefusal):
         return "internal"
-    code = getattr(error, "error_code", "") or parse_upstream_error(error.response_body or b"")[0]
+    view = extract_refusal_error_view(error)
+    raw_code = getattr(error, "error_code", "") or view.error_code or parse_upstream_error(error.response_body or b"")[0]
+    raw_type = getattr(error, "error_type", "") or view.error_type
+    code = raw_code if isinstance(raw_code, str) else str(raw_code or "")
+    err_type = raw_type if isinstance(raw_type, str) else str(raw_type or "")
     if code == "all_routes_open":
         return "circuit_open"
-    if error.status_code == 502:
-        if code == "empty_result":
-            return "empty_result"
-        return "transport" if code in {"upstream_http_502", "upstream_unavailable", "upstream_stream_error", "passthrough_stream_incomplete", "resident_stream_incomplete", "resident_protocol_failed", "turn_timeout"} else "internal"
     if code == "empty_result":
         return "empty_result"
+    if isinstance(error, UpstreamStreamRefusal) or getattr(error, "upstream_stream_error", False) is True:
+        # Клиентские ошибки потока не ретраятся и не уходят в failover.
+        return "forbidden" if _is_non_retryable_stream_client_error(code, err_type) else "transport"
+    if error.status_code == 502:
+        return "transport" if code in _LEGACY_TRANSPORT_502_CODES else "internal"
     return "transient" if error.status_code in (503, 504) else "forbidden"
 
 

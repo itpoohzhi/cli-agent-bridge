@@ -13,7 +13,8 @@ from core.retry_control import MAX_TOTAL_ATTEMPTS_LIMIT
 from core.route_health_policy import AttemptDecision, RetryBudgetConfig, RetryReason, compute_attempt_decision, validate_retry_config
 from core.routing_contract import PreSendTransientError
 from core.sq_composition import get_runtime
-from core.sq_types import Outcome, PairKey
+from core.sq_outcome_classify import classify_sq_outcome
+from core.sq_types import PairKey
 
 DEFAULT_ROUTE_FAILOVER_STATUSES = frozenset({401, 503})
 ALLOWED_FAILOVER_STATUSES = frozenset({401, 402, 403, 429, 503})
@@ -339,21 +340,17 @@ class RouteAttempt:
         """Порт перепроверяет остаток перед connect/send и после ожиданий."""
         return max(0.0, self.deadline_s - self._clock())
 
-def _record_sq_outcome(model: str, transport: str, state: AttemptState,
-                       error: BaseException | None = None) -> None:
-    """Deliver physical outcomes; local cancellation and unstarted attempts are neutral."""
+def _record_sq_outcome(model: str, transport: str, state: AttemptState, error: BaseException | None = None) -> None:
+    """Передаёт физический исход в Smart Queue; локальные отказы нейтральны."""
     runtime = get_runtime()
-    if not runtime.is_enabled() or not model or not transport or state.phase is AttemptPhase.ELIGIBLE:
+    if (not runtime.is_enabled() or not model or not transport or state.phase is AttemptPhase.ELIGIBLE
+            or isinstance(error, (AttemptCancelled, RouteUnavailable, BrokenPipeError))):
         return
-    if isinstance(error, (AttemptCancelled, RouteUnavailable, BrokenPipeError)):
-        return
-    status = error.status_code if isinstance(error, RouteRefusal) else state.status_code
-    outcome = (Outcome.FAIL_TIMEOUT if state.timed_out or isinstance(error, TimeoutError) else
-               Outcome.FAIL_TRANSPORT if state.truncated or isinstance(error, (OSError, PreSendTransientError)) else
-               Outcome.FAIL_429 if status == 429 else Outcome.FAIL_503 if status == 503 else
-               Outcome.SUCCESS if error is None and 200 <= status < 300 else Outcome.FAIL_OTHER)
-    runtime.record_outcome(PairKey(model, transport), outcome, retry_after_s=
-                           _retry_after_s(error.response_headers) if isinstance(error, RouteRefusal) else None)
+    outcome = classify_sq_outcome(error, state_status_code=state.status_code, timed_out=state.timed_out,
+                                  truncated=state.truncated, is_route_refusal=isinstance(error, RouteRefusal))
+    if outcome is not None:
+        retry_after = _retry_after_s(error.response_headers) if isinstance(error, RouteRefusal) else None
+        runtime.record_outcome(PairKey(model, transport), outcome, retry_after_s=retry_after)
 
 class RouteAttemptRunner:
     """Одноразовый request owner, без общего списка посещённых маршрутов."""
