@@ -131,6 +131,8 @@ class RequestTelemetryStore(TelemetryReader):
         )
         self._engine_reason: str = "open:pending"
         self._gauges: dict[str, float] = {"rows_per_flush": 0.0, "spool_lag_bytes": 0.0}
+        # ACK по пачкам: какие sink-и уже сохранили пачку (F-001, повторная доставка).
+        self._sink_acks: dict[str, set[str]] = {}
         self._cli_init_failed = False
         self._cli_usage_log = self._init_cli_usage_log(cfg)
         self._spool = SpoolIngester(

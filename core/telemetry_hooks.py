@@ -158,6 +158,11 @@ class TelemetryHooksMixin:
     _req_meta: dict[str, Any] | None = None
     _req_tail = b""
     _req_tracking = False
+    # Атрибуты событий скилов: сбрасываются в _telemetry_begin на каждом запросе.
+    _req_skill_calls: dict[tuple[int, int], dict[str, Any]] = {}
+    _req_skill_response_seen = False
+    _req_skill_wire = b""
+    _req_skill_wire_overflow = False
     _telemetry_sink: Any = None
 
     def set_telemetry_sink(self, sink: Any) -> None:

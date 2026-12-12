@@ -99,6 +99,8 @@ def parse_counts(
         ) or kind.startswith("tool/"):
             tool_calls += 1
         ts = obj.get("ts") or obj.get("ts_epoch") or obj.get("timestamp")
+        if isinstance(ts, bool) or not isinstance(ts, (int, float, str)):
+            continue
         try:
             tsf = float(ts)
         except (TypeError, ValueError):
