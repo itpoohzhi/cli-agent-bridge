@@ -723,6 +723,49 @@ def test_takeover3_legacy_sqlite_open_migrates(tmp_path):
     store.close()
 
 
+def test_f001_locked_migration_is_not_reported_as_success(tmp_path):
+    """Блокировка БД при миграции не должна выдаваться за успешную схему (F-001)."""
+    from core.telemetry_sql import MIGRATION_COLUMNS
+
+    _mig = {n for n, _t in MIGRATION_COLUMNS}
+    _legacy = [(n, t) for n, t in COLUMNS if n not in _mig]
+    _con = sqlite3.connect(str(tmp_path / "bridge_telemetry.sqlite3"), isolation_level=None)
+    _con.execute(
+        "CREATE TABLE bridge_requests ("
+        + ", ".join(f"{n} {t}" for n, t in _legacy)
+        + ")"
+    )
+    _con.execute("BEGIN IMMEDIATE")  # держим writer-блокировку на время миграции
+    try:
+        store = RequestTelemetryStore(
+            db_path=str(tmp_path / "bridge_telemetry.duckdb"),
+            enabled=True,
+            force_sqlite=True,
+            sinks=["duckdb"],
+            usage_log_enabled=False,
+            cli_usage_log_enabled=False,
+            spool_dir=str(tmp_path / "spool"),
+        )
+        store._autostart = False
+        store._open(True)
+        assert store._ready is False  # неполная схема не считается открытой
+        assert store.engine == "disabled"
+        store.close()
+    finally:
+        _con.execute("COMMIT")
+        _con.close()
+    store2 = _store(tmp_path, force_sqlite=True)
+    store2._open(True)
+    assert store2.engine == "sqlite3"
+    _present = {
+        r[1]
+        for r in store2._con.execute("PRAGMA table_info(bridge_requests)").fetchall()
+    }
+    assert _mig <= _present
+    assert store2._persist_batch(store2._rows([_event()])) == 1
+    store2.close()
+
+
 def test_takeover3_make_row_ts_normalizes_to_seconds():
     _i_epoch = NAMES.index("ts_epoch")
     _i_quality = NAMES.index("ts_quality")

@@ -204,16 +204,23 @@ class RequestTelemetryStore(TelemetryReader):
                     f"ALTER TABLE bridge_requests ADD COLUMN IF NOT EXISTS {name} {typ}"
                 )
             return
-        present = {
-            row[1]
-            for row in con.execute("PRAGMA table_info(bridge_requests)").fetchall()
-        }
+        present = self._sqlite_columns(con)
         for name, typ in MIGRATION_COLUMNS:
             if name not in present:
                 try:
                     con.execute(f"ALTER TABLE bridge_requests ADD COLUMN {name} {typ}")
                 except sqlite3.OperationalError:
-                    pass  # колонку добавил параллельный мигрант; present перепроверен выше
+                    if name in self._sqlite_columns(con):
+                        continue  # колонку успел добавить параллельный мигрант
+                    raise  # блокировка/иная ошибка: неполную схему за успех не выдаём (F-001)
+
+    @staticmethod
+    def _sqlite_columns(con: Any) -> set[str]:
+        """Фактический набор колонок legacy-таблицы (перепроверка после ошибки миграции)."""
+        return {
+            row[1]
+            for row in con.execute("PRAGMA table_info(bridge_requests)").fetchall()
+        }
 
     def _open(self, force_sqlite: bool) -> None:
         """Открыть стор (DuckDB либо sqlite3) и идемпотентно мигрировать схему; сбой не роняет мост."""
