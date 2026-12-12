@@ -5,7 +5,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from core.sq_policy import validate_policy_config
+from core.sq_policy import DEFAULT_PROBE_DEADLINE_S, validate_policy_config
 from core.sq_scheduler import ProbeIntent, ProbeLease, ProbeScheduler
 from core.sq_types import PairKey
 
@@ -41,26 +41,27 @@ def test_hung_lease_retained_until_matching_release() -> None:
     assert scheduler.enqueue(pair(0), 1, 0.0)
     first = scheduler.acquire_next(0.0)
     assert first is not None
-    assert first.deadline_s == 5.0
+    assert first.deadline_s == DEFAULT_PROBE_DEADLINE_S == 45.0
     assert first.cleanup_deadline_s == 1.0
-    assert scheduler.reap_expired_and_hung(6.0) == ((), ())
-    dropped, hung = scheduler.reap_expired_and_hung(6.01)
+    cutoff = first.deadline_s + first.cleanup_deadline_s
+    assert scheduler.reap_expired_and_hung(cutoff) == ((), ())
+    dropped, hung = scheduler.reap_expired_and_hung(cutoff + 0.01)
     assert dropped == ()
     assert len(hung) == 1
     assert hung[0].hung
     assert hung[0].lease_id == first.lease_id
     assert scheduler.active_leases() == hung
-    assert not scheduler.enqueue(pair(0), 2, 6.01)
+    assert not scheduler.enqueue(pair(0), 2, cutoff + 0.01)
     for i in range(1, 9):
-        assert scheduler.enqueue(pair(i), 1, 6.01)
+        assert scheduler.enqueue(pair(i), 1, cutoff + 0.01)
     for _ in range(7):
-        assert scheduler.acquire_next(6.01) is not None
-    assert scheduler.acquire_next(6.01) is None
+        assert scheduler.acquire_next(cutoff + 0.01) is not None
+    assert scheduler.acquire_next(cutoff + 0.01) is None
     assert scheduler.stats() == (8, 1)
-    assert scheduler.reap_expired_and_hung(6.02) == ((), ())
+    assert scheduler.reap_expired_and_hung(cutoff + 0.02) == ((), ())
     assert scheduler.release(first.lease_id)
-    assert scheduler.acquire_next(6.02) is not None
-    assert scheduler.enqueue(pair(0), 2, 6.02)
+    assert scheduler.acquire_next(cutoff + 0.02) is not None
+    assert scheduler.enqueue(pair(0), 2, cutoff + 0.02)
     assert not first.hung
 
 
