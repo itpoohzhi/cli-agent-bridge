@@ -39,8 +39,17 @@ models_overrides:
     default_effort: xhigh
     context_window: 1048560
     max_tokens: 393216
-    input: [text]
-    images: {cli_registry: explicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png]
+        efforts_proven: [xhigh]
+        verified_at: '2026-12-10'
 params:
   effort_field: reasoning_effort
   effort_map:

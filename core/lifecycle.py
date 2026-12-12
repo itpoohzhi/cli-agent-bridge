@@ -26,7 +26,7 @@ import signal
 import subprocess
 import threading
 import time
-from typing import Any
+from typing import Any, cast
 
 from core.admission_idle_policy import resolve_drain_actor
 from core.child_registry import bridge_start_mismatch
@@ -39,6 +39,7 @@ from core.drain_policy import (
     resolve_drain_hold_timeout_s,
 )
 from core.drain_response import build_drain_http_response, format_drain_event
+from core.drain_listener import close_listener_early
 from core.sq_composition import get_runtime
 from core.turn_session_manager import (
     SNAPSHOT_SCHEMA_VERSION,
@@ -573,8 +574,8 @@ class HubLifecycleManager:
             self.state = DrainState.DRAINING
             self.drain_started.set()
             srv = self._server
-
         try:
+            close_listener_early(cast(object, srv), self._log)
             try:
                 get_runtime().stop()
             except Exception as exc:  # noqa: BLE001

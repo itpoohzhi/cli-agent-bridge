@@ -8,6 +8,8 @@ from collections import deque
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from core.local_backpressure import is_trusted_local_backpressure
+from core.refusal_error_view import extract_refusal_error_view
 from core.retry_control import RouteCircuitBreaker
 from core.route_cb_auth import CBState, compute_retry_after_s, handle_auth_failure
 from core.route_cb_auth import bump_tuple_fail, clear_probe_flags, open_provider_wide
@@ -212,7 +214,9 @@ class RouteCB:
         rc = eff.route_count or (lease.route_count if lease else 0)
         was_open = self._any_open(key)
         was_active = self._tuple_cooldown_active(key, ts)
-        if not is_recordable_failure(eff.status, eff.error, eff.reason):
+        reason = eff.detail if eff.detail == "admission_backpressure" else eff.reason
+        trusted_local = eff.error is not None and is_trusted_local_backpressure(extract_refusal_error_view(eff.error))
+        if trusted_local or not is_recordable_failure(eff.status, eff.error, reason):
             res = "ignored"
         elif eff.status in (401, 402, 403):
             res = handle_auth_failure(self._ctx, key, eff, eff_lease, ts)

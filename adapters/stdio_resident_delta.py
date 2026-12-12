@@ -76,6 +76,7 @@ def stream_assembled_deltas(
             if not credits_sink or credits_sink[-1] != assembler.current_total_credits:
                 credits_sink.append(assembler.current_total_credits)
         yield format_stream_delta(delta, usage_enabled=usage_enabled)
+    assembler.finalize()
 
 
 def sample_usage_enabled(data: Mapping[str, Any]) -> bool:
@@ -234,6 +235,9 @@ def execute_stdio_turn(adapter: Any, protocol: str, ctx: TurnContext, sse_writer
     raw_headers = getattr(handler, "headers", None)
     profile = review_profile_from_headers(raw_headers)
     request = _build_turn_request(adapter.id, ctx, profile)
+    scope = getattr(handler, "_request_retry_scope", None)
+    if scope is not None:
+        request.setdefault("turn_context", {})["_retry_empty_result_detection_enabled"] = scope.flags.empty_result_detection_enabled
     _attach_p12_resident_cancel(request, ctx)
     request["_usage_enabled"] = usage_enabled
     committed_slots = _attach_committed_slot_sink(request)
@@ -255,5 +259,7 @@ def execute_stdio_turn(adapter: Any, protocol: str, ctx: TurnContext, sse_writer
     if wire_zc:
         record_v2_turn_completion(driver, handler, model=ctx.model, effort=ctx.effort, has_sse=bool(sse_writer))
     result, active_bridge = _finalize_routed_result(routed, bridge, usage_enabled)
+    from core.request_retry_sink import native_result
+    native_result(handler, result)
     _rebind_tool_turn_slot(adapter, request, committed_slots, active_bridge, result)
     return result

@@ -90,6 +90,7 @@ from tools.receipt_schema import (  # noqa: E402,F401
     validate_receipt_components,
 )
 from core import exec_profile_host  # noqa: E402
+from core.fleet_model_validation import IMPLEMENTED_METHODS as IMPLEMENTED_METHODS  # noqa: E402
 from core.sq_cache_lock import LockedCacheMirror  # noqa: E402
 from core.sq_composition import get_runtime as get_sq_runtime  # noqa: E402
 from core import canon_seen_guard as _canon_guard  # noqa: E402
@@ -508,9 +509,6 @@ IMAGE_SIGNATURES = (
     (b"GIF8", "image/gif"),
 )
 KNOWN_IMAGE_MIMES = ("image/png", "image/jpeg", "image/gif", "image/webp")
-# Реализован ровно один метод хранения вложений (C-09); расширение — только
-# новым delta-пакетом Architect.
-IMPLEMENTED_METHODS = {"workspace-read": 1}
 METHOD_IMPL_VERSION = IMPLEMENTED_METHODS["workspace-read"]
 IMAGE_EXTENSIONS = {
     "image/png": "png",
@@ -687,26 +685,29 @@ MULTIMODAL_MODELS = (
 
 
 def _model_modalities(model_entry: Any, model_id: str) -> list[str]:
-    """Модальности модели: `["text", "image"]`, если `image` есть в `input` ИЛИ id входит в MULTIMODAL_MODELS.
-
-    `input` берётся из самой записи (dict/объект) либо из каталога FLEET по id. Результат —
-    объединение (union) каталожного `input` и списка MULTIMODAL_MODELS: наличие id в
-    MULTIMODAL_MODELS добавляет `image`, даже если `input` записи его не содержит;
-    отсутствие id в списке `image` не отнимает. Иначе — `["text"]`.
-    """
+    """Объявляет image по input, legacy id или включённому маршруту каталога."""
+    catalog = FLEET.get("models", {}) if isinstance(FLEET, dict) else {}
+    if isinstance(catalog, dict):
+        entry = catalog.get(model_id)
+    elif isinstance(catalog, list):
+        entry = next((m for m in catalog if isinstance(m, dict) and m.get("id") == model_id), None)
+    else:
+        entry = None
     if isinstance(model_entry, dict):
         raw = model_entry.get("input")
     else:
         raw = getattr(model_entry, "input", None)
-    if not raw and isinstance(FLEET, dict):
-        catalog_models = FLEET.get("models", {})
-        entry = catalog_models.get(model_id) if isinstance(catalog_models, dict) else None
+    if not raw:
         raw = entry.get("input") if isinstance(entry, dict) else None
     has_image = (
         isinstance(raw, (list, tuple, set, frozenset))
         and any(str(item).strip().lower() == "image" for item in raw)
     )
-    return ["text", "image"] if has_image or model_id in MULTIMODAL_MODELS else ["text"]
+    from core.model_modalities import has_image_route
+
+    backends = FLEET.get("backends", {}) if isinstance(FLEET, dict) else {}
+    route_image = has_image_route(model_entry, backends) or has_image_route(entry, backends)
+    return ["text", "image"] if has_image or model_id in MULTIMODAL_MODELS or route_image else ["text"]
 
 
 _PROVIDER_MODELS_RE = re.compile(r"^/v1/providers/([^/]+)/v1/models$")
@@ -1405,22 +1406,9 @@ def _image_proof_reason(model: dict, effort: str = "") -> str:
     метода, форматы image_limits.types ⊆ proof.formats и применимый effort
     запроса ∈ proof.efforts_proven. Ошибка чтения бинаря — тоже несовпадение.
     """
-    proof = (model.get("images") or {}).get("proof")
-    if not proof:
-        return ""
-    ref = FLEET.get("technical_ref") or {}
-    path = os.path.expanduser(str(ref.get("droid_binary_path") or ""))
-    if not path or _file_sha256(path) != str(proof.get("droid_binary_sha256") or ""):
-        return "droid_binary_sha"
-    if proof.get("impl_version") != METHOD_IMPL_VERSION:
-        return "impl_version"
-    formats = proof.get("formats") or []
-    types = (FLEET.get("image_limits") or {}).get("types") or []
-    if not set(types).issubset(set(formats)):
-        return "formats"
-    if effort and effort not in (proof.get("efforts_proven") or []):
-        return "effort"
-    return ""
+    from core.image_proof import image_proof_reason
+
+    return image_proof_reason(model, effort, fleet=FLEET, file_sha256=_file_sha256, method_impl_version=METHOD_IMPL_VERSION)
 
 
 def _extract_auth_token(handler: BaseHTTPRequestHandler) -> str:
@@ -1781,9 +1769,8 @@ class _HandlerSink(ResponseSink):
 
     def start(self, status: int, headers: list[tuple[str, str]]) -> None:
         self.status = int(status)
-        # Клиентский ответ реально записывается здесь: с этого момента replay запрещён.
         attempt = getattr(self._handler, "_transport_attempt", None)
-        if attempt is not None:
+        if attempt is not None and getattr(self._handler, "_request_retry_scope", None) is None:
             attempt.advance_to(AttemptPhase.COMMITTED)
         telemetry_note(self._handler, first_byte=True)
         capture_agy_slot_header(self._handler, headers)
@@ -1794,7 +1781,7 @@ class _HandlerSink(ResponseSink):
             _zc_http.emit_passthrough_headers(self._handler, headers, self._DROP | self._extra_names, self._extra_headers, lambda k, b: allow_hub_client_response_header(k, b, self._handler, _LOOPBACK_PEERS))
             if not any(key.lower() == "content-length" for key, _ in headers):
                 self._handler.close_connection = (
-                    True  # тело без длины (SSE) — конец по закрытию
+                    True
                 )
             self._handler.end_headers()
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
@@ -5263,8 +5250,9 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             from core.turn_mode_cancel_policy import TurnMode
             if self._turn_mode is not TurnMode.DETACHED:
                 raise
-
     def _emit(self, data: str) -> bool:
+        from core.request_retry_sink import note_native_frame
+        note_native_frame(self, data)
         try:
             self.wfile.write(data.encode("utf-8"))
             self.wfile.flush()

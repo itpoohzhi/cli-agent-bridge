@@ -110,6 +110,7 @@ def prepare_codex_v2_turn(
 
 def encode_codex_v2_turn(driver: Any, prompt: str, turn_context: Mapping[str, Any] | None) -> bytes:
     """Передаёт серверный план в turn/start, не меняя клиентское исполнение."""
+    from core.stdio_resident.inline_image_wire import codex_image_parts
     if driver._state.thread_id is None:
         raise ValueError("codex_v2_missing_server_thread_id")
     driver._last_turn_state = None
@@ -122,6 +123,9 @@ def encode_codex_v2_turn(driver: Any, prompt: str, turn_context: Mapping[str, An
         build_turn_params(prompt, ctx, zc), explicit=ctx.get("service_tier"),
         fallback_model=driver._state.requested_model, env=eff_env, flag_state=flag_state,
     )
+    image_parts = codex_image_parts(ctx.get("images"))
+    if image_parts:
+        params["input"] = [{"type": "text", "text": prompt}, *image_parts]
     plan = ctx.get("exec_plan")
     params["exec_plan"] = plan if (is_server_exec_plan(plan) and not zc) else None
     if is_server_exec_plan(plan) and not zc:

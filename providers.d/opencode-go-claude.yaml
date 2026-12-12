@@ -42,8 +42,17 @@ models_overrides:
     default_effort: low
     context_window: 1000000
     max_tokens: 128000
-    input: [text]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png]
+        efforts_proven: [low]
+        verified_at: '2026-12-10'
 params:
   effort_field: reasoning_effort
   effort_map:

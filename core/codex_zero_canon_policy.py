@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, cast
 from core.stdio_resident import rate_limit_policy as rl
+from core.system_reason_codes import ERR_TOOL_EVENT_FORBIDDEN
 
 ZERO_CANON_PROFILE: Final[str] = "zero-canon"
 STANDARD_PROFILE: Final[str] = "standard"
@@ -16,7 +17,6 @@ CODEX_V2_ROUTE_ID: Final[str] = "codex-app-server-v2"
 EXECUTION_KIND_EPHEMERAL: Final[str] = "ephemeral"
 ATTESTATION_HEADER: Final[str] = "X-Zero-Canon-Attestation"
 ATTESTATION_PHASES: Final[frozenset[str]] = frozenset({"admitted", "completed"})
-ERR_TOOL_EVENT_FORBIDDEN: Final[str] = "zero_canon_tool_event_forbidden"
 
 CODEX_EFFORT_MATRIX: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType({
     "gpt-6.1-sol": ("low", "medium", "high", "xhigh", "max"),
@@ -43,6 +43,8 @@ _TIMEOUT_MAP: Final[Mapping[str, str]] = MappingProxyType(
 # error_class -> (http_status, scope, retryable, failover_pre_byte, cancel_pgid, fail_closed)
 ERROR_TAXONOMY: Final[Mapping[str, tuple[int, str, bool, bool, bool, bool]]] = MappingProxyType({
     "credential_unavailable": (503, "credential", False, True, False, False),
+    "slot_lease_timeout": (503, "turn", True, True, False, False),
+    "all_routes_open": (503, "route", False, True, False, False),
     "server_overloaded": (503, "route", True, True, False, False),
     "rate_limit_transient": (429, "credential", True, True, False, False),
     "quota_exhausted": (429, "credential", False, True, False, False),

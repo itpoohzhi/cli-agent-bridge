@@ -17,6 +17,7 @@ from core.runtime_env import (
 from core.stdio_resident.protocol_driver import DecodedChunk
 from core.turn_usage import TurnUsage
 from core.turn_usage_accumulator import UsageAccumulator
+from core.v2_attempt import BridgeResult, classify_turn_result
 
 DEFAULT_AGGREGATE_OUTPUT_BYTES: Final[int] = 16 * 1024 * 1024
 AGGREGATE_OUTPUT_BYTES_ENV_KEYS: Final[tuple[str, ...]] = (
@@ -67,6 +68,7 @@ class AssembledStreamDelta:
     is_tool_stop: bool = False
     usage: TurnUsage | None = None
     total_credits: float | None = None
+    bridge_result: BridgeResult | None = None
 
 
 def _parse_positive_int(raw: object) -> int | None:
@@ -182,12 +184,15 @@ class TurnStreamAssembler:
         self._usage_accumulator: UsageAccumulator = UsageAccumulator()
         self._total_credits: float | None = None
         self._saw_tool_calls: bool = False
+        self._saw_reasoning_content: bool = False
+        self._saw_error: bool = False
         self._has_emitted_content: bool = False
         self._pending_step_separator: str = ""
         self._last_content_tail: str = ""
         self._aggregate_bytes: int = 0
         self._last_was_delta: bool = False
         self._last_item_id: str = ""
+        self._bridge_result: BridgeResult | None = None
 
     @property
     def current_usage(self) -> TurnUsage | None:
@@ -213,6 +218,11 @@ class TurnStreamAssembler:
     def aggregate_output_bytes(self) -> int:
         """Configured maximum aggregate UTF-8 byte budget for this turn."""
         return self._aggregate_output_bytes
+
+    @property
+    def bridge_result(self) -> BridgeResult | None:
+        """Terminal classification of this turn (None until a terminal chunk arrives)."""
+        return self._bridge_result
 
     def mark_step_boundary(self, separator: str | None = None) -> None:
         """Arm an explicit typed step boundary for the next content delta."""
@@ -259,9 +269,32 @@ class TurnStreamAssembler:
         if chunk.text:
             self._apply_muse_item_boundary(chunk)
             self._append_text(delta, chunk.text)
+        if delta.reasoning_content:
+            self._saw_reasoning_content = True
+        if chunk.error:
+            self._saw_error = True
+
+        if chunk.is_terminal:
+            delta.bridge_result = self._classify()
 
         self._account_bytes(delta)
         return delta
+
+    def finalize(self) -> BridgeResult:
+        """Классифицирует ход при EOF без терминального чанка (идемпотентно)."""
+        if self._bridge_result is not None:
+            return self._bridge_result
+        return self._classify()
+
+    def _classify(self) -> BridgeResult:
+        result = classify_turn_result(
+            has_text=self._has_emitted_content,
+            has_reasoning=self._saw_reasoning_content,
+            has_tool_calls=self._saw_tool_calls,
+            has_error=self._saw_error,
+        )
+        self._bridge_result = result
+        return result
 
     def _apply_muse_item_boundary(self, chunk: DecodedChunk) -> None:
         if self._saw_tool_calls:

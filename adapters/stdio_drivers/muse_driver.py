@@ -178,7 +178,7 @@ class MuseMspDriver(StdioProtocolDriver):
         ctx = turn_context or {}
         req_id = ctx.get("request_id")
         rid = req_id if ((isinstance(req_id, int) and not isinstance(req_id, bool)) or isinstance(req_id, str)) else self._allocate_id()
-        return build_turn_start_msg(self._ensure_session_id(ctx), str(ctx.get("effort") or self._config.get("effort") or "medium"), prompt, uuid7(), rid)
+        return build_turn_start_msg(self._ensure_session_id(ctx), str(ctx.get("effort") or self._config.get("effort") or "medium"), prompt, uuid7(), rid, images=ctx.get("images"))
 
     def decode_line(self, raw_line: str) -> DecodedChunk | None:
         """Decode one stdout NDJSON line, routing item phases and deduplicating completions."""

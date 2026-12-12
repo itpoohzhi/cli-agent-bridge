@@ -143,24 +143,31 @@ def test_fleet_json_schema_keys_not_extended() -> None:
     fleet = compile_from_disk(kinds=ADAPTER_KINDS, now=NOW).fleet
     assert set(fleet) <= FLEET_TOP_KEYS
     assert all(set(m) <= FLEET_MODEL_KEYS for m in fleet["models"])
-    assert all(
-        m.get("input", ["text"])
-        == (["text", "tools"] if m["backend"] == "agy" else ["text"])
-        for m in fleet["models"]
-    )
     assert all("required" not in b for b in fleet["backends"].values())
     for model in fleet["models"]:
-        assert not {"method", "proof"} & model["images"].keys()
+        status = model["images"]["status"]
+        inputs = model.get("input", ["text"])
+        if status == "confirmed":
+            assert inputs == (
+                ["text", "image", "tools"] if model["backend"] == "agy" else ["text", "image"]
+            )
+            assert model["images"].get("method") == {"muse": "msp-inline-image", "codex": "codex-inline-image"}.get(model["backend"], "passthrough-image-url")
+            assert isinstance(model["images"].get("proof"), dict)
+        else:
+            assert inputs == (["text", "tools"] if model["backend"] == "agy" else ["text"])
+            assert not {"method", "proof"} & model["images"].keys()
         assert model["images"].get("cli_registry") != "implicit_supported"
         assert "routing" not in model or len(model["routing"]["routes"]) > 1
     normalized = build_catalog(fleet, ADAPTER_KINDS, mode="strict", constraints_enabled=False)
-    assert normalized["models"]["gpt-6.1-sol"]["input"] == ["text"]
-    assert normalized["models"]["gpt-6.1-sol"]["images"] == {
-        "status": "unverified",
-        "cli_registry": "implicit_supported",
-        "method": None,
-        "proof": None,
-    }
+    sol = normalized["models"]["gpt-6.1-sol"]
+    assert sol["input"] == ["text", "image"]
+    assert sol["images"]["status"] == "confirmed"
+    assert sol["images"]["method"] == "codex-inline-image"
+    flash = normalized["models"]["deepseek-v4.1-flash-free"]
+    assert flash["input"] == ["text"]
+    assert flash["images"]["status"] == "unverified"
+    assert flash["images"]["method"] is None
+    assert flash["images"]["proof"] is None
 
 
 def test_compile_is_byte_deterministic() -> None:
@@ -170,7 +177,7 @@ def test_compile_is_byte_deterministic() -> None:
     assert fc.canonical_json(first.sidecar) == fc.canonical_json(second.sidecar)
     standard = (json.dumps(first.fleet, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     assert render_fleet_json(first.fleet) == standard
-    assert len(standard.splitlines()) <= 2720  # Замер 2667 строк (+запас) после допуска opencode-zen-muse и stepfun-plan (2026-12-10).
+    assert len(standard.splitlines()) <= 3100  # Замер после codex-inline-image (2026-12-11).
     assert len(render_fleet_json(first.sidecar).splitlines()) <= 1580  # Замер 1519 строк (+запас) с opencode-zen-muse и stepfun-plan (2026-12-10).
 
 

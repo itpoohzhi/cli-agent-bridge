@@ -13,6 +13,10 @@ from core.sq_types import ConfigSnapshot
 # Ordered aliases: long JSON, short JSON, field JSON, nested JSON, then env.
 _ALIASES: dict[str, tuple[str, ...]] = {
     "enabled": ("BRIDGE_SLIDING_QUARANTINE_ENABLED", "BRIDGE_SQ_ENABLED"),
+    "single_route_protection_enabled": (
+        "BRIDGE_SLIDING_QUARANTINE_SINGLE_ROUTE_PROTECTION_ENABLED",
+        "BRIDGE_SQ_SINGLE_ROUTE_PROTECTION_ENABLED",
+    ),
     "window_s": ("BRIDGE_SLIDING_QUARANTINE_WINDOW_S", "BRIDGE_SQ_WINDOW_S"),
     "error_rate_threshold": (
         "BRIDGE_SLIDING_QUARANTINE_ERROR_RATE_THRESHOLD",
@@ -53,10 +57,10 @@ _FALSE = frozenset(("0", "false", "no", "off"))
 
 def _env_value(name: str, raw: str) -> object:
     """Преобразует только строки окружения, сохраняя строгие типы JSON."""
-    if name == "enabled":
+    if name in ("enabled", "single_route_protection_enabled"):
         value = raw.strip().lower()
         if value not in _TRUE | _FALSE:
-            raise PolicyValidationError("enabled: требуется логическое значение")
+            raise PolicyValidationError(f"{name}: требуется логическое значение")
         return value in _TRUE
     return cast(object, json.loads(raw))
 

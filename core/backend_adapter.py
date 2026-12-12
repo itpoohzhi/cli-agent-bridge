@@ -21,6 +21,7 @@ from typing import (
 )
 from core import backend_routing_models as _routing_models
 from core import url_origin_policy as _origin_policy
+from core.fleet_model_validation import IMPLEMENTED_METHODS as IMPLEMENTED_METHODS
 from core.backend_params import validate_backend_params
 from core.effort_policy import EFFORT_LEVELS as _RANKED_EFFORT_LEVELS
 from core.stdio_resident.parallel_reap import map_parallel
@@ -510,7 +511,7 @@ FLEET_MODEL_KEYS = _routing_models.FLEET_MODEL_KEYS
 # Шкала каталога: `off` (отключённый reasoning) плюс ранжированные уровни политики effort.
 EFFORT_LEVELS = ("off", *_RANKED_EFFORT_LEVELS)
 IMAGE_STATUSES = ("unsupported", "unverified", "probe", "confirmed")
-IMPLEMENTED_METHODS = {"workspace-read": 1}
+
 IMPLICIT_DROID_BACKEND = {
     "kind": "droid",
     "enabled": True,

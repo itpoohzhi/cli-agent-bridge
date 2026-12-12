@@ -45,8 +45,17 @@ models_overrides:
     default_effort: high
     context_window: 1000000
     max_tokens: 384000
-    input: [text]
-    images: {cli_registry: explicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png]
+        efforts_proven: [high]
+        verified_at: '2026-12-10'
     policy_lines: [106, 394, 432]
   deepseek-v4.1-flash-speed:
     upstream_model: deepseek-v4.1-flash
@@ -57,8 +66,17 @@ models_overrides:
     default_effort: xhigh
     context_window: 1000000
     max_tokens: 384000
-    input: [text]
-    images: {cli_registry: explicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png]
+        efforts_proven: [xhigh]
+        verified_at: '2026-12-10'
 params:
   effort_field: none
   effort_map:

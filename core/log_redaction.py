@@ -13,40 +13,13 @@ import re
 from collections.abc import Iterable, Mapping
 from types import MappingProxyType
 from typing import Final
-from core.codex_zero_canon_policy import ERROR_TAXONOMY
+from core.system_reason_codes import SYSTEM_REASON_CODES
 
 SAFE_TOKENS_ENV: Final[str] = "BRIDGE_LOG_SAFE_TOKENS"
 MASK: Final[str] = "***"
 
-# Литералы turn/capacity — как раньше (синхронность закреплена тестом); дубли таксономии Codex удалены: SSOT-объединение ниже (AD-010).
-SYSTEM_REASON_CODES: Final[frozenset[str]] = frozenset(
-    (
-        "clean_done",
-        "self_healed_after_transient_interruption",
-        "self_healed_after_malformed_function_call",
-        "self_heal_disabled",
-        "non_transient_result_error",
-        "unclassified_nonzero_rc",
-        "drain_incomplete",
-        "unclosed_tool_call",
-        "not_recovered",
-        "transient_pre_delivery_retry",
-        "retry_blocked",
-        "graceful_partial_close",
-        "graceful_blocked",
-        "model_capacity_exhausted",
-        "upstream_repetition_loop",
-        "upstream_response_too_large",
-        "upstream_stream_error",
-        "tool_call_parse_error",
-        "live_prefix_invalidated",
-        # Имена cache-полей usage (>= 24 символов) — не секреты: маскировать нельзя.
-        "cache_creation_input_tokens",
-        "cache_read_input_tokens",
-        "ephemeral_5m_input_tokens",
-        "ephemeral_1h_input_tokens",
-    )
-) | frozenset(ERROR_TAXONOMY.keys()) | {"resident_precommit_refusal"}
+# SSOT системных кодов — листовой `core.system_reason_codes` (без импорта Codex-политики, AD-010).
+# `SYSTEM_REASON_CODES` — тот же объект: публичный реэкспорт для `from core.log_redaction import SYSTEM_REASON_CODES`.
 
 LONG_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_\-]{24,}")
 _CREDENTIAL_KEYS: Final[str] = (

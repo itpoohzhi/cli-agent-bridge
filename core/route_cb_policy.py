@@ -53,6 +53,8 @@ def classify_auth_failure(status: int, detail: str = "") -> str:
 
 def is_recordable_failure(status: int | None = None, error: BaseException | None = None, reason: str = "") -> bool:
     """Return True only for record_fail-class outcomes; excludes 400/404/422/client_gone/499."""
+    if reason == "admission_backpressure":
+        return False
     if is_client_gone(error, status, reason):
         return False
     if status is not None:

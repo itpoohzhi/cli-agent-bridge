@@ -7,7 +7,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final, Protocol
 
-from core.codex_zero_canon_policy import ERROR_TAXONOMY
 from core.log_redaction import redact_log_text
 from core.runtime_env import positive_int
 from core.stdio_resident.disconnect_guard import is_client_disconnected_error
@@ -17,23 +16,13 @@ from core.stdio_resident.turn_error_sse import (
     TurnErrorResponse,
     build_turn_error,
 )
+from core.system_reason_codes import ERROR_TAXONOMY_CODES, SSE_BRIDGE_EXTRA_SAFE_CODES
 
 DEFAULT_LOG_MAX_CHARS: Final[int] = 160
 SSE_ERROR_LOG_MAX_CHARS_ENV: Final[str] = "BRIDGE_SSE_ERROR_LOG_MAX_CHARS"
 _GENERIC_TURN_ERROR_CODE: Final[str] = "resident_turn_failed"
-_SAFE_LOG_CODES: Final[frozenset[str]] = frozenset(
-    (
-        *ERROR_TAXONOMY.keys(),
-        "zero_canon_unsupported_by_driver",
-        "zero_canon_attestation_failed",
-        "invalid_review_profile",
-        "unsupported_model_effort",
-        "output_limit_exceeded",
-        _GENERIC_TURN_ERROR_CODE,
-        "slot_lease_timeout",
-        "turn_timeout",
-        "rate_limit_exceeded",
-    )
+_SAFE_LOG_CODES: Final[frozenset[str]] = (
+    ERROR_TAXONOMY_CODES | SSE_BRIDGE_EXTRA_SAFE_CODES | {_GENERIC_TURN_ERROR_CODE}
 )
 
 

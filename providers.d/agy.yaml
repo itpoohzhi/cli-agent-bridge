@@ -45,8 +45,17 @@ models_overrides:
     default_effort: high
     context_window: 1048576
     max_tokens: 65536
-    input: [text, tools]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image, tools]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png]
+        efforts_proven: [high]
+        verified_at: '2026-12-10'
   gemini-4-neon:
     name: Gemini 4 Neon (AGY)
     efforts: [low, medium, high, xhigh]

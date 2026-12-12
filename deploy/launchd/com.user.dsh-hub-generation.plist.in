@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>BRIDGE_DRAIN_CLOSE_LISTENER_EARLY_ENABLED</key>
+		<string>true</string>
+		<key>BRIDGE_DYNAMIC_CONFIG_PATH</key>
+		<string>@DYNAMIC_CONFIG_PATH@</string>
+		<key>BRIDGE_HOST</key>
+		<string>127.0.0.1</string>
+		<key>BRIDGE_PORT</key>
+		<string>@BACKEND_PORT@</string>
+		<key>BRIDGE_SO_REUSEPORT_ENABLED</key>
+		<string>false</string>
+		<key>BRIDGE_STATE_DIR</key>
+		<string>@STATE_DIR@</string>
+		<key>BRIDGE_ZERO_CANON_KEYED_RESIDENT_ENABLED</key>
+		<string>false</string>
+	</dict>
+	<key>ExitTimeOut</key>
+	<integer>300</integer>
+	<key>KeepAlive</key>
+	<true/>
+	<key>Label</key>
+	<string>com.user.dsh-hub-generation.@GENERATION@</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/bash</string>
+		<string>@RELEASE_DIR@/start.sh</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>@RELEASE_DIR@/logs/launchd.stderr.log</string>
+	<key>StandardOutPath</key>
+	<string>@RELEASE_DIR@/logs/launchd.stdout.log</string>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>WorkingDirectory</key>
+	<string>@RELEASE_DIR@</string>
+</dict>
+</plist>

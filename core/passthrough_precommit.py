@@ -57,6 +57,9 @@ class PrecommitSink:
     @property
     def accepts_presend_errors(self) -> bool:
         accepts = bool(getattr(self.boundary.sink, "accepts_presend_errors", False))
+        scope = getattr(self.boundary.sink, "scope", None)
+        if scope is not None:
+            return accepts and not scope.content_committed and (not scope.headers_committed or scope.flags.retry_after_keepalive_headers_enabled)
         return all((accepts, not self.coordinator.headers_committed))
     def start(self, status: int, headers: list[tuple[str, str]]) -> object:
         action = (self.boundary.start, self._committed_start)[
@@ -79,7 +82,7 @@ class PrecommitSink:
         readers = ( conn.getresponse,
             lambda: _HeaderWait(conn, self, slide).receive(join_s), )
         response = readers[all((self.streaming, cooperative))]()
-        if self.coordinator.headers_committed:
+        if self.coordinator.headers_committed and not self.accepts_presend_errors:
             self._committed_start(response.status, response.getheaders())
         return response
 def wrap_sink( sink: Any, request: Mapping[str, object], formatter: Callable[..., str],
