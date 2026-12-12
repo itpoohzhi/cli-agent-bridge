@@ -59,6 +59,7 @@ class _Runtime:
         self._lock = Lock()
         self.owner = owner
         self.epoch_owner = SimpleNamespace(epoch=7)
+        self._config = SimpleNamespace(single_route_protection_enabled=False)
         self.record_outcome: Mock = Mock()
 
     def is_enabled(self) -> bool:
@@ -159,7 +160,7 @@ def test_gate_retry_after_fallback(monkeypatch: pytest.MonkeyPatch, branch: str)
     '''При отсутствии расчётного интервала гейт использует безопасный fallback.'''
     owner = _Owner({}, set(), 5)
     _install_runtime(monkeypatch, owner)
-    monkeypatch.setattr('core.sq_route_gate._evaluate_pairs', lambda _runtime, _model_id, _transport_id: (False, None))
+    monkeypatch.setattr('core.sq_route_gate._evaluate_pairs', lambda _runtime, _model_id, _transport_id, **_kwargs: (False, None))
     handler = _ModernHandler()
     route = _make_route(handler)
 
