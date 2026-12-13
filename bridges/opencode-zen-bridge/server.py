@@ -4079,23 +4079,15 @@ _MAX_EXTRA_BRACES = 16  # предел лишних `}` после полног�
 def _recover_trailing_braces(
     text: str, strict: bool, quiet: bool = False
 ) -> dict[str, Any] | None:
-    """Первый JSON-объект, за которым идут только пробелы и 1..16 лишних `}`; иначе None (холодный путь)."""
-    body = text.lstrip()
-    try:
-        obj, end = json.JSONDecoder(strict=strict).raw_decode(body)
-    except (ValueError, RecursionError):
+    """Делегирует восстановление допустимого хвоста в единый SSOT `core.tool_tail_contract`."""
+    from core.tool_tail_contract import parse_object_with_allowed_tail
+
+    res = parse_object_with_allowed_tail(text, max_extra_braces=_MAX_EXTRA_BRACES, strict=strict)
+    if not res.ok or res.tail_kind == "clean" or res.obj is None:
         return None
-    tail = body[end:]
-    extra = tail.count("}")
-    if (
-        isinstance(obj, dict)
-        and 1 <= extra <= _MAX_EXTRA_BRACES
-        and not tail.strip(" \t\r\n}")
-    ):
-        if not quiet:
-            _log(f"tool_call_recovered extra_braces={extra}")
-        return obj
-    return None
+    if not quiet:
+        _log(f"tool_call_recovered tail_kind={res.tail_kind}")
+    return res.obj
 
 
 def _loads_lenient(text: str, *, quiet: bool = False) -> Any:

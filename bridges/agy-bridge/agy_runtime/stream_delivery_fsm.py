@@ -146,6 +146,13 @@ def can_retry_after_failure(state: DeliveryState) -> bool:
     return not state.wire_committed
 
 
+def is_precommit_hold_exceeded(state: DeliveryState, now_ms: float) -> bool:
+    """Проверяет истечение ограниченного окна precommit-удержания (OPEN-05)."""
+    if state.phase is not DeliveryPhase.PRECOMMIT:
+        return False
+    return (now_ms - state.precommit_started_ms) >= state.max_precommit_hold_ms
+
+
 def next_retry_epoch(state: DeliveryState, now_ms: float = 0.0) -> DeliveryState:
     if state.wire_committed:
         return state
