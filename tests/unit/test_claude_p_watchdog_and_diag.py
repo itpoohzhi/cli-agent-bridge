@@ -88,6 +88,58 @@ def redact_canaries(text):
     )
 
 
+def test_done_dispatch_drains_delayed_stderr():
+    import threading
+
+    release = threading.Event()
+    err_box = []
+
+    def stderr_reader():
+        assert release.wait(1.0)
+        err_box.append("complete stderr message\n")
+
+    thread = threading.Thread(target=stderr_reader)
+    runner = SimpleNamespace(
+        normalizer=SimpleNamespace(finish=release.set), gone=False,
+        run=SimpleNamespace(err_box=err_box, _stderr_thread=thread),
+        state=lambda state, rc, err="": {"state": state, "rc": rc, "err": err},
+    )
+    dispatch = bridge_method("dispatch", {"STDERR_DRAIN_S": 1.0})
+    thread.start()
+    try:
+        out = dispatch(runner, "done", 1)
+        assert out["err"] == "complete stderr message\n"
+        assert not thread.is_alive()
+    finally:
+        release.set()
+        thread.join(timeout=1.0)
+
+
+def test_legacy_done_log_does_not_duplicate_stderr_tail(monkeypatch):
+    import json
+
+    monkeypatch.setenv("CLAUDE_DIAG_V2", "0")
+    logs = []
+    namespace = {
+        "time": SimpleNamespace(monotonic=lambda: 10), "os": os, "json": json,
+        "format_claude_done_fields": lambda *args: "done stderr_tail=existing",
+        "format_done_usage_suffix": lambda *args: "",
+        "load_admission_idle_config": lambda: None,
+        "UpstreamOutcome": UpstreamOutcome,
+        "classify_cli_upstream": classify_cli_upstream,
+        "extract_stdout_error_text": extract_stdout_error_text,
+        "diag_config_from_env": diag_config_from_env,
+        "redact_log_text": redact_canaries, "_log": logs.append,
+        "emit_claude_p_turn": lambda *args: None,
+    }
+    log_done = bridge_method("_log_turn_done", namespace)
+    log_done(
+        SimpleNamespace(model="test", effort="low", tag="test"),
+        {"state": "done", "rc": 1, "err": "API Error: upstream failed"}, 1,
+    )
+    assert logs == ["done stderr_tail=existing"]
+
+
 @pytest.mark.parametrize("v2", ["0", "1"])
 def test_stdout_error_is_logged_sanitized(monkeypatch, v2):
     import json
@@ -100,7 +152,7 @@ def test_stdout_error_is_logged_sanitized(monkeypatch, v2):
         "time": SimpleNamespace(monotonic=lambda: 10),
         "os": os,
         "json": json,
-        "format_claude_done_fields": lambda *args: "done stderr_tail=",
+        "format_claude_done_fields": lambda *args: "done",
         "format_done_usage_suffix": lambda *args: "",
         "load_admission_idle_config": lambda: None,
         "UpstreamOutcome": UpstreamOutcome,

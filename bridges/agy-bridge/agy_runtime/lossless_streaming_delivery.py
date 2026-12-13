@@ -7,6 +7,7 @@ import threading
 from collections.abc import Callable, Iterator
 from typing import cast
 
+from core.continuity_index_adapter import honest_termination_v2_enabled
 from core.lossless_contracts import LosslessLimits, LossReceipt as LossReceipt
 from core.lossless_delivery_policy import CancelFlag, ChunkDeliveryOptions
 from core.lossless_delivery_policy import DeliveryHooks, ack_phase_deadline_s
@@ -221,15 +222,18 @@ def _stream_under_watchdog(
             _emit(log, "final_turn_idle_timeout", run, waited_s=round(waited_s, 3))
             _emit(log, "teardown", run, reason="final_turn_idle_timeout")
 
-    watchdog = FinalTurnIdleWatchdog(ctx.limits.final_turn_idle_timeout_s, _on_timeout)
+    watchdog = FinalTurnIdleWatchdog(
+        ctx.limits.final_turn_idle_timeout_s, _on_timeout,
+        liveness_probe=(
+            getattr(ctx.options, "sqlite_progress_probe", None)
+            if honest_termination_v2_enabled() else None
+        ),
+    )
     watchdog.start()
     try:
         try:
             for line in base_iter(run):
                 watchdog.touch()
-                from core.continuity_index_adapter import honest_termination_v2_enabled
-                if honest_termination_v2_enabled() and callable(probe := getattr(ctx.options, 'sqlite_progress_probe', None)) and isinstance((p := probe()), (int, float)) and p > float(getattr(snap, 'last_sqlite_progress_at', None) or 0.0):
-                    watchdog.touch()
                 if (ack := parse_ack_event(line))[0]:
                     if _apply_ack_line(state, ctx, run, ack[1]):
                         yield line

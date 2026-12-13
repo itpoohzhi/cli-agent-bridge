@@ -82,9 +82,7 @@ def admit_agy_request(
 ) -> CatalogAdmission:
     """Validate availability and resolve effort against the observed scope."""
     obs = probe.get(scope)
-    if capability_policy_v2_enabled() and (
-        obs.status != "ok" or model_id not in obs.efforts_by_model
-    ):
+    if capability_policy_v2_enabled() and obs.status != "ok":
         stale = probe.get_stale_observation(scope)
         if stale is not None and static_policy:
             efforts = stale.efforts_by_model.get(model_id)

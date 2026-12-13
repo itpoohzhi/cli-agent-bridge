@@ -585,14 +585,15 @@ class _Execution:
         elif kind == "thinking":
             self.normalizer.feed_thinking(str(payload))
         elif kind == "result":
-            self.result = payload
-            self.usage = payload.get("usage") or {}
+            self.result, self.usage = payload, payload.get("usage") or {}
         elif kind == "pump_error":
             return self.state("pump_error", 1, str(payload))
         elif kind == "done":
             self.normalizer.finish()  # Битый хвост — ошибка, result-fallback нет.
             if self.gone:
                 return self.state("client_gone", 1)
+            if (err_t := getattr(self.run, "_stderr_thread", None)) is not None:
+                err_t.join(timeout=STDERR_DRAIN_S)
             return self.state("done", payload, "".join(self.run.err_box))
         if self.gone:
             return self.state("client_gone", 1)
@@ -759,7 +760,7 @@ class Handler(BaseHTTPRequestHandler):
         dt = time.monotonic() - t0
         fields = format_claude_done_fields((turn.model, turn.effort, f"{format_done_usage_suffix(out.get('usage'), getattr(turn, 'chat_digest', ''))} {turn.tag}"), out, dt, load_admission_idle_config())  # fmt: skip
         diag = classify_cli_upstream(UpstreamOutcome(out.get("rc"), "timeout" if out.get("state") == "timeout" else "", extract_stdout_error_text(out), str(out.get("err") or "")), redact_log_text, (cfg := diag_config_from_env(os.environ)))  # noqa: E501
-        _log(fields + ((f" diag_tail={json.dumps(diag.diag_tail, ensure_ascii=False)} category={diag.category} http_status={diag.http_status}" if cfg.diag_v2_enabled else f" stderr_tail={json.dumps(diag.diag_tail, ensure_ascii=False)}") if diag.diag_tail or cfg.diag_v2_enabled else ""))  # noqa: E501
+        _log(fields + ((f" diag_tail={json.dumps(diag.diag_tail, ensure_ascii=False)} category={diag.category} http_status={diag.http_status}" if cfg.diag_v2_enabled else f" stderr_tail={json.dumps(diag.diag_tail, ensure_ascii=False)}") if cfg.diag_v2_enabled or (diag.diag_tail and "stderr_tail=" not in fields) else ""))  # noqa: E501
         emit_claude_p_turn(turn, out, dt)
     @staticmethod
     def _error_body(out: dict) -> Any:

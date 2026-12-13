@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
 import os
 import sys
 import threading
@@ -133,11 +134,14 @@ class FinalTurnIdleWatchdog:
         *,
         clock: Callable[[], float] = time.monotonic,
         max_total_s: float = MAX_FINAL_TURN_TOTAL_S,
+        liveness_probe: Callable[[], float | None] | None = None,
     ) -> None:
         self._lock, self._stop = threading.Lock(), threading.Event()
         self._idle, self._cap = idle_timeout_s, max_total_s
         self._clock, self._on_timeout = clock, on_timeout
         self._start = self._last = clock()
+        self._liveness_probe = liveness_probe
+        self._last_probe_progress = -math.inf
         self._fired, self._fire_count = False, 0
         self._thread: threading.Thread | None = None
 
@@ -162,22 +166,49 @@ class FinalTurnIdleWatchdog:
         if thread and thread is not threading.current_thread():
             thread.join(timeout=1.0)
 
+    def _probe_advanced(self) -> bool:
+        try:
+            progress = self._liveness_probe() if self._liveness_probe else None
+            if not isinstance(progress, (int, float)) or not math.isfinite(progress):
+                return False
+            if progress <= self._last_probe_progress:
+                return False
+            self._last_probe_progress = progress
+            self.touch()
+            return True
+        except Exception:
+            return False
+
+    def _claim_timeout(self, cap_deadline: float) -> float | None:
+        with self._lock:
+            if self._fired:
+                return None
+            now = self._clock()
+            if now < min(self._last + self._idle, cap_deadline):
+                return None
+            self._fired = True
+            self._fire_count += 1
+            return max(0.0, now - self._start)
+
     def _run(self) -> None:
         while not self._stop.is_set():
-            waited_s, rem = -1.0, 0.0
             with self._lock:
                 if self._fired:
                     break
                 now = self._clock()
-                dl = min(self._last + self._idle, self._start + self._cap)
-                if (rem := dl - now) <= 0.0:
-                    self._fired, waited_s = True, max(0.0, now - self._start)
-                    self._fire_count += 1
-            if waited_s >= 0.0:
-                p = inspect.signature(self._on_timeout).parameters
-                self._on_timeout(waited_s) if p else self._on_timeout()
-                break
-            self._stop.wait(rem)
+                cap_deadline = self._start + self._cap
+                rem = min(self._last + self._idle, cap_deadline) - now
+            if rem > 0.0:
+                self._stop.wait(rem)
+                continue
+            if now < cap_deadline and self._probe_advanced():
+                continue
+            waited_s = self._claim_timeout(cap_deadline)
+            if waited_s is None:
+                continue
+            p = inspect.signature(self._on_timeout).parameters
+            self._on_timeout(waited_s) if p else self._on_timeout()
+            break
 
 
 class _FinalTurnState:

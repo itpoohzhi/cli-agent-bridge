@@ -6,6 +6,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from agy_runtime.capability_guard import (
     capability_policy_v2_enabled,
@@ -36,12 +37,27 @@ def _norm_pair(model: str, effort: str) -> tuple[str, str]:
     return (str(model or "").strip(), str(effort or "").strip().lower())
 
 
+def scope_key_from_catalog(catalog_scope: Any) -> tuple[str, str]:
+    """Return the same catalog identity for rejection writes and reads."""
+    if catalog_scope is None:
+        return ("default", "default")
+    if isinstance(catalog_scope, tuple) and len(catalog_scope) == 2:
+        return (str(catalog_scope[0] or "default"), str(catalog_scope[1] or "default"))
+    return (
+        str(getattr(catalog_scope, "binary_fingerprint", "") or "default"),
+        f"{getattr(catalog_scope, 'execution_kind', 'host')}:"
+        f"{getattr(catalog_scope, 'slot_id', None) or 'host'}:"
+        f"{getattr(catalog_scope, 'config_generation', '')}",
+    )
+
+
 def record_effort_rejection(
-    model: str, effort: str, *, scope_binary_sha: str = "default",
-    scope_account: str = "default", is_origin_error: bool = False,
+    model: str, effort: str, *, catalog_scope: Any = None,
+    is_origin_error: bool = False,
 ) -> None:
     """Record a legacy rejection or a scoped v2 capability observation."""
     if capability_policy_v2_enabled():
+        scope_binary_sha, scope_account = scope_key_from_catalog(catalog_scope)
         record_scoped_effort_event(model, effort, scope_binary_sha, scope_account, is_origin_error)
         return
     pair = _norm_pair(model, effort)
@@ -155,10 +171,7 @@ def preflight_agy_request(
         return admission
     resolved_effort, resolved_source = resolve_effort_with_fallback(
         model_id, effective, admission.effort_source, config_path=config_path,
-        scope=(
-            scope.binary_fingerprint,
-            f"{scope.execution_kind}:{scope.slot_id}:{scope.config_generation}",
-        ),
+        scope=scope_key_from_catalog(scope),
     )
     if resolved_effort != "off" or effective.strip().lower() == "off":
         return admission

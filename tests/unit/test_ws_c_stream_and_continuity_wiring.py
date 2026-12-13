@@ -186,6 +186,81 @@ def test_sse_committed_not_proceed_emits_error_and_done(monkeypatch):
     assert any(payload.startswith("error:") for payload in emitted)
 
 
+def test_silent_stdout_uses_sqlite_progress_until_it_stops(monkeypatch):
+    import threading
+    import time
+    from pathlib import Path
+
+    monkeypatch.setenv("AGY_HONEST_TERMINATION_V2", "1")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "bridges/agy-bridge"))
+    stream = _require("agy_runtime.lossless_streaming_delivery", "_stream_under_watchdog")
+    stopped, advancing = threading.Event(), threading.Event()
+    advancing.set()
+    progress, logs = [0.0], []
+
+    def probe():
+        if advancing.is_set():
+            progress[0] = time.monotonic()
+        return progress[0]
+
+    def blocked_stdout(_run):
+        assert stopped.wait(2.0)
+        return iter(())
+
+    state = types.SimpleNamespace(transition=lambda _event: (True, None), snapshot=lambda: None)
+    monkeypatch.setattr(stream, "_FinalTurnState", lambda *_: state)
+    monkeypatch.setattr(stream, "_io_error", lambda _snap, reason: reason)
+    monkeypatch.setattr(stream, "_teardown", lambda *_: stopped.set())
+    ctx = types.SimpleNamespace(
+        options=types.SimpleNamespace(sqlite_progress_probe=probe, log_fn=logs.append),
+        limits=types.SimpleNamespace(final_turn_idle_timeout_s=0.08), guard=object(),
+    )
+    worker = threading.Thread(target=lambda: list(stream._stream_under_watchdog(
+        types.SimpleNamespace(req_id="sqlite-progress"), blocked_stdout, ctx, None,
+    )))
+    worker.start()
+    try:
+        assert not stopped.wait(0.3)
+        advancing.clear()
+        assert stopped.wait(1.0)
+    finally:
+        stopped.set()
+        worker.join(timeout=2.0)
+    assert not worker.is_alive()
+    assert any("final_turn_idle_timeout" in entry for entry in logs)
+
+
+def test_raising_sqlite_probe_is_failure_isolated(monkeypatch):
+    import threading
+    from pathlib import Path
+
+    monkeypatch.setenv("AGY_HONEST_TERMINATION_V2", "1")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "bridges/agy-bridge"))
+    stream = _require("agy_runtime.lossless_streaming_delivery", "_stream_under_watchdog")
+    stopped, calls = threading.Event(), []
+
+    def probe():
+        calls.append(True)
+        raise RuntimeError("SQLite temporarily unavailable")
+
+    def blocked_stdout(_run):
+        assert stopped.wait(1.0)
+        return iter(())
+
+    state = types.SimpleNamespace(transition=lambda _event: (True, None), snapshot=lambda: None)
+    monkeypatch.setattr(stream, "_FinalTurnState", lambda *_: state)
+    monkeypatch.setattr(stream, "_io_error", lambda _snap, reason: reason)
+    monkeypatch.setattr(stream, "_teardown", lambda *_: stopped.set())
+    ctx = types.SimpleNamespace(
+        options=types.SimpleNamespace(sqlite_progress_probe=probe, log_fn=lambda _: None),
+        limits=types.SimpleNamespace(final_turn_idle_timeout_s=0.08), guard=object(),
+    )
+    assert list(stream._stream_under_watchdog(
+        types.SimpleNamespace(req_id="sqlite-error"), blocked_stdout, ctx, None,
+    )) == []
+    assert calls and stopped.is_set()
+
+
 def test_sqlite_progress_probe_composite_liveness(monkeypatch):
     monkeypatch.setenv("AGY_HONEST_TERMINATION_V2", "1")
     fsm = _require("core.stream_termination_fsm", "is_stream_alive")

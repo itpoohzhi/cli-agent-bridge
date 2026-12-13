@@ -77,7 +77,7 @@ def test_scope_isolation_ttl_and_scoped_resolution(monkeypatch):
     monkeypatch.setattr(guard.time, "monotonic", lambda: clock[0])
     for _ in range(2):
         fallback.record_effort_rejection(
-            "model", "high", scope_binary_sha="sha", scope_account="a",
+            "model", "high", catalog_scope=("sha", "a"),
         )
     assert fallback.is_effort_rejected(
         "model", "high", scope_binary_sha="sha", scope_account="a",
@@ -170,11 +170,71 @@ def test_background_expiration_and_v2_grace(monkeypatch):
             model_id="allowlisted", requested_effort="high", scope=scope,
             probe=probe, static_policy=policy,
         )
-        assert grace.allowed and grace.catalog_status == "stale"
+        assert not grace.allowed and grace.http_status == 503
+        assert grace.catalog_status == "ok"
         clock[0] = 115.0
         assert probe.get(scope).status == "stale"
         assert probe.get_stale_observation(scope) is None
     probe.close(0)
+
+
+def test_production_effort_rejection_uses_catalog_scope(monkeypatch):
+    from agy_runtime.effort_reject_fallback import (
+        clear_effort_rejections_for_tests,
+        preflight_agy_request,
+        record_effort_rejection,
+    )
+
+    monkeypatch.setenv("AGY_CAPABILITY_POLICY_V2", "1")
+    monkeypatch.setenv("AGY_BRIDGE_EFFORT_REJECT_FALLBACK_ENABLED", "1")
+    scope_a = CatalogScope("host", None, "sha", "account-a")
+    scope_b = CatalogScope("host", None, "sha", "account-b")
+    scope_c = CatalogScope("host", None, "sha-other", "account-a")
+    probe = AgyCatalogProbe(runner=lambda *_: (0, "model-high\n"))
+    clear_effort_rejections_for_tests()
+    try:
+        record_effort_rejection("model", "high", catalog_scope=scope_a)
+        record_effort_rejection("model", "high", catalog_scope=scope_a)
+        admissions = [
+            preflight_agy_request(
+                model_id="model", requested_effort="high", scope=scope,
+                probe=probe, static_policy={"efforts": ("high",)},
+            )
+            for scope in (scope_a, scope_b, scope_c)
+        ]
+        assert all(admission.allowed for admission in admissions)
+        assert admissions[0].effective_effort == "off"
+        assert admissions[0].cli_effort_args == ()
+        assert admissions[0].effort_source == "effort_reject_fallback"
+        assert admissions[1].effective_effort == "high"
+        assert admissions[1].cli_effort_args
+        assert admissions[2].effective_effort == "high"
+        assert admissions[2].cli_effort_args
+    finally:
+        probe.close(0)
+        clear_effort_rejections_for_tests()
+
+
+def test_fresh_negative_catalog_does_not_consult_stale(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("AGY_CAPABILITY_POLICY_V2", "1")
+    probe = Mock()
+    probe.get.return_value = SimpleNamespace(status="ok", efforts_by_model={})
+    probe.get_stale_observation.return_value = SimpleNamespace(
+        status="ok", efforts_by_model={"model": ("high",)},
+    )
+    admission = admit_agy_request(
+        model_id="model", requested_effort="high",
+        scope=CatalogScope("host", None, "sha", "account"), probe=probe,
+        static_policy={"efforts": ("high",), "default_effort": "high"},
+    )
+    assert not admission.allowed
+    assert admission.http_status == 503
+    assert admission.error_type == "model_unavailable"
+    assert admission.catalog_status == "ok"
+    probe.get_stale_observation.assert_not_called()
 
 
 def test_transient_failure_preserves_grace_catalog(monkeypatch):
