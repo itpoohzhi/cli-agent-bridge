@@ -24,20 +24,28 @@ from scripts import sync_codex_catalog  # noqa: E402
 import test_passthrough_adapter as passthrough_seam  # noqa: E402
 import test_passthrough_upstream_params as upstream_params  # noqa: E402
 
-CODEX_IDS = frozenset({rcc.SOL_MODEL_ID, rcc.TERRA_MODEL_ID})
+CODEX_IDS = frozenset({rcc.SOL_MODEL_ID, rcc.TERRA_MODEL_ID, rcc.ASTRA_MODEL_ID})
 DEEPSEEK = "deepseek-v4.1-flash"
 EXPECTED_CONTEXT = {
-    rcc.SOL_MODEL_ID: 272_000,
+    rcc.SOL_MODEL_ID: 500_000,
     rcc.TERRA_MODEL_ID: 500_000,
+    rcc.ASTRA_MODEL_ID: 272_000,
+}
+EXPECTED_MAX_TOKENS = {
+    rcc.SOL_MODEL_ID: 64_000,
+    rcc.TERRA_MODEL_ID: 128_000,
+    rcc.ASTRA_MODEL_ID: 128_000,
 }
 EXPECTED_EFFORTS = {
     rcc.SOL_MODEL_ID: list(rcc.SOL_EFFORTS),
     rcc.TERRA_MODEL_ID: list(rcc.TERRA_EFFORTS),
+    rcc.ASTRA_MODEL_ID: list(rcc.ASTRA_EFFORTS),
 }
 # REQ-002: канонический default_effort каталога Codex — low (явные high/max допустимы).
 EXPECTED_DEFAULT_EFFORT = {
     rcc.SOL_MODEL_ID: "low",
     rcc.TERRA_MODEL_ID: "low",
+    rcc.ASTRA_MODEL_ID: "low",
 }
 
 
@@ -63,7 +71,7 @@ def test_codex_backend_is_stdio_resident_with_v2_route_in_fleet() -> None:
         assert model["efforts"] == EXPECTED_EFFORTS[model_id]
         assert model["default_effort"] == EXPECTED_DEFAULT_EFFORT[model_id]
         assert model["context_window"] == EXPECTED_CONTEXT[model_id]
-        assert model["max_tokens"] == 128_000
+        assert model["max_tokens"] == EXPECTED_MAX_TOKENS[model_id]
 
 
 def test_versioned_resident_v2_and_passthrough_routes_are_strictly_separated() -> None:
@@ -78,8 +86,11 @@ def test_versioned_resident_v2_and_passthrough_routes_are_strictly_separated() -
     assert primary.zero_canon_attested is True
     sol_cap = primary.capability_for(rcc.SOL_MODEL_ID)
     terra_cap = primary.capability_for(rcc.TERRA_MODEL_ID)
+    astra_cap = primary.capability_for(rcc.ASTRA_MODEL_ID)
     assert sol_cap is not None and sol_cap.safe_input_tokens == 200_000
     assert terra_cap is not None and terra_cap.safe_input_tokens == 340_000
+    assert astra_cap is not None and astra_cap.context_window == 272_000
+    assert astra_cap.default_effort == EXPECTED_DEFAULT_EFFORT[rcc.ASTRA_MODEL_ID]
     assert sol_cap.default_effort == EXPECTED_DEFAULT_EFFORT[rcc.SOL_MODEL_ID]
     assert terra_cap.default_effort == EXPECTED_DEFAULT_EFFORT[rcc.TERRA_MODEL_ID]
     assert passthrough.is_passthrough is True
@@ -113,6 +124,32 @@ def test_route_contract_separation_rejects_mixed_kinds_and_forbidden_aliases() -
     assert rcc.SOL62_MODEL_ID in rcc.UNAVAILABLE_MODEL_IDS
     assert rcc.SOL62_MODEL_ID not in {m.model_id for m in rcc.build_codex_v2_primary_route().capabilities}
     assert rcc.SOL62_MODEL_ID in rcc.FORBIDDEN_ALIAS_MODEL_IDS
+    assert rcc.ASTRA_MODEL_ID in {m.model_id for m in rcc.build_codex_v2_primary_route().capabilities}
+
+
+def test_astra_capability_and_catalogue_membership() -> None:
+    """Этап 1: gpt-6.3-astra присутствует в маршруте v2, каталоге и усилиях Zero-Canon."""
+    primary = rcc.build_codex_v2_primary_route(enabled=True)
+    astra = primary.capability_for(rcc.ASTRA_MODEL_ID)
+    assert astra is not None
+    assert astra.efforts == rcc.ASTRA_EFFORTS
+    assert astra.default_effort == "low"
+    assert astra.context_window == 272_000
+    assert astra.max_tokens == 128_000
+
+    fleet = root_fleet()
+    ids = {m["id"] for m in fleet["models"] if m.get("backend") == "codex"}
+    assert rcc.ASTRA_MODEL_ID in ids
+
+    import core.codex_zero_canon_policy as pol
+
+    assert pol.CODEX_EFFORT_MATRIX[rcc.ASTRA_MODEL_ID] == rcc.ASTRA_EFFORTS
+    assert pol.CODEX_DEFAULT_EFFORTS[rcc.ASTRA_MODEL_ID] == "low"
+    assert pol.validate_codex_model_effort("GPT-6.3-ASTRA", "MAX") == (rcc.ASTRA_MODEL_ID, "max")
+    assert pol.validate_codex_model_effort(rcc.ASTRA_MODEL_ID, None) == (rcc.ASTRA_MODEL_ID, "low")
+    for bad in (("gpt-6.3-astra", "off"), ("gpt-6.3-astra", "ultra"), ("gpt-6.3-astra", "persistent")):
+        with pytest.raises(pol.CodexZeroCanonPolicyError, match="Unsupported"):
+            pol.validate_codex_model_effort(*bad)
 
 
 def test_sync_codex_catalog_matches_fleet_and_separates_transports() -> None:

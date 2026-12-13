@@ -22,7 +22,7 @@ from core.stdio_resident.turn_error_sse import (  # noqa: E402
     sanitize_error_message,
 )
 
-SOL, TERRA, V2, ZC = "gpt-6.1-sol", "gpt-6.1-terra", "codex-app-server-v2", "Zero-Canon"
+SOL, TERRA, ASTRA, V2, ZC = "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.3-astra", "codex-app-server-v2", "Zero-Canon"
 DUMMY_KEY = "sk-dummy-test-000"
 DUMMY_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig1234567890"
 FLAG = "BRIDGE_CODEX_APP_SERVER_V2_ENABLED"
@@ -34,11 +34,14 @@ def test_effort_matrix_immutable_and_rejects_unsupported_without_clamp() -> None
     """ADR-001 Policy: immutable Sol/Terra effort matrix, no clamp, unknown model rejected."""
     assert pol.CODEX_EFFORT_MATRIX[SOL] == ("low", "medium", "high", "xhigh", "max")
     assert pol.CODEX_EFFORT_MATRIX[TERRA] == ("low", "medium", "high")
+    assert pol.CODEX_EFFORT_MATRIX[ASTRA] == ("low", "medium", "high", "xhigh", "max")
+    assert pol.CODEX_DEFAULT_EFFORTS[ASTRA] == "low"
     with pytest.raises(TypeError, match="item assignment"):
         pol.CODEX_EFFORT_MATRIX[SOL] = ("high",)  # type: ignore[index]
 
     assert pol.validate_codex_model_effort("GPT-6.1-SOL", "MAX") == (SOL, "max")
     assert pol.validate_codex_model_effort(TERRA, None) == (TERRA, "low")
+    assert pol.validate_codex_model_effort(ASTRA, None) == (ASTRA, "low")
     with pytest.raises(PERR, match="Effort required"):
         pol.validate_codex_model_effort(TERRA, None, default_if_missing=False)
 
@@ -46,6 +49,9 @@ def test_effort_matrix_immutable_and_rejects_unsupported_without_clamp() -> None
         (TERRA, "xhigh", "unsupported_model_effort"),
         (TERRA, "max", "unsupported_model_effort"),
         (SOL, "ultra", "unsupported_model_effort"),
+        (ASTRA, "off", "unsupported_model_effort"),
+        (ASTRA, "ultra", "unsupported_model_effort"),
+        (ASTRA, "persistent", "unsupported_model_effort"),
         ("gpt-6.9-sol", "high", "unsupported_model"),
     )
     for model, effort, code in bad_pairs:
@@ -228,6 +234,27 @@ def test_secret_redaction_and_fs_nofollow_gigarc(tmp_path: Path) -> None:
     bad_cfg = tmp_path / "broken.json"
     bad_cfg.write_text("{not-json", encoding="utf-8")
     assert zfs.read_gigarc_bool(FLAG, bad_cfg, environ=env_on, default=False) is False
+
+
+def test_astra_zero_canon_effort_and_attestation() -> None:
+    """Этап 1: gpt-6.3-astra принимает low/medium/high/xhigh/max, дефолт low, отказ на off/ultra."""
+    for eff in ("low", "medium", "high", "xhigh", "max"):
+        assert pol.validate_codex_model_effort("GPT-6.3-ASTRA", eff) == (ASTRA, eff)
+    assert pol.validate_codex_model_effort(ASTRA, None) == (ASTRA, "low")
+    for bad in ("off", "ultra", "persistent"):
+        with pytest.raises(PERR, match="Unsupported"):
+            pol.validate_codex_model_effort(ASTRA, bad)
+
+    adm = zhttp.ZeroCanonAdmissionProof(
+        ASTRA, "xhigh", "thr-astra", "trn-astra",
+        clean_home_verified=True, handshake_acked=True,
+        requested_model=ASTRA, requested_effort="xhigh",
+    )
+    assert "phase=admitted" in zhttp.build_attestation_header(adm, phase="admitted")
+    comp = zhttp.ZeroCanonCompletionProof(adm, terminal_status="completed", tool_events_seen=0)
+    assert "phase=completed" in zhttp.build_attestation_header(comp, phase="completed")
+    assert pol.CODEX_EFFORT_MATRIX[ASTRA] == ("low", "medium", "high", "xhigh", "max")
+    assert pol.CODEX_DEFAULT_EFFORTS[ASTRA] == "low"
 
 
 def test_gpt62_sol_fail_closed_and_sol61_zero_canon_attestation() -> None:
