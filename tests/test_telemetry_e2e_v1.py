@@ -11,7 +11,7 @@ import core.telemetry_fanout as fanout_mod
 from core.request_telemetry import RequestTelemetryStore
 from core.telemetry_ack_store import load_ack_cursor
 from core.telemetry_contracts import SinkName, SinkState
-from core.telemetry_lifecycle import UsageSinkAdapter
+import core.telemetry_lifecycle as lc
 from core.telemetry_spool import SpoolWriter, resolve_spool_config
 
 def _event(index: int) -> dict[str, str]:
@@ -44,11 +44,7 @@ def test_e2e_store_session_index_and_payload(tmp_path, monkeypatch):
         text = db.read_bytes().decode("utf-8", errors="ignore")
         assert "secret@example.com" not in text
         payload = store.get_telemetry_payload()
-        assert "spool_lag_bytes" in payload
-        assert "rows_per_flush" in payload
-        assert "db_backend_configured" in payload
-        assert "db_backend_effective" in payload
-        assert "session_index" in payload
+        assert {"spool_lag_bytes", "rows_per_flush", "db_backend_configured", "db_backend_effective", "session_index"} <= set(payload)
         snapshot = store.runtime_snapshot()
         assert snapshot.spool_lag_bytes >= 0
         assert snapshot.rows_per_flush >= 1.0
@@ -112,7 +108,6 @@ def test_duckdb_direct_sqlite_rows(tmp_path, monkeypatch):
     finally:
         store.close()
 
-
 def test_rw001_usage_sink_oserror_none_and_tail_recovery(tmp_path, monkeypatch):
     now = [100.0]
     monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "true")
@@ -140,7 +135,7 @@ def test_rw001_usage_sink_oserror_none_and_tail_recovery(tmp_path, monkeypatch):
         fail["on"], now[0] = False, 102.0
         assert store.record_request(_event(2)) and store.flush() == 1
         assert written_rows == [1] and dict(store.runtime_snapshot().sink_states)["usage_jsonl"] == SinkState.ACTIVE.value
-        assert "e2e-2" in UsageSinkAdapter(store).recover_tail_keys(10)
+        assert "e2e-2" in lc.UsageSinkAdapter(store).recover_tail_keys(10)
         store._usage_log = None
         assert store.record_request(_event(3)) and store.flush() == 1
         assert dict(store.runtime_snapshot().sink_states)["usage_jsonl"] == SinkState.DEGRADED_OVERFLOW.value
@@ -149,7 +144,6 @@ def test_rw001_usage_sink_oserror_none_and_tail_recovery(tmp_path, monkeypatch):
         assert cur is not None and cur.state is SinkState.DEGRADED_OVERFLOW
     finally:
         store.close()
-
 
 def test_rw002_worker_lifecycle_and_zero_spawn_on_fail_or_close(tmp_path, monkeypatch):
     monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "true")
@@ -187,7 +181,6 @@ def test_rw002_worker_lifecycle_and_zero_spawn_on_fail_or_close(tmp_path, monkey
     finally:
         broken.close()
 
-
 def test_rw003_concurrent_slow_flush_and_spool_zero_writes_after_pause(tmp_path, monkeypatch):
     monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "true")
     monkeypatch.setenv("BRIDGE_TELEMETRY_BRIDGES", "1")
@@ -218,7 +211,6 @@ def test_rw003_concurrent_slow_flush_and_spool_zero_writes_after_pause(tmp_path,
     finally:
         store.close()
 
-
 def test_rw004_bridges_flag_cold_start_and_live_toggle(tmp_path, monkeypatch):
     monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(tmp_path / "absent.json"))
     monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "1")
@@ -238,7 +230,6 @@ def test_rw004_bridges_flag_cold_start_and_live_toggle(tmp_path, monkeypatch):
         assert store.flush() == 0 and _count(store) == 1
     finally:
         store.close()
-
 
 def test_r3a_rw001_flush_once_preserves_queue_on_bridges_off(tmp_path, monkeypatch):
     monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "1")
@@ -262,5 +253,46 @@ def test_r3a_rw001_flush_once_preserves_queue_on_bridges_off(tmp_path, monkeypat
     finally:
         store.close()
 
+def _open_on(tmp_path: Path, mp: pytest.MonkeyPatch, **kw) -> RequestTelemetryStore:
+    mp.setenv("BRIDGE_TELEMETRY_ENABLED", "1")
+    mp.setenv("BRIDGE_TELEMETRY_BRIDGES", "1")
+    return _store(tmp_path, **kw)
 
+def test_r4a_close_retries_after_pause_fail_and_bridges_off(tmp_path, monkeypatch):
+    st = _open_on(tmp_path, monkeypatch, usage_log_enabled=True, usage_log_path=str(tmp_path / "u.jsonl"))
+    assert st.ensure_open()
+    orig_q, st._fanout.quiesce = st._fanout.quiesce, (lambda _t=1.0: False)
+    st.close()
+    assert st._closed and st._ready and st._con is not None and st._usage_log is not None and st._fanout is not None
+    st._fanout.quiesce = orig_q
+    with st._flush_lock:
+        st.close()
+    assert st._ready and st._con is not None and st._usage_log is not None and st.last_pause_outcome is not None and not st.last_pause_outcome.flush_lock_acquired
+    monkeypatch.setenv("BRIDGE_TELEMETRY_BRIDGES", "0")
+    st.close()
+    assert (st._ready, st._con, st._usage_log, st._fanout, st._session_worker) == (False, None, None, None, None)
+
+def test_r4a_close_finalizes_storage_when_only_worker_close_fails(tmp_path, monkeypatch):
+    st = _open_on(tmp_path, monkeypatch, usage_log_enabled=True, usage_log_path=str(tmp_path / "u.jsonl"))
+    assert st.ensure_open()
+    orig_wc, st._session_worker.close = st._session_worker.close, (lambda _t=1.0: False)
+    st.close()
+    assert (st._ready, st._con, st._usage_log, st._fanout) == (False, None, None, None) and st._session_worker is not None
+    assert st.last_pause_outcome is not None and st.last_pause_outcome.worker_closed is False
+    st._session_worker.close = orig_wc
+    st.close()
+    assert st._session_worker is None and st.last_pause_outcome is not None and st.last_pause_outcome.ok is True
+
+@pytest.mark.parametrize("fail", (lambda _t=1.0: False, lambda _t=1.0: (_ for _ in ()).throw(RuntimeError("q"))))
+def test_r4a_open_workers_preserves_fanout_on_rollback_fail(tmp_path, monkeypatch, fail):
+    st = _open_on(tmp_path, monkeypatch)
+    calls, allow = [0], [False]
+    monkeypatch.setattr(lc, "TelemetryFanoutCoordinator", lambda *_a: SimpleNamespace(quiesce=lambda _t=1.0: (calls.__setitem__(0, calls[0] + 1), True if allow[0] else fail(_t))[1], set_session_index_summary=lambda _s: None))
+    monkeypatch.setattr(lc, "SessionIndexWorker", lambda *_a: (_ for _ in ()).throw(RuntimeError("init boom")))
+    with pytest.raises(RuntimeError, match="init boom"):
+        st.ensure_open()
+    assert st._fanout is not None and calls == [1]
+    allow[0] = True
+    st.close()
+    assert st._fanout is None and not st._ready and st._con is None and calls == [2]
 

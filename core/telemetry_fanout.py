@@ -181,11 +181,8 @@ class TelemetryFanoutCoordinator(SnapshotProvider):
             if not self._transition(sink, "write").accepted:
                 if sink in _SECONDARY and runtime.fsm.state in (SinkState.RETRY_BACKOFF, SinkState.DEGRADED_OVERFLOW):
                     self._transition(sink, "error", overflow=True)
-                    try:
-                        self._batch_gap(sink, batch, len(events), "secondary_sink_backoff")
-                        self._save_ack(sink, batch, events)
-                    finally:
-                        self._publish()
+                    self._batch_gap(sink, batch, len(events), "secondary_sink_backoff")
+                    self._save_ack(sink, batch, events)
                 return 0
             adapter = runtime.adapter
         try:
@@ -208,7 +205,9 @@ class TelemetryFanoutCoordinator(SnapshotProvider):
             return delivered
 
     def process_batch(self, batch: SegmentBatch, *, epoch: int | None = None) -> int:
-        """Deliver DB first; failures remain isolated to the affected sink."""
+        """Deliver DB first, isolating sinks; raise OSError for one durability failure,
+        or ExceptionGroup[OSError] for multiple sinks' durability failures.
+        """
         with self._write_lock:
             with self._state_lock:
                 if self._quiesced or (epoch is not None and epoch != self._epoch):
@@ -226,7 +225,8 @@ class TelemetryFanoutCoordinator(SnapshotProvider):
                     exc.add_note(f"{sink.value} durability failure")
                     errors.append(exc)
                 finally:
-                    self._publish()
+                    with self._state_lock:
+                        self._publish()
             if errors:
                 raise errors[0] if len(errors) == 1 else ExceptionGroup("sink durability failures", errors)
             return written

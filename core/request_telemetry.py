@@ -15,14 +15,14 @@ from core.telemetry_backend import insert_rows_atomic, prune_bridge_requests
 from core.telemetry_config import resolve_runtime_config
 from core.telemetry_contracts import MetricsSnapshot, SegmentKey, TelemetryBackendKind
 from core.telemetry_flow import build_architecture_flow
-from core.telemetry_lifecycle import (PauseOutcome, UsageSinkAdapter as _UsageSink, bridges_flag_enabled,
-    build_runtime_snapshot, close_target_quietly, create_usage_log_safe, drain_queue_events, is_stop_event_set,
-    open_telemetry_workers, pause_telemetry_workers, sanitize_backend_error)
+from core.telemetry_lifecycle import (DEFAULT_PAUSE_TIMEOUT_S, PauseOutcome, UsageSinkAdapter as _UsageSink,
+    bridges_flag_enabled, build_runtime_snapshot, close_store_locked, create_usage_log_safe, drain_queue_events,
+    is_stop_event_set, open_store_workers, pause_telemetry_workers, sanitize_backend_error)
 from core.telemetry_query import TelemetryReader
 from core.telemetry_spool import SpoolIngester, resolve_spool_config
 from core.telemetry_spool_ingest import SegmentBatch
 from core.telemetry_sql import COLUMNS, NAMES, classify_caller, make_row, sanitize_scalar, scan_bound
-from core.telemetry_util import as_float, as_int, close_quietly, first_truthy
+from core.telemetry_util import as_float, as_int, first_truthy
 __all__ = ["COLUMNS", "RequestTelemetryStore", "build_architecture_flow", "classify_caller", "sanitize_scalar"]
 _FLAG = "BRIDGE_TELEMETRY_ENABLED"
 _BACKEND_LOCK, _GATES = threading.RLock(), {
@@ -44,7 +44,9 @@ class RequestTelemetryStore(TelemetryReader):
         self._backend, self._backend_status = None, {}
         self._usage_log = create_usage_log_safe(cfg)
         self._spool = SpoolIngester(resolve_spool_config(cfg, db_path=self.db_path), clock=cfg.get("spool_clock"))
-        self._fanout, self._session_worker, self._rows_per_flush, self._spool_lag_bytes = None, None, 0.0, 0
+        self._fanout: Any = None
+        self._session_worker: Any = None
+        self._rows_per_flush, self._spool_lag_bytes = 0.0, 0
         self._was_enabled, self._closed, self._draining = False, False, False
         self._last_pause_outcome: PauseOutcome | None = None
         self._index_cfg = {k: cfg[k] for k in ("sessions_dir", "session_index_enabled", "session_index_db_path", "session_index_interval_s") if k in cfg}
@@ -60,14 +62,16 @@ class RequestTelemetryStore(TelemetryReader):
     def _is_active(self) -> bool:
         return not self._closed and (self._draining or not is_stop_event_set(self._stop)) and self.enabled and bridges_flag_enabled()
     def _pause_pending(self) -> bool: return self._last_pause_outcome is not None and not self._last_pause_outcome.ok
-    def _pause_locked(self, timeout_s: float = 1.0) -> PauseOutcome:
-        outcome = pause_telemetry_workers(self._fanout, self._session_worker, self._flush_lock, timeout_s)
-        self._last_pause_outcome = outcome
-        if outcome.ok:
-            self._fanout, self._session_worker, self._was_enabled = None, None, False
+    def _pause_locked(self, timeout_s: float = DEFAULT_PAUSE_TIMEOUT_S) -> PauseOutcome:
+        out = pause_telemetry_workers(self._fanout, self._session_worker, self._flush_lock, timeout_s)
+        self._last_pause_outcome = out
+        if out.flush_lock_acquired:
+            self._fanout, self._session_worker = (None if out.quiesced else self._fanout), (None if out.worker_closed else self._session_worker)
+        if out.ok:
+            self._was_enabled = False
         else:
             self._bump("pause_errors")
-        return outcome
+        return out
     def ensure_open(self) -> bool:
         with self._open_lock:
             if self._pause_pending() and not self._pause_locked().ok:
@@ -87,14 +91,16 @@ class RequestTelemetryStore(TelemetryReader):
         if not self._ready or self._closed or is_stop_event_set(self._stop):
             return
         if self._fanout is None or self._session_worker is None:
-            self._fanout, self._session_worker = open_telemetry_workers(
-                self._spool.config.spool_dir, lambda ev: self._persist_batch(self._rows(ev), write_usage=False) or 0, _UsageSink(self), self._index_cfg)
+            if (self._fanout is not None or self._session_worker is not None) and not self._pause_locked().ok:
+                return
+            open_store_workers(
+                self, lambda ev: self._persist_batch(self._rows(ev), write_usage=False) or 0, _UsageSink(self))
         if self._thread is None and self._autostart:
             self._thread = threading.Thread(target=self._writer_loop, name="bridge-telemetry-writer", daemon=True)
             self._thread.start()
             atexit.register(self.close)
         self._was_enabled = True
-    def _pause(self, timeout_s: float = 1.0) -> PauseOutcome:
+    def _pause(self, timeout_s: float = DEFAULT_PAUSE_TIMEOUT_S) -> PauseOutcome:
         with self._open_lock:
             return self._pause_locked(timeout_s)
     def _guarded_flush(self, max_batches: int | None = None) -> None:
@@ -188,16 +194,16 @@ class RequestTelemetryStore(TelemetryReader):
             on_drop=lambda n: self._bump("dropped_events", n), is_db_healthy=self.is_db_healthy)
     def _flush_once(self, max_batches: int | None = None) -> int:
         with self._flush_lock:
-            if not self._is_active() or not self._ready:
+            if not self._is_active() or not self._ready or self._closed:
                 return 0
             written, remaining = 0, None if max_batches is None else max(0, max_batches)
-            while self._is_active() and self._ready and (remaining is None or remaining > 0):
+            while self._is_active() and self._ready and not self._closed and (remaining is None or remaining > 0):
                 if not (batch := self._drain()):
                     break
                 written += self._store_batch(batch)
                 if remaining is not None:
                     remaining -= 1
-            spooled = self._ingest_spool(max_batches) if (self._is_active() and self._ready) else 0
+            spooled = self._ingest_spool(max_batches) if (self._is_active() and self._ready and not self._closed) else 0
             self._rows_per_flush = float(written + spooled)
             self._spool_lag_bytes = int((snap := self._spool.status_snapshot()).get("spool_lag_bytes", snap.get("lag_bytes", 0)))
             return written + spooled
@@ -232,18 +238,11 @@ class RequestTelemetryStore(TelemetryReader):
         self._guarded_flush()
     def _migrate_schema(self, con: Any, engine: str) -> None: tb.migrate_legacy_schema(con, engine)
     def close(self) -> None:
-        self._draining = True
+        if not self._closed:
+            self._draining = True
         self._stop.set()
         self._join_writer()
         if self._ready and not self._closed and self._is_active():
             self._guarded_flush()
         with self._open_lock:
-            self._closed, self._draining = True, False
-            if not self._pause_locked().ok:
-                return
-            usage_log, self._usage_log = self._usage_log, None
-            close_target_quietly(usage_log)
-            with self._db_lock:
-                self._ready = False
-                close_quietly(self._con)
-                self._con, self._backend = None, None
+            close_store_locked(self)

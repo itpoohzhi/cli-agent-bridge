@@ -33,10 +33,6 @@ _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (re.compile(r"(?i)\b(?:bearer|basic)\s++[A-Za-z0-9._\-+/~=]++"), REDACTED_MARKER),
     (
-        re.compile(r"(?i)(?<![a-z0-9+.\-])([a-z][a-z0-9+.\-]*+://)[^/\s:@\"']++:[^@\s/\"']++@"),
-        r"\1" + REDACTED_MARKER + "@",
-    ),
-    (
         re.compile(
             r"\b(?:sk-[A-Za-z0-9_.\-]{6,}+|sk_live_[A-Za-z0-9_\-]{6,}+|rk-[A-Za-z0-9_\-]{6,}+"
             r"|AIza[0-9A-Za-z_\-]{8,}+|gh[pousr]_[A-Za-z0-9]{8,}+|github_pat_[A-Za-z0-9_]{10,}+"
@@ -44,7 +40,7 @@ _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         REDACTED_MARKER,
     ),
-    (re.compile(r"\beyJ[A-Za-z0-9_\-]{4,}+\.[A-Za-z0-9_\-]{4,}+\.[A-Za-z0-9_\-]*+"), REDACTED_MARKER),
+    (re.compile(r"(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]{4,}+\.[A-Za-z0-9_\-]{4,}+\.[A-Za-z0-9_\-]*+"), REDACTED_MARKER),
     (
         re.compile(
             r"(?i)(?:\\?[\"'])?(?:api[_-]?key|token|secret|password|passwd|pwd|authorization|client_secret|key)(?:\\?[\"'])?"
@@ -63,6 +59,8 @@ _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
 _RATE_LIMIT_RE: re.Pattern[str] = re.compile(
     r"(?i)(?:rate[\s_-]*+limit|\brate\b|\bquota\b|\blimit(?:ed|s)?\b|too\s++many|throttl\w*+)"
 )
+_URL_SCHEME_CHARS: frozenset[str] = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
+_URL_AUTH_STOP_RE: re.Pattern[str] = re.compile(r"[/\s\"']")
 
 
 def _is_valid_epoch(value: float) -> bool:
@@ -89,10 +87,41 @@ def _parse_iso_epoch(ts_iso: str) -> float | None:
     return epoch if _is_valid_epoch(epoch) else None
 
 
+def _has_url_scheme(text: str, scheme_end: int) -> bool:
+    pos = scheme_end - 1
+    while pos >= 0 and text[pos] in _URL_SCHEME_CHARS:
+        if text[pos].isascii() and text[pos].isalpha():
+            return True
+        pos -= 1
+    return False
+
+
+def _redact_url_credentials(text: str) -> tuple[str, bool]:
+    """Линейная O(N) редакция user:pass@ в URL без lookbehind и backtracking."""
+    parts: list[str] = []
+    out_pos, search_pos, length = 0, 0, len(text)
+    while (idx := text.find("://", search_pos)) >= 0:
+        auth_start = idx + 3
+        if not _has_url_scheme(text, idx):
+            search_pos = auth_start
+            continue
+        stop = _URL_AUTH_STOP_RE.search(text, auth_start)
+        auth_end = stop.start() if stop is not None else length
+        colon_idx = text.find(":", auth_start, auth_end)
+        at_idx = text.rfind("@", auth_start, auth_end)
+        if colon_idx > auth_start and at_idx > colon_idx + 1:
+            parts.extend((text[out_pos:auth_start], f"{REDACTED_MARKER}@"))
+            out_pos = at_idx + 1
+        search_pos = max(auth_start, auth_end - 1)
+    if not parts:
+        return text, False
+    parts.append(text[out_pos:])
+    return "".join(parts), True
+
+
 def redact_sensitive_text(text: str) -> tuple[str, bool]:
     """Заменяет секреты маркером [REDACTED] и возвращает флаг изменения."""
-    current = text
-    redacted = False
+    current, redacted = _redact_url_credentials(text)
     for pattern, replacement in _REDACT_RULES:
         current, count = pattern.subn(replacement, current)
         if count > 0:

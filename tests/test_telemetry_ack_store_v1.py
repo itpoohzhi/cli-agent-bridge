@@ -241,7 +241,7 @@ def test_rw013_recover_pending_cleans_caught_up_quarantine_without_spurious_gap(
     for sink, key in ((SinkName.DB, keys[1]), (SinkName.CLI_USAGE_JSONL, keys[1]), (SinkName.USAGE_JSONL, keys[0])):
         save_ack_cursor(str(tmp_path), _cursor(sink, key, len(raw)))
     qpath = Path(journal.quarantine_segment(str(tmp_path), paths[0].name, (keys[0], len(raw))))
-    assert qpath.exists() and store._recover_pending(str(tmp_path), cap=160) == 0
+    assert qpath.exists() and store._recover_pending(str(tmp_path), cap=160) is True
     assert not qpath.exists() and not (tmp_path / store.GAPS_NAME).exists()
     assert load_ack_cursor(str(tmp_path), SinkName.USAGE_JSONL, keys[0]) == _cursor(SinkName.USAGE_JSONL, keys[0], len(raw))
     assert load_ack_cursor(str(tmp_path), SinkName.CLI_USAGE_JSONL, keys[1]) == _cursor(SinkName.CLI_USAGE_JSONL, keys[1], len(raw))
@@ -279,3 +279,19 @@ def test_rw015_journal_limit_enforced_with_live_intents_no_drop(tmp_path: Path) 
     folded = journal.read_records(str(fold_dir))
     assert (fold_dir / store.GAPS_NAME).stat().st_size <= limit and any(r[2] and r[0].sink is SinkName.CLI_USAGE_JSONL for r in folded)
     assert sum(r[0].dropped_events for r in folded if r[0].sink is SinkName.USAGE_JSONL) == 50
+
+
+def test_c4_quarantine_oserror_blocks_pruning_newer_segments(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """F-003: localized OSError in quarantine recovery aborts prune before evicting newer active segments."""
+    paths, keys, raw = _setup_eviction(tmp_path)
+    qpath = Path(journal.quarantine_segment(str(tmp_path), paths[0].name, (keys[0], len(raw))))
+    orig_count = store._count_unread_events
+    monkeypatch.setattr(
+        store, "_count_unread_events",
+        lambda p, off: (_ for _ in ()).throw(OSError("q-locked")) if p == str(qpath) else orig_count(p, off),
+    )
+    assert prune_db_acked_segments(str(tmp_path), max_files=1, max_file_bytes=80) == 0
+    assert qpath.exists() and paths[1].exists() and paths[2].exists()
+    monkeypatch.undo()
+    assert prune_db_acked_segments(str(tmp_path), max_files=1, max_file_bytes=80) >= 1
+    assert not qpath.exists() and not paths[1].exists()
