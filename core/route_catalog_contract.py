@@ -13,11 +13,11 @@ CONTRACT_SCHEMA_VERSION = 1
 CODEX_V2_ROUTE_ID, CODEX_LEGACY_ROUTE_ID, CODEX_PASSTHROUGH_ROUTE_ID = "codex-app-server-v2", "codex", "codex-passthrough"
 BACKEND_KIND_STDIO_RESIDENT, BACKEND_KIND_PASSTHROUGH = "stdio_resident", "passthrough"
 ALLOWED_BACKEND_KINDS = frozenset({BACKEND_KIND_STDIO_RESIDENT, BACKEND_KIND_PASSTHROUGH})
-CODEX_APP_SERVER_V2_CONTRACT, CODEX_APP_SERVER_V2_PREFIX = "codex.app-server.v2@codex-cli-0.173.0", "codex.app-server.v2@"
+CODEX_APP_SERVER_V2_CONTRACT, CODEX_APP_SERVER_V2_PREFIX = "codex.app-server.v2@codex-cli-0.177.4", "codex.app-server.v2@"
 TRANSPORT_FAMILY_RESIDENT_V2, TRANSPORT_FAMILY_RESIDENT_LEGACY, TRANSPORT_FAMILY_PASSTHROUGH_HTTP = "resident_v2", "resident_legacy", "passthrough_http"
-SOL_MODEL_ID, SOL62_MODEL_ID, TERRA_MODEL_ID = "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.1-terra"
+SOL_MODEL_ID, SOL62_MODEL_ID, TERRA_MODEL_ID, ASTRA_MODEL_ID = "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.3-astra"
 FORBIDDEN_ALIAS_MODEL_IDS, UNAVAILABLE_MODEL_IDS = frozenset({SOL62_MODEL_ID}), frozenset({SOL62_MODEL_ID})
-SOL_EFFORTS, TERRA_EFFORTS = ("low", "medium", "high", "xhigh", "max"), ("low", "medium", "high")
+SOL_EFFORTS, TERRA_EFFORTS, ASTRA_EFFORTS = ("low", "medium", "high", "xhigh", "max"), ("low", "medium", "high"), ("low", "medium", "high", "xhigh", "max")
 
 _CONTRACT_PREFIXES = (
     (CODEX_APP_SERVER_V2_PREFIX, TRANSPORT_FAMILY_RESIDENT_V2),
@@ -290,7 +290,8 @@ def validate_no_forbidden_aliases(aliases: Mapping[str, Mapping[str, object]]) -
 def build_codex_v2_primary_route(*, enabled: bool = True) -> VersionedRouteEntry:
     sol = ModelCapability(SOL_MODEL_ID, SOL_EFFORTS, "low", 272_000, 200_000, 128_000)
     terra = ModelCapability(TERRA_MODEL_ID, TERRA_EFFORTS, "low", 500_000, 340_000, 128_000)
-    return VersionedRouteEntry(CODEX_V2_ROUTE_ID, CODEX_LEGACY_ROUTE_ID, BACKEND_KIND_STDIO_RESIDENT, CODEX_APP_SERVER_V2_CONTRACT, enabled, (sol, terra), True)
+    astra = ModelCapability(ASTRA_MODEL_ID, ASTRA_EFFORTS, "low", 272_000, 200_000, 128_000)
+    return VersionedRouteEntry(CODEX_V2_ROUTE_ID, CODEX_LEGACY_ROUTE_ID, BACKEND_KIND_STDIO_RESIDENT, CODEX_APP_SERVER_V2_CONTRACT, enabled, (sol, terra, astra), True)
 
 
 def build_codex_passthrough_route(*, contract_version: str = "unverified", enabled: bool = False) -> VersionedRouteEntry:
