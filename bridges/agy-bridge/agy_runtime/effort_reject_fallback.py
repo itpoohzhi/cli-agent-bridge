@@ -7,6 +7,12 @@ from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
+from agy_runtime.capability_guard import (
+    capability_policy_v2_enabled,
+    is_scoped_effort_rejected,
+    record_scoped_effort_event,
+    reset_capability_guard,
+)
 from agy_runtime.live_catalog_guard import CatalogAdmission, admit_agy_request
 from agy_runtime.long_session_config import read_bool_setting
 from core.agy_catalog_probe import AgyCatalogProbe, CatalogScope
@@ -30,8 +36,14 @@ def _norm_pair(model: str, effort: str) -> tuple[str, str]:
     return (str(model or "").strip(), str(effort or "").strip().lower())
 
 
-def record_effort_rejection(model: str, effort: str) -> None:
-    """Запомнить отказавшую пару (model, effort) в bounded thread-safe LRU-кэше."""
+def record_effort_rejection(
+    model: str, effort: str, *, scope_binary_sha: str = "default",
+    scope_account: str = "default", is_origin_error: bool = False,
+) -> None:
+    """Record a legacy rejection or a scoped v2 capability observation."""
+    if capability_policy_v2_enabled():
+        record_scoped_effort_event(model, effort, scope_binary_sha, scope_account, is_origin_error)
+        return
     pair = _norm_pair(model, effort)
     with _REJECTED_LOCK:
         _REJECTED_PAIRS[pair] = None
@@ -40,20 +52,38 @@ def record_effort_rejection(model: str, effort: str) -> None:
             _REJECTED_PAIRS.popitem(last=False)
 
 
-def clear_effort_rejections_for_tests() -> None:
-    """Сброс кэша отказов (только для тестов)."""
+def is_effort_rejected(
+    model: str, effort: str, *, scope_binary_sha: str = "default",
+    scope_account: str = "default",
+) -> bool:
+    """Query the active cache without mixing legacy and scoped entries."""
+    if capability_policy_v2_enabled():
+        return is_scoped_effort_rejected(model, effort, scope_binary_sha, scope_account)
+    with _REJECTED_LOCK:
+        return _norm_pair(model, effort) in _REJECTED_PAIRS
+
+
+def clear_effort_rejections() -> None:
+    """Clear both generations regardless of the current feature switch."""
     with _REJECTED_LOCK:
         _REJECTED_PAIRS.clear()
+    reset_capability_guard()
+
+
+def clear_effort_rejections_for_tests() -> None:
+    """Сброс кэша отказов (только для тестов)."""
+    clear_effort_rejections()
 
 
 def resolve_effort_with_fallback(
-    model: str, effort: str, effort_source: str, *, config_path: Path | None = None
+    model: str, effort: str, effort_source: str, *, config_path: Path | None = None,
+    scope: tuple[str, str] = ("default", "default"),
 ) -> tuple[str, str]:
     """Turn 2+: уже отказавшая пара сразу идёт без --effort, не ломая hot-resume."""
     if is_effort_reject_fallback_enabled(config_path):
-        with _REJECTED_LOCK:
-            rejected = _norm_pair(model, effort) in _REJECTED_PAIRS
-        if rejected:
+        if is_effort_rejected(
+            model, effort, scope_binary_sha=scope[0], scope_account=scope[1],
+        ):
             return ("off", "effort_reject_fallback")
     return (effort, effort_source)
 
@@ -124,7 +154,11 @@ def preflight_agy_request(
     if not is_effort_reject_fallback_enabled(config_path):
         return admission
     resolved_effort, resolved_source = resolve_effort_with_fallback(
-        model_id, effective, admission.effort_source, config_path=config_path
+        model_id, effective, admission.effort_source, config_path=config_path,
+        scope=(
+            scope.binary_fingerprint,
+            f"{scope.execution_kind}:{scope.slot_id}:{scope.config_generation}",
+        ),
     )
     if resolved_effort != "off" or effective.strip().lower() == "off":
         return admission

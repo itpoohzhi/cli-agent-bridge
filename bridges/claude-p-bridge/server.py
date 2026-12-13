@@ -29,7 +29,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 for _p in (_REPO_ROOT, Path(__file__).resolve().parents[1], Path(__file__).resolve().parent):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
-
+from core.cli_upstream_diag import is_watchdog_stop_reason, extract_stdout_error_text, classify_cli_upstream, diag_config_from_env  # noqa: E402, E501
 from claude_rate_limit import error_headers, rate_limit_error_body  # noqa: E402
 from core.admission_idle_policy import format_claude_done_fields  # noqa: E402
 from core.bridge_watchdog_settings import BridgeWatchdogFacade  # noqa: E402
@@ -38,7 +38,7 @@ from core.claude_resume_delta import resolve_reasoning_effort, resume_delta_turn
 from core.claude_bridge_spool_emit import emit_claude_p_turn  # noqa: E402
 from core.claude_bridge_telemetry import format_done_usage_suffix, project_wire_usage  # noqa: E402
 from core.claude_home_sync import DEFAULT_HOME_SYNC, HomeSyncSpec  # noqa: E402
-from core.claude_p_sse_policy import ClaudeSsePolicyConfig, SseStreamState, format_sanitized_stderr_tail  # noqa: E402
+from core.claude_p_sse_policy import ClaudeSsePolicyConfig, SseStreamState  # noqa: E402
 from core.claude_system_prompt import cleanup_system_prompt_dir, prepare_system_prompt_split, stage_system_prompt_file  # noqa: E402
 from core.claude_prompt import PromptBudgetConfig, prepare_prompt_with_cap, wire_cache_creation_enabled  # noqa: E402
 from core.claude_session import (  # noqa: E402
@@ -573,7 +573,7 @@ class _Execution:
             return ""
         self.last_check = now
         stop, reason, _ = controller.check(self.run.proc.pid)
-        if stop and reason in ("idle_timeout", "absolute_cap"):
+        if is_watchdog_stop_reason(stop, reason):
             _kill_group(self.run.proc)
             return f"claude-p watchdog: {reason}"
         return ""  # child_exited: ждём done из очереди, не убиваем.
@@ -592,8 +592,6 @@ class _Execution:
             self.normalizer.finish()  # Битый хвост — ошибка, result-fallback нет.
             if self.gone:
                 return self.state("client_gone", 1)
-            if (err_t := getattr(self.run, "_stderr_thread", None)) is not None:
-                err_t.join(timeout=STDERR_DRAIN_S)
             return self.state("done", payload, "".join(self.run.err_box))
         if self.gone:
             return self.state("client_gone", 1)
@@ -617,6 +615,8 @@ class _Execution:
         finally:
             if controller is not None:
                 controller.close()
+            if (err_t := getattr(self.run, "_stderr_thread", None)) is not None:
+                err_t.join(timeout=STDERR_DRAIN_S)
 
 
 @_LIFECYCLE.install
@@ -758,9 +758,8 @@ class Handler(BaseHTTPRequestHandler):
     def _log_turn_done(turn: _Turn, out: dict, t0: float) -> None:
         dt = time.monotonic() - t0
         fields = format_claude_done_fields((turn.model, turn.effort, f"{format_done_usage_suffix(out.get('usage'), getattr(turn, 'chat_digest', ''))} {turn.tag}"), out, dt, load_admission_idle_config())  # fmt: skip
-        cfg = ClaudeSsePolicyConfig.from_env(os.environ, keepalive_s=KEEPALIVE_S)
-        tail = format_sanitized_stderr_tail(out.get("err") or "", int(out.get("rc") or 0), cfg=cfg)
-        _log(fields + (f" stderr_tail={tail}" if "stderr_tail=" not in fields and tail else ""))
+        diag = classify_cli_upstream(out.get("rc"), "timeout" if out.get("state") == "timeout" else "", extract_stdout_error_text(out), str(out.get("err") or ""), redact_log_text, (cfg := diag_config_from_env(os.environ)))  # noqa: E501
+        _log(fields + ((f" diag_tail={json.dumps(diag.diag_tail, ensure_ascii=False)} category={diag.category} http_status={diag.http_status}" if cfg.diag_v2_enabled else f" stderr_tail={json.dumps(diag.diag_tail, ensure_ascii=False)}") if diag.diag_tail or cfg.diag_v2_enabled else ""))  # noqa: E501
         emit_claude_p_turn(turn, out, dt)
     @staticmethod
     def _error_body(out: dict) -> Any:

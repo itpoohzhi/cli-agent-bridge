@@ -1,0 +1,198 @@
+from __future__ import annotations
+
+import importlib
+import types
+
+import pytest
+
+from core import continuity_claim_policy as policy
+from core import continuity_index_adapter as adapter
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch):
+    for name in (
+        "AGY_HONEST_TERMINATION_V2",
+        "AGY_CONTINUITY_TWO_PHASE",
+        "AGY_CONTINUITY_RETRY_GRACE_S",
+        "AGY_CONTINUITY_MAX_PENDING",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _require(module_name, attr=None):
+    module = importlib.import_module(module_name)
+    if attr is not None:
+        getattr(module, attr)
+    return module
+
+
+def _fresh_index():
+    return adapter.ContinuityIndexAdapter()
+
+
+class _FakeToolTurn:
+    calls = ()
+    error = None
+    ok = False
+
+    ok = False
+    error = None
+
+    def finish(self):
+        pass
+
+
+class _FakeStream:
+    resilience = False
+
+    def __init__(self, emitted):
+        self.emitted = emitted
+        self.ctx = {"defer_explicit_finalize": None, "stream_committed": False}
+        self.tool_turn = _FakeToolTurn()
+        self.handler = types.SimpleNamespace(
+            _error_body=lambda out, resilience: None,
+            close_connection=False,
+        )
+
+    def emit(self, payload):
+        self.emitted.append(str(payload))
+        return True
+
+    def error_chunk(self, payload, usage):
+        return "error:" + str(payload)
+
+
+class _FakeRunner:
+    def __init__(self, emitted):
+        self.s = _FakeStream(emitted)
+        self.delivery_fsm = types.SimpleNamespace(wire_committed=True)
+
+    def cancelled(self):
+        return False
+
+    def error_usage(self, out):
+        return None
+
+
+def test_honest_flag_defaults_to_legacy():
+    assert adapter.honest_termination_v2_enabled() is False
+
+
+def test_honest_flag_opt_in(monkeypatch):
+    monkeypatch.setenv("AGY_HONEST_TERMINATION_V2", "1")
+    assert adapter.honest_termination_v2_enabled() is True
+
+
+def test_continuity_flag_defaults_to_legacy():
+    assert adapter.continuity_two_phase_enabled() is False
+
+
+def test_continuity_config_reads_env(monkeypatch):
+    monkeypatch.setenv("AGY_CONTINUITY_TWO_PHASE", "true")
+    monkeypatch.setenv("AGY_CONTINUITY_RETRY_GRACE_S", "10")
+    monkeypatch.setenv("AGY_CONTINUITY_MAX_PENDING", "64")
+    config = adapter.continuity_config_from_env()
+    assert config.enabled is True
+    assert config.retry_grace_s == 10.0
+    assert config.max_pending_claims == 64
+
+
+def test_disabled_adapter_performs_zero_writes():
+    index = _fresh_index()
+    decision = index.claim_or_reuse("t1", "r1", "f1", 1, 0.0, "c1")
+    assert decision.action is policy.ClaimAction.CLAIM_NEW
+    assert index.record_count() == 0
+    assert index.commit("t1", 1.0) is None
+    index.clear()
+    assert index.record_count() == 0
+
+
+def test_identical_retry_within_grace_reuses_chain(monkeypatch):
+    monkeypatch.setenv("AGY_CONTINUITY_TWO_PHASE", "1")
+    index = _fresh_index()
+    first = index.claim_or_reuse("t1", "r1", "f1", 1, 100.0, "c1")
+    assert first.action is policy.ClaimAction.CLAIM_NEW
+    assert index.record_count() == 1
+    second = index.claim_or_reuse("t1", "r1", "f1", 1, 120.0, "c2")
+    assert second.action is policy.ClaimAction.IDEMPOTENT_REUSE
+    assert second.chain_id == "c1"
+    assert second.is_self_tombstone is False
+    assert index.record_count() == 1
+
+
+def test_distinct_fingerprint_fork_isolates(monkeypatch):
+    monkeypatch.setenv("AGY_CONTINUITY_TWO_PHASE", "1")
+    index = _fresh_index()
+    first = index.claim_or_reuse("t1", "r1", "f1", 1, 100.0, "c1")
+    assert first.action is policy.ClaimAction.CLAIM_NEW
+    fork = index.claim_or_reuse("t1", "r1", "f2", 1, 101.0, "c2")
+    assert fork.action is policy.ClaimAction.FORK_ISOLATE
+    assert fork.chain_id == "c2"
+    assert index.record_count() == 2
+    committed = index.commit("t1", 102.0)
+    assert committed is not None
+    assert committed.phase == "committed"
+
+
+def test_rollback_kill_switch_leaves_legacy_reader_intact(monkeypatch):
+    monkeypatch.setenv("AGY_CONTINUITY_TWO_PHASE", "1")
+    index = _fresh_index()
+    first = index.claim_or_reuse("t1", "r1", "f1", 1, 100.0, "c1")
+    assert first.action is policy.ClaimAction.CLAIM_NEW
+    assert index.record_count() == 1
+    monkeypatch.setenv("AGY_CONTINUITY_TWO_PHASE", "0")
+    legacy = index.claim_or_reuse("t1", "r1", "f1", 1, 101.0, "c2")
+    assert legacy.action is policy.ClaimAction.CLAIM_NEW
+    assert legacy.chain_id == "c2"
+    assert index.record_count() == 1
+    assert index.commit("t1", 102.0) is None
+    index.clear()
+    assert index.record_count() == 1
+
+
+def test_turn_finalization_rc1_partial_text_is_error(monkeypatch):
+    monkeypatch.setenv("AGY_HONEST_TERMINATION_V2", "1")
+    tf = _require("core.turn_finalization", "_legacy_done")
+    _require("core.stream_termination_fsm", "step_stream_termination")
+    calls = []
+
+    def fake_state(state, rc, message=None):
+        calls.append((state, rc, message))
+        return state, rc, message
+
+    request = types.SimpleNamespace(payload=[1, "x", {}], result_ev=None)
+    ports = types.SimpleNamespace(state=fake_state, is_client_gone=lambda: False)
+    result = types.SimpleNamespace(rc=1, result_status="ERROR")
+    snapshot = types.SimpleNamespace(
+        result=result, delivery=types.SimpleNamespace(pieces_empty=True)
+    )
+    resolution = types.SimpleNamespace(final=False)
+    runtime = types.SimpleNamespace(stderr=lambda: "")
+    tf._legacy_done(request, ports, snapshot, resolution, runtime)
+    assert calls and calls[-1][0] == "error"
+
+
+def test_sse_committed_not_proceed_emits_error_and_done(monkeypatch):
+    monkeypatch.setenv("AGY_HONEST_TERMINATION_V2", "1")
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "bridges/agy-bridge"))
+    sse = _require("agy_runtime.sse_body_runner", "_SseBodyRunner")
+    emitted = []
+    runner = _FakeRunner(emitted)
+    sse._SseBodyRunner.finish(runner, {})
+    assert any("[DONE]" in payload for payload in emitted)
+    assert any(payload.startswith("error:") for payload in emitted)
+
+
+def test_sqlite_progress_probe_composite_liveness(monkeypatch):
+    monkeypatch.setenv("AGY_HONEST_TERMINATION_V2", "1")
+    fsm = _require("core.stream_termination_fsm", "is_stream_alive")
+    config = fsm.TerminationPolicyConfig(enabled=True, sqlite_progress_grace_s=60.0)
+    alive, source = fsm.is_stream_alive(1000.0, 800.0, 990.0, config)
+    assert alive is True
+    assert source == "sqlite_progress_active"
+    dead, dead_source = fsm.is_stream_alive(1000.0, 800.0, 800.0, config)
+    assert dead is False
+    assert dead_source == "idle_timeout"

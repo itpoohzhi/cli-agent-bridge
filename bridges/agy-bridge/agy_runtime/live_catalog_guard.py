@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from agy_runtime.capability_guard import capability_policy_v2_enabled
 from core.agy_catalog_probe import (
     EFFORT_SUFFIXES,
     AgyCatalogProbe,
@@ -81,6 +82,17 @@ def admit_agy_request(
 ) -> CatalogAdmission:
     """Validate availability and resolve effort against the observed scope."""
     obs = probe.get(scope)
+    if capability_policy_v2_enabled() and (
+        obs.status != "ok" or model_id not in obs.efforts_by_model
+    ):
+        stale = probe.get_stale_observation(scope)
+        if stale is not None and static_policy:
+            efforts = stale.efforts_by_model.get(model_id)
+            policy = _live_policy(efforts, static_policy) if efforts else static_policy
+            return _resolve_admission(
+                requested_effort, policy, "stale",
+                "live_catalog" if efforts else "static_policy",
+            )
     if obs.status != "ok":
         return _resolve_admission(
             requested_effort, static_policy, obs.status, "static_policy"
