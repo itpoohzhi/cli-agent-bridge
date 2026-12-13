@@ -173,6 +173,7 @@ def test_missing_or_untrusted_identity_cannot_retry(enabled: Path, operation: st
 
 def test_transport_gate_uses_ledger_across_four_attempts(enabled: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     route, calls = make_route(), []
+    monkeypatch.setattr(facade, 'selected_route_allowed', lambda _: True)
     monkeypatch.setattr(facade, '_selected', lambda r, spec: (r, None))
     monkeypatch.setattr(facade._pem, 'apply_attempt_effort_map', lambda r, a, body: (r, body))
     def execute(_r: Any, _adapter: Any, _body: Any, _spec: Any) -> None:
@@ -189,6 +190,35 @@ def test_transport_gate_uses_ledger_across_four_attempts(enabled: Path, monkeypa
             facade._attempt(route, RouteSpec('b', 'b', 100, 0), None, RouteAttempt(1, 1, lambda: 0))
     assert calls == [1, 2, 3, 4]
     assert _state(enabled) == (OperationState.UNCOMMITTED, 4)
+
+
+@pytest.mark.parametrize('credential_overlay', [False, True])
+def test_disallowed_dispatch_never_admits_or_publishes(
+    enabled: Path, monkeypatch: pytest.MonkeyPatch, credential_overlay: bool,
+) -> None:
+    route = make_route()
+    adapter = SimpleNamespace()
+    route.host = SimpleNamespace(PassthroughAdapter=SimpleNamespace)
+    monkeypatch.setattr(facade, '_selected', lambda r, spec: (r, adapter))
+    monkeypatch.setattr(facade._pem, 'apply_attempt_effort_map', lambda r, a, body: (r, body))
+    monkeypatch.setattr(facade, 'selected_route_allowed', lambda _: False)
+    def upstream(*_args: object) -> None:
+        pytest.fail('disallowed route reached upstream')
+    def dispatch(selected: Any, body: Any) -> None:
+        if facade.selected_route_allowed(selected):
+            upstream(selected, body)
+    monkeypatch.setattr(facade, '_passthrough', upstream)
+    monkeypatch.setattr(facade, 'dispatch_route', dispatch)
+    with ledger_request_scope(route):
+        reservation = facade._begin_retry_request(RetryBudgetConfig(), 4)
+        assert isinstance(reservation, LedgerRetryReservation)
+        spec = SimpleNamespace(credential_ref='credential' if credential_overlay else None)
+        facade._attempt(route, spec, None, RouteAttempt(1, 1, lambda: 0))
+        with sqlite3.connect(enabled) as conn:
+            assert conn.execute('SELECT state FROM operations').fetchall() == []
+        assert reservation.decision.state == OperationState.NEW
+        assert not reservation.active and not reservation.published
+        assert route.handler._transport_attempt is None
 
 
 @pytest.mark.parametrize('status', [401, 403, 413, 429])
@@ -213,6 +243,7 @@ def test_unknown_terminal_values_use_safe_fallback() -> None:
 
 def test_real_dispatch_owner_caps_transport_and_emits_denial(enabled: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from core import request_retry_dispatch as dispatch
+    monkeypatch.setattr(facade, 'selected_route_allowed', lambda _: True)
     import json
     route, calls, wire, telemetry = make_route(), [], [], []
     route.request, route.alias_effort, route.model = {}, None, {'backend': 'a'}

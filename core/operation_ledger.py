@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import sqlite3
 import time
 import threading
@@ -83,7 +84,8 @@ def get_process_ledger(path: Path | None = None) -> DurableOperationLedger:
         ledger = _PROCESS_LEDGERS.get(key)
         if ledger is None or ledger.owner_pid != os.getpid():
             ledger = DurableOperationLedger(selected)
-            _PROCESS_LEDGERS[key] = ledger
+            if ledger.available:
+                _PROCESS_LEDGERS[key] = ledger
         return ledger
 
 
@@ -113,6 +115,7 @@ class DurableOperationLedger:
     def _connect(self) -> sqlite3.Connection:
         if self.config is None:
             raise sqlite3.OperationalError('invalid ledger configuration')
+        self._secure_sidecars()
         conn = sqlite3.connect(self.path, timeout=self.config.busy_timeout_ms / 1000)
         try:
             conn.row_factory = sqlite3.Row
@@ -141,17 +144,21 @@ class DurableOperationLedger:
     def _secure_directory(self) -> None:
         parent = self.path.parent
         parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if parent.is_symlink():
-            raise OSError('symlink ledger directory')
+        if parent.is_symlink() or not stat.S_ISDIR(os.lstat(parent).st_mode):
+            raise OSError('unsafe ledger directory')
         os.chmod(parent, 0o700)
         if os.stat(parent).st_mode & 0o022:
             raise OSError('unsafe ledger directory permissions')
 
     def _secure_sidecars(self) -> None:
         for suffix in ('-wal', '-shm'):
-            path = Path(str(self.path) + suffix)
-            if path.exists():
-                os.chmod(path, 0o600)
+            fd = os.open(str(self.path) + suffix, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError('non-regular ledger sidecar')
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
 
     def _stale_owner(self, pid: int, token: str) -> bool:
         if pid == self.owner_pid:

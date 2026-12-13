@@ -190,6 +190,8 @@ def _attempt(route: Any, spec: Any, body: Any, attempt: RouteAttempt) -> None:
     selected, body = _pem.apply_attempt_effort_map(selected, adapter, body)
     begin_attempt(route.handler, attempt)
     try:
+        if not selected_route_allowed(selected):
+            return
         with ledger_attempt_scope():
             _dispatch_attempt(selected, adapter, body, spec)
     finally:
@@ -198,8 +200,7 @@ def _attempt(route: Any, spec: Any, body: Any, attempt: RouteAttempt) -> None:
 def _dispatch_attempt(selected: Any, adapter: Any, body: Any, spec: Any) -> None:
     if isinstance(adapter, selected.host.PassthroughAdapter) and spec.credential_ref is not None:
         # Только credential overlay требует локального adapter; реестр не меняется.
-        if selected_route_allowed(selected):
-            _passthrough(selected, adapter, body)
+        _passthrough(selected, adapter, body)
     else:
         dispatch_route(selected, body)
 

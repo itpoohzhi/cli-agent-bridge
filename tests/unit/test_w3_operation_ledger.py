@@ -6,6 +6,7 @@ from core.operation_ledger import AttemptOptions, DurableOperationLedger, Operat
 
 
 import sqlite3
+import os
 import subprocess
 import sys
 import time
@@ -237,10 +238,82 @@ def test_symlink_parent_is_refused(tmp_path: Path) -> None:
     """W3 #5: an indirect ledger directory must fail closed."""
     target = tmp_path / 'target'
     target.mkdir()
+    target.chmod(0o750)
     link = tmp_path / 'link'
     link.symlink_to(target, target_is_directory=True)
     assert not DurableOperationLedger(link / 'ledger').available
     assert not (target / 'ledger').exists()
+    assert target.stat().st_mode & 0o777 == 0o750
+
+
+@pytest.mark.parametrize('error_type', [sqlite3.OperationalError, OSError])
+def test_process_cache_recovers_after_initialization_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_type: type[Exception],
+) -> None:
+    from core.operation_ledger import get_process_ledger
+    path = tmp_path / 'ledger'
+    def unavailable(_self: DurableOperationLedger) -> None:
+        raise error_type('temporary initialization failure')
+    with monkeypatch.context() as patch:
+        patch.setattr(DurableOperationLedger, '_initialize', unavailable)
+        failed = get_process_ledger(path)
+        assert not failed.available
+        assert failed.begin_attempt('op', 'r', 'h').reason_code == 'RETRY_LEDGER_UNAVAILABLE'
+    recovered = get_process_ledger(path)
+    assert recovered is not failed and recovered.available
+    assert recovered.begin_attempt('op', 'r', 'h').allowed
+    assert get_process_ledger(path) is recovered
+
+
+@pytest.mark.parametrize('suffix', ['-wal', '-shm'])
+@pytest.mark.parametrize('after_init', [False, True])
+def test_symlink_sidecars_fail_closed_without_touching_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str, after_init: bool,
+) -> None:
+    path = tmp_path / 'ledger'
+    ledger = DurableOperationLedger(path) if after_init else None
+    target = tmp_path / 'target'
+    _ = target.write_bytes(b'untouched target')
+    target.chmod(0o640)
+    before = target.stat()
+    sidecar = Path(str(path) + suffix)
+    sidecar.unlink(missing_ok=True)
+    sidecar.symlink_to(target)
+    def forbidden_connect(*_args: object, **_kwargs: object) -> sqlite3.Connection:
+        pytest.fail('SQLite opened before sidecar validation')
+    monkeypatch.setattr(sqlite3, 'connect', forbidden_connect)
+    if ledger is None:
+        ledger = DurableOperationLedger(path)
+        assert not ledger.available
+    decision = ledger.begin_attempt('op', 'r', 'h')
+    assert not decision.allowed and decision.reason_code == 'RETRY_LEDGER_UNAVAILABLE'
+    assert sidecar.is_symlink()
+    after = target.stat()
+    assert (after.st_mode, after.st_size, after.st_mtime_ns, after.st_ctime_ns) == (
+        before.st_mode, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+    assert target.read_bytes() == b'untouched target'
+
+
+def test_dynamic_ledger_rollback_drill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dynamic = tmp_path / 'dynamic_config.json'
+    _ = dynamic.write_text('{"BRIDGE_DURABLE_RETRY_LEDGER": true}')
+    monkeypatch.setenv('BRIDGE_DYNAMIC_CONFIG_PATH', str(dynamic))
+    monkeypatch.setenv('BRIDGE_DURABLE_RETRY_LEDGER', '1')
+    assert durable_retry_ledger_enabled() is True
+    ledger = DurableOperationLedger(tmp_path / 'ledger')
+    assert ledger.begin_attempt('rollback', 'r', 'h').allowed
+    assert ledger.mark_uncommitted_failure('rollback', 'r')
+    old_mtime = dynamic.stat().st_mtime_ns
+    started = time.monotonic()
+    _ = dynamic.write_text('{"BRIDGE_DURABLE_RETRY_LEDGER": false}')
+    os.utime(dynamic, ns=(old_mtime + 1_000_000_000, old_mtime + 1_000_000_000))
+    while durable_retry_ledger_enabled() and time.monotonic() - started < 2.0:
+        time.sleep(0.01)
+    assert durable_retry_ledger_enabled() is False
+    assert time.monotonic() - started < 2.0
+    assert ledger.path.is_file()
+    with sqlite3.connect(ledger.path) as conn:
+        assert conn.execute('SELECT state, attempts FROM operations').fetchall() == [('UNCOMMITTED', 1)]
 
 
 def test_process_cache_is_thread_safe_and_path_scoped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
