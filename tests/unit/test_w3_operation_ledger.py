@@ -49,7 +49,7 @@ def test_success_at_each_allowed_attempt(tmp_path: Path, success_attempt: int) -
     ('op', AttemptOptions(100, True), 10),
     ('op', AttemptOptions(10, False), 1),
     ('', AttemptOptions(10, True), 1),
-    ('op', AttemptOptions(0, True), 0),
+    ('op', AttemptOptions(0, True), 1),
     ('op', AttemptOptions(-1, True), 1),
 ])
 def test_caps(tmp_path: Path, operation: str, options: AttemptOptions, cap: int) -> None:
@@ -177,21 +177,56 @@ def test_env_caps_and_invalid_ttl_fail_closed(tmp_path: Path, monkeypatch: pytes
 
 
 @pytest.mark.parametrize(('operation', 'trusted'), [('op', False), ('', True), ('op', True)])
-@pytest.mark.parametrize('mismatch', [False, True])
-def test_refusal_does_not_poison_operation(tmp_path: Path, operation: str, trusted: bool, mismatch: bool) -> None:
-    """W3 #2: invalid hash and zero budget refuse without persisting an operation."""
+def test_refusal_does_not_poison_operation(tmp_path: Path, operation: str, trusted: bool) -> None:
+    """W3 #2: invalid hash refuses without persisting an operation."""
     from core.malformed_tool_policy import extract_retry_context
-    headers = {'X-Bridge-Retry-Budget': '0'}
-    if mismatch:
-        headers['X-Bridge-Request-Hash'] = 'wrong'
+    headers = {'X-Bridge-Retry-Budget': '0', 'X-Bridge-Request-Hash': 'wrong'}
     context = extract_retry_context(headers, b'body', trusted)
     ledger = DurableOperationLedger(tmp_path / 'ledger')
     decision = ledger.begin_attempt(operation, 'r', context.body_sha256, context.options)
     assert not decision.allowed
-    assert decision.reason_code == ('UPSTREAM_PERMANENT' if mismatch else 'RETRY_BUDGET_EXHAUSTED')
+    assert decision.reason_code == 'UPSTREAM_PERMANENT'
     with sqlite3.connect(ledger.path) as conn:
         assert conn.execute('SELECT count(*) FROM operations').fetchone()[0] == 0
     assert ledger.begin_attempt(operation, 'r', context.body_sha256, TRUSTED).allowed
+
+
+@pytest.mark.parametrize(('operation', 'trusted'), [('op', False), ('', True), ('op', True), ('', False)])
+@pytest.mark.parametrize('published', [False, True])
+def test_zero_retry_budget_allows_one_primary_attempt_and_zero_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str, trusted: bool, published: bool,
+) -> None:
+    from types import SimpleNamespace
+    from core.malformed_tool_policy import extract_retry_context
+    from core.request_retry_budget import LedgerRetryReservation, begin_ledger_request, ledger_request_scope
+
+    headers = {'X-Bridge-Operation-Id': operation, 'X-Bridge-Retry-Budget': '0'}
+    context = extract_retry_context(headers, b'body', trusted)
+    ledger = DurableOperationLedger(tmp_path / 'ledger')
+    first = ledger.begin_attempt(operation, 'r', context.body_sha256, context.options)
+    assert (first.allowed, first.attempt, first.max_attempts) == (True, 1, 1)
+    if published:
+        assert ledger.mark_publish_intent(operation, 'r')
+        assert ledger.mark_published(operation, 'r')
+    else:
+        assert ledger.mark_uncommitted_failure(operation, 'r', permanent=False)
+    second = ledger.begin_attempt(operation, 'r', context.body_sha256, context.options)
+    assert not second.allowed
+    assert second.reason_code == ('OPERATION_ALREADY_COMMITTED' if published else 'RETRY_BUDGET_EXHAUSTED')
+
+    monkeypatch.setenv('BRIDGE_DYNAMIC_CONFIG_PATH', str(tmp_path / 'dynamic.json'))
+    monkeypatch.setenv('BRIDGE_DURABLE_RETRY_LEDGER', '1')
+    monkeypatch.setenv('BRIDGE_OPERATION_LEDGER_PATH', str(tmp_path / 'reservation'))
+    route = SimpleNamespace(handler=SimpleNamespace(headers=headers, path='/chat'), model_id='model',
+                            ingress=SimpleNamespace(raw=b'body', hub_auth_ok=trusted))
+    with ledger_request_scope(route):
+        reservation = begin_ledger_request()
+        assert isinstance(reservation, LedgerRetryReservation)
+        assert reservation.max_total_attempts == 1
+        assert reservation.reserved == 0
+        with reservation.execution():
+            assert not reservation.consume()
+        assert not reservation.consume()
 
 
 def test_foreign_live_process_is_not_recovered(tmp_path: Path) -> None:
