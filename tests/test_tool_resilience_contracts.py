@@ -193,6 +193,9 @@ def test_rescue_unquoted_arg_kv_valid_and_invalid() -> None:
     assert res_unknown.rescued_keys == ()
     with pytest.raises(ValueError):
         loads_tolerant_json(unknown_raw, json_repair_enabled=True, allowed_arg_keys=_KV_ALLOWED)
+    mixed_rogue = '{"name":"read","arguments":{"rogue":1,offset=0}}'
+    res_mixed = rescue_unquoted_arg_kv(mixed_rogue, allowed_arg_keys=_KV_ALLOWED)
+    assert res_mixed.rescued is False and res_mixed.text is None and res_mixed.rescued_keys == ()
 
     for invalid_raw in ("", "plain prose without equals", '{"a": 1}'):
         res_bad = rescue_unquoted_arg_kv(invalid_raw, allowed_arg_keys=_KV_ALLOWED)

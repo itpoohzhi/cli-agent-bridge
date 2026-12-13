@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
+import re
 from typing import Protocol
 
 from core.log_redaction import redact_log_text
@@ -42,27 +43,32 @@ class LimitErrorLike(Protocol):
     limit: int
 
 
-# Правила классификации HTTP 502 по приоритету: маркеры, класс ошибки и суффикс сообщения.
-_TAXONOMY_RULES: tuple[tuple[tuple[str, ...], ToolTurnErrorKind, str], ...] = (
+_UNAUTHORIZED_RE = re.compile(
+    r"\b(?:unauthorized_tool|unauthorized tool|disallowed tool|unknown tool)\b"
+)
+_STALLED_RE = re.compile(r"\b(?:stalled|stall_timeout|stalled_tool_call)\b")
+_TRUNCATED_RE = re.compile(
+    r"\b(?:unclosed tool_call|truncated|truncated_tool_call|eof)\b"
+)
+_REPETITION_LOOP_RE = re.compile(r"\bupstream_repetition_loop\b")
+_EXPLICIT_COMPAT_RE = re.compile(r"\b(?:truncated_tool_call|malformed_json)\b")
+
+# Правила классификации HTTP 502 по приоритету: regex-паттерн, класс ошибки и суффикс.
+_TAXONOMY_RULES: tuple[tuple[re.Pattern[str], ToolTurnErrorKind, str], ...] = (
     (
-        ("stalled", "stall_timeout", "stalled_tool_call"),
+        _UNAUTHORIZED_RE,
+        ToolTurnErrorKind.UNAUTHORIZED_TOOL,
+        "emitted an unauthorized tool call",
+    ),
+    (
+        _STALLED_RE,
         ToolTurnErrorKind.STALLED_TOOL_CALL,
         "tool call stalled before completion",
     ),
     (
-        ("unclosed tool_call", "truncated", "truncated_tool_call", "eof"),
+        _TRUNCATED_RE,
         ToolTurnErrorKind.TRUNCATED_TOOL_CALL,
         "emitted a truncated tool call",
-    ),
-    (
-        (
-            "unauthorized tool",
-            "disallowed tool",
-            "unknown tool",
-            "unauthorized_tool",
-        ),
-        ToolTurnErrorKind.UNAUTHORIZED_TOOL,
-        "emitted an unauthorized tool call",
     ),
 )
 
@@ -81,10 +87,10 @@ def _error_prefix(error_text: str) -> str:
 
 
 def _match_taxonomy_rule(error_text: str) -> tuple[ToolTurnErrorKind, str]:
-    """Подбирает класс ошибки 502 и суффикс сообщения по маркерам текста."""
+    """Подбирает класс ошибки 502 и суффикс сообщения по regex-маркерам текста."""
     text = _error_prefix(error_text).lower()
-    for markers, kind, suffix in _TAXONOMY_RULES:
-        if any(marker in text for marker in markers):
+    for pattern, kind, suffix in _TAXONOMY_RULES:
+        if pattern.search(text):
             return kind, suffix
     return ToolTurnErrorKind.MALFORMED_JSON, "emitted a malformed tool call"
 
@@ -115,7 +121,7 @@ def _resolve_compat_spec(
 ) -> ToolTurnErrorSpec:
     """Сохраняет 100% совместимость с legacy тестами для unclosed tool_call."""
     text = _error_prefix(error_text).lower()
-    explicit = "truncated_tool_call" in text or "malformed_json" in text
+    explicit = _EXPLICIT_COMPAT_RE.search(text) is not None
     if tax.kind in (
         ToolTurnErrorKind.STALLED_TOOL_CALL,
         ToolTurnErrorKind.UNAUTHORIZED_TOOL,
@@ -157,7 +163,10 @@ def _classify_loop(
 ) -> ToolTurnErrorSpec | None:
     """Обрабатывает цикл повторений, если он обнаружен."""
     prefix = _error_prefix(error_text).lower()
-    if not is_loop and ToolTurnErrorKind.REPETITION_LOOP.value not in prefix:
+    if not is_loop and (
+        _UNAUTHORIZED_RE.search(prefix) is not None
+        or _REPETITION_LOOP_RE.search(prefix) is None
+    ):
         return None
     return ToolTurnErrorSpec(
         ToolTurnErrorKind.REPETITION_LOOP,

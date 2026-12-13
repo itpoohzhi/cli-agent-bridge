@@ -21,7 +21,7 @@ from core.stream_resilience_policy import can_safely_replay_turn, is_present, is
 from core.stream_resilience_runtime import MidstreamReplayOrchestrator
 from core.runtime_env import flag_enabled
 from core.sse_terminal_contract import terminal_contract_enabled
-from agy_runtime.stream_delivery_fsm import DeliveryEvent, DeliveryEventKind, TurnSummaryMetrics, can_retry_after_failure, canonical_trace_key, format_turn_summary, initial_delivery_state, mark_sent, next_retry_epoch, step_delivery
+from agy_runtime.stream_delivery_fsm import DeliveryEvent, DeliveryEventKind, DeliveryPhase, TurnSummaryMetrics, can_retry_after_failure, canonical_trace_key, format_turn_summary, initial_delivery_state, is_precommit_hold_exceeded, mark_sent, next_retry_epoch, step_delivery
 _attempt_scope = threading.local()
 def current_attempt_index() -> int:
     return getattr(_attempt_scope, "index", -1)
@@ -63,9 +63,12 @@ class _SseBodyRunner:
         if getattr(self, "_direct_finalize", False):
             return self._deliver_direct(wire_val, channel)
         if getattr(self, "progressive", False):
+            now_ms = self.time.monotonic() * 1000
+            if not self._enforce_precommit_hold(now_ms):
+                return False
             kind = dict(tool_calls=DeliveryEventKind.TOOL_CALLS, reasoning_content=DeliveryEventKind.REASONING).get(channel, DeliveryEventKind.CONTENT)
             deliverable = bool(payload) if channel == "tool_calls" else bool(value.strip())
-            self.delivery_fsm, actions = step_delivery(self.delivery_fsm, DeliveryEvent(epoch=self.delivery_fsm.epoch, seq=self._delivery_seq, kind=kind, channel=channel, payload=value, deliverable=deliverable))
+            self.delivery_fsm, actions = step_delivery(self.delivery_fsm, DeliveryEvent(epoch=self.delivery_fsm.epoch, seq=self._delivery_seq, kind=kind, channel=channel, payload=value, deliverable=deliverable, now_ms=now_ms))
             act = actions[0].kind if actions else "drop_stale"
             if act in ("flush_and_emit", "emit"):
                 ok = (act != "flush_and_emit" or self._flush_precommit()) and self._deliver_direct(wire_val, channel)
@@ -77,6 +80,14 @@ class _SseBodyRunner:
                 return False
         self.s.buffer.stage_fragment(value, channel)
         return self.s.commit()
+    def _enforce_precommit_hold(self, now_ms: float) -> bool:
+        if not is_precommit_hold_exceeded(self.delivery_fsm, now_ms):
+            return True
+        if not self._flush_precommit():
+            return False
+        if self.delivery_fsm.phase is DeliveryPhase.PRECOMMIT:
+            self._mark_wire_sent()
+        return self._drain_traces()
     def _mark_wire_sent(self) -> None:
         self.delivery_fsm, self._delivery_seq = mark_sent(self.delivery_fsm, self._delivery_seq), self._delivery_seq + 1
         self._ttft_ms = (self.time.monotonic() - self._turn_started_at) * 1000 if self._ttft_ms is None else self._ttft_ms
@@ -117,9 +128,12 @@ class _SseBodyRunner:
         if all((self.buffering, forward)):
             self.collector.on_record(dict(event, tool_name=event.get("tool_name", event.get("name")), type=event.get("type", "tool_result")))
         if getattr(self, "progressive", False):
+            now_ms = self.time.monotonic() * 1000
+            if not self._enforce_precommit_hold(now_ms):
+                return False
             if not forward:
                 return True
-            self.delivery_fsm, actions = step_delivery(self.delivery_fsm, DeliveryEvent(epoch=self.delivery_fsm.epoch, seq=self._delivery_seq, kind=DeliveryEventKind.TOOL_TRACE, channel="tool_trace", payload=""))
+            self.delivery_fsm, actions = step_delivery(self.delivery_fsm, DeliveryEvent(epoch=self.delivery_fsm.epoch, seq=self._delivery_seq, kind=DeliveryEventKind.TOOL_TRACE, channel="tool_trace", payload="", now_ms=now_ms))
             act = actions[0].kind if actions else "drop_stale"
             if act == "emit":
                 return not self.expired() and not self.cancelled() and self.s.on_tool_trace(event)
@@ -230,8 +244,13 @@ class _SseBodyRunner:
     def drain(self) -> bool:
         s = self.s
         if is_present(s.tool_turn):
-            s.tool_turn.finish()
-            if s.tool_turn.error:
+            settle_fn = getattr(s.tool_turn, "settle_decision", None)
+            dec = settle_fn() if callable(settle_fn) else None
+            if dec is None or getattr(dec, "dispatch_allowed", True):
+                s.tool_turn.finish()
+                if not s.tool_turn.error and callable(settle_fn) and getattr(dec, "action", "") != "forced_stop":
+                    dec = settle_fn(proc_exited=True, result_received=True)
+            if s.tool_turn.error or (dec is not None and not getattr(dec, "dispatch_allowed", True)):
                 s.buffer.rollback_uncommitted()
                 return True
         callbacks, pending, ok = dict(content=s.on_text, reasoning_content=s.on_reasoning), normalize_staged_fragments(s.buffer.commit_fragments()), True

@@ -87,8 +87,8 @@ def test_settle_stalled_open_call_fail_closed_vs_legacy() -> None:
     assert fc.error_message
 
     legacy = evaluate_tool_turn_settle(state, cfg)
-    assert (legacy.action, legacy.error_kind) == ("forced_stop", "stalled_tool_call")
-    assert legacy.should_stop and legacy.tool_turn_stop and not legacy.dispatch_allowed
+    assert (legacy.action, legacy.error_kind) == ("forced_stop", "")
+    assert legacy.should_stop and legacy.tool_turn_stop and legacy.dispatch_allowed
 
 
 def test_settle_continue_and_idempotency() -> None:
@@ -199,63 +199,67 @@ def test_taxonomy_redacts_canary_secrets() -> None:
     """Секретные токены и Bearer-канарейки редактируются в detail и message."""
     secret_sk = "sk-test-secret-token-1234567890abcdef"
     secret_bearer = "top-secret-canary-token-xyz123456"
-    error_text = (
-        f"malformed json with Authorization: Bearer {secret_bearer} "
-        f"and api_key={secret_sk}"
-    )
+    error_text = f"malformed json with Authorization: Bearer {secret_bearer} and api_key={secret_sk}"
     spec = classify_tool_turn_taxonomy(error_text, provider_label="agy")
     body = build_tool_turn_error_body(error_text, provider_label="agy")
     detail, message = body["detail"], body["message"]
     assert isinstance(detail, str) and isinstance(message, str)
     for text in (spec.detail, spec.message, detail, message):
         assert secret_sk not in text and secret_bearer not in text
-
-    custom = classify_tool_turn_taxonomy(
-        "malformed json CUSTOM_CANARY_999",
-        redact_fn=lambda s: s.replace("CUSTOM_CANARY_999", "[MASKED]"),
-    )
+    custom = classify_tool_turn_taxonomy("malformed json CUSTOM_CANARY_999", redact_fn=lambda s: s.replace("CUSTOM_CANARY_999", "[MASKED]"))
     assert "CUSTOM_CANARY_999" not in custom.detail and "[MASKED]" in custom.detail
-    from core.tool_turn_taxonomy import classify_tool_turn_error
-
     spoofed = (
         'malformed tool_call block raw={"cmd":"cat <<EOF; stalled; '
         'unauthorized tool; truncated_tool_call; upstream_repetition_loop"}'
     )
-    noisy = classify_tool_turn_taxonomy(spoofed)
-    assert noisy.kind == ToolTurnErrorKind.MALFORMED_JSON
-    err = classify_tool_turn_error(spoofed)
-    assert err.kind == ToolTurnErrorKind.PARSE_ERROR
-    import pytest as _pytest
+    assert classify_tool_turn_taxonomy(spoofed).kind == ToolTurnErrorKind.MALFORMED_JSON
+    assert classify_tool_turn_error(spoofed).kind == ToolTurnErrorKind.PARSE_ERROR
     from core.tool_emulation import LiveParserError, StreamNormalizer, TOOL_CALL_OPEN
 
     norm = StreamNormalizer()
     _ = list(norm.feed(TOOL_CALL_OPEN) or ())
-    with _pytest.raises(LiveParserError):
+    with pytest.raises(LiveParserError):
         for _ in range(256):
             _ = list(norm.feed("x" * 65536) or ())
+
+
+def test_taxonomy_word_boundaries_and_unauthorized_priority() -> None:
+    """Word-boundary regex не путает oneOf/geofence и приоритизирует unauthorized."""
+    assert classify_tool_turn_taxonomy("schema error: oneOf failed").kind is ToolTurnErrorKind.MALFORMED_JSON
+    assert classify_tool_turn_taxonomy("unknown tool: geofence_lookup").kind is ToolTurnErrorKind.UNAUTHORIZED_TOOL
+    assert classify_tool_turn_error("unauthorized tool: check_stalled_jobs").kind is ToolTurnErrorKind.UNAUTHORIZED_TOOL
+    assert classify_tool_turn_error("unknown tool: upstream_repetition_loop").kind is ToolTurnErrorKind.UNAUTHORIZED_TOOL
+
+
+def test_settle_decision_forced_stop_and_stall_error_invariants() -> None:
+    """Инвариант: forced_stop допускает dispatch без error_kind; stall_error блокирует."""
+    base = dict(now=50.0, calls_closed_ts=1.0, last_chunk_ts=1.0, last_open_chunk_ts=1.0, has_error=False, cap_cutoff=False, proc_exited=False, result_received=False, post_call_suppressed=False)
+    states = [
+        ToolTurnSettleState(**{**base, "has_calls": True, "has_open_tool_call": True}),
+        ToolTurnSettleState(**{**base, "has_calls": False, "has_open_tool_call": True}),
+        ToolTurnSettleState(**{**base, "has_calls": True, "has_open_tool_call": True, "proc_exited": True}),
+        ToolTurnSettleState(**{**base, "has_calls": True, "has_open_tool_call": False}),
+        ToolTurnSettleState(**{**base, "has_calls": True, "has_open_tool_call": False, "has_error": True}),
+    ]
+    assert evaluate_tool_turn_settle(states[0], ToolTurnSettleConfig(fail_closed_open_call=False)).action == "forced_stop"
+    assert evaluate_tool_turn_settle(states[0], ToolTurnSettleConfig(fail_closed_open_call=True)).action == "stall_error"
+    for cfg in (ToolTurnSettleConfig(fail_closed_open_call=False), ToolTurnSettleConfig(fail_closed_open_call=True)):
+        for st in states:
+            for dec in (evaluate_tool_turn_settle(st, cfg), evaluate_tool_turn_settle_fail_closed(st, cfg)):
+                assert dec.action != "forced_stop" or (dec.dispatch_allowed and dec.error_kind == "")
+                assert dec.action != "stall_error" or (not dec.dispatch_allowed and dec.error_kind and dec.error_message)
 
 
 def test_stream_delivery_fsm_precommit_hold_boundaries() -> None:
     """Граница precommit hold активна в PRECOMMIT и отключена в LIVE/LEGACY."""
     fsm = _load_stream_delivery_fsm()
-    state = fsm.initial_delivery_state(
-        progressive=True, precommit_started_ms=1000.0, max_precommit_hold_ms=15000.0
-    )
+    state = fsm.initial_delivery_state(progressive=True, precommit_started_ms=1000.0, max_precommit_hold_ms=15000.0)
     assert state.phase == fsm.DeliveryPhase.PRECOMMIT
     assert fsm.is_precommit_hold_exceeded(state, 15999.0) is False
     assert fsm.is_precommit_hold_exceeded(state, 16000.0) is True
-
-    live = fsm.DeliveryState(
-        progressive=True,
-        phase=fsm.DeliveryPhase.LIVE,
-        precommit_started_ms=1000.0,
-        max_precommit_hold_ms=15000.0,
-    )
+    live = fsm.DeliveryState(progressive=True, phase=fsm.DeliveryPhase.LIVE, precommit_started_ms=1000.0, max_precommit_hold_ms=15000.0)
     assert fsm.is_precommit_hold_exceeded(live, 99999.0) is False
-
-    legacy = fsm.initial_delivery_state(
-        progressive=False, precommit_started_ms=1000.0, max_precommit_hold_ms=15000.0
-    )
+    legacy = fsm.initial_delivery_state(progressive=False, precommit_started_ms=1000.0, max_precommit_hold_ms=15000.0)
     assert legacy.phase == fsm.DeliveryPhase.LEGACY_BUFFERED
     assert fsm.is_precommit_hold_exceeded(legacy, 99999.0) is False
 
@@ -263,9 +267,7 @@ def test_stream_delivery_fsm_precommit_hold_boundaries() -> None:
 def test_stream_delivery_fsm_reasoning_zero_ms_and_stale_epoch() -> None:
     """REASONING даёт flush_and_emit (0ms hold), а старый epoch -> drop_stale."""
     fsm = _load_stream_delivery_fsm()
-    state = fsm.initial_delivery_state(
-        progressive=True, precommit_started_ms=1000.0, max_precommit_hold_ms=15000.0
-    )
+    state = fsm.initial_delivery_state(progressive=True, precommit_started_ms=1000.0, max_precommit_hold_ms=15000.0)
     ev = fsm.DeliveryEvent(
         epoch=state.epoch, seq=1, kind=fsm.DeliveryEventKind.REASONING,
         channel="reasoning", payload="thinking step", deliverable=True, now_ms=1000.0,
@@ -275,11 +277,7 @@ def test_stream_delivery_fsm_reasoning_zero_ms_and_stale_epoch() -> None:
     assert next_state.phase == fsm.DeliveryPhase.PRECOMMIT
     sent_state = fsm.mark_sent(next_state, 1)
     assert sent_state.phase == fsm.DeliveryPhase.LIVE and sent_state.wire_committed
-
-    epoch2 = fsm.DeliveryState(
-        progressive=True, phase=fsm.DeliveryPhase.PRECOMMIT, epoch=2,
-        precommit_started_ms=1000.0, max_precommit_hold_ms=15000.0,
-    )
+    epoch2 = fsm.DeliveryState(progressive=True, phase=fsm.DeliveryPhase.PRECOMMIT, epoch=2, precommit_started_ms=1000.0, max_precommit_hold_ms=15000.0)
     stale_ev = fsm.DeliveryEvent(
         epoch=1, seq=1, kind=fsm.DeliveryEventKind.REASONING,
         channel="reasoning", payload="stale chunk", deliverable=True, now_ms=1005.0,

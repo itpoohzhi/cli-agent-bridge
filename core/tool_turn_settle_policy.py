@@ -82,15 +82,14 @@ def _evaluate_open_call(
     stalled = (state.now - state.last_open_chunk_ts) >= config.stall_timeout_s
     if not stalled:
         return _CONTINUE
-    action: SettleAction = "stall_error"
+    if state.has_calls and not config.fail_closed_open_call:
+        return _FORCED_STOP
     msg = (
         "stalled_tool_call: tool call block stalled without progress for "
         f"{config.stall_timeout_s:g}s"
     )
-    if state.has_calls and not config.fail_closed_open_call:
-        action, msg = "forced_stop", ""
     return SettleDecision(
-        action, True, True, False, msg,
+        "stall_error", True, True, False, msg,
         error_kind="stalled_tool_call", dispatch_allowed=False,
     )
 
