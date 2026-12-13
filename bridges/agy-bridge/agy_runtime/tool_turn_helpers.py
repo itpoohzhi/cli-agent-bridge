@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, cast
 
 from core.continuity_anchor_policy import mint_bridge_call_id
+from core.sse_terminal_contract import TerminalReasonCode, terminal_contract_enabled
 from core.runtime_env import synthesize_required_bash_desc_enabled
 from core.tool_call_cap_policy import ToolCallCapDecision, evaluate_bytes_cap, evaluate_call_cap
 from core.tool_call_schema_policy import ToolCallLimitExceededError
@@ -113,6 +114,8 @@ def check_bytes_limit(
         turn._total_bytes += chunk_bytes
         return True
     _ = apply_cap_decision(turn, decision, log_fn)
+    if terminal_contract_enabled():
+        turn.terminal_reason = TerminalReasonCode.SSE_LIMIT_EXCEEDED
     return False
 
 
