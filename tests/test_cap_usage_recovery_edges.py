@@ -200,6 +200,7 @@ def test_recover_snapshot_short_circuit_never_reads_transcript():
     res_filled = cap_mod.recover_step_usage_snapshot(snap=filled_snap, cid="12345678", select_transcript_fn=must_not_read)
     assert res_filled is filled_snap
     assert res_filled.last_step_usage[0] == 3
+    assert cap_mod.recover_step_usage_snapshot("12345678", empty_snap, select_transcript_fn=must_not_read, max_tail_bytes=0) is empty_snap
 
 
 def test_recover_snapshot_finally_closes_real_fd(tmp_path, monkeypatch):
