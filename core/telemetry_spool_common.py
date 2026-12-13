@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -12,6 +13,7 @@ from typing import Any
 
 from core import defaults as D
 from core.runtime_env import DynamicFlagSource
+from core.telemetry_contracts import SegmentKey
 from core.telemetry_util import as_float, as_int
 
 _BRIDGES_FLAG = DynamicFlagSource("BRIDGE_TELEMETRY_BRIDGES", default=False)
@@ -36,8 +38,7 @@ def bridge_telemetry_enabled() -> bool:
 
 def sanitize_source(bridge_source: str) -> str:
     """Нормализовать имя источника суб-моста для безопасного имени файла сегмента."""
-    clean = _SAFE_RE.sub("_", bridge_source.strip()).strip("._")
-    return (clean or "bridge")[:32]
+    return (_SAFE_RE.sub("_", bridge_source.strip()).strip("._") or "bridge")[:32]
 
 
 def write_600(path: str, data: bytes, *, append: bool) -> None:
@@ -55,8 +56,26 @@ def list_segments(sdir: str) -> list[str]:
     except OSError:
         return []
     return sorted(
-        (n for n in names if n.startswith(SEG_PREFIX) and n.endswith(SEG_SUFFIX)),
-        key=segment_sort_key,
+        (n for n in names if n.startswith(SEG_PREFIX) and n.endswith(SEG_SUFFIX)), key=segment_sort_key
+    )
+
+
+def build_segment_key(spool_dir: str, rel_name: str) -> SegmentKey:
+    """Снимок identity сегмента и sha256 первого префикса <=4096 B (CLM-04)."""
+    path = os.path.join(spool_dir, rel_name)
+    st = os.stat(path)
+    ident = (st.st_dev, st.st_ino)
+    with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as fh:
+        first = fh.readline(4096)
+        opened = os.fstat(fh.fileno())
+    after = os.stat(path)
+    if (opened.st_dev, opened.st_ino) != ident or (after.st_dev, after.st_ino) != ident:
+        raise OSError("segment replaced while reading")
+    created_ns = getattr(st, "st_birthtime_ns", st.st_ctime_ns)
+    return SegmentKey(
+        f"{st.st_dev}:{st.st_ino}:{created_ns}",
+        hashlib.sha256(first).hexdigest(),
+        created_ns, st.st_ino, rel_name, st.st_dev,
     )
 
 
@@ -64,14 +83,8 @@ def parse_segment_meta(name: str) -> tuple[str, int, int] | None:
     """Разобрать `spool-<src>-<pid>-<gen>.ndjson` -> `(src, pid, gen)` или `None`."""
     if not (name.startswith(SEG_PREFIX) and name.endswith(SEG_SUFFIX)):
         return None
-    body = name[len(SEG_PREFIX) : -len(SEG_SUFFIX)]
-    parts = body.rsplit("-", 2)
-    if (
-        len(parts) != 3
-        or not parts[0]
-        or not parts[1].isdigit()
-        or not parts[2].isdigit()
-    ):
+    parts = name[len(SEG_PREFIX) : -len(SEG_SUFFIX)].rsplit("-", 2)
+    if len(parts) != 3 or not parts[0] or not all(p.isdigit() for p in parts[1:]):
         return None
     pid, gen = int(parts[1]), int(parts[2])
     return (parts[0], pid, gen) if 0 < pid <= _MAX_PID else None
@@ -80,26 +93,20 @@ def parse_segment_meta(name: str) -> tuple[str, int, int] | None:
 def segment_sort_key(name: str) -> tuple[int, str, int, int, str]:
     """Ключ сортировки сегментов с числовым порядком `(pid, gen)` (защита от `'10' < '9'`)."""
     meta = parse_segment_meta(name)
-    return (
-        (0, meta[0], meta[1], meta[2], name)
-        if meta is not None
-        else (1, "", 0, 0, name)
-    )
+    return (0, *meta, name) if meta is not None else (1, "", 0, 0, name)
 
 
 def is_pid_alive(pid: int) -> bool:
     """Проверить живость процесса через `os.kill(pid, 0)`; невалидный PID считается мёртвым."""
-    if pid <= 0 or pid > _MAX_PID:
+    if not (0 < pid <= _MAX_PID):
         return False
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
+        return True
     except PermissionError:
         return True
-    except (OSError, OverflowError, ValueError):
+    except (ProcessLookupError, OSError, OverflowError, ValueError):
         return False
-    return True
 
 
 def is_dead_segment(name: str) -> bool:
@@ -110,9 +117,7 @@ def is_dead_segment(name: str) -> bool:
 
 def count_source_segments(names: Sequence[str], src: str) -> int:
     """Число сегментов данного источника `src` в списке файлов спула."""
-    return sum(
-        1 for n in names if (m := parse_segment_meta(n)) is not None and m[0] == src
-    )
+    return sum(1 for n in names if (m := parse_segment_meta(n)) and m[0] == src)
 
 
 def read_ckpt_offsets(sdir: str) -> dict[str, SpoolOffset]:
@@ -146,15 +151,11 @@ def _prune_candidates(names: Sequence[str]) -> list[str]:
     return cands
 
 
-def _try_unlink_ingested(
-    sdir: str, name: str, offsets: dict[str, SpoolOffset], mutate: bool
-) -> bool:
+def _try_unlink_ingested(sdir: str, name: str, offsets: dict[str, SpoolOffset], mutate: bool) -> bool:
     path = os.path.join(sdir, name)
     try:
         st = os.stat(path)
-        ingested = offsets.get(name) == (st.st_ino, st.st_size)
-        empty_dead = st.st_size == 0 and is_dead_segment(name)
-        if not (ingested or empty_dead):
+        if offsets.get(name) != (st.st_ino, st.st_size) and not (st.st_size == 0 and is_dead_segment(name)):
             return False
         os.unlink(path)
         if mutate:
@@ -166,28 +167,20 @@ def _try_unlink_ingested(
         return False
 
 
-def prune_ingested_segments(
-    sdir: str, offsets: dict[str, SpoolOffset], *, mutate_offsets: bool
-) -> int:
+def prune_ingested_segments(sdir: str, offsets: dict[str, SpoolOffset], *, mutate_offsets: bool) -> int:
     """Удалить полностью вычитанные ротированные и dead-PID сегменты; вернуть число изменений."""
     names = list_segments(sdir)
-    changed = 0
-    for cand in _prune_candidates(names):
-        if _try_unlink_ingested(sdir, cand, offsets, mutate_offsets):
-            changed += 1
+    changed = sum(1 for c in _prune_candidates(names) if _try_unlink_ingested(sdir, c, offsets, mutate_offsets))
     if mutate_offsets:
         live_set = set(names)
-        for stale in [k for k in list(offsets) if k not in live_set]:
-            offsets.pop(stale, None)
+        for key in [k for k in offsets if k not in live_set]:
+            del offsets[key]
             changed += 1
     return changed
 
 
 def inspect_spool_dir(
-    sdir: str,
-    offsets: Mapping[str, SpoolOffset],
-    max_files: int,
-    source_cap: int,
+    sdir: str, offsets: Mapping[str, SpoolOffset], max_files: int, source_cap: int
 ) -> tuple[int, int, bool]:
     """Посчитать lag в байтах, число сегментов и признак overflow для каталога спула."""
     total, by_src = 0, dict[str, int]()
@@ -246,14 +239,11 @@ def _nonneg(o: Mapping[str, Any], key: str, env: str, d: int) -> int:
 
 
 def _nonneg_float(o: Mapping[str, Any], key: str, env: str, d: float) -> float:
-    raw = o[key] if key in o else D.get_env_float(env, d)
-    val = as_float(raw, d)
+    val = as_float(o[key] if key in o else D.get_env_float(env, d), d)
     return max(0.0, d if math.isnan(val) or math.isinf(val) else val)
 
 
-def resolve_spool_config(
-    cfg: Mapping[str, Any] | None = None, db_path: str | None = None
-) -> SpoolConfig:
+def resolve_spool_config(cfg: Mapping[str, Any] | None = None, db_path: str | None = None) -> SpoolConfig:
     o, p = cfg or {}, "BRIDGE_TELEMETRY_SPOOL_"
     en = o.get("spool_enabled")
     return SpoolConfig(
