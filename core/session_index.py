@@ -43,10 +43,10 @@ def _timestamp(value: object) -> float | None:
     return float(value) if math.isfinite(float(value)) else None
 
 def _event_fields(event: dict[str, object], session_id: str) -> tuple[str, int, float | None]:
-    keys = ("session_id", "sessionId", "sessionID")
+    keys = ("session_id", "sessionId", "sessionID", "id")
     value = next((v for k in keys if isinstance(v := event.get(k), str)
                   and re.fullmatch(r"[\w.:-]{1,128}", v)), session_id)
-    ts = next((ts for key in ("ts_epoch", "timestamp", "ts", "time", "created_at")
+    ts = next((ts for key in ("ts_epoch", "timestamp", "ts", "time", "created_at", "createdAt")
                if (ts := _timestamp(event.get(key))) is not None), None)
     return str(value), int(any(event.get(k) is True for k in ("is_error", "isError"))), ts
 
@@ -55,7 +55,7 @@ def _bump_counter(store: SessionIndexStore, name: str, amount: int = 1) -> None:
         setattr(store, name, getattr(store, name) + amount)
 
 def _aggregate(lines: Iterator[bytes], rel_path: str) -> tuple[str, int, int, float, float]:
-    session_id = os.path.basename(rel_path).removesuffix(".zst").removesuffix(".jsonl")
+    session_id = os.path.basename(rel_path).removesuffix(".zstd").removesuffix(".zst").removesuffix(".jsonl")
     count = errors = 0
     first = last = 0.0
     for line in lines:
@@ -145,7 +145,7 @@ class SessionIndexStore:
                 continue
             if stat.S_ISDIR(info.st_mode):
                 complete = self._walk(path, rel, seen) and complete
-            elif stat.S_ISREG(info.st_mode) and rel.endswith((".jsonl", ".jsonl.zst")):
+            elif stat.S_ISREG(info.st_mode) and rel.endswith((".jsonl", ".jsonl.zst", ".jsonl.zstd")):
                 seen.add(rel)
                 self._index_file(path, rel, info)
         return complete
@@ -168,7 +168,7 @@ class SessionIndexStore:
                 self._bump("error_count")
                 return
             try:
-                with self._stream(raw, rel_path.endswith(".zst")) as lines:
+                with self._stream(raw, rel_path.endswith((".zst", ".zstd"))) as lines:
                     values = _aggregate(lines, rel_path)
             except Exception:  # noqa: BLE001 - битый файл не останавливает обход
                 self._bump("error_count")

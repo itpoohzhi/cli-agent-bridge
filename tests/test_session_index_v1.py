@@ -65,13 +65,14 @@ def rows(db_path: str | Path) -> list[tuple[str, ...]]:
 
 
 class CountingDecompressor:
-    def __init__(self) -> None:
+    def __init__(self, payload: bytes = PAYLOAD) -> None:
         self.calls = 0
+        self._payload = payload
 
     def __call__(self, raw: BinaryIO) -> BinaryIO:
         self.calls += 1
         raw.read()
-        return io.BytesIO(PAYLOAD)
+        return io.BytesIO(self._payload)
 
 
 class BlockingDecompressor:
@@ -116,6 +117,26 @@ def test_clm05_sqlite_contains_only_aggregate_metadata(tmp_path: Path) -> None:
         assert "message" not in dump
         assert "apiKey" not in dump
         assert rows(store.db_path)[0][1:3] == ("session-1", len(PAYLOAD))
+    finally:
+        store.close()
+
+
+def test_zstd_extension_is_indexed_and_decompressed(tmp_path: Path) -> None:
+    """W08H: .jsonl.zstd индексируется, сжимается и извлекает session_id."""
+    cfg = make_cfg(tmp_path)
+    payload = b'{"ts_epoch": 200.0}\n'
+    write_session(Path(cfg.sessions_dir), "fallback-id.jsonl.zstd", payload)
+    decompressor = CountingDecompressor(payload)
+    store = SessionIndexStore(cfg, decompressor=decompressor)
+    try:
+        summary = store.scan_once()
+        row = rows(store.db_path)[0]
+        assert summary.indexed_sessions == 1
+        assert decompressor.calls == 1
+        assert row[0] == "fallback-id.jsonl.zstd"
+        assert row[1] == "fallback-id"
+        assert row[4:6] == (1, 0)
+        assert summary.error_count == 0
     finally:
         store.close()
 
