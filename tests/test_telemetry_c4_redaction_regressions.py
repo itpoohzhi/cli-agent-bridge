@@ -35,21 +35,59 @@ def test_f001_url_credential_redaction_after_punctuation_and_digits(raw: str, ex
 
 
 @pytest.mark.parametrize(
+    ("raw", "expected", "secret"),
+    [
+        ("http://:s3cr3t@example.com", f"http://{REDACTED_MARKER}@example.com", "s3cr3t"),
+        ("redis://:secret@localhost:6379/0", f"redis://{REDACTED_MARKER}@localhost:6379/0", "secret"),
+        ("https://:pass@example.org/path", f"https://{REDACTED_MARKER}@example.org/path", "pass"),
+    ],
+)
+def test_f004_empty_username_url_password_redaction(raw: str, expected: str, secret: str) -> None:
+    """F-004: URLs with empty username and non-empty password are redacted."""
+    cleaned, changed = redact_sensitive_text(raw)
+    assert changed is True and cleaned == expected and secret not in cleaned
+    classified, is_502 = classify_error_and_rate_limit(500, raw)
+    assert is_502 is False and classified == expected and secret not in classified
+
+
+@pytest.mark.parametrize(
     "raw",
     [
         "https://example.org:8080/path",
         "https://user@example.org/path",
         "https://user@example.org:8080/path",
         "https://user:@example.org/path",
-        "https://:pass@example.org/path",
+        "http://user:@example.com",
+        "http://[::1]:8080/path",
         "123://u:p@h",
         "...://u:p@h",
     ],
 )
 def test_f001_non_credential_urls_remain_unchanged(raw: str) -> None:
-    """F-001: URLs without a valid scheme or non-empty user:pass@ are not falsely redacted."""
+    """F-001/F-004: URLs without a valid scheme or non-empty password remain unchanged."""
     cleaned, changed = redact_sensitive_text(raw)
     assert changed is False and cleaned == raw
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected", "expect_redacted"),
+    [
+        ("trace-eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", f"trace-{REDACTED_MARKER}", True),
+        ("req-eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", f"req-{REDACTED_MARKER}", True),
+        ("foo.eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", f"foo.{REDACTED_MARKER}", True),
+        ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.", REDACTED_MARKER, True),
+        ("Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", REDACTED_MARKER, True),
+        ("prefix_eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", "prefix_eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", False),
+        ("aeyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", "aeyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", False),
+        ("trace-eyJabc.eyJzdWIiOiIxIn0.c2ln", "trace-eyJabc.eyJzdWIiOiIxIn0.c2ln", False),
+    ],
+)
+def test_f001_jwt_boundary_redaction(raw: str, expected: str, expect_redacted: bool) -> None:
+    """F-001: hyphen/punctuation-prefixed JWTs are redacted; alnum/_ prefixed tokens are preserved."""
+    cleaned, changed = redact_sensitive_text(raw)
+    assert changed is expect_redacted and cleaned == expected
+    if expect_redacted:
+        assert "eyJhbGciOiJIUzI1NiJ9" not in cleaned
 
 
 def test_escaped_single_quote_secret_stays_redacted() -> None:
@@ -75,7 +113,10 @@ def test_escaped_single_quote_secret_stays_redacted() -> None:
         ("pw_escaped_bs", 'password=\\"' + "\\" * 50_000, True),
         ("url_repeat", "x://y" * 10_000, False),
         ("digits_scheme", "0" * 50_000 + "://a:b@c", False),
-        ("jwt_hyphen", "eyJ-" * 12_500, False),
+        ("jwt_hyphen", "eyJ-" * 20_000, False),
+        ("jwt_dots", "eyJaaaa." * 10_000, True),
+        ("jwt_short_hdr", "eyJaaa." * 10_000, False),
+        ("jwt_short_pay", "eyJaaaa.aaa." * 10_000, False),
         ("rate_spaces", "rate" + " " * 50_000, False),
     ],
 )
