@@ -1,7 +1,7 @@
 {
-  "compiled_at": "2026-12-13T20:18:58+0300",
+  "compiled_at": "2026-12-14T01:13:11+0300",
   "compiler_version": 1,
-  "fleet_sha256": "d018b8008bd460f59c5154cb826d43eee9feded38d6fed7af496a21f32ea7448",
+  "fleet_sha256": "a605f40b8abceb5cbe045f4410e0f3adc2104ead1f8715e901bb95e6c25adda7",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
@@ -10,7 +10,7 @@
       "claude-p-bridge-http.yaml": "6f3bf33fffcb0ad12807103d54767bebff6acde08edcb5b08f093cf076c5ea05",
       "claude-p.yaml": "2750b4b51e153a3d87049a08299388a48f781da630096cd08a5b1219e4d0164a",
       "cloudru.yaml": "81fc64c0f71362d4ccb08a453e59e8b9ebe0d5880226958e2b936f7e85ec6ab5",
-      "codex.yaml": "a5fbf0eefdbca781bcb7b057034945b9a7ad036161076b09da632eebb87a93d0",
+      "codex.yaml": "2515ee707cc3595919f48c197614142f3db30d8bae2dc9c255e2ebb06b9d76dd",
       "dashscope-intl-k2.yaml": "ca41f670761df17cda3bb91c6b1f37630f02323c1c8f8b7f2ec4e00098559203",
       "dashscope-intl-k3.yaml": "6fb73ed3f555f155f9414c51d85fb795b2606aeffe0ae821730930ca5edd807a",
       "dashscope-intl-k4.yaml": "2c7980065dcb8f52a85f59b6ec41abf08a65552ee06ea0da4a030e75f67d6946",
@@ -37,7 +37,7 @@
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "451cf52a3aacda9835201cb9d04d2f66224cd86bba4152193f5ab3d2f6dd04f4"
+    "manifests_sha256": "90841e85095f6d28a8fab14bbfaae0d16169b52a5b84bcbfb4560bb976cb7478"
   },
   "models": {
     "beam-free": {
@@ -407,6 +407,18 @@
           "provider": "openai-key-3"
         }
       ],
+      "efforts_proven": [],
+      "family": "OpenAI",
+      "family_source": "prefix",
+      "history": [],
+      "in_fleet": true,
+      "provider": "codex",
+      "quorum_eligible": false,
+      "quota_group": "openai-codex",
+      "status": "quarantine"
+    },
+    "gpt-6.3-astra": {
+      "alternates": [],
       "efforts_proven": [],
       "family": "OpenAI",
       "family_source": "prefix",

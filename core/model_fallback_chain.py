@@ -105,6 +105,9 @@ def _chain(raw: object, env: Mapping[str, str]) -> FallbackChain:
     if not isinstance(entries, list) or len(cast(list[object], entries)) < 2:
         raise ValueError("chain must contain at least two candidates")
     candidates = tuple(_candidate(entry) for entry in cast(list[object], entries))
+    declared = _positive_int(data.get("declared_context_window"), "chain context")
+    if declared > min(candidate.context_window for candidate in candidates):
+        raise ValueError("declared_context_window exceeds minimum candidate context_window")
     models = {candidate.model for candidate in candidates}
     if len(models) != len(candidates):
         raise ValueError("chain candidates must have distinct model IDs")
@@ -123,7 +126,7 @@ def _chain(raw: object, env: Mapping[str, str]) -> FallbackChain:
         raise ValueError("chain exhausted_status_code must be 429 or 503")
     return FallbackChain(
         candidates=candidates,
-        declared_context_window=_positive_int(data.get("declared_context_window"), "chain context"),
+        declared_context_window=declared,
         disabled_target=disabled,
         preserve_alias_in_response=preserve,
         exhausted_status_code=status,

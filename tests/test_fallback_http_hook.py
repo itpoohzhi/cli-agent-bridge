@@ -73,7 +73,10 @@ def test_append_models_lists_alias_when_enabled(
     assert hook.append_models([{"id": "m1"}], ("provider",)) == [{"id": "m1"}]
 
 
-@pytest.mark.parametrize("text", ["chains: [unterminated\n", "chains:\n  a: {}\n", "- x\n"])
+@pytest.mark.parametrize("text", [
+    "chains: [unterminated\n", "chains:\n  a: {}\n", "- x\n",
+    VALID.replace("declared_context_window: 1000", "declared_context_window: 1001"),
+])
 def test_broken_config_yields_empty_catalog_and_does_not_raise(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str, caplog: pytest.LogCaptureFixture
 ) -> None:
