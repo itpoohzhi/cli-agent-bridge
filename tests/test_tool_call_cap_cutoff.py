@@ -18,7 +18,12 @@ if str(_REPO_ROOT) not in sys.path:
 
 from core import recovery_flags as rf  # noqa: E402
 from core.log_redaction import redact_log_text  # noqa: E402
-from core.tool_call_cap_policy import evaluate_bytes_cap, evaluate_call_cap  # noqa: E402
+from core.tool_call_cap_policy import (  # noqa: E402
+    evaluate_bytes_cap,
+    evaluate_call_cap,
+    resolve_graceful_finish_reason,
+    resolve_tool_turn_finish_reason,
+)
 from core.tool_call_schema_policy import ToolCallLimitExceededError  # noqa: E402
 from core.tool_turn_settle_policy import decide_session_commit  # noqa: E402
 _TOOLS: list[dict[str, Any]] = [
@@ -176,7 +181,6 @@ def test_bytes_limit_classification_under_flag_and_legacy_default(
     assert dec.action == "limit_error" and dec.limit_kind == "bytes"
     assert redact_log_text(dec.log_line) == dec.log_line
     assert evaluate_call_cap(current_calls=62, incoming_calls=5, max_calls=64, cap_cutoff_enabled=True).accept_count == 2
-
     _isolate_flags(monkeypatch, tmp_path, cap_cutoff=True)
     monkeypatch.setenv("AGY_MAX_TOOL_BYTES", "80")
     logs: list[str] = []
@@ -190,7 +194,6 @@ def test_bytes_limit_classification_under_flag_and_legacy_default(
     assert "malformed" not in str(body["message"]).lower()
     assert "tool call buffer exceeded max bytes" in str(body["detail"])
     assert any("tool_call_limit exceeded kind=bytes" in ln for ln in logs)
-
     _isolate_flags(monkeypatch, tmp_path, cap_cutoff=False)
     monkeypatch.setenv("AGY_MAX_TOOL_BYTES", "80")
     logs_legacy: list[str] = []
@@ -240,7 +243,6 @@ def test_zero_and_negative_limits_fail_closed(
     assert d_calls.action == "limit_error" and d_calls.accept_count == 0
     d_bytes = evaluate_bytes_cap(current_bytes=0, chunk_bytes=1, max_bytes=limit)
     assert d_bytes.action == "limit_error" and d_bytes.accept_count == 0
-
     srv = _load_agy_bridge()
     _isolate_flags(monkeypatch, tmp_path, cap_cutoff=cap_cutoff)
     emitted: list[dict[str, object]] = []
@@ -250,11 +252,18 @@ def test_zero_and_negative_limits_fail_closed(
     turn.finish()
     assert emitted == [] and turn.calls == [] and turn.error
     assert turn._cap_cutoff is False
-
     turn_b = srv._ToolTurn(_TOOLS, lambda _c: True, lambda _r: True, lambda _b: True)
     turn_b._max_bytes = limit
     turn_b.feed("x")
     assert turn_b.error and "max bytes" in turn_b.error
+
+
+def test_cap_finish_reason_policy_prefers_tool_calls() -> None:
+    for calls, cutoff, expected in [(True, True, "tool_calls"), (False, True, "length"), (False, False, "stop")]:
+        assert resolve_tool_turn_finish_reason(has_calls=calls, cap_cutoff=cutoff) == expected
+    assert resolve_graceful_finish_reason("length", has_calls=True) == "tool_calls"
+    for reason, expected in [("stop", "stop"), ("length", "length"), ("", "length"), ("other", "length")]:
+        assert resolve_graceful_finish_reason(reason, has_calls=False) == expected
 
 
 def test_cap_cutoff_suppresses_malformed_tail_atomically(
@@ -278,7 +287,6 @@ def test_cap_cutoff_suppresses_malformed_tail_atomically(
     turn.finish()
     assert turn.error == "" and turn._cap_cutoff is True and len(turn.calls) == 2 and len(emitted) == 2
     assert turn._normalizer.has_open_tool_call() is False and "TRAILING_TEXT" not in "".join(texts)
-
     from core.tool_emulation import ToolCallParser
     odd_block = '<tool_call>{"name":"bash","arguments":{"command":"echo "hi"}}</tool_call>'
     p_calls: list[dict[str, object]] = []

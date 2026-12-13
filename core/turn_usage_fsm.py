@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Protocol, cast
 
 from core.usage_normalizer import reconcile_turn_usage
-from core.usage_wire import normalize_prompt_cache_details
+from core.usage_wire import CACHE_READ_KEYS, normalize_prompt_cache_details
 
 
 class StepUsageSnapshot(Protocol):
@@ -49,14 +49,29 @@ def _num_text(value: object) -> str:
     return result
 
 
+def _nested_cached(raw: Mapping[str, object], key: str) -> object:
+    """Читает cached_tokens из вложенного словаря usage без исключений."""
+    sub = raw.get(key)
+    if isinstance(sub, Mapping):
+        return cast("Mapping[str, object]", sub).get("cached_tokens")
+    return None
+
+
 def _raw_cache_tokens(raw: Mapping[str, object]) -> tuple[int | None, bool]:
-    snake = raw.get("cache_read_tokens")
-    camel = raw.get("cacheReadTokens")
-    both = all((not isinstance(snake, type(None)), not isinstance(camel, type(None))))
-    conflict = all((both, snake != camel))
-    picked = snake if not isinstance(snake, type(None)) else camel
-    result = (None, True) if conflict else (_count_or_none(picked), False)
-    return result
+    """Извлекает валидный cache-read count или сигнализирует конфликт алиасов."""
+    sources: tuple[object, ...] = (
+        _nested_cached(raw, "prompt_tokens_details"),
+        _nested_cached(raw, "input_tokens_details"),
+        *(raw.get(k) for k in CACHE_READ_KEYS),
+    )
+    counts: list[int] = []
+    for item in sources:
+        cnt = _count_or_none(item)
+        if cnt is not None:
+            counts.append(cnt)
+    if len(set(counts)) > 1:
+        return None, True
+    return (counts[0], False) if counts else (None, False)
 
 
 def _is_clean_result(out: Mapping[str, object]) -> bool:

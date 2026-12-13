@@ -171,6 +171,8 @@ from agy_runtime.persistent_run_hooks import (  # noqa: E402
 from agy_runtime.persistent_worker_adapter import AgyPersistentWorkerPool  # noqa: E402
 from agy_runtime.input_guard_policy import ClientCompactionRequired  # noqa: E402
 from agy_runtime.loss_receipt_context import begin_request_scope, record_lossless, usage_payload  # noqa: E402
+from agy_runtime.cap_usage_recovery import prepare_step_usage_snapshot, preserve_source_cid  # noqa: E402
+from core.compaction_output_guard import strip_compaction_artifacts  # noqa: E402
 from agy_runtime import lossless_failure_bridge  # noqa: E402
 from agy_runtime.lossless_prompt_facade import (  # noqa: E402
     LosslessRejectionError, PromptRenderDeps, ensure_prompt_fits_or_pass, feed_run_stdin_or_lossless,
@@ -6724,19 +6726,17 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _attach_resolved_usage(run: object, out: dict, model: object) -> None:
-        """Финальный выбор формы usage один раз на попытку, после terminal drain.
-
-        Флаг выключен на финализации — usage остаётся прежним (legacy). Иначе
-        `out["usage_resolved"]` — единый источник для лога, JSON и SSE.
-        """
+        """Финальный выбор step-scoped usage и восстановление cid/snapshot."""
         if not _new_flag("step_scoped_usage_enabled"):
+            preserve_source_cid(out, run, cid_re=_CID_RE)
             return
         getter = getattr(run, "usage_snapshot", None)
         snap = getter() if callable(getter) else _EMPTY_USAGE_SNAPSHOT
-        if not isinstance(snap, _UsageSnapshot):
-            snap = _EMPTY_USAGE_SNAPSHOT
-        resume = bool(getattr(run, "run_cid", ""))
-        out["usage_resolved"] = _resolve_step_usage(out, snap, _model_context_window(model), resume)
+        def _select_tx(cid: str) -> Path | None:
+            return _select_transcript_path(cid, brain_dir=getattr(getattr(run, "_tail", None), "_brain_dir", None))
+        snap = prepare_step_usage_snapshot(
+            out, run, snap, (_EMPTY_USAGE_SNAPSHOT, _CID_RE, _select_tx, _UsageSnapshot))
+        out["usage_resolved"] = _resolve_step_usage(out, snap, _model_context_window(model), bool(getattr(run, "run_cid", "")))
 
     def _log_done(self, model: str, out: dict[str, object], t0: float, tag: str) -> None:
         """Одна строка done на каждом выходе _run_once (O-EXIT)."""
@@ -7907,13 +7907,13 @@ class Handler(BaseHTTPRequestHandler):
             finish_reason: str,
             tool_calls: list[dict[str, object]] | None = None,
         ) -> dict:
+            if isinstance(content, str) and content:
+                content = strip_compaction_artifacts(content).text
             message: dict[str, object] = {"role": "assistant", "content": content}
             if tool_calls:
                 message["content"] = content or None
                 message["tool_calls"] = tool_calls
             if reasoning:
-                # OpenAI-совместимое поле мышления: Harness читает его из сообщения
-                # ассистента так же, как из дельты потока.
                 message["reasoning_content"] = reasoning
             u_pay = self._usage_payload(
                 next(filter(None, (out.get("usage"),)), {}), out.get("usage_resolved")
