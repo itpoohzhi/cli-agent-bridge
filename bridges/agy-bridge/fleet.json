@@ -52,7 +52,7 @@
         "method": "workspace-read",
         "verified_at": "2026-12-10",
         "proof": {
-          "agy_binary_sha256": "55432efe2bd326182fcdba1d7492a31e2e5b10ce8282beee6e3951e25131ffd3",
+          "agy_binary_sha256": "7cd27f5a70f4ac8987f71f63bd46cea9be4eb02eb7782495dce665c7b37adc11",
           "impl_version": 1,
           "formats": ["image/png", "image/jpeg", "image/gif", "image/webp"],
           "efforts_proven": ["low", "medium", "high", "xhigh"],
@@ -74,7 +74,7 @@
         "method": "workspace-read",
         "verified_at": "2026-12-10",
         "proof": {
-          "agy_binary_sha256": "55432efe2bd326182fcdba1d7492a31e2e5b10ce8282beee6e3951e25131ffd3",
+          "agy_binary_sha256": "7cd27f5a70f4ac8987f71f63bd46cea9be4eb02eb7782495dce665c7b37adc11",
           "impl_version": 1,
           "formats": ["image/png", "image/jpeg", "image/gif", "image/webp"],
           "efforts_proven": ["low", "medium", "high", "xhigh"],
@@ -97,7 +97,7 @@
         "method": "workspace-read",
         "verified_at": "2026-12-10",
         "proof": {
-          "agy_binary_sha256": "55432efe2bd326182fcdba1d7492a31e2e5b10ce8282beee6e3951e25131ffd3",
+          "agy_binary_sha256": "7cd27f5a70f4ac8987f71f63bd46cea9be4eb02eb7782495dce665c7b37adc11",
           "impl_version": 1,
           "formats": ["image/png", "image/jpeg", "image/gif", "image/webp"],
           "efforts_proven": ["low", "medium", "high"],
