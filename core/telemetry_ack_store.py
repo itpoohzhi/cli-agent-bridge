@@ -27,9 +27,8 @@ def ack_path(spool_dir: str, sink: SinkName) -> str:
 
 def _cursor_dict(cursor: SinkAckCursor) -> dict[str, object]:
     return {
-        "sink": cursor.sink.value, "segment_key": journal.segment_dict(cursor.segment_key),
-        "offset": cursor.offset, "last_event_key": cursor.last_event_key,
-        "state": cursor.state.value, "error_count": cursor.error_count,
+        "sink": cursor.sink.value, "segment_key": journal.segment_dict(cursor.segment_key), "offset": cursor.offset,
+        "last_event_key": cursor.last_event_key, "state": cursor.state.value, "error_count": cursor.error_count,
         "next_retry_epoch": cursor.next_retry_epoch, "schema_version": cursor.schema_version,
     }
 
@@ -42,23 +41,14 @@ def save_ack_cursor(spool_dir: str, cursor: SinkAckCursor) -> None:
     journal.atomic_write_600(ack_path(spool_dir, cursor.sink), body)
 
 
-def _segment_from_dict(value: object) -> SegmentKey | None:
-    return journal.segment_from_dict(value)
-
-
 def _read_cursor(spool_dir: str, sink: SinkName) -> SinkAckCursor | None:
     try:
         with open(ack_path(spool_dir, sink), "rb") as fh:
             raw = fh.read(MAX_ACK_BYTES + 1)
-        if len(raw) > MAX_ACK_BYTES:
-            return None
-        data = json.loads(raw)
+        data = None if len(raw) > MAX_ACK_BYTES else json.loads(raw)
     except (OSError, ValueError):
         return None
-    if not isinstance(data, dict) or data.get("sink") != sink.value:
-        return None
-    stored = _segment_from_dict(data.get("segment_key"))
-    if stored is None:
+    if not isinstance(data, dict) or data.get("sink") != sink.value or (stored := journal.segment_from_dict(data.get("segment_key"))) is None:
         return None
     try:
         state, schema = SinkState(data.get("state")), as_int(data.get("schema_version"), -1)
@@ -68,8 +58,7 @@ def _read_cursor(spool_dir: str, sink: SinkName) -> SinkAckCursor | None:
     if min(offset, schema) < 0 or not math.isfinite(retry) or retry < 0:
         return None
     return SinkAckCursor(
-        sink, stored, offset, str(data.get("last_event_key", "")), state,
-        max(0, as_int(data.get("error_count"), 0)), retry, schema,
+        sink, stored, offset, str(data.get("last_event_key", "")), state, max(0, as_int(data.get("error_count"), 0)), retry, schema,
     )
 
 
@@ -99,10 +88,9 @@ def _scan_segments(spool_dir: str) -> list[_SegEntry]:
     entries: list[_SegEntry] = []
     for name in list_segments(spool_dir):
         try:
-            key, size = journal.segment_snapshot(spool_dir, name)
+            entries.append((name, *journal.segment_snapshot(spool_dir, name)))
         except OSError:
             continue
-        entries.append((name, key, size))
     return entries
 
 
@@ -163,39 +151,63 @@ def _lagging_sinks(spool_dir: str, segs: list[_SegEntry], idx: int) -> list[tupl
 
 def _finish_eviction(spool_dir: str, pending: _Pending, prev: SinkAckCursor | None) -> None:
     gap, size, (key, _) = pending
-    save_ack_cursor(
-        spool_dir,
-        SinkAckCursor(
-            gap.sink, key, size, prev.last_event_key if prev else "", SinkState.DEGRADED_OVERFLOW,
-            (prev.error_count if prev else 0) + 1, prev.next_retry_epoch if prev else 0.0,
-            prev.schema_version if prev else 1,
-        ),
-    )
+    save_ack_cursor(spool_dir, SinkAckCursor(
+        gap.sink, key, size, prev.last_event_key if prev else "", SinkState.DEGRADED_OVERFLOW,
+        (prev.error_count if prev else 0) + 1, prev.next_retry_epoch if prev else 0.0, prev.schema_version if prev else 1,
+    ))
 
 
-def _recover_pending(spool_dir: str) -> int:
+def _quarantine_unread_from(sec: SinkAckCursor | None, segs: list[_SegEntry], qkey: SegmentKey, qsize: int) -> int | None:
+    if (sec is not None and sec.state is SinkState.DISABLED) or _cursor_position(sec, segs)[0] is not None:
+        return None
+    if sec is not None and _same_segment(sec.segment_key, qkey):
+        return None if sec.offset >= qsize else max(0, sec.offset)
+    return 0
+
+
+def _recover_entry(
+    spool_dir: str, segs: list[_SegEntry], entry: tuple[str, journal.SegmentSnapshot], cap: int,
+) -> tuple[int, bool]:
+    name, snap = entry
+    qkey, qsize = snap
+    matched = [r for r in journal.read_records(spool_dir) if r[2] and _same_segment(r[0].segment_key, qkey)]
+    seen, recovered = {r[0].sink for r in matched}, sum(r[3] for r in matched)
+    for gap, size, _, _ in matched:
+        sec = _read_cursor(spool_dir, gap.sink)
+        if _cursor_position(sec, segs)[0] is None:
+            prev = sec if sec is not None and _same_segment(sec.segment_key, qkey) else None
+            if prev is None or prev.offset < (size or qsize):
+                _finish_eviction(spool_dir, (gap, size or qsize, snap), prev)
+    qpath = os.path.join(spool_dir, name)
+    lagging = [
+        (s, sec, _count_unread_events(qpath, off))
+        for s in _SECONDARY_SINKS
+        if s not in seen and (off := _quarantine_unread_from(sec := _read_cursor(spool_dir, s), segs, qkey, qsize)) is not None
+    ]
+    gaps = [SinkOverflowGap(s, qkey, d, time.time(), journal.EVICTION_REASON) for s, _, d in lagging]
+    for gap in gaps:
+        journal.append_journal_gap(spool_dir, gap, cap=cap, segment_size=qsize, pending=True)
+    for (_, sec, _), gap in zip(lagging, gaps, strict=True):
+        _finish_eviction(spool_dir, (gap, qsize, snap), sec if sec is not None and _same_segment(sec.segment_key, qkey) else None)
+    journal.unlink_verified(spool_dir, name, snap)
+    return recovered + len(gaps), bool(matched or gaps)
+
+
+def _recover_pending(spool_dir: str, *, cap: int = SPOOL_CAP_BYTES) -> int:
     """Complete durable intents after a crash; unlink quarantine only after ACKs are durable."""
-    entries = {name: snap for name, snap in journal.quarantine_entries(spool_dir)}
-    if not entries:
+    if not (entries := journal.quarantine_entries(spool_dir)):
         return 0
-    segs, records = _scan_segments(spool_dir), [r for r in journal.read_records(spool_dir) if r[2]]
-    recovered, completed = 0, set[str]()
-    for name, snap in entries.items():
-        qkey, qsize = snap
-        matched = [r for r in records if _same_segment(r[0].segment_key, qkey)]
-        if not matched:
-            continue
-        for gap, size, _, count in matched:
-            sec = _read_cursor(spool_dir, gap.sink)
-            if _cursor_position(sec, segs)[0] is None:
-                prev = sec if sec is not None and _same_segment(sec.segment_key, qkey) else None
-                if prev is None or prev.offset < (size or qsize):
-                    _finish_eviction(spool_dir, (gap, size or qsize, snap), prev)
-            recovered += count
-        journal.unlink_verified(spool_dir, name, snap)
-        completed.add(qkey.segment_uid)
+    segs, recovered, completed = _scan_segments(spool_dir), 0, set[str]()
+    for entry in entries:
+        try:
+            count, has_pending = _recover_entry(spool_dir, segs, entry, cap)
+        except (OSError, ValueError):
+            break
+        recovered += count
+        if has_pending:
+            completed.add(entry[1][0].segment_uid)
     if completed:
-        journal.compact_journal(spool_dir, cap=SPOOL_CAP_BYTES, completed_uids=completed)
+        journal.compact_journal(spool_dir, cap=cap, completed_uids=completed)
     return recovered
 
 
@@ -223,8 +235,9 @@ def _finish_pending(spool_dir: str, key: SegmentKey, size: int) -> None:
 
 def prune_db_acked_segments(spool_dir: str, *, max_files: int = 8, max_file_bytes: int = 4 << 20) -> int:
     """Evict only the DB-acked prefix, with durable intents and verified quarantine before unlink."""
-    _recover_pending(spool_dir)
-    cap, db_cursor = _cap_bytes(max_files, max_file_bytes), _read_cursor(spool_dir, SinkName.DB)
+    cap = _cap_bytes(max_files, max_file_bytes)
+    _recover_pending(spool_dir, cap=cap)
+    db_cursor = _read_cursor(spool_dir, SinkName.DB)
     segs = _scan_segments(spool_dir) if db_cursor is not None else []
     db_idx = _cursor_position(db_cursor, segs)[0]
     remaining = sum(size for _, _, size in segs) + journal.journal_bytes(spool_dir)
@@ -237,12 +250,12 @@ def prune_db_acked_segments(spool_dir: str, *, max_files: int = 8, max_file_byte
         try:
             snapshot = journal.segment_snapshot(spool_dir, name)
             if not journal.same_snapshot(snapshot, (key, size)):
-                continue
+                break
             quarantine = _evict(spool_dir, segs, idx, snapshot, cap)
             _finish_pending(spool_dir, key, size)
             journal.unlink_verified(spool_dir, os.path.basename(quarantine), snapshot)
         except (OSError, ValueError):
-            continue
+            break
         completed.add(key.segment_uid)
         remaining -= size
         deleted += 1
@@ -251,7 +264,6 @@ def prune_db_acked_segments(spool_dir: str, *, max_files: int = 8, max_file_byte
 
 
 __all__ = [
-    "GAPS_NAME", "MAX_ACK_BYTES", "MAX_ACK_TOTAL_BYTES", "SPOOL_CAP_BYTES", "UnreadEventsError",
-    "ack_path", "append_overflow_gap", "load_ack_cursor", "min_acked_offset",
-    "prune_db_acked_segments", "resume_offset", "save_ack_cursor",
+    "GAPS_NAME", "MAX_ACK_BYTES", "MAX_ACK_TOTAL_BYTES", "SPOOL_CAP_BYTES", "UnreadEventsError", "ack_path",
+    "append_overflow_gap", "load_ack_cursor", "min_acked_offset", "prune_db_acked_segments", "resume_offset", "save_ack_cursor",
 ]

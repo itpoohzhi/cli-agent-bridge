@@ -89,7 +89,7 @@ class TelemetryFanoutCoordinator(SnapshotProvider):
         self._spool_dir = spool_dir
         adapters = {s: _adapt(a, s) for s, a in zip(_ORDER, (db_sink, usage_jsonl_sink, cli_usage_jsonl_sink), strict=True)}
         self._enabled = {s: adapters[s] is not None for s in _ORDER}
-        self._runtimes = {s: _Runtime(adapters[s], SinkFsmSnapshot(s, SinkState.ACTIVE if adapters[s] else SinkState.DISABLED, 0)) for s in _ORDER}
+        self._runtimes = {s: _Runtime(adapters[s], initial_fsm(SinkFsmSnapshot(s, SinkState.DISABLED, 0), None, self._enabled[s], 0, time.monotonic())) for s in _ORDER}
         self._write_lock, self._state_lock, self._snapshot_lock = threading.Lock(), threading.Lock(), threading.Lock()
         self._snapshot, self._segment_key, self._epoch, self._quiesced = MetricsSnapshot(), None, 0, False
         self._publish()
@@ -137,10 +137,15 @@ class TelemetryFanoutCoordinator(SnapshotProvider):
 
     def _store_cursor(self, cursor: SinkAckCursor) -> None:
         save_ack_cursor(self._spool_dir, cursor)
-        self._runtimes[cursor.sink].cursor = cursor
+        if self._segment_key and same_segment(self._segment_key, cursor.segment_key):
+            self._runtimes[cursor.sink].cursor = cursor
+
+    def _batch_cursor(self, sink: SinkName, key: SegmentKey) -> SinkAckCursor | None:
+        cursor = self._runtimes[sink].cursor
+        return cursor if cursor and same_segment(cursor.segment_key, key) else None
 
     def _save_ack(self, sink: SinkName, batch: SegmentBatch, events: Sequence[EventRecordLike]) -> None:
-        runtime, previous = self._runtimes[sink], self._runtimes[sink].cursor
+        runtime, previous = self._runtimes[sink], self._batch_cursor(sink, batch.segment_key)
         self._store_cursor(SinkAckCursor(
             sink, batch.segment_key, max(previous.offset if previous else 0, batch.end_offset),
             event_key(events[-1]) if events else (previous.last_event_key if previous else ""),
@@ -154,7 +159,7 @@ class TelemetryFanoutCoordinator(SnapshotProvider):
         self._runtimes[sink].overflow += dropped
 
     def _batch_gap(self, sink: SinkName, batch: SegmentBatch, dropped: int, reason: str) -> None:
-        cursor = self._runtimes[sink].cursor
+        cursor = self._batch_cursor(sink, batch.segment_key)
         start = max(batch.start_offset, cursor.offset if cursor else 0)
         suffix = f":{start}:{batch.end_offset}"
         reason = next((g.reason for g, _, _, _ in read_records(self._spool_dir)
@@ -167,16 +172,20 @@ class TelemetryFanoutCoordinator(SnapshotProvider):
         with self._state_lock:
             if self._quiesced or runtime.fsm.state is SinkState.DISABLED:
                 return 0
-            events = pending_events(batch.events, ends, runtime.cursor, runtime.tail_keys)
+            cursor = self._batch_cursor(sink, batch.segment_key)
+            events = pending_events(batch.events, ends, cursor, runtime.tail_keys)
             if not events:
-                if runtime.cursor is None or runtime.cursor.offset < batch.end_offset:
+                if cursor is None or cursor.offset < batch.end_offset:
                     self._save_ack(sink, batch, events)
                 return 0
             if not self._transition(sink, "write").accepted:
                 if sink in _SECONDARY and runtime.fsm.state in (SinkState.RETRY_BACKOFF, SinkState.DEGRADED_OVERFLOW):
-                    self._batch_gap(sink, batch, len(events), "secondary_sink_backoff")
-                    runtime.fsm = replace(runtime.fsm, state=SinkState.DEGRADED_OVERFLOW)
-                    self._save_ack(sink, batch, events)
+                    self._transition(sink, "error", overflow=True)
+                    try:
+                        self._batch_gap(sink, batch, len(events), "secondary_sink_backoff")
+                        self._save_ack(sink, batch, events)
+                    finally:
+                        self._publish()
                 return 0
             adapter = runtime.adapter
         try:
@@ -186,7 +195,7 @@ class TelemetryFanoutCoordinator(SnapshotProvider):
         return self._finish_write(sink, batch, events, written)
 
     def _finish_write(self, sink: SinkName, batch: SegmentBatch, events: Sequence[EventRecordLike], written: int) -> int:
-        delivered = written if 0 <= written <= len(events) else 0
+        delivered = max(0, min(len(events), written))
         with self._state_lock:
             runtime, success = self._runtimes[sink], delivered == len(events)
             self._transition(sink, "success" if success else "error", overflow=not success and sink in _SECONDARY)
@@ -207,12 +216,19 @@ class TelemetryFanoutCoordinator(SnapshotProvider):
             if not self._begin_segment(batch.segment_key):
                 return 0
             ends, written = _event_ends(self._spool_dir, batch), 0
+            errors: list[OSError] = []
             for sink in _ORDER:
-                result = self._write_sink(sink, batch, ends)
-                if sink is SinkName.DB:
-                    written = result
-            with self._state_lock:
-                self._publish()
+                try:
+                    result = self._write_sink(sink, batch, ends)
+                    if sink is SinkName.DB:
+                        written = result
+                except OSError as exc:
+                    exc.add_note(f"{sink.value} durability failure")
+                    errors.append(exc)
+                finally:
+                    self._publish()
+            if errors:
+                raise errors[0] if len(errors) == 1 else ExceptionGroup("sink durability failures", errors)
             return written
 
     fanout_batch = process_batch
@@ -228,8 +244,8 @@ class TelemetryFanoutCoordinator(SnapshotProvider):
                 runtime = self._runtimes[sink]
                 self._gap(sink, key, dropped_events, reason)
                 self._transition(sink, "error", overflow=True)
-                cursor = runtime.cursor or stored or SinkAckCursor(sink, key, 0, "", SinkState.DEGRADED_OVERFLOW)
-                self._store_cursor(replace(cursor, state=SinkState.DEGRADED_OVERFLOW,
+                cursor = self._batch_cursor(sink, key) or stored or SinkAckCursor(sink, key, 0, "", runtime.fsm.state)
+                self._store_cursor(replace(cursor, state=runtime.fsm.state,
                                           error_count=runtime.fsm.consecutive_errors, next_retry_epoch=runtime.fsm.next_retry_epoch))
                 self._publish()
 

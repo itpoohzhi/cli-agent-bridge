@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,8 @@ from core import runtime_env
 from core.request_telemetry import RequestTelemetryStore
 from core.telemetry_contracts import MetricsSnapshot
 from core.telemetry_hooks import TelemetryHooksMixin
-from core.telemetry_lifecycle import UsageSinkAdapter, bridges_flag_enabled
+import core.telemetry_lifecycle as lifecycle_mod
+from core.telemetry_lifecycle import PauseOutcome, UsageSinkAdapter, bridges_flag_enabled, open_telemetry_workers, pause_telemetry_workers
 from core.telemetry_query import TelemetryReader
 
 LEGACY_KEYS = {
@@ -146,3 +148,137 @@ def test_bridges_dynamic_config_and_usage_sink_contract(tmp_path: Path, monkeypa
     with pytest.raises(OSError, match="boom"):
         sink.write_batch([{"request_id": "r1"}])
     assert bumps == ["usage_log_errors"] and sink.recover_tail_keys(5) == frozenset({"r1"})
+
+
+def test_r3a_rw003_flush_lock_timeout_reports_incomplete_barrier_and_retries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "1")
+    monkeypatch.setenv("BRIDGE_TELEMETRY_BRIDGES", "1")
+    store = RequestTelemetryStore(str(tmp_path / "t.duckdb"), force_sqlite=True, autostart=False)
+    try:
+        assert store.ensure_open() and store.record_request({"request_id": "r1", "source_id": "b", "endpoint": "/v1", "status": "200"})
+        assert store.flush() == 1
+        before = int(store._con.execute("SELECT COUNT(*) FROM bridge_requests").fetchone()[0])
+        store._flush_lock.acquire()
+        try:
+            monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "0")
+            outcome = store._pause(timeout_s=0.05)
+            assert isinstance(outcome, PauseOutcome) and not outcome and outcome.ok is False
+            assert outcome.flush_lock_acquired is False and "flush_lock" in outcome.error
+            assert store._was_enabled is True and store._fanout is not None and store._session_worker is not None
+            assert store.last_pause_outcome == outcome and store._stats["pause_errors"] == 1
+        finally:
+            store._flush_lock.release()
+        done = store._pause(timeout_s=0.5)
+        assert done and done.ok is True and done.flush_lock_acquired is True
+        assert store._was_enabled is False and store._fanout is None and store._session_worker is None
+        assert store.record_request({"request_id": "r2", "source_id": "b", "endpoint": "/v1", "status": "200"}) is False
+        assert store.flush() == 0 and int(store._con.execute("SELECT COUNT(*) FROM bridge_requests").fetchone()[0]) == before
+    finally:
+        store.close()
+
+
+def test_r3a_rw004_pause_outcome_propagates_worker_errors_and_recovers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "1")
+    monkeypatch.setenv("BRIDGE_TELEMETRY_BRIDGES", "1")
+    bad_fanout = SimpleNamespace(quiesce=lambda _t: (_ for _ in ()).throw(RuntimeError("quiesce boom")))
+    bad_worker = SimpleNamespace(close=lambda _t: (_ for _ in ()).throw(OSError("close boom")))
+    lock = threading.Lock()
+    lock.acquire()
+    try:
+        direct = pause_telemetry_workers(bad_fanout, bad_worker, lock, timeout_s=0.02)
+        assert direct == PauseOutcome(False, False, False, False, direct.error)
+        assert "quiesce boom" in direct.error and "close boom" in direct.error and "flush_lock" in direct.error
+    finally:
+        lock.release()
+    store = RequestTelemetryStore(str(tmp_path / "t2.duckdb"), force_sqlite=True, autostart=False)
+    try:
+        assert store.ensure_open()
+        orig_q, orig_c = store._fanout.quiesce, store._session_worker.close
+        monkeypatch.setattr(store._fanout, "quiesce", lambda _t=1.0: (_ for _ in ()).throw(RuntimeError("q-err")))
+        monkeypatch.setattr(store._session_worker, "close", lambda _t=1.0: (_ for _ in ()).throw(OSError("c-err")))
+        monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "0")
+        store._flush_lock.acquire()
+        try:
+            failed = store._pause(timeout_s=0.03)
+            assert not failed and (failed.quiesced, failed.worker_closed, failed.flush_lock_acquired) == (False, False, False)
+            assert "q-err" in failed.error and "c-err" in failed.error and "flush_lock" in failed.error
+            assert store._was_enabled is True and store._fanout is not None and store._session_worker is not None
+            assert store.last_pause_outcome == failed and store._stats["pause_errors"] >= 1
+        finally:
+            store._flush_lock.release()
+        monkeypatch.setattr(store._fanout, "quiesce", orig_q)
+        monkeypatch.setattr(store._session_worker, "close", orig_c)
+        assert store.ensure_open() is False
+        assert store._was_enabled is False and store._fanout is None and store._session_worker is None
+        assert store.last_pause_outcome is not None and store.last_pause_outcome.ok is True
+    finally:
+        store.close()
+
+
+def test_r3a_rw005_open_workers_quiesces_fanout_on_worker_init_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    created: list[SimpleNamespace] = []
+    def _make_fanout(*_args: Any) -> Any:
+        inst = SimpleNamespace(quiesced=0, set_session_index_summary=lambda _s: None)
+        inst.quiesce = lambda _t=0.5: setattr(inst, "quiesced", inst.quiesced + 1) or True
+        created.append(inst)
+        return inst
+    monkeypatch.setattr(lifecycle_mod, "TelemetryFanoutCoordinator", _make_fanout)
+    monkeypatch.setattr(lifecycle_mod, "SessionIndexWorker", lambda *_a: (_ for _ in ()).throw(RuntimeError("worker init fail")))
+    sink: Any = SimpleNamespace(sink_name="usage", write_batch=lambda _e: 0, recover_tail_keys=lambda _n: frozenset())
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="worker init fail"):
+            open_telemetry_workers(str(tmp_path / "spool"), lambda _e: 0, sink, {})
+    assert len(created) == 3 and [item.quiesced for item in created] == [1, 1, 1]
+
+
+def test_r3a_rw002_barrier_blocks_reopen_during_quiesce(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "1")
+    monkeypatch.setenv("BRIDGE_TELEMETRY_BRIDGES", "1")
+    store = RequestTelemetryStore(str(tmp_path / "b1.duckdb"), force_sqlite=True, autostart=False)
+    try:
+        assert store.ensure_open()
+        entered, release, opened = threading.Event(), threading.Event(), [0]
+        orig_q, orig_open = store._fanout.quiesce, store._open_once
+        monkeypatch.setattr(store._fanout, "quiesce", lambda t=1.0: (entered.set(), release.wait(2.0), orig_q(t))[2])
+        monkeypatch.setattr(store, "_open_once", lambda: (opened.__setitem__(0, opened[0] + 1), orig_open())[1])
+        monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "0")
+        t1 = threading.Thread(target=store.ensure_open)
+        t1.start()
+        assert entered.wait(timeout=1.0)
+        monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "1")
+        t2_res: list[bool] = []
+        t2 = threading.Thread(target=lambda: t2_res.append(store.ensure_open()))
+        t2.start()
+        time.sleep(0.05)
+        assert t2.is_alive() and opened[0] == 0
+        release.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        assert not t1.is_alive() and not t2.is_alive() and t2_res == [True] and opened[0] == 1
+    finally:
+        store.close()
+
+
+def test_r3a_rw002_barrier_blocks_close_and_usage_log_until_pause_done(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "1")
+    monkeypatch.setenv("BRIDGE_TELEMETRY_BRIDGES", "1")
+    store = RequestTelemetryStore(str(tmp_path / "b2.duckdb"), force_sqlite=True, autostart=False, usage_log_enabled=True, usage_log_path=str(tmp_path / "u.jsonl"))
+    try:
+        assert store.ensure_open()
+        entered, release, usage_closed = threading.Event(), threading.Event(), []
+        orig_wc, orig_uc = store._session_worker.close, store._usage_log.close
+        monkeypatch.setattr(store._session_worker, "close", lambda t=1.0: (entered.set(), release.wait(2.0), orig_wc(t))[2])
+        monkeypatch.setattr(store._usage_log, "close", lambda: (usage_closed.append(release.is_set()), orig_uc())[1])
+        t1 = threading.Thread(target=store._pause)
+        t1.start()
+        assert entered.wait(timeout=1.0)
+        t2 = threading.Thread(target=store.close)
+        t2.start()
+        time.sleep(0.05)
+        assert t2.is_alive() and usage_closed == []
+        release.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        assert not t1.is_alive() and not t2.is_alive() and usage_closed == [True]
+    finally:
+        store.close()

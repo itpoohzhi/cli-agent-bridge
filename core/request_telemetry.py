@@ -2,7 +2,6 @@
 from __future__ import annotations
 import atexit
 import contextlib
-import itertools
 import os
 import queue
 import threading
@@ -16,9 +15,9 @@ from core.telemetry_backend import insert_rows_atomic, prune_bridge_requests
 from core.telemetry_config import resolve_runtime_config
 from core.telemetry_contracts import MetricsSnapshot, SegmentKey, TelemetryBackendKind
 from core.telemetry_flow import build_architecture_flow
-from core.telemetry_lifecycle import (UsageSinkAdapter as _UsageSink, bridges_flag_enabled, build_runtime_snapshot,
-    close_target_quietly, create_usage_log_safe, drain_queue_events, is_stop_event_set, open_telemetry_workers,
-    pause_telemetry_workers, sanitize_backend_error)
+from core.telemetry_lifecycle import (PauseOutcome, UsageSinkAdapter as _UsageSink, bridges_flag_enabled,
+    build_runtime_snapshot, close_target_quietly, create_usage_log_safe, drain_queue_events, is_stop_event_set,
+    open_telemetry_workers, pause_telemetry_workers, sanitize_backend_error)
 from core.telemetry_query import TelemetryReader
 from core.telemetry_spool import SpoolIngester, resolve_spool_config
 from core.telemetry_spool_ingest import SegmentBatch
@@ -47,37 +46,38 @@ class RequestTelemetryStore(TelemetryReader):
         self._spool = SpoolIngester(resolve_spool_config(cfg, db_path=self.db_path), clock=cfg.get("spool_clock"))
         self._fanout, self._session_worker, self._rows_per_flush, self._spool_lag_bytes = None, None, 0.0, 0
         self._was_enabled, self._closed, self._draining = False, False, False
+        self._last_pause_outcome: PauseOutcome | None = None
         self._index_cfg = {k: cfg[k] for k in ("sessions_dir", "session_index_enabled", "session_index_db_path", "session_index_interval_s") if k in cfg}
         self._fanout_key = SegmentKey(f"memory-{id(self)}", "", time.time_ns(), 0, "memory", 0)
     @property
     def enabled(self) -> bool: return bool(self._gate())
     is_enabled = enabled.fget
+    @property
+    def last_pause_outcome(self) -> PauseOutcome | None: return self._last_pause_outcome
     def _bump(self, name: str, amount: int = 1) -> None:
         with self._stat_lock:
-            self._stats[name] += amount
+            self._stats[name] = self._stats.get(name, 0) + amount
     def _is_active(self) -> bool:
         return not self._closed and (self._draining or not is_stop_event_set(self._stop)) and self.enabled and bridges_flag_enabled()
-    def _detach_workers_locked(self) -> tuple[Any, Any]:
-        pair = (self._fanout, self._session_worker)
-        self._fanout, self._session_worker, self._was_enabled = None, None, False
-        return pair
+    def _pause_pending(self) -> bool: return self._last_pause_outcome is not None and not self._last_pause_outcome.ok
+    def _pause_locked(self, timeout_s: float = 1.0) -> PauseOutcome:
+        outcome = pause_telemetry_workers(self._fanout, self._session_worker, self._flush_lock, timeout_s)
+        self._last_pause_outcome = outcome
+        if outcome.ok:
+            self._fanout, self._session_worker, self._was_enabled = None, None, False
+        else:
+            self._bump("pause_errors")
+        return outcome
     def ensure_open(self) -> bool:
-        active = self._is_active()
-        if active and self._opened and self._was_enabled:
-            return self._ready
-        if (not active and not self._was_enabled) or (active and self._opened and not self._ready):
-            return False
-        to_pause: tuple[Any, Any] | None = None
         with self._open_lock:
+            if self._pause_pending() and not self._pause_locked().ok:
+                return False
             active = self._is_active()
             if active and (not self._opened or not self._was_enabled):
                 self._open_once()
             elif not active and self._was_enabled:
-                to_pause = self._detach_workers_locked()
-            ready = bool(active and self._ready)
-        if to_pause is not None:
-            pause_telemetry_workers(to_pause[0], to_pause[1], self._flush_lock)
-        return ready
+                self._pause_locked()
+            return bool(active and self._ready and self._was_enabled)
     def _open_once(self) -> None:
         if self._closed or is_stop_event_set(self._stop):
             return
@@ -94,10 +94,9 @@ class RequestTelemetryStore(TelemetryReader):
             self._thread.start()
             atexit.register(self.close)
         self._was_enabled = True
-    def _pause(self, timeout_s: float = 1.0) -> None:
+    def _pause(self, timeout_s: float = 1.0) -> PauseOutcome:
         with self._open_lock:
-            fanout, worker = self._detach_workers_locked()
-        pause_telemetry_workers(fanout, worker, self._flush_lock, timeout_s)
+            return self._pause_locked(timeout_s)
     def _guarded_flush(self, max_batches: int | None = None) -> None:
         try:
             self.flush(max_batches)
@@ -187,20 +186,23 @@ class RequestTelemetryStore(TelemetryReader):
         return self._spool.ingest_batches(
             self._write_spool_events, as_int(self._c["batch_size"]), max_batches,
             on_drop=lambda n: self._bump("dropped_events", n), is_db_healthy=self.is_db_healthy)
-    def flush(self, max_batches: int | None = None) -> int:
-        if not self.ensure_open():
-            return 0
+    def _flush_once(self, max_batches: int | None = None) -> int:
         with self._flush_lock:
             if not self._is_active() or not self._ready:
                 return 0
-            stream = iter(self._drain, [])
-            batches = stream if max_batches is None else itertools.islice(stream, max(0, max_batches))
-            written = sum(self._store_batch(b) for b in itertools.takewhile(lambda _: self._is_active() and self._ready, batches))
+            written, remaining = 0, None if max_batches is None else max(0, max_batches)
+            while self._is_active() and self._ready and (remaining is None or remaining > 0):
+                if not (batch := self._drain()):
+                    break
+                written += self._store_batch(batch)
+                if remaining is not None:
+                    remaining -= 1
             spooled = self._ingest_spool(max_batches) if (self._is_active() and self._ready) else 0
             self._rows_per_flush = float(written + spooled)
-            snap = self._spool.status_snapshot()
-            self._spool_lag_bytes = int(snap.get("spool_lag_bytes", snap.get("lag_bytes", 0)))
+            self._spool_lag_bytes = int((snap := self._spool.status_snapshot()).get("spool_lag_bytes", snap.get("lag_bytes", 0)))
             return written + spooled
+    def flush(self, max_batches: int | None = None) -> int:
+        return self._flush_once(max_batches) if self.ensure_open() else 0
     def runtime_snapshot(self) -> MetricsSnapshot:
         return build_runtime_snapshot(
             self._fanout, self._rows_per_flush, self._spool_lag_bytes,
@@ -233,14 +235,15 @@ class RequestTelemetryStore(TelemetryReader):
         self._draining = True
         self._stop.set()
         self._join_writer()
-        if self._ready and not self._closed:
+        if self._ready and not self._closed and self._is_active():
             self._guarded_flush()
-        self._closed, self._draining = True, False
-        self._pause()
-        usage_log = self._usage_log
-        self._usage_log = None
-        close_target_quietly(usage_log)
-        with self._db_lock:
-            self._ready = False
-            close_quietly(self._con)
-            self._con, self._backend = None, None
+        with self._open_lock:
+            self._closed, self._draining = True, False
+            if not self._pause_locked().ok:
+                return
+            usage_log, self._usage_log = self._usage_log, None
+            close_target_quietly(usage_log)
+            with self._db_lock:
+                self._ready = False
+                close_quietly(self._con)
+                self._con, self._backend = None, None

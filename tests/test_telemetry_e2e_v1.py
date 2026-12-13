@@ -238,3 +238,29 @@ def test_rw004_bridges_flag_cold_start_and_live_toggle(tmp_path, monkeypatch):
         assert store.flush() == 0 and _count(store) == 1
     finally:
         store.close()
+
+
+def test_r3a_rw001_flush_once_preserves_queue_on_bridges_off(tmp_path, monkeypatch):
+    monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "1")
+    monkeypatch.setenv("BRIDGE_TELEMETRY_BRIDGES", "1")
+    batch_size = 3
+    store = _store(tmp_path, batch_size=batch_size)
+    try:
+        assert store.ensure_open()
+        for i in range(2 * batch_size):
+            assert store.record_request(_event(i))
+        real_insert = store._insert
+        def _flip_on_first(batch):
+            monkeypatch.setenv("BRIDGE_TELEMETRY_BRIDGES", "0")
+            real_insert(batch)
+        monkeypatch.setattr(store, "_insert", _flip_on_first)
+        assert store._flush_once(max_batches=2) == batch_size
+        assert store._queue.qsize() == batch_size and store._stats["dropped_events"] == 0
+        monkeypatch.setenv("BRIDGE_TELEMETRY_BRIDGES", "1")
+        monkeypatch.setattr(store, "_insert", real_insert)
+        assert store.flush(max_batches=2) == batch_size and _count(store) == 2 * batch_size
+    finally:
+        store.close()
+
+
+

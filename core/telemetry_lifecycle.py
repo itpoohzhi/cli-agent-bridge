@@ -6,7 +6,7 @@ import queue
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, Protocol, final
 from core.runtime_env import DynamicFlagSource
 from core.session_index import SessionIndexWorker
@@ -17,7 +17,7 @@ from core.telemetry_quality import redact_sensitive_text
 from core.telemetry_sql import NAMES
 
 __all__ = (
-    "BRIDGES_FLAG_NAME", "UsageSinkAdapter", "bridges_flag_enabled", "build_runtime_snapshot",
+    "BRIDGES_FLAG_NAME", "PauseOutcome", "UsageSinkAdapter", "bridges_flag_enabled", "build_runtime_snapshot",
     "close_target_quietly", "create_usage_log_safe", "drain_queue_events", "is_stop_event_set",
     "open_telemetry_workers", "pause_telemetry_workers", "remaining_seconds", "sanitize_backend_error",
 )
@@ -30,35 +30,24 @@ class _UsageStoreHost(Protocol):
     _usage_log: Any
     def _rows(self, events: Sequence[Mapping[str, Any]]) -> list[tuple[Any, ...]]: ...
     def _bump(self, name: str, amount: int = 1) -> None: ...
-
-
 def bridges_flag_enabled() -> bool:
-    """Kill-switch BRIDGE_TELEMETRY_BRIDGES (по умолчанию включён при отсутствии флага)."""
     return _BRIDGES_SOURCE.enabled(fallback=True)
-
 def is_stop_event_set(stop: object) -> bool:
-    """Безопасно проверяет threading.Event или тестовый stub без метода is_set."""
     is_set = getattr(stop, "is_set", None)
     return bool(is_set()) if callable(is_set) else False
-
-def remaining_seconds(deadline: float) -> float:
-    return max(0.0, deadline - time.monotonic())
-
+def remaining_seconds(deadline: float) -> float: return max(0.0, deadline - time.monotonic())
 def sanitize_backend_error(exc: BaseException) -> str:
     compact = " ".join(redact_sensitive_text(f"{type(exc).__name__}: {exc}")[0].split())
     return compact[:_MAX_ERROR_REASON_LEN] if compact else "unknown backend error"
-
 def create_usage_log_safe(cfg: Mapping[str, Any]) -> Any:
     with contextlib.suppress(Exception):
         from core.usage_log import create_usage_log_writer  # type: ignore[import-not-found]  # pyright: ignore[reportMissingImports]
         return create_usage_log_writer(cfg)
     return None
-
 def close_target_quietly(target: Any, *args: Any) -> None:
     if target is not None:
         with contextlib.suppress(Exception):
             target.close(*args)
-
 def drain_queue_events(q: queue.Queue[Mapping[str, Any]], batch_size: int) -> list[Mapping[str, Any]]:
     events: list[Mapping[str, Any]] = []
     for _ in range(batch_size):
@@ -67,41 +56,64 @@ def drain_queue_events(q: queue.Queue[Mapping[str, Any]], batch_size: int) -> li
         except queue.Empty:
             break
     return events
-
+@dataclass(frozen=True, slots=True)
+class PauseOutcome:
+    ok: bool
+    flush_lock_acquired: bool
+    quiesced: bool
+    worker_closed: bool
+    error: str = ""
+    def __bool__(self) -> bool: return self.ok
 def open_telemetry_workers(
     spool_dir: str, db_writer: Callable[[Sequence[EventRecordLike]], int],
     usage_sink: SinkAdapterProtocol, index_cfg: Mapping[str, Any],
 ) -> tuple[TelemetryFanoutCoordinator, SessionIndexWorker]:
     os.makedirs(spool_dir, mode=0o700, exist_ok=True)
     fanout = TelemetryFanoutCoordinator(spool_dir, db_writer, usage_sink)
-    worker = SessionIndexWorker(replace(resolve_runtime_config(), **index_cfg), fanout.set_session_index_summary)
+    try:
+        worker = SessionIndexWorker(replace(resolve_runtime_config(), **index_cfg), fanout.set_session_index_summary)
+    except Exception:
+        with contextlib.suppress(Exception):
+            fanout.quiesce(0.5)
+        raise
     return fanout, worker
-
 def build_runtime_snapshot(
     fanout: Any, rows_per_flush: float, spool_lag_bytes: int, status: Mapping[str, Any], default_effective: str,
 ) -> MetricsSnapshot:
     base = fanout.get_snapshot() if fanout is not None else MetricsSnapshot()
     return replace(
         base, rows_per_flush=rows_per_flush, spool_lag_bytes=spool_lag_bytes,
-        db_backend_configured=status.get("configured", "auto"),
-        db_backend_effective=status.get("effective", default_effective),
-        db_fallback_used=status.get("fallback_used", False),
-        db_fallback_reason=status.get("fallback_reason", ""),
+        db_backend_configured=status.get("configured", "auto"), db_backend_effective=status.get("effective", default_effective),
+        db_fallback_used=status.get("fallback_used", False), db_fallback_reason=status.get("fallback_reason", ""),
     )
-
+def _run_stop(target: Any, method: str, timeout_s: float, errors: list[str], *, check_thread: bool = False) -> bool:
+    if target is None:
+        return True
+    try:
+        res = getattr(target, method)(timeout_s)
+        ok = True if res is None else bool(res)
+    except Exception as exc:
+        errors.append(f"{method}: {sanitize_backend_error(exc)}")
+        return False
+    if ok and check_thread and isinstance(t := getattr(target, "_thread", None), threading.Thread) and t.is_alive():
+        errors.append(f"{method}: thread alive")
+        return False
+    if not ok:
+        errors.append(f"{method}: returned False")
+    return ok
 def pause_telemetry_workers(
     fanout: Any, session_worker: Any, flush_lock: threading.Lock, timeout_s: float = 1.0,
-) -> bool:
+) -> PauseOutcome:
     """Останавливает fanout/session_worker и ждёт in-flight flush в рамках одного дедлайна."""
-    deadline = time.monotonic() + max(0.0, float(timeout_s))
-    if fanout is not None:
-        with contextlib.suppress(Exception):
-            fanout.quiesce(remaining_seconds(deadline))
-    close_target_quietly(session_worker, remaining_seconds(deadline))
+    deadline, errors = time.monotonic() + max(0.0, float(timeout_s)), []
+    quiesced = _run_stop(fanout, "quiesce", remaining_seconds(deadline), errors)
+    worker_closed = _run_stop(session_worker, "close", remaining_seconds(deadline), errors, check_thread=True)
     acquired = flush_lock.acquire(timeout=remaining_seconds(deadline))
     if acquired:
         flush_lock.release()
-    return acquired
+    else:
+        errors.append("flush_lock: timeout")
+    return PauseOutcome(quiesced and worker_closed and acquired, acquired, quiesced, worker_closed, "; ".join(errors))
 
 
 @final
