@@ -1,10 +1,18 @@
 """E2E-контракт Stage 3: store + fanout + session index + payload и fallback."""
 from __future__ import annotations
 import json
+import sqlite3
+import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 import pytest
+import core.telemetry_fanout as fanout_mod
 from core.request_telemetry import RequestTelemetryStore
+from core.telemetry_ack_store import load_ack_cursor
+from core.telemetry_contracts import SinkName, SinkState
+from core.telemetry_lifecycle import UsageSinkAdapter
+from core.telemetry_spool import SpoolWriter, resolve_spool_config
 
 def _event(index: int) -> dict[str, str]:
     return {"request_id": f"e2e-{index}", "source_id": "bridge", "endpoint": "/v1/chat", "status": "200"}
@@ -101,5 +109,132 @@ def test_duckdb_direct_sqlite_rows(tmp_path, monkeypatch):
         assert store.ensure_open()
         assert store.record_request(_event(1))
         assert store.flush() == 1
+    finally:
+        store.close()
+
+
+def test_rw001_usage_sink_oserror_none_and_tail_recovery(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "true")
+    monkeypatch.setattr(fanout_mod.time, "monotonic", lambda: now[0])
+    store = _store(tmp_path, spool_dir=str(tmp_path / "spool"), usage_log_enabled=True, usage_log_path=str(tmp_path / "u.jsonl"))
+    try:
+        assert store.ensure_open()
+        real_writer = store._usage_log
+        written_rows: list[int] = []
+        fail = {"on": True}
+        def _write(rows, names=None):
+            if fail["on"]:
+                raise OSError("disk io error")
+            written_rows.append(len(rows))
+            return real_writer.write_rows(rows, names)
+        store._usage_log = SimpleNamespace(write_rows=_write, recover_tail_keys=real_writer.recover_tail_keys, status_snapshot=real_writer.status_snapshot, close=lambda: None)
+        assert store.record_request(_event(1)) and store.flush() == 1
+        assert _count(store) == 1 and store._stats["usage_log_errors"] == 1
+        snap = store.runtime_snapshot()
+        assert dict(snap.sink_states)["usage_jsonl"] == SinkState.DEGRADED_OVERFLOW.value
+        assert dict(snap.sink_overflow_counts)["usage_jsonl"] == 1
+        assert "e2e-1" not in store._fanout._runtimes[SinkName.USAGE_JSONL].tail_keys
+        gaps = [json.loads(line) for line in (tmp_path / "spool" / "sink_overflow_gaps.jsonl").read_text().splitlines()]
+        assert len(gaps) == 1 and gaps[0]["sink"] == "usage_jsonl"
+        fail["on"], now[0] = False, 102.0
+        assert store.record_request(_event(2)) and store.flush() == 1
+        assert written_rows == [1] and dict(store.runtime_snapshot().sink_states)["usage_jsonl"] == SinkState.ACTIVE.value
+        assert "e2e-2" in UsageSinkAdapter(store).recover_tail_keys(10)
+        store._usage_log = None
+        assert store.record_request(_event(3)) and store.flush() == 1
+        assert dict(store.runtime_snapshot().sink_states)["usage_jsonl"] == SinkState.DEGRADED_OVERFLOW.value
+        assert "e2e-3" not in store._fanout._runtimes[SinkName.USAGE_JSONL].tail_keys
+        cur = load_ack_cursor(str(tmp_path / "spool"), SinkName.USAGE_JSONL, store._fanout_key)
+        assert cur is not None and cur.state is SinkState.DEGRADED_OVERFLOW
+    finally:
+        store.close()
+
+
+def test_rw002_worker_lifecycle_and_zero_spawn_on_fail_or_close(tmp_path, monkeypatch):
+    monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("BRIDGE_TELEMETRY_SESSION_INDEX_ENABLED", "1")
+    monkeypatch.setenv("BRIDGE_TELEMETRY_SESSIONS_DIR", str(tmp_path / "sessions"))
+    monkeypatch.setenv("BRIDGE_TELEMETRY_SESSION_INDEX_DB", str(tmp_path / "idx.sqlite3"))
+    (tmp_path / "sessions").mkdir()
+    store = _store(tmp_path / "live", autostart=True, session_index_interval_s=0.05)
+    workers = []
+    try:
+        for cycle in range(3):
+            monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "true")
+            assert store.ensure_open() is True
+            workers.append(store._session_worker)
+            writer = store._thread
+            assert store.record_request(_event(cycle)) and store.flush() == 1
+            monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "false")
+            assert store.ensure_open() is False
+            assert store._fanout is None and store._session_worker is None and store._thread is writer
+            assert workers[-1]._thread is not None and not workers[-1]._thread.is_alive()
+            with pytest.raises(sqlite3.ProgrammingError):
+                workers[-1]._store._conn.execute("SELECT 1")
+    finally:
+        store.close()
+    monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "true")
+    assert store.ensure_open() is False and store._fanout is None and store._session_worker is None
+    monkeypatch.setenv("BRIDGE_TELEMETRY_DB_BACKEND", "duckdb")
+    monkeypatch.setattr("core.request_telemetry.duckdb", None)
+    broken = RequestTelemetryStore(str(tmp_path / "broken" / "t.duckdb"), autostart=True)
+    try:
+        assert broken.ensure_open() is False
+        assert (broken._ready, broken._fanout, broken._session_worker, broken._thread) == (False, None, None, None)
+        assert broken.runtime_snapshot().db_backend_effective == "disabled"
+        assert broken.runtime_snapshot().db_fallback_reason
+    finally:
+        broken.close()
+
+
+def test_rw003_concurrent_slow_flush_and_spool_zero_writes_after_pause(tmp_path, monkeypatch):
+    monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "true")
+    monkeypatch.setenv("BRIDGE_TELEMETRY_BRIDGES", "1")
+    spool_dir = tmp_path / "spool"
+    store = _store(tmp_path, spool_dir=str(spool_dir), batch_size=1)
+    try:
+        assert store.ensure_open()
+        writes: list[str] = []
+        entered, real_insert = threading.Event(), store._insert
+        def _slow_insert(batch):
+            entered.set()
+            time.sleep(0.08)
+            real_insert(batch)
+            writes.append(str(batch[0][0]))
+        monkeypatch.setattr(store, "_insert", _slow_insert)
+        assert store.record_request(_event(1)) and store.record_request(_event(2))
+        SpoolWriter("agy-9887", resolve_spool_config({"spool_dir": str(spool_dir), "spool_enabled": True})).write_event(_event(3))
+        worker = threading.Thread(target=store.flush)
+        worker.start()
+        assert entered.wait(timeout=1.0)
+        monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "false")
+        assert store.ensure_open() is False
+        after_pause = list(writes)
+        worker.join(timeout=2.0)
+        assert not worker.is_alive() and writes == after_pause
+        assert len(writes) == 1 and store._write_spool_events([_event(4)]) is None
+        assert _count(store) == 1
+    finally:
+        store.close()
+
+
+def test_rw004_bridges_flag_cold_start_and_live_toggle(tmp_path, monkeypatch):
+    monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(tmp_path / "absent.json"))
+    monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "1")
+    monkeypatch.setenv("BRIDGE_TELEMETRY_BRIDGES", "0")
+    db_dir = tmp_path / "cold"
+    store = RequestTelemetryStore(str(db_dir / "t.duckdb"), force_sqlite=True, autostart=True)
+    try:
+        assert store.ensure_open() is False
+        assert store.record_request(_event(1)) is False
+        assert (store._ready, store._opened, store._fanout, store._session_worker, store._thread) == (False, False, None, None, None)
+        assert not db_dir.exists()
+        monkeypatch.setenv("BRIDGE_TELEMETRY_BRIDGES", "1")
+        assert store.ensure_open() is True and store.record_request(_event(2)) is True
+        assert store.flush() == 1 and _count(store) == 1
+        monkeypatch.setenv("BRIDGE_TELEMETRY_BRIDGES", "0")
+        assert store.ensure_open() is False and store.record_request(_event(3)) is False
+        assert store.flush() == 0 and _count(store) == 1
     finally:
         store.close()

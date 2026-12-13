@@ -3,6 +3,7 @@
 from __future__ import annotations
 import errno
 import importlib
+import io
 import json
 import math
 import os
@@ -54,7 +55,7 @@ def _bump_counter(store: SessionIndexStore, name: str, amount: int = 1) -> None:
     with store._lock:
         setattr(store, name, getattr(store, name) + amount)
 
-def _aggregate(lines: Iterator[bytes], rel_path: str) -> tuple[str, int, int, float, float]:
+def _aggregate(lines: Iterator[bytes] | Iterator[str], rel_path: str) -> tuple[str, int, int, float, float]:
     session_id = os.path.basename(rel_path).removesuffix(".zstd").removesuffix(".zst").removesuffix(".jsonl")
     count = errors = 0
     first = last = 0.0
@@ -83,10 +84,18 @@ def _cli_zstd(raw: IO[bytes]) -> Iterator[IO[bytes]]:
     assert process.stdout is not None
     try:
         yield process.stdout
+        while process.stdout.read(io.DEFAULT_BUFFER_SIZE):
+            pass
+        process.wait(timeout=1.0)
+        if process.returncode != 0:
+            raise ValueError(f"zstd decompression failed: exit {process.returncode}")
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=1.0)
+        raise
     finally:
         process.stdout.close()
-        process.kill()
-        process.wait(timeout=1.0)
 class SessionIndexStore:
     """SQLite с агрегатами JSONL; чтение только внутри sessions_dir."""
     def __init__(self, cfg: TelemetryRuntimeConfig, decompressor: Decompressor | None = None) -> None:
@@ -150,12 +159,13 @@ class SessionIndexStore:
                 self._index_file(path, rel, info)
         return complete
     def _index_file(self, path: str, rel_path: str, info: os.stat_result) -> None:
+        self._bump("scanned_files")
         row = self._conn.execute("SELECT size_bytes, mtime_ns FROM sessions_meta WHERE rel_path = ?", (rel_path,)).fetchone()
         if row is not None and tuple(row) == (info.st_size, info.st_mtime_ns):
             self._bump("skipped_unchanged")
             return
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
         except OSError as exc:
             self._bump("symlink_rejected" if exc.errno == errno.ELOOP else "error_count")
             return
@@ -182,7 +192,7 @@ class SessionIndexStore:
         if row is None:
             self._bump("indexed_sessions")
     @contextmanager
-    def _stream(self, raw: IO[bytes], compressed: bool) -> Iterator[Iterator[bytes]]:
+    def _stream(self, raw: IO[bytes], compressed: bool) -> Iterator[Iterator[bytes] | Iterator[str]]:
         if not compressed:
             yield iter(raw)
             return
@@ -192,10 +202,15 @@ class SessionIndexStore:
                 try:
                     module = importlib.import_module(name)
                     factory = getattr(module, "ZstdFile", None)
-                    reader = factory(raw, "rb") if factory else module.ZstdDecompressor().stream_reader(raw)
-                    break
+                    if factory:
+                        reader = factory(raw, "rb")
+                        break
+                    reader = module.ZstdDecompressor().stream_reader(raw, closefd=False)
                 except (ImportError, AttributeError):
                     continue
+                with io.TextIOWrapper(reader, encoding="utf-8", errors="replace") as text:
+                    yield iter(text)
+                return
         with _cli_zstd(raw) if reader is None else reader as stream:
             yield iter(stream)
     def prune_missing(self, seen: set[str] | None = None) -> None:

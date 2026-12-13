@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import stat
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -60,23 +61,57 @@ def list_segments(sdir: str) -> list[str]:
     )
 
 
+def resolve_segment_path(spool_dir: str, rel_name: str) -> str:
+    """Проверить, что `rel_name` не выходит за пределы `spool_dir`."""
+    if not rel_name or rel_name in (".", "..") or "/" in rel_name or "\\" in rel_name or os.path.basename(rel_name) != rel_name:
+        raise OSError(f"invalid segment name: {rel_name!r}")
+    return os.path.join(spool_dir, rel_name)
+
+
+def open_regular_ro(path: str) -> tuple[int, os.stat_result]:
+    """Неблокирующе открыть регулярный файл read-only без следования по symlink."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise OSError("segment is not a regular file")
+        return fd, opened
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _immutable_created_ns(st: os.stat_result) -> int:
+    """Извлечь неизменяемый birthtime в нс (0 при отсутствии; никогда не st_ctime_ns)."""
+    birth_ns = getattr(st, "st_birthtime_ns", None)
+    if isinstance(birth_ns, int) and not isinstance(birth_ns, bool) and birth_ns > 0:
+        return birth_ns
+    birth_s = getattr(st, "st_birthtime", None)
+    if isinstance(birth_s, (int, float)) and not isinstance(birth_s, bool) and math.isfinite(birth_s) and birth_s > 0.0:
+        return int(round(birth_s * 1_000_000_000))
+    return 0
+
+
+def is_provisional_segment_key(key: SegmentKey) -> bool:
+    """True, если первая строка сегмента не завершена (`\\n` не достигнут до 4096 B)."""
+    return not key.first_line_sha256
+
+
 def build_segment_key(spool_dir: str, rel_name: str) -> SegmentKey:
-    """Снимок identity сегмента и sha256 первого префикса <=4096 B (CLM-04)."""
-    path = os.path.join(spool_dir, rel_name)
-    st = os.stat(path)
-    ident = (st.st_dev, st.st_ino)
-    with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as fh:
+    """Снимок неизменяемого identity сегмента и sha256 завершённой первой строки <=4096 B (CLM-04)."""
+    path = resolve_segment_path(spool_dir, rel_name)
+    fd, opened = open_regular_ro(path)
+    ident = (opened.st_dev, opened.st_ino)
+    with os.fdopen(fd, "rb") as fh:
         first = fh.readline(4096)
-        opened = os.fstat(fh.fileno())
-    after = os.stat(path)
-    if (opened.st_dev, opened.st_ino) != ident or (after.st_dev, after.st_ino) != ident:
+    after = os.lstat(path)
+    if not stat.S_ISREG(after.st_mode) or (after.st_dev, after.st_ino) != ident:
         raise OSError("segment replaced while reading")
-    created_ns = getattr(st, "st_birthtime_ns", st.st_ctime_ns)
-    return SegmentKey(
-        f"{st.st_dev}:{st.st_ino}:{created_ns}",
-        hashlib.sha256(first).hexdigest(),
-        created_ns, st.st_ino, rel_name, st.st_dev,
-    )
+    created_ns = _immutable_created_ns(opened)
+    first_sha = hashlib.sha256(first).hexdigest() if (first.endswith(b"\n") or len(first) >= 4096) else ""
+    uid = f"{opened.st_dev}:{opened.st_ino}:{created_ns}:{first_sha[:16] or 'provisional'}"
+    return SegmentKey(uid, first_sha, created_ns, opened.st_ino, rel_name, opened.st_dev)
 
 
 def parse_segment_meta(name: str) -> tuple[str, int, int] | None:

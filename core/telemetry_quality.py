@@ -27,7 +27,7 @@ _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             r"(?i)\b(?:authorization|proxy-authorization)\s*[:=]\s*"
-            r"(?:bearer|basic|token|digest)\s+[^\s,;\"'}]+"
+            r"(?:bearer|basic|token|digest)\s+[^\s,;}]+"
         ),
         REDACTED_MARKER,
     ),
@@ -44,8 +44,13 @@ _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\beyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]*"), REDACTED_MARKER),
     (
         re.compile(
-            r"(?i)[\"']?(?:api[_-]?key|token|secret|password|passwd|pwd|authorization|client_secret|key)[\"']?"
-            r"\s*[:=]\s*(?:[\"'][^\"']*(?:[\"']|$)|[^\s,;\"'}]+)"
+            r"(?i)(?:\\?[\"'])?(?:api[_-]?key|token|secret|password|passwd|pwd|authorization|client_secret|key)(?:\\?[\"'])?"
+            r"\s*[:=]\s*(?:"
+            r"\\\"(?>(?:\\\\\\\\|\\\\\\\"|\\\\[^\"\\]|\\[^\"\\]|[^\"\\])*)(?:\\\"|$)"
+            r"|\"(?>(?:\\.|[^\"\\])*)(?:\"|$)"
+            r"|'(?>(?:\\.|[^'\\])*)(?:'|$)"
+            r"|[^\s,;}]+"
+            r")"
         ),
         REDACTED_MARKER,
     ),
@@ -57,7 +62,13 @@ _RATE_LIMIT_RE: re.Pattern[str] = re.compile(
 
 
 def _is_valid_epoch(value: float) -> bool:
-    return math.isfinite(value) and 0.0 < value <= MAX_VALID_TS_EPOCH
+    if isinstance(value, bool):
+        return False
+    try:
+        numeric = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return False
+    return math.isfinite(numeric) and 0.0 < numeric <= MAX_VALID_TS_EPOCH
 
 
 def _parse_iso_epoch(ts_iso: str) -> float | None:
@@ -130,13 +141,12 @@ def build_event_identity(
 def _to_epoch_float(value: object) -> float:
     if isinstance(value, bool):
         return math.nan
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
+    if isinstance(value, (int, float, str)):
         try:
-            return float(value)
-        except ValueError:
+            numeric = float(value)
+        except (ValueError, TypeError, OverflowError):
             return math.nan
+        return numeric if math.isfinite(numeric) else math.nan
     return math.nan
 
 

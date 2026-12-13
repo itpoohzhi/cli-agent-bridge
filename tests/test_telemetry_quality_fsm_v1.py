@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import ast
 import math
+import os
+import time
 from collections.abc import Mapping
 from dataclasses import FrozenInstanceError
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from core.telemetry_contracts import QualityReport, SinkName, SinkState
+from core.telemetry_ack_store import resume_offset, save_ack_cursor
+from core.telemetry_contracts import QualityReport, SinkAckCursor, SinkName, SinkState
+from core.telemetry_spool_common import build_segment_key, is_provisional_segment_key
 from core.telemetry_quality import (
     audit_quality_batch, build_event_identity, classify_error_and_rate_limit, coerce_ts_epoch, redact_sensitive_text,
 )
@@ -127,6 +132,78 @@ def test_quality_audit_counts_and_preserves_iso() -> None:
     )
     assert tuple(str(row.get("ts_iso")) for row in rows) == before
     assert audit_quality_batch(()) == QualityReport()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "password=\"prefix'CANARY_SECRET\"",
+        "password='prefix\"CANARY_SECRET'",
+        '{"password": "prefix\\"CANARY_SECRET", "ok": 1}',
+        '{"msg": "{\\"password\\": \\"prefix\\\\\\"CANARY_SECRET\\", \\"ok\\": 1}"}',
+        "password=\"unclosed'CANARY_SECRET",
+        "password=unquoted'CANARY_SECRET",
+        'password=unquoted"CANARY_SECRET',
+        "Authorization: Bearer prefix'CANARY_SECRET",
+    ],
+)
+def test_redact_and_classify_500_never_leak_quoted_or_escaped_secrets(raw: str) -> None:
+    """RW-020: вложенные/экранированные кавычки и неоднозначные значения не пропускают хвост секрета."""
+    cleaned, changed = redact_sensitive_text(raw)
+    assert changed is True
+    assert "CANARY_SECRET" not in cleaned
+    assert "[REDACTED]" in cleaned
+    err_type, is_502 = classify_error_and_rate_limit(500, raw)
+    assert is_502 is False
+    assert "CANARY_SECRET" not in err_type
+
+
+@pytest.mark.parametrize("huge_ts", [10**400, -(10**400)])
+def test_huge_int_ts_epoch_coerced_without_overflow(huge_ts: int) -> None:
+    """RW-022: гигантские int (10**400, -10**400) не вызывают OverflowError и коэрсятся из ts_iso."""
+    assert coerce_ts_epoch(huge_ts, "2024-01-01T00:00:00Z") == (1_704_067_200.0, True)
+    report = audit_quality_batch((_row(huge_ts, "2024-01-01T00:00:00Z", 200, "", "abc"),))
+    assert report.coerced_ts_count == 1
+    assert report.digest_present_count == 1
+
+
+def test_build_segment_key_immutable_provisional_and_safe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """RW-007: неизменяемый SegmentKey (без st_ctime_ns), provisional до \n, защита от traversal/FIFO."""
+    seg = tmp_path / f"spool-s-{os.getpid()}-000001.ndjson"
+    _ = seg.write_bytes(b'{"id":1')
+    k0 = build_segment_key(str(tmp_path), seg.name)
+    assert is_provisional_segment_key(k0) and k0.first_line_sha256 == ""
+    with seg.open("ab") as fh:
+        _ = fh.write(b"}\n")
+    k1 = build_segment_key(str(tmp_path), seg.name)
+    assert not is_provisional_segment_key(k1) and k1.segment_uid != k0.segment_uid
+    save_ack_cursor(str(tmp_path), SinkAckCursor(SinkName.DB, k1, seg.stat().st_size, "e1", SinkState.ACTIVE))
+    with seg.open("ab") as fh:
+        _ = fh.write(b'{"id":2}\n')
+    os.chmod(seg, 0o640)
+    k2 = build_segment_key(str(tmp_path), seg.name)
+    assert k2 == k1 and resume_offset(str(tmp_path), SinkName.DB, k2) == len(b'{"id":1}\n')
+    real_fstat = os.fstat
+    seg_mode = seg.stat().st_mode
+
+    def _linux_fstat(fd: int) -> SimpleNamespace:
+        return SimpleNamespace(st_mode=real_fstat(fd).st_mode, st_dev=7, st_ino=9, st_ctime_ns=time.time_ns())
+
+    def _linux_lstat(_path: str) -> SimpleNamespace:
+        return SimpleNamespace(st_mode=seg_mode, st_dev=7, st_ino=9)
+
+    monkeypatch.setattr(os, "fstat", _linux_fstat)
+    monkeypatch.setattr(os, "lstat", _linux_lstat)
+    kl1, kl2 = build_segment_key(str(tmp_path), seg.name), build_segment_key(str(tmp_path), seg.name)
+    assert kl1.created_ns == 0 and kl1 == kl2
+    monkeypatch.undo()
+    _ = seg.write_bytes(b'{"id":999}\n')
+    assert build_segment_key(str(tmp_path), seg.name).segment_uid != k1.segment_uid
+    os.mkfifo(tmp_path / "spool-fifo.ndjson")
+    with pytest.raises(OSError):
+        _ = build_segment_key(str(tmp_path), "../escape.ndjson")
+    with pytest.raises(OSError):
+        _ = build_segment_key(str(tmp_path), "spool-fifo.ndjson")
 
 
 def _snap(

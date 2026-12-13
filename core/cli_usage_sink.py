@@ -262,12 +262,12 @@ class CliUsageSinkAdapter:
             st = self._sink.write_status(self._prepare(event))
             if st == "written":
                 written += 1
+                self._written += 1
             elif st == "disabled":
                 self._last_status = "disabled"
                 return written, "disabled"
             else:
                 had_error, self._errors = True, self._errors + 1
-        self._written += written
         self._last_status = "overflow_or_error" if had_error else "written"
         return written, self._last_status
     def write_batch(self, events: Sequence[EventRecordLike]) -> int: return self.write_batch_with_status(events)[0]

@@ -6,6 +6,10 @@ import io
 import json
 import sqlite3
 import stat
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
 import threading
 import time
 from pathlib import Path
@@ -153,6 +157,106 @@ def test_incremental_scan_skips_unchanged_without_decompression(tmp_path: Path) 
         assert decompressor.calls == 1
         assert summary.skipped_unchanged == 1
         assert summary.indexed_sessions == 1
+    finally:
+        store.close()
+
+
+def test_zstandard_binary_reader_uses_text_wrapper(tmp_path: Path) -> None:
+    """The Python <3.14 fallback reads binary chunks without line iteration."""
+    cfg = make_cfg(tmp_path)
+    write_session(Path(cfg.sessions_dir), "session.jsonl.zstd", b"compressed")
+
+    class BinaryReader(io.BytesIO):
+        def __iter__(self) -> BinaryReader:
+            raise io.UnsupportedOperation("binary reader has no line iterator")
+
+        def readline(self, size: int = -1) -> bytes:
+            raise io.UnsupportedOperation("binary reader has no readline")
+
+    reader = BinaryReader(b'{"session_id":"binary","message":"\xff"}\n{"ts":200}\n')
+    captured_raw: list[BinaryIO] = []
+
+    def stream_reader(raw: BinaryIO, *, closefd: bool) -> BinaryReader:
+        assert closefd is False
+        captured_raw.append(raw)
+        return reader
+
+    module = SimpleNamespace(ZstdDecompressor=lambda: SimpleNamespace(stream_reader=stream_reader))
+
+    def import_module(name: str) -> SimpleNamespace:
+        if name == "compression.zstd":
+            raise ImportError(name)
+        assert name == "zstandard"
+        return module
+
+    store = SessionIndexStore(cfg)
+    try:
+        with patch("core.session_index.importlib.import_module", side_effect=import_module):
+            summary = store.scan_once()
+        assert summary.error_count == 0
+        assert summary.indexed_sessions == 1
+        assert rows(store.db_path)[0][1] == "binary"
+        assert rows(store.db_path)[0][4:6] == (2, 0)
+        assert reader.closed
+        assert captured_raw[0].closed
+    finally:
+        store.close()
+
+
+def test_scanned_files_counts_all_eligible_visits(tmp_path: Path) -> None:
+    """Both initial indexing and unchanged visits contribute to scan counters."""
+    cfg = make_cfg(tmp_path)
+    root = Path(cfg.sessions_dir)
+    write_session(root, "one.jsonl")
+    write_session(root, "two.jsonl")
+    write_session(root, "ignored.txt")
+    (root / "directory.jsonl").mkdir()
+    store = SessionIndexStore(cfg)
+    try:
+        first = store.scan_once()
+        assert first.scanned_files == 2
+        assert first.indexed_sessions == 2
+        second = store.scan_once()
+        assert second.scanned_files == 4
+        assert second.skipped_unchanged == 2
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("suffix", ["zst", "zstd"])
+def test_cli_zstd_failure_preserves_prior_aggregate(tmp_path: Path, suffix: str) -> None:
+    """A valid stdout prefix followed by a failed exit never replaces metadata."""
+    cfg = make_cfg(tmp_path)
+    path = write_session(Path(cfg.sessions_dir), f"session.jsonl.{suffix}", b"valid")
+    store = SessionIndexStore(cfg, decompressor=CountingDecompressor(b'{"session_id":"prior"}\n'))
+    try:
+        store.scan_once()
+        prior = rows(store.db_path)
+        store._decompressor = None
+        path.write_bytes(b"corrupt-truncated-frame")
+        process = SimpleNamespace(
+            stdout=io.BytesIO(b'{"session_id":"partial"}\n'), returncode=None,
+        )
+
+        def wait(timeout: float) -> int:
+            assert timeout > 0
+            assert process.stdout.tell() == len(process.stdout.getvalue())
+            assert not process.stdout.closed
+            process.returncode = 1
+            return 1
+
+        with patch("core.session_index.subprocess.Popen") as popen, patch(
+            "core.session_index.importlib.import_module", side_effect=ImportError
+        ):
+            popen.return_value = process
+            with patch.object(process, "wait", side_effect=wait, create=True), patch.object(
+                process, "poll", return_value=1, create=True
+            ), patch.object(process, "kill", create=True) as kill:
+                summary = store.scan_once()
+                assert summary.error_count == 1
+                assert rows(store.db_path) == prior
+                assert process.stdout.closed
+                kill.assert_not_called()
     finally:
         store.close()
 

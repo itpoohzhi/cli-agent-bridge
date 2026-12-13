@@ -1,7 +1,9 @@
-"""Координатор fan-out: независимые FSM-синки, tail recovery, overflow и epoch-quiesce."""
+"""Independent sink fan-out with durable gaps, monotonic retries and a quiesce barrier."""
 
 from __future__ import annotations
 
+import json
+import os
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -13,29 +15,20 @@ from core.telemetry_contracts import (
     EventRecordLike, MetricsSnapshot, SegmentKey, SessionIndexSummary, SinkAckCursor,
     SinkAdapterProtocol as _SinkAdapter, SinkName, SinkOverflowGap, SinkState, SnapshotProvider,
 )
-from core.telemetry_sink_fsm import SinkFsmDecision, SinkFsmEvent, SinkFsmSnapshot, transition
+from core.telemetry_gap_journal import read_records, same_segment
+from core.telemetry_sink_fsm import SinkFsmDecision, SinkFsmEvent, SinkFsmSnapshot, event_key, initial_fsm, pending_events, transition
 from core.telemetry_spool_ingest import SegmentBatch
 
 _TAIL_LIMIT, _ORDER = 100, (SinkName.DB, SinkName.USAGE_JSONL, SinkName.CLI_USAGE_JSONL)
 _SECONDARY = frozenset((SinkName.USAGE_JSONL, SinkName.CLI_USAGE_JSONL))
-_LIVE = frozenset((SinkState.ACTIVE, SinkState.RETRY_BACKOFF, SinkState.DEGRADED_OVERFLOW))
 type _DbSink = Callable[[Sequence[EventRecordLike]], int] | _SinkAdapter | None
-
-
-def _event_key(event: EventRecordLike) -> str:
-    return next((value for name in ("event_id", "_spool_id", "request_id")
-                 if isinstance(value := event.get(name), str) and value), "")
 
 
 @final
 class _CallbackSink:
     sink_name = SinkName.DB
-
     def __init__(self, writer: Callable[[Sequence[EventRecordLike]], int]) -> None: self._writer = writer
-
-    def write_batch(self, events: Sequence[EventRecordLike]) -> int:
-        return self._writer(events)
-
+    def write_batch(self, events: Sequence[EventRecordLike]) -> int: return self._writer(events)
     def recover_tail_keys(self, limit: int) -> frozenset[str]: return frozenset()
 
 
@@ -58,55 +51,53 @@ def _adapt(value: object, sink: SinkName) -> _SinkAdapter | None:
     raise TypeError(f"{sink.value} sink must implement write_batch/recover_tail_keys")
 
 
-def _initial_state(sink: SinkName, cursor: SinkAckCursor | None, enabled: bool) -> SinkState:
-    if cursor and cursor.state in (SinkState.DISABLED, SinkState.RETRY_BACKOFF, SinkState.DEGRADED_OVERFLOW):
-        return cursor.state
-    return SinkState.ACTIVE if enabled else SinkState.DISABLED
-
-
-def _initial_fsm(sink: SinkName, cursor: SinkAckCursor | None, enabled: bool, epoch: int) -> SinkFsmSnapshot:
-    return SinkFsmSnapshot(sink, _initial_state(sink, cursor, enabled), epoch,
-                           cursor.error_count if cursor else 0, cursor.next_retry_epoch if cursor else 0.0)
-
-
-def _pending_events(batch: SegmentBatch, cursor: SinkAckCursor | None, tail: frozenset[str]) -> list[EventRecordLike]:
-    if cursor and cursor.offset >= batch.end_offset:
-        return []
-    seen, events = set(tail), []
-    for event in batch.events:
-        key = _event_key(event)
-        if key:
-            if key in seen:
-                continue
-            seen.add(key)
-        events.append(event)
-    return events
+def _event_ends(spool_dir: str, batch: SegmentBatch) -> tuple[int, ...]:
+    """Recover exact physical offsets; synthetic batches retain their index-based contract."""
+    supplied = getattr(batch, "event_end_offsets", ())
+    if supplied and len(supplied) == len(batch.events):
+        return tuple(supplied)
+    try:
+        path = os.path.join(spool_dir, os.path.basename(batch.segment_key.rel_path))
+        with open(path, "rb") as stream:
+            stream.seek(batch.start_offset)
+            ends, index = [], 0
+            while stream.tell() < batch.end_offset and index < len(batch.events):
+                raw = stream.readline(batch.end_offset - stream.tell())
+                if not raw:
+                    break
+                try:
+                    row = json.loads(raw)
+                except ValueError:
+                    continue
+                if row == batch.events[index]:
+                    ends.append(stream.tell())
+                    index += 1
+            if index == len(batch.events):
+                return tuple(ends)
+    except OSError:
+        pass
+    size = batch.end_offset - batch.start_offset
+    return tuple(batch.start_offset + size * i // len(batch.events) for i in range(1, len(batch.events) + 1))
 
 
 class TelemetryFanoutCoordinator(SnapshotProvider):
-    """Последовательный fan-out с lock-free читаемым снимком метрик."""
-
+    """Serial writes with a separately published, nonblocking metrics snapshot."""
     def __init__(
         self, spool_dir: str, db_sink: _DbSink, usage_jsonl_sink: _SinkAdapter | None = None,
         cli_usage_jsonl_sink: _SinkAdapter | None = None,
     ) -> None:
         self._spool_dir = spool_dir
-        supplied = (db_sink, usage_jsonl_sink, cli_usage_jsonl_sink)
-        adapters = {s: _adapt(a, s) for s, a in zip(_ORDER, supplied, strict=True)}
-        self._runtimes = {
-            s: _Runtime(adapters[s], SinkFsmSnapshot(s, SinkState.ACTIVE if adapters[s] else SinkState.DISABLED, 0))
-            for s in _ORDER
-        }
+        adapters = {s: _adapt(a, s) for s, a in zip(_ORDER, (db_sink, usage_jsonl_sink, cli_usage_jsonl_sink), strict=True)}
+        self._enabled = {s: adapters[s] is not None for s in _ORDER}
+        self._runtimes = {s: _Runtime(adapters[s], SinkFsmSnapshot(s, SinkState.ACTIVE if adapters[s] else SinkState.DISABLED, 0)) for s in _ORDER}
         self._write_lock, self._state_lock, self._snapshot_lock = threading.Lock(), threading.Lock(), threading.Lock()
         self._snapshot, self._segment_key, self._epoch, self._quiesced = MetricsSnapshot(), None, 0, False
         self._publish()
 
     @property
     def epoch(self) -> int: return self._epoch
-
     def get_snapshot(self) -> MetricsSnapshot: return self._snapshot
     def set_session_index_summary(self, summary: SessionIndexSummary) -> None:
-
         with self._snapshot_lock:
             self._snapshot = replace(self._snapshot, session_index=summary, updated_epoch=time.time())
 
@@ -117,146 +108,167 @@ class TelemetryFanoutCoordinator(SnapshotProvider):
             self._snapshot = replace(self._snapshot, sink_states=states, sink_overflow_counts=counts, updated_epoch=time.time())
 
     def _transition(self, sink: SinkName, kind: str, *, overflow: bool = False) -> SinkFsmDecision:
-        decision = transition(self._runtimes[sink].fsm, SinkFsmEvent(kind, self._epoch, time.time(), overflow_detected=overflow))
+        decision = transition(self._runtimes[sink].fsm, SinkFsmEvent(kind, self._epoch, time.monotonic(), overflow))
         self._runtimes[sink].fsm = decision.next_snapshot
         return decision
 
     @staticmethod
     def _recover_keys(adapter: _SinkAdapter | None) -> frozenset[str]:
-        if adapter is None:
-            return frozenset()
         try:
-            return frozenset(adapter.recover_tail_keys(_TAIL_LIMIT))
-        except Exception:  # noqa: BLE001 - отказ одного синка не блокирует остальные
-            return frozenset()
+            return frozenset(adapter.recover_tail_keys(_TAIL_LIMIT)) if adapter else frozenset()
+        except Exception:
+            return frozenset()  # noqa: BLE001 - isolate adapter failure
 
-    def _begin_segment(self, key: SegmentKey) -> None:
-        previous = self._segment_key
-        if previous and (previous.segment_uid, previous.first_line_sha256) == (key.segment_uid, key.first_line_sha256):
-            return
-        self._segment_key, self._epoch = key, self._epoch + 1
-        for sink, runtime in self._runtimes.items():
-            cursor = load_ack_cursor(self._spool_dir, sink, key)
-            runtime.cursor = cursor
-            runtime.fsm = _initial_fsm(sink, cursor, runtime.adapter is not None, self._epoch)
-            runtime.tail_keys = self._recover_keys(runtime.adapter)
+    def _begin_segment(self, key: SegmentKey) -> bool:
+        with self._state_lock:
+            if self._quiesced:
+                return False
+            if self._segment_key and same_segment(self._segment_key, key):
+                return True
+        recovered = {s: (load_ack_cursor(self._spool_dir, s, key), self._recover_keys(r.adapter)) for s, r in self._runtimes.items()}
+        with self._state_lock:
+            if self._quiesced:
+                return False
+            self._segment_key, self._epoch = key, self._epoch + 1
+            for sink, runtime in self._runtimes.items():
+                runtime.cursor, runtime.tail_keys = recovered[sink]
+                runtime.fsm = initial_fsm(runtime.fsm, runtime.cursor, self._enabled[sink], self._epoch, time.monotonic())
+            return True
 
     def _store_cursor(self, cursor: SinkAckCursor) -> None:
-        try:
-            save_ack_cursor(self._spool_dir, cursor)
-        except OSError:
-            pass
+        save_ack_cursor(self._spool_dir, cursor)
         self._runtimes[cursor.sink].cursor = cursor
 
-    def _save_ack(self, sink: SinkName, batch: SegmentBatch, state: SinkState, events: Sequence[EventRecordLike]) -> None:
+    def _save_ack(self, sink: SinkName, batch: SegmentBatch, events: Sequence[EventRecordLike]) -> None:
         runtime, previous = self._runtimes[sink], self._runtimes[sink].cursor
-        cursor = SinkAckCursor(
+        self._store_cursor(SinkAckCursor(
             sink, batch.segment_key, max(previous.offset if previous else 0, batch.end_offset),
-            _event_key(events[-1]) if events else (previous.last_event_key if previous else ""),
-            state, runtime.fsm.consecutive_errors, runtime.fsm.next_retry_epoch,
-        )
-        self._store_cursor(cursor)
+            event_key(events[-1]) if events else (previous.last_event_key if previous else ""),
+            runtime.fsm.state, runtime.fsm.consecutive_errors, runtime.fsm.next_retry_epoch,
+        ))
 
     def _gap(self, sink: SinkName, key: SegmentKey, dropped: int, reason: str) -> None:
+        if any(g.sink is sink and same_segment(g.segment_key, key) and g.reason == reason for g, _, _, _ in read_records(self._spool_dir)):
+            return
+        append_overflow_gap(self._spool_dir, SinkOverflowGap(sink, key, dropped, time.time(), reason))
         self._runtimes[sink].overflow += dropped
-        try:
-            append_overflow_gap(self._spool_dir, SinkOverflowGap(sink, key, dropped, time.time(), reason))
-        except OSError:
-            pass
 
-    def _write_sink(self, sink: SinkName, batch: SegmentBatch, epoch: int) -> int:
+    def _batch_gap(self, sink: SinkName, batch: SegmentBatch, dropped: int, reason: str) -> None:
+        cursor = self._runtimes[sink].cursor
+        start = max(batch.start_offset, cursor.offset if cursor else 0)
+        suffix = f":{start}:{batch.end_offset}"
+        reason = next((g.reason for g, _, _, _ in read_records(self._spool_dir)
+                       if g.sink is sink and same_segment(g.segment_key, batch.segment_key)
+                       and g.reason.endswith(suffix)), reason + suffix)
+        self._gap(sink, batch.segment_key, dropped, reason)
+
+    def _write_sink(self, sink: SinkName, batch: SegmentBatch, ends: Sequence[int]) -> int:
         runtime = self._runtimes[sink]
         with self._state_lock:
-            if self._quiesced or epoch != self._epoch or runtime.fsm.state in (SinkState.DISABLED, SinkState.QUIESCING, SinkState.QUIESCED):
+            if self._quiesced or runtime.fsm.state is SinkState.DISABLED:
                 return 0
-            events = _pending_events(batch, runtime.cursor, runtime.tail_keys)
+            events = pending_events(batch.events, ends, runtime.cursor, runtime.tail_keys)
             if not events:
                 if runtime.cursor is None or runtime.cursor.offset < batch.end_offset:
-                    self._save_ack(sink, batch, runtime.fsm.state, events)
+                    self._save_ack(sink, batch, events)
                 return 0
             if not self._transition(sink, "write").accepted:
+                if sink in _SECONDARY and runtime.fsm.state in (SinkState.RETRY_BACKOFF, SinkState.DEGRADED_OVERFLOW):
+                    self._batch_gap(sink, batch, len(events), "secondary_sink_backoff")
+                    runtime.fsm = replace(runtime.fsm, state=SinkState.DEGRADED_OVERFLOW)
+                    self._save_ack(sink, batch, events)
                 return 0
             adapter = runtime.adapter
         try:
             written = int(adapter.write_batch(events)) if adapter else -1
-        except Exception:  # noqa: BLE001 - fail-open с изоляцией только отказавшего синка
-            written = -1
+        except Exception:
+            written = -1  # noqa: BLE001 - isolate sink failure
         return self._finish_write(sink, batch, events, written)
 
     def _finish_write(self, sink: SinkName, batch: SegmentBatch, events: Sequence[EventRecordLike], written: int) -> int:
         delivered = written if 0 <= written <= len(events) else 0
         with self._state_lock:
-            success = delivered == len(events)
-            decision = self._transition(sink, "error", overflow=sink is not SinkName.DB) if not success else None
-            if success or sink is not SinkName.DB:
-                self._save_ack(sink, batch, SinkState.ACTIVE if success else SinkState.DEGRADED_OVERFLOW, events)
-            if success:
-                self._transition(sink, "success")
-            elif decision is not None and decision.record_gap:
-                self._gap(sink, batch.segment_key, len(events) - delivered, "secondary_sink_lag")
+            runtime, success = self._runtimes[sink], delivered == len(events)
+            self._transition(sink, "success" if success else "error", overflow=not success and sink in _SECONDARY)
+            runtime.tail_keys |= frozenset(key for event in events[:delivered] if (key := event_key(event)))
+            if not success and sink in _SECONDARY:
+                self._batch_gap(sink, batch, len(events) - delivered, "secondary_sink_lag")
+            if success or sink in _SECONDARY:
+                self._save_ack(sink, batch, events)
+            self._publish()
             return delivered
 
     def process_batch(self, batch: SegmentBatch, *, epoch: int | None = None) -> int:
-        """Разослать пачку; DB идёт первой, её отказ не блокирует здоровые JSONL."""
+        """Deliver DB first; failures remain isolated to the affected sink."""
         with self._write_lock:
             with self._state_lock:
                 if self._quiesced or (epoch is not None and epoch != self._epoch):
                     return 0
-                self._begin_segment(batch.segment_key)
-                current = self._epoch
-            written = 0
+            if not self._begin_segment(batch.segment_key):
+                return 0
+            ends, written = _event_ends(self._spool_dir, batch), 0
             for sink in _ORDER:
-                result = self._write_sink(sink, batch, current)
+                result = self._write_sink(sink, batch, ends)
                 if sink is SinkName.DB:
                     written = result
-            self._publish()
+            with self._state_lock:
+                self._publish()
             return written
 
     fanout_batch = process_batch
     def report_overflow(self, sink: SinkName, key: SegmentKey, dropped_events: int, reason: str = "secondary_lag") -> None:
-        """Изолировать отставший вторичный синок, сохранив DB и здоровые JSONL."""
+        """Record eviction of any segment without changing the active segment or other sinks."""
         if sink not in _SECONDARY or dropped_events <= 0:
             return
-        with self._write_lock, self._state_lock:
-            if self._quiesced:
-                return
-            self._begin_segment(key)
-            decision = self._transition(sink, "error", overflow=True)
-            cursor = self._runtimes[sink].cursor
-            if cursor and decision.accepted:
-                self._store_cursor(replace(cursor, state=SinkState.DEGRADED_OVERFLOW))
-            if decision.record_gap:
-                self._gap(sink, key, dropped_events, reason)
-        self._publish()
-
-    def set_enabled(self, enabled: bool) -> None:
-        """Симметричный kill-switch настроенных синков."""
         with self._write_lock:
+            stored = load_ack_cursor(self._spool_dir, sink, key)
             with self._state_lock:
                 if self._quiesced:
                     return
-                for sink, runtime in self._runtimes.items():
-                    if runtime.adapter:
-                        self._transition(sink, "enable" if enabled else "disable")
+                runtime = self._runtimes[sink]
+                self._gap(sink, key, dropped_events, reason)
+                self._transition(sink, "error", overflow=True)
+                cursor = runtime.cursor or stored or SinkAckCursor(sink, key, 0, "", SinkState.DEGRADED_OVERFLOW)
+                self._store_cursor(replace(cursor, state=SinkState.DEGRADED_OVERFLOW,
+                                          error_count=runtime.fsm.consecutive_errors, next_retry_epoch=runtime.fsm.next_retry_epoch))
+                self._publish()
+
+    def set_enabled(self, enabled: bool) -> None:
+        with self._write_lock, self._state_lock:
+            if self._quiesced:
+                return
+            for sink, runtime in self._runtimes.items():
+                self._enabled[sink] = enabled and runtime.adapter is not None
+                if runtime.adapter:
+                    self._transition(sink, "enable" if enabled else "disable")
             self._publish()
 
+    @staticmethod
+    def _acquire_before(lock: threading.Lock, deadline: float) -> None:
+        if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise TimeoutError("quiesce timed out with an in-flight fan-out")
+
     def quiesce(self, timeout_s: float = 1.0) -> bool:
-        """Закрыть epoch-барьер и дождаться записи; после возврата новых записей нет."""
-        with self._state_lock:
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        self._acquire_before(self._state_lock, deadline)
+        try:
             if not self._quiesced:
                 self._epoch += 1
                 self._quiesced = True
-                for sink, runtime in self._runtimes.items():
-                    if runtime.fsm.state is SinkState.DISABLED:
-                        self._transition(sink, "enable")
-                    if runtime.fsm.state in _LIVE:
-                        self._transition(sink, "quiesce")
-                        self._transition(sink, "quiesced")
+                for sink in _ORDER:
+                    self._transition(sink, "quiesce")
             self._publish()
-        if not self._write_lock.acquire(timeout=max(0.0, float(timeout_s))):
-            raise TimeoutError("quiesce timed out with an in-flight fan-out")
+        finally:
+            self._state_lock.release()
+        self._acquire_before(self._write_lock, deadline)
         try:
-            self._publish()
+            self._acquire_before(self._state_lock, deadline)
+            try:
+                for sink in _ORDER:
+                    self._transition(sink, "quiesced")
+                self._publish()
+            finally:
+                self._state_lock.release()
         finally:
             self._write_lock.release()
         return True

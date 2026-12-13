@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +18,9 @@ from core.cli_usage_sink import (
     CliUsageSink,
     CliUsageSinkAdapter,
 )
-from core.telemetry_contracts import EventRecordLike, SinkAdapterProtocol, SinkName, SinkState
+from core.telemetry_contracts import EventRecordLike, SegmentKey, SinkAdapterProtocol, SinkName, SinkState
+from core.telemetry_fanout import TelemetryFanoutCoordinator
+from core.telemetry_spool_ingest import SegmentBatch
 from core.usage_log import UsageLogSinkAdapter, create_usage_log_writer, tail_scan_event_ids
 
 
@@ -208,3 +213,82 @@ def test_cli_usage_adapter_allowlist_and_secret_redaction(
     assert "model" not in rec and "event_id" not in rec
     assert rec["request_id"] == "ev-allow-1" and "\n" not in rec["route"]
     assert adapter.recover_tail_keys(limit=100) == frozenset({"ev-allow-1"})
+
+
+def _all_usage_records(base: Path) -> list[dict[str, object]]:
+    files = sorted((p for p in base.parent.iterdir() if p.name == base.name or p.name.startswith(f"{base.name}.")),
+                   key=lambda p: (0 if p.name == base.name else int(p.name.rsplit(".", 1)[1])))
+    return [json.loads(line) for p in files for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+def test_usage_log_mid_batch_rotation_crash_replay_zero_duplicates(tmp_path: Path) -> None:
+    target, spool_dir = tmp_path / "usage.jsonl", tmp_path / "spool"
+    spool_dir.mkdir()
+    cfg: dict[str, object] = {"usage_log_enabled": True, "usage_log_path": str(target), "usage_log_max_bytes": 1, "usage_log_backup_count": 2, "usage_log_rotate_daily": False}
+    seg, ev0, ev1, ev2 = SegmentKey("seg-rot", "sha-rot", 1, 1, "spool.ndjson", 1), _usage_event(0), _usage_event(1), _usage_event(2)
+    fanout1 = TelemetryFanoutCoordinator(str(spool_dir), None, UsageLogSinkAdapter(create_usage_log_writer(cfg)))
+    assert fanout1.process_batch(SegmentBatch(seg, (ev0, ev1), 0, 200)) == 0
+    assert [r["event_id"] for r in _jsonl_records(target)] == ["ev-001"]
+    assert [r["event_id"] for r in _jsonl_records(tmp_path / "usage.jsonl.1")] == ["ev-000"]
+    ack_path = spool_dir / f"spool_ack_{SinkName.USAGE_JSONL.value}.json"
+    assert ack_path.exists()
+    ack_path.unlink()
+    adapter2 = UsageLogSinkAdapter(create_usage_log_writer(cfg))
+    assert adapter2.recover_tail_keys(limit=100) == frozenset({"ev-000", "ev-001"})
+    assert TelemetryFanoutCoordinator(str(spool_dir), None, adapter2).process_batch(SegmentBatch(seg, (ev0, ev1, ev2), 0, 300)) == 0
+    ids = [str(r["event_id"]) for r in _all_usage_records(target)]
+    assert len(ids) == 3 and set(ids) == {"ev-000", "ev-001", "ev-002"}
+    assert adapter2.recover_tail_keys(limit=2) == frozenset({"ev-001", "ev-002"})
+    assert adapter2.recover_tail_keys(limit=3) == frozenset({"ev-000", "ev-001", "ev-002"})
+
+def test_usage_log_large_lines_exceeding_legacy_byte_cap_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    raw_log = tmp_path / "raw-10kb.jsonl"
+    _ = raw_log.write_text("\n".join(json.dumps({"event_id": f"big-{i:03d}", "pad": "x" * 10_000}) for i in range(105)) + "\n", encoding="utf-8")
+    assert raw_log.stat().st_size > 1_000_000
+    assert tail_scan_event_ids(str(raw_log), limit=100) == frozenset(f"big-{i:03d}" for i in range(5, 105))
+    monkeypatch.setenv("BRIDGE_TELEMETRY_MAX_FIELD_LEN", "10500")
+    target = tmp_path / "usage-10kb.jsonl"
+    cfg: dict[str, object] = {"usage_log_enabled": True, "usage_log_path": str(target), "usage_log_max_bytes": 2_000_000}
+    assert UsageLogSinkAdapter(create_usage_log_writer(cfg)).write_batch([_usage_event(i, account_id="a" * 10_000) for i in range(100)]) == 100
+    assert all(len(line.encode("utf-8")) >= 10_000 for line in target.read_text(encoding="utf-8").splitlines())
+    adapter2 = UsageLogSinkAdapter(create_usage_log_writer(cfg))
+    recovered = adapter2.recover_tail_keys(limit=100)
+    assert recovered == frozenset(f"ev-{i:03d}" for i in range(100))
+    replay: list[EventRecordLike] = [_usage_event(i, account_id="a" * 10_000) for i in range(50, 110)]
+    assert adapter2.write_batch([ev for ev in replay if str(ev["event_id"]) not in recovered]) == 10
+    assert len(records := _jsonl_records(target)) == 110 and len({r["event_id"] for r in records}) == 110
+
+def test_tail_scan_event_ids_nonblocking_fifo_and_file_checks(tmp_path: Path) -> None:
+    reg, subdir, link, hardlink = tmp_path / "reg.jsonl", tmp_path / "dir.jsonl", tmp_path / "sym.jsonl", tmp_path / "hard.jsonl"
+    _ = reg.write_text(json.dumps({"event_id": "ev-reg"}) + "\n", encoding="utf-8")
+    assert tail_scan_event_ids(str(reg), limit=10) == frozenset({"ev-reg"})
+    subdir.mkdir()
+    link.symlink_to(reg)
+    os.link(reg, hardlink)
+    for bad in (subdir, link, hardlink):
+        assert tail_scan_event_ids(str(bad), limit=10) == frozenset()
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("FIFO not supported on this platform")
+    fifo = tmp_path / "pipe.jsonl"
+    os.mkfifo(str(fifo))
+    started = time.monotonic()
+    assert tail_scan_event_ids(str(fifo), limit=100) == frozenset()
+    assert time.monotonic() - started < 1.0
+    assert create_usage_log_writer({"usage_log_enabled": True, "usage_log_path": str(fifo)}).recover_tail_keys(100) == frozenset()
+
+def test_cli_usage_adapter_mid_batch_disabled_accounting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(ENABLED_ENV, "1")
+    target = tmp_path / "cli-mid-disable.jsonl"
+    sink = CliUsageSink(str(target))
+    adapter, orig_write_status = CliUsageSinkAdapter(sink), sink.write_status
+    def _write_then_disable(record: Mapping[str, object]) -> str:
+        status = orig_write_status(record)
+        monkeypatch.setenv(ENABLED_ENV, "0")
+        return status
+    monkeypatch.setattr(sink, "write_status", _write_then_disable)
+    assert adapter.write_batch_with_status([_cli_event(1), _cli_event(2)]) == (1, "disabled")
+    assert len(_jsonl_records(target)) == 1 and adapter.status_snapshot()["written"] == 1
+    assert adapter.last_status == "disabled" and adapter.state is SinkState.DISABLED
+    monkeypatch.setattr(sink, "write_status", orig_write_status)
+    monkeypatch.setenv(ENABLED_ENV, "1")
+    assert adapter.write_batch_with_status([_cli_event(3)]) == (1, "written")
+    assert len(_jsonl_records(target)) == 2 and adapter.status_snapshot()["written"] == 2

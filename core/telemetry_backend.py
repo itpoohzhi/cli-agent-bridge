@@ -30,6 +30,8 @@ _MAX_REASON_LEN = 256
 _SELECT_HASH_SQL = "SELECT payload_hash FROM telemetry_ingested_hashes WHERE source_id = ? AND event_id = ?"
 _INSERT_HASH_SQL = "INSERT INTO telemetry_ingested_hashes (source_id, event_id, payload_hash, ingested_ts, segment_uid) VALUES (?, ?, ?, ?, ?)"
 _DELETE_OVERFLOW_SQL = "DELETE FROM telemetry_ingested_hashes WHERE (source_id, event_id) IN (SELECT source_id, event_id FROM telemetry_ingested_hashes ORDER BY ingested_ts ASC, source_id ASC, event_id ASC LIMIT ?)"
+_DELETE_OVERFLOW_BEFORE_SQL = "DELETE FROM telemetry_ingested_hashes WHERE (source_id, event_id) IN (SELECT source_id, event_id FROM telemetry_ingested_hashes WHERE ingested_ts < ? ORDER BY ingested_ts ASC, source_id ASC, event_id ASC LIMIT ?)"
+_DELETE_REQ_OVERFLOW_SQL = "DELETE FROM bridge_requests WHERE rowid IN (SELECT rowid FROM bridge_requests ORDER BY ts_epoch ASC NULLS FIRST, rowid ASC LIMIT ?)"
 _COUNT_HASHES_SQL = "SELECT COUNT(*) FROM telemetry_ingested_hashes"
 class BackendUnavailableError(RuntimeError):
     """Выбранный БД-бэкенд недоступен, а silent fallback запрещён."""
@@ -153,8 +155,7 @@ class TelemetryDbBackend:
         known: MutableMapping[tuple[str, str], str] = {}
         hash_rows: list[tuple[str, str, str, float, str]] = []
         req_rows: list[tuple[object, ...]] = []
-        conflicts: list[tuple[str, str]] = []
-        duplicates = 0
+        conflicts, duplicates = list[tuple[str, str]](), 0
         for item in items:
             key = (item.identity.source_id, item.identity.event_id)
             if key not in known:
@@ -186,18 +187,20 @@ class TelemetryDbBackend:
     def prune_ingested_hashes(
         self, *, ttl_cutoff_epoch: float, min_unacked_created_epoch: float | None = None, max_rows: int | None = None
     ) -> HashPruneResult:
-        """Безопасный prune без удаления записей >= min_unacked_created_epoch."""
-        cutoff = _ttl_cutoff(ttl_cutoff_epoch, min_unacked_created_epoch)
-        cap = self._config.hash_retention_max_rows if max_rows is None else max(0, max_rows)
+        """Безопасный TTL/size prune: записи >= watermark защищены (fail-closed для replay)."""
+        wm = min_unacked_created_epoch
+        cutoff, cap = _ttl_cutoff(ttl_cutoff_epoch, wm), (self._config.hash_retention_max_rows if max_rows is None else max(0, max_rows))
         with self._tx() as con:
             before = _count(con, _COUNT_HASHES_SQL)
             if cutoff is not None:
                 con.execute("DELETE FROM telemetry_ingested_hashes WHERE ingested_ts < ?", [cutoff])
-            after_ttl = _count(con, _COUNT_HASHES_SQL)
-            remaining = after_ttl
-            if min_unacked_created_epoch is None and after_ttl > cap:
-                con.execute(_DELETE_OVERFLOW_SQL, [after_ttl - cap])
+            after_ttl = remaining = _count(con, _COUNT_HASHES_SQL)
+            if after_ttl > cap and (wm is None or math.isfinite(wm)):
+                sql, params = (_DELETE_OVERFLOW_SQL, [after_ttl - cap]) if wm is None else (_DELETE_OVERFLOW_BEFORE_SQL, [wm, after_ttl - cap])
+                con.execute(sql, params)
                 remaining = _count(con, _COUNT_HASHES_SQL)
+        if remaining > cap and wm is not None and math.isfinite(wm):
+            logger.warning("Protected unacked telemetry hashes (%d) exceed max_rows cap (%d)", remaining, cap)
         return HashPruneResult(max(0, before - after_ttl), max(0, after_ttl - remaining), remaining)
     def count_rows(self) -> tuple[int, int]:
         """Возвращает число строк bridge_requests и число записей telemetry_ingested_hashes."""
@@ -243,17 +246,13 @@ def insert_rows_atomic(backend: TelemetryDbBackend, rows: Sequence[tuple[object,
     for row in rows:
         pairs = tuple((name, "" if val is None else str(val)) for name, val in zip(NAMES, row, strict=False))
         fields = dict(pairs)
-        source_id = fields.get("bridge_source") or "bridge"
-        event_id = fields.get("event_id") or fields.get("request_id") or ""
+        source_id, event_id = fields.get("bridge_source") or "bridge", fields.get("event_id") or fields.get("request_id") or ""
         ident = build_event_identity(source_id, event_id, pairs)
-        if not event_id:
-            ident = replace(ident, event_id=ident.payload_hash)
-        items.append(BatchInsertItem(identity=ident, row=row))
+        items.append(BatchInsertItem(identity=ident if event_id else replace(ident, event_id=ident.payload_hash), row=row))
     return backend.insert_batch_atomic(items)
 def prune_bridge_requests(con: Any, retention_days: float, max_rows: int) -> None:
-    """Удаляет устаревшие строки bridge_requests по TTL и max_rows."""
+    """Удаляет устаревшие строки bridge_requests по TTL и точному избытку свыше max_rows."""
     con.execute("DELETE FROM bridge_requests WHERE ts_epoch < ?", [time.time() - float(retention_days) * 86400.0])
-    con.execute(
-        "DELETE FROM bridge_requests WHERE ts_epoch <= (SELECT ts_epoch FROM bridge_requests ORDER BY ts_epoch DESC LIMIT 1 OFFSET ?)",
-        [max(0, int(max_rows))],
-    )
+    excess = _count(con, "SELECT COUNT(*) FROM bridge_requests") - max(0, int(max_rows))
+    if excess > 0:
+        con.execute(_DELETE_REQ_OVERFLOW_SQL, [excess])

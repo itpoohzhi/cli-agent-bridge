@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import logging
 import math
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,12 +13,13 @@ import pytest
 
 import core.telemetry_backend as tb
 from core.telemetry_backend import (
-    BackendStatus, BackendUnavailableError, BatchInsertItem, BatchInsertResult, TelemetryDbBackend, open_telemetry_backend,
+    BackendStatus, BackendUnavailableError, BatchInsertItem, BatchInsertResult, TelemetryDbBackend,
+    open_telemetry_backend, prune_bridge_requests,
 )
 from core.telemetry_config import ENV_DB_BACKEND, TelemetryRuntimeConfig
 from core.telemetry_contracts import EventIdentity, TelemetryBackendKind
 from core.telemetry_quality import MAX_VALID_TS_EPOCH, build_event_identity
-from core.telemetry_sql import INGESTED_HASHES_SCHEMA, NAMES, make_row
+from core.telemetry_sql import INGESTED_HASHES_SCHEMA, INSERT_SQL, NAMES, make_row
 
 _ROOT = Path(__file__).resolve().parents[1]
 _TS_IDX = NAMES.index("ts_epoch")
@@ -177,3 +179,40 @@ def test_prune_ingested_hashes_protects_min_unacked_and_caps_idle(tmp_path: Path
         assert (res_idle.deleted_ttl, res_idle.deleted_overflow, res_idle.remaining) == (0, 2, 2)
         kept = [r[0] for r in bk.connection.execute("SELECT event_id FROM telemetry_ingested_hashes ORDER BY ingested_ts").fetchall()]
         assert kept == ["ev-5", "ev-6"]
+
+
+@pytest.mark.parametrize("kind", [TelemetryBackendKind.SQLITE, TelemetryBackendKind.DUCKDB])
+def test_prune_bridge_requests_retains_exact_max_rows_on_equal_and_mixed_ts(tmp_path: Path, kind: TelemetryBackendKind) -> None:
+    """RW-005: max_rows удаляет ровно избыток с детерминированным tie-breaking без сноса равных ts_epoch."""
+    now = time.time()
+    with _open_for_kind(tmp_path, kind) as bk:
+        con = bk.connection
+        con.executemany(INSERT_SQL, [make_row({"request_id": f"eq-{i}", "ts_epoch": now}) for i in range(3)])
+        prune_bridge_requests(con, retention_days=1.0, max_rows=2)
+        assert [r[0] for r in con.execute("SELECT request_id FROM bridge_requests ORDER BY rowid").fetchall()] == ["eq-1", "eq-2"]
+        mixed = [("old", now - 200_000.0), ("eq-a", now), ("eq-b", now), ("new", now + 1.0)]
+        con.executemany(INSERT_SQL, [make_row({"request_id": rid, "ts_epoch": ts}) for rid, ts in mixed])
+        prune_bridge_requests(con, retention_days=1.0, max_rows=2)
+        assert [r[0] for r in con.execute("SELECT request_id FROM bridge_requests ORDER BY rowid").fetchall()] == ["eq-b", "new"]
+        prune_bridge_requests(con, retention_days=1.0, max_rows=0)
+        assert bk.count_rows()[0] == 0
+
+
+@pytest.mark.parametrize("kind", [TelemetryBackendKind.SQLITE, TelemetryBackendKind.DUCKDB])
+def test_prune_ingested_hashes_caps_below_watermark_and_preserves_protected(tmp_path: Path, kind: TelemetryBackendKind) -> None:
+    """RW-006: overflow prune под watermark удерживает cap (100001 -> 100000), не трогая записи >= watermark."""
+    cte = (
+        "WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM seq WHERE i < 100000) "
+        "INSERT INTO telemetry_ingested_hashes SELECT 's', 'e-' || CAST(i AS VARCHAR), 'h', 100.0, 'u' FROM seq"
+    )
+    with _open_for_kind(tmp_path, kind, max_rows=100_000) as bk:
+        bk.connection.execute(cte)
+        res = bk.prune_ingested_hashes(ttl_cutoff_epoch=50.0, min_unacked_created_epoch=1000.0, max_rows=100_000)
+        assert (res.deleted_ttl, res.deleted_overflow, res.remaining) == (0, 1, 100_000)
+        bk.insert_batch_atomic([_make_item("p", "hi-1", "m1"), _make_item("p", "hi-2", "m2")], ingested_ts=1500.0)
+        res2 = bk.prune_ingested_hashes(ttl_cutoff_epoch=50.0, min_unacked_created_epoch=1000.0, max_rows=100_000)
+        assert (res2.deleted_overflow, res2.remaining) == (2, 100_000)
+        res3 = bk.prune_ingested_hashes(ttl_cutoff_epoch=50.0, min_unacked_created_epoch=1000.0, max_rows=1)
+        assert (res3.deleted_overflow, res3.remaining) == (99_998, 2)
+        kept = [r[0] for r in bk.connection.execute("SELECT event_id FROM telemetry_ingested_hashes ORDER BY event_id").fetchall()]
+        assert kept == ["hi-1", "hi-2"]

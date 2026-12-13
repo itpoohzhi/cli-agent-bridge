@@ -6,8 +6,13 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from types import SimpleNamespace
+import pytest
+from core import runtime_env
+from core.request_telemetry import RequestTelemetryStore
 from core.telemetry_contracts import MetricsSnapshot
 from core.telemetry_hooks import TelemetryHooksMixin
+from core.telemetry_lifecycle import UsageSinkAdapter, bridges_flag_enabled
 from core.telemetry_query import TelemetryReader
 
 LEGACY_KEYS = {
@@ -101,3 +106,43 @@ def test_502_error_type_and_canary_secrets_do_not_leak() -> None:
 
 def test_hooks_module_line_budget() -> None:
     assert len(Path("core/telemetry_hooks.py").read_text().splitlines()) <= 285
+    assert len(Path("core/telemetry_lifecycle.py").read_text().splitlines()) <= 150
+
+
+def test_runtime_snapshot_redacts_failed_backend_reason(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    canary = "sk-ant-secret-backend-canary-999"
+    monkeypatch.setenv("BRIDGE_TELEMETRY_ENABLED", "1")
+    monkeypatch.setenv("BRIDGE_TELEMETRY_DB_BACKEND", "duckdb")
+    monkeypatch.setattr("core.request_telemetry.duckdb", SimpleNamespace(connect=lambda *_a: (_ for _ in ()).throw(RuntimeError(f"Authorization: Bearer {canary}"))))
+    store = RequestTelemetryStore(str(tmp_path / "fail" / "t.duckdb"), autostart=False)
+    try:
+        assert store.ensure_open() is False
+        snap = store.runtime_snapshot()
+        payload = store.get_telemetry_payload()
+        assert snap.db_backend_effective == "disabled" and payload["db_backend_effective"] == "disabled"
+        assert snap.db_fallback_reason and canary not in snap.db_fallback_reason
+        assert canary not in json.dumps(payload)
+    finally:
+        store.close()
+
+
+def test_bridges_dynamic_config_and_usage_sink_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = tmp_path / "dynamic.json"
+    monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(cfg))
+    monkeypatch.delenv("BRIDGE_TELEMETRY_BRIDGES", raising=False)
+    runtime_env._SNAPSHOTS.clear()
+    assert bridges_flag_enabled() is True
+    cfg.write_text(json.dumps({"BRIDGE_TELEMETRY_BRIDGES": False}), encoding="utf-8")
+    runtime_env._SNAPSHOTS.clear()
+    assert bridges_flag_enabled() is False
+    cfg.write_text(json.dumps({"BRIDGE_TELEMETRY_BRIDGES": True}), encoding="utf-8")
+    runtime_env._SNAPSHOTS.clear()
+    assert bridges_flag_enabled() is True
+    bumps: list[str] = []
+    host = SimpleNamespace(_usage_log=None, _rows=lambda evs: [(e.get("request_id"),) for e in evs], _bump=lambda k, n=1: bumps.append(k))
+    sink = UsageSinkAdapter(host)
+    assert sink.write_batch([{"request_id": "r1"}]) == 0 and sink.recover_tail_keys(5) == frozenset()
+    host._usage_log = SimpleNamespace(write_rows=lambda *_a: (_ for _ in ()).throw(OSError("boom")), recover_tail_keys=lambda _n: frozenset({"r1"}))
+    with pytest.raises(OSError, match="boom"):
+        sink.write_batch([{"request_id": "r1"}])
+    assert bumps == ["usage_log_errors"] and sink.recover_tail_keys(5) == frozenset({"r1"})
