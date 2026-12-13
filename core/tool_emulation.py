@@ -12,7 +12,7 @@ import re
 import uuid
 from dataclasses import dataclass, replace
 from typing import Any, Callable
-from core import tool_block_parsing as _tbp, tool_json_repair as _tjr, tool_post_call_policy as _tpcp
+from core import tool_block_parsing as _tbp, tool_json_repair as _tjr, tool_post_call_policy as _tpcp, tool_stream_buffer as _tsb
 from core.backend_adapter import ToolCall, ToolFunction, TurnEvent, TurnResult
 from core.log_redaction import redact_log_text
 from core.invoke_xml_parser import (
@@ -1582,7 +1582,7 @@ class StreamNormalizer:
         self._calls: list[dict] = []
         self._post_call_policy = _tpcp.PostCallPolicy()
         self._post_call_state = _tpcp.PostCallState.ACTIVE
-        self._tool_close_cursor: _tbp.ToolCloseCursor | None = None
+        self._tool_buf: _tsb.ToolStreamBuffer | None = None
         self._tail_suppressed = False
 
     def _apply_mode_spec(self, mode_spec: NormalizerModeSpec) -> None:
@@ -1632,7 +1632,7 @@ class StreamNormalizer:
             self._parser.configure_json_repair(policy.json_repair_enabled)
 
     def suppress_tail(self) -> None:
-        self._tail_suppressed, self._buf, self._state, self._tool_close_cursor = True, "", "text", None
+        self._tail_suppressed, self._buf, self._state, self._tool_buf = True, "", "text", None
         self._pending_content.clear()
         if self._parser is not None:
             self._parser.suppress_tail()
@@ -1657,7 +1657,11 @@ class StreamNormalizer:
         if self._post_call_state is _tpcp.PostCallState.POST_CALL_SUPPRESSED:
             _tpcp.PostCallFSM.decide(self._post_call_state, _tpcp.PostCallEvent.TEXT_CHUNK, self._post_call_ctx())
             return
-        self._buf += text
+        if self._state == "tool" and self._tool_buf is not None:
+            if not self._tool_buf.append(text):
+                return
+        else:
+            self._buf += text
         self._drain(final=False)
 
     def feed_thinking(self, text: str) -> None:
@@ -1835,7 +1839,9 @@ class StreamNormalizer:
         if kind == "tool_open":
             if self._reject_tools and not tag:
                 raise LiveParserError(f"unexpected service tag: {literal.strip('<>/')}")
-            self._state, self._tool_close_cursor = "tool", None
+            self._state, self._tool_buf = "tool", _tsb.ToolStreamBuffer(TOOL_CALL_OPEN, TOOL_CALL_CLOSE)
+            _ = self._tool_buf.append(self._buf)
+            self._buf = ""
             return True
         return self._handle_orphan_tag(literal, tag) if kind == "orphan" else None
 
@@ -1889,38 +1895,28 @@ class StreamNormalizer:
         self._buf = self._buf[len(open_lit) :]
         return True
 
-    def _recover_odd_tool_close(self) -> bool:
-        if not (self._post_call_policy.json_repair_enabled and self._parser is not None):
-            return False
-        end = _tjr.resolve_odd_quote_tool_close(self._buf, len(TOOL_CALL_OPEN), TOOL_CALL_CLOSE, self._parser._odd_parse_fn(TOOL_CALL_OPEN, TOOL_CALL_CLOSE))
-        if end == -1:
-            return False
-        inner = self._buf[len(TOOL_CALL_OPEN) : end]
-        self._buf, self._state, self._tool_close_cursor = self._buf[end + len(TOOL_CALL_CLOSE) :], "text", None
-        self._doc += _OPAQUE_BLOCK
-        self._parser.flush_recovered_block(inner, TOOL_CALL_OPEN, TOOL_CALL_CLOSE)
-        return True
-
     def _drain_tool(self, final: bool) -> bool:
         """Шаг внутри `<tool_call>`: блок непрозрачен, целиком уходит в ToolCallParser."""
-        self._tool_close_cursor = self._tool_close_cursor or _tbp.ToolCloseCursor()
-        end = self._tool_close_cursor.find_close(self._buf, len(TOOL_CALL_OPEN))
-        if end == -1:
-            if not final:
-                return False
-            if self._recover_odd_tool_close():
-                return not self._tail_suppressed
-            if self.strict_live:
-                self._post_call_state = _tpcp.PostCallFSM.decide(self._post_call_state, _tpcp.PostCallEvent.UNCLOSED_AT_EOF, self._post_call_ctx()).next_state
-                raise LiveParserError("unclosed tool_call block")
-            self._feed_parser(self._buf)
-            self._buf, self._state, self._tool_close_cursor = "", "text", None
+        if (buf := self._tool_buf) is None or (not buf.has_close() and not final):
             return False
-        self._feed_parser(self._buf[: end + len(TOOL_CALL_CLOSE)])
-        if self._tail_suppressed:
-            return False
-        self._buf, self._state, self._tool_close_cursor = self._buf[end + len(TOOL_CALL_CLOSE) :], "text", None
-        return True
+        if buf.has_close():
+            block, rem = buf.seal()
+            self._feed_parser(block)
+            if not self._tail_suppressed:
+                self._buf, self._state, self._tool_buf = rem, "text", None
+            return not self._tail_suppressed
+        raw, p = buf.seal_raw(), self._parser
+        if self._post_call_policy.json_repair_enabled and p is not None and (rec := _tsb.recover_odd_tool_close_block(raw, TOOL_CALL_OPEN, TOOL_CALL_CLOSE, p._odd_parse_fn(TOOL_CALL_OPEN, TOOL_CALL_CLOSE))) is not None:
+            self._buf, self._state, self._tool_buf = rec[1], "text", None
+            self._doc += _OPAQUE_BLOCK
+            p.flush_recovered_block(rec[0], TOOL_CALL_OPEN, TOOL_CALL_CLOSE)
+            return not self._tail_suppressed
+        if self.strict_live:
+            self._post_call_state = _tpcp.PostCallFSM.decide(self._post_call_state, _tpcp.PostCallEvent.UNCLOSED_AT_EOF, self._post_call_ctx()).next_state
+            raise LiveParserError("unclosed tool_call block")
+        self._feed_parser(raw)
+        self._buf, self._state, self._tool_buf = "", "text", None
+        return False
 
 
 # Умолчания `parallel`; конфигурацию лимитов передаёт владелец маршрута (BND-001).
