@@ -37,7 +37,7 @@ from core.stream_resilience_runtime import (
 )
 
 from core.sse_terminal_contract import (CommitState, EmissionState, TerminalErrorRecord, TerminalReasonCode, format_terminal_error_sse, format_terminal_log_fields, terminal_contract_enabled)
-from core.sse_tool_delta_split import effective_wire_limits, iter_tool_call_delta_frames, semantic_tool_delta_enabled
+from core.sse_tool_delta_split import ToolDeltaLimitError, effective_wire_limits, iter_tool_call_delta_frames, semantic_tool_delta_enabled
 
 
 @final
@@ -259,9 +259,13 @@ class SseStreamSession:
                 if not self.emit(frame):
                     return False
                 self.commit_state = CommitState.PUBLISHED
-        except ValueError:
+        except ToolDeltaLimitError:
             if terminal_contract_enabled():
                 return self.fail_terminal(TerminalReasonCode.SSE_LIMIT_EXCEEDED)
+            raise
+        except ValueError:
+            if terminal_contract_enabled():
+                return self.fail_terminal(TerminalReasonCode.TOOL_PARSE_ERROR)
             raise
         self.delivery.mark_tool_calls(len(calls))
         self._count_delta(calls, "tool_calls")

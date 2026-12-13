@@ -14,7 +14,7 @@ from core.stream_resilience_runtime import (
     StreamResilienceConfig,
     _SseWireFsm,
 )
-from tests.unit.test_w1_terminal_contract import Sink, always
+from tests.unit.test_w1_terminal_contract import Sink, always, discard
 
 
 def arguments_from_frame(frame: str) -> str:
@@ -232,6 +232,43 @@ def test_passthrough_metadata_limit_is_terminal(
 def test_invalid_function(function: object) -> None:
     with pytest.raises(ValueError, match="tool function must be a mapping"):
         _ = list(iter_tool_call_delta_frames([{"function": function}], build_frame, 16384, 65536))
+
+
+@pytest.mark.parametrize("enabled", ["0", "1"])
+@pytest.mark.parametrize(
+    "call,reason",
+    [
+        ({"function": None}, "TOOL_PARSE_ERROR"),
+        ({"function": "invalid"}, "TOOL_PARSE_ERROR"),
+        ({"function": []}, "TOOL_PARSE_ERROR"),
+        ({"function": {"arguments": None}}, "TOOL_PARSE_ERROR"),
+        ({"id": "x" * 17000, "function": {"name": "t"}}, "SSE_LIMIT_EXCEEDED"),
+    ],
+)
+def test_on_calls_terminal_error_category(
+    monkeypatch: pytest.MonkeyPatch, enabled: str, call: dict[str, object], reason: str
+) -> None:
+    from tests import test_agy_progressive_commit as fixtures
+    from agy_runtime.sse_stream_helpers import SseStreamSession
+
+    monkeypatch.setenv("BRIDGE_SEMANTIC_TOOL_DELTA", "1")
+    monkeypatch.setenv("BRIDGE_TERMINAL_CONTRACT", enabled)
+    wire: list[str] = []
+    session = SseStreamSession(
+        fixtures._handler(wire, None), {"model": "m"}, (always, discard)
+    )
+    if enabled == "0":
+        with pytest.raises(ValueError):
+            _ = session.on_calls([call])
+        assert session.terminal_reason is None
+        assert wire == []
+    else:
+        assert session.on_calls([call]) is False
+        assert session.terminal_reason == reason
+        assert session.disconnected is False
+        assert not session.coordinator.wire_limit_exceeded
+        assert reason in "".join(wire)
+        assert "".join(wire).count("[DONE]") == 1
 
 
 @pytest.mark.parametrize("enabled", ["0", "1"])

@@ -16,6 +16,7 @@ from core.sse_terminal_contract import (
     format_terminal_error_sse,
     format_terminal_log_fields,
     terminal_contract_enabled,
+    terminal_record_from_context,
 )
 from core.stream_resilience_runtime import (
     EarlyCommitSinkCoordinator,
@@ -240,3 +241,34 @@ def test_runner_client_gone(monkeypatch: pytest.MonkeyPatch) -> None:
     records = [json.loads(line) for line in logs if line.startswith("{")]
     assert [r["reason_code"] for r in records if "reason_code" in r] == ["CLIENT_DISCONNECTED"]
     assert not any("event: error" in frame or "[DONE]" in frame for frame in wire)
+
+
+def test_runner_preserves_non_wire_terminal_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests import test_agy_progressive_commit as fixtures
+    from agy_runtime.sse_body_runner import _SseBodyRunner
+    from agy_runtime.sse_stream_helpers import SseStreamSession
+
+    monkeypatch.setenv("BRIDGE_TERMINAL_CONTRACT", "1")
+    session = SseStreamSession(
+        fixtures._handler([], None), {"model": "m"}, (always, discard)
+    )
+    session.terminal_reason = TerminalReasonCode.SSE_LIMIT_EXCEEDED
+    assert not session.coordinator.wire_limit_exceeded
+    disconnected_calls: list[bool] = []
+    monkeypatch.setattr(session, "mark_client_disconnected", lambda: disconnected_calls.append(True))
+
+    outcome = _SseBodyRunner(session)._outcome({"state": "client_gone", "rc": 1})
+
+    assert outcome["state"] == "sse_limit_exceeded"
+    assert outcome["rc"] == 1
+    assert outcome["err"] == "SSE_LIMIT_EXCEEDED"
+    assert session.disconnected is False
+    assert disconnected_calls == []
+
+
+def test_terminal_record_accepts_none_bytes_emitted() -> None:
+    record = terminal_record_from_context(
+        {"bytes_emitted": None}, "upstream_response_too_large"
+    )
+    assert record.bytes_emitted == 0
+    assert record.reason_code == TerminalReasonCode.SSE_LIMIT_EXCEEDED

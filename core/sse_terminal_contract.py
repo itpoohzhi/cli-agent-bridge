@@ -121,7 +121,7 @@ def terminal_record_from_context(
         req_id=str(context.get("id") or ""),
         emission_state=EmissionState(str(context.get("emission_state", "none"))),
         commit_state=CommitState(str(context.get("commit_state", "unknown"))),
-        bytes_emitted=int(str(context.get("bytes_emitted", 0))),
+        bytes_emitted=int(str(context.get("bytes_emitted") or 0)),
     )
 
 

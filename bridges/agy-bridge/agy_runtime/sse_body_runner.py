@@ -203,11 +203,11 @@ class _SseBodyRunner:
         self._log_final(out)
         return out
     def _outcome(self, out: dict[str, Any]) -> dict[str, Any]:
+        if getattr(self.s, "terminal_reason", None) is not None and not self.s.disconnected:
+            return dict(out, state=self.s.terminal_reason.value.lower(), rc=1, err=self.s.terminal_reason.value)
         if terminal_contract_enabled() and not self.s.coordinator.wire_limit_exceeded and (self.s.disconnected or self.s.coordinator.cancelled or out.get("state") in ("client_gone", "client_disconnected")):
             self.s.mark_client_disconnected()
             return dict(out, state="client_gone", rc=1)
-        if getattr(self.s, "terminal_reason", None) is not None and not self.s.disconnected:
-            return dict(out, state=self.s.terminal_reason.value.lower(), rc=1, err=self.s.terminal_reason.value)
         runtime = getattr(self, "_activity_runtime", None)
         if is_present(runtime):
             success = {("done", 0, True): True}.get((out.get("state"), out.get("rc"), any((out.get("text"), out.get("reasoning")))), False)
