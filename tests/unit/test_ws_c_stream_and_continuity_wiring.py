@@ -261,6 +261,96 @@ def test_raising_sqlite_probe_is_failure_isolated(monkeypatch):
     assert calls and stopped.is_set()
 
 
+def test_blocking_liveness_probe_does_not_stall_watchdog_or_hard_cap(monkeypatch):
+    import threading
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "bridges/agy-bridge"))
+    sync = _require("agy_runtime.lossless_delivery_sync", "FinalTurnIdleWatchdog")
+    block, completed = threading.Event(), threading.Event()
+    fired = []
+
+    def on_timeout(waited):
+        fired.append(waited)
+        completed.set()
+
+    wd = sync.FinalTurnIdleWatchdog(
+        idle_timeout_s=0.05, max_total_s=0.12,
+        on_timeout=on_timeout, liveness_probe=lambda: block.wait(),
+    )
+    try:
+        wd.start()
+        assert completed.wait(0.5)
+        assert not block.is_set()
+        wd._thread.join(timeout=0.1)
+        assert not wd._thread.is_alive()
+        assert len(fired) == wd.fire_count == 1
+    finally:
+        wd.stop()
+        block.set()
+
+
+def test_constant_liveness_probe_fires_after_single_idle_interval(monkeypatch):
+    import threading
+    import time
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "bridges/agy-bridge"))
+    sync = _require("agy_runtime.lossless_delivery_sync", "FinalTurnIdleWatchdog")
+    for value in (0.0, 1700000000.0, True):
+        completed, fired = threading.Event(), []
+
+        def on_timeout(_waited):
+            fired.append(time.monotonic())
+            completed.set()
+
+        wd = sync.FinalTurnIdleWatchdog(
+            idle_timeout_s=0.08, on_timeout=on_timeout,
+            liveness_probe=lambda: value,
+        )
+        started = time.monotonic()
+        try:
+            wd.start()
+            assert completed.wait(0.14), value
+            assert len(fired) == wd.fire_count == 1
+            assert fired[0] - started < 0.14, value
+        finally:
+            wd.stop()
+
+
+def test_stop_during_inflight_probe_suppresses_on_timeout(monkeypatch):
+    import threading
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "bridges/agy-bridge"))
+    sync = _require("agy_runtime.lossless_delivery_sync", "FinalTurnIdleWatchdog")
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    fired = []
+
+    def probe():
+        entered.set()
+        release.wait(2.0)
+        finished.set()
+        return False
+
+    wd = sync.FinalTurnIdleWatchdog(
+        idle_timeout_s=0.03, on_timeout=fired.append, liveness_probe=probe,
+    )
+    try:
+        wd.start()
+        assert entered.wait(0.5)
+        wd.stop()
+        release.set()
+        assert finished.wait(0.5)
+        wd._thread.join(timeout=0.1)
+        assert not wd._thread.is_alive()
+        assert fired == []
+        assert wd.fire_count == 0
+    finally:
+        release.set()
+        wd.stop()
+
+
 def test_sqlite_progress_probe_composite_liveness(monkeypatch):
     monkeypatch.setenv("AGY_HONEST_TERMINATION_V2", "1")
     fsm = _require("core.stream_termination_fsm", "is_stream_alive")

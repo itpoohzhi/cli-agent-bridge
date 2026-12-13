@@ -124,6 +124,62 @@ class LosslessDeliveryChannel:
             return self._result
 
 
+class _BoundedLivenessProbe:
+    def __init__(self, probe_fn, stop_event):
+        self._probe_fn, self._stop = probe_fn, stop_event
+        self._lock, self._done = threading.Lock(), threading.Event()
+        self._inflight = False
+        self._latest: float | None = None
+        self._has_result = False
+        self._watermark: float | None = None
+
+    @staticmethod
+    def _valid_progress(val) -> float | None:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+            return float(val)
+        return None
+
+    def kick(self) -> None:
+        with self._lock:
+            if self._inflight:
+                return
+            self._inflight = True
+            self._done.clear()
+            threading.Thread(target=self._collect, daemon=True).start()
+
+    def _collect(self) -> None:
+        try:
+            val = self._valid_progress(self._probe_fn())
+        except Exception:
+            val = None
+        with self._lock:
+            self._latest, self._has_result = val, True
+            self._inflight = False
+            self._done.set()
+
+    def capture_baseline(self, budget_s: float) -> None:
+        self.kick()
+        self._done.wait(max(0.0, min(budget_s, 0.02)))
+        with self._lock:
+            if self._has_result and self._latest is not None:
+                self._watermark = self._latest
+
+    def check_advanced(self, budget_s: float) -> bool:
+        if self._stop.is_set() or budget_s <= 0.0:
+            return False
+        self.kick()
+        self._done.wait(budget_s)
+        if self._stop.is_set() or not self._done.is_set():
+            return False
+        with self._lock:
+            val = self._latest if self._has_result else None
+            floor = 0.0 if self._watermark is None else self._watermark
+            if val is None or val <= floor:
+                return False
+            self._watermark = val
+            return True
+
+
 class FinalTurnIdleWatchdog:
     """Sliding idle-window + absolute-cap watchdog firing on_timeout at most once."""
 
@@ -140,8 +196,7 @@ class FinalTurnIdleWatchdog:
         self._idle, self._cap = idle_timeout_s, max_total_s
         self._clock, self._on_timeout = clock, on_timeout
         self._start = self._last = clock()
-        self._liveness_probe = liveness_probe
-        self._last_probe_progress = -math.inf
+        self._probe = _BoundedLivenessProbe(liveness_probe, self._stop) if liveness_probe else None
         self._fired, self._fire_count = False, 0
         self._thread: threading.Thread | None = None
 
@@ -155,6 +210,8 @@ class FinalTurnIdleWatchdog:
             self._last = self._clock()
 
     def start(self) -> None:
+        if self._probe is not None:
+            self._probe.capture_baseline(min(self._idle * 0.25, self._cap))
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -166,22 +223,9 @@ class FinalTurnIdleWatchdog:
         if thread and thread is not threading.current_thread():
             thread.join(timeout=1.0)
 
-    def _probe_advanced(self) -> bool:
-        try:
-            progress = self._liveness_probe() if self._liveness_probe else None
-            if not isinstance(progress, (int, float)) or not math.isfinite(progress):
-                return False
-            if progress <= self._last_probe_progress:
-                return False
-            self._last_probe_progress = progress
-            self.touch()
-            return True
-        except Exception:
-            return False
-
     def _claim_timeout(self, cap_deadline: float) -> float | None:
         with self._lock:
-            if self._fired:
+            if self._fired or self._stop.is_set():
                 return None
             now = self._clock()
             if now < min(self._last + self._idle, cap_deadline):
@@ -201,8 +245,11 @@ class FinalTurnIdleWatchdog:
             if rem > 0.0:
                 self._stop.wait(rem)
                 continue
-            if now < cap_deadline and self._probe_advanced():
-                continue
+            probe_budget = min(self._idle * 0.25, max(0.0, cap_deadline - now))
+            if now < cap_deadline and self._probe is not None:
+                if self._probe.check_advanced(probe_budget):
+                    self.touch()
+                    continue
             waited_s = self._claim_timeout(cap_deadline)
             if waited_s is None:
                 continue
