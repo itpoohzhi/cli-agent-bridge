@@ -11,6 +11,8 @@ from dataclasses import dataclass, field, fields, replace
 from typing import Any
 from core.backend_adapter import PreSendTransientError as AdapterPreSendError
 from core.model_modalities import supports_images
+from core.operation_ledger import durable_retry_ledger_enabled
+from core.request_retry_budget import begin_ledger_request, ledger_attempt_scope, ledger_bound_route
 from core.effort_policy import pin_wire_effort
 from core.http_post_dispatch import _cleanup_post, _passthrough, dispatch_route
 from core.http_post_ingress import begin_post, read_post_request
@@ -79,6 +81,8 @@ def serve_passthrough(handler: Any, host: Any, call: PassthroughCall) -> None:
                 ("X-Effort-Degraded", "true"),
             ))
     sink = host._HandlerSink(handler, extra_headers=headers)
+    from core.passthrough_turn_store import ledger_publication_sink
+    sink = ledger_publication_sink(sink)
     sink = sink if turn is None else _RecordingSink(sink)
     attempt = getattr(handler, "_transport_attempt", None)
     sink.accepts_presend_errors, sink.presend_deadline = attempt is not None and not getattr(handler, "_headers_already_sent", False), attempt.deadline_s if attempt is not None else None
@@ -151,6 +155,8 @@ _RUNTIME = _RuntimeState()
 
 def _begin_retry_request(config: RetryBudgetConfig, eligible_routes: int, *, allow_borrow: bool = False) -> RetryReservation:
     from core.request_retry_budget import begin_retry_request
+    if durable_retry_ledger_enabled():
+        return begin_ledger_request()
     return begin_retry_request(_RUNTIME, config, eligible_routes, allow_borrow=allow_borrow)
 
 def _retry_token(reservation: RetryReservation | None) -> bool:
@@ -184,14 +190,18 @@ def _attempt(route: Any, spec: Any, body: Any, attempt: RouteAttempt) -> None:
     selected, body = _pem.apply_attempt_effort_map(selected, adapter, body)
     begin_attempt(route.handler, attempt)
     try:
-        if isinstance(adapter, route.host.PassthroughAdapter) and spec.credential_ref is not None:
-            # Только credential overlay требует локального adapter; реестр не меняется.
-            if selected_route_allowed(selected):
-                _passthrough(selected, adapter, body)
-        else:
-            dispatch_route(selected, body)
+        with ledger_attempt_scope():
+            _dispatch_attempt(selected, adapter, body, spec)
     finally:
         route.handler._transport_attempt = None
+
+def _dispatch_attempt(selected: Any, adapter: Any, body: Any, spec: Any) -> None:
+    if isinstance(adapter, selected.host.PassthroughAdapter) and spec.credential_ref is not None:
+        # Только credential overlay требует локального adapter; реестр не меняется.
+        if selected_route_allowed(selected):
+            _passthrough(selected, adapter, body)
+    else:
+        dispatch_route(selected, body)
 
 def _replay_gate(route: Any, state: AttemptState | None, config: RetryBudgetConfig, declared: RouteFailover | None = None) -> bool:
     from core.request_retry_replay import replay_gate
@@ -225,6 +235,7 @@ def _credential_scope(route: Any, spec: Any) -> str:
 _emit_route_failure = emit_route_failure
 
 
+@ledger_bound_route
 def _run_routes(route: Any, routes: Any, seed: str, policy: Any) -> None:
     from core.request_retry_dispatch import run_routes_if_enabled
     if run_routes_if_enabled(route, routes, seed, policy, sys.modules[__name__]):
@@ -237,6 +248,8 @@ def _run_routes(route: Any, routes: Any, seed: str, policy: Any) -> None:
     order = tuple(route_order(route.model_id, model, seed, getattr(route.handler._trace, "subagent_id", None), routes))
     route = _pin_effort(route)
     body, needs_token, breakers, reservation = prepare_post_body(route), False, get_route_cb(_RUNTIME), _begin_retry_request(config, len(order))
+    if durable_retry_ledger_enabled():
+        config = replace(config, max_attempts=reservation.max_total_attempts)
     refusals, quota_skipped, cb_blocked, declared, quota_rules, walk = [], [], [], None, QuotaRules.from_config(), build_failover_walk(order, config)
     try:
         while (backend := walk.next_slot()) is not None:
@@ -257,10 +270,10 @@ def _run_routes(route: Any, routes: Any, seed: str, policy: Any) -> None:
                 if guard.blocked_key is not None:
                     cb_blocked.append(guard.blocked_key)
                 continue
+            attempt = RouteAttempt(decision.attempt_budget_s, now + decision.attempt_budget_s, time.monotonic)
             try:
                 if needs_token and not _retry_token(reservation):
                     break
-                attempt = RouteAttempt(decision.attempt_budget_s, now + decision.attempt_budget_s, time.monotonic)
                 attempt.advance(AttemptPhase.CONNECTING)
                 _attempt(route, spec, body, attempt)
                 attempt.advance_to(AttemptPhase.COMMITTED)
@@ -297,13 +310,16 @@ def _request_policy(route: Any) -> Any:
     header_policy = request_snapshot({"model": route.model_id, "headers": dict(route.handler.headers.items()), "trace_subagent_id": trace_role if isinstance(trace_role, str) else None})
     return replace(policy, role_ids=policy.role_ids + header_policy.role_ids, excluded=policy.excluded | header_policy.excluded)
 
+@ledger_bound_route
 def _dispatch(route: Any) -> None:
     routing = effective_model_routing(route.model_id, route.model)
     if not (route.host.flag_enabled(ROUTING_FLAG) and routing and routing.get("enabled", True)):
         from core.request_retry_dispatch import run_single_if_enabled
         if run_single_if_enabled(route, routing, sys.modules[__name__]):
             return
-        dispatch_scoped_single(route, routing, _pem.apply_attempt_effort_map, prepare_post_body, dispatch_route)
+        with ledger_attempt_scope():
+            scoped_dispatch: Any = dispatch_scoped_single
+            scoped_dispatch(route, routing, _pem.apply_attempt_effort_map, prepare_post_body, dispatch_route)
         return
     route = replace(route, model={**route.model, "routing": routing})
     if route.model_id.endswith("-" + route.model["backend"]) and not selected_route_allowed(route):

@@ -1,0 +1,175 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from core.operation_ledger import AttemptOptions, DurableOperationLedger, OperationState
+
+
+import sqlite3
+import subprocess
+import sys
+import time
+
+import pytest
+
+from core.operation_ledger import LedgerConfig, durable_retry_ledger_enabled, resolve_ledger_path
+
+
+def test_budget_survives_reopen(tmp_path: Path) -> None:
+    path = tmp_path / 'ledger.sqlite3'
+    for _ in range(2):
+        ledger = DurableOperationLedger(path)
+        for _ in range(2):
+            decision = ledger.begin_attempt('op', '/chat', 'hash', AttemptOptions(trusted_caller=True))
+            assert decision.allowed
+            assert ledger.mark_uncommitted_failure('op', '/chat')
+    decision = DurableOperationLedger(path).begin_attempt('op', '/chat', 'hash', AttemptOptions(trusted_caller=True))
+    assert not decision.allowed
+    assert decision.reason_code == 'RETRY_BUDGET_EXHAUSTED'
+    assert decision.state == OperationState.UNCOMMITTED
+
+TRUSTED = AttemptOptions(trusted_caller=True)
+
+
+@pytest.mark.parametrize('success_attempt', [2, 3, 4])
+def test_success_at_each_allowed_attempt(tmp_path: Path, success_attempt: int) -> None:
+    ledger = DurableOperationLedger(tmp_path / 'ledger')
+    for number in range(1, success_attempt + 1):
+        decision = ledger.begin_attempt('op', 'route', 'hash', TRUSTED)
+        assert (decision.allowed, decision.attempt, decision.max_attempts) == (True, number, 4)
+        if number < success_attempt:
+            assert ledger.mark_uncommitted_failure('op', 'route')
+    assert ledger.mark_publish_intent('op', 'route')
+    assert ledger.mark_published('op', 'route')
+    assert ledger.begin_attempt('op', 'route', 'hash', TRUSTED).reason_code == 'OPERATION_ALREADY_COMMITTED'
+
+
+@pytest.mark.parametrize(('operation', 'options', 'cap'), [
+    ('op', AttemptOptions(100, True), 10),
+    ('op', AttemptOptions(10, False), 1),
+    ('', AttemptOptions(10, True), 1),
+    ('op', AttemptOptions(0, True), 0),
+    ('op', AttemptOptions(-1, True), 1),
+])
+def test_caps(tmp_path: Path, operation: str, options: AttemptOptions, cap: int) -> None:
+    ledger = DurableOperationLedger(tmp_path / 'ledger')
+    for number in range(1, cap + 1):
+        decision = ledger.begin_attempt(operation, 'route', 'hash', options)
+        assert (decision.allowed, decision.attempt, decision.max_attempts) == (True, number, cap)
+        assert ledger.mark_uncommitted_failure(operation, 'route')
+    assert ledger.begin_attempt(operation, 'route', 'hash', options).reason_code == 'RETRY_BUDGET_EXHAUSTED'
+
+
+def test_hash_and_owner_conflict(tmp_path: Path) -> None:
+    ledger = DurableOperationLedger(tmp_path / 'ledger')
+    assert ledger.begin_attempt('op', 'r', 'a', TRUSTED).allowed
+    assert ledger.begin_attempt('op', 'r', 'b', TRUSTED).reason_code == 'UPSTREAM_PERMANENT'
+    assert ledger.begin_attempt('op', 'r', 'a', TRUSTED).reason_code == 'OPERATION_IN_FLIGHT'
+    other = DurableOperationLedger(tmp_path / 'ledger')
+    assert other.marked_unknown == 1
+    assert other.recover_stale_in_flight() == 0
+    assert other.begin_attempt('op', 'r', 'a', TRUSTED).state == OperationState.UNKNOWN
+    assert not ledger.mark_publish_intent('op', 'r')
+
+
+@pytest.mark.parametrize('target', ['permanent', 'intent', 'published'])
+def test_fences(tmp_path: Path, target: str) -> None:
+    ledger = DurableOperationLedger(tmp_path / 'ledger')
+    assert ledger.begin_attempt('op', 'r', 'a', TRUSTED).allowed
+    if target == 'permanent':
+        assert ledger.mark_uncommitted_failure('op', 'r', permanent=True)
+    else:
+        assert ledger.mark_publish_intent('op', 'r')
+        if target == 'published':
+            assert ledger.mark_published('op', 'r')
+    assert not ledger.mark_uncommitted_failure('op', 'r')
+    decision = ledger.begin_attempt('op', 'r', 'a', TRUSTED)
+    assert not decision.allowed
+    assert decision.reason_code == 'OPERATION_ALREADY_COMMITTED'
+
+
+def test_real_two_process_recovery_and_budget(tmp_path: Path) -> None:
+    script = '''
+import json, sys
+from pathlib import Path
+from core.operation_ledger import DurableOperationLedger, AttemptOptions
+ledger = DurableOperationLedger(Path(sys.argv[1]))
+print(json.dumps({'recovered': ledger.marked_unknown}))
+for _ in range(2):
+    decision = ledger.begin_attempt('op', 'r', 'hash', AttemptOptions(trusted_caller=True))
+    assert decision.allowed
+    print(decision.attempt)
+    assert ledger.mark_uncommitted_failure('op', 'r')
+if sys.argv[2] == 'first':
+    assert ledger.begin_attempt('crash', 'r', 'hash', AttemptOptions(trusted_caller=True)).allowed
+else:
+    assert ledger.marked_unknown == 1
+    assert not ledger.begin_attempt('crash', 'r', 'hash', AttemptOptions(trusted_caller=True)).allowed
+    denied = ledger.begin_attempt('op', 'r', 'hash', AttemptOptions(trusted_caller=True))
+    assert denied.reason_code == 'RETRY_BUDGET_EXHAUSTED'
+    assert denied.attempt == 4
+'''
+    outputs = [subprocess.run([sys.executable, '-c', script, str(tmp_path / 'ledger'), stage],
+                              check=True, capture_output=True, text=True).stdout.splitlines()
+               for stage in ('first', 'second')]
+    assert outputs == [['{"recovered": 0}', '1', '2'], ['{"recovered": 1}', '3', '4']]
+
+
+def test_ttl_permissions_and_wal(tmp_path: Path) -> None:
+    path = tmp_path / 'private' / 'ledger'
+    before = time.time()
+    ledger = DurableOperationLedger(path)
+    assert ledger.begin_attempt('op', 'r', 'hash', TRUSTED).allowed
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    with sqlite3.connect(path) as conn:
+        created, updated, expires = conn.execute('SELECT created_ts, updated_ts, expires_ts FROM operations').fetchone()
+        assert conn.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+    assert created >= before and updated == created and expires - created >= 86400
+    assert ledger.purge_expired(expires - 0.001) == 0
+    assert ledger.purge_expired(expires) == 1
+    assert ledger.begin_attempt('op', 'r', 'new', TRUSTED).attempt == 1
+    with pytest.raises(ValueError, match='TTL'):
+        LedgerConfig(ttl_seconds=86399)
+
+
+def test_sqlite_and_os_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / 'ledger'
+    ledger = DurableOperationLedger(path)
+    def broken_connect(*_args: object, **_kwargs: object) -> sqlite3.Connection:
+        raise sqlite3.OperationalError('unavailable')
+    monkeypatch.setattr(sqlite3, 'connect', broken_connect)
+    assert ledger.begin_attempt('op', 'r', 'hash', TRUSTED).reason_code == 'RETRY_LEDGER_UNAVAILABLE'
+    assert DurableOperationLedger(path).begin_attempt('op', 'r', 'hash').reason_code == 'RETRY_LEDGER_UNAVAILABLE'
+    assert DurableOperationLedger(path / 'no' / 'db').begin_attempt('op', 'r', 'hash').reason_code == 'RETRY_LEDGER_UNAVAILABLE'
+
+
+def test_dynamic_flag_config_and_kill_switch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dynamic = tmp_path / 'dynamic.json'
+    monkeypatch.setenv('BRIDGE_DYNAMIC_CONFIG_PATH', str(dynamic))
+    monkeypatch.setenv('BRIDGE_DURABLE_RETRY_LEDGER', '1')
+    monkeypatch.setenv('BRIDGE_OPERATION_LEDGER_PATH', str(tmp_path / 'ledger'))
+    assert durable_retry_ledger_enabled()
+    ledger = DurableOperationLedger()
+    assert ledger.available and resolve_ledger_path() == ledger.path
+    dynamic.write_text('{"BRIDGE_DURABLE_RETRY_LEDGER": false}')
+    assert not durable_retry_ledger_enabled()
+    assert ledger.path.exists()
+    dynamic.write_text('{broken')
+    assert not durable_retry_ledger_enabled()
+    dynamic.write_text('{}')
+    monkeypatch.setenv('BRIDGE_DURABLE_RETRY_LEDGER', '0')
+    assert not durable_retry_ledger_enabled()
+    assert ledger.path.exists()
+    monkeypatch.delenv('BRIDGE_OPERATION_LEDGER_PATH')
+    monkeypatch.setenv('BRIDGE_STATE_DIR', str(tmp_path))
+    assert resolve_ledger_path() == tmp_path / 'retry-ledger.sqlite3'
+
+
+def test_env_caps_and_invalid_ttl_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('BRIDGE_OPERATION_LEDGER_DEFAULT_ATTEMPT_CAP', '6')
+    monkeypatch.setenv('BRIDGE_OPERATION_LEDGER_HARD_ATTEMPT_CAP', '7')
+    ledger = DurableOperationLedger(tmp_path / 'ledger')
+    assert ledger.begin_attempt('op', 'r', 'h', TRUSTED).max_attempts == 6
+    monkeypatch.setenv('BRIDGE_OPERATION_LEDGER_TTL_SECONDS', '86399')
+    assert DurableOperationLedger(tmp_path / 'invalid').begin_attempt('op', 'r', 'h').reason_code == 'RETRY_LEDGER_UNAVAILABLE'

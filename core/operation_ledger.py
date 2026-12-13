@@ -1,0 +1,227 @@
+"""Fail-closed, write-ahead operation ownership and retry accounting."""
+from __future__ import annotations
+
+import os
+import sqlite3
+import time
+import uuid
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+from typing import cast
+
+from core.runtime_env import flag_enabled
+from core.retry_control import DEFAULT_LEDGER_ATTEMPTS, HARD_LEDGER_ATTEMPTS
+from core.sse_terminal_contract import TerminalReasonCode as Reason
+from core.state_paths import resolve_state_dir
+
+
+class OperationState(StrEnum):
+    NEW = 'NEW'
+    IN_FLIGHT = 'IN_FLIGHT'
+    UNCOMMITTED = 'UNCOMMITTED'
+    PUBLISH_INTENT = 'PUBLISH_INTENT'
+    PUBLISHED = 'PUBLISHED'
+    TERMINAL = 'TERMINAL'
+    UNKNOWN = 'UNKNOWN'
+
+
+def _setting(name: str, default: int) -> int:
+    return int(os.environ.get('BRIDGE_OPERATION_LEDGER_' + name, default))
+
+
+@dataclass(frozen=True)
+class LedgerConfig:
+    default_attempt_cap: int = field(default_factory=lambda: _setting('DEFAULT_ATTEMPT_CAP', DEFAULT_LEDGER_ATTEMPTS))
+    hard_attempt_cap: int = field(default_factory=lambda: _setting('HARD_ATTEMPT_CAP', HARD_LEDGER_ATTEMPTS))
+    untrusted_attempt_cap: int = field(default_factory=lambda: _setting('UNTRUSTED_ATTEMPT_CAP', 1))
+    ttl_seconds: int = field(default_factory=lambda: _setting('TTL_SECONDS', 86_400))
+    busy_timeout_ms: int = field(default_factory=lambda: _setting('BUSY_TIMEOUT_MS', 5_000))
+
+    def __post_init__(self) -> None:
+        if not (1 <= self.default_attempt_cap <= self.hard_attempt_cap <= HARD_LEDGER_ATTEMPTS):
+            raise ValueError('invalid ledger attempt caps')
+        if self.untrusted_attempt_cap != 1 or self.ttl_seconds < 86_400 or self.busy_timeout_ms < 0:
+            raise ValueError('unsafe ledger configuration: TTL must be >= 86400 and untrusted cap 1')
+
+
+@dataclass(frozen=True)
+class AttemptOptions:
+    requested_budget: int | None = None
+    trusted_caller: bool = False
+
+
+@dataclass(frozen=True)
+class AttemptDecision:
+    allowed: bool
+    attempt: int
+    max_attempts: int
+    state: OperationState
+    reason_code: str
+
+
+def durable_retry_ledger_enabled() -> bool:
+    # flag_enabled has an implicit False default; broken dynamic snapshots fail closed.
+    return flag_enabled('BRIDGE_DURABLE_RETRY_LEDGER')
+
+
+def resolve_ledger_path() -> Path:
+    explicit = os.environ.get('BRIDGE_OPERATION_LEDGER_PATH')
+    return Path(explicit).expanduser() if explicit else resolve_state_dir() / 'retry-ledger.sqlite3'
+
+
+class DurableOperationLedger:
+    def __init__(self, path: Path | None = None, config: LedgerConfig | None = None) -> None:
+        self.owner_token: str = uuid.uuid4().hex
+        self.owner_pid: int = os.getpid()
+        self.path: Path = path if path is not None else resolve_ledger_path()
+        self.config: LedgerConfig | None = None
+        self.available: bool = False
+        self.marked_unknown: int = 0
+        try:
+            self.config = config or LedgerConfig()
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+            self._initialize()
+            self.available = True
+            self.marked_unknown = self.recover_stale_in_flight()
+        except (sqlite3.Error, OSError, ValueError):
+            self.available = False
+
+    def _connect(self) -> sqlite3.Connection:
+        if self.config is None:
+            raise sqlite3.OperationalError('invalid ledger configuration')
+        conn = sqlite3.connect(self.path, timeout=self.config.busy_timeout_ms / 1000)
+        try:
+            conn.row_factory = sqlite3.Row
+            _ = conn.execute(f'PRAGMA busy_timeout={self.config.busy_timeout_ms}')
+            _ = conn.execute('PRAGMA synchronous=FULL')
+            return conn
+        except sqlite3.Error:
+            conn.close()
+            raise
+
+    def _initialize(self) -> None:
+        conn = self._connect()
+        try:
+            _ = conn.execute('PRAGMA journal_mode=WAL')
+            _ = conn.execute('''CREATE TABLE IF NOT EXISTS operations (
+                operation_id TEXT NOT NULL, route TEXT NOT NULL, body_sha256 TEXT NOT NULL,
+                state TEXT NOT NULL, attempts INTEGER NOT NULL, max_attempts INTEGER NOT NULL,
+                owner_pid INTEGER NOT NULL, owner_token TEXT NOT NULL,
+                created_ts REAL NOT NULL, updated_ts REAL NOT NULL, expires_ts REAL NOT NULL,
+                PRIMARY KEY (operation_id, route))''')
+            _ = conn.execute('CREATE INDEX IF NOT EXISTS operations_expiry ON operations(expires_ts)')
+            conn.commit()
+        finally:
+            conn.close()
+
+    def recover_stale_in_flight(self) -> int:
+        if not self.available:
+            return 0
+        return self._execute('''UPDATE operations SET state='UNKNOWN', updated_ts=?
+            WHERE state='IN_FLIGHT' AND (owner_token != ? OR owner_pid != ?)''',
+            (time.time(), self.owner_token, self.owner_pid))
+
+    def _execute(self, sql: str, values: tuple[object, ...]) -> int:
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    return conn.execute(sql, values).rowcount
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            self.available = False
+            return 0
+
+    @staticmethod
+    def _unavailable() -> AttemptDecision:
+        return AttemptDecision(False, 0, 0, OperationState.UNKNOWN, Reason.RETRY_LEDGER_UNAVAILABLE)
+
+    def _cap(self, operation_id: str, options: AttemptOptions) -> int:
+        assert self.config is not None
+        if not operation_id or not options.trusted_caller:
+            return self.config.untrusted_attempt_cap
+        value = options.requested_budget
+        if value is not None and (type(value) is not int or value < 0):
+            return 1
+        return min(value if value is not None else self.config.default_attempt_cap, self.config.hard_attempt_cap)
+
+    def begin_attempt(self, operation_id: str, route: str, body_sha256: str,
+                      options: AttemptOptions | None = None) -> AttemptDecision:
+        if not self.available:
+            return self._unavailable()
+        try:
+            cap = self._cap(operation_id, options or AttemptOptions())
+            conn = self._connect()
+            try:
+                with conn:
+                    _ = conn.execute('BEGIN IMMEDIATE')
+                    return self._admit(conn, (operation_id, route, body_sha256), cap)
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError, ValueError):
+            self.available = False
+            return self._unavailable()
+
+    def _admit(self, conn: sqlite3.Connection, key: tuple[str, str, str], cap: int) -> AttemptDecision:
+        assert self.config is not None
+        op, route, digest = key
+        now = time.time()
+        _ = conn.execute('''INSERT OR IGNORE INTO operations VALUES
+            (?, ?, ?, 'NEW', 0, ?, ?, ?, ?, ?, ?)''',
+            (op, route, digest, cap, self.owner_pid, self.owner_token, now, now, now + self.config.ttl_seconds))
+        row = cast(sqlite3.Row | None, conn.execute(
+            'SELECT * FROM operations WHERE operation_id=? AND route=?', (op, route)).fetchone())
+        assert row is not None
+        state, attempts = OperationState(cast(str, row['state'])), int(cast(int, row['attempts']))
+        cap = min(cap, int(cast(int, row['max_attempts'])))
+        reason = self._refusal(row, digest, cap)
+        if reason:
+            return AttemptDecision(False, attempts, cap, state, reason)
+        _ = conn.execute('''UPDATE operations SET state='IN_FLIGHT', attempts=attempts+1,
+            max_attempts=?, owner_pid=?, owner_token=?, updated_ts=?
+            WHERE operation_id=? AND route=?''', (cap, self.owner_pid, self.owner_token, now, op, route))
+        return AttemptDecision(True, attempts + 1, cap, OperationState.IN_FLIGHT, '')
+
+    @staticmethod
+    def _refusal(row: sqlite3.Row, digest: str, cap: int) -> str:
+        if row['body_sha256'] != digest:
+            return Reason.UPSTREAM_PERMANENT
+        if row['state'] == OperationState.IN_FLIGHT:
+            return Reason.OPERATION_IN_FLIGHT
+        if row['state'] not in (OperationState.NEW, OperationState.UNCOMMITTED):
+            return Reason.OPERATION_ALREADY_COMMITTED
+        if int(cast(int, row['attempts'])) >= cap:
+            return Reason.RETRY_BUDGET_EXHAUSTED
+        return ''
+
+    def _transition(self, key: tuple[str, str], target: OperationState,
+                    sources: tuple[OperationState, ...]) -> bool:
+        if not self.available:
+            return False
+        placeholders = ','.join('?' for _ in sources)
+        return self._execute(f'''UPDATE operations SET state=?, updated_ts=?
+            WHERE operation_id=? AND route=? AND owner_token=? AND owner_pid=?
+            AND state IN ({placeholders})''',
+            (target, time.time(), *key, self.owner_token, self.owner_pid, *sources)) == 1
+
+    def mark_publish_intent(self, operation_id: str, route: str) -> bool:
+        return self._transition((operation_id, route), OperationState.PUBLISH_INTENT, (OperationState.IN_FLIGHT,))
+
+    def mark_published(self, operation_id: str, route: str) -> bool:
+        return self._transition((operation_id, route), OperationState.PUBLISHED, (OperationState.PUBLISH_INTENT,))
+
+    def mark_uncommitted_failure(self, operation_id: str, route: str, *, permanent: bool = False) -> bool:
+        target = OperationState.TERMINAL if permanent else OperationState.UNCOMMITTED
+        return self._transition((operation_id, route), target, (OperationState.IN_FLIGHT,))
+
+    def purge_expired(self, now_ts: float) -> int:
+        if not self.available:
+            return 0
+        return self._execute('DELETE FROM operations WHERE expires_ts<=?', (now_ts,))
