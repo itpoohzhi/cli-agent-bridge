@@ -282,6 +282,62 @@ def test_real_dispatch_owner_caps_transport_and_emits_denial(enabled: Path, monk
     assert current_ledger_reservation() is None
 
 
+@pytest.mark.parametrize('transient_failure', [False, True])
+@pytest.mark.parametrize('downstream_headers', [False, True])
+def test_real_dispatch_zero_budget_runs_single_primary_attempt_no_retries(
+    enabled: Path, monkeypatch: pytest.MonkeyPatch, transient_failure: bool, downstream_headers: bool,
+) -> None:
+    import json
+    from core import request_retry_dispatch as dispatch
+
+    route, calls, wire, telemetry = make_route(), [], [], []
+    route.handler.headers = (build_downstream_retry_headers('op', 1) if downstream_headers else
+                             {'X-Bridge-Operation-Id': 'op', 'X-Bridge-Retry-Budget': '0'})
+    route.reject = lambda status, code, _msg='': wire.extend([status, code])
+    route.request, route.alias_effort, route.model = {}, None, {'backend': 'a'}
+    route.handler.connection, route.handler._trace = None, SimpleNamespace(subagent_id=None)
+    route.handler._record_telemetry = lambda **data: telemetry.append(data)
+    class TerminalSink:
+        def start(self, status: int, headers: object) -> None:
+            wire.append(status)
+        def write(self, data: bytes) -> None:
+            wire.append(json.loads(data)['error']['code'])
+    route.host = SimpleNamespace(BACKENDS={}, flag_enabled=lambda _: False, _client_gone=lambda _: False,
+                                 _HandlerSink=lambda *a, **k: TerminalSink(), _trace_headers=lambda _: [])
+    for flag in ('request_retry_orchestrator_enabled', 'request_retry_same_route_enabled', 'retry_replay_gate_fix_enabled'):
+        monkeypatch.setenv(flag, '1')
+    monkeypatch.setenv('BRIDGE_RETRY_BASE_DELAY_S', '0')
+    monkeypatch.setattr(facade, 'selected_route_allowed', lambda _: True)
+    monkeypatch.setattr(facade, 'effective_model_routing', lambda *a: {})
+    monkeypatch.setattr(facade, 'prepare_post_body', lambda _: None)
+    monkeypatch.setattr(facade, '_selected', lambda r, spec: (r, None))
+    monkeypatch.setattr(facade._pem, 'apply_attempt_effort_map', lambda r, a, body: (r, body))
+    def transport(*_args: Any) -> None:
+        calls.append(_state(enabled)[1])
+        reservation = current_ledger_reservation()
+        assert isinstance(reservation, LedgerRetryReservation)
+        assert reservation.max_total_attempts == 1 and reservation.reserved == 0
+        assert not reservation.consume()
+        if transient_failure:
+            raise PreSendTransientError('presend')
+    def execute(r: Any, spec: Any, body: Any, *args: Any) -> None:
+        facade._attempt(r, spec, body, RouteAttempt(1, 1, lambda: 0))
+    monkeypatch.setattr(facade, '_dispatch_attempt', transport)
+    monkeypatch.setattr(dispatch, '_execute', execute)
+    facade._dispatch(route)
+    assert calls == [1]
+    assert 409 not in wire
+    if transient_failure:
+        assert wire == [503, 'route_unavailable']
+        assert telemetry == [{'status_code': 503, 'error_type': 'route_unavailable'}]
+        assert _state(enabled) == (OperationState.UNCOMMITTED, 1)
+    else:
+        assert wire == []
+        assert telemetry == []
+        assert _state(enabled) == (OperationState.PUBLISHED, 1)
+    assert current_ledger_reservation() is None
+
+
 def test_failed_publish_intent_never_writes(enabled: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with ledger_request_scope(make_route()):
         reservation = facade._begin_retry_request(RetryBudgetConfig(), 4)
