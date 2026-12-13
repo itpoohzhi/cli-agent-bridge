@@ -43,7 +43,9 @@ def _document(candidates: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         },
         "chains": {
             "summary-alias": {
-                "declared_context_window": 1000000,
+                "declared_context_window": (
+                    min(c["context_window"] for c in candidates) if candidates else 1000
+                ),
                 "disabled_target": candidates[-1]["model"] if candidates else "model-b",
                 "preserve_alias_in_response": False,
                 "exhausted_status_code": 503,
@@ -70,7 +72,7 @@ def test_load_yaml_chain_metadata_and_quota_rules(tmp_path: Path) -> None:
     _write_yaml(tmp_path, document)
     catalog = load_chains(chains_dir=tmp_path, env={})
     chain = catalog.chains["summary-alias"]
-    assert chain.declared_context_window == 1000000
+    assert chain.declared_context_window == 1000
     assert chain.disabled_target == "model-b"
     assert chain.preserve_alias_in_response is False
     assert chain.exhausted_status_code == 503
@@ -90,6 +92,54 @@ def test_load_chains_dir_from_environment(tmp_path: Path, monkeypatch: pytest.Mo
     catalog = load_chains()
     assert "summary-alias" in catalog.chains
     assert catalog.chains["summary-alias"].disabled_target == "model-b"
+
+
+def test_repo_compaction_chain_has_large_subscription_candidates() -> None:
+    from core.model_fallback_chain import load_chains
+
+    directory = Path(__file__).resolve().parents[1] / "fallback_chains.d"
+    chain = load_chains(directory, env={}).chains["compaction-resilient"]
+    assert chain.declared_context_window == 1_000_000
+    assert len(chain.candidates) == 3
+    assert all(c.context_window >= 1_000_000 for c in chain.candidates)
+    assert all(c.cost_class == "subscription" for c in chain.candidates)
+    assert "gpt-6.1-sol" not in {c.model for c in chain.candidates}
+    assert [(c.model, c.quota_scope, c.context_window) for c in chain.candidates] == [
+        ("claude-haiku-5-5", "claude", 1_000_000),
+        ("step-5", "stepfun", 1_024_000),
+        ("deepseek-v4.1-flash", "opencode-go", 1_000_000),
+    ]
+
+
+@pytest.mark.parametrize("stdlib_parser", [False, True])
+@pytest.mark.parametrize("windows", [(1000, 2000), (2000, 1000)])
+def test_reject_declared_context_above_smallest_candidate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stdlib_parser: bool,
+    windows: tuple[int, int],
+) -> None:
+    import core.model_fallback_chain as module
+
+    document = _document([_candidate("model-a", windows[0]), _candidate("model-b", windows[1])])
+    document["chains"]["summary-alias"]["declared_context_window"] = min(windows) + 1
+    _write_yaml(tmp_path, document)
+    if stdlib_parser:
+        monkeypatch.setattr(module, "yaml", None)
+    with pytest.raises(
+        ValueError, match="^declared_context_window exceeds minimum candidate context_window$"
+    ):
+        _ = module.load_chains(tmp_path, env={})
+
+
+@pytest.mark.parametrize("declared", [999, 1000])
+def test_accept_declared_context_at_or_below_smallest_candidate(tmp_path: Path, declared: int) -> None:
+    from core.model_fallback_chain import load_chains
+
+    document = _document([_candidate("model-a", 2000), _candidate("model-b", 1000)])
+    document["chains"]["summary-alias"]["declared_context_window"] = declared
+    _write_yaml(tmp_path, document)
+    assert load_chains(tmp_path, env={}).chains["summary-alias"].declared_context_window == declared
 
 
 def test_load_multiple_yaml_files(tmp_path: Path) -> None:
@@ -262,7 +312,7 @@ quota_rules:
   error_codes: [GoUsageLimitError, 'x']
 chains:
   summary-alias:
-    declared_context_window: 1000000
+    declared_context_window: 1000
     disabled_target: "model-b"
     preserve_alias_in_response: false
     exhausted_status_code: 503
