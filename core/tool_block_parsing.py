@@ -24,6 +24,9 @@ _DEFAULT_REDACT_MARGIN_CHARS: Final[int] = 2048
 _STRING_STOP_RE: Final[re.Pattern[str]] = re.compile(r'["\\]')
 _OUTSIDE_STOP_RE: Final[re.Pattern[str]] = re.compile(r'["<]')
 _ODD_SPAN_CACHE: dict[tuple[str, str], re.Pattern[str]] = {}
+_SEMICOLON_TAILS: Final[frozenset[str]] = frozenset((
+    "trailing_semicolon", "trailing_gt+trailing_semicolon",
+    "extra_braces+trailing_gt+trailing_semicolon"))
 
 
 def _is_resilience_enabled() -> bool:
@@ -69,29 +72,35 @@ def _strip_trailing_commas(text: str) -> str:
                 (False, True) if escaped else ((True, True) if ch == "\\" else (False, ch != '"'))
             )
             continue
-        if ch == "," and _is_trailing_comma(text, i):
-            continue
-        in_string = ch == '"'
-        out.append(ch)
+        if ch != "," or not _is_trailing_comma(text, i):
+            in_string = ch == '"'
+            out.append(ch)
     return "".join(out)
 
 
 def _recover_tail(
-    text: str, *, max_extra_braces: int = _DEFAULT_MAX_EXTRA_BRACES, allow_quote: bool = True
+    text: str, *, max_extra_braces: int = _DEFAULT_MAX_EXTRA_BRACES,
+    allow_quote: bool = True, allow_semicolon: bool = False,
 ) -> dict[str, object] | None:
     res = parse_object_with_allowed_tail(text, max_extra_braces=max_extra_braces, strict=False)
-    if not res.ok or res.tail_kind == "clean":
+    kind = res.tail_kind
+    if not res.ok or kind == "clean" or (not allow_quote and "trailing_quote" in kind):
         return None
-    if not allow_quote and res.tail_kind == "trailing_quote":
+    if not _is_resilience_enabled():
+        return res.obj if kind == "extra_braces" else None
+    if "trailing_semicolon" not in kind:
+        return res.obj
+    if not allow_semicolon or kind not in _SEMICOLON_TAILS:
         return None
-    return None if not _is_resilience_enabled() and res.tail_kind != "extra_braces" else res.obj
+    strict = parse_object_with_allowed_tail(text, max_extra_braces=max_extra_braces, strict=True)
+    return strict.obj if strict.ok else None
 
 
 def recover_trailing_braces(
     text: str, *, max_extra_braces: int = _DEFAULT_MAX_EXTRA_BRACES
 ) -> dict[str, object] | None:
     """Первый JSON-объект с допустимым хвостом по SSOT-контракту; иначе None."""
-    return _recover_tail(text, max_extra_braces=max_extra_braces)
+    return _recover_tail(text, max_extra_braces=max_extra_braces, allow_semicolon=True)
 
 
 def _try_loads(text: str) -> tuple[bool, object]:
@@ -101,18 +110,18 @@ def _try_loads(text: str) -> tuple[bool, object]:
         return False, None
 
 
-def _try_candidate(candidate: str, *, allow_quote: bool = False) -> tuple[bool, object]:
-    ok, parsed = _try_loads(candidate)
-    if ok:
-        return True, parsed
+def _try_candidate(
+    candidate: str, *, allow_quote: bool = False, allow_semicolon: bool = False
+) -> tuple[bool, object]:
+    if (res := _try_loads(candidate))[0]:
+        return res
     cleaned = _strip_trailing_commas(candidate)
     if cleaned != candidate:
-        ok, parsed = _try_loads(cleaned)
-        if ok:
-            return True, parsed
+        if (res := _try_loads(cleaned))[0]:
+            return res
         if (rec := _recover_tail(cleaned, allow_quote=allow_quote)) is not None:
             return True, rec
-    rec = _recover_tail(candidate, allow_quote=allow_quote)
+    rec = _recover_tail(candidate, allow_quote=allow_quote, allow_semicolon=allow_semicolon)
     return (True, rec) if rec is not None else (False, None)
 
 
@@ -149,19 +158,17 @@ def loads_tolerant_json(
         if isinstance(exc, RecursionError):
             raise ValueError("JSON is nested too deeply") from exc
         escaped = (
-            repair_invalid_json_escapes(text)
-            if json_repair_enabled
+            repair_invalid_json_escapes(text) if json_repair_enabled
             else repair_invalid_single_quote_escape(text)
         )
-        ok, parsed = _try_candidate(escaped)
-        if ok:
-            return parsed
-        ok, parsed = _try_fallbacks(
+        raw_semi = json_repair_enabled and escaped == text
+        if (res := _try_candidate(escaped, allow_semicolon=raw_semi))[0]:
+            return res[1]
+        if (res := _try_fallbacks(
             text, escaped, json_repair_enabled=json_repair_enabled,
             allowed=allowed_arg_keys, required=required_arg_keys,
-        )
-        if ok:
-            return parsed
+        ))[0]:
+            return res[1]
         raise
 
 
