@@ -246,6 +246,7 @@ def test_real_dispatch_owner_caps_transport_and_emits_denial(enabled: Path, monk
     monkeypatch.setattr(facade, 'selected_route_allowed', lambda _: True)
     import json
     route, calls, wire, telemetry = make_route(), [], [], []
+    route.reject = lambda status, code, _msg='': wire.extend([status, code])
     route.request, route.alias_effort, route.model = {}, None, {'backend': 'a'}
     route.handler.connection, route.handler._trace = None, SimpleNamespace(subagent_id=None)
     route.handler._record_telemetry = lambda **data: telemetry.append(data)
@@ -272,6 +273,8 @@ def test_real_dispatch_owner_caps_transport_and_emits_denial(enabled: Path, monk
     monkeypatch.setattr(dispatch, '_execute', execute)
     facade._dispatch(route)
     assert calls == [1, 2, 3, 4]
+    assert wire == [503, 'route_unavailable']
+    assert telemetry == [{'status_code': 503, 'error_type': 'route_unavailable'}]
     facade._dispatch(route)
     assert calls == [1, 2, 3, 4]
     assert wire[-2:] == [409, 'RETRY_BUDGET_EXHAUSTED']
