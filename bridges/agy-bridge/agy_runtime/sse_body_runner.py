@@ -14,6 +14,7 @@ from core.route_health_policy import redact_diagnostic_text
 from core.agy_capacity_guard import CAPACITY_REASON
 from core.usage_wire import positive_wire_usage
 from core.tool_channel_fsm import normalize_staged_fragments
+from core.tool_call_cap_policy import resolve_tool_turn_finish_reason
 from core.tool_turn_settle_policy import SettleDecision, resolve_tool_turn_stop
 from core.stream_activity_policy import SlidingActivityWindow, build_final_outcome
 from agy_runtime.loss_receipt_context import usage_chunk_due
@@ -343,10 +344,8 @@ class _SseBodyRunner:
             proceed = not self.cancelled() and (s.tool_turn.ok or bool(s.tool_turn.error))
             if s.tool_turn.error:
                 err = s.tool_turn.error_body()
-            elif getattr(s.tool_turn, "_cap_cutoff", False):
-                reason = "length"
-            elif s.tool_turn.calls:
-                reason = "tool_calls"
+            else:
+                reason = resolve_tool_turn_finish_reason(has_calls=bool(s.tool_turn.calls), cap_cutoff=bool(getattr(s.tool_turn, "_cap_cutoff", False)))
         if s.ctx.get("defer_explicit_finalize"):
             _ = finalize_deferred_explicit_turn(s.ctx.get("explicit_adapter"), s.ctx.get("explicit_state"), out, tool_turn=s.tool_turn, err=err if is_present(err) and bool(err) else (None if proceed else "aborted"), commit_act=str(s.ctx.get("explicit_commit_act") or "abort") if proceed else "abort", cid_re=s.ctx.get("explicit_cid_re") or s.ctx.get("cid_re"))
         if not is_present(err) and proceed and callable(reg := s.ctx.get("register_post_turn")):
@@ -375,6 +374,7 @@ class _SseBodyRunner:
             return None
     def finish_success(self, out: dict[str, Any], reason: str) -> bool:
         s, cid = self.s, str(next(filter(None, (out.get("conversation_id"),)), ""))
+        _ = s.flush_compaction_guard() if hasattr(s, "flush_compaction_guard") else True
         ok = s.emit(s.chunk({}, reason, conversation_id=cid))
         if any((ok, not s.resilience)):
             ok, usage = True, s.handler._usage_payload(next(filter(None, (out.get("usage"),)), dict[str, Any]()), out.get("usage_resolved"))

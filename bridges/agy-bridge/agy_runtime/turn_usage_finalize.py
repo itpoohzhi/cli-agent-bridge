@@ -10,10 +10,15 @@ from typing import cast
 
 from core.telemetry_bridge_emit import BridgeTelemetryEmitter
 from core.telemetry_spool import bridge_telemetry_enabled, resolve_spool_config
-from core.turn_usage_fsm import StepUsageSnapshot, resolve_turn_usage
+from core.turn_usage_fsm import StepUsageSnapshot, resolve_turn_usage, should_emit_wire_usage
+from core.usage_wire import CACHE_READ_KEYS, build_wire_usage_idempotent, extract_cache_read_tokens, positive_wire_usage
 
 _AGY_STATE_STATUS: Mapping[str, int] = MappingProxyType(
     {"timeout": 504, "idle_timeout": 504, "capacity_exhausted": 429, "client_gone": 499, "launcher_unavailable": 503}
+)
+_USAGE_KEYS: tuple[str, ...] = (
+    "prompt_tokens", "input_tokens", "completion_tokens", "output_tokens", "total_tokens",
+    "prompt_tokens_details", "input_tokens_details", *CACHE_READ_KEYS,
 )
 _emitter_lock, _emitter_dir = threading.Lock(), ""
 _emitter: BridgeTelemetryEmitter | None = None
@@ -137,16 +142,43 @@ def _first_text(values: tuple[object, ...]) -> str:
     return next((str(v) for v in values if v), "")
 
 
+def _wire_to_agy_usage(wire: Mapping[str, object], *, present: bool) -> dict[str, object]:
+    """Извлекает int-поля счётчиков из канонического wire-словаря."""
+    prompt, comp = _int_or_zero(wire.get("prompt_tokens")), _int_or_zero(wire.get("completion_tokens"))
+    cached = int(extract_cache_read_tokens(wire) or 0)
+    total = _int_or_zero(wire.get("total_tokens")) or (prompt + comp)
+    return {
+        "prompt_tokens": prompt, "completion_tokens": comp,
+        "cached_tokens": cached, "total_tokens": total, "usage_present": present,
+    }
+
+
+def _resolved_wire(out: Mapping[str, object]) -> Mapping[str, object] | None:
+    """Возвращает канонический wire из usage_resolved, если его нужно эмитить."""
+    res = out.get("usage_resolved")
+    if not isinstance(res, Mapping):
+        return None
+    rmap = cast("Mapping[str, object]", res)
+    wire = rmap.get("wire")
+    if not isinstance(wire, Mapping):
+        return None
+    wmap = cast("Mapping[str, object]", wire)
+    return wmap if (should_emit_wire_usage(rmap) or positive_wire_usage(wmap) is not None) else None
+
+
 def _agy_usage(out: Mapping[str, object]) -> dict[str, object]:
+    resolved_wire = _resolved_wire(out)
+    if resolved_wire is not None:
+        return _wire_to_agy_usage(resolved_wire, present=True)
     raw = out.get("usage")
     if not isinstance(raw, Mapping):
         return {"usage_present": False}
-    prompt = _int_or_zero(raw.get("prompt_tokens") or raw.get("input_tokens"))
-    comp = _int_or_zero(raw.get("completion_tokens") or raw.get("output_tokens"))
-    cached = _int_or_zero(raw.get("cached_tokens") or raw.get("cache_read_input_tokens"))
-    total = _int_or_zero(raw.get("total_tokens")) or (prompt + comp)
-    present = any(k in raw for k in ("prompt_tokens", "input_tokens", "completion_tokens", "output_tokens", "total_tokens"))
-    return {"prompt_tokens": prompt, "completion_tokens": comp, "cached_tokens": cached, "total_tokens": total, "usage_present": present}
+    raw_map = cast("Mapping[str, object]", raw)
+    wire_map = cast(
+        "tuple[Mapping[str, object], bool]",
+        build_wire_usage_idempotent(raw_map, input_includes_cache=False),
+    )[0]
+    return _wire_to_agy_usage(wire_map, present=any(k in raw_map for k in _USAGE_KEYS))
 
 
 def _agy_status_error(out: Mapping[str, object]) -> tuple[int, str | None]:

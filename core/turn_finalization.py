@@ -11,6 +11,7 @@ from typing import Any, cast
 
 import core.stream_interruption_recovery as recovery
 import core.turn_outcome_policy as causal
+from core.compaction_output_guard import strip_compaction_artifacts
 
 _FLAG = "BRIDGE_CAUSAL_TURN_RECOVERY_ENABLED"
 _FALSE = ("0", "false", "no", "off")
@@ -199,10 +200,11 @@ def _final_text(snapshot: DoneSnapshot) -> str:
     """Выбирает legacy planner fallback только при ошибке и доказанном DONE."""
     text = snapshot.text
     error = recovery.settle_error(text.result_error, text.cleared_error, snapshot.result.result_status.upper())
-    if not error:
-        return text.final_text
-    tail = snapshot.recovery.tail
-    return (text.final_text or str(getattr(tail, "final_planner_content", ""))) if getattr(tail, "final_planner", False) else ""
+    final_text = text.final_text
+    if error:
+        tail = snapshot.recovery.tail
+        final_text = (final_text or str(getattr(tail, "final_planner_content", ""))) if getattr(tail, "final_planner", False) else ""
+    return strip_compaction_artifacts(final_text).text
 
 def _emit_result(snapshot: DoneSnapshot, ports: DonePorts) -> None:
     """Досылает только заранее разрешённый финал, сохраняя Markdown-разделитель."""

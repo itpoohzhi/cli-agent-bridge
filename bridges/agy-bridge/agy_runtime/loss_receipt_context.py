@@ -16,6 +16,7 @@ from core.bridge_response_seam import (
     set_turn_peer_loopback,
 )
 from core.turn_usage_fsm import should_emit_wire_usage
+from core.usage_wire import positive_wire_usage
 
 from .input_guard_policy import ClientCompactionRequired
 from .long_session_config import is_loopback_peer
@@ -168,9 +169,7 @@ def usage_chunk_due(usage: dict[str, object], resolved: object = None) -> bool:
         loss = cast("dict[str, object]", receipt)
         if loss.get("truncated") is True:
             return True
-    return should_emit_wire_usage(resolved) and any(
-        (usage.get("prompt_tokens"), usage.get("completion_tokens"))
-    )
+    return should_emit_wire_usage(resolved) and positive_wire_usage(usage) is not None
 
 
 class _SendHandler(Protocol):

@@ -9,6 +9,23 @@ CapAction = Literal["allow", "cap_cutoff", "limit_error"]
 CapLimitKind = Literal["calls", "bytes"]
 
 
+def resolve_tool_turn_finish_reason(
+    *, has_calls: bool, cap_cutoff: bool
+) -> Literal["tool_calls", "length", "stop"]:
+    """Определяет finish_reason хода, сохраняя приоритет принятых вызовов."""
+    if has_calls:
+        return "tool_calls"
+    return "length" if cap_cutoff else "stop"
+
+
+def resolve_graceful_finish_reason(configured_reason: str, *, has_calls: bool) -> str:
+    """Нормализует finish_reason graceful-завершения с приоритетом вызовов."""
+    if has_calls:
+        return "tool_calls"
+    normalized = configured_reason.strip().lower()
+    return normalized if normalized in {"stop", "length"} else "length"
+
+
 @dataclass(frozen=True, slots=True)
 class ToolCallCapDecision:
     """Иммутабельное решение по лимиту числа вызовов или байтов хода."""
