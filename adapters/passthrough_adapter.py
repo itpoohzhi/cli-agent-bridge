@@ -33,8 +33,7 @@ from adapters.passthrough_pool import (
 
 import logging
 from core.sse_terminal_contract import (emission_state_from_delta, format_compatible_error_sse, format_terminal_log_fields, terminal_contract_enabled, terminal_record_from_context)
-from core.sse_tool_delta_split import ToolDeltaLimitError, iter_tool_call_delta_frames, semantic_tool_delta_enabled
-from core.v2_sse import SseLimits
+from core.sse_tool_delta_split import ToolDeltaLimitError, effective_wire_limits, iter_tool_call_delta_frames, semantic_tool_delta_enabled
 
 from core import passthrough_precommit
 from core.responses_request_codec import ResponsesRequestError, encode_responses_request
@@ -973,7 +972,7 @@ class _SseRelay:
         if not semantic_tool_delta_enabled():
             self.write(_delta_frame(base, index, {"tool_calls": calls}))
             return
-        limits = SseLimits.from_env()
+        limits = effective_wire_limits()
         def build(delta: dict[str, object]) -> str:
             return _delta_frame(base, index, delta).decode("utf-8")
         for frame in iter_tool_call_delta_frames(calls, build, limits.max_line_bytes, limits.max_event_bytes):
@@ -1122,6 +1121,8 @@ def relay_sse(
 
 def _relay_error(relay: _SseRelay, error: Exception) -> StreamOutcome:
     """Сохраняет классификацию терминальных ошибок обоих протокольных швов."""
+    if isinstance(error, ToolDeltaLimitError):
+        return relay.error("SSE_LIMIT_EXCEEDED", "tool delta exceeds frame limit", "overflow")
     if isinstance(error, _ResponseFilterError):
         return relay.error(
             "upstream_response_filter",

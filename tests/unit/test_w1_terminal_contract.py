@@ -147,23 +147,41 @@ def test_agy_terminal_replaces_client_gone(monkeypatch: pytest.MonkeyPatch) -> N
     assert any(item.get("reason_code") == "SSE_LIMIT_EXCEEDED" for item in records)
 
 
-def test_agy_real_disconnect(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("failure", ["refused", "broken_pipe", "os_error"])
+def test_agy_real_disconnect(monkeypatch: pytest.MonkeyPatch, failure: str, committed: bool) -> None:
     from tests import test_agy_progressive_commit as fixtures
     from agy_runtime.sse_stream_helpers import SseStreamSession
 
     monkeypatch.setenv("BRIDGE_TERMINAL_CONTRACT", "1")
     wire: list[str] = []
+    logs: list[str] = []
     handler = fixtures._handler(wire, None)
-    session = SseStreamSession(handler, {"model": "m"}, (always, discard))
+    session = SseStreamSession(handler, {"model": "m", "tag": "r"}, (always, logs.append))
+
+    if committed:
+        assert session.commit()
+        wire.clear()
 
     def refuse(_data: str) -> bool:
+        wire.append("attempt")
+        if failure != "refused":
+            raise BrokenPipeError() if failure == "broken_pipe" else OSError("closed")
         return False
 
     handler._emit = refuse
     assert not session.on_text("hello")
     assert session.disconnected
     assert session.coordinator.cancelled
-    assert session.terminal_reason is None
+    assert session.terminal_reason == TerminalReasonCode.CLIENT_DISCONNECTED
+    assert not session.on_text("again")
+    assert not session.keepalive()
+    assert wire == ["attempt"]
+    records = [json.loads(line) for line in logs if line.startswith("{")]
+    assert len(records) == 1
+    assert records[0]["reason_code"] == "CLIENT_DISCONNECTED"
+    assert records[0]["req_id"] == "r"
+    assert {"wall_ts", "bytes_emitted", "emission_state", "commit_state"} <= records[0].keys()
 
 
 @pytest.mark.parametrize(
@@ -210,3 +228,15 @@ def test_legacy_error_ids_preserved(io_error: bool, prefix: str) -> None:
         dict[str, object], json.loads(wire.split("data: ")[1].split("\n")[0])
     )
     assert str(payload["id"]).startswith(prefix)
+
+
+def test_runner_client_gone(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests import test_agy_progressive_commit as fixtures
+
+    monkeypatch.setenv("BRIDGE_TERMINAL_CONTRACT", "1")
+    def once(*_args: object) -> dict[str, object]:
+        return {"state": "client_gone", "rc": 1}
+    wire, logs, _ctx = fixtures._serve(once)
+    records = [json.loads(line) for line in logs if line.startswith("{")]
+    assert [r["reason_code"] for r in records if "reason_code" in r] == ["CLIENT_DISCONNECTED"]
+    assert not any("event: error" in frame or "[DONE]" in frame for frame in wire)

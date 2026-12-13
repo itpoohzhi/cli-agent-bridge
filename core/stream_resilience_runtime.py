@@ -19,8 +19,8 @@ import core.stream_activity_policy as activity
 import core.stream_resilience_policy as policy
 from core.passthrough_sliding_window import SlidingDeadline
 from core.sse_terminal_contract import terminal_contract_enabled
-from core.sse_tool_delta_split import semantic_tool_delta_enabled, resolve_fallback_wire_cap_bytes
-from core.v2_sse import DEFAULT_MAX_EVENT_BYTES, SseEvent, SseFrameFsm, SseLimits, SseOutcome
+from core.sse_tool_delta_split import effective_wire_limits
+from core.v2_sse import SseEvent, SseFrameFsm, SseOutcome
 
 Headers = Collection[tuple[str, str]]
 _SSE_HEADERS = (("Content-Type", "text/event-stream"),)
@@ -229,10 +229,9 @@ class _SseWireFsm(SseFrameFsm):
     """Сохраняет исходные байты кадров; семантику и лимиты проверяет FSM."""
 
     def __init__(self, write: Callable[[bytes], bool]) -> None:
-        limits = SseLimits.from_env()
-        cap = resolve_fallback_wire_cap_bytes() if semantic_tool_delta_enabled() else DEFAULT_MAX_EVENT_BYTES
-        self._wire_limit: int = min(limits.max_event_bytes, cap)
-        super().__init__(SseLimits(min(limits.max_line_bytes, self._wire_limit), self._wire_limit))
+        limits = effective_wire_limits()
+        self._wire_limit: int = limits.max_event_bytes
+        super().__init__(limits)
         self._write: Callable[[bytes], bool] = write
         self._wire_pending: bytearray = bytearray()
         self._trailing_cr: bool = False

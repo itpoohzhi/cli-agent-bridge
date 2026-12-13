@@ -37,8 +37,11 @@ def build_frame(delta: dict[str, object]) -> str:
     )
 
 
+@pytest.mark.parametrize("line,event", [(16384, 65536), (65536, 262144), (1024, 2048)])
 @pytest.mark.parametrize("unit", ["x", 'я🙂\n"\\'])
-def test_large_roundtrip(unit: str) -> None:
+def test_large_roundtrip(monkeypatch: pytest.MonkeyPatch, unit: str, line: int, event: int) -> None:
+    monkeypatch.setenv("BRIDGE_SSE_MAX_LINE_BYTES", str(line))
+    monkeypatch.setenv("BRIDGE_SSE_MAX_EVENT_BYTES", str(event))
     unit_bytes = len(unit.encode())
     arguments = unit * (262144 // unit_bytes) + "x" * (262144 % unit_bytes)
     assert len(arguments.encode()) == 262144
@@ -52,10 +55,10 @@ def test_large_roundtrip(unit: str) -> None:
     ]
     sink = Sink()
     coordinator = EarlyCommitSinkCoordinator(sink, StreamResilienceConfig())
-    frames = list(iter_tool_call_delta_frames(calls, build_frame, 16384, 65536))
+    frames = list(iter_tool_call_delta_frames(calls, build_frame, line, event))
     recovered = ""
     for frame in frames:
-        assert len(frame.encode()) <= 16384
+        assert len(frame.encode()) <= min(line, event, 16384)
         assert coordinator.emit_chunk(frame.encode())
         recovered += arguments_from_frame(frame)
     assert recovered.encode() == arguments.encode()
@@ -223,3 +226,25 @@ def test_passthrough_metadata_limit_is_terminal(
     assert b"event: error" in wire
     assert b"SSE_LIMIT_EXCEEDED" in wire
     assert wire.count(b"[DONE]") == 1
+
+
+@pytest.mark.parametrize("function", [None, "invalid", []])
+def test_invalid_function(function: object) -> None:
+    with pytest.raises(ValueError, match="tool function must be a mapping"):
+        _ = list(iter_tool_call_delta_frames([{"function": function}], build_frame, 16384, 65536))
+
+
+@pytest.mark.parametrize("enabled", ["0", "1"])
+def test_relay_tool_delta_limit_code(monkeypatch: pytest.MonkeyPatch, enabled: str) -> None:
+    from adapters.passthrough_adapter import _SseRelay, _relay_error, PassthroughLimits
+    from core.sse_tool_delta_split import ToolDeltaLimitError
+
+    monkeypatch.setenv("BRIDGE_TERMINAL_CONTRACT", enabled)
+    frames: list[bytes] = []
+    relay = _SseRelay(frames.append, None, PassthroughLimits(), {})
+    try:
+        assert _relay_error(relay, ToolDeltaLimitError("metadata overflow")).overflow
+    finally:
+        relay.acc.close()
+    error = json.loads(b"".join(frames).split(b"data: ")[1].split(b"\n")[0])["error"]
+    assert error["reason_code" if enabled == "1" else "code"] == "SSE_LIMIT_EXCEEDED"

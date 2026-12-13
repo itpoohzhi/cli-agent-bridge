@@ -20,6 +20,7 @@ from agy_runtime.loss_receipt_context import usage_chunk_due
 from core.stream_resilience_policy import can_safely_replay_turn, is_present, is_uncommitted_step
 from core.stream_resilience_runtime import MidstreamReplayOrchestrator
 from core.runtime_env import flag_enabled
+from core.sse_terminal_contract import terminal_contract_enabled
 from agy_runtime.stream_delivery_fsm import DeliveryEvent, DeliveryEventKind, TurnSummaryMetrics, can_retry_after_failure, canonical_trace_key, format_turn_summary, initial_delivery_state, mark_sent, next_retry_epoch, step_delivery
 _attempt_scope = threading.local()
 def current_attempt_index() -> int:
@@ -202,6 +203,9 @@ class _SseBodyRunner:
         self._log_final(out)
         return out
     def _outcome(self, out: dict[str, Any]) -> dict[str, Any]:
+        if terminal_contract_enabled() and not self.s.coordinator.wire_limit_exceeded and (self.s.disconnected or self.s.coordinator.cancelled or out.get("state") in ("client_gone", "client_disconnected")):
+            self.s.mark_client_disconnected()
+            return dict(out, state="client_gone", rc=1)
         if getattr(self.s, "terminal_reason", None) is not None and not self.s.disconnected:
             return dict(out, state=self.s.terminal_reason.value.lower(), rc=1, err=self.s.terminal_reason.value)
         runtime = getattr(self, "_activity_runtime", None)

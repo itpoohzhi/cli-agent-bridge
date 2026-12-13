@@ -7,6 +7,9 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import cast
 
 from core.runtime_env import flag_enabled
+from core.v2_sse import DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_LINE_BYTES, SseLimits
+
+SEMANTIC_DELTA_MAX_FRAME_BYTES = DEFAULT_MAX_LINE_BYTES
 
 DEFAULT_FALLBACK_WIRE_CAP_BYTES = 256 * 1024
 HARD_MAX_WIRE_CAP_BYTES = 1024 * 1024
@@ -26,6 +29,18 @@ def resolve_fallback_wire_cap_bytes() -> int:
     if cap <= 0:
         raise ValueError("BRIDGE_SSE_FALLBACK_MAX_BYTES must be positive")
     return min(cap, HARD_MAX_WIRE_CAP_BYTES)
+
+
+def effective_wire_limits() -> SseLimits:
+    """Share the wire FSM's configured line and fallback event budgets."""
+    limits = SseLimits.from_env()
+    cap = (
+        resolve_fallback_wire_cap_bytes()
+        if semantic_tool_delta_enabled()
+        else DEFAULT_MAX_EVENT_BYTES
+    )
+    event = min(limits.max_event_bytes, cap)
+    return SseLimits(min(limits.max_line_bytes, event), event)
 
 
 def _frame(
@@ -73,9 +88,12 @@ def iter_tool_call_delta_frames(
     max_event_bytes: int,
 ) -> Iterator[str]:
     """The full frame fits both budgets, including envelope, escaping and separators."""
-    cap = min(max_line_bytes, max_event_bytes)
+    cap = min(max_line_bytes, max_event_bytes, SEMANTIC_DELTA_MAX_FRAME_BYTES)
     for ordinal, call in enumerate(calls):
-        function = cast(Mapping[str, object], call.get("function", {}))
+        function = call.get("function", {})
+        if not isinstance(function, Mapping):
+            raise ValueError("tool function must be a mapping")
+        function = cast(Mapping[str, object], function)
         arguments = function.get("arguments", "")
         if not isinstance(arguments, str):
             raise ValueError("tool arguments must be a string")
