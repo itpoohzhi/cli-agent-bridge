@@ -32,8 +32,8 @@ from core.zero_canon_fs import (  # noqa: E402
     make_ephemeral_zc_cwd,
     read_gigarc_bool,
     remove_entry,
+    replace_atomic_0600,
     sanitize_zero_canon_env,
-    write_atomic_0600,
 )
 
 DEFAULT_CONFIG_PATH: Final[Path] = Path(__file__).resolve().parents[2] / "dynamic_config.json"
@@ -98,7 +98,7 @@ def prepare_opencode_zero_canon_dirs(
             ensure_private_dir(d, 0o700)
         auth_src = (source_xdg_data or src_home / ".local" / "share") / "opencode" / "auth.json"
         if auth_src.is_file() and not auth_src.is_symlink():
-            write_atomic_0600(zc_data_oc / "auth.json", auth_src.read_bytes())
+            replace_atomic_0600(zc_data_oc / "auth.json", auth_src.read_bytes())
         for base in (zc_home, zc_xdg_cfg, zc_oc_cfg):
             for name in _FORBIDDEN_NAMES:
                 remove_entry(base / name)

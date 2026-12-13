@@ -1315,7 +1315,7 @@
     },
     "qoder-acp": {
       "kind": "stdio_resident",
-      "enabled": true,
+      "enabled": false,
       "owned_by": "qoder",
       "max_concurrent": 20,
       "wrapper": "/opt/homebrew/bin/qodercli --acp",
@@ -2220,16 +2220,6 @@
             "input": [
               "text"
             ]
-          },
-          {
-            "route_id": "qoder-acp",
-            "backend": "qoder-acp",
-            "weight": 0,
-            "priority": 20,
-            "max_tokens": 65536,
-            "input": [
-              "text"
-            ]
           }
         ]
       }
@@ -2271,36 +2261,6 @@
           ],
           "verified_at": "2026-12-12"
         }
-      },
-      "routing": {
-        "algorithm": "weighted-sha256-v1",
-        "enabled": true,
-        "catalog_hash": "f7e523d1785c5191c8e25f686a51eef68bb8b12fe6d77eaabb840090365343c6",
-        "legacy_backend": "minimax-plan",
-        "disabled_backend": "minimax-plan",
-        "routes": [
-          {
-            "route_id": "minimax-plan",
-            "backend": "minimax-plan",
-            "weight": 100,
-            "priority": 10,
-            "max_tokens": 262144,
-            "input": [
-              "text",
-              "image"
-            ]
-          },
-          {
-            "route_id": "qoder-acp",
-            "backend": "qoder-acp",
-            "weight": 0,
-            "priority": 20,
-            "max_tokens": 262144,
-            "input": [
-              "text"
-            ]
-          }
-        ]
       }
     },
     {
@@ -2683,16 +2643,6 @@
             "input": [
               "text",
               "image"
-            ]
-          },
-          {
-            "route_id": "qoder-acp",
-            "backend": "qoder-acp",
-            "weight": 0,
-            "priority": 20,
-            "max_tokens": 65536,
-            "input": [
-              "text"
             ]
           },
           {

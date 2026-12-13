@@ -14,27 +14,17 @@ from agy_runtime.content_arbiter import _ContentArbiter
 from core.agy_auth_metadata import AGY_SLOT_HEADER, is_safe_agy_slot_id
 from agy_runtime.long_session_config import build_conv_headers, is_loopback_peer
 from agy_runtime.midstream_resilience import _owner_time
-from agy_runtime.stream_delivery_fsm import (
-    canonical_trace_key,
-    filter_unemitted_retained,
-    sanitizer_headers,
-)
+from agy_runtime.stream_delivery_fsm import canonical_trace_key, filter_unemitted_retained, sanitizer_headers
 from agy_runtime.stream_relay import StreamRelay
 from agy_runtime.tool_progress import _ToolProgress
 from core.bridge_response_seam import consume_turn_response_headers
+from core.compaction_output_guard import CompactionOutputGuard
 from core.content_delivery_tracker import ContentDeliveryTracker
 from core.route_health_policy import redact_diagnostic_text
 from core.stream_interruption_recovery import evaluate_graceful_interruption
-from core.stream_resilience_policy import (
-    MidstreamStepLedger,
-    UncommittedTurnBuffer,
-    is_present,
-    raise_error,
-)
-from core.stream_resilience_runtime import (
-    EarlyCommitSinkCoordinator,
-    StreamResilienceConfig,
-)
+from core.stream_resilience_policy import MidstreamStepLedger, UncommittedTurnBuffer, is_present, raise_error
+from core.stream_resilience_runtime import EarlyCommitSinkCoordinator, StreamResilienceConfig
+from core.tool_call_cap_policy import resolve_graceful_finish_reason
 
 from core.sse_terminal_contract import (CommitState, EmissionState, TerminalErrorRecord, TerminalReasonCode, format_terminal_error_sse, format_terminal_log_fields, terminal_contract_enabled)
 from core.sse_tool_delta_split import ToolDeltaLimitError, effective_wire_limits, iter_tool_call_delta_frames, semantic_tool_delta_enabled
@@ -65,6 +55,7 @@ class SseStreamSession:
         ctx["step_ledger"] = self.ledger
         self.arbiter = _ContentArbiter(str(ctx.get("turn_id", "")))
         self.buffer = UncommittedTurnBuffer()
+        self._compaction_guard = CompactionOutputGuard()
         self.progress = _ToolProgress(
             str(next(filter(None, (ctx.get("turn_id"),)), "")),
             str(next(filter(None, (ctx.get("conversation_id"),)), "")), )
@@ -107,6 +98,7 @@ class SseStreamSession:
             self.fed_raw_text += value
         return ok
     def reset_precommit_emitted(self) -> None:
+        self._compaction_guard = CompactionOutputGuard()
         self.emitted_stream_text = self.emitted_reasoning_text = self.fed_raw_text = ""
         self.emitted_tool_trace_keys.clear()
         if self._emulate_tools and len(self.hooks) > 3:
@@ -216,23 +208,38 @@ class SseStreamSession:
             self.disconnected |= not ok
         return ok
     def _delta(self, value: Any, channel: str) -> bool:
-        ok = not self.disconnected
-        if not all((self.resilience, not value)):
-            self.emission_state = {"content": EmissionState.CONTENT, "reasoning_content": EmissionState.REASONING, "tool_calls": EmissionState.TOOL_CALL}[channel]
-            self.commit_state = CommitState.PUBLISH_INTENT
-            ok = self.emit(self.chunk({channel: value}))
-            if ok:
-                self.commit_state = CommitState.PUBLISHED
-            if ok:
-                self._track(value, channel)
-                if channel == "content" and isinstance(value, str):
-                    self.emitted_stream_text += value
-                if channel == "reasoning_content" and isinstance(value, str):
-                    self.emitted_reasoning_text += value
-            useful = bool(value.strip()) if isinstance(value, str) else True
-            if all((ok, useful)):
-                self._count_delta(value, channel)
+        if channel == "content" and isinstance(value, str):
+            value = self._compaction_guard.feed(value)
+            if value == "":
+                return not self.disconnected
+        if self.resilience and not value:
+            return not self.disconnected
+        return self._send_delta(value, channel)
+
+    def _send_delta(self, value: Any, channel: str) -> bool:
+        """Отправляет delta-чанк с обновлением EmissionState и CommitState."""
+        self.emission_state = {
+            "content": EmissionState.CONTENT,
+            "reasoning_content": EmissionState.REASONING,
+            "tool_calls": EmissionState.TOOL_CALL,
+        }[channel]
+        self.commit_state = CommitState.PUBLISH_INTENT
+        ok = self.emit(self.chunk({channel: value}))
+        if ok:
+            self.commit_state = CommitState.PUBLISHED
+            self._track(value, channel)
+            if channel == "content" and isinstance(value, str):
+                self.emitted_stream_text += value
+            elif channel == "reasoning_content" and isinstance(value, str):
+                self.emitted_reasoning_text += value
+        useful = bool(value.strip()) if isinstance(value, str) else True
+        if ok and useful:
+            self._count_delta(value, channel)
         return ok
+
+    def flush_compaction_guard(self) -> bool:
+        tail = self._compaction_guard.flush()
+        return self._send_delta(tail, "content") if tail and not self.disconnected else not self.disconnected
     def _track(self, value: Any, channel: str) -> None:
         if channel == "tool_calls":
             self.delivery.mark_tool_calls(len(value))
@@ -357,24 +364,19 @@ class SseStreamSession:
         self.handler._arm_flush_window(self.ctx)
         if self.tool_turn:
             self.tool_turn.finish()
-        callback = dict(content=self.on_text).get(
-            str(decision.target_channel), self.on_reasoning )
+        callback = dict(content=self.on_text).get(str(decision.target_channel), self.on_reasoning)
         ok = callback(decision.notice_text)
         if ok:
             ok = self.commit()
         if ok:
             cid = str(next(filter(None, (out.get("conversation_id"),)), ""))
-            finish_reason = str(getattr(decision, "finish_reason", "") or self.hooks[2]())
-            ok = self.emit(self.chunk({}, finish_reason, conversation_id=cid))
+            has_calls = any((self.emitted_tool_calls, getattr(self.tool_turn, "calls", None)))
+            configured = str(getattr(decision, "finish_reason", "") or self.hooks[2]())
+            finish_reason = resolve_graceful_finish_reason(configured, has_calls=has_calls)
+            ok = self.flush_compaction_guard() and self.emit(self.chunk({}, finish_reason, conversation_id=cid))
         if ok:
             _ = self.emit("data: [DONE]\n\n")
-        out.update(
-            state="done",
-            rc=0,
-            err="",
-            graceful_interruption_closed=True,
-            graceful_done=True,
-        )
+        out.update(state="done", rc=0, err="", graceful_interruption_closed=True, graceful_done=True)
         self.hooks[1](f"stream-graceful-interruption target={decision.target_channel}")
     def finalize_timeout(self, out: dict[str, Any]) -> None:
         eligible = all( ( not out.get("graceful_done"),
@@ -388,35 +390,37 @@ class SseStreamSession:
         text = "".join(str(p) for k, p in retained if dict(text=True).get(k, False))
         if any((self.emitted_content, self.emitted_reasoning_or_tool, text.strip())):
             self._flush_partial_timeout(out, retained)
-    def _flush_partial_timeout(self, out: dict[str, Any], retained: Any) -> None:
-        self.handler._arm_flush_window(self.ctx)
-        open_fn = getattr(getattr(self.tool_turn, "_normalizer", None), "has_open_tool_call", None)
-        has_open = bool(open_fn()) if callable(open_fn) else False
-        emitted_text = (self.fed_raw_text if (self.tool_turn is not None and self.fed_raw_text
-            and any((self.emitted_stream_text, self.emitted_tool_calls, has_open))) else self.emitted_stream_text)
-        retained, skipped = filter_unemitted_retained( retained,
-            emitted_content=emitted_text,
-            emitted_reasoning=self.emitted_reasoning_text,
-            emitted_tool_traces=self.emitted_tool_trace_keys, )
-        rem_text = "".join(str(p) for k, p in retained if k == "text")
-        if has_open and "<tool_call>" in rem_text.split("</tool_call>", 1)[0]:
-            self._bind_stream_targets()
-        self.b05_skipped_chars += skipped
-        self.b05_flushed_tail_chars += sum( len(str(p)) for k, p in retained
-            if k in ("text", "reasoning") )
+    def _timeout_emitted_text(self, has_open: bool) -> str:
+        if self.tool_turn is None or not self.fed_raw_text:
+            return self.emitted_stream_text
+        return self.fed_raw_text if any((self.emitted_stream_text, self.emitted_tool_calls, has_open)) else self.emitted_stream_text
+
+    def _flush_retained(self, retained: Any) -> bool:
         ok = True
-        callbacks = dict( text=self._feed_tool_text if self.tool_turn is not None else self.on_text,
+        callbacks = dict(text=self._feed_tool_text if self.tool_turn is not None else self.on_text,
             reasoning=self.tool_turn.feed_reasoning if self.tool_turn is not None else self.on_reasoning,
             tool_trace=self.on_tool_trace, )
         for kind, payload in retained:
             callback = callbacks.get(kind)
             if callback:
-                value = payload
-                if not dict(tool_trace=True).get(kind, False):
-                    value = str(payload)
-                ok = callback(value)
+                ok = callback(payload if kind == "tool_trace" else str(payload))
             if not ok:
-                break
+                return False
+        return ok
+
+    def _flush_partial_timeout(self, out: dict[str, Any], retained: Any) -> None:
+        self.handler._arm_flush_window(self.ctx)
+        open_fn = getattr(getattr(self.tool_turn, "_normalizer", None), "has_open_tool_call", None)
+        has_open = bool(open_fn()) if callable(open_fn) else False
+        emitted_text = self._timeout_emitted_text(has_open)
+        retained, skipped = filter_unemitted_retained(retained, emitted_content=emitted_text,
+            emitted_reasoning=self.emitted_reasoning_text, emitted_tool_traces=self.emitted_tool_trace_keys)
+        rem_text = "".join(str(p) for k, p in retained if k == "text")
+        if has_open and "<tool_call>" in rem_text.split("</tool_call>", 1)[0]:
+            self._bind_stream_targets()
+        self.b05_skipped_chars += skipped
+        self.b05_flushed_tail_chars += sum(len(str(p)) for k, p in retained if k in ("text", "reasoning"))
+        ok = self._flush_retained(retained)
         if all((ok, self.tool_turn)):
             self.tool_turn.finish()
             ok = self.tool_turn.ok
@@ -424,11 +428,12 @@ class SseStreamSession:
         if ok:
             ok = self.commit()
             if ok:
-                ok = self.emit( self.chunk( { "content": self.handler._graceful_notice(
-                                reason, out.get("timeout_limit_s") ) } ) )
+                ok = self.emit(self.chunk({"content": self.handler._graceful_notice(reason, out.get("timeout_limit_s"))}))
         if ok:
             cid = str(next(filter(None, (out.get("conversation_id"),)), ""))
-            ok = self.emit(self.chunk({}, self.hooks[2](), conversation_id=cid))
+            has_calls = any((self.emitted_tool_calls, getattr(self.tool_turn, "calls", None)))
+            finish_reason = resolve_graceful_finish_reason(str(self.hooks[2]()), has_calls=has_calls)
+            ok = self.flush_compaction_guard() and self.emit(self.chunk({}, finish_reason, conversation_id=cid))
         if ok:
             _ = self.emit("data: [DONE]\n\n")
         out["graceful_done"] = True

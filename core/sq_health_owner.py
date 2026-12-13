@@ -1,10 +1,12 @@
 """Потокобезопасный владелец ограниченного состояния скользящего карантина."""
+from __future__ import annotations
 
 import math
 from collections.abc import Iterable
 from dataclasses import asdict, replace
 from threading import RLock
 
+from core.drain_policy import MIN_RETRY_AFTER_S
 from core.sq_policy import PolicyValidationError, validate_policy_config
 from core.sq_transition import EventKind, PairHealthRecord, TransitionEvent, transition
 from core.sq_types import (
@@ -197,6 +199,27 @@ class PairHealthOwner:
             pair, TransitionEvent(EventKind.MANUAL_UNBAN, at_s, epoch)
         )
 
+    def _reconfigure_record(
+        self, rec: PairHealthRecord, at_s: float, incomplete_until: float,
+        was_enabled: bool,
+    ) -> tuple[PairHealthRecord, tuple[Effect, ...]]:
+        """Применяет новую конфигурацию к записи и подрезает скользящее окно."""
+        cfg = self._config
+        emitted: tuple[Effect, ...] = ()
+        if not cfg.enabled and (was_enabled or rec.state is not HealthState.LIVE):
+            event = TransitionEvent(EventKind.CONFIG_OFF, at_s, rec.epoch)
+            rec, emitted = transition(rec, event, cfg)
+        mark = max(rec.window_incomplete_until_s, incomplete_until)
+        win = prune_window(
+            WindowState(rec.samples, rec.consecutive_failures, mark), at_s, cfg
+        )
+        return replace(
+            rec,
+            epoch=self._epoch,
+            samples=win.samples,
+            window_incomplete_until_s=win.window_incomplete_until_s,
+        ), emitted
+
     def update_config(
         self, config: ConfigSnapshot, new_epoch: int, at_s: float
     ) -> tuple[Effect, ...]:
@@ -214,37 +237,14 @@ class PairHealthOwner:
             self._config = validated
             self._epoch = new_epoch
             # Расширение окна может открыть историю, уже усечённую ранее.
-            incomplete_until = (
-                at_s + validated.window_s
-                if validated.window_s > previous.window_s
-                else 0.0
-            )
+            wider = validated.window_s > previous.window_s
+            incomplete_until = at_s + validated.window_s if wider else 0.0
             effects: list[Effect] = []
             for pair, record in self._records.items():
-                if not validated.enabled and (
-                    previous.enabled or record.state is not HealthState.LIVE
-                ):
-                    record, emitted = transition(
-                        record,
-                        TransitionEvent(EventKind.CONFIG_OFF, at_s, record.epoch),
-                        validated,
-                    )
-                    effects.extend(emitted)
-                window = prune_window(
-                    WindowState(
-                        record.samples,
-                        record.consecutive_failures,
-                        max(record.window_incomplete_until_s, incomplete_until),
-                    ),
-                    at_s,
-                    validated,
+                self._records[pair], emitted = self._reconfigure_record(
+                    record, at_s, incomplete_until, previous.enabled
                 )
-                self._records[pair] = replace(
-                    record,
-                    epoch=new_epoch,
-                    samples=window.samples,
-                    window_incomplete_until_s=window.window_incomplete_until_s,
-                )
+                effects.extend(emitted)
             while len(self._records) > validated.max_pairs:
                 self._evict_oldest()
             return tuple(effects)
@@ -255,40 +255,45 @@ class PairHealthOwner:
             for record in records:
                 self._store(record)
 
+    def _review_targets(self, rec: PairHealthRecord, now_s: float) -> list[float]:
+        """Собирает положительные конечные дедлайны следующего пересмотра."""
+        cfg = self._config
+        probe_valid = math.isfinite(rec.last_probe_at_s) and rec.last_probe_at_s > 0.0
+        if rec.state is HealthState.PROBING and probe_valid:
+            return [rec.last_probe_at_s + cfg.probe_deadline_s + cfg.probe_cleanup_s]
+        targets: list[float] = []
+        if math.isfinite(rec.quarantine_until_s) and rec.quarantine_until_s > 0.0:
+            targets.append(rec.quarantine_until_s)
+        if rec.state is not HealthState.PROBING and probe_valid:
+            probe_due = rec.last_probe_at_s + cfg.probe_interval_s
+            if probe_due > now_s or not targets:
+                targets.append(probe_due)
+        return targets
+
     def next_review_after_s(self, pair: PairKey, now_s: float) -> int:
         """Вычисляет read-only Retry-After (с) по wall-clock шкале без мутаций."""
         with self._lock:
-            cfg = self._config
-            if not cfg.enabled:
-                return 1
-            cap = max(1, math.ceil(cfg.probe_interval_s))
-            rec = self._records.get(pair)
-            if rec is None or rec.state is HealthState.LIVE or not math.isfinite(now_s):
-                return cap
-            targets: list[float] = []
-            if math.isfinite(rec.quarantine_until_s) and rec.quarantine_until_s > 0.0:
-                targets.append(rec.quarantine_until_s)
-            if math.isfinite(rec.last_probe_at_s) and rec.last_probe_at_s > 0.0:
-                targets.append(rec.last_probe_at_s + cfg.probe_interval_s)
-                if rec.state is HealthState.PROBING:
-                    targets.append(
-                        rec.last_probe_at_s + cfg.probe_deadline_s + cfg.probe_cleanup_s
-                    )
-            remaining = min(targets) - now_s if targets else float("nan")
-            if not math.isfinite(remaining):
-                return cap
-            return 1 if remaining <= 0.0 else min(cap, max(1, math.ceil(remaining)))
+            return self._next_review_after_s_unlocked(pair, now_s)
+
+    def _next_review_after_s_unlocked(self, pair: PairKey, now_s: float) -> int:
+        if not self._config.enabled:
+            return MIN_RETRY_AFTER_S
+        cap = max(MIN_RETRY_AFTER_S, math.ceil(self._config.probe_interval_s))
+        rec = self._records.get(pair)
+        if rec is None or rec.state is HealthState.LIVE or not math.isfinite(now_s):
+            return cap
+        targets = self._review_targets(rec, now_s)
+        if not targets or not math.isfinite(remaining := min(targets) - now_s):
+            return cap
+        return min(cap, max(MIN_RETRY_AFTER_S, math.ceil(remaining)))
 
     def min_review_after_s(self, pairs: Iterable[PairKey], now_s: float) -> int:
         """Возвращает минимальный Retry-After по допустимым не-LIVE парам."""
+        candidates = tuple(pairs)
         with self._lock:
             if not self._config.enabled:
-                return 1
-            cap = max(1, math.ceil(self._config.probe_interval_s))
-            delays = [
-                self.next_review_after_s(p, now_s)
-                for p in pairs
-                if (r := self._records.get(p)) is not None
-                and r.state is not HealthState.LIVE
-            ]
-            return min(delays) if delays else cap
+                return MIN_RETRY_AFTER_S
+            cap = max(MIN_RETRY_AFTER_S, math.ceil(self._config.probe_interval_s))
+            return min((self._next_review_after_s_unlocked(p, now_s) for p in candidates
+                        if (r := self._records.get(p)) is not None
+                        and r.state is not HealthState.LIVE), default=cap)

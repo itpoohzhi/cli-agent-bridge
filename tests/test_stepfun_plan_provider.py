@@ -102,13 +102,12 @@ def test_fleet_models_and_routes(fleet: dict[str, Any]) -> None:
         assert models[name]["backend"] == PROVIDER
     routes = models["step-5"]["routing"]["routes"]
     assert isinstance(routes, list)
-    assert len(routes) == 3
+    assert len(routes) == 2
     assert {
         route["backend"]: (route["weight"], route["priority"])
         for route in routes
     } == {
         PROVIDER: (100, 10),
-        "qoder-acp": (0, 20),
         "opencode-go-step": (0, 25),
     }
     for level in ("off", "low", "medium", "high", "max"):

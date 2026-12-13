@@ -92,24 +92,30 @@ def _first_count(usage: Any, keys: tuple[str, ...]) -> int | None:
     return None
 
 
-def extract_cache_read_tokens(usage: Any) -> int | None:
-    """Cache-read токены из usage апстрима; нет валидного значения — `None`.
-
-    В первую очередь проверяет канонический `prompt_tokens_details.cached_tokens`,
-    затем первый ключ из `CACHE_READ_KEYS` с неотрицательным `int` (не `bool`).
-    Значений не выдумываем: отсутствие данных — `None`, ключ на wire не появится.
-    """
+def _collect_cache_read_counts(usage: Any) -> list[int]:
+    """Собирает cache-read счётчики в порядке приоритета источников."""
     if usage is None:
-        return None
-    canonical = _first_count(
-        _value(usage, "prompt_tokens_details"), ("cached_tokens",)
+        return []
+    candidates = (
+        _first_count(_value(usage, "prompt_tokens_details"), ("cached_tokens",)),
+        _first_count(_value(usage, "input_tokens_details"), ("cached_tokens",)),
+        *(_first_count(usage, (key,)) for key in CACHE_READ_KEYS),
     )
-    if canonical is not None:
-        return canonical
-    responses = _first_count(_value(usage, "input_tokens_details"), ("cached_tokens",))
-    if responses is not None:
-        return responses
-    return _first_count(usage, CACHE_READ_KEYS)
+    return [cnt for cnt in candidates if cnt is not None]
+
+
+def extract_cache_read_tokens_with_conflict(usage: Any) -> tuple[int | None, bool]:
+    """Возвращает `(cache_read_tokens, alias_conflict)` по источникам cache-read."""
+    counts = _collect_cache_read_counts(usage)
+    if len(set(counts)) > 1:
+        return None, True
+    return (counts[0], False) if counts else (None, False)
+
+
+def extract_cache_read_tokens(usage: Any) -> int | None:
+    """Cache-read токены из usage апстрима; нет валидного значения — `None`."""
+    counts = _collect_cache_read_counts(usage)
+    return counts[0] if counts else None
 
 
 def extract_cache_creation_tokens(usage: Any) -> int | None:

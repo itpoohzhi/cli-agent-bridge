@@ -120,7 +120,7 @@ def _check_incident_1(chunk_chars: int) -> dict[str, bool]:
 
 def _check_incident_2(chunk_chars: int) -> dict[str, bool]:
     from core.log_redaction import redact_log_text
-    from core.tool_call_cap_policy import evaluate_call_cap
+    from core.tool_call_cap_policy import evaluate_call_cap, resolve_tool_turn_finish_reason
     from core.tool_emulation import StreamNormalizer
     from core.tool_turn_settle_policy import (
         ToolTurnSettleConfig,
@@ -156,6 +156,7 @@ def _check_incident_2(chunk_chars: int) -> dict[str, bool]:
             and redact_log_text(cap_dec.log_line) == cap_dec.log_line
         ),
         "incident_2_cid_invalidated": settle.tool_turn_stop is True and commit_act == "invalidate",
+        "incident_2_finish_reason_tool_calls": resolve_tool_turn_finish_reason(has_calls=bool(accepted), cap_cutoff=True) == "tool_calls",
     }
 
 
@@ -260,6 +261,24 @@ def _check_incident_5_resumed_and_semicolon(chunk_chars: int) -> dict[str, bool]
     }
 
 
+def _check_incident_6_compaction_guard() -> dict[str, bool]:
+    """Проверяет очистку служебных блоков компакции вне fenced-кода."""
+    from core.compaction_output_guard import strip_compaction_artifacts
+
+    raw = "[Compaction checkpoint Antigravity: # Resuming from a compaction\n...\n]\nОтвет"
+    stripped = strip_compaction_artifacts(raw)
+    fenced_raw = "```\n[Compaction checkpoint Antigravity: внутри]\n```"
+    fenced = strip_compaction_artifacts(fenced_raw)
+    return {
+        "incident_6_compaction_stripped": (
+            stripped.text.strip() == "Ответ" and stripped.stripped_blocks == 1
+        ),
+        "incident_6_compaction_inside_fence_preserved": (
+            fenced.text == fenced_raw and fenced.stripped_blocks == 0
+        ),
+    }
+
+
 def run_wave_tools_incidents(bridge_fn: Callable[[], Any], chunk_chars: int) -> dict[str, bool]:
     """Полный набор проверок wave_4_tools (legacy + инциденты #1/#2/#3)."""
     _ = bridge_fn()
@@ -269,4 +288,5 @@ def run_wave_tools_incidents(bridge_fn: Callable[[], Any], chunk_chars: int) -> 
     checks.update(_check_incident_3(chunk_chars))
     checks.update(_check_incident_4_agy_timeout_338s())
     checks.update(_check_incident_5_resumed_and_semicolon(chunk_chars))
+    checks.update(_check_incident_6_compaction_guard())
     return checks

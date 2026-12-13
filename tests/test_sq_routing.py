@@ -33,12 +33,17 @@ class Handler:
         self.path = "/v1/chat/completions"
         self.headers: dict[str, str] = {}
         self.terminals: list[tuple[int, str, str, str, int]] = []
+        self.terminal_headers: list[dict[str, str] | None] = []
         self.metadata: list[dict[str, object]] = []
 
     def _reject(
-        self, status: int, kind: str, message: str, model: str, size: int
+        self, status: int, kind: str, *rest: object, extra_headers: dict[str, str] | None = None,
     ) -> None:
-        self.terminals.append((status, kind, message, model, size))
+        msg = str(rest[0]) if rest else ""
+        model = str(rest[1]) if len(rest) > 1 else ""
+        size = cast(int, rest[2]) if len(rest) > 2 else 0
+        self.terminals.append((status, kind, msg, model, size))
+        self.terminal_headers.append(extra_headers)
 
     def _telemetry_meta(self, **fields: object) -> None:
         self.metadata.append(fields)
@@ -125,6 +130,8 @@ def test_canonical_and_provider_ingress_share_actual_pair(
         handler = cast(Handler, route.handler)
         assert len(handler.terminals) == 1
         assert handler.terminals[0][:2] == (503, "model_penalized")
+        assert handler.terminal_headers[0] is not None
+        assert int(handler.terminal_headers[0]["Retry-After"]) >= 1
         assert handler.metadata == [{"model": MODEL}]
     assert runtime.owner.snapshots() == before
     assert runtime.owner.snapshot(PairKey(MODEL, "provider-scope")) is None

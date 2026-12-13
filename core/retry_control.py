@@ -11,6 +11,8 @@ from enum import Enum
 from typing import Final, TypeGuard
 
 MAX_TOTAL_ATTEMPTS_LIMIT: Final[int] = 3
+DEFAULT_LEDGER_ATTEMPTS: Final[int] = 4
+HARD_LEDGER_ATTEMPTS: Final[int] = 10
 MAX_RETRY_RATIO: Final[float] = 0.20
 
 

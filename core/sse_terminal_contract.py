@@ -31,6 +31,9 @@ class TerminalReasonCode(StrEnum):
     MISSING_FINISH_REASON = "MISSING_FINISH_REASON"
     RETRY_BUDGET_EXHAUSTED = "RETRY_BUDGET_EXHAUSTED"
     UPSTREAM_PERMANENT = "UPSTREAM_PERMANENT"
+    OPERATION_ALREADY_COMMITTED = "OPERATION_ALREADY_COMMITTED"
+    OPERATION_IN_FLIGHT = "OPERATION_IN_FLIGHT"
+    RETRY_LEDGER_UNAVAILABLE = "RETRY_LEDGER_UNAVAILABLE"
 
 
 class EmissionState(StrEnum):
@@ -102,6 +105,8 @@ def format_terminal_error_sse(record: TerminalErrorRecord) -> str:
 
 def terminal_reason_for_error(code: str) -> TerminalReasonCode:
     """Map protocol failure categories without inspecting vendor names or diagnostics."""
+    if code in ("OPERATION_ALREADY_COMMITTED", "OPERATION_IN_FLIGHT", "RETRY_LEDGER_UNAVAILABLE"):
+        return TerminalReasonCode(code)
     if code in ("SSE_LIMIT_EXCEEDED", "upstream_response_too_large"):
         return TerminalReasonCode.SSE_LIMIT_EXCEEDED
     if code in ("tool_call_parse_error", "upstream_tool_mode_violation"):
@@ -113,14 +118,28 @@ def terminal_reason_for_error(code: str) -> TerminalReasonCode:
     return TerminalReasonCode.UPSTREAM_PERMANENT
 
 
+def _emission_state(value: object) -> EmissionState:
+    try:
+        return EmissionState(str(value))
+    except ValueError:
+        return EmissionState.NONE
+
+
+def _commit_state(value: object) -> CommitState:
+    try:
+        return CommitState(str(value))
+    except ValueError:
+        return CommitState.UNKNOWN
+
+
 def terminal_record_from_context(
     context: Mapping[str, object], code: str
 ) -> TerminalErrorRecord:
     return TerminalErrorRecord(
         reason_code=terminal_reason_for_error(code),
         req_id=str(context.get("id") or ""),
-        emission_state=EmissionState(str(context.get("emission_state", "none"))),
-        commit_state=CommitState(str(context.get("commit_state", "unknown"))),
+        emission_state=_emission_state(context.get("emission_state")),
+        commit_state=_commit_state(context.get("commit_state")),
         bytes_emitted=int(str(context.get("bytes_emitted") or 0)),
     )
 

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from enum import Enum
+from collections.abc import Mapping, Sequence
 from typing import Literal, TypeAlias, cast, final, override
 
-from core.log_redaction import redact_log_text
+from core.tool_turn_taxonomy import (
+    ToolTurnErrorKind as ToolTurnErrorKind,
+    ToolTurnErrorSpec as ToolTurnErrorSpec,
+    build_tool_turn_error_body as build_tool_turn_error_body,
+    classify_tool_turn_error as classify_tool_turn_error,
+    classify_tool_turn_taxonomy as classify_tool_turn_taxonomy,
+)
 
 JsonMap: TypeAlias = Mapping[str, object]
 MutableJsonMap: TypeAlias = dict[str, object]
@@ -21,17 +25,18 @@ _COMMAND_ALIASES: tuple[str, ...] = ("cmd", "CommandLine", "script")
 _LEGACY_META_KEYS: tuple[str, ...] = ("summary", "toolSummary", "description")
 _INTERNAL_SUMMARY_KEYS: tuple[str, ...] = ("summary", "toolSummary")
 _UNRESOLVABLE_SCHEMA_KEYS: frozenset[str] = frozenset(
-    {"$ref", "anyOf", "oneOf", "allOf", "if", "then", "else", "dependentRequired", "dependentSchemas"}
+    {
+        "$ref",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "if",
+        "then",
+        "else",
+        "dependentRequired",
+        "dependentSchemas",
+    }
 )
-
-
-class ToolTurnErrorKind(Enum):
-    """Классы терминальных ошибок шага вызова инструментов."""
-
-    NONE = "none"
-    REPETITION_LOOP = "upstream_repetition_loop"
-    LIMIT_EXCEEDED = "tool_call_limit_exceeded"
-    PARSE_ERROR = "tool_call_parse_error"
 
 
 @final
@@ -60,16 +65,6 @@ class ToolCallLimitExceededError(Exception):
             f"observed {observed}, limit {limit}"
         )
         super().__init__(text)
-
-
-@dataclass(frozen=True, slots=True)
-class ToolTurnErrorSpec:
-    """Иммутабельная спецификация HTTP/SSE-ошибки шага инструментов."""
-
-    kind: ToolTurnErrorKind
-    message: str
-    detail: str
-    http_code: int = 502
 
 
 def _as_map(value: object) -> JsonMap | None:
@@ -131,12 +126,20 @@ def _has_tool_schema(schemas: JsonMap, target: str) -> bool:
 
 def _is_required_parameter(params: JsonMap, name: str) -> bool:
     req = params.get("required")
-    return isinstance(req, Sequence) and not isinstance(req, (str, bytes, bytearray)) and name in req
+    return (
+        isinstance(req, Sequence)
+        and not isinstance(req, (str, bytes, bytearray))
+        and name in req
+    )
 
 
 def _synthesize_command_description(args: JsonMap) -> str:
     command = _as_stripped_str(args.get("command"))
-    first_line = next((ln.strip() for ln in command.splitlines() if ln.strip()), "") if command else ""
+    first_line = (
+        next((ln.strip() for ln in command.splitlines() if ln.strip()), "")
+        if command
+        else ""
+    )
     normalized = " ".join(first_line.split())
     if not normalized:
         return "Execute shell command"
@@ -160,7 +163,11 @@ def strip_undeclared_bash_metadata(
     declared = _declared_parameter_names(params)
     if "description" in declared:
         _promote_summary_to_description(args)
-        if synthesize_required_description and _is_required_parameter(params, "description") and not _as_stripped_str(args.get("description")):
+        if (
+            synthesize_required_description
+            and _is_required_parameter(params, "description")
+            and not _as_stripped_str(args.get("description"))
+        ):
             args["description"] = _synthesize_command_description(args)
     else:
         _ = args.pop("description", None)
@@ -182,7 +189,11 @@ def canonicalize_tool_invocation(
     args: MutableJsonMap = dict(arg_map) if arg_map is not None else {}
     schemas = _as_map(tool_schemas)
     if clean_name.casefold() in EXEC_SYNONYMS:
-        own_declared = schemas is not None and _has_tool_schema(schemas, clean_name) and not _has_tool_schema(schemas, "bash")
+        own_declared = (
+            schemas is not None
+            and _has_tool_schema(schemas, clean_name)
+            and not _has_tool_schema(schemas, "bash")
+        )
         if not own_declared:
             clean_name = "bash"
     if clean_name.casefold() not in _SHELL_METADATA_TOOLS:
@@ -195,7 +206,12 @@ def canonicalize_tool_invocation(
                     break
         for alias in _COMMAND_ALIASES:
             _ = args.pop(alias, None)
-    strip_undeclared_bash_metadata(args, tool_schemas, clean_name, synthesize_required_description=synthesize_required_description)
+    strip_undeclared_bash_metadata(
+        args,
+        tool_schemas,
+        clean_name,
+        synthesize_required_description=synthesize_required_description,
+    )
     return clean_name, args
 
 
@@ -224,58 +240,3 @@ def resolve_positive_limit(env_raw: object, config_raw: object, default: int) ->
             return parsed
     fallback = _parse_positive_int(default)
     return fallback if fallback is not None else 1
-
-
-def classify_tool_turn_error(
-    error_text: str,
-    *,
-    is_repetition_loop: bool = False,
-    limit_error: ToolCallLimitExceededError | None = None,
-    provider_label: str = "upstream",
-    redact_fn: Callable[[str], str] | None = None,
-) -> ToolTurnErrorSpec:
-    """Классифицирует ошибку шага инструментов в ``ToolTurnErrorSpec``."""
-    sanitizer = redact_log_text if redact_fn is None else redact_fn
-    detail = sanitizer(error_text)
-    if limit_error is not None:
-        msg = (
-            f"tool call limit exceeded ({limit_error.limit_kind}): "
-            f"observed {limit_error.observed}, limit {limit_error.limit}"
-        )
-        return ToolTurnErrorSpec(ToolTurnErrorKind.LIMIT_EXCEEDED, msg, detail)
-    if is_repetition_loop or ToolTurnErrorKind.REPETITION_LOOP.value in error_text:
-        return ToolTurnErrorSpec(
-            ToolTurnErrorKind.REPETITION_LOOP,
-            "upstream repetition loop detected",
-            detail,
-        )
-    label = provider_label.strip() or "upstream"
-    return ToolTurnErrorSpec(
-        ToolTurnErrorKind.PARSE_ERROR,
-        f"{label} emitted a malformed tool call",
-        detail,
-    )
-
-
-def build_tool_turn_error_body(
-    error_text: str,
-    *,
-    is_repetition_loop: bool = False,
-    limit_error: ToolCallLimitExceededError | None = None,
-    provider_label: str = "upstream",
-    redact_fn: Callable[[str], str] | None = None,
-) -> MutableJsonMap:
-    """Формирует тело ошибки OpenAI/SSE с честным разделением классов сбоя."""
-    spec = classify_tool_turn_error(
-        error_text,
-        is_repetition_loop=is_repetition_loop,
-        limit_error=limit_error,
-        provider_label=provider_label,
-        redact_fn=redact_fn,
-    )
-    return {
-        "message": spec.message,
-        "type": spec.kind.value,
-        "code": spec.http_code,
-        "detail": spec.detail,
-    }
