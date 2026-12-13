@@ -323,6 +323,11 @@ class _SseBodyRunner:
             _ = finalize_deferred_explicit_turn(s.ctx.get("explicit_adapter"), s.ctx.get("explicit_state"), out, tool_turn=s.tool_turn, err=err if is_present(err) and bool(err) else (None if proceed else "aborted"), commit_act=str(s.ctx.get("explicit_commit_act") or "abort") if proceed else "abort", cid_re=s.ctx.get("explicit_cid_re") or s.ctx.get("cid_re"))
         if not is_present(err) and proceed and callable(reg := s.ctx.get("register_post_turn")):
             reg(out)
+        from core.continuity_index_adapter import honest_termination_v2_enabled
+        if honest_termination_v2_enabled() and getattr(self.delivery_fsm, 'wire_committed', False) and not proceed:
+            payload = err if is_present(err) and bool(err) else {'error': 'honest_stream_termination', 'reason': 'proceed_false_after_http200'}
+            _ = self.s.emit(self.s.error_chunk(payload, self.error_usage(out)))
+            _ = self.s.emit('data: [DONE]\n\n')
         if proceed:
             self._finish_response(out, err, reason)
     def _finish_response(self, out: dict[str, Any], err: Any, reason: str) -> None:
