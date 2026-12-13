@@ -20,7 +20,7 @@ transport:
       output: {format: text}
 allow_base_url:
 - {scheme: http, host: 127.0.0.1, port: 9887, path_prefix: /v1}
-limits: {max_concurrent: 128, quota_group: google-agy, timeout_s: 600}
+limits: {max_concurrent: 128, quota_group: google-agy, timeout_s: 1800}
 fingerprint: {binary_path: ~/.local/bin/agy.real}
 discovery:
   method: static
@@ -37,8 +37,17 @@ models_overrides:
     default_effort: high
     context_window: 1048576
     max_tokens: 65536
-    input: [text, tools]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image, tools]
+    images:
+      cli_registry: implicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png]
+        efforts_proven: [high]
+        verified_at: '2026-12-14'
   gemini-4-hydrogen:
     name: Gemini 4 Hydrogen (AGY)
     efforts: [low, medium, high, xhigh]
@@ -62,32 +71,41 @@ models_overrides:
     default_effort: high
     context_window: 1048576
     max_tokens: 65536
-    input: [text, tools]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image, tools]
+    images:
+      cli_registry: implicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png]
+        efforts_proven: [high]
+        verified_at: '2026-12-14'
   gemini-pro-orchestrator:
     name: Gemini Pro Orchestrator (AGY)
     efforts: ['off']
     default_effort: 'off'
     context_window: 1048576
     max_tokens: 65536
-    input: [text, tools]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    input: [text]
+    images: {cli_registry: explicit_unsupported, status: unsupported, method: null, proof: "not yet image-verified for workspace-read"}
   gemini-pro-orchestrator-argon:
     name: Gemini Pro Orchestrator Argon (AGY)
     efforts: ['off']
     default_effort: 'off'
     context_window: 1048576
     max_tokens: 65536
-    input: [text, tools]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    input: [text]
+    images: {cli_registry: explicit_unsupported, status: unsupported, method: null, proof: "not yet image-verified for workspace-read"}
   gemini-pro-orchestrator-neon:
     name: Gemini Pro Orchestrator Neon (AGY)
     efforts: ['off']
     default_effort: 'off'
     context_window: 1048576
     max_tokens: 65536
-    input: [text, tools]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    input: [text]
+    images: {cli_registry: explicit_unsupported, status: unsupported, method: null, proof: "not yet image-verified for workspace-read"}
   claude-sonnet-5-5:
     name: Claude Sonnet 5.5 (AGY bridge)
     efforts: ['off']

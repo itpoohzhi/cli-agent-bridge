@@ -16,7 +16,7 @@
     "invocation": "printf NDJSON | launcher --input-format stream-json --output-format stream-json --model <BASE_MODEL_ID> --effort <EFFORT> --print-timeout=0",
     "note": "effort-суффикс (-high/-medium/-low) в fleet.json БОЛЬШЕ НЕ часть id: id = база (`gemini-4-hydrogen`), уровень — отдельная ось `--effort`, значение берётся из `efforts` модели. Мост передаёт `--effort` ВСЕГДА (в т.ч. при пустом reasoning_effort — `default_effort`): база без effort у agy отвергается (`--model \"gemini-4-hydrogen\" requires --effort (available: low, medium, high, xhigh)`).",
     "effort_ladders": "agy models 1.5.27: gemini-4-neon = low|medium|high|xhigh; gemini-4-hydrogen = low|medium|high|xhigh; gemini-4-carbon = low|medium|high; gemini-pro-orchestrator* = off; claude-sonnet-5-5 / claude-opus-5-5 = low|medium|high (gated off-by-default)",
-    "agy_binary_sha256": "55432efe2bd326182fcdba1d7492a31e2e5b10ce8282beee6e3951e25131ffd3"
+    "agy_binary_sha256": "7cd27f5a70f4ac8987f71f63bd46cea9be4eb02eb7782495dce665c7b37adc11"
   },
   "image_limits": {
     "max_images": 16,

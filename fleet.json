@@ -1795,10 +1795,23 @@
       "max_tokens": 65536,
       "input": [
         "text",
+        "image",
         "tools"
       ],
       "images": {
-        "status": "unverified"
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "high"
+          ],
+          "verified_at": "2026-12-14"
+        }
       }
     },
     {
@@ -1851,10 +1864,23 @@
       "max_tokens": 65536,
       "input": [
         "text",
+        "image",
         "tools"
       ],
       "images": {
-        "status": "unverified"
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "high"
+          ],
+          "verified_at": "2026-12-14"
+        }
       }
     },
     {
@@ -1867,12 +1893,10 @@
       "default_effort": "off",
       "context_window": 1048576,
       "max_tokens": 65536,
-      "input": [
-        "text",
-        "tools"
-      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_unsupported",
+        "status": "unsupported",
+        "proof": "not yet image-verified for workspace-read"
       }
     },
     {
@@ -1885,12 +1909,10 @@
       "default_effort": "off",
       "context_window": 1048576,
       "max_tokens": 65536,
-      "input": [
-        "text",
-        "tools"
-      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_unsupported",
+        "status": "unsupported",
+        "proof": "not yet image-verified for workspace-read"
       }
     },
     {
@@ -1903,12 +1925,10 @@
       "default_effort": "off",
       "context_window": 1048576,
       "max_tokens": 65536,
-      "input": [
-        "text",
-        "tools"
-      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_unsupported",
+        "status": "unsupported",
+        "proof": "not yet image-verified for workspace-read"
       }
     },
     {
