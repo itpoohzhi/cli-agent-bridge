@@ -1,6 +1,8 @@
 """Fail-closed, write-ahead operation ownership and retry accounting."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from collections.abc import Iterator
 import os
 import stat
 import sqlite3
@@ -91,6 +93,7 @@ def get_process_ledger(path: Path | None = None) -> DurableOperationLedger:
 
 class DurableOperationLedger:
     def __init__(self, path: Path | None = None, config: LedgerConfig | None = None) -> None:
+        self._io_lock = threading.RLock()
         self.owner_token: str = uuid.uuid4().hex
         self.owner_pid: int = os.getpid()
         self.path: Path = path if path is not None else resolve_ledger_path()
@@ -99,23 +102,20 @@ class DurableOperationLedger:
         self.marked_unknown: int = 0
         try:
             self.config = config or LedgerConfig()
-            self._secure_directory()
-            fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-            try:
-                os.fchmod(fd, 0o600)
-            finally:
-                os.close(fd)
-            self._initialize()
-            self._secure_sidecars()
-            self.available = True
-            self.marked_unknown = self.recover_stale_in_flight()
+            with self._io_lock:
+                self._secure_directory()
+                self._secure_files(create_db=True)
+                self._initialize()
+                self.available = True
+                self.marked_unknown = self.recover_stale_in_flight()
         except (sqlite3.Error, OSError, ValueError):
             self.available = False
 
     def _connect(self) -> sqlite3.Connection:
         if self.config is None:
             raise sqlite3.OperationalError('invalid ledger configuration')
-        self._secure_sidecars()
+        self._secure_directory()
+        self._secure_files(create_db=False)
         conn = sqlite3.connect(self.path, timeout=self.config.busy_timeout_ms / 1000)
         try:
             conn.row_factory = sqlite3.Row
@@ -127,8 +127,7 @@ class DurableOperationLedger:
             raise
 
     def _initialize(self) -> None:
-        conn = self._connect()
-        try:
+        with self._transaction() as conn:
             _ = conn.execute('PRAGMA journal_mode=WAL')
             _ = conn.execute('''CREATE TABLE IF NOT EXISTS operations (
                 operation_id TEXT NOT NULL, route TEXT NOT NULL, body_sha256 TEXT NOT NULL,
@@ -137,25 +136,43 @@ class DurableOperationLedger:
                 created_ts REAL NOT NULL, updated_ts REAL NOT NULL, expires_ts REAL NOT NULL,
                 PRIMARY KEY (operation_id, route))''')
             _ = conn.execute('CREATE INDEX IF NOT EXISTS operations_expiry ON operations(expires_ts)')
-            conn.commit()
-        finally:
-            conn.close()
+
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        # POSIX closes release inode locks: serialize validation through connection close.
+        with self._io_lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    yield conn
+            finally:
+                conn.close()
 
     def _secure_directory(self) -> None:
         parent = self.path.parent
         parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if parent.is_symlink() or not stat.S_ISDIR(os.lstat(parent).st_mode):
-            raise OSError('unsafe ledger directory')
-        os.chmod(parent, 0o700)
-        if os.stat(parent).st_mode & 0o022:
-            raise OSError('unsafe ledger directory permissions')
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError('unsafe ledger directory')
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
 
-    def _secure_sidecars(self) -> None:
-        for suffix in ('-wal', '-shm'):
-            fd = os.open(str(self.path) + suffix, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    def _secure_files(self, create_db: bool) -> None:
+        for suffix in ('', '-wal', '-shm'):
+            flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+            if not suffix and create_db:
+                flags |= os.O_CREAT
+            try:
+                fd = os.open(str(self.path) + suffix, flags, 0o600)
+            except FileNotFoundError:
+                if not suffix:
+                    raise
+                continue
             try:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    raise OSError('non-regular ledger sidecar')
+                    raise OSError('ledger file is not a regular file')
                 os.fchmod(fd, 0o600)
             finally:
                 os.close(fd)
@@ -177,27 +194,19 @@ class DurableOperationLedger:
         if not self.available:
             return 0
         try:
-            conn = self._connect()
-            try:
-                with conn:
-                    rows = conn.execute("SELECT DISTINCT owner_pid, owner_token FROM operations WHERE state='IN_FLIGHT'")
-                    owners = [(int(row[0]), str(row[1])) for row in rows]
-                    return sum(conn.execute("""UPDATE operations SET state='UNKNOWN', updated_ts=?
-                        WHERE state='IN_FLIGHT' AND owner_pid=? AND owner_token=?""",
-                        (time.time(), pid, token)).rowcount for pid, token in owners if self._stale_owner(pid, token))
-            finally:
-                conn.close()
+            with self._transaction() as conn:
+                rows = conn.execute("SELECT DISTINCT owner_pid, owner_token FROM operations WHERE state='IN_FLIGHT'")
+                owners = [(int(row[0]), str(row[1])) for row in rows]
+                return sum(conn.execute("""UPDATE operations SET state='UNKNOWN', updated_ts=?
+                    WHERE state='IN_FLIGHT' AND owner_pid=? AND owner_token=?""",
+                    (time.time(), pid, token)).rowcount for pid, token in owners if self._stale_owner(pid, token))
         except (sqlite3.Error, OSError):
             return 0
 
     def _execute(self, sql: str, values: tuple[object, ...]) -> int:
         try:
-            conn = self._connect()
-            try:
-                with conn:
-                    return conn.execute(sql, values).rowcount
-            finally:
-                conn.close()
+            with self._transaction() as conn:
+                return conn.execute(sql, values).rowcount
         except (sqlite3.Error, OSError):
             return 0
 
@@ -227,13 +236,9 @@ class DurableOperationLedger:
             cap = self.attempt_cap(operation_id, options)
             if cap == 0:
                 return AttemptDecision(False, 0, 0, OperationState.NEW, Reason.RETRY_BUDGET_EXHAUSTED)
-            conn = self._connect()
-            try:
-                with conn:
-                    _ = conn.execute('BEGIN IMMEDIATE')
-                    return self._admit(conn, (operation_id, route, body_sha256), cap)
-            finally:
-                conn.close()
+            with self._transaction() as conn:
+                _ = conn.execute('BEGIN IMMEDIATE')
+                return self._admit(conn, (operation_id, route, body_sha256), cap)
         except (sqlite3.Error, OSError, ValueError):
             return self._unavailable()
 

@@ -342,3 +342,118 @@ def test_permission_denied_pid_is_live(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(os, 'kill', denied)
     assert ledger.recover_stale_in_flight() == 0
     assert ledger.begin_attempt('op', 'r', 'h').reason_code == 'OPERATION_IN_FLIGHT'
+
+
+@pytest.mark.parametrize('kind', ['fifo', 'directory'])
+def test_rejects_non_regular_db_file(tmp_path: Path, kind: str) -> None:
+    path = tmp_path / 'ledger'
+    if kind == 'fifo':
+        os.mkfifo(path, 0o640)
+    else:
+        path.mkdir(mode=0o750)
+    before = path.stat()
+    script = '''
+import sqlite3, sys
+from pathlib import Path
+from core.operation_ledger import DurableOperationLedger
+
+def forbidden_connect(*args, **kwargs):
+    raise AssertionError('SQLite opened a non-regular DB')
+sqlite3.connect = forbidden_connect
+ledger = DurableOperationLedger(Path(sys.argv[1]))
+assert not ledger.available
+assert ledger.begin_attempt('op', 'r', 'h').reason_code == 'RETRY_LEDGER_UNAVAILABLE'
+'''
+    # Bound the regression: opening a FIFO must never hang the test runner.
+    subprocess.run([sys.executable, '-c', script, str(path)], check=True, timeout=10,
+                   capture_output=True, text=True)
+    after = path.stat()
+    assert (after.st_mode, after.st_ctime_ns) == (before.st_mode, before.st_ctime_ns)
+
+
+def test_rejects_post_init_db_symlink_swap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / 'ledger'
+    ledger = DurableOperationLedger(path)
+    assert ledger.available
+    target = tmp_path / 'target'
+    target.write_bytes(b'untouched DB target')
+    target.chmod(0o640)
+    before = target.stat()
+    path.unlink()
+    path.symlink_to(target)
+
+    def forbidden_connect(*_args: object, **_kwargs: object) -> sqlite3.Connection:
+        pytest.fail('SQLite opened before DB validation')
+
+    monkeypatch.setattr(sqlite3, 'connect', forbidden_connect)
+    with pytest.raises(OSError):
+        ledger._connect()
+    decision = ledger.begin_attempt('op', 'r', 'h')
+    assert not decision.allowed and decision.reason_code == 'RETRY_LEDGER_UNAVAILABLE'
+    after = target.stat()
+    assert (after.st_mode, after.st_size, after.st_mtime_ns, after.st_ctime_ns) == (
+        before.st_mode, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+    assert target.read_bytes() == b'untouched DB target'
+    assert path.is_symlink()
+
+
+def test_concurrent_threads_no_wal_lock_drop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    ledger = DurableOperationLedger(tmp_path / 'ledger', LedgerConfig(busy_timeout_ms=0))
+    assert ledger.available
+    barrier = threading.Barrier(4)
+    counter_lock = threading.Lock()
+    active = 0
+    original_connect, original_open = sqlite3.connect, os.open
+    guarded_paths = {str(ledger.path) + suffix for suffix in ('', '-wal', '-shm')}
+
+    class TrackedConnection(sqlite3.Connection):
+        def close(self) -> None:
+            nonlocal active
+            # Keep accounting active through SQLite's actual close.
+            super().close()
+            with counter_lock:
+                active -= 1
+
+    def tracked_connect(*args, **kwargs):
+        nonlocal active
+        conn = original_connect(*args, factory=TrackedConnection, **kwargs)
+        with counter_lock:
+            active += 1
+            assert active == 1, 'overlapping ledger connections'
+        # Yield while a connection is open to expose unprotected validation calls.
+        time.sleep(0.001)
+        return conn
+
+    def guarded_open(path, flags, mode=0o777, *, dir_fd=None):
+        if str(path) in guarded_paths:
+            with counter_lock:
+                assert active == 0, 'file validation could drop an active POSIX WAL lock'
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    def worker(index: int) -> None:
+        for number in range(10):
+            barrier.wait(timeout=10)
+            operation = f'op-{index}-{number}'
+            decision = ledger.begin_attempt(operation, 'r', 'h')
+            assert decision.allowed and decision.attempt == 1
+            if number % 2:
+                assert ledger.mark_publish_intent(operation, 'r')
+                assert ledger.mark_published(operation, 'r')
+            else:
+                assert ledger.mark_uncommitted_failure(operation, 'r', permanent=True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, 'connect', tracked_connect)
+        patch.setattr(os, 'open', guarded_open)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(worker, range(4)))
+    assert active == 0
+    with sqlite3.connect(ledger.path) as conn:
+        rows = conn.execute('SELECT operation_id, state, attempts FROM operations').fetchall()
+        assert conn.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
+    assert sorted(rows) == sorted(
+        (f'op-{index}-{number}', 'PUBLISHED' if number % 2 else 'TERMINAL', 1)
+        for index in range(4) for number in range(10))
