@@ -285,3 +285,11 @@ def test_sse_stream_session_filters_compaction_and_flushes_prefix() -> None:
     session.disconnected = True
     assert session.flush_compaction_guard() is False
     assert len(wire) == before
+
+
+def test_flush_resets_pending_cr() -> None:
+    """После flush сброшенный _pending_cr не склеивается со следующим LF."""
+    guard = CompactionOutputGuard()
+    assert guard.feed("a\r") == "a"
+    assert guard.flush() == "\r"
+    assert guard.feed("\nb") == "\nb"

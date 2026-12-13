@@ -223,3 +223,50 @@ def test_recover_snapshot_finally_closes_real_fd(tmp_path, monkeypatch):
 
     cap_mod.recover_step_usage_snapshot(snap=snap, cid="12345678", select_transcript_fn=select_transcript_fn)
     assert len(closed) == 1
+
+
+def test_sse_timeout_emitted_text_and_close_partial() -> None:
+    """Проверяет _timeout_emitted_text и _close_partial для SseStreamSession."""
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from tests import test_agy_progressive_commit as fixtures
+
+    bridge_dir = str(Path(__file__).resolve().parents[1] / "bridges" / "agy-bridge")
+    if bridge_dir not in sys.path:
+        sys.path.insert(0, bridge_dir)
+
+    from agy_runtime.sse_stream_helpers import SseStreamSession
+
+    def _flag(_name: str, default: bool = True) -> bool:
+        return default
+
+    def _noop(_msg: object) -> None:
+        return None
+
+    def _stop_reason() -> str:
+        return "stop"
+
+    def _finish() -> None:
+        return None
+
+    wire: list[str] = []
+    session = SseStreamSession(
+        fixtures._handler(wire, None),
+        {"model": "m", "conversation_id": "cid-1"},
+        (_flag, _noop, _stop_reason),
+    )
+    session.tool_turn = SimpleNamespace(calls=[], _cap_cutoff=False, finish=_finish)
+    session.emitted_stream_text = "s"
+    session.fed_raw_text = ""
+    assert session._timeout_emitted_text(False) == "s"
+    out: dict[str, object] = {"conversation_id": "cid-1"}
+    decision = SimpleNamespace(
+        target_channel="content",
+        notice_text="n",
+        finish_reason="",
+    )
+    session._close_partial(out, decision)
+    assert out["graceful_done"] is True
+    assert "data: [DONE]\n\n" in wire
