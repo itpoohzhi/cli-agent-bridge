@@ -173,3 +173,99 @@ def test_env_caps_and_invalid_ttl_fail_closed(tmp_path: Path, monkeypatch: pytes
     assert ledger.begin_attempt('op', 'r', 'h', TRUSTED).max_attempts == 6
     monkeypatch.setenv('BRIDGE_OPERATION_LEDGER_TTL_SECONDS', '86399')
     assert DurableOperationLedger(tmp_path / 'invalid').begin_attempt('op', 'r', 'h').reason_code == 'RETRY_LEDGER_UNAVAILABLE'
+
+
+@pytest.mark.parametrize(('operation', 'trusted'), [('op', False), ('', True), ('op', True)])
+@pytest.mark.parametrize('mismatch', [False, True])
+def test_refusal_does_not_poison_operation(tmp_path: Path, operation: str, trusted: bool, mismatch: bool) -> None:
+    """W3 #2: invalid hash and zero budget refuse without persisting an operation."""
+    from core.malformed_tool_policy import extract_retry_context
+    headers = {'X-Bridge-Retry-Budget': '0'}
+    if mismatch:
+        headers['X-Bridge-Request-Hash'] = 'wrong'
+    context = extract_retry_context(headers, b'body', trusted)
+    ledger = DurableOperationLedger(tmp_path / 'ledger')
+    decision = ledger.begin_attempt(operation, 'r', context.body_sha256, context.options)
+    assert not decision.allowed
+    assert decision.reason_code == ('UPSTREAM_PERMANENT' if mismatch else 'RETRY_BUDGET_EXHAUSTED')
+    with sqlite3.connect(ledger.path) as conn:
+        assert conn.execute('SELECT count(*) FROM operations').fetchone()[0] == 0
+    assert ledger.begin_attempt(operation, 'r', context.body_sha256, TRUSTED).allowed
+
+
+def test_foreign_live_process_is_not_recovered(tmp_path: Path) -> None:
+    """W3 #1: recovery leaves a live worker alone, then fences its abandoned attempt."""
+    script = '''
+import sys
+from pathlib import Path
+from core.operation_ledger import DurableOperationLedger
+ledger = DurableOperationLedger(Path(sys.argv[1]))
+assert ledger.begin_attempt('live', 'r', 'h').allowed
+print('ready', flush=True)
+sys.stdin.readline()
+'''
+    path = tmp_path / 'ledger'
+    with subprocess.Popen([sys.executable, '-c', script, str(path)], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True) as child:
+        assert child.stdout is not None and child.stdin is not None
+        assert child.stdout.readline().strip() == 'ready'
+        ledger = DurableOperationLedger(path)
+        assert ledger.marked_unknown == 0
+        assert ledger.begin_attempt('live', 'r', 'h').reason_code == 'OPERATION_IN_FLIGHT'
+        child.stdin.close()
+        assert child.wait(timeout=10) == 0
+    assert ledger.recover_stale_in_flight() == 1
+    denied = ledger.begin_attempt('live', 'r', 'h')
+    assert not denied.allowed and denied.state == OperationState.UNKNOWN
+
+
+def test_transient_lock_does_not_disable_ledger(tmp_path: Path) -> None:
+    """W3 #1: a busy SQLite call fails closed and the next call can succeed."""
+    ledger = DurableOperationLedger(tmp_path / 'ledger', LedgerConfig(busy_timeout_ms=0))
+    with sqlite3.connect(ledger.path) as lock:
+        lock.execute('BEGIN IMMEDIATE')
+        assert ledger.begin_attempt('op', 'r', 'h').reason_code == 'RETRY_LEDGER_UNAVAILABLE'
+    assert ledger.available
+    assert ledger.begin_attempt('op', 'r', 'h').allowed
+    with sqlite3.connect(ledger.path) as lock:
+        lock.execute('BEGIN IMMEDIATE')
+        assert not ledger.mark_publish_intent('op', 'r')
+    assert ledger.mark_publish_intent('op', 'r')
+
+
+def test_symlink_parent_is_refused(tmp_path: Path) -> None:
+    """W3 #5: an indirect ledger directory must fail closed."""
+    target = tmp_path / 'target'
+    target.mkdir()
+    link = tmp_path / 'link'
+    link.symlink_to(target, target_is_directory=True)
+    assert not DurableOperationLedger(link / 'ledger').available
+    assert not (target / 'ledger').exists()
+
+
+def test_process_cache_is_thread_safe_and_path_scoped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """W3 #1: concurrent requests share one owner, configuration changes select another DB."""
+    from concurrent.futures import ThreadPoolExecutor
+    from core.operation_ledger import get_process_ledger
+    path = tmp_path / 'ledger'
+    monkeypatch.setenv('BRIDGE_OPERATION_LEDGER_PATH', str(path))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        ledgers = list(pool.map(lambda _: get_process_ledger(), range(16)))
+    assert all(ledger is ledgers[0] for ledger in ledgers)
+    assert get_process_ledger(tmp_path / '.' / 'ledger') is ledgers[0]
+    monkeypatch.setenv('BRIDGE_OPERATION_LEDGER_PATH', str(tmp_path / 'other'))
+    assert get_process_ledger() is not ledgers[0]
+
+
+def test_permission_denied_pid_is_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """W3 #1: inability to signal a foreign worker never authorizes recovery."""
+    import os
+    ledger = DurableOperationLedger(tmp_path / 'ledger')
+    assert ledger.begin_attempt('op', 'r', 'h').allowed
+    with sqlite3.connect(ledger.path) as conn:
+        conn.execute('UPDATE operations SET owner_pid=?', (os.getpid() + 1,))
+    def denied(pid: int, signal: int) -> None:
+        raise PermissionError('foreign owner')
+    monkeypatch.setattr(os, 'kill', denied)
+    assert ledger.recover_stale_in_flight() == 0
+    assert ledger.begin_attempt('op', 'r', 'h').reason_code == 'OPERATION_IN_FLIGHT'

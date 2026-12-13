@@ -65,7 +65,7 @@ def test_case_insensitive_budget(value: str, expected: int) -> None:
 
 def test_hash_and_conflicting_headers_fail_closed() -> None:
     assert extract_retry_context({}, b'').options.requested_budget is None
-    assert extract_retry_context({'X-Bridge-Request-Hash': 'wrong'}, b'').options.requested_budget == 0
+    assert extract_retry_context({'X-Bridge-Request-Hash': 'wrong'}, b'').options.hash_mismatch
     with pytest.raises(ValueError, match='conflicting'):
         extract_retry_context({'X-Bridge-Retry-Budget': '2', 'x-bridge-retry-budget': '4'}, b'')
     with pytest.raises(ValueError, match='invalid operation'):
@@ -90,18 +90,20 @@ def make_route(operation: str = 'op', trusted: bool = True) -> Any:
 
 def test_downstream_replaces_case_variants(enabled: Path) -> None:
     route = make_route()
-    route.handler.headers.update({'X-Bridge-No-Retry': '0', 'X-Bridge-Retry-Owner': 'nested'})
+    route.handler.headers.update({'X-Bridge-No-Retry': '0', 'X-Bridge-Retry-Owner': 'nested', 'X-Bridge-Request-Hash': hashlib.sha256(b'body').hexdigest()})
     host = SimpleNamespace(REQUEST_ATTRIBUTION_ENABLED=False)
     call = SimpleNamespace(hub_auth_ok=False)
     with ledger_request_scope(route):
         reservation = facade._begin_retry_request(RetryBudgetConfig(), 4)
         assert isinstance(reservation, LedgerRetryReservation)
-        headers = passthrough_headers(route.handler, host, call)
+        with ledger_attempt_scope():
+            headers = passthrough_headers(route.handler, host, call)
         lower = {k.lower(): v for k, v in headers.items()}
         assert len(lower) == len(headers)
         assert lower['x-bridge-retry-budget'] == '0'
         assert lower['x-bridge-retry-owner'] == 'main-bridge'
         assert lower['x-bridge-retry-attempt'] == '1'
+        assert 'x-bridge-request-hash' not in lower
         assert lower['x-bridge-operation-id'] == 'op'
         assert lower['x-bridge-no-retry'] == '1'
     assert enabled.exists()
@@ -259,3 +261,103 @@ def test_failed_publish_intent_never_writes(enabled: Path, monkeypatch: pytest.M
                 ledger_publication_sink(sink).write(b'content')
         assert sink.data == []
         assert not reservation.consume()
+
+
+def test_raw_headers_and_owner_validation() -> None:
+    """W3 #4: preserve bridge duplicates while allowing ordinary HTTP repeats."""
+    with pytest.raises(ValueError, match='conflicting'):
+        extract_retry_context([('X-Bridge-Retry-Budget', '2'), ('X-Bridge-Retry-Budget', '3')], b'')
+    result = extract_retry_context(iter([('Via', 'a'), ('via', 'b'), ('Cookie', 'a'), ('cookie', 'b')]), b'')
+    assert result.options.requested_budget is None
+    with pytest.raises(ValueError, match='owner'):
+        build_downstream_retry_headers('op', 1, 'bad\r\nowner')
+
+
+def test_overlapping_requests_share_owner_and_publish(enabled: Path) -> None:
+    """W3 #1/#3: a second request cannot invalidate the first before its first byte."""
+    from concurrent.futures import ThreadPoolExecutor
+    def other_request() -> None:
+        with ledger_request_scope(make_route('other')):
+            with ledger_attempt_scope():
+                pass
+    with ledger_request_scope(make_route()):
+        reservation = facade._begin_retry_request(RetryBudgetConfig(), 4)
+        assert isinstance(reservation, LedgerRetryReservation)
+        with ledger_attempt_scope():
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(other_request).result(timeout=10)
+            reservation.before_publish()
+            reservation.after_publish()
+    with sqlite3.connect(enabled) as conn:
+        assert conn.execute("SELECT state FROM operations WHERE operation_id='op'").fetchone()[0] == 'PUBLISHED'
+
+
+def test_unused_reservation_and_once_only_publication(enabled: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """W3 #3: admission without execution leaves no IN_FLIGHT; chunks persist once."""
+    with ledger_request_scope(make_route()):
+        reservation = facade._begin_retry_request(RetryBudgetConfig(), 4)
+        reservation.release_unused()
+    with sqlite3.connect(enabled) as conn:
+        assert conn.execute("SELECT count(*) FROM operations WHERE state='IN_FLIGHT'").fetchone()[0] == 0
+    with ledger_request_scope(make_route('published')):
+        reservation = facade._begin_retry_request(RetryBudgetConfig(), 4)
+        assert isinstance(reservation, LedgerRetryReservation)
+        original = reservation.ledger.mark_published
+        calls: list[str] = []
+        def mark(operation: str, route: str) -> bool:
+            calls.append(operation)
+            return original(operation, route)
+        monkeypatch.setattr(reservation.ledger, 'mark_published', mark)
+        with ledger_attempt_scope():
+            reservation.before_publish()
+            for _ in range(10):
+                reservation.after_publish()
+        assert calls == ['published']
+
+
+@pytest.mark.parametrize('quota', [False, True])
+def test_all_routes_blocked_leave_no_attempt(enabled: Path, monkeypatch: pytest.MonkeyPatch, quota: bool) -> None:
+    """W3 #3: the real route loop finalizes CB/quota exits without spending an attempt."""
+    from core import request_retry_dispatch as dispatch
+    route = make_route()
+    route.request, route.alias_effort = {}, None
+    route.model = {'backend': 'a', 'routing': {'catalog_hash': 'test'}}
+    route.handler.connection, route.handler._trace = None, SimpleNamespace(subagent_id=None)
+    route.host = SimpleNamespace(BACKENDS={}, _client_gone=lambda _: False)
+    monkeypatch.setenv('request_retry_orchestrator_enabled', '1')
+    monkeypatch.setattr(facade, 'prepare_post_body', lambda _: None)
+    monkeypatch.setattr(facade, '_eligible', lambda *args: True)
+    monkeypatch.setattr(dispatch, 'get_route_cb', lambda _: (None, None))
+    guard = SimpleNamespace(blocked=True, route_cb=None, quota_refusal=RouteRefusal(429) if quota else None)
+    monkeypatch.setattr(dispatch, 'acquire_cb_guard', lambda *args: guard)
+    wire: list[int] = []
+    monkeypatch.setattr(dispatch, 'emit_route_failure', lambda r, err, *args: wire.append(err.status_code))
+    def unexpected(*args: object) -> None:
+        pytest.fail('blocked route reached upstream')
+    monkeypatch.setattr(facade, '_attempt', unexpected)
+    facade._run_routes(route, (RouteSpec('a', 'a', 100, 0),), 'seed', None)
+    assert wire == [429 if quota else 503]
+    with sqlite3.connect(enabled) as conn:
+        assert conn.execute('SELECT count(*) FROM operations').fetchone()[0] == 0
+    assert current_ledger_reservation() is None
+
+
+def test_ingress_preserves_same_case_duplicates(enabled: Path) -> None:
+    """W3 #4: HTTPMessage pairs reach validation before a mapping can collapse them."""
+    from email.message import Message
+    route = make_route()
+    headers = Message()
+    headers['X-Bridge-Retry-Budget'] = '2'
+    headers['X-Bridge-Retry-Budget'] = '4'
+    route.handler.headers = headers
+    with pytest.raises(RouteRefusal):
+        with ledger_request_scope(route):
+            pytest.fail('conflicting ingress headers admitted')
+    assert not enabled.exists()
+
+
+@pytest.mark.parametrize('code', ['OPERATION_ALREADY_COMMITTED', 'OPERATION_IN_FLIGHT', 'RETRY_LEDGER_UNAVAILABLE'])
+def test_ledger_terminal_reason_is_preserved(code: str) -> None:
+    """W3 #5: terminal sinks preserve each durable-ledger refusal reason."""
+    from core.sse_terminal_contract import terminal_reason_for_error
+    assert terminal_reason_for_error(code) == code

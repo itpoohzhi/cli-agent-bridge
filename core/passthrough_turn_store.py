@@ -18,7 +18,7 @@ from typing import Any
 from core.backend_adapter import TurnResult
 from core.operation_ledger import durable_retry_ledger_enabled
 from core.malformed_tool_policy import build_downstream_retry_headers
-from core.request_retry_budget import current_ledger_reservation
+from core.request_retry_budget import PublicationReservation, PublicationSink, current_ledger_reservation
 from core.quarantine_outcome import QuarantineOutcome, apply_outcome, penalty_filter, terminal_outcome
 from core.refusal_policy import quarantine_refusal_view, quarantine_sink_view
 from core.route_attempts import BRIDGE_OWNER, RouteRefusal, build_georouter_headers
@@ -37,7 +37,7 @@ _OUTCOME_STATES: Mapping[str, tuple[str, int]] = MappingProxyType(
 
 def passthrough_headers(handler: Any, host: Any, call: Any) -> dict[str, str]:
     """Заголовки upstream-вызова: attribution, hub-auth очистка и маркер единственного retry-владельца."""
-    headers = dict(handler.headers.items())
+    headers = {k: v for k, v in handler.headers.items() if k.lower() != "x-bridge-request-hash"}
     if host.REQUEST_ATTRIBUTION_ENABLED:
         names = {host.REQUEST_ID_HEADER.lower(), host.SUBAGENT_ID_HEADER.lower()}
         headers = {k: v for k, v in headers.items() if k.lower() not in names} | dict(host._trace_headers(handler._trace))
@@ -313,7 +313,7 @@ class PassthroughTurnStore:
 class _LedgerPublicationSink:
     """Write-ahead publication sits below request-local SSE buffering."""
 
-    def __init__(self, inner: Any, reservation: Any) -> None:
+    def __init__(self, inner: PublicationSink, reservation: PublicationReservation) -> None:
         self._inner, self._reservation = inner, reservation
 
     def __getattr__(self, name: str) -> Any:

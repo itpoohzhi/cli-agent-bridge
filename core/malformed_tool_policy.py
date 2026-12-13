@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
+from typing import cast
 
 from core.operation_ledger import AttemptOptions, LedgerConfig
 from core.sse_terminal_contract import EmissionState, TerminalReasonCode
@@ -58,10 +59,13 @@ class RetryContext:
     request_hash: str = ''
 
 
-def _headers(headers: Mapping[str, str]) -> dict[str, str]:
+def _headers(headers: Mapping[str, str] | Iterable[tuple[str, str]]) -> dict[str, str]:
     normalized: dict[str, str] = {}
-    for key, value in headers.items():
+    pairs = cast(Mapping[str, str], headers).items() if isinstance(headers, Mapping) else headers
+    for key, value in pairs:
         name = key.lower()
+        if not name.startswith("x-bridge-"):
+            continue
         if name in normalized and normalized[name] != value:
             raise ValueError('conflicting retry headers')
         normalized[name] = value
@@ -79,21 +83,22 @@ def _budget(value: str | None) -> int | None:
         return 1
 
 
-def extract_retry_context(headers: Mapping[str, str], body_bytes: bytes,
+def extract_retry_context(headers: Mapping[str, str] | Iterable[tuple[str, str]], body_bytes: bytes,
                           trusted_caller: bool = False) -> RetryContext:
     values = _headers(headers)
     digest = hashlib.sha256(body_bytes).hexdigest()
     supplied_hash = values.get('x-bridge-request-hash', '')
     budget = _budget(values.get('x-bridge-retry-budget'))
-    if supplied_hash and supplied_hash != digest:
-        budget = 0
+    mismatch = bool(supplied_hash and supplied_hash != digest)
     return RetryContext(
         values.get('x-bridge-operation-id', ''), values.get('x-bridge-request-id', ''), digest,
-        AttemptOptions(budget, trusted_caller), values.get('x-bridge-retry-owner', ''), supplied_hash)
+        AttemptOptions(budget, trusted_caller, mismatch), values.get('x-bridge-retry-owner', ''), supplied_hash)
 
 
 def build_downstream_retry_headers(operation_id: str, attempt: int,
                                    owner: str = 'main-bridge') -> dict[str, str]:
+    if any(ord(char) < 32 or ord(char) > 126 for char in owner):
+        raise ValueError('invalid owner header')
     headers = {'X-Bridge-No-Retry': '1', 'X-Bridge-Retry-Budget': '0',
                'X-Bridge-Retry-Owner': owner, 'X-Bridge-Retry-Attempt': str(attempt)}
     if operation_id:

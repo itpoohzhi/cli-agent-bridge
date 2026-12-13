@@ -105,6 +105,8 @@ def format_terminal_error_sse(record: TerminalErrorRecord) -> str:
 
 def terminal_reason_for_error(code: str) -> TerminalReasonCode:
     """Map protocol failure categories without inspecting vendor names or diagnostics."""
+    if code in ("OPERATION_ALREADY_COMMITTED", "OPERATION_IN_FLIGHT", "RETRY_LEDGER_UNAVAILABLE"):
+        return TerminalReasonCode(code)
     if code in ("SSE_LIMIT_EXCEEDED", "upstream_response_too_large"):
         return TerminalReasonCode.SSE_LIMIT_EXCEEDED
     if code in ("tool_call_parse_error", "upstream_tool_mode_violation"):
