@@ -132,6 +132,7 @@ def test_agy_usage_ignores_invalid_cache_values(bad_cache: object) -> None:
 def test_agy_usage_empty_out() -> None:
     """Пустой результат не выдумывает usage."""
     assert _agy_usage({}) == {"usage_present": False}
+    assert _agy_usage({"usage": {}})["usage_present"] is False
 
 
 def test_cache_above_prompt_is_not_clamped() -> None:

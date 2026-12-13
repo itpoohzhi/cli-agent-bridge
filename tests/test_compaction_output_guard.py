@@ -226,3 +226,54 @@ def test_strips_checkpoint_on_crlf_lines() -> None:
     assert result.stripped_blocks == 1
     assert result.stripped_chars == len(artifact)
     _assert_chunk_invariant(text, _split_crlf_boundary(text))
+
+
+def test_flush_emits_pending_normal_prefix_and_accounts_resume_nl() -> None:
+    """Проверяет flush буфера префикса и учёт усечённого resume-блока."""
+    assert strip_compaction_artifacts("hello [Comp").text == "hello [Comp"
+    assert strip_compaction_artifacts("hello # Res").text == "hello # Res"
+    truncated = f"# Resuming from a compaction\r\n{_PHRASE}\r\nbody\r\n"
+    result = strip_compaction_artifacts(truncated)
+    assert result.text == ""
+    assert result.stripped_blocks == 1
+    assert result.stripped_chars == len(truncated)
+
+
+def test_sse_stream_session_filters_compaction_and_flushes_prefix() -> None:
+    """Фильтрует compaction в SSE-сессии и довыдаёт хвостовой префикс."""
+    import sys
+    from pathlib import Path
+
+    bridge_dir = str(Path(__file__).resolve().parents[1] / "bridges" / "agy-bridge")
+    if bridge_dir not in sys.path:
+        sys.path.insert(0, bridge_dir)
+    from agy_runtime.sse_stream_helpers import (
+        CommitState,
+        EmissionState,
+        SseStreamSession,
+    )
+    from tests import test_agy_progressive_commit as fixtures
+
+    wire: list[str] = []
+    logs: list[object] = []
+    session = SseStreamSession(
+        fixtures._handler(wire, None),
+        {"model": "m"},
+        (lambda _n, d=False: True, logs.append),
+    )
+    assert session.on_text("[Compaction checkpoint Antigravity: secret]") is True
+    assert wire == []
+    assert session.emission_state == EmissionState.NONE
+    assert session.on_text("ok\n# Res") is True
+    assert "ok" in "".join(wire)
+    assert "# Res" not in "".join(wire)
+    assert session.on_reasoning("thought") is True
+    assert session.flush_compaction_guard() is True
+    assert session.flush_compaction_guard() is True
+    assert session.emitted_stream_text == "ok\n# Res"
+    assert session.emitted_reasoning_text == "thought"
+    assert session.emission_state in (EmissionState.CONTENT, EmissionState.REASONING)
+    assert session.commit_state == CommitState.PUBLISHED
+    joined = "".join(wire)
+    assert "secret" not in joined
+    assert "# Res" in joined
