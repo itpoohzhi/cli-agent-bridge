@@ -202,6 +202,8 @@ class _SseBodyRunner:
         self._log_final(out)
         return out
     def _outcome(self, out: dict[str, Any]) -> dict[str, Any]:
+        if getattr(self.s, "terminal_reason", None) is not None and not self.s.disconnected:
+            return dict(out, state=self.s.terminal_reason.value.lower(), rc=1, err=self.s.terminal_reason.value)
         runtime = getattr(self, "_activity_runtime", None)
         if is_present(runtime):
             success = {("done", 0, True): True}.get((out.get("state"), out.get("rc"), any((out.get("text"), out.get("reasoning")))), False)
@@ -279,6 +281,9 @@ class _SseBodyRunner:
                     self._pending_traces.clear()
         else:
             out = self.attempt(0, self.replay.attempt_budget_s(0) if s.config.flag_enabled("sliding_activity_window_enabled") else s.config.first_event_timeout_s)
+        if getattr(s, "terminal_reason", None) is not None and not s.disconnected:
+            out = self._outcome(out)
+            proceed = False
         if proceed:
             if any((self.cancelled(), dict(client_gone=True).get(str(out.get("state")), False))):
                 s.hooks[1]("client gone mid-stream, child killed")

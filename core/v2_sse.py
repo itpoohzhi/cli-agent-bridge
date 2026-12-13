@@ -91,14 +91,14 @@ class SseFrameFsm:
     """Конечный автомат разбора SSE-кадров поверх произвольных chunks."""
 
     def __init__(self, limits: SseLimits | None = None) -> None:
-        self._limits = limits or SseLimits()
-        self._outcome = SseOutcome.STREAMING
-        self._line = bytearray()  # недособранная строка (без терминатора)
-        self._skip_lf = False  # прошлый chunk закончился на CR: LF в начале — часть CRLF
+        self._limits: SseLimits = limits or SseLimits()
+        self._outcome: SseOutcome = SseOutcome.STREAMING
+        self._line: bytearray = bytearray()  # недособранная строка (без терминатора)
+        self._skip_lf: bool = False  # прошлый chunk закончился на CR: LF в начале — часть CRLF
         self._data_lines: list[str] = []
-        self._event_name = ""
-        self._last_id = ""
-        self._event_bytes = 0  # сумма байтов строк текущего (ещё не отданного) события
+        self._event_name: str = ""
+        self._last_id: str = ""
+        self._event_bytes: int = 0  # сумма байтов строк текущего (ещё не отданного) события
 
     # ---- публичное состояние ------------------------------------------------
 

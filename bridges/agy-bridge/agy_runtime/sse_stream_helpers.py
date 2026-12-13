@@ -36,6 +36,10 @@ from core.stream_resilience_runtime import (
     StreamResilienceConfig,
 )
 
+from core.sse_terminal_contract import (CommitState, EmissionState, TerminalErrorRecord, TerminalReasonCode, format_terminal_error_sse, format_terminal_log_fields, terminal_contract_enabled)
+from core.sse_tool_delta_split import iter_tool_call_delta_frames, semantic_tool_delta_enabled
+from core.v2_sse import SseLimits
+
 
 @final
 class SseStreamSession:
@@ -67,6 +71,10 @@ class SseStreamSession:
             str(next(filter(None, (ctx.get("conversation_id"),)), "")), )
         self.emitted_content = self.emitted_reasoning_or_tool = 0
         self.emitted_tool_calls = 0
+        self.bytes_emitted = 0
+        self.terminal_reason: TerminalReasonCode | None = None
+        self.emission_state = EmissionState.NONE
+        self.commit_state = CommitState.UNCOMMITTED
         self.coordinator = EarlyCommitSinkCoordinator(
             self, self.config, clock=_owner_time(handler).monotonic )
         self._emulate_tools = bool(ctx.get("emulate_tools"))
@@ -94,6 +102,8 @@ class SseStreamSession:
         if self.tool_turn is None:
             return self._tool_targets[0](value)
         ok = self.tool_turn.feed(value)
+        if terminal_contract_enabled() and getattr(self.tool_turn, "terminal_reason", None):
+            return self.fail_terminal(TerminalReasonCode.SSE_LIMIT_EXCEEDED)
         if ok:
             self.fed_raw_text += value
         return ok
@@ -135,8 +145,10 @@ class SseStreamSession:
                 h.send_header(key, value)
             h.end_headers()
             self.ctx["stream_committed"] = h.close_connection = True
-            if not h._emit(self.chunk({"role": "assistant", "content": ""})):
+            initial = self.chunk({"role": "assistant", "content": ""})
+            if not h._emit(initial):
                 raise_error(BrokenPipeError())
+            self.bytes_emitted += len(initial.encode("utf-8"))
             self.delivery.mark_keepalive()
         except OSError as exc:
             self.disconnected = True
@@ -146,6 +158,8 @@ class SseStreamSession:
         if all((self.resilience, not ok)):
             self.disconnected = True
             raise_error(BrokenPipeError())
+        if ok:
+            self.bytes_emitted += len(data)
         return ok
     def chunk(self, delta: dict[str, Any], finish: Any = None, **extras: Any) -> str:
         body = dict( id=self.completion_id, object="chat.completion.chunk",
@@ -154,19 +168,41 @@ class SseStreamSession:
         body.update( { k: v for k, v in extras.items() if is_present(v)
                 if (bool(v) if isinstance(v, str) else True) } )
         return "data: " + json.dumps(body, ensure_ascii=False) + "\n\n"
+    def terminal_record(self) -> TerminalErrorRecord:
+        return TerminalErrorRecord(reason_code=self.terminal_reason or TerminalReasonCode.UPSTREAM_PERMANENT,
+            emission_state=self.emission_state, commit_state=self.commit_state,
+            bytes_emitted=self.bytes_emitted, req_id=str(self.ctx.get("tag", "")),
+            operation_id=str(self.ctx.get("turn_id", "")), attempt=int(self.ctx.get("attempt_index", 0)) + 1)
+    def fail_terminal(self, reason: TerminalReasonCode) -> bool:
+        if self.terminal_reason is None:
+            self.terminal_reason = reason
+            record = self.terminal_record()
+            self.hooks[1](json.dumps(format_terminal_log_fields(record)))
+            _ = self.coordinator.emit_terminal_frame(format_terminal_error_sse(record).encode("utf-8"))
+            self.disconnected |= self.coordinator.cancelled
+        return False
     def emit(self, data: str) -> bool:
-        ok = self.coordinator.emit_chunk(data.encode("utf-8"))
+        raw = data.encode("utf-8")
+        ok = self.coordinator.emit_chunk(raw)
+        if terminal_contract_enabled() and self.coordinator.wire_limit_exceeded:
+            return self.fail_terminal(TerminalReasonCode.SSE_LIMIT_EXCEEDED)
         if self.resilience:
             self.disconnected |= not ok
         return ok
     def commit(self) -> bool:
+        if terminal_contract_enabled() and self.terminal_reason is not None:
+            return False
         ok = self.coordinator.start_headers()
         self.disconnected |= not ok
         return ok
     def _delta(self, value: Any, channel: str) -> bool:
         ok = not self.disconnected
         if not all((self.resilience, not value)):
+            self.emission_state = {"content": EmissionState.CONTENT, "reasoning_content": EmissionState.REASONING, "tool_calls": EmissionState.TOOL_CALL}[channel]
+            self.commit_state = CommitState.PUBLISH_INTENT
             ok = self.emit(self.chunk({channel: value}))
+            if ok:
+                self.commit_state = CommitState.PUBLISHED
             if ok:
                 self._track(value, channel)
                 if channel == "content" and isinstance(value, str):
@@ -193,7 +229,23 @@ class SseStreamSession:
     def on_reasoning(self, value: str) -> bool:
         return self._delta(value, "reasoning_content")
     def on_calls(self, calls: list[dict[str, Any]]) -> bool:
-        return self._delta(calls, "tool_calls")
+        if not semantic_tool_delta_enabled():
+            return self._delta(calls, "tool_calls")
+        limits = SseLimits.from_env()
+        self.emission_state = EmissionState.TOOL_CALL
+        self.commit_state = CommitState.PUBLISH_INTENT
+        try:
+            for frame in iter_tool_call_delta_frames(calls, self.chunk, limits.max_line_bytes, limits.max_event_bytes):
+                if not self.emit(frame):
+                    return False
+                self.commit_state = CommitState.PUBLISHED
+        except ValueError:
+            if terminal_contract_enabled():
+                return self.fail_terminal(TerminalReasonCode.SSE_LIMIT_EXCEEDED)
+            raise
+        self.delivery.mark_tool_calls(len(calls))
+        self._count_delta(calls, "tool_calls")
+        return True
     def on_tool_trace(self, event: dict[str, Any]) -> bool:
         if self.tool_turn:
             self.tool_turn.notify_activity()
@@ -232,6 +284,8 @@ class SseStreamSession:
                         self.emitted_tool_trace_keys.append(canonical_trace_key(event))
         return ok
     def keepalive(self) -> bool:
+        if terminal_contract_enabled() and self.terminal_reason is not None:
+            return False
         ok = not self.disconnected
         if any((self.ctx["stream_committed"], self.ctx.get("step_job_id"))):
             ok = self.coordinator.write_keepalive()

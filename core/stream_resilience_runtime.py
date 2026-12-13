@@ -11,13 +11,15 @@ import threading
 import time
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, fields, replace
-from typing import Protocol, Self, cast, final
+from typing import Protocol, Self, cast, final, override
 
 import core.route_health_policy as routes
 import core.runtime_env as cfg
 import core.stream_activity_policy as activity
 import core.stream_resilience_policy as policy
 from core.passthrough_sliding_window import SlidingDeadline
+from core.sse_terminal_contract import terminal_contract_enabled
+from core.sse_tool_delta_split import semantic_tool_delta_enabled, resolve_fallback_wire_cap_bytes
 from core.v2_sse import DEFAULT_MAX_EVENT_BYTES, SseEvent, SseFrameFsm, SseLimits, SseOutcome
 
 Headers = Collection[tuple[str, str]]
@@ -228,13 +230,15 @@ class _SseWireFsm(SseFrameFsm):
 
     def __init__(self, write: Callable[[bytes], bool]) -> None:
         limits = SseLimits.from_env()
-        self._wire_limit = min(limits.max_event_bytes, DEFAULT_MAX_EVENT_BYTES)
+        cap = resolve_fallback_wire_cap_bytes() if semantic_tool_delta_enabled() else DEFAULT_MAX_EVENT_BYTES
+        self._wire_limit: int = min(limits.max_event_bytes, cap)
         super().__init__(SseLimits(min(limits.max_line_bytes, self._wire_limit), self._wire_limit))
-        self._write = write
-        self._wire_pending = bytearray()
-        self._trailing_cr = False
-        self.write_failed = False
+        self._write: Callable[[bytes], bool] = write
+        self._wire_pending: bytearray = bytearray()
+        self._trailing_cr: bool = False
+        self.write_failed: bool = False
 
+    @override
     def _dispatch(self) -> SseEvent | None:
         event = super()._dispatch()
         self.write_failed = not self._write(bytes(self._wire_pending))
@@ -243,7 +247,7 @@ class _SseWireFsm(SseFrameFsm):
 
     def _feed_wire_piece(self, piece: bytes) -> bool:
         if len(self._wire_pending) + len(piece) > self._wire_limit:
-            self._outcome = SseOutcome.SSE_LIMIT_EXCEEDED
+            self._outcome: SseOutcome = SseOutcome.SSE_LIMIT_EXCEEDED
         else:
             self._wire_pending.extend(piece)
             _ = self.feed(piece)
@@ -288,6 +292,7 @@ class EarlyCommitSinkCoordinator:
         self.clock, self.error_formatter = clock, error_formatter
         self._sink_lock = threading.Lock()
         self.headers_committed = self.cancelled = self._closed = False
+        self._terminal_sent = False
         self._frames = _SseWireFsm(self._write_locked)
     def _write_locked(self, data: bytes | None, status: int = 200,
                       headers: Headers = _SSE_HEADERS) -> bool:
@@ -309,13 +314,31 @@ class EarlyCommitSinkCoordinator:
                 ok = False
         return ok
     def emit_chunk(self, data: bytes) -> bool:
+        if terminal_contract_enabled() and self.wire_limit_exceeded and data.startswith(b"event: error\n"):
+            return self.emit_terminal_frame(data)
         with self._sink_lock:
             ok = False
             if not any((self.cancelled, self._closed)):
                 ok = self._frames.feed_wire(data)
                 self._closed = self._frames.terminal or not ok
-                self.cancelled = self.cancelled or not ok
+                self.cancelled = self.cancelled or (not ok and (not terminal_contract_enabled() or not self.wire_limit_exceeded))
         return ok
+    @property
+    def wire_outcome(self) -> SseOutcome:
+        return self._frames.outcome
+    @property
+    def wire_limit_exceeded(self) -> bool:
+        return self.wire_outcome is SseOutcome.SSE_LIMIT_EXCEEDED
+    def emit_terminal_frame(self, frame: bytes) -> bool:
+        with self._sink_lock:
+            if self.cancelled or self._terminal_sent or self._frames.done:
+                return False
+            self._terminal_sent = True
+            self._closed = False
+            try:
+                return self._write_locked(frame)
+            finally:
+                self._closed = True
     def write_keepalive(self) -> bool:
         with self._sink_lock:
             return self._write_locked(b": keepalive\n\n")
@@ -337,7 +360,7 @@ class EarlyCommitSinkCoordinator:
         with self._sink_lock:
             clean = routes.redact_diagnostic_text(message)
             _ = self._write_locked(self.error_formatter(clean, model=model).encode())
-            self._closed = True
+            self._closed = self._terminal_sent = True
     def cancel(self) -> None:
         with self._sink_lock:
             self.cancelled, self._closed = True, True

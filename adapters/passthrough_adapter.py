@@ -31,6 +31,11 @@ from adapters.passthrough_pool import (
     PassthroughConnectionPool as _PassthroughConnectionPool,
 )
 
+import logging
+from core.sse_terminal_contract import (emission_state_from_delta, format_compatible_error_sse, format_terminal_log_fields, terminal_contract_enabled, terminal_record_from_context)
+from core.sse_tool_delta_split import ToolDeltaLimitError, iter_tool_call_delta_frames, semantic_tool_delta_enabled
+from core.v2_sse import SseLimits
+
 from core import passthrough_precommit
 from core.responses_request_codec import ResponsesRequestError, encode_responses_request
 from core.responses_sse_transcoder import ResponsesSseLineReader
@@ -125,11 +130,9 @@ from core.tool_mode import (
     format_tool_mode_log,
     resolve_tool_mode,
 )
-from core.stream_framing import build_stream_error_chunk, format_sse_event
 from core.stream_guard import StreamGuard
 from core.stream_framing import (
     format_stream_error_sse,
-    is_graceful_error_framing_enabled,
 )
 from core.session_affinity import (
     principal_fingerprint,
@@ -623,25 +626,10 @@ def _error_frame(
     usage: Optional[Mapping[str, Any]] = None,
 ) -> bytes:
     """Терминальный error-chunk `chat.completion.chunk`; `usage` потока не обнуляется ошибкой."""
-    return (
-        format_sse_event(
-            build_stream_error_chunk(
-                message=message,
-                model=str(chunk.get("model") or ""),
-                code=code,
-                finish_reason=(
-                    "stop"
-                    if is_graceful_error_framing_enabled()
-                    and code not in ("upstream_tool_mode_violation", "upstream_response_filter")
-                    else None
-                ),
-                completion_id=str(chunk.get("id") or "chatcmpl-passthrough"),
-                created=chunk.get("created"),
-                usage=usage,
-            )
-        ).encode("utf-8")
-        + b"data: [DONE]\n\n"
-    )
+    record = terminal_record_from_context(chunk, code) if terminal_contract_enabled() else None
+    if record is not None:
+        logging.getLogger(__name__).warning("%s", json.dumps(format_terminal_log_fields(record)))
+    return format_compatible_error_sse(chunk, code, message, usage, record).encode("utf-8")
 
 
 @dataclass
@@ -865,16 +853,21 @@ class _SseRelay:
         self.acc = ToolCallAccumulator(limits, options.get("process"))
         self.seen, self.finished, self.tool_choices = set(), set(), set()
         self.last_chunk, self.guards, self.texts = {}, {}, {}
+        self.terminal_context = {"emission_state": "none", "commit_state": "uncommitted", "bytes_emitted": 0}
 
     def write(self, frame: bytes) -> None:
         self.outcome.committed = True
         self.client_write(frame)
+        if terminal_contract_enabled():
+            self.terminal_context["bytes_emitted"] = int(self.terminal_context["bytes_emitted"]) + len(frame)
+            self.terminal_context["commit_state"] = "published"
+            self.outcome.last_chunk = {**(self.outcome.last_chunk or {}), **self.terminal_context}
 
     def error(self, code: str, message: str, flag: str) -> StreamOutcome:
         self.acc.close()
         setattr(self.outcome, flag, True)
         self.write(
-            _error_frame(self.last_chunk, code, message, self.outcome.last_usage)
+            _error_frame({**self.last_chunk, **self.terminal_context}, code, message, self.outcome.last_usage)
         )
         return self.outcome
 
@@ -927,6 +920,8 @@ class _SseRelay:
         self.seen.add(index)
         delta = choice.get("delta")
         if isinstance(delta, dict):
+            if terminal_contract_enabled():
+                self.terminal_context["emission_state"] = emission_state_from_delta(delta, str(self.terminal_context["emission_state"]))
             delta = self._native_delta(index, delta)
             text = self._text_for(index)
             delta = text.feed(delta)
@@ -971,8 +966,18 @@ class _SseRelay:
         if self.acc.has_choice(index):
             calls = self._validated_calls(index)
             self.outcome.tool_calls_published += len(calls)
-            self.write(_delta_frame(base, index, {"tool_calls": calls}))
+            self._write_calls(calls, base, index)
         return modified
+
+    def _write_calls(self, calls: list[dict[str, Any]], base: Mapping[str, Any], index: int) -> None:
+        if not semantic_tool_delta_enabled():
+            self.write(_delta_frame(base, index, {"tool_calls": calls}))
+            return
+        limits = SseLimits.from_env()
+        def build(delta: dict[str, object]) -> str:
+            return _delta_frame(base, index, delta).decode("utf-8")
+        for frame in iter_tool_call_delta_frames(calls, build, limits.max_line_bytes, limits.max_event_bytes):
+            self.write(frame.encode("utf-8"))
 
     def _validated_calls(self, index: int) -> list[dict[str, Any]]:
         raw_calls = self.acc.pop_choice(index)
@@ -985,7 +990,7 @@ class _SseRelay:
 
     def _consume_chunk(self, chunk: dict[str, Any], choices: list[Any]) -> bool:
         self.last_chunk = {key: chunk.get(key) for key in ("id", "created", "model")}
-        self.outcome.last_chunk = self.last_chunk
+        self.outcome.last_chunk = {**self.last_chunk, **self.terminal_context} if terminal_contract_enabled() else self.last_chunk
         modified = False
         terminals: list[dict[str, Any]] = []
         for choice in choices:
@@ -1029,6 +1034,8 @@ class _SseRelay:
                 "upstream stream ended before finish_reason",
                 "incomplete",
             )
+        if raw is None and terminal_contract_enabled():
+            return self.error("upstream_stream_error", "upstream ended without DONE", "incomplete")
         if raw is not None:
             self.outcome.done = True
             self.write(raw)
@@ -1104,6 +1111,7 @@ def relay_sse(
         _RepetitionLoop,
         AccumulatorOverflow,
         UpstreamBodyTooLarge,
+        ToolDeltaLimitError,
     ) as exc:
         return _relay_error(relay, exc)
     finally:
@@ -1955,17 +1963,9 @@ class PassthroughAdapter(BackendAdapter):
         if unfinished is not None and len(unfinished) == 0:
             sink.write(b"data: [DONE]\n\n")
             return False
-        error_options: dict[str, Any] = {
-            "message": "upstream stream failed",
-            "code": "upstream_stream_error",
-            "model": str(last.get("model") or getattr(self, "id", "") or ""),
-            "completion_id": last.get("id"),
-            "created": last.get("created"),
-            "choice_indices": sorted(unfinished) if unfinished is not None else [0],
-            "usage": outcome.last_usage,
-        }
-        chunk = format_sse_event(build_stream_error_chunk(**error_options))
-        sink.write((chunk + format_sse_event("[DONE]")).encode("utf-8"))
+        context = dict(last, model=str(last.get("model") or getattr(self, "id", "") or ""),
+                       choice_indices=sorted(unfinished) if unfinished is not None else [0])
+        sink.write(_error_frame(context, "upstream_stream_error", "upstream stream failed", outcome.last_usage))
         return False
 
     def _stream_success(self, outcome: StreamOutcome) -> bool:
