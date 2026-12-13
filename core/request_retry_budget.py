@@ -2,11 +2,26 @@
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import Any, Protocol
 
 from core.retry_control import MAX_RETRY_RATIO, MAX_TOTAL_ATTEMPTS_LIMIT, RetryReservation, RetryTokenBucket, validate_retry_sizing
 from core.route_health_policy import RetryBudgetConfig
 from core.runtime_env import NumSpec, parse_number
+
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
+from functools import wraps
+from dataclasses import dataclass, replace
+import json
+import uuid
+
+from core.malformed_tool_policy import RetryContext, extract_retry_context
+from core.operation_ledger import AttemptDecision, OperationState, get_process_ledger, durable_retry_ledger_enabled
+from core.route_attempts import RouteRefusal
+from core.sse_terminal_contract import TerminalReasonCode
+
+
 
 
 def begin_retry_request(runtime: Any, config: RetryBudgetConfig, eligible_routes: int, *, allow_borrow: bool = False) -> RetryReservation:
@@ -22,3 +37,183 @@ def begin_retry_request(runtime: Any, config: RetryBudgetConfig, eligible_routes
             runtime.bucket, runtime.sizing = RetryTokenBucket(sizing), sizing
         runtime.bucket.admit_primary()
         return runtime.bucket.reserve(eligible_routes, allow_borrow=allow_borrow)
+
+
+@dataclass
+class _LedgerBinding:
+    context: RetryContext
+    route: str
+    reservation: LedgerRetryReservation | None = None
+
+
+_LEDGER_REQUEST: ContextVar[_LedgerBinding | None] = ContextVar('durable_retry_request', default=None)
+
+
+def _ledger_refusal(reason: str) -> RouteRefusal:
+    return RouteRefusal(409, (('Content-Type', 'application/json'),),
+                        json.dumps({'error': {'code': reason, 'message': reason}}).encode())
+
+
+class LedgerRetryReservation(RetryReservation):
+    """The persistent counter is authoritative; consume never refunds an attempt."""
+
+    def __init__(self, binding: _LedgerBinding) -> None:
+        super().__init__(RetryTokenBucket(None), 0, 0)
+        self.ledger = get_process_ledger()
+        self.context, self.route = binding.context, binding.route
+        self.operation_id = self.context.operation_id or uuid.uuid4().hex
+        cap = self.ledger.attempt_cap(self.context.operation_id, self.context.options) if self.ledger.available else 0
+        self.decision = AttemptDecision(True, 0, cap, OperationState.NEW, '')
+        self._released = False
+        self.active = False
+        self.published = False
+        self._published = False
+        self._max_total = max(1, cap)
+
+    def _begin(self) -> AttemptDecision:
+        options = replace(self.context.options, trusted_caller=bool(self.context.operation_id) and self.context.options.trusted_caller)
+        return self.ledger.begin_attempt(self.operation_id, self.route, self.context.body_sha256, options)
+
+    @property
+    def max_total_attempts(self) -> int:
+        return self._max_total
+
+    @property
+    def reserved(self) -> int:
+        return self.max_total_attempts - 1
+
+    def consume(self) -> bool:
+        return (not self._released and not self.published and self.decision.allowed
+                and self.decision.attempt < self.decision.max_attempts and self.ledger.available)
+
+    def release_unused(self) -> int:
+        self._released = True
+        return 0
+
+    def before_publish(self) -> None:
+        if self.published:
+            return
+        if not self.ledger.mark_publish_intent(self.operation_id, self.route):
+            raise _ledger_refusal(TerminalReasonCode.RETRY_LEDGER_UNAVAILABLE)
+        self.published = True
+
+    def after_publish(self) -> None:
+        if self._published:
+            return
+        if not self.ledger.mark_published(self.operation_id, self.route):
+            raise _ledger_refusal(TerminalReasonCode.RETRY_LEDGER_UNAVAILABLE)
+        self._published = True
+
+    @contextmanager
+    def execution(self) -> Iterator[None]:
+        if self.active:
+            yield
+            return
+        if self._released:
+            raise _ledger_refusal(TerminalReasonCode.RETRY_BUDGET_EXHAUSTED)
+        first = self.decision.attempt == 0
+        self.decision = self._begin()
+        if first:
+            self._max_total = max(1, self.decision.max_attempts - self.decision.attempt + 1)
+        if not self.decision.allowed:
+            raise _ledger_refusal(self.decision.reason_code or TerminalReasonCode.RETRY_BUDGET_EXHAUSTED)
+        self.active = True
+        try:
+            yield
+        except BaseException as error:
+            _ = self.ledger.mark_uncommitted_failure(self.operation_id, self.route, permanent=_permanent(error))
+            raise
+        else:
+            # Even an empty successful transport cannot be replayed automatically.
+            if not self.published:
+                self.before_publish()
+                self.after_publish()
+        finally:
+            self.active = False
+
+
+def _permanent(error: BaseException) -> bool:
+    from core.request_retry_orchestrator import failure_kind
+    return failure_kind(error) not in ('presend', 'transport', 'transient', 'empty_result', 'circuit_open')
+
+
+def current_ledger_reservation() -> LedgerRetryReservation | None:
+    binding = _LEDGER_REQUEST.get()
+    return binding.reservation if binding is not None else None
+
+
+def begin_ledger_request() -> LedgerRetryReservation:
+    binding = _LEDGER_REQUEST.get()
+    if binding is None:
+        binding = _LedgerBinding(extract_retry_context({}, b''), '')
+    if binding.reservation is None:
+        binding.reservation = LedgerRetryReservation(binding)
+    return binding.reservation
+
+
+@contextmanager
+def ledger_request_scope(route: Any) -> Iterator[None]:
+    if _LEDGER_REQUEST.get() is not None or not durable_retry_ledger_enabled():
+        yield
+        return
+    ingress = getattr(route, 'ingress', None)
+    raw = getattr(ingress, 'raw', b'')
+    trusted = getattr(ingress, 'hub_auth_ok', False) is True
+    try:
+        context = extract_retry_context(list(route.handler.headers.items()), raw, trusted)
+    except ValueError:
+        raise _ledger_refusal(TerminalReasonCode.UPSTREAM_PERMANENT) from None
+    binding = _LedgerBinding(context, route.handler.path.split('?', 1)[0] + ':' + route.model_id)
+    token = _LEDGER_REQUEST.set(binding)
+    emit = getattr(route.handler, '_emit', None)
+    if emit is not None:
+        route.handler._emit = _ledger_emit(emit)
+    try:
+        yield
+    finally:
+        if binding.reservation is not None:
+            binding.reservation.release_unused()
+        if emit is not None:
+            route.handler._emit = emit
+        _LEDGER_REQUEST.reset(token)
+
+
+def ledger_attempt_scope() -> AbstractContextManager[None]:
+    if _LEDGER_REQUEST.get() is None:
+        return nullcontext()
+    return begin_ledger_request().execution()
+
+
+class PublicationReservation(Protocol):
+    active: bool
+
+    def before_publish(self) -> None: ...
+    def after_publish(self) -> None: ...
+
+
+class PublicationSink(Protocol):
+    def write(self, data: bytes) -> None: ...
+
+
+class PublicationEmitter(Protocol):
+    def __call__(self, data: str) -> object: ...
+
+
+def _ledger_emit(emit: PublicationEmitter) -> PublicationEmitter:
+    def publish(data: str) -> object:
+        reservation = current_ledger_reservation()
+        if reservation is None or not reservation.active or not data:
+            return emit(data)
+        reservation.before_publish()
+        result = emit(data)
+        reservation.after_publish()
+        return result
+    return publish
+
+
+def ledger_bound_route(function: Callable[..., None]) -> Callable[..., None]:
+    @wraps(function)
+    def dispatch(route: Any, *args: Any, **kwargs: Any) -> None:
+        with ledger_request_scope(route):
+            function(route, *args, **kwargs)
+    return dispatch
