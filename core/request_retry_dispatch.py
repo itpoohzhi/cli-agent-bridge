@@ -5,13 +5,14 @@ import math
 import os
 import time
 from collections.abc import Sequence
-from dataclasses import fields, replace
+from dataclasses import dataclass, fields, replace
 from typing import Any
 
 from core.backend_adapter import PreSendTransientError as AdapterPreSendError
+from core.log_redaction import redact_log_text
 from core.quota_classifier import QuotaRules
-from core.refusal_error_view import extract_refusal_error_view
-from core.request_retry_orchestrator import RequestRetryOrchestrator, RetryFailure
+from core.refusal_error_view import MAX_REFUSAL_ERROR_WIRE_BYTES, extract_refusal_error_view
+from core.request_retry_orchestrator import RequestRetryOrchestrator
 from core.request_retry_scope import RequestRetryFlags, RequestRetryScope, _CURRENT
 from core.resilience import ResilienceFlags, RetryPolicy
 from core.retry_control import MAX_TOTAL_ATTEMPTS_LIMIT, RouteCandidate
@@ -194,11 +195,16 @@ def _execute(
         guard.release()
 
 
-def _emit_committed_stream_error(route: Any, refusal: RouteRefusal) -> None:
-    view = extract_refusal_error_view(refusal)
-    msg = view.error_message or (str(refusal) if not view.error_code else view.error_code)
-    code = view.error_code or 'route_refused'
-    err_type = view.error_type or view.error_code or 'stream_error'
+def _emit_committed_stream_error(route: Any, error: BaseException) -> None:
+    if isinstance(error, RouteRefusal):
+        view = extract_refusal_error_view(error)
+        msg = view.error_message or (str(error) if not view.error_code else view.error_code)
+        code = view.error_code or 'route_refused'
+        err_type = view.error_type or view.error_code or 'stream_error'
+    else:
+        code, err_type = str(getattr(error, 'kind', '') or 'presend'), 'stream_error'
+        raw_msg = redact_log_text(str(error)).strip()
+        msg = raw_msg.encode('utf-8')[:MAX_REFUSAL_ERROR_WIRE_BYTES].decode('utf-8', errors='ignore') or code
     route.handler._emit(
         format_stream_error_sse(
             msg,
@@ -207,6 +213,42 @@ def _emit_committed_stream_error(route: Any, refusal: RouteRefusal) -> None:
             error_type=err_type,
         )
     )
+
+
+@dataclass(frozen=True)
+class _RetrySetup:
+    route: Any
+    scope: RequestRetryScope
+    flags: RequestRetryFlags
+    config: RetryBudgetConfig
+    tools_safe: bool
+
+
+def _request_scope(route: Any, flags: RequestRetryFlags, ports: Any) -> tuple[RequestRetryScope, bool]:
+    scope = RequestRetryScope(flags, route.handler.path, route.model_id, ports._effort(route))
+    request = {**route.request, 'exec_plan': getattr(route.handler, '_exec_plan', None)}
+    exec_request = getattr(route.handler, '_exec_request', None)
+    pinned = getattr(exec_request, 'requested_profile', None) if exec_request else None
+    return scope, scope.tools_safe(request) and not bool(pinned)
+
+
+def _build_runtime(setup: _RetrySetup, ports: Any) -> tuple[RequestRetryOrchestrator, Any]:
+    config = setup.config
+    reservation = ports._begin_retry_request(
+        config,
+        config.max_attempts,
+        allow_borrow=setup.flags.retry_bucket_cold_start_fix_enabled,
+    )
+    runtime = RequestRetryOrchestrator(
+        setup.scope,
+        config,
+        reservation,
+        RetryPolicy.from_settings(ResilienceFlags().current()),
+        lambda: setup.route.host._client_gone(setup.route.handler.connection),
+        tools_safe=setup.tools_safe,
+        key_failover=lambda a, b, e: _key_failover(ports, setup.route, a, b, e),
+    )
+    return runtime, reservation
 
 
 def run_request(
@@ -219,51 +261,25 @@ def run_request(
 ) -> None:
     flags, config = RequestRetryFlags.read(), _config()
     route = ports._pin_effort(route)
-    scope = RequestRetryScope(flags, route.handler.path, route.model_id, ports._effort(route))
-    request = {**route.request, 'exec_plan': getattr(route.handler, '_exec_plan', None)}
-    safe = scope.tools_safe(request) and not bool(
-        getattr(route.handler, '_exec_request', None)
-        and getattr(route.handler._exec_request, 'requested_profile', None)
-    )
+    scope, safe = _request_scope(route, flags, ports)
+    setup = _RetrySetup(route, scope, flags, config, safe)
     by_backend = {spec.backend: spec for spec in routes}
+    runtime, reservation = _build_runtime(setup, ports)
     order = tuple(order or by_backend)
-    reservation = ports._begin_retry_request(
-        config,
-        config.max_attempts,
-        allow_borrow=flags.retry_bucket_cold_start_fix_enabled,
-    )
-    runtime = RequestRetryOrchestrator(
-        scope,
-        config,
-        reservation,
-        RetryPolicy.from_settings(ResilienceFlags().current()),
-        lambda: route.host._client_gone(route.handler.connection),
-        tools_safe=safe,
-        key_failover=lambda a, b, e: _key_failover(ports, route, a, b, e),
-    )
     token = _CURRENT.set(scope)
     route.handler._request_retry_scope = scope
     try:
         body = ports.prepare_post_body(route)
         runtime.run(
             order,
-            lambda backend: _execute(
-                route,
-                by_backend[backend],
-                body,
-                runtime,
-                policy,
-                ports,
-                len(routes),
-            ),
+            lambda b: _execute(route, by_backend[b], body, runtime, policy, ports, len(routes)),
         )
     except (RouteRefusal, PreSendTransientError, AdapterPreSendError) as error:
-        refusal: Any = error if isinstance(error, RouteRefusal) else RetryFailure('presend')
         # После keepalive-флаша заголовки нельзя заменить.
         if scope.headers_committed:
-            _emit_committed_stream_error(route, refusal)
+            _emit_committed_stream_error(route, error)
         else:
-            emit_route_failure(route, refusal, [], [], None)
+            emit_route_failure(route, error, [], [], None)
     finally:
         route.handler._request_retry_scope = None
         _CURRENT.reset(token)

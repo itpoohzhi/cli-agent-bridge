@@ -8,7 +8,7 @@
 
 - `RequestAttemptSink` буферизует управляющие кадры `event: error` и `data:` с полем `error` до первого пользовательского токена.
 - После фиксации ошибки поток превращается в `UpstreamStreamRefusal`; транспортные сбои, при которых безопасен retry, отделяются от клиентских ошибок `invalid_request_error`, `context_length_exceeded` и других non-retryable случаев.
-- Wire-проекция содержит только `message`, `type`, `code`. Секреты редактируются, размер JSON с обёрткой `error` ограничен 4096 байтами; голый `route_refused` наружу не выдаётся.
+- Внутренний `RefusalErrorView.error_type` отображается в wire-поле `error.type`; `RouteRefusal.__str__() == "route_refused"` остаётся внутренним строковым представлением (AC-04). Публичная wire-проекция `error.{message,type,code}` содержит только `message`, `type`, `code`. Секреты редактируются, размер JSON с обёрткой `error` ограничен 4096 байтами; голый `route_refused` наружу не выдаётся.
 
 ## D2 — бюджет пробы Smart Queue
 
@@ -25,7 +25,7 @@
 ## D4 — заголовок отказа шлюза
 
 - На обоих путях допуска `core/sq_route_gate.py` (`aggregate_route_allowed`, `selected_pair_allowed`) возвращается `503 model_penalized` с `Retry-After`.
-- Задержка лежит в диапазоне `1..ceil(probe_interval_s)` секунд и передаётся через `PostRoute.reject(..., extra_headers=...)`.
+- Задержка лежит в диапазоне `1..ceil(probe_interval_s)` секунд и передаётся через `route.handler._reject(..., extra_headers=...)` в `core/sq_route_gate.py`, либо через gate-owned адаптер `route.handler._send(..., extra_headers=...)`, если `_reject` не принимает `extra_headers`; если оба пути не поддерживают `extra_headers`, поднимается `RuntimeError` без эмиссии headerless-503. `core/http_post_routing.py` не изменяется.
 - Формирование отказа не мутирует окно SQ.
 
 ## Выкатка и наблюдение
