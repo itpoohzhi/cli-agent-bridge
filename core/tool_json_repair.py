@@ -8,6 +8,7 @@ import re
 from collections.abc import Callable
 from typing import Final, cast
 
+from core.tool_tail_contract import parse_object_with_allowed_tail
 from core.tool_trailing_semicolon_repair import has_single_trailing_quote_suffix, has_single_trailing_suffix, strip_single_trailing_suffix
 DEFAULT_MAX_QUOTE_CANDIDATES: Final[int] = 128
 DEFAULT_MAX_VERIFY_CHARS: Final[int] = 65536
@@ -22,18 +23,15 @@ _TOKEN_RE: Final[re.Pattern[str]] = re.compile(r'[\{\[\}\]:,]|"(?:[^"\\]|\\.)*"?
 _NON_WS_RE: Final[re.Pattern[str]] = re.compile(r"[^ \t\r\n]")
 _KEY_COLON_RE: Final[re.Pattern[str]] = re.compile(r'"(?:[^"\\\n]|\\.)*"\s*:')
 
-
 def _fix_one_escape(match: re.Match[str]) -> str:
     seq = match.group(0)
     return "'" if seq == "\\'" else (seq if (len(seq) == 6 or seq[1] in '"\\/bfnrt') else "\\" + seq)
-
 
 def repair_invalid_json_escapes(text: str) -> str:
     """String-aware O(N) ремонт невалидных JSON-escape: `\\'` -> `'`, прочие `\\<c>` -> `\\\\<c>`."""
     if "\\" not in text:
         return text
     return _STR_LIT_RE.sub(lambda m: _IN_STR_ESC_RE.sub(_fix_one_escape, m.group(0)), text)
-
 
 def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     obj: dict[str, object] = {}
@@ -42,7 +40,6 @@ def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]
             raise ValueError(f"duplicate key: {key}")
         obj[key] = value
     return obj
-
 
 def _loads_no_dup(text: str) -> tuple[bool, object]:
     try:
@@ -56,7 +53,6 @@ def _loads_no_dup(text: str) -> tuple[bool, object]:
         tail = body[end:]
         ok = isinstance(obj, dict) and 1 <= tail.count("}") <= _MAX_EXTRA_BRACES and not tail.strip(" \t\r\n}")
         return (True, obj) if ok else (False, None)
-
 
 def _step_quote_in_frame(raw: str, pos: int, frames: list[list[object]]) -> tuple[tuple[int, tuple[str, ...], frozenset[str]] | None, bool]:
     top = frames[-1]
@@ -74,7 +70,6 @@ def _step_quote_in_frame(raw: str, pos: int, frames: list[list[object]]) -> tupl
         return None, True
     return (pos, tuple(cast("str", f[0]) for f in frames), frozenset(keys)), True
 
-
 def _step_structural(tok: str, frames: list[list[object]]) -> bool:
     if tok in "{[":
         if len(frames) >= DEFAULT_MAX_NESTING_DEPTH:
@@ -89,7 +84,6 @@ def _step_structural(tok: str, frames: list[list[object]]) -> bool:
     if frames and frames[-1][0] == "{":
         frames[-1][1] = tok == ","
     return True
-
 
 def _locate_broken_value_string(text: str, err_pos: int) -> tuple[int, tuple[str, ...], frozenset[str]] | None:
     frames: list[list[object]] = []
@@ -107,7 +101,6 @@ def _locate_broken_value_string(text: str, err_pos: int) -> tuple[int, tuple[str
             last_val = val or last_val
     return last_val
 
-
 def _is_close_boundary(text: str, pos: int, container: str) -> bool:
     m = _NON_WS_RE.search(text, pos + 1)
     if m is None:
@@ -120,7 +113,6 @@ def _is_close_boundary(text: str, pos: int, container: str) -> bool:
     m2 = _NON_WS_RE.search(text, m.start() + 1) if ch == "," else None
     return m2 is not None and (text[m2.start()] == "}" or _KEY_COLON_RE.match(text, m2.start()) is not None)
 
-
 def _collect_close_candidates(text: str, val_start: int, container: str, max_candidates: int) -> list[int] | None:
     candidates: list[int] = []
     for m in _ESC_QUOTE_RE.finditer(text, val_start + 1):
@@ -130,14 +122,12 @@ def _collect_close_candidates(text: str, val_start: int, container: str, max_can
                 return None
     return candidates
 
-
 def _descend_sibling(cur: object, idx: int, ch: str) -> tuple[bool, object]:
     if ch == "{" and isinstance(cur, dict):
         return True, cast("dict[str, object]", cur).get(f"__k{idx}__")
     if ch == "[" and isinstance(cur, list) and cur:
         return True, cast("list[object]", cur)[0]
     return False, None
-
 
 def _extract_sibling_keys(parsed: object, stack: tuple[str, ...]) -> frozenset[str]:
     cur: object = parsed
@@ -148,7 +138,6 @@ def _extract_sibling_keys(parsed: object, stack: tuple[str, ...]) -> frozenset[s
     if stack[-1] != "{" or not isinstance(cur, dict):
         return frozenset()
     return frozenset(cast("dict[str, object]", cur).keys() - {"__v__"})
-
 
 def _verify_candidates(text: str, stack: tuple[str, ...], candidates: list[int]) -> list[tuple[int, frozenset[str]]] | None:
     last = len(stack) - 1
@@ -164,19 +153,13 @@ def _verify_candidates(text: str, stack: tuple[str, ...], candidates: list[int])
             valid.append((q, _extract_sibling_keys(parsed, stack)))
     return valid
 
-
-def _matches_schema(
-    cand: tuple[int, frozenset[str]], valid: list[tuple[int, frozenset[str]]],
-    prior: frozenset[str], allowed: frozenset[str], req: frozenset[str],
-) -> bool:
+def _matches_schema(cand: tuple[int, frozenset[str]], valid: list[tuple[int, frozenset[str]]],
+                    prior: frozenset[str], allowed: frozenset[str], req: frozenset[str]) -> bool:
     q, sib = cand
     return bool(sib) and sib <= allowed and req <= (prior | sib) and all((s & allowed) < sib for q_o, s in valid if q_o != q)
 
-
-def _select_candidate(
-    valid: list[tuple[int, frozenset[str]]], prior_keys: frozenset[str],
-    allowed: frozenset[str] | None, required: frozenset[str] | None,
-) -> int | None:
+def _select_candidate(valid: list[tuple[int, frozenset[str]]], prior_keys: frozenset[str],
+                      allowed: frozenset[str] | None, required: frozenset[str] | None) -> int | None:
     if not valid or any(sib & prior_keys for _q, sib in valid):
         return None
     if len(valid) == 1:
@@ -187,11 +170,8 @@ def _select_candidate(
     winners = [q for q, s in valid if _matches_schema((q, s), valid, prior_keys, allowed, req)]
     return winners[0] if len(winners) == 1 else None
 
-
-def repair_unescaped_json_quotes(
-    text: str, *, allowed_arg_keys: frozenset[str] | None = None,
-    required_arg_keys: frozenset[str] | None = None, max_candidates: int = DEFAULT_MAX_QUOTE_CANDIDATES,
-) -> str | None:
+def repair_unescaped_json_quotes(text: str, *, allowed_arg_keys: frozenset[str] | None = None,
+                                 required_arg_keys: frozenset[str] | None = None, max_candidates: int = DEFAULT_MAX_QUOTE_CANDIDATES) -> str | None:
     """Fail-closed O(N) ремонт неэкранированных `"` в одном строковом значении JSON."""
     try:
         _ = json.loads(text, strict=False)
@@ -212,22 +192,43 @@ def repair_unescaped_json_quotes(
     repaired = repair_invalid_json_escapes(text[: val_start + 1] + body + text[q_win:])
     return repaired if _loads_no_dup(repaired)[0] else None
 
+def repair_trailing_tool_noise(text: str) -> str | None:
+    """Удаляет только буквенный мусор после arguments или корневого объекта."""
+    body = text.strip(" \t\r\n")
+    inside = False
+    try:
+        _, end = json.JSONDecoder().raw_decode(body)
+        candidate, tail = body[:end], body[end:]
+    except json.JSONDecodeError as exc:
+        prefix = body[:exc.pos].rstrip(" \t\r\n")
+        if not body.endswith("}") or not prefix.endswith("}"):
+            return None
+        candidate, tail, inside = prefix + "}", body[exc.pos:-1], True
+    except (ValueError, RecursionError):
+        return None
+    words = tail.split()
+    if not words or any(not word.isalpha() or word in {"true", "false", "null", "NaN", "Infinity"} for word in words):
+        return None
+    if any(not (ch.isalpha() or ch in " \t\r\n") for ch in tail):
+        return None
+    result = parse_object_with_allowed_tail(candidate, strict=True)
+    obj = result.obj
+    if not result.ok or result.tail_kind != "clean" or obj is None or not isinstance(obj.get("arguments"), dict):
+        return None
+    if inside and next(reversed(obj)) != "arguments":
+        return None
+    return candidate
 
-def repair_json_quotes_strict(
-    raw_text: str, escaped_text: str, *,
-    allowed_arg_keys: frozenset[str] | None = None,
-    required_arg_keys: frozenset[str] | None = None,
-) -> str | None:
+def repair_json_quotes_strict(raw_text: str, escaped_text: str, *,
+                              allowed_arg_keys: frozenset[str] | None = None,
+                              required_arg_keys: frozenset[str] | None = None) -> str | None:
     if has_single_trailing_suffix(raw_text):
         return strip_single_trailing_suffix(raw_text)
     return repair_unescaped_json_quotes(
         escaped_text, allowed_arg_keys=allowed_arg_keys, required_arg_keys=required_arg_keys
     )
 
-
-def resolve_odd_quote_tool_close(
-    buf: str, start: int, close_tag: str, parse_fn: Callable[[str], object | None]
-) -> int:
+def resolve_odd_quote_tool_close(buf: str, start: int, close_tag: str, parse_fn: Callable[[str], object | None]) -> int:
     """На EOF ищет строго единственное валидное закрытие `close_tag` после `}`."""
     if not close_tag:
         return -1
