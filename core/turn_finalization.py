@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+from core.continuity_index_adapter import honest_termination_v2_enabled
 from typing import Any, cast
 
 import core.stream_interruption_recovery as recovery
@@ -237,6 +238,11 @@ def _legacy_done(
         return cast(object, ports.state("client_gone", 1))
     err = runtime.stderr().strip() if runtime.stderr is not None else ""
     rc = snapshot.result.rc if type(snapshot.result.rc) is int else request.payload[0]
+    if honest_termination_v2_enabled() and rc != 0:
+        from core.stream_termination_fsm import StreamEvent, StreamFsmState, StreamPhase, TerminationPolicyConfig, step_stream_termination
+        st = step_stream_termination(StreamFsmState(StreamPhase.OPEN, 0, True, True, False), StreamEvent('process_exit', 0, rc=rc, reason='honest_exit_error'), TerminationPolicyConfig(enabled=True))
+        if st.emit_error_frame:
+            return cast(object, ports.state('error', rc, st.next_state.reason or 'honest_exit_error'))
     if rc != 0 and (snapshot.result.result_status.upper() == "ERROR" or snapshot.delivery.pieces_empty):
         result = request.result_ev or request.payload[2] or {}
         message = str(result.get("error") or "") or err

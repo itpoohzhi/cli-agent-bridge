@@ -5,6 +5,7 @@
 """
 
 from __future__ import annotations
+from core.continuity_index_adapter import ContinuityIndexAdapter, continuity_two_phase_enabled
 
 import hashlib
 import json
@@ -179,6 +180,7 @@ class ContinuityIndex:
         self._config = config or ContinuityConfig()
         self._clock = clock
         self._new_chain = new_chain or _default_chain
+        self._two_phase = ContinuityIndexAdapter()
         self._lock = threading.Lock()
         self._links: OrderedDict[str, tuple[str | None, float]] = OrderedDict()
         self._post_anchors = PostTurnAnchorIndex(self._config.max_links, self._config.ttl_s)
@@ -203,6 +205,13 @@ class ContinuityIndex:
     def _take_chain(
         self, prefix: str | None, post_key: str | None = None, now: float = 0.0
     ) -> tuple[str, str]:
+        from core.continuity_claim_policy import ClaimKey
+
+        if continuity_two_phase_enabled() and isinstance(prefix, str):
+            key = ClaimKey(str(prefix), str(post_key or ''), str(post_key or ''), 0)
+            decision = self._two_phase.claim_or_reuse(key, now, self._new_chain())
+            if str(decision.action) != 'stale_epoch_reject':
+                return decision.chain_id, str(decision.action)
         entry = self._links.pop(prefix, None) if isinstance(prefix, str) else None
         result: tuple[str, str] | None = None
         if isinstance(entry, tuple):

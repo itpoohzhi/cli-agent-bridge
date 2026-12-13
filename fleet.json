@@ -339,27 +339,27 @@
     },
     "minimax-m4-low": {
       "backend_id": "minimax-m4",
-      "backend": "qoder-acp",
+      "backend": "minimax-plan",
       "effort": "low"
     },
     "minimax-m4-medium": {
       "backend_id": "minimax-m4",
-      "backend": "qoder-acp",
+      "backend": "minimax-plan",
       "effort": "medium"
     },
     "minimax-m4-high": {
       "backend_id": "minimax-m4",
-      "backend": "qoder-acp",
+      "backend": "minimax-plan",
       "effort": "high"
     },
     "minimax-m4-xhigh": {
       "backend_id": "minimax-m4",
-      "backend": "qoder-acp",
+      "backend": "minimax-plan",
       "effort": "xhigh"
     },
     "minimax-m4-max": {
       "backend_id": "minimax-m4",
-      "backend": "qoder-acp",
+      "backend": "minimax-plan",
       "effort": "max"
     },
     "step-5-off": {
@@ -712,6 +712,46 @@
           "reasoning_effort",
           "temperature",
           "top_p"
+        ],
+        "strip_always": []
+      }
+    },
+    "minimax-plan": {
+      "kind": "passthrough",
+      "enabled": true,
+      "owned_by": "minimax-plan",
+      "max_concurrent": 8,
+      "base_url": "http://127.0.0.1:10830/minimax-plan/v1",
+      "failover_statuses": [
+        401,
+        402,
+        403,
+        429,
+        503
+      ],
+      "failover_error_types": [
+        "permission_error",
+        "credit_exhausted",
+        "payment_required",
+        "rate_limit_error",
+        "authentication_error"
+      ],
+      "failover_message_markers": [
+        "credit",
+        "quota",
+        "payment",
+        "insufficient",
+        "rate limit",
+        "balance"
+      ],
+      "failover_pool": "minimax-plan",
+      "failover_pool_label": "MiniMax M Plan",
+      "api_key_ref": "file:~/.config/opencode/minimax-plan.key",
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {},
+        "adaptive_whitelist": [
+          "reasoning_effort"
         ],
         "strip_always": []
       }
@@ -2195,6 +2235,75 @@
       }
     },
     {
+      "id": "minimax-m4",
+      "backend": "minimax-plan",
+      "name": "MiniMax M4 (M Plan subscription)",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": "high",
+      "context_window": 1000000,
+      "max_tokens": 262144,
+      "input": [
+        "text",
+        "image"
+      ],
+      "images": {
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "verified_at": "2026-12-12"
+        }
+      },
+      "routing": {
+        "algorithm": "weighted-sha256-v1",
+        "enabled": true,
+        "catalog_hash": "f7e523d1785c5191c8e25f686a51eef68bb8b12fe6d77eaabb840090365343c6",
+        "legacy_backend": "minimax-plan",
+        "disabled_backend": "minimax-plan",
+        "routes": [
+          {
+            "route_id": "minimax-plan",
+            "backend": "minimax-plan",
+            "weight": 100,
+            "priority": 10,
+            "max_tokens": 262144,
+            "input": [
+              "text",
+              "image"
+            ]
+          },
+          {
+            "route_id": "qoder-acp",
+            "backend": "qoder-acp",
+            "weight": 0,
+            "priority": 20,
+            "max_tokens": 262144,
+            "input": [
+              "text"
+            ]
+          }
+        ]
+      }
+    },
+    {
       "id": "muse-ember-1.0",
       "backend": "muse",
       "name": "Muse Ember 1.0 (Muse Meta bridge)",
@@ -2761,24 +2870,6 @@
       "default_effort": "medium",
       "context_window": 1000000,
       "max_tokens": 384000,
-      "images": {
-        "status": "unverified"
-      }
-    },
-    {
-      "id": "minimax-m4",
-      "backend": "qoder-acp",
-      "name": "MiniMax M4 (Qoder ACP)",
-      "efforts": [
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max"
-      ],
-      "default_effort": "high",
-      "context_window": 1000000,
-      "max_tokens": 262144,
       "images": {
         "status": "unverified"
       }

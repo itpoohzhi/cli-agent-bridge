@@ -1,0 +1,65 @@
+# Провайдер minimax-plan: MiniMax по собственной подписке M Plan (Subscription Key).
+# Владелец 2026-12-12: Qoder ACP не используем (малые лимиты), MiniMax идёт прямым ключом подписки.
+# Primary выбирается весом 100 и priority 10; qoder-acp (priority 20) остаётся резервом.
+manifest_version: 1
+provider_id: minimax-plan
+kind: passthrough
+enabled: true
+required: false
+priority: 10
+routing: {weight: 100}
+owned_by: minimax-plan
+failover:
+  statuses: [401, 402, 403, 429, 503]
+  error_types: [permission_error, credit_exhausted, payment_required, rate_limit_error, authentication_error]
+  message_markers: [credit, quota, payment, insufficient, 'rate limit', balance]
+  pool: minimax-plan
+  pool_label: 'MiniMax M Plan'
+transport:
+  bridge:
+    base_url: 'http://127.0.0.1:10830/minimax-plan/v1'
+  direct:
+    type: http
+    http:
+      base_url: 'http://127.0.0.1:10830/minimax-plan/v1'
+      path: /chat/completions
+      api_key_ref:
+        fallback_file: ~/.config/opencode/minimax-plan.key
+      stream: true
+      response:
+        field: 'choices[0].message.content'
+allow_base_url:
+- {scheme: http, host: 127.0.0.1, port: 10830, path_prefix: /minimax-plan}
+# Квота подписки M Plan: LLM 200 RPM / 10,000,000 TPM на аккаунт (platform.minimax.io/docs/guides/rate-limits).
+# max_concurrent=8: при p95 ~180 c 8 слотов дают 8/180 = 0.044 rps = 2.67 RPM (НЕ 160 RPM — это не rps).
+# Потолок 200 RPM (3.33 rps) при 8 слотах достижим лишь при средней длительности запроса < 2.4 c (8/3.33).
+# p95 180 c — предварительная оценка, пересчитать по первому живому прогону (Этап 7 onboarding).
+limits: {max_concurrent: 8, quota_group: minimax-plan, timeout_s: 600}
+discovery:
+  method: static
+  static: [minimax-m4]
+family_rule:
+  type: exact_map
+  exact_map:
+    minimax-m4: MiniMax
+models_overrides:
+  minimax-m4:
+    name: MiniMax M4 (M Plan subscription)
+    efforts: [low, medium, high, xhigh, max]
+    default_effort: high
+    context_window: 1000000
+    max_tokens: 262144
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png]
+        efforts_proven: [low, medium, high, xhigh, max]
+        verified_at: '2026-12-12'
+params:
+  effort_field: reasoning_effort
+  adaptive_whitelist: [reasoning_effort]

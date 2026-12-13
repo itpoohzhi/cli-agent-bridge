@@ -1,11 +1,11 @@
 {
-  "compiled_at": "2026-12-11T17:55:11+0300",
+  "compiled_at": "2026-12-13T12:41:39+0300",
   "compiler_version": 1,
-  "fleet_sha256": "9e184e005f2774a1a29187d1045af845dc3b4857ea10841fa1139c0dfb6befbc",
+  "fleet_sha256": "0a211299a367d9e842ccec8d0938e6a6eb0cdecfaf5ce903bc2bec3a68977e92",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
-      "_fleet.yaml": "bcf7e064d83b2df00781d129fcbfb59b580d59206171a69b8b7b1542dc17ad0d",
+      "_fleet.yaml": "884c747c7b042f27f7651328931c464e0285eb60f1445a2e5c853b85a79755b2",
       "agy.yaml": "4a6da491d778255e83718c2960e408bfe1c3de9f63bb3704a7343e4fef3fecff",
       "claude-p-bridge-http.yaml": "6f3bf33fffcb0ad12807103d54767bebff6acde08edcb5b08f093cf076c5ea05",
       "claude-p.yaml": "2750b4b51e153a3d87049a08299388a48f781da630096cd08a5b1219e4d0164a",
@@ -18,6 +18,7 @@
       "deepseek-direct.yaml": "acc2f259ee2b16053286dff1bae3fbcd6ebc036059600b4f78a25a6964528690",
       "droid.yaml": "d2e2381093c695824123749e302d57028a113b7a522d7b29a8cdcc6b1c661e47",
       "gigachat-corp.yaml": "ce7996395c027b2a0bd5ce0d04efcae0843e8ba0b3d93223698124e76d9bfba0",
+      "minimax-plan.yaml": "724ebe72747a9fe288090cc7899a6dbb23f60e664a69249d4c3a132f282aca2e",
       "muse.yaml": "c987867b4126e807cce5cbff7ca76bd7ac6de21a3afe47925498fe91bbb4b155",
       "neuralwatt-flex.yaml": "fc6264b9ff09069f9f9936d2bd364cf313ab5a992562ac048684b55bd692112d",
       "neuralwatt-speed.yaml": "2f9606892d6cd4f4a39ed725cf426fbca6fcf4ed2d4731c4ca47ba2a6e6d4453",
@@ -33,10 +34,10 @@
       "opencode-resident.yaml": "8453a5d1911744e0b15096215fc3dbf9d9415f33d1b948a6d0672e24c29295c7",
       "opencode-zen-muse.yaml": "52531c95fddaca92bebcba28558365315504c76f4a016b78f9a7e8153f9fa4ff",
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
-      "qoder-acp.yaml": "09742c647f173a20bc454e3e2b597af10b760f09c1e0653f1330bb756f059879",
+      "qoder-acp.yaml": "83952c3236570a9321267d31c6e0698d8cfeef85c5330cf8ab99173c551b1ec9",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "cfe741edc7d08558585386fbf322496d7460b580e1beb379e8a941dbe9d97cf6"
+    "manifests_sha256": "bf1141a721b403b5dd3d915fa53204d80f6b37406a61579aa739b6a3096d4704"
   },
   "models": {
     "beam-free": {
@@ -526,15 +527,19 @@
       "status": "quarantine"
     },
     "minimax-m4": {
-      "alternates": [],
+      "alternates": [
+        {
+          "provider": "qoder-acp"
+        }
+      ],
       "efforts_proven": [],
       "family": "MiniMax",
       "family_source": "exact_map",
       "history": [],
       "in_fleet": true,
-      "provider": "qoder-acp",
+      "provider": "minimax-plan",
       "quorum_eligible": false,
-      "quota_group": "qoder",
+      "quota_group": "minimax-plan",
       "status": "quarantine"
     },
     "muse-ember-1.0": {
@@ -1037,6 +1042,36 @@
       "max_concurrent": 10,
       "quota_group": "gigachat-corp",
       "timeout_s": 1800
+    },
+    "minimax-plan": {
+      "allow_base_url": [
+        {
+          "host": "127.0.0.1",
+          "path_prefix": "/minimax-plan",
+          "port": 10830,
+          "scheme": "http"
+        }
+      ],
+      "bridge": true,
+      "direct": {
+        "http": {
+          "api_key_ref": {
+            "fallback_file": "~/.config/opencode/minimax-plan.key"
+          },
+          "base_url": "http://127.0.0.1:10830/minimax-plan/v1",
+          "path": "/chat/completions",
+          "response": {
+            "field": "choices[0].message.content"
+          },
+          "stream": true
+        },
+        "type": "http"
+      },
+      "enabled": true,
+      "kind": "passthrough",
+      "max_concurrent": 8,
+      "quota_group": "minimax-plan",
+      "timeout_s": 600
     },
     "muse": {
       "allow_base_url": [],

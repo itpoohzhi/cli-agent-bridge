@@ -9,7 +9,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any, Final
+from typing import Any, Final, cast
 
 import pytest
 
@@ -245,7 +245,7 @@ def test_sse_runner_finish_prefers_tool_calls_on_cap_cutoff() -> None:
         emit=lambda chunk: emitted.append(chunk) or True, commit=lambda: True,
         chunk=lambda d, f=None, **kw: json.dumps({"finish": f, **kw}),
         flush_compaction_guard=lambda: True, tool_turn=tool_turn)
-    runner = object.__new__(_SseBodyRunner)
+    runner: Any = object.__new__(_SseBodyRunner)
     runner.s = session
     runner.finish({"state": "done", "rc": 0, "conversation_id": CID, "usage": {}})
     frames = [json.loads(x) for x in emitted if isinstance(x, str) and x.startswith("{")]
@@ -268,8 +268,8 @@ def test_json_serve_strips_compaction_markers() -> None:
     ctx = {"model": "m", "messages": [], "stream": False, "req_id": "req-1",
            "client_retry_budget": 0, "stream_resilience_enabled": False, "tools": [],
            "emulate_tools": False, "stream_committed": False}
-    handler._serve_json(ctx)
+    cast(Any, handler)._serve_json(ctx)
     assert sent and isinstance(sent[0][1], dict)
-    content = sent[0][1]["choices"][0]["message"]["content"]
+    content = cast(Any, sent[0][1])["choices"][0]["message"]["content"]
     assert "[Compaction checkpoint" not in content and content.strip() == "Чистый ответ"
 

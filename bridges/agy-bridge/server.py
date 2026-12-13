@@ -7126,7 +7126,7 @@ class Handler(BaseHTTPRequestHandler):
                         _cid_release(str(ctx["conversation_id"]), str(ctx.get("turn_id") or ""))
                         ctx["hot_resumed"], ctx["conversation_id"] = False, ""
                         ctx["prompt"] = resolve_ctx_prompt(ctx, "full_prompt")
-                    record_effort_rejection(str(model), str(effort))
+                    record_effort_rejection(str(model), str(effort), catalog_scope=_catalog_scope())
                     from agy_runtime.effort_reject_fallback import build_effort_telemetry as _eff_tel
 
                     ctx["effort_telemetry"] = _eff_tel(

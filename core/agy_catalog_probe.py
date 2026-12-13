@@ -14,6 +14,7 @@ from typing import Literal
 
 from core.agy_anthropic_gate import parse_agy_models_output
 from core.agy_models_stream_runner import default_agy_models_runner
+from core.capability_cache_policy import is_catalog_observation_stale
 
 EFFORT_SUFFIXES: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 _ENV_PREFIX = "AGY_LIVE_CATALOG_"
@@ -55,7 +56,7 @@ class CatalogObservation:
 
 def _num(env: Mapping[str, str], name: str, default: float, *, strict: bool = False) -> float:
     try:
-        value = float(env.get(_ENV_PREFIX + name, default))
+        value = float(env.get("AGY_CATALOG_" + name, env.get(_ENV_PREFIX + name, default)))
     except ValueError:
         return default
     return value if math.isfinite(value) and (value > 0 or (not strict and value == 0)) else default
@@ -77,24 +78,26 @@ class CatalogProbeConfig:
     max_output_bytes: int = 1048576
     max_scopes: int = 64
     background_refresh: bool = False
+    stale_grace_s: float = 15.0
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None, *, default_bg: bool = False) -> CatalogProbeConfig:
-        """Read AGY_LIVE_CATALOG_* variables; invalid values keep defaults."""
+        """Read catalog settings; AGY_CATALOG_* overrides legacy aliases."""
         env = os.environ if environ is None else environ
         d = cls()
         return cls(
-            positive_ttl_s=_num(env, "TTL_S", d.positive_ttl_s, strict=True),
-            negative_ttl_s=_num(env, "NEGATIVE_TTL_S", d.negative_ttl_s),
-            error_ttl_s=_num(env, "ERROR_TTL_S", d.error_ttl_s),
-            runner_timeout_s=_num(env, "RUNNER_TIMEOUT_S", d.runner_timeout_s, strict=True),
-            background_refresh=_flag(env, default_bg),
-        )
+            positive_ttl_s=_num(env, "TTL_S", d.positive_ttl_s, strict=True), negative_ttl_s=_num(env, "NEGATIVE_TTL_S", d.negative_ttl_s),
+            error_ttl_s=_num(env, "ERROR_TTL_S", d.error_ttl_s), circuit_threshold=max(1, int(_num(env, "CIRCUIT_THRESHOLD", d.circuit_threshold, strict=True))),
+            circuit_cooldown_s=_num(env, "CIRCUIT_COOLDOWN_S", d.circuit_cooldown_s), runner_timeout_s=_num(env, "RUNNER_TIMEOUT_S", d.runner_timeout_s, strict=True),
+            wait_timeout_s=_num(env, "WAIT_TIMEOUT_S", d.wait_timeout_s), max_output_bytes=max(1, int(_num(env, "MAX_OUTPUT_BYTES", d.max_output_bytes, strict=True))),
+            max_scopes=max(1, int(_num(env, "MAX_SCOPES", d.max_scopes, strict=True))), background_refresh=_flag(env, default_bg),
+            stale_grace_s=_num(env, "STALE_GRACE_S", d.stale_grace_s))
 
 
 @dataclass(slots=True)
 class _ScopeState:
     observation: CatalogObservation | None = None
+    last_good: CatalogObservation | None = None
     failures: int = 0
     open_until: float = 0.0
     inflight: bool = False
@@ -118,12 +121,7 @@ class AgyCatalogProbe:
     _states: OrderedDict[CatalogScope, _ScopeState]
     _threads: set[threading.Thread]
 
-    def __init__(
-        self,
-        runner: Callable[[CatalogScope, float, int], tuple[int, str]] | None = None,
-        clock: Callable[[], float] = time.monotonic,
-        config: CatalogProbeConfig | None = None,
-    ) -> None:
+    def __init__(self, runner: Callable[[CatalogScope, float, int], tuple[int, str]] | None = None, clock: Callable[[], float] = time.monotonic, config: CatalogProbeConfig | None = None) -> None:
         self._runner = runner if runner is not None else _default_runner
         self._clock = clock
         self._config = config if config is not None else CatalogProbeConfig()
@@ -154,6 +152,18 @@ class AgyCatalogProbe:
             state.inflight = True
         return self._refresh(scope, state)
 
+    def get_stale_observation(self, scope: CatalogScope) -> CatalogObservation | None:
+        """Return the last successful view only while its grace window is valid."""
+        with self._condition:
+            state = self._states.get(scope)
+            obs = state.last_good if state is not None else None
+            if obs is None:
+                return None
+            expired, within_grace = is_catalog_observation_stale(obs.observed_at, self._clock(), self._config.positive_ttl_s, self._config.stale_grace_s)
+            if expired and not within_grace:
+                return None
+            return self._unavailable(obs, "stale_while_revalidate")
+
     def warm_up(self, scope: CatalogScope) -> bool:
         """Start a non-blocking background refresh; True if one was started."""
         return self._background(scope)[1]
@@ -163,9 +173,7 @@ class AgyCatalogProbe:
         with self._condition:
             self._closed = True
             threads = tuple(self._threads)
-        deadline = time.monotonic() + (
-            self._config.wait_timeout_s if timeout_s is None else timeout_s
-        )
+        deadline = time.monotonic() + (self._config.wait_timeout_s if timeout_s is None else timeout_s)
         for thread in threads:
             thread.join(max(0.0, deadline - time.monotonic()))
 
@@ -179,7 +187,12 @@ class AgyCatalogProbe:
             if ready is not None:
                 return ready, False
             started = self._start_refresh(scope, state)
-            return state.observation or self._unavailable(None, "warming_up"), started
+            obs = state.observation
+            if obs is not None and obs.status == "ok":
+                expired, within_grace = is_catalog_observation_stale(obs.observed_at, self._clock(), self._config.positive_ttl_s, self._config.stale_grace_s)
+                if expired and not within_grace:
+                    obs = self._unavailable(obs, "catalog_expired")
+            return obs or self._unavailable(None, "warming_up"), started
 
     def _start_refresh(self, scope: CatalogScope, state: _ScopeState) -> bool:
         if self._closed or state.inflight:
@@ -274,6 +287,7 @@ class AgyCatalogProbe:
     def _record(self, state: _ScopeState, observation: CatalogObservation) -> None:
         state.observation = observation
         if observation.status == "ok":
+            state.last_good = observation
             state.failures, state.open_until = 0, 0.0
             return
         state.failures += 1

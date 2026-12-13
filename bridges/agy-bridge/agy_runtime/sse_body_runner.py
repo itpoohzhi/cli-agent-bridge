@@ -21,6 +21,7 @@ from agy_runtime.loss_receipt_context import usage_chunk_due
 from core.stream_resilience_policy import can_safely_replay_turn, is_present, is_uncommitted_step
 from core.stream_resilience_runtime import MidstreamReplayOrchestrator
 from core.runtime_env import flag_enabled
+from core.sse_terminal_contract import terminal_contract_enabled
 from agy_runtime.stream_delivery_fsm import DeliveryEvent, DeliveryEventKind, TurnSummaryMetrics, can_retry_after_failure, canonical_trace_key, format_turn_summary, initial_delivery_state, mark_sent, next_retry_epoch, step_delivery
 _attempt_scope = threading.local()
 def current_attempt_index() -> int:
@@ -203,6 +204,11 @@ class _SseBodyRunner:
         self._log_final(out)
         return out
     def _outcome(self, out: dict[str, Any]) -> dict[str, Any]:
+        if getattr(self.s, "terminal_reason", None) is not None and not self.s.disconnected:
+            return dict(out, state=self.s.terminal_reason.value.lower(), rc=1, err=self.s.terminal_reason.value)
+        if terminal_contract_enabled() and not self.s.coordinator.wire_limit_exceeded and (self.s.disconnected or self.s.coordinator.cancelled or out.get("state") in ("client_gone", "client_disconnected")):
+            self.s.mark_client_disconnected()
+            return dict(out, state="client_gone", rc=1)
         runtime = getattr(self, "_activity_runtime", None)
         if is_present(runtime):
             success = {("done", 0, True): True}.get((out.get("state"), out.get("rc"), any((out.get("text"), out.get("reasoning")))), False)
@@ -280,6 +286,9 @@ class _SseBodyRunner:
                     self._pending_traces.clear()
         else:
             out = self.attempt(0, self.replay.attempt_budget_s(0) if s.config.flag_enabled("sliding_activity_window_enabled") else s.config.first_event_timeout_s)
+        if getattr(s, "terminal_reason", None) is not None and not s.disconnected:
+            out = self._outcome(out)
+            proceed = False
         if proceed:
             if any((self.cancelled(), dict(client_gone=True).get(str(out.get("state")), False))):
                 s.hooks[1]("client gone mid-stream, child killed")
@@ -322,6 +331,11 @@ class _SseBodyRunner:
             _ = finalize_deferred_explicit_turn(s.ctx.get("explicit_adapter"), s.ctx.get("explicit_state"), out, tool_turn=s.tool_turn, err=err if is_present(err) and bool(err) else (None if proceed else "aborted"), commit_act=str(s.ctx.get("explicit_commit_act") or "abort") if proceed else "abort", cid_re=s.ctx.get("explicit_cid_re") or s.ctx.get("cid_re"))
         if not is_present(err) and proceed and callable(reg := s.ctx.get("register_post_turn")):
             reg(out)
+        from core.continuity_index_adapter import honest_termination_v2_enabled
+        if honest_termination_v2_enabled() and getattr(self.delivery_fsm, 'wire_committed', False) and not proceed:
+            payload = err if is_present(err) and bool(err) else {'error': 'honest_stream_termination', 'reason': 'proceed_false_after_http200'}
+            _ = self.s.emit(self.s.error_chunk(payload, self.error_usage(out)))
+            _ = self.s.emit('data: [DONE]\n\n')
         if proceed:
             self._finish_response(out, err, reason)
     def _finish_response(self, out: dict[str, Any], err: Any, reason: str) -> None:
