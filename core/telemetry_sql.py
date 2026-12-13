@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import math
-import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from core import defaults as D
+from core.telemetry_quality import coerce_ts_epoch, redact_sensitive_text
 from core.telemetry_util import as_float, as_int, as_str, first_truthy, value_or_else
 from core.usage_schema import USAGE_LOG_FIELDS, resolve_usage_log_source_value
 
@@ -28,6 +28,12 @@ SCHEMA = (
 COLUMNS: tuple[tuple[str, str], ...] = tuple((n, t) for n, t in (part.split() for part in SCHEMA.split(", ")))
 NAMES = tuple(name for name, _ in COLUMNS)
 INSERT_SQL = f"INSERT INTO bridge_requests ({', '.join(NAMES)}) VALUES ({', '.join('?' * len(NAMES))})"
+INGESTED_HASHES_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS telemetry_ingested_hashes ("
+    "source_id TEXT NOT NULL, event_id TEXT NOT NULL, payload_hash TEXT NOT NULL, "
+    "ingested_ts DOUBLE NOT NULL, segment_uid TEXT DEFAULT '', "
+    "PRIMARY KEY (source_id, event_id))"
+)
 MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("reasoning_tokens", "INTEGER"),
     ("usage_present", "BOOLEAN"),
@@ -115,20 +121,6 @@ def select_aggregates(names: Sequence[str]) -> str:
 
 
 _COERCE: dict[str, Callable[[Any], Any]] = {"VARCHAR": str, "INTEGER": int, "BIGINT": int, "DOUBLE": float, "BOOLEAN": bool}
-_MASK = "[REDACTED]"
-# Порядок важен: многословные заголовки и схемы Bearer/Basic раньше «ключ=значение», чтобы не остался хвост токена.
-_REDACT: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?i)\b(?:authorization|proxy-authorization)\s*[:=]\s*(?:bearer|basic|token|digest)\s+[^\s,;\"'}]+"), _MASK),
-    (re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._\-+/~=]+"), _MASK),
-    (re.compile(r"(?i)([a-z][a-z0-9+.\-]*://)[^/\s:@\"']+:[^@\s/\"']+@"), r"\1" + _MASK + "@"),
-    (re.compile(
-        r"\b(?:sk-[A-Za-z0-9_.\-]{6,}|sk_live_[A-Za-z0-9_\-]{6,}|rk-[A-Za-z0-9_\-]{6,}|AIza[0-9A-Za-z_\-]{8,}"
-        r"|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_\-]{6,}|AKIA[0-9A-Z]{12,}"
-        r"|xox[baprs]-[A-Za-z0-9\-]{6,})"), _MASK),
-    (re.compile(
-        r"(?i)[\"']?(?:api[_-]?key|token|secret|password|passwd|pwd|authorization|client_secret|key)[\"']?\s*[:=]\s*"
-        r"(?:[\"'][^\"']*(?:[\"']|$)|[^\s,;\"'}]+)"), _MASK),
-)
 _GETTERS = {bool: D.get_env_bool, int: D.get_env_int, float: D.get_env_float, str: D.get_env_str}
 
 
@@ -179,10 +171,8 @@ def _redacted(value: str, max_len: int | None, scan_len: int | None) -> str:
             lambda: scan_bound(limit, as_int(opt("redact_scan_factor", {})), as_int(opt("redact_scan_min", {}))),
         ),
     )
-    text = value[:bound]
-    for pattern, replacement in _REDACT:
-        text = pattern.sub(replacement, text)
-    return text[:limit]
+    cleaned, _ = redact_sensitive_text(value[:bound])
+    return cleaned[:limit]
 
 
 _RULES: tuple[tuple[tuple[type, ...], Callable[[Any, int | None, int | None], Any]], ...] = (
@@ -214,22 +204,20 @@ def classify_caller(
     return {"subagent_id": sid, "subagent_role": role, "client_kind": "subagent" if sid else "interactive"}
 
 
-def make_row(event: Mapping[str, Any], max_len: int | None = None, scan_len: int | None = None) -> tuple:
+def make_row(event: Mapping[str, Any], max_len: int | None = None, scan_len: int | None = None) -> tuple[Any, ...]:
     """Событие -> кортеж по COLUMNS; только allowlist-скаляры, типы приводятся, мусор -> None."""
     vals: dict[str, Any] = {name: sanitize_scalar(event.get(name), max_len, scan_len) for name in NAMES}
     vals.update(classify_caller(event.get("subagent_id"), event.get("subagent_role"), max_len, scan_len))
-    stamp = as_float(event.get("ts_epoch"), math.nan)
-    ts = stamp if math.isfinite(stamp) else time.time()
+    raw_ts = event.get("ts_epoch")
+    stamp = math.nan if isinstance(raw_ts, bool) else as_float(raw_ts, math.nan)
+    ts, _ = coerce_ts_epoch(stamp, as_str(vals["ts_iso"]), fallback_epoch=time.time())
     vals["ts_epoch"], vals["ts_iso"] = ts, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
     vals["request_id"] = as_str(vals["request_id"])
     vals["auth_mode"] = first_truthy(vals["auth_mode"], "none")
     present = vals["usage_present"]
     vals["usage_present"] = None if present is None else bool(present)
-    vals["usage_source"] = first_truthy(vals["usage_source"], None)
-    vals["usage_missing_reason"] = first_truthy(vals["usage_missing_reason"], None)
-    vals["effort"] = first_truthy(vals["effort"], None)
-    vals["account_id"] = first_truthy(vals["account_id"], None)
-    vals["plan"] = first_truthy(vals["plan"], None)
+    for key in ("usage_source", "usage_missing_reason", "effort", "account_id", "plan"):
+        vals[key] = first_truthy(vals[key], None)
     return tuple(_coerce(typ, vals[name]) for name, typ in COLUMNS)
 
 

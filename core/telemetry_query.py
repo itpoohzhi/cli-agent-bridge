@@ -1,4 +1,4 @@
-"""Чтение телеметрии: снимок агрегатов /v1/telemetry поверх соединения стора (общий замок с writer)."""
+"""Чтение телеметрии: SQL-агрегаты и lock-free O(1) срез наблюдаемости из MetricsSnapshot."""
 
 from __future__ import annotations
 
@@ -7,8 +7,10 @@ import queue
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import asdict
 from typing import Any
 
+from core.telemetry_contracts import MetricsSnapshot, SnapshotProvider
 from core.telemetry_flow import build_architecture_flow
 from core.telemetry_sql import (
     BACKEND_COLS,
@@ -46,7 +48,7 @@ ANOMALY_CANDIDATES_SQL = (
 
 
 class TelemetryReader:
-    """Общее состояние стора (очередь, замки, счётчики) и чтение снимка; ensure_open() даёт RequestTelemetryStore."""
+    """Состояние стора, SQL-агрегаты и неизменяемый снимок runtime-метрик без I/O на HTTP-потоке."""
 
     def __init__(self, db_path: str | None, cfg: Mapping[str, Any]) -> None:
         self._c: dict[str, Any] = {key: opt(key, cfg) for key in CONFIG_KEYS}
@@ -58,9 +60,21 @@ class TelemetryReader:
         self._split_store = False
         self.recent_limit = as_int(self._c["recent_limit"])
         self.engine, self.db_path = "disabled", str(first_truthy(db_path, opt("db_path", cfg)))
+        self._snapshot_provider: SnapshotProvider | None = None
+        self._runtime_metrics = MetricsSnapshot()
 
     def ensure_open(self) -> bool:
         raise NotImplementedError
+
+    def set_snapshot_provider(self, provider: SnapshotProvider) -> None:
+        """Подключить внешний поставщик неизменяемых runtime-метрик."""
+        self._snapshot_provider = provider
+
+    def runtime_snapshot(self) -> MetricsSnapshot:
+        """O(1)-снимок без обращения к SQLite/спулу; провайдер обязан только читать память."""
+        if self._snapshot_provider is not None:
+            return self._snapshot_provider.get_snapshot()
+        return self._runtime_metrics
 
     def usage_log_status(self) -> dict[str, Any]:
         """Снимок состояния ротационного usage-лога (в базовом reader отключён)."""
@@ -111,10 +125,11 @@ class TelemetryReader:
             f"GROUP BY {keys} ORDER BY requests DESC, {keys} LIMIT ?", list(bounds), rate)
 
     def get_telemetry_payload(self, window_hours: float = 24.0, limit: int = 100) -> dict[str, Any]:
-        """Агрегаты за окно: summary, by_model/backend/client/hour/day/role, recent_requests, flow."""
+        """SQL-агрегаты плюс полный совместимый lock-free срез runtime из MetricsSnapshot."""
         live = self.ensure_open()
         with self._stat_lock:
             stats = dict(self._stats)
+        snapshot = self.runtime_snapshot()
         usage_log = self.usage_log_status()
         payload: dict[str, Any] = {
             "enabled": live, "disabled": not live or self.engine == "disabled",
@@ -122,15 +137,18 @@ class TelemetryReader:
             "window_hours": self._window(window_hours), "generated_at": time.time(),
             "dropped_events": stats["dropped_events"], "prune_errors": stats["prune_errors"],
             "usage_log_errors": stats["usage_log_errors"] + as_int(usage_log.get("usage_log_errors")),
-            "queue_size": self._queue.qsize(), "spool_status": self.spool_status(),
+            "queue_size": self._queue.qsize(), "spool_status": _spool_payload(self.spool_status(), snapshot),
             "summary": {**add_aliases(dict.fromkeys([*SUMMARY_COLS, "ok_rate_pct"], 0)), "cache_hit_pct": 0.0},
             "by_model": [], "by_backend": [], "by_client": [], "by_hour": [],
             "by_day": [], "by_role": [], "recent_requests": [],
             "prompt_anomalies": [], "anomalies_candidates_truncated": False, "usage_log": usage_log,
+            **_runtime_payload(snapshot),
         }
         since = payload["generated_at"] - payload["window_hours"] * 3600.0
-        with self._db_lock:  # F-006/F-021: один атомарный снимок — весь SQL в одном захвате db_lock
-            raw = self._fill(since, self._limit(limit)) if all((live, self._ready)) else None
+        raw = None
+        if all((live, self._ready)):
+            with self._db_lock:  # F-006/F-021: один атомарный снимок — весь SQL в одном захвате db_lock
+                raw = self._fill(since, self._limit(limit)) if all((live, self._ready)) else None
         if raw is not None:  # Python-обработка (enrich/аномалии/flow) строго снаружи db_lock
             self._postprocess(payload, raw)
         payload["summary"]["dropped_events"] = stats["dropped_events"]  # KPI «движок БД» в UI читает summary
@@ -198,3 +216,29 @@ class TelemetryReader:
     def _limit(self, limit: int) -> int:
         """Лимит строк recent, зажатый в [1, limit_max]; мусор -> recent_limit."""
         return max(1, min(as_int(self._c["limit_max"]), as_int(limit, self.recent_limit)))
+
+
+def _runtime_payload(snapshot: MetricsSnapshot) -> dict[str, Any]:
+    """Оперативные поля плоским срезом; только память, без файлов/BD/блокировок."""
+    return {
+        "spool_lag_bytes": snapshot.spool_lag_bytes,
+        "rows_per_flush": snapshot.rows_per_flush,
+        "db_backend_configured": snapshot.db_backend_configured,
+        "db_backend_effective": snapshot.db_backend_effective,
+        "db_fallback_used": snapshot.db_fallback_used,
+        "db_fallback_reason": snapshot.db_fallback_reason,
+        "sink_states": dict(snapshot.sink_states),
+        "sink_overflow_counts": dict(snapshot.sink_overflow_counts),
+        "quality_audit": asdict(snapshot.quality),
+        "session_index": asdict(snapshot.session_index),
+    }
+
+
+def _spool_payload(self_spool: Mapping[str, Any], snapshot: MetricsSnapshot) -> dict[str, Any]:
+    """Обратная совместимость spool_status: live-счетчики плюс lag из runtime snapshot."""
+    spool = dict(self_spool)
+    lag = snapshot.spool_lag_bytes
+    if lag > as_int(spool.get("spool_lag_bytes")):
+        spool["spool_lag_bytes"] = lag
+        spool["enabled"] = bool(spool.get("enabled") or lag > 0)
+    return spool
