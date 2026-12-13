@@ -124,6 +124,9 @@ class LosslessDeliveryChannel:
             return self._result
 
 
+MAX_INFLIGHT_LIVENESS_PROBES = 4
+_PROBE_SLOTS = threading.BoundedSemaphore(MAX_INFLIGHT_LIVENESS_PROBES)
+
 class _BoundedLivenessProbe:
     def __init__(self, probe_fn, stop_event):
         self._probe_fn, self._stop = probe_fn, stop_event
@@ -132,30 +135,38 @@ class _BoundedLivenessProbe:
         self._latest: float | None = None
         self._has_result = False
         self._watermark: float | None = None
-
     @staticmethod
     def _valid_progress(val) -> float | None:
         if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
             return float(val)
         return None
-
     def kick(self) -> None:
         with self._lock:
             if self._inflight:
                 return
-            self._inflight = True
+            slots = _PROBE_SLOTS
             self._done.clear()
-            threading.Thread(target=self._collect, daemon=True).start()
-
-    def _collect(self) -> None:
+            if not slots.acquire(blocking=False):
+                return
+            self._inflight = True
+            try:
+                threading.Thread(target=self._collect, args=(slots,), daemon=True).start()
+            except Exception:
+                self._inflight = False
+                slots.release()
+    def _collect(self, slots) -> None:
         try:
-            val = self._valid_progress(self._probe_fn())
-        except Exception:
-            val = None
-        with self._lock:
-            self._latest, self._has_result = val, True
-            self._inflight = False
-            self._done.set()
+            try:
+                val = self._valid_progress(self._probe_fn())
+            except Exception:
+                val = None
+            with self._lock:
+                self._latest, self._has_result = val, True
+        finally:
+            with self._lock:
+                self._inflight = False
+                self._done.set()
+            slots.release()
 
     def capture_baseline(self, budget_s: float) -> None:
         self.kick()

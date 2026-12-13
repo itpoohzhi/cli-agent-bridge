@@ -351,6 +351,100 @@ def test_stop_during_inflight_probe_suppresses_on_timeout(monkeypatch):
         wd.stop()
 
 
+def test_process_wide_probe_cap_bounds_threads_across_watchdogs(monkeypatch):
+    import threading
+    import time
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "bridges/agy-bridge"))
+    sync_mod = _require("agy_runtime.lossless_delivery_sync", "FinalTurnIdleWatchdog")
+    slots = threading.BoundedSemaphore(2)
+    monkeypatch.setattr(sync_mod, "_PROBE_SLOTS", slots)
+    block = threading.Event()
+    entered, exited, fired = [], [], []
+    lock = threading.Lock()
+    completed = threading.Event()
+    barrier = threading.Barrier(7)
+
+    def probe():
+        with lock:
+            entered.append(1)
+        block.wait(2.0)
+        with lock:
+            exited.append(1)
+        return 1.0
+
+    def record_timeout(index):
+        with lock:
+            fired.append(index)
+            if len(fired) == 6:
+                completed.set()
+
+    watchdogs = [
+        sync_mod.FinalTurnIdleWatchdog(
+            idle_timeout_s=0.04, max_total_s=0.09,
+            on_timeout=lambda *args, index=index: record_timeout(index),
+            liveness_probe=probe,
+        )
+        for index in range(6)
+    ]
+
+    def start_watchdog(watchdog):
+        barrier.wait(timeout=0.5)
+        watchdog.start()
+
+    starters = [threading.Thread(target=start_watchdog, args=(wd,)) for wd in watchdogs]
+    try:
+        for starter in starters:
+            starter.start()
+        started = time.monotonic()
+        barrier.wait(timeout=0.5)
+        assert completed.wait(max(0.0, 0.8 - (time.monotonic() - started)))
+        assert time.monotonic() - started < 0.8
+        assert not block.is_set()
+        for starter in starters:
+            starter.join(timeout=0.2)
+            assert not starter.is_alive()
+        for wd in watchdogs:
+            wd.stop()
+        with lock:
+            assert sorted(fired) == list(range(6))
+            assert 0 < len(entered) <= 2
+        assert all(wd.fire_count == 1 for wd in watchdogs)
+    finally:
+        block.set()
+        for starter in starters:
+            if starter.ident is not None:
+                starter.join(timeout=0.5)
+        for wd in watchdogs:
+            wd.stop()
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            with lock:
+                finished = len(exited) == len(entered)
+            if finished:
+                break
+            time.sleep(0.001)
+        with lock:
+            assert len(exited) == len(entered)
+        # Joining collectors ensures their finally blocks have released the slots.
+        acquired = []
+        try:
+            for _ in range(2):
+                remaining = max(0.0, deadline - time.monotonic())
+                assert slots.acquire(timeout=remaining)
+                acquired.append(True)
+            for _ in acquired:
+                slots.release()
+            acquired.clear()
+            for _ in range(2):
+                assert slots.acquire(blocking=False)
+                acquired.append(True)
+        finally:
+            for _ in acquired:
+                slots.release()
+
+
 def test_sqlite_progress_probe_composite_liveness(monkeypatch):
     monkeypatch.setenv("AGY_HONEST_TERMINATION_V2", "1")
     fsm = _require("core.stream_termination_fsm", "is_stream_alive")
