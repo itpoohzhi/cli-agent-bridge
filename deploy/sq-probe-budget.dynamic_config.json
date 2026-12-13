@@ -4,8 +4,8 @@
   "config_key": "probe_deadline_s",
   "env_alias": "BRIDGE_SQ_PROBE_DEADLINE_S",
   "rollback_value": 5.0,
-  "derivation": "ceil(1.5 * 29.90s) = 45.0s vs observed_max=37.10s (+7.90s margin)",
-  "notes": "Выведено из измеренных квантилей проб (n=275, p50=5.10s, max=37.10s): прежнее значение 5.0s < p50 вызывало >50% ложных обрывов. Интервалы карантина (300.0s) и лимит параллельных проб (8) сохраняются; ticker_join_timeout_s автоматически пересчитывается до 47.0s.",
+  "derivation": "ceil(1.5 * p99=29.90s) = 45.0s; live AGY probes n=275: p50=5.10s, p95=16.40s, p99=29.90s, max=37.10s. Factor 1.5 adds headroom above p99 and observed max (+7.90s margin)",
+  "notes": "Выведено из живых проб AGY (n=275, p50=5.10s, p95=16.40s, p99=29.90s, max=37.10s). Коэффициент 1.5 выбран для запаса поверх p99=29.90s и наблюдаемого максимума: 45.0s - 37.10s = +7.90s margin; прежнее значение 5.0s < p50 вызывало >50% ложных обрывов. Интервалы карантина (300.0s) и лимит параллельных проб (8) сохраняются; ticker_join_timeout_s автоматически пересчитывается до 47.0s.",
   "rollback_target": ":9882",
   "rollback_steps": [
     "Для горячего отката на :9882 установить в активном dynamic config JSON ключ \"BRIDGE_SQ_PROBE_DEADLINE_S\": 5.0 (перезапуск процесса не требуется).",
