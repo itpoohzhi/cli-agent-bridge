@@ -27,6 +27,7 @@ ZC = "Zero-Canon"
 NEURALWATT_URL = "http://127.0.0.1:10830/neuralwatt/v1"
 GO_URL = "http://127.0.0.1:10830/go/v1"
 STEPFUN_URL = "http://127.0.0.1:10830/step-plan/v1"
+MINIMAX_URL = "http://127.0.0.1:10830/minimax-plan/v1"
 ALLOWED: tuple[tuple[str, str], ...] = (
     ("neuralwatt", NEURALWATT_URL),
     ("neuralwatt-flex", NEURALWATT_URL),
@@ -34,6 +35,7 @@ ALLOWED: tuple[tuple[str, str], ...] = (
     ("opencode-go-claude", GO_URL),
     ("opencode-go-step", GO_URL),
     ("stepfun-plan", STEPFUN_URL),
+    ("minimax-plan", MINIMAX_URL),
 )
 BACKEND_URLS: dict[str, str] = dict(ALLOWED)
 
