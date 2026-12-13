@@ -1,0 +1,185 @@
+"""AC-тесты изолированного индексатора сессий W08."""
+
+from __future__ import annotations
+
+import io
+import json
+import sqlite3
+import stat
+import threading
+import time
+from pathlib import Path
+from typing import BinaryIO
+
+from core.session_index import SessionIndexStore, SessionIndexWorker
+from core.telemetry_config import TelemetryRuntimeConfig
+
+CANARY_PROMPT = "CANARY_PROMPT"
+CANARY_SECRET = "sk-CANARY"
+CANARY_OUTSIDE = "CANARY_OUTSIDE"
+PAYLOAD = (
+    json.dumps(
+        {
+            "session_id": "session-1",
+            "ts_epoch": 100.0,
+            "is_error": True,
+            "message": {"role": "user", "content": CANARY_PROMPT},
+            "apiKey": CANARY_SECRET,
+        }
+    )
+    + "\n"
+).encode()
+
+
+def make_cfg(tmp_path: Path, *, enabled: bool = True) -> TelemetryRuntimeConfig:
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    return TelemetryRuntimeConfig(
+        session_index_enabled=enabled,
+        sessions_dir=str(sessions),
+        session_index_db_path=str(tmp_path / "index" / "session_index.sqlite3"),
+        session_index_interval_s=0.01,
+    )
+
+
+def write_session(root: Path, name: str = "session.jsonl", data: bytes = PAYLOAD) -> Path:
+    path = root / name
+    path.write_bytes(data)
+    return path
+
+
+def dump_db(path: str | Path) -> str:
+    conn = sqlite3.connect(path)
+    try:
+        return "\n".join(conn.iterdump())
+    finally:
+        conn.close()
+
+
+def rows(db_path: str | Path) -> list[tuple[str, ...]]:
+    conn = sqlite3.connect(db_path)
+    try:
+        return [tuple(row) for row in conn.execute("SELECT * FROM sessions_meta")]
+    finally:
+        conn.close()
+
+
+class CountingDecompressor:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self, raw: BinaryIO) -> BinaryIO:
+        self.calls += 1
+        raw.read()
+        return io.BytesIO(PAYLOAD)
+
+
+class BlockingDecompressor:
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def __call__(self, raw: BinaryIO) -> BinaryIO:
+        raw.read()
+        self.entered.set()
+        if not self.release.wait(timeout=2.0):
+            raise TimeoutError("test decompressor was not released")
+        return io.BytesIO(PAYLOAD)
+
+
+def test_threat01_symlink_escape_is_rejected(tmp_path: Path) -> None:
+    """THREAT-01: внешний файл не читается и не попадает в SQLite."""
+    cfg = make_cfg(tmp_path)
+    outside = write_session(tmp_path, "outside.jsonl", CANARY_OUTSIDE.encode())
+    (Path(cfg.sessions_dir) / "escape.jsonl").symlink_to(outside)
+    store = SessionIndexStore(cfg)
+    try:
+        summary = store.scan_once()
+        assert summary.symlink_rejected >= 1
+        assert summary.indexed_sessions == 0
+        assert CANARY_OUTSIDE not in dump_db(store.db_path)
+        assert rows(store.db_path) == []
+    finally:
+        store.close()
+
+
+def test_clm05_sqlite_contains_only_aggregate_metadata(tmp_path: Path) -> None:
+    """CLM-05: дамп БД не содержит промптов, API-ключей и текста диалога."""
+    cfg = make_cfg(tmp_path)
+    write_session(Path(cfg.sessions_dir))
+    store = SessionIndexStore(cfg)
+    try:
+        store.scan_once()
+        dump = dump_db(store.db_path)
+        assert CANARY_PROMPT not in dump
+        assert CANARY_SECRET not in dump
+        assert "message" not in dump
+        assert "apiKey" not in dump
+        assert rows(store.db_path)[0][1:3] == ("session-1", len(PAYLOAD))
+    finally:
+        store.close()
+
+
+def test_incremental_scan_skips_unchanged_without_decompression(tmp_path: Path) -> None:
+    """Инкрементальный пропуск: второй scan не вызывает декомпрессор."""
+    cfg = make_cfg(tmp_path)
+    write_session(Path(cfg.sessions_dir), "session.jsonl.zst", b"compressed-placeholder")
+    decompressor = CountingDecompressor()
+    store = SessionIndexStore(cfg, decompressor=decompressor)
+    try:
+        store.scan_once()
+        summary = store.scan_once()
+        assert decompressor.calls == 1
+        assert summary.skipped_unchanged == 1
+        assert summary.indexed_sessions == 1
+    finally:
+        store.close()
+
+
+def test_prune_missing_cleans_rotated_and_deleted_files(tmp_path: Path) -> None:
+    """Ротация и удаление файла автоматически удаляют старую строку."""
+    cfg = make_cfg(tmp_path)
+    original = write_session(Path(cfg.sessions_dir), "old.jsonl")
+    store = SessionIndexStore(cfg)
+    try:
+        store.scan_once()
+        rotated = original.rename(original.with_name("new.jsonl"))
+        store.scan_once()
+        assert [row[0] for row in rows(store.db_path)] == ["new.jsonl"]
+        rotated.unlink()
+        summary = store.scan_once()
+        assert rows(store.db_path) == []
+        assert summary.indexed_sessions == 0
+    finally:
+        store.close()
+
+
+def test_permissions_and_summary_do_not_wait_for_slow_scan(tmp_path: Path) -> None:
+    """Права 0o600 и get_summary не блокируется медленным декомпрессором."""
+    cfg = make_cfg(tmp_path)
+    write_session(Path(cfg.sessions_dir), "session.jsonl.zst", b"compressed-placeholder")
+    decompressor = BlockingDecompressor()
+    worker = SessionIndexWorker(cfg, lambda summary: None, decompressor=decompressor)
+    try:
+        assert decompressor.entered.wait(timeout=1.0)
+        assert stat.S_IMODE(Path(worker._store.db_path).stat().st_mode) == 0o600
+        started = time.perf_counter()
+        for _ in range(20):
+            assert worker.get_summary().enabled is True
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        assert elapsed_ms < 50.0
+    finally:
+        decompressor.release.set()
+        assert worker.quiesce(timeout_s=1.0) is True
+        worker.close(timeout_s=1.0)
+
+
+def test_disabled_worker_has_no_background_thread(tmp_path: Path) -> None:
+    """Флаг session_index_enabled=False запрещает фоновое сканирование."""
+    cfg = make_cfg(tmp_path, enabled=False)
+    worker = SessionIndexWorker(cfg, lambda summary: None)
+    try:
+        assert worker.get_summary().enabled is False
+        assert worker.quiesce(timeout_s=0.01) is True
+    finally:
+        worker.close(timeout_s=0.01)
