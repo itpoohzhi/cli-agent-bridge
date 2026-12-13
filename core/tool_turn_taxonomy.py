@@ -77,7 +77,7 @@ def _sanitize_detail(
 
 def _match_taxonomy_rule(error_text: str) -> tuple[ToolTurnErrorKind, str]:
     """Подбирает класс ошибки 502 и суффикс сообщения по маркерам текста."""
-    text = error_text.lower()
+    text = error_text.lower().split(" raw=", 1)[0]
     for markers, kind, suffix in _TAXONOMY_RULES:
         if any(marker in text for marker in markers):
             return kind, suffix

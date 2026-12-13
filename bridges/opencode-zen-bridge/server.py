@@ -4085,6 +4085,9 @@ def _recover_trailing_braces(
     res = parse_object_with_allowed_tail(text, max_extra_braces=_MAX_EXTRA_BRACES, strict=strict)
     if not res.ok or res.tail_kind == "clean" or res.obj is None:
         return None
+    mode = os.environ.get("BRIDGE_TOOL_RESILIENCE_MODE", "").strip().lower()
+    if mode == "off" and res.tail_kind != "extra_braces":
+        return None
     if not quiet:
         _log(f"tool_call_recovered tail_kind={res.tail_kind}")
     return res.obj

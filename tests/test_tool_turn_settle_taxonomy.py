@@ -215,6 +215,18 @@ def test_taxonomy_redacts_canary_secrets() -> None:
         redact_fn=lambda s: s.replace("CUSTOM_CANARY_999", "[MASKED]"),
     )
     assert "CUSTOM_CANARY_999" not in custom.detail and "[MASKED]" in custom.detail
+    noisy = classify_tool_turn_taxonomy(
+        'malformed tool_call block raw={"cmd":"cat <<EOF; stalled; unauthorized tool"}'
+    )
+    assert noisy.kind == ToolTurnErrorKind.MALFORMED_JSON
+    import pytest as _pytest
+    from core.tool_emulation import LiveParserError, StreamNormalizer, TOOL_CALL_OPEN
+
+    norm = StreamNormalizer()
+    _ = list(norm.feed(TOOL_CALL_OPEN) or ())
+    with _pytest.raises(LiveParserError):
+        for _ in range(256):
+            _ = list(norm.feed("x" * 65536) or ())
 
 
 def test_stream_delivery_fsm_precommit_hold_boundaries() -> None:

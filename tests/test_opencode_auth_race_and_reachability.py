@@ -249,6 +249,23 @@ def test_ac06_muse_and_opencode_body_reachability() -> None:
         if isinstance(fn, ast.FunctionDef) and fn.name == "_recover_trailing_braces":
             names = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)}
             assert "parse_object_with_allowed_tail" in names
+            consts = {n.value for n in ast.walk(fn) if isinstance(n, ast.Constant)}
+            assert "BRIDGE_TOOL_RESILIENCE_MODE" in consts
+            import os as _os
+            from typing import Any as _Any
+            import pytest as _pytest
+
+            ns: dict[str, _Any] = {"os": _os, "_MAX_EXTRA_BRACES": 16, "Any": _Any}
+            ns["_log"] = lambda *_a: None
+            mod = ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[]))
+            exec(compile(mod, "<ast>", "exec"), ns)
+            recover = ns["_recover_trailing_braces"]
+            with _pytest.MonkeyPatch.context() as mp:
+                mp.setenv("BRIDGE_TOOL_RESILIENCE_MODE", "off")
+                assert recover('{"a":1}}>', False, True) is None
+                assert recover('{"a":1}}', False, True) == {"a": 1}
+                mp.delenv("BRIDGE_TOOL_RESILIENCE_MODE", raising=False)
+                assert recover('{"a":1}}>', False, True) == {"a": 1}
 
 
 def test_ac06_runtime_boundaries_recover_trailing_braces() -> None:

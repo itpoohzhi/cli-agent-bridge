@@ -1658,8 +1658,11 @@ class StreamNormalizer:
             _tpcp.PostCallFSM.decide(self._post_call_state, _tpcp.PostCallEvent.TEXT_CHUNK, self._post_call_ctx())
             return
         if self._state == "tool" and self._tool_buf is not None:
-            if not self._tool_buf.append(text):
-                return
+            try:
+                if not self._tool_buf.append(text):
+                    return
+            except ValueError as exc:
+                raise LiveParserError(str(exc)) from exc
         else:
             self._buf += text
         self._drain(final=False)
@@ -1840,7 +1843,10 @@ class StreamNormalizer:
             if self._reject_tools and not tag:
                 raise LiveParserError(f"unexpected service tag: {literal.strip('<>/')}")
             self._state, self._tool_buf = "tool", _tsb.ToolStreamBuffer(TOOL_CALL_OPEN, TOOL_CALL_CLOSE)
-            _ = self._tool_buf.append(self._buf)
+            try:
+                _ = self._tool_buf.append(self._buf)
+            except ValueError as exc:
+                raise LiveParserError(str(exc)) from exc
             self._buf = ""
             return True
         return self._handle_orphan_tag(literal, tag) if kind == "orphan" else None
