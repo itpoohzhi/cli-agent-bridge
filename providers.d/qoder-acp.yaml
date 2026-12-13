@@ -1,8 +1,9 @@
 # Qoder ACP: resident stdio provider.
+# Выведен из активных транспортов 2026-12-13 по директиве владельца.
 manifest_version: 1
 provider_id: qoder-acp
 kind: stdio_resident
-enabled: true
+enabled: false
 required: false
 priority: 20
 routing: {weight: 100}

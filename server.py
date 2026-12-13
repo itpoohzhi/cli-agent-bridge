@@ -627,7 +627,6 @@ PROVIDER_SCOPES: dict[str, tuple[str, ...]] = {
     "agy": ("agy-bridge",),
     "muse": ("muse-bridge", "meta-muse"),
     "opencode": ("opencode-zen-bridge",),
-    "qoder-acp": ("qoder",),
 }
 
 INTERNAL_MODEL_IDS = ("deepseek-v4.1-flash-free",)
