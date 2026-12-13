@@ -277,3 +277,11 @@ def test_sse_stream_session_filters_compaction_and_flushes_prefix() -> None:
     joined = "".join(wire)
     assert "secret" not in joined
     assert "# Res" in joined
+    guard = CompactionOutputGuard()
+    assert guard.feed("[1] x") == "[1] x"
+    session.on_text("\n")
+    session.on_text("# Res")
+    before = len(wire)
+    session.disconnected = True
+    assert session.flush_compaction_guard() is False
+    assert len(wire) == before

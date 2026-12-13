@@ -91,10 +91,11 @@ def _session_commit_decider() -> Callable[..., object]:
         ("", "", CTX_CID, CTX_CID),
         ("bad'; DROP", "", CTX_CID, CTX_CID),
         ("bad'; DROP", "../../etc/passwd", "x" * 65, ""),
+        (123, None, CTX_CID, CTX_CID),
     ],
 )
 def test_preserve_source_cid_recovers_safe_sources(
-    run_cid: str, tail_cid: str, ctx_cid: str, expected: str
+    run_cid: object, tail_cid: object, ctx_cid: str, expected: str
 ) -> None:
     """Восстановить безопасный cid и отбросить injection-кандидаты."""
     out: dict[str, object] = {"conversation_id": ""}
