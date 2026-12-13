@@ -177,7 +177,7 @@ def test_compile_is_byte_deterministic() -> None:
     assert fc.canonical_json(first.sidecar) == fc.canonical_json(second.sidecar)
     standard = (json.dumps(first.fleet, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     assert render_fleet_json(first.fleet) == standard
-    assert len(standard.splitlines()) <= 3100  # Замер после codex-inline-image (2026-12-11).
+    assert len(standard.splitlines()) <= 3200  # 3162 после minimax-plan (2026-12-12); до него 3100.
     assert len(render_fleet_json(first.sidecar).splitlines()) <= 1580  # Замер 1519 строк (+запас) с opencode-zen-muse и stepfun-plan (2026-12-10).
 
 

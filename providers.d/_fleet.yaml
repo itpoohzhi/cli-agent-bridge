@@ -70,11 +70,11 @@ aliases:
   gigachat-4-708b-a41-high: {backend_id: gigachat-4-708b-a41, backend: gigachat-corp, effort: high}
   gigachat-4-708b-a41-openai-off: {backend_id: gigachat-4-708b-a41, backend: gigachat-corp, effort: 'off'}
   gigachat-4-708b-a41-openai-high: {backend_id: gigachat-4-708b-a41, backend: gigachat-corp, effort: high}
-  minimax-m4-low: {backend_id: minimax-m4, backend: qoder-acp, effort: low}
-  minimax-m4-medium: {backend_id: minimax-m4, backend: qoder-acp, effort: medium}
-  minimax-m4-high: {backend_id: minimax-m4, backend: qoder-acp, effort: high}
-  minimax-m4-xhigh: {backend_id: minimax-m4, backend: qoder-acp, effort: xhigh}
-  minimax-m4-max: {backend_id: minimax-m4, backend: qoder-acp, effort: max}
+  minimax-m4-low: {backend_id: minimax-m4, backend: minimax-plan, effort: low}
+  minimax-m4-medium: {backend_id: minimax-m4, backend: minimax-plan, effort: medium}
+  minimax-m4-high: {backend_id: minimax-m4, backend: minimax-plan, effort: high}
+  minimax-m4-xhigh: {backend_id: minimax-m4, backend: minimax-plan, effort: xhigh}
+  minimax-m4-max: {backend_id: minimax-m4, backend: minimax-plan, effort: max}
   step-5-off: {backend_id: step-5, backend: stepfun-plan, effort: 'off'}
   step-5-low: {backend_id: step-5, backend: stepfun-plan, effort: low}
   step-5-medium: {backend_id: step-5, backend: stepfun-plan, effort: medium}
