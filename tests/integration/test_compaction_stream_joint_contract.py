@@ -18,6 +18,7 @@ from core.capability_cache_policy import (
 )
 from core.cli_upstream_diag import (
     DiagConfig,
+    UpstreamOutcome,
     classify_cli_upstream,
     is_watchdog_stop_reason,
 )
@@ -138,9 +139,9 @@ def test_continuity_retry_fork_and_legacy_reader(monkeypatch):
     monkeypatch.setenv("AGY_CONTINUITY_TWO_PHASE", "1")
     assert continuity_two_phase_enabled()
     adapter = ContinuityIndexAdapter()
-    first = adapter.claim_or_reuse("turn", "retry", "a", 0, 10, "chain-a")
-    retry = adapter.claim_or_reuse("turn", "retry", "a", 0, 11, "unused")
-    fork = adapter.claim_or_reuse("turn", "retry", "b", 0, 12, "chain-b")
+    first = adapter.claim_or_reuse(ClaimKey("turn", "retry", "a", 0), 10, "chain-a")
+    retry = adapter.claim_or_reuse(ClaimKey("turn", "retry", "a", 0), 11, "unused")
+    fork = adapter.claim_or_reuse(ClaimKey("turn", "retry", "b", 0), 12, "chain-b")
     assert retry.action is ClaimAction.IDEMPOTENT_REUSE
     assert retry.chain_id == first.chain_id != fork.chain_id
     assert fork.action is ClaimAction.FORK_ISOLATE
@@ -165,7 +166,7 @@ def test_continuity_retry_fork_and_legacy_reader(monkeypatch):
     monkeypatch.setenv("AGY_CONTINUITY_TWO_PHASE", "0")
     assert not continuity_two_phase_enabled()
     assert dict(index._links) == entries
-    disabled = adapter.claim_or_reuse("turn", "retry", "a", 0, 13, "legacy")
+    disabled = adapter.claim_or_reuse(ClaimKey("turn", "retry", "a", 0), 13, "legacy")
     assert disabled.write_record is None and dict(adapter._entries) == records
     assert index.resolve(history + [{"role": "assistant", "content": "next"}]) == chain
 
@@ -174,8 +175,7 @@ def test_watchdog_diagnostics_redacted_and_byte_bounded():
     assert is_watchdog_stop_reason(True, "first_token_timeout") is True
     secret = "token-private-123"
     result = classify_cli_upstream(
-        1, "first_token_timeout", "partial",
-        "ж" * 5000 + secret,
+        UpstreamOutcome(1, "first_token_timeout", "partial", "ж" * 5000 + secret),
         lambda text: text.replace(secret, "[REDACTED]"), DiagConfig(4096, True),
     )
     assert result.http_status == 504

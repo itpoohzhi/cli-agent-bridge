@@ -7,6 +7,7 @@ import pytest
 
 from core.cli_upstream_diag import (
     DiagConfig,
+    UpstreamOutcome,
     classify_cli_upstream,
     diag_config_from_env,
     extract_stdout_error_text,
@@ -47,7 +48,7 @@ def test_other_watchdog_reasons(reason):
     ],
 )
 def test_classification(reason, text, status, category):
-    result = classify_cli_upstream(1, reason, text, "", str, DiagConfig())
+    result = classify_cli_upstream(UpstreamOutcome(1, reason, text, ""), str, DiagConfig())
     assert (result.http_status, result.category) == (status, category)
 
 
@@ -70,7 +71,7 @@ def test_stdout_extraction(out, expected):
 def test_empty_stderr_preserves_stdout_error():
     out = {"result": {"is_error": True, "result": "API Error: unavailable"}}
     result = classify_cli_upstream(
-        1, "", extract_stdout_error_text(out), "", str, DiagConfig(),
+        UpstreamOutcome(1, "", extract_stdout_error_text(out), ""), str, DiagConfig(),
     )
     assert result.diag_tail == "API Error: unavailable"
     assert result.category == "UPSTREAM_ERROR"
@@ -94,12 +95,14 @@ def test_redacts_combined_text_before_truncation():
         seen.append(text)
         return redact_canaries(text)
 
-    result = classify_cli_upstream(1, "", stdout, stderr, redactor, DiagConfig())
+    result = classify_cli_upstream(
+        UpstreamOutcome(1, "", stdout, stderr), redactor, DiagConfig(),
+    )
     assert seen == [stderr + "\n" + stdout]
     assert result.diag_tail.count("[REDACTED]") == 3
     assert all(secret not in result.diag_tail for secret in secrets)
     result = classify_cli_upstream(
-        1, "", "x" * 5000 + secrets[0], "", redactor, DiagConfig(7),
+        UpstreamOutcome(1, "", "x" * 5000 + secrets[0], ""), redactor, DiagConfig(7),
     )
     assert seen[-1].endswith(secrets[0])
     assert result.diag_tail == "DACTED]"
@@ -109,7 +112,9 @@ def test_redacts_combined_text_before_truncation():
 @pytest.mark.parametrize("limit", [1, 2, 4096, 10000])
 def test_utf8_tail_is_bounded_and_valid(limit):
     text = "界🙂" * 2000
-    result = classify_cli_upstream(1, "", text, "", str, DiagConfig(limit))
+    result = classify_cli_upstream(
+        UpstreamOutcome(1, "", text, ""), str, DiagConfig(limit),
+    )
     assert len(result.diag_tail.encode("utf-8")) <= min(limit, 4096)
     assert "\ufffd" not in result.diag_tail
     assert text.endswith(result.diag_tail)
@@ -117,10 +122,14 @@ def test_utf8_tail_is_bounded_and_valid(limit):
 
 
 def test_exact_limit_and_zero_limit():
-    exact = classify_cli_upstream(1, "", "é" * 2048, "", str, DiagConfig())
+    exact = classify_cli_upstream(
+        UpstreamOutcome(1, "", "é" * 2048, ""), str, DiagConfig(),
+    )
     assert len(exact.diag_tail.encode("utf-8")) == 4096
     assert not exact.truncated
-    empty = classify_cli_upstream(1, "", "error", "", str, DiagConfig(0))
+    empty = classify_cli_upstream(
+        UpstreamOutcome(1, "", "error", ""), str, DiagConfig(0),
+    )
     assert empty.diag_tail == ""
     assert empty.truncated
 

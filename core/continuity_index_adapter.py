@@ -7,6 +7,7 @@ import threading
 from dataclasses import dataclass
 
 from core import continuity_claim_policy as policy
+from core.continuity_claim_policy import ClaimDecision, ClaimKey
 
 _TRUE_VALUES = ("1", "true", "yes", "on")
 
@@ -83,12 +84,9 @@ class ContinuityIndexAdapter:
         return existing
 
     def claim_or_reuse(
-        self, turn_id, retry_key, fingerprint, epoch, now, next_chain_id
-    ):
+        self, key: ClaimKey, now: float, next_chain_id: str
+    ) -> ClaimDecision:
         config = self._config_for_call()
-        key = policy.ClaimKey(
-            turn_id=turn_id, retry_key=retry_key, fingerprint=fingerprint, epoch=epoch
-        )
         if not config.enabled:
             return policy.ClaimDecision(
                 policy.ClaimAction.CLAIM_NEW, next_chain_id, None, False

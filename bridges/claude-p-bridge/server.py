@@ -46,6 +46,7 @@ from core.claude_session import (  # noqa: E402
     assert_zero_canon_argv_safe, build_session_argv, is_session_reuse_allowed_profile,
 )
 from core.context_overflow_wire import build_context_overflow_wire  # noqa: E402
+from core.cli_upstream_diag import UpstreamOutcome  # noqa: E402
 from core.http_accept import load_admission_idle_config  # noqa: E402
 from core.http_server_error import handle_accept_error  # noqa: E402
 from core.log_redaction import redact_log_text  # noqa: E402
@@ -753,12 +754,11 @@ class Handler(BaseHTTPRequestHandler):
             if can_cleanup:
                 _cleanup_img_dir(img_dir)
                 cleanup_system_prompt_dir(staged)
-
     @staticmethod
     def _log_turn_done(turn: _Turn, out: dict, t0: float) -> None:
         dt = time.monotonic() - t0
         fields = format_claude_done_fields((turn.model, turn.effort, f"{format_done_usage_suffix(out.get('usage'), getattr(turn, 'chat_digest', ''))} {turn.tag}"), out, dt, load_admission_idle_config())  # fmt: skip
-        diag = classify_cli_upstream(out.get("rc"), "timeout" if out.get("state") == "timeout" else "", extract_stdout_error_text(out), str(out.get("err") or ""), redact_log_text, (cfg := diag_config_from_env(os.environ)))  # noqa: E501
+        diag = classify_cli_upstream(UpstreamOutcome(out.get("rc"), "timeout" if out.get("state") == "timeout" else "", extract_stdout_error_text(out), str(out.get("err") or "")), redact_log_text, (cfg := diag_config_from_env(os.environ)))  # noqa: E501
         _log(fields + ((f" diag_tail={json.dumps(diag.diag_tail, ensure_ascii=False)} category={diag.category} http_status={diag.http_status}" if cfg.diag_v2_enabled else f" stderr_tail={json.dumps(diag.diag_tail, ensure_ascii=False)}") if diag.diag_tail or cfg.diag_v2_enabled else ""))  # noqa: E501
         emit_claude_p_turn(turn, out, dt)
     @staticmethod

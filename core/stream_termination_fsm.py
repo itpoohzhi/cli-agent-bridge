@@ -110,6 +110,28 @@ def _process_exit(
     )
 
 
+def _step_close(
+    state: StreamFsmState, event: StreamEvent
+) -> TerminationStepResult:
+    accepted = replace(state, epoch=event.epoch)
+    if event.kind == 'timeout':
+        return _terminal_result(
+            accepted,
+            StreamOutcomeKind.ERROR,
+            event.reason or 'idle_timeout',
+            'idle_timeout',
+        )
+    if event.kind == 'client_disconnect':
+        return _terminal_result(
+            accepted,
+            StreamOutcomeKind.CLIENT_DISCONNECTED,
+            event.reason or 'client_disconnected',
+            '',
+            False,
+        )
+    return _no_op(state)
+
+
 def _step_enabled(
     state: StreamFsmState, event: StreamEvent
 ) -> TerminationStepResult:
@@ -138,24 +160,7 @@ def _step_enabled(
             reason='',
         )
         return _state_result(next_state)
-    if event.kind == 'timeout':
-        accepted = replace(state, epoch=event.epoch)
-        return _terminal_result(
-            accepted,
-            StreamOutcomeKind.ERROR,
-            event.reason or 'idle_timeout',
-            'idle_timeout',
-        )
-    if event.kind == 'client_disconnect':
-        accepted = replace(state, epoch=event.epoch)
-        return _terminal_result(
-            accepted,
-            StreamOutcomeKind.CLIENT_DISCONNECTED,
-            event.reason or 'client_disconnected',
-            '',
-            False,
-        )
-    return _no_op(state)
+    return _step_close(state, event)
 
 
 def step_stream_termination(

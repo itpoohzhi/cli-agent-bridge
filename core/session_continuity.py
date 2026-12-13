@@ -205,8 +205,11 @@ class ContinuityIndex:
     def _take_chain(
         self, prefix: str | None, post_key: str | None = None, now: float = 0.0
     ) -> tuple[str, str]:
+        from core.continuity_claim_policy import ClaimKey
+
         if continuity_two_phase_enabled() and isinstance(prefix, str):
-            decision = self._two_phase.claim_or_reuse(str(prefix), str(post_key or ''), str(post_key or ''), 0, now, self._new_chain())
+            key = ClaimKey(str(prefix), str(post_key or ''), str(post_key or ''), 0)
+            decision = self._two_phase.claim_or_reuse(key, now, self._new_chain())
             if str(decision.action) != 'stale_epoch_reject':
                 return decision.chain_id, str(decision.action)
         entry = self._links.pop(prefix, None) if isinstance(prefix, str) else None

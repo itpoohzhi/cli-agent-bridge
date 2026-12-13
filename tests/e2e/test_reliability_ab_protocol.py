@@ -12,7 +12,7 @@ import pytest
 
 from core import turn_finalization as finalization
 from core.capability_cache_policy import CapabilityCacheConfig, CapabilityEvent, CatalogScope
-from core.continuity_claim_policy import ClaimAction
+from core.continuity_claim_policy import ClaimAction, ClaimKey
 from core.continuity_index_adapter import (
     ContinuityIndexAdapter,
     continuity_two_phase_enabled,
@@ -102,8 +102,8 @@ def _workload(monkeypatch, runtime, enabled):
     first = index.resolve(_history())
     retry = index.resolve(_history())
     adapter = ContinuityIndexAdapter()
-    original = adapter.claim_or_reuse("turn", "retry", "a", 0, 10, "a")
-    fork = adapter.claim_or_reuse("turn", "retry", "b", 0, 11, "b")
+    original = adapter.claim_or_reuse(ClaimKey("turn", "retry", "a", 0), 10, "a")
+    fork = adapter.claim_or_reuse(ClaimKey("turn", "retry", "b", 0), 11, "b")
     assert original.chain_id != fork.chain_id
     if enabled:
         assert first == retry and fork.action is ClaimAction.FORK_ISOLATE
@@ -147,7 +147,7 @@ def _transition_budget():
         terminal_times.append((perf_counter() - started) * 1000)
         assert result.next_state.outcome is StreamOutcomeKind.ERROR
         started = perf_counter()
-        claim = adapter.claim_or_reuse(str(number), "retry", "fp", 0, 0, str(number))
+        claim = adapter.claim_or_reuse(ClaimKey(str(number), "retry", "fp", 0), 0, str(number))
         claim_times.append((perf_counter() - started) * 1000)
         assert claim.action is ClaimAction.CLAIM_NEW
     assert adapter.record_count() == 1000
@@ -166,7 +166,7 @@ def _memory_budget(guard_type):
         adapter = ContinuityIndexAdapter()
         guard = guard_type(CapabilityCacheConfig(enabled=True, max_entries=256))
         for number in range(1024):
-            adapter.claim_or_reuse(str(number), "retry", "fp", 0, 0, str(number))
+            adapter.claim_or_reuse(ClaimKey(str(number), "retry", "fp", 0), 0, str(number))
             guard.record_event(
                 CatalogScope("binary", "account", str(number), "high"),
                 CapabilityEvent.CLIENT_400_UNSUPPORTED, 0,
@@ -189,7 +189,7 @@ def _rollback(monkeypatch, runtime):
     scope = CatalogScope("binary", "account", "model", "high")
     guard.record_event(scope, CapabilityEvent.CLIENT_400_UNSUPPORTED, 0)
     adapter = ContinuityIndexAdapter()
-    adapter.claim_or_reuse("turn", "retry", "fp", 0, 0, "chain")
+    adapter.claim_or_reuse(ClaimKey("turn", "retry", "fp", 0), 0, "chain")
     chains = iter(f"rollback-{i}" for i in range(10))
     index = ContinuityIndex(clock=lambda: 0, new_chain=lambda: next(chains))
     chain = index.resolve(_history())
@@ -200,14 +200,14 @@ def _rollback(monkeypatch, runtime):
     assert not honest_termination_v2_enabled() and not continuity_two_phase_enabled()
     assert effort.is_effort_rejected("legacy", "high") and _terminal()[:2] == ("done", 1)
     decision = guard.record_event(scope, CapabilityEvent.CLIENT_400_UNSUPPORTED, 1)
-    claim = adapter.claim_or_reuse("turn", "retry", "fp", 0, 1, "legacy-chain")
+    claim = adapter.claim_or_reuse(ClaimKey("turn", "retry", "fp", 0), 1, "legacy-chain")
     assert decision.allow_effort and claim.write_record is None
     assert dict(adapter._entries) == records and dict(guard._entries) == entries
     assert dict(index._links) == links
     assert index.resolve(_history() + [{"role": "assistant", "content": "next"}]) == chain
     assert perf_counter() - started < 1.0
     _flags(monkeypatch, True)
-    assert adapter.claim_or_reuse("turn", "retry", "fp", 0, 2, "unused").chain_id == "chain"
+    assert adapter.claim_or_reuse(ClaimKey("turn", "retry", "fp", 0), 2, "unused").chain_id == "chain"
     assert dict(adapter._entries) == records
 
 

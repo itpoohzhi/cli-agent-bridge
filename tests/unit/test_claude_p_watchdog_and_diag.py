@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from core.cli_upstream_diag import (
+    UpstreamOutcome,
     classify_cli_upstream,
     diag_config_from_env,
     extract_stdout_error_text,
@@ -102,6 +103,7 @@ def test_stdout_error_is_logged_sanitized(monkeypatch, v2):
         "format_claude_done_fields": lambda *args: "done stderr_tail=",
         "format_done_usage_suffix": lambda *args: "",
         "load_admission_idle_config": lambda: None,
+        "UpstreamOutcome": UpstreamOutcome,
         "classify_cli_upstream": classify_cli_upstream,
         "extract_stdout_error_text": extract_stdout_error_text,
         "diag_config_from_env": diag_config_from_env,

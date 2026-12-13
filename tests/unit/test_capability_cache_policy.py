@@ -186,6 +186,18 @@ def test_catalog_scope_identity_isolation() -> None:
     assert len(set(scopes)) == 3
 
 
+def test_confirmed_missing_expires_before_client_rejection_at_boundary() -> None:
+    cfg = CapabilityCacheConfig(enabled=True)
+    entry = CapabilityEntry(State.CONFIRMED_MISSING, 2, 0.0, 100.0)
+
+    decision = evaluate_capability_transition(
+        entry, Event.CLIENT_400_UNSUPPORTED, now=100.0, config=cfg
+    )
+
+    assert decision.next_entry.state == State.SOFT_SUSPECT
+    assert decision.next_entry.reject_count == 1
+
+
 def test_disabled_cache_is_pass_through() -> None:
     entry = CapabilityEntry(State.VALID, 0, 0.0, 100.0)
 

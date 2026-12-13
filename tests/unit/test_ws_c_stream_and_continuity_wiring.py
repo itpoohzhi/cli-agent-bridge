@@ -100,7 +100,7 @@ def test_continuity_config_reads_env(monkeypatch):
 
 def test_disabled_adapter_performs_zero_writes():
     index = _fresh_index()
-    decision = index.claim_or_reuse("t1", "r1", "f1", 1, 0.0, "c1")
+    decision = index.claim_or_reuse(policy.ClaimKey("t1", "r1", "f1", 1), 0.0, "c1")
     assert decision.action is policy.ClaimAction.CLAIM_NEW
     assert index.record_count() == 0
     assert index.commit("t1", 1.0) is None
@@ -111,10 +111,10 @@ def test_disabled_adapter_performs_zero_writes():
 def test_identical_retry_within_grace_reuses_chain(monkeypatch):
     monkeypatch.setenv("AGY_CONTINUITY_TWO_PHASE", "1")
     index = _fresh_index()
-    first = index.claim_or_reuse("t1", "r1", "f1", 1, 100.0, "c1")
+    first = index.claim_or_reuse(policy.ClaimKey("t1", "r1", "f1", 1), 100.0, "c1")
     assert first.action is policy.ClaimAction.CLAIM_NEW
     assert index.record_count() == 1
-    second = index.claim_or_reuse("t1", "r1", "f1", 1, 120.0, "c2")
+    second = index.claim_or_reuse(policy.ClaimKey("t1", "r1", "f1", 1), 120.0, "c2")
     assert second.action is policy.ClaimAction.IDEMPOTENT_REUSE
     assert second.chain_id == "c1"
     assert second.is_self_tombstone is False
@@ -124,9 +124,9 @@ def test_identical_retry_within_grace_reuses_chain(monkeypatch):
 def test_distinct_fingerprint_fork_isolates(monkeypatch):
     monkeypatch.setenv("AGY_CONTINUITY_TWO_PHASE", "1")
     index = _fresh_index()
-    first = index.claim_or_reuse("t1", "r1", "f1", 1, 100.0, "c1")
+    first = index.claim_or_reuse(policy.ClaimKey("t1", "r1", "f1", 1), 100.0, "c1")
     assert first.action is policy.ClaimAction.CLAIM_NEW
-    fork = index.claim_or_reuse("t1", "r1", "f2", 1, 101.0, "c2")
+    fork = index.claim_or_reuse(policy.ClaimKey("t1", "r1", "f2", 1), 101.0, "c2")
     assert fork.action is policy.ClaimAction.FORK_ISOLATE
     assert fork.chain_id == "c2"
     assert index.record_count() == 2
@@ -138,11 +138,11 @@ def test_distinct_fingerprint_fork_isolates(monkeypatch):
 def test_rollback_kill_switch_leaves_legacy_reader_intact(monkeypatch):
     monkeypatch.setenv("AGY_CONTINUITY_TWO_PHASE", "1")
     index = _fresh_index()
-    first = index.claim_or_reuse("t1", "r1", "f1", 1, 100.0, "c1")
+    first = index.claim_or_reuse(policy.ClaimKey("t1", "r1", "f1", 1), 100.0, "c1")
     assert first.action is policy.ClaimAction.CLAIM_NEW
     assert index.record_count() == 1
     monkeypatch.setenv("AGY_CONTINUITY_TWO_PHASE", "0")
-    legacy = index.claim_or_reuse("t1", "r1", "f1", 1, 101.0, "c2")
+    legacy = index.claim_or_reuse(policy.ClaimKey("t1", "r1", "f1", 1), 101.0, "c2")
     assert legacy.action is policy.ClaimAction.CLAIM_NEW
     assert legacy.chain_id == "c2"
     assert index.record_count() == 1

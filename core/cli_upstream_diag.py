@@ -14,6 +14,14 @@ class DiagConfig:
 
 
 @dataclass(frozen=True)
+class UpstreamOutcome:
+    rc: int | None
+    reason: str
+    stdout_text: str
+    stderr_text: str
+
+
+@dataclass(frozen=True)
 class UpstreamDiagResult:
     http_status: int
     category: str
@@ -80,15 +88,14 @@ def _bounded_tail(text: str, limit: int) -> tuple[str, bool]:
 
 
 def classify_cli_upstream(
-    rc: int | None,
-    reason: str,
-    stdout_text: str,
-    stderr_text: str,
+    outcome: UpstreamOutcome,
     redactor: Callable[[str], str],
     config: DiagConfig,
 ) -> UpstreamDiagResult:
-    combined = "\n".join(part for part in (stderr_text, stdout_text) if part)
+    combined = "\n".join(
+        part for part in (outcome.stderr_text, outcome.stdout_text) if part
+    )
     sanitized = redactor(combined)
-    status, category = _classification(rc, reason, sanitized)
+    status, category = _classification(outcome.rc, outcome.reason, sanitized)
     tail, truncated = _bounded_tail(sanitized, config.max_tail_bytes)
     return UpstreamDiagResult(status, category, tail, truncated)
