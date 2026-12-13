@@ -65,15 +65,12 @@ from muse_runtime.process_supervisor import (  # noqa: E402 # pyright: ignore[re
     ProcessSupervisor,
     ProcessSupervisorConfig,
 )
-from muse_runtime.account_pool import AccountPool, AccountPoolConfig  # noqa: E402 # pyright: ignore[reportImplicitRelativeImport]
 from muse_runtime.stream_relay import StreamRelay  # noqa: E402 # pyright: ignore[reportImplicitRelativeImport]
 from muse_runtime.zero_canon_runtime import prepare_muse_launch, zero_canon_scope  # noqa: E402 # pyright: ignore[reportImplicitRelativeImport]
 from muse_runtime.lossless_policy import allow_reactive_prune_retry, evaluate_muse_prompt_policy  # noqa: E402 # pyright: ignore[reportImplicitRelativeImport]
 __all__ = [
     "ProcessSupervisor",
     "ProcessSupervisorConfig",
-    "AccountPool",
-    "AccountPoolConfig",
     "StreamRelay",
     "ToolCallParser",
     "_loads_tolerant",
@@ -477,7 +474,6 @@ _active: dict[str, float] = {}
 _active_lock = threading.Lock()
 # Слоты в карантине (по записи на слот: pgid не подтверждённых мёртвыми групп); под _active_lock.
 _quarantined_slots: list[list[int]] = []
-_account_pool = AccountPool(AccountPoolConfig(max_concurrent=MAX_CONCURRENT, n_floor=1))
 _slots = threading.Semaphore(MAX_CONCURRENT)
 _LOG_LOCK = threading.Lock()
 
