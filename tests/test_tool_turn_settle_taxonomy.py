@@ -215,10 +215,16 @@ def test_taxonomy_redacts_canary_secrets() -> None:
         redact_fn=lambda s: s.replace("CUSTOM_CANARY_999", "[MASKED]"),
     )
     assert "CUSTOM_CANARY_999" not in custom.detail and "[MASKED]" in custom.detail
-    noisy = classify_tool_turn_taxonomy(
-        'malformed tool_call block raw={"cmd":"cat <<EOF; stalled; unauthorized tool"}'
+    from core.tool_turn_taxonomy import classify_tool_turn_error
+
+    spoofed = (
+        'malformed tool_call block raw={"cmd":"cat <<EOF; stalled; '
+        'unauthorized tool; truncated_tool_call; upstream_repetition_loop"}'
     )
+    noisy = classify_tool_turn_taxonomy(spoofed)
     assert noisy.kind == ToolTurnErrorKind.MALFORMED_JSON
+    err = classify_tool_turn_error(spoofed)
+    assert err.kind == ToolTurnErrorKind.PARSE_ERROR
     import pytest as _pytest
     from core.tool_emulation import LiveParserError, StreamNormalizer, TOOL_CALL_OPEN
 

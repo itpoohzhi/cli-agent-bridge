@@ -75,9 +75,14 @@ def _sanitize_detail(
     return (redact_log_text if redact_fn is None else redact_fn)(error_text)
 
 
+def _error_prefix(error_text: str) -> str:
+    """Возвращает префикс ошибки до raw= для защиты классификации от спуфинга."""
+    return error_text.split(" raw=", 1)[0]
+
+
 def _match_taxonomy_rule(error_text: str) -> tuple[ToolTurnErrorKind, str]:
     """Подбирает класс ошибки 502 и суффикс сообщения по маркерам текста."""
-    text = error_text.lower().split(" raw=", 1)[0]
+    text = _error_prefix(error_text).lower()
     for markers, kind, suffix in _TAXONOMY_RULES:
         if any(marker in text for marker in markers):
             return kind, suffix
@@ -109,7 +114,7 @@ def _resolve_compat_spec(
     label: str,
 ) -> ToolTurnErrorSpec:
     """Сохраняет 100% совместимость с legacy тестами для unclosed tool_call."""
-    text = error_text.lower()
+    text = _error_prefix(error_text).lower()
     explicit = "truncated_tool_call" in text or "malformed_json" in text
     if tax.kind in (
         ToolTurnErrorKind.STALLED_TOOL_CALL,
@@ -151,7 +156,8 @@ def _classify_loop(
     detail: str,
 ) -> ToolTurnErrorSpec | None:
     """Обрабатывает цикл повторений, если он обнаружен."""
-    if not is_loop and ToolTurnErrorKind.REPETITION_LOOP.value not in error_text:
+    prefix = _error_prefix(error_text).lower()
+    if not is_loop and ToolTurnErrorKind.REPETITION_LOOP.value not in prefix:
         return None
     return ToolTurnErrorSpec(
         ToolTurnErrorKind.REPETITION_LOOP,
