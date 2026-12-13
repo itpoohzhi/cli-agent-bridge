@@ -5391,9 +5391,15 @@ class _ToolTurn:
         st = tool_turn_helpers.build_settle_state(
             self, time.monotonic(), proc_exited=proc_exited, result_received=result_received
         )
-        dec = evaluate_tool_turn_settle(st, self._settle_cfg)
+        if getattr(self._settle_cfg, "fail_closed_open_call", False):
+            from core.tool_turn_settle_policy import evaluate_tool_turn_settle_fail_closed
+            dec = evaluate_tool_turn_settle_fail_closed(st, self._settle_cfg)
+        else:
+            dec = evaluate_tool_turn_settle(st, self._settle_cfg)
         if dec.error_message:
             self.error = dec.error_message
+        if not dec.dispatch_allowed and not self.error:
+            self.error = dec.error_message or dec.error_kind or "tool_turn_dispatch_blocked"
         return dec
 
     def turn_complete(self) -> bool:

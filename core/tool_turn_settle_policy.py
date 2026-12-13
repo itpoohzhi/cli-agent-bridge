@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 SettleAction = Literal[
@@ -24,6 +24,7 @@ class ToolTurnSettleConfig:
     stall_timeout_s: float = 30.0
     eof_grace_s: float = 1.5
     eof_grace_enabled: bool = True
+    fail_closed_open_call: bool = False
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,8 @@ class SettleDecision:
     tool_turn_stop: bool
     tool_turn_clean_eof: bool
     error_message: str = ""
+    error_kind: str = ""
+    dispatch_allowed: bool = True
 
 
 _CONTINUE = SettleDecision("continue", False, False, False)
@@ -69,16 +72,26 @@ def suppress_post_call_content(*, has_calls: bool, has_open_tool_call: bool) -> 
 def _evaluate_open_call(
     state: ToolTurnSettleState, config: ToolTurnSettleConfig
 ) -> SettleDecision:
-    stalled = (state.now - state.last_open_chunk_ts) >= config.stall_timeout_s
-    decision = _CONTINUE
-    if stalled:
-        msg = f"tool call block stalled without progress for {config.stall_timeout_s:g}s"
-        decision = (
-            _FORCED_STOP
-            if state.has_calls
-            else SettleDecision("stall_error", True, True, False, msg)
+    """Оценивает незакрытый <tool_call>: усечение на EOF или зависание без прогресса."""
+    if state.proc_exited:
+        return SettleDecision(
+            "stall_error", True, True, False,
+            "truncated_tool_call: open tool call truncated at eof",
+            error_kind="truncated_tool_call", dispatch_allowed=False,
         )
-    return decision
+    stalled = (state.now - state.last_open_chunk_ts) >= config.stall_timeout_s
+    if not stalled:
+        return _CONTINUE
+    if state.has_calls and not config.fail_closed_open_call:
+        return _FORCED_STOP
+    msg = (
+        "stalled_tool_call: tool call block stalled without progress for "
+        f"{config.stall_timeout_s:g}s"
+    )
+    return SettleDecision(
+        "stall_error", True, True, False, msg,
+        error_kind="stalled_tool_call", dispatch_allowed=False,
+    )
 
 
 def _evaluate_closed_calls(
@@ -118,6 +131,14 @@ def evaluate_tool_turn_settle(
     elif state.has_calls:
         decision = _evaluate_closed_calls(state, config)
     return decision
+
+
+def evaluate_tool_turn_settle_fail_closed(
+    state: ToolTurnSettleState, config: ToolTurnSettleConfig
+) -> SettleDecision:
+    """Вычисляет политику завершения tool-turn в строгом fail-closed режиме (OPEN-04)."""
+    strict_config = replace(config, fail_closed_open_call=True)
+    return evaluate_tool_turn_settle(state, strict_config)
 
 
 def resolve_tool_turn_stop(
