@@ -85,3 +85,52 @@ def test_prepare_snapshot_already_populated_skips_file_read():
     deps = (cap_mod.RecoveredUsageSnapshot(), cap_mod._DEFAULT_CID_RE, must_not_read, cap_mod.RecoveredUsageSnapshot)
     res = cap_mod.prepare_step_usage_snapshot({"conversation_id": "12345678"}, object(), snap, deps)
     assert res is snap and res.last_step_usage[0] == 3
+
+
+def test_record_usage_rejects_non_dict_directly():
+    """Прямой вызов _record_usage с не-dict значением: мутация isinstance-фильтра на строке 92 должна падать."""
+    assert cap_mod._record_usage([1, 2, 3]) is None
+
+
+def test_record_usage_rejects_mixed_invalid_fields():
+    """Смешанные валидные и невалидные поля: and->or мутация на строке 99 должна отбрасываться (None)."""
+    assert cap_mod._record_usage({"type": "PLANNER_RESPONSE", "step_index": 1, "input_tokens": -1, "output_tokens": 3}) is None
+    assert cap_mod._record_usage({"type": "PLANNER_RESPONSE", "step_index": 1, "input_tokens": 2, "output_tokens": "bad"}) is None
+
+
+def test_recover_snapshot_short_circuit_never_reads_transcript():
+    """or->and мутация на строке 137: ранний return при cid='' или заполненном snap не должен читать файл."""
+    def must_not_read(cid: str):
+        raise AssertionError("must not read")
+
+    empty_snap = cap_mod.RecoveredUsageSnapshot()
+    res_empty = cap_mod.recover_step_usage_snapshot(snap=empty_snap, cid="", select_transcript_fn=must_not_read)
+    assert res_empty is empty_snap
+
+    filled_snap = cap_mod.RecoveredUsageSnapshot(last_step_usage=(3, 1, None, 2))
+    res_filled = cap_mod.recover_step_usage_snapshot(snap=filled_snap, cid="12345678", select_transcript_fn=must_not_read)
+    assert res_filled is filled_snap
+    assert res_filled.last_step_usage[0] == 3
+
+
+def test_recover_snapshot_finally_closes_real_fd(tmp_path, monkeypatch):
+    """Мутация >= -> < в finally (строка 83) должна ловиться: реальный прогон обязан закрыть fd ровно один раз."""
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text('{"type": "PLANNER_RESPONSE", "step_index": 1, "input_tokens": 2, "output_tokens": 3}\n', encoding="utf-8")
+
+    closed: list[int] = []
+    real_close = cap_mod.os.close
+
+    def wrapped_close(fd):
+        closed.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(cap_mod.os, "close", wrapped_close)
+
+    snap = cap_mod.RecoveredUsageSnapshot()
+
+    def select_transcript_fn(cid: str):
+        return str(transcript)
+
+    cap_mod.recover_step_usage_snapshot(snap=snap, cid="12345678", select_transcript_fn=select_transcript_fn)
+    assert len(closed) == 1
