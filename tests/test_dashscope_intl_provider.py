@@ -58,14 +58,13 @@ def test_dashscope_intl_compiled_fleet_and_4key_failover_order() -> None:
     assert qwen["default_effort"] == "high"
     assert (qwen["context_window"], qwen["max_tokens"]) == (984000, 65536)
 
-    expected_order = [*DASHSCOPE_PROVIDERS, "qoder-acp"]
+    expected_order = list(DASHSCOPE_PROVIDERS)
     qwen_routes = {r["backend"]: (r["weight"], r["priority"]) for r in qwen["routing"]["routes"]}
     assert qwen_routes == {
         "dashscope-intl": (0, 10),
         "dashscope-intl-k2": (0, 11),
         "dashscope-intl-k3": (0, 12),
         "dashscope-intl-k4": (0, 13),
-        "qoder-acp": (0, 20),
     }
     for i in range(25):
         assert list(route_order("qwen4-max", qwen, f"seed-{i}")) == expected_order
@@ -81,7 +80,7 @@ def test_provider_zero_overrides_exclude_dashscope_pool(monkeypatch, tmp_path) -
     overrides = WeightsOverrideDoc(providers=dict.fromkeys(DASHSCOPE_PROVIDERS, 0))
     routing = apply_weight_overrides("qwen4-max", qwen["routing"], overrides)
     assert all(routing["weight_sources"][pid] == "provider-override" for pid in DASHSCOPE_PROVIDERS)
-    assert list(route_order("qwen4-max", {**qwen, "routing": routing}, "seed")) == ["qoder-acp"]
+    assert list(route_order("qwen4-max", {**qwen, "routing": routing}, "seed")) == []
     kimi = next(m for m in fleet["models"] if m["id"] == "kimi-k3.1-pro")
     routing = apply_weight_overrides("kimi-k3.1-pro", kimi["routing"], overrides)
     assert list(route_order("kimi-k3.1-pro", {**kimi, "routing": routing}, "seed")) == ["neuralwatt"]

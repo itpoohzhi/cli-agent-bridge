@@ -67,14 +67,12 @@ def _model(doc: dict[str, Any], model_id: str) -> dict[str, Any]:
     raise AssertionError(f"model {model_id} missing in fleet.json")
 
 
-def test_fleet_routing_prefers_plan_and_keeps_qoder_as_zero_weight_reserve() -> None:
+def test_fleet_routing_uses_plan_without_retired_qoder() -> None:
     model = _model(_fleet(), "minimax-m4")
-    routes = {route["backend"]: route for route in model["routing"]["routes"]}
-    assert routes[PROVIDER]["weight"] == 100
-    assert routes[PROVIDER]["priority"] == 10
-    assert routes["qoder-acp"]["weight"] == 0
-    assert routes["qoder-acp"]["priority"] == 20
-    assert model["routing"]["legacy_backend"] == PROVIDER
+    assert model["backend"] == PROVIDER
+    assert "routing" not in model
+    assert _manifest()["routing"]["weight"] == 100
+    assert _manifest()["priority"] == 10
 
 
 def test_fleet_minimax_aliases_point_to_minimax_plan() -> None:

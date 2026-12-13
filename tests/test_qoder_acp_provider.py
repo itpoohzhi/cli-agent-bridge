@@ -199,6 +199,41 @@ def test_manifest_and_capabilities():
     assert "quorum_eligible" not in doc["models_overrides"]["minimax-m4"]
 
 
+def test_retired_qoder_is_disabled_and_absent_from_active_fleet():
+    manifest = yaml.safe_load((ROOT / "providers.d/qoder-acp.yaml").read_text())
+    assert manifest["enabled"] is False
+    fleet = json.loads((ROOT / "fleet.json").read_text())
+    assert fleet["backends"]["qoder-acp"]["enabled"] is False
+    for model in fleet["models"]:
+        assert model["backend"] != "qoder-acp"
+        assert all(route["backend"] != "qoder-acp" for route in model.get("routing", {}).get("routes", []))
+    assert {"minimax-m4", "step-5", "qwen4-max"} <= {m["id"] for m in fleet["models"]}
+    assert all(alias["backend"] != "qoder-acp" for alias in fleet["aliases"].values())
+    sidecar = json.loads((ROOT / "catalog.lock.json").read_text())
+    assert sidecar["providers"]["qoder-acp"]["enabled"] is False
+
+
+def test_retired_qoder_is_not_in_active_health_registry():
+    import server
+
+    assert server.BACKENDS.get("qoder-acp") is None
+    assert all(adapter.id != "qoder-acp" for adapter in server.BACKENDS.adapters())
+
+
+def test_retired_qoder_aliases_remain_parseable_without_active_routes():
+    from core import model_blocks_ssot as blocks
+
+    for alias in ("qoder", "qoder-acp", "qodercli"):
+        assert blocks.normalize_transport(alias) == "qoder-acp"
+        notes = f"## 2. Постоянные запреты\n| Qoder | `{alias}` | RETIRED | выведен |\n"
+        assert blocks.section2_denied_sets(notes)[2] == frozenset({"qoder-acp"})
+    for alias in ("minimax-plan", ":10830/minimax-plan/v1", ":10830/minimax-plan"):
+        assert blocks.normalize_transport(alias) == "minimax-plan"
+    assert blocks.cli_transports("minimax-m4") == ("minimax-plan",)
+    assert blocks.cli_transports("step-5") == ("stepfun-plan", "opencode-go")
+    assert "qoder-acp" not in blocks.cli_transports("qwen4-max")
+
+
 import json  # noqa: E402,F811
 import os  # noqa: E402,F811
 import stat  # noqa: E402,F811
@@ -722,10 +757,10 @@ def test_qoder_protected_sids_preserve_anon_and_active_at_capacity():
     assert drv.decode_line(_result_frame({"_meta": {"quota": {"total_credits": 0.9}}})).total_credits == pytest.approx(0.4)
 
 
-def test_qoder_provider_scope_registered():
+def test_retired_qoder_provider_scope_not_registered():
     import server
 
-    assert server.PROVIDER_SCOPES["qoder-acp"] == ("qoder",)
+    assert "qoder-acp" not in server.PROVIDER_SCOPES
 
 
 def test_persistent_mcp_gateway_reuses_acp_session_and_rebinds_cancel():

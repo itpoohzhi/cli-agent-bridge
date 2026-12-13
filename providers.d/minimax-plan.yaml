@@ -1,6 +1,6 @@
 # Провайдер minimax-plan: MiniMax по собственной подписке M Plan (Subscription Key).
 # Владелец 2026-12-12: Qoder ACP не используем (малые лимиты), MiniMax идёт прямым ключом подписки.
-# Primary выбирается весом 100 и priority 10; qoder-acp (priority 20) остаётся резервом.
+# Primary выбирается весом 100 и priority 10; Qoder ACP выведен 2026-12-13.
 manifest_version: 1
 provider_id: minimax-plan
 kind: passthrough
