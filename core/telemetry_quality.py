@@ -26,31 +26,34 @@ REDACTED_MARKER: str = "[REDACTED]"
 _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
-            r"(?i)\b(?:authorization|proxy-authorization)\s*[:=]\s*"
-            r"(?:bearer|basic|token|digest)\s+[^\s,;}]+"
+            r"(?i)\b(?:authorization|proxy-authorization)\s*+[:=]\s*+"
+            r"(?:bearer|basic|token|digest)\s++[^\s,;}]++"
         ),
         REDACTED_MARKER,
     ),
-    (re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._\-+/~=]+"), REDACTED_MARKER),
-    (re.compile(r"(?i)([a-z][a-z0-9+.\-]*://)[^/\s:@\"']+:[^@\s/\"']+@"), r"\1" + REDACTED_MARKER + "@"),
+    (re.compile(r"(?i)\b(?:bearer|basic)\s++[A-Za-z0-9._\-+/~=]++"), REDACTED_MARKER),
+    (
+        re.compile(r"(?i)(?<![a-z0-9+.\-])([a-z][a-z0-9+.\-]*+://)[^/\s:@\"']++:[^@\s/\"']++@"),
+        r"\1" + REDACTED_MARKER + "@",
+    ),
     (
         re.compile(
-            r"\b(?:sk-[A-Za-z0-9_.\-]{6,}|sk_live_[A-Za-z0-9_\-]{6,}|rk-[A-Za-z0-9_\-]{6,}"
-            r"|AIza[0-9A-Za-z_\-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{10,}"
-            r"|glpat-[A-Za-z0-9_\-]{6,}|AKIA[0-9A-Z]{12,}|xox[baprs]-[A-Za-z0-9\-]{6,})"
+            r"\b(?:sk-[A-Za-z0-9_.\-]{6,}+|sk_live_[A-Za-z0-9_\-]{6,}+|rk-[A-Za-z0-9_\-]{6,}+"
+            r"|AIza[0-9A-Za-z_\-]{8,}+|gh[pousr]_[A-Za-z0-9]{8,}+|github_pat_[A-Za-z0-9_]{10,}+"
+            r"|glpat-[A-Za-z0-9_\-]{6,}+|AKIA[0-9A-Z]{12,}+|xox[baprs]-[A-Za-z0-9\-]{6,}+)"
         ),
         REDACTED_MARKER,
     ),
-    (re.compile(r"\beyJ[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]*"), REDACTED_MARKER),
+    (re.compile(r"\beyJ[A-Za-z0-9_\-]{4,}+\.[A-Za-z0-9_\-]{4,}+\.[A-Za-z0-9_\-]*+"), REDACTED_MARKER),
     (
         re.compile(
             r"(?i)(?:\\?[\"'])?(?:api[_-]?key|token|secret|password|passwd|pwd|authorization|client_secret|key)(?:\\?[\"'])?"
-            r"\s*[:=]\s*(?:"
-            r"\\\"(?>(?:[^\"\\]+|\\\\\\\\|\\\\\\\"|\\{1,3}+[^\"\\])*)(?:\\{0,2}\"|\\*$)"
-            r"|\\'(?>(?:[^'\\]+|\\\\\\\\|\\\\\\'|\\{1,3}+[^'\\])*)(?:\\{0,2}'|\\*$)"
+            r"\s*+[:=]\s*+(?:"
+            r"\\\"(?>(?:[^\"\\]++|\\\\\\\\|\\\\\\\"|\\{1,3}+[^\"\\])*)(?:\\{0,2}\"|\\*$)"
+            r"|\\'(?>(?:[^'\\]++|\\\\\\\\|\\\\\\'|\\{1,3}+[^'\\])*)(?:\\{0,2}'|\\*$)"
             r"|\"(?>(?:\\[\s\S]|[^\"\\])*)(?:\"|\\?$)"
             r"|'(?>(?:\\[\s\S]|[^'\\])*)(?:'|\\?$)"
-            r"|[^\s,;}]+"
+            r"|[^\s,;}]++"
             r")"
         ),
         REDACTED_MARKER,
@@ -58,7 +61,7 @@ _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _RATE_LIMIT_RE: re.Pattern[str] = re.compile(
-    r"(?i)(?:rate[\s_-]*limit|\brate\b|\bquota\b|\blimit(?:ed|s)?\b|too\s+many|throttl\w*)"
+    r"(?i)(?:rate[\s_-]*+limit|\brate\b|\bquota\b|\blimit(?:ed|s)?\b|too\s++many|throttl\w*+)"
 )
 
 

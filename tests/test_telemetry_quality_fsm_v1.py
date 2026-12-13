@@ -280,3 +280,15 @@ def test_fsm_dto_are_frozen() -> None:
     for obj, attr in ((snap, "epoch"), (event, "epoch"), (decision, "accepted")):
         with pytest.raises(FrozenInstanceError, match="cannot assign to field"):
             setattr(obj, attr, 0)
+
+
+def test_redact_sensitive_text_linear_time_no_redos() -> None:
+    """CWE-1333: редакция линейна по времени и сохраняет маскирование URL-учёток."""
+    t0 = time.perf_counter()
+    plain, plain_changed = redact_sensitive_text("a" * 50_000)
+    cleaned, url_changed = redact_sensitive_text("https://" + "a" * 50_000 + " https://user:secret@host/x")
+    bearer_clean, bearer_changed = redact_sensitive_text("Bearer " + "a" * 50_000)
+    assert time.perf_counter() - t0 < 0.5
+    assert plain == "a" * 50_000 and plain_changed is False
+    assert url_changed is True and "user:secret@" not in cleaned and "https://[REDACTED]@host/x" in cleaned
+    assert bearer_changed is True and bearer_clean == "[REDACTED]"
