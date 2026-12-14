@@ -5,7 +5,7 @@ import math
 import os
 import stat
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,7 +38,7 @@ _THREAD_LOCK = RLock()
 _SQ_REASONS = ("sliding_quarantine", "quarantine_v2")
 
 
-def _stamp(record: Record) -> Stamp | None:
+def _stamp(record: Mapping[str, object]) -> Stamp | None:
     """Проверяет полное поколение; старый формат без поколения допустим."""
     if "mirror_boot_id" not in record and "mirror_epoch" not in record:
         return None
@@ -52,9 +52,14 @@ def _stamp(record: Record) -> Stamp | None:
     return boot, epoch, version
 
 
-def _owned(record: Record) -> bool:
+def _owned(record: Mapping[str, object]) -> bool:
     """Recognize SQ generations and the migrated legacy quarantine projection."""
     return _stamp(record) is not None or record.get("reason") in _SQ_REASONS
+
+
+def is_owned_record(record: Mapping[str, object]) -> bool:
+    """Expose the single SQ ownership predicate to runtime confirmation checks."""
+    return _owned(record)
 
 
 def _expiry(record: Record) -> float:
@@ -190,7 +195,7 @@ class LockedCacheMirror:
         raw = cast("dict[str, object]", value)
         tombstones = _records(raw.pop("_tombstones", {}), tombstones=True)
         entries = _records(raw)
-        if entries.keys() & tombstones.keys():
+        if any(_owned(entries[k]) for k in entries.keys() & tombstones.keys()):
             raise CacheLockError("Ключ одновременно активен и удалён")
         return entries, tombstones
 
@@ -200,9 +205,7 @@ class LockedCacheMirror:
         data["_tombstones"] = tombstones
         temporary: Path | None = None
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", dir=self.cache_path.parent, delete=False
-            ) as stream:
+            with tempfile.NamedTemporaryFile(mode="w", dir=self.cache_path.parent, delete=False) as stream:
                 temporary = Path(stream.name)
                 os.fchmod(stream.fileno(), 0o600)
                 json.dump(data, stream, allow_nan=False, separators=(",", ":"))
@@ -217,11 +220,7 @@ class LockedCacheMirror:
     @staticmethod
     def _prune(entries: Records, tombstones: Records, now_s: float) -> int:
         """Удаляет просроченные значения, сохраняя известные поколения."""
-        expired = [
-            key
-            for key, record in entries.items()
-            if _owned(record) and _expiry(record) <= now_s
-        ]
+        expired = [key for key, record in entries.items() if _owned(record) and _expiry(record) <= now_s]
         for key in expired:
             record = entries.pop(key)
             if _stamp(record) is not None:
@@ -247,9 +246,7 @@ class LockedCacheMirror:
             return False
         if previous is None and len(owned_keys) >= self.max_keys:
             raise CacheLockError("Превышен max_keys; защита не вытесняется")
-        record: Record = dict(
-            zip(_STAMP_FIELDS, (delta.boot_id, delta.epoch, delta.pair_version))
-        )
+        record: Record = dict(zip(_STAMP_FIELDS, (delta.boot_id, delta.epoch, delta.pair_version)))
         owned_keys.add(delta.cache_key)
         entries.pop(delta.cache_key, None)
         tombstones.pop(delta.cache_key, None)
@@ -269,11 +266,14 @@ class LockedCacheMirror:
         with self._locked():
             entries, tombstones = self._read()
             pruned = self._prune(entries, tombstones, now_s)
+            cleaned = [k for k in entries.keys() & tombstones.keys() if not _owned(entries[k])]
+            for key in cleaned:
+                tombstones.pop(key, None)
             owned_keys = set(tombstones)
             owned_keys.update(key for key, record in entries.items() if _owned(record))
             state = (entries, tombstones, owned_keys)
             applied = sum(self._apply(delta, state, now_s) for delta in deltas)
-            if applied or pruned:
+            if applied or pruned or cleaned:
                 self._write(entries, tombstones)
             return CacheApplyResult(applied, len(deltas) - applied, pruned)
 
@@ -289,9 +289,7 @@ class LockedCacheMirror:
         """Read the persisted epoch fence, including expired entries and tombstones."""
         with self._locked():
             entries, tombstones = self._read()
-            stamps = (
-                _stamp(record) for record in (*entries.values(), *tombstones.values())
-            )
+            stamps = (_stamp(record) for record in (*entries.values(), *tombstones.values()))
             return max((stamp[1] for stamp in stamps if stamp is not None), default=0)
 
     def clear_key(self, cache_key: str, stamp: Stamp, now_s: float) -> bool:

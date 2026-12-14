@@ -4,7 +4,7 @@ import math
 from pathlib import Path
 from threading import RLock
 
-from core.sq_cache_lock import CacheLockError, LockedCacheMirror
+from core.sq_cache_lock import CacheLockError, LockedCacheMirror, is_owned_record
 from core.sq_cache_projection import CacheProjectionDelta, CoalescingCacheProjector
 from core.sq_checkpoint import (
     CheckpointEnvelope,
@@ -177,6 +177,8 @@ class RuntimeEffects:
         active = self.mirror.read_active(now_s)
         for delta in deltas:
             record = active.get(delta.cache_key)
+            if record is not None and not is_owned_record(record):
+                continue
             if delta.action == "clear" or delta.expires_at_s <= now_s:
                 if record is not None:
                     return False
