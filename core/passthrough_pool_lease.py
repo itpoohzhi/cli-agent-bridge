@@ -48,10 +48,20 @@ def pool_vendors() -> frozenset[str]:
     )
 
 
-def resolve_pool_vendor(config: Mapping[str, object]) -> str | None:
+def resolve_pool_vendor(
+    config: Mapping[str, object], adapter_name: str | None = None,
+) -> str | None:
     failover = config.get("failover")
     pool = failover.get("pool") if isinstance(failover, Mapping) else None
-    candidates = (config.get("quota_group"), pool, config.get("id"), config.get("name"))
+    candidates = (
+        config.get("quota_group"),
+        config.get("failover_pool"),
+        pool,
+        config.get("owned_by"),
+        config.get("id"),
+        config.get("name"),
+        adapter_name,
+    )
     for candidate in candidates:
         if not isinstance(candidate, str):
             continue
@@ -148,7 +158,7 @@ def _configured_egress_profile(config: Mapping[str, object]) -> str | None:
 def acquire_attempt_lease(adapter: Any, exchange: Any) -> AttemptPoolLease:
     if not pool_lease_enabled():
         return AttemptPoolLease(adapter, None)
-    vendor = resolve_pool_vendor(adapter.config)
+    vendor = resolve_pool_vendor(adapter.config, getattr(adapter, "name", None))
     if vendor is None:
         return AttemptPoolLease(adapter, None)
     headers = {str(key).lower(): value for key, value in exchange.headers.items()}

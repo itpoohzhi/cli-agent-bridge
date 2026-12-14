@@ -342,3 +342,47 @@ def test_egress_profile_mismatch_fails_closed(
 
     with pytest.raises(PoolLeaseUnavailableError, match="egress_profile_mismatch"):
         pool.acquire_attempt_lease(adapter, exchange)
+
+
+def test_resolve_pool_vendor_matches_compiled_fleet_backends(
+    server: Server, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fleet_path = Path(__file__).resolve().parents[1] / "fleet.json"
+    backends: dict[str, dict[str, Any]] = json.loads(
+        fleet_path.read_text(encoding="utf-8"),
+    )["backends"]
+
+    for backend_name in ("opencode-go", "opencode-go-subq", "opencode-go-claude"):
+        cfg = backends[backend_name]
+        assert pool.resolve_pool_vendor(cfg) == "opencode-go", backend_name
+        assert pool.pool_credential_ready(cfg) is True, backend_name
+
+    # Explicit owned_by-only shape matching opencode-go-claude and adapter-name-only fallback
+    assert pool.resolve_pool_vendor({"owned_by": "opencode-go-claude"}) == "opencode-go"
+    assert pool.resolve_pool_vendor({}, "opencode-go-subq") == "opencode-go"
+    assert pool.resolve_pool_vendor({"kind": "passthrough"}, adapter_name="opencode-go") == (
+        "opencode-go"
+    )
+
+    # Zero false positives on non-opencode-go backends from compiled fleet.json
+    for backend_name in ("neuralwatt", "opencode-zen", "opencode-resident"):
+        cfg = backends[backend_name]
+        assert pool.resolve_pool_vendor(cfg, backend_name) is None, backend_name
+        assert pool.pool_credential_ready(cfg) is False, backend_name
+
+    # Runtime acquire_attempt_lease passes adapter.name fallback into resolve_pool_vendor
+    adapter = SimpleNamespace(name="opencode-go-subq", config={"timeout_s": 180})
+    exchange = SimpleNamespace(
+        request={"model": "qwen3-coder"},
+        headers={"x-opencode-session": "session"},
+        sink=SimpleNamespace(),
+    )
+    context = pool.acquire_attempt_lease(adapter, exchange)
+    try:
+        assert context.lease is not None
+        assert context.lease.vendor_id == "opencode-go"
+    finally:
+        context.close()
+
+    monkeypatch.setenv("BRIDGE_SUBSCRIPTION_POOL_ENABLED", "false")
+    assert pool.pool_credential_ready(backends["opencode-go"]) is False
