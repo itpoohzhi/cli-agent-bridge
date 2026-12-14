@@ -7,18 +7,29 @@ import stat
 from collections.abc import Mapping
 
 from core.env_hot_reload import get_hot_env_value
+from core.passthrough_pool_lease import pool_credential_ready
 from core.transport_settings import TransportSettings
 
-_CREDENTIAL_FIELDS = ("api_key_ref", "api_key_env", "api_key")
+_CREDENTIAL_FIELDS = ("_leased_credential", "api_key_ref", "api_key_env", "api_key")
+
+
+class CredentialError(RuntimeError):
+    """Credential validation failed without exposing its value."""
 
 
 def _validated_credential(value: object, limit: int) -> str:
     if not isinstance(value, str) or len(value) > limit:
         return ""
     key = value.strip()
-    # Bearer передаётся в HTTP-заголовке: пробелы и управляющие байты недопустимы.
     if not key or any(not 33 <= ord(char) <= 126 for char in key):
         return ""
+    return key
+
+
+def _validate_credential(value: str, source: str) -> str:
+    key = _validated_credential(value, len(value))
+    if not key:
+        raise CredentialError(f"{source}_credential_invalid")
     return key
 
 
@@ -68,13 +79,13 @@ def resolve_credential(
     env: Mapping[str, str] | None = None,
     settings: TransportSettings | None = None,
 ) -> str:
-    """Разрешает ref → env → literal без кэша и без клиентского Authorization.
-
-    Объявленный источник авторитетен: отсутствие, отзыв, ошибка чтения или
-    невалидное значение не разрешают переход к другому, возможно старому ключу.
-    Потребитель повторно вызывает resolver перед send, не сохраняя readiness-key.
-    """
+    """Разрешает lease → ref → env → literal без кэша."""
+    leased = config.get("_leased_credential")
     limits = settings if settings is not None else TransportSettings.from_env(env)
+    if isinstance(leased, str) and leased.strip():
+        if len(leased) > limits.credential_max_bytes:
+            raise CredentialError("pool_lease_credential_invalid")
+        return _validate_credential(leased, "pool_lease")
     source = os.environ if env is None else env
     if config.get("api_key_ref") not in (None, ""):
         value = _reference_key(
@@ -97,7 +108,11 @@ def credential_ready(
     env: Mapping[str, str] | None = None,
     settings: TransportSettings | None = None,
 ) -> bool:
-    """Проверяет текущий источник тем же resolver, который используется send."""
+    """Проверяет текущий источник, учитывая возможность получить pool lease."""
     if not credential_required(config):
         return True
-    return bool(resolve_credential(config, env, settings))
+    try:
+        ready = bool(resolve_credential(config, env, settings))
+    except CredentialError:
+        ready = False
+    return ready or pool_credential_ready(config)
