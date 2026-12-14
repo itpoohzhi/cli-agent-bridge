@@ -23,6 +23,7 @@ from core.exec_loop_types import (
     LoopOutcome, LoopSinkProtocol, ToolCallRequest,
 )
 from core.exec_profile_sessions import ExecTurnLease
+from core.exec_profile_dispatch import apply_exec_plan_to_ctx
 from core.exec_profile_types import ExecConfigSnapshot, ExecPlan
 from core.http_post_routing import PostRoute
 from tests.test_exec_loop_contract import Sink, context
@@ -226,3 +227,46 @@ def test_f009_patch_permissions(tmp_path: Path) -> None:
         assert stat.S_IMODE(path.stat().st_mode) == 0o755
     finally:
         runtime.close()
+
+
+@pytest.mark.parametrize("field,missing", [
+    ("requested_turn_id", True), ("requested_turn_id", False), ("resume_turn_id", False),
+])
+def test_native_exec_turn_scope_allowed(field: str, missing: bool) -> None:
+    get_turn, send = Mock(), Mock()
+    get_turn.side_effect = LookupError("new turn") if missing else None
+    get_turn.return_value = SimpleNamespace(exec_authorization_scope="scope")
+    host = SimpleNamespace(TURN_MANAGER=SimpleNamespace(get_turn=get_turn), _owner_token_hash=Mock(return_value="owner"))
+    handler = SimpleNamespace(_send=send)
+    route = cast(PostRoute, cast(object, SimpleNamespace(host=host, handler=handler)))
+    ctx: dict[str, object] = {field: "turn-id"}
+    assert apply_exec_plan_to_ctx(route, ctx, plan("/project")) is True
+    assert ctx["exec_authorization_scope"] == "scope"
+    get_turn.assert_called_once_with("turn-id", owner_token_hash="owner")
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("field,failure,scope", [
+    ("resume_turn_id", LookupError, "scope"),
+    ("requested_turn_id", PermissionError, "scope"),
+    ("resume_turn_id", PermissionError, "scope"),
+    ("requested_turn_id", ValueError, "scope"),
+    ("resume_turn_id", ValueError, "scope"),
+    ("requested_turn_id", None, "foreign-scope"),
+    ("requested_turn_id", None, None),
+    ("resume_turn_id", None, "foreign-scope"),
+    ("resume_turn_id", None, None),
+])
+def test_native_exec_turn_scope_forbidden(field: str, failure: type[Exception] | None, scope: str | None) -> None:
+    get_turn, send = Mock(), Mock()
+    get_turn.side_effect = failure
+    get_turn.return_value = SimpleNamespace(exec_authorization_scope=scope)
+    host = SimpleNamespace(TURN_MANAGER=SimpleNamespace(get_turn=get_turn), _owner_token_hash=Mock(return_value="owner"))
+    handler = SimpleNamespace(_send=send)
+    route = cast(PostRoute, cast(object, SimpleNamespace(host=host, handler=handler)))
+    ctx: dict[str, object] = {field: "turn-id", "authorization_scope": "scope"}
+    assert apply_exec_plan_to_ctx(route, ctx, plan("/project")) is False
+    assert "exec_authorization_scope" not in ctx
+    send.assert_called_once()
+    status, error = cast(tuple[int, dict[str, dict[str, object]]], send.call_args.args)
+    assert status == 403 and error["error"]["code"] == "exec_profile_forbidden"

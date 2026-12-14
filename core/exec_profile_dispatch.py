@@ -98,13 +98,15 @@ def authorize_route_execution(route: PostRoute, adapter: Any) -> tuple[ExecPlan 
     return None
 
 
-def _attach_scope_matches(route: PostRoute, turn_id: str, scope: str) -> bool:
+def _attach_scope_matches(route: PostRoute, turn_id: str, scope: str, *, allow_missing: bool = False) -> bool:
     """Не доверяет scope из тела и проверяет существующий серверный ход."""
     try:
         turn = route.host.TURN_MANAGER.get_turn(
             turn_id, owner_token_hash=route.host._owner_token_hash(route.handler),
         )
-    except (LookupError, ValueError, PermissionError):
+    except LookupError:
+        return allow_missing
+    except (ValueError, PermissionError):
         return False
     return getattr(turn, "exec_authorization_scope", None) == scope
 
@@ -130,7 +132,9 @@ def apply_exec_plan_to_ctx(route: PostRoute, ctx: dict[str, Any], plan: ExecPlan
     ctx["cwd"] = plan.canonical_cwd or ""
     for key in ("requested_turn_id", "resume_turn_id"):
         turn_id = ctx.get(key)
-        if turn_id and not _attach_scope_matches(route, turn_id, plan.authorization_scope):
+        if turn_id and not _attach_scope_matches(
+            route, turn_id, plan.authorization_scope, allow_missing=(key == "requested_turn_id"),
+        ):
             reject_exec_error(route.handler, 403, ERR_EXEC_PROFILE_FORBIDDEN, "turn attach scope mismatch")
             return False
     ctx["exec_authorization_scope"] = plan.authorization_scope
