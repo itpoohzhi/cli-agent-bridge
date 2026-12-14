@@ -144,6 +144,7 @@ def _resolve_req_id(run: object, req_id: str) -> str:
     opts = getattr(run, "_lossless_options", None)
     for cand in (
         req_id,
+        getattr(run, "req_id", None),
         getattr(run, "request_id", ""),
         getattr(run, "_request_id", ""),
         getattr(opts, "request_id", ""),

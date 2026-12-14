@@ -5455,6 +5455,7 @@ class Run:
         work_dir = cwd if (cwd and os.path.isdir(cwd)) else str(WORKSPACE)
         self.work_dir = work_dir
         self.mode = mode
+        self.model = model
         self.tag = tag
         cli_mode = slot_and_session.resolve_cli_mode(mode)
         pol_cfg = PolicyConfig(
@@ -6769,9 +6770,9 @@ class Handler(BaseHTTPRequestHandler):
             f"first_event_ms={elapsed(getattr(run, 'first_event_at', None))} "
             f"ttft_reasoning_ms={elapsed(getattr(run, 'first_reasoning_at', None))} "
             f"ttfc_ms={ttfc} gen_ms={gen_ms} "
-            f"stream_chunks={getattr(run, 'stream_chunks', '-')}"
+            f"stream_chunks={getattr(run, 'stream_chunks', '-')} "
             f"{_usage_log_fields(out.get('usage_resolved'))} "
-            f"err={_err_summary(out.get('err'))!r} {tag}"
+            f"err={_err_summary(out.get('err'))!r} {tag} {_u_fin.format_turn_timing_fields(out)}"
         )
 
     def _job_client_gone(self) -> bool:
@@ -7042,8 +7043,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     out = self._execute(run, on_text, on_tool_trace, on_reasoning, keepalive, **({"turn_complete": stop_hook} if stop_hook is not None else {}))
                     d_en, d_max = _lsc.usage_drain_settings(config_path=DYNAMIC_CONFIG_PATH)
-                    _u_fin.ensure_drained_before_usage(run, out, drain_max_s=d_max, enabled=d_en)
-                    self._attach_resolved_usage(run, out, model)
+                    _u_fin.ensure_drained_before_usage(run, out, drain_max_s=d_max, enabled=d_en, before_emit=lambda: self._attach_resolved_usage(run, out, model))
                     _TURN_RESILIENCE.recover(ctx, run, out, _log)
                     finalize = ctx.get("finalize_timeout")
                     if finalize is not None and out.get("state") in (

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import Callable, Mapping, MutableMapping
 from types import MappingProxyType
-from typing import cast
+from typing import Any, cast
 
 from core.telemetry_bridge_emit import BridgeTelemetryEmitter
 from core.telemetry_spool import bridge_telemetry_enabled, resolve_spool_config
@@ -24,6 +25,36 @@ _emitter_lock, _emitter_dir = threading.Lock(), ""
 _emitter: BridgeTelemetryEmitter | None = None
 
 
+def _finite_number(value: object) -> float | None:
+    try:
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            return float(value)
+    except (OverflowError, ValueError):
+        return None
+    return None
+
+
+def compute_turn_timing(
+    run: object, out: Mapping[str, object], *, clock: Callable[[], float] = time.monotonic,
+) -> tuple[int, float | None]:
+    """Возвращает независимые wall-clock текущего хода и CLI cumulative."""
+    started, now = _finite_number(getattr(run, "started", None)), _finite_number(clock())
+    elapsed_ms = _finite_number((now - started) * 1000.0) if started is not None and now is not None else None
+    wall_ms = max(0, round(elapsed_ms)) if elapsed_ms is not None else 0
+    cumulative = _finite_number(out.get("duration_s"))
+    return wall_ms, cumulative if cumulative is not None and cumulative >= 0.0 else None
+
+
+def format_turn_timing_fields(out: Mapping[str, Any] | None) -> str:
+    """Форматирует безопасный timing-хвост строки done."""
+    fields = out if out is not None else {}
+    wall = fields.get("turn_wall_ms")
+    wall_ms = wall if isinstance(wall, int) and not isinstance(wall, bool) and wall >= 0 else 0
+    cumulative = _finite_number(fields.get("cli_cumulative_s"))
+    cumulative_text = f"{cumulative:.3f}" if cumulative is not None and cumulative >= 0.0 else "none"
+    return f"turn_wall_ms={wall_ms} cli_cumulative_s={cumulative_text}"
+
+
 def _remaining(deadline: float, clock: Callable[[], float]) -> float:
     return max(0.0, deadline - clock())
 
@@ -34,6 +65,7 @@ def ensure_drained_before_usage(
     *,
     drain_max_s: float,
     enabled: bool = True,
+    before_emit: Callable[[], None] | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> bool:
     """Short-circuit (0 мс) на штатном _finish_done; иначе bounded terminal_drain + retained_events + join."""
@@ -61,6 +93,12 @@ def ensure_drained_before_usage(
             if callable(join_fn):
                 _ = join_fn(timeout=rem_join)
         did_drain = True
+    if isinstance(out, dict):
+        turn_wall_ms, cli_cumulative_s = compute_turn_timing(run, out, clock=clock)
+        out["turn_wall_ms"] = turn_wall_ms
+        out["cli_cumulative_s"] = cli_cumulative_s
+    if callable(before_emit):
+        before_emit()
     emit_agy_turn_telemetry(run, out)
     return did_drain
 
@@ -193,22 +231,20 @@ def _agy_status_error(out: Mapping[str, object]) -> tuple[int, str | None]:
     return status, msg[:120]
 
 
-def _build_agy_event(run: object, out: Mapping[str, object]) -> dict[str, object]:
+def _build_agy_event(
+    run: object, out: Mapping[str, object], *, clock: Callable[[], float] = time.monotonic,
+) -> dict[str, object]:
     res = out.get("result")
     model = getattr(run, "model", None) or (res.get("model") if isinstance(res, Mapping) else None) or out.get("model") or ""
-    dur_s, started = out.get("duration_s"), getattr(run, "started", None)
-    if isinstance(dur_s, (int, float)):
-        total_ms = max(0.0, float(dur_s) * 1000.0)
-    elif isinstance(started, (int, float)):
-        total_ms = max(0.0, (time.monotonic() - float(started)) * 1000.0)
-    else:
-        total_ms = 0.0
+    turn_wall_ms = out.get("turn_wall_ms")
+    if not isinstance(turn_wall_ms, int) or isinstance(turn_wall_ms, bool) or turn_wall_ms < 0:
+        turn_wall_ms, _ = compute_turn_timing(run, out, clock=clock)
     status, error_type = _agy_status_error(out)
     chunks = getattr(run, "stream_chunks", 0)
     return {
         "request_id": getattr(run, "req_id", None), "turn_id": getattr(run, "turn_id", None),
         "model": str(model), "backend_id": "agy", "route_mode": "cli", "bridge_source": "agy-bridge",
-        "status_code": status, "error_type": error_type, "total_ms": total_ms,
+        "status_code": status, "error_type": error_type, "total_ms": float(turn_wall_ms),
         "stream_chunks": chunks if isinstance(chunks, int) else 0,
         "response_bytes": len(str(out.get("text") or "").encode("utf-8")), **_agy_usage(out),
     }

@@ -227,7 +227,7 @@ class _SseBodyRunner:
         if is_present(runtime):
             success = {("done", 0, True): True}.get((out.get("state"), out.get("rc"), any((out.get("text"), out.get("reasoning")))), False)
             snapshot = runtime.mark_completed(self.time.monotonic(), succeeded=success)
-            return dict(out, **build_final_outcome(out, snapshot, req_id=str(self.s.ctx.get("tag", "")), cid=self.cid))
+            return dict(out, **build_final_outcome(out, snapshot, req_id=str(self.s.ctx.get("req_id") or ""), cid=self.cid))
         if all((self.expired(), not self.cancelled())):
             out.update(state="timeout", rc=124, err="retry_budget_exhausted", timeout_limit_s=self._attempt_budget)
         return out
