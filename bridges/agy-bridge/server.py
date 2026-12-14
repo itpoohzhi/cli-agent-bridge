@@ -5449,6 +5449,10 @@ class Run:
         req_id: str = "",
         extra_env: Mapping[str, str] | None = None,
         chat_key: str = "",
+        subagent_id: str = "",
+        subagent_role: str = "",
+        user_agent: str = "",
+        client_ip: str = "",
     ):
         launcher = _launcher()
         WORKSPACE.mkdir(parents=True, exist_ok=True)
@@ -5456,6 +5460,11 @@ class Run:
         self.work_dir = work_dir
         self.mode = mode
         self.tag = tag
+        self.model = model
+        self.subagent_id = subagent_id
+        self.subagent_role = subagent_role
+        self.user_agent = user_agent
+        self.client_ip = client_ip
         cli_mode = slot_and_session.resolve_cli_mode(mode)
         pol_cfg = PolicyConfig(
             skip_permissions_policy=os.environ.get("AGY_BRIDGE_SKIP_PERMISSIONS_POLICY", "scoped"),
@@ -7018,6 +7027,10 @@ class Handler(BaseHTTPRequestHandler):
                         req_id=str(ctx.get("req_id") or ""),
                         extra_env=ctx.get("extra_env"),
                         chat_key=resolve_run_chat_key(ctx),
+                        subagent_id=str(ctx.get("subagent_id") or ""),
+                        subagent_role=str(ctx.get("subagent_role") or ""),
+                        user_agent=str(ctx.get("user_agent") or ""),
+                        client_ip=str(ctx.get("client_ip") or ""),
                     )
                     self._metric_run = run
                     is_persistent = bool(getattr(run, "_persistent_mode", False))
@@ -7781,6 +7794,10 @@ class Handler(BaseHTTPRequestHandler):
                 "registry_owned_cid": owned_cid,
                 "t_req_start": t_req_start,
                 "req_id": req_id,
+                "subagent_id": sub_id,
+                "subagent_role": (self.headers.get("X-Subagent-Role") or "").strip().lower(),
+                "user_agent": self.headers.get("User-Agent") or "",
+                "client_ip": self.client_address[0] if self.client_address else "",
                 "client_retry_budget": parse_retry_budget_header(self.headers),
                 "step_job_id": str(self.headers.get("X-Idempotency-Key") or req.get("step_job_id") or ""),
                 # Эмуляция: модель зовёт инструменты клиента, нативные agy выключены.

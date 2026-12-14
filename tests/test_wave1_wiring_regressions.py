@@ -269,3 +269,16 @@ def test_f001_f011_agy_int_overflow_and_result_is_error(
     assert len(recs) == 1
     assert recs[0]["status_code"] == 502 and recs[0]["error_type"] == "done:tool_crash"
     assert recs[0]["prompt_tokens"] == 0 and recs[0]["completion_tokens"] == 0
+
+
+def test_agy_event_includes_model_and_caller_attrs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    a_mod = _load_mod("agy_fin_caller_model", "bridges/agy-bridge/agy_runtime/turn_usage_finalize.py")
+    spool_dir = tmp_path / "spool-caller"
+    monkeypatch.setenv("BRIDGE_TELEMETRY_BRIDGES", "1")
+    monkeypatch.setenv("BRIDGE_TELEMETRY_SPOOL_DIR", str(spool_dir))
+    run = SimpleNamespace(req_id="r-1", turn_id="t-1", model="gemini-4-neon", started=0.0,
+                          subagent_id="panel-judge-k1", subagent_role="panel",
+                          user_agent="Python-urllib/3.14", client_ip="127.0.0.1")
+    assert a_mod.emit_agy_turn_telemetry(run, {"state": "done", "rc": 0, "result": {}}) is True
+    rec = _spool_records(spool_dir)[0]
+    assert rec["model"] == "gemini-4-neon" and rec["subagent_id"] == "panel-judge-k1" and rec["subagent_role"] == "panel"

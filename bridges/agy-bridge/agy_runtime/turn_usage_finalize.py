@@ -208,6 +208,10 @@ def _build_agy_event(run: object, out: Mapping[str, object]) -> dict[str, object
     return {
         "request_id": getattr(run, "req_id", None), "turn_id": getattr(run, "turn_id", None),
         "model": str(model), "backend_id": "agy", "route_mode": "cli", "bridge_source": "agy-bridge",
+        "subagent_id": getattr(run, "subagent_id", None) or None,
+        "subagent_role": getattr(run, "subagent_role", None) or None,
+        "user_agent": getattr(run, "user_agent", None) or None,
+        "client_ip": getattr(run, "client_ip", None) or None,
         "status_code": status, "error_type": error_type, "total_ms": total_ms,
         "stream_chunks": chunks if isinstance(chunks, int) else 0,
         "response_bytes": len(str(out.get("text") or "").encode("utf-8")), **_agy_usage(out),
