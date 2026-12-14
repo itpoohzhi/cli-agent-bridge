@@ -14,6 +14,7 @@ from core.model_modalities import supports_images
 from core.operation_ledger import durable_retry_ledger_enabled
 from core.request_retry_budget import begin_ledger_request, ledger_attempt_scope, ledger_bound_route
 from core.effort_policy import pin_wire_effort
+from core.exec_loop_facade import dispatch_passthrough_attempt, exec_effect_blocks_failover
 from core.http_post_dispatch import _cleanup_post, _passthrough, dispatch_route
 from core.http_post_ingress import begin_post, read_post_request
 from core.http_post_routing import prepare_post_body, resolve_post_route, selected_route_allowed
@@ -198,13 +199,11 @@ def _attempt(route: Any, spec: Any, body: Any, attempt: RouteAttempt) -> None:
         route.handler._transport_attempt = None
 
 def _dispatch_attempt(selected: Any, adapter: Any, body: Any, spec: Any) -> None:
-    if isinstance(adapter, selected.host.PassthroughAdapter) and spec.credential_ref is not None:
-        # Только credential overlay требует локального adapter; реестр не меняется.
-        _passthrough(selected, adapter, body)
-    else:
-        dispatch_route(selected, body)
+    dispatch_passthrough_attempt(selected, adapter, body, spec, _passthrough, dispatch_route)
 
 def _replay_gate(route: Any, state: AttemptState | None, config: RetryBudgetConfig, declared: RouteFailover | None = None) -> bool:
+    if exec_effect_blocks_failover(route.handler):
+        return False
     from core.request_retry_replay import replay_gate
     return replay_gate(route, state, config, declared, _effort(route))
 

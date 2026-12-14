@@ -34,6 +34,18 @@ def _unsupported(adapter_kind: str, protocol: str) -> BackendExecCapabilities:
     )
 
 
+def _server_loop_caps(adapter_kind: str, protocol: str) -> BackendExecCapabilities:
+    return BackendExecCapabilities(
+        adapter_kind=adapter_kind,
+        protocol=protocol,
+        supported_profiles=ALLOWED_EXEC_PROFILES,
+        supports_server_native=True,
+        supports_client_tools=True,
+        translator_id="exec-server-loop",
+        capability_fingerprint=f"server-loop:{adapter_kind}:{protocol}:ro,coder,direct-full",
+    )
+
+
 _NATIVE: Final[tuple[BackendExecCapabilities, ...]] = (
     _native("codex-app-server-v2", "codex-v2:ro,coder,direct-full"),
     _native("claude-stream-json", "claude-stream-json:ro,coder,direct-full"),
@@ -56,6 +68,8 @@ _HTTP_PROTOCOLS: Final[tuple[str, ...]] = (
     "cloudru",
     "opencode-go",
     "stepfun-plan",
+    "agy",
+    "minimax-plan",
 )
 _UNSUPPORTED: Final[tuple[BackendExecCapabilities, ...]] = (
     *(_unsupported("stdio_resident", protocol) for protocol in _CLI_PROTOCOLS),
@@ -81,6 +95,7 @@ def resolve_route_capabilities(
     protocol: str,
     *,
     stdio_v2_enabled: bool = True,
+    server_loop_enabled: bool = False,
 ) -> BackendExecCapabilities | None:
     """Принимает фактический adapter kind окончательного маршрута."""
     caps = lookup_backend_capabilities(route_kind, protocol)
@@ -92,6 +107,8 @@ def resolve_route_capabilities(
             translator_id=None,
             capability_fingerprint="codex-v2:disabled",
         )
+    if server_loop_enabled and route_kind in ("http_upstream", "openai_compat") and protocol in _HTTP_PROTOCOLS:
+        return _server_loop_caps(route_kind, protocol)
     return caps
 
 

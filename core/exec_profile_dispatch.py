@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import Any
 
 from core.exec_profile_capabilities import resolve_route_capabilities
+from core.exec_profile_config import is_server_loop_enabled
 from core.exec_profile_cwd import CwdCheckInput, inspect_exec_cwd
 from core.exec_profile_host import get_exec_service
 from core.exec_profile_http import reject_exec_error
@@ -31,7 +32,13 @@ from core.http_post_routing import PostRoute
 def _route_capabilities(route: PostRoute, adapter: Any) -> BackendExecCapabilities | None:
     """Использует фактический транспорт, а не имя модели."""
     if isinstance(adapter, route.host.PassthroughAdapter):
-        return resolve_route_capabilities("http_upstream", "http_upstream")
+        loop_on = is_server_loop_enabled()
+        raw_kind = str(getattr(adapter, "kind", "") or "")
+        if raw_kind == "gigachat_gopro_openai":
+            return resolve_route_capabilities(
+                "http_upstream", "gigachat_gopro_openai", server_loop_enabled=loop_on,
+            )
+        return resolve_route_capabilities("http_upstream", "http_upstream", server_loop_enabled=loop_on)
     kind = str(getattr(adapter, "kind", "unknown"))
     protocol = str(getattr(adapter, "_protocol", "") or "")
     v2_ok = True

@@ -19,9 +19,9 @@ from typing import Any, cast
 
 from core import first_progress_policy as _first_progress_policy
 from core import manifest_dialect_dispatch as _mdd
+from core.exec_loop_facade import dispatch_passthrough_entry
 from core.exec_profile_dispatch import (
-    apply_exec_plan_to_ctx,
-    authorize_route_execution,
+    apply_exec_plan_to_ctx, authorize_route_execution,
     bind_managed_execution,
     cleanup_post_execution,
     execution_session_id,
@@ -678,7 +678,7 @@ def dispatch_route(
         if exec_bound is None:
             return
         if isinstance(adapter, route.host.PassthroughAdapter):
-            _passthrough(route, adapter, body)
+            dispatch_passthrough_entry(route, adapter, body, exec_bound, _passthrough)
             return
         ctx = _native_parameters(route) or {}
         if not ctx:
