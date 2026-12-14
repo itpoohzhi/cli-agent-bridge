@@ -7794,7 +7794,7 @@ class Handler(BaseHTTPRequestHandler):
                 "registry_owned_cid": owned_cid,
                 "t_req_start": t_req_start,
                 "req_id": req_id,
-                "subagent_id": sub_id,
+                "subagent_id": "" if sub_id == "-" else sub_id,
                 "subagent_role": (self.headers.get("X-Subagent-Role") or "").strip().lower(),
                 "user_agent": self.headers.get("User-Agent") or "",
                 "client_ip": self.client_address[0] if self.client_address else "",
