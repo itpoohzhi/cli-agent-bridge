@@ -198,7 +198,9 @@ class TelemetryReader:
         payload["by_hour"] = [{**row, "hour_bucket": f"{row['hour_bucket']}:00:00Z"} for row in raw["by_hour"]]
         payload["by_day"] = enrich_with_cache_hit(raw["by_day"])
         payload["by_role"] = enrich_with_cache_hit(raw["by_role"])
-        recent = [{**row, "stream": bool(row["stream"])} for row in raw["recent"]]
+        recent = [{**row, "stream": bool(row["stream"]),
+                   "usage_present": None if row.get("usage_present") is None else bool(row["usage_present"])}
+                  for row in raw["recent"]]
         payload["recent_requests"] = recent
         candidates = raw["candidates"]
         payload["anomalies_candidates_truncated"] = len(candidates) > self._anomaly_cap()

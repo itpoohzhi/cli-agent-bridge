@@ -48,6 +48,16 @@ def test_flow_nodes_without_traffic_report_explicit_zero():
     assert [n["requests"] for n in flow["tier3_l4_egress_proxies"]["nodes"]] == [0]
 
 
+def test_recent_usage_present_is_bool(telemetry_store, telemetry_event):
+    now = time.time()
+    telemetry_store.record_request(telemetry_event(request_id="u1", usage_present=True, ts_epoch=now - 2))
+    telemetry_store.record_request(telemetry_event(request_id="u0", usage_present=False, ts_epoch=now - 1))
+    telemetry_store.flush()
+    rows = {r["request_id"]: r for r in telemetry_store.get_telemetry_payload(window_hours=1)["recent_requests"]}
+    assert rows["u1"]["usage_present"] is True
+    assert rows["u0"]["usage_present"] is False
+
+
 def test_clean_row_marks_rate_only_for_aggregates():
     """ok_rate_pct добавляется только агрегатам: строки журнала не получают лишний ключ."""
     from core.telemetry_sql import clean_row
