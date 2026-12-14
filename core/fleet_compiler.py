@@ -199,6 +199,8 @@ def backend_entry(manifest: ProviderManifest) -> Dict[str, Any]:
     }
     if manifest.trust_profile:
         entry["trust_profile"] = manifest.trust_profile
+    if getattr(manifest, "trusted_tool_sanitizer", False) is True:
+        entry["trusted_tool_sanitizer"] = True
     if bridge.base_url is not None:
         entry["base_url"] = bridge.base_url
     if bridge.api_key_env is not None:

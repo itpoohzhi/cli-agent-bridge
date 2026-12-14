@@ -296,6 +296,7 @@ class ProviderManifest:
     kind: str
     owned_by: str
     trust_profile: str = ""
+    trusted_tool_sanitizer: bool = False
     enabled: bool = True
     required: bool = False
     priority: int = 100
@@ -702,6 +703,13 @@ def _parse_trust_profile(raw: Any, err: _Errors) -> str:
     return raw
 
 
+def _parse_trusted_tool_sanitizer(raw: Any, err: _Errors) -> bool:
+    if not isinstance(raw, bool):
+        err.add("provider_manifest_invalid")
+        return False
+    return raw
+
+
 def _parse_models_defaults(
     raw: Any, defaults: Defaults, err: _Errors
 ) -> ModelsDefaults:
@@ -997,6 +1005,7 @@ def _manifest_record(
     doc, defaults, err = context.doc, context.defaults, context.errors
     return ProviderManifest(
         trust_profile=_parse_trust_profile(doc.get("trust_profile", ""), err),
+        trusted_tool_sanitizer=_parse_trusted_tool_sanitizer(doc.get("trusted_tool_sanitizer", False), err),
         provider_id=header.provider_id,
         kind=header.kind,
         owned_by=header.owned_by,

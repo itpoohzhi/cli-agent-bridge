@@ -244,6 +244,8 @@ def backend_entry(manifest: ManifestLike) -> dict[str, Any]:
     }
     if manifest.required is False:
         entry.pop("required")
+    if getattr(manifest, "trusted_tool_sanitizer", False) is True:
+        entry["trusted_tool_sanitizer"] = True
     for key in ("base_url", "api_key_env", "wrapper"):
         value = getattr(bridge, key)
         if value is not None:
