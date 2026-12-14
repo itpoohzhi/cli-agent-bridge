@@ -21,6 +21,7 @@ from core.subscription_pool_client import (
 )
 
 _LOG = logging.getLogger(__name__)
+_SECRET_PREFIXES: tuple[str, ...] = ("oc_sk_", "sk-", "bearer ")
 
 
 def pool_lease_enabled() -> bool:
@@ -155,6 +156,41 @@ def _configured_egress_profile(config: Mapping[str, object]) -> str | None:
     return None
 
 
+def _validate_egress_profile(
+    client: SubscriptionPoolClient, lease: LeaseAcquisition, configured_egress: str | None,
+) -> None:
+    if configured_egress is None or lease.egress_profile_id == configured_egress:
+        return
+    try:
+        client.report_outcome(
+            lease, healthy=False, scope="EGRESS", reason="egress_profile_mismatch",
+        )
+    except Exception as exc:
+        _LOG.warning("[pool-lease] egress mismatch report failed: %s", redact_secrets(
+            str(exc), (lease.secret_value,),
+        ))
+    raise PoolLeaseUnavailableError("egress_profile_mismatch")
+
+
+def _record_lease_telemetry(exchange: Any, lease: LeaseAcquisition) -> None:
+    handler = getattr(getattr(exchange, "sink", None), "_handler", None)
+    meta_fn = getattr(handler, "_telemetry_meta", None)
+    if not callable(meta_fn):
+        return
+    slot_label = (lease.account_id or lease.slot_id or "").strip()
+    secret = lease.secret_value if isinstance(lease.secret_value, str) else ""
+    if (
+        not slot_label
+        or slot_label.lower().startswith(_SECRET_PREFIXES)
+        or (secret and slot_label in (secret, secret.strip()))
+    ):
+        return
+    try:
+        meta_fn(account_id=slot_label)
+    except Exception as exc:
+        _LOG.debug("[pool-lease] telemetry meta hook failed: %s", type(exc).__name__)
+
+
 def acquire_attempt_lease(adapter: Any, exchange: Any) -> AttemptPoolLease:
     if not pool_lease_enabled():
         return AttemptPoolLease(adapter, None)
@@ -178,16 +214,8 @@ def acquire_attempt_lease(adapter: Any, exchange: Any) -> AttemptPoolLease:
             raise
         _LOG.warning("[pool-lease] static fallback: %s", redact_secrets(str(exc)))
         return AttemptPoolLease(adapter, None)
-    if configured_egress is not None and lease.egress_profile_id != configured_egress:
-        try:
-            client.report_outcome(
-                lease, healthy=False, scope="EGRESS", reason="egress_profile_mismatch",
-            )
-        except Exception as exc:
-            _LOG.warning("[pool-lease] egress mismatch report failed: %s", redact_secrets(
-                str(exc), (lease.secret_value,),
-            ))
-        raise PoolLeaseUnavailableError("egress_profile_mismatch")
+    _validate_egress_profile(client, lease, configured_egress)
+    _record_lease_telemetry(exchange, lease)
     _LOG.info("%s", redact_secrets(
         "[pool-lease] acquired vendor=%s slot=%s model=%s lease=%s"
         % (lease.vendor_id, lease.slot_id, lease.model_id, lease.lease_id),
