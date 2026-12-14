@@ -38,17 +38,27 @@ def _canon(call: ParsedToolCall) -> tuple[str, str]:
     return (call.name, args)
 
 
-def _dedup_by_call_id(calls: tuple[ParsedToolCall, ...]) -> tuple[ParsedToolCall, ...] | None:
-    """Схлопнуть дубли с одинаковым непустым call_id; расхождение содержимого → `None`."""
+def validate_batch_call_ids(calls: tuple[ParsedToolCall, ...]) -> bool:
+    """До исполнения проверить, что каждый непустой call_id задаёт ровно один вызов."""
     seen: dict[str, tuple[str, str]] = {}
+    for call in calls:
+        if not call.call_id:
+            continue
+        key = _canon(call)
+        if call.call_id in seen and seen[call.call_id] != key:
+            return False
+        seen[call.call_id] = key
+    return True
+
+
+def _dedup_by_call_id(calls: tuple[ParsedToolCall, ...]) -> tuple[ParsedToolCall, ...]:
+    """Схлопнуть одинаковые call_id после успешной проверки всего батча."""
+    seen: set[str] = set()
     out: list[ParsedToolCall] = []
     for call in calls:
-        key = _canon(call)
         if call.call_id in seen:
-            if seen[call.call_id] != key:
-                return None
             continue
-        seen[call.call_id] = key
+        seen.add(call.call_id)
         out.append(call)
     return tuple(out)
 
@@ -106,6 +116,8 @@ def evaluate_recovery(
     parsed = parser.parse_all(step.text.strip())
     if not parsed:
         return _reject("strict_parse_failed")
+    if not validate_batch_call_ids(parsed):
+        return _reject("conflicting_call_id")
     calls = _dedup(parsed)
     if not calls:
         return _reject("ambiguous_multiplicity")
