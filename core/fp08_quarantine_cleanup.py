@@ -58,10 +58,7 @@ def _sentinel(line: bytes, sentinel_ts: float) -> bool:
 def _clean_journal(payload: bytes, sentinel_ts: float) -> bytes:
     lines = payload.splitlines(keepends=True)
     kept = [line for line in lines if not _sentinel(line, sentinel_ts)]
-    result = b"".join(kept)
-    if payload and not result and any(not _sentinel(line, sentinel_ts) for line in lines):
-        raise MutationGateError("refusing empty non-sentinel journal")
-    return result
+    return b"".join(kept)  # Non-sentinel lines survive byte-for-byte, including line endings.
 
 
 def _clean_ledger(payload: bytes, config: Fp08Config) -> bytes:

@@ -3,14 +3,16 @@ from __future__ import annotations
 
 import math
 import os
+import stat
+import sys
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 from core.shared_state_lease import (
-    FileBaseline, LeaseHandle, MutationGateError, NativeLockBundle, QuiescenceViolationError,
+    ActiveLeaseError, FileBaseline, LeaseHandle, MutationGateError, NativeLockBundle, QuiescenceViolationError,
     RollbackError, acquire_lease, acquire_native_flocks, atomic_replace_bytes, release_lease,
     snapshot_regular_file,
 )
@@ -68,7 +70,11 @@ class _RunState:
 
 def _report(config: MutationGateConfig, handle: LeaseHandle, state: _RunState,
             released: bool) -> MutationAuditReport:
-    e = state.evidence
+    e = replace(state.evidence, filtered_env={
+        key: ("<redacted>" if any(word in key.upper() for word in
+              ("TOKEN", "SECRET", "PASSWORD", "KEY", "CREDENTIAL")) else value)
+        for key, value in state.evidence.filtered_env.items()
+    })
     return MutationAuditReport(
         config.operation, handle.metadata.lease_id, handle.metadata.acquired_at_utc,
         handle.acquired_mono_ns, e.checked_at_utc, e.checked_mono_ns,
@@ -107,10 +113,21 @@ class SharedStateMutationGate:
             finally:
                 released = release_lease(handle)
                 report = _report(c, handle, state, released)
-                append_audit_journal(c.backup_dir / "change-journal.jsonl", asdict(report))
+                self._audit(report, sys.exception())
         if not released:
             raise MutationGateError("lease release could not be verified")
         return report
+
+    def _audit(self, report: MutationAuditReport, primary: BaseException | None) -> None:
+        directory = self.config.backup_dir
+        journal = (directory / "change-journal.jsonl" if directory.is_dir() else
+                   directory.with_name(f"{directory.name}.change-journal.jsonl"))
+        try:
+            append_audit_journal(journal, asdict(report))
+        except Exception as exc:
+            if primary is None:
+                raise
+            primary.add_note(f"audit journal failed: {type(exc).__name__}")
 
     def _mutate(self, targets: Sequence[Path], transform: Transform, post_check: PostCheck,
                 handle: LeaseHandle, state: _RunState) -> None:
@@ -127,17 +144,50 @@ class SharedStateMutationGate:
                 if snapshot_regular_file(path) != baselines[path]:
                     raise QuiescenceViolationError(f"pre-replace drift: {path}")
                 if payload != raw[path]:
-                    replaced.append(path)  # Includes failure after rename but before directory fsync.
-                    atomic_replace_bytes(path, payload, baselines[path].mode)
+                    self._replace(path, payload, baselines[path], handle, replaced)
             state.details["post_check"] = post_check(backups)
-            state.sha_after = {str(p): snapshot_regular_file(p).sha256 for p in targets}
+            snapshots = {p: snapshot_regular_file(p) for p in targets}
+            if any(stat.S_IMODE(b.mode) != stat.S_IMODE(baselines[p].mode)
+                   for p, b in snapshots.items()):
+                raise MutationGateError("target mode changed")
+            state.sha_after = {str(p): b.sha256 for p, b in snapshots.items()}
             state.status = "passed"
-        except BaseException:
+        except BaseException as exc:
             state.status = "failed"
-            state.rollback = True
-            self._rollback(replaced, backups, baselines)
-            state.sha_after = {str(p): snapshot_regular_file(p).sha256 for p in targets}
+            self._restore(replaced, backups, baselines, state, exc)
             raise
+
+    @staticmethod
+    def _replace(path: Path, payload: bytes, baseline: FileBaseline, handle: LeaseHandle,
+                 replaced: list[Path]) -> None:
+        if datetime.now(timezone.utc) >= datetime.fromisoformat(handle.metadata.expires_at_utc):
+            raise ActiveLeaseError("lease expired before replacement")
+        try:
+            atomic_replace_bytes(path, payload, baseline.mode)
+        except BaseException as exc:
+            try:
+                if snapshot_regular_file(path) != baseline:
+                    replaced.append(path)
+            except Exception:
+                replaced.append(path)
+                exc.add_note("target unavailable after replacement failure")
+            raise
+        replaced.append(path)
+
+    def _restore(self, replaced: Sequence[Path], backups: dict[Path, Path],
+                 baselines: dict[Path, FileBaseline], state: _RunState,
+                 primary: BaseException) -> None:
+        if replaced:
+            try:
+                self._rollback(replaced, backups, baselines)
+            except RollbackError as exc:
+                state.details["rollback_error"] = str(exc)
+                raise
+            state.rollback = True
+        try:
+            state.sha_after = {str(p): snapshot_regular_file(p).sha256 for p in baselines}
+        except Exception as exc:
+            primary.add_note(f"post-failure hashing failed: {type(exc).__name__}")
 
     @staticmethod
     def _rollback(replaced: Sequence[Path], backups: dict[Path, Path],

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import time
@@ -66,22 +67,40 @@ def _run_probe(args: Sequence[str], *, lsof_query: bool = False) -> str:
 
 
 def _listener(port: int) -> int | None:
-    output = _run_probe(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"], lsof_query=True)
+    output = _run_probe(["lsof", "-w", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"], lsof_query=True)
     pids = {int(token) for token in output.split() if token.isdigit()}
     if len(pids) > 1:
         raise QuiescenceViolationError("ambiguous backend listener")
     return next(iter(pids), None)
 
 
+def _environment_entries(pid: int) -> list[str]:
+    proc_env = Path(f"/proc/{pid}/environ")
+    try:
+        if proc_env.exists():
+            payload = proc_env.read_bytes()
+            if not payload:
+                raise QuiescenceViolationError("backend environment unreadable")
+            return [os.fsdecode(entry) for entry in payload.split(b"\0") if entry]
+        cmd_out = _run_probe(["ps", "-ww", "-o", "command=", "-p", str(pid)]).strip()
+        eww_out = _run_probe(["ps", "eww", "-o", "command=", "-p", str(pid)]).strip()
+    except OSError as exc:
+        raise QuiescenceViolationError("backend environment unreadable") from exc
+    if not cmd_out or not eww_out or eww_out == cmd_out or not eww_out.startswith(cmd_out + " "):
+        raise QuiescenceViolationError("backend environment unreadable")
+    suffix = eww_out[len(cmd_out):].strip()
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", suffix):
+        raise QuiescenceViolationError("backend environment unreadable")
+    return re.split(r"\s+(?=[A-Za-z_][A-Za-z0-9_]*=)", suffix)
+
+
 def _filtered_env(pid: int, prefixes: tuple[str, ...]) -> dict[str, str]:
     if not prefixes or any(not prefix for prefix in prefixes):
-        raise ValueError("non-empty non-secret environment prefixes required")
+        raise ValueError("non-empty environment prefixes required")
     filtered: dict[str, str] = {}
-    for token in _run_probe(["ps", "eww", "-p", str(pid)]).split():
+    for token in _environment_entries(pid):
         key, separator, value = token.partition("=")
         if separator and key.startswith(prefixes):
-            if any(word in key.upper() for word in ("TOKEN", "SECRET", "PASSWORD", "KEY", "CREDENTIAL")):
-                continue
             filtered[key] = value
     return filtered
 
@@ -89,13 +108,15 @@ def _filtered_env(pid: int, prefixes: tuple[str, ...]) -> dict[str, str]:
 def _open_pids(paths: Sequence[Path], own_pid: int) -> tuple[int, ...]:
     if not paths:
         return ()
-    output = _run_probe(["lsof", "-t", "--", *map(str, paths)], lsof_query=True)
+    output = _run_probe(["lsof", "-w", "-t", "--", *map(str, paths)], lsof_query=True)
     return tuple(sorted({int(token) for token in output.split() if token.isdigit()} - {own_pid}))
 
 
 def _writers(substrings: tuple[str, ...], own_pid: int) -> tuple[str, ...]:
+    if not substrings:
+        return ()
     matches: list[str] = []
-    for line in _run_probe(["ps", "-eo", "pid=,args="]).splitlines():
+    for line in _run_probe(["ps", "-ww", "-eo", "pid=,args="]).splitlines():
         fields = line.strip().split(maxsplit=1)
         if (len(fields) == 2 and fields[0].isdigit() and int(fields[0]) != own_pid
                 and any(part in fields[1] for part in substrings)):

@@ -67,13 +67,17 @@ def _archive(payload: bytes, config: Fp09Config, schema: dict[str, object]) -> b
         model["quorum_eligible"] = bool(
             model.get("family") and model.get("family_source") in ("exact_map", "owned_by", "prefix")
         )
-    return (json.dumps(data, ensure_ascii=False, sort_keys=True) + "\n").encode()
+    result = (json.dumps(data, ensure_ascii=False, sort_keys=True) + "\n").encode()
+    _validated(result, schema)
+    return result
 
 
 def _post_check(config: Fp09Config, backups: dict[Path, Path],
                 schema: dict[str, object]) -> dict[str, object]:
     current = _validated(config.catalog_lock.read_bytes(), schema)
     previous = _validated(backups[config.catalog_lock].read_bytes(), schema)
+    if set(current) != set(previous):
+        raise MutationGateError("catalog top-level keys changed")
     if current["fleet_sha256"] != previous["fleet_sha256"]:
         raise MutationGateError("fleet_sha256 changed")
     if any(_object(model).get("status") == "quarantine"

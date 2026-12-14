@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import os
+import socket
 import stat
 from collections.abc import Callable
 from dataclasses import replace
@@ -92,7 +93,7 @@ def test_lease_precedes_quiescence_and_artifacts(tmp_path: Path, target: Path) -
 def test_stale_recovery_requires_both_conditions(tmp_path: Path, target: Path, expired: bool, alive: bool) -> None:
     lease = tmp_path / "lease.json"
     expiry = datetime.now(timezone.utc) + timedelta(seconds=-60 if expired else 60)
-    original = json.dumps(dict(lease_id="foreign", pid=os.getpid(), expires_at_utc=expiry.isoformat()))
+    original = json.dumps(dict(lease_id="foreign", pid=os.getpid(), host=socket.gethostname(), expires_at_utc=expiry.isoformat()))
     lease.write_text(original)
     kwargs = dict(actor="tests", session_id="s", operation="test", targets=(target,),
                   backup_dir=tmp_path / "backup", ttl_s=60.0, pid_alive_fn=lambda _: alive)
