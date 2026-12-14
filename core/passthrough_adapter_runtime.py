@@ -347,6 +347,14 @@ class _RequestRuntime:
 def handle_request(
     adapter: Any, exchange: PassthroughRequest, options: RuntimeOptions | None = None
 ) -> None:
+    from core.passthrough_pool_lease import run_pool_attempt
+    run_pool_attempt(adapter, exchange, lambda current, factory: _handle_request(current, exchange, options, factory), _RequestRuntime, fail_context)
+
+
+def _handle_request(
+    adapter: Any, exchange: PassthroughRequest, options: RuntimeOptions | None = None,
+    runtime_factory: Any = _RequestRuntime,
+) -> None:
     """Исполняет один POST и освобождает слот даже при исключении cleanup."""
     if not credential_ready(adapter.config):
         model, request_id = fail_context(exchange.request, exchange.headers, adapter.host)
@@ -354,7 +362,7 @@ def handle_request(
         return
     settings = options or RuntimeOptions()
     try:
-        runtime = _RequestRuntime(adapter, exchange, settings)
+        runtime = runtime_factory(adapter, exchange, settings)
     except ResponsesRequestError as exc:
         model, request_id = fail_context(exchange.request, exchange.headers, adapter.host)
         adapter._fail(exchange.sink, exc.status, "invalid_request_error", str(exc), model=model, request_id=request_id)
