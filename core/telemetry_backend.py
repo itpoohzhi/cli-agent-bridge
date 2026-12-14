@@ -15,8 +15,9 @@ from core.telemetry_contracts import EventIdentity, TelemetryBackendKind
 from core.telemetry_quality import build_event_identity, redact_sensitive_text
 from core.telemetry_sql import INGESTED_HASHES_SCHEMA, INSERT_SQL, MIGRATION_COLUMNS, NAMES, SCHEMA, Quantile
 from core.telemetry_util import close_quietly
+from core.telemetry_lock_errors import BackendLockedError, maybe_raise_locked
 __all__ = (
-    "BackendStatus", "BackendUnavailableError", "BatchInsertItem", "BatchInsertResult", "HashPruneResult",
+    "BackendLockedError", "BackendStatus", "BackendUnavailableError", "BatchInsertItem", "BatchInsertResult", "HashPruneResult",
     "TelemetryDbBackend", "insert_rows_atomic", "migrate_legacy_schema", "open_telemetry_backend", "prune_bridge_requests",
 )
 logger = logging.getLogger(__name__)
@@ -221,6 +222,7 @@ def open_telemetry_backend(db_path: str, config: TelemetryRuntimeConfig | None =
         con, path = _open_engine(TelemetryBackendKind.DUCKDB, base)
     except Exception as exc:
         reason = _sanitize_reason(str(exc) if isinstance(exc, BackendUnavailableError) else f"{type(exc).__name__}: {exc}")
+        maybe_raise_locked(exc, reason)
         if cfg.db_backend is TelemetryBackendKind.DUCKDB:
             logger.error("Telemetry DB backend duckdb unavailable (fallback disabled): %s", reason)
             raise BackendUnavailableError(reason) from exc
