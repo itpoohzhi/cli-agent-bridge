@@ -1,7 +1,10 @@
 """Readiness and cancellation contract for one physical quarantine probe."""
 
+from __future__ import annotations
+
 # pyright: reportAny=false, reportExplicitAny=false, reportPrivateUsage=false
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from math import isfinite
@@ -9,6 +12,17 @@ from threading import Event
 from typing import Any, Protocol, cast
 
 from core.sq_types import ConfigSnapshot, PairKey, ProbeResult
+
+CANONICAL_PROBE_EFFORT_ORDER: tuple[str, ...] = (
+    "off",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
 
 
 class BackendKind(str, Enum):
@@ -84,8 +98,53 @@ def resolve_probe_model(adapter: Any, target: ProbeTarget) -> dict[str, Any]:
     """Resolve current catalog membership before each attempt."""
     if not any(model.id == target.pair.model_id for model in adapter.get_models()):
         raise ProbeUnavailable("probe_model_removed")
-    catalog = adapter._catalog_source()
-    model = (catalog.get("models") or {}).get(target.pair.model_id)
+    catalog = cast(Mapping[str, Any], adapter._catalog_source())
+    models = cast(Mapping[str, Any], catalog.get("models") or {})
+    model = models.get(target.pair.model_id)
     if not isinstance(model, dict):
         raise ProbeUnavailable("probe_model_unavailable")
     return cast(dict[str, Any], model)
+
+
+def _normalize_effort_token(value: str) -> str:
+    """Нормализует отключающий effort-токен."""
+    stripped = value.strip()
+    return "" if stripped.lower() in ("off", "none") else stripped
+
+
+def _validate_effort_token(value: object) -> str:
+    """Проверяет канонический effort-токен."""
+    if not isinstance(value, str):
+        raise ProbeUnavailable("probe_effort_unavailable")
+    stripped = value.strip()
+    if stripped.lower() not in CANONICAL_PROBE_EFFORT_ORDER:
+        raise ProbeUnavailable("probe_effort_unavailable")
+    return stripped
+
+
+def _select_catalog_effort(raw_efforts: object) -> str:
+    """Выбирает минимальный допустимый effort из валидированного каталога."""
+    if not isinstance(raw_efforts, (list, tuple)) or not raw_efforts:
+        raise ProbeUnavailable("probe_effort_unavailable")
+    valid = [
+        _validate_effort_token(item)
+        for item in cast(list[Any] | tuple[Any, ...], raw_efforts)
+    ]
+    ranks = {
+        token: index for index, token in enumerate(CANONICAL_PROBE_EFFORT_ORDER)
+    }
+    chosen = min(valid, key=lambda token: ranks[token.lower()])
+    return _normalize_effort_token(chosen)
+
+
+def resolve_probe_effort(model: Mapping[str, Any] | None) -> str:
+    """Выбирает минимальный допустимый effort для физического probe."""
+    if model is None:
+        return ""
+    raw_efforts = model.get("efforts")
+    if raw_efforts is not None:
+        return _select_catalog_effort(raw_efforts)
+    default = model.get("default_effort")
+    if default is None:
+        return ""
+    return _normalize_effort_token(_validate_effort_token(default))

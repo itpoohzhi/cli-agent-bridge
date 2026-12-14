@@ -17,7 +17,7 @@ from core import sq_probe_senders
 from core.sq_probe_contract import ProbeBackendAdapter, ProbeTarget, ProbeUnavailable
 from core.sq_probe_dispatch import ProbeDispatcher
 from core.sq_probe_gigachat import GigaChatProbeAdapter
-from core.sq_probe_http import PassthroughProbeAdapter
+from core.sq_probe_http import PassthroughProbeAdapter, build_probe_session_id
 from core.sq_probe_senders import _gopro_chat_headers, _ProbeSession
 from core.sq_probe_stdio import StdioProbeAdapter, build_stdio_probe_request
 from core.sq_types import Outcome, PairKey
@@ -114,7 +114,8 @@ def test_dispatch_minimal_requests(kind: str, deadline_s: float) -> None:
         if kind == "gigachat_gopro_openai":
             assert payload["reasoning_effort"] == "off"
         else:
-            assert_probe_key(payload["session_affinity"])
+            assert set(payload) == {"model", "max_tokens", "messages", "stream"}
+            assert "session_affinity" not in payload
 
 def assert_probe_key(value: object) -> None:
     """Проверяет префикс служебной сессии и случайный двенадцатизначный суффикс."""
@@ -124,7 +125,7 @@ def assert_probe_key(value: object) -> None:
 def assert_stdio_options(payload: dict[str, object], deadline_s: float) -> None:
     """Проверяет изоляцию stdio и явное отключение инструментов и рассуждений."""
     assert payload["prompt"] == "Reply OK"
-    assert payload["effort"] == "off"
+    assert payload["effort"] == ""
     assert payload["emulate_tools"] is False
     assert payload["tools"] is None
     assert payload["ephemeral"] is True
@@ -135,14 +136,15 @@ def assert_stdio_options(payload: dict[str, object], deadline_s: float) -> None:
 @pytest.mark.parametrize("kind", ["passthrough", "stdio_resident"])
 def test_dispatch_fresh_sessions(kind: str) -> None:
     """Повторные пробы одного маршрута используют разные временные сессии."""
-    recorder = ProbeRecorder()
-    dispatcher = ProbeDispatcher()
+    target, recorder, dispatcher = make_target(kind), ProbeRecorder(), ProbeDispatcher()
     dispatcher.register(kind, make_adapter(kind, recorder))
-    target = make_target(kind)
-    assert dispatcher.dispatch(target, 1.0).outcome == Outcome.SUCCESS
-    assert dispatcher.dispatch(target, 2.0).outcome == Outcome.SUCCESS
-    key = "chat_key" if kind == "stdio_resident" else "session_affinity"
-    assert recorder.calls[0][1][key] != recorder.calls[1][1][key]
+    assert all(dispatcher.dispatch(target, at).outcome is Outcome.SUCCESS for at in (1.0, 2.0))
+    if kind == "stdio_resident":
+        assert recorder.calls[0][1]["chat_key"] != recorder.calls[1][1]["chat_key"]
+    else:
+        assert "session_affinity" not in recorder.calls[0][1]
+        s1, s2 = build_probe_session_id(), build_probe_session_id()
+        assert (assert_probe_key(s1), assert_probe_key(s2), s1 != s2)[-1]
 
 def test_stdio_zero_exit_success() -> None:
     """Нулевой код выхода stdio считается успехом через диспетчер."""

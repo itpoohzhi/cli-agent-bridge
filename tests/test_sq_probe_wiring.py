@@ -4,6 +4,7 @@ import http.client
 import json
 import time
 from collections.abc import Iterator
+from functools import partial
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Semaphore, Thread
@@ -21,6 +22,7 @@ from core.sq_probe_contract import ProbeTarget, ProbeUnavailable
 from core.sq_probe_http import PassthroughProbeAdapter
 from core.sq_probe_wiring import ProbeRegistryWiring
 from core.sq_types import HealthState, Outcome, PairKey, ProbeResult
+from core.stdio_resident.codex_driver import CodexAppServerV2Driver
 from tests.sq_test_support import (
     SqPaths,
     Stoppable,
@@ -43,7 +45,6 @@ def runtime(
 @pytest.fixture
 def http_stub(sq_isolation: SqPaths) -> Iterator[tuple[int, list[Any]]]:
     requests: list[Any] = []
-
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
@@ -77,31 +78,19 @@ def http_stub(sq_isolation: SqPaths) -> Iterator[tuple[int, list[Any]]]:
 def source(transport: str, kind: str, port: int = 0) -> Any:
     catalog = {"models": {"probe-model": {"upstream_model": "target-model"}}}
     return SimpleNamespace(
-        id=transport,
-        kind=kind,
-        config={},
-        host=None,
-        max_concurrent=1,
-        active_count=lambda: 0,
-        get_models=lambda: [SimpleNamespace(id="probe-model")],
-        _catalog_source=lambda: catalog,
-        _uses_responses_api=lambda: False,
-        _configure_endpoint=lambda: None,
-        _port=port,
-        _host="127.0.0.1",
-        _base_path="/v1",
-        _upstream_key="test-api-key",
-        _upstream_headers=lambda *_args: {},
+        id=transport, kind=kind, config={}, host=None, max_concurrent=1,
+        active_count=lambda: 0, get_models=lambda: [SimpleNamespace(id="probe-model")],
+        _catalog_source=lambda: catalog, _uses_responses_api=lambda: False,
+        _configure_endpoint=lambda: None, _port=port, _host="127.0.0.1", _base_path="/v1",
+        _upstream_key="test-api-key", _upstream_headers=lambda *_args: {},
         _slots=Semaphore(1),
     )
 
 
 def wire(runtime: SlidingQuarantineRuntime, sources: list[Any]) -> ProbeRegistryWiring:
     wiring = ProbeRegistryWiring(
-        lambda: SimpleNamespace(adapters=lambda: tuple(sources)),
-        runtime.dispatcher,
-        runtime.invalidate_transport,
-        register_transport=runtime.register_transport,
+        lambda: SimpleNamespace(adapters=lambda: tuple(sources)), runtime.dispatcher,
+        runtime.invalidate_transport, register_transport=runtime.register_transport,
         cache_path=runtime.mirror.cache_path,
     )
     runtime.wiring = wiring
@@ -112,6 +101,69 @@ def wire(runtime: SlidingQuarantineRuntime, sources: list[Any]) -> ProbeRegistry
 def target(transport: str, kind: str, epoch: int) -> ProbeTarget:
     pair = PairKey("probe-model", transport)
     return ProbeTarget(pair, kind, True, epoch, deadline_s=1, cleanup_s=0.1)
+
+
+class _LocalTLS(http.client.HTTPConnection):
+    """Подменяет HTTPSConnection на локальный HTTP для тестового стенда."""
+
+    def __init__(self, host: str, port: int, timeout: float, context: object) -> None:
+        del context
+        super().__init__(host, port, timeout=timeout)
+
+
+def _configure_gopro(adapter: Any, port: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Настроить GoPro-адаптер и подменить сеть и учётные данные в тесте."""
+    defaults = json.loads(Path("adapters/gigachat_gopro_defaults.json").read_text())
+    limits = load_gopro_limits({**defaults, "safety_cap_s": 10.0})
+    adapter._gopro_limits, adapter._allow = limits, ()
+    adapter._base_url = base_url = f"https://127.0.0.1:{port}"
+    adapter._gopro_slots = Semaphore(1)
+    adapter.preflight = lambda: SimpleNamespace(ok=True)
+    adapter._chat_path = lambda: limits.openai_chat_path
+    adapter._build_payload = lambda req, *_args: json.dumps(req).encode()
+    creds = GoProCredentials("test", base_url, "test-id", "test-secret")
+    monkeypatch.setattr(sq_probe_senders, "load_gopro_credentials", lambda *_: creds)
+    monkeypatch.setattr(sq_probe_senders, "resolve_ca_file", lambda *_: None)
+    monkeypatch.setattr(http.client, "HTTPSConnection", _LocalTLS)
+
+
+class _FakeStdioProbeAdapter:
+    """Фейковый stdio-адаптер, фиксирующий изолированные ходы."""
+
+    def __init__(
+        self, _turns: list[TurnContext], _closed: list[float], *_a: Any, **_kw: Any,
+    ) -> None:
+        """Сохранить списки наблюдаемых ходов и завершений."""
+        self._turns = _turns
+        self._closed = _closed
+
+    def configure_probe(self, probe: ProbeTarget, cancelled: object) -> None:
+        """Проверить включённый зонд с положительным дедлайном."""
+        assert probe.enabled and probe.deadline_s > 0
+
+    def execute_turn(self, ctx: TurnContext, sink: object) -> Any:
+        """Записать ход и вернуть успешный завершённый ответ."""
+        self._turns.append(ctx)
+        assert Path(ctx.cwd).is_dir()
+        return SimpleNamespace(
+            state="done", rc=0, text="OK", reasoning="", tool_calls=[]
+        )
+
+    def shutdown(self, *, timeout_s: float) -> None:
+        """Записать таймаут завершения адаптера."""
+        self._closed.append(timeout_s)
+
+
+def _assert_isolated_turns(turns: list[TurnContext], probe: ProbeTarget) -> None:
+    """Проверить контракт изоляции каждого переданного хода."""
+    for ctx in turns:
+        assert ctx.conversation_ephemeral
+        assert not ctx.emulate_tools and ctx.tool_schemas is None
+        assert ctx.model == "target-model" and ctx.backend == "codex"
+        assert ctx.rid == ctx.turn_id == ctx.conversation_id
+        assert ctx.cancel_event is probe.cancel_event
+        assert ctx.idle_timeout_s == ctx.safety_cap_s == probe.deadline_s
+        assert not Path(ctx.cwd).exists()
 
 
 @pytest.mark.parametrize("kind", ["passthrough", "gigachat_gopro_openai"])
@@ -127,29 +179,7 @@ def test_configured_http_real_dispatch(
     expected_path = "/v1/chat/completions"
     if kind == "gigachat_gopro_openai":
         expected_path = "/openai/v1/chat/completions"
-        defaults = json.loads(Path("adapters/gigachat_gopro_defaults.json").read_text())
-        limits = load_gopro_limits({**defaults, "safety_cap_s": 10.0})
-        adapter._gopro_limits, adapter._allow = limits, ()
-        adapter._base_url = f"https://127.0.0.1:{port}"
-        adapter._gopro_slots = Semaphore(1)
-        adapter.preflight = lambda: SimpleNamespace(ok=True)
-        adapter._chat_path = lambda: limits.openai_chat_path
-        adapter._build_payload = lambda req, *_args: json.dumps(req).encode()
-        credentials = GoProCredentials(
-            "test", adapter._base_url, "test-id", "test-secret"
-        )
-        monkeypatch.setattr(
-            sq_probe_senders, "load_gopro_credentials", lambda *_a: credentials
-        )
-        monkeypatch.setattr(sq_probe_senders, "resolve_ca_file", lambda *_a: None)
-
-        class LocalTLS(http.client.HTTPConnection):
-            def __init__(
-                self, host: str, port: int, timeout: float, context: object
-            ) -> None:
-                super().__init__(host, port, timeout=timeout)
-
-        monkeypatch.setattr(http.client, "HTTPSConnection", LocalTLS)
+        _configure_gopro(adapter, port, monkeypatch)
     wiring = wire(runtime, [adapter])
     try:
         probe = target(adapter.id, kind, runtime.epoch_owner.epoch)
@@ -176,36 +206,16 @@ def test_stdio_real_runner_uses_isolated_turn_contract(
     """VER-006: dispatch crosses the configured runner into a private adapter turn."""
     turns: list[TurnContext] = []
     closed: list[float] = []
-
-    class FakeAdapter:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            pass
-
-        def configure_probe(self, probe: ProbeTarget, cancelled: object) -> None:
-            assert probe.enabled and probe.deadline_s > 0
-
-        def execute_turn(self, ctx: TurnContext, sink: object) -> Any:
-            turns.append(ctx)
-            assert Path(ctx.cwd).is_dir()
-            return SimpleNamespace(
-                state="done", rc=0, text="OK", reasoning="", tool_calls=[]
-            )
-
-        def shutdown(self, *, timeout_s: float) -> None:
-            closed.append(timeout_s)
-
     adapter = source("codex", "stdio_resident")
     adapter._cli_argv = ["fake-cli"]
     adapter.preflight_check = lambda: True
     adapter.qualify = lambda: SimpleNamespace(ok=True)
-    adapter._driver = SimpleNamespace(
-        slot_profile_key=lambda opts: (
-            "tools-suppressed" if opts["suppress_builtin_tools"] else ""
-        ),
-        build_zero_canon_env=lambda: {},
-        build_zero_canon_argv=lambda: [],
+    adapter._driver = CodexAppServerV2Driver()
+    monkeypatch.setattr(
+        sq_probe_runner,
+        "_ProbeAdapter",
+        partial(_FakeStdioProbeAdapter, turns, closed),
     )
-    monkeypatch.setattr(sq_probe_runner, "_ProbeAdapter", FakeAdapter)
     wiring = wire(runtime, [adapter])
     try:
         probe = target("codex", "stdio_resident", runtime.epoch_owner.epoch)
@@ -216,14 +226,7 @@ def test_stdio_real_runner_uses_isolated_turn_contract(
             )
         assert len(turns) == len(closed) == 2
         assert turns[0].conversation_id != turns[1].conversation_id
-        for ctx in turns:
-            assert ctx.conversation_ephemeral
-            assert not ctx.emulate_tools and ctx.tool_schemas is None
-            assert ctx.model == "target-model" and ctx.backend == "codex"
-            assert ctx.rid == ctx.turn_id == ctx.conversation_id
-            assert ctx.cancel_event is probe.cancel_event
-            assert ctx.idle_timeout_s == ctx.safety_cap_s == probe.deadline_s
-            assert not Path(ctx.cwd).exists()
+        _assert_isolated_turns(turns, probe)
         assert closed == [probe.cleanup_s] * 2
     finally:
         wiring.close()
@@ -267,7 +270,6 @@ def test_unavailable_probe_does_not_change_health(
     binding: str,
 ) -> None:
     """VER-006: no physical attempt means no failure, TTL slide, or last-probe stamp."""
-
     class Unavailable:
         def ready(self, target: ProbeTarget) -> bool:
             return True

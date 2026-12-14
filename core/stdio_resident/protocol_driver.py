@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Protocol, cast, runtime_checkable
+from typing import Any, ClassVar, Protocol, cast, override, runtime_checkable
 
 from core.turn_usage import UsageUpdate
 
@@ -96,6 +96,21 @@ class StdioProtocolDriver(Protocol):
         return []
 
 
+@runtime_checkable
+class StdioProbeIsolationProtocol(Protocol):
+    """Контракт zero-canon изоляции и разделения слотов для фоновых проб."""
+
+    def build_zero_canon_env(
+        self, base_env: Mapping[str, str], root: str
+    ) -> dict[str, str]: ...
+
+    def build_zero_canon_argv(
+        self, argv: list[str], model: str = "", effort: str = ""
+    ) -> list[str]: ...
+
+    def slot_profile_key(self, options: Mapping[str, Any]) -> str: ...
+
+
 class StreamJsonDriver(StdioProtocolDriver):
     """Newline-delimited JSON driver for streaming turn events."""
 
@@ -106,9 +121,11 @@ class StreamJsonDriver(StdioProtocolDriver):
     )
 
     @property
+    @override
     def capabilities(self) -> DriverCapabilities:
         return self._capabilities
 
+    @override
     def build_argv(self, base_argv: list[str], options: Mapping[str, Any]) -> list[str]:
         argv = list(base_argv)
         if any(
@@ -127,6 +144,7 @@ class StreamJsonDriver(StdioProtocolDriver):
         argv.extend((str(flag), str(value)))
         return argv
 
+    @override
     def encode_turn(
         self,
         prompt: str,
@@ -143,6 +161,7 @@ class StreamJsonDriver(StdioProtocolDriver):
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
         ).encode()
 
+    @override
     def decode_line(self, raw_line: str) -> DecodedChunk | None:
         payload = self._parse_object(raw_line)
         if payload is None:
@@ -164,6 +183,7 @@ class StreamJsonDriver(StdioProtocolDriver):
             usage=extract_stream_json_usage(payload),
         )
 
+    @override
     def is_terminal(self, raw_line: str, decoded: DecodedChunk | None) -> bool:
         if decoded is not None and decoded.is_terminal:
             return True
@@ -174,12 +194,14 @@ class StreamJsonDriver(StdioProtocolDriver):
             payload.get("done") is True
         )
 
+    @override
     def is_tool_stop(self, raw_line: str, decoded: DecodedChunk | None) -> bool:
         if decoded is not None:
             return decoded.is_tool_stop
         payload = self._parse_object(raw_line)
         return payload is not None and payload.get("type") == "tool_turn_stop"
 
+    @override
     def build_cancel_payload(self) -> bytes | None:
         return b'{"type": "cancel"}\n'
 
