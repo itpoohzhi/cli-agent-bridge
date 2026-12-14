@@ -5,7 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 
-from core.lossless_chunk_framing import iter_framed_ndjson_frames, unwrap_framed_chunk_text
+from core.lossless_chunk_framing import (
+    framing_nonce_for_text,
+    iter_framed_ndjson_frames,
+    unwrap_framed_chunk_text,
+)
 
 
 def test_framed_roundtrip_cyrillic_escapes_and_markers() -> None:
@@ -34,6 +38,17 @@ def test_framed_roundtrip_cyrillic_escapes_and_markers() -> None:
     assert hashlib.sha256(rebuilt.encode("utf-8")).hexdigest() == hashlib.sha256(
         payload.encode("utf-8")
     ).hexdigest()
+
+
+def test_framing_nonce_is_content_deterministic_for_cache_prefix() -> None:
+    first = framing_nonce_for_text("same prompt")
+    assert first == framing_nonce_for_text("same prompt")
+    assert len(first) == 12 and all(c in "0123456789abcdef" for c in first)
+    assert first != framing_nonce_for_text("different prompt")
+    payload = "x" * 4000
+    a = list(iter_framed_ndjson_frames(payload, safe_frame_bytes=1024, max_chunks=32, nonce=framing_nonce_for_text(payload), framing_enabled=True))
+    b = list(iter_framed_ndjson_frames(payload, safe_frame_bytes=1024, max_chunks=32, nonce=framing_nonce_for_text(payload), framing_enabled=True))
+    assert [f.ndjson_bytes for f in a] == [f.ndjson_bytes for f in b]
 
 
 def test_unframed_default_matches_legacy_iter_ndjson_frames() -> None:

@@ -6,12 +6,15 @@ import os
 import queue
 import subprocess
 import time
-import uuid
 from dataclasses import dataclass, replace
 from typing import Any
 
 from core.lossless_ack_policy import ack_sliding_enabled
-from core.lossless_chunk_framing import is_chunk_framing_enabled, iter_framed_ndjson_frames
+from core.lossless_chunk_framing import (
+    framing_nonce_for_text,
+    is_chunk_framing_enabled,
+    iter_framed_ndjson_frames,
+)
 from core.lossless_chunker import ChunkLimitExceededError
 from core.lossless_contracts import LosslessLimits, LossReceipt, build_loss_receipt
 from core.lossless_delivery_policy import (
@@ -258,7 +261,7 @@ def deliver_chunked_prompt(
         state=SessionState.INIT, active_epoch=opts.epoch, max_chunks=limits.max_chunks
     )
     framing_on = is_chunk_framing_enabled()
-    nonce = uuid.uuid4().hex[:12]
+    nonce = framing_nonce_for_text(prompt_text)
     cn = nonce if framing_on else None
     ctx = _DeliveryContext(raw_bytes, limits, guard, proc, [], opts, None, cn)
     try:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -47,6 +48,11 @@ def is_chunk_framing_enabled(environ: Mapping[str, str] | None = None) -> bool:
     source = os.environ if environ is None else environ
     raw = str(source.get(FLAG_CHUNK_FRAMING, "")).strip().lower()
     return raw not in _FALSY_VALUES
+
+
+def framing_nonce_for_text(text: str) -> str:
+    """Детерминированный nonce кадрирования: одинаковый промпт сохраняет префикс для кэша."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
 def _worst_case_marker_overhead(
