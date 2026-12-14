@@ -1,5 +1,7 @@
 """Ordered, bounded SQ persistence; callers serialize owner mutations with apply()."""
 
+from __future__ import annotations
+
 import math
 from pathlib import Path
 from threading import RLock
@@ -11,10 +13,10 @@ from core.sq_checkpoint import (
     HealthCheckpointStore,
     records_to_entries,
 )
+from core.sq_episode_policy import mirror_ttl_s
 from core.sq_epoch import EpochOwner
 from core.sq_health_owner import PairHealthOwner
 from core.sq_types import ConfigSnapshot, Effect, EffectKind
-
 
 class RuntimeEffects:
     """Retain one latest checkpoint and at most configured pair projection intents.
@@ -68,6 +70,40 @@ class RuntimeEffects:
             stamp.boot_id, stamp.epoch, now_s, records_to_entries(records)
         )
 
+    def _enqueue_mirror_effect(self, effect: Effect) -> None:
+        if effect.kind not in (
+            EffectKind.MIRROR_CACHE_SET,
+            EffectKind.MIRROR_CACHE_CLEAR,
+        ):
+            return
+        self._force_pending = True
+        record = self.owner.snapshot(effect.pair) if effect.pair is not None else None
+        if record is None:
+            return
+        stamp = self.epoch_owner.current()
+        if effect.kind is EffectKind.MIRROR_CACHE_SET:
+            expires_at = effect.at_s + max(
+                effect.ttl_s,
+                mirror_ttl_s(record.quarantine_until_s, effect.at_s, self.config),
+            )
+            accepted = self.projector.enqueue_set(
+                record.pair,
+                expires_at,
+                stamp.boot_id,
+                stamp.epoch,
+                record.version,
+            )
+        else:
+            accepted = self.projector.enqueue_clear(
+                record.pair,
+                stamp.boot_id,
+                stamp.epoch,
+                record.version,
+            )
+        if not accepted:
+            self.last_error = "projection_enqueue_rejected"
+            raise CacheLockError(self.last_error)
+
     def apply(self, effects: tuple[Effect, ...], now_s: float) -> bool:
         """Capture updated owner state; quarantine/recovery force a durable flush."""
         with self._lock:
@@ -83,38 +119,7 @@ class RuntimeEffects:
             if durable:
                 self._capture(now_s)
             for effect in effects:
-                if effect.kind not in (
-                    EffectKind.MIRROR_CACHE_SET,
-                    EffectKind.MIRROR_CACHE_CLEAR,
-                ):
-                    continue
-                self._force_pending = True
-                record = (
-                    self.owner.snapshot(effect.pair)
-                    if effect.pair is not None
-                    else None
-                )
-                if record is None:
-                    continue
-                stamp = self.epoch_owner.current()
-                if effect.kind is EffectKind.MIRROR_CACHE_SET:
-                    accepted = self.projector.enqueue_set(
-                        record.pair,
-                        effect.at_s + effect.ttl_s,
-                        stamp.boot_id,
-                        stamp.epoch,
-                        record.version,
-                    )
-                else:
-                    accepted = self.projector.enqueue_clear(
-                        record.pair,
-                        stamp.boot_id,
-                        stamp.epoch,
-                        record.version,
-                    )
-                if not accepted:
-                    self.last_error = "projection_enqueue_rejected"
-                    raise CacheLockError(self.last_error)
+                self._enqueue_mirror_effect(effect)
             return self.flush(now_s)
 
     def reproject(self, now_s: float) -> bool:
@@ -124,7 +129,10 @@ class RuntimeEffects:
             self._force_pending = True
             try:
                 self.projector.reproject(
-                    self.owner.snapshots(), self.epoch_owner.current()
+                    self.owner.snapshots(),
+                    self.epoch_owner.current(),
+                    now_s=now_s,
+                    config=self.config,
                 )
             except Exception:
                 self.last_error = "projection_enqueue_failed"

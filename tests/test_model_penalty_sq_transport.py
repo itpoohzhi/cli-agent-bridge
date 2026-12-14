@@ -17,8 +17,7 @@ from core.quarantine_outcome import QuarantineOutcome, apply_outcome
 from core.quarantine_v2_format import wire_bridge_tracker
 from core.sq_composition import SlidingQuarantineRuntime, reset_runtime_for_tests
 from core.sq_config_adapter import SlidingQuarantineConfigAdapter
-from core.sq_types import ConfigSnapshot, Outcome, PairKey
-
+from core.sq_types import ConfigSnapshot, HealthState, Outcome, PairKey
 
 @dataclass
 class _Clock:
@@ -27,7 +26,6 @@ class _Clock:
     def __call__(self) -> float:
         return self.now_s
 
-
 @dataclass
 class _Harness:
     tracker: ModelPenaltyTracker
@@ -35,14 +33,12 @@ class _Harness:
     clock: _Clock
     calls: list[tuple[PairKey, Outcome, float | None]]
 
-
 @final
 class _BackendAdapter:
     id: str
 
     def __init__(self, transport_id: str) -> None:
         self.id = transport_id
-
 
 @final
 class _Backends:
@@ -55,10 +51,8 @@ class _Backends:
         transport = self._mapping.get(model_id)
         return _BackendAdapter(transport) if transport is not None else None
 
-
 def _wire(tracker: ModelPenaltyTracker, mapping: dict[str, str]) -> None:
     wire_bridge_tracker(tracker, lambda: _Backends(mapping))
-
 
 def _spy_on_outcomes(
     runtime: SlidingQuarantineRuntime,
@@ -79,7 +73,6 @@ def _spy_on_outcomes(
 
     monkeypatch.setattr(runtime, "record_outcome", record_spy)
     return calls
-
 
 def _configure_runtime(
     tmp_path: Path,
@@ -112,7 +105,6 @@ def _configure_runtime(
     calls = _spy_on_outcomes(runtime, monkeypatch)
     return runtime, calls
 
-
 @contextmanager
 def _build_harness(
     tmp_path: Path,
@@ -131,13 +123,11 @@ def _build_harness(
         reset_runtime_for_tests(None)
         runtime.stop()
 
-
 @pytest.fixture
 def sq_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Harness]:
     """Фикстура с порогом карантина по умолчанию."""
     with _build_harness(tmp_path, monkeypatch) as harness:
         yield harness
-
 
 @pytest.mark.parametrize(
     ("status_code", "error_reason"),
@@ -176,7 +166,6 @@ def test_apply_outcome_uses_real_transport_and_is_idempotent(
     assert record.consecutive_failures == 1
     assert tracker.get_model_status(outcome.model_id)["is_penalized"] is True
 
-
 def test_apply_outcome_success_uses_real_transport(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -205,7 +194,6 @@ def test_apply_outcome_success_uses_real_transport(
         assert tracker.is_penalized("m") == (False, 0.0)
         assert sq_harness.runtime.owner.snapshot(PairKey("m", "bridge")) is None
 
-
 def test_apply_outcome_success_while_quarantined_forwards_real_transport(
     sq_harness: _Harness,
 ) -> None:
@@ -214,26 +202,26 @@ def test_apply_outcome_success_while_quarantined_forwards_real_transport(
     host = SimpleNamespace(_PENALTY_TRACKER=tracker)
     failure = QuarantineOutcome("m", "failure", "codex", 503, "http_503", None)
     success = QuarantineOutcome("m", "success", "codex", 200, "", None)
+    pair = PairKey("m", "codex")
 
     apply_outcome(host, failure)
     assert tracker.is_penalized("m")[0] is True
     apply_outcome(host, success)
-
-    pair = PairKey("m", "codex")
     assert sq_harness.calls == [
         (pair, Outcome.FAIL_OTHER, None),
         (pair, Outcome.SUCCESS, None),
     ]
     record = sq_harness.runtime.owner.snapshot(pair)
     assert record is not None
-    assert record.consecutive_failures == 0
-    assert tracker.is_penalized("m")[0] is True
+    assert (
+        record.state, record.consecutive_failures, record.recovery_generation
+    ) == (HealthState.LIVE, 0, 1)
+    assert tracker.is_penalized("m")[0] is False
     assert sq_harness.runtime.owner.snapshot(PairKey("m", "bridge")) is None
 
     tracker.unpenalize_model("m")
     assert tracker.is_penalized("m")[0] is False
     assert sq_harness.runtime.owner.snapshot(PairKey("m", "bridge")) is None
-
 
 def test_resolver_drives_status_penalty_and_unban(sq_harness: _Harness) -> None:
     tracker = sq_harness.tracker
@@ -251,7 +239,6 @@ def test_resolver_drives_status_penalty_and_unban(sq_harness: _Harness) -> None:
     assert tracker.is_penalized("claude-opus-5-5")[0] is False
     assert tracker.get_model_status("claude-opus-5-5")["is_penalized"] is False
     assert sq_harness.runtime.owner.snapshot(PairKey("claude-opus-5-5", "bridge")) is None
-
 
 @pytest.mark.parametrize(
     ("model_id", "transport", "expected_transport"),
@@ -280,7 +267,6 @@ def test_explicit_transport_has_priority(
     tracker.unpenalize_model(model_id, transport=transport)
 
     assert tracker.is_penalized(model_id, transport=transport)[0] is False
-
 
 @pytest.mark.parametrize(
     ("model_id", "transport"),
@@ -311,7 +297,6 @@ def test_bridge_http_transport_uses_canonical_pair(
         is None
     )
 
-
 @pytest.mark.parametrize("transport", ["", "a|b", "*"])
 def test_invalid_explicit_transport_falls_back_to_resolver(
     sq_harness: _Harness,
@@ -324,7 +309,6 @@ def test_invalid_explicit_transport_falls_back_to_resolver(
 
     assert sq_harness.calls[-1][0] == PairKey("m", "agy")
 
-
 def test_invalid_embedded_transport_falls_back_to_explicit(
     sq_harness: _Harness,
 ) -> None:
@@ -334,7 +318,6 @@ def test_invalid_embedded_transport_falls_back_to_explicit(
     _ = tracker.record_start_failure("m|bad|x", transport="codex")
 
     assert sq_harness.calls[-1][0] == PairKey("m", "codex")
-
 
 def test_resolver_failure_falls_back_without_raising(sq_harness: _Harness) -> None:
     tracker = sq_harness.tracker
@@ -352,7 +335,6 @@ def test_resolver_failure_falls_back_without_raising(sq_harness: _Harness) -> No
     tracker.unpenalize_model("m")
 
     assert tracker.is_penalized("m")[0] is False
-
 
 @pytest.mark.parametrize(
     ("use_resolver", "expected"),
@@ -376,7 +358,6 @@ def test_suffix_only_bridge_http_transport_falls_back(
 
     assert result[0] is True
     assert sq_harness.calls[-1][0] == PairKey("m", expected)
-
 
 @pytest.mark.parametrize(
     ("configured", "expected"),
@@ -402,7 +383,6 @@ def test_default_transport_is_sanitized(
 
     assert sq_harness.calls[-1][0] == PairKey("m", expected)
 
-
 @pytest.mark.parametrize("resolved", ["", "a|b", "*", "-bridge-http"])
 def test_invalid_resolver_transport_uses_default(
     sq_harness: _Harness,
@@ -418,7 +398,6 @@ def test_invalid_resolver_transport_uses_default(
     _ = sq_harness.tracker.record_start_failure("m")
 
     assert sq_harness.calls[-1][0] == PairKey("m", "fallback")
-
 
 @pytest.mark.parametrize(
     ("quota_reset_seconds", "expected"),
@@ -441,19 +420,16 @@ def test_quota_reset_validation(
 
     assert sq_harness.calls[-1][2] == expected
 
-
 @final
 class _DisabledRuntime:
     def is_enabled(self) -> bool:
         return False
-
 
 def _assert_legacy_storage(storage: Path) -> None:
     payload: object = json.loads(storage.read_text(encoding="utf-8"))
     assert isinstance(payload, dict)
     assert "model" in payload
     assert "model|codex" not in payload
-
 
 def test_sq_disabled_preserves_legacy_json_behavior(
     tmp_path: Path,

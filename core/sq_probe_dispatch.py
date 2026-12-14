@@ -1,7 +1,12 @@
 """Transport-ID probe routing with neutral unavailability and no retries."""
 
+from __future__ import annotations
+
+import logging
+import re
 from threading import RLock
 
+from core.sq_outcome_classify import classify_sq_outcome, terminal_reason_tag
 from core.sq_probe_contract import (
     ProbeBackendAdapter,
     ProbeTarget,
@@ -10,6 +15,59 @@ from core.sq_probe_contract import (
 )
 from core.sq_types import Outcome, ProbeResult
 
+_LOG = logging.getLogger(__name__)
+
+def _probe_model(target: ProbeTarget) -> str:
+    """Returns model identifier from target or pair for audit logging."""
+    for obj in (target.pair, target):
+        for attr in ("model", "model_id"):
+            value: object = getattr(obj, attr, None)
+            if isinstance(value, str) and value:
+                return value
+    return ""
+
+def _log_probe_outcome(target: ProbeTarget, result: ProbeResult) -> None:
+    """Emits a sanitized audit log entry for a probe outcome."""
+    model = _probe_model(target)
+    pair_label = str(target.pair)
+    raw_outcome: object = getattr(result.outcome, "value", result.outcome)
+    outcome_label = str(raw_outcome)
+    raw_reason = result.detail or outcome_label
+    reason = (
+        raw_reason
+        if re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", raw_reason)
+        else outcome_label
+    )
+    _LOG.info(
+        "sq_probe_outcome pair=%s model=%s outcome=%s reason=%s",
+        pair_label,
+        model,
+        outcome_label,
+        reason,
+        extra={
+            "pair": pair_label,
+            "model": model,
+            "outcome": outcome_label,
+            "reason": reason,
+        },
+    )
+
+def _exception_probe_result(
+    target: ProbeTarget, now_s: float, exc: Exception
+) -> ProbeResult:
+    """Builds a sanitized ProbeResult from an unexpected probe exception."""
+    outcome = classify_sq_outcome(exc) or Outcome.FAIL_TRANSPORT
+    if outcome is Outcome.FAIL_TERMINAL:
+        detail = terminal_reason_tag(body=str(exc))
+    else:
+        detail = f"probe_exception:{type(exc).__name__}"
+    return ProbeResult(
+        target.pair,
+        target.epoch,
+        outcome,
+        now_s,
+        detail=detail,
+    )
 
 class ProbeDispatcher:
     """Owns bindings, keyed by actual registry ID rather than semantic kind."""
@@ -49,13 +107,15 @@ class ProbeDispatcher:
     def dispatch(self, target: ProbeTarget, now_s: float) -> ProbeResult:
         """Unavailable attempts raise a neutral signal, never a backend failure."""
         if not is_probe_eligible(target):
-            return ProbeResult(
+            result = ProbeResult(
                 target.pair,
                 target.epoch,
                 Outcome.FAIL_OTHER,
                 now_s,
                 detail="probe_skipped_disabled",
             )
+            _log_probe_outcome(target, result)
+            return result
         if not self.ready(target):
             raise ProbeUnavailable("probe_unavailable")
         adapter = self._adapter(target)
@@ -65,15 +125,10 @@ class ProbeDispatcher:
             target.check_cancelled()
             result = adapter.probe(target, now_s)
             target.check_cancelled()
-            return result
         except ProbeUnavailable:
             raise
         except Exception as exc:
             target.check_cancelled()
-            return ProbeResult(
-                target.pair,
-                target.epoch,
-                Outcome.FAIL_TRANSPORT,
-                now_s,
-                detail=f"probe_exception:{type(exc).__name__}",
-            )
+            result = _exception_probe_result(target, now_s, exc)
+        _log_probe_outcome(target, result)
+        return result

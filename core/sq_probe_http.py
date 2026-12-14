@@ -1,17 +1,19 @@
 """Однократные HTTP-пробы с коротким таймаутом и изоляцией сессий."""
 
+from __future__ import annotations
+
 import json
 from collections.abc import Callable
 from math import isfinite
 from uuid import uuid4
 
+from core.sq_outcome_classify import classify_http_outcome, terminal_reason_tag
 from core.sq_probe_contract import ProbeBackendAdapter, ProbeTarget, ProbeUnavailable
 from core.sq_types import Outcome, ProbeResult
 
 ProbeSender = Callable[
     [ProbeTarget, dict[str, object], float], tuple[int, dict[str, str], str]
 ]
-
 
 def build_passthrough_probe_request(target: ProbeTarget) -> dict[str, object]:
     """Строит минимальную пробу без инструментов с отдельной временной сессией."""
@@ -22,7 +24,6 @@ def build_passthrough_probe_request(target: ProbeTarget) -> dict[str, object]:
         "stream": False,
         "session_affinity": f"sq-probe-{uuid4().hex[:12]}",
     }
-
 
 class _UnavailableSender:
     """The default sender has no credentials, endpoint, or physical attempt."""
@@ -35,9 +36,7 @@ class _UnavailableSender:
     ) -> tuple[int, dict[str, str], str]:
         raise ProbeUnavailable("probe_endpoint_not_configured")
 
-
 unconfigured_probe_sender = _UnavailableSender()
-
 
 def _retry_after_seconds(headers: dict[str, str]) -> float | None:
     """Извлекает конечную неотрицательную задержку независимо от регистра ключа."""
@@ -51,17 +50,9 @@ def _retry_after_seconds(headers: dict[str, str]) -> float | None:
         return seconds if isfinite(seconds) and seconds >= 0 else None
     return None
 
-
-def _http_outcome(status_code: int) -> Outcome:
-    """Классифицирует HTTP-статус без повторов и анализа тела ответа."""
-    if 200 <= status_code < 300:
-        return Outcome.SUCCESS
-    if status_code == 429:
-        return Outcome.FAIL_429
-    if status_code == 503:
-        return Outcome.FAIL_503
-    return Outcome.FAIL_TRANSPORT
-
+def _http_outcome(status_code: int, body: str = "") -> Outcome:
+    """Классифицирует HTTP-ответ пробы по статусу и телу без повторов."""
+    return classify_http_outcome(status_code, body)
 
 def execute_probe_request(
     target: ProbeTarget,
@@ -75,9 +66,11 @@ def execute_probe_request(
     detail = ""
     try:
         target.check_cancelled()
-        status_code, headers, _body = sender(target, payload, target.deadline_s)
-        outcome = _http_outcome(status_code)
-        if outcome == Outcome.FAIL_429:
+        status_code, headers, body = sender(target, payload, target.deadline_s)
+        outcome = _http_outcome(status_code, body)
+        if outcome is Outcome.FAIL_TERMINAL:
+            detail = terminal_reason_tag(status_code, body)
+        elif outcome is Outcome.FAIL_429:
             retry_after_s = _retry_after_seconds(headers)
     except TimeoutError:
         outcome = Outcome.FAIL_TIMEOUT
@@ -95,7 +88,6 @@ def execute_probe_request(
         retry_after_s=retry_after_s,
         detail=detail,
     )
-
 
 class PassthroughProbeAdapter(ProbeBackendAdapter):
     """Адаптер минимальной HTTP-пробы с явно подключаемым отправителем маршрута."""
@@ -115,7 +107,6 @@ class PassthroughProbeAdapter(ProbeBackendAdapter):
         return execute_probe_request(
             target, now_s, build_passthrough_probe_request(target), self._sender
         )
-
 
 def completed_probe_response(body: str) -> bool:
     """Accept only a completed model response with useful generated output."""

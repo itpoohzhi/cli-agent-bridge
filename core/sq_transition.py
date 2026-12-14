@@ -1,20 +1,18 @@
 """Чистый автомат скользящего карантина с декларативными эффектами."""
 
+from __future__ import annotations
+
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
-from core.sq_types import (
-    ConfigSnapshot,
-    Effect,
-    EffectKind,
-    HealthState,
-    Outcome,
-    OutcomeSample,
-    PairKey,
+from core.sq_episode_policy import (
+    compute_slide_bounds, expired_needs_mirror_refresh, is_probe_due, mirror_ttl_s,
 )
-from core.sq_window import _record_outcome, _should_quarantine, _prune_samples
-
+from core.sq_types import (
+    ConfigSnapshot, Effect, EffectKind, HealthState, Outcome, OutcomeSample, PairKey,
+)
+from core.sq_window import _prune_samples, _record_outcome, _should_quarantine
 
 @dataclass(frozen=True, slots=True)
 class PairHealthRecord:
@@ -32,7 +30,7 @@ class PairHealthRecord:
     samples: tuple[OutcomeSample, ...] = ()
     window_incomplete_until_s: float = 0.0
     recovery_generation: int = 0
-
+    quarantine_started_at_s: float = 0.0
 
 class EventKind(str, Enum):
     """Полный набор событий автомата."""
@@ -47,7 +45,6 @@ class EventKind(str, Enum):
     CONFIG_OFF = "CONFIG_OFF"
     EPOCH_RESET = "EPOCH_RESET"
 
-
 @dataclass(frozen=True, slots=True)
 class TransitionEvent:
     """Событие с временем и необязательной защитой от устаревшей эпохи."""
@@ -60,30 +57,24 @@ class TransitionEvent:
     detail: str = ""
     recovery_generation: int | None = None
 
-
 TransitionResult = tuple[PairHealthRecord, tuple[Effect, ...]]
 Handler = Callable[[PairHealthRecord, TransitionEvent, ConfigSnapshot], TransitionResult]
 
-
 def _effects(
-    record: PairHealthRecord, event: TransitionEvent, kinds: tuple[EffectKind, ...]
+    record: PairHealthRecord, event: TransitionEvent,
+    kinds: tuple[EffectKind, ...], config: ConfigSnapshot,
 ) -> tuple[Effect, ...]:
-    """Создаёт намерения; зеркало получает оставшийся срок карантина."""
+    """Создаёт намерения; зеркало получает TTL по политике эпизода."""
     if len(kinds) == 1 and kinds[0] is not EffectKind.MIRROR_CACHE_SET:
         return (Effect(kinds[0], record.pair, event.at_s, event.detail),)
+    ttl = mirror_ttl_s(record.quarantine_until_s, event.at_s, config)
     return tuple(
         Effect(
-            kind=kind,
-            pair=record.pair,
-            at_s=event.at_s,
-            detail=event.detail,
-            ttl_s=max(0.0, record.quarantine_until_s - event.at_s)
-            if kind is EffectKind.MIRROR_CACHE_SET
-            else 0.0,
+            kind, record.pair, event.at_s, event.detail,
+            ttl_s=ttl if kind is EffectKind.MIRROR_CACHE_SET else 0.0,
         )
         for kind in kinds
     )
-
 
 def _noop(
     record: PairHealthRecord, event: TransitionEvent, config: ConfigSnapshot
@@ -91,110 +82,94 @@ def _noop(
     """Сохраняет запись без эффектов."""
     return record, ()
 
-
 def _observe(
     record: PairHealthRecord, event: TransitionEvent, config: ConfigSnapshot
 ) -> PairHealthRecord:
     """Collect only traffic evidence, preserving the cross-window streak."""
     outcome = (
-        Outcome.SUCCESS
-        if event.kind is EventKind.TRAFFIC_SUCCESS
+        Outcome.SUCCESS if event.kind is EventKind.TRAFFIC_SUCCESS
         else event.outcome or Outcome.FAIL_OTHER
     )
-    window = _record_outcome(
+    win = _record_outcome(
         record.samples, record.consecutive_failures, record.window_incomplete_until_s,
-        outcome,
-        event.at_s,
-        config,
+        outcome, event.at_s, config,
     )
-    return PairHealthRecord(
-        record.pair, record.state, window.consecutive_failures, record.quarantine_until_s,
-        record.last_probe_at_s, record.epoch, record.version, outcome, event.detail,
-        window.samples, window.window_incomplete_until_s, record.recovery_generation,
+    return replace(
+        record, consecutive_failures=win.consecutive_failures, last_outcome=outcome,
+        last_detail=event.detail, samples=win.samples,
+        window_incomplete_until_s=win.window_incomplete_until_s,
     )
-
 
 def _slide(
-    record: PairHealthRecord, event: TransitionEvent, config: ConfigSnapshot
+    record: PairHealthRecord,
+    event: TransitionEvent,
+    config: ConfigSnapshot,
+    *,
+    new_episode: bool = False,
 ) -> TransitionResult:
-    """Продлевает карантин без сокращения уже установленного срока."""
-    updated = PairHealthRecord(
-        record.pair, record.state, record.consecutive_failures,
-        max(record.quarantine_until_s, event.at_s + max(config.quarantine_ttl_s, event.retry_after_s or 0.0)),
-        record.last_probe_at_s, record.epoch, record.version, event.outcome or record.last_outcome,
-        event.detail, record.samples, record.window_incomplete_until_s, record.recovery_generation,
+    """Продлевает карантин до потолка; терминальный отказ не сдвигает срок."""
+    if event.outcome is Outcome.FAIL_TERMINAL:
+        updated = replace(record, last_outcome=Outcome.FAIL_TERMINAL, last_detail=event.detail)
+        return updated, _effects(updated, event, (EffectKind.PERSIST_CHECKPOINT,), config)
+    started_at, until = compute_slide_bounds(
+        record, event.at_s, event.retry_after_s, config, new_episode=new_episode
+    )
+    updated = replace(
+        record, quarantine_until_s=until, quarantine_started_at_s=started_at,
+        last_outcome=event.outcome or record.last_outcome, last_detail=event.detail,
     )
     return updated, _effects(
-        updated,
-        event,
-        (
-            EffectKind.PERSIST_CHECKPOINT,
-            EffectKind.MIRROR_CACHE_SET,
-        ),
+        updated, event, (EffectKind.PERSIST_CHECKPOINT, EffectKind.MIRROR_CACHE_SET), config
     )
-
 
 def _traffic(
     record: PairHealthRecord, event: TransitionEvent, config: ConfigSnapshot
 ) -> TransitionResult:
     """Evaluate complete-window rates or the sparse failure-streak fallback."""
+    if event.kind is EventKind.TRAFFIC_FAILURE and event.outcome is Outcome.FAIL_TERMINAL:
+        updated = replace(record, last_outcome=Outcome.FAIL_TERMINAL, last_detail=event.detail)
+        return updated, _effects(updated, event, (EffectKind.PERSIST_CHECKPOINT,), config)
     updated = _observe(record, event, config)
     if record.state is not HealthState.LIVE:
-        if event.kind is EventKind.TRAFFIC_FAILURE:
-            return _slide(updated, event, config)
-        if record.state is HealthState.QUARANTINED and event.at_s >= record.quarantine_until_s:
+        if event.kind is EventKind.TRAFFIC_SUCCESS:
             return _reset(updated, event, config)
-        return updated, _effects(updated, event, (EffectKind.PERSIST_CHECKPOINT,))
-    samples = updated.samples  # Prior evidence is pruned; check the new sample's range.
+        return _slide(updated, event, config)
+    samples = updated.samples
     if not event.at_s - config.window_s < event.at_s:
         samples = _prune_samples(samples, event.at_s, config)
     if not _should_quarantine(
-        samples, updated.consecutive_failures,
-        updated.window_incomplete_until_s, config,
+        samples, updated.consecutive_failures, updated.window_incomplete_until_s, config
     ):
-        return updated, _effects(updated, event, (EffectKind.PERSIST_CHECKPOINT,))
-    updated, effects = _slide(
-        PairHealthRecord(
-            updated.pair, HealthState.QUARANTINED, updated.consecutive_failures,
-            updated.quarantine_until_s, updated.last_probe_at_s, updated.epoch, updated.version,
-            updated.last_outcome, updated.last_detail, updated.samples,
-            updated.window_incomplete_until_s, updated.recovery_generation,
-        ), event, config
+        return updated, _effects(updated, event, (EffectKind.PERSIST_CHECKPOINT,), config)
+    quarantined, effects = _slide(
+        replace(updated, state=HealthState.QUARANTINED), event, config, new_episode=True
     )
-    return updated, effects + _effects(updated, event, (EffectKind.EMIT_METRIC,))
-
+    return quarantined, effects + _effects(quarantined, event, (EffectKind.EMIT_METRIC,), config)
 
 def _expired(
     record: PairHealthRecord, event: TransitionEvent, config: ConfigSnapshot
 ) -> TransitionResult:
-    """Queued work is not a physical lease; PROBING awaits bounded completion."""
-    if event.at_s >= record.quarantine_until_s:
-        return _reset(record, event, config)
-    return record, ()
-
+    """Сохраняет карантин после истечения TTL и один раз обновляет зеркало."""
+    if not expired_needs_mirror_refresh(record, event.at_s):
+        return record, ()
+    updated = replace(record, last_detail="quarantine_expired")
+    return updated, _effects(
+        updated, event, (EffectKind.PERSIST_CHECKPOINT, EffectKind.MIRROR_CACHE_SET), config
+    )
 
 def _probe_due(
     record: PairHealthRecord, event: TransitionEvent, config: ConfigSnapshot
 ) -> TransitionResult:
-    """Запрашивает пробу при истечении карантина или интервала проверки."""
-    if (
-        event.at_s >= record.quarantine_until_s
-        or event.at_s - record.last_probe_at_s >= config.probe_interval_s
-    ):
-        return record, _effects(record, event, (EffectKind.SCHEDULE_PROBE,))
+    """Запрашивает пробу при наступлении окна по политике эпизода."""
+    if is_probe_due(record, event.at_s, config):
+        return record, _effects(record, event, (EffectKind.SCHEDULE_PROBE,), config)
     return record, ()
-
 
 def _probe_lease(
     record: PairHealthRecord, event: TransitionEvent, config: ConfigSnapshot
 ) -> TransitionResult:
     """Отмечает начало пробы после получения внешней аренды."""
-    return PairHealthRecord(
-        record.pair, HealthState.PROBING, record.consecutive_failures, record.quarantine_until_s,
-        event.at_s, record.epoch, record.version, record.last_outcome, record.last_detail,
-        record.samples, record.window_incomplete_until_s, record.recovery_generation,
-    ), ()
-
+    return replace(record, state=HealthState.PROBING, last_probe_at_s=event.at_s), ()
 
 def _probe_result(
     record: PairHealthRecord, event: TransitionEvent, config: ConfigSnapshot
@@ -203,43 +178,37 @@ def _probe_result(
     if event.outcome is None:
         return record, ()
     if event.outcome is Outcome.SUCCESS:
-        return _reset(
-            PairHealthRecord(
-                record.pair, record.state, record.consecutive_failures, record.quarantine_until_s,
-                record.last_probe_at_s, record.epoch, record.version, event.outcome, event.detail,
-                record.samples, record.window_incomplete_until_s, record.recovery_generation,
-            ),
-            event,
-            config,
+        updated = replace(record, last_outcome=event.outcome, last_detail=event.detail)
+        return _reset(updated, event, config)
+    if event.outcome is Outcome.FAIL_TERMINAL:
+        updated = replace(
+            record, state=HealthState.QUARANTINED,
+            last_outcome=Outcome.FAIL_TERMINAL, last_detail=event.detail,
         )
-    updated, effects = _slide(
-        PairHealthRecord(
-            record.pair, HealthState.QUARANTINED, record.consecutive_failures,
-            record.quarantine_until_s, record.last_probe_at_s, record.epoch, record.version,
-            record.last_outcome, record.last_detail, record.samples,
-            record.window_incomplete_until_s, record.recovery_generation,
-        ), event, config
-    )
+        kinds: tuple[EffectKind, ...] = (EffectKind.PERSIST_CHECKPOINT,)
+        if record.state is HealthState.PROBING:
+            kinds += (EffectKind.EMIT_METRIC,)
+        return updated, _effects(updated, event, kinds, config)
+    updated, effects = _slide(replace(record, state=HealthState.QUARANTINED), event, config)
     if record.state is HealthState.PROBING:
-        effects += _effects(updated, event, (EffectKind.EMIT_METRIC,))
+        effects += _effects(updated, event, (EffectKind.EMIT_METRIC,), config)
     return updated, effects
-
 
 def _reset(
     record: PairHealthRecord, event: TransitionEvent, config: ConfigSnapshot
 ) -> TransitionResult:
     """Снимает карантин; отключение и сброс меняют эпоху ровно на единицу."""
-    updated = PairHealthRecord(
-        record.pair, HealthState.LIVE, 0, 0.0, record.last_probe_at_s,
-        record.epoch + int(event.kind in (EventKind.CONFIG_OFF, EventKind.EPOCH_RESET)),
-        record.version, record.last_outcome, record.last_detail, (), 0.0,
-        record.recovery_generation + 1,
+    epoch_inc = int(event.kind in (EventKind.CONFIG_OFF, EventKind.EPOCH_RESET))
+    updated = replace(
+        record, state=HealthState.LIVE, consecutive_failures=0, quarantine_until_s=0.0,
+        quarantine_started_at_s=0.0, last_probe_at_s=0.0, epoch=record.epoch + epoch_inc,
+        samples=(), window_incomplete_until_s=0.0,
+        recovery_generation=record.recovery_generation + 1,
     )
-    kinds = (EffectKind.PERSIST_CHECKPOINT,)
+    kinds: tuple[EffectKind, ...] = (EffectKind.PERSIST_CHECKPOINT,)
     if record.state is not HealthState.LIVE:
         kinds += (EffectKind.MIRROR_CACHE_CLEAR, EffectKind.EMIT_METRIC)
-    return updated, _effects(updated, event, kinds)
-
+    return updated, _effects(updated, event, kinds, config)
 
 TRANSITION_TABLE: dict[tuple[HealthState, EventKind], Handler] = {
     (HealthState.LIVE, EventKind.TRAFFIC_SUCCESS): _traffic,
@@ -271,7 +240,6 @@ TRANSITION_TABLE: dict[tuple[HealthState, EventKind], Handler] = {
     (HealthState.PROBING, EventKind.EPOCH_RESET): _reset,
 }
 
-
 def transition(
     record: PairHealthRecord, event: TransitionEvent, config: ConfigSnapshot
 ) -> TransitionResult:
@@ -286,9 +254,4 @@ def transition(
     updated, effects = TRANSITION_TABLE[record.state, event.kind](record, event, config)
     if updated is record or updated == record:
         return record, effects
-    return PairHealthRecord(
-        updated.pair, updated.state, updated.consecutive_failures, updated.quarantine_until_s,
-        updated.last_probe_at_s, updated.epoch, record.version + 1, updated.last_outcome,
-        updated.last_detail, updated.samples, updated.window_incomplete_until_s,
-        updated.recovery_generation,
-    ), effects
+    return replace(updated, version=record.version + 1), effects

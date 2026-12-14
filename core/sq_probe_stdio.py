@@ -1,13 +1,15 @@
 """Изолированные однократные stdio-пробы без неявного запуска процессов."""
 
+from __future__ import annotations
+
 from collections.abc import Callable
 from uuid import uuid4
 
+from core.sq_outcome_classify import classify_stdio_outcome, terminal_reason_tag
 from core.sq_probe_contract import ProbeBackendAdapter, ProbeTarget, ProbeUnavailable
 from core.sq_types import Outcome, ProbeResult
 
 ProbeRunner = Callable[[ProbeTarget, dict[str, object], float], tuple[int, str]]
-
 
 def build_stdio_probe_request(target: ProbeTarget) -> dict[str, object]:
     """Строит временный ход без инструментов с явным коротким таймаутом."""
@@ -28,24 +30,15 @@ def build_stdio_probe_request(target: ProbeTarget) -> dict[str, object]:
         "cancel_event": target.cancel_event,
     }
 
-
 def _unconfigured_runner(
     target: ProbeTarget, options: dict[str, object], timeout_s: float
 ) -> tuple[int, str]:
     """Отказывает без запуска процесса, пока исполнитель явно не подключён."""
     raise ProbeUnavailable("probe_runner_not_configured")
 
-
-def _stdio_outcome(code: int) -> Outcome:
-    """Различает успешный выход, HTTP-статусы и ошибки транспорта."""
-    if code in (0, 200):
-        return Outcome.SUCCESS
-    if code == 429:
-        return Outcome.FAIL_429
-    if code == 503:
-        return Outcome.FAIL_503
-    return Outcome.FAIL_TRANSPORT
-
+def _stdio_outcome(code: int, output: str = "") -> Outcome:
+    """Различает успешный выход, терминальные и транспортные исходы."""
+    return classify_stdio_outcome(code, output)
 
 class StdioProbeAdapter(ProbeBackendAdapter):
     """Передаёт одну изолированную пробу явно подключённому исполнителю."""
@@ -64,10 +57,12 @@ class StdioProbeAdapter(ProbeBackendAdapter):
         detail = ""
         try:
             target.check_cancelled()
-            code, _output = self._runner(
+            code, output = self._runner(
                 target, build_stdio_probe_request(target), target.deadline_s
             )
-            outcome = _stdio_outcome(code)
+            outcome = _stdio_outcome(code, output)
+            if outcome is Outcome.FAIL_TERMINAL:
+                detail = terminal_reason_tag(code, output)
         except TimeoutError:
             outcome = Outcome.FAIL_TIMEOUT
             detail = "probe_timeout"

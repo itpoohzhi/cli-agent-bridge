@@ -1,5 +1,7 @@
 """Secure atomic SQ checkpoint storage; schema handling lives in the codec."""
 
+from __future__ import annotations
+
 import os
 import time
 from collections.abc import Iterator
@@ -21,7 +23,6 @@ from core.sq_policy import validate_policy_config
 from core.sq_transition import PairHealthRecord
 from core.sq_types import ConfigSnapshot
 
-
 def records_to_entries(
     records: tuple[PairHealthRecord, ...],
 ) -> tuple[CheckpointEntry, ...]:
@@ -38,10 +39,10 @@ def records_to_entries(
             r.samples,
             r.window_incomplete_until_s,
             r.recovery_generation,
+            quarantine_started_at_s=r.quarantine_started_at_s,
         )
         for r in records
     )
-
 
 def entries_to_records(
     entries: tuple[CheckpointEntry, ...],
@@ -59,10 +60,10 @@ def entries_to_records(
             samples=e.samples,
             window_incomplete_until_s=e.window_incomplete_until_s,
             recovery_generation=e.recovery_generation,
+            quarantine_started_at_s=e.quarantine_started_at_s,
         )
         for e in entries
     )
-
 
 def _stale(candidate: CheckpointEnvelope, current: CheckpointEnvelope) -> bool:
     """Сравнивает эпохи, а внутри загрузки проверяет версии каждой общей пары."""
@@ -72,7 +73,6 @@ def _stale(candidate: CheckpointEnvelope, current: CheckpointEnvelope) -> bool:
         return True
     versions = {r.pair: r.version for r in current.records}
     return any(r.version < versions.get(r.pair, -1) for r in candidate.records)
-
 
 class HealthCheckpointStore:
     """Сериализует читателей и писателей; повреждённый файл не перезаписывается."""

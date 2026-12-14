@@ -20,15 +20,13 @@ from core.sq_types import (
 )
 from core.sq_window import WindowState, prune_window
 
-
 class PairHealthOwner:
     """Хранит записи; возраст определяется порядком первого добавления пары."""
 
     def __init__(self, config: ConfigSnapshot | None = None, epoch: int = 0) -> None:
         """Принимает проверяемые настройки без обращения к окружению или диску."""
-        self._config: ConfigSnapshot = validate_policy_config(
-            asdict(config) if config is not None else None
-        )
+        raw = asdict(config) if config is not None else None
+        self._config: ConfigSnapshot = validate_policy_config(raw)
         self._epoch: int = epoch
         self._records: dict[PairKey, PairHealthRecord] = {}
         self._lock: RLock = RLock()
@@ -54,18 +52,13 @@ class PairHealthOwner:
             if not self._config.enabled:
                 return Decision(True, "disabled", epoch, pair, HealthState.LIVE)
             record = self._records.get(pair)
-            if (
-                record is None
-                and len(self._records) >= self._config.max_pairs
-                and self._oldest_live() is None
-            ):
-                return Decision(
-                    False, "capacity_exhausted", epoch, pair, HealthState.QUARANTINED
-                )
+            if (record is None and len(self._records) >= self._config.max_pairs
+                    and self._oldest_live() is None):
+                q = HealthState.QUARANTINED
+                return Decision(False, "capacity_exhausted", epoch, pair, q)
             state = record.state if record is not None else HealthState.LIVE
-            return Decision(
-                state is HealthState.LIVE, state.value.lower(), epoch, pair, state
-            )
+            live = state is HealthState.LIVE
+            return Decision(live, state.value.lower(), epoch, pair, state)
 
     def _oldest_live(self) -> PairKey | None:
         """Находит старейшую доступную пару без изменения защищённых записей."""
@@ -82,12 +75,9 @@ class PairHealthOwner:
 
     def _store(self, record: PairHealthRecord) -> bool:
         """Сохраняет запись под внешней блокировкой, соблюдая предел ёмкости."""
-        if (
-            record.pair not in self._records
-            and len(self._records) >= self._config.max_pairs
-        ):
-            if not self._evict_oldest():
-                return False
+        full = len(self._records) >= self._config.max_pairs
+        if record.pair not in self._records and full and not self._evict_oldest():
+            return False
         self._records[record.pair] = record
         return True
 
@@ -98,46 +88,37 @@ class PairHealthOwner:
         with self._lock:
             record = self._records.get(pair)
             if record is None:
-                record = PairHealthRecord(
-                    pair=pair, epoch=self._epoch if event.epoch is None else event.epoch
-                )
+                ep = self._epoch if event.epoch is None else event.epoch
+                record = PairHealthRecord(pair=pair, epoch=ep)
             updated, effects = transition(record, event, self._config)
             if updated is record and not effects:
                 return record, ()
-            stored = self._store(updated)
-            return updated, effects if stored else ()
+            return updated, effects if self._store(updated) else ()
 
     def record_traffic_success(
         self, pair: PairKey, at_s: float, epoch: int
     ) -> tuple[PairHealthRecord, tuple[Effect, ...]]:
         """Передаёт автомату успешный исход пользовательского запроса."""
-        return self.apply_event(
-            pair, TransitionEvent(EventKind.TRAFFIC_SUCCESS, at_s, epoch)
-        )
+        ev = TransitionEvent(EventKind.TRAFFIC_SUCCESS, at_s, epoch)
+        return self.apply_event(pair, ev)
 
     def record_traffic_failure(
         self, pair: PairKey, outcome: Outcome, at_s: float, epoch: int,
         retry_after_s: float | None = None,
     ) -> tuple[PairHealthRecord, tuple[Effect, ...]]:
         """Передаёт ошибку вместе с рекомендуемым сроком повторного запроса."""
-        return self.apply_event(
-            pair,
-            TransitionEvent(
-                EventKind.TRAFFIC_FAILURE, at_s, epoch, outcome, retry_after_s
-            ),
-        )
+        ev = TransitionEvent(EventKind.TRAFFIC_FAILURE, at_s, epoch, outcome,
+                             retry_after_s)
+        return self.apply_event(pair, ev)
 
     def due_probes(self, now_s: float, epoch: int) -> tuple[PairKey, ...]:
         """Возвращает пары с намерением пробы, не захватывая аренду."""
         with self._lock:
             if not self._config.enabled:
                 return ()
-            event = TransitionEvent(EventKind.PROBE_DUE, now_s, epoch)
-            return tuple(
-                r.pair
-                for r in self._records.values()
-                if transition(r, event, self._config)[1]
-            )
+            ev = TransitionEvent(EventKind.PROBE_DUE, now_s, epoch)
+            return tuple(r.pair for r in self._records.values()
+                         if transition(r, ev, self._config)[1])
 
     def reconcile_expiries(
         self, now_s: float, epoch: int, pair: PairKey | None = None
@@ -146,58 +127,51 @@ class PairHealthOwner:
         with self._lock:
             if not self._config.enabled or epoch != self._epoch:
                 return ()
-            records = (
-                self._records.values()
-                if pair is None
-                else (r for r in (self._records.get(pair),) if r is not None)
-            )
+            records = (self._records.values() if pair is None
+                       else (r for r in (self._records.get(pair),) if r is not None))
+            ev = TransitionEvent(EventKind.QUARANTINE_EXPIRED, now_s, epoch)
             effects: list[Effect] = []
             for record in records:
-                _, emitted = self.apply_event(
-                    record.pair,
-                    TransitionEvent(EventKind.QUARANTINE_EXPIRED, now_s, epoch),
-                )
-                effects.extend(emitted)
+                effects.extend(self.apply_event(record.pair, ev)[1])
             return tuple(effects)
 
     def acquire_probe(
         self, pair: PairKey, at_s: float, epoch: int, recovery_generation: int = 0
     ) -> tuple[PairHealthRecord, tuple[Effect, ...]]:
         """Проверяет поколение очереди и возвращает снимок выданной аренды."""
-        return self.apply_event(
-            pair,
-            TransitionEvent(
-                EventKind.PROBE_LEASE_ACQUIRED,
-                at_s,
-                epoch,
-                recovery_generation=recovery_generation,
-            ),
-        )
+        ev = TransitionEvent(EventKind.PROBE_LEASE_ACQUIRED, at_s, epoch,
+                             recovery_generation=recovery_generation)
+        return self.apply_event(pair, ev)
 
     def apply_probe_result(
         self, result: ProbeResult, recovery_generation: int = 0
     ) -> tuple[PairHealthRecord, tuple[Effect, ...]]:
         """Применяет итог пробы с проверкой поколения восстановления."""
-        return self.apply_event(
-            result.pair,
-            TransitionEvent(
-                EventKind.PROBE_RESULT,
-                result.at_s,
-                result.epoch,
-                result.outcome,
-                result.retry_after_s,
-                result.detail,
-                recovery_generation=recovery_generation,
-            ),
-        )
+        ev = TransitionEvent(EventKind.PROBE_RESULT, result.at_s, result.epoch,
+                             result.outcome, result.retry_after_s, result.detail,
+                             recovery_generation=recovery_generation)
+        return self.apply_event(result.pair, ev)
+
+    def mark_probe_attempt(self, pair: PairKey, at_s: float) -> PairHealthRecord | None:
+        """Фиксирует время попытки пробы без смены состояния."""
+        with self._lock:
+            record = self._records.get(pair)
+            if (
+                record is None
+                or record.state is HealthState.LIVE
+                or record.last_probe_at_s >= at_s
+            ):
+                return record
+            updated = replace(record, last_probe_at_s=at_s, version=record.version + 1)
+            self._store(updated)
+            return updated
 
     def manual_unban(
         self, pair: PairKey, at_s: float, epoch: int
     ) -> tuple[PairHealthRecord, tuple[Effect, ...]]:
         """Передаёт явное снятие карантина чистому автомату."""
-        return self.apply_event(
-            pair, TransitionEvent(EventKind.MANUAL_UNBAN, at_s, epoch)
-        )
+        ev = TransitionEvent(EventKind.MANUAL_UNBAN, at_s, epoch)
+        return self.apply_event(pair, ev)
 
     def _reconfigure_record(
         self, rec: PairHealthRecord, at_s: float, incomplete_until: float,
@@ -210,15 +184,11 @@ class PairHealthOwner:
             event = TransitionEvent(EventKind.CONFIG_OFF, at_s, rec.epoch)
             rec, emitted = transition(rec, event, cfg)
         mark = max(rec.window_incomplete_until_s, incomplete_until)
-        win = prune_window(
-            WindowState(rec.samples, rec.consecutive_failures, mark), at_s, cfg
-        )
-        return replace(
-            rec,
-            epoch=self._epoch,
-            samples=win.samples,
-            window_incomplete_until_s=win.window_incomplete_until_s,
-        ), emitted
+        state = WindowState(rec.samples, rec.consecutive_failures, mark)
+        win = prune_window(state, at_s, cfg)
+        updated = replace(rec, epoch=self._epoch, samples=win.samples,
+                          window_incomplete_until_s=win.window_incomplete_until_s)
+        return updated, emitted
 
     def update_config(
         self, config: ConfigSnapshot, new_epoch: int, at_s: float
