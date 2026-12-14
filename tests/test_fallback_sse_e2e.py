@@ -96,7 +96,7 @@ def _http_server(handler: type[BaseHTTPRequestHandler]) -> Iterator[int]:
 
 def _configure(monkeypatch: pytest.MonkeyPatch, scenario: _Scenario, port: int) -> Any:
     raw = json.loads((ROOT / "fleet.json").read_text())
-    template = next({k: v for k, v in m.items() if k != "routing"} for m in raw["models"] if m.get("routing", {}).get("disabled_backend") == "codex")
+    template = {k: v for k, v in raw["models"][0].items() if k != "routing"}
     raw["models"] = [
         {**template, "id": c.model, "backend": "codex", "context_window": c.context_window}
         for c in scenario.chain.candidates
@@ -273,7 +273,7 @@ def test_disabled_target_avoids_exhausted_provider() -> None:
     chain = load_chains(ROOT / "fallback_chains.d", env={}).chains[ALIAS]
     assert chain.disabled_target == "claude-haiku-5-5"
     assert {c.model: c.quota_scope for c in chain.candidates} == {
-        "claude-haiku-5-5": "claude", "gpt-6.1-sol": "codex",
+        "claude-haiku-5-5": "claude", "step-5": "stepfun",
         "deepseek-v4.1-flash": "opencode-go",
     }
 

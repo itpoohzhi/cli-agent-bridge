@@ -217,7 +217,7 @@ class DurableOperationLedger:
     def attempt_cap(self, operation_id: str, options: AttemptOptions) -> int:
         assert self.config is not None
         if options.requested_budget == 0:
-            return 0
+            return 1
         if not operation_id or not options.trusted_caller:
             return self.config.untrusted_attempt_cap
         value = options.requested_budget
