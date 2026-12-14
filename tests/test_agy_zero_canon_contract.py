@@ -260,6 +260,53 @@ def test_server_run_uses_zero_canon_flags_home_and_kill_switch(tmp_path: Path, m
     assert env_std["HOME"] == str(clean_home.resolve())
 
 
+def test_server_run_uses_stable_minimal_agent_for_toolless_zero_canon_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    srv = _load_server()
+    real_home, clean_home = _setup_real_home(tmp_path)
+    cfg = tmp_path / "dynamic_config.json"
+    cfg.write_text('{"AGY_ZERO_CANON_ENABLED": true}', encoding="utf-8")
+    monkeypatch.delenv("AGY_ZERO_CANON_ENABLED", raising=False)
+    monkeypatch.setattr(srv, "HOME", real_home)
+    monkeypatch.setattr(srv, "CLEAN_HOME_DIR", clean_home)
+    monkeypatch.setattr(srv, "BRAIN_DIR", clean_home / ".gemini" / "antigravity-cli" / "brain")
+    monkeypatch.setattr(srv, "CONV_DIR", clean_home / ".gemini" / "antigravity-cli" / "conversations")
+    monkeypatch.setattr(srv, "DYNAMIC_CONFIG_PATH", cfg)
+    monkeypatch.setattr(srv, "_AGY_HOME_INITIALIZED", False)
+    monkeypatch.setattr(srv, "_VERIFIED_CLEAN_HOME", None)
+    monkeypatch.setattr(srv, "_launcher", lambda: "/bin/echo")
+
+    captured: list[list[str]] = []
+    def fake_spawn(cmd: list[str], **kwargs: object) -> object:
+        captured.append(list(cmd))
+        return mock.MagicMock()
+
+    monkeypatch.setattr(srv, "spawn_registered", fake_spawn)
+    monkeypatch.setattr(srv, "_cid_acquire", lambda *_a, **_kw: True)
+    monkeypatch.setattr(srv, "_prespawn_plan", lambda *_a, **_kw: mock.MagicMock())
+
+    srv.Run(
+        "hi", "gemini-4", "low", "default", str(tmp_path), "t-judge",
+        mode="agent", zero_canon=True, zero_canon_judge_agent=True,
+    )
+    cmd_judge = captured[-1]
+    agent_index = cmd_judge.index("--agent")
+    assert cmd_judge[agent_index + 1] == zcp.ZC_JUDGE_AGENT_NAME
+    zc_home = clean_home.parent / "agy-home-zc"
+    agent_file = zc_home / ".gemini" / "config" / "agents" / f"{zcp.ZC_JUDGE_AGENT_NAME}.md"
+    text = agent_file.read_text(encoding="utf-8")
+    assert "excludeDefaultComponents: true" in text
+    assert "name: zero-canon-judge" in text
+    assert _mode(agent_file) == 0o600
+
+    # Tooled zero-canon requests keep the default agy agent (no --agent flag).
+    srv.Run("hi", "gemini-4", "low", "default", str(tmp_path), "t-tools", mode="agent", zero_canon=True)
+    assert "--agent" not in captured[-1]
+
+    # Standard requests do not get the zero-canon agent either.
+    srv.Run("hi", "gemini-4", "low", "default", str(tmp_path), "t-std", mode="agent", zero_canon=False)
+    assert "--agent" not in captured[-1]
+
+
 def test_prepare_zc_home_repeated_calls_overwrite_settings_and_auth_and_reject_symlink(
     tmp_path: Path,
 ) -> None:

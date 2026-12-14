@@ -69,6 +69,8 @@ def start_run_process(run: object, ctx: RunSpawnContext) -> float:
             )
             pol_seg = decide_launch(str(getattr(run, "mode", "agent")), ctx.cli_mode, ctx.zero_canon, pol_cfg).policy_digest_segment
             pol_seg += f"|slot={pw_cfg.docker_slot_sig}" if pw_cfg.docker_slot_sig else ""
+            if getattr(run, "zero_canon_judge_agent", False):
+                pol_seg += "|agent=zero-canon-judge"
             digest = compute_env_digest(
                 ctx.cli_mode, ctx.zero_canon, home, ctx.settings_arg, launch_env=ctx.launch_env, policy_segment=pol_seg)
             req = PersistentAcquireRequest(

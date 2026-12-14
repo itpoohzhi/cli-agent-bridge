@@ -5446,6 +5446,7 @@ class Run:
         add_dir: Path | None = None,
         mode: str = "agent",
         zero_canon: bool = False,
+        zero_canon_judge_agent: bool = False,
         req_id: str = "",
         extra_env: Mapping[str, str] | None = None,
         chat_key: str = "",
@@ -5489,6 +5490,9 @@ class Run:
             cmd += ["--settings", settings_arg]
         if add_dir is not None:  # каталог файлов хода отдельным аргументом, cwd не трогаем
             cmd += ["--add-dir", str(add_dir)]
+        self.zero_canon_judge_agent = zero_canon_judge_agent
+        if zero_canon and zero_canon_judge_agent:
+            cmd += ["--agent", zero_canon_profile.ZC_JUDGE_AGENT_NAME]
         self.run_cid = conversation_id or ""  # RESUME отдельным флагом, промпт через stdin
         self.turn_id: str = turn_id or uuid.uuid4().hex
         if self.run_cid:
@@ -7024,6 +7028,7 @@ class Handler(BaseHTTPRequestHandler):
                         add_dir=img_dir if images else None,
                         **({"mode": ctx["agy_mode"]} if "agy_mode" in ctx else {}),
                         **({"zero_canon": True} if ctx.get("zero_canon") else {}),
+                        zero_canon_judge_agent=bool(ctx.get("zero_canon") and ctx.get("tools_count") == 0),
                         req_id=str(ctx.get("req_id") or ""),
                         extra_env=ctx.get("extra_env"),
                         chat_key=resolve_run_chat_key(ctx),
