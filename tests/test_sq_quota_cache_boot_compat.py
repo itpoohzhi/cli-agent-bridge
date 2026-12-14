@@ -213,6 +213,27 @@ def test_foreign_overlap_is_readable_and_healed(tmp_path: Path) -> None:
     with pytest.raises(CacheLockError, match="Ключ одновременно активен и удалён"):
         _ = mirror.apply_deltas((), NOW)
 
+def test_expired_foreign_overlap_preserves_tombstone_fence(tmp_path: Path) -> None:
+    path = tmp_path / "expired-foreign.json"
+    foreign = _foreign_record()
+    foreign["expires_at"] = NOW - 1.0
+    _write_cache(path, {KEY: foreign}, {KEY: _tombstone(epoch=98, version=2)})
+    mirror = LockedCacheMirror(path)
+    assert mirror.generation_high_water_mark() == 98
+    result = mirror.apply_deltas((), NOW)
+    assert (result.applied, result.rejected, result.pruned) == (0, 0, 0)
+    reopened = LockedCacheMirror(path)
+    assert reopened.generation_high_water_mark() == 98
+    assert reopened.read_active(NOW) == {}
+    raw = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+    assert KEY not in raw
+    assert KEY in cast(dict[str, object], raw["_tombstones"])
+    stale_97 = _delta(
+        KEY, "set", "old-boot", 97, 1, NOW + 600.0, "sliding_quarantine"
+    )
+    assert reopened.apply_deltas((stale_97,), NOW).rejected == 1
+    assert reopened.read_active(NOW) == {}
+
 @pytest.mark.parametrize("overlap", [False, True])
 def test_restart_reprojects_live_pair_with_foreign_quota(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overlap: bool,

@@ -268,7 +268,7 @@ class LockedCacheMirror:
             pruned = self._prune(entries, tombstones, now_s)
             cleaned = [k for k in entries.keys() & tombstones.keys() if not _owned(entries[k])]
             for key in cleaned:
-                tombstones.pop(key, None)
+                (entries if _expiry(entries[key]) <= now_s else tombstones).pop(key, None)
             owned_keys = set(tombstones)
             owned_keys.update(key for key, record in entries.items() if _owned(record))
             state = (entries, tombstones, owned_keys)
