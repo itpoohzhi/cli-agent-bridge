@@ -20,9 +20,10 @@ from core.gopro_transport import build_outbound_headers
 from core.passthrough_autonomy import resolve_target_model
 from core.passthrough_headers import outbound_headers as passthrough_headers
 from core.sq_probe_contract import ProbeTarget, ProbeUnavailable, resolve_probe_model
-from core.sq_probe_http import completed_probe_response
+from core.sq_probe_http import build_probe_session_id, completed_probe_response
 
 _AUTH_FIELDS = ("api_key", "api_key_env", "api_key_ref")
+
 
 class _ProbeSession:
     """Bounded single-probe HTTP wire with deadline and cancellation watcher."""
@@ -34,13 +35,13 @@ class _ProbeSession:
         cancel_event: Event,
         timeout_s: float,
     ) -> None:
-        self.conn = conn
-        self.target = target
-        self.cancel_event = cancel_event
-        self.stop = Event()
-        self.end = time.monotonic() + timeout_s
+        self.conn: http.client.HTTPConnection = conn
+        self.target: ProbeTarget = target
+        self.cancel_event: Event = cancel_event
+        self.stop: Event = Event()
+        self.end: float = time.monotonic() + timeout_s
         self.wire_socket: socket.socket | None = None
-        self.watcher = Thread(
+        self.watcher: Thread = Thread(
             target=self._watch, name="sq-probe-http-cancel", daemon=True
         )
 
@@ -48,7 +49,7 @@ class _ProbeSession:
         sock = self.wire_socket or self.conn.sock
         if sock is not None:
             try:
-                sock.shutdown(socket.SHUT_RDWR)
+                _ = sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
         self.conn.close()
@@ -86,7 +87,7 @@ class _ProbeSession:
             raise TimeoutError("probe_deadline")
         self.conn.timeout = remaining
         if self.conn.sock is not None:
-            self.conn.sock.settimeout(remaining)
+            _ = self.conn.sock.settimeout(remaining)
         self.conn.request("POST", route, data, {**headers, "Connection": "close"})
         self.wire_socket = self.conn.sock
         response = self.conn.getresponse()
@@ -125,6 +126,7 @@ class _ProbeSession:
         self.abort()
         self.watcher.join(self.target.cleanup_s)
 
+
 def _prepare_probe(
     adapter: Any,
     target: ProbeTarget,
@@ -160,6 +162,7 @@ def _prepare_probe(
     )
     return https_conn, adapter._chat_path(), raw, (credentials, limits, ca)
 
+
 def _gopro_chat_headers(
     session: _ProbeSession, gopro_ctx: tuple[Any, Any, Any]
 ) -> dict[str, str] | tuple[int, dict[str, str], str]:
@@ -185,22 +188,37 @@ def _gopro_chat_headers(
         session_id=str(uuid4()),
     )
 
+
 def _passthrough_chat_headers(adapter: Any, raw: bytes) -> dict[str, str]:
     credential = adapter._upstream_key
     if not credential and any(adapter.config.get(k) for k in _AUTH_FIELDS):
         raise ProbeUnavailable("probe_credentials_unavailable")
+    sid = build_probe_session_id()
+    probe_headers = {"x-dsh-chat-id": sid, "x-session-id": sid}
     headers = passthrough_headers(
-        {}, adapter._upstream_headers(raw, {}), credential
+        {}, adapter._upstream_headers(raw, probe_headers), credential
     )
     headers["Content-Type"] = "application/json"
     return headers
+
+
+def _passthrough_ready(adapter: Any) -> bool:
+    """Проверяет endpoint и авторизацию passthrough-адаптера для probe."""
+    if adapter.kind != "passthrough" or adapter._uses_responses_api():
+        return False
+    adapter._configure_endpoint()
+    if adapter._port == getattr(adapter.host, "PORT", None):
+        return False
+    auth_required = any(adapter.config.get(k) for k in _AUTH_FIELDS)
+    return not auth_required or bool(adapter._upstream_key)
+
 
 class ConfiguredHttpProbeSender:
     """Use adapter endpoint/auth contracts with a probe-owned connection."""
 
     def __init__(self, adapter: Any) -> None:
-        self.adapter = adapter
-        self.cancel_event = Event()
+        self.adapter: Any = adapter
+        self.cancel_event: Event = Event()
         self.target: ProbeTarget | None = None
 
     def close(self) -> None:
@@ -214,18 +232,12 @@ class ConfiguredHttpProbeSender:
         if self.cancel_event.is_set() or target.cancel_event.is_set():
             return False
         try:
-            resolve_probe_model(adapter, target)
+            _ = resolve_probe_model(adapter, target)
             if adapter.active_count() >= adapter.max_concurrent:
                 return False
             if adapter.kind == "gigachat_gopro_openai":
                 return bool(adapter.preflight().ok)
-            if adapter.kind != "passthrough" or adapter._uses_responses_api():
-                return False
-            adapter._configure_endpoint()
-            if adapter._port == getattr(adapter.host, "PORT", None):
-                return False
-            auth_required = any(adapter.config.get(k) for k in _AUTH_FIELDS)
-            return not auth_required or bool(adapter._upstream_key)
+            return _passthrough_ready(adapter)
         except Exception:
             return False
 

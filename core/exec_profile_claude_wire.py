@@ -38,6 +38,7 @@ _MANAGED: Final = frozenset((
     "print", "input_format", "output_format", "suppress_builtin_tools", "emulate_tools",
     "strict_mcp_config", "disable_slash_commands", "review_profile", "disable_user_settings",
     "exec_plan", "exec_lease", "exec_service", "protocol", "step_dedup",
+    "max_tokens", "zero_canon", "ephemeral", "slot_profile",
 ))
 _EXEC_OPTIONS: Final = frozenset(("model", "effort", "include_partial_messages", "verbose", *_MANAGED))
 _EXEC_BASE_FLAGS: Final = frozenset((
