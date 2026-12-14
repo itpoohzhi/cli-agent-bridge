@@ -28,7 +28,7 @@ from core.sq_types import ConfigSnapshot, HealthState, Outcome, PairKey, ProbeRe
 from core.stdio_resident.claude_driver import ClaudeStreamJsonDriver
 from core.stdio_resident.codex_driver import CodexAppServerV2Driver
 from core.stdio_resident.probe_isolation_policy import (
-    resolve_slot_profile_key, supports_isolated_probe, wrap_for_isolated_probe)
+    has_zero_canon_hooks, resolve_slot_profile_key, supports_isolated_probe, wrap_for_isolated_probe)
 from core.stdio_resident.protocol_driver import (
     DriverCapabilities, StdioProbeIsolationProtocol, StreamJsonDriver)
 from core.stdio_resident.rpc_drivers import AcpDriver
@@ -47,17 +47,13 @@ def _flag_value(argv: list[str], flag: str) -> str:
 def _completion(content: str, tools: bool = False) -> dict[str, object]:
     message: dict[str, object] = {"role": "assistant", "content": content}
     if tools:
-        message["tool_calls"] = [{"id": "call-1", "type": "function",
-                                  "function": {"name": "noop", "arguments": "{}"}}]
+        message["tool_calls"] = [{"id": "call-1", "type": "function", "function": {"name": "noop", "arguments": "{}"}}]
     return {"choices": [{"message": message, "finish_reason": "length"}]}
 def _stdio_adapter(driver: object, *, preflight_ok: bool = True, qualify_ok: bool = True) -> SimpleNamespace:
     return SimpleNamespace(
-        id="probe-route", kind="stdio_resident", config={}, host=None,
-        max_concurrent=1, active_count=lambda: 0, _cli_argv=["cli"],
-        get_models=lambda: [SimpleNamespace(id="probe-model")],
-        _catalog_source=lambda: {"models": {"probe-model": {"efforts": ["low"]}}},
-        preflight_check=lambda: preflight_ok,
-        qualify=lambda: SimpleNamespace(ok=qualify_ok), _driver=driver)
+        id="probe-route", kind="stdio_resident", config={}, host=None, max_concurrent=1, active_count=lambda: 0, _cli_argv=["cli"],
+        get_models=lambda: [SimpleNamespace(id="probe-model")], _catalog_source=lambda: {"models": {"probe-model": {"efforts": ["low"]}}},
+        preflight_check=lambda: preflight_ok, qualify=lambda: SimpleNamespace(ok=qualify_ok), _driver=driver)
 def _ready(driver: object, *, preflight_ok: bool = True, qualify_ok: bool = True) -> bool:
     adapter = _stdio_adapter(driver, preflight_ok=preflight_ok, qualify_ok=qualify_ok)
     return IsolatedStdioProbeRunner(adapter).ready(_target())
@@ -92,8 +88,7 @@ def test_passthrough_request_has_no_identity() -> None:
 def test_passthrough_headers_are_fresh_and_private(canonical: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     """Все passthrough-провайдеры получают свежие служебные сессии."""
     fleet = json.loads(FLEET.read_text(encoding="utf-8"))
-    providers = {pid: cfg for pid, cfg in fleet["backends"].items()
-                 if pid in PROVIDER_IDS and isinstance(cfg, dict) and cfg.get("per_request_headers")}
+    providers = {pid: cfg for pid, cfg in fleet["backends"].items() if pid in PROVIDER_IDS and isinstance(cfg, dict) and cfg.get("per_request_headers")}
     assert set(providers) == set(PROVIDER_IDS)
     monkeypatch.setenv("BRIDGE_STABLE_SESSION_AFFINITY_ENABLED", "1")
     monkeypatch.setattr(session_affinity, "_canonical_enabled", lambda: canonical)
@@ -127,10 +122,8 @@ def test_completed_probe_response(raw_body: str, expected: bool) -> None:
     ({"config": {"api_key_env": "K"}, "_upstream_key": "k"}, True)])
 def test_passthrough_sender_ready_guards(overrides: dict[str, object], expected: bool) -> None:
     """Готовность учитывает протокол, self-loop и обязательную авторизацию."""
-    attrs = dict(kind="passthrough", _uses_responses_api=lambda: False, _port=8000,
-                 host=SimpleNamespace(PORT=9882), config={}, _upstream_key="",
-                 max_concurrent=1, active_count=lambda: 0,
-                 get_models=lambda: [SimpleNamespace(id="probe-model")],
+    attrs = dict(kind="passthrough", _uses_responses_api=lambda: False, _port=8000, host=SimpleNamespace(PORT=9882), config={}, _upstream_key="",
+                 max_concurrent=1, active_count=lambda: 0, get_models=lambda: [SimpleNamespace(id="probe-model")],
                  _catalog_source=lambda: {"models": {"probe-model": {}}}, _configure_endpoint=lambda: None)
     attrs.update(overrides)
     assert ConfiguredHttpProbeSender(SimpleNamespace(**attrs)).ready(_target("passthrough")) is expected
@@ -167,8 +160,7 @@ def test_execute_probe_turn_validates_cancel_and_result() -> None:
     assert _execute_probe_turn(**reasoning) == (0, "")
 def test_claude_probe_options_are_managed() -> None:
     """CLI-проба Claude не получает HTTP-параметры и подавляет инструменты."""
-    probe = _ProbeAdapter(
-        "claude-p", {"protocol": "claude-stream-json"}, lambda: {"models": {}}, cli_argv=["claude"])
+    probe = _ProbeAdapter("claude-p", {"protocol": "claude-stream-json"}, lambda: {"models": {}}, cli_argv=["claude"])
     probe._driver = ClaudeStreamJsonDriver()
     try:
         probe.configure_probe(_target(), Event())
@@ -178,10 +170,8 @@ def test_claude_probe_options_are_managed() -> None:
         probe.shutdown(timeout_s=0.1)
 def test_claude_wire_drops_probe_only_flags() -> None:
     """Управляемая CLI-проводка отбрасывает служебные флаги пробы."""
-    argv = build_claude_exec_argv(
-        ["claude"], {"max_tokens": 1, "zero_canon": True, "ephemeral": True,
-                     "slot_profile": "tools-suppressed", "effort": "low"},
-        lambda _argv, _flag: False, suppress_tools=True)
+    argv = build_claude_exec_argv(["claude"], {"max_tokens": 1, "zero_canon": True, "ephemeral": True,
+        "slot_profile": "tools-suppressed", "effort": "low"}, lambda _argv, _flag: False, suppress_tools=True)
     for flag in ("--max-tokens", "--zero-canon", "--ephemeral", "--slot-profile"):
         assert flag not in argv
     assert _flag_value(argv, "--tools") == ""
@@ -196,6 +186,21 @@ def test_isolated_probe_policy_accepts_three_drivers(driver: object) -> None:
     wrapped = wrap_for_isolated_probe(driver)
     assert wrapped.slot_profile_key({"suppress_builtin_tools": True}) == "tools-suppressed"
     assert isinstance(wrapped, StdioProbeIsolationProtocol)
+@pytest.mark.parametrize("missing_hook", ("build_zero_canon_env", "build_zero_canon_argv"))
+def test_isolated_probe_policy_rejects_partial_zero_canon_hooks(
+    missing_hook: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Допущенная identity не компенсирует неполный набор Zero-Canon хуков."""
+    driver = ClaudeStreamJsonDriver()
+    monkeypatch.setattr(driver, missing_hook, None)
+    remaining_hook = "build_zero_canon_argv" if missing_hook == "build_zero_canon_env" else "build_zero_canon_env"
+    assert has_zero_canon_hooks(SimpleNamespace(**{remaining_hook: lambda *_args: None})) is False
+    assert has_zero_canon_hooks(driver) is False
+    assert supports_isolated_probe(driver) is False
+    assert resolve_slot_profile_key(driver, {"suppress_builtin_tools": True}) is None
+    with pytest.raises(RuntimeError):
+        wrap_for_isolated_probe(driver)
+    assert _ready(driver) is False
 def test_codex_probe_wraps_before_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     """Codex оборачивается до конструирования резидентного runtime."""
     seen: list[object] = []
@@ -274,25 +279,21 @@ def test_autoexit_requires_successful_probe(
     """Карантин снимается только успешной пробой и сбрасывает отказы."""
     del sq_isolation
     cfg = ConfigSnapshot(enabled=True, failure_threshold=1, quarantine_ttl_s=300.0, probe_interval_s=0.0)
-    q_rec = PairHealthRecord(pair=PAIR, state=HealthState.QUARANTINED, consecutive_failures=5,
-                            quarantine_until_s=400.0, epoch=1)
+    q_rec = PairHealthRecord(pair=PAIR, state=HealthState.QUARANTINED, consecutive_failures=5, quarantine_until_s=400.0, epoch=1)
     expired, _ = transition(q_rec, TransitionEvent(EventKind.QUARANTINE_EXPIRED, at_s=500.0), cfg)
     assert expired.state is HealthState.QUARANTINED
-    res, _ = transition(q_rec, TransitionEvent(EventKind.PROBE_RESULT, at_s=501.0, epoch=1,
-                                              outcome=Outcome.SUCCESS), cfg)
+    res, _ = transition(q_rec, TransitionEvent(EventKind.PROBE_RESULT, at_s=501.0, epoch=1, outcome=Outcome.SUCCESS), cfg)
     assert res.state is HealthState.LIVE and res.consecutive_failures == 0
     monkeypatch.setenv("BRIDGE_SQ_ENABLED", "true")
     monkeypatch.setenv("BRIDGE_SQ_FAILURE_THRESHOLD", "1")
     monkeypatch.setenv("BRIDGE_SQ_PROBE_INTERVAL_S", "0")
     rt = SlidingQuarantineRuntime()
     sq_runtimes.append(rt)
-    rt.register_transport(PAIR.transport_id, "stdio_resident",
-                          SimpleNamespace(ready=lambda _target: False, probe=lambda *_a: None))
+    rt.register_transport(PAIR.transport_id, "stdio_resident", SimpleNamespace(ready=lambda _target: False, probe=lambda *_a: None))
     rt.record_outcome(PAIR, Outcome.FAIL_429, 100.0)
     assert rt.tick(500.0) == 0
     assert rt.owner.snapshot(PAIR).state is HealthState.QUARANTINED
-    success = SimpleNamespace(kind="stdio_resident", ready=lambda _target: True,
-        probe=lambda target, now_s: ProbeResult(target.pair, target.epoch, Outcome.SUCCESS, now_s))
+    success = SimpleNamespace(kind="stdio_resident", ready=lambda _target: True, probe=lambda target, now_s: ProbeResult(target.pair, target.epoch, Outcome.SUCCESS, now_s))
     rt.register_transport(PAIR.transport_id, "stdio_resident", success)
     assert rt.tick(501.0) == 1
     assert rt.owner.snapshot(PAIR).state is HealthState.LIVE
