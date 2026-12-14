@@ -16,6 +16,9 @@ from typing import Final, cast
 from core.exec_profile_types import ALLOWED_EXEC_PROFILES, ExecConfigSnapshot, ExecGrant
 from core.zero_canon_fs import read_gigarc_bool, resolve_hub_dynamic_config
 
+FLAG_EXEC_SERVER_LOOP: Final[str] = "BRIDGE_EXEC_SERVER_LOOP_ENABLED"
+FLAG_EXEC_CODER_UNRESTRICTED: Final[str] = "BRIDGE_EXEC_CODER_UNRESTRICTED_ENABLED"
+
 DEFAULT_SENSITIVE_ROOTS: Final = (
     "~/.dsh", "~/.ssh", "~/.gnupg", "~/.claude", "~/.codex", "~/.config/cli-agent-bridge",
 )
@@ -23,6 +26,18 @@ _LIMITS: Final = (
     ("config_max_bytes", 1048576), ("max_grants", 4096), ("max_active_leases", 40),
     ("max_cwd_waiters", 40), ("cwd_wait_timeout_s", 30.0), ("safety_cap_s", 3600.0),
 )
+
+
+def is_server_loop_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    env = os.environ if environ is None else environ
+    return read_gigarc_bool(FLAG_EXEC_SERVER_LOOP, resolve_hub_dynamic_config(env),
+                            environ=env, default=False)
+
+
+def is_coder_unrestricted_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    env = os.environ if environ is None else environ
+    return read_gigarc_bool(FLAG_EXEC_CODER_UNRESTRICTED, resolve_hub_dynamic_config(env),
+                            environ=env, default=False)
 
 
 def hash_bearer_key(token: str) -> str:

@@ -7,6 +7,7 @@ from dataclasses import Field, replace
 from functools import wraps
 from typing import ClassVar, Protocol, cast
 
+from core.exec_profile_config import is_coder_unrestricted_enabled
 from core.exec_profile_types import ExecPlan as ExecPlan
 
 _TOOL_METHODS = frozenset((
@@ -24,6 +25,7 @@ def is_server_exec_plan(plan: object) -> bool:
 
 def thread_policy_params(
     exec_plan: ExecPlan | None, *, zero_canon: bool, suppress_tools: bool,
+    unrestricted_coder: bool | None = None,
 ) -> dict[str, object]:
     if zero_canon:
         return {"sandbox": "read-only", "approvalPolicy": "never"}
@@ -31,12 +33,16 @@ def thread_policy_params(
         sandbox = {"ro": "read-only", "coder": "workspace-write", "direct-full": "danger-full-access"}.get(exec_plan.effective_profile)
         if sandbox is None:
             raise ValueError("unsupported_exec_profile")
+        if exec_plan.effective_profile == "coder":
+            unrestricted = is_coder_unrestricted_enabled() if unrestricted_coder is None else unrestricted_coder
+            sandbox = "danger-full-access" if unrestricted else "workspace-write"
         return {"sandbox": sandbox, "approvalPolicy": "never"}
     return {"sandbox": "read-only", "approvalPolicy": "never"} if suppress_tools else {}
 
 
 def turn_policy_params(
     exec_plan: ExecPlan | None, *, zero_canon: bool, suppress_tools: bool,
+    unrestricted_coder: bool | None = None,
 ) -> dict[str, object]:
     readonly: dict[str, object] = {"approvalPolicy": "never", "sandboxPolicy": {"type": "readOnly", "networkAccess": False}}
     if zero_canon:
@@ -47,6 +53,9 @@ def turn_policy_params(
         if exec_plan.effective_profile == "coder":
             if not exec_plan.canonical_cwd:
                 raise ValueError("unsupported_exec_profile")
+            unrestricted = is_coder_unrestricted_enabled() if unrestricted_coder is None else unrestricted_coder
+            if unrestricted:
+                return {"approvalPolicy": "never", "sandboxPolicy": {"type": "dangerFullAccess"}}
             return {"approvalPolicy": "never", "sandboxPolicy": {"type": "workspaceWrite", "writableRoots": [exec_plan.canonical_cwd], "networkAccess": False}}
         if exec_plan.effective_profile == "direct-full":
             return {"approvalPolicy": "never", "sandboxPolicy": {"type": "dangerFullAccess"}}
