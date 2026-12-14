@@ -498,16 +498,16 @@ class GoogleDirectTest(unittest.TestCase):
         events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
         return raw, events, response
 
-    def test_google_stream_stops_after_tool_call_and_drops_trailing_loop(self):
+    def test_google_stream_fails_closed_on_loop_after_tool_call(self):
         call = '<tool_call>{"name":"read","arguments":{"file_path":"a.py"}}</tool_call>'
         garbage = "Let's stop.]]> Let's end.]]> "
         lines = [self.sse_event(call)] + [self.sse_event(garbage) for _ in range(50)]
         raw, events, response = self.run_stream(lines, True)
-        content = "".join(e["choices"][0]["delta"].get("content") or "" for e in events)
+        content = "".join(e["choices"][0]["delta"].get("content") or "" for e in events if "choices" in e)
         self.assertNotIn("Let's stop", content)
-        names = [tc["function"]["name"] for e in events for tc in e["choices"][0]["delta"].get("tool_calls", [])]
+        names = [tc["function"]["name"] for e in events if "choices" in e for tc in e["choices"][0]["delta"].get("tool_calls", [])]
         self.assertEqual(names, ["read"])
-        self.assertEqual(events[-1]["choices"][0]["finish_reason"], "tool_calls")
+        self.assert_repetition_error(events)
         self.assertLess(response.readline.call_count, 10)
         self.assertTrue(raw.endswith("data: [DONE]\n\n"))
 
@@ -516,7 +516,7 @@ class GoogleDirectTest(unittest.TestCase):
         lines += [self.sse_event("Let's stop.]]> Let's end.]]> ") for _ in range(10)]
         raw, events, response = self.run_stream(lines, False)
         self.assertLess(response.readline.call_count, 8)
-        self.assertEqual(events[-1]["choices"][0]["finish_reason"], "stop")
+        self.assert_repetition_error(events)
         self.assertTrue(raw.endswith("data: [DONE]\n\n"))
         self.assertIn("Here is the answer.", raw)
 
@@ -614,7 +614,7 @@ class GoogleDirectTest(unittest.TestCase):
                 lines += [self.sse_event(loop) for _ in range(40)]
                 raw, events, response = self.run_stream(lines, False)
                 self.assertLess(response.readline.call_count, len(lines))
-                self.assertEqual(events[-1]["choices"][0]["finish_reason"], "stop")
+                self.assert_repetition_error(events)
                 self.assertTrue(raw.endswith("data: [DONE]\n\n"))
 
     def test_repetition_detector_cdata_terminator_needs_six_without_open_tag(self):
@@ -846,8 +846,8 @@ class GoogleDirectTest(unittest.TestCase):
         ]
         _, events, response = self.run_stream(lines, True)
         self.assertEqual(response.readline.call_count, 2)
-        self.assertNotIn("cached_tokens", events[-1]["usage"])
-        content = "".join(e["choices"][0]["delta"].get("content") or "" for e in events)
+        self.assert_repetition_error(events)
+        content = "".join(e["choices"][0]["delta"].get("content") or "" for e in events if "choices" in e)
         self.assertNotIn("abcdefghij", content)
 
     def test_sanitize_assistant_text_strips_thought_blocks(self):
@@ -857,46 +857,47 @@ class GoogleDirectTest(unittest.TestCase):
         self.assertEqual(server._sanitize_assistant_text(unclosed), "Answer.")
         self.assertEqual(server._sanitize_assistant_text("plain"), "plain")
 
-    def test_sanitize_assistant_text_strips_cdata_loop_tail(self):
-        polluted = "Real answer. " + "end.]]> Let's stop.]]> Let's end.]]> " * 2000
-        out = server._sanitize_assistant_text(polluted)
-        self.assertEqual(out.strip(), "Real answer.")
-        self.assertLess(len(out), 100)
-        few = "Quote: ]]> once and ]]> twice"
-        self.assertEqual(server._sanitize_assistant_text(few), few)
-
-    def test_sanitize_assistant_text_cuts_generic_repetition_loop(self):
-        text = "Intro. " + "abc def; " * 30
-        out = server._sanitize_assistant_text(text)
-        self.assertTrue(out.startswith("Intro."))
-        self.assertLess(len(out), len(text))
-        self.assertIsNone(server._detect_repetition_loop(out))
+    def test_sanitize_assistant_text_preserves_repetition_in_history(self):
+        for text in (
+            "Real answer. " + "end.]]> Let's stop.]]> Let's end.]]> " * 2000,
+            "Intro. " + "abc def; " * 30,
+            "Quote: ]]> once and ]]> twice",
+        ):
+            with self.subTest(text=text[:30]):
+                self.assertEqual(server._sanitize_assistant_text(text), text)
 
     def test_render_turn_sanitizes_only_assistant_history(self):
-        junk = "Hi.<unused94>thought\nx<unused95>" + "end.]]> Let's stop.]]> " * 10
+        loop = "end.]]> Let's stop.]]> " * 10
+        junk = "Hi.<unused94>thought\nx<unused95>" + loop
         role, text = server._render_turn({"role": "assistant", "content": junk})
-        self.assertEqual((role, text), ("assistant", "Hi."))
+        self.assertEqual((role, text), ("assistant", "Hi." + loop))
         _, user_text = server._render_turn({"role": "user", "content": junk})
         self.assertEqual(user_text, junk)
         contents, _ = server._messages_to_google_contents(
             [{"role": "user", "content": "q"}, {"role": "assistant", "content": junk}], "")
-        self.assertEqual(contents[1], {"role": "model", "parts": [{"text": "Hi."}]})
+        self.assertEqual(contents[1], {"role": "model", "parts": [{"text": "Hi." + loop}]})
 
-    def test_google_nonstream_truncates_repetition_loop(self):
-        loop = "Let's stop.]]> Let's end.]]> " * 20
-        event = {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "Answer. " + loop}]}}]}
-        response = Mock(status=200)
+    def assert_repetition_error(self, events):
+        self.assertEqual(events[-1]["error"]["code"], "repetition_loop_detected")
+        receipt = events[-1]["error"]["x_bridge_loss"]
+        self.assertEqual(receipt["schema"], "x_bridge_loss/v2")
+        self.assertTrue(receipt["truncated"])
+        self.assertFalse(any(e.get("choices", [{}])[0].get("finish_reason") for e in events))
+
+    def test_google_nonstream_repetition_is_http_502(self):
+        response = self.response()
+        event = json.loads(response.read.return_value)
+        event["candidates"][0]["content"]["parts"] = [{"text": "Answer. " + "abc def; " * 30}]
         response.read.return_value = json.dumps(event).encode()
-        with (
-            patch.object(server, "_resolve_opencode_go_auth", return_value=("test", "org-test")),
-            patch("http.client.HTTPConnection") as cls,
-        ):
-            cls.return_value.getresponse.return_value = response
-            out = server.Run(MODEL, "hello", "high", Path("."))._execute_once()
-        self.assertTrue(out["text"].startswith("Answer."))
-        self.assertNotIn("]]>]]>", out["text"])
-        self.assertLess(len(out["text"]), len("Answer. " + loop))
-        self.assertEqual("".join(out["chunks"]), out["text"])
+        handler = self.handler()
+        handler._send = Mock()
+        with patch.object(server, "_google_request", return_value=(Mock(), response)) as request:
+            handler._serve_json(MODEL, "hello", "high")
+        self.assertEqual(request.call_count, 1)
+        status, payload = handler._send.call_args.args
+        self.assertEqual(status, 502)
+        self.assert_repetition_error([payload])
+        self.assertNotIn("choices", payload)
 
     def _execute_google_text(self, text):
         event = {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": text}]}}]}
@@ -909,29 +910,20 @@ class GoogleDirectTest(unittest.TestCase):
             cls.return_value.getresponse.return_value = response
             return server._execute_google_once(MODEL, "hello", "high")
 
-    def test_long_loop_is_truncated_back_to_prefix(self):
-        cases = {
-            "cdata": ("prefix", "Let's stop.]]> Let's end.]]> " * 2000),
-            "generic": ("prefix", "ABCD1234" * 2000),
-        }
-        for name, (prefix, loop) in cases.items():
-            with self.subTest(name=name, path="detect"):
-                cut = server._detect_repetition_loop(prefix + loop)
-                self.assertIsNotNone(cut)
-                assert cut is not None
-                self.assertLess(cut, len(prefix) + 40)
-            with self.subTest(name=name, path="execute"):
-                out = self._execute_google_text(prefix + loop)["text"]
-                self.assertTrue(out.startswith(prefix))
-                self.assertLess(len(out), len(prefix) + 40)
-                self.assertIsNone(server._detect_repetition_loop(out))
-            with self.subTest(name=name, path="sanitize"):
-                out = server._sanitize_assistant_text(prefix + loop)
-                self.assertTrue(out.startswith(prefix))
-                self.assertLess(len(out), len(prefix) + 40)
-                self.assertIsNone(server._detect_repetition_loop(out))
-        self.assertEqual(server._sanitize_assistant_text("prefix" + "ABCD1234" * 2000), "prefix")
-        self.assertEqual(self._execute_google_text("prefix" + "ABCD1234" * 2000)["text"], "prefix")
+    def test_long_loop_fails_closed_without_truncated_success(self):
+        for loop in ("Let's stop.]]> Let's end.]]> " * 2000, "ABCD1234" * 2000):
+            text = "prefix" + loop
+            with self.subTest(text=text[:40]):
+                self.assertIsNotNone(server._detect_repetition_loop(text))
+                out = self._execute_google_text(text)
+                self.assertNotEqual(out["rc"], 0)
+                self.assertEqual(out["state"], "repetition_loop_detected")
+                self.assertEqual(out["finish"], "error")
+                self.assertEqual(out["text"], "")
+                self.assertEqual(out["chunks"], [])
+                self.assert_repetition_error([out["error_payload"]])
+                self.assertEqual(out["error_payload"]["error"]["x_bridge_loss"]["delivered_bytes"], 0)
+                self.assertEqual(server._sanitize_assistant_text(text), text)
 
     def test_repetition_detector_keeps_markdown_table_with_cdata_terminators(self):
         rows = "".join(f"| r{i} ]]> | a{i} |\n" for i in range(1, 7))

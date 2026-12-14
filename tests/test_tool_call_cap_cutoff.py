@@ -153,21 +153,30 @@ def test_cap_cutoff_parallel_batch_slices_to_exact_64(
     assert any("tool_call_cap_cutoff kind=calls accepted=64 observed=67 limit=64" in ln for ln in logs)
 
 
+@pytest.mark.parametrize("mode", ["whole", "1", "seeded"])
 def test_cap_cutoff_disabled_default_keeps_legacy_limit_error_and_logs(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
 ) -> None:
     _isolate_flags(monkeypatch, tmp_path, cap_cutoff=False)
+    assert rf.read_tool_call_cap_cutoff_enabled() is False
+    decision = evaluate_call_cap(current_calls=64, incoming_calls=1, max_calls=64)
+    assert decision.action == "limit_error" and decision.accept_count == 0
     srv = _load_agy_bridge()
     logs: list[str] = []
     monkeypatch.setattr(srv, "_log", lambda msg, *_a, **_kw: logs.append(str(msg)))
     turn = srv._ToolTurn(_TOOLS, lambda _c: True, lambda _r: True, lambda _b: True)
-    turn.feed(_make_burst_payload(65))
+    assert turn._cap_cutoff_enabled is False
+    for chunk in _iter_chunks(_make_burst_payload(65), mode):
+        turn.feed(chunk)
     turn.finish()
 
     assert turn.error != ""
     assert isinstance(turn._limit_error, ToolCallLimitExceededError)
     assert (turn._limit_error.limit_kind, turn._limit_error.observed, turn._limit_error.limit) == ("calls", 65, 64)
     assert turn.error_body()["type"] == "tool_call_limit_exceeded"
+    assert turn._cap_cutoff is False
+    assert turn.settle_decision().should_stop is True
+    assert not any("tool_call_cap_cutoff" in line for line in logs)
     limit_logs = [ln for ln in logs if "tool_call_limit exceeded" in ln]
     assert len(limit_logs) == 1
     assert redact_log_text(limit_logs[0]) == limit_logs[0]

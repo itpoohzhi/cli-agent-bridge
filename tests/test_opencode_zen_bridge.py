@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import sys
 import time
 from pathlib import Path
@@ -466,3 +467,61 @@ def test_serve_one_attempt_reports_proxy_and_overrides_all_proxy_vars(
     assert result["exit_reason"] == "timeout"
     assert {env[name] for name in bridge._PROXY_VARS} == {result["proxy_url"]}
     spawn.assert_called_once()
+
+
+@pytest.mark.parametrize("loop", ["abc def; " * 30, "Let's stop.]]> Let's end.]]> " * 30])
+def test_google_repetition_result_is_terminal_failure(
+    bridge: Any, monkeypatch: pytest.MonkeyPatch, loop: str
+) -> None:
+    response = Mock(status=200)
+    response.read.return_value = json.dumps({"candidates": [{
+        "finishReason": "STOP", "content": {"parts": [{"text": "Answer. " + loop}]}
+    }]}).encode()
+    conn = Mock()
+    request = Mock(return_value=(conn, response))
+    monkeypatch.setattr(bridge, "_google_request", request)
+    monkeypatch.setattr(bridge, "_is_google_direct_model", lambda _m: True)
+    run = bridge.Run("google-test", "private prompt", "high", bridge.DEFAULTWORKDIR)
+    out = run.execute()
+    assert (out["rc"], out["state"], out["finish"]) == (1, "repetition_loop_detected", "error")
+    assert out["text"] == "" and out["chunks"] == []
+    receipt = out["error_payload"]["error"]["x_bridge_loss"]
+    assert receipt["truncated"] is True and receipt["delivered_bytes"] == 0
+    assert "private prompt" not in json.dumps(out)
+    request.assert_called_once()
+    conn.close.assert_called_once()
+    assert bridge._active == {}
+
+
+@pytest.mark.parametrize("emulate_tools", [False, True])
+@pytest.mark.parametrize("chunk_size", [1, 23, 10000])
+def test_google_sse_repetition_never_emits_success_finish(
+    bridge: Any, monkeypatch: pytest.MonkeyPatch, emulate_tools: bool, chunk_size: int
+) -> None:
+    text = "Answer. " + "abc def; " * 30
+    if emulate_tools:
+        text = '<tool_call>{"name":"read","arguments":{"path":"a"}}</tool_call>' + text
+    lines = [b"data: " + json.dumps({"candidates": [{"content": {
+        "parts": [{"text": text[i:i + chunk_size]}]
+    }}]}).encode() + b"\n" for i in range(0, len(text), chunk_size)]
+    response = Mock(status=200)
+    response.readline.side_effect = lines + [b""]
+    conn = Mock()
+    monkeypatch.setattr(bridge, "_google_request", Mock(return_value=(conn, response)))
+    handler = _handler(bridge)
+    handler.send_response = Mock()
+    handler.send_header = Mock()
+    handler.end_headers = Mock()
+    handler._stream_google_sse("google-test", "private prompt", "high", emulate_tools)
+    raw = handler.wfile.getvalue()
+    frames = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b"data: {")]
+    error = frames[-1]["error"]
+    assert error["code"] == "repetition_loop_detected"
+    assert error["x_bridge_loss"]["truncated"] is True
+    prefix = raw[:raw.index(b'data: {"error":')]
+    assert error["x_bridge_loss"]["delivered_bytes"] == len(prefix)
+    assert all(not e.get("choices", [{}])[0].get("finish_reason") for e in frames)
+    assert handler._exit()["exit_reason"] == "repetition_loop_detected"
+    assert raw.endswith(b"data: [DONE]\n\n")
+    conn.close.assert_called_once()
+    assert bridge._active == {}

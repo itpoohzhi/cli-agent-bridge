@@ -85,6 +85,7 @@ from core.muse_zen_bridge_telemetry import emit_zen_exit_and_log  # noqa: E402
 from core.log_rotation_adapters import emit_service_log as _emit_rotated_log  # noqa: E402
 from core.http_server_error import handle_accept_error  # noqa: E402
 from core.proc_groups import live_proc_groups  # noqa: E402
+from core.repetition_failure import REPETITION_ERROR_CODE, build_repetition_error  # noqa: E402
 from zen_bridge.adapters.zero_canon_runtime import apply_serve_zero_canon_env, apply_zero_canon_env, spawn_registered, zero_canon_scope  # noqa: E402
 from zen_bridge.p12_cleanup_seam import capture_proc_identity, get_zen_p12_seam as _zen_p12_seam, shutdown_zen_p12_seam  # noqa: E402
 from core.runtime_env import synthesize_required_bash_desc_enabled  # noqa: E402
@@ -4764,10 +4765,6 @@ from zen_bridge.domain.repetition import _detect_repetition_loop
 
 _THOUGHT_CLOSED_RE = re.compile(r"<unused94>thought\b.*?<unused95>\s*", re.DOTALL)
 _THOUGHT_OPEN_RE = re.compile(r"<unused94>thought\b.*$", re.DOTALL)
-_CDATA_LOOP_RE = re.compile(
-    r"(?:(?:Sub-thought finished\.|end\.|stop\.)?\s*\]\]>\s*(?:Let's [^\n\]]*)?\s*){2,}.*$",
-    re.DOTALL,
-)
 
 
 def _strip_unclosed_tool_calls(text: str) -> str:
@@ -4788,20 +4785,16 @@ def _strip_unclosed_tool_calls(text: str) -> str:
 
 
 def _sanitize_assistant_text(text: str) -> str:
-    """Очистить реплику assistant из истории от сырых thought-блоков и зацикленного хвоста `]]>`.
+    """Очистить реплику assistant из истории от сырых thought/tool-блоков.
 
-    Старые сессии хранят сотни КБ «end.]]> Let's stop.]]>» и «<unused94>thought…»: их возврат
-    в contents тратит токены и провоцирует модель повторять мусор.
+    Повторы в принятой истории сохраняются: детектор вывода не даёт разрешения
+    молча обрезать пользовательский контекст.
     """
     text = _THOUGHT_CLOSED_RE.sub("", text)
     text = _THOUGHT_OPEN_RE.sub("", text)
     text = _strip_interrupted(text)
     text = _strip_unclosed_tool_calls(text)
     text = _strip_broken_tool_blocks(text, quiet=True)[0]
-    if _detect_repetition_loop(text) is not None or text.count("]]>") >= 4:
-        text = _CDATA_LOOP_RE.sub("", text)
-        while (loop_idx := _detect_repetition_loop(text)) is not None:
-            text = text[:loop_idx]
     return text
 
 
@@ -4898,12 +4891,21 @@ def _execute_google_once(
             if isinstance(text, str) and text:
                 (thoughts if part.get("thought") is True else texts).append(text)
         text, reasoning = "".join(texts), "".join(thoughts)
-        truncated = False
-        while (loop_idx := _detect_repetition_loop(text)) is not None:
-            text = text[:loop_idx]
-            truncated = True
-        if truncated:
-            texts = [text] if text else []
+        if _detect_repetition_loop(text) is not None:
+            return {
+                "rc": 1,
+                "text": "",
+                "chunks": [],
+                "native_calls": [],
+                "reasoning": "",
+                "usage": {},
+                "err": REPETITION_ERROR_CODE,
+                "error_payload": build_repetition_error(prompt=prompt),
+                "provider_status": 200,
+                "had_output": bool(text or reasoning),
+                "state": REPETITION_ERROR_CODE,
+                "finish": "error",
+            }
         um = event.get("usageMetadata") or {}
         thought_tok = int(um.get("thoughtsTokenCount") or 0)
         cached_tok = int(um.get("cachedContentTokenCount") or 0)
@@ -5095,6 +5097,8 @@ class Run:
         try:
             while True:
                 out = _as_dict(self._execute_once())
+                if out.get("state") == REPETITION_ERROR_CODE:
+                    return out
                 if out.get("state") in (
                     "first_event_timeout",
                     "first_token_timeout",
@@ -6146,16 +6150,18 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             started = True
             self._exit()["status"] = 200
+            delivered_bytes = 0
 
             def emit(delta: dict[str, Any]) -> None:
+                nonlocal delivered_bytes
                 xs = self._exit()
                 xs["reason_chars"] = int(xs.get("reason_chars") or 0) + len(
                     str(delta.get("reasoning_content") or "")
                 )
-                self.wfile.write(
-                    format_sse_chunk(resp_id, created, model, delta).encode("utf-8")
-                )
+                frame = format_sse_chunk(resp_id, created, model, delta).encode("utf-8")
+                self.wfile.write(frame)
                 self.wfile.flush()
+                delivered_bytes += len(frame)
 
             emit({"role": "assistant", "content": ""})
             conn, resp = _google_request(model, prompt, effort, True, google_input)
@@ -6169,6 +6175,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
             collected_texts: list[str] = []
+            received_texts: list[str] = []
             tool_calls: list[dict[str, Any]] = []
             seen_calls: set[str] = set()
             usage: dict[str, int] = {}
@@ -6245,24 +6252,24 @@ class Handler(BaseHTTPRequestHandler):
                             had_reasoning = True
                             emit({"reasoning_content": text})
                         else:
+                            received_texts.append(text)
+                            if _detect_repetition_loop("".join(received_texts)) is not None:
+                                self._exit()["exit_reason"] = REPETITION_ERROR_CODE
+                                self._sse_error(build_repetition_error(
+                                    prompt=prompt,
+                                    delivered_bytes=delivered_bytes,
+                                ))
+                                return
                             if parser is not None:
                                 parser.feed(text)
                             else:
                                 emit_content(text)
                 if parser is not None and tool_calls:
-                    if not parser.has_open_tool_call() and (
-                        parser.trailing_chars_after_tool > 512
-                        or _detect_repetition_loop("".join(collected_texts)) is not None
-                    ):
+                    if not parser.has_open_tool_call() and parser.trailing_chars_after_tool > 512:
                         _log(
-                            "google stream: stopping after tool_call emission (trailing/loop detected)"
+                            "google stream: stopping after tool_call emission (trailing text)"
                         )
                         break
-                elif (
-                    parser is None or not parser.has_open_tool_call()
-                ) and _detect_repetition_loop("".join(collected_texts)) is not None:
-                    _log("google stream: repetition loop detected, stopping stream")
-                    break
             if parser is not None:
                 parser.finish()
             if not collected_texts and not tool_calls and not had_reasoning:
@@ -7882,6 +7889,10 @@ class Handler(BaseHTTPRequestHandler):
                         (float(first_token_value) - cast(float, xs["t0"])) * 1000
                     )
 
+                if out.get("state") == REPETITION_ERROR_CODE:
+                    xs["exit_reason"] = REPETITION_ERROR_CODE
+                    self._send(502, out["error_payload"])
+                    return
                 if out.get("state") in (
                     "launcher_missing",
                     "spawn_failed",
