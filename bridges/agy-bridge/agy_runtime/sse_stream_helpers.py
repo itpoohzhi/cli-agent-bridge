@@ -25,10 +25,8 @@ from core.stream_interruption_recovery import evaluate_graceful_interruption
 from core.stream_resilience_policy import MidstreamStepLedger, UncommittedTurnBuffer, is_present, raise_error
 from core.stream_resilience_runtime import EarlyCommitSinkCoordinator, StreamResilienceConfig
 from core.tool_call_cap_policy import resolve_graceful_finish_reason
-
 from core.sse_terminal_contract import (CommitState, EmissionState, TerminalErrorRecord, TerminalReasonCode, format_terminal_error_sse, format_terminal_log_fields, terminal_contract_enabled)
-from core.sse_tool_delta_split import ToolDeltaLimitError, effective_wire_limits, iter_tool_call_delta_frames, semantic_tool_delta_enabled
-
+from core.sse_tool_delta_split import ToolDeltaLimitError, effective_wire_limits, iter_text_delta_frames, iter_tool_call_delta_frames, semantic_tool_delta_enabled
 
 @final
 class SseStreamSession:
@@ -215,28 +213,33 @@ class SseStreamSession:
         if self.resilience and not value:
             return not self.disconnected
         return self._send_delta(value, channel)
-
     def _send_delta(self, value: Any, channel: str) -> bool:
         """Отправляет delta-чанк с обновлением EmissionState и CommitState."""
-        self.emission_state = {
-            "content": EmissionState.CONTENT,
-            "reasoning_content": EmissionState.REASONING,
-            "tool_calls": EmissionState.TOOL_CALL,
-        }[channel]
+        self.emission_state = dict(content=EmissionState.CONTENT, reasoning_content=EmissionState.REASONING,
+                                   tool_calls=EmissionState.TOOL_CALL)[channel]
         self.commit_state = CommitState.PUBLISH_INTENT
-        ok = self.emit(self.chunk({channel: value}))
-        if ok:
-            self.commit_state = CommitState.PUBLISHED
-            self._track(value, channel)
-            if channel == "content" and isinstance(value, str):
-                self.emitted_stream_text += value
-            elif channel == "reasoning_content" and isinstance(value, str):
-                self.emitted_reasoning_text += value
-        useful = bool(value.strip()) if isinstance(value, str) else True
-        if ok and useful:
+        split = semantic_tool_delta_enabled() and channel in ("content", "reasoning_content") and isinstance(value, str)
+        limits = effective_wire_limits() if split else None
+        frames = (iter_text_delta_frames(channel, value, self.chunk, limits.max_line_bytes, limits.max_event_bytes)
+                  if limits else iter(((self.chunk({channel: value}), value),)))
+        try:
+            for frame, piece in frames:
+                self.commit_state = CommitState.PUBLISH_INTENT
+                if not self.emit(frame):
+                    return False
+                self.commit_state = CommitState.PUBLISHED
+                self._track(piece, channel)
+                if channel == "content" and isinstance(piece, str):
+                    self.emitted_stream_text += piece
+                elif channel == "reasoning_content" and isinstance(piece, str):
+                    self.emitted_reasoning_text += piece
+        except ToolDeltaLimitError:
+            if split and terminal_contract_enabled():
+                return self.fail_terminal(TerminalReasonCode.SSE_LIMIT_EXCEEDED)
+            raise
+        if bool(value.strip()) if isinstance(value, str) else True:
             self._count_delta(value, channel)
-        return ok
-
+        return True
     def flush_compaction_guard(self) -> bool:
         tail = self._compaction_guard.flush()
         return self._send_delta(tail, "content") if tail and not self.disconnected else not self.disconnected
@@ -394,7 +397,6 @@ class SseStreamSession:
         if self.tool_turn is None or not self.fed_raw_text:
             return self.emitted_stream_text
         return self.fed_raw_text if any((self.emitted_stream_text, self.emitted_tool_calls, has_open)) else self.emitted_stream_text
-
     def _flush_retained(self, retained: Any) -> bool:
         ok = True
         callbacks = dict(text=self._feed_tool_text if self.tool_turn is not None else self.on_text,
@@ -407,7 +409,6 @@ class SseStreamSession:
             if not ok:
                 return False
         return ok
-
     def _flush_partial_timeout(self, out: dict[str, Any], retained: Any) -> None:
         self.handler._arm_flush_window(self.ctx)
         open_fn = getattr(getattr(self.tool_turn, "_normalizer", None), "has_open_tool_call", None)
@@ -450,7 +451,6 @@ class SseStreamSession:
         if self.resilience:
             data = self.chunk({}, "stop", error=clean, usage=usage)
         return data
-
 
 def keepalive(ctx: dict[str, Any]) -> bool:
     return bool(ctx["keepalive_cb"]())

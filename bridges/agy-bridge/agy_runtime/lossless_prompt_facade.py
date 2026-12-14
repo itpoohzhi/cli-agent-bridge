@@ -124,7 +124,7 @@ def render_messages_prompt(
 
     limits = read_agy_lossless_limits(deps.config_path)
     if limits.lossless_enabled:
-        decision = evaluate_delivery_gate(text, limits)
+        decision = evaluate_delivery_gate(text, limits, framing_enabled=is_chunk_framing_enabled())
         if decision.action is GateAction.REJECT and decision.receipt is not None:
             raise LosslessRejectionError(decision.receipt)
         deps.record_lossless()
@@ -157,8 +157,7 @@ def ensure_prompt_fits_or_pass(
 
 def build_run_stdin_line(
     prompt: str, *, head_pruning_enabled: bool, ensure_fit_fn: Callable[[str], str],
-    ndjson_user_line_fn: Callable[[str], str], config_path: Path,
-    tool_emulation: bool = False,
+    ndjson_user_line_fn: Callable[[str], str], config_path: Path, tool_emulation: bool = False,
 ) -> str:
     """Build NDJSON stdin payload (single line in legacy or validated NDJSON sequence in lossless)."""
     limits = read_agy_lossless_limits(config_path)
@@ -193,8 +192,8 @@ def prepare_run_lossless_state(
     setattr(run, "_lossless_chunked", False)
     if not limits.lossless_enabled:
         return ndjson_user_line_fn(ensure_fit_fn(prompt) if head_pruning_enabled else prompt)
-
-    decision = evaluate_delivery_gate(prompt, limits)
+    tool_emulation = str(getattr(run, "mode", "")).strip().lower() == "emulate"
+    decision = evaluate_delivery_gate(prompt, limits, framing_enabled=is_chunk_framing_enabled(), tool_emulation=tool_emulation)
     if decision.action is GateAction.REJECT and decision.receipt is not None:
         raise LosslessRejectionError(decision.receipt)
 
@@ -204,7 +203,7 @@ def prepare_run_lossless_state(
         stdin_payload = build_run_stdin_line(
             prompt, head_pruning_enabled=False, ensure_fit_fn=ensure_fit_fn,
             ndjson_user_line_fn=ndjson_user_line_fn, config_path=config_path,
-            tool_emulation=(str(getattr(run, "mode", "")).strip().lower() == "emulate"),
+            tool_emulation=tool_emulation,
         )
     except BaseException:
         guard.release()
@@ -242,9 +241,7 @@ def feed_run_stdin_or_lossless(run: Any, legacy_feed_fn: Callable[[Any], None]) 
             channel.publish(res, run=run)
 
 
-def iter_run_stdout_or_lossless(
-    run: Any, legacy_iter_fn: Callable[[Any], Iterator[str]], *, wait_timeout_s: float | None = None,
-) -> Iterator[str]:
+def iter_run_stdout_or_lossless(run: Any, legacy_iter_fn: Callable[[Any], Iterator[str]], *, wait_timeout_s: float | None = None) -> Iterator[str]:
     """Yield all stdout lines of the final turn in lossless mode with bounded wait (synthetic ACKs filtered)."""
     if not bool(getattr(run, "_lossless_chunked", False)):
         yield from legacy_iter_fn(run)
