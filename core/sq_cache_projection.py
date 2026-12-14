@@ -1,13 +1,16 @@
 """Ограниченная потокобезопасная проекция карантина в совместимый кэш."""
 
+from __future__ import annotations
+
 import math
 from dataclasses import dataclass
 from threading import RLock
 
+from core.drain_policy import MIN_RETRY_AFTER_S
+from core.sq_episode_policy import mirror_ttl_s
 from core.sq_epoch import EpochStamp
 from core.sq_transition import PairHealthRecord
 from core.sq_types import ConfigSnapshot, HealthState, PairKey
-
 
 @dataclass(frozen=True, slots=True)
 class CacheProjectionDelta:
@@ -35,7 +38,6 @@ class CacheProjectionDelta:
             raise ValueError("Требуется конечное время")
         if self.expires_at_s < 0:
             raise ValueError("Время не может быть отрицательным")
-
 
 class CoalescingCacheProjector:
     """Объединяет намерения; хранит версии после выдачи без вытеснения защиты."""
@@ -128,19 +130,59 @@ class CoalescingCacheProjector:
         """Replay the original generation after a failed publication."""
         return self._enqueue(delta)
 
+    def _reproject_expires_at(
+        self,
+        key: str,
+        record: PairHealthRecord,
+        stamp: EpochStamp,
+        now_s: float,
+        config: ConfigSnapshot | None,
+    ) -> float:
+        """Вычисляет срок проекции, сохраняя идемпотентность той же версии."""
+        previous = self._stamps.get(key)
+        if (
+            previous is not None
+            and (
+                previous.action,
+                previous.boot_id,
+                previous.epoch,
+                previous.pair_version,
+            )
+            == ("set", stamp.boot_id, stamp.epoch, record.version)
+            and previous.expires_at_s > now_s
+        ):
+            return previous.expires_at_s
+        if config is not None:
+            return now_s + mirror_ttl_s(record.quarantine_until_s, now_s, config)
+        if now_s > 0.0:
+            return max(record.quarantine_until_s, now_s + float(MIN_RETRY_AFTER_S))
+        return record.quarantine_until_s
+
     def reproject(
-        self, records: tuple[PairHealthRecord, ...], stamp: EpochStamp
+        self,
+        records: tuple[PairHealthRecord, ...],
+        stamp: EpochStamp,
+        now_s: float = 0.0,
+        config: ConfigSnapshot | None = None,
     ) -> None:
         """Queue reconciled state, including clears for every restored LIVE pair."""
-        for record in records:
-            key = f"{record.pair.model_id}@{record.pair.transport_id}"
-            action = "clear" if record.state is HealthState.LIVE else "set"
-            generation = (stamp.boot_id, stamp.epoch, record.version)
-            delta = CacheProjectionDelta(
-                key, action, record.quarantine_until_s, *generation
-            )
-            if not self._enqueue(delta):
-                raise ValueError("SQ re-projection rejected: generation or capacity")
+        with self._lock:
+            for record in records:
+                key = f"{record.pair.model_id}@{record.pair.transport_id}"
+                if record.state is HealthState.LIVE:
+                    action = "clear"
+                    expires_at_s = 0.0
+                else:
+                    action = "set"
+                    expires_at_s = self._reproject_expires_at(
+                        key, record, stamp, now_s, config
+                    )
+                generation = (stamp.boot_id, stamp.epoch, record.version)
+                delta = CacheProjectionDelta(key, action, expires_at_s, *generation)
+                if not self._enqueue(delta):
+                    raise ValueError(
+                        "SQ re-projection rejected: generation or capacity"
+                    )
 
     def set_capacity(self, max_keys: int) -> None:
         """Configure future admissions without evicting generation fences on shrink."""

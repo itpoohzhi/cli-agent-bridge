@@ -1,8 +1,9 @@
 """Неизменяемые типы универсального скользящего карантина без ввода-вывода."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from enum import Enum
-
 
 @dataclass(frozen=True, slots=True)
 class PairKey:
@@ -18,14 +19,12 @@ class PairKey:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{name}: требуется непустая строка")
 
-
 class HealthState(str, Enum):
     """Состояния доступности пары."""
 
     LIVE = "LIVE"
     QUARANTINED = "QUARANTINED"
     PROBING = "PROBING"
-
 
 class Outcome(str, Enum):
     """Классификация исхода запроса или пробы."""
@@ -36,7 +35,7 @@ class Outcome(str, Enum):
     FAIL_TIMEOUT = "FAIL_TIMEOUT"
     FAIL_TRANSPORT = "FAIL_TRANSPORT"
     FAIL_OTHER = "FAIL_OTHER"
-
+    FAIL_TERMINAL = "FAIL_TERMINAL"
 
 @dataclass(frozen=True, slots=True)
 class OutcomeSample:
@@ -44,7 +43,6 @@ class OutcomeSample:
 
     at_s: float
     outcome: Outcome
-
 
 @dataclass(frozen=True, slots=True)
 class ProbeResult:
@@ -57,7 +55,6 @@ class ProbeResult:
     status_code: int | None = None
     retry_after_s: float | None = None
     detail: str = ""
-
 
 @dataclass(frozen=True, slots=True)
 class ConfigSnapshot:
@@ -87,6 +84,10 @@ class ConfigSnapshot:
     ticker_join_timeout_s: float = 7.0
     single_route_protection_enabled: bool = False
 
+    @property
+    def quarantine_ceiling_s(self) -> float:
+        """Потолок суммарного срока карантина из SSOT-настроек."""
+        return self.quarantine_ttl_s * self.failure_threshold
 
 @dataclass(frozen=True, slots=True)
 class Decision:
@@ -99,7 +100,6 @@ class Decision:
     state: HealthState
     is_probe: bool = False
 
-
 class EffectKind(str, Enum):
     """Виды намерений, исполняемых внешним владельцем эффектов."""
 
@@ -108,7 +108,6 @@ class EffectKind(str, Enum):
     MIRROR_CACHE_CLEAR = "MIRROR_CACHE_CLEAR"
     PERSIST_CHECKPOINT = "PERSIST_CHECKPOINT"
     EMIT_METRIC = "EMIT_METRIC"
-
 
 @dataclass(frozen=True, slots=True)
 class Effect:

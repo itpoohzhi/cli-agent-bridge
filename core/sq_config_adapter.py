@@ -1,4 +1,5 @@
 """Динамические настройки карантина с сохранением последнего валидного снимка."""
+from __future__ import annotations
 
 import json
 import os
@@ -54,7 +55,6 @@ _ALIASES: dict[str, tuple[str, ...]] = {
 _TRUE = frozenset(("1", "true", "yes", "on"))
 _FALSE = frozenset(("0", "false", "no", "off"))
 
-
 def _env_value(name: str, raw: str) -> object:
     """Преобразует только строки окружения, сохраняя строгие типы JSON."""
     if name in ("enabled", "single_route_protection_enabled"):
@@ -63,7 +63,6 @@ def _env_value(name: str, raw: str) -> object:
             raise PolicyValidationError(f"{name}: требуется логическое значение")
         return value in _TRUE
     return cast(object, json.loads(raw))
-
 
 def _overrides(data: dict[str, object]) -> dict[str, object]:
     """Выбирает единственное значение поля без fallback при ошибке победителя."""
@@ -88,7 +87,6 @@ def _overrides(data: dict[str, object]) -> dict[str, object]:
                         break
     return values
 
-
 class SlidingQuarantineConfigAdapter:
     """Читает общий stat-кэш с TTL 0,5 с; ошибки не заменяют валидную политику."""
 
@@ -103,7 +101,7 @@ class SlidingQuarantineConfigAdapter:
         self._lock = RLock()
 
     def current(self, now_s: float | None = None) -> ConfigSnapshot:
-        """Возвращает строгий снимок; общий файловый кэш использует монотонные часы."""
+        """Возвращает строгий снимок; локальный TTL-кэш использует монотонные часы."""
         path = os.environ.get("BRIDGE_DYNAMIC_CONFIG_PATH") or os.path.expanduser(
             "~/.config/cli-agent-bridge/dynamic_config.json"
         )

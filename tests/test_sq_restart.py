@@ -1,9 +1,11 @@
 """W24: горячее переключение, барьер старых проб и совместимость трекеров."""
 
+from __future__ import annotations
+
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -16,19 +18,21 @@ from core.http_post_routing import PostRoute, _penalty_allowed
 from core.model_penalty import ModelPenaltyTracker
 from core.quarantine_machine import QuarantineConfig
 from core.quarantine_v2_adapter import QuarantineV2Settings, QuarantineV2Tracker
+from core.sq_checkpoint_codec import (
+    CheckpointEntry, CheckpointEnvelope, encode_checkpoint,
+    export_checkpoint_v2, validate_envelope,
+)
 from core.sq_composition import SlidingQuarantineRuntime
 from core.sq_probe_contract import ProbeTarget
 from core.sq_runtime_lifecycle import RuntimeLifecycle
 from sq_test_support import SqPaths, Stoppable, sq_isolation as sq_isolation, sq_runtimes as sq_runtimes
-from core.sq_types import HealthState, Outcome, PairKey, ProbeResult
+from core.sq_types import ConfigSnapshot, HealthState, Outcome, PairKey, ProbeResult
 
 _PAIR = PairKey("w24-model", "bridge")
-
 
 def _wait_for_stop(lifecycle: RuntimeLifecycle) -> None:
     """Keep the worker controlled; tests explicitly dispatch each wave."""
     lifecycle.stop_event.wait()
-
 
 @pytest.fixture(autouse=True)
 def _isolate(sq_isolation: SqPaths, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -36,7 +40,6 @@ def _isolate(sq_isolation: SqPaths, monkeypatch: pytest.MonkeyPatch) -> None:
     sq_isolation.dynamic_config.write_text("{}", encoding="utf-8")
     monkeypatch.setenv("BRIDGE_QUARANTINE_V2_DEFAULT_TRANSPORT", "bridge")
     monkeypatch.setattr(RuntimeLifecycle, "_run", _wait_for_stop)
-
 
 @pytest.fixture
 def runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -50,7 +53,6 @@ def runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     sq_runtimes.append(result)
     monkeypatch.setattr(sq_composition, "_runtime", result)
     return result
-
 
 def _flip(runtime: SlidingQuarantineRuntime, path: Path, enabled: bool) -> None:
     """Публикует JSON и проверяет применение за секунду без сброса кэшей."""
@@ -66,11 +68,9 @@ def _flip(runtime: SlidingQuarantineRuntime, path: Path, enabled: bool) -> None:
         time.sleep(0.01)
     assert time.monotonic() - started <= 1.0
 
-
 def _cache(runtime: SlidingQuarantineRuntime) -> dict[str, object]:
     """Читает реальный локальный файл, сохраняя служебные tombstone."""
     return cast(dict[str, object], json.loads(runtime.mirror.cache_path.read_text(encoding="utf-8")))
-
 
 class _HeldProbe:
     """Удерживает физическую пробу до явного разрешения теста."""
@@ -88,7 +88,6 @@ class _HeldProbe:
         result = ProbeResult(target.pair, target.epoch, Outcome.SUCCESS, now_s)
         self.results.append(result)
         return result
-
 
 def _off_during_probe(runtime: SlidingQuarantineRuntime, config: Path,
                       monkeypatch: pytest.MonkeyPatch) -> ProbeResult:
@@ -123,7 +122,6 @@ def _off_during_probe(runtime: SlidingQuarantineRuntime, config: Path,
     assert "w24-model@bridge" not in _cache(runtime)
     assert runtime.scheduler.stats() == (0, 0)
     return probe.results[0]
-
 
 def _assert_restart(runtime: SlidingQuarantineRuntime, tmp_path: Path,
                     stale: ProbeResult, runtimes: list[Stoppable]) -> None:
@@ -160,7 +158,6 @@ def _assert_restart(runtime: SlidingQuarantineRuntime, tmp_path: Path,
     )
     assert restarted.owner.snapshot(_PAIR) == restored
 
-
 def test_on_off_on_restart(runtime: SlidingQuarantineRuntime, tmp_path: Path,
                            monkeypatch: pytest.MonkeyPatch,
                            sq_runtimes: list[Stoppable]) -> None:
@@ -174,7 +171,6 @@ def test_on_off_on_restart(runtime: SlidingQuarantineRuntime, tmp_path: Path,
     runtime.record_outcome(_PAIR, Outcome.FAIL_429)
     assert not runtime.decide_route(_PAIR.model_id, _PAIR.transport_id).allow
     _assert_restart(runtime, tmp_path, stale, sq_runtimes)
-
 
 def _trackers(tmp_path: Path) -> tuple[ModelPenaltyTracker, QuarantineV2Tracker]:
     """Создаёт оба настоящих legacy-трекера с локальными хранилищами."""
@@ -190,7 +186,6 @@ def _trackers(tmp_path: Path) -> tuple[ModelPenaltyTracker, QuarantineV2Tracker]
     )
     return v1, QuarantineV2Tracker(settings)
 
-
 def _route(tracker: ModelPenaltyTracker | QuarantineV2Tracker, model: str) -> PostRoute:
     """Подставляет только HTTP-порты, оставляя настоящий код допуска без server."""
     handler = SimpleNamespace(_send=Mock(), _reject=Mock())
@@ -198,7 +193,6 @@ def _route(tracker: ModelPenaltyTracker | QuarantineV2Tracker, model: str) -> Po
         host=SimpleNamespace(_PENALTY_TRACKER=tracker), handler=handler, provider_id="bridge",
     )
     return PostRoute(cast(Any, ingress), {}, model, model, len(model))
-
 
 def _assert_cutover(runtime: SlidingQuarantineRuntime, tracker: ModelPenaltyTracker |
                     QuarantineV2Tracker) -> None:
@@ -214,7 +208,6 @@ def _assert_cutover(runtime: SlidingQuarantineRuntime, tracker: ModelPenaltyTrac
     assert runtime.decide_route(_PAIR.model_id, _PAIR.transport_id).allow
     assert "w24-model@bridge" not in _cache(runtime)
     assert _penalty_allowed(route, _PAIR.model_id)
-
 
 def test_legacy_cutover_barrier(runtime: SlidingQuarantineRuntime, tmp_path: Path) -> None:
     """Выключенный флаг сохраняет legacy; включённый передаёт решения runtime."""
@@ -232,7 +225,6 @@ def test_legacy_cutover_barrier(runtime: SlidingQuarantineRuntime, tmp_path: Pat
     for tracker in trackers:
         _assert_cutover(runtime, tracker)
 
-
 def test_probe_recovery_clears_429_mirror(runtime: SlidingQuarantineRuntime,
                                          tmp_path: Path) -> None:
     """Успешная настоящая диспетчеризация снимает карантин и локальный 429-кэш."""
@@ -247,7 +239,6 @@ def test_probe_recovery_clears_429_mirror(runtime: SlidingQuarantineRuntime,
     assert runtime.decide_route(_PAIR.model_id, _PAIR.transport_id).allow
     assert "w24-model@bridge" not in _cache(runtime)
 
-
 def test_enabled_trackers_delegate_without_legacy_entries(
     runtime: SlidingQuarantineRuntime, tmp_path: Path,
 ) -> None:
@@ -256,3 +247,33 @@ def test_enabled_trackers_delegate_without_legacy_entries(
     _flip(runtime, tmp_path / "dynamic.json", True)
     for tracker in trackers:
         _assert_cutover(runtime, tracker)
+
+@pytest.mark.parametrize("schema", (1, 2))
+@pytest.mark.parametrize("saved_at", (0.0, 2000.0))
+def test_encode_and_export_v2_preserve_legacy_migration_parity(
+    schema: int, saved_at: float,
+) -> None:
+    """Cycle 2: programmatic encode/export preserves legacy v1/v2 migration bounds."""
+    cfg = ConfigSnapshot(
+        enabled=True, failure_threshold=5, quarantine_ttl_s=300.0, probe_interval_s=300.0,
+    )
+    entry = CheckpointEntry(_PAIR, HealthState.QUARANTINED, 5, 2300.0, 0.0, 1, 1)
+    env = CheckpointEnvelope("boot", 1, saved_at, (entry,), schema_version=schema)
+    raw = json.loads(json.dumps(asdict(env)))
+    drop = ("quarantine_started_at_s",) if schema == 2 else (
+        "samples", "window_incomplete_until_s", "recovery_generation", "quarantine_started_at_s",
+    )
+    for key in drop:
+        raw["records"][0].pop(key)
+    dec_enc = validate_envelope(json.loads(encode_checkpoint(env, cfg)), cfg, saved_at).records[0]
+    dec_raw = validate_envelope(raw, cfg, saved_at).records[0]
+    v2_until = json.loads(export_checkpoint_v2(env, cfg))["records"][0]["quarantine_until_s"]
+    v3_env = CheckpointEnvelope(
+        "boot", 1, 2000.0, (replace(entry, quarantine_started_at_s=0.0),), schema_version=3,
+    )
+    v3_rec = validate_envelope(json.loads(encode_checkpoint(v3_env, cfg)), cfg, 2000.0).records[0]
+    assert (dec_enc.quarantine_started_at_s, dec_enc.quarantine_until_s, v2_until,
+            v3_rec.quarantine_until_s) == (
+        dec_raw.quarantine_started_at_s, dec_raw.quarantine_until_s,
+        dec_raw.quarantine_until_s, 1500.0,
+    )

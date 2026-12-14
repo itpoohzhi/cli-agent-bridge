@@ -1,11 +1,9 @@
-"""SQ-допуск для канонических моделей каталога и выбранных транспортных пар."""
-
 from __future__ import annotations
 
 import inspect
 import time
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any, cast
 
 from core.drain_policy import MIN_RETRY_AFTER_S
 from core.provider_route_scope import backend_matches_provider
@@ -13,18 +11,16 @@ from core.refusal_policy import SQGateRefusal
 from core.sq_types import PairKey
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from core.http_post_routing import PostRoute
     from core.sq_composition import SlidingQuarantineRuntime
-
+    from core.sq_episode_policy import EpisodeRecord
+    from core.sq_types import ConfigSnapshot
 
 _EXTRA_HEADERS_KINDS = (
     inspect.Parameter.POSITIONAL_OR_KEYWORD,
     inspect.Parameter.KEYWORD_ONLY,
 )
 _EXTRA_HEADERS_CACHE: dict[object, bool] = {}
-
 
 def _route_item_backend(
     item: object,
@@ -43,7 +39,6 @@ def _route_item_backend(
         if not backend_matches_provider(backend, provider_id, scopes, route_backends):
             return None
     return backend
-
 
 def _available_route_count(route: PostRoute) -> int:
     """Count distinct active backends available within this request's scope."""
@@ -70,7 +65,6 @@ def _available_route_count(route: PostRoute) -> int:
             return len(backends)
     return int(bool(route.model))
 
-
 def build_sq_gate_refusal(retry_after_s: int, message: str) -> SQGateRefusal:
     """Формирует локальный SQ-отказ с Retry-After без учёта в SQ-исходах."""
     headers = {"Retry-After": str(max(MIN_RETRY_AFTER_S, retry_after_s))}
@@ -82,18 +76,18 @@ def build_sq_gate_refusal(retry_after_s: int, message: str) -> SQGateRefusal:
         local_trusted=True,
     )
 
-
-def _inspect_extra_headers(fn: Callable[..., object]) -> bool:
-    """Инспектирует сигнатуру callable на поддержку именованного extra_headers."""
+def _supports_kwarg(fn: Callable[..., object], name: str) -> bool:
     try:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
-    param = params.get("extra_headers")
-    if param is not None and param.kind in _EXTRA_HEADERS_KINDS:
-        return True
-    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    param = params.get(name)
+    return (param is not None and param.kind in _EXTRA_HEADERS_KINDS) or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
 
+def _inspect_extra_headers(fn: Callable[..., object]) -> bool:
+    return _supports_kwarg(fn, "extra_headers")
 
 def _supports_extra_headers(fn: Callable[..., object]) -> bool:
     """Проверяет поддержку именованного параметра extra_headers с мемоизацией."""
@@ -106,7 +100,6 @@ def _supports_extra_headers(fn: Callable[..., object]) -> bool:
     supported = _inspect_extra_headers(fn)
     _EXTRA_HEADERS_CACHE[key] = supported
     return supported
-
 
 def _collect_candidate_pairs(
     runtime: SlidingQuarantineRuntime,
@@ -121,19 +114,74 @@ def _collect_candidate_pairs(
             pairs.append(actual)
     return pairs
 
+def _is_single_route_protected(
+    runtime: SlidingQuarantineRuntime, route_count: int | None
+) -> bool:
+    enabled = getattr(runtime._config, "single_route_protection_enabled", False)
+    return route_count is not None and route_count <= 1 and bool(enabled)
+
+def _denied_snapshots(
+    runtime: SlidingQuarantineRuntime,
+    denied: list[PairKey],
+) -> list[tuple[PairKey, EpisodeRecord]]:
+    return [
+        (pair, rec)
+        for pair in denied
+        if (rec := runtime.owner.snapshot(pair)) is not None
+    ]
+
+def _preflight_single_route(
+    gate: Any,
+    candidates: list[tuple[PairKey, EpisodeRecord]],
+    now: float,
+    config: ConfigSnapshot,
+    ingress: object | None,
+) -> tuple[bool, int | None]:
+    can_eval = getattr(gate, "can_evaluate", None)
+    if not callable(can_eval):
+        return True, None
+    check = cast(Callable[..., tuple[bool, int | None, bool]], can_eval)
+    for pair, rec in candidates:
+        allowed, retry_after, _ = check(rec, pair, now, config, ingress)
+        if not allowed:
+            return False, MIN_RETRY_AFTER_S if retry_after is None else retry_after
+    return True, None
+
+def _evaluate_single_route_denied(
+    runtime: SlidingQuarantineRuntime,
+    denied: list[PairKey],
+    now: float,
+    ingress: object | None,
+) -> tuple[bool, int | None]:
+    gate = getattr(runtime, "single_route_gate", None)
+    if gate is None:
+        return False, MIN_RETRY_AFTER_S
+    candidates = _denied_snapshots(runtime, denied)
+    allowed, retry_after = _preflight_single_route(
+        gate, candidates, now, runtime._config, ingress
+    )
+    if not allowed:
+        return False, retry_after
+    mark = getattr(runtime.owner, "mark_probe_attempt", None)
+    for pair, rec in candidates:
+        allowed, retry_after, granted = gate.evaluate(
+            rec, pair, now, runtime._config, ingress
+        )
+        if not allowed:
+            return False, MIN_RETRY_AFTER_S if retry_after is None else retry_after
+        if granted and callable(mark):
+            mark(pair, now)
+    return True, None
 
 def _evaluate_pairs(
     runtime: SlidingQuarantineRuntime,
     model_id: str,
     transport_id: str | None,
+    route_count: int | None = 1,
     *,
-    route_count: int | None = None,
+    ingress: object | None = None,
 ) -> tuple[bool, int | None]:
-    """Сверяет истечения и решает допуск пар под блокировкой runtime.
-
-    Запись bridge служит только для совместимости. Её история изолирована
-    от выборок и лимита допуска выбранного транспорта.
-    """
+    """Сверяет истечения и решает допуск пар под блокировкой runtime."""
     with runtime._lock:
         now = time.time()
         if not runtime._reload(now):
@@ -143,20 +191,29 @@ def _evaluate_pairs(
         for pair in pairs:
             if effects := runtime.owner.reconcile_expiries(now, epoch, pair):
                 runtime._effects(effects, now)
-        if (
-            runtime._config.single_route_protection_enabled
-            and route_count is not None
-            and route_count <= 1
-        ):
+        denied = [p for p in pairs if not runtime.owner.decide(p, now, epoch).allow]
+        if not denied:
             return True, None
-        for pair in pairs:
-            if not runtime.owner.decide(pair, now, epoch).allow:
-                retry_after = max(
-                    MIN_RETRY_AFTER_S, runtime.owner.min_review_after_s(pairs, now)
-                )
-                return False, retry_after
-        return True, None
+        if _is_single_route_protected(runtime, route_count):
+            return _evaluate_single_route_denied(runtime, denied, now, ingress)
+        return False, max(
+            MIN_RETRY_AFTER_S, runtime.owner.min_review_after_s(denied, now)
+        )
 
+_DEFAULT_EVALUATE_PAIRS = _evaluate_pairs
+
+def _call_evaluate_pairs(
+    runtime: SlidingQuarantineRuntime,
+    model_id: str,
+    transport_id: str | None,
+    route: PostRoute,
+) -> tuple[bool, int | None]:
+    rc = _available_route_count(route)
+    fn = _evaluate_pairs
+    if fn is _DEFAULT_EVALUATE_PAIRS or _supports_kwarg(fn, "ingress"):
+        ingress = getattr(route, "ingress", None)
+        return fn(runtime, model_id, transport_id, route_count=rc, ingress=ingress)
+    return fn(runtime, model_id, transport_id, route_count=rc)
 
 def _reject_quarantined(
     route: PostRoute,
@@ -197,7 +254,6 @@ def _reject_quarantined(
         "nor _send(..., extra_headers=...); refusing to emit a headerless 503"
     )
 
-
 def aggregate_route_allowed(route: PostRoute, requested_id: str) -> bool | None:
     """Проверяет существующую bridge-запись; None делегирует legacy-политике."""
     from core.sq_composition import get_runtime
@@ -205,9 +261,7 @@ def aggregate_route_allowed(route: PostRoute, requested_id: str) -> bool | None:
     runtime = get_runtime()
     if not runtime.is_enabled():
         return None
-    allowed, retry_after_s = _evaluate_pairs(
-        runtime, route.model_id, None, route_count=_available_route_count(route)
-    )
+    allowed, retry_after_s = _call_evaluate_pairs(runtime, route.model_id, None, route)
     if allowed:
         return True
     return _reject_quarantined(
@@ -216,26 +270,16 @@ def aggregate_route_allowed(route: PostRoute, requested_id: str) -> bool | None:
         retry_after_s if retry_after_s is not None else MIN_RETRY_AFTER_S,
     )
 
-
 def selected_pair_allowed(route: PostRoute) -> bool:
-    """Проверяет фактический адаптер для канонического и провайдерного входа.
-
-    Отказы идут по существующему HTTP-пути; транспорт не запускается и
-    наблюдение сбоя при допуске не записывается.
-    """
+    """Проверяет фактический адаптер для канонического и провайдерного входа."""
     from core.sq_composition import get_runtime
 
     runtime = get_runtime()
     if not runtime.is_enabled():
         return True
     selected = route.host.BACKENDS.get(route.model["backend"])
-    transport_id = getattr(selected, "id", None)
-    allowed, retry_after_s = _evaluate_pairs(
-        runtime,
-        route.model_id,
-        transport_id,
-        route_count=_available_route_count(route),
-    )
+    tid = getattr(selected, "id", None)
+    allowed, retry_after_s = _call_evaluate_pairs(runtime, route.model_id, tid, route)
     if allowed:
         return True
     return _reject_quarantined(

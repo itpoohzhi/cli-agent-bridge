@@ -1,19 +1,28 @@
 """Контрактные проверки маршрутизации и изоляции коротких проб бэкендов."""
 
+from __future__ import annotations
+
+import http.client
 import re
+import socket
+import threading
+from collections.abc import Callable
 from dataclasses import replace
+from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
+from core import sq_probe_senders
 from core.sq_probe_contract import ProbeBackendAdapter, ProbeTarget, ProbeUnavailable
 from core.sq_probe_dispatch import ProbeDispatcher
 from core.sq_probe_gigachat import GigaChatProbeAdapter
 from core.sq_probe_http import PassthroughProbeAdapter
+from core.sq_probe_senders import _gopro_chat_headers, _ProbeSession
 from core.sq_probe_stdio import StdioProbeAdapter, build_stdio_probe_request
 from core.sq_types import Outcome, PairKey
 
 KINDS = ("passthrough", "gigachat_gopro_openai", "stdio_resident")
-
 
 class ProbeRecorder:
     """Заменяет транспорт и записывает параметры единственной попытки."""
@@ -39,7 +48,6 @@ class ProbeRecorder:
         code, output = self.run(target, payload, timeout_s)
         return code, {}, output
 
-
 def make_target(kind: str, enabled: bool = True, deadline_s: float = 5.0) -> ProbeTarget:
     """Создаёт цель с отдельными идентификаторами модели и маршрута."""
     return ProbeTarget(
@@ -50,7 +58,6 @@ def make_target(kind: str, enabled: bool = True, deadline_s: float = 5.0) -> Pro
         deadline_s=deadline_s,
     )
 
-
 def make_adapter(kind: str, recorder: ProbeRecorder) -> ProbeBackendAdapter:
     """Подключает записывающий транспорт к адаптеру нужного вида."""
     if kind == "passthrough":
@@ -58,7 +65,6 @@ def make_adapter(kind: str, recorder: ProbeRecorder) -> ProbeBackendAdapter:
     if kind == "gigachat_gopro_openai":
         return GigaChatProbeAdapter(recorder.send)
     return StdioProbeAdapter(recorder.run)
-
 
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize(
@@ -86,7 +92,6 @@ def test_dispatch_outcomes(kind: str, reply: int | Exception, expected: Outcome)
     assert result.status_code == (reply if isinstance(reply, int) else None)
     assert "private" not in result.detail
 
-
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("deadline_s", [0.25, 5.0])
 def test_dispatch_minimal_requests(kind: str, deadline_s: float) -> None:
@@ -111,12 +116,10 @@ def test_dispatch_minimal_requests(kind: str, deadline_s: float) -> None:
         else:
             assert_probe_key(payload["session_affinity"])
 
-
 def assert_probe_key(value: object) -> None:
     """Проверяет префикс служебной сессии и случайный двенадцатизначный суффикс."""
     assert isinstance(value, str)
     assert re.fullmatch(r"sq-probe-[0-9a-f]{12}", value)
-
 
 def assert_stdio_options(payload: dict[str, object], deadline_s: float) -> None:
     """Проверяет изоляцию stdio и явное отключение инструментов и рассуждений."""
@@ -128,7 +131,6 @@ def assert_stdio_options(payload: dict[str, object], deadline_s: float) -> None:
     assert payload["trusted_owner_hash"] == "internal-quarantine-probe"
     assert payload["timeout_s"] == deadline_s
     assert_probe_key(payload["chat_key"])
-
 
 @pytest.mark.parametrize("kind", ["passthrough", "stdio_resident"])
 def test_dispatch_fresh_sessions(kind: str) -> None:
@@ -142,7 +144,6 @@ def test_dispatch_fresh_sessions(kind: str) -> None:
     key = "chat_key" if kind == "stdio_resident" else "session_affinity"
     assert recorder.calls[0][1][key] != recorder.calls[1][1][key]
 
-
 def test_stdio_zero_exit_success() -> None:
     """Нулевой код выхода stdio считается успехом через диспетчер."""
     recorder = ProbeRecorder(0)
@@ -153,7 +154,6 @@ def test_stdio_zero_exit_success() -> None:
     assert result.status_code == 0
     assert len(recorder.calls) == 1
 
-
 @pytest.mark.parametrize("reply", [-1, 201, 500])
 def test_stdio_other_codes_fail_transport(reply: int) -> None:
     """Непредусмотренные коды stdio не принимаются за успешный выход."""
@@ -163,7 +163,6 @@ def test_stdio_other_codes_fail_transport(reply: int) -> None:
     result = dispatcher.dispatch(make_target("stdio_resident"), 1.0)
     assert result.outcome == Outcome.FAIL_TRANSPORT
     assert len(recorder.calls) == 1
-
 
 def test_stdio_unconfigured_fails_closed() -> None:
     """Без исполнителя stdio безопасно отказывает даже при прямом вызове."""
@@ -176,7 +175,6 @@ def test_stdio_unconfigured_fails_closed() -> None:
     dispatcher.register("stdio_resident", adapter)
     with pytest.raises(ProbeUnavailable, match="probe_unavailable"):
         dispatcher.dispatch(target, 1.0)
-
 
 @pytest.mark.parametrize(
     ("kind", "enabled"),
@@ -193,7 +191,6 @@ def test_dispatch_disabled_skips_adapters(kind: str, enabled: bool) -> None:
     assert result.detail == "probe_skipped_disabled"
     assert result.at_s == 42.0
     assert recorder.calls == []
-
 
 @pytest.mark.parametrize(
     ("deadline_s", "cleanup_s", "retries", "field"),
@@ -221,7 +218,6 @@ def test_target_rejects_invalid_limits(
             retries=retries,
         )
 
-
 def test_stdio_builder_does_not_reuse_options() -> None:
     """Каждый вызов строителя возвращает собственные параметры и ключ сессии."""
     target = make_target("stdio_resident", deadline_s=0.25)
@@ -231,7 +227,6 @@ def test_stdio_builder_does_not_reuse_options() -> None:
     assert first["chat_key"] != second["chat_key"]
     assert_stdio_options(first, 0.25)
     assert_stdio_options(second, 0.25)
-
 
 @pytest.mark.parametrize("kind", KINDS)
 def test_configurable_probe_limits(kind: str) -> None:
@@ -250,10 +245,51 @@ def test_configurable_probe_limits(kind: str) -> None:
         assert payload["suppress_builtin_tools"] is True
         assert payload["idle_timeout_s"] == payload["safety_cap_s"] == 7.0
 
-
 @pytest.mark.parametrize("field,value", [("max_tokens", 0), ("max_tokens", 1.5),
     ("response_max_bytes", -1), ("response_max_bytes", True)])
 def test_target_rejects_invalid_buffer_limits(field: str, value: object) -> None:
     """VER-006: buffer limits are strictly positive integers."""
     with pytest.raises(ValueError, match=field):
         replace(make_target("stdio_resident"), **{field: value})
+
+def _serve_truncated(
+    srv: socket.socket, raw: bytes, on_third: Callable[[], None] | None
+) -> None:
+    with srv:
+        for idx in range(3):
+            with srv.accept()[0] as c, c.makefile("rb") as f:
+                any(ln == b"\r\n" for ln in iter(f.readline, b""))
+                if idx == 2 and on_third is not None:
+                    on_third()
+                c.sendall(raw)
+
+def _truncated_chunked_port(status: int, on_third: Callable[[], None] | None = None) -> int:
+    srv = socket.create_server(("127.0.0.1", 0))
+    raw = (f"HTTP/1.1 {status} Auth\r\nTransfer-Encoding: chunked\r\n"
+           "X-Auth-Reason: revoked\r\n\r\n5\r\nabc").encode()
+    threading.Thread(target=_serve_truncated, args=(srv, raw, on_third), daemon=True).start()
+    return int(srv.getsockname()[1])
+
+def _probe_session(port: int, target: ProbeTarget, cancel: Event | None = None) -> _ProbeSession:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    return _ProbeSession(conn, target, Event() if cancel is None else cancel, 2.0)
+
+@pytest.mark.parametrize("status", (401, 403))
+def test_truncated_chunked_auth_error_preserves_terminal_status(
+    status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = make_target("passthrough")
+    port = _truncated_chunked_port(status, on_third=target.cancel_event.set)
+    reply = _probe_session(port, target).exchange("/v1", b"{}", {})
+    disp = ProbeDispatcher()
+    disp.register("passthrough", PassthroughProbeAdapter(lambda *_a: reply))
+    monkeypatch.setattr(sq_probe_senders, "build_outbound_headers", lambda *_a, **_k: {})
+    creds = (SimpleNamespace(basic_authorization=lambda: "Basic tok"),
+             SimpleNamespace(token_path="/oauth"), None)
+    gopro = _gopro_chat_headers(_probe_session(port, target), creds)
+    assert isinstance(gopro, tuple)
+    assert (reply[0], reply[2], "X-Auth-Reason" in reply[1], gopro[0], gopro[2],
+            "X-Auth-Reason" in gopro[1], disp.dispatch(target, 42.0).outcome) == (
+        status, "", True, status, "", True, Outcome.FAIL_TERMINAL)
+    with pytest.raises(ProbeUnavailable, match="probe_cancelled"):
+        _probe_session(port, target, target.cancel_event).exchange("/v1", b"{}", {})
