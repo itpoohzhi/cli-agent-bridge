@@ -29,8 +29,10 @@ def pool_lease_enabled() -> bool:
 
 def _setting(name: str, default: str) -> str:
     reader = getattr(runtime_env, "get_hot_env_value", None)
-    value = reader(name) if callable(reader) else os.environ.get(name, "")
-    return str(value or default)
+    value = reader(name) if callable(reader) else None
+    if value in (None, ""):
+        value = os.environ.get(name)
+    return str(value) if value not in (None, "") else default
 
 
 def pool_fallback_mode() -> str:
@@ -111,6 +113,8 @@ class AttemptPoolLease:
             return False, "TRANSIENT", f"http_{status}"
         if self.failed_exc is not None:
             return False, "TRANSIENT", type(self.failed_exc).__name__
+        if status is None:
+            return False, "TRANSIENT", "unobserved_response"
         return True, "ACCOUNT", "completed"
 
     def close(self) -> None:
@@ -133,6 +137,14 @@ class AttemptPoolLease:
             ))
 
 
+def _configured_egress_profile(config: Mapping[str, object]) -> str | None:
+    for key in ("egress_profile_id", "pool_egress_profile_id"):
+        value = config.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
 def acquire_attempt_lease(adapter: Any, exchange: Any) -> AttemptPoolLease:
     if not pool_lease_enabled():
         return AttemptPoolLease(adapter, None)
@@ -143,19 +155,29 @@ def acquire_attempt_lease(adapter: Any, exchange: Any) -> AttemptPoolLease:
     session = headers.get("x-opencode-session") or headers.get("x-subagent-id")
     model = str(exchange.request.get("model") or "")
     ttl_s = max(60, min(720, int(adapter.config.get("timeout_s", 180)) + 60))
+    configured_egress = _configured_egress_profile(adapter.config)
     try:
         client = SubscriptionPoolClient(PoolClientConfig.from_env())
-        egress = adapter.config.get("egress_profile_id")
         lease = client.acquire_lease(
             vendor_id=vendor, model_id=model,
             session_id=str(session or uuid.uuid4().hex), ttl_s=ttl_s,
-            egress_profile_id=egress if isinstance(egress, str) else None,
+            egress_profile_id=configured_egress,
         )
     except PoolLeaseUnavailableError as exc:
         if "pool_credential_missing" in str(exc) or pool_fallback_mode() == "fail_closed":
             raise
         _LOG.warning("[pool-lease] static fallback: %s", redact_secrets(str(exc)))
         return AttemptPoolLease(adapter, None)
+    if configured_egress is not None and lease.egress_profile_id != configured_egress:
+        try:
+            client.report_outcome(
+                lease, healthy=False, scope="EGRESS", reason="egress_profile_mismatch",
+            )
+        except Exception as exc:
+            _LOG.warning("[pool-lease] egress mismatch report failed: %s", redact_secrets(
+                str(exc), (lease.secret_value,),
+            ))
+        raise PoolLeaseUnavailableError("egress_profile_mismatch")
     _LOG.info("%s", redact_secrets(
         "[pool-lease] acquired vendor=%s slot=%s model=%s lease=%s"
         % (lease.vendor_id, lease.slot_id, lease.model_id, lease.lease_id),
@@ -165,6 +187,7 @@ def acquire_attempt_lease(adapter: Any, exchange: Any) -> AttemptPoolLease:
     leased_adapter.config = {
         **adapter.config, "_leased_credential": lease.secret_value,
         "_leased_slot_id": lease.slot_id,
+        "_leased_egress_profile_id": lease.egress_profile_id,
     }
     return AttemptPoolLease(leased_adapter, lease, client)
 

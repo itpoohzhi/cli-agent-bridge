@@ -14,6 +14,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
+from core import runtime_env
+
 
 class SubscriptionPoolError(RuntimeError):
     """Subscription pool operation failed."""
@@ -56,6 +58,14 @@ class LeaseAcquisition:
         return repr(self)
 
 
+def _env_setting(name: str, default: str) -> str:
+    reader = getattr(runtime_env, "get_hot_env_value", None)
+    value = reader(name) if callable(reader) else None
+    if value in (None, ""):
+        value = os.environ.get(name)
+    return str(value) if value not in (None, "") else default
+
+
 @dataclass(frozen=True, slots=True)
 class PoolClientConfig:
     socket_path: Path
@@ -72,12 +82,12 @@ class PoolClientConfig:
     def from_env(cls) -> PoolClientConfig:
         try:
             return cls(
-                socket_path=Path(os.environ.get(
+                socket_path=Path(_env_setting(
                     "BRIDGE_POOL_LEASE_SOCKET",
                     "~/.ai-subscription-pool/run/lease.sock",
                 )).expanduser(),
-                timeout_s=float(os.environ.get("BRIDGE_POOL_LEASE_TIMEOUT_S", "2.0")),
-                max_line_bytes=int(os.environ.get(
+                timeout_s=float(_env_setting("BRIDGE_POOL_LEASE_TIMEOUT_S", "2.0")),
+                max_line_bytes=int(_env_setting(
                     "BRIDGE_POOL_LEASE_MAX_LINE_BYTES", "16384",
                 )),
             )

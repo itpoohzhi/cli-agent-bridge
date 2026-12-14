@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import socket
 import tempfile
 import threading
@@ -16,6 +17,7 @@ from typing import Any
 import pytest
 
 from core import passthrough_pool_lease as pool
+from core import runtime_env
 from core import transport_credentials as credentials
 from core.subscription_pool_client import (
     PoolClientConfig,
@@ -48,7 +50,7 @@ def _reply(request: dict[str, Any], calls: list[dict[str, Any]],
         }
         response["result"] = {
             "descriptor": descriptor,
-            "egress_profile_id": "direct",
+            "egress_profile_id": state.get("egress_profile_id", "direct"),
             "credential": {"secret_value": SECRET} if state["credential"] else None,
         }
     return response
@@ -148,7 +150,9 @@ def test_round_robin_and_credential_precedence(
         slots.append(context.lease.slot_id)
         assert context.lease.account_id == context.lease.slot_id
         assert credentials.resolve_credential(context.adapter.config) == SECRET
+        assert context.adapter.config["_leased_egress_profile_id"] == "direct"
         assert "_leased_credential" not in adapter.config
+        assert "_leased_egress_profile_id" not in adapter.config
         context.close()
     assert slots == ["sub2", "sub3", "sub2", "sub3"]
     acquisitions = [call["params"] for call in server[1]
@@ -246,3 +250,95 @@ def test_redaction_and_reporting_failure(
         client.acquire_lease(vendor_id="opencode-go", model_id="m", session_id="s", ttl_s=60)
     assert SECRET not in str(caught.value) + repr(caught.value) + caplog.text
     assert "private-token" not in str(caught.value) + caplog.text
+
+
+def test_pool_client_config_reads_hot_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hot_socket = str(tmp_path / "hot.sock")
+    hot_values = {
+        "BRIDGE_POOL_LEASE_SOCKET": hot_socket,
+        "BRIDGE_POOL_LEASE_TIMEOUT_S": "3.5",
+        "BRIDGE_POOL_LEASE_MAX_LINE_BYTES": "32768",
+    }
+    monkeypatch.delenv("BRIDGE_POOL_LEASE_SOCKET", raising=False)
+    monkeypatch.delenv("BRIDGE_POOL_LEASE_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("BRIDGE_POOL_LEASE_MAX_LINE_BYTES", raising=False)
+    monkeypatch.setattr(
+        runtime_env,
+        "get_hot_env_value",
+        lambda name: hot_values.get(name, ""),
+        raising=False,
+    )
+    before = dict(os.environ)
+    config = PoolClientConfig.from_env()
+    assert config.socket_path == Path(hot_socket)
+    assert config.timeout_s == 3.5
+    assert config.max_line_bytes == 32768
+    assert dict(os.environ) == before
+
+    hot_values.clear()
+    monkeypatch.setenv("BRIDGE_POOL_LEASE_SOCKET", str(tmp_path / "env.sock"))
+    monkeypatch.setenv("BRIDGE_POOL_LEASE_TIMEOUT_S", "1.25")
+    fallback = PoolClientConfig.from_env()
+    assert fallback.socket_path == tmp_path / "env.sock"
+    assert fallback.timeout_s == 1.25
+    assert fallback.max_line_bytes == 16384
+
+
+def test_unobserved_response_reports_transient_unhealthy(server: Server) -> None:
+    adapter, exchange = _attempt()
+
+    def runtime_type(*args: Any) -> Any:
+        return SimpleNamespace(response=None, close=lambda: None)
+
+    def invoke(current: Any, factory: Any) -> None:
+        runtime = factory(current, exchange, None)
+        runtime.close()
+
+    pool.run_pool_attempt(adapter, exchange, invoke, runtime_type, lambda *args: ("m", "r"))
+    reports = [call["params"] for call in server[1] if call["method"] == "report_outcome"]
+    assert len(reports) == 1
+    report = reports[0]
+    assert (report["healthy"], report["scope"], report["reason"]) == (
+        False, "TRANSIENT", "unobserved_response",
+    )
+    assert report["target"] == "opencode-go:sub2"
+    assert report["retry_after"] is None
+
+
+@pytest.mark.parametrize("config_key", ["egress_profile_id", "pool_egress_profile_id"])
+@pytest.mark.parametrize("mode", ["static_fallback", "fail_closed"])
+def test_egress_profile_mismatch_fails_closed(
+    server: Server, monkeypatch: pytest.MonkeyPatch, config_key: str, mode: str,
+) -> None:
+    monkeypatch.setenv("BRIDGE_SUBSCRIPTION_POOL_FALLBACK_MODE", mode)
+    server[2]["egress_profile_id"] = "profile_b"
+    failures: list[tuple[Any, ...]] = []
+    adapter, exchange = _attempt()
+    adapter.config[config_key] = "profile_a"
+    adapter.host = None
+    adapter._fail = lambda *args, **kwargs: failures.append((args, kwargs))
+
+    def forbidden_invoke(current: Any, factory: Any) -> None:
+        raise AssertionError("credentials must not be sent on egress mismatch")
+
+    pool.run_pool_attempt(
+        adapter, exchange, forbidden_invoke, lambda *args: None, lambda *args: ("m", "r"),
+    )
+    assert len(failures) == 1
+    assert failures[0][0][1:3] == (503, "route_unavailable")
+
+    acquisitions = [call["params"] for call in server[1] if call["method"] == "acquire_lease"]
+    assert len(acquisitions) == 1
+    assert acquisitions[0]["egress_profile_id"] == "profile_a"
+
+    reports = [call["params"] for call in server[1] if call["method"] == "report_outcome"]
+    assert len(reports) == 1
+    report = reports[0]
+    assert (report["healthy"], report["scope"], report["reason"], report["target"]) == (
+        False, "EGRESS", "egress_profile_mismatch", "profile_b",
+    )
+
+    with pytest.raises(PoolLeaseUnavailableError, match="egress_profile_mismatch"):
+        pool.acquire_attempt_lease(adapter, exchange)
