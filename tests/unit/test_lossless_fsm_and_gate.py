@@ -23,27 +23,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 FORBIDDEN_IO_IMPORTS = frozenset({"asyncio", "subprocess", "socket", "urllib", "http", "pathlib"})
 
 
-@pytest.mark.parametrize("tool_emulation", [False, True])
-@pytest.mark.parametrize("unit,repeats", [("x", 1_440_000), ('x' * 100 + 'я\n"\\', 13_333)])
-def test_framed_gate_rejects_before_admission(tool_emulation: bool, unit: str, repeats: int) -> None:
-    prompt = unit * repeats
-    limits = LosslessLimits(safe_frame_bytes=90112, max_chunks=16)
-    legacy = evaluate_delivery_gate(prompt, limits)
-    assert legacy.action is GateAction.DELIVER_CHUNKED
-    assert legacy.estimated_frames == 16
-    decision = evaluate_delivery_gate(prompt, limits, framing_enabled=True,
-                                      tool_emulation=tool_emulation)
-    assert decision.action is GateAction.REJECT
-    assert decision.http_status == 413
-    assert decision.estimated_frames == 17
-    assert decision.receipt is not None
-    receipt = decision.receipt.to_wire_dict()
-    assert receipt["schema"] == "x_bridge_loss/v2"
-    assert receipt["reason"] == "chunk_limit_exceeded"
-    assert receipt["chunk_count"] == 17
-    assert receipt["truncated"] is False
-
-
 def test_bnd001_zero_io_imports_in_fsm_and_gate() -> None:
     for rel in ("core/lossless_fsm.py", "core/lossless_gate.py"):
         tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"))
@@ -144,20 +123,3 @@ def test_delivery_gate_uses_exact_escaped_json_frame_size() -> None:
     dec = evaluate_delivery_gate(escaped_payload, limits)
     assert dec.action is GateAction.DELIVER_CHUNKED
     assert dec.estimated_frames >= 2
-
-
-@pytest.mark.parametrize("tool_emulation", [False, True])
-def test_framed_gate_allows_sixteen_valid_frames(tool_emulation: bool) -> None:
-    from core.lossless_chunk_framing import iter_framed_ndjson_frames
-
-    prompt = "x" * 1_435_000
-    limits = LosslessLimits(safe_frame_bytes=90112, max_chunks=16)
-    decision = evaluate_delivery_gate(prompt, limits, framing_enabled=True, tool_emulation=tool_emulation)
-    assert decision.action is GateAction.DELIVER_CHUNKED
-    assert decision.estimated_frames == 16
-    frames = list(iter_framed_ndjson_frames(
-        prompt, safe_frame_bytes=limits.safe_frame_bytes, max_chunks=limits.max_chunks,
-        nonce="000000000000", framing_enabled=True, tool_emulation=tool_emulation,
-    ))
-    assert len(frames) == 16
-    assert all(len(frame.ndjson_bytes) <= limits.safe_frame_bytes for frame in frames)

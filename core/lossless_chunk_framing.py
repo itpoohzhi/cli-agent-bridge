@@ -9,16 +9,14 @@ from collections.abc import Iterator, Mapping
 from typing import Final
 
 from core.lossless_chunker import (
-    ENVELOPE_OVERHEAD_BYTES,
-    JSON_QUOTES_OVERHEAD_BYTES,
     ChunkLimitExceededError,
-    _json_char_utf8_bytes,
+    _effective_text_budget,
+    _next_slice_end,
     encode_user_ndjson_frame,
 )
 from core.lossless_contracts import (
     DEFAULT_MAX_CHUNKS,
     DEFAULT_SAFE_FRAME_BYTES,
-    HARD_FRAME_CLAMP_BYTES,
     ChunkFrame,
 )
 
@@ -34,7 +32,7 @@ _FINAL_TMPL: Final[str] = (
     "<<<CHUNK_DATA>>>\n{body}\n<<<END_CHUNK_DATA>>>"
 )
 _TOOL_EMULATION_REMINDER: Final[str] = (
-    "\n[TOOL_EMULATION_REMINDER: Use ONLY <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call> "
+    '\n[TOOL_EMULATION_REMINDER: Use ONLY <tool_call>{"name":"...","arguments":{...}}</tool_call> '
     "for tools declared in chunk 1; NEVER call built-in tools.]"
 )
 _MARKER_RE: Final[re.Pattern[str]] = re.compile(
@@ -86,26 +84,54 @@ def unwrap_framed_chunk_text(wrapped: str) -> str:
     return match.group(1) if match else wrapped
 
 
-def framed_body_budget(
-    safe_frame_bytes: int, max_chunks: int, nonce: str, *, tool_emulation: bool = False,
+def _chunk_body_budget(
+    safe_frame_bytes: int,
+    max_chunks: int,
+    nonce: str,
+    *,
+    framing_enabled: bool,
+    tool_emulation: bool,
 ) -> int:
-    """Share the exact escaped marker budget between admission and serialization."""
-    if safe_frame_bytes > HARD_FRAME_CLAMP_BYTES:
-        raise ValueError(f"safe_frame_bytes={safe_frame_bytes} exceeds clamp {HARD_FRAME_CLAMP_BYTES}")
-    budget = safe_frame_bytes - ENVELOPE_OVERHEAD_BYTES - JSON_QUOTES_OVERHEAD_BYTES
-    budget -= _worst_case_marker_overhead(max_chunks, nonce, tool_emulation=tool_emulation)
+    if max_chunks < 1:
+        raise ValueError("max_chunks must be >= 1")
+    budget = _effective_text_budget(safe_frame_bytes)
+    if framing_enabled:
+        budget -= _worst_case_marker_overhead(
+            max_chunks, nonce, tool_emulation=tool_emulation
+        )
     if budget <= 0:
         raise ValueError("safe_frame_bytes too small for chunk framing overhead")
     return budget
 
 
-def count_framed_chunks(
-    text: str, *, safe_frame_bytes: int, max_chunks: int, nonce: str = "00000000",
+def _iter_json_slice_ends(text: str, body_budget: int) -> Iterator[int]:
+    if not text:
+        yield 0
+        return
+    start = 0
+    while start < len(text):
+        start = _next_slice_end(text, start, body_budget)
+        yield start
+
+
+def count_exact_framed_chunks(
+    text: str,
+    *,
+    safe_frame_bytes: int = DEFAULT_SAFE_FRAME_BYTES,
+    max_chunks: int = DEFAULT_MAX_CHUNKS,
+    nonce: str = "0",
+    framing_enabled: bool = False,
     tool_emulation: bool = False,
 ) -> int:
-    """Count serialized slices without enforcing max_chunks, for early rejection."""
-    budget = framed_body_budget(safe_frame_bytes, max_chunks, nonce, tool_emulation=tool_emulation)
-    return len(_slice_by_json_budget(text, budget))
+    """Count exact sender slices without encoding frames or enforcing the chunk limit."""
+    budget = _chunk_body_budget(
+        safe_frame_bytes,
+        max_chunks,
+        nonce,
+        framing_enabled=framing_enabled,
+        tool_emulation=tool_emulation,
+    )
+    return sum(1 for _ in _iter_json_slice_ends(text, budget))
 
 
 def iter_framed_ndjson_frames(
@@ -127,8 +153,12 @@ def iter_framed_ndjson_frames(
         )
         return
 
-    body_budget = framed_body_budget(
-        safe_frame_bytes, max_chunks, nonce, tool_emulation=tool_emulation
+    body_budget = _chunk_body_budget(
+        safe_frame_bytes,
+        max_chunks,
+        nonce,
+        framing_enabled=True,
+        tool_emulation=tool_emulation,
     )
 
     slices = _slice_by_json_budget(text, body_budget)
@@ -136,7 +166,8 @@ def iter_framed_ndjson_frames(
     if total > max_chunks:
         raise ChunkLimitExceededError(
             f"framed chunk count {total} exceeds max_chunks={max_chunks}",
-            estimated_chunks=total, max_chunks=max_chunks,
+            estimated_chunks=total,
+            max_chunks=max_chunks,
         )
     for i, body in enumerate(slices):
         is_last = i == total - 1
@@ -150,7 +181,9 @@ def iter_framed_ndjson_frames(
         )
         ndjson = encode_user_ndjson_frame(wrapped)
         if len(ndjson) > safe_frame_bytes:
-            raise ValueError(f"framed ndjson {len(ndjson)} > safe_frame_bytes={safe_frame_bytes}")
+            raise ValueError(
+                f"framed ndjson {len(ndjson)} > safe_frame_bytes={safe_frame_bytes}"
+            )
         yield ChunkFrame(
             index=i,
             total_hint=total,
@@ -163,18 +196,9 @@ def iter_framed_ndjson_frames(
 
 def _slice_by_json_budget(text: str, body_budget: int) -> list[str]:
     """Split text into slices whose JSON-escaped UTF-8 byte cost fits body_budget."""
-    if not text:
-        return [""]
     slices: list[str] = []
     start = 0
-    used = 0
-    for idx, ch in enumerate(text):
-        cost = _json_char_utf8_bytes(ch)
-        if used + cost > body_budget and idx > start:
-            slices.append(text[start:idx])
-            start = idx
-            used = cost
-        else:
-            used += cost
-    slices.append(text[start:])
+    for end in _iter_json_slice_ends(text, body_budget):
+        slices.append(text[start:end])
+        start = end
     return slices

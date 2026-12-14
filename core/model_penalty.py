@@ -9,11 +9,14 @@ import os
 from pathlib import Path
 import threading
 import time
-from typing import Any, Callable, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
+from core.model_penalty_sq import ModelPenaltySQ
 from core.sq_composition import get_runtime
-from core.sq_transition import PairHealthRecord
-from core.sq_types import Outcome, PairKey
+from core.sq_types import PairKey
+
+if TYPE_CHECKING:
+    from core.quarantine_outcome import QuarantineOutcome
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -105,11 +108,7 @@ def _is_finite_nonnegative(value: Any) -> bool:
 
 
 def _configured_max_start_fails(value: int | None) -> int:
-    candidate = (
-        value
-        if value is not None
-        else os.environ.get("BRIDGE_MAX_START_FAILS", DEFAULT_MAX_START_FAILS)
-    )
+    candidate = value if value is not None else os.environ.get("BRIDGE_MAX_START_FAILS", DEFAULT_MAX_START_FAILS)
     try:
         if isinstance(candidate, bool):
             raise ValueError("boolean is not a failure count")
@@ -125,11 +124,7 @@ def _configured_max_start_fails(value: int | None) -> int:
 
 
 def _configured_cooldown(value: float | None) -> float:
-    candidate = (
-        value
-        if value is not None
-        else os.environ.get("BRIDGE_COOLDOWN_SECONDS", DEFAULT_COOLDOWN_SECONDS)
-    )
+    candidate = value if value is not None else os.environ.get("BRIDGE_COOLDOWN_SECONDS", DEFAULT_COOLDOWN_SECONDS)
     try:
         if isinstance(candidate, bool):
             raise ValueError("boolean is not a cooldown")
@@ -174,20 +169,15 @@ class ModelPenaltyTracker:
         )
         self.storage_path = Path(configured_path).expanduser()
         self.lock_path = self.storage_path.with_suffix(".json.lock")
-        self._has_custom_max_start_fails = (
-            max_start_fails is not None
-            or bool(os.environ.get("BRIDGE_MAX_START_FAILS", "").strip())
-        )
+        self._has_custom_max_start_fails = max_start_fails is not None or bool(os.environ.get("BRIDGE_MAX_START_FAILS", "").strip())
         self.configured_max_start_fails = _configured_max_start_fails(max_start_fails)
         self.max_start_fails = self.configured_max_start_fails
         self.enabled = True
-        self._has_custom_cooldown = (
-            cooldown_seconds is not None
-            or bool(os.environ.get("BRIDGE_COOLDOWN_SECONDS", "").strip())
-        )
+        self._has_custom_cooldown = cooldown_seconds is not None or bool(os.environ.get("BRIDGE_COOLDOWN_SECONDS", "").strip())
         self.cooldown_seconds = _configured_cooldown(cooldown_seconds)
         self._lock = threading.Lock()
         self._state: _State = {}
+        self._sq = ModelPenaltySQ()
         self._run(lambda: (None, False))
 
     def _load_state(self) -> _State | None:
@@ -383,26 +373,15 @@ class ModelPenaltyTracker:
             raise ValueError("'_meta' is reserved for quarantine metadata")
         return norm_id
 
-    @staticmethod
-    def _sq_pair(model_id: str) -> PairKey:
-        model, separator, transport = model_id.partition("|")
-        return PairKey(model, transport if separator else (
-            os.environ.get("BRIDGE_QUARANTINE_V2_DEFAULT_TRANSPORT", "bridge").strip() or "bridge"))
+    def set_transport_resolver(self, resolver: Callable[[str], str | None] | None) -> None:
+        """Подключает ленивое разрешение транспорта для SQ-пар."""
+        self._sq.set_transport_resolver(resolver)
 
-    def _sq_status(self, model: str) -> dict[str, Any]:
-        """Project runtime state onto the legacy response shape without expiring it."""
-        runtime, pair = get_runtime(), self._sq_pair(model)
-        decision = runtime.decide_route(pair.model_id, pair.transport_id)
-        record = runtime.owner.snapshot(pair) or PairHealthRecord(pair)
-        return {
-            "model": model,
-            "fails": record.consecutive_failures,
-            "is_penalized": not decision.allow,
-            "remaining_cooldown": max(0.0, record.quarantine_until_s - time.time()) if not decision.allow else 0.0,
-            "penalized_until": record.quarantine_until_s,
-            "last_fail_at": 0.0,
-            "last_error": record.last_outcome.value if record.last_outcome not in (None, Outcome.SUCCESS) else None,
-        }
+    def _sq_pair(self, model_id: str, transport: str | None = None) -> PairKey:
+        return self._sq.resolve_pair(model_id, transport)
+
+    def _sq_status(self, model: str, transport: str | None = None) -> dict[str, Any]:
+        return self._sq.status(get_runtime(), self._sq_pair(model, transport), model)
 
     @staticmethod
     def _expire(entry: dict[str, Any], now: float) -> bool:
@@ -439,14 +418,17 @@ class ModelPenaltyTracker:
         }
 
     def record_start_failure(
-        self, model_id: str, error_reason: str = ""
+        self, model_id: str, error_reason: str = "",
+        quota_reset_seconds: float | None = None, *,
+        transport: str | None = None, request_id: str | None = None,
     ) -> tuple[bool, int, float]:
         """Record a failure unless a cooldown is already active."""
+        del request_id
         norm_id = self._normalize_model_id(model_id)
         if (runtime := get_runtime()).is_enabled():
-            runtime.record_outcome(self._sq_pair(norm_id), Outcome.FAIL_OTHER)
-            status = self._sq_status(norm_id)
-            return bool(status["is_penalized"]), int(status["fails"]), float(status["penalized_until"])
+            return self._sq.record_failure(
+                runtime, self._sq_pair(norm_id, transport), quota_reset_seconds
+            )
 
         def operation() -> tuple[tuple[bool, int, float], bool]:
             now = time.time()
@@ -504,11 +486,14 @@ class ModelPenaltyTracker:
 
         return self._run(operation)
 
-    def record_start_success(self, model_id: str) -> None:
+    def record_start_success(
+        self, model_id: str, transport: str | None = None, request_id: str | None = None
+    ) -> None:
         """Clear failures, error, cooldown, and escalation after success."""
+        del request_id
         norm_id = self._normalize_model_id(model_id)
         if (runtime := get_runtime()).is_enabled():
-            runtime.record_outcome(self._sq_pair(norm_id), Outcome.SUCCESS)
+            self._sq.record_success(runtime, self._sq_pair(norm_id, transport))
             return
 
         def operation() -> tuple[None, bool]:
@@ -528,11 +513,19 @@ class ModelPenaltyTracker:
 
         self._run(operation)
 
-    def is_penalized(self, model_id: str) -> tuple[bool, float]:
+    def record_terminal_outcome(self, outcome: QuarantineOutcome) -> bool:
+        """Принимает терминальный исход один раз на request_id."""
+        return self._sq.record_terminal_outcome(
+            outcome, self.record_start_failure, self.record_start_success
+        )
+
+    def is_penalized(
+        self, model_id: str, transport: str | None = None
+    ) -> tuple[bool, float]:
         """Return effective penalty state, clearing expired penalties."""
         norm_id = self._normalize_model_id(model_id)
         if get_runtime().is_enabled():
-            status = self._sq_status(norm_id)
+            status = self._sq_status(norm_id, transport)
             return bool(status["is_penalized"]), float(status["remaining_cooldown"])
 
         def operation() -> tuple[tuple[bool, float], bool]:
@@ -549,11 +542,13 @@ class ModelPenaltyTracker:
 
         return self._run(operation)
 
-    def get_model_status(self, model_id: str) -> dict[str, Any]:
+    def get_model_status(
+        self, model_id: str, transport: str | None = None
+    ) -> dict[str, Any]:
         """Atomically retrieve the stored model status."""
         norm_id = self._normalize_model_id(model_id)
         if get_runtime().is_enabled():
-            return self._sq_status(norm_id)
+            return self._sq_status(norm_id, transport)
 
         def operation() -> tuple[dict[str, Any], bool]:
             now = time.time()
@@ -646,10 +641,11 @@ class ModelPenaltyTracker:
 
         return self._run(operation)
 
-    def unpenalize_model(self, model_id: str) -> None:
+    def unpenalize_model(self, model_id: str, transport: str | None = None) -> None:
         """Clear a model's penalty and failure history."""
         if (runtime := get_runtime()).is_enabled():
-            runtime.unban(self._sq_pair(self._normalize_model_id(model_id)))
+            pair = self._sq_pair(self._normalize_model_id(model_id), transport)
+            self._sq.unban(runtime, pair)
             return
         self.record_start_success(model_id)
 

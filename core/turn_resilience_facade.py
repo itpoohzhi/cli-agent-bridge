@@ -10,7 +10,7 @@ from typing import Any
 from core.content_delivery_tracker import ContentDeliveryTracker
 from core.failure_window import FailureWindow
 from core.function_call_recovery import is_recoverable_function_call_error
-from core.hot_session_retention_policy import NO_CONVERSATION, should_retain_hot_session
+from core.hot_session_retention_policy import NO_CONVERSATION, HotSessionFacts, HotSessionIdentity, should_retain_hot_session
 from core.invisible_retry_policy import compute_pause_s, may_retry_invisibly
 from core.recovery_flags import read_recovery_flags, read_retry_budget_config, read_transport_failure_config
 from core.stream_interruption_recovery import is_transient_stream_interruption
@@ -18,7 +18,7 @@ from core.strict_tool_call_parser import StrictToolCallParser, calls_to_markup
 from core.tool_call_completion_tracker import ToolCallCompletionTracker
 from core.tool_call_recovery_policy import evaluate_recovery
 from core.transport_failure_classifier import classify_transport_failure
-from core.transport_failure_contracts import DeliveryFacts, FailureKind, HotSessionFacts, RecoveryFlagSnapshot, RetryAttemptState
+from core.transport_failure_contracts import DeliveryFacts, FailureKind, RecoveryFlagSnapshot, RetryAttemptState
 from core.turn_resolution_report import build_turn_resolution_report, flags_snapshot_dict, format_turn_resolved, health_fields as _report_health_fields
 from core.vendor_phrase_sanitizer import mask_vendor_phrases
 
@@ -126,17 +126,43 @@ def pause_s(attempt: int, base: float, cap: float) -> float:
     return compute_pause_s(budget, state)
 
 
-def _retain(out: Mapping[str, object]) -> bool:
+def _hot_identity(value: object) -> HotSessionIdentity:
+    """Снимок контекста/результата; неизвестные компоненты остаются неизвестными."""
+    if isinstance(value, HotSessionIdentity):
+        return value
+    data = value if isinstance(value, Mapping) else {}
+    telemetry = data.get("effort_telemetry")
+    effective = telemetry.get("effort_effective") if isinstance(telemetry, Mapping) else getattr(telemetry, "effective", None)
+    values = (
+        data.get("model"), data.get("effective_effort", effective if effective is not None else data.get("effort")),
+        data.get("cwd"), data.get("tools_hash", data.get("tools_fp")), data.get("gateway"),
+        data.get("account_slot"), data.get("binary_sha_catalog_epoch"),
+    )
+    return HotSessionIdentity(*(v if isinstance(v, str) else None for v in values))
+
+
+def _retain(out: Mapping[str, object], ctx: Mapping[str, Any] | None = None) -> bool:
+    ctx = ctx if ctx is not None else {}
     kind = classify_transport_failure(out.get("err"), read_transport_failure_config()).kind
     turns = out.get("num_turns")
     parsed_turns: Any = 0 if turns is None else turns
     conversation = str(out.get("conversation_id") or NO_CONVERSATION)
-    return should_retain_hot_session(HotSessionFacts(kind, parsed_turns, conversation)).retain
+    # Старые callers без нового контракта сохраняют прежнюю семантику W5.
+    identity_keys = ("expected_identity", "actual_identity", "account_slot", "binary_sha_catalog_epoch")
+    has_identity = any(key in source for source in (ctx, out) for key in identity_keys)
+    certainty = next((str(source["mutation_certainty"]) for source in (ctx, out)
+                      if "mutation_certainty" in source and source["mutation_certainty"] != "unmutated"), "unmutated")
+    facts = HotSessionFacts(
+        kind, parsed_turns, conversation, mutation_certainty=certainty,
+        expected_identity=_hot_identity(ctx.get("expected_identity", ctx)) if has_identity else None,
+        actual_identity=_hot_identity(out.get("actual_identity", ctx.get("actual_identity", out))) if has_identity else None,
+    )
+    return should_retain_hot_session(facts).retain
 
 
 def invalidate(ctx: Mapping[str, Any], out: Mapping[str, object], invalidate_fn: Callable[[Any, Any], object], log: Log) -> None:
     """AD-004: немутированную сессию при транзиентном сбое сохранить; иначе — как в базе."""
-    if _flags().hot_session_retain_on_transient and _retain(out):
+    if _flags().hot_session_retain_on_transient and _retain(out, ctx):
         _say(log, "hot_session_retained", 0, FailureKind.NETWORK_TRANSIENT)
         return
     invalidate_fn(ctx["sess_key"], ctx["conversation_id"])

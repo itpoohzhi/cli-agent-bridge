@@ -12,6 +12,7 @@ from typing import Final, cast
 from core.tool_json_repair import (
     repair_invalid_json_escapes,
     repair_json_quotes_strict,
+    repair_trailing_tool_noise,
     resolve_odd_quote_tool_close,
 )
 from core.tool_schema_rescue import rescue_unquoted_arg_kv
@@ -124,7 +125,6 @@ def _try_candidate(
     rec = _recover_tail(candidate, allow_quote=allow_quote, allow_semicolon=allow_semicolon)
     return (True, rec) if rec is not None else (False, None)
 
-
 def _try_fallbacks(
     text: str, escaped: str, *, json_repair_enabled: bool,
     allowed: frozenset[str] | None, required: frozenset[str] | None,
@@ -138,13 +138,15 @@ def _try_fallbacks(
             if ok:
                 return True, parsed
     if json_repair_enabled:
+        repaired = repair_trailing_tool_noise(text)
+        if repaired is not None:
+            return _try_loads(repaired)
         quoted = repair_json_quotes_strict(
             text, escaped, allowed_arg_keys=allowed, required_arg_keys=required
         )
         if quoted is not None:
             return _try_candidate(repair_invalid_json_escapes(quoted))
     return False, None
-
 
 def loads_tolerant_json(
     text: str, *, json_repair_enabled: bool = False,

@@ -17,16 +17,43 @@ class EffortRequestError(ValueError):
 
     status_code = 400
 
-    def __init__(self, value: object, allowed: tuple[str, ...]) -> None:
+    def __init__(self, value: object, allowed: tuple[str, ...], *, code: str = "unsupported_reasoning_effort") -> None:
         self.detail = {
-            "type": "unsupported_reasoning_effort",
-            "message": f"Unsupported reasoning_effort {value!r}; allowed: {allowed}",
+            "type": code,
+            "message": (f"Model {value!r} is not in the active catalog" if code == "model_not_in_catalog"
+                        else f"Unsupported reasoning_effort {value!r}; allowed: {allowed}"),
         }
         super().__init__(str(self.detail))
 
 
 def declared_support(item: Mapping[str, object] | None) -> bool:
-    return True if item is None else item.get("effort_supported", True) is not False
+    return item is not None and item.get("effort_supported", True) is not False
+
+
+def validate_pre_dispatch_capability(
+    model_id: str, requested_effort: object, catalog_item: Mapping[str, object] | None,
+    *, require_known_model: bool = True,
+) -> EffortOutcome:
+    """Чистый preflight: модель не подменяется; неизвестная модель/уровень дают отказ.
+
+    Явное отключение проверки модели разрешает только отсутствие CLI effort.
+    Физически неподдерживаемый флаг снимается по RATCHET-EFFORT-001.
+    """
+    if catalog_item is None:
+        if require_known_model:
+            raise EffortRequestError(model_id, (), code="model_not_in_catalog")
+        catalog_item = {"efforts": ("off",), "default_effort": "off", "effort_supported": False}
+    use_default = requested_effort is None or (isinstance(requested_effort, str) and not requested_effort.strip())
+    candidate = catalog_item.get("default_effort") if use_default else requested_effort
+    dec = resolve_request_effort(candidate, catalog_item, EFFORT_LEVELS, clamp_enabled=False)
+    allowed = catalog_item.get("efforts", ())
+    if dec.error or not dec.effort or not dec.effort.strip():
+        raise EffortRequestError(requested_effort, tuple(v for v in allowed if isinstance(v, str)) if isinstance(allowed, (tuple, list)) else ())
+    return build_effort_outcome(
+        requested_effort if isinstance(requested_effort, str) else "",
+        logical=dec.effort, source="default" if use_default else dec.source or "request",
+        cli_supported=declared_support(catalog_item),
+    )
 
 
 def cli_effort(item: Mapping[str, object] | None, logical_effort: str) -> str:

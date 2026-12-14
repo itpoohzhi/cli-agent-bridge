@@ -151,7 +151,7 @@ from agy_runtime import (  # noqa: E402
 )
 from agy_runtime.effort_reject_fallback import preflight_agy_request as _preflight_agy_request  # noqa: E402
 from core.agy_catalog_probe import AgyCatalogProbe, CatalogProbeConfig, CatalogScope  # noqa: E402
-
+from core.ack_chunk_filter import filter_ack_chunk_reasoning  # noqa: E402
 _LIVE_CATALOG_PROBE = AgyCatalogProbe(config=CatalogProbeConfig.from_env(default_bg=True))
 
 
@@ -4725,9 +4725,7 @@ class _TranscriptTail(InterruptionTailState):
         _log(f"{source}-emit cid={self._cid8()} step={idx} len={len(delta)}")
         return True
 
-    def _diverge(
-        self, idx: int, state: _StepState, source: str, len_prev: int, len_new: int
-    ) -> None:
+    def _diverge(self, idx: int, state: _StepState, source: str, len_prev: int, len_new: int) -> None:
         """Непрефиксное изменение: выдача шага замораживается на отданном префиксе."""
         state.diverged = True
         self.failed = True
@@ -4741,6 +4739,7 @@ class _TranscriptTail(InterruptionTailState):
 
     def _apply_snapshot(self, idx: int, state: _StepState, text: str) -> None:
         """SQLite-снимок 20.3: выдать приращение, только если это префиксное продолжение."""
+        text = filter_ack_chunk_reasoning(text, final=state.sql_done)
         if self.mode != "LIVE" or state.diverged or not text:
             return
         sent = state.delivered_len
@@ -4760,6 +4759,7 @@ class _TranscriptTail(InterruptionTailState):
             return
         state.final_len = len(final_text)
         state.final_sha = _sha(final_text) if final_text else ""
+        final_text = filter_ack_chunk_reasoning(final_text)
         sent = state.delivered_len
         if state.diverged:
             pass
