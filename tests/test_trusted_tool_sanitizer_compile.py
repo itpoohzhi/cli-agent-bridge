@@ -80,3 +80,24 @@ def test_only_agy_provider_compiles_with_trusted_tool_sanitizer() -> None:
     for pid, entry in backends.items():
         if pid != "agy":
             assert "trusted_tool_sanitizer" not in entry, f"Unexpected trusted_tool_sanitizer on {pid}"
+
+
+def test_backend_entry_ignores_truthy_non_bool_trusted_tool_sanitizer() -> None:
+    doc = _load_agy_doc()
+    doc["trusted_tool_sanitizer"] = False
+    res = validate_manifest(doc, kinds=ADAPTER_KINDS, filename="agy.yaml")
+    assert res.ok and res.manifest is not None
+    base_manifest = res.manifest
+
+    class _DuckManifest:
+        def __init__(self, bad_value: Any) -> None:
+            self.trusted_tool_sanitizer = bad_value
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(base_manifest, name)
+
+    for value in ("yes", 1):
+        duck: Any = _DuckManifest(value)
+        assert "trusted_tool_sanitizer" not in pipeline_backend_entry(duck)
+        assert "trusted_tool_sanitizer" not in backend_entry(duck)
+
