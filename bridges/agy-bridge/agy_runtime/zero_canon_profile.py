@@ -26,6 +26,19 @@ from core.zero_canon_fs import (
 )
 
 _DEFAULT_CFG: Final[Path] = Path(__file__).resolve().parent.parent / "dynamic_config.json"
+ZC_JUDGE_AGENT_NAME: Final[str] = "zero-canon-judge"
+ZC_JUDGE_AGENT_MARKDOWN: Final[str] = """---
+name: zero-canon-judge
+description: Zero-Canon judge agent with a stable minimal system prompt.
+mainAgent: true
+subagent: false
+hidden: false
+excludeDefaultComponents: true
+---
+# Zero Canon Judge
+
+Ты независимый судья панели. Следуй инструкциям в сообщении пользователя и отвечай строго по переданному пакету.
+"""
 _ROTATE_SUBDIRS: Final[tuple[str, ...]] = ("log", "presence", "conversations", "brain")
 _ROTATE_LOCK = threading.Lock()
 _ROTATE_LAST: dict[str, float] = {}
@@ -268,7 +281,18 @@ class AgyZeroCanonProfileManager:
             sync_agy_gemini_files(agy_gemini_files(real_gemini, real_cli, zc_gemini, zc_cli, zero_canon_only=True), self._signatures, lambda s, d: _write_atomic_0600(d, src=s), None, lambda p: self._assert_inside(self.zc_home, p), lambda _m: None)
             self._sync_settings_and_builtin(real_cli, zc_cli)
             cfg_dir = zc_gemini / "config"
-            _remove_entry(cfg_dir) if cfg_dir.is_symlink() else (_remove_entry(cfg_dir / "hooks.json"), _remove_entry(cfg_dir / "hooks"))
+            if cfg_dir.is_symlink():
+                _remove_entry(cfg_dir)
+            else:
+                _remove_entry(cfg_dir / "hooks.json")
+                _remove_entry(cfg_dir / "hooks")
+            agents_dir = cfg_dir / "agents"
+            self._ensure_dir(self.zc_home, cfg_dir)
+            self._ensure_dir(self.zc_home, agents_dir)
+            _write_atomic_0600(
+                agents_dir / f"{ZC_JUDGE_AGENT_NAME}.md",
+                text=ZC_JUDGE_AGENT_MARKDOWN,
+            )
             [c.unlink(missing_ok=True) for base in (self.zc_home, zc_gemini, zc_cli) for name in AGY_CANON_FILE_NAMES if (c := base / name).is_symlink() or c.is_file()]
             return resolved
 
