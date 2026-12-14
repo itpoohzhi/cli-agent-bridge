@@ -168,7 +168,7 @@ class SseStreamSession:
     def terminal_record(self) -> TerminalErrorRecord:
         return TerminalErrorRecord(reason_code=self.terminal_reason or TerminalReasonCode.UPSTREAM_PERMANENT,
             emission_state=self.emission_state, commit_state=self.commit_state,
-            bytes_emitted=self.bytes_emitted, req_id=str(self.ctx.get("tag", "")),
+            bytes_emitted=self.bytes_emitted, req_id=str(self.ctx.get("req_id") or ""),
             operation_id=str(self.ctx.get("turn_id", "")), attempt=int(self.ctx.get("attempt_index", 0)) + 1)
     def mark_client_disconnected(self) -> None:
         self.disconnected = True
