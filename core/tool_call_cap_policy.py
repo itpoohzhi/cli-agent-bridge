@@ -44,9 +44,9 @@ def evaluate_call_cap(
     current_calls: int,
     incoming_calls: int,
     max_calls: int,
-    cap_cutoff_enabled: bool,
+    cap_cutoff_enabled: bool = False,
 ) -> ToolCallCapDecision:
-    """Оценивает лимит количества вызовов, включая частичный срез parallel-батча."""
+    """Fail-closed по умолчанию; частичный срез parallel-батча требует opt-in."""
     limit = int(max_calls)
     incoming = max(0, incoming_calls)
     observed = current_calls + incoming
