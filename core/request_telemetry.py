@@ -7,22 +7,21 @@ import queue
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
 from typing import Any
 import core.telemetry_backend as tb
 from core.runtime_env import env_bool, flag_enabled
 from core.telemetry_backend import insert_rows_atomic, prune_bridge_requests
-from core.telemetry_config import resolve_runtime_config
-from core.telemetry_contracts import MetricsSnapshot, SegmentKey, TelemetryBackendKind
+from core.telemetry_contracts import MetricsSnapshot, SegmentKey
 from core.telemetry_flow import build_architecture_flow
 from core.telemetry_lifecycle import (DEFAULT_PAUSE_TIMEOUT_S, PauseOutcome, UsageSinkAdapter as _UsageSink,
     bridges_flag_enabled, build_runtime_snapshot, close_store_locked, create_usage_log_safe, drain_queue_events,
-    is_stop_event_set, open_store_workers, pause_telemetry_workers, sanitize_backend_error)
+    is_stop_event_set, open_store_workers, pause_telemetry_workers)
+from core.telemetry_lock_open import open_backend
 from core.telemetry_query import TelemetryReader
 from core.telemetry_spool import SpoolIngester, resolve_spool_config
 from core.telemetry_spool_ingest import SegmentBatch
 from core.telemetry_sql import COLUMNS, NAMES, classify_caller, make_row, sanitize_scalar, scan_bound
-from core.telemetry_util import as_float, as_int, first_truthy
+from core.telemetry_util import as_float, as_int
 __all__ = ["COLUMNS", "RequestTelemetryStore", "build_architecture_flow", "classify_caller", "sanitize_scalar"]
 _FLAG = "BRIDGE_TELEMETRY_ENABLED"
 _BACKEND_LOCK, _GATES = threading.RLock(), {
@@ -42,6 +41,7 @@ class RequestTelemetryStore(TelemetryReader):
         self._last_prune, self._opened, self._fanout_offset = 0.0, False, 0
         self._thread, self._force_sqlite, self._autostart = None, force_sqlite, autostart
         self._backend, self._backend_status = None, {}
+        self._transient_lock = False
         self._usage_log = create_usage_log_safe(cfg)
         self._spool = SpoolIngester(resolve_spool_config(cfg, db_path=self.db_path), clock=cfg.get("spool_clock"))
         self._fanout: Any = None
@@ -86,9 +86,13 @@ class RequestTelemetryStore(TelemetryReader):
         if self._closed or is_stop_event_set(self._stop):
             return
         if not self._opened:
-            self._open_backend(self._force_sqlite)
-            self._opened = True
+            if self._open_backend(self._force_sqlite):
+                self._opened = True
         if not self._ready or self._closed or is_stop_event_set(self._stop):
+            if self._transient_lock and self._thread is None and self._autostart and not self._closed:
+                self._thread = threading.Thread(target=self._writer_loop, name="bridge-telemetry-writer", daemon=True)
+                self._thread.start()
+                atexit.register(self.close)
             return
         if self._fanout is None or self._session_worker is None:
             if (self._fanout is not None or self._session_worker is not None) and not self._pause_locked().ok:
@@ -108,20 +112,11 @@ class RequestTelemetryStore(TelemetryReader):
             self.flush(max_batches)
         except Exception:
             self._bump("dropped_events")
-    def _open_backend(self, force_sqlite: bool) -> None:
-        cfg = replace(resolve_runtime_config(), db_backend=TelemetryBackendKind.SQLITE) if force_sqlite else resolve_runtime_config()
-        with self._db_lock, _BACKEND_LOCK:
-            try:
-                backend, self._backend_status = tb.open_with_duckdb(first_truthy(self.db_path, "telemetry.duckdb"), cfg, duckdb)
-                self._con, self.db_path = backend.connection, backend.status.db_path
-                self.engine = "duckdb" if backend.status.effective is TelemetryBackendKind.DUCKDB else "sqlite3"
-                self._split_store, self._backend, self._ready = not force_sqlite and self.engine == "sqlite3", backend, True
-            except Exception as exc:
-                self._con, self._backend, self._ready, self.engine, self._split_store = None, None, False, "disabled", False
-                self._backend_status = {"configured": cfg.db_backend.value, "effective": "disabled", "fallback_used": False, "fallback_reason": sanitize_backend_error(exc)}
-        self._safe_prune()
+    def _open_backend(self, force_sqlite: bool) -> bool: return open_backend(self, force_sqlite, duckdb, _BACKEND_LOCK)
     def record_request(self, event: Mapping[str, Any]) -> bool:
-        if self._closed or is_stop_event_set(self._stop) or not self.ensure_open():
+        if self._closed or is_stop_event_set(self._stop):
+            return False
+        if not self.ensure_open() and not (self._transient_lock and self._is_active()):
             return False
         try:
             self._queue.put_nowait(dict(event))
