@@ -13,6 +13,7 @@ from typing import Any, final
 from core.telemetry_config import TelemetryRuntimeConfig, resolve_runtime_config
 from core.telemetry_contracts import EventIdentity, TelemetryBackendKind
 from core.telemetry_quality import build_event_identity, redact_sensitive_text
+from core.telemetry_dedup import prepare_cross_source
 from core.telemetry_sql import INGESTED_HASHES_SCHEMA, INSERT_SQL, MIGRATION_COLUMNS, NAMES, SCHEMA, Quantile
 from core.telemetry_util import close_quietly
 from core.telemetry_lock_errors import BackendLockedError, maybe_raise_locked
@@ -156,7 +157,8 @@ class TelemetryDbBackend:
         known: MutableMapping[tuple[str, str], str] = {}
         hash_rows: list[tuple[str, str, str, float, str]] = []
         req_rows: list[tuple[object, ...]] = []
-        conflicts, duplicates = list[tuple[str, str]](), 0
+        items, cross_duplicates = prepare_cross_source(con, items)
+        conflicts, duplicates = list[tuple[str, str]](), cross_duplicates
         for item in items:
             key = (item.identity.source_id, item.identity.event_id)
             if key not in known:
