@@ -1587,13 +1587,13 @@ class QuotaCircuitBreakerCache:
                 now = time.time()
                 if clear:
                     entries = {}
-                for key, entry in (self.entries if updates is None else updates).items():
-                    previous = entries.get(key, {})
-                    previous = previous if isinstance(previous, dict) else {}
-                    old = previous.get("expires_at", 0)
-                    if entry.get("reason") == previous.get("reason") == "quarantine_v2":
-                        old = 0
+                tombstones = entries.get("_tombstones")
+                for key, entry in ((k, v) for k, v in (self.entries if updates is None else updates).items() if k != "_tombstones"):
+                    previous = previous if isinstance(previous := entries.get(key), dict) else {}
+                    old = 0 if entry.get("reason") == previous.get("reason") == "quarantine_v2" else previous.get("expires_at", 0)
                     entries[key] = dict(entry, expires_at=max(old, entry["expires_at"]))
+                    if isinstance(tombstones, dict):
+                        tombstones.pop(key, None)
                 if remove is not None:
                     entries.pop(remove, None)
                 entries = {key: entry for key, entry in entries.items()
