@@ -7,6 +7,7 @@ required: false
 priority: 10
 routing: {weight: 100}
 owned_by: agy-bridge
+trusted_tool_sanitizer: true
 transport:
   bridge: {base_url: 'http://127.0.0.1:9887/v1', api_key_env: AGY_BRIDGE_KEY}
   direct:
