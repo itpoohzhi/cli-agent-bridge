@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
+from core.lossless_chunk_framing import count_framed_chunks
 from core.lossless_chunker import encode_user_ndjson_frame, estimate_min_frames
 from core.lossless_contracts import (
     DeliveryMode,
@@ -44,6 +45,8 @@ def evaluate_delivery_gate(
     limits: LosslessLimits,
     *,
     salt: bytes | None = None,
+    framing_enabled: bool = False,
+    tool_emulation: bool = False,
 ) -> GateDecision:
     """Decide single-frame, sequential chunked, legacy, or fail-closed 413 rejection."""
     if not limits.lossless_enabled:
@@ -67,6 +70,12 @@ def evaluate_delivery_gate(
             http_status=200,
         )
 
+    if framing_enabled:
+        # Delivery uses a 12-character hex nonce; include its full wire overhead.
+        est_frames = count_framed_chunks(
+            prompt_text, safe_frame_bytes=limits.safe_frame_bytes, max_chunks=limits.max_chunks,
+            nonce="000000000000", tool_emulation=tool_emulation,
+        )
     if est_frames > limits.max_chunks:
         receipt = build_loss_receipt(
             reason="chunk_limit_exceeded",

@@ -1,4 +1,4 @@
-"""Split tool arguments by serialized UTF-8 SSE frame size, preserving text exactly."""
+"""Split text and tool arguments by serialized UTF-8 SSE size, preserving text exactly."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ HARD_MAX_WIRE_CAP_BYTES = 1024 * 1024
 
 
 class ToolDeltaLimitError(ValueError):
-    """The serialized tool delta cannot fit the configured SSE budget."""
+    """The serialized delta cannot fit the configured SSE budget."""
 
 
 def semantic_tool_delta_enabled() -> bool:
@@ -56,6 +56,40 @@ def _frame(
 
 def _fits(frame: str, cap: int) -> bool:
     return len(frame.encode("utf-8")) <= cap
+
+
+def iter_text_delta_frames(
+    channel: str,
+    text: str,
+    build_frame: Callable[[dict[str, object]], str],
+    max_line_bytes: int,
+    max_event_bytes: int,
+) -> Iterator[tuple[str, str]]:
+    """Split text by serialized UTF-8 size, preserving each emitted substring."""
+    if channel not in ("content", "reasoning_content"):
+        raise ValueError("invalid text delta channel")
+    cap = min(max_line_bytes, max_event_bytes, SEMANTIC_DELTA_MAX_FRAME_BYTES)
+    single = build_frame({channel: text})
+    if _fits(single, cap):
+        yield single, text
+        return
+    position = 0
+    while position < len(text):
+        lo, hi = 0, min(len(text) - position, cap)
+        best = ""
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            frame = build_frame({channel: text[position:position + mid]})
+            if _fits(frame, cap):
+                lo, best = mid, frame
+            else:
+                hi = mid - 1
+        if lo == 0:
+            raise ToolDeltaLimitError("SSE_LIMIT_EXCEEDED: no room for text delta character")
+        yield best, text[position:position + lo]
+        position += lo
+    if not text:
+        raise ToolDeltaLimitError("SSE_LIMIT_EXCEEDED: no room for text delta character")
 
 
 def _slice_frame(

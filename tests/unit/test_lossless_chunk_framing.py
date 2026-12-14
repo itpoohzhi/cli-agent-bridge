@@ -5,7 +5,34 @@ from __future__ import annotations
 import hashlib
 import json
 
+import pytest
+
 from core.lossless_chunk_framing import iter_framed_ndjson_frames, unwrap_framed_chunk_text
+from core.lossless_chunker import ChunkLimitExceededError
+
+
+@pytest.mark.parametrize("tool_emulation", [False, True])
+@pytest.mark.parametrize("unit,repeats", [("x", 1_440_000), ('x' * 100 + 'я\n"\\', 13_333)])
+def test_boundary_seventeenth_chunk_is_typed(tool_emulation: bool, unit: str, repeats: int) -> None:
+    with pytest.raises(ChunkLimitExceededError, match="framed chunk count 17") as caught:
+        list(iter_framed_ndjson_frames(
+            unit * repeats, safe_frame_bytes=90112, max_chunks=16,
+            framing_enabled=True, tool_emulation=tool_emulation,
+        ))
+    assert isinstance(caught.value, ValueError)
+    assert (caught.value.estimated_chunks, caught.value.max_chunks) == (17, 16)
+
+
+@pytest.mark.parametrize("tool_emulation", [False, True])
+def test_framed_count_matches_escaped_unicode_frames(tool_emulation: bool) -> None:
+    from core.lossless_chunk_framing import count_framed_chunks
+
+    payload = 'я🙂\n"\\\x00' * 1000
+    options = dict(safe_frame_bytes=2048, max_chunks=32, nonce="00000000",
+                   tool_emulation=tool_emulation)
+    frames = list(iter_framed_ndjson_frames(payload, framing_enabled=True, **options))
+    assert count_framed_chunks(payload, **options) == len(frames)
+    assert all(len(frame.ndjson_bytes) <= 2048 for frame in frames)
 
 
 def test_framed_roundtrip_cyrillic_escapes_and_markers() -> None:

@@ -279,11 +279,9 @@ def test_agy_run_argv_omits_unsupported_tools_flag_and_passes_emulate_and_plan_s
 
 def test_phase_a_init_forwarder_binds_tail_and_replays_first_in_phase_b() -> None:
     bound_cids: list[str] = []
-
     class _FakeTail:
         def bind(self, cid: str) -> None:
             bound_cids.append(cid)
-
     cid = "12345678-1234-4123-8123-123456789abc"
     init_line = json.dumps({"event": "init", "init": {"conversation_id": cid}}) + "\n"
     run = SimpleNamespace(
@@ -292,21 +290,17 @@ def test_phase_a_init_forwarder_binds_tail_and_replays_first_in_phase_b() -> Non
         _lossless_result=None,
         proc=SimpleNamespace(poll=lambda: None),
     )
-
     on_line = _make_phase_a_init_forwarder(run)
     on_line(json.dumps({"event": "message", "role": "assistant", "content": "ACK"}) + "\n")
     assert bound_cids == []
     assert run._phase_a_init_line is None
-
     on_line(init_line)
     assert bound_cids == [cid]
     assert run._phase_a_init_line == init_line
-
     # Повторный init не перезаписывает первый
     on_line(json.dumps({"event": "init", "init": {"conversation_id": "ffffffff-ffff-4fff-8fff-ffffffffffff"}}) + "\n")
     assert bound_cids == [cid]
     assert run._phase_a_init_line == init_line
-
     channel = LosslessDeliveryChannel()
     channel.publish(
         ChunkDeliveryResult(
@@ -327,7 +321,6 @@ def test_phase_a_init_forwarder_binds_tail_and_replays_first_in_phase_b() -> Non
         hooks=DeliveryHooks(),
     )
     ctx = FinalTurnContext(channel, guard, limits, opts, 3)
-
     phase_b_lines = [
         json.dumps({"type": "message", "role": "assistant", "content": "final answer"}) + "\n",
         json.dumps({"type": "result", "status": "success"}) + "\n",
@@ -337,12 +330,10 @@ def test_phase_a_init_forwarder_binds_tail_and_replays_first_in_phase_b() -> Non
     assert out[1:] == phase_b_lines
     assert run._phase_a_init_line is None
     assert run._phase_a_cid == ""
-
     # F-025 + F-009: сбой bind_fn не роняет Phase A, а состояние чистится даже при ошибке доставки
     class _BrokenTail:
         def bind(self, _cid: str) -> None:
             raise RuntimeError("tail bind failed")
-
     run_err = SimpleNamespace(
         _tail=_BrokenTail(),
         _phase_a_init_line=None,
@@ -397,7 +388,6 @@ def test_live_catalog_preflight_blocks_retired_model_and_falls_back_on_probe_err
         ]
     )
     ok_probe = AgyCatalogProbe(runner=lambda _s, _t, _m: (0, live_stdout))
-
     # Неизвестная/выведенная модель режется 503 fail-fast до spawn
     adm_retired = preflight_agy_request(
         model_id="gemini-4-argon",
@@ -409,7 +399,6 @@ def test_live_catalog_preflight_blocks_retired_model_and_falls_back_on_probe_err
     assert adm_retired.allowed is False
     assert adm_retired.http_status == 503
     assert adm_retired.error_type == "model_unavailable"
-
     # gemini-4-carbon + off режется 400
     adm_carbon_off = preflight_agy_request(
         model_id="gemini-4-carbon",
@@ -421,7 +410,6 @@ def test_live_catalog_preflight_blocks_retired_model_and_falls_back_on_probe_err
     assert adm_carbon_off.allowed is False
     assert adm_carbon_off.http_status == 400
     assert adm_carbon_off.error_type == "unsupported_reasoning_effort"
-
     # Валидный запрос проходит
     adm_neon_ok = preflight_agy_request(
         model_id="gemini-4-neon",
@@ -432,7 +420,6 @@ def test_live_catalog_preflight_blocks_retired_model_and_falls_back_on_probe_err
     )
     assert adm_neon_ok.allowed is True
     assert adm_neon_ok.effective_effort == "xhigh"
-
     # При ошибке probe — безопасный fallback на static_policy
     err_probe = AgyCatalogProbe(runner=lambda _s, _t, _m: (1, "boom"))
     adm_fallback = preflight_agy_request(
@@ -473,7 +460,6 @@ def test_agy_and_root_catalogs_match_1_5_27_and_reject_retired_and_carbon_off() 
     carbon = agy_by_id["gemini-4-carbon"]
     assert carbon["efforts"] == ["low", "medium", "high"]
     assert "off" not in carbon["efforts"]
-
     root_fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
     root_by_id = {m["id"]: m for m in root_fleet["models"]}
     assert "gemini-4-argon" not in root_by_id
@@ -489,7 +475,6 @@ def test_agy_and_root_catalogs_match_1_5_27_and_reject_retired_and_carbon_off() 
         "gemini-3.8-flash-agy-high",
     ):
         assert dead_alias not in aliases
-
     with pytest.raises(EffortBelowFloorError):
         clamp_effort_downward(
             "off",
@@ -507,43 +492,32 @@ def test_agy_and_root_catalogs_match_1_5_27_and_reject_retired_and_carbon_off() 
 
 def test_passthrough_facade_emits_honest_effort_clamp_headers() -> None:
     captured_headers: list[tuple[str, str]] = []
-
     class _FakeSink:
         status = 200
         _client_gone_flag = False
-
         def __init__(self, _handler: Any, extra_headers: list[tuple[str, str]] | None = None) -> None:
             captured_headers.extend(extra_headers or ())
             self.accepts_presend_errors = False
             self.presend_deadline = None
-
         def error_type(self) -> str:
             return ""
-
     class _FakeLease:
         def record_success(self, *_a: Any, **_kw: Any) -> None:
             return None
-
         def record_failure(self, *_a: Any, **_kw: Any) -> None:
             return None
-
         def record_discard(self, *_a: Any, **_kw: Any) -> None:
             return None
-
     class _FakeAdapter:
         id = "agy"
         limits = None
-
         def handle(self, **_kw: Any) -> None:
             return None
-
     class _FakeRegistry:
         def register(self, *_a: Any, **_kw: Any) -> None:
             return None
-
         def finish(self, *_a: Any, **_kw: Any) -> None:
             return None
-
     handler = SimpleNamespace(
         path="/v1/chat/completions",
         _trace=SimpleNamespace(request_id="req_clamp_1", subagent_id=""),
@@ -586,7 +560,6 @@ def test_passthrough_facade_emits_honest_effort_clamp_headers() -> None:
     assert hdr_map["X-Effort-Requested"] == "xhigh"
     assert hdr_map["X-Effort-Effective"] == "high"
     assert hdr_map["X-Effort-Degraded"] == "true"
-
     # F-015: CR/LF и не-ASCII значения не попадают в заголовки ответа
     captured_headers.clear()
     bad_call = PassthroughCall(
@@ -600,3 +573,30 @@ def test_passthrough_facade_emits_honest_effort_clamp_headers() -> None:
     bad_hdrs = dict(captured_headers)
     assert "X-Effort-Requested" not in bad_hdrs
     assert "X-Effort-Degraded" not in bad_hdrs
+
+
+@pytest.mark.parametrize("mode", ["agent", "emulate"])
+@pytest.mark.parametrize("prepare", [False, True])
+def test_boundary_lossless_rejection_without_admission(monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, mode: str, prepare: bool) -> None:
+    from agy_runtime import lossless_prompt_facade as facade
+    limits = LosslessLimits(safe_frame_bytes=90112, max_chunks=16)
+    guard = ProcessAdmissionGuard.from_limits(limits)
+    monkeypatch.setattr(guard, "acquire", lambda **_: pytest.fail("rejection must precede admission"))
+    monkeypatch.setattr(facade, "read_agy_lossless_limits", lambda _path: limits)
+    monkeypatch.setattr(facade, "get_admission_guard", lambda *_args: guard)
+    monkeypatch.setenv(FLAG_CHUNK_FRAMING, "true")
+    prompt = "x" * 1_440_000
+    run = SimpleNamespace(mode=mode)
+    options = dict(head_pruning_enabled=False, ensure_fit_fn=lambda text: text,
+                   ndjson_user_line_fn=lambda text: text, config_path=tmp_path)
+    with pytest.raises(facade.LosslessRejectionError, match="chunk_limit_exceeded") as caught:
+        if prepare:
+            facade.prepare_run_lossless_state(run, prompt, **options)
+        else:
+            facade.build_run_stdin_line(prompt, tool_emulation=(mode == "emulate"), **options)
+    assert caught.value.http_status == 413
+    receipt = caught.value.receipt.to_wire_dict()
+    assert (receipt["schema"], receipt["chunk_count"], receipt["truncated"]) == ("x_bridge_loss/v2", 17, False)
+    assert guard.snapshot().active == 0
+    assert not getattr(run, "_lossless_slot_held", False)
