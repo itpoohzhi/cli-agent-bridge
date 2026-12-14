@@ -232,13 +232,17 @@ def test_modularity() -> None:
     """Новые модули соблюдают M-MOD, существующие фасады сохраняют потолки."""
     root = Path(__file__).resolve().parents[1]
     paths = sorted((root / "core").glob("exec_loop_*.py"))
-    assert len(paths) == 6
+    assert len(paths) == 7
+    forbidden_policy_io = {"os", "pathlib", "subprocess", "shutil", "tempfile",
+                           "socket", "http", "urllib", "io"}
     for path in paths:
         source = path.read_text()
         tree = ast.parse(source)
+        imported = {name.split(".")[0] for name in imports(tree, "core")}
         assert len(source.splitlines()) <= 300, path
         assert function_checks(tree, ast.parse("")) == [], path
-        assert not {name.split(".")[0] for name in imports(tree, "core")} & {
-            "adapters", "server", "bridges", "dsh"}, path
+        assert not imported & {"adapters", "server", "bridges", "dsh"}, path
+        if path.name == "exec_loop_policy.py":
+            assert not imported & forbidden_policy_io, path
     for name, ceiling in (("http_post_dispatch.py", 725), ("passthrough_facade.py", 346)):
         assert len((root / "core" / name).read_text().splitlines()) <= ceiling

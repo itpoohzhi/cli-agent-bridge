@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from enum import StrEnum
 import json
 import math
 from typing import Final
@@ -18,9 +19,21 @@ MUTATING_TOOLS: Final[frozenset[str]] = frozenset({TOOL_WRITE_FILE, TOOL_APPLY_P
 USAGE_KEYS: Final[tuple[str, ...]] = ("prompt_tokens", "completion_tokens", "total_tokens")
 
 
+class PathAccessMode(StrEnum):
+    """Режим доступа инструмента к файловому пути."""
+
+    READ = "read"
+    WRITE = "write"
+
+
 def is_tool_allowed(name: str, ctx: ExecLoopContext) -> bool:
     """Проверить разрешение инструмента профилем запроса."""
     return name in allowed_tool_names(ctx.profile, unrestricted_coder=ctx.unrestricted_coder)
+
+
+def allow_read_outside_cwd(ctx: ExecLoopContext) -> bool:
+    """Разрешить чтение вне рабочего каталога только для unrestricted coder."""
+    return ctx.profile == "coder" and ctx.unrestricted_coder
 
 
 def is_mutating_tool(name: str) -> bool:
@@ -89,10 +102,15 @@ def merge_usage(acc: Mapping[str, int], step: Mapping[str, int]) -> dict[str, in
     return result
 
 
-def validate_lexical_subpath(raw_path: str) -> str | None:
-    """Отклонить нулевые байты и лексический выход в родительский каталог."""
+def validate_path_text(raw_path: str, *, allow_parent_traversal: bool) -> str | None:
+    """Проверить текст пути на нулевые байты и допустимость выхода через '..'."""
     if "\x00" in raw_path:
         return "invalid_path"
-    if ".." in raw_path.replace("\\", "/").split("/"):
+    if not allow_parent_traversal and ".." in raw_path.replace("\\", "/").split("/"):
         return "path_outside_cwd"
     return None
+
+
+def validate_lexical_subpath(raw_path: str) -> str | None:
+    """Отклонить нулевые байты и лексический выход в родительский каталог."""
+    return validate_path_text(raw_path, allow_parent_traversal=False)
