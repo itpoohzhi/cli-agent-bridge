@@ -49,6 +49,7 @@ from core.prompt_prefix_stability import (
     escape_role_delimiters as escape_role_delimiters,
 )
 from core.stream_fsm.repetition_guard import StreamRepetitionGuard
+from core.tool_trailing_semicolon_repair import recover_eof_tool_inner
 from core.tool_mode import (
     DEFAULT_EMULATE_SPEC,
     NormalizerModeSpec,
@@ -1114,7 +1115,16 @@ class ToolCallParser:
             return
         if self._active is not None:
             inner_so_far = self._scanner.unclosed_text() if self._scanner is not None else ""
-            if inner_so_far.strip():
+            open_tag, close_tag = self._active
+            recovered = recover_eof_tool_inner(
+                open_tag + inner_so_far, open_tag, close_tag,
+                enabled=self._json_repair_enabled,
+                parse_fn=lambda text: self._parse_active_inner(text, repair=False),
+                tool_names=self._tool_schemas,
+            )
+            if recovered is not None:
+                self._finish_active_block(recovered, open_tag, close_tag)
+            elif inner_so_far.strip():
                 if self.strict_live:
                     raise LiveParserError("unclosed tool_call block")
                 self._emit(self._active[0] + inner_so_far)
@@ -1916,6 +1926,17 @@ class StreamNormalizer:
             self._buf, self._state, self._tool_buf = rec[1], "text", None
             self._doc += _OPAQUE_BLOCK
             p.flush_recovered_block(rec[0], TOOL_CALL_OPEN, TOOL_CALL_CLOSE)
+            return not self._tail_suppressed
+        recovered = recover_eof_tool_inner(
+            raw, TOOL_CALL_OPEN, TOOL_CALL_CLOSE,
+            enabled=self._post_call_policy.json_repair_enabled and p is not None,
+            parse_fn=lambda text: p._parse_active_inner(text, repair=False) if p is not None else None,
+            tool_names=p._tool_schemas if p is not None else None,
+        )
+        if recovered is not None and p is not None:
+            self._buf, self._state, self._tool_buf = "", "text", None
+            self._doc += _OPAQUE_BLOCK
+            p.flush_recovered_block(recovered, TOOL_CALL_OPEN, TOOL_CALL_CLOSE)
             return not self._tail_suppressed
         if self.strict_live:
             self._post_call_state = _tpcp.PostCallFSM.decide(self._post_call_state, _tpcp.PostCallEvent.UNCLOSED_AT_EOF, self._post_call_ctx()).next_state
