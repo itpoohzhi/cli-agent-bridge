@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from collections.abc import Iterator
-from fnmatch import fnmatchcase
 import os
 import stat
 import sqlite3
@@ -35,17 +34,11 @@ def _setting(name: str, default: int) -> int:
     return int(os.environ.get('BRIDGE_OPERATION_LEDGER_' + name, default))
 
 
-def _route_patterns() -> tuple[str, ...]:
-    raw = os.environ.get('BRIDGE_OPERATION_LEDGER_NO_OPERATION_ID_ATTEMPT_ROUTES', '')
-    return tuple(part.strip() for part in raw.split(',') if part.strip())
-
-
 @dataclass(frozen=True)
 class LedgerConfig:
     default_attempt_cap: int = field(default_factory=lambda: _setting('DEFAULT_ATTEMPT_CAP', DEFAULT_LEDGER_ATTEMPTS))
     hard_attempt_cap: int = field(default_factory=lambda: _setting('HARD_ATTEMPT_CAP', HARD_LEDGER_ATTEMPTS))
     untrusted_attempt_cap: int = field(default_factory=lambda: _setting('UNTRUSTED_ATTEMPT_CAP', 1))
-    no_operation_id_attempt_routes: tuple[str, ...] = field(default_factory=_route_patterns)
     ttl_seconds: int = field(default_factory=lambda: _setting('TTL_SECONDS', 86_400))
     busy_timeout_ms: int = field(default_factory=lambda: _setting('BUSY_TIMEOUT_MS', 5_000))
 
@@ -221,17 +214,9 @@ class DurableOperationLedger:
     def _unavailable() -> AttemptDecision:
         return AttemptDecision(False, 0, 0, OperationState.UNKNOWN, Reason.RETRY_LEDGER_UNAVAILABLE)
 
-    def _route_allows_no_operation_id(self, route_id: str) -> bool:
-        assert self.config is not None
-        return bool(route_id) and any(fnmatchcase(route_id, pattern) for pattern in self.config.no_operation_id_attempt_routes)
-
-    def attempt_cap(self, operation_id: str, options: AttemptOptions, *, route_id: str = '') -> int:
+    def attempt_cap(self, operation_id: str, options: AttemptOptions) -> int:
         assert self.config is not None
         if options.requested_budget == 0 or not options.trusted_caller:
-            return 1
-        # untrusted_attempt_cap is the backward-compatible knob for authenticated
-        # callers without an operation id; unauthenticated callers remain at one.
-        if not operation_id and not self._route_allows_no_operation_id(route_id):
             return 1
         value = options.requested_budget
         if value is not None and (type(value) is not int or value < 0):
@@ -240,14 +225,14 @@ class DurableOperationLedger:
         return min(cap, self.config.hard_attempt_cap if operation_id else self.config.untrusted_attempt_cap)
 
     def begin_attempt(self, operation_id: str, route: str, body_sha256: str,
-                      options: AttemptOptions | None = None, *, route_id: str = '') -> AttemptDecision:
+                      options: AttemptOptions | None = None) -> AttemptDecision:
         options = options or AttemptOptions()
         if options.hash_mismatch:
             return AttemptDecision(False, 0, 0, OperationState.TERMINAL, Reason.UPSTREAM_PERMANENT)
         if not self.available:
             return self._unavailable()
         try:
-            cap = self.attempt_cap(operation_id, options, route_id=route_id)
+            cap = self.attempt_cap(operation_id, options)
             if cap == 0:
                 return AttemptDecision(False, 0, 0, OperationState.NEW, Reason.RETRY_BUDGET_EXHAUSTED)
             with self._transaction() as conn:

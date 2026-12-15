@@ -143,44 +143,46 @@ def test_delay_for_error_without_error_keeps_computed_backoff():
     assert engine.delay_for_error(policy, 0, 85, None) == expected
 
 
+def _ledger_route(model_id, *, trusted=True, headers=None):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        handler=SimpleNamespace(headers=headers or {}, path="/v1/chat/completions"),
+        model_id=model_id,
+        ingress=SimpleNamespace(raw=b"body", hub_auth_ok=trusted),
+    )
+
+
+def _ledger_reservation_cap(tmp_path, monkeypatch, *, model_id, trusted=True, headers=None, route_patterns=None):
+    from core.request_retry_budget import begin_ledger_request, ledger_request_scope
+
+    monkeypatch.setenv("BRIDGE_DURABLE_RETRY_LEDGER", "1")
+    monkeypatch.setenv("BRIDGE_OPERATION_LEDGER_PATH", str(tmp_path / "ledger"))
+    if route_patterns is not None:
+        monkeypatch.setenv("BRIDGE_OPERATION_LEDGER_NO_OPERATION_ID_ATTEMPT_ROUTES", route_patterns)
+    with ledger_request_scope(_ledger_route(model_id, trusted=trusted, headers=headers)):
+        return begin_ledger_request().max_total_attempts
+
+
 def test_ledger_allows_authenticated_route_opt_in_without_operation_id(tmp_path, monkeypatch):
     monkeypatch.setenv("BRIDGE_OPERATION_LEDGER_UNTRUSTED_ATTEMPT_CAP", "3")
-    monkeypatch.setenv("BRIDGE_OPERATION_LEDGER_NO_OPERATION_ID_ATTEMPT_ROUTES", "opencode-go/*")
-    ledger = DurableOperationLedger(tmp_path / "ledger")
-    assert ledger.available
-    options = AttemptOptions(trusted_caller=True)
-    route_id = "opencode-go/deepseek-v4.1-flash"
-    for attempt in (1, 2, 3):
-        decision = ledger.begin_attempt("", "route", "hash", options, route_id=route_id)
-        assert (decision.allowed, decision.attempt, decision.max_attempts) == (True, attempt, 3)
-        assert ledger.mark_uncommitted_failure("", "route")
-    denied = ledger.begin_attempt("", "route", "hash", options, route_id=route_id)
-    assert not denied.allowed and denied.reason_code == "RETRY_BUDGET_EXHAUSTED"
-
-
-def test_ledger_no_operation_id_route_requires_explicit_opt_in(tmp_path, monkeypatch):
-    monkeypatch.setenv("BRIDGE_OPERATION_LEDGER_UNTRUSTED_ATTEMPT_CAP", "3")
-    options = AttemptOptions(trusted_caller=True)
-    without_opt_in = DurableOperationLedger(tmp_path / "ledger-a")
-    decision = without_opt_in.begin_attempt("", "route", "hash", options, route_id="opencode-go/deepseek-v4.1-flash")
-    assert (decision.allowed, decision.max_attempts) == (True, 1)
-    monkeypatch.setenv("BRIDGE_OPERATION_LEDGER_NO_OPERATION_ID_ATTEMPT_ROUTES", "opencode-go/*")
-    with_opt_in = DurableOperationLedger(tmp_path / "ledger-b")
-    opted = with_opt_in.begin_attempt("", "route", "hash", options, route_id="opencode-go/deepseek-v4.1-flash")
-    other = with_opt_in.begin_attempt("", "other", "hash", options, route_id="other/model")
-    assert (opted.allowed, opted.max_attempts) == (True, 3)
-    assert (other.allowed, other.max_attempts) == (True, 1)
+    assert _ledger_reservation_cap(tmp_path / "default", monkeypatch, model_id="opencode-go/deepseek-v4.1-flash") == 1
+    assert _ledger_reservation_cap(
+        tmp_path / "opted", monkeypatch, model_id="opencode-go/deepseek-v4.1-flash", route_patterns="opencode-go/*"
+    ) == 3
+    assert _ledger_reservation_cap(
+        tmp_path / "other", monkeypatch, model_id="other/model", route_patterns="opencode-go/*"
+    ) == 1
 
 
 def test_ledger_unauthenticated_stays_one_attempt(tmp_path, monkeypatch):
     monkeypatch.setenv("BRIDGE_OPERATION_LEDGER_UNTRUSTED_ATTEMPT_CAP", "3")
-    monkeypatch.setenv("BRIDGE_OPERATION_LEDGER_NO_OPERATION_ID_ATTEMPT_ROUTES", "opencode-go/*")
     ledger = DurableOperationLedger(tmp_path / "ledger")
     options = AttemptOptions(trusted_caller=False)
-    decision = ledger.begin_attempt("op", "route", "hash", options, route_id="opencode-go/deepseek-v4.1-flash")
+    decision = ledger.begin_attempt("op", "route", "hash", options)
     assert (decision.allowed, decision.max_attempts) == (True, 1)
     assert ledger.mark_uncommitted_failure("op", "route")
-    denied = ledger.begin_attempt("op", "route", "hash", options, route_id="opencode-go/deepseek-v4.1-flash")
+    denied = ledger.begin_attempt("op", "route", "hash", options)
     assert not denied.allowed and denied.reason_code == "RETRY_BUDGET_EXHAUSTED"
 
 

@@ -11,6 +11,7 @@ from core.runtime_env import NumSpec, parse_number
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
+from fnmatch import fnmatchcase
 from functools import wraps
 from dataclasses import dataclass, replace
 import json
@@ -22,6 +23,11 @@ from core.route_attempts import RouteRefusal
 from core.sse_terminal_contract import TerminalReasonCode
 
 
+
+
+def _no_operation_id_route_allowed(route_id: str) -> bool:
+    raw = os.environ.get('BRIDGE_OPERATION_LEDGER_NO_OPERATION_ID_ATTEMPT_ROUTES', '')
+    return bool(route_id) and any(fnmatchcase(route_id, part.strip()) for part in raw.split(',') if part.strip())
 
 
 def begin_retry_request(runtime: Any, config: RetryBudgetConfig, eligible_routes: int, *, allow_borrow: bool = False) -> RetryReservation:
@@ -64,7 +70,9 @@ class LedgerRetryReservation(RetryReservation):
         self.context, self.route = binding.context, binding.route
         self.route_id = binding.model_id
         self.operation_id = self.context.operation_id or uuid.uuid4().hex
-        cap = self.ledger.attempt_cap(self.context.operation_id, self.context.options, route_id=self.route_id) if self.ledger.available else 0
+        cap = self.ledger.attempt_cap(self.context.operation_id, self.context.options) if self.ledger.available else 0
+        if not self.context.operation_id and self.context.options.trusted_caller and not _no_operation_id_route_allowed(self.route_id):
+            cap = 1
         self._initial_cap = cap
         self.decision = AttemptDecision(True, 0, cap, OperationState.NEW, '')
         self._released = False
@@ -77,7 +85,7 @@ class LedgerRetryReservation(RetryReservation):
         options = self.context.options
         if not self.context.operation_id:
             options = replace(options, requested_budget=self._initial_cap)
-        return self.ledger.begin_attempt(self.operation_id, self.route, self.context.body_sha256, options, route_id=self.route_id)
+        return self.ledger.begin_attempt(self.operation_id, self.route, self.context.body_sha256, options)
 
     @property
     def max_total_attempts(self) -> int:
