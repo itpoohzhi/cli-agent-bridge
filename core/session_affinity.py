@@ -24,6 +24,11 @@ from core.session_plane.zc_env_guard import is_passthrough_canonical_affinity_en
 from core.subbridge_zero_canon import normalize_review_profile
 
 FLAG_STABLE_SESSION = "BRIDGE_STABLE_SESSION_AFFINITY_ENABLED"
+FLAG_CACHE_SERIES_AFFINITY = "BRIDGE_CACHE_SERIES_AFFINITY_ENABLED"
+
+
+def cache_series_affinity_enabled() -> bool:
+    return flag_enabled(FLAG_CACHE_SERIES_AFFINITY)
 _DEFAULT_SALT_PATH = "~/.dsh/state/affinity_salt.bin"
 _SALT: bytes | None = None
 _BUSY_SALT: bytes | None = None
@@ -425,7 +430,11 @@ def _canonical_enabled() -> bool:
 
 
 def _stable_enabled() -> bool:
-    return flag_enabled(FLAG_STABLE_SESSION) or _canonical_enabled()
+    return (
+        flag_enabled(FLAG_STABLE_SESSION)
+        or _canonical_enabled()
+        or cache_series_affinity_enabled()
+    )
 
 
 def _canonical_chat_id(headers: Mapping[str, str]) -> str | None:
@@ -454,12 +463,19 @@ def _identity(
     data: Mapping[str, Any], headers: Mapping[str, str], scope: str = ""
 ) -> Any:
     """Явная сессия и зарегистрированная Responses-цепочка задают диалоговый якорь."""
+    prompt_key = data.get("prompt_cache_key")
+    if (
+        cache_series_affinity_enabled()
+        and isinstance(prompt_key, str)
+        and prompt_key
+    ):
+        return {"key": prompt_key}
+
     if _canonical_enabled():
         chat_id = _canonical_chat_id(headers)
         if chat_id is not None:
             return {"dsh_chat_id": chat_id}
 
-    prompt_key = data.get("prompt_cache_key")
     if isinstance(prompt_key, str) and prompt_key:
         return {"key": prompt_key}
 
@@ -518,7 +534,7 @@ def _scope(data: Mapping[str, Any], headers: Mapping[str, str], namespace: str) 
         _private_fingerprint(headers.get("api-key")),
         headers.get("x-subagent-id"),
     ]
-    if _canonical_enabled():
+    if _canonical_enabled() or cache_series_affinity_enabled():
         # standard и zero-canon на одном chat_id не должны делить affinity.
         parts.append(normalize_review_profile(headers.get("x-review-profile")))
     raw = json.dumps(
