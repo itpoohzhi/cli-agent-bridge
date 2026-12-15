@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator
+import os
 
 import pytest
 
@@ -13,10 +13,12 @@ _AMBIENT_BRIDGE_FLAGS: tuple[str, ...] = (
 )
 
 
-@pytest.fixture(autouse=True)
-def isolate_ambient_bridge_flags() -> Generator[None, None, None]:
-    """Clear inherited host BRIDGE_* flags before each test and restore afterwards."""
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        for name in _AMBIENT_BRIDGE_FLAGS:
-            monkeypatch.delenv(name, raising=False)
-        yield
+def pytest_configure(config: pytest.Config) -> None:
+    """Clear inherited host BRIDGE_* flags once before collection.
+
+    Per-test deletion breaks tests that set these flags at module/class scope
+    and expect them to persist across tests in the session.
+    """
+    del config
+    for name in _AMBIENT_BRIDGE_FLAGS:
+        os.environ.pop(name, None)
