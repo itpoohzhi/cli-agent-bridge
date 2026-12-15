@@ -18,7 +18,7 @@ from core.retry_control import RetrySizing, RetryTokenBucket
 from core.route_attempts import RouteRefusal
 from core.route_cb_guard import get_route_cb
 from core.route_health_policy import RetryBudgetConfig
-from core.routing_contract import RouteSpec
+from core.routing_contract import PreSendTransientError, RouteSpec
 
 
 def _flags(**kwargs):
@@ -242,3 +242,8 @@ def test_429_retry_success_does_not_record_route_failure(dispatch_setup, monkeyp
     dispatch.run_request(route, specs, ports=facade)
     assert attempt.call_count == 2
     assert recorded == []
+
+
+def test_non_route_error_kinds_are_stable():
+    assert failure_kind(PreSendTransientError("connect failed")) == "presend"
+    assert failure_kind(RuntimeError("boom")) == "internal"
