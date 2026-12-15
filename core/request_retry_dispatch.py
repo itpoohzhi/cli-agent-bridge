@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import os
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, fields, replace
 from typing import Any
 
@@ -16,6 +16,7 @@ from core.request_retry_orchestrator import RequestRetryOrchestrator
 from core.request_retry_scope import RequestRetryFlags, RequestRetryScope, _CURRENT
 from core.resilience import ResilienceFlags, RetryPolicy
 from core.retry_control import MAX_TOTAL_ATTEMPTS_LIMIT, RouteCandidate
+from core.retry_policy_engine import make_record_final_failure
 from core.route_attempts import AttemptPhase, RouteAttempt, RouteRefusal
 from core.route_cb import resolve_provider
 from core.route_cb_guard import CBAttemptGuard, acquire_cb_guard, get_route_cb
@@ -198,46 +199,6 @@ def _execute(
         guard.release()
 
 
-def _record_final_failure(
-    route: Any,
-    spec: Any,
-    error: BaseException,
-    ports: Any,
-    route_count: int,
-) -> None:
-    """Record route CB/quota state only after retry rotation is exhausted."""
-    now = time.monotonic()
-    candidate = RouteCandidate(
-        spec.backend,
-        route.model_id,
-        spec.backend,
-        ports._credential_scope(route, spec),
-        f'{route.model_id}:{ports._effort(route)}',
-    )
-    guard = acquire_cb_guard(
-        get_route_cb(ports._RUNTIME),
-        candidate,
-        (resolve_provider(route, spec), route.model_id, spec.backend),
-        now,
-        route_count,
-    )
-    if guard.blocked:
-        guard.release()
-        return
-    try:
-        if isinstance(error, RouteRefusal):
-            guard.record_error(
-                error,
-                route.host,
-                ports._route_failover(route, spec.backend),
-                QuotaRules.from_config(),
-            )
-        else:
-            guard.record_exception(error)
-    finally:
-        guard.release()
-
-
 def _emit_committed_stream_error(route: Any, error: BaseException) -> None:
     if isinstance(error, RouteRefusal):
         view = extract_refusal_error_view(error)
@@ -275,11 +236,7 @@ def _request_scope(route: Any, flags: RequestRetryFlags, ports: Any) -> tuple[Re
     return scope, scope.tools_safe(request) and not bool(pinned)
 
 
-def _build_runtime(
-    setup: _RetrySetup,
-    ports: Any,
-    record_final_failure: Callable[[str, BaseException], None] | None = None,
-) -> tuple[RequestRetryOrchestrator, Any]:
+def _build_runtime(setup: _RetrySetup, ports: Any) -> tuple[RequestRetryOrchestrator, Any]:
     config = setup.config
     reservation = ports._begin_retry_request(
         config,
@@ -294,7 +251,6 @@ def _build_runtime(
         lambda: setup.route.host._client_gone(setup.route.handler.connection),
         tools_safe=setup.tools_safe,
         key_failover=lambda a, b, e: _key_failover(ports, setup.route, a, b, e),
-        record_final_failure=record_final_failure,
     )
     return runtime, reservation
 
@@ -314,13 +270,8 @@ def run_request(
     by_backend = {spec.backend: spec for spec in routes}
     order = tuple(order or by_backend)
     route_count = len(order)
-
-    def record_final(backend: str, error: BaseException) -> None:
-        spec = by_backend.get(backend)
-        if spec is not None:
-            _record_final_failure(route, spec, error, ports, route_count)
-
-    runtime, reservation = _build_runtime(setup, ports, record_final)
+    runtime, reservation = _build_runtime(setup, ports)
+    runtime.record_final_failure = make_record_final_failure(route, by_backend, ports, route_count)
     token = _CURRENT.set(scope)
     route.handler._request_retry_scope = scope
     try:

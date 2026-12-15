@@ -45,8 +45,7 @@ class LedgerConfig:
     def __post_init__(self) -> None:
         if not (1 <= self.default_attempt_cap <= self.hard_attempt_cap <= HARD_LEDGER_ATTEMPTS):
             raise ValueError('invalid ledger attempt caps')
-        if (not (1 <= self.untrusted_attempt_cap <= self.hard_attempt_cap)
-                or self.ttl_seconds < 86_400 or self.busy_timeout_ms < 0):
+        if not (1 <= self.untrusted_attempt_cap <= self.hard_attempt_cap) or self.ttl_seconds < 86_400 or self.busy_timeout_ms < 0:
             raise ValueError('unsafe ledger configuration: TTL must be >= 86400 and cap within hard limit')
 
 
@@ -217,19 +216,13 @@ class DurableOperationLedger:
 
     def attempt_cap(self, operation_id: str, options: AttemptOptions) -> int:
         assert self.config is not None
-        if options.requested_budget == 0:
-            return 1
-        if not options.trusted_caller:
+        if options.requested_budget == 0 or not options.trusted_caller:
             return 1
         value = options.requested_budget
         if value is not None and (type(value) is not int or value < 0):
             return 1
-        cap = value if value is not None else (
-            self.config.default_attempt_cap if operation_id else self.config.untrusted_attempt_cap
-        )
-        if not operation_id:
-            cap = min(cap, self.config.untrusted_attempt_cap)
-        return min(cap, self.config.hard_attempt_cap)
+        cap = value if value is not None else (self.config.default_attempt_cap if operation_id else self.config.untrusted_attempt_cap)
+        return min(cap, self.config.hard_attempt_cap if operation_id else self.config.untrusted_attempt_cap)
 
     def begin_attempt(self, operation_id: str, route: str, body_sha256: str,
                       options: AttemptOptions | None = None) -> AttemptDecision:

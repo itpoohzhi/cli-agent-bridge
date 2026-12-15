@@ -9,11 +9,17 @@ from __future__ import annotations
 
 import math
 import os
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 
+from core.quota_classifier import QuotaRules
 from core.resilience import RetryPolicy
+from core.retry_control import RouteCandidate
+from core.route_attempts import RouteRefusal
+from core.route_cb import resolve_provider
+from core.route_cb_guard import acquire_cb_guard, get_route_cb
 from core.runtime_env import flag_enabled
 
 RETRY_POLICY_FACADE_FLAG: Final[str] = "retry_policy_facade_enabled"
@@ -122,3 +128,57 @@ class RetryPolicyEngine:
 
 def current_retry_policy() -> RetryPolicyEngine:
     return RetryPolicyEngine()
+
+
+def record_final_failure(
+    route: Any,
+    spec: Any,
+    error: BaseException,
+    ports: Any,
+    route_count: int,
+) -> None:
+    """Record route CB/quota state only after retry rotation is exhausted."""
+    now = time.monotonic()
+    candidate = RouteCandidate(
+        spec.backend,
+        route.model_id,
+        spec.backend,
+        ports._credential_scope(route, spec),
+        f"{route.model_id}:{ports._effort(route)}",
+    )
+    guard = acquire_cb_guard(
+        get_route_cb(ports._RUNTIME),
+        candidate,
+        (resolve_provider(route, spec), route.model_id, spec.backend),
+        now,
+        route_count,
+    )
+    if guard.blocked:
+        guard.release()
+        return
+    try:
+        if isinstance(error, RouteRefusal):
+            guard.record_error(
+                error,
+                route.host,
+                ports._route_failover(route, spec.backend),
+                QuotaRules.from_config(),
+            )
+        else:
+            guard.record_exception(error)
+    finally:
+        guard.release()
+
+
+def make_record_final_failure(
+    route: Any,
+    by_backend: Mapping[str, Any],
+    ports: Any,
+    route_count: int,
+) -> Any:
+    def record(backend: str, error: BaseException) -> None:
+        spec = by_backend.get(backend)
+        if spec is not None:
+            record_final_failure(route, spec, error, ports, route_count)
+
+    return record
