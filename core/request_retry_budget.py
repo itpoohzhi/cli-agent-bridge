@@ -63,6 +63,7 @@ class LedgerRetryReservation(RetryReservation):
         self.context, self.route = binding.context, binding.route
         self.operation_id = self.context.operation_id or uuid.uuid4().hex
         cap = self.ledger.attempt_cap(self.context.operation_id, self.context.options) if self.ledger.available else 0
+        self._initial_cap = cap
         self.decision = AttemptDecision(True, 0, cap, OperationState.NEW, '')
         self._released = False
         self.active = False
@@ -71,7 +72,9 @@ class LedgerRetryReservation(RetryReservation):
         self._max_total = max(1, cap)
 
     def _begin(self) -> AttemptDecision:
-        options = replace(self.context.options, trusted_caller=bool(self.context.operation_id) and self.context.options.trusted_caller)
+        options = self.context.options
+        if not self.context.operation_id:
+            options = replace(options, requested_budget=self._initial_cap)
         return self.ledger.begin_attempt(self.operation_id, self.route, self.context.body_sha256, options)
 
     @property
