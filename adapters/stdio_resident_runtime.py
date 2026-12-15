@@ -26,6 +26,7 @@ from core.resident_identity import (
     validate_hmac_secret,
 )
 from core.resident_turn_envelope import ResidentExecutionTrust, ResidentTurnEnvelope, resolve_chat_identity, resolve_exec_cwd, unwrap_resident_trust
+from core.runtime_env import NumSpec, parse_number
 from core.stdio_resident.runtime_types import ResourceLimitError
 from core.stdio_resident.codex_std_home import (
     create_neutral_fallback_cwd,
@@ -33,6 +34,23 @@ from core.stdio_resident.codex_std_home import (
     is_codex_std_neutral_cwd_enabled,
 )
 from core.subbridge_zero_canon import is_zero_canon_profile, normalize_review_profile
+
+# Measured from 7,297 OK Muse requests (max TTFB 294.3s); keeps first-progress strictly
+# below DSH attemptTimeoutMs=420s while remaining far above the unwired 840s default that
+# previously caused 14-26 minute hangs. Configurable; safe fallback below the DSH deadline.
+_MUSE_FIRST_PROGRESS_TIMEOUT_SPEC: NumSpec = NumSpec(
+    ("BRIDGE_MUSE_FIRST_PROGRESS_TIMEOUT_S",), 360.0, 1.0, 420.0
+)
+
+
+def _is_muse_backend(adapter_id: str) -> bool:
+    return adapter_id == "muse" or adapter_id.startswith("muse-") or adapter_id.startswith("muse_")
+
+
+def resolve_muse_first_progress_timeout_s(environ: Mapping[str, str] | None = None) -> float:
+    """Resolve the Muse-scoped first-progress timeout (env-overridable, default 360.0s)."""
+    env = os.environ if environ is None else environ
+    return cast(float, parse_number(env, _MUSE_FIRST_PROGRESS_TIMEOUT_SPEC))
 
 VENDOR_DENIED_ENV_PREFIXES = (
     "DROID_", "FACTORY_", "AWS_", "AZURE_", "CLOUDSDK_", "GRPC_",
@@ -151,6 +169,38 @@ def _validated_tools_and_env(
     return emulate, schemas, tool_choice, images, child_env
 
 
+def _stash_dsh_fallback_anchor_context(data: Mapping[str, Any], identity: ResidentIdentity) -> None:
+    """Carry what the resident commit needs to register the DSH-fallback continuity anchor.
+
+    Registration must happen only after the turn actually completes (the assistant reply is
+    not known yet here), so this just stashes `(principal_hash, model, cwd, messages, chain)`
+    into the mutable `turn_context` dict shared with `extra_turn_context`; see
+    `core.stdio_resident.resident_runtime._commit_terminal` and
+    `core.resident_identity.register_dsh_fallback_post_turn_anchor`.
+    """
+    if identity.degradation_reason not in ("dsh_fallback_minted", "dsh_fallback_bound"):
+        return
+    messages = data.get("messages")
+    if not (isinstance(messages, list) and messages):
+        return
+    turn_context = data.get("turn_context")
+    if not isinstance(turn_context, dict):
+        # Direct DSH openai-completions bodies carry no bridge-internal `turn_context`; create
+        # one in place so `core.exec_profile_resident._resident_context` (which always builds
+        # `extra_turn_context` from `data["turn_context"]`) picks up the stashed anchor below.
+        if not isinstance(data, dict):
+            return
+        turn_context = {}
+        data["turn_context"] = turn_context
+    turn_context["_dsh_fallback_anchor"] = {
+        "principal_hash": identity.principal_hash,
+        "model": data.get("model") if isinstance(data.get("model"), str) else "",
+        "cwd": data.get("cwd") if isinstance(data.get("cwd"), str) else "",
+        "messages": messages,
+        "chain": identity.conversation_id,
+    }
+
+
 def _resolve_identity_for_chat(data: Mapping[str, Any], secret: bytes, trust: ResidentTrustConfig) -> ResidentIdentity:
     return resolve_chat_identity(data, secret, trust)
 
@@ -186,6 +236,7 @@ def build_resident_envelope_from_chat(
     raw_ctx = _pick(_as_mapping(data.get("turn_context")), {})
     review_profile = normalize_review_profile(_text(data.get("review_profile"), ""))
     identity = _resolve_identity_for_chat(data, secret, trust)
+    _stash_dsh_fallback_anchor_context(data, identity)
     _, exec_plan, _, _ = unwrap_resident_trust(trust.trusted_identity)
     cwd = resolve_exec_cwd(exec_plan, lambda: _resolve_default_cwd(
         adapter_id,
@@ -218,6 +269,9 @@ def build_resident_envelope_from_chat(
 
 def build_turn_request_from_ctx(adapter_id: str, ctx: TurnContext, profile: str) -> dict[str, Any]:
     chat_id = next((v for v in (ctx.conversation_id, ctx.turn_id, ctx.rid) if v), "default")
+    turn_context: dict[str, Any] = {"model": ctx.model, "effort": ctx.effort, "review_profile": profile, "rpc": ctx.rpc}
+    if _is_muse_backend(adapter_id):
+        turn_context["first_progress_timeout_s"] = resolve_muse_first_progress_timeout_s()
     return {
         "chat_id": chat_id,
         "backend_id": adapter_id,
@@ -243,7 +297,7 @@ def build_turn_request_from_ctx(adapter_id: str, ctx: TurnContext, profile: str)
         "native_payload": getattr(ctx, "native_payload", None) if getattr(ctx, "native_payload", None) else get_current_native_payload(),
         "force_ephemeral": ctx.conversation_ephemeral,
         "review_profile": profile,
-        "turn_context": {"model": ctx.model, "effort": ctx.effort, "review_profile": profile, "rpc": ctx.rpc},
+        "turn_context": turn_context,
     }
 
 

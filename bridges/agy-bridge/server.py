@@ -2065,12 +2065,12 @@ def _image_gate_universal(model_id: str, effort: str | None) -> ImageReject | No
 # [Refactored] Media normalization moved to agy_runtime.media_normalizer
 
 
-def _messages_to_stripped_prompt(messages: object, reserve_bytes: int = 0, *, sort_keys: bool = False) -> str:
+def _messages_to_stripped_prompt(messages: object, reserve_bytes: int = 0, *, sort_keys: bool = False, tool_emulation: bool = False) -> str:
     """Промпт всей истории без media: нет `[image N]`, `[attachments]`, путей и payload."""
     return _messages_to_prompt(
         cast("list[object]", _strip_media_from_messages(messages)),
         reserve_bytes=reserve_bytes,
-        sort_keys=sort_keys,
+        sort_keys=sort_keys, tool_emulation=tool_emulation,
     )
 
 
@@ -2500,7 +2500,7 @@ def _messages_to_prompt(
     img_start: int = 0,
     reserve_bytes: int = 0,
     *,
-    sort_keys: bool = False,
+    sort_keys: bool = False, tool_emulation: bool = False,
 ) -> str:
     """Собрать промпт хода (legacy head-pruning/компакция либо lossless без обрезки по флагу)."""
     deps = PromptRenderDeps(
@@ -2509,7 +2509,7 @@ def _messages_to_prompt(
         lambda: _new_flag("truncation_notice_enabled"), _NOTICE_POLICY, DYNAMIC_CONFIG_PATH,
     )
     return render_messages_prompt(
-        messages, deps, images=images, img_start=img_start, reserve_bytes=reserve_bytes, sort_keys=sort_keys
+        messages, deps, images=images, img_start=img_start, reserve_bytes=reserve_bytes, sort_keys=sort_keys, tool_emulation=tool_emulation
     )
 
 
@@ -2918,7 +2918,7 @@ def _resumed_turn_prompt(
     images: list[dict[str, object]] | None = None,
     reserve_bytes: int = 0,
     *,
-    sort_keys: bool = False,
+    sort_keys: bool = False, tool_emulation: bool = False,
 ) -> tuple[str, bool]:
     """`(промпт, есть_вложения)`: признак вложений берётся из структуры `images`, не из текста."""
     last_asst = -1
@@ -2936,10 +2936,10 @@ def _resumed_turn_prompt(
             for img in (images or [])
             if cast(int, img.get("msg_index", 0)) > last_asst
         ]
-        prompt = _messages_to_prompt(new_msgs, delta, skipped, reserve_bytes, sort_keys=sort_keys)
+        prompt = _messages_to_prompt(new_msgs, delta, skipped, reserve_bytes, sort_keys=sort_keys, tool_emulation=tool_emulation)
         if prompt:
             return prompt, bool(delta)
-    return _messages_to_prompt(messages, images, reserve_bytes=reserve_bytes, sort_keys=sort_keys), bool(
+    return _messages_to_prompt(messages, images, reserve_bytes=reserve_bytes, sort_keys=sort_keys, tool_emulation=tool_emulation), bool(
         images
     )
 
@@ -2965,10 +2965,13 @@ def _resolve_chat_context(
     profile = review_profile if review_profile is not None else zero_canon_profile.resolve_turn_plan(headers, DYNAMIC_CONFIG_PATH).profile_tag
     result: tuple[str, bool, str] = ("", True, "")
     if not any((chat.invalid, subagent_invalid)):
-        use_cont = all((not chat.value, not has_cwd, isinstance(req, dict), bool(req.get("tools")) if isinstance(req, dict) else False, _new_flag("session_continuity_enabled")))
+        use_cont = all((not chat.value, isinstance(req, dict), _new_flag("session_continuity_enabled")))
         if use_cont:
             if isinstance(req, dict):
                 scope = slot_and_session.continuity_scope(req.get("model"), subagent_id, review_profile=profile)
+                from core.session_affinity import principal_fingerprint
+                principal_hash = principal_fingerprint(headers or {})
+                scope += json.dumps([str(cwd).strip() if has_cwd else "", principal_hash], separators=(",", ":"))
                 result = (_CONTINUITY.resolve(req.get("messages"), scope), False, scope)
         else:
             result = (slot_and_session.combine_chat_and_subagent(chat.value, subagent_id, review_profile=profile), False, "")
@@ -4306,6 +4309,8 @@ class _TranscriptTail(InterruptionTailState):
         self.probe_gen: int | None = self.plan.probe_gen
         self.cid: str = ""
         self.seen: dict[int, _StepState] = {}
+        self.last_step_idx: int | None = None
+        self._activity_records: dict[str, str] = {}
         self.poll_watermark: int = self.plan.base_idx
         self.sqlite_active: bool = self.plan.mode in ("LIVE", "SHADOW")
         self.bucket: _PollBucket = _PollBucket()
@@ -4494,7 +4499,6 @@ class _TranscriptTail(InterruptionTailState):
         self._in_rewrite = rewritten
         if chunk and not rewritten:
             self._last_byte_at = time.monotonic()
-            self._note_activity()
         while b"\n" in self._buf:
             line, self._buf = self._buf.split(b"\n", 1)
             self._offset += len(line) + 1
@@ -4610,8 +4614,14 @@ class _TranscriptTail(InterruptionTailState):
         if idx is not None and idx < self.base_idx:
             return  # история прошлых ходов
         _TURN_RESILIENCE.observe_record(self, rec, idx)
-        if self._in_rewrite:
-            self._note_activity()
+        if idx is not None and rtype in ("PLANNER_RESPONSE", "ERROR_MESSAGE", "END_TURN", "TURN_COMPLETE"):
+            if self.last_step_idx is None or idx > self.last_step_idx:
+                self.last_step_idx = idx
+                self._activity_records.clear()
+            digest = hashlib.sha256(line).hexdigest()
+            if idx == self.last_step_idx and self._activity_records.get(rtype) != digest:
+                self._activity_records[rtype] = digest
+                self._note_activity()
         if rtype in ("END_TURN", "TURN_COMPLETE"):
             self.end_marker = True
             return
@@ -4643,6 +4653,9 @@ class _TranscriptTail(InterruptionTailState):
     def _emit_planner_content(self, rec: dict[str, object], idx: int | None) -> None:
         """Передать проверенный planner-контент с прежней изоляцией преамбул."""
         content = rec.get("content")
+        if isinstance(content, str) and getattr(getattr(self, "run_ref", None), "_lossless_chunked", False):
+            from core.ack_chunk_filter import filter_ack_chunk_reasoning
+            content = filter_ack_chunk_reasoning(content)
         emit_content = self.emit_content
         has_tools = bool(rec.get("tool_calls"))
         self._plain_final = not has_tools and isinstance(content, str) and bool(content.strip())
@@ -4944,6 +4957,7 @@ class _TranscriptTail(InterruptionTailState):
         )
         if self.stop_event.is_set():
             return
+        self._note_activity()
         state.blob_len, state.blob_sha = len(data), digest
         first_gen = state.observed_len == 0 and bool(text)
         state.observed_len = len(text)
@@ -5454,6 +5468,7 @@ class Run:
         subagent_role: str = "",
         user_agent: str = "",
         client_ip: str = "",
+        cli_effort_override: tuple[str, ...] | None = None,
     ):
         launcher = _launcher()
         WORKSPACE.mkdir(parents=True, exist_ok=True)
@@ -5482,7 +5497,7 @@ class Run:
         cmd = [
             launcher, "--input-format", "stream-json", "--output-format", "stream-json",
             *(["--dangerously-skip-permissions"] if launch_dec.skip_permissions else []),
-            "--mode", cli_mode, "--model", model, *effort_cli_args(_effort_cap.cli_effort(FLEET["models"].get(model), effort)),
+            "--mode", cli_mode, "--model", model, *(cli_effort_override if cli_effort_override is not None else effort_cli_args(_effort_cap.cli_effort(FLEET["models"].get(model), effort))),
             "--print-timeout=" + _format_print_timeout(PRINT_TIMEOUT),
             *_build_turn_cli_flags(cli_mode, zero_canon=zero_canon),
         ]
@@ -5613,11 +5628,12 @@ class Run:
         )
         if policy is not None:
             self._tail.deadline_s = policy.effective_max_timeout_s + 60.0
-        if self.run_cid:
+        if self.run_cid and not getattr(self, "_lossless_chunked", False):
             self._tail.bind(self.run_cid)
         # Сначала запускаем поток чтения транскрипта: в persistent-режиме _pump может
         # завершить ход за доли миллисекунды и вызвать _join_source до возврата из __init__.
-        self._tail.start()
+        if not getattr(self, "_lossless_chunked", False):
+            self._tail.start()
         threading.Thread(target=self._feed_stdin, daemon=True).start()
         if self._persistent_lease is None:
             threading.Thread(target=self._drain_stderr, daemon=True).start()
@@ -5677,6 +5693,23 @@ class Run:
         elif log_cap:
             _log(f"reasoning-cap cid={cid8} bytes={total}")
         return False
+
+    def _on_phase_a_complete(self) -> None:
+        """Exclude acknowledged buffer turns before starting the final-turn tail."""
+        tail = self._tail
+        cid = str(getattr(self, "_phase_a_cid", "") or self.run_cid)
+        if not cid:
+            raise RuntimeError("lossless_phase_a_missing_conversation")
+        path = _select_transcript_path(cid, brain_dir=tail._brain_dir)
+        anchor = _transcript_anchor(cid, path, brain_dir=tail._brain_dir)
+        db = _db_path_for(cid, conv_dir=tail._conv_dir)
+        db_max, _ = _sqlite_max_idx(db) if db is not None else (-1, None)
+        if anchor is None or db_max is None:
+            raise RuntimeError("lossless_phase_a_anchor_unavailable")
+        tail.base_idx = tail.poll_watermark = max(anchor[0], db_max) + 1
+        tail._offset = anchor[1]
+        tail.bind(cid)
+        tail.start()
 
     def _close_and_put_done(self, kind: str, payload: object) -> None:
         """Атомарно закрыть выдачу мышления и поставить терминальное событие (один раз)."""
@@ -6564,6 +6597,9 @@ class Handler(BaseHTTPRequestHandler):
                         return dict(state("done", 0), tool_turn_stop=dec.tool_turn_stop, tool_turn_clean_eof=dec.tool_turn_clean_eof)
             now = time.monotonic()
             if (scope := sse_body_runner.activity_runtime.execute_scope(self, run, policy, deadline, last_wd_check)) and (activity := scope[1]) is not None and ((policy := scope[0]) or True) and (deadline := scope[2]) and (last_wd_check := scope[3]) and now >= activity.current_deadline() and (snapshot := activity.check_expired(now)): return finish("timeout", 124, "retry_budget_exhausted", snapshot.timeout_limit_s)  # noqa: E701
+            reasoning_only_max_s = _lsc.read_float_setting("reasoning_only_max_s", "AGY_BRIDGE_REASONING_ONLY_MAX_S", 0.0, (0.0, float("inf")), config_path=DYNAMIC_CONFIG_PATH)
+            if (reasoning_only_max_s > 0 and (reasoning_at := getattr(run, "first_reasoning_at", None)) is not None and getattr(run, "first_content_at", None) is None and tool_events == 0 and now - reasoning_at >= reasoning_only_max_s):
+                return dict(finish("timeout", 124, "reasoning stall", reasoning_only_max_s), timeout_phase="reasoning_stall")
             ext = policy is not None and _new_flag("extended_timeout_enabled")
             if ext:
                 cap = policy.effective_max_timeout_s
@@ -6754,7 +6790,7 @@ class Handler(BaseHTTPRequestHandler):
         def _select_tx(cid: str) -> Path | None:
             return _select_transcript_path(cid, brain_dir=getattr(getattr(run, "_tail", None), "_brain_dir", None))
         snap = prepare_step_usage_snapshot(
-            out, run, snap, (_EMPTY_USAGE_SNAPSHOT, _CID_RE, _select_tx, _UsageSnapshot))
+            out, run, snap, (_EMPTY_USAGE_SNAPSHOT, _CID_RE, _select_tx, _UsageSnapshot), min_step_index=getattr(getattr(run, "_tail", None), "base_idx", 0))
         out["usage_resolved"] = _resolve_step_usage(out, snap, _model_context_window(model), bool(getattr(run, "run_cid", "")))
 
     def _log_done(self, model: str, out: dict[str, object], t0: float, tag: str) -> None:
@@ -7036,6 +7072,7 @@ class Handler(BaseHTTPRequestHandler):
                         subagent_role=str(ctx.get("subagent_role") or ""),
                         user_agent=str(ctx.get("user_agent") or ""),
                         client_ip=str(ctx.get("client_ip") or ""),
+                        **({"cli_effort_override": ctx["cli_effort_override"]} if ctx.get("cli_effort_override") is not None else {}),
                     )
                     self._metric_run = run
                     is_persistent = bool(getattr(run, "_persistent_mode", False))
@@ -7158,6 +7195,7 @@ class Handler(BaseHTTPRequestHandler):
                         requested_source=str(ctx.get("effort_source") or ""),
                     )
                     effort, ctx["effort"], ctx["effort_source"], effort_fallback_used = "off", "off", "effort_reject_fallback", True
+                    ctx["cli_effort_override"] = ()
                     _tel = ctx["effort_telemetry"]
                     _log(
                         f"effort-reject fallback retry without --effort "
@@ -7523,6 +7561,7 @@ class Handler(BaseHTTPRequestHandler):
             ar = _ant_rt.resolve_anthropic_turn(
                 model_id, req.get("reasoning_effort"), _ANTHROPIC_PROBE
             )
+            preflight_adm = None
             extra_env: dict[str, str] = {}
             if not ar.bypass:
                 if not ar.available:
@@ -7559,10 +7598,12 @@ class Handler(BaseHTTPRequestHandler):
                         err_msg = preflight_adm.reason or "model unavailable in live catalog"
                         self._reject(status_code, err_type, err_msg, model_id, model_len)
                         return
-                effort, effort_source, effort_err = _effort_cap.apply_request_effort(
-                    req, model_id, model_meta, DYNAMIC_CONFIG_PATH)
-                if effort_err:
-                    return self._send(400, {"error": effort_err})
+                if preflight_adm is not None:
+                    effort, effort_source = preflight_adm.effective_effort, preflight_adm.effort_source
+                else:
+                    effort, effort_source, effort_err = _effort_cap.apply_request_effort(req, model_id, model_meta, DYNAMIC_CONFIG_PATH)
+                    if effort_err:
+                        return self._send(400, {"error": effort_err})
             if "reasoning" in req and req.get("reasoning") is not None:
                 self._reject(
                     400,
@@ -7605,7 +7646,7 @@ class Handler(BaseHTTPRequestHandler):
                 render_messages = _universal_render_messages(messages)
                 image_parts, other_media = _media_part_counts(messages)
                 stripped_base = LazyPromptMaterializer(
-                    lambda: _messages_to_stripped_prompt(messages, reserve, sort_keys=sort_keys)
+                    lambda: _messages_to_stripped_prompt(messages, reserve, sort_keys=sort_keys, tool_emulation=emulate_tools)
                 )
                 if image_parts or other_media:
                     if not _is_image_input_enabled():
@@ -7682,7 +7723,7 @@ class Handler(BaseHTTPRequestHandler):
             full_attached = all((bool(images), not force_cold))
             full_mat, stripped_mat = _lsc.build_lazy_prompt_pair(
                 stripped_base,
-                lambda: _messages_to_prompt(render_messages, images, reserve_bytes=reserve, sort_keys=sort_keys),
+                lambda: _messages_to_prompt(render_messages, images, reserve_bytes=reserve, sort_keys=sort_keys, tool_emulation=emulate_tools),
                 _wrap_proto,
                 (any((force_cold, not images)), full_attached),
             )
@@ -7738,7 +7779,7 @@ class Handler(BaseHTTPRequestHandler):
                         chat_id,
                         review_profile=zc_plan.profile_tag,
                     )
-                    if tools_count > 0 and isolation_enabled and not cwd_invalid
+                    if isolation_enabled and not cwd_invalid and (tools_count > 0 or bool(continuity_scope))
                     else None
                 )
                 if chat_id_invalid:
@@ -7749,7 +7790,7 @@ class Handler(BaseHTTPRequestHandler):
                 if sess_key is not None and not _session_key_valid(sess_key):
                     sess_key = None
                 use_session_store = (
-                    tools_count > 0 and sess_key is not None and isolation_enabled
+                    sess_key is not None and isolation_enabled
                 )
                 if cid_clean:
                     is_owned = False
@@ -7776,7 +7817,7 @@ class Handler(BaseHTTPRequestHandler):
                         conversation_id, is_resumed = use_cid, True
             if is_resumed:
                 stored_fp = "" if explicit_state.handled else _session_tools_fp(cast(tuple, sess_key))
-                prompt, resumed_attached = _resumed_turn_prompt(render_messages, images, reserve, sort_keys=sort_keys)
+                prompt, resumed_attached = _resumed_turn_prompt(render_messages, images, reserve, sort_keys=sort_keys, tool_emulation=emulate_tools)
                 tools_fp = "" if explicit_state.handled else (_RESUMED_TOOLS.compute_tools_fingerprint(tools, tool_choice, has_attachments=resumed_attached, attachment_tool=_attachment_tool() if resumed_attached else None) if emulate_tools else "")
                 compact_tools = _lcc.compact_tools_decision(CompactToolsQuery(is_resumed=is_resumed, explicit_path=explicit_state.handled, emulate_tools=emulate_tools, compact_enabled=_new_flag("resumed_compact_tools_enabled", True), stored_fp=stored_fp, stored_cid=_session_cid(cast(tuple, sess_key)), run_cid=conversation_id, tools=tools, tool_choice=tool_choice, has_attachments=resumed_attached, attachment_tool=_attachment_tool() if resumed_attached else None), config_path=DYNAMIC_CONFIG_PATH)
                 names = sorted(build_tool_schemas(tools)) if sort_keys else list(build_tool_schemas(tools))
@@ -7818,6 +7859,7 @@ class Handler(BaseHTTPRequestHandler):
                 "model_len": model_len,
                 "effort": effort,
                 "effort_source": effort_source,
+                "cli_effort_override": preflight_adm.cli_effort_args if preflight_adm is not None else None,
                 "effort_telemetry": _effort_cap.ingress_telemetry(req.get("reasoning_effort"), FLEET["models"][model_id], effort, effort_source),
                 "extra_env": extra_env,
                 "prompt": prompt,

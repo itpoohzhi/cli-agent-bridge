@@ -129,6 +129,11 @@ def _active_orphan_tool_close(ctx: PostCallContext) -> PostCallDecision:
 
 
 def _active_orphan_reasoning_close(ctx: PostCallContext) -> PostCallDecision:
+    if not ctx.has_open_block:
+        if ctx.cutoff_enabled and ctx.calls_count >= 1:
+            return _SUPPRESSED_CUTOFF
+        if ctx.calls_count == 0:
+            return _ACTIVE_CONTINUE
     return _FAILED_PARSE if ctx.strict_live else _ACTIVE_CONTINUE
 
 

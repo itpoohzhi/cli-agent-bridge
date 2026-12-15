@@ -2,6 +2,7 @@
 from __future__ import annotations
 import hmac
 import json
+import logging
 import threading
 import time
 from collections.abc import Callable, Generator, Mapping
@@ -12,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar, cast, final, override
 from core.stdio_resident.mcp_tool_capture import McpToolCaptureSession, McpToolCaptureSpec
 from core.stdio_resident.turn_binding import ScopedCancelBinding, TurnBindingError, TurnBindingReceipt, mint_lease_token
+logger = logging.getLogger(__name__)
 CancelBuilder = Callable[[Mapping[str, object]], bytes | None]
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +142,10 @@ class _McpHandler(BaseHTTPRequestHandler):
                 self.owner.captured_event.set()
                 _ = self.owner.wait_for_release()
             self._write(resp.http_status) if resp.body is None else self._json(resp.http_status, cast(Mapping[str, object], resp.body))
+        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+            # Client closed its loopback connection (e.g. after turn/cancel): not an error.
+            self.close_connection = True
+            logger.debug("mcp_loopback_client_disconnected: %s", type(exc).__name__)
         finally:
             self.owner.end_request()
 

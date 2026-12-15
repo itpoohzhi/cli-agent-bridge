@@ -44,6 +44,7 @@ class SlotBinding:
 
     turns: int = 0
     bound_cid: str = ""
+    last_step_idx: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.turns) is not int or self.turns < 0:
@@ -51,9 +52,9 @@ class SlotBinding:
         if type(self.bound_cid) is not str:
             raise ValueError("bound_cid must be str")
 
-    def after_turn(self, cid: str) -> SlotBinding:
+    def after_turn(self, cid: str, last_step_idx: int | None = None) -> SlotBinding:
         """Чистый переход после хода: +1 ход и актуальный cid владельца."""
-        return SlotBinding(turns=self.turns + 1, bound_cid=cid)
+        return SlotBinding(turns=self.turns + 1, bound_cid=cid, last_step_idx=last_step_idx)
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +87,9 @@ def decide_slot_reuse(probe: ReuseProbe, binding: SlotBinding | None) -> SlotReu
     переиспользуется без проверки cid и якоря. Новый слот (reused=False)
     всегда FRESH; binding=None трактуется как пустая привязка (fail-closed).
     """
+    if (probe.reused and binding is not None and binding.last_step_idx is not None
+            and probe.resume_base_idx > 0 and probe.resume_base_idx != binding.last_step_idx + 1):
+        return SlotReuseVerdict.ROTATE_MISMATCH
     if not probe.strict:
         return SlotReuseVerdict.REUSE if probe.reused else SlotReuseVerdict.FRESH
     if not probe.reused:

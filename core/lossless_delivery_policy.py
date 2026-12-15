@@ -55,6 +55,7 @@ class DeliveryHooks:
     on_line: Callable[[str], None] | None = None
     on_snapshot: Callable[[object], None] | None = None
     salt: bytes | None = None
+    on_phase_a_complete: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +67,7 @@ class ChunkDeliveryOptions:
     log_fn: Callable[[str], None]
     epoch: int = 1
     hooks: DeliveryHooks | None = None
+    sqlite_progress_probe: Callable[[], float | None] | None = None
 
 
 def parse_ack_event(

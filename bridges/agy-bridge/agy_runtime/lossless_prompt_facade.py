@@ -108,6 +108,7 @@ def render_messages_prompt(
     img_start: int = 0,
     reserve_bytes: int = 0,
     sort_keys: bool = False,
+    tool_emulation: bool = False,
 ) -> str:
     """Render full turn prompt; in lossless mode never silently compacts/truncates."""
     counter, img_counter = [0], [img_start]
@@ -124,7 +125,7 @@ def render_messages_prompt(
 
     limits = read_agy_lossless_limits(deps.config_path)
     if limits.lossless_enabled:
-        decision = evaluate_delivery_gate(text, limits, framing_enabled=is_chunk_framing_enabled())
+        decision = evaluate_delivery_gate(text, limits, framing_enabled=is_chunk_framing_enabled(), tool_emulation=tool_emulation)
         if decision.action is GateAction.REJECT and decision.receipt is not None:
             raise LosslessRejectionError(decision.receipt)
         deps.record_lossless()
@@ -238,6 +239,8 @@ def feed_run_stdin_or_lossless(run: Any, legacy_feed_fn: Callable[[Any], None]) 
         except Exception as exc:
             res = finalize_delivery_exception(run, exc)
         finally:
+            if res is not None and res.stderr_tail and isinstance(getattr(run, "err_box", None), list):
+                run.err_box.append(res.stderr_tail)
             channel.publish(res, run=run)
 
 

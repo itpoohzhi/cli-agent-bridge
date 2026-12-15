@@ -21,7 +21,7 @@ from agy_runtime.loss_receipt_context import usage_chunk_due
 from core.stream_resilience_policy import can_safely_replay_turn, is_present, is_uncommitted_step
 from core.stream_resilience_runtime import MidstreamReplayOrchestrator
 from core.runtime_env import flag_enabled
-from core.sse_terminal_contract import terminal_contract_enabled
+from core.sse_terminal_contract import terminal_contract_enabled, TerminalErrorRecord, TerminalReasonCode, EmissionState, CommitState, format_terminal_error_sse
 from agy_runtime.stream_delivery_fsm import DeliveryEvent, DeliveryEventKind, DeliveryPhase, TurnSummaryMetrics, can_retry_after_failure, canonical_trace_key, format_turn_summary, initial_delivery_state, is_precommit_hold_exceeded, mark_sent, next_retry_epoch, step_delivery
 _attempt_scope = threading.local()
 def current_attempt_index() -> int:
@@ -350,11 +350,9 @@ class _SseBodyRunner:
             _ = finalize_deferred_explicit_turn(s.ctx.get("explicit_adapter"), s.ctx.get("explicit_state"), out, tool_turn=s.tool_turn, err=err if is_present(err) and bool(err) else (None if proceed else "aborted"), commit_act=str(s.ctx.get("explicit_commit_act") or "abort") if proceed else "abort", cid_re=s.ctx.get("explicit_cid_re") or s.ctx.get("cid_re"))
         if not is_present(err) and proceed and callable(reg := s.ctx.get("register_post_turn")):
             reg(out)
-        from core.continuity_index_adapter import honest_termination_v2_enabled
-        if honest_termination_v2_enabled() and getattr(self.delivery_fsm, 'wire_committed', False) and not proceed:
-            payload = err if is_present(err) and bool(err) else {'error': 'honest_stream_termination', 'reason': 'proceed_false_after_http200'}
-            _ = self.s.emit(self.s.error_chunk(payload, self.error_usage(out)))
-            _ = self.s.emit('data: [DONE]\n\n')
+        if (s.ctx.get("stream_committed") or self.delivery_fsm.wire_committed) and not proceed and not (self.cancelled() or s.disconnected):
+            record = TerminalErrorRecord(reason_code=TerminalReasonCode.UPSTREAM_EOF, emission_state=EmissionState.CONTENT if out.get("text") else EmissionState.REASONING if out.get("reasoning") else EmissionState.NONE, commit_state=CommitState.PUBLISHED, req_id=str(s.ctx.get("req_id") or ""))
+            _ = s.emit(format_terminal_error_sse(record))
         if proceed:
             self._finish_response(out, err, reason)
     def _finish_response(self, out: dict[str, Any], err: Any, reason: str) -> None:

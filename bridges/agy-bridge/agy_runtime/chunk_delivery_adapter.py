@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass, replace
 from typing import Any
 
+from core.stdio_resident.child_diagnostics import BoundedStderrCollector, parse_child_diagnostics_config
 from core.lossless_ack_policy import ack_sliding_enabled
 from core.lossless_chunk_framing import (
     framing_nonce_for_text,
@@ -69,6 +70,7 @@ class ChunkDeliveryResult:
     had_progress: bool = False
     idle_window_s: float | None = None
     sliding_resets: int = 0
+    stderr_tail: str = ""
 
 
 @dataclass(frozen=True)
@@ -133,12 +135,26 @@ def _apply_failure_effects(
     return http_status
 
 
+def _stdin_failure_stderr(ctx: _DeliveryContext, reason: str) -> str:
+    """Capture available stderr without waiting on a live child or leaking secrets."""
+    if reason != "stdin_write_failed" or ctx.proc.stderr is None:
+        return ""
+    cfg = parse_child_diagnostics_config(os.environ)
+    collector = BoundedStderrCollector(cfg.max_stderr_bytes, max_lines=cfg.max_stderr_lines)
+    try:
+        _ = collector.drain_nonblocking(ctx.proc.stderr.fileno())
+    except (OSError, ValueError):
+        return ""
+    return collector.snapshot_redacted((ctx.raw_bytes.decode("utf-8", "replace"),)).strip()
+
+
 def _finalize_failure(
     ctx: _DeliveryContext, snap: SessionSnapshot, event: SessionEvent
 ) -> ChunkDeliveryResult:
     """Step FSM on failure event, apply teardown effects, and build receipt."""
     snap, effects = _fsm_step(snap, event, ctx.options)
     reason = event.reason
+    stderr_tail = _stdin_failure_stderr(ctx, reason)
     http_status = _apply_failure_effects(ctx, effects, reason)
     salt = ctx.options.hooks.salt if ctx.options.hooks else None
     receipt = build_loss_receipt(
@@ -152,7 +168,8 @@ def _finalize_failure(
         salt=salt,
     )
     return _result(
-        ctx, snap, ok=False, http_status=http_status, receipt=receipt, reason=reason
+        ctx, snap, ok=False, http_status=http_status, receipt=receipt, reason=reason,
+        stderr_tail=stderr_tail,
     )
 
 
@@ -232,6 +249,8 @@ def _execute_delivery(
         stuck = _io_err(opts.epoch, idx, "ack_reader_stuck")
         err = _finalize_failure(run_ctx, snap, stuck)
     if not err:
+        if opts.hooks and opts.hooks.on_phase_a_complete:
+            opts.hooks.on_phase_a_complete()
         snap, err = _write_frame(run_ctx, snap, frames[-1])
     res = err if err else _result(run_ctx, snap, ok=True)
     return res

@@ -18,7 +18,7 @@ class EffortRequestError(ValueError):
     status_code = 400
 
     def __init__(self, value: object, allowed: tuple[str, ...], *, code: str = "unsupported_reasoning_effort") -> None:
-        self.detail = {
+        self.detail: dict[str, object] = {
             "type": code,
             "message": (f"Model {value!r} is not in the active catalog" if code == "model_not_in_catalog"
                         else f"Unsupported reasoning_effort {value!r}; allowed: {allowed}"),
@@ -61,7 +61,7 @@ def cli_effort(item: Mapping[str, object] | None, logical_effort: str) -> str:
 
 
 def effort_cli_args(effort: str) -> list[str]:
-    return [] if effort == "off" else ["--effort", effort]
+    return [] if not effort.strip() or effort.strip() == "off" else ["--effort", effort.strip()]
 
 
 def resolve_request(raw_effort: object, model_item: Mapping[str, object]) -> EffortOutcome:

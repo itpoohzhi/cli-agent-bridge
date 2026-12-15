@@ -382,7 +382,7 @@ def test_live_catalog_preflight_blocks_retired_model_and_falls_back_on_probe_err
     scope = CatalogScope(
         execution_kind="host",
         slot_id=None,
-        binary_fingerprint="55432efe2bd326182fcdba1d7492a31e2e5b10ce8282beee6e3951e25131ffd3",
+        binary_fingerprint="e130e3cffb6889ae5ecde7e156f88d1cad228d453c9ee1992970f64865998dd8",
         config_generation="gen-1",
     )
     live_stdout = "\n".join(
@@ -449,13 +449,13 @@ def test_live_catalog_preflight_blocks_retired_model_and_falls_back_on_probe_err
 # --- 5. Catalog 1.5.27 parity + passthrough effort clamp headers ---
 
 
-def test_agy_and_root_catalogs_match_1_5_27_and_reject_retired_and_carbon_off() -> None:
+def test_agy_and_root_catalogs_match_1_5_31_and_reject_retired_and_carbon_off() -> None:
     agy_fleet = json.loads((BRIDGE_DIR / "fleet.json").read_text(encoding="utf-8"))
     tech = agy_fleet["technical_ref"]
-    assert tech["agy_version"] == "1.5.27"
+    assert tech["agy_version"] == "1.5.31"
     assert (
         tech["agy_binary_sha256"]
-        == "55432efe2bd326182fcdba1d7492a31e2e5b10ce8282beee6e3951e25131ffd3"
+        == "e130e3cffb6889ae5ecde7e156f88d1cad228d453c9ee1992970f64865998dd8"
     )
     agy_by_id = {m["id"]: m for m in agy_fleet["models"]}
     for retired in (

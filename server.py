@@ -91,7 +91,7 @@ from tools.receipt_schema import (  # noqa: E402,F401
 )
 from core import exec_profile_host  # noqa: E402
 from core.fleet_model_validation import IMPLEMENTED_METHODS as IMPLEMENTED_METHODS  # noqa: E402
-from core.sq_cache_lock import LockedCacheMirror  # noqa: E402
+from core.sq_cache_lock import LockedCacheMirror, is_owned_record  # noqa: E402
 from core.sq_composition import get_runtime as get_sq_runtime  # noqa: E402
 from core import canon_seen_guard as _canon_guard  # noqa: E402
 from core.canon_seen_guard import CanonPersistCfg, CanonPersistError  # noqa: E402
@@ -1562,7 +1562,10 @@ class QuotaCircuitBreakerCache:
             now = time.time()
             if isinstance(data, dict):
                 for model, entry in data.items():
-                    if isinstance(entry, dict):
+                    # Sliding Quarantine owns its own tombstones/entries in this same cache file
+                    # (`mirror_boot_id` present, or `reason` in sliding_quarantine/quarantine_v2);
+                    # never load or re-save them here, or `_save()` collides with SQ's writes.
+                    if isinstance(entry, dict) and not is_owned_record(entry):
                         expires = float(entry.get("expires_at", 0))
                         if math.isfinite(expires) and expires > now:
                             entries[str(model)] = dict(entry, expires_at=expires,
@@ -4012,11 +4015,21 @@ class InstructionGuard:
         warnings: list = []
         unsafe = False
         known: list = []
-        for name, _path, maxbytes in profiles:
+        for name, path, maxbytes in profiles:
             if maxbytes is None:
-                reasons.append(f"PROFILE_MAXBYTES_UNREADABLE profile={name}")
-                unsafe = True
-                continue
+                # DSH writes cordis.patch.yml non-atomically: a mid-write read can transiently
+                # see a truncated/partial file. Debounce with exactly one immediate re-read
+                # before flipping state to unsafe over a profile that is actually fine.
+                time.sleep(0.2)
+                try:
+                    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                        maxbytes = b_guard.parse_profile_maxbytes(handle.read())
+                except OSError:
+                    maxbytes = None
+                if maxbytes is None:
+                    reasons.append(f"PROFILE_MAXBYTES_UNREADABLE profile={name}")
+                    unsafe = True
+                    continue
             known.append(maxbytes)
             result = b_guard.check_installed(
                 maxbytes,
@@ -6814,6 +6827,12 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             )
             return None
         guard_state, guard_reasons, guard_max = GUARD.snapshot()
+        if guard_state == "unsafe" and blocks:
+            # Bounded on-demand re-check: the cached snapshot is only refreshed on the periodic
+            # tick, so it can lag a profile that has since recovered. Confirm against the
+            # CURRENT profile state once before refusing any new chat below.
+            _ = GUARD.check_once()
+            guard_state, guard_reasons, guard_max = GUARD.snapshot()
         over = _instr_violation(blocks, guard_max, tools_overhead)
         if guard_state == "unsafe" and blocks:
             # Профиль DSH небезопасен (alert уже в журнале): размер не режем немым 400, а явно

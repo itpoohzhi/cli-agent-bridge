@@ -852,6 +852,7 @@ class _SseRelay:
         self.acc = ToolCallAccumulator(limits, options.get("process"))
         self.seen, self.finished, self.tool_choices = set(), set(), set()
         self.last_chunk, self.guards, self.texts = {}, {}, {}
+        self.reasoning_guards: dict[int, RepetitionGuard] = {}
         self.terminal_context = {"emission_state": "none", "commit_state": "uncommitted", "bytes_emitted": 0}
 
     def write(self, frame: bytes) -> None:
@@ -870,16 +871,17 @@ class _SseRelay:
         )
         return self.outcome
 
-    def _check_repetition(self, index: int, text: str) -> None:
+    def _check_repetition(self, index: int, text: str, *, reasoning: bool = False) -> None:
         if not self.limits.repetition_guard_enabled or not text:
             return
-        if index not in self.guards:
-            self.guards[index] = RepetitionGuard(
+        guards = self.reasoning_guards if reasoning else self.guards
+        if index not in guards:
+            guards[index] = RepetitionGuard(
                 max_repeats=self.limits.repetition_max_repeats,
                 max_token_len=self.limits.repetition_max_token_len,
                 enabled=True,
             )
-        if self.guards[index].feed(text)[1]:
+        if guards[index].feed(text)[1]:
             raise _RepetitionLoop()
 
     def _text_for(self, index: int) -> _ResponseText:
@@ -927,6 +929,9 @@ class _SseRelay:
             self._add_parsed_calls(index)
             if "tool_calls" in delta or self.acc.has_choice(index):
                 self.tool_choices.add(index)
+            reasoning = delta.get("reasoning_content")
+            if isinstance(reasoning, str):
+                self._check_repetition(index, reasoning, reasoning=True)
             content = delta.get("content")
             if isinstance(content, str):
                 if index in self.tool_choices and not content.strip():
@@ -1069,6 +1074,12 @@ class _SseRelay:
             if chunk is None:
                 self.write(raw)
                 continue
+            if re.search(rb"(?m)^event:\s*error\s*$", raw) and isinstance(chunk.get("error"), dict) and chunk["error"].get("terminal") is True:
+                self.acc.close()
+                self.outcome.error_emitted = self.outcome.incomplete = self.outcome.done = True
+                self.write(raw)
+                self.write(b"data: [DONE]\n\n")
+                return self.outcome
             choices = chunk.get("choices")
             if not isinstance(choices, list):
                 if self._other_chunk(chunk):

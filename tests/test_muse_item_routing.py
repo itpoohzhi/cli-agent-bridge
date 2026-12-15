@@ -200,7 +200,7 @@ def test_stateless_decode_msp_line_routes_summary_and_commentary() -> None:
         "params": {"item": {"itemId": "r1", "kind": "reasoning", "summary": ["a", "", "b"]}},
     }))
     assert completed_reasoning.text == ""
-    assert completed_reasoning.reasoning == "a\nb"
+    assert completed_reasoning.reasoning == "a\n\nb"
 
     completed_commentary = decode_msp_line(json.dumps({
         "jsonrpc": "2.0",
