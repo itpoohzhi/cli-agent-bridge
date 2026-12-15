@@ -34,6 +34,8 @@ family_rule:
     kimi-k3.1-pro: Moonshot
 models_overrides:
   deepseek-v4.1-flash:
+    # Preview-модель NeuralWatt: логический ID остаётся deepseek-v4.1-flash, upstream — 1214.
+    upstream_model: deepseek-v4.1-flash-1214
     name: DeepSeek V4.1 Flash (NeuralWatt)
     efforts: ['off', low, high, xhigh, max]
     default_effort: high

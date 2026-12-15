@@ -1637,6 +1637,7 @@
         133,
         136
       ],
+      "upstream_model": "deepseek-v4.1-flash-1214",
       "routing": {
         "algorithm": "weighted-sha256-v1",
         "enabled": true,
@@ -1649,6 +1650,7 @@
             "backend": "neuralwatt",
             "weight": 100,
             "priority": 5,
+            "upstream_model": "deepseek-v4.1-flash-1214",
             "max_tokens": 393216,
             "input": [
               "text",
