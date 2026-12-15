@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable, Sequence
+from typing import Any
 
 from core.backend_adapter import PreSendTransientError as AdapterPreSendError
 from core.error_taxonomy import BridgeErrorCode, map_bridge_failure_code
@@ -12,6 +13,7 @@ from core.refusal_policy import UpstreamStreamRefusal
 from core.request_retry_scope import RequestRetryScope
 from core.resilience import RetryPolicy
 from core.retry_control import RetryReservation
+from core.retry_policy_engine import RetryPolicyEngine
 from core.route_attempts import BRIDGE_OWNER, STATELESS_REPLAY_ENDPOINTS, RouteRefusal, evaluate_replay, parse_upstream_error
 from core.route_health_policy import RetryBudgetConfig, compute_attempt_decision
 from core.routing_contract import PreSendTransientError
@@ -80,33 +82,54 @@ def _is_non_retryable_stream_client_error(code: str, err_type: str) -> bool:
     return False
 
 
-def failure_kind(error: BaseException) -> str:
-    """Классифицирует отказ попытки для политики повторов и failover."""
-    if isinstance(error, RetryFailure):
-        return error.kind
-    if isinstance(error, (PreSendTransientError, AdapterPreSendError)) and not isinstance(error, RouteRefusal):
-        return "presend"
-    if not isinstance(error, RouteRefusal):
-        return "internal"
+def _refusal_code_type(error: RouteRefusal) -> tuple[str, str]:
     view = extract_refusal_error_view(error)
     raw_code = getattr(error, "error_code", "") or view.error_code or parse_upstream_error(error.response_body or b"")[0]
     raw_type = getattr(error, "error_type", "") or view.error_type
     code = raw_code if isinstance(raw_code, str) else str(raw_code or "")
     err_type = raw_type if isinstance(raw_type, str) else str(raw_type or "")
+    return code, err_type
+
+
+def _special_failure_kind(error: RouteRefusal, code: str, err_type: str) -> str | None:
     if code == "all_routes_open":
         return "circuit_open"
     if code == "empty_result":
         return "empty_result"
     if isinstance(error, UpstreamStreamRefusal) or getattr(error, "upstream_stream_error", False) is True:
-        # Клиентские ошибки потока не ретраятся и не уходят в failover.
         return "forbidden" if _is_non_retryable_stream_client_error(code, err_type) else "transport"
-    if error.status_code == 502:
+    return None
+
+
+def _status_failure_kind(status: object, code: str, engine: RetryPolicyEngine) -> str:
+    if isinstance(status, int) and engine.facade_enabled:
+        return engine.kind_for_status(status)
+    if status == 502:
         return "transport" if code in _LEGACY_TRANSPORT_502_CODES else "internal"
-    return "transient" if error.status_code in (503, 504) else "forbidden"
+    return "transient" if status in (503, 504) else "forbidden"
+
+
+def failure_kind(error: BaseException, policy_engine: RetryPolicyEngine | None = None) -> str:
+    """Классифицирует отказ попытки для политики повторов и failover."""
+    if isinstance(error, RetryFailure):
+        return error.kind
+    if not isinstance(error, RouteRefusal):
+        return "presend" if isinstance(error, (PreSendTransientError, AdapterPreSendError)) else "internal"
+    code, err_type = _refusal_code_type(error)
+    special = _special_failure_kind(error, code, err_type)
+    if special is not None:
+        return special
+    return _status_failure_kind(error.status_code, code, policy_engine or RetryPolicyEngine())
 
 
 class RequestRetryOrchestrator:
     """Budget includes same-route, failover, keepalive and empty retries alike."""
+
+    record_final_failure: Callable[[str, BaseException], None] | None = None
+    deferred_error: BaseException | None = None
+    _last_error: BaseException | None = None
+    _policy_engine: RetryPolicyEngine | None = None
+    fallback_count: int = 0
 
     def __init__(self, scope: RequestRetryScope, config: RetryBudgetConfig,
                  reservation: RetryReservation, policy: RetryPolicy,
@@ -121,6 +144,30 @@ class RequestRetryOrchestrator:
         self.deadline = clock() + config.total_budget_s - config.reserve_s
         self.attempt_timeout_s = compute_attempt_decision(config, 0, 0).attempt_budget_s
         self.poll_interval_s = StreamResilienceConfig.from_env().early_poll_interval_s
+
+    @property
+    def policy_engine(self) -> RetryPolicyEngine:
+        if self._policy_engine is None:
+            self._policy_engine = RetryPolicyEngine()
+        return self._policy_engine
+
+    def note_telemetry(self, route: Any) -> None:
+        meta = getattr(route.handler, "_telemetry_meta", None)
+        if callable(meta):
+            meta(retry_count=max(self.attempts - 1, 0), fallback_count=self.fallback_count)
+
+    def should_defer_failure(self, error: BaseException) -> bool:
+        """Defer CB/quota recording while a retryable attempt may still rotate."""
+        if not self.policy_engine.facade_enabled:
+            return False
+        kind = failure_kind(error, self.policy_engine)
+        return kind in ("presend", "transport", "transient") and self._allowed(error)
+
+    def _record_deferred(self, backend: str, error: BaseException) -> None:
+        if self.deferred_error is error:
+            self.deferred_error = None
+            if self.record_final_failure is not None:
+                self.record_final_failure(backend, error)
 
     def _allowed(self, error: BaseException) -> bool:
         scope, kind = self.scope, failure_kind(error)
@@ -145,7 +192,9 @@ class RequestRetryOrchestrator:
 
     def _pause(self) -> bool:
         remaining = self.scope.retry_deadline(self.deadline) - self.clock()
-        delay = self.policy.compute_delay(self.attempts - 1, remaining)
+        delay = self.policy_engine.delay_for_error(
+            self.policy, self.attempts - 1, remaining, self._last_error
+        )
         if delay is None or remaining <= delay + self.attempt_timeout_s:
             return False
         end = self.clock() + delay
@@ -155,25 +204,44 @@ class RequestRetryOrchestrator:
             self.sleep(min(end - self.clock(), self.poll_interval_s))
         return not self.cancelled() and self.scope.retry_deadline(self.deadline) - self.clock() > self.attempt_timeout_s
 
+    def _retry_target(self, backend: str, remaining: list[str], error: BaseException) -> str | None:
+        target = self._target(backend, remaining, error)
+        if target is None or self.attempts >= self.reservation.max_total_attempts:
+            return None
+        if target != backend:
+            self._record_deferred(backend, error)
+            self.fallback_count += 1
+        if not self._pause():
+            return None
+        if failure_kind(error, self.policy_engine) == "maybe_sent" and not flag_enabled("maybe_sent_retry_enabled"):
+            return None
+        if not self.reservation.consume():
+            return None
+        self.empty_retries += int(failure_kind(error, self.policy_engine) == "empty_result")
+        return target
+
     def run(self, routes: Sequence[str], execute: Callable[[str], None]) -> None:
         backend, remaining = routes[0], list(routes[1:])
         while not self.cancelled():
             self.attempts += 1
             try:
                 execute(backend)
+                self.deferred_error = None
                 return
             except (RouteRefusal, PreSendTransientError, AdapterPreSendError) as error:
-                target = self._target(backend, remaining, error)
-                if target is None or self.attempts >= self.reservation.max_total_attempts:
+                self._last_error = error
+                target = self._retry_target(backend, remaining, error)
+                if target is None:
+                    self._record_deferred(backend, error)
                     raise
-                if not self._pause():
-                    raise
-                if failure_kind(error) == "maybe_sent" and not flag_enabled("maybe_sent_retry_enabled"):
-                    raise
-                if not self.reservation.consume():
-                    raise
-                self.empty_retries += int(failure_kind(error) == "empty_result")
                 backend = target
+                if self.cancelled():
+                    self._record_deferred(backend, error)
+                    return
+            except BaseException:
+                if self.deferred_error is not None:
+                    self._record_deferred(backend, self.deferred_error)
+                raise
 
     def _target(self, backend: str, remaining: list[str], error: BaseException) -> str | None:
         flags = self.scope.flags
