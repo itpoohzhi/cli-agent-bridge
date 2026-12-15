@@ -93,10 +93,14 @@ def is_allowed_tail_suffix(
     *,
     max_extra_braces: int = DEFAULT_MAX_EXTRA_BRACES,
 ) -> tuple[bool, str]:
-    """Проверяет конечную грамматику `}* >? (; | ")?` для хвоста после `raw_decode`."""
+    """Validate legacy tails or exactly one comma, slash, or comma plus quote."""
     trimmed = tail.strip(_WS)
     if not trimmed:
         return True, "clean"
+    if trimmed in {",", "/"}:
+        return True, "trailing_comma" if trimmed == "," else "trailing_slash"
+    if trimmed.startswith(",") and trimmed[1:].strip(_WS) == '"':
+        return True, "trailing_comma_quote"
     pos, braces = _consume_extra_braces(trimmed, 0)
     n = len(trimmed)
     has_gt = pos < n and trimmed[pos] == ">"
@@ -174,8 +178,11 @@ def has_allowed_trailing_suffix(prefix: str) -> bool:
     rest = prefix.rstrip(_WS)
     if not rest:
         return False
-    if rest[-1] in ';"':
+    if rest[-1] in ';",/':
+        quote = rest[-1] == '"'
         rest = rest[:-1].rstrip(_WS)
+        if quote and rest.endswith(","):
+            rest = rest[:-1].rstrip(_WS)
     if rest.endswith(">"):
         rest = rest[:-1].rstrip(_WS)
     return rest.endswith("}")

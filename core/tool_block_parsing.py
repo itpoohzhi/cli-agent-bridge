@@ -16,6 +16,7 @@ from core.tool_json_repair import (
     resolve_odd_quote_tool_close,
 )
 from core.tool_schema_rescue import rescue_unquoted_arg_kv
+from core.tool_trailing_semicolon_repair import strict_tool_artifact_text
 from core.tool_tail_contract import DEFAULT_MAX_EXTRA_BRACES, parse_object_with_allowed_tail
 
 _DEFAULT_CLOSE_TAG: Final[str] = "</tool_call>"
@@ -78,14 +79,13 @@ def _strip_trailing_commas(text: str) -> str:
             out.append(ch)
     return "".join(out)
 
-
 def _recover_tail(
     text: str, *, max_extra_braces: int = _DEFAULT_MAX_EXTRA_BRACES,
     allow_quote: bool = True, allow_semicolon: bool = False,
 ) -> dict[str, object] | None:
     res = parse_object_with_allowed_tail(text, max_extra_braces=max_extra_braces, strict=False)
     kind = res.tail_kind
-    if not res.ok or kind == "clean" or (not allow_quote and "trailing_quote" in kind):
+    if not res.ok or kind in {"trailing_comma", "trailing_slash", "trailing_comma_quote"} or kind == "clean" or (not allow_quote and "trailing_quote" in kind):
         return None
     if not _is_resilience_enabled():
         return res.obj if kind == "extra_braces" else None
@@ -95,7 +95,6 @@ def _recover_tail(
         return None
     strict = parse_object_with_allowed_tail(text, max_extra_braces=max_extra_braces, strict=True)
     return strict.obj if strict.ok else None
-
 
 def recover_trailing_braces(
     text: str, *, max_extra_braces: int = _DEFAULT_MAX_EXTRA_BRACES
@@ -159,6 +158,9 @@ def loads_tolerant_json(
     except (ValueError, RecursionError) as exc:
         if isinstance(exc, RecursionError):
             raise ValueError("JSON is nested too deeply") from exc
+        cleaned = strict_tool_artifact_text(text, enabled=json_repair_enabled)
+        if cleaned != text:
+            return cast("object", json.loads(cleaned, strict=False))
         escaped = (
             repair_invalid_json_escapes(text) if json_repair_enabled
             else repair_invalid_single_quote_escape(text)
@@ -273,9 +275,7 @@ def format_malformed_tool_block_log(
     pre_window = raw_block[pre_start : min(len(raw_block), pos + span)]
     redacted = redact_fn(pre_window) if redact_fn is not None else pre_window
     rel = pos - pre_start
-    center = (
-        rel
-        if redact_fn is None or len(redacted) == len(pre_window)
+    center = (rel if redact_fn is None or len(redacted) == len(pre_window)
         else min(len(redacted), len(redact_fn(pre_window[:rel])))
     )
     return f"malformed tool_call block raw={redacted[max(0, center - win) : center + win]}"
@@ -285,7 +285,7 @@ def odd_span_regex(open_tag: str, close_tag: str) -> re.Pattern[str]:
     """Возвращает кэшированный regex для склеенных блоков `<tool_call>`."""
     key = (open_tag, close_tag)
     if key not in _ODD_SPAN_CACHE:
-        pat = r"\}(?:\s*(?:```|~~~))?\s*" + re.escape(close_tag) + r"\s*" + re.escape(open_tag)
+        pat = r'\}(?:(?:\s*,)?\s*")?(?:\s*(?:```|~~~))?\s*' + re.escape(close_tag) + r"\s*" + re.escape(open_tag)
         _ODD_SPAN_CACHE[key] = re.compile(pat)
     return _ODD_SPAN_CACHE[key]
 

@@ -23,17 +23,20 @@ def _reject_nonstandard_constant(token: str) -> object:
 
 def has_single_trailing_quote_suffix(prefix: str) -> bool:
     trimmed = prefix.rstrip(_WS)
-    return (
-        len(trimmed) >= 2
-        and trimmed[-1] == '"'
-        and trimmed[:-1].rstrip(_WS).endswith("}")
-    )
+    if not trimmed.endswith('"'):
+        return False
+    rest = trimmed[:-1].rstrip(_WS)
+    if rest.endswith(","):
+        rest = rest[:-1].rstrip(_WS)
+    return rest.endswith("}")
 
 
 def strip_single_trailing_quote(text: str) -> str | None:
     if not has_single_trailing_quote_suffix(text):
         return None
     candidate = text.rstrip(_WS)[:-1]
+    if candidate.rstrip(_WS).endswith(","):
+        candidate = candidate.rstrip(_WS)[:-1]
     try:
         parsed = cast(
             "object",
