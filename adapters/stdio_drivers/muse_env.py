@@ -24,6 +24,12 @@ MUSE_ENV_ALLOWLIST: tuple[str, ...] = (
 _OPTIONAL_MUSE_ENV_KEYS: tuple[str, ...] = ("MUSE_PROXY_PORT",)
 _REQUIRED_FINGERPRINT_FIELDS: tuple[str, ...] = ("wrapper_path", "wrapper_sha256", "binary_path", "binary_sha256")
 _MUSE_FORBIDDEN_NAMES: tuple[str, ...] = ("AGENTS.md", "CLAUDE.md", "hooks", "hooks.json", "plugins", "skills")
+_MUSE_XDG_SUBDIRS: tuple[tuple[str, Path], ...] = (
+    ("XDG_CONFIG_HOME", Path(".config")),
+    ("XDG_DATA_HOME", Path(".local") / "share"),
+    ("XDG_CACHE_HOME", Path(".cache")),
+    ("XDG_STATE_HOME", Path(".local") / "state"),
+)
 
 
 def resolve_pinned_path(raw_path: str) -> str:
@@ -164,6 +170,22 @@ def _resolve_clean_muse_home(trusted_env: Mapping[str, str], turn_sandbox: str |
     return Path(tempfile.gettempdir()) / f"cli-agent-bridge-muse-clean-{os.getuid()}"
 
 
+def _apply_isolated_muse_home(
+    env: dict[str, str], isolated_home: Path, real_home: str
+) -> None:
+    """Preserve real HOME and route XDG/TMPDIR into the prepared isolated home."""
+    resolved_home = isolated_home.resolve()
+    ensure_private_dir(resolved_home / ".local", 0o700)
+    for key, rel in _MUSE_XDG_SUBDIRS:
+        directory = resolved_home / rel
+        ensure_private_dir(directory, 0o700)
+        env[key] = str(directory)
+    env["HOME"] = real_home
+    tmp_dir = resolved_home / "tmp"
+    ensure_private_dir(tmp_dir, 0o700)
+    env["TMPDIR"] = str(tmp_dir)
+
+
 def build_muse_env(
     base_env: Mapping[str, str] | None,
     verified_binary_path: str,
@@ -185,21 +207,22 @@ def build_muse_env(
     env["MUSE_NO_AUTO_UPDATE"] = "1"
     if turn_sandbox:
         env["TMPDIR"] = turn_sandbox
+    real_home = str(trusted_env.get("HOME") or Path.home())
     if zero_canon_home:
         zc_home = prepare_muse_zero_canon_home(
-            trusted_env.get("HOME") or str(Path.home()), zero_canon_home, source_xdg_config=trusted_env.get("XDG_CONFIG_HOME")
+            real_home, zero_canon_home, source_xdg_config=trusted_env.get("XDG_CONFIG_HOME")
         )
         write_atomic_0600(zc_home / ".zc-muse-ready", b"1\n")
-        env["HOME"], env["XDG_CONFIG_HOME"], env["BRIDGE_ZERO_CANON"] = str(zc_home), str(zc_home / ".config"), "1"
+        env["BRIDGE_ZERO_CANON"] = "1"
+        _apply_isolated_muse_home(env, zc_home, real_home)
     elif clean_cli_home_enabled(trusted_env):
         clean_home = prepare_muse_zero_canon_home(
-            trusted_env.get("HOME") or str(Path.home()),
+            real_home,
             _resolve_clean_muse_home(trusted_env, turn_sandbox),
             source_xdg_config=trusted_env.get("XDG_CONFIG_HOME"),
             allow_replace=True,
         )
-        env["HOME"] = str(clean_home)
-        env["XDG_CONFIG_HOME"] = str(clean_home / ".config")
+        _apply_isolated_muse_home(env, clean_home, real_home)
     return env
 
 

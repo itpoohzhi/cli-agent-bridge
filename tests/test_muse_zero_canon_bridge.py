@@ -74,8 +74,9 @@ def test_build_muse_env_sets_muse_bin_and_disables_auto_update(tmp_path: Path) -
     assert env["MUSE_NO_AUTO_UPDATE"] == "1"
     assert env["MUSE_PROXY_PORT"] == "10820"
     assert env["BRIDGE_ZERO_CANON"] == "1"
-    assert env["HOME"] == str((zc_root / "home").resolve())
+    assert env["HOME"] == str(src_home)
     assert env["XDG_CONFIG_HOME"] == str((zc_root / "home").resolve() / ".config")
+    assert env["TMPDIR"] == str((zc_root / "home").resolve() / "tmp")
     assert not (zc_root / "home" / ".config" / "muse" / "AGENTS.md").exists()
     assert not (zc_root / "home" / "Library" / "Cookies").exists()
     import sys as _sys
@@ -137,6 +138,7 @@ def test_muse_driver_default_serve_args_include_preset_empty_and_dedup_item_comp
     drv = MuseMspDriver({"technical_ref": {"binary_path": "/bin/muse", "binary_sha256": "abc"}})
     args = drv._cli_args()
     assert "--preset" in args and args[args.index("--preset") + 1] == "empty"
+    assert "--no-session-log" not in args
     delta_line = json.dumps({
         "jsonrpc": "2.0", "method": "item/delta",
         "params": {"sessionId": "s1", "itemId": "i1", "field": "text", "delta": "PONG"},

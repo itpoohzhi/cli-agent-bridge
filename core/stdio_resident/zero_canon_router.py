@@ -47,6 +47,7 @@ from core.subbridge_zero_canon import (
 from core.zc_static_cwd_and_source import (
     CODEX_BACKEND_IDS as CODEX_BACKEND_IDS,
     CODEX_PROTOCOLS as CODEX_PROTOCOLS,
+    is_muse_driver,
     resolve_zero_canon_cwd,
 )
 from core.zero_canon_fs import read_gigarc_bool, resolve_hub_dynamic_config
@@ -59,6 +60,9 @@ KIND_RESIDENT, KIND_BRIDGE, KIND_EPHEMERAL = "resident", "bridge", "ephemeral"
 WARM_MSP_STDIO_FLAG = "MUSE_WARM_MSP_STDIO_ENABLED"
 SOCKET_HANDSHAKE_UNSUPPORTED = "MUSE_SOCKET_HANDSHAKE_UNSUPPORTED"
 MUSE_TRANSPORT_EXEC, MUSE_TRANSPORT_WARM, MUSE_TRANSPORT_LEGACY = "exec", "warm_stdio", "legacy"
+_MUSE_ISOLATED_ENV_KEYS: tuple[str, ...] = (
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "TMPDIR",
+)
 
 
 def decide_muse_transport(
@@ -146,10 +150,29 @@ class ZeroCanonIsolation:
         isolated = self._persisted_env(base_env) if self.persist else None
         if isolated is None:
             isolated = self._env(dict(base_env), self.root)
-        iso_home = str(isolated.get("HOME") or "")
-        if not iso_home or not Path(iso_home).resolve().is_relative_to(Path(self.root).resolve()):
+        if not self._home_is_isolated(base_env, isolated):
             raise RuntimeError("zero_canon_standard_home_leak")
         return isolated
+
+    def _home_is_isolated(self, base_env: Mapping[str, str], isolated: Mapping[str, str]) -> bool:
+        root = Path(str(self.root)).resolve()
+        if is_muse_driver(self._driver):
+            return self._muse_env_isolated(base_env, isolated, root)
+        iso_home = str(isolated.get("HOME") or "")
+        return bool(iso_home) and Path(iso_home).resolve().is_relative_to(root)
+
+    @staticmethod
+    def _muse_env_isolated(base_env: Mapping[str, str], isolated: Mapping[str, str], root: Path) -> bool:
+        raw_home = base_env.get("HOME") or os.environ.get("HOME")
+        expected = Path(raw_home).resolve() if raw_home else Path.home().resolve()
+        iso_home = isolated.get("HOME", "")
+        if not iso_home or Path(iso_home).resolve() != expected:
+            return False
+        for key in _MUSE_ISOLATED_ENV_KEYS:
+            value = isolated.get(key, "")
+            if not value or not Path(value).resolve().is_relative_to(root):
+                return False
+        return True
 
     def _persisted_env(self, base_env: Mapping[str, str]) -> dict[str, str] | None:
         """Повторный ход в уже подготовленном keyed-HOME: без перезаписи файлов (`O_EXCL`); грязный HOME → fail-closed."""

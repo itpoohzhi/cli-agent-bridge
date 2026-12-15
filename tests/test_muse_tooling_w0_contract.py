@@ -247,7 +247,7 @@ def test_w0_live_spike_muse_mcp_capture(tmp_path: Path) -> None:
     mcp_url = f"http://127.0.0.1:{server.server_address[1]}/mcp/{h.nonce}"
     home = prepare_muse_zero_canon_home(os.environ.get("HOME") or str(Path.home()), tmp_path / "muse_home")
     env = build_muse_env(None, bin_path, turn_sandbox=str(tmp_path), server_env={**os.environ, "HOME": str(home)})
-    argv = [bin_path, "serve", "--provider", "meta", "--preset", "empty", "--disable-write", "--disable-shell", "--disable-request-user-input", "--no-session-log"]
+    argv = [bin_path, "serve", "--provider", "meta", "--preset", "empty", "--disable-write", "--disable-shell", "--disable-request-user-input"]
     proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True)
     threading.Thread(target=lambda: [h.lines.put(r) for r in iter(cast(Any, proc.stdout).readline, b"")], daemon=True).start()
     try:

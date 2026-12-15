@@ -61,6 +61,9 @@ def prepare_runtime_spec(driver: Any, envelope: Any, base_argv: list[str], iso: 
 def _read_next(handle: Any, timeout_s: float) -> tuple[str, Any]:
     fn = next((getattr(handle, a, None) for a in ("read_line_outcome", "read_stdout_line_outcome") if callable(getattr(handle, a, None))), None)
     return cast(tuple[str, Any], fn(timeout_s=timeout_s)) if callable(fn) else ("", handle.read_line(timeout_s=timeout_s))
+def _pop_driver_buffered_line(driver: Any, handle: Any) -> tuple[bool, Any]:
+    pop_fn = getattr(driver, "pop_buffered_line", None)
+    return cast(tuple[bool, Any], pop_fn(handle)) if callable(pop_fn) else (False, None)
 def _call_driver_stream(driver: Any, handle: Any, envelope: Any, ctx: dict[str, Any]) -> Iterator[DecodedChunk] | None:
     method = next((c for n in ("stream_turn", "execute_turn", "run_turn") if callable(c := getattr(driver, n, None))), None)
     out: Iterator[DecodedChunk] | None = None
@@ -97,7 +100,7 @@ def _send_turn_input(driver: Any, handle: Any, prompt: str, turn_context: dict[s
         elif lease.phase != "POSSIBLE_EFFECT":
             raise PreDispatchResidentError("exec_lease_revoked", 403)
     handle.write(driver.encode_turn(prompt, turn_context))
-def _decode_tagged_line(driver: Any, handle: Any, tagged: Any, turn_ctx: dict[str, Any]) -> tuple[DecodedChunk | None, bool, bool]:
+def _decode_tagged_line(driver: Any, handle: Any, tagged: Any, turn_ctx: dict[str, Any], timeout_s: float = 10.0) -> tuple[DecodedChunk | None, bool, bool]:
     chunk: DecodedChunk | None = None
     is_term = False
     if not getattr(tagged, "is_stderr", False):
@@ -106,6 +109,8 @@ def _decode_tagged_line(driver: Any, handle: Any, tagged: Any, turn_ctx: dict[st
         if decoded:
             _track_fsm_ids(decoded, turn_ctx)
         _fail_if(bool(getattr(decoded, "error", None)), RuntimeError(str(getattr(decoded, "error", None))))
+        if decoded and callable(recover := getattr(driver, "recover_truncated_output", None)):
+            decoded = cast(DecodedChunk, recover(handle, decoded, turn_ctx, timeout_s=timeout_s))
         if reply := getattr(decoded, "reply_bytes", None):
             handle.write(reply)
         is_term = bool(driver.is_terminal(raw_line, decoded))
@@ -131,18 +136,25 @@ def _is_useful_chunk(chunk: DecodedChunk | None, is_term: bool) -> bool:  # pyri
     return _useful_activity_kind(chunk, is_term) is not None
 def _read_decoded_step(driver: Any, handle: Any, idle_or_dl: float | _TurnDeadlines, turn_ctx: dict[str, Any], opts: PollSliceOptions) -> tuple[DecodedChunk | None, bool, bool]:
     if not isinstance(idle_or_dl, _TurnDeadlines):
+        has_buf, buf_tagged = _pop_driver_buffered_line(driver, handle)
+        if has_buf:
+            return _decode_tagged_line(driver, handle, buf_tagged, turn_ctx, idle_or_dl)
         kind, tagged = read_next_with_poll_slice(_read_next, handle, idle_or_dl, opts)
         _fail_if(kind == TIMEOUT, TurnTimeoutError("resident_turn_timeout"))
         _fail_if(isinstance(tagged, type(None)), ResidentStreamError("resident process ended before the terminal marker", code="upstream_incomplete_stream"))
-        return _decode_tagged_line(driver, handle, tagged, turn_ctx)
+        return _decode_tagged_line(driver, handle, tagged, turn_ctx, idle_or_dl)
     while True:
         rem = max(0.01, idle_or_dl.next_timeout(opts.now_fn()))
-        kind, tagged = read_next_with_poll_slice(_read_next, handle, rem, opts)
-        if kind == TIMEOUT:
-            _ = idle_or_dl.next_timeout(opts.now_fn())
-            continue
+        has_buf, buf_tagged = _pop_driver_buffered_line(driver, handle)
+        if has_buf:
+            tagged = buf_tagged
+        else:
+            kind, tagged = read_next_with_poll_slice(_read_next, handle, rem, opts)
+            if kind == TIMEOUT:
+                _ = idle_or_dl.next_timeout(opts.now_fn())
+                continue
         _fail_if(isinstance(tagged, type(None)), ResidentStreamError("resident process ended before the terminal marker", code="upstream_incomplete_stream"))
-        chunk, is_term, emit = _decode_tagged_line(driver, handle, tagged, turn_ctx)
+        chunk, is_term, emit = _decode_tagged_line(driver, handle, tagged, turn_ctx, rem)
         if (activity_kind := _useful_activity_kind(chunk, is_term)) is not None:
             idle_or_dl.record_useful(opts.now_fn(), activity_kind)
         return chunk, is_term, emit
@@ -164,7 +176,8 @@ def _resolve_cancel_payload(driver: Any, turn_ctx: Mapping[str, object]) -> byte
 def _drain_after_cancel(driver: Any, handle: Any, turn_ctx: dict[str, Any], wait_s: float) -> None:
     deadline = time.monotonic() + max(0.05, wait_s)
     while time.monotonic() < deadline:
-        kind, tagged = _read_next(handle, min(0.05, max(0.01, deadline - time.monotonic())))
+        has_buf, buf_tagged = _pop_driver_buffered_line(driver, handle)
+        kind, tagged = ("line", buf_tagged) if has_buf else _read_next(handle, min(0.05, max(0.01, deadline - time.monotonic())))
         if tagged is None and kind != TIMEOUT:
             break
         if kind == TIMEOUT or getattr(tagged, "is_stderr", False):
@@ -230,9 +243,13 @@ def _stream_with_mcp(driver: Any, handle: Any, turn_ctx: dict[str, Any], stream_
     last_ka_ref = _keepalive_ref(cfg, last_activity)
     while not done and not srv.captured_event.is_set():
         check_cancel_event(turn_ctx)
-        assert_child_alive(handle)
         rem_idle = max(0.01, idle_or_dl.next_timeout(now_fn())) if isinstance(idle_or_dl, _TurnDeadlines) else max(0.01, idle_or_dl - (now_fn() - last_activity))
-        kind, tagged = _read_next(handle, min(rem_idle, 0.05))
+        has_buf, buf_tagged = _pop_driver_buffered_line(driver, handle)
+        if has_buf:
+            kind, tagged = "line", buf_tagged
+        else:
+            assert_child_alive(handle)
+            kind, tagged = _read_next(handle, min(rem_idle, 0.05))
         if kind == TIMEOUT:
             if srv.captured_event.is_set():
                 break
@@ -243,7 +260,7 @@ def _stream_with_mcp(driver: Any, handle: Any, turn_ctx: dict[str, Any], stream_
             if srv.captured_event.is_set():
                 break
             raise ResidentStreamError("resident process ended before the terminal marker", code="upstream_incomplete_stream")
-        chunk, done, emit = _decode_tagged_line(driver, handle, tagged, turn_ctx)
+        chunk, done, emit = _decode_tagged_line(driver, handle, tagged, turn_ctx, rem_idle)
         if (activity_kind := _useful_activity_kind(chunk, done)) is not None:
             if isinstance(idle_or_dl, _TurnDeadlines):
                 idle_or_dl.record_useful(now_fn(), activity_kind)

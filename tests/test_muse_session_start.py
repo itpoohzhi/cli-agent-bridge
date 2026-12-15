@@ -86,7 +86,7 @@ def test_payload_matches_codec(ctx: dict[str, Any]) -> None:
 
 
 def test_serve_flags() -> None:
-    assert len(mod.SUPPORTED_MUSE_SERVE_FLAGS) == 6
+    assert len(mod.SUPPORTED_MUSE_SERVE_FLAGS) == 5
     assert mod.SUPPORTED_MUSE_SERVE_FLAGS == {a for a in _MUSE_SERVE_ARGS if a.startswith("--")}
     assert mod.unsupported_serve_flags(_MUSE_SERVE_ARGS) == ()
     assert mod.unsupported_serve_flags(["serve", "--preset=empty", "--bogus", "--x=1"]) == ("--bogus", "--x=1")

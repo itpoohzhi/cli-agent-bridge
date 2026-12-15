@@ -71,29 +71,32 @@ def test_keyed_muse_zero_canon_home_reuses_without_errno17_and_blocks_dirty(
     with zero_canon_isolation(driver, "Zero-Canon", keyed_slot_id="muse-slot-1", persist=True) as iso1:
         env1 = iso1.env(base_env)
         assert env1 is not None
-        assert Path(env1["HOME"]).is_relative_to(Path(str(iso1.root)))
-        assert (Path(env1["HOME"]) / ".zc-muse-ready").is_file()
-        assert (Path(env1["HOME"]) / ".config" / "muse" / "auth.json").is_file()
+        isolated_home = Path(env1["XDG_CONFIG_HOME"]).parent
+        assert env1["HOME"] == str(src_home)
+        assert isolated_home == (Path(str(iso1.root)) / "home").resolve()
+        assert (isolated_home / ".zc-muse-ready").is_file()
+        assert (isolated_home / ".config" / "muse" / "auth.json").is_file()
         assert iso1.cwd == str(tmp_path / "muse-static-cwd")
 
     # Turn 2 MUST succeed without [Errno 17] File exists and scrub secrets
     with zero_canon_isolation(driver, "Zero-Canon", keyed_slot_id="muse-slot-1", persist=True) as iso2:
         env2 = iso2.env(base_env)
         assert env2 is not None
-        assert env2["HOME"] == env1["HOME"]
+        assert env2["HOME"] == env1["HOME"] == str(src_home)
+        assert Path(env2["XDG_CONFIG_HOME"]).parent == isolated_home
         assert env2["MUSE_BIN_PATH"] == "/opt/bin/muse"
         assert "OPENAI_API_KEY" not in env2
         assert iso2.cwd == iso1.cwd
 
     # Contaminating persisted home with AGENTS.md MUST fail-closed
-    (Path(env2["HOME"]) / "AGENTS.md").write_text("forbidden", encoding="utf-8")
+    (isolated_home / "AGENTS.md").write_text("forbidden", encoding="utf-8")
     with pytest.raises(RuntimeError, match="zero_canon_dirty_home"):
         build_persisted_zc_env(driver, base_env, str(iso2.root))
 
     # Evil symlink target on Library/Keychains MUST fail-closed
     evil_target = tmp_path / "evil_kc"
     evil_target.mkdir()
-    kc = Path(env2["HOME"]) / "Library" / "Keychains"
+    kc = isolated_home / "Library" / "Keychains"
     if kc.is_symlink():
         kc.unlink()
         kc.symlink_to(evil_target)

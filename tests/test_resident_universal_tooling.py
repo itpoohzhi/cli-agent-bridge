@@ -254,7 +254,8 @@ def test_muse_host_tool_suppression_and_clean_home(tmp_path: Path) -> None:
     _ = (src_home / ".config" / "muse" / "AGENTS.md").write_text("polluted", encoding="utf-8")
     _ = (src_home / ".config" / "muse" / "auth.json").write_text('{"token":"ok"}', encoding="utf-8")
     env_on = build_muse_env(None, "/fake/muse", turn_sandbox=str(tmp_path / "sb1"), server_env={"HOME": str(src_home), "BRIDGE_STDIO_CLEAN_CLI_HOME_ENABLED": "1"})
-    clean_home = Path(env_on["HOME"])
+    clean_home = Path(env_on["XDG_CONFIG_HOME"]).parent
+    assert env_on["HOME"] == str(src_home)
     assert clean_home != src_home and stat.S_IMODE(clean_home.stat().st_mode) == 0o700
     assert not (clean_home / "AGENTS.md").exists() and not (clean_home / ".config" / "muse" / "AGENTS.md").exists()
     auth_dst = clean_home / ".config" / "muse" / "auth.json"

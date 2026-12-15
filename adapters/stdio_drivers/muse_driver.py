@@ -16,6 +16,7 @@ from adapters.stdio_drivers.muse_codec import (
     MuseDecodedChunk, build_initialize_msg, build_initialized_msg, build_session_leave_msg,
     build_turn_start_msg, decode_msp_line, is_uuid7, uuid7,
 )
+from adapters.stdio_drivers.muse_output_recovery import MuseReplayBuffer, clear_session_output, flush_session_output, recover_truncated_item_output, track_muse_output
 from adapters.stdio_drivers.muse_env import (
     build_muse_env, build_muse_zero_canon_argv, build_muse_zero_canon_env,
     compute_muse_fingerprint, get_fingerprint_field, resolve_pinned_path, verify_binary,
@@ -32,7 +33,7 @@ _DEFAULT_SANDBOX_FLAGS: tuple[str, ...] = ("--sandbox",)
 _DEFAULT_CLI_ARGS: tuple[str, ...] = ("--stdio",)
 _MUSE_SERVE_ARGS: tuple[str, ...] = (
     "serve", "--provider", "meta", "--preset", "empty",
-    "--disable-write", "--disable-shell", "--disable-request-user-input", "--no-session-log",
+    "--disable-write", "--disable-shell", "--disable-request-user-input",
 )
 
 
@@ -49,6 +50,8 @@ class MuseMspDriver(StdioProtocolDriver):
         self._id_lock = threading.Lock()
         self._last_session_id: str | None = None
         self._streamed_items: dict[str, set[str]] = {}
+        self._emitted_items: dict[tuple[str, str], dict[str, bytearray]] = {}
+        self._replay_buffer: MuseReplayBuffer = MuseReplayBuffer()
         self._item_router = MuseItemRouter()
         self.last_late_usage: UsageUpdate | None = None
 
@@ -156,9 +159,16 @@ class MuseMspDriver(StdioProtocolDriver):
         self._last_session_id = session_id
         return session_id
 
+    def buffer_interleaved_line(self, handle: Any, item: Any) -> None:
+        self._replay_buffer.push(handle, item)
+
+    def pop_buffered_line(self, handle: Any) -> tuple[bool, Any]:
+        return self._replay_buffer.pop(handle)
+
     def run_handshake(self, handle: Any, turn_context: Any = None, timeout_s: float = 10.0) -> bool:
         """Run MSP v1 ``initialize`` -> ack -> ``initialized`` notification handshake."""
         _ = turn_context
+        self._replay_buffer.drop(handle)
         with self._id_lock:
             self._next_id = max(self._next_id, 2)
         ok = self._send_and_wait_ack(handle, build_initialize_msg(1), lambda p: p.get("id") == 1, timeout_s)
@@ -187,13 +197,20 @@ class MuseMspDriver(StdioProtocolDriver):
         raw = chunk.raw if isinstance(chunk.raw, Mapping) else {}
         params = raw.get("params") if isinstance(raw.get("params"), Mapping) else {}
         if sid := str(params.get("sessionId") or ""):
-            chunk = self._item_router.route_chunk(chunk, sid, raw.get("method"), params)
-            chunk = dedup_item_chunk(chunk, sid, raw.get("method"), params, (self._id_lock, self._streamed_items))
+            method = raw.get("method")
+            chunk = self._item_router.route_chunk(chunk, sid, method, params)
+            chunk = dedup_item_chunk(chunk, sid, method, params, (self._id_lock, self._streamed_items))
+            chunk = track_muse_output(self._id_lock, self._emitted_items, chunk, sid, method, params)
             if chunk.is_terminal:
+                chunk = flush_session_output(self._id_lock, self._emitted_items, chunk, sid)
                 self._item_router.clear_session(sid)
                 with self._id_lock:
                     self._streamed_items.pop(sid, None)
         return chunk
+
+    def recover_truncated_output(self, handle: Any, decoded: DecodedChunk, turn_ctx: Any = None, timeout_s: float = 10.0) -> DecodedChunk:
+        _ = turn_ctx
+        return recover_truncated_item_output(self, handle, decoded, timeout_s)
 
     def is_terminal(self, raw_line: str, decoded: DecodedChunk | None) -> bool:
         """Return True if the line marks terminal turn completion or error."""
@@ -211,8 +228,10 @@ class MuseMspDriver(StdioProtocolDriver):
 
     def perform_turn_teardown(self, handle: Any, turn_context: Any, timeout_s: float = 2.0) -> bool:
         """Send ``session/leave`` and wait fail-closed for its JSON-RPC ack."""
+        sid = self._ensure_session_id(turn_context)
+        clear_session_output(self._id_lock, self._emitted_items, sid)
         req_id = self._allocate_id()
-        payload = build_session_leave_msg(self._ensure_session_id(turn_context), uuid7(), request_id=req_id)
+        payload = build_session_leave_msg(sid, uuid7(), request_id=req_id)
         return self._send_and_wait_ack(handle, payload, lambda p: self._is_teardown_ack(p, req_id), timeout_s)
 
     def _check_ack_frame(self, stripped: str, match_fn: Callable[[Mapping[str, Any]], bool]) -> bool | None:
@@ -224,19 +243,28 @@ class MuseMspDriver(StdioProtocolDriver):
             return False
         return True if parsed is not None and match_fn(parsed) else None
 
+    def _match_ack_text(self, text: str, match_fn: Callable[[Mapping[str, Any]], bool], verdict: list[bool]) -> bool:
+        if (stripped := text.strip()) and (res := self._check_ack_frame(stripped, match_fn)) is not None:
+            verdict.append(res)
+            return True
+        return False
+
     def _send_and_wait_ack(
         self, handle: Any, payload: bytes, match_fn: Callable[[Mapping[str, Any]], bool], timeout_s: float
     ) -> bool:
         if not self._is_handle_alive(handle) or not self._write_handle(handle, payload):
             return False
-        deadline = time.monotonic() + max(timeout_s, 0.0)
-        read_fn = getattr(handle, "read_line", None)
+        verdict: list[bool] = []
+        if self._replay_buffer.pop_matching_text(handle, lambda t: self._match_ack_text(t, match_fn, verdict)) is not None:
+            return verdict[0]
+        deadline, read_fn = time.monotonic() + max(timeout_s, 0.0), getattr(handle, "read_line", None)
         stdout = None if callable(read_fn) else getattr(handle, "stdout", handle)
         while (remaining := deadline - time.monotonic()) > 0:
-            if (line := self._read_ack_line(read_fn, stdout, remaining, callable(read_fn))) is None:
+            if (item := self._read_ack_item(read_fn, stdout, remaining, callable(read_fn))) is None:
                 break
-            if (stripped := line.strip()) and (verdict := self._check_ack_frame(stripped, match_fn)) is not None:
-                return verdict
+            if self._match_ack_text(self._replay_buffer.item_text(item), match_fn, verdict):
+                return verdict[0]
+            self._replay_buffer.push(handle, item)
         return False
 
     @staticmethod
@@ -269,14 +297,13 @@ class MuseMspDriver(StdioProtocolDriver):
         is_alive, poll = getattr(handle, "is_alive", None), getattr(handle, "poll", None)
         return (not callable(is_alive) or bool(is_alive())) and (not callable(poll) or poll() is None)
 
-    def _read_ack_line(self, read_fn: Any, stdout: Any, remaining: float, use_reader: bool) -> str | None:
+    def _read_ack_item(self, read_fn: Any, stdout: Any, remaining: float, use_reader: bool) -> Any:
         if not use_reader:
             return self._read_line_with_timeout(stdout, remaining)
         try:
-            tagged = read_fn(timeout_s=remaining)
+            return read_fn(timeout_s=remaining)
         except (OSError, ValueError, RuntimeError, StdioIoError):
             return None
-        return None if tagged is None else ("" if getattr(tagged, "is_stderr", False) else (tagged.line if hasattr(tagged, "line") else str(tagged)))
 
     @staticmethod
     def _write_handle(handle: Any, payload: bytes) -> bool:

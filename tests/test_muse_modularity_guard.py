@@ -7,7 +7,6 @@ import hashlib
 import re
 import subprocess
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -15,7 +14,8 @@ ROOT, BASE = Path(__file__).resolve().parents[1], "HEAD"
 NEW_PRODUCT = ("core/muse_usage_client.py", "core/stdio_resident/muse_socket_probe.py", "core/stdio_resident/muse_warm_client.py")
 MODIFIED_PRODUCT = ("core/stdio_resident/zero_canon_router.py", "core/telemetry_usage.py", "core/http_post_routing.py")
 MONOLITH, MONOLITH_BASE_LINES = "core/http_post_routing.py", 303
-UNTOUCHED = ("server.py", "adapters/stdio_drivers/muse_driver.py")
+# Resident Muse driver is intentionally modified by the scratchpad output-recovery fix.
+UNTOUCHED = ("server.py",)
 TEST_FILES = ("tests/test_muse_usage_client.py", "tests/test_muse_warm_stdio_contract.py", "tests/test_muse_router_usage_gate.py", "tests/test_muse_warm_stdio_adversarial.py", "tests/test_muse_modularity_guard.py")
 W3_FILES, PRODUCT = TEST_FILES[3:], NEW_PRODUCT + MODIFIED_PRODUCT
 WAVE_FILES = {"W1-B": ("core/muse_usage_client.py", "tests/test_muse_usage_client.py"),
@@ -122,7 +122,7 @@ def test_security_invariants_flags_default_false_and_no_secrets() -> None:
     assert probe.probe_enabled({}) is False and warm.warm_stdio_enabled({}) is False
     owners = {"MUSE_UNIX_SOCKET_PROBE_ENABLED": "core/stdio_resident/muse_socket_probe.py",
               "MUSE_WARM_MSP_STDIO_ENABLED": "core/stdio_resident/muse_warm_client.py",
-              "MUSE_USAGE_ROUTER_ENABLED": "core/http_post_routing.py"}
+              "MUSE_USAGE_ROUTER_ENABLED": "core/muse_usage_failover.py"}
     for flag, path in owners.items():
         assert flag in _source(path), f"{flag} отсутствует в {path}"
     secret = re.compile(r"sk-[A-Za-z0-9]{16,}|BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{20,}")

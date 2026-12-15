@@ -135,8 +135,9 @@ def test_muse_stdio_env_zero_canon(tmp_path: Path) -> None:
     trusted = {"PATH": "/usr/bin:/bin", "HOME": str(real_home), "HTTP_PROXY": "http://127.0.0.1:10816"}
 
     env = build_muse_zero_canon_env(None, "/opt/bin/muse", str(zc_root), server_env=trusted)
-    assert env["HOME"] == str((zc_root / "home").resolve())
+    assert env["HOME"] == str(real_home)
     assert env["XDG_CONFIG_HOME"] == str((zc_root / "home").resolve() / ".config")
+    assert env["TMPDIR"] == str((zc_root / "home").resolve() / "tmp")
     assert env["BRIDGE_ZERO_CANON"] == "1"
     assert env["MUSE_BIN_PATH"] == "/opt/bin/muse"
     assert (zc_root / "cwd").is_dir() and list((zc_root / "cwd").iterdir()) == []
@@ -146,8 +147,14 @@ def test_muse_stdio_env_zero_canon(tmp_path: Path) -> None:
     assert "hooks" not in json.loads(settings_file.read_text(encoding="utf-8"))
     assert not (zc_root / "home" / ".config" / "muse" / "AGENTS.md").exists()
 
-    env2 = build_muse_env(None, "/opt/bin/muse", server_env=trusted, zero_canon_home=str(tmp_path / "direct_zc"))
+    direct_root = tmp_path / "direct_zc"
+    env2 = build_muse_env(None, "/opt/bin/muse", server_env=trusted, zero_canon_home=str(direct_root))
     assert env2["BRIDGE_ZERO_CANON"] == "1"
+    assert env2["HOME"] == str(real_home)
+    direct_home = Path(env2["XDG_CONFIG_HOME"]).parent
+    assert direct_home == direct_root.resolve()
+    for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "TMPDIR"):
+        assert Path(env2[key]).resolve().is_relative_to(direct_root.resolve())
     assert build_muse_zero_canon_argv(["muse", "serve"]) == ["muse", "serve", "--preset", "empty"]
     assert build_muse_zero_canon_argv(["muse", "serve", "--preset", "empty"]) == ["muse", "serve", "--preset", "empty"]
 
