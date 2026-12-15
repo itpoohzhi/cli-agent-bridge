@@ -153,25 +153,25 @@ def _ledger_route(model_id, *, trusted=True, headers=None):
     )
 
 
-def _ledger_reservation_cap(tmp_path, monkeypatch, *, model_id, trusted=True, headers=None, route_patterns=None):
+def _ledger_reservation_cap(tmp_path, monkeypatch, model_id, route_patterns=None):
     from core.request_retry_budget import begin_ledger_request, ledger_request_scope
 
     monkeypatch.setenv("BRIDGE_DURABLE_RETRY_LEDGER", "1")
     monkeypatch.setenv("BRIDGE_OPERATION_LEDGER_PATH", str(tmp_path / "ledger"))
     if route_patterns is not None:
         monkeypatch.setenv("BRIDGE_OPERATION_LEDGER_NO_OPERATION_ID_ATTEMPT_ROUTES", route_patterns)
-    with ledger_request_scope(_ledger_route(model_id, trusted=trusted, headers=headers)):
+    with ledger_request_scope(_ledger_route(model_id)):
         return begin_ledger_request().max_total_attempts
 
 
 def test_ledger_allows_authenticated_route_opt_in_without_operation_id(tmp_path, monkeypatch):
     monkeypatch.setenv("BRIDGE_OPERATION_LEDGER_UNTRUSTED_ATTEMPT_CAP", "3")
-    assert _ledger_reservation_cap(tmp_path / "default", monkeypatch, model_id="opencode-go/deepseek-v4.1-flash") == 1
+    assert _ledger_reservation_cap(tmp_path / "default", monkeypatch, "opencode-go/deepseek-v4.1-flash") == 1
     assert _ledger_reservation_cap(
-        tmp_path / "opted", monkeypatch, model_id="opencode-go/deepseek-v4.1-flash", route_patterns="opencode-go/*"
+        tmp_path / "opted", monkeypatch, "opencode-go/deepseek-v4.1-flash", "opencode-go/*"
     ) == 3
     assert _ledger_reservation_cap(
-        tmp_path / "other", monkeypatch, model_id="other/model", route_patterns="opencode-go/*"
+        tmp_path / "other", monkeypatch, "other/model", "opencode-go/*"
     ) == 1
 
 
