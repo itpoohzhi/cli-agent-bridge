@@ -44,6 +44,7 @@ class _LedgerBinding:
     context: RetryContext
     route: str
     reservation: LedgerRetryReservation | None = None
+    model_id: str = ''
 
 
 _LEDGER_REQUEST: ContextVar[_LedgerBinding | None] = ContextVar('durable_retry_request', default=None)
@@ -61,8 +62,9 @@ class LedgerRetryReservation(RetryReservation):
         super().__init__(RetryTokenBucket(None), 0, 0)
         self.ledger = get_process_ledger()
         self.context, self.route = binding.context, binding.route
+        self.route_id = binding.model_id
         self.operation_id = self.context.operation_id or uuid.uuid4().hex
-        cap = self.ledger.attempt_cap(self.context.operation_id, self.context.options) if self.ledger.available else 0
+        cap = self.ledger.attempt_cap(self.context.operation_id, self.context.options, route_id=self.route_id) if self.ledger.available else 0
         self._initial_cap = cap
         self.decision = AttemptDecision(True, 0, cap, OperationState.NEW, '')
         self._released = False
@@ -75,7 +77,7 @@ class LedgerRetryReservation(RetryReservation):
         options = self.context.options
         if not self.context.operation_id:
             options = replace(options, requested_budget=self._initial_cap)
-        return self.ledger.begin_attempt(self.operation_id, self.route, self.context.body_sha256, options)
+        return self.ledger.begin_attempt(self.operation_id, self.route, self.context.body_sha256, options, route_id=self.route_id)
 
     @property
     def max_total_attempts(self) -> int:
@@ -166,7 +168,7 @@ def ledger_request_scope(route: Any) -> Iterator[None]:
         context = extract_retry_context(list(route.handler.headers.items()), raw, trusted)
     except ValueError:
         raise _ledger_refusal(TerminalReasonCode.UPSTREAM_PERMANENT) from None
-    binding = _LedgerBinding(context, route.handler.path.split('?', 1)[0] + ':' + route.model_id)
+    binding = _LedgerBinding(context, route.handler.path.split('?', 1)[0] + ':' + route.model_id, model_id=route.model_id)
     token = _LEDGER_REQUEST.set(binding)
     emit = getattr(route.handler, '_emit', None)
     if emit is not None:
