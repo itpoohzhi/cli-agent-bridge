@@ -83,28 +83,26 @@ def _is_non_retryable_stream_client_error(code: str, err_type: str) -> bool:
     return False
 
 
-def failure_kind(error: BaseException, policy_engine: RetryPolicyEngine | None = None) -> str:
-    """Классифицирует отказ попытки для политики повторов и failover."""
-    if isinstance(error, RetryFailure):
-        return error.kind
-    if isinstance(error, (PreSendTransientError, AdapterPreSendError)) and not isinstance(error, RouteRefusal):
-        return "presend"
-    if not isinstance(error, RouteRefusal):
-        return "internal"
+def _refusal_code_type(error: RouteRefusal) -> tuple[str, str]:
     view = extract_refusal_error_view(error)
     raw_code = getattr(error, "error_code", "") or view.error_code or parse_upstream_error(error.response_body or b"")[0]
     raw_type = getattr(error, "error_type", "") or view.error_type
     code = raw_code if isinstance(raw_code, str) else str(raw_code or "")
     err_type = raw_type if isinstance(raw_type, str) else str(raw_type or "")
+    return code, err_type
+
+
+def _special_failure_kind(error: RouteRefusal, code: str, err_type: str) -> str | None:
     if code == "all_routes_open":
         return "circuit_open"
     if code == "empty_result":
         return "empty_result"
     if isinstance(error, UpstreamStreamRefusal) or getattr(error, "upstream_stream_error", False) is True:
-        # Клиентские ошибки потока не ретраятся и не уходят в failover.
         return "forbidden" if _is_non_retryable_stream_client_error(code, err_type) else "transport"
-    status = error.status_code
-    engine = policy_engine or RetryPolicyEngine()
+    return None
+
+
+def _status_failure_kind(status: object, code: str, engine: RetryPolicyEngine) -> str:
     if status == 502 and code in _LEGACY_TRANSPORT_502_CODES:
         return "transport"
     if isinstance(status, int) and engine.facade_enabled:
@@ -112,6 +110,19 @@ def failure_kind(error: BaseException, policy_engine: RetryPolicyEngine | None =
     if status == 502:
         return "internal"
     return "transient" if status in (503, 504) else "forbidden"
+
+
+def failure_kind(error: BaseException, policy_engine: RetryPolicyEngine | None = None) -> str:
+    """Классифицирует отказ попытки для политики повторов и failover."""
+    if isinstance(error, RetryFailure):
+        return error.kind
+    if not isinstance(error, RouteRefusal):
+        return "presend" if isinstance(error, (PreSendTransientError, AdapterPreSendError)) else "internal"
+    code, err_type = _refusal_code_type(error)
+    special = _special_failure_kind(error, code, err_type)
+    if special is not None:
+        return special
+    return _status_failure_kind(error.status_code, code, policy_engine or RetryPolicyEngine())
 
 
 class RequestRetryOrchestrator:
