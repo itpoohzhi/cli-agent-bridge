@@ -12,6 +12,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 
 from core import runtime_env
+from core.session_affinity import cache_series_affinity_enabled, session_affinity
 from core.subscription_pool_client import (
     LeaseAcquisition,
     PoolClientConfig,
@@ -191,6 +192,32 @@ def _record_lease_telemetry(exchange: Any, lease: LeaseAcquisition) -> None:
         _LOG.debug("[pool-lease] telemetry meta hook failed: %s", type(exc).__name__)
 
 
+def _cache_series_session_id(
+    adapter: Any, exchange: Any, headers: Mapping[str, Any]
+) -> str | None:
+    if not cache_series_affinity_enabled():
+        return None
+    config = getattr(adapter, "config", None)
+    if not isinstance(config, Mapping):
+        return None
+    per_request = config.get("per_request_headers")
+    if not isinstance(per_request, Mapping):
+        return None
+    if not any(
+        "{session_affinity}" in str(template) for template in per_request.values()
+    ):
+        return None
+    raw_body = getattr(exchange, "raw_body", None)
+    if not isinstance(raw_body, (bytes, bytearray)):
+        return None
+    namespace = getattr(adapter, "id", None)
+    if not namespace:
+        namespace = config.get("id")
+    if not isinstance(namespace, str) or not namespace:
+        return None
+    return session_affinity(bytes(raw_body), headers, namespace)
+
+
 def acquire_attempt_lease(adapter: Any, exchange: Any) -> AttemptPoolLease:
     if not pool_lease_enabled():
         return AttemptPoolLease(adapter, None)
@@ -198,7 +225,11 @@ def acquire_attempt_lease(adapter: Any, exchange: Any) -> AttemptPoolLease:
     if vendor is None:
         return AttemptPoolLease(adapter, None)
     headers = {str(key).lower(): value for key, value in exchange.headers.items()}
-    session = headers.get("x-opencode-session") or headers.get("x-subagent-id")
+    session = (
+        _cache_series_session_id(adapter, exchange, headers)
+        or headers.get("x-opencode-session")
+        or headers.get("x-subagent-id")
+    )
     model = str(exchange.request.get("model") or "")
     ttl_s = max(60, min(720, int(adapter.config.get("timeout_s", 180)) + 60))
     configured_egress = _configured_egress_profile(adapter.config)
