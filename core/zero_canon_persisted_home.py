@@ -51,7 +51,7 @@ def _verify_muse_slot_sterility(root: Path, zc_home: Path, zc_cfg: Path) -> None
         raise RuntimeError("zero_canon_dirty_home")
     xdg_parents = (
         zc_home / ".config", zc_home / ".local", zc_home / ".cache",
-        zc_home / ".local" / "share", zc_home / ".local" / "state", root / "tmp",
+        zc_home / ".local" / "share", zc_home / ".local" / "state", zc_home / "tmp", root / "tmp",
     )
     resolved_home = zc_home.resolve()
     for p in xdg_parents:
@@ -114,12 +114,15 @@ def _persisted_muse_env(driver: object, base_env: Mapping[str, str], root: Path)
         env["MUSE_BIN"] = bin_path
     resolved_root = root.resolve()
     resolved_home = zc_home.resolve()
-    tmp_dir = root / "tmp"
+    real_home = str(base_env.get("HOME") or Path.home())
+    tmp_dir = zc_home / "tmp"
     ensure_private_dir(tmp_dir, 0o700)
     resolved_tmp = tmp_dir.resolve()
-    if not resolved_home.is_relative_to(resolved_root) or not resolved_tmp.is_relative_to(resolved_root):
+    if not resolved_home.is_relative_to(resolved_root) or not resolved_tmp.is_relative_to(resolved_home):
         raise RuntimeError("zero_canon_dirty_home")
-    env["HOME"] = str(resolved_home)
+    for xdg_dir in (zc_home / ".local", zc_home / ".local" / "share", zc_home / ".cache", zc_home / ".local" / "state"):
+        ensure_private_dir(xdg_dir, 0o700)
+    env["HOME"] = real_home
     env["XDG_CONFIG_HOME"] = str((zc_home / ".config").resolve())
     env["XDG_DATA_HOME"] = str((zc_home / ".local" / "share").resolve())
     env["XDG_CACHE_HOME"] = str((zc_home / ".cache").resolve())

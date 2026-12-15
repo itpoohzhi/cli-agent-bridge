@@ -81,22 +81,31 @@ def _manager(driver: object, idle: float = 180.0) -> tuple[StdioSessionManager, 
     return StdioSessionManager(pool, driver, _config(idle)), pool  # type: ignore[arg-type]
 
 
-def test_infer_protocol_recognizes_claude_and_codex() -> None:
-    # По умолчанию kill-switch выключен (fail-safe): legacy behaviour -> stream-json.
-    assert infer_protocol("claude-p", {}, {}, environ={}) == "stream-json"
-    assert infer_protocol("codex", {}, {}, environ={}) == "stream-json"
+def test_infer_protocol_recognizes_claude_and_codex(tmp_path: Path) -> None:
+    missing_cfg = tmp_path / "missing_dynamic.json"
+    # Изолируемся от хостового dynamic_config.json: при выключенных флагах -> stream-json.
+    assert infer_protocol("claude-p", {}, {}, environ={}, config_path=missing_cfg) == "stream-json"
+    assert infer_protocol("codex", {}, {}, environ={}, config_path=missing_cfg) == "stream-json"
     # С включённым kill-switch переключается на нативные протоколы.
     enabled = {"STDIO_RESIDENT_CLAUDE_CODEX_PROTOCOL_ENABLED": "1"}
-    assert infer_protocol("claude-p", {}, {}, environ=enabled) == "claude-stream-json"
-    assert infer_protocol("claude", {}, {}, environ=enabled) == "claude-stream-json"
-    assert infer_protocol("codex", {}, {}, environ=enabled) == "codex-app-server"
-    assert infer_protocol("x", {"wrapper": "/opt/bin/claude-p-cli.sh"}, {}, environ=enabled) == "claude-stream-json"
-    assert infer_protocol("x", {"wrapper_path": "/opt/bin/codex"}, {}, environ=enabled) == "codex-app-server"
+    assert infer_protocol("claude-p", {}, {}, environ=enabled, config_path=missing_cfg) == "claude-stream-json"
+    assert infer_protocol("claude", {}, {}, environ=enabled, config_path=missing_cfg) == "claude-stream-json"
+    assert infer_protocol("codex", {}, {}, environ=enabled, config_path=missing_cfg) == "codex-app-server"
+    assert infer_protocol("x", {"wrapper": "/opt/bin/claude-p-cli.sh"}, {}, environ=enabled, config_path=missing_cfg) == "claude-stream-json"
+    assert infer_protocol("x", {"wrapper_path": "/opt/bin/codex"}, {}, environ=enabled, config_path=missing_cfg) == "codex-app-server"
+    # Флаг v2 (через env или dynamic_config.json) переводит codex на codex-app-server-v2.
+    v2_env = {"BRIDGE_CODEX_APP_SERVER_V2_ENABLED": "1"}
+    assert infer_protocol("codex", {}, {}, environ=v2_env, config_path=missing_cfg) == "codex-app-server-v2"
+    assert infer_protocol("codex", {}, {}, environ={**enabled, **v2_env}, config_path=missing_cfg) == "codex-app-server-v2"
+    assert infer_protocol("x", {"wrapper_path": "/opt/bin/codex"}, {}, environ=v2_env, config_path=missing_cfg) == "codex-app-server-v2"
+    v2_cfg = tmp_path / "dynamic_config.json"
+    v2_cfg.write_text('{"BRIDGE_CODEX_APP_SERVER_V2_ENABLED": true}', encoding="utf-8")
+    assert infer_protocol("codex", {}, {}, environ={}, config_path=v2_cfg) == "codex-app-server-v2"
     # Регрессия: прежние выводы и явная опция не изменились.
-    assert infer_protocol("muse", {}, {}, environ={}) == "msp-v1"
-    assert infer_protocol("opencode", {}, {}, environ={}) == "opencode-acp"
-    assert infer_protocol("claude-p", {}, {"protocol": "acp"}, environ={}) == "acp"
-    assert infer_protocol("other", {}, {}, environ=enabled) == "stream-json"
+    assert infer_protocol("muse", {}, {}, environ={}, config_path=missing_cfg) == "msp-v1"
+    assert infer_protocol("opencode", {}, {}, environ={}, config_path=missing_cfg) == "opencode-acp"
+    assert infer_protocol("claude-p", {}, {"protocol": "acp"}, environ={}, config_path=missing_cfg) == "acp"
+    assert infer_protocol("other", {}, {}, environ=enabled, config_path=missing_cfg) == "stream-json"
 
 
 def test_slot_affinity_key_review_profile_is_backward_compatible() -> None:
@@ -156,12 +165,19 @@ def test_rate_limit_fails_fast_without_waiting_idle_timeout(agent: Path) -> None
 
 
 def test_idle_timeout_is_timeout_error_and_eof_is_runtime_error(agent: Path) -> None:
-    manager, pool = _manager(StreamJsonDriver(), idle=0.4)
+    idle = 0.4
+    manager, pool = _manager(StreamJsonDriver(), idle=idle)
+    # Задаём явный first_progress_timeout_s, т.к. silent-агент не шлёт первый чанк.
+    timeouts = {"first_progress_timeout_s": idle, "turn_idle_timeout_s": idle}
     try:
         with pytest.raises(TimeoutError):
-            manager.execute_turn(_key("t"), "hi", lambda: [sys.executable, str(agent), "silent"], str(ROOT))
+            manager.execute_turn(
+                _key("t"), "hi", lambda: [sys.executable, str(agent), "silent"], str(ROOT), turn_context=timeouts
+            )
         with pytest.raises(RuntimeError, match="ended before the terminal marker") as info:
-            manager.execute_turn(_key("e"), "hi", lambda: [sys.executable, str(agent), "eof"], str(ROOT))
+            manager.execute_turn(
+                _key("e"), "hi", lambda: [sys.executable, str(agent), "eof"], str(ROOT), turn_context=timeouts
+            )
         assert not isinstance(info.value, TimeoutError)
     finally:
         pool.shutdown()
@@ -244,7 +260,28 @@ def test_codex_zero_canon_env_drops_mcp_and_agents_md(tmp_path: Path) -> None:
     env = driver.build_zero_canon_env({"HOME": str(tmp_path / "real"), "PATH": "/bin"}, str(root))
     assert env["HOME"] == str(root) and env["CODEX_HOME"] == str(root / ".codex")
     config = tomllib.loads((root / ".codex" / "config.toml").read_text())
-    assert config == {"model": "gpt-x", "profiles": {"fast": {"model": "m"}}, "project_doc_max_bytes": 0}
+    # Сохранённые пользовательские поля и обнуление проектных инструкций.
+    assert config["model"] == "gpt-x"
+    assert config["profiles"] == {"fast": {"model": "m"}}
+    assert config["project_doc_max_bytes"] == 0
+    # Запрещённые секции удалены, а защитные поля slim Zero-Canon принудительно отключены.
+    for forbidden in ("mcp_servers", "plugins", "notify", "hooks"):
+        assert forbidden not in config
+    for key in (
+        "include_permissions_instructions",
+        "include_apps_instructions",
+        "include_collaboration_mode_instructions",
+        "include_environment_context",
+        "include_environment_context_time",
+    ):
+        assert config[key] is False
+    assert config["web_search"] == "disabled"
+    assert config["memories"] == {"generate_memories": False, "use_memories": False}
+    assert config["agents"] == {"enabled": False}
+    features = config["features"]
+    assert isinstance(features, dict) and features
+    assert all(enabled is False for enabled in features.values())
+    assert {"plugins", "apps", "shell_tool", "multi_agent", "memories"} <= set(features)
     assert (root / ".codex" / "auth.json").read_text() == '{"token": "t"}'
     assert not (root / ".codex" / "AGENTS.md").exists()
     argv = driver.build_zero_canon_argv(["codex"], model="gpt-x", effort="high")
@@ -277,7 +314,7 @@ def test_opencode_driver_denies_permission_in_zero_canon(tmp_path: Path) -> None
     assert zc_chunk is not None and json.loads(zc_chunk.reply_bytes.decode())["result"]["decision"] == "deny"
 
 
-def test_muse_driver_supports_zero_canon_isolation(tmp_path: Path) -> None:
+def test_muse_driver_supports_zero_canon_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from adapters.stdio_drivers.muse_driver import MuseMspDriver
 
     src = tmp_path / "real_home"
@@ -286,9 +323,15 @@ def test_muse_driver_supports_zero_canon_isolation(tmp_path: Path) -> None:
     (src / ".config" / "muse" / "settings.json").write_text(
         '{"provider": "meta", "hooks": ["bad"]}', encoding="utf-8"
     )
+    monkeypatch.setenv("HOME", str(src))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     driver = MuseMspDriver()
-    env = driver.build_zero_canon_env({"HOME": str(src), "PATH": "/bin"}, str(tmp_path / "iso"))
-    assert env["HOME"] == str((tmp_path / "iso" / "home").resolve())
+    iso = tmp_path / "iso"
+    env = driver.build_zero_canon_env({"HOME": str(src), "PATH": "/bin"}, str(iso))
+    assert env["HOME"] == str(src)
+    assert env["XDG_CONFIG_HOME"] == str((iso / "home").resolve() / ".config")
+    for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "TMPDIR"):
+        assert Path(env[key]).resolve().is_relative_to(iso.resolve())
     assert env["BRIDGE_ZERO_CANON"] == "1"
     argv = driver.build_zero_canon_argv(["muse", "serve"])
     assert "--preset" in argv and "empty" in argv

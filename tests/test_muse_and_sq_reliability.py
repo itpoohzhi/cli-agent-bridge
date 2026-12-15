@@ -495,11 +495,19 @@ def test_muse_zero_canon_argv_forces_preset_empty_even_if_caller_overrides_it() 
     assert "danger" not in argv
 
 
-def test_muse_zero_canon_env_roots_home_strictly_under_the_zc_root(tmp_path: Path) -> None:
+def test_muse_zero_canon_env_preserves_home_and_isolates_xdg_tmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src_home = tmp_path / "real_home"
+    src_home.mkdir()
+    monkeypatch.setenv("HOME", str(src_home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     driver = MuseMspDriver()
-    env = driver.build_zero_canon_env({}, str(tmp_path))
-    home = Path(env["HOME"])
-    assert home.is_relative_to(tmp_path.resolve()) or home.is_relative_to(tmp_path)
+    zc_root = tmp_path / "zc"
+    env = driver.build_zero_canon_env({}, str(zc_root))
+    assert env["HOME"] == str(src_home)
+    for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "TMPDIR"):
+        assert Path(env[key]).resolve().is_relative_to(zc_root.resolve())
 
 
 # ---------------------------------------------------------------------------

@@ -9,7 +9,7 @@ from typing import Any
 
 from adapters.stdio_drivers.muse_codec import build_session_start_msg, uuid7
 
-# The six flags present in the driver's ``_MUSE_SERVE_ARGS`` (``serve`` and the
+# The five flags present in the driver's ``_MUSE_SERVE_ARGS`` (``serve`` and the
 # flag values such as ``meta``/``empty`` are not flags).
 SUPPORTED_MUSE_SERVE_FLAGS: frozenset[str] = frozenset({
     "--provider",
@@ -17,7 +17,6 @@ SUPPORTED_MUSE_SERVE_FLAGS: frozenset[str] = frozenset({
     "--disable-write",
     "--disable-shell",
     "--disable-request-user-input",
-    "--no-session-log",
 })
 
 _DEFAULT_APPROVAL_MODE = "denyUnmatched"
