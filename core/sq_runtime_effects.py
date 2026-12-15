@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from pathlib import Path
 from threading import RLock
@@ -9,6 +10,7 @@ from threading import RLock
 from core.sq_cache_lock import CacheLockError, LockedCacheMirror, is_owned_record
 from core.sq_cache_projection import CacheProjectionDelta, CoalescingCacheProjector
 from core.sq_checkpoint import (
+    CheckpointCorruptError,
     CheckpointEnvelope,
     HealthCheckpointStore,
     records_to_entries,
@@ -17,6 +19,8 @@ from core.sq_episode_policy import mirror_ttl_s
 from core.sq_epoch import EpochOwner
 from core.sq_health_owner import PairHealthOwner
 from core.sq_types import ConfigSnapshot, Effect, EffectKind
+
+logger = logging.getLogger(__name__)
 
 class RuntimeEffects:
     """Retain one latest checkpoint and at most configured pair projection intents.
@@ -66,8 +70,22 @@ class RuntimeEffects:
         records = self.owner.snapshots()
         if len(records) > self.config.max_pairs:
             raise ValueError("SQ checkpoint pending capacity exceeded")
+        # A sample/quarantine-start timestamp newer than the checkpoint's own saved_at_s makes
+        # `checkpoint.save()` raise CheckpointCorruptError on restore; clamp saved_at_s so that
+        # is structurally impossible, regardless of any residual clock/ordering skew upstream.
+        saved_at = max(
+            (
+                now_s,
+                *(sample.at_s for record in records for sample in record.samples),
+                *(
+                    record.quarantine_started_at_s
+                    for record in records
+                    if record.quarantine_started_at_s is not None
+                ),
+            )
+        )
         self._pending_checkpoint = CheckpointEnvelope(
-            stamp.boot_id, stamp.epoch, now_s, records_to_entries(records)
+            stamp.boot_id, stamp.epoch, saved_at, records_to_entries(records)
         )
 
     def _enqueue_mirror_effect(self, effect: Effect) -> None:
@@ -159,12 +177,22 @@ class RuntimeEffects:
                     if not self.checkpoint.save(pending):
                         self.last_error = "checkpoint_save_rejected"
                         return False
+                except CheckpointCorruptError:
+                    # A poisoned snapshot must never permanently block recovery: drop it,
+                    # recapture fresh (clamped) state for a later retry, and still fall
+                    # through to drain the projector below so MIRROR_CACHE_CLEAR updates
+                    # (e.g. Muse quarantine auto-exit) are never stuck behind a bad checkpoint.
+                    logger.warning("sq_checkpoint_corrupt_recaptured", exc_info=True)
+                    self.last_error = "checkpoint_save_corrupt_recaptured"
+                    self._capture(now_s)
+                    self._force_pending = True
                 except Exception:
                     self.last_error = "checkpoint_save_failed"
                     raise
-                self.last_successful_flush_at_s = now_s
-                self._pending_checkpoint = None
-                self._force_pending = False
+                else:
+                    self.last_successful_flush_at_s = now_s
+                    self._pending_checkpoint = None
+                    self._force_pending = False
             deltas = self.projector.drain(self.config.max_pairs)
             if deltas:
                 try:

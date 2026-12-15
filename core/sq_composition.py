@@ -133,8 +133,9 @@ class SlidingQuarantineRuntime:
 
     def decide_route(self, model_id: str, transport_id: str, now_s: float | None = None) -> Decision:
         """Reconcile expiry effects before publishing the pair admission decision."""
-        pair, now = PairKey(model_id, transport_id), _now(now_s)
+        pair = PairKey(model_id, transport_id)
         with self._lock:
+            now = _now(now_s)
             if not self._reload(now):
                 return Decision(True, "disabled", self.epoch_owner.epoch, pair, HealthState.LIVE)
             self._effects(self.owner.reconcile_expiries(now, self.epoch_owner.epoch, pair), now)
@@ -143,8 +144,8 @@ class SlidingQuarantineRuntime:
     def record_outcome(self, pair: PairKey, outcome: Outcome,
                        now_s: float | None = None, retry_after_s: float | None = None) -> None:
         """Record traffic only under the enabled policy after expiry recovery."""
-        now = _now(now_s)
         with self._lock:
+            now = _now(now_s)
             if not self._reload(now):
                 return
             self._effects(self.owner.reconcile_expiries(now, self.epoch_owner.epoch, pair), now)
@@ -259,8 +260,8 @@ class SlidingQuarantineRuntime:
 
     def unban(self, pair: PairKey, now_s: float | None = None) -> None:
         """Recover explicitly and synchronously apply durable cache removal."""
-        now = _now(now_s)
         with self._lock:
+            now = _now(now_s)
             if self._reload(now):
                 self._effects(self.owner.manual_unban(pair, now, self.epoch_owner.epoch)[1], now)
 

@@ -1033,7 +1033,7 @@ def _scan_agent_instructions_maxbytes(
             config_indent = child_indent = -1  # блок config закрыт
         if (
             in_plugin
-            and indent == plugin_indent + 2
+            and indent > plugin_indent
             and re.match(r"^[\"']?disabled[\"']?\s*:", stripped)
         ):
             if (
@@ -1048,7 +1048,7 @@ def _scan_agent_instructions_maxbytes(
             continue
         if (
             in_plugin
-            and indent == plugin_indent + 2
+            and indent > plugin_indent
             and re.match(r"^[\"']?config[\"']?\s*:", stripped)
         ):
             configs += 1  # ключ config считается в любой форме значения (block, flow `{...}`, inline)
@@ -1060,10 +1060,13 @@ def _scan_agent_instructions_maxbytes(
         if config_indent >= 0 and child_indent < 0:
             child_indent = indent
         found = re.match(r"^[\"']?maxBytes[\"']?\s*:\s*(.*?)\s*$", stripped)
-        if found:
-            hits.append(
-                (found.group(1), in_plugin and configs == 1 and indent == child_indent)
-            )
+        # Только совпадения внутри единственного блока config плагина agent-instructions;
+        # maxBytes-подобный текст за пределами этого блока не создаёт ложной неоднозначности.
+        if found and in_plugin and configs == 1:
+            # Отбрасывает хвостовой `# ...` комментарий (и пробел перед ним), чтобы
+            # `"4096  # bytes"` считался валидным числом, а не PROFILE_MAXBYTES_UNREADABLE.
+            value = re.sub(r"\s*#.*$", "", found.group(1))
+            hits.append((value, indent == child_indent))
     if (
         scope_count != 1
         or plugins != 1

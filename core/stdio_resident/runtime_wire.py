@@ -177,13 +177,26 @@ def _drain_after_cancel(driver: Any, handle: Any, turn_ctx: dict[str, Any], wait
             _track_fsm_ids(decoded, turn_ctx)
         if driver.is_terminal(raw_line, decoded):
             break
+def _handle_is_dead(handle: object) -> bool:
+    """True only when the handle positively reports its child process is gone."""
+    alive_fn = getattr(handle, "is_alive", None)
+    if not callable(alive_fn):
+        return False
+    try:
+        return alive_fn() is False
+    except Exception:
+        return False
 def _write_cancel_payload(driver: object, handle: object, turn_ctx: Mapping[str, object]) -> None:
+    if _handle_is_dead(handle):
+        logger.debug("resident_cancel_skipped_child_dead")
+        return
     if payload := _resolve_cancel_payload(driver, turn_ctx):
         try:
             if callable(write_fn := getattr(handle, "write", None)):
                 _ = write_fn(payload)
         except Exception as exc:
-            logger.warning("resident_cancel_write_failed: %s", type(exc).__name__)
+            level = logging.DEBUG if _handle_is_dead(handle) else logging.WARNING
+            logger.log(level, "resident_cancel_write_failed: %s", type(exc).__name__)
 def _finish_mcp_capture(driver: Any, handle: Any, turn_ctx: dict[str, Any], srv: McpLoopbackServer, *, cancel: bool = True) -> DecodedChunk:
     srv.wait_for_coalesce()
     if cancel:

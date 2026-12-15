@@ -178,7 +178,7 @@ def _record_usage(rec: object) -> _StepUsage | None:
     return parsed.as_tuple()
 
 
-def _best_planner_usage(lines: list[bytes]) -> _StepUsage | None:
+def _best_planner_usage(lines: list[bytes], min_step_index: int = 0) -> _StepUsage | None:
     """RW-004: байтовый предфильтр до decode/json.loads; выбирает максимальный step_index."""
     best: _StepUsage | None = None
     for line in lines:
@@ -189,19 +189,19 @@ def _best_planner_usage(lines: list[bytes]) -> _StepUsage | None:
         except (UnicodeDecodeError, ValueError, RecursionError):
             continue
         usage = _record_usage(parsed)
-        if usage is None:
+        if usage is None or usage[0] < min_step_index:
             continue
         if best is None or usage[0] > best[0]:
             best = usage
     return best
 
 
-def _adaptive_best_usage(path: Path) -> _StepUsage | None:
+def _adaptive_best_usage(path: Path, min_step_index: int = 0) -> _StepUsage | None:
     """RW-006: удваивает окно от DEFAULT_TAIL_BYTES до MAX_ADAPTIVE_TAIL_BYTES / начала файла."""
     window = DEFAULT_TAIL_BYTES
     while True:
         lines, had_more_prefix = _read_tail_window(path, window)
-        usage = _best_planner_usage(lines)
+        usage = _best_planner_usage(lines, min_step_index)
         if usage is not None or not had_more_prefix or window >= MAX_ADAPTIVE_TAIL_BYTES:
             return usage
         window = min(MAX_ADAPTIVE_TAIL_BYTES, window * 2)
@@ -231,6 +231,7 @@ def recover_step_usage_snapshot(
     select_transcript_fn: Callable[[str], Path | None] | None = None,
     snapshot_factory: Callable[..., StepUsageSnapshot] | None = None,
     max_tail_bytes: int | None = None,
+    min_step_index: int = 0,
 ) -> StepUsageSnapshot:
     """RW-003: явное окно читается ровно (без расширения); None -> адаптивное расширение."""
     if snap.last_step_usage is not None or not cid or select_transcript_fn is None:
@@ -244,9 +245,9 @@ def recover_step_usage_snapshot(
     if path is None:
         return snap
     if max_tail_bytes is not None:
-        usage = _best_planner_usage(_read_tail_window(path, max_tail_bytes)[0])
+        usage = _best_planner_usage(_read_tail_window(path, max_tail_bytes)[0], min_step_index)
     else:
-        usage = _adaptive_best_usage(path)
+        usage = _adaptive_best_usage(path, min_step_index)
     if usage is None:
         return snap
     return _apply_usage(snap, usage, snapshot_factory)
@@ -262,10 +263,11 @@ def prepare_step_usage_snapshot(
         Callable[[str], Path | None],
         Callable[..., StepUsageSnapshot],
     ],
+    min_step_index: int = 0,
 ) -> StepUsageSnapshot:
     empty_snap, cid_re, select_fn, snap_cls = deps
     cid = preserve_source_cid(out, run, cid_re=cid_re)
     base: StepUsageSnapshot = snap if _is_usage_snapshot(snap) else empty_snap
     if getattr(base, "last_step_usage", None) is not None:
         return base
-    return recover_step_usage_snapshot(cid, base, select_transcript_fn=select_fn, snapshot_factory=snap_cls)
+    return recover_step_usage_snapshot(cid, base, select_transcript_fn=select_fn, snapshot_factory=snap_cls, min_step_index=min_step_index)

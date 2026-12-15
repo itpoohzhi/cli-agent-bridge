@@ -5,6 +5,10 @@ import re
 from collections.abc import Collection
 
 _HEADERS = (
+    ("ACK [CHUNK] ", " nonce="),
+    ("ACK [CHUNK] ", " (nonce="),
+    ("ACK _CHUNK ", " nonce="),
+    ("ACK _CHUNK ", " (nonce="),
     ("ACK CHUNK ", " nonce="),
     ("ACK CHUNK ", " (nonce="),
     ("ACK_CHUNK ", " nonce="),
@@ -16,22 +20,26 @@ _HEADERS = (
 _NONCE = r"[A-Za-z0-9_-]+"
 
 
+def _literal_pattern(literal: str) -> str:
+    return re.escape(literal).replace(r"\ ", r"[ \t]+")
+
+
 def _prefixes(literal: str) -> str:
-    return "(?:" + "|".join(re.escape(literal[:i]) for i in range(len(literal) + 1)) + ")"
+    return "(?:" + "|".join(_literal_pattern(literal[:i]) for i in range(len(literal) + 1)) + ")"
 
 
 _SERVICE = re.compile(
     "(?:" + "|".join(
-        re.escape(head) + r"[0-9]+/[0-9]+" + re.escape(tail)
+        _literal_pattern(head) + r"[0-9]+/[0-9]+" + _literal_pattern(tail)
         for head, tail in _HEADERS
-    ) + ")(?P<nonce>" + _NONCE + ")"
+    ) + ")(?P<nonce>" + _NONCE + ")", re.IGNORECASE
 )
 _PENDING = re.compile("(?:" + "|".join(
-    _prefixes(head) + "|" + re.escape(head)
+    _prefixes(head) + "|" + _literal_pattern(head)
     + r"[0-9]+(?:/[0-9]*(?:" + _prefixes(tail)
-    + "|" + re.escape(tail) + _NONCE + r"?)?)?"
+    + "|" + _literal_pattern(tail) + _NONCE + r"?)?)?"
     for head, tail in _HEADERS
-) + ")")
+) + ")", re.IGNORECASE)
 
 
 class AckChunkReasoningFilter:

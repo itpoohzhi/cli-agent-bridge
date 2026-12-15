@@ -116,8 +116,8 @@ def test_post_call_fsm_other_active_events() -> None:
         assert dec.next_state is S.ACTIVE
         assert dec.raise_parse_error is False
 
-    assert mod.PostCallFSM.decide(S.ACTIVE, E.ORPHAN_REASONING_CLOSE, strict_ctx).next_state is S.FAILED
-    assert mod.PostCallFSM.decide(S.ACTIVE, E.ORPHAN_REASONING_CLOSE, loose_ctx).next_state is S.ACTIVE
+    assert mod.PostCallFSM.decide(S.ACTIVE, E.ORPHAN_REASONING_CLOSE, strict_ctx).next_state is S.POST_CALL_SUPPRESSED
+    assert mod.PostCallFSM.decide(S.ACTIVE, E.ORPHAN_REASONING_CLOSE, loose_ctx).next_state is S.POST_CALL_SUPPRESSED
 
     assert mod.PostCallFSM.decide(S.ACTIVE, E.ORPHAN_OTHER_SERVICE_TAG, strict_ctx).next_state is S.FAILED
     assert mod.PostCallFSM.decide(S.ACTIVE, E.ORPHAN_OTHER_SERVICE_TAG, reject_ctx).next_state is S.FAILED

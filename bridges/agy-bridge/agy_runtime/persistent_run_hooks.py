@@ -86,6 +86,8 @@ def start_run_process(run: object, ctx: RunSpawnContext) -> float:
             setattr(run, "_persistent_reused", lease.reused)
             setattr(run, "proc", lease.handle.proc)
             return t0
+        if run_cid or ctx.chat_key:
+            pool.evict_conversation(cid=run_cid, chat_key=ctx.chat_key)
         setattr(run, "proc", ctx.spawn_cold())
     except BaseException:
         ctx.on_cold_fail()
@@ -247,6 +249,8 @@ def release_run_persistent(
             success=bool(success and not cancel and not cancelled_now),
             cancel=cancel, cid=cid, still_enabled=pw_cfg.enabled, max_slots=pw_cfg.max_slots,
         ),
+        last_step_idx=max((v for v in (getattr(run, "_last_step_index", None), getattr(getattr(run, "_tail", None), "last_step_idx", None),
+            getattr(getattr(run, "_tail", None), "poll_watermark", 0) - 1) if type(v) is int and v >= 0), default=None),
     )
 
 

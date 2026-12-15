@@ -45,7 +45,7 @@ def extract_reasoning_summary(item: Mapping[str, object]) -> str:
     parts = [p for p in raw_summary if isinstance(p, str) and p]
     if not parts:
         return ""
-    return "\n".join(parts) if len(parts) > 1 else parts[0]
+    return "\n\n".join(parts) if len(parts) > 1 else parts[0]
 
 
 def _extract_item_identity(item: Mapping[str, object]) -> tuple[str, str, str]:

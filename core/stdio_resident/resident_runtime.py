@@ -18,7 +18,11 @@ from core.exec_profile_types import ExecPlan
 from core.p12_hub_cancel_seam import bind_resident_slot_pgid
 from core.resident_canonical import _fail_if
 from core.resident_history import ResidentHistoryTracker, build_assistant_transcript_item, plan_history_transition
-from core.resident_identity import ResidentAuthError as ResidentAuthError, ResidentRequestError as ResidentRequestError
+from core.resident_identity import (
+    ResidentAuthError as ResidentAuthError,
+    ResidentRequestError as ResidentRequestError,
+    register_dsh_fallback_post_turn_anchor,
+)
 from core.resident_turn_envelope import ResidentTurnEnvelope
 from core.session_plane.zc_env_guard import is_zero_canon_keyed_resident_enabled
 from core.stdio_resident.codex_standby_adapter import maybe_run_codex_standby_hook
@@ -194,7 +198,7 @@ class ResidentBridgeRuntime:
         last_ka_ref = [time.monotonic()]
         try:
             for decoded in self._driver_chunks(state, last_ka_ref):
-                has_semantics |= bool(decoded.text or decoded.reasoning or decoded.tool_calls)
+                has_semantics |= bool(decoded.text or decoded.tool_calls)
                 state.dispatched = any((state.dispatched, bool(getattr(decoded, "dispatched", False))))
                 if isinstance(lease, ExecTurnLease) and (lease.cancelled or lease.revoked):
                     raise ResidentCancelledError("exec_lease_revoked")
@@ -223,8 +227,13 @@ class ResidentBridgeRuntime:
         if state.options.terminal_validator:
             state.options.terminal_validator(text)
         item = build_assistant_transcript_item(text, tool_calls)
+        self._register_dsh_fallback_anchor(state, text, tool_calls)
         leave_s = float(getattr(self._config, "leave_timeout_s", 2.0))
-        teardown_driver_turn(self._driver, state.slot.handle, state.options.extra_turn_context, leave_s)
+        try:
+            teardown_driver_turn(self._driver, state.slot.handle, state.options.extra_turn_context, leave_s)
+        except ResidentStreamError as exc:
+            self._evict_after_failed_teardown(state, exc)
+            return
         state.slot_released = self._pool.release(state.slot.slot_id, success=True, lease_id=state.slot.lease_id)
         _fail_if(not state.slot_released, PreDispatchResidentError("lease_lost_before_release"))
         state.released_gen = cast(int, state.slot.handle.generation)
@@ -239,6 +248,37 @@ class ResidentBridgeRuntime:
                     cast(list[Any], sink).append((state.session_key, binding))
         else:
             self._close_binding(_binding_of(self._tracker.invalidate(state.session_key)))
+        if isinstance(lease := (state.options.extra_turn_context or {}).get("_exec_lease"), ExecTurnLease):
+            lease.mark_completed()
+        state.committed_ok = True
+    def _register_dsh_fallback_anchor(
+        self, state: _TurnState, text: str, tool_calls: list[dict[str, object]] | None
+    ) -> None:
+        """Register the DSH-fallback continuity anchor now that a real reply exists (clean commit)."""
+        ctx = state.options.extra_turn_context
+        anchor = ctx.get("_dsh_fallback_anchor") if isinstance(ctx, dict) else None
+        if not isinstance(anchor, dict):
+            return
+        try:
+            register_dsh_fallback_post_turn_anchor(
+                str(anchor.get("principal_hash") or ""),
+                str(anchor.get("model") or ""),
+                str(anchor.get("cwd") or ""),
+                anchor.get("messages"),
+                text,
+                str(anchor.get("chain") or ""),
+                tool_calls=tool_calls,
+            )
+        except Exception:
+            _LOGGER.debug("dsh_fallback_anchor_register_failed", exc_info=True)
+
+    def _evict_after_failed_teardown(self, state: _TurnState, exc: Exception) -> None:
+        """Turn already produced its terminal: evict the slot but keep the user's response."""
+        _LOGGER.warning("resident_turn_teardown_failed_after_terminal: %s; evicting slot", exc)
+        state.slot_released = self._pool.release(state.slot.slot_id, cancel=True, lease_id=state.slot.lease_id)
+        if isinstance(gen := state.slot.handle.generation, int):
+            state.released_gen = gen
+        self._close_binding(_binding_of(self._tracker.invalidate(state.session_key)))
         if isinstance(lease := (state.options.extra_turn_context or {}).get("_exec_lease"), ExecTurnLease):
             lease.mark_completed()
         state.committed_ok = True

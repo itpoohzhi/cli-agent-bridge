@@ -12,6 +12,16 @@ VERIFIED_ZERO_CANON_DRIVER_IDENTITIES: frozenset[tuple[str, str, str]] = frozens
     ("core.stdio_resident.claude_driver", "ClaudeStreamJsonDriver", "claude-stream-json"),
     ("adapters.stdio_drivers.qoder_driver", "QoderAcpDriver", "qoder-acp"),
     ("core.stdio_resident.codex_driver", "CodexAppServerV2Driver", "codex-app-server-v2"),
+    # Verified: `build_zero_canon_argv` force-sets `--preset empty` (zero registered tool
+    # capabilities, including web tools); `build_zero_canon_env` roots HOME under the Zero-Canon
+    # `zc-*` directory (`ZeroCanonIsolation.env()` fail-closes on any standard-HOME leak); the
+    # resident baseline argv (always active, not just Zero-Canon) additionally carries
+    # `--disable-write --disable-shell --disable-request-user-input --no-session-log`. Combined
+    # with the generic stdio_resident probe contract (`emulate_tools=False`, `tools=None`,
+    # `suppress_builtin_tools=True`, `max_tokens=1` -- see `tests/test_sq_probe_backends.py`),
+    # this satisfies the isolation bar for unattended background quarantine recovery probes.
+    ("adapters.stdio_drivers.muse_driver", "MuseMspDriver", "msp-v1"),
+    ("adapters.stdio_drivers.muse_session_lifecycle", "MuseRetainingDriver", "msp-v1"),
 })
 
 def has_zero_canon_hooks(driver: object) -> bool:

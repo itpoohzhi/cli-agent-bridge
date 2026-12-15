@@ -1810,10 +1810,7 @@ class StreamNormalizer:
 
     def _apply_post_call_suppression(self, dec: _tpcp.PostCallDecision) -> None:
         if dec.log_cutoff_once:
-            msg = _tpcp.format_live_parser_error_log(
-                dec.reason or "post_call_orphan_tool_close", stage="post_call_cutoff", redact_fn=redact_log_text
-            )
-            logger.warning("%s", msg)
+            logger.info("post_call_cutoff_suppressed reason=%s", dec.reason or "post_call_orphan_tool_close")
         if dec.clear_tail_buf:
             self._buf = ""
             if self._parser is not None:
@@ -1832,6 +1829,9 @@ class StreamNormalizer:
         if dec.drop_silently:
             self._apply_post_call_suppression(dec)
             return False
+        if tag and not self._toolless_text and not self._reject_tools:
+            self._buf = self._buf[len(literal):]
+            return True
         return None
 
     def _handle_non_code_candidate(self, literal: str, kind: str, tag: str) -> bool | None:

@@ -146,6 +146,23 @@ _MUSE_DELTA_METHODS: frozenset[str] = frozenset(
 )
 
 
+def _muse_reasoning_key(raw: object) -> tuple[bool, tuple[str, str]] | None:
+    """Return ``(is_delta, (item_id, field))`` for Muse item events, else None."""
+    if not isinstance(raw, dict):
+        return None
+    method = raw.get("method")
+    if method in _MUSE_DELTA_METHODS:
+        params = raw.get("params")
+        if not isinstance(params, dict):
+            return True, ("", "")
+        item_id = params.get("itemId") or ""
+        item_field = params.get("field") or ""
+        return True, (str(item_id), str(item_field))
+    if method == "item/completed":
+        return False, ("", "")
+    return None
+
+
 def _muse_item_event(raw: object) -> tuple[bool, str] | None:
     if not isinstance(raw, dict):
         return None
@@ -157,6 +174,14 @@ def _muse_item_event(raw: object) -> tuple[bool, str] | None:
     if method == "item/completed":
         return False, ""
     return None
+
+
+def _reasoning_separator(tail: str, incoming: str) -> str:
+    """Blank-line separator that tops up whatever newlines already border the join."""
+    if incoming.startswith("\n\n") or tail.endswith("\n\n"):
+        return ""
+    have = (1 if tail.endswith("\n") else 0) + (1 if incoming.startswith("\n") else 0)
+    return "\n" * max(0, 2 - have)
 
 
 class TurnStreamAssembler:
@@ -192,6 +217,10 @@ class TurnStreamAssembler:
         self._aggregate_bytes: int = 0
         self._last_was_delta: bool = False
         self._last_item_id: str = ""
+        self._has_emitted_reasoning: bool = False
+        self._last_reasoning_tail: str = ""
+        self._last_reasoning_was_delta: bool = False
+        self._last_reasoning_key: tuple[str, str] = ("", "")
         self._bridge_result: BridgeResult | None = None
 
     @property
@@ -265,7 +294,7 @@ class TurnStreamAssembler:
             self._saw_tool_calls = True
             delta.tool_calls = list(chunk.tool_calls)
         if chunk.reasoning:
-            delta.reasoning_content += chunk.reasoning
+            self._append_reasoning(delta, chunk)
         if chunk.text:
             self._apply_muse_item_boundary(chunk)
             self._append_text(delta, chunk.text)
@@ -313,6 +342,28 @@ class TurnStreamAssembler:
             self.mark_step_boundary("\n\n")
         self._last_was_delta = is_delta
         self._last_item_id = cur_item_id if is_delta else ""
+
+    def _append_reasoning(self, delta: AssembledStreamDelta, chunk: DecodedChunk) -> None:
+        """Append reasoning text, separating distinct Muse items/summary fields by a blank line."""
+        text = chunk.reasoning
+        event = _muse_reasoning_key(getattr(chunk, "raw", None))
+        if event is not None:
+            is_delta, key = event
+            same_stream = (
+                is_delta
+                and self._last_reasoning_was_delta
+                and key == self._last_reasoning_key
+            )
+            if not same_stream and self._has_emitted_reasoning:
+                text = _reasoning_separator(self._last_reasoning_tail, text) + text
+            self._last_reasoning_was_delta = is_delta
+            self._last_reasoning_key = key if is_delta else ("", "")
+        else:
+            self._last_reasoning_was_delta = False
+            self._last_reasoning_key = ("", "")
+        delta.reasoning_content += text
+        self._has_emitted_reasoning = True
+        self._last_reasoning_tail = (self._last_reasoning_tail + text)[-2:]
 
     def _append_text(self, delta: AssembledStreamDelta, text: str) -> None:
         if self._saw_tool_calls:

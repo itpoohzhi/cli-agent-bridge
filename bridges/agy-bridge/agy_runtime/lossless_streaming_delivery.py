@@ -7,7 +7,6 @@ import threading
 from collections.abc import Callable, Iterator
 from typing import cast
 
-from core.continuity_index_adapter import honest_termination_v2_enabled
 from core.lossless_contracts import LosslessLimits, LossReceipt as LossReceipt
 from core.lossless_delivery_policy import CancelFlag, ChunkDeliveryOptions
 from core.lossless_delivery_policy import DeliveryHooks, ack_phase_deadline_s
@@ -83,7 +82,7 @@ def _make_phase_a_init_forwarder(run: object) -> Callable[[str], None]:
             setattr(run, "_phase_a_cid", cid)
             tail = getattr(run, "_tail", None)
             bind_fn = getattr(tail, "bind", None)
-            if callable(bind_fn):
+            if callable(bind_fn) and not getattr(run, "_lossless_chunked", False):
                 try:
                     bind_fn(cid)
                 except Exception:
@@ -107,10 +106,12 @@ def build_delivery_options(run: object, limits: LosslessLimits) -> ChunkDelivery
         request_id=run_request_id(run),
         log_fn=resolve_log_fn(run),
         epoch=int(getattr(run, "_lossless_epoch", 1)),
+        sqlite_progress_probe=lambda: getattr(run, "transcript_activity_ts", None) or getattr(run, "last_producer_activity_ts", None),
         hooks=DeliveryHooks(
             cancel_event=cancel,
             on_snapshot=ch.record_snapshot,
             on_line=_make_phase_a_init_forwarder(run),
+            on_phase_a_complete=getattr(run, "_on_phase_a_complete", None),
         ),
     )
     setattr(run, "_lossless_options", opts)
@@ -224,10 +225,7 @@ def _stream_under_watchdog(
 
     watchdog = FinalTurnIdleWatchdog(
         ctx.limits.final_turn_idle_timeout_s, _on_timeout,
-        liveness_probe=(
-            getattr(ctx.options, "sqlite_progress_probe", None)
-            if honest_termination_v2_enabled() else None
-        ),
+        liveness_probe=ctx.options.sqlite_progress_probe,
     )
     watchdog.start()
     try:

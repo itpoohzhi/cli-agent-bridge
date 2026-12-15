@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import threading
+import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -12,6 +13,7 @@ from typing import Any, cast
 
 from core.canonical_hash import CANON_VERSION, canonical_str, domain_hmac
 from core.chat_key import SOURCES_SESSION_ID, resolve_chat_key
+from core.continuity_anchor_policy import PostTurnAnchorIndex
 from core.hash_dual_run import (
     DualDigestResult,
     is_canon_hash_dual_run_enabled,
@@ -19,6 +21,7 @@ from core.hash_dual_run import (
     safe_compare_digest,
 )
 from core.resident_canonical import _fail_if
+from core.session_continuity import canonical_digest
 from core.session_plane.zc_env_guard import is_zero_canon_keyed_resident_enabled
 from core.subbridge_zero_canon import is_zero_canon_profile
 from core.zero_canon_fs import read_gigarc_bool, resolve_hub_dynamic_config
@@ -26,6 +29,23 @@ from core.zero_canon_fs import read_gigarc_bool, resolve_hub_dynamic_config
 _FALLBACK_SECRET = b"resident-fallback-secret-v1"
 CODEX_PCK_V1_FLAG = "BRIDGE_CODEX_PCK_V1_ENABLED"
 _PCK_MAX_LEN = 512
+
+# Opt-in (default ON) fallback continuity for DSH openai-completions requests that carry
+# neither `X-Dsh-Chat-Id` nor `prompt_cache_key`. Recovers a stable retained chat key across
+# turns from `messages[]` alone, via an exact cryptographic prefix-hash match against a
+# previously registered anchor -- scoped strictly to (principal_hash, model, cwd) so distinct
+# conversations of the same principal can never collide or leak context into each other.
+DSH_CONTINUITY_FALLBACK_FLAG = "BRIDGE_RESIDENT_CONTINUITY_FALLBACK_ENABLED"
+_DSH_FALLBACK_SCOPE_DOMAIN = "muse-dsh-fallback/v1"
+_DSH_FALLBACK_ANCHOR_TTL_S = 1800.0
+_DSH_FALLBACK_ANCHOR_MAX_LINKS = 4096
+# Process-wide one-shot anchor store: digest(scope, prior-turn messages) -> minted chain id.
+# Independent from agy's tool-call-anchored `core.session_continuity.ContinuityIndex` (D2):
+# this flow has no tool-call ids to anchor on, so it keys purely on exact message-history
+# prefix equality within the (principal_hash, model, cwd) scope baked into every digest.
+_DSH_FALLBACK_ANCHORS = PostTurnAnchorIndex(
+    max_links=_DSH_FALLBACK_ANCHOR_MAX_LINKS, ttl_s=_DSH_FALLBACK_ANCHOR_TTL_S
+)
 
 
 class ResidentAuthError(Exception):
@@ -346,15 +366,110 @@ def _zero_canon_identity(inputs: IdentityInputs, principal: str, conv: str, keye
     return _ephemeral_identity(inputs, principal, conv, "zero_canon_ephemeral")
 
 
+def is_resident_continuity_fallback_enabled() -> bool:
+    """Kill-switch for DSH keyless-continuity fallback (`dynamic_config.json > env > True`)."""
+    return read_gigarc_bool(DSH_CONTINUITY_FALLBACK_FLAG, resolve_hub_dynamic_config(None), default=True)
+
+
+def _dsh_fallback_scope(principal_hash: str, model: str, cwd: str) -> str:
+    """Scope string binding the fallback anchor strictly to (principal_hash, model, cwd)."""
+    return "\x1f".join((_DSH_FALLBACK_SCOPE_DOMAIN, principal_hash, model, cwd))
+
+
+def _dsh_fallback_messages(inputs: IdentityInputs) -> list[object] | None:
+    raw = inputs.request.get("messages")
+    return cast(list[object], raw) if isinstance(raw, list) and raw else None
+
+
+def _dsh_fallback_text(value: object) -> str:
+    return value.strip() if isinstance(value, str) and value.strip() else ""
+
+
+def _dsh_fallback_identity(inputs: IdentityInputs, principal: str) -> ResidentIdentity | None:
+    """Recover (or mint) a stable chat key from ``messages[]`` alone; ``None`` defers to ephemeral.
+
+    HARD SAFETY INVARIANT: binding to a retained key requires ``len(messages) >= 2`` AND an
+    exact cryptographic prefix-hash match of ``messages[:-1]`` against a previously registered
+    anchor, scoped strictly to ``(principal_hash, model, cwd)``. Turn 1 (``len(messages) == 1``)
+    and any unmatched or diverged history always mint a fresh, independent chat key, so
+    unrelated conversations of the same principal can never collide or leak context.
+    """
+    messages = _dsh_fallback_messages(inputs)
+    if messages is None or not principal:
+        return None
+    model = _dsh_fallback_text(inputs.request.get("model"))
+    if not model:
+        return None
+    cwd = _dsh_fallback_text(inputs.request.get("cwd"))
+    scope = _dsh_fallback_scope(principal, model, cwd)
+    now = time.monotonic()
+    chain: str | None = None
+    if len(messages) >= 2:
+        prefix_key = canonical_digest(messages[:-1], scope)
+        claimed, _status = _DSH_FALLBACK_ANCHORS.claim(prefix_key, now)
+        if isinstance(claimed, str):
+            chain = claimed
+    fresh = chain is None
+    resolved_chain = uuid.uuid4().hex if fresh else cast(str, chain)
+    # NOTE: the anchor for the NEXT turn's prefix match is deliberately NOT registered here.
+    # The next request's `messages[:-1]` will be THIS turn's `messages` plus the assistant's
+    # reply, which does not exist yet -- registering eagerly from `messages` alone can never
+    # match a real subsequent request. See `register_dsh_fallback_post_turn_anchor`, called
+    # only after the resident turn actually commits (core.stdio_resident.resident_runtime).
+    reason = "dsh_fallback_minted" if fresh else "dsh_fallback_bound"
+    sid, full, ver, leg32, leg64, canon64 = _hmac_scoped(
+        inputs.secret, ["dsh_fallback_v1", inputs.scope, principal, inputs.subagent_id, resolved_chain]
+    )
+    return ResidentIdentity(principal, resolved_chain, False, "", inputs.turn_id, inputs.scope, inputs.subagent_id, sid, reason, full, ver, leg32, leg64, canon64)
+
+
+def register_dsh_fallback_post_turn_anchor(
+    principal_hash: str,
+    model: str,
+    cwd: str,
+    request_messages: object,
+    assistant_text: str,
+    chain: str,
+    *,
+    tool_calls: object = None,
+) -> None:
+    """Register the DSH-fallback continuity anchor for the NEXT turn's prefix match.
+
+    Call ONLY after the resident turn has actually committed (a real assistant reply exists):
+    the anchor key is `digest(request_messages + [this turn's own assistant reply])`, which is
+    exactly what the next request's `messages[:-1]` will equal if the client resends the full
+    history. Registering before the reply is known would key on content that no real next
+    request can ever reproduce, silently breaking continuity on every turn.
+    """
+    if not (is_resident_continuity_fallback_enabled() and principal_hash and chain):
+        return
+    if not (isinstance(request_messages, list) and request_messages):
+        return
+    model_s, cwd_s = _dsh_fallback_text(model), _dsh_fallback_text(cwd)
+    if not model_s:
+        return
+    assistant_message: dict[str, object] = {"role": "assistant", "content": assistant_text}
+    if tool_calls:
+        assistant_message["tool_calls"] = tool_calls
+    scope = _dsh_fallback_scope(principal_hash, model_s, cwd_s)
+    key = canonical_digest([*cast(list[object], request_messages), assistant_message], scope)
+    _ = _DSH_FALLBACK_ANCHORS.register(key, chain, time.monotonic())
+
+
 def _no_chat_identity(inputs: IdentityInputs, principal: str) -> ResidentIdentity:
-    """Идентичность без валидного chat_id: эфемерная, либо `pck_v1` (opt-in, только с principal)."""
+    """Идентичность без валидного chat_id: `pck_v1`, иначе DSH-fallback по `messages[]`, иначе эфемерная."""
     raw_pck = inputs.request.get("prompt_cache_key")
-    pck_ok = isinstance(raw_pck, str) and _valid_token(raw_pck) and len(raw_pck) <= _PCK_MAX_LEN
-    if not (pck_ok and is_pck_v1_enabled()):
-        return _ephemeral_identity(inputs, principal, "", "missing_or_invalid_chat_id")
-    pck = cast(str, raw_pck)
-    sid, full, ver, leg32, leg64, canon64 = _hmac_scoped(inputs.secret, ["pck_v1", inputs.scope, principal, inputs.subagent_id, inputs.review_profile, pck])
-    return ResidentIdentity(principal, "", False, derive_pck_digest(inputs.secret, pck), inputs.turn_id, inputs.scope, inputs.subagent_id, sid, "pck_v1_affinity", full, ver, leg32, leg64, canon64)
+    pck_present = isinstance(raw_pck, str) and raw_pck.strip() != ""
+    pck_ok = pck_present and _valid_token(raw_pck) and len(cast(str, raw_pck)) <= _PCK_MAX_LEN
+    if pck_ok and is_pck_v1_enabled():
+        pck = cast(str, raw_pck)
+        sid, full, ver, leg32, leg64, canon64 = _hmac_scoped(inputs.secret, ["pck_v1", inputs.scope, principal, inputs.subagent_id, inputs.review_profile, pck])
+        return ResidentIdentity(principal, "", False, derive_pck_digest(inputs.secret, pck), inputs.turn_id, inputs.scope, inputs.subagent_id, sid, "pck_v1_affinity", full, ver, leg32, leg64, canon64)
+    if not pck_present and is_resident_continuity_fallback_enabled():
+        fallback = _dsh_fallback_identity(inputs, principal)
+        if fallback is not None:
+            return fallback
+    return _ephemeral_identity(inputs, principal, "", "missing_or_invalid_chat_id")
 
 
 def resolve_resident_identity(inputs: IdentityInputs) -> ResidentIdentity:

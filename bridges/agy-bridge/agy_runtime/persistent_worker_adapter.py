@@ -220,14 +220,14 @@ class AgyPersistentWorkerPool:
             return None
         return self._finish_acquire(pool, req, cfg, (entry, eff_chat_key, profile_key, standby))
 
-    def _decide_release_locked(self, lease: PersistentLease, params: PersistentReleaseParams) -> bool | None:
+    def _decide_release_locked(self, lease: PersistentLease, params: PersistentReleaseParams, last_step_idx: int | None = None) -> bool | None:
         if lease.released:
             return None
         lease.released = True
         keep = all((params.success, not params.rotate, not params.cancel, params.still_enabled,
                     lease.pool is self._pool, lease.handle.is_alive(), lease.turns_before + 1 < lease.max_turns))
         if keep:
-            self._slot_bindings[lease.slot_id] = SlotBinding(turns=lease.turns_before).after_turn(params.cid)
+            self._slot_bindings[lease.slot_id] = SlotBinding(turns=lease.turns_before).after_turn(params.cid, last_step_idx)
             self._record_cid_locked(params.cid, lease.chat_key, params.max_slots)
             return True
         _ = self._slot_bindings.pop(lease.slot_id, None)
@@ -239,9 +239,9 @@ class AgyPersistentWorkerPool:
         self._teardowns_error += int(not params.rotate and not params.cancel and not params.success)
         return False
 
-    def release(self, lease: PersistentLease, params: PersistentReleaseParams) -> None:
+    def release(self, lease: PersistentLease, params: PersistentReleaseParams, *, last_step_idx: int | None = None) -> None:
         with self._lock:
-            keep = self._decide_release_locked(lease, params)
+            keep = self._decide_release_locked(lease, params, last_step_idx)
         if keep is None:
             return
         try:
@@ -260,6 +260,34 @@ class AgyPersistentWorkerPool:
                     self._detach_current_locked() if not params.still_enabled and lease.pool is self._pool else None
                 )
         self._safe_shutdown_pool(to_shutdown)
+
+    def evict_conversation(self, cid: str = "", chat_key: str = "") -> int:
+        """Retire matching idle workers through the core's atomic generation check."""
+        candidates: list[tuple[ResidentProcessPool, str, int, str]] = []
+        with self._lock:
+            keys = {k for k in (chat_key, self._cid_to_chat_key.get(cid, "")) if k}
+            keys.update(self._standby.resolve_alias(k) for k in tuple(keys))
+            pools = [p for p in (self._pool, *self._detached_pools.values()) if p is not None]
+            for pool in pools:
+                with pool._cv:  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+                    for entry in pool._slots.values():  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+                        binding = self._slot_bindings.get(entry.slot_id)
+                        matches = (bool(cid) and binding is not None and binding.bound_cid == cid) or entry.affinity_key.chat_key in keys
+                        if matches and not entry.dead and entry.lease_id is None and entry.state is SlotState.READY:
+                            candidates.append((pool, entry.slot_id, entry.handle.generation, entry.affinity_key.chat_key))
+        removed = 0
+        for pool, slot_id, generation, key in candidates:
+            if not pool.close_if_idle(slot_id, generation):
+                continue
+            removed += 1
+            with self._lock:
+                _ = self._slot_bindings.pop(slot_id, None)
+                for known_cid, known_key in list(self._cid_to_chat_key.items()):
+                    if (cid and known_cid == cid) or known_key in keys | {key}:
+                        _ = self._cid_to_chat_key.pop(known_cid, None)
+                for alias in keys | {key}:
+                    self._standby.drop_alias(alias)
+        return removed
 
     def health_snapshot(self, *, enabled: bool, cfg: PersistentWorkerSettings | None = None) -> dict[str, object]:
         to_shutdown: ResidentProcessPool | None = None

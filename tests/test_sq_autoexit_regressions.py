@@ -11,8 +11,6 @@ import pytest
 
 from adapters.passthrough_adapter import PassthroughAdapter
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
-from adapters.stdio_drivers.muse_driver import MuseMspDriver
-from adapters.stdio_drivers.muse_session_lifecycle import MuseRetainingDriver
 from adapters.stdio_drivers.opencode_driver import OpenCodeAcpDriver
 from adapters.stdio_drivers.qoder_driver import QoderAcpDriver
 from core import session_affinity, sq_probe_runner
@@ -220,9 +218,7 @@ def test_codex_probe_wraps_before_runtime(monkeypatch: pytest.MonkeyPatch) -> No
         assert seen[0].slot_profile_key({"suppress_builtin_tools": True}) == "tools-suppressed"
     finally:
         probe.shutdown(timeout_s=0.1)
-@pytest.mark.parametrize("driver", [
-    MuseRetainingDriver(), MuseMspDriver(), OpenCodeAcpDriver(), StreamJsonDriver(),
-    AgyStreamJsonDriver(), AcpDriver(), _PretendClaude()])
+@pytest.mark.parametrize("driver", [OpenCodeAcpDriver(), StreamJsonDriver(), AgyStreamJsonDriver(), AcpDriver(), _PretendClaude()])
 def test_isolated_probe_policy_rejects_other_drivers(driver: object) -> None:
     """Неизвестные и частично совместимые драйверы отклоняются fail-closed."""
     assert supports_isolated_probe(driver) is False
