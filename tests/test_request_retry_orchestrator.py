@@ -310,3 +310,27 @@ def test_failover_records_source_route_once(monkeypatch):
     runtime.run(("a", "b"), execute)
     assert calls == ["a", "b"]
     assert recorded == [("a", error)]
+
+
+def test_unexpected_exception_without_deferred_error_does_not_record(monkeypatch):
+    runtime, recorded = _recording_runtime(monkeypatch)
+
+    def execute(backend):
+        raise RuntimeError("unexpected")
+
+    with pytest.raises(RuntimeError):
+        runtime.run(("a",), execute)
+    assert recorded == []
+
+
+def test_unexpected_exception_records_pending_deferred_error(monkeypatch):
+    runtime, recorded = _recording_runtime(monkeypatch)
+    error = RouteRefusal(429)
+
+    def execute(backend):
+        runtime.deferred_error = error
+        raise RuntimeError("unexpected")
+
+    with pytest.raises(RuntimeError):
+        runtime.run(("a",), execute)
+    assert recorded == [("a", error)]
