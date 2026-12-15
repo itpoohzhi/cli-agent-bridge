@@ -146,33 +146,59 @@ _MUSE_DELTA_METHODS: frozenset[str] = frozenset(
 )
 
 
+def _muse_completed_item_id(params: Mapping[str, object]) -> str:
+    item = params.get("item")
+    if isinstance(item, Mapping):
+        item_map = cast(Mapping[str, object], item)
+        item_id = item_map.get("itemId") or item_map.get("id")
+        if item_id and not isinstance(item_id, bool):
+            return str(item_id)
+    raw_id = params.get("itemId")
+    return str(raw_id) if raw_id and not isinstance(raw_id, bool) else ""
+
+
 def _muse_reasoning_key(raw: object) -> tuple[bool, tuple[str, str]] | None:
     """Return ``(is_delta, (item_id, field))`` for Muse item events, else None."""
-    if not isinstance(raw, dict):
+    if not isinstance(raw, Mapping):
         return None
-    method = raw.get("method")
+    mapping = cast(Mapping[str, object], raw)
+    method = mapping.get("method")
     if method in _MUSE_DELTA_METHODS:
-        params = raw.get("params")
-        if not isinstance(params, dict):
+        params = mapping.get("params")
+        if not isinstance(params, Mapping):
             return True, ("", "")
-        item_id = params.get("itemId") or ""
-        item_field = params.get("field") or ""
+        params_map = cast(Mapping[str, object], params)
+        item_id = params_map.get("itemId") or ""
+        item_field = params_map.get("field") or ""
         return True, (str(item_id), str(item_field))
     if method == "item/completed":
-        return False, ("", "")
+        params = mapping.get("params")
+        if not isinstance(params, Mapping):
+            return False, ("", "")
+        return False, (
+            _muse_completed_item_id(cast(Mapping[str, object], params)),
+            "",
+        )
     return None
 
 
 def _muse_item_event(raw: object) -> tuple[bool, str] | None:
-    if not isinstance(raw, dict):
+    if not isinstance(raw, Mapping):
         return None
-    method = raw.get("method")
+    mapping = cast(Mapping[str, object], raw)
+    method = mapping.get("method")
     if method in _MUSE_DELTA_METHODS:
-        params = raw.get("params")
-        item_id = params.get("itemId") if isinstance(params, dict) else ""
+        params = mapping.get("params")
+        if not isinstance(params, Mapping):
+            return True, ""
+        params_map = cast(Mapping[str, object], params)
+        item_id = params_map.get("itemId")
         return True, str(item_id or "")
     if method == "item/completed":
-        return False, ""
+        params = mapping.get("params")
+        if not isinstance(params, Mapping):
+            return False, ""
+        return False, _muse_completed_item_id(cast(Mapping[str, object], params))
     return None
 
 
@@ -332,29 +358,47 @@ class TurnStreamAssembler:
         if event is None:
             return
         is_delta, cur_item_id = event
-        same_stream = (
+        same_delta = (
             is_delta
             and self._last_was_delta
             and (not cur_item_id or cur_item_id == self._last_item_id)
         )
+        same_completed = (
+            not is_delta
+            and self._last_was_delta
+            and bool(cur_item_id)
+            and cur_item_id == self._last_item_id
+        )
         tail_ch = self._last_content_tail[-1:]
-        if not same_stream and self._has_emitted_content and tail_ch not in ("", "\n", " "):
+        if (
+            not (same_delta or same_completed)
+            and self._has_emitted_content
+            and tail_ch not in ("", "\n", " ")
+        ):
             self.mark_step_boundary("\n\n")
         self._last_was_delta = is_delta
         self._last_item_id = cur_item_id if is_delta else ""
 
-    def _append_reasoning(self, delta: AssembledStreamDelta, chunk: DecodedChunk) -> None:
+    def _append_reasoning(
+        self, delta: AssembledStreamDelta, chunk: DecodedChunk
+    ) -> None:
         """Append reasoning text, separating distinct Muse items/summary fields by a blank line."""
         text = chunk.reasoning
         event = _muse_reasoning_key(getattr(chunk, "raw", None))
         if event is not None:
             is_delta, key = event
-            same_stream = (
+            same_delta = (
                 is_delta
                 and self._last_reasoning_was_delta
                 and key == self._last_reasoning_key
             )
-            if not same_stream and self._has_emitted_reasoning:
+            same_completed = (
+                not is_delta
+                and self._last_reasoning_was_delta
+                and bool(key[0])
+                and key[0] == self._last_reasoning_key[0]
+            )
+            if not (same_delta or same_completed) and self._has_emitted_reasoning:
                 text = _reasoning_separator(self._last_reasoning_tail, text) + text
             self._last_reasoning_was_delta = is_delta
             self._last_reasoning_key = key if is_delta else ("", "")

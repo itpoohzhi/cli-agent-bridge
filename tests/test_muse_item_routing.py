@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 
 from adapters.stdio_drivers.muse_codec import decode_msp_line
@@ -256,3 +257,279 @@ def test_router_bounds_tracked_items_and_isolates_sessions() -> None:
     )
     assert after_clear_sid2.text == "sid2-text"
     assert after_clear_sid2.reasoning == ""
+
+
+def test_same_item_completed_continuation_does_not_insert_separator() -> None:
+    """Recovered suffix on item/completed for the same itemId appends exact bytes without \n\n."""
+    drv = MuseMspDriver()
+    assembler = TurnStreamAssembler()
+    item_id = "item-recovered-1"
+    comm_id = "comm-recovered-1"
+    prefix_a = "ROW-1092: ok\n"
+    prefix_b = "ROW-1093: alp"
+    suffix = "ha-bravo\nROW-1094: done"
+    comm_prefix = "Checking alp"
+    comm_suffix = "ha-bravo"
+
+    pre_lines = (
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "item/started",
+                "params": {
+                    "sessionId": _SID,
+                    "item": {
+                        "itemId": comm_id,
+                        "kind": "agentMessage",
+                        "messagePhase": "commentary",
+                    },
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "item/delta",
+                "params": {
+                    "sessionId": _SID,
+                    "itemId": comm_id,
+                    "field": "text",
+                    "delta": comm_prefix,
+                },
+            }
+        ),
+    )
+    comm_completed_line = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "method": "item/completed",
+            "params": {
+                "sessionId": _SID,
+                "item": {
+                    "itemId": comm_id,
+                    "kind": "agentMessage",
+                    "text": comm_prefix,
+                    "messagePhase": "commentary",
+                    "truncated": True,
+                    "outputRef": {"id": "out-comm-1"},
+                },
+            },
+        }
+    )
+    content_pre_lines = (
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "item/started",
+                "params": {
+                    "sessionId": _SID,
+                    "item": {
+                        "itemId": item_id,
+                        "kind": "agentMessage",
+                        "messagePhase": "finalAnswer",
+                    },
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "item/delta",
+                "params": {
+                    "sessionId": _SID,
+                    "itemId": item_id,
+                    "field": "text",
+                    "delta": prefix_a,
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "item/delta",
+                "params": {
+                    "sessionId": _SID,
+                    "itemId": item_id,
+                    "field": "text",
+                    "delta": prefix_b,
+                },
+            }
+        ),
+    )
+    content_completed_line = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "method": "item/completed",
+            "params": {
+                "sessionId": _SID,
+                "item": {
+                    "itemId": item_id,
+                    "kind": "agentMessage",
+                    "text": prefix_a + prefix_b,
+                    "messagePhase": "finalAnswer",
+                    "truncated": True,
+                    "outputRef": {"id": "out-ans-1"},
+                },
+            },
+        }
+    )
+
+    content = ""
+    reasoning = ""
+    for line in pre_lines:
+        chunk = drv.decode_line(line)
+        assert chunk is not None
+        delta = assembler.process_chunk(chunk)
+        content += delta.content
+        reasoning += delta.reasoning_content
+
+    comm_completed = drv.decode_line(comm_completed_line)
+    assert comm_completed is not None
+    assert comm_completed.reasoning == ""
+    delta = assembler.process_chunk(replace(comm_completed, reasoning=comm_suffix))
+    content += delta.content
+    reasoning += delta.reasoning_content
+
+    for line in content_pre_lines:
+        chunk = drv.decode_line(line)
+        assert chunk is not None
+        delta = assembler.process_chunk(chunk)
+        content += delta.content
+        reasoning += delta.reasoning_content
+
+    content_completed = drv.decode_line(content_completed_line)
+    assert content_completed is not None
+    assert content_completed.text == ""
+    delta = assembler.process_chunk(replace(content_completed, text=suffix))
+    content += delta.content
+    reasoning += delta.reasoning_content
+
+    assert content == prefix_a + prefix_b + suffix
+    assert "alp\n\nha-bravo" not in content
+    assert reasoning == comm_prefix + comm_suffix
+    assert "alp\n\nha-bravo" not in reasoning
+
+
+def test_distinct_or_unidentified_item_completed_still_separates() -> None:
+    """Distinct itemIds and missing itemIds on item/completed preserve \n\n separation."""
+    drv = MuseMspDriver()
+    assembler = TurnStreamAssembler()
+
+    def _feed(line: str, *, override_text: str | None = None) -> str:
+        chunk = drv.decode_line(line)
+        assert chunk is not None
+        if override_text is not None:
+            chunk = replace(chunk, text=override_text)
+        return assembler.process_chunk(chunk).content
+
+    parts: list[str] = [
+        _feed(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "item/delta",
+                    "params": {
+                        "sessionId": _SID,
+                        "itemId": "item-a",
+                        "field": "text",
+                        "delta": "First block.",
+                    },
+                }
+            )
+        ),
+        _feed(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {
+                        "sessionId": _SID,
+                        "item": {
+                            "itemId": "item-a",
+                            "kind": "agentMessage",
+                            "text": "First block.",
+                            "truncated": True,
+                            "outputRef": {"id": "out-a"},
+                        },
+                    },
+                }
+            ),
+            override_text=" Continued.",
+        ),
+        _feed(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {
+                        "sessionId": _SID,
+                        "item": {
+                            "itemId": "item-b",
+                            "kind": "agentMessage",
+                            "text": "Second block.",
+                        },
+                    },
+                }
+            )
+        ),
+        _feed(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "item/delta",
+                    "params": {
+                        "sessionId": _SID,
+                        "itemId": "item-c",
+                        "field": "text",
+                        "delta": "Third block.",
+                    },
+                }
+            )
+        ),
+        _feed(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {
+                        "sessionId": _SID,
+                        "item": {
+                            "itemId": "item-d",
+                            "kind": "agentMessage",
+                            "text": "Fourth block.",
+                        },
+                    },
+                }
+            )
+        ),
+        _feed(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "item/delta",
+                    "params": {
+                        "sessionId": _SID,
+                        "itemId": "item-e",
+                        "field": "text",
+                        "delta": "Fifth block.",
+                    },
+                }
+            )
+        ),
+        _feed(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "item/completed",
+                    "params": {
+                        "sessionId": _SID,
+                        "item": {"kind": "agentMessage", "text": "Sixth block."},
+                    },
+                }
+            )
+        ),
+    ]
+    assert "".join(parts) == (
+        "First block. Continued.\n\nSecond block.\n\nThird block."
+        "\n\nFourth block.\n\nFifth block.\n\nSixth block."
+    )
