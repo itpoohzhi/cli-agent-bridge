@@ -19,6 +19,7 @@ import pytest
 from adapters.stdio_drivers.muse_driver import _MUSE_SERVE_ARGS, MuseMspDriver
 from adapters.stdio_drivers.muse_env import build_muse_env, build_muse_zero_canon_env
 from adapters.stdio_drivers.muse_output_recovery import (
+    build_item_read_output_msg,
     extract_recovered_suffix,
     missing_output_suffix,
     parse_item_read_output_page,
@@ -185,6 +186,22 @@ class _ScriptedMuseHandle:
                     )
                 )
             elif method == "item/readOutput" and self._on_read_output is not None:
+                params = cast(dict[str, Any], msg.get("params", {}))
+                out_ref = params.get("outputRef")
+                if not isinstance(out_ref, str) or not out_ref:
+                    self.enqueue(
+                        _rpc(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "error": {
+                                    "code": -32602,
+                                    "message": "invalid item/readOutput params: invalid type: map, expected a string",
+                                },
+                            }
+                        )
+                    )
+                    continue
                 produced = self._on_read_output(msg)
                 if produced:
                     self.enqueue(*produced)
@@ -308,9 +325,40 @@ def test_single_page_recovery_emits_exact_full_text_at_64kib_boundary() -> None:
     assert read_reqs[0]["params"] == {
         "sessionId": sid,
         "itemId": item_id,
-        "outputRef": output_ref,
+        "outputRef": "out-1",
         "offsetBytes": 0,
     }
+
+
+def test_build_item_read_output_msg_sends_string_id_and_rejects_invalid_output_ref() -> (
+    None
+):
+    raw = build_item_read_output_msg(
+        "s-1", "i-1", {"id": "out-1", "byteLen": 96_016}, 0, 7
+    )
+    assert json.loads(raw) == {
+        "jsonrpc": "2.0",
+        "method": "item/readOutput",
+        "id": 7,
+        "params": {
+            "sessionId": "s-1",
+            "itemId": "i-1",
+            "outputRef": "out-1",
+            "offsetBytes": 0,
+        },
+    }
+    for bad_ref in (
+        {},
+        {"byteLen": 20},
+        {"id": ""},
+        {"id": None},
+        {"id": 123},
+        {"id": True},
+        {"id": {"nested": "out-1"}},
+        {"id": ["out-1"]},
+    ):
+        with pytest.raises(ValueError, match="outputRef"):
+            _ = build_item_read_output_msg("s-1", "i-1", bad_ref, 0, 8)
 
 
 def test_multipage_recovery_paginates_until_eof_with_exact_full_text() -> None:
@@ -336,6 +384,11 @@ def test_multipage_recovery_paginates_until_eof_with_exact_full_text() -> None:
     assert "".join(emitted) == full_text
     read_reqs = [m for m in handle.sent if m.get("method") == "item/readOutput"]
     assert len(read_reqs) == 3
+    assert [m["params"]["outputRef"] for m in read_reqs] == [
+        "out-multi",
+        "out-multi",
+        "out-multi",
+    ]
     offsets = [int(m["params"]["offsetBytes"]) for m in read_reqs]
     assert offsets == [
         0,

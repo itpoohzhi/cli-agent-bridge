@@ -115,9 +115,12 @@ def build_item_read_output_msg(
     """Build a JSON-RPC ``item/readOutput`` request line."""
     if not session_id or not item_id or not output_ref:
         raise ValueError("invalid item/readOutput identity or outputRef")
+    ref_id = output_ref.get("id")
+    if not isinstance(ref_id, str) or not ref_id:
+        raise ValueError("invalid item/readOutput outputRef id")
     if isinstance(offset_bytes, bool) or offset_bytes < 0:
         raise ValueError("invalid item/readOutput offsetBytes")
-    params = {"sessionId": session_id, "itemId": item_id, "outputRef": dict(output_ref), "offsetBytes": offset_bytes}
+    params = {"sessionId": session_id, "itemId": item_id, "outputRef": ref_id, "offsetBytes": offset_bytes}
     return _encode_rpc("item/readOutput", params, request_id)
 
 
