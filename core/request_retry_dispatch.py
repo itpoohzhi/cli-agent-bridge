@@ -1,7 +1,6 @@
 '''Композиция включённого владельца повторов запроса; устаревший путь остаётся отдельным.'''
 from __future__ import annotations
 
-import math
 import os
 import time
 from collections.abc import Sequence
@@ -10,17 +9,18 @@ from typing import Any
 
 from core.backend_adapter import PreSendTransientError as AdapterPreSendError
 from core.log_redaction import redact_log_text
-from core.quota_classifier import QuotaRules
 from core.refusal_error_view import MAX_REFUSAL_ERROR_WIRE_BYTES, extract_refusal_error_view
 from core.request_retry_orchestrator import RequestRetryOrchestrator
 from core.request_retry_scope import RequestRetryFlags, RequestRetryScope, _CURRENT
 from core.resilience import ResilienceFlags, RetryPolicy
+from core.quota_classifier import QuotaRules
 from core.retry_control import MAX_TOTAL_ATTEMPTS_LIMIT, RouteCandidate
-from core.retry_policy_engine import make_record_final_failure
 from core.route_attempts import AttemptPhase, RouteAttempt, RouteRefusal
 from core.route_cb import resolve_provider
 from core.route_cb_guard import CBAttemptGuard, acquire_cb_guard, get_route_cb
-from core.route_failure_telemetry import ALL_ROUTES_OPEN_BODY, emit_route_failure, finalize_routes_exit
+from core.route_failure_telemetry import emit_route_failure, finalize_routes_exit
+from core.request_retry_refusal import _blocked_refusal
+from core.retry_policy_engine import make_record_final_failure
 from core.route_health_policy import RetryBudgetConfig
 from core.routing_contract import PreSendTransientError, RouteSpec
 from core.stream_framing import format_stream_error_sse
@@ -117,87 +117,85 @@ def _key_failover(ports: Any, route: Any, source: str, target: str, error: BaseE
     return source != target
 
 
-def _retry_after_seconds(raw: Any) -> int:
-    '''Дробные секунды округляем вверх; `None`/нечисло/NaN/inf -> 1.'''
-    try:
-        return max(1, math.ceil(float(raw)))
-    except (TypeError, ValueError, OverflowError):
-        return 1
 
 
-def _blocked_refusal(guard: CBAttemptGuard, now: float) -> RouteRefusal:
-    if guard.quota_refusal is not None:
-        return guard.quota_refusal
-    headers = (('Content-Type', 'application/json'),)
-    retry_after = None
-    if guard.route_cb is not None:
-        # Защитное ограничение: гонка истечения cooldown не должна давать `Retry-After: 0`.
-        retry_after = str(_retry_after_seconds(guard.route_cb.retry_after_s((guard.key,), now)))
-        headers += (('Retry-After', retry_after),)
-    error = RouteRefusal(503, headers, ALL_ROUTES_OPEN_BODY)
-    error.error_code = 'all_routes_open'  # pyright: ignore[reportAttributeAccessIssue]
-    error.retry_after = retry_after  # pyright: ignore[reportAttributeAccessIssue]
-    return error
+@dataclass(frozen=True)
+class _AttemptContext:
+    route: Any
+    spec: Any
+    body: Any
+    runtime: RequestRetryOrchestrator
+    policy: Any
+    ports: Any
+    route_count: int
 
 
-def _execute(
-    route: Any,
-    spec: Any,
-    body: Any,
-    runtime: RequestRetryOrchestrator,
-    policy: Any,
-    ports: Any,
-    route_count: int,
-) -> None:
-    if policy is not None and not ports._eligible(route, spec, policy):
-        raise RouteRefusal(503)
+def _acquire_attempt_guard(ctx: _AttemptContext) -> tuple[float, CBAttemptGuard]:
     now = time.monotonic()
     candidate = RouteCandidate(
-        spec.backend,
-        route.model_id,
-        spec.backend,
-        ports._credential_scope(route, spec),
-        f'{route.model_id}:{ports._effort(route)}',
+        ctx.spec.backend,
+        ctx.route.model_id,
+        ctx.spec.backend,
+        ctx.ports._credential_scope(ctx.route, ctx.spec),
+        f'{ctx.route.model_id}:{ctx.ports._effort(ctx.route)}',
     )
     guard = acquire_cb_guard(
-        get_route_cb(ports._RUNTIME),
+        get_route_cb(ctx.ports._RUNTIME),
         candidate,
-        (resolve_provider(route, spec), route.model_id, spec.backend),
+        (resolve_provider(ctx.route, ctx.spec), ctx.route.model_id, ctx.spec.backend),
         now,
-        route_count,
+        ctx.route_count,
     )
+    return now, guard
+
+
+def _record_attempt_error(ctx: _AttemptContext, guard: CBAttemptGuard, error: BaseException) -> None:
+    defer = ctx.runtime.should_defer_failure(error)
+    ctx.runtime.deferred_error = error if defer else None
+    if not defer:
+        if isinstance(error, RouteRefusal):
+            guard.record_error(
+                error,
+                ctx.route.host,
+                ctx.ports._route_failover(ctx.route, ctx.spec.backend),
+                QuotaRules.from_config(),
+            )
+        else:
+            guard.record_exception(error)
+    ctx.ports.note_attempt_error(ctx.route, ctx.spec.backend, error)
+
+
+def _finish_attempt(ctx: _AttemptContext, guard: CBAttemptGuard) -> None:
+    plan = getattr(ctx.route.handler, '_exec_plan', None)
+    lease = getattr(ctx.route.handler, '_exec_lease', None)
+    ctx.runtime.scope.possible_effect_reached |= bool(getattr(lease, 'possible_effect_reached', False))
+    if plan is not None:
+        ctx.runtime.scope.execution_mode = str(plan.execution_mode)
+        ctx.runtime.tools_safe &= plan.execution_mode != 'server'
+    guard.release()
+
+
+def _execute_attempt(ctx: _AttemptContext) -> None:
+    if ctx.policy is not None and not ctx.ports._eligible(ctx.route, ctx.spec, ctx.policy):
+        raise RouteRefusal(503)
+    now, guard = _acquire_attempt_guard(ctx)
     if guard.blocked:
         raise _blocked_refusal(guard, now)
-    budget = min(runtime.attempt_timeout_s, runtime.deadline - now)
+    budget = min(ctx.runtime.attempt_timeout_s, ctx.runtime.deadline - now)
     attempt = RouteAttempt(budget, now + budget, time.monotonic)
     attempt.advance(AttemptPhase.CONNECTING)
     try:
-        ports._attempt(route, spec, body, attempt)
+        ctx.ports._attempt(ctx.route, ctx.spec, ctx.body, attempt)
         guard.succeed(time.monotonic())
     except BaseException as error:
-        defer = runtime.should_defer_failure(error)
-        runtime.deferred_error = error if defer else None
-        if not defer:
-            if isinstance(error, RouteRefusal):
-                guard.record_error(
-                    error,
-                    route.host,
-                    ports._route_failover(route, spec.backend),
-                    QuotaRules.from_config(),
-                )
-            else:
-                guard.record_exception(error)
-        ports.note_attempt_error(route, spec.backend, error)
+        _record_attempt_error(ctx, guard, error)
         raise
     finally:
-        plan = getattr(route.handler, '_exec_plan', None)
-        lease = getattr(route.handler, '_exec_lease', None)
-        runtime.scope.possible_effect_reached |= bool(getattr(lease, 'possible_effect_reached', False))
-        if plan is not None:
-            runtime.scope.execution_mode = str(plan.execution_mode)
-            runtime.tools_safe &= plan.execution_mode != 'server'
-        guard.release()
+        _finish_attempt(ctx, guard)
 
+
+def _execute(*args: Any) -> None:
+    _execute_attempt(_AttemptContext(*args))
 
 def _emit_committed_stream_error(route: Any, error: BaseException) -> None:
     if isinstance(error, RouteRefusal):

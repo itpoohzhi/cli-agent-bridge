@@ -45,32 +45,32 @@ def server(monkeypatch: pytest.MonkeyPatch) -> Iterator[legacy.Server]:
                 assert not failures
 
 
+def _run_with_status(slots: list[str], status: int) -> None:
+    adapter, exchange = legacy._attempt()
+
+    def runtime_type(current: Any, *args: Any) -> Any:
+        slots.append(str(current.config["_leased_slot_id"]))
+        return SimpleNamespace(
+            response=SimpleNamespace(status=status, getheader=lambda name: "30"),
+            close=lambda: None,
+        )
+
+    def invoke(current: Any, factory: Any) -> None:
+        runtime = factory(current, exchange, None)
+        runtime.close()
+
+    pool.run_pool_attempt(
+        adapter, exchange, invoke, runtime_type, lambda *args: ("m", "r"),
+    )
+
+
 def test_429_lease_is_released_before_next_attempt_acquires_other_slot(
     server: legacy.Server,
 ) -> None:
     """Каждый повтор получает новый lease: 429 закрывается до следующего acquire."""
     slots: list[str] = []
-
-    def run_with_status(status: int) -> None:
-        adapter, exchange = legacy._attempt()
-
-        def runtime_type(current: Any, *args: Any) -> Any:
-            slots.append(str(current.config["_leased_slot_id"]))
-            return SimpleNamespace(
-                response=SimpleNamespace(status=status, getheader=lambda name: "30"),
-                close=lambda: None,
-            )
-
-        def invoke(current: Any, factory: Any) -> None:
-            runtime = factory(current, exchange, None)
-            runtime.close()
-
-        pool.run_pool_attempt(
-            adapter, exchange, invoke, runtime_type, lambda *args: ("m", "r"),
-        )
-
-    run_with_status(429)
-    run_with_status(200)
+    _run_with_status(slots, 429)
+    _run_with_status(slots, 200)
 
     leases = [call["params"] for call in server[1]
               if call["method"] == "acquire_lease"]

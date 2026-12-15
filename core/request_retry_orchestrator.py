@@ -117,24 +117,30 @@ def failure_kind(error: BaseException, policy_engine: RetryPolicyEngine | None =
 class RequestRetryOrchestrator:
     """Budget includes same-route, failover, keepalive and empty retries alike."""
 
+    record_final_failure: Callable[[str, BaseException], None] | None = None
+    deferred_error: BaseException | None = None
+    _last_error: BaseException | None = None
+    _policy_engine: RetryPolicyEngine | None = None
+
     def __init__(self, scope: RequestRetryScope, config: RetryBudgetConfig,
                  reservation: RetryReservation, policy: RetryPolicy,
                  cancelled: Callable[[], bool], *, tools_safe: bool = True,
                  clock: Callable[[], float] = time.monotonic,
                  sleep: Callable[[float], None] = time.sleep,
-                 key_failover: Callable[[str, str, BaseException], bool] = lambda a, b, e: False,
-                 record_final_failure: Callable[[str, BaseException], None] | None = None) -> None:
+                 key_failover: Callable[[str, str, BaseException], bool] = lambda a, b, e: False) -> None:
         self.scope, self.config, self.reservation, self.policy = scope, config, reservation, policy
         self.cancelled, self.clock, self.sleep = cancelled, clock, sleep
         self.tools_safe, self.key_failover = tools_safe, key_failover
-        self.record_final_failure = record_final_failure
-        self.policy_engine = RetryPolicyEngine()
-        self.deferred_error: BaseException | None = None
-        self._last_error: BaseException | None = None
         self.attempts = self.empty_retries = 0
         self.deadline = clock() + config.total_budget_s - config.reserve_s
         self.attempt_timeout_s = compute_attempt_decision(config, 0, 0).attempt_budget_s
         self.poll_interval_s = StreamResilienceConfig.from_env().early_poll_interval_s
+
+    @property
+    def policy_engine(self) -> RetryPolicyEngine:
+        if self._policy_engine is None:
+            self._policy_engine = RetryPolicyEngine()
+        return self._policy_engine
 
     def should_defer_failure(self, error: BaseException) -> bool:
         """Defer CB/quota recording while a retryable attempt may still rotate."""
@@ -150,7 +156,7 @@ class RequestRetryOrchestrator:
                 self.record_final_failure(backend, error)
 
     def _allowed(self, error: BaseException) -> bool:
-        scope, kind = self.scope, failure_kind(error, self.policy_engine)
+        scope, kind = self.scope, failure_kind(error)
         if self.cancelled() or hub_content_committed(scope.tracker, scope.content_committed) or scope.possible_effect_reached:
             return False
         if scope.headers_committed and not scope.flags.retry_after_keepalive_headers_enabled:
@@ -184,6 +190,21 @@ class RequestRetryOrchestrator:
             self.sleep(min(end - self.clock(), self.poll_interval_s))
         return not self.cancelled() and self.scope.retry_deadline(self.deadline) - self.clock() > self.attempt_timeout_s
 
+    def _retry_target(self, backend: str, remaining: list[str], error: BaseException) -> str | None:
+        target = self._target(backend, remaining, error)
+        if target is None or self.attempts >= self.reservation.max_total_attempts:
+            return None
+        if target != backend:
+            self._record_deferred(backend, error)
+        if not self._pause():
+            return None
+        if failure_kind(error, self.policy_engine) == "maybe_sent" and not flag_enabled("maybe_sent_retry_enabled"):
+            return None
+        if not self.reservation.consume():
+            return None
+        self.empty_retries += int(failure_kind(error, self.policy_engine) == "empty_result")
+        return target
+
     def run(self, routes: Sequence[str], execute: Callable[[str], None]) -> None:
         backend, remaining = routes[0], list(routes[1:])
         while not self.cancelled():
@@ -194,21 +215,10 @@ class RequestRetryOrchestrator:
                 return
             except (RouteRefusal, PreSendTransientError, AdapterPreSendError) as error:
                 self._last_error = error
-                target = self._target(backend, remaining, error)
-                if target is None or self.attempts >= self.reservation.max_total_attempts:
+                target = self._retry_target(backend, remaining, error)
+                if target is None:
                     self._record_deferred(backend, error)
                     raise
-                if target != backend:
-                    self._record_deferred(backend, error)
-                if not self._pause():
-                    self._record_deferred(backend, error)
-                    raise
-                if failure_kind(error, self.policy_engine) == "maybe_sent" and not flag_enabled("maybe_sent_retry_enabled"):
-                    raise
-                if not self.reservation.consume():
-                    self._record_deferred(backend, error)
-                    raise
-                self.empty_retries += int(failure_kind(error, self.policy_engine) == "empty_result")
                 backend = target
                 if self.cancelled():
                     self._record_deferred(backend, error)
@@ -229,4 +239,4 @@ class RequestRetryOrchestrator:
                 return None
         if flags.request_retry_failover_enabled and remaining:
             return remaining.pop(0)
-        return backend if flags.request_retry_same_route_enabled and failure_kind(error, self.policy_engine) != "circuit_open" and self._allowed(error) else None
+        return backend if flags.request_retry_same_route_enabled and failure_kind(error) != "circuit_open" and self._allowed(error) else None

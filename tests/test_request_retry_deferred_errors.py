@@ -29,8 +29,9 @@ def _recording_runtime(monkeypatch, *, options=None, reservation=None, cancelled
     budget = RetryBudgetConfig()
     runtime = RequestRetryOrchestrator(
         scope, budget, reservation, RetryPolicy(rng=lambda a, b: 0),
-        cancelled or (lambda: False), record_final_failure=lambda b, e: recorded.append((b, e)),
+        cancelled or (lambda: False),
     )
+    runtime.record_final_failure = lambda b, e: recorded.append((b, e))
     return runtime, recorded
 
 
