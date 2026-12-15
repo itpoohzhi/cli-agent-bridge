@@ -12,7 +12,9 @@ from core.sq_episode_policy import (
 from core.sq_types import (
     ConfigSnapshot, Effect, EffectKind, HealthState, Outcome, OutcomeSample, PairKey,
 )
-from core.sq_window import _prune_samples, _record_outcome, _should_quarantine
+from core.sq_window import (
+    _prune_samples, _record_outcome, _should_quarantine, incomplete_window_until,
+)
 
 @dataclass(frozen=True, slots=True)
 class PairHealthRecord:
@@ -82,6 +84,14 @@ def _noop(
     """Сохраняет запись без эффектов."""
     return record, ()
 
+def _initial_incomplete_until(
+    record: PairHealthRecord, event: TransitionEvent, config: ConfigSnapshot
+) -> float:
+    """Mark a pair's first traffic event as starting an incomplete window."""
+    if record.version == 0 and record.window_incomplete_until_s <= 0.0:
+        return incomplete_window_until(event.at_s, config)
+    return record.window_incomplete_until_s
+
 def _observe(
     record: PairHealthRecord, event: TransitionEvent, config: ConfigSnapshot
 ) -> PairHealthRecord:
@@ -91,7 +101,8 @@ def _observe(
         else event.outcome or Outcome.FAIL_OTHER
     )
     win = _record_outcome(
-        record.samples, record.consecutive_failures, record.window_incomplete_until_s,
+        record.samples, record.consecutive_failures,
+        _initial_incomplete_until(record, event, config),
         outcome, event.at_s, config,
     )
     return replace(
@@ -127,13 +138,18 @@ def _traffic(
 ) -> TransitionResult:
     """Evaluate complete-window rates or the sparse failure-streak fallback."""
     if event.kind is EventKind.TRAFFIC_FAILURE and event.outcome is Outcome.FAIL_TERMINAL:
-        updated = replace(record, last_outcome=Outcome.FAIL_TERMINAL, last_detail=event.detail)
+        updated = replace(
+            record, last_outcome=Outcome.FAIL_TERMINAL, last_detail=event.detail,
+            window_incomplete_until_s=_initial_incomplete_until(record, event, config),
+        )
         return updated, _effects(updated, event, (EffectKind.PERSIST_CHECKPOINT,), config)
     updated = _observe(record, event, config)
     if record.state is not HealthState.LIVE:
         if event.kind is EventKind.TRAFFIC_SUCCESS:
             return _reset(updated, event, config)
         return _slide(updated, event, config)
+    if event.kind is EventKind.TRAFFIC_SUCCESS:
+        return updated, _effects(updated, event, (EffectKind.PERSIST_CHECKPOINT,), config)
     samples = updated.samples
     if not event.at_s - config.window_s < event.at_s:
         samples = _prune_samples(samples, event.at_s, config)
@@ -202,7 +218,7 @@ def _reset(
     updated = replace(
         record, state=HealthState.LIVE, consecutive_failures=0, quarantine_until_s=0.0,
         quarantine_started_at_s=0.0, last_probe_at_s=0.0, epoch=record.epoch + epoch_inc,
-        samples=(), window_incomplete_until_s=0.0,
+        samples=(), window_incomplete_until_s=incomplete_window_until(event.at_s, config),
         recovery_generation=record.recovery_generation + 1,
     )
     kinds: tuple[EffectKind, ...] = (EffectKind.PERSIST_CHECKPOINT,)
