@@ -146,26 +146,31 @@ def test_cross_repo_quarantine_and_probe_recovery(tmp_path: Path, transport: str
     mirror = LockedCacheMirror(tmp_path / "quota.json")
     assert mirror.read_active(now) == {}
     assert _selected(selector, now) == set()
-    for outcome in (Outcome.SUCCESS, Outcome.FAIL_429, Outcome.SUCCESS):
+    for outcome in (Outcome.SUCCESS, Outcome.FAIL_429, Outcome.SUCCESS, Outcome.FAIL_429):
         runtime.record_outcome(pair, outcome, now)
     assert runtime.decide_route(_MODEL, transport, now).allow
     assert mirror.read_active(now) == {}
-    runtime.record_outcome(pair, Outcome.FAIL_429, now)
+    later = now + 300.0
+    for outcome in (Outcome.SUCCESS, Outcome.FAIL_429, Outcome.SUCCESS):
+        runtime.record_outcome(pair, outcome, later)
+    assert runtime.decide_route(_MODEL, transport, later).allow
+    assert mirror.read_active(later) == {}
+    runtime.record_outcome(pair, Outcome.FAIL_429, later)
     key = f"{_MODEL}@{transport}"
-    entry = mirror.read_active(now)[key]
+    entry = mirror.read_active(later)[key]
     assert entry["reason"] == "sliding_quarantine"
-    assert cast(float, entry["expires_at"]) > now + 1
-    assert not runtime.decide_route(_MODEL, transport, now).allow
-    assert _selected(selector, now) == {"claude-p"}
-    assert runtime.tick(now + 1) == 1
-    assert probe.results == [ProbeResult(pair, runtime.epoch_owner.epoch, Outcome.SUCCESS, now + 1)]
+    assert cast(float, entry["expires_at"]) > later + 1
+    assert not runtime.decide_route(_MODEL, transport, later).allow
+    assert _selected(selector, later) == {"claude-p"}
+    assert runtime.tick(later + 1) == 1
+    assert probe.results == [ProbeResult(pair, runtime.epoch_owner.epoch, Outcome.SUCCESS, later + 1)]
     assert runtime.owner.snapshot(pair) is not None
-    decision = runtime.decide_route(_MODEL, transport, now + 1)
+    decision = runtime.decide_route(_MODEL, transport, later + 1)
     assert decision.allow and decision.state is HealthState.LIVE
-    assert mirror.read_active(now + 1) == {}
+    assert mirror.read_active(later + 1) == {}
     raw = cast(dict[str, object], json.loads((tmp_path / "quota.json").read_text()))
     assert key not in raw
-    assert _selected(selector, now + 1) == set()
+    assert _selected(selector, later + 1) == set()
 
 
 @pytest.mark.skipif(

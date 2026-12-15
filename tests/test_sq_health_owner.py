@@ -7,7 +7,7 @@ import pytest
 
 from core.sq_health_owner import PairHealthOwner
 from core.sq_policy import PolicyValidationError, validate_policy_config
-from core.sq_transition import PairHealthRecord
+from core.sq_transition import EventKind, PairHealthRecord, TransitionEvent
 from core.sq_types import ConfigSnapshot, EffectKind, HealthState, Outcome, PairKey, ProbeResult
 
 def _config() -> ConfigSnapshot:
@@ -15,9 +15,9 @@ def _config() -> ConfigSnapshot:
     return validate_policy_config({"enabled": True})
 
 def _quarantine(owner: PairHealthOwner, pair: PairKey, epoch: int = 0) -> PairHealthRecord:
-    """Доводит новую пару до порога четырьмя последовательными ошибками."""
+    """Доводит новую пару до порога пятью последовательными ошибками."""
     record = PairHealthRecord(pair)
-    for at_s in range(4):
+    for at_s in range(5):
         record, _ = owner.record_traffic_failure(pair, Outcome.FAIL_503, float(at_s), epoch)
     assert record.state is HealthState.QUARANTINED
     return record
@@ -28,24 +28,18 @@ def test_pair_isolation() -> None:
     first, second = PairKey("model_a", "backend:route_1"), PairKey("model_a", "backend:route_2")
     second_before, _ = owner.record_traffic_success(second, 0.0, 0)
     _quarantine(owner, first)
-    assert (owner.decide(first, 5.0, 0).allow, owner.decide(second, 5.0, 0).allow, owner.snapshot(second)) == (
-        False, True, second_before)
+    assert (owner.decide(first, 5.0, 0).allow, owner.decide(second, 5.0, 0).allow, owner.snapshot(second)) == (False, True, second_before)
     owner.acquire_probe(first, 304.0, 0)
     owner.apply_probe_result(ProbeResult(first, 0, Outcome.FAIL_TIMEOUT, 305.0))
-    assert (
-        owner.snapshot(second), owner.reconcile_expiries(604.999, 0, first),
-        owner.reconcile_expiries(605.0, 1, first), owner.due_probes(605.0, 0),
-    ) == (second_before, (), (), (first,))
+    assert (owner.snapshot(second), owner.reconcile_expiries(604.999, 0, first),
+            owner.reconcile_expiries(605.0, 1, first), owner.due_probes(605.0, 0)) == (second_before, (), (), (first,))
     kinds = {e.kind for e in owner.reconcile_expiries(605.0, 0, first)}
     exp = owner.decide(first, 605.0, 0)
     assert (EffectKind.MIRROR_CACHE_SET in kinds, exp.state, exp.allow) == (True, HealthState.QUARANTINED, False)
     owner.acquire_probe(first, 605.0, 0)
     recovered, probe_effects = owner.apply_probe_result(ProbeResult(first, 0, Outcome.SUCCESS, 606.0))
-    assert (
-        recovered.state, owner.decide(first, 606.0, 0).allow,
-        EffectKind.MIRROR_CACHE_CLEAR in {e.kind for e in probe_effects},
-        owner.reconcile_expiries(607.0, 0), owner.snapshot(second), owner.pair_count(),
-    ) == (HealthState.LIVE, True, True, (), second_before, 2)
+    assert (recovered.state, owner.decide(first, 606.0, 0).allow, EffectKind.MIRROR_CACHE_CLEAR in {e.kind for e in probe_effects},
+            owner.reconcile_expiries(607.0, 0), owner.snapshot(second), owner.pair_count()) == (HealthState.LIVE, True, True, (), second_before, 2)
 
 def _assert_probe_recovery(owner: PairHealthOwner, pair: PairKey, generation: int) -> None:
     """Проверяет захват пробы и восстановление пары после успешной пробы."""
@@ -55,17 +49,17 @@ def _assert_probe_recovery(owner: PairHealthOwner, pair: PairKey, generation: in
             owner.reconcile_expiries(900.0, 7, pair)) == (HealthState.PROBING, 400.0, False, "probing", (), ())
     rec, effects = owner.apply_probe_result(ProbeResult(pair, 7, Outcome.SUCCESS, 401.0), rec.recovery_generation)
     assert (rec.state, rec.consecutive_failures, rec.quarantine_until_s, rec.recovery_generation, rec.samples,
-            EffectKind.MIRROR_CACHE_CLEAR in {e.kind for e in effects}, owner.decide(pair, 402.0, 7).reason) == (
-        HealthState.LIVE, 0, 0.0, 1, (), True, "live")
+            rec.window_incomplete_until_s, EffectKind.MIRROR_CACHE_CLEAR in {e.kind for e in effects},
+            owner.decide(pair, 402.0, 7).reason) == (HealthState.LIVE, 0, 0.0, 1, (), 701.0, True, "live")
 
 def test_sliding_deadline_and_probe_success() -> None:
     """Ошибки сдвигают срок, а успех пробы восстанавливает пару и зеркало."""
     owner, pair = PairHealthOwner(_config(), epoch=7), PairKey("model", "route")
-    assert (_quarantine(owner, pair, 7).quarantine_until_s, owner.due_probes(299.0, 7)) == (303.0, ())
+    assert (_quarantine(owner, pair, 7).quarantine_until_s, owner.due_probes(299.0, 7)) == (304.0, ())
     record, effects = owner.record_traffic_failure(pair, Outcome.FAIL_429, 100.0, 7)
     assert (record.quarantine_until_s, EffectKind.MIRROR_CACHE_SET in {e.kind for e in effects}) == (400.0, True)
-    assert (owner.due_probes(300.0, 7), owner.due_probes(302.999, 7),
-            owner.due_probes(303.0, 7), owner.due_probes(400.0, 8)) == ((), (), (pair,), ())
+    assert (owner.due_probes(300.0, 7), owner.due_probes(303.999, 7),
+            owner.due_probes(304.0, 7), owner.due_probes(400.0, 8)) == ((), (), (pair,), ())
     before = owner.snapshot(pair)
     assert (owner.decide(pair, 500.0, 7).reason, owner.snapshot(pair),
             owner.reconcile_expiries(399.999, 7, pair)) == ("quarantined", before, ())
@@ -80,9 +74,9 @@ def test_outcome_matrix(outcome: Outcome) -> None:
         record, _ = owner.record_traffic_success(pair, 1.0, 0)
         expected: tuple[HealthState, int] = (HealthState.LIVE, 0)
     else:
-        for at_s in range(1, 4):
+        for at_s in range(1, 5):
             record, _ = owner.record_traffic_failure(pair, outcome, float(at_s), 0)
-        expected = (HealthState.LIVE, 1) if outcome is Outcome.FAIL_TERMINAL else (HealthState.QUARANTINED, 4)
+        expected = (HealthState.LIVE, 1) if outcome is Outcome.FAIL_TERMINAL else (HealthState.QUARANTINED, 5)
     assert (record.state, record.consecutive_failures) == expected
     assert record.last_outcome is outcome
 
@@ -129,9 +123,7 @@ def test_protected_capacity_rejects_new_pair(capacity: int, state: HealthState) 
 def test_capacity_evicts_oldest_live_among_protected_records() -> None:
     """Возраст LIVE определяется вставкой, защищённые записи не вытесняются."""
     owner = PairHealthOwner(replace(_config(), max_pairs=4))
-    quarantined, oldest, probing, newest, overflow = (
-        PairKey("model", str(index)) for index in range(5)
-    )
+    quarantined, oldest, probing, newest, overflow = (PairKey("model", str(index)) for index in range(5))
     _quarantine(owner, quarantined)
     owner.record_traffic_success(oldest, 0.0, 0)
     _quarantine(owner, probing)
@@ -140,9 +132,7 @@ def test_capacity_evicts_oldest_live_among_protected_records() -> None:
     owner.record_traffic_success(oldest, 306.0, 0)
     owner.record_traffic_success(overflow, 307.0, 0)
     assert owner.snapshot(oldest) is None
-    assert tuple(record.pair for record in owner.snapshots()) == (
-        quarantined, probing, newest, overflow,
-    )
+    assert tuple(record.pair for record in owner.snapshots()) == (quarantined, probing, newest, overflow)
     assert not owner.decide(quarantined, 308.0, 0).allow
     assert not owner.decide(probing, 308.0, 0).allow
 
@@ -210,15 +200,11 @@ def test_restore_and_config_shrink_are_bounded() -> None:
     assert owner.pair_count() == 128
     assert owner.snapshot(records[0].pair) is None and owner.snapshot(records[1].pair) is None
     assert owner.update_config(replace(_config(), max_pairs=2), 5, 1.0) == ()
-    assert tuple(record.pair for record in owner.snapshots()) == tuple(
-        record.pair for record in records[-2:]
-    )
+    assert tuple(record.pair for record in owner.snapshots()) == tuple(record.pair for record in records[-2:])
     assert all(record.epoch == 5 for record in owner.snapshots())
     owner.restore_records(records[:3])
     assert owner.pair_count() == 2
-    assert tuple(record.pair for record in owner.snapshots()) == tuple(
-        record.pair for record in records[1:3]
-    )
+    assert tuple(record.pair for record in owner.snapshots()) == tuple(record.pair for record in records[1:3])
 
 def test_retry_after_stale_result_and_manual_unban() -> None:
     """Рекомендация сервера сохраняется, чужая эпоха не меняет состояние."""
@@ -231,9 +217,7 @@ def test_retry_after_stale_result_and_manual_unban() -> None:
     before = owner.snapshot(pair)
     record, effects = owner.apply_probe_result(ProbeResult(pair, 1, Outcome.SUCCESS, 301.0))
     assert record == before and effects == ()
-    record, _ = owner.apply_probe_result(
-        ProbeResult(pair, 0, Outcome.FAIL_TRANSPORT, 302.0, retry_after_s=700.0, detail="сбой")
-    )
+    record, _ = owner.apply_probe_result(ProbeResult(pair, 0, Outcome.FAIL_TRANSPORT, 302.0, retry_after_s=700.0, detail="сбой"))
     assert record.quarantine_until_s == 1002.0 and record.last_detail == "сбой"
     record, effects = owner.manual_unban(pair, 303.0, 0)
     assert record.state is HealthState.LIVE
@@ -279,7 +263,7 @@ def test_disabling_live_pair_has_no_recovery_effects() -> None:
         assert record.recovery_generation == 1  # Reload must not reset LIVE again.
 
 def test_expanded_window_waits_for_missing_history_to_expire() -> None:
-    """F-015: lost successes cannot bias an expanded window; its boundary reopens rate."""
+    """F-015/AC3: expanded window reopens rate on FAILURE at 321.0 while SUCCESS stays LIVE."""
     config = replace(_config(), window_s=10.0)
     owner, pair = PairHealthOwner(config), PairKey("model", "expanded")
     for at_s in (0.0, 1.0, 2.0, 3.0, 20.0):
@@ -293,4 +277,18 @@ def test_expanded_window_waits_for_missing_history_to_expire() -> None:
         record, _ = owner.record_traffic_failure(pair, Outcome.FAIL_503, at_s, 1)
         assert record.state is HealthState.LIVE
     record, _ = owner.record_traffic_success(pair, 321.0, 1)
-    assert record.state is HealthState.QUARANTINED and record.window_incomplete_until_s == 0.0
+    assert (record.state, record.window_incomplete_until_s) == (HealthState.LIVE, 0.0)
+    record, _ = owner.record_traffic_failure(pair, Outcome.FAIL_503, 321.0, 1)
+    assert (record.state, record.window_incomplete_until_s, record.consecutive_failures) == (HealthState.QUARANTINED, 0.0, 1)
+
+def test_new_pair_marks_incomplete_window_and_blocks_four_fast_failures() -> None:
+    """AC1: новая пара получает метку at_s + 300.0; 4 быстрых ошибки не карантинят, 5-я — да."""
+    owner, pair = PairHealthOwner(_config()), PairKey("model", "fresh")
+    for index in range(4):
+        record, _ = owner.record_traffic_failure(pair, Outcome.FAIL_503, 10.0 + index, 0)
+        assert (record.state, record.window_incomplete_until_s) == (HealthState.LIVE, 310.0)
+    record, _ = owner.record_traffic_failure(pair, Outcome.FAIL_503, 14.0, 0)
+    assert (record.state, record.consecutive_failures) == (HealthState.QUARANTINED, 5)
+    other = PairKey("model", "fresh_event")
+    rec, _ = owner.apply_event(other, TransitionEvent(EventKind.TRAFFIC_SUCCESS, 25.0, 0))
+    assert (rec.state, rec.window_incomplete_until_s) == (HealthState.LIVE, 325.0)

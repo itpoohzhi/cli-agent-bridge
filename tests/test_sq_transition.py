@@ -17,9 +17,7 @@ from core.sq_types import (
 PAIR = PairKey("model", "transport")
 CONFIG = ConfigSnapshot(True, 5, 300.0, 60.0)
 SET_EFFECTS = (EffectKind.PERSIST_CHECKPOINT, EffectKind.MIRROR_CACHE_SET)
-CLEAR_EFFECTS = (
-    EffectKind.PERSIST_CHECKPOINT, EffectKind.MIRROR_CACHE_CLEAR, EffectKind.EMIT_METRIC,
-)
+CLEAR_EFFECTS = (EffectKind.PERSIST_CHECKPOINT, EffectKind.MIRROR_CACHE_CLEAR, EffectKind.EMIT_METRIC)
 
 def _kinds(effects: tuple[Effect, ...]) -> tuple[EffectKind, ...]:
     return tuple(effect.kind for effect in effects)
@@ -46,32 +44,25 @@ def test_stale_epoch(state: HealthState, kind: EventKind, epoch: int) -> None:
     assert result is record and effects == ()
 
 def test_sliding_deadline_and_recovery() -> None:
-    """Четвёртая ошибка закрывает пару; новая ошибка сдвигает срок, успех пробы открывает."""
+    """Пятая ошибка в неполном окне закрывает пару; новая сдвигает срок, успех открывает."""
     record = PairHealthRecord(PAIR)
-    event = TransitionEvent(EventKind.TRAFFIC_FAILURE, 0.0,
-                            outcome=Outcome.FAIL_429, detail="перегрузка")
+    event = TransitionEvent(EventKind.TRAFFIC_FAILURE, 0.0, outcome=Outcome.FAIL_429, detail="перегрузка")
     effects: tuple[Effect, ...] = ()
-    for index in range(1, 5):
+    for index in range(1, 6):
         event = replace(event, at_s=float(index))
         record, effects = transition(record, event, CONFIG)
-        expected = HealthState.LIVE if index < 4 else HealthState.QUARANTINED
-        assert (record.consecutive_failures, record.version, record.state) == (
-            index, index, expected)
-    assert (record.quarantine_until_s, _kinds(effects)) == (
-        304.0, SET_EFFECTS + (EffectKind.EMIT_METRIC,))
+        expected = HealthState.LIVE if index < 5 else HealthState.QUARANTINED
+        assert (record.consecutive_failures, record.version, record.state) == (index, index, expected)
+    assert (record.quarantine_until_s, _kinds(effects)) == (305.0, SET_EFFECTS + (EffectKind.EMIT_METRIC,))
     record, effects = transition(record, replace(event, at_s=20.0), CONFIG)
-    assert (record.quarantine_until_s, _kinds(effects), effects[1].ttl_s) == (
-        320.0, SET_EFFECTS, 300.0)
-    record, effects = transition(
-        record, TransitionEvent(EventKind.PROBE_RESULT, 21.0, outcome=Outcome.SUCCESS), CONFIG)
+    assert (record.quarantine_until_s, _kinds(effects), effects[1].ttl_s) == (320.0, SET_EFFECTS, 300.0)
+    record, effects = transition(record, TransitionEvent(EventKind.PROBE_RESULT, 21.0, outcome=Outcome.SUCCESS), CONFIG)
     assert (record.state, record.consecutive_failures, record.quarantine_until_s,
-            _kinds(effects)) == (HealthState.LIVE, 0, 0.0, CLEAR_EFFECTS)
+            record.window_incomplete_until_s, _kinds(effects)) == (HealthState.LIVE, 0, 0.0, 321.0, CLEAR_EFFECTS)
 
 @pytest.mark.parametrize("state", [HealthState.QUARANTINED, HealthState.PROBING])
 @pytest.mark.parametrize("retry,deadline", [(None, 400.0), (600.0, 700.0), (0.0, 400.0)])
-def test_failure_never_shortens_deadline(
-    state: HealthState, retry: float | None, deadline: float,
-) -> None:
+def test_failure_never_shortens_deadline(state: HealthState, retry: float | None, deadline: float) -> None:
     """Трафик сохраняет состояние пробы и учитывает больший Retry-After."""
     record = PairHealthRecord(PAIR, state=state, quarantine_until_s=400.0)
     event = TransitionEvent(EventKind.TRAFFIC_FAILURE, 100.0, retry_after_s=retry)
@@ -122,30 +113,25 @@ def test_probe_interval(at_s: float, due: bool) -> None:
 
 def test_probe_lease_and_noops() -> None:
     """D1-в: TRAFFIC_SUCCESS открывает QUARANTINED; аренда запускает пробу и отсекает дубли."""
-    record = PairHealthRecord(
-        PAIR, state=HealthState.QUARANTINED, consecutive_failures=5,
-        quarantine_until_s=300.0, samples=(OutcomeSample(5.0, Outcome.FAIL_503),),
-    )
-    recovered, effects = transition(
-        record, TransitionEvent(EventKind.TRAFFIC_SUCCESS, 10.0), CONFIG)
+    record = PairHealthRecord(PAIR, state=HealthState.QUARANTINED, consecutive_failures=5,
+                              quarantine_until_s=300.0, samples=(OutcomeSample(5.0, Outcome.FAIL_503),))
+    recovered, effects = transition(record, TransitionEvent(EventKind.TRAFFIC_SUCCESS, 10.0), CONFIG)
     assert (recovered.state, recovered.samples, recovered.recovery_generation,
             _kinds(effects)) == (HealthState.LIVE, (), 1, CLEAR_EFFECTS)
-    probing, effects = transition(
-        record, TransitionEvent(EventKind.PROBE_LEASE_ACQUIRED, 20.0), CONFIG)
-    assert (probing.state, probing.last_probe_at_s, probing.version, effects) == (
-        HealthState.PROBING, 20.0, 1, ())
+    probing, effects = transition(record, TransitionEvent(EventKind.PROBE_LEASE_ACQUIRED, 20.0), CONFIG)
+    assert (probing.state, probing.last_probe_at_s, probing.version, effects) == (HealthState.PROBING, 20.0, 1, ())
     for kind in (EventKind.PROBE_DUE, EventKind.PROBE_LEASE_ACQUIRED):
         assert transition(probing, TransitionEvent(kind, 30.0), CONFIG) == (probing, ())
 
 @pytest.mark.parametrize("state", list(HealthState))
 @pytest.mark.parametrize("kind", [EventKind.MANUAL_UNBAN, EventKind.CONFIG_OFF, EventKind.EPOCH_RESET])
 def test_resets(state: HealthState, kind: EventKind) -> None:
-    """Административные сбросы очищают карантин и корректно меняют эпоху."""
+    """Административные сбросы очищают карантин, ставят метку неполного окна и меняют эпоху."""
     record = PairHealthRecord(PAIR, state=state, consecutive_failures=3, epoch=7,
                               quarantine_until_s=0.0 if state is HealthState.LIVE else 300.0)
     result, effects = transition(record, TransitionEvent(kind, 10.0, epoch=7), CONFIG)
-    assert (result.state, result.consecutive_failures, result.quarantine_until_s) == (
-        HealthState.LIVE, 0, 0.0)
+    assert (result.state, result.consecutive_failures, result.quarantine_until_s,
+            result.window_incomplete_until_s) == (HealthState.LIVE, 0, 0.0, 310.0)
     assert result.epoch == 7 + int(kind is not EventKind.MANUAL_UNBAN)
     assert result.version == 1 and result.recovery_generation == 1
     expected = (EffectKind.PERSIST_CHECKPOINT,) if state is HealthState.LIVE else CLEAR_EFFECTS
@@ -200,15 +186,13 @@ def _assert_expiry_traffic_success(
     result: PairHealthRecord, effects: tuple[Effect, ...], is_live: bool, at_s: float,
 ) -> None:
     if is_live:
-        assert (result.state, result.quarantine_until_s, result.recovery_generation,
-                result.samples[-1], _kinds(effects)) == (
-            HealthState.LIVE, 0.0, 2, OutcomeSample(at_s, Outcome.SUCCESS),
-            (EffectKind.PERSIST_CHECKPOINT,))
+        assert (result.state, result.quarantine_until_s, result.recovery_generation, result.samples[-1],
+                _kinds(effects)) == (HealthState.LIVE, 0.0, 2, OutcomeSample(at_s, Outcome.SUCCESS), (EffectKind.PERSIST_CHECKPOINT,))
         return
     assert (result.state, result.quarantine_until_s, result.quarantine_started_at_s,
             result.samples, result.consecutive_failures, result.window_incomplete_until_s,
             result.version, result.recovery_generation, _kinds(effects)) == (
-        HealthState.LIVE, 0.0, 0.0, (), 0, 0.0, 9, 3, CLEAR_EFFECTS)
+        HealthState.LIVE, 0.0, 0.0, (), 0, at_s + CONFIG.window_s, 9, 3, CLEAR_EFFECTS)
 
 @pytest.mark.parametrize("state", tuple(HealthState))
 @pytest.mark.parametrize("at_s", (299.999, 300.0, 300.001))
@@ -254,38 +238,56 @@ def test_sparse_streak_and_old_result_after_requarantine() -> None:
     record = PairHealthRecord(PAIR)
     states: list[HealthState] = []
     for at_s in (0.0, 301.0, 602.0, 903.0, 1204.0):
-        record, _ = transition(record, TransitionEvent(
-            EventKind.TRAFFIC_FAILURE, at_s, outcome=Outcome.FAIL_503), CONFIG)
+        record, _ = transition(record, TransitionEvent(EventKind.TRAFFIC_FAILURE, at_s, outcome=Outcome.FAIL_503), CONFIG)
         states.append(record.state)
-    assert (states, record.consecutive_failures, len(record.samples)) == (
-        [HealthState.LIVE] * 4 + [HealthState.QUARANTINED], 5, 1)
-    old = TransitionEvent(EventKind.PROBE_RESULT, 1505.0, outcome=Outcome.FAIL_TIMEOUT,
-                          recovery_generation=0)
+    assert (states, record.consecutive_failures, len(record.samples)) == ([HealthState.LIVE] * 4 + [HealthState.QUARANTINED], 5, 1)
+    old = TransitionEvent(EventKind.PROBE_RESULT, 1510.0, outcome=Outcome.FAIL_TIMEOUT, recovery_generation=0)
     record, _ = transition(record, TransitionEvent(EventKind.TRAFFIC_SUCCESS, 1504.0), CONFIG)
-    assert (record.state, record.recovery_generation) == (HealthState.LIVE, 1)
+    assert (record.state, record.recovery_generation, record.window_incomplete_until_s) == (HealthState.LIVE, 1, 1804.0)
     for at_s in (1505.0, 1506.0, 1507.0, 1508.0):
-        record, _ = transition(record, TransitionEvent(
-            EventKind.TRAFFIC_FAILURE, at_s, outcome=Outcome.FAIL_503), CONFIG)
-    assert (record.state, transition(record, replace(old, at_s=1509.0), CONFIG)) == (
-        HealthState.QUARANTINED, (record, ()))
-    current, _ = transition(record, TransitionEvent(
-        EventKind.PROBE_LEASE_ACQUIRED, 1509.0, recovery_generation=1), CONFIG)
-    recovered, effects = transition(current, replace(
-        old, at_s=1510.0, outcome=Outcome.SUCCESS, recovery_generation=1), CONFIG)
+        record, _ = transition(record, TransitionEvent(EventKind.TRAFFIC_FAILURE, at_s, outcome=Outcome.FAIL_503), CONFIG)
+        assert record.state is HealthState.LIVE
+    record, _ = transition(record, TransitionEvent(EventKind.TRAFFIC_FAILURE, 1509.0, outcome=Outcome.FAIL_503), CONFIG)
+    assert (record.state, transition(record, replace(old, at_s=1510.0), CONFIG)) == (HealthState.QUARANTINED, (record, ()))
+    current, _ = transition(record, TransitionEvent(EventKind.PROBE_LEASE_ACQUIRED, 1510.0, recovery_generation=1), CONFIG)
+    recovered, effects = transition(current, replace(old, at_s=1511.0, outcome=Outcome.SUCCESS, recovery_generation=1), CONFIG)
     assert (current.state, recovered.state, recovered.recovery_generation, _kinds(effects)) == (
         HealthState.PROBING, HealthState.LIVE, 2, CLEAR_EFFECTS)
 
 def test_traffic_success_recovers_during_probing() -> None:
     """D1-в: TRAFFIC_SUCCESS во время PROBING сразу открывает пару и отсекает старую пробу."""
-    record = PairHealthRecord(PAIR, state=HealthState.QUARANTINED,
-                              quarantine_until_s=300.0, recovery_generation=2)
-    record, _ = transition(record, TransitionEvent(
-        EventKind.PROBE_LEASE_ACQUIRED, 300.0, recovery_generation=2), CONFIG)
+    record = PairHealthRecord(PAIR, state=HealthState.QUARANTINED, quarantine_until_s=300.0, recovery_generation=2)
+    record, _ = transition(record, TransitionEvent(EventKind.PROBE_LEASE_ACQUIRED, 300.0, recovery_generation=2), CONFIG)
     assert record.state is HealthState.PROBING
     record, effects = transition(record, TransitionEvent(EventKind.TRAFFIC_SUCCESS, 301.0), CONFIG)
-    assert (record.state, record.recovery_generation, record.quarantine_until_s,
-            record.quarantine_started_at_s) == (HealthState.LIVE, 3, 0.0, 0.0)
+    assert (record.state, record.recovery_generation, record.quarantine_until_s, record.quarantine_started_at_s,
+            record.window_incomplete_until_s) == (HealthState.LIVE, 3, 0.0, 0.0, 601.0)
     assert _kinds(effects) == CLEAR_EFFECTS
-    late = TransitionEvent(EventKind.PROBE_RESULT, 302.0, outcome=Outcome.FAIL_429,
-                           recovery_generation=2)
-    assert transition(record, late, CONFIG) == (record, ())
+    assert transition(record, TransitionEvent(EventKind.PROBE_RESULT, 302.0, outcome=Outcome.FAIL_429, recovery_generation=2), CONFIG) == (record, ())
+
+def test_new_pair_full_window_and_streak_fallback() -> None:
+    """AC1/AC2: первое TRAFFIC-событие ставит at_s+window_s; 4 ошибки LIVE, 5-я QUARANTINED; reset обновляет метку."""
+    ok_first, _ = transition(PairHealthRecord(PAIR), TransitionEvent(EventKind.TRAFFIC_SUCCESS, 10.0), CONFIG)
+    assert (ok_first.state, ok_first.window_incomplete_until_s) == (HealthState.LIVE, 310.0)
+    record = PairHealthRecord(PAIR)
+    for at_s in (10.0, 11.0, 12.0, 13.0):
+        record, _ = transition(record, TransitionEvent(EventKind.TRAFFIC_FAILURE, at_s, outcome=Outcome.FAIL_503), CONFIG)
+        assert (record.state, record.window_incomplete_until_s) == (HealthState.LIVE, 310.0)
+    record, _ = transition(record, TransitionEvent(EventKind.TRAFFIC_FAILURE, 14.0, outcome=Outcome.FAIL_503), CONFIG)
+    assert (record.state, record.consecutive_failures, record.quarantine_until_s) == (HealthState.QUARANTINED, 5, 314.0)
+    recovered, effects = transition(record, TransitionEvent(EventKind.TRAFFIC_SUCCESS, 50.0), CONFIG)
+    assert (recovered.state, recovered.samples, recovered.window_incomplete_until_s, _kinds(effects)) == (
+        HealthState.LIVE, (), 350.0, CLEAR_EFFECTS)
+
+def test_full_window_boundary_success_never_quarantines_but_failure_does() -> None:
+    """AC3: на границе полного окна FAILURE (>25%) даёт QUARANTINED, а SUCCESS остаётся LIVE."""
+    record, _ = transition(PairHealthRecord(PAIR), TransitionEvent(EventKind.TRAFFIC_SUCCESS, 10.0), CONFIG)
+    for at_s in (307.0, 308.0, 309.0):
+        record, _ = transition(record, TransitionEvent(EventKind.TRAFFIC_FAILURE, at_s, outcome=Outcome.FAIL_503), CONFIG)
+        assert (record.state, record.window_incomplete_until_s) == (HealthState.LIVE, 310.0)
+    early, _ = transition(record, TransitionEvent(EventKind.TRAFFIC_FAILURE, 309.999, outcome=Outcome.FAIL_503), CONFIG)
+    assert (early.state, early.window_incomplete_until_s, early.consecutive_failures) == (HealthState.LIVE, 310.0, 4)
+    on_ok, _ = transition(record, TransitionEvent(EventKind.TRAFFIC_SUCCESS, 310.0), CONFIG)
+    assert (on_ok.state, on_ok.window_incomplete_until_s, on_ok.consecutive_failures) == (HealthState.LIVE, 0.0, 0)
+    on_fail, _ = transition(record, TransitionEvent(EventKind.TRAFFIC_FAILURE, 310.0, outcome=Outcome.FAIL_503), CONFIG)
+    assert (on_fail.state, on_fail.window_incomplete_until_s, on_fail.consecutive_failures) == (HealthState.QUARANTINED, 0.0, 4)

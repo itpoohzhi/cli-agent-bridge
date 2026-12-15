@@ -86,6 +86,11 @@ def _record_outcome(
     )
 
 
+def incomplete_window_until(at_s: float, config: ConfigSnapshot) -> float:
+    """Return the expiry timestamp for a newly started incomplete window."""
+    return at_s + config.window_s
+
+
 def should_quarantine(state: WindowState, at_s: float, config: ConfigSnapshot) -> bool:
     """Evaluate strict failure rate, or the sparse cross-window streak fallback.
 
@@ -105,10 +110,8 @@ def _should_quarantine(
 ) -> bool:
     """Evaluate already pruned evidence without another scan or wrapper."""
     count = len(samples)
-    if count < config.min_samples:
+    if count < config.min_samples or incomplete_until > 0.0:
         return consecutive_failures >= config.failure_threshold
-    if incomplete_until > 0.0:
-        return False
     failures = 0
     success = Outcome.SUCCESS
     for sample in samples:
