@@ -79,9 +79,18 @@ def test_429_remains_forbidden_when_settings_exclude_it(monkeypatch, tmp_path):
     assert _run([RouteRefusal(500), None], monkeypatch, tmp_path) == ["a", "a"]
 
 
-def test_proxy_502_is_transport_not_internal():
-    error = RouteRefusal(502, response_body=b'{"error":{"code":"proxy_connect_failed"}}')
+@pytest.mark.parametrize("code", ["proxy_connect_failed", "upstream_unreachable"])
+def test_new_502_codes_follow_facade_whitelist(code, monkeypatch, tmp_path):
+    error = RouteRefusal(502, response_body=json.dumps({"error": {"code": code}}).encode())
+    monkeypatch.setenv("retry_policy_facade_enabled", "true")
+    monkeypatch.setenv("BRIDGE_RETRY_RETRYABLE_STATUSES", "429")
+    assert failure_kind(error) == "forbidden"
+    with pytest.raises(RouteRefusal):
+        _run([error, None], monkeypatch, tmp_path)
+    monkeypatch.setenv("BRIDGE_RETRY_RETRYABLE_STATUSES", "429,502")
     assert failure_kind(error) == "transport"
+    monkeypatch.setenv("retry_policy_facade_enabled", "false")
+    assert failure_kind(error) == "internal"
 
 
 def test_generic_502_is_retryable_only_when_configured(monkeypatch):

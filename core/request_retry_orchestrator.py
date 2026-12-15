@@ -54,8 +54,6 @@ _LEGACY_TRANSPORT_502_CODES: frozenset[str] = frozenset({
     "resident_stream_incomplete",
     "resident_protocol_failed",
     "turn_timeout",
-    "proxy_connect_failed",
-    "upstream_unreachable",
 })
 
 
@@ -104,12 +102,10 @@ def _special_failure_kind(error: RouteRefusal, code: str, err_type: str) -> str 
 
 
 def _status_failure_kind(status: object, code: str, engine: RetryPolicyEngine) -> str:
-    if status == 502 and code in _LEGACY_TRANSPORT_502_CODES:
-        return "transport"
     if isinstance(status, int) and engine.facade_enabled:
         return engine.kind_for_status(status)
     if status == 502:
-        return "internal"
+        return "transport" if code in _LEGACY_TRANSPORT_502_CODES else "internal"
     return "transient" if status in (503, 504) else "forbidden"
 
 
