@@ -1,12 +1,12 @@
 {
-  "compiled_at": "2026-12-14T01:13:11+0300",
+  "compiled_at": "2026-12-15T14:16:17+0300",
   "compiler_version": 1,
-  "fleet_sha256": "a605f40b8abceb5cbe045f4410e0f3adc2104ead1f8715e901bb95e6c25adda7",
+  "fleet_sha256": "1bdbc6f63fc9362846324b175fd158439ef42c59116f03b3e8353d68b149f9bf",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
       "_fleet.yaml": "884c747c7b042f27f7651328931c464e0285eb60f1445a2e5c853b85a79755b2",
-      "agy.yaml": "4a6da491d778255e83718c2960e408bfe1c3de9f63bb3704a7343e4fef3fecff",
+      "agy.yaml": "d8b51338c54dc784407138c3565c32bc5f95767db73539b3fcc3d2638ecc475d",
       "claude-p-bridge-http.yaml": "6f3bf33fffcb0ad12807103d54767bebff6acde08edcb5b08f093cf076c5ea05",
       "claude-p.yaml": "2750b4b51e153a3d87049a08299388a48f781da630096cd08a5b1219e4d0164a",
       "cloudru.yaml": "81fc64c0f71362d4ccb08a453e59e8b9ebe0d5880226958e2b936f7e85ec6ab5",
@@ -22,7 +22,7 @@
       "muse.yaml": "c987867b4126e807cce5cbff7ca76bd7ac6de21a3afe47925498fe91bbb4b155",
       "neuralwatt-flex.yaml": "fc6264b9ff09069f9f9936d2bd364cf313ab5a992562ac048684b55bd692112d",
       "neuralwatt-speed.yaml": "2f9606892d6cd4f4a39ed725cf426fbca6fcf4ed2d4731c4ca47ba2a6e6d4453",
-      "neuralwatt.yaml": "3d9bc16c2323dd95aaa7e56a9d45a538de904a661146d23800c7a606cf5fb010",
+      "neuralwatt.yaml": "2286cc1e4c6e02a15d394780e1e2408dfc9e7e6a91b52265a6ac357578602578",
       "openai-key-2.yaml": "1478a3b76bf106fe3ba224f4a29302eadd142aa81de628d465b9b9cdb71e78d6",
       "openai-key-3.yaml": "5861a72e452d86474e6602475d4b33ed5519a87e1a1f86f7b3acd958f7a8b752",
       "opencode-go-claude.yaml": "fa48fa26157814cb2b74157368e34c0e1635b982bdea1bc10dd8a1d5852340c1",
@@ -37,7 +37,7 @@
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "90841e85095f6d28a8fab14bbfaae0d16169b52a5b84bcbfb4560bb976cb7478"
+    "manifests_sha256": "6b40c47f9fc6347b1195ccf35e35d69fa0991f4682a086cd09b91d782987d1d1"
   },
   "models": {
     "beam-free": {
@@ -828,7 +828,7 @@
       "kind": "passthrough",
       "max_concurrent": 128,
       "quota_group": "google-agy",
-      "timeout_s": 600
+      "timeout_s": 1800
     },
     "claude-p": {
       "allow_base_url": [],
