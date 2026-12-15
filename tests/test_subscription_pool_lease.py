@@ -386,3 +386,48 @@ def test_resolve_pool_vendor_matches_compiled_fleet_backends(
 
     monkeypatch.setenv("BRIDGE_SUBSCRIPTION_POOL_ENABLED", "false")
     assert pool.pool_credential_ready(backends["opencode-go"]) is False
+
+
+def test_429_lease_is_released_before_next_attempt_acquires_other_slot(
+    server: Server,
+) -> None:
+    """Каждый повтор получает новый lease: 429 закрывается до следующего acquire."""
+    slots: list[str] = []
+
+    def run_with_status(status: int) -> None:
+        adapter, exchange = _attempt()
+
+        def runtime_type(current: Any, *args: Any) -> Any:
+            slots.append(str(current.config["_leased_slot_id"]))
+            return SimpleNamespace(
+                response=SimpleNamespace(status=status, getheader=lambda name: "30"),
+                close=lambda: None,
+            )
+
+        def invoke(current: Any, factory: Any) -> None:
+            runtime = factory(current, exchange, None)
+            runtime.close()
+
+        pool.run_pool_attempt(
+            adapter, exchange, invoke, runtime_type, lambda *args: ("m", "r"),
+        )
+
+    run_with_status(429)
+    run_with_status(200)
+
+    leases = [call["params"] for call in server[1]
+              if call["method"] == "acquire_lease"]
+    assert len(leases) == 2
+    assert all(call["pinned_slot_id"] is None for call in leases)
+    assert slots == ["sub2", "sub3"]
+
+    reports = [call["params"] for call in server[1]
+               if call["method"] == "report_outcome"]
+    assert len(reports) == 2
+    assert (reports[0]["healthy"], reports[0]["scope"], reports[0]["reason"]) == (
+        False, "ACCOUNT", "http_429",
+    )
+    assert reports[0]["retry_after"] is not None
+    assert (reports[1]["healthy"], reports[1]["scope"], reports[1]["reason"]) == (
+        True, "ACCOUNT", "ok",
+    )

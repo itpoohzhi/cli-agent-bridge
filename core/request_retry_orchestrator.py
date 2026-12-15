@@ -210,6 +210,13 @@ class RequestRetryOrchestrator:
                     raise
                 self.empty_retries += int(failure_kind(error, self.policy_engine) == "empty_result")
                 backend = target
+                if self.cancelled():
+                    self._record_deferred(backend, error)
+                    return
+            except BaseException:
+                if self.deferred_error is not None:
+                    self._record_deferred(backend, self.deferred_error)
+                raise
 
     def _target(self, backend: str, remaining: list[str], error: BaseException) -> str | None:
         flags = self.scope.flags

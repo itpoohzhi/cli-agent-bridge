@@ -92,6 +92,32 @@ def test_generic_502_is_retryable_only_when_configured(monkeypatch):
     assert failure_kind(RouteRefusal(502)) == "forbidden"
 
 
+def test_generic_502_without_facade_stays_internal(monkeypatch):
+    monkeypatch.setenv("retry_policy_facade_enabled", "false")
+    assert failure_kind(RouteRefusal(502)) == "internal"
+
+
+def _bare_runtime(monkeypatch, facade_enabled):
+    monkeypatch.setenv("retry_policy_facade_enabled", "true" if facade_enabled else "false")
+    scope = RequestRetryScope(_flags(), "/v1/chat/completions", "model", "")
+    reservation = RetryTokenBucket(RetrySizing(100, 0.2, 3)).reserve(3, allow_borrow=True)
+    return RequestRetryOrchestrator(
+        scope,
+        RetryBudgetConfig(),
+        reservation,
+        RetryPolicy(rng=lambda _a, _b: 0),
+        lambda: False,
+    )
+
+
+def test_should_defer_failure_requires_facade(monkeypatch):
+    disabled = _bare_runtime(monkeypatch, False)
+    assert disabled.should_defer_failure(RouteRefusal(429)) is False
+    enabled = _bare_runtime(monkeypatch, True)
+    monkeypatch.setenv("BRIDGE_RETRY_RETRYABLE_STATUSES", "429")
+    assert enabled.should_defer_failure(RouteRefusal(429)) is True
+
+
 def test_retry_after_is_bounded_by_configured_max_delay():
     engine = RetryPolicyEngine(RetryPolicySettings(True, frozenset({429})))
     policy = RetryPolicy(max_attempts=3, base_delay_s=0, max_delay_s=10, rng=lambda _a, _b: 0)
@@ -99,6 +125,13 @@ def test_retry_after_is_bounded_by_configured_max_delay():
     short_wait = RouteRefusal(429, (("Retry-After", "4"),))
     assert engine.delay_for_error(policy, 0, 85, long_wait) == 10
     assert engine.delay_for_error(policy, 0, 85, short_wait) == 4
+
+
+def test_delay_for_error_without_error_keeps_computed_backoff():
+    engine = RetryPolicyEngine(RetryPolicySettings(True, frozenset({429})))
+    policy = RetryPolicy(max_attempts=3, base_delay_s=1, max_delay_s=10, rng=lambda _a, _b: 0)
+    expected = policy.compute_delay(0, 85)
+    assert engine.delay_for_error(policy, 0, 85, None) == expected
 
 
 def test_ledger_allows_authenticated_untrusted_cap_from_settings(tmp_path, monkeypatch):
