@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable, Sequence
+from typing import Any
 
 from core.backend_adapter import PreSendTransientError as AdapterPreSendError
 from core.error_taxonomy import BridgeErrorCode, map_bridge_failure_code
@@ -132,6 +133,7 @@ class RequestRetryOrchestrator:
     deferred_error: BaseException | None = None
     _last_error: BaseException | None = None
     _policy_engine: RetryPolicyEngine | None = None
+    fallback_count: int = 0
 
     def __init__(self, scope: RequestRetryScope, config: RetryBudgetConfig,
                  reservation: RetryReservation, policy: RetryPolicy,
@@ -152,6 +154,11 @@ class RequestRetryOrchestrator:
         if self._policy_engine is None:
             self._policy_engine = RetryPolicyEngine()
         return self._policy_engine
+
+    def note_telemetry(self, route: Any) -> None:
+        meta = getattr(route.handler, "_telemetry_meta", None)
+        if callable(meta):
+            meta(retry_count=max(self.attempts - 1, 0), fallback_count=self.fallback_count)
 
     def should_defer_failure(self, error: BaseException) -> bool:
         """Defer CB/quota recording while a retryable attempt may still rotate."""
@@ -207,6 +214,7 @@ class RequestRetryOrchestrator:
             return None
         if target != backend:
             self._record_deferred(backend, error)
+            self.fallback_count += 1
         if not self._pause():
             return None
         if failure_kind(error, self.policy_engine) == "maybe_sent" and not flag_enabled("maybe_sent_retry_enabled"):

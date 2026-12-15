@@ -247,3 +247,17 @@ def test_429_retry_success_does_not_record_route_failure(dispatch_setup, monkeyp
 def test_non_route_error_kinds_are_stable():
     assert failure_kind(PreSendTransientError("connect failed")) == "presend"
     assert failure_kind(RuntimeError("boom")) == "internal"
+
+
+def test_note_telemetry_reports_retries_and_fallbacks(monkeypatch):
+    runtime = _bare_runtime(monkeypatch, True)
+    runtime.attempts = 3
+    runtime.fallback_count = 1
+    updates = {}
+
+    class Handler:
+        def _telemetry_meta(self, **fields):
+            updates.update(fields)
+
+    runtime.note_telemetry(SimpleNamespace(handler=Handler()))
+    assert updates == {"retry_count": 2, "fallback_count": 1}

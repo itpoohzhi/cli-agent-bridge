@@ -192,6 +192,7 @@ def _execute_attempt(ctx: _AttemptContext) -> None:
         raise
     finally:
         _finish_attempt(ctx, guard)
+        ctx.runtime.note_telemetry(ctx.route)
 
 
 def _execute(*args: Any) -> None:
