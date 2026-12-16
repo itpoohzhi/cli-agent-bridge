@@ -293,7 +293,6 @@ def test_real_fleet_modalities(monkeypatch: pytest.MonkeyPatch) -> None:
         "claude-opus-5-5": ["text", "image"],
         "claude-haiku-5-5": ["text", "image"],
         "step-5": ["text", "image"],
-        "glm-5.3-flash": ["text"],
         "step-3.5-flash": ["text"],
         "minimax-m4": ["text"],
     }

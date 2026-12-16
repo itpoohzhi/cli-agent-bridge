@@ -237,15 +237,15 @@ class TestImagePositive(ImageCase):
 class TestImageRejections(ImageCase):
     def test_unverified_and_unsupported_models_rejected(self):
         server.IMAGE_PROBE = True
-        for model, expected in (
-            ("gemini-3.8-flash", "image_input_not_supported"),
-            ("glm-5.3", "image_input_not_supported"),
+        for model, effort, expected in (
+            ("gemini-3.8-flash", "high", "image_input_not_supported"),
+            ("muse-spark-1.3", "max", "image_input_not_supported"),
         ):
             before = len(self.hub.spawns())
             status, body = self._post_json(
                 {
                     "model": model,
-                    "reasoning_effort": "max" if model == "glm-5.3" else "high",
+                    "reasoning_effort": effort,
                     "messages": [
                         user_message([text_part("x"), image_part(make_png(64))])
                     ],

@@ -223,9 +223,9 @@ class TestRealAdapters(unittest.TestCase):
                 "muse-ember-1.0", "muse-spark-1.3", "muse-spark-1.3-contributor",
                 "muse-wonder-1.0", "muse-wonder-full-1.0",
             )},
-            **{m: "neuralwatt" for m in ("deepseek-v4.1-flash", "glm-5.3-flash")},
+            **{m: "neuralwatt" for m in ("deepseek-v4.1-flash",)},
             **{m: "neuralwatt-flex" for m in (
-                "deepseek-v4.1-flash-flex", "glm-5.3-flex",
+                "deepseek-v4.1-flash-flex",
                 "kimi-k3.1-pro-flex", "mimo-v2.6-pro-flex",
             )},
             **{m: "opencode-zen" for m in (

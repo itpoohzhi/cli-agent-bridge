@@ -113,7 +113,7 @@ def test_failover_neuralwatt_to_opencode_go():
     assert b"high" not in wire1 and b"high" not in wire2
 
 
-@pytest.mark.parametrize("model_id", ["glm-5.3-flash", "deepseek-v4.1-flash"])
+@pytest.mark.parametrize("model_id", ["kimi-k3.1-pro", "deepseek-v4.1-flash"])
 def test_non_off_effort_passthrough(model_id):
     request = {"model": model_id, "reasoning_effort": "high"}
     selected = _Selected(request=request, model={"backend": "neuralwatt"})

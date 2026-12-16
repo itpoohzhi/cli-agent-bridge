@@ -29,7 +29,6 @@ DROID_MODELS = {
     "claude-sonnet-5-5": (1000000, ["high"]),
     "gemini-3.8-flash": (1048576, ["high"]),
     "deepseek-v4.1-flash": (1000000, ["high", "max"]),
-    "glm-5.3": (1000000, ["max"]),
 }
 MUSE_MODELS = (
     "muse-spark-1.3",
