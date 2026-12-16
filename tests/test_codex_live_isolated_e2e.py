@@ -50,7 +50,7 @@ def _assert_gpt62_policy_and_unknown_rejected(stand: IsolatedL5Stand) -> None:
     for eff in ("high", "ultra", None):
         with pytest.raises(CodexZeroCanonPolicyError, match="Unsupported Codex model"):
             _ = validate_codex_model_effort("gpt-6.2-sol", eff)
-    assert validate_codex_model_effort("gpt-6.1-sol", None) == ("gpt-6.1-sol", "high")
+    assert validate_codex_model_effort("gpt-6.1-sol", None) == ("gpt-6.1-sol", "low")
     with pytest.raises(CodexZeroCanonPolicyError, match="Unsupported Codex model"):
         _ = validate_codex_model_effort("gpt-6.9-unsupported", "high")
     reqs_before = len(stand.upstream_reqs)
