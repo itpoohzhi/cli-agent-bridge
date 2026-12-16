@@ -27,7 +27,9 @@ from core.retry_control import MAX_TOTAL_ATTEMPTS_LIMIT, CircuitPolicy, RetryRes
 from core.route_cb import RouteCB, RouteCBConfig, RouteCircuitBreaker, resolve_provider
 from core.route_cb_guard import acquire_cb_guard, get_route_cb
 from core.route_attempts import AttemptPhase, AttemptState, RouteAttempt, RouteFailover, RouteRefusal, failover_from_mapping
-from core.route_failure_telemetry import emit_route_failure, finalize_passthrough_serve, finalize_routes_exit
+from core.route_failure_telemetry import finalize_passthrough_serve, finalize_routes_exit
+from core.refusal_policy import SQGateRefusal
+from core.sq_route_gate import emit_gated_route_failure as emit_route_failure
 from core.route_eligibility import EligibilityFacts, request_snapshot, route_eligible
 from core.route_health_policy import RetryBudgetConfig, compute_attempt_decision
 from core.routing_contract import ROUTING_ALGORITHM, PreSendTransientError, parse_routes
@@ -215,7 +217,6 @@ def _route_failover(route: Any, backend: str) -> RouteFailover:
         getattr(adapter, "config", None) if adapter is not None else None
     )
 
-
 def _credential_scope(route: Any, spec: Any) -> str:
     """Уникальный scope учётных данных слота (чтобы 429 одного слота не блокировал соседний)."""
     ref = getattr(spec, "credential_ref", None)
@@ -231,9 +232,7 @@ def _credential_scope(route: Any, spec: Any) -> str:
                 return val
     return f"backend:{spec.backend}"
 
-
 _emit_route_failure = emit_route_failure
-
 
 @ledger_bound_route
 def _run_routes(route: Any, routes: Any, seed: str, policy: Any) -> None:
@@ -279,6 +278,8 @@ def _run_routes(route: Any, routes: Any, seed: str, policy: Any) -> None:
                 attempt.advance_to(AttemptPhase.COMMITTED)
                 guard.succeed(time.monotonic())
                 return
+            except SQGateRefusal as error:
+                last_error = error
             except (RouteRefusal, PreSendTransientError, AdapterPreSendError) as error:
                 recorded_refusal = guard.record_error(error, route.host, failover, quota_rules)
                 needs_token = record_route_failure(walk, backend, error)
@@ -309,7 +310,6 @@ def _request_policy(route: Any) -> Any:
     policy, trace_role = request_snapshot(request), getattr(getattr(route.handler, "_trace", None), "subagent_id", None)
     header_policy = request_snapshot({"model": route.model_id, "headers": dict(route.handler.headers.items()), "trace_subagent_id": trace_role if isinstance(trace_role, str) else None})
     return replace(policy, role_ids=policy.role_ids + header_policy.role_ids, excluded=policy.excluded | header_policy.excluded)
-
 @ledger_bound_route
 def _dispatch(route: Any) -> None:
     routing = effective_model_routing(route.model_id, route.model)
