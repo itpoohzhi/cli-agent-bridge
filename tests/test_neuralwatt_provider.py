@@ -67,6 +67,10 @@ def test_neuralwatt_standard_100_percent_routing_and_failover_order() -> None:
     assert models_by_id["glm-5.3"]["backend"] == "neuralwatt"
     assert models_by_id["glm-5.3"]["efforts"] == ["low", "high", "max"]
     assert models_by_id["glm-5.3"]["default_effort"] == "max"
+    assert models_by_id["glm-5.3"].get("input", ["text"]) == ["text"]
+    assert fleet["aliases"]["glm-5.3-max"]["backend_id"] == "glm-5.3"
+    assert fleet["aliases"]["glm-5.3-max"]["backend"] == "neuralwatt"
+    assert fleet["aliases"]["glm-5.3-max"]["effort"] == "max"
     assert models_by_id["glm-5.3-flash"]["backend"] == "neuralwatt"
     assert models_by_id["kimi-k3.1-pro-flex"]["backend"] == "neuralwatt-flex"
     assert models_by_id["deepseek-v4.1-flash-flex"]["backend"] == "neuralwatt-flex"
