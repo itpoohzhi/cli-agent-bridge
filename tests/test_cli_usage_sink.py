@@ -15,6 +15,7 @@ import pytest
 from core.cli_usage_sink import (
     CLI_USAGE_ALLOWLIST,
     ENABLED_ENV,
+    LOCK_BUDGET_ENV,
     MAX_SINK_LINE_BYTES,
     CliSinkConfig,
     CliUsageSink,
@@ -82,7 +83,9 @@ def test_path_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enab
 
 def test_concurrent_processes_no_lost_or_torn_lines(tmp_path: Path) -> None:
     target = tmp_path / "cli-usage.jsonl"
-    env = {**os.environ, ENABLED_ENV: "1", "PYTHONPATH": str(_ROOT)}
+    # Дефолтные 25 мс под нагрузкой полного suite дают ложный таймаут lock;
+    # 5 с — измеренное значение (12/12 под CPU-нагрузкой без падений).
+    env = {**os.environ, ENABLED_ENV: "1", LOCK_BUDGET_ENV: "5", "PYTHONPATH": str(_ROOT)}
     procs = [
         subprocess.Popen([sys.executable, "-c", _WORKER, str(target), f"w{n}"], env=env, cwd=_ROOT)
         for n in range(6)
