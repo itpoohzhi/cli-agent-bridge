@@ -294,7 +294,7 @@ def test_real_fleet_modalities(monkeypatch: pytest.MonkeyPatch) -> None:
         "claude-haiku-5-5": ["text", "image"],
         "step-5": ["text", "image"],
         "step-3.5-flash": ["text"],
-        "minimax-m4": ["text"],
+        "minimax-m4": ["text", "image"],
     }
     for fleet in (compiled, raw):
         monkeypatch.setattr(server, "FLEET", fleet)
@@ -303,7 +303,7 @@ def test_real_fleet_modalities(monkeypatch: pytest.MonkeyPatch) -> None:
     for model_id, route_inputs in {
         "claude-sonnet-5-5": {"claude-p": ["text"],
                                "claude-p-bridge-http": ["text", "image"]},
-        "step-5": {"qoder-acp": ["text"], "stepfun-plan": ["text", "image"],
+        "step-5": {"stepfun-plan": ["text", "image"],
                    "opencode-go-step": ["text", "image"]},
     }.items():
         routes = {route["backend"]: route

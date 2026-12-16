@@ -113,7 +113,10 @@ class TestInterface(unittest.TestCase):
 
     def test_adapter_kinds_are_hard_coded_in_code(self):
         self.assertEqual(
-            set(ADAPTER_KINDS), {"droid", "muse", "passthrough", "stdio_resident"}
+            set(ADAPTER_KINDS), {
+                "droid", "gigachat_gopro", "gigachat_gopro_openai",
+                "muse", "passthrough", "stdio_resident",
+            }
         )
         self.assertIs(ADAPTER_KINDS["droid"], DroidAdapter)
         self.assertIs(ADAPTER_KINDS["muse"], MuseAdapter)
@@ -197,9 +200,13 @@ class TestRealAdapters(unittest.TestCase):
     def test_server_registry_has_enabled_backends_from_fleet(self) -> None:
         ids = {a.id: a for a in server.BACKENDS.adapters()}
         self.assertEqual(set(ids), {
-            "agy", "claude-p", "codex", "deepseek-direct", "muse",
-            "neuralwatt", "neuralwatt-flex", "openai-key-3",
-            "opencode-go", "opencode-go-claude", "opencode-zen",
+            "agy", "claude-p", "claude-p-bridge-http", "codex",
+            "dashscope-intl", "dashscope-intl-k2", "dashscope-intl-k3",
+            "dashscope-intl-k4", "gigachat-corp", "minimax-plan", "muse",
+            "neuralwatt", "neuralwatt-flex", "neuralwatt-speed",
+            "opencode-go", "opencode-go-claude", "opencode-go-step",
+            "opencode-go-subq", "opencode-resident", "opencode-zen",
+            "opencode-zen-muse", "stepfun-plan",
         })
         self.assertNotIn("droid", ids)
         self.assertIn("muse", ids)
@@ -210,30 +217,41 @@ class TestRealAdapters(unittest.TestCase):
     def test_model_routing(self) -> None:
         reg = server.BACKENDS
         expected = {
-            "claude-sonnet-5-5": "claude-p", "claude-opus-5-5": "claude-p",
-            "claude-haiku-5-5": "opencode-go-claude",
-            "gpt-6.1-sol": "openai-key-3", "gpt-6.1-terra": "openai-key-3",
-            **{m: "agy" for m in (
-                "gemini-3.8-flash", "gemini-3.8-flash-agy", "gemini-4-argon",
-                "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon",
-                "gemini-pro-orchestrator", "gemini-pro-orchestrator-argon",
-                "gemini-pro-orchestrator-neon",
-            )},
-            **{m: "muse" for m in (
-                "muse-ember-1.0", "muse-spark-1.3", "muse-spark-1.3-contributor",
-                "muse-wonder-1.0", "muse-wonder-full-1.0",
-            )},
-            **{m: "neuralwatt" for m in ("deepseek-v4.1-flash",)},
-            **{m: "neuralwatt-flex" for m in (
-                "deepseek-v4.1-flash-flex",
-                "kimi-k3.1-pro-flex", "mimo-v2.6-pro-flex",
-            )},
-            **{m: "opencode-zen" for m in (
-                "deepseek-v4.1-flash-free", "flint-40b-free", "mimo-v2.6-flash-free",
-                "nemotron-3.5-lightning-free", "nemotron-3.5-super-vl-free",
-                "beam-free", "big-pickle", "iceman-free", "inkling-2-small-free",
-                "longcat-2.5-free", "minimax-m3.1-flash-free",
-            )},
+            "deepseek-v4.1-flash-speed": "neuralwatt-speed",
+            "gigachat-4-708b-a41": "gigachat-corp",
+            "gigachat-4-708b-a41-openai": "gigachat-corp",
+            "deepseek-v4.1-flash": "neuralwatt",
+            "kimi-k3.1-pro": "neuralwatt",
+            "gemini-4-carbon": "agy", "gemini-4-hydrogen": "agy",
+            "gemini-4-neon": "agy", "gemini-pro-orchestrator": "agy",
+            "gemini-pro-orchestrator-argon": "agy",
+            "gemini-pro-orchestrator-neon": "agy",
+            "claude-haiku-5-5": "claude-p", "claude-opus-5-5": "claude-p",
+            "claude-sonnet-5-5": "claude-p",
+            "gpt-6.1-sol": "codex", "gpt-6.1-terra": "codex",
+            "gpt-6.3-astra": "codex",
+            "qwen4-max": "dashscope-intl", "minimax-m4": "minimax-plan",
+            "muse-ember-1.0": "muse", "muse-ember-1.1": "muse",
+            "muse-spark-1.3": "muse", "muse-spark-1.3-contributor": "muse",
+            "muse-wonder-1.0": "muse", "muse-wonder-full-1.0": "muse",
+            "step-3.5-flash": "stepfun-plan", "step-3.5-flash-2603": "stepfun-plan",
+            "step-3.7-flash": "stepfun-plan", "step-5": "stepfun-plan",
+            "step-5-preview": "stepfun-plan",
+            "deepseek-v4.1-flash-flex": "neuralwatt-flex",
+            "kimi-k3.1-pro-flex": "neuralwatt-flex",
+            "mimo-v2.6-pro-flex": "neuralwatt-flex",
+            "opencode-go/claude-haiku-5-5": "opencode-resident",
+            "opencode-go/deepseek-v4.1-flash": "opencode-resident",
+            "subq-savant-1.4-free": "opencode-go-subq",
+            "beam-free": "opencode-zen", "big-pickle": "opencode-zen",
+            "deepseek-v4.1-flash-free": "opencode-zen",
+            "flint-40b-free": "opencode-zen", "iceman-free": "opencode-zen",
+            "inkling-2-small-free": "opencode-zen",
+            "longcat-2.5-free": "opencode-zen",
+            "mimo-v2.6-flash-free": "opencode-zen",
+            "minimax-m3.1-flash-free": "opencode-zen",
+            "nemotron-3.5-lightning-free": "opencode-zen",
+            "nemotron-3.5-super-vl-free": "opencode-zen",
         }
         self.assertEqual(set(server.FLEET["order"]), set(expected))
         for mid, backend in expected.items():
@@ -242,7 +260,7 @@ class TestRealAdapters(unittest.TestCase):
 
     def test_compiled_model_owners(self) -> None:
         catalog = server._load_fleet()
-        for mid, backend in (("gpt-6.1-sol", "openai-key-3"), ("gpt-6.1-terra", "openai-key-3"), ("deepseek-v4.1-flash", "neuralwatt")):
+        for mid, backend in (("gpt-6.1-sol", "codex"), ("gpt-6.1-terra", "codex"), ("deepseek-v4.1-flash", "neuralwatt")):
             self.assertEqual(catalog["models"][mid]["backend"], backend, mid)
 
     def test_each_adapter_exposes_contract_and_capabilities(self):
