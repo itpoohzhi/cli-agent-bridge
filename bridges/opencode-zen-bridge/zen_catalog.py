@@ -30,7 +30,7 @@ CARD_LEVELS: Tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 VARIANT_MAP_LEVELS: Tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
 # Модели из Zen-списка, которых не должно быть в каталоге (служебные и тестовые).
-DENYLIST = frozenset({"jev-1.13", "jev-1.13-free", "test", "claude-opus-5-5-backup"})
+DENYLIST = frozenset({"jev-1.13", "jev-1.13-free", "test", "claude-opus-5-5-backup", "glm-5.3-flash-free"})
 
 MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9.\-]{0,63}$")
 
@@ -283,12 +283,12 @@ def derive_aliases(models: Dict[str, Any], active: Sequence[str], previous_activ
     """
     target = pick_alias_target(active, default_model)
     active_set = set(active)
-    retired = sorted((set(previous_retired) | set(previous_active)) - active_set)
+    retired = sorted((set(previous_retired) | set(previous_active)) - active_set - set(DENYLIST))
     aliases: Dict[str, str] = {}
     for model_id in DEPRECATED_MODEL_ALIASES:
         aliases[model_id] = target
     for model_id, model in models.items():
-        if valid_model_id(model_id) and is_deprecated_free(model):
+        if model_id not in DENYLIST and valid_model_id(model_id) and is_deprecated_free(model):
             aliases[model_id] = target
     for model_id in retired:
         if valid_model_id(model_id):
@@ -302,6 +302,8 @@ def derive_aliases(models: Dict[str, Any], active: Sequence[str], previous_activ
 def resolve_model(model_id: str, active: Sequence[str], aliases: Dict[str, str],
                   default_model: str = ALIAS_TARGET) -> Tuple[Optional[str], bool]:
     """(модель-исполнитель, был_ли_алиас); `(None, False)` — неизвестный id."""
+    if model_id in DENYLIST:
+        return None, False
     if model_id in active:
         return model_id, False
     if model_id in aliases or model_id in DEPRECATED_MODEL_ALIASES:
@@ -350,6 +352,8 @@ def parse_state(obj: Any) -> Optional[Dict[str, Any]]:
         vmap = bridge.get("variant_map")
         if bridge.get("supports_variant") and not isinstance(vmap, dict):
             return None
+        if item["id"] in DENYLIST:
+            continue
         entries.append(item)
     if not entries:
         return None
@@ -362,9 +366,9 @@ def parse_state(obj: Any) -> Optional[Dict[str, Any]]:
         "sources": obj.get("sources") if isinstance(obj.get("sources"), dict) else {},
         "active": [e["id"] for e in entries],
         "models": entries,
-        "aliases": {k: v for k, v in aliases.items() if isinstance(k, str) and isinstance(v, str)}
+        "aliases": {k: v for k, v in aliases.items() if isinstance(k, str) and isinstance(v, str) and k not in DENYLIST}
         if isinstance(aliases, dict) else {},
-        "retired": [r for r in retired if isinstance(r, str)] if isinstance(retired, list) else [],
+        "retired": [r for r in retired if isinstance(r, str) and r not in DENYLIST] if isinstance(retired, list) else [],
     }
 
 
@@ -403,7 +407,6 @@ _FALLBACK_SPEC: Tuple[Tuple[str, str, Tuple[str, ...], int, Optional[int], int],
     ("big-pickle", "Big Pickle", (), 200000, 160000, 32000),
     ("deepseek-v4.1-flash-free", "DeepSeek V4.1 Flash Free", ("low", "high", "max"), 200000, None, 32000),
     ("flint-40b-free", "Flint 40B Free", ("low", "medium", "high", "xhigh", "max"), 262144, None, 65536),
-    ("glm-5.3-flash-free", "GLM-5.3-Flash Free", ("low", "high", "max"), 200000, None, 32000),
     ("mimo-v2.6-flash-free", "MiMo-V2.6-Flash Free", (), 200000, None, 32000),
     ("nemotron-3.5-lightning-free", "Nemotron 3.5 Lightning Free", (), 262144, None, 262144),
     ("nemotron-3.5-super-vl-free", "Nemotron 3.5 Super VL Free",

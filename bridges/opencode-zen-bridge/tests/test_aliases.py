@@ -49,7 +49,7 @@ class AliasDerivationTest(unittest.TestCase):
     def test_target_falls_back_when_default_is_inactive(self) -> None:
         active = [m for m in ACTIVE if m != TARGET]
         self.assertEqual(zc.pick_alias_target(active), "beam-free")
-        self.assertEqual(zc.pick_alias_target(active, "glm-5.3-flash-free"), "glm-5.3-flash-free")
+        self.assertEqual(zc.pick_alias_target(active, "beam-free"), "beam-free")
         aliases, _ = zc.derive_aliases(zc.api_models(API), active, ACTIVE, [])
         self.assertEqual(aliases["minimax-m3.1-flash-free"], "beam-free")
         self.assertEqual(aliases[TARGET], "beam-free")           # выбывшая сама стала алиасом

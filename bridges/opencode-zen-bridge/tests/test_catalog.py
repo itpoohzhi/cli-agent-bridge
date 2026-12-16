@@ -1,4 +1,4 @@
-"""Боевой каталог моста: ровно 8 free-моделей Zen (golden из api.json 2026-10-24) и их публикация по HTTP."""
+"""Боевой каталог моста: ровно 7 free-моделей Zen (golden из api.json 2026-10-24) и их публикация по HTTP."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ GOLDEN = {e["id"]: e for e in load_json("golden_catalog.json")}
 
 
 class ProductionCatalogTest(unittest.TestCase):
-    def test_exactly_eight_zen_models(self) -> None:
+    def test_exactly_seven_zen_models(self) -> None:
         self.assertEqual(set(PRODUCTION_MODELS), set(GOLDEN))
 
     def test_limits_match_golden(self) -> None:
@@ -29,7 +29,7 @@ class ProductionCatalogTest(unittest.TestCase):
 
     def test_variant_models(self) -> None:
         variants = {m for m in GOLDEN if server.ALLOWED_MODELS[m]["supports_variant"]}
-        self.assertEqual(variants, {"deepseek-v4.1-flash-free", "glm-5.3-flash-free", "beam-free",
+        self.assertEqual(variants, {"deepseek-v4.1-flash-free", "beam-free",
                                     "flint-40b-free", "nemotron-3.5-super-vl-free"})
 
     def test_default_model_is_in_catalog(self) -> None:
@@ -82,7 +82,7 @@ class ProductionCatalogHttpTest(unittest.TestCase):
         status, payload = self.live.call("GET", "/v1/models")
         self.assertEqual(status, 200)
         self.assertEqual({item["id"] for item in payload["data"]}, set(GOLDEN))
-        self.assertEqual(len(payload["data"]), 8)
+        self.assertEqual(len(payload["data"]), 7)
         for item in payload["data"]:
             with self.subTest(model=item["id"]):
                 cordis = GOLDEN[item["id"]]["cordis"]
