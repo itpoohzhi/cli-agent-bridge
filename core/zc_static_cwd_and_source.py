@@ -181,7 +181,6 @@ def is_codex_driver(driver: object) -> bool:
     backend = str(getattr(driver, "backend_id", "") or "").strip().lower()
     return backend in CODEX_BACKEND_IDS
 
-
 MUSE_STATIC_CWD_ENABLED_ENV: Final[str] = "BRIDGE_MUSE_STATIC_ZC_CWD_ENABLED"
 MUSE_STATIC_CWD_PATH_ENV: Final[str] = "BRIDGE_MUSE_STATIC_ZC_CWD_PATH"
 DEFAULT_STATIC_MUSE_CWD: Final[str] = "/private/tmp/zc-muse-empty-cwd"
@@ -191,7 +190,8 @@ def is_muse_driver(driver: object) -> bool:
     """Return True for Meta Muse MSP v1 drivers eligible for static empty CWD."""
     proto = str(getattr(driver, "protocol", "") or "").strip().lower()
     backend = str(getattr(driver, "backend_id", "") or "").strip().lower()
-    return proto == "msp-v1" or backend == "muse" or "muse" in type(driver).__name__.lower()
+    cap_proto = str(getattr(getattr(driver, "capabilities", None), "protocol_name", "") or "").strip().lower()
+    return "msp-v1" in (proto, cap_proto) or backend == "muse" or "muse" in type(driver).__name__.lower()
 
 
 def load_dynamic_config_dict(environ: Mapping[str, str] | None = None) -> dict[str, object]:

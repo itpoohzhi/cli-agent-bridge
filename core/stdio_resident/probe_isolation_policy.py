@@ -13,8 +13,8 @@ VERIFIED_ZERO_CANON_DRIVER_IDENTITIES: frozenset[tuple[str, str, str]] = frozens
     ("adapters.stdio_drivers.qoder_driver", "QoderAcpDriver", "qoder-acp"),
     ("core.stdio_resident.codex_driver", "CodexAppServerV2Driver", "codex-app-server-v2"),
     # Verified: `build_zero_canon_argv` force-sets `--preset empty` (zero registered tool
-    # capabilities, including web tools); `build_zero_canon_env` roots HOME under the Zero-Canon
-    # `zc-*` directory (`ZeroCanonIsolation.env()` fail-closes on any standard-HOME leak); the
+    # capabilities, including web tools); `build_zero_canon_env` retains trusted HOME for the
+    # executable, isolating XDG paths and TMPDIR under the verified Zero-Canon root; the
     # resident baseline argv (always active, not just Zero-Canon) additionally carries
     # `--disable-write --disable-shell --disable-request-user-input --no-session-log`. Combined
     # with the generic stdio_resident probe contract (`emulate_tools=False`, `tools=None`,

@@ -224,6 +224,8 @@ def _reject_quarantined(
     refusal = build_sq_gate_refusal(retry_after_s, message)
     headers = dict(refusal.response_headers)
     handler = getattr(route, "handler", None)
+    if getattr(handler, "_transport_attempt", None) is not None:
+        raise refusal  # Defer the client response until the route walk is exhausted.
     reject_fn = getattr(handler, "_reject", None)
     if callable(reject_fn) and _supports_extra_headers(reject_fn):
         reject_fn(
@@ -287,3 +289,12 @@ def selected_pair_allowed(route: PostRoute) -> bool:
         f"Model '{route.model_id}' is temporarily quarantined",
         retry_after_s if retry_after_s is not None else MIN_RETRY_AFTER_S,
     )
+
+
+def emit_gated_route_failure(route: Any, error: Any, refusals: Any, skipped: Any, retry_after: int | None) -> None:
+    """Сохраняет wire-ответ SQ после исчерпания маршрутов без раннего 503."""
+    from core.route_failure_telemetry import emit_route_failure
+    if isinstance(error, SQGateRefusal):
+        _reject_quarantined(route, error.response_body.decode("utf-8"), int(dict(error.response_headers)["Retry-After"]))
+    else:
+        emit_route_failure(route, error, refusals, skipped, retry_after)
