@@ -252,6 +252,21 @@
       "backend": "neuralwatt-flex",
       "effort": "high"
     },
+    "glm-5.3-low": {
+      "backend_id": "glm-5.3",
+      "backend": "neuralwatt",
+      "effort": "low"
+    },
+    "glm-5.3-high": {
+      "backend_id": "glm-5.3",
+      "backend": "neuralwatt",
+      "effort": "high"
+    },
+    "glm-5.3-max": {
+      "backend_id": "glm-5.3",
+      "backend": "neuralwatt",
+      "effort": "max"
+    },
     "glm-5.3-flash-low": {
       "backend_id": "glm-5.3-flash",
       "backend": "neuralwatt",
@@ -1667,6 +1682,23 @@
             ]
           }
         ]
+      }
+    },
+    {
+      "id": "glm-5.3",
+      "backend": "neuralwatt",
+      "name": "GLM 5.3 (NeuralWatt)",
+      "efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "default_effort": "max",
+      "context_window": 1048560,
+      "max_tokens": 131072,
+      "images": {
+        "cli_registry": "explicit_unsupported",
+        "status": "unsupported"
       }
     },
     {
