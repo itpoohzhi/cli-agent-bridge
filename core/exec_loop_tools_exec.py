@@ -223,7 +223,7 @@ class ExecLoopToolRuntime:
                         break
                     time.sleep(min(POLL_SLICE_S, max(0.0, deadline - time.monotonic())))
                 os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
 
     def close(self) -> None:

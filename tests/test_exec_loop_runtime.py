@@ -171,6 +171,29 @@ def test_process_group_cleanup(tmp_path: Path, mode: str) -> None:
         worker.join(2.0)
 
 
+def test_process_group_cleanup_killpg_permission_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Регрессия f006: EPERM от os.killpg в уборке группы не поднимает ошибку."""
+    calls = {"count": 0}
+
+    def fake_killpg(pgid: int, sig: int) -> None:
+        calls["count"] += 1
+        raise PermissionError("os.killpg: Operation not permitted")
+
+    monkeypatch.setattr("core.exec_loop_tools_exec.os.killpg", fake_killpg)
+    runtime = ExecLoopToolRuntime()
+    raised = None
+    try:
+        result = runtime.execute(call("bash", command="echo ok"),
+                                replace(context(tmp_path), unrestricted_coder=True))
+        assert result.ok and result.exit_code == 0 and result.output.strip() == "ok"
+    except BaseException as exc:  # noqa: BLE001 - регрессия не должна поднять исключение
+        raised = exc
+    finally:
+        runtime.close()
+    assert raised is None, raised
+    assert calls["count"] >= 1
+
+
 class FragmentedUpstream:
     """Транспорт с разрывами JSON, UTF-8 и повторяющейся статистикой."""
 
