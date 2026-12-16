@@ -227,21 +227,6 @@
       "backend": "neuralwatt-speed",
       "effort": "max"
     },
-    "glm-5.3-flex-low": {
-      "backend_id": "glm-5.3-flex",
-      "backend": "neuralwatt-flex",
-      "effort": "low"
-    },
-    "glm-5.3-flex-high": {
-      "backend_id": "glm-5.3-flex",
-      "backend": "neuralwatt-flex",
-      "effort": "high"
-    },
-    "glm-5.3-flex-max": {
-      "backend_id": "glm-5.3-flex",
-      "backend": "neuralwatt-flex",
-      "effort": "max"
-    },
     "mimo-v2.6-pro-flex-off": {
       "backend_id": "mimo-v2.6-pro-flex",
       "backend": "neuralwatt-flex",
@@ -251,36 +236,6 @@
       "backend_id": "mimo-v2.6-pro-flex",
       "backend": "neuralwatt-flex",
       "effort": "high"
-    },
-    "glm-5.3-low": {
-      "backend_id": "glm-5.3",
-      "backend": "neuralwatt",
-      "effort": "low"
-    },
-    "glm-5.3-high": {
-      "backend_id": "glm-5.3",
-      "backend": "neuralwatt",
-      "effort": "high"
-    },
-    "glm-5.3-max": {
-      "backend_id": "glm-5.3",
-      "backend": "neuralwatt",
-      "effort": "max"
-    },
-    "glm-5.3-flash-low": {
-      "backend_id": "glm-5.3-flash",
-      "backend": "neuralwatt",
-      "effort": "low"
-    },
-    "glm-5.3-flash-high": {
-      "backend_id": "glm-5.3-flash",
-      "backend": "neuralwatt",
-      "effort": "high"
-    },
-    "glm-5.3-flash-max": {
-      "backend_id": "glm-5.3-flash",
-      "backend": "neuralwatt",
-      "effort": "max"
     },
     "qwen4-max-off": {
       "backend_id": "qwen4-max",
@@ -1685,40 +1640,6 @@
       }
     },
     {
-      "id": "glm-5.3",
-      "backend": "neuralwatt",
-      "name": "GLM 5.3 (NeuralWatt)",
-      "efforts": [
-        "low",
-        "high",
-        "max"
-      ],
-      "default_effort": "max",
-      "context_window": 1048560,
-      "max_tokens": 131072,
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported"
-      }
-    },
-    {
-      "id": "glm-5.3-flash",
-      "backend": "neuralwatt",
-      "name": "GLM 5.3 Flash (NeuralWatt)",
-      "efforts": [
-        "low",
-        "high",
-        "max"
-      ],
-      "default_effort": "high",
-      "context_window": 1000000,
-      "max_tokens": 131072,
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported"
-      }
-    },
-    {
       "id": "kimi-k3.1-pro",
       "backend": "neuralwatt",
       "name": "Kimi K3.1 Pro (NeuralWatt)",
@@ -2798,23 +2719,6 @@
           ],
           "verified_at": "2026-12-10"
         }
-      }
-    },
-    {
-      "id": "glm-5.3-flex",
-      "backend": "neuralwatt-flex",
-      "name": "GLM 5.3 Flex (NeuralWatt)",
-      "efforts": [
-        "low",
-        "high",
-        "max"
-      ],
-      "default_effort": "high",
-      "context_window": 1000000,
-      "max_tokens": 131072,
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported"
       }
     },
     {

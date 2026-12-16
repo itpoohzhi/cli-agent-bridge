@@ -21,12 +21,11 @@
   
 ## Модели
 
-`ALLOWED_MODELS` (2026-10-19) — ровно 8 моделей OpenCode Zen:
+`ALLOWED_MODELS` (2026-10-19, обновлено 2026-12-16: GLM 5.3 выведена) — ровно 7 моделей OpenCode Zen:
 
 | id | context | max output | `#effort` (supports_variant) |
 |---|---|---|---|
 | `deepseek-v4.1-flash-free` | 200000 | 32000 | да |
-| `glm-5.3-flash-free` | 200000 | 32000 | нет |
 | `minimax-m3.1-flash-free` | 1000000 | 512000 | нет |
 | `beam-free` | 1048576 | 131072 | нет |
 | `nemotron-3.5-super-vl-free` | 1048576 | 131072 | нет |
@@ -35,11 +34,10 @@
 | `big-pickle` | 200000 | 32000 | нет |
 
 Любой другой `model` в `/v1/chat/completions` → HTTP 400 `model_not_found`; `/v1/models` отдаёт
-только эти 8. Исключены: `jev-1.13`, `jev-1.13-free`, `nemotron-3-ultra-free`,
-`nemotron-3.5-lightning-free`.
+только эти 7. Исключены: `jev-1.13`, `jev-1.13-free`, `nemotron-3-ultra-free`,
+`nemotron-3.5-lightning-free`, `glm-5.3-flash-free` (GLM 5.3 выведена 16.12.2026).
 
-4 модели **OpenCode Go** (`deepseek-v4.1-flash`, `glm-5.3-flash`, `qwen3.8-flash`,
-`claude-haiku-5-5`) через этот мост НЕ ходят: клиенты обращаются к ним напрямую через
+3 модели **OpenCode Go** (`deepseek-v4.1-flash`, `qwen3.8-flash`, `claude-haiku-5-5`) через этот мост НЕ ходят: клиенты обращаются к ним напрямую через
 `model-georouter` (`http://127.0.0.1:10830/go/v1`; Claude Haiku — `http://127.0.0.1:10830/go`,
 Anthropic Messages). Мост на такие id отвечает 400.
 

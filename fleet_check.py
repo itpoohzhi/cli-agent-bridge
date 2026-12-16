@@ -56,7 +56,6 @@ DEV_EFFORTS = {
     "grok-4.7": ["high"],
     "deepseek-v4.1-flash": ["high", "max"],
     "gpt-6.1-sol": ["high"],
-    "glm-5.3": ["max"],
 }
 METHOD_IMPL_VERSIONS = {"workspace-read": 1}
 DROID_SECTION_RE = re.compile(r"^      droid-bridge:\s*$")

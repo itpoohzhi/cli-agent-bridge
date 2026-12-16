@@ -154,7 +154,7 @@ def _make_host() -> Any:
                 ],
             },
         },
-        "glm-5.3-flex": {"backend": "neuralwatt-flex"},
+        "mimo-v2.6-pro-flex": {"backend": "neuralwatt-flex"},
         "sg-only-model": {"backend": "stateless-x"},
     }
     adapters = [_FakeAdapter(b, u) for b, u in ALLOWED]
@@ -193,8 +193,8 @@ def test_resolve_post_route_zero_canon_deepseek_keeps_both_georouter_routes() ->
     assert route.model["routing"]["zero_canon_backend"] == "neuralwatt"
 
 
-def test_resolve_post_route_zero_canon_glm_flex_single_backend() -> None:
-    route, handler = _resolve("glm-5.3-flex")
+def test_resolve_post_route_zero_canon_flex_single_backend() -> None:
+    route, handler = _resolve("mimo-v2.6-pro-flex")
     assert route is not None and not handler.rejects and not handler.replies
     assert route.model["backend"] == "neuralwatt-flex"
 

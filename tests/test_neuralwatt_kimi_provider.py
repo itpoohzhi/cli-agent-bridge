@@ -207,8 +207,7 @@ def test_compile_from_disk_neuralwatt_kimi_k31_primary() -> None:
 
 def test_cli_transports_handles_variant_effort_suffixes() -> None:
     cases = [
-        ("glm-5.3-flex-high", ("opencode", "neuralwatt-flex")),
-        ("glm-5.3-flash-medium", ("neuralwatt", "opencode")),
+        ("mimo-v2.6-pro-flex-high", ("opencode", "neuralwatt-flex")),
         ("mimo-v2.6-pro-flex-low", ("opencode", "neuralwatt-flex")),
         ("mimo-v2.6-pro-flex-max", ("opencode", "neuralwatt-flex")),
         ("deepseek-v4.1-flash-speed-high", ("neuralwatt-speed", "neuralwatt", "opencode-go")),
@@ -220,11 +219,12 @@ def test_cli_transports_handles_variant_effort_suffixes() -> None:
     ]
     for model_id, expected in cases:
         assert model_blocks_ssot.cli_transports(model_id) == expected
+    assert model_blocks_ssot.cli_transports("glm-5.3-flash-high") == ()
     lint_md = (
         "## 1. Активные ограничения\n"
         "| Модель / транспорт | Статус | Причина | Обновлено | Снятие |\n"
         "| --- | --- | --- | --- | --- |\n"
-        "| `glm-5.3-flex-high` / `neuralwatt-flex` | LIMIT-BLOCKED | test | 2026-12-04 | до ручной чистки |\n"
-        "| `mimo-v2.6-pro-flex-low` / `opencode` | LIMIT-BLOCKED | test | 2026-12-04 | до ручной чистки |\n"
+        "| `mimo-v2.6-pro-flex-low` / `neuralwatt-flex` | LIMIT-BLOCKED | test | 2026-12-04 | до ручной чистки |\n"
+        "| `mimo-v2.6-pro-flex-max` / `opencode` | LIMIT-BLOCKED | test | 2026-12-04 | до ручной чистки |\n"
     )
     assert model_blocks_ssot.lint_model_notes(lint_md) == ()

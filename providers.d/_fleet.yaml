@@ -48,17 +48,8 @@ aliases:
   deepseek-v4.1-flash-speed-high: {backend_id: deepseek-v4.1-flash-speed, backend: neuralwatt-speed, effort: high}
   deepseek-v4.1-flash-speed-xhigh: {backend_id: deepseek-v4.1-flash-speed, backend: neuralwatt-speed, effort: xhigh}
   deepseek-v4.1-flash-speed-max: {backend_id: deepseek-v4.1-flash-speed, backend: neuralwatt-speed, effort: max}
-  glm-5.3-flex-low: {backend_id: glm-5.3-flex, backend: neuralwatt-flex, effort: low}
-  glm-5.3-flex-high: {backend_id: glm-5.3-flex, backend: neuralwatt-flex, effort: high}
-  glm-5.3-flex-max: {backend_id: glm-5.3-flex, backend: neuralwatt-flex, effort: max}
   mimo-v2.6-pro-flex-off: {backend_id: mimo-v2.6-pro-flex, backend: neuralwatt-flex, effort: 'off'}
   mimo-v2.6-pro-flex-high: {backend_id: mimo-v2.6-pro-flex, backend: neuralwatt-flex, effort: high}
-  glm-5.3-low: {backend_id: glm-5.3, backend: neuralwatt, effort: low}
-  glm-5.3-high: {backend_id: glm-5.3, backend: neuralwatt, effort: high}
-  glm-5.3-max: {backend_id: glm-5.3, backend: neuralwatt, effort: max}
-  glm-5.3-flash-low: {backend_id: glm-5.3-flash, backend: neuralwatt, effort: low}
-  glm-5.3-flash-high: {backend_id: glm-5.3-flash, backend: neuralwatt, effort: high}
-  glm-5.3-flash-max: {backend_id: glm-5.3-flash, backend: neuralwatt, effort: max}
   qwen4-max-off: {backend_id: qwen4-max, backend: dashscope-intl, effort: 'off'}
   qwen4-max-low: {backend_id: qwen4-max, backend: dashscope-intl, effort: low}
   qwen4-max-high: {backend_id: qwen4-max, backend: dashscope-intl, effort: high}
