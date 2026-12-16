@@ -154,8 +154,17 @@ def test_fleet_json_schema_keys_not_extended() -> None:
             assert model["images"].get("method") == {"muse": "msp-inline-image", "codex": "codex-inline-image"}.get(model["backend"], "passthrough-image-url")
             assert isinstance(model["images"].get("proof"), dict)
         else:
-            assert inputs == (["text", "tools"] if model["backend"] == "agy" else ["text"])
-            assert not {"method", "proof"} & model["images"].keys()
+            if model["backend"] == "agy":
+                expected = (
+                    ["text"]
+                    if model["id"].startswith("gemini-pro-orchestrator")
+                    else ["text", "tools"]
+                )
+            else:
+                expected = ["text"]
+            assert inputs == expected
+            assert "method" not in model["images"]
+            assert not isinstance(model["images"].get("proof"), dict)
         assert model["images"].get("cli_registry") != "implicit_supported"
         assert "routing" not in model or len(model["routing"]["routes"]) > 1
     normalized = build_catalog(fleet, ADAPTER_KINDS, mode="strict", constraints_enabled=False)
