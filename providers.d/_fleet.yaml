@@ -53,6 +53,9 @@ aliases:
   glm-5.3-flex-max: {backend_id: glm-5.3-flex, backend: neuralwatt-flex, effort: max}
   mimo-v2.6-pro-flex-off: {backend_id: mimo-v2.6-pro-flex, backend: neuralwatt-flex, effort: 'off'}
   mimo-v2.6-pro-flex-high: {backend_id: mimo-v2.6-pro-flex, backend: neuralwatt-flex, effort: high}
+  glm-5.3-low: {backend_id: glm-5.3, backend: neuralwatt, effort: low}
+  glm-5.3-high: {backend_id: glm-5.3, backend: neuralwatt, effort: high}
+  glm-5.3-max: {backend_id: glm-5.3, backend: neuralwatt, effort: max}
   glm-5.3-flash-low: {backend_id: glm-5.3-flash, backend: neuralwatt, effort: low}
   glm-5.3-flash-high: {backend_id: glm-5.3-flash, backend: neuralwatt, effort: high}
   glm-5.3-flash-max: {backend_id: glm-5.3-flash, backend: neuralwatt, effort: max}
