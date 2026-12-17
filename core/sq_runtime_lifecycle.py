@@ -15,6 +15,7 @@ from core.sq_health_owner import PairHealthOwner
 from core.sq_runtime_effects import RuntimeEffects
 from core.sq_scheduler import ProbeScheduler
 from core.sq_types import ConfigSnapshot, HealthState, PairKey
+from core.sq_writer_lease import check_writer_lease
 
 
 class RuntimeHost(Protocol):
@@ -141,6 +142,11 @@ class RuntimeLifecycle:
         if not runtime._stopped:
             runtime._stopped = True
             runtime._started = False
+            status = check_writer_lease(runtime.checkpoint, runtime.epoch_owner, now)
+            if status.foreign_owner:
+                _LOG.info("sq_stop_fence_foreign_owner local_epoch=%s disk_epoch=%s",
+                          runtime.epoch_owner.epoch, status.disk_epoch)
+                return
             runtime.epoch_owner.bump("stop")
             runtime.owner.update_config(runtime._config, runtime.epoch_owner.epoch, now)
 
@@ -151,6 +157,11 @@ class RuntimeLifecycle:
                 runtime.owner.restore_records((replace(record, state=HealthState.QUARANTINED,
                     recovery_generation=record.recovery_generation + 1),))
         if runtime._config.enabled and runtime._restored:
+            status = check_writer_lease(runtime.checkpoint, runtime.epoch_owner, now)
+            if status.foreign_owner:
+                _LOG.warning("sq_finish_foreign_owner_skip local_epoch=%s disk_epoch=%s",
+                             runtime.epoch_owner.epoch, status.disk_epoch)
+                return
             runtime.owner.reconcile_expiries(now, runtime.epoch_owner.epoch)
             runtime.effects.reproject(now)
 

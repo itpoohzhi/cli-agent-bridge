@@ -17,6 +17,7 @@ from core.sq_checkpoint import (
 )
 from core.sq_episode_policy import mirror_ttl_s
 from core.sq_epoch import EpochOwner
+from core.sq_flush import clamp_checkpoint_saved_at, reconcile_and_save
 from core.sq_health_owner import PairHealthOwner
 from core.sq_types import ConfigSnapshot, Effect, EffectKind
 
@@ -51,6 +52,7 @@ class RuntimeEffects:
         self.config = config
         self._pending_checkpoint: CheckpointEnvelope | None = None
         self._force_pending = False
+        self._needs_reconcile = False
         self._lock = RLock()
         self.last_successful_flush_at_s: float | None = None
         self.last_error: str | None = None
@@ -73,17 +75,7 @@ class RuntimeEffects:
         # A sample/quarantine-start timestamp newer than the checkpoint's own saved_at_s makes
         # `checkpoint.save()` raise CheckpointCorruptError on restore; clamp saved_at_s so that
         # is structurally impossible, regardless of any residual clock/ordering skew upstream.
-        saved_at = max(
-            (
-                now_s,
-                *(sample.at_s for record in records for sample in record.samples),
-                *(
-                    record.quarantine_started_at_s
-                    for record in records
-                    if record.quarantine_started_at_s is not None
-                ),
-            )
-        )
+        saved_at = clamp_checkpoint_saved_at(now_s, records)
         self._pending_checkpoint = CheckpointEnvelope(
             stamp.boot_id, stamp.epoch, saved_at, records_to_entries(records)
         )
@@ -158,10 +150,12 @@ class RuntimeEffects:
             return self.flush(now_s, force=True)
 
     def flush(self, now_s: float, *, force: bool = False) -> bool:
-        """Retry pending work; return False for deferred or stale checkpoint saves."""
+        """Retry pending work; return False for deferred, stale, or unreconciled saves."""
         if not math.isfinite(now_s):
             raise ValueError("now_s must be finite")
         with self._lock:
+            if self._needs_reconcile and not reconcile_and_save(self, now_s):
+                return False
             pending = self._pending_checkpoint
             if pending is not None:
                 last = self.last_successful_flush_at_s
@@ -175,7 +169,13 @@ class RuntimeEffects:
                 try:
                     self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
                     if not self.checkpoint.save(pending):
+                        logger.warning(
+                            "sq_checkpoint_save_rejected pairs=%d", len(pending.records)
+                        )
                         self.last_error = "checkpoint_save_rejected"
+                        self._needs_reconcile = True
+                        self._pending_checkpoint = None
+                        self._force_pending = True
                         return False
                 except CheckpointCorruptError:
                     # A poisoned snapshot must never permanently block recovery: drop it,
