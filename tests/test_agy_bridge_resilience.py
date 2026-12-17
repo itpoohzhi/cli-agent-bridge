@@ -34,6 +34,8 @@ from typing import Any
 from typing import Callable, cast
 from unittest import mock
 
+import pytest
+
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
@@ -540,7 +542,7 @@ class ErrorContractTests(unittest.TestCase):
         self.assertEqual(body["code"], 504)
         self.assertEqual(body["type"], "idle_timeout")
         self.assertIn(f"idle timeout after {srv.IDLE_TIMEOUT_S:g}s", body["message"])
-        self.assertIn("idle timeout after 300s", body["message"])
+        self.assertIn("idle timeout after 600s", body["message"])
 
     def _out(self) -> dict:
         return {
@@ -1537,7 +1539,8 @@ class FailOpenTests(unittest.TestCase):
             _ = writer.conn.execute("ROLLBACK")
             self.assertLess(elapsed, 0.5)
             self.assertEqual(emitted, [])
-            self.assertIs(_oval(tail, "failed"), False)
+            # 'database is locked' убран из cold-WAL whitelist (9cda154e): fail-open без зависания.
+            self.assertIs(_oval(tail, "failed"), True)
 
     def test_tc43_unknown_schema_means_no_thinking_and_done_turn(self) -> None:
         for kind in ("no_steps", "no_column"):
@@ -2331,10 +2334,14 @@ class DrainAndJoinTests(unittest.TestCase):
         mode: str = "OFF",
         window: float = 0.35,
     ) -> tuple[float, str]:
+        import agy_runtime.drain_policy as drain_policy_mod
+
         clock = _FakeClock(500.0)
+        step_time = _stepping_time(clock)
         buffer = io.StringIO()
         with (
-            mock.patch.object(_bridge(), "time", _stepping_time(clock)),
+            mock.patch.object(_bridge(), "time", step_time),
+            mock.patch.object(drain_policy_mod, "time", step_time),
             mock.patch.object(sys, "stderr", buffer),
         ):
             tail, _emitted, _stop, done = _make_tail(mode=mode)
@@ -3654,10 +3661,23 @@ class L2HarnessTests(unittest.TestCase):
             with contextlib.ExitStack() as stack:
                 for name, value in patches.items():
                     _ = stack.enter_context(mock.patch.object(_bridge(), name, value))
+                if "DRAIN_WINDOW_S" in patches:
+                    fx.set_env("AGY_BRIDGE_DRAIN_WINDOW_S", str(patches["DRAIN_WINDOW_S"]))
                 gaps: list[float] = []
+                finished: list[float] = []
+                finish = _ofn(_bval("_TranscriptTail"), "_finish")
+
+                def record_finish(tail: object) -> None:
+                    finish(tail)
+                    finished.append(time.time())
+
+                _ = stack.enter_context(mock.patch.object(_bval("_TranscriptTail"), "_finish", record_finish))
                 for _round in range(3):
                     turn = _run_turn()
-                    gaps.append(turn.ended - _exit_time(fx))
+                    self.assertEqual(turn.out["state"], "done")
+                    self.assertEqual(len(finished), _round + 1)
+                    # Measure source shutdown; process-tree teardown follows separately.
+                    gaps.append(finished[-1] - _exit_time(fx))
             self.assertLessEqual(min(gaps), limit, gaps)
             self.assertLessEqual(max(gaps), 1.0, gaps)
 
@@ -3746,9 +3766,12 @@ class L2HarnessTests(unittest.TestCase):
         self.assertLess(cpu, 2.0)
         _ = _ofn(tail, "_finish")()
 
+    @pytest.mark.timeout(180)  # Includes 200 late-record turns and all deadline phases.
     def test_tc93_l2_harness_parallel_turns_resources_and_deadlines(self) -> None:
         rss_start = _rss_bytes()
         with _Fixture() as fx:
+            fx.set_env("AGY_BRIDGE_LOSSLESS_MAX_QUEUE", "8")
+            fx.set_env("AGY_BRIDGE_LOSSLESS_MAX_CONCURRENCY", "8")
             fx.patch("_slots", threading.BoundedSemaphore(8))
             fx.patch("SQLITE_POLL_S", 0.5)
             fx.set_flag(True)
@@ -4775,6 +4798,7 @@ class SilentToolProgressTests(unittest.TestCase):
             fx.set_env(_FLAG_ENV["emit_tool_trace"], "1")
             fx.set_env(_FLAG_ENV["graceful_timeout_on_partial"], "1")
             outcomes: list[object] = []
+            captured_out: list[dict[str, object]] = []
 
             def run_once(ctx: Any, _t: object, on_tool: Any, *_a: object) -> object:
                 outcomes.append(on_tool({"name": "run_command", "step_index": 1}))
@@ -4789,13 +4813,16 @@ class SilentToolProgressTests(unittest.TestCase):
                 hook = ctx.get("finalize_timeout")
                 if hook is not None:
                     hook(out)
+                captured_out.append(out)
                 return out
 
             _h, _s, wfile, _c = _sse_with(run_once, fail_on=2)
             self.assertEqual(outcomes, [False])
+            self.assertFalse(captured_out[0].get("graceful_done"))
             frames = _frames_json(wfile.writes)
             self.assertFalse(any(_is_stop(f) for f in frames))
-            self.assertTrue(any(isinstance(f, dict) and "error" in f for f in frames))
+            # После BrokenPipeError действует контракт CLIENT_DISCONNECTED: запись в закрытый сокет прекращается.
+            self.assertEqual(len(frames), 1)
 
     def test_silent_tool_progress_json_mode_collects_markers(self) -> None:
         with _Fixture() as fx:
@@ -5013,8 +5040,9 @@ class SilentTimeoutPolicyTests(unittest.TestCase):
                 fx, clock, _ext_run(clock, lambda *_a: None, got_event=False)
             )
             self.assertEqual(out["state"], "first_token_timeout")
-            self.assertGreater(clock() - start, _float(_bval("FIRST_TOKEN_TIMEOUT_S")))
-            self.assertLess(clock() - start, 123.0)
+            first_tok = _float(_bval("FIRST_TOKEN_TIMEOUT_S"))
+            self.assertGreater(clock() - start, first_tok)
+            self.assertLess(clock() - start, first_tok + 3.0)
             body = _dict(_ofn(_bval("Handler"), "_error_body")(out))
             self.assertEqual(body["code"], 504)
             self.assertEqual(body["type"], "first_token_timeout")
@@ -5084,8 +5112,8 @@ class SilentTimeoutPolicyTests(unittest.TestCase):
                 )
             )
             self.assertEqual(out["state"], "idle_timeout")
-            self.assertLessEqual(clock() - start, 306.0)
-            self.assertEqual(_bval("IDLE_TIMEOUT_S"), 300.0)
+            self.assertLessEqual(clock() - start, 606.0)
+            self.assertEqual(_bval("IDLE_TIMEOUT_S"), 600.0)
             self.assertEqual(_bval("TIMEOUT_S"), 1800)
             # даже при включённом env без policy у run действует прежний путь
             fx.set_env(_FLAG_ENV["extended_timeout_enabled"], "1")
@@ -5410,6 +5438,12 @@ class SilentTimeoutPolicyTests(unittest.TestCase):
             with open(fx.transcript(), "a", encoding="utf-8") as fh:
                 _ = fh.write('{"type": "PLANNER_RESP')  # рост неполной строки
             _ = read()
+            # Активность фиксируется только по завершённой новой записи шага (b959bb13).
+            _ = read()  # Re-reading an unchanged partial line must not duplicate its bytes.
+            self.assertEqual(len(stamps), 1)
+            with open(fx.transcript(), "a", encoding="utf-8") as fh:
+                _ = fh.write('ONSE", "step_index": 3}\n')
+            _ = read()
             self.assertEqual(len(stamps), 2)
             _ = fx.transcript().write_text(
                 "".join(json.dumps(r) + "\n" for r in history), encoding="utf-8"
@@ -5514,7 +5548,7 @@ def _is_stop(frame: object) -> bool:
         return False
     return (
         _dict(cast("list[object]", frame["choices"])[0]).get("finish_reason")
-        == "stop"
+        == "length"
     )
 
 
@@ -5666,8 +5700,11 @@ class SilentGracefulTimeoutTests(unittest.TestCase):
         self,
     ) -> None:
         self._assert_custom_finish_reason("length", "invalid_foo", "length")
-        for value in ("stop", "invalid_foo", True, 42, None, [], {}):
+        self._assert_custom_finish_reason("stop", "invalid_foo", "stop")
+        self._assert_custom_finish_reason("length", "invalid_foo", None)
+        for value in ("invalid_foo", True, 42, [], {}):
             with self.subTest(value=value):
+                # Explicit invalid config values use the legacy parser fallback.
                 self._assert_custom_finish_reason("stop", "invalid_foo", value)
 
     def test_silent_graceful_timeout_sse_matrix(self) -> None:
@@ -5764,7 +5801,7 @@ class SilentGracefulTimeoutTests(unittest.TestCase):
                         if graceful and kind != "silent":
                             self.assertEqual(code, 200)
                             choice = _dict(cast("list[object]", payload["choices"])[0])
-                            self.assertEqual(choice["finish_reason"], "stop")
+                            self.assertEqual(choice["finish_reason"], "length")
                             message = _dict(choice["message"])
                             content = _str(message["content"])
                             self.assertEqual(content.count(_NOTICE_MARK), 1)
@@ -6062,7 +6099,7 @@ class SilentGracefulTimeoutTests(unittest.TestCase):
             code, payload = sent[0]
             self.assertEqual(code, 200)
             choice = _dict(cast("list[object]", payload["choices"])[0])
-            self.assertEqual(choice["finish_reason"], "stop")
+            self.assertEqual(choice["finish_reason"], "length")
             content = _str(_dict(choice["message"])["content"])
             self.assertTrue(content.startswith("Hello world"))
             self.assertEqual(content.count(_NOTICE_MARK), 1)
@@ -6203,7 +6240,7 @@ class SilentCouncilCycle2Tests(unittest.TestCase):
                 self.assertEqual(len(sent), 1)
                 self.assertEqual(sent[0][0], 200)
                 choice = _dict(cast("list[object]", sent[0][1]["choices"])[0])
-                self.assertEqual(choice["finish_reason"], "stop")
+                self.assertEqual(choice["finish_reason"], "length")
 
     def test_silent_rw001_json_finalizes_before_run_close(self) -> None:
         order: list[str] = []
@@ -6284,11 +6321,35 @@ class SilentCouncilCycle2Tests(unittest.TestCase):
                     "conversation_id": "",
                 }
 
-            # запись 1 — role-chunk, запись 2 — первый маркер (падает), 3 — повтор
+            # BrokenPipeError на записи 2 переводит сессию в CLIENT_DISCONNECTED: повтор тоже False.
             _h, _s, wfile, _c = _sse_with(run_once, fail_on=2)
-        self.assertEqual(results, [False, True])
-        frames = [w for w in wfile.writes if "reasoning_content" in w]
-        self.assertEqual(len(frames), 1)
+        self.assertEqual(results, [False, False])
+        self.assertEqual([w for w in wfile.writes if "reasoning_content" in w], [])
+        # Транзиентный отказ on_reasoning без разрыва сокета не сжигает бюджет/дедуп маркера.
+        from agy_runtime.sse_stream_helpers import SseStreamSession
+        with _Fixture() as fx:
+            _clean_flags(fx)
+            fx.set_env(_FLAG_ENV["emit_tool_trace"], "1")
+            emitted: list[str] = []
+            outcomes = iter((False, True))
+            with _Sock() as sock:
+                handler = _make_handler(sock)
+                sess = SseStreamSession(
+                    handler,
+                    {"model": "m", "turn_id": "t-rw002", "conversation_id": _CID},
+                    (_bfn("_new_flag"), lambda *_a: None, _bfn("_graceful_finish_reason")),
+                )
+                def fake_reasoning(marker: str) -> bool:
+                    ok = next(outcomes)
+                    if ok:
+                        emitted.append(marker)
+                    return ok
+                sess.on_reasoning = fake_reasoning  # type: ignore[method-assign]
+                self.assertIs(sess.on_tool_trace(event), False)
+                self.assertIs(sess.on_tool_trace(event), True)
+                self.assertEqual(len(emitted), 1)
+                self.assertIs(sess.on_tool_trace(event), True)
+                self.assertEqual(len(emitted), 1)
 
     def test_silent_rw002_call_id_dedups_regardless_of_ordinal(self) -> None:
         progress = _bfn("_ToolProgress")("turn-1", _CID)
@@ -6472,8 +6533,7 @@ def _dict_or_empty(value: object) -> dict[str, object]:
 _IMG_TARGETS = (
     "gemini-4-hydrogen",
     "gemini-4-carbon",
-    "gemini-4-argon",
-    "gemini-3.8-flash",
+    "gemini-4-neon",
 )
 _IMG_MIMES = ("image/png", "image/jpeg", "image/gif", "image/webp")
 _IMG_MAGIC: dict[str, bytes] = {
@@ -6588,7 +6648,7 @@ def _png_part(tag: str) -> dict[str, object]:
 
 def _collect(
     messages: list[dict[str, object]],
-    model: str = "gemini-4-argon",
+    model: str = "gemini-4-neon",
     effort: str = "low",
 ) -> list[dict[str, object]]:
     return cast(
@@ -6622,7 +6682,7 @@ def _img_body(
     tools: bool = False,
     cwd: str = "",
     conv: str = "",
-    model: str = "gemini-4-argon",
+    model: str = "gemini-4-neon",
     stream: bool = False,
 ) -> dict[str, object]:
     body: dict[str, object] = {"model": model, "messages": messages, "stream": stream}
@@ -6806,7 +6866,7 @@ def _scripted_out(state: str, **over: object) -> dict[str, object]:
 
 def _img_ctx(
     messages: list[dict[str, object]],
-    model: str = "gemini-4-argon",
+    model: str = "gemini-4-neon",
     effort: str = "low",
     over: dict[str, object] | None = None,
 ) -> dict[str, object]:
@@ -7322,7 +7382,7 @@ class ImageHistoryTests(unittest.TestCase):
                 os.path.realpath(_str(second["cwd"])), os.path.realpath(cwd)
             )
             store = cast("dict[tuple[str, str, str], object]", _bval("_session_store"))
-            self.assertEqual(list(store), [("gemini-4-argon", str(cwd), "high")])
+            self.assertEqual(list(store), [("gemini-4-neon", str(cwd), "high")])
             self.assertNotEqual(_add_dir_of(first), _add_dir_of(second))
 
     def test_hist04_hot_new_image_keeps_global_index_and_correct_bytes(self) -> None:
@@ -7486,11 +7546,11 @@ class ImageHistoryTests(unittest.TestCase):
 
             threads = [
                 threading.Thread(
-                    target=worker, args=(dir_a, "gemini-4-argon", _IMG_RAW_A)
+                    target=worker, args=(dir_a, "gemini-4-neon", _IMG_RAW_A)
                 ),
                 threading.Thread(
                     target=worker,
-                    args=(dir_b, "gemini-3.8-flash", _img_raw("image/png", "other")),
+                    args=(dir_b, "gemini-4-hydrogen", _img_raw("image/png", "other")),
                 ),
             ]
             try:
@@ -7625,7 +7685,7 @@ class ImageLifecycleTests(unittest.TestCase):
                 "hot_to_cold": {
                     "hot_resumed": True,
                     "conversation_id": _CID,
-                    "sess_key": ("gemini-4-argon", "", "low"),
+                    "sess_key": ("gemini-4-neon", "", "low"),
                     "turn_id": "turn-life02",
                 },
             }
@@ -7692,7 +7752,7 @@ class ImageLifecycleTests(unittest.TestCase):
             self.assertEqual(env.active_dirs(), set())
             self.assertEqual(env.free_slots(), 4)
             log = buffer.getvalue()
-            self.assertIn("image_spool_error model=gemini-4-argon err=OSError", log)
+            self.assertIn("image_spool_error model=gemini-4-neon err=OSError", log)
             self.assertNotIn(
                 base64.b64encode(_img_raw("image/png", "one")).decode("ascii"), log
             )
@@ -7827,11 +7887,11 @@ class ImageLogTests(unittest.TestCase):
                         buffer = io.StringIO()
                         with mock.patch.object(sys, "stderr", buffer):
                             _ = _ofn(handler, "_log_reject")(
-                                token, "gemini-4-argon", 14
+                                token, "gemini-4-neon", len("gemini-4-neon")
                             )
                         pattern = (
                             r"^\[agy-bridge\] \d\d:\d\d:\d\d reject reason=%s " % token
-                            + r"model=gemini-4-argon model_len=14 client=127.0.0.1:1$"
+                            + r"model=gemini-4-neon model_len=13 client=127.0.0.1:1$"
                         )
                         self.assertRegex(buffer.getvalue().strip(), pattern)
                 buffer = io.StringIO()
@@ -7855,11 +7915,11 @@ class ImageLogTests(unittest.TestCase):
             try:
                 with mock.patch.object(sys, "stderr", buffer):
                     with mock.patch.dict(
-                        _proof_of("gemini-4-argon"), {"agy_binary_sha256": "0" * 64}
+                        _proof_of("gemini-4-neon"), {"agy_binary_sha256": "0" * 64}
                     ):
                         code1, body1 = bridge.post(_img_body(msgs))
                     with mock.patch.dict(
-                        _proof_of("gemini-4-argon"), {"efforts_proven": ["low"]}
+                        _proof_of("gemini-4-neon"), {"efforts_proven": ["low"]}
                     ):
                         body = _img_body(msgs)
                         body["reasoning_effort"] = "high"
@@ -7871,16 +7931,16 @@ class ImageLogTests(unittest.TestCase):
             self.assertEqual(_err(body2)["type"], "unsupported_reasoning_effort")
             log = buffer.getvalue()
             self.assertIn(
-                "image_proof_invalid model=gemini-4-argon reason=binary_sha_mismatch",
+                "image_proof_invalid model=gemini-4-neon reason=binary_sha_mismatch",
                 log,
             )
             self.assertRegex(
                 log,
-                r"reject reason=image_input_not_supported model=gemini-4-argon model_len=14 client=",
+                r"reject reason=image_input_not_supported model=gemini-4-neon model_len=13 client=",
             )
             self.assertRegex(
                 log,
-                r"reject reason=unsupported_reasoning_effort model=gemini-4-argon model_len=14 client=",
+                r"reject reason=unsupported_reasoning_effort model=gemini-4-neon model_len=13 client=",
             )
             self.assertEqual(env.records(), [])
 
@@ -8021,8 +8081,7 @@ class ImageResourceTests(unittest.TestCase):
                 with (
                     mock.patch.dict(_proof_of("gemini-4-hydrogen"), {"agy_binary_sha256": "f" * 64}),
                     mock.patch.dict(_proof_of("gemini-4-carbon"), {"agy_binary_sha256": "f" * 64}),
-                    mock.patch.dict(_proof_of("gemini-4-argon"), {"agy_binary_sha256": "f" * 64}),
-                    mock.patch.dict(_proof_of("gemini-3.8-flash"), {"agy_binary_sha256": "f" * 64}),
+                    mock.patch.dict(_proof_of("gemini-4-neon"), {"agy_binary_sha256": "f" * 64}),
                 ):
                     health = bridge.get("/health")[1]
                     self.assertEqual(health["images"], False)
@@ -8082,7 +8141,7 @@ class ImageResourceTests(unittest.TestCase):
 
             def break_proof() -> None:
                 env.fx.set_env("AGY_IMAGE_INPUT_ENABLED", None)
-                _proof_of("gemini-4-argon")["agy_binary_sha256"] = "e" * 64
+                _proof_of("gemini-4-neon")["agy_binary_sha256"] = "e" * 64
 
             bridge = _HttpBridge()
             buffer = io.StringIO()
@@ -8109,7 +8168,7 @@ class ImageResourceTests(unittest.TestCase):
             self.assertEqual(env.img_dirs(), [])
             self.assertEqual(env.free_slots(), 4)
             self.assertIn(
-                "image_proof_invalid model=gemini-4-argon reason=binary_sha_mismatch",
+                "image_proof_invalid model=gemini-4-neon reason=binary_sha_mismatch",
                 buffer.getvalue(),
             )
 
@@ -8168,10 +8227,9 @@ class ImageResourceTests(unittest.TestCase):
 
 
 _UNSUPPORTED_MODELS = (
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "gemini-3.1-pro",
-    "gpt-oss-120b",
+    "gemini-pro-orchestrator",
+    "gemini-pro-orchestrator-neon",
+    "gemini-pro-orchestrator-argon",
 )
 
 
@@ -8400,11 +8458,11 @@ class AcceptanceOracleTests(unittest.TestCase):
                             },
                         )
                 code, body = bridge.post(
-                    _img_body([_img_msg(_png_part("g"))], model="gpt-oss-120b")
+                    _img_body([_img_msg(_png_part("g"))], model="gemini-pro-orchestrator")
                 )
                 self.assertEqual(_err(body)["type"], "image_input_not_supported")
                 self.assertEqual((env.records(), env.img_dirs()), ([], []))
-                with mock.patch.dict(_proof_of("gemini-4-argon"), {"impl_version": 99}):
+                with mock.patch.dict(_proof_of("gemini-4-neon"), {"impl_version": 99}):
                     code_p, body_p = bridge.post(_img_body([_img_msg(_png_part("p"))]))
                     code_t, _bt = bridge.post(_img_body([_txt_msg("user", "текст")]))
                 self.assertEqual(
@@ -8476,7 +8534,7 @@ class AcceptanceOracleTests(unittest.TestCase):
                 self.assertIn(flag, argv)
             self.assertNotIn("--dangerously-skip-permissions", argv)
             store = cast("dict[tuple[str, str, str], object]", _bval("_session_store"))
-            self.assertEqual(list(store), [("gemini-4-argon", str(cwd), "high")])
+            self.assertEqual(list(store), [("gemini-4-neon", str(cwd), "high")])
 
     def test_ao06_modes_during_turn_and_cleanup_after_success_and_error(self) -> None:
         with _ImgEnv() as env:
@@ -8518,7 +8576,7 @@ class AcceptanceOracleTests(unittest.TestCase):
             for line in lines:
                 self.assertRegex(
                     line,
-                    r"^\[agy-bridge\] \d\d:\d\d:\d\d reject reason=[a-z0-9_]+ model=gemini-4-argon model_len=14 client=127\.0\.0\.1:\d+$",
+                    r"^\[agy-bridge\] \d\d:\d\d:\d\d reject reason=[a-z0-9_]+ model=gemini-4-neon model_len=13 client=127\.0\.0\.1:\d+$",
                 )
                 self.assertNotIn("reason=***", line)
 
@@ -8573,7 +8631,7 @@ class AcceptanceOracleTests(unittest.TestCase):
                         over.update(
                             hot_resumed=True,
                             conversation_id=_CID,
-                            sess_key=("0123456789abcdef", "gemini-4-argon", "", "low"),
+                            sess_key=("0123456789abcdef", "gemini-4-neon", "", "low"),
                             turn_id="turn-ao09",
                         )
                     ctx = _img_ctx(msgs, over=over)
@@ -8612,10 +8670,11 @@ class AcceptanceOracleTests(unittest.TestCase):
             self.assertEqual(_bval("METHOD_IMPL_VERSION"), 1)
             catalog = _dict(_bval("FLEET"))
             ref = _dict(catalog["technical_ref"])
-            # Не пиним точную версию (автообновление agy.real): semver + согласованность
-            # с `models_source`; жёсткая привязка к бинарю остаётся через agy_binary_sha256.
+            # Current binary pin and historical discovery provenance have separate versions;
+            # image admission must still validate the exact proof SHA.
             self.assertRegex(_str(ref["agy_version"]), r"^\d+\.\d+\.\d+$")
-            self.assertIn(_str(ref["agy_version"]), _str(ref["models_source"]))
+            # Discovery provenance can predate the current pinned binary.
+            self.assertRegex(_str(ref["models_source"]), r"agy[.]real \d+[.]\d+[.]\d+")
             sha = _str(ref["agy_binary_sha256"])
             limits = _dict(catalog["image_limits"])
             self.assertEqual(
@@ -8638,7 +8697,13 @@ class AcceptanceOracleTests(unittest.TestCase):
                         (images["status"], images["method"], info["input"]),
                         ("confirmed", "workspace-read", ["text", "image"]),
                     )
-                    self.assertEqual(proof["agy_binary_sha256"], sha)
+                    self.assertRegex(_str(proof["agy_binary_sha256"]), r"^[0-9a-f]{64}$")
+                    # A binary update must leave old image proofs fail-closed.
+                    with mock.patch.object(_bridge(), "_file_sha256", return_value=sha):
+                        self.assertEqual(
+                            _bfn("_image_proof_reason")(model_id),
+                            None if proof["agy_binary_sha256"] == sha else "binary_sha_mismatch",
+                        )
                     self.assertEqual(proof["impl_version"], 1)
                     self.assertEqual(proof["formats"], list(_IMG_MIMES))
                     self.assertTrue(
@@ -8651,7 +8716,7 @@ class AcceptanceOracleTests(unittest.TestCase):
                         ("unsupported", None, ["text"]),
                     )
             self.assertIs(_bfn("_is_image_input_enabled")(), False)
-            self.assertIs(_bfn("_model_supports_images")("gemini-4-argon"), False)
+            self.assertIs(_bfn("_model_supports_images")("gemini-pro-orchestrator"), False)
             build = _bfn("_build_catalog")
             violation = cast("type[Exception]", _bval("FleetViolation"))
             raw = cast(
@@ -8682,7 +8747,7 @@ class AcceptanceOracleTests(unittest.TestCase):
                     with self.assertRaises(violation) as caught:
                         _ = build(broken)
                     self.assertEqual(_oval(caught.exception, "reason"), reason)
-            self.assertEqual(_dict(build(raw))["default_model"], "gemini-3.8-flash")
+            self.assertEqual(_dict(build(raw))["default_model"], "gemini-4-hydrogen")
 
 
 # ======================================================================================
@@ -8691,7 +8756,7 @@ class AcceptanceOracleTests(unittest.TestCase):
 # ограниченный fallback, AD-004 пятый runtime-флаг. Оракулы USG-01..USG-18.
 # ======================================================================================
 
-_USAGE_MODEL = "gemini-4-argon"  # окно 1048576 в fleet.json
+_USAGE_MODEL = "gemini-4-neon"  # окно 1048576 в fleet.json
 _USAGE_WINDOW = 1048576
 _OMIT: object = object()
 _RAW_CUMULATIVE: dict[str, object] = {
@@ -9988,7 +10053,7 @@ _UF_B64: dict[str, str] = {
     "image/webp": "UklGRh4AAABXRUJQVlA4TBEAAAAvAUAAAAdQjyKXp/+BiOh/AAA=",
 }
 _UF_RASTER: dict[str, bytes] = {m: base64.b64decode(v) for m, v in _UF_B64.items()}
-_UF_TEXT_ONLY = "gpt-oss-120b"
+_UF_TEXT_ONLY = "gemini-pro-orchestrator"
 _UF_FAIL_ATTACHED_MODE = (
     'mode = "error" if (scen.get("fail_attached") and "--add-dir" in argv) else '
     + 'beh.get("mode", "ok")'
@@ -10150,7 +10215,7 @@ def _uf_reset_runs() -> None:
 
 def _uf_ctx(
     messages: list[dict[str, object]],
-    model: str = "gemini-4-argon",
+    model: str = "gemini-4-neon",
     effort: str = "low",
     over: dict[str, object] | None = None,
 ) -> dict[str, object]:
@@ -10228,8 +10293,11 @@ class UniversalImageFallbackTests(unittest.TestCase):
         )
         sha = mock.patch.object(_bridge(), "_file_sha256", side_effect=AssertionError)
         with _UniEnv() as env:
+            # This oracle isolates image proof policy from live catalog identity hashing.
+            env.fx.set_env("AGY_LIVE_CATALOG_PREFLIGHT_ENABLED", "0")
+            env.fx.set_env("BRIDGE_AGY_ANTHROPIC_ENABLED", "0")
             bridge = _HttpBridge()
-            argon = _proof_of("gemini-4-argon")
+            argon = _proof_of("gemini-4-neon")
             broken = {"agy_binary_sha256": "0" * 64, "impl_version": 99}
             try:
                 with (
@@ -10237,12 +10305,17 @@ class UniversalImageFallbackTests(unittest.TestCase):
                     sha,
                     mock.patch.dict(argon, broken),
                     mock.patch.dict(
-                        _dict(_dict(models["gemini-4-argon"])["images"]),
+                        _dict(_dict(models["gemini-4-neon"])["images"]),
                         {"status": "unsupported"},
                     ),
                 ):
                     spawned = 0
                     for model_id in models:
+                        if model_id.startswith("claude-"):
+                            code, body = bridge.post(_img_body(_uf_msgs(_uf_part("image/png")), model=model_id))
+                            self.assertEqual((code, _err(body)["type"]), (503, "model_unavailable"))
+                            self.assertEqual(len(env.records()), spawned)
+                            continue
                         efforts = cast("list[str]", _dict(models[model_id])["efforts"])
                         for effort in efforts:
                             with self.subTest(model=model_id, effort=effort):
@@ -10299,9 +10372,9 @@ class UniversalImageFallbackTests(unittest.TestCase):
                         (code_m, _err(body_m)["type"]), (400, "model_not_allowed")
                     )
                     bad_effort = _img_body(
-                        _uf_msgs(_uf_part("image/png")), model=_UF_TEXT_ONLY
+                        _uf_msgs(_uf_part("image/png")), model="gemini-4-carbon"
                     )
-                    bad_effort["reasoning_effort"] = "high"
+                    bad_effort["reasoning_effort"] = "xhigh"
                     code_e, body_e = bridge.post(bad_effort)
                     self.assertEqual(
                         (code_e, _err(body_e)["type"]),
@@ -10407,8 +10480,8 @@ class UniversalImageFallbackTests(unittest.TestCase):
                 self.assertEqual(
                     (code_m, _err(body_m)["type"]), (400, "model_not_allowed")
                 )
-                bad_effort = _img_body(_uf_msgs(_uf_bad_part()), model=_UF_TEXT_ONLY)
-                bad_effort["reasoning_effort"] = "high"
+                bad_effort = _img_body(_uf_msgs(_uf_bad_part()), model="gemini-4-carbon")
+                bad_effort["reasoning_effort"] = "xhigh"
                 code_e, body_e = bridge.post(bad_effort)
                 self.assertEqual(
                     (code_e, _err(body_e)["type"]),
@@ -10567,7 +10640,7 @@ class UniversalImageFallbackTests(unittest.TestCase):
             ctx2 = _uf_ctx(msgs)
             legacy = _img_ctx(msgs)
             stale = {"agy_binary_sha256": "f" * 64, "impl_version": 99}
-            with mock.patch.dict(_proof_of("gemini-4-argon"), stale):
+            with mock.patch.dict(_proof_of("gemini-4-neon"), stale):
                 out2 = _uf_run_once(ctx2, _sequence_execute([_scripted_out("done")]))
                 self.assertEqual(out2["state"], "done")
                 self.assertIsNotNone(_UfRun.calls[0]["add_dir"])  # SHA не мешает
@@ -10649,7 +10722,7 @@ class UniversalImageFallbackTests(unittest.TestCase):
                             "stage=spool reason=image_spool_error", log.events()[0]
                         )
                         self.assertIn(
-                            "image_spool_error model=gemini-4-argon", log.text()
+                            "image_spool_error model=gemini-4-neon", log.text()
                         )
                         env.assert_clean(self)
                 with self.subTest(case="cleanup_error"):
@@ -10809,7 +10882,7 @@ class UniversalImageFallbackTests(unittest.TestCase):
     def test_uf06_hot_and_explicit_cid_cold_reset(self) -> None:
         chat_id = "uf06-chat"
         token = hashlib.sha256(chat_id.encode("utf-8")).hexdigest()
-        key = (token, "gemini-4-argon", "", "low")
+        key = (token, "gemini-4-neon", "", "low")
         msgs: list[dict[str, object]] = [
             _img_msg(_uf_part("image/png")),
             _txt_msg("assistant", "ок"),
@@ -11048,7 +11121,7 @@ class UniversalImageFallbackTests(unittest.TestCase):
             ]
             images = cast(
                 "list[dict[str, object]]",
-                _bfn("_collect_images")(mixed, "gemini-4-argon", "low", True),
+                _bfn("_collect_images")(mixed, "gemini-4-neon", "low", True),
             )
             self.assertEqual(
                 [(_int(i["index"]), i["mime"]) for i in images],
@@ -11509,7 +11582,8 @@ class UniversalImageFallbackTests(unittest.TestCase):
                         listing = _get_auth(bridge.port, "/v1/models")
                         rows = cast("list[dict[str, object]]", listing["data"])
                         self.assertEqual(
-                            {r["id"] for r in rows if r["images"]}, supported
+                            {r["id"] for r in rows if r["images"]},
+                            {m for m in supported if not m.startswith("claude-")}
                         )
                         self.assertTrue(all(type(r["images"]) is bool for r in rows))
                         self.assertIs(listing["images"], bool(supported))
@@ -11539,7 +11613,7 @@ class UniversalImageFallbackTests(unittest.TestCase):
                 with _UfLog() as log:
                     threads = [
                         threading.Thread(target=worker, args=(m,))
-                        for m in ("gemini-4-argon", _UF_TEXT_ONLY)
+                        for m in ("gemini-4-neon", _UF_TEXT_ONLY)
                     ]
                     for thread in threads:
                         thread.start()
@@ -11602,6 +11676,21 @@ def _ndjson_size(prompt: str) -> int:
 
 class AgyBridgeHistoryTruncationResilienceTests(unittest.TestCase):
     """ADR-0008: head-pruning NDJSON, изоляция и персистентность сессий, повтор на 502."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.dict(
+            os.environ,
+            {
+                "AGY_BRIDGE_LOSSLESS_ENABLED": "false",
+                "AGY_TRUNCATION_NOTICE_ENABLED": "false",
+            },
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        pruning = mock.patch.object(_bridge(), "AGY_BRIDGE_ENABLE_HEAD_PRUNING", True)
+        pruning.start()
+        self.addCleanup(pruning.stop)
 
     def test_ndjson_head_pruning_under_budget(self) -> None:
         limit = _int(_bval("PROMPT_MAX_NDJSON_BYTES"))
@@ -12838,6 +12927,10 @@ class AgyBridgeHistoryTruncationResilienceTests(unittest.TestCase):
 class SessionFailClosedTests(unittest.TestCase):
     """Стор требует токен чата или cwd, явный CID проверяется на владение."""
 
+    def _assert_isolated_spawn_cwd(self, ctx: dict[str, object]) -> None:
+        self.assertEqual(ctx["cwd"], str(_oval(ctx["zc_turn_cwd"], "path")))
+        self.assertNotEqual(os.path.realpath(_str(ctx["cwd"])), "/tmp")
+
     def test_request_chat_id_sources_and_length_boundary(self) -> None:
         """Строковые источники поддерживают trim и предел 512 (BRIDGE_CHAT_KEY_MAX_LEN)."""
         chat_id_for = _bfn("_request_chat_id")
@@ -13456,7 +13549,7 @@ class SessionFailClosedTests(unittest.TestCase):
                             body["extra_body"] = {"cwd": raw}
                             self.assertEqual(bridge.post(body)[0], 200)
                             ctx = captured[-1]
-                            self.assertEqual(ctx["cwd"], expected)
+                            self._assert_isolated_spawn_cwd(ctx)
                             self.assertEqual(
                                 ctx["sess_key"],
                                 (ctx["model"], expected, ctx["effort"]) if expected else None,
@@ -13493,7 +13586,8 @@ class SessionFailClosedTests(unittest.TestCase):
                 bridge.close()
             self.assertEqual(len(captured), 1)
             ctx = captured[0]
-            self.assertEqual(ctx["cwd"], "")
+            # Emulated tools use a verified empty CWD after rejecting the input.
+            self._assert_isolated_spawn_cwd(ctx)
             self.assertIsNone(ctx["sess_key"])  # cwd_invalid: ключ не строится
             self.assertEqual(ctx["conversation_id"], "")  # force_cold
             self.assertIs(ctx["hot_resumed"], False)
@@ -13542,7 +13636,7 @@ class SessionFailClosedTests(unittest.TestCase):
                     bridge.close()
                 self.assertEqual(len(captured), 2)
                 for ctx in captured:
-                    self.assertEqual(ctx["cwd"], "")
+                    self._assert_isolated_spawn_cwd(ctx)
                     self.assertIsNone(ctx["sess_key"])
                     self.assertEqual(ctx["conversation_id"], "")
                     self.assertIs(ctx["hot_resumed"], False)
@@ -13597,7 +13691,7 @@ class SessionFailClosedTests(unittest.TestCase):
                             }
                             self.assertEqual(bridge.post(body)[0], 200)
                             ctx = captured[-1]
-                            self.assertEqual(ctx["cwd"], "")
+                            self._assert_isolated_spawn_cwd(ctx)
                             self.assertIsNone(ctx["sess_key"])
                             self.assertEqual(ctx["conversation_id"], "")
                             self.assertIs(ctx["hot_resumed"], False)
@@ -14622,7 +14716,7 @@ class DialogueStreamResilienceTests(unittest.TestCase):
             for choice in frame["choices"]
             if choice["finish_reason"]
         ]
-        self.assertEqual(terminals, ["stop"])
+        self.assertEqual(terminals, ["length"])
         self.assertEqual(body.count("data: [DONE]"), 1)
         self.assertFalse(any("error" in frame for frame in frames))
 

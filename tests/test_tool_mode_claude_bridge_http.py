@@ -86,7 +86,7 @@ def test_off_text_literal_over_http(
 
 @pytest.mark.parametrize(
     "policy,extra",
-    (("error", {}), ("text", {"tools": TOOLS, "tool_choice": "none"})),
+    (("error", {}), ("error", {"tools": TOOLS, "tool_choice": "none"})),
     ids=("off-error", "forbid"),
 )
 def test_tag_stream_rejected_over_http(
@@ -96,6 +96,21 @@ def test_tag_stream_rejected_over_http(
     status, body = _post(served, text_script(TAGGED, 7), {"messages": [], **extra})
     assert status == 502 and "<" not in body
     assert json.loads(body)["error"]["type"] == "proxy_error"
+    assert served.runs.closed == [True]
+
+
+def test_forbid_text_preserves_markup_without_tool_calls_over_http(
+    served: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_toolless_policy(monkeypatch, "text")
+    status, body = _post(
+        served, text_script(TAGGED, 7),
+        {"messages": [], "tools": TOOLS, "tool_choice": "none"},
+    )
+    assert status == 200
+    message = json.loads(body)["choices"][0]["message"]
+    assert message["content"] == TAGGED
+    assert message.get("tool_calls", []) == []
     assert served.runs.closed == [True]
 
 

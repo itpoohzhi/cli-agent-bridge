@@ -230,39 +230,39 @@ def test_own_hub_key_callback_strips_hub_credentials() -> None:
 
 
 @pytest.mark.usefixtures("isolated_env")
-def test_own_hub_key_callback_forwards_non_hub_credentials() -> None:
+def test_own_hub_key_callback_still_strips_non_hub_credentials() -> None:
     adapter = make_adapter(is_hub_key=lambda token: token == "hub-key")
     sent = _sent_headers(adapter, {"Authorization": "Bearer user-key"})
-    assert _credentials(sent) == {"authorization": "Bearer user-key"}
+    assert _credentials(sent) == {}
 
 
 @pytest.mark.usefixtures("isolated_env")
-def test_host_callback_is_the_fallback_when_no_own_callback() -> None:
+def test_client_credentials_are_stripped_without_consulting_host_callback() -> None:
     host = Mock(is_hub_key=Mock(side_effect=lambda token: token == "hub-key"))
     adapter = make_adapter(host)
     assert _credentials(_sent_headers(adapter, CLIENT_CREDS)) == {}
-    host.is_hub_key.assert_any_call("hub-key")
+    host.is_hub_key.assert_not_called()
     forwarded = _sent_headers(adapter, {"x-api-key": "user-key"})
-    assert _credentials(forwarded) == {"x-api-key": "user-key"}
+    assert _credentials(forwarded) == {}
 
 
 @pytest.mark.usefixtures("isolated_env")
-def test_own_callback_shadows_host_callback_even_when_it_says_no() -> None:
+def test_callbacks_cannot_authorize_client_credential_forwarding() -> None:
     host = Mock(is_hub_key=Mock(return_value=True))
     adapter = make_adapter(host, is_hub_key=lambda token: False)
-    assert _credentials(_sent_headers(adapter, CLIENT_CREDS)) != {}
+    assert _credentials(_sent_headers(adapter, CLIENT_CREDS)) == {}
     host.is_hub_key.assert_not_called()
 
 
 @pytest.mark.usefixtures("isolated_env")
 @pytest.mark.parametrize("host_attr", (None, "not-callable", 0))
-def test_without_a_usable_callback_client_credentials_are_forwarded(
+def test_without_a_usable_callback_client_credentials_are_stripped(
     host_attr: Any,
 ) -> None:
     host = Mock(is_hub_key=host_attr)
     adapter = make_adapter(host)
     sent = _sent_headers(adapter, {"Authorization": "Bearer hub-key"})
-    assert _credentials(sent) == {"authorization": "Bearer hub-key"}
+    assert _credentials(sent) == {}
 
 
 @pytest.mark.usefixtures("isolated_env")

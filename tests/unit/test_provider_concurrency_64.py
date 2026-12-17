@@ -70,12 +70,15 @@ def test_fleet_target_providers_have_concurrency_64() -> None:
     """Проверяет новые лимиты и неизменные ограничения соседних провайдеров."""
     fleet = _load_fleet()
     backends = fleet["backends"]
-    for name in ("droid", "opencode-go", "opencode-go-claude", "muse"):
+    for name in ("droid", "opencode-go-claude", "muse"):
         assert backends[name]["max_concurrent"] == 64
     assert fleet["technical_ref"]["droid_off"]["backend"]["max_concurrent"] == 64
-    assert backends["muse"]["options"] == {"streaming_mode": "serve"}
-    for name in ("agy", "claude-p", "codex", "opencode-zen"):
+    assert backends["opencode-go"]["max_concurrent"] == 20
+    assert backends["muse"]["kind"] == "stdio_resident"
+    for name in ("agy", "opencode-zen"):
         assert backends[name]["max_concurrent"] == 128
+    for name in ("claude-p", "codex"):
+        assert backends[name]["max_concurrent"] == 20
 
 
 @pytest.mark.parametrize("max_concurrent", (2, 32, 64))
@@ -109,7 +112,9 @@ def test_muse_cap_64_runs_parallel_turns_in_isolated_workspaces(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Проверяет четыре параллельных serve-хода и полную уборку каталогов."""
-    entry = _load_fleet()["backends"]["muse"]
+    entry = copy.deepcopy(_load_fleet()["backends"]["muse"])
+    # Exercise the legacy serve adapter explicitly; the fleet uses resident stdio.
+    entry["options"] = {"streaming_mode": "serve"}
     adapter = MuseAdapter("muse", entry, _empty_catalog, workspace=tmp_path)
     turn_dirs: list[Path] = []
     stub = _ServeStub(adapter, threading.Barrier(4, timeout=5.0), turn_dirs)

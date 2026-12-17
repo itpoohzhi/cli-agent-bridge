@@ -4482,17 +4482,17 @@ class _TranscriptTail(InterruptionTailState):
         except OSError:
             return
         rewritten = False
-        if size < self._offset:  # файл переписан с нуля — читаем заново
+        if size < self._offset + len(self._buf):  # файл переписан с нуля — читаем заново
             _log(
                 f"tail-rewrite cid={self._cid8()}: size {size} < offset {self._offset}"
             )
             self._offset, self._buf = 0, b""
             rewritten = True
-        if size == self._offset:
+        if size == self._offset + len(self._buf):
             return
         try:
             with open(path, "rb") as fh:
-                _ = fh.seek(self._offset)
+                _ = fh.seek(self._offset + len(self._buf))
                 chunk = fh.read(TRANSCRIPT_READ_MAX)
         except OSError:
             return
