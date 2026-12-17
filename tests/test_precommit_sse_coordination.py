@@ -24,9 +24,10 @@ _FIELDS = (
     "retry_min_attempt_s backoff_base_s backoff_cap_s backoff_jitter_ratio "
     "first_event_timeout_s precommit_flush_s passthrough_flush_s early_poll_interval_s "
     "cross_hop_margin_s ledger_max_entities readonly_tools mutating_tools "
-    "sliding_activity_window_enabled sliding_idle_timeout_s"
+    "sliding_activity_window_enabled sliding_idle_timeout_s "
+    "admission_contract_enabled pre_output_budget_s"
 ).split()
-_FLAGS = _FIELDS[4:8] + ["sliding_activity_window_enabled"]
+_FLAGS = _FIELDS[4:8] + ["sliding_activity_window_enabled", "admission_contract_enabled"]
 
 class _Sink:
     accepts_presend_errors, error_type, client_gone = False, "", False
@@ -90,11 +91,12 @@ def _proxy(hop, handler):
               accepts_presend_errors=False, error_type="")
     _call(hop[0], sink, hop[1])
 
-def test_config_25_neutral_params_and_five_flags_default_false(monkeypatch, tmp_path):
+def test_config_27_neutral_params_and_six_flags_default_false(monkeypatch, tmp_path):
     rt = importlib.import_module("core.stream_resilience_runtime")
     config = rt.StreamResilienceConfig.from_env({})
-    assert {f.name for f in fields(config)} == set(_FIELDS) and len(_FIELDS) == 25
+    assert {f.name for f in fields(config)} == set(_FIELDS) and len(_FIELDS) == 27
     assert all(getattr(config, flag) is False for flag in _FLAGS)
+    assert config.pre_output_budget_s == 0.0
     assert (config.first_event_timeout_s, config.idle_timeout_s) == (120, 300)
     assert (config.retry_total_budget_s, config.ledger_max_entities) == (1020, 512)
     path = tmp_path / "dynamic_config.json"

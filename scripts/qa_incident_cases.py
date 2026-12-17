@@ -192,10 +192,15 @@ def _incident_4_silent_stream() -> bool:
         window.record_signal("content", "", float(now))
     snapshot = window.check_expired(300.0)
     outcome = activity.render_final_outcome({"state": "done", "rc": 0}, snapshot)
-    actual = (snapshot.state, snapshot.timeout_limit_s, *outcome.values())
-    expected = (activity.ActivityState.IDLE_EXPIRED, 300.0, "timeout", 124,
-                "retry_budget_exhausted", 300.0, False, 300.0, "", "")
-    return actual == expected
+    expected = {
+        "state": "timeout", "rc": 124, "err": "retry_budget_exhausted",
+        "timeout_limit_s": 300.0, "had_progress": False, "elapsed_s": 300.0,
+        "req_id": "", "cid": "", "timeout_phase": "first_event_timeout",
+    }
+    return (
+        snapshot.state is activity.ActivityState.IDLE_EXPIRED
+        and snapshot.timeout_limit_s == 300.0 and outcome == expected
+    )
 
 
 def _incident_4_budgets() -> bool:

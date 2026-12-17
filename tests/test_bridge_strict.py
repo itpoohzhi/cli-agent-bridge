@@ -728,14 +728,12 @@ class TestClampEffortDownward(unittest.TestCase):
             ("medium", ["high"]),
             ("low", ["max", "high"]),
             ("off", ["high"]),
+            ("none", ["high"]),
         ):
             with self.assertRaises(EffortBelowFloorError):
                 server.clamp_effort_downward(candidate, allowed, "high")
 
     def test_unknown_candidate_falls_back_to_default(self):
-        self.assertEqual(
-            server.clamp_effort_downward("none", ["high"], "high"), ("high", True)
-        )
         self.assertEqual(
             server.clamp_effort_downward("bogus", ["low"], "medium"),
             ("medium", True),
@@ -779,16 +777,28 @@ class TestEffortAndModel(BridgeCase):
         autonomy_source = execs[-1].group("autonomy_source") if execs else None
         return status, init, source, autonomy_source
 
-    def test_defaults_when_model_and_effort_absent(self):
-        # Умолчание каталога - muse-wonder-full-1.0 (ADR 0015); сценарий droid-хода фиксирует droid-модель.
-        server.MODEL_ID = "claude-sonnet-5-5"  # восстанавливается в BridgeCase.tearDown
-        for payload in (
-            {},
-            {"model": None, "reasoning_effort": None},
-            {"model": "", "reasoning_effort": ""},
-            {"model": "   ", "reasoning_effort": "   "},
-        ):
-            status, init, source, _ = self._post_logged(chat_body(**payload))
+    def test_missing_or_empty_model_rejected_before_spawn(self):
+        # HTTP ingress requires an explicit model; MODEL_ID cannot open a route.
+        server.MODEL_ID = "claude-sonnet-5-5"
+        for model in (None, "", "   "):
+            before = len(self.hub.spawns())
+            status, body = self._post_json(chat_body(model=model))
+            expected = (404, "model_not_found") if model == "   " else (400, "invalid_model")
+            self.assertEqual((status, body["error"]["type"]), expected)
+            self.assertEqual(len(self.hub.spawns()), before)
+        payload = chat_body()
+        payload.pop("model", None)
+        before = len(self.hub.spawns())
+        status, body = self._post_json(payload)
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["type"], "invalid_model")
+        self.assertEqual(len(self.hub.spawns()), before)
+
+    def test_default_effort_with_explicit_model(self):
+        for effort in (None, "", "   "):
+            status, init, source, _ = self._post_logged(
+                chat_body(model="claude-sonnet-5-5", effort=effort)
+            )
             self.assertEqual(status, 200)
             self.assertEqual(init["modelId"], "claude-sonnet-5-5")
             self.assertEqual(init["reasoningEffort"], "high")
@@ -829,7 +839,6 @@ class TestEffortAndModel(BridgeCase):
             ("gemini-3.8-flash", "medium", "medium"),  # exact allowed effort
             ("gemini-4-carbon", "xhigh", "high"),
             ("claude-sonnet-5-5", "HIGH", "high"),  # case-insensitive exact
-            ("claude-sonnet-5-5", "none", "high"),  # unknown -> default (high)
             ("gpt-6.1-sol", "xhigh", "high"),  # nearest lower
             ("gpt-6.1-sol", "max", "high"),  # nearest lower
         ]
@@ -847,6 +856,7 @@ class TestEffortAndModel(BridgeCase):
         for model, effort in (
             ("gemini-4-carbon", "minimal"),
             ("claude-sonnet-5-5", "off"),
+            ("claude-sonnet-5-5", "none"),
             ("gpt-6.1-sol", "off"),
         ):
             before = len(self.hub.spawns())
@@ -903,7 +913,7 @@ class TestEffortAndModel(BridgeCase):
         for bad in (5, ["claude-sonnet-5-5"], {"id": "claude-sonnet-5-5"}, True):
             status, body = self._post_json(chat_body(model=bad))
             self.assertEqual(status, 400)
-            self.assertEqual(body["error"]["type"], "model_not_allowed")
+            self.assertEqual(body["error"]["type"], "invalid_model")
 
     def test_model_and_effort_are_stripped(self):
         status, init, source, _ = self._post_logged(
@@ -1010,10 +1020,12 @@ class TestHealthAndModels(BridgeCase):
         status, body = self._get("/v1/models")
         self.assertEqual(status, 200)
         self.assertEqual(body["object"], "list")
-        # 19 моделей каталога + legacy-моки FakeDroid вне каталога (deepseek-v4.1-flash уже в каталоге, opencode-go).
+        # Exact catalog composition plus FakeDroid legacy models outside the catalog.
         catalog_ids = {m["id"] for m in load_raw_fleet()["models"]}
         legacy_extra = [m for m in _DROID_LEGACY_MODELS if m["id"] not in catalog_ids]
-        self.assertEqual(len(body["data"]), 19 + len(legacy_extra))
+        expected_ids = catalog_ids | {m["id"] for m in legacy_extra}
+        self.assertEqual({m["id"] for m in body["data"]}, expected_ids)
+        self.assertEqual(len(body["data"]), len(expected_ids))
         self.assertTrue(
             {"gpt-6.1-terra", "gpt-6.1-sol"} <= {e["id"] for e in body["data"]}
         )

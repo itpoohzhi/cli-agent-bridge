@@ -546,6 +546,18 @@ def test_sse_accepts_final_content_and_stop_in_same_chunk() -> None:
     assert gate._channel(frames, "content") == "QA-47"
 
 
+@pytest.mark.parametrize("expected", ["stop", "length"])
+@pytest.mark.parametrize("actual", ["stop", "length", "tool_calls", "bogus"])
+def test_sse_requires_exact_finish_reason(expected: str, actual: str) -> None:
+    lines = (frame({"content": "QA-47"}, actual) + "data: [DONE]\n\n").splitlines(True)
+    if actual == expected:
+        parsed = gate._parse_sse(lines, gate.GateConfig(), expected_finish_reason=expected)
+        assert gate._channel(parsed, "content") == "QA-47"
+    else:
+        with pytest.raises(ValueError, match="finish_reason"):
+            gate._parse_sse(lines, gate.GateConfig(), expected_finish_reason=expected)
+
+
 @pytest.mark.parametrize(
     "change",
     [

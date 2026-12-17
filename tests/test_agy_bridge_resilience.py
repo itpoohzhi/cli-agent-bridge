@@ -3768,6 +3768,16 @@ class L2HarnessTests(unittest.TestCase):
 
     @pytest.mark.timeout(180)  # Includes 200 late-record turns and all deadline phases.
     def test_tc93_l2_harness_parallel_turns_resources_and_deadlines(self) -> None:
+        # ru_maxrss is a lifetime peak: measure this harness in a fresh interpreter
+        # so earlier tests cannot spend its unchanged absolute and delta budgets.
+        result = subprocess.run(
+            [sys.executable, "-m", "unittest", "-v",
+             f"{Path(__file__).stem}.L2HarnessTests._assert_tc93_resources_and_deadlines"],
+            cwd=Path(__file__).parent, capture_output=True, text=True, timeout=170,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def _assert_tc93_resources_and_deadlines(self) -> None:
         rss_start = _rss_bytes()
         with _Fixture() as fx:
             fx.set_env("AGY_BRIDGE_LOSSLESS_MAX_QUEUE", "8")
@@ -3795,8 +3805,8 @@ class L2HarnessTests(unittest.TestCase):
             )
             self.assertTrue(drains)
             self.assertTrue(all(o in ("complete", "window_complete") for o in drains))
-            # ru_maxrss — пожизненный пик процесса: дельта изолирует потребление теста,
-            # абсолютный предел учитывает базовый RSS полного раннера.
+            # ru_maxrss — пожизненный пик изолированного L2-процесса;
+            # проверяем и прирост, и абсолютный бюджет без памяти соседних тестов.
             rss_end = _rss_bytes()
             self.assertLessEqual(rss_end - rss_start, 64 * 1024 * 1024)
             self.assertLessEqual(rss_end, 160 * 1024 * 1024)
