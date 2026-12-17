@@ -40,7 +40,7 @@ def _manifests() -> dict[str, Any]:
 def test_params_is_known_backend_key() -> None:
     assert "params" in BACKEND_KEYS
     assert BACKEND_PARAMS_KEYS == {
-        "effort_field", "effort_map", "adaptive_whitelist", "strip_always", "cache_control_strategy"}
+        "effort_field", "effort_map", "adaptive_whitelist", "strip_always", "cache_control_strategy", "input_includes_cache"}
 
 
 @pytest.mark.parametrize("backend_id", DIALECT_BACKENDS)

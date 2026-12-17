@@ -8,7 +8,8 @@ from pathlib import Path
 from scripts.ab_replay_pack import build_deterministic_prefix, simulate_offline_pack
 
 
-def test_offline_pack_deterministic_and_single_cwd(tmp_path: Path) -> None:
+def test_offline_pack_deterministic_and_single_cwd(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("core.zc_static_cwd_and_source.load_dynamic_config_dict", lambda _env=None: {})
     jsonl = tmp_path / "usage.jsonl"
     jsonl.write_text(
         "\n".join(json.dumps({"request_id": f"r-{i}", "model": "muse-ember-1.0"}) for i in range(10)) + "\n",

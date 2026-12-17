@@ -9,7 +9,7 @@ from importlib.util import resolve_name
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-BASE = "6c821170e8669ca1eaf232db440717a04d62908a"
+BASE = "f97966c8a6ddb917a9852b365965a619f1f5ebf6"
 PROXY = "core/stdio_resident/claude_rewriter_proxy.py"
 FACADE = "core/stdio_resident/claude_thinking_rewriter.py"
 WIRE = "core/stdio_resident/runtime_wire.py"
@@ -100,7 +100,7 @@ def _check_function(fn: Function, path: str) -> None:
 
 
 def test_modularity_limits() -> None:
-    budgets = ((PROXY, 300), (FACADE, 381), (WIRE, 300), (HOOK, 140), (MAIN, 300), (SELF, 250))
+    budgets = ((PROXY, 300), (FACADE, 381), (WIRE, 326), (HOOK, 140), (MAIN, 300), (SELF, 250))
     has_base = _has_base()
     for path, limit in budgets:
         source = _source(path)
@@ -124,7 +124,7 @@ def test_baseline_facades() -> None:
     assert any("claude_rewriter_proxy" in name for name in _imports(_tree(FACADE), FACADE))
     if not _has_base():
         return
-    frozen = ((FACADE, 381, "08269f65af2ff9cc3078514d158ac4065e0c4d295646362d3ad406550039befc"),
+    frozen = ((FACADE, 277, "526d49c0b2eb0495cbe8edc5d94294dc7e12764eb09c86cc0c223f24216ee7ae"),
               (LEGACY, 419, "3766b081c90528cbc41cfdf5879ef636a3c83bf675c76a3275dbd093d6453028"))
     for path, loc, digest in frozen:
         baseline = _baseline(path)

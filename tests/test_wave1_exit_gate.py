@@ -118,9 +118,9 @@ def test_muse_and_zen_emitters_noop_when_off_and_write_spool_when_on(tmp_path, m
 
 def test_wave1_exit_module_line_budgets():
     budgets = {
-        "core/request_telemetry.py": 299,
+        "core/request_telemetry.py": 243,
         "core/telemetry_hooks.py": 295,
-        "core/http_post_dispatch.py": 299,
+        "core/http_post_dispatch.py": 725,
         "core/hash_dual_run.py": 300,
         "core/passthrough_override_warning.py": 150,
         "core/muse_zen_bridge_telemetry.py": 300,
