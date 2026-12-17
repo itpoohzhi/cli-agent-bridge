@@ -166,7 +166,7 @@ def test_adapter_resolves_rewritten_upstream_model_and_zero_canon_default() -> N
     assert resolved["backend"] == "gigachat-corp"
     assert resolved["upstream_model"] == "GigaChat-4-708B-A41B"
     body = {"model": "GigaChat-4-708B-A41B", "messages": [{"role": "user", "content": "ping"}], "max_tokens": 16}
-    sid, sclass, _rid, canonical, _payload, _stream, transcoder = adapter._prepare(  # pyright: ignore[reportPrivateUsage]
+    sid, sclass, _rid, canonical, _payload, _stream, transcoder, _requested = adapter._prepare(  # pyright: ignore[reportPrivateUsage]
         body, {"X-Review-Profile": "Zero-Canon"},
     )
     assert canonical == "gigachat-4-708b-a41"

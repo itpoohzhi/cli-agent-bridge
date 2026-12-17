@@ -18,6 +18,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import cast
+from core.url_origin_policy import host_matches_allowlist, remote_https_origin_valid
 
 __all__ = ["GoProLimits", "load_gopro_limits"]
 
@@ -40,6 +41,11 @@ class GoProLimits:
     max_concurrent_max: int
     default_max_tokens: int
     default_safe_input_tokens: int
+    premature_length_buffer_max_frames: int
+    premature_length_buffer_max_bytes: int
+    premature_length_buffer_max_chars: int
+    premature_length_max_completion_tokens: int
+    premature_length_max_retries: int
     token_retry_count: int
     max_body_bytes: int
     max_response_bytes: int
@@ -124,8 +130,10 @@ def load_gopro_limits(config: Mapping[str, object]) -> GoProLimits:
     safety_cap_s = _positive_float(config, "safety_cap_s")
     return GoProLimits(
         token_path=_text(config, "token_path"),
-        chat_path=_text(config, "chat_path"), openai_chat_path=_text(config, "openai_chat_path"),
-        models_path=_text(config, "models_path"), env_file_env=_text(config, "env_file_env"),
+        chat_path=_text(config, "chat_path"),
+        openai_chat_path=_text(config, "openai_chat_path"),
+        models_path=_text(config, "models_path"),
+        env_file_env=_text(config, "env_file_env"),
         default_env_file=_text(config, "default_env_file"),
         profile_env=_text(config, "profile_env"),
         default_profile=_text(config, "default_profile"),
@@ -135,6 +143,11 @@ def load_gopro_limits(config: Mapping[str, object]) -> GoProLimits:
         max_concurrent_max=_positive_int(config, "max_concurrent_max"),
         default_max_tokens=_positive_int(config, "default_max_tokens"),
         default_safe_input_tokens=_positive_int(config, "default_safe_input_tokens"),
+        premature_length_buffer_max_frames=_positive_int(config, "premature_length_buffer_max_frames"),
+        premature_length_buffer_max_bytes=_positive_int(config, "premature_length_buffer_max_bytes"),
+        premature_length_buffer_max_chars=_positive_int(config, "premature_length_buffer_max_chars"),
+        premature_length_max_completion_tokens=_positive_int(config, "premature_length_max_completion_tokens"),
+        premature_length_max_retries=_positive_int(config, "premature_length_max_retries"),
         token_retry_count=_positive_int(config, "token_retry_count"),
         max_body_bytes=_positive_int(config, "max_body_bytes"),
         max_response_bytes=_positive_int(config, "max_response_bytes"),
@@ -153,3 +166,21 @@ def load_gopro_limits(config: Mapping[str, object]) -> GoProLimits:
         refresh_margin_s=safety_cap_s + token_timeout_s,
         ca_file_fallbacks=_text_tuple(config, "ca_file_fallbacks"),
     )
+
+
+def validate_gopro_settings(limits: GoProLimits, base: object, idle: object, concurrency: int, allow: list[Mapping[str, object]]) -> None:
+    from urllib.parse import urlsplit
+
+    valid = (
+        isinstance(base, str)
+        and remote_https_origin_valid(base)
+        and not isinstance(idle, bool)
+        and isinstance(idle, (int, float))
+        and float() < idle <= limits.safety_cap_s
+        and int() < concurrency <= limits.max_concurrent_max
+    )
+    if not valid:
+        raise ValueError("gopro_configuration_invalid")
+    assert isinstance(base, str)
+    if urlsplit(base).path.strip("/") or not host_matches_allowlist(base, allow):
+        raise ValueError("gopro_origin_denied")
