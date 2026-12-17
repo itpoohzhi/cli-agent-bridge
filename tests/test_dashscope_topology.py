@@ -102,7 +102,7 @@ def test_georouter_tier2_keeps_existing_backends() -> None:
 def test_existing_non_dashscope_routes_are_unchanged() -> None:
     topology = defaults.BRIDGE_TELEMETRY_BACKEND_TOPOLOGY
     assert topology["georouter"] == (":10830", ":10820 (xray SOCKS5)")
-    assert topology["claude-p"] == (":9881", "direct")
+    assert topology["claude-p"] == ("stdio:claude-p", "direct")
     assert topology["agy"] == (":9887", ":10820 (xray SOCKS5)")
 
 
