@@ -342,6 +342,83 @@ async def test_permission_error_on_all_candidates_is_exhaustion_not_crash() -> N
     h = _setup()
     h.transport.outcomes = [PermissionError("a"), PermissionError("b")]
     response = await h.dispatcher.dispatch(h.request)
-    assert response.status_code == 429
+    assert response.status_code == 503
+    assert response.payload["error"]["type"] == "service_unavailable_error"
+    assert response.payload["error"]["code"] == "fallback_chain_exhausted"
+    assert response.headers["x-bridge-fallback-attempts"] == "0"
     assert [a["class"] for a in response.payload["error"]["attempts"]] == [
         "permission_denied", "permission_denied"]
+
+
+async def test_candidate_skipped_error_skips_without_start_failure_and_uses_next() -> None:
+    from core.quota_fallback_dispatch import CandidateSkippedError
+
+    h = _setup()
+    h.transport.outcomes = [
+        CandidateSkippedError("penalized", retry_after_s=17.2),
+        _response(payload={"choices": []}),
+    ]
+    response = await h.dispatcher.dispatch(h.request)
+    assert response.status_code == 200
+    assert response.headers["x-bridge-fallback-model"] == "model-b"
+    assert response.headers["x-bridge-fallback-attempts"] == "1"
+    assert not h.failures
+    assert [call[0]["model"] for call in h.transport.calls] == ["model-a", "model-b"]
+
+
+async def test_all_candidates_skipped_locally_returns_503_with_min_retry_after() -> None:
+    from core.quota_fallback_dispatch import CandidateSkippedError
+
+    h = _setup()
+    h.transport.outcomes = [
+        CandidateSkippedError("penalized", retry_after_s=45.0),
+        CandidateSkippedError("notes_blocked", retry_after_s=12.3),
+    ]
+    response = await h.dispatcher.dispatch(h.request)
+    assert response.status_code == 503
+    assert response.headers["Retry-After"] == "13"
+    assert response.headers["x-bridge-fallback-attempts"] == "0"
+    error = response.payload["error"]
+    assert error["type"] == "service_unavailable_error"
+    assert error["code"] == "fallback_chain_exhausted"
+    assert error["message"] == "No eligible fallback candidate succeeded"
+    assert error["attempts"] == [
+        {"model": "model-a", "class": "penalized"},
+        {"model": "model-b", "class": "notes_blocked"},
+    ]
+    assert not h.failures
+
+
+async def test_exhaustion_with_only_non_quota_errors_returns_503() -> None:
+    h = _setup()
+    h.transport.outcomes = [TimeoutError(SECRET), _response(503, body=b"down")]
+    response = await h.dispatcher.dispatch(h.request)
+    assert response.status_code == 503
+    assert response.headers["x-bridge-fallback-attempts"] == "2"
+    error = response.payload["error"]
+    assert error["type"] == "service_unavailable_error"
+    assert [a["class"] for a in error["attempts"]] == ["first_byte_timeout", "http_503"]
+    assert 1 <= int(response.headers["Retry-After"]) <= 604800
+    assert SECRET not in json.dumps(error)
+
+
+@pytest.mark.parametrize("status", [429, 503])
+async def test_exhaustion_with_skipped_and_429_preserves_rate_limit_error(status: int) -> None:
+    from core.quota_fallback_dispatch import CandidateSkippedError
+
+    h = _setup(exhausted_status_code=status)
+    h.transport.outcomes = [
+        CandidateSkippedError("penalized", retry_after_s=30.0),
+        _response(429, body=b"quota", headers={"Retry-After": "9"}),
+    ]
+    response = await h.dispatcher.dispatch(h.request)
+    assert response.status_code == status
+    assert response.headers["x-bridge-fallback-attempts"] == "1"
+    assert response.headers["Retry-After"] == "9"
+    error = response.payload["error"]
+    assert error["type"] == "rate_limit_error"
+    assert error["attempts"] == [
+        {"model": "model-a", "class": "penalized"},
+        {"model": "model-b", "class": "429_quota"},
+    ]
+    assert not h.failures

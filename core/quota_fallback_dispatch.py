@@ -27,6 +27,26 @@ from core.model_fallback_chain import (
 from core.quota_classifier import QuotaClassification, QuotaRules, classify_429
 
 Payload = Mapping[str, object]
+_LOCAL_SKIP = frozenset({"blocked", "penalized", "notes_blocked", "permission_denied", "no_http_transport"})
+_QUOTA_CLASSES = frozenset({"blocked", "429_quota", "http_429"})
+
+
+class CandidateSkippedError(Exception):
+    """Локальный пропуск кандидата до обращения к upstream без штрафа старта."""
+
+    def __init__(self, reason: str, retry_after_s: float | None = None) -> None:
+        super().__init__(reason)
+        self.reason, self.retry_after_s = reason, retry_after_s
+
+
+def _network_attempts(attempts: list[tuple[str, str]]) -> int:
+    return sum(reason not in _LOCAL_SKIP for _, reason in attempts)
+
+
+def _positive_delay(value: float | None) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
+        return float(value)
+    return None
 
 
 class ChunkStream(Protocol):
@@ -180,17 +200,22 @@ class FallbackDispatcher:
         timeout = min(remaining, self.catalog.attempt_first_byte_timeout_s)
         try:
             ready = await asyncio.wait_for(self._open(request, timeout), timeout)
+        except CandidateSkippedError as exc:
+            run.attempts.append((model, exc.reason))
+            if (delay := _positive_delay(exc.retry_after_s)) is not None:
+                run.retry_at.append(self.ports.monotonic() + delay)
+            return None
         except PermissionError:
-            # Кандидат запрещён политикой (scope/quarantine/ключ): штраф не пишем, идём дальше.
             run.attempts.append((model, "permission_denied"))
             return None
         except (TimeoutError, OSError) as exc:
-            reason = (
-                "first_byte_timeout" if isinstance(exc, TimeoutError) else "pre_first_byte_failure"
-            )
+            reason = "first_byte_timeout" if isinstance(exc, TimeoutError) else "pre_first_byte_failure"
             run.attempts.append((model, reason))
             _ = self.ports.record_start_failure(model, reason)
             return None
+        return await self._finish_attempt(ready, run, model)
+
+    async def _finish_attempt(self, ready: _Ready, run: _Run, model: str) -> _Ready | None:
         status = ready.response.status_code
         if status != 429:
             run.attempts.append((model, "ok" if 200 <= status < 300 else f"http_{status}"))
@@ -201,9 +226,7 @@ class FallbackDispatcher:
             return None
         return ready
 
-    def _quota(
-        self, response: DispatchResponse, run: _Run, rules: QuotaRules, model: str
-    ) -> QuotaClassification:
+    def _quota(self, response: DispatchResponse, run: _Run, rules: QuotaRules, model: str) -> QuotaClassification:
         body = response.body or json.dumps(response.payload, ensure_ascii=False).encode("utf-8")
         decision = classify_429(response.headers, body, rules)
         reason = "429_quota" if decision.is_quota else "http_429"
@@ -224,9 +247,7 @@ class FallbackDispatcher:
     def _candidate_meta(run: _Run, model: str) -> FallbackCandidate:
         return next(c for c in run.chain.candidates if c.model == model)
 
-    async def _candidate(
-        self, request: Payload, run: _Run, rules: QuotaRules
-    ) -> DispatchResponse | None:
+    async def _candidate(self, request: Payload, run: _Run, rules: QuotaRules) -> DispatchResponse | None:
         model = str(request["model"])
         meta = self._candidate_meta(run, model)
         for retried in (False, True):
@@ -237,13 +258,11 @@ class FallbackDispatcher:
                 return None
             if ready.response.status_code != 429:
                 public = run.alias if run.chain.preserve_alias_in_response else model
-                count = sum(reason != "blocked" for _, reason in run.attempts)
-                return _present(ready, public, model, count)
+                return _present(ready, public, model, _network_attempts(run.attempts))
             decision = self._quota(ready.response, run, rules, model)
             if ready.response.stream is not None:
                 await ready.response.stream.aclose()
-            delay = decision.retry_after_s
-            remaining = run.deadline - self.ports.monotonic()
+            delay, remaining = decision.retry_after_s, run.deadline - self.ports.monotonic()
             if retried or not decision.retry_allowed or delay is None or delay >= remaining:
                 return None
             try:
@@ -256,19 +275,21 @@ class FallbackDispatcher:
         now = self.ports.monotonic()
         remaining = [deadline - now for deadline in run.retry_at if deadline > now]
         # Порт bool не раскрывает TTL ранее сохранённых блокировок: используем конфиг.
-        retry = min(remaining, default=rules.cooldown_default_s)
-        retry = min(retry, rules.cooldown_max_s)
+        retry = min(min(remaining, default=rules.cooldown_default_s), rules.cooldown_max_s)
+        cap = int(rules.cooldown_max_s) if rules.cooldown_max_s >= 1 else None
+        retry_after = max(1, min(math.ceil(retry), cap) if cap is not None else math.ceil(retry))
+        has_quota = any(reason in _QUOTA_CLASSES for _, reason in run.attempts)
         attempts = [{"model": model, "class": reason} for model, reason in run.attempts]
         return DispatchResponse(
-            status_code=run.chain.exhausted_status_code,
+            status_code=run.chain.exhausted_status_code if has_quota else 503,
             headers={
-                "Retry-After": str(math.ceil(retry)),
-                "x-bridge-fallback-attempts": str(sum(r != "blocked" for _, r in run.attempts)),
+                "Retry-After": str(retry_after),
+                "x-bridge-fallback-attempts": str(_network_attempts(run.attempts)),
             },
             payload={
                 "error": {
                     "message": "No eligible fallback candidate succeeded",
-                    "type": "rate_limit_error",
+                    "type": "rate_limit_error" if has_quota else "service_unavailable_error",
                     "code": "fallback_chain_exhausted",
                     "attempts": attempts,
                 }
