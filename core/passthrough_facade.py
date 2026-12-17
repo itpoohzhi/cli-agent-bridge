@@ -156,10 +156,13 @@ class _RuntimeState:
 
 _RUNTIME = _RuntimeState()
 
-def _begin_retry_request(config: RetryBudgetConfig, eligible_routes: int, *, allow_borrow: bool = False) -> RetryReservation:
+def _begin_retry_request(config: RetryBudgetConfig, eligible_routes: int, *, allow_borrow: bool | None = None) -> RetryReservation:
     from core.request_retry_budget import begin_retry_request
+    from core.runtime_env import flag_enabled
     if durable_retry_ledger_enabled():
         return begin_ledger_request()
+    if allow_borrow is None:
+        allow_borrow = flag_enabled("retry_bucket_cold_start_fix_enabled")
     return begin_retry_request(_RUNTIME, config, eligible_routes, allow_borrow=allow_borrow)
 
 def _retry_token(reservation: RetryReservation | None) -> bool:

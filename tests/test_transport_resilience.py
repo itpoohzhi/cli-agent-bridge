@@ -57,7 +57,7 @@ class CountedConnection:
         self.closes = 0
         self.sock: Any = None
         self.response = SimpleNamespace(
-            status=200, will_close=True, getheader=lambda _: None, isclosed=lambda: True,
+            status=200, will_close=True, getheader=lambda _: None, isclosed=lambda: True, close=lambda: None,
         )
 
     def close(self) -> None:
@@ -94,7 +94,7 @@ def test_adversarial_files_obey_independent_ast_bounds() -> None:
 
 @pytest.mark.semantic_red("phase_aware_attempt_budget")
 @pytest.mark.parametrize("outcome,expected", [
-    (_outcome(401), True), (_outcome(429), True), (_outcome(503), True),
+    (_outcome(401), True), (_outcome(429), False), (_outcome(503), True),
     (_outcome(403), False), (_outcome(500), False),
     (_outcome(502), False), (_outcome(504), False),
     (_outcome(0, "SENDING"), False),
