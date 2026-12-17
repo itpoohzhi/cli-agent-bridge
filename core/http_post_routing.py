@@ -25,6 +25,7 @@ from core.passthrough_autonomy import PassthroughOptions, prepare_passthrough_re
 from core.provider_route_scope import backend_matches_provider as backend_matches_provider
 from core.quarantine_v2_format import allow_probe_for_request as allow_probe_for_request, retry_after_header_seconds as retry_after_header_seconds
 from core.request_id import current_request_id as current_request_id
+from core.sq_interactive_policy import try_allow_interactive
 from core.sq_route_gate import selected_pair_allowed
 from core.zero_canon_http import ZERO_CANON_HEADER_VALUE, ZeroCanonHttpError, filter_zero_canon_providers, parse_review_profile_headers
 
@@ -223,14 +224,16 @@ def selected_route_allowed(route: PostRoute) -> bool:
         ):
             return route.reject(403, "droid_forbidden_for_role",
                                 "droid route is forbidden for this subagent role")
-    if not selected_pair_allowed(route):
-        return False
-    denial = host._quarantine_denial(route.model_id, handler.headers.get("X-Subagent-Id"))
-    if denial is not None:
-        handler._log_reject(denial.reason, route.model_id, route.model_len)
-        handler.close_connection = True
-        handler._send(denial.http, denial.body())
-        return False
+    transport = str(route.model.get("backend") or "").strip().lower() or None
+    if not try_allow_interactive(route, "selected", transport_id=transport):
+        if not selected_pair_allowed(route):
+            return False
+        denial = host._quarantine_denial(route.model_id, handler.headers.get("X-Subagent-Id"))
+        if denial is not None:
+            handler._log_reject(denial.reason, route.model_id, route.model_len)
+            handler.close_connection = True
+            handler._send(denial.http, denial.body())
+            return False
     if route.ingress.deferred_passthrough_auth:
         selected = host.BACKENDS.get(route.model["backend"])
         if not isinstance(selected, host.PassthroughAdapter) or not selected.validate_client_token(host._extract_auth_token(handler)):

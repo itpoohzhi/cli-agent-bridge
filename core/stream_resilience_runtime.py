@@ -68,11 +68,11 @@ class StreamResilienceConfig:
             "BRIDGE_SSE_HEARTBEAT_INTERVAL_S", "BRIDGE_PASSTHROUGH_READ_TIMEOUT_S", )
         for i, field in enumerate(fields(cls)):
             name, default = field.name, cast(object, field.default)
+            default = out["idle_timeout_s"] if name == "sliding_idle_timeout_s" else default
             key = dict(enumerate(reused)).get(i, f"BRIDGE_STREAM_{name.upper()}")
             raw = snapshot.get(name, snapshot.get(key, env.get(key)))
             if isinstance(default, bool):
-                out[name] = all(
-                    (not broken, cfg.env_bool({key: str(raw)}, (key,), False)) )
+                out[name] = all((not broken, cfg.env_bool({key: str(raw)}, (key,), False)))
             elif isinstance(default, frozenset):
                 out[name] = policy.parse_tool_names(raw, cast(frozenset[str], default))
             else:
