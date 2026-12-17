@@ -10,6 +10,7 @@ quota_rules:
     - '\bresets?\s+in\s+(?P<duration>(?:\d+(?:\.\d+)?\s*[dhms]\s*)+)'
 chains:
   compaction-resilient:
+    effort_override: low
     declared_context_window: 1000000
     disabled_target: "claude-haiku-5-5"
     preserve_alias_in_response: true

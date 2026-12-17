@@ -1,5 +1,4 @@
 """Агент-агностичный выбор модели до первого байта, без собственного кэша квот.
-
 Транспорт возвращает разобранные JSON-чанки и обязан освобождать ресурсы при
 отмене send/aclose. HTTP-фасад отправляет заголовки только после dispatch,
 закрывает возвращённый stream при отключении клиента и сам кодирует SSE.
@@ -16,6 +15,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 
+from core.fallback_chain_overrides import apply_fallback_overrides
 from core.model_fallback_chain import (
     FallbackCandidate,
     FallbackCatalog,
@@ -36,7 +36,8 @@ class CandidateSkippedError(Exception):
 
     def __init__(self, reason: str, retry_after_s: float | None = None) -> None:
         super().__init__(reason)
-        self.reason, self.retry_after_s = reason, retry_after_s
+        self.reason: str = reason
+        self.retry_after_s: float | None = retry_after_s
 
 
 def _network_attempts(attempts: list[tuple[str, str]]) -> int:
@@ -164,14 +165,14 @@ class FallbackDispatcher:
         for candidate in self.catalog.select_candidates(alias, request, self.ports.breaker):
             if self.ports.monotonic() >= run.deadline:
                 break
-            response = await self._candidate({**request, "model": candidate.model}, run, rules)
+            response = await self._candidate(apply_fallback_overrides(request, chain, candidate), run, rules)
             if response is not None:
                 return response
         return self._exhausted(run, rules)
 
     async def _direct(self, request: Payload, chain: FallbackChain | None) -> DispatchResponse:
         model = chain.disabled_target if chain else str(request["model"])
-        response = await self.ports.send({**request, "model": model}, None)
+        response = await self.ports.send(apply_fallback_overrides(request, chain), None)
         if response.status_code in (402, 408, 429) or response.status_code >= 500:
             _ = self.ports.record_start_failure(model, f"http_{response.status_code}")
         if chain is None:
@@ -226,7 +227,9 @@ class FallbackDispatcher:
             return None
         return ready
 
-    def _quota(self, response: DispatchResponse, run: _Run, rules: QuotaRules, model: str) -> QuotaClassification:
+    def _quota(
+        self, response: DispatchResponse, run: _Run, rules: QuotaRules, model: str
+    ) -> QuotaClassification:
         body = response.body or json.dumps(response.payload, ensure_ascii=False).encode("utf-8")
         decision = classify_429(response.headers, body, rules)
         reason = "429_quota" if decision.is_quota else "http_429"
