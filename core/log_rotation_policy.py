@@ -44,7 +44,7 @@ SERVICE_SPECS: Dict[str, ServiceSpec] = {
         service_id="agy",
         prefix="AGY_BRIDGE",
         flag_name="AGY_BRIDGE_LOG_ROTATION_ENABLED",
-        config_env_var=None,
+        config_env_var="AGY_BRIDGE_DYNAMIC_CONFIG_PATH",
         default_rel_config="dynamic_config.json",
     ),
     "claude_p": ServiceSpec(

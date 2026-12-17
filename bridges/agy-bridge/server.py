@@ -150,6 +150,7 @@ from agy_runtime import (  # noqa: E402
     sqlite_tail_lifecycle, sse_body_runner, sse_stream_helpers, tool_turn_helpers, turn_usage_finalize as _u_fin, zc_static_cwd, zero_canon_profile,
 )
 from agy_runtime.effort_reject_fallback import preflight_agy_request as _preflight_agy_request  # noqa: E402
+from core.agy_dynamic_config_path import resolve_agy_dynamic_config_path  # noqa: E402
 from core.agy_catalog_probe import AgyCatalogProbe, CatalogProbeConfig, CatalogScope  # noqa: E402
 from core.ack_chunk_filter import filter_ack_chunk_reasoning  # noqa: E402
 _LIVE_CATALOG_PROBE = AgyCatalogProbe(config=CatalogProbeConfig.from_env(default_bg=True))
@@ -854,7 +855,7 @@ AGY_BIN = os.path.expanduser(os.environ.get("AGY_BRIDGE_AGY_BIN", "")) or str(
 )
 SQLITE_POLL_S = _env_float("AGY_BRIDGE_SQLITE_POLL", 0.5, 0.5, 2.0)
 # Рантайм-флаг SQLITE_REASONING_ENABLED лежит рядом с server.py (в git не коммитится).
-DYNAMIC_CONFIG_PATH = ROOT / "dynamic_config.json"
+DYNAMIC_CONFIG_PATH = resolve_agy_dynamic_config_path(ROOT)
 FLAG_NAME = "SQLITE_REASONING_ENABLED"
 FLAG_TTL_S = 1.0
 # Процесс вышел: окно финального дренирования источников мышления. Env
