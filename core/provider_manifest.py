@@ -291,6 +291,18 @@ def failover_backend_entry(failover: Any) -> Dict[str, Any]:
     return entry
 
 
+def limits_backend_entry(limits: Any) -> Dict[str, Any]:
+    """Единая генерация `quota_group` записи бэкенда для обоих компиляторов fleet.
+
+    Пустая/нестроковая группа не пишется: рантайм (`failover_from_mapping`) трактует её
+    как отсутствие группы и квотный failover не разрешает.
+    """
+    group = getattr(limits, "quota_group", "") if limits is not None else ""
+    if isinstance(group, str) and group.strip():
+        return {"quota_group": group.strip()}
+    return {}
+
+
 @dataclass(frozen=True)
 class ProviderManifest:
     """Нормализованный неизменяемый манифест провайдера."""

@@ -9,7 +9,7 @@ from typing import Any, TypeAlias, TypedDict
 
 from core.backend_params import extract_backend_params
 from core.model_lifecycle import STATUS_CONFIRMED, STATUS_QUARANTINE, STATUS_STALE, LifecycleRegistry, ModelRecord
-from core.provider_manifest import failover_backend_entry
+from core.provider_manifest import failover_backend_entry, limits_backend_entry
 
 # Входные DTO принадлежат HOST: здесь нет зависимости от загрузчика манифестов.
 ManifestLike: TypeAlias = Any
@@ -255,7 +255,7 @@ def backend_entry(manifest: ManifestLike) -> dict[str, Any]:
         value = getattr(bridge, key)
         if value is not None and value != {}:
             entry[key] = deepcopy(value)
-    for part in (failover_backend_entry(getattr(manifest, "failover", None)), upstream_params(manifest), extract_backend_params(manifest)):
+    for part in (failover_backend_entry(getattr(manifest, "failover", None)), limits_backend_entry(getattr(manifest, "limits", None)), upstream_params(manifest), extract_backend_params(manifest)):
         entry.update(part)
     return entry
 

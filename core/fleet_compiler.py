@@ -49,6 +49,7 @@ from core.provider_manifest import (
     ManifestError,
     ProviderManifest,
     failover_backend_entry,
+    limits_backend_entry,
     load_manifests,
     providers_dir,
     read_yaml_file,
@@ -223,7 +224,7 @@ def backend_entry(manifest: ProviderManifest) -> Dict[str, Any]:
         entry["idle_timeout_s"] = bridge.idle_timeout_s
     if bridge.safety_cap_s is not None:
         entry["safety_cap_s"] = bridge.safety_cap_s
-    for part in (failover_backend_entry(getattr(manifest, "failover", None)), _upstream_params(manifest), extract_backend_params(manifest)):
+    for part in (failover_backend_entry(getattr(manifest, "failover", None)), limits_backend_entry(getattr(manifest, "limits", None)), _upstream_params(manifest), extract_backend_params(manifest)):
         entry.update(part)
     return entry
 

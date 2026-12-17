@@ -179,6 +179,18 @@ def test_fleet_json_schema_keys_not_extended() -> None:
     assert flash["images"]["proof"] is None
 
 
+def test_compiled_backend_carries_quota_group_and_skips_empty() -> None:
+    result = compile_docs(manifest_doc("alpha"))
+    assert result.fleet["backends"]["alpha"]["quota_group"] == "alpha-quota"
+    from core.provider_manifest import limits_backend_entry
+
+    assert limits_backend_entry(SimpleNamespace(quota_group="")) == {}
+    assert limits_backend_entry(SimpleNamespace(quota_group="   ")) == {}
+    assert limits_backend_entry(None) == {}
+    assert limits_backend_entry(SimpleNamespace(quota_group=" g ")) == {"quota_group": "g"}
+    assert build_catalog(result.fleet, ADAPTER_KINDS, mode="strict", constraints_enabled=False)
+
+
 def test_compile_is_byte_deterministic() -> None:
     first = compile_from_disk(kinds=ADAPTER_KINDS, now=NOW)
     second = compile_from_disk(kinds=ADAPTER_KINDS, now=NOW)
