@@ -38,6 +38,31 @@ class DrainControllable(Protocol):
     def run_drain_once(self, server: Any = None) -> dict[str, Any]: ...
 
 
+class DrainWatchable(Protocol):
+    """Узкий контракт жизненного цикла для watcher и идемпотентного `shutdown()`."""
+
+    drain_completed: threading.Event
+
+    @property
+    def turns_lock(self) -> AbstractContextManager[Any]: ...
+
+    @property
+    def reset_gen(self) -> int: ...
+
+    @property
+    def drain_poll_interval_s(self) -> float: ...
+
+    def watch_state(self, expected_gen: int, server: Any = None) -> tuple[bool, bool, bool, bool, Any, int]: ...
+
+    def try_claim_shutdown(self, expected_gen: int | None) -> int: ...
+
+    def release_shutdown(self, expected_gen: int | None, ok: bool) -> None: ...
+
+    def run_drain_once(self, server: Any = None) -> dict[str, Any]: ...
+
+    def emit_log(self, msg: str) -> None: ...
+
+
 @dataclass(frozen=True)
 class DrainStatusDTO:
     """Строгий снимок drain: единый контракт сервера `/v1/drain` и потребителя в rollout."""
@@ -133,7 +158,7 @@ def trigger(life: DrainControllable, server: Any = None) -> bool:
             entered.set()  # и для подменённого `run_drain_once`: ожидание не зависает
 
     with life.turns_lock:
-        if life.async_drain_started or life.state in (DrainState.DRAINING, DrainState.STOPPED):
+        if life.async_drain_started or life.is_draining() or life.state in (DrainState.DRAINING, DrainState.STOPPED):
             return False
         life.async_drain_started = life.keep_listener_open = True
         entered.clear()
@@ -155,38 +180,51 @@ def management_payload(life: DrainControllable, server: Any = None, *, start: bo
     return DrainTriggerDTO(**{name: getattr(snapshot, name) for name in _STATUS_FIELDS}, started=started).to_dict()
 
 
-def shutdown_server_once(life: Any, target: Any) -> bool:
-    """Идемпотентно вызывает `target.shutdown()` ровно один раз за эпоху lifecycle."""
-    with life.turns_lock:
-        if life._shutdown_called:
-            return True
-        life._shutdown_called = True
+def shutdown_server_once(life: DrainWatchable, target: Any, expected_gen: int | None = None) -> bool:
+    """Идемпотентно вызывает `target.shutdown()` ровно один раз за эпоху; при ошибке возможен ретрай."""
+    state = life.try_claim_shutdown(expected_gen)
+    if state == 0:
+        return True
+    if state < 0:
+        return False
     try:
         target.shutdown()
     except Exception as exc:  # noqa: BLE001
-        life._log(f"drain_shutdown_error err={type(exc).__name__}")
+        life.release_shutdown(expected_gen, False)
+        life.emit_log(f"drain_shutdown_error err={type(exc).__name__}")
         return False
+    except BaseException:
+        life.release_shutdown(expected_gen, False)
+        raise
+    life.release_shutdown(expected_gen, True)
     return True
 
 
-def watch_lifecycle(life: Any, server: Any) -> None:
-    """Ждёт сигнал/запрос; при HTTP pre-drain не выходит раньше `SIGTERM`/`SIGINT` или `reset()`."""
-    gen: int = getattr(life, "_reset_gen", 0)
-    target = life._server if server is None else server
-    while getattr(life, "_reset_gen", 0) == gen:
-        if life._signal_received:
-            with life.turns_lock:
-                async_started = bool(life.async_drain_started)
+def watch_lifecycle(life: DrainWatchable, server: Any) -> None:
+    """Ждёт сигнал/запрос; при HTTP pre-drain не выходит раньше `SIGTERM`/`SIGINT` или `reset()`.
+
+    Контракт (F-003): при HTTP pre-drain (`async_drain_started=True`) сервер намеренно держит
+    listener открытым для опроса `/v1/drain` до `SIGTERM`/`SIGINT` от supervisor (или `reset()`).
+    """
+    gen = life.reset_gen
+    while True:
+        same_gen, sig_rec, req_rec, async_started, target, sig_num = life.watch_state(gen, server)
+        if not same_gen:
+            return
+        if sig_rec:
             if async_started:
-                while not life.drain_completed.wait(life.config.poll_interval_s):
-                    if getattr(life, "_reset_gen", 0) != gen:
+                while not life.drain_completed.wait(life.drain_poll_interval_s):
+                    if not life.watch_state(gen, server)[0]:
                         return
-                if getattr(life, "_reset_gen", 0) == gen:
-                    _ = shutdown_server_once(life, target)
+                if not life.watch_state(gen, server)[0]:
+                    return
+                ok = shutdown_server_once(life, target, expected_gen=gen)
+                if ok or life.watch_state(gen, server)[0]:
+                    life.emit_log(f"drain_deferred_shutdown sig={sig_num} ok={int(ok)}")
             else:
                 _ = life.run_drain_once(target)
             return
-        if life._shutdown_requested and not life.async_drain_started:
+        if req_rec and not async_started:
             _ = life.run_drain_once(target)
             return
-        time.sleep(life.config.poll_interval_s)
+        time.sleep(life.drain_poll_interval_s)

@@ -22,16 +22,21 @@ REPO = Path(__file__).resolve().parents[1]
 KEY = "pre-drain-key"
 
 
-@pytest.fixture
-def bridge(monkeypatch: pytest.MonkeyPatch):
+def _load_agy_server(name: str, monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setenv("AGY_BRIDGE_KEY", KEY)
     monkeypatch.setenv("BRIDGE_DRAIN_CLOSE_LISTENER_EARLY_ENABLED", "true")
     monkeypatch.setattr(sys, "path", list(sys.path))
-    spec = importlib.util.spec_from_file_location("agy_pre_drain_under_test", REPO / "bridges" / "agy-bridge" / "server.py")
+    spec = importlib.util.spec_from_file_location(name, REPO / "bridges" / "agy-bridge" / "server.py")
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def bridge(monkeypatch: pytest.MonkeyPatch):
+    module = _load_agy_server("agy_pre_drain_under_test", monkeypatch)
     life = module._LIFECYCLE
     held = {"n": 1}
     monkeypatch.setattr(life, "active_procs", lambda: held["n"])
@@ -251,14 +256,7 @@ def test_without_exact_paths_v1_drain_is_rejected_while_draining(tmp_path: Path)
 
 
 def test_serve_forever_pre_drain_stays_alive_until_sigterm(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AGY_BRIDGE_KEY", KEY)
-    monkeypatch.setenv("BRIDGE_DRAIN_CLOSE_LISTENER_EARLY_ENABLED", "true")
-    monkeypatch.setattr(sys, "path", list(sys.path))
-    spec = importlib.util.spec_from_file_location("agy_pre_drain_serve_under_test", REPO / "bridges" / "agy-bridge" / "server.py")
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, module)
-    spec.loader.exec_module(module)
+    module = _load_agy_server("agy_pre_drain_serve_under_test", monkeypatch)
     life = module._LIFECYCLE
     held = {"n": 1}
     monkeypatch.setattr(life, "active_procs", lambda: held["n"])
@@ -296,4 +294,5 @@ def test_serve_forever_pre_drain_stays_alive_until_sigterm(monkeypatch: pytest.M
             life.handle_signal(signal.SIGTERM)
             httpd.shutdown()
             thread.join(5)
+        httpd.server_close()
         life.reset()

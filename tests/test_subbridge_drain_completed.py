@@ -25,6 +25,7 @@ if str(ROOT) not in sys.path:
 import core.proc_groups as pg  # noqa: E402
 from core.drain_policy import DEFAULT_RETRY_AFTER_S, resolve_retry_after_s  # noqa: E402
 from core.lifecycle import DrainState  # noqa: E402
+from core import subbridge_drain_control as drain_control  # noqa: E402
 from core.subbridge_config import SubbridgeDrainConfig  # noqa: E402
 from core.subbridge_lifecycle import SubbridgeHooks, SubbridgeLifecycle  # noqa: E402
 
@@ -529,15 +530,15 @@ def test_watch_http_pre_drain_with_mid_drain_sigterm_shuts_down_once(tmp_path: P
     thread.start()
     try:
         assert life.trigger_async_drain(server) is True
+        assert life.drain_entered.wait(5)
         life.handle_signal(signal.SIGTERM)
-        time.sleep(0.03)
         assert server.shutdown_calls == 0 and thread.is_alive()
         active[0] = 0
         thread.join(5)
         assert not thread.is_alive() and rc == [0]
         assert life.drain_completed.is_set() and server.shutdown_calls == 1
         life.reset()
-        assert life._shutdown_called is False
+        assert life.shutdown_succeeded is False
         second = FakeServer()
         life.run_drain_once(second)
         assert second.shutdown_calls == 1
@@ -547,6 +548,118 @@ def test_watch_http_pre_drain_with_mid_drain_sigterm_shuts_down_once(tmp_path: P
         thread.join(3)
         life.reset()
         pg.reset_proc_groups()
+
+
+def test_stale_watch_after_reset_skips_shutdown_and_preserves_new_epoch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-008: устаревший `_watch`, остановленный перед `shutdown_server_once`, после `reset()` не гасит сервер."""
+    life = make_serve_life(tmp_path, active_procs_fn=lambda: 0)
+    first = FakeServer()
+    at_shutdown, proceed = threading.Event(), threading.Event()
+    real_shutdown = drain_control.shutdown_server_once
+
+    def gated_shutdown(lc: Any, target: Any, expected_gen: int | None = None) -> bool:
+        if target is first:
+            at_shutdown.set()
+            assert proceed.wait(5)
+        return real_shutdown(lc, target, expected_gen=expected_gen)
+
+    monkeypatch.setattr(drain_control, "shutdown_server_once", gated_shutdown)
+    old_watch = threading.Thread(target=life._watch, args=(first,), daemon=True)
+    old_watch.start()
+    try:
+        assert life.trigger_async_drain(first) is True
+        assert life.drain_completed.wait(5)
+        life.handle_signal(signal.SIGTERM)
+        assert at_shutdown.wait(5)
+        life.reset()
+        proceed.set()
+        old_watch.join(5)
+        assert not old_watch.is_alive()
+        assert first.shutdown_calls == 0 and life.shutdown_succeeded is False
+        second = FakeServer()
+        life.run_drain_once(second)
+        assert second.shutdown_calls == 1 and life.shutdown_succeeded is True
+    finally:
+        proceed.set()
+        old_watch.join(3)
+        life.reset()
+        pg.reset_proc_groups()
+
+
+def test_shutdown_server_once_retries_after_error_and_logs_deferred_shutdown(tmp_path: Path) -> None:
+    """F-002/F-006: ошибка `target.shutdown()` допускает повторный вызов; deferred shutdown логируется."""
+    logs: list[str] = []
+    life = make_serve_life(tmp_path, active_procs_fn=lambda: 0, log_fn=logs.append)
+    calls = [0]
+
+    class FlakyServer:
+        def shutdown(self) -> None:
+            calls[0] += 1
+            if calls[0] == 1:
+                raise RuntimeError("boom")
+
+    flaky = FlakyServer()
+    try:
+        assert drain_control.shutdown_server_once(life, flaky) is False
+        assert life.shutdown_succeeded is False and calls == [1]
+        assert "drain_shutdown_error err=RuntimeError" in logs
+        assert drain_control.shutdown_server_once(life, flaky) is True
+        assert life.shutdown_succeeded is True and calls == [2]
+        assert drain_control.shutdown_server_once(life, flaky) is True
+        assert calls == [2]
+        life.reset()
+        logs.clear()
+        server = FakeServer()
+        watcher = threading.Thread(target=life._watch, args=(server,), daemon=True)
+        watcher.start()
+        assert life.trigger_async_drain(server) is True
+        assert life.drain_completed.wait(5)
+        assert server.shutdown_calls == 0
+        life.handle_signal(signal.SIGTERM)
+        watcher.join(5)
+        assert not watcher.is_alive() and server.shutdown_calls == 1
+        assert f"drain_deferred_shutdown sig={int(signal.SIGTERM)} ok=1" in logs
+    finally:
+        life.reset()
+        pg.reset_proc_groups()
+
+
+def test_concurrent_async_drain_and_shutdown_request_run_once(tmp_path: Path) -> None:
+    """F-004/F-007: одновременные `trigger_async_drain` и сигнал под `watch_lifecycle` -> 1 drain / 1 shutdown."""
+    for _ in range(10):
+        rec = Recorder()
+        cfg = SubbridgeDrainConfig(drain_timeout_s=2.0, poll_interval_s=0.002)
+        life = SubbridgeLifecycle(cfg, SubbridgeHooks(active_procs_fn=lambda: 0, log_fn=rec), workspace=tmp_path)
+        rec.life = life
+        server = FakeServer()
+        watcher = threading.Thread(target=drain_control.watch_lifecycle, args=(life, server), daemon=True)
+        watcher.start()
+        barrier = threading.Barrier(2)
+
+        def do_trigger() -> None:
+            barrier.wait(5)
+            life.trigger_async_drain(server)
+
+        def do_signal() -> None:
+            barrier.wait(5)
+            life.handle_signal(signal.SIGTERM)
+
+        t1 = threading.Thread(target=do_trigger, daemon=True)
+        t2 = threading.Thread(target=do_signal, daemon=True)
+        try:
+            t1.start()
+            t2.start()
+            t1.join(5)
+            t2.join(5)
+            watcher.join(5)
+            assert not watcher.is_alive()
+            assert life.drain_completed.wait(5)
+            assert len(rec.completed()) == 1 and server.shutdown_calls == 1
+        finally:
+            life.reset()
+            pg.reset_proc_groups()
 
 
 def test_lifecycle_module_limits_card() -> None:
