@@ -761,7 +761,10 @@ def _get_published_models() -> dict[str, tuple[Any, Any]]:
             a = getattr(m, "adapter", None)
         mid = getattr(m, "id", None) or (m.get("id") if isinstance(m, dict) else None)
         if mid and mid not in published:
-            published[mid] = (a, m)
+            # Модель может рекламироваться и резервным адаптером; владельца берём из маршрутизации.
+            resolver = getattr(BACKENDS, "adapter_for_model", None)
+            owner = resolver(mid) if callable(resolver) else None
+            published[mid] = (owner if owner is not None else a, m)
     return published
 
 

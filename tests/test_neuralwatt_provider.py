@@ -95,6 +95,7 @@ def test_deepseek_public_card_advertises_384000_and_max_without_internal_gate() 
     assert "deepseek-v4.1-flash" not in server.INTERNAL_MODEL_IDS
     assert "deepseek-v4.1-flash-free" in server.INTERNAL_MODEL_IDS
     card = next(c for c in server._build_models_list() if c["id"] == "deepseek-v4.1-flash")
+    assert card["owned_by"] == "opencode-go"
     assert card["max_output_tokens"] == 384000
     fields = server.resolve_model_effort_fields("deepseek-v4.1-flash", server._effort_specs())
     assert fields is not None
