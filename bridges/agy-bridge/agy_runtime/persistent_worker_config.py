@@ -12,6 +12,7 @@ from pathlib import Path
 from core.stdio_resident.process_io import ResidentProcessHandle
 from core.stdio_resident.process_pool import ResidentProcessPool
 
+from .auth_generation import auth_generation_token
 from .docker_slot_runtime import active_docker_slot_sig
 from .long_session_config import (
     classify_cloud_mode,
@@ -56,6 +57,8 @@ def compute_env_digest(
         raw = f"{raw}|net={classify_cloud_mode(launch_env)}"
     if policy_segment:
         raw = f"{raw}|pol={policy_segment}"
+    if auth_tok := auth_generation_token(clean_home):
+        raw = f"{raw}|auth={auth_tok}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 

@@ -15,6 +15,7 @@ from core.quarantine_v2_format import (
     retry_after_header_seconds,
 )
 from core.request_id import current_request_id
+from core.sq_interactive_policy import try_allow_interactive
 from core.sq_route_gate import aggregate_route_allowed
 
 if TYPE_CHECKING:
@@ -72,6 +73,8 @@ def _internal_allowed(route: PostRoute, requested_id: str) -> bool:
 
 
 def _penalty_allowed(route: PostRoute, requested_id: str) -> bool:
+    if try_allow_interactive(route, "penalty"):
+        return True
     sq_allowed = aggregate_route_allowed(route, requested_id)
     if sq_allowed is not None:
         return sq_allowed
