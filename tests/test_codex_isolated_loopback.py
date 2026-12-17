@@ -48,7 +48,7 @@ _FAKE_CODEX = (
     " elif m=='thread/start': emit({'id':rid,'result':{'thread':{'id':tid},'model':pr.get('model') or 'gpt-6.1-sol'}})\n"
     " elif m=='turn/start':\n"
     "  emit({'id':rid,'result':{'turn':{'id':turn_id,'status':'inProgress'}}})\n"
-    "  if a.mode=='overflow_frame': sys.stdout.write('{\"x\":\"'+'A'*1024+'\"}\\n');sys.stdout.flush();save();break\n"
+    "  if a.mode=='overflow_frame': save();sys.stdout.write('{\"x\":\"'+'A'*1024+'\"}\\n');sys.stdout.flush();break\n"
     "  emit({'method':'item/reasoning/textDelta','params':{'threadId':tid,'turnId':turn_id,'delta':'chk'}})\n"
     "  if a.mode=='tool_event': emit({'method':'item/tool/call','params':{'threadId':tid,'turnId':turn_id,'name':'sh'}});save();break\n"
     "  emit({'method':'item/agentMessage/delta','params':{'threadId':tid,'turnId':turn_id,'delta':'PONG'}})\n"
