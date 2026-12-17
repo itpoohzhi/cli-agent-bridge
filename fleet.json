@@ -1162,15 +1162,6 @@
         "strip_always": []
       }
     },
-    "claude-p-bridge-http": {
-      "kind": "passthrough",
-      "enabled": true,
-      "owned_by": "claude-p-bridge",
-      "max_concurrent": 20,
-      "base_url": "http://127.0.0.1:9881/v1",
-      "api_key_env": "CLAUDE_P_BRIDGE_KEY",
-      "quota_group": "anthropic-claude"
-    },
     "neuralwatt-flex": {
       "kind": "passthrough",
       "enabled": true,
@@ -1956,17 +1947,6 @@
             ]
           },
           {
-            "route_id": "claude-p-bridge-http",
-            "backend": "claude-p-bridge-http",
-            "weight": 0,
-            "priority": 15,
-            "max_tokens": 128000,
-            "input": [
-              "text",
-              "image"
-            ]
-          },
-          {
             "route_id": "opencode-go-claude",
             "backend": "opencode-go-claude",
             "weight": 0,
@@ -2021,17 +2001,6 @@
             "input": [
               "text"
             ]
-          },
-          {
-            "route_id": "claude-p-bridge-http",
-            "backend": "claude-p-bridge-http",
-            "weight": 0,
-            "priority": 15,
-            "max_tokens": 128000,
-            "input": [
-              "text",
-              "image"
-            ]
           }
         ]
       }
@@ -2077,17 +2046,6 @@
             "max_tokens": 128000,
             "input": [
               "text"
-            ]
-          },
-          {
-            "route_id": "claude-p-bridge-http",
-            "backend": "claude-p-bridge-http",
-            "weight": 0,
-            "priority": 15,
-            "max_tokens": 128000,
-            "input": [
-              "text",
-              "image"
             ]
           }
         ]
