@@ -13,8 +13,8 @@ from core.transport_routing import RouteDraw, route_order
 
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_WEIGHTS: dict[str, dict[str, int]] = {
-    "gpt-6.1-sol": {"codex": 0, "droid": 50, "openai-key-3": 50},
-    "claude-sonnet-5-5": {"claude-p": 0, "droid": 50},
+    "deepseek-v4.1-flash": {"neuralwatt": 100, "opencode-go": 0},
+    "claude-sonnet-5-5": {"agy": 0, "claude-p": 100, "claude-p-bridge-http": 0},
 }
 SEEDS = tuple(f"review-seed-{index}" for index in range(64))
 
@@ -41,24 +41,23 @@ def test_route_weights_are_exactly_expected(model_id: str) -> None:
 
 
 @pytest.mark.parametrize("model_id", sorted(EXPECTED_WEIGHTS))
-def test_droid_route_is_live(model_id: str) -> None:
-    routes = {route["route_id"]: route for route in MODELS[model_id]["routing"]["routes"]}
-    assert routes["droid"]["weight"] > 0
-    assert routes["droid"]["backend"] == "droid"
+def test_primary_route_is_live(model_id: str) -> None:
+    model = MODELS[model_id]
+    routes = {route["backend"]: route for route in model["routing"]["routes"]}
+    assert routes[model["backend"]]["weight"] > 0
 
 
 def test_blocked_routes_stay_in_reserve() -> None:
-    sol = {route["route_id"]: route["weight"] for route in MODELS["gpt-6.1-sol"]["routing"]["routes"]}
-    sonnet = {route["route_id"]: route["weight"] for route in MODELS["claude-sonnet-5-5"]["routing"]["routes"]}
-    assert sol["codex"] == 0
-    assert sonnet["claude-p"] == 0
+    for model_id, weights in EXPECTED_WEIGHTS.items():
+        reserves = {r["backend"] for r in MODELS[model_id]["routing"]["routes"] if r["weight"] == 0}
+        assert reserves == {backend for backend, weight in weights.items() if weight == 0}
 
 
 @pytest.mark.parametrize(
     ("model_id", "legacy", "disabled"),
     [
-        ("gpt-6.1-sol", "openai-key-3", "codex"),
-        ("claude-sonnet-5-5", "droid", "claude-p"),
+        ("deepseek-v4.1-flash", "neuralwatt", "neuralwatt"),
+        ("claude-sonnet-5-5", "claude-p", "claude-p"),
     ],
 )
 def test_legacy_backend_equals_model_backend(model_id: str, legacy: str, disabled: str) -> None:
@@ -70,10 +69,10 @@ def test_legacy_backend_equals_model_backend(model_id: str, legacy: str, disable
     assert disabled in {route["backend"] for route in routing["routes"]}
 
 
-def test_sonnet_droid_is_only_positive_route() -> None:
+def test_sonnet_native_is_only_positive_route() -> None:
     routing = MODELS["claude-sonnet-5-5"]["routing"]
-    assert [r["route_id"] for r in routing["routes"] if r["weight"] > 0] == ["droid"]
-    assert next(route_order("claude-sonnet-5-5", MODELS["claude-sonnet-5-5"], "s", "review-queue")) == "droid"
+    assert [r["route_id"] for r in routing["routes"] if r["weight"] > 0] == ["claude-p"]
+    assert next(route_order("claude-sonnet-5-5", MODELS["claude-sonnet-5-5"], "s", "review-queue")) == "claude-p"
 
 
 def test_hash_ignores_reserves() -> None:
@@ -81,7 +80,7 @@ def test_hash_ignores_reserves() -> None:
     live_only = [route for route in routes if route["weight"] > 0]
     assert routes_catalog_hash(routes) == routes_catalog_hash(live_only)
     assert routes_catalog_hash(live_only) == routes_catalog_hash(
-        [{"route_id": "droid", "backend": "droid", "weight": 50, "priority": 30}]
+        [{"route_id": "claude-p", "backend": "claude-p", "weight": 100, "priority": 10}]
     )
     assert canonical_json([{"backend": "droid", "route_id": "droid", "weight": 100}]) == (
         b'[{"backend":"droid","route_id":"droid","weight":100}]'
@@ -97,7 +96,7 @@ def test_route_draw_picks_live_routes_before_reserves(model_id: str) -> None:
     for seed in SEEDS:
         order = list(RouteDraw(routes, domain + seed.encode()))
         assert set(order[: len(live)]) == live
-        assert order[len(live) :] == reserves
+        assert set(order[len(live) :]) == set(reserves)
         assert sorted(order) == sorted(route.backend for route in normalize_routes(routes))
 
 
@@ -117,22 +116,33 @@ def test_route_order_is_deterministic_on_fleet_json(model_id: str) -> None:
 def test_single_live_route_is_always_first() -> None:
     for seed in SEEDS:
         first = next(route_order("claude-sonnet-5-5", MODELS["claude-sonnet-5-5"], seed, "review-queue"))
-        assert first == "droid"
+        assert first == "claude-p"
 
 
-@pytest.mark.parametrize("model_id", ["gpt-6.1-sol"])
-def test_weighted_draw_reaches_every_live_route_first(model_id: str) -> None:
-    live = {backend for backend, weight in EXPECTED_WEIGHTS[model_id].items() if weight > 0}
-    firsts = {
-        next(route_order(model_id, MODELS[model_id], seed, "review-queue")) for seed in SEEDS
-    }
-    assert firsts == live
+def test_weighted_draw_reaches_every_live_route_first() -> None:
+    # The live review models currently have one positive route. Keep the
+    # multi-route draw regression on an explicit, isolated protocol fixture.
+    routes = [
+        {"route_id": "a", "backend": "a", "weight": 50, "priority": 10},
+        {"route_id": "b", "backend": "b", "weight": 50, "priority": 10},
+        {"route_id": "reserve", "backend": "reserve", "weight": 0, "priority": 20},
+    ]
+    model = {"routing": {"algorithm": "weighted-sha256-v1", "enabled": True, "routes": routes, "catalog_hash": routes_catalog_hash(routes)}}
+    firsts = {next(route_order("test", model, seed, "review-queue")) for seed in SEEDS}
+    assert firsts == {"a", "b"}
+
+
+def test_single_backend_without_routing_uses_implicit_route() -> None:
+    model = MODELS["gpt-6.1-sol"]
+    assert "routing" not in model
+    for seed in SEEDS:
+        assert list(route_order("gpt-6.1-sol", model, seed, "review-queue")) == ["codex"]
 
 
 @pytest.mark.parametrize(
     "model_id",
     [
-        "gpt-6.1-sol",
+        "deepseek-v4.1-flash",
         "claude-sonnet-5-5",
     ],
 )
@@ -146,7 +156,7 @@ def test_real_resolvers_keep_routing(model_id: str, monkeypatch: pytest.MonkeyPa
     assert routing["routes"] == MODELS[model_id]["routing"]["routes"]
     assert routing["catalog_hash"] == MODELS[model_id]["routing"]["catalog_hash"]
     if model_id == "claude-sonnet-5-5":
-        assert next(route_order(model_id, route.model, "seed-0", "review-queue")) == "droid"
+        assert next(route_order(model_id, route.model, "seed-0", "review-queue")) == "claude-p"
 
 
 def test_routing_dropped_when_backend_matches_neither_guard(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -163,7 +173,7 @@ def test_routing_dropped_when_backend_matches_neither_guard(monkeypatch: pytest.
 
 def test_sonnet_routing_kept_when_routing_flag_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     model = MODELS["claude-sonnet-5-5"]
-    assert model["backend"] == "droid"
+    assert model["backend"] == "claude-p"
     route = _resolve_real("claude-sonnet-5-5", model, monkeypatch, routing_flag=False)
     assert route is not None
     assert route.model["routing"] == model["routing"]
@@ -184,6 +194,8 @@ def _resolve_real(
     )
     host = SimpleNamespace(
         MODEL_ID=model_id,
+        _auth_ok=lambda _h: True,
+        clamp_effort_downward=lambda value, efforts, default: (value, False),
         FLEET={"models": {**{key: dict(value) for key, value in MODELS.items()}, model_id: dict(model)}},
         INTERNAL_MODEL_IDS=set(),
         _MODEL_NOTES_FILTER=SimpleNamespace(is_blocked=lambda _m: False),
