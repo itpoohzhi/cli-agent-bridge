@@ -260,12 +260,13 @@ from core.agy_capacity_guard import (  # noqa: E402
     summarize_capacity_text,
 )
 from agy_runtime.chat_key_policy import resolve_agy_chat_key  # noqa: E402
-from agy_runtime.effort_reject_fallback import record_effort_rejection, should_fallback_effortless  # noqa: E402
+from agy_runtime.effort_reject_fallback import build_effort_telemetry as _eff_tel, record_effort_rejection, should_fallback_effortless  # noqa: E402
 from core.session_continuity import ContinuityConfig, ContinuityIndex  # noqa: E402
 from core.prompt_truncation_notice import HISTORY_PRUNED_MARKER, MIDDLE_PRUNED_MARKER, NoticePolicy, with_truncation_notice  # noqa: E402
 from core.cli_rejection import is_deterministic_cli_rejection  # noqa: E402
 from core.effortless_policy import effort_cli_args  # noqa: E402
 from core.proc_groups import spawn_registered  # noqa: E402
+from core import subbridge_drain_control as drain_control  # noqa: E402
 from core.subbridge_lifecycle import SubbridgeHooks, SubbridgeLifecycle  # noqa: E402
 from core.stream_interruption_recovery import (  # noqa: E402
     InterruptionTailState,
@@ -3202,8 +3203,11 @@ _LIFECYCLE = SubbridgeLifecycle(
         procs_fn=lambda: list(_active.copy().values()),
         cleanup_fn=_lifecycle_cleanup,
         log_fn=_log,
+        on_drain_start_fn=_PERSISTENT_POOL.stop_replenish,
     ),
     workspace=WORKSPACE,
+    config_path=DYNAMIC_CONFIG_PATH,
+    admission_exempt_exact_paths=("/v1/drain",),
 )
 
 
@@ -5852,7 +5856,7 @@ class Run:
             self._tail.drain_deadline = started + min(budget_s, DRAIN_WINDOW_S)
         self._proc_done.set()
         thread = self._tail.thread
-        if thread is not threading.current_thread():
+        if thread is not None and thread is not threading.current_thread() and not (isinstance(thread, threading.Thread) and thread.ident is None):
             thread.join(timeout=max(0.0, join_budget - (time.monotonic() - started)))
         with self._emit_lock:
             self.drain_closed = True
@@ -7179,8 +7183,11 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     time.sleep(_retry_pause_s(attempt))
                     continue
+                _cat_st = ctx.get("catalog_status") if isinstance(ctx.get("catalog_status"), str) else None
                 if not delivered and should_fallback_effortless(
-                    out, str(effort), already_retried=effort_fallback_used, config_path=DYNAMIC_CONFIG_PATH
+                    out, str(effort), already_retried=effort_fallback_used, config_path=DYNAMIC_CONFIG_PATH,
+                    catalog_status=_cat_st, stderr="".join(getattr(run, "err_box", ()) or ()),
+                    catalog_healthy=(lambda: _LIVE_CATALOG_PROBE.get(_catalog_scope(), force=True).status == "ok") if (_cat_st is not None and _live_catalog_preflight_enabled()) else None,
                 ):
                     if ctx.get("hot_resumed"):
                         if isinstance((exp_st := ctx.get("explicit_state")), ExplicitTurnState) and exp_st.handled:
@@ -7191,12 +7198,7 @@ class Handler(BaseHTTPRequestHandler):
                         ctx["hot_resumed"], ctx["conversation_id"] = False, ""
                         ctx["prompt"] = resolve_ctx_prompt(ctx, "full_prompt")
                     record_effort_rejection(str(model), str(effort), catalog_scope=_catalog_scope())
-                    from agy_runtime.effort_reject_fallback import build_effort_telemetry as _eff_tel
-
-                    ctx["effort_telemetry"] = _eff_tel(
-                        str(effort), "off", "effort_reject_fallback",
-                        requested_source=str(ctx.get("effort_source") or ""),
-                    )
+                    ctx["effort_telemetry"] = _eff_tel(str(effort), "off", "effort_reject_fallback", requested_source=str(ctx.get("effort_source") or ""))
                     effort, ctx["effort"], ctx["effort_source"], effort_fallback_used = "off", "off", "effort_reject_fallback", True
                     ctx["cli_effort_override"] = ()
                     _tel = ctx["effort_telemetry"]
@@ -7414,6 +7416,9 @@ class Handler(BaseHTTPRequestHandler):
                 },
             )
             return
+        if path == "/v1/drain":
+            self._send(200, drain_control.management_payload(_LIFECYCLE, self.server))
+            return
         if path in ("/v1/models", "/models"):
             data = []
             order = _catalog_model_order()
@@ -7478,6 +7483,10 @@ class Handler(BaseHTTPRequestHandler):
                     }
                 },
             )
+            return
+        if self.path.split("?", 1)[0] == "/v1/drain":
+            self.close_connection = True
+            self._send(200, drain_control.management_payload(_LIFECYCLE, self.server, start=True))
             return
         if self.headers.get_all("Transfer-Encoding") is not None:
             self._reject(400, "invalid_request", "Transfer-Encoding is not supported")
@@ -7863,6 +7872,7 @@ class Handler(BaseHTTPRequestHandler):
                 "effort": effort,
                 "effort_source": effort_source,
                 "cli_effort_override": preflight_adm.cli_effort_args if preflight_adm is not None else None,
+                "catalog_status": preflight_adm.catalog_status if preflight_adm is not None else None,
                 "effort_telemetry": _effort_cap.ingress_telemetry(req.get("reasoning_effort"), FLEET["models"][model_id], effort, effort_source),
                 "extra_env": extra_env,
                 "prompt": prompt,
@@ -8138,6 +8148,25 @@ class Server(ThreadingHTTPServer):
         self._conn_sem = threading.BoundedSemaphore(
             int(FLEET["admission"]["max_http_connections"])
         )
+        self._listener_close_lock = threading.Lock()
+        self._listener_closed = False
+
+    def graceful_close_listener(self) -> None:
+        """Идемпотентно закрывает только listener, сохраняя принятые соединения."""
+        with self._listener_close_lock:
+            if self._listener_closed:
+                return
+            try:
+                # Linux: close() не будит accept/poll в serve_forever и порт остаётся в backlog;
+                # shutdown слушающего сокета гарантирует отказ новых connect(). На macOS даёт ENOTCONN.
+                self.socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                self.socket.close()
+            except OSError:
+                pass
+            self._listener_closed = True
 
     def _send_raw_503(self, request: socket.socket) -> None:
         body = json.dumps(

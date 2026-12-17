@@ -7,7 +7,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from threading import RLock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from core.sq_cache_lock import LockedCacheMirror
 from core.sq_cache_projection import CoalescingCacheProjector
@@ -22,11 +22,14 @@ from core.sq_runtime_effects import RuntimeEffects
 from core.sq_runtime_lifecycle import RuntimeLifecycle
 from core.sq_scheduler import ProbeLease, ProbeScheduler
 from core.sq_single_route_gate import SingleRouteProbeGate
+from core.sq_storage import build_storage_binding
 from core.sq_transition import EventKind, TransitionEvent
 from core.sq_types import Decision, Effect, EffectKind, HealthState, Outcome, PairKey
 
 if TYPE_CHECKING:
     from core.sq_probe_wiring import ProbeRegistryWiring
+
+SUCCESS_HOOKS: list[Callable[[str], None]] = []  # подписчики TRAFFIC_SUCCESS (model_id)
 
 def _now(now_s: float | None) -> float:
     return time.time() if now_s is None else now_s
@@ -42,16 +45,13 @@ class SlidingQuarantineRuntime:
         self._config, self.epoch_owner, self._lock = self.config_adapter.current(), EpochOwner(), RLock()
         self.owner = PairHealthOwner(self._config, self.epoch_owner.epoch)
         self.scheduler, self._scheduler_config = ProbeScheduler(self._config), self._config
-        self.dispatcher, self._explicit_cache_path = dispatcher or ProbeDispatcher(), cache_path
-        path = Path(cache_path or os.environ.get("BRIDGE_QUOTA_CACHE_PATH") or
-                    os.path.expanduser("~/.cache/cli-agent-bridge/sq-quota.json"))
+        self.dispatcher, self._explicit_cache_path, self._explicit_checkpoint_path = dispatcher or ProbeDispatcher(), cache_path, checkpoint_path
+        path = Path(cache_path or os.environ.get("BRIDGE_QUOTA_CACHE_PATH") or os.path.expanduser("~/.cache/cli-agent-bridge/sq-quota.json"))
         self._mirror = LockedCacheMirror(path, self._config.max_pairs)
-        self._checkpoint_path = Path(checkpoint_path or os.environ.get(
-            "BRIDGE_SQ_CHECKPOINT_PATH", f"{path}.sq-checkpoint"))
+        self._checkpoint_path = Path(checkpoint_path or os.environ.get("BRIDGE_SQ_CHECKPOINT_PATH", f"{path}.sq-checkpoint"))
         self.checkpoint = HealthCheckpointStore(self._checkpoint_path, config=self._config)
         self.projector, self.single_route_gate = CoalescingCacheProjector(), SingleRouteProbeGate()
-        self.effects = RuntimeEffects(self.owner, self.epoch_owner, self.checkpoint,
-                                      self.projector, self.mirror, self._checkpoint_path, self._config)
+        self.effects = RuntimeEffects(self.owner, self.epoch_owner, self.checkpoint, self.projector, self.mirror, self._checkpoint_path, self._config)
         self._transports: dict[str, str] = {kind.value: kind.value for kind in BackendKind}
         self._started = self._stopped = self._ticking = self._restored = False
         self.wiring: ProbeRegistryWiring | None = None
@@ -85,10 +85,17 @@ class SlidingQuarantineRuntime:
 
     @mirror.setter
     def mirror(self, mirror: LockedCacheMirror) -> None:
-        if self._explicit_cache_path is not None:
-            mirror.cache_path = self._explicit_cache_path
-        self._mirror = self.effects.mirror = mirror
-        self.effects.update_config(self._config)
+        self.bind_storage(mirror)
+
+    def bind_storage(self, mirror: LockedCacheMirror, mirror_path: str | Path | None = None) -> None:
+        """Rebind mirror+checkpoint+effects atomically; call before start()."""
+        with self._lock:
+            mirror_path = self._explicit_cache_path if self._explicit_cache_path is not None else mirror_path
+            if mirror_path is not None:
+                mirror.cache_path = mirror_path
+            binding = build_storage_binding(mirror, mirror_path=mirror_path, explicit_checkpoint_path=self._explicit_checkpoint_path, fallback_checkpoint_path=self._checkpoint_path, config=self._config)
+            self._mirror, self._checkpoint_path, self.checkpoint = binding.mirror, binding.checkpoint_path, binding.checkpoint
+            self.effects.bind_storage(binding)
 
     def _apply_config(self, now: float) -> None:
         if (config := self.config_adapter.current()) == self._config:
@@ -152,6 +159,10 @@ class SlidingQuarantineRuntime:
             kind = EventKind.TRAFFIC_SUCCESS if outcome is Outcome.SUCCESS else EventKind.TRAFFIC_FAILURE
             event = TransitionEvent(kind, now, self.epoch_owner.epoch, outcome, retry_after_s)
             self._effects(self.owner.apply_event(pair, event)[1], now)
+        # Released self._lock above first: record_interactive_success takes its own
+        # lock (_LIMITER._lock) and must never nest under the runtime lock.
+        for hook in SUCCESS_HOOKS if outcome is Outcome.SUCCESS else ():
+            hook(pair.model_id)  # вне self._lock: хуки берут собственные локи
 
     def tick(self, now_s: float | None = None) -> int:
         """Reconcile time and dispatch one serialized, bounded probe wave."""
@@ -272,7 +283,6 @@ class SlidingQuarantineRuntime:
     def stop(self, now_s: float | None = None) -> None:
         """Cancel and fence probes before joining the lifecycle worker."""
         self.lifecycle.stop(now_s)
-
 _runtime: SlidingQuarantineRuntime | None = None
 _RUNTIME_LOCK = RLock()
 

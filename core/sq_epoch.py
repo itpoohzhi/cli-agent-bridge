@@ -68,6 +68,14 @@ class EpochOwner:
             self._epoch += 1
             return EpochStamp(self._boot_id, self._epoch)
 
+    def sync_epoch(self, epoch: int) -> EpochStamp:
+        """Adopt a reconciled epoch without changing boot_id; never decrements."""
+        with self._lock:
+            if type(epoch) is not int or epoch < self._epoch:
+                raise ValueError("epoch: требуется целое число не меньше текущей эпохи")
+            self._epoch = epoch
+            return EpochStamp(self._boot_id, self._epoch)
+
     def is_current(self, epoch: int, boot_id: str | None = None) -> bool:
         """Сверяет эпоху и, если передана, загрузку в одной критической секции."""
         with self._lock:

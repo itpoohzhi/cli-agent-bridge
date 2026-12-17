@@ -1,7 +1,7 @@
 {
-  "compiled_at": "2026-12-16T00:12:11+0300",
+  "compiled_at": "2026-12-17T01:39:19+0300",
   "compiler_version": 1,
-  "fleet_sha256": "ffbf411d995dd03dd69dcdc3669ca696d8d4a33b409994a289a6244184d07f5a",
+  "fleet_sha256": "fd982b9bcfa8a33b4c9fa9cd7465a188b8b39008b9e0861c6feb3788b582f5c7",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
@@ -22,7 +22,7 @@
       "muse.yaml": "c987867b4126e807cce5cbff7ca76bd7ac6de21a3afe47925498fe91bbb4b155",
       "neuralwatt-flex.yaml": "fc6264b9ff09069f9f9936d2bd364cf313ab5a992562ac048684b55bd692112d",
       "neuralwatt-speed.yaml": "2f9606892d6cd4f4a39ed725cf426fbca6fcf4ed2d4731c4ca47ba2a6e6d4453",
-      "neuralwatt.yaml": "0f628bc9ef8995f4eb18641c5ccc366c79b83eb9478c8508c09d68513156ece3",
+      "neuralwatt.yaml": "c2bad55cc0a3b46f4490ce90bc7ed1260c91ea54588373a0562e6dae13fd1526",
       "openai-key-2.yaml": "1478a3b76bf106fe3ba224f4a29302eadd142aa81de628d465b9b9cdb71e78d6",
       "openai-key-3.yaml": "5861a72e452d86474e6602475d4b33ed5519a87e1a1f86f7b3acd958f7a8b752",
       "opencode-go-claude.yaml": "fa48fa26157814cb2b74157368e34c0e1635b982bdea1bc10dd8a1d5852340c1",
@@ -37,7 +37,7 @@
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "19cc19c6780e9ecb280f1e95912b3ddccd5c38cca803dd0fc77dce838e813e8c"
+    "manifests_sha256": "5f1e4c4ee9155189cb8d29b7856c1cede22b4edeb0ef21639b0a304ba5ddf869"
   },
   "models": {
     "beam-free": {

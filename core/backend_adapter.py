@@ -177,7 +177,7 @@ BACKEND_KEYS = frozenset(
         "proxy_port", "idle_timeout_s", "safety_cap_s", "base_url", "api_key_env", "api_key",
         "options", "api_key_ref", "headers_from_json", "per_request_headers", "default_body_extra",
         "failover_statuses", "failover_error_types", "failover_message_markers", "failover_pool",
-        "failover_pool_label", "params", "trusted_tool_sanitizer",
+        "failover_pool_label", "quota_failover_opt_in", "params", "trusted_tool_sanitizer",
     }
 )
 # Необязательные upstream-параметры raw-HTTP шва (только виды с `base_url`): откуда брать ключ и
@@ -186,7 +186,7 @@ UPSTREAM_PARAM_KEYS = frozenset(
     {
         "api_key_ref", "headers_from_json", "per_request_headers", "default_body_extra",
         "failover_statuses", "failover_error_types", "failover_message_markers",
-        "failover_pool", "failover_pool_label",
+        "failover_pool", "failover_pool_label", "quota_failover_opt_in",
     }
 )
 TECHNICAL_REF_KEYS = frozenset({"version", "binary_path", "binary_sha256"})
@@ -260,10 +260,13 @@ def upstream_params_error(entry: Mapping[str, Any]) -> str:
         value = entry.get(key)
         if value is not None and (not isinstance(value, str) or not value):
             return f"backend_{key}_invalid"
+    quota_opt_in = entry.get("quota_failover_opt_in")
+    if quota_opt_in is not None and type(quota_opt_in) is not bool:
+        return "backend_quota_failover_opt_in_invalid"
     if statuses is None and any(
         entry.get(key) is not None
         for key in ("failover_error_types", "failover_message_markers",
-                    "failover_pool", "failover_pool_label")
+                    "failover_pool", "failover_pool_label", "quota_failover_opt_in")
     ):
         # Тот же инвариант, что в манифесте: детали failover без статусов мертвы.
         return "backend_failover_statuses_invalid"

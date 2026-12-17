@@ -90,7 +90,7 @@ class AgyStandbyManager:
         self._inflight: set[StandbyProfileKey] = set()
         self._demand: dict[StandbyProfileKey, float] = {}
         self._chat_alias: collections.OrderedDict[str, str] = collections.OrderedDict()
-        self._standby_hits = self._standby_prewarms = 0
+        self._blocked, self._standby_hits, self._standby_prewarms = False, 0, 0
 
     def resolve_alias(self, chat_key: str) -> str:
         with self._lock:
@@ -180,7 +180,7 @@ class AgyStandbyManager:
     ) -> None:
         """Фоновый прогрев standby-слота; спрос профиля продлевает sliding TTL."""
         on, active, ttl_s, cap, init_s = self._policy(cfg)
-        if not active or cap <= 0 or (profile_key.review_profile == "zero-canon" and not on):
+        if self._blocked or not active or cap <= 0 or (profile_key.review_profile == "zero-canon" and not on):
             return
         now = time.monotonic()
         with self._lock:
@@ -199,6 +199,10 @@ class AgyStandbyManager:
                 target=self._run_prewarm, args=(epoch, pool, spec, init_s),
                 name="agy-standby-prewarm", daemon=True,
             ).start()
+
+    def block_prewarm(self) -> None:
+        self._blocked = True  # drain: новых прогревов нет, готовые и in-flight сбрасываются
+        self.clear(drop_aliases=False)
 
     def _stale(self, epoch: int | None) -> bool:
         return epoch is not None and self._epoch != epoch

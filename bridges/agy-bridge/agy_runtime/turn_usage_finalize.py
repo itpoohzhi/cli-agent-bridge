@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from types import MappingProxyType
 from typing import cast
 
@@ -12,6 +13,9 @@ from core.telemetry_bridge_emit import BridgeTelemetryEmitter
 from core.telemetry_spool import bridge_telemetry_enabled, resolve_spool_config
 from core.turn_usage_fsm import StepUsageSnapshot, resolve_turn_usage, should_emit_wire_usage
 from core.usage_wire import CACHE_READ_KEYS, build_wire_usage_idempotent, extract_cache_read_tokens, positive_wire_usage
+
+from .auth_generation import note_turn_outcome
+from .cap_usage_recovery import RecoveredUsageSnapshot, recover_step_usage_snapshot
 
 _AGY_STATE_STATUS: Mapping[str, int] = MappingProxyType(
     {"timeout": 504, "idle_timeout": 504, "capacity_exhausted": 429, "client_gone": 499, "launcher_unavailable": 503}
@@ -22,10 +26,6 @@ _USAGE_KEYS: tuple[str, ...] = (
 )
 _emitter_lock, _emitter_dir = threading.Lock(), ""
 _emitter: BridgeTelemetryEmitter | None = None
-
-
-def _remaining(deadline: float, clock: Callable[[], float]) -> float:
-    return max(0.0, deadline - clock())
 
 
 def ensure_drained_before_usage(
@@ -43,25 +43,24 @@ def ensure_drained_before_usage(
         deadline = clock() + max(0.0, float(drain_max_s))
         drain_fn = getattr(run, "terminal_drain", None)
         if callable(drain_fn):
-            rem = _remaining(deadline, clock)
-            drained = drain_fn(rem)
-            if isinstance(drained, (list, tuple)):
-                if drained:
-                    existing = out.get("retained_events")
-                    buf = list(cast("list[object]", existing)) if isinstance(existing, list) else []
-                    buf.extend(cast("list[object] | tuple[object, ...]", drained))
-                    out["retained_events"] = buf
+            drained = drain_fn(max(0.0, deadline - clock()))
+            if isinstance(drained, (list, tuple)) and drained:
+                existing = out.get("retained_events")
+                buf = list(cast("list[object]", existing)) if isinstance(existing, list) else []
+                buf.extend(cast("list[object] | tuple[object, ...]", drained))
+                out["retained_events"] = buf
         tail = getattr(run, "_tail", None)
         if isinstance(tail, type(None)):
             tail = getattr(run, "tail", None)
         thread = getattr(tail, "thread", None)
         join_fn = getattr(thread, "join", None)
-        rem_join = _remaining(deadline, clock)
-        if all((callable(join_fn), rem_join > 0.0)):
-            if callable(join_fn):
-                _ = join_fn(timeout=rem_join)
+        rem_join = max(0.0, deadline - clock())
+        not_unstarted = not (isinstance(thread, threading.Thread) and thread.ident is None)
+        if callable(join_fn) and rem_join > 0.0 and thread is not threading.current_thread() and not_unstarted:
+            _ = join_fn(timeout=rem_join)
         did_drain = True
-    emit_agy_turn_telemetry(run, out)
+    _ = note_turn_outcome(out, home=str(getattr(run, "clean_home", "") or ""))
+    _ = emit_agy_turn_telemetry(run, out)
     return did_drain
 
 
@@ -174,10 +173,7 @@ def _agy_usage(out: Mapping[str, object]) -> dict[str, object]:
     if not isinstance(raw, Mapping):
         return {"usage_present": False}
     raw_map = cast("Mapping[str, object]", raw)
-    wire_map = cast(
-        "tuple[Mapping[str, object], bool]",
-        build_wire_usage_idempotent(raw_map, input_includes_cache=False),
-    )[0]
+    wire_map = cast("tuple[Mapping[str, object], bool]", build_wire_usage_idempotent(raw_map, input_includes_cache=False))[0]
     return _wire_to_agy_usage(wire_map, present=any(k in raw_map for k in _USAGE_KEYS))
 
 
@@ -226,3 +222,78 @@ def emit_agy_turn_telemetry(run: object, out: Mapping[str, object]) -> bool:
         return bool(_agy_emitter().emit(_build_agy_event(run, out)))
     except Exception:  # noqa: BLE001 - телеметрия никогда не ломает финализацию хода
         return False
+
+
+_Step = tuple[int, int, int | None, int]
+_pos = cast("Callable[[object], dict[str, object] | None]", positive_wire_usage)
+
+
+def _snap_wires(snap: object, min_idx: int) -> list[Mapping[str, object]]:
+    """Wire шагов снимка (steps + last_step_usage) с step_index >= min_idx, новейший первым."""
+    extra = getattr(snap, "steps", None)
+    items = [*(cast("Sequence[object]", extra) if isinstance(extra, (list, tuple)) else ()), getattr(snap, "last_step_usage", None)]
+    steps = (cast("_Step", s) for s in items if isinstance(s, tuple) and len(cast("tuple[object, ...]", s)) == 4)
+    raws = ({"input_tokens": s[1], "output_tokens": s[3], "cache_read_input_tokens": s[2]} for s in sorted((t for t in steps if type(t[0]) is int and t[0] >= min_idx), key=lambda t: t[0], reverse=True))
+    return [cast("Mapping[str, object]", build_wire_usage_idempotent(r, input_includes_cache=False)[0]) for r in raws]
+
+
+def _snapshot_wire(snap: object, base_idx: int) -> dict[str, object] | None:
+    return next(filter(None, map(_pos, _snap_wires(snap, base_idx))), None)
+
+
+def _wire_resolved_usage(handler: object, out_map: Mapping[str, object]) -> dict[str, object] | None:
+    wire, pay_fn = _pos(_resolved_wire(out_map)), getattr(handler, "_usage_payload", None)
+    if wire is not None or not callable(pay_fn):
+        return wire
+    return _pos(pay_fn(out_map.get("usage") or {}, out_map.get("usage_resolved")))
+
+
+def _transcript_wire(tail: object, snap: object, cid: str, base_idx: int) -> dict[str, object] | None:
+    tx_file = getattr(tail, "_transcript_file", None)
+    if not cid or not callable(tx_file):
+        return None
+    rec = recover_step_usage_snapshot(cid, cast("RecoveredUsageSnapshot", snap), select_transcript_fn=lambda _c: tx_file(), min_step_index=base_idx)
+    return _snapshot_wire(rec, base_idx)
+
+
+def _carry_forward(snap: object, out_map: Mapping[str, object]) -> dict[str, object] | None:
+    """Нижняя оценка: последний положительный prompt (шаг снимка без base_idx либо out.usage)."""
+    usage, wires = out_map.get("usage"), _snap_wires(snap, 0)
+    wires += [cast("Mapping[str, object]", build_wire_usage_idempotent(cast("Mapping[str, object]", usage), input_includes_cache=False)[0])] if isinstance(usage, Mapping) else []
+    prompt = next((int(p) for w in wires if isinstance(p := w.get("prompt_tokens"), int) and not isinstance(p, bool) and p > 0), 0)
+    return {"prompt_tokens": prompt, "completion_tokens": 0, "total_tokens": prompt} if prompt else None
+
+
+def _safe_tier[T](fn: Callable[[], T]) -> T | None:
+    try:
+        return fn()
+    except Exception:  # noqa: BLE001 - необязательное восстановление usage не должно срывать graceful-финализацию SSE
+        return None
+
+
+def _fallback_usage(run: object, out_map: Mapping[str, object], cid: str) -> tuple[dict[str, object] | None, str]:
+    getter, tail = getattr(run, "usage_snapshot", None), getattr(run, "_tail", None)
+    snap = _safe_tier(getter) if callable(getter) else None
+    snap = snap if hasattr(snap, "last_step_usage") else RecoveredUsageSnapshot()
+    base = getattr(tail, "base_idx", 0) if type(getattr(tail, "base_idx", 0)) is int else 0
+    tiers = (("snapshot", lambda: _snapshot_wire(snap, base)), ("transcript", lambda: _transcript_wire(tail, snap, cid, base)), ("carry_forward", lambda: _carry_forward(snap, out_map)))
+    return next(((u, n) for n, pick in tiers if (u := _safe_tier(pick)) is not None), (None, "omitted"))
+
+
+def _select_terminal_usage(handler: object, out_map: Mapping[str, object], run: object, cid: str) -> tuple[dict[str, object] | None, str]:
+    """Тиры wire_resolved -> snapshot -> transcript -> carry_forward -> omitted; любой сбой доступа к run -> omitted."""
+    if (wire := _safe_tier(lambda: _wire_resolved_usage(handler, out_map))) is not None:
+        return wire, "wire_resolved"
+    return _safe_tier(lambda: _fallback_usage(run or getattr(handler, "_metric_run", None), out_map, cid)) or (None, "omitted")
+
+
+def emit_terminal_chunk(stream: object, finish_reason: str, cid: str, out: Mapping[str, object] | None = None, run: object = None) -> bool:
+    """Финальный finish-чанк graceful-закрытия с tiered-восстановлением положительного usage (F-020)."""
+    handler, hooks = getattr(stream, "handler", None), cast("Sequence[object]", getattr(stream, "hooks", None) or ())
+    out_map: Mapping[str, object] = out if out is not None else (getattr(stream, "ctx", None) or {})
+    usage, tier = _select_terminal_usage(handler, out_map, run, cid)
+    log_fn = hooks[1] if len(hooks) > 1 else None
+    _ = _safe_tier(lambda: (log_fn if callable(log_fn) else logging.getLogger(__name__).info)(f"terminal_usage_source={tier}"))
+    chunk, emit, flush = (cast("Callable[..., object]", getattr(stream, n)) for n in ("chunk", "emit", "flush_compaction_guard"))
+    extras = {**({"conversation_id": cid} if cid else {}), **({"usage": usage} if usage is not None else {})}
+    return bool(flush() and emit(chunk({}, finish_reason, **extras)))

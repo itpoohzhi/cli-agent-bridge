@@ -17,6 +17,7 @@ from agy_runtime.midstream_resilience import _owner_time
 from agy_runtime.stream_delivery_fsm import canonical_trace_key, filter_unemitted_retained, sanitizer_headers
 from agy_runtime.stream_relay import StreamRelay
 from agy_runtime.tool_progress import _ToolProgress
+from .turn_usage_finalize import emit_terminal_chunk
 from core.bridge_response_seam import consume_turn_response_headers
 from core.compaction_output_guard import CompactionOutputGuard
 from core.content_delivery_tracker import ContentDeliveryTracker
@@ -374,9 +375,8 @@ class SseStreamSession:
         if ok:
             cid = str(next(filter(None, (out.get("conversation_id"),)), ""))
             has_calls = any((self.emitted_tool_calls, getattr(self.tool_turn, "calls", None)))
-            configured = str(getattr(decision, "finish_reason", "") or self.hooks[2]())
-            finish_reason = resolve_graceful_finish_reason(configured, has_calls=has_calls)
-            ok = self.flush_compaction_guard() and self.emit(self.chunk({}, finish_reason, conversation_id=cid))
+            finish_reason = resolve_graceful_finish_reason(str(getattr(decision, "finish_reason", "") or self.hooks[2]()), has_calls=has_calls)
+            ok = emit_terminal_chunk(self, finish_reason, cid, out)
         if ok:
             _ = self.emit("data: [DONE]\n\n")
         out.update(state="done", rc=0, err="", graceful_interruption_closed=True, graceful_done=True)
@@ -434,7 +434,7 @@ class SseStreamSession:
             cid = str(next(filter(None, (out.get("conversation_id"),)), ""))
             has_calls = any((self.emitted_tool_calls, getattr(self.tool_turn, "calls", None)))
             finish_reason = resolve_graceful_finish_reason(str(self.hooks[2]()), has_calls=has_calls)
-            ok = self.flush_compaction_guard() and self.emit(self.chunk({}, finish_reason, conversation_id=cid))
+            ok = emit_terminal_chunk(self, finish_reason, cid, out)
         if ok:
             _ = self.emit("data: [DONE]\n\n")
         out["graceful_done"] = True

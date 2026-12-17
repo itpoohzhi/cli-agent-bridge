@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -87,10 +88,25 @@ def _noop(
 def _initial_incomplete_until(
     record: PairHealthRecord, event: TransitionEvent, config: ConfigSnapshot
 ) -> float:
-    """Mark a pair's first traffic event as starting an incomplete window."""
-    if record.version == 0 and record.window_incomplete_until_s <= 0.0:
-        return incomplete_window_until(event.at_s, config)
-    return record.window_incomplete_until_s
+    """Open a fresh incomplete window whenever pre-event history is missing/stale."""
+    if record.state is not HealthState.LIVE:
+        return record.window_incomplete_until_s
+    if config.window_s <= 0.0:
+        return 0.0
+    if (
+        not math.isfinite(event.at_s)
+        or event.at_s < 0.0
+        or not (event.at_s - config.window_s < event.at_s)
+    ):
+        return record.window_incomplete_until_s
+    if record.window_incomplete_until_s > event.at_s:
+        return record.window_incomplete_until_s
+    if record.window_incomplete_until_s > 0.0 and record.window_incomplete_until_s == event.at_s:
+        return 0.0
+    cutoff = event.at_s - config.window_s
+    if any(cutoff < s.at_s <= event.at_s for s in record.samples):
+        return 0.0
+    return incomplete_window_until(event.at_s, config)
 
 def _observe(
     record: PairHealthRecord, event: TransitionEvent, config: ConfigSnapshot

@@ -1,9 +1,10 @@
 """Флаг-фолбэк: одноразовый повтор без --effort при отказе модели (default OFF)."""
 from __future__ import annotations
 
+import re
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -125,12 +126,49 @@ def build_effort_telemetry(
     }
 
 
+_CATALOG_OR_NET_ERR_RE = re.compile(
+    "|".join(
+        (
+            r"fetchavailablemodels\s+failed",
+            r"failed\s+to\s+poll\s+fetchavailablemodels",
+            r"failed\s+to\s+get\s+load\s+code\s+assist",
+            r"failed\s+to\s+get\s+model\s+(?:infos?|config)",
+            r"singleflight\s+refresh\s+failed",
+            r"empty_or_unparseable_catalog",
+            r"route\s+circuit\s+breaker\s+open",
+            r"route_unavailable",
+            r"proxy_unavailable",
+            r"proxy_connect_failed",
+            r"upstream_unreachable",
+            r"tls\s+handshake",
+            r"sslerror",
+            r"connectionreseterror",
+            r"\b(?:http|code|status)\s*[:=]?\s*50[23]\b",
+            r"\b502\s+server\s+error\b",
+            r"\b503\s+service\s+unavailable\b",
+        )
+    ),
+    re.IGNORECASE,
+)
+
+
+def is_catalog_or_network_error(text: object) -> bool:
+    """Pure zero-I/O check for catalog/proxy/network errors masking effort rejection."""
+    if not text:
+        return False
+    raw = text if isinstance(text, str) else str(text)
+    return bool(_CATALOG_OR_NET_ERR_RE.search(raw))
+
+
 def should_fallback_effortless(
     out: Mapping[str, object],
     effort: str,
     *,
     already_retried: bool,
     config_path: Path | None = None,
+    catalog_status: str | None = None,
+    stderr: str = "",
+    catalog_healthy: Callable[[], bool] | None = None,
 ) -> bool:
     """True только для одноразового повтора без --effort при явном отказе модели."""
     if already_retried or str(effort or "").strip().lower() == "off":
@@ -139,7 +177,15 @@ def should_fallback_effortless(
         return False
     if _EFFORT_REJECT_MARKER not in str(out.get("err") or "").lower():
         return False
-    return is_effort_reject_fallback_enabled(config_path)
+    if not is_effort_reject_fallback_enabled(config_path):
+        return False
+    if any(is_catalog_or_network_error(s) for s in (out.get("err"), stderr, out.get("stderr"))):
+        return False
+    if catalog_status is not None and str(catalog_status).strip().lower() != "ok":
+        return False
+    if catalog_healthy is not None and not catalog_healthy():
+        return False
+    return True
 
 
 def preflight_agy_request(

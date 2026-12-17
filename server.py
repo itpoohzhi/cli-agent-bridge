@@ -7615,6 +7615,8 @@ def main() -> None:
     GUARD.check_once()
     GUARD.start()
     REGISTRY.start_reaper()
+    sq_runtime = get_sq_runtime()
+    sq_runtime.bind_storage(LockedCacheMirror(_QUOTA_CB_CACHE.path, sq_runtime.mirror.max_keys))
     start_bridge_tracker(_PENALTY_TRACKER, LIFECYCLE)
     warm_up_muse_usage(sys.modules[__name__])
     _log(f"fleet_sha256={FLEET['sha256']} models={len(FLEET['order'])}")
@@ -7635,10 +7637,6 @@ def main() -> None:
     _log(f"listen {HOST}:{PORT} model={MODEL_ID} max_concurrent={MAX_CONCURRENT} "
          f"queue_timeout={QUEUE_TIMEOUT_S}s timeout={TIMEOUT_S}s keepalive={KEEPALIVE_S}s")
     print(f"[{cli_label('bridge')}] listening on http://{HOST}:{PORT}/v1", flush=True)
-    sq_runtime = get_sq_runtime()
-    if sq_runtime.is_enabled():
-        sq_runtime.mirror = LockedCacheMirror(_QUOTA_CB_CACHE.path, sq_runtime.mirror.max_keys)
-        sq_runtime.start()
     try:
         server.serve_forever()
     finally:

@@ -149,6 +149,26 @@ class HealthCheckpointStore:
         except (OSError, ValueError, TypeError, OverflowError, RecursionError) as error:
             raise CheckpointCorruptError("Невозможно сохранить снимок") from error
 
+    def save_if_owner(
+        self, envelope: CheckpointEnvelope, *, expected_boot_id: str, min_foreign_epoch: int,
+    ) -> bool:
+        """Check the pre-fence owner and save under the same interprocess lock."""
+        try:
+            payload = encode_checkpoint(envelope, self._config)
+            with self._locked():
+                current = self._read()
+                if envelope.boot_id != expected_boot_id:
+                    return False
+                if current is not None and (
+                    (current.boot_id != expected_boot_id and current.epoch >= min_foreign_epoch)
+                    or _stale(envelope, current)
+                ):
+                    return False
+                self._write(payload)
+                return True
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError) as error:
+            raise CheckpointCorruptError("Невозможно сохранить снимок") from error
+
     def _write(self, payload: bytes) -> None:
         """Синхронизирует временный файл и каталог после атомарной замены."""
         temporary: Path | None = None

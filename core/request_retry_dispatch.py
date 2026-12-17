@@ -97,18 +97,31 @@ def _config() -> RetryBudgetConfig:
     )
 
 
+_FAILOVER_STATUS_CODES = frozenset((401, 402, 403, 429))
+_QUOTA_STATUS_CODES = frozenset((429,))
+_PAYMENT_REQUIRED = 402
+
+
+def _is_quota_failover(error_status: int, category: str, *, opt_in: bool) -> bool:
+    """Квотный ли это failover: `429`, категория `QUOTA` или `402` только при явном `quota_failover_opt_in`."""
+    return error_status in _QUOTA_STATUS_CODES or category == 'QUOTA' or (error_status == _PAYMENT_REQUIRED and opt_in)
+
+
 def _key_failover(ports: Any, route: Any, source: str, target: str, error: BaseException) -> bool:
     from core.error_taxonomy import classify_upstream_error
     from core.replay_policy import quota_failover_eligibility
     from core.route_attempts import parse_upstream_error
 
-    if not isinstance(error, RouteRefusal) or error.status_code not in (401, 403, 429):
+    if not isinstance(error, RouteRefusal) or error.status_code not in _FAILOVER_STATUS_CODES:
         return False
     current, next_route = ports._route_failover(route, source), ports._route_failover(route, target)
     if not current.matches(error.status_code, error.response_body):
         return False
+    if error.status_code == _PAYMENT_REQUIRED and not current.quota_failover_opt_in:
+        return False  # явный gate до quota_failover_eligibility
     code, message = parse_upstream_error(error.response_body)
-    if error.status_code == 429 or classify_upstream_error(f'{code} {message}').category == 'QUOTA':
+    category = classify_upstream_error(f'{code} {message}').category
+    if _is_quota_failover(error.status_code, category, opt_in=current.quota_failover_opt_in):
         return quota_failover_eligibility(
             current.quota_group,
             (next_route.quota_group,),
