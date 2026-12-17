@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable, Mapping
 from typing import Any, cast
 
+from agy_runtime.tool_call_limits_policy import DEFAULT_AGY_MAX_TOOL_CALLS
 from core.continuity_anchor_policy import mint_bridge_call_id
 from core.sse_terminal_contract import TerminalReasonCode, terminal_contract_enabled
 from core.runtime_env import synthesize_required_bash_desc_enabled
@@ -89,7 +90,10 @@ def handle_tool_call(
         turn.ok = False
         return
     synth = synthesize_required_bash_desc_enabled()
-    sanitized = sanitize_tool_call(entry, turn._schemas, synthesize_required_description=synth)
+    sanitized = sanitize_tool_call(
+        entry, turn._schemas, synthesize_required_description=synth,
+        max_parallel_calls=max(DEFAULT_AGY_MAX_TOOL_CALLS, turn._max_calls),
+    )
     published = [dict(cast("dict[str, object]", item), index=len(turn.calls) + i) for i, item in enumerate(sanitized)]
     if published:
         _publish_sanitized(turn, published, log_fn)
