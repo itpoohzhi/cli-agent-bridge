@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from core.contract_shadow import ContractViolationError, observe_chat_request
+from core.fallback_route_select import SelectedFallbackRoute, accepts_transport, select_fallback_route
 from core.model_fallback_chain import FallbackCatalog, empty_catalog, load_chains
 from core.passthrough_types import ClientGone, iter_sse_events
 from core.quota_fallback_dispatch import DispatchPorts, DispatchResponse, FallbackDispatcher, Payload
@@ -193,77 +194,76 @@ async def _response(pipe: _Pipe) -> DispatchResponse:
                                 payload=payload if isinstance(payload, dict) else {}, body=bytes(body))
 
 
-def _adapter(host: Any, handler: Any, request: Payload, scope: str | None) -> Any:
-    model = str(request["model"])
-    adapter = host.BACKENDS.adapter_for_model(model)
-    if adapter is None or not callable(getattr(adapter, "handle", None)):
-        raise OSError("fallback candidate has no HTTP transport")
-    owner = host.PROVIDER_SCOPES.get(scope) if scope is not None else None
-    if owner is not None and adapter.owned_by not in ((owner,) if isinstance(owner, str) else owner):
-        raise PermissionError("fallback candidate is outside provider scope")
-    key = getattr(host, "_INTERNAL_SERVICE_KEY", "") or os.environ.get("INTERNAL_SERVICE_KEY", "")
-    if key and model in host.INTERNAL_MODEL_IDS:
-        import hmac
-        if not hmac.compare_digest(handler.headers.get("X-Internal-Service-Key", ""), key):
-            raise PermissionError("fallback candidate is reserved")
-    bypass = handler.headers.get("X-Bypass-Model-Filter") == "1"
-    if (not bypass and host._MODEL_NOTES_FILTER.is_blocked(model)) or host._PENALTY_TRACKER.get_model_status(model)["is_penalized"]:
-        raise OSError("fallback candidate is temporarily blocked")
-    if host._quarantine_denial(model, handler.headers.get("X-Subagent-Id")) is not None:
-        raise PermissionError("fallback candidate is quarantined")
-    return adapter
+def _pos_int(val: Any) -> int | None:
+    return val if isinstance(val, int) and not isinstance(val, bool) and val > 0 else None
+
+def _prepare_candidate(candidate: Payload, selected: SelectedFallbackRoute, handler: Any, host: Any) -> tuple[str, dict[str, Any]]:
+    model, params = str(candidate["model"]), selected.model_entry.get("params")
+    prepared: dict[str, Any] = {**(dict(params) if isinstance(params, Mapping) else {}), **candidate}
+    if key := (handler.headers.get("X-Idempotency-Key") or "").strip():
+        prepared["step_job_id"] = key
+    prepared["model"] = host.resolve_target_model(selected.model_entry, model)
+    if (cap := _pos_int(selected.model_entry.get("max_tokens"))) is not None:
+        for tok in ("max_tokens", "max_completion_tokens"):
+            if (val := _pos_int(prepared.get(tok))) is not None and val > cap:
+                prepared[tok] = cap
+    return model, host._strip_passthrough_env(json.dumps(prepared).encode("utf-8"), prepared)[1]
+
+def _route_transport(selected: SelectedFallbackRoute | None, fn: Callable[..., Any]) -> str | None:
+    tid = getattr(selected.adapter, "id", None) if selected is not None else None
+    return tid if selected is not None and not selected.is_primary and isinstance(tid, str) and tid and accepts_transport(fn) else None
+
+def _mark_success(host: Any, model: str, selected: SelectedFallbackRoute) -> None:
+    mark = getattr(host._PENALTY_TRACKER, "record_start_success", None) or getattr(host._PENALTY_TRACKER, "record_success", None)
+    if callable(mark):
+        tid = _route_transport(selected, mark)
+        mark(model, transport=tid) if tid else mark(model)
+
+async def _write_response(sink: Any, response: DispatchResponse, model: str) -> None:
+    headers = {k: v for k, v in response.headers.items() if k.lower() not in {"content-length", "transfer-encoding", "connection", "content-type"}}
+    if response.stream is None:
+        body = json.dumps(dict(response.payload), ensure_ascii=False).encode("utf-8") if response.status_code < 400 else response.body or json.dumps(dict(response.payload)).encode("utf-8")
+        ctype = next((v for k, v in response.headers.items() if k.lower() == "content-type"), "application/json")
+        sink.start(response.status_code, [*headers.items(), ("Content-Type", ctype), ("Content-Length", str(len(body)))])
+        sink.write(body)
+        return
+    try:
+        sink.start(response.status_code, [*headers.items(), ("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache")])
+        try:
+            async for chunk in response.stream:
+                sink.write(("data: " + json.dumps(dict(chunk), ensure_ascii=False) + "\n\n").encode("utf-8"))
+        except (OSError, ValueError):
+            sink.write(format_stream_error_sse(message="upstream stream failed", model=model).encode("utf-8"))
+            return
+        sink.write(b"data: [DONE]\n\n")
+    finally:
+        await response.stream.aclose()
 
 async def _serve(handler: Any, request: Payload, host: Any, upstream: Callable[..., None], scope: str | None) -> None:
+    routes: dict[str, SelectedFallbackRoute] = {}
     async def send(candidate: Payload, timeout: float | None) -> DispatchResponse:
-        adapter = _adapter(host, handler, candidate, scope)
-        candidate = dict(candidate)
-        request_model = str(candidate["model"])
-        idempotency_key = (handler.headers.get("X-Idempotency-Key") or "").strip()
-        if idempotency_key:
-            candidate["step_job_id"] = idempotency_key
-        candidate["model"] = host.resolve_target_model(host.FLEET["models"][candidate["model"]], candidate["model"])
-        _, candidate = host._strip_passthrough_env(json.dumps(candidate).encode("utf-8"), candidate)
-        loop = asyncio.get_running_loop()
-        pipe = _Pipe(loop, asyncio.Queue(maxsize=adapter.limits.read_queue_max_entries), adapter.limits,
-                     None if timeout is None else loop.time() + timeout)
-        pipe.task = asyncio.create_task(asyncio.to_thread(pipe.run, lambda: upstream(adapter, candidate, pipe)))
+        selected = select_fallback_route(host, handler, candidate, scope)
+        model, prepared = _prepare_candidate(candidate, selected, handler, host)
+        routes[model], adapter, loop = selected, selected.adapter, asyncio.get_running_loop()
+        pipe = _Pipe(loop, asyncio.Queue(maxsize=adapter.limits.read_queue_max_entries), adapter.limits, None if timeout is None else loop.time() + timeout)
+        pipe.task = asyncio.create_task(asyncio.to_thread(pipe.run, lambda: upstream(adapter, prepared, pipe)))
         try:
             response = await _response(pipe)
             if response.stream is None:
                 await pipe.aclose()
             if 200 <= response.status_code < 300:
-                mark = getattr(host._PENALTY_TRACKER, "record_start_success", None) or getattr(
-                    host._PENALTY_TRACKER, "record_success", None)
-                if callable(mark):
-                    mark(str(request_model))
+                _mark_success(host, model, selected)
             return response
         except BaseException:
             await pipe.aclose()
             raise
-    ports = DispatchPorts(send=send, breaker=host._QUOTA_CB_CACHE,
-                          record_start_failure=host._PENALTY_TRACKER.record_start_failure)
+    def record_failure(model: str, reason: str) -> object:
+        fn = host._PENALTY_TRACKER.record_start_failure
+        tid = _route_transport(routes.get(model), fn)
+        return fn(model, reason, transport=tid) if tid else fn(model, reason)
+    ports = DispatchPorts(send=send, breaker=host._QUOTA_CB_CACHE, record_start_failure=record_failure)
     response = await FallbackDispatcher(_catalog(), ports).dispatch(request)
-    headers = {k: v for k, v in response.headers.items()
-               if k.lower() not in {"content-length", "transfer-encoding", "connection", "content-type"}}
-    sink = host._HandlerSink(handler, extra_headers=host._trace_headers(handler._trace))
-    if response.stream is None:
-        body = json.dumps(dict(response.payload), ensure_ascii=False).encode("utf-8") if response.status_code < 400 else response.body or json.dumps(dict(response.payload)).encode("utf-8")
-        content_type = next((v for k, v in response.headers.items() if k.lower() == "content-type"), "application/json")
-        sink.start(response.status_code, [*headers.items(), ("Content-Type", content_type), ("Content-Length", str(len(body)))])
-        sink.write(body)
-        return
-    try:
-        sink.start(response.status_code, [*headers.items(), ("Content-Type", "text/event-stream"),
-                                         ("Cache-Control", "no-cache")])
-        try:
-            async for chunk in response.stream:
-                sink.write(("data: " + json.dumps(dict(chunk), ensure_ascii=False) + "\n\n").encode("utf-8"))
-        except (OSError, ValueError):
-            sink.write(format_stream_error_sse(message="upstream stream failed", model=str(request["model"])).encode("utf-8"))
-            return
-        sink.write(b"data: [DONE]\n\n")
-    finally:
-        await response.stream.aclose()
+    await _write_response(host._HandlerSink(handler, extra_headers=host._trace_headers(handler._trace)), response, str(request["model"]))
 
 def is_alias_request(request: Mapping[str, Any]) -> bool:
     """Возвращает True, если включён fallback-хук и model является алиасом цепочки."""
