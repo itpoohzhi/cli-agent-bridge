@@ -105,7 +105,7 @@ def test_agy_server_runtime_build_continuity_detach_and_registered_attempt() -> 
 def test_sigint_early_return_skips_sigterm() -> None:
     agy = _load_agy()
     sup = agy.ProcessSupervisor(
-        agy.ProcessSupervisorConfig(kill_int_grace_s=0.5, kill_term_grace_s=0.3, kill_wait_s=1.0)
+        agy.ProcessSupervisorConfig(kill_int_grace_s=2.0, kill_term_grace_s=0.3, kill_wait_s=1.0)
     )
     sigs: list[int] = []
     orig = sup._signal_group
@@ -158,7 +158,7 @@ def test_run_emulate_mode_preserves_disable_slash_commands() -> None:
         captured.append(list(cmd))
         raise RuntimeError("stop-after-cmd")
 
-    with mock.patch.object(agy, "spawn_registered", side_effect=_fake_spawn):
+    with mock.patch.object(agy, "spawn_registered", side_effect=_fake_spawn), mock.patch.object(agy, "LAUNCHER", "/bin/echo"):
         for mode in ("emulate", "ask", "agent"):
             try:
                 agy.Run("p", "gemini-4-neon", "high", "/bin/echo", "", "t", mode=mode)

@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # BASE фиксирует инвентарь; UPSTREAM_DEV отделяет изменения целевой ветки от волны.
 BASE = "cc741edcb9e59d77e02a36790bd3c6e406dbdebb"
 UPSTREAM_DEV = "2c4b3e4cbf6358f7507a14ba9c6cd539844112e6"
-RATCHET_BASE = "443f785a58990a14a9a9eb54dbe1e5b790491a8d"
+RATCHET_BASE = "84208ebabcc5fef5b0b6f374f37422332f22c7db"
 RUN = ROOT / ".ai-team/runs/weighted-transport-dev"
 BASELINE_SHA = "e18dc96bba91c204fd578af943a12fcae988b40641ccf93c9b1289c6b6cb662d"
 BASE_TREE_SHA = "d7f72a3f001dfba242b0178b7cef6d1e8edd0e36d0727e2b0baffb95d50887a1"

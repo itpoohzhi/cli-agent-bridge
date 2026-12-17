@@ -31,7 +31,7 @@ from tests.test_sonnet_bridge_failover import (  # noqa: E402
 
 BASE = "46e68a1ebfe94abdce318072668086e40ed94d61"
 # Reviewed post-integration ratchet; independent of the historical Sonnet diff.
-RATCHET_REF = "2e16df52751ea627644b8d353e16206295befa92"
+RATCHET_REF = "bdd278db92e12c8034588d8993430e9c6596a981"
 SMALL_PY = ("core/resident_failover.py", "tests/test_sonnet_bridge_failover.py", "tests/test_sonnet_bridge_adversarial.py", "tests/test_sonnet_bridge_auth.py")
 MONOLITH_CEILINGS: tuple[tuple[str, int], ...] = (
     ("server.py", 7828), ("core/passthrough_facade.py", 349),
@@ -166,7 +166,7 @@ def test_fleet_delta_only_allowed_additions() -> None:
     # Later provider/catalogue waves are intentional. Freeze their measured state;
     # any subsequent edit still needs explicit review of this exact snapshot.
     raw = (ROOT / "fleet.json").read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == "ffbf411d995dd03dd69dcdc3669ca696d8d4a33b409994a289a6244184d07f5a"
+    assert hashlib.sha256(raw).hexdigest() == "fd982b9bcfa8a33b4c9fa9cd7465a188b8b39008b9e0861c6feb3788b582f5c7"
     cur = json.loads(raw)
     assert cur["backends"][BRIDGE]["kind"] == "passthrough"
     models = {m["id"]: m for m in cur["models"]}

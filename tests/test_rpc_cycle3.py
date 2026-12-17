@@ -1015,13 +1015,19 @@ class TestStartup(GuardCase):
 
     _NoServe = NoServe
 
+    @staticmethod
+    def _sq_runtime():
+        runtime = mock.Mock(is_enabled=lambda: False)
+        runtime.mirror.max_keys = 128
+        return runtime
+
     def _run_main(self):
         with (
             mock.patch.object(server, "Server", self._NoServe),
             mock.patch.object(server.signal, "signal"),
             mock.patch.object(server.threading.Thread, "start"),
             mock.patch.object(server.GUARD, "start") as started,
-            mock.patch.object(server, "get_sq_runtime", return_value=mock.Mock(is_enabled=lambda: False)),
+            mock.patch.object(server, "get_sq_runtime", return_value=self._sq_runtime()),
         ):
             server.main()
         return started

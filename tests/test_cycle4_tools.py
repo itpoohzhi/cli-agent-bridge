@@ -561,6 +561,7 @@ class TestRw013ReceiptSchema(unittest.TestCase):
                     env=dict(
                         os.environ,
                         PYTHONDONTWRITEBYTECODE="1",
+                        PYTHONPATH=str(ROOT),
                         FAKE_DROID_DIR=str(hub.base),
                         DROID_DSH_BRIDGE_FLEET=str(ROOT / "fleet.json"),
                     ),

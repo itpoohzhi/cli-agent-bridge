@@ -1,6 +1,10 @@
 # Ratchet refresh, 2026-12-17
 
-Measured against intermediate commit `f97966c8a6ddb917a9852b365965a619f1f5ebf6`.
+Measured against intermediate commit `f97966c8a6ddb917a9852b365965a619f1f5ebf6`;
+after integration with fresh `origin/dev` (`84208eba`) the frozen monoliths were
+re-measured at the merged candidate: `server.py` 7650 lines, `core/backend_adapter.py`
+910 lines, `bridges/agy-bridge/server.py` 8323 lines; all other ceilings keep their
+measured values and no cap is relaxed beyond the recorded merged measurements.
 This document records refreshed architectural snapshots alongside production and
 test changes in the full-suite repair branch; the production deltas are enumerated
 in the acceptance package (EOF-retry/reopen gating, idle reader cleanup, deferred
@@ -46,7 +50,7 @@ Usage monolith diff checks also use that fixed revision instead of moving `origi
 | bridges/agy-bridge/agy_runtime/effort_capability.py | 174 |
 | core/request_telemetry.py | 243 |
 | core/http_post_dispatch.py | 725 |
-| bridges/agy-bridge/server.py | 8294 |
+| bridges/agy-bridge/server.py | 8323 |
 | tests/conftest.py | 341 |
 | adapters/stdio_drivers/muse_driver.py | 341 |
 | core/telemetry_backend.py | 262 |

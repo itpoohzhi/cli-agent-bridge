@@ -3774,6 +3774,7 @@ class L2HarnessTests(unittest.TestCase):
             [sys.executable, "-m", "unittest", "-v",
              f"{Path(__file__).stem}.L2HarnessTests._assert_tc93_resources_and_deadlines"],
             cwd=Path(__file__).parent, capture_output=True, text=True, timeout=170,
+            env={**os.environ, "MALLOC_ARENA_MAX": "2"},
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

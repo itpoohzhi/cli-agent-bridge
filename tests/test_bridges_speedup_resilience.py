@@ -548,6 +548,7 @@ def test_agy_http_reconnect_and_conflict(
     import http.client
 
     monkeypatch.setattr(agy, "AUTH_KEY", "test")
+    monkeypatch.setattr(agy, "LAUNCHER", "/bin/echo")
     monkeypatch.setattr(agy, "_JOB_REGISTRY", agy.JobRegistry())
     entered = threading.Event()
     finish = threading.Event()

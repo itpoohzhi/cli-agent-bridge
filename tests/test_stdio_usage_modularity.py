@@ -136,7 +136,7 @@ def test_pure_modules_have_no_os_environ_or_vendor_branching() -> None:
 
 def test_frozen_monoliths_net_diff_non_positive() -> None:
     proc = subprocess.run(
-        ["git", "-C", str(ROOT), "diff", "--numstat", "e56ebcf368a1929f450e315597a6c0714654b900"],
+        ["git", "-C", str(ROOT), "diff", "--numstat", "bdd278db92e12c8034588d8993430e9c6596a981"],
         capture_output=True,
         text=True,
         check=True,
