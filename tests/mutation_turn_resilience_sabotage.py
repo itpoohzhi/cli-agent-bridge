@@ -42,7 +42,7 @@ def _m(name: str, path: str, old: str, new: str, *killers: str) -> Mutation:
 
 
 MUTATIONS: tuple[Mutation, ...] = (
-    _m("go-phrases-off", "core/transport_failure_contracts.py", '    r":\\s*eof\\b",\n', "", "test_transport_failure_classifier.py", WIRING[0]),
+    _m("go-phrases-off", "core/transport_failure_contracts.py", '    r\':\\s*"?\\s*eof\\b\',\n', "", "test_transport_failure_classifier.py", WIRING[0]),
     _m("fm09-veto-off", "core/transport_failure_classifier.py", '    if hit:\n        return FailureClassification(FailureKind.FATAL, "fatal_veto", hit)\n', "", "test_transport_failure_classifier.py", WIRING[0]),
     _m("keepalive-commit-ban-restored", FACADE, "    relaxed = _flags().keepalive_only_preretry and isinstance(tracker, ContentDeliveryTracker)\n", "    relaxed = False\n", WIRING[1]),
     _m("non-network-relax", FACADE, "    return kind is FailureKind.NETWORK_TRANSIENT or (isinstance(text, str) and is_transient_stream_interruption(text))\n", "    return True\n", WIRING[1]),
@@ -89,6 +89,7 @@ def build_workspace(dst: Path, tests: Sequence[str]) -> None:
     """Скопировать `core/`, мост и нужные тесты в изолированный каталог (без `.git`, кэшей)."""
     skip = shutil.ignore_patterns("__pycache__", "workspace", "*.pyc")
     shutil.copytree(REPO / "core", dst / "core", ignore=skip)
+    shutil.copytree(REPO / "runtime_state", dst / "runtime_state", ignore=skip)
     shutil.copytree(REPO / "bridges" / "agy-bridge", dst / "bridges" / "agy-bridge", ignore=skip)
     (dst / "tests").mkdir()
     for name in {*SUPPORT, *tests}:

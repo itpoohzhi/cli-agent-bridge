@@ -311,7 +311,7 @@ class _RequestRuntime:
             window=request.window, slide=self.slide, headers=request.headers,
             affinity_uuid=self.affinity_info.get("affinity_uuid"),
             affinity_scope=self.affinity_info.get("affinity_scope"),
-            reopen=pick_reopen_fn(self.internal, request.sink, self._reopen_response) if not scoped and getattr(request.sink, "accepts_presend_errors", False) and self.attempt_index < 1 else None,
+            reopen=pick_reopen_fn(self.internal, request.sink, self._reopen_response) if not scoped and self.attempt_index < 1 else None,
         )
 
     def trigger_client_gone(self) -> None:

@@ -139,14 +139,8 @@ def check_catalogue(cat, report):
         report.add("catalogue", ["%s: %s" % (exc.reason, exc.model)])
         return
     ids = [model["id"] for model in cat["models"]]
-    # Класс III — операционный census, не второй структурный валидатор:
-    # частичный proof допустим на старте, но не при публикации image-профилей.
-    for model in cat["models"]:
-        images = model["images"]
-        if images["status"] == "confirmed":
-            proof = images["proof"]
-            if sorted(proof["efforts_proven"]) != sorted(model["efforts"]):
-                errs.append("класс III (efforts_proven != efforts): " + model["id"])
+    # Partial proof is a valid structural catalogue: runtime image capability is
+    # effort-scoped. Full coverage is required separately by --image-census.
     report.add(
         "catalogue", errs, {"models": ids, "schema_version": cat.get("schema_version")}
     )

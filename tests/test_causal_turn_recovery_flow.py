@@ -283,8 +283,7 @@ def test_done_recovery_flag_returns_strict_bools(monkeypatch: pytest.MonkeyPatch
     path.unlink()
     path.symlink_to(tmp_path)
     assert enabled() is False
-@pytest.mark.parametrize("case", (({"error": "E" * 600, "status": "ERROR"}, {}, ("E" * 500, "cleared"), "wire", ("E" * 600, "error", "cleared", "wire")), (None, {"error": "R", "status": " Done "}, ("", ""), None, ("R", "done", "", "")), (None, {}, ("fallback", ""), None, ("fallback", "", "", "")),
-    ({"error": "P", "status": "ERROR"}, {"error": "R", "status": " Done "}, ("", ""), None, ("R", "done", "", "")), ({"error": "P", "status": "ERROR"}, None, ("", ""), None, ("P", "error", "", "")),))  # request.result_ev приоритетнее payload
+@pytest.mark.parametrize("case", (({"error": "E" * 600, "status": "ERROR"}, {}, ("E" * 500, "cleared"), "wire", ("E" * 600, "error", "cleared", "wire")), (None, {"error": "R", "status": " Done "}, ("", ""), None, ("R", "done", "", "")), (None, {}, ("fallback", ""), None, ("fallback", "", "", "")), ({"error": "P", "status": "ERROR"}, {"error": "R", "status": " Done "}, ("", ""), None, ("R", "done", "", "")), ({"error": "P", "status": "ERROR"}, None, ("", ""), None, ("P", "error", "", "")),))  # request.result_ev приоритетнее payload
 def test_snapshot_done_keeps_full_facts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: _Case) -> None:
     payload_ev, result_ev, errors, wire, expected = case
     handler = (bridge := _load_bridge(monkeypatch, tmp_path)).Handler.__new__(bridge.Handler)

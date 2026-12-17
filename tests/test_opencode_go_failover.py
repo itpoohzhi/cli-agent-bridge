@@ -463,155 +463,60 @@ def test_slot_manifest_loads_and_compiles(slot: str, key_name: str) -> None:
     assert entry["per_request_headers"] == {"x-opencode-session": "{session_affinity}"}
 
 
-def test_facade_quota_429_opens_long_credential_scope_cooldown_and_stops_storm(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from core import passthrough_facade as facade
+def _quota_dispatcher(tmp_path: Path, sub2_ok: bool) -> tuple[Any, Any, list[str]]:
+    """Use the current quota owner and its real persisted breaker, not the route CB."""
+    import server
+    from core.model_fallback_chain import FallbackCandidate, FallbackCatalog, FallbackChain
+    from core.quota_fallback_dispatch import DispatchPorts, DispatchResponse, FallbackDispatcher
 
-    monkeypatch.setattr(facade, "_RUNTIME", facade._RuntimeState())
-    facade._begin_retry_request(RetryBudgetConfig(), 2).release_unused()
-    bucket = facade._RUNTIME.bucket
-    assert bucket is not None
-    for _ in range(10):
-        bucket.admit_primary()
-
-    monthly_body = (
-        b'{"error":{"type":"GoUsageLimitError",'
-        b'"message":"OpenCode Go usage limit reached (monthly, resets in 18d 23h)"}}'
-    )
-    go_base = {
-        "failover_statuses": [402, 403],
-        "failover_error_types": list(GO_TYPES),
-        "failover_message_markers": list(GO_MARKERS),
-        "failover_pool": "opencode-go",
-        "failover_pool_label": "OpenCode Go",
-    }
-    backends = {
-        "opencode-go-sub1": SimpleNamespace(config={**go_base, "quota_group": "opencode-go-sub1"}),
-        "opencode-go-sub2": SimpleNamespace(config={**go_base, "quota_group": "opencode-go-sub2"}),
-    }
-    recorded_cache: list[tuple[str, float, str]] = []
-    cb_cache = SimpleNamespace(
-        record_429=lambda mid, ttl_s=1800.0, reason="429_quota": recorded_cache.append((mid, ttl_s, reason))
-    )
-
-    def make_sink() -> Any:
-        s = SimpleNamespace(status=None, headers=[], payload=b"")
-        s.start = lambda status, headers: (setattr(s, "status", status), setattr(s, "headers", headers))
-        s.write = lambda data: setattr(s, "payload", s.payload + data)
-        return s
-
-    sinks: list[Any] = []
+    cache = server.QuotaCircuitBreakerCache(tmp_path / "quota.json")
     seen: list[str] = []
+    async def send(request: Any, _timeout: Any) -> Any:
+        model = request["model"]
+        seen.append(model)
+        if sub2_ok and model == "opencode-go-sub2":
+            return DispatchResponse(status_code=200, payload={"choices": []})
+        return DispatchResponse(status_code=429, body=b'{"error":{"type":"GoUsageLimitError","message":"usage limit reached (monthly, resets in 18d 23h)"}}')
+    candidates = tuple(FallbackCandidate(slot, "subscription", 1000000, slot) for slot in ("opencode-go-sub1", "opencode-go-sub2"))
+    chain = FallbackChain(candidates=candidates, declared_context_window=1000000,
+                          disabled_target="opencode-go-sub1", preserve_alias_in_response=True, exhausted_status_code=429)
+    catalog = FallbackCatalog(chains={"go-alias": chain}, quota_rules={}, max_hops=2,
+                              total_budget_s=20, attempt_first_byte_timeout_s=5, chars_per_token=4, allow_paid=False)
+    ports = DispatchPorts(send=send, breaker=cache, record_start_failure=lambda *_: None)
+    return FallbackDispatcher(catalog, ports, env={"BRIDGE_MODEL_FALLBACK_ENABLED": "true"}), cache, seen
 
-    def attempt_fn(route_: Any, spec: Any, body: Any, attempt: Any) -> None:
-        seen.append(spec.backend)
-        attempt.advance(AttemptPhase.SENDING)
-        attempt.advance(AttemptPhase.RESPONSE_HEADERS, 429)
-        raise RouteRefusal(429, (), monthly_body)
 
-    monkeypatch.setattr(facade, "prepare_post_body", lambda route_: object())
-    monkeypatch.setattr(facade, "route_order", lambda *args: ["opencode-go-sub1", "opencode-go-sub2"])
-    monkeypatch.setattr(facade, "_eligible", lambda *args: True)
-    monkeypatch.setattr(facade, "_attempt", attempt_fn)
+@pytest.mark.asyncio
+async def test_quota_dispatch_429_opens_long_credential_scope_cooldown_and_stops_storm(tmp_path: Path) -> None:
+    import time
 
-    def run_once() -> Any:
-        sink = make_sink()
-        sinks.append(sink)
-        host = SimpleNamespace(
-            BACKENDS=backends,
-            _QUOTA_CB_CACHE=cb_cache,
-            _client_gone=lambda conn: False,
-            _HandlerSink=lambda handler, extra_headers=None: sink,
-            _trace_headers=lambda trace: [],
-        )
-        handler = SimpleNamespace(connection=object(), _trace=SimpleNamespace(subagent_id=None))
-        route = SimpleNamespace(
-            host=host,
-            handler=handler,
-            model_id="deepseek-v4.1-flash",
-            model={"backend": "opencode-go-sub1", "routing": {}},
-            reject=lambda *args: setattr(sink, "status", args[0]),
-        )
-        specs = [SimpleNamespace(backend="opencode-go-sub1"), SimpleNamespace(backend="opencode-go-sub2")]
-        facade._run_routes(route, specs, "seed", None)
-        return sink
-
-    first = run_once()
+    dispatcher, cache, seen = _quota_dispatcher(tmp_path, False)
+    request = {"model": "go-alias", "messages": []}
+    started = time.time()
+    first = await dispatcher.dispatch(request)
     assert seen == ["opencode-go-sub1", "opencode-go-sub2"]
-    assert first.status == 429
-    assert int(dict(first.headers)["Retry-After"]) >= 604800
-    assert len(recorded_cache) == 2
-
-    # Повторный запрос сразу после исчерпания пула: 0 обращений к апстриму, чистый 429 с Retry-After.
+    assert first.status_code == 429 and int(first.headers["Retry-After"]) >= 604800
+    for slot in seen:
+        assert cache.is_blocked(slot) and cache.is_blocked("scope:" + slot)
+        assert cache.entries["scope:" + slot]["expires_at"] >= started + 604800
     seen.clear()
-    second = run_once()
-    assert seen == []
-    assert second.status == 429
-    assert int(dict(second.headers)["Retry-After"]) >= 600000
+    second = await dispatcher.dispatch(request)
+    assert seen == [] and second.status_code == 429
+    # The bool-only breaker port exposes no remaining TTL; dispatch returns its
+    # configured Retry-After fallback while the long cooldown stays in the cache.
+    assert int(second.headers["Retry-After"]) > 0
 
 
-def test_facade_quota_429_isolates_credential_scope_between_slots(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from core import passthrough_facade as facade
-
-    monkeypatch.setattr(facade, "_RUNTIME", facade._RuntimeState())
-    facade._begin_retry_request(RetryBudgetConfig(), 2).release_unused()
-    bucket = facade._RUNTIME.bucket
-    assert bucket is not None
-    for _ in range(10):
-        bucket.admit_primary()
-
-    monthly_body = b'{"error":{"type":"GoUsageLimitError","message":"usage limit reached (monthly, resets in 5d)"}}'
-    go_base = {
-        "failover_statuses": [402, 403],
-        "failover_error_types": list(GO_TYPES),
-        "failover_message_markers": list(GO_MARKERS),
-        "failover_pool": "opencode-go",
-        "failover_pool_label": "OpenCode Go",
-    }
-    backends = {
-        "opencode-go-sub1": SimpleNamespace(config={**go_base, "quota_group": "opencode-go-sub1"}),
-        "opencode-go-sub2": SimpleNamespace(config={**go_base, "quota_group": "opencode-go-sub2"}),
-    }
-    seen: list[str] = []
-
-    def attempt_fn(route_: Any, spec: Any, body: Any, attempt: Any) -> None:
-        seen.append(spec.backend)
-        if spec.backend == "opencode-go-sub1":
-            attempt.advance(AttemptPhase.SENDING)
-            attempt.advance(AttemptPhase.RESPONSE_HEADERS, 429)
-            raise RouteRefusal(429, (), monthly_body)
-        # sub2 succeeds
-
-    monkeypatch.setattr(facade, "prepare_post_body", lambda route_: object())
-    monkeypatch.setattr(facade, "route_order", lambda *args: ["opencode-go-sub1", "opencode-go-sub2"])
-    monkeypatch.setattr(facade, "_eligible", lambda *args: True)
-    monkeypatch.setattr(facade, "_attempt", attempt_fn)
-
-    def run_once() -> None:
-        host = SimpleNamespace(
-            BACKENDS=backends,
-            _client_gone=lambda conn: False,
-            _HandlerSink=lambda handler, extra_headers=None: SimpleNamespace(),
-            _trace_headers=lambda trace: [],
-        )
-        handler = SimpleNamespace(connection=object(), _trace=SimpleNamespace(subagent_id=None))
-        route = SimpleNamespace(
-            host=host,
-            handler=handler,
-            model_id="deepseek-v4.1-flash",
-            model={"backend": "opencode-go-sub1", "routing": {}},
-            reject=lambda *args: pytest.fail(f"unexpected reject {args}"),
-        )
-        specs = [SimpleNamespace(backend="opencode-go-sub1"), SimpleNamespace(backend="opencode-go-sub2")]
-        facade._run_routes(route, specs, "seed", None)
-
-    run_once()
+@pytest.mark.asyncio
+async def test_quota_dispatch_429_isolates_credential_scope_between_slots(tmp_path: Path) -> None:
+    dispatcher, cache, seen = _quota_dispatcher(tmp_path, True)
+    request = {"model": "go-alias", "messages": []}
+    assert (await dispatcher.dispatch(request)).status_code == 200
     assert seen == ["opencode-go-sub1", "opencode-go-sub2"]
+    assert cache.is_blocked("scope:opencode-go-sub1")
+    assert not cache.is_blocked("scope:opencode-go-sub2")
     seen.clear()
-    run_once()
+    assert (await dispatcher.dispatch(request)).status_code == 200
     assert seen == ["opencode-go-sub2"]
 
 

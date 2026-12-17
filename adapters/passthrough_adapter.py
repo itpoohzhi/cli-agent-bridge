@@ -69,6 +69,7 @@ from core.passthrough_response_text import (
     sanitize_completion_body as sanitize_completion_body,
 )
 from core.passthrough_types import (
+    close_sse_reader,
     ClientGone as ClientGone,
     PassthroughLimitsProtocol as PassthroughLimitsProtocol,
     UpstreamBodyTooLarge as UpstreamBodyTooLarge,
@@ -734,9 +735,8 @@ class _TimedSseReader:
             return item
 
     def close(self) -> None:
-        self.stop_event.set()
-        self.request_read.release()
-        self.thread.join(timeout=self.limits.reader_join_timeout_s)
+        close_sse_reader(self.stop_event, self.request_read.release, self.thread,
+                         self.limits.reader_join_timeout_s, self._abort_underlying_reader)
 
     def _abort_underlying_reader(self) -> None:
         """Пробуждает заблокированный readline только при истечении drain timeout."""

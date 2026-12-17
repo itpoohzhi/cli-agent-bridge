@@ -475,6 +475,14 @@ class TestFleetCheckParity(unittest.TestCase):
     def test_live_catalogue_has_no_catalogue_errors(self):
         self.assertEqual(self.catalogue_errors(raw_v3()), [])
 
+    def test_partial_image_proof_is_structurally_valid_but_foreign_effort_is_not(self):
+        data = raw_v3()
+        model = next(m for m in data["models"] if m["images"]["status"] == "confirmed" and len(m["efforts"]) > 1)
+        model["images"]["proof"]["efforts_proven"] = model["efforts"][:1]
+        self.assertEqual(self.catalogue_errors(data), [])
+        model["images"]["proof"]["efforts_proven"] = ["not-a-model-effort"]
+        self.assertTrue(self.catalogue_errors(data))
+
     def test_same_backend_mutations_are_refused(self):
         cases = [
             (

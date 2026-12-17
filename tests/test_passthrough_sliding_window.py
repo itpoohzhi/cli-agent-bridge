@@ -503,11 +503,13 @@ def drive(script: Any, limits: PassthroughLimits) -> tuple[CollectSink, float]:
             headers={},
             sink=sink,
         )
+        elapsed = time.monotonic() - started
     finally:
         stop.set()
         adapter.shutdown()
         upstream.close()
-    return sink, time.monotonic() - started
+    # The upstream test server's shutdown polling is not request latency.
+    return sink, elapsed
 
 
 def emit(handler: Any, frame_bytes: bytes) -> None:
