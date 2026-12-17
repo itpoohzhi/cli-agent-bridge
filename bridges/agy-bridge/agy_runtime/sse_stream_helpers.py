@@ -37,7 +37,7 @@ class SseStreamSession:
         self.handler, self.ctx, self.hooks = handler, ctx, hooks
         self.config = ctx.get("resilience_config")
         if not self.config:
-            self.config = StreamResilienceConfig.from_env()
+            self.config = StreamResilienceConfig.from_env(agy_scoped=True)
         self.resilience = hooks[0]("AGY_BRIDGE_STREAM_RESILIENCE_ENABLED", True)
         ctx.update(stream_resilience_enabled=self.resilience, stream_committed=False,
             keepalive_cb=self.keepalive)

@@ -100,7 +100,7 @@ def resolve_resilience_config(
     environment = os.environ if env is None else env
     normalized = {str(k).lower(): v for k, v in (headers or {}).items()}
     dynamic = {} if dynamic_config is None else dynamic_config
-    baseline = StreamResilienceConfig.from_env()
+    baseline = StreamResilienceConfig.from_env(agy_scoped=True)
     values: dict[str, float] = {}
     sources: dict[str, str] = {}
     for field in _FIELDS:

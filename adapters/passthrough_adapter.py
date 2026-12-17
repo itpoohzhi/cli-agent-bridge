@@ -24,6 +24,7 @@ import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping, Optional, TypedDict, Unpack, cast
 
@@ -89,57 +90,25 @@ from core.cli_runtime_config import NonstreamConfig
 from core.transport_credentials import resolve_credential
 from core.liveness_signals import SIGNAL_S, LivenessWindow, SseProgress, parse_sse_json
 from core.liveness_signals import passthrough_window as passthrough_window
-from core.nonstream_aggregator import (
-    NonstreamError,
-    _wire_usage,
-    aggregate_events,
-    choice_index,
-    drain_reader_eof,
-    normalize_completion_payload,
-)
+from core.nonstream_aggregator import NonstreamError, _wire_usage, aggregate_events, choice_index, drain_reader_eof, normalize_completion_payload
 from core.nonstream_aggregator import request_deadlines as request_deadlines
-from core.nonstream_resilience import NonstreamRetryBulkhead, NonstreamRetryPolicy
-from core.nonstream_resilience import should_retry_incomplete_nonstream
+from core.nonstream_resilience import NonstreamRetryBulkhead, NonstreamRetryPolicy, should_retry_incomplete_nonstream
 from core.nonstream_retry_runtime import RetryRuntime, retry_incomplete_once
-from core.passthrough_adapter_runtime import (
-    HandleRequestOptions,
-    PassthroughRequest,
-    RuntimeOptions,
-    fail_context,
-    handle_request,
-)
+from core.passthrough_adapter_runtime import HandleRequestOptions, PassthroughRequest, RuntimeOptions, fail_context, handle_request
 from core.passthrough_exchange import (
-    OpenRequestOptions,
+    OpenRequestOptions, open_request,
     _scoped_review_profile,  # pyright: ignore[reportPrivateUsage]
-    open_request,
 )
 from core.quota_group_coordinator import QuotaGroupCoordinator
-from core.passthrough_sliding_window import (
-    FLAG_PASSTHROUGH_SLIDING_WINDOW,
-    SlidingDeadline,
-)
-from core.runtime_env import DynamicFlagSource, bounded_int as _bounded_int
-from core.runtime_env import env_bool, positive_int as _positive_int
-from core.runtime_env import resolve_toolless_tag_policy
+from core.passthrough_sliding_window import FLAG_PASSTHROUGH_SLIDING_WINDOW, SlidingDeadline
+from core.agy_flag_config import DEFAULT_AGY_MAX_TOOL_CALLS, SnapshotReader, read_agy_max_tool_calls_from_env
+from core.passthrough_tool_limits_policy import HARD_TOOL_CALLS_CEILING, PassthroughToolLimitsInput, resolve_passthrough_tool_limits
+from core.runtime_env import DynamicFlagSource, bounded_int as _bounded_int, env_bool, positive_int as _positive_int, resolve_toolless_tag_policy
 from core.timeout_ladder import FLAG_TIMEOUT_LADDER, TimeoutLadderConfig, load_timeout_ladder_config
-from core.tool_mode import (
-    DEFAULT_EMULATE_SPEC,
-    NormalizerModeSpec,
-    ToolMode,
-    build_mode_spec,
-    format_tool_mode_log,
-    resolve_tool_mode,
-)
+from core.tool_mode import DEFAULT_EMULATE_SPEC, NormalizerModeSpec, ToolMode, build_mode_spec, format_tool_mode_log, resolve_tool_mode
 from core.stream_guard import StreamGuard
-from core.stream_framing import (
-    format_stream_error_sse,
-)
-from core.session_affinity import (
-    principal_fingerprint,
-    register_response_affinity,
-    request_scope,
-    session_affinity,
-)
+from core.stream_framing import format_stream_error_sse
+from core.session_affinity import principal_fingerprint, register_response_affinity, request_scope, session_affinity
 from core.session_plane import (
     DIRECTIVE_HEADER, SessionIdentityError, SessionIdentityInput, decide_session_plan,
     effective_capabilities, encode_directive, is_agy_signed_directive_enabled,
@@ -292,6 +261,34 @@ def _extract_response_id(payload: Any) -> str | None:
     return None
 
 
+def _parse_tool_limit(env: Mapping[str, str], name: str, log: logging.Logger) -> int | None:
+    if not str(env.get(name, "")).strip():
+        return None
+    val = _positive_int(env, name, 0)
+    if val <= 0:
+        log.warning("passthrough_invalid_tool_limit: key=%s; using default", name)
+        return None
+    if val > HARD_TOOL_CALLS_CEILING:
+        log.warning("passthrough_tool_limit_clamped: key=%s max=%d", name, HARD_TOOL_CALLS_CEILING)
+        return HARD_TOOL_CALLS_CEILING
+    return val
+
+
+def _resolve_tool_limits(
+    env: Mapping[str, str], log: logging.Logger, *, agy_scoped: bool = True,
+    default_agy_config_path: str | Path | None = None, reader: SnapshotReader | None = None,
+) -> tuple[int, int]:
+    raw_p = _parse_tool_limit(env, ENV_MAX_PARALLEL_CALLS, log)
+    raw_acc = _parse_tool_limit(env, ENV_ACC_MAX_KEYS, log)
+    if not agy_scoped:
+        return (raw_p if raw_p is not None else DEFAULT_MAX_PARALLEL_CALLS, raw_acc if raw_acc is not None else max(DEFAULT_ACC_MAX_KEYS, raw_p or DEFAULT_MAX_PARALLEL_CALLS))
+    agy_cap = read_agy_max_tool_calls_from_env(
+        env, default=DEFAULT_AGY_MAX_TOOL_CALLS, default_path=default_agy_config_path, reader=reader,
+    )
+    tl = resolve_passthrough_tool_limits(PassthroughToolLimitsInput(agy_cap, raw_p, raw_acc))
+    return tl.max_parallel_calls, tl.accumulator_max_keys
+
+
 @dataclass(frozen=True)
 class PassthroughLimits:
     """Эффективные лимиты шва; ядру `max_parallel_*` передаются параметрами."""
@@ -323,13 +320,13 @@ class PassthroughLimits:
 
     @classmethod
     def from_env(
-        cls, environ: Optional[Mapping[str, str]] = None
+        cls, environ: Optional[Mapping[str, str]] = None, *, agy_scoped: bool = True, default_agy_config_path: str | Path | None = None,
     ) -> "PassthroughLimits":
         """Нечисловое и неположительное -> default; EOF drain допускает ноль."""
         env = os.environ if environ is None else environ
-        import logging
         from core.passthrough_override_warning import apply_passthrough_timeout_overrides
-        pt_env = apply_passthrough_timeout_overrides(env, logging.getLogger(__name__))
+        log = logging.getLogger(__name__)
+        pt_env = apply_passthrough_timeout_overrides(env, log)
         ns = NonstreamConfig.from_env(env)
         pi, pf, bi = _positive_int, _positive_float, _bounded_int
         try:
@@ -340,14 +337,15 @@ class PassthroughLimits:
             ladder = TimeoutLadderConfig()
         on = ladder.enabled
         c_def = pf(env, ENV_CONNECT_TIMEOUT_S, ladder.connect_timeout_s if on else DEFAULT_CONNECT_TIMEOUT_S)
+        p_calls, acc_keys = _resolve_tool_limits(env, log, agy_scoped=agy_scoped, default_agy_config_path=default_agy_config_path)
         return cls(
             max_keepalive_connections=pi(env, "BRIDGE_PASSTHROUGH_MAX_KEEPALIVE", pi(env, "BRIDGE_MAX_KEEPALIVE_CONNECTIONS", 32)),
             keepalive_expiry_s=pf(env, "BRIDGE_KEEPALIVE_EXPIRY_S", 30.0),
-            max_parallel_calls=pi(env, ENV_MAX_PARALLEL_CALLS, DEFAULT_MAX_PARALLEL_CALLS),
+            max_parallel_calls=p_calls,
             max_parallel_depth=pi(env, ENV_MAX_PARALLEL_DEPTH, DEFAULT_MAX_PARALLEL_DEPTH),
             max_body_bytes=pi(env, ENV_MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES),
             accumulator_max_bytes=pi(env, ENV_ACC_MAX_BYTES, DEFAULT_ACC_MAX_BYTES),
-            accumulator_max_keys=pi(env, ENV_ACC_MAX_KEYS, max(DEFAULT_ACC_MAX_KEYS, pi(env, ENV_MAX_PARALLEL_CALLS, DEFAULT_MAX_PARALLEL_CALLS))),
+            accumulator_max_keys=acc_keys,
             accumulator_max_process_bytes=pi(env, ENV_ACC_MAX_PROCESS_BYTES, DEFAULT_ACC_MAX_PROCESS_BYTES),
             connect_timeout_s=pf(env, "BRIDGE_CONNECT_TIMEOUT_S", c_def),
             read_timeout_s=pf(pt_env, ENV_READ_TIMEOUT_S, ladder.effective_read_chunk_s if on else DEFAULT_READ_TIMEOUT_S),
@@ -357,9 +355,7 @@ class PassthroughLimits:
             heartbeat_interval_s=pf(pt_env, "BRIDGE_SSE_HEARTBEAT_INTERVAL_S", 12.0),
             poll_interval_s=ns.poll_interval_s,
             reader_join_timeout_s=pf(env, "BRIDGE_PASSTHROUGH_READER_JOIN_TIMEOUT_S", 0.2),
-            eof_drain_timeout_s=_non_negative_float(
-                env, "BRIDGE_SSE_EOF_DRAIN_TIMEOUT_S", DEFAULT_EOF_DRAIN_TIMEOUT_S
-            ),
+            eof_drain_timeout_s=_non_negative_float(env, "BRIDGE_SSE_EOF_DRAIN_TIMEOUT_S", DEFAULT_EOF_DRAIN_TIMEOUT_S),
             read_queue_max_entries=pi(env, "BRIDGE_PASSTHROUGH_READ_QUEUE_MAX_ENTRIES", 1),
             repetition_max_repeats=bi(env, ENV_REPETITION_MAX_REPEATS, DEFAULT_MAX_REPETITION_REPEATS, 3, 1000),
             repetition_max_token_len=bi(env, ENV_REPETITION_MAX_TOKEN_LEN, DEFAULT_MAX_REPETITION_TOKEN_LEN, 8, 512),

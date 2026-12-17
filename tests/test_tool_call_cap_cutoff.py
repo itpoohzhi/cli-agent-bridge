@@ -1,307 +1,300 @@
-"""L1/L2: graceful cap-cutoff на 64 вызовах, parallel-срез, bytes-лимит и kill-switch флаги."""
-
 from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import os
 import random
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock, call
 
 import pytest
 
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-
-from core import recovery_flags as rf  # noqa: E402
-from core.log_redaction import redact_log_text  # noqa: E402
-from core.tool_call_cap_policy import (  # noqa: E402
-    evaluate_bytes_cap,
-    evaluate_call_cap,
-    resolve_graceful_finish_reason,
-    resolve_tool_turn_finish_reason,
+from adapters.passthrough_adapter import (
+    PassthroughLimits,
+    _resolve_tool_limits as _limits,
 )
-from core.tool_call_schema_policy import ToolCallLimitExceededError  # noqa: E402
-from core.tool_turn_settle_policy import decide_session_commit  # noqa: E402
-_TOOLS: list[dict[str, Any]] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "bash",
-            "parameters": {
-                "type": "object",
-                "properties": {"command": {"type": "string"}, "description": {"type": "string"}},
-                "required": ["command", "description"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "read",
-            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
-        },
-    },
-]
+from core import recovery_flags as rf
+from core import tool_call_cap_policy as cp
+from core.agy_dynamic_config_path import AGY_DYNAMIC_CONFIG_ENV as AGY_CFG_ENV
+from core.agy_flag_config import load_agy_turn_flags, read_agy_max_tool_calls_from_env
+from core.log_redaction import redact_log_text
+from core.tool_call_schema_policy import ToolCallLimitExceededError as LimitErr
+from core.tool_emulation import ToolCallParser
+from core.tool_turn_settle_policy import decide_session_commit
+
+MP, P, _PT = pytest.MonkeyPatch, pytest.mark.parametrize, PassthroughLimits.from_env
+_SRV_PATH = Path(__file__).resolve().parents[1] / "bridges/agy-bridge/server.py"
+_CAP_ENV, _HUB_ENV = rf.TOOL_CALL_CAP_CUTOFF_FLAG_ENV, rf.CONFIG_PATH_ENV
+_REP_ENV, _ERR = rf.TOOL_JSON_REPAIR_FLAG_ENV, "tool_call_limit_exceeded"
+_F_REP, _F_CAP = rf.read_tool_json_repair_enabled, rf.read_tool_call_cap_cutoff_enabled
+_PAR_ENV, _ACC_ENV = "BRIDGE_MAX_PARALLEL_CALLS", "BRIDGE_ACCUMULATOR_MAX_KEYS"
+_MAX_ENV = "AGY_MAX_TOOL_CALLS"
 
 
-def _load_agy_bridge() -> Any:
+def _fn(name: str, req: list[str]) -> dict[str, Any]:
+    props = {k: {"type": "string"} for k in req}
+    p = {"type": "object", "properties": props, "required": req}
+    return {"type": "function", "function": {"name": name, "parameters": p}}
+
+
+_TOOLS = [_fn("bash", ["command", "description"]), _fn("read", ["path"])]
+
+
+def _j(path: Path, data: dict[str, object]) -> Path:
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def _srv() -> Any:
     name = "agy_bridge_server_cap_cutoff_test"
-    if name in sys.modules:
-        return sys.modules[name]
-    os.environ.setdefault("AGY_BRIDGE_KEY", "test-key-cap-cutoff")
-    spec = importlib.util.spec_from_file_location(name, _REPO_ROOT / "bridges/agy-bridge/server.py")
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    if name not in sys.modules:
+        os.environ.setdefault("AGY_BRIDGE_KEY", "test-key-cap-cutoff")
+        spec = importlib.util.spec_from_file_location(name, _SRV_PATH)
+        assert spec and spec.loader
+        mod = sys.modules[name] = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    return sys.modules[name]
 
 
-def _iter_chunks(text: str, mode: str) -> list[str]:
+def _chunks(text: str, mode: str) -> list[str]:
     if mode == "whole":
         return [text]
-    if mode == "seeded":
-        rng = random.Random(42)
-        out: list[str] = []
-        i = 0
-        while i < len(text):
-            step = rng.randint(1, 29)
-            out.append(text[i : i + step])
-            i += step
-        return out
-    step = int(mode)
-    return [text[i : i + step] for i in range(0, len(text), step)]
+    if mode != "seeded":
+        return [text[i : i + int(mode)] for i in range(0, len(text), int(mode))]
+    rng, out, i = random.Random(42), [], 0
+    while i < len(text):
+        out.append(text[i : (i := i + rng.randint(1, 29))])
+    return out
 
 
-def _make_burst_payload(count: int) -> str:
-    blocks = [
-        (
-            '<tool_call>{"name":"read","arguments":{"path":"f.txt"}}</tool_call>'
-            if i == count - 1
-            else f'<tool_call>{{"name":"bash","arguments":{{"command":"echo {i}","description":"s{i}"}}}}</tool_call>'
-        )
-        for i in range(count)
-    ]
-    return "\n".join(blocks) + "\n<tool_"
+def _xml(name: str, **args: object) -> str:
+    return f"<tool_call>{json.dumps({'name': name, 'arguments': args})}</tool_call>"
 
 
-def _isolate_flags(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, cap_cutoff: bool) -> None:
-    monkeypatch.setenv(rf.CONFIG_PATH_ENV, str(tmp_path / "missing.json"))
-    monkeypatch.delenv("AGY_MAX_TOOL_CALLS", raising=False)
-    monkeypatch.delenv("AGY_MAX_TOOL_BYTES", raising=False)
-    if cap_cutoff:
-        monkeypatch.setenv(rf.TOOL_CALL_CAP_CUTOFF_FLAG_ENV, "1")
+def _bargs(i: int, prefix: str = "echo ") -> dict[str, str]:
+    return {"command": f"{prefix}{i}", "description": f"d{i}"}
+
+
+def _burst(n: int) -> str:
+    xs = [_xml("bash", **_bargs(i)) for i in range(n - 1)]
+    return "\n".join([*xs, _xml("read", path="f.txt")]) + "\n<tool_"
+
+
+def _iso(mp: MP, tmp: Path, cut: bool = False, extra: dict[str, str] | None = None):
+    for k in (AGY_CFG_ENV, _MAX_ENV, "AGY_MAX_TOOL_BYTES", _CAP_ENV):
+        mp.delenv(k, raising=False)
+    base = {_HUB_ENV: str(tmp / "missing.json"), **({_CAP_ENV: "1"} if cut else {})}
+    for k, v in (base | (extra or {})).items():
+        mp.setenv(k, v)
+
+
+def _turn(mp: MP, texts: list[str] | None = None) -> tuple[Any, list[Any], list[str]]:
+    srv, logs, em = _srv(), [], []
+    mp.setattr(srv, "_log", lambda m, *_a, **_kw: logs.append(str(m)))
+    cb = (lambda t: texts.append(t) or True) if texts is not None else lambda _t: True
+    return srv._ToolTurn(_TOOLS, cb, cb, lambda b: em.extend(b) or True), em, logs
+
+
+def _feed(obj: Any, text: str, mode: str = "whole") -> list[Any]:
+    res = [obj.feed(c) for c in _chunks(text, mode)]
+    obj.finish()
+    return res
+
+
+@P("total", [65, 66, "parallel"])
+@P("mode", ["whole", "1", "7", "17", "seeded"])
+def test_cap_cutoff_64(monkeypatch: MP, tmp_path: Path, total: int | str, mode: str):
+    _iso(monkeypatch, tmp_path, True)
+    t, em, logs = _turn(monkeypatch)
+    if isinstance(total, int):
+        text = _burst(total)
     else:
-        monkeypatch.delenv(rf.TOOL_CALL_CAP_CUTOFF_FLAG_ENV, raising=False)
+        pre = [_xml("bash", **_bargs(i)) for i in range(62)]
+        subs = [{"name": "bash", "arguments": _bargs(i, "p")} for i in range(5)]
+        text = "\n".join([*pre, _xml("parallel", tool_uses=subs)])
+    assert all(r is True for r in _feed(t, text, mode))
+    assert not t.error and len(t.calls) == len(em) == 64
+    assert [int(c["index"]) for c in em] == list(range(64))
+    st = t.settle_decision()
+    assert st.action == "forced_stop" and st.should_stop and st.tool_turn_stop
+    assert st.tool_turn_clean_eof is False
+    kw = {"state": "done", "rc": 0, "conversation_id": "cid-hot", "cid_valid": True}
+    assert decide_session_commit(tool_turn_stop=st.tool_turn_stop, **kw) == "invalidate"
+    clogs = [ln for ln in logs if "tool_call_cap_cutoff" in ln]
+    assert len(clogs) == 1 and redact_log_text(clogs[0]) == clogs[0]
+    if total == "parallel":
+        assert "kind=calls accepted=64 observed=67 limit=64" in clogs[0]
 
 
-@pytest.mark.parametrize("total_calls", [65, 66])
-@pytest.mark.parametrize("mode", ["whole", "1", "7", "17", "seeded"])
-def test_cap_cutoff_delivers_64_invalidates_cid_and_is_chunk_invariant(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, total_calls: int, mode: str
-) -> None:
-    _isolate_flags(monkeypatch, tmp_path, cap_cutoff=True)
-    srv = _load_agy_bridge()
-    logs: list[str] = []
-    monkeypatch.setattr(srv, "_log", lambda msg, *_a, **_kw: logs.append(str(msg)))
-    emitted: list[dict[str, Any]] = []
-    turn = srv._ToolTurn(_TOOLS, lambda _c: True, lambda _r: True, lambda b: emitted.extend(b) or True)
-    payload = _make_burst_payload(total_calls)
-    for chunk in _iter_chunks(payload, mode):
-        assert turn.feed(chunk) is True
-    turn.finish()
-
-    assert turn.error == ""
-    assert len(turn.calls) == 64 and len(emitted) == 64
-    assert [int(c["index"]) for c in emitted] == list(range(64))
-    settle = turn.settle_decision()
-    assert settle.action == "forced_stop" and settle.should_stop is True
-    assert settle.tool_turn_stop is True and settle.tool_turn_clean_eof is False
-    assert decide_session_commit(
-        state="done", rc=0, tool_turn_stop=settle.tool_turn_stop, conversation_id="cid-hot", cid_valid=True
-    ) == "invalidate"
-    cutoff_logs = [ln for ln in logs if "tool_call_cap_cutoff" in ln]
-    assert len(cutoff_logs) == 1
-    assert redact_log_text(cutoff_logs[0]) == cutoff_logs[0]
+@P("mode", ["whole", "1", "seeded"])
+def test_cap_cutoff_disabled_legacy(monkeypatch: MP, tmp_path: Path, mode: str):
+    _iso(monkeypatch, tmp_path, False)
+    dec = cp.evaluate_call_cap(current_calls=64, incoming_calls=1, max_calls=64)
+    assert (dec.action, dec.accept_count) == ("limit_error", 0)
+    assert not _F_CAP()
+    hub = _j(tmp_path / "hub.json", {_MAX_ENV: 200, _CAP_ENV: True})
+    monkeypatch.setenv(_HUB_ENV, str(hub))
+    monkeypatch.setattr(_srv(), "DYNAMIC_CONFIG_PATH", tmp_path / "no_agy.json")
+    t, _, logs = _turn(monkeypatch)
+    assert t._max_calls == 64 and not t._cap_cutoff_enabled
+    _feed(t, _burst(65), mode)
+    assert t.error and isinstance(err := t._limit_error, LimitErr) and not t._cap_cutoff
+    assert (err.limit_kind, err.observed, err.limit) == ("calls", 65, 64)
+    assert t.settle_decision().should_stop and t.error_body()["type"] == _ERR
+    assert not any("tool_call_cap_cutoff" in ln for ln in logs)
+    ll = [ln for ln in logs if "tool_call_limit exceeded" in ln]
+    assert len(ll) == 1 and redact_log_text(ll[0]) == ll[0]
 
 
-def test_cap_cutoff_parallel_batch_slices_to_exact_64(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _isolate_flags(monkeypatch, tmp_path, cap_cutoff=True)
-    srv = _load_agy_bridge()
-    logs: list[str] = []
-    monkeypatch.setattr(srv, "_log", lambda msg, *_a, **_kw: logs.append(str(msg)))
-    emitted: list[dict[str, Any]] = []
-    turn = srv._ToolTurn(_TOOLS, lambda _c: True, lambda _r: True, lambda b: emitted.extend(b) or True)
-    prefix = "\n".join(
-        f'<tool_call>{{"name":"bash","arguments":{{"command":"echo {i}","description":"d{i}"}}}}</tool_call>'
-        for i in range(62)
-    )
-    subcalls = [{"name": "bash", "arguments": {"command": f"p{i}", "description": f"pd{i}"}} for i in range(5)]
-    parallel_block = "<tool_call>" + json.dumps({"name": "parallel", "arguments": {"tool_uses": subcalls}}) + "</tool_call>"
-    turn.feed(prefix + "\n" + parallel_block)
-    turn.finish()
-
-    assert turn.error == ""
-    assert len(turn.calls) == 64 and len(emitted) == 64
-    assert [int(c["index"]) for c in emitted[-2:]] == [62, 63]
-    assert any("tool_call_cap_cutoff kind=calls accepted=64 observed=67 limit=64" in ln for ln in logs)
-
-
-@pytest.mark.parametrize("mode", ["whole", "1", "seeded"])
-def test_cap_cutoff_disabled_default_keeps_legacy_limit_error_and_logs(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
-) -> None:
-    _isolate_flags(monkeypatch, tmp_path, cap_cutoff=False)
-    assert rf.read_tool_call_cap_cutoff_enabled() is False
-    decision = evaluate_call_cap(current_calls=64, incoming_calls=1, max_calls=64)
-    assert decision.action == "limit_error" and decision.accept_count == 0
-    srv = _load_agy_bridge()
-    logs: list[str] = []
-    monkeypatch.setattr(srv, "_log", lambda msg, *_a, **_kw: logs.append(str(msg)))
-    turn = srv._ToolTurn(_TOOLS, lambda _c: True, lambda _r: True, lambda _b: True)
-    assert turn._cap_cutoff_enabled is False
-    for chunk in _iter_chunks(_make_burst_payload(65), mode):
-        turn.feed(chunk)
-    turn.finish()
-
-    assert turn.error != ""
-    assert isinstance(turn._limit_error, ToolCallLimitExceededError)
-    assert (turn._limit_error.limit_kind, turn._limit_error.observed, turn._limit_error.limit) == ("calls", 65, 64)
-    assert turn.error_body()["type"] == "tool_call_limit_exceeded"
-    assert turn._cap_cutoff is False
-    assert turn.settle_decision().should_stop is True
-    assert not any("tool_call_cap_cutoff" in line for line in logs)
-    limit_logs = [ln for ln in logs if "tool_call_limit exceeded" in ln]
-    assert len(limit_logs) == 1
-    assert redact_log_text(limit_logs[0]) == limit_logs[0]
-
-
-def test_bytes_limit_classification_under_flag_and_legacy_default(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    srv = _load_agy_bridge()
-    dec = evaluate_bytes_cap(current_bytes=60, chunk_bytes=40, max_bytes=80)
-    assert dec.action == "limit_error" and dec.limit_kind == "bytes"
+def test_bytes_limit_classification(monkeypatch: MP, tmp_path: Path) -> None:
+    dec = cp.evaluate_bytes_cap(current_bytes=60, chunk_bytes=40, max_bytes=80)
+    assert (dec.action, dec.limit_kind) == ("limit_error", "bytes")
     assert redact_log_text(dec.log_line) == dec.log_line
-    assert evaluate_call_cap(current_calls=62, incoming_calls=5, max_calls=64, cap_cutoff_enabled=True).accept_count == 2
-    _isolate_flags(monkeypatch, tmp_path, cap_cutoff=True)
-    monkeypatch.setenv("AGY_MAX_TOOL_BYTES", "80")
-    logs: list[str] = []
-    monkeypatch.setattr(srv, "_log", lambda msg, *_a, **_kw: logs.append(str(msg)))
-    turn = srv._ToolTurn(_TOOLS, lambda _c: True, lambda _r: True, lambda _b: True)
-    turn.feed("я" * 50)
-    assert isinstance(turn._limit_error, ToolCallLimitExceededError)
-    assert turn._limit_error.limit_kind == "bytes"
-    body = turn.error_body()
-    assert body["type"] == "tool_call_limit_exceeded"
-    assert "malformed" not in str(body["message"]).lower()
-    assert "tool call buffer exceeded max bytes" in str(body["detail"])
-    assert any("tool_call_limit exceeded kind=bytes" in ln for ln in logs)
-    _isolate_flags(monkeypatch, tmp_path, cap_cutoff=False)
-    monkeypatch.setenv("AGY_MAX_TOOL_BYTES", "80")
-    logs_legacy: list[str] = []
-    monkeypatch.setattr(srv, "_log", lambda msg, *_a, **_kw: logs_legacy.append(str(msg)))
-    turn_legacy = srv._ToolTurn(_TOOLS, lambda _c: True, lambda _r: True, lambda _b: True)
-    turn_legacy.feed("я" * 50)
-    assert isinstance(turn_legacy._limit_error, ToolCallLimitExceededError)
-    assert turn_legacy._limit_error.limit_kind == "bytes"
-    assert turn_legacy.error_body()["type"] == "tool_call_limit_exceeded"
-    assert "tool call buffer exceeded max bytes" in turn_legacy.error
-    assert any("tool_call_limit exceeded kind=bytes" in ln for ln in logs_legacy)
+    kw = {"current_calls": 62, "incoming_calls": 5, "max_calls": 64}
+    assert cp.evaluate_call_cap(**kw, cap_cutoff_enabled=True).accept_count == 2
+    msg = "tool call buffer exceeded max bytes"
+    for enabled in (True, False):
+        _iso(monkeypatch, tmp_path, enabled, {"AGY_MAX_TOOL_BYTES": "80"})
+        t, _, logs = _turn(monkeypatch)
+        t.feed("я" * 50)
+        err, b = t._limit_error, t.error_body()
+        assert isinstance(err, LimitErr) and err.limit_kind == "bytes"
+        assert b["type"] == _ERR and "malformed" not in str(b["message"]).lower()
+        assert msg in str(b["detail"]) and msg in t.error
+        assert any("tool_call_limit exceeded kind=bytes" in ln for ln in logs)
 
 
-@pytest.mark.parametrize(
-    ("env_name", "reader"),
-    [
-        (rf.TOOL_JSON_REPAIR_FLAG_ENV, rf.read_tool_json_repair_enabled),
-        (rf.TOOL_CALL_CAP_CUTOFF_FLAG_ENV, rf.read_tool_call_cap_cutoff_enabled),
-    ],
-)
-def test_new_recovery_kill_switch_flags_fail_closed(
-    tmp_path: Path, env_name: str, reader: Any
-) -> None:
-    cfg = tmp_path / "dynamic_config.json"
-    assert reader({}, cfg) is False
-    assert reader({env_name: "1"}, cfg) is True
-    _ = cfg.write_text(json.dumps({env_name: True}), encoding="utf-8")
-    assert reader({}, cfg) is True
-    assert reader({env_name: "0"}, cfg) is False
-    _ = cfg.write_text(json.dumps({env_name: False}), encoding="utf-8")
-    assert reader({env_name: "1"}, cfg) is False
-    _ = cfg.write_text("{broken json", encoding="utf-8")
-    assert reader({env_name: "1"}, cfg) is False
-    link = tmp_path / "link.json"
-    real = tmp_path / "real.json"
-    _ = real.write_text(json.dumps({env_name: True}), encoding="utf-8")
-    link.symlink_to(real)
-    assert reader({env_name: "1"}, link) is False
+@P(("env_name", "reader"), [(_REP_ENV, _F_REP), (_CAP_ENV, _F_CAP)])
+def test_kill_switch_flags_fail_closed(tmp_path: Path, env_name: str, reader: Any):
+    cfg, link = tmp_path / "d.json", tmp_path / "l.json"
+    assert not reader({}, cfg) and reader({env_name: "1"}, cfg)
+    _j(cfg, {env_name: True})
+    assert reader({}, cfg) and not reader({env_name: "0"}, cfg)
+    _j(cfg, {env_name: False})
+    assert not reader({env_name: "1"}, cfg)
+    cfg.write_text("{broken json", encoding="utf-8")
+    assert not reader({env_name: "1"}, cfg)
+    link.symlink_to(_j(tmp_path / "r.json", {env_name: True}))
+    assert not reader({env_name: "1"}, link)
 
 
-@pytest.mark.parametrize("limit", [0, -1])
-@pytest.mark.parametrize("cap_cutoff", [False, True])
-def test_zero_and_negative_limits_fail_closed(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, limit: int, cap_cutoff: bool
-) -> None:
-    d_calls = evaluate_call_cap(current_calls=0, incoming_calls=1, max_calls=limit, cap_cutoff_enabled=cap_cutoff)
-    assert d_calls.action == "limit_error" and d_calls.accept_count == 0
-    d_bytes = evaluate_bytes_cap(current_bytes=0, chunk_bytes=1, max_bytes=limit)
-    assert d_bytes.action == "limit_error" and d_bytes.accept_count == 0
-    srv = _load_agy_bridge()
-    _isolate_flags(monkeypatch, tmp_path, cap_cutoff=cap_cutoff)
-    emitted: list[dict[str, object]] = []
-    turn = srv._ToolTurn(_TOOLS, lambda cs: emitted.extend(cs) or True, lambda _r: True, lambda _b: True)
-    turn._max_calls = limit
-    turn.feed('<tool_call>{"name":"bash","arguments":{"command":"echo blocked"}}</tool_call>')
-    turn.finish()
-    assert emitted == [] and turn.calls == [] and turn.error
-    assert turn._cap_cutoff is False
-    turn_b = srv._ToolTurn(_TOOLS, lambda _c: True, lambda _r: True, lambda _b: True)
-    turn_b._max_bytes = limit
-    turn_b.feed("x")
-    assert turn_b.error and "max bytes" in turn_b.error
+@P("limit", [0, -1])
+@P("cut", [False, True])
+def test_nonpositive_limits(monkeypatch: MP, tmp_path: Path, limit: int, cut: bool):
+    kw = {"current_calls": 0, "incoming_calls": 1, "max_calls": limit}
+    dc = cp.evaluate_call_cap(**kw, cap_cutoff_enabled=cut)
+    db = cp.evaluate_bytes_cap(current_bytes=0, chunk_bytes=1, max_bytes=limit)
+    exp = ("limit_error", 0)
+    assert (dc.action, dc.accept_count) == exp == (db.action, db.accept_count)
+    _iso(monkeypatch, tmp_path, cut)
+    (t, em, _), (tb, _, _) = _turn(monkeypatch), _turn(monkeypatch)
+    t._max_calls, tb._max_bytes = limit, limit
+    _feed(t, _xml("bash", command="echo blocked"))
+    tb.feed("x")
+    assert em == [] and t.calls == [] and t.error and not t._cap_cutoff
+    assert tb.error and "max bytes" in tb.error
+    rt, rg = cp.resolve_tool_turn_finish_reason, cp.resolve_graceful_finish_reason
+    for c, cut, exp in ((1, 1, "tool_calls"), (0, 1, "length"), (0, 0, "stop")):
+        assert rt(has_calls=bool(c), cap_cutoff=bool(cut)) == exp
+    assert rg("length", has_calls=True) == "tool_calls"
+    assert rg("stop", has_calls=False) == "stop"
+    assert all(rg(r, has_calls=False) == "length" for r in ("length", "", "other"))
 
 
-def test_cap_finish_reason_policy_prefers_tool_calls() -> None:
-    for calls, cutoff, expected in [(True, True, "tool_calls"), (False, True, "length"), (False, False, "stop")]:
-        assert resolve_tool_turn_finish_reason(has_calls=calls, cap_cutoff=cutoff) == expected
-    assert resolve_graceful_finish_reason("length", has_calls=True) == "tool_calls"
-    for reason, expected in [("stop", "stop"), ("length", "length"), ("", "length"), ("other", "length")]:
-        assert resolve_graceful_finish_reason(reason, has_calls=False) == expected
-
-
-def test_cap_cutoff_suppresses_malformed_tail_atomically(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    srv = _load_agy_bridge()
-    _isolate_flags(monkeypatch, tmp_path, cap_cutoff=True)
-    monkeypatch.setenv("BRIDGE_TOOL_JSON_REPAIR_ENABLED", "1")
-    monkeypatch.setenv("AGY_MAX_TOOL_CALLS", "2")
-    bad_tail = 'TRAILING_TEXT<tool_call>{"name":"bash","arguments":{"command":"broken'
-    normal_chunk = (
-        '<tool_call>{"name":"bash","arguments":{"command":"echo 1"}}</tool_call>'
-        '<tool_call>{"name":"bash","arguments":{"command":"echo 2"}}</tool_call>'
-        '<tool_call>{"name":"bash","arguments":{"command":"echo 3"}}</tool_call>'
-        + bad_tail
+def test_cap_cutoff_suppresses_malformed_tail(monkeypatch: MP, tmp_path: Path):
+    _iso(monkeypatch, tmp_path, True, {_REP_ENV: "1", _MAX_ENV: "2"})
+    tag = "TRAILING_TEXT"
+    tail = f'{tag}<tool_call>{{"name":"bash","arguments":{{"command":"broken'
+    chunk = "".join(_xml("bash", command=f"echo {i}") for i in (1, 2, 3))
+    t, em, _ = _turn(monkeypatch, texts := [])
+    _feed(t, chunk + tail)
+    assert t.error == "" and t._cap_cutoff and len(t.calls) == len(em) == 2
+    assert not t._normalizer.has_open_tool_call() and tag not in "".join(texts)
+    odd = '<tool_call>{"name":"bash","arguments":{"command":"echo "hi"}}</tool_call>'
+    pc, pt = [], []
+    p = ToolCallParser(
+        pt.append, lambda c: pc.append(c) or p.suppress_tail(), strict_live=True
     )
-    emitted: list[dict[str, object]] = []
-    texts: list[str] = []
-    turn = srv._ToolTurn(_TOOLS, lambda t: texts.append(t) or True, lambda r: texts.append(r) or True, lambda cs: emitted.extend(cs) or True)
-    turn.feed(normal_chunk)
-    turn.finish()
-    assert turn.error == "" and turn._cap_cutoff is True and len(turn.calls) == 2 and len(emitted) == 2
-    assert turn._normalizer.has_open_tool_call() is False and "TRAILING_TEXT" not in "".join(texts)
-    from core.tool_emulation import ToolCallParser
-    odd_block = '<tool_call>{"name":"bash","arguments":{"command":"echo "hi"}}</tool_call>'
-    p_calls: list[dict[str, object]] = []
-    p_text: list[str] = []
-    parser = ToolCallParser(p_text.append, lambda c: (p_calls.append(c), parser.suppress_tail())[0], strict_live=True)
-    parser.configure_json_repair(True)
-    parser.feed(odd_block + bad_tail)
-    parser.finish()
-    assert len(p_calls) == 1 and parser.has_open_tool_call() is False and "TRAILING_TEXT" not in "".join(p_text)
+    p.configure_json_repair(True)
+    _feed(p, odd + tail)
+    assert len(pc) == 1 and not p.has_open_tool_call() and tag not in "".join(pt)
+
+
+@P("cap", [2, 128])
+@P("agy_v", [True, False])
+def test_config_split(monkeypatch: MP, tmp_path: Path, agy_v: bool, cap: int):
+    hub_v = not agy_v
+    agy = _j(tmp_path / "agy.json", {_CAP_ENV: agy_v})
+    hub = _j(tmp_path / "hub.json", {_CAP_ENV: hub_v})
+    env = {AGY_CFG_ENV: str(agy), _HUB_ENV: str(hub), _MAX_ENV: str(cap)}
+    _iso(monkeypatch, tmp_path, False, env)
+    t, em, _ = _turn(monkeypatch)
+    assert t._cap_cutoff_enabled is agy_v
+    os.replace(_j(tmp_path / "agy.tmp", {_CAP_ENV: hub_v}), agy)
+    _feed(t, _burst(cap + 1))
+    if agy_v:
+        assert t._cap_cutoff_enabled and t._cap_cutoff and not t.error
+        assert len(t.calls) == len(em) == cap and t.settle_decision().tool_turn_stop
+    else:
+        assert not t._cap_cutoff_enabled and not t._cap_cutoff
+        assert isinstance(t._limit_error, LimitErr) and t.error_body()["type"] == _ERR
+    t2, _, _ = _turn(monkeypatch)
+    _feed(t2, _burst(cap + 1))
+    assert t2._cap_cutoff_enabled is hub_v and t2._cap_cutoff is hub_v
+    assert bool(t2.error) is agy_v
+    if agy_v:
+        assert isinstance(t2._limit_error, LimitErr) and t2.error_body()["type"] == _ERR
+
+
+@P("small", [1, 8, 32, 64, "abc", "0", "-1", "1000"])
+@P("source", ["json", "env", "default", "json_env"])
+@P(
+    "raw",
+    ["128", 0, -1, 128, 256, 512, 513, 1000, True, "abc"]
+    + ["missing", "empty", "unreadable", "corrupt"],
+)
+def test_cap_parity(tmp_path: Path, small: int | str, source: str, raw: Any):
+    path = tmp_path / "agy.json"
+    hub = _j(tmp_path / "hub.json", {_MAX_ENV: 512})
+    env = {_PAR_ENV: str(small), _ACC_ENV: str(small), _HUB_ENV: str(hub)}
+    state = raw if raw in ("missing", "empty", "unreadable", "corrupt") else "cap"
+    default = path if source == "default" else None
+    if default is not None:
+        env.pop(_HUB_ENV)
+    if state != "missing" and default is None:
+        env[AGY_CFG_ENV] = str(path)
+    if state not in ("missing", "unreadable"):
+        _j(path, {_MAX_ENV: raw} if state == "cap" and source != "env" else {})
+    if state == "corrupt":
+        path.write_text("{broken", encoding="utf-8")
+    if source == "env" and state == "cap":
+        env[_MAX_ENV] = str(raw)
+    if source == "json_env":
+        env[_MAX_ENV] = "256"
+    valid = not isinstance(raw, bool) and str(raw).isdecimal() and int(raw) > 0
+    expected = min(int(raw), 512) if state == "cap" and valid else 64
+    if source == "json_env" and (not valid or state != "cap"):
+        expected = 256
+    lim = _PT(env, default_agy_config_path=default)
+    effective = load_agy_turn_flags(default, env=env).max_calls
+    downstream = min(lim.max_parallel_calls, lim.accumulator_max_keys)
+    assert effective == expected <= downstream <= 512
+    floor = 512 if small == "1000" else expected
+    assert lim.max_parallel_calls == lim.accumulator_max_keys == floor
+
+
+@P("first", [{_MAX_ENV: 1}, {}])
+@P("decision", ["cap", "limits"])
+def test_single_read(tmp_path: Path, first: dict[str, int], decision: str):
+    path, reader = tmp_path / "cap.json", Mock(side_effect=[first, {_MAX_ENV: 128}])
+    env = {AGY_CFG_ENV: str(path), _PAR_ENV: "1", _ACC_ENV: "1"}
+    for i, cap in enumerate([first.get(_MAX_ENV, 64), 128], 1):
+        if decision == "cap":
+            assert read_agy_max_tool_calls_from_env(env, reader=reader) == cap
+        else:
+            limits = _limits(env, logging.getLogger(__name__), reader=reader)
+            assert limits == (max(64, cap), max(64, cap))
+        assert reader.call_args_list == [call(path)] * i
