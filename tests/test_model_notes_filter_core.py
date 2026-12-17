@@ -127,24 +127,41 @@ def test_non_blocking_fallback_when_fs_exceeds_read_budget(
 
     monkeypatch.setenv("BRIDGE_MODEL_NOTES_READ_BUDGET_S", "0.01")
     notes.write_text(_s1(), encoding="utf-8")
-    release, entered = threading.Event(), threading.Event()
+    release, entered, finished = (threading.Event() for _ in range(3))
     orig_stat = Path.stat
+    start_refresh = flt._start_refresh
+    waits: list[float | None] = []
+    stat_reads: list[Path] = []
 
     def _slow_stat(self: Path, *args: object, **kwargs: object) -> object:
         if self == notes:
+            stat_reads.append(self)
             entered.set()
-            release.wait(0.5)
+            release.wait(2)
+            finished.set()
         return orig_stat(self, *args, **kwargs)  # type: ignore[arg-type]
 
+    def observe_refresh(previous: NotesSnapshot, ttl: float, done: threading.Event) -> bool:
+        wait = done.wait
+
+        def observe_wait(timeout: float | None = None) -> bool:
+            waits.append(timeout)
+            return wait(timeout)
+
+        monkeypatch.setattr(done, "wait", observe_wait)
+        return start_refresh(previous, ttl, done)
+
     monkeypatch.setattr(Path, "stat", _slow_stat)
-    started = time.monotonic()
+    monkeypatch.setattr(flt, "_start_refresh", observe_refresh)
     try:
         assert flt.is_blocked("muse-wonder-1.0") is True
-        assert time.monotonic() - started < 0.04
-        assert entered.wait(0.05)
-        second_start = time.monotonic()
+        assert entered.wait(1)
+        # Verify the bounded wait and pending I/O, independent of scheduler latency.
+        assert waits == [0.01]
+        assert not finished.is_set()
         assert flt.is_blocked("muse-wonder-1.0") is True
-        assert time.monotonic() - second_start < 0.01
+        assert waits == [0.01]  # a concurrent refresh reuses the snapshot without waiting
+        assert stat_reads == [notes]
     finally:
         release.set()
     deadline = time.monotonic() + 0.5

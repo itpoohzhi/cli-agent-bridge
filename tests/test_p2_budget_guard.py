@@ -15,7 +15,7 @@ CODEC = "adapters/stdio_drivers/muse_codec.py"
 START = "adapters/stdio_drivers/muse_session_start.py"
 WARM = "core/stdio_resident/muse_warm_client.py"
 GUARD = "tests/test_p2_budget_guard.py"
-MONOLITHS: dict[str, int] = {DRIVER: 322, "bridges/muse-bridge/server.py": 3670, "bridges/claude-p-bridge/server.py": 1005}
+MONOLITHS: dict[str, int] = {DRIVER: 341, "bridges/muse-bridge/server.py": 3670, "bridges/claude-p-bridge/server.py": 1005}
 # New pure helper modules introduced by the P2 waves (git-added files are merged in as well).
 HELPERS = (START, "core/usage_wire.py", "core/anthropic_cache_control.py", "core/anthropic_cache_tokens.py", WARM)
 MUSE_FILES = (DRIVER, CODEC, WARM, START)

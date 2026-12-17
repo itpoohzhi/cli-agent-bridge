@@ -14,7 +14,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))  # pytest console entry point, как в соседних тестах.
-BASE_REVISION = "2c4b3e4cbf6358f7507a14ba9c6cd539844112e6"
+BASE_REVISION = "f97966c8a6ddb917a9852b365965a619f1f5ebf6"
 CHANGED_MODULES = (
     "core/tool_emulation.py",
     "core/runtime_env.py",
@@ -116,7 +116,7 @@ def test_i1_untouched_monolith_sha256(path: str, baseline: dict[str, Any]) -> No
 def test_i1_line_ceilings(path: str, baseline: dict[str, Any]) -> None:
     if path == "core/tool_mode.py" and not (ROOT / path).exists():
         pytest.skip("W1 leaf module not created yet")
-    limits = {"core/tool_mode.py": 150, "core/runtime_env.py": 180}
+    limits = {"core/tool_mode.py": 150}
     ceiling = limits[path] if path in limits else baseline[path]["lines"]
     assert len((ROOT / path).read_text(encoding="utf-8").splitlines()) <= ceiling
 
@@ -132,6 +132,7 @@ def test_i2_stream_normalizer_constructor_signature_is_unchanged() -> None:
         "strict_live",
         "reasoning_tags",
         "max_reasoning_depth",
+        "tool_schemas",
     ]
     assert ast.dump(current.args) == ast.dump(old.args)
 

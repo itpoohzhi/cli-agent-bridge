@@ -1330,7 +1330,11 @@ class TestNativeHttp(_HubCase):
         self.assertTrue(tid)
         response.close()
         conn.close()
-        turn = server.TURN_MANAGER.get_turn(tid)
+        from core.turn_owner_policy import hash_owner_token
+
+        turn = server.TURN_MANAGER.get_turn(
+            tid, owner_token_hash=hash_owner_token("test-key")
+        )
         deadline = time.monotonic() + 3
         detached_seen = False
         while time.monotonic() < deadline:

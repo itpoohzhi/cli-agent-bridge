@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 import server
+from tests.bridge_testlib import monkeypatch_droid_fleet
 from tests.rpc_testlib import RpcCase
 from tests.test_request_attribution import route as route
 
@@ -18,10 +19,7 @@ from tests.test_request_attribution import route as route
 def cli_route(
     monkeypatch: pytest.MonkeyPatch, route: Callable[..., Any]
 ) -> Callable[..., Any]:
-    for backend in ("droid", "muse"):
-        monkeypatch.setattr(
-            server.BACKENDS.get(backend), "preflight", lambda: (True, "")
-        )
+    monkeypatch_droid_fleet(monkeypatch, preflight_backends=("droid", "muse"))
     monkeypatch.setattr(server.Handler, "_serve_json", Mock())
     monkeypatch.setattr(server.Handler, "_prompt_guard", lambda *_: (0, "-", 0))
     monkeypatch.setattr(server.Handler, "_context_gate", lambda _, req, *a: (req, None))

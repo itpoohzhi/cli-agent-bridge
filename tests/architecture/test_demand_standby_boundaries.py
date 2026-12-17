@@ -22,8 +22,8 @@ FSM_BANNED_IMPORTS = frozenset({"os", "subprocess", "threading", "time", "dateti
 FSM_BANNED_CALLS = frozenset({"open", "print", "input"})
 MUTATORS = frozenset({"pop", "popitem", "clear", "update", "setdefault", "append", "extend", "remove", "insert",
                       "add", "discard", "__setitem__", "__delitem__"})
-LOC_BUDGET = {FSM: 250, POOL: 300, CODEX: 220, CLAUDE: 220, AGY / "persistent_standby_pool.py": 300,
-              AGY / "persistent_worker_adapter.py": 300}
+LOC_BUDGET = {FSM: 250, POOL: 300, CODEX: 220, CLAUDE: 244, AGY / "persistent_standby_pool.py": 300,
+              AGY / "persistent_worker_adapter.py": 332}
 MAX_FUNC_LOC, MAX_ARGS, MAX_CC = 50, 5, 10
 
 

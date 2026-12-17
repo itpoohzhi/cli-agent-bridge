@@ -41,7 +41,7 @@ def test_emulate_partial_tag_prefix_is_open(tail: str) -> None:
     capture = make(ToolMode.EMULATE)
     capture.feed_chars("ok " + tail)
     assert capture.normalizer.has_open_tool_call() is True
-    assert capture.text == "ok "
+    assert capture.text == ""  # Held until the turn resolves to text or tools.
 
 
 @pytest.mark.parametrize("tail", ("<thin", "<thinking"))
@@ -90,10 +90,12 @@ def test_complete_call_is_visible_before_finish_with_text_around_it() -> None:
     capture.feed_chars("before ")
     capture.feed_chars(VALID_CALL)
     assert [call["name"] for call in capture.calls] == ["noop"]
-    assert capture.text == "before "
+    assert capture.text == ""
+    assert "".join(capture.reasoning) == "before "
     capture.feed_chars(" after")
     capture.normalizer.finish()
-    assert capture.text == "before  after"
+    assert capture.text == ""
+    assert "".join(capture.reasoning) == "before after"
 
 
 def test_two_back_to_back_calls_in_one_feed_are_both_published_before_finish() -> None:

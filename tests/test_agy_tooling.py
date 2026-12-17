@@ -582,7 +582,7 @@ class AgyToolingTests(unittest.TestCase):
     def test_kill_switch_toggle_and_orphan_reasoning_close(self) -> None:
         valid_call = "".join(_TOOL_DELTAS[1:])
         with mock.patch.dict(os.environ, {"BRIDGE_POST_CALL_CUTOFF_ENABLED": "0"}):
-            self._scenario([valid_call, "</tool_call>tail"])
+            self._scenario([valid_call + "</tool_call>tail"])
             status, raw, _ = self._post(self._body(stream=False, tools=_TOOLS))
             self.assertEqual(status, 502, raw)
             err = json.loads(raw)["error"]
@@ -591,19 +591,20 @@ class AgyToolingTests(unittest.TestCase):
             self.assertEqual(err["message"], "upstream emitted a malformed tool call")
 
         with mock.patch.dict(os.environ, {"BRIDGE_POST_CALL_CUTOFF_ENABLED": "1"}):
-            self._scenario([valid_call, "</tool_call>tail"])
+            self._scenario([valid_call + "</tool_call>tail"])
             status2, raw2, _ = self._post(self._body(stream=False, tools=_TOOLS))
             self.assertEqual(status2, 200, raw2)
             choice = json.loads(raw2)["choices"][0]
             self.assertEqual(choice["finish_reason"], "tool_calls")
             self.assertEqual(len(choice["message"]["tool_calls"]), 1)
 
-            self._scenario([valid_call, "</think>"])
+            self._scenario([valid_call + "</think>"])
             status3, raw3, _ = self._post(self._body(stream=False, tools=_TOOLS))
-            self.assertEqual(status3, 502, raw3)
-            err3 = json.loads(raw3)["error"]
-            self.assertEqual(err3["type"], "tool_call_parse_error")
-            self.assertEqual(err3["code"], 502)
+            # Cutoff suppresses an orphan reasoning close after a complete call too.
+            self.assertEqual(status3, 200, raw3)
+            choice3 = json.loads(raw3)["choices"][0]
+            self.assertEqual(choice3["finish_reason"], "tool_calls")
+            self.assertEqual(len(choice3["message"]["tool_calls"]), 1)
 
 
 class TestD1SettleGuards(unittest.TestCase):

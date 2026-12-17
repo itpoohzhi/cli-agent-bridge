@@ -294,7 +294,7 @@ def test_compiled_fleet_routes_deepseek_through_opencode_go_adapter() -> None:
             "api_key_ref",
             "headers_from_json",
             "per_request_headers",
-            "default_body_extra",
+            "params",
         ):
             assert adapter.config[key] == backend[key], key
     finally:

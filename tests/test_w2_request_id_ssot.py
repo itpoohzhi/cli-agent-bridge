@@ -84,16 +84,20 @@ class RequestIdSingleSourceTests(unittest.TestCase):
             if Path(row[0]) == ROOT / "core" / "request_id.py"
             and row[2] == CANONICAL_NAME
         ]
+        allowed_non_request_id = {
+            "CHAT_ID_RE",
+            "_SAFE_SLOT",
+            "_SUBAGENT_RE",
+            "_REQUEST_ID_PATTERN",
+        }
         violations = [
             row for row in rows
             if row not in canonical
+            and row[2] not in allowed_non_request_id
             and (
                 "REQUEST_ID" in row[2].upper()
                 or "TRACE_ID" in row[2].upper()
-                or (
-                    FORBIDDEN_PATTERN in row[3]
-                    and row[2] not in {"CHAT_ID_RE", "_SAFE_SLOT"}
-                )
+                or FORBIDDEN_PATTERN in row[3]
             )
         ]
         self.assertEqual(len(canonical), 1, canonical)

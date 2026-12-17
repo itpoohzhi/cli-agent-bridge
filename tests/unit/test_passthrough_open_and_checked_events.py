@@ -80,7 +80,8 @@ def test_open_response_relaxes_socket_according_to_internal_stream(
     conn = Mock(sock=Mock())
     conn.getresponse.return_value = http_response(200, [], b"ok")
     slide = Mock(deadline_s=time.monotonic() + 100)
-    monkeypatch.setattr(passthrough, "open_sliding_deadline", Mock(return_value=slide))
+    from core import passthrough_adapter_runtime
+    monkeypatch.setattr(passthrough_adapter_runtime, "open_sliding_deadline", Mock(return_value=slide))
     monkeypatch.setattr(passthrough.threading, "Thread", Mock())
     monkeypatch.setattr(adapter, "_open", Mock(return_value=conn))
     monkeypatch.setattr(adapter, "_respond", Mock(return_value=True))
@@ -116,7 +117,7 @@ def _connection(adapter, monkeypatch):
 
 def test_upstream_key_replaces_both_client_auth_headers(adapter, monkeypatch):
     conn = _connection(adapter, monkeypatch)
-    monkeypatch.setattr(adapter, "_upstream_key", "secret-up")
+    monkeypatch.setitem(adapter.config, "api_key", "secret-up")
     adapter._open("/v1/chat/completions", b"{}", {
         "Authorization": "Bearer client-tok", "X-Api-Key": "client-x", "X-Custom": "keep",
     })

@@ -104,6 +104,6 @@ def test_run_once_unacquired_slot_is_not_released_or_executed(
     callbacks = bridge._Callbacks(Mock(), Mock(), Mock(), Mock())
     out = handler._run_once({"messages": []}, callbacks)
     assert (out["state"], out["rc"], out["err"]) == (reason, 1, "")
-    handler._acquire_slot.assert_called_once_with(callbacks.keepalive)
+    handler._acquire_slot.assert_called_once_with(callbacks.keepalive, None, None, None)
     handler._run_staged.assert_not_called()
     bridge._slots.release.assert_not_called()

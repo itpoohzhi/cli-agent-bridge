@@ -19,6 +19,7 @@ from core.request_retry_transport import bind_scoped_deadline, raise_scoped_open
 from core.backend_adapter import PreSendTransientError
 from core.liveness_signals import LivenessWindow, passthrough_window
 from core.nonstream_aggregator import internal_stream_body, request_deadlines
+from core.nonstream_resilience import nonstream_retry_headers_eligible
 from core.nonstream_usage import internal_usage_injected
 from core.passthrough_abort_fsm import PassthroughAbortFSM, abort_socket_locked, fsm_enabled, pick_reopen_fn
 from core.passthrough_sliding_window import FLAG_PASSTHROUGH_SLIDING_WINDOW, open_sliding_deadline
@@ -295,7 +296,11 @@ class _RequestRuntime:
                 setattr(request.sink, "local_trusted", getattr(refusal, "local_trusted", False))
                 if evaluation.is_refusal or is_canonical_local_refusal(refusal):
                     self.delivery = DeliveryState.REJECTED_BEFORE_EXECUTION
-                if self.retry_allowed() and getattr(request.sink, "accepts_presend_errors", False):
+                if (
+                    self.delivery is DeliveryState.REJECTED_BEFORE_EXECUTION
+                    and self.retry_allowed()
+                    and getattr(request.sink, "accepts_presend_errors", False)
+                ):
                     raise refusal
                 if emit_local_refusal(refusal, request.sink):
                     return
@@ -307,7 +312,8 @@ class _RequestRuntime:
             window=request.window, slide=self.slide, headers=request.headers,
             affinity_uuid=self.affinity_info.get("affinity_uuid"),
             affinity_scope=self.affinity_info.get("affinity_scope"),
-            reopen=pick_reopen_fn(self.internal, request.sink, self._reopen_response) if not scoped and getattr(request.sink, "accepts_presend_errors", False) and self.attempt_index < 1 else None,
+            reopen=pick_reopen_fn(self.internal, request.sink, self._reopen_response)
+            if not scoped and self.attempt_index < 1 and nonstream_retry_headers_eligible(request.headers) else None,
         )
 
     def trigger_client_gone(self) -> None:

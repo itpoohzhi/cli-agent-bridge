@@ -664,7 +664,9 @@ def test_sanitize_tool_call_once_and_published(http_bridge):
     assert payload["choices"][0]["finish_reason"] == "tool_calls"
 
 
-def test_tool_choice_none_real_call_is_protocol_error(http_bridge):
+@pytest.mark.parametrize("policy", ["text", "error"])
+def test_tool_choice_none_obeys_tag_policy(http_bridge, monkeypatch, policy):
+    monkeypatch.setenv("BRIDGE_TOOLLESS_TOOL_TAG_POLICY", policy)
     _bridge, port = http_bridge
     FakeRun.script = _done_script(
         (
@@ -682,11 +684,17 @@ def test_tool_choice_none_real_call_is_protocol_error(http_bridge):
             "messages": [{"role": "user", "content": "hi"}],
         },
     )
-    assert status == 502, body
-    assert "<tool_call>" not in body
-    assert "get_weather" not in json.loads(body).get("choices", [{}])[0].get(
-        "message", {}
-    ).get("content", "")
+    payload = json.loads(body)
+    if policy == "error":
+        assert status == 502, body
+        assert "<tool_call>" not in body
+        assert payload["error"]["type"] == "proxy_error"
+    else:
+        assert status == 200, body
+        choice = payload["choices"][0]
+        assert choice["message"]["content"] == FakeRun.script[0][1]
+        assert not choice["message"].get("tool_calls")
+        assert choice["finish_reason"] == "stop"
 
 
 def test_no_tmp_leak_after_success(http_bridge):

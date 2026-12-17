@@ -928,7 +928,7 @@ class TestBaselineInventory(unittest.TestCase):
             if new not in present
         ]
         self.assertEqual(missing, [])
-        self.assertEqual(baseline_rename_count(data["baseline_to_current"]), 7)
+        self.assertEqual(baseline_rename_count(data["baseline_to_current"]), 8)
 
 
 if __name__ == "__main__":

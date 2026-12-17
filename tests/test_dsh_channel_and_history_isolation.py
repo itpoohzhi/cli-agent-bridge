@@ -259,8 +259,8 @@ def test_http_ingress_sanitizes_messages_5_2_and_orphan_calls() -> None:
     assert same_raw is clean_raw
 
 
-def test_agy_messages_to_prompt_heals_orphan_and_dangling_tool_results() -> None:
-    """REQ-003: _messages_to_prompt лечит сиротские call и висячие tool-ответы."""
+def test_agy_messages_to_prompt_renders_ingress_healed_tool_results() -> None:
+    """REQ-003: ingress чинит историю, renderer сохраняет исправленные пары."""
     bridge = _load_bridge()
     messages = [
         {"role": "user", "content": "check"},
@@ -273,7 +273,11 @@ def test_agy_messages_to_prompt_heals_orphan_and_dangling_tool_results() -> None
         {"role": "user", "content": "next"},
         {"role": "tool", "tool_call_id": "orphan_res", "content": "stale"},
     ]
-    prompt = bridge._messages_to_prompt(messages)
+    # History repair belongs to ingress. The lossless renderer must preserve a
+    # supplied history, including opaque historical results (UF-009).
+    request = {"model": "m", "messages": messages}
+    _, cleaned = clean_transport_request(json.dumps(request).encode(), request)
+    prompt = bridge._messages_to_prompt(cleaned["messages"])
     assert "[tool result c1]" in prompt
     assert "[tool result c2]" in prompt
     assert "[tool result orphan_res]" not in prompt

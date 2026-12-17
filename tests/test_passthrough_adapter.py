@@ -67,8 +67,8 @@ from tests.passthrough_limits_cases import (
     TestNonStreamBody as TestNonStreamBody,
 )  # noqa: E402 - сохраняем прежние точки обнаружения тестов
 
+from tests import passthrough_catalog_cases as _catalog_cases
 from tests.passthrough_catalog_cases import (
-    TestFleetPassthroughKind as TestFleetPassthroughKind,
     TestBridgeSecrets as TestBridgeSecrets,
     TestClientTokenValidation as TestClientTokenValidation,
     TestDirectLoopbackValidation as TestDirectLoopbackValidation,
@@ -78,6 +78,51 @@ from tests.passthrough_catalog_cases import (
 from tests.passthrough_nonstream_cases import (
     TestNonstreamLimitsFromEnv as TestNonstreamLimitsFromEnv,
 )  # noqa: E402 - сохраняем прежние точки обнаружения тестов
+
+
+class TestFleetPassthroughKind(_catalog_cases.TestFleetPassthroughKind):
+    """Generic HTTP-kind cases use an isolated fixture; live checks follow SSOT."""
+
+    def raw(self) -> Any:
+        data = super().raw()
+        data["backends"]["codex"] = {
+            "kind": "passthrough", "enabled": True,
+            "base_url": "http://127.0.0.1:2455/v1",
+        }
+        return data
+
+    def test_live_fleet_declares_enabled_codex_passthrough_with_loopback_base_url(self):
+        codex = load_raw_fleet()["backends"]["codex"]
+        self.assertEqual(codex["kind"], "stdio_resident")
+        self.assertTrue(codex["enabled"])
+        self.assertEqual(codex["wrapper"], "codex app-server")
+        self.assertNotIn("base_url", codex)
+
+    def test_live_fleet_declares_upstream_auth_environment_names(self):
+        backends = load_raw_fleet()["backends"]
+        for backend, env_name in (
+            ("agy", "AGY_BRIDGE_KEY"),
+            ("claude-p-bridge-http", "CLAUDE_P_BRIDGE_KEY"),
+            ("opencode-zen", "OPENCODE_ZEN_BRIDGE_KEY"),
+        ):
+            self.assertEqual(backends[backend]["api_key_env"], env_name)
+            self.assertNotIn("api_key", backends[backend])
+        for backend in ("codex", "claude-p"):
+            self.assertNotIn("api_key_env", backends[backend])
+
+    def test_registry_builds_passthrough_adapter_without_spawn(self):
+        data = self.raw()
+        catalog = server._build_catalog(data)
+        registry = AdapterRegistry.from_fleet(catalog, ADAPTER_KINDS, lambda: catalog)
+        self.addCleanup(registry.shutdown)
+        adapter = registry.get("codex")
+        self.assertIsInstance(adapter, PassthroughAdapter)
+        self.assertEqual({m.id for m in adapter.get_models()},
+                         {"gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.3-astra"})
+        self.assertTrue(adapter.is_healthy())
+        self.assertIs(registry.adapter_for_model("gpt-6.1-terra"), adapter)
+
+
 # ---- SSE-помощники ------------------------------------------------------------------
 
 
@@ -1933,8 +1978,10 @@ class TestPassthroughAuthFlagSource(unittest.TestCase):
     def test_handler_dual_tolerance_depends_on_flag(self) -> None:
         """Реальный Handler допускает собственный ключ passthrough только при включённом флаге."""
         data = load_raw_fleet()
-        data["backends"]["codex"].update(enabled=True, api_key="own-test-key")
-        data["backends"]["codex"].pop("api_key_env", None)
+        data["backends"]["codex"] = {
+            "kind": "passthrough", "enabled": True, "api_key": "own-test-key",
+            "base_url": "http://127.0.0.1:2455/v1",
+        }
         catalog = server._build_catalog(data)
         registry = AdapterRegistry.from_fleet(
             catalog, ADAPTER_KINDS, lambda: catalog, server
@@ -2064,12 +2111,11 @@ class TestHubRoute(BridgeCase):
         self.upstream = FakeUpstream()
         self.addCleanup(self.upstream.close)
         data = load_raw_fleet()
-        data["backends"]["codex"]["enabled"] = True
-        data["backends"]["codex"]["base_url"] = (
-            "http://127.0.0.1:%d/v1" % self.upstream.port
-        )
-        # Эти сценарии проверяют прежний контракт без настроенного upstream-ключа.
-        data["backends"]["codex"].pop("api_key_env", None)
+        # FakeUpstream speaks HTTP, independently of the live Codex CLI transport.
+        data["backends"]["codex"] = {
+            "kind": "passthrough", "enabled": True, "required": False,
+            "base_url": "http://127.0.0.1:%d/v1" % self.upstream.port,
+        }
         server.FLEET = server._build_catalog(data)
         saved = server.BACKENDS
         self.addCleanup(setattr, server, "BACKENDS", saved)
@@ -2126,7 +2172,7 @@ class TestHubRoute(BridgeCase):
 
     def request_body(self, **extra):
         return {
-            "model": "gpt-6.1-terra",
+            "model": "gpt-6.1-sol",
             "reasoning_effort": "xhigh",
             "tools": TOOLS,
             "messages": [{"role": "user", "content": "hi"}],
@@ -2150,17 +2196,18 @@ class TestHubRoute(BridgeCase):
         self.assertEqual(self.upstream.requests, [])
 
     def test_default_passthrough_requires_explicit_exact_model(self):
-        with unittest.mock.patch.object(server, "MODEL_ID", "gpt-6.1-terra"):
-            for extra in (
-                {},
-                {"model": None},
-                {"model": ""},
-                {"model": " "},
-                {"model": " gpt-6.1-terra "},
+        with unittest.mock.patch.object(server, "MODEL_ID", "gpt-6.1-sol"):
+            for extra, expected in (
+                ({}, 400),
+                ({"model": None}, 400),
+                ({"model": ""}, 400),
+                ({"model": " "}, 404),
+                ({"model": " gpt-6.1-sol "}, 400),
             ):
-                body = {"messages": [{"role": "user", "content": "hi"}], **extra}
-                status, _ = self.post(body)
-                self.assertIn(status, (400, 401))
+                with self.subTest(extra=extra):
+                    body = {"messages": [{"role": "user", "content": "hi"}], **extra}
+                    status, _ = self.post(body)
+                    self.assertEqual(status, expected)
         self.assertEqual(self.upstream.requests, [])
 
     def test_unknown_string_model_is_404(self):
@@ -2182,7 +2229,7 @@ class TestHubRoute(BridgeCase):
         self.assertNotIn("Authorization", sent["headers"])
         body = json.loads(sent["body"])
         self.assertEqual(
-            (body["model"], body["reasoning_effort"]), ("gpt-6.1-terra", "xhigh")
+            (body["model"], body["reasoning_effort"]), ("gpt-6.1-sol", "xhigh")
         )  # без клампа
 
     def test_passthrough_model_without_authorization_is_rejected_by_hub(self):
@@ -2409,7 +2456,7 @@ class TestHubRoute(BridgeCase):
             conn.close()
         self.assertEqual(resp.status, 200)
         ids = [m["id"] for m in data["data"]]
-        self.assertIn("gpt-6.1-terra", ids)
+        self.assertIn("gpt-6.1-sol", ids)
         self.assertEqual(self.upstream.requests, [])  # каталог без вызова upstream
 
     def test_other_get_routes_keep_hub_auth(self):

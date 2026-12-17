@@ -129,6 +129,7 @@ class BridgeUnitTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AGY_BRIDGE_ATTACHMENT_TOOL": "read_media"}):
             self.assertIn("except read_media", self.srv._with_pure_text_protocol(attached, has_attachments=True))
 
+    @mock.patch.dict(os.environ, {"AGY_BRIDGE_LOSSLESS_ENABLED": "false"})
     def test_single_pass_pruning_with_protocol_wrapper(self) -> None:
         srv = self.srv
         tools = [
@@ -138,6 +139,10 @@ class BridgeUnitTests(unittest.TestCase):
         messages = [{"role": "system", "content": "sys"}] + [
             {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i} " + "y" * 4000} for i in range(60)
         ] + [{"role": "user", "content": "last question"}]
+        with mock.patch.object(srv, "AGY_BRIDGE_ENABLE_HEAD_PRUNING", True):
+            self._assert_single_pass_pruning(srv, tools, messages)
+
+    def _assert_single_pass_pruning(self, srv: Any, tools: list, messages: list) -> None:
         reserve = srv._protocol_reserve_bytes(True, tools, None)
         self.assertGreater(reserve, 10_000)
         history = srv._messages_to_prompt(messages, reserve_bytes=reserve)
@@ -163,10 +168,10 @@ class BridgeUnitTests(unittest.TestCase):
     def test_prompt_budget_floor_never_exceeds_ceiling(self) -> None:
         srv = self.srv
         with (
-            mock.patch.object(srv, "PROMPT_MAX_NDJSON_BYTES", 6000),
-            mock.patch.dict(os.environ, {"AGY_BRIDGE_PRUNE_MIN_BUDGET_BYTES": "8192"}),
+            mock.patch.dict(os.environ, {"AGY_BRIDGE_MAX_PROMPT_BYTES_CAP": "16384", "AGY_BRIDGE_MAX_PROMPT_BYTES": "16384"}),
+            mock.patch.dict(os.environ, {"AGY_BRIDGE_PRUNE_MIN_BUDGET_BYTES": "32768"}),
         ):
-            self.assertEqual(srv._prompt_budget(10**9), 6000)
+            self.assertEqual(srv._prompt_budget(10**9), 16384)
 
     def test_agy_binary_hash_is_cached_between_health_polls(self) -> None:
         srv = self.srv
@@ -284,7 +289,7 @@ class FastFailProcessTests(unittest.TestCase):
             env = {"PATH": os.environ["PATH"], "HOME": tmp}
             with (
                 mock.patch.object(srv, "LAUNCHER", str(launcher)),
-                mock.patch.object(srv, "_launch_env", lambda: env),
+                mock.patch.object(srv, "_launch_env", lambda **_kwargs: env),
                 mock.patch.object(srv, "WORKSPACE", Path(tmp) / "ws"),
             ):
                 started = time.monotonic()
@@ -309,7 +314,7 @@ class FastFailProcessTests(unittest.TestCase):
             env = {"PATH": os.environ["PATH"], "HOME": tmp}
             with (
                 mock.patch.object(srv, "LAUNCHER", str(launcher)),
-                mock.patch.object(srv, "_launch_env", lambda: env),
+                mock.patch.object(srv, "_launch_env", lambda **_kwargs: env),
                 mock.patch.object(srv, "WORKSPACE", Path(tmp) / "ws"),
                 mock.patch.dict(os.environ, {"AGY_FAST_FAIL_ON_CAPACITY_503": "0"}),
             ):
@@ -336,7 +341,7 @@ class FastFailProcessTests(unittest.TestCase):
             env = {"PATH": os.environ["PATH"], "HOME": tmp}
             with (
                 mock.patch.object(srv, "LAUNCHER", str(launcher)),
-                mock.patch.object(srv, "_launch_env", lambda: env),
+                mock.patch.object(srv, "_launch_env", lambda **_kwargs: env),
                 mock.patch.object(srv, "WORKSPACE", Path(tmp) / "ws"),
             ):
                 run = srv.Run("hi", "gemini-3.8-flash", "high", "default", "", "t", mode="ask")
@@ -358,7 +363,8 @@ class RuntimeBuildInfoTests(unittest.TestCase):
         info = RuntimeBuildInfo(_REPO)
         self.assertRegex(str(info.git_head_sha), r"^[0-9a-f]{40,64}$")
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ), mock.patch("core.runtime_build_info._core_package_dir", return_value=Path(tmp)):
-            os.environ.pop("BRIDGE_GIT_HEAD_SHA", None); self.assertEqual(RuntimeBuildInfo(tmp).git_head_sha, UNKNOWN)
+            os.environ.pop("BRIDGE_GIT_HEAD_SHA", None)
+            self.assertEqual(RuntimeBuildInfo(tmp).git_head_sha, UNKNOWN)
         snap = RuntimeBuildInfo(_REPO, git_head_sha="abc").snapshot({"x": 1})
         self.assertEqual((snap["git_head_sha"], snap["x"]), ("abc", 1))
         self.assertIsInstance(snap["boot_ts"], float)

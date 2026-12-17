@@ -1609,6 +1609,14 @@ class QuotaCircuitBreakerCache:
                 os.replace(temporary, self.path)
                 self._file_sig = None
                 self._load()
+                for key, entry in entries.items():
+                    if (
+                        key != "_tombstones"
+                        and isinstance(entry, dict)
+                        and entry.get("reason") in ("sliding_quarantine", "quarantine_v2")
+                        and key in (self.entries if updates is None else updates)
+                    ):
+                        self.entries[key] = entry
         except (OSError, ValueError, TypeError):
             pass
         finally:

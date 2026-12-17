@@ -62,6 +62,9 @@ def _turn_requests() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
 @pytest.fixture(autouse=True)
 def _fresh_continuity(monkeypatch: pytest.MonkeyPatch) -> None:
     """Свежий индекс continuity на тест: независимость от порядка запуска."""
+    # Legacy pruning is opt-in now that lossless delivery is the default.
+    monkeypatch.setenv("AGY_BRIDGE_LOSSLESS_ENABLED", "false")
+    monkeypatch.setattr(srv, "AGY_BRIDGE_ENABLE_HEAD_PRUNING", True)
     monkeypatch.setattr(srv, "_CONTINUITY", srv.ContinuityIndex())
 
 
@@ -145,7 +148,7 @@ def test_tool_turn_without_chat_id_commits_and_claims_session_store(
     assert claimed == "cid-turn-2"
 
 
-def test_cwd_without_chat_id_keeps_cwd_session_key_and_skips_continuity(
+def test_cwd_without_chat_id_uses_continuity_and_preserves_cwd_in_session_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _enable_flag(monkeypatch, "AGY_SESSION_CONTINUITY_ENABLED")
@@ -153,9 +156,10 @@ def test_cwd_without_chat_id_keeps_cwd_session_key_and_skips_continuity(
     chat_id, invalid = srv._request_chat_id({}, {"cwd": "/abs/path"}, req2)
     sess_key = srv._session_key_for(_MODEL, "/abs/path", "high", chat_id)
 
-    assert (chat_id, invalid) == ("", False)
-    assert len(sess_key) == 3
-    assert srv._CONTINUITY.link_count() == 0
+    assert chat_id.startswith("cont-") and invalid is False
+    assert len(sess_key) == 4 and sess_key[1:] == (_MODEL, "/abs/path", "high")
+    assert sess_key != srv._session_key_for(_MODEL, "/abs/path", "high", chat_id + "-other")
+    assert srv._CONTINUITY.link_count() > 0
 
 
 @pytest.mark.parametrize("extra", [None, [], "str", 0, {"cwd": "   "}])

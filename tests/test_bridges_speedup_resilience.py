@@ -56,13 +56,12 @@ def test_passthrough_deadline_env() -> None:
         limits.heartbeat_interval_s,
     ) == (2, 3, 4, 0.05)
     defaults = PassthroughLimits.from_env({})
-    # Note: DEFAULT_IDLE_TIMEOUT_S = 300.0 on HEAD in adapters/passthrough_adapter.py:92 (commit 0215805227)
     assert (
         defaults.connect_timeout_s,
         defaults.idle_timeout_s,
         defaults.total_timeout_s,
         defaults.heartbeat_interval_s,
-    ) == (10, 300, 420, 12)
+    ) == (10, 600, 1800, 12)
 
 
 @pytest.mark.parametrize(
@@ -549,6 +548,7 @@ def test_agy_http_reconnect_and_conflict(
     import http.client
 
     monkeypatch.setattr(agy, "AUTH_KEY", "test")
+    monkeypatch.setattr(agy, "LAUNCHER", "/bin/echo")
     monkeypatch.setattr(agy, "_JOB_REGISTRY", agy.JobRegistry())
     entered = threading.Event()
     finish = threading.Event()
@@ -713,20 +713,40 @@ def test_preflight_ttl_failopen_and_budget(
     notes.unlink()
     cache.expires_at = 0
     assert not cache.is_blocked("blocked")
-    started = time.monotonic()
-    slow_read_done = threading.Event()
+    slow_read_done, entered, finished = (threading.Event() for _ in range(3))
+    wait_budgets: list[float | None] = []
+    start_refresh = cache._start_refresh
 
-    def slow_stat(_self: Any) -> Any:
-        slow_read_done.wait(0.3)
-        raise OSError("unavailable")
+    def slow_load(previous: Any) -> Any:
+        entered.set()
+        try:
+            slow_read_done.wait(2)
+            return previous
+        finally:
+            finished.set()
 
-    monkeypatch.setattr(Path, "stat", slow_stat)
+    def observe_refresh(previous: Any, ttl: float, done: Any) -> bool:
+        wait = done.wait
+
+        def observe_wait(timeout: float | None = None) -> bool:
+            wait_budgets.append(timeout)
+            return wait(timeout)
+
+        monkeypatch.setattr(done, "wait", observe_wait)
+        return start_refresh(previous, ttl, done)
+
+    monkeypatch.setenv("BRIDGE_MODEL_NOTES_READ_BUDGET_S", "0.01")
+    monkeypatch.setattr(cache, "_load_snapshot", slow_load)
+    monkeypatch.setattr(cache, "_start_refresh", observe_refresh)
     cache.expires_at = 0
     try:
         assert not cache.is_blocked("blocked")
-        assert time.monotonic() - started < 0.05
+        assert entered.wait(1)
+        assert not finished.is_set()  # caller returned while I/O is still blocked
+        assert wait_budgets == [0.01]
     finally:
         slow_read_done.set()
+        assert finished.wait(1)
 
 
 from tests.gateway_policy_testlib import preflight_handler as _preflight_handler  # noqa: E402
@@ -755,7 +775,7 @@ def test_gateway_preflight_bypass_and_idempotency(
         captured.append((raw, req))
 
     monkeypatch.setattr(server.Handler, "_serve_passthrough", _fake_passthrough)
-    model = "gpt-6.1-terra"
+    model = "gemini-4-hydrogen"
     first = _preflight_handler(False, model)
     first.do_POST()
     assert first.statuses == [503]
@@ -764,9 +784,10 @@ def test_gateway_preflight_bypass_and_idempotency(
     third.do_POST()
     assert len(captured) == 1
     assert hub_auth_ok == [True]
-    assert captured[0][1]["step_job_id"] == "idempotent-step"
-    assert json.loads(captured[0][0])["step_job_id"] == "idempotent-step"
-    second = _preflight_handler(True, model)
+    assert third.headers["X-Idempotency-Key"] == "idempotent-step"
+    assert captured[0][1] == json.loads(captured[0][0])
+    assert "step_job_id" not in captured[0][1]  # transport metadata stays out of JSON
+    second = _preflight_handler(True, model + "-low")
 
     def resolve(*_args: Any, **_kwargs: Any) -> Any:
         raise RuntimeError("routing reached")
@@ -886,7 +907,7 @@ def test_agy_detach_at_zero_orphan_capacity_kills_child_and_releases_bulkhead(
     monkeypatch.setattr(agy, "AUTH_KEY", "test")
     monkeypatch.setattr(agy, "_JOB_REGISTRY", agy.JobRegistry(orphan_max=0))
     monkeypatch.setattr(agy, "_launcher", lambda: str(fake))
-    monkeypatch.setattr(agy, "_launch_env", lambda: {})
+    monkeypatch.setattr(agy, "_launch_env", lambda **_kwargs: {})
     monkeypatch.setattr(agy, "WORKSPACE", tmp_path)
     monkeypatch.setattr(agy, "_slots", threading.BoundedSemaphore(1))
     monkeypatch.setattr(agy, "_is_watchdog_enabled", lambda: False)
@@ -900,14 +921,14 @@ def test_agy_detach_at_zero_orphan_capacity_kills_child_and_releases_bulkhead(
     procs: list[Any] = []
     original_popen = subprocess.Popen
 
-    def spawn(args: list, *pos: Any, **kwargs: Any) -> Any:
-        proc = original_popen(args, *pos, **kwargs)
-        if args[0] == str(fake):
-            procs.append(proc)
-            child_spawned.set()
-        return proc
+    class TrackedPopen(original_popen):
+        def __init__(self, args: list, *pos: Any, **kwargs: Any) -> None:
+            super().__init__(args, *pos, **kwargs)
+            if args[0] == str(fake):
+                procs.append(self)
+                child_spawned.set()
 
-    monkeypatch.setattr(agy.subprocess, "Popen", spawn)
+    monkeypatch.setattr(agy.subprocess, "Popen", TrackedPopen)
     httpd = agy.Server(("127.0.0.1", 0), agy.Handler)
     thread = threading.Thread(
         target=httpd.serve_forever, kwargs={"poll_interval": 0.01}
@@ -993,18 +1014,24 @@ def test_zen_probe_and_explicit_bypass_with_long_system(zen: Any) -> None:
     assert statuses == [200]
 
 
-def test_passthrough_total_budget_includes_admission_queue() -> None:
+def test_passthrough_total_budget_includes_admission_queue(monkeypatch: pytest.MonkeyPatch) -> None:
+    from core import passthrough_adapter_runtime as runtime
+
     adapter = passthrough(1, total_timeout_s=0.025)
-    assert adapter._slots.acquire(blocking=False)
-    try:
-        sink = Sink()
-        started = time.monotonic()
-        invoke(adapter, sink)
-        assert time.monotonic() - started < 0.15
-        assert sink.status == 503
-        assert adapter.active_count() == 0
-    finally:
-        adapter._slots.release()
+    observed: list[float] = []
+
+    def saturated(slots: Any, timeout_s: float, client_gone: Any) -> str:
+        assert slots is adapter._slots
+        observed.append(timeout_s)
+        return "timeout"
+
+    monkeypatch.setattr(runtime, "acquire_slot_cancellable", saturated)
+    sink = Sink()
+    invoke(adapter, sink)
+    # Assert the admission budget itself, independent of scheduler and setup I/O.
+    assert len(observed) == 1 and 0 <= observed[0] <= adapter.limits.total_timeout_s
+    assert sink.status == 503
+    assert adapter.active_count() == 0
 
 
 def test_nonstream_total_deadline_cannot_become_partial_200(upstream: Any) -> None:

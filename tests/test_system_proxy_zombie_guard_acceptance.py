@@ -498,7 +498,7 @@ def test_per_user_locks_do_not_conflict_and_release_cleanly(tmp_path):
         first.release()
         duplicate.release()
         other_user.release()
-    assert len(list(tmp_path.iterdir())) == 2
+    assert len(list(tmp_path.glob("system-proxy-zombie-guard-*.lock"))) == 2
 
 
 @pytest.mark.parametrize("permissions", [0o700, 0o755, 0o1777])

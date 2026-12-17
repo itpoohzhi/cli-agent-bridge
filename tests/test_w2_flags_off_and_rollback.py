@@ -133,8 +133,18 @@ class FlagsOffAndRollbackTests(unittest.TestCase):
         self.assertIsInstance(second.body[0], ast.Return)
 
     def _assert_multi_flag(self, body: list[ast.stmt]) -> None:
-        self.assertIsInstance(body[0], ast.If)
-        first = body[0]
+        first = next(
+            (
+                stmt
+                for stmt in body
+                if isinstance(stmt, ast.If)
+                and isinstance(stmt.test, ast.Call)
+                and _call_name(stmt.test.func) == "all"
+            ),
+            None,
+        )
+        self.assertIsInstance(first, ast.If)
+        assert isinstance(first, ast.If)
         self.assertIsInstance(first.test, ast.Call)
         self.assertEqual(_call_name(first.test.func), "all")
         self.assertTrue(first.test.args)

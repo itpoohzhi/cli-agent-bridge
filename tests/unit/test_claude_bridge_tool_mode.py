@@ -137,7 +137,33 @@ def test_off_error_http_no_tag_bytes(
 @pytest.mark.parametrize(
     "case", tuple(product((False, True), ("none", {"type": "none"}), TOOL_TAGS))
 )
-def test_forbid_http_no_tag_bytes(
+def test_forbid_error_http_no_tag_bytes(
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+    case: tuple,
+) -> None:
+    stream, tool_choice, tag = case
+    set_toolless_policy(monkeypatch, "error")
+    runs = harness.play(text_script("safe " + tag, 1))
+    reply = harness.post(
+        {
+            "stream": stream,
+            "tools": TOOLS,
+            "tool_choice": tool_choice,
+            "messages": [],
+        }
+    )
+    _assert_protocol_error(reply, stream)
+    log = capsys.readouterr().err
+    assert "mode=forbid" in log and "parser_error" in log
+    assert runs.closed == [True]
+
+
+@pytest.mark.parametrize(
+    "case", tuple(product((False, True), ("none", {"type": "none"}), TOOL_TAGS))
+)
+def test_forbid_text_http_preserves_literal_tags(
     harness: Harness,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture,
@@ -154,9 +180,13 @@ def test_forbid_http_no_tag_bytes(
             "messages": [],
         }
     )
-    _assert_protocol_error(reply, stream)
+    assert reply.status == 200, reply.body
+    message = _response_message(reply.body, stream)
+    assert message["content"] == "safe " + tag
+    assert message.get("tool_calls", []) == []
     log = capsys.readouterr().err
-    assert "mode=forbid" in log and "parser_error" in log
+    assert "mode=forbid" in log and "policy=text" in log
+    assert "parser_error" not in log
     assert runs.closed == [True]
 
 

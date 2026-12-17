@@ -337,5 +337,9 @@ def test_disabled_direct_model_keeps_base_penalty(gateway: Any, monkeypatch: pyt
     assert response.status == 429
     assert json.loads(response.body) == QUOTA
     assert [call["model"] for call in h.scenario.calls] == [target]
-    h.failures.assert_called_once_with(target, "http_429")
+    h.failures.assert_called_once()
+    fail_args, fail_kwargs = h.failures.call_args
+    assert fail_args[:2] == (target, "http_429")
+    assert fail_kwargs.get("transport") == "codex"
+    assert str(fail_kwargs.get("request_id", "")).startswith("req_")
     assert not server._QUOTA_CB_CACHE.is_blocked(target)

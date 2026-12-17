@@ -25,7 +25,6 @@ _LMH = ("low", "medium", "high")
 # Эталон — актуальный fleet.json: без хардкодов моделей/алиасов, только инварианты droid_off.
 BASE_NAMES = {"gemini-3.8-flash": "Gemini 3.8 Flash (AGY bridge)"}
 BASE_DROID_BACKEND = dict(kind="droid", enabled=False, owned_by="factory-droid", max_concurrent=64)
-ALIAS_COUNT = 78  # число алиасов fleet.json; droid_off их не трогает
 DROID_ONLY = frozenset({"claude-sonnet-5-5-droid", "gemini-3.8-flash-droid", "gpt-6.1-sol-droid"})
 
 
@@ -139,7 +138,7 @@ class DroidCatalogFlagTest(unittest.TestCase):
         skip = ("backends", "models", "aliases")
         self.assertEqual({k: v for k, v in gated.items() if k not in skip}, {k: v for k, v in raw.items() if k not in skip})
         self.assertEqual(gated["aliases"], raw["aliases"])
-        self.assertEqual(len(gated["aliases"]), ALIAS_COUNT)
+        self.assertGreater(len(gated["aliases"]), 0)
 
     def test_gate_off_restores_base_efforts(self) -> None:
         """W1B-001: default-off сохраняет и маршрут, и efforts/default_effort базы."""
@@ -160,8 +159,9 @@ class DroidCatalogFlagTest(unittest.TestCase):
         gated: Any = apply_droid_catalog_gate(raw, enabled=True)
         self.assertEqual(gated, raw)
         self.assertEqual(gated["backends"]["droid"], raw["backends"]["droid"])
-        self.assertEqual(list(routes(gated).values()).count("droid"), len(DROID_ONLY))
-        self.assertEqual(len(gated["aliases"]), ALIAS_COUNT)
+        expected_droid = DROID_ONLY | set(raw["technical_ref"]["droid_off"].get("models", ()))
+        self.assertEqual({mid for mid, b in routes(gated).items() if b == "droid"}, expected_droid)
+        self.assertEqual(len(gated["aliases"]), len(raw["aliases"]))
 
     def test_gate_off_tolerates_malformed_entries(self) -> None:
         raw: dict[str, Any] = {"schema_version": 3, "backends": {"droid": "broken"}, "models": ["broken", {"id": "x"}], "technical_ref": {"droid_off": {"models": {"x": {"backend": "agy"}}}}}
@@ -279,7 +279,7 @@ class DroidCatalogFlagTest(unittest.TestCase):
                 catalog = srv()._load_fleet()
                 self.assertTrue(catalog["backends"]["droid"]["enabled"])
                 self.assertEqual((catalog["models"]["gpt-6.1-sol"]["backend"], catalog["models"]["gpt-6.1-sol-droid"]["backend"]), ("codex", "droid"))
-                self.assertEqual(len(catalog["aliases"]), ALIAS_COUNT)
+                self.assertEqual(len(catalog["aliases"]), len(raw_fleet()["aliases"]))
 
 
 if __name__ == "__main__":

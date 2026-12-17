@@ -22,6 +22,7 @@ from core.route_cb import RouteCB
 from core.route_cb_guard import acquire_cb_guard
 from core.route_cb_legacy import legacy_failure_action
 from core.route_cb_policy import RouteCBConfig
+from core.v2_attempt import DeliveryState
 
 
 def _error(code: str = "admission_overloaded", *, status: int = 429) -> PassthroughRouteRefusal:
@@ -164,6 +165,9 @@ def test_runtime_normalizes_before_respond_or_raise(
         _read_presend_body=lambda _: original.response_body, _response_headers=lambda _: original.response_headers,
         _emit_response=Mock(return_value=True))
     runtime.exchange = SimpleNamespace(sink=sink)
+    runtime.delivery = DeliveryState.NOT_SENT
+    runtime.attempt_index = 0
+    runtime.open_deadline = float("inf")
     runtime.response = SimpleNamespace(status=original.status_code)
     runtime._check = lambda: None
     # Isolate the runtime decision from the presend classifier's failover policy.

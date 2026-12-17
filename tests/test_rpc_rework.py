@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import server  # noqa: E402
 from tests.gateway_policy_testlib import no_leaks as no_leaks  # noqa: E402
-from bridge_testlib import make_receipt, pid_alive, wait_until  # noqa: E402
+from bridge_testlib import droidify_raw_fleet, load_raw_fleet, make_receipt, pid_alive, wait_until  # noqa: E402
 from rpc_testlib import FakeClock, RpcCase  # noqa: E402
 from test_images_strict import ImageCase  # noqa: E402
 
@@ -353,7 +353,11 @@ class TestDroidImageTool(RpcCase):
             self.hub.launcher.read_bytes()
         )  # fake_droid отвечает на пробы как настоящий
         source.chmod(0o755)
-        with unittest.mock.patch.dict(os.environ, {"DROID_EXTRA_PROBE_MODELS": ""}):
+        probe_fleet = Path(self._tmp.name) / "probe-fleet.json"
+        probe_fleet.write_text(json.dumps(droidify_raw_fleet(load_raw_fleet())))
+        with unittest.mock.patch.dict(os.environ, {
+            "DROID_EXTRA_PROBE_MODELS": "", "DROID_DSH_BRIDGE_FLEET": str(probe_fleet),
+        }):
             receipt = droid_image.install_image(source, server.WORKSPACE)
         image = Path(receipt["image_path"])
         self.assertEqual(oct(image.stat().st_mode & 0o777), "0o500")
@@ -529,9 +533,10 @@ class TestDeliveryDecoupled(RpcCase):
     def test_rw009_slow_clients_do_not_block_next_turn_or_exhaust_compute(self):
         """RW-009: 4 медленных клиента завершили вычисление; 5-й запрос и повторный ход ключа A идут без ожидания."""
         server.MAX_CONCURRENT = 4
-        big = "X" * 3_000_000
+        self.enterContext(unittest.mock.patch.object(server, "LIVE_WRITE_TIMEOUT_S", 1.0))
+        big = "X" * 100_000
         self.hub.script(
-            [{"steps": [{"op": "text", "text": big}]}] * 4
+            [{"steps": [{"op": "text", "text": big, "pause": 0.02}] * 30}] * 4
             + [
                 {"steps": [{"op": "text", "text": "FIFTH"}]},
                 {"steps": [{"op": "text", "text": "A-AGAIN"}]},
@@ -542,9 +547,12 @@ class TestDeliveryDecoupled(RpcCase):
             self.assertTrue(
                 wait_until(lambda: len(self.hub.admissions()) >= 4, timeout=30)
             )
-            time.sleep(
-                1.0
-            )  # вычисление закончено, сервер застрял на записи в закрытое окно клиента
+            # Wait for computation/checkpoint completion, independent of host load.
+            # The sockets stay open with unread 3MB deliveries throughout.
+            self.assertTrue(wait_until(
+                lambda: all(self.chat_of(f"slow-{i}").state in ("READY", "PERSISTED") for i in range(4)),
+                timeout=30,
+            ))
             result = {}
             fifth = threading.Thread(
                 target=lambda: result.update(

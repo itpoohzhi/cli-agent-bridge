@@ -112,6 +112,7 @@ def test_usage_payload_and_build_payload_expose_loss_receipt(
 ) -> None:
     """Общий usage-exit обязан обслуживать и JSON build_payload, и SSE."""
     flags = {"history_compaction_enabled", "loss_receipt_enabled"}
+    monkeypatch.setenv("AGY_BRIDGE_LOSSLESS_ENABLED", "false")
     monkeypatch.setattr(srv, "AGY_BRIDGE_ENABLE_HEAD_PRUNING", True)
     monkeypatch.setattr(srv, "_prompt_budget", lambda _reserve=0: 256)
     monkeypatch.setattr(

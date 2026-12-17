@@ -91,7 +91,7 @@ class NoServe:
     """Сервер без фоновых потоков для существующей проверки startup."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        pass
+        self._admission_budget = server.AdmissionBudget()
 
     def serve_forever(self) -> None:
         return None

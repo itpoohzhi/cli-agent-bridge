@@ -222,7 +222,7 @@ def test_ac05_invariants() -> None:
     ]
     names = [*targets, "sq_transition.py"]
     sources = {name: (CORE / name).read_text(encoding="utf-8") for name in names}
-    limits = {"sq_outcome_classify.py": 60, "route_attempts.py": 586, "sq_transition.py": 294}
+    limits = {"sq_outcome_classify.py": 60, "route_attempts.py": 586, "sq_transition.py": 294, "request_retry_dispatch.py": 305}
     forbidden = {f"core.{name}" for name in ("dispatch", "post_route", "sq_owner", "sq_gate")}
     deps = {name: set() for name in targets}
     for name, src in sources.items():

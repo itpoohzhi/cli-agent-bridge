@@ -225,7 +225,9 @@ def _spec(backend: str) -> Any:
 
 
 @pytest.fixture()
-def live(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+def live(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> pytest.MonkeyPatch:
+    monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(tmp_path / "absent.json"))
+    monkeypatch.setenv("BRIDGE_ROUTE_CB_ENABLED", "false")
     monkeypatch.setattr(facade, "_RUNTIME", facade._RuntimeState())
     monkeypatch.setattr(facade, "prepare_post_body", lambda _route: b"{}")
     monkeypatch.setattr(facade, "_eligible", lambda *_args: True)
@@ -531,3 +533,34 @@ def test_run_failover_stops_on_created_status() -> None:
     result = api[1](_facts(), attempt)
     assert result["physical_attempts"] == 1
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("enabled,expected", [("false", ["alpha"]), ("true", ["alpha", "beta"])])
+def test_legacy_cold_start_uses_shared_borrow_flag(
+    live: pytest.MonkeyPatch, enabled: str, expected: list[str],
+) -> None:
+    """Legacy and orchestrated routing honor the same bounded borrowing switch."""
+    from core.backend_adapter import PreSendTransientError
+
+    live.setenv("retry_bucket_cold_start_fix_enabled", enabled)
+    def outcome(index: int, attempt: RouteAttempt) -> None:
+        if index == 1:
+            raise PreSendTransientError("connect failed before send")
+        attempt.advance_to(AttemptPhase.COMMITTED)
+
+    _route, calls = _drive(live, ("alpha", "beta"), outcome, primaries=0)
+    assert calls == expected
+
+
+def test_legacy_borrow_config_precedence_and_explicit_override(live: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    config = tmp_path / "flags.json"
+    config.write_text('{"retry_bucket_cold_start_fix_enabled": true}')
+    live.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(config))
+    live.setenv("retry_bucket_cold_start_fix_enabled", "false")
+    for override, expected in ((None, True), (False, False)):
+        live.setattr(facade, "_RUNTIME", facade._RuntimeState())
+        reservation = facade._begin_retry_request(RetryBudgetConfig(), 2, allow_borrow=override)
+        try:
+            assert reservation.consume() is expected
+        finally:
+            reservation.release_unused()

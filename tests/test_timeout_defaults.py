@@ -250,7 +250,7 @@ def test_agy_bridge_source_defaults():
     assert isinstance(base.args[1].args[0], ast.Constant)
     assert base.args[1].args[0].value == 600.0
     assert re.search(
-        r'protocol_version\s*=\s*"HTTP/1\.1"\s*;\s*timeout\s*=\s*1800\b', src
+        r'protocol_version\s*=\s*"HTTP/1\.1"\s*;?\s*timeout\s*=\s*1800\b', src
     )
 
 

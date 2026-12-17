@@ -52,6 +52,7 @@ def _load_agy_server() -> ModuleType:
 
 def _pin_env(monkeypatch: pytest.MonkeyPatch, compaction: str | None) -> ModuleType:
     """Зафиксировать бюджет и флаг компакции; вернуть модуль моста."""
+    monkeypatch.setenv("AGY_BRIDGE_LOSSLESS_ENABLED", "false")
     monkeypatch.setenv("AGY_BRIDGE_MAX_PROMPT_BYTES", str(_LIMIT_BYTES))
     monkeypatch.setenv("AGY_BRIDGE_MAX_PROMPT_BYTES_CAP", str(_LIMIT_BYTES))
     monkeypatch.setenv("AGY_TRUNCATION_NOTICE_ENABLED", "false")
@@ -254,6 +255,7 @@ def test_legacy_equivalence_golden_prompt_bytes(
 def _pin_compaction(
     monkeypatch: pytest.MonkeyPatch, limit: int, notice: bool = True
 ) -> ModuleType:
+    monkeypatch.setenv("AGY_BRIDGE_LOSSLESS_ENABLED", "false")
     monkeypatch.setenv("AGY_BRIDGE_MAX_PROMPT_BYTES", str(limit))
     monkeypatch.setenv("AGY_BRIDGE_MAX_PROMPT_BYTES_CAP", str(limit))
     monkeypatch.setenv(_FLAG_ENV, "true")

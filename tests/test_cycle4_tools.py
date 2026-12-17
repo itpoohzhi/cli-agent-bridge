@@ -148,17 +148,17 @@ class TestRw020Profile(unittest.TestCase):
         )
         self.assertIsNone(bg.parse_profile_maxbytes(text))
 
-    def test_rw020_stray_maxbytes_in_other_plugin_is_unreadable(self):
-        """RW-020: maxBytes в чужом плагине внутри preset-standard -> None."""
+    def test_rw020_stray_maxbytes_in_other_plugin_is_ignored(self):
+        """RW-020: maxBytes в чужом плагине внутри preset-standard не влияет на целевое значение."""
         text = self.yml(
             "          prefix: x\n", "          prefix: x\n          maxBytes: 5\n"
         )
-        self.assertIsNone(bg.parse_profile_maxbytes(text))
+        self.assertEqual(bg.parse_profile_maxbytes(text), 106496)
 
-    def test_rw020_stray_maxbytes_at_preset_level_is_unreadable(self):
-        """RW-020: maxBytes на уровне config пресета (вне пути плагина) -> None."""
+    def test_rw020_stray_maxbytes_at_preset_level_is_ignored(self):
+        """RW-020: maxBytes на уровне config пресета (вне пути плагина) не влияет на целевое значение."""
         text = self.yml("    id: standard\n", "    id: standard\n    maxBytes: 5\n")
-        self.assertIsNone(bg.parse_profile_maxbytes(text))
+        self.assertEqual(bg.parse_profile_maxbytes(text), 106496)
 
     def test_rw020_nested_maxbytes_under_agent_instructions_is_unreadable(self):
         """RW-020: вложенный дополнительный maxBytes под agent-instructions -> None."""
@@ -561,6 +561,7 @@ class TestRw013ReceiptSchema(unittest.TestCase):
                     env=dict(
                         os.environ,
                         PYTHONDONTWRITEBYTECODE="1",
+                        PYTHONPATH=str(ROOT),
                         FAKE_DROID_DIR=str(hub.base),
                         DROID_DSH_BRIDGE_FLEET=str(ROOT / "fleet.json"),
                     ),

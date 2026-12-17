@@ -1,5 +1,4 @@
 """Контракты manifest/compiler/артефактов, независимые от выданного ими результата."""
-
 from __future__ import annotations
 
 import copy
@@ -209,7 +208,7 @@ def test_stage_w2_n_openai_credential_slot_mapping(slot: int) -> None:
     doc = raw_provider(f"openai-key-{slot}")
     actual = (doc.get("routing"), doc.get("transport", {}).get("bridge"),
               doc.get("limits", {}).get("quota_group"), sorted(doc.get("models_overrides", {})))
-    expected = ({"weight": 50}, {"base_url": "http://127.0.0.1:10830/sg-openai", "api_key_env": f"OPENAI_API_KEY_{slot}"},
+    expected = ({"weight": 50 if slot == 2 else 0}, {"base_url": "http://127.0.0.1:10830/sg-openai", "api_key_env": f"OPENAI_API_KEY_{slot}"},
                 f"openai-key-{slot}", ["gpt-6.1-sol", "gpt-6.1-terra"])
     semantic_equal(actual, expected, "openai_slots")
 
@@ -227,10 +226,11 @@ def test_stage_w2_o_deepseek_slot_and_policy_fingerprint() -> None:
 
 @pytest.mark.semantic_red("native_zero_reserves")
 @pytest.mark.parametrize("pid", ["codex", "droid"])
-def test_stage_w2_p_native_zero_reserves_preserve_models(pid: str) -> None:
+def test_stage_w2_p_native_provider_weights_preserve_models(pid: str) -> None:
     doc = raw_provider(pid)
-    semantic_equal(doc.get("routing"), {"weight": 0}, "native_zero_reserves")
-    expected = {"gpt-6.1-sol", "gpt-6.1-terra"} if pid == "codex" else {
+    semantic_equal(doc.get("routing"), {"weight": 100 if pid == "codex" else 50}, "native_zero_reserves")
+    assert doc["enabled"] is (pid == "codex")
+    expected = {"gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.3-astra"} if pid == "codex" else {
         "gpt-6.1-sol", "gpt-6.1-sol-droid", "gemini-3.8-flash", "gemini-3.8-flash-droid",
         "claude-sonnet-5-5", "claude-sonnet-5-5-droid",
     }
@@ -255,15 +255,15 @@ def test_stage_w2_r_existing_bridge_weights_and_hydrogen(pid: str) -> None:
         hydrogen = doc["models_overrides"]["gemini-4-hydrogen"]
         assert hydrogen["efforts"] == ["low", "medium", "high", "xhigh"]
         assert (hydrogen["context_window"], hydrogen["max_tokens"]) == (1048576, 65536)
-        assert hydrogen["images"]["cli_registry"] == "implicit_supported"
+        assert hydrogen["images"]["cli_registry"] == "explicit_supported"
 
 
 @pytest.mark.semantic_red("muse_weight_without_retirement")
-def test_stage_w2_s_muse_weight_preserves_five_model_contracts() -> None:
+def test_stage_w2_s_muse_weight_preserves_six_model_contracts() -> None:
     doc = raw_provider("muse")
     semantic_equal(doc.get("routing"), {"weight": 100}, "muse_weight_without_retirement")
     assert set(doc["models_overrides"]) == {
-        "muse-ember-1.0", "muse-spark-1.3", "muse-spark-1.3-contributor",
+        "muse-ember-1.0", "muse-ember-1.1", "muse-spark-1.3", "muse-spark-1.3-contributor",
         "muse-wonder-1.0", "muse-wonder-full-1.0",
     }
     assert doc.get("enabled", True) is True
@@ -274,8 +274,8 @@ def test_stage_w2_t_generated_artifacts_route_owners_and_digest() -> None:
     fleet = json.loads((ROOT / "fleet.json").read_bytes())
     lock = json.loads((ROOT / "catalog.lock.json").read_bytes())
     models = {record["id"]: record for record in fleet["models"]}
-    actual = {mid: models[mid].get("routing", {}).get("legacy_backend") for mid in ("gpt-6.1-sol", "gpt-6.1-terra", "deepseek-v4.1-flash")}
-    semantic_equal(actual, {"gpt-6.1-sol": "openai-key-3", "gpt-6.1-terra": "openai-key-3", "deepseek-v4.1-flash": "neuralwatt"},
+    actual = {mid: models[mid]["backend"] for mid in ("gpt-6.1-sol", "gpt-6.1-terra", "deepseek-v4.1-flash")}
+    semantic_equal(actual, {"gpt-6.1-sol": "codex", "gpt-6.1-terra": "codex", "deepseek-v4.1-flash": "neuralwatt"},
                    "generated_weighted_catalog")
     assert lock["fleet_sha256"] == hashlib.sha256((ROOT / "fleet.json").read_bytes()).hexdigest()
     for mid, owner in actual.items():

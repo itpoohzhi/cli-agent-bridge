@@ -34,7 +34,10 @@ PROBE_PAIRS = [
 
 
 def fleet_data() -> dict:
-    return json.loads((Path(server.ROOT) / "fleet.json").read_text(encoding="utf-8"))
+    data = json.loads((Path(server.ROOT) / "fleet.json").read_text(encoding="utf-8"))
+    # Subscription tests opt in to Droid locally; the deployed backend is disabled.
+    data["backends"]["droid"]["enabled"] = True
+    return data
 
 
 @pytest.mark.parametrize(
@@ -47,13 +50,28 @@ def test_subscription_catalog(model_id: str, efforts: tuple[str, ...]) -> None:
     assert model["efforts"] == list(efforts)
     assert model["default_effort"] == "high"
     assert model["name"].endswith("(Droid bridge)")
-    assert server.BACKENDS.adapter_for_model(model_id).id == "droid"
+    from adapters import ADAPTER_KINDS
+    from core.backend_adapter import AdapterRegistry
+
+    data = fleet_data()
+    registry = AdapterRegistry.from_fleet(data, ADAPTER_KINDS, lambda: catalog, server)
+    assert registry.adapter_for_model(model_id).id == "droid"
+
+
+def test_disabled_droid_is_excluded_from_public_catalog() -> None:
+    data = json.loads((Path(server.ROOT) / "fleet.json").read_text(encoding="utf-8"))
+    assert data["backends"]["droid"]["enabled"] is False
+    catalog = server._build_catalog(data)["models"]
+    assert all(model_id not in catalog for model_id in DROID_MODEL_IDS)
 
 
 def test_removed_droid_models_absent_from_fleet() -> None:
     model_ids = {model["id"] for model in fleet_data()["models"]}
-    assert "kimi-k3.1-pro" not in model_ids
-    droid_mids = {m["id"] for m in fleet_data()["models"] if m.get("backend") == "droid"}
+    assert "kimi-k3.1-pro" in model_ids
+    droid_mids = {
+        m["id"] for m in fleet_data()["models"] if m.get("backend") == "droid"
+    }
+    assert "kimi-k3.1-pro" not in droid_mids
     assert "deepseek-v4.1-flash" not in droid_mids
     assert "deepseek-v4.1-flash" in model_ids
 
