@@ -288,27 +288,27 @@ def test_real_fleet_modalities(monkeypatch: pytest.MonkeyPatch) -> None:
     """F-001: real raw and normalized fleet expose image reserves consistently."""
     raw = json.loads((Path(__file__).resolve().parents[1] / "fleet.json").read_text())
     compiled = build_catalog(raw, default_kinds(), mode="strict", constraints_enabled=False)
+    assert "claude-p-bridge-http" not in raw["backends"]
+    assert all(r["backend"] != "claude-p-bridge-http" for m in compiled["models"].values()
+               for r in m.get("routing", {}).get("routes", ()))
     expected = {
-        "claude-sonnet-5-5": ["text", "image"],
-        "claude-opus-5-5": ["text", "image"],
-        "claude-haiku-5-5": ["text", "image"],
-        "step-5": ["text", "image"],
-        "glm-5.3-flash": ["text"],
-        "step-3.5-flash": ["text"],
-        "minimax-m4": ["text", "image"],
+        "claude-sonnet-5-5": ["text"], "claude-opus-5-5": ["text"],
+        "claude-haiku-5-5": ["text", "image"], "step-5": ["text", "image"],
+        "glm-5.3-flash": ["text"], "step-3.5-flash": ["text"], "minimax-m4": ["text", "image"],
     }
     for fleet in (compiled, raw):
         monkeypatch.setattr(server, "FLEET", fleet)
         for model_id, modalities in expected.items():
             assert server._model_modalities({}, model_id) == modalities, model_id
+    for mid in ("claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"):
+        m = compiled["models"][mid]
+        assert m["backend"] == "claude-p" and m["images"]["status"] == "unverified"
     for model_id, route_inputs in {
-        "claude-sonnet-5-5": {"claude-p": ["text"],
-                               "claude-p-bridge-http": ["text", "image"]},
-        "step-5": {"stepfun-plan": ["text", "image"],
-                   "opencode-go-step": ["text", "image"]},
+        "claude-sonnet-5-5": {"claude-p": ["text"]},
+        "claude-haiku-5-5": {"claude-p": ["text"], "opencode-go-claude": ["text", "image"]},
+        "step-5": {"stepfun-plan": ["text", "image"], "opencode-go-step": ["text", "image"]},
     }.items():
-        routes = {route["backend"]: route
-                  for route in compiled["models"][model_id]["routing"]["routes"]}
+        routes = {r["backend"]: r for r in compiled["models"][model_id]["routing"]["routes"]}
         for backend, inputs in route_inputs.items():
             assert routes[backend]["input"] == inputs
             assert supports_images(routes[backend]) is ("image" in inputs)
