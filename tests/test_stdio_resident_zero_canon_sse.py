@@ -211,9 +211,9 @@ def test_server_sse_facade_emits_zero_canon_error_without_raising() -> None:
     handler._serve_sse_body({"model": "gpt-6.1-terra"})
 
     assert handler._response_status == 503 and lease.failures == [error]
-    assert lease.discards == [] and len(written) == 2
-    assert _error_payload(written[1]) == error.response.body["error"]
-    assert "".join(written).endswith(DONE_FRAME)
+    assert lease.discards == [] and len(written) == 1
+    assert _error_payload(written[0]) == error.response.body["error"]
+    assert written[0].endswith(DONE_FRAME)
 
 
 def test_claude_bridge_forwards_prompt_and_does_not_fall_through(monkeypatch) -> None:
