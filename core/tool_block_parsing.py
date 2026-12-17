@@ -10,11 +10,10 @@ from dataclasses import dataclass
 from typing import Final, cast
 
 from core.tool_json_repair import (
-    repair_invalid_json_escapes,
-    repair_json_quotes_strict,
-    repair_trailing_tool_noise,
-    resolve_odd_quote_tool_close,
+    repair_invalid_json_escapes, repair_json_quotes_strict,
+    repair_trailing_tool_noise, resolve_odd_quote_tool_close,
 )
+from core.tool_json_repair_policy import read_tool_json_repair_policy
 from core.tool_schema_rescue import rescue_unquoted_arg_kv
 from core.tool_trailing_semicolon_repair import strict_tool_artifact_text
 from core.tool_tail_contract import DEFAULT_MAX_EXTRA_BRACES, parse_object_with_allowed_tail
@@ -141,7 +140,8 @@ def _try_fallbacks(
         if repaired is not None:
             return _try_loads(repaired)
         quoted = repair_json_quotes_strict(
-            text, escaped, allowed_arg_keys=allowed, required_arg_keys=required
+            text, escaped, allowed_arg_keys=allowed, required_arg_keys=required,
+            policy=read_tool_json_repair_policy(),
         )
         if quoted is not None:
             return _try_candidate(repair_invalid_json_escapes(quoted))
