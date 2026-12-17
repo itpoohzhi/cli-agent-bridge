@@ -15,6 +15,7 @@ from core.sq_health_owner import PairHealthOwner
 from core.sq_runtime_effects import RuntimeEffects
 from core.sq_scheduler import ProbeScheduler
 from core.sq_types import ConfigSnapshot, HealthState, PairKey
+from core.sq_writer_lease import check_writer_lease
 
 
 class RuntimeHost(Protocol):
@@ -52,6 +53,7 @@ class RuntimeLifecycle:
         self.thread: Thread | None = None
         self.active: tuple[PairKey, Event] | None = None
         self._control = RLock()
+        self._pre_stop_epoch: int | None = None
         self.shutdown_complete = True
         self.last_error: str | None = None
 
@@ -78,6 +80,7 @@ class RuntimeLifecycle:
                     return
                 if runtime._stopped and not self.shutdown_complete:
                     self._finish(time.time() if now_s is None else now_s)
+                self._pre_stop_epoch = None
                 self.stop_event.clear()
                 runtime._stopped = False
             runtime._refresh_wiring()
@@ -141,6 +144,12 @@ class RuntimeLifecycle:
         if not runtime._stopped:
             runtime._stopped = True
             runtime._started = False
+            self._pre_stop_epoch = runtime.epoch_owner.epoch
+            status = check_writer_lease(runtime.checkpoint, runtime.epoch_owner, now)
+            if status.foreign_owner:
+                _LOG.info("sq_stop_fence_foreign_owner local_epoch=%s disk_epoch=%s",
+                          runtime.epoch_owner.epoch, status.disk_epoch)
+                return
             runtime.epoch_owner.bump("stop")
             runtime.owner.update_config(runtime._config, runtime.epoch_owner.epoch, now)
 
@@ -151,8 +160,15 @@ class RuntimeLifecycle:
                 runtime.owner.restore_records((replace(record, state=HealthState.QUARANTINED,
                     recovery_generation=record.recovery_generation + 1),))
         if runtime._config.enabled and runtime._restored:
+            status = check_writer_lease(runtime.checkpoint, runtime.epoch_owner, now,
+                                        min_foreign_epoch=self._pre_stop_epoch)
+            if status.foreign_owner:
+                _LOG.warning("sq_finish_foreign_owner_skip local_epoch=%s disk_epoch=%s",
+                             runtime.epoch_owner.epoch, status.disk_epoch)
+                return
             runtime.owner.reconcile_expiries(now, runtime.epoch_owner.epoch)
-            runtime.effects.reproject(now)
+            runtime.effects.reproject(now, owner_fence_epoch=(
+                runtime.epoch_owner.epoch if self._pre_stop_epoch is None else self._pre_stop_epoch))
 
     def stop(self, now_s: float | None = None) -> bool:
         """Fence completions before join; a timed-out worker retains its lease."""
