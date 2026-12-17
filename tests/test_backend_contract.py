@@ -217,7 +217,7 @@ class TestRealAdapters(unittest.TestCase):
 
     def test_compiled_model_owners(self) -> None:
         catalog = server._load_fleet()
-        for mid, backend in (("gpt-6.1-sol", "codex"), ("gpt-6.1-terra", "codex"), ("deepseek-v4.1-flash", "neuralwatt")):
+        for mid, backend in (("gpt-6.1-sol", "codex"), ("gpt-6.1-terra", "codex"), ("deepseek-v4.1-flash", "opencode-go")):
             self.assertEqual(catalog["models"][mid]["backend"], backend, mid)
 
     def test_each_adapter_exposes_contract_and_capabilities(self):

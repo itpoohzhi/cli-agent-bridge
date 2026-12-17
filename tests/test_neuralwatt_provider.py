@@ -35,7 +35,7 @@ def test_neuralwatt_standard_manifest_loaded_and_valid() -> None:
     assert by_id["opencode-go-sub2"].routing.weight == 0
 
 
-def test_neuralwatt_standard_100_percent_routing_and_failover_order() -> None:
+def test_opencode_go_primary_routing_and_neuralwatt_reserve_order() -> None:
     fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
     assert "neuralwatt" in fleet["backends"]
     assert "neuralwatt-flex" in fleet["backends"]
@@ -46,22 +46,23 @@ def test_neuralwatt_standard_100_percent_routing_and_failover_order() -> None:
 
     models_by_id = {m["id"]: m for m in fleet["models"]}
     ds = models_by_id["deepseek-v4.1-flash"]
-    assert ds["backend"] == "neuralwatt"
-    assert ds["name"] == "DeepSeek V4.1 Flash (NeuralWatt)"
-    assert ds["efforts"] == ["off", "low", "high", "xhigh", "max"]
+    assert ds["backend"] == "opencode-go"
+    assert ds["name"] == "DeepSeek V4.1 Flash (OpenCode Go bridge)"
+    assert ds["efforts"] == ["off", "low", "high", "max"]
     assert ds["default_effort"] == "high"
-    assert ds["context_window"] == 1048560
-    assert ds["max_tokens"] == 393216
+    assert ds["context_window"] == 1000000
+    assert ds["max_tokens"] == 384000
 
-    # deepseek-direct отключён в providers.d/deepseek-direct.yaml (enabled: false, Wave B3)
+    # deepseek-direct отключён в providers.d/deepseek-direct.yaml (enabled: false, Wave B3).
+    # Явный нулевой вес NeuralWatt оставляет его резервом и исключает из основного выбора.
     routes = {r["backend"]: (r["weight"], r["priority"]) for r in ds["routing"]["routes"]}
     assert routes == {
-        "neuralwatt": (100, 5),
-        "opencode-go": (0, 10),
+        "opencode-go": (100, 10),
+        "neuralwatt": (0, 5),
     }
     for i in range(100):
         order = list(route_order("deepseek-v4.1-flash", ds, f"seed-{i}"))
-        assert order == ["neuralwatt", "opencode-go"]
+        assert order == ["opencode-go", "neuralwatt"]
 
     # Новые модели NeuralWatt Standard и Flex
     assert models_by_id["glm-5.3"]["backend"] == "neuralwatt"
@@ -85,22 +86,22 @@ def test_compile_from_disk_accepts_neuralwatt_and_flex_together() -> None:
     assert "neuralwatt" in res.fleet["backends"]
     assert "neuralwatt-flex" in res.fleet["backends"]
     ds_entry = next(m for m in res.fleet["models"] if m["id"] == "deepseek-v4.1-flash")
-    assert ds_entry["backend"] == "neuralwatt"
+    assert ds_entry["backend"] == "opencode-go"
 
 
-def test_deepseek_public_card_advertises_393216_and_xhigh_without_internal_gate() -> None:
+def test_deepseek_public_card_advertises_384000_and_max_without_internal_gate() -> None:
     import server
 
     assert "deepseek-v4.1-flash" not in server.INTERNAL_MODEL_IDS
     assert "deepseek-v4.1-flash-free" in server.INTERNAL_MODEL_IDS
     card = next(c for c in server._build_models_list() if c["id"] == "deepseek-v4.1-flash")
-    assert card["max_output_tokens"] == 393216
+    assert card["max_output_tokens"] == 384000
     fields = server.resolve_model_effort_fields("deepseek-v4.1-flash", server._effort_specs())
     assert fields is not None
-    assert tuple(fields.supported_efforts) == ("off", "low", "high", "xhigh", "max")
-    assert server._resolve_model_alias("deepseek-v4.1-flash-xhigh", server.FLEET["models"]) == (
+    assert tuple(fields.supported_efforts) == ("off", "low", "high", "max")
+    assert server._resolve_model_alias("deepseek-v4.1-flash-max", server.FLEET["models"]) == (
         "deepseek-v4.1-flash",
-        "xhigh",
+        "max",
     )
 
 

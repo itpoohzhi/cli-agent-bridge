@@ -51,7 +51,7 @@ ALTERNATES = {
 }
 DIRECT_MODELS = (
     "deepseek-v4.1-flash",
-)  # вне Droid: NeuralWatt с резервными маршрутами OpenCode и direct
+)  # вне Droid: OpenCode Go с резервным NeuralWatt и отключёнными старыми маршрутами
 SUFFIX_ALIASES = {
     **{
         f"gemini-3.8-flash-droid-{effort}": {
@@ -206,12 +206,12 @@ def test_primary_and_alternates_follow_priority(compiled: Any) -> None:
             a["provider"] for a in compiled.sidecar["models"][mid]["alternates"]
         ] == alternates
     for mid in DIRECT_MODELS:
-        assert compiled.sidecar["models"][mid]["provider"] == "neuralwatt"
-        assert backends[mid] == "neuralwatt"
+        assert compiled.sidecar["models"][mid]["provider"] == "opencode-go"
+        assert backends[mid] == "opencode-go"
         assert compiled.sidecar["models"][mid]["alternates"] == [
             {"provider": provider}
             for provider in (
-                "opencode-go",
+                "neuralwatt",
                 "opencode-go-sub1",
                 "opencode-go-sub2",
                 "deepseek-direct",
@@ -320,7 +320,7 @@ def test_suffix_alias_resolves_to_base_with_effort(compiled: Any, alias: str) ->
 
 def test_deepseek_flash_is_not_redirected_to_free(compiled: Any) -> None:
     models = build_catalog(compiled.fleet, ADAPTER_KINDS)["models"]
-    assert models["deepseek-v4.1-flash"]["backend"] == "neuralwatt"  # не droid
+    assert models["deepseek-v4.1-flash"]["backend"] == "opencode-go"  # не droid и не free
     assert "deepseek-v4.1-flash" not in _aliases()
     assert (
         "deepseek-v4.1-flash-free" in models

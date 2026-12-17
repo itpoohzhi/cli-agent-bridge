@@ -28,7 +28,7 @@ def _load_fleet():
         ("gemini-4-neon", "agy"),
         ("gemini-3.8-flash", "droid"),
         ("claude-sonnet-5-5", "claude-p"),
-        ("deepseek-v4.1-flash", "neuralwatt"),
+        ("deepseek-v4.1-flash", "opencode-go"),
         ("gpt-6.1-sol", "codex"),
     ],
 )
@@ -84,7 +84,7 @@ EXPECTED_FAMILY_PROVIDER = {
     "Google": "agy",
     "Anthropic": "claude-p",
     "OpenAI": "codex",
-    "DeepSeek": {"neuralwatt", "neuralwatt-flex", "neuralwatt-speed"},
+    "DeepSeek": {"opencode-go", "neuralwatt", "neuralwatt-flex", "neuralwatt-speed"},
     "Meta": "muse",
 }
 

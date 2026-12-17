@@ -13,7 +13,7 @@ from core.transport_routing import RouteDraw, route_order
 
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_WEIGHTS: dict[str, dict[str, int]] = {
-    "deepseek-v4.1-flash": {"neuralwatt": 100, "opencode-go": 0},
+    "deepseek-v4.1-flash": {"neuralwatt": 0, "opencode-go": 100},
     "claude-sonnet-5-5": {"agy": 0, "claude-p": 100, "claude-p-bridge-http": 0},
 }
 SEEDS = tuple(f"review-seed-{index}" for index in range(64))
@@ -56,7 +56,7 @@ def test_blocked_routes_stay_in_reserve() -> None:
 @pytest.mark.parametrize(
     ("model_id", "legacy", "disabled"),
     [
-        ("deepseek-v4.1-flash", "neuralwatt", "neuralwatt"),
+        ("deepseek-v4.1-flash", "opencode-go", "neuralwatt"),
         ("claude-sonnet-5-5", "claude-p", "claude-p"),
     ],
 )
