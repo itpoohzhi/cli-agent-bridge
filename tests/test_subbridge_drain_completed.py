@@ -739,7 +739,8 @@ def test_watch_lifecycle_retries_deferred_shutdown_after_transient_error(tmp_pat
     thread.start()
     try:
         assert life.trigger_async_drain(server) is True
-        assert life.drain_entered.wait(5)
+        assert life.drain_completed.wait(5)
+        assert server.shutdown_calls == 0  # pre-drain отложил shutdown: ретрай гарантированно в watcher'е
         life.handle_signal(signal.SIGTERM)
         thread.join(5)
         assert not thread.is_alive() and rc == [0]
@@ -752,6 +753,114 @@ def test_watch_lifecycle_retries_deferred_shutdown_after_transient_error(tmp_pat
             thread.join(3)
         life.reset()
         pg.reset_proc_groups()
+
+
+def test_log_fn_calling_watch_state_on_drain_completed_does_not_deadlock() -> None:
+    """F-014/F-015: `log_fn` зовёт `watch_state` (берёт `_turns_lock`) из колбэка `drain_completed`.
+
+    `_finish_drain` зовёт `_emit_drain_line` строго вне `_turns_lock` -> реентерабельного дедлока
+    на нерекурсивном замке нет; строка `drain_completed` записана ДО `STOPPED`/`Event.set()`.
+    """
+    lines: list[str] = []
+    life_holder: list[SubbridgeLifecycle] = []
+
+    def log_fn(message: str) -> None:
+        if message.startswith("drain_completed"):
+            life = life_holder[0]
+            assert not life.drain_completed.is_set() and life.state == DrainState.DRAINING
+            snap = life.watch_state(life.reset_gen)  # реентерабельный вызов -> без join(5) завис бы
+            assert snap.same_gen is True
+        lines.append(message)
+
+    life = make_life(log_fn=log_fn)
+    life_holder.append(life)
+    server = FakeServer()
+    results: list[dict[str, Any]] = []
+    worker = threading.Thread(target=lambda: results.append(life.run_drain_once(server)))
+    worker.start()
+    worker.join(5)
+    assert not worker.is_alive() and len(results) == 1  # дедлок означал бы вечное зависание потока
+    assert results[0]["state"] == DrainState.STOPPED and life.drain_completed.is_set()
+    assert len([ln for ln in lines if ln.startswith("drain_completed ")]) == 1
+    assert life.drain_log_errors == 0
+
+
+def test_reset_between_emit_drain_line_and_stopped_preserves_new_epoch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F-014/F-015 (сценарий 2): `reset()` между логированием `drain_completed` и публикацией `STOPPED`.
+
+    Третья перепроверка эпохи в `_finish_drain` (после `_emit_drain_line`) обязана поймать
+    устаревшую эпоху и не перетереть `state`/`drain_completed` уже завершённой новой эпохи.
+    """
+    life = make_life()
+    gen0 = life.reset_gen
+    at_emit, proceed = threading.Event(), threading.Event()
+    real_emit = life._emit_drain_line
+
+    def gated_emit(message: str) -> None:
+        if message.startswith("drain_completed") and not at_emit.is_set():  # только первая эпоха (gen0)
+            at_emit.set()
+            assert proceed.wait(5)
+        real_emit(message)
+
+    monkeypatch.setattr(life, "_emit_drain_line", gated_emit)
+    server0 = FakeServer()
+    results: list[dict[str, Any]] = []
+    worker = threading.Thread(target=lambda: results.append(life.run_drain_once(server0, expected_gen=gen0)))
+    try:
+        worker.start()
+        assert at_emit.wait(5)
+        life.reset()
+        gen1 = life.reset_gen
+        server1 = FakeServer()
+        second = life.run_drain_once(server1, expected_gen=gen1)
+        assert second["state"] == DrainState.STOPPED and second["shutdown_ok"] is True
+        assert life.drain_completed.is_set() and server1.shutdown_calls == 1
+
+        proceed.set()
+        worker.join(5)
+        assert not worker.is_alive() and len(results) == 1
+        assert results[0].get("stale") is True and results[0]["shutdown_ok"] is False
+        assert life.state == DrainState.STOPPED and life.drain_completed.is_set()  # эпохи 1, не перетёрто
+    finally:
+        proceed.set()
+        worker.join(3)
+        life.reset()
+
+
+def test_reset_after_claim_shutdown_skips_deferred_shutdown_log(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F-002: `life.reset()` между успешным `try_claim_shutdown` и `target.shutdown()`
+    в `_watch_claim_and_shutdown` — строка `drain_deferred_shutdown` не пишется (чужая эпоха)."""
+    logs: list[str] = []
+    life = make_life(log_fn=logs.append)
+    gen0 = life.reset_gen
+    server = FakeServer()
+    claimed, proceed = threading.Event(), threading.Event()
+    real_try_claim = life.try_claim_shutdown
+
+    def gated_try_claim(expected_gen: int | None) -> int:
+        result = real_try_claim(expected_gen)
+        if result == 1:
+            claimed.set()
+            assert proceed.wait(5)
+        return result
+
+    monkeypatch.setattr(life, "try_claim_shutdown", gated_try_claim)
+    worker = threading.Thread(
+        target=lambda: drain_control._watch_claim_and_shutdown(life, server, gen0, int(signal.SIGTERM))
+    )
+    try:
+        worker.start()
+        assert claimed.wait(5)
+        life.reset()
+        proceed.set()
+        worker.join(5)
+        assert not worker.is_alive()
+        assert server.shutdown_calls == 0
+        assert not [ln for ln in logs if ln.startswith("drain_deferred_shutdown")]
+    finally:
+        proceed.set()
+        worker.join(3)
+        life.reset()
 
 
 def test_watch_lifecycle_signal_precedes_async_worker_entering_draining(tmp_path: Path) -> None:

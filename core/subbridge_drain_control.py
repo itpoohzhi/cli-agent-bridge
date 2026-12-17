@@ -150,14 +150,23 @@ def enter_wait_s(environ: Mapping[str, str] | None = None) -> float:
     return value if math.isfinite(value) and value > 0 else DEFAULT_ENTER_WAIT_S
 
 
+MAX_DEFERRED_SHUTDOWN_RETRIES = 20
+
+
 def deferred_shutdown_retries(environ: Mapping[str, str] | None = None) -> int:
-    """Число попыток `target.shutdown()` watcher'ом при временной ошибке (F-002); настраивается окружением."""
+    """Число попыток `target.shutdown()` watcher'ом при временной ошибке (F-002); настраивается окружением.
+
+    Ограничено сверху `MAX_DEFERRED_SHUTDOWN_RETRIES`, чтобы мусорное значение не запустило
+    фактически бесконечный ретрай-цикл (каждая попытка ждёт `drain_poll_interval_s`).
+    """
     raw = (os.environ if environ is None else environ).get(DEFERRED_SHUTDOWN_RETRIES_ENV)
     try:
         value = int(raw) if raw else DEFAULT_DEFERRED_SHUTDOWN_RETRIES
     except ValueError:
         return DEFAULT_DEFERRED_SHUTDOWN_RETRIES
-    return value if value > 0 else DEFAULT_DEFERRED_SHUTDOWN_RETRIES
+    if value <= 0:
+        return DEFAULT_DEFERRED_SHUTDOWN_RETRIES
+    return min(value, MAX_DEFERRED_SHUTDOWN_RETRIES)
 
 
 def trigger(life: DrainControllable, server: Any = None) -> bool:
@@ -235,7 +244,8 @@ def _watch_claim_and_shutdown(life: DrainWatchable, target: Any, gen: int, sig_n
     attempts, ok = deferred_shutdown_retries(), False
     for attempt in range(attempts):
         if not life.watch_state(gen, target).same_gen:
-            break
+            life.release_shutdown(gen, False)  # F-002/F-005: reset() между ретраями — без лога устаревшей эпохи
+            return
         try:
             target.shutdown()
             ok = True
