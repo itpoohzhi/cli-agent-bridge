@@ -1031,7 +1031,7 @@ for line in sys.stdin:
     scenario.mod.MUSE_WRAPPER = str(wrapper)
 
 
-_FAKE_MSP_HEAD = """import json, os, sys, time
+_FAKE_MSP_HEAD = """import fcntl, json, os, sys, time
 from pathlib import Path
 cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 root = Path(cfg["root"]); mode = sys.argv[2]
@@ -1039,9 +1039,15 @@ root = Path(cfg["root"]); mode = sys.argv[2]
 with (root / (mode + "-argv.jsonl")).open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(sys.argv[2:]) + "\\n")
 def bump(name):
-    p = root / name
-    n = int(p.read_text(encoding="utf-8")) if p.exists() else 0
-    n += 1; p.write_text(str(n), encoding="utf-8"); return n
+    with (root / (name + ".lock")).open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        p = root / name
+        n = int(p.read_text(encoding="utf-8")) if p.exists() else 0
+        n += 1
+        tmp = root / (name + ".tmp.%d" % os.getpid())
+        tmp.write_text(str(n), encoding="utf-8")
+        os.replace(tmp, p)
+        return n
 def effect(name):
     with (root / "effects.log").open("a", encoding="utf-8") as fh:
         fh.write(str(name) + "\\n")

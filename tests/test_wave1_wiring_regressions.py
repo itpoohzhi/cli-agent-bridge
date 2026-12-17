@@ -37,6 +37,12 @@ def _load_mod(name: str, rel: str) -> ModuleType:
     spec = importlib.util.spec_from_file_location(name, ROOT / rel)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
+    if rel.startswith("bridges/agy-bridge/"):
+        bridge_root = str(ROOT / "bridges" / "agy-bridge")
+        if bridge_root not in sys.path:
+            sys.path.insert(0, bridge_root)
+        package = rel[len("bridges/agy-bridge/"):].rsplit("/", 1)[0].replace("/", ".")
+        mod.__package__ = package
     spec.loader.exec_module(mod)
     return mod
 

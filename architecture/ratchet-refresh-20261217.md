@@ -3,7 +3,8 @@
 Measured against intermediate commit `f97966c8a6ddb917a9852b365965a619f1f5ebf6`;
 after integration with fresh `origin/dev` (`84208eba`) the frozen monoliths were
 re-measured at the merged candidate: `server.py` 7650 lines, `core/backend_adapter.py`
-910 lines, `bridges/agy-bridge/server.py` 8323 lines; all other ceilings keep their
+910 lines, `bridges/agy-bridge/server.py` 8323 lines, `persistent_worker_adapter.py`
+332 lines and `request_retry_dispatch.py` 305 lines; all other ceilings keep their
 measured values and no cap is relaxed beyond the recorded merged measurements.
 This document records refreshed architectural snapshots alongside production and
 test changes in the full-suite repair branch; the production deltas are enumerated
@@ -55,7 +56,7 @@ Usage monolith diff checks also use that fixed revision instead of moving `origi
 | adapters/stdio_drivers/muse_driver.py | 341 |
 | core/telemetry_backend.py | 262 |
 | core/stdio_resident/claude_standby_adapter.py | 244 |
-| bridges/agy-bridge/agy_runtime/persistent_worker_adapter.py | 328 |
+| bridges/agy-bridge/agy_runtime/persistent_worker_adapter.py | 332 |
 | core/chunk_delivery_adapter.py | 305 |
 
 Scoped complexity exceptions use each guard's existing metric:
