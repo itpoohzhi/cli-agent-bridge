@@ -26,15 +26,23 @@ from adapters import ADAPTER_KINDS  # noqa: E402
 from core.backend_adapter import AdapterRegistry  # noqa: E402
 from core.model_penalty import ModelPenaltyTracker  # noqa: E402
 
-ALIASES = (
-    "gemini-4-argon-high",
-    "gemini-4-argon-medium",
-    "gemini-4-argon-low",
+PASSTHROUGH_ALIASES = (
+    "gemini-4-neon-high",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-low",
+    "gemini-4-neon-xhigh",
+    "gemini-4-carbon-high",
+    "gemini-4-carbon-medium",
+    "gemini-4-carbon-low",
+    "deepseek-v4.1-flash-free-max",
+)
+
+
+ALIASES = PASSTHROUGH_ALIASES + (
     "gpt-6.1-terra-high",
     "gpt-6.1-terra-medium",
     "gpt-6.1-terra-low",
     "claude-opus-5-5-high",
-    "deepseek-v4.1-flash-free-max",
 )
 
 
@@ -151,7 +159,7 @@ def wire(monkeypatch, tmp_path):
         raw = (
             body
             if isinstance(body, bytes)
-            else json.dumps(body or {"model": "gemini-4-argon"}).encode()
+            else json.dumps(body or {"model": "gemini-4-neon"}).encode()
         )
         conn = http.client.HTTPConnection("127.0.0.1", bridge.server_port, timeout=10)
         try:
@@ -186,7 +194,7 @@ def header_values(headers, name):
 @pytest.mark.parametrize("stream", [False, True])
 def test_request_id_from_header_is_echoed_and_forwarded(wire, stream):
     status, headers, _ = wire.call(
-        {"model": "gemini-4-argon", "stream": stream},
+        {"model": "gemini-4-neon", "stream": stream},
         {"x-request-id": "req_test1", "X-Subagent-Id": "architect-1"},
     )
     assert status == 200
@@ -241,7 +249,7 @@ def test_colon_request_id_is_rejected_but_allowlisted_id_passes():
 )
 def test_crlf_and_injection_ids_rejected(wire, value):
     status, headers, _ = wire.call(
-        {"model": "gemini-4-argon", "request_id": value, "subagent_id": value}
+        {"model": "gemini-4-neon", "request_id": value, "subagent_id": value}
     )
     assert status == 200
     assert re.fullmatch(r"req_[0-9a-f]{12}", header_values(headers, "x-request-id")[0])
@@ -413,11 +421,16 @@ def test_attribution_disabled_kill_switch(wire, monkeypatch):
     assert server._trace_headers(server.RequestTrace("rid", "sid", "header")) == []
 
 
-@pytest.mark.parametrize("alias", ALIASES)
-def test_effort_alias_resolves_passthrough(wire, alias):
-    status, _, _ = wire.call({"model": alias})
+@pytest.mark.parametrize("alias", PASSTHROUGH_ALIASES)
+def test_effort_alias_resolves_passthrough(wire, alias, monkeypatch):
     base, _, effort = alias.rpartition("-")
-    assert status == 200
+    headers = {}
+    if base in server.INTERNAL_MODEL_IDS:
+        # Внутренние модели требуют отдельной авторизации даже на loopback-стенде.
+        monkeypatch.setattr(server, "_INTERNAL_SERVICE_KEY", "internal-alias-test-key")
+        headers["X-Internal-Service-Key"] = "internal-alias-test-key"
+    status, _, body = wire.call({"model": alias}, headers=headers)
+    assert status == 200, body
     assert json.loads(wire.records[-1][1]) == {
         "model": base,
         "reasoning_effort": effort,
@@ -425,12 +438,12 @@ def test_effort_alias_resolves_passthrough(wire, alias):
 
 
 def test_exact_id_body_untouched(wire):
-    raw = b'{ "model" : "gemini-4-argon", "reasoning_effort": "low", "messages": [] }\n'
+    raw = b'{ "model" : "gemini-4-neon", "reasoning_effort": "low", "messages": [] }\n'
     assert wire.call(raw)[0] == 200
     assert wire.records[-1][1] == raw
     assert (
         server._resolve_model_alias(
-            "gemini-4-argon-high", {"gemini-4-argon-high": {}, "gemini-4-argon": {}}
+            "gemini-4-neon-high", {"gemini-4-neon-high": {}, "gemini-4-neon": {}}
         )
         is None
     )
@@ -438,7 +451,7 @@ def test_exact_id_body_untouched(wire):
 
 def test_unknown_suffix_404(wire):
     status, headers, body = wire.call(
-        {"model": "gemini-4-argon-turbo"}, {"X-Request-Id": "req_unknown"}
+        {"model": "gemini-4-neon-turbo"}, {"X-Request-Id": "req_unknown"}
     )
     assert status == 404 and json.loads(body)["error"]["code"] == "model_not_found"
     assert header_values(headers, "x-request-id") == ["req_unknown"]
@@ -447,8 +460,8 @@ def test_unknown_suffix_404(wire):
 
 def test_alias_kill_switch_404(wire, monkeypatch):
     monkeypatch.setattr(server, "EFFORT_ALIAS_ENABLED", False)
-    assert wire.call({"model": "gemini-4-argon-high"})[0] == 404
-    assert wire.call({"model": "gemini-4-argon"})[0] == 200
+    assert wire.call({"model": "gemini-4-neon-high"})[0] == 404
+    assert wire.call({"model": "gemini-4-neon"})[0] == 200
 
 
 def test_models_lists_advertised_aliases(wire, monkeypatch):
@@ -480,7 +493,7 @@ def test_models_default_does_not_advertise_aliases(wire, monkeypatch):
 
 
 def test_models_env_enables_only_requested_aliases(wire, monkeypatch):
-    requested = ("gemini-4-argon-high", "gpt-6.1-terra-high")
+    requested = ("gemini-4-neon-high", "gpt-6.1-terra-high")
     monkeypatch.setenv("BRIDGE_ADVERTISE_EFFORT_ALIASES", ",".join(requested))
     cfg = server._load_request_config()
     assert cfg["ADVERTISED_EFFORT_ALIASES"] == requested

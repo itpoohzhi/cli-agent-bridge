@@ -765,7 +765,7 @@ class TestEffortAndModel(BridgeCase):
         super().setUp()
         # Обе Gemini проверяются через тот же изолированный FakeDroid-стенд.
         data = droidify_raw_fleet(load_raw_fleet())
-        find_model(data, "gemini-4-argon")["backend"] = "droid"
+        find_model(data, "gemini-4-carbon")["backend"] = "droid"
         install_droid_stand(data)
 
     def _post_logged(self, body):
@@ -799,7 +799,7 @@ class TestEffortAndModel(BridgeCase):
         wanted = {
             "claude-sonnet-5-5": ["low", "medium", "high", "max"],
             "gemini-3.8-flash": ["low", "medium", "high"],
-            "gemini-4-argon": ["low", "medium", "high"],
+            "gemini-4-carbon": ["low", "medium", "high"],
             "gpt-6.1-sol": ["low", "medium", "high"],
         }
         for model, efforts in wanted.items():
@@ -827,7 +827,7 @@ class TestEffortAndModel(BridgeCase):
             ("claude-sonnet-5-5", "max", "max"),  # exact allowed
             ("claude-sonnet-5-5", "max\n", "max"),  # strip до проверки
             ("gemini-3.8-flash", "medium", "medium"),  # exact allowed effort
-            ("gemini-4-argon", "xhigh", "high"),
+            ("gemini-4-carbon", "xhigh", "high"),
             ("claude-sonnet-5-5", "HIGH", "high"),  # case-insensitive exact
             ("claude-sonnet-5-5", "none", "high"),  # unknown -> default (high)
             ("gpt-6.1-sol", "xhigh", "high"),  # nearest lower
@@ -845,7 +845,7 @@ class TestEffortAndModel(BridgeCase):
             self.assertGreater(len(self.hub.inits()), before_inits)
         # Ниже минимума модели уровень не повышается: 400 без запуска (AD-006).
         for model, effort in (
-            ("gemini-4-argon", "minimal"),
+            ("gemini-4-carbon", "minimal"),
             ("claude-sonnet-5-5", "off"),
             ("gpt-6.1-sol", "off"),
         ):
