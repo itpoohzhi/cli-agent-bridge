@@ -274,6 +274,7 @@ def test_multiroute_deepseek_uses_live_opencode_go_when_neuralwatt_quarantined(s
     assert sq_env.upstream_calls == [("opencode-go", {
         "model": "deepseek-v4.1-flash-og",
         "messages": [{"role": "user", "content": "compact"}],
+        "reasoning_effort": "low",
     })]
     assert sq_env.failure_calls == []
     assert sq_env.success_calls == [(("deepseek-v4.1-flash",), {"transport": "opencode-go"})]
@@ -379,6 +380,7 @@ def test_notes_blocked_skips_without_penalty_and_honours_bypass_header(sq_env: _
     assert sq_env.upstream_calls == [("claude-p", {
         "model": "claude-haiku-5-5",
         "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": "low",
     })]
 
 
