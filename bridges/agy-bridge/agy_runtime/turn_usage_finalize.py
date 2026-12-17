@@ -57,9 +57,9 @@ def ensure_drained_before_usage(
         thread = getattr(tail, "thread", None)
         join_fn = getattr(thread, "join", None)
         rem_join = _remaining(deadline, clock)
-        if all((callable(join_fn), rem_join > 0.0)):
-            if callable(join_fn):
-                _ = join_fn(timeout=rem_join)
+        not_unstarted = not (isinstance(thread, threading.Thread) and thread.ident is None)
+        if callable(join_fn) and rem_join > 0.0 and thread is not threading.current_thread() and not_unstarted:
+            _ = join_fn(timeout=rem_join)
         did_drain = True
     emit_agy_turn_telemetry(run, out)
     return did_drain

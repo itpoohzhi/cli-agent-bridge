@@ -257,7 +257,7 @@ from core.agy_capacity_guard import (  # noqa: E402
     summarize_capacity_text,
 )
 from agy_runtime.chat_key_policy import resolve_agy_chat_key  # noqa: E402
-from agy_runtime.effort_reject_fallback import record_effort_rejection, should_fallback_effortless  # noqa: E402
+from agy_runtime.effort_reject_fallback import build_effort_telemetry as _eff_tel, record_effort_rejection, should_fallback_effortless  # noqa: E402
 from core.session_continuity import ContinuityConfig, ContinuityIndex  # noqa: E402
 from core.prompt_truncation_notice import HISTORY_PRUNED_MARKER, MIDDLE_PRUNED_MARKER, NoticePolicy, with_truncation_notice  # noqa: E402
 from core.cli_rejection import is_deterministic_cli_rejection  # noqa: E402
@@ -5853,7 +5853,7 @@ class Run:
             self._tail.drain_deadline = started + min(budget_s, DRAIN_WINDOW_S)
         self._proc_done.set()
         thread = self._tail.thread
-        if thread is not threading.current_thread():
+        if thread is not None and thread is not threading.current_thread() and not (isinstance(thread, threading.Thread) and thread.ident is None):
             thread.join(timeout=max(0.0, join_budget - (time.monotonic() - started)))
         with self._emit_lock:
             self.drain_closed = True
@@ -7180,8 +7180,11 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     time.sleep(_retry_pause_s(attempt))
                     continue
+                _cat_st = ctx.get("catalog_status") if isinstance(ctx.get("catalog_status"), str) else None
                 if not delivered and should_fallback_effortless(
-                    out, str(effort), already_retried=effort_fallback_used, config_path=DYNAMIC_CONFIG_PATH
+                    out, str(effort), already_retried=effort_fallback_used, config_path=DYNAMIC_CONFIG_PATH,
+                    catalog_status=_cat_st, stderr="".join(getattr(run, "err_box", ()) or ()),
+                    catalog_healthy=(lambda: _LIVE_CATALOG_PROBE.get(_catalog_scope(), force=True).status == "ok") if (_cat_st is not None and _live_catalog_preflight_enabled()) else None,
                 ):
                     if ctx.get("hot_resumed"):
                         if isinstance((exp_st := ctx.get("explicit_state")), ExplicitTurnState) and exp_st.handled:
@@ -7192,12 +7195,7 @@ class Handler(BaseHTTPRequestHandler):
                         ctx["hot_resumed"], ctx["conversation_id"] = False, ""
                         ctx["prompt"] = resolve_ctx_prompt(ctx, "full_prompt")
                     record_effort_rejection(str(model), str(effort), catalog_scope=_catalog_scope())
-                    from agy_runtime.effort_reject_fallback import build_effort_telemetry as _eff_tel
-
-                    ctx["effort_telemetry"] = _eff_tel(
-                        str(effort), "off", "effort_reject_fallback",
-                        requested_source=str(ctx.get("effort_source") or ""),
-                    )
+                    ctx["effort_telemetry"] = _eff_tel(str(effort), "off", "effort_reject_fallback", requested_source=str(ctx.get("effort_source") or ""))
                     effort, ctx["effort"], ctx["effort_source"], effort_fallback_used = "off", "off", "effort_reject_fallback", True
                     ctx["cli_effort_override"] = ()
                     _tel = ctx["effort_telemetry"]
@@ -7871,6 +7869,7 @@ class Handler(BaseHTTPRequestHandler):
                 "effort": effort,
                 "effort_source": effort_source,
                 "cli_effort_override": preflight_adm.cli_effort_args if preflight_adm is not None else None,
+                "catalog_status": preflight_adm.catalog_status if preflight_adm is not None else None,
                 "effort_telemetry": _effort_cap.ingress_telemetry(req.get("reasoning_effort"), FLEET["models"][model_id], effort, effort_source),
                 "extra_env": extra_env,
                 "prompt": prompt,
