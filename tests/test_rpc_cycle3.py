@@ -1021,6 +1021,7 @@ class TestStartup(GuardCase):
             mock.patch.object(server.signal, "signal"),
             mock.patch.object(server.threading.Thread, "start"),
             mock.patch.object(server.GUARD, "start") as started,
+            mock.patch.object(server, "get_sq_runtime", return_value=mock.Mock(is_enabled=lambda: False)),
         ):
             server.main()
         return started

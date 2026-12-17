@@ -169,7 +169,7 @@ def test_f002_cancel_turn_runs_callbacks_before_release_and_protects_slot_on_unr
     turn.add_cancel_callback(lambda: order.append("cb"))
     turn.pgid = None
     monkeypatch.setattr(mgr, "unregister_child_pgid", lambda _p: (_ for _ in ()).throw(RuntimeError("boom")))
-    mgr.cancel_turn(turn.turn_id, reason="client_disconnected")
+    mgr.cancel_turn(turn.turn_id, owner_token_hash="h1", reason="client_disconnected")
     # Default flag=False releases slot BEFORE callbacks (RW-001/F-005), and try/finally protects slot
     assert order == ["release", "cb"]
     reset_hub_p12_seam_for_tests()
@@ -199,7 +199,7 @@ def test_f006_cancel_turn_flag_on_live_pgid_reaps_without_reap_leader(
     )
     try:
         turn.pgid = proc.pid
-        mgr.cancel_turn(turn.turn_id, reason="client_disconnected")
+        mgr.cancel_turn(turn.turn_id, owner_token_hash="h1", reason="client_disconnected")
         assert released.wait(timeout=4.0), "slot must release after TERM->ESRCH+reap even with reap_leader=None"
         assert PosixProcProbe().probe_group(proc.pid) is GroupProbeStatus.GONE_ESRCH
     finally:
@@ -227,7 +227,7 @@ def test_f015_cancel_turn_flag_off_keeps_pgid_registered_until_terminate_pgid(
     turn.add_cancel_callback(lambda: events.append("cb"))
     monkeypatch.setattr(mgr, "unregister_child_pgid", lambda p: events.append(f"unreg:{p}"))
     monkeypatch.setattr(mgr, "_terminate_pgid", lambda p, g: (events.append(f"term:{p}"), mgr.unregister_child_pgid(p)))
-    mgr.cancel_turn(turn.turn_id, reason="client_disconnected")
+    mgr.cancel_turn(turn.turn_id, owner_token_hash="h1", reason="client_disconnected")
     assert events == ["slot", "cb", "term:55555", "unreg:55555"]
     reset_hub_p12_seam_for_tests()
 
