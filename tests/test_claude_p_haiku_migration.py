@@ -112,7 +112,7 @@ def test_recompiled_fleet_haiku_primary_claude_p_with_failover() -> None:
     haiku = models[HAIKU]
     routes = {r["route_id"]: (r["weight"], r["priority"]) for r in haiku["routing"]["routes"]}
     assert haiku["backend"] == "claude-p" and "off" in haiku["efforts"] and haiku["context_window"] == 1_000_000
-    assert routes == {"claude-p": (100, 10), "claude-p-bridge-http": (0, 15), "opencode-go-claude": (0, 15)}
+    assert routes == {"claude-p": (100, 10), "opencode-go-claude": (0, 15)}
     for mid in ("claude-sonnet-5-5", "claude-opus-5-5"):
         assert models[mid]["backend"] == "claude-p"
         assert {r["route_id"]: (r["weight"], r["priority"]) for r in models[mid]["routing"]["routes"]}["agy"] == (0, 20)
