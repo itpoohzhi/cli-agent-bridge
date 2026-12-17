@@ -168,11 +168,11 @@ def test_fleet_delta_only_allowed_additions() -> None:
     raw = (ROOT / "fleet.json").read_bytes()
     assert hashlib.sha256(raw).hexdigest() == "fd982b9bcfa8a33b4c9fa9cd7465a188b8b39008b9e0861c6feb3788b582f5c7"
     cur = json.loads(raw)
-    assert cur["backends"][BRIDGE]["kind"] == "passthrough"
+    assert BRIDGE not in cur["backends"]
     models = {m["id"]: m for m in cur["models"]}
     for mid in (SONNET, "claude-haiku-5-5"):
         routes = models[mid]["routing"]["routes"]
-        assert any(r["backend"] == BRIDGE and r["weight"] == 0 for r in routes)
+        assert all(r["backend"] != BRIDGE for r in routes)
 
 
 def _complexity(node: ast.AST) -> int:
@@ -193,7 +193,8 @@ def _arg_count(node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
 
 
 def test_modularity_file_and_function_budgets() -> None:
-    for rel in (*SMALL_PY, "providers.d/claude-p-bridge-http.yaml"):
+    assert not (ROOT / "providers.d/claude-p-bridge-http.yaml").exists()
+    for rel in SMALL_PY:
         text = (ROOT / rel).read_text(encoding="utf-8")
         assert len(text.splitlines()) <= 300, rel
     for rel in SMALL_PY:
