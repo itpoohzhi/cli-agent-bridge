@@ -28,11 +28,22 @@ from core.lossless_failure_policy import (
     extract_lossless_failure_facts,
     telemetry_fields,
 )
+from core.pre_turn_failure_policy import detect_pre_turn_failure
 from core.replay_policy import (
     apply_budget_to_proof,
     build_replay_proof,
     calculate_retry_budget,
 )
+from core.runtime_env import flag_enabled
+from core.transport_failure_classifier import classify_transport_failure
+from core.transport_failure_contracts import FLAG_ENV_BY_FIELD, FailureKind
+
+_TRANSPORT_CLASSIFIER_ENV = dict(FLAG_ENV_BY_FIELD)["transport_failure_classifier"]
+
+
+def _is_transport_transient_error(err: object) -> bool:
+    return classify_transport_failure(err).kind is FailureKind.NETWORK_TRANSIENT
+
 
 _LOG_LOCK = threading.Lock()
 _LOGGED_ATTR = "_lossless_failure_logged"
@@ -192,14 +203,31 @@ def attach_lossless_failure(
     run: object,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, object]:
-    """Прикрепить структурные факты провала доставки к терминальному `out` (+ телеметрия)."""
+    """Прикрепить структурные факты провала доставки к терминальному `out` (+ телеметрия).
+
+    Без зафиксированного `_lossless_result` (ACK/stdin фазы не достигались) это может быть
+    стартовый сбой до первого хода модели: `detect_pre_turn_failure` даёт положительное
+    доказательство только по фактам терминального `out`, никогда по имени агента.
+    """
     if not out.get("state"):
         return out
     res = cast("object | None", getattr(run, "_lossless_result", None))
-    if res is None or getattr(res, "ok", True) is not False:
+    if res is not None and getattr(res, "ok", True) is not False:
         return out
     if "out_bytes" not in out:
         out["out_bytes"] = len(str(out.get("text") or "").encode("utf-8"))
+    if res is None:
+        pre_turn = detect_pre_turn_failure(
+            out,
+            is_transport_error=_is_transport_transient_error,
+            enabled=flag_enabled(_TRANSPORT_CLASSIFIER_ENV),
+        )
+        if pre_turn is None:
+            return out
+        out["lossless_failure"] = {
+            "reason": pre_turn.reason,
+            "had_progress": pre_turn.had_progress,
+        }
     facts = extract_lossless_failure_facts(out, result=res)
     if facts is None:
         return out

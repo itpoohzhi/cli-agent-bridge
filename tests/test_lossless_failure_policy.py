@@ -211,9 +211,11 @@ def test_telemetry_placeholders_for_unknown_values() -> None:
 
 
 def test_constants_shape() -> None:
+    from core.pre_turn_failure_policy import PRE_TURN_STARTUP_REASON
+
     assert fp.PRECOMMIT_FAILURE_REASONS == fp.ACK_TIMEOUT_REASONS | set(
         fp.STDIN_FAILURE_CODES
-    )
+    ) | {PRE_TURN_STARTUP_REASON}
     assert fp.ACK_TIMEOUT_REASONS == {
         "chunk_ack_timeout",
         "ack_phase_timeout",

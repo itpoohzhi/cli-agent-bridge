@@ -22,6 +22,7 @@ from core.replay_policy import (  # noqa: E402
     build_replay_proof,
     calculate_retry_budget,
     parse_retry_budget,
+    parse_retry_budget_header,
     quota_failover_eligibility,
 )
 from core.route_attempts import (  # noqa: E402
@@ -83,6 +84,37 @@ def test_invalid_or_zero_retry_header_is_fail_closed(value: object) -> None:
     assert parse_retry_budget(value) == 0
 
 
+@pytest.mark.parametrize("no_retry_value", ["1", "true", "True", "yes", "on", " 1 "])
+def test_no_retry_header_forces_zero_budget_even_with_explicit_budget(
+    no_retry_value: str,
+) -> None:
+    headers = {
+        "X-Bridge-No-Retry": no_retry_value,
+        "X-Bridge-Retry-Budget": "2",
+    }
+    assert parse_retry_budget_header(headers) == 0
+
+
+@pytest.mark.parametrize("no_retry_value", [None, "", "0", "false", "no", "off"])
+def test_no_retry_header_absent_or_false_leaves_budget_header_authoritative(
+    no_retry_value: str | None,
+) -> None:
+    headers = {"X-Bridge-Retry-Budget": "2"}
+    if no_retry_value is not None:
+        headers["X-Bridge-No-Retry"] = no_retry_value
+    assert parse_retry_budget_header(headers) == 2
+
+
+def test_no_retry_header_is_case_insensitive_and_order_independent() -> None:
+    headers = [("x-bridge-retry-budget", "1"), ("X-BRIDGE-NO-RETRY", "1")]
+    assert parse_retry_budget_header(headers) == 0
+
+
+def test_retry_budget_header_without_items_method_is_fail_closed() -> None:
+    assert parse_retry_budget_header(None) == 0
+    assert parse_retry_budget_header(()) == 0
+
+
 def test_quota_failover_is_default_off_and_requires_distinct_group() -> None:
     assert not quota_failover_eligibility("account-a", ["account-b"]).eligible
     assert not quota_failover_eligibility(
@@ -96,8 +128,11 @@ def test_quota_failover_is_default_off_and_requires_distinct_group() -> None:
 
 @pytest.mark.parametrize(
     ("opt_in", "groups", "expected"),
-    [(False, ("a", "b"), ["first"]), (True, ("a", "a"), ["first"]),
-     (True, ("a", "b"), ["first", "second"])],
+    [
+        (False, ("a", "b"), ["first"]),
+        (True, ("a", "a"), ["first"]),
+        (True, ("a", "b"), ["first", "second"]),
+    ],
 )
 def test_working_router_applies_quota_group_opt_in(
     opt_in: bool, groups: tuple[str, str], expected: list[str]
@@ -116,15 +151,28 @@ def test_working_router_applies_quota_group_opt_in(
             )
         return "ok"
 
-    ports = SimpleNamespace(ready=lambda _: True, acquire=lambda *_: lease,
-        execute=execute, retry_token=lambda: True, cancelled=lambda: False)
+    ports = SimpleNamespace(
+        ready=lambda _: True,
+        acquire=lambda *_: lease,
+        execute=execute,
+        retry_token=lambda: True,
+        cancelled=lambda: False,
+    )
     failovers = {
-        name: RouteFailover(frozenset({429}), quota_group=group,
-            quota_failover_opt_in=opt_in if name == "first" else False)
+        name: RouteFailover(
+            frozenset({429}),
+            quota_group=group,
+            quota_failover_opt_in=opt_in if name == "first" else False,
+        )
         for name, group in zip(("first", "second"), groups, strict=True)
     }
-    runner = RouteAttemptRunner(("first", "second"), ports,
-        RetryBudgetConfig(), lambda: 0.0, failover_by_backend=failovers)
+    runner = RouteAttemptRunner(
+        ("first", "second"),
+        ports,
+        RetryBudgetConfig(),
+        lambda: 0.0,
+        failover_by_backend=failovers,
+    )
     if len(expected) == 1:
         with pytest.raises(RouteRefusal):
             runner.run()
@@ -169,7 +217,10 @@ def test_authorization_bearer_value_is_fully_redacted() -> None:
     [
         ('"api_key": "opaque123"', '"api_key": "[REDACTED]"'),
         ('"token": "secret456"', '"token": "[REDACTED]"'),
-        ('"authorization": "Basic dXNlcjpwYXNz"', '"authorization": "Basic [REDACTED]"'),
+        (
+            '"authorization": "Basic dXNlcjpwYXNz"',
+            '"authorization": "Basic [REDACTED]"',
+        ),
         ("token=opaque-val", "token=[REDACTED]"),
         ("Authorization: Basic dXNlcjpwYXNz", "Authorization: Basic [REDACTED]"),
         ("Authorization: Bearer xyz", "Authorization: Bearer [REDACTED]"),
@@ -184,13 +235,28 @@ def test_secret_fields_keep_diagnostic_prefix(raw: str, safe: str) -> None:
 @pytest.mark.parametrize(
     ("out", "expected"),
     [
-        ({"status_code": 429, "headers": {"Retry-After": "4"}}, (429, {"Retry-After": "4"})),
-        ({"upstream_status_code": None, "status_code": 429,
-          "upstream_headers": None, "headers": {"Retry-After": "4"}},
-         (429, {"Retry-After": "4"})),
-        ({"upstream_status_code": 503, "status_code": 429,
-          "upstream_headers": {"X": "canonical"}, "headers": {"X": "legacy"}},
-         (503, {"X": "canonical"})),
+        (
+            {"status_code": 429, "headers": {"Retry-After": "4"}},
+            (429, {"Retry-After": "4"}),
+        ),
+        (
+            {
+                "upstream_status_code": None,
+                "status_code": 429,
+                "upstream_headers": None,
+                "headers": {"Retry-After": "4"},
+            },
+            (429, {"Retry-After": "4"}),
+        ),
+        (
+            {
+                "upstream_status_code": 503,
+                "status_code": 429,
+                "upstream_headers": {"X": "canonical"},
+                "headers": {"X": "legacy"},
+            },
+            (503, {"X": "canonical"}),
+        ),
     ],
 )
 def test_extract_upstream_error_meta_fallbacks(
@@ -222,6 +288,7 @@ def test_status_only_429_and_quota_429_have_distinct_failover_contracts() -> Non
     def run(body: bytes, opt_in: bool, groups: tuple[str, str]) -> list[str]:
         seen: list[str] = []
         lease = SimpleNamespace(finish=lambda *_: None, close=lambda: None)
+
         def execute(backend: str, attempt: Any) -> str:
             seen.append(backend)
             if backend == "first":
@@ -229,13 +296,29 @@ def test_status_only_429_and_quota_429_have_distinct_failover_contracts() -> Non
                 attempt.advance(AttemptPhase.RESPONSE_HEADERS, 429)
                 raise RouteRefusal(429, response_body=body)
             return "ok"
-        ports = SimpleNamespace(ready=lambda _: True, acquire=lambda *_: lease,
-            execute=execute, retry_token=lambda: True, cancelled=lambda: False)
-        failovers = {name: RouteFailover(frozenset({429}), quota_group=group,
-            quota_failover_opt_in=opt_in if name == "first" else False)
-            for name, group in zip(("first", "second"), groups, strict=True)}
-        runner = RouteAttemptRunner(("first", "second"), ports, RetryBudgetConfig(),
-            lambda: 0.0, failover_by_backend=failovers)
+
+        ports = SimpleNamespace(
+            ready=lambda _: True,
+            acquire=lambda *_: lease,
+            execute=execute,
+            retry_token=lambda: True,
+            cancelled=lambda: False,
+        )
+        failovers = {
+            name: RouteFailover(
+                frozenset({429}),
+                quota_group=group,
+                quota_failover_opt_in=opt_in if name == "first" else False,
+            )
+            for name, group in zip(("first", "second"), groups, strict=True)
+        }
+        runner = RouteAttemptRunner(
+            ("first", "second"),
+            ports,
+            RetryBudgetConfig(),
+            lambda: 0.0,
+            failover_by_backend=failovers,
+        )
         try:
             runner.run()
         except RouteRefusal:
@@ -276,8 +359,8 @@ def test_quoted_secrets_with_escaped_and_nested_quotes_and_spaces() -> None:
 
 def test_escaped_nested_json_and_truncated_unclosed_quote_redacted() -> None:
     for raw, leak in (
-        (r'{\"password\": \"hunter2\"}', "hunter2"),
-        (r'api_key=\"abc123opaque\"', "abc123opaque"),
+        (r"{\"password\": \"hunter2\"}", "hunter2"),
+        (r"api_key=\"abc123opaque\"", "abc123opaque"),
         ('"token": "truncated_secret_value', "truncated_secret_value"),
         (r"password=\hunter2", "hunter2"),
         (r"password=abc\def", "def"),
@@ -303,16 +386,27 @@ def test_quota_body_with_non_429_status_still_enforces_opt_in() -> None:
             return "ok"
 
         ports = SimpleNamespace(
-            ready=lambda _: True, acquire=lambda *_: lease,
-            execute=execute, retry_token=lambda: True, cancelled=lambda: False,
+            ready=lambda _: True,
+            acquire=lambda *_: lease,
+            execute=execute,
+            retry_token=lambda: True,
+            cancelled=lambda: False,
         )
         failovers = {
-            name: RouteFailover(frozenset({503}), quota_group=group,
-                                quota_failover_opt_in=opt_in if name == "first" else False)
+            name: RouteFailover(
+                frozenset({503}),
+                quota_group=group,
+                quota_failover_opt_in=opt_in if name == "first" else False,
+            )
             for name, group in zip(("first", "second"), groups, strict=True)
         }
-        runner = RouteAttemptRunner(("first", "second"), ports, RetryBudgetConfig(),
-                                    lambda: 0.0, failover_by_backend=failovers)
+        runner = RouteAttemptRunner(
+            ("first", "second"),
+            ports,
+            RetryBudgetConfig(),
+            lambda: 0.0,
+            failover_by_backend=failovers,
+        )
         try:
             runner.run()
         except RouteRefusal:
@@ -324,13 +418,21 @@ def test_quota_body_with_non_429_status_still_enforces_opt_in() -> None:
     assert run(True, ("a", "b")) == ["first", "second"]
 
 
-_QUOTA_402 = b'{"error":{"type":"payment_required","message":"credit exhausted: quota reached"}}'
-_QUOTA_403 = b'{"error":{"type":"permission_error","message":"quota exceeded for this account"}}'
+_QUOTA_402 = (
+    b'{"error":{"type":"payment_required","message":"credit exhausted: quota reached"}}'
+)
+_QUOTA_403 = (
+    b'{"error":{"type":"permission_error","message":"quota exceeded for this account"}}'
+)
 _PLAIN_403 = b'{"error":{"type":"permission_error","message":"forbidden"}}'
 
 
 def _orchestrated_failover(
-    status: int, body: bytes, *, opt_in: bool, groups: tuple[str, str] = ("neuralwatt", "opencode-go"),
+    status: int,
+    body: bytes,
+    *,
+    opt_in: bool,
+    groups: tuple[str, str] = ("neuralwatt", "opencode-go"),
 ) -> list[str]:
     """Реальный `RequestRetryOrchestrator` + `_key_failover`: neuralwatt -> opencode-go."""
     from dataclasses import replace
@@ -342,17 +444,29 @@ def _orchestrated_failover(
     from core.retry_control import RetrySizing, RetryTokenBucket
 
     failovers = {
-        "neuralwatt": RouteFailover(frozenset({402, 403, 429, 503}), quota_group=groups[0],
-                                    quota_failover_opt_in=opt_in),
+        "neuralwatt": RouteFailover(
+            frozenset({402, 403, 429, 503}),
+            quota_group=groups[0],
+            quota_failover_opt_in=opt_in,
+        ),
         "opencode-go": RouteFailover(frozenset({402, 403}), quota_group=groups[1]),
     }
     ports = SimpleNamespace(_route_failover=lambda _route, backend: failovers[backend])
-    flags = replace(RequestRetryFlags(retry_replay_gate_fix_enabled=True),
-                    request_retry_orchestrator_enabled=True, request_retry_failover_enabled=True)
+    flags = replace(
+        RequestRetryFlags(retry_replay_gate_fix_enabled=True),
+        request_retry_orchestrator_enabled=True,
+        request_retry_failover_enabled=True,
+    )
     scope = RequestRetryScope(flags, "/v1/chat/completions", "deepseek-v4.1-flash", "")
-    reservation = RetryTokenBucket(RetrySizing(100, .2, 3)).reserve(3, allow_borrow=True)
+    reservation = RetryTokenBucket(RetrySizing(100, 0.2, 3)).reserve(
+        3, allow_borrow=True
+    )
     runtime = RequestRetryOrchestrator(
-        scope, RetryBudgetConfig(), reservation, RetryPolicy(rng=lambda a, b: 0), lambda: False,
+        scope,
+        RetryBudgetConfig(),
+        reservation,
+        RetryPolicy(rng=lambda a, b: 0),
+        lambda: False,
         key_failover=lambda a, b, e: _key_failover(ports, object(), a, b, e),
     )
     calls: list[str] = []
@@ -369,30 +483,50 @@ def _orchestrated_failover(
     return calls
 
 
-@pytest.mark.parametrize(("status", "body"), [(402, _QUOTA_402), (403, _QUOTA_403), (429, _QUOTA_403)])
-def test_neuralwatt_quota_errors_fail_over_to_opencode_go_with_opt_in(status: int, body: bytes) -> None:
-    assert _orchestrated_failover(status, body, opt_in=True) == ["neuralwatt", "opencode-go"]
+@pytest.mark.parametrize(
+    ("status", "body"), [(402, _QUOTA_402), (403, _QUOTA_403), (429, _QUOTA_403)]
+)
+def test_neuralwatt_quota_errors_fail_over_to_opencode_go_with_opt_in(
+    status: int, body: bytes
+) -> None:
+    assert _orchestrated_failover(status, body, opt_in=True) == [
+        "neuralwatt",
+        "opencode-go",
+    ]
 
 
-@pytest.mark.parametrize(("status", "body"), [(402, _QUOTA_402), (403, _QUOTA_403), (429, _QUOTA_403)])
-def test_neuralwatt_quota_errors_stay_closed_without_opt_in(status: int, body: bytes) -> None:
+@pytest.mark.parametrize(
+    ("status", "body"), [(402, _QUOTA_402), (403, _QUOTA_403), (429, _QUOTA_403)]
+)
+def test_neuralwatt_quota_errors_stay_closed_without_opt_in(
+    status: int, body: bytes
+) -> None:
     assert _orchestrated_failover(status, body, opt_in=False) == ["neuralwatt"]
 
 
 def test_neuralwatt_402_does_not_leave_a_shared_quota_group() -> None:
-    assert _orchestrated_failover(402, _QUOTA_402, opt_in=True, groups=("a", "a")) == ["neuralwatt"]
+    assert _orchestrated_failover(402, _QUOTA_402, opt_in=True, groups=("a", "a")) == [
+        "neuralwatt"
+    ]
 
 
 def test_plain_403_keeps_existing_auth_semantics_not_quota() -> None:
     # неквотовый 403 не проходит quota-гейт: прежняя key-failover семантика (source != target)
-    assert _orchestrated_failover(403, _PLAIN_403, opt_in=False) == ["neuralwatt", "opencode-go"]
+    assert _orchestrated_failover(403, _PLAIN_403, opt_in=False) == [
+        "neuralwatt",
+        "opencode-go",
+    ]
 
 
 def test_compiled_fleet_marks_only_neuralwatt_with_quota_opt_in() -> None:
     import json
 
     fleet = json.loads((_REPO_ROOT / "fleet.json").read_text(encoding="utf-8"))
-    opted = sorted(k for k, v in fleet["backends"].items() if v.get("quota_failover_opt_in") is True)
+    opted = sorted(
+        k
+        for k, v in fleet["backends"].items()
+        if v.get("quota_failover_opt_in") is True
+    )
     assert opted == ["neuralwatt"]
 
 
@@ -408,35 +542,58 @@ def _failover_chain(status: int, body: bytes, opt_in: bool | None) -> bool:
         "second": RouteFailover(frozenset({status}), quota_group="b"),
     }
     ports = SimpleNamespace(_route_failover=lambda _route, backend: failovers[backend])
-    return _key_failover(ports, object(), "first", "second", RouteRefusal(status, response_body=body))
+    return _key_failover(
+        ports, object(), "first", "second", RouteRefusal(status, response_body=body)
+    )
 
 
 @pytest.mark.parametrize("opt_in", _OPT_IN_STATES)
 def test_402_selects_next_key_only_with_explicit_opt_in(opt_in: bool | None) -> None:
     assert _failover_chain(402, _QUOTA_402, opt_in) is (opt_in is True)
     # 402 без квотных слов тоже закрыт без opt-in
-    assert _failover_chain(402, b'{"error":{"message":"payment required"}}', opt_in) is (opt_in is True)
+    assert _failover_chain(
+        402, b'{"error":{"message":"payment required"}}', opt_in
+    ) is (opt_in is True)
 
 
 @pytest.mark.parametrize("opt_in", _OPT_IN_STATES)
 def test_402_is_in_failover_statuses_but_gated(opt_in: bool | None) -> None:
-    from core.request_retry_dispatch import _FAILOVER_STATUS_CODES, _QUOTA_STATUS_CODES, _is_quota_failover
+    from core.request_retry_dispatch import (
+        _FAILOVER_STATUS_CODES,
+        _QUOTA_STATUS_CODES,
+        _is_quota_failover,
+    )
 
     assert 402 in _FAILOVER_STATUS_CODES and 402 not in _QUOTA_STATUS_CODES
     assert _is_quota_failover(402, "OTHER", opt_in=opt_in is True) is (opt_in is True)
 
 
 def test_402_absent_from_route_statuses_does_not_fail_over() -> None:
-    failovers = {"first": RouteFailover(frozenset({403, 429}), quota_group="a", quota_failover_opt_in=True),
-                 "second": RouteFailover(frozenset({402}), quota_group="b")}
+    failovers = {
+        "first": RouteFailover(
+            frozenset({403, 429}), quota_group="a", quota_failover_opt_in=True
+        ),
+        "second": RouteFailover(frozenset({402}), quota_group="b"),
+    }
     from core.request_retry_dispatch import _key_failover
 
     ports = SimpleNamespace(_route_failover=lambda _route, backend: failovers[backend])
-    assert _key_failover(ports, object(), "first", "second", RouteRefusal(402, response_body=_QUOTA_402)) is False
+    assert (
+        _key_failover(
+            ports,
+            object(),
+            "first",
+            "second",
+            RouteRefusal(402, response_body=_QUOTA_402),
+        )
+        is False
+    )
 
 
 @pytest.mark.parametrize("opt_in", _OPT_IN_STATES)
-def test_401_403_429_semantics_are_unchanged_by_the_402_gate(opt_in: bool | None) -> None:
+def test_401_403_429_semantics_are_unchanged_by_the_402_gate(
+    opt_in: bool | None,
+) -> None:
     assert _failover_chain(401, b'{"error":{"message":"bad key"}}', opt_in) is True
     assert _failover_chain(403, _PLAIN_403, opt_in) is True
     assert _failover_chain(403, _QUOTA_403, opt_in) is (opt_in is True)

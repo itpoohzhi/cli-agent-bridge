@@ -1,10 +1,11 @@
 """Pure, fail-closed policy for replay and quota-group failover."""
+
 from __future__ import annotations
 
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
-from typing import Final
+from typing import Final, cast
 
 MAX_RETRIES: Final[int] = 2
 _PRECOMMIT_STAGES: Final[frozenset[str]] = frozenset({"connect"})
@@ -82,13 +83,32 @@ def parse_retry_budget(value: object) -> int:
     return parsed if 0 <= parsed <= MAX_RETRIES else 0
 
 
+_NO_RETRY_TRUE_TOKENS: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
+
+
+def _no_retry_header_set(items: Iterable[tuple[object, object]]) -> bool:
+    """`X-Bridge-No-Retry` forces a zero budget; absent/false leaves the header neutral."""
+    value = next(
+        (item for key, item in items if str(key).lower() == "x-bridge-no-retry"), None
+    )
+    return isinstance(value, str) and value.strip().lower() in _NO_RETRY_TRUE_TOKENS
+
+
 def parse_retry_budget_header(headers: object) -> int:
-    """Read the retry budget from a case-insensitive header mapping or HTTPMessage."""
+    """Read the retry budget from a case-insensitive header mapping or HTTPMessage.
+
+    `X-Bridge-No-Retry: 1` always wins over `X-Bridge-Retry-Budget` so a hub that
+    already owns the retry (and forwards this header) never doubles the bridge's
+    own local retry on top of its own (AD-005/AD-009: single owner of a retry).
+    """
     items_fn = getattr(headers, "items", None)
     if not callable(items_fn):
         return 0
+    items = list(cast("Iterable[tuple[object, object]]", items_fn()))
+    if _no_retry_header_set(items):
+        return 0
     value = next(
-        (item for key, item in items_fn() if str(key).lower() == "x-bridge-retry-budget"),
+        (item for key, item in items if str(key).lower() == "x-bridge-retry-budget"),
         None,
     )
     return parse_retry_budget(value)
@@ -113,7 +133,9 @@ def calculate_retry_budget(
     if usable <= 0.0:
         return RetryBudget(0, 1, total, None, remaining, False, False)
     attempt_s = min(total / attempts, usable / attempts)
-    return RetryBudget(retries, attempts, total, attempt_s, remaining, True, retries > 0)
+    return RetryBudget(
+        retries, attempts, total, attempt_s, remaining, True, retries > 0
+    )
 
 
 def apply_budget_to_proof(proof: ReplayProof, budget: RetryBudget) -> ReplayProof:
@@ -133,7 +155,11 @@ def quota_failover_eligibility(
     if not current:
         return FailoverEligibility(False)
     for candidate in candidate_quota_groups:
-        if isinstance(candidate, str) and (group := candidate.strip()) and group != current:
+        if (
+            isinstance(candidate, str)
+            and (group := candidate.strip())
+            and group != current
+        ):
             return FailoverEligibility(True, group)
     return FailoverEligibility(False)
 

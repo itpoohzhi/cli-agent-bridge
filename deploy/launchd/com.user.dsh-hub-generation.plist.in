@@ -10,8 +10,14 @@
 		<string>@DYNAMIC_CONFIG_PATH@</string>
 		<key>BRIDGE_HOST</key>
 		<string>127.0.0.1</string>
+		<key>BRIDGE_OPERATION_LEDGER_NO_OPERATION_ID_ATTEMPT_ROUTES</key>
+		<string>deepseek-v4.1-flash,gemini-4-neon</string>
+		<key>BRIDGE_OPERATION_LEDGER_UNTRUSTED_ATTEMPT_CAP</key>
+		<string>3</string>
 		<key>BRIDGE_PORT</key>
 		<string>@BACKEND_PORT@</string>
+		<key>BRIDGE_RETRY_RETRYABLE_STATUSES</key>
+		<string>429,502,503,504</string>
 		<key>BRIDGE_SO_REUSEPORT_ENABLED</key>
 		<string>false</string>
 		<key>BRIDGE_STATE_DIR</key>
