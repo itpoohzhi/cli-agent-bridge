@@ -12,7 +12,7 @@ from typing import Literal, cast
 
 from core.agy_dynamic_config_path import (
     AGY_DYNAMIC_CONFIG_ENV,
-    resolve_agy_dynamic_config_env_str,
+    resolve_agy_dynamic_config_path,
 )
 
 HUB_DYNAMIC_CONFIG_ENV = "BRIDGE_DYNAMIC_CONFIG_PATH"
@@ -30,9 +30,16 @@ _TRUTHY_STRINGS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _FALSY_STRINGS: frozenset[str] = frozenset({"0", "false", "no", "off"})
 _SNAPSHOT_ERRORS = (OSError, ValueError, TypeError, RuntimeError, RecursionError)
 
-ConfigPathSource = Literal["agy_dynamic_config", "legacy_dynamic_config", "none"]
+ConfigPathSource = Literal[
+    "agy_dynamic_config", "agy_default_config", "legacy_dynamic_config", "none"
+]
 FlagValueSource = Literal[
-    "agy_dynamic_config", "legacy_dynamic_config", "env", "default", "corrupt_fallback"
+    "agy_dynamic_config",
+    "agy_default_config",
+    "legacy_dynamic_config",
+    "env",
+    "default",
+    "corrupt_fallback",
 ]
 SnapshotReader = Callable[[Path], Mapping[str, object]]
 
@@ -93,7 +100,9 @@ def _load_snapshot_mapping(
     try:
         expanded = Path(selected_path).expanduser()
         if reader is None:
-            raw_loaded: object = json.loads(expanded.read_text(encoding="utf-8"))  # pyright: ignore[reportAny]
+            fd = os.open(expanded, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, encoding="utf-8") as stream:
+                raw_loaded: object = json.load(stream)  # pyright: ignore[reportAny]
         else:
             raw_loaded = reader(expanded)
         loaded = _coerce_snapshot_mapping(raw_loaded)
@@ -107,16 +116,10 @@ def _load_snapshot_mapping(
     return (loaded, None)
 
 
-def _validate_tool_calls_cap(value: object, field: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{field} must be an integer, got {type(value).__name__}")
-    if not MIN_AGY_TOOL_CALLS <= value <= MAX_AGY_TOOL_CALLS:
-        raise ValueError(f"{field} must be in 1..{MAX_AGY_TOOL_CALLS}, got {value}")
-    return value
-
-
 def _parse_positive_cap(raw: object) -> int | None:
     if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        return None
+    if isinstance(raw, str) and not raw.strip().isdecimal():
         return None
     try:
         value = int(raw.strip()) if isinstance(raw, str) else raw
@@ -138,20 +141,6 @@ def _resolve_from_snapshot(
     return AgyFlagResolution(parsed, src, origin.selected_path)
 
 
-def _select_turn_config_path(
-    default_path: Path | None, env: Mapping[str, str]
-) -> str | None:
-    if (explicit := _nonempty_str(env.get(AGY_DYNAMIC_CONFIG_ENV))) is not None:
-        return explicit
-    if default_path is None:
-        return None
-    try:
-        expanded = default_path.expanduser()
-        return str(expanded) if os.path.lexists(expanded) else None
-    except (OSError, RuntimeError):
-        return str(default_path)
-
-
 def _resolve_turn_max_calls(
     snapshot: Mapping[str, object] | None, env: Mapping[str, str], safe_default: int
 ) -> int:
@@ -160,20 +149,53 @@ def _resolve_turn_max_calls(
         if parsed is not None:
             return parsed
     parsed_env = _parse_positive_cap(_nonempty_str(env.get(AGY_MAX_TOOL_CALLS_ENV)))
-    return safe_default if parsed_env is None else parsed_env
+    return (
+        _parse_positive_cap(safe_default) or DEFAULT_AGY_MAX_TOOL_CALLS
+        if parsed_env is None
+        else parsed_env
+    )
 
 
 def select_agy_config_path(
-    env: Mapping[str, str] | None = None,
+    environ: Mapping[str, str] | None = None,
+    *,
+    default_path: str | Path | None = None,
+    allow_legacy_hub: bool = False,
 ) -> tuple[str | None, ConfigPathSource]:
-    """Выбрать путь dynamic_config AGY и его источник поверх SSOT-резолвера."""
-    env_map = os.environ if env is None else env
-    selected = resolve_agy_dynamic_config_env_str(env_map)
-    if selected is None:
-        return (None, "none")
-    if _nonempty_str(env_map.get(AGY_DYNAMIC_CONFIG_ENV)) is not None:
-        return (selected, "agy_dynamic_config")
-    return (selected, "legacy_dynamic_config")
+    """Select AGY configuration; hub fallback requires explicit legacy opt-in."""
+    env = os.environ if environ is None else environ
+    if (explicit := _nonempty_str(env.get(AGY_DYNAMIC_CONFIG_ENV))) is not None:
+        return (explicit, "agy_dynamic_config")
+    candidate = default_path
+    if candidate is None and ("HOME" in env or environ is None):
+        home = Path(env["HOME"]) if "HOME" in env else Path.home()
+        candidate = resolve_agy_dynamic_config_path(
+            home / ".dsh/bridges/agy-bridge", env
+        )
+    if candidate is not None and str(candidate):
+        try:
+            expanded = Path(candidate).expanduser()
+            if os.path.lexists(expanded):
+                return (str(expanded), "agy_default_config")
+        except (OSError, RuntimeError):
+            pass
+    if allow_legacy_hub and (hub := _nonempty_str(env.get(HUB_DYNAMIC_CONFIG_ENV))):
+        return (hub, "legacy_dynamic_config")
+    return (None, "none")
+
+
+def _read_agy_snapshot(
+    env: Mapping[str, str] | None,
+    default_path: str | Path | None,
+    reader: SnapshotReader | None,
+) -> tuple[Mapping[str, object] | None, AgyConfigOrigin, str | None]:
+    selected, source = select_agy_config_path(
+        env, default_path=default_path, allow_legacy_hub=False
+    )
+    snapshot, error = (
+        (None, None) if selected is None else _load_snapshot_mapping(selected, reader)
+    )
+    return snapshot, AgyConfigOrigin(selected, source), error
 
 
 def resolve_agy_bool_flag(
@@ -205,16 +227,11 @@ def load_agy_bool_flag(
     reader: SnapshotReader | None = None,
 ) -> AgyFlagResolution:
     """Прочитать выбранный файл конфигурации и вычислить булев флаг AGY."""
-    env_map = os.environ if env is None else env
-    selected_path, path_source = select_agy_config_path(env_map)
-    if selected_path is None:
-        return resolve_agy_bool_flag(key, default=default, env=env_map)
-    snapshot, error = _load_snapshot_mapping(selected_path, reader)
+    snapshot, origin, error = _read_agy_snapshot(env, None, reader)
     if error is not None:
-        return AgyFlagResolution(False, "corrupt_fallback", selected_path, error)
-    origin = AgyConfigOrigin(selected_path, path_source)
+        return AgyFlagResolution(False, "corrupt_fallback", origin.selected_path, error)
     return resolve_agy_bool_flag(
-        key, default=default, env=env_map, snapshot=snapshot, origin=origin
+        key, default=default, env=env, snapshot=snapshot, origin=origin
     )
 
 
@@ -230,28 +247,22 @@ def read_agy_flag_bool(
 
 
 def load_agy_turn_flags(
-    default_path: Path | None = None,
+    default_path: str | Path | None = None,
     *,
     env: Mapping[str, str] | None = None,
     default_max_calls: int = DEFAULT_AGY_MAX_TOOL_CALLS,
     reader: SnapshotReader | None = None,
 ) -> AgyTurnConfigSnapshot:
     """Прочитать AGY snapshot один раз за ход _ToolTurn без fallback на hub."""
-    safe_default = _validate_tool_calls_cap(default_max_calls, "default_max_calls")
     env_map = os.environ if env is None else env
-    selected = _select_turn_config_path(default_path, env_map)
-    snapshot: Mapping[str, object] | None = None
-    origin = AgyConfigOrigin()
-    if selected is not None:
-        snapshot, error = _load_snapshot_mapping(selected, reader)
-        if error is not None:
-            return AgyTurnConfigSnapshot(safe_default, False, False, False)
-        origin = AgyConfigOrigin(selected, "agy_dynamic_config")
+    snapshot, origin, error = _read_agy_snapshot(env, default_path, reader)
+    max_calls = _resolve_turn_max_calls(snapshot, env_map, default_max_calls)
+    if error is not None:
+        return AgyTurnConfigSnapshot(max_calls, False, False, False)
     cap, post, repair = (
         resolve_agy_bool_flag(k, env=env_map, snapshot=snapshot, origin=origin).value
         for k in _TURN_FLAG_KEYS
     )
-    max_calls = _resolve_turn_max_calls(snapshot, env_map, safe_default)
     return AgyTurnConfigSnapshot(max_calls, cap, post, repair)
 
 
@@ -260,7 +271,7 @@ def resolve_resilience_config_path(
 ) -> str:
     """Вернуть путь dynamic_config для контура устойчивости AGY или общего hub."""
     if agy_scoped:
-        return select_agy_config_path(env)[0] or ""
+        return select_agy_config_path(env, allow_legacy_hub=False)[0] or ""
     env_map = os.environ if env is None else env
     return _nonempty_str(env_map.get(HUB_DYNAMIC_CONFIG_ENV)) or ""
 
@@ -269,26 +280,10 @@ def read_agy_max_tool_calls_from_env(
     env: Mapping[str, str] | None = None,
     *,
     default: int = DEFAULT_AGY_MAX_TOOL_CALLS,
+    default_path: str | Path | None = None,
     reader: SnapshotReader | None = None,
 ) -> int:
-    """Прочитать и провалидировать AGY_MAX_TOOL_CALLS из snapshot, env или default."""
-    safe_default = _validate_tool_calls_cap(default, "default")
+    """Resolve snapshot -> env -> default with one AGY-only snapshot read."""
     env_map = os.environ if env is None else env
-    selected, _ = select_agy_config_path(env_map)
-    if selected is not None:
-        snapshot, error = _load_snapshot_mapping(selected, reader)
-        if error is not None:
-            return safe_default
-        if snapshot is not None and AGY_MAX_TOOL_CALLS_ENV in snapshot:
-            return _validate_tool_calls_cap(
-                snapshot[AGY_MAX_TOOL_CALLS_ENV], AGY_MAX_TOOL_CALLS_ENV
-            )
-    raw_env = _nonempty_str(env_map.get(AGY_MAX_TOOL_CALLS_ENV))
-    if raw_env is None:
-        return safe_default
-    try:
-        parsed = int(raw_env.strip())
-    except ValueError as exc:
-        msg = f"{AGY_MAX_TOOL_CALLS_ENV} must be an integer in {MIN_AGY_TOOL_CALLS}..{MAX_AGY_TOOL_CALLS}"
-        raise ValueError(msg) from exc
-    return _validate_tool_calls_cap(parsed, AGY_MAX_TOOL_CALLS_ENV)
+    snapshot, _, _ = _read_agy_snapshot(env, default_path, reader)
+    return _resolve_turn_max_calls(snapshot, env_map, default)

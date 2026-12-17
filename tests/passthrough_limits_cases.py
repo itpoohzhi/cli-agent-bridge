@@ -131,7 +131,8 @@ class TestLimitsFromEnv(unittest.TestCase):
                 "BRIDGE_ACCUMULATOR_MAX_PROCESS_BYTES": "300",
                 "BRIDGE_PASSTHROUGH_CONNECT_TIMEOUT_S": "1.5",
                 "BRIDGE_PASSTHROUGH_READ_TIMEOUT_S": "7",
-            }
+            },
+            agy_scoped=False,
         )
         self.assertEqual(
             (

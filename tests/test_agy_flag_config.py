@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from core import agy_flag_config as flags, stream_resilience_runtime as srr
 from core.agy_dynamic_config_path import AGY_DYNAMIC_CONFIG_ENV
 from core.agy_flag_config import (
     AgyConfigOrigin,
@@ -27,14 +28,12 @@ HUB_CONFIG_ENV = "BRIDGE_DYNAMIC_CONFIG_PATH"
 CAP_CUTOFF_FLAG = "BRIDGE_TOOL_CALL_CAP_CUTOFF_ENABLED"
 
 
-def _write_json(path: Path, payload: Mapping[str, object]) -> None:
-    """Записать JSON-словарь в указанный файл конфигурации."""
+def _write_json(path: Path, payload: Mapping[str, object]) -> Path:
     path.write_text(json.dumps(dict(payload)), encoding="utf-8")
+    return path
 
 
 def _make_spy_reader(seen: list[Path]) -> Callable[[Path], Mapping[str, object]]:
-    """Создать reader-шпион, фиксирующий каждый открытый путь."""
-
     def _read(path: Path) -> Mapping[str, object]:
         seen.append(path)
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -45,131 +44,114 @@ def _make_spy_reader(seen: list[Path]) -> Callable[[Path], Mapping[str, object]]
     return _read
 
 
-def test_agy_true_overrides_hub_false(tmp_path: Path) -> None:
-    """Конфликт AGY=true и hub=false: побеждает AGY dynamic_config."""
-    agy_path = tmp_path / "agy.json"
-    hub_path = tmp_path / "hub.json"
-    _write_json(agy_path, {CAP_CUTOFF_FLAG: True})
-    _write_json(hub_path, {CAP_CUTOFF_FLAG: False})
+@pytest.mark.parametrize("value", [True, False])
+def test_agy_overrides_hub(tmp_path: Path, value: bool) -> None:
+    agy_path, hub_path = tmp_path / "agy.json", tmp_path / "hub.json"
+    _write_json(agy_path, {CAP_CUTOFF_FLAG: value})
+    _write_json(hub_path, {CAP_CUTOFF_FLAG: not value})
     env = {AGY_DYNAMIC_CONFIG_ENV: str(agy_path), HUB_CONFIG_ENV: str(hub_path)}
-
-    selected, path_source = select_agy_config_path(env)
-    assert (selected, path_source) == (str(agy_path), "agy_dynamic_config")
-
-    res = load_agy_bool_flag(CAP_CUTOFF_FLAG, env=env)
-    assert isinstance(res, AgyFlagResolution)
-    assert res.value is True
-    assert res.source == "agy_dynamic_config"
-    assert res.selected_path == str(agy_path)
-    assert res.diagnostic is None
-
-
-def test_agy_false_overrides_hub_true_without_reading_hub(tmp_path: Path) -> None:
-    """Конфликт AGY=false и hub=true: побеждает AGY, hub не читается."""
-    agy_path = tmp_path / "agy.json"
-    hub_path = tmp_path / "hub.json"
-    _write_json(agy_path, {CAP_CUTOFF_FLAG: False})
-    _write_json(hub_path, {CAP_CUTOFF_FLAG: True})
-    env = {AGY_DYNAMIC_CONFIG_ENV: str(agy_path), HUB_CONFIG_ENV: str(hub_path)}
+    assert select_agy_config_path(env) == (str(agy_path), "agy_dynamic_config")
     seen: list[Path] = []
-
     res = load_agy_bool_flag(CAP_CUTOFF_FLAG, env=env, reader=_make_spy_reader(seen))
-    assert res.value is False
-    assert res.source == "agy_dynamic_config"
-    assert res.selected_path == str(agy_path)
-    assert seen == [agy_path]
+    assert isinstance(res, AgyFlagResolution) and res.value is value
+    assert res.source == "agy_dynamic_config" and res.selected_path == str(agy_path)
+    assert res.diagnostic is None and seen == [agy_path]
 
 
 @pytest.mark.parametrize("env_raw", ["true", "1"])
 def test_explicit_json_false_beats_truthy_env(env_raw: str, tmp_path: Path) -> None:
-    """Явный JSON false имеет приоритет над env='true' и env='1'."""
     agy_path = tmp_path / "agy.json"
     _write_json(agy_path, {CAP_CUTOFF_FLAG: False})
     env = {AGY_DYNAMIC_CONFIG_ENV: str(agy_path), CAP_CUTOFF_FLAG: env_raw}
-
     pure = resolve_agy_bool_flag(
         CAP_CUTOFF_FLAG,
         default=True,
         env=env,
         snapshot={CAP_CUTOFF_FLAG: False},
         origin=AgyConfigOrigin(
-            selected_path=str(agy_path),
-            path_source="agy_dynamic_config",
+            selected_path=str(agy_path), path_source="agy_dynamic_config"
         ),
     )
     loaded = load_agy_bool_flag(CAP_CUTOFF_FLAG, default=True, env=env)
-
     for res in (pure, loaded):
         assert res.value is False
         assert res.source == "agy_dynamic_config"
         assert res.selected_path == str(agy_path)
 
 
-def test_missing_key_in_agy_snapshot_never_reads_hub(tmp_path: Path) -> None:
-    """Отсутствие ключа в AGY snapshot ведёт в env -> default, но не в hub."""
-    agy_path = tmp_path / "agy.json"
-    hub_path = tmp_path / "hub.json"
-    _write_json(agy_path, {"OTHER_FLAG": True})
-    _write_json(hub_path, {CAP_CUTOFF_FLAG: True})
-    base_env = {AGY_DYNAMIC_CONFIG_ENV: str(agy_path), HUB_CONFIG_ENV: str(hub_path)}
-    seen_default: list[Path] = []
-    seen_env: list[Path] = []
-
-    res_default = load_agy_bool_flag(
-        CAP_CUTOFF_FLAG, env=base_env, reader=_make_spy_reader(seen_default)
-    )
-    assert res_default.value is False
-    assert res_default.source == "default"
-    assert seen_default == [agy_path]
-
-    env_override = {**base_env, CAP_CUTOFF_FLAG: "true"}
-    res_env = load_agy_bool_flag(
-        CAP_CUTOFF_FLAG, env=env_override, reader=_make_spy_reader(seen_env)
-    )
-    assert res_env.value is True
-    assert res_env.source == "env"
-    assert seen_env == [agy_path]
+@pytest.mark.parametrize("override", [False, True])
+def test_missing_key_never_reads_hub(tmp_path: Path, override: bool) -> None:
+    agy, hub = tmp_path / "agy.json", tmp_path / "hub.json"
+    _write_json(agy, {"OTHER_FLAG": True})
+    _write_json(hub, {CAP_CUTOFF_FLAG: True})
+    env = {AGY_DYNAMIC_CONFIG_ENV: str(agy), HUB_CONFIG_ENV: str(hub)}
+    if override:
+        env[CAP_CUTOFF_FLAG] = "true"
+    seen: list[Path] = []
+    res = load_agy_bool_flag(CAP_CUTOFF_FLAG, env=env, reader=_make_spy_reader(seen))
+    assert res.value is override and res.source == ("env" if override else "default")
+    assert seen == [agy]
 
 
 @pytest.mark.parametrize("agy_raw", [None, "", "   ", "\t\n"])
-def test_empty_or_missing_agy_path_falls_back_to_legacy_hub(
-    agy_raw: str | None, tmp_path: Path
+@pytest.mark.parametrize("with_default", [False, True])
+def test_agy_isolation_and_explicit_legacy(
+    agy_raw: str | None,
+    with_default: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Пустой или отсутствующий AGY-путь использует legacy BRIDGE_DYNAMIC_CONFIG_PATH."""
-    hub_path = tmp_path / "hub.json"
-    _write_json(hub_path, {CAP_CUTOFF_FLAG: True})
-    env: dict[str, str] = {HUB_CONFIG_ENV: str(hub_path)}
+    progressive = "BRIDGE_AGY_PROGRESSIVE_COMMIT_ENABLED"
+    retry = "BRIDGE_STREAM_MIDSTREAM_RETRY_ENABLED"
+    hub = tmp_path / "hub.json"
+    _write_json(hub, {progressive: True, retry: True, CAP_CUTOFF_FLAG: True})
+    env = {HUB_CONFIG_ENV: str(hub)}
     if agy_raw is not None:
         env[AGY_DYNAMIC_CONFIG_ENV] = agy_raw
-
-    assert select_agy_config_path(env) == (str(hub_path), "legacy_dynamic_config")
-    res = load_agy_bool_flag(CAP_CUTOFF_FLAG, env=env)
-    assert res.value is True
-    assert res.source == "legacy_dynamic_config"
-    assert res.selected_path == str(hub_path)
+    default = tmp_path / ".dsh/bridges/agy-bridge/dynamic_config.json"
+    if with_default:
+        default.parent.mkdir(parents=True)
+        _write_json(default, {progressive: False, retry: False, CAP_CUTOFF_FLAG: True})
+        env["HOME"] = str(tmp_path)
+    expected = (str(default), "agy_default_config") if with_default else (None, "none")
+    assert select_agy_config_path(env) == expected
+    legacy = select_agy_config_path(env, allow_legacy_hub=True)
+    assert legacy == (expected if with_default else (str(hub), "legacy_dynamic_config"))
+    seen: list[Path] = []
+    reader = _make_spy_reader(seen)
+    original = flags._load_snapshot_mapping
+    monkeypatch.setattr(
+        flags, "_load_snapshot_mapping", lambda p, r: original(p, reader)
+    )
+    monkeypatch.setattr(srr.cfg, "read_config_snapshot", lambda p: reader(Path(p)))
+    assert not load_agy_bool_flag(progressive, env=env).value
+    config = srr.StreamResilienceConfig.from_env(env, agy_scoped=True)
+    assert not config.midstream_retry_enabled
+    assert not config.flag_enabled("midstream_retry_enabled")
+    turn = load_agy_turn_flags(default_path=default if with_default else None, env=env)
+    assert turn == AgyTurnConfigSnapshot(64, with_default, False, False)
+    assert seen == ([default] * 4 if with_default else [])
+    hub_config = srr.StreamResilienceConfig.from_env(env)
+    assert hub_config.midstream_retry_enabled
+    assert hub_config.flag_enabled("midstream_retry_enabled")
+    assert seen[-2:] == [hub, hub]
 
 
 @pytest.mark.parametrize("blank", ["", "  "])
 def test_both_config_paths_empty_uses_env_then_default(blank: str) -> None:
-    """Если оба пути пусты, работает приоритет env -> default без чтения файлов."""
     empty_env = {AGY_DYNAMIC_CONFIG_ENV: blank, HUB_CONFIG_ENV: blank}
     assert select_agy_config_path(empty_env) == (None, "none")
-
     res_default = load_agy_bool_flag(CAP_CUTOFF_FLAG, env=empty_env)
-    assert res_default.value is False
-    assert res_default.source == "default"
+    assert res_default.value is False and res_default.source == "default"
     assert res_default.selected_path is None
-
     res_env = load_agy_bool_flag(
         CAP_CUTOFF_FLAG, env={**empty_env, CAP_CUTOFF_FLAG: "1"}
     )
-    assert res_env.value is True
-    assert res_env.source == "env"
+    assert res_env.value is True and res_env.source == "env"
     assert res_env.selected_path is None
 
 
 def test_corrupt_agy_json_fails_safe_without_hub_fallback(tmp_path: Path) -> None:
-    """Битый JSON в AGY-файле не откатывается на hub и возвращает corrupt_fallback."""
     agy_path = tmp_path / "agy.json"
     hub_path = tmp_path / "hub.json"
     agy_path.write_text("{corrupt json", encoding="utf-8")
@@ -179,22 +161,18 @@ def test_corrupt_agy_json_fails_safe_without_hub_fallback(tmp_path: Path) -> Non
         HUB_CONFIG_ENV: str(hub_path),
         CAP_CUTOFF_FLAG: "true",
     }
-
     res = load_agy_bool_flag(CAP_CUTOFF_FLAG, env=env)
-    assert res.value is False
-    assert res.source == "corrupt_fallback"
+    assert res.value is False and res.source == "corrupt_fallback"
     assert res.selected_path == str(agy_path)
     assert isinstance(res.diagnostic, str) and bool(res.diagnostic.strip())
 
 
 @pytest.mark.parametrize(
-    "exc",
-    [OSError("disk read error"), ValueError("bad json"), TypeError("not dict")],
+    "exc", [OSError("disk read error"), ValueError("bad json"), TypeError("not dict")]
 )
 def test_reader_errors_fail_safe_without_switching_to_hub(
     exc: Exception, tmp_path: Path
 ) -> None:
-    """Ошибки чтения OSError/ValueError/TypeError дают corrupt_fallback без hub."""
     agy_path = tmp_path / "agy.json"
     hub_path = tmp_path / "hub.json"
     _write_json(hub_path, {CAP_CUTOFF_FLAG: True})
@@ -206,8 +184,7 @@ def test_reader_errors_fail_safe_without_switching_to_hub(
 
     env = {AGY_DYNAMIC_CONFIG_ENV: str(agy_path), HUB_CONFIG_ENV: str(hub_path)}
     res = load_agy_bool_flag(CAP_CUTOFF_FLAG, env=env, reader=_failing_reader)
-    assert res.value is False
-    assert res.source == "corrupt_fallback"
+    assert res.value is False and res.source == "corrupt_fallback"
     assert res.selected_path == str(agy_path)
     assert res.diagnostic is not None and str(exc) in res.diagnostic
     assert seen == [agy_path]
@@ -216,22 +193,18 @@ def test_reader_errors_fail_safe_without_switching_to_hub(
 def test_atomic_replace_reloads_next_turn_without_mutating_captured_snapshot(
     tmp_path: Path,
 ) -> None:
-    """Атомарный os.replace (true -> false) действует на новом ходе без рестарта."""
     agy_path = tmp_path / "agy.json"
     staged_path = tmp_path / "agy.json.tmp"
     _write_json(agy_path, {CAP_CUTOFF_FLAG: True})
     env = {AGY_DYNAMIC_CONFIG_ENV: str(agy_path)}
-
     turn1 = load_agy_bool_flag(CAP_CUTOFF_FLAG, env=env)
     assert turn1.value is True
     assert turn1.source == "agy_dynamic_config"
     assert not hasattr(turn1, "__dict__")
     with pytest.raises(dataclasses.FrozenInstanceError):
         turn1.value = False  # type: ignore[misc]
-
     _write_json(staged_path, {CAP_CUTOFF_FLAG: False})
     os.replace(staged_path, agy_path)
-
     assert turn1.value is True
     turn2 = load_agy_bool_flag(CAP_CUTOFF_FLAG, env=env)
     assert turn2.value is False
@@ -239,10 +212,8 @@ def test_atomic_replace_reloads_next_turn_without_mutating_captured_snapshot(
 
 
 def test_cap_cutoff_code_default_is_false() -> None:
-    """Кодовый default для BRIDGE_TOOL_CALL_CAP_CUTOFF_ENABLED строго равен False."""
     pure = resolve_agy_bool_flag(CAP_CUTOFF_FLAG, env={})
     loaded = load_agy_bool_flag(CAP_CUTOFF_FLAG, env={})
-
     for res in (pure, loaded):
         assert res.value is False
         assert res.source == "default"
@@ -253,7 +224,6 @@ def test_cap_cutoff_code_default_is_false() -> None:
 def test_runtime_and_recursion_errors_fail_safe_and_warn(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """RuntimeError/RecursionError: fail-safe и warning; валидный false — тихо."""
     deep = tmp_path / "deep.json"
     deep.write_text("[" * 60000 + "]" * 60000, encoding="utf-8")
     bad_u = "~nonexistent_user_xyz_999/config.json"
@@ -280,7 +250,6 @@ def test_runtime_and_recursion_errors_fail_safe_and_warn(
 
 
 def test_load_agy_turn_flags_single_read_and_ignores_hub(tmp_path: Path) -> None:
-    """load_agy_turn_flags читает AGY-файл один раз за ход и игнорирует hub."""
     data = {
         "AGY_MAX_TOOL_CALLS": 128,
         CAP_CUTOFF_FLAG: True,
@@ -297,3 +266,35 @@ def test_load_agy_turn_flags_single_read_and_ignores_hub(tmp_path: Path) -> None
     h_env = {HUB_CONFIG_ENV: str(hub)}
     h_snap = load_agy_turn_flags(None, env=h_env, reader=_make_spy_reader(seen_h))
     assert seen_h == [] and h_snap == AgyTurnConfigSnapshot(64, False, False, False)
+
+
+def test_resilience_config_agy_vs_hub(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    m, fe = (
+        "midstream_retry_enabled",
+        lambda e: srr.StreamResilienceConfig.from_env(e, agy_scoped=True),
+    )
+    ek = "BRIDGE_STREAM_MIDSTREAM_RETRY_ENABLED"
+    a1 = _write_json(tmp_path / "a1.json", {m: True, "idle_timeout_s": 111.0})
+    h1 = _write_json(tmp_path / "h1.json", {m: False, "idle_timeout_s": 222.0})
+    c = fe(env := {AGY_DYNAMIC_CONFIG_ENV: str(a1), HUB_CONFIG_ENV: str(h1)})
+    assert c.midstream_retry_enabled and c.idle_timeout_s == 111.0 and c.flag_enabled(m)
+    ov, broken = srr.read_passthrough_timeout_overrides(env)
+    assert not broken and ov["BRIDGE_IDLE_TIMEOUT_S"] == "222.0"
+    a2, h2 = (
+        _write_json(tmp_path / "a2.json", {m: False}),
+        _write_json(tmp_path / "h2.json", {m: True}),
+    )
+    c2 = fe({AGY_DYNAMIC_CONFIG_ENV: str(a2), HUB_CONFIG_ENV: str(h2)})
+    assert not c2.midstream_retry_enabled and not c2.flag_enabled(m)
+    for k, v in (
+        (ek, "false"),
+        (AGY_DYNAMIC_CONFIG_ENV, str(a1)),
+        (HUB_CONFIG_ENV, str(h2)),
+    ):
+        monkeypatch.setenv(k, v)
+    ce, c0, d = fe({ek: "true"}), fe({}), srr.StreamResilienceConfig()
+    assert ce.midstream_retry_enabled and ce.flag_enabled(m)
+    assert not c0.midstream_retry_enabled and not c0.flag_enabled(m)
+    assert c0.idle_timeout_s == ce.idle_timeout_s == d.idle_timeout_s

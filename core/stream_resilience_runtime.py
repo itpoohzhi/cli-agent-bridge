@@ -12,7 +12,6 @@ import time
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, fields, replace
 from typing import Protocol, Self, cast, final, override
-
 import core.route_health_policy as routes
 import core.runtime_env as cfg
 import core.stream_activity_policy as activity
@@ -61,9 +60,9 @@ class StreamResilienceConfig:
     admission_contract_enabled: bool = False
     pre_output_budget_s: float = 0.0
     @classmethod
-    def from_env(cls, environ: Mapping[str, str] | None = None) -> Self:
+    def from_env(cls, environ: Mapping[str, str] | None = None, *, agy_scoped: bool = False) -> Self:
         env: Mapping[str, str] = os.environ if environ is None else environ
-        snapshot, broken = _snapshot(env, explicit_env=environ is not None)
+        snapshot, broken = _snapshot(env, agy_scoped=agy_scoped, explicit_env=environ is not None)
         out: dict[str, object] = {}
         reused = ("BRIDGE_IDLE_TIMEOUT_S", "BRIDGE_STREAM_SAFETY_CAP_S", "BRIDGE_SSE_HEARTBEAT_INTERVAL_S", "BRIDGE_PASSTHROUGH_READ_TIMEOUT_S")
         for i, field in enumerate(fields(cls)):
@@ -79,11 +78,13 @@ class StreamResilienceConfig:
                 out[name] = _number(key, name, cast(float, default), raw)
         inst = replace(cls(), **out)
         object.__setattr__(inst, "_env", environ)
+        object.__setattr__(inst, "_agy_scoped", agy_scoped)
         return inst
     def flag_enabled(self, name: str) -> bool:
         saved = cast(Mapping[str, str] | None, getattr(self, "_env", None))
         env = os.environ if saved is None else saved
-        snapshot, broken = _snapshot(env, explicit_env=saved is not None)
+        agy_scoped = bool(getattr(self, "_agy_scoped", False))
+        snapshot, broken = _snapshot(env, agy_scoped=agy_scoped, explicit_env=saved is not None)
         key = f"BRIDGE_STREAM_{name.upper()}"
         raw = snapshot.get(name, snapshot.get(key, env.get(key, str(cast(object, getattr(self, name))))))
         return all((not broken, cfg.env_bool({key: str(raw)}, (key,), False)))

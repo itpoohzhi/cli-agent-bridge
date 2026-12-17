@@ -24,6 +24,7 @@ import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping, Optional, TypedDict, Unpack, cast
 
@@ -100,7 +101,7 @@ from core.passthrough_exchange import (
 )
 from core.quota_group_coordinator import QuotaGroupCoordinator
 from core.passthrough_sliding_window import FLAG_PASSTHROUGH_SLIDING_WINDOW, SlidingDeadline
-from core.agy_flag_config import AGY_MAX_TOOL_CALLS_ENV, DEFAULT_AGY_MAX_TOOL_CALLS, read_agy_max_tool_calls_from_env, select_agy_config_path
+from core.agy_flag_config import DEFAULT_AGY_MAX_TOOL_CALLS, SnapshotReader, read_agy_max_tool_calls_from_env
 from core.passthrough_tool_limits_policy import HARD_TOOL_CALLS_CEILING, PassthroughToolLimitsInput, resolve_passthrough_tool_limits
 from core.runtime_env import DynamicFlagSource, bounded_int as _bounded_int, env_bool, positive_int as _positive_int, resolve_toolless_tag_policy
 from core.timeout_ladder import FLAG_TIMEOUT_LADDER, TimeoutLadderConfig, load_timeout_ladder_config
@@ -273,23 +274,19 @@ def _parse_tool_limit(env: Mapping[str, str], name: str, log: logging.Logger) ->
     return val
 
 
-def _resolve_tool_limits(env: Mapping[str, str], log: logging.Logger) -> tuple[int, int]:
+def _resolve_tool_limits(
+    env: Mapping[str, str], log: logging.Logger, *, agy_scoped: bool = True,
+    default_agy_config_path: str | Path | None = None, reader: SnapshotReader | None = None,
+) -> tuple[int, int]:
     raw_p = _parse_tool_limit(env, ENV_MAX_PARALLEL_CALLS, log)
     raw_acc = _parse_tool_limit(env, ENV_ACC_MAX_KEYS, log)
-    selected, _ = select_agy_config_path(env)
-    agy_cap: int | None = None
-    if selected is not None or str(env.get(AGY_MAX_TOOL_CALLS_ENV, "")).strip():
-        try:
-            c1 = read_agy_max_tool_calls_from_env(env, default=1)
-            agy_cap = c1 if c1 != 1 or read_agy_max_tool_calls_from_env(env, default=2) == 1 else None
-        except ValueError:
-            log.warning("passthrough_invalid_agy_max_tool_calls: using default=%d", DEFAULT_AGY_MAX_TOOL_CALLS)
-            agy_cap = DEFAULT_AGY_MAX_TOOL_CALLS
-    if agy_cap is not None:
-        tl = resolve_passthrough_tool_limits(PassthroughToolLimitsInput(agy_cap, raw_p, raw_acc))
-        return tl.max_parallel_calls, tl.accumulator_max_keys
-    p_calls = DEFAULT_MAX_PARALLEL_CALLS if raw_p is None else raw_p
-    return p_calls, max(DEFAULT_ACC_MAX_KEYS, p_calls) if raw_acc is None else raw_acc
+    if not agy_scoped:
+        return (raw_p if raw_p is not None else DEFAULT_MAX_PARALLEL_CALLS, raw_acc if raw_acc is not None else max(DEFAULT_ACC_MAX_KEYS, raw_p or DEFAULT_MAX_PARALLEL_CALLS))
+    agy_cap = read_agy_max_tool_calls_from_env(
+        env, default=DEFAULT_AGY_MAX_TOOL_CALLS, default_path=default_agy_config_path, reader=reader,
+    )
+    tl = resolve_passthrough_tool_limits(PassthroughToolLimitsInput(agy_cap, raw_p, raw_acc))
+    return tl.max_parallel_calls, tl.accumulator_max_keys
 
 
 @dataclass(frozen=True)
@@ -322,7 +319,9 @@ class PassthroughLimits:
     timeout_ladder: TimeoutLadderConfig = field(default_factory=TimeoutLadderConfig)
 
     @classmethod
-    def from_env(cls, environ: Optional[Mapping[str, str]] = None) -> "PassthroughLimits":
+    def from_env(
+        cls, environ: Optional[Mapping[str, str]] = None, *, agy_scoped: bool = True, default_agy_config_path: str | Path | None = None,
+    ) -> "PassthroughLimits":
         """Нечисловое и неположительное -> default; EOF drain допускает ноль."""
         env = os.environ if environ is None else environ
         from core.passthrough_override_warning import apply_passthrough_timeout_overrides
@@ -338,7 +337,7 @@ class PassthroughLimits:
             ladder = TimeoutLadderConfig()
         on = ladder.enabled
         c_def = pf(env, ENV_CONNECT_TIMEOUT_S, ladder.connect_timeout_s if on else DEFAULT_CONNECT_TIMEOUT_S)
-        p_calls, acc_keys = _resolve_tool_limits(env, log)
+        p_calls, acc_keys = _resolve_tool_limits(env, log, agy_scoped=agy_scoped, default_agy_config_path=default_agy_config_path)
         return cls(
             max_keepalive_connections=pi(env, "BRIDGE_PASSTHROUGH_MAX_KEEPALIVE", pi(env, "BRIDGE_MAX_KEEPALIVE_CONNECTIONS", 32)),
             keepalive_expiry_s=pf(env, "BRIDGE_KEEPALIVE_EXPIRY_S", 30.0),
