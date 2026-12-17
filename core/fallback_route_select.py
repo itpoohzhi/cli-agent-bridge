@@ -24,12 +24,16 @@ class SelectedFallbackRoute:
 
 
 def accepts_transport(fn: Callable[..., Any]) -> bool:
-    """Проверяет, принимает ли callback именованный аргумент transport."""
+    """Проверяет, объявляет ли callback явный именованный параметр transport."""
     try:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
-    return "transport" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    param = params.get("transport")
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
 
 
 def _check_model_gates(host: Any, handler: Any, model: str) -> None:

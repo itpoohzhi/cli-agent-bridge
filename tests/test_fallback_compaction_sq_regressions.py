@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import sys
 from collections.abc import Callable, Iterator
@@ -9,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -16,8 +18,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import core.fallback_http_hook as hook  # noqa: E402
+from core.fallback_route_select import accepts_transport, select_fallback_route  # noqa: E402
 from core.model_penalty import ModelPenaltyTracker  # noqa: E402
 from core.passthrough_autonomy import resolve_target_model  # noqa: E402
+from core.quarantine_v2_adapter import QuarantineV2Tracker  # noqa: E402
 from core.quarantine_v2_format import wire_bridge_tracker  # noqa: E402
 from core.sq_composition import SlidingQuarantineRuntime, reset_runtime_for_tests  # noqa: E402
 from core.sq_config_adapter import SlidingQuarantineConfigAdapter  # noqa: E402
@@ -167,10 +171,22 @@ def sq_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Env]:
 
     failure_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     orig_fail = tracker.record_start_failure
-    monkeypatch.setattr(tracker, "record_start_failure", lambda *a, **k: (failure_calls.append((a, k)), orig_fail(*a, **k))[1])
+
+    @functools.wraps(orig_fail)
+    def _spy_fail(*a: Any, **k: Any) -> Any:
+        failure_calls.append((a, k))
+        return orig_fail(*a, **k)
+
+    monkeypatch.setattr(tracker, "record_start_failure", _spy_fail)
     success_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     orig_succ = tracker.record_start_success
-    monkeypatch.setattr(tracker, "record_start_success", lambda *a, **k: (success_calls.append((a, k)), orig_succ(*a, **k))[1])
+
+    @functools.wraps(orig_succ)
+    def _spy_succ(*a: Any, **k: Any) -> Any:
+        success_calls.append((a, k))
+        return orig_succ(*a, **k)
+
+    monkeypatch.setattr(tracker, "record_start_success", _spy_succ)
 
     sink = _CaptureSink()
     blocked_notes: set[str] = set()
@@ -393,3 +409,174 @@ def test_reserve_route_failure_records_failure_on_reserve_transport_only(sq_env:
     assert nw_after is not None and og_after is not None
     assert nw_after.consecutive_failures == nw_before.consecutive_failures == 1
     assert og_after.state is HealthState.QUARANTINED
+
+
+class _PairKeyedTracker:
+    """Трекер с явным параметром transport, где default-транспорт != primary.id."""
+
+    def __init__(self, default_transport: str = "unmatched-default") -> None:
+        self._default_transport = default_transport
+        self.penalized: set[tuple[str, str]] = set()
+        self.fail_counts: dict[tuple[str, str], int] = {}
+        self.failure_calls: list[tuple[str, str, str | None]] = []
+        self.success_calls: list[tuple[str, str | None]] = []
+
+    def _key(self, model_id: str, transport: str | None) -> tuple[str, str]:
+        return (model_id, transport if transport is not None else self._default_transport)
+
+    def get_model_status(self, model_id: str, transport: str | None = None) -> dict[str, Any]:
+        key = self._key(model_id, transport)
+        penalized = key in self.penalized
+        return {
+            "is_penalized": penalized,
+            "fails": self.fail_counts.get(key, 0),
+            "remaining_cooldown": 60.0 if penalized else 0.0,
+        }
+
+    def record_start_failure(
+        self, model_id: str, error_reason: str = "", *, transport: str | None = None
+    ) -> tuple[bool, int, float]:
+        self.failure_calls.append((model_id, error_reason, transport))
+        key = self._key(model_id, transport)
+        self.fail_counts[key] = self.fail_counts.get(key, 0) + 1
+        self.penalized.add(key)
+        return True, self.fail_counts[key], 60.0
+
+    def record_start_success(self, model_id: str, transport: str | None = None) -> None:
+        self.success_calls.append((model_id, transport))
+        key = self._key(model_id, transport)
+        self.penalized.discard(key)
+        self.fail_counts.pop(key, None)
+
+
+def _make_host_with_tracker(tracker: Any) -> tuple[Any, _CaptureSink]:
+    backends = _FakeBackends(
+        primary_map={
+            "claude-haiku-5-5": "claude-p",
+            "step-5": "stepfun-plan",
+            "deepseek-v4.1-flash": "neuralwatt",
+        },
+        all_ids=(
+            "claude-p", "opencode-go-claude", "stepfun-plan",
+            "opencode-go-step", "neuralwatt", "opencode-go",
+        ),
+    )
+    sink = _CaptureSink()
+    host = SimpleNamespace(
+        BACKENDS=backends, FLEET={"models": _fleet_models()}, PROVIDER_SCOPES={}, INTERNAL_MODEL_IDS=set(),
+        _PENALTY_TRACKER=tracker, _QUOTA_CB_CACHE=_FakeQuotaCache(),
+        _MODEL_NOTES_FILTER=SimpleNamespace(is_blocked=lambda m: False),
+        _quarantine_denial=lambda m, s: None, _auth_ok=lambda h: True, _trace_headers=lambda t: [],
+        _HandlerSink=lambda h, extra_headers=None: sink,
+        _strip_passthrough_env=lambda raw, req: (raw, req), resolve_target_model=resolve_target_model,
+    )
+    return host, sink
+
+
+def test_primary_route_failure_and_success_use_explicit_primary_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F-012: primary lookup и запись failure/success используют единый ключ (model, primary.id)."""
+    monkeypatch.setenv("BRIDGE_MODEL_FALLBACK_ENABLED", "true")
+    monkeypatch.setenv("BRIDGE_ROUTING_WEIGHTS_ENABLED", "false")
+    monkeypatch.setenv("BRIDGE_FALLBACK_CHAINS_PATH", str(ROOT / "fallback_chains.d"))
+    hook._CACHE.clear()
+    tracker = _PairKeyedTracker(default_transport="unmatched-default")
+    host, sink = _make_host_with_tracker(tracker)
+    req = {"model": "compaction-resilient", "messages": [{"role": "user", "content": "hi"}]}
+
+    def fail_primary_claude(adapter: Any, request: dict[str, Any], pipe: Any) -> None:
+        if adapter.id == "claude-p":
+            pipe.start(503, [("Content-Type", "application/json")])
+            pipe.write(b'{"error":{"message":"primary down"}}')
+            return
+        body = json.dumps({
+            "id": "cmpl-1", "object": "chat.completion", "created": 1, "model": request["model"],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        }).encode("utf-8")
+        pipe.start(200, [("Content-Type", "application/json")])
+        pipe.write(body)
+
+    try:
+        assert hook.dispatch(_handler(), req, host, fail_primary_claude) is True
+        assert sink.status == 200
+        assert tracker.failure_calls == [("claude-haiku-5-5", "http_503", "claude-p")]
+        assert ("claude-haiku-5-5", "claude-p") in tracker.penalized
+        assert ("claude-haiku-5-5", "unmatched-default") not in tracker.penalized
+        assert tracker.success_calls == [("step-5", "stepfun-plan")]
+
+        selected = select_fallback_route(host, _handler(), {"model": "claude-haiku-5-5"}, None)
+        assert selected.adapter.id == "opencode-go-claude"
+        assert selected.is_primary is False
+
+        # После истечения cooldown (is_penalized=False, но fails=1 сохраняется) успех на primary
+        # обязан вызвать record_start_success(..., transport=primary.id) и снять статус именно (model, primary.id).
+        tracker.penalized.discard(("claude-haiku-5-5", "claude-p"))
+        tracker.penalized.add(("claude-haiku-5-5", "unmatched-default"))
+        tracker.fail_counts[("claude-haiku-5-5", "unmatched-default")] = 2
+
+        def ok_upstream(adapter: Any, request: dict[str, Any], pipe: Any) -> None:
+            del adapter
+            body = json.dumps({
+                "id": "cmpl-2", "object": "chat.completion", "created": 1, "model": request["model"],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            }).encode("utf-8")
+            pipe.start(200, [("Content-Type", "application/json")])
+            pipe.write(body)
+
+        assert hook.dispatch(_handler(), req, host, ok_upstream) is True
+        assert sink.status == 200
+        assert tracker.success_calls[-1] == ("claude-haiku-5-5", "claude-p")
+        assert tracker.get_model_status("claude-haiku-5-5", transport="claude-p") == {
+            "is_penalized": False,
+            "fails": 0,
+            "remaining_cooldown": 0.0,
+        }
+        assert ("claude-haiku-5-5", "unmatched-default") in tracker.penalized
+        assert tracker.fail_counts[("claude-haiku-5-5", "unmatched-default")] == 2
+    finally:
+        hook._CACHE.clear()
+
+
+def test_accepts_transport_requires_explicit_parameter_not_var_keyword(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F-012: accepts_transport различает явный transport и голый Mock(*args, **kwargs)."""
+    assert accepts_transport(ModelPenaltyTracker.get_model_status) is True
+    assert accepts_transport(ModelPenaltyTracker.record_start_failure) is True
+    assert accepts_transport(ModelPenaltyTracker.record_start_success) is True
+    assert accepts_transport(QuarantineV2Tracker.get_model_status) is True
+    assert accepts_transport(QuarantineV2Tracker.record_start_failure) is True
+    assert accepts_transport(QuarantineV2Tracker.record_start_success) is True
+    assert accepts_transport(Mock()) is False
+    assert accepts_transport(lambda model, **kwargs: None) is False
+    assert accepts_transport(lambda model, transport=None: None) is True
+
+    monkeypatch.setenv("BRIDGE_MODEL_FALLBACK_ENABLED", "true")
+    monkeypatch.setenv("BRIDGE_ROUTING_WEIGHTS_ENABLED", "false")
+    monkeypatch.setenv("BRIDGE_FALLBACK_CHAINS_PATH", str(ROOT / "fallback_chains.d"))
+    hook._CACHE.clear()
+    mock_success = Mock()
+    tracker = SimpleNamespace(
+        get_model_status=lambda model, transport=None: {"is_penalized": False},
+        record_start_failure=lambda model, reason, transport=None: (False, 0, 0.0),
+        record_start_success=mock_success,
+    )
+    host, sink = _make_host_with_tracker(tracker)
+    req = {"model": "compaction-resilient", "messages": [{"role": "user", "content": "hi"}]}
+
+    def ok_upstream(adapter: Any, request: dict[str, Any], pipe: Any) -> None:
+        del adapter
+        body = json.dumps({
+            "id": "cmpl-3", "object": "chat.completion", "created": 1, "model": request["model"],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        }).encode("utf-8")
+        pipe.start(200, [("Content-Type", "application/json")])
+        pipe.write(body)
+
+    try:
+        assert hook.dispatch(_handler(), req, host, ok_upstream) is True
+        assert sink.status == 200
+        mock_success.assert_called_once_with("claude-haiku-5-5")
+    finally:
+        hook._CACHE.clear()

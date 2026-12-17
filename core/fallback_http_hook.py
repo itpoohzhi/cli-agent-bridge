@@ -211,7 +211,7 @@ def _prepare_candidate(candidate: Payload, selected: SelectedFallbackRoute, hand
 
 def _route_transport(selected: SelectedFallbackRoute | None, fn: Callable[..., Any]) -> str | None:
     tid = getattr(selected.adapter, "id", None) if selected is not None else None
-    return tid if selected is not None and not selected.is_primary and isinstance(tid, str) and tid and accepts_transport(fn) else None
+    return tid if isinstance(tid, str) and tid and accepts_transport(fn) else None
 
 def _mark_success(host: Any, model: str, selected: SelectedFallbackRoute) -> None:
     mark = getattr(host._PENALTY_TRACKER, "record_start_success", None) or getattr(host._PENALTY_TRACKER, "record_success", None)
