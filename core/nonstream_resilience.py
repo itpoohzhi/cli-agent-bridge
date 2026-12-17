@@ -56,6 +56,17 @@ def _header_value(headers: Mapping[str, str], name: str) -> str:
     return ""
 
 
+def nonstream_retry_headers_eligible(headers: Mapping[str, str]) -> bool:
+    """Повтор допустим только с ключом идемпотентности и без явного запрета."""
+    has_idempotency_key = any(
+        _header_value(headers, name) for name in _IDEMPOTENCY_HEADERS
+    )
+    return (
+        _header_value(headers, _NO_RETRY_HEADER) != "1"
+        and has_idempotency_key
+    )
+
+
 def should_retry_incomplete_nonstream(
     *,
     internal_stream: bool,
@@ -65,16 +76,12 @@ def should_retry_incomplete_nonstream(
     headers: Mapping[str, str],
 ) -> bool:
     """Разрешает безопасный повтор до первого семантического сигнала."""
-    has_idempotency_key = any(
-        _header_value(headers, name) for name in _IDEMPOTENCY_HEADERS
-    )
     return (
         internal_stream
         and aggregate_signals == 0
         and window_signals == 0
         and sessions == _STATELESS_SESSIONS
-        and _header_value(headers, _NO_RETRY_HEADER) != "1"
-        and has_idempotency_key
+        and nonstream_retry_headers_eligible(headers)
     )
 
 
