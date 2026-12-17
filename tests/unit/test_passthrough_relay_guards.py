@@ -10,9 +10,9 @@ import pytest
 
 import adapters.passthrough_adapter as passthrough
 from core.tool_emulation import LiveParserError
+from core.tool_mode import ToolMode, ToollessTagPolicy, build_mode_spec
 from tests.unit._passthrough_tool_branches import (
     EMULATE_SPEC,
-    FORBID_SPEC,
     OFF_SPEC,
     delta_chunk,
     isolated_env as isolated_env,
@@ -75,10 +75,11 @@ def test_completion_emulation_requires_both_normalization_switches(limits, sanit
     assert json.loads(actual)["choices"][0]["message"]["content"] == CALL
 
 
-def test_forbid_still_checks_text_when_sanitization_is_disabled(limits):
+def test_forbid_error_checks_text_when_sanitization_is_disabled(limits):
+    spec = build_mode_spec(ToolMode.FORBID, ToollessTagPolicy.ERROR)
     with pytest.raises(LiveParserError):
         passthrough.sanitize_completion_body(
-            _body({"content": CALL}), None, limits, FORBID_SPEC, sanitize=False,
+            _body({"content": CALL}), None, limits, spec, sanitize=False,
         )
 
 
@@ -226,3 +227,15 @@ def test_pending_error_stops_before_any_subsequent_event(limits):
     assert b"MUST NOT LEAK" not in body
     assert _frames(body)[-1]["error"]["message"] == "boom"
     assert body.count(b"data: [DONE]\n\n") == 1
+
+
+@pytest.mark.parametrize("sanitize", (False, True))
+def test_forbid_text_preserves_markup_without_publishing_calls(limits, sanitize):
+    body = _body({"content": CALL})
+    spec = build_mode_spec(ToolMode.FORBID, ToollessTagPolicy.TEXT)
+    actual = passthrough.sanitize_completion_body(
+        body, None, limits, spec, sanitize=sanitize,
+    )
+    message = json.loads(actual)["choices"][0]["message"]
+    assert message["content"] == CALL
+    assert not message.get("tool_calls")

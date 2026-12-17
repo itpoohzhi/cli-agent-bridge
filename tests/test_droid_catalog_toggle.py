@@ -36,6 +36,167 @@ def set_flag(enabled: bool) -> None:
         os.environ.pop(FLAG_DROID_CATALOG, None)
 
 
+SYNTHETIC_ALIASES: dict[str, dict[str, str]] = {
+    "gemini-3.8-flash-low": {
+        "backend_id": "gemini-3.8-flash",
+        "backend": "droid",
+        "effort": "low",
+    },
+    "gemini-3.8-flash-high": {
+        "backend_id": "gemini-3.8-flash",
+        "backend": "droid",
+        "effort": "high",
+    },
+    "claude-sonnet-5-5-droid-high": {
+        "backend_id": "claude-sonnet-5-5-droid",
+        "backend": "droid",
+        "effort": "high",
+    },
+}
+
+
+def _model_card(
+    model_id: str,
+    backend: str,
+    name: str,
+    efforts: list[str],
+    default_effort: str,
+) -> dict[str, Any]:
+    return {
+        "id": model_id,
+        "backend": backend,
+        "name": name,
+        "efforts": efforts,
+        "default_effort": default_effort,
+        "context_window": 200000,
+        "max_tokens": 64000,
+        "input": ["text"],
+        "images": {"status": "unverified", "method": None, "proof": None},
+    }
+
+
+def synthetic_fleet_data() -> dict[str, Any]:
+    """Самодостаточный каталог для kill-switch тестов без зависимости от боевого fleet.json."""
+    return {
+        "schema_version": 3,
+        "default_model": "claude-sonnet-5-5",
+        "image_limits": {
+            "max_images": 16,
+            "max_image_bytes": 20971520,
+            "max_total_image_bytes": 20971520,
+            "max_body_bytes": 67108864,
+            "types": ["image/png"],
+        },
+        "admission": {
+            "max_http_connections": 128,
+            "max_inflight_body_bytes": 536870912,
+            "overload_error": {"http": 503, "type": "overloaded"},
+            "oversize_error": {"http": 413, "type": "payload_too_large"},
+        },
+        "backends": {
+            "claude-p": {
+                "kind": "passthrough",
+                "enabled": True,
+                "base_url": "http://127.0.0.1:2451/v1",
+                "owned_by": "claude-p",
+                "max_concurrent": 8,
+            },
+            "codex": {
+                "kind": "passthrough",
+                "enabled": True,
+                "base_url": "http://127.0.0.1:2455/v1",
+                "owned_by": "openai-codex",
+                "max_concurrent": 8,
+            },
+            "agy": {
+                "kind": "passthrough",
+                "enabled": True,
+                "base_url": "http://127.0.0.1:8788/v1",
+                "owned_by": "agy",
+                "max_concurrent": 8,
+            },
+            "openai-key-2": {
+                "kind": "passthrough",
+                "enabled": True,
+                "base_url": "http://127.0.0.1:2456/v1",
+                "owned_by": "openai-key-2",
+                "max_concurrent": 8,
+            },
+            "droid": {
+                "kind": "droid",
+                "enabled": True,
+                "owned_by": "factory-droid",
+                "max_concurrent": 64,
+            },
+        },
+        "models": [
+            _model_card(
+                "claude-sonnet-5-5",
+                "claude-p",
+                "Claude Sonnet 5.5 (Claude-p bridge)",
+                ["low", "medium", "high", "max"],
+                "high",
+            ),
+            _model_card(
+                "claude-haiku-5-5",
+                "claude-p",
+                "Claude Haiku 5.5 (Claude-p bridge)",
+                ["low", "medium", "high"],
+                "low",
+            ),
+            _model_card(
+                "claude-opus-5-5",
+                "claude-p",
+                "Claude Opus 5.5 (Claude-p bridge)",
+                ["low", "medium", "high", "max"],
+                "high",
+            ),
+            _model_card(
+                "claude-sonnet-5-5-droid",
+                "droid",
+                "Claude Sonnet 5.5 (Droid bridge)",
+                ["low", "medium", "high", "max"],
+                "high",
+            ),
+            _model_card(
+                "gemini-3.8-flash",
+                "droid",
+                "Gemini 3.8 Flash (Droid bridge)",
+                ["low", "medium", "high"],
+                "high",
+            ),
+            _model_card(
+                "gpt-6.1-sol",
+                "openai-key-2",
+                "GPT-6.1 Sol (OpenAI key 2)",
+                ["low", "medium", "high"],
+                "high",
+            ),
+            _model_card(
+                "gpt-6.1-terra",
+                "codex",
+                "GPT-6.1 Terra (Codex)",
+                ["low", "medium", "high"],
+                "low",
+            ),
+        ],
+        "aliases": dict(SYNTHETIC_ALIASES),
+        "technical_ref": {
+            "droid_off": {
+                "backend": {"enabled": False, "max_concurrent": 64},
+                "aliases": {},
+                "models": {
+                    "gemini-3.8-flash": {
+                        "backend": "agy",
+                        "name": "Gemini 3.8 Flash (AGY bridge)",
+                    },
+                    "gpt-6.1-sol": None,
+                },
+            }
+        },
+    }
+
+
 def efforts(catalog: Any, model: str) -> tuple[list[str], str]:
     card = catalog["models"][model]
     return card["efforts"], card["default_effort"]
@@ -45,6 +206,13 @@ class DroidCatalogRuntimeToggleTest(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        self.fleet_path = Path(tmp.name) / "fleet.json"
+        self.fleet_path.write_text(
+            json.dumps(synthetic_fleet_data()), encoding="utf-8"
+        )
+        fleet_patcher = mock.patch.object(srv(), "FLEET_PATH", self.fleet_path)
+        fleet_patcher.start()
+        self.addCleanup(fleet_patcher.stop)
         env = {"BRIDGE_DYNAMIC_CONFIG_PATH": str(Path(tmp.name) / "absent.json")}
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
@@ -71,7 +239,7 @@ class DroidCatalogRuntimeToggleTest(unittest.TestCase):
         # Профиль OFF скрывает базовый gpt-6.1-sol; при ON его владелец — OpenAI key 2.
         self.assertEqual("gpt-6.1-sol" in published, on)
         self.assertEqual(("droid" in [a.id for a in registry.adapters()]), on)
-        self.assertEqual(len(catalog["aliases"]), 35 if on else 0)
+        self.assertEqual(len(catalog["aliases"]), len(SYNTHETIC_ALIASES) if on else 0)
         backend = catalog["models"]["claude-sonnet-5-5"]["backend"]
         self.assertEqual(backend, "claude-p")
         self.assertEqual("gpt-6.1-sol" in catalog["models"], on)
@@ -100,11 +268,11 @@ class DroidCatalogRuntimeToggleTest(unittest.TestCase):
         """Compiled-каталог, выбранный `resolve_fleet_path`, тоже под гейтом и kill-switch."""
         with tempfile.TemporaryDirectory() as state:
             compiled = Path(state) / "fleet.compiled.json"
-            compiled.write_bytes((srv().ROOT / "fleet.json").read_bytes())
+            compiled.write_bytes(self.fleet_path.read_bytes())
             env = {"BRIDGE_STATE_DIR": state, FLAG_COMPILED_FLEET: "true", FLAG_DROID_CATALOG: "false"}
             with mock.patch.dict(os.environ, env):
                 os.environ.pop("DROID_DSH_BRIDGE_FLEET", None)
-                chosen = resolve_fleet_path(srv().ROOT / "fleet.json", ADAPTER_KINDS)
+                chosen = resolve_fleet_path(self.fleet_path, ADAPTER_KINDS)
                 self.assertEqual(chosen, compiled)
                 with mock.patch.object(srv(), "FLEET_PATH", chosen):
                     catalog = srv()._load_fleet()
@@ -219,7 +387,7 @@ class DroidCatalogRuntimeToggleTest(unittest.TestCase):
 
     def test_env_fleet_path_keeps_toggle(self) -> None:
         """F-005.1: заданный `DROID_DSH_BRIDGE_FLEET` не отключает рантайм-переключатель."""
-        path = srv().ROOT / "fleet.json"
+        path = self.fleet_path
         env = {"DROID_DSH_BRIDGE_FLEET": str(path)}
         with mock.patch.dict(os.environ, env), mock.patch.object(srv(), "FLEET_PATH", path):
             catalog = srv()._load_fleet()
@@ -279,7 +447,7 @@ class DroidCatalogRuntimeToggleTest(unittest.TestCase):
         self.assertIs(registry.get("codex"), codex)
 
     def test_plain_catalog_registry_has_no_hook(self) -> None:
-        plain = srv()._build_catalog(json.loads((srv().ROOT / "fleet.json").read_text("utf-8")))
+        plain = srv()._build_catalog(json.loads(self.fleet_path.read_text("utf-8")))
         registry = GatedRegistry.from_fleet(plain, ADAPTER_KINDS, lambda: plain, srv())
         self.assertIsNotNone(registry.get("droid"))
         set_flag(True)

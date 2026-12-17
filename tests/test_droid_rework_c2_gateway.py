@@ -87,11 +87,11 @@ def test_subagent_queue_heartbeat_and_optional_callback(
 def test_empty_upstream_mapping_keeps_public_model(
     route: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    model = dict(server.FLEET["models"]["gpt-6.1-terra"], upstream_model="")
-    monkeypatch.setitem(server.FLEET["models"], "gpt-6.1-terra", model)
-    handler = route({"model": "gpt-6.1-terra"})
+    model = dict(server.FLEET["models"]["gemini-4-neon"], upstream_model="")
+    monkeypatch.setitem(server.FLEET["models"], "gemini-4-neon", model)
+    handler = route({"model": "gemini-4-neon"})
     handler._serve_passthrough.assert_called_once()
-    assert handler._serve_passthrough.call_args.args[2]["model"] == "gpt-6.1-terra"
+    assert handler._serve_passthrough.call_args.args[2]["model"] == "gemini-4-neon"
 
 
 @pytest.mark.parametrize("timeout", [None, 0.25])
@@ -160,23 +160,27 @@ def test_execute_deadlines_and_sliding_progress(
     assert execute_case(monkeypatch, options)["state"] == expected
 
 
-def test_gpt_6_1_sol_has_zero_codex_fallback_in_compiled_fleet() -> None:
-    """gpt-6.1-sol обслуживается только Droid: codex discovery его исключает."""
+def test_gpt_6_1_sol_owned_by_codex_while_droid_disabled_in_compiled_fleet() -> None:
+    """Актуальный SSOT: codex владеет gpt-6.1-sol, провайдер droid выключен."""
     root = server.ROOT / "providers.d"
     loaded = load_manifests(root, ADAPTER_KINDS)
     codex_manifest = next(m for m in loaded.manifests if m.provider_id == "codex")
-    assert "gpt-6.1-sol" in codex_manifest.discovery.exclude
+    droid_manifest = next(m for m in loaded.manifests if m.provider_id == "droid")
+    assert codex_manifest.enabled is True
+    assert droid_manifest.enabled is False
+    assert "gpt-6.1-sol" in codex_manifest.discovery.static
     overridden = [r.model_id for r in codex_manifest.models_overrides]
-    assert "gpt-6.1-sol" not in overridden
+    assert "gpt-6.1-sol" in overridden
     ids, meta = normalize_models(
         [("gpt-6.1-sol", {}), ("gpt-6.1-terra", {})], codex_manifest, {}
     )
-    assert ids == ("gpt-6.1-terra",), meta
+    assert ids == ("gpt-6.1-sol", "gpt-6.1-terra"), meta
     found = DiscoveryResult(
         provider_id="codex", fingerprint_sha256="", model_ids=ids, meta=meta
     )
     result = compile_from_disk(root, root / "_fleet.yaml", discovery={"codex": found})
-    assert result.sidecar["models"]["gpt-6.1-sol"]["provider"] == "droid"
-    assert result.sidecar["models"]["gpt-6.1-sol"]["alternates"] == []
+    assert result.sidecar["models"]["gpt-6.1-sol"]["provider"] == "codex"
     models = cast(list[dict[str, str]], result.fleet["models"])
-    assert next(m["backend"] for m in models if m["id"] == "gpt-6.1-sol") == "droid"
+    assert next(m["backend"] for m in models if m["id"] == "gpt-6.1-sol") == "codex"
+    backends = cast(dict[str, dict[str, Any]], result.fleet["backends"])
+    assert backends["droid"]["enabled"] is False
