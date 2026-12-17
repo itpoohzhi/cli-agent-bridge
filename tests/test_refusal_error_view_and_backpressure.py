@@ -67,6 +67,61 @@ def test_loopback_boundary(url: str | None, expected: bool) -> None:
     assert is_loopback_base_url(url) is expected
 
 
+def _lossless_502(
+    *,
+    local_trusted: bool,
+    out_bytes: object = 0,
+    chunks: object = 0,
+    pre_commit: object = True,
+) -> RouteRefusal:
+    body = json.dumps(
+        {
+            "error": {
+                "message": "agy_error",
+                "x_lossless_failure": {
+                    "reason": "pre_turn_startup_failed",
+                    "pre_commit": pre_commit,
+                    "out_bytes": out_bytes,
+                    "chunks_delivered": chunks,
+                },
+            }
+        }
+    ).encode()
+    error = RouteRefusal(502, (), body)
+    error.local_trusted = local_trusted  # pyright: ignore[reportAttributeAccessIssue]
+    return error
+
+
+def test_precommit_proven_only_for_trusted_loopback_zero_delivery() -> None:
+    assert (
+        extract_refusal_error_view(_lossless_502(local_trusted=True)).precommit_proven
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _lossless_502(local_trusted=False),
+        _lossless_502(local_trusted=True, out_bytes=1),
+        _lossless_502(local_trusted=True, chunks=1),
+        _lossless_502(local_trusted=True, pre_commit=False),
+        _lossless_502(local_trusted=True, out_bytes="0"),
+        _lossless_502(local_trusted=True, chunks=True),
+    ],
+)
+def test_precommit_proven_is_fail_closed_on_any_unproven_fact(
+    error: RouteRefusal,
+) -> None:
+    assert extract_refusal_error_view(error).precommit_proven is False
+
+
+def test_precommit_proven_false_without_x_lossless_failure_body() -> None:
+    error = RouteRefusal(502, (), b'{"error":{"code":"zero_canon_dirty_home"}}')
+    error.local_trusted = True  # pyright: ignore[reportAttributeAccessIssue]
+    assert extract_refusal_error_view(error).precommit_proven is False
+
+
 def _route(tmp_path: Path) -> Any:
     state = tmp_path / "qv2"
     state.mkdir()

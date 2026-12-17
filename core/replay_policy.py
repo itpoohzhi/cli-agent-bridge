@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
-from typing import Final
+from typing import Final, cast
 
 MAX_RETRIES: Final[int] = 2
 _PRECOMMIT_STAGES: Final[frozenset[str]] = frozenset({"connect"})
@@ -82,13 +82,39 @@ def parse_retry_budget(value: object) -> int:
     return parsed if 0 <= parsed <= MAX_RETRIES else 0
 
 
+_NO_RETRY_TRUE_TOKENS: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
+_NO_RETRY_FALSE_TOKENS: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
+
+
+def _no_retry_header_set(items: Iterable[tuple[object, object]]) -> bool:
+    """Любой `X-Bridge-No-Retry` (повтор/запятая) с не-falsy токеном -> запрет (fail-closed)."""
+    for key, value in items:
+        if str(key).lower() != "x-bridge-no-retry":
+            continue
+        if not isinstance(value, str):
+            return True
+        for token in value.split(","):
+            norm = token.strip().lower()
+            if norm and norm not in _NO_RETRY_FALSE_TOKENS:
+                return True
+    return False
+
+
 def parse_retry_budget_header(headers: object) -> int:
-    """Read the retry budget from a case-insensitive header mapping or HTTPMessage."""
+    """Read the retry budget from a case-insensitive header mapping or HTTPMessage.
+
+    `X-Bridge-No-Retry` (any occurrence, unless explicitly falsy) always wins over
+    `X-Bridge-Retry-Budget`: a hub that already owns the retry never doubles the
+    bridge's own local retry on top of its own (AD-005/AD-009: single owner).
+    """
     items_fn = getattr(headers, "items", None)
     if not callable(items_fn):
         return 0
+    items = list(cast("Iterable[tuple[object, object]]", items_fn()))
+    if _no_retry_header_set(items):
+        return 0
     value = next(
-        (item for key, item in items_fn() if str(key).lower() == "x-bridge-retry-budget"),
+        (item for key, item in items if str(key).lower() == "x-bridge-retry-budget"),
         None,
     )
     return parse_retry_budget(value)

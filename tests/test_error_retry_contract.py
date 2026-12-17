@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+from http.client import HTTPMessage
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -22,6 +23,7 @@ from core.replay_policy import (  # noqa: E402
     build_replay_proof,
     calculate_retry_budget,
     parse_retry_budget,
+    parse_retry_budget_header,
     quota_failover_eligibility,
 )
 from core.route_attempts import (  # noqa: E402
@@ -81,6 +83,83 @@ def test_attempt_budget_is_bounded_and_invalid_sizing_revokes_proof() -> None:
 @pytest.mark.parametrize("value", [None, "", "0", "3", "-1", "1.0", "oops"])
 def test_invalid_or_zero_retry_header_is_fail_closed(value: object) -> None:
     assert parse_retry_budget(value) == 0
+
+
+@pytest.mark.parametrize("no_retry_value", ["1", "true", "True", "yes", "on", " 1 "])
+def test_no_retry_header_forces_zero_budget_even_with_explicit_budget(
+    no_retry_value: str,
+) -> None:
+    headers = {
+        "X-Bridge-No-Retry": no_retry_value,
+        "X-Bridge-Retry-Budget": "2",
+    }
+    assert parse_retry_budget_header(headers) == 0
+
+
+@pytest.mark.parametrize("no_retry_value", [None, "", "0", "false", "no", "off"])
+def test_no_retry_header_absent_or_false_leaves_budget_header_authoritative(
+    no_retry_value: str | None,
+) -> None:
+    headers = {"X-Bridge-Retry-Budget": "2"}
+    if no_retry_value is not None:
+        headers["X-Bridge-No-Retry"] = no_retry_value
+    assert parse_retry_budget_header(headers) == 2
+
+
+def test_no_retry_header_is_case_insensitive_and_order_independent() -> None:
+    headers = [("x-bridge-retry-budget", "1"), ("X-BRIDGE-NO-RETRY", "1")]
+    assert parse_retry_budget_header(headers) == 0
+
+
+def _http_message(*pairs: tuple[str, str]) -> HTTPMessage:
+    message = HTTPMessage()
+    for key, value in pairs:
+        message.add_header(key, value)
+    return message
+
+
+@pytest.mark.parametrize(
+    "no_retry_values",
+    [("0", "1"), ("1", "0"), ("false", "true"), ("no", "yes"), ("off", "on")],
+)
+def test_repeated_no_retry_headers_any_true_wins_in_both_orders(
+    no_retry_values: tuple[str, str],
+) -> None:
+    pairs = [("X-Bridge-Retry-Budget", "2")]
+    pairs += [("X-Bridge-No-Retry", v) for v in no_retry_values]
+    assert parse_retry_budget_header(_http_message(*pairs)) == 0
+
+
+def test_repeated_no_retry_headers_mixed_case_names() -> None:
+    message = _http_message(
+        ("x-bridge-no-retry", "0"),
+        ("X-BRIDGE-NO-RETRY", "1"),
+        ("X-Bridge-Retry-Budget", "2"),
+    )
+    assert parse_retry_budget_header(message) == 0
+
+
+@pytest.mark.parametrize("value", ["maybe", "0, 1", "1, 0", "false,true", " 0 , x "])
+def test_ambiguous_or_comma_joined_no_retry_value_is_fail_closed(value: str) -> None:
+    message = _http_message(
+        ("X-Bridge-No-Retry", value), ("X-Bridge-Retry-Budget", "2")
+    )
+    assert parse_retry_budget_header(message) == 0
+
+
+@pytest.mark.parametrize("value", ["0", "false", "no", "off", "0, false"])
+def test_all_falsy_no_retry_headers_keep_budget_authoritative(value: str) -> None:
+    message = _http_message(
+        ("X-Bridge-No-Retry", value),
+        ("x-bridge-no-retry", "0"),
+        ("X-Bridge-Retry-Budget", "2"),
+    )
+    assert parse_retry_budget_header(message) == 2
+
+
+def test_retry_budget_header_without_items_method_is_fail_closed() -> None:
+    assert parse_retry_budget_header(None) == 0
+    assert parse_retry_budget_header(()) == 0
 
 
 def test_quota_failover_is_default_off_and_requires_distinct_group() -> None:

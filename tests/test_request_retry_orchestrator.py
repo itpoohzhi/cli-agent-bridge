@@ -67,6 +67,128 @@ def test_internal_502_is_not_transient():
         runner([RouteRefusal(502, response_body=b'{"error":{"code":"zero_canon_dirty_home"}}')])
 
 
+def _precommit_502(
+    *,
+    local_trusted: bool = True,
+    out_bytes: int = 0,
+    chunks: int = 0,
+    code: str = "",
+) -> RouteRefusal:
+    """Тело `:9887` после фикса: доказанный pre-turn pre-commit (code не из legacy-набора)."""
+    body = json.dumps(
+        {
+            "error": {
+                "message": "upstream error",
+                **({"code": code} if code else {}),
+                "x_lossless_failure": {
+                    "reason": "pre_turn_startup_failed",
+                    "pre_commit": True,
+                    "out_bytes": out_bytes,
+                    "chunks_delivered": chunks,
+                },
+            }
+        }
+    ).encode()
+    error = RouteRefusal(502, response_body=body)
+    error.local_trusted = local_trusted  # pyright: ignore[reportAttributeAccessIssue]
+    # Симулирует `core.request_retry_transport.raise_scoped_refusal`, который ставит это
+    # поле ровно по тому же `extract_refusal_error_view(...).precommit_proven`.
+    from core.refusal_error_view import extract_refusal_error_view
+
+    error.precommit_proven = extract_refusal_error_view(error).precommit_proven  # pyright: ignore[reportAttributeAccessIssue]
+    return error
+
+
+def test_proven_precommit_502_from_trusted_loopback_is_retried():
+    assert runner([_precommit_502(), None]) == ["a", "a"]
+
+
+def test_proven_precommit_502_is_consistent_with_ledger_permanent_check():
+    from core.request_retry_budget import _permanent
+
+    assert _permanent(_precommit_502()) is False
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _precommit_502(local_trusted=False),
+        _precommit_502(out_bytes=1),
+        _precommit_502(chunks=1),
+    ],
+)
+def test_unproven_or_untrusted_precommit_502_is_not_retried(error):
+    with pytest.raises(RouteRefusal):
+        runner([error])
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "invalid_request",
+        "authentication_failed",
+        "permission_denied",
+        "model_not_found",
+        "contract_violation",
+        "AUTHENTICATION_FAILED",
+        "Invalid_Request",
+    ],
+)
+def test_non_retryable_code_beats_precommit_proven_in_failure_kind(code):
+    from core.request_retry_orchestrator import failure_kind
+
+    error = _precommit_502(code=code)
+    assert error.precommit_proven is True  # pyright: ignore[reportAttributeAccessIssue]
+    assert failure_kind(error) == "forbidden"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "invalid_request",
+        "authentication_failed",
+        "permission_denied",
+        "model_not_found",
+        "contract_violation",
+    ],
+)
+def test_non_retryable_precommit_502_executes_exactly_once(code):
+    attempts: list[str] = []
+    outcomes = iter([_precommit_502(code=code), None])
+
+    scope = RequestRetryScope(flags(), "/v1/chat/completions", "model", "")
+    reservation = RetryTokenBucket(RetrySizing(100, 0.2, 3)).reserve(
+        3, allow_borrow=True
+    )
+
+    def execute(route):
+        attempts.append(route)
+        result = next(outcomes)
+        if isinstance(result, BaseException):
+            raise result
+
+    runtime = RequestRetryOrchestrator(
+        scope,
+        RetryBudgetConfig(),
+        reservation,
+        RetryPolicy(rng=lambda a, b: 0),
+        lambda: False,
+    )
+    with pytest.raises(RouteRefusal):
+        runtime.run(("a",), execute)
+    assert attempts == ["a"]
+
+
+@pytest.mark.parametrize(
+    "code", ["TRANSPORT", "502", "agy_error", "upstream_unavailable"]
+)
+def test_confirmed_precommit_502_codes_are_presend_and_retried_twice(code):
+    from core.request_retry_orchestrator import failure_kind
+
+    assert failure_kind(_precommit_502(code=code)) == "presend"
+    assert runner([_precommit_502(code=code), None]) == ["a", "a"]
+
+
 def test_maybe_sent_default_denies():
     with pytest.raises(RetryFailure):
         runner([RetryFailure("maybe_sent")])

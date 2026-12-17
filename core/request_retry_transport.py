@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from typing import Any
+from core.refusal_error_view import extract_refusal_error_view
 from core.request_retry_orchestrator import RetryFailure
 from core.route_attempts import parse_upstream_error
 from core.v2_attempt import DeliveryState
@@ -30,4 +31,8 @@ def raise_scoped_refusal(sink: Any, refusal: Any, status: int, body: bytes) -> N
     code = parse_upstream_error(body)[0]
     if status == 502 and code in ("", "bad_gateway", "proxy_connect_failed", "upstream_unavailable", "upstream_stream_error") and not getattr(refusal, "local_trusted", False):
         setattr(refusal, "error_code", "upstream_http_502")
+    if status == 502:
+        # Доказанный pre-commit 502 (`agy-bridge`, loopback, 0 доставленных байт) -> presend
+        # в `request_retry_orchestrator.failure_kind`; подделать доверие внешний провайдер не может.
+        setattr(refusal, "precommit_proven", extract_refusal_error_view(refusal).precommit_proven)
     raise refusal

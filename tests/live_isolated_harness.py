@@ -22,6 +22,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import cast
 
 REPO = Path(__file__).resolve().parents[1]
 FORBIDDEN_PORTS = frozenset({*range(9881, 9888), 18080, *range(10809, 10841)})
@@ -55,8 +56,13 @@ class ChatResult:
         return self.raw.count("data: [DONE]")
 
     @property
-    def errors(self) -> list[object]:
-        return [c["error"] for c in self.chunks if "error" in c]
+    def errors(self) -> list[dict[str, object]]:
+        """OpenAI-совместимый конверт `{"error": {...}}`: тело всегда JSON-объект."""
+        return [
+            cast("dict[str, object]", c["error"])
+            for c in self.chunks
+            if isinstance(c.get("error"), dict)
+        ]
 
     def delta_values(self, key: str) -> list[object]:
         deltas = (c.get("choices", [{}])[0].get("delta", {}) for c in self.chunks if c.get("choices"))  # type: ignore[union-attr, index]
@@ -136,7 +142,13 @@ class LiveBridge:
         finally:
             conn.close()
 
-    def chat(self, tools: bool = True, timeout_s: float = 60.0, chat_id: str = "") -> ChatResult:
+    def chat(
+        self,
+        tools: bool = True,
+        timeout_s: float = 60.0,
+        chat_id: str = "",
+        extra_headers: dict[str, str] | None = None,
+    ) -> ChatResult:
         body = {"model": MODEL, "stream": True, "messages": [{"role": "user", "content": "hi"}]}
         if tools:
             body["tools"] = list(TOOLS)
@@ -145,6 +157,8 @@ class LiveBridge:
             headers = {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"}
             if chat_id:
                 headers["X-DSH-Chat-Id"] = chat_id
+            if extra_headers:
+                headers.update(extra_headers)
             conn.request("POST", "/v1/chat/completions", json.dumps(body), headers)
             resp = conn.getresponse()
             raw = resp.read().decode("utf-8", errors="replace")

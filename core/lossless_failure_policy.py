@@ -15,6 +15,7 @@ from core.error_taxonomy import (
     classify_upstream_error,
     sanitize_error_text,
 )
+from core.pre_turn_failure_policy import PRE_TURN_STARTUP_REASON
 
 if TYPE_CHECKING:
     from core.replay_policy import ReplayProof
@@ -26,8 +27,10 @@ STDIN_FAILURE_CODES: Final[Mapping[str, str]] = {
     "stdin_write_failed": "upstream_stdin_write_failed",
     "stdin_unavailable": "upstream_stdin_unavailable",
 }
-PRECOMMIT_FAILURE_REASONS: Final[frozenset[str]] = ACK_TIMEOUT_REASONS | frozenset(
-    STDIN_FAILURE_CODES
+PRECOMMIT_FAILURE_REASONS: Final[frozenset[str]] = (
+    ACK_TIMEOUT_REASONS
+    | frozenset(STDIN_FAILURE_CODES)
+    | frozenset({PRE_TURN_STARTUP_REASON})
 )
 _SPECIFIC_REASONS: Final[frozenset[str]] = frozenset(
     {

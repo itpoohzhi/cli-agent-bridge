@@ -175,6 +175,30 @@ def test_ledger_allows_authenticated_route_opt_in_without_operation_id(tmp_path,
     ) == 1
 
 
+def test_ledger_allows_gemini_4_neon_via_the_plist_allowlist_value(
+    tmp_path, monkeypatch
+):
+    """Повторяет ровно значение `deploy/launchd/com.user.dsh-hub-generation.plist.in`."""
+    monkeypatch.setenv("BRIDGE_OPERATION_LEDGER_UNTRUSTED_ATTEMPT_CAP", "3")
+    routes = "deepseek-v4.1-flash,gemini-4-neon"
+    assert (
+        _ledger_reservation_cap(
+            tmp_path / "gemini", monkeypatch, "gemini-4-neon", routes
+        )
+        == 3
+    )
+    assert (
+        _ledger_reservation_cap(
+            tmp_path / "deepseek", monkeypatch, "deepseek-v4.1-flash", routes
+        )
+        == 3
+    )
+    assert (
+        _ledger_reservation_cap(tmp_path / "other", monkeypatch, "other-model", routes)
+        == 1
+    )
+
+
 def test_ledger_unauthenticated_stays_one_attempt(tmp_path, monkeypatch):
     monkeypatch.setenv("BRIDGE_OPERATION_LEDGER_UNTRUSTED_ATTEMPT_CAP", "3")
     ledger = DurableOperationLedger(tmp_path / "ledger")

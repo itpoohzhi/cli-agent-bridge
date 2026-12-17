@@ -119,6 +119,13 @@ def failure_kind(error: BaseException, policy_engine: RetryPolicyEngine | None =
     special = _special_failure_kind(error, code, err_type)
     if special is not None:
         return special
+    if _is_non_retryable_stream_client_error(code, err_type):
+        # Явно неретраимая причина клиента сильнее любого `precommit_proven`.
+        return "forbidden"
+    if error.status_code == 502 and getattr(error, "precommit_proven", False) is True:
+        # Доказанный pre-commit (loopback, 0 доставленных байт) -> безопасный presend,
+        # независимо от строкового `error.code` (`_LEGACY_TRANSPORT_502_CODES`).
+        return "presend"
     return _status_failure_kind(error.status_code, code, policy_engine or RetryPolicyEngine())
 
 
