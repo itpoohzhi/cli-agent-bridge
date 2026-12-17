@@ -95,7 +95,9 @@ def test_probe_cli_promotes_only_confirmed_when_requested(
     )
     assert code == 0
     promoted.assert_called_once()
-    assert promoted.call_args.args == (REQ, tmp_path)
+    # The shared model is now selected through Codex, not disabled Droid.
+    expected = dataclasses.replace(REQ, provider_id="codex")
+    assert promoted.call_args.args == (expected, tmp_path)
     assert _probe_cli(monkeypatch, "confirmed", "")[1].call_count == 0
     assert (
         _probe_cli(monkeypatch, "quarantine_failed", "", promote=True)[1].call_count

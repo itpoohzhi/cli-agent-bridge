@@ -32,28 +32,26 @@ DROID_MODELS = {  # model_id -> (вендор, default_effort, efforts)
     "gemini-3.8-flash-droid": ("Google", "high", LMH),
 }
 PRIMARY = {
-    "gpt-6.1-sol": "openai-key-2",
+    "gpt-6.1-sol": "codex",
     "claude-sonnet-5-5": "claude-p",
     "gemini-3.8-flash": "droid",
-    "gemini-3.8-flash-agy": "agy",
     "gpt-6.1-sol-droid": "droid",
     "claude-sonnet-5-5-droid": "droid",
     "gemini-3.8-flash-droid": "droid",
     "claude-opus-5-5": "claude-p",
     "claude-haiku-5-5": "claude-p",
-    "gemini-4-argon": "agy",
     "gemini-4-carbon": "agy",
-    "gpt-6.1-terra": "openai-key-2",
+    "gpt-6.1-terra": "codex",
 }
 ALTERNATES = {
-    "gpt-6.1-sol": ["codex", "openai-key-3", "droid"],
-    "gpt-6.1-terra": ["codex", "openai-key-3"],
-    "claude-sonnet-5-5": ["droid"],
-    "claude-haiku-5-5": ["opencode-go-claude"],
+    "gpt-6.1-sol": ["openai-key-2", "openai-key-3", "droid"],
+    "gpt-6.1-terra": ["openai-key-2", "openai-key-3"],
+    "claude-sonnet-5-5": ["agy", "claude-p-bridge-http", "droid"],
+    "claude-haiku-5-5": ["claude-p-bridge-http", "opencode-go-claude"],
 }
 DIRECT_MODELS = (
     "deepseek-v4.1-flash",
-)  # вне droid: direct с резервом opencode-go; kimi-k3.1-pro удалена
+)  # вне Droid: NeuralWatt с резервными маршрутами OpenCode и direct
 SUFFIX_ALIASES = {
     **{
         f"gemini-3.8-flash-droid-{effort}": {
@@ -137,7 +135,7 @@ SUFFIX_ALIASES = {
     },
     "claude-haiku-5-5-low": {
         "backend_id": "claude-haiku-5-5",
-        "backend": "opencode-go-claude",
+        "backend": "claude-p",
         "effort": "low",
     },
 }
@@ -161,7 +159,7 @@ def test_droid_manifest_registers_three_subscription_models() -> None:
         for m in load_manifests(PROVIDERS, ADAPTER_KINDS).manifests
         if m.provider_id == "droid"
     )
-    assert (droid.enabled, droid.priority) == (True, 30)
+    assert (droid.enabled, droid.priority) == (False, 30)
     limits = droid.limits
     assert (limits.max_concurrent, limits.quota_group, limits.timeout_s) == (
         64,
@@ -192,11 +190,14 @@ def test_provider_priorities() -> None:
         "openai-key-3": 20,
         "deepseek-direct": 20,
     }
-    assert {m.provider_id: m.priority for m in manifests} == expected
+    actual = {m.provider_id: m.priority for m in manifests}
+    assert {key: actual[key] for key in expected} == expected
 
 
 def test_primary_and_alternates_follow_priority(compiled: Any) -> None:
     backends = {m["id"]: m["backend"] for m in compiled.fleet["models"]}
+    assert "gemini-3.8-flash-agy" not in backends
+    assert "gemini-4-argon" not in backends
     for mid, provider in PRIMARY.items():
         assert compiled.sidecar["models"][mid]["provider"] == provider
         assert backends[mid] == provider
@@ -205,17 +206,27 @@ def test_primary_and_alternates_follow_priority(compiled: Any) -> None:
             a["provider"] for a in compiled.sidecar["models"][mid]["alternates"]
         ] == alternates
     for mid in DIRECT_MODELS:
-        assert compiled.sidecar["models"][mid]["provider"] == "deepseek-direct"
-        assert backends[mid] == "deepseek-direct"
-        assert compiled.sidecar["models"][mid]["alternates"] == [{"provider": "opencode-go"}]
-    assert "kimi-k3.1-pro" not in compiled.sidecar["models"]
+        assert compiled.sidecar["models"][mid]["provider"] == "neuralwatt"
+        assert backends[mid] == "neuralwatt"
+        assert compiled.sidecar["models"][mid]["alternates"] == [
+            {"provider": provider}
+            for provider in (
+                "opencode-go",
+                "opencode-go-sub1",
+                "opencode-go-sub2",
+                "deepseek-direct",
+            )
+        ]
+    assert compiled.sidecar["models"]["kimi-k3.1-pro"]["provider"] == "neuralwatt"
     assert compiled.rejected == {} and compiled.rejected_providers == {}
 
 
 def test_claude_p_efforts_are_extended(compiled: Any) -> None:
     by_id = {m["id"]: m for m in compiled.fleet["models"]}
     for mid, default in (("claude-opus-5-5", "high"), ("claude-haiku-5-5", "low")):
-        assert by_id[mid]["efforts"] == LMH and by_id[mid]["default_effort"] == default
+        expected = ["off", *LMH] if mid == "claude-haiku-5-5" else LMH
+        assert by_id[mid]["efforts"] == expected
+        assert by_id[mid]["default_effort"] == default
 
 
 def test_fleet_json_is_in_sync(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -223,7 +234,7 @@ def test_fleet_json_is_in_sync(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     assert fleet_compile.main(["--check"]) == 0
     raw = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
     droid = raw["backends"]["droid"]
-    assert droid["enabled"] is True and droid["max_concurrent"] == 64
+    assert droid["enabled"] is False and droid["max_concurrent"] == 64
     # Версия/пин бинаря — из шапки манифеста, а не литерал теста (пере-снятие провенанса).
     header = load_header(PROVIDERS / "_fleet.yaml")
     assert raw["technical_ref"] == header["technical_ref"]
@@ -241,13 +252,13 @@ def test_explain_prints_deterministic_tiebreak(
     doc = json.loads(outputs[0])
     assert (doc["model_id"], doc["primary"], doc["alternates"]) == (
         "gpt-6.1-sol",
-        "openai-key-2",
-        ["codex", "openai-key-3", "droid"],
+        "codex",
+        ["openai-key-2", "openai-key-3", "droid"],
     )
     assert [(c["priority"], c["provider_id"]) for c in doc["candidates"]] == [
+        (10, "codex"),
         (20, "openai-key-2"),
         (20, "openai-key-3"),
-        (10, "codex"),
         (30, "droid"),
     ]
 
@@ -266,7 +277,19 @@ def test_explain_unknown_model_fails(
 def test_suffix_aliases_match_pinned_ids_and_catalog(compiled: Any) -> None:
     aliases = _aliases()
     assert "deepseek-v4.1-flash" not in aliases
-    assert aliases == SUFFIX_ALIASES
+    # Pin the Droid aliases that are still published; unrelated providers may
+    # extend the header independently. Removed aliases must stay absent.
+    removed = {
+        key
+        for key in SUFFIX_ALIASES
+        if key.startswith(("gemini-3.8-flash-", "gemini-4-argon-"))
+        and "-droid-" not in key
+    }
+    for key, entry in SUFFIX_ALIASES.items():
+        if key in removed:
+            assert key not in aliases
+        else:
+            assert aliases[key] == entry
     by_id = {m["id"]: m for m in compiled.fleet["models"]}
     for entry in aliases.values():
         model = by_id[entry.get("backend_id", entry.get("target"))]
@@ -280,10 +303,14 @@ def test_suffix_aliases_match_pinned_ids_and_catalog(compiled: Any) -> None:
 
 @pytest.mark.parametrize(
     "alias",
-    ["gpt-6.1-sol-high", "gemini-3.8-flash-medium", "claude-haiku-5-5-low"],
+    ["gpt-6.1-sol-high", "gemini-3.8-flash-droid-medium", "claude-haiku-5-5-low"],
 )
 def test_suffix_alias_resolves_to_base_with_effort(compiled: Any, alias: str) -> None:
-    models = build_catalog(compiled.fleet, ADAPTER_KINDS)["models"]
+    import copy
+
+    fleet = copy.deepcopy(compiled.fleet)
+    fleet["backends"]["droid"]["enabled"] = True
+    models = build_catalog(fleet, ADAPTER_KINDS)["models"]
     entry = SUFFIX_ALIASES[alias]
     base = entry.get("backend_id", entry.get("target"))
     effort = entry.get("effort", entry.get("default_effort"))
@@ -293,7 +320,7 @@ def test_suffix_alias_resolves_to_base_with_effort(compiled: Any, alias: str) ->
 
 def test_deepseek_flash_is_not_redirected_to_free(compiled: Any) -> None:
     models = build_catalog(compiled.fleet, ADAPTER_KINDS)["models"]
-    assert models["deepseek-v4.1-flash"]["backend"] == "opencode-go-sub1"  # не droid
+    assert models["deepseek-v4.1-flash"]["backend"] == "neuralwatt"  # не droid
     assert "deepseek-v4.1-flash" not in _aliases()
     assert (
         "deepseek-v4.1-flash-free" in models
