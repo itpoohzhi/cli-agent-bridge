@@ -76,7 +76,10 @@ def evaluate_legacy_history_divergence(
     non_system = _non_system(messages)
     if len(non_system) < stored_count:
         return HistoryDivergenceDecision(True, "history_shrunk")
-    matches = hmac.compare_digest(_digest(non_system[:stored_count]), stored_digest)
+    try:
+        matches = hmac.compare_digest(_digest(non_system[:stored_count]), stored_digest)
+    except TypeError:
+        return HistoryDivergenceDecision(False, "no_baseline")
     if len(non_system) == stored_count:
         return HistoryDivergenceDecision(
             True, "history_not_advanced" if matches else "history_rewritten"

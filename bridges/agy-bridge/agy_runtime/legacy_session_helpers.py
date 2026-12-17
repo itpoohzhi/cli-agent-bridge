@@ -108,7 +108,7 @@ def session_entry_from_json(
     hist_len, hist_digest = data.get("hist_len", 0), data.get("hist_digest", "")
     if type(hist_len) is int and hist_len > 0:
         entry["hist_len"] = hist_len
-    if isinstance(hist_digest, str) and hist_digest:
+    if isinstance(hist_digest, str) and _TOOLS_FP_RE.fullmatch(hist_digest) is not None:
         entry["hist_digest"] = hist_digest
     return None if is_expired(entry, now) else entry
 

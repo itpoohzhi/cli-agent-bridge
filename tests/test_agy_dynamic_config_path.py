@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import plistlib
 import sys
 from pathlib import Path
@@ -113,8 +114,39 @@ def test_zero_canon_reads_override_without_module_reload(
     _write_config(disabled, "AGY_ZERO_CANON_ENABLED", False)
 
     monkeypatch.setenv(AGY_DYNAMIC_CONFIG_ENV, str(enabled))
-    assert zero_canon_profile.is_agy_zero_canon_enabled(environ={}) is True
+    assert zero_canon_profile.is_agy_zero_canon_enabled(environ=dict(os.environ)) is True
     monkeypatch.setenv(AGY_DYNAMIC_CONFIG_ENV, str(disabled))
+    assert zero_canon_profile.is_agy_zero_canon_enabled(environ=dict(os.environ)) is False
+
+
+def test_zero_canon_explicit_environ_isolates_config_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """F-018a: an explicit config path is read without touching os.environ."""
+    custom_cfg = tmp_path / "custom.json"
+    _write_config(custom_cfg, "AGY_ZERO_CANON_ENABLED", True)
+    monkeypatch.setenv(AGY_DYNAMIC_CONFIG_ENV, str(tmp_path / "process.json"))
+    before = dict(os.environ)
+
+    assert zero_canon_profile.is_agy_zero_canon_enabled(
+        environ={AGY_DYNAMIC_CONFIG_ENV: str(custom_cfg)}
+    ) is True
+    assert dict(os.environ) == before
+
+
+def test_zero_canon_empty_environ_ignores_process_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """F-018b: environ={} must not leak AGY_BRIDGE_DYNAMIC_CONFIG_PATH."""
+    process_cfg, default_cfg = tmp_path / "process.json", tmp_path / "release" / "dynamic_config.json"
+    _write_config(process_cfg, "AGY_ZERO_CANON_ENABLED", True)
+    default_cfg.parent.mkdir()
+    _write_config(default_cfg, "AGY_ZERO_CANON_ENABLED", False)
+    monkeypatch.setenv(AGY_DYNAMIC_CONFIG_ENV, str(process_cfg))
+    monkeypatch.setattr(
+        zero_canon_profile, "__file__", str(tmp_path / "release" / "agy_runtime" / "zero_canon_profile.py")
+    )
+
     assert zero_canon_profile.is_agy_zero_canon_enabled(environ={}) is False
 
 

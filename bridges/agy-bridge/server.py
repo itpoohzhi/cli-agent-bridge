@@ -7785,7 +7785,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             sort_keys = explicit_state.sort_keys
             is_resumed, conversation_id, prompt, tools_fp = explicit_state.is_resumed, explicit_state.conversation_id, "", ""
-            hist_snap = compute_legacy_history_snapshot(messages)
+            hist_snap = compute_legacy_history_snapshot(messages) if _new_flag("legacy_history_divergence_enabled") else None
             if explicit_state.handled:
                 sess_key, use_session_store, chat_id, continuity_scope = None, False, "", ""
             else:
@@ -7812,25 +7812,24 @@ class Handler(BaseHTTPRequestHandler):
                     sess_key, force_cold = None, True
                 if sess_key is not None and not _session_key_valid(sess_key):
                     sess_key = None
-                use_session_store = (
-                    sess_key is not None and isolation_enabled
-                )
-                if use_session_store and sess_key is not None and _new_flag("legacy_history_divergence_enabled"):
+                use_session_store = sess_key is not None and isolation_enabled
+                if use_session_store and sess_key is not None and hist_snap is not None:
                     with _session_store_lock:
                         entry = _session_store.get(sess_key)
                         stored_len = int((entry or {}).get("hist_len") or 0)
                         stored_digest = str((entry or {}).get("hist_digest") or "")
-                        decision = evaluate_legacy_history_divergence(messages, stored_len, stored_digest)
-                        if entry is not None and decision.diverged:
-                            old_cid = str(entry["cid"])
-                            _log(
-                                f"legacy-history-diverged reason={decision.reason} old_cid={old_cid[:8]} "
-                                f"stored_len={stored_len} cur_len={hist_snap.non_system_count}"
-                            )
+                        old_cid = str((entry or {}).get("cid") or "")
+                    decision = evaluate_legacy_history_divergence(messages, stored_len, stored_digest)
+                    invalidated = False
+                    with _session_store_lock:
+                        current = _session_store.get(sess_key)
+                        if entry is not None and current is entry and (current.get("cid"), current.get("hist_len"), current.get("hist_digest")) == (old_cid, stored_len, stored_digest) and decision.diverged:
                             _session_store.pop(sess_key, None)
                             _hygiene_rt().session_invalidate(str(sess_key))
                             is_resumed, conversation_id, force_cold = False, "", True
-                    if decision.diverged:
+                            invalidated = True
+                    if invalidated:
+                        _log(f"legacy-history-diverged reason={decision.reason} old_cid={old_cid[:8]} stored_len={stored_len} cur_len={hist_snap.non_system_count}")
                         _persist_sessions()
                 if cid_clean:
                     is_owned = False
@@ -7891,8 +7890,8 @@ class Handler(BaseHTTPRequestHandler):
                 "emulate_tools": emulate_tools,
                 "tools": tools,
                 "tools_fp": tools_fp,
-                "hist_len": hist_snap.non_system_count,
-                "hist_digest": hist_snap.digest,
+                "hist_len": hist_snap.non_system_count if hist_snap is not None else 0,
+                "hist_digest": hist_snap.digest if hist_snap is not None else "",
                 "turn_id": turn_id,
                 "sess_key": sess_key,
                 "hot_resumed": is_resumed,

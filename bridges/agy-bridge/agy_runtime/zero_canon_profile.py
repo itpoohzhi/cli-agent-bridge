@@ -48,7 +48,7 @@ _MGR_LOCK, _MANAGERS = threading.Lock(), {}  # type: ignore[var-annotated]
 def is_agy_zero_canon_enabled(config_path: Path | None = None, *, environ: Mapping[str, str] | None = None) -> bool:
     """Читает kill-switch `AGY_ZERO_CANON_ENABLED` с дефолтом False (fail-closed)."""
     path = (
-        resolve_agy_dynamic_config_path(Path(__file__).resolve().parent.parent)
+        resolve_agy_dynamic_config_path(Path(__file__).resolve().parent.parent, env=environ)
         if config_path is None
         else Path(config_path)
     )
