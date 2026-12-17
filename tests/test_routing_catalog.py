@@ -1,5 +1,4 @@
 """Контракты manifest/compiler/артефактов, независимые от выданного ими результата."""
-
 from __future__ import annotations
 
 import copy
