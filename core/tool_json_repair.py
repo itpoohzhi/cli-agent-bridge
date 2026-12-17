@@ -11,6 +11,7 @@ from core.tool_json_quote_scan import repair_unescaped_json_quotes_core
 from core.tool_json_repair_policy import (
     DEFAULT_TOOL_JSON_REPAIR_POLICY,
     ToolJsonRepairPolicy,
+    read_tool_json_repair_policy,
 )
 from core.tool_tail_contract import parse_object_with_allowed_tail
 from core.tool_trailing_semicolon_repair import (
@@ -210,7 +211,12 @@ class ActiveBlockScanner:
         policy: ToolJsonRepairPolicy | None = None,
     ) -> tuple[str, str] | None:
         raw = self.unclosed_text()
+        effective = (
+            policy
+            if policy is not None
+            else (self._policy if self._policy is not None else read_tool_json_repair_policy())
+        )
         end = resolve_odd_quote_tool_close(
-            raw, 0, self.close_tag, parse_fn, policy=self._policy if policy is None else policy
+            raw, 0, self.close_tag, parse_fn, policy=effective
         )
         return None if end == -1 else (raw[:end], raw[end + len(self.close_tag) :])

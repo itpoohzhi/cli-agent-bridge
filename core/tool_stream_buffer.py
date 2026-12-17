@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Final, final
 
 from core.tool_json_repair import resolve_odd_quote_tool_close
+from core.tool_json_repair_policy import ToolJsonRepairPolicy, read_tool_json_repair_policy
 
 DEFAULT_OPEN_TAG: Final[str] = "<tool_call>"
 DEFAULT_CLOSE_TAG: Final[str] = "</tool_call>"
@@ -198,9 +199,14 @@ def recover_odd_tool_close_block(
     open_tag: str,
     close_tag: str,
     parse_fn: Callable[[str], object | None],
+    *,
+    policy: ToolJsonRepairPolicy | None = None,
 ) -> tuple[str, str] | None:
     """Восстанавливает границы блока с нечётной кавычкой: `(inner, remainder)`."""
-    end = resolve_odd_quote_tool_close(raw_buf, len(open_tag), close_tag, parse_fn)
+    effective = read_tool_json_repair_policy() if policy is None else policy
+    end = resolve_odd_quote_tool_close(
+        raw_buf, len(open_tag), close_tag, parse_fn, policy=effective
+    )
     if end < 0:
         return None
     return raw_buf[len(open_tag) : end], raw_buf[end + len(close_tag) :]
