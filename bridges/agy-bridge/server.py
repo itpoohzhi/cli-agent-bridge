@@ -253,10 +253,8 @@ from core import resumed_tools_policy as _RESUMED_TOOLS, timeout_ladder as _tl, 
 from core.log_redaction import mask_credential_context, mask_long_tokens, redact_log_text, safe_log_tokens  # noqa: E402
 from core.log_rotation_adapters import emit_service_log as _emit_rotated_log  # noqa: E402
 from core.http_server_error import handle_accept_error  # noqa: E402
-from core.recovery_flags import (  # noqa: E402
-    read_diagnostic_redact_margin_chars, read_diagnostic_window_chars, read_post_call_cutoff_enabled,
-    read_tool_call_cap_cutoff_enabled, read_tool_json_repair_enabled,
-)
+from core.agy_flag_config import read_agy_flag_bool  # noqa: E402
+from core.recovery_flags import read_diagnostic_redact_margin_chars, read_diagnostic_window_chars  # noqa: E402
 from core.tool_post_call_policy import PostCallPolicy, format_live_parser_error_log  # noqa: E402
 from core.agy_capacity_guard import (  # noqa: E402
     CAPACITY_REASON,
@@ -5319,8 +5317,10 @@ class _ToolTurn:
         self.ok = True
         self._is_repetition_loop = False
         self._finished = False
+        def _agy_flag(key: str) -> bool:
+            return read_agy_flag_bool(key, default=False, env={**os.environ, "AGY_BRIDGE_DYNAMIC_CONFIG_PATH": str(DYNAMIC_CONFIG_PATH)} if not os.environ.get("AGY_BRIDGE_DYNAMIC_CONFIG_PATH", "").strip() and (not os.environ.get("BRIDGE_DYNAMIC_CONFIG_PATH", "").strip() or (DYNAMIC_CONFIG_PATH != ROOT / "dynamic_config.json" and os.path.lexists(DYNAMIC_CONFIG_PATH))) else os.environ, reader=lambda p: json.loads(p.read_text(encoding="utf-8")) if os.path.lexists(p) else {})
         self._max_calls = read_agy_max_tool_calls(DYNAMIC_CONFIG_PATH)
-        self._cap_cutoff_enabled = read_tool_call_cap_cutoff_enabled()
+        self._cap_cutoff_enabled = _agy_flag("BRIDGE_TOOL_CALL_CAP_CUTOFF_ENABLED")
         self._cap_cutoff = False
         self._limit_error: ToolCallLimitExceededError | None = None
         self._max_bytes = _safe_int_env("AGY_MAX_TOOL_BYTES", 10 * 1024 * 1024)
@@ -5333,10 +5333,10 @@ class _ToolTurn:
         self._calls_closed_ts = 0.0
         self._normalizer = StreamNormalizer(self._content, self._reasoning, self._call, strict_live=True, tool_schemas=self._schemas)
         self._normalizer.configure_post_call_policy(PostCallPolicy(
-            cutoff_enabled=read_post_call_cutoff_enabled(),
+            cutoff_enabled=_agy_flag("BRIDGE_POST_CALL_CUTOFF_ENABLED"),
             diagnostic_window_chars=read_diagnostic_window_chars(),
             diagnostic_redact_margin_chars=read_diagnostic_redact_margin_chars(),
-            json_repair_enabled=read_tool_json_repair_enabled(),
+            json_repair_enabled=_agy_flag("BRIDGE_TOOL_JSON_REPAIR_ENABLED"),
         ))
 
     @property

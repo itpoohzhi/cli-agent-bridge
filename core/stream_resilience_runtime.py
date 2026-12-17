@@ -17,6 +17,7 @@ import core.route_health_policy as routes
 import core.runtime_env as cfg
 import core.stream_activity_policy as activity
 import core.stream_resilience_policy as policy
+from core.agy_flag_config import resolve_resilience_config_path
 from core.passthrough_sliding_window import SlidingDeadline
 from core.sse_terminal_contract import terminal_contract_enabled
 from core.sse_tool_delta_split import effective_wire_limits
@@ -77,17 +78,17 @@ class StreamResilienceConfig:
                 out[name] = policy.parse_tool_names(raw, cast(frozenset[str], default))
             else:
                 out[name] = _number(key, name, cast(float, default), raw)
-        return replace(cls(), **out)
+        inst = replace(cls(), **out)
+        object.__setattr__(inst, "_env", env)
+        return inst
     def flag_enabled(self, name: str) -> bool:
-        snapshot, broken = _snapshot(os.environ)
+        snapshot, broken = _snapshot(cast(Mapping[str, str], getattr(self, "_env", os.environ)))
         key = f"BRIDGE_STREAM_{name.upper()}"
         fallback = os.environ.get(key, str(cast(object, getattr(self, name))))
         raw = snapshot.get(name, snapshot.get(key, fallback))
         return all((not broken, cfg.env_bool({key: str(raw)}, (key,), False)))
-def _snapshot(environ: Mapping[str, str]) -> tuple[Mapping[str, object], bool]:
-    key = "BRIDGE_DYNAMIC_CONFIG_PATH"
-    fallback = os.path.expanduser("~/.config/cli-agent-bridge/dynamic_config.json")
-    path = next(filter(None, (environ.get(key), os.environ.get(key))), fallback)
+def _snapshot(environ: Mapping[str, str], *, agy_scoped: bool = True) -> tuple[Mapping[str, object], bool]:
+    path = os.path.expanduser(resolve_resilience_config_path(environ, agy_scoped=agy_scoped) or resolve_resilience_config_path(os.environ, agy_scoped=agy_scoped) or "~/.config/cli-agent-bridge/dynamic_config.json")
     try:
         reader = cast(Callable[[str], policy.Record | None], cfg.read_config_snapshot)
         return next(filter(None, (reader(path),)), dict[str, object]()), False
@@ -101,14 +102,12 @@ SHARED_PASSTHROUGH_TIMEOUT_KEYS: tuple[tuple[str, str], ...] = (
 )
 def read_passthrough_timeout_overrides(environ: Mapping[str, str]) -> tuple[dict[str, str], bool]:
     """Читает 4 общих таймаута passthrough из кэшированного dynamic_config.json."""
-    snap, broken = _snapshot(environ)
+    snap, broken = _snapshot(environ, agy_scoped=False)
     if broken or not snap:
         return {}, broken
     overrides: dict[str, str] = {}
     for short_name, env_key in SHARED_PASSTHROUGH_TIMEOUT_KEYS:
-        raw = snap.get(short_name)
-        if raw is None:
-            raw = snap.get(env_key)
+        raw = snap.get(short_name) if snap.get(short_name) is not None else snap.get(env_key)
         if isinstance(raw, (int, float, str)) and not isinstance(raw, bool):
             overrides[env_key] = str(raw)
     return overrides, False

@@ -20,7 +20,7 @@ from core.stream_activity_policy import SlidingActivityWindow, build_final_outco
 from agy_runtime.loss_receipt_context import usage_chunk_due
 from core.stream_resilience_policy import can_safely_replay_turn, is_present, is_uncommitted_step
 from core.stream_resilience_runtime import MidstreamReplayOrchestrator
-from core.runtime_env import flag_enabled
+from core.agy_flag_config import read_agy_flag_bool
 from core.sse_terminal_contract import terminal_contract_enabled, TerminalErrorRecord, TerminalReasonCode, EmissionState, CommitState, format_terminal_error_sse
 from agy_runtime.stream_delivery_fsm import DeliveryEvent, DeliveryEventKind, DeliveryPhase, TurnSummaryMetrics, can_retry_after_failure, canonical_trace_key, format_turn_summary, initial_delivery_state, is_precommit_hold_exceeded, mark_sent, next_retry_epoch, step_delivery
 _attempt_scope = threading.local()
@@ -269,7 +269,7 @@ class _SseBodyRunner:
         return ok
     def run(self) -> None:
         s, ctx = self.s, self.s.ctx
-        self.progressive = bool(flag_enabled("BRIDGE_AGY_PROGRESSIVE_COMMIT_ENABLED"))
+        self.progressive = read_agy_flag_bool("BRIDGE_AGY_PROGRESSIVE_COMMIT_ENABLED", default=False)
         self.delivery_fsm = initial_delivery_state(self.progressive, precommit_started_ms=self._turn_started_at * 1000)
         self.buffering = any((self.progressive, s.config.flag_enabled("midstream_retry_enabled"), s.config.flag_enabled("tool_rollback_enabled")))
         try:
