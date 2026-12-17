@@ -60,12 +60,15 @@ def test_two_profile_legacy_vs_lossless_300kib_cold_prompt(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     srv = _load_agy_server()
+    # Raw NDJSON profile; the framed profile has separate ACK-aware tests below.
+    monkeypatch.setenv(_FRAMING_ENV, "false")
     cfg = tmp_path / "dynamic_config.json"
     cfg.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(srv, "DYNAMIC_CONFIG_PATH", cfg)
     msgs, markers = _make_cold_hermes_messages()
 
-    monkeypatch.delenv("AGY_BRIDGE_LOSSLESS_ENABLED", raising=False)
+    monkeypatch.setenv("AGY_BRIDGE_LOSSLESS_ENABLED", "false")
+    monkeypatch.setattr(srv, "AGY_BRIDGE_ENABLE_HEAD_PRUNING", True)
     legacy_prompt = srv._messages_to_prompt(msgs, reserve_bytes=35307)
     assert srv._ndjson_bytes(legacy_prompt) <= srv.PROMPT_MAX_NDJSON_BYTES
 
@@ -126,6 +129,8 @@ def test_runtime_run_lifecycle_wires_chunk_delivery_and_admission_guard_429(
 ) -> None:
     """Verify server.py Run hooks actually invoke ProcessAdmissionGuard (429) and deliver_chunked_prompt."""
     srv, cfg = _setup_lossless(monkeypatch, tmp_path, "1", "0")
+    # This echo oracle hashes raw payloads; framing is covered below with an ACK-aware stub.
+    monkeypatch.setenv(_FRAMING_ENV, "false")
     monkeypatch.setenv("AGY_BRIDGE_LOSSLESS_QUEUE_WAIT_S", "0.1")
     msgs, markers = _make_cold_hermes_messages()
     prompt = srv._messages_to_prompt(msgs, reserve_bytes=35307)

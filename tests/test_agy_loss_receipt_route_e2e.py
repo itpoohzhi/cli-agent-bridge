@@ -2,8 +2,8 @@
 
 Изолированный маршрут на эфемерных loopback-портах (`live_isolated_harness`, стаб
 `tests/agy_stub_agent.py`, HOME=<tmp>, отдельный PGID): usage.x_bridge_loss остаётся
-байт-в-байт идентичным для non-stream и stream при modified=false/true, тело 400
-client_compaction_required релеится без изменений. Wire-capture пишется в
+байт-в-байт идентичным для non-stream и stream при modified=false/true; legacy 400
+и lossless 413 релеится без изменений. Wire-capture пишется в
 `.ai-team/runs/agy-bridge-hermes-truncation-fix-20261127/qa/wire-capture.json`.
 """
 
@@ -31,7 +31,12 @@ QA_PATH: Final = (
     ROOT / ".ai-team" / "runs" / "agy-bridge-hermes-truncation-fix-20261127"
     / "qa" / "wire-capture.json"
 )
-CAP_ENV: Final = {"AGY_BRIDGE_MAX_PROMPT_BYTES": "16384", "AGY_HISTORY_COMPACTION_ENABLED": "1"}
+CAP_ENV: Final = {
+    "AGY_BRIDGE_MAX_PROMPT_BYTES": "16384",
+    "AGY_HISTORY_COMPACTION_ENABLED": "1",
+    "AGY_BRIDGE_LOSSLESS_ENABLED": "false",
+    "AGY_BRIDGE_ENABLE_HEAD_PRUNING": "true",
+}
 HubFacts = dict[str, Any]
 
 
@@ -225,7 +230,7 @@ def test_stream_receipt_byte_identical_modified_false_and_true(
 
 def test_lossless_route_claims_no_loss(tmp_path: Path, capture: HubFacts) -> None:
     """AD-007: lossless не заявляет потерь; подавленный stream usage остаётся отсутствующим."""
-    with running(tmp_path, "eof_then_ok", dict(ALL_ON), _extra(tmp_path)) as bridge:
+    with running(tmp_path, "eof_then_ok", dict(ALL_ON), {**_extra(tmp_path), "AGY_BRIDGE_LOSSLESS_ENABLED": "true"}) as bridge:
         bridge.chat(tools=False)
         body = {"model": MODEL, "stream": False, "messages": [{"role": "user", "content": "hi"}]}
         status, raw = _post(bridge.port, body)
@@ -246,26 +251,33 @@ def test_lossless_route_claims_no_loss(tmp_path: Path, capture: HubFacts) -> Non
     })
 
 
-def test_400_client_compaction_required_relayed_byte_identical(
-    tmp_path: Path, capture: HubFacts
+@pytest.mark.parametrize("lossless", [False, True])
+def test_context_overflow_relayed_byte_identical(
+    tmp_path: Path, capture: HubFacts, lossless: bool
 ) -> None:
-    with running(tmp_path, "eof_then_ok", dict(ALL_ON), _extra(tmp_path)) as bridge:
+    extra = {**_extra(tmp_path), "AGY_BRIDGE_LOSSLESS_ENABLED": str(lossless).lower()}
+    with running(tmp_path, "eof_then_ok", dict(ALL_ON), extra) as bridge:
         bridge.chat(tools=False)
         body = {"model": MODEL, "stream": False,
                 "messages": [{"role": "user", "content": "y" * (5 * 1024 * 1024)}]}
         status, raw = _post(bridge.port, body)
         sink = _hop(bridge.port, body, sanitize=True)
         leaks = bridge.leaks
-    assert status == 400 and sink.status == 400 and sink.raw == raw
+    expected_status = 413 if lossless else 400
+    assert status == expected_status and sink.status == expected_status and sink.raw == raw
     error = json.loads(raw)["error"]
     assert error["type"] == "invalid_request_error"
-    assert error["code"] == "context_length_exceeded" and error["param"] == "messages"
-    assert error["x_reason"] == "client_compaction_required"
+    assert error["code"] == "context_length_exceeded"
     receipt = error["x_bridge_loss"]
-    assert receipt["truncated"] is True and receipt["fallback_reason"] == "input_guard"
-    assert "compact the conversation and retry" in error["message"]
+    if lossless:
+        assert receipt["truncated"] is False and receipt["schema"] == "x_bridge_loss/v2"
+        assert error["message"].startswith("Prompt is too long: exceeds the context window")
+    else:
+        assert error["param"] == "messages" and error["x_reason"] == "client_compaction_required"
+        assert receipt["truncated"] is True and receipt["fallback_reason"] == "input_guard"
+        assert "compact the conversation and retry" in error["message"]
     assert bridge.is_clean, leaks
-    _record(capture, "reject_400", {
+    _record(capture, f"reject_{expected_status}", {
         "status": status, "hub_status": sink.status, "raw_byte_identical": sink.raw == raw,
         "body": error,
     })
@@ -277,7 +289,8 @@ def test_wire_capture_covers_all_route_cases(capture: HubFacts) -> None:
     data = json.loads(QA_PATH.read_text(encoding="utf-8"))
     cases = data["cases"]
     for key in ("nonstream_truncated", "stream_modified_False", "stream_modified_True",
-                "lossless", "reject_400"):
+                "lossless", "reject_400", "reject_413"):
         assert key in cases, f"wire-capture missing {key}"
     assert cases["nonstream_truncated"]["loss_byte_identical"] is True
+    assert cases["reject_413"]["raw_byte_identical"] is True
     assert cases["reject_400"]["raw_byte_identical"] is True

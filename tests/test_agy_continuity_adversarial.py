@@ -91,7 +91,11 @@ def _write_cfg(path: Path, **flags: bool) -> None:
 @pytest.fixture(autouse=True)
 def _isolation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Флаги выключены, динамический конфиг — во временный каталог, индекс свежий."""
+    # Legacy pruning is opt-in now that lossless delivery is the default.
+    monkeypatch.setenv("AGY_BRIDGE_LOSSLESS_ENABLED", "false")
+    monkeypatch.setattr(srv, "AGY_BRIDGE_ENABLE_HEAD_PRUNING", True)
     cfg = tmp_path / "dynamic_config.json"
+    cfg.write_text(json.dumps({"truncation_notice_enabled": False}), encoding="utf-8")
     monkeypatch.delenv(_ENV_CONT, raising=False)
     monkeypatch.delenv(_ENV_NOTICE, raising=False)
     monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(cfg))

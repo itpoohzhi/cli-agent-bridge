@@ -367,7 +367,9 @@ def _direct_runner() -> runner._SseBodyRunner:
 def test_rw002_partial_precommit_flush_commits_wire_and_blocks_retry() -> None:
     body = _direct_runner()
     body.progressive = True
-    body.delivery_fsm = initial_delivery_state(True)
+    body.delivery_fsm = initial_delivery_state(
+        True, precommit_started_ms=body.time.monotonic() * 1000
+    )
     body.s.buffer.stage_fragment("мысль", "reasoning_content")
     body.s.buffer.stage_fragment("ответ")
     delivered: list[str] = []
@@ -388,7 +390,9 @@ def test_rw003_progressive_precommit_retry_rolls_back_staged_whitespace(
 ) -> None:
     body = _direct_runner()
     body.progressive = body.buffering = True
-    body.delivery_fsm = initial_delivery_state(True)
+    body.delivery_fsm = initial_delivery_state(
+        True, precommit_started_ms=body.time.monotonic() * 1000
+    )
     body.s.buffer.stage_fragment(" ")
     body.s.buffer.stage_fragment("\n")
     body._invoke = lambda: {"state": "done", "rc": 0}
@@ -404,7 +408,9 @@ def test_rw003_progressive_precommit_retry_rolls_back_staged_whitespace(
 def test_rw004_live_whitespace_is_direct_and_disconnect_gates_stage() -> None:
     body = _direct_runner()
     body.progressive = True
-    body.delivery_fsm = initial_delivery_state(True)
+    body.delivery_fsm = initial_delivery_state(
+        True, precommit_started_ms=body.time.monotonic() * 1000
+    )
     direct: list[str] = []
     body._deliver_direct = lambda value, _channel: direct.append(value) or True
 
@@ -423,7 +429,9 @@ def test_rw004_live_whitespace_is_direct_and_disconnect_gates_stage() -> None:
 def test_rw005_progressive_trace_respects_ledger_forwarding() -> None:
     body = _direct_runner()
     body.progressive = True
-    body.delivery_fsm = initial_delivery_state(True)
+    body.delivery_fsm = initial_delivery_state(
+        True, precommit_started_ms=body.time.monotonic() * 1000
+    )
     event = {"step_index": 4, "tool_name": "read"}
     monkey_forward = Mock(return_value=False)
     body.s.ledger.should_forward_step = monkey_forward
@@ -456,7 +464,9 @@ def test_f011_post_live_attempt_blocks_replay_without_reinvoking_upstream() -> N
     """F-011: attempt(index>0) после wire_committed=True сразу возвращает ошибку без _invoke/prepare_buffer."""
     body = _direct_runner()
     body.progressive = body.buffering = True
-    body.delivery_fsm = initial_delivery_state(True)
+    body.delivery_fsm = initial_delivery_state(
+        True, precommit_started_ms=body.time.monotonic() * 1000
+    )
     assert body.stage("Доставленный чанк") is True
     assert body.delivery_fsm.wire_committed is True
     body._last_out = {"state": "pump_error", "rc": 1, "err": "upstream_broken"}
@@ -485,7 +495,9 @@ def test_f012_progressive_trace_records_to_collector() -> None:
     """F-012: progressive trace() также передаёт forwarded-трейсы в collector.on_record."""
     body = _direct_runner()
     body.progressive = body.buffering = True
-    body.delivery_fsm = initial_delivery_state(True)
+    body.delivery_fsm = initial_delivery_state(
+        True, precommit_started_ms=body.time.monotonic() * 1000
+    )
     rec = Mock()
     body.collector.on_record = rec
     event = {"step_index": 2, "tool_name": "read_file"}
@@ -499,7 +511,9 @@ def test_f014_drain_traces_propagates_backpressure_and_stops_on_failure() -> Non
     """F-014: _drain_traces() останавливается на первом False от on_tool_trace и возвращает False из stage()."""
     body = _direct_runner()
     body.progressive = body.buffering = True
-    body.delivery_fsm = initial_delivery_state(True)
+    body.delivery_fsm = initial_delivery_state(
+        True, precommit_started_ms=body.time.monotonic() * 1000
+    )
     assert body.trace({"step_index": 1, "tool_name": "read_file"}) is True
     assert body.trace({"step_index": 2, "tool_name": "grep"}) is True
     trace_mock = Mock(side_effect=[False, True])
@@ -514,7 +528,9 @@ def test_f003_precommit_pending_traces_drained_on_done_without_content() -> None
     """F-003: накопленные в PRECOMMIT tool_trace доставляются в drain() при state=done без контента."""
     body = _direct_runner()
     body.progressive = body.buffering = True
-    body.delivery_fsm = initial_delivery_state(True)
+    body.delivery_fsm = initial_delivery_state(
+        True, precommit_started_ms=body.time.monotonic() * 1000
+    )
     trace_mock = Mock(return_value=True)
     body.s.on_tool_trace = trace_mock
 
@@ -530,7 +546,9 @@ def test_f002_finalize_stream_in_precommit_flushes_and_marks_wire_committed() ->
     body = _direct_runner()
     body.progressive = True
     body.buffering = False
-    body.delivery_fsm = initial_delivery_state(True)
+    body.delivery_fsm = initial_delivery_state(
+        True, precommit_started_ms=body.time.monotonic() * 1000
+    )
     body.s.buffer.stage_fragment(" ")
     body._invoke = lambda: {
         "state": "idle_timeout",
@@ -569,7 +587,9 @@ def test_c4_f001_precommit_pending_traces_delivered_before_done_on_empty_buffer_
     body = runner._SseBodyRunner(session)
     body.progressive = True
     body.buffering = False
-    body.delivery_fsm = initial_delivery_state(True)
+    body.delivery_fsm = initial_delivery_state(
+        True, precommit_started_ms=body.time.monotonic() * 1000
+    )
     assert body.trace({"step_index": 5, "tool_name": "read_file"}) is True
     assert len(body._pending_traces) == 1
     body._invoke = lambda: {
@@ -602,7 +622,9 @@ def test_c4_f015_trace_only_precommit_done_delivers_trace_exactly_once() -> None
     body = runner._SseBodyRunner(session)
     body.progressive = True
     body.buffering = False
-    body.delivery_fsm = initial_delivery_state(True)
+    body.delivery_fsm = initial_delivery_state(
+        True, precommit_started_ms=body.time.monotonic() * 1000
+    )
     assert body.trace({"step_index": 9, "tool_name": "grep"}) is True
     body._invoke = lambda: {"state": "done", "rc": 0}
 
@@ -704,7 +726,9 @@ def test_c5_f003_drain_and_post_finalize_traces_ignore_expired_deadline() -> Non
     """F-003: при force=True (drain и пост-таймаут финализация) _drain_traces не срывается из-за expired()."""
     body = _direct_runner()
     body.progressive = body.buffering = True
-    body.delivery_fsm = initial_delivery_state(True)
+    body.delivery_fsm = initial_delivery_state(
+        True, precommit_started_ms=body.time.monotonic() * 1000
+    )
     trace_mock = Mock(return_value=True)
     body.s.on_tool_trace = trace_mock
     assert body.trace({"step_index": 12, "tool_name": "read_file"}) is True
@@ -720,7 +744,9 @@ def test_c5_c2_f012_malformed_tool_calls_rejected_before_fsm_and_buffer() -> Non
     """F-012/F-001: malformed tool_calls отклоняется на входе stage() до step_delivery() и без порчи s.buffer."""
     body = _direct_runner()
     body.progressive = body.buffering = True
-    body.delivery_fsm = initial_delivery_state(True)
+    body.delivery_fsm = initial_delivery_state(
+        True, precommit_started_ms=body.time.monotonic() * 1000
+    )
     body.s.buffer.stage_fragment(" ", "content")
     before_fsm = body.delivery_fsm
     assert body.stage("{not-json", "tool_calls") is False

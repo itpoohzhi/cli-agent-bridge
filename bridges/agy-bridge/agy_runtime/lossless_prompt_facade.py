@@ -278,8 +278,7 @@ def release_run_lossless_resources(run: Any) -> None:
         guard: ProcessAdmissionGuard | None = getattr(run, "_lossless_guard", None)
         if guard:
             pers = bool(getattr(run, "_persistent_mode", False))
-            lease = bool(getattr(run, "_persistent_lease", None))
-            if lossless_owns_process(slot_held=was_held, persistent_mode=pers, has_lease=lease):
+            if lossless_owns_process(slot_held=was_held, persistent_mode=pers, has_lease=bool(getattr(run, "_persistent_lease", None))):
                 proc = getattr(run, "proc", None)
                 if proc:
                     guard.teardown_process(proc)

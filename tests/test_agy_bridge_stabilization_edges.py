@@ -87,7 +87,7 @@ def test_agy_server_runtime_build_continuity_detach_and_registered_attempt() -> 
     ):
         cid, bad = agy._request_chat_id({"X-Subagent-Id": "coder-1"}, {}, req)
     assert cid == "cont-1" and bad is False
-    assert res_mock.call_args[0][1] == "gemini-4-neon\x00coder-1\x00"
+    assert res_mock.call_args[0][1] == 'gemini-4-neon\x00coder-1\x00["",""]'
     reg = agy.JobRegistry(orphan_max=2)
     job, _ = reg.attach("k-orp", "gemini-4-neon", "p")
     reg.detach(job, allow_orphan=True)

@@ -94,5 +94,5 @@ def test_hub_launchd_plist_soft_drain_and_timeout_ladder_contract() -> None:
     drain_budget = sum(float(env[k]) for k in ("BRIDGE_DRAIN_TIMEOUT_S", "BRIDGE_DRAIN_TAIL_S", "BRIDGE_DRAIN_MARGIN_S"))
     assert drain_budget <= plist["ExitTimeOut"]
     assert float(env["BRIDGE_DRAIN_SUBAGENT_GRACE_S"]) < float(env["BRIDGE_DRAIN_TIMEOUT_S"])
-    # AbandonProcessGroup отложен в follow-up (safety-ревью): в этом PR не включается.
-    assert "AbandonProcessGroup" not in plist
+    # Управление дочерними процессами принадлежит шлюзу и его drain-контракту.
+    assert plist["AbandonProcessGroup"] is True

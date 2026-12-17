@@ -50,8 +50,6 @@ from .chunk_ack_reader import (
 from .process_admission_guard import ProcessAdmissionGuard
 
 _parse_ack_event = parse_ack_event
-_FRAMING_ENV = "AGY_BRIDGE_LOSSLESS_CHUNK_FRAMING_ENABLED"
-_TRUTHY = {"1", "true", "yes", "on"}
 
 
 @dataclass(frozen=True)
@@ -256,14 +254,6 @@ def _execute_delivery(
     return res
 
 
-def _default_options(limits: LosslessLimits) -> ChunkDeliveryOptions:
-    return ChunkDeliveryOptions(
-        chunk_ack_timeout_s=limits.chunk_ack_timeout_s,
-        request_id="unknown",
-        log_fn=lambda _m: None,
-    )
-
-
 def deliver_chunked_prompt(
     proc: subprocess.Popen[bytes],
     prompt_text: str,
@@ -274,7 +264,10 @@ def deliver_chunked_prompt(
     tool_emulation: bool = False,
 ) -> ChunkDeliveryResult:
     """Deliver prompt_text as NDJSON frames; Phase A drains K = N - 1 ACKs."""
-    opts = options if options else _default_options(limits)
+    opts = options if options else ChunkDeliveryOptions(
+        chunk_ack_timeout_s=limits.chunk_ack_timeout_s,
+        request_id="unknown", log_fn=lambda _m: None,
+    )
     raw_bytes = prompt_text.encode("utf-8")
     snap = SessionSnapshot(
         state=SessionState.INIT, active_epoch=opts.epoch, max_chunks=limits.max_chunks

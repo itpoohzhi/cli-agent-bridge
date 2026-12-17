@@ -224,6 +224,7 @@ def test_session_commit_invalidate_delegate_and_legacy_store(monkeypatch: pytest
 def _make_job(server: ModuleType, *, tools_count: int, ttfc_received: bool) -> object:
     job_cls = cast(type[object], getattr(server, "_Job"))
     job = object.__new__(job_cls)
+    setattr(job, "key", "test-job")
     cancelled: list[str] = []
     setattr(job, "readers", 1)
     setattr(job, "result", None)
