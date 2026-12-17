@@ -245,7 +245,7 @@ def test_http_dispatch_inflight_scope_caps_concurrent_muse_turns(
     sent_2: list[tuple[int, object]] = []
     monkeypatch.setattr(hpd, "_attach_native", lambda _r, _c, _a: True)
 
-    def blocking_serve(_route: object, _ctx: object) -> None:
+    def blocking_serve(_route: object, _ctx: object, _snapshot: object = None) -> None:
         reentrant_status.append(apply_budget_policy(_snap()).status)
         entered.set()
         release.wait(timeout=3.0)

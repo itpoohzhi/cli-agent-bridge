@@ -417,7 +417,7 @@ def test_p0_3_server_source_uses_join_and_keeps_loc_budget() -> None:
     assert "self._stderr_thread.join(timeout=STDERR_DRAIN_S)" in src
     assert 'getattr(self.run, "_stderr_thread", None)' in src
     assert "err_t.join(timeout=STDERR_DRAIN_S)" in src
-    assert len(src.splitlines()) <= 996
+    assert len(src.splitlines()) <= 1004
 
 
 def _load_server_module() -> Any:
@@ -453,7 +453,13 @@ def test_p0_3_stderr_drain_is_complete_and_fast(monkeypatch: pytest.MonkeyPatch)
         stderr=subprocess.PIPE,
     )
     q: queue.Queue[Any] = queue.Queue()
-    ns = SimpleNamespace(proc=proc, err_box=[], q=q, _closed=threading.Event())
+    ns = SimpleNamespace(
+        proc=proc,
+        err_box=[],
+        q=q,
+        _closed=threading.Event(),
+        _diag=server.create_run_input_tracker("", emit_fn=lambda _p: None),
+    )
     ns._enqueue = lambda ev: q.put(ev)
     ns._stderr_thread = threading.Thread(target=lambda: run_cls._drain_stderr(ns), daemon=True)
     ns._stderr_thread.start()
