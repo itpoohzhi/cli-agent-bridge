@@ -37,7 +37,7 @@ from adapters.stdio_drivers.muse_env import (
     verify_binary,
 )
 from adapters.stdio_resident_adapter import StdioResidentAdapter
-from core.backend_adapter import Qualification, TurnResult
+from core.backend_adapter import Qualification
 from core.backend_routing_models import Transcript, TranscriptItem
 from core.resident_history import build_assistant_transcript_item
 from core.resident_identity import ResidentAuthError

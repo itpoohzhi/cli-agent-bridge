@@ -877,7 +877,6 @@ def test_upstream_headers_writes_affinity_only_to_affinity_out(monkeypatch) -> N
 
 def test_relay_stream_registers_response_affinity_on_success(monkeypatch) -> None:
     import types
-    import core.session_affinity as sa
     import adapters.passthrough_adapter as pa_mod
     from adapters.passthrough_adapter import PassthroughAdapter
 
