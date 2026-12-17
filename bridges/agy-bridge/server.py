@@ -114,7 +114,7 @@ if _BRIDGE_DIR not in sys.path:
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
-
+from agy_runtime.tool_call_limits_policy import read_agy_max_tool_calls  # noqa: E402
 import anthropic_runtime as _ant_rt  # noqa: E402
 import stat_sha_cache as _stat_sha_cache  # noqa: E402
 
@@ -5319,7 +5319,7 @@ class _ToolTurn:
         self.ok = True
         self._is_repetition_loop = False
         self._finished = False
-        self._max_calls = _safe_int_env("AGY_MAX_TOOL_CALLS", 64)
+        self._max_calls = read_agy_max_tool_calls(DYNAMIC_CONFIG_PATH)
         self._cap_cutoff_enabled = read_tool_call_cap_cutoff_enabled()
         self._cap_cutoff = False
         self._limit_error: ToolCallLimitExceededError | None = None
@@ -7398,7 +7398,7 @@ class Handler(BaseHTTPRequestHandler):
             health: dict[str, object] = {
                 "ok": True, "transport": "agy-stream-json", "model": MODEL_ID,
                 "active": active, "max_concurrent": MAX_CONCURRENT, "hot_sessions": len(_session_store),
-                "tool_emulation": True, "max_tool_calls": _safe_int_env("AGY_MAX_TOOL_CALLS", 64),
+                "tool_emulation": True, "max_tool_calls": read_agy_max_tool_calls(DYNAMIC_CONFIG_PATH),
                 "tool_translation": False, "native_tools": True, "images": any(effective.values()),
                 "image_fallback": fallback_info,
                 "image_input_mode": "enabled" if _is_image_input_enabled() else "disabled",
