@@ -143,18 +143,13 @@ def test_yaml_and_fleet_api_key_env_parity() -> None:
     from core.fleet_compiler import compile_fleet
 
     root = Path(__file__).resolve().parents[1]
-    with (root / "providers.d/claude-p-bridge-http.yaml").open(
-        encoding="utf-8"
-    ) as stream:
-        yaml_doc = yaml.safe_load(stream)
+    assert not (root / "providers.d/claude-p-bridge-http.yaml").exists()
+    with (root / "providers.d/agy.yaml").open(encoding="utf-8") as stream:
+        agy_yaml = yaml.safe_load(stream)
     fleet = json.loads((root / "fleet.json").read_text(encoding="utf-8"))
     compiled = compile_fleet()
-    assert yaml_doc["transport"]["bridge"]["api_key_env"] == "CLAUDE_P_BRIDGE_KEY"
-    assert (
-        fleet["backends"]["claude-p-bridge-http"]["api_key_env"]
-        == "CLAUDE_P_BRIDGE_KEY"
-    )
-    assert (
-        compiled["backends"]["claude-p-bridge-http"]["api_key_env"]
-        == "CLAUDE_P_BRIDGE_KEY"
-    )
+    for backends in (fleet["backends"], compiled["backends"]):
+        assert "claude-p-bridge-http" not in backends
+        assert backends["claude-p"]["kind"] == "stdio_resident"
+        assert backends["agy"]["api_key_env"] == "AGY_BRIDGE_KEY"
+    assert agy_yaml["transport"]["bridge"]["api_key_env"] == "AGY_BRIDGE_KEY"
