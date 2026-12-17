@@ -24,9 +24,10 @@ then send **SIGHUP to the proxy PID**. Do not restart the proxy to switch ports.
 SIGHUP publishes the new port in the acceptor's event loop; existing pairs retain
 their snapshot. Invalid, missing, or self-referential ports leave the current
 backend unchanged. No readiness check is performed by this byte relay. Check
-readiness before publishing a port. The initial port always comes from
-`--backend-port`; the operator must render it to the last published generation
-before a supervisor restart. The control file is consulted only on SIGHUP.
+readiness before publishing a port. On startup the proxy adopts the port from
+an existing, valid `--control-file` (so a supervisor restart does not revert to a
+stale plist `--backend-port`); a missing or invalid file keeps `--backend-port`.
+After startup the control file is consulted only on SIGHUP.
 
 ## Installation by the orchestrator after merge
 

@@ -314,6 +314,10 @@ class AgyPersistentWorkerPool:
             "cold_rotations": c[6], "fresh_rotations": c[7],
         }
 
+    def stop_replenish(self) -> None:
+        """Hook начала drain: пул не пополняется standby-слотами, активные лизинги не трогаются."""
+        self._standby.block_prewarm()
+
     def shutdown(self, timeout_s: float | None = None) -> None:
         pools: list[ResidentProcessPool] = []
         with self._lock:

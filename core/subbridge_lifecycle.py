@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import signal
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from core.dataclass_compat import DC_SLOTS
+from core import subbridge_drain_control as drain_control
+from core.drain_listener import close_listener_early
 from core.drain_policy import DEFAULT_RETRY_AFTER_S, resolve_retry_after_s
 from core.lifecycle import DrainState, HubLifecycleManager
 from core.proc_groups import (
@@ -25,10 +26,12 @@ from core.proc_groups import (
 from core.subbridge_config import SubbridgeDrainConfig
 from core.subbridge_drain import DrainCompleted, DrainObsEvent, DrainObsState
 from core.subbridge_drain import transition as drain_transition
+from core.subbridge_http import install_http_guards
 
-HEALTH_PATHS = ("/health", "/v1/health")
 WORKSPACE_ENV = "BRIDGE_WORKSPACE"
 DEFAULT_WORKSPACE = Path.home() / ".cache" / "cli-agent-bridge"
+# Суффиксы управляющих путей вне барьера `503`; точные пути (`/v1/drain`) задаёт мост: `admission_exempt_exact_paths`.
+ADMISSION_EXEMPT_SUFFIXES = ("/cancel",)
 Rejection = tuple[int, dict[str, str], dict[str, Any]]
 _block_spawns: Callable[[bool], None] = getattr(spawn_registered, "set_blocked")
 
@@ -40,6 +43,7 @@ class SubbridgeHooks:
     force_kill_fn: Callable[[], None] | None = None
     cleanup_fn: Callable[[], None] | None = None
     log_fn: Callable[[str], None] | None = None
+    on_drain_start_fn: Callable[[], None] | None = None
 
 
 class SubbridgeLifecycle(HubLifecycleManager):
@@ -48,10 +52,14 @@ class SubbridgeLifecycle(HubLifecycleManager):
         config: SubbridgeDrainConfig | None = None,
         hooks: SubbridgeHooks | None = None,
         workspace: Path | str | None = None,
+        config_path: Path | None = None,
+        admission_exempt_exact_paths: tuple[str, ...] = (),
     ) -> None:
         self.config = config or SubbridgeDrainConfig.from_env()
         self.hooks = hooks or SubbridgeHooks()
+        self.config_path, self.admission_exempt_exact_paths = config_path, admission_exempt_exact_paths
         self._turns_lock = threading.Lock()
+        self.drain_entered: threading.Event = threading.Event()  # worker вошёл в DRAINING (или завершился)
         self._reset_flags()
         super().__init__(
             workspace=workspace or os.environ.get(WORKSPACE_ENV) or DEFAULT_WORKSPACE,
@@ -66,6 +74,10 @@ class SubbridgeLifecycle(HubLifecycleManager):
         self._signal_received = self._shutdown_requested = True  # bool (RW-007)
         self.last_signal = signum
 
+    @property
+    def turns_lock(self) -> threading.Lock:
+        return self._turns_lock
+
     def is_draining(self) -> bool:
         flags = (self._signal_received, self._shutdown_requested)
         return any(flags) or super().is_draining()
@@ -73,6 +85,7 @@ class SubbridgeLifecycle(HubLifecycleManager):
     def reset(self) -> None:
         super().reset()
         self._reset_flags()
+        self.drain_entered.clear()
         ev = DrainObsEvent("reset_epoch")
         self._drain_obs, _ = drain_transition(self._drain_obs, ev)
         _block_spawns(False)  # новый цикл остановки не наследует барьер spawn
@@ -81,6 +94,7 @@ class SubbridgeLifecycle(HubLifecycleManager):
         self._signal_received = self._shutdown_requested = False
         self.forced_kill = self._cleanup_done = False
         self.active_http_turns = 0
+        self.async_drain_started = self.keep_listener_open = False  # HTTP pre-drain держит listener для опроса
         self._drain_obs, self.drain_log_errors = DrainObsState(), 0
 
     def enter_turn(self, path: str) -> Rejection | None:
@@ -101,23 +115,33 @@ class SubbridgeLifecycle(HubLifecycleManager):
                 with self._turns_lock:
                     self.active_http_turns -= 1
 
-    def active_count(self) -> int:
+    def active_procs(self) -> int:
         hooks = self.hooks
         try:
             if hooks.active_procs_fn is not None:
-                procs = hooks.active_procs_fn()
-            else:
-                procs = len(hooks.procs_fn()) if hooks.procs_fn else 0
+                return hooks.active_procs_fn()
+            return len(hooks.procs_fn()) if hooks.procs_fn else 0
         except Exception:  # noqa: BLE001 — гонка с мутацией реестра не должна ронять drain
-            procs = 0
-        return max(self.active_http_turns, procs)
+            return 0
+
+    def active_count(self) -> int:
+        return max(self.active_http_turns, self.active_procs())
+
+    def drain_status(self) -> dict[str, Any]:
+        """Снимок для management pre-drain endpoint (без секретов)."""
+        return drain_control.status(self)
+
+    def trigger_async_drain(self, server: Any = None) -> bool:
+        """Идемпотентно запускает drain в фоне; `True` только у вызова, начавшего drain."""
+        return drain_control.trigger(self, server)
 
     def apply_health(self, payload: dict[str, Any]) -> dict[str, Any]:
         draining = {"ok": False, "draining": True}
         return {**payload, **draining} if self.is_draining() else payload
 
     def admission_rejection(self, path: str) -> Rejection | None:
-        if not self.is_draining() or path.split("?", 1)[0].endswith("/cancel"):
+        clean = path.split("?", 1)[0]
+        if not self.is_draining() or clean in self.admission_exempt_exact_paths or clean.endswith(ADMISSION_EXEMPT_SUFFIXES):
             return None
         ra = self.config.retry_after_s
         use_env = "BRIDGE_RETRY_AFTER_S" in os.environ or ra == DEFAULT_RETRY_AFTER_S
@@ -196,6 +220,8 @@ class SubbridgeLifecycle(HubLifecycleManager):
         self.shutdown_requested.set()
         started_ms, active_before = time.monotonic(), self.active_count()
         try:
+            self._on_drain_started(target)
+            self.drain_entered.set()  # статус `draining` уже честный: можно отвечать на POST /v1/drain
             budget = cfg.effective_drain_timeout_s if cfg.enabled else 0.0
             self._log(f"drain_started signal={sig} active={active_before}")
             if not self._wait_until(lambda: self.active_count() == 0, budget):
@@ -208,6 +234,16 @@ class SubbridgeLifecycle(HubLifecycleManager):
         finally:  # без shutdown мост застрял бы в вечном 503
             result = self._finish_drain(target, started_ms, active_before)
         return result
+
+    def _on_drain_started(self, target: Any) -> None:
+        """Закрывает listener (opt-in) и останавливает пополнение пулов до ожидания ходов."""
+        if not self.keep_listener_open:
+            close_listener_early(cast(object, target), self._log, config_path=self.config_path)
+        if self.hooks.on_drain_start_fn is not None:
+            try:
+                self.hooks.on_drain_start_fn()
+            except Exception as exc:  # noqa: BLE001 — сбой хука не срывает drain
+                self._log(f"drain_start_hook_error err={type(exc).__name__}")
 
     def _finish_drain(self, target: Any, t0: float, before: int) -> dict[str, Any]:
         ok = True
@@ -257,38 +293,4 @@ class SubbridgeLifecycle(HubLifecycleManager):
         return 0
 
     def install(self, handler_cls: Any) -> Any:
-        orig_get, orig_post, life = handler_cls.do_GET, handler_cls.do_POST, self
-
-        def reply(h: Any, code: int, headers: Mapping[str, str], body: Any) -> None:
-            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-            h.close_connection = True
-            h.send_response(code)
-            for key, value in {"Content-Type": "application/json", **headers}.items():
-                h.send_header(key, value)
-            h.send_header("Content-Length", str(len(data)))
-            h.end_headers()
-            h.wfile.write(data)
-
-        def do_get(h: Any) -> None:
-            try:
-                if life.is_draining() and h.path.split("?", 1)[0] in HEALTH_PATHS:
-                    active = life.active_count()
-                    payload = life.apply_health({"ok": True, "active": active})
-                    return reply(h, 200, life.health_headers(), payload)
-                return orig_get(h)
-            finally:
-                if life.is_draining():
-                    h.close_connection = True
-
-        def do_post(h: Any) -> None:
-            try:
-                with life.track_turn(h.path) as rejection:
-                    if rejection is not None:
-                        return reply(h, *rejection)
-                    return orig_post(h)
-            finally:  # keep-alive не должен держать сервер в drain
-                if life.is_draining():
-                    h.close_connection = True
-
-        handler_cls.do_GET, handler_cls.do_POST = do_get, do_post
-        return handler_cls
+        return install_http_guards(self, handler_cls)

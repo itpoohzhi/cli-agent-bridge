@@ -31,6 +31,7 @@ class Generation:
         self.port: int = port_number(str(port))
         self.control_file: Path | None = control_file
         self.listener_port: int | None = listener_port
+        self.adopted: bool = False
 
     def reload(self) -> None:
         """Publish only a complete valid update; keep the old port on failure."""
@@ -44,6 +45,12 @@ class Generation:
             LOG.error("generation reload refused: invalid port file")
             return
         self.port = port
+
+    def adopt_control_file(self) -> None:
+        """На старте предпочесть актуальный порт из control-файла устаревшему `--backend-port`."""
+        self.adopted = True
+        if self.control_file is not None and self.control_file.is_file():
+            self.reload()
 
 
 async def copy_half(
@@ -103,6 +110,8 @@ class Acceptor:
 
 async def serve(port: int, generation: Generation, buffer_bytes: int) -> None:
     """Keep the acceptor stable while connection pairs drain independently."""
+    if not generation.adopted:  # `main()` делает это до event loop; прямой вызов не блокирует loop файловым I/O
+        await asyncio.to_thread(generation.adopt_control_file)  # рестарт proxy не должен вернуть порт из plist
     loop = asyncio.get_running_loop()
     loop.add_signal_handler(signal.SIGHUP, generation.reload)
     acceptor = Acceptor(generation, buffer_bytes)
@@ -135,6 +144,7 @@ def main() -> None:
     if args.backend_port == args.listen_port:
         parser.error("backend and listener ports must differ")
     generation = Generation(args.backend_port, args.control_file, listener_port=args.listen_port)
+    generation.adopt_control_file()  # синхронно ДО event loop: рестарт proxy не должен вернуть порт из plist
     asyncio.run(serve(args.listen_port, generation, args.buffer_bytes))
 
 

@@ -322,3 +322,122 @@ def test_quota_body_with_non_429_status_still_enforces_opt_in() -> None:
     assert run(False, ("a", "b")) == ["first"]
     assert run(True, ("a", "a")) == ["first"]
     assert run(True, ("a", "b")) == ["first", "second"]
+
+
+_QUOTA_402 = b'{"error":{"type":"payment_required","message":"credit exhausted: quota reached"}}'
+_QUOTA_403 = b'{"error":{"type":"permission_error","message":"quota exceeded for this account"}}'
+_PLAIN_403 = b'{"error":{"type":"permission_error","message":"forbidden"}}'
+
+
+def _orchestrated_failover(
+    status: int, body: bytes, *, opt_in: bool, groups: tuple[str, str] = ("neuralwatt", "opencode-go"),
+) -> list[str]:
+    """Реальный `RequestRetryOrchestrator` + `_key_failover`: neuralwatt -> opencode-go."""
+    from dataclasses import replace
+
+    from core.request_retry_dispatch import _key_failover
+    from core.request_retry_orchestrator import RequestRetryOrchestrator
+    from core.request_retry_scope import RequestRetryFlags, RequestRetryScope
+    from core.resilience import RetryPolicy
+    from core.retry_control import RetrySizing, RetryTokenBucket
+
+    failovers = {
+        "neuralwatt": RouteFailover(frozenset({402, 403, 429, 503}), quota_group=groups[0],
+                                    quota_failover_opt_in=opt_in),
+        "opencode-go": RouteFailover(frozenset({402, 403}), quota_group=groups[1]),
+    }
+    ports = SimpleNamespace(_route_failover=lambda _route, backend: failovers[backend])
+    flags = replace(RequestRetryFlags(retry_replay_gate_fix_enabled=True),
+                    request_retry_orchestrator_enabled=True, request_retry_failover_enabled=True)
+    scope = RequestRetryScope(flags, "/v1/chat/completions", "deepseek-v4.1-flash", "")
+    reservation = RetryTokenBucket(RetrySizing(100, .2, 3)).reserve(3, allow_borrow=True)
+    runtime = RequestRetryOrchestrator(
+        scope, RetryBudgetConfig(), reservation, RetryPolicy(rng=lambda a, b: 0), lambda: False,
+        key_failover=lambda a, b, e: _key_failover(ports, object(), a, b, e),
+    )
+    calls: list[str] = []
+
+    def execute(backend: str) -> None:
+        calls.append(backend)
+        if backend == "neuralwatt":
+            raise RouteRefusal(status, response_body=body)
+
+    try:
+        runtime.run(("neuralwatt", "opencode-go"), execute)
+    except RouteRefusal:
+        pass
+    return calls
+
+
+@pytest.mark.parametrize(("status", "body"), [(402, _QUOTA_402), (403, _QUOTA_403), (429, _QUOTA_403)])
+def test_neuralwatt_quota_errors_fail_over_to_opencode_go_with_opt_in(status: int, body: bytes) -> None:
+    assert _orchestrated_failover(status, body, opt_in=True) == ["neuralwatt", "opencode-go"]
+
+
+@pytest.mark.parametrize(("status", "body"), [(402, _QUOTA_402), (403, _QUOTA_403), (429, _QUOTA_403)])
+def test_neuralwatt_quota_errors_stay_closed_without_opt_in(status: int, body: bytes) -> None:
+    assert _orchestrated_failover(status, body, opt_in=False) == ["neuralwatt"]
+
+
+def test_neuralwatt_402_does_not_leave_a_shared_quota_group() -> None:
+    assert _orchestrated_failover(402, _QUOTA_402, opt_in=True, groups=("a", "a")) == ["neuralwatt"]
+
+
+def test_plain_403_keeps_existing_auth_semantics_not_quota() -> None:
+    # неквотовый 403 не проходит quota-гейт: прежняя key-failover семантика (source != target)
+    assert _orchestrated_failover(403, _PLAIN_403, opt_in=False) == ["neuralwatt", "opencode-go"]
+
+
+def test_compiled_fleet_marks_only_neuralwatt_with_quota_opt_in() -> None:
+    import json
+
+    fleet = json.loads((_REPO_ROOT / "fleet.json").read_text(encoding="utf-8"))
+    opted = sorted(k for k, v in fleet["backends"].items() if v.get("quota_failover_opt_in") is True)
+    assert opted == ["neuralwatt"]
+
+
+_OPT_IN_STATES = [None, False, True]  # None — поле отсутствует (дефолт RouteFailover)
+
+
+def _failover_chain(status: int, body: bytes, opt_in: bool | None) -> bool:
+    from core.request_retry_dispatch import _key_failover
+
+    extra = {} if opt_in is None else {"quota_failover_opt_in": opt_in}
+    failovers = {
+        "first": RouteFailover(frozenset({status}), quota_group="a", **extra),
+        "second": RouteFailover(frozenset({status}), quota_group="b"),
+    }
+    ports = SimpleNamespace(_route_failover=lambda _route, backend: failovers[backend])
+    return _key_failover(ports, object(), "first", "second", RouteRefusal(status, response_body=body))
+
+
+@pytest.mark.parametrize("opt_in", _OPT_IN_STATES)
+def test_402_selects_next_key_only_with_explicit_opt_in(opt_in: bool | None) -> None:
+    assert _failover_chain(402, _QUOTA_402, opt_in) is (opt_in is True)
+    # 402 без квотных слов тоже закрыт без opt-in
+    assert _failover_chain(402, b'{"error":{"message":"payment required"}}', opt_in) is (opt_in is True)
+
+
+@pytest.mark.parametrize("opt_in", _OPT_IN_STATES)
+def test_402_is_in_failover_statuses_but_gated(opt_in: bool | None) -> None:
+    from core.request_retry_dispatch import _FAILOVER_STATUS_CODES, _QUOTA_STATUS_CODES, _is_quota_failover
+
+    assert 402 in _FAILOVER_STATUS_CODES and 402 not in _QUOTA_STATUS_CODES
+    assert _is_quota_failover(402, "OTHER", opt_in=opt_in is True) is (opt_in is True)
+
+
+def test_402_absent_from_route_statuses_does_not_fail_over() -> None:
+    failovers = {"first": RouteFailover(frozenset({403, 429}), quota_group="a", quota_failover_opt_in=True),
+                 "second": RouteFailover(frozenset({402}), quota_group="b")}
+    from core.request_retry_dispatch import _key_failover
+
+    ports = SimpleNamespace(_route_failover=lambda _route, backend: failovers[backend])
+    assert _key_failover(ports, object(), "first", "second", RouteRefusal(402, response_body=_QUOTA_402)) is False
+
+
+@pytest.mark.parametrize("opt_in", _OPT_IN_STATES)
+def test_401_403_429_semantics_are_unchanged_by_the_402_gate(opt_in: bool | None) -> None:
+    assert _failover_chain(401, b'{"error":{"message":"bad key"}}', opt_in) is True
+    assert _failover_chain(403, _PLAIN_403, opt_in) is True
+    assert _failover_chain(403, _QUOTA_403, opt_in) is (opt_in is True)
+    assert _failover_chain(429, _QUOTA_403, opt_in) is (opt_in is True)

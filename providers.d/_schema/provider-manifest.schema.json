@@ -32,7 +32,8 @@
         "error_types": {"type": "array", "items": {"type": "string", "minLength": 1}},
         "message_markers": {"type": "array", "items": {"type": "string", "minLength": 1}},
         "pool": {"type": "string", "pattern": "^[a-z0-9-]{1,48}$"},
-        "pool_label": {"type": "string", "minLength": 1}
+        "pool_label": {"type": "string", "minLength": 1},
+        "quota_failover_opt_in": {"type": "boolean"}
       }
     },
     "transport": {

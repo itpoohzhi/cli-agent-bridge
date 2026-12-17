@@ -263,6 +263,7 @@ from core.prompt_truncation_notice import HISTORY_PRUNED_MARKER, MIDDLE_PRUNED_M
 from core.cli_rejection import is_deterministic_cli_rejection  # noqa: E402
 from core.effortless_policy import effort_cli_args  # noqa: E402
 from core.proc_groups import spawn_registered  # noqa: E402
+from core import subbridge_drain_control as drain_control  # noqa: E402
 from core.subbridge_lifecycle import SubbridgeHooks, SubbridgeLifecycle  # noqa: E402
 from core.stream_interruption_recovery import (  # noqa: E402
     InterruptionTailState,
@@ -3199,8 +3200,11 @@ _LIFECYCLE = SubbridgeLifecycle(
         procs_fn=lambda: list(_active.copy().values()),
         cleanup_fn=_lifecycle_cleanup,
         log_fn=_log,
+        on_drain_start_fn=_PERSISTENT_POOL.stop_replenish,
     ),
     workspace=WORKSPACE,
+    config_path=DYNAMIC_CONFIG_PATH,
+    admission_exempt_exact_paths=("/v1/drain",),
 )
 
 
@@ -7409,6 +7413,9 @@ class Handler(BaseHTTPRequestHandler):
                 },
             )
             return
+        if path == "/v1/drain":
+            self._send(200, drain_control.management_payload(_LIFECYCLE, self.server))
+            return
         if path in ("/v1/models", "/models"):
             data = []
             order = _catalog_model_order()
@@ -7473,6 +7480,10 @@ class Handler(BaseHTTPRequestHandler):
                     }
                 },
             )
+            return
+        if self.path.split("?", 1)[0] == "/v1/drain":
+            self.close_connection = True
+            self._send(200, drain_control.management_payload(_LIFECYCLE, self.server, start=True))
             return
         if self.headers.get_all("Transfer-Encoding") is not None:
             self._reject(400, "invalid_request", "Transfer-Encoding is not supported")
@@ -8134,6 +8145,25 @@ class Server(ThreadingHTTPServer):
         self._conn_sem = threading.BoundedSemaphore(
             int(FLEET["admission"]["max_http_connections"])
         )
+        self._listener_close_lock = threading.Lock()
+        self._listener_closed = False
+
+    def graceful_close_listener(self) -> None:
+        """Идемпотентно закрывает только listener, сохраняя принятые соединения."""
+        with self._listener_close_lock:
+            if self._listener_closed:
+                return
+            try:
+                # Linux: close() не будит accept/poll в serve_forever и порт остаётся в backlog;
+                # shutdown слушающего сокета гарантирует отказ новых connect(). На macOS даёт ENOTCONN.
+                self.socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                self.socket.close()
+            except OSError:
+                pass
+            self._listener_closed = True
 
     def _send_raw_503(self, request: socket.socket) -> None:
         body = json.dumps(
