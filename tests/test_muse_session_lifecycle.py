@@ -376,11 +376,12 @@ def test_ephemeral_envelope_overrides_hostile_context_and_isolates_principals(
                 principal_hash=principal,
                 scoped_session_id="shared",
             ),
+            review_profile="zero-canon",
             emulate_tools=False,
             messages=[],
         )
         monkeypatch.setattr(
-            "adapters.stdio_resident_adapter.build_resident_envelope_from_chat",
+            "adapters.stdio_resident_runtime.build_resident_envelope_from_chat",
             lambda *args, envelope=envelope, **kwargs: (envelope, "FULL"),
         )
         list(adapter.execute_chat({
@@ -536,7 +537,7 @@ def test_f011_adapter_early_close_and_midturn_error_do_not_retain(
             messages=[],
         )
         monkeypatch.setattr(
-            "adapters.stdio_resident_adapter.build_resident_envelope_from_chat",
+            "adapters.stdio_resident_runtime.build_resident_envelope_from_chat",
             lambda *args, envelope=envelope, **kwargs: (envelope, "FULL"),
         )
         monkeypatch.setattr(

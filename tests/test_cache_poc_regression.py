@@ -424,7 +424,7 @@ def test_passthrough_adapter_registers_response_affinity_on_200(tmp_path, monkey
         status=200,
         getheader=lambda name, default=None: "application/json",
     )
-    assert adapter._respond(resp, req_one, object(), None, **r_kw) is True
+    assert adapter._respond(resp, req_one, SimpleNamespace(client_gone=lambda: False), None, **r_kw) is True
 
     req_two = {
         "model": "m",
@@ -825,7 +825,7 @@ def test_passthrough_adapter_propagates_affinity_to_respond(monkeypatch):
     resp.status = 200
     resp.getheader.return_value = "application/json"
 
-    ok = adapter._respond(resp, {"model": "gpt-5"}, object(), 100.0, affinity_uuid=expected_aff, affinity_scope=expected_scope)
+    ok = adapter._respond(resp, {"model": "gpt-5"}, SimpleNamespace(client_gone=lambda: False), 100.0, affinity_uuid=expected_aff, affinity_scope=expected_scope)
     assert ok is True
     assert sa._response_chain_affinity("resp_chain_001", scope=expected_scope) == expected_aff
 
@@ -890,7 +890,7 @@ def test_relay_stream_registers_response_affinity_on_success(monkeypatch) -> Non
     monkeypatch.setattr(
         pa_mod,
         "relay_sse",
-        lambda *args, **kwargs: types.SimpleNamespace(last_chunk={"id": "resp_stream_123"}),
+        lambda *args, **kwargs: types.SimpleNamespace(last_chunk={"id": "resp_stream_123"}, last_usage=None),
     )
 
     adapter = PassthroughAdapter.__new__(PassthroughAdapter)
@@ -900,7 +900,7 @@ def test_relay_stream_registers_response_affinity_on_success(monkeypatch) -> Non
     adapter._response_headers = lambda resp: []
     adapter._stream_success = lambda outcome: True
 
-    sink = types.SimpleNamespace(start=lambda *a, **k: None, write=lambda *a, **k: None)
+    sink = types.SimpleNamespace(start=lambda *a, **k: None, write=lambda *a, **k: None, close=lambda: None)
     resp = types.SimpleNamespace(readline=lambda *a, **k: b"")
     result = adapter._relay_stream(
         resp,
@@ -947,6 +947,7 @@ def test_relay_stream_nested_response_id_registers_affinity(monkeypatch) -> None
         "relay_sse",
         lambda readline, write, **kw: SimpleNamespace(
             committed=True,
+            last_usage=None,
             last_chunk={"type": "response.completed", "response": {"id": "resp_nested_123"}},
         ),
     )
@@ -957,7 +958,7 @@ def test_relay_stream_nested_response_id_registers_affinity(monkeypatch) -> None
     )
 
     resp = SimpleNamespace(readline=lambda: b"")
-    sink = SimpleNamespace(start=lambda status, headers: None, write=lambda data: None)
+    sink = SimpleNamespace(start=lambda status, headers: None, write=lambda data: None, close=lambda: None)
 
     ok = adapter._relay_stream(
         resp,

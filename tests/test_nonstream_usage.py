@@ -55,6 +55,9 @@ class _FakeAdapter:
     def _read_presend_body(self, response: Any) -> bytes:
         return response.body
 
+    def _response_headers(self, response: Any) -> list[tuple[str, str]]:
+        return []
+
     def _emit_response(
         self, response: Any, sink: Any, pre_read: tuple[bytes, bool]
     ) -> bool:
@@ -373,10 +376,11 @@ class TestInternalStreamFallback400:
 
         monkeypatch.setattr(rt, "_reopen_response", fake_reopen)
         rt.respond()
-        assert adapter.emit_calls == []
-        assert (
-            len(adapter.respond_calls) == 1 and adapter.respond_calls[0].status == 400
-        )
+        assert len(adapter.emit_calls) == 1
+        emitted_response, emitted_sink, pre_read = adapter.emit_calls[0]
+        assert emitted_response is rt.response and emitted_sink is rt.exchange.sink
+        assert pre_read == (err_400, False)
+        assert adapter.respond_calls == []
         assert (
             rt._stream_opt_cache.is_rejected(rt._stream_opt_key, time.monotonic())
             is False
