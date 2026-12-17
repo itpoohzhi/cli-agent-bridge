@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Final, cast
 
 from agy_runtime.long_session_config import read_float_setting, read_int_setting
+from core.agy_dynamic_config_path import resolve_agy_dynamic_config_path
 from core.agy_zero_canon import (
     AGY_CANON_FILE_NAMES, AGY_ZERO_CANON_FLAG, AgyZeroCanonPlan,
     build_agy_zero_canon_plan, filter_agy_settings, is_zero_canon_review_profile, serialize_agy_json,
@@ -25,7 +26,6 @@ from core.zero_canon_fs import (
     replace_atomic_text_0600,
 )
 
-_DEFAULT_CFG: Final[Path] = Path(__file__).resolve().parent.parent / "dynamic_config.json"
 ZC_JUDGE_AGENT_NAME: Final[str] = "zero-canon-judge"
 ZC_JUDGE_AGENT_MARKDOWN: Final[str] = """---
 name: zero-canon-judge
@@ -47,9 +47,14 @@ _MGR_LOCK, _MANAGERS = threading.Lock(), {}  # type: ignore[var-annotated]
 
 def is_agy_zero_canon_enabled(config_path: Path | None = None, *, environ: Mapping[str, str] | None = None) -> bool:
     """Читает kill-switch `AGY_ZERO_CANON_ENABLED` с дефолтом False (fail-closed)."""
+    path = (
+        resolve_agy_dynamic_config_path(Path(__file__).resolve().parent.parent, env=environ)
+        if config_path is None
+        else Path(config_path)
+    )
     return read_gigarc_bool(
         AGY_ZERO_CANON_FLAG,
-        _DEFAULT_CFG if config_path is None else Path(config_path),
+        path,
         environ=environ,
         default=False,
     )

@@ -10,6 +10,8 @@
 		<string>8</string>
 		<key>AGY_BRIDGE_CLEAN_HOME</key>
 		<string>@CLEAN_HOME_DIR@</string>
+		<key>AGY_BRIDGE_DYNAMIC_CONFIG_PATH</key>
+		<string>__HOME__/.dsh/bridges/agy-bridge/dynamic_config.json</string>
 		<key>AGY_BRIDGE_MAX_CONCURRENT</key>
 		<string>128</string>
 		<key>AGY_BRIDGE_PORT</key>

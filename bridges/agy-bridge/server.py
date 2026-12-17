@@ -153,6 +153,11 @@ from agy_runtime import (  # noqa: E402
     sqlite_tail_lifecycle, sse_body_runner, sse_stream_helpers, tool_turn_helpers, turn_usage_finalize as _u_fin, zc_static_cwd, zero_canon_profile,
 )
 from agy_runtime.effort_reject_fallback import preflight_agy_request as _preflight_agy_request  # noqa: E402
+from core.agy_dynamic_config_path import resolve_agy_dynamic_config_path  # noqa: E402
+from core.legacy_history_divergence import (  # noqa: E402
+    compute_legacy_history_snapshot,
+    evaluate_legacy_history_divergence,
+)
 from core.agy_catalog_probe import AgyCatalogProbe, CatalogProbeConfig, CatalogScope  # noqa: E402
 from core.ack_chunk_filter import filter_ack_chunk_reasoning  # noqa: E402
 _LIVE_CATALOG_PROBE = AgyCatalogProbe(config=CatalogProbeConfig.from_env(default_bg=True))
@@ -857,7 +862,7 @@ AGY_BIN = os.path.expanduser(os.environ.get("AGY_BRIDGE_AGY_BIN", "")) or str(
 )
 SQLITE_POLL_S = _env_float("AGY_BRIDGE_SQLITE_POLL", 0.5, 0.5, 2.0)
 # Рантайм-флаг SQLITE_REASONING_ENABLED лежит рядом с server.py (в git не коммитится).
-DYNAMIC_CONFIG_PATH = ROOT / "dynamic_config.json"
+DYNAMIC_CONFIG_PATH = resolve_agy_dynamic_config_path(ROOT)
 FLAG_NAME = "SQLITE_REASONING_ENABLED"
 FLAG_TTL_S = 1.0
 # Процесс вышел: окно финального дренирования источников мышления. Env
@@ -3061,7 +3066,9 @@ def _session_invalidate(sess_key: tuple, cid: str) -> None:
         _persist_sessions()
 
 
-def _session_commit(sess_key: tuple[str, ...], cid: str, tools_fp: str = "") -> None:
+def _session_commit(
+    sess_key: tuple[str, ...], cid: str, tools_fp: str = "", hist_len: int = 0, hist_digest: str = ""
+) -> None:
     if not _session_key_valid(sess_key):
         return
     now = time.time()
@@ -3071,6 +3078,7 @@ def _session_commit(sess_key: tuple[str, ...], cid: str, tools_fp: str = "") -> 
             entry.update(last_used=now, turns=entry["turns"] + 1, tools_fp=tools_fp)
         else:
             _session_store[sess_key] = {"cid": cid, "last_used": now, "created": now, "turns": 1, "tools_fp": tools_fp}
+        _session_store[sess_key].update(hist_len=hist_len, hist_digest=hist_digest)
         _hygiene_rt().session_commit(str(sess_key), cid)
     _persist_sessions()
 
@@ -3334,6 +3342,7 @@ class _RuntimeFlags(NamedTuple):
     graceful_timeout_finish_reason: str = "length"
     session_continuity_enabled: bool = False
     truncation_notice_enabled: bool = True
+    legacy_history_divergence_enabled: bool = False
     history_compaction_enabled: bool = False
     resumed_compact_tools_enabled: bool = True
     emit_tool_start_trace: bool = False
@@ -3367,6 +3376,7 @@ _NEW_FLAG_ENV = {
     "graceful_interruption_on_partial": "AGY_GRACEFUL_INTERRUPTION_ON_PARTIAL",
     "session_continuity_enabled": "AGY_SESSION_CONTINUITY_ENABLED",
     "truncation_notice_enabled": "AGY_TRUNCATION_NOTICE_ENABLED",
+    "legacy_history_divergence_enabled": "AGY_LEGACY_HISTORY_DIVERGENCE_ENABLED",
     "history_compaction_enabled": "AGY_HISTORY_COMPACTION_ENABLED",
     "resumed_compact_tools_enabled": "AGY_BRIDGE_RESUMED_COMPACT_TOOLS_ENABLED",
 }
@@ -7259,7 +7269,10 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     _ = finalize_deferred_explicit_turn(_explicit_adapter(), exp_st, out, commit_act=commit_act, cid_re=_CID_RE)
             elif all((dict(commit=True).get(commit_act, False), bool(ctx.get("sess_key")))):
-                _session_commit(ctx["sess_key"], out_cid, str(ctx.get("tools_fp") or ""))
+                _session_commit(
+                    ctx["sess_key"], out_cid, str(ctx.get("tools_fp") or ""),
+                    int(ctx.get("hist_len") or 0), str(ctx.get("hist_digest") or ""),
+                )
             elif all((dict(invalidate=True).get(commit_act, False), bool(ctx.get("hot_resumed")), bool(ctx.get("sess_key")))):
                 _session_invalidate(ctx["sess_key"], str(ctx["conversation_id"]))
             if out.get("state") != "client_gone":
@@ -7775,6 +7788,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             sort_keys = explicit_state.sort_keys
             is_resumed, conversation_id, prompt, tools_fp = explicit_state.is_resumed, explicit_state.conversation_id, "", ""
+            hist_snap = compute_legacy_history_snapshot(messages) if _new_flag("legacy_history_divergence_enabled") else None
             if explicit_state.handled:
                 sess_key, use_session_store, chat_id, continuity_scope = None, False, "", ""
             else:
@@ -7801,9 +7815,25 @@ class Handler(BaseHTTPRequestHandler):
                     sess_key, force_cold = None, True
                 if sess_key is not None and not _session_key_valid(sess_key):
                     sess_key = None
-                use_session_store = (
-                    sess_key is not None and isolation_enabled
-                )
+                use_session_store = sess_key is not None and isolation_enabled
+                if use_session_store and sess_key is not None and hist_snap is not None:
+                    with _session_store_lock:
+                        entry = _session_store.get(sess_key)
+                        stored_len = int((entry or {}).get("hist_len") or 0)
+                        stored_digest = str((entry or {}).get("hist_digest") or "")
+                        old_cid = str((entry or {}).get("cid") or "")
+                    decision = evaluate_legacy_history_divergence(messages, stored_len, stored_digest)
+                    invalidated = False
+                    with _session_store_lock:
+                        current = _session_store.get(sess_key)
+                        if entry is not None and current is entry and (current.get("cid"), current.get("hist_len"), current.get("hist_digest")) == (old_cid, stored_len, stored_digest) and decision.diverged:
+                            _session_store.pop(sess_key, None)
+                            _hygiene_rt().session_invalidate(str(sess_key))
+                            is_resumed, conversation_id, force_cold = False, "", True
+                            invalidated = True
+                    if invalidated:
+                        _log(f"legacy-history-diverged reason={decision.reason} old_cid={old_cid[:8]} stored_len={stored_len} cur_len={hist_snap.non_system_count}")
+                        _persist_sessions()
                 if cid_clean:
                     is_owned = False
                     if use_session_store and sess_key is not None:
@@ -7863,6 +7893,8 @@ class Handler(BaseHTTPRequestHandler):
                 "emulate_tools": emulate_tools,
                 "tools": tools,
                 "tools_fp": tools_fp,
+                "hist_len": hist_snap.non_system_count if hist_snap is not None else 0,
+                "hist_digest": hist_snap.digest if hist_snap is not None else "",
                 "turn_id": turn_id,
                 "sess_key": sess_key,
                 "hot_resumed": is_resumed,

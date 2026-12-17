@@ -99,17 +99,35 @@ def session_entry_from_json(
     if tools_fp and _TOOLS_FP_RE.fullmatch(tools_fp) is None:
         return None
     entry: dict[str, Any] = {
-        "cid": cid, "created": created, "last_used": last_used,
-        "turns": turns, "tools_fp": tools_fp,
+        "cid": cid,
+        "created": created,
+        "last_used": last_used,
+        "turns": turns,
+        "tools_fp": tools_fp,
     }
+    hist_len, hist_digest = data.get("hist_len", 0), data.get("hist_digest", "")
+    if type(hist_len) is int and hist_len > 0:
+        entry["hist_len"] = hist_len
+    if isinstance(hist_digest, str) and _TOOLS_FP_RE.fullmatch(hist_digest) is not None:
+        entry["hist_digest"] = hist_digest
     return None if is_expired(entry, now) else entry
 
 
 def _encode_sessions_payload(version: int, snapshot: dict[tuple[str, ...], dict[str, Any]]) -> bytes:
     records = [
         {
-            "key": session_key_to_json(key), "cid": e["cid"], "created": e["created"],
-            "last_used": e["last_used"], "turns": e["turns"], "tools_fp": e.get("tools_fp", ""),
+            "key": session_key_to_json(key),
+            "cid": e["cid"],
+            "created": e["created"],
+            "last_used": e["last_used"],
+            "turns": e["turns"],
+            "tools_fp": e.get("tools_fp", ""),
+            **({"hist_len": e["hist_len"]} if type(e.get("hist_len")) is int and e["hist_len"] > 0 else {}),
+            **(
+                {"hist_digest": e["hist_digest"]}
+                if isinstance(e.get("hist_digest"), str) and e["hist_digest"]
+                else {}
+            ),
         }
         for key, e in snapshot.items()
     ]
@@ -124,7 +142,9 @@ def atomic_write_sessions_json(
     tmp_name = ""
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=str(path.parent), prefix=".sessions-", suffix=".tmp", delete=False) as fh:
+        with tempfile.NamedTemporaryFile(
+            dir=str(path.parent), prefix=".sessions-", suffix=".tmp", delete=False
+        ) as fh:
             tmp_name = fh.name
             _ = fh.write(data)
             fh.flush()
@@ -192,14 +212,10 @@ def validate_clean_cid(
 
 
 def _has_forbidden_cwd_chars(val: str) -> bool:
-    return "\x00" in val or any(
-        ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in val
-    )
+    return "\x00" in val or any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in val)
 
 
-def normalize_request_cwd(
-    raw_cwd: object, max_len: int, log_fn: Callable[[str], None]
-) -> tuple[str, bool]:
+def normalize_request_cwd(raw_cwd: object, max_len: int, log_fn: Callable[[str], None]) -> tuple[str, bool]:
     """Нормализовать cwd из запроса; возвращает (cwd, invalid)."""
     if raw_cwd is None:
         return "", False

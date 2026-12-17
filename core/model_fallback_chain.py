@@ -14,6 +14,7 @@ from types import MappingProxyType
 from typing import Protocol, cast
 
 from core import simple_yaml
+from core.fallback_chain_overrides import parse_effort_override
 
 try:  # PyYAML отсутствует в рабочем интерпретаторе моста: тогда — парсер на stdlib.
     import yaml
@@ -39,6 +40,7 @@ class FallbackCandidate:
     cost_class: str
     context_window: int
     quota_scope: str = ""  # аккаунт/провайдер, делящий квоту между моделями; "" — нет общего scope
+    effort_override: str | None = None
 
 
 def scope_key(candidate: FallbackCandidate) -> str:
@@ -61,6 +63,7 @@ class FallbackChain:
     disabled_target: str
     preserve_alias_in_response: bool
     exhausted_status_code: int
+    effort_override: str | None = None
 
 
 def _positive_int(value: object, label: str) -> int:
@@ -70,9 +73,7 @@ def _positive_int(value: object, label: str) -> int:
 
 
 def _mapping(value: object, label: str) -> dict[str, object]:
-    if not isinstance(value, dict) or any(
-        not isinstance(k, str) for k in cast(dict[object, object], value)
-    ):
+    if not isinstance(value, dict) or any(not isinstance(k, str) for k in cast(dict[object, object], value)):
         raise ValueError(f"{label} must be a mapping with string keys")
     return cast(dict[str, object], value)
 
@@ -96,6 +97,7 @@ def _candidate(raw: object) -> FallbackCandidate:
         cost,
         _positive_int(data.get("context_window"), "candidate context_window"),
         scope.strip(),
+        parse_effort_override(data.get("effort_override"), "candidate"),
     )
 
 
@@ -130,6 +132,7 @@ def _chain(raw: object, env: Mapping[str, str]) -> FallbackChain:
         disabled_target=disabled,
         preserve_alias_in_response=preserve,
         exhausted_status_code=status,
+        effort_override=parse_effort_override(data.get("effort_override"), "chain"),
     )
 
 
@@ -150,9 +153,7 @@ def _input_chars(request: Mapping[str, object]) -> int:
         content = message.get("content")
         if content is not None:
             total += (
-                len(content)
-                if isinstance(content, str)
-                else len(json.dumps(content, ensure_ascii=False))
+                len(content) if isinstance(content, str) else len(json.dumps(content, ensure_ascii=False))
             )
         if message.get("tool_calls"):
             total += len(json.dumps(message["tool_calls"], ensure_ascii=False))
@@ -256,7 +257,9 @@ def empty_catalog(env: Mapping[str, str] | None = None) -> FallbackCatalog:
 
 
 def _build_catalog(
-    chains: dict[str, FallbackChain], rules: dict[str, tuple[str, ...]], environ: Mapping[str, str]
+    chains: dict[str, FallbackChain],
+    rules: dict[str, tuple[str, ...]],
+    environ: Mapping[str, str],
 ) -> FallbackCatalog:
     max_hops = _positive_int(int(environ.get("BRIDGE_FALLBACK_MAX_HOPS", "4")), "max_hops")
     timeout = _positive(environ, "ATTEMPT_FIRST_BYTE_TIMEOUT_S", 30)

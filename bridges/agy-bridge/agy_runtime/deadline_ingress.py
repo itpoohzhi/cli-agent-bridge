@@ -8,6 +8,7 @@ import threading
 from collections.abc import Mapping
 from dataclasses import replace
 
+from core.agy_dynamic_config_path import resolve_agy_dynamic_config_env_str
 from core.stream_deadline_contract import DeadlineInputs, parse_seconds, resolve_deadlines
 from core.stream_resilience_runtime import StreamResilienceConfig
 
@@ -124,7 +125,11 @@ def resolve_resilience_config(
     )
     sources["pre_output_budget_s"] = sources["first_event_timeout_s"]
     config = replace(baseline, **values)
-    _STATE.record({"dynamic_config_path": environment.get("BRIDGE_DYNAMIC_CONFIG_PATH"), "sources": sources, **values})
+    _STATE.record({
+        "dynamic_config_path": resolve_agy_dynamic_config_env_str(environment),
+        "sources": sources,
+        **values,
+    })
     return config
 
 

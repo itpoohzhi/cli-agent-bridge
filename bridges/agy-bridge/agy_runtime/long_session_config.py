@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Final, cast
 
+from core.agy_dynamic_config_path import resolve_agy_dynamic_config_path
 from core.correlation_contract import DEFAULT_CORR_MAX_LEN, build_validated_header
 from core.prompt_budget_policy import LazyPromptMaterializer
 from core.tool_turn_settle_policy import ToolTurnSettleConfig, decide_session_commit
@@ -26,7 +27,6 @@ _BOOL_MAP: Final[dict[str, bool]] = {
     "0": False, "false": False, "no": False, "off": False,
 }
 _DIRECT_OVERRIDES: Final[dict[str, str]] = {"direct": "1", "georouter": "0"}
-_DEFAULT_CONFIG_PATH: Final[Path] = Path(__file__).resolve().parent.parent / "dynamic_config.json"
 _CACHE_TTL_S: Final[float] = 0.5
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, tuple[object, ...], dict[str, object]]] = {}
@@ -55,7 +55,11 @@ def _read_json_file(path: Path, hit: tuple[float, tuple[object, ...], dict[str, 
 
 
 def _load_dynamic_config(config_path: Path | None = None) -> dict[str, object]:
-    path = config_path if _present(config_path) else _DEFAULT_CONFIG_PATH
+    path = (
+        resolve_agy_dynamic_config_path(Path(__file__).resolve().parent.parent)
+        if config_path is None
+        else Path(config_path)
+    )
     key = str(path)
     now = time.monotonic()
     with _CACHE_LOCK:
