@@ -9,6 +9,7 @@ import re
 from typing import Protocol
 
 from core.log_redaction import redact_log_text
+from core.tool_json_repair_policy import read_tool_parse_error_http502_message_enabled
 
 
 class ToolTurnErrorKind(Enum):
@@ -202,6 +203,28 @@ def classify_tool_turn_error(
     return _resolve_compat_spec(tax, error_text, label)
 
 
+def _is_malformed_parse_error(spec: ToolTurnErrorSpec) -> bool:
+    """True только для синтаксически битого JSON/malformed parse error."""
+    error_class = spec.error_class or spec.kind.value
+    return (
+        spec.kind in (ToolTurnErrorKind.PARSE_ERROR, ToolTurnErrorKind.MALFORMED_JSON)
+        and error_class == ToolTurnErrorKind.MALFORMED_JSON.value
+    )
+
+
+def _format_error_message(
+    spec: ToolTurnErrorSpec,
+    *,
+    include_http502_marker: bool,
+) -> str:
+    """Добавляет `(HTTP 502)` только для parse/malformed JSON при включённом флаге."""
+    if not include_http502_marker or not _is_malformed_parse_error(spec):
+        return spec.message
+    if "(HTTP 502)" in spec.message:
+        return spec.message
+    return f"{spec.message} (HTTP 502)"
+
+
 def build_tool_turn_error_body(
     error_text: str,
     *,
@@ -209,6 +232,7 @@ def build_tool_turn_error_body(
     limit_error: LimitErrorLike | None = None,
     provider_label: str = "upstream",
     redact_fn: Callable[[str], str] | None = None,
+    include_http502_marker: bool | None = None,
 ) -> dict[str, object]:
     """Формирует тело ошибки OpenAI/SSE с честным разделением классов сбоя."""
     spec = classify_tool_turn_error(
@@ -218,8 +242,13 @@ def build_tool_turn_error_body(
         provider_label=provider_label,
         redact_fn=redact_fn,
     )
+    use_marker = (
+        read_tool_parse_error_http502_message_enabled()
+        if include_http502_marker is None
+        else include_http502_marker
+    )
     return {
-        "message": spec.message,
+        "message": _format_error_message(spec, include_http502_marker=use_marker),
         "type": spec.kind.value,
         "code": spec.http_code,
         "detail": spec.detail,
