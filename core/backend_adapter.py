@@ -177,7 +177,7 @@ BACKEND_KEYS = frozenset(
         "proxy_port", "idle_timeout_s", "safety_cap_s", "base_url", "api_key_env", "api_key",
         "options", "api_key_ref", "headers_from_json", "per_request_headers", "default_body_extra",
         "failover_statuses", "failover_error_types", "failover_message_markers", "failover_pool",
-        "failover_pool_label", "quota_failover_opt_in", "params", "trusted_tool_sanitizer",
+        "failover_pool_label", "quota_failover_opt_in", "params", "trusted_tool_sanitizer", "quota_group",
     }
 )
 # Необязательные upstream-параметры raw-HTTP шва (только виды с `base_url`): откуда брать ключ и
@@ -381,6 +381,10 @@ def backend_entry_error(
     for flag, default in (("enabled", True), ("required", False), ("trusted_tool_sanitizer", False)):
         if not isinstance(entry.get(flag, default), bool):
             return "backend_invalid"
+    if "quota_group" in entry:
+        group = entry["quota_group"]
+        if not isinstance(group, str) or not group.strip():
+            return "backend_quota_group_invalid"
     cap = entry.get("max_concurrent", 1)
     if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
         return "backend_max_concurrent_invalid"

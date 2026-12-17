@@ -265,5 +265,22 @@ class TestRealAdapters(unittest.TestCase):
         self.assertEqual(droid.max_concurrent, server.MAX_CONCURRENT)
 
 
+class TestQuotaGroupKey(unittest.TestCase):
+    ENTRY = {"kind": "droid", "enabled": True, "max_concurrent": 2}
+
+    def error(self, **extra: Any) -> str:
+        from core.backend_adapter import backend_entry_error
+
+        return backend_entry_error("b", {**self.ENTRY, **extra}, ADAPTER_KINDS)
+
+    def test_valid_quota_group_is_accepted_for_non_http_kind(self):
+        self.assertEqual(self.error(quota_group="grp"), "")
+
+    def test_invalid_quota_group_is_rejected(self):
+        for bad in ("", "   ", None, 7, True, ["g"]):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.error(quota_group=bad), "backend_quota_group_invalid")
+
+
 if __name__ == "__main__":
     unittest.main()

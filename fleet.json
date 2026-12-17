@@ -494,6 +494,7 @@
       ],
       "failover_pool": "neuralwatt-speed",
       "failover_pool_label": "NeuralWatt Speed",
+      "quota_group": "neuralwatt-speed",
       "per_request_headers": {
         "x-opencode-session": "{session_affinity}"
       },
@@ -522,6 +523,7 @@
       "base_url": "https://gigachat.sberdevices.ru",
       "idle_timeout_s": 600.0,
       "safety_cap_s": 1800.0,
+      "quota_group": "gigachat-corp",
       "params": {
         "effort_field": "reasoning_effort",
         "effort_map": {},
@@ -562,6 +564,7 @@
       "failover_pool": "neuralwatt",
       "failover_pool_label": "NeuralWatt",
       "quota_failover_opt_in": true,
+      "quota_group": "neuralwatt",
       "per_request_headers": {
         "x-opencode-session": "{session_affinity}"
       },
@@ -590,6 +593,7 @@
       "trusted_tool_sanitizer": true,
       "base_url": "http://127.0.0.1:9887/v1",
       "api_key_env": "AGY_BRIDGE_KEY",
+      "quota_group": "google-agy",
       "params": {
         "effort_field": "reasoning_effort",
         "effort_map": {},
@@ -610,6 +614,7 @@
       "owned_by": "claude-p-bridge",
       "max_concurrent": 20,
       "wrapper": "claude --print --input-format stream-json --output-format stream-json --verbose",
+      "quota_group": "anthropic-claude",
       "params": {
         "effort_field": "none",
         "effort_map": {},
@@ -651,6 +656,7 @@
       ],
       "failover_pool": "cloudru",
       "failover_pool_label": "Cloud.ru Evolution FM (GigaChat 4)",
+      "quota_group": "cloudru",
       "api_key_ref": "file:~/.config/opencode/cloudru.key",
       "params": {
         "effort_field": "reasoning_effort",
@@ -675,6 +681,7 @@
         "binary_sha256": "c47950395fa4e9ba426d654b5b09ab9f6b6b2f47e2f81ee2df87b02329de57f2",
         "binary_path": "~/.local/bin/codex"
       },
+      "quota_group": "openai-codex",
       "params": {
         "effort_field": "reasoning_effort",
         "effort_map": {},
@@ -717,6 +724,7 @@
       ],
       "failover_pool": "dashscope-intl",
       "failover_pool_label": "Alibaba DashScope (SG)",
+      "quota_group": "dashscope-intl",
       "api_key_ref": "file:~/.config/opencode/dashscope-intl.key",
       "params": {
         "effort_field": "reasoning_effort",
@@ -763,6 +771,7 @@
       ],
       "failover_pool": "minimax-plan",
       "failover_pool_label": "MiniMax M Plan",
+      "quota_group": "minimax-plan",
       "api_key_ref": "file:~/.config/opencode/minimax-plan.key",
       "params": {
         "effort_field": "reasoning_effort",
@@ -785,6 +794,7 @@
         "binary_path": "~/.local/bin/muse"
       },
       "proxy_port": 10820,
+      "quota_group": "meta-muse",
       "params": {
         "effort_field": "reasoning_effort",
         "effort_map": {},
@@ -818,6 +828,7 @@
       ],
       "failover_pool": "opencode-go",
       "failover_pool_label": "OpenCode Go",
+      "quota_group": "opencode-go",
       "api_key_ref": "file:~/.config/opencode/opencode-go.key",
       "headers_from_json": {
         "file": "~/.config/opencode/opencode.json",
@@ -879,6 +890,7 @@
       ],
       "failover_pool": "stepfun-plan",
       "failover_pool_label": "StepFun Step Plan",
+      "quota_group": "stepfun-plan",
       "api_key_ref": "file:~/.config/opencode/stepfun-plan.key",
       "params": {
         "effort_field": "reasoning_effort",
@@ -927,6 +939,7 @@
       ],
       "failover_pool": "dashscope-intl",
       "failover_pool_label": "Alibaba DashScope (SG)",
+      "quota_group": "dashscope-intl-k2",
       "api_key_ref": "file:~/.config/opencode/dashscope-intl-k2.key",
       "params": {
         "effort_field": "reasoning_effort",
@@ -967,6 +980,7 @@
       ],
       "failover_pool": "opencode-go",
       "failover_pool_label": "OpenCode Go",
+      "quota_group": "opencode-go-sub1",
       "api_key_ref": "file:~/.config/opencode-go-account-switch/profiles/sub1/opencode-go.key",
       "headers_from_json": {
         "file": "~/.config/opencode/opencode.json",
@@ -1028,6 +1042,7 @@
       ],
       "failover_pool": "dashscope-intl",
       "failover_pool_label": "Alibaba DashScope (SG)",
+      "quota_group": "dashscope-intl-k3",
       "api_key_ref": "file:~/.config/opencode/dashscope-intl-k3.key",
       "params": {
         "effort_field": "reasoning_effort",
@@ -1068,6 +1083,7 @@
       ],
       "failover_pool": "opencode-go",
       "failover_pool_label": "OpenCode Go",
+      "quota_group": "opencode-go-sub2",
       "api_key_ref": "file:~/.config/opencode-go-account-switch/profiles/sub2/opencode-go.key",
       "headers_from_json": {
         "file": "~/.config/opencode/opencode.json",
@@ -1129,6 +1145,7 @@
       ],
       "failover_pool": "dashscope-intl",
       "failover_pool_label": "Alibaba DashScope (SG)",
+      "quota_group": "dashscope-intl-k4",
       "api_key_ref": "file:~/.config/opencode/dashscope-intl-k4.key",
       "params": {
         "effort_field": "reasoning_effort",
@@ -1151,7 +1168,8 @@
       "owned_by": "claude-p-bridge",
       "max_concurrent": 20,
       "base_url": "http://127.0.0.1:9881/v1",
-      "api_key_env": "CLAUDE_P_BRIDGE_KEY"
+      "api_key_env": "CLAUDE_P_BRIDGE_KEY",
+      "quota_group": "anthropic-claude"
     },
     "neuralwatt-flex": {
       "kind": "passthrough",
@@ -1180,6 +1198,7 @@
       ],
       "failover_pool": "neuralwatt-flex",
       "failover_pool_label": "NeuralWatt Flex",
+      "quota_group": "neuralwatt-flex",
       "per_request_headers": {
         "x-opencode-session": "{session_affinity}"
       },
@@ -1206,6 +1225,7 @@
       "owned_by": "opencode-go-claude",
       "max_concurrent": 64,
       "base_url": "http://127.0.0.1:10830/go/v1",
+      "quota_group": "opencode-go-claude",
       "api_key_ref": "file:~/.config/opencode/opencode-go.key",
       "headers_from_json": {
         "file": "~/.config/opencode/opencode.json",
@@ -1248,6 +1268,7 @@
         "protocol": "opencode-acp",
         "step_dedup": "arbiter"
       },
+      "quota_group": "opencode",
       "params": {
         "effort_field": "reasoning_effort",
         "effort_map": {},
@@ -1267,6 +1288,7 @@
       "max_concurrent": 20,
       "base_url": "http://127.0.0.1:10830/sg-deepseek",
       "api_key_env": "DEEPSEEK_API_KEY",
+      "quota_group": "deepseek-direct",
       "params": {
         "effort_field": "none",
         "effort_map": {
@@ -1289,6 +1311,7 @@
       "max_concurrent": 20,
       "base_url": "http://127.0.0.1:10830/sg-openai",
       "api_key_env": "OPENAI_API_KEY_2",
+      "quota_group": "openai-key-2",
       "params": {
         "effort_field": "reasoning_effort",
         "effort_map": {
@@ -1313,6 +1336,7 @@
       "max_concurrent": 20,
       "base_url": "http://127.0.0.1:10830/sg-openai",
       "api_key_env": "OPENAI_API_KEY_3",
+      "quota_group": "openai-key-3",
       "params": {
         "effort_field": "reasoning_effort",
         "effort_map": {
@@ -1336,6 +1360,7 @@
       "owned_by": "qoder",
       "max_concurrent": 20,
       "wrapper": "/opt/homebrew/bin/qodercli --acp",
+      "quota_group": "qoder",
       "params": {
         "effort_field": "reasoning_effort",
         "effort_map": {},
@@ -1369,6 +1394,7 @@
       ],
       "failover_pool": "opencode-go",
       "failover_pool_label": "OpenCode Go",
+      "quota_group": "opencode-go",
       "api_key_ref": "file:~/.config/opencode/opencode-go.key",
       "headers_from_json": {
         "file": "~/.config/opencode/opencode.json",
@@ -1427,6 +1453,7 @@
       ],
       "failover_pool": "opencode-go",
       "failover_pool_label": "OpenCode Go",
+      "quota_group": "opencode-go",
       "api_key_ref": "file:~/.config/opencode/opencode-go.key",
       "headers_from_json": {
         "file": "~/.config/opencode/opencode.json",
@@ -1458,7 +1485,8 @@
       "kind": "droid",
       "enabled": false,
       "owned_by": "factory-droid",
-      "max_concurrent": 64
+      "max_concurrent": 64,
+      "quota_group": "factory-droid"
     },
     "opencode-zen": {
       "kind": "passthrough",
@@ -1467,6 +1495,7 @@
       "max_concurrent": 128,
       "base_url": "http://127.0.0.1:9883/v1",
       "api_key_env": "OPENCODE_ZEN_BRIDGE_KEY",
+      "quota_group": "opencode-zen",
       "params": {
         "effort_field": "reasoning_effort",
         "effort_map": {},
@@ -1486,6 +1515,7 @@
       "max_concurrent": 128,
       "base_url": "http://127.0.0.1:9883/v1",
       "api_key_env": "OPENCODE_ZEN_BRIDGE_KEY",
+      "quota_group": "opencode-zen",
       "params": {
         "effort_field": "reasoning_effort",
         "effort_map": {},

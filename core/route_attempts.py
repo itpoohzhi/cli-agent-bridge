@@ -149,7 +149,7 @@ def failover_from_mapping(config: Mapping[str, object] | None) -> RouteFailover:
         message_markers=tuple(marker.lower() for marker in _str_values(config.get("failover_message_markers"))),
         pool=pool if isinstance(pool, str) else "",
         pool_label=pool_label if isinstance(pool_label, str) else "",
-        quota_group=str(config.get("quota_group") or "") if isinstance(config.get("quota_group"), str) else "",
+        quota_group=quota_group.strip() if isinstance(quota_group := config.get("quota_group"), str) else "",
         quota_failover_opt_in=config.get("quota_failover_opt_in") is True,
     )
 

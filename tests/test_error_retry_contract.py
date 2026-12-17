@@ -29,6 +29,7 @@ from core.route_attempts import (  # noqa: E402
     RouteAttemptRunner,
     RouteFailover,
     RouteRefusal,
+    failover_from_mapping,
 )
 from core.route_health_policy import RetryBudgetConfig  # noqa: E402
 
@@ -394,6 +395,110 @@ def test_compiled_fleet_marks_only_neuralwatt_with_quota_opt_in() -> None:
     fleet = json.loads((_REPO_ROOT / "fleet.json").read_text(encoding="utf-8"))
     opted = sorted(k for k, v in fleet["backends"].items() if v.get("quota_failover_opt_in") is True)
     assert opted == ["neuralwatt"]
+
+
+def _real_fleet_backends() -> dict[str, Any]:
+    import json
+
+    return json.loads((_REPO_ROOT / "fleet.json").read_text(encoding="utf-8"))["backends"]
+
+
+def test_compiled_fleet_carries_quota_group_for_quota_failover() -> None:
+    backends = _real_fleet_backends()
+    assert backends["neuralwatt"]["quota_group"] == "neuralwatt"
+    assert backends["opencode-go"]["quota_group"] == "opencode-go"
+    for name, entry in backends.items():
+        if entry.get("quota_failover_opt_in") is True:
+            group = entry.get("quota_group")
+            assert isinstance(group, str) and group.strip(), name
+
+
+def _real_fleet_failovers(*, same_group: bool = False) -> dict[str, RouteFailover]:
+    backends = _real_fleet_backends()
+    primary = dict(backends["neuralwatt"])
+    reserve = dict(backends["opencode-go"])
+    if same_group:
+        reserve["quota_group"] = primary["quota_group"]
+    return {"neuralwatt": failover_from_mapping(primary), "opencode-go": failover_from_mapping(reserve)}
+
+
+def _real_fleet_chain(failovers: dict[str, RouteFailover]) -> list[str]:
+    """`RouteAttemptRunner` на реальных записях fleet: 402 на neuralwatt -> 200 на opencode-go."""
+    seen: list[str] = []
+
+    def execute(backend: str, attempt: Any) -> str:
+        seen.append(backend)
+        if backend == "neuralwatt":
+            attempt.advance(AttemptPhase.SENDING)
+            attempt.advance(AttemptPhase.RESPONSE_HEADERS, 402)
+            raise RouteRefusal(402, response_body=_QUOTA_402)
+        return "ok"
+
+    lease = SimpleNamespace(handle=object(), finish=lambda *_: None, close=lambda: None)
+    ports = SimpleNamespace(
+        ready=lambda _: True, acquire=lambda *_: lease,
+        execute=execute, retry_token=lambda: True, cancelled=lambda: False,
+    )
+    runner = RouteAttemptRunner(("neuralwatt", "opencode-go"), ports, RetryBudgetConfig(),
+                                lambda: 0.0, failover_by_backend=failovers)
+    try:
+        runner.run()
+    except RouteRefusal:
+        pass
+    return seen
+
+
+def test_real_fleet_records_fail_over_402_from_neuralwatt_to_opencode_go() -> None:
+    failovers = _real_fleet_failovers()
+    assert (failovers["neuralwatt"].quota_group, failovers["opencode-go"].quota_group) == (
+        "neuralwatt", "opencode-go")
+    assert failovers["neuralwatt"].quota_failover_opt_in is True
+    assert _real_fleet_chain(failovers) == ["neuralwatt", "opencode-go"]
+
+
+def test_real_fleet_records_with_shared_quota_group_do_not_fail_over() -> None:
+    assert _real_fleet_chain(_real_fleet_failovers(same_group=True)) == ["neuralwatt"]
+
+
+def test_real_fleet_records_work_through_request_retry_orchestrator() -> None:
+    from dataclasses import replace
+
+    from core.request_retry_dispatch import _key_failover
+    from core.request_retry_orchestrator import RequestRetryOrchestrator
+    from core.request_retry_scope import RequestRetryFlags, RequestRetryScope
+    from core.resilience import RetryPolicy
+    from core.retry_control import RetrySizing, RetryTokenBucket
+
+    def run(failovers: dict[str, RouteFailover]) -> list[str]:
+        ports = SimpleNamespace(_route_failover=lambda _route, backend: failovers[backend])
+        flags = replace(RequestRetryFlags(retry_replay_gate_fix_enabled=True),
+                        request_retry_orchestrator_enabled=True, request_retry_failover_enabled=True)
+        scope = RequestRetryScope(flags, "/v1/chat/completions", "deepseek-v4.1-flash", "")
+        reservation = RetryTokenBucket(RetrySizing(100, .2, 3)).reserve(3, allow_borrow=True)
+        runtime = RequestRetryOrchestrator(
+            scope, RetryBudgetConfig(), reservation, RetryPolicy(rng=lambda a, b: 0), lambda: False,
+            key_failover=lambda a, b, e: _key_failover(ports, object(), a, b, e),
+        )
+        calls: list[str] = []
+
+        def execute(backend: str) -> None:
+            calls.append(backend)
+            if backend == "neuralwatt":
+                raise RouteRefusal(402, response_body=_QUOTA_402)
+
+        try:
+            runtime.run(("neuralwatt", "opencode-go"), execute)
+        except RouteRefusal:
+            pass
+        return calls
+
+    assert run(_real_fleet_failovers()) == ["neuralwatt", "opencode-go"]
+    assert run(_real_fleet_failovers(same_group=True)) == ["neuralwatt"]
+
+
+def test_failover_from_mapping_strips_quota_group() -> None:
+    assert failover_from_mapping({"quota_group": "  grp "}).quota_group == "grp"
+    assert failover_from_mapping({"quota_group": 5}).quota_group == ""
 
 
 _OPT_IN_STATES = [None, False, True]  # None — поле отсутствует (дефолт RouteFailover)
