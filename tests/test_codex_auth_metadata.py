@@ -97,7 +97,9 @@ def test_cache_hit_skips_reread(
     assert reads == [path]
     status = os.stat(path)
     key = (status.st_mtime_ns, status.st_size, status.st_ino)
-    assert cache._cache[path] == (key, ("acc-a", "plus"))  # pyright: ignore[reportPrivateUsage]
+    cached_key, cached = cache._cache[path]  # pyright: ignore[reportPrivateUsage]
+    assert cached_key == key
+    assert (cached.account, cached.plan) == ("acc-a", "plus")
 
 
 def test_cache_refresh_on_mtime_change(tmp_path: Path) -> None:
