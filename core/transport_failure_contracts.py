@@ -14,7 +14,7 @@ from typing import Protocol, runtime_checkable
 DEFAULT_TRANSIENT_PATTERNS: tuple[str, ...] = (
     r"tls handshake timeout",
     r"unexpected eof",
-    r":\s*eof\b",
+    r':\s*"?\s*eof\b',
     r"i/o timeout",
     r"connection refused",
     r"connection reset(?: by peer)?",

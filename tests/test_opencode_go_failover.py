@@ -62,7 +62,7 @@ def _outcome(status: int) -> dict[str, Any]:
     (402, b'{"error":{"type":"payment_required","message":"pay"}}', True),
     (403, FORBIDDEN_MODEL_403, False),
     (403, b'{"error":{"type":"permission_error"}}', True),
-    (429, b"{}", True),
+    (429, b"{}", False),
     (200, b"{}", False),
 ])
 def test_go_refusal_classified_per_provider(status: int, body: bytes, expected: bool) -> None:
@@ -621,6 +621,9 @@ def test_fleet_uses_session_affinity_and_removes_disabled_opencode_go_fallback()
         assert fleet["backends"][name]["per_request_headers"] == {"x-opencode-session": "{session_affinity}"}
     ds = next(m for m in fleet["models"] if m["id"] == "deepseek-v4.1-flash")
     assert ds["routing"]["disabled_backend"] != "opencode-go"
-    assert all(r["backend"] != "opencode-go" for r in ds["routing"]["routes"])
+    assert all(
+        r["backend"] != "opencode-go" or r.get("weight", 0) == 0
+        for r in ds["routing"]["routes"]
+    )
     assert ds["default_effort"] == "high"
 

@@ -26,7 +26,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 FORBIDDEN_PORTS = frozenset({*range(9881, 9888), 18080, *range(10809, 10841)})
 API_KEY = "live-isolated-key"
-MODEL = "gemini-3.8-flash"
+MODEL = "gemini-4-neon"
 TOOLS = ({"type": "function", "function": {"name": "read", "description": "read a file", "parameters": {
     "type": "object", "properties": {"file_path": {"type": "string"}}, "required": ["file_path"]}}},)
 
@@ -83,6 +83,7 @@ class LiveBridge:
         skip = shutil.ignore_patterns("__pycache__", "workspace", "*.pyc")
         shutil.copytree(REPO / "core", self.repo / "core", ignore=skip)
         shutil.copytree(REPO / "bridges" / "agy-bridge", self.repo / "bridges" / "agy-bridge", ignore=skip)
+        shutil.copytree(REPO / "runtime_state", self.repo / "runtime_state", ignore=skip)
         home = self.root / "home"
         home.mkdir()
         (self.root / "dynamic_config.json").write_text(json.dumps(self.flags), encoding="utf-8")
