@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import threading
+import time
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass
@@ -152,3 +153,40 @@ def management_payload(life: DrainControllable, server: Any = None, *, start: bo
     if not start:
         return snapshot.to_dict()
     return DrainTriggerDTO(**{name: getattr(snapshot, name) for name in _STATUS_FIELDS}, started=started).to_dict()
+
+
+def shutdown_server_once(life: Any, target: Any) -> bool:
+    """Идемпотентно вызывает `target.shutdown()` ровно один раз за эпоху lifecycle."""
+    with life.turns_lock:
+        if life._shutdown_called:
+            return True
+        life._shutdown_called = True
+    try:
+        target.shutdown()
+    except Exception as exc:  # noqa: BLE001
+        life._log(f"drain_shutdown_error err={type(exc).__name__}")
+        return False
+    return True
+
+
+def watch_lifecycle(life: Any, server: Any) -> None:
+    """Ждёт сигнал/запрос; при HTTP pre-drain не выходит раньше `SIGTERM`/`SIGINT` или `reset()`."""
+    gen: int = getattr(life, "_reset_gen", 0)
+    target = life._server if server is None else server
+    while getattr(life, "_reset_gen", 0) == gen:
+        if life._signal_received:
+            with life.turns_lock:
+                async_started = bool(life.async_drain_started)
+            if async_started:
+                while not life.drain_completed.wait(life.config.poll_interval_s):
+                    if getattr(life, "_reset_gen", 0) != gen:
+                        return
+                if getattr(life, "_reset_gen", 0) == gen:
+                    _ = shutdown_server_once(life, target)
+            else:
+                _ = life.run_drain_once(target)
+            return
+        if life._shutdown_requested and not life.async_drain_started:
+            _ = life.run_drain_once(target)
+            return
+        time.sleep(life.config.poll_interval_s)

@@ -58,7 +58,7 @@ class SubbridgeLifecycle(HubLifecycleManager):
         self.config = config or SubbridgeDrainConfig.from_env()
         self.hooks = hooks or SubbridgeHooks()
         self.config_path, self.admission_exempt_exact_paths = config_path, admission_exempt_exact_paths
-        self._turns_lock = threading.Lock()
+        self._turns_lock, self._reset_gen = threading.Lock(), 0
         self.drain_entered: threading.Event = threading.Event()  # worker вошёл в DRAINING (или завершился)
         self._reset_flags()
         super().__init__(
@@ -83,6 +83,7 @@ class SubbridgeLifecycle(HubLifecycleManager):
         return any(flags) or super().is_draining()
 
     def reset(self) -> None:
+        self._reset_gen += 1
         super().reset()
         self._reset_flags()
         self.drain_entered.clear()
@@ -91,7 +92,7 @@ class SubbridgeLifecycle(HubLifecycleManager):
         _block_spawns(False)  # новый цикл остановки не наследует барьер spawn
 
     def _reset_flags(self) -> None:
-        self._signal_received = self._shutdown_requested = False
+        self._signal_received = self._shutdown_requested = self._shutdown_called = False
         self.forced_kill = self._cleanup_done = False
         self.active_http_turns = 0
         self.async_drain_started = self.keep_listener_open = False  # HTTP pre-drain держит listener для опроса
@@ -246,12 +247,8 @@ class SubbridgeLifecycle(HubLifecycleManager):
                 self._log(f"drain_start_hook_error err={type(exc).__name__}")
 
     def _finish_drain(self, target: Any, t0: float, before: int) -> dict[str, Any]:
-        ok = True
-        try:
-            target.shutdown()
-        except Exception as exc:  # noqa: BLE001
-            ok = False
-            self._log(f"drain_shutdown_error err={type(exc).__name__}")
+        defer = self.keep_listener_open and not self._signal_received
+        ok = True if defer else drain_control.shutdown_server_once(self, target)
         sig, epoch = self.last_signal or 0, self._drain_obs.epoch
         left, fk = self.active_count(), self.forced_kill
         ms = int((time.monotonic() - t0) * 1000)
@@ -268,9 +265,7 @@ class SubbridgeLifecycle(HubLifecycleManager):
         return result
 
     def _watch(self, server: Any) -> None:
-        while not (self._signal_received or self._shutdown_requested):
-            time.sleep(self.config.poll_interval_s)
-        self.run_drain_once(server)
+        drain_control.watch_lifecycle(self, server)
 
     def serve_forever(self, server: Any, install_signals: bool = True) -> int:
         self._server = server

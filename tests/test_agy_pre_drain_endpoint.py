@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.client
 import importlib.util
 import json
+import signal
 import socket
 import sys
 import threading
@@ -39,9 +40,12 @@ def bridge(monkeypatch: pytest.MonkeyPatch):
     thread.start()
     yield module, life, httpd, held
     held["n"] = 0
-    life.drain_completed.wait(5)
-    life.reset()
+    if life.is_draining():
+        life.drain_completed.wait(5)
+    httpd.shutdown()
+    thread.join(5)
     httpd.server_close()
+    life.reset()
 
 
 def call(httpd: Any, method: str, path: str, auth: bool = True) -> tuple[int, dict[str, Any]]:
@@ -72,7 +76,13 @@ def test_post_starts_drain_once_and_get_polls_while_listener_is_open(bridge) -> 
     assert call(httpd, "POST", "/v1/chat/completions")[0] == 503
     held["n"] = 0
     assert life.drain_completed.wait(5)
-    assert drain_control.status(life)["drain_completed"] is True
+    status, done = call(httpd, "GET", "/v1/drain")
+    assert status == 200
+    assert done["draining"] is True and done["state"] == "stopped"
+    assert done["active"] == 0 and done["drain_completed"] is True
+    h_status, health = call(httpd, "GET", "/health")
+    assert h_status == 200 and health["draining"] is True and health["ok"] is False
+    assert call(httpd, "POST", "/v1/chat/completions")[0] == 503
 
 
 def test_graceful_close_listener_is_idempotent_and_refuses_new_connections(bridge) -> None:
@@ -124,6 +134,10 @@ def test_management_drain_keeps_listener_open_but_signal_drain_closes_it(monkeyp
         if via_http:
             assert drain_control.trigger(life, server) is True
             assert life.drain_completed.wait(5)
+            assert server.graceful_close_listener.called is False
+            server.shutdown.assert_not_called()
+            life.handle_signal(signal.SIGTERM)
+            life._watch(server)
         else:
             life.run_drain_once(server)
         assert server.graceful_close_listener.called is (not via_http)
@@ -234,3 +248,52 @@ def test_without_exact_paths_v1_drain_is_rejected_while_draining(tmp_path: Path)
     assert exempt.admission_rejection("/v1/drain?x=1") is None
     assert exempt.admission_rejection("/other/v1/drain")[0] == 503
     assert exempt.admission_rejection("/v1/messages/cancel") is None
+
+
+def test_serve_forever_pre_drain_stays_alive_until_sigterm(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGY_BRIDGE_KEY", KEY)
+    monkeypatch.setenv("BRIDGE_DRAIN_CLOSE_LISTENER_EARLY_ENABLED", "true")
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    spec = importlib.util.spec_from_file_location("agy_pre_drain_serve_under_test", REPO / "bridges" / "agy-bridge" / "server.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    life = module._LIFECYCLE
+    held = {"n": 1}
+    monkeypatch.setattr(life, "active_procs", lambda: held["n"])
+
+    class SpyServer(module.Server):
+        shutdown_calls = 0
+
+        def serve_forever(self, poll_interval: float = 0.01) -> None:
+            super().serve_forever(poll_interval=poll_interval)
+
+        def shutdown(self) -> None:
+            self.shutdown_calls += 1
+            super().shutdown()
+
+    httpd = SpyServer(("127.0.0.1", 0), module.Handler)
+    rc: list[int] = []
+    thread = threading.Thread(target=lambda: rc.append(life.serve_forever(httpd, install_signals=False)), daemon=True)
+    thread.start()
+    try:
+        status, started = call(httpd, "POST", "/v1/drain")
+        assert (status, started["started"], started["draining"]) == (200, True, True)
+        held["n"] = 0
+        assert life.drain_completed.wait(5)
+        status, done = call(httpd, "GET", "/v1/drain")
+        assert status == 200 and done["drain_completed"] is True and done["draining"] is True
+        assert done["state"] == "stopped" and done["active"] == 0
+        assert call(httpd, "POST", "/v1/chat/completions")[0] == 503
+        assert httpd.shutdown_calls == 0 and thread.is_alive()
+        life.handle_signal(signal.SIGTERM)
+        thread.join(5)
+        assert not thread.is_alive() and rc == [0] and httpd.shutdown_calls == 1
+    finally:
+        held["n"] = 0
+        if thread.is_alive():
+            life.handle_signal(signal.SIGTERM)
+            httpd.shutdown()
+            thread.join(5)
+        life.reset()

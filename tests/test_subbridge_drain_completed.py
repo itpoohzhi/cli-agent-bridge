@@ -507,6 +507,48 @@ def test_serve_forever_no_signal_force_kills_even_idle(tmp_path: Path) -> None:
         pg.reset_proc_groups()
 
 
+def test_watch_http_pre_drain_with_mid_drain_sigterm_shuts_down_once(tmp_path: Path) -> None:
+    """SIGTERM во время активного HTTP pre-drain: `_finish_drain` и `_watch` вызывают shutdown ровно 1 раз."""
+    active = [1]
+    life = make_serve_life(tmp_path, active_procs_fn=lambda: active[0])
+    server = ServeFakeServer()
+    stop = threading.Event()
+    server.release = stop
+    orig_shutdown = server.shutdown
+
+    def spy_shutdown() -> None:
+        orig_shutdown()
+        stop.set()
+
+    server.shutdown = spy_shutdown  # type: ignore[method-assign]
+    rc: list[int] = []
+    thread = threading.Thread(
+        target=lambda: rc.append(life.serve_forever(server, install_signals=False)),
+        daemon=True,
+    )
+    thread.start()
+    try:
+        assert life.trigger_async_drain(server) is True
+        life.handle_signal(signal.SIGTERM)
+        time.sleep(0.03)
+        assert server.shutdown_calls == 0 and thread.is_alive()
+        active[0] = 0
+        thread.join(5)
+        assert not thread.is_alive() and rc == [0]
+        assert life.drain_completed.is_set() and server.shutdown_calls == 1
+        life.reset()
+        assert life._shutdown_called is False
+        second = FakeServer()
+        life.run_drain_once(second)
+        assert second.shutdown_calls == 1
+    finally:
+        active[0] = 0
+        stop.set()
+        thread.join(3)
+        life.reset()
+        pg.reset_proc_groups()
+
+
 def test_lifecycle_module_limits_card() -> None:
     """Limits Card Wave 4: <= 296 LOC, функции <= 40 LOC и <= 5 параметров (без self)."""
     src = (ROOT / "core" / "subbridge_lifecycle.py").read_text(encoding="utf-8")
