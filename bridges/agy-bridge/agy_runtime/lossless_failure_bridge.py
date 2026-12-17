@@ -28,7 +28,10 @@ from core.lossless_failure_policy import (
     extract_lossless_failure_facts,
     telemetry_fields,
 )
-from core.pre_turn_failure_policy import detect_pre_turn_failure
+from core.pre_turn_failure_policy import (
+    PRE_TURN_STARTUP_REASON,
+    detect_pre_turn_failure,
+)
 from core.replay_policy import (
     apply_budget_to_proof,
     build_replay_proof,
@@ -198,6 +201,61 @@ def _failure_dict(facts: LosslessFailureFacts) -> dict[str, object]:
     }
 
 
+def _proven_out_bytes(out: Mapping[str, object], run: object) -> int | None:
+    """`out_bytes` только из `out` либо из подтверждённого жизненного цикла `run`.
+
+    Текст `out` здесь не кодируется. Без источника -> `None` (fail-closed).
+    """
+    if "out_bytes" in out:
+        return cast("int | None", out["out_bytes"])
+    acc = cast("object", getattr(run, "_stdout_accum_bytes", None))
+    reasoning = cast("object", getattr(run, "_reasoning_bytes", None))
+    if (
+        type(acc) is int
+        and getattr(run, "got_event", None) is False
+        and type(reasoning) is int
+        and reasoning == 0
+    ):
+        return acc
+    return None
+
+
+def _existing_pre_turn_fact(out: Mapping[str, object]) -> bool | None:
+    """`True` — идемпотентный валидный факт; `None` — факта нет; `False` — конфликт."""
+    if "lossless_failure" not in out:
+        return None
+    existing = out["lossless_failure"]
+    return (
+        isinstance(existing, Mapping)
+        and cast("Mapping[object, object]", existing).get("reason")
+        == PRE_TURN_STARTUP_REASON
+        and cast("Mapping[object, object]", existing).get("had_progress") is False
+    )
+
+
+def _prove_pre_turn(out: dict[str, object], run: object) -> bool:
+    """Положительное pre-turn доказательство без мутации `out` до успеха."""
+    if not flag_enabled(_TRANSPORT_CLASSIFIER_ENV):
+        return False
+    existing = _existing_pre_turn_fact(out)
+    if existing is not None:
+        return existing
+    pre_turn = detect_pre_turn_failure(
+        out,
+        out_bytes=_proven_out_bytes(out, run),
+        is_transport_error=_is_transport_transient_error,
+        enabled=True,
+    )
+    if pre_turn is None:
+        return False
+    out["out_bytes"] = 0
+    out["lossless_failure"] = {
+        "reason": pre_turn.reason,
+        "had_progress": pre_turn.had_progress,
+    }
+    return True
+
+
 def attach_lossless_failure(
     out: dict[str, object],
     run: object,
@@ -212,22 +270,13 @@ def attach_lossless_failure(
     if not out.get("state"):
         return out
     res = cast("object | None", getattr(run, "_lossless_result", None))
-    if res is not None and getattr(res, "ok", True) is not False:
-        return out
-    if "out_bytes" not in out:
-        out["out_bytes"] = len(str(out.get("text") or "").encode("utf-8"))
-    if res is None:
-        pre_turn = detect_pre_turn_failure(
-            out,
-            is_transport_error=_is_transport_transient_error,
-            enabled=flag_enabled(_TRANSPORT_CLASSIFIER_ENV),
-        )
-        if pre_turn is None:
+    if res is not None:
+        if getattr(res, "ok", True) is not False:
             return out
-        out["lossless_failure"] = {
-            "reason": pre_turn.reason,
-            "had_progress": pre_turn.had_progress,
-        }
+        if "out_bytes" not in out:
+            out["out_bytes"] = len(str(out.get("text") or "").encode("utf-8"))
+    elif not _prove_pre_turn(out, run):
+        return out
     facts = extract_lossless_failure_facts(out, result=res)
     if facts is None:
         return out

@@ -162,3 +162,25 @@ def test_is_transport_error_predicate_is_always_consulted() -> None:
         detect_pre_turn_failure(_base(), is_transport_error=lambda _err: True)
         is not None
     )
+
+
+def test_explicit_out_bytes_argument_overrides_the_out_mapping() -> None:
+    out = _base()
+    _ = out.pop("out_bytes", None)
+    assert detect_pre_turn_failure(out, is_transport_error=_transport) is None
+    assert (
+        detect_pre_turn_failure(out, out_bytes=0, is_transport_error=_transport)
+        is not None
+    )
+
+
+@pytest.mark.parametrize("out_bytes", [None, 1, True, False, "0", 0.0])
+def test_explicit_non_zero_or_wrong_typed_out_bytes_argument_is_rejected(
+    out_bytes: object,
+) -> None:
+    assert (
+        detect_pre_turn_failure(
+            _base(out_bytes=0), out_bytes=out_bytes, is_transport_error=_transport
+        )
+        is None
+    )

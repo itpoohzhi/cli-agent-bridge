@@ -12,8 +12,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, cast
 
+_MISSING: Final[object] = object()
 PRE_TURN_STARTUP_REASON: Final[str] = "pre_turn_startup_failed"
 _PRE_TURN_PHASE: Final[str] = "A"
 
@@ -36,7 +37,7 @@ def _is_empty_str(value: object) -> bool:
 
 
 def _is_empty_mapping(value: object) -> bool:
-    return isinstance(value, Mapping) and len(value) == 0
+    return isinstance(value, Mapping) and len(cast("Mapping[object, object]", value)) == 0
 
 
 def _num_turns_ok(value: object) -> bool:
@@ -46,12 +47,14 @@ def _num_turns_ok(value: object) -> bool:
 def detect_pre_turn_failure(
     out: Mapping[str, object],
     *,
+    out_bytes: object = _MISSING,
     is_transport_error: Callable[[object], bool],
     enabled: bool = True,
 ) -> PreTurnFailure | None:
     """Positive pre-turn proof: non-zero `int` `rc`, zero observable output and a
     classified transport-transient `err`. Any non-`bool`/non-`int` fact, any
-    observed output, or a disabled kill-switch is fail-closed (`None`).
+    observed output, or a disabled kill-switch is fail-closed (`None`). `out_bytes`
+    defaults to `out["out_bytes"]`; a caller may pass a separately proven value.
     """
     if enabled is not True:
         return None
@@ -62,11 +65,11 @@ def detect_pre_turn_failure(
         return None
     if not _is_zero_int(out.get("tool_events")):
         return None
-    if not _is_zero_int(out.get("out_bytes")):
-        return None
     if not _is_empty_str(out.get("text")):
         return None
     if not _is_empty_str(out.get("reasoning")):
+        return None
+    if not _is_zero_int(out.get("out_bytes") if out_bytes is _MISSING else out_bytes):
         return None
     if not _is_empty_mapping(out.get("result")):
         return None

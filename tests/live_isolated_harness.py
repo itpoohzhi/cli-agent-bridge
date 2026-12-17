@@ -28,20 +28,8 @@ REPO = Path(__file__).resolve().parents[1]
 FORBIDDEN_PORTS = frozenset({*range(9881, 9888), 18080, *range(10809, 10841)})
 API_KEY = "live-isolated-key"
 MODEL = "gemini-4-neon"
-TOOLS = (
-    {
-        "type": "function",
-        "function": {
-            "name": "read",
-            "description": "read a file",
-            "parameters": {
-                "type": "object",
-                "properties": {"file_path": {"type": "string"}},
-                "required": ["file_path"],
-            },
-        },
-    },
-)
+TOOLS = ({"type": "function", "function": {"name": "read", "description": "read a file", "parameters": {
+    "type": "object", "properties": {"file_path": {"type": "string"}}, "required": ["file_path"]}}},)
 
 
 def free_port() -> int:
@@ -77,32 +65,18 @@ class ChatResult:
         ]
 
     def delta_values(self, key: str) -> list[object]:
-        deltas = (
-            c.get("choices", [{}])[0].get("delta", {})
-            for c in self.chunks
-            if c.get("choices")
-        )  # type: ignore[union-attr, index]
+        deltas = (c.get("choices", [{}])[0].get("delta", {}) for c in self.chunks if c.get("choices"))  # type: ignore[union-attr, index]
         return [d[key] for d in deltas if key in d]
 
     @property
     def finish_reasons(self) -> list[object]:
-        return [
-            c["choices"][0].get("finish_reason")
-            for c in self.chunks
-            if c.get("choices")
-        ]  # type: ignore[index, union-attr]
+        return [c["choices"][0].get("finish_reason") for c in self.chunks if c.get("choices")]  # type: ignore[index, union-attr]
 
 
 class LiveBridge:
     """Изолированный живой мост: старт, запросы, остановка и проверка утечек."""
 
-    def __init__(
-        self,
-        root: Path,
-        scenario: str,
-        flags: dict[str, object],
-        extra_env: dict[str, str] | None = None,
-    ) -> None:
+    def __init__(self, root: Path, scenario: str, flags: dict[str, object], extra_env: dict[str, str] | None = None) -> None:
         self.root, self.scenario, self.flags = root, scenario, flags
         self.extra_env = extra_env or {}
         self.port = free_port()
@@ -114,31 +88,19 @@ class LiveBridge:
     def _prepare(self) -> dict[str, str]:
         skip = shutil.ignore_patterns("__pycache__", "workspace", "*.pyc")
         shutil.copytree(REPO / "core", self.repo / "core", ignore=skip)
-        shutil.copytree(
-            REPO / "bridges" / "agy-bridge",
-            self.repo / "bridges" / "agy-bridge",
-            ignore=skip,
-        )
-        shutil.copytree(
-            REPO / "runtime_state", self.repo / "runtime_state", ignore=skip
-        )
+        shutil.copytree(REPO / "bridges" / "agy-bridge", self.repo / "bridges" / "agy-bridge", ignore=skip)
+        shutil.copytree(REPO / "runtime_state", self.repo / "runtime_state", ignore=skip)
         home = self.root / "home"
         home.mkdir()
-        (self.root / "dynamic_config.json").write_text(
-            json.dumps(self.flags), encoding="utf-8"
-        )
+        (self.root / "dynamic_config.json").write_text(json.dumps(self.flags), encoding="utf-8")
         launcher = self.root / "launcher.sh"
         stub = REPO / "tests" / "agy_stub_agent.py"
-        launcher.write_text(
-            f'#!/bin/sh\nexec "{sys.executable}" "{stub}" "$@"\n', encoding="utf-8"
-        )
+        launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{stub}" "$@"\n', encoding="utf-8")
         launcher.chmod(0o755)
         return self._env(home, launcher)
 
     def _env(self, home: Path, launcher: Path) -> dict[str, str]:
-        env = {
-            k: v for k, v in os.environ.items() if not k.startswith(("BRIDGE_", "AGY_"))
-        }
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("BRIDGE_", "AGY_"))}
         env.update(
             HOME=str(home), AGY_BRIDGE_KEY=API_KEY, AGY_BRIDGE_PORT=str(self.port), AGY_LAUNCHER=str(launcher),
             AGY_BRIDGE_CLEAN_HOME=str(self.root / "agy-home"), AGY_STUB_SCENARIO=self.scenario,
@@ -156,14 +118,7 @@ class LiveBridge:
         env = self._prepare()
         server = self.repo / "bridges" / "agy-bridge" / "server.py"
         with self.log_path.open("wb") as log:
-            self.proc = subprocess.Popen(
-                [sys.executable, str(server)],
-                env=env,
-                cwd=self.root,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )  # noqa: S603
+            self.proc = subprocess.Popen([sys.executable, str(server)], env=env, cwd=self.root, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)  # noqa: S603
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
@@ -176,11 +131,7 @@ class LiveBridge:
         raise RuntimeError("bridge did not become healthy:\n" + self.log_text())
 
     def log_text(self) -> str:
-        return (
-            self.log_path.read_text(encoding="utf-8", errors="replace")
-            if self.log_path.exists()
-            else ""
-        )
+        return self.log_path.read_text(encoding="utf-8", errors="replace") if self.log_path.exists() else ""
 
     def get(self, path: str) -> tuple[int, dict[str, object]]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
@@ -198,19 +149,12 @@ class LiveBridge:
         chat_id: str = "",
         extra_headers: dict[str, str] | None = None,
     ) -> ChatResult:
-        body = {
-            "model": MODEL,
-            "stream": True,
-            "messages": [{"role": "user", "content": "hi"}],
-        }
+        body = {"model": MODEL, "stream": True, "messages": [{"role": "user", "content": "hi"}]}
         if tools:
             body["tools"] = list(TOOLS)
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout_s)
         try:
-            headers = {
-                "Authorization": f"Bearer {API_KEY}",
-                "Content-Type": "application/json",
-            }
+            headers = {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"}
             if chat_id:
                 headers["X-DSH-Chat-Id"] = chat_id
             if extra_headers:
@@ -220,9 +164,7 @@ class LiveBridge:
             raw = resp.read().decode("utf-8", errors="replace")
         finally:
             conn.close()
-        chunks = [
-            json.loads(ln[6:]) for ln in raw.splitlines() if ln.startswith("data: {")
-        ]
+        chunks = [json.loads(ln[6:]) for ln in raw.splitlines() if ln.startswith("data: {")]
         return ChatResult(resp.status, raw, chunks)
 
     def spawn_count(self) -> int:
@@ -235,15 +177,9 @@ class LiveBridge:
         return self.leaks == {"orphan_pids": 0, "listeners": 0}
 
     def _orphans(self) -> int:
-        out = subprocess.run(
-            ["ps", "-axo", "pid=,command="], capture_output=True, text=True, check=False
-        ).stdout  # noqa: S603, S607
+        out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, check=False).stdout  # noqa: S603, S607
         token = str(self.root)
-        return sum(
-            1
-            for ln in out.splitlines()
-            if token in ln and str(os.getpid()) != ln.split()[0]
-        )
+        return sum(1 for ln in out.splitlines() if token in ln and str(os.getpid()) != ln.split()[0])
 
     def _listeners(self) -> int:
         with socket.socket() as probe:
@@ -281,12 +217,7 @@ ALL_OFF = dict.fromkeys(FLAG_NAMES, False)
 
 
 @contextlib.contextmanager
-def running(
-    root: Path,
-    scenario: str,
-    flags: dict[str, object],
-    extra_env: dict[str, str] | None = None,
-) -> Iterator[LiveBridge]:
+def running(root: Path, scenario: str, flags: dict[str, object], extra_env: dict[str, str] | None = None) -> Iterator[LiveBridge]:
     """Поднять изолированный мост; в `finally` — SIGTERM→SIGKILL по PGID и проверка утечек."""
     bridge = LiveBridge(root, scenario, flags, extra_env)
     bridge.leaks = {"orphan_pids": -1, "listeners": -1}

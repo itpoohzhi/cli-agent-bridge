@@ -1,5 +1,4 @@
 """Проекция метаданных транспортных отказов с ограничением доверия и размера."""
-
 from __future__ import annotations
 
 import json
@@ -110,10 +109,7 @@ def _fit_wire_message(message: str, error_type: str, error_code: str) -> str:
     while lo <= hi:
         mid = (lo + hi) // 2
         candidate = f"{message[:mid]}…"
-        if (
-            _wire_size(candidate, error_type, error_code)
-            <= MAX_REFUSAL_ERROR_WIRE_BYTES
-        ):
+        if _wire_size(candidate, error_type, error_code) <= MAX_REFUSAL_ERROR_WIRE_BYTES:
             best = candidate
             lo = mid + 1
         else:
@@ -143,9 +139,7 @@ def _precommit_proven(node: Mapping[str, Any], *, local_trusted: bool) -> bool:
     )
 
 
-def extract_refusal_error_view(
-    error: object, *, local_trusted: bool = False
-) -> RefusalErrorView:
+def extract_refusal_error_view(error: object, *, local_trusted: bool = False) -> RefusalErrorView:
     """Извлекает wire-метаданные; только владелец транспорта помечает локальный источник."""
     node = _body(error)
     raw_headers = getattr(error, "response_headers", ()) or ()
@@ -154,24 +148,20 @@ def extract_refusal_error_view(
     retry = _seconds(headers.get("retry-after"))
     if retry is None:
         retry = _seconds(node.get("retry_after_s"))
-    raw_code: object = (
-        getattr(error, "error_code", "") or node.get("code") or node.get("type") or ""
-    )
+    raw_code: object = getattr(error, "error_code", "") or node.get("code") or node.get("type") or ""
     raw_type: object = getattr(error, "error_type", "") or node.get("type") or ""
     raw_message: object = node.get("message") or ""
     error_code = _truncate_utf8(_clean_text(raw_code), MAX_REFUSAL_FIELD_BYTES)
     error_type = _truncate_utf8(_clean_text(raw_type), MAX_REFUSAL_FIELD_BYTES)
     error_message = _fit_wire_message(_clean_text(raw_message), error_type, error_code)
-    local_trusted_resolved = (
-        local_trusted or getattr(error, "local_trusted", False) is True
-    )
+    resolved_trusted = local_trusted or getattr(error, "local_trusted", False) is True
     return RefusalErrorView(
         int(getattr(error, "status_code", 0) or 0),
         error_code,
         error_message,
         headers.get("x-bridge-error-scope", "").strip().lower(),
         retry,
-        local_trusted_resolved,
+        resolved_trusted,
         error_type,
-        _precommit_proven(node, local_trusted=local_trusted_resolved),
+        _precommit_proven(node, local_trusted=resolved_trusted),
     )
