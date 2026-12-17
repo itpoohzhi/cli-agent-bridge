@@ -16,17 +16,19 @@ import argparse
 import json
 import sys
 import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import cast
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core.backend_adapter import build_catalog  # noqa: E402
+from core import backend_adapter  # noqa: E402
 from core.catalog_promote import write_compiled_state  # noqa: E402
+from core.compile_model_records import CompileResult  # noqa: E402
 from core.fleet_compiler import (  # noqa: E402
     CompileError,
-    CompileResult,
     canonical_json,
     compile_from_disk,
     default_kinds,
@@ -37,48 +39,67 @@ from core.fleet_explain import explain_model  # noqa: E402
 from core.model_lifecycle import LifecycleError, LifecycleRegistry  # noqa: E402
 from core.param_adapter import resolve_state_dir  # noqa: E402
 from core.provider_manifest import load_manifests  # noqa: E402
+from core.retirement_contract import (  # noqa: E402
+    RETIRED_PROVIDER_IDS,
+    is_retired_provider,
+)
 
 REGISTRY_FILE = "model-lifecycle.json"
 FLEET_FILE = "fleet.compiled.json"
 SIDECAR_FILE = "catalog.lock.json"
 
 
-def _normalized(data: dict) -> dict:
+class _CliArgs(argparse.Namespace):
+    check: bool = False
+    write: bool = False
+    explain: str | None = None
+    providers_dir: Path | None = None
+    fleet_meta: Path | None = None
+    state_dir: Path | None = None
+    output: Path | None = None
+    sidecar: Path | None = None
+    reference: Path = ROOT / "fleet.json"
+    now: str | None = None
+
+
+def _normalized(data: Mapping[str, object]) -> dict[str, object]:
     """Нормализованный каталог без порядка (для сверки эквивалентности)."""
-    catalog = build_catalog(data, default_kinds(), constraints_enabled=True)
-    catalog.pop("order", None)
-    catalog.pop("backend_order", None)
-    catalog.pop("rejected", None)
+    build: Callable[..., dict[str, object]] = backend_adapter.build_catalog  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+    catalog = build(data, default_kinds(), constraints_enabled=True)
+    _ = catalog.pop("order", None)
+    _ = catalog.pop("backend_order", None)
+    _ = catalog.pop("rejected", None)
     return catalog
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    doc = (__doc__ or "").splitlines()
+    parser = argparse.ArgumentParser(description=doc[0] if doc else None)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--check", action="store_true", help="скомпилировать и сверить")
-    mode.add_argument("--write", action="store_true", help="записать fleet и сайдкар")
-    mode.add_argument("--explain", metavar="MODEL_ID", default=None, help="JSON: primary/alternates модели")
-    parser.add_argument("--providers-dir", type=Path, default=None)
-    parser.add_argument("--fleet-meta", type=Path, default=None, help="_fleet.yaml")
-    parser.add_argument(
+    _ = mode.add_argument("--check", action="store_true", help="скомпилировать и сверить")
+    _ = mode.add_argument("--write", action="store_true", help="записать fleet и сайдкар")
+    _ = mode.add_argument("--explain", metavar="MODEL_ID", default=None, help="JSON: primary/alternates модели")
+    _ = parser.add_argument("--providers-dir", type=Path, default=None)
+    _ = parser.add_argument("--fleet-meta", type=Path, default=None, help="_fleet.yaml")
+    _ = parser.add_argument(
         "--state-dir",
         type=Path,
         default=None,
         help="каталог состояния (переопределяет BRIDGE_STATE_DIR)",
     )
-    parser.add_argument(
+    _ = parser.add_argument(
         "--output", type=Path, default=None, help="путь fleet.compiled.json"
     )
-    parser.add_argument(
+    _ = parser.add_argument(
         "--sidecar", type=Path, default=None, help="путь catalog.lock.json"
     )
-    parser.add_argument(
+    _ = parser.add_argument(
         "--reference",
         type=Path,
         default=ROOT / "fleet.json",
         help="эталон для --check (дефолт <repo>/fleet.json)",
     )
-    parser.add_argument(
+    _ = parser.add_argument(
         "--now", default=None, help="метка compiled_at (для детерминизма)"
     )
     return parser
@@ -97,8 +118,17 @@ def _report_rejections(result: CompileResult) -> None:
         print(f"warning: {warning}", file=sys.stderr)
 
 
-def _compile_state(args: argparse.Namespace, state: Path) -> CompileResult | int:
+def _compile_state(args: _CliArgs, state: Path) -> CompileResult | int:
     """Реестр + компиляция манифестов; сбой — код 1."""
+    loaded = load_manifests(args.providers_dir, default_kinds())
+    for manifest in loaded.manifests:
+        if manifest.enabled is True and is_retired_provider(manifest.provider_id):
+            retired = ",".join(sorted(RETIRED_PROVIDER_IDS))
+            print(
+                f"FAIL: retired_provider_enabled provider={manifest.provider_id} retired_provider_ids={retired}",
+                file=sys.stderr,
+            )
+            return 1
     registry_path = state / REGISTRY_FILE
     try:
         registry = (
@@ -129,18 +159,18 @@ def _compile_state(args: argparse.Namespace, state: Path) -> CompileResult | int
     return result
 
 
-def _explain(args: argparse.Namespace, result: CompileResult) -> int:
+def _explain(args: _CliArgs, result: CompileResult, model_id: str) -> int:
     """`--explain`: JSON выбора провайдера; неизвестная модель — код 1."""
     manifests = load_manifests(args.providers_dir, default_kinds()).manifests
-    entry = explain_model(result.sidecar, manifests, args.explain)
+    entry = explain_model(result.sidecar, manifests, model_id)
     if entry is None:
-        print(f"FAIL: model_unknown model={args.explain}", file=sys.stderr)
+        print(f"FAIL: model_unknown model={model_id}", file=sys.stderr)
         return 1
     print(json.dumps(entry.to_document(), sort_keys=True, indent=2, ensure_ascii=False))
     return 0
 
 
-def _check(args: argparse.Namespace, output: Path, result: CompileResult) -> int:
+def _check(args: _CliArgs, output: Path, result: CompileResult) -> int:
     """`--check`: сверка с `--output` либо с эталоном `--reference`."""
     fleet_bytes = render_fleet_json(result.fleet)
     if args.output is not None and output.is_file():
@@ -152,7 +182,10 @@ def _check(args: argparse.Namespace, output: Path, result: CompileResult) -> int
     reference = args.reference
     if reference.is_file():
         try:
-            expected = _normalized(json.loads(reference.read_text(encoding="utf-8")))
+            raw_ref = cast(object, json.loads(reference.read_text(encoding="utf-8")))
+            if not isinstance(raw_ref, dict):
+                raise ValueError("reference must be a JSON object")
+            expected = _normalized(cast(Mapping[str, object], raw_ref))
         except Exception as exc:  # noqa: BLE001 - диагностика эталона
             print(f"FAIL: reference_unreadable: {exc}", file=sys.stderr)
             return 1
@@ -166,7 +199,7 @@ def _check(args: argparse.Namespace, output: Path, result: CompileResult) -> int
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    args = _parser().parse_args(argv, namespace=_CliArgs())
     state = args.state_dir or resolve_state_dir()
     output = args.output or state / FLEET_FILE
     sidecar_path = args.sidecar or state / SIDECAR_FILE
@@ -174,10 +207,13 @@ def main(argv: list[str] | None = None) -> int:
     if isinstance(result, int):
         return result
     if args.explain is not None:
-        return _explain(args, result)
+        return _explain(args, result, args.explain)
     if args.write:
         write_compiled_state(result, output, sidecar_path)
-        print(f"OK: wrote {output} and {sidecar_path} models={len(result.fleet['models'])}")
+        fleet_view: Mapping[str, object] = result.fleet
+        models_obj = fleet_view.get("models")
+        model_count = len(cast(list[object], models_obj)) if isinstance(models_obj, list) else 0
+        print(f"OK: wrote {output} and {sidecar_path} models={model_count}")
         return 0
     return _check(args, output, result)
 
