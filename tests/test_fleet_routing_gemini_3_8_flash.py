@@ -1,49 +1,37 @@
-"""L2: маршрутизация gemini-3.8-flash в agy, явный AGY-слот и согласованность с providers.d."""
-
+"""Flash follows the droid-off runtime contract; retired AGY IDs stay absent."""
 from __future__ import annotations
-
 import json
 from pathlib import Path
-
 import pytest
-
+from core.catalog_flags import apply_droid_catalog_gate
 from core.passthrough_autonomy import resolve_target_model
-
 ROOT = Path(__file__).resolve().parents[1]
 EFFORTS = ("low", "medium", "high")
 
+def _fleet():
+    raw = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
+    return apply_droid_catalog_gate(raw, enabled=False)
 
-def _fleet() -> dict:
-    return json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
-
-
-def _model(model_id: str) -> dict:
-    return next(m for m in _fleet()["models"] if m["id"] == model_id)
-
-
-def test_base_model_routes_to_agy_with_upstream() -> None:
-    model = _model("gemini-3.8-flash")
+def test_base_model_routes_to_agy_with_upstream():
+    model = next(m for m in _fleet()["models"] if m["id"] == "gemini-3.8-flash")
     assert model["backend"] == "agy"
     assert resolve_target_model(model, "gemini-3.8-flash") == "gemini-3.8-flash"
 
-
 @pytest.mark.parametrize("effort", EFFORTS)
-def test_effort_aliases_route_to_agy(effort: str) -> None:
-    alias = _fleet()["aliases"][f"gemini-3.8-flash-{effort}"]
-    assert alias == {"backend_id": "gemini-3.8-flash", "backend": "agy", "effort": effort}
+def test_legacy_aliases_stay_absent_and_droid_aliases_keep_owner(effort):
+    # droid_off changes only the base route; it does not invent legacy aliases.
+    aliases = _fleet()["aliases"]
+    assert f"gemini-3.8-flash-{effort}" not in aliases
+    assert aliases[f"gemini-3.8-flash-droid-{effort}"] == {
+        "backend_id": "gemini-3.8-flash-droid", "backend": "droid", "effort": effort}
 
+def test_explicit_agy_slot_is_retired():
+    fleet = _fleet()
+    assert "gemini-3.8-flash-agy" not in {m["id"] for m in fleet["models"]}
+    assert not any(a.startswith("gemini-3.8-flash-agy") for a in fleet["aliases"])
 
-def test_explicit_agy_slot_is_kept_and_rewrites_to_upstream_model() -> None:
-    model = _model("gemini-3.8-flash-agy")
-    assert model["backend"] == "agy"
-    assert model["upstream_model"] == "gemini-3.8-flash"
-    assert resolve_target_model(model, "gemini-3.8-flash-agy") == "gemini-3.8-flash"
-    for effort in EFFORTS:
-        alias = _fleet()["aliases"][f"gemini-3.8-flash-agy-{effort}"]
-        assert alias == {"backend_id": "gemini-3.8-flash-agy", "backend": "agy", "effort": effort}
-
-
-def test_catalog_lock_primary_providers() -> None:
-    lock = json.loads((ROOT / "catalog.lock.json").read_text(encoding="utf-8"))["models"]
-    assert lock["gemini-3.8-flash"]["provider"] == "agy"
-    assert lock["gemini-3.8-flash-agy"]["provider"] == "agy"
+def test_catalog_lock_primary_providers():
+    models = json.loads((ROOT / "catalog.lock.json").read_text(encoding="utf-8"))["models"]
+    # The compiled catalog records the raw owner; runtime applies droid_off.
+    assert models["gemini-3.8-flash"]["provider"] == "droid"
+    assert "gemini-3.8-flash-agy" not in models

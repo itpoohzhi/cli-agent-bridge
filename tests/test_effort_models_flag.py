@@ -22,7 +22,7 @@ from core.effort_policy import (  # noqa: E402
 
 route = importlib.import_module("test_passthrough_routing").route
 LEGACY = ["low", "medium", "high"]
-ALIASES = ("gpt-6.1-terra-low", "gpt-6.1-terra-max")
+ALIASES = ("gemini-4-carbon-low", "gemini-4-carbon-max")
 FLAG = "BRIDGE_EFFORT_CATALOG_ENABLED"
 
 
@@ -64,8 +64,8 @@ def test_models_list_reports_catalog_efforts_when_flag_on(
     flag_env.setenv(FLAG, "1")
     cards = _cards()
     assert cards["muse-spark-1.3"]["supported_reasoning_efforts"] == ["max"]
-    assert cards["gpt-6.1-terra-low"]["supported_reasoning_efforts"] == ["low"]
-    assert cards["gpt-6.1-terra-max"]["default_reasoning_effort"] == "high"
+    assert cards["gemini-4-carbon-low"]["supported_reasoning_efforts"] == ["low"]
+    assert cards["gemini-4-carbon-max"]["default_reasoning_effort"] == "high"
 
 
 def test_model_without_catalog_efforts_keeps_legacy_advertisement(
@@ -109,10 +109,10 @@ def test_route_alias_call_clamps_explicit_effort_to_alias(
     route: Any, flag_env: pytest.MonkeyPatch
 ) -> None:
     flag_env.setenv(FLAG, "1")
-    handler, _ = route({"model": "gpt-6.1-terra-low", "reasoning_effort": "high"})
+    handler, _ = route({"model": "gemini-4-carbon-low", "reasoning_effort": "high"})
     assert _sent_request(handler)["reasoning_effort"] == "low"
     flag_env.delenv(FLAG, raising=False)
-    handler, _ = route({"model": "gpt-6.1-terra-low", "reasoning_effort": "high"})
+    handler, _ = route({"model": "gemini-4-carbon-low", "reasoning_effort": "high"})
     assert _sent_request(handler)["reasoning_effort"] == "high"
 
 
@@ -134,8 +134,8 @@ def test_effort_specs_are_cached_until_catalog_or_aliases_change(flag_env: pytes
 
 DROID_FLAG = "BRIDGE_DROID_CATALOG_ENABLED"
 HAIKU = "claude-haiku-5-5"
-# AD-005: droid_off не затирает haiku — kill-switch droid оставляет [low, medium, high]/low в обоих состояниях.
-HAIKU_BY_DROID = {True: (["low", "medium", "high"], "low"), False: (["low", "medium", "high"], "low")}
+# The droid gate leaves Haiku's current [off, low, medium, high]/low ladder intact.
+HAIKU_BY_DROID = {True: (["off", "low", "medium", "high"], "low"), False: (["off", "low", "medium", "high"], "low")}
 
 
 def _haiku_card() -> tuple[list[str], str]:
@@ -168,7 +168,7 @@ def test_route_does_not_build_effort_spec_when_flag_off(
 ) -> None:
     flag_env.delenv(FLAG, raising=False)
     flag_env.setattr(ModelEffortSpec, "from_catalog_entry", _fail_spec)
-    handler, _ = route({"model": "gpt-6.1-terra-low", "reasoning_effort": "high"})
+    handler, _ = route({"model": "gemini-4-carbon-low", "reasoning_effort": "high"})
     assert _sent_request(handler)["reasoning_effort"] == "high"
 
 

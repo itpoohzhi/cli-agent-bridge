@@ -29,7 +29,7 @@ FLEET_MODELS = [
     _model("claude-opus-5-5", "claude-p-bridge"),
     _model("claude-sonnet-5-5", "claude-p-bridge"),
     _model("gpt-6.1-sol", "openai-codex", 400000),
-    _model("gemini-4-argon", "agy-bridge", 1000000),
+    _model("gemini-4-neon", "agy-bridge", 1000000),
     _model("deepseek-v4.1-flash", "neuralwatt", 1048560),
     _model("deepseek-v4.1-flash-free", "opencode-zen-bridge", 128000),
 ]
@@ -160,11 +160,11 @@ def test_full_fleet_and_metadata_without_scope(port):
     assert "claude-opus-5-5" in ids
     assert "claude-sonnet-5-5" in ids
     assert "gpt-6.1-sol" in ids
-    assert "gemini-4-argon" in ids
+    assert "gemini-4-neon" in ids
     opus = next(m for m in data["data"] if m["id"] == "claude-opus-5-5")
     assert opus["context_window"] == opus["context_length"] == 200000
     assert opus["max_output_tokens"] == 128000
-    assert opus["modalities"] == ["text"]
+    assert opus["modalities"] == ["text", "image"]
     assert opus["supports_thinking"] is True
     assert opus["supported_reasoning_efforts"] == ["low", "medium", "high"]
     assert opus["default_reasoning_effort"] == "high"
