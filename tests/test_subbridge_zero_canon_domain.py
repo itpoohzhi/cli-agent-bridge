@@ -129,9 +129,10 @@ def test_filter_opencode_config_forces_ask_permission() -> None:
     assert zc.filter_opencode_config({}) == {"permission": {"*": "ask"}}
 
 
-def test_router_default_flag_off_never_routes_to_bridge() -> None:
-    assert decide_zero_canon_route("zero-canon", "claude-stream-json", {}).kind == KIND_EPHEMERAL
-    standard = decide_zero_canon_route("standard", "claude-stream-json", {})
+def test_router_default_flag_off_never_routes_to_bridge(tmp_path) -> None:
+    env = {"BRIDGE_DYNAMIC_CONFIG_PATH": str(tmp_path / "missing.json")}
+    assert decide_zero_canon_route("zero-canon", "claude-stream-json", env).kind == KIND_EPHEMERAL
+    standard = decide_zero_canon_route("standard", "claude-stream-json", env)
     assert (standard.kind, standard.is_ephemeral) == (KIND_RESIDENT, False)
 
 
