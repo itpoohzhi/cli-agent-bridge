@@ -1,10 +1,14 @@
 # Ratchet refresh, 2026-12-17
 
-Measured against commit `f97966c8a6ddb917a9852b365965a619f1f5ebf6`.
-This change updates tests and their snapshots only; production behavior is unchanged.
+Measured against intermediate commit `f97966c8a6ddb917a9852b365965a619f1f5ebf6`.
+This document records refreshed architectural snapshots alongside production and
+test changes in the full-suite repair branch; the production deltas are enumerated
+in the acceptance package (EOF-retry/reopen gating, idle reader cleanup, deferred
+passthrough auth, AGY JSONL tail, fleet image-proof classification and QA terminal
+oracles). The measured ceilings were refreshed to current values; no global
+function, complexity, parameter, module-size or dependency cap was loosened.
 Counts use `len(source.splitlines())`, except the existing newline-count guards
 (P13 and demand standby), which retain their original measurement method.
-No global function, complexity, parameter, or module-size cap is increased.
 
 ## Immutable snapshots
 
@@ -77,6 +81,8 @@ The concrete OpenAI model exists without a bare alias; effort aliases remain tes
 The dependency guard allows exactly the existing `duckdb>=1.0.0` exception and
 continues requiring exact pins for all other dependencies.
 
-QA/mutation tests were checked without edits. They retain failures in replay/canary
-contracts, stale mutation fragments and the Codex baseline copy. Logs and JUnit
-results are in the assigned run directory; these failures are outside this repair.
+QA/mutation contracts were aligned later in this branch: replay terminal reasons,
+stale mutation fragments and the Codex baseline copy were repaired. Final evidence
+(turn-resilience 16/16 critical mutants, canary 5/5, QA blocking contracts and the
+four-shard full pytest run on the accepted candidate) is attached to the Council
+acceptance package in the run directory.
