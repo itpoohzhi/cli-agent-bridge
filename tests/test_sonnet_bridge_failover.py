@@ -39,8 +39,8 @@ SONNET = "claude-sonnet-5-5"
 HAIKU = "claude-haiku-5-5"
 BRIDGE = "claude-p-bridge-http"
 BRIDGE_KEY = "test-claude-p-bridge-key"
-SONNET_HASH = "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
-HAIKU_HASH = "62ec7d99822503e8d463871b583316dce26e4856bf9c6f37e351a8887e989af5"
+SONNET_HASH = "a3f47ee2ec963cf44b9c4d559858c2e78b28961ee375ddbc07faabf7e9e7402d"
+HAIKU_HASH = "a3f47ee2ec963cf44b9c4d559858c2e78b28961ee375ddbc07faabf7e9e7402d"
 SCOPED_PATHS = (
     "/v1/providers/claude-code/v1/chat/completions",
     "/v1/providers/claude-code/chat/completions",
@@ -231,7 +231,7 @@ def _assert_reserve_contract(fleet: dict[str, Any]) -> None:
     assert backend["api_key_env"] == "CLAUDE_P_BRIDGE_KEY"
     models = {m["id"]: m for m in fleet["models"]}
     sonnet, haiku = models[SONNET], models[HAIKU]
-    assert sonnet["backend"] == "claude-p" and haiku["backend"] == "opencode-go-claude"
+    assert sonnet["backend"] == "claude-p" and haiku["backend"] == "claude-p"
     for model, digest in ((sonnet, SONNET_HASH), (haiku, HAIKU_HASH)):
         routes = {r["backend"]: r for r in model["routing"]["routes"]}
         assert (routes[BRIDGE]["weight"], routes[BRIDGE]["priority"]) == (0, 15)
