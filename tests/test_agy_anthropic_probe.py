@@ -214,7 +214,7 @@ class StreamingRunnerSafetyTests(unittest.TestCase):
             )
             with mock.patch.dict(os.environ, {"AGY_BIN": script}):
                 with self.assertRaises(TimeoutError):
-                    default_agy_models_runner(timeout_s=0.35, max_output_bytes=65536)
+                    default_agy_models_runner(timeout_s=2.0, max_output_bytes=65536)
             self.assertTrue(pid_file.exists())
             child_pid = int(pid_file.read_text(encoding="utf-8").strip())
             time.sleep(0.1)
