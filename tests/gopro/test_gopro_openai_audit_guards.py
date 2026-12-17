@@ -221,7 +221,9 @@ def test_tool_argument_continuation() -> None:
 def test_canonical_aliases_and_topology() -> None:
     fleet = mapping(cast("object", json.loads((ROOT / "fleet.json").read_text())))
     aliases = mapping(fleet["aliases"])
-    for suffix, effort in (("", "high"), ("-off", "off"), ("-high", "high")):
+    assert MODEL + "-openai" not in aliases
+    assert any(mapping(item).get("id") == MODEL + "-openai" for item in cast("list[object]", fleet["models"]))
+    for suffix, effort in (("-off", "off"), ("-high", "high")):
         assert aliases[MODEL + "-openai" + suffix] == {"backend_id": MODEL, "backend": BACKEND, "effort": effort}
     assert "gigachat-corp-openai" not in mapping(fleet["backends"])
     assert BRIDGE_TELEMETRY_BACKEND_TOPOLOGY[BACKEND] == (HOST, "direct")

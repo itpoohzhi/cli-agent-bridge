@@ -42,11 +42,15 @@ def _runner(monkeypatch, config, clock):
     handler = NS(_log_done=lambda _m, out, _t, _tag: logs.append(dict(out)))
     session = NS(
         handler=handler,
+        hooks=(lambda _name: False, lambda _message: None),
         config=config,
         ctx={"conversation_id": "01234567", "model": "m", "tag": "test"},
         ledger=p.MidstreamStepLedger(),
         buffer=p.UncommittedTurnBuffer(),
         disconnected=False,
+        b05_skipped_chars=0,
+        b05_flushed_tail_chars=0,
+        tool_turn=None,
         coordinator=NS(await_headers_or_flush=lambda _ready: None),
         stream_text=lambda _value: True,
         stream_reasoning=lambda _value: True,

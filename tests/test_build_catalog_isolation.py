@@ -61,15 +61,15 @@ def test_one_broken_model_isolated_n_minus_1() -> None:
         (lambda m: m.update(input="text"), "status_inconsistent"),
         (lambda m: m.update(context_window="abc"), "context_window_invalid"),
         (
-            lambda m: m["images"].update(status="probe", method="workspace-read"),
+            lambda m: m["images"].update(status="probe", method=None),
             "status_inconsistent",
         ),
     ],
 )
 def test_model_defect_classes_rejected_in_isolate(mutation: Any, reason: str) -> None:
     data = raw_fleet()
-    mutation(model(data, "gemini-4-argon"))
-    assert build(data, "isolate")["rejected"] == {"gemini-4-argon": reason}
+    mutation(model(data, "gemini-4-neon"))
+    assert build(data, "isolate")["rejected"] == {"gemini-4-neon": reason}
     with pytest.raises(FleetViolation) as exc:
         build(data, "strict")
     assert exc.value.reason == reason
@@ -86,17 +86,18 @@ def test_non_dict_model_item_is_rejected_by_index() -> None:
 
 def test_broken_non_required_backend_rejects_its_models() -> None:
     data = raw_fleet()
-    data["default_model"] = "gemini-4-argon"
-    data["backends"]["muse"].pop("technical_ref")
+    data["default_model"] = "gemini-4-neon"
+    # У stdio_resident pin необязателен; присутствующий pin должен быть валидным.
+    data["backends"]["muse"]["technical_ref"].pop("binary_sha256")
     isolated = build(data, "isolate")
     muse_models = {m["id"] for m in data["models"] if m["backend"] == "muse"}
     assert set(isolated["rejected"]) == muse_models
-    assert set(isolated["rejected"].values()) == {"backend_technical_ref_missing"}
+    assert set(isolated["rejected"].values()) == {"backend_technical_ref_incomplete"}
     assert "muse" not in isolated["backends"]
     assert not muse_models & set(isolated["models"])
     with pytest.raises(FleetViolation) as exc:
         build(data, "strict")
-    assert exc.value.reason == "backend_technical_ref_missing"
+    assert exc.value.reason == "backend_technical_ref_incomplete"
 
 
 def test_broken_required_backend_is_fatal_even_in_isolate() -> None:
@@ -124,12 +125,12 @@ def test_env_model_invalid_is_fatal_in_isolate() -> None:
 
 def test_duplicate_id_keeps_first_in_isolate() -> None:
     data = raw_fleet()
-    duplicate = copy.deepcopy(model(data, "gemini-4-argon"))
+    duplicate = copy.deepcopy(model(data, "gemini-4-neon"))
     duplicate["name"] = "second"
     data["models"].append(duplicate)
     isolated = build(data, "isolate")
-    assert isolated["rejected"] == {"gemini-4-argon": "duplicate_id"}
-    assert isolated["models"]["gemini-4-argon"]["name"] != "second"
+    assert isolated["rejected"] == {"gemini-4-neon": "duplicate_id"}
+    assert isolated["models"]["gemini-4-neon"]["name"] != "second"
     with pytest.raises(FleetViolation) as exc:
         build(data, "strict")
     assert exc.value.reason == "duplicate_id"

@@ -152,6 +152,7 @@ class HubCase(BridgeCase):
 
         def mutate(data):
             muse = data["backends"]["muse"]
+            muse["kind"] = "muse"  # FakeMuse emulates the legacy exec wire protocol.
             muse["enabled"] = (
                 True  # только изолированный HTTP-стенд с fake, не mainline
             )

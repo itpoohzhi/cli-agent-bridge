@@ -45,6 +45,9 @@ def test_emit_record_hook_feeds_tracker(monkeypatch: pytest.MonkeyPatch, tmp_pat
     tail = server._TranscriptTail.__new__(server._TranscriptTail)  # pyright: ignore[reportPrivateUsage]
     tail.base_idx = 0
     tail._in_rewrite = False  # pyright: ignore[reportPrivateUsage]
+    tail.last_step_idx = None
+    tail._activity_records = {}  # pyright: ignore[reportPrivateUsage]
+    tail._note_activity = lambda: None  # type: ignore[method-assign]
     seen: list[tuple[int | None, str]] = []
     tail.note_error_record = lambda rtype, rec, idx: None  # type: ignore[method-assign]
     tail._emit_planner_record = lambda rec, idx: seen.append((idx, str(rec.get("content", ""))[:10]))  # type: ignore[method-assign]

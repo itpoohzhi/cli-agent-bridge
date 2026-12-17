@@ -15,6 +15,7 @@ from adapters.passthrough_adapter import (
     sanitize_choice_calls,
 )
 from core.tool_emulation import LiveParserError
+from core.tool_mode import ToolMode, ToollessTagPolicy, build_mode_spec
 from tests.unit._passthrough_tool_branches import (
     EMULATE_SPEC,
     FORBID_SPEC,
@@ -157,8 +158,9 @@ def test_off_text_orphan_reasoning_close_never_raises() -> None:
     assert result.get("content", "") + tail.get("content", "") == source
 
 
-def test_forbid_stays_fail_closed_on_unclosed_reasoning_tag() -> None:
-    text = _ResponseText(FORBID_SPEC, None, True)
+def test_forbid_error_stays_fail_closed_on_unclosed_reasoning_tag() -> None:
+    spec = build_mode_spec(ToolMode.FORBID, ToollessTagPolicy.ERROR)
+    text = _ResponseText(spec, None, True)
     text.feed({"content": THINK_OPEN + "plan"})
     with pytest.raises(LiveParserError, match="unclosed reasoning tag"):
         text.finish()
@@ -229,3 +231,10 @@ def test_stream_error_info_prefers_code_then_type_then_default(
     error: Any, expected: tuple[str, str]
 ) -> None:
     assert _stream_error_info(error) == expected
+
+
+def test_forbid_text_unclosed_reasoning_tag_never_raises() -> None:
+    text = _ResponseText(FORBID_SPEC, None, True)
+    assert text.feed({"content": THINK_OPEN + "plan"}) == {"reasoning_content": "plan"}
+    assert text.finish() == {}
+    assert text.calls == []

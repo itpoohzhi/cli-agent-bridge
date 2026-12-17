@@ -56,7 +56,7 @@ def test_flag_true_validates_and_strips_autonomy_before_upstream(
 ) -> None:
     _set_flag(monkeypatch, tmp_path, True)
     body = {
-        "model": "gpt-6.1-terra",
+        "model": "deepseek-v4.1-flash",
         "autonomy": "off",
         "extra_body": {"autonomy": "medium", "cwd": "/tmp"},
     }
@@ -82,7 +82,7 @@ def test_flag_true_validates_and_strips_autonomy_before_upstream(
 
     raw = json.dumps(body).encode()
     server.Handler._serve_passthrough(
-        passthrough_handler, adapter, raw, body, "gpt-6.1-terra"
+        passthrough_handler, adapter, raw, body, "deepseek-v4.1-flash"
     )
 
     sent = adapter.handle.call_args.kwargs

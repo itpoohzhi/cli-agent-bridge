@@ -55,6 +55,8 @@ srv = _load_srv()
 
 @pytest.fixture(autouse=True)
 def _isolate(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Path]:
+    # Legacy pruning is opt-in now that lossless delivery is the default.
+    monkeypatch.setenv("AGY_BRIDGE_LOSSLESS_ENABLED", "false")
     cfg = tmp_path / "dynamic_config.json"
     monkeypatch.setenv("AGY_BRIDGE_MAX_PROMPT_BYTES", str(_LIMIT))
     monkeypatch.setenv("AGY_BRIDGE_MAX_PROMPT_BYTES_CAP", str(_LIMIT))

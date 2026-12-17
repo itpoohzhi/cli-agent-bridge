@@ -18,7 +18,7 @@ FLEET_PATH = ROOT / "fleet.json"
 BRIDGE_FLEET_PATH = ROOT / "bridges" / "agy-bridge" / "fleet.json"
 
 CLAUDE_MODELS = ("claude-sonnet-5-5", "claude-opus-5-5")
-GEMINI_MODELS = ("gemini-3.8-flash", "gemini-4-hydrogen", "gemini-4-neon")
+GEMINI_MODELS = ("gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon")
 EXPECTED_PROVIDERS = {"claude-p", "agy"}
 EXPECTED_WEIGHTS = {"claude-p": 100, "agy": 0}
 
@@ -101,11 +101,11 @@ def test_provider_manifest_claude_overrides_are_conservative_and_dormant() -> No
         assert entry["images"]["status"] == "unsupported"
 
 
-def test_claude_p_manifest_remains_at_baseline_off_by_default() -> None:
+def test_claude_p_manifest_is_primary_by_default() -> None:
     claude_p = _load_provider(CLAUDE_P_PATH)
     assert claude_p["priority"] == 10
     routing = claude_p.get("routing") or {}
-    assert routing.get("weight") != 100
+    assert routing.get("weight") == 100
 
 
 def test_bridge_fleet_contains_all_10_conservative_5_5_cards() -> None:
@@ -162,7 +162,7 @@ def test_catalog_lock_and_fleet_invariants() -> None:
         providers = _entry_providers(models[model_id])
         assert EXPECTED_PROVIDERS <= providers
         enabled = {p for p in providers if catalog_providers[p]["enabled"]}
-        assert enabled == EXPECTED_PROVIDERS
+        assert enabled == EXPECTED_PROVIDERS | {"claude-p-bridge-http"}
     for model_id in GEMINI_MODELS:
         assert models[model_id]["provider"] == "agy"
     fleet_models = _fleet_models()
@@ -177,7 +177,7 @@ def test_catalog_lock_and_fleet_invariants() -> None:
             model_id, fleet_models[model_id]["routing"], overrides
         )
         assert resolved["legacy_backend"] == "claude-p"
-        assert _route_weights(resolved) == EXPECTED_WEIGHTS
+        assert _route_weights(resolved) == {**EXPECTED_WEIGHTS, "claude-p-bridge-http": 0}
     for model_id in GEMINI_MODELS:
         model = fleet_models[model_id]
         assert model.get("backend") == "agy"

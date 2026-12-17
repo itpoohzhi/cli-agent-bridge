@@ -37,12 +37,16 @@ from adapters.stdio_drivers.muse_env import (
     verify_binary,
 )
 from adapters.stdio_resident_adapter import StdioResidentAdapter
-from core.backend_adapter import Qualification, TurnResult
+from core.backend_adapter import Qualification
+from core.backend_routing_models import Transcript, TranscriptItem
+from core.resident_history import build_assistant_transcript_item
+from core.resident_identity import ResidentAuthError
 from core.stdio_resident.config import StdioPoolConfig
 from core.stdio_resident.process_io import ResidentProcessHandle
 from core.stdio_resident.process_reaper import is_pgid_alive, sweep_orphan_sandboxes, terminate_process_group
 from core.stdio_resident.protocol_driver import DriverCapabilities, StdioProtocolDriver
 from core.stdio_resident.rpc_drivers import create_protocol_driver
+from core.stdio_resident.resident_runtime import ResidentBridgeRuntime
 from core.stdio_resident.session_manager import SessionTurnMode, StdioSessionManager
 from core.stdio_resident.types import SlotAffinityKey
 
@@ -155,6 +159,7 @@ def _make_muse_adapter_with_mock_script(
     driver = MuseMspDriver(driver_cfg)
     adapter._driver = driver
     adapter._session_manager = StdioSessionManager(adapter._pool, driver, adapter._config)
+    adapter._runtime = ResidentBridgeRuntime(adapter._pool, driver, adapter._config)
     return adapter, driver
 
 
@@ -323,13 +328,13 @@ def test_client_env_cannot_override_path_or_http_proxy(
     assert driver_env["HTTP_PROXY"] == "http://safe-proxy:8080"
 
     seen_envs: list[Any] = []
-    orig_stream = adapter._session_manager.execute_turn_stream
+    orig_stream = adapter._runtime.execute_turn
 
     def _spy_stream(*args: Any, **kwargs: Any) -> Iterator[Any]:
         seen_envs.append(kwargs.get("env"))
         return orig_stream(*args, **kwargs)
 
-    monkeypatch.setattr(adapter._session_manager, "execute_turn_stream", _spy_stream)
+    monkeypatch.setattr(adapter._runtime, "execute_turn", _spy_stream)
     try:
         deltas = list(
             adapter.execute_chat(
@@ -854,22 +859,24 @@ def test_resolve_owner_hash_ignores_client_owner_and_requires_auth(
     )
 
     monkeypatch.setenv("BRIDGE_STDIO_RESIDENT_ENABLED", "1")
+    monkeypatch.setenv("BRIDGE_STDIO_RESIDENT_REQUIRE_AUTH", "true")
     adapter = StdioResidentAdapter(
         "muse",
         {"options": {"protocol": "msp-v1"}},
         cli_argv=[sys.executable, "-c", "pass"],
     )
     try:
-        with pytest.raises(PermissionError, match="auth_required_for_resident_pool"):
+        with pytest.raises(ResidentAuthError) as exc_info:
             list(adapter.execute_chat({"owner_hash": "spoofed", "cwd": str(tmp_path), "prompt": "hi"}))
+        assert exc_info.value.code == "auth_required"
 
-        with pytest.raises(PermissionError, match="auth_required_for_resident_pool"):
+        with pytest.raises(ResidentAuthError):
             list(adapter.execute_chat({"_auth_owner_hash": "evil", "cwd": str(tmp_path), "prompt": "hi"}))
 
-        with pytest.raises(PermissionError, match="auth_required_for_resident_pool"):
+        with pytest.raises(ResidentAuthError):
             list(adapter.execute_chat(SimpleNamespace(owner_hash="spoofed", cwd=str(tmp_path), prompt="hi")))
 
-        with pytest.raises(PermissionError, match="auth_required_for_resident_pool"):
+        with pytest.raises(ResidentAuthError):
             list(adapter.execute_chat(SimpleNamespace(_auth_owner_hash="evil", cwd=str(tmp_path), prompt="hi")))
     finally:
         adapter.shutdown(timeout_s=1.0)
@@ -890,13 +897,13 @@ def test_turn_context_cannot_override_session_id_cwd_or_delete_forbidden_dir(
 
     adapter, _ = _make_muse_adapter_with_mock_script(tmp_path, monkeypatch)
     captured_calls: list[dict[str, Any]] = []
-    orig_stream = adapter._session_manager.execute_turn_stream
+    orig_stream = adapter._runtime.execute_turn
 
     def _spy_stream(*args: Any, **kwargs: Any) -> Iterator[Any]:
         captured_calls.append({"args": args, "kwargs": kwargs})
         return orig_stream(*args, **kwargs)
 
-    monkeypatch.setattr(adapter._session_manager, "execute_turn_stream", _spy_stream)
+    monkeypatch.setattr(adapter._runtime, "execute_turn", _spy_stream)
     try:
         deltas = list(
             adapter.execute_chat(
@@ -915,11 +922,9 @@ def test_turn_context_cannot_override_session_id_cwd_or_delete_forbidden_dir(
         )
         content = "".join(d["choices"][0]["delta"].get("content", "") for d in deltas)
         assert len(captured_calls) == 1
-        call_kwargs = captured_calls[0]["kwargs"]
-        assert call_kwargs["cwd"] == str(work_dir)
-        assert call_kwargs["affinity_key"].chat_key == "legit-chat"
-        assert call_kwargs["turn_context"].get("session_id") == "legit-chat"
-        assert call_kwargs["turn_context"].get("cwd") != "/"
+        envelope, _options = captured_calls[0]["args"]
+        assert envelope.cwd_norm == str(work_dir)
+        assert "hijack" not in envelope.identity.scoped_session_id
         m = re.search(r"session=([0-9a-f-]+)", content)
         assert m is not None and is_uuid7(m.group(1))
         assert adapter._driver._last_session_id == m.group(1)
@@ -938,13 +943,13 @@ def test_execute_turn_forwards_model_effort_auth_and_keeps_missing_chat_key_ephe
 
     adapter, _ = _make_muse_adapter_with_mock_script(tmp_path, monkeypatch)
     captured_calls: list[dict[str, Any]] = []
-    orig_stream = adapter._session_manager.execute_turn_stream
+    orig_stream = adapter._runtime.execute_turn
 
     def _spy_stream(*args: Any, **kwargs: Any) -> Iterator[Any]:
         captured_calls.append({"args": args, "kwargs": kwargs})
         return orig_stream(*args, **kwargs)
 
-    monkeypatch.setattr(adapter._session_manager, "execute_turn_stream", _spy_stream)
+    monkeypatch.setattr(adapter._runtime, "execute_turn", _spy_stream)
 
     sse_events: list[tuple[str, str]] = []
     ctx = SimpleNamespace(
@@ -955,23 +960,25 @@ def test_execute_turn_forwards_model_effort_auth_and_keeps_missing_chat_key_ephe
         fwd_env={"PATH": "/evil"},
         turn_id="turn-123",
         rid="rid-456",
+        conversation_id="conv-123",
+        owner_hash="trusted-turn-owner",
         key_hash="trusted-turn-owner",
+        rpc=None,
+        images=(),
+        tool_schemas={},
+        emulate_tools=False,
+        native_payload=None,
+        conversation_ephemeral=False,
     )
     try:
         result = adapter.execute_turn(ctx, lambda kind, val: sse_events.append((kind, val)))  # type: ignore[arg-type]
         assert len(captured_calls) == 1
-        call_kwargs = captured_calls[0]["kwargs"]
-        affinity_key = call_kwargs["affinity_key"]
-        turn_context = call_kwargs["turn_context"]
-
-        assert len(adapter._pool._slots) == 0
-        assert affinity_key.owner_hash == "trusted-turn-owner"
-        assert affinity_key.chat_key not in ("turn-123", "rid-456")
-        assert call_kwargs["env"] is None
-
-        assert turn_context["model"] == "muse-custom-model"
-        assert turn_context["effort"] == "high"
-        assert turn_context["session_id"] == affinity_key.chat_key
+        envelope, _options = captured_calls[0]["args"]
+        assert envelope.identity.principal_hash == "trusted-turn-owner"
+        assert envelope.identity.scoped_session_id not in ("turn-123", "rid-456")
+        assert envelope.fwd_env.get("PATH") != "/evil"
+        assert envelope.model == "muse-custom-model"
+        assert envelope.effort == "high"
 
         assert "model=muse-custom-model" in result.text
         assert "effort=high" in result.text
@@ -992,18 +999,28 @@ def test_execute_turn_returns_error_result_on_stream_runtime_error(
         raise RuntimeError("rate_limited")
         yield
 
-    monkeypatch.setattr(adapter._session_manager, "execute_turn_stream", _failing_stream)
+    monkeypatch.setattr(adapter._runtime, "execute_turn", _failing_stream)
     ctx = SimpleNamespace(
         model="muse-1",
         effort="medium",
         cwd=str(tmp_path),
         prompt="hello",
         fwd_env=None,
+        conversation_id="conv-err",
+        turn_id="turn-err",
+        rid="rid-err",
+        owner_hash="trusted-turn-owner",
         key_hash="trusted-turn-owner",
+        rpc=None,
+        images=(),
+        tool_schemas={},
+        emulate_tools=False,
+        native_payload=None,
+        conversation_ephemeral=False,
     )
     try:
-        result = adapter.execute_turn(ctx, None)  # type: ignore[arg-type]
-        assert result == TurnResult(state="error", rc=1, err="rate_limited")
+        with pytest.raises(Exception, match="rate_limited"):
+            adapter.execute_turn(ctx, None)  # type: ignore[arg-type]
     finally:
         adapter.shutdown(timeout_s=1.0)
 
@@ -1023,22 +1040,36 @@ def test_canary_isolation_between_principals_with_same_chat_key(
 
     adapter, _ = _make_muse_adapter_with_mock_script(tmp_path, monkeypatch)
 
+    histories: dict[str, list[Any]] = {}
+
     def _run_chat(owner_hash: str, prompt: str) -> str:
+        history = histories.setdefault(owner_hash, [])
+        history.append(
+            TranscriptItem(
+                role="user",
+                text=prompt,
+                digest=hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            )
+        )
         deltas = list(
             adapter.execute_chat(
                 {
                     "chat_key": "shared-chat-key",
+                    "chat_id": "shared-chat-key",
                     "model": "muse-1",
                     "effort": "medium",
                     "cwd": str(tmp_path),
                     "prompt": prompt,
+                    "rpc": Transcript(items=tuple(history), runnable=True),
                 },
                 auth_owner_hash=owner_hash,
             )
         )
-        return "".join(
+        text = "".join(
             d["choices"][0]["delta"].get("content", "") for d in deltas
         )
+        history.append(build_assistant_transcript_item(text))
+        return text
 
     try:
         out_a1 = _run_chat("token_A", "canary-secret-A1")
@@ -1075,20 +1106,32 @@ def test_hot_turn_tmpdir_remains_valid_and_not_deleted_turn_sandbox(
 
     adapter, _ = _make_muse_adapter_with_mock_script(tmp_path, monkeypatch)
 
+    history: list[Any] = []
+
     def _run_turn(prompt: str) -> dict[str, str]:
+        history.append(
+            TranscriptItem(
+                role="user",
+                text=prompt,
+                digest=hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            )
+        )
         deltas = list(
             adapter.execute_chat(
                 {
                     "chat_key": "hot-tmpdir-chat",
+                    "chat_id": "hot-tmpdir-chat",
                     "model": "muse-1",
                     "effort": "medium",
                     "cwd": str(tmp_path),
                     "prompt": prompt,
+                    "rpc": Transcript(items=tuple(history), runnable=True),
                 },
                 auth_owner_hash="token_tmpdir",
             )
         )
         text = "".join(d["choices"][0]["delta"].get("content", "") for d in deltas)
+        history.append(build_assistant_transcript_item(text))
         return dict(item.split("=", 1) for item in text.split("|") if "=" in item)
 
     try:
@@ -1096,7 +1139,7 @@ def test_hot_turn_tmpdir_remains_valid_and_not_deleted_turn_sandbox(
         hot_fields = _run_turn("turn-2")
 
         assert hot_fields["pid"] == cold_fields["pid"]
-        assert hot_fields["history"] == "turn-1,turn-2"
+        assert "turn-1" in hot_fields["history"] and "turn-2" in hot_fields["history"]
         assert hot_fields["tmpdir"] == str(pool_tmp)
         assert hot_fields["tmpdir_exists"] == "True"
         assert Path(hot_fields["tmpdir"]).is_dir()

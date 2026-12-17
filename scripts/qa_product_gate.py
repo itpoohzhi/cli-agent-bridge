@@ -301,7 +301,10 @@ def _sse(events: list[tuple[str, Any]], timeout: str | None = None) -> list[Resu
         ),
     ):
         handler._serve_sse({"model": "qa-replay"})
-    return _parse_sse(("".join(frames)).splitlines(keepends=True), GateConfig())
+    return _parse_sse(
+        ("".join(frames)).splitlines(keepends=True), GateConfig(),
+        expected_finish_reason="length" if timeout else "stop",
+    )
 
 
 def _parse_sse(
@@ -309,9 +312,10 @@ def _parse_sse(
     config: GateConfig,
     *,
     stop_at_done: bool = False,
+    expected_finish_reason: str = "stop",
     deadline: float | None = None,
 ) -> list[Result]:
-    """Проверяет framing, terminal stop, DONE, ошибки и непустой content."""
+    """Проверяет framing, точный terminal reason, DONE, ошибки и непустой content."""
     frames: list[Result] = []
     data: list[str] = []
     done = False
@@ -369,8 +373,10 @@ def _parse_sse(
                 raise ValueError("полезная дельта после terminal")
             reason = choice.get("finish_reason")
             if reason is not None:
-                if reason != "stop":
-                    raise ValueError(f"finish_reason={reason!r}, требуется stop")
+                if reason != expected_finish_reason:
+                    raise ValueError(
+                        f"finish_reason={reason!r}, требуется {expected_finish_reason}"
+                    )
                 terminal = True
         frames.append(frame)
     if data or not done or not terminal:

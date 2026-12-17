@@ -1,31 +1,36 @@
 {
   "schema_version": "1.0",
-  "base_revision": "2c4b3e4cbf6358f7507a14ba9c6cd539844112e6",
+  "base_revision": "f97966c8a6ddb917a9852b365965a619f1f5ebf6",
   "files": [
     {
       "path": "core/tool_emulation.py",
-      "lines": 2217,
-      "sha256": "4105ed6ea153e31d86ecfdc4105cbfc7ad3ebaf6e8fb37176aeb87faf0e74d29"
+      "lines": 2252,
+      "sha256": "376dfdbf115b16a05c42a6df664c303230fa4a7a60ace6431f163062ad004f92"
     },
     {
       "path": "bridges/claude-p-bridge/server.py",
-      "lines": 1069,
-      "sha256": "a887977cf77d845d186a98d8d750911063472f85d4a87275aba87f01bcafcc87"
+      "lines": 1004,
+      "sha256": "5dd228a2df0212578e6b3305adc0678d5f93dc193bbc08878375e2ed41b4924c"
     },
     {
       "path": "adapters/passthrough_adapter.py",
-      "lines": 1818,
-      "sha256": "6f2b872bfdafd54d35163ae3c54f6aa763dfbb7888a3b15fe394e3e16fe8db02"
+      "lines": 2042,
+      "sha256": "e343a06b743704a7e08af1f0f93283c663b52191ef43d8a57924815ea24c11a0"
     },
     {
       "path": "core/backend_adapter.py",
-      "lines": 955,
-      "sha256": "132bc141912109987c3ec58e8f25bb054ddfc8cf2b422181b3b5284df35b685b"
+      "lines": 910,
+      "sha256": "1207dc94ca0c7f229e208b38fb231ee79066e2dacba2d06b22abc0e404b342ea"
     },
     {
       "path": "server.py",
-      "lines": 7993,
-      "sha256": "e5e2fa596891cc704d7f6850eb825984843a5e7b8c14aacb4a1bac6a1182151b"
+      "lines": 7650,
+      "sha256": "3b18cc43248cacf9e2a61bc0f89e803d209d0656f74e270b2902451082831209"
+    },
+    {
+      "path": "core/runtime_env.py",
+      "lines": 207,
+      "sha256": "394185bf66879ae67e6471e6ea1f282c303c9dfce0ac07f569c29436a0e5e5c9"
     }
   ]
 }

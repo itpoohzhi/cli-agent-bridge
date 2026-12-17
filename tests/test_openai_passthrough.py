@@ -1,5 +1,4 @@
-"""Верификация passthrough (VER-001, VER-003..VER-007): реэкспорт кейсов из test_passthrough_adapter
-и контракт non-stream через внутренний SSE (ADR-0015 AD-001/AD-002)."""
+"""Верификация passthrough: контракт non-stream через внутренний SSE (ADR-0015 AD-001/AD-002)."""
 
 # pytest-фикстура `ns_env` импортируется и подставляется аргументом тестов (F811 ожидаем).
 # ruff: noqa: F811
@@ -14,7 +13,6 @@ import time
 
 import pytest
 
-from tests.test_passthrough_adapter import *  # noqa: F401, F403
 from tests.test_passthrough_adapter import (  # noqa: F401
     DONE,
     SCHEMAS,
@@ -98,12 +96,12 @@ def test_aggregate_single_response_fields_and_usage() -> None:
 def test_aggregate_usage_comes_from_last_chunk_that_has_it() -> None:
     raw = (
         content("a")
-        + delta_frame({}, 0, "stop", usage={"total_tokens": 1})
-        + frame(chunk([], usage={"total_tokens": 9}))
+        + delta_frame({}, 0, "stop", usage={"prompt_tokens": 1, "completion_tokens": 0, "total_tokens": 1})
+        + frame(chunk([], usage={"prompt_tokens": 4, "completion_tokens": 5, "total_tokens": 9}))
         + frame(chunk([]))  # без usage: прежнее значение не затирается
         + DONE
     )
-    assert agg(raw)["usage"] == {"total_tokens": 9}
+    assert agg(raw)["usage"] == {"prompt_tokens": 4, "completion_tokens": 5, "total_tokens": 9}
 
 
 def test_aggregate_usage_absent_is_allowed() -> None:
@@ -499,7 +497,7 @@ def test_via_stream_rewrites_only_stream_flag_and_returns_single_json(ns_env, up
     if stream_field is not None:
         request["stream"] = stream_field
     sse_script(upstream, role_frame() + content("Hello") + content("\n\n") + content("world")
-               + finish(0, "stop") + frame(chunk([], usage={"total_tokens": 5})) + DONE)
+               + finish(0, "stop") + frame(chunk([], usage={"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5})) + DONE)
     sink, _ = invoke(upstream, request, raw=json.dumps(request, indent=2).encode("utf-8"))
     sent = json.loads(upstream.requests[0]["body"])
     assert sent["stream"] is True
@@ -512,7 +510,7 @@ def test_via_stream_rewrites_only_stream_flag_and_returns_single_json(ns_env, up
     body = json.loads(sink.body)
     assert body["object"] == "chat.completion"
     assert message_of(body)["content"] == "Hello\n\nworld"
-    assert body["usage"] == {"total_tokens": 5}
+    assert body["usage"] == {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}
     assert b"[DONE]" not in sink.body and b"data:" not in sink.body
 
 
@@ -540,14 +538,14 @@ def test_flag_off_keeps_request_bytes_and_static_nonstream_path(ns_env, upstream
     assert sink.header("Content-Type") == "application/json"
 
 
-def test_external_stream_true_is_not_rewritten_and_relayed_as_sse(ns_env, upstream) -> None:
+def test_external_stream_true_requests_usage_and_relays_as_sse(ns_env, upstream) -> None:
     ns_env.setenv("BRIDGE_NONSTREAM_VIA_STREAM_ENABLED", "true")
     events = content("a") + finish(0, "stop") + DONE
     sse_script(upstream, events)
     request = {**REQUEST, "stream": True}
     raw = json.dumps(request, indent=2).encode("utf-8")
     sink, _ = invoke(upstream, request, raw=raw)
-    assert upstream.requests[0]["body"] == raw
+    assert json.loads(upstream.requests[0]["body"]) == {**request, "stream_options": {"include_usage": True}}
     assert sink.status == 200
     assert sink.header("Content-Type") == "text/event-stream"
     assert sink.body == events

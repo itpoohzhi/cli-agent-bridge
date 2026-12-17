@@ -82,7 +82,7 @@ def test_exhausted_failover(fleet: dict[str, Any], profile: str) -> None:
     assert prepare_route_request(route.request, route.model, MODEL)["model"] == MODEL + "-free"
     assert route.model["context_window"] == 1048576
     assert route.model["efforts"] == ["minimal", "low", "medium", "high", "xhigh", "max"]
-    assert route.model.get("input") == before["models"][MODEL].get("input")
+    assert route.model["input"] == ["text"]  # reserve is text-only
     assert context.host.FLEET == before
     context.handler._send.assert_not_called()
 @pytest.mark.parametrize("case", ["single", "routing-off", "model-routing-disabled", "missing", "disabled", "route-disabled", "adapter-disabled", "negative-weight", "empty", "scope"])
@@ -252,7 +252,7 @@ def test_usage_gate_edges(fleet: dict[str, Any], status: str) -> None:
         client.get_snapshot.assert_not_called()
 
 @pytest.mark.parametrize("raw,override,expected", [
-    (None, None, 0.25), ("inf", None, 0.25), ("1000000", None, 0.25),
+    (None, None, 0.0), ("inf", None, 0.0), ("1000000", None, 0.0),
     ("1", None, 1.0), ("0", None, 0.0), ("0.6", None, 0.6), ("0.9", 0.4, 0.4),
 ])
 def test_usage_wait_budget(raw: str | None, override: float | None, expected: float,monkeypatch: pytest.MonkeyPatch) -> None:
@@ -268,7 +268,7 @@ def test_usage_wait_budget(raw: str | None, override: float | None, expected: fl
     gate._MuseUsageGate().snapshot(host)
     client.get_snapshot.assert_called_once_with(wait_timeout_s=expected)
     if override is not None:
-        reader.assert_called_once_with("MUSE_USAGE_ROUTER_WAIT_S", 0.25)
+        reader.assert_called_once_with("MUSE_USAGE_ROUTER_WAIT_S", 0.0)
 
 def test_stub_skips_wait_config(monkeypatch: pytest.MonkeyPatch) -> None:
     """F-007: stub-клиент не читает и не парсит настройки ожидания."""

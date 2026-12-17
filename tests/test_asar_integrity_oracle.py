@@ -1,6 +1,7 @@
 """Оракул ASAR integrity (RW-001/RW-003): положительный и отрицательные контроли без правки вендора."""
 
 import json
+import os
 import hashlib
 import struct
 import sys
@@ -130,9 +131,12 @@ class TestAsarIntegrityOracle(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual([call.args[0] for call in output.call_args_list], ["asar-entry", "cordis-switch", "manifest"])
 
-    @unittest.skipUnless(Path(oracle.DEFAULT_ASAR).exists(), "DeepSeek Harness не установлен")
+    @unittest.skipUnless(
+        Path(oracle.DEFAULT_ASAR).exists() and os.environ.get("DSH_EXPECTED_ASAR_ENTRY_SHA256"),
+        "live oracle requires an independently pinned DSH_EXPECTED_ASAR_ENTRY_SHA256",
+    )
     def test_live_vendor_asar_matches_expected_integrity(self):
-        result = oracle.check_asar_integrity()
+        result = oracle.check_asar_integrity(expected=os.environ["DSH_EXPECTED_ASAR_ENTRY_SHA256"])
         self.assertTrue(result.ok, result)
 
 

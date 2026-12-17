@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from datetime import datetime, timedelta
 import shutil
 import sys
 from pathlib import Path
@@ -209,12 +211,21 @@ def test_refresh_rolls_back_when_post_recompile_check_lock_fails(
     assert managed_env.fleet.read_bytes() == old_fleet and managed_env.lock.read_bytes() == old_lock
 
 
-def test_recompile_only_if_changed_rewrites_stale_lock(managed_env: SimpleNamespace) -> None:
+def test_recompile_only_if_changed_rewrites_stale_lock(
+    managed_env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """F-016: fleet.json актуален, но lock устарел/отсутствует — перезаписываются оба согласованных артефакта."""
-    good_lock = managed_env.lock.read_bytes()
+    good_lock = json.loads(managed_env.lock.read_bytes())
+    good_fleet = managed_env.fleet.read_bytes()
+    rebuilt_at = datetime.fromisoformat(good_lock["compiled_at"]) + timedelta(seconds=1)
+    monkeypatch.setattr(flr, "datetime", SimpleNamespace(now=lambda _tz: rebuilt_at))
     managed_env.lock.write_bytes(b'{"stale": true}\n')
     assert flr.recompile(managed_env.providers, managed_env.fleet, managed_env.lock, only_if_changed=True)
-    assert managed_env.lock.read_bytes() == good_lock
+    rebuilt_lock = json.loads(managed_env.lock.read_bytes())
+    assert rebuilt_lock.pop("compiled_at") == rebuilt_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    good_lock.pop("compiled_at")
+    assert rebuilt_lock == good_lock
+    assert managed_env.fleet.read_bytes() == good_fleet
     stamp = managed_env.lock.read_bytes()
     assert flr.recompile(managed_env.providers, managed_env.fleet, managed_env.lock, only_if_changed=True)
     assert managed_env.lock.read_bytes() == stamp

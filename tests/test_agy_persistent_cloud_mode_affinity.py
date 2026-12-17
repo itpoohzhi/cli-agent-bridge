@@ -39,6 +39,7 @@ from agy_runtime.persistent_worker_config import (  # noqa: E402
     compute_env_digest,
     persistent_worker_settings,
 )
+from core.agy_launch_policy import PolicyConfig, decide_launch  # noqa: E402
 
 FAKE_AGY_SCRIPT = r"""#!/usr/bin/env python3
 import json
@@ -149,7 +150,7 @@ class TestCloudModeAffinity(unittest.TestCase):
             model="gemini-4-neon",
             effort="high",
             cli_mode="plan",
-            zero_canon=True,
+            zero_canon=False,
             settings_arg="",
             add_dir=None,
             chat_key=chat_key,
@@ -204,7 +205,8 @@ class TestCloudModeAffinity(unittest.TestCase):
     def _assert_digest_formula(self, req: PersistentAcquireRequest) -> None:
         """digest запроса обязан включать net-сегмент из launch_env (AD-005)."""
         expected = compute_env_digest(
-            "plan", True, str(req.env.get("HOME") or ""), "", launch_env=req.env
+            "plan", False, str(req.env.get("HOME") or ""), "", launch_env=req.env,
+            policy_segment=decide_launch("agent", "plan", False, PolicyConfig()).policy_digest_segment,
         )
         self.assertEqual(req.env_digest, expected)
 

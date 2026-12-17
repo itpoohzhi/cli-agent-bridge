@@ -59,12 +59,16 @@ class ProcessSupervisor:
     def _wait_group_exit(self, proc: subprocess.Popen[Any], grace_s: float) -> bool:
         """Ждёт выхода группы в пределах `grace_s`; возвращает True, если группа жива."""
         deadline = time.monotonic() + grace_s
-        while self.group_alive(proc.pid):
+        while True:
+            # На Linux зомби-лидер остаётся в группе и killpg(pgid, 0) успешен,
+            # пока его не заберёт wait/poll. Реапим лидера перед проверкой группы.
+            proc.poll()
+            if not self.group_alive(proc.pid):
+                return False
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return True
             time.sleep(min(self.config.poll_interval_s, remaining))
-        return False
 
     def kill_group(
         self,

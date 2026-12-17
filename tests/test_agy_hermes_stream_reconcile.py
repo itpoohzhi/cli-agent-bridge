@@ -2,8 +2,8 @@
 """End-to-end AD-004 tests: terminal-text reconciliation in stream_driver_turn (W2-A).
 
 Проверяем, что allowlist-протокол `agy-stream-json` теряет дубль terminal-текста
-(progressive "PONG" + terminal "PONG" -> суммарно строго "PONG"), а все остальные
-протоколы проходят через `stream_driver_turn` без модификации кадров.
+(progressive "PONG" + terminal "PONG" -> суммарно строго "PONG"). Тот же контракт
+действует для `claude-stream-json`; остальные протоколы сохраняют кадры.
 """
 
 from __future__ import annotations
@@ -173,9 +173,9 @@ def test_agy_divergent_terminal_text_passes_through() -> None:
 
 
 @pytest.mark.parametrize(
-    "protocol", ["codex-jsonl", "claude-stream-json", "muse-msp-v1", "stream-json"]
+    "protocol", ["codex-jsonl", "muse-msp-v1", "stream-json"]
 )
-def test_non_agy_protocol_stream_is_not_modified(protocol: str) -> None:
+def test_non_allowlisted_protocol_stream_is_not_modified(protocol: str) -> None:
     progressive = DecodedChunk(text="PONG")
     terminal = _terminal_pong()
     driver = _ScriptedDriver(protocol, [("p1", progressive), ("t1", terminal)])
@@ -187,10 +187,11 @@ def test_non_agy_protocol_stream_is_not_modified(protocol: str) -> None:
     assert chunks[1].tool_calls == _TOOL_CALLS and chunks[1].usage is _USAGE
 
 
-def test_agy_custom_stream_path_is_reconciled() -> None:
+@pytest.mark.parametrize("protocol", ["agy-stream-json", "claude-stream-json"])
+def test_allowlisted_custom_stream_path_is_reconciled(protocol: str) -> None:
     terminal = _terminal_pong()
     driver = _CustomStreamDriver(
-        "agy-stream-json", [DecodedChunk(text="PO"), DecodedChunk(text="NG"), terminal]
+        protocol, [DecodedChunk(text="PO"), DecodedChunk(text="NG"), terminal]
     )
     chunks = _run_turn(driver, [])
 
@@ -200,10 +201,10 @@ def test_agy_custom_stream_path_is_reconciled() -> None:
     assert chunks[-1].tool_calls == _TOOL_CALLS and chunks[-1].usage is _USAGE
 
 
-def test_non_agy_custom_stream_path_is_not_modified() -> None:
+def test_non_allowlisted_custom_stream_path_is_not_modified() -> None:
     progressive = DecodedChunk(text="PONG")
     terminal = _terminal_pong()
-    driver = _CustomStreamDriver("claude-stream-json", [progressive, terminal])
+    driver = _CustomStreamDriver("codex-jsonl", [progressive, terminal])
     chunks = _run_turn(driver, [])
 
     assert "".join(c.text for c in chunks) == "PONGPONG"

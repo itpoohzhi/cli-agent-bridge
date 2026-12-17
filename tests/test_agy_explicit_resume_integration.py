@@ -353,7 +353,8 @@ class _ServerHarness:
         if (st := _store_of(cast("Callable[[], _AdapterProto]", getattr(self.srv, "_explicit_adapter"))())) is not None:
             assert st.flush_now(timeout_s=2.0) is True
         code, payload = self.responses[-1]
-        return code, payload, self.runs[-1]
+        assert self.runs or code >= 400, (code, payload)
+        return code, payload, self.runs[-1] if self.runs else {}
 
     def _record_send(self, code: int, payload: dict[str, object], *_a: object, **_k: object) -> None:
         self.responses.append((code, payload))
@@ -365,7 +366,7 @@ def _setup_server(monkeypatch: pytest.MonkeyPatch, base: Path, cids: list[str]) 
     _ = cfg.write_text(json.dumps({"AGY_ZERO_CANON_ENABLED": True}), encoding="utf-8")
     for name in ("_session_store", "_in_flight_cids", "_active_cid_owners"):
         cast("dict[object, object]", getattr(srv, name)).clear()
-    fake_hyg = SimpleNamespace(acquire=_const(SimpleNamespace(admitted=True, ticket_id="t1")), release=_noop, session_commit=_noop, session_invalidate=_noop, handle_disconnect=_noop)
+    fake_hyg = SimpleNamespace(acquire=_const(SimpleNamespace(admitted=True, ticket_id="t1")), release=_noop, session_commit=_noop, session_claim=_noop, session_invalidate=_noop, handle_disconnect=_noop)
     h = _ServerHarness(srv, ws, cids)
     for attr, val in (("WORKSPACE", ws), ("DYNAMIC_CONFIG_PATH", cfg), ("CLEAN_HOME_DIR", clean_home), ("_auth_ok", _const(True)), ("_client_gone", _const(False)), ("_launcher", _const(object())), ("_budget", None), ("_persist_sessions", _noop), ("_is_image_fallback_enabled", _const(False)), ("_log", _noop), ("_hygiene_rt", _const(fake_hyg)), ("Run", h.make_run)):
         monkeypatch.setattr(srv, attr, val)
@@ -417,8 +418,8 @@ def test_server_handler_e2e_plain_legacy_and_zero_canon(tmp_path: Path, monkeypa
             os.chmod(cwd1, 0o700)
 
 
-def test_bug_b1_json_think_zero_tools_commits_cleaned_content_and_resumes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    for env in ("BRIDGE_HOT_ZC_PLAIN_ENABLED", "BRIDGE_HOT_ZC_AGENTIC_ENABLED", "BRIDGE_HOT_CANONICAL_TOOLS_ENABLED", "AGY_ZERO_CANON_ENABLED"):
+def test_standard_tools_json_think_commits_cleaned_content_and_resumes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for env in ("BRIDGE_HOT_EXPLICIT_PLAIN_ENABLED", "BRIDGE_HOT_ZC_PLAIN_ENABLED", "BRIDGE_HOT_ZC_AGENTIC_ENABLED", "BRIDGE_HOT_CANONICAL_TOOLS_ENABLED", "AGY_ZERO_CANON_ENABLED"):
         monkeypatch.setenv(env, "1")
     h = _setup_server(monkeypatch, tmp_path / "b1_think", [_CID_1, _CID_2])
 
@@ -432,17 +433,17 @@ def test_bug_b1_json_think_zero_tools_commits_cleaned_content_and_resumes(tmp_pa
 
     monkeypatch.setattr(cast("object", getattr(h.srv, "Handler")), "_execute", _exec_think)
     m1 = [{"role": "user", "content": "think first"}]
-    c1, p1, r1 = h.post(m1, chat_id="zc-think", tools=_UNSORTED_TOOLS, review_profile="Zero-Canon")
+    c1, p1, r1 = h.post(m1, chat_id="zc-think", tools=_UNSORTED_TOOLS, review_profile="standard")
     msg1 = cast("dict[str, object]", cast("list[dict[str, object]]", p1["choices"])[0]["message"])
     assert c1 == 200 and msg1["content"] == "Visible\n" and "<think>" not in str(msg1["content"]) and r1["conversation_id"] == ""
     m2 = [*m1, {"role": "assistant", "content": "Visible\n"}, {"role": "user", "content": "next"}]
-    c2, p2, r2 = h.post(m2, chat_id="zc-think", tools=_UNSORTED_TOOLS, review_profile="Zero-Canon")
+    c2, p2, r2 = h.post(m2, chat_id="zc-think", tools=_UNSORTED_TOOLS, review_profile="standard")
     assert c2 == 200 and r2["conversation_id"] == _CID_1 and p2["conversation_id"] == _CID_1
     assert "next" in str(r2["prompt"]) and "think first" not in str(r2["prompt"])
 
 
-def test_bug_b1_json_and_sse_live_parser_error_aborts_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    for env in ("BRIDGE_HOT_ZC_PLAIN_ENABLED", "BRIDGE_HOT_ZC_AGENTIC_ENABLED", "BRIDGE_HOT_CANONICAL_TOOLS_ENABLED", "AGY_ZERO_CANON_ENABLED"):
+def test_json_and_sse_zero_canon_tools_rejected_before_parser_and_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for env in ("BRIDGE_HOT_EXPLICIT_PLAIN_ENABLED", "BRIDGE_HOT_ZC_PLAIN_ENABLED", "BRIDGE_HOT_ZC_AGENTIC_ENABLED", "BRIDGE_HOT_CANONICAL_TOOLS_ENABLED", "AGY_ZERO_CANON_ENABLED"):
         monkeypatch.setenv(env, "1")
     h = _setup_server(monkeypatch, tmp_path / "b1_err", [_CID_1, _CID_2])
 
@@ -458,9 +459,8 @@ def test_bug_b1_json_and_sse_live_parser_error_aborts_slot(tmp_path: Path, monke
     m1 = [{"role": "user", "content": "bad tool json"}]
     c1, p1, _ = h.post(m1, chat_id="zc-err-json", tools=_UNSORTED_TOOLS, review_profile="Zero-Canon")
     ad = cast("Callable[[], _AdapterProto]", getattr(h.srv, "_explicit_adapter"))()
-    st = _req_store(ad)
-    assert c1 == 502 and "error" in p1
-    assert all(snap.state == SlotState.EMPTY and not snap.lease_token for snap in getattr(st, "_slots").values())
+    assert c1 == 400 and p1["error"]["type"] == "zero_canon_tools_forbidden"
+    assert h.runs == [] and _store_of(ad) is None
 
     sse_chunks: list[str] = []
     body = json.dumps({"model": cast("str", getattr(h.srv, "MODEL_ID")), "stream": True, "messages": m1, "tools": _UNSORTED_TOOLS}).encode("utf-8")
@@ -477,9 +477,9 @@ def test_bug_b1_json_and_sse_live_parser_error_aborts_slot(tmp_path: Path, monke
     ):
         setattr(handler, k, v)
     cast("Callable[[], None]", getattr(handler, "do_POST"))()
-    assert st.flush_now(timeout_s=2.0) is True
-    assert h.responses[-1][0] == 502 or any("error" in c for c in sse_chunks)
-    assert all(snap.state == SlotState.EMPTY and not snap.lease_token for snap in getattr(st, "_slots").values())
+    assert h.responses[-1][0] == 400
+    assert h.responses[-1][1]["error"]["type"] == "zero_canon_tools_forbidden"
+    assert sse_chunks == [] and h.runs == [] and _store_of(ad) is None
 
 
 def test_bug_b2_zc_resume_prespawn_plan_uses_agy_home_zc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

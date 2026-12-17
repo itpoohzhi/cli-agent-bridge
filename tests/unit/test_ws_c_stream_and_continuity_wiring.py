@@ -48,6 +48,7 @@ class _FakeStream:
 
     def __init__(self, emitted):
         self.emitted = emitted
+        self.disconnected = False
         self.ctx = {"defer_explicit_finalize": None, "stream_committed": False}
         self.tool_turn = _FakeToolTurn()
         self.handler = types.SimpleNamespace(
@@ -182,8 +183,10 @@ def test_sse_committed_not_proceed_emits_error_and_done(monkeypatch):
     emitted = []
     runner = _FakeRunner(emitted)
     sse._SseBodyRunner.finish(runner, {})
-    assert any("[DONE]" in payload for payload in emitted)
-    assert any(payload.startswith("error:") for payload in emitted)
+    assert len(emitted) == 1
+    assert emitted[0].startswith("event: error\ndata: ")
+    assert '"error"' in emitted[0]
+    assert emitted[0].endswith("data: [DONE]\n\n")
 
 
 def test_silent_stdout_uses_sqlite_progress_until_it_stops(monkeypatch):

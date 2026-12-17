@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Iterator
 from typing import Optional, Protocol
 
@@ -69,3 +70,16 @@ __all__ = [
     "UpstreamBodyTooLarge",
     "iter_sse_events",
 ]
+
+
+def close_sse_reader(
+    stop: threading.Event, wake: Callable[[], object], thread: threading.Thread,
+    join_timeout_s: float, abort: Callable[[], None],
+) -> None:
+    """Stop the producer and unblock socket I/O before response.close waits for its lock."""
+    stop.set()
+    wake()
+    thread.join(timeout=join_timeout_s)
+    if thread.is_alive():
+        abort()
+        thread.join(timeout=join_timeout_s)

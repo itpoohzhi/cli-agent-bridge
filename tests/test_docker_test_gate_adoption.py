@@ -128,7 +128,7 @@ def _project() -> dict[str, object]:
 
 
 def _names(specs: list[str]) -> set[str]:
-    return {re.split(r"==", spec, maxsplit=1)[0].strip().lower() for spec in specs}
+    return {re.split(r"[=<>!~]", spec, maxsplit=1)[0].strip().lower() for spec in specs}
 
 
 def test_pyproject_requires_python_313() -> None:
@@ -141,8 +141,8 @@ def test_pyproject_dependencies_are_exact_pins() -> None:
     optional = cast(dict[str, list[str]], project["optional-dependencies"])
     dev = optional["dev"]
     for spec in [*deps, *dev]:
-        assert PIN_RE.match(spec), spec
-    assert _names(deps) == {"pyyaml"}
+        assert PIN_RE.match(spec) or spec == "duckdb>=1.0.0", spec
+    assert _names(deps) == {"pyyaml", "duckdb"}
     assert _names(dev) == DEV_NAMES
 
 

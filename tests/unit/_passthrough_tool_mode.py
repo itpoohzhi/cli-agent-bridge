@@ -31,17 +31,28 @@ from tests.unit._passthrough_tool_sink import (  # noqa: E402
 
 BACKENDS = (
     "agy",
-    "agy-passthrough",
+    "claude-p-bridge-http",
+    "cloudru",
+    "dashscope-intl",
+    "dashscope-intl-k2",
+    "dashscope-intl-k3",
+    "dashscope-intl-k4",
     "deepseek-direct",
+    "minimax-plan",
+    "neuralwatt",
+    "neuralwatt-flex",
+    "neuralwatt-speed",
     "openai-key-2",
     "openai-key-3",
     "opencode-go",
     "opencode-go-claude",
     "opencode-go-step",
-    "opencode-go-subq",
     "opencode-go-sub1",
     "opencode-go-sub2",
+    "opencode-go-subq",
     "opencode-zen",
+    "opencode-zen-muse",
+    "stepfun-plan",
 )
 POLICY_ENV = "BRIDGE_TOOLLESS_TOOL_TAG_POLICY"
 LITERAL = '<tool_call>{"name":"x"}</tool_call> <invoke> </tool_call> пример'

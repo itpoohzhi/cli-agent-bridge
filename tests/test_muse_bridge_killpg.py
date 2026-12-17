@@ -18,7 +18,6 @@ import io
 import itertools
 import json
 import os
-import re
 import shutil
 import signal
 import socket
@@ -1032,7 +1031,7 @@ for line in sys.stdin:
     scenario.mod.MUSE_WRAPPER = str(wrapper)
 
 
-_FAKE_MSP_HEAD = """import json, os, sys, time
+_FAKE_MSP_HEAD = """import fcntl, json, os, sys, time
 from pathlib import Path
 cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 root = Path(cfg["root"]); mode = sys.argv[2]
@@ -1040,9 +1039,15 @@ root = Path(cfg["root"]); mode = sys.argv[2]
 with (root / (mode + "-argv.jsonl")).open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(sys.argv[2:]) + "\\n")
 def bump(name):
-    p = root / name
-    n = int(p.read_text(encoding="utf-8")) if p.exists() else 0
-    n += 1; p.write_text(str(n), encoding="utf-8"); return n
+    with (root / (name + ".lock")).open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        p = root / name
+        n = int(p.read_text(encoding="utf-8")) if p.exists() else 0
+        n += 1
+        tmp = root / (name + ".tmp.%d" % os.getpid())
+        tmp.write_text(str(n), encoding="utf-8")
+        os.replace(tmp, p)
+        return n
 def effect(name):
     with (root / "effects.log").open("a", encoding="utf-8") as fh:
         fh.write(str(name) + "\\n")
@@ -1676,39 +1681,15 @@ class AllowedModelsSyncTest(_BridgeScenario):
         for model in spark_models:
             self.assertEqual(by_id.get(model), 1048576)
 
-        for patch_rel in (
-            ".dsh/profiles/desktop/cordis.patch.yml",
-            ".dsh/profiles/web/cordis.patch.yml",
-        ):
-            patch_path = Path.home() / patch_rel
-            if patch_path.exists():
-                content = patch_path.read_text(encoding="utf-8")
-                for model in wonder_models:
-                    m = re.search(
-                        rf"-\s+id:\s+{re.escape(model)}\b.*?contextWindow:\s+(\d+)",
-                        content,
-                        flags=re.DOTALL,
-                    )
-                    self.assertIsNotNone(m, f"{model} not found in {patch_path}")
-                    assert m is not None
-                    self.assertEqual(
-                        int(m.group(1)),
-                        400_000,
-                        f"wrong contextWindow for {model} in {patch_path}",
-                    )
-                for model in spark_models:
-                    m = re.search(
-                        rf"-\s+id:\s+{re.escape(model)}(?:$|\s).*?contextWindow:\s+(\d+)",
-                        content,
-                        flags=re.DOTALL,
-                    )
-                    self.assertIsNotNone(m, f"{model} not found in {patch_path}")
-                    assert m is not None
-                    self.assertEqual(
-                        int(m.group(1)),
-                        1048576,
-                        f"wrong contextWindow for {model} in {patch_path}",
-                    )
+        # Profiles using the hub (:9882) advertise its 1M SSOT; this bridge
+        # has a separate 400k admission guard. Never read a live home profile.
+        fleet_path = _REPO_BRIDGE_PY.parents[2] / "fleet.json"
+        hub_models = {
+            item["id"]: item for item in json.loads(fleet_path.read_text())["models"]
+        }
+        for model in (*wonder_models, *spark_models):
+            self.assertEqual(hub_models[model]["context_window"], 1048576)
+            self.assertEqual(hub_models[model]["max_tokens"], 131072)
 
 
 class ContextEstimateTest(unittest.TestCase):
@@ -1753,6 +1734,10 @@ class ContextPruneTest(unittest.TestCase):
     mod: Any = None
 
     def setUp(self) -> None:
+        policy = mock.patch.dict(os.environ, {"MUSE_BRIDGE_LOSSLESS_ENABLED": "false"})
+        policy.start()
+        self.addCleanup(policy.stop)
+        super().setUp()
         self.mod = load_bridge()
 
     def test_t03_boundary_limit_minus_one_limit_and_limit_plus_one(self) -> None:
@@ -2088,6 +2073,7 @@ class ContextPruneTest(unittest.TestCase):
         # Проверка в Handler._serve_json: во время _prune_messages замок self._wlock не захвачен.
         handler = self.mod.Handler.__new__(self.mod.Handler)
         handler.connection = None
+        handler.headers = {}
         handler._wlock = threading.Lock()
         handler._client_gone = False
         handler._current_run = None
@@ -2200,6 +2186,12 @@ class ContextPruneTest(unittest.TestCase):
 class ContextRetryTest(_BridgeScenario):
     """T-12, T-15..T-22: аварийный auto-retry при ошибке жёсткого порога Meta."""
 
+    def setUp(self) -> None:
+        policy = mock.patch.dict(os.environ, {"MUSE_BRIDGE_LOSSLESS_ENABLED": "false"})
+        policy.start()
+        self.addCleanup(policy.stop)
+        super().setUp()
+
     def _over_budget_messages(
         self, chunk_bytes: int = 110_000, count: int = 12
     ) -> list[dict[str, Any]]:
@@ -2215,7 +2207,7 @@ class ContextRetryTest(_BridgeScenario):
         msgs.append({"role": "user", "content": "last-user-canary"})
         return msgs
 
-    def test_t12_mandatory_exceeds_limit_returns_502_before_run(self) -> None:
+    def test_t12_mandatory_exceeds_limit_returns_413_before_run(self) -> None:
         huge_canary = "MANDATORY_SECRET_CANARY_" + ("Z" * 1_250_000)
         payload = {
             "model": "muse-wonder-1.0",
@@ -2227,16 +2219,88 @@ class ContextRetryTest(_BridgeScenario):
             mock.patch.object(self.mod, "Run") as run_cls,
         ):
             status, body = bridge_request(self, payload)
-            self.assertEqual(status, 502)
+            self.assertEqual(status, 413)
             serve_cls.assert_not_called()
             run_cls.assert_not_called()
         self.assertTrue(self._slot_free())
         err = json.loads(body.decode("utf-8"))["error"]
         self.assertIn("mandatory context exceeds budget", err["message"])
+        self.assertEqual(err["code"], "context_length_exceeded")
+        self.assertIs(err["x_bridge_loss"]["truncated"], False)
         self.assertIn("limit=400000", err["message"])
         logs = self.mod.LOG_PATH.read_text(encoding="utf-8")
         self.assertIn("reason=refused_mandatory", logs)
         self.assertNotIn("MANDATORY_SECRET_CANARY_", body.decode("utf-8") + logs)
+
+    def test_lossless_default_refuses_without_pruning_or_backend_io(self) -> None:
+        # Default policy is lossless. Both JSON and SSE must reject before any
+        # partial response, and must never compact or run a second attempt.
+        for stream in (False, True):
+            with (
+                self.subTest(stream=stream),
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(self.mod, "_prune_messages") as prune,
+                mock.patch.object(self.mod, "ServeRun") as serve,
+                mock.patch.object(self.mod, "Run") as run,
+            ):
+                os.environ.pop("MUSE_BRIDGE_LOSSLESS_ENABLED", None)
+                os.environ.pop("MUSE_BRIDGE_REFUSE_STATUS_MODE", None)
+                status, body = bridge_request(
+                    self,
+                    {
+                        "model": "muse-wonder-1.0",
+                        "messages": self._over_budget_messages(),
+                        "stream": stream,
+                    },
+                )
+                self.assertEqual(status, 413)
+                error = json.loads(body)["error"]
+                self.assertEqual(error["code"], "context_length_exceeded")
+                self.assertIs(error["x_bridge_loss"]["truncated"], False)
+                self.assertEqual(error["x_bridge_loss"]["delivered_bytes"], 0)
+                self.assertNotIn("mid-canary", body.decode())
+                prune.assert_not_called()
+                serve.assert_not_called()
+                run.assert_not_called()
+                self.assertTrue(self._slot_free())
+
+    def test_lossless_default_does_not_retry_backend_hard_threshold(self) -> None:
+        messages = self._over_budget_messages(count=6)
+        prompt = self.mod._assemble_prompt(messages)[2]
+        self.assertLess(self.mod._estimate_tokens(prompt), 400_000)
+        self.assertGreater(self.mod._estimate_tokens(prompt), 200_000)
+        for stream in (False, True):
+            with (
+                self.subTest(stream=stream),
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(self.mod, "_prune_messages") as prune,
+                mock.patch.object(
+                    self.mod.ServeRun,
+                    "execute",
+                    return_value={
+                        "rc": 1,
+                        "state": "terminal_failed",
+                        "text": "",
+                        "err": self.mod.HARD_THRESHOLD_ERR_SUBSTR,
+                    },
+                ) as execute,
+            ):
+                os.environ.pop("MUSE_BRIDGE_LOSSLESS_ENABLED", None)
+                status, body = bridge_request(
+                    self,
+                    {
+                        "model": "muse-wonder-1.0",
+                        "messages": messages,
+                        "stream": stream,
+                    },
+                )
+                self.assertEqual(status, 200 if stream else 502)
+                self.assertIn(self.mod.HARD_THRESHOLD_ERR_SUBSTR, body.decode())
+                self.assertNotIn("mid-canary", body.decode())
+                execute.assert_called_once()
+                prune.assert_not_called()
+                self.assertEqual(execute.call_count, 1)
+                self.assertTrue(self._slot_free())
 
     def test_t15_hard_threshold_error_triggers_single_retry_and_succeeds(self) -> None:
         hard_err = (
@@ -2630,6 +2694,12 @@ class ContextRetryTest(_BridgeScenario):
 
 class ContextObservabilityTest(_BridgeScenario):
     """T-23: формат context_prune, отсутствие секретов/тел в обоих проходах и отсутствие утечки буферов."""
+
+    def setUp(self) -> None:
+        policy = mock.patch.dict(os.environ, {"MUSE_BRIDGE_LOSSLESS_ENABLED": "false"})
+        policy.start()
+        self.addCleanup(policy.stop)
+        super().setUp()
 
     def test_t23_observability_log_fields_secret_redaction_and_no_retained_buffers(
         self,

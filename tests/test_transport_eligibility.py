@@ -8,6 +8,7 @@ import importlib.util
 import json
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -36,7 +37,11 @@ def stage_entry(module: str, name: str, legacy: Callable[..., Any]) -> Callable[
 
 
 @pytest.fixture(autouse=True)
-def transport_options(monkeypatch: pytest.MonkeyPatch) -> None:
+def transport_options(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from core import passthrough_facade as facade
+
+    monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(tmp_path / "absent.json"))
+    monkeypatch.setattr(facade, "_RUNTIME", facade._RuntimeState())
     for key, value in {
         "BRIDGE_TRANSPORT_ROUTING_ENABLED": "true",
         "BRIDGE_TRANSPORT_TEST_SEED_ENABLED": "false",
@@ -46,6 +51,8 @@ def transport_options(monkeypatch: pytest.MonkeyPatch) -> None:
         "BRIDGE_PASSTHROUGH_PRESEND_RETRY_DELAY_S": "0.001",
         "BRIDGE_PASSTHROUGH_PRESEND_RETRY_MAX_DELAY_S": "0.001",
         "BRIDGE_TELEMETRY_ENABLED": "false",
+        "BRIDGE_PASSTHROUGH_STREAM_USAGE_ENABLED": "false",
+        "BRIDGE_ROUTE_CB_ENABLED": "false",
         "BRIDGE_RESILIENCE_ENABLED": "false",
     }.items():
         monkeypatch.setenv(key, value)
@@ -87,6 +94,13 @@ def gateway(
     configs: Mapping | None = None,
 ) -> Iterator[tuple[int, dict[str, Any]]]:
     """Не подменяет do_POST, dispatch, auth или passthrough, только зависимости."""
+    from core import passthrough_facade as facade
+    from core.route_health_policy import RetryBudgetConfig
+
+    # Give wire scenarios a warm budget; cold admission is tested separately.
+    facade._begin_retry_request(RetryBudgetConfig(), 1).release_unused()
+    for _ in range(5):
+        facade._RUNTIME.bucket.admit_primary()
     catalog = _catalog(upstreams, configs or {})
     registry = AdapterRegistry.from_fleet(catalog, ADAPTER_KINDS, lambda: catalog, server)
     monkeypatch.setattr(server, "FLEET", catalog)
@@ -186,7 +200,7 @@ def test_stage_w2_b_hard_eligibility_snapshot(field: str, value: Any) -> None:
 @pytest.mark.semantic_red("judge_sources_before_draw")
 @pytest.mark.parametrize("source", ["header", "body", "extra_body", "trace"])
 @pytest.mark.parametrize("role", ["panel-review-1", "judge-1", "seat-1"])
-def test_stage_w2_b_judge_sources_exclude_droid(source: str, role: str) -> None:
+def test_stage_w2_b_role_sources_apply_droid_policy(source: str, role: str) -> None:
     request = request_body()
     placements = {
         "header": {"headers": {"X-Subagent-Id": role}},
@@ -205,7 +219,7 @@ def test_stage_w2_b_judge_sources_exclude_droid(source: str, role: str) -> None:
         finally:
             adapter.shutdown()
         assert upstream.post_count == 0
-    semantic_equal(actual, False, "judge_sources_before_draw")
+    semantic_equal(actual, not role.startswith("panel-"), "judge_sources_before_draw")
 
 
 @pytest.mark.semantic_red("caller_exclusion_before_post")
@@ -240,7 +254,7 @@ def test_empty_eligible_pool_is_route_unavailable(
 @pytest.mark.semantic_red("canonical_judge_uses_eligible_alternate")
 @pytest.mark.parametrize("source", ["header", "body", "extra_body"])
 @pytest.mark.parametrize("role", ["panel-review-1", "judge-1", "seat-1"])
-def test_canonical_judge_avoids_droid_before_post(
+def test_canonical_role_selects_eligible_transport(
     monkeypatch: pytest.MonkeyPatch, source: str, role: str,
 ) -> None:
     request, headers = request_body(), {}
@@ -256,7 +270,8 @@ def test_canonical_judge_avoids_droid_before_post(
         with gateway(monkeypatch, {"droid": droid, "reserve": reserve}) as (port, _):
             status, _ = post(port, request, headers)
         actual = (status, droid.post_count, droid.body_bytes, reserve.post_count)
-    semantic_equal(actual, (200, 0, 0, 1), "canonical_judge_uses_eligible_alternate")
+    expected = (200, 0, 0, 1) if role.startswith("panel-") else (200, 1, len(json.dumps(request).encode()), 0)
+    semantic_equal(actual, expected, "canonical_judge_uses_eligible_alternate")
 
 
 def test_dynamic_role_denials(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -282,4 +297,4 @@ def test_handler_trace_role_policy(role: object) -> None:
     route = SimpleNamespace(handler=handler, request=request_body(), model_id="m", alias_effort=None)
     policy = _request_policy(route)
     assert policy.role_ids == ((role,) if isinstance(role, str) else ())
-    assert route_eligible({"backend": "droid"}, _facts(), policy) is (not isinstance(role, str))
+    assert route_eligible({"backend": "droid"}, _facts(), policy)

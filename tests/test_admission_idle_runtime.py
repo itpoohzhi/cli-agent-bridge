@@ -177,8 +177,8 @@ def test_claude_p_done_redacted_stderr(monkeypatch, tmp_path) -> None:
     src, dst = tmp_path / "src", tmp_path / "dst"
     src.mkdir()
     (src / ".claude.json").write_text('{"userID": "u1"}', encoding="utf-8")
-    mod._sync_ca_files(src, dst)
-    assert (dst / ".claude.json").is_file()
+    mod._sync_ca_files(src / ".claude", dst / ".claude")
+    assert (dst / ".claude" / ".claude.json").is_file()
     seen: list[Path] = []
     monkeypatch.setattr(http_accept, "load_config", lambda p: seen.append(p) or None)
     http_accept.load_admission_idle_config(env={})

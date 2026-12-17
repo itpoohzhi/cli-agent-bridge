@@ -213,7 +213,7 @@ def test_execute_loop_default_defer_false_uses_extended_cap(monkeypatch):
     assert (out["state"], out["rc"]) == ("done", 0)
 
 
-def test_stage_tool_calls_tolerates_partial_json_and_ignores_empty_list(monkeypatch):
+def test_stage_tool_calls_rejects_partial_wire_json_and_ignores_empty_list(monkeypatch):
     clock = FakeClock()
     runner, _handler, _logs = _runner(monkeypatch, _config(monkeypatch), clock)
     runner.s.commit = lambda: True
@@ -221,9 +221,9 @@ def test_stage_tool_calls_tolerates_partial_json_and_ignores_empty_list(monkeypa
     runtime = importlib.import_module("agy_runtime.activity_runtime")
     runner._activity_runtime = runtime.ActivityRuntime(runner._activity_window)
     fragment = '{"partial": '
-    assert runner.stage(fragment, "tool_calls") is True
+    assert runner.stage(fragment, "tool_calls") is False
     assert runner._activity_window.check_expired(clock.now_s).had_progress is True
-    assert runner.s.buffer.commit_fragments() == (("tool_calls", fragment),)
+    assert runner.s.buffer.commit_fragments() == ()
     runner._activity_window = runner.replay.arm_attempt(300.0)
     runner._activity_runtime = runtime.ActivityRuntime(runner._activity_window)
     assert runner.stage("[]", "tool_calls") is True

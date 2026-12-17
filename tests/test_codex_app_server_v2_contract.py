@@ -266,10 +266,13 @@ def test_catalogue_primary_codex_v2_route_and_sol_efforts() -> None:
     fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
     models = {m["id"]: m for m in fleet["models"]}
     for model_id in ("gpt-6.1-sol", "gpt-6.1-terra"):
-        route_ids = [r["route_id"] for r in models[model_id]["routing"]["routes"]]
-        assert "codex-app-server-v2" in route_ids, (
-            f"{EXPECTED_RED}: fleet.json {model_id} missing codex-app-server-v2 route"
-        )
+        # A single resident backend is now compiled without a redundant routing
+        # table. Its driver still has to implement the versioned v2 contract.
+        assert models[model_id]["backend"] == "codex"
+        backend = fleet["backends"][models[model_id]["backend"]]
+        assert backend["kind"] == "stdio_resident"
+        assert backend["wrapper"] == "codex app-server"
+        assert _active_codex_driver().capabilities.protocol_name == "codex-app-server-v2"
 
 
 def test_recovery_fsm_module_contract() -> None:

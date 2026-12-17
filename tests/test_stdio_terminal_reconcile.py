@@ -250,7 +250,7 @@ def test_disabled_reconciler_passthrough() -> None:
     [
         ("agy-stream-json", True),
         ("codex-jsonl", False),
-        ("claude-stream-json", False),
+        ("claude-stream-json", True),
         ("stream-json", False),
         (None, False),
     ],
@@ -264,7 +264,7 @@ def test_should_reconcile_protocol_allowlist(
 
 def test_constants_contract() -> None:
     """Константы allowlist и бюджета соответствуют брифу W0-B."""
-    assert RECONCILE_PROTOCOLS == frozenset({"agy-stream-json"})
+    assert RECONCILE_PROTOCOLS == frozenset({"agy-stream-json", "claude-stream-json"})
     assert DEFAULT_MAX_ACCUM_BYTES == 4 * 1024 * 1024
 
 

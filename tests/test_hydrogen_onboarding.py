@@ -22,9 +22,9 @@ MODEL = "gemini-4-hydrogen"
 EFFORTS = ["low", "medium", "high", "xhigh"]
 ALIASES = tuple(f"{MODEL}-{effort}" for effort in EFFORTS)
 CARBON = "gemini-4-carbon"
-SIBLINGS = ("gemini-4-argon", "gemini-3.8-flash")
-SIBLING_EFFORTS = ["low", "medium", "high"]
-AGY_BINARY_SHA256 = "e872cc54b5381f401c798fc947937a0a930876b849bc3fee654996ba4ab236a8"
+SIBLINGS = ("gemini-4-neon",)
+SIBLING_EFFORTS = ["low", "medium", "high", "xhigh"]
+AGY_BINARY_SHA256 = "7cd27f5a70f4ac8987f71f63bd46cea9be4eb02eb7782495dce665c7b37adc11"
 _BRIDGE_PY = ROOT / "bridges" / "agy-bridge" / "server.py"
 
 
@@ -115,15 +115,14 @@ def test_model_modalities_helper_contract() -> None:
 
 GOOGLE_MODELS = (MODEL, CARBON, *SIBLINGS)
 FLAG = "BRIDGE_EFFORT_CATALOG_ENABLED"
-LEGACY_EFFORTS = SIBLING_EFFORTS
+LEGACY_EFFORTS = ["low", "medium", "high"]
 
 
-def test_hub_modalities_image_for_all_four_google_models_in_sync_with_bridge() -> None:
+def test_hub_modalities_image_for_active_google_models_in_sync_with_bridge() -> None:
     """Ядро `:9882` ↔ мост AGY: modalities == ["text", "image"] == `input` fleet.json моста."""
     cards = {card["id"]: card for card in server._build_models_list()}
     bridge_fleet = _load_json(ROOT / "bridges" / "agy-bridge" / "fleet.json")
     for model_id in GOOGLE_MODELS:
-        assert model_id in server.MULTIMODAL_MODELS, model_id
         assert model_id in cards, model_id
         assert cards[model_id]["modalities"] == ["text", "image"], model_id
         assert cards[model_id]["modalities"] == _model(bridge_fleet, model_id)["input"], model_id
@@ -133,7 +132,7 @@ def test_bridge_fleet_image_proof_formats_are_verified_only() -> None:
     fleet = _load_json(ROOT / "bridges" / "agy-bridge" / "fleet.json")
     for model_id in GOOGLE_MODELS:
         images = _model(fleet, model_id)["images"]
-        assert images["verified_at"] == "2026-11-13", model_id
+        assert images["verified_at"] == "2026-12-10", model_id
         assert images["proof"]["formats"] == [
             "image/png", "image/jpeg", "image/gif", "image/webp",
         ], model_id
@@ -162,17 +161,17 @@ def test_effort_catalog_flag_off_hides_xhigh_and_passes_effort_through(
     assert resolve_passthrough_effort("xhigh", None, spec, enabled=False) == EffortResolution()
 
 
-def test_effort_catalog_flag_on_advertises_xhigh_for_hydrogen_only(
+def test_effort_catalog_flag_on_advertises_current_google_ladders(
     effort_flag_env: pytest.MonkeyPatch,
 ) -> None:
     effort_flag_env.setenv(FLAG, "true")
     cards = {card["id"]: card for card in server._build_models_list()}
     assert cards[MODEL]["supported_reasoning_efforts"] == ["low", "medium", "high", "xhigh"]
     assert cards[MODEL]["default_reasoning_effort"] == "high"
-    assert cards[CARBON]["supported_reasoning_efforts"] == ["off"]
-    assert cards[CARBON]["default_reasoning_effort"] == "off"
+    assert cards[CARBON]["supported_reasoning_efforts"] == ["low", "medium", "high"]
+    assert cards[CARBON]["default_reasoning_effort"] == "high"
     for model_id in SIBLINGS:
-        assert "xhigh" not in cards[model_id]["supported_reasoning_efforts"], model_id
+        assert cards[model_id]["supported_reasoning_efforts"] == EFFORTS, model_id
 
 
 # ---- мост AGY: fleet.json и effort-лестница --------------------------------------
@@ -196,10 +195,10 @@ def test_agy_bridge_fleet_registers_hydrogen_with_confirmed_images() -> None:
     assert "image/png" in proof["formats"]
 
 
-def test_agy_bridge_siblings_keep_three_level_ladder() -> None:
+def test_agy_bridge_siblings_have_current_ladders() -> None:
     fleet = _load_json(ROOT / "bridges" / "agy-bridge" / "fleet.json")
-    assert _model(fleet, CARBON)["efforts"] == ["off"]
-    assert _model(fleet, CARBON)["default_effort"] == "off"
+    assert _model(fleet, CARBON)["efforts"] == ["low", "medium", "high"]
+    assert _model(fleet, CARBON)["default_effort"] == "high"
     for model_id in SIBLINGS:
         assert _model(fleet, model_id)["efforts"] == SIBLING_EFFORTS, model_id
 
@@ -215,7 +214,7 @@ def test_agy_bridge_cli_effort_levels_include_xhigh(bridge_module: Any) -> None:
     for model_id in GOOGLE_MODELS:
         assert model_id in bridge_module.FLEET["models"], model_id
     assert bridge_module.FLEET["models"][MODEL]["efforts"] == EFFORTS
-    assert bridge_module.FLEET["models"][CARBON]["efforts"] == ["off"]
+    assert bridge_module.FLEET["models"][CARBON]["efforts"] == ["low", "medium", "high"]
     for model_id in SIBLINGS:
         assert bridge_module.FLEET["models"][model_id]["efforts"] == SIBLING_EFFORTS
 
@@ -259,12 +258,12 @@ def _body(model: str, effort: str) -> dict[str, Any]:
     }
 
 
-def test_xhigh_is_accepted_by_effort_check_for_hydrogen_and_carbon(
+def test_xhigh_is_accepted_by_effort_check_for_hydrogen_and_neon(
     bridge_module: Any,
 ) -> None:
     http_bridge = _Http(bridge_module)
     try:
-        for model_id in (MODEL, CARBON):  # xhigh принят: у Hydrogen в лестнице, у Carbon клампится в off
+        for model_id in (MODEL, "gemini-4-neon"):
             code, payload = http_bridge.post(_body(model_id, "xhigh"))
             assert code == 400
             assert payload["error"]["type"] == "unsupported_parameter", model_id
@@ -272,7 +271,7 @@ def test_xhigh_is_accepted_by_effort_check_for_hydrogen_and_carbon(
         http_bridge.close()
 
 
-@pytest.mark.parametrize("model_id", SIBLINGS)
+@pytest.mark.parametrize("model_id", (CARBON,))
 def test_xhigh_rejected_with_400_on_each_three_level_sibling(
     bridge_module: Any, model_id: str
 ) -> None:

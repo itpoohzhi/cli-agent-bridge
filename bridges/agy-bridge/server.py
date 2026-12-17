@@ -111,6 +111,9 @@ from typing import Any, Callable, NamedTuple, cast, final
 _BRIDGE_DIR = str(Path(__file__).resolve().parent)
 if _BRIDGE_DIR not in sys.path:
     sys.path.insert(0, _BRIDGE_DIR)
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 import anthropic_runtime as _ant_rt  # noqa: E402
 import stat_sha_cache as _stat_sha_cache  # noqa: E402
@@ -4483,17 +4486,17 @@ class _TranscriptTail(InterruptionTailState):
         except OSError:
             return
         rewritten = False
-        if size < self._offset:  # файл переписан с нуля — читаем заново
+        if size < self._offset + len(self._buf):  # файл переписан с нуля — читаем заново
             _log(
                 f"tail-rewrite cid={self._cid8()}: size {size} < offset {self._offset}"
             )
             self._offset, self._buf = 0, b""
             rewritten = True
-        if size == self._offset:
+        if size == self._offset + len(self._buf):
             return
         try:
             with open(path, "rb") as fh:
-                _ = fh.seek(self._offset)
+                _ = fh.seek(self._offset + len(self._buf))
                 chunk = fh.read(TRANSCRIPT_READ_MAX)
         except OSError:
             return

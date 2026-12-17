@@ -21,7 +21,7 @@ def test_b4b_apply_quota_and_legacy_action() -> None:
     cache = SimpleNamespace(record_429=lambda rid, ttl_s, reason: recorded.append((rid, ttl_s, reason)))
     out = apply_quota_429(RouteRefusal(429, (), b""), SimpleNamespace(reset_s=15, reason="rpm"), SimpleNamespace(_QUOTA_CB_CACHE=cache), "r1")
     out_nocache = apply_quota_429(RouteRefusal(429, (), b""), SimpleNamespace(reset_s=90, reason="tpm"), SimpleNamespace(_QUOTA_CB_CACHE=SimpleNamespace()), "r2")
-    assert (recorded, dict(out.response_headers)["Retry-After"], dict(out_nocache.response_headers)["Retry-After"]) == ([("r1", 15, "rpm")], "60", "90")
+    assert (recorded, dict(out.response_headers)["Retry-After"], dict(out_nocache.response_headers)["Retry-After"]) == ([("r1", 60, "rpm")], "60", "90")
     fo_on = RouteFailover(statuses=frozenset({502}), quota_failover_opt_in=True)
     fo_statuses = RouteFailover(statuses=frozenset({404}), quota_failover_opt_in=False)
     fo_off = RouteFailover()

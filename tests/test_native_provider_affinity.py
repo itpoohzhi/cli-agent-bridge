@@ -25,11 +25,11 @@ def _load_fleet():
 @pytest.mark.parametrize(
     "model_id,expected_provider",
     [
-        ("gemini-3.8-flash-agy", "agy"),
+        ("gemini-4-neon", "agy"),
         ("gemini-3.8-flash", "droid"),
         ("claude-sonnet-5-5", "claude-p"),
-        ("deepseek-v4.1-flash", "opencode-go-sub1"),
-        ("gpt-6.1-sol", "openai-key-2"),
+        ("deepseek-v4.1-flash", "neuralwatt"),
+        ("gpt-6.1-sol", "codex"),
     ],
 )
 def test_native_provider_priority(model_id, expected_provider):
@@ -83,12 +83,12 @@ def test_droid_upstream_model(droid_model, upstream_model):
 EXPECTED_FAMILY_PROVIDER = {
     "Google": "agy",
     "Anthropic": "claude-p",
-    "OpenAI": "openai-key-2",
-    "DeepSeek": "deepseek-direct",
+    "OpenAI": "codex",
+    "DeepSeek": {"neuralwatt", "neuralwatt-flex", "neuralwatt-speed"},
     "Meta": "muse",
 }
 
-# gemini-3.8-flash маршрутизируется в droid намеренно (agy отвечает 503 No capacity); явный AGY — `-agy`.
+# The raw compiled owner is Droid; runtime droid_off remaps the base model.
 DROID_ROUTED_CANONICAL = frozenset({"gemini-3.8-flash"})
 
 
@@ -106,13 +106,15 @@ def test_native_provider_affinity_invariant():
             for a in info.get("alternates", [])
         ]
 
-        if model_id in DROID_ROUTED_CANONICAL:
+        if model_id.startswith("opencode-go/"):
+            assert provider == "opencode-resident"
+        elif model_id in DROID_ROUTED_CANONICAL:
             assert provider == "droid", f"{model_id} should be droid, got {provider}"
         elif model_id.endswith("-droid"):
             assert provider == "droid", f"{model_id} should be droid, got {provider}"
         elif family in EXPECTED_FAMILY_PROVIDER:
             expected = EXPECTED_FAMILY_PROVIDER[family]
-            assert provider == expected, (
+            assert provider in ({expected} if isinstance(expected, str) else expected), (
                 f"{model_id} (family={family}) should be {expected}, got {provider}"
             )
             assert provider not in aggregators, (
@@ -145,31 +147,16 @@ def _backend_aliases(model, backend, efforts):
 
 
 def test_explicit_effort_alias_contract():
-    """Все 35 effort-алиасов, включая отдельный AGY Flash; Carbon без effort."""
-    expected = {
-        **_backend_aliases(
-            "gemini-3.8-flash-droid", "droid", ("low", "medium", "high")
-        ),
-        **_backend_aliases(
-            "gpt-6.1-sol-droid", "droid", ("low", "medium", "high", "max")
-        ),
-        **_backend_aliases(
-            "claude-sonnet-5-5-droid", "droid", ("low", "medium", "high", "max")
-        ),
-        **_backend_aliases("gpt-6.1-sol", "codex", ("low", "medium", "high", "max")),
-        **_backend_aliases("gemini-3.8-flash", "droid", ("low", "medium", "high")),
-        **_backend_aliases("gemini-3.8-flash-agy", "agy", ("low", "medium", "high")),
-        **_backend_aliases(
-            "claude-sonnet-5-5", "claude-p", ("low", "medium", "high", "max")
-        ),
-        **_backend_aliases("claude-opus-5-5", "claude-p", ("medium", "high")),
-        **_backend_aliases("claude-haiku-5-5", "opencode-go-claude", ("low",)),
-        **_backend_aliases("gemini-4-argon", "agy", ("low", "medium", "high")),
-        **_backend_aliases(
-            "gemini-4-hydrogen", "agy", ("low", "medium", "high", "xhigh")
-        ),
-    }
-    assert _load_fleet().get("aliases", {}) == expected
+    """Every configured alias resolves to its owner and a declared effort."""
+    fleet = _load_fleet()
+    models = {m["id"]: m for m in fleet["models"]}
+    for alias_id, alias in fleet["aliases"].items():
+        model = models[alias["backend_id"]]
+        assert alias["backend"] == model["backend"], alias_id
+        assert alias["effort"] in model["efforts"], alias_id
+        assert alias_id.endswith(f'-{alias["effort"]}')
+    for retired in ("gemini-4-argon", "gemini-3.8-flash-agy"):
+        assert not any(a.startswith(retired) for a in fleet["aliases"])
 
 
 @pytest.mark.parametrize("droid_model,expected_upstream", [
@@ -236,27 +223,12 @@ def test_passthrough_target_model_rewriting():
 
 
 def test_exact_effort_alias_count():
-    """Проверяет ровно 35 effort-алиасов; Carbon без алиасов."""
-    fleet = _load_fleet()
-    aliases = fleet.get("aliases", {})
-    assert len(aliases) == 35, f"Expected 35 total aliases in fleet, got {len(aliases)}"
-    target_aliases = [
-        k
-        for k in aliases
-        if any(
-            m in k
-            for m in (
-                "gemini-3.8-flash",
-                "gemini-4-argon",
-                "gemini-4-hydrogen",
-                "gpt-6.1-sol",
-                "claude-sonnet-5-5",
-            )
-        )
-    ]
-    assert len(target_aliases) == 32, (
-        f"Expected 32 target aliases including Argon, Hydrogen and AGY Flash, got {len(target_aliases)}"
-    )
+    """Alias inventory matches the provider compiler, including retired removals."""
+    from core.fleet_compiler import compile_from_disk, default_kinds
+    compiled = compile_from_disk(providers_path=ROOT / "providers.d",
+        fleet_meta_path=ROOT / "providers.d" / "_fleet.yaml", kinds=default_kinds())
+    assert _load_fleet()["aliases"] == compiled.fleet["aliases"]
+    assert len(_load_fleet()["aliases"]) == 80
 
 
 def test_manifest_priority_values():
@@ -290,7 +262,7 @@ def test_fallback_candidate_ranking_to_droid_when_native_fails():
 
 
 class TestNativeProviderE2ERouting(BridgeCase):
-    """Сквозной HTTP-тест маршрутизации к нативному passthrough-провайдеру."""
+    """HTTP routing to AGY, the active native Google passthrough provider."""
 
     def setUp(self):
         super().setUp()
@@ -302,9 +274,9 @@ class TestNativeProviderE2ERouting(BridgeCase):
         self.upstream = FakeUpstream()
         self.addCleanup(self.upstream.close)
         data = load_raw_fleet()
-        data["backends"]["codex"]["enabled"] = True
-        data["backends"]["codex"]["base_url"] = f"http://127.0.0.1:{self.upstream.port}/v1"
-        data["backends"]["codex"].pop("api_key_env", None)
+        data["backends"]["agy"]["enabled"] = True
+        data["backends"]["agy"]["base_url"] = f"http://127.0.0.1:{self.upstream.port}/v1"
+        data["backends"]["agy"].pop("api_key_env", None)
         server.FLEET = server._build_catalog(data)
         saved = server.BACKENDS
         self.addCleanup(setattr, server, "BACKENDS", saved)
@@ -316,21 +288,21 @@ class TestNativeProviderE2ERouting(BridgeCase):
             {
                 "id": "chatcmpl-native-test",
                 "object": "chat.completion",
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong from native codex"}, "finish_reason": "stop"}],
-                "model": "gpt-6.1-sol",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong from native agy"}, "finish_reason": "stop"}],
+                "model": "gemini-4-hydrogen",
             },
         )
 
     def test_native_provider_e2e_routing(self):
         status, body = self._post_json(
             {
-                "model": "gpt-6.1-sol",
+                "model": "gemini-4-hydrogen",
                 "messages": [{"role": "user", "content": "ping"}],
             }
         )
         self.assertEqual(status, 200)
-        self.assertEqual(body["choices"][0]["message"]["content"], "pong from native codex")
-        self.assertEqual(body["model"], "gpt-6.1-sol")
+        self.assertEqual(body["choices"][0]["message"]["content"], "pong from native agy")
+        self.assertEqual(body["model"], "gemini-4-hydrogen")
 
 
 class TestDroidModelE2ERouting(BridgeCase):

@@ -59,6 +59,7 @@ def test_server_quarantine_uses_shared_post_entry() -> None:
         for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef) and node.name == "do_POST"
     )
+    method.decorator_list = []  # Test the dispatch body independently of request scope.
     calls: list[object] = []
     facade = SimpleNamespace(handle_post=lambda handler, host: calls.append(handler))
     namespace: dict[str, Any] = {

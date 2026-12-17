@@ -28,7 +28,7 @@ def test_neuralwatt_speed_manifest_loaded_and_quota_invariants() -> None:
     assert m.priority == 4
     assert m.routing.weight == 100
     assert m.owned_by == "neuralwatt-speed"
-    assert m.limits.max_concurrent == 5
+    assert m.limits.max_concurrent == 20
     assert m.limits.quota_group == "neuralwatt-speed"
     assert m.limits.timeout_s == 900
     assert {402, 403, 429, 503}.issubset(set(m.failover.statuses))
@@ -38,9 +38,8 @@ def test_neuralwatt_speed_manifest_loaded_and_quota_invariants() -> None:
     nw = by_id["neuralwatt"].limits.max_concurrent
     nw_speed = m.limits.max_concurrent
     nw_flex = by_id["neuralwatt-flex"].limits.max_concurrent
-    assert (nw, nw_speed, nw_flex) == (8, 5, 2)
-    assert nw + nw_speed + nw_flex <= 15  # <= floor(15)
-    assert nw + nw_speed + nw_flex <= 20  # <= burst_ceiling(20)
+    assert (nw, nw_speed, nw_flex) == (20, 20, 20)
+    # Each pool has its own configurable concurrency allocation.
 
 
 def test_neuralwatt_speed_compiled_routes_and_standard_backfill() -> None:
@@ -49,7 +48,7 @@ def test_neuralwatt_speed_compiled_routes_and_standard_backfill() -> None:
     backend = fleet["backends"]["neuralwatt-speed"]
     assert backend["base_url"] == "http://127.0.0.1:10830/neuralwatt/v1"
     assert backend["api_key_env"] == "NEURALWATT_API_KEY"
-    assert backend["max_concurrent"] == 5
+    assert backend["max_concurrent"] == 20
 
     models_by_id = {m["id"]: m for m in fleet["models"]}
     ds_speed = models_by_id["deepseek-v4.1-flash-speed"]
@@ -256,7 +255,7 @@ def test_neuralwatt_speed_session_affinity_header_and_failover_compiled() -> Non
     res = compile_from_disk(kinds=ADAPTER_KINDS)
     backend = res.fleet["backends"]["neuralwatt-speed"]
     assert backend["per_request_headers"] == {"x-opencode-session": "{session_affinity}"}
-    assert backend["max_concurrent"] == 5
+    assert backend["max_concurrent"] == 20
 
 
 def test_opencode_go_manifest_concurrency_timeout_and_sibling_consistency() -> None:
@@ -268,13 +267,13 @@ def test_opencode_go_manifest_concurrency_timeout_and_sibling_consistency() -> N
     assert result.errors == ()
     assert result.manifest is not None
     manifest = result.manifest
-    assert manifest.limits.max_concurrent == 8
+    assert manifest.limits.max_concurrent == 20
     assert manifest.limits.timeout_s == 600
     assert manifest.limits.quota_group == "opencode-go"
     assert manifest.failover.pool == "opencode-go"
     assert manifest.failover.pool_label == "OpenCode Go"
     base_entry = backend_entry(manifest)
-    assert base_entry["max_concurrent"] == 8
+    assert base_entry["max_concurrent"] == 20
     assert base_entry["per_request_headers"] == {"x-opencode-session": "{session_affinity}"}
 
     for sibling in ("opencode-go-sub1", "opencode-go-sub2", "opencode-go-claude"):

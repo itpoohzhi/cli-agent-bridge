@@ -151,7 +151,7 @@ def _provider_allowed(route: PostRoute) -> bool:
 
 
 def _auth_allowed(route: PostRoute) -> bool:
-    if route.host._auth_ok(route.handler):
+    if route.host._auth_ok(route.handler) or route.ingress.deferred_passthrough_auth:
         return True
     route.handler._reject(
         401,

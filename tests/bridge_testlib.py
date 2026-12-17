@@ -179,6 +179,21 @@ def install_droid_stand(data=None):
     return server.FLEET
 
 
+def monkeypatch_droid_fleet(monkeypatch, preflight_backends=("droid",)):
+    """Подставить изолированный FLEET/BACKENDS с droid.enabled=True через monkeypatch."""
+    fleet = server._build_catalog(droidify_raw_fleet(load_raw_fleet()))
+    backends = server.AdapterRegistry.from_fleet(
+        fleet, server.ADAPTER_KINDS, lambda: server.FLEET, server
+    )
+    monkeypatch.setattr(server, "FLEET", fleet)
+    monkeypatch.setattr(server, "BACKENDS", backends)
+    for name in preflight_backends:
+        adapter = backends.get(name)
+        assert adapter is not None, f"backend {name!r} missing in droid test stand"
+        monkeypatch.setattr(adapter, "preflight", lambda: (True, ""))
+    return fleet, backends
+
+
 def find_model(data, model_id):
     for item in data["models"]:
         if item["id"] == model_id:
@@ -259,6 +274,17 @@ def make_receipt(image_path, digest, **override):
         for mid, model in server.FLEET["models"].items()
         if model.get("backend") == "droid"
     }
+    if not droid_models:
+        # В боевом fleet.json droid выключен: юнит-тесты receipt без стенда
+        # используют минимальную синтетическую модель с валидным контрактом schema-2.
+        droid_models = {
+            "gpt-6.1-sol-droid": {
+                "id": "gpt-6.1-sol-droid",
+                "backend": "droid",
+                "efforts": ["low", "medium", "high"],
+                "default_effort": "high",
+            }
+        }
     qualified = {mid: sorted(ids) for mid in droid_models}
     # Поуровневые цели строятся из того же стендового каталога, что и qualified_models,
     # чтобы receipt оставался согласованным при любой мутации fleet.json в тесте.

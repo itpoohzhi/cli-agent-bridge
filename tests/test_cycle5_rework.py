@@ -518,9 +518,12 @@ class TestRw013ProfilePath(unittest.TestCase):
             )
         )
 
+    def test_rw013_numeric_yaml_comment_is_readable(self):
+        self.assertEqual(self.parse("        config:\n          maxBytes: 5 # c\n"), 5)
+
     def test_rw013_non_numeric_value_is_unreadable(self):
         """RW-013: нечисловое и отрицательное значение - None."""
-        for value in ("abc", "-1", "5 # c", "''", ""):
+        for value in ("abc", "-1", "''", ""):
             with self.subTest(value=value):
                 self.assertIsNone(
                     self.parse("        config:\n          maxBytes: %s\n" % value)

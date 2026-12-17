@@ -29,7 +29,7 @@ MODELS = (
     "claude-haiku-5-5",
     "claude-opus-5-5",
     "gemini-3.8-flash",
-    "gemini-4-argon",
+    "gemini-4-neon",
     "muse-wonder-1.0",
     "muse-wonder-full-1.0",
     "deepseek-v4.1-flash",
@@ -230,7 +230,12 @@ class TestDshSubagentDiscovery(unittest.TestCase):
             sink=sink,
         )
         self.assertEqual(sink.status, 200, b"".join(sink.chunks))
-        self.assertEqual(self.requests[-1], ("/v1/chat/completions", raw))
+        expected = dict(request)
+        if self.response_stream:
+            expected["stream_options"] = {"include_usage": True}
+        path, wire = self.requests[-1]
+        self.assertEqual(path, "/v1/chat/completions")
+        self.assertEqual(json.loads(wire), expected)
         self.assertEqual(self.adapter.active_count(), 0)
         self.assertEqual(self.adapter.process_budget.used, 0)
         return sink

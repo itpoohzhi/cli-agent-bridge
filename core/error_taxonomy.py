@@ -20,7 +20,7 @@ _INTERRUPTED_RE: Final[re.Pattern[str]] = re.compile(
     r"\bpi_ai_error\b|\binterrupted\b|upstream[_ -]interrupted", re.IGNORECASE
 )
 _TRANSPORT_RE: Final[re.Pattern[str]] = re.compile(
-    r"connection|network|socket|premature[ _-]?eof|econn(?:reset|refused)|broken pipe",
+    r"connection|network|socket|(?:premature|unexpected)[ _-]?eof|:\s*\"?\s*eof\b|econn(?:reset|refused)|broken pipe",
     re.IGNORECASE,
 )
 _RETRY_AFTER_RE: Final[re.Pattern[str]] = re.compile(

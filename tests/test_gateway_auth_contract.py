@@ -78,6 +78,6 @@ def test_auth_ok_revokes_stale_module_keys_when_file_key_present(
 
 def test_effort_alias_keeps_explicit_effort(wire: Any) -> None:
     assert (
-        wire.call({"model": "gpt-6.1-terra-high", "reasoning_effort": "low"})[0] == 200
+        wire.call({"model": "gemini-4-neon-high", "reasoning_effort": "low"})[0] == 200
     )
     assert json.loads(wire.records[-1][1])["reasoning_effort"] == "low"

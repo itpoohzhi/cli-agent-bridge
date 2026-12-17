@@ -28,8 +28,38 @@ from core.route_health_policy import (
     classify_provider_failure,
     normalize_model_route,
 )
-from tests.test_request_attribution import wire as wire
+from types import SimpleNamespace
+from tests.test_transport_eligibility import gateway, post, transport_options as transport_options
+from tests.transport_test_support import RecordingUpstream
 from tests.transport_test_support import semantic_equal
+
+
+@pytest.fixture
+def wire(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Synthetic passthrough catalog: no dependency on production CLI kinds."""
+    records = []
+    with RecordingUpstream() as upstream:
+        def respond(handler: Any, raw: bytes) -> None:
+            records.append((dict(handler.headers.items()), raw))
+            if json.loads(raw).get("stream"):
+                upstream.sse(handler, b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+            else:
+                upstream.json(handler, {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]})
+
+        upstream.respond = respond
+        with gateway(monkeypatch, dict.fromkeys(("codex", "agy", "droid"), upstream)) as (port, catalog):
+            model = catalog["models"].pop("m")
+            model.pop("routing")
+            for model_id, backend in (("gpt-6.1-terra", "codex"), ("gemini-4-hydrogen", "agy")):
+                catalog["models"][model_id] = dict(model, id=model_id, backend=backend,
+                    efforts=["low", "medium", "high", "xhigh"])
+            catalog["order"] = list(catalog["models"])
+
+            def call(body: dict, headers: dict | None = None) -> tuple:
+                status, raw = post(port, body, headers)
+                return status, (), raw
+
+            yield SimpleNamespace(call=call, records=records)
 
 
 def _model() -> dict[str, Any]:
@@ -233,7 +263,7 @@ def test_hydrogen_xhigh_alias_keeps_native_family_and_effort(wire: Any) -> None:
 
 
 @pytest.mark.parametrize("source", ["header", "body", "extra_body"])
-def test_explicit_droid_judge_denial_survives_late_host_catalog_patch(
+def test_droid_panel_role_denial_survives_late_host_catalog_patch(
     wire: Any, monkeypatch: pytest.MonkeyPatch, source: str,
 ) -> None:
     monkeypatch.delenv("DROID_DENY_SUBAGENT_PREFIXES", raising=False)
@@ -248,6 +278,6 @@ def test_explicit_droid_judge_denial_survives_late_host_catalog_patch(
     else:
         request["extra_body"] = {"subagent_id": "panel-judge-1"}
     status, _, raw = wire.call(request, headers)
-    assert status == 403
-    assert json.loads(raw)["error"]["type"] == "droid_forbidden_for_role"
+    assert status == 503
+    assert json.loads(raw)["error"]["type"] == "route_unavailable"
     assert wire.records == []

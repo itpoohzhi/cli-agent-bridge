@@ -11,18 +11,24 @@ from unittest.mock import Mock
 import pytest
 
 import server
+from tests.bridge_testlib import monkeypatch_droid_fleet
 from tests.test_request_attribution import route as route
 from tools import droid_image, droid_probe_config, receipt_schema
 
 
-@pytest.fixture(autouse=True)
-def available_test_backend(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(server.BACKENDS.get("droid"), "preflight", lambda: (True, ""))
+@pytest.fixture
+def droid_route(
+    monkeypatch: pytest.MonkeyPatch, route: Callable[..., Any]
+) -> Callable[..., Any]:
+    monkeypatch_droid_fleet(monkeypatch, preflight_backends=("droid",))
+    return route
 
 
 @pytest.mark.parametrize("autonomy", [None, "", " ", "off", "low", "medium"])
 def test_safe_autonomy_at_http_boundary(
-    route: Callable[..., Any], monkeypatch: pytest.MonkeyPatch, autonomy: str | None
+    droid_route: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+    autonomy: str | None,
 ) -> None:
     monkeypatch.delenv("DROID_DEFAULT_AUTONOMY", raising=False)
     monkeypatch.delenv("DROID_ALLOW_HIGH_AUTONOMY", raising=False)
@@ -30,7 +36,7 @@ def test_safe_autonomy_at_http_boundary(
     monkeypatch.setattr(server.Handler, "_prompt_guard", lambda *_: (0, "-", 0))
     monkeypatch.setattr(server.Handler, "_context_gate", lambda _, req, *a: (req, None))
     monkeypatch.setattr(server, "_is_detached_enabled", lambda: False)
-    h = route(
+    h = droid_route(
         {
             "model": "gemini-3.8-flash",
             "autonomy": autonomy,
@@ -50,7 +56,9 @@ def test_safe_autonomy_at_http_boundary(
 
 @pytest.mark.parametrize("permission", [None, "0", "false", "garbage"])
 def test_high_autonomy_is_rejected_before_spawn(
-    route: Callable[..., Any], monkeypatch: pytest.MonkeyPatch, permission: str | None
+    droid_route: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+    permission: str | None,
 ) -> None:
     if permission is None:
         monkeypatch.delenv("DROID_ALLOW_HIGH_AUTONOMY", raising=False)
@@ -58,7 +66,7 @@ def test_high_autonomy_is_rejected_before_spawn(
         monkeypatch.setenv("DROID_ALLOW_HIGH_AUTONOMY", permission)
     spawn = Mock(side_effect=AssertionError("Процесс не должен запускаться"))
     monkeypatch.setattr(server.subprocess, "Popen", spawn)
-    h = route({"model": "gemini-3.8-flash", "autonomy": "high"})
+    h = droid_route({"model": "gemini-3.8-flash", "autonomy": "high"})
     assert h._send.call_args.args[0] == 400
     assert h._send.call_args.args[1]["error"]["type"] in {
         "autonomy_forbidden",
@@ -90,22 +98,23 @@ def test_configured_autonomy_default(
     "sid", ["panel-judge-k1", "JUDGE-k1", "seat-k1", "PANEL-JUDGE-K1"]
 )
 def test_judges_cannot_spawn_droid(
-    route: Callable[..., Any], monkeypatch: pytest.MonkeyPatch, sid: str
+    droid_route: Callable[..., Any], monkeypatch: pytest.MonkeyPatch, sid: str
 ) -> None:
-    monkeypatch.delenv("DROID_DENY_SUBAGENT_PREFIXES", raising=False)
+    # AD-001: судейские роли блокируются явным DROID_DENY_SUBAGENT_PREFIXES.
+    monkeypatch.setenv("DROID_DENY_SUBAGENT_PREFIXES", "panel-judge-,judge-,seat-")
     spawn = Mock(side_effect=AssertionError("Процесс судьи не должен запускаться"))
     monkeypatch.setattr(server.subprocess, "Popen", spawn)
-    h = route({"model": "gemini-3.8-flash"}, {"x-sUbAgEnT-iD": sid})
+    h = droid_route({"model": "gemini-3.8-flash"}, {"x-sUbAgEnT-iD": sid})
     assert h._send.call_args.args[0] == 403
     assert h._send.call_args.args[1]["error"]["type"] == "droid_forbidden_for_role"
     spawn.assert_not_called()
 
 
 def test_custom_judge_prefixes(
-    route: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+    droid_route: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("DROID_DENY_SUBAGENT_PREFIXES", " custom-, other- ")
-    h = route({"model": "gemini-3.8-flash"}, {"X-Subagent-Id": "CUSTOM-1"})
+    h = droid_route({"model": "gemini-3.8-flash"}, {"X-Subagent-Id": "CUSTOM-1"})
     assert h._send.call_args.args[0] == 403
 
 

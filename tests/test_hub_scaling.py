@@ -24,9 +24,9 @@ class TestHubScalingDefaults(unittest.TestCase):
 
     def test_timeouts_are_floats_with_safe_defaults(self):
         self.assertEqual(server.QUEUE_TIMEOUT_S, 900.0)
-        self.assertEqual(server.TIMEOUT_S, 1800.0)
+        self.assertEqual(server.TIMEOUT_S, 3600.0)
         self.assertEqual(server.KEEPALIVE_S, 10.0)
-        self.assertEqual(server.IDLE_TIMEOUT_S, 120.0)
+        self.assertEqual(server.IDLE_TIMEOUT_S, 600.0)
         for value in (
             server.QUEUE_TIMEOUT_S,
             server.TIMEOUT_S,
@@ -47,8 +47,10 @@ class TestHubScalingDefaults(unittest.TestCase):
         self.assertEqual(server.SUBAGENT_MAX_CONCURRENT, 128)
         self.assertEqual(data["admission"]["max_http_connections"], 128)
         self.assertEqual(data["admission"]["max_inflight_body_bytes"], 536870912)
-        for name in ("codex", "agy", "opencode-zen", "claude-p"):
-            self.assertEqual(data["backends"][name]["max_concurrent"], 128, name)
+        for name, expected in (
+            ("codex", 20), ("agy", 128), ("opencode-zen", 128), ("claude-p", 20)
+        ):
+            self.assertEqual(data["backends"][name]["max_concurrent"], expected, name)
         self.assertEqual(data["backends"]["muse"]["max_concurrent"], 64)
 
     def test_shipped_muse_concurrency_matches_fleet_catalog(self):

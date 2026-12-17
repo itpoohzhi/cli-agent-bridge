@@ -65,6 +65,8 @@ def test_relay_preserves_usage_after_disconnect_or_large_tail(
         _response_headers=lambda _resp: [],
         _stream_io_error=lambda *_args: False,
         _stream_success=lambda _outcome: True,
+        _input_includes_cache=lambda: False,
+        _response_readline=lambda resp, _model="": resp.readline,
     )
 
     def relay(_readline: Any, write: Any, **kw: Any) -> Any:

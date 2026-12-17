@@ -95,10 +95,10 @@ def test_passthrough_legacy_when_flag_off_or_no_catalog_efforts() -> None:
     assert not resolve_passthrough_effort("off", None, no_efforts, enabled=True).apply
 
 
-def _widen_terra_efforts(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Каталог `gpt-6.1-terra` с efforts [low, medium, high] и сброс кэша спек effort."""
-    terra = server.FLEET["models"]["gpt-6.1-terra"]
-    monkeypatch.setitem(terra, "efforts", ["low", "medium", "high"])
+def _set_carbon_efforts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Каталог `gemini-4-carbon` с efforts [low, medium, high] и сброс кэша спек effort."""
+    carbon = server.FLEET["models"]["gemini-4-carbon"]
+    monkeypatch.setitem(carbon, "efforts", ["low", "medium", "high"])
     monkeypatch.setattr(server, "_EFFORT_SPECS_CACHE", (None, {}))  # кэш не утекает между тестами
 
 
@@ -109,15 +109,15 @@ def _sent_request(handler: Any) -> dict[str, Any]:
 def test_route_clamps_effort_only_with_flag(
     route: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _widen_terra_efforts(monkeypatch)
+    _set_carbon_efforts(monkeypatch)
     monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(tmp_path / "absent.json"))
     monkeypatch.delenv("BRIDGE_EFFORT_CATALOG_ENABLED", raising=False)
-    handler, _ = route({"model": "gpt-6.1-terra", "reasoning_effort": "off"})
-    assert _sent_request(handler)["reasoning_effort"] == "off"  # прежнее поведение: дословно
+    handler, _ = route({"model": "gemini-4-carbon", "reasoning_effort": "max"})
+    assert _sent_request(handler)["reasoning_effort"] == "max"  # прежнее поведение: дословно
     monkeypatch.setenv("BRIDGE_EFFORT_CATALOG_ENABLED", "1")
-    handler, _ = route({"model": "gpt-6.1-terra", "reasoning_effort": "off"})
-    assert _sent_request(handler)["reasoning_effort"] == "low"  # efforts [low, medium, high]: минимум
-    handler, _ = route({"model": "gpt-6.1-terra"})
+    handler, _ = route({"model": "gemini-4-carbon", "reasoning_effort": "max"})
+    assert _sent_request(handler)["reasoning_effort"] == "high"  # efforts [low, medium, high]: верхняя граница
+    handler, _ = route({"model": "gemini-4-carbon"})
     assert "reasoning_effort" not in _sent_request(handler)  # без effort — прозрачно
 
 
@@ -189,13 +189,13 @@ def test_role_from_subagent_id_handles_dashed_ids(subagent_id: Any, role: str) -
 def test_alias_card_pins_alias_effort(
     route: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _widen_terra_efforts(monkeypatch)
+    _set_carbon_efforts(monkeypatch)
     monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(tmp_path / "absent.json"))
     monkeypatch.setenv("BRIDGE_EFFORT_CATALOG_ENABLED", "1")
-    aliases = ("gpt-6.1-terra-low", "gpt-6.1-terra-max")
+    aliases = ("gemini-4-carbon-low", "gemini-4-carbon-max")
     monkeypatch.setattr(server, "ADVERTISED_EFFORT_ALIASES", aliases)
     cards = {card["id"]: card for card in server._build_models_list()}
-    low, over = cards["gpt-6.1-terra-low"], cards["gpt-6.1-terra-max"]
+    low, over = cards["gemini-4-carbon-low"], cards["gemini-4-carbon-max"]
     assert (low["supported_reasoning_efforts"], low["default_reasoning_effort"]) == (
         ["low"],
         "low",
@@ -229,11 +229,11 @@ def test_route_clamp_log_cannot_be_forged(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _widen_terra_efforts(monkeypatch)
+    _set_carbon_efforts(monkeypatch)
     monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(tmp_path / "absent.json"))
     monkeypatch.setenv("BRIDGE_EFFORT_CATALOG_ENABLED", "1")
     forged = "bogus\r\n2099-01-01T00:00:00Z FORGED " + "x" * 500
-    route({"model": "gpt-6.1-terra", "reasoning_effort": forged})
+    route({"model": "gemini-4-carbon", "reasoning_effort": forged})
     lines = capsys.readouterr().err.splitlines()
     clamp_lines = [line for line in lines if "clamp passthrough" in line]
     assert len(clamp_lines) == 1 and len(clamp_lines[0]) < 200

@@ -57,6 +57,7 @@ def test_incomplete_deploy_without_facade_fails_loudly(tmp_path: Path) -> None:
     skip = shutil.ignore_patterns("__pycache__", "workspace", "*.pyc")
     shutil.copytree(REPO / "core", tmp_path / "dsh" / "core", ignore=skip)
     shutil.copytree(REPO / "bridges" / "agy-bridge", tmp_path / "dsh" / "bridges" / "agy-bridge", ignore=skip)
+    shutil.copytree(REPO / "runtime_state", tmp_path / "dsh" / "runtime_state", ignore=skip)
     (tmp_path / "dsh" / "core" / "turn_resilience_facade.py").unlink()
     done = _run(tmp_path / "dsh" / "bridges" / "agy-bridge" / "server.py", tmp_path)
     assert done.returncode != 0 and "turn_resilience_facade" in done.stderr

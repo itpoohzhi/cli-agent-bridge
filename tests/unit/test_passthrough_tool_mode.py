@@ -35,9 +35,10 @@ def stream(request: pytest.FixtureRequest) -> bool:
     return request.param
 
 
-def test_discovers_exactly_the_six_passthrough_providers(
+def test_discovers_exactly_the_23_passthrough_providers(
     manifests: dict[str, Any],
 ) -> None:
+    assert len(manifests) == 23
     assert set(manifests) == set(BACKENDS)
     for provider, manifest in manifests.items():
         assert manifest["provider_id"] == provider
@@ -84,16 +85,32 @@ def test_off_error_rejects_markup_without_leak(
 @pytest.mark.parametrize(
     "choice", ("none", {"type": "none"}), ids=("string-none", "object-none")
 )
-def test_forbid_rejects_markup_and_hides_tool_name(
-    call_adapter: Callable[..., _CollectSink], stream: bool, choice: Any
+@pytest.mark.parametrize("policy", ("text", "error"))
+@pytest.mark.parametrize("native", (False, True), ids=("markup", "native"))
+def test_forbid_markup_policy_and_native_rejection(
+    call_adapter: Callable[..., _CollectSink],
+    stream: bool,
+    choice: Any,
+    policy: str,
+    native: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv(POLICY_ENV, policy)
+    source = "" if native else FORBIDDEN
     sink = call_adapter(
-        _request(stream, tools=True, choice=choice), _upstream_body(FORBIDDEN, stream)
+        _request(stream, tools=True, choice=choice),
+        _upstream_body(source, stream, native=native),
     )
-    _assert_fail_closed(sink, stream)
-    assert b"<tool_call>" not in sink.body
-    assert b"secret_fn" not in sink.body
-    assert not any(message.get("content") for message in _messages(sink, stream))
+    assert not _published_calls(sink, stream)
+    if policy == "error" or native:
+        _assert_fail_closed(sink, stream)
+        assert b"<tool_call>" not in sink.body
+        assert b"secret_fn" not in sink.body
+        assert not any(message.get("content") for message in _messages(sink, stream))
+    else:
+        _assert_success(sink, stream)
+        text = "".join(message.get("content") or "" for message in _messages(sink, stream))
+        assert text == source
 
 
 def test_emulate_still_extracts_valid_tool_calls(

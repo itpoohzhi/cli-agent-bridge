@@ -233,10 +233,6 @@ _PatchLoader.add_constructor(
     "tag:yaml.org,2002:js", lambda loader, node: loader.construct_scalar(node)
 )
 
-DSH_PROFILES = tuple(
-    Path.home() / ".dsh" / "profiles" / name / "cordis.patch.yml"
-    for name in ("desktop", "web")
-)
 DSH_FIXTURE = """
 - id: llm-pi-ai
   config:
@@ -289,8 +285,5 @@ def _assert_dsh_ember(patch: str) -> None:
 
 
 def test_dsh_patch_contract_for_ember() -> None:
-    """F-006: встроенная фикстура проверяется всегда, реальные профили DSH — если они есть."""
+    """F-006: изолированный профиль DSH проверяет контракт без зависимости от HOME."""
     _assert_dsh_ember(DSH_FIXTURE)
-    for path in DSH_PROFILES:
-        if path.exists():
-            _assert_dsh_ember(path.read_text(encoding="utf-8"))

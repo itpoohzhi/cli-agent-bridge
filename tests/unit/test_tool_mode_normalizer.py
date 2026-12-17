@@ -67,10 +67,11 @@ def test_off_text_never_constructs_tool_parser_and_emits_before_close() -> None:
     ),
 )
 @pytest.mark.parametrize("width", (1, 7, 1000))
-def test_off_text_is_lossless_for_literals_and_eof_prefixes(
-    text: str, width: int
+@pytest.mark.parametrize("mode", ("OFF", "FORBID"))
+def test_text_policy_is_lossless_for_literals_and_eof_prefixes(
+    text: str, width: int, mode: str
 ) -> None:
-    norm, content, _, calls = _normalizer("OFF")
+    norm, content, _, calls = _normalizer(mode)
     for index in range(0, len(text), width):
         norm.feed_text(text[index : index + width])
     norm.finish()
@@ -84,7 +85,7 @@ def test_off_text_is_lossless_for_literals_and_eof_prefixes(
 def test_strict_modes_reject_one_char_split_tool_prefix_at_eof(
     mode: str, tail: str
 ) -> None:
-    norm, content, _, calls = _normalizer(mode, "ERROR" if mode == "OFF" else "TEXT")
+    norm, content, _, calls = _normalizer(mode, "ERROR")
     _feed_chars(norm, tail)
     assert norm._state == "text", "S_PREFIX_HOLD must be distinguished from S_TOOL_GATE"
     assert not content and not calls
@@ -98,23 +99,23 @@ def test_strict_modes_reject_one_char_split_tool_prefix_at_eof(
     "text", ('<tool_call>{"name":', VALID_CALL, "<invoke>", "<execute>", "</tool_call>")
 )
 def test_strict_modes_reject_tool_blocks_without_leaking(mode: str, text: str) -> None:
-    norm, content, _, calls = _normalizer(mode, "ERROR" if mode == "OFF" else "TEXT")
+    norm, content, _, calls = _normalizer(mode, "ERROR")
     with pytest.raises(emulation.LiveParserError):
         _feed_chars(norm, text)
         norm.finish()
     assert not content and not calls
 
 
-def test_off_error_stays_strict_for_unclosed_and_strict_live_orphan() -> None:
+def test_off_error_rejects_unclosed_reasoning_but_preserves_orphan_close() -> None:
     norm_loose, _, _, _ = _normalizer("OFF", "ERROR", strict_live=False)
     with pytest.raises(emulation.LiveParserError, match="unclosed reasoning tag"):
         _feed_chars(norm_loose, "\x3cthink>open")
         norm_loose.finish()
     norm_strict, content, _, calls = _normalizer("OFF", "ERROR", strict_live=True)
-    with pytest.raises(emulation.LiveParserError):
-        _feed_chars(norm_strict, "\x3c/think>")
-        norm_strict.finish()
-    assert not content and not calls
+    _feed_chars(norm_strict, "\x3c/think>")
+    norm_strict.finish()
+    assert "".join(content) == "\x3c/think>"
+    assert not calls
 
 
 @pytest.mark.parametrize("mode,policy", MODE_CASES)
@@ -232,7 +233,7 @@ def test_emulate_still_extracts_valid_tool_call(policy: str) -> None:
 def test_html_and_gfm_tags_pass_strict_modes(mode: str) -> None:
     """RW-004: дочерние payload-теги и GFM-HTML — обычный текст, не вызов инструмента."""
     text = "git <command> <parameter>\n\n<details><summary>Overview</summary></details>"
-    norm, content, _, calls = _normalizer(mode, "ERROR" if mode == "OFF" else "TEXT")
+    norm, content, _, calls = _normalizer(mode, "ERROR")
     _feed_chars(norm, text)
     norm.finish()
     assert "".join(content) == text
@@ -242,7 +243,7 @@ def test_html_and_gfm_tags_pass_strict_modes(mode: str) -> None:
 @pytest.mark.parametrize("mode", ("FORBID", "OFF"))
 def test_single_trailing_lt_is_content_at_eof(mode: str) -> None:
     """RW-004: одиночный `<` в конце потока — текст, а не оборванный префикс тега."""
-    norm, content, _, calls = _normalizer(mode, "ERROR" if mode == "OFF" else "TEXT")
+    norm, content, _, calls = _normalizer(mode, "ERROR")
     _feed_chars(norm, "1 <")
     norm.finish()
     assert "".join(content) == "1 <"
@@ -260,7 +261,7 @@ def test_tool_envelopes_rejected_in_strict_modes(
 ) -> None:
     """RW-003/RW-004: внешние tool-конверты отклоняются fail-closed при любой нарезке."""
     norm, content, _, calls = _normalizer(
-        mode, "ERROR" if mode == "OFF" else "TEXT", strict_live=strict_live
+        mode, "ERROR", strict_live=strict_live
     )
     with pytest.raises(emulation.LiveParserError):
         _feed_chars(norm, text)
@@ -277,7 +278,6 @@ ENVELOPES = (
     "<execute\n>cmd</execute>",
 )
 STRICT_REJECT_MODES = (
-    ("FORBID", "TEXT"),
     ("FORBID", "ERROR"),
     ("OFF", "ERROR"),
 )
@@ -387,7 +387,7 @@ def test_off_text_strict_live_still_rejects_unclosed_reasoning() -> None:
 
 
 @pytest.mark.parametrize(
-    "mode,policy", (("FORBID", "TEXT"), ("OFF", "ERROR"), ("EMULATE", "TEXT"))
+    "mode,policy", (("FORBID", "ERROR"), ("OFF", "ERROR"), ("EMULATE", "TEXT"))
 )
 @pytest.mark.parametrize("strict_live", (True, False))
 def test_non_lenient_modes_stay_fail_closed_on_unclosed_reasoning(
@@ -418,7 +418,7 @@ def test_truncated_html_close_flushes_as_content_at_eof(mode: str, policy: str) 
     assert norm.content == "<div>hi</" and not calls
 
 
-@pytest.mark.parametrize("mode,policy", (("FORBID", "TEXT"), ("OFF", "ERROR")))
+@pytest.mark.parametrize("mode,policy", (("FORBID", "ERROR"), ("OFF", "ERROR")))
 @pytest.mark.parametrize("tail", ("<t", "<i", "<e", "</t", "<IN", "</antml:in", "<invoke"))
 def test_held_tag_prefixes_still_raise_at_eof(mode: str, policy: str, tail: str) -> None:
     norm, content, _, calls = _normalizer(mode, policy)
@@ -427,3 +427,18 @@ def test_held_tag_prefixes_still_raise_at_eof(mode: str, policy: str, tail: str)
     with pytest.raises(emulation.LiveParserError):
         norm.finish()
     assert not content and not calls
+
+
+@pytest.mark.parametrize("text", ENVELOPES)
+@pytest.mark.parametrize("width", (1, 7, 1000))
+@pytest.mark.parametrize("strict_live", (False, True))
+def test_forbid_text_preserves_envelopes_without_calls(
+    text: str, width: int, strict_live: bool
+) -> None:
+    norm, content, _, calls = _normalizer("FORBID", "TEXT", strict_live=strict_live)
+    for index in range(0, len(text), width):
+        norm.feed_text(text[index : index + width])
+    norm.finish()
+    assert "".join(content) == text
+    assert norm.content == text
+    assert not calls and not norm.tool_calls

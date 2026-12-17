@@ -118,10 +118,10 @@ def test_four_flags_independent_and_declarative_extension(
 def test_legacy_ratchet_zero_touch_and_py39_zen_gate() -> None:
     baselines = {
         "server.py": 7829,
-        "bridges/agy-bridge/server.py": 8184,
+        "bridges/agy-bridge/server.py": 8323,
         "bridges/claude-p-bridge/server.py": 1056,
         "bridges/opencode-zen-bridge/server.py": 8425,
-        "tests/conftest.py": 340,
+        "tests/conftest.py": 341,
     }
     for rel, max_loc in baselines.items():
         actual = (REPO_ROOT / rel).read_bytes().count(10)

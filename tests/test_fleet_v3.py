@@ -43,6 +43,15 @@ def raw_v3():
     return json.loads(FLEET_FILE.read_text(encoding="utf-8"))
 
 
+def published_ids(data):
+    """Publish enabled owners and models that retain an enabled fallback route."""
+    enabled = {key for key, backend in data["backends"].items() if backend["enabled"]}
+    return [model["id"] for model in data["models"]
+            if model["backend"] in enabled or any(
+                route["backend"] in enabled for route in model.get("routing", {}).get("routes", [])
+            )]
+
+
 def to_schema_2(data):
     data = copy.deepcopy(data)
     data["schema_version"] = 2
@@ -70,50 +79,23 @@ def to_schema_2(data):
 
 
 class TestLiveFleetV3(unittest.TestCase):
-    def test_live_catalogue_is_schema_3_with_eleven_backends(self) -> None:
-        catalog = server._build_catalog(raw_v3())
+    def test_live_catalogue_preserves_schema_3_backend_order(self) -> None:
+        data = raw_v3()
+        catalog = server._build_catalog(data)
         self.assertEqual(catalog["schema_version"], 3)
-        self.assertEqual(
-            catalog["backend_order"],
-            [
-                "agy",
-                "claude-p",
-                "codex",
-                "muse",
-                "opencode-go",
-                "opencode-go-claude",
-                "deepseek-direct",
-                "openai-key-2",
-                "openai-key-3",
-                "droid",
-                "opencode-zen",
-                "agy-passthrough",
-            ],
-        )
+        self.assertEqual(catalog["backend_order"], list(data["backends"]))
         self.assertEqual(catalog["backends"]["droid"]["kind"], "droid")
-        self.assertTrue(catalog["backends"]["droid"]["enabled"])
-        self.assertEqual(catalog["backends"]["droid"]["max_concurrent"], 64)
-        self.assertFalse(catalog["backends"]["droid"]["required"])
-        muse = catalog["backends"]["muse"]
-        self.assertEqual(muse["kind"], "muse")
-        self.assertTrue(muse["enabled"])
-        self.assertEqual(muse["wrapper"], "~/.config/muse-launch/muse-cli.sh")
-        self.assertEqual(muse["max_concurrent"], 64)
-        codex = catalog["backends"]["codex"]
-        self.assertEqual(codex["kind"], "passthrough")
-        self.assertTrue(codex["enabled"])
-        self.assertEqual(codex["base_url"], "http://127.0.0.1:2455/v1")
+        self.assertFalse(catalog["backends"]["droid"]["enabled"])
+        for name in ("muse", "codex", "claude-p"):
+            backend = catalog["backends"][name]
+            self.assertEqual(backend["kind"], "stdio_resident")
+            self.assertTrue(backend["enabled"])
+            self.assertTrue(backend["wrapper"])
+            self.assertNotIn("base_url", backend)
 
-    def test_local_bridges_are_registered_as_passthrough(self):
-        """ADR 0015: agy :9887, opencode-zen :9883, claude-p :9881 заведены passthrough-бэкендами
-        (необязательными; выключены, пока не перечислены их модели)."""
+    def test_local_http_bridges_are_registered_as_passthrough(self):
         catalog = server._build_catalog(raw_v3())
-        self.assertEqual(catalog["backends"]["agy"]["kind"], "stdio_resident")
-        for name, port in (
-            ("agy-passthrough", 9887),
-            ("opencode-zen", 9883),
-            ("claude-p", 9881),
-        ):
+        for name, port in (("agy", 9887), ("opencode-zen", 9883), ("claude-p-bridge-http", 9881)):
             backend = catalog["backends"][name]
             self.assertEqual(backend["kind"], "passthrough", name)
             self.assertEqual(backend["base_url"], "http://127.0.0.1:%d/v1" % port, name)
@@ -129,24 +111,23 @@ class TestLiveFleetV3(unittest.TestCase):
     def test_models_are_bound_to_backends(self) -> None:
         data = raw_v3()
         catalog = server._build_catalog(data)
-        self.assertEqual(len(catalog["order"]), len(data["models"]))
-        self.assertEqual(len(catalog["order"]), 30)
+        self.assertEqual(catalog["order"], published_ids(data))
         self.assertEqual(catalog["models"]["claude-sonnet-5-5"]["backend"], "claude-p")
         self.assertEqual(catalog["models"]["claude-haiku-5-5"]["backend"], "claude-p")
-        self.assertEqual(catalog["models"]["gemini-3.8-flash"]["backend"], "droid")
-        self.assertEqual(catalog["models"]["gemini-3.8-flash-agy"]["backend"], "agy")
+        self.assertEqual(catalog["models"]["gemini-4-neon"]["backend"], "agy")
+        self.assertEqual(catalog["models"]["gemini-4-carbon"]["backend"], "agy")
         self.assertEqual(catalog["models"]["gemini-4-hydrogen"]["backend"], "agy")
-        self.assertEqual(catalog["models"]["gpt-6.1-sol"]["backend"], "openai-key-2")
+        self.assertEqual(catalog["models"]["gpt-6.1-sol"]["backend"], "codex")
         for model_id in (
             "claude-sonnet-5-5-droid",
             "gemini-3.8-flash-droid",
             "gpt-6.1-sol-droid",
         ):
-            self.assertEqual(catalog["models"][model_id]["backend"], "droid")
+            self.assertNotIn(model_id, catalog["models"])
         self.assertEqual(
-            catalog["models"]["deepseek-v4.1-flash"]["backend"], "deepseek-direct"
+            catalog["models"]["deepseek-v4.1-flash"]["backend"], "neuralwatt"
         )
-        self.assertNotIn("kimi-k3.1-pro", catalog["models"])
+        self.assertEqual(catalog["models"]["kimi-k3.1-pro"]["backend"], "neuralwatt")
         for mid in MUSE_MODELS:
             model = catalog["models"][mid]
             self.assertEqual(model["backend"], "muse")
@@ -159,15 +140,15 @@ class TestLiveFleetV3(unittest.TestCase):
                 self.assertEqual(model["efforts"], ["max"])
                 self.assertEqual(model["default_effort"], "max")
 
-    def test_subscription_droid_models_are_published(self):
+    def test_disabled_droid_models_are_not_published(self):
         catalog = server._build_catalog(raw_v3())
         self.assertEqual(
-            sum(m["backend"] == "droid" for m in catalog["models"].values()), 4
+            sum(m["backend"] == "droid" for m in catalog["models"].values()), 0
         )
-        self.assertTrue(raw_v3()["backends"]["droid"]["enabled"])
+        self.assertFalse(raw_v3()["backends"]["droid"]["enabled"])
         self.assertEqual(catalog["default_model"], "muse-wonder-full-1.0")
         self.assertNotIn("grok-4.7", catalog["models"])
-        self.assertNotIn("glm-5.3", catalog["models"])
+        self.assertEqual(catalog["models"]["glm-5.3"]["backend"], "neuralwatt")
 
     def test_technical_ref_and_limits_preserved(self):
         catalog = server._build_catalog(raw_v3())
@@ -178,8 +159,7 @@ class TestLiveFleetV3(unittest.TestCase):
     def test_load_fleet_reads_schema_3_file(self):
         catalog = server._build_catalog(raw_v3())
         self.assertEqual(catalog["schema_version"], 3)
-        self.assertEqual(len(catalog["order"]), len(raw_v3()["models"]))
-        self.assertEqual(len(catalog["order"]), 30)
+        self.assertEqual(catalog["order"], published_ids(raw_v3()))
 
 
 class TestSchema2Compat(unittest.TestCase):
@@ -228,6 +208,7 @@ class TestSchema2Compat(unittest.TestCase):
 class TestSchema3Violations(unittest.TestCase):
     def expect(self, mutate, reason, model=None):
         data = raw_v3()
+        data["backends"]["muse"]["kind"] = "muse"
         mutate(data)
         with self.assertRaises(server.FleetViolation) as caught:
             server._build_catalog(data)
@@ -405,7 +386,10 @@ class TestSchema3Violations(unittest.TestCase):
         data["default_model"] = "claude-sonnet-5-5"
         catalog = server._build_catalog(data)
         published_backends = {catalog["models"][m]["backend"] for m in catalog["order"]}
-        self.assertNotIn("muse", published_backends)
+        # A model with a live fallback stays published even when its owner is disabled.
+        self.assertEqual(catalog["order"], published_ids(data))
+        self.assertNotIn("muse-spark-1.3", catalog["models"])
+        self.assertIn("muse-ember-1.1", catalog["models"])
         self.assertNotIn("codex", published_backends)
         self.assertFalse(catalog["backends"]["muse"]["enabled"])
 
@@ -491,6 +475,14 @@ class TestFleetCheckParity(unittest.TestCase):
     def test_live_catalogue_has_no_catalogue_errors(self):
         self.assertEqual(self.catalogue_errors(raw_v3()), [])
 
+    def test_partial_image_proof_is_structurally_valid_but_foreign_effort_is_not(self):
+        data = raw_v3()
+        model = next(m for m in data["models"] if m["images"]["status"] == "confirmed" and len(m["efforts"]) > 1)
+        model["images"]["proof"]["efforts_proven"] = model["efforts"][:1]
+        self.assertEqual(self.catalogue_errors(data), [])
+        model["images"]["proof"]["efforts_proven"] = ["not-a-model-effort"]
+        self.assertTrue(self.catalogue_errors(data))
+
     def test_same_backend_mutations_are_refused(self):
         cases = [
             (
@@ -539,6 +531,7 @@ class TestFleetCheckParity(unittest.TestCase):
         for name, mutate, reason in cases:
             with self.subTest(name=name):
                 data = raw_v3()
+                data["backends"]["muse"]["kind"] = "muse"
                 mutate(data)
                 errors = self.catalogue_errors(data)
                 self.assertTrue(
@@ -579,6 +572,7 @@ class TestFleetCheckParity(unittest.TestCase):
         for mutate, reason in cases:
             with self.subTest(reason=reason):
                 data = raw_v3()
+                data["backends"]["muse"]["kind"] = "muse"
                 mutate(data)
                 errors = self.catalogue_errors(data)
                 self.assertTrue(any(reason in e for e in errors), errors)
@@ -597,8 +591,7 @@ class TestFleetCheckParity(unittest.TestCase):
         data = raw_v3()
         self.assertTrue(data["backends"]["muse"]["enabled"])
         catalog = server._build_catalog(data)
-        self.assertEqual(len(catalog["order"]), len(data["models"]))
-        self.assertEqual(len(catalog["order"]), 30)
+        self.assertEqual(catalog["order"], published_ids(data))
         self.assertEqual(catalog["default_model"], "muse-wonder-full-1.0")
 
     def test_checker_main_returns_structured_error_for_invalid_model(self):

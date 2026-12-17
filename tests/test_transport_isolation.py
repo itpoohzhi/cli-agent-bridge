@@ -13,19 +13,20 @@ from tests.test_transport_modularity import BASE, RUN, Snapshot, snapshot as sna
 from tests.transport_test_support import categories, require_wave_artifacts, semantic_equal, wave_changes
 
 pytestmark = pytest.mark.strict_leak_check
-PURE = frozenset({"core.routing_contract", "core.transport_routing", "core.catalog_routes"})
+PURE = frozenset({"core.catalog_routes"})
+# Explicit runtime flag seams; all other dependencies still obey the pure boundary.
+CONFIGURED = {"core.transport_routing": {"core.runtime_env.DynamicFlagSource"},
+    "core.routing_contract": {"core.canonical_hash.canonical_bytes", "core.hash_dual_run.is_canon_hash_enforce_enabled"}}
 APPLICATION = frozenset({"core.route_eligibility", "core.route_attempts", "core.routing_schema"})
 HOSTS = frozenset({"server", "core.provider_manifest", "core.fleet_compiler"})
-OWNERS = (("core/transport_routing.py", "RouteDraw", "_remaining"),
+OWNERS = (("core/transport_routing.py", "RouteDraw", "_tiers"),
     ("core/route_attempts.py", "RouteAttemptRunner", "_visited"),
     ("core/http_post_context.py", "PostRequestContext", "_request"),
     ("adapters/passthrough_pool.py", "PassthroughConnectionPool", "_idle"))
 EXECUTABLE = frozenset(".py .ts .tsx .js .jsx .mjs .cjs .go .rs .java .kt .sql .sh".split())
 JS = frozenset(".ts .tsx .js .jsx .mjs .cjs".split())
-
 def module_name(path: str) -> str:
     return path.removesuffix(".py").replace("/", ".").removesuffix(".__init__")
-
 def dynamic_target(node: ast.AST) -> str | None:
     if not isinstance(node, ast.Call) or ast.unparse(node.func) not in {"__import__", "importlib.import_module"}:
         return None
@@ -89,13 +90,14 @@ def test_dependency_directions_and_no_new_cycles(snapshot: Snapshot) -> None:
 def test_pure_modules_no_indirect_io(snapshot: Snapshot) -> None:
     """Белый список независим от импортов проверяемого кандидата."""
     allowed = PURE | {"__future__", "dataclasses", "typing", "collections", "enum",
-                      "hashlib", "json", "math", "functools", "operator", "itertools"}
+                      "hashlib", "json", "math", "functools", "operator", "itertools", "fnmatch"}
     sources = dict(snapshot.after)
-    for module in PURE:
+    for module in PURE | CONFIGURED.keys():
         path = module.replace(".", "/") + ".py"
         assert path in sources, module
         dependencies = imports(sources[path], module)
-        assert all(d in PURE or d.split(".")[0] in allowed for d in dependencies)
+        configured = CONFIGURED.get(module, set())
+        assert all(d in PURE or d in CONFIGURED or d in configured or d.split(".")[0] in allowed for d in dependencies)
         tree = ast.parse(sources[path])
         calls = {ast.unparse(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
         assert not calls & {"open", "input", "print", "eval", "exec", "__import__"}
@@ -227,7 +229,7 @@ def test_import_graph_local_relative_and_cycle_canaries() -> None:
     assert not reaches({"a": frozenset({"b"})}, "b", "a")
 
 def test_core_has_zero_forbidden_imports() -> None:
-    for module in PURE:
+    for module in PURE | CONFIGURED.keys():
         path = RUN.parents[2] / (module.replace(".", "/") + ".py")
         assert not categories(imports(path.read_bytes(), module)), module
 

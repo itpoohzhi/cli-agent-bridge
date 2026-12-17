@@ -150,7 +150,10 @@ def test_affinity_key_separates_suppressed_from_default(
 ) -> None:
     monkeypatch.setenv(_FLAG, "1")
     suppressed = _envelope(emulate_tools=True).affinity_key()
-    plain = _envelope(emulate_tools=False).affinity_key()
+    plain = _envelope(
+        emulate_tools=False, slot_profile=SLOT_PROFILE_DEFAULT
+    ).affinity_key()
+    assert _envelope(emulate_tools=False).slot_profile == SLOT_PROFILE_TOOLS_SUPPRESSED
     assert suppressed.slot_profile == SLOT_PROFILE_TOOLS_SUPPRESSED
     assert plain.slot_profile == SLOT_PROFILE_DEFAULT
     assert suppressed != plain
@@ -223,9 +226,11 @@ def test_argv_builder_is_thread_safe(monkeypatch: pytest.MonkeyPatch) -> None:
     assert set(store) == {"claude-sonnet-5-5", "claude-haiku-5-5"}
     sonnet, haiku = store["claude-sonnet-5-5"], store["claude-haiku-5-5"]
     assert _flag(sonnet, "--model") == "claude-sonnet-5-5"
+    assert _flag(sonnet, "--effort") == "high"
     assert _flag(sonnet, "--tools") == ""
     assert _flag(haiku, "--model") == "claude-haiku-5-5"
-    assert "--tools" not in haiku
+    assert _flag(haiku, "--effort") == "low"
+    assert _flag(haiku, "--tools") == ""
     assert adapter._options == before
 
 
