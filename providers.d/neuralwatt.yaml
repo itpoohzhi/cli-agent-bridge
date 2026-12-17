@@ -1,5 +1,5 @@
 # NeuralWatt Standard (deepseek-v4.1-flash, non-flex) через локальный model-georouter :10830/neuralwatt -> AI-group :10820.
-# Первичный маршрут 100% (priority 5, weight 100) для deepseek-v4.1-flash; резерв failover -> opencode-go (priority 10, weight 0) -> deepseek-direct (20).
+# Первичный маршрут 100% (priority 5, weight 100) для остальных Standard-моделей; deepseek-v4.1-flash переведён на opencode-go (решение владельца 2026-12-17), здесь его резервный вес 0.
 manifest_version: 1
 provider_id: neuralwatt
 kind: passthrough
@@ -35,6 +35,7 @@ family_rule:
     kimi-k3.1-pro: Moonshot
 models_overrides:
   deepseek-v4.1-flash:
+    route_weight: 0
     name: DeepSeek V4.1 Flash (NeuralWatt)
     efforts: ['off', low, high, xhigh, max]
     default_effort: high

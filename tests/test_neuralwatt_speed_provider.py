@@ -70,9 +70,13 @@ def test_neuralwatt_speed_compiled_routes_and_standard_backfill() -> None:
         order = list(route_order("deepseek-v4.1-flash-speed", ds_speed, f"seed-{i}"))
         assert order == ["neuralwatt-speed", "neuralwatt", "opencode-go"]
 
-    # Non-speed Standard deepseek-v4.1-flash stays owned by neuralwatt (priority 5, weight 100)
+    # Non-speed Standard deepseek-v4.1-flash is owned by opencode-go; speed model above is untouched.
     ds_std = models_by_id["deepseek-v4.1-flash"]
-    assert ds_std["backend"] == "neuralwatt"
+    assert ds_std["backend"] == "opencode-go"
+    assert {r["backend"]: r["weight"] for r in ds_std["routing"]["routes"]} == {
+        "neuralwatt": 0,
+        "opencode-go": 100,
+    }
     for suffix, effort in (
         ("off", "off"),
         ("low", "low"),

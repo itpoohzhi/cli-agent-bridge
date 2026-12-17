@@ -125,7 +125,7 @@ class TestLiveFleetV3(unittest.TestCase):
         ):
             self.assertNotIn(model_id, catalog["models"])
         self.assertEqual(
-            catalog["models"]["deepseek-v4.1-flash"]["backend"], "neuralwatt"
+            catalog["models"]["deepseek-v4.1-flash"]["backend"], "opencode-go"
         )
         self.assertEqual(catalog["models"]["kimi-k3.1-pro"]["backend"], "neuralwatt")
         for mid in MUSE_MODELS:
