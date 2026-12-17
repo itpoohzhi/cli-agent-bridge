@@ -18,14 +18,9 @@ from core import subbridge_drain_control as drain_control
 from core.drain_listener import close_listener_early
 from core.drain_policy import DEFAULT_RETRY_AFTER_S, resolve_retry_after_s
 from core.lifecycle import DrainState, HubLifecycleManager
-from core.proc_groups import (
-    child_process_groups,
-    spawn_registered,
-    terminate_proc_groups_parallel,
-)
+from core.proc_groups import child_process_groups, spawn_registered, terminate_proc_groups_parallel
 from core.subbridge_config import SubbridgeDrainConfig
-from core.subbridge_drain import DrainCompleted, DrainObsEvent, DrainObsState
-from core.subbridge_drain import transition as drain_transition
+from core.subbridge_drain import DrainCompleted, DrainObsEvent, DrainObsState, transition as drain_transition
 from core.subbridge_http import install_http_guards
 
 WORKSPACE_ENV = "BRIDGE_WORKSPACE"
@@ -48,26 +43,20 @@ class SubbridgeHooks:
 
 class SubbridgeLifecycle(HubLifecycleManager):
     def __init__(
-        self,
-        config: SubbridgeDrainConfig | None = None,
-        hooks: SubbridgeHooks | None = None,
-        workspace: Path | str | None = None,
-        config_path: Path | None = None,
+        self, config: SubbridgeDrainConfig | None = None, hooks: SubbridgeHooks | None = None,
+        workspace: Path | str | None = None, config_path: Path | None = None,
         admission_exempt_exact_paths: tuple[str, ...] = (),
     ) -> None:
-        self.config = config or SubbridgeDrainConfig.from_env()
-        self.hooks = hooks or SubbridgeHooks()
+        self.config, self.hooks = config or SubbridgeDrainConfig.from_env(), hooks or SubbridgeHooks()
         self.config_path, self.admission_exempt_exact_paths = config_path, admission_exempt_exact_paths
-        self._turns_lock = threading.Lock()
+        self._turns_lock, self._reset_gen = threading.Lock(), 0
         self.drain_entered: threading.Event = threading.Event()  # worker вошёл в DRAINING (или завершился)
         self._reset_flags()
+        ws = workspace or os.environ.get(WORKSPACE_ENV) or DEFAULT_WORKSPACE
         super().__init__(
-            workspace=workspace or os.environ.get(WORKSPACE_ENV) or DEFAULT_WORKSPACE,
-            active_turns_fn=self.active_count,
-            force_kill_fn=self.force_kill,
+            workspace=ws, active_turns_fn=self.active_count, force_kill_fn=self.force_kill,
             drain_timeout_s=self.config.effective_drain_timeout_s,
-            retry_after_s=self.config.retry_after_s,
-            log_fn=self.hooks.log_fn,
+            retry_after_s=self.config.retry_after_s, log_fn=self.hooks.log_fn,
         )
 
     def handle_signal(self, signum: int, _frame: Any = None) -> None:
@@ -75,27 +64,56 @@ class SubbridgeLifecycle(HubLifecycleManager):
         self.last_signal = signum
 
     @property
-    def turns_lock(self) -> threading.Lock:
-        return self._turns_lock
+    def turns_lock(self) -> threading.Lock: return self._turns_lock
 
-    def is_draining(self) -> bool:
-        flags = (self._signal_received, self._shutdown_requested)
-        return any(flags) or super().is_draining()
+    @property
+    def reset_gen(self) -> int: return self._reset_gen
+
+    @property
+    def drain_poll_interval_s(self) -> float: return self.config.poll_interval_s
+
+    @property
+    def shutdown_succeeded(self) -> bool: return self._shutdown_succeeded
+
+    def emit_log(self, msg: str) -> None: self._log(msg)
+
+    def watch_state(self, expected_gen: int, server: Any = None) -> drain_control.WatchSnapshot:
+        with self._turns_lock:
+            target = self._server if server is None else server
+            return drain_control.WatchSnapshot(self._reset_gen == expected_gen, self._signal_received,
+                    self._shutdown_requested, self.async_drain_started, target, int(self.last_signal or 0))
+
+    def try_claim_shutdown(self, expected_gen: int | None) -> int:
+        with self._turns_lock:
+            if expected_gen is not None and self._reset_gen != expected_gen:
+                return -1  # устарела эпоха (F-001/F-007)
+            if self._shutdown_in_progress:
+                return -2  # уже выполняется другим вызовом
+            if self._shutdown_succeeded:
+                return 0
+            self._shutdown_in_progress = True
+            return 1
+
+    def release_shutdown(self, expected_gen: int | None, ok: bool) -> None:
+        with self._turns_lock:
+            if expected_gen is None or self._reset_gen == expected_gen:
+                self._shutdown_in_progress, self._shutdown_succeeded = False, self._shutdown_succeeded or ok
+
+    def is_draining(self) -> bool: return self._signal_received or self._shutdown_requested or super().is_draining()
 
     def reset(self) -> None:
-        super().reset()
-        self._reset_flags()
-        self.drain_entered.clear()
-        ev = DrainObsEvent("reset_epoch")
-        self._drain_obs, _ = drain_transition(self._drain_obs, ev)
-        _block_spawns(False)  # новый цикл остановки не наследует барьер spawn
+        with self._turns_lock:
+            self._reset_gen += 1
+            super().reset()
+            self._reset_flags()
+            self.drain_entered.clear()
+            self._drain_obs, _ = drain_transition(self._drain_obs, DrainObsEvent("reset_epoch"))
+            _block_spawns(False)  # новый цикл остановки не наследует барьер spawn
 
     def _reset_flags(self) -> None:
-        self._signal_received = self._shutdown_requested = False
-        self.forced_kill = self._cleanup_done = False
-        self.active_http_turns = 0
-        self.async_drain_started = self.keep_listener_open = False  # HTTP pre-drain держит listener для опроса
-        self._drain_obs, self.drain_log_errors = DrainObsState(), 0
+        self._signal_received = self._shutdown_requested = self._shutdown_succeeded = self._shutdown_in_progress = False
+        self.forced_kill = self._cleanup_done = self.async_drain_started = self.keep_listener_open = False
+        self.active_http_turns, self._drain_obs, self.drain_log_errors = 0, DrainObsState(), 0
 
     def enter_turn(self, path: str) -> Rejection | None:
         """Атомарный допуск: проверка drain и учёт хода под одним замком."""
@@ -116,11 +134,8 @@ class SubbridgeLifecycle(HubLifecycleManager):
                     self.active_http_turns -= 1
 
     def active_procs(self) -> int:
-        hooks = self.hooks
         try:
-            if hooks.active_procs_fn is not None:
-                return hooks.active_procs_fn()
-            return len(hooks.procs_fn()) if hooks.procs_fn else 0
+            return self.hooks.active_procs_fn() if self.hooks.active_procs_fn is not None else (len(self.hooks.procs_fn()) if self.hooks.procs_fn else 0)
         except Exception:  # noqa: BLE001 — гонка с мутацией реестра не должна ронять drain
             return 0
 
@@ -136,8 +151,7 @@ class SubbridgeLifecycle(HubLifecycleManager):
         return drain_control.trigger(self, server)
 
     def apply_health(self, payload: dict[str, Any]) -> dict[str, Any]:
-        draining = {"ok": False, "draining": True}
-        return {**payload, **draining} if self.is_draining() else payload
+        return {**payload, "ok": False, "draining": True} if self.is_draining() else payload
 
     def admission_rejection(self, path: str) -> Rejection | None:
         clean = path.split("?", 1)[0]
@@ -145,15 +159,9 @@ class SubbridgeLifecycle(HubLifecycleManager):
             return None
         ra = self.config.retry_after_s
         use_env = "BRIDGE_RETRY_AFTER_S" in os.environ or ra == DEFAULT_RETRY_AFTER_S
-        retry_s = resolve_retry_after_s(
-            os.environ,
-            explicit=None if use_env else ra,
-            is_subagent=False,
-            legacy_default=ra,
-        )
+        retry_s = resolve_retry_after_s(os.environ, explicit=None if use_env else ra, is_subagent=False, legacy_default=ra)
         headers = {"Retry-After": str(retry_s), "X-Bridge-Draining": "true"}
-        msg = "Bridge is draining for restart, please retry"
-        body = {"error": {"message": msg, "type": "overloaded", "code": 503}}
+        body = {"error": {"message": "Bridge is draining for restart, please retry", "type": "overloaded", "code": 503}}
         return 503, headers, body
 
     def _log(self, message: str) -> None:
@@ -185,10 +193,9 @@ class SubbridgeLifecycle(HubLifecycleManager):
             if self.hooks.force_kill_fn is not None:
                 self.hooks.force_kill_fn()
             else:
-                term, kill, _flush = self.config.effective_timers()
+                term, kill, _ = self.config.effective_timers()
                 own = self.hooks.procs_fn() if self.hooks.procs_fn else []
-                groups = {p.pid: p for p in [*child_process_groups(), *own]}
-                terminate_proc_groups_parallel(list(groups.values()), term, kill)
+                terminate_proc_groups_parallel(list({p.pid: p for p in [*child_process_groups(), *own]}.values()), term, kill)
         except Exception as exc:  # noqa: BLE001 — остановка не должна падать на зачистке
             self._log(f"drain_force_kill_error err={type(exc).__name__}")
 
@@ -200,10 +207,12 @@ class SubbridgeLifecycle(HubLifecycleManager):
             time.sleep(self.config.poll_interval_s)
         return True
 
-    def run_drain_once(self, server: Any = None) -> dict[str, Any]:
+    def run_drain_once(self, server: Any = None, expected_gen: int | None = None) -> dict[str, Any]:
         """Drain: ждать ходы, при таймауте погасить процессы, дать дописать кадры, остановить сервер."""
         with self._turns_lock:  # барьер: допущенные ходы посчитаны, новые получат 503
-            sig = self.last_signal or 0
+            if expected_gen is not None and self._reset_gen != expected_gen:
+                return {"active_turns_before": 0, "state": self.state, "drain_log_errors": self.drain_log_errors}
+            gen, sig = self._reset_gen, self.last_signal or 0
             if self.state in (DrainState.DRAINING, DrainState.STOPPED):
                 ev, dup_state = DrainObsEvent("reentry", signal=sig), self.state
             else:
@@ -212,9 +221,7 @@ class SubbridgeLifecycle(HubLifecycleManager):
             self._drain_obs, effs = drain_transition(self._drain_obs, ev)
         if dup_state:
             self._emit_drain_line(effs[0].line)  # строго вне `_turns_lock`
-            result = {"active_turns_before": 0, "state": dup_state}
-            result["drain_log_errors"] = self.drain_log_errors
-            return result
+            return {"active_turns_before": 0, "state": dup_state, "drain_log_errors": self.drain_log_errors}
         cfg, target = self.config, self._server if server is None else server
         _block_spawns(True)  # новых процессов не порождаем
         self.shutdown_requested.set()
@@ -225,14 +232,12 @@ class SubbridgeLifecycle(HubLifecycleManager):
             budget = cfg.effective_drain_timeout_s if cfg.enabled else 0.0
             self._log(f"drain_started signal={sig} active={active_before}")
             if not self._wait_until(lambda: self.active_count() == 0, budget):
-                left = self.active_count()
-                self._log(f"drain_timeout active={left} budget_s={budget:.1f}")
+                self._log(f"drain_timeout active={self.active_count()} budget_s={budget:.1f}")
                 self.force_kill()
-                flush_s = cfg.effective_timers()[2]
-                self._wait_until(lambda: self.active_http_turns == 0, flush_s)
+                self._wait_until(lambda: self.active_http_turns == 0, cfg.effective_timers()[2])
                 self._cleanup()  # после flush: не режем каталоги живых ходов
         finally:  # без shutdown мост застрял бы в вечном 503
-            result = self._finish_drain(target, started_ms, active_before)
+            result = self._finish_drain(target, started_ms, active_before, gen)
         return result
 
     def _on_drain_started(self, target: Any) -> None:
@@ -245,32 +250,31 @@ class SubbridgeLifecycle(HubLifecycleManager):
             except Exception as exc:  # noqa: BLE001 — сбой хука не срывает drain
                 self._log(f"drain_start_hook_error err={type(exc).__name__}")
 
-    def _finish_drain(self, target: Any, t0: float, before: int) -> dict[str, Any]:
-        ok = True
-        try:
-            target.shutdown()
-        except Exception as exc:  # noqa: BLE001
-            ok = False
-            self._log(f"drain_shutdown_error err={type(exc).__name__}")
-        sig, epoch = self.last_signal or 0, self._drain_obs.epoch
-        left, fk = self.active_count(), self.forced_kill
-        ms = int((time.monotonic() - t0) * 1000)
-        ev = DrainObsEvent(
-            "complete", outcome=DrainCompleted(sig, before, left, fk, ms, ok, epoch)
-        )
-        self._drain_obs, effs = drain_transition(self._drain_obs, ev)
-        self._emit_drain_line(effs[0].line)  # строго до STOPPED / Event.set()
-        self.state = DrainState.STOPPED
-        self.drain_completed.set()
-        result = {"state": self.state, "active_turns_before": before, "remaining": left}
-        result["forced_kill"], result["shutdown_ok"] = fk, ok
-        result["drain_log_errors"] = self.drain_log_errors
-        return result
+    def _stale_finish_result(self, before: int) -> dict[str, Any]:
+        return {"active_turns_before": before, "state": self.state, "shutdown_ok": False, "stale": True, "drain_log_errors": self.drain_log_errors}
 
-    def _watch(self, server: Any) -> None:
-        while not (self._signal_received or self._shutdown_requested):
-            time.sleep(self.config.poll_interval_s)
-        self.run_drain_once(server)
+    def _finish_drain(self, target: Any, t0: float, before: int, expected_gen: int | None = None) -> dict[str, Any]:
+        left = self.active_count()  # F-014: вне `_turns_lock` — не блокирует нерекурсивный замок
+        with self._turns_lock:
+            if expected_gen is not None and self._reset_gen != expected_gen:
+                return self._stale_finish_result(before)
+            defer = self.keep_listener_open and not self._signal_received  # F-003/008/012
+        ok = False if defer else drain_control.shutdown_server_once(self, target, expected_gen=expected_gen)
+        with self._turns_lock:  # F-001: устаревшая эпоха не трогает state/_drain_obs/drain_completed новой эпохи
+            if expected_gen is not None and self._reset_gen != expected_gen:
+                return self._stale_finish_result(before)
+            sig, epoch, fk = self.last_signal or 0, self._drain_obs.epoch, self.forced_kill
+            outcome = DrainCompleted(sig, before, left, fk, int((time.monotonic() - t0) * 1000), ok, epoch)
+            self._drain_obs, effs = drain_transition(self._drain_obs, DrainObsEvent("complete", outcome=outcome))
+        self._emit_drain_line(effs[0].line)  # F-015: строго вне `_turns_lock` — исключает deadlock через `log_fn`
+        with self._turns_lock:  # защита от `reset()` между логированием строки и публикацией STOPPED
+            if expected_gen is not None and self._reset_gen != expected_gen:
+                return self._stale_finish_result(before)
+            self.state = DrainState.STOPPED
+            self.drain_completed.set()
+            return {"state": self.state, "active_turns_before": before, "remaining": left, "forced_kill": fk, "shutdown_ok": ok, "shutdown_deferred": defer, "drain_log_errors": self.drain_log_errors}
+
+    def _watch(self, server: Any) -> None: drain_control.watch_lifecycle(self, server)
 
     def serve_forever(self, server: Any, install_signals: bool = True) -> int:
         self._server = server
@@ -279,18 +283,14 @@ class SubbridgeLifecycle(HubLifecycleManager):
             signal.signal(signal.SIGINT, self.handle_signal)
         with contextlib.suppress(Exception):  # сироты не должны мешать старту моста
             self.reap_orphans_on_startup()
-        threading.Thread(
-            target=self._watch, args=(server,), daemon=True, name="subbridge-drain"
-        ).start()
+        threading.Thread(target=self._watch, args=(server,), daemon=True, name="subbridge-drain").start()
         try:
             server.serve_forever()
         finally:
             server.server_close()
-            needs_kill = not self._signal_received or self.active_count() > 0
-            if not self.forced_kill and needs_kill:
+            if not self.forced_kill and (not self._signal_received or self.active_count() > 0):
                 self.force_kill()
             self._cleanup()
         return 0
 
-    def install(self, handler_cls: Any) -> Any:
-        return install_http_guards(self, handler_cls)
+    def install(self, handler_cls: Any) -> Any: return install_http_guards(self, handler_cls)
