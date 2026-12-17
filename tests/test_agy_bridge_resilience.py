@@ -3541,8 +3541,18 @@ def _json_lines(path: Path) -> list[dict[str, object]]:
 
 
 def _rss_bytes() -> int:
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return peak if sys.platform == "darwin" else peak * 1024
+    if sys.platform == "darwin":
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # На Linux ru_maxrss наследуется через fork/exec от pytest-родителя,
+    # поэтому пик берём из VmHWM текущего адресного пространства процесса.
+    try:
+        with open("/proc/self/status", encoding="utf-8") as status:
+            for line in status:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
 
 
 def _stream_text(size: int) -> str:
