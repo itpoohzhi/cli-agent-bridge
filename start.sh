@@ -25,8 +25,12 @@ _first() {
 export BRIDGE_HOST="$(_first 127.0.0.1 BRIDGE_HOST DROID_DSH_BRIDGE_HOST)"
 export BRIDGE_PORT="$(_first 9882 BRIDGE_PORT DROID_DSH_BRIDGE_PORT)"
 BRIDGE_MAX_CONCURRENT="${BRIDGE_MAX_CONCURRENT:-${DROID_DSH_BRIDGE_MAX_CONCURRENT:-}}"
-export BRIDGE_MAX_CONCURRENT="${BRIDGE_MAX_CONCURRENT:-128}"
-export BRIDGE_MAX_HTTP_CONNECTIONS="${BRIDGE_MAX_HTTP_CONNECTIONS:-128}"
+if [[ -z "${BRIDGE_COMMON_ENV_FILE:-}" ]]; then
+  export BRIDGE_MAX_CONCURRENT="${BRIDGE_MAX_CONCURRENT:-128}"
+  export BRIDGE_MAX_HTTP_CONNECTIONS="${BRIDGE_MAX_HTTP_CONNECTIONS:-128}"
+elif [[ -n "$BRIDGE_MAX_CONCURRENT" ]]; then
+  export BRIDGE_MAX_CONCURRENT
+fi
 BRIDGE_INSTR_LIMIT="$(_first '' BRIDGE_INSTR_LIMIT DROID_DSH_BRIDGE_INSTR_LIMIT)"
 # Предел блока валидирует сервер (b_guard.resolve_block_limit): пусто — умолчание 100000.
 [[ -n "$BRIDGE_INSTR_LIMIT" ]] && export BRIDGE_INSTR_LIMIT
@@ -61,10 +65,13 @@ if [[ -f "$HOME/.dsh/.env" ]]; then
       export "$_name=$_k"
     fi
   done
-  # Подгружаем все BRIDGE_* переменные конфигурации из ~/.dsh/.env (если не переопределены)
+  # Подгружаем BRIDGE_* переменные из ~/.dsh/.env (в managed-режиме с BRIDGE_COMMON_ENV_FILE — только секретные).
   while IFS='=' read -r _bkey _bval || [[ -n "$_bkey" ]]; do
     _bkey="$(echo "$_bkey" | sed -E 's/^[[:space:]]*(export[[:space:]]+)?//;s/[[:space:]]*$//')"
     if [[ "$_bkey" =~ ^BRIDGE_[A-Za-z0-9_]+$ && -z "${!_bkey+x}" ]]; then
+      if [[ -n "${BRIDGE_COMMON_ENV_FILE:-}" && ! "$_bkey" =~ (_KEY|_TOKEN|_SECRET|_PASSWORD)$ ]]; then
+        continue
+      fi
       _bval="${_bval%$'\r'}"
       _bval="$(echo "$_bval" | sed -E 's/^[[:space:]]*["'"'"']?//;s/["'"'"']?[[:space:]]*$//')"
       export "$_bkey=$_bval"
@@ -72,7 +79,9 @@ if [[ -f "$HOME/.dsh/.env" ]]; then
   done < <(grep -E '^[[:space:]]*(export[[:space:]]+)?BRIDGE_[A-Za-z0-9_]+=' "$HOME/.dsh/.env" || true)
 fi
 unset _k _name _bkey _bval 2>/dev/null || true
+if [[ -z "${BRIDGE_COMMON_ENV_FILE:-}" ]]; then
 export BRIDGE_NONSTREAM_FIRST_PROGRESS_TIMEOUT_S="${BRIDGE_NONSTREAM_FIRST_PROGRESS_TIMEOUT_S:-840}"
+fi
 
 # Необязательно: Factory-ключ для потомка `droid exec`. Источник — только ~/.zshenv
 # (в ~/.dsh/.env секрет не дублируем: один секрет — один файл).
@@ -104,4 +113,19 @@ if [ "$YAML_PREFLIGHT" != "off" ]; then
 fi
 # ADR-0015: invalid BRIDGE_CLI_*/BRIDGE_NONSTREAM_*/BRIDGE_WATCHDOG_* config -> exit 78
 "$PY" -c 'from core.cli_runtime_config import CliRuntimeConfig as C, NonstreamConfig as N, WatchdogConfig as W; C.from_env(); N.from_env(); W.from_env()' || exit 78
+# Phase 1 (CLM-01/CLM-02/OPEN-11): common env и runtime-квитанция загружаются только через Python-загрузчик без shell source/eval.
+if [[ -n "${BRIDGE_COMMON_ENV_FILE:-}" || -n "${BRIDGE_RUNTIME_RECEIPT_PATH:-}" || "${BRIDGE_START_VIA_BOOTSTRAP:-0}" = "1" || -n "${BRIDGE_START_SERVER_CMD:-}" || $# -gt 0 ]]; then
+  _bs_args=(--profile hub --root "$ROOT" --python "$PY" --exec)
+  if [[ -n "${BRIDGE_START_SERVER_CMD:-}" ]]; then
+    read -r -a _bs_cmd <<< "$BRIDGE_START_SERVER_CMD"
+    _bs_args+=(--server-cmd "${_bs_cmd[@]}")
+  elif [[ $# -gt 0 ]]; then
+    if [[ "$1" = "--" || "$1" = "--server-cmd" || "$1" = --server-cmd=* ]]; then
+      _bs_args+=("$@")
+    else
+      _bs_args+=(-- "$@")
+    fi
+  fi
+  exec "$PY" "$ROOT/deploy/bridge_start.py" "${_bs_args[@]}"
+fi
 exec "$PY" server.py
