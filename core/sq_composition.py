@@ -96,8 +96,7 @@ class SlidingQuarantineRuntime:
                 mirror.cache_path = mirror_path
             binding = build_storage_binding(mirror, mirror_path=mirror_path, explicit_checkpoint_path=self._explicit_checkpoint_path, fallback_checkpoint_path=self._checkpoint_path, config=self._config)
             self._mirror, self._checkpoint_path, self.checkpoint = binding.mirror, binding.checkpoint_path, binding.checkpoint
-            self.effects.mirror, self.effects.checkpoint_path, self.effects.checkpoint = binding.mirror, binding.checkpoint_path, binding.checkpoint
-            self.effects.update_config(self._config)
+            self.effects.bind_storage(binding)
 
     def _apply_config(self, now: float) -> None:
         if (config := self.config_adapter.current()) == self._config:
@@ -281,7 +280,6 @@ class SlidingQuarantineRuntime:
     def stop(self, now_s: float | None = None) -> None:
         """Cancel and fence probes before joining the lifecycle worker."""
         self.lifecycle.stop(now_s)
-
 _runtime: SlidingQuarantineRuntime | None = None
 _RUNTIME_LOCK = RLock()
 

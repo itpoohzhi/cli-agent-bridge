@@ -19,6 +19,7 @@ from core.sq_episode_policy import mirror_ttl_s
 from core.sq_epoch import EpochOwner
 from core.sq_flush import clamp_checkpoint_saved_at, reconcile_and_save
 from core.sq_health_owner import PairHealthOwner
+from core.sq_storage import StorageBinding
 from core.sq_types import ConfigSnapshot, Effect, EffectKind
 
 logger = logging.getLogger(__name__)
@@ -53,10 +54,19 @@ class RuntimeEffects:
         self._pending_checkpoint: CheckpointEnvelope | None = None
         self._force_pending = False
         self._needs_reconcile = False
+        self._owner_fence_epoch: int | None = None
         self._lock = RLock()
         self.last_successful_flush_at_s: float | None = None
         self.last_error: str | None = None
         self.update_config(config)
+
+    def bind_storage(self, binding: StorageBinding) -> None:
+        """Swap persistence and publication targets under the effects lock."""
+        with self._lock:
+            self.mirror = binding.mirror
+            self.checkpoint_path = binding.checkpoint_path
+            self.checkpoint = binding.checkpoint
+            self.update_config(self.config)
 
     def update_config(self, config: ConfigSnapshot) -> None:
         """Apply capacity and lock settings without dropping retained work."""
@@ -132,9 +142,10 @@ class RuntimeEffects:
                 self._enqueue_mirror_effect(effect)
             return self.flush(now_s)
 
-    def reproject(self, now_s: float) -> bool:
+    def reproject(self, now_s: float, *, owner_fence_epoch: int | None = None) -> bool:
         """Persist reconciled startup state before publishing sets and LIVE clears."""
         with self._lock:
+            self._owner_fence_epoch = owner_fence_epoch
             self._capture(now_s)
             self._force_pending = True
             try:
@@ -154,45 +165,12 @@ class RuntimeEffects:
         if not math.isfinite(now_s):
             raise ValueError("now_s must be finite")
         with self._lock:
-            if self._needs_reconcile and not reconcile_and_save(self, now_s):
+            if self._needs_reconcile and (
+                self._owner_fence_epoch is not None or not reconcile_and_save(self, now_s)
+            ):
                 return False
-            pending = self._pending_checkpoint
-            if pending is not None:
-                last = self.last_successful_flush_at_s
-                if (
-                    not force
-                    and not self._force_pending
-                    and last is not None
-                    and now_s - last < self.config.checkpoint_flush_interval_s
-                ):
-                    return False
-                try:
-                    self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-                    if not self.checkpoint.save(pending):
-                        logger.warning(
-                            "sq_checkpoint_save_rejected pairs=%d", len(pending.records)
-                        )
-                        self.last_error = "checkpoint_save_rejected"
-                        self._needs_reconcile = True
-                        self._pending_checkpoint = None
-                        self._force_pending = True
-                        return False
-                except CheckpointCorruptError:
-                    # A poisoned snapshot must never permanently block recovery: drop it,
-                    # recapture fresh (clamped) state for a later retry, and still fall
-                    # through to drain the projector below so MIRROR_CACHE_CLEAR updates
-                    # (e.g. Muse quarantine auto-exit) are never stuck behind a bad checkpoint.
-                    logger.warning("sq_checkpoint_corrupt_recaptured", exc_info=True)
-                    self.last_error = "checkpoint_save_corrupt_recaptured"
-                    self._capture(now_s)
-                    self._force_pending = True
-                except Exception:
-                    self.last_error = "checkpoint_save_failed"
-                    raise
-                else:
-                    self.last_successful_flush_at_s = now_s
-                    self._pending_checkpoint = None
-                    self._force_pending = False
+            if not self._save_pending(now_s, force):
+                return False
             deltas = self.projector.drain(self.config.max_pairs)
             if deltas:
                 try:
@@ -207,6 +185,49 @@ class RuntimeEffects:
                     raise
             self.last_error = None
             return True
+
+    def _save_checkpoint(self, pending: CheckpointEnvelope) -> bool:
+        if self._owner_fence_epoch is None:
+            return self.checkpoint.save(pending)
+        return self.checkpoint.save_if_owner(
+            pending, expected_boot_id=pending.boot_id, min_foreign_epoch=self._owner_fence_epoch,
+        )
+
+    def _save_pending(self, now_s: float, force: bool) -> bool:
+        """A fenced stop never recovers ownership or publishes after a failed save."""
+        pending = self._pending_checkpoint
+        if pending is None:
+            return True
+        last = self.last_successful_flush_at_s
+        if (not force and not self._force_pending and last is not None
+                and now_s - last < self.config.checkpoint_flush_interval_s):
+            return False
+        try:
+            self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+            if not self._save_checkpoint(pending):
+                logger.warning("sq_checkpoint_save_rejected pairs=%d", len(pending.records))
+                self.last_error = "checkpoint_save_rejected"
+                self._needs_reconcile = self._owner_fence_epoch is None
+                if self._owner_fence_epoch is None:
+                    self._pending_checkpoint = None
+                self._force_pending = True
+                return False
+        except CheckpointCorruptError:
+            # Unfenced recovery can still publish clears after recapturing corrupt state.
+            logger.warning("sq_checkpoint_corrupt_recaptured", exc_info=True)
+            self.last_error = "checkpoint_save_corrupt_recaptured"
+            if self._owner_fence_epoch is not None:
+                return False
+            self._capture(now_s)
+            self._force_pending = True
+        except Exception:
+            self.last_error = "checkpoint_save_failed"
+            raise
+        else:
+            self.last_successful_flush_at_s = now_s
+            self._pending_checkpoint = None
+            self._force_pending = False
+        return True
 
     def _confirms(self, deltas: tuple[CacheProjectionDelta, ...], now_s: float) -> bool:
         """Recognize retries after publication succeeded but its caller saw failure."""

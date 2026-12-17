@@ -1,10 +1,8 @@
 """Detect a foreign blue/green writer so a draining process never overwrites it.
 
-On ownership handoff, the new process has already raised the on-disk epoch
-(``saved.epoch >= stamp.epoch and saved.boot_id != stamp.boot_id``, including
-the equal-epoch ``E == E`` case between ``_fence()`` and ``_finish()``).
-This read-only check tells the old process to skip ``bump()``/``reproject()``
-instead of clobbering the sibling's state.
+Compare against the pre-stop epoch when a local stop bump has already fenced
+completions. This read-only check avoids unnecessary work; the store must
+still validate ownership under its write lock before persisting stop state.
 """
 
 from __future__ import annotations
@@ -26,6 +24,7 @@ class WriterLeaseStatus:
 
 def check_writer_lease(
     checkpoint: HealthCheckpointStore, epoch_owner: EpochOwner, now_s: float,
+    *, min_foreign_epoch: int | None = None,
 ) -> WriterLeaseStatus:
     """Compare disk epoch/boot_id against the local stamp without mutating either."""
     try:
@@ -35,5 +34,6 @@ def check_writer_lease(
     if saved is None:
         return WriterLeaseStatus(False, None, None)
     stamp = epoch_owner.current()
-    foreign = saved.epoch >= stamp.epoch and saved.boot_id != stamp.boot_id
+    threshold = stamp.epoch if min_foreign_epoch is None else min_foreign_epoch
+    foreign = saved.epoch >= threshold and saved.boot_id != stamp.boot_id
     return WriterLeaseStatus(foreign, saved.epoch, saved.boot_id)

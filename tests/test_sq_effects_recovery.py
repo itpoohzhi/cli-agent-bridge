@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -169,3 +170,72 @@ def test_reconcile_clamps_saved_at_for_foreign_future_quarantine_start(
     assert saved is not None
     assert saved.saved_at_s >= 950.0
     assert saved.records[0].quarantine_started_at_s == 950.0
+
+
+def test_equal_version_epoch_change_is_not_a_conflict(caplog: pytest.LogCaptureFixture) -> None:
+    local = PairHealthRecord(PAIR_P, version=3, epoch=9)
+    disk = CheckpointEnvelope("foreign", 10, 10.0, records_to_entries((replace(local, epoch=10),)))
+    with caplog.at_level("WARNING"):
+        result = reconcile_checkpoint(local_records=(local,), local_epoch=9,
+                                      local_boot_id="local", disk=disk, config=CONFIG)
+    assert len(result.records) == 1
+    assert not any("reconcile_conflict" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize("state", [HealthState.QUARANTINED, HealthState.PROBING, HealthState.LIVE])
+def test_capacity_conflict_preserves_disk_and_blocks_publication(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, state: HealthState,
+) -> None:
+    config = replace(CONFIG, max_pairs=1)
+    local = PairHealthRecord(PAIR_P, state=HealthState.LIVE, version=100, epoch=9)
+    disk_record = PairHealthRecord(PAIR_Q, state=state, version=1, epoch=10)
+    disk = CheckpointEnvelope("foreign", 10, 10.0, records_to_entries((disk_record,)))
+    result = reconcile_checkpoint(local_records=(local,), local_epoch=9,
+                                  local_boot_id="local", disk=disk, config=config)
+    assert result.capacity_conflict
+    assert {r.pair for r in result.records} == {PAIR_P, PAIR_Q}
+    effects = _runtime_effects(tmp_path, epoch=9, boot_id="local")
+    effects.update_config(config)
+    effects.checkpoint = HealthCheckpointStore(effects.checkpoint_path, config=config)
+    effects.owner.restore_records((local,))
+    assert effects.checkpoint.save(disk)
+    before = effects.checkpoint_path.read_bytes()
+    effects._capture(10.0)
+    assert effects.projector.enqueue_set(PAIR_P, 100.0, "local", 9, 100)
+    assert not effects.flush(10.0)
+    with caplog.at_level("WARNING"):
+        assert not effects.flush(10.0)
+    assert effects.last_error == "reconcile_capacity_conflict"
+    assert any("sq_reconcile_capacity_conflict" in r.message for r in caplog.records)
+    assert effects.checkpoint_path.read_bytes() == before
+    assert effects.checkpoint.load(10.0) == disk
+    assert effects.mirror.read_active(10.0) == {}
+
+
+def test_local_bump_during_recovery_save_defers_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    effects = _runtime_effects(tmp_path, epoch=9, boot_id="local")
+    local = PairHealthRecord(PAIR_P, version=2, epoch=9)
+    disk = CheckpointEnvelope("foreign", 10, 10.0,
+                              records_to_entries((replace(local, epoch=10),)))
+    effects.owner.restore_records((local,))
+    assert effects.checkpoint.save(disk)
+    effects._capture(10.0)
+    assert not effects.flush(10.0)
+    save = effects.checkpoint.save
+
+    def save_then_bump(candidate: CheckpointEnvelope) -> bool:
+        accepted = save(candidate)
+        while effects.epoch_owner.epoch <= candidate.epoch:
+            effects.epoch_owner.bump("concurrent")
+        return accepted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(effects.checkpoint, "save", save_then_bump)
+        assert not effects.flush(10.0)
+    assert effects.last_error == "reconcile_epoch_advanced"
+    assert effects._needs_reconcile
+    assert effects.owner.snapshot(PAIR_P) == local
+    assert effects.mirror.read_active(10.0) == {}
+    assert effects.flush(10.0)

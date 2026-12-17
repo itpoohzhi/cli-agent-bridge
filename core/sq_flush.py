@@ -20,7 +20,7 @@ from core.sq_checkpoint import (
 )
 from core.sq_epoch import EpochOwner
 from core.sq_health_owner import PairHealthOwner
-from core.sq_reconcile import reconcile_checkpoint
+from core.sq_reconcile import ReconciledCheckpoint, reconcile_checkpoint
 from core.sq_transition import PairHealthRecord
 from core.sq_types import ConfigSnapshot
 
@@ -66,6 +66,16 @@ def reconcile_and_save(effects: EffectsHost, now_s: float) -> bool:
         local_records=effects.owner.snapshots(), local_epoch=stamp.epoch,
         local_boot_id=stamp.boot_id, disk=disk, config=effects.config,
     )
+    if reconciled.capacity_conflict:
+        logger.warning("sq_reconcile_capacity_conflict total=%d max_pairs=%d",
+                       len(reconciled.records), effects.config.max_pairs)
+        effects.last_error = "reconcile_capacity_conflict"
+        return False
+    return _persist_reconciled(effects, now_s, reconciled)
+
+
+def _persist_reconciled(effects: EffectsHost, now_s: float, reconciled: ReconciledCheckpoint) -> bool:
+    """Publish recovery only if the local epoch still accepts the saved generation."""
     # Every persisted record's own epoch must agree with the envelope epoch (codec invariant),
     # even though the merge may have adopted records minted under a lower local/disk epoch.
     normalized = tuple(replace(r, epoch=reconciled.epoch) for r in reconciled.records)
@@ -81,7 +91,12 @@ def reconcile_and_save(effects: EffectsHost, now_s: float) -> bool:
     except CheckpointCorruptError:
         logger.warning("sq_reconcile_save_corrupt", exc_info=True)
         return False
-    effects.epoch_owner.sync_epoch(reconciled.epoch)
+    try:
+        effects.epoch_owner.sync_epoch(reconciled.epoch)
+    except ValueError:
+        effects._needs_reconcile = True
+        effects.last_error = "reconcile_epoch_advanced"
+        return False
     effects.owner.restore_records(normalized)
     effects.owner.update_config(effects.config, reconciled.epoch, now_s)
     effects.projector.freeze(reconciled.epoch)
