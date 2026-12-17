@@ -48,7 +48,7 @@ PHASE1_NEW_MODULES: tuple[str, ...] = (
 )
 
 MAX_NEW_MODULE_LOC = 300
-BLUE_GREEN_ROLLOUT_MAX_LOC = 60
+BLUE_GREEN_ROLLOUT_MAX_LOC = 5
 BLUE_GREEN_ROLLOUT_BASELINE_LOC = 304
 
 DEPRECATED_BRIDGE_DIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -115,13 +115,14 @@ def test_phase1_new_python_modules_within_300_loc(rel_path: str) -> None:
 
 
 def test_blue_green_rollout_shrank_to_thin_facade() -> None:
-    """`deploy/blue_green_rollout.py` shrank from 304 LOC baseline to <= 60 LOC facade."""
+    """`deploy/blue_green_rollout.py` shrank from 304 LOC to <= 5 physical lines (CLM-12)."""
     facade_path = REPO_ROOT / "deploy" / "blue_green_rollout.py"
     assert facade_path.is_file(), "deploy/blue_green_rollout.py is missing"
-    loc = _count_loc(facade_path)
+    loc = len(facade_path.read_bytes().splitlines())
     assert loc < BLUE_GREEN_ROLLOUT_BASELINE_LOC
     assert loc <= BLUE_GREEN_ROLLOUT_MAX_LOC, (
-        f"deploy/blue_green_rollout.py has {loc} LOC (must be <= {BLUE_GREEN_ROLLOUT_MAX_LOC})"
+        f"deploy/blue_green_rollout.py has {loc} physical lines "
+        f"(must be <= {BLUE_GREEN_ROLLOUT_MAX_LOC})"
     )
 
     tree = ast.parse(facade_path.read_text(encoding="utf-8"), filename=str(facade_path))

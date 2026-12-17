@@ -1,8 +1,8 @@
-"""Совместимость тонкого фасада `deploy.blue_green_rollout` (M-MOD-I2, CLM-11).
+"""Совместимость тонкого фасада `deploy.blue_green_rollout` (M-MOD-I2, CLM-11, CLM-12).
 
 Фасад обязан: реэкспортировать весь прежний публичный контракт без собственной логики,
 сохранить CLI `--dry-run` для профилей `hub` и `agy` и ужать baseline-монолит (304 LOC)
-до бюджета <= 60 строк, то есть с отрицательным `legacy_delta_loc`.
+до бюджета <= 5 физических строк, то есть с отрицательным `legacy_delta_loc`.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ REPO = Path(__file__).resolve().parents[1]
 FACADE = REPO / "deploy" / "blue_green_rollout.py"
 BASELINE_MANIFEST = REPO / ".planning" / "architecture" / "baseline-monoliths.json"
 BASELINE_LOC = 304
-FACADE_MAX_LOC = 60
+FACADE_MAX_LOC = 5
 
 # Публичный контракт фасада: имя -> канонический модуль-источник (без дублей логики).
 EXPORTS: dict[str, ModuleType] = {
@@ -59,7 +59,7 @@ EXPORTS: dict[str, ModuleType] = {
 
 
 def _facade_loc() -> int:
-    return len(FACADE.read_text(encoding="utf-8").splitlines())
+    return len(FACADE.read_bytes().splitlines())
 
 
 def _baseline_loc() -> int:
@@ -101,7 +101,9 @@ def test_facade_declares_no_logic_of_its_own() -> None:
 
 def test_facade_loc_is_thin_and_legacy_delta_is_negative() -> None:
     loc, baseline = _facade_loc(), _baseline_loc()
-    assert loc <= FACADE_MAX_LOC, f"фасад {loc} LOC > бюджета {FACADE_MAX_LOC}"
+    assert len(FACADE.read_bytes().splitlines()) <= FACADE_MAX_LOC, (
+        f"фасад {loc} строк > бюджета {FACADE_MAX_LOC} (CLM-12)"
+    )
     assert baseline > FACADE_MAX_LOC, f"baseline {baseline} LOC должен превышать бюджет фасада"
     assert loc - baseline < 0, "legacy_delta_loc обязан быть отрицательным"
 
