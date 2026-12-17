@@ -12,6 +12,8 @@
   "max_concurrent_max": 16,
   "default_max_tokens": 65536,
   "premature_length_buffer_max_chars": 64,
+  "premature_length_buffer_max_frames": 24,
+  "premature_length_buffer_max_bytes": 16384,
   "premature_length_max_completion_tokens": 16,
   "premature_length_max_retries": 2,
   "default_safe_input_tokens": 393216,

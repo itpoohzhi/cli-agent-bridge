@@ -1,4 +1,5 @@
 """Инкрементальный SSE-парсер и чистый транскодер GoPro v2 в OpenAI."""
+
 from __future__ import annotations
 
 import json
@@ -7,18 +8,19 @@ from dataclasses import dataclass
 from typing import Final, cast, final
 
 from core.gopro_errors import (
-    GoProErrorMapping, GoProUpstreamError, is_censor_marker, map_transport_failure,
-    map_upstream_status, openai_error_sse, response_body_too_large,
-    upstream_invalid_response, upstream_response_filter,
+    GoProErrorMapping,
+    GoProUpstreamError,
+    is_censor_marker,
+    map_transport_failure,
+    map_upstream_status,
+    openai_error_sse,
+    response_body_too_large,
+    upstream_invalid_response,
+    upstream_response_filter,
 )
 from core.gopro_limits import GoProLimits
-from core.gopro_sse_messages import (
-    as_int as _integer,
-    as_list as _list,
-    as_mapping as _mapping,
-    as_text as _text,
-    extract_messages_delta,
-)
+from core.gopro_premature_length import FrameSignalBuffer, normalized_text_fields
+from core.gopro_sse_messages import as_int as _integer, as_list as _list, as_mapping as _mapping, as_text as _text, extract_messages_delta
 from core.gopro_sse_helpers import iter_gopro_chunks, tool_deltas
 from core.gopro_usage import normalize_gopro_usage
 
@@ -65,11 +67,11 @@ class SSEFrameParser:
             if not positions:
                 break
             pos = min(positions)
-            cr = self._buffer[pos:pos + 1] == b"\r"
+            cr = self._buffer[pos : pos + 1] == b"\r"
             if cr and pos + 1 == len(self._buffer) and not final:
                 break
-            width = 2 if cr and self._buffer[pos + 1:pos + 2] == b"\n" else 1
-            line, self._buffer = self._buffer[:pos], self._buffer[pos + width:]
+            width = 2 if cr and self._buffer[pos + 1 : pos + 2] == b"\n" else 1
+            line, self._buffer = self._buffer[:pos], self._buffer[pos + width :]
             self._consume_line(line.decode("utf-8"), frames)
         return frames
 
@@ -93,12 +95,19 @@ class SSEFrameParser:
 
 
 @final
-class GoProStreamTranscoder:
+class GoProStreamTranscoder(FrameSignalBuffer):
     """Переводит delta/done/completed в OpenAI; ошибки завершаются без stop."""
 
-    def __init__(self, canonical_model: str, *, include_usage: bool = False,
-                 limits: GoProLimits | None = None, request_id: str = "",
-                 input_includes_cache: bool = False) -> None:
+    def __init__(
+        self,
+        canonical_model: str,
+        *,
+        include_usage: bool = False,
+        limits: GoProLimits | None = None,
+        request_id: str = "",
+        input_includes_cache: bool = False,
+        observe_frames: bool = False,
+    ) -> None:
         self._model, self._include_usage = canonical_model, include_usage
         self._limits, self._request_id = limits, request_id
         self._parser: SSEFrameParser = SSEFrameParser()
@@ -109,6 +118,7 @@ class GoProStreamTranscoder:
         self._pending_finish = False
         self._input_includes_cache = input_includes_cache
         self._next_tool_index: int = int()
+        super().__init__(observe_frames)
 
     @property
     def usage(self) -> dict[str, object] | None:
@@ -135,7 +145,7 @@ class GoProStreamTranscoder:
             return self._failure(error)
         if self._pending_finish and not self._closed:
             self._closed = True
-            output.append(_DONE)
+            output.append(self._record(_DONE))
         if not self._closed:
             output.extend(self._fail(upstream_invalid_response("Upstream SSE stream truncated before completion")))
         return output
@@ -183,9 +193,11 @@ class GoProStreamTranscoder:
     def _frame(self, frame: SSEFrame) -> list[str]:
         if frame.data.strip() == "[DONE]":
             self._closed = True
-            return [_DONE]
+            return [self._record(_DONE)]
         kind, payload = self._parse_event(frame)
         self._usage = normalize_gopro_usage(payload.get("usage"), input_includes_cache=self._input_includes_cache) or self._usage
+        if self._signals is not None and (raw_usage := _mapping(payload.get("usage"))) is not None:
+            self.guard_usage = {"completion_tokens": raw_usage.get("completion_tokens", raw_usage.get("output_tokens"))}
         if self._pending_finish and payload.get("choices") == [] and self._usage is not None:
             return self._usage_frames(payload)
         delta, finish, terminal = self._extract_step(kind, payload)
@@ -198,7 +210,7 @@ class GoProStreamTranscoder:
         if error is None and kind != "error":
             return
         src = error if error is not None else payload
-        code, detail, status = _text(src.get("code")), _text(src.get("message")), _integer(src.get("status"))
+        code, detail, status = (_text(src.get("code")), _text(src.get("message")), _integer(src.get("status")))
         if is_censor_marker(code) or is_censor_marker(detail):
             raise GoProUpstreamError(upstream_response_filter(code or detail))
         raise GoProUpstreamError(upstream_invalid_response(detail or code) if status is None else map_upstream_status(status, detail=detail or code))
@@ -221,33 +233,26 @@ class GoProStreamTranscoder:
         return "tool_calls" if reason == "function_call" else reason
 
     def _finish_frames(self, finish: str, payload: Mapping[str, object], *, defer: bool) -> list[str]:
-        output = [_sse(self._chunk({}, finish, payload))]
+        output = [self._record(_sse(self._chunk({}, finish, payload)), finish=finish)]
         if self._usage is None and defer:
             self._pending_finish = True
             return output
         self._closed = True
-        return output + self._usage_frames(payload) + [_DONE]
+        return output + self._usage_frames(payload) + [self._record(_DONE)]
 
     def _usage_frames(self, payload: Mapping[str, object]) -> list[str]:
         if not self._include_usage or self._usage is None:
             return []
         chunk = self._chunk({}, None, payload)
         chunk.update({"choices": [], "usage": self._usage})
-        return [_sse(chunk)]
+        return [self._record(_sse(chunk))]
 
     @staticmethod
     def _choice(payload: Mapping[str, object]) -> Mapping[str, object] | None:
         return next((c for i in _list(payload.get("choices")) if (c := _mapping(i)) is not None), None)
 
-    @staticmethod
-    def _text_fields(source: Mapping[str, object]) -> dict[str, object]:
-        delta: dict[str, object] = {k: v for k in ("content", "reasoning_content") if isinstance(v := source.get(k), str)}
-        if "reasoning_content" not in delta and isinstance(source.get("reasoning"), str):
-            delta["reasoning_content"] = source["reasoning"]
-        return delta
-
     def _delta(self, source: Mapping[str, object], payload: Mapping[str, object]) -> str:
-        delta = self._text_fields(source)
+        delta = normalized_text_fields(source)
         tools, self._next_tool_index = tool_deltas(source.get("tool_calls"), self._next_tool_index)
         if tools:
             delta["tool_calls"] = tools
@@ -258,23 +263,34 @@ class GoProStreamTranscoder:
         if not delta:
             return ""
         self._started = True
-        return _sse(self._chunk(delta, None, payload))
+        return self._record(
+            _sse(self._chunk(delta, None, payload)), content=bool(delta.get("content")), tools=bool(tools), chars=len(str(delta.get("reasoning_content", "")))
+        )
 
     def _chunk(self, delta: dict[str, object], finish: str | None, payload: Mapping[str, object]) -> dict[str, object]:
         choice = self._choice(payload)
         idx = _integer(choice.get("index")) if choice is not None else None
         chunk: dict[str, object] = {
             "id": self._upstream_id or ("chatcmpl-" + (self._request_id or self._model)),
-            "object": "chat.completion.chunk", "created": self._created, "model": self._model,
-            "choices": [{"index": idx if idx is not None else int(), "delta": delta, "finish_reason": finish}]}
+            "object": "chat.completion.chunk",
+            "created": self._created,
+            "model": self._model,
+            "choices": [{"index": idx if idx is not None else int(), "delta": delta, "finish_reason": finish}],
+        }
         if self._state_id:
             chunk["tools_state_id"] = self._state_id
         return chunk
 
     def _failure(self, error: Exception) -> list[str]:
-        m = error.mapping if isinstance(error, GoProUpstreamError) else upstream_invalid_response(str(error)) if isinstance(error, ValueError) else map_transport_failure(error)
+        m = (
+            error.mapping
+            if isinstance(error, GoProUpstreamError)
+            else upstream_invalid_response(str(error))
+            if isinstance(error, ValueError)
+            else map_transport_failure(error)
+        )
         return self._fail(m)
 
     def _fail(self, mapping: GoProErrorMapping) -> list[str]:
         self._closed = True
-        return [openai_error_sse(mapping)]
+        return [self._record(openai_error_sse(mapping), error=True)]
