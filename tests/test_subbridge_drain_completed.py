@@ -97,6 +97,7 @@ def test_idle_drain_emits_one_completed_before_event_set() -> None:
         "remaining": 0,
         "forced_kill": False,
         "shutdown_ok": True,
+        "shutdown_deferred": False,
         "drain_log_errors": 0,
         "state": DrainState.STOPPED,
     }
@@ -392,6 +393,91 @@ def test_idle_drain_blocks_spawns_until_reset() -> None:
         pg.reset_proc_groups()
 
 
+def test_http_pre_drain_defer_reports_deferred_shutdown_not_ok() -> None:
+    """F-003/F-008/F-012: HTTP pre-drain (`keep_listener_open`, без сигнала) — shutdown отложен: ok=0, deferred=1."""
+    life = make_life()
+    life.keep_listener_open = True  # имитация состояния после HTTP-триггера pre-drain
+    server = FakeServer()
+    result = life.run_drain_once(server)
+    assert result["shutdown_deferred"] is True and result["shutdown_ok"] is False
+    assert server.shutdown_calls == 0 and life.drain_completed.is_set()
+    life.reset()
+
+
+def test_stale_run_drain_once_does_not_overwrite_new_epoch_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """F-001 (сценарий 2): `run_drain_once(server0, expected_gen=0)` застрял перед `shutdown_server_once`;
+
+    после `reset()` и полного `run_drain_once(server1, expected_gen=1)` разблокировка gen0 не трогает
+    `state`/`drain_completed` уже завершённой эпохи 1, и `server0.shutdown()` не вызывается.
+    """
+    life = make_life()
+    server0 = FakeServer()
+    at_shutdown, proceed = threading.Event(), threading.Event()
+    real_shutdown = drain_control.shutdown_server_once
+
+    def gated_shutdown(lc: Any, target: Any, expected_gen: int | None = None) -> bool:
+        if target is server0:
+            at_shutdown.set()
+            assert proceed.wait(5)
+        return real_shutdown(lc, target, expected_gen=expected_gen)
+
+    monkeypatch.setattr(drain_control, "shutdown_server_once", gated_shutdown)
+    gen0 = life.reset_gen
+    results: list[dict[str, Any]] = []
+    worker = threading.Thread(target=lambda: results.append(life.run_drain_once(server0, expected_gen=gen0)))
+    try:
+        worker.start()
+        assert at_shutdown.wait(5)
+
+        life.reset()
+        gen1 = life.reset_gen
+        server1 = FakeServer()
+        second = life.run_drain_once(server1, expected_gen=gen1)
+        assert second["state"] == DrainState.STOPPED and second["shutdown_ok"] is True
+        assert life.drain_completed.is_set() and server1.shutdown_calls == 1
+
+        proceed.set()
+        worker.join(5)
+        assert not worker.is_alive() and len(results) == 1
+        assert results[0].get("stale") is True and results[0]["shutdown_ok"] is False
+        assert server0.shutdown_calls == 0
+        assert life.state == DrainState.STOPPED and life.drain_completed.is_set()
+    finally:
+        proceed.set()
+        worker.join(3)
+        life.reset()
+
+
+def test_shutdown_server_once_pins_epoch_when_expected_gen_is_none() -> None:
+    """F-007: `expected_gen=None` фиксирует текущую эпоху при входе; `reset()` во время `shutdown()`
+
+    не позволяет считать её успешной в новой эпохе (`shutdown_succeeded` остаётся `False`).
+    """
+    life = make_life()
+    at_shutdown, proceed = threading.Event(), threading.Event()
+
+    class SlowServer:
+        def shutdown(self) -> None:
+            at_shutdown.set()
+            assert proceed.wait(5)
+
+    slow = SlowServer()
+    results: list[bool] = []
+    worker = threading.Thread(target=lambda: results.append(drain_control.shutdown_server_once(life, slow)))
+    try:
+        worker.start()
+        assert at_shutdown.wait(5)
+        life.reset()
+        proceed.set()
+        worker.join(5)
+        assert not worker.is_alive() and results == [True]
+        assert life.shutdown_succeeded is False
+    finally:
+        proceed.set()
+        worker.join(3)
+        life.reset()
+
+
 def test_admission_retry_after_explicit_vs_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """L123: ra!=default — без env-переменной `explicit=ra`, с ней `explicit=None`."""
     monkeypatch.delenv("BRIDGE_RETRY_AFTER_S", raising=False)
@@ -509,9 +595,13 @@ def test_serve_forever_no_signal_force_kills_even_idle(tmp_path: Path) -> None:
 
 
 def test_watch_http_pre_drain_with_mid_drain_sigterm_shuts_down_once(tmp_path: Path) -> None:
-    """SIGTERM во время активного HTTP pre-drain: `_finish_drain` и `_watch` вызывают shutdown ровно 1 раз."""
+    """SIGTERM во время активного HTTP pre-drain: `_finish_drain` и `_watch` вызывают shutdown ровно 1 раз.
+
+    F-012: `_finish_drain` уже остановил сервер -> `drain_deferred_shutdown` из watcher'а не дублируется.
+    """
     active = [1]
-    life = make_serve_life(tmp_path, active_procs_fn=lambda: active[0])
+    logs: list[str] = []
+    life = make_serve_life(tmp_path, active_procs_fn=lambda: active[0], log_fn=logs.append)
     server = ServeFakeServer()
     stop = threading.Event()
     server.release = stop
@@ -537,6 +627,7 @@ def test_watch_http_pre_drain_with_mid_drain_sigterm_shuts_down_once(tmp_path: P
         thread.join(5)
         assert not thread.is_alive() and rc == [0]
         assert life.drain_completed.is_set() and server.shutdown_calls == 1
+        assert not [ln for ln in logs if ln.startswith("drain_deferred_shutdown")]  # F-012: без дублей
         life.reset()
         assert life.shutdown_succeeded is False
         second = FakeServer()
@@ -553,19 +644,19 @@ def test_watch_http_pre_drain_with_mid_drain_sigterm_shuts_down_once(tmp_path: P
 def test_stale_watch_after_reset_skips_shutdown_and_preserves_new_epoch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """F-008: устаревший `_watch`, остановленный перед `shutdown_server_once`, после `reset()` не гасит сервер."""
+    """F-001/F-008: устаревший `_watch`, остановленный перед перехватом shutdown, после `reset()` не гасит сервер."""
     life = make_serve_life(tmp_path, active_procs_fn=lambda: 0)
     first = FakeServer()
     at_shutdown, proceed = threading.Event(), threading.Event()
-    real_shutdown = drain_control.shutdown_server_once
+    real_claim_and_shutdown = drain_control._watch_claim_and_shutdown
 
-    def gated_shutdown(lc: Any, target: Any, expected_gen: int | None = None) -> bool:
+    def gated_claim_and_shutdown(lc: Any, target: Any, gen: int, sig_num: int) -> None:
         if target is first:
             at_shutdown.set()
             assert proceed.wait(5)
-        return real_shutdown(lc, target, expected_gen=expected_gen)
+        return real_claim_and_shutdown(lc, target, gen, sig_num)
 
-    monkeypatch.setattr(drain_control, "shutdown_server_once", gated_shutdown)
+    monkeypatch.setattr(drain_control, "_watch_claim_and_shutdown", gated_claim_and_shutdown)
     old_watch = threading.Thread(target=life._watch, args=(first,), daemon=True)
     old_watch.start()
     try:
@@ -626,9 +717,74 @@ def test_shutdown_server_once_retries_after_error_and_logs_deferred_shutdown(tmp
         pg.reset_proc_groups()
 
 
+def test_watch_lifecycle_retries_deferred_shutdown_after_transient_error(tmp_path: Path) -> None:
+    """F-002: `target.shutdown()` падает 1 раз в watcher'е при SIGTERM после pre-drain, 2-я попытка успешна."""
+    logs: list[str] = []
+    life = make_serve_life(tmp_path, active_procs_fn=lambda: 0, log_fn=logs.append)
+    server = ServeFakeServer()
+    stop = threading.Event()
+    server.release = stop
+    calls = [0]
+
+    def flaky_shutdown() -> None:
+        calls[0] += 1
+        if calls[0] == 1:
+            raise RuntimeError("boom")
+        server.shutdown_calls += 1
+        stop.set()
+
+    server.shutdown = flaky_shutdown  # type: ignore[method-assign]
+    rc: list[int] = []
+    thread = threading.Thread(target=lambda: rc.append(life.serve_forever(server, install_signals=False)), daemon=True)
+    thread.start()
+    try:
+        assert life.trigger_async_drain(server) is True
+        assert life.drain_entered.wait(5)
+        life.handle_signal(signal.SIGTERM)
+        thread.join(5)
+        assert not thread.is_alive() and rc == [0]
+        assert calls == [2] and server.shutdown_calls == 1
+        assert "drain_shutdown_error err=RuntimeError" in logs
+        assert f"drain_deferred_shutdown sig={int(signal.SIGTERM)} ok=1" in logs
+    finally:
+        if thread.is_alive():
+            stop.set()
+            thread.join(3)
+        life.reset()
+        pg.reset_proc_groups()
+
+
+def test_watch_lifecycle_signal_precedes_async_worker_entering_draining(tmp_path: Path) -> None:
+    """F-005 (порядок 1): сигнал приходит ДО старта HTTP pre-drain worker'а — ровно 1 drain / 1 shutdown."""
+    life = make_serve_life(tmp_path, active_procs_fn=lambda: 0)
+    server = FakeServer()
+    life.handle_signal(signal.SIGTERM)
+    watcher = threading.Thread(target=drain_control.watch_lifecycle, args=(life, server), daemon=True)
+    watcher.start()
+    watcher.join(5)
+    assert not watcher.is_alive()
+    assert life.drain_completed.is_set() and server.shutdown_calls == 1
+    life.reset()
+
+
+def test_watch_lifecycle_signal_follows_async_worker_entering_draining(tmp_path: Path) -> None:
+    """F-005 (порядок 2): сигнал приходит ПОСЛЕ входа HTTP pre-drain worker'а в `DRAINING` — ровно 1 shutdown."""
+    life = make_serve_life(tmp_path, active_procs_fn=lambda: 0)
+    server = FakeServer()
+    watcher = threading.Thread(target=drain_control.watch_lifecycle, args=(life, server), daemon=True)
+    watcher.start()
+    assert life.trigger_async_drain(server) is True
+    assert life.drain_entered.wait(5)
+    life.handle_signal(signal.SIGTERM)
+    watcher.join(5)
+    assert not watcher.is_alive()
+    assert life.drain_completed.is_set() and server.shutdown_calls == 1
+    life.reset()
+
+
 def test_concurrent_async_drain_and_shutdown_request_run_once(tmp_path: Path) -> None:
-    """F-004/F-007: одновременные `trigger_async_drain` и сигнал под `watch_lifecycle` -> 1 drain / 1 shutdown."""
-    for _ in range(10):
+    """F-004/F-005/F-007: 100х случайный порядок `trigger_async_drain`/сигнал под `watch_lifecycle` -> 1/1."""
+    for _ in range(100):
         rec = Recorder()
         cfg = SubbridgeDrainConfig(drain_timeout_s=2.0, poll_interval_s=0.002)
         life = SubbridgeLifecycle(cfg, SubbridgeHooks(active_procs_fn=lambda: 0, log_fn=rec), workspace=tmp_path)

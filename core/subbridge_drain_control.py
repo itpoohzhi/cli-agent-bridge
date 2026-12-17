@@ -9,12 +9,25 @@ import time
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 
 ENTER_WAIT_ENV = "BRIDGE_DRAIN_ENTER_WAIT_S"
 DEFAULT_ENTER_WAIT_S = 2.0
+DEFERRED_SHUTDOWN_RETRIES_ENV = "BRIDGE_DRAIN_DEFERRED_SHUTDOWN_RETRIES"
+DEFAULT_DEFERRED_SHUTDOWN_RETRIES = 3
 _STATUS_FIELDS = ("ok", "draining", "state", "active", "active_http_turns", "active_procs", "drain_completed")
+
+
+class WatchSnapshot(NamedTuple):
+    """Снимок состояния жизненного цикла для watcher'а (F-009/F-010): именованные поля вместо позиционного 6-кортежа."""
+
+    same_gen: bool
+    signal_received: bool
+    shutdown_requested: bool
+    async_started: bool
+    target: Any
+    signal_num: int
 
 
 class DrainControllable(Protocol):
@@ -39,12 +52,9 @@ class DrainControllable(Protocol):
 
 
 class DrainWatchable(Protocol):
-    """Узкий контракт жизненного цикла для watcher и идемпотентного `shutdown()`."""
+    """Узкий контракт жизненного цикла для watcher и идемпотентного `shutdown()` (без `turns_lock`: F-009)."""
 
     drain_completed: threading.Event
-
-    @property
-    def turns_lock(self) -> AbstractContextManager[Any]: ...
 
     @property
     def reset_gen(self) -> int: ...
@@ -52,13 +62,13 @@ class DrainWatchable(Protocol):
     @property
     def drain_poll_interval_s(self) -> float: ...
 
-    def watch_state(self, expected_gen: int, server: Any = None) -> tuple[bool, bool, bool, bool, Any, int]: ...
+    def watch_state(self, expected_gen: int, server: Any = None) -> WatchSnapshot: ...
 
     def try_claim_shutdown(self, expected_gen: int | None) -> int: ...
 
     def release_shutdown(self, expected_gen: int | None, ok: bool) -> None: ...
 
-    def run_drain_once(self, server: Any = None) -> dict[str, Any]: ...
+    def run_drain_once(self, server: Any = None, expected_gen: int | None = None) -> dict[str, Any]: ...
 
     def emit_log(self, msg: str) -> None: ...
 
@@ -140,6 +150,16 @@ def enter_wait_s(environ: Mapping[str, str] | None = None) -> float:
     return value if math.isfinite(value) and value > 0 else DEFAULT_ENTER_WAIT_S
 
 
+def deferred_shutdown_retries(environ: Mapping[str, str] | None = None) -> int:
+    """Число попыток `target.shutdown()` watcher'ом при временной ошибке (F-002); настраивается окружением."""
+    raw = (os.environ if environ is None else environ).get(DEFERRED_SHUTDOWN_RETRIES_ENV)
+    try:
+        value = int(raw) if raw else DEFAULT_DEFERRED_SHUTDOWN_RETRIES
+    except ValueError:
+        return DEFAULT_DEFERRED_SHUTDOWN_RETRIES
+    return value if value > 0 else DEFAULT_DEFERRED_SHUTDOWN_RETRIES
+
+
 def trigger(life: DrainControllable, server: Any = None) -> bool:
     """Запускает drain в фоне ровно один раз; listener остаётся открытым для опроса статуса.
 
@@ -181,8 +201,12 @@ def management_payload(life: DrainControllable, server: Any = None, *, start: bo
 
 
 def shutdown_server_once(life: DrainWatchable, target: Any, expected_gen: int | None = None) -> bool:
-    """Идемпотентно вызывает `target.shutdown()` ровно один раз за эпоху; при ошибке возможен ретрай."""
-    state = life.try_claim_shutdown(expected_gen)
+    """Идемпотентно вызывает `target.shutdown()` ровно один раз за эпоху; при ошибке возможен ретрай.
+
+    F-007: эпоха фиксируется ДО захвата claim, чтобы `expected_gen=None` тоже был защищён от `reset()`.
+    """
+    gen = life.reset_gen if expected_gen is None else expected_gen
+    state = life.try_claim_shutdown(gen)
     if state == 0:
         return True
     if state < 0:
@@ -190,14 +214,41 @@ def shutdown_server_once(life: DrainWatchable, target: Any, expected_gen: int | 
     try:
         target.shutdown()
     except Exception as exc:  # noqa: BLE001
-        life.release_shutdown(expected_gen, False)
+        life.release_shutdown(gen, False)
         life.emit_log(f"drain_shutdown_error err={type(exc).__name__}")
         return False
     except BaseException:
-        life.release_shutdown(expected_gen, False)
+        life.release_shutdown(gen, False)
         raise
-    life.release_shutdown(expected_gen, True)
+    life.release_shutdown(gen, True)
     return True
+
+
+def _watch_claim_and_shutdown(life: DrainWatchable, target: Any, gen: int, sig_num: int) -> None:
+    """После подтверждённого `drain_completed` перехватывает shutdown с ограниченным ретраем (F-002).
+
+    F-003/F-008/F-012: `try_claim_shutdown` <= 0 (уже выполнено/устарела эпоха/в процессе) — чужая
+    работа, лог `drain_deferred_shutdown` не пишется (без дублей рядом с `_finish_drain`).
+    """
+    if life.try_claim_shutdown(gen) != 1:
+        return
+    attempts, ok = deferred_shutdown_retries(), False
+    for attempt in range(attempts):
+        if not life.watch_state(gen, target).same_gen:
+            break
+        try:
+            target.shutdown()
+            ok = True
+            break
+        except Exception as exc:  # noqa: BLE001 — временная ошибка допускает ограниченный ретрай
+            life.emit_log(f"drain_shutdown_error err={type(exc).__name__}")
+            if attempt + 1 < attempts:
+                time.sleep(life.drain_poll_interval_s)
+        except BaseException:
+            life.release_shutdown(gen, False)
+            raise
+    life.release_shutdown(gen, ok)
+    life.emit_log(f"drain_deferred_shutdown sig={sig_num} ok={int(ok)}")
 
 
 def watch_lifecycle(life: DrainWatchable, server: Any) -> None:
@@ -208,23 +259,21 @@ def watch_lifecycle(life: DrainWatchable, server: Any) -> None:
     """
     gen = life.reset_gen
     while True:
-        same_gen, sig_rec, req_rec, async_started, target, sig_num = life.watch_state(gen, server)
-        if not same_gen:
+        snap = life.watch_state(gen, server)
+        if not snap.same_gen:
             return
-        if sig_rec:
-            if async_started:
+        if snap.signal_received:
+            if snap.async_started:
                 while not life.drain_completed.wait(life.drain_poll_interval_s):
-                    if not life.watch_state(gen, server)[0]:
+                    if not life.watch_state(gen, server).same_gen:
                         return
-                if not life.watch_state(gen, server)[0]:
+                if not life.watch_state(gen, server).same_gen:
                     return
-                ok = shutdown_server_once(life, target, expected_gen=gen)
-                if ok or life.watch_state(gen, server)[0]:
-                    life.emit_log(f"drain_deferred_shutdown sig={sig_num} ok={int(ok)}")
+                _watch_claim_and_shutdown(life, snap.target, gen, snap.signal_num)
             else:
-                _ = life.run_drain_once(target)
+                _ = life.run_drain_once(snap.target, expected_gen=gen)
             return
-        if req_rec and not async_started:
-            _ = life.run_drain_once(target)
+        if snap.shutdown_requested and not snap.async_started:
+            _ = life.run_drain_once(snap.target, expected_gen=gen)
             return
         time.sleep(life.drain_poll_interval_s)

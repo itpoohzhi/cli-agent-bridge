@@ -82,16 +82,18 @@ class SubbridgeLifecycle(HubLifecycleManager):
     def emit_log(self, msg: str) -> None:
         self._log(msg)
 
-    def watch_state(self, expected_gen: int, server: Any = None) -> tuple[bool, bool, bool, bool, Any, int]:
+    def watch_state(self, expected_gen: int, server: Any = None) -> drain_control.WatchSnapshot:
         with self._turns_lock:
             target = self._server if server is None else server
-            return (self._reset_gen == expected_gen, self._signal_received, self._shutdown_requested,
-                    self.async_drain_started, target, int(self.last_signal or 0))
+            return drain_control.WatchSnapshot(self._reset_gen == expected_gen, self._signal_received,
+                    self._shutdown_requested, self.async_drain_started, target, int(self.last_signal or 0))
 
     def try_claim_shutdown(self, expected_gen: int | None) -> int:
         with self._turns_lock:
-            if (expected_gen is not None and self._reset_gen != expected_gen) or self._shutdown_in_progress:
-                return -1
+            if expected_gen is not None and self._reset_gen != expected_gen:
+                return -1  # устарела эпоха (F-001/F-007)
+            if self._shutdown_in_progress:
+                return -2  # уже выполняется другим вызовом
             if self._shutdown_succeeded:
                 return 0
             self._shutdown_in_progress = True
@@ -212,9 +214,11 @@ class SubbridgeLifecycle(HubLifecycleManager):
             time.sleep(self.config.poll_interval_s)
         return True
 
-    def run_drain_once(self, server: Any = None) -> dict[str, Any]:
+    def run_drain_once(self, server: Any = None, expected_gen: int | None = None) -> dict[str, Any]:
         """Drain: ждать ходы, при таймауте погасить процессы, дать дописать кадры, остановить сервер."""
         with self._turns_lock:  # барьер: допущенные ходы посчитаны, новые получат 503
+            if expected_gen is not None and self._reset_gen != expected_gen:
+                return {"active_turns_before": 0, "state": self.state, "drain_log_errors": self.drain_log_errors}
             gen, sig = self._reset_gen, self.last_signal or 0
             if self.state in (DrainState.DRAINING, DrainState.STOPPED):
                 ev, dup_state = DrainObsEvent("reentry", signal=sig), self.state
@@ -254,17 +258,19 @@ class SubbridgeLifecycle(HubLifecycleManager):
                 self._log(f"drain_start_hook_error err={type(exc).__name__}")
 
     def _finish_drain(self, target: Any, t0: float, before: int, expected_gen: int | None = None) -> dict[str, Any]:
-        defer = self.keep_listener_open and not self._signal_received
-        ok = True if defer else drain_control.shutdown_server_once(self, target, expected_gen=expected_gen)
-        sig, epoch = self.last_signal or 0, self._drain_obs.epoch
-        left, fk = self.active_count(), self.forced_kill
-        ev = DrainObsEvent("complete", outcome=DrainCompleted(sig, before, left, fk, int((time.monotonic() - t0) * 1000), ok, epoch))
-        self._drain_obs, effs = drain_transition(self._drain_obs, ev)
-        self._emit_drain_line(effs[0].line)  # строго до STOPPED / Event.set()
-        self.state = DrainState.STOPPED
-        self.drain_completed.set()
-        return {"state": self.state, "active_turns_before": before, "remaining": left,
-                "forced_kill": fk, "shutdown_ok": ok, "drain_log_errors": self.drain_log_errors}
+        defer = self.keep_listener_open and not self._signal_received  # F-003/008/012: ещё не shutdown -> ok=False
+        ok = False if defer else drain_control.shutdown_server_once(self, target, expected_gen=expected_gen)
+        with self._turns_lock:  # F-001: устаревшая эпоха не трогает state/_drain_obs/drain_completed новой эпохи
+            if expected_gen is not None and self._reset_gen != expected_gen:
+                return {"active_turns_before": before, "state": self.state, "shutdown_ok": False, "stale": True, "drain_log_errors": self.drain_log_errors}
+            sig, epoch, left, fk = self.last_signal or 0, self._drain_obs.epoch, self.active_count(), self.forced_kill
+            outcome = DrainCompleted(sig, before, left, fk, int((time.monotonic() - t0) * 1000), ok, epoch)
+            self._drain_obs, effs = drain_transition(self._drain_obs, DrainObsEvent("complete", outcome=outcome))
+            self._emit_drain_line(effs[0].line)  # строго до STOPPED / Event.set()
+            self.state = DrainState.STOPPED
+            self.drain_completed.set()
+            return {"state": self.state, "active_turns_before": before, "remaining": left, "forced_kill": fk,
+                    "shutdown_ok": ok, "shutdown_deferred": defer, "drain_log_errors": self.drain_log_errors}
 
     def _watch(self, server: Any) -> None:
         drain_control.watch_lifecycle(self, server)
