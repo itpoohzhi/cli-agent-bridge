@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import os
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -14,7 +15,10 @@ from core.agy_dynamic_config_path import AGY_DYNAMIC_CONFIG_ENV
 from core.agy_flag_config import (
     AgyConfigOrigin,
     AgyFlagResolution,
+    AgyTurnConfigSnapshot,
     load_agy_bool_flag,
+    load_agy_turn_flags,
+    read_agy_max_tool_calls_from_env,
     resolve_agy_bool_flag,
     select_agy_config_path,
 )
@@ -244,3 +248,52 @@ def test_cap_cutoff_code_default_is_false() -> None:
         assert res.source == "default"
         assert res.selected_path is None
         assert res.diagnostic is None
+
+
+def test_runtime_and_recursion_errors_fail_safe_and_warn(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """RuntimeError/RecursionError: fail-safe и warning; валидный false — тихо."""
+    deep = tmp_path / "deep.json"
+    deep.write_text("[" * 60000 + "]" * 60000, encoding="utf-8")
+    bad_u = "~nonexistent_user_xyz_999/config.json"
+    for bad, err in ((bad_u, "RuntimeError"), (str(deep), "RecursionError")):
+        env = {AGY_DYNAMIC_CONFIG_ENV: bad, CAP_CUTOFF_FLAG: "1"}
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="core.agy_flag_config"):
+            res = load_agy_bool_flag(CAP_CUTOFF_FLAG, default=True, env=env)
+            max_c = read_agy_max_tool_calls_from_env(env, default=32)
+            turn = load_agy_turn_flags(env=env, default_max_calls=32)
+        assert not res.value and res.source == "corrupt_fallback"
+        assert res.diagnostic is not None and err in res.diagnostic
+        assert max_c == 32 and turn == AgyTurnConfigSnapshot(32, False, False, False)
+        assert len(caplog.records) == 3
+        assert all(err in r.getMessage() for r in caplog.records)
+    _write_json(ok := tmp_path / "ok.json", {CAP_CUTOFF_FLAG: False})
+    ok_env = {AGY_DYNAMIC_CONFIG_ENV: str(ok)}
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="core.agy_flag_config"):
+        assert not load_agy_bool_flag(CAP_CUTOFF_FLAG, env=ok_env).value
+        assert read_agy_max_tool_calls_from_env(ok_env, default=32) == 32
+        assert not load_agy_turn_flags(env=ok_env).cap_cutoff_enabled
+    assert caplog.records == []
+
+
+def test_load_agy_turn_flags_single_read_and_ignores_hub(tmp_path: Path) -> None:
+    """load_agy_turn_flags читает AGY-файл один раз за ход и игнорирует hub."""
+    data = {
+        "AGY_MAX_TOOL_CALLS": 128,
+        CAP_CUTOFF_FLAG: True,
+        "BRIDGE_POST_CALL_CUTOFF_ENABLED": True,
+        "BRIDGE_TOOL_JSON_REPAIR_ENABLED": True,
+    }
+    _write_json(agy := tmp_path / "agy.json", data)
+    _write_json(hub := tmp_path / "hub.json", data)
+    seen: list[Path] = []
+    env = {AGY_DYNAMIC_CONFIG_ENV: str(agy)}
+    snap = load_agy_turn_flags(env=env, reader=_make_spy_reader(seen))
+    assert seen == [agy] and snap == AgyTurnConfigSnapshot(128, True, True, True)
+    seen_h: list[Path] = []
+    h_env = {HUB_CONFIG_ENV: str(hub)}
+    h_snap = load_agy_turn_flags(None, env=h_env, reader=_make_spy_reader(seen_h))
+    assert seen_h == [] and h_snap == AgyTurnConfigSnapshot(64, False, False, False)
