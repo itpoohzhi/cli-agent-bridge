@@ -24,11 +24,14 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from deploy.rollout_checks import pre_drain, preflight  # noqa: E402
-from deploy.rollout_model import PROFILES, Generation, NotReady, RolloutError, auth_token  # noqa: E402
+from deploy.rollout_model import (  # noqa: E402
+    HUB_PROFILE, PROFILES, Generation, NotReady, RolloutError, ServiceProfile,
+    auth_token, generation, validate_finite_float,
+)
 from deploy.rollout_transaction import (  # noqa: E402
     Config, Identity, Opener, Runner, Snapshot, active_generation, argument_index,
-    capture_effective_env_snapshot, check_exit_timeout, decide_recovery, open_local,
-    publish, replace, resolve_replace, run_command, validate_numbers,
+    capture_effective_env_snapshot, check_exit_timeout, choose_generation, decide_recovery,
+    open_local, publish, replace, resolve_replace, run_command, validate_numbers,
 )
 
 T = TypeVar("T")
@@ -238,6 +241,30 @@ def main(argv: list[str] | None = None) -> int:
     except RolloutError as exc:
         parser.exit(1, f"{exc}\n")
     return 0
+
+
+_FACADE_EXPORTS: dict[str, object] = {
+    "Config": Config, "Generation": Generation, "HUB_PROFILE": HUB_PROFILE, "PROFILES": PROFILES,
+    "Identity": Identity, "NotReady": NotReady, "Opener": Opener, "Rollout": Rollout,
+    "RolloutError": RolloutError, "Runner": Runner, "ServiceProfile": ServiceProfile,
+    "Snapshot": Snapshot, "active_generation": active_generation, "argument_index": argument_index,
+    "auth_token": auth_token, "check_exit_timeout": check_exit_timeout,
+    "choose_generation": choose_generation, "decide_recovery": decide_recovery,
+    "generation": generation, "main": main, "open_local": open_local, "pre_drain": pre_drain,
+    "preflight": preflight, "publish": publish, "replace": replace, "rollout": rollout,
+    "run_command": run_command, "validate_finite_float": validate_finite_float,
+    "validate_numbers": validate_numbers,
+}
+
+
+def bind_facade(namespace: dict[str, object], module_name: str) -> None:
+    """Populate thin compatibility facade `deploy.blue_green_rollout` and run CLI if `__main__`."""
+    namespace.update(_FACADE_EXPORTS)
+    namespace["os"] = os
+    namespace["time"] = time
+    namespace["__all__"] = tuple(_FACADE_EXPORTS)
+    if module_name == "__main__":
+        raise SystemExit(main())
 
 
 if __name__ == "__main__":
