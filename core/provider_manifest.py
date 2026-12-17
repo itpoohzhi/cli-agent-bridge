@@ -265,6 +265,7 @@ class FailoverConfig:
     message_markers: Tuple[str, ...] = ()
     pool: str = ""
     pool_label: str = ""
+    quota_failover_opt_in: bool = False
 
 
 def failover_backend_entry(failover: Any) -> Dict[str, Any]:
@@ -285,6 +286,8 @@ def failover_backend_entry(failover: Any) -> Dict[str, Any]:
     ):
         if value:
             entry[key] = value
+    if getattr(failover, "quota_failover_opt_in", False) is True:
+        entry["quota_failover_opt_in"] = True
     return entry
 
 
@@ -957,7 +960,9 @@ def _validate_direct_transport(
         err.add("provider_base_url_missing")
 
 
-_FAILOVER_KEYS = ("statuses", "error_types", "message_markers", "pool", "pool_label")
+_FAILOVER_KEYS = (
+    "statuses", "error_types", "message_markers", "pool", "pool_label", "quota_failover_opt_in",
+)
 
 
 def _parse_failover(raw: Any, err: _Errors) -> FailoverConfig:
@@ -970,6 +975,7 @@ def _parse_failover(raw: Any, err: _Errors) -> FailoverConfig:
     raw_types = raw.get("error_types", [])
     raw_markers = raw.get("message_markers", [])
     pool, pool_label = raw.get("pool", ""), raw.get("pool_label", "")
+    quota_opt_in = raw.get("quota_failover_opt_in", False)
     statuses_ok = isinstance(raw_statuses, list) and all(
         _is_int(value) and value in ALLOWED_FAILOVER_STATUSES for value in raw_statuses
     )
@@ -978,13 +984,14 @@ def _parse_failover(raw: Any, err: _Errors) -> FailoverConfig:
     pool_ok = isinstance(pool, str) and (not pool or QUOTA_GROUP_RE.fullmatch(pool))
     label_ok = isinstance(pool_label, str)
     if (
-        not statuses_ok or types is None or markers is None or not pool_ok or not label_ok
+        type(quota_opt_in) is not bool
+        or not statuses_ok or types is None or markers is None or not pool_ok or not label_ok
         or any(not value for value in types) or any(not value for value in markers)
     ):
         err.add("provider_manifest_invalid")
         return FailoverConfig()
     statuses = tuple(sorted(set(raw_statuses)))
-    if not statuses and (types or markers or pool or pool_label):
+    if not statuses and (types or markers or pool or pool_label or quota_opt_in):
         # Типы/маркеры/пул без объявленных статусов мертвы: несогласованный opt-in.
         err.add("provider_manifest_invalid")
         return FailoverConfig()
@@ -994,6 +1001,7 @@ def _parse_failover(raw: Any, err: _Errors) -> FailoverConfig:
         message_markers=tuple(marker.lower() for marker in markers),
         pool=pool,
         pool_label=pool_label,
+        quota_failover_opt_in=quota_opt_in,
     )
 
 

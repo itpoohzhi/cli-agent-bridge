@@ -561,6 +561,7 @@
       ],
       "failover_pool": "neuralwatt",
       "failover_pool_label": "NeuralWatt",
+      "quota_failover_opt_in": true,
       "per_request_headers": {
         "x-opencode-session": "{session_affinity}"
       },
