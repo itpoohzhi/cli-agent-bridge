@@ -40,6 +40,9 @@ class GoProLimits:
     max_concurrent_max: int
     default_max_tokens: int
     default_safe_input_tokens: int
+    premature_length_buffer_max_chars: int
+    premature_length_max_completion_tokens: int
+    premature_length_max_retries: int
     token_retry_count: int
     max_body_bytes: int
     max_response_bytes: int
@@ -123,18 +126,18 @@ def load_gopro_limits(config: Mapping[str, object]) -> GoProLimits:
     token_timeout_s = _positive_float(config, "token_timeout_s")
     safety_cap_s = _positive_float(config, "safety_cap_s")
     return GoProLimits(
-        token_path=_text(config, "token_path"),
-        chat_path=_text(config, "chat_path"), openai_chat_path=_text(config, "openai_chat_path"),
+        token_path=_text(config, "token_path"), chat_path=_text(config, "chat_path"), openai_chat_path=_text(config, "openai_chat_path"),
         models_path=_text(config, "models_path"), env_file_env=_text(config, "env_file_env"),
-        default_env_file=_text(config, "default_env_file"),
-        profile_env=_text(config, "profile_env"),
-        default_profile=_text(config, "default_profile"),
-        ca_file_env=_text(config, "ca_file_env"),
+        default_env_file=_text(config, "default_env_file"), profile_env=_text(config, "profile_env"),
+        default_profile=_text(config, "default_profile"), ca_file_env=_text(config, "ca_file_env"),
         user_agent=_text(config, "user_agent"),
         session_anchor=_text(config, "session_anchor"),
         max_concurrent_max=_positive_int(config, "max_concurrent_max"),
         default_max_tokens=_positive_int(config, "default_max_tokens"),
         default_safe_input_tokens=_positive_int(config, "default_safe_input_tokens"),
+        premature_length_buffer_max_chars=_positive_int(config, "premature_length_buffer_max_chars"),
+        premature_length_max_completion_tokens=_positive_int(config, "premature_length_max_completion_tokens"),
+        premature_length_max_retries=_positive_int(config, "premature_length_max_retries"),
         token_retry_count=_positive_int(config, "token_retry_count"),
         max_body_bytes=_positive_int(config, "max_body_bytes"),
         max_response_bytes=_positive_int(config, "max_response_bytes"),

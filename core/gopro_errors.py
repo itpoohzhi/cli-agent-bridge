@@ -38,6 +38,7 @@ __all__ = [
     "response_body_too_large",
     "scrub_secrets",
     "upstream_invalid_response",
+    "upstream_premature_length",
     "upstream_response_filter",
 ]
 
@@ -154,6 +155,18 @@ def upstream_invalid_response(
         _HTTP_BAD_GATEWAY, "upstream_invalid_response", "server_error",
         _with_detail("Upstream returned an unrecognized payload", message),
         retryable=False, failover=True,
+    )
+
+
+def upstream_premature_length(
+    detail: str = "", *, extra_secrets: Sequence[str] = ()
+) -> GoProErrorMapping:
+    """Short reasoning-only length termination before commit -> retryable HTTP 502."""
+    message = scrub_secrets(detail, extra_secrets)
+    return GoProErrorMapping(
+        _HTTP_BAD_GATEWAY, "upstream_premature_length", "server_error",
+        _with_detail("Upstream terminated prematurely with finish_reason=length", message),
+        retryable=True, failover=True,
     )
 
 
