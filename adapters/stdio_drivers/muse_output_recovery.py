@@ -19,6 +19,9 @@ from core.stdio_resident.process_io import StdioIoError
 from core.stdio_resident.protocol_driver import DecodedChunk
 
 _MUSE_OUTPUT_MARKER_BYTES = "…".encode("utf-8")
+_RECOVERABLE_ITEM_KINDS: frozenset[str] = frozenset(
+    {"assistantMessage", "agentMessage", "message", "reasoning", "thought"}
+)
 
 
 def _encode_rpc(method: str, params: Mapping[str, Any], request_id: int | str) -> bytes:
@@ -326,6 +329,10 @@ def recover_truncated_item_output(driver: Any, handle: Any, decoded: DecodedChun
     if not isinstance(raw_item := params.get("item"), Mapping):
         return decoded
     item = cast(Mapping[str, Any], raw_item)
+    raw_kind = item.get("kind") or item.get("type")
+    kind = raw_kind.strip() if isinstance(raw_kind, str) else ""
+    if kind and kind not in _RECOVERABLE_ITEM_KINDS:
+        return decoded
     if item.get("truncated") is not True and not item.get("outputRef"):
         return decoded
     sid, item_id = str(params.get("sessionId") or ""), str(item.get("itemId") or item.get("id") or "")
@@ -333,7 +340,6 @@ def recover_truncated_item_output(driver: Any, handle: Any, decoded: DecodedChun
         raise RuntimeError("muse_output_recovery_missing_identity")
     if not isinstance(output_ref := item.get("outputRef"), Mapping) or not output_ref:
         raise RuntimeError("muse_output_recovery_missing_output_ref")
-    kind = str(item.get("kind") or item.get("type") or "")
     with driver._id_lock:
         entry = getattr(driver, "_emitted_items", {}).pop((sid, item_id), None)
     entry_map = cast(Mapping[str, Any], entry) if isinstance(entry, Mapping) else None

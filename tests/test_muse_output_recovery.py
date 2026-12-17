@@ -76,15 +76,17 @@ def _item_completed(
     *,
     truncated: bool = True,
     output_ref: dict[str, Any] | None = None,
-    kind: str = "assistantMessage",
+    kind: str | None = "assistantMessage",
+    kind_field: str = "kind",
     message_phase: str | None = None,
 ) -> str:
     item: dict[str, Any] = {
         "itemId": item_id,
-        "kind": kind,
         "text": text,
         "truncated": truncated,
     }
+    if kind is not None:
+        item[kind_field] = kind
     if output_ref is not None:
         item["outputRef"] = output_ref
     if message_phase is not None:
@@ -277,6 +279,203 @@ def _run_stream(
             driver, handle, {}, (5.0, PollSliceOptions()), srv
         )
     )
+
+
+@pytest.mark.parametrize("mode", ["plain", "mcp"])
+def test_truncated_user_message_without_output_ref_does_not_interrupt_assistant_reply(
+    mode: str,
+) -> None:
+    sid = "s-user-prompt-overflow"
+    prompt_echo = "USER_PROMPT_ECHO_" + "Q" * 128
+    handle = _ScriptedMuseHandle(
+        [
+            _item_completed(
+                sid, "i-user-prompt", prompt_echo, kind="userMessage", truncated=True
+            ),
+            _item_delta(sid, "i-assistant", "assistant reply"),
+            _item_completed(
+                sid,
+                "i-assistant",
+                "assistant reply",
+                kind="assistantMessage",
+                truncated=False,
+            ),
+            _turn_completed(sid),
+        ]
+    )
+
+    chunks = _run_stream(MuseMspDriver(), handle, mode)
+
+    assert "".join(c.text for c in chunks if c.text) == "assistant reply"
+    assert "".join(c.reasoning for c in chunks if c.reasoning) == ""
+    assert chunks[-1].is_terminal is True
+    assert not any(m.get("method") == "item/readOutput" for m in handle.sent)
+
+
+@pytest.mark.parametrize("kind_field", ["kind", "type"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "userMessage",
+        "commandExecution",
+        "toolCall",
+        "mcpToolCall",
+        "fileChange",
+        "  userMessage  ",
+    ],
+)
+@pytest.mark.parametrize("with_output_ref", [False, True])
+def test_truncated_non_output_items_never_trigger_output_recovery(
+    kind_field: str, kind: str, with_output_ref: bool
+) -> None:
+    sid = "s-non-output"
+    non_output_payload = "NON_ASSISTANT_PAYLOAD"
+    output_ref = (
+        {"id": "out-non-assistant", "byteLen": len("RECOVERED_NON_ASSISTANT")}
+        if with_output_ref
+        else None
+    )
+    handle = _ScriptedMuseHandle(
+        [
+            _item_completed(
+                sid,
+                "i-non-output",
+                non_output_payload,
+                truncated=True,
+                output_ref=output_ref,
+                kind=kind,
+                kind_field=kind_field,
+            ),
+            _item_delta(sid, "i-assistant", "assistant reply"),
+            _item_completed(
+                sid,
+                "i-assistant",
+                "assistant reply",
+                kind="assistantMessage",
+                truncated=False,
+            ),
+            _turn_completed(sid),
+        ],
+        on_read_output=_make_paged_responder("RECOVERED_NON_ASSISTANT"),
+    )
+
+    chunks = _run_stream(MuseMspDriver(), handle, "plain")
+
+    assert "".join(c.text for c in chunks if c.text) == "assistant reply"
+    assert "".join(c.reasoning for c in chunks if c.reasoning) == ""
+    assert all(
+        non_output_payload not in c.text and non_output_payload not in c.reasoning
+        for c in chunks
+    )
+    assert chunks[-1].is_terminal is True
+    assert not any(m.get("method") == "item/readOutput" for m in handle.sent)
+
+
+@pytest.mark.parametrize(
+    "kind", ["assistantMessage", "agentMessage", "message", "reasoning", "thought"]
+)
+def test_truncated_recoverable_kind_without_output_ref_still_fails_closed(
+    kind: str,
+) -> None:
+    sid, item_id = "s-recoverable-missing-ref", "i-recoverable"
+    handle = _ScriptedMuseHandle(
+        [
+            _item_completed(sid, item_id, "truncated output", kind=kind),
+            _turn_completed(sid),
+        ]
+    )
+
+    with pytest.raises(RuntimeError, match="muse_output_recovery_missing_output_ref"):
+        _ = _run_stream(MuseMspDriver(), handle, "plain")
+
+    assert not any(m.get("method") == "item/readOutput" for m in handle.sent)
+
+
+@pytest.mark.parametrize(
+    ("kind", "field"),
+    [
+        ("assistantMessage", "text"),
+        ("agentMessage", "text"),
+        ("message", "text"),
+        ("reasoning", "reasoning"),
+        ("thought", "reasoning"),
+    ],
+)
+def test_truncated_recoverable_kinds_still_recover_exact_output(
+    kind: str, field: str
+) -> None:
+    sid, item_id = "s-recoverable-success", "i-recoverable"
+    full_output = f"{kind}: complete output with suffix"
+    streamed = full_output[:20] + "…"
+    handle = _ScriptedMuseHandle(
+        [
+            _item_delta(sid, item_id, streamed, field=field),
+            _item_completed(
+                sid,
+                item_id,
+                streamed,
+                kind=kind,
+                output_ref={
+                    "id": "out-recoverable",
+                    "byteLen": len(full_output.encode("utf-8")),
+                },
+            ),
+            _turn_completed(sid),
+        ],
+        on_read_output=_make_paged_responder(full_output),
+    )
+
+    chunks = _run_stream(MuseMspDriver(), handle, "plain")
+
+    recovered = "".join(getattr(c, field) for c in chunks if getattr(c, field))
+    other_field = "reasoning" if field == "text" else "text"
+    assert recovered == full_output
+    assert (
+        "".join(getattr(c, other_field) for c in chunks if getattr(c, other_field))
+        == ""
+    )
+    assert len([m for m in handle.sent if m.get("method") == "item/readOutput"]) == 1
+
+
+@pytest.mark.parametrize("with_output_ref", [False, True])
+def test_omitted_item_kind_keeps_existing_recovery_behavior(
+    with_output_ref: bool,
+) -> None:
+    sid, item_id = "s-omitted-kind", "i-omitted-kind"
+    full_output = "complete output without an explicit kind"
+    streamed = full_output[:15] + "…"
+    output_ref = (
+        {"id": "out-omitted-kind", "byteLen": len(full_output.encode("utf-8"))}
+        if with_output_ref
+        else None
+    )
+    handle = _ScriptedMuseHandle(
+        [
+            _item_delta(sid, item_id, streamed),
+            _item_completed(
+                sid,
+                item_id,
+                streamed,
+                kind=None,
+                output_ref=output_ref,
+            ),
+            _turn_completed(sid),
+        ],
+        on_read_output=_make_paged_responder(full_output),
+    )
+
+    if with_output_ref:
+        chunks = _run_stream(MuseMspDriver(), handle, "plain")
+        assert "".join(c.text for c in chunks if c.text) == full_output
+        assert (
+            len([m for m in handle.sent if m.get("method") == "item/readOutput"]) == 1
+        )
+    else:
+        with pytest.raises(
+            RuntimeError, match="muse_output_recovery_missing_output_ref"
+        ):
+            _ = _run_stream(MuseMspDriver(), handle, "plain")
+        assert not any(m.get("method") == "item/readOutput" for m in handle.sent)
 
 
 def test_default_resident_args_exclude_no_session_log() -> None:
