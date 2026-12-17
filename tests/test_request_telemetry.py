@@ -87,7 +87,7 @@ def test_payload_contract(telemetry_payload, telemetry_store):
     tier1 = {n["id"]: n["requests"] for n in flow["tier1_entry_callers"]["nodes"]}
     assert (flow["total_requests"], tier1["subagents"], tier1["claude-code"], tier1["other"]) == (4, 1, 0, 3)
     tier2 = {n["id"]: n["requests"] for n in flow["tier2_l7_bridges"]["nodes"]}
-    assert (tier2["universal-9882"], tier2["agy-9887"], tier2["muse-9886"], tier2["codex-2455"]) == (4, 3, 1, 0)
+    assert tier2 == {"universal-9882": 4, "opencode-9883": 0, "agy-9887": 3, "codex-2455": 0, "georouter-10830": 0}
     tier3 = {n["id"]: n["requests"] for n in flow["tier3_l4_egress_proxies"]["nodes"]}
     assert (tier3["xray-10820"], flow["tier3_l4_egress_proxies"]["direct_requests"]) == (3, 1)
 
@@ -278,7 +278,7 @@ def test_writer_thread_lifecycle(telemetry_make_store, telemetry_event):
 def test_architecture_flow_topology_shape():
     flow = build_architecture_flow([], [], {"total_requests": 0})
     assert list(flow)[1:4] == ["tier1_entry_callers", "tier2_l7_bridges", "tier3_l4_egress_proxies"]
-    assert {n["port"] for n in flow["tier2_l7_bridges"]["nodes"]} == {9882, 9881, 9883, 9887, 9886, 2455, 10830}
+    assert {n["port"] for n in flow["tier2_l7_bridges"]["nodes"]} == {9882, 9883, 9887, 2455, 10830}
     assert {n["port"] for n in flow["tier3_l4_egress_proxies"]["nodes"]} == {10820, 10816, 10809}
     assert all(flow[tier]["description"] for tier in list(flow)[1:4])
 
