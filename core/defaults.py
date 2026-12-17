@@ -145,8 +145,8 @@ BRIDGE_CONTRACT_ENFORCE: bool = False
 BRIDGE_TELEMETRY_BACKEND_TOPOLOGY: dict[str, tuple[str, str]] = {
     "gigachat-corp": ("https://gigachat.sberdevices.ru", "direct"),
     "droid": ("cli:droid", "direct"),
-    "muse": (":9886", ":10820 (xray SOCKS5)"),
-    "claude-p": (":9881", "direct"),
+    "muse": ("stdio:muse", ":10820 (xray SOCKS5)"),
+    "claude-p": ("stdio:claude-p", "direct"),
     "opencode-zen": (":9883", ":10816 (pproxy HTTP)"),
     "opencode": (":9883", ":10816 (pproxy HTTP)"),
     "agy": (":9887", ":10820 (xray SOCKS5)"),
@@ -170,7 +170,7 @@ BRIDGE_TELEMETRY_BACKEND_TOPOLOGY: dict[str, tuple[str, str]] = {
 # Трёхъярусная карта потока для architecture_flow; JSON-override:
 # BRIDGE_TELEMETRY_TOPOLOGY_JSON. Узлы tier1 сопоставляются первым совпадением
 # (roles / subagent / ua), tier2 — по backends (all=true — весь хаб), tier3 — по match.
-BRIDGE_TELEMETRY_TOPOLOGY: dict[str, dict] = {
+BRIDGE_TELEMETRY_TOPOLOGY: dict[str, dict[str, object]] = {
     "tier1_entry_callers": {
         "layer": "L7 inbound callers",
         "description": "Клиенты и агенты, которые обращаются к хабу :9882 (Bearer BRIDGE_KEY).",
@@ -192,10 +192,8 @@ BRIDGE_TELEMETRY_TOPOLOGY: dict[str, dict] = {
         ),
         "nodes": [
             {"id": "universal-9882", "name": "cli-agent-bridge (Universal Hub)", "port": 9882, "all": True},
-            {"id": "claude-9881", "name": "claude-p-bridge", "port": 9881, "backends": ["claude-p"]},
             {"id": "opencode-9883", "name": "opencode-zen-bridge", "port": 9883, "backends": ["opencode-zen", "opencode"]},
             {"id": "agy-9887", "name": "agy-bridge", "port": 9887, "backends": ["agy"]},
-            {"id": "muse-9886", "name": "muse-bridge", "port": 9886, "backends": ["muse"]},
             {"id": "codex-2455", "name": "codex-lb", "port": 2455, "backends": ["codex"]},
             {
                 "id": "georouter-10830",
