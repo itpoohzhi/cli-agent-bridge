@@ -295,7 +295,11 @@ class _RequestRuntime:
                 setattr(request.sink, "local_trusted", getattr(refusal, "local_trusted", False))
                 if evaluation.is_refusal or is_canonical_local_refusal(refusal):
                     self.delivery = DeliveryState.REJECTED_BEFORE_EXECUTION
-                if self.retry_allowed() and getattr(request.sink, "accepts_presend_errors", False):
+                if (
+                    self.delivery is DeliveryState.REJECTED_BEFORE_EXECUTION
+                    and self.retry_allowed()
+                    and getattr(request.sink, "accepts_presend_errors", False)
+                ):
                     raise refusal
                 if emit_local_refusal(refusal, request.sink):
                     return

@@ -18,6 +18,12 @@ from core.stdio_resident import codex_service_tier as st  # noqa: E402
 from core.stdio_resident.codex_driver import CodexAppServerV2Driver  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _isolate_fast_flag_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv(st.FAST_FLAG_PATH_ENV, str(tmp_path / "codex-fast-flag.json"))
+    monkeypatch.setenv("BRIDGE_STATE_DIR", str(tmp_path / "state"))
+
+
 class _Line:
     def __init__(self, line: str) -> None:
         self.line = line

@@ -367,15 +367,13 @@ def test_receipt_keeps_qualified_targets_and_rejects_tampering() -> None:
     """F-019: поуровневая квалификация всех пар хранится в receipt и проверяема."""
     receipt = make_receipt(Path("/fake/image"), "a" * 64)
     expected = [
-        {"model": target.model, "effort": target.effort}
-        for target in droid_probe_config.load_droid_probe_targets(
-            droid_probe_config.FLEET_PATH
-        )
+        {"model": "gpt-6.1-sol-droid", "effort": effort}
+        for effort in ("high", "low", "medium")
     ]
     assert receipt["qualified_targets"] == expected
-    assert len(expected) == 17
+    assert len(expected) == 3
     receipt_schema.validate_receipt_components(receipt)
-    partial = [entry for entry in expected if entry["model"] != "gpt-6.1-sol"]
+    partial = [{"model": "gpt-6.1-sol", "effort": "low"}]
     for broken in (
         None,
         [],

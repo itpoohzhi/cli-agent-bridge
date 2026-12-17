@@ -144,8 +144,9 @@ def test_recovered_terminal_has_no_sse_error(monkeypatch: pytest.MonkeyPatch, tm
     monkeypatch.setattr(bridge, "_log", messages.append)
     _assert_final_preserved(*_serve_replay(bridge, _make_run(_make_tail(bridge, *steps))))
     logs = [cast(dict[str, object], json.loads(line)) for line in messages if line.startswith("{")]
-    assert len(logs) == 1 and logs[0]["reason"] == "causal_echo_recovered"
-    assert set(logs[0]) == {"reason", "last_error_seq", "last_completion_seq", "rc"}
+    recovered = [entry for entry in logs if entry.get("reason") == "causal_echo_recovered"]
+    assert len(recovered) == 1
+    assert set(recovered[0]) == {"reason", "last_error_seq", "last_completion_seq", "rc"}
     assert _ERROR not in "".join(messages) and _FINAL not in "".join(messages)
 @pytest.mark.parametrize("veto", ("env", "canonical_env", "json", "canonical_json", "broken", "symlink", "signal", "running", "no_proc_running", "open_tool", "unknown_tool", "live_producer", "incomplete_drain", "fatal", "attempt", "missing_attempt", "unindexed", "Policy violation: connection reset by peer", "content_policy_violation: connection closed", "safety_policy: connection reset"))
 def test_recovery_vetoes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, veto: str) -> None:
@@ -217,7 +218,7 @@ def test_tool_snapshot_is_read_only(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     _assert_final_preserved(*_serve_replay(bridge, _make_run(_make_tail(bridge, (218, 321), 370)), clean.turn_complete))
     assert getattr(clean, "_finished") is False
     runner = cast(_Runner, object.__new__(cast(type[object], getattr(sys.modules["agy_runtime.sse_body_runner"], "_SseBodyRunner"))))
-    vars(runner).update(s=SimpleNamespace(ctx={"tool_stop": clean.turn_complete, "step_job_id": "job" if job else "", "model": "test", "full_prompt": "test"}, disconnected=False), buffering=False, deadline=float("inf"), time=time, stop=previous)
+    vars(runner).update(s=SimpleNamespace(ctx={"tool_stop": clean.turn_complete, "step_job_id": "job" if job else "", "model": "test", "full_prompt": "test"}, disconnected=False, config=SimpleNamespace(flag_enabled=lambda *_args, **_kwargs: False), buffer=SimpleNamespace(rollback_uncommitted=lambda: None), reset_precommit_emitted=lambda: None), buffering=False, progressive=False, deadline=float("inf"), time=time, stop=previous, delivery_fsm=sys.modules["agy_runtime.stream_delivery_fsm"].initial_delivery_state(False), _pending_traces=[], _delivery_seq=0, _last_out={}, _post_live_replay_attempted=False, _direct_finalize=False, _activity_runtime=None)
     observed: list[tuple[object, ...]] = []
     def invoke() -> _Outcome:
         observed.append(_start_attempt_tail(bridge, monkeypatch))

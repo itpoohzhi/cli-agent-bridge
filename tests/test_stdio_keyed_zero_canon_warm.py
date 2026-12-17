@@ -52,14 +52,19 @@ for line in sys.stdin:
 
 
 @pytest.fixture
-def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    (tmp_path / "home").mkdir()
+def env(monkeypatch: pytest.MonkeyPatch):
+    import shutil
+    import uuid
+
+    tmp_path = Path.home() / "tmp" / "cli-agent-bridge-tests" / ("zc-" + uuid.uuid4().hex)
+    (tmp_path / "home").mkdir(parents=True)
     for key, val in {"HOME": str(tmp_path / "home"), "BRIDGE_DYNAMIC_CONFIG_PATH": str(tmp_path / "none.json"),
                      "BRIDGE_ZC_STATIC_CWD_ENABLED": "0", "FAKE_LOG": str(tmp_path / "log.jsonl"), FLAG: "1"}.items():
         monkeypatch.setenv(key, val)
     monkeypatch.setattr(zc_env_guard, "DEFAULT_ZC_SLOTS_ROOT", tmp_path / "zc-slots")
     (tmp_path / "fake.py").write_text(_FAKE)
-    return tmp_path
+    yield tmp_path
+    shutil.rmtree(tmp_path, ignore_errors=True)
 
 
 class _Rig:

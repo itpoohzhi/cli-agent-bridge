@@ -31,6 +31,7 @@ class FakeClient:
 class FakeHandler:
     def __init__(self) -> None:
         self.path, self.headers, self.sent, self.rejected = "/v1/chat/completions", {}, [], []
+        self._auth_ok = True
 
     def _reject(self, *a: Any, **_k: Any) -> None:
         self.rejected.append(a)
@@ -49,6 +50,7 @@ def _resolve(model: dict[str, Any], client: FakeClient, *, usage: bool = True, m
     handler = FakeHandler()
     host = SimpleNamespace(
         MODEL_ID=model_id, FLEET={"models": {model_id: dict(model)}}, INTERNAL_MODEL_IDS=set(),
+        _auth_ok=lambda _handler: True,
         _MODEL_NOTES_FILTER=SimpleNamespace(is_blocked=lambda _m: False),
         _PENALTY_TRACKER=SimpleNamespace(get_model_status=lambda _m: {"is_penalized": False}),
         _resolve_model_alias=lambda _m, _models: None, _MUSE_USAGE_CLIENT=client,

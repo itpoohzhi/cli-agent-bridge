@@ -96,7 +96,8 @@ def test_sse_start_slot_header(loopback, slot, pending, expected, explicit_key):
                               send_header=lambda k, v: sent.update({k: v}), end_headers=Mock(),
                               _emit=lambda value: True)
     session = SimpleNamespace(handler=handler, ctx={"docker_slot": slot}, tool_turn=None,
-                              chunk=lambda value: "chunk", delivery=SimpleNamespace(mark_keepalive=Mock()))
+                              chunk=lambda value: "chunk", bytes_emitted=0,
+                              delivery=SimpleNamespace(mark_keepalive=Mock()))
     start(session, 200, [(explicit_key, "explicit")] if explicit_key else [])
     slots = [v for k, v in sent.items() if k.lower() == "x-agy-slot-id"]
     assert slots == (["explicit"] if explicit_key else [expected] if expected else [])
@@ -114,8 +115,15 @@ def resolve_runtime(kind):
     decision = SimpleNamespace(
         kind=getattr(kinds, kind, kinds.HOST), reason=SimpleNamespace(value="test"),
         identity=SimpleNamespace(slot="duykhanhtran", slot_sig="sig", digest="digest"),
-        effective_cwd=Path("/work"), conv_dir=None, brain_dir=None)
+        effective_cwd=Path("/work"), conv_dir=None, brain_dir=None,
+        runtime_state_plan=None)
     from dataclasses import dataclass
+
+    def _docker_turn_context(_sandbox_dir, context, _layout):
+        slot = is_safe_agy_slot_id(context.docker_slot)
+        if slot is not None:
+            seam.set_turn_response_headers({AGY_SLOT_HEADER: slot})
+        return context
 
     namespace = {
         "dataclass": dataclass, "Path": Path, "DecisionKind": kinds,
@@ -126,6 +134,7 @@ def resolve_runtime(kind):
         "is_safe_agy_slot_id": is_safe_agy_slot_id,
         "set_turn_response_headers": seam.set_turn_response_headers,
         "clear_turn_response_headers": seam.clear_turn_response_headers,
+        "_docker_turn_context": lambda _sandbox_dir, context, _layout: _docker_turn_context(_sandbox_dir, context, _layout),
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec",
                  flags=__future_annotations()), namespace)
