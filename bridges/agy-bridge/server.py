@@ -390,6 +390,7 @@ class _BridgeConfig:
     Дефолты равны историческим константам; значения читаются из
     ``AGY_BRIDGE_*`` с легаси-алиасами там, где они существовали.
     """
+
     port: int = 9887
     max_concurrent: int = 32  # Дефолт датакласса=32 и runtime default=32 в _build_bridge_config
     wal_max_bytes: int = 16 * 1024 * 1024
@@ -612,6 +613,7 @@ class _FairSlotSemaphore:
 
     def __init__(self, value: int) -> None:
         from collections import deque
+
         if value < 1:
             raise ValueError("slot count must be positive")
         self._capacity = value
@@ -661,6 +663,7 @@ class _FairSlotSemaphore:
                 yield
             finally:
                 self.cancel_wait()
+
         return position()
 
     def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
@@ -1698,6 +1701,7 @@ def _prepare_agy_home() -> Path:
                 raise RuntimeError(
                     f"BRAIN_DIR/CONV_DIR resolves outside clean-home: {state_dir}"
                 ) from exc
+
         _ensure_private_dir(CLEAN_HOME_DIR)
         _ensure_symlink(CLEAN_HOME_DIR / "Library", HOME / "Library")
         _ensure_private_dir(clean_gemini)
@@ -1773,6 +1777,7 @@ def _launch_env(zero_canon: bool = False, req_id: str = "", extra_env: Mapping[s
     zero_canon_profile.maybe_rotate_agy_runtime_artifacts(Path(clean_home), active_cids=active_cids, config_path=DYNAMIC_CONFIG_PATH)
     if zero_canon:
         from core.zero_canon_fs import sanitize_zero_canon_env
+
         env = sanitize_zero_canon_env(env, clean_home)
     else:
         with _AGY_HOME_LOCK:
@@ -2558,6 +2563,7 @@ def _prompt_anchor_indices(blocks: list[tuple[int, str, str]]) -> set[int]:
         for i in range(count)
         if blocks[i][1] == "user" and not _is_synthetic_user_block(blocks[i][2])
     ]
+
     if real_user_indices:
         last_real_user = real_user_indices[-1]
         anchors.add(last_real_user)
@@ -2763,6 +2769,7 @@ def _cap_prompt_parts(
     if capped is not None:
         return capped
     out = _cap_group_to(out, historical, 0)
+
     evictable = sorted(active) + sorted(historical)
     active_set = set(active) - keep
     marker_block = "### user\n" + HISTORY_PRUNED_MARKER
@@ -2787,6 +2794,7 @@ def _cap_prompt_parts(
     def fits_after(n: int) -> bool:
         evicted, evicted_active, _ = evict(n)
         return _prompt_parts_fit(_cap_group_to(evicted, evicted_active, 0), limit)
+
     low, high = 1, len(evictable)
     if not high or not fits_after(high):
         # Все лишние заголовки удалены; лишь теперь режем середины защищённых.
@@ -3320,6 +3328,7 @@ def _is_sqlite_reasoning_enabled() -> bool:
 
 class _RuntimeFlags(NamedTuple):
     """Неизменяемый валидированный снимок флагов новой политики."""
+
     planner_content_streaming_enabled: bool = False
     emit_tool_trace: bool = False
     extended_timeout_enabled: bool = False
@@ -3915,6 +3924,7 @@ def _sqlite_open_ro(path: Path) -> sqlite3.Connection:
             conn.close()
             raise
         return conn
+
     uri = _sqlite_ro_uri(path)
     try:
         conn = connect(uri)
@@ -4244,6 +4254,7 @@ class _UsageSnapshot:
     наблюдался хотя бы один шаг, ledger не насыщен и ни одна запись хода не имела
     отсутствующих/невалидных счётчиков: иначе сумма output не точна.
     """
+
     last_step_usage: tuple[int, int, int | None, int] | None = None
     turn_output_tokens_sum: int = 0
     observed_planner_steps: int = 0
@@ -4743,6 +4754,7 @@ class _TranscriptTail(InterruptionTailState):
         def delivered() -> None:
             state.delivered_len += len(delta)
             state.delivered_sha.update(delta.encode("utf-8"))
+
         ok = self.emit(idx, delta, delivered)
         if not ok:
             self.dead = True
@@ -5454,6 +5466,7 @@ class Run:
     Очередь закрывается атомарно: ни одно ("reasoning", …) не ставится после
     ("done", …) — оба события кладутся под `_emit_lock`.
     """
+
     proc: subprocess.Popen[bytes]
     _persistent_reused: bool
     _persistent_lease: object
@@ -5942,6 +5955,7 @@ class Run:
             stdout_claimed = getattr(self, "_stdout_preamble_steps", None)
             if stdout_claimed is None:
                 stdout_claimed = self._stdout_preamble_steps = set()
+
             if source == "stdout":
                 if key_idx in stdout_claimed:
                     return True
@@ -6580,6 +6594,7 @@ class Handler(BaseHTTPRequestHandler):
                 ):
                     out["retained_planner_text"] = div_text
             return out
+
         while True:
             if turn_complete is not None and run.q.empty():
                 dec = resolve_tool_turn_stop(
@@ -6798,6 +6813,7 @@ class Handler(BaseHTTPRequestHandler):
         def elapsed(at: object) -> str:
             started = getattr(run, "started", None) if run is not None else None
             return str(int((at - started) * 1000)) if isinstance(at, (int, float)) and isinstance(started, (int, float)) else "-"
+
         ttfc = elapsed(getattr(run, "first_content_at", None))
         gen_ms = str(max(0, wall_ms - int(ttfc))) if ttfc != "-" else "-"
         req_id = str(getattr(self, "_request_id", "") or "-")
@@ -7010,7 +7026,8 @@ class Handler(BaseHTTPRequestHandler):
                         img_dir = None
                         img_registered = False
             _retry_credit()
-            _ = _slip_rt.maybe_reinforce_ctx_prompts(typed_ctx, DYNAMIC_CONFIG_PATH)
+            has_att = bool(images and img_dir is not None) or bool(typed_ctx.get("has_attachments") or typed_ctx.get("add_dir"))
+            _ = _slip_rt.maybe_reinforce_ctx_prompts(typed_ctx, DYNAMIC_CONFIG_PATH, has_attachments=has_att)
             client_budget, attempt = calculate_retry_budget(T_REQ_BUDGET_S, ctx.get("client_retry_budget")), 0
             while (attempt := attempt + 1) > 0:
                 cancelled = self._registry_job is not None and self._registry_job.cancelled.is_set()
@@ -7112,15 +7129,6 @@ class Handler(BaseHTTPRequestHandler):
                         if not is_persistent:
                             _hygiene_rt().bind_reaper(job.pgid, None)
                         _JOB_REGISTRY.bind_cancel(job, None)
-                if _slip_rt.maybe_handle_native_tools_slip(
-                    typed_ctx, run, cast("dict[str, object]", out), config_path=DYNAMIC_CONFIG_PATH,
-                    invalidate_cid_fn=lambda: _invalidate_slip_cid(typed_ctx), log_fn=_log,
-                ):
-                    continue
-                if out["state"] == "done" or out.get("native_tools_slip"):
-                    break
-                if out["state"] == "capacity_exhausted":
-                    break
                 typed_out = cast("dict[str, object]", out)
                 delivered_reasoning = bool(
                     typed_out.get("delivered_reasoning")
@@ -7132,6 +7140,18 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 if ctx["stream_resilience_enabled"]:
                     delivered = _TURN_RESILIENCE.delivered_after_commit(ctx, typed_out, delivered)
+                has_att = bool(images and img_dir is not None) or bool(typed_ctx.get("has_attachments") or typed_ctx.get("add_dir"))
+                if _slip_rt.maybe_handle_native_tools_slip(
+                    typed_ctx, run, typed_out, config_path=DYNAMIC_CONFIG_PATH,
+                    invalidate_cid_fn=lambda: _invalidate_slip_cid(typed_ctx), log_fn=_log,
+                    has_attachments=has_att,
+                    stream_committed=delivered or bool(typed_ctx.get("stream_committed")),
+                ):
+                    continue
+                if out["state"] == "done" or out.get("native_tools_slip"):
+                    break
+                if out["state"] == "capacity_exhausted":
+                    break
                 if (
                     attempt == 1
                     and universal
@@ -7277,6 +7297,7 @@ class Handler(BaseHTTPRequestHandler):
             )
         self._log_done(cast(str, ctx["model"]), cast("dict[str, object]", out), t0, cast(str, ctx["tag"]))
         return out
+
     _usage_payload = staticmethod(usage_payload)
 
     @staticmethod
@@ -7981,6 +8002,7 @@ class Handler(BaseHTTPRequestHandler):
                     _ = on_tool_trace(payload)
             retained_cache.append((retained_text, retained_reasoning))
             return retained_cache[0]
+
         tool_turn = (
             _ToolTurn(
                 cast(list, ctx.get("tools") or []),

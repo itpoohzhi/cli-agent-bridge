@@ -14,28 +14,34 @@ from core.agy_native_tools_slip_policy import (
     reinforce_emulate_prompt,
 )
 
+from core.prompt_budget_policy import resolve_ctx_prompt
+
 __all__ = (
     "maybe_reinforce_ctx_prompts", "maybe_handle_native_tools_slip",
     "slip_guard_health_fields",
 )
 
 
-def _has_attachments(ctx: dict[str, object]) -> bool:
+def _has_attachments(ctx: dict[str, object], has_attachments: bool | None = None) -> bool:
     """Учесть как явные вложения, так и каталог staging."""
-    return bool(ctx.get("add_dir") or ctx.get("has_attachments"))
+    if has_attachments is not None:
+        return bool(has_attachments)
+    return bool(ctx.get("images") or ctx.get("img_dir") or ctx.get("add_dir") or ctx.get("has_attachments"))
 
 
-def maybe_reinforce_ctx_prompts(ctx: dict[str, object], config_path: Path | None) -> bool:
+def maybe_reinforce_ctx_prompts(
+    ctx: dict[str, object], config_path: Path | None, *, has_attachments: bool | None = None,
+) -> bool:
     """Усилить оба промпта только при включённой эмуляции."""
     if not is_native_tools_slip_guard_enabled(config_path):
         return False
     if not ctx.get("emulate_tools") or ctx.get("zero_canon"):
         return False
     for key in ("prompt", "full_prompt"):
-        if key == "prompt" or key in ctx:
+        if key == "prompt" or isinstance(ctx.get(key), str):
             ctx[key] = reinforce_emulate_prompt(
                 str(ctx.get(key) or ""), emulate_tools=True,
-                has_attachments=_has_attachments(ctx), zero_canon=False, enabled=True,
+                has_attachments=_has_attachments(ctx, has_attachments), zero_canon=False, enabled=True,
             )
     return True
 
@@ -72,17 +78,21 @@ def _integer(value: object) -> int:
         return 0
 
 
-def _slip_input(ctx: dict[str, object], run: object, out: dict[str, object]) -> SlipInput:
+def _slip_input(
+    ctx: dict[str, object], run: object, out: dict[str, object],
+    has_attachments: bool | None, stream_committed: bool | None,
+) -> SlipInput:
     """Собрать неизменяемые признаки для общей политики."""
     calls = out.get("tool_calls")
     count = len(calls) if isinstance(calls, Sized) else 0
     return SlipInput(
         emulate_tools=bool(ctx.get("emulate_tools")),
-        has_attachments=_has_attachments(ctx), zero_canon=bool(ctx.get("zero_canon")),
+        has_attachments=_has_attachments(ctx, has_attachments), zero_canon=bool(ctx.get("zero_canon")),
         state=str(out.get("state") or ""), rc=_integer(out.get("rc")),
         text=str(out.get("text") or ""), tool_calls_count=count,
         tool_events=_integer(out.get("tool_events")), err=str(out.get("err") or ""),
-        stderr_tail=_stderr_tail(run), stream_committed=bool(ctx.get("stream_committed")),
+        stderr_tail=_stderr_tail(run),
+        stream_committed=bool(stream_committed) or bool(ctx.get("stream_committed")),
         retry_attempt=_integer(ctx.get("_native_tools_slip_retries")),
     )
 
@@ -91,11 +101,12 @@ def maybe_handle_native_tools_slip(
     ctx: dict[str, object], run: object, out: dict[str, object], *,
     config_path: Path | None, invalidate_cid_fn: Callable[[], None],
     log_fn: Callable[[str], None],
+    has_attachments: bool | None = None, stream_committed: bool | None = None,
 ) -> bool:
     """Отбросить отравленный cid и повторить ход либо вернуть явную ошибку."""
     if not is_native_tools_slip_guard_enabled(config_path):
         return False
-    inp = _slip_input(ctx, run, out)
+    inp = _slip_input(ctx, run, out, has_attachments, stream_committed)
     verdict = evaluate_native_tools_slip(inp, enabled=True)
     if not verdict.slipped:
         return False
@@ -108,7 +119,10 @@ def maybe_handle_native_tools_slip(
     ctx["hot_resumed"], ctx["conversation_id"] = False, ""
     if verdict.action == "retry_fresh_cid":
         ctx["_native_tools_slip_retries"] = inp.retry_attempt + 1
-        base_full_prompt = str(ctx.get("full_prompt") or ctx.get("prompt") or "")
+        base_full_prompt = reinforce_emulate_prompt(
+            resolve_ctx_prompt(ctx, "full_prompt") or str(ctx.get("prompt") or ""),
+            emulate_tools=True, has_attachments=inp.has_attachments, zero_canon=False, enabled=True,
+        )
         ctx["prompt"] = build_slip_retry_prompt(
             base_full_prompt, has_attachments=inp.has_attachments, reason=verdict.reason,
         )

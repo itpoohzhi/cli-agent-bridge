@@ -17,6 +17,8 @@ from core.agy_native_tools_slip_policy import (
     is_native_tools_slip_guard_enabled,
 )
 
+from core.prompt_budget_policy import LazyPromptMaterializer
+
 MARKER = "[DSH_NATIVE_TOOLS_PROHIBITION]"
 DENIED_PERMISSION = 'Jetski: no output produced. required the "command" permission, so it was auto-denied'
 OLD_CID = "11111111-2222-3333-4444-555555555555"
@@ -57,6 +59,7 @@ class _Rig:
         self.logs: list[str] = []
         self.released: list[str] = []
         self.invalidated: list[str] = []
+        self.ctx: dict[str, object] = {}
         self.runs = 0
 
 
@@ -109,6 +112,7 @@ def _rig(  # noqa: PLR0913
         full = {"model": "m", "effort": "off", "tag": "t", "model_len": 1, "effort_source": "t", "cwd": "/tmp",
                 "tools_count": 3, "emulate_tools": True, "stream_resilience_enabled": False,
                 "prompt": "задача", "full_prompt": "задача", **ctx}
+        rig.ctx = full
         return cast(Callable[..., Out], getattr(handler, "_run_once_impl"))(full, _noop, _noop, _noop, _noop)
 
     return _call, rig
@@ -127,6 +131,7 @@ def test_evd_m01_auto_denied_retries_with_fresh_cid(monkeypatch: pytest.MonkeyPa
     out = call({"conversation_id": OLD_CID, "hot_resumed": True, "sess_key": ("k",), "turn_id": "turn-1"})
     assert out["state"] == "done" and out["text"] == "ответ" and rig.runs == 2
     assert MARKER in rig.prompts[0] and "[DSH_SLIP_RECOVERY" in rig.prompts[1]
+    assert "<tool_call>" in rig.prompts[0] and "\\<tool_call>" not in rig.prompts[0]
     assert rig.released == [OLD_CID] and rig.invalidated == [OLD_CID]
     assert any("native_tools_slip_detected reason=auto_denied_permission" in line for line in rig.logs)
 
@@ -223,3 +228,56 @@ def test_kill_switch_toggles_restartless(monkeypatch: pytest.MonkeyPatch, tmp_pa
     _ = path.write_text(json.dumps({FLAG: True}), encoding="utf-8")
     call2, rig2 = _rig(monkeypatch, path, [_out(), _ok()], errs=[[DENIED_PERMISSION]])
     assert call2({"turn_id": "t"})["text"] == "ответ" and rig2.runs == 2
+
+
+@pytest.mark.parametrize("slip", [False, True])
+def test_lazy_full_prompt_materializes_only_for_retry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, slip: bool,
+) -> None:
+    calls = 0
+
+    def build() -> str:
+        nonlocal calls
+        calls += 1
+        return "полный материализованный контекст"
+
+    lazy = LazyPromptMaterializer(build)
+    outs = [_out(err=DENIED_PERMISSION), _ok()] if slip else [_ok()]
+    call, rig = _rig(monkeypatch, _cfg(tmp_path), outs)
+    assert call({"full_prompt": lazy, "hot_resumed": True})["state"] == "done"
+    assert calls == int(slip) and rig.runs == 1 + int(slip)
+    if slip:
+        assert "полный материализованный контекст" in rig.prompts[1]
+        assert "LazyPromptMaterializer" not in rig.prompts[1]
+        assert MARKER in rig.prompts[1]
+    else:
+        assert isinstance(rig.ctx["full_prompt"], LazyPromptMaterializer)
+        assert rig.ctx["full_prompt"] is lazy
+
+
+def test_production_image_attachments_allow_native_view(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    call, rig = _rig(monkeypatch, _cfg(tmp_path), [_out(tool_events=1)])
+    srv = load_server()
+    monkeypatch.setattr(srv, "_image_gate", lambda *a: None)
+    monkeypatch.setattr(srv, "_stage_images", _noop)
+    monkeypatch.setattr(srv, "_release_img_dir", _noop)
+    out = call({"images": [{"path": tmp_path / "img-1.png"}], "img_dir": tmp_path / "imgs"})
+    assert rig.runs == 1 and out["state"] == "done" and not rig.released
+    assert "Native view_file is allowed ONLY for files listed in [attachments]." in rig.prompts[0]
+
+
+@pytest.mark.parametrize("resilience", [False, True])
+def test_live_sse_commit_fails_closed_without_explicit_ctx_flag(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, resilience: bool,
+) -> None:
+    call, rig = _rig(monkeypatch, _cfg(tmp_path), [_out(reasoning="размышляю...", tool_events=3)])
+    if resilience:
+        monkeypatch.setattr(load_server(), "_TURN_RESILIENCE", _Stub(delivered_after_commit=lambda *a: True))
+    out = call({"stream": not resilience, "stream_resilience_enabled": resilience,
+                "conversation_id": OLD_CID, "sess_key": ("k",), "turn_id": "t"})
+    assert "stream_committed" not in rig.ctx
+    assert out["state"] == "agy_error" and "(HTTP 502)" in str(out["err"]) and rig.runs == 1
+    assert rig.released == rig.invalidated == [OLD_CID]
+    assert rig.ctx["conversation_id"] == "" and rig.ctx["hot_resumed"] is False

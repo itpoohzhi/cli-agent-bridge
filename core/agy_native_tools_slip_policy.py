@@ -124,7 +124,7 @@ def _native_tools_directive(has_attachments: bool) -> str:
     )
     return (
         "Never invoke native host CLI tools, including run_command, read_file, "
-        + "write_to_file, grep_search, list_dir. Use ONLY DSH \\<tool_call> blocks "
+        + "write_to_file, grep_search, list_dir. Use ONLY DSH <tool_call> blocks "
         + "for tool calls." + attachment_rule
     )
 
