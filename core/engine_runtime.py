@@ -1,6 +1,5 @@
 """Общий HTTP-runtime профилей движка без зависимости от транспортов адаптеров."""
 from __future__ import annotations
-
 import importlib
 import json
 import os
@@ -12,20 +11,17 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar, cast
-
 from core.adapter_hooks import DrainStatus, ResponseHeaders
 from core.backend_adapter import AdapterRegistry, BackendAdapter
 from core.engine_profile import (EngineProfile, HubProfile, SingleAdapterProfile, build_hub_profile,
                                  build_single_adapter_profile, resolve_expected_tokens, verify_client_token)
 from core.response_header_policy import build_authoritative_headers, filter_adapter_headers
-
+from core.zen_reload_route import RELOAD_PATHS, load_in_process_zen_adapter, resolve_reload_handler, single_adapter_server_version
 __all__ = ("DEFAULT_MAX_INFLIGHT_BODY_BYTES", "DEFAULT_MAX_BODY_BYTES", "BridgeByteBudget",
            "format_sse_data", "format_sse_done", "format_sse_comment", "extract_bearer_token",
            "EngineHTTPServer", "EngineRuntime")
 DEFAULT_MAX_INFLIGHT_BODY_BYTES = 536_870_912
 DEFAULT_MAX_BODY_BYTES = 67_108_864
-
-
 class BridgeByteBudget:
     """Потокобезопасный байтовый бюджет допуска."""
     def __init__(self, total: int):
@@ -45,28 +41,18 @@ class BridgeByteBudget:
     def used_bytes(self) -> int:
         with self._lock:
             return self._used
-
-
 def format_sse_data(payload: Mapping[str, object]) -> bytes:
     return ("data: " + json.dumps(dict(payload), ensure_ascii=False) + "\n\n").encode("utf-8")
-
-
 def format_sse_done() -> bytes:
     return b"data: [DONE]\n\n"
-
-
 def format_sse_comment(text: str = "keepalive") -> bytes:
     return (": " + text.replace("\r", "").replace("\n", "\n: ") + "\n\n").encode("utf-8")
-
-
 def extract_bearer_token(headers: Mapping[str, str]) -> str | None:
     values = {key.lower(): value for key, value in headers.items()}
     parts = values.get("authorization", "").split()
     if len(parts) == 2 and parts[0].lower() == "bearer":
         return parts[1]
     return values.get("x-api-key", "").strip() or None
-
-
 @dataclass
 class EngineRuntime:
     """Общий владелец профиля, авторизации, бюджетов и заголовков."""
@@ -77,18 +63,21 @@ class EngineRuntime:
     byte_budget: BridgeByteBudget
     env: Mapping[str, str]
     agy_factory: Callable[[], BackendAdapter] | None = None
+    zen_factory: Callable[[], BackendAdapter] | None = None
+    zen_adapter: BackendAdapter | None = field(default=None, init=False)
     security_dropped_headers: int = field(default=0, init=False)
     _security_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _draining: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     @classmethod
     def for_hub(cls, registry: AdapterRegistry, build_info: object, *, env: Mapping[str, str] | None = None,
                 max_inflight_bytes: int = DEFAULT_MAX_INFLIGHT_BODY_BYTES,
-                agy_factory: Callable[[], BackendAdapter] | None = None) -> EngineRuntime:
+                agy_factory: Callable[[], BackendAdapter] | None = None,
+                zen_factory: Callable[[], BackendAdapter] | None = None) -> EngineRuntime:
         source = os.environ if env is None else env
         boot: object = getattr(build_info, "boot_ts", "")
         stamp = f"{boot:.3f}" if isinstance(boot, (int, float)) else str(boot)
         return cls(build_hub_profile(source), registry, str(getattr(build_info, "git_head_sha", "")),
-                   stamp, BridgeByteBudget(max_inflight_bytes), source, agy_factory)
+                   stamp, BridgeByteBudget(max_inflight_bytes), source, agy_factory, zen_factory)
     @classmethod
     def for_single_adapter(cls, adapter: BackendAdapter, *, git_head_sha: str = "", boot_ts: str = "",
                            env: Mapping[str, str] | None = None,
@@ -104,8 +93,24 @@ class EngineRuntime:
             return None
         if self.agy_factory is not None:
             return self.agy_factory()
-        factory = cast(Callable[[], BackendAdapter], getattr(importlib.import_module("adapters.agy_adapter"), "AgyAdapter"))
-        return factory()
+        return cast(Callable[[], BackendAdapter], getattr(importlib.import_module("adapters.agy_adapter"), "AgyAdapter"))()
+    def start(self) -> None:
+        if isinstance(self.profile, HubProfile) and self.profile.zen_in_process_enabled and self.zen_adapter is None:
+            adapter = load_in_process_zen_adapter(self.zen_factory)
+            try:
+                result = adapter.startup()
+                if not result.ok:
+                    raise RuntimeError(result.reason)
+                self.registry.register(adapter)
+            except Exception:
+                adapter.shutdown()
+                raise
+            self.zen_adapter = adapter
+    def close(self) -> None:
+        try:
+            _ = self.begin_drain_all()
+        finally:
+            self.registry.shutdown()
     def authorize(self, headers: Mapping[str, str]) -> bool:
         expected = resolve_expected_tokens(self.profile, self.env)
         return verify_client_token(self.profile, extract_bearer_token(headers), expected)
@@ -139,10 +144,8 @@ class EngineRuntime:
         self._draining.set()
         statuses: list[DrainStatus] = []
         for adapter in self.registry.adapters():
-            try:
-                statuses.append(adapter.begin_drain())
-            except Exception:
-                statuses.append(DrainStatus(draining=True, reason="begin_drain_failed"))
+            try: statuses.append(adapter.begin_drain())  # noqa: E701
+            except Exception: statuses.append(DrainStatus(draining=True, reason="begin_drain_failed"))  # noqa: E701
         return tuple(statuses)
     def build_single_adapter_handler(self, *, drain_payload_fn: Callable[[bool], dict[str, object]],
             is_draining_fn: Callable[[], bool], health_payload_fn: Callable[[bool], dict[str, object]],
@@ -150,12 +153,12 @@ class EngineRuntime:
             chat_handler_fn: Callable[[BaseHTTPRequestHandler, dict[str, object]], None]) -> type[BaseHTTPRequestHandler]:
         if not isinstance(self.profile, SingleAdapterProfile):
             raise ValueError("single_adapter_profile_required")
+        kind, reload = self.profile.adapter_kind, next(filter(None, map(resolve_reload_handler, self.registry.adapters())), None)
         class Handler(_SingleAdapterHandler):
             runtime: ClassVar[EngineRuntime] = self
-            routes: ClassVar[_Routes] = _Routes(drain_payload_fn, is_draining_fn, health_payload_fn, models_payload_fn, chat_handler_fn)
+            routes: ClassVar[_Routes] = _Routes(drain_payload_fn, is_draining_fn, health_payload_fn, models_payload_fn, chat_handler_fn, reload)
+            server_version: str = single_adapter_server_version(kind)
         return Handler
-
-
 class EngineHTTPServer(ThreadingHTTPServer):
     """HTTP-сервер с ограничением соединений и отдельным закрытием listener."""
     allow_reuse_address: bool = True
@@ -186,8 +189,8 @@ class EngineHTTPServer(ThreadingHTTPServer):
         if not self._gate.acquire(blocking=False):
             with self._lock:
                 self.overloaded_rejects += 1
-            draining = self._listener_closed or self.runtime.is_draining
-            headers = self.runtime.collect_response_headers(peer_host=client_address[0], draining=draining, retry_after_s=self.runtime.retry_after_s)
+            headers = self.runtime.collect_response_headers(peer_host=client_address[0], retry_after_s=self.runtime.retry_after_s,
+                                                            draining=self._listener_closed or self.runtime.is_draining)
             wire = "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n"
             try:
                 request.sendall((wire + "".join(f"{k}: {v}\r\n" for k, v in headers) + "\r\n").encode("latin-1"))
@@ -223,8 +226,6 @@ class EngineHTTPServer(ThreadingHTTPServer):
             return dict(active=len(self._connections) - len(idle), idle=len(idle), total=len(self._connections),
                         limit=self._limit, max_idle_age_s=time.monotonic() - min(idle) if idle else 0.0,
                         overloaded_rejects=self.overloaded_rejects)
-
-
 @dataclass(frozen=True)
 class _Routes:
     drain: Callable[[bool], dict[str, object]]
@@ -232,8 +233,7 @@ class _Routes:
     health: Callable[[bool], dict[str, object]]
     models: Callable[[], dict[str, object]]
     chat: Callable[[BaseHTTPRequestHandler, dict[str, object]], None]
-
-
+    reload: Callable[[], dict[str, object]] | None = None
 class _SingleAdapterHandler(BaseHTTPRequestHandler):
     """Маршрутизация одиночного адаптера с общими барьерами движка."""
     runtime: ClassVar[EngineRuntime]
@@ -265,6 +265,8 @@ class _SingleAdapterHandler(BaseHTTPRequestHandler):
             return self._error(404)
         if not self.runtime.authorize(dict(self.headers.items())):
             return self._error(401)
+        if method == "POST" and path in RELOAD_PATHS and self.routes.reload is not None:
+            return self._send_json(200, self.routes.reload())
         if path == "/v1/drain":
             return self._send_json(200, self.routes.drain(method == "POST"))
         if method == "GET" and path in ("/v1/models", "/models"):
@@ -293,7 +295,5 @@ class _SingleAdapterHandler(BaseHTTPRequestHandler):
             self.routes.chat(self, cast(dict[str, object], payload))
         finally:
             self.runtime.byte_budget.release(size)
-    def do_GET(self) -> None:
-        self._dispatch("GET")
-    def do_POST(self) -> None:
-        self._dispatch("POST")
+    def do_GET(self) -> None: self._dispatch("GET")  # noqa: E701
+    def do_POST(self) -> None: self._dispatch("POST")  # noqa: E701

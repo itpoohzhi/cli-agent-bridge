@@ -1,0 +1,37 @@
+{
+  "schema": "phase4-manifest/1",
+  "phase4_modules": [
+    "core/engine_profile.py",
+    "core/zen_reload_route.py",
+    "core/engine_runtime.py",
+    "adapters/zen_state.py",
+    "adapters/zen_config.py",
+    "adapters/zen_runtime.py",
+    "adapters/zen_adapter.py"
+  ],
+  "max_module_loc": 300,
+  "forbidden_legacy_zen_modules": [
+    "bridges.opencode_zen_bridge.server",
+    "zen_bridge.adapters.serve_helper_cli",
+    "zen_bridge.adapters.http_upstream",
+    "zen_bridge.adapters.cli_fallback",
+    "zen_catalog",
+    "sync_dsh_models"
+  ],
+  "kill_switch_env": "BRIDGE_ZEN_IN_PROCESS_ENABLED",
+  "default": false,
+  "single_adapter_kind": "opencode-zen",
+  "auth_env_keys": ["OPENCODE_ZEN_BRIDGE_KEY"],
+  "allowed_response_headers": [
+    "x-zen-catalog-mode",
+    "x-zen-tool-sanitized",
+    "x-zen-transport"
+  ],
+  "deployed_ahead_parity": {
+    "glm_5_3_flash_free_denylisted": true,
+    "glm_5_3_flash_free_deprecated_alias": "deepseek-v4.1-flash-free",
+    "standalone_proxy_none_supported": true,
+    "reload_endpoint_paths": ["/v1/models/reload", "/models/reload"]
+  },
+  "invariants": ["M-MOD-I1", "M-MOD-I2", "M-MOD-I3", "M-MOD-I4", "M-MOD-I5"]
+}
