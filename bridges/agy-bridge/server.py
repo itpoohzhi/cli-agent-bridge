@@ -233,7 +233,7 @@ def _p12_seam() -> AgyP12CleanupSeam:
         return _P12_SEAM
 
 
-from agy_runtime import history_compaction_adapter as _hca  # noqa: E402
+from agy_runtime import history_compaction_adapter as _hca, native_tools_slip_runtime as _slip_rt  # noqa: E402
 from agy_runtime.history_compaction_domain import json_text_bytes as _json_text_bytes, middle_prune_text as _middle_prune_text  # noqa: E402
 from agy_runtime.history_user_classifier import is_synthetic_user_block as _classify_synthetic_user_block  # noqa: E402
 from core.correlation_contract import extract_correlation, format_log_corr_suffix  # noqa: E402
@@ -3826,6 +3826,15 @@ def _cid_release(cid: str, turn_id: str) -> None:
             _ = _active_cid_owners.pop(cid, None)
 
 
+def _invalidate_slip_cid(ctx: dict[str, object]) -> None:
+    cid, st = str(ctx.get("conversation_id") or ""), ctx.get("explicit_state")
+    if isinstance(st, ExplicitTurnState) and st.handled:
+        _explicit_adapter().on_hot_failure(st, post_spawn=True)
+    elif ctx.get("sess_key") and cid:
+        _session_invalidate(cast("tuple[str, ...]", ctx["sess_key"]), cid)
+    _cid_release(cid, str(ctx.get("turn_id") or ""))
+
+
 # ---- Чтение SQLite разговора agy: только на чтение, без побочных эффектов --------
 
 
@@ -6484,6 +6493,7 @@ class Handler(BaseHTTPRequestHandler):
         result_error = cleared_error = ""
         result_error_at = 0.0
         tool_events = 0
+        tool_event_names: list[str] = []
         last_ka = time.monotonic()
         last_wd_check = time.monotonic()
         deadline = time.monotonic() + TIMEOUT_S
@@ -6499,7 +6509,7 @@ class Handler(BaseHTTPRequestHandler):
                 "result": result_ev, "state": name, "err": err,
                 "conversation_id": conversation_id,
                 "duration_s": result_ev.get("duration_s"), "num_turns": result_ev.get("num_turns"),
-                "tool_events": tool_events, "tool_calls": [],
+                "tool_events": tool_events, "tool_event_names": tuple(tool_event_names), "tool_calls": [],
                 "response_started": bool(pieces or reasoning_pieces or tool_events),
             }
             status, headers = extract_upstream_error_meta(result_ev)
@@ -6531,6 +6541,10 @@ class Handler(BaseHTTPRequestHandler):
             if not ok:
                 gone[0] = True
 
+        def note_tool(p: object) -> None:
+            if isinstance(p, Mapping) and isinstance(p.get("name"), str) and p["name"].strip():
+                tool_event_names.append(p["name"].strip())
+
         def deliver(events: list) -> None:
             nonlocal tool_events
             for kind, payload in events:
@@ -6542,6 +6556,7 @@ class Handler(BaseHTTPRequestHandler):
                     add_reasoning(str(payload))
                 elif kind == "tool_trace":
                     tool_events += 1
+                    note_tool(payload)
                     if not on_tool_trace(payload):
                         gone[0] = True
 
@@ -6713,6 +6728,7 @@ class Handler(BaseHTTPRequestHandler):
                     return state("client_gone", 1)
             elif kind == "tool_trace":
                 tool_events += 1
+                note_tool(payload)
                 if not on_tool_trace(payload):
                     gone[0] = True
                     return state("client_gone", 1)
@@ -7017,6 +7033,8 @@ class Handler(BaseHTTPRequestHandler):
                         img_dir = None
                         img_registered = False
             _retry_credit()
+            has_att = bool(images and img_dir is not None) or bool(typed_ctx.get("has_attachments") or typed_ctx.get("add_dir"))
+            _ = _slip_rt.maybe_reinforce_ctx_prompts(typed_ctx, DYNAMIC_CONFIG_PATH, has_attachments=has_att)
             client_budget, attempt = calculate_retry_budget(T_REQ_BUDGET_S, ctx.get("client_retry_budget")), 0
             while (attempt := attempt + 1) > 0:
                 cancelled = self._registry_job is not None and self._registry_job.cancelled.is_set()
@@ -7118,10 +7136,6 @@ class Handler(BaseHTTPRequestHandler):
                         if not is_persistent:
                             _hygiene_rt().bind_reaper(job.pgid, None)
                         _JOB_REGISTRY.bind_cancel(job, None)
-                if out["state"] == "done":
-                    break
-                if out["state"] == "capacity_exhausted":
-                    break
                 typed_out = cast("dict[str, object]", out)
                 delivered_reasoning = bool(
                     typed_out.get("delivered_reasoning")
@@ -7133,6 +7147,18 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 if ctx["stream_resilience_enabled"]:
                     delivered = _TURN_RESILIENCE.delivered_after_commit(ctx, typed_out, delivered)
+                has_att = bool(images and img_dir is not None) or bool(typed_ctx.get("has_attachments") or typed_ctx.get("add_dir"))
+                if out["state"] == "capacity_exhausted":
+                    break
+                if _slip_rt.maybe_handle_native_tools_slip(
+                    typed_ctx, run, typed_out, config_path=DYNAMIC_CONFIG_PATH,
+                    invalidate_cid_fn=lambda: _invalidate_slip_cid(typed_ctx), log_fn=_log,
+                    has_attachments=has_att,
+                    stream_committed=delivered or bool(typed_ctx.get("stream_committed")),
+                ):
+                    continue
+                if out["state"] == "done" or out.get("native_tools_slip"):
+                    break
                 if (
                     attempt == 1
                     and universal
