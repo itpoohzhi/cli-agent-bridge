@@ -1,12 +1,12 @@
 {
-  "compiled_at": "2026-12-18T19:55:27+0300",
+  "compiled_at": "2026-12-18T22:09:53+0300",
   "compiler_version": 1,
-  "fleet_sha256": "e9979d0685c0c4b73d3c668bcf0f61945068ef5187416092efda8882d3b317d6",
+  "fleet_sha256": "be89fc9e7aaa4f5a8d8851815322a78b2e34a9a582ce2c18b95bc4df86f9f041",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
-      "_fleet.yaml": "2058c418582a22429bb1a61e29f0c5c6c16c307534d27ddcc4edeeb6804517b9",
-      "agy.yaml": "d8b51338c54dc784407138c3565c32bc5f95767db73539b3fcc3d2638ecc475d",
+      "_fleet.yaml": "7676a6ce9eeda942503a847f441a15bed9b6650720b4b095efe8f58e423d5cea",
+      "agy.yaml": "24da8f81a5cadb964a3e698b2aa69e92244860f56001ab489a06d55ce3bfc49d",
       "claude-p.yaml": "2750b4b51e153a3d87049a08299388a48f781da630096cd08a5b1219e4d0164a",
       "cloudru.yaml": "81fc64c0f71362d4ccb08a453e59e8b9ebe0d5880226958e2b936f7e85ec6ab5",
       "codex.yaml": "2515ee707cc3595919f48c197614142f3db30d8bae2dc9c255e2ebb06b9d76dd",
@@ -36,7 +36,7 @@
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "ec3ec327970c61d56d229a16952204ac3104a6095237961b287e087473125ad0"
+    "manifests_sha256": "b841c658bd95dcebd9dc0cd058b45527cc361f4fc57abbaad401555a797c508e"
   },
   "models": {
     "beam-free": {
@@ -255,6 +255,18 @@
       "status": "quarantine"
     },
     "gemini-4-neon": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "Google",
+      "family_source": "prefix",
+      "history": [],
+      "in_fleet": true,
+      "provider": "agy",
+      "quorum_eligible": false,
+      "quota_group": "google-agy",
+      "status": "quarantine"
+    },
+    "gemini-helium": {
       "alternates": [],
       "efforts_proven": [],
       "family": "Google",

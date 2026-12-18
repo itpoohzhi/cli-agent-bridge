@@ -117,6 +117,26 @@
       "backend": "agy",
       "effort": "xhigh"
     },
+    "gemini-helium-low": {
+      "backend_id": "gemini-helium",
+      "backend": "agy",
+      "effort": "low"
+    },
+    "gemini-helium-medium": {
+      "backend_id": "gemini-helium",
+      "backend": "agy",
+      "effort": "medium"
+    },
+    "gemini-helium-high": {
+      "backend_id": "gemini-helium",
+      "backend": "agy",
+      "effort": "high"
+    },
+    "gemini-helium-xhigh": {
+      "backend_id": "gemini-helium",
+      "backend": "agy",
+      "effort": "xhigh"
+    },
     "gemini-4-carbon-low": {
       "backend_id": "gemini-4-carbon",
       "backend": "agy",
@@ -1904,6 +1924,46 @@
             "high"
           ],
           "verified_at": "2026-12-14"
+        }
+      }
+    },
+    {
+      "id": "gemini-helium",
+      "backend": "agy",
+      "name": "Gemini Helium (AGY)",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "default_effort": "high",
+      "context_window": 1048576,
+      "max_tokens": 65536,
+      "input": [
+        "text",
+        "image",
+        "tools"
+      ],
+      "images": {
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp"
+          ],
+          "efforts_proven": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "verified_at": "2026-12-18"
         }
       }
     },

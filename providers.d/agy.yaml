@@ -25,7 +25,7 @@ limits: {max_concurrent: 128, quota_group: google-agy, timeout_s: 1800}
 fingerprint: {binary_path: ~/.local/bin/agy.real}
 discovery:
   method: static
-  static: [gemini-4-carbon, gemini-4-hydrogen, gemini-4-neon, gemini-pro-orchestrator, gemini-pro-orchestrator-argon, gemini-pro-orchestrator-neon]
+  static: [gemini-4-carbon, gemini-4-hydrogen, gemini-4-neon, gemini-helium, gemini-pro-orchestrator, gemini-pro-orchestrator-argon, gemini-pro-orchestrator-neon]
 family_rule:
   type: prefix
   prefix:
@@ -83,6 +83,23 @@ models_overrides:
         formats: [image/png]
         efforts_proven: [high]
         verified_at: '2026-12-14'
+  gemini-helium:
+    name: Gemini Helium (AGY)
+    efforts: [low, medium, high, xhigh]
+    default_effort: high
+    context_window: 1048576
+    max_tokens: 65536
+    input: [text, image, tools]
+    images:
+      cli_registry: implicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png, image/jpeg, image/gif, image/webp]
+        efforts_proven: [low, medium, high, xhigh]
+        verified_at: '2026-12-18'
   gemini-pro-orchestrator:
     name: Gemini Pro Orchestrator (AGY)
     efforts: ['off']

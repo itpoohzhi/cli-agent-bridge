@@ -681,6 +681,7 @@ MULTIMODAL_MODELS = (
     "gemini-4-argon",
     "gemini-4-carbon",
     "gemini-4-hydrogen",
+    "gemini-helium",
     "gemini-3.8-flash",
 )  # объединяется (union) с `input` каталога
 

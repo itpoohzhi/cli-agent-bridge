@@ -12,6 +12,7 @@ MULTIMODAL_MODELS: tuple[str, ...] = (
     "gemini-4-carbon",
     "gemini-4-hydrogen",
     "gemini-4-neon",
+    "gemini-helium",
     "gemini-pro-orchestrator",
     "gemini-3.8-flash",
     "muse-ember-1.0",
