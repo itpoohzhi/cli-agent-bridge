@@ -18,6 +18,7 @@ from core.backend_adapter import AdapterRegistry, BackendAdapter
 from core.engine_profile import (EngineProfile, HubProfile, SingleAdapterProfile, build_hub_profile,
                                  build_single_adapter_profile, resolve_expected_tokens, verify_client_token)
 from core.response_header_policy import build_authoritative_headers, filter_adapter_headers
+from core.zen_reload_route import RELOAD_PATHS, resolve_reload_handler, single_adapter_server_version
 
 __all__ = ("DEFAULT_MAX_INFLIGHT_BODY_BYTES", "DEFAULT_MAX_BODY_BYTES", "BridgeByteBudget",
            "format_sse_data", "format_sse_done", "format_sse_comment", "extract_bearer_token",
@@ -104,8 +105,7 @@ class EngineRuntime:
             return None
         if self.agy_factory is not None:
             return self.agy_factory()
-        factory = cast(Callable[[], BackendAdapter], getattr(importlib.import_module("adapters.agy_adapter"), "AgyAdapter"))
-        return factory()
+        return cast(Callable[[], BackendAdapter], getattr(importlib.import_module("adapters.agy_adapter"), "AgyAdapter"))()
     def authorize(self, headers: Mapping[str, str]) -> bool:
         expected = resolve_expected_tokens(self.profile, self.env)
         return verify_client_token(self.profile, extract_bearer_token(headers), expected)
@@ -139,10 +139,8 @@ class EngineRuntime:
         self._draining.set()
         statuses: list[DrainStatus] = []
         for adapter in self.registry.adapters():
-            try:
-                statuses.append(adapter.begin_drain())
-            except Exception:
-                statuses.append(DrainStatus(draining=True, reason="begin_drain_failed"))
+            try: statuses.append(adapter.begin_drain())  # noqa: E701
+            except Exception: statuses.append(DrainStatus(draining=True, reason="begin_drain_failed"))  # noqa: E701
         return tuple(statuses)
     def build_single_adapter_handler(self, *, drain_payload_fn: Callable[[bool], dict[str, object]],
             is_draining_fn: Callable[[], bool], health_payload_fn: Callable[[bool], dict[str, object]],
@@ -150,9 +148,11 @@ class EngineRuntime:
             chat_handler_fn: Callable[[BaseHTTPRequestHandler, dict[str, object]], None]) -> type[BaseHTTPRequestHandler]:
         if not isinstance(self.profile, SingleAdapterProfile):
             raise ValueError("single_adapter_profile_required")
+        kind, reload = self.profile.adapter_kind, next(filter(None, map(resolve_reload_handler, self.registry.adapters())), None)
         class Handler(_SingleAdapterHandler):
             runtime: ClassVar[EngineRuntime] = self
-            routes: ClassVar[_Routes] = _Routes(drain_payload_fn, is_draining_fn, health_payload_fn, models_payload_fn, chat_handler_fn)
+            routes: ClassVar[_Routes] = _Routes(drain_payload_fn, is_draining_fn, health_payload_fn, models_payload_fn, chat_handler_fn, reload)
+            server_version: str = single_adapter_server_version(kind)
         return Handler
 
 
@@ -186,8 +186,8 @@ class EngineHTTPServer(ThreadingHTTPServer):
         if not self._gate.acquire(blocking=False):
             with self._lock:
                 self.overloaded_rejects += 1
-            draining = self._listener_closed or self.runtime.is_draining
-            headers = self.runtime.collect_response_headers(peer_host=client_address[0], draining=draining, retry_after_s=self.runtime.retry_after_s)
+            headers = self.runtime.collect_response_headers(peer_host=client_address[0], retry_after_s=self.runtime.retry_after_s,
+                                                            draining=self._listener_closed or self.runtime.is_draining)
             wire = "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n"
             try:
                 request.sendall((wire + "".join(f"{k}: {v}\r\n" for k, v in headers) + "\r\n").encode("latin-1"))
@@ -232,6 +232,7 @@ class _Routes:
     health: Callable[[bool], dict[str, object]]
     models: Callable[[], dict[str, object]]
     chat: Callable[[BaseHTTPRequestHandler, dict[str, object]], None]
+    reload: Callable[[], dict[str, object]] | None = None
 
 
 class _SingleAdapterHandler(BaseHTTPRequestHandler):
@@ -265,6 +266,8 @@ class _SingleAdapterHandler(BaseHTTPRequestHandler):
             return self._error(404)
         if not self.runtime.authorize(dict(self.headers.items())):
             return self._error(401)
+        if method == "POST" and path in RELOAD_PATHS and self.routes.reload is not None:
+            return self._send_json(200, self.routes.reload())
         if path == "/v1/drain":
             return self._send_json(200, self.routes.drain(method == "POST"))
         if method == "GET" and path in ("/v1/models", "/models"):
@@ -293,7 +296,5 @@ class _SingleAdapterHandler(BaseHTTPRequestHandler):
             self.routes.chat(self, cast(dict[str, object], payload))
         finally:
             self.runtime.byte_budget.release(size)
-    def do_GET(self) -> None:
-        self._dispatch("GET")
-    def do_POST(self) -> None:
-        self._dispatch("POST")
+    def do_GET(self) -> None: self._dispatch("GET")  # noqa: E701
+    def do_POST(self) -> None: self._dispatch("POST")  # noqa: E701
