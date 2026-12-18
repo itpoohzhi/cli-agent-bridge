@@ -187,3 +187,35 @@ def load_effective_bridge_config(
         common_env_path=raw_common,
         defaults=defaults,
     )
+
+
+def read_dotenv_for_parity(path: Path, *, required: bool) -> str | None:
+    """Read a regular non-symlink dotenv without exposing its contents in errors."""
+    invalid = BridgeEnvError(
+        "DOTENV_PARITY_SOURCE_INVALID",
+        f"dotenv parity path must be a regular non-symlink file: {path}",
+    )
+    fd: int | None = None
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            raise invalid
+        fd = os.open(path, _LEAF_FLAGS)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise invalid
+        with os.fdopen(fd, encoding="utf-8-sig", errors="replace", closefd=False) as source:
+            return source.read()
+    except FileNotFoundError:
+        if required:
+            raise BridgeEnvError(
+                "DOTENV_PARITY_SOURCE_MISSING", f"dotenv parity path not found: {path}",
+            ) from None
+        return None
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            raise invalid from None
+        raise BridgeEnvError(
+            "DOTENV_PARITY_READ_ERROR", f"cannot read dotenv parity path {path}: {exc.strerror or exc}",
+        ) from None
+    finally:
+        if fd is not None:
+            os.close(fd)

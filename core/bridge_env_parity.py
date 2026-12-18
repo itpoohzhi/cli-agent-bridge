@@ -3,7 +3,6 @@
 
 from collections.abc import Collection
 from dataclasses import dataclass
-from pathlib import Path
 import re
 from typing import Final
 
@@ -39,6 +38,7 @@ def extract_nonsecret_dotenv_keys(raw_text: str, *, profile: BridgeProfileName) 
     """Extract unique safe hub key names without parsing or retaining values."""
     if profile == "agy":
         return ()
+    raw_text = raw_text.lstrip("\ufeff")
     keys: set[str] = set()
     for line in raw_text.splitlines():
         match = _DOTENV_KEY.match(line)
@@ -67,19 +67,3 @@ def check_common_env_dotenv_parity(
 def parse_ack_dropped_keys(raw: str | None) -> frozenset[str]:
     """Accept only comma-separated uppercase environment key names."""
     return frozenset(key for item in (raw or "").split(",") if _ACK_KEY.fullmatch(key := item.strip()))
-
-
-def check_managed_dotenv_file_parity(
-    *, profile: BridgeProfileName, effective_keys: Collection[str], dotenv_path: Path,
-    acknowledged_dropped_keys: Collection[str] = (),
-) -> EnvParityReport:
-    """Read a regular, non-symlink dotenv file and report names only."""
-    if not dotenv_path.is_file() or dotenv_path.is_symlink():
-        return EnvParityReport(True, profile, (), ())
-    return check_common_env_dotenv_parity(
-        profile=profile,
-        dotenv_nonsecret_keys=extract_nonsecret_dotenv_keys(
-            dotenv_path.read_text(encoding="utf-8", errors="replace"), profile=profile,
-        ),
-        effective_keys=effective_keys, acknowledged_dropped_keys=acknowledged_dropped_keys,
-    )

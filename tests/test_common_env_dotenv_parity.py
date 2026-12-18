@@ -12,9 +12,11 @@ import sys
 
 import pytest
 
+from adapters.bridge_env_io import read_dotenv_for_parity
+
 from core.bridge_env_parity import (
     CRITICAL_HUB_NONSECRET_FLAGS, check_common_env_dotenv_parity,
-    check_managed_dotenv_file_parity, extract_nonsecret_dotenv_keys, parse_ack_dropped_keys,
+    extract_nonsecret_dotenv_keys, parse_ack_dropped_keys,
 )
 from core.bridge_env_schema import BridgeProfileName, FORBIDDEN_COMMON_KEYS, GENERATION_ONLY_KEYS
 from deploy.rollout_checks import preflight
@@ -29,7 +31,6 @@ DOTENV = "\n".join(f"{key}={value}" for key, value in FLAGS.items()) + (
 
 @pytest.fixture(autouse=True)
 def isolated_parity_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("BRIDGE_DOTENV_PARITY_PATH", raising=False)
     monkeypatch.delenv("BRIDGE_ENV_PARITY_ACK_DROPPED", raising=False)
 
 
@@ -117,7 +118,8 @@ def test_env_override_ack_and_explicit_path_precedence(tmp_path: Path, monkeypat
     preflight(HUB_PROFILE, blue, green, _runner, 5, 0)
     monkeypatch.delenv("BRIDGE_ENV_PARITY_ACK_DROPPED")
     monkeypatch.setenv("BRIDGE_DOTENV_PARITY_PATH", "")
-    preflight(HUB_PROFILE, blue, green, _runner, 5, 0)
+    with pytest.raises(RolloutError, match="STOP: DOTENV_PARITY_SOURCE_INVALID"):
+        preflight(HUB_PROFILE, blue, green, _runner, 5, 0)
     with pytest.raises(RolloutError, match="MISSING_CRITICAL_COMMON_ENV_FLAGS"):
         preflight(HUB_PROFILE, blue, green, _runner, 5, 0, dotenv_path=dotenv)
 
@@ -131,22 +133,23 @@ def test_agy_never_loaded_hub_dotenv_flags(tmp_path: Path) -> None:
     assert extract_nonsecret_dotenv_keys(DOTENV, profile="agy") == ()
 
 
-def test_default_home_path_and_synthetic_pair_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    root = tmp_path.resolve()
+def test_pytest_production_path_checks_default_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path.resolve() / "pytest-production"
+    root.mkdir()
     (root / ".dsh").mkdir()
     (root / ".dsh" / ".env").write_text(DOTENV)
-    monkeypatch.setattr(Path, "home", lambda: root)
+    monkeypatch.setenv("HOME", str(root))
+    monkeypatch.delenv("BRIDGE_DOTENV_PARITY_PATH")
     pair = _pair(root, _common(root, {}))
-    # Synthetic pytest paths must not accidentally read the host's live dotenv.
-    synthetic: list[Generation] = []
-    deployed: list[Generation] = []
-    for item in pair:
-        assert item.effective is not None
-        synthetic.append(item._replace(effective=replace(item.effective, common_env_path="/pytest-isolated/hub.env")))
-        deployed.append(item._replace(effective=replace(item.effective, common_env_path="/shared/hub.env")))
-    preflight(HUB_PROFILE, *synthetic, _runner, 5, 0)
     with pytest.raises(RolloutError, match="MISSING_CRITICAL_COMMON_ENV_FLAGS"):
-        preflight(HUB_PROFILE, *deployed, _runner, 5, 0)
+        preflight(HUB_PROFILE, *pair, _runner, 5, 0)
+
+
+def test_optional_default_missing_passes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path.resolve()
+    monkeypatch.setenv("HOME", str(root))
+    monkeypatch.delenv("BRIDGE_DOTENV_PARITY_PATH")
+    preflight(HUB_PROFILE, *_pair(root, _common(root, {})), _runner, 5, 0)
 
 
 def test_extract_names_only_filters_secrets_and_generation_keys() -> None:
@@ -164,21 +167,94 @@ def test_extract_names_only_filters_secrets_and_generation_keys() -> None:
     )
 
 
-def test_file_helper_skips_symlink_missing_and_directory(tmp_path: Path) -> None:
-    dotenv = tmp_path / ".env"
+@pytest.mark.parametrize("source", ["argument", "environment", "default"])
+@pytest.mark.parametrize("kind", ["symlink", "directory", "missing"])
+def test_invalid_parity_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, kind: str) -> None:
+    root = tmp_path.resolve()
+    pair = _pair(root, _common(root, {}))
+    (root / ".dsh").mkdir()
+    path = root / ".dsh" / ".env"
+    if kind == "symlink":
+        target = root / "target.env"
+        target.write_text(DOTENV)
+        path.symlink_to(target)
+    elif kind == "directory":
+        path.mkdir()
+    monkeypatch.setenv("HOME", str(root))
+    if source == "default":
+        monkeypatch.delenv("BRIDGE_DOTENV_PARITY_PATH")
+    else:
+        monkeypatch.setenv("BRIDGE_DOTENV_PARITY_PATH", str(path))
+    if kind == "missing" and source == "default":
+        preflight(HUB_PROFILE, *pair, _runner, 5, 0)
+        return
+    code = "MISSING" if kind == "missing" else "INVALID"
+    with pytest.raises(RolloutError, match=f"STOP: DOTENV_PARITY_SOURCE_{code}"):
+        preflight(HUB_PROFILE, *pair, _runner, 5, 0, dotenv_path=path if source == "argument" else None)
+
+
+@pytest.mark.parametrize("raw", ["", " \t "])
+def test_empty_override_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    root = tmp_path.resolve()
+    pair = _pair(root, _common(root, {}))
+    monkeypatch.setenv("BRIDGE_DOTENV_PARITY_PATH", raw)
+    with pytest.raises(RolloutError, match="STOP: DOTENV_PARITY_SOURCE_INVALID"):
+        preflight(HUB_PROFILE, *pair, _runner, 5, 0)
+
+
+@pytest.mark.parametrize("source", ["argument", "environment"])
+def test_tilde_and_bom_block_missing_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str) -> None:
+    root = tmp_path.resolve()
+    (root / ".env").write_text("\ufeffBRIDGE_MODEL_FALLBACK_ENABLED=true\n")
+    monkeypatch.setenv("HOME", str(root))
+    monkeypatch.setenv("BRIDGE_DOTENV_PARITY_PATH", "  ~/.env  ")
+    assert extract_nonsecret_dotenv_keys("\ufeffBRIDGE_MODEL_FALLBACK_ENABLED=true", profile="hub") == (
+        "BRIDGE_MODEL_FALLBACK_ENABLED",
+    )
+    with pytest.raises(RolloutError, match="MISSING_CRITICAL_COMMON_ENV_FLAGS"):
+        preflight(HUB_PROFILE, *_pair(root, _common(root, {})), _runner, 5, 0,
+                  dotenv_path=Path("~/.env") if source == "argument" else None)
+
+
+def test_permission_error_wrapped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path.resolve()
+    pair = _pair(root, _common(root, {}))
+    path = root / ".env"
+    path.write_text(DOTENV)
+
+    def denied(*args: object, **kwargs: object) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr("adapters.bridge_env_io.os.fdopen", denied)
+    with pytest.raises(RolloutError, match="STOP: DOTENV_PARITY_READ_ERROR"):
+        preflight(HUB_PROFILE, *pair, _runner, 5, 0, dotenv_path=path)
+
+
+@pytest.mark.parametrize("color", ["blue", "green"])
+def test_either_side_missing_flag_blocks(tmp_path: Path, color: str) -> None:
+    root = tmp_path.resolve()
+    pair = list(_pair(root, _common(root, FLAGS)))
+    index = 0 if color == "blue" else 1
+    effective = pair[index].effective
+    assert effective is not None
+    pair[index] = pair[index]._replace(effective=replace(
+        effective, merged_env=tuple((key, value) for key, value in effective.merged_env if key not in FLAGS),
+    ))
+    dotenv = root / ".env"
     dotenv.write_text(DOTENV)
-    link = tmp_path / "linked.env"
-    link.symlink_to(dotenv)
-    for path in (link, tmp_path / "missing", tmp_path):
-        report = check_managed_dotenv_file_parity(profile="hub", effective_keys=(), dotenv_path=path)
-        assert report.ok and report.dropped_critical == report.dropped_other == ()
-    dotenv.write_bytes(DOTENV.encode() + b"\xff\nBRIDGE_OTHER=true\n")
-    report = check_managed_dotenv_file_parity(profile="hub", effective_keys=FLAGS, dotenv_path=dotenv)
-    assert report.ok and report.dropped_other == ("BRIDGE_OTHER",)
+    with pytest.raises(RolloutError, match="MISSING_CRITICAL_COMMON_ENV_FLAGS"):
+        preflight(HUB_PROFILE, *pair, _runner, 5, 0, dotenv_path=dotenv)
+
+
+def test_reader_replaces_invalid_utf8(tmp_path: Path) -> None:
+    path = tmp_path / ".env"
+    path.write_bytes(b"\xef\xbb\xbfBRIDGE_OTHER=\xff\n")
+    assert read_dotenv_for_parity(path, required=True) == "BRIDGE_OTHER=\ufffd\n"
 
 
 @pytest.mark.parametrize("key", sorted(CRITICAL_HUB_NONSECRET_FLAGS))
 def test_each_critical_flag_and_ack(key: str) -> None:
+    assert extract_nonsecret_dotenv_keys(f"{key}=1\n", profile="hub") == (key,)
     report = check_common_env_dotenv_parity(profile="hub", dotenv_nonsecret_keys=(key, "BRIDGE_OTHER", key),
                                           effective_keys=())
     assert not report.ok and report.dropped_critical == (key,) and report.dropped_other == ("BRIDGE_OTHER",)

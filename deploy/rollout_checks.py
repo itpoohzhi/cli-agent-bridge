@@ -20,9 +20,11 @@ except ImportError:
     from rollout_model import (  # type: ignore[no-redef]
         Generation, NotReady, RolloutError, ServiceProfile, validate_finite_float,
     )
-from adapters.bridge_env_io import load_effective_bridge_config  # noqa: E402
+from adapters.bridge_env_io import load_effective_bridge_config, read_dotenv_for_parity  # noqa: E402
 from core.bridge_config_domain import EffectiveBridgeConfig  # noqa: E402
-from core.bridge_env_parity import check_managed_dotenv_file_parity, parse_ack_dropped_keys  # noqa: E402
+from core.bridge_env_parity import (  # noqa: E402
+    check_common_env_dotenv_parity, extract_nonsecret_dotenv_keys, parse_ack_dropped_keys,
+)
 from core.bridge_env_schema import BridgeEnvError, BridgeProfileName  # noqa: E402
 from core.subbridge_drain_control import DrainStatusDTO, parse_drain_status  # noqa: E402
 
@@ -126,16 +128,24 @@ def preflight(profile: ServiceProfile, blue: Generation, green: Generation, runn
         except PairInvariantError as exc:
             raise RolloutError(f"STOP: {exc}") from None
         if profile.name == "hub":
-            resolved_dotenv = dotenv_path
-            if resolved_dotenv is None:
-                if "BRIDGE_DOTENV_PARITY_PATH" in os.environ:
-                    raw = os.environ["BRIDGE_DOTENV_PARITY_PATH"]
-                    resolved_dotenv = Path(raw) if raw else None
-                elif not any(p.startswith("pytest-") for p in Path(blue_side.effective.common_env_path or "").parts):
-                    resolved_dotenv = Path.home() / ".dsh" / ".env"
-            if resolved_dotenv is not None:
-                report = check_managed_dotenv_file_parity(
-                    profile="hub", effective_keys=blue_side.effective.env_dict().keys(), dotenv_path=resolved_dotenv,
+            if dotenv_path is not None:
+                target, required = dotenv_path.expanduser(), True
+            elif "BRIDGE_DOTENV_PARITY_PATH" in os.environ:
+                raw = os.environ["BRIDGE_DOTENV_PARITY_PATH"].strip()
+                if not raw:
+                    raise RolloutError("STOP: DOTENV_PARITY_SOURCE_INVALID: BRIDGE_DOTENV_PARITY_PATH must not be empty")
+                target, required = Path(raw).expanduser(), True
+            else:
+                target, required = Path.home() / ".dsh" / ".env", False
+            try:
+                text = read_dotenv_for_parity(target, required=required)
+            except BridgeEnvError as exc:
+                raise RolloutError(f"STOP: {exc}") from None
+            if text is not None:
+                effective_keys = blue_side.effective.env_dict().keys() & green_side.effective.env_dict().keys()
+                report = check_common_env_dotenv_parity(
+                    profile="hub", effective_keys=effective_keys,
+                    dotenv_nonsecret_keys=extract_nonsecret_dotenv_keys(text, profile="hub"),
                     acknowledged_dropped_keys=parse_ack_dropped_keys(os.environ.get("BRIDGE_ENV_PARITY_ACK_DROPPED")),
                 )
                 if not report.ok:
