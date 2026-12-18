@@ -21,6 +21,7 @@ from typing import (
 )
 from core import backend_routing_models as _routing_models
 from core import url_origin_policy as _origin_policy
+from core.adapter_hooks import AdapterHooksMixin
 from core.fleet_model_validation import IMPLEMENTED_METHODS as IMPLEMENTED_METHODS
 from core.backend_params import validate_backend_params
 from core.effort_policy import EFFORT_LEVELS as _RANKED_EFFORT_LEVELS
@@ -716,7 +717,7 @@ class BackendNotSupported(BackendError):
     """Операция не поддерживается бэкендом (например, spawn_session при sessions=none)."""
 
 
-class BackendAdapter(ABC):
+class BackendAdapter(AdapterHooksMixin, ABC):
     uses_resident_identity: bool = False
 
     def resident_identity_config(self) -> tuple[bytes, str, bool] | None:
@@ -759,10 +760,6 @@ class BackendAdapter(ABC):
         """Модели каталога, привязанные к этому бэкенду, в порядке fleet.json."""
         catalog = cast(_routing_models.ModelCatalog, self._catalog_source())
         return _routing_models.catalog_models(catalog, self.id, BackendModel)
-
-    def active_count(self) -> int:
-        """Число ходов в работе (для /health); по умолчанию 0."""
-        return 0
 
     def validate_client_token(self, token: str) -> bool:
         """Проверяет, авторизует ли клиентский токен напрямую на этом бэкенде."""
