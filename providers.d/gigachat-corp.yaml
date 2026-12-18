@@ -47,7 +47,17 @@ models_overrides:
     # safe_input_tokens=393216 берётся из limits.json:
     # предоставленная закрытая схема не допускает это поле в overrides.
     max_tokens: 65536
-    input: [text]
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png, image/jpeg]
+        efforts_proven: ['off', low, medium, high]
+        verified_at: '2026-12-18'
   gigachat-4-708b-a41-openai:
     upstream_model: GigaChat-4-708B-A41B
     name: GigaChat 4 708B A41B (Corp OpenAI API)
@@ -55,7 +65,17 @@ models_overrides:
     default_effort: high
     context_window: 524288
     max_tokens: 65536
-    input: [text]
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: passthrough-image-url
+      proof:
+        method: passthrough-image-url
+        impl_version: 1
+        formats: [image/png, image/jpeg]
+        efforts_proven: ['off', low, medium, high]
+        verified_at: '2026-12-18'
 params:
   effort_field: reasoning_effort
   adaptive_whitelist: [reasoning_effort, temperature, top_p]

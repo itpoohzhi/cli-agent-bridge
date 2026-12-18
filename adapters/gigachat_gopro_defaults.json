@@ -32,6 +32,14 @@
   "session_anchor": "first_user",
   "poc_prompt_chars": 71790,
   "poc_prompt_tokens": 24820,
+  "allowed_image_mimes": [
+    "image/png",
+    "image/jpeg"
+  ],
+  "max_images_per_request": 16,
+  "max_image_bytes": 5242880,
+  "max_total_image_bytes": 10485760,
+  "image_budget_chars": 4096,
   "ca_file_fallbacks": [
     "/opt/homebrew/etc/ca-certificates/cert.pem",
     "/usr/local/etc/ca-certificates/cert.pem"

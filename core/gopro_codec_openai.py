@@ -9,6 +9,11 @@ from http import HTTPStatus
 from typing import cast
 
 from core.gopro_codec_history import GoProRequestError
+from core.gopro_codec_images import (
+    ImageBudget,
+    normalize_image_url_block,
+    strip_image_urls_for_budget,
+)
 from core.gopro_limits import GoProLimits
 from core.gopro_shared import thinking_disabled_effort
 
@@ -71,40 +76,57 @@ def _guard_prompt_chars(
     """Применяет ту же PoC-калибровку бюджета, что кодек GoPro v2."""
     if safe_input_tokens <= int():
         raise ValueError("safe_input_tokens должен быть > 0")
-    measured: dict[str, object] = {"messages": messages}
+    stripped, image_count = strip_image_urls_for_budget(messages)
+    measured: dict[str, object] = {"messages": stripped}
     if tools is not None:
         measured["tools"] = tools
-    chars = len(_serialize(measured).decode("utf-8"))
+    chars = len(_serialize(measured).decode("utf-8")) + image_count * limits.image_budget_chars
     if chars > safe_input_tokens * limits.poc_prompt_chars // limits.poc_prompt_tokens:
         raise GoProRequestError(HTTPStatus.BAD_REQUEST, "messages: превышен бюджет", code="context_length_exceeded")
 
 
-def _content(value: object, role: str) -> None:
-    """Допускает только текстовый ввод; null разрешён для assistant/tool."""
+def _content(
+    value: object, role: str, limits: GoProLimits, budget: ImageBudget,
+) -> object:
+    """Допускает текст и проверенные image_url; null разрешён для assistant/tool."""
     if isinstance(value, str) or (value is None and role in ("assistant", "tool")):
-        return
+        return value
     if not isinstance(value, list):
         raise _invalid("messages.content")
+    normalized: list[dict[str, object]] = []
     for item in cast("list[object]", value):
         block = _mapping(item, "messages.content")
-        if block.get("type") != "text" or not isinstance(block.get("text"), str):
+        block_type = block.get("type")
+        if block_type == "text":
+            text = block.get("text")
+            if not isinstance(text, str):
+                raise _invalid("messages.content")
+            normalized.append({"type": "text", "text": text})
+        elif block_type == "image_url":
+            normalized.append(normalize_image_url_block(block, role, limits, budget))
+        else:
             raise _invalid("messages.content")
+    return normalized
 
 
-def _messages(raw: object) -> list[dict[str, object]]:
-    """Сохраняет стандартные сообщения без преобразования GoPro v2."""
+def _messages(raw: object, limits: GoProLimits) -> list[dict[str, object]]:
+    """Сохраняет стандартные сообщения и нормализует content по allowlist."""
     if not isinstance(raw, list) or not raw:
         raise _invalid("messages")
+    budget = ImageBudget()
     messages: list[dict[str, object]] = []
     for item in cast("list[object]", raw):
         message = _mapping(item, "messages")
         role = message.get("role")
         if not isinstance(role, str) or role not in ("system", "developer", "user", "assistant", "tool"):
             raise _invalid("messages.role")
-        _content(message.get("content"), role)
-        messages.append({k: v for k, v in message.items() if k in (
+        normalized_content = _content(message.get("content"), role, limits, budget)
+        entry = {k: v for k, v in message.items() if k in (
             "role", "content", "tool_calls", "tool_call_id", "name", "reasoning_content", "reasoning",
-        )})
+        )}
+        if "content" in entry:
+            entry["content"] = normalized_content
+        messages.append(entry)
     return messages
 
 
@@ -214,7 +236,7 @@ def build_gopro_openai_request(
 ) -> bytes:
     """Собирает стандартный OpenAI SSE-запрос с бюджетами из SSOT."""
     model = _text(upstream_model, "upstream_model")
-    messages = _messages(openai_body.get("messages"))
+    messages = _messages(openai_body.get("messages"), limits)
     tools = _tools(openai_body)
     request: dict[str, object] = {
         "model": model, "messages": messages, "stream": True,
