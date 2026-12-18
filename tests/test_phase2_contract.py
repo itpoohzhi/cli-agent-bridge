@@ -18,13 +18,10 @@ import pytest
 
 from adapters.agy_adapter import AgyBackendAdapter
 from adapters.agy_config import AgyConfigResolver, classify_agy_identifier
-from adapters.agy_state import (
-    FORBIDDEN_LEGACY_AGY_MODULES, STATE_OWNER_POSITIONS, AgyAdapterState,
-    NamespaceLock, NamespaceLockError,
-)
+from adapters.agy_state import FORBIDDEN_LEGACY_AGY_MODULES, STATE_OWNER_POSITIONS, AgyAdapterState, NamespaceLock, NamespaceLockError
 from core.adapter_hooks import HealthDetails, LifecycleDescriptor, LifecycleOwnership, LifecyclePhase
 from core.backend_adapter import AdapterRegistry, BackendAdapter
-from core.engine_profile import HubProfile, SingleAdapterProfile, build_hub_profile
+from core.engine_profile import HUB_ADAPTER_HEADER_ALLOWLIST, HubProfile, build_hub_profile, build_single_adapter_profile
 from core.engine_runtime import BridgeByteBudget, EngineHTTPServer, EngineRuntime
 from core.hub_shutdown_hooks import execute_lifecycle_descriptors
 from core.lifecycle import HubLifecycleManager
@@ -46,6 +43,7 @@ def adapter(tmp_path: Path):
     finally:
         instance.shutdown()
 def test_manifest_and_defaults(manifest: dict, tmp_path: Path) -> None:
+    assert HubProfile().agy_in_process_enabled is False
     assert manifest["schema_version"] == "phase2-manifest/1"
     assert manifest["golden_agy_wire_snapshot"]["source_commit"] == manifest["implementation_base_commit"]
     assert manifest["state_owner_positions"] == dict(STATE_OWNER_POSITIONS)
@@ -71,8 +69,15 @@ def test_adapter_hooks_and_startup_rollback(adapter: AgyBackendAdapter, tmp_path
     assert adapter.response_headers().as_pairs() == ()
     assert [d.name for d in adapter.lifecycle_descriptors()] == ["begin_drain", "shutdown"]
     assert adapter.begin_drain().draining and not adapter.health_details().ready
-    broken = AgyBackendAdapter(release_root=tmp_path, namespace_dir=tmp_path / "broken", env={},
-                               startup_hook=Mock(side_effect=RuntimeError("injected")))
+    second = AgyBackendAdapter(release_root=tmp_path, namespace_dir=tmp_path / "ns", env={})
+    try:
+        result = second.startup()
+        assert result.ok is False and result.reason == "namespace_locked"
+        adapter.shutdown()
+        assert second.startup().ok is True
+    finally:
+        second.shutdown()
+    broken = AgyBackendAdapter(release_root=tmp_path, namespace_dir=tmp_path / "broken", env={}, startup_hook=Mock(side_effect=RuntimeError("injected")))
     try:
         assert not broken.startup().ok
         lock = NamespaceLock(tmp_path / "broken")
@@ -95,7 +100,11 @@ def test_auth_matrix_and_child_secrets(adapter: AgyBackendAdapter, tmp_path: Pat
     assert AgyConfigResolver(tmp_path, {}).scrubbed_child_env(env) == {"BRIDGE_AGY_IN_PROCESS_ENABLED": "true"}
 @pytest.mark.parametrize("peer,allowed", [("::ffff:127.0.0.1", True), ("::ffff:10.0.0.1", False)])
 def test_header_security(adapter: AgyBackendAdapter, peer: str, allowed: bool) -> None:
-    profile = SingleAdapterProfile(adapter_kind="agy")
+    assert HUB_ADAPTER_HEADER_ALLOWLIST == frozenset()
+    result = filter_adapter_headers(build_hub_profile({}), "127.0.0.1", [("x-agy-request-id", "1")])
+    assert result.dropped_batch is True and result.drop_reason == "not_in_allowlist"
+    profile = build_single_adapter_profile("agy")
+    assert filter_adapter_headers(profile, "127.0.0.1", [(f"x-agy-h{i}", "v") for i in range(17)]).drop_reason == "header_count_exceeded"
     safe = (("X-Agy-Tool-Cap", "2"),)
     assert bool(filter_adapter_headers(profile, peer, safe).headers) is allowed
     assert filter_adapter_headers(HubProfile(), peer, safe).dropped_batch
@@ -106,8 +115,7 @@ def test_header_security(adapter: AgyBackendAdapter, peer: str, allowed: bool) -
         result = filter_adapter_headers(profile, peer, batch)
         assert result.dropped_batch and result.headers == ()
     runtime = EngineRuntime.for_single_adapter(adapter, env={})
-    headers = runtime.collect_response_headers(peer_host=peer, draining=True, retry_after_s=5,
-                                               adapter_headers=(("Retry-After", "evil"),))
+    headers = runtime.collect_response_headers(peer_host=peer, draining=True, retry_after_s=5, adapter_headers=(("Retry-After", "evil"),))
     assert dict(headers) == {"X-Bridge-Draining": "true", "Retry-After": "5"}
     assert len(headers) == len({name.lower() for name, _ in headers})
 def test_config_domains_reload(tmp_path: Path) -> None:
@@ -115,8 +123,7 @@ def test_config_domains_reload(tmp_path: Path) -> None:
     agy.write_text('{"max_concurrent":7}')
     hub.write_text('{"max_concurrent":99,"tool_call_cap_cutoff_enabled":false}')
     p12.write_text('{"tool_call_cap_cutoff_enabled":true}')
-    resolver = AgyConfigResolver(tmp_path, {"AGY_BRIDGE_DYNAMIC_CONFIG_PATH": str(agy),
-        "BRIDGE_DYNAMIC_CONFIG_PATH": str(hub), "BRIDGE_DYNAMIC_FLAGS_PATH": str(p12)})
+    resolver = AgyConfigResolver(tmp_path, {"AGY_BRIDGE_DYNAMIC_CONFIG_PATH": str(agy), "BRIDGE_DYNAMIC_CONFIG_PATH": str(hub), "BRIDGE_DYNAMIC_FLAGS_PATH": str(p12)})
     assert resolver.snapshot().max_concurrent == 7 and resolver.snapshot().tool_call_cap_cutoff_enabled
     for path in (agy, p12):
         previous, raw = resolver.snapshot(), path.read_text()
@@ -188,8 +195,7 @@ b = on.resolve_in_process_agy_adapter()
 assert isinstance(b, AgyBackendAdapter) and b.startup().ok
 b.shutdown()
 '''
-    result = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv.pop(1));" + script,
-                             str(ROOT), str(tmp_path)], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv.pop(1));" + script, str(ROOT), str(tmp_path)], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stderr
     assert not build_hub_profile({}).agy_in_process_enabled
 def test_lifecycle_race_budget_and_recovery(tmp_path: Path) -> None:
@@ -212,9 +218,13 @@ def test_lifecycle_race_budget_and_recovery(tmp_path: Path) -> None:
         futures = [pool.submit(contend, i) for i in range(8)]
         start.wait(timeout=10)
         assert manager.begin_drain_gate() == (True, 0)
+        assert manager._replenishment_blocked is True
+        assert manager.replenishment_allowed() is False and manager.try_admit() is False
         drained.set()
         post_drain_admissions = sum(f.result(timeout=10) for f in futures)
     assert post_drain_admissions == 0 and not manager.replenishment_allowed()
+    manager.reset()
+    assert manager._replenishment_blocked is False
     with pytest.raises(RolloutError, match="phase C"):
         decide_recovery("C")
     budget = BridgeByteBudget(536870912)
@@ -231,8 +241,7 @@ def test_observability_versions_and_access_order(tmp_path: Path, monkeypatch: py
     monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(config))
     monkeypatch.setattr("core.observability_endpoint._FLAG_CACHE", DynamicJsonBoolCache())
     config.write_text('{"BRIDGE_LOOPBACK_OBSERVABILITY_ENABLED":false}')
-    handler = SimpleNamespace(client_address=("10.0.0.1", 1), headers={}, server=SimpleNamespace(),
-                              path="/v1/observability?schema_version=unknown", _send=Mock())
+    handler = SimpleNamespace(client_address=("10.0.0.1", 1), headers={}, server=SimpleNamespace(), path="/v1/observability?schema_version=unknown", _send=Mock())
     seam, limiter = SimpleNamespace(snapshot_counts=lambda: {}), ObservabilityRateLimiter(rate_per_s=0, burst=1)
     def status() -> int:
         serve_observability_get(handler, seam, config, limiter)
@@ -244,8 +253,7 @@ def test_observability_versions_and_access_order(tmp_path: Path, monkeypatch: py
     assert limiter.allow(0) and status() == 429
     limiter = ObservabilityRateLimiter(rate_per_s=0, burst=1)
     assert status() == 406
-    for version, keys in (("", {"schema_version", "service", "admission", "p12_pgid", "p13_rotation"}),
-                          ("2", {"schema_version", "service", "admission", "p12_pgid", "p13_rotation", "adapters"})):
+    for version, keys in (("", {"schema_version", "service", "admission", "p12_pgid", "p13_rotation"}), ("2", {"schema_version", "service", "admission", "p12_pgid", "p13_rotation", "adapters"})):
         handler.path = "/v1/observability" + (f"?schema_version={version}" if version else "")
         health = HealthDetails(fields={"token": "SENTINEL", "safe": 7, "detail": "/private/SENTINEL"})
         serve_observability_get(handler, seam, config, ObservabilityRateLimiter(), adapters={"agy": health})
@@ -263,8 +271,7 @@ def test_golden_wire_parity(adapter: AgyBackendAdapter, manifest: dict) -> None:
         return dict(ok=True, draining=runtime.is_draining, active=0, active_http_turns=0, active_procs=0,
                     drain_completed=runtime.is_draining, state="DRAINING" if runtime.is_draining else "READY",
                     **({"started": True} if start else {}))
-    handler = runtime.build_single_adapter_handler(drain_payload_fn=drain, is_draining_fn=lambda: runtime.is_draining,
-        health_payload_fn=lambda _: dict(adapter.health_details().fields),
+    handler = runtime.build_single_adapter_handler(drain_payload_fn=drain, is_draining_fn=lambda: runtime.is_draining, health_payload_fn=lambda _: dict(adapter.health_details().fields),
         models_payload_fn=lambda: dict(object="list", data=[], images=False, image_fallback={}),
         chat_handler_fn=Mock(side_effect=AssertionError("no live turns")))
     differences = []
@@ -279,8 +286,7 @@ def test_golden_wire_parity(adapter: AgyBackendAdapter, manifest: dict) -> None:
                     conn.request(method, path, body="{" if "invalid-json" in label else "{}", headers=auth)
                     response = conn.getresponse()
                     body, headers = json.loads(response.read()), dict(response.getheaders())
-                actual = dict(status=response.status, header_names=sorted(headers), body_type=type(body).__name__,
-                              body_keys=sorted(body), body_value_types={k: type(v).__name__ for k, v in body.items()})
+                actual = dict(status=response.status, header_names=sorted(headers), body_type=type(body).__name__, body_keys=sorted(body), body_value_types={k: type(v).__name__ for k, v in body.items()})
                 for key, value in actual.items():
                     if value != expected[key]:
                         differences.append((label, key, value, expected[key]))
