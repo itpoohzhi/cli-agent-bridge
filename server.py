@@ -6527,6 +6527,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             draining = _shutting_down or (
                 _is_drain_enabled() and LIFECYCLE.is_draining()
             )
+            hdrs = ENGINE_RUNTIME.health_headers(draining=draining)
             self._send(
                 200,
                 {
@@ -6538,7 +6539,11 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
                     "tool_emulation": True,
                     "uptime_s": int(time.time() - _started),
                 },
-                extra_headers=ENGINE_RUNTIME.health_headers(draining=draining),
+                extra_headers={
+                    "X-Bridge-Git-Head-Sha": hdrs["X-Bridge-Git-Head-Sha"],
+                    "X-Bridge-Boot-Ts": hdrs["X-Bridge-Boot-Ts"],
+                    **({"X-Bridge-Draining": hdrs["X-Bridge-Draining"]} if "X-Bridge-Draining" in hdrs else {}),
+                },
             )
             return
         if self._handle_models_get():
