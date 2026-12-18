@@ -171,7 +171,7 @@ class TestServerTelemetry(BridgeCase):
 
     def test_resolve_backend_topology(self):
         self.assertEqual(server._resolve_backend_topology("agy", "passthrough"), (":9887", ":10820 (xray SOCKS5)"))
-        self.assertEqual(server._resolve_backend_topology("claude-p", "passthrough")[0], ":9881")
+        self.assertEqual(server._resolve_backend_topology("claude-p", "passthrough")[0], "stdio:claude-p")
         self.assertEqual(server._resolve_backend_topology("some-cli", "cli"), ("cli:some-cli", "direct"))
         os.environ["BRIDGE_TELEMETRY_BACKEND_TOPOLOGY_JSON"] = json.dumps({"agy": [":1", "direct"], "bad": "x"})
         try:

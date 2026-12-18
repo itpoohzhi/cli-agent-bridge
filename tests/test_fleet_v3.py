@@ -95,7 +95,7 @@ class TestLiveFleetV3(unittest.TestCase):
 
     def test_local_http_bridges_are_registered_as_passthrough(self):
         catalog = server._build_catalog(raw_v3())
-        for name, port in (("agy", 9887), ("opencode-zen", 9883), ("claude-p-bridge-http", 9881)):
+        for name, port in (("agy", 9887), ("opencode-zen", 9883)):
             backend = catalog["backends"][name]
             self.assertEqual(backend["kind"], "passthrough", name)
             self.assertEqual(backend["base_url"], "http://127.0.0.1:%d/v1" % port, name)

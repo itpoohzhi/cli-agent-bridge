@@ -225,19 +225,17 @@ def test_standard_haiku_stays_on_opencode_go_claude(monkeypatch: pytest.MonkeyPa
 
 
 def _assert_reserve_contract(fleet: dict[str, Any]) -> None:
-    backend = fleet["backends"][BRIDGE]
-    assert backend["kind"] == "passthrough" and backend["owned_by"] == "claude-p-bridge"
-    assert backend["base_url"] == "http://127.0.0.1:9881/v1"
-    assert backend["api_key_env"] == "CLAUDE_P_BRIDGE_KEY"
+    assert BRIDGE not in fleet["backends"]
+    primary = fleet["backends"]["claude-p"]
+    assert primary["kind"] == "stdio_resident" and primary["owned_by"] == "claude-p-bridge"
     models = {m["id"]: m for m in fleet["models"]}
-    sonnet, haiku = models[SONNET], models[HAIKU]
-    assert sonnet["backend"] == "claude-p" and haiku["backend"] == "claude-p"
-    for model, digest in ((sonnet, SONNET_HASH), (haiku, HAIKU_HASH)):
+    checks = ((SONNET, "agy", 20, SONNET_HASH), ("claude-opus-5-5", "agy", 20, SONNET_HASH), (HAIKU, "opencode-go-claude", 15, HAIKU_HASH))
+    for mid, reserve, prio, digest in checks:
+        model = models[mid]
+        assert model["backend"] == "claude-p" and model["routing"]["catalog_hash"] == digest
         routes = {r["backend"]: r for r in model["routing"]["routes"]}
-        assert (routes[BRIDGE]["weight"], routes[BRIDGE]["priority"]) == (0, 15)
-        assert model["routing"]["catalog_hash"] == digest
-    sonnet_routes = {r["backend"]: r for r in sonnet["routing"]["routes"]}
-    assert sonnet_routes[BRIDGE]["priority"] < sonnet_routes["agy"]["priority"]
+        assert BRIDGE not in routes and (routes["claude-p"]["weight"], routes["claude-p"]["priority"]) == (100, 10)
+        assert (routes[reserve]["weight"], routes[reserve]["priority"]) == (0, prio)
 
 
 def test_catalog_contract_fleet_reserve_and_owners() -> None:
@@ -257,17 +255,19 @@ def test_effective_dynamic_weights_keep_bridge_reserve() -> None:
     sonnet = next(m for m in fleet["models"] if m["id"] == SONNET)
     doc = validate_weights_document({"schema_version": 1, "providers": {}, "models": {SONNET: {"claude-p": 100}}})
     eff = apply_weight_overrides(SONNET, sonnet["routing"], doc)
-    assert {r["backend"]: r["weight"] for r in eff["routes"]} == {"claude-p": 100, BRIDGE: 0, "agy": 0}
-    assert eff["catalog_hash"] == "a3f47ee2ec963cf44b9c4d559858c2e78b28961ee375ddbc07faabf7e9e7402d"
+    assert {r["backend"]: r["weight"] for r in eff["routes"]} == {"claude-p": 100, "agy": 0}
+    assert eff["catalog_hash"] == SONNET_HASH
     order = list(route_order(SONNET, {"routing": eff}, "sonnet-bridge-seed", None, parse_routes({"routing": eff})))
-    assert order == ["claude-p", BRIDGE, "agy"]
+    assert order == ["claude-p", "agy"]
 
 
 def test_zero_canon_claude_route_unchanged(tmp_path: Path) -> None:
     from core.stdio_resident.zero_canon_router import decide_zero_canon_route
     env = {"HUB_ZERO_CANON_ROUTING_ENABLED": "true", "BRIDGE_DYNAMIC_CONFIG_PATH": str(tmp_path / "absent.json")}
     zc = decide_zero_canon_route("Zero-Canon", "claude-stream-json", environ=env, backend_id="claude-p")
-    assert zc.kind == "bridge" and zc.base_url == "http://127.0.0.1:9881/v1"
+    assert zc.kind == "ephemeral" and zc.is_ephemeral and zc.base_url == ""
+    with pytest.raises(ValueError, match="retired_claude_bridge_port_9881"):
+        decide_zero_canon_route("Zero-Canon", "claude-stream-json", environ={**env, "HUB_ZERO_CANON_CLAUDE_BRIDGE_URL": "http://127.0.0.1:9881/v1"}, backend_id="claude-p")
 
 
 def _precommit_handler(logs: list[str] | None) -> SimpleNamespace:

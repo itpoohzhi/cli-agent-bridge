@@ -1,4 +1,5 @@
 """Опциональный GigaRC-роутер Zero-Canon и изоляция эфемерного слота."""
+# pyright: reportExplicitAny=false, reportAny=false
 
 from __future__ import annotations
 
@@ -7,53 +8,40 @@ import os
 import shutil
 import tempfile
 import urllib.request
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, final
+from urllib.parse import urlparse
 
 from core.runtime_env import env_bool, env_first
-from core.session_plane.zc_env_guard import (
-    allocate_zc_slot_home,
-    is_zero_canon_keyed_resident_enabled,
-)
+from core.session_plane.zc_env_guard import allocate_zc_slot_home, is_zero_canon_keyed_resident_enabled
 from core.stdio_resident.bridge_proxy_payload import BridgeProxyOptions as BridgeProxyOptions
 from core.stdio_resident.proxy_policy import (
-    NoRedirectHandler as _NoRedirectHandler,  # noqa: F401
     ensure_loopback_url as _validate_loopback_bridge_url,
     resolve_proxy_timeout_s as _resolve_proxy_timeout_s,
 )
 from core.stdio_resident.routed_turn_result import (
-    ProxyBridgeOptions,
-    RoutedExecOptions,
-    RoutedTurnResult,
-    build_routed_turn_error as _build_routed_turn_error,  # noqa: F401
+    ProxyBridgeOptions, RoutedExecOptions, RoutedTurnResult,
     execute_routed_turn_result as _execute_routed_turn_result_impl,
     proxy_zero_canon_bridge_turn_result as _proxy_result_impl,
 )
 from core.stdio_resident.turn_error_sse import (
-    DONE_FRAME as DONE_FRAME,
-    ResidentTurnError as ResidentTurnError,
-    TurnErrorResponse as TurnErrorResponse,
-    build_turn_error as build_turn_error,
+    DONE_FRAME as DONE_FRAME, ResidentTurnError as ResidentTurnError,
+    TurnErrorResponse as TurnErrorResponse, build_turn_error as build_turn_error,
 )
 from core.subbridge_zero_canon import (
-    HUB_ZERO_CANON_ROUTING_FLAG,
-    REVIEW_PROFILE_HEADER as REVIEW_PROFILE_HEADER,
-    ZERO_CANON_PROFILE as ZERO_CANON_PROFILE,
-    is_zero_canon_profile,
+    HUB_ZERO_CANON_ROUTING_FLAG, REVIEW_PROFILE_HEADER as REVIEW_PROFILE_HEADER,
+    ZERO_CANON_PROFILE as ZERO_CANON_PROFILE, is_zero_canon_profile,
 )
 from core.zc_static_cwd_and_source import (
-    CODEX_BACKEND_IDS as CODEX_BACKEND_IDS,
-    CODEX_PROTOCOLS as CODEX_PROTOCOLS,
-    is_muse_driver,
-    resolve_zero_canon_cwd,
+    CODEX_BACKEND_IDS as CODEX_BACKEND_IDS, CODEX_PROTOCOLS as CODEX_PROTOCOLS,
+    is_muse_driver, resolve_zero_canon_cwd,
 )
 from core.zero_canon_fs import read_gigarc_bool, resolve_hub_dynamic_config
 
 CLAUDE_BRIDGE_URL_ENV = "HUB_ZERO_CANON_CLAUDE_BRIDGE_URL"
-DEFAULT_CLAUDE_BRIDGE_URL = "http://127.0.0.1:9881/v1"
 CLAUDE_PROTOCOLS = frozenset({"claude-stream-json", "claude_stream_json"})
 CLAUDE_BACKEND_IDS = frozenset({"claude", "claude-p", "claude_p"})
 KIND_RESIDENT, KIND_BRIDGE, KIND_EPHEMERAL = "resident", "bridge", "ephemeral"
@@ -74,19 +62,32 @@ def decide_muse_transport(
     """Транспорт Muse (VER-009): `output_schema` — только `exec`, никогда MSP; сокет с ошибкой пробы
     (включая `MUSE_SOCKET_HANDSHAKE_UNSUPPORTED`) недоступен — при флаге warm stdio, иначе legacy.
     """
+    _ = probe_error_code
     if output_schema:
         return MUSE_TRANSPORT_EXEC
-    env = os.environ if environ is None else environ
-    return MUSE_TRANSPORT_WARM if env_bool(env, (WARM_MSP_STDIO_FLAG,), False) else MUSE_TRANSPORT_LEGACY
+    return MUSE_TRANSPORT_WARM if env_bool(os.environ if environ is None else environ, (WARM_MSP_STDIO_FLAG,), False) else MUSE_TRANSPORT_LEGACY
 
 
 @dataclass(frozen=True, slots=True)
 class ZeroCanonRoute:
-    """Куда направить ход: резидентный пул, claude-p-bridge или изолированный слот."""
-
+    """Куда направить ход: резидентный пул, loopback-мост или изолированный слот."""
     kind: str
     base_url: str = ""
     is_ephemeral: bool = False
+
+
+def _claude_bridge_route(env: Mapping[str, str]) -> ZeroCanonRoute | None:
+    found = env_first(env, (CLAUDE_BRIDGE_URL_ENV,))
+    if found is None:
+        return None
+    bridge_url = _validate_loopback_bridge_url(found[1])
+    if urlparse(bridge_url).port == 9881:
+        raise ValueError("retired_claude_bridge_port_9881")
+    return ZeroCanonRoute(KIND_BRIDGE, bridge_url)
+
+
+def _keyed_or_ephemeral_route(keyed: bool) -> ZeroCanonRoute:
+    return ZeroCanonRoute(KIND_RESIDENT) if keyed else ZeroCanonRoute(KIND_EPHEMERAL, is_ephemeral=True)
 
 
 def decide_zero_canon_route(
@@ -108,16 +109,16 @@ def decide_zero_canon_route(
     backend_norm = backend_id.strip().lower()
     keyed = not ephemeral_identity and is_zero_canon_keyed_resident_enabled(environ)
     if proto_norm in CODEX_PROTOCOLS or backend_norm in CODEX_BACKEND_IDS:
-        return ZeroCanonRoute(KIND_RESIDENT) if keyed else ZeroCanonRoute(KIND_EPHEMERAL, is_ephemeral=True)
+        return _keyed_or_ephemeral_route(keyed)
     env = os.environ if environ is None else environ
-    is_claude = proto_norm in CLAUDE_PROTOCOLS or backend_norm in CLAUDE_BACKEND_IDS
-    cfg_path = resolve_hub_dynamic_config(env)
-    if is_claude and read_gigarc_bool(HUB_ZERO_CANON_ROUTING_FLAG, cfg_path, environ=env, default=False):
-        found = env_first(env, (CLAUDE_BRIDGE_URL_ENV,))
-        return ZeroCanonRoute(KIND_BRIDGE, found[1] if found else DEFAULT_CLAUDE_BRIDGE_URL)
-    return ZeroCanonRoute(KIND_RESIDENT) if keyed else ZeroCanonRoute(KIND_EPHEMERAL, is_ephemeral=True)
+    if (proto_norm in CLAUDE_PROTOCOLS or backend_norm in CLAUDE_BACKEND_IDS) and read_gigarc_bool(
+        HUB_ZERO_CANON_ROUTING_FLAG, resolve_hub_dynamic_config(env), environ=env, default=False
+    ):
+        return _claude_bridge_route(env) or _keyed_or_ephemeral_route(keyed)
+    return _keyed_or_ephemeral_route(keyed)
 
 
+@final
 class ZeroCanonIsolation:
     """Изолированный корень HOME; `active` — Zero-Canon изоляция без sharing со standard.
 
@@ -198,8 +199,8 @@ def _keyed_zc_root(keyed_slot_id: str) -> str:
 
 @contextmanager
 def zero_canon_isolation(
-    driver: Any, review_profile: str | None, *, keyed_slot_id: str = "", persist: bool = False
-) -> Iterator[ZeroCanonIsolation]:
+    driver: object, review_profile: str | None, *, keyed_slot_id: str = "", persist: bool = False
+) -> Generator[ZeroCanonIsolation]:
     """Создаёт корень `zc-*` (0700); одноразовый — удаляется в `finally`, keyed (`persist`) — живёт со слотом.
 
     Fail-closed: если запрошен Zero-Canon, а драйвер не реализует `build_zero_canon_env`,
@@ -236,7 +237,7 @@ def _proxy_opts(**kw: Any) -> ProxyBridgeOptions:
 def proxy_zero_canon_bridge_turn_result(
     base_url: str, model: str, prompt: str, headers: Mapping[str, str] | None = None, **kwargs: Any,
 ) -> RoutedTurnResult:
-    """Перенаправляет Zero-Canon Claude-ход на локальный `:9881` с сохранением TurnUsage."""
+    """Перенаправляет Zero-Canon Claude-ход на локальный loopback-мост с сохранением TurnUsage."""
     return _proxy_result_impl(base_url, model, prompt, headers, _proxy_opts(**kwargs))
 
 
@@ -293,7 +294,5 @@ def execute_routed_turn(
     headers: Mapping[str, str] | None = None,
 ) -> tuple[str, str]:
     """Legacy-обёртка над `execute_routed_turn_result` (возвращает `(text, reasoning)`)."""
-    res = execute_routed_turn_result(
-        execute_chat, protocol, request, sse_writer, headers=headers
-    )
+    res = execute_routed_turn_result(execute_chat, protocol, request, sse_writer, headers=headers)
     return res.text, res.reasoning

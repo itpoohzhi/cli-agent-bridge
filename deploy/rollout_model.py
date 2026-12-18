@@ -1,14 +1,23 @@
 """Типы blue/green rollout: профиль сервиса, ошибки и разбор plist поколения."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
 import plistlib
 import re
-from collections.abc import Mapping
+import sys
 from typing import NamedTuple, cast
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from adapters.bridge_env_io import load_effective_bridge_config  # noqa: E402
+from core.bridge_config_domain import EffectiveBridgeConfig  # noqa: E402
+from core.bridge_env_schema import BridgeEnvError, BridgeProfileName  # noqa: E402
 
 
 class RolloutError(RuntimeError):
@@ -58,6 +67,7 @@ class Generation(NamedTuple):
     entrypoint: Path | None = None
     writes: tuple[Path, ...] = ()
     env: tuple[tuple[str, str], ...] = ()
+    effective: EffectiveBridgeConfig | None = None
 
 
 def validate_finite_float(value: object, name: str, *, allow_zero: bool) -> float:
@@ -84,23 +94,58 @@ def _resolved(raw: str | None) -> Path:
     return Path(raw).resolve()
 
 
+def _load_effective(profile: ServiceProfile, raw_env: Mapping[str, str]) -> EffectiveBridgeConfig:
+    try:
+        return load_effective_bridge_config(
+            profile=cast(BridgeProfileName, profile.name),
+            generation_env=raw_env,
+        )
+    except BridgeEnvError as exc:
+        raise RolloutError(f"STOP: {exc}") from None
+
+
 def generation(path: Path, profile: ServiceProfile = HUB_PROFILE) -> Generation:
     data = cast(dict[str, object], plistlib.loads(path.read_bytes()))
-    env, args = cast(dict[str, str], data["EnvironmentVariables"]), cast(list[str], data["ProgramArguments"])
+    raw_env = cast(dict[str, str], data["EnvironmentVariables"])
+    args = cast(list[str], data["ProgramArguments"])
     timeout = data["ExitTimeOut"]
     if type(timeout) is not int or timeout <= 0 or not re.fullmatch(r"[\w.-]+", cast(str, data["Label"])):
         raise RolloutError("STOP: invalid generation label or ExitTimeOut")
+    effective: EffectiveBridgeConfig | None = None
+    if "BRIDGE_COMMON_ENV_FILE" in raw_env:
+        effective = _load_effective(profile, raw_env)
+        env = effective.env_dict()
+    else:
+        env = raw_env
     if "BRIDGE_EXIT_TIMEOUT_S" in env and int(env["BRIDGE_EXIT_TIMEOUT_S"]) != timeout:
         raise RolloutError("BRIDGE_EXIT_TIMEOUT_S must match ExitTimeOut")
     if missing := [name for name in profile.required_envs if not env.get(name)]:
         raise RolloutError(f"STOP: generation env is missing {', '.join(missing)}")
     working = _resolved(cast(str, data["WorkingDirectory"]))
-    workspace = _resolved(env.get(profile.workspace_env or "")) if profile.workspace_env else working
-    state = _resolved(env.get(profile.state_env or "")) if profile.state_env else workspace
+    if profile.workspace_env:
+        workspace = _resolved(env.get(profile.workspace_env))
+    elif env.get("BRIDGE_WORKSPACE"):
+        workspace = _resolved(env["BRIDGE_WORKSPACE"])
+    else:
+        workspace = working
+    state = _resolved(env.get(profile.state_env)) if profile.state_env else workspace
     entry = Path(args[1]).resolve()
     release = entry.parents[len(Path(profile.release_subpath).parts)]
     logs = tuple(_resolved(cast(str, data[key])).parent for key in ("StandardOutPath", "StandardErrorPath") if key in data)
-    extra = tuple(_resolved(env[name]) for name in ("AGY_WORKSPACE", "AGY_BRIDGE_CLEAN_HOME") if name in env)
+    extra = [_resolved(env[name]) for name in ("AGY_WORKSPACE", "AGY_BRIDGE_CLEAN_HOME") if env.get(name)]
+    if effective is not None and raw_env.get("BRIDGE_DYNAMIC_CONFIG_PATH"):
+        extra.append(_resolved(raw_env["BRIDGE_DYNAMIC_CONFIG_PATH"]))
     writes = (state, workspace, working, *extra, *logs)
-    return Generation(cast(str, data["Label"]), int(env[profile.port_env]), state, path, release, workspace, timeout,
-                      entry, writes, tuple(sorted(env.items())))
+    return Generation(
+        cast(str, data["Label"]),
+        int(env[profile.port_env]),
+        state,
+        path,
+        release,
+        workspace,
+        timeout,
+        entry,
+        writes,
+        tuple(sorted(env.items())),
+        effective,
+    )

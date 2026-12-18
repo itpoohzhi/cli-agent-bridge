@@ -4,80 +4,24 @@
 <dict>
 	<key>EnvironmentVariables</key>
 	<dict>
-		<key>AGY_BRIDGE_BREAKER_COOLDOWN_S</key>
-		<string>15</string>
-		<key>AGY_BRIDGE_BREAKER_FAILURES</key>
-		<string>8</string>
 		<key>AGY_BRIDGE_CLEAN_HOME</key>
 		<string>@CLEAN_HOME_DIR@</string>
 		<key>AGY_BRIDGE_DYNAMIC_CONFIG_PATH</key>
 		<string>__HOME__/.dsh/bridges/agy-bridge/dynamic_config.json</string>
-		<key>AGY_BRIDGE_MAX_CONCURRENT</key>
-		<string>128</string>
 		<key>AGY_BRIDGE_PORT</key>
 		<string>@BACKEND_PORT@</string>
-		<key>AGY_BRIDGE_QUEUE_TIMEOUT</key>
-		<string>1800</string>
 		<key>AGY_BRIDGE_ROOT</key>
 		<string>@RELEASE_BRIDGE_ROOT@</string>
 		<key>AGY_BRIDGE_WORKSPACE</key>
 		<string>@WORKSPACE_DIR@</string>
-		<key>AGY_CAPABILITY_POLICY_V2</key>
-		<string>1</string>
-		<key>AGY_HTTP_REQUEST_QUEUE_SIZE</key>
-		<string>256</string>
-		<key>AGY_LAUNCHER</key>
-		<string>__HOME__/.config/agy-launch/agy-docker-dispatch.sh</string>
-		<key>AGY_RESIDENT_ENABLED</key>
-		<string>1</string>
-		<key>AGY_RESIDENT_MAX_RSS_MB</key>
-		<string>512</string>
-		<key>AGY_RESIDENT_MAX_SLOTS</key>
-		<string>20</string>
-		<key>AGY_SQLITE_RO_POOL_ENABLED</key>
-		<string>true</string>
 		<key>AGY_WORKSPACE</key>
 		<string>@WORKSPACE_DIR@</string>
-		<key>BRIDGE_AGY_ANTHROPIC_ENABLED</key>
-		<string>false</string>
-		<key>BRIDGE_CANON_HASH_DUAL_RUN</key>
-		<string>1</string>
-		<key>BRIDGE_CANON_HASH_ENFORCE</key>
-		<string>1</string>
-		<key>BRIDGE_CONTRACT_ENFORCE</key>
-		<string>1</string>
-		<key>BRIDGE_CONTRACT_SHADOW</key>
-		<string>1</string>
-		<key>BRIDGE_DEMAND_STANDBY_ENABLED</key>
-		<string>1</string>
-		<key>BRIDGE_DEMAND_STANDBY_GLOBAL_MAX_SLOTS</key>
-		<string>3</string>
-		<key>BRIDGE_DEMAND_STANDBY_MAX_SLOTS_PER_PROFILE</key>
-		<string>1</string>
-		<key>BRIDGE_DEMAND_STANDBY_MAX_TOTAL_RSS_MB</key>
-		<string>1024</string>
-		<key>BRIDGE_DEMAND_STANDBY_REAP_INTERVAL_S</key>
-		<string>5</string>
-		<key>BRIDGE_DEMAND_STANDBY_SLIDING_TTL_S</key>
-		<string>300</string>
-		<key>BRIDGE_DEMAND_STANDBY_WARMUP_TIMEOUT_S</key>
-		<string>30</string>
-		<key>BRIDGE_DRAIN_CLOSE_LISTENER_EARLY_ENABLED</key>
-		<string>true</string>
-		<key>BRIDGE_ERROR_CODE_V2</key>
-		<string>enforce</string>
+		<key>BRIDGE_COMMON_ENV_FILE</key>
+		<string>@COMMON_ENV_FILE@</string>
 		<key>BRIDGE_EXIT_TIMEOUT_S</key>
 		<string>180</string>
-		<key>BRIDGE_REQUEST_ID_V2</key>
-		<string>enforce</string>
-		<key>BRIDGE_STREAM_ADMISSION_CONTRACT_ENABLED</key>
-		<string>1</string>
-		<key>BRIDGE_STREAM_FIRST_EVENT_TIMEOUT_S</key>
-		<string>840</string>
-		<key>BRIDGE_TELEMETRY_BRIDGES</key>
-		<string>1</string>
-		<key>BRIDGE_TIMEOUT_LADDER_ENABLED</key>
-		<string>true</string>
+		<key>BRIDGE_RUNTIME_RECEIPT_PATH</key>
+		<string>@WORKSPACE_DIR@/runtime-receipt.json</string>
 		<key>HOME</key>
 		<string>__HOME__</string>
 		<key>PATH</key>

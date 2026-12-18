@@ -6,13 +6,22 @@ from pathlib import Path
 import re
 import sys
 import time
-from typing import Protocol
+from typing import Protocol, cast
 
 try:  # прямой запуск с `PYTHONPATH=deploy` не видит пакет `deploy`
+    from deploy.generation_invariants import GenerationPairSide, PairInvariantError, validate_generation_pair
     from deploy.rollout_model import Generation, NotReady, RolloutError, ServiceProfile, validate_finite_float
 except ImportError:
-    from rollout_model import Generation, NotReady, RolloutError, ServiceProfile, validate_finite_float  # type: ignore[no-redef]
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # корень репозитория для `core`
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # корень репозитория для `core`/`adapters`
+    from generation_invariants import (  # type: ignore[no-redef]
+        GenerationPairSide, PairInvariantError, validate_generation_pair,
+    )
+    from rollout_model import (  # type: ignore[no-redef]
+        Generation, NotReady, RolloutError, ServiceProfile, validate_finite_float,
+    )
+from adapters.bridge_env_io import load_effective_bridge_config  # noqa: E402
+from core.bridge_config_domain import EffectiveBridgeConfig  # noqa: E402
+from core.bridge_env_schema import BridgeEnvError, BridgeProfileName  # noqa: E402
 from core.subbridge_drain_control import DrainStatusDTO, parse_drain_status  # noqa: E402
 
 Runner = Callable[[Sequence[str], float], str]
@@ -29,7 +38,7 @@ def free_memory_mb(runner: Runner, timeout: float) -> float:
     """Доступная память по `vm_stat`: free + inactive + speculative страницы."""
     output = runner(["vm_stat"], timeout)
     size = re.search(r"page size of (\d+) bytes", output)
-    pages = sum(int(count) for _, count in _PAGES.findall(output))
+    pages = sum(int(match.group(2)) for match in _PAGES.finditer(output))
     if size is None or pages <= 0:
         raise RolloutError("STOP: vm_stat output is not recognized")
     return pages * int(size.group(1)) / (1024 * 1024)
@@ -67,25 +76,68 @@ def overlaps(first: Generation, second: Generation) -> bool:
     return any(a == b or a.is_relative_to(b) or b.is_relative_to(a) for a in first.writes for b in second.writes)
 
 
+def _is_managed(item: Generation) -> bool:
+    if item.effective is not None and item.effective.managed:
+        return True
+    return bool(dict(item.env).get("BRIDGE_COMMON_ENV_FILE", "").strip())
+
+
+def _effective_for(profile: ServiceProfile, item: Generation) -> EffectiveBridgeConfig:
+    if item.effective is not None:
+        return item.effective
+    try:
+        return load_effective_bridge_config(
+            profile=cast(BridgeProfileName, profile.name),
+            generation_env=dict(item.env),
+        )
+    except BridgeEnvError as exc:
+        raise RolloutError(f"STOP: {exc}") from None
+
+
+def _pair_side(profile: ServiceProfile, item: Generation) -> GenerationPairSide:
+    working_dir = item.writes[2] if len(item.writes) >= 3 else item.workspace
+    return GenerationPairSide(
+        label=item.label,
+        profile=cast(BridgeProfileName, profile.name),
+        release=str(item.release),
+        working_dir=str(working_dir),
+        workspace=str(item.workspace),
+        state_dir=str(item.state),
+        writes=tuple(str(path) for path in item.writes),
+        effective=_effective_for(profile, item),
+    )
+
+
 def preflight(profile: ServiceProfile, blue: Generation, green: Generation, runner: Runner, timeout: float,
               min_free_mb: float | None) -> None:
-    """Остановить rollout до любых мутаций, если кандидат небезопасен для строгого профиля."""
+    """Остановить rollout до любых мутаций, если кандидат небезопасен для строгого или управляемого профиля."""
     _ = validate_finite_float(timeout, "preflight timeout", allow_zero=False)
-    if not profile.strict:
+    managed = _is_managed(blue) or _is_managed(green)
+    if not profile.strict and not managed:
         return
-    need = required_memory_mb(dict(green.env), min_free_mb)  # битый/нефинитный порог — STOP до любых мутаций
-    if blue.release == green.release:
-        raise RolloutError("STOP: blue and green share one release")
-    if overlaps(blue, green):
-        raise RolloutError("STOP: blue and green write sets overlap")
-    for item in (blue, green):
-        check_identity(profile, item)
-    for item in (blue, green):
-        top = runner(["git", "-C", str(item.release), "rev-parse", "--show-toplevel"], timeout).strip()
-        if item.entrypoint is None or not item.entrypoint.is_relative_to(item.release):
-            raise RolloutError(f"STOP: entrypoint of {item.label} is outside its release")
-        if not top or Path(top).resolve() != item.release:
-            raise RolloutError(f"STOP: release of {item.label} is not a git worktree root")
+    if managed:
+        blue_side = _pair_side(profile, blue)
+        green_side = _pair_side(profile, green)
+        need = required_memory_mb(green_side.effective.env_dict(), min_free_mb)  # битый/нефинитный порог — STOP до мутаций
+        try:
+            validate_generation_pair(blue_side, green_side)
+        except PairInvariantError as exc:
+            raise RolloutError(f"STOP: {exc}") from None
+    else:
+        need = required_memory_mb(dict(green.env), min_free_mb)  # битый/нефинитный порог — STOP до любых мутаций
+    if profile.strict:
+        if blue.release == green.release:
+            raise RolloutError("STOP: blue and green share one release")
+        if overlaps(blue, green):
+            raise RolloutError("STOP: blue and green write sets overlap")
+        for item in (blue, green):
+            check_identity(profile, item)
+        for item in (blue, green):
+            top = runner(["git", "-C", str(item.release), "rev-parse", "--show-toplevel"], timeout).strip()
+            if item.entrypoint is None or not item.entrypoint.is_relative_to(item.release):
+                raise RolloutError(f"STOP: entrypoint of {item.label} is outside its release")
+            if not top or Path(top).resolve() != item.release:
+                raise RolloutError(f"STOP: release of {item.label} is not a git worktree root")
     if need and (free := free_memory_mb(runner, timeout)) < need:
         raise RolloutError(f"STOP: free memory {free:.0f} MB < required {need:.0f} MB")
 

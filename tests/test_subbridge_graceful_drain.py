@@ -1052,7 +1052,7 @@ def test_launchd_subbridge_plists_declare_exit_timeout_180_matching_drain_config
     paths = sorted((REPO / "deploy" / "launchd").glob("com.user.dsh-*-bridge.plist"))
     assert [p.name for p in paths] == [
         f"com.user.dsh-{n}-bridge.plist"
-        for n in ("agy", "claude-p", "muse", "opencode-zen")
+        for n in ("agy", "opencode-zen")
     ]
     cfg_cls = lifecycle_mod().SubbridgeDrainConfig
     for path in paths:

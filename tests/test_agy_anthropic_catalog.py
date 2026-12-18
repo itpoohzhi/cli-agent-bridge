@@ -154,6 +154,7 @@ def test_catalog_lock_and_fleet_invariants() -> None:
     catalog = _load_json(CATALOG_PATH)
     catalog_providers = catalog["providers"]
     assert catalog_providers["droid"]["enabled"] is False
+    assert "claude-p-bridge-http" not in catalog_providers
     models = catalog["models"]
     for entry in models.values():
         assert isinstance(entry.get("provider"), str)
@@ -162,7 +163,7 @@ def test_catalog_lock_and_fleet_invariants() -> None:
         providers = _entry_providers(models[model_id])
         assert EXPECTED_PROVIDERS <= providers
         enabled = {p for p in providers if catalog_providers[p]["enabled"]}
-        assert enabled == EXPECTED_PROVIDERS | {"claude-p-bridge-http"}
+        assert enabled == EXPECTED_PROVIDERS
     for model_id in GEMINI_MODELS:
         assert models[model_id]["provider"] == "agy"
     fleet_models = _fleet_models()
@@ -170,6 +171,7 @@ def test_catalog_lock_and_fleet_invariants() -> None:
         weights = _route_weights(fleet_models[model_id]["routing"])
         assert EXPECTED_PROVIDERS <= weights.keys()
         assert "droid" not in weights
+        assert "claude-p-bridge-http" not in weights
     per_model = {mid: dict(EXPECTED_WEIGHTS) for mid in CLAUDE_MODELS}
     overrides = WeightsOverrideDoc(1, {}, per_model, None, None)
     for model_id in CLAUDE_MODELS:
@@ -177,7 +179,7 @@ def test_catalog_lock_and_fleet_invariants() -> None:
             model_id, fleet_models[model_id]["routing"], overrides
         )
         assert resolved["legacy_backend"] == "claude-p"
-        assert _route_weights(resolved) == {**EXPECTED_WEIGHTS, "claude-p-bridge-http": 0}
+        assert _route_weights(resolved) == EXPECTED_WEIGHTS
     for model_id in GEMINI_MODELS:
         model = fleet_models[model_id]
         assert model.get("backend") == "agy"

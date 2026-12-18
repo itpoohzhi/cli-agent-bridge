@@ -1,13 +1,12 @@
 {
-  "compiled_at": "2026-12-17T14:54:42+0300",
+  "compiled_at": "2026-12-18T00:21:44+0300",
   "compiler_version": 1,
-  "fleet_sha256": "9901ece795e6d6fa907bbe196849c22a066037d50a639d86a020afa959cb0afa",
+  "fleet_sha256": "e0a948e79f62f5ad8cf78ef4cba532ddcb8fe9147108a510e56c6ff8226757c9",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
       "_fleet.yaml": "2058c418582a22429bb1a61e29f0c5c6c16c307534d27ddcc4edeeb6804517b9",
       "agy.yaml": "d8b51338c54dc784407138c3565c32bc5f95767db73539b3fcc3d2638ecc475d",
-      "claude-p-bridge-http.yaml": "6f3bf33fffcb0ad12807103d54767bebff6acde08edcb5b08f093cf076c5ea05",
       "claude-p.yaml": "2750b4b51e153a3d87049a08299388a48f781da630096cd08a5b1219e4d0164a",
       "cloudru.yaml": "81fc64c0f71362d4ccb08a453e59e8b9ebe0d5880226958e2b936f7e85ec6ab5",
       "codex.yaml": "2515ee707cc3595919f48c197614142f3db30d8bae2dc9c255e2ebb06b9d76dd",
@@ -37,7 +36,7 @@
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "8c68181bb10fc03e8385064a1d99bca67a805ccacac8da5cf9ed96ed0416926e"
+    "manifests_sha256": "c16cf89df34e28b47e6d08dc707506a67483e70f85c2c4d41dfb8270586938fb"
   },
   "models": {
     "beam-free": {
@@ -67,9 +66,6 @@
     "claude-haiku-5-5": {
       "alternates": [
         {
-          "provider": "claude-p-bridge-http"
-        },
-        {
           "provider": "opencode-go-claude"
         }
       ],
@@ -87,9 +83,6 @@
       "alternates": [
         {
           "provider": "agy"
-        },
-        {
-          "provider": "claude-p-bridge-http"
         }
       ],
       "efforts_proven": [],
@@ -106,9 +99,6 @@
       "alternates": [
         {
           "provider": "agy"
-        },
-        {
-          "provider": "claude-p-bridge-http"
         },
         {
           "provider": "droid"
@@ -847,22 +837,6 @@
       "bridge": true,
       "enabled": true,
       "kind": "stdio_resident",
-      "max_concurrent": 20,
-      "quota_group": "anthropic-claude",
-      "timeout_s": 180
-    },
-    "claude-p-bridge-http": {
-      "allow_base_url": [
-        {
-          "host": "127.0.0.1",
-          "path_prefix": "/v1",
-          "port": 9881,
-          "scheme": "http"
-        }
-      ],
-      "bridge": true,
-      "enabled": true,
-      "kind": "passthrough",
       "max_concurrent": 20,
       "quota_group": "anthropic-claude",
       "timeout_s": 180

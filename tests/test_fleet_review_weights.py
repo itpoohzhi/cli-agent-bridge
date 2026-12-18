@@ -14,7 +14,7 @@ from core.transport_routing import RouteDraw, route_order
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_WEIGHTS: dict[str, dict[str, int]] = {
     "deepseek-v4.1-flash": {"neuralwatt": 0, "opencode-go": 100},
-    "claude-sonnet-5-5": {"agy": 0, "claude-p": 100, "claude-p-bridge-http": 0},
+    "claude-sonnet-5-5": {"agy": 0, "claude-p": 100},
 }
 SEEDS = tuple(f"review-seed-{index}" for index in range(64))
 
