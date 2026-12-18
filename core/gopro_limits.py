@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import cast
+from typing import TypedDict, cast
 from core.url_origin_policy import host_matches_allowlist, remote_https_origin_valid
 
 __all__ = ["GoProLimits", "load_gopro_limits"]
@@ -54,6 +54,10 @@ class GoProLimits:
     session_digest_hex_len: int
     poc_prompt_chars: int
     poc_prompt_tokens: int
+    max_images_per_request: int
+    max_image_bytes: int
+    max_total_image_bytes: int
+    image_budget_chars: int
     connect_timeout_s: float
     token_timeout_s: float
     token_backoff_base_s: float
@@ -62,6 +66,7 @@ class GoProLimits:
     retry_after_s: float
     safety_cap_s: float
     refresh_margin_s: float
+    allowed_image_mimes: tuple[str, ...]
     ca_file_fallbacks: tuple[str, ...]
 
 
@@ -119,6 +124,92 @@ def _text_tuple(config: Mapping[str, object], key: str) -> tuple[str, ...]:
     return tuple(items)
 
 
+def _nonempty_text_tuple(config: Mapping[str, object], key: str) -> tuple[str, ...]:
+    """Читает обязательный непустой список строк в нижнем регистре (MIME из SSOT)."""
+    items = _text_tuple(config, key)
+    if not items:
+        raise ValueError(f"gopro_limits: {key!r} должен быть непустым списком строк")
+    return tuple(item.lower() for item in items)
+
+
+class _TextFields(TypedDict):
+    token_path: str
+    chat_path: str
+    openai_chat_path: str
+    models_path: str
+    env_file_env: str
+    default_env_file: str
+    profile_env: str
+    default_profile: str
+    ca_file_env: str
+    user_agent: str
+    session_anchor: str
+
+
+class _IntFields(TypedDict):
+    max_concurrent_max: int
+    default_max_tokens: int
+    default_safe_input_tokens: int
+    premature_length_buffer_max_frames: int
+    premature_length_buffer_max_bytes: int
+    premature_length_buffer_max_chars: int
+    premature_length_max_completion_tokens: int
+    premature_length_max_retries: int
+    token_retry_count: int
+    max_body_bytes: int
+    max_response_bytes: int
+    read_chunk_bytes: int
+    request_id_max_len: int
+    session_digest_hex_len: int
+    poc_prompt_chars: int
+    poc_prompt_tokens: int
+    max_images_per_request: int
+    max_image_bytes: int
+    max_total_image_bytes: int
+    image_budget_chars: int
+
+
+def _load_text_fields(config: Mapping[str, object]) -> _TextFields:
+    return {
+        "token_path": _text(config, "token_path"),
+        "chat_path": _text(config, "chat_path"),
+        "openai_chat_path": _text(config, "openai_chat_path"),
+        "models_path": _text(config, "models_path"),
+        "env_file_env": _text(config, "env_file_env"),
+        "default_env_file": _text(config, "default_env_file"),
+        "profile_env": _text(config, "profile_env"),
+        "default_profile": _text(config, "default_profile"),
+        "ca_file_env": _text(config, "ca_file_env"),
+        "user_agent": _text(config, "user_agent"),
+        "session_anchor": _text(config, "session_anchor"),
+    }
+
+
+def _load_int_fields(config: Mapping[str, object]) -> _IntFields:
+    return {
+        "max_concurrent_max": _positive_int(config, "max_concurrent_max"),
+        "default_max_tokens": _positive_int(config, "default_max_tokens"),
+        "default_safe_input_tokens": _positive_int(config, "default_safe_input_tokens"),
+        "premature_length_buffer_max_frames": _positive_int(config, "premature_length_buffer_max_frames"),
+        "premature_length_buffer_max_bytes": _positive_int(config, "premature_length_buffer_max_bytes"),
+        "premature_length_buffer_max_chars": _positive_int(config, "premature_length_buffer_max_chars"),
+        "premature_length_max_completion_tokens": _positive_int(config, "premature_length_max_completion_tokens"),
+        "premature_length_max_retries": _positive_int(config, "premature_length_max_retries"),
+        "token_retry_count": _positive_int(config, "token_retry_count"),
+        "max_body_bytes": _positive_int(config, "max_body_bytes"),
+        "max_response_bytes": _positive_int(config, "max_response_bytes"),
+        "read_chunk_bytes": _positive_int(config, "read_chunk_bytes"),
+        "request_id_max_len": _positive_int(config, "request_id_max_len"),
+        "session_digest_hex_len": _positive_int(config, "session_digest_hex_len"),
+        "poc_prompt_chars": _positive_int(config, "poc_prompt_chars"),
+        "poc_prompt_tokens": _positive_int(config, "poc_prompt_tokens"),
+        "max_images_per_request": _positive_int(config, "max_images_per_request"),
+        "max_image_bytes": _positive_int(config, "max_image_bytes"),
+        "max_total_image_bytes": _positive_int(config, "max_total_image_bytes"),
+        "image_budget_chars": _positive_int(config, "image_budget_chars"),
+    }
+
+
 def load_gopro_limits(config: Mapping[str, object]) -> GoProLimits:
     """Валидирует объединённую конфигурацию и возвращает замороженные лимиты.
 
@@ -129,33 +220,8 @@ def load_gopro_limits(config: Mapping[str, object]) -> GoProLimits:
     token_timeout_s = _positive_float(config, "token_timeout_s")
     safety_cap_s = _positive_float(config, "safety_cap_s")
     return GoProLimits(
-        token_path=_text(config, "token_path"),
-        chat_path=_text(config, "chat_path"),
-        openai_chat_path=_text(config, "openai_chat_path"),
-        models_path=_text(config, "models_path"),
-        env_file_env=_text(config, "env_file_env"),
-        default_env_file=_text(config, "default_env_file"),
-        profile_env=_text(config, "profile_env"),
-        default_profile=_text(config, "default_profile"),
-        ca_file_env=_text(config, "ca_file_env"),
-        user_agent=_text(config, "user_agent"),
-        session_anchor=_text(config, "session_anchor"),
-        max_concurrent_max=_positive_int(config, "max_concurrent_max"),
-        default_max_tokens=_positive_int(config, "default_max_tokens"),
-        default_safe_input_tokens=_positive_int(config, "default_safe_input_tokens"),
-        premature_length_buffer_max_frames=_positive_int(config, "premature_length_buffer_max_frames"),
-        premature_length_buffer_max_bytes=_positive_int(config, "premature_length_buffer_max_bytes"),
-        premature_length_buffer_max_chars=_positive_int(config, "premature_length_buffer_max_chars"),
-        premature_length_max_completion_tokens=_positive_int(config, "premature_length_max_completion_tokens"),
-        premature_length_max_retries=_positive_int(config, "premature_length_max_retries"),
-        token_retry_count=_positive_int(config, "token_retry_count"),
-        max_body_bytes=_positive_int(config, "max_body_bytes"),
-        max_response_bytes=_positive_int(config, "max_response_bytes"),
-        read_chunk_bytes=_positive_int(config, "read_chunk_bytes"),
-        request_id_max_len=_positive_int(config, "request_id_max_len"),
-        session_digest_hex_len=_positive_int(config, "session_digest_hex_len"),
-        poc_prompt_chars=_positive_int(config, "poc_prompt_chars"),
-        poc_prompt_tokens=_positive_int(config, "poc_prompt_tokens"),
+        **_load_text_fields(config),
+        **_load_int_fields(config),
         connect_timeout_s=_positive_float(config, "connect_timeout_s"),
         token_timeout_s=token_timeout_s,
         token_backoff_base_s=_positive_float(config, "token_backoff_base_s"),
@@ -164,6 +230,7 @@ def load_gopro_limits(config: Mapping[str, object]) -> GoProLimits:
         retry_after_s=_positive_float(config, "retry_after_s"),
         safety_cap_s=safety_cap_s,
         refresh_margin_s=safety_cap_s + token_timeout_s,
+        allowed_image_mimes=_nonempty_text_tuple(config, "allowed_image_mimes"),
         ca_file_fallbacks=_text_tuple(config, "ca_file_fallbacks"),
     )
 

@@ -1610,8 +1610,29 @@
       "default_effort": "high",
       "context_window": 524288,
       "max_tokens": 65536,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png",
+            "image/jpeg"
+          ],
+          "efforts_proven": [
+            "off",
+            "low",
+            "medium",
+            "high"
+          ],
+          "verified_at": "2026-12-18"
+        }
       },
       "upstream_model": "GigaChat-4-708B-A41B"
     },
@@ -1628,8 +1649,29 @@
       "default_effort": "high",
       "context_window": 524288,
       "max_tokens": 65536,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png",
+            "image/jpeg"
+          ],
+          "efforts_proven": [
+            "off",
+            "low",
+            "medium",
+            "high"
+          ],
+          "verified_at": "2026-12-18"
+        }
       },
       "upstream_model": "GigaChat-4-708B-A41B"
     },

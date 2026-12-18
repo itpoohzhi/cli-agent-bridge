@@ -1,7 +1,7 @@
 {
-  "compiled_at": "2026-12-18T00:21:44+0300",
+  "compiled_at": "2026-12-18T19:55:27+0300",
   "compiler_version": 1,
-  "fleet_sha256": "e0a948e79f62f5ad8cf78ef4cba532ddcb8fe9147108a510e56c6ff8226757c9",
+  "fleet_sha256": "e9979d0685c0c4b73d3c668bcf0f61945068ef5187416092efda8882d3b317d6",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
@@ -16,7 +16,7 @@
       "dashscope-intl.yaml": "5090b4f0f50799411334d708ec1e87fd18ef13566f3243782c2b86bf56cbc234",
       "deepseek-direct.yaml": "acc2f259ee2b16053286dff1bae3fbcd6ebc036059600b4f78a25a6964528690",
       "droid.yaml": "d2e2381093c695824123749e302d57028a113b7a522d7b29a8cdcc6b1c661e47",
-      "gigachat-corp.yaml": "ce7996395c027b2a0bd5ce0d04efcae0843e8ba0b3d93223698124e76d9bfba0",
+      "gigachat-corp.yaml": "9d2057f720ce39f913a6a9d600391fab72e66a60a4c881b0f9ac2f28797d147f",
       "minimax-plan.yaml": "f2305b21433a7853230b5afd089f7775beb9d21235dd4bb38457c6095b02f772",
       "muse.yaml": "c987867b4126e807cce5cbff7ca76bd7ac6de21a3afe47925498fe91bbb4b155",
       "neuralwatt-flex.yaml": "fc6264b9ff09069f9f9936d2bd364cf313ab5a992562ac048684b55bd692112d",
@@ -36,7 +36,7 @@
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "c16cf89df34e28b47e6d08dc707506a67483e70f85c2c4d41dfb8270586938fb"
+    "manifests_sha256": "ec3ec327970c61d56d229a16952204ac3104a6095237961b287e087473125ad0"
   },
   "models": {
     "beam-free": {
