@@ -109,6 +109,7 @@ from adapters.passthrough_adapter import (  # noqa: E402
     PassthroughLimits,
     ResponseSink,
 )
+from core.engine_runtime import BridgeByteBudget, EngineRuntime  # noqa: E402
 from core.backend_adapter import (  # noqa: E402
     EFFORT_LEVELS as EFFORT_LEVELS,
     AdapterRegistry,
@@ -600,6 +601,7 @@ _active = {}
 _active_lock = threading.Lock()
 _started = time.time()
 BUILD_INFO = RuntimeBuildInfo(Path(__file__).resolve().parent)
+ENGINE_RUNTIME = EngineRuntime.for_hub(BACKENDS, BUILD_INFO, env=os.environ)
 # Монотонная метка последнего успешного хода (0.0 = не было / последний провалился).
 _last_ok = [0.0]
 # Байтовый бюджет admission; включается в main() (в тестах/импорте — None).
@@ -5101,24 +5103,7 @@ def _context_entry(model_id: str, model: dict) -> ctxres.RouteEntry:
     )
 
 
-class _ByteBudget:
-    """Резерв байт admission по заявленному Content-Length (C-11)."""
-
-    def __init__(self, total: int):
-        self.total = int(total)
-        self._used = 0
-        self._lock = threading.Lock()
-
-    def reserve(self, amount: int) -> bool:
-        with self._lock:
-            if self._used + amount > self.total:
-                return False
-            self._used += amount
-            return True
-
-    def release(self, amount: int) -> None:
-        with self._lock:
-            self._used = max(0, self._used - int(amount))
+_ByteBudget = BridgeByteBudget
 _DELIVERY_BUDGET = _ByteBudget(MAX_DELIVERY_BYTES)
 
 class _LiveBudgetExceeded(Exception):
@@ -6553,12 +6538,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
                     "tool_emulation": True,
                     "uptime_s": int(time.time() - _started),
                 },
-                extra_headers={
-                    # Провенанс — заголовками: семиключевой JSON-контракт /health не расширяется.
-                    "X-Bridge-Git-Head-Sha": str(BUILD_INFO.git_head_sha),
-                    "X-Bridge-Boot-Ts": f"{BUILD_INFO.boot_ts:.3f}",
-                    **({"X-Bridge-Draining": "true"} if draining else {}),
-                },
+                extra_headers=ENGINE_RUNTIME.health_headers(draining=draining),
             )
             return
         if self._handle_models_get():
