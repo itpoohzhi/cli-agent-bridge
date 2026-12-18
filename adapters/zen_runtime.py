@@ -156,14 +156,12 @@ class ZenRuntime:
         """Запускает собственную группу процессов и всегда освобождает аренду."""
         proc: subprocess.Popen[str] | None = None
         lease_id = uuid.uuid4().hex
-        completed = False
         try:
             proc = subprocess.Popen(req.argv, env=req.env, stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     text=True, start_new_session=True)
             self._state.leases.register_lease(lease_id, proc.pid)
             stdout, stderr = proc.communicate(req.prompt, timeout=req.timeout_s)
-            completed = True
             if proc.returncode != 0:
                 return ZenSpawnOutcome(ok=False, text="", error=f"zen_exit_{proc.returncode}",
                                        status_code=502, rate_limited_429=("429" in stderr or "FreeUsageLimitError" in stderr))
@@ -176,21 +174,31 @@ class ZenRuntime:
             return ZenSpawnOutcome(ok=False, text="", error="zen_subprocess_failed", status_code=502)
         finally:
             try:
-                if proc is not None and not completed:
+                if proc is not None:
                     try:
                         os.killpg(proc.pid, signal.SIGTERM)
-                    except ProcessLookupError:
+                    except (ProcessLookupError, PermissionError):
                         pass
                     try:
-                        _ = proc.communicate(timeout=req.terminate_grace_s)
+                        _ = proc.wait(timeout=req.terminate_grace_s)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    try:
+                        os.killpg(proc.pid, 0)
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    try:
+                        _ = proc.wait(timeout=0.5)
                     except subprocess.TimeoutExpired:
                         pass
                     finally:
-                        try:
-                            os.killpg(proc.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                        _ = proc.communicate()
+                        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                            if pipe is not None:
+                                try:
+                                    pipe.close()
+                                except OSError:
+                                    pass
             finally:
                 _ = self._state.leases.release_lease(lease_id)
 

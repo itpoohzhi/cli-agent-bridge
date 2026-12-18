@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import signal
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock
@@ -105,3 +107,87 @@ def test_subprocess_failure_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     pid = register.call_args.args[1]
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+def _assert_dead(pid: int) -> None:
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.01)
+    pytest.fail(f"orphan process {pid} is still alive")
+
+
+def _cleanup_child(pid_file: Path) -> None:
+    if pid_file.exists():
+        pid = int(pid_file.read_text())
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        _assert_dead(pid)
+
+
+def _script_adapter(tmp_path: Path, code: str, *, timeout_s: float = 2) -> ZenBackendAdapter:
+    launcher = tmp_path / "launcher"
+    _ = launcher.write_text(f"#!{sys.executable}\n{code}\n")
+    launcher.chmod(0o700)
+    return ZenBackendAdapter(release_root=tmp_path, namespace_dir=tmp_path / "ns", env={
+        "OPENCODE_ZEN_LAUNCHER_PATH": str(launcher),
+        "OPENCODE_ZEN_BRIDGE_TIMEOUT_S": str(timeout_s), "OPENCODE_ZEN_TERMINATE_GRACE_S": "0.1"})
+
+
+@pytest.mark.parametrize("exit_code", (0, 1))
+def test_subprocess_pgid_orphan_killed_on_leader_exit(tmp_path: Path, exit_code: int) -> None:
+    pid_file = tmp_path / "child.pid"
+    adapter = _script_adapter(tmp_path,
+        "import subprocess, sys\nfrom pathlib import Path\n"
+        "child = subprocess.Popen(['sleep', '30'], stdin=subprocess.DEVNULL, "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"_ = Path({str(pid_file)!r}).write_text(str(child.pid))\nsys.exit({exit_code})")
+    try:
+        result = adapter.execute_turn(TurnContext(model="big-pickle", effort="low", prompt="hi"), None)
+        assert result.state == ("done" if exit_code == 0 else "error")
+        assert result.err == ("" if exit_code == 0 else "zen_exit_1")
+        _assert_dead(int(pid_file.read_text()))
+        assert tuple(adapter._state.leases.active_pgids()) == ()
+    finally:
+        try:
+            _cleanup_child(pid_file)
+        finally:
+            adapter.close()
+
+
+def test_subprocess_timeout_bounded_with_detached_pipe_holder(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pid_file = tmp_path / "detached.pid"
+    adapter = _script_adapter(tmp_path,
+        "import subprocess, sys, time\nfrom pathlib import Path\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+        "start_new_session=True)\n"
+        f"_ = Path({str(pid_file)!r}).write_text(str(child.pid))\ntime.sleep(30)", timeout_s=0.2)
+    communicate = subprocess.Popen[str].communicate
+    def ready_communicate(proc: subprocess.Popen[str], input: str | None = None,
+                          timeout: float | None = None) -> tuple[str, str]:
+        # Start the short timeout only after the detached pipe holder exists.
+        deadline = time.monotonic() + 1
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert pid_file.exists(), "launcher did not publish its child PID"
+        return communicate(proc, input, timeout)
+    monkeypatch.setattr(subprocess.Popen, "communicate", ready_communicate)
+    try:
+        started = time.monotonic()
+        result = adapter.execute_turn(TurnContext(model="big-pickle", effort="low", prompt="hi"), None)
+        elapsed = time.monotonic() - started
+        assert result.err == "zen_timeout" and elapsed < 2.5
+        assert adapter.active_count() == 0
+        assert tuple(adapter._state.leases.active_pgids()) == ()
+        assert pid_file.exists()
+    finally:
+        try:
+            _cleanup_child(pid_file)
+        finally:
+            adapter.close()
