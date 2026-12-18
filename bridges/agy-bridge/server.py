@@ -6493,6 +6493,7 @@ class Handler(BaseHTTPRequestHandler):
         result_error = cleared_error = ""
         result_error_at = 0.0
         tool_events = 0
+        tool_event_names: list[str] = []
         last_ka = time.monotonic()
         last_wd_check = time.monotonic()
         deadline = time.monotonic() + TIMEOUT_S
@@ -6508,7 +6509,7 @@ class Handler(BaseHTTPRequestHandler):
                 "result": result_ev, "state": name, "err": err,
                 "conversation_id": conversation_id,
                 "duration_s": result_ev.get("duration_s"), "num_turns": result_ev.get("num_turns"),
-                "tool_events": tool_events, "tool_calls": [],
+                "tool_events": tool_events, "tool_event_names": tuple(tool_event_names), "tool_calls": [],
                 "response_started": bool(pieces or reasoning_pieces or tool_events),
             }
             status, headers = extract_upstream_error_meta(result_ev)
@@ -6540,6 +6541,10 @@ class Handler(BaseHTTPRequestHandler):
             if not ok:
                 gone[0] = True
 
+        def note_tool(p: object) -> None:
+            if isinstance(p, Mapping) and isinstance(p.get("name"), str) and p["name"].strip():
+                tool_event_names.append(p["name"].strip())
+
         def deliver(events: list) -> None:
             nonlocal tool_events
             for kind, payload in events:
@@ -6551,6 +6556,7 @@ class Handler(BaseHTTPRequestHandler):
                     add_reasoning(str(payload))
                 elif kind == "tool_trace":
                     tool_events += 1
+                    note_tool(payload)
                     if not on_tool_trace(payload):
                         gone[0] = True
 
@@ -6722,6 +6728,7 @@ class Handler(BaseHTTPRequestHandler):
                     return state("client_gone", 1)
             elif kind == "tool_trace":
                 tool_events += 1
+                note_tool(payload)
                 if not on_tool_trace(payload):
                     gone[0] = True
                     return state("client_gone", 1)
@@ -7141,6 +7148,8 @@ class Handler(BaseHTTPRequestHandler):
                 if ctx["stream_resilience_enabled"]:
                     delivered = _TURN_RESILIENCE.delivered_after_commit(ctx, typed_out, delivered)
                 has_att = bool(images and img_dir is not None) or bool(typed_ctx.get("has_attachments") or typed_ctx.get("add_dir"))
+                if out["state"] == "capacity_exhausted":
+                    break
                 if _slip_rt.maybe_handle_native_tools_slip(
                     typed_ctx, run, typed_out, config_path=DYNAMIC_CONFIG_PATH,
                     invalidate_cid_fn=lambda: _invalidate_slip_cid(typed_ctx), log_fn=_log,
@@ -7149,8 +7158,6 @@ class Handler(BaseHTTPRequestHandler):
                 ):
                     continue
                 if out["state"] == "done" or out.get("native_tools_slip"):
-                    break
-                if out["state"] == "capacity_exhausted":
                     break
                 if (
                     attempt == 1

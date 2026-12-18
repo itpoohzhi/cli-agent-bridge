@@ -143,6 +143,7 @@ def test_evd_m01_retry_exhausted_is_fail_closed(monkeypatch: pytest.MonkeyPatch,
     assert rig.runs == 2
     assert (out["state"], out["rc"]) == ("agy_error", 1)
     assert "(HTTP 502)" in str(out["err"]) and out["native_tools_slip"] == "auto_denied_permission"
+    assert "native_tools_slip_auto_denied" in str(out["err"])
     assert [cid for cid in rig.released if cid] == [OLD_CID]  # повторный сброс уже пустого cid — no-op
 
 
@@ -159,6 +160,9 @@ def test_evd_m02_post_commit_never_replays_turn(monkeypatch: pytest.MonkeyPatch,
     out = call({"tools_count": 42, "stream_committed": True, "conversation_id": OLD_CID, "turn_id": "turn-1"})
     assert rig.runs == 1 and out["state"] == "agy_error" and "(HTTP 502)" in str(out["err"])
     assert out["rc"] == 1 and rig.released == [OLD_CID]
+    body = load_server().Handler._error_body(out, resilience=True)  # pyright: ignore[reportAny]
+    assert body["code"] == 502 and out["tool_events"] == 0 and out["native_tools_slip_tool_events"] == 9
+    assert "native_tools_slip_native_tool_events_empty_output" in str(out["err"])
     assert any("action=fail_closed_error" in line and "stream_committed=True" in line for line in rig.logs)
 
 
@@ -176,6 +180,18 @@ def test_image_fallback_auto_denied_keeps_view_file_carveout(monkeypatch: pytest
     carve = "Native view_file is allowed ONLY for files listed in [attachments]."
     assert carve in rig.prompts[0] and carve in rig.prompts[1]
     assert "[DSH_SLIP_RECOVERY" in rig.prompts[1]
+
+
+def test_attachment_with_native_run_command_is_slip(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    outs = [_out(tool_events=1, tool_event_names=("run_command",)), _ok()]
+    call, rig = _rig(monkeypatch, _cfg(tmp_path), outs)
+    assert call({"has_attachments": True, "turn_id": "t"})["text"] == "ответ" and rig.runs == 2
+
+
+def test_capacity_exhausted_is_not_a_slip(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    call, rig = _rig(monkeypatch, _cfg(tmp_path), [_out(state="capacity_exhausted", tool_events=2)])
+    out = call({})
+    assert out["state"] == "capacity_exhausted" and rig.runs == 1 and not rig.released
 
 
 def test_zero_canon_judge_is_untouched(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -250,6 +266,7 @@ def test_lazy_full_prompt_materializes_only_for_retry(
         assert "полный материализованный контекст" in rig.prompts[1]
         assert "LazyPromptMaterializer" not in rig.prompts[1]
         assert MARKER in rig.prompts[1]
+        assert rig.ctx["prompt"] == rig.ctx["full_prompt"] and "[DSH_SLIP_RECOVERY" in str(rig.ctx["prompt"])
     else:
         assert isinstance(rig.ctx["full_prompt"], LazyPromptMaterializer)
         assert rig.ctx["full_prompt"] is lazy

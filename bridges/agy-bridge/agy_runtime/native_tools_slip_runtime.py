@@ -16,10 +16,7 @@ from core.agy_native_tools_slip_policy import (
 
 from core.prompt_budget_policy import resolve_ctx_prompt
 
-__all__ = (
-    "maybe_reinforce_ctx_prompts", "maybe_handle_native_tools_slip",
-    "slip_guard_health_fields",
-)
+__all__ = ("maybe_reinforce_ctx_prompts", "maybe_handle_native_tools_slip")
 
 
 def _has_attachments(ctx: dict[str, object], has_attachments: bool | None = None) -> bool:
@@ -33,12 +30,13 @@ def maybe_reinforce_ctx_prompts(
     ctx: dict[str, object], config_path: Path | None, *, has_attachments: bool | None = None,
 ) -> bool:
     """Усилить оба промпта только при включённой эмуляции."""
-    if not is_native_tools_slip_guard_enabled(config_path):
-        return False
     if not ctx.get("emulate_tools") or ctx.get("zero_canon"):
         return False
+    if not is_native_tools_slip_guard_enabled(config_path):
+        return False
     for key in ("prompt", "full_prompt"):
-        if key == "prompt" or isinstance(ctx.get(key), str):
+        val = ctx.get(key)
+        if key == "prompt" or (isinstance(val, str) and val.strip()):
             ctx[key] = reinforce_emulate_prompt(
                 str(ctx.get(key) or ""), emulate_tools=True,
                 has_attachments=_has_attachments(ctx, has_attachments), zero_canon=False, enabled=True,
@@ -78,6 +76,13 @@ def _integer(value: object) -> int:
         return 0
 
 
+def _tool_names(raw: object) -> tuple[str, ...]:
+    """Имена нативных tool-событий: только непустые строки."""
+    if not isinstance(raw, Iterable) or isinstance(raw, (str, bytes)):
+        return ()
+    return tuple(x for x in raw if isinstance(x, str) and x.strip())
+
+
 def _slip_input(
     ctx: dict[str, object], run: object, out: dict[str, object],
     has_attachments: bool | None, stream_committed: bool | None,
@@ -94,6 +99,7 @@ def _slip_input(
         stderr_tail=_stderr_tail(run),
         stream_committed=bool(stream_committed) or bool(ctx.get("stream_committed")),
         retry_attempt=_integer(ctx.get("_native_tools_slip_retries")),
+        native_tool_names=_tool_names(out.get("tool_event_names")),
     )
 
 
@@ -104,6 +110,8 @@ def maybe_handle_native_tools_slip(
     has_attachments: bool | None = None, stream_committed: bool | None = None,
 ) -> bool:
     """Отбросить отравленный cid и повторить ход либо вернуть явную ошибку."""
+    if not ctx.get("emulate_tools") or ctx.get("zero_canon"):
+        return False
     if not is_native_tools_slip_guard_enabled(config_path):
         return False
     inp = _slip_input(ctx, run, out, has_attachments, stream_committed)
@@ -123,16 +131,15 @@ def maybe_handle_native_tools_slip(
             resolve_ctx_prompt(ctx, "full_prompt") or str(ctx.get("prompt") or ""),
             emulate_tools=True, has_attachments=inp.has_attachments, zero_canon=False, enabled=True,
         )
-        ctx["prompt"] = build_slip_retry_prompt(
+        recovery = build_slip_retry_prompt(
             base_full_prompt, has_attachments=inp.has_attachments, reason=verdict.reason,
         )
+        ctx["prompt"] = ctx["full_prompt"] = recovery
         return True
     if verdict.action == "fail_closed_error":
-        out.update(state="agy_error", rc=1, err=verdict.error_message,
-                   native_tools_slip=verdict.reason.value)
+        out.update(
+            state="agy_error", rc=1, err=verdict.error_message,
+            native_tools_slip=verdict.reason.value,
+            native_tools_slip_tool_events=inp.tool_events, tool_events=0,
+        )
     return False
-
-
-def slip_guard_health_fields(config_path: Path | None) -> dict[str, object]:
-    """Вернуть актуальное состояние флага для диагностики."""
-    return {"native_tools_slip_guard_enabled": is_native_tools_slip_guard_enabled(config_path)}

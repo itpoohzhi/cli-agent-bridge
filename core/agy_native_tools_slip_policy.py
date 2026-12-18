@@ -13,7 +13,7 @@ from core.agy_flag_config import read_agy_flag_bool
 
 __all__ = (
     "FLAG_AGY_NATIVE_TOOLS_SLIP_GUARD", "DEFAULT_SLIP_MAX_RETRIES",
-    "SLIP_ERROR_MESSAGE", "SlipReason", "SlipInput", "SlipVerdict",
+    "SLIP_ERROR_MESSAGE", "ALLOWED_ATTACHMENT_NATIVE_TOOLS", "slip_error_message", "SlipReason", "SlipInput", "SlipVerdict",
     "is_native_tools_slip_guard_enabled", "has_auto_denied_permission_marker",
     "evaluate_native_tools_slip", "reinforce_emulate_prompt",
     "build_slip_retry_prompt",
@@ -24,6 +24,11 @@ DEFAULT_SLIP_MAX_RETRIES: Final[int] = 1
 SLIP_ERROR_MESSAGE: Final[str] = (
     "native_tools_slip_auto_denied: model attempted disallowed native CLI tool "
     "during DSH tool emulation (HTTP 502)"
+)
+ALLOWED_ATTACHMENT_NATIVE_TOOLS: Final[frozenset[str]] = frozenset({"view_file"})
+_EVENTS_ERROR_MESSAGE: Final[str] = (
+    "native_tools_slip_native_tool_events_empty_output: model emitted native CLI tool "
+    "events without DSH output during tool emulation (HTTP 502)"
 )
 
 
@@ -51,6 +56,7 @@ class SlipInput:
     stderr_tail: str
     stream_committed: bool
     retry_attempt: int = 0
+    native_tool_names: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,25 +101,41 @@ def has_auto_denied_permission_marker(text: str) -> bool:
     )
 
 
+def slip_error_message(reason: SlipReason) -> str:
+    """Вернуть явный текст ошибки fail-closed для причины срыва."""
+    if reason is SlipReason.AUTO_DENIED_PERMISSION:
+        return SLIP_ERROR_MESSAGE
+    if reason is SlipReason.NATIVE_TOOL_EVENTS_EMPTY_OUTPUT:
+        return _EVENTS_ERROR_MESSAGE
+    return ""
+
+
 def evaluate_native_tools_slip(
     inp: SlipInput, *, enabled: bool, max_retries: int = DEFAULT_SLIP_MAX_RETRIES,
 ) -> SlipVerdict:
     """Отказать только пустому ходу с доказательствами нативного вызова."""
     clean = SlipVerdict(False, SlipReason.NONE, "none", False, "")
-    if any((not enabled, not inp.emulate_tools, inp.zero_canon, inp.state == "client_gone")):
+    if any((not enabled, not inp.emulate_tools, inp.zero_canon,
+                inp.state in ("client_gone", "capacity_exhausted"))):
         return clean
     if inp.text.strip() or inp.tool_calls_count > 0:
         return clean
     auto_denied = has_auto_denied_permission_marker(f"{inp.err}\n{inp.stderr_tail}")
     if auto_denied:
         reason = SlipReason.AUTO_DENIED_PERMISSION
-    elif not inp.has_attachments and inp.tool_events > 0:
+    elif inp.tool_events > 0:
+        disallowed = any(
+            n.strip().lower() not in ALLOWED_ATTACHMENT_NATIVE_TOOLS
+            for n in inp.native_tool_names if n.strip()
+        )
+        if inp.has_attachments and not disallowed:
+            return clean  # чистый view_file/безымянные события при вложениях — исключение
         reason = SlipReason.NATIVE_TOOL_EVENTS_EMPTY_OUTPUT
     else:
         return clean
     if not inp.stream_committed and inp.retry_attempt < max(0, max_retries):
         return SlipVerdict(True, reason, "retry_fresh_cid", True)
-    return SlipVerdict(True, reason, "fail_closed_error", True, SLIP_ERROR_MESSAGE)
+    return SlipVerdict(True, reason, "fail_closed_error", True, slip_error_message(reason))
 
 
 def _native_tools_directive(has_attachments: bool) -> str:
@@ -136,10 +158,9 @@ def reinforce_emulate_prompt(
     """Идемпотентно дополнить инструкцию активной эмуляции."""
     if not enabled or not emulate_tools or zero_canon:
         return prompt
-    marker = "[DSH_NATIVE_TOOLS_PROHIBITION]"
-    if marker in prompt:
-        return prompt
-    return f"{prompt}\n\n{marker}\n{_native_tools_directive(has_attachments)}"
+    block = f"\n\n[DSH_NATIVE_TOOLS_PROHIBITION]\n{_native_tools_directive(has_attachments)}"
+    # Только точный хвост: маркер внутри недоверенного текста не отключает директиву.
+    return prompt if prompt.endswith(block) else f"{prompt}{block}"
 
 
 def build_slip_retry_prompt(
