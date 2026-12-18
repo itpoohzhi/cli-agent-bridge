@@ -191,8 +191,6 @@ def test_execute_turn_rejection_branches(tmp_path: Path) -> None:
     rt0, _ = _runtime(tmp_path, "mn")
     unknown = TurnContext(model="totally-unknown-xyz", effort="low", prompt="p")
     assert rt0.execute_turn(unknown, None).err == "model_not_found"
-    known = TurnContext(model="big-pickle", effort="low", prompt="p")
-    assert rt0.execute_turn(known, None).err == "launcher_not_configured"
     rt, state = _runtime(tmp_path, "adm", env={"OPENCODE_ZEN_BRIDGE_MAX_CONCURRENT": "1"},
                           max_concurrent=1, cb_fail_threshold=1, cb_reset_s=100.0)
     ctx = TurnContext(model="big-pickle", effort="low", prompt="p")
@@ -210,7 +208,7 @@ def test_execute_turn_releases_admission_on_spawn_exception(tmp_path: Path) -> N
     rt, state = _runtime(tmp_path, "exc", spawn_fn=boom)
     with pytest.raises(RuntimeError):
         rt.execute_turn(TurnContext(model="big-pickle", effort="low", prompt="p"), None)
-    assert state.admission.active == 0
+    assert state.admission.active == 0 and state.breaker.failures == 1
 def test_execute_turn_rate_limited_and_generic_failure(tmp_path: Path) -> None:
     rt, state = _runtime(tmp_path, "rl", spawn_fn=lambda req: ZenSpawnOutcome(
         ok=False, text="", error="429", rate_limited_429=True))

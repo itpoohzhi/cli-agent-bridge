@@ -6,7 +6,12 @@
 """
 from __future__ import annotations
 
+import os
+import signal
+import subprocess
+import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
@@ -31,6 +36,7 @@ class ZenSpawnRequest:
     transport: ZenTransportMode
     timeout_s: float
     proxy_id: str
+    terminate_grace_s: float = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,9 +71,8 @@ def _fail(reason: str) -> TurnResult:
     return TurnResult(state="error", rc=1, err=reason)
 
 
-@dataclass(slots=True)
-class _LastTurnMeta:
-    """Последние безопасные метаданные ответа для заголовков адаптера (instance-owned)."""
+class _LastTurnMeta(threading.local):
+    """Последние безопасные метаданные ответа для заголовков адаптера (thread-owned)."""
 
     transport: ZenTransportMode = "serve"
     tool_sanitized: bool = False
@@ -109,11 +114,12 @@ class ZenRuntime:
         """Был ли последний успешный ход санитизирован по tool-схеме."""
         return self._last.tool_sanitized
 
-    def select_transport(self, model_id: str, *, disable_serve_file_exists: bool = False) -> ZenTransportMode:
+    def select_transport(self, model_id: str, *, snap: ZenConfigSnapshot | None = None,
+                         disable_serve_file_exists: bool = False) -> ZenTransportMode:
         """Выбирает транспорт по виду модели и живому снимку конфигурации."""
         if model_id.startswith("google/") or model_id.startswith("gemini-"):
             return "google_direct"
-        snap = self._config_resolver.snapshot()
+        snap = snap if snap is not None else self._config_resolver.snapshot()
         if snap.transport == "run" or not snap.realtime_serve_enabled or disable_serve_file_exists:
             return "run"
         return "serve"
@@ -126,12 +132,12 @@ class ZenRuntime:
         self, ctx: TurnContext, model: str, transport: ZenTransportMode, snap: ZenConfigSnapshot,
     ) -> ZenSpawnRequest:
         """Собирает неизменяемый дескриптор хода без запуска процесса."""
-        env = self._config_resolver.scrubbed_child_env(ctx.fwd_env)
+        env = self._config_resolver.scrubbed_child_env(ctx.fwd_env, snap=snap)
         timeout_s = self.effective_timeout_s(len(ctx.prompt.encode("utf-8")), snap)
         argv = (self.launcher_path, transport, "--model", model)
         return ZenSpawnRequest(
             argv=argv, env=env, prompt=ctx.prompt, model=model, transport=transport,
-            timeout_s=timeout_s, proxy_id=env.get("OPENCODE_ZEN_BRIDGE_PROXY_ID", "default"),
+            timeout_s=timeout_s, terminate_grace_s=snap.terminate_grace_s, proxy_id=env.get("OPENCODE_ZEN_BRIDGE_PROXY_ID", "default"),
         )
 
     def _deliver(self, ctx: TurnContext, writer: StreamSink | None, outcome: ZenSpawnOutcome) -> None:
@@ -146,6 +152,48 @@ class ZenRuntime:
             if not writer("content", chunk):
                 return
 
+    def _run_subprocess(self, req: ZenSpawnRequest) -> ZenSpawnOutcome:
+        """Запускает собственную группу процессов и всегда освобождает аренду."""
+        proc: subprocess.Popen[str] | None = None
+        lease_id = uuid.uuid4().hex
+        completed = False
+        try:
+            proc = subprocess.Popen(req.argv, env=req.env, stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, start_new_session=True)
+            self._state.leases.register_lease(lease_id, proc.pid)
+            stdout, stderr = proc.communicate(req.prompt, timeout=req.timeout_s)
+            completed = True
+            if proc.returncode != 0:
+                return ZenSpawnOutcome(ok=False, text="", error=f"zen_exit_{proc.returncode}",
+                                       status_code=502, rate_limited_429=("429" in stderr or "FreeUsageLimitError" in stderr))
+            return ZenSpawnOutcome(ok=True, text=stdout)
+        except FileNotFoundError:
+            return ZenSpawnOutcome(ok=False, text="", error="launcher_unavailable", status_code=503)
+        except subprocess.TimeoutExpired:
+            return ZenSpawnOutcome(ok=False, text="", error="zen_timeout", status_code=504)
+        except Exception:
+            return ZenSpawnOutcome(ok=False, text="", error="zen_subprocess_failed", status_code=502)
+        finally:
+            try:
+                if proc is not None and not completed:
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        _ = proc.communicate(timeout=req.terminate_grace_s)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    finally:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        _ = proc.communicate()
+            finally:
+                _ = self._state.leases.release_lease(lease_id)
+
     def execute_turn(self, ctx: TurnContext, sse_writer: StreamSink | None) -> TurnResult:
         """Admission -> breaker -> разрешение модели -> `spawn_fn`, с гарантированным release."""
         snap = self._config_resolver.snapshot()
@@ -159,20 +207,25 @@ class ZenRuntime:
             resolved, _aliased = self._state.catalog.resolve_model(ctx.model)
             if resolved is None:
                 return _fail("model_not_found")
-            if self._spawn_fn is None:
-                return _fail("launcher_not_configured")
-            transport = self.select_transport(resolved)
+            transport = self.select_transport(resolved, snap=snap)
             req = self._build_request(ctx, resolved, transport, snap)
-            outcome = self._spawn_fn(req)
-            if outcome.rate_limited_429:
-                _ = self._state.breaker.quarantine_proxy(req.proxy_id, snap.proxy_quota_cooldown_s, now)
-                _ = self._state.breaker.record_failure(now)
-            elif not outcome.ok:
+            if req.proxy_id and self._state.breaker.is_proxy_quarantined(req.proxy_id, now):
+                return _fail("zen_proxy_quarantined")
+            try:
+                outcome = self._spawn_fn(req) if self._spawn_fn is not None else self._run_subprocess(req)
+            except Exception:
                 _ = self._state.breaker.record_failure(self._clock())
+                raise
+            finished_at = self._clock()
+            if outcome.rate_limited_429:
+                _ = self._state.breaker.quarantine_proxy(req.proxy_id, snap.proxy_quota_cooldown_s, finished_at)
+                _ = self._state.breaker.record_failure(finished_at)
+            elif not outcome.ok:
+                _ = self._state.breaker.record_failure(finished_at)
             if not outcome.ok:
                 return TurnResult(state="error", rc=1, err=outcome.error or "zen_spawn_failed")
             self._state.breaker.record_success()
-            self._last = _LastTurnMeta(transport=transport, tool_sanitized=outcome.tool_sanitized)
+            self._last.transport, self._last.tool_sanitized = transport, outcome.tool_sanitized
             self._deliver(ctx, sse_writer, outcome)
             return TurnResult(text=outcome.text, reasoning=outcome.reasoning, usage=_usage_from_outcome(outcome.usage))
         finally:

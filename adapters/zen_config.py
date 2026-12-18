@@ -43,6 +43,7 @@ _FLOAT_FIELDS: Final[tuple[tuple[str, tuple[str, ...], tuple[str, ...], float], 
     ("targeted_idle_s", ("targeted_idle_s", "BRIDGE_ZEN_IDLE_TIMEOUT_S"), ("BRIDGE_ZEN_IDLE_TIMEOUT_S",), 15.0),
     ("targeted_total_s", ("targeted_total_s", "BRIDGE_ZEN_TOTAL_TIMEOUT_S"), ("BRIDGE_ZEN_TOTAL_TIMEOUT_S",), 180.0),
     ("proxy_quota_cooldown_s", ("proxy_quota_cooldown_s", "OPENCODE_ZEN_PROXY_QUOTA_COOLDOWN_S"), ("OPENCODE_ZEN_PROXY_QUOTA_COOLDOWN_S",), 300.0),
+    ("terminate_grace_s", ("terminate_grace_s",), ("OPENCODE_ZEN_TERMINATE_GRACE_S",), 1.0),
     ("cb_reset_s", ("cb_reset_s", "OPENCODE_ZEN_BRIDGE_CB_RESET_S"), ("OPENCODE_ZEN_BRIDGE_CB_RESET_S",), 1.0),
 )
 
@@ -64,6 +65,7 @@ class ZenConfigSnapshot:
     targeted_total_s: float = 180.0
     proxy_quota_cooldown_s: float = 300.0
     cb_fail_threshold: int = 1_000_000
+    terminate_grace_s: float = 1.0
     cb_reset_s: float = 1.0
     dynamic_config_path: Path | None = None
     catalog_path: Path | None = None
@@ -188,7 +190,7 @@ def _build_snapshot(revision: int, data: Mapping[str, object] | None, env: Mappi
         log_rotation_enabled=b["log_rotation_enabled"], max_concurrent=min(512, max(1, mc)),
         timeout_s=f["timeout_s"], targeted_ttft_s=f["targeted_ttft_s"], targeted_idle_s=f["targeted_idle_s"],
         targeted_total_s=f["targeted_total_s"], proxy_quota_cooldown_s=f["proxy_quota_cooldown_s"],
-        cb_fail_threshold=max(1, cb), cb_reset_s=f["cb_reset_s"],
+        cb_fail_threshold=max(1, cb), cb_reset_s=f["cb_reset_s"], terminate_grace_s=f["terminate_grace_s"],
         dynamic_config_path=dynamic_config_path, catalog_path=catalog_path,
     )
 
@@ -204,7 +206,7 @@ class ZenConfigResolver:
             dynamic_config_path, ("OPENCODE_ZEN_BRIDGE_DYNAMIC_CONFIG_PATH", "ZEN_DYNAMIC_CONFIG_PATH"), release_root / "dynamic_config.json"
         )
         self._catalog_path: Path | None = self._resolve_path(
-            catalog_path, ("OPENCODE_ZEN_BRIDGE_CATALOG_STATE", "ZEN_CATALOG_PATH"), release_root / "state" / "zen-catalog.json"
+            catalog_path, ("OPENCODE_ZEN_CATALOG_PATH", "OPENCODE_ZEN_BRIDGE_CATALOG_STATE", "ZEN_CATALOG_PATH"), release_root / "state" / "zen-catalog.json"
         )
         self._lock: threading.RLock = threading.RLock()
         self._last_raw_bytes: bytes | None = None
@@ -244,12 +246,12 @@ class ZenConfigResolver:
                 if (updated := self._try_parse(raw, self._snapshot.revision + 1)) is not None:
                     self._last_raw_bytes, self._snapshot = raw, updated
             return self._snapshot
-    def scrubbed_child_env(self, extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    def scrubbed_child_env(self, extra: Mapping[str, str] | None = None, *, snap: ZenConfigSnapshot | None = None) -> dict[str, str]:
         """Безопасное окружение для `opencode` без секретов и с учётом `standalone_proxy`."""
         merged = dict(self._startup_env)
         if extra:
             merged.update(extra)
         cleaned = _scrub_mapping(merged)
-        if self.snapshot().standalone_proxy == "none":
+        if (snap if snap is not None else self.snapshot()).standalone_proxy == "none":
             _ = cleaned.pop(_STANDALONE_PROXY_ENV, None)
         return cleaned

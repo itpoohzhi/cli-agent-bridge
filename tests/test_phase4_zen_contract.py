@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import threading
 from contextlib import closing
 from http.client import HTTPConnection
@@ -16,12 +18,12 @@ from adapters.zen_adapter import ZenBackendAdapter
 from adapters.zen_config import ZenConfigResolver
 from adapters.zen_runtime import ZenRuntime, ZenSpawnOutcome, ZenSpawnRequest
 from adapters.zen_state import ZenAdapterState, ZenNamespaceLock, ZenNamespaceLockError
-from core.backend_adapter import TurnContext
+from core.backend_adapter import AdapterRegistry, TurnContext
 from core.engine_profile import (
     HubProfile, SingleAdapterProfile, ZEN_ADAPTER_HEADER_ALLOWLIST,
-    build_single_adapter_profile, parse_zen_in_process_enabled, resolve_expected_tokens,
+    build_hub_profile, build_single_adapter_profile, parse_zen_in_process_enabled, resolve_expected_tokens,
 )
-from core.engine_runtime import EngineHTTPServer, EngineRuntime
+from core.engine_runtime import BridgeByteBudget, EngineHTTPServer, EngineRuntime
 
 
 def test_profile_contracts() -> None:
@@ -195,3 +197,84 @@ def test_live_engine_runtime_single_adapter(tmp_path: Path) -> None:
                 assert not worker.is_alive()
     finally:
         adapter.shutdown()
+
+
+@pytest.mark.parametrize("via_env", [True, False])
+def test_default_catalog_and_reload(tmp_path: Path, via_env: bool) -> None:
+    cat = tmp_path / "catalog.json"
+    def write(mid: str) -> None:
+        _ = cat.write_text(json.dumps({"models": [{"id": mid, "context_length": 32000, "max_output": 4096}]}))
+    write("zen-alpha")
+    adapter = ZenBackendAdapter(env={"OPENCODE_ZEN_CATALOG_PATH": str(cat)} if via_env else {},
+                                config={} if via_env else {"catalog_path": str(cat)})
+    try:
+        assert [m.id for m in adapter.get_models()] == ["zen-alpha"]
+        write("zen-beta")
+        assert adapter.reload_models()["models"] == ["zen-beta"]
+        assert [m.id for m in adapter.get_models()] == ["zen-beta"]
+    finally:
+        adapter.close()
+    assert adapter.execute_turn(TurnContext(model="zen-beta", effort="low", prompt="hi"), None).err == "zen_closed"
+
+
+def test_default_subprocess(tmp_path: Path) -> None:
+    wrapper = tmp_path / "launcher"
+    _ = wrapper.write_text(f"#!{sys.executable}\nimport sys\nprint(sys.stdin.read())\n")
+    wrapper.chmod(0o700)
+    state = ZenAdapterState("subprocess", tmp_path / "ns")
+    rt = ZenRuntime(state, ZenConfigResolver(tmp_path, {}), launcher_path=str(wrapper))
+    ctx = TurnContext(model="big-pickle", effort="low", prompt="hello stdin")
+    assert rt.execute_turn(ctx, None).text == "hello stdin\n"
+    assert not state.leases.active_pgids() and state.admission.active == 0
+    rt.launcher_path = str(tmp_path / "missing")
+    assert rt.execute_turn(ctx, None).err == "launcher_unavailable"
+
+
+def test_quarantine_post_spawn_clock(tmp_path: Path) -> None:
+    now = [100.0]
+    calls: list[str] = []
+    def spawn(req: ZenSpawnRequest) -> ZenSpawnOutcome:
+        calls.append(req.proxy_id)
+        now[0] += 10
+        return ZenSpawnOutcome(ok=False, text="", rate_limited_429=True)
+    state = ZenAdapterState("clock", tmp_path / "ns", cb_fail_threshold=1, cb_reset_s=20)
+    rt = ZenRuntime(state, ZenConfigResolver(tmp_path, {"OPENCODE_ZEN_PROXY_QUOTA_COOLDOWN_S": "30"}),
+                    spawn_fn=spawn, clock=lambda: now[0])
+    ctx = TurnContext(model="big-pickle", effort="low", prompt="hi")
+    assert rt.execute_turn(ctx, None).state == "error"
+    assert state.breaker.opened_at == 110 and state.breaker.proxy_cooldowns["default"] == 140
+    now[0] = 131
+    assert rt.execute_turn(ctx, None).err == "zen_proxy_quarantined"
+    assert len(calls) == 1 and state.admission.active == 0
+    now[0] = 140
+    assert rt.execute_turn(ctx, None).state == "error" and len(calls) == 2
+
+
+def test_zen_runtime_kill_switch(tmp_path: Path) -> None:
+    for enabled in (False, True):
+        made: list[ZenBackendAdapter] = []
+        def factory() -> ZenBackendAdapter:
+            adapter = ZenBackendAdapter(namespace_dir=tmp_path / "ns", env={})
+            made.append(adapter)
+            return adapter
+        env = {"BRIDGE_ZEN_IN_PROCESS_ENABLED": str(enabled).lower()}
+        rt = EngineRuntime(build_hub_profile(env), AdapterRegistry(), "", "", BridgeByteBudget(1024), env,
+                           zen_factory=factory)
+        rt.start()
+        rt.start()
+        try:
+            assert (rt.zen_adapter is not None) is enabled and len(made) == int(enabled)
+            if enabled:
+                assert made[0].is_healthy()
+                _ = rt.begin_drain_all()
+                assert not made[0].is_healthy()
+        finally:
+            rt.close()
+        if enabled:
+            assert made[0]._closed
+    script = ("import sys; from types import SimpleNamespace; "
+              "from core.backend_adapter import AdapterRegistry; from core.engine_runtime import EngineRuntime; "
+              "r=EngineRuntime.for_hub(AdapterRegistry(), SimpleNamespace(), env={}); r.start(); "
+              "assert r.zen_adapter is None; assert 'adapters.zen_adapter' not in sys.modules")
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr

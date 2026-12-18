@@ -48,9 +48,19 @@ class ZenBackendAdapter(BackendAdapter):
         settings = cast(Mapping[str, object], self.config)
         self._owns_temp_ns: bool
         selected_ns, self._owns_temp_ns = self._select_namespace((backend_id, settings), namespace_dir, runtime)
-        self._state: ZenAdapterState = runtime.state if runtime else ZenAdapterState(uuid.uuid4().hex, selected_ns)
         root = release_root or Path(__file__).resolve().parents[1]
-        self._config_resolver: ZenConfigResolver = runtime.config_resolver if runtime else ZenConfigResolver(root, env)
+        self._config_resolver: ZenConfigResolver = runtime.config_resolver if runtime else ZenConfigResolver(
+            root, env, dynamic_config_path=Path(str(settings["dynamic_config_path"])) if settings.get("dynamic_config_path") else None,
+            catalog_path=Path(str(settings["catalog_path"])) if settings.get("catalog_path") else None,
+        )
+        initial_snap = self._config_resolver.snapshot()
+        self._state: ZenAdapterState = runtime.state if runtime else ZenAdapterState(
+            uuid.uuid4().hex, selected_ns, catalog_path=initial_snap.catalog_path,
+            max_concurrent=initial_snap.max_concurrent, cb_fail_threshold=initial_snap.cb_fail_threshold,
+            cb_reset_s=initial_snap.cb_reset_s,
+        )
+        if runtime is None:
+            _ = self._state.catalog.reload_now()
         self._runtime: ZenRuntime = runtime or ZenRuntime(
             self._state, self._config_resolver, launcher_path=self._launcher(settings, env),
         )
@@ -119,6 +129,8 @@ class ZenBackendAdapter(BackendAdapter):
     @override
     def execute_turn(self, ctx: TurnContext, sse_writer: StreamSink | None) -> TurnResult:
         """Передаёт ход рантайму, сохраняя точную типизацию SPI."""
+        if self._closed:
+            return TurnResult(state="error", rc=1, err="zen_closed")
         return self._runtime.execute_turn(ctx, sse_writer)
 
     @override
@@ -199,11 +211,17 @@ class ZenBackendAdapter(BackendAdapter):
             try:
                 _ = self.begin_drain()
             finally:
-                self._state.close()
-                if self._owns_temp_ns:
-                    shutil.rmtree(self._state.namespace_dir, ignore_errors=True)
-                self._started = False
-                self._closed = True
+                try:
+                    self._state.close()
+                finally:
+                    try:
+                        if self._owns_temp_ns:
+                            shutil.rmtree(self._state.namespace_dir, ignore_errors=True)
+                    finally:
+                        self._started = False
+                        self._closed = True
+
+    close = shutdown
 
 
 ZenAdapter = ZenBackendAdapter

@@ -152,7 +152,8 @@ def lint_types_compile() -> object:
 
 
 def zen_pytest() -> object:
-    tests = ["tests/test_phase4_zen_contract.py", "tests/unit/test_phase4_zen_unit.py"]
+    tests = ["tests/test_phase4_zen_contract.py", "tests/unit/test_phase4_zen_unit.py",
+             "tests/test_phase4_zen_resilience.py"]
     selected = tests if all((ROOT / name).is_file() for name in tests) else ["tests/test_phase2_contract.py"]
     return run_commands([["-m", "pytest", "-q", "-p", "no:cacheprovider", *selected]])
 

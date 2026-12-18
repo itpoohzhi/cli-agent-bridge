@@ -1,17 +1,21 @@
 """Чистый хелпер маршрута перезагрузки каталога моделей для одиночного адаптера.
 
-Не импортирует `adapters.*` и `bridges.*`: адаптер обнаруживается структурно
+Не импортирует `adapters.*` статически: адаптер обнаруживается структурно
 через `SupportsModelReload`, поэтому цикл зависимостей исключён.
 """
 
 from __future__ import annotations
 
+import importlib
 from collections.abc import Callable
-from typing import Final, Protocol, runtime_checkable
+from typing import Final, Protocol, cast, runtime_checkable
+
+from core.backend_adapter import BackendAdapter
 
 __all__ = (
     "RELOAD_PATHS",
     "SupportsModelReload",
+    "load_in_process_zen_adapter",
     "resolve_reload_handler",
     "single_adapter_server_version",
 )
@@ -36,3 +40,10 @@ def resolve_reload_handler(adapter: object) -> Callable[[], dict[str, object]] |
 def single_adapter_server_version(adapter_kind: str) -> str:
     """Значение `server_version` одиночного шлюза по виду адаптера."""
     return "opencode-zen-bridge/1.0" if adapter_kind == "opencode-zen" else "agy-bridge/1.0"
+
+
+def load_in_process_zen_adapter(factory: Callable[[], BackendAdapter] | None) -> BackendAdapter:
+    """Загружает Zen только после разрешения kill-switch владельцем runtime."""
+    if factory is None:
+        factory = cast(Callable[[], BackendAdapter], getattr(importlib.import_module("adapters.zen_adapter"), "ZenAdapter"))
+    return factory()
