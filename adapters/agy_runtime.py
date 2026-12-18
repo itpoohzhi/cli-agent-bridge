@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import io
 import json
@@ -50,6 +51,7 @@ class AgyRuntime:
         self.has_injected_spawn: bool = spawn_fn is not None
         self._spawn_fn: Callable[..., subprocess.Popen[bytes]] = spawn_fn or subprocess.Popen
         self._clock: Callable[[], float] = clock or time.monotonic
+        self._boot: tuple[float, float] = (time.time(), self._clock())
 
     @property
     def state(self) -> AgyAdapterState:
@@ -241,10 +243,8 @@ class AgyRuntime:
     @staticmethod
     def _terminate_group(pgid: int, sig: signal.Signals = signal.SIGTERM) -> None:
         """Сигнализирует только группе собственного дочернего процесса."""
-        try:
+        with contextlib.suppress(OSError):
             os.killpg(pgid, sig)
-        except OSError:
-            pass
 
     def _release_process(self, process: subprocess.Popen[bytes], snap: AgyConfigSnapshot) -> None:
         """Завершает процесс, закрывает каналы и освобождает регистрацию."""
@@ -273,15 +273,21 @@ class AgyRuntime:
         return self._state.admission.active_count
 
     def health_snapshot(self, *, draining: bool) -> dict[str, object]:
-        """Возвращает снимок готовности без файловых и сетевых обращений."""
-        snap = self._config_resolver.snapshot()
+        """Возвращает golden-снимок `:9887` из кэша состояния: 0 I/O, O(1)."""
+        if draining:
+            return {"ok": False, "draining": True, "active": self.active_count()}
+        snap, st, active = self._config_resolver.snapshot(), self._state, self.active_count()
         return {
-            "ok": not draining, "draining": draining, "transport": "agy-stream-json",
-            "active": self.active_count(), "max_concurrent": snap.max_concurrent,
-            "max_tool_calls": snap.max_tool_calls,
-            "tool_call_cap_cutoff_enabled": snap.tool_call_cap_cutoff_enabled,
-            "image_fallback": snap.image_fallback_enabled, "zero_canon_enabled": snap.zero_canon_enabled,
-            "config_revision": snap.revision, "owner_coverage": 47,
+            "ok": True, "active": active, "slots_active": active, "queued": 0, "agy_binary_sha256": "", "docker_slot": "",
+            "agy_home": str(st.namespace_dir), "boot_ts": self._boot[0], "uptime_s": int(self._clock() - self._boot[1]),
+            "git_head_sha": "", "transport": "agy-stream-json", "last_turn_resolved": "", "model": "", "native_tools": False, "tool_emulation": True, "tool_translation": True,
+            "hot_sessions": len(st.sessions.sessions), "max_concurrent": snap.max_concurrent, "max_tool_calls": snap.max_tool_calls,
+            "flags_snapshot": {"zero_canon_enabled": snap.zero_canon_enabled, "revision": snap.revision},
+            "resilience_flags": {"cutoff": snap.tool_call_cap_cutoff_enabled}, "hygiene_health": {"runs": st.hygiene_images.hygiene_runs},
+            "image_fallback": {"enabled": snap.image_fallback_enabled}, "images": snap.image_fallback_enabled,
+            "image_input_mode": "fallback" if snap.image_fallback_enabled else "off", "lossless_timeouts": {"max_s": snap.ext_max_timeout_s},
+            "stream_deadlines": {"first_token_s": snap.first_token_timeout_s, "idle_s": snap.ext_idle_timeout_s, "safety_cap_s": snap.ext_max_timeout_s},
+            "sqlite_breaker_state": "closed", "sqlite_divergence_count": 0, "sqlite_drain_deadline_count": 0, "sqlite_reasoning_mode": "off",
         }
 
     def shutdown(self) -> None:

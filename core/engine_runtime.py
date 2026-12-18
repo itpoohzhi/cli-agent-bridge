@@ -239,14 +239,18 @@ class _SingleAdapterHandler(BaseHTTPRequestHandler):
     runtime: ClassVar[EngineRuntime]
     routes: ClassVar[_Routes]
     close_connection: bool
+    server_version = "agy-bridge/1.0"
     def _send_json(self, status: int, payload: dict[str, object]) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        draining = self.routes.draining()
+        draining, path = self.routes.draining(), self.path.split("?", 1)[0]
+        health, chat = path in ("/health", "/v1/health"), path in ("/v1/chat/completions", "/chat/completions")
+        wire = (health and draining) or (chat and status == 503)  # эталон :9887: draining-ответы без charset
+        build = health and not draining
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", "application/json" if wire else "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        for key, value in self.runtime.collect_response_headers(peer_host=self.client_address[0],
-                draining=draining, retry_after_s=self.runtime.retry_after_s if status == 503 else None, include_build_headers=not draining):
+        for key, value in self.runtime.collect_response_headers(peer_host=self.client_address[0], draining=wire,
+                retry_after_s=self.runtime.retry_after_s if chat and status == 503 else None, include_build_headers=build):
             self.send_header(key, value)
         self.end_headers()
         _ = self.wfile.write(body)
