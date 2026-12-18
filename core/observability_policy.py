@@ -1,15 +1,35 @@
 from __future__ import annotations
 
-# Pure Zero-I/O observability policy: loopback gate, rate limit, allowlist.
-# No I/O, no clocks, no mutable module state; caller owns the bucket dict.
+# Чистая политика наблюдаемости без ввода-вывода и часов.
+# Изменяемым состоянием корзины владеет вызывающая сторона.
 
 import ipaddress
 import math
 from collections.abc import Callable, Iterable, Mapping
 from types import MappingProxyType
-from typing import cast
+from typing import TypedDict, Unpack, cast
+from urllib.parse import parse_qs, urlsplit
+
+from core.adapter_hooks import HealthDetails
 
 OBSERVABILITY_SCHEMA_VERSION = "1.0"
+OBSERVABILITY_SCHEMA_VERSION_V2 = "2"
+AdapterHealth = Mapping[str, HealthDetails | Mapping[str, object]]
+
+
+class ObservabilityPayloadOptions(TypedDict, total=False):
+    """Необязательные именованные параметры проекции."""
+
+    schema_version: str
+    adapters: AdapterHealth | None
+
+
+class ObservabilityEndpointOptions(TypedDict, total=False):
+    """Необязательные именованные параметры HTTP-обработчика."""
+
+    adapters: Mapping[str, object] | None
+    service: str
+
 ADMISSION_ALLOWLIST_KEYS = (
     "active",
     "idle",
@@ -20,10 +40,14 @@ ADMISSION_ALLOWLIST_KEYS = (
 )
 P12_PGID_ALLOWLIST_KEYS = ("active", "quarantined", "bound")
 _ROTATION_KEY_BLOCKLIST = ("path", "token", "secret", "detached_pgids")
+_HEALTH_KEY_BLOCKLIST = (
+    "path", "home", "dir", "file", "token", "secret", "key", "auth", "cookie",
+    "env", "detached_pgids",
+)
 
 
 def is_loopback_ip(peer_host: str | None) -> bool:
-    """True only for loopback IPs, incl. IPv4-mapped IPv6; junk -> False."""
+    """Проверяет loopback, включая IPv4 в IPv6; мусор отклоняется."""
     raw = (peer_host or "").strip()
     stripped = raw[1:-1] if raw.startswith("[") and raw.endswith("]") else raw
     host = stripped.split("%", 1)[0]
@@ -46,7 +70,7 @@ _ALLOWED_HEADER_VALS: Mapping[str, tuple[str, ...]] = MappingProxyType(
 
 
 def _has_forbidden_security_headers(headers: object) -> bool:
-    """Fail-closed header scan: reject invalid containers, duplicates, bad values."""
+    """Отклоняет неверные контейнеры, дубликаты и опасные значения заголовков."""
     try:
         items_fn = cast("Callable[[], Iterable[object]]", getattr(headers, "items"))
         raw = list(items_fn())
@@ -66,7 +90,7 @@ def _has_forbidden_security_headers(headers: object) -> bool:
 
 
 def is_observability_request_allowed(peer_host: str | None, headers: object) -> bool:
-    """Loopback-only gate rejecting cross-site, proxied, and conflicting headers."""
+    """Разрешает loopback без межсайтовых, прокси и конфликтующих заголовков."""
     return is_loopback_ip(peer_host) and not _has_forbidden_security_headers(headers)
 
 
@@ -76,7 +100,7 @@ def step_token_bucket(
     rate_per_s: float = 10.0,
     burst: float = 20.0,
 ) -> bool:
-    """Consume one token from the caller-owned bucket; True if allowed."""
+    """Расходует токен корзины вызывающей стороны; возвращает разрешение."""
     bad_cfg = not all(map(math.isfinite, (now_ts, rate_per_s, burst)))
     if bad_cfg or rate_per_s < 0.0 or burst < 1.0:
         raise ValueError("token bucket requires finite rate_per_s >= 0 and burst >= 1")
@@ -113,15 +137,73 @@ def _project_rotation(source: Mapping[str, object]) -> dict[str, bool | int | fl
     return out
 
 
+def parse_observability_schema_version(raw_path: str) -> str | None:
+    """Разрешает только одну явно поддерживаемую версию без понижения."""
+    try:
+        query = parse_qs(urlsplit(raw_path).query, keep_blank_values=True)
+    except ValueError:
+        return None
+    versions = query.get("schema_version", [OBSERVABILITY_SCHEMA_VERSION])
+    if len(versions) != 1:
+        return None
+    return {"1": "1.0", "1.0": "1.0", "2": "2", "2.0": "2"}.get(versions[0])
+
+
+def _safe_health_value(value: object) -> bool:
+    """Допускает только конечные скаляры и короткие строки без путей и URL."""
+    if type(value) in (bool, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, str):
+        return (len(value) <= 128 and (not value or value.isprintable())
+                and not value.startswith(("/", "~/", "file://", "\\"))
+                and ":/" not in value)
+    return False
+
+
+def _project_health_fields(fields: object) -> dict[str, object]:
+    """Фильтрует диагностические поля по именам и безопасным значениям."""
+    if not isinstance(fields, Mapping):
+        return {}
+    source = cast("Mapping[object, object]", fields)
+    return {
+        key: value for key, value in source.items()
+        if isinstance(key, str)
+        and not any(map(key.lower().__contains__, _HEALTH_KEY_BLOCKLIST))
+        and _safe_health_value(value)
+    }
+
+
+def project_adapter_health_details(adapters: AdapterHealth | None) -> dict[str, dict[str, object]]:
+    """Строит безопасные снимки готовности без обращения к адаптерам."""
+    result: dict[str, dict[str, object]] = {}
+    for name, details in (adapters or {}).items():
+        if isinstance(details, HealthDetails):
+            ready, active, fields = details.ready, details.active_count, details.fields
+        else:
+            ready, active, fields = details.get("ready"), details.get("active_count"), details.get("fields")
+        result[name] = {
+            "ready": ready if type(ready) is bool else False,
+            "active_count": active if type(active) is int else 0,
+            "fields": _project_health_fields(fields),
+        }
+    return result
+
+
 def project_observability_payload(
     admission: Mapping[str, object],
     p12_pgid: Mapping[str, object],
     p13_rotation: Mapping[str, object],
     service: str = "hub",
+    **options: Unpack[ObservabilityPayloadOptions],
 ) -> dict[str, object]:
-    """Project exactly five top-level keys with strict per-section allowlists."""
-    return {
-        "schema_version": OBSERVABILITY_SCHEMA_VERSION,
+    """Сохраняет пять ключей V1 и добавляет безопасные адаптеры только в V2."""
+    version = options.get("schema_version", OBSERVABILITY_SCHEMA_VERSION)
+    if version not in (OBSERVABILITY_SCHEMA_VERSION, OBSERVABILITY_SCHEMA_VERSION_V2):
+        raise ValueError("unsupported_schema_version")
+    payload: dict[str, object] = {
+        "schema_version": version,
         "service": service,
         "admission": _project_counts(
             admission, ADMISSION_ALLOWLIST_KEYS, "max_idle_age_s"
@@ -129,3 +211,6 @@ def project_observability_payload(
         "p12_pgid": _project_counts(p12_pgid, P12_PGID_ALLOWLIST_KEYS, ""),
         "p13_rotation": _project_rotation(p13_rotation),
     }
+    if version == OBSERVABILITY_SCHEMA_VERSION_V2:
+        payload["adapters"] = project_adapter_health_details(options.get("adapters"))
+    return payload
