@@ -51,7 +51,6 @@ DRAIN_TIMEOUT_S: float = DEFAULT_DRAIN_TIMEOUT_S
 DEFAULT_DRAIN_SECONDS: float = DRAIN_TIMEOUT_S
 DEFAULT_DRAIN_QOS_GRACE_S: float = 15.0
 
-
 def _safe_env_float(key: str, default: float, *, allow_zero: bool = False) -> float:
     raw = os.environ.get(key)
     if raw is None or not str(raw).strip():
@@ -63,11 +62,9 @@ def _safe_env_float(key: str, default: float, *, allow_zero: bool = False) -> fl
     ok = value >= 0.0 if allow_zero else value > 0.0
     return value if math.isfinite(value) and ok else default
 
-
 def _drain_grace_from_env() -> float:
     """Возвращает окно grace для ожидающих интерактивных запросов при drain."""
     return _safe_env_float("BRIDGE_DRAIN_QOS_GRACE_S", DEFAULT_DRAIN_QOS_GRACE_S, allow_zero=True)
-
 
 RETRY_AFTER_S: int = DEFAULT_RETRY_AFTER_S
 ORPHAN_SIGTERM_GRACE_S: float = _safe_env_float("BRIDGE_ORPHAN_SIGTERM_GRACE_S", 1.0)
@@ -84,7 +81,6 @@ KNOWN_CHILD_BINARIES = frozenset(
     }
 )
 
-
 def _process_probe_timeout_s() -> float:
     """Возвращает настраиваемый бюджет проверки процесса через ps."""
     try:
@@ -92,7 +88,6 @@ def _process_probe_timeout_s() -> float:
     except ValueError:
         return 2.0
     return value if math.isfinite(value) and value > 0 else 2.0
-
 
 def has_live_parent(pid: int, entry: Mapping[str, object]) -> bool:
     """Защищает потомков живого экземпляра; неопределённость запрещает сигнал."""
@@ -126,7 +121,6 @@ def has_live_parent(pid: int, entry: Mapping[str, object]) -> bool:
     except (OSError, ValueError, subprocess.SubprocessError):
         return True
 
-
 def _matches_start_signature(pid: int, expected: str) -> bool:
     """Повторно сверяет подписанную личность непосредственно перед сигналом."""
     if not expected:
@@ -140,14 +134,12 @@ def _matches_start_signature(pid: int, expected: str) -> bool:
         return False
     return identity.returncode == 0 and identity.stdout.strip() == expected
 
-
 class DrainState:
     """Фазы жизненного цикла HTTP-хаба при перезапуске."""
 
     READY = "READY"
     DRAINING = "DRAINING"
     STOPPED = "STOPPED"
-
 
 class KeepaliveController:
     """Контроллер интервала SSE keepalive (`<= 10.0` с для защиты от обрыва прокси/туннеля)."""
@@ -191,7 +183,6 @@ class KeepaliveController:
             ensure_ascii=False,
         )
         return f"data: {payload}\n\n"
-
 
 class QoSSlotManager:
     """Ограниченная очередь ходов с резервом слотов для интерактивных запросов."""
@@ -360,10 +351,8 @@ class QoSSlotManager:
                 "reserved_interactive": self.reserved_interactive,
             }
 
-
 _qos_manager: QoSSlotManager | None = None
 _qos_manager_lock = threading.Lock()
-
 
 def get_qos_manager(
     max_concurrent: int = 128,
@@ -387,18 +376,15 @@ def get_qos_manager(
             )
         return _qos_manager
 
-
 def set_qos_manager(mgr: QoSSlotManager | None) -> None:
     """Устанавливает процессный синглтон `QoSSlotManager` (для wiring/тестов)."""
     global _qos_manager
     with _qos_manager_lock:
         _qos_manager = mgr
 
-
 def reset_qos_manager() -> None:
     """Сбрасывает процессный синглтон `QoSSlotManager`."""
     set_qos_manager(None)
-
 
 class HubLifecycleManager:
     """Координатор сигналов `SIGTERM`/`SIGINT`, фазы `DRAINING` и уборки сирот."""
@@ -408,16 +394,11 @@ class HubLifecycleManager:
         workspace: Path | str | Callable[[], Path] | None = None,
         *,
         state_dir: Path | str | Callable[[], Path] | None = None,
-        turn_manager: TurnSessionManager | None = None,
-        active_turns_fn: Callable[[], int] | None = None,
-        force_kill_fn: Callable[[], None] | None = None,
-        drain_timeout_s: float | None = None,
-        retry_after_s: int = RETRY_AFTER_S,
-        orphan_grace_s: float = ORPHAN_SIGTERM_GRACE_S,
-        drain_enabled_fn: Callable[[], bool] | None = None,
-        log_fn: Callable[[str], None] | None = None,
-        on_shutdown_complete: Callable[[], None] | None = None,
-        on_drain_start_fn: Callable[[], Any] | None = None,
+        turn_manager: TurnSessionManager | None = None, active_turns_fn: Callable[[], int] | None = None,
+        force_kill_fn: Callable[[], None] | None = None, drain_timeout_s: float | None = None,
+        retry_after_s: int = RETRY_AFTER_S, orphan_grace_s: float = ORPHAN_SIGTERM_GRACE_S,
+        drain_enabled_fn: Callable[[], bool] | None = None, log_fn: Callable[[str], None] | None = None,
+        on_shutdown_complete: Callable[[], None] | None = None, on_drain_start_fn: Callable[[], Any] | None = None,
     ) -> None:
         ws_source = workspace if workspace is not None else (state_dir or ".")
         self._explicit_state_dir = state_dir
@@ -430,10 +411,7 @@ class HubLifecycleManager:
         self.drain_timeout_s = float(drain_timeout_s)
         self.retry_after_s = int(retry_after_s)
         self.orphan_grace_s = float(orphan_grace_s)
-        self._drain_enabled_fn = drain_enabled_fn or (
-            lambda: os.environ.get("BRIDGE_DRAIN_ON_SHUTDOWN", os.environ.get("DSH_BRIDGE_DRAIN_ENABLED", "true")).strip().lower()
-            in ("1", "true", "yes", "on")
-        )
+        self._drain_enabled_fn = drain_enabled_fn or (lambda: os.environ.get("BRIDGE_DRAIN_ON_SHUTDOWN", os.environ.get("DSH_BRIDGE_DRAIN_ENABLED", "true")).strip().lower() in ("1", "true", "yes", "on"))
         self._log_fn = log_fn
         self._on_shutdown_complete = on_shutdown_complete or force_kill_fn
         self._on_drain_start_fn = on_drain_start_fn
@@ -446,6 +424,7 @@ class HubLifecycleManager:
         self._server: Any = None
         self._drain_thread: threading.Thread | None = None
         self.keepalive = KeepaliveController()
+        self._replenishment_blocked: bool = False
 
     @property
     def workspace(self) -> Path:
@@ -456,11 +435,7 @@ class HubLifecycleManager:
         if self.turn_manager is not None:
             return self.turn_manager.children_path
         if self._explicit_state_dir is not None:
-            sd = Path(
-                self._explicit_state_dir()
-                if callable(self._explicit_state_dir)
-                else self._explicit_state_dir
-            )
+            sd = Path(self._explicit_state_dir() if callable(self._explicit_state_dir) else self._explicit_state_dir)
             if (sd / "children.json").exists() or not (sd / "state").is_dir():
                 return sd / "children.json"
         return self.workspace / "state" / "children.json"
@@ -468,6 +443,26 @@ class HubLifecycleManager:
     def accepting(self) -> bool:
         """Возвращает `True` только пока хаб в `READY` и shutdown не запрошен."""
         return self.state == DrainState.READY and not self.shutdown_requested.is_set()
+
+    def try_admit(self) -> bool:
+        """Атомарная точка линеаризации с `begin_drain_gate`: допускает ход только при READY без drain."""
+        with self._lock:
+            return self.state == DrainState.READY and not self.shutdown_requested.is_set() and not self._replenishment_blocked
+
+    def replenishment_allowed(self) -> bool:
+        """Возвращает `True`, если пополнение воркеров ещё разрешено (drain не начат)."""
+        with self._lock:
+            return not self._replenishment_blocked and self.accepting()
+
+    def begin_drain_gate(self) -> tuple[bool, int]:
+        """Атомарно блокирует пополнение и однократно переводит `READY` в `DRAINING`."""
+        with self._lock:
+            self._replenishment_blocked = True
+            started_now = self.state not in (DrainState.DRAINING, DrainState.STOPPED)
+            if started_now:
+                self.state = DrainState.DRAINING
+                self.drain_started.set()
+            return started_now, self._safe_active_count()
 
     def _effective_drain_budget(self) -> tuple[float, bool, float | None]:
         if self.drain_timeout_s <= 0.0:
@@ -569,6 +564,7 @@ class HubLifecycleManager:
     def run_drain_once(self) -> dict[str, Any]:
         """Выполняет фазу `DRAINING` в фоновом потоке (идемпотентно)."""
         with self._lock:
+            self._replenishment_blocked = True
             if self.state in (DrainState.DRAINING, DrainState.STOPPED):
                 return {"interrupted_turn_ids": [], "state": self.state}
             self.state = DrainState.DRAINING
@@ -870,6 +866,7 @@ class HubLifecycleManager:
             self.state = DrainState.READY
             self.last_signal = None
             self._drain_thread = None
+            self._replenishment_blocked = False
 
     reset_state = reset
     reset_for_tests = reset

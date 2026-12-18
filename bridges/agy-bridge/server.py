@@ -153,7 +153,9 @@ from agy_runtime import (  # noqa: E402
     sqlite_tail_lifecycle, sse_body_runner, sse_stream_helpers, tool_turn_helpers, turn_usage_finalize as _u_fin, zc_static_cwd, zero_canon_profile,
 )
 from agy_runtime.effort_reject_fallback import preflight_agy_request as _preflight_agy_request  # noqa: E402
+from adapters.agy_adapter import AgyBackendAdapter  # noqa: E402
 from core.agy_dynamic_config_path import resolve_agy_dynamic_config_path  # noqa: E402
+from core.engine_runtime import BridgeByteBudget, EngineHTTPServer, EngineRuntime  # noqa: E402
 from core.legacy_history_divergence import (  # noqa: E402
     compute_legacy_history_snapshot,
     evaluate_legacy_history_divergence,
@@ -6214,24 +6216,8 @@ def _client_gone(sock: socket.socket) -> bool:
         return True
 
 
-class _ByteBudget:
-    """Резерв байт по заявленному Content-Length до чтения тела."""
-
-    def __init__(self, total: int):
-        self.total = total
-        self.used = 0
-        self.lock = threading.Lock()
-
-    def reserve(self, amount: int) -> bool:
-        with self.lock:
-            if self.used + amount > self.total:
-                return False
-            self.used += amount
-            return True
-
-    def release(self, amount: int) -> None:
-        with self.lock:
-            self.used = max(0, self.used - amount)
+# Общий потокобезопасный байтовый бюджет допуска (`core.engine_runtime`), без дубляжа.
+_ByteBudget = BridgeByteBudget
 
 
 # ---- Step-scoped usage: итоговое нормализованное usage попытки ---------------------------
@@ -8164,26 +8150,27 @@ class Handler(BaseHTTPRequestHandler):
 Handler._error_body = staticmethod(_TURN_RESILIENCE.masked_error_body(Handler._error_body))
 
 
-class Server(ThreadingHTTPServer):
-    """HTTP-сервер с семафором числа соединений на уровне приёма."""
+class Server(EngineHTTPServer):
+    """Тонкий фасад AGY поверх общего `EngineHTTPServer` (без дубляжа семафора приёма)."""
 
     daemon_threads = True
     request_queue_size = _env_int("AGY_HTTP_REQUEST_QUEUE_SIZE", 64, 16, 4096)
-    allow_reuse_address = True
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         handle_accept_error(client_address, _log, lambda: ThreadingHTTPServer.handle_error(self, request, client_address), DYNAMIC_CONFIG_PATH)
-    def __init__(self, *args: Any, **kwargs: Any):
-        super().__init__(*args, **kwargs)
-        self._conn_sem = threading.BoundedSemaphore(
-            int(FLEET["admission"]["max_http_connections"])
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        rt = EngineRuntime.for_single_adapter(
+            AgyBackendAdapter(release_root=ROOT, env=os.environ),
+            git_head_sha=BUILD_INFO.git_head_sha, boot_ts=f"{BUILD_INFO.boot_ts:.3f}", env=os.environ,
         )
-        self._listener_close_lock = threading.Lock()
-        self._listener_closed = False
+        kwargs.setdefault("runtime", rt)
+        kwargs.setdefault("max_connections", int(FLEET["admission"]["max_http_connections"]))
+        super().__init__(*args, **kwargs)
 
     def graceful_close_listener(self) -> None:
         """Идемпотентно закрывает только listener, сохраняя принятые соединения."""
-        with self._listener_close_lock:
+        with self._lock:
             if self._listener_closed:
                 return
             try:
@@ -8197,50 +8184,6 @@ class Server(ThreadingHTTPServer):
             except OSError:
                 pass
             self._listener_closed = True
-
-    def _send_raw_503(self, request: socket.socket) -> None:
-        body = json.dumps(
-            {
-                "error": {
-                    "message": "bridge overloaded: connection limit",
-                    "type": "overloaded",
-                    "code": 503,
-                },
-            }
-        ).encode("utf-8")
-        head = (
-            b"HTTP/1.1 503 Service Unavailable\r\n"
-            b"Content-Type: application/json; charset=utf-8\r\n"
-            b"Content-Length: " + str(len(body)).encode() + b"\r\n"
-            b"Connection: close\r\n\r\n"
-        )
-        request.sendall(head + body)
-
-    def process_request(
-        self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
-    ) -> None:
-        if not self._conn_sem.acquire(blocking=False):
-            try:
-                peer = f"{client_address[0]}:{client_address[1]}"
-            except (TypeError, IndexError):
-                peer = "unknown"
-            _log(f"reject reason=overloaded model=unknown model_len=0 client={peer}")
-            sock = request if isinstance(request, socket.socket) else request[1]
-            try:
-                self._send_raw_503(sock)
-            except OSError:
-                pass
-            self.shutdown_request(request)
-            return
-        super().process_request(request, client_address)
-
-    def process_request_thread(
-        self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
-    ) -> None:
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._conn_sem.release()
 
 
 def _sweep_workspace(cutoff_s: float = SWEEP_CUTOFF_S) -> int:
