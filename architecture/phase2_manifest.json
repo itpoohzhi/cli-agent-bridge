@@ -1,0 +1,909 @@
+{
+  "schema_version": "phase2-manifest/1",
+  "implementation_base_commit": "71c946401f21f894db0229158d22112bb74bbb74",
+  "frozen_monoliths_base_commit": "76723e651261fcad61ef0c993feb63b50c254868",
+  "protected_zero_diff_files": [
+    "deploy/accept_proxy.py",
+    "deploy/blue_green_rollout.py"
+  ],
+  "state_owner_positions": {
+    "_ANTHROPIC_PROBE": "probes_cache",
+    "_LIVE_CATALOG_PROBE": "probes_cache",
+    "_HYGIENE_LOCK": "hygiene_images",
+    "_HYGIENE_RT": "hygiene_images",
+    "_PERSISTENT_POOL": "supervisor_lossless",
+    "_config_lock": "probes_cache",
+    "_AGY_HOME_LOCK": "hygiene_images",
+    "_AGY_AUTH_SIGNATURES": "probes_cache",
+    "_active": "admission",
+    "_active_lock": "admission",
+    "_slots": "admission",
+    "_last_ok": "admission",
+    "_session_store_lock": "sessions",
+    "_session_store": "sessions",
+    "_in_flight_cids": "sessions",
+    "_sessions_file_lock": "sessions",
+    "_active_cid_owners": "sessions",
+    "_sqlite_guard_lock": "sessions",
+    "_sha_cache_lock": "probes_cache",
+    "_sha_compute_lock": "probes_cache",
+    "_sha_cache": "probes_cache",
+    "_image_flag_lock": "hygiene_images",
+    "_image_fallback_flag_lock": "hygiene_images",
+    "_active_img_dirs": "hygiene_images",
+    "_retained_img_dirs": "hygiene_images",
+    "_COLD_FLAGS": "probes_cache",
+    "_cfg_lock": "probes_cache",
+    "_WAL_CHECKPOINT_LOCK": "sessions",
+    "_JOB_REGISTRY": "supervisor_lossless",
+    "_supervisor": "supervisor_lossless",
+    "_LIFECYCLE": "supervisor_lossless",
+    "_CONTINUITY": "sessions",
+    "_NOTICE_POLICY": "hygiene_images",
+    "agy_runtime.auth_generation": "probes_cache",
+    "agy_runtime.capability_guard": "probes_cache",
+    "agy_runtime.deadline_ingress": "admission",
+    "agy_runtime.effort_reject_fallback": "admission",
+    "agy_runtime.long_session_config": "sessions",
+    "agy_runtime.lossless_delivery_sync": "supervisor_lossless",
+    "agy_runtime.lossless_failure_bridge": "supervisor_lossless",
+    "agy_runtime.lossless_prompt_facade": "supervisor_lossless",
+    "agy_runtime.lossless_streaming_delivery": "supervisor_lossless",
+    "agy_runtime.process_supervisor": "supervisor_lossless",
+    "agy_runtime.session_resume_adapter": "sessions",
+    "agy_runtime.slot_and_session": "sessions",
+    "agy_runtime.sse_body_runner": "supervisor_lossless",
+    "agy_runtime.zero_canon_profile": "probes_cache"
+  },
+  "forbidden_legacy_agy_modules": [
+    "auth_generation",
+    "capability_guard",
+    "deadline_ingress",
+    "effort_reject_fallback",
+    "long_session_config",
+    "lossless_delivery_sync",
+    "lossless_failure_bridge",
+    "lossless_prompt_facade",
+    "lossless_streaming_delivery",
+    "process_supervisor",
+    "session_resume_adapter",
+    "slot_and_session",
+    "sse_body_runner",
+    "zero_canon_profile"
+  ],
+  "agy_config_catalog": {
+    "AGY_ADAPTER_HEADER_ALLOWLIST": "startup",
+    "AGY_ADAPTIVE_ADMISSION_ENABLED": "startup",
+    "AGY_ALLOWED_COMMON_KEYS": "secret",
+    "AGY_ALLOWED_MODELS_FILE": "startup",
+    "AGY_ANTHROPIC_ENABLED": "startup",
+    "AGY_AUTH_HOT_RELOAD_ENABLED": "startup",
+    "AGY_AUTH_QUOTA_BUMP_COOLDOWN_S": "startup",
+    "AGY_AUTH_ROOT": "startup",
+    "AGY_BIN": "startup",
+    "AGY_BOUNDED_STATE_ENABLED": "startup",
+    "AGY_BRIDGE": "startup",
+    "AGY_BRIDGE_": "startup",
+    "AGY_BRIDGE_AGENT_CLI_MODE": "startup",
+    "AGY_BRIDGE_AGY_BIN": "startup",
+    "AGY_BRIDGE_ANCHOR_USER_NO_ASSISTANT_MAX": "startup",
+    "AGY_BRIDGE_ANCHOR_USER_TAIL_COUNT": "startup",
+    "AGY_BRIDGE_ASK_CLI_MODE": "startup",
+    "AGY_BRIDGE_ATTACHMENT_TOOL": "startup",
+    "AGY_BRIDGE_BASE_IDLE_TIMEOUT_S": "startup",
+    "AGY_BRIDGE_BRAIN": "startup",
+    "AGY_BRIDGE_BREAKER_COOLDOWN_S": "startup",
+    "AGY_BRIDGE_BREAKER_FAILURES": "startup",
+    "AGY_BRIDGE_BREAKER_PROBE_LEASE_S": "startup",
+    "AGY_BRIDGE_CLEAN_HOME": "startup",
+    "AGY_BRIDGE_COMPACT_TOOLS_MODE": "startup",
+    "AGY_BRIDGE_CONTINUITY_MAX_LINKS": "startup",
+    "AGY_BRIDGE_CONVERSATIONS": "startup",
+    "AGY_BRIDGE_CORR_MAX_LEN": "startup",
+    "AGY_BRIDGE_DEBUG": "startup",
+    "AGY_BRIDGE_DIRECT_MODE": "startup",
+    "AGY_BRIDGE_DISABLE_SLASH_COMMANDS": "startup",
+    "AGY_BRIDGE_DRAIN_FAST_PATH_ENABLED": "startup",
+    "AGY_BRIDGE_DRAIN_JOIN": "startup",
+    "AGY_BRIDGE_DRAIN_MIN": "startup",
+    "AGY_BRIDGE_DRAIN_POLL_STEP_S": "startup",
+    "AGY_BRIDGE_DRAIN_WINDOW_S": "startup",
+    "AGY_BRIDGE_DYNAMIC_CONFIG_MAX_BYTES": "reloadable",
+    "AGY_BRIDGE_DYNAMIC_CONFIG_PATH": "reloadable",
+    "AGY_BRIDGE_EFFORT_REJECT_FALLBACK_ENABLED": "reloadable",
+    "AGY_BRIDGE_EMIT_TOOL_START_TRACE": "startup",
+    "AGY_BRIDGE_EMIT_TOOL_TRACE": "startup",
+    "AGY_BRIDGE_EMULATE_CLI_MODE": "startup",
+    "AGY_BRIDGE_EMULATE_SETTINGS_ISOLATION_ENABLED": "startup",
+    "AGY_BRIDGE_ENABLE_HEAD_PRUNING": "startup",
+    "AGY_BRIDGE_ENABLE_SESSION_PERSISTENCE": "startup",
+    "AGY_BRIDGE_ENABLE_TRANSIENT_502_RECOVERY": "reloadable",
+    "AGY_BRIDGE_EXPOSE_CONV_HEADER": "startup",
+    "AGY_BRIDGE_EXPOSE_EFFORT_HEADERS": "startup",
+    "AGY_BRIDGE_EXT_MAX_TIMEOUT_S": "startup",
+    "AGY_BRIDGE_FINAL_FLUSH_S": "startup",
+    "AGY_BRIDGE_FIRST_TOKEN_TIMEOUT": "secret",
+    "AGY_BRIDGE_FIRST_TOKEN_TIMEOUT_S": "secret",
+    "AGY_BRIDGE_FLEET": "startup",
+    "AGY_BRIDGE_HARD_FRAME_CLAMP_BYTES": "startup",
+    "AGY_BRIDGE_HOST": "startup",
+    "AGY_BRIDGE_IDLE_TIMEOUT": "startup",
+    "AGY_BRIDGE_IDLE_TIMEOUT_S": "startup",
+    "AGY_BRIDGE_INPUT_GUARD_MODE": "startup",
+    "AGY_BRIDGE_JOB_BUFFER_MAX_BYTES": "startup",
+    "AGY_BRIDGE_JOB_MAX_ENTRIES": "startup",
+    "AGY_BRIDGE_JOB_TTL_S": "startup",
+    "AGY_BRIDGE_JOIN_TIMEOUT_S": "startup",
+    "AGY_BRIDGE_KEEPALIVE": "startup",
+    "AGY_BRIDGE_KEEPALIVE_S": "startup",
+    "AGY_BRIDGE_KEY": "secret",
+    "AGY_BRIDGE_KILL_INT_GRACE_S": "startup",
+    "AGY_BRIDGE_KILL_TERM_GRACE_S": "startup",
+    "AGY_BRIDGE_LAZY_PROMPT_ENABLED": "startup",
+    "AGY_BRIDGE_LIFECYCLE_IDLE_TTL_S": "startup",
+    "AGY_BRIDGE_LIFECYCLE_MAX_TTL_S": "startup",
+    "AGY_BRIDGE_LIFECYCLE_MAX_TURNS": "startup",
+    "AGY_BRIDGE_LIVENESS_GATED_TIMEOUT_ENABLED": "startup",
+    "AGY_BRIDGE_LOG_ROTATION_ENABLED": "startup",
+    "AGY_BRIDGE_LOSSLESS_ACK_SLIDING_ENABLED": "reloadable",
+    "AGY_BRIDGE_LOSSLESS_CHUNK_ACK_TIMEOUT_S": "reloadable",
+    "AGY_BRIDGE_LOSSLESS_CHUNK_FRAMING_ENABLED": "reloadable",
+    "AGY_BRIDGE_LOSSLESS_ENABLED": "reloadable",
+    "AGY_BRIDGE_LOSSLESS_FAILURE_DETAIL_ENABLED": "reloadable",
+    "AGY_BRIDGE_LOSSLESS_FINAL_TURN_IDLE_TIMEOUT_S": "reloadable",
+    "AGY_BRIDGE_LOSSLESS_KILL_GRACE_S": "reloadable",
+    "AGY_BRIDGE_LOSSLESS_MAX_CHUNKS": "reloadable",
+    "AGY_BRIDGE_LOSSLESS_MAX_CONCURRENCY": "reloadable",
+    "AGY_BRIDGE_LOSSLESS_MAX_QUEUE": "reloadable",
+    "AGY_BRIDGE_LOSSLESS_QUEUE_WAIT_S": "reloadable",
+    "AGY_BRIDGE_MAX_CONCURRENT": "startup",
+    "AGY_BRIDGE_MAX_CONTENT_BYTES": "startup",
+    "AGY_BRIDGE_MAX_CONTENT_BYTES_PER_TURN": "startup",
+    "AGY_BRIDGE_MAX_CONTENT_STEPS": "startup",
+    "AGY_BRIDGE_MAX_DIVERGENT_BYTES": "startup",
+    "AGY_BRIDGE_MAX_PROMPT_BYTES": "startup",
+    "AGY_BRIDGE_MAX_PROMPT_BYTES_CAP": "reloadable",
+    "AGY_BRIDGE_MAX_REASONING_BYTES": "startup",
+    "AGY_BRIDGE_MAX_RETAINED_DIVERGENT_BYTES": "startup",
+    "AGY_BRIDGE_MAX_STEPS": "startup",
+    "AGY_BRIDGE_MAX_STEPS_TRACKED": "startup",
+    "AGY_BRIDGE_MAX_STEP_BLOB_BYTES": "startup",
+    "AGY_BRIDGE_MAX_TOOL_MARKERS": "startup",
+    "AGY_BRIDGE_MAX_TOOL_MARKERS_PER_TURN": "startup",
+    "AGY_BRIDGE_MIN_ATTEMPT_S": "startup",
+    "AGY_BRIDGE_MODEL": "startup",
+    "AGY_BRIDGE_ORPHAN_CONCURRENCY_MAX": "startup",
+    "AGY_BRIDGE_ORPHAN_TOOLLESS_ENABLED": "startup",
+    "AGY_BRIDGE_PERSISTENT_DRAIN_WINDOW_S": "startup",
+    "AGY_BRIDGE_PERSISTENT_FAST_DRAIN_ENABLED": "startup",
+    "AGY_BRIDGE_PERSISTENT_FAST_DRAIN_MIN_S": "startup",
+    "AGY_BRIDGE_PERSISTENT_FRESH_ROTATE_ENABLED": "startup",
+    "AGY_BRIDGE_PERSISTENT_IDLE_S": "startup",
+    "AGY_BRIDGE_PERSISTENT_LEASE_WAIT_S": "startup",
+    "AGY_BRIDGE_PERSISTENT_MAX_RSS_MB": "startup",
+    "AGY_BRIDGE_PERSISTENT_MAX_SLOTS": "startup",
+    "AGY_BRIDGE_PERSISTENT_MAX_TURNS": "startup",
+    "AGY_BRIDGE_PERSISTENT_PUMP_TICK_S": "startup",
+    "AGY_BRIDGE_PERSISTENT_TTL_S": "startup",
+    "AGY_BRIDGE_PERSISTENT_WORKER_ENABLED": "startup",
+    "AGY_BRIDGE_PGID_QUARANTINE_ENABLED": "startup",
+    "AGY_BRIDGE_POLL_BUCKET_CAPACITY_TENTHS": "startup",
+    "AGY_BRIDGE_POLL_BUCKET_REFILL_TENTHS_PER_S": "startup",
+    "AGY_BRIDGE_POLL_COST_TENTHS": "startup",
+    "AGY_BRIDGE_POLL_REFILL_PER_SEC_TENTHS": "startup",
+    "AGY_BRIDGE_PORT": "startup",
+    "AGY_BRIDGE_POST_TURN_ANCHOR_ENABLED": "startup",
+    "AGY_BRIDGE_PREFIX": "non_env",
+    "AGY_BRIDGE_PRINT_TIMEOUT": "startup",
+    "AGY_BRIDGE_PROC_EXIT_WAIT_S": "startup",
+    "AGY_BRIDGE_PRUNE_EDGE_MIN_BYTES": "startup",
+    "AGY_BRIDGE_PRUNE_MIN_BUDGET_BYTES": "startup",
+    "AGY_BRIDGE_QUEUE_KEEPALIVE_INTERVAL_S": "startup",
+    "AGY_BRIDGE_QUEUE_POLL_S": "startup",
+    "AGY_BRIDGE_QUEUE_TIMEOUT": "startup",
+    "AGY_BRIDGE_QUEUE_TIMEOUT_S": "startup",
+    "AGY_BRIDGE_REASONING_ONLY_MAX_S": "startup",
+    "AGY_BRIDGE_REQ_BUDGET_S": "startup",
+    "AGY_BRIDGE_RESERVE_S": "startup",
+    "AGY_BRIDGE_RESTRICT_TOOLS_IN_PLAN": "startup",
+    "AGY_BRIDGE_RESUMED_COMPACT_TOOLS_ENABLED": "startup",
+    "AGY_BRIDGE_RETRY_CAPACITY_TENTHS": "startup",
+    "AGY_BRIDGE_RETRY_COST_TENTHS": "startup",
+    "AGY_BRIDGE_RETRY_CREDIT_TENTHS": "startup",
+    "AGY_BRIDGE_RETRY_REFILL_PER_SEC_TENTHS": "startup",
+    "AGY_BRIDGE_ROOT": "startup",
+    "AGY_BRIDGE_SAFE_FRAME_BYTES": "startup",
+    "AGY_BRIDGE_SESSIONS_FILE": "startup",
+    "AGY_BRIDGE_SESSION_ISOLATION_ENABLED": "startup",
+    "AGY_BRIDGE_SESSION_MAX_TTL_S": "startup",
+    "AGY_BRIDGE_SESSION_MAX_TURNS": "startup",
+    "AGY_BRIDGE_SKIP_PERMISSIONS_POLICY": "startup",
+    "AGY_BRIDGE_SQLITE_POLL": "startup",
+    "AGY_BRIDGE_SQLITE_ROW_LIMIT": "startup",
+    "AGY_BRIDGE_STANDBY_ENABLED": "startup",
+    "AGY_BRIDGE_STANDBY_INIT_TIMEOUT_S": "startup",
+    "AGY_BRIDGE_STANDBY_MAX_SLOTS": "startup",
+    "AGY_BRIDGE_STANDBY_TTL_S": "startup",
+    "AGY_BRIDGE_STREAM_RESILIENCE_ENABLED": "reloadable",
+    "AGY_BRIDGE_STRICT_COLD_ROTATION": "startup",
+    "AGY_BRIDGE_SWEEP_CUTOFF_S": "reloadable",
+    "AGY_BRIDGE_TIMEOUT": "startup",
+    "AGY_BRIDGE_TIMEOUT_S": "startup",
+    "AGY_BRIDGE_TOOL_TRACE_CHANNEL": "startup",
+    "AGY_BRIDGE_TRANSCRIPT_GRACE": "startup",
+    "AGY_BRIDGE_TRANSCRIPT_POLL": "startup",
+    "AGY_BRIDGE_TRANSCRIPT_POLL_S": "startup",
+    "AGY_BRIDGE_TRANSCRIPT_READ_MAX": "startup",
+    "AGY_BRIDGE_TRUNCATION_NOTICE_TEMPLATE": "startup",
+    "AGY_BRIDGE_T_FINAL_FLUSH_S": "startup",
+    "AGY_BRIDGE_T_RESERVE_S": "startup",
+    "AGY_BRIDGE_USAGE_DRAIN_MAX_S": "startup",
+    "AGY_BRIDGE_USAGE_DRAIN_ON_EARLY_STOP_ENABLED": "startup",
+    "AGY_BRIDGE_USAGE_STEP_CAP": "startup",
+    "AGY_BRIDGE_WAL_MAX_BYTES": "startup",
+    "AGY_BRIDGE_WATCHDOG_INTERVAL_S": "startup",
+    "AGY_BRIDGE_WORKSPACE": "startup",
+    "AGY_CANARY_": "reloadable",
+    "AGY_CANARY_BASELINE": "reloadable",
+    "AGY_CANARY_BASELINE_MAX_SLOTS": "reloadable",
+    "AGY_CANARY_ERROR_RATE_STOP_PCT": "reloadable",
+    "AGY_CANARY_FD_LEAK_STOP": "reloadable",
+    "AGY_CANARY_FD_LIMIT_PER_SLOT": "reloadable",
+    "AGY_CANARY_MAX_SLOTS": "reloadable",
+    "AGY_CANARY_RSS_CEILING_PER_SLOT_MB": "reloadable",
+    "AGY_CANARY_RSS_CEILING_TOTAL_MB": "reloadable",
+    "AGY_CANON_FILE_NAMES": "startup",
+    "AGY_CAPABILITY_": "startup",
+    "AGY_CAPABILITY_POLICY_V2": "startup",
+    "AGY_CAPACITY_MARKERS": "startup",
+    "AGY_CAPACITY_MAX_LINE_CHARS": "startup",
+    "AGY_CAPACITY_RAW_MAX_CHARS": "startup",
+    "AGY_CAPACITY_REDACT_MARGIN_CHARS": "startup",
+    "AGY_CAPACITY_REDACT_WINDOW_CHARS": "startup",
+    "AGY_CAPACITY_SUMMARY_MAX_CHARS": "startup",
+    "AGY_CATALOG_": "startup",
+    "AGY_CAUSAL_RECOVERY_ENABLED": "reloadable",
+    "AGY_CLI_BIN": "startup",
+    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "secret",
+    "AGY_CLI_STATE_PROFILE": "startup",
+    "AGY_COMPAT_": "compat_alias",
+    "AGY_CONTINUITY_MAX_PENDING": "startup",
+    "AGY_CONTINUITY_RETRY_GRACE_S": "startup",
+    "AGY_CONTINUITY_TWO_PHASE": "startup",
+    "AGY_CONV_HEADER_NAME": "startup",
+    "AGY_DIRECT": "startup",
+    "AGY_DOCKER_BIN": "startup",
+    "AGY_DOCKER_CLEANUP_RETRY_INTERVAL_S": "startup",
+    "AGY_DOCKER_CLEANUP_TIMEOUT_S": "startup",
+    "AGY_DOCKER_CONTAINER_HOME": "startup",
+    "AGY_DOCKER_DISPATCH_LOG": "startup",
+    "AGY_DOCKER_EPHEMERAL_STATE": "startup",
+    "AGY_DOCKER_EXPECTED_ID": "startup",
+    "AGY_DOCKER_EXTRA_DENY_ROOTS_JSON": "startup",
+    "AGY_DOCKER_FROM_CLI": "startup",
+    "AGY_DOCKER_IMAGE": "startup",
+    "AGY_DOCKER_KEEPALIVE_OFF": "startup",
+    "AGY_DOCKER_LAUNCHER": "startup",
+    "AGY_DOCKER_LAUNCH_ROOT": "startup",
+    "AGY_DOCKER_MODE": "startup",
+    "AGY_DOCKER_NAME_RANDOM_BYTES": "startup",
+    "AGY_DOCKER_REQUIRE_SLOT": "startup",
+    "AGY_DOCKER_REQ_ID": "startup",
+    "AGY_DOCKER_RUNTIME_SCOPE": "startup",
+    "AGY_DOCKER_SANDBOX": "startup",
+    "AGY_DOCKER_SKIP_KEEPALIVE": "startup",
+    "AGY_DOCKER_SLOTS_ROOT": "startup",
+    "AGY_DOCKER_SLOT_FILE": "startup",
+    "AGY_DOCKER_TMPFS_SIZE": "startup",
+    "AGY_DOCKER_TOKEN_GUARD": "secret",
+    "AGY_DOCKER_TOKEN_SNAPSHOT_ROOT": "secret",
+    "AGY_DOCKER_TOKEN_SNAPSHOT_RW": "secret",
+    "AGY_DURABLE_LEDGER_UNSUPPORTED_PHASE1": "startup",
+    "AGY_DYNAMIC_CONFIG_ENV": "reloadable",
+    "AGY_DYNAMIC_CONFIG_PATH": "reloadable",
+    "AGY_EVENT_": "non_env",
+    "AGY_EXTENDED_TIMEOUT_ENABLED": "startup",
+    "AGY_EXT_IDLE_TIMEOUT_S": "startup",
+    "AGY_EXT_MAX_TIMEOUT_S": "startup",
+    "AGY_FAST_CLIENT_GONE_ENABLED": "startup",
+    "AGY_FAST_FAIL_ON_CAPACITY_503": "startup",
+    "AGY_FIRST_TOKEN_TIMEOUT_S": "secret",
+    "AGY_GRACEFUL_INTERRUPTION_ON_PARTIAL": "startup",
+    "AGY_GRACEFUL_TIMEOUT_FINISH_REASON": "startup",
+    "AGY_GRACEFUL_TIMEOUT_ON_PARTIAL": "startup",
+    "AGY_HISTORY_COMPACTION_ENABLED": "startup",
+    "AGY_HONEST_TERMINATION_V2": "startup",
+    "AGY_HOST_CLI": "startup",
+    "AGY_HTTP_REQUEST_QUEUE_SIZE": "startup",
+    "AGY_IDLE_TIMEOUT_S": "startup",
+    "AGY_IMAGE_FALLBACK_ENABLED": "reloadable",
+    "AGY_IMAGE_INPUT_ENABLED": "startup",
+    "AGY_IMAGE_PROBE": "startup",
+    "AGY_IMG_DIR_RETAIN_MAX": "startup",
+    "AGY_IMG_DIR_TTL_S": "startup",
+    "AGY_INPUT_PATHS_JSON": "startup",
+    "AGY_ISOLATE_TOOL_PREAMBLES_TO_REASONING": "startup",
+    "AGY_ISO_SLOT": "startup",
+    "AGY_KEEPALIVE_S": "startup",
+    "AGY_LAUNCHER": "startup",
+    "AGY_LAUNCHER_PATH": "startup",
+    "AGY_LAUNCH_ROOT": "startup",
+    "AGY_LEGACY_": "compat_alias",
+    "AGY_LEGACY_HISTORY_DIVERGENCE_ENABLED": "compat_alias",
+    "AGY_LIVENESS_GATED_TIMEOUT_ENABLED": "startup",
+    "AGY_LIVE_CATALOG_": "startup",
+    "AGY_LIVE_CATALOG_PREFLIGHT_ENABLED": "startup",
+    "AGY_LIVE_NETWORK": "startup",
+    "AGY_LIVE_PROXY": "startup",
+    "AGY_LIVE_USE_PROXY": "startup",
+    "AGY_LOG_EVENT_NAMES": "startup",
+    "AGY_MAX_CONCURRENT": "startup",
+    "AGY_MAX_TOOL_BYTES": "startup",
+    "AGY_MAX_TOOL_CALLS": "reloadable",
+    "AGY_MAX_TOOL_CALLS_ENV": "startup",
+    "AGY_OAUTH_CLIENT_FILE": "startup",
+    "AGY_OAUTH_CLIENT_ID": "startup",
+    "AGY_OAUTH_CLIENT_SECRET": "secret",
+    "AGY_OLD_": "compat_alias",
+    "AGY_ORPHAN_COORDINATOR_ENABLED": "startup",
+    "AGY_PLANNER_CONTENT_STREAMING_ENABLED": "startup",
+    "AGY_PROFILE": "startup",
+    "AGY_PROTOCOL_": "non_env",
+    "AGY_PROXY_PORT": "startup",
+    "AGY_PYTHON_BIN": "startup",
+    "AGY_QUEUE_TIMEOUT_S": "startup",
+    "AGY_REAL_HOME": "startup",
+    "AGY_REQUEST_ID": "startup",
+    "AGY_REQUEST_QUEUE_SIZE": "startup",
+    "AGY_REQ_BUDGET_S": "startup",
+    "AGY_RESIDENT_ENABLED": "startup",
+    "AGY_RESIDENT_IDLE_TIMEOUT_S": "startup",
+    "AGY_RESIDENT_LEASE_WAIT_S": "startup",
+    "AGY_RESIDENT_MAX_RSS_MB": "startup",
+    "AGY_RESIDENT_MAX_SLOTS": "startup",
+    "AGY_RESIDENT_TTL_S": "startup",
+    "AGY_RUNTIME_ARTIFACT_MAX_AGE_S": "startup",
+    "AGY_RUNTIME_ARTIFACT_MAX_FILES": "startup",
+    "AGY_SCHEMA_": "non_env",
+    "AGY_SELF_HEAL_INTERRUPTED_TURN": "startup",
+    "AGY_SESSION_CONTINUITY_ENABLED": "startup",
+    "AGY_SETTINGS_ALLOWLIST": "startup",
+    "AGY_SETTINGS_OVERRIDES": "startup",
+    "AGY_SKIP_PREFLIGHT": "startup",
+    "AGY_SLOT_HEADER": "startup",
+    "AGY_SLOT_PUBLISH_LOCK_TIMEOUT_S": "startup",
+    "AGY_SQLITE_ANCHOR_": "startup",
+    "AGY_SQLITE_ANCHOR_BACKOFF_DIRECT_RO": "startup",
+    "AGY_SQLITE_ANCHOR_MAX_RETRIES": "startup",
+    "AGY_SQLITE_ANCHOR_MAX_RETRY_DELAY_S": "startup",
+    "AGY_SQLITE_ANCHOR_RETRY_DELAY_S": "startup",
+    "AGY_SQLITE_BASE_BACKOFF_S": "startup",
+    "AGY_SQLITE_BUSY_TIMEOUT_MS": "startup",
+    "AGY_SQLITE_JITTER_RATIO": "startup",
+    "AGY_SQLITE_MAX_BACKOFF_S": "startup",
+    "AGY_SQLITE_MAX_RETRIES": "startup",
+    "AGY_SQLITE_OPEN_TIMEOUT_S": "startup",
+    "AGY_SQLITE_REASONING_ENABLED": "startup",
+    "AGY_SQLITE_RO_HYGIENE_ENABLED": "reloadable",
+    "AGY_SQLITE_RO_POOL_ENABLED": "startup",
+    "AGY_SQLITE_WAL_WAIT_MAX_POLLS": "startup",
+    "AGY_STAT_SHA_CACHE_ENABLED": "startup",
+    "AGY_STEP_SCOPED_USAGE_ENABLED": "startup",
+    "AGY_STREAM_": "non_env",
+    "AGY_STREAM_READ_BYTES": "non_env",
+    "AGY_TIMEOUT_S": "startup",
+    "AGY_TOOL_CALL_STALL_TIMEOUT_S": "startup",
+    "AGY_TOOL_EMULATION_ENABLED": "startup",
+    "AGY_TOOL_SETTLE_EOF_GRACE_ENABLED": "startup",
+    "AGY_TOOL_SETTLE_EOF_GRACE_S": "startup",
+    "AGY_TOOL_SETTLE_TIMEOUT_S": "startup",
+    "AGY_TRUNCATION_NOTICE_ENABLED": "startup",
+    "AGY_WORKSPACE": "startup",
+    "AGY_ZC_AUTH_RELPATHS": "startup",
+    "AGY_ZERO_CANON_ENABLED": "reloadable",
+    "AGY_ZERO_CANON_FLAG": "startup"
+  },
+  "m_mod_crosswalk": {
+    "M-MOD-I1": {
+      "contract": "New Python modules <=300 physical LOC; function and complexity limits apply",
+      "acceptance": "module_limits_ok"
+    },
+    "M-MOD-I2": {
+      "contract": "Frozen monoliths have cumulative non-positive LOC delta from frozen_monoliths_base_commit",
+      "acceptance": "baseline_ok AND dag_ok AND ownership_ok"
+    },
+    "M-MOD-I3": {
+      "contract": "Declared architectural layers form an acyclic dependency graph",
+      "acceptance": "baseline_ok AND dag_ok AND ownership_ok"
+    },
+    "M-MOD-I4": {
+      "contract": "All 47 state positions have one instance-owned subcontainer; no forbidden legacy imports; namespaces are isolated",
+      "acceptance": "baseline_ok AND dag_ok AND ownership_ok"
+    },
+    "M-MOD-I5": {
+      "contract": "Each implementation wave changes at most two target files",
+      "acceptance": "target_files_count <= 2"
+    }
+  },
+  "nfr_envelopes": {
+    "code_defaults": {
+      "hub_concurrency": 128,
+      "agy_concurrency": 32,
+      "backlog": 64,
+      "resident_slots": 8,
+      "resident_rss_mb": 1024,
+      "first_event_s": 720,
+      "ext_idle_s": 1800,
+      "max_inflight_body_bytes": 536870912,
+      "max_body_bytes": 67108864,
+      "max_full_images": 8
+    },
+    "deploy_opt_in_envelope": {
+      "hub_concurrency": 1024,
+      "agy_concurrency": 128,
+      "backlog": 256,
+      "resident_slots": 20,
+      "resident_rss_mb": 512,
+      "first_event_s": 840,
+      "ext_idle_s": 1050
+    }
+  },
+  "golden_agy_wire_snapshot": {
+    "source_commit": "71c946401f21f894db0229158d22112bb74bbb74",
+    "source_file": "bridges/agy-bridge/server.py",
+    "endpoints": {
+      "GET /health (ready, no-auth)": {
+        "status": 200,
+        "header_names": [
+          "Content-Length",
+          "Content-Type",
+          "Date",
+          "Server",
+          "X-Bridge-Boot-Ts",
+          "X-Bridge-Git-Head-Sha"
+        ],
+        "static_headers": {
+          "Content-Type": "application/json; charset=utf-8",
+          "Server": "agy-bridge/1.0 Python/3.14.6"
+        },
+        "dynamic_header_names": [
+          "Date",
+          "X-Bridge-Boot-Ts",
+          "X-Bridge-Git-Head-Sha"
+        ],
+        "body_type": "dict",
+        "body_keys": [
+          "active",
+          "agy_binary_sha256",
+          "agy_home",
+          "boot_ts",
+          "docker_slot",
+          "flags_snapshot",
+          "git_head_sha",
+          "hot_sessions",
+          "hygiene_health",
+          "image_fallback",
+          "image_input_mode",
+          "images",
+          "last_turn_resolved",
+          "lossless_timeouts",
+          "max_concurrent",
+          "max_tool_calls",
+          "model",
+          "native_tools",
+          "ok",
+          "queued",
+          "resilience_flags",
+          "slots_active",
+          "sqlite_breaker_state",
+          "sqlite_divergence_count",
+          "sqlite_drain_deadline_count",
+          "sqlite_reasoning_mode",
+          "stream_deadlines",
+          "tool_emulation",
+          "tool_translation",
+          "transport",
+          "uptime_s"
+        ],
+        "body_value_types": {
+          "active": "int",
+          "agy_binary_sha256": "str",
+          "agy_home": "str",
+          "boot_ts": "float",
+          "docker_slot": "str",
+          "flags_snapshot": "dict",
+          "git_head_sha": "str",
+          "hot_sessions": "int",
+          "hygiene_health": "dict",
+          "image_fallback": "dict",
+          "image_input_mode": "str",
+          "images": "bool",
+          "last_turn_resolved": "str",
+          "lossless_timeouts": "dict",
+          "max_concurrent": "int",
+          "max_tool_calls": "int",
+          "model": "str",
+          "native_tools": "bool",
+          "ok": "bool",
+          "queued": "int",
+          "resilience_flags": "dict",
+          "slots_active": "int",
+          "sqlite_breaker_state": "str",
+          "sqlite_divergence_count": "int",
+          "sqlite_drain_deadline_count": "int",
+          "sqlite_reasoning_mode": "str",
+          "stream_deadlines": "dict",
+          "tool_emulation": "bool",
+          "tool_translation": "bool",
+          "transport": "str",
+          "uptime_s": "int"
+        }
+      },
+      "GET /v1/models (auth)": {
+        "status": 200,
+        "header_names": [
+          "Content-Length",
+          "Content-Type",
+          "Date",
+          "Server"
+        ],
+        "static_headers": {
+          "Content-Type": "application/json; charset=utf-8",
+          "Server": "agy-bridge/1.0 Python/3.14.6"
+        },
+        "dynamic_header_names": [
+          "Date"
+        ],
+        "body_type": "dict",
+        "body_keys": [
+          "data",
+          "image_fallback",
+          "images",
+          "object"
+        ],
+        "body_value_types": {
+          "data": "list",
+          "image_fallback": "dict",
+          "images": "bool",
+          "object": "str"
+        }
+      },
+      "GET /v1/models (no-auth)": {
+        "status": 401,
+        "header_names": [
+          "Content-Length",
+          "Content-Type",
+          "Date",
+          "Server"
+        ],
+        "static_headers": {
+          "Content-Type": "application/json; charset=utf-8",
+          "Server": "agy-bridge/1.0 Python/3.14.6"
+        },
+        "dynamic_header_names": [
+          "Date"
+        ],
+        "body_type": "dict",
+        "body_keys": [
+          "error"
+        ],
+        "body_value_types": {
+          "error": "dict"
+        }
+      },
+      "GET /v1/drain (no-auth)": {
+        "status": 401,
+        "header_names": [
+          "Content-Length",
+          "Content-Type",
+          "Date",
+          "Server"
+        ],
+        "static_headers": {
+          "Content-Type": "application/json; charset=utf-8",
+          "Server": "agy-bridge/1.0 Python/3.14.6"
+        },
+        "dynamic_header_names": [
+          "Date"
+        ],
+        "body_type": "dict",
+        "body_keys": [
+          "error"
+        ],
+        "body_value_types": {
+          "error": "dict"
+        }
+      },
+      "GET /v1/drain (auth, ready)": {
+        "status": 200,
+        "header_names": [
+          "Content-Length",
+          "Content-Type",
+          "Date",
+          "Server"
+        ],
+        "static_headers": {
+          "Content-Type": "application/json; charset=utf-8",
+          "Server": "agy-bridge/1.0 Python/3.14.6"
+        },
+        "dynamic_header_names": [
+          "Date"
+        ],
+        "body_type": "dict",
+        "body_keys": [
+          "active",
+          "active_http_turns",
+          "active_procs",
+          "drain_completed",
+          "draining",
+          "ok",
+          "state"
+        ],
+        "body_value_types": {
+          "active": "int",
+          "active_http_turns": "int",
+          "active_procs": "int",
+          "drain_completed": "bool",
+          "draining": "bool",
+          "ok": "bool",
+          "state": "str"
+        }
+      },
+      "POST /v1/chat/completions (no-auth)": {
+        "status": 401,
+        "header_names": [
+          "Content-Length",
+          "Content-Type",
+          "Date",
+          "Server"
+        ],
+        "static_headers": {
+          "Content-Type": "application/json; charset=utf-8",
+          "Server": "agy-bridge/1.0 Python/3.14.6"
+        },
+        "dynamic_header_names": [
+          "Date"
+        ],
+        "body_type": "dict",
+        "body_keys": [
+          "error"
+        ],
+        "body_value_types": {
+          "error": "dict"
+        }
+      },
+      "POST /v1/chat/completions (wrong-key)": {
+        "status": 401,
+        "header_names": [
+          "Content-Length",
+          "Content-Type",
+          "Date",
+          "Server"
+        ],
+        "static_headers": {
+          "Content-Type": "application/json; charset=utf-8",
+          "Server": "agy-bridge/1.0 Python/3.14.6"
+        },
+        "dynamic_header_names": [
+          "Date"
+        ],
+        "body_type": "dict",
+        "body_keys": [
+          "error"
+        ],
+        "body_value_types": {
+          "error": "dict"
+        }
+      },
+      "POST /v1/chat/completions (invalid-json)": {
+        "status": 400,
+        "header_names": [
+          "Content-Length",
+          "Content-Type",
+          "Date",
+          "Server"
+        ],
+        "static_headers": {
+          "Content-Type": "application/json; charset=utf-8",
+          "Server": "agy-bridge/1.0 Python/3.14.6"
+        },
+        "dynamic_header_names": [
+          "Date"
+        ],
+        "body_type": "dict",
+        "body_keys": [
+          "error"
+        ],
+        "body_value_types": {
+          "error": "dict"
+        }
+      },
+      "GET /v1/observability (default)": {
+        "status": 404,
+        "header_names": [
+          "Content-Length",
+          "Content-Type",
+          "Date",
+          "Server"
+        ],
+        "static_headers": {
+          "Content-Type": "application/json; charset=utf-8",
+          "Server": "agy-bridge/1.0 Python/3.14.6"
+        },
+        "dynamic_header_names": [
+          "Date"
+        ],
+        "body_type": "dict",
+        "body_keys": [
+          "error"
+        ],
+        "body_value_types": {
+          "error": "dict"
+        }
+      },
+      "POST /v1/drain (auth, start)": {
+        "status": 200,
+        "header_names": [
+          "Content-Length",
+          "Content-Type",
+          "Date",
+          "Server"
+        ],
+        "static_headers": {
+          "Content-Type": "application/json; charset=utf-8",
+          "Server": "agy-bridge/1.0 Python/3.14.6"
+        },
+        "dynamic_header_names": [
+          "Date"
+        ],
+        "body_type": "dict",
+        "body_keys": [
+          "active",
+          "active_http_turns",
+          "active_procs",
+          "drain_completed",
+          "draining",
+          "ok",
+          "started",
+          "state"
+        ],
+        "body_value_types": {
+          "active": "int",
+          "active_http_turns": "int",
+          "active_procs": "int",
+          "drain_completed": "bool",
+          "draining": "bool",
+          "ok": "bool",
+          "started": "bool",
+          "state": "str"
+        }
+      },
+      "GET /health (draining)": {
+        "status": 200,
+        "header_names": [
+          "Content-Length",
+          "Content-Type",
+          "Date",
+          "Server",
+          "X-Bridge-Draining"
+        ],
+        "static_headers": {
+          "Content-Type": "application/json",
+          "Server": "agy-bridge/1.0 Python/3.14.6",
+          "X-Bridge-Draining": "true"
+        },
+        "dynamic_header_names": [
+          "Date"
+        ],
+        "body_type": "dict",
+        "body_keys": [
+          "active",
+          "draining",
+          "ok"
+        ],
+        "body_value_types": {
+          "active": "int",
+          "draining": "bool",
+          "ok": "bool"
+        }
+      },
+      "GET /v1/drain (draining)": {
+        "status": 200,
+        "header_names": [
+          "Content-Length",
+          "Content-Type",
+          "Date",
+          "Server"
+        ],
+        "static_headers": {
+          "Content-Type": "application/json; charset=utf-8",
+          "Server": "agy-bridge/1.0 Python/3.14.6"
+        },
+        "dynamic_header_names": [
+          "Date"
+        ],
+        "body_type": "dict",
+        "body_keys": [
+          "active",
+          "active_http_turns",
+          "active_procs",
+          "drain_completed",
+          "draining",
+          "ok",
+          "state"
+        ],
+        "body_value_types": {
+          "active": "int",
+          "active_http_turns": "int",
+          "active_procs": "int",
+          "drain_completed": "bool",
+          "draining": "bool",
+          "ok": "bool",
+          "state": "str"
+        }
+      },
+      "POST /v1/chat/completions (draining 503)": {
+        "status": 503,
+        "header_names": [
+          "Content-Length",
+          "Content-Type",
+          "Date",
+          "Retry-After",
+          "Server",
+          "X-Bridge-Draining"
+        ],
+        "static_headers": {
+          "Content-Type": "application/json",
+          "Retry-After": "5",
+          "Server": "agy-bridge/1.0 Python/3.14.6",
+          "X-Bridge-Draining": "true"
+        },
+        "dynamic_header_names": [
+          "Date"
+        ],
+        "body_type": "dict",
+        "body_keys": [
+          "error"
+        ],
+        "body_value_types": {
+          "error": "dict"
+        }
+      },
+      "GET /v1/drain (stopped)": {
+        "status": 200,
+        "header_names": [
+          "Content-Length",
+          "Content-Type",
+          "Date",
+          "Server"
+        ],
+        "static_headers": {
+          "Content-Type": "application/json; charset=utf-8",
+          "Server": "agy-bridge/1.0 Python/3.14.6"
+        },
+        "dynamic_header_names": [
+          "Date"
+        ],
+        "body_type": "dict",
+        "body_keys": [
+          "active",
+          "active_http_turns",
+          "active_procs",
+          "drain_completed",
+          "draining",
+          "ok",
+          "state"
+        ],
+        "body_value_types": {
+          "active": "int",
+          "active_http_turns": "int",
+          "active_procs": "int",
+          "drain_completed": "bool",
+          "draining": "bool",
+          "ok": "bool",
+          "state": "str"
+        }
+      }
+    }
+  }
+}
