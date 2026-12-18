@@ -25,7 +25,6 @@ from core.resident_identity import (
 )
 from core.resident_turn_envelope import ResidentTurnEnvelope
 from core.session_plane.zc_env_guard import is_zero_canon_keyed_resident_enabled
-from core.stdio_resident.codex_standby_adapter import maybe_run_codex_standby_hook
 from core.stdio_resident.config import StdioPoolConfig
 from core.stdio_resident.disconnect_guard import tick_keepalive_or_raise
 from core.stdio_resident.process_pool import ResidentProcessPool, SlotLeaseTimeoutError
@@ -39,17 +38,22 @@ from core.subbridge_zero_canon import is_zero_canon_profile
 _LOGGER = logging.getLogger(__name__)
 def _binding_of(item: Any) -> SlotBinding | None:
     return SlotBinding(item.slot_id, item.generation) if item else None
+def maybe_run_codex_standby_hook(*args: Any) -> None:
+    """Compat-слот pre-turn хука: ленивый делегат Codex standby (без top-level импорта провайдера)."""
+    from core.stdio_resident.codex_standby_adapter import maybe_run_codex_standby_hook as impl
+    impl(*args)
 def _is_keyed_zc(envelope: ResidentTurnEnvelope) -> bool:
     """Keyed Zero-Canon: ZC-профиль + неэфемерная идентичность + kill-switch ON (иначе 100% legacy)."""
     return all((is_zero_canon_profile(envelope.review_profile), not envelope.identity.ephemeral, is_zero_canon_keyed_resident_enabled()))
 class ResidentBridgeRuntime:
     """Single-flight session runtime over ResidentProcessPool and ResidentHistoryTracker."""
-    def __init__(self, pool: ResidentProcessPool, driver: Any, config: StdioPoolConfig | None = None, *, clock: Callable[[], float] | None = None) -> None:
+    def __init__(self, pool: ResidentProcessPool, driver: Any, config: StdioPoolConfig | None = None, *, clock: Callable[[], float] | None = None, pre_turn_hook: Callable[..., object] | None = None) -> None:
         cfg = config or cast(StdioPoolConfig, getattr(pool, "_config"))
         self._pool: ResidentProcessPool = pool
         self._driver: Any = driver
         self._config: StdioPoolConfig = cfg
         self._clock: Callable[[], float] | None = clock
+        self._pre_turn_hook: Callable[..., object] | None = pre_turn_hook
         self._cap: int = max(cfg.max_slots * 4, 16)
         self._tracker: ResidentHistoryTracker = ResidentHistoryTracker(max_entries=self._cap)
         self._session_locks: dict[str, _LockEntry] = {}
@@ -75,8 +79,8 @@ class ResidentBridgeRuntime:
         exec_plan = getattr(current, "exec_plan", None)
         server_exec = bool(exec_plan is not None and exec_plan.execution_mode == "server")
         keyed_zc = bool(iso.persist)
-        if not server_exec:
-            maybe_run_codex_standby_hook(self._driver, current, iso, options)
+        if not server_exec and (hook := self._resolve_pre_turn_hook()):
+            _ = hook(self._driver, current, iso, options)
         from core.stdio_resident.request_lane import route_request_lane
         lane = route_request_lane(current, session_key, self._tracker.get(session_key))
         current, session_key = lane.envelope, lane.session_key
@@ -106,6 +110,9 @@ class ResidentBridgeRuntime:
             shutil.rmtree(sandbox, ignore_errors=True)
             if keyed_zc and slot is None and iso.root:
                 self._discard_unbound_zc_home(iso.root)
+    def _resolve_pre_turn_hook(self) -> Callable[..., object] | None:
+        """Pre-turn хук `(driver, envelope, iso, options)`: callback рантайма -> capability драйвера -> compat-слот модуля."""
+        return self._pre_turn_hook or getattr(self._driver, "pre_turn_standby_hook", None) or maybe_run_codex_standby_hook
     @staticmethod
     def _check_exec_cwd(plan: ExecPlan, svc: ExecProfileService) -> None:
         snap = svc.load_snapshot()
@@ -251,9 +258,7 @@ class ResidentBridgeRuntime:
         if isinstance(lease := (state.options.extra_turn_context or {}).get("_exec_lease"), ExecTurnLease):
             lease.mark_completed()
         state.committed_ok = True
-    def _register_dsh_fallback_anchor(
-        self, state: _TurnState, text: str, tool_calls: list[dict[str, object]] | None
-    ) -> None:
+    def _register_dsh_fallback_anchor(self, state: _TurnState, text: str, tool_calls: list[dict[str, object]] | None) -> None:
         """Register the DSH-fallback continuity anchor now that a real reply exists (clean commit)."""
         ctx = state.options.extra_turn_context
         anchor = ctx.get("_dsh_fallback_anchor") if isinstance(ctx, dict) else None
@@ -261,17 +266,11 @@ class ResidentBridgeRuntime:
             return
         try:
             register_dsh_fallback_post_turn_anchor(
-                str(anchor.get("principal_hash") or ""),
-                str(anchor.get("model") or ""),
-                str(anchor.get("cwd") or ""),
-                anchor.get("messages"),
-                text,
-                str(anchor.get("chain") or ""),
-                tool_calls=tool_calls,
+                str(anchor.get("principal_hash") or ""), str(anchor.get("model") or ""), str(anchor.get("cwd") or ""),
+                anchor.get("messages"), text, str(anchor.get("chain") or ""), tool_calls=tool_calls,
             )
         except Exception:
             _LOGGER.debug("dsh_fallback_anchor_register_failed", exc_info=True)
-
     def _evict_after_failed_teardown(self, state: _TurnState, exc: Exception) -> None:
         """Turn already produced its terminal: evict the slot but keep the user's response."""
         _LOGGER.warning("resident_turn_teardown_failed_after_terminal: %s; evicting slot", exc)
