@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import os
 from pathlib import Path
 import re
 import sys
@@ -19,8 +20,11 @@ except ImportError:
     from rollout_model import (  # type: ignore[no-redef]
         Generation, NotReady, RolloutError, ServiceProfile, validate_finite_float,
     )
-from adapters.bridge_env_io import load_effective_bridge_config  # noqa: E402
+from adapters.bridge_env_io import load_effective_bridge_config, read_dotenv_for_parity  # noqa: E402
 from core.bridge_config_domain import EffectiveBridgeConfig  # noqa: E402
+from core.bridge_env_parity import (  # noqa: E402
+    check_common_env_dotenv_parity, extract_nonsecret_dotenv_keys, parse_ack_dropped_keys,
+)
 from core.bridge_env_schema import BridgeEnvError, BridgeProfileName  # noqa: E402
 from core.subbridge_drain_control import DrainStatusDTO, parse_drain_status  # noqa: E402
 
@@ -109,7 +113,7 @@ def _pair_side(profile: ServiceProfile, item: Generation) -> GenerationPairSide:
 
 
 def preflight(profile: ServiceProfile, blue: Generation, green: Generation, runner: Runner, timeout: float,
-              min_free_mb: float | None) -> None:
+              min_free_mb: float | None, *, dotenv_path: Path | None = None) -> None:
     """Остановить rollout до любых мутаций, если кандидат небезопасен для строгого или управляемого профиля."""
     _ = validate_finite_float(timeout, "preflight timeout", allow_zero=False)
     managed = _is_managed(blue) or _is_managed(green)
@@ -123,6 +127,29 @@ def preflight(profile: ServiceProfile, blue: Generation, green: Generation, runn
             validate_generation_pair(blue_side, green_side)
         except PairInvariantError as exc:
             raise RolloutError(f"STOP: {exc}") from None
+        if profile.name == "hub":
+            if dotenv_path is not None:
+                target, required = dotenv_path.expanduser(), True
+            elif "BRIDGE_DOTENV_PARITY_PATH" in os.environ:
+                raw = os.environ["BRIDGE_DOTENV_PARITY_PATH"].strip()
+                if not raw:
+                    raise RolloutError("STOP: DOTENV_PARITY_SOURCE_INVALID: BRIDGE_DOTENV_PARITY_PATH must not be empty")
+                target, required = Path(raw).expanduser(), True
+            else:
+                target, required = Path.home() / ".dsh" / ".env", False
+            try:
+                text = read_dotenv_for_parity(target, required=required)
+            except BridgeEnvError as exc:
+                raise RolloutError(f"STOP: {exc}") from None
+            if text is not None:
+                effective_keys = blue_side.effective.env_dict().keys() & green_side.effective.env_dict().keys()
+                report = check_common_env_dotenv_parity(
+                    profile="hub", effective_keys=effective_keys,
+                    dotenv_nonsecret_keys=extract_nonsecret_dotenv_keys(text, profile="hub"),
+                    acknowledged_dropped_keys=parse_ack_dropped_keys(os.environ.get("BRIDGE_ENV_PARITY_ACK_DROPPED")),
+                )
+                if not report.ok:
+                    raise RolloutError(f"STOP: MISSING_CRITICAL_COMMON_ENV_FLAGS: {', '.join(report.dropped_critical)}")
     else:
         need = required_memory_mb(dict(green.env), min_free_mb)  # битый/нефинитный порог — STOP до любых мутаций
     if profile.strict:
