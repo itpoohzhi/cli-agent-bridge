@@ -23,12 +23,7 @@
     "max_image_bytes": 20971520,
     "max_total_image_bytes": 20971520,
     "max_body_bytes": 67108864,
-    "types": [
-      "image/png",
-      "image/jpeg",
-      "image/gif",
-      "image/webp"
-    ]
+    "types": ["image/png", "image/jpeg", "image/gif", "image/webp"]
   },
   "admission": {
     "max_http_connections": 128,
@@ -46,19 +41,11 @@
     {
       "id": "gemini-4-hydrogen",
       "name": "Gemini 4 Hydrogen (AGY)",
-      "efforts": [
-        "low",
-        "medium",
-        "high",
-        "xhigh"
-      ],
+      "efforts": ["low", "medium", "high", "xhigh"],
       "default_effort": "high",
       "context_window": 1048576,
       "max_tokens": 65536,
-      "input": [
-        "text",
-        "image"
-      ],
+      "input": ["text", "image"],
       "images": {
         "cli_registry": "implicit_supported",
         "status": "confirmed",
@@ -67,18 +54,8 @@
         "proof": {
           "agy_binary_sha256": "7cd27f5a70f4ac8987f71f63bd46cea9be4eb02eb7782495dce665c7b37adc11",
           "impl_version": 1,
-          "formats": [
-            "image/png",
-            "image/jpeg",
-            "image/gif",
-            "image/webp"
-          ],
-          "efforts_proven": [
-            "low",
-            "medium",
-            "high",
-            "xhigh"
-          ],
+          "formats": ["image/png", "image/jpeg", "image/gif", "image/webp"],
+          "efforts_proven": ["low", "medium", "high", "xhigh"],
           "command": "POST :9882/v1/chat/completions -> :9887 workspace-read (PNG/JPEG/GIF/WebP) --model gemini-4-hydrogen --effort <effort>"
         }
       }
@@ -86,19 +63,11 @@
     {
       "id": "gemini-4-neon",
       "name": "Gemini 4 Neon (AGY)",
-      "efforts": [
-        "low",
-        "medium",
-        "high",
-        "xhigh"
-      ],
+      "efforts": ["low", "medium", "high", "xhigh"],
       "default_effort": "high",
       "context_window": 1048576,
       "max_tokens": 65536,
-      "input": [
-        "text",
-        "image"
-      ],
+      "input": ["text", "image"],
       "images": {
         "cli_registry": "implicit_supported",
         "status": "confirmed",
@@ -107,18 +76,8 @@
         "proof": {
           "agy_binary_sha256": "7cd27f5a70f4ac8987f71f63bd46cea9be4eb02eb7782495dce665c7b37adc11",
           "impl_version": 1,
-          "formats": [
-            "image/png",
-            "image/jpeg",
-            "image/gif",
-            "image/webp"
-          ],
-          "efforts_proven": [
-            "low",
-            "medium",
-            "high",
-            "xhigh"
-          ],
+          "formats": ["image/png", "image/jpeg", "image/gif", "image/webp"],
+          "efforts_proven": ["low", "medium", "high", "xhigh"],
           "command": "POST :9882/v1/chat/completions -> :9887 workspace-read (PNG/JPEG/GIF/WebP) --model gemini-4-neon --effort <effort>"
         }
       }
@@ -127,18 +86,11 @@
       "id": "gemini-4-carbon",
       "name": "Gemini 4 Carbon (AGY)",
       "enabled": true,
-      "efforts": [
-        "low",
-        "medium",
-        "high"
-      ],
+      "efforts": ["low", "medium", "high"],
       "default_effort": "high",
       "context_window": 1048576,
       "max_tokens": 65536,
-      "input": [
-        "text",
-        "image"
-      ],
+      "input": ["text", "image"],
       "images": {
         "cli_registry": "implicit_supported",
         "status": "confirmed",
@@ -147,284 +99,33 @@
         "proof": {
           "agy_binary_sha256": "7cd27f5a70f4ac8987f71f63bd46cea9be4eb02eb7782495dce665c7b37adc11",
           "impl_version": 1,
-          "formats": [
-            "image/png",
-            "image/jpeg",
-            "image/gif",
-            "image/webp"
-          ],
-          "efforts_proven": [
-            "low",
-            "medium",
-            "high"
-          ],
+          "formats": ["image/png", "image/jpeg", "image/gif", "image/webp"],
+          "efforts_proven": ["low", "medium", "high"],
           "command": "POST :9882/v1/chat/completions -> :9887 workspace-read (PNG/JPEG/GIF/WebP) --model gemini-4-carbon --effort <effort>"
         }
       }
     },
-    {
-      "id": "gemini-pro-orchestrator",
-      "name": "Gemini Pro Orchestrator (AGY)",
-      "efforts": [
-        "off"
-      ],
-      "default_effort": "off",
-      "context_window": 1048576,
-      "max_tokens": 65536,
-      "input": [
-        "text"
-      ],
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported",
-        "method": null,
-        "proof": "not yet image-verified for workspace-read"
-      }
-    },
-    {
-      "id": "gemini-pro-orchestrator-argon",
-      "name": "Gemini Pro Orchestrator Argon (AGY)",
-      "efforts": [
-        "off"
-      ],
-      "default_effort": "off",
-      "context_window": 1048576,
-      "max_tokens": 65536,
-      "input": [
-        "text"
-      ],
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported",
-        "method": null,
-        "proof": "not yet image-verified for workspace-read"
-      }
-    },
-    {
-      "id": "gemini-pro-orchestrator-neon",
-      "name": "Gemini Pro Orchestrator Neon (AGY)",
-      "efforts": [
-        "off"
-      ],
-      "default_effort": "off",
-      "context_window": 1048576,
-      "max_tokens": 65536,
-      "input": [
-        "text"
-      ],
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported",
-        "method": null,
-        "proof": "not yet image-verified for workspace-read"
-      }
-    },
-    {
-      "id": "claude-sonnet-5-5",
-      "name": "Claude Sonnet 5.5 (AGY bridge)",
-      "efforts": [
-        "off"
-      ],
-      "default_effort": "off",
-      "context_window": 1000000,
-      "max_tokens": 128000,
-      "input": [
-        "text"
-      ],
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported",
-        "method": null,
-        "proof": "not image-verified; text-only"
-      }
-    },
-    {
-      "id": "claude-sonnet-5-5-low",
-      "name": "Claude Sonnet 5.5 Low (AGY bridge)",
-      "efforts": [
-        "off"
-      ],
-      "default_effort": "off",
-      "context_window": 1000000,
-      "max_tokens": 128000,
-      "input": [
-        "text"
-      ],
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported",
-        "method": null,
-        "proof": "not image-verified; text-only"
-      }
-    },
-    {
-      "id": "claude-sonnet-5-5-medium",
-      "name": "Claude Sonnet 5.5 Medium (AGY bridge)",
-      "efforts": [
-        "off"
-      ],
-      "default_effort": "off",
-      "context_window": 1000000,
-      "max_tokens": 128000,
-      "input": [
-        "text"
-      ],
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported",
-        "method": null,
-        "proof": "not image-verified; text-only"
-      }
-    },
-    {
-      "id": "claude-sonnet-5-5-high",
-      "name": "Claude Sonnet 5.5 High (AGY bridge)",
-      "efforts": [
-        "off"
-      ],
-      "default_effort": "off",
-      "context_window": 1000000,
-      "max_tokens": 128000,
-      "input": [
-        "text"
-      ],
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported",
-        "method": null,
-        "proof": "not image-verified; text-only"
-      }
-    },
-    {
-      "id": "claude-sonnet-5-5-thinking",
-      "name": "Claude Sonnet 5.5 Thinking (AGY bridge)",
-      "efforts": [
-        "off"
-      ],
-      "default_effort": "off",
-      "context_window": 1000000,
-      "max_tokens": 128000,
-      "input": [
-        "text"
-      ],
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported",
-        "method": null,
-        "proof": "not image-verified; text-only"
-      }
-    },
-    {
-      "id": "claude-opus-5-5",
-      "name": "Claude Opus 5.5 (AGY bridge)",
-      "efforts": [
-        "off"
-      ],
-      "default_effort": "off",
-      "context_window": 1000000,
-      "max_tokens": 128000,
-      "input": [
-        "text"
-      ],
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported",
-        "method": null,
-        "proof": "not image-verified; text-only"
-      }
-    },
-    {
-      "id": "claude-opus-5-5-low",
-      "name": "Claude Opus 5.5 Low (AGY bridge)",
-      "efforts": [
-        "off"
-      ],
-      "default_effort": "off",
-      "context_window": 1000000,
-      "max_tokens": 128000,
-      "input": [
-        "text"
-      ],
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported",
-        "method": null,
-        "proof": "not image-verified; text-only"
-      }
-    },
-    {
-      "id": "claude-opus-5-5-medium",
-      "name": "Claude Opus 5.5 Medium (AGY bridge)",
-      "efforts": [
-        "off"
-      ],
-      "default_effort": "off",
-      "context_window": 1000000,
-      "max_tokens": 128000,
-      "input": [
-        "text"
-      ],
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported",
-        "method": null,
-        "proof": "not image-verified; text-only"
-      }
-    },
-    {
-      "id": "claude-opus-5-5-high",
-      "name": "Claude Opus 5.5 High (AGY bridge)",
-      "efforts": [
-        "off"
-      ],
-      "default_effort": "off",
-      "context_window": 1000000,
-      "max_tokens": 128000,
-      "input": [
-        "text"
-      ],
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported",
-        "method": null,
-        "proof": "not image-verified; text-only"
-      }
-    },
-    {
-      "id": "claude-opus-5-5-thinking",
-      "name": "Claude Opus 5.5 Thinking (AGY bridge)",
-      "efforts": [
-        "off"
-      ],
-      "default_effort": "off",
-      "context_window": 1000000,
-      "max_tokens": 128000,
-      "input": [
-        "text"
-      ],
-      "images": {
-        "cli_registry": "explicit_unsupported",
-        "status": "unsupported",
-        "method": null,
-        "proof": "not image-verified; text-only"
-      }
-    },
+    {"id": "gemini-pro-orchestrator", "name": "Gemini Pro Orchestrator (AGY)", "efforts": ["off"], "default_effort": "off", "context_window": 1048576, "max_tokens": 65536, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not yet image-verified for workspace-read"}},
+    {"id": "gemini-pro-orchestrator-argon", "name": "Gemini Pro Orchestrator Argon (AGY)", "efforts": ["off"], "default_effort": "off", "context_window": 1048576, "max_tokens": 65536, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not yet image-verified for workspace-read"}},
+    {"id": "gemini-pro-orchestrator-neon", "name": "Gemini Pro Orchestrator Neon (AGY)", "efforts": ["off"], "default_effort": "off", "context_window": 1048576, "max_tokens": 65536, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not yet image-verified for workspace-read"}},
+    {"id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5 (AGY bridge)", "efforts": ["off"], "default_effort": "off", "context_window": 1000000, "max_tokens": 128000, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not image-verified; text-only"}},
+    {"id": "claude-sonnet-5-5-low", "name": "Claude Sonnet 5.5 Low (AGY bridge)", "efforts": ["off"], "default_effort": "off", "context_window": 1000000, "max_tokens": 128000, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not image-verified; text-only"}},
+    {"id": "claude-sonnet-5-5-medium", "name": "Claude Sonnet 5.5 Medium (AGY bridge)", "efforts": ["off"], "default_effort": "off", "context_window": 1000000, "max_tokens": 128000, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not image-verified; text-only"}},
+    {"id": "claude-sonnet-5-5-high", "name": "Claude Sonnet 5.5 High (AGY bridge)", "efforts": ["off"], "default_effort": "off", "context_window": 1000000, "max_tokens": 128000, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not image-verified; text-only"}},
+    {"id": "claude-sonnet-5-5-thinking", "name": "Claude Sonnet 5.5 Thinking (AGY bridge)", "efforts": ["off"], "default_effort": "off", "context_window": 1000000, "max_tokens": 128000, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not image-verified; text-only"}},
+    {"id": "claude-opus-5-5", "name": "Claude Opus 5.5 (AGY bridge)", "efforts": ["off"], "default_effort": "off", "context_window": 1000000, "max_tokens": 128000, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not image-verified; text-only"}},
+    {"id": "claude-opus-5-5-low", "name": "Claude Opus 5.5 Low (AGY bridge)", "efforts": ["off"], "default_effort": "off", "context_window": 1000000, "max_tokens": 128000, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not image-verified; text-only"}},
+    {"id": "claude-opus-5-5-medium", "name": "Claude Opus 5.5 Medium (AGY bridge)", "efforts": ["off"], "default_effort": "off", "context_window": 1000000, "max_tokens": 128000, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not image-verified; text-only"}},
+    {"id": "claude-opus-5-5-high", "name": "Claude Opus 5.5 High (AGY bridge)", "efforts": ["off"], "default_effort": "off", "context_window": 1000000, "max_tokens": 128000, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not image-verified; text-only"}},
+    {"id": "claude-opus-5-5-thinking", "name": "Claude Opus 5.5 Thinking (AGY bridge)", "efforts": ["off"], "default_effort": "off", "context_window": 1000000, "max_tokens": 128000, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not image-verified; text-only"}},
     {
       "id": "gemini-helium",
       "name": "Gemini Helium (AGY)",
-      "efforts": [
-        "low",
-        "medium",
-        "high",
-        "xhigh"
-      ],
+      "efforts": ["low", "medium", "high", "xhigh"],
       "default_effort": "high",
       "context_window": 1048576,
       "max_tokens": 65536,
-      "input": [
-        "text",
-        "image"
-      ],
+      "input": ["text", "image"],
       "images": {
         "cli_registry": "implicit_supported",
         "status": "confirmed",
@@ -433,19 +134,9 @@
         "proof": {
           "agy_binary_sha256": "9889c696113f356c7e76061a569c38a992d375c55b611a27b4081a3f8ca74a4f",
           "impl_version": 1,
-          "formats": [
-            "image/png",
-            "image/jpeg",
-            "image/gif",
-            "image/webp"
-          ],
-          "efforts_proven": [
-            "low",
-            "medium",
-            "high",
-            "xhigh"
-          ],
-          "command": "POST :9882/v1/chat/completions -> :9887 workspace-read (PNG/JPEG/GIF/WebP) --model gemini-helium --effort <effort>"
+          "formats": ["image/png", "image/jpeg", "image/gif", "image/webp"],
+          "efforts_proven": ["low", "medium", "high", "xhigh"],
+          "command": "agy.real 1.6.0 workspace-read (PNG/JPEG/GIF/WebP, low/medium/high/xhigh) --model gemini-helium --effort <effort>"
         }
       }
     }
