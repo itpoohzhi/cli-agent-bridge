@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import os
 from pathlib import Path
 import re
 import sys
@@ -21,6 +22,7 @@ except ImportError:
     )
 from adapters.bridge_env_io import load_effective_bridge_config  # noqa: E402
 from core.bridge_config_domain import EffectiveBridgeConfig  # noqa: E402
+from core.bridge_env_parity import check_managed_dotenv_file_parity, parse_ack_dropped_keys  # noqa: E402
 from core.bridge_env_schema import BridgeEnvError, BridgeProfileName  # noqa: E402
 from core.subbridge_drain_control import DrainStatusDTO, parse_drain_status  # noqa: E402
 
@@ -109,7 +111,7 @@ def _pair_side(profile: ServiceProfile, item: Generation) -> GenerationPairSide:
 
 
 def preflight(profile: ServiceProfile, blue: Generation, green: Generation, runner: Runner, timeout: float,
-              min_free_mb: float | None) -> None:
+              min_free_mb: float | None, *, dotenv_path: Path | None = None) -> None:
     """Остановить rollout до любых мутаций, если кандидат небезопасен для строгого или управляемого профиля."""
     _ = validate_finite_float(timeout, "preflight timeout", allow_zero=False)
     managed = _is_managed(blue) or _is_managed(green)
@@ -123,6 +125,21 @@ def preflight(profile: ServiceProfile, blue: Generation, green: Generation, runn
             validate_generation_pair(blue_side, green_side)
         except PairInvariantError as exc:
             raise RolloutError(f"STOP: {exc}") from None
+        if profile.name == "hub":
+            resolved_dotenv = dotenv_path
+            if resolved_dotenv is None:
+                if "BRIDGE_DOTENV_PARITY_PATH" in os.environ:
+                    raw = os.environ["BRIDGE_DOTENV_PARITY_PATH"]
+                    resolved_dotenv = Path(raw) if raw else None
+                elif not any(p.startswith("pytest-") for p in Path(blue_side.effective.common_env_path or "").parts):
+                    resolved_dotenv = Path.home() / ".dsh" / ".env"
+            if resolved_dotenv is not None:
+                report = check_managed_dotenv_file_parity(
+                    profile="hub", effective_keys=blue_side.effective.env_dict().keys(), dotenv_path=resolved_dotenv,
+                    acknowledged_dropped_keys=parse_ack_dropped_keys(os.environ.get("BRIDGE_ENV_PARITY_ACK_DROPPED")),
+                )
+                if not report.ok:
+                    raise RolloutError(f"STOP: MISSING_CRITICAL_COMMON_ENV_FLAGS: {', '.join(report.dropped_critical)}")
     else:
         need = required_memory_mb(dict(green.env), min_free_mb)  # битый/нефинитный порог — STOP до любых мутаций
     if profile.strict:
