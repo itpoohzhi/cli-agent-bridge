@@ -117,6 +117,28 @@
     {"id": "claude-opus-5-5-low", "name": "Claude Opus 5.5 Low (AGY bridge)", "efforts": ["off"], "default_effort": "off", "context_window": 1000000, "max_tokens": 128000, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not image-verified; text-only"}},
     {"id": "claude-opus-5-5-medium", "name": "Claude Opus 5.5 Medium (AGY bridge)", "efforts": ["off"], "default_effort": "off", "context_window": 1000000, "max_tokens": 128000, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not image-verified; text-only"}},
     {"id": "claude-opus-5-5-high", "name": "Claude Opus 5.5 High (AGY bridge)", "efforts": ["off"], "default_effort": "off", "context_window": 1000000, "max_tokens": 128000, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not image-verified; text-only"}},
-    {"id": "claude-opus-5-5-thinking", "name": "Claude Opus 5.5 Thinking (AGY bridge)", "efforts": ["off"], "default_effort": "off", "context_window": 1000000, "max_tokens": 128000, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not image-verified; text-only"}}
+    {"id": "claude-opus-5-5-thinking", "name": "Claude Opus 5.5 Thinking (AGY bridge)", "efforts": ["off"], "default_effort": "off", "context_window": 1000000, "max_tokens": 128000, "input": ["text"], "images": {"cli_registry": "explicit_unsupported", "status": "unsupported", "method": null, "proof": "not image-verified; text-only"}},
+    {
+      "id": "gemini-helium",
+      "name": "Gemini Helium (AGY)",
+      "efforts": ["low", "medium", "high", "xhigh"],
+      "default_effort": "high",
+      "context_window": 1048576,
+      "max_tokens": 65536,
+      "input": ["text", "image"],
+      "images": {
+        "cli_registry": "implicit_supported",
+        "status": "confirmed",
+        "method": "workspace-read",
+        "verified_at": "2026-12-18",
+        "proof": {
+          "agy_binary_sha256": "9889c696113f356c7e76061a569c38a992d375c55b611a27b4081a3f8ca74a4f",
+          "impl_version": 1,
+          "formats": ["image/png", "image/jpeg", "image/gif", "image/webp"],
+          "efforts_proven": ["low", "medium", "high", "xhigh"],
+          "command": "agy.real 1.6.0 workspace-read (PNG/JPEG/GIF/WebP, low/medium/high/xhigh) --model gemini-helium --effort <effort>"
+        }
+      }
+    }
   ]
 }

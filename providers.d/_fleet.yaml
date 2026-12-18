@@ -26,6 +26,10 @@ aliases:
   gemini-4-neon-medium: {backend_id: gemini-4-neon, backend: agy, effort: medium}
   gemini-4-neon-high: {backend_id: gemini-4-neon, backend: agy, effort: high}
   gemini-4-neon-xhigh: {backend_id: gemini-4-neon, backend: agy, effort: xhigh}
+  gemini-helium-low: {backend_id: gemini-helium, backend: agy, effort: low}
+  gemini-helium-medium: {backend_id: gemini-helium, backend: agy, effort: medium}
+  gemini-helium-high: {backend_id: gemini-helium, backend: agy, effort: high}
+  gemini-helium-xhigh: {backend_id: gemini-helium, backend: agy, effort: xhigh}
   gemini-4-carbon-low: {backend_id: gemini-4-carbon, backend: agy, effort: low}
   gemini-4-carbon-medium: {backend_id: gemini-4-carbon, backend: agy, effort: medium}
   gemini-4-carbon-high: {backend_id: gemini-4-carbon, backend: agy, effort: high}
