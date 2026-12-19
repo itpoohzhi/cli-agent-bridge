@@ -22,6 +22,7 @@ from core.model_fallback_chain import (
     FallbackChain,
     QuotaBreakerPort,
     candidate_blocked,
+    quota_pair_key,
     scope_key,
 )
 from core.quota_classifier import QuotaClassification, QuotaRules, classify_429
@@ -235,8 +236,10 @@ class FallbackDispatcher:
         reason = "429_quota" if decision.is_quota else "http_429"
         run.attempts.append((model, reason))
         if decision.is_quota:
-            self.ports.breaker.record_429(model, ttl_s=decision.reset_s, reason=reason)
-            scope = scope_key(self._candidate_meta(run, model))
+            meta = self._candidate_meta(run, model)
+            pair = quota_pair_key(meta)
+            self.ports.breaker.record_429(pair or model, ttl_s=decision.reset_s, reason=reason)
+            scope = scope_key(meta)
             if scope:
                 self.ports.breaker.record_429(scope, ttl_s=decision.reset_s, reason=reason)
             run.retry_at.append(self.ports.monotonic() + decision.reset_s)

@@ -228,7 +228,9 @@ def test_quota_before_first_byte_switches_without_penalty(gateway: Any, stream: 
     assert headers["x-bridge-fallback-model"] == second
     assert headers["x-bridge-fallback-attempts"] == "2"
     assert [call["model"] for call in h.scenario.calls] == [first, second]
-    assert server._QUOTA_CB_CACHE.is_blocked(first)
+    first_scope = h.scenario.chain.candidates[0].quota_scope
+    assert server._QUOTA_CB_CACHE.is_blocked(f"{first}@{first_scope}")
+    assert not server._QUOTA_CB_CACHE.is_blocked(first)
     assert not server._QUOTA_CB_CACHE.is_blocked(ALIAS)
     h.failures.assert_not_called()
     _assert_success(_request(h.port, _chat(stream)), stream)
@@ -250,7 +252,9 @@ def test_exhaustion_is_http_error_before_sse(gateway: Any, status: int, stream: 
     headers = {key.lower(): value for key, value in response.headers.items()}
     assert 0 < int(headers["retry-after"]) <= 208800
     assert [call["model"] for call in h.scenario.calls] == candidates
-    assert all(server._QUOTA_CB_CACHE.is_blocked(model) for model in candidates)
+    pairs = [f"{c.model}@{c.quota_scope}" for c in h.scenario.chain.candidates]
+    assert all(server._QUOTA_CB_CACHE.is_blocked(pair) for pair in pairs)
+    assert not any(server._QUOTA_CB_CACHE.is_blocked(model) for model in candidates)
     h.failures.assert_not_called()
     assert _request(h.port, _chat(stream)).status == status
     assert [call["model"] for call in h.scenario.calls] == candidates
@@ -283,7 +287,8 @@ def test_quota_scope_blocks_all_models_of_account(gateway: Any) -> None:
     first = h.scenario.chain.candidates[0]
     h.scenario.rejected.add(first.model)
     assert _request(h.port, _chat(False)).status == 200
-    assert server._QUOTA_CB_CACHE.is_blocked(first.model)
+    assert server._QUOTA_CB_CACHE.is_blocked(f"{first.model}@{first.quota_scope}")
+    assert not server._QUOTA_CB_CACHE.is_blocked(first.model)
     assert server._QUOTA_CB_CACHE.is_blocked(f"scope:{first.quota_scope}")
 
 

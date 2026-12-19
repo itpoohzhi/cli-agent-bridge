@@ -399,3 +399,31 @@ def test_select_candidates_skips_blocked_quota_scope(tmp_path: Path) -> None:
     assert [c.model for c in picked] == ["model-c"]
     picked = catalog.select_candidates("summary-alias", _request(), FakeBreaker(("model-a",)))
     assert [c.model for c in picked] == ["model-b", "model-c"]
+
+
+def test_candidate_blocked_matches_bare_scope_and_qualified_keys() -> None:
+    from core.model_fallback_chain import FallbackCandidate, candidate_blocked
+
+    def _c(model: str, scope: str = "") -> FallbackCandidate:
+        return FallbackCandidate(model, "subscription", 1000, scope)
+
+    assert candidate_blocked(FakeBreaker(("model-x",)), _c("model-x", "acct"))
+    assert candidate_blocked(FakeBreaker(("model-x",)), _c("model-x", ""))
+    assert candidate_blocked(FakeBreaker(("model-x@acct",)), _c("model-x", "acct"))
+    assert not candidate_blocked(FakeBreaker(("model-x@acct",)), _c("model-x", "other"))
+    assert not candidate_blocked(FakeBreaker(("model-x@acct",)), _c("model-x", ""))
+    assert candidate_blocked(FakeBreaker(("scope:acct",)), _c("model-y", "acct"))
+    assert not candidate_blocked(FakeBreaker(("scope:acct",)), _c("model-y", "other"))
+    assert not candidate_blocked(FakeBreaker(), _c("model-x", "acct"))
+
+
+def test_select_candidates_skips_only_scope_qualified_block(tmp_path: Path) -> None:
+    from core.model_fallback_chain import load_chains
+
+    _write_yaml(tmp_path, _document([
+        {**_candidate("model-a"), "quota_scope": "acct"},
+        {**_candidate("model-b"), "quota_scope": "other"},
+    ]))
+    catalog = load_chains(chains_dir=tmp_path, env={})
+    picked = catalog.select_candidates("summary-alias", _request(), FakeBreaker(("model-a@acct",)))
+    assert [c.model for c in picked] == ["model-b"]

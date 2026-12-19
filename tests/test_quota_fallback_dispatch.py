@@ -305,7 +305,7 @@ def _scoped(h: Any, scopes: tuple[str, str]) -> None:
     h.dispatcher.catalog = replace(h.dispatcher.catalog, chains={"summary-alias": chain})
 
 
-async def test_quota_429_blocks_model_and_its_quota_scope() -> None:
+async def test_quota_429_records_scope_qualified_model_key_and_scope() -> None:
     h = _setup()
     _scoped(h, ("acct", "other"))
     h.transport.outcomes = [
@@ -314,8 +314,21 @@ async def test_quota_429_blocks_model_and_its_quota_scope() -> None:
     ]
     response = await h.dispatcher.dispatch(h.request)
     assert response.status_code == 200
-    assert [r[0] for r in h.breaker.records] == ["model-a", "scope:acct"]
+    assert [r[0] for r in h.breaker.records] == ["model-a@acct", "scope:acct"]
     assert {r[1] for r in h.breaker.records} == {172800}
+
+
+async def test_quota_429_does_not_block_bare_model_key_across_scopes() -> None:
+    h = _setup()
+    _scoped(h, ("acct", "other"))
+    h.transport.outcomes = [
+        _response(429, payload={"error": {"code": "GoUsageLimitError", "message": "resets in 2d"}}),
+        _response(payload={"choices": []}),
+    ]
+    response = await h.dispatcher.dispatch(h.request)
+    assert response.status_code == 200
+    assert h.breaker.is_blocked("model-a@acct")
+    assert not h.breaker.is_blocked("model-a")
 
 
 async def test_blocked_quota_scope_skips_other_model_of_same_account() -> None:
