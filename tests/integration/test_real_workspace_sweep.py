@@ -69,6 +69,7 @@ def _build_generation_plist(
             "AGY_BRIDGE_PORT": str(port), "AGY_BRIDGE_WORKSPACE": str(workspace),
             "AGY_WORKSPACE": str(workspace), "AGY_BRIDGE_ROOT": str(bridge_root),
             "AGY_BRIDGE_CLEAN_HOME": str(clean_home),
+            "AGY_BRIDGE_DYNAMIC_CONFIG_PATH": str(root / "dynamic" / f"{profile}-{color}.json"),
         })
         working_dir = workspace
     plist_path = root / f"{profile}-{color}.plist"

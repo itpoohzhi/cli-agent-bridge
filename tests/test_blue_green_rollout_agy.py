@@ -104,6 +104,7 @@ def write_generation(root: Path, label: str, port: int, **env_over: str) -> Path
     env = {
         "AGY_BRIDGE_PORT": str(port), "AGY_BRIDGE_WORKSPACE": str(work), "AGY_WORKSPACE": str(work),
         "AGY_BRIDGE_ROOT": str(release / "bridges" / "agy-bridge"), "AGY_BRIDGE_CLEAN_HOME": str(clean),
+        "AGY_BRIDGE_DYNAMIC_CONFIG_PATH": str(root / "agy-dynamic-config.json"),
         "BRIDGE_EXIT_TIMEOUT_S": "180", "BRIDGE_DEMAND_STANDBY_MAX_TOTAL_RSS_MB": "1024",
     } | env_over
     path = root / f"{label}.plist"
@@ -146,6 +147,19 @@ def test_profiles_keep_hub_contract_and_agy_values() -> None:
     assert (HUB_PROFILE.port_env, HUB_PROFILE.state_env, HUB_PROFILE.release_subpath) == ("BRIDGE_PORT", "BRIDGE_STATE_DIR", "")
     assert (AGY_PROFILE.public_port, AGY_PROFILE.port_env, AGY_PROFILE.state_env) == (9887, "AGY_BRIDGE_PORT", None)
     assert AGY_PROFILE.token_envs == ("AGY_BRIDGE_KEY",) and AGY_PROFILE.pre_drain_path == "/v1/drain"
+
+
+def test_generation_requires_agy_dynamic_config_path_in_plist(tmp_path, monkeypatch) -> None:
+    """Ключ динамического конфига agy обязан быть в plist поколения, а не только в общем env."""
+    path = write_generation(tmp_path, "agy-blue", 19887, AGY_BRIDGE_DYNAMIC_CONFIG_PATH="")
+    with pytest.raises(bg.RolloutError, match="AGY_BRIDGE_DYNAMIC_CONFIG_PATH"):
+        _ = bg.generation(path, AGY_PROFILE)
+
+
+def test_generation_accepts_agy_plist_with_dynamic_config_path(tmp_path, monkeypatch) -> None:
+    path = write_generation(tmp_path, "agy-blue", 19887)
+    gen = bg.generation(path, AGY_PROFILE)
+    assert dict(gen.env)["AGY_BRIDGE_DYNAMIC_CONFIG_PATH"] == str(tmp_path / "agy-dynamic-config.json")
 
 
 def test_agy_rollout_pre_drains_with_auth_before_bootout(host) -> None:

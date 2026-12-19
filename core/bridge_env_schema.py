@@ -36,8 +36,9 @@ GENERATION_ONLY_KEYS: Final[frozenset[str]] = frozenset({
     "BRIDGE_COMMON_ENV_FILE", "BRIDGE_PORT", "BRIDGE_STATE_DIR", "BRIDGE_WORKSPACE",
     "AGY_BRIDGE_PORT", "AGY_BRIDGE_WORKSPACE", "AGY_WORKSPACE", "AGY_BRIDGE_ROOT",
     "AGY_BRIDGE_CLEAN_HOME", "BRIDGE_GENERATION", "BRIDGE_RUNTIME_RECEIPT_PATH",
+    "AGY_BRIDGE_DYNAMIC_CONFIG_PATH",
 })
-"""Поколенческие ключи: уникальны для поколения и НЕ входят в общий env-файл."""
+"""Поколенческие ключи: задаются в plist поколения и НЕ входят в общий env-файл."""
 
 SHARED_ONLY_KEYS: Final[frozenset[str]] = frozenset({
     "BRIDGE_OPERATION_LEDGER_PATH", "BRIDGE_DURABLE_RETRY_LEDGER",
