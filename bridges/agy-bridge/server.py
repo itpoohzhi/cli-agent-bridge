@@ -1725,11 +1725,18 @@ def _prepare_agy_home() -> Path:
 
 
 ALLOWED_MODELS_ENV = "AGY_ALLOWED_MODELS_FILE"
+EGRESS_ENV_BIN_ENV = "AGY_EGRESS_ENV_BIN"
 
 
 def _allowed_models_file() -> str:
     return os.environ.get(ALLOWED_MODELS_ENV) or str(
         HOME / ".config" / "agy-launch" / "allowed-models.txt"
+    )
+
+
+def _egress_env_bin() -> str:
+    return os.environ.get(EGRESS_ENV_BIN_ENV) or str(
+        HOME / ".config" / "antigravity-egress" / "bin" / "agy-egress-env"
     )
 
 
@@ -1752,10 +1759,13 @@ def _launch_env(zero_canon: bool = False, req_id: str = "", extra_env: Mapping[s
     OAuth заблокирован. Прокси-переменные (HTTPS_PROXY/HTTP_PROXY/NO_PROXY)
     выставляет сам лончер agy-cli.sh — мост их не дублирует и не переопределяет.
 
-    agy-cli.sh ищет бинарь (`$HOME/.local/bin/agy.real`) и список разрешённых
-    моделей (`$HOME/.config/agy-launch/allowed-models.txt`) относительно HOME, а
-    в <clean-home> их нет (rc=64 «generation guard» / rc=127). Поэтому пути
-    реального профиля пробрасываются явными AGY_BIN и AGY_ALLOWED_MODELS_FILE;
+    agy-cli.sh ищет бинарь (`$HOME/.local/bin/agy.real`), список разрешённых
+    моделей (`$HOME/.config/agy-launch/allowed-models.txt`) и резолвер
+    выделенного контура Antigravity
+    (`$HOME/.config/antigravity-egress/bin/agy-egress-env`) относительно HOME,
+    а в <clean-home> их нет (rc=64 «generation guard» / rc=73 «контур
+    недоступен» / rc=127). Поэтому пути реального профиля пробрасываются
+    явными AGY_BIN, AGY_ALLOWED_MODELS_FILE и AGY_EGRESS_ENV_BIN;
     прочие унаследованные значения сохраняются (`setdefault`).
 
     Граница сквозного req_id (осознанное ограничение): `AGY_REQUEST_ID`
@@ -1786,6 +1796,7 @@ def _launch_env(zero_canon: bool = False, req_id: str = "", extra_env: Mapping[s
         env["HOME"] = clean_home
     env.setdefault("AGY_BIN", str(AGY_BIN))
     env.setdefault(ALLOWED_MODELS_ENV, _allowed_models_file())
+    env.setdefault(EGRESS_ENV_BIN_ENV, _egress_env_bin())
     env["BRIDGE_ZERO_CANON"] = "1"
     env["BROWSER"] = "/usr/bin/false"
     if req_id:

@@ -713,6 +713,24 @@ class LaunchEnvTests(CleanHomeFixture):
             env["AGY_ALLOWED_MODELS_FILE"], "/opt/custom/allowed-models.txt"
         )
 
+    def test_launch_env_propagates_egress_env_bin(self) -> None:
+        # agy-cli.sh резолвит гейт контура Antigravity от $HOME; в <clean-home>
+        # его нет, поэтому путь пробрасывается явной AGY_EGRESS_ENV_BIN.
+        egress = str(
+            self.real_home / ".config" / "antigravity-egress" / "bin" / "agy-egress-env"
+        )
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_KEY": "secret"}):
+            _ = os.environ.pop("AGY_EGRESS_ENV_BIN", None)
+            env = self.srv._launch_env()
+        self.assertEqual(env["HOME"], str(self.clean_home))
+        self.assertEqual(env["AGY_EGRESS_ENV_BIN"], egress)
+
+    def test_launch_env_keeps_preset_egress_env_bin(self) -> None:
+        preset = {"AGY_EGRESS_ENV_BIN": "/opt/custom/agy-egress-env"}
+        with mock.patch.dict(os.environ, preset):
+            env = self.srv._launch_env()
+        self.assertEqual(env["AGY_EGRESS_ENV_BIN"], "/opt/custom/agy-egress-env")
+
     def test_launch_env_enforces_per_launch_zero_canon(self) -> None:
         _ = self.srv._launch_env()
         for base in (self.clean_home, self.gemini, self.cli):
