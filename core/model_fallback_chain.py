@@ -48,10 +48,20 @@ def scope_key(candidate: FallbackCandidate) -> str:
     return f"scope:{candidate.quota_scope}" if candidate.quota_scope else ""
 
 
+def quota_pair_key(candidate: FallbackCandidate) -> str:
+    """Scope-qualified ключ breaker для модели (model@quota_scope); пустая строка — нет scope."""
+    return f"{candidate.model}@{candidate.quota_scope}" if candidate.quota_scope else ""
+
+
 def candidate_blocked(breaker: QuotaBreakerPort, candidate: FallbackCandidate) -> bool:
-    """Заблокирована модель либо весь её quota_scope."""
+    """Заблокирована модель (голый ключ — legacy), пара model@quota_scope либо весь quota_scope."""
     scope = scope_key(candidate)
-    return breaker.is_blocked(candidate.model) or (bool(scope) and breaker.is_blocked(scope))
+    pair = quota_pair_key(candidate)
+    return (
+        breaker.is_blocked(candidate.model)
+        or (bool(pair) and breaker.is_blocked(pair))
+        or (bool(scope) and breaker.is_blocked(scope))
+    )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
