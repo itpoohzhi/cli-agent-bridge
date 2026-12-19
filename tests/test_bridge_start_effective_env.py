@@ -154,6 +154,7 @@ def test_agy_start_sh_effective_env_matches_rollout_model(tmp_path: Path) -> Non
         "AGY_WORKSPACE": str(work_dir),
         "AGY_BRIDGE_ROOT": str(REPO_ROOT / "bridges" / "agy-bridge"),
         "AGY_BRIDGE_CLEAN_HOME": str(clean_home),
+        "AGY_BRIDGE_DYNAMIC_CONFIG_PATH": str(root / "agy-dynamic_config.json"),
         "AGY_BRIDGE_KEY": "synthetic-agy-key",
     }
     plist = _write_plist(

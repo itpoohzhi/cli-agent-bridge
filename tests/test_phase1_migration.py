@@ -151,3 +151,18 @@ def test_sandbox_prepare_secure_env_backups_and_isolated_workspaces(tmp_path: Pa
             assert workspace.is_relative_to(root)
             workspaces.add(workspace)
     assert workspaces == {root / f"{p}-{c}/workspace" for p in ("hub", "agy") for c in ("blue", "green")}
+
+
+def test_phase1_agy_generation_plists_pin_dynamic_config_path(tmp_path: Path) -> None:
+    """Генератор Phase 1 кладёт путь динамического конфига agy в каждый plist поколения."""
+    root = tmp_path.resolve()
+    plan = preparation.prepare_phase1(sandbox_root=root)
+    dynamic_key = "AGY_BRIDGE_DYNAMIC_CONFIG_PATH"
+    expected = str(root / "home" / ".dsh" / "bridges" / "agy-bridge" / "dynamic_config.json")
+    agy_plists = [f for f in plan.planned_files if f.profile == "agy" and f.kind == "plist"]
+    assert len(agy_plists) == 2
+    for item in agy_plists:
+        env = plistlib.loads(item.content)["EnvironmentVariables"]
+        assert env[dynamic_key] == expected
+    agy_common = next(f for f in plan.planned_files if f.profile == "agy" and f.kind == "env")
+    assert dynamic_key.encode("utf-8") not in agy_common.content

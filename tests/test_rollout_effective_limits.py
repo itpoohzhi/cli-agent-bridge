@@ -106,6 +106,7 @@ def _agy_plist(root: Path, color: str, port: int, *, common: Path, exit_timeout:
         "BRIDGE_COMMON_ENV_FILE": str(common), "AGY_BRIDGE_PORT": str(port),
         "AGY_BRIDGE_WORKSPACE": str(work), "AGY_WORKSPACE": str(work),
         "AGY_BRIDGE_ROOT": str(root_dir), "AGY_BRIDGE_CLEAN_HOME": str(clean),
+        "AGY_BRIDGE_DYNAMIC_CONFIG_PATH": str(base / "dynamic_config.json"),
     }
     return _write_plist(root / f"{color}.plist", label=f"agy-{color}", entry=root_dir / "start.sh",
                         work_dir=work, env=env, exit_timeout=exit_timeout)

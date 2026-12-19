@@ -124,7 +124,9 @@ def generation_plist(root: Path, label: str, port: int, profile: str) -> Path:
         env = {
             "AGY_BRIDGE_PORT": str(port), "AGY_BRIDGE_WORKSPACE": str(workspace),
             "AGY_WORKSPACE": str(workspace), "AGY_BRIDGE_ROOT": str(entry.parent),
-            "AGY_BRIDGE_CLEAN_HOME": str(release / "clean"), "BRIDGE_EXIT_TIMEOUT_S": "180",
+            "AGY_BRIDGE_CLEAN_HOME": str(release / "clean"),
+            "AGY_BRIDGE_DYNAMIC_CONFIG_PATH": str(release / "dynamic_config.json"),
+            "BRIDGE_EXIT_TIMEOUT_S": "180",
         }
         timeout = 180
     else:

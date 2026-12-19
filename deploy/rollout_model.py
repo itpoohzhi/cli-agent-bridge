@@ -107,6 +107,8 @@ def _load_effective(profile: ServiceProfile, raw_env: Mapping[str, str]) -> Effe
 def generation(path: Path, profile: ServiceProfile = HUB_PROFILE) -> Generation:
     data = cast(dict[str, object], plistlib.loads(path.read_bytes()))
     raw_env = cast(dict[str, str], data["EnvironmentVariables"])
+    if profile.name == "agy" and not str(raw_env.get("AGY_BRIDGE_DYNAMIC_CONFIG_PATH", "")).strip():
+        raise RolloutError("STOP: agy generation plist is missing AGY_BRIDGE_DYNAMIC_CONFIG_PATH")
     args = cast(list[str], data["ProgramArguments"])
     timeout = data["ExitTimeOut"]
     if type(timeout) is not int or timeout <= 0 or not re.fullmatch(r"[\w.-]+", cast(str, data["Label"])):

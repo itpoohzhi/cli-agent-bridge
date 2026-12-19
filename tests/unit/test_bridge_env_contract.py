@@ -67,12 +67,27 @@ def test_parse_rejects_forbidden_keys(key: str) -> None:
 
 @pytest.mark.parametrize(
     "key",
-    ("BRIDGE_PORT", "BRIDGE_STATE_DIR", "AGY_BRIDGE_WORKSPACE", "BRIDGE_COMMON_ENV_FILE"),
+    (
+        "BRIDGE_PORT", "BRIDGE_STATE_DIR", "AGY_BRIDGE_WORKSPACE", "BRIDGE_COMMON_ENV_FILE",
+        "AGY_BRIDGE_DYNAMIC_CONFIG_PATH",
+    ),
 )
 def test_parse_rejects_generation_only_keys_in_common_env(key: str) -> None:
     with pytest.raises(BridgeEnvError) as excinfo:
         _ = _parse(_line(key, '"value"'))
     assert excinfo.value.code == "GENERATION_ONLY_KEY"
+
+
+def test_agy_dynamic_config_path_comes_from_generation_plist_and_survives_merge() -> None:
+    common = parse_common_env(b'BRIDGE_MAX_CONCURRENT="4"\n', profile="agy")
+    dynamic_path = "/Users/example/.dsh/bridges/agy-bridge/dynamic_config.json"
+    effective = merge_bridge_env(
+        profile="agy",
+        generation_env={"AGY_BRIDGE_DYNAMIC_CONFIG_PATH": dynamic_path},
+        common_env=common,
+        common_env_path="/tmp/common.env",
+    )
+    assert effective.env_dict()["AGY_BRIDGE_DYNAMIC_CONFIG_PATH"] == dynamic_path
 
 
 @pytest.mark.parametrize("key", ("BRIDGE_KEY", "AGY_BRIDGE_KEY", "FOO_TOKEN", "BAR_SECRET"))
