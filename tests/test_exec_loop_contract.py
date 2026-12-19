@@ -136,6 +136,7 @@ def test_roundtrip(tmp_path: Path, model: str, stream: bool) -> None:
     assert sink.status == 200
     assert sink.headers["Content-Type"] == ("text/event-stream" if stream else "application/json")
     frames = sink.frames()
+    assert not {"turns_executed", "tool_calls_executed"}.intersection(frames[-1])
     assert frames[-1]["usage"] == {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}
     choice = frames[-1]["choices"][0]
     assert choice["delta" if stream else "message"]["content"] == "готово"
@@ -164,16 +165,39 @@ def test_sequential_duplicate(tmp_path: Path) -> None:
 @pytest.mark.parametrize("stream", [False, True])
 def test_terminal_limits(tmp_path: Path, budget: bool, stream: bool) -> None:
     """Предел хода и предварительный бюджет дают ошибку без фиктивного stop."""
-    upstream = Upstream([[tool("list_directory", {})]])
-    limits = ExecLoopLimits(max_turns=1, model_context_tokens=1 if budget else 340000)
+    limits = ExecLoopLimits(max_turns=3, model_context_tokens=1 if budget else 340000)
+    upstream = Upstream([[tool("list_directory", {}, f"call-{i}")]
+                         for i in range(limits.max_turns)])
     sink = Sink()
     outcome = ExecLoopRunner(upstream, ExecLoopToolRuntime()).run(
         replace(context(tmp_path, stream), limits=limits), {}, {}, sink)
     code = "exec_loop_context_budget_exceeded" if budget else "exec_loop_max_turns_exceeded"
     assert not outcome.ok and outcome.error_code == code and outcome.finish_reason is None
-    assert len(upstream.requests) == (0 if budget else 1)
-    assert sink.frames()[-1]["error"]["code"] == code
+    expected_count = 0 if budget else limits.max_turns
+    assert len(upstream.requests) == expected_count
+    error = sink.frames()[-1]["error"]
+    assert error == {"message": code, "type": code, "code": code,
+                     "turns_executed": expected_count, "tool_calls_executed": expected_count}
+    assert outcome.turns_executed == error["turns_executed"]
+    assert outcome.tool_calls_executed == error["tool_calls_executed"]
+    assert all(type(error[key]) is int and error[key] >= 0
+               for key in ("turns_executed", "tool_calls_executed"))
     assert b'"finish_reason": "stop"' not in b"".join(sink.chunks)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_cancelled_before_first_turn(tmp_path: Path, stream: bool) -> None:
+    """Отмена до первого хода возвращает нулевые счётчики в обоих wire-форматах."""
+    upstream = Upstream([])
+    sink = Sink()
+    outcome = ExecLoopRunner(upstream, ExecLoopToolRuntime(), cancel_check=lambda: True).run(
+        context(tmp_path, stream), {}, {}, sink)
+    assert not outcome.ok and outcome.error_code == "exec_loop_cancelled"
+    assert outcome.turns_executed == outcome.tool_calls_executed == 0
+    assert upstream.requests == []
+    assert sink.frames()[-1]["error"] == {
+        "message": "exec_loop_cancelled", "type": "exec_loop_cancelled",
+        "code": "exec_loop_cancelled", "turns_executed": 0, "tool_calls_executed": 0}
 
 
 def test_zero_canon(monkeypatch: pytest.MonkeyPatch) -> None:
