@@ -208,7 +208,9 @@ class ExecLoopRunner:
     def _finish(self, sink: LoopSinkProtocol, turn: InnerTurnResult, code: str | None = None) -> LoopOutcome:
         """Закрыть wire настоящим результатом либо терминальной ошибкой."""
         message = turn.error_message or code or "upstream error"
-        payload: dict[str, object] = {"error": {"message": message, "type": code, "code": code}}
+        payload: dict[str, object] = {"error": {"message": message, "type": code, "code": code,
+                                               "turns_executed": self._turns_executed,
+                                               "tool_calls_executed": self._tool_calls_executed}}
         if code is None:
             field = "delta" if self._sse_started else "message"
             payload = {"object": "chat.completion.chunk" if self._sse_started else "chat.completion",
