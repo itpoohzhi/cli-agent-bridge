@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 
 from core.provider_manifest import TransportDirect
-from tests.test_transport_routing import feature_api, provider
+from tests.test_transport_routing import ROOT, feature_api, provider
 from tests.transport_test_support import semantic_equal
 
 
@@ -36,3 +36,31 @@ def test_transportless_provider_still_excluded() -> None:
     )
     routing = api.compile_model_routing((*live, none_transport), "alpha")
     assert [r["backend"] for r in routing["routes"]] == ["alpha", "beta"]
+
+
+def test_compile_pipeline_includes_direct_provider() -> None:
+    """Direct-only провайдер (kind: agy, без bridge) компилируется как владелец моделей."""
+    import json
+
+    from adapters import ADAPTER_KINDS
+    from core.fleet_compiler import compile_catalog
+    from tests.test_transport_routing import MODEL, provider
+
+    current = json.loads((ROOT / "fleet.json").read_bytes())
+    header = {key: current[key] for key in ("schema_version", "image_limits", "admission")}
+    header.update(default_model=MODEL, aliases={})
+    direct = replace(
+        provider("agydirect", 5, 10),
+        kind="agy",
+        transport=replace(provider("x").transport, bridge=None),
+    )
+    result = compile_catalog(
+        header, (provider("alpha", 5, 20), direct),
+        kinds=ADAPTER_KINDS, now="2026-11-14T00:00:00Z",
+    )
+    fleet = result.fleet
+    ids = [m["id"] for m in fleet["models"]]
+    assert MODEL in ids
+    owner = next(m for m in fleet["models"] if m["id"] == MODEL)
+    assert owner["backend"] == "agydirect"
+    assert "agydirect" in fleet["backends"]
