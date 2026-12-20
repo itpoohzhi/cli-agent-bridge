@@ -196,3 +196,21 @@ def test_protocol_policies() -> None:
 
     with pytest.raises(ValueError):
         mod.require_effort_level("")
+
+
+def test_agy_resident_budgets_defaults() -> None:
+    """Канареечные дефолты бюджетов AGY-resident: 2 слота, 512 МБ/слот."""
+    mod = importlib.import_module("adapters.stdio_resident_adapter")
+
+    assert mod.agy_resident_budgets({}) == (2, 512)
+    assert mod.agy_resident_budgets(
+        {"AGY_RESIDENT_MAX_SLOTS": "abc", "AGY_RESIDENT_MAX_RSS_MB": "-1"}
+    ) == (2, 512)
+
+
+def test_agy_resident_budgets_env_override() -> None:
+    """Целевые значения задаёт env (ступень канарейки 2->20, RSS-потолок)."""
+    mod = importlib.import_module("adapters.stdio_resident_adapter")
+
+    env = {"AGY_RESIDENT_MAX_SLOTS": "20", "AGY_RESIDENT_MAX_RSS_MB": "1024"}
+    assert mod.agy_resident_budgets(env) == (20, 1024)
