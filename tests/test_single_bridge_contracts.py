@@ -373,3 +373,26 @@ def test_deploy_agy_profile_deprecated() -> None:
 
     assert AGY_PROFILE.deprecated is True
     assert HUB_PROFILE.deprecated is False
+
+
+def test_drain_single_bridge_parity_gate() -> None:
+    """Гейт паритета в драйвере выкатки: полный хаб-coverage -> pass, без сбоев."""
+    from deploy.rollout_driver import verify_single_bridge_parity
+
+    reference_keys = (
+        "SQLITE_REASONING_ENABLED",
+        "AGY_ZERO_CANON_ENABLED",
+        "lossless_delivery_enabled",
+        "session_continuity_enabled",
+        "AGY_MAX_TOOL_CALLS",
+    )
+    gate_pass, failures = verify_single_bridge_parity(reference_keys)
+    assert gate_pass is True
+    assert failures == ()
+
+
+def test_drain_retire_requires_parity_guard() -> None:
+    """Retire-guard: без parity_gate_pass снятие :9887 запрещено (односторонняя AD-001/AD-007)."""
+    from deploy.rollout_driver import SINGLE_BRIDGE_RETIRE_GUARD
+
+    assert SINGLE_BRIDGE_RETIRE_GUARD == "parity_gate_pass"
