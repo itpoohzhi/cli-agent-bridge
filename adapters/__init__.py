@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from adapters.agy_adapter import AgyBackendAdapter
 from adapters.droid_adapter import DroidAdapter
 from adapters.gigachat_gopro_adapter import GigaChatGoProAdapter
 from adapters.gigachat_gopro_openai_adapter import GigaChatGoProOpenAIAdapter
@@ -11,6 +12,7 @@ from adapters.stdio_resident_adapter import StdioResidentAdapter
 from core.adapter_kinds_registry import register_adapter_kinds
 
 ADAPTER_KINDS = {
+    "agy": AgyBackendAdapter,
     "droid": DroidAdapter,
     "gigachat_gopro": GigaChatGoProAdapter,
     "gigachat_gopro_openai": GigaChatGoProOpenAIAdapter,
@@ -21,6 +23,7 @@ ADAPTER_KINDS = {
 _ = register_adapter_kinds(ADAPTER_KINDS)
 __all__ = [
     "ADAPTER_KINDS",
+    "AgyBackendAdapter",
     "DroidAdapter",
     "GigaChatGoProAdapter",
     "GigaChatGoProOpenAIAdapter",
