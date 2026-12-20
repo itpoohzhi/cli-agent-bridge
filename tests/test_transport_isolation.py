@@ -15,7 +15,10 @@ from tests.transport_test_support import categories, require_wave_artifacts, sem
 pytestmark = pytest.mark.strict_leak_check
 PURE = frozenset({"core.catalog_routes"})
 # Explicit runtime flag seams; all other dependencies still obey the pure boundary.
-CONFIGURED = {"core.transport_routing": {"core.runtime_env.DynamicFlagSource"},
+# route_input_policy — чистый хелпер-шов каталога (type-only TYPE_CHECKING обратно к типам каталога).
+CONFIGURED = {"core.catalog_routes": {"core.route_input_policy.eligible_providers", "core.route_input_policy.normalize_image_input"},
+    "core.route_input_policy": {"core.catalog_routes.RouteRecord", "core.catalog_routes.RouteProvider"},
+    "core.transport_routing": {"core.runtime_env.DynamicFlagSource"},
     "core.routing_contract": {"core.canonical_hash.canonical_bytes", "core.hash_dual_run.is_canon_hash_enforce_enabled"}}
 APPLICATION = frozenset({"core.route_eligibility", "core.route_attempts", "core.routing_schema"})
 HOSTS = frozenset({"server", "core.provider_manifest", "core.fleet_compiler"})
