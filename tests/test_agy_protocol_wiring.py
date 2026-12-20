@@ -36,7 +36,7 @@ def test_wiring_verified_negative_cases() -> None:
 
 @pytest.mark.parametrize(
     "feature",
-    ("tool_emulation", "zero_canon", "lossless_delivery", "tool_call_cap"),
+    ("tool_emulation", "zero_canon", "lossless_delivery"),
 )
 def test_wired_features_covered(feature: str) -> None:
     """Подключённые на agy-пути контракты обязаны быть covered."""
@@ -47,7 +47,7 @@ def test_wired_features_covered(feature: str) -> None:
 
 @pytest.mark.parametrize(
     "feature",
-    ("ban_dash_p", "effort_required", "sqlite_reasoning", "session_continuity"),
+    ("ban_dash_p", "effort_required", "sqlite_reasoning", "session_continuity", "tool_call_cap"),
 )
 def test_unwired_features_unknown(feature: str) -> None:
     """Неподключённые контракты остаются unknown до Phase 4 (AD-001)."""

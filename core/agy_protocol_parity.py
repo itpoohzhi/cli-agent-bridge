@@ -63,7 +63,9 @@ PROTOCOL_FEATURE_WIRING: Mapping[str, tuple[str, ...]] = MappingProxyType(
         "lossless_delivery": ("adapters/stdio_drivers/agy_driver.py:lossless_contracts",),
         # session_continuity не подключён на agy-пути — unknown до подключения.
         "session_continuity": (),
-        "tool_call_cap": ("adapters/passthrough_adapter.py:passthrough_tool_limits_policy",),
+        # tool_call_cap: passthrough-адаптер не участвует в нативном kind: agy;
+        # подтверждение только после подключения политики в agy_adapter/agy_driver.
+        "tool_call_cap": (),
     }
 )
 
