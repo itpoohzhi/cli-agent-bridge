@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import importlib
 from collections.abc import Collection, Mapping, Sequence
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
@@ -42,12 +44,64 @@ def _reference_is_available(reference: str) -> bool:
     return True
 
 
+# Свидетельство подключения контракта на agy-пути хаба: модуль-потребитель,
+# чей исход обязан использовать реализацию фичи. Пустой кортеж — подключение
+# не подтверждено: фича остаётся unknown и держит гейт красным (AD-001).
+PROTOCOL_FEATURE_WIRING: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        # sanitize_cli_flags не подключён к сборке argv на agy-пути — unknown до подключения.
+        "ban_dash_p": (),
+        # require_effort_level не подключён к обработке запросов — unknown до подключения.
+        "effort_required": (),
+        # Потребитель SQLITE_REASONING на agy-пути хаба отсутствует — unknown.
+        "sqlite_reasoning": (),
+        "tool_emulation": ("server.py:tool_emulation",),
+        "zero_canon": (
+            "core/stdio_resident/pool_tier_policy.py:zero_canon_fs",
+            "core/stdio_resident/proxy_policy.py:zero_canon",
+        ),
+        "lossless_delivery": ("adapters/stdio_drivers/agy_driver.py:lossless_contracts",),
+        # session_continuity не подключён на agy-пути — unknown до подключения.
+        "session_continuity": (),
+        "tool_call_cap": ("adapters/passthrough_adapter.py:passthrough_tool_limits_policy",),
+    }
+)
+
+
+def _wiring_verified(wiring_ref: str) -> bool:
+    """Проверить AST-использование имени реализации в модуле-потребителе."""
+    path, _, name = wiring_ref.partition(":")
+    source_path = Path(__file__).resolve().parent.parent / path
+    try:
+        tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, ValueError):
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == name:
+            return True
+        if isinstance(node, ast.Attribute) and node.attr == name:
+            return True
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == name or alias.name.split(".")[0] == name or alias.asname == name:
+                    return True
+        if isinstance(node, ast.ImportFrom):
+            module_base = (node.module or "").split(".")[-1]
+            if module_base == name:
+                return True
+            for alias in node.names:
+                if alias.name == name or alias.asname == name:
+                    return True
+    return False
+
+
 def hub_feature_coverage() -> dict[str, str]:
-    """Вернуть покрытие только верифицированных протокольных фич хаба."""
+    """Вернуть покрытие фич с реализацией И подтверждённым wiring на agy-пути хаба."""
     return {
         feature_id: COVERED
         for feature_id, reference in PROTOCOL_FEATURE_REFS.items()
         if _reference_is_available(reference)
+        and any(_wiring_verified(w) for w in PROTOCOL_FEATURE_WIRING.get(feature_id, ()))
     }
 
 

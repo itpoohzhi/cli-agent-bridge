@@ -206,14 +206,16 @@ def test_budgets_defaults_use_real_config_path() -> None:
 
 
 def test_verify_single_bridge_parity_and_guard() -> None:
-    """Fail-closed паритет-гейт: неподтверждённые ключи не проходят; guard неизменен."""
+    """Fail-closed паритет-гейт: неподтверждённые ключи и фичи не проходят; guard неизменен."""
     rollout = _mod("deploy.rollout_driver")
     fake_keys = ("key_a", "key_b", "key_c", "key_d", "key_e")
 
-    assert rollout.verify_single_bridge_parity(fake_keys) == (False, fake_keys)
-    assert rollout.verify_single_bridge_parity(("unknown_unimplemented_key",)) == (
-        False,
-        ("unknown_unimplemented_key",),
+    gate_pass, failures = rollout.verify_single_bridge_parity(fake_keys)
+    assert gate_pass is False
+    assert set(fake_keys) <= set(failures)
+    assert (
+        "unknown_unimplemented_key"
+        in rollout.verify_single_bridge_parity(("unknown_unimplemented_key",))[1]
     )
     assert rollout.verify_single_bridge_parity(()) == (False, ("reference_keys_required",))
     assert rollout.SINGLE_BRIDGE_RETIRE_GUARD == "parity_gate_pass"

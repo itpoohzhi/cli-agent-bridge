@@ -100,7 +100,7 @@ def test_deploy_agy_profile_deprecated() -> None:
 
 
 def test_drain_single_bridge_parity_gate() -> None:
-    """Fail-closed гейт паритета: verified-ключи проходят, прочие держат гейт красным."""
+    """Fail-closed гейт: verified-ключи учитываются, неподключённые фичи держат гейт красным."""
     from deploy.rollout_driver import verify_single_bridge_parity
 
     verified_keys = (
@@ -110,10 +110,16 @@ def test_drain_single_bridge_parity_gate() -> None:
         "BRIDGE_TOOL_CALL_CAP_CUTOFF_ENABLED",
     )
 
-    assert verify_single_bridge_parity(verified_keys) == (True, ())
+    gate_pass, failures = verify_single_bridge_parity(verified_keys)
+    assert gate_pass is False
+    assert "ban_dash_p" in failures
+    assert "session_continuity" in failures
+    assert failures  # гейт честно красный до подключения всех протокольных контрактов
 
     invalid_key = "BRIDGE_AGY_STANDBY_ENABLED"
-    assert verify_single_bridge_parity((invalid_key,)) == (False, (invalid_key,))
+    gate_pass, failures = verify_single_bridge_parity((invalid_key,))
+    assert gate_pass is False
+    assert invalid_key in failures
     assert verify_single_bridge_parity(()) == (False, ("reference_keys_required",))
 
 

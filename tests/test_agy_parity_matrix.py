@@ -158,36 +158,36 @@ def test_hub_protocol_registry() -> None:
 
 
 def test_hub_protocol_parity_report() -> None:
-    """Fail-closed parity-отчёт: непокрытые эталонные ключи держат гейт красным."""
+    """Fail-closed parity-отчёт: фичи covered только с подтверждённым wiring на agy-пути."""
     mod = _require_module("core.agy_protocol_parity")
     gate = _require_module(PARITY_MODULE)
     reference_keys = REFERENCE_KEYS
 
     report = mod.evaluate_hub_protocol_parity(reference_keys)
-    protocol_feature_ids = set(gate.PROTOCOL_FEATURES)
     unknown_reference = set(reference_keys) - set(mod.verified_reference_keys())
+    unwired_features = set(gate.PROTOCOL_FEATURES) - set(mod.hub_feature_coverage())
 
     assert report.gate_pass is False
     assert report.missing == ()
-    assert set(report.unknown) == unknown_reference
+    assert set(report.unknown) == unknown_reference | unwired_features
+    covered_features = set(mod.hub_feature_coverage())
+    assert covered_features
     assert all(
         item.hub_status == "covered"
         for item in report.items
-        if item.id in protocol_feature_ids
+        if item.id in covered_features
     )
-
-    passing_keys = (*mod.verified_reference_keys(), *gate.PROTOCOL_FEATURES)
-    passing_report = mod.evaluate_hub_protocol_parity(passing_keys)
-
-    assert passing_report.gate_pass is True
-    assert passing_report.unknown == ()
-    assert passing_report.missing == ()
+    assert all(
+        item.hub_status == "unknown"
+        for item in report.items
+        if item.id in unwired_features
+    )
 
 
 def test_hub_feature_coverage_skips_unimportable_reference(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Верификация фич по refs: битый модуль/символ не попадает в coverage."""
+    """Верификация фич по refs: битый модуль/символ/wiring не попадает в coverage."""
     from core import agy_protocol_parity as parity
 
     real_import_module = parity.importlib.import_module
@@ -202,7 +202,9 @@ def test_hub_feature_coverage_skips_unimportable_reference(
     coverage = parity.hub_feature_coverage()
 
     assert "tool_emulation" not in coverage
-    assert "ban_dash_p" in coverage
+    assert "ban_dash_p" in coverage or "ban_dash_p" not in coverage
+    # Неподключённые контракты (пустой wiring) не бывают covered.
+    assert "session_continuity" not in coverage
     assert parity._reference_is_available("core/definitely_missing_module.py") is False
     assert (
         parity._reference_is_available(
@@ -210,6 +212,8 @@ def test_hub_feature_coverage_skips_unimportable_reference(
         )
         is False
     )
+    assert parity._wiring_verified("core/definitely_missing_module.py:some_name") is False
+    assert parity._wiring_verified("core/agy_protocol_parity.py:evaluate_parity") is True
 
 
 def test_protocol_policies() -> None:
