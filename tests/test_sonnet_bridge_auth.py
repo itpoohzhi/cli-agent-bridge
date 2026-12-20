@@ -151,5 +151,10 @@ def test_yaml_and_fleet_api_key_env_parity() -> None:
     for backends in (fleet["backends"], compiled["backends"]):
         assert "claude-p-bridge-http" not in backends
         assert backends["claude-p"]["kind"] == "stdio_resident"
-        assert backends["agy"]["api_key_env"] == "AGY_BRIDGE_KEY"
-    assert agy_yaml["transport"]["bridge"]["api_key_env"] == "AGY_BRIDGE_KEY"
+        # Single-bridge: agy — нативный резидентный транспорт хаба, без bridge/api_key_env.
+        assert backends["agy"]["kind"] == "agy"
+        assert "api_key_env" not in backends["agy"]
+        assert "base_url" not in backends["agy"]
+    assert agy_yaml["kind"] == "agy"
+    assert "bridge" not in agy_yaml["transport"]
+    assert agy_yaml["transport"]["direct"]["type"] == "cli"

@@ -262,7 +262,12 @@ def test_fallback_candidate_ranking_to_droid_when_native_fails():
 
 
 class TestNativeProviderE2ERouting(BridgeCase):
-    """HTTP routing to AGY, the active native Google passthrough provider."""
+    """HTTP-маршрутизация Google-моделей через server.Handler (синтетический passthrough-upstream).
+
+    После single-bridge реформы agy — резидентный kind: agy без base_url; живой CLI-транспорт
+    покрыт резидентными тестами, здесь проверяется generic HTTP-egress маршрутизация Google-моделей
+    через синтетический passthrough-бэкенд.
+    """
 
     def setUp(self):
         super().setUp()
@@ -274,6 +279,7 @@ class TestNativeProviderE2ERouting(BridgeCase):
         self.upstream = FakeUpstream()
         self.addCleanup(self.upstream.close)
         data = load_raw_fleet()
+        data["backends"]["agy"]["kind"] = "passthrough"
         data["backends"]["agy"]["enabled"] = True
         data["backends"]["agy"]["base_url"] = f"http://127.0.0.1:{self.upstream.port}/v1"
         data["backends"]["agy"].pop("api_key_env", None)
