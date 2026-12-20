@@ -68,6 +68,19 @@ PROTOCOL_FEATURE_WIRING: Mapping[str, tuple[str, ...]] = MappingProxyType(
 )
 
 
+def _node_uses_name(node: ast.AST, name: str) -> bool:
+    """Проверить, что узел AST использует имя реализации."""
+    if isinstance(node, ast.Name) and node.id == name:
+        return True
+    if isinstance(node, ast.Attribute) and node.attr == name:
+        return True
+    if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[-1] == name:
+        return True
+    return isinstance(node, (ast.Import, ast.ImportFrom)) and any(
+        alias.name == name or alias.asname == name for alias in node.names
+    )
+
+
 def _wiring_verified(wiring_ref: str) -> bool:
     """Проверить AST-использование имени реализации в модуле-потребителе."""
     path, _, name = wiring_ref.partition(":")
@@ -76,18 +89,7 @@ def _wiring_verified(wiring_ref: str) -> bool:
         tree = ast.parse(source_path.read_text(encoding="utf-8"))
     except (OSError, SyntaxError, ValueError):
         return False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id == name:
-            return True
-        if isinstance(node, ast.Attribute) and node.attr == name:
-            return True
-        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[-1] == name:
-            return True
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            for alias in node.names:
-                if alias.name == name or alias.asname == name:
-                    return True
-    return False
+    return any(_node_uses_name(node, name) for node in ast.walk(tree))
 
 
 def hub_feature_coverage() -> dict[str, str]:
