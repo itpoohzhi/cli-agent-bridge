@@ -350,3 +350,26 @@ def test_routing_token_cache_extra_keys_off_by_default(tmp_path: Path) -> None:
     cache = TokenCache(path=tmp_path / "absent.env", environ=env)
     assert cache.is_valid("hub-test-key-alpha")
     assert not cache.is_valid("agy-test-key-gamma")
+
+
+def test_deploy_hub_plist_renders_agy_split(tmp_path: Path) -> None:
+    """Hub-поколение несёт РАЗДЕЛЬНЫЕ пути конфигов: hub dynamic_config.json и AGY agy_dynamic_config.json."""
+    from deploy.phase1_preparation import prepare_phase1
+
+    result = prepare_phase1(sandbox_root=tmp_path, apply=False)
+    hub_blue = next(
+        f for f in result.planned_files
+        if f.profile == "hub" and f.kind == "plist" and "blue" in str(f.target)
+    )
+    text = hub_blue.content.decode("utf-8")
+    assert "AGY_BRIDGE_DYNAMIC_CONFIG_PATH" in text
+    assert "agy_dynamic_config.json" in text
+    assert "dynamic/dynamic_config.json" in text
+
+
+def test_deploy_agy_profile_deprecated() -> None:
+    """Профиль agy — deprecated на rollback-окно переходного периода; hub активен."""
+    from deploy.rollout_model import AGY_PROFILE, HUB_PROFILE
+
+    assert AGY_PROFILE.deprecated is True
+    assert HUB_PROFILE.deprecated is False
