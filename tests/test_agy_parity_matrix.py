@@ -144,3 +144,55 @@ def test_reference_keys_from_env_path(
 
     assert {item.id for item in report.items} == set(all_ids)
     assert report.gate_pass is True
+
+
+def test_hub_protocol_registry() -> None:
+    """Проверить полный реестр hub-ссылок для протокольных фич."""
+    mod = _require_module("core.agy_protocol_parity")
+    gate = _require_module(PARITY_MODULE)
+
+    feature_refs = mod.PROTOCOL_FEATURE_REFS
+
+    assert set(feature_refs) == set(gate.PROTOCOL_FEATURES)
+    assert all(isinstance(ref, str) and ref for ref in feature_refs.values())
+
+
+def test_hub_protocol_parity_report() -> None:
+    """Проверить успешный parity-отчёт hub-протокола для эталонных ключей."""
+    mod = _require_module("core.agy_protocol_parity")
+    gate = _require_module(PARITY_MODULE)
+    reference_keys = REFERENCE_KEYS
+
+    report = mod.evaluate_hub_protocol_parity(reference_keys)
+    protocol_feature_ids = set(gate.PROTOCOL_FEATURES)
+
+    assert report.gate_pass is True
+    assert report.missing == ()
+    assert report.unknown == ()
+    assert all(
+        item.hub_status == "covered"
+        for item in report.items
+        if item.id in protocol_feature_ids
+    )
+
+
+def test_protocol_policies() -> None:
+    """Проверить санитизацию CLI-флагов и обязательность уровня effort."""
+    mod = _require_module("core.agy_protocol_parity")
+
+    assert mod.sanitize_cli_flags(["chat", "-p", "--effort", "high"]) == (
+        "chat",
+        "--effort",
+        "high",
+    )
+    assert mod.sanitize_cli_flags(["chat", "--prompt-file"]) == (
+        "chat",
+        "--prompt-file",
+    )
+    assert mod.require_effort_level("high") == "high"
+
+    with pytest.raises(ValueError):
+        mod.require_effort_level(None)
+
+    with pytest.raises(ValueError):
+        mod.require_effort_level("")
