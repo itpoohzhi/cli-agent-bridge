@@ -396,3 +396,21 @@ def test_drain_retire_requires_parity_guard() -> None:
     from deploy.rollout_driver import SINGLE_BRIDGE_RETIRE_GUARD
 
     assert SINGLE_BRIDGE_RETIRE_GUARD == "parity_gate_pass"
+
+
+def test_manifest_agy_provider_native_kind() -> None:
+    """Провайдер agy: нативный kind (route=cli/resident внутри хаба, без внешнего :9887)."""
+    from adapters import ADAPTER_KINDS
+    from core.provider_manifest import manifest_files, read_yaml_file, validate_manifest
+
+    root = Path(__file__).resolve().parents[1]
+    docs = {path.stem: read_yaml_file(path) for path in manifest_files(root / "providers.d")}
+    result = validate_manifest(docs["agy"], ADAPTER_KINDS, env={})
+    assert result.ok and result.manifest is not None
+    manifest = result.manifest
+    assert manifest.kind == "agy"
+    assert manifest.transport.bridge is None
+    assert manifest.transport.direct is not None
+    argv_lists = (manifest.transport.direct.cli.argv_by_executable or {}).values()
+    assert all(arg != "-p" for argv in argv_lists for arg in argv)
+    assert manifest.transport.direct.cli.prompt_via == "stdin"
