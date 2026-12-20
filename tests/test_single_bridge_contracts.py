@@ -235,3 +235,50 @@ def test_cutover_switch_requires_parity_gate() -> None:
     ok_disabled, errors_disabled = mod.plan_valid(disabled_gate)
     assert ok_disabled is False
     assert errors_disabled
+
+
+def test_configsplit_env_limits() -> None:
+    """Проверить env-управляемые TTL и лимит размера снимка dynamic-config."""
+    mod = _require_module("core.agy_flag_config")
+
+    assert mod.snapshot_read_limits({}) == (1.0, 65536)
+    assert mod.snapshot_read_limits(
+        {
+            "AGY_FLAG_CACHE_TTL_S": "0.5",
+            "AGY_DYNAMIC_CONFIG_MAX_BYTES": "1024",
+        }
+    ) == (0.5, 1024)
+    assert mod.snapshot_read_limits(
+        {
+            "AGY_FLAG_CACHE_TTL_S": "abc",
+            "AGY_DYNAMIC_CONFIG_MAX_BYTES": "-1",
+        }
+    ) == (1.0, 65536)
+
+
+def test_configsplit_snapshot_size_cap(tmp_path: Path) -> None:
+    """Проверить отклонение снимка конфига, превышающего env-лимит размера."""
+    mod = _require_module("core.agy_flag_config")
+
+    big = tmp_path / "big.json"
+    big.write_text(
+        '{"CAP_TEST_FLAG": true, "padding": "' + ("x" * 200) + '"}',
+        encoding="utf-8",
+    )
+    assert big.stat().st_size > 100
+
+    env_capped = {
+        "AGY_BRIDGE_DYNAMIC_CONFIG_PATH": str(big),
+        "AGY_DYNAMIC_CONFIG_MAX_BYTES": "100",
+    }
+    assert (
+        mod.read_agy_flag_bool(env_capped, "CAP_TEST_FLAG", False) is False
+    )
+
+    env_allowed = {
+        "AGY_BRIDGE_DYNAMIC_CONFIG_PATH": str(big),
+        "AGY_DYNAMIC_CONFIG_MAX_BYTES": "100000",
+    }
+    assert (
+        mod.read_agy_flag_bool(env_allowed, "CAP_TEST_FLAG", False) is True
+    )
