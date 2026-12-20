@@ -1,26 +1,23 @@
-# Провайдер agy: локальный мост AGY (Google Gemini), passthrough к :9887.
+# Провайдер agy: нативный Antigravity-транспорт хаба (kind: agy, resident CLI, без внешнего :9887).
 manifest_version: 1
 provider_id: agy
-kind: passthrough
+kind: agy
 enabled: true
 required: false
 priority: 10
 routing: {weight: 100}
-owned_by: agy-bridge
+owned_by: hub
 trusted_tool_sanitizer: true
 transport:
-  bridge: {base_url: 'http://127.0.0.1:9887/v1', api_key_env: AGY_BRIDGE_KEY}
   direct:
     type: cli
     cli:
       executables: [~/.config/agy-launch/agy-cli.sh, ~/.local/bin/agy.real]
       argv_by_executable:
-        ~/.config/agy-launch/agy-cli.sh: [-p, '{prompt}', --model, '{slot}', --output-format, text]
+        ~/.config/agy-launch/agy-cli.sh: [--model, '{slot}', --output-format, text]
         ~/.local/bin/agy.real: [--model, '{slot}', --effort, '{effort}', --disable-slash-commands, --output-format, text]
-      prompt_via: argv
+      prompt_via: stdin
       output: {format: text}
-allow_base_url:
-- {scheme: http, host: 127.0.0.1, port: 9887, path_prefix: /v1}
 limits: {max_concurrent: 128, quota_group: google-agy, timeout_s: 1800}
 fingerprint: {binary_path: ~/.local/bin/agy.real}
 discovery:

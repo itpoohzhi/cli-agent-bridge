@@ -52,7 +52,7 @@ def test_compile_pipeline_includes_direct_provider() -> None:
     direct = replace(
         provider("agydirect", 5, 10),
         kind="agy",
-        transport=replace(provider("x").transport, bridge=None),
+        transport=replace(provider("x").transport, bridge=None, direct=TransportDirect()),
     )
     result = compile_catalog(
         header, (provider("alpha", 5, 20), direct),

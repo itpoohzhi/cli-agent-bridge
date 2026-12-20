@@ -116,7 +116,7 @@ def _collect(state: CompileState) -> None:
         state.fingerprints[pid] = getattr(found, "fingerprint_sha256", "")
         if pid in state.bad_providers:
             continue
-        if manifest.transport.bridge is not None:
+        if manifest.transport.bridge is not None or manifest.transport.direct is not None:
             entry = records.backend_entry(manifest)
             reason = _check(state, {pid: dict(entry, enabled=True)}, [])
             if reason not in ("", "models_invalid", "default_model_invalid"):
@@ -170,7 +170,7 @@ def _select(
     model_id: str | None = None,
 ) -> tuple[records.ManifestLike, Candidate | None, RoutingDocument | None]:
     bridged = sorted(
-        (item for item in providers if item[0].transport.bridge is not None),
+        (item for item in providers if item[0].transport.bridge is not None or item[0].transport.direct is not None),
         key=lambda item: (
             provider_route(item[0], model_id)["priority"],
             item[0].provider_id,

@@ -231,9 +231,13 @@ def _backend_fingerprint(manifest: ManifestLike) -> dict[str, Any]:
 
 
 def backend_entry(manifest: ManifestLike) -> dict[str, Any]:
-    """Собирает backend, сохраняя отдельный слот учётных данных."""
+    """Собирает backend, сохраняя отдельный слот учётных данных.
+
+    Direct-only провайдер (CLI-транспорт без bridge) собирается без
+    bridge-полей; отсутствие обоих транспортов — по-прежнему ошибка.
+    """
     bridge = manifest.transport.bridge
-    if bridge is None:
+    if bridge is None and manifest.transport.direct is None:
         raise CompileError("provider_bridge_missing", manifest.provider_id)
     entry: dict[str, Any] = {
         "kind": manifest.kind,
@@ -247,12 +251,12 @@ def backend_entry(manifest: ManifestLike) -> dict[str, Any]:
     if getattr(manifest, "trusted_tool_sanitizer", False) is True:
         entry["trusted_tool_sanitizer"] = True
     for key in ("base_url", "api_key_env", "wrapper"):
-        value = getattr(bridge, key)
+        value = getattr(bridge, key) if bridge is not None else None
         if value is not None:
             entry[key] = value
     entry.update(_backend_fingerprint(manifest))
     for key in ("options", "proxy_port", "idle_timeout_s", "safety_cap_s"):
-        value = getattr(bridge, key)
+        value = getattr(bridge, key) if bridge is not None else None
         if value is not None and value != {}:
             entry[key] = deepcopy(value)
     for part in (failover_backend_entry(getattr(manifest, "failover", None)), limits_backend_entry(getattr(manifest, "limits", None)), upstream_params(manifest), extract_backend_params(manifest)):
