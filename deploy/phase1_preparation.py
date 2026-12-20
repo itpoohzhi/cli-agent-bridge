@@ -189,7 +189,7 @@ def _render_generation_plist(layout: ProfileLayout, color: Literal["blue", "gree
     state_dir, workspace = (layout.blue_state_dir, layout.blue_workspace) if color == "blue" else (layout.green_state_dir, layout.green_workspace)
     port, sub = ((19882, 19883) if profile == "hub" else (19887, 19888))[color == "green"], PROFILES[profile].release_subpath
     text = (_REPO_ROOT / "deploy" / "launchd" / f"com.user.dsh-{profile}-generation.plist.in").read_text(encoding="utf-8")
-    for token, val in (("@COMMON_ENV_FILE@", layout.common_env_path), ("@DYNAMIC_CONFIG_PATH@", str(base / "dynamic" / "dynamic_config.json")), ("@BACKEND_PORT@", str(port)), ("@STATE_DIR@", state_dir), ("@WORKSPACE_DIR@", workspace), ("@RELEASE_DIR@", str(release)), ("@RELEASE_BRIDGE_ROOT@", str(release / sub if sub else release)), ("@CLEAN_HOME_DIR@", str(base / "clean-home")), ("@GENERATION@", color), ("__HOME__", str(sandbox_root / "home"))):
+    for token, val in (("@COMMON_ENV_FILE@", layout.common_env_path), ("@DYNAMIC_CONFIG_PATH@", str(base / "dynamic" / "dynamic_config.json")), ("@AGY_DYNAMIC_CONFIG_PATH@", str(base / "dynamic" / "agy_dynamic_config.json")), ("@BACKEND_PORT@", str(port)), ("@STATE_DIR@", state_dir), ("@WORKSPACE_DIR@", workspace), ("@RELEASE_DIR@", str(release)), ("@RELEASE_BRIDGE_ROOT@", str(release / sub if sub else release)), ("@CLEAN_HOME_DIR@", str(base / "clean-home")), ("@GENERATION@", color), ("__HOME__", str(sandbox_root / "home"))):
         text = text.replace(token, val)
     if match := re.search(r"@[A-Z0-9_]+@|__HOME__", text):
         raise PreparationError("UNRESOLVED_PLACEHOLDER", f"unresolved template placeholder: {match.group(0)}")
