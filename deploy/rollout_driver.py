@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 import fcntl
@@ -16,13 +16,14 @@ import re
 import signal
 import sys
 import time
-from typing import TypeVar, cast
+from typing import Final, TypeVar, cast
 from urllib.request import Request
 
 _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from core.agy_protocol_parity import evaluate_hub_protocol_parity  # noqa: E402
 from deploy.rollout_checks import pre_drain, preflight  # noqa: E402
 from deploy.rollout_model import (  # noqa: E402
     HUB_PROFILE, PROFILES, Generation, NotReady, RolloutError, ServiceProfile,
@@ -33,6 +34,16 @@ from deploy.rollout_transaction import (  # noqa: E402
     capture_effective_env_snapshot, check_exit_timeout, choose_generation, decide_recovery,
     open_local, publish, replace, resolve_replace, run_command, validate_numbers,
 )
+
+SINGLE_BRIDGE_RETIRE_GUARD: Final[str] = "parity_gate_pass"
+
+
+def verify_single_bridge_parity(reference_keys: Sequence[str]) -> tuple[bool, tuple[str, ...]]:
+    """Гейт паритета single-bridge: без зелёного результата снятие :9887 запрещено (AD-004/AD-007)."""
+    report = evaluate_hub_protocol_parity(reference_keys)
+    failures = tuple(report.missing) + tuple(report.unknown)
+    return report.gate_pass, failures
+
 
 T = TypeVar("T")
 
