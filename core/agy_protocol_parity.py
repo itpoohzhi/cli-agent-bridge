@@ -68,6 +68,13 @@ PROTOCOL_FEATURE_WIRING: Mapping[str, tuple[str, ...]] = MappingProxyType(
 )
 
 
+def _import_uses_name(node: ast.AST, name: str) -> bool:
+    """Проверить совпадение имени или as-имени любого alias импорта."""
+    if not isinstance(node, (ast.Import, ast.ImportFrom)):
+        return False
+    return any(alias.name == name or alias.asname == name for alias in node.names)
+
+
 def _node_uses_name(node: ast.AST, name: str) -> bool:
     """Проверить, что узел AST использует имя реализации."""
     if isinstance(node, ast.Name) and node.id == name:
@@ -76,9 +83,7 @@ def _node_uses_name(node: ast.AST, name: str) -> bool:
         return True
     if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[-1] == name:
         return True
-    return isinstance(node, (ast.Import, ast.ImportFrom)) and any(
-        alias.name == name or alias.asname == name for alias in node.names
-    )
+    return _import_uses_name(node, name)
 
 
 def _wiring_verified(wiring_ref: str) -> bool:
