@@ -100,19 +100,21 @@ def test_deploy_agy_profile_deprecated() -> None:
 
 
 def test_drain_single_bridge_parity_gate() -> None:
-    """Гейт паритета в драйвере выкатки: полный хаб-coverage -> pass, без сбоев."""
+    """Fail-closed гейт паритета: verified-ключи проходят, прочие держат гейт красным."""
     from deploy.rollout_driver import verify_single_bridge_parity
 
-    reference_keys = (
-        "SQLITE_REASONING_ENABLED",
+    verified_keys = (
         "AGY_ZERO_CANON_ENABLED",
         "lossless_delivery_enabled",
-        "session_continuity_enabled",
         "AGY_MAX_TOOL_CALLS",
+        "BRIDGE_TOOL_CALL_CAP_CUTOFF_ENABLED",
     )
-    gate_pass, failures = verify_single_bridge_parity(reference_keys)
-    assert gate_pass is True
-    assert failures == ()
+
+    assert verify_single_bridge_parity(verified_keys) == (True, ())
+
+    invalid_key = "BRIDGE_AGY_STANDBY_ENABLED"
+    assert verify_single_bridge_parity((invalid_key,)) == (False, (invalid_key,))
+    assert verify_single_bridge_parity(()) == (False, ("reference_keys_required",))
 
 
 def test_drain_retire_requires_parity_guard() -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 from collections.abc import Collection, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING
@@ -28,20 +29,51 @@ PROTOCOL_FEATURE_REFS: Mapping[str, str] = MappingProxyType(
 )
 
 
+def _reference_is_available(reference: str) -> bool:
+    """Проверить импортируемость модуля и наличие опционального символа."""
+    module_path, separator, symbol = reference.partition(":")
+    module_name = module_path.removesuffix(".py").replace("/", ".")
+    try:
+        module = importlib.import_module(module_name)
+        if separator:
+            getattr(module, symbol)
+    except (ImportError, AttributeError):
+        return False
+    return True
+
+
 def hub_feature_coverage() -> dict[str, str]:
-    """Вернуть покрытие всех протокольных фич хабом: {feature_id: "covered"}."""
-    return dict.fromkeys(PROTOCOL_FEATURE_REFS, COVERED)
+    """Вернуть покрытие только верифицированных протокольных фич хаба."""
+    return {
+        feature_id: COVERED
+        for feature_id, reference in PROTOCOL_FEATURE_REFS.items()
+        if _reference_is_available(reference)
+    }
+
+
+def verified_reference_keys() -> frozenset[str]:
+    """Вернуть reference-ключи, подтверждённые реальными потребителями хаба."""
+    from core.agy_flag_config import AGY_MAX_TOOL_CALLS_ENV, _TURN_FLAG_KEYS
+    from core.agy_zero_canon import AGY_ZERO_CANON_FLAG
+
+    # Literal потребителя: core/lossless_contracts.py:222.
+    return frozenset(
+        (*_TURN_FLAG_KEYS, AGY_MAX_TOOL_CALLS_ENV, AGY_ZERO_CANON_FLAG, "lossless_delivery_enabled")
+    )
 
 
 def evaluate_hub_protocol_parity(reference_keys: Collection[str]) -> ParityReport:
-    """Построить parity-отчёт хаба для эталонных ключей AGY.
+    """Построить fail-closed parity-отчёт хаба для эталонных ключей AGY.
 
-    Хаб читает весь AGY dynamic-config через core/agy_flag_config, поэтому
-    каждый reference-ключ честно считается покрытым; протокольные фичи
-    добавляются из реестра hub-ссылок.
+    Coverage протокольных фич верифицируется импортом ссылок реестра;
+    reference-ключи подтверждаются только реестром verified_reference_keys().
+    Неподтверждённые ключи остаются unknown и держат гейт красным.
     """
     coverage = hub_feature_coverage()
-    coverage.update(dict.fromkeys(reference_keys, COVERED))
+    verified = verified_reference_keys()
+    for key in reference_keys:
+        if key in verified:
+            coverage[key] = COVERED
     return evaluate_parity(reference_keys, coverage)
 
 

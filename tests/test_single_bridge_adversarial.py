@@ -170,36 +170,52 @@ def test_cutover_step_tampering_rejected() -> None:
     assert errors
 
 
-def test_budgets_garbage_fail_closed() -> None:
-    """Некорректные бюджеты должны возвращаться к безопасным значениям."""
-    adapter = _mod("adapters.stdio_resident_adapter")
+def test_budgets_env_reach_pool_config() -> None:
+    """Env-бюджеты AGY-resident применяются реальным путём через resolve_pool_and_driver."""
+    from adapters.stdio_drivers import resolve_pool_and_driver
 
-    max_slots, _ = adapter.agy_resident_budgets(
-        {"AGY_RESIDENT_MAX_SLOTS": "0"}
+    pool_config, _ = resolve_pool_and_driver(
+        "agy-stream-json",
+        environ={
+            "AGY_RESIDENT_MAX_SLOTS": "3",
+            "AGY_RESIDENT_MAX_RSS_MB": "256",
+        },
     )
-    assert max_slots == 2
+    assert pool_config.max_slots == 3
+    assert pool_config.max_rss_bytes == 256 * 1024 * 1024
 
-    _, max_rss_mb = adapter.agy_resident_budgets(
-        {"AGY_RESIDENT_MAX_RSS_MB": "NaN"}
-    )
-    assert max_rss_mb == 512
 
-    large_env = {
-        "AGY_RESIDENT_MAX_SLOTS": "999999999",
-        "AGY_RESIDENT_MAX_RSS_MB": "999999999",
-    }
-    assert adapter.agy_resident_budgets(large_env) == (
-        999999999,
-        999999999,
+def test_budgets_rss_clamped_by_canary() -> None:
+    """RSS-потолок канарейки клампит env-значение на реальном пути пула."""
+    from adapters.stdio_drivers import resolve_pool_and_driver
+
+    pool_config, _ = resolve_pool_and_driver(
+        "agy-stream-json",
+        environ={"AGY_RESIDENT_MAX_RSS_MB": "768"},
     )
+    assert pool_config.max_rss_bytes == 300 * 1024 * 1024
+
+
+def test_budgets_defaults_use_real_config_path() -> None:
+    """Дефолты без env идут через AgyResidentConfig с канареечным клампом RSS."""
+    from adapters.stdio_drivers import resolve_pool_and_driver
+
+    pool_config, _ = resolve_pool_and_driver("agy-stream-json", environ={})
+    assert pool_config.max_slots == 8
+    assert pool_config.max_rss_bytes == 300 * 1024 * 1024
 
 
 def test_verify_single_bridge_parity_and_guard() -> None:
-    """Полное покрытие должно открывать gate и оставлять guard неизменным."""
+    """Fail-closed паритет-гейт: неподтверждённые ключи не проходят; guard неизменен."""
     rollout = _mod("deploy.rollout_driver")
-    reference_keys = ("key_a", "key_b", "key_c", "key_d", "key_e")
+    fake_keys = ("key_a", "key_b", "key_c", "key_d", "key_e")
 
-    assert rollout.verify_single_bridge_parity(reference_keys) == (True, ())
+    assert rollout.verify_single_bridge_parity(fake_keys) == (False, fake_keys)
+    assert rollout.verify_single_bridge_parity(("unknown_unimplemented_key",)) == (
+        False,
+        ("unknown_unimplemented_key",),
+    )
+    assert rollout.verify_single_bridge_parity(()) == (False, ("reference_keys_required",))
     assert rollout.SINGLE_BRIDGE_RETIRE_GUARD == "parity_gate_pass"
 
 

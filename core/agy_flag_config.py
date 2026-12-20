@@ -4,7 +4,7 @@ import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Literal, cast
+from typing import Literal, cast
 
 from core.agy_snapshot_limits import snapshot_read_limits, snapshot_size_error  # noqa: F401
 from core.agy_dynamic_config_path import (

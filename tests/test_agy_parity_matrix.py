@@ -158,21 +158,57 @@ def test_hub_protocol_registry() -> None:
 
 
 def test_hub_protocol_parity_report() -> None:
-    """Проверить успешный parity-отчёт hub-протокола для эталонных ключей."""
+    """Fail-closed parity-отчёт: непокрытые эталонные ключи держат гейт красным."""
     mod = _require_module("core.agy_protocol_parity")
     gate = _require_module(PARITY_MODULE)
     reference_keys = REFERENCE_KEYS
 
     report = mod.evaluate_hub_protocol_parity(reference_keys)
     protocol_feature_ids = set(gate.PROTOCOL_FEATURES)
+    unknown_reference = set(reference_keys) - set(mod.verified_reference_keys())
 
-    assert report.gate_pass is True
+    assert report.gate_pass is False
     assert report.missing == ()
-    assert report.unknown == ()
+    assert set(report.unknown) == unknown_reference
     assert all(
         item.hub_status == "covered"
         for item in report.items
         if item.id in protocol_feature_ids
+    )
+
+    passing_keys = (*mod.verified_reference_keys(), *gate.PROTOCOL_FEATURES)
+    passing_report = mod.evaluate_hub_protocol_parity(passing_keys)
+
+    assert passing_report.gate_pass is True
+    assert passing_report.unknown == ()
+    assert passing_report.missing == ()
+
+
+def test_hub_feature_coverage_skips_unimportable_reference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Верификация фич по refs: битый модуль/символ не попадает в coverage."""
+    from core import agy_protocol_parity as parity
+
+    real_import_module = parity.importlib.import_module
+
+    def import_module(name: str, package: str | None = None) -> ModuleType:
+        if name == "core.tool_emulation":
+            raise ImportError(name)
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(parity.importlib, "import_module", import_module)
+
+    coverage = parity.hub_feature_coverage()
+
+    assert "tool_emulation" not in coverage
+    assert "ban_dash_p" in coverage
+    assert parity._reference_is_available("core/definitely_missing_module.py") is False
+    assert (
+        parity._reference_is_available(
+            "core/agy_protocol_parity.py:definitely_missing_symbol"
+        )
+        is False
     )
 
 
@@ -196,24 +232,6 @@ def test_protocol_policies() -> None:
 
     with pytest.raises(ValueError):
         mod.require_effort_level("")
-
-
-def test_agy_resident_budgets_defaults() -> None:
-    """Канареечные дефолты бюджетов AGY-resident: 2 слота, 512 МБ/слот."""
-    mod = importlib.import_module("adapters.stdio_resident_adapter")
-
-    assert mod.agy_resident_budgets({}) == (2, 512)
-    assert mod.agy_resident_budgets(
-        {"AGY_RESIDENT_MAX_SLOTS": "abc", "AGY_RESIDENT_MAX_RSS_MB": "-1"}
-    ) == (2, 512)
-
-
-def test_agy_resident_budgets_env_override() -> None:
-    """Целевые значения задаёт env (ступень канарейки 2->20, RSS-потолок)."""
-    mod = importlib.import_module("adapters.stdio_resident_adapter")
-
-    env = {"AGY_RESIDENT_MAX_SLOTS": "20", "AGY_RESIDENT_MAX_RSS_MB": "1024"}
-    assert mod.agy_resident_budgets(env) == (20, 1024)
 
 
 def test_load_reference_keys_rejects_non_list_json(tmp_path: Path) -> None:

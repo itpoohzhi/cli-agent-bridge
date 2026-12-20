@@ -40,6 +40,8 @@ SINGLE_BRIDGE_RETIRE_GUARD: Final[str] = "parity_gate_pass"
 
 def verify_single_bridge_parity(reference_keys: Sequence[str]) -> tuple[bool, tuple[str, ...]]:
     """Гейт паритета single-bridge: без зелёного результата снятие :9887 запрещено (AD-004/AD-007)."""
+    if not reference_keys:
+        return False, ("reference_keys_required",)
     report = evaluate_hub_protocol_parity(reference_keys)
     failures = tuple(report.missing) + tuple(report.unknown)
     return report.gate_pass, failures
