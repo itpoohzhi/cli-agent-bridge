@@ -89,7 +89,7 @@ from tools.receipt_schema import (  # noqa: E402,F401
     validate_model_catalog,
     validate_receipt_components,
 )
-from core import exec_profile_host  # noqa: E402
+from core import exec_profile_host, hub_auth_keys  # noqa: E402
 from core.fleet_model_validation import IMPLEMENTED_METHODS as IMPLEMENTED_METHODS  # noqa: E402
 from core.sq_cache_lock import LockedCacheMirror, is_owned_record  # noqa: E402
 from core.sq_composition import get_runtime as get_sq_runtime  # noqa: E402
@@ -1426,8 +1426,6 @@ def _extract_auth_token(handler: BaseHTTPRequestHandler) -> str:
 class TokenCache:
     """Кэш актуальных ключей окружения и .dsh/.env с отзывом при смене файла."""
 
-    _NAMES: tuple[str, str] = ("BRIDGE_KEY", "DROID_DSH_BRIDGE_KEY")
-
     def __init__(
         self,
         *,
@@ -1437,6 +1435,7 @@ class TokenCache:
     ) -> None:
         self._path: Path = path if path is not None else HOME / ".dsh" / ".env"
         self._env: Mapping[str, str] = os.environ if environ is None else environ
+        self._names: tuple[str, ...] = hub_auth_keys.auth_key_names(self._env)
         if ttl_s is None:
             try:
                 ttl_s = float(self._env.get("BRIDGE_TOKEN_CACHE_TTL_S", "300"))
@@ -1476,7 +1475,7 @@ class TokenCache:
                 if line.startswith("export "):
                     line = line[7:].lstrip()
                 name, sep, value = line.partition("=")
-                if sep and name.strip() in self._NAMES:
+                if sep and name.strip() in self._names:
                     value = value.strip()
                     if value.startswith(("'", '"')):
                         quote = value[0]
@@ -1515,7 +1514,7 @@ class TokenCache:
             if self._file_seen:
                 expected = self._file_keys
             else:
-                env_keys = tuple(self._env.get(name, "") for name in self._NAMES)
+                env_keys = tuple(self._env.get(name, "") for name in self._names)
                 expected = tuple(key.encode("utf-8") for key in env_keys if key)
         valid = False
         for key in expected:
