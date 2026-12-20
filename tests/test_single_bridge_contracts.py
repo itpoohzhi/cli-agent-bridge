@@ -302,3 +302,35 @@ def test_manifest_kind_agy_native_constraints() -> None:
     assert constraints.base_url_allowed is False
     assert constraints.api_key_env_allowed is False
     assert constraints.pin_required is False
+
+
+def test_routing_token_cache_multi_key_enabled(tmp_path: Path) -> None:
+    """Multi-key auth: включённый флаг добавляет extra-ключи к валидации TokenCache."""
+    from server import TokenCache
+
+    env = {
+        "BRIDGE_HUB_MULTI_KEY_AUTH_ENABLED": "1",
+        "BRIDGE_HUB_EXTRA_AUTH_KEYS": "agy_bridge_key",
+        "BRIDGE_KEY": "hub-test-key-alpha",
+        "DROID_DSH_BRIDGE_KEY": "droid-test-key-beta",
+        "AGY_BRIDGE_KEY": "agy-test-key-gamma",
+    }
+    cache = TokenCache(path=tmp_path / "absent.env", environ=env)
+    assert cache.is_valid("hub-test-key-alpha")
+    assert cache.is_valid("droid-test-key-beta")
+    assert cache.is_valid("agy-test-key-gamma")
+    assert not cache.is_valid("wrong-key")
+
+
+def test_routing_token_cache_extra_keys_off_by_default(tmp_path: Path) -> None:
+    """Без флага multi-key extra-имена не участвуют (fail-closed, default false)."""
+    from server import TokenCache
+
+    env = {
+        "BRIDGE_HUB_EXTRA_AUTH_KEYS": "agy_bridge_key",
+        "BRIDGE_KEY": "hub-test-key-alpha",
+        "AGY_BRIDGE_KEY": "agy-test-key-gamma",
+    }
+    cache = TokenCache(path=tmp_path / "absent.env", environ=env)
+    assert cache.is_valid("hub-test-key-alpha")
+    assert not cache.is_valid("agy-test-key-gamma")
