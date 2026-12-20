@@ -110,8 +110,9 @@ class TestHubKillSwitch:
         fleet = json.loads((_ROOT / "fleet.json").read_text(encoding="utf-8"))
         agy = fleet["backends"]["agy"]
         assert agy["trusted_tool_sanitizer"] is True
-        assert agy["kind"] == "passthrough"
-        assert agy["owned_by"] == "agy-bridge"
+        # Single-bridge: agy — нативный резидентный kind хаба.
+        assert agy["kind"] == "agy"
+        assert agy["owned_by"] == "hub"
         # Другие бэкенды декларацию не получают.
         for name, backend in fleet["backends"].items():
             if name != "agy":

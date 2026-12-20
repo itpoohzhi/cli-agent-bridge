@@ -49,6 +49,19 @@ ALIASES = PASSTHROUGH_ALIASES + (
 @pytest.fixture
 def route(monkeypatch, tmp_path):
     """Выполнить do_POST без сокета, сохранив наблюдаемую границу адаптера."""
+    # Single-bridge: agy в живом каталоге — резидентный kind; сюит тестирует
+    # passthrough-механику, поэтому agy синтетически переводится в passthrough.
+    data = json.loads((server.ROOT / "fleet.json").read_text())
+    data["backends"]["agy"]["kind"] = "passthrough"
+    data["backends"]["agy"]["base_url"] = "http://127.0.0.1:9887/v1"
+    data["backends"]["agy"].pop("api_key_env", None)
+    catalog = server._build_catalog(data)
+    monkeypatch.setattr(server, "FLEET", catalog)
+    monkeypatch.setattr(
+        server,
+        "BACKENDS",
+        AdapterRegistry.from_fleet(catalog, ADAPTER_KINDS, lambda: catalog, server),
+    )
     monkeypatch.setattr(server, "AUTH_KEY", "hub-test-key")
     monkeypatch.setattr(server, "BRIDGE_KEY", "hub-test-key")
     install_route_auth(monkeypatch, tmp_path, "route")
@@ -119,8 +132,11 @@ def wire(monkeypatch, tmp_path):
     ).start()
     data = json.loads((server.ROOT / "fleet.json").read_text())
     for cfg in data["backends"].values():
-        if cfg["kind"] == "passthrough":
+        # Single-bridge: agy в живом каталоге — резидентный kind; passthrough-стенд
+        # переводит его синтетически в passthrough на локальный upstream.
+        if cfg["kind"] in ("passthrough", "agy"):
             cfg.update(
+                kind="passthrough",
                 base_url=f"http://127.0.0.1:{upstream.server_port}/v1",
                 api_key="",
                 api_key_env="",

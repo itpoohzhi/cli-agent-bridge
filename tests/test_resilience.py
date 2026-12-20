@@ -587,8 +587,12 @@ def facade(monkeypatch, tmp_path):
     ).start()
     data = json.loads((server.ROOT / "fleet.json").read_text())
     for cfg in data["backends"].values():
-        if cfg["kind"] == "passthrough":
+        # Single-bridge: agy в живом каталоге — резидентный kind: agy без base_url;
+        # сюит тестирует passthrough-механику (брейкеры, keepalive, SSE), поэтому
+        # резидентные бэкенды синтетически переводятся в passthrough на локальный upstream.
+        if cfg["kind"] in ("passthrough", "agy"):
             cfg.update(
+                kind="passthrough",
                 base_url=f"http://127.0.0.1:{upstream.server_port}/v1",
                 api_key="",
                 api_key_env="",

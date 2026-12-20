@@ -102,7 +102,10 @@ class TestFleetPassthroughKind(_catalog_cases.TestFleetPassthroughKind):
         backends = load_raw_fleet()["backends"]
         self.assertNotIn("claude-p-bridge-http", backends)
         self.assertNotIn("CLAUDE_P_BRIDGE_KEY", {b.get("api_key_env") for b in backends.values()})
-        pairs = (("agy", "AGY_BRIDGE_KEY"), ("opencode-zen", "OPENCODE_ZEN_BRIDGE_KEY"))
+        # Single-bridge: agy — резидентный kind: agy хаба, без upstream-ключа.
+        self.assertNotIn("api_key_env", backends["agy"])
+        self.assertNotIn("api_key", backends["agy"])
+        pairs = (("opencode-zen", "OPENCODE_ZEN_BRIDGE_KEY"),)
         for backend, env_name in pairs:
             self.assertEqual(backends[backend]["api_key_env"], env_name)
             self.assertNotIn("api_key", backends[backend])

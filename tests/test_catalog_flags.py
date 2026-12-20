@@ -112,12 +112,14 @@ def test_provider_constraints_flag_uses_sidecar_allowlist(
         json.dumps(
             {
                 "providers": {
-                    "agy": {
+                    # Single-bridge: agy — резидентный kind без base_url;
+                    # носитель allowlist-политики — opencode-zen.
+                    "opencode-zen": {
                         "allow_base_url": [
                             {
                                 "scheme": "http",
                                 "host": "127.0.0.1",
-                                "port": 9887,
+                                "port": 9883,
                                 "path_prefix": "/v1",
                             }
                         ]
@@ -133,7 +135,7 @@ def test_provider_constraints_flag_uses_sidecar_allowlist(
     )
     data = raw_fleet()
     assert server._build_catalog(copy.deepcopy(data))["models"]
-    data["backends"]["agy"]["base_url"] = "http://127.0.0.1:9999/v1"
+    data["backends"]["opencode-zen"]["base_url"] = "http://127.0.0.1:9999/v1"
     with pytest.raises(FleetViolation) as exc:
         server._build_catalog(data)
     assert exc.value.reason == "backend_base_url_invalid"

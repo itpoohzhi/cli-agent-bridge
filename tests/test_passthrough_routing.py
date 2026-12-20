@@ -20,6 +20,11 @@ from core.backend_adapter import AdapterRegistry  # noqa: E402
 def route(monkeypatch, tmp_path):
     data = json.loads((server.ROOT / "fleet.json").read_text())
     data["backends"]["codex"]["enabled"] = True
+    # Single-bridge: agy в живом каталоге — резидентный kind; сюит тестирует
+    # passthrough-механику, поэтому agy синтетически переводится в passthrough.
+    data["backends"]["agy"]["kind"] = "passthrough"
+    data["backends"]["agy"]["base_url"] = "http://127.0.0.1:9887/v1"
+    data["backends"]["agy"].pop("api_key_env", None)
     catalog = server._build_catalog(data)
     monkeypatch.setattr(server, "FLEET", catalog)
     monkeypatch.setattr(
