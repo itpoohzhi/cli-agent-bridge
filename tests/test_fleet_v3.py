@@ -95,16 +95,11 @@ class TestLiveFleetV3(unittest.TestCase):
 
     def test_local_http_bridges_are_registered_as_passthrough(self):
         catalog = server._build_catalog(raw_v3())
-        # Single-bridge: agy — нативный резидентный kind (без base_url);
-        # passthrough-мостом остаётся opencode-zen.
-        agy = catalog["backends"]["agy"]
-        self.assertEqual(agy["kind"], "agy")
+        agy, zen = catalog["backends"]["agy"], catalog["backends"]["opencode-zen"]
+        self.assertEqual((agy["kind"], zen["kind"]), ("agy", "passthrough"))  # single-bridge
         self.assertNotIn("base_url", agy)
-        self.assertFalse(agy["required"], "agy")
-        backend = catalog["backends"]["opencode-zen"]
-        self.assertEqual(backend["kind"], "passthrough", "opencode-zen")
-        self.assertEqual(backend["base_url"], "http://127.0.0.1:9883/v1", "opencode-zen")
-        self.assertFalse(backend["required"], "opencode-zen")
+        self.assertEqual(zen["base_url"], "http://127.0.0.1:9883/v1")
+        self.assertFalse(agy["required"] or zen["required"])
 
     def test_default_model_is_muse_wonder_full(self):
         """ADR 0015: умолчание каталога - активная модель muse, а не выводимый Droid."""

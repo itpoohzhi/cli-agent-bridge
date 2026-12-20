@@ -203,12 +203,9 @@ def backend_entry(manifest: ProviderManifest) -> Dict[str, Any]:
     if getattr(manifest, "trusted_tool_sanitizer", False) is True:
         entry["trusted_tool_sanitizer"] = True
     if bridge is not None:
-        if bridge.base_url is not None:
-            entry["base_url"] = bridge.base_url
-        if bridge.api_key_env is not None:
-            entry["api_key_env"] = bridge.api_key_env
-        if bridge.wrapper is not None:
-            entry["wrapper"] = bridge.wrapper
+        for key in ("base_url", "api_key_env", "wrapper"):
+            if (value := getattr(bridge, key)) is not None:
+                entry[key] = value
     fingerprint = manifest.fingerprint
     if fingerprint.binary_path and fingerprint.binary_sha256:
         ref: Dict[str, Any] = {}

@@ -221,17 +221,13 @@ def test_cap_cutoff_code_default_is_false() -> None:
         assert res.diagnostic is None
 
 
-def test_runtime_and_recursion_errors_fail_safe_and_warn(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_runtime_and_recursion_errors_fail_safe_and_warn(tmp_path, caplog) -> None:
     deep = tmp_path / "deep.json"
     deep.write_text("[" * 60000 + "]" * 60000, encoding="utf-8")
     bad_u = "~nonexistent_user_xyz_999/config.json"
     for bad, err in ((bad_u, "RuntimeError"), (str(deep), "RecursionError")):
         env = {AGY_DYNAMIC_CONFIG_ENV: bad, CAP_CUTOFF_FLAG: "1"}
-        if err == "RecursionError":
-            # deep.json (120000 Б) больше дефолтного size-cap 65536:
-            # явный opt-in лимит, чтобы RecursionError по-прежнему достигал json.load.
+        if err == "RecursionError":  # deep.json > size-cap: явный opt-in лимит
             env["AGY_DYNAMIC_CONFIG_MAX_BYTES"] = "262144"
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger="core.agy_flag_config"):

@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import server  # noqa: E402
 from tests.gateway_policy_testlib import assert_deepseek_defaults, install_route_auth  # noqa: E402
+from tests.single_bridge_stands import synthetic_route_catalog  # noqa: E402
 from adapters import ADAPTER_KINDS  # noqa: E402
 from core.backend_adapter import AdapterRegistry  # noqa: E402
 from core.model_penalty import ModelPenaltyTracker  # noqa: E402
@@ -49,19 +50,9 @@ ALIASES = PASSTHROUGH_ALIASES + (
 @pytest.fixture
 def route(monkeypatch, tmp_path):
     """Выполнить do_POST без сокета, сохранив наблюдаемую границу адаптера."""
-    # Single-bridge: agy в живом каталоге — резидентный kind; сюит тестирует
-    # passthrough-механику, поэтому agy синтетически переводится в passthrough.
-    data = json.loads((server.ROOT / "fleet.json").read_text())
-    data["backends"]["agy"]["kind"] = "passthrough"
-    data["backends"]["agy"]["base_url"] = "http://127.0.0.1:9887/v1"
-    data["backends"]["agy"].pop("api_key_env", None)
-    catalog = server._build_catalog(data)
+    catalog, backends = synthetic_route_catalog()
     monkeypatch.setattr(server, "FLEET", catalog)
-    monkeypatch.setattr(
-        server,
-        "BACKENDS",
-        AdapterRegistry.from_fleet(catalog, ADAPTER_KINDS, lambda: catalog, server),
-    )
+    monkeypatch.setattr(server, "BACKENDS", backends)
     monkeypatch.setattr(server, "AUTH_KEY", "hub-test-key")
     monkeypatch.setattr(server, "BRIDGE_KEY", "hub-test-key")
     install_route_auth(monkeypatch, tmp_path, "route")
@@ -126,22 +117,14 @@ def wire(monkeypatch, tmp_path):
 
     upstream = TestServer(("127.0.0.1", 0), Upstream)
     upstream.daemon_threads = True
-    upstream.request_queue_size = 64
     threading.Thread(
         target=upstream.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
     ).start()
     data = json.loads((server.ROOT / "fleet.json").read_text())
+    wire_url = f"http://127.0.0.1:{upstream.server_port}/v1"
     for cfg in data["backends"].values():
-        # Single-bridge: agy в живом каталоге — резидентный kind; passthrough-стенд
-        # переводит его синтетически в passthrough на локальный upstream.
         if cfg["kind"] in ("passthrough", "agy"):
-            cfg.update(
-                kind="passthrough",
-                base_url=f"http://127.0.0.1:{upstream.server_port}/v1",
-                api_key="",
-                api_key_env="",
-                enabled=True,
-            )
+            cfg.update(kind="passthrough", base_url=wire_url, api_key="", api_key_env="", enabled=True)
     # Passthrough-стенд: droid выключен, статические aliases сняты, модели droid-цепочки идут на upstream.
     data["backends"]["droid"]["enabled"], data["aliases"] = False, {}
     for m in data["models"]:

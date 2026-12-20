@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal, cast
 
+from core.agy_snapshot_limits import snapshot_read_limits, snapshot_size_error  # noqa: F401
 from core.agy_dynamic_config_path import (
     AGY_DYNAMIC_CONFIG_ENV,
     resolve_agy_dynamic_config_path,
@@ -16,11 +17,6 @@ AGY_MAX_TOOL_CALLS_ENV = "AGY_MAX_TOOL_CALLS"
 MIN_AGY_TOOL_CALLS = 1
 DEFAULT_AGY_MAX_TOOL_CALLS = 64
 MAX_AGY_TOOL_CALLS = 512
-SNAPSHOT_TTL_ENV: Final[str] = "AGY_FLAG_CACHE_TTL_S"
-SNAPSHOT_MAX_BYTES_ENV: Final[str] = "AGY_DYNAMIC_CONFIG_MAX_BYTES"
-DEFAULT_SNAPSHOT_TTL_S: Final[float] = 1.0
-DEFAULT_SNAPSHOT_MAX_BYTES: Final[int] = 65536
-
 _TURN_FLAG_KEYS = (
     "BRIDGE_TOOL_CALL_CAP_CUTOFF_ENABLED",
     "BRIDGE_POST_CALL_CUTOFF_ENABLED",
@@ -29,30 +25,6 @@ _TURN_FLAG_KEYS = (
 _TRUTHY_STRINGS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _FALSY_STRINGS: frozenset[str] = frozenset({"0", "false", "no", "off"})
 _SNAPSHOT_ERRORS = (OSError, ValueError, TypeError, RuntimeError, RecursionError)
-
-
-def snapshot_read_limits(env: Mapping[str, str] | None = None) -> tuple[float, int]:
-    """Вернуть (ttl_s, max_bytes) лимиты чтения снимка из env (fail-closed)."""
-    env_map = os.environ if env is None else env
-    ttl = DEFAULT_SNAPSHOT_TTL_S
-    raw_ttl = env_map.get(SNAPSHOT_TTL_ENV)
-    if raw_ttl is not None and raw_ttl.strip():
-        try:
-            parsed_ttl = float(raw_ttl.strip())
-            if parsed_ttl > 0:
-                ttl = parsed_ttl
-        except ValueError:
-            pass
-    max_bytes = DEFAULT_SNAPSHOT_MAX_BYTES
-    raw_max = env_map.get(SNAPSHOT_MAX_BYTES_ENV)
-    if raw_max is not None and raw_max.strip():
-        try:
-            parsed_max = int(raw_max.strip())
-            if parsed_max > 0:
-                max_bytes = parsed_max
-        except ValueError:
-            pass
-    return (ttl, max_bytes)
 
 
 ConfigPathSource = Literal[
@@ -123,7 +95,6 @@ def _load_snapshot_mapping(
     selected_path: str,
     reader: SnapshotReader | None,
 ) -> tuple[Mapping[str, object] | None, str | None]:
-    """Прочитать снимок dynamic_config; лимит размера применяет _read_agy_snapshot."""
     try:
         expanded = Path(selected_path).expanduser()
         if reader is None:
@@ -216,7 +187,7 @@ def _read_agy_snapshot(
     default_path: str | Path | None,
     reader: SnapshotReader | None,
 ) -> tuple[Mapping[str, object] | None, AgyConfigOrigin, str | None]:
-    """Прочитать AGY snapshot один раз за TTL по stat-подписи файла."""
+    """Прочитать AGY snapshot с fail-closed лимитом размера до чтения."""
     selected, source = select_agy_config_path(
         env, default_path=default_path, allow_legacy_hub=False
     )
@@ -227,18 +198,8 @@ def _read_agy_snapshot(
         snapshot, error = _load_snapshot_mapping(selected, reader)
         return (snapshot, origin, error)
     _, max_bytes = snapshot_read_limits(env)
-    try:
-        st = Path(selected).expanduser().stat()
-        if st.st_size > max_bytes:
-            logging.getLogger(__name__).warning(
-                "agy_flag_config snapshot size cap: path=%s size=%d max=%d",
-                selected,
-                st.st_size,
-                max_bytes,
-            )
-            return (None, origin, f"SnapshotSizeCap: {st.st_size} > {max_bytes}")
-    except (OSError, RuntimeError):
-        pass
+    if (size_error := snapshot_size_error(selected, max_bytes)) is not None:
+        return (None, origin, size_error)
     snapshot, error = _load_snapshot_mapping(selected, reader)
     return (snapshot, origin, error)
 

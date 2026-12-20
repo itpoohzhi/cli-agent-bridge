@@ -231,11 +231,7 @@ def _backend_fingerprint(manifest: ManifestLike) -> dict[str, Any]:
 
 
 def backend_entry(manifest: ManifestLike) -> dict[str, Any]:
-    """Собирает backend, сохраняя отдельный слот учётных данных.
-
-    Direct-only провайдер (CLI-транспорт без bridge) собирается без
-    bridge-полей; отсутствие обоих транспортов — по-прежнему ошибка.
-    """
+    """Собирает backend (bridge ИЛИ direct); без обоих транспортов — ошибка."""
     bridge = manifest.transport.bridge
     if bridge is None and manifest.transport.direct is None:
         raise CompileError("provider_bridge_missing", manifest.provider_id)

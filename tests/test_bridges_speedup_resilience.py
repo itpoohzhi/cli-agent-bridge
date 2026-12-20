@@ -775,9 +775,7 @@ def test_gateway_preflight_bypass_and_idempotency(
         captured.append((raw, req))
 
     monkeypatch.setattr(server.Handler, "_serve_passthrough", _fake_passthrough)
-    # Single-bridge: gemini теперь резидентный agy-транспорт; носитель
-    # preflight/bypass-контракта — passthrough-модель minimax-m4.
-    model = "minimax-m4"
+    model = "minimax-m4"  # single-bridge: носитель preflight-контракта — passthrough-модель
     first = _preflight_handler(False, model)
     first.do_POST()
     assert first.statuses == [503]
