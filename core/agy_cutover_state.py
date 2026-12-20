@@ -163,8 +163,8 @@ def plan_valid(steps: Sequence[CutoverStep]) -> tuple[bool, list[str]]:
     """Проверить корректность плана переключения.
 
     Контролируются: набор и порядок стадий (без пропусков, дублей и
-    перестановок), обязательность parity gate для SWITCH, а также
-    preconditions шага RETIRE.
+    перестановок), обязательность parity gate для SWITCH и обязательные
+    preconditions каждой стадии.
 
     Args:
         steps: последовательность шагов плана.
@@ -174,6 +174,10 @@ def plan_valid(steps: Sequence[CutoverStep]) -> tuple[bool, list[str]]:
     """
     errors: list[str] = []
     errors.extend(_check_order(steps))
+    for step in steps:
+        for required in _STAGE_PRECONDITIONS.get(step.stage, ()):
+            if required not in step.preconditions:
+                errors.append(f"{step.stage.value}: нет precondition {required}")
     errors.extend(_check_switch(steps))
     errors.extend(_check_retire(steps))
     return (not errors, errors)
