@@ -229,6 +229,10 @@ def test_runtime_and_recursion_errors_fail_safe_and_warn(
     bad_u = "~nonexistent_user_xyz_999/config.json"
     for bad, err in ((bad_u, "RuntimeError"), (str(deep), "RecursionError")):
         env = {AGY_DYNAMIC_CONFIG_ENV: bad, CAP_CUTOFF_FLAG: "1"}
+        if err == "RecursionError":
+            # deep.json (120000 Б) больше дефолтного size-cap 65536:
+            # явный opt-in лимит, чтобы RecursionError по-прежнему достигал json.load.
+            env["AGY_DYNAMIC_CONFIG_MAX_BYTES"] = "262144"
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger="core.agy_flag_config"):
             res = load_agy_bool_flag(CAP_CUTOFF_FLAG, default=True, env=env)
