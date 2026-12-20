@@ -7,7 +7,7 @@ import os
 import shlex
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
-from typing import Any, cast, override
+from typing import Any, Final, cast, override
 
 from adapters.stdio_resident_delta import (
     execute_stdio_turn,
@@ -54,6 +54,28 @@ _PROTOCOLS = (
 def _empty_catalog() -> Mapping[str, Any]:
     return {}
 
+
+AGY_RESIDENT_MAX_SLOTS_ENV: Final[str] = "AGY_RESIDENT_MAX_SLOTS"
+AGY_RESIDENT_MAX_RSS_MB_ENV: Final[str] = "AGY_RESIDENT_MAX_RSS_MB"
+AGY_RESIDENT_CANARY_SLOTS: Final[int] = 2
+AGY_RESIDENT_DEFAULT_RSS_MB: Final[int] = 512
+
+
+def _positive_env_int(env: Mapping[str, str], name: str, default: int) -> int:
+    raw = env.get(name)
+    if raw is None or not raw.strip().isdecimal():
+        return default
+    value = int(raw.strip())
+    return value if value > 0 else default
+
+
+def agy_resident_budgets(env: Mapping[str, str] | None = None) -> tuple[int, int]:
+    """Бюджеты AGY-resident пула: канареечный старт 2 слота / 512 МБ, ступень задаёт env."""
+    environment = os.environ if env is None else env
+    return (
+        _positive_env_int(environment, AGY_RESIDENT_MAX_SLOTS_ENV, AGY_RESIDENT_CANARY_SLOTS),
+        _positive_env_int(environment, AGY_RESIDENT_MAX_RSS_MB_ENV, AGY_RESIDENT_DEFAULT_RSS_MB),
+    )
 
 
 class StdioResidentAdapter(BackendAdapter):

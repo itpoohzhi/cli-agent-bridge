@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import inspect
 import os
+import sys
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -304,9 +306,23 @@ def test_manifest_kind_agy_native_constraints() -> None:
     assert constraints.pin_required is False
 
 
+def _hub_server_module() -> ModuleType:
+    """Корневой server.py хаба; устойчив к затенению bridges/agy-bridge/server.py."""
+    cached = sys.modules.get("server")
+    root_path = Path(__file__).resolve().parents[1] / "server.py"
+    if cached is not None and Path(str(cached.__file__)).resolve() == root_path.resolve():
+        return cached
+    spec = importlib.util.spec_from_file_location("hub_server_for_contracts", root_path)
+    assert spec is not None and spec.loader is not None
+    loaded = importlib.util.module_from_spec(spec)
+    sys.modules["hub_server_for_contracts"] = loaded
+    spec.loader.exec_module(loaded)
+    return loaded
+
+
 def test_routing_token_cache_multi_key_enabled(tmp_path: Path) -> None:
     """Multi-key auth: включённый флаг добавляет extra-ключи к валидации TokenCache."""
-    from server import TokenCache
+    TokenCache = _hub_server_module().TokenCache
 
     env = {
         "BRIDGE_HUB_MULTI_KEY_AUTH_ENABLED": "1",
@@ -324,7 +340,7 @@ def test_routing_token_cache_multi_key_enabled(tmp_path: Path) -> None:
 
 def test_routing_token_cache_extra_keys_off_by_default(tmp_path: Path) -> None:
     """Без флага multi-key extra-имена не участвуют (fail-closed, default false)."""
-    from server import TokenCache
+    TokenCache = _hub_server_module().TokenCache
 
     env = {
         "BRIDGE_HUB_EXTRA_AUTH_KEYS": "agy_bridge_key",
