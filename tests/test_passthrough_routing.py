@@ -14,17 +14,48 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import server  # noqa: E402
 from adapters import ADAPTER_KINDS  # noqa: E402
 from core.backend_adapter import AdapterRegistry  # noqa: E402
+from tests.single_bridge_stands import AGY_SYNTHETIC_BASE_URL, agy_synthetic_passthrough  # noqa: E402
+
+
+def _route_post(budget, body, auth="Bearer hub-test-key", error=None):
+    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+    initial = budget._used
+    handler = object.__new__(server.Handler)
+    handler.path = "/v1/chat/completions"
+    handler.client_address = ("127.0.0.1", 12345)
+    handler.headers = Message()
+    handler.headers["Content-Length"] = str(len(raw))
+    if auth is not None:
+        handler.headers["Authorization"] = auth
+
+    def read(length):
+        assert budget._used == initial + length
+        return raw[:length]
+
+    handler.rfile = Mock(read=Mock(side_effect=read))
+    handler._send = Mock()
+    handler._log_reject = Mock()
+    handler._serve_passthrough = Mock(side_effect=error)
+    with (
+        patch.object(budget, "reserve", wraps=budget.reserve) as reserve,
+        patch.object(budget, "release", wraps=budget.release) as release,
+    ):
+        try:
+            handler.do_POST()
+        finally:
+            assert budget._used == initial
+            if handler.rfile.read.called:
+                release.assert_called_once_with(len(raw))
+            else:
+                release.assert_not_called()
+    return handler, reserve
 
 
 @pytest.fixture
 def route(monkeypatch, tmp_path):
     data = json.loads((server.ROOT / "fleet.json").read_text())
     data["backends"]["codex"]["enabled"] = True
-    # Single-bridge: agy в живом каталоге — резидентный kind; сюит тестирует
-    # passthrough-механику, поэтому agy синтетически переводится в passthrough.
-    data["backends"]["agy"]["kind"] = "passthrough"
-    data["backends"]["agy"]["base_url"] = "http://127.0.0.1:9887/v1"
-    data["backends"]["agy"].pop("api_key_env", None)
+    agy_synthetic_passthrough(data, AGY_SYNTHETIC_BASE_URL)  # single-bridge: резидентный agy -> passthrough-стенд
     catalog = server._build_catalog(data)
     monkeypatch.setattr(server, "FLEET", catalog)
     monkeypatch.setattr(
@@ -45,40 +76,8 @@ def route(monkeypatch, tmp_path):
     budget = server._ByteBudget(1_000_000)
     monkeypatch.setattr(server, "_budget", budget)
 
-    def post(body, auth="Bearer hub-test-key", error=None):
-        raw = body if isinstance(body, bytes) else json.dumps(body).encode()
-        initial = budget._used
-        handler = object.__new__(server.Handler)
-        handler.path = "/v1/chat/completions"
-        handler.client_address = ("127.0.0.1", 12345)
-        handler.headers = Message()
-        handler.headers["Content-Length"] = str(len(raw))
-        if auth is not None:
-            handler.headers["Authorization"] = auth
+    return lambda body, auth="Bearer hub-test-key", error=None: _route_post(budget, body, auth, error)
 
-        def read(length):
-            assert budget._used == initial + length
-            return raw[:length]
-
-        handler.rfile = Mock(read=Mock(side_effect=read))
-        handler._send = Mock()
-        handler._log_reject = Mock()
-        handler._serve_passthrough = Mock(side_effect=error)
-        with (
-            patch.object(budget, "reserve", wraps=budget.reserve) as reserve,
-            patch.object(budget, "release", wraps=budget.release) as release,
-        ):
-            try:
-                handler.do_POST()
-            finally:
-                assert budget._used == initial
-                if handler.rfile.read.called:
-                    release.assert_called_once_with(len(raw))
-                else:
-                    release.assert_not_called()
-        return handler, reserve
-
-    return post
 
 
 # passthrough-маршрут проверяется на активных моделях agy (codex переведён на stdio_resident).

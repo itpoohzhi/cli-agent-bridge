@@ -63,21 +63,25 @@ def _build_select_call_args(
             continue
         if param.default is not inspect.Parameter.empty:
             continue
-        lowered = name.lower()
-        want_path = "Path" in str(param.annotation) and "str" not in str(param.annotation)
-        if "env" in lowered:
-            value: Any = dict(os.environ)
-        elif "hub" in lowered or "legacy" in lowered:
-            value = hub_cfg if want_path else str(hub_cfg)
-        elif "agy" in lowered:
-            value = None
-        else:
-            value = default_agy_cfg if want_path else str(default_agy_cfg)
+        value = _select_call_value(name, param, hub_cfg, default_agy_cfg)
         if param.kind == inspect.Parameter.POSITIONAL_ONLY:
             pos_args.append(value)
         else:
             kwargs[name] = value
     return pos_args, kwargs
+
+
+def _select_call_value(name: str, param: inspect.Parameter, hub_cfg: Path, default_agy_cfg: Path) -> Any:
+    """Значение аргумента select_agy_config_path по имени/аннотации параметра."""
+    lowered = name.lower()
+    want_path = "Path" in str(param.annotation) and "str" not in str(param.annotation)
+    if "env" in lowered:
+        return dict(os.environ)
+    if "hub" in lowered or "legacy" in lowered:
+        return hub_cfg if want_path else str(hub_cfg)
+    if "agy" in lowered:
+        return None
+    return default_agy_cfg if want_path else str(default_agy_cfg)
 
 
 def test_multi_key_auth_disabled_by_default() -> None:

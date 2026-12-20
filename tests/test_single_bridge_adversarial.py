@@ -111,8 +111,8 @@ def test_require_effort_rejects_blank() -> None:
     assert parity.require_effort_level("high") == "high"
 
 
-def test_cutover_plan_tampering_rejected() -> None:
-    """Подмена порядка, стадий и обязательных условий должна отклоняться."""
+def test_cutover_plan_duplicates_and_reorder_rejected() -> None:
+    """Дубликат стадии и перестановка SWITCH/RETIRE обязаны отклоняться."""
     cutover = _mod("core.agy_cutover_state")
     plan = tuple(cutover.build_cutover_plan())
     switch_index = _stage_index(plan, "SWITCH")
@@ -131,6 +131,13 @@ def test_cutover_plan_tampering_rejected() -> None:
     ok, errors = cutover.plan_valid(tuple(reordered))
     assert ok is False
     assert errors
+
+def test_cutover_step_tampering_rejected() -> None:
+    """Подмена обязательных условий шага (parity gate, drained) обязана отклоняться."""
+    cutover = _mod("core.agy_cutover_state")
+    plan = tuple(cutover.build_cutover_plan())
+    switch_index = _stage_index(plan, "SWITCH")
+    retire_index = _stage_index(plan, "RETIRE")
 
     switch = plan[switch_index]
     disabled_gate = cutover.CutoverStep(

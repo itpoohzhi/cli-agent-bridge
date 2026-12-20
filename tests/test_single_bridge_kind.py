@@ -138,3 +138,25 @@ def test_manifest_agy_provider_native_kind() -> None:
     argv_lists = (manifest.transport.direct.cli.argv_by_executable or {}).values()
     assert all(arg != "-p" for argv in argv_lists for arg in argv)
     assert manifest.transport.direct.cli.prompt_via == "stdin"
+
+
+def test_cutover_plan_order_errors() -> None:
+    """Точные диагностики plan_valid: пропущенная/дублированная/переставленная стадия."""
+    from tests.test_single_bridge_contracts import CUTOVER_MODULE, _require_module
+
+    mod = _require_module(CUTOVER_MODULE)
+    plan = mod.build_cutover_plan()
+
+    missing = [s for s in plan if s.stage != mod.CutoverStage.PARITY_GATE]
+    ok_m, errors_m = mod.plan_valid(missing)
+    assert ok_m is False and len(errors_m) == 1 and "отсутствуют стадии" in errors_m[0], errors_m
+
+    dup = [*plan, plan[-1]]
+    ok_d, errors_d = mod.plan_valid(dup)
+    assert ok_d is False and any("дублируются стадии" in e for e in errors_d), errors_d
+
+    swapped = list(plan)
+    i = mod.CUTOVER_ORDER.index(mod.CutoverStage.WARM_RESIDENT)
+    swapped[i], swapped[i + 1] = swapped[i + 1], swapped[i]
+    ok_o, errors_o = mod.plan_valid(swapped)
+    assert ok_o is False and any("канонический порядок" in e for e in errors_o), errors_o

@@ -214,3 +214,14 @@ def test_agy_resident_budgets_env_override() -> None:
 
     env = {"AGY_RESIDENT_MAX_SLOTS": "20", "AGY_RESIDENT_MAX_RSS_MB": "1024"}
     assert mod.agy_resident_budgets(env) == (20, 1024)
+
+
+def test_load_reference_keys_rejects_non_list_json(tmp_path: Path) -> None:
+    """Malformed reference-config (не массив) — fail-closed ValueError."""
+    import pytest
+
+    mod = _require_module(PARITY_MODULE)
+    bad = tmp_path / "bad_reference.json"
+    bad.write_text(json.dumps({"keys": list(mod.PROTOCOL_FEATURES)}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        mod.load_reference_keys(str(bad))
