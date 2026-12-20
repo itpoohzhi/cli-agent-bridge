@@ -81,14 +81,9 @@ def _wiring_verified(wiring_ref: str) -> bool:
             return True
         if isinstance(node, ast.Attribute) and node.attr == name:
             return True
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == name or alias.name.split(".")[0] == name or alias.asname == name:
-                    return True
-        if isinstance(node, ast.ImportFrom):
-            module_base = (node.module or "").split(".")[-1]
-            if module_base == name:
-                return True
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[-1] == name:
+            return True
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 if alias.name == name or alias.asname == name:
                     return True
