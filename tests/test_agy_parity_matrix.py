@@ -214,3 +214,44 @@ def test_hub_feature_coverage_skips_unimportable_reference(
     )
     assert parity._wiring_verified("core/definitely_missing_module.py:some_name") is False
     assert parity._wiring_verified("core/agy_protocol_parity.py:evaluate_parity") is True
+
+
+def test_protocol_policies() -> None:
+    """Проверить санитизацию CLI-флагов и обязательность уровня effort."""
+    mod = _require_module("core.agy_protocol_parity")
+
+    assert mod.sanitize_cli_flags(["chat", "-p", "--effort", "high"]) == (
+        "chat",
+        "--effort",
+        "high",
+    )
+    assert mod.sanitize_cli_flags(["chat", "--prompt-file"]) == (
+        "chat",
+        "--prompt-file",
+    )
+    assert mod.require_effort_level("high") == "high"
+
+    with pytest.raises(ValueError):
+        mod.require_effort_level(None)
+
+    with pytest.raises(ValueError):
+        mod.require_effort_level("")
+
+
+def test_load_reference_keys_rejects_non_list_json(tmp_path: Path) -> None:
+    """Malformed reference-config (не массив) — fail-closed ValueError."""
+    import pytest
+
+    mod = _require_module(PARITY_MODULE)
+    bad = tmp_path / "bad_reference.json"
+    bad.write_text(json.dumps({"keys": list(mod.PROTOCOL_FEATURES)}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        mod.load_reference_keys(str(bad))
+
+def test_load_reference_keys_rejects_non_string_items(tmp_path: Path) -> None:
+    """Reference-config с не-строковыми элементами — fail-closed ValueError."""
+    mod = _require_module(PARITY_MODULE)
+    bad = tmp_path / "bad_items.json"
+    bad.write_text(json.dumps(["ok", 1]), encoding="utf-8")
+    with pytest.raises(ValueError):
+        mod.load_reference_keys(str(bad))
