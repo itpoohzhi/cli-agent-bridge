@@ -282,3 +282,23 @@ def test_configsplit_snapshot_size_cap(tmp_path: Path) -> None:
     assert (
         mod.read_agy_flag_bool(env_allowed, "CAP_TEST_FLAG", False) is True
     )
+
+
+def test_manifest_kind_agy_registered() -> None:
+    """First-class kind: agy обязан быть зарегистрирован в ADAPTER_KINDS (AD-006)."""
+    import adapters
+    from adapters.agy_adapter import AgyBackendAdapter
+
+    assert adapters.ADAPTER_KINDS["agy"] is AgyBackendAdapter
+
+
+def test_manifest_kind_agy_native_constraints() -> None:
+    """Нативный kind agy: без base_url/api_key_env (CLI-транспорт, fail-closed)."""
+    from core.backend_adapter import KindConstraints, kind_constraints
+    from adapters import ADAPTER_KINDS
+
+    constraints = kind_constraints(ADAPTER_KINDS, "agy")
+    assert isinstance(constraints, KindConstraints)
+    assert constraints.base_url_allowed is False
+    assert constraints.api_key_env_allowed is False
+    assert constraints.pin_required is False
