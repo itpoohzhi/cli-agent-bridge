@@ -100,24 +100,25 @@ def test_api_key_rejected_for_kind_without_key_support() -> None:
 
 
 def test_base_url_outside_allowlist_rejected() -> None:
-    entry = copy.deepcopy(FLEET["backends"]["agy"])
+    # Single-bridge: agy — резидентный kind без base_url; носитель политики — opencode-zen.
+    entry = copy.deepcopy(FLEET["backends"]["opencode-zen"])
     allow = {"x": (AllowEntry("http", "127.0.0.1", 9999, "/v1"),)}
     assert error(entry, constraints=True, allowlist=allow) == "backend_base_url_invalid"
-    allow = {"x": (AllowEntry("http", "127.0.0.1", 9887, "/v1"),)}
+    allow = {"x": (AllowEntry("http", "127.0.0.1", 9883, "/v1"),)}
     assert error(entry, constraints=True, allowlist=allow) == ""
 
 
 def test_default_policy_is_loopback_only() -> None:
-    entry = copy.deepcopy(FLEET["backends"]["agy"])
-    entry["base_url"] = "http://10.0.0.5:9887/v1"
+    entry = copy.deepcopy(FLEET["backends"]["opencode-zen"])
+    entry["base_url"] = "http://10.0.0.5:9883/v1"
     assert error(entry, constraints=True) == "backend_base_url_invalid"
     entry["base_url"] = "http://127.0.0.1:99999/v1"
     assert error(entry, constraints=True) == "backend_base_url_invalid"
 
 
 def test_default_policy_overridable_by_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    entry = copy.deepcopy(FLEET["backends"]["agy"])
-    entry["base_url"] = "http://127.0.0.1:9887/api"
+    entry = copy.deepcopy(FLEET["backends"]["opencode-zen"])
+    entry["base_url"] = "http://127.0.0.1:9883/api"
     assert error(entry, constraints=True) == "backend_base_url_invalid"
     monkeypatch.setenv(
         "BRIDGE_DEFAULT_BASE_URL_POLICY", r"http://127\.0\.0\.1:([0-9]{1,5})/api"

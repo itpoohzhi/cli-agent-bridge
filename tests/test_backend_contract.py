@@ -113,7 +113,7 @@ class TestInterface(unittest.TestCase):
 
     def test_adapter_kinds_are_hard_coded_in_code(self):
         self.assertEqual(
-            set(ADAPTER_KINDS), {"droid", "muse", "passthrough", "stdio_resident", "gigachat_gopro", "gigachat_gopro_openai"}
+            set(ADAPTER_KINDS), {"agy", "droid", "muse", "passthrough", "stdio_resident", "gigachat_gopro", "gigachat_gopro_openai"}
         )
         self.assertIs(ADAPTER_KINDS["droid"], DroidAdapter)
         self.assertIs(ADAPTER_KINDS["muse"], MuseAdapter)

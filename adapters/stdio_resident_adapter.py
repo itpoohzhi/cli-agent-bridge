@@ -55,7 +55,6 @@ def _empty_catalog() -> Mapping[str, Any]:
     return {}
 
 
-
 class StdioResidentAdapter(BackendAdapter):
     uses_resident_identity: bool = True
     """Связывает контракт адаптера с универсальным resident-ядром."""

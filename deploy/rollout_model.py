@@ -44,6 +44,7 @@ class ServiceProfile:
     strict: bool = False  # worktree/entrypoint/непересечение путей записи/память до Phase A
     entrypoint_name: str = "start.sh"  # ожидаемая точка входа в `<release>/<release_subpath>`
     root_env: str | None = None  # env plist, который обязан указывать на `<release>/<release_subpath>`
+    deprecated: bool = False  # deprecated на rollback-окно переходного периода single-bridge
 
 
 HUB_PROFILE = ServiceProfile("hub", 9882, "BRIDGE_PORT", "BRIDGE_STATE_DIR", None, ("BRIDGE_KEY", "DROID_DSH_BRIDGE_KEY"))
@@ -51,7 +52,7 @@ AGY_PROFILE = ServiceProfile(
     "agy", 9887, "AGY_BRIDGE_PORT", None, "AGY_BRIDGE_WORKSPACE", ("AGY_BRIDGE_KEY",),
     release_subpath="bridges/agy-bridge",
     required_envs=("AGY_BRIDGE_WORKSPACE", "AGY_WORKSPACE", "AGY_BRIDGE_ROOT", "AGY_BRIDGE_CLEAN_HOME"),
-    pre_drain_path="/v1/drain", strict=True, root_env="AGY_BRIDGE_ROOT",
+    pre_drain_path="/v1/drain", strict=True, root_env="AGY_BRIDGE_ROOT", deprecated=True,
 )
 PROFILES: dict[str, ServiceProfile] = {item.name: item for item in (HUB_PROFILE, AGY_PROFILE)}
 

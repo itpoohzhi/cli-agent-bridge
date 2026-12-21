@@ -586,14 +586,12 @@ def facade(monkeypatch, tmp_path):
         target=upstream.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
     ).start()
     data = json.loads((server.ROOT / "fleet.json").read_text())
+    base_url = f"http://127.0.0.1:{upstream.server_port}/v1"
     for cfg in data["backends"].values():
         if cfg["kind"] == "passthrough":
-            cfg.update(
-                base_url=f"http://127.0.0.1:{upstream.server_port}/v1",
-                api_key="",
-                api_key_env="",
-                enabled=True,
-            )
+            cfg.update(base_url=base_url, api_key="", api_key_env="", enabled=True)
+        elif cfg["kind"] == "agy":
+            cfg.update(kind="passthrough", base_url=base_url, api_key="", api_key_env="", enabled=True)
     fleet = server._build_catalog(data)
     monkeypatch.setattr(server, "FLEET", fleet)
     monkeypatch.setattr(

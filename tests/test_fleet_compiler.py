@@ -296,27 +296,6 @@ def test_rejected_providers_are_reported_and_skipped() -> None:
     assert result.sidecar["rejected_providers"] == {"gone": ["provider_kind_unknown"]}
 
 
-def test_direct_only_provider_not_compiled_into_fleet() -> None:
-    direct = manifest_doc(
-        "gamma",
-        transport={
-            "direct": {
-                "type": "http",
-                "http": {"base_url": "http://127.0.0.1:10830/go/v1", "path": "/x"},
-            }
-        },
-        allow_base_url=[
-            {"scheme": "http", "host": "127.0.0.1", "port": 10830, "path_prefix": "/go"}
-        ],
-    )
-    result = compile_docs(manifest_doc(), direct)
-    assert "gamma" not in result.fleet["backends"]
-    assert all(m["backend"] != "gamma" for m in result.fleet["models"])
-    assert result.sidecar["models"]["gamma-one"]["provider"] == "gamma"
-    assert result.sidecar["models"]["gamma-one"]["in_fleet"] is False
-    assert result.sidecar["providers"]["gamma"]["bridge"] is False
-
-
 # ---- приоритет и alternates --------------------------------------------------------
 
 
@@ -596,7 +575,9 @@ def test_sidecar_shape() -> None:
         "discovery_sha256",
     }
     assert {"_fleet.yaml", "agy.yaml"} <= sidecar["inputs"]["manifests"].keys()
-    assert sidecar["providers"]["agy"]["allow_base_url"][0]["port"] == 9887
+    assert sidecar["providers"]["agy"]["bridge"] is False
+    assert sidecar["providers"]["agy"]["direct"]["type"] == "cli"
+    assert sidecar["providers"]["agy"]["direct"]["prompt_via"] == "stdin"
     assert sidecar["providers"]["opencode-go"]["direct"]["type"] == "http"
     assert sidecar["models"]["gpt-6.1-sol"]["family"] == "OpenAI"
     assert sidecar["models"]["claude-sonnet-5-5"]["family"] == "Anthropic"

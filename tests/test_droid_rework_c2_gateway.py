@@ -87,11 +87,11 @@ def test_subagent_queue_heartbeat_and_optional_callback(
 def test_empty_upstream_mapping_keeps_public_model(
     route: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    model = dict(server.FLEET["models"]["gemini-4-neon"], upstream_model="")
-    monkeypatch.setitem(server.FLEET["models"], "gemini-4-neon", model)
-    handler = route({"model": "gemini-4-neon"})
+    model = dict(server.FLEET["models"]["minimax-m4"], upstream_model="")
+    monkeypatch.setitem(server.FLEET["models"], "minimax-m4", model)
+    handler = route({"model": "minimax-m4"})
     handler._serve_passthrough.assert_called_once()
-    assert handler._serve_passthrough.call_args.args[2]["model"] == "gemini-4-neon"
+    assert handler._serve_passthrough.call_args.args[2]["model"] == "minimax-m4"
 
 
 @pytest.mark.parametrize("timeout", [None, 0.25])

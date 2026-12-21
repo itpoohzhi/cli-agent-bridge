@@ -7,6 +7,7 @@ import hashlib
 import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from core.route_input_policy import eligible_providers, normalize_image_input
 from typing import NotRequired, Protocol, TypedDict, cast
 
 ROUTING_ALGORITHM = "weighted-sha256-v1"
@@ -175,10 +176,13 @@ class RoutingWeight(Protocol):
 
 
 class ProviderTransport(Protocol):
-    """Компилятору достаточно признака исполняемого bridge-транспорта."""
+    """Признак исполняемого транспорта: bridge или direct."""
 
     @property
     def bridge(self) -> object | None: ...
+
+    @property
+    def direct(self) -> object | None: ...
 
 
 class RouteProvider(Protocol):
@@ -251,8 +255,7 @@ def _provider_priority(provider: RouteProvider, model_id: str | None = None) -> 
 
 
 def provider_route(provider: RouteProvider, model_id: str | None = None) -> RouteRecord:
-    """Сохраняет backend слота; metadata исключает секреты и api_key_env.
-    Дубликаты route_id/backend отклоняются при сборке через parse_routes."""
+    """Сохраняет backend слота; metadata исключает секреты и api_key_env."""
     payload: dict[str, object] = {
         "route_id": provider.provider_id,
         "backend": provider.provider_id,
@@ -276,16 +279,12 @@ def compile_model_routing(
     legacy_backend: str,
     model_id: str | None = None,
 ) -> RoutingDocument:
-    """Компилирует owner и маршруты без секретов и api_key_env в metadata.
-    Дубликаты route_id/backend отклоняются через parse_routes."""
-    eligible = tuple(provider for provider in providers
-                     if provider.enabled and provider.transport.bridge is not None)
+    """Компилирует owner и маршруты без секретов и api_key_env в metadata."""
+    eligible = eligible_providers(providers)
     routes = parse_routes([provider_route(provider, model_id) for provider in eligible])
     if not routes:
         raise ValueError("routing_routes_empty")
-    if any(item.lower() == "image" for route in routes for item in route.get("input", ())):
-        for route in routes:
-            _ = route.setdefault("input", ["text"])
+    normalize_image_input(routes)
     owner = min(routes, key=route_owner_key)["backend"]
     backends = {route["backend"] for route in routes}
     disabled_backend = legacy_backend if legacy_backend in backends else owner

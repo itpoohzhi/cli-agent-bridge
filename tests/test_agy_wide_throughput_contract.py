@@ -16,9 +16,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_agy_wide_throughput_128_across_manifests_and_compiled_catalog() -> None:
-    """RED-AGY128: providers.d/agy.yaml, fleet.json, catalog.lock.json и компиляция задают agy=128 passthrough."""
+    """RED-AGY128: providers.d/agy.yaml, fleet.json, catalog.lock.json и компиляция задают agy=128 (kind: agy)."""
     manifest: dict[str, Any] = yaml.safe_load((ROOT / "providers.d/agy.yaml").read_text(encoding="utf-8"))
-    assert manifest["kind"] == "passthrough", "RED-AGY128: agy kind must stay passthrough"
+    assert manifest["kind"] == "agy", "RED-AGY128: agy kind is native hub resident (single-bridge)"
     assert manifest["limits"]["max_concurrent"] == 128
 
     fleet: dict[str, Any] = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))

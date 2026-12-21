@@ -1,0 +1,289 @@
+"""Контрактные тесты single-bridge реформы (W0-1, AD-002/004, OPEN-01/03/09)."""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import inspect
+import os
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+AUTH_MODULE = "core.hub_auth_keys"
+CUTOVER_MODULE = "core.agy_cutover_state"
+
+EXPECTED_CUTOVER_STAGES: tuple[str, ...] = (
+    "PREPARE",
+    "REPOINT_CLIENTS",
+    "WARM_RESIDENT",
+    "PARITY_GATE",
+    "DRAIN_EXTERNAL",
+    "MIGRATE_STATE",
+    "VERIFY_STATE",
+    "SWITCH",
+    "SOAK",
+    "RETIRE",
+)
+
+RATCHET_TEST_FILES: tuple[str, ...] = (
+    "tests/docker_launcher/test_token_guard.py",
+    "tests/docker_launcher/test_slot_publish_atomic.py",
+    "tests/docker_launcher/test_ephemeral_cwd_and_seat.py",
+)
+
+
+def _require_module(name: str) -> ModuleType:
+    """Импортировать целевой модуль или зафиксировать красный контрактный провал."""
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        pytest.fail(f"contract module not implemented yet: {name}")
+
+
+def _build_select_call_args(
+    sig: inspect.Signature,
+    hub_cfg: Path,
+    default_agy_cfg: Path,
+) -> tuple[list[Any], dict[str, Any]]:
+    """Подготовить аргументы вызова select_agy_config_path без allow_legacy_hub."""
+    pos_args: list[Any] = []
+    kwargs: dict[str, Any] = {}
+    for name, param in sig.parameters.items():
+        if name == "allow_legacy_hub" or param.kind in (
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        ):
+            continue
+        if name in ("env", "environ") and param.kind != inspect.Parameter.POSITIONAL_ONLY:
+            kwargs[name] = dict(os.environ)
+            continue
+        if param.default is not inspect.Parameter.empty:
+            continue
+        value = _select_call_value(name, param, hub_cfg, default_agy_cfg)
+        if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+            pos_args.append(value)
+        else:
+            kwargs[name] = value
+    return pos_args, kwargs
+
+
+def _select_call_value(name: str, param: inspect.Parameter, hub_cfg: Path, default_agy_cfg: Path) -> Any:
+    """Значение аргумента select_agy_config_path по имени/аннотации параметра."""
+    lowered = name.lower()
+    want_path = "Path" in str(param.annotation) and "str" not in str(param.annotation)
+    if "env" in lowered:
+        return dict(os.environ)
+    if "hub" in lowered or "legacy" in lowered:
+        return hub_cfg if want_path else str(hub_cfg)
+    if "agy" in lowered:
+        return None
+    return default_agy_cfg if want_path else str(default_agy_cfg)
+
+
+def test_multi_key_auth_disabled_by_default() -> None:
+    """Проверить, что мультиключевая авторизация выключена по умолчанию."""
+    mod = _require_module(AUTH_MODULE)
+
+    assert mod.MULTI_KEY_FLAG == "BRIDGE_HUB_MULTI_KEY_AUTH_ENABLED"
+    assert mod.EXTRA_KEYS_ENV == "BRIDGE_HUB_EXTRA_AUTH_KEYS"
+    assert mod.BASE_KEY_NAMES == ("BRIDGE_KEY", "DROID_DSH_BRIDGE_KEY")
+    assert mod.is_multi_key_auth_enabled({}) is False
+    assert mod.extra_auth_key_names({}) == ()
+    assert mod.auth_key_names({}) == mod.BASE_KEY_NAMES
+
+
+def test_multi_key_auth_enabled() -> None:
+    """Проверить нормализацию, дедуп и объединение ключей при включённом флаге."""
+    mod = _require_module(AUTH_MODULE)
+
+    env = {
+        "BRIDGE_HUB_MULTI_KEY_AUTH_ENABLED": "1",
+        "BRIDGE_HUB_EXTRA_AUTH_KEYS": "agy_bridge_key, BRIDGE_KEY",
+    }
+    assert mod.is_multi_key_auth_enabled(env) is True
+    assert "AGY_BRIDGE_KEY" in mod.extra_auth_key_names(env)
+
+    names = mod.auth_key_names(env)
+    assert isinstance(names, tuple)
+    assert names[: len(mod.BASE_KEY_NAMES)] == mod.BASE_KEY_NAMES
+    assert names.count("AGY_BRIDGE_KEY") == 1
+    assert names.count("BRIDGE_KEY") == 1
+    assert names.count("DROID_DSH_BRIDGE_KEY") == 1
+    assert len(names) == len(set(names))
+
+
+def test_extra_keys_ignored_without_flag() -> None:
+    """Проверить игнорирование EXTRA_KEYS при выключенном или отсутствующем флаге."""
+    mod = _require_module(AUTH_MODULE)
+
+    for flag_value in (None, "", "0", "false"):
+        env: dict[str, str] = {mod.EXTRA_KEYS_ENV: "agy_bridge_key, extra_hub_key"}
+        if flag_value is not None:
+            env[mod.MULTI_KEY_FLAG] = flag_value
+        assert mod.is_multi_key_auth_enabled(env) is False
+        assert mod.auth_key_names(env) == mod.BASE_KEY_NAMES
+
+
+def test_configsplit_no_silent_hub_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RATCHET-CONFIGSPLIT-001: без allow_legacy_hub конфиг хаба не подхватывается."""
+    mod = importlib.import_module("core.agy_flag_config")
+    select_fn = getattr(mod, "select_agy_config_path")
+    sig = inspect.signature(select_fn)
+
+    assert "allow_legacy_hub" in sig.parameters
+    assert sig.parameters["allow_legacy_hub"].default is False
+
+    hub_cfg = tmp_path / "legacy_hub_dynamic_config.json"
+    hub_cfg.write_text("{}", encoding="utf-8")
+
+    for key in list(os.environ):
+        if "AGY" in key and ("CONFIG" in key or "FLAG" in key):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(hub_cfg))
+
+    pos_args, kwargs = _build_select_call_args(
+        sig,
+        hub_cfg=hub_cfg,
+        default_agy_cfg=tmp_path / "default_agy_config.json",
+    )
+    result = select_fn(*pos_args, **kwargs)
+    if result is not None:
+        raw_path = getattr(
+            result,
+            "path",
+            result[0] if isinstance(result, tuple) and result else result,
+        )
+        if raw_path is not None:
+            chosen = str(raw_path)
+            assert hub_cfg.name not in chosen
+            if chosen:
+                assert Path(chosen).resolve() != hub_cfg.resolve()
+
+
+def test_ratchet_test_bindings_exist() -> None:
+    """Проверить наличие храповых тест-файлов OPEN-09 и тест-функций в них."""
+    repo_root = Path(__file__).resolve().parent.parent
+
+    for rel_path in RATCHET_TEST_FILES:
+        test_file = repo_root / rel_path
+        assert test_file.is_file(), f"missing ratchet test file: {rel_path}"
+        content = test_file.read_text(encoding="utf-8")
+        assert content.count("def test_") > 0, f"no test cases in {rel_path}"
+
+
+def test_cutover_plan_order() -> None:
+    """Проверить канонический порядок 10 стадий переключения и валидность плана."""
+    mod = _require_module(CUTOVER_MODULE)
+
+    expected_order = tuple(
+        getattr(mod.CutoverStage, name) for name in EXPECTED_CUTOVER_STAGES
+    )
+    assert mod.CUTOVER_ORDER == expected_order
+    assert len(mod.CUTOVER_ORDER) == 10
+    assert mod.CUTOVER_ORDER.index(
+        mod.CutoverStage.REPOINT_CLIENTS
+    ) < mod.CUTOVER_ORDER.index(mod.CutoverStage.SWITCH)
+    assert mod.CUTOVER_ORDER.index(
+        mod.CutoverStage.DRAIN_EXTERNAL
+    ) < mod.CUTOVER_ORDER.index(mod.CutoverStage.RETIRE)
+
+    plan = mod.build_cutover_plan()
+    assert isinstance(plan, list)
+    assert len(plan) == 10
+    assert tuple(step.stage for step in plan) == mod.CUTOVER_ORDER
+
+    retire_step = next(
+        step for step in plan if step.stage == mod.CutoverStage.RETIRE
+    )
+    assert "external_drained" in retire_step.preconditions
+    assert "soak_complete" in retire_step.preconditions
+
+    ok, errors = mod.plan_valid(plan)
+    assert ok is True
+    assert errors == []
+
+
+def test_cutover_switch_requires_parity_gate() -> None:
+    """Проверить обязательность parity_gate для шага SWITCH и отказ plan_valid."""
+    mod = _require_module(CUTOVER_MODULE)
+
+    plan = mod.build_cutover_plan()
+    switch_step = next(
+        step for step in plan if step.stage == mod.CutoverStage.SWITCH
+    )
+    assert switch_step.requires_parity_gate is True
+    assert "parity_gate_pass" in switch_step.preconditions
+
+    without_parity = [
+        step for step in plan if step.stage != mod.CutoverStage.PARITY_GATE
+    ]
+    ok_missing, errors_missing = mod.plan_valid(without_parity)
+    assert ok_missing is False
+    assert errors_missing
+
+    disabled_gate = [
+        mod.CutoverStep(
+            stage=step.stage,
+            preconditions=step.preconditions,
+            requires_parity_gate=False,
+        )
+        if step.stage == mod.CutoverStage.SWITCH
+        else step
+        for step in plan
+    ]
+    ok_disabled, errors_disabled = mod.plan_valid(disabled_gate)
+    assert ok_disabled is False
+    assert errors_disabled
+
+
+def test_configsplit_env_limits() -> None:
+    """Проверить env-управляемые TTL и лимит размера снимка dynamic-config."""
+    mod = _require_module("core.agy_flag_config")
+
+    assert mod.snapshot_read_limits({}) == (1.0, 65536)
+    assert mod.snapshot_read_limits(
+        {
+            "AGY_FLAG_CACHE_TTL_S": "0.5",
+            "AGY_DYNAMIC_CONFIG_MAX_BYTES": "1024",
+        }
+    ) == (0.5, 1024)
+    assert mod.snapshot_read_limits(
+        {
+            "AGY_FLAG_CACHE_TTL_S": "abc",
+            "AGY_DYNAMIC_CONFIG_MAX_BYTES": "-1",
+        }
+    ) == (1.0, 65536)
+
+
+def test_configsplit_snapshot_size_cap(tmp_path: Path) -> None:
+    """Проверить отклонение снимка конфига, превышающего env-лимит размера."""
+    mod = _require_module("core.agy_flag_config")
+
+    big = tmp_path / "big.json"
+    big.write_text(
+        '{"CAP_TEST_FLAG": true, "padding": "' + ("x" * 200) + '"}',
+        encoding="utf-8",
+    )
+    assert big.stat().st_size > 100
+
+    env_capped = {
+        "AGY_BRIDGE_DYNAMIC_CONFIG_PATH": str(big),
+        "AGY_DYNAMIC_CONFIG_MAX_BYTES": "100",
+    }
+    assert (
+        mod.read_agy_flag_bool(env_capped, "CAP_TEST_FLAG", False) is False
+    )
+
+    env_allowed = {
+        "AGY_BRIDGE_DYNAMIC_CONFIG_PATH": str(big),
+        "AGY_DYNAMIC_CONFIG_MAX_BYTES": "100000",
+    }
+    assert (
+        mod.read_agy_flag_bool(env_allowed, "CAP_TEST_FLAG", False) is True
+    )

@@ -102,8 +102,9 @@ def test_broken_non_required_backend_rejects_its_models() -> None:
 
 def test_broken_required_backend_is_fatal_even_in_isolate() -> None:
     data = raw_fleet()
-    data["backends"]["agy"]["required"] = True
-    data["backends"]["agy"]["base_url"] = "http://example.com/v1"
+    # Single-bridge: agy — резидентный kind без base_url; носитель — opencode-zen.
+    data["backends"]["opencode-zen"]["required"] = True
+    data["backends"]["opencode-zen"]["base_url"] = "http://example.com/v1"
     with pytest.raises(FleetViolation) as exc:
         build(data, "isolate")
     assert exc.value.reason == "backend_base_url_invalid"

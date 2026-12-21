@@ -187,9 +187,9 @@ def _upstream_params(manifest: ProviderManifest) -> Dict[str, Any]:
 
 
 def backend_entry(manifest: ProviderManifest) -> Dict[str, Any]:
-    """Запись `backends.<id>` fleet.json из манифеста (`transport.bridge` обязателен)."""
+    """Запись `backends.<id>` fleet.json из манифеста (`bridge` или `direct` обязателен)."""
     bridge = manifest.transport.bridge
-    if bridge is None:
+    if bridge is None and manifest.transport.direct is None:
         raise CompileError("provider_bridge_missing", manifest.provider_id)
     entry: Dict[str, Any] = {
         "kind": manifest.kind,
@@ -202,12 +202,10 @@ def backend_entry(manifest: ProviderManifest) -> Dict[str, Any]:
         entry["trust_profile"] = manifest.trust_profile
     if getattr(manifest, "trusted_tool_sanitizer", False) is True:
         entry["trusted_tool_sanitizer"] = True
-    if bridge.base_url is not None:
-        entry["base_url"] = bridge.base_url
-    if bridge.api_key_env is not None:
-        entry["api_key_env"] = bridge.api_key_env
-    if bridge.wrapper is not None:
-        entry["wrapper"] = bridge.wrapper
+    if bridge is not None:
+        for key in ("base_url", "api_key_env", "wrapper"):
+            if (value := getattr(bridge, key)) is not None:
+                entry[key] = value
     fingerprint = manifest.fingerprint
     if fingerprint.binary_path and fingerprint.binary_sha256:
         ref: Dict[str, Any] = {}
@@ -216,14 +214,15 @@ def backend_entry(manifest: ProviderManifest) -> Dict[str, Any]:
         ref["binary_sha256"] = fingerprint.binary_sha256
         ref["binary_path"] = fingerprint.binary_path
         entry["technical_ref"] = ref
-    if bridge.options:
-        entry["options"] = dict(bridge.options)
-    if bridge.proxy_port is not None:
-        entry["proxy_port"] = bridge.proxy_port
-    if bridge.idle_timeout_s is not None:
-        entry["idle_timeout_s"] = bridge.idle_timeout_s
-    if bridge.safety_cap_s is not None:
-        entry["safety_cap_s"] = bridge.safety_cap_s
+    if bridge is not None:
+        if bridge.options:
+            entry["options"] = dict(bridge.options)
+        if bridge.proxy_port is not None:
+            entry["proxy_port"] = bridge.proxy_port
+        if bridge.idle_timeout_s is not None:
+            entry["idle_timeout_s"] = bridge.idle_timeout_s
+        if bridge.safety_cap_s is not None:
+            entry["safety_cap_s"] = bridge.safety_cap_s
     for part in (failover_backend_entry(getattr(manifest, "failover", None)), limits_backend_entry(getattr(manifest, "limits", None)), _upstream_params(manifest), extract_backend_params(manifest)):
         entry.update(part)
     return entry
