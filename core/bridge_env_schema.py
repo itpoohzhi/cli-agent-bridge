@@ -68,6 +68,7 @@ HUB_ALLOWED_COMMON_KEYS: Final[frozenset[str]] = frozenset({
     "BRIDGE_NONSTREAM_FIRST_PROGRESS_TIMEOUT_S", "BRIDGE_INSTR_LIMIT",
     "BRIDGE_DYNAMIC_CONFIG_PATH", "AGY_CLI_BIN",
     "AGY_RESIDENT_MAX_SLOTS", "AGY_RESIDENT_MAX_RSS_MB",
+    "BRIDGE_HUB_MULTI_KEY_AUTH_ENABLED", "BRIDGE_HUB_EXTRA_AUTH_KEYS",
 })
 """Явный allowlist hub-профиля: безопасные несекретные ключи поверх префиксов."""
 
