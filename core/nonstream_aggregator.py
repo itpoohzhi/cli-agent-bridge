@@ -386,10 +386,11 @@ def internal_stream_body(
     request: Mapping[str, Any],
     raw_body: bytes,
     supports_stream_options: bool = True,
+    backend_config: Mapping[str, Any] | None = None,
 ) -> bytes | None:
     """Body with internal stream=true; None when not applicable."""
     try:
-        data = json.loads(raw_body) if internal_stream_requested(path, request) else None
+        data = json.loads(raw_body) if internal_stream_requested(path, request, backend_config) else None
     except ValueError:
         data = None
     if not isinstance(data, dict):

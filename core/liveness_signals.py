@@ -217,13 +217,30 @@ class SseProgress:
         return chunk
 
 
-def internal_stream_requested(path: str, request: Mapping[str, Any]) -> bool:
+def _backend_via_stream_disabled(backend_config: Mapping[str, Any] | None) -> bool:
+    """Per-provider opt-out: провайдер с дефектным SSE не гоняет non-stream через stream."""
+    if not isinstance(backend_config, Mapping):
+        return False
+    params = backend_config.get("params")
+    return isinstance(params, Mapping) and params.get("nonstream_via_stream") is False
+
+
+def internal_stream_requested(
+    path: str, request: Mapping[str, Any], backend_config: Mapping[str, Any] | None = None
+) -> bool:
     route_ok = path.split("?", 1)[0].endswith("/chat/completions")
+    if _backend_via_stream_disabled(backend_config):
+        return False
     return flag_enabled(FLAG_VIA_STREAM) and not request.get("stream") and route_ok
 
 
-def passthrough_window(limits: Any, path: str, request: Mapping[str, Any]) -> LivenessWindow:
-    internal = internal_stream_requested(path, request)
+def passthrough_window(
+    limits: Any,
+    path: str,
+    request: Mapping[str, Any],
+    backend_config: Mapping[str, Any] | None = None,
+) -> LivenessWindow:
+    internal = internal_stream_requested(path, request, backend_config)
     total = limits.total_timeout_s
     legacy = {} if internal else {"first_timeout_s": total, "idle_timeout_s": limits.idle_timeout_s, "safety_cap_s": total}
     spec = limits.nonstream.window_spec(False, internal_stream=internal, stream_requested=bool(request.get("stream")), **legacy)

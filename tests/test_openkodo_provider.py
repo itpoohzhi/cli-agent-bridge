@@ -115,3 +115,26 @@ def test_fleet_existing_models_untouched() -> None:
     assert _model(fleet, "claude-haiku-5-5")["backend"] == "claude-p"
     assert _model(fleet, "minimax-m4")["backend"] == "minimax-plan"
     assert _model(fleet, "gpt-6.1-terra")["backend"] == "codex"
+
+
+def test_zero_canon_allows_openkodo_georouter_and_blocks_traversal() -> None:
+    from core.zero_canon_http import filter_zero_canon_providers
+
+    kept = filter_zero_canon_providers(
+        [
+            {"backend": PROVIDER, "base_url": OK_URL},
+            {"backend": "openkodo-bypass", "base_url": "http://127.0.0.1:10830/openkodo/../sg-openai/v1"},
+            {"backend": "openkodo-query", "base_url": f"{OK_URL}?x=1"},
+        ],
+        "Zero-Canon",
+        codex_v2_enabled=True,
+    )
+    assert [p["backend"] for p in kept] == [PROVIDER]
+
+
+def test_manifest_and_fleet_disable_nonstream_via_stream() -> None:
+    doc = _manifest()
+    assert doc["params"]["nonstream_via_stream"] is False
+    fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
+    params = fleet["backends"][PROVIDER]["params"]
+    assert params["nonstream_via_stream"] is False

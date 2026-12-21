@@ -56,3 +56,4 @@ params:
   effort_map:
     'off': {reasoning_effort: none}
   adaptive_whitelist: [reasoning_effort]
+  nonstream_via_stream: false

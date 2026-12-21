@@ -240,6 +240,7 @@ class ParamsConfig:
     tool_emulation: bool = True
     cache_control_strategy: Optional[str] = None
     input_includes_cache: Optional[bool] = None
+    nonstream_via_stream: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -792,6 +793,7 @@ def _parse_params(raw: Any, defaults: Defaults, env: Mapping[str, str], err: _Er
     strip = _str_list(raw.get("strip_always", []))
     tools = raw.get("tool_emulation", defaults.tool_emulation)
     inc_cache = raw.get("input_includes_cache")
+    via_stream = raw.get("nonstream_via_stream")
     if (
         field_name not in EFFORT_FIELDS
         or not isinstance(effort_map, dict)
@@ -799,6 +801,7 @@ def _parse_params(raw: Any, defaults: Defaults, env: Mapping[str, str], err: _Er
         or not isinstance(tools, bool)
         or (strategy := raw.get("cache_control_strategy")) not in (None, "anthropic_ephemeral")
         or (inc_cache is not None and not isinstance(inc_cache, bool))
+        or (via_stream is not None and not isinstance(via_stream, bool))
     ):
         err.add("provider_manifest_invalid")
         return base
@@ -806,7 +809,7 @@ def _parse_params(raw: Any, defaults: Defaults, env: Mapping[str, str], err: _Er
         err.add("provider_params_whitelist_invalid")
         return base
     return ParamsConfig(
-        field_name, dict(effort_map), whitelist, strip, tools, strategy, inc_cache
+        field_name, dict(effort_map), whitelist, strip, tools, strategy, inc_cache, via_stream
     )
 
 

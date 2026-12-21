@@ -1425,7 +1425,8 @@
         "adaptive_whitelist": [
           "reasoning_effort"
         ],
-        "strip_always": []
+        "strip_always": [],
+        "nonstream_via_stream": false
       }
     },
     "qoder-acp": {

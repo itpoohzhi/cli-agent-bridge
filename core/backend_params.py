@@ -20,6 +20,7 @@ BACKEND_PARAMS_KEYS = frozenset(
         "strip_always",
         "cache_control_strategy",
         "input_includes_cache",
+        "nonstream_via_stream",
     }
 )
 _EFFORT_FIELDS = ("reasoning_effort", "effort", "none")
@@ -70,6 +71,10 @@ def validate_backend_params(params: Any) -> str:
             params.get("input_includes_cache") is None
             or isinstance(params.get("input_includes_cache"), bool)
         )
+        and (
+            params.get("nonstream_via_stream") is None
+            or isinstance(params.get("nonstream_via_stream"), bool)
+        )
     )
     return "" if valid else BACKEND_PARAMS_INVALID
 
@@ -82,6 +87,7 @@ def _is_default(params: Any) -> bool:
         and not params.strip_always
         and getattr(params, "cache_control_strategy", None) is None
         and getattr(params, "input_includes_cache", None) is None
+        and getattr(params, "nonstream_via_stream", None) is None
     )
 
 
@@ -102,6 +108,9 @@ def extract_backend_params(manifest: Any) -> dict[str, Any]:
     inc_cache = getattr(params, "input_includes_cache", None)
     if inc_cache is not None:
         out["input_includes_cache"] = inc_cache
+    via_stream = getattr(params, "nonstream_via_stream", None)
+    if via_stream is not None:
+        out["nonstream_via_stream"] = via_stream
     return {"params": out}
 
 
@@ -120,6 +129,9 @@ def serialize_sidecar_params(params: Any) -> dict[str, Any]:
     inc_cache = getattr(params, "input_includes_cache", None)
     if inc_cache is not None:
         out["input_includes_cache"] = inc_cache
+    via_stream = getattr(params, "nonstream_via_stream", None)
+    if via_stream is not None:
+        out["nonstream_via_stream"] = via_stream
     return out
 
 
