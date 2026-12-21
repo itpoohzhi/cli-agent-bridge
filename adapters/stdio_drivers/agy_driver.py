@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 from collections.abc import Mapping
 from dataclasses import asdict, replace
@@ -38,12 +39,26 @@ __all__ = [
 
 _Dict = dict[str, object]
 _Map = Mapping[str, object]
+_LOG = logging.getLogger(__name__)
 _INTERNAL_CTX_KEYS = frozenset({"turn_sandbox", "cwd", "review_profile"})
 _REASONING_KEYS = ("reasoning", "thinking", "thought", "reasoning_content")
 _EVENT_KEYS = ("type", "event")
 _THINK_TYPES = ("thinking", "reasoning")
 _THINK_KEYS = ("thinking", "reasoning", "text")
 _TOOL_TYPES = ("tool_use", "tool_call")
+# step_type, чей текст — заведомо сервисный (протокол agy): маршрутизация в reasoning
+# не требует журналирования. Незнакомый тип с текстом — возможный дрейф протокола
+# (например, новое поле финального ответа): текст уйдёт в reasoning, факт фиксируется
+# предупреждением (инцидент dsh-agy-content-leak, раунды Совета R1/R2).
+_SERVICE_STEP_KINDS = frozenset({
+    "tool", "tool_use", "tool_call",
+    "reasoning", "thinking", "thought",
+    "todo", "skill", "plan",
+})
+# Tool-шаги: преамбула приходит полем text_delta; ключи text/content у tool-шагов
+# не извлекаются — в них лежат сырые payload результатов инструментов, а не
+# сервисный текст (раунд Совета R2).
+_TOOL_STEP_KINDS = frozenset({"tool", "tool_use", "tool_call"})
 # Ключи таймаутов разделены: явный print-timeout vs бюджеты (progress/idle/total/safety).
 _PRINT_TIMEOUT_KEYS = ("print_timeout", "print_timeout_s")
 _BUDGET_TIMEOUT_KEYS = (
@@ -61,6 +76,9 @@ class AgyStreamJsonDriver(StreamJsonDriver):
 
     def __init__(self, config: AgyResidentConfig | None = None) -> None:
         self._config: AgyResidentConfig = config or AgyResidentConfig()
+        # Реестр дрейфа протокола (раунд Совета R2): счётчик повторов текста
+        # незнакомых step_type по kind; WARNING — один раз на уникальный kind.
+        self._step_text_drift: dict[str, int] = {}
 
     @property
     def config(self) -> AgyResidentConfig:
@@ -200,15 +218,44 @@ class AgyStreamJsonDriver(StreamJsonDriver):
     def _step_fields(
         self, kind: str, step: _Dict, calls: list[_Dict]
     ) -> tuple[str, str, list[_Dict]]:
+        """Разметка полей шага: user-facing только `agent_response` (протокол agy 1.3.1).
+
+        Прочие step_type (tool/todo/skill/plan/…) — сервисные кадры агента: их текст,
+        включая преамбулы tool-шагов, уходит в reasoning-лейн, а не в content
+        (инвариант L2 «Изоляция блока мышления», инцидент dsh-agy-content-leak).
+        У tool-шагов извлекается только text_delta (преамбула): ключи text/content
+        несут сырые payload результатов, fallback `_REASONING_KEYS` для tool-шагов
+        отключён. У agent_response reasoning извлекается как прежде (fallback на
+        общем уровне — раунд Совета R3, дефект потери мышления). Текст незнакомого
+        step_type — возможный дрейф протокола: маршрутизация в reasoning остаётся
+        fail-closed, факт журналируется (дедуп по kind).
+        """
         fs, text, think = self._first_str, "", ""
         if kind == "agent_response":
             text = fs(step, ("text_delta", "text", "content", "delta"))
-        elif kind in ("tool", "tool_use", "tool_call") and not calls:
-            calls = [dict(step)]
-        elif kind in ("reasoning", "thinking", "thought"):
+            think = fs(step, _REASONING_KEYS)
+        elif kind in _TOOL_STEP_KINDS:
+            if not calls:
+                calls = [dict(step)]
+            think = fs(step, ("text_delta",))
+        else:
             think = fs(step, ("text_delta", "text", "content"))
-        think = think or fs(step, _REASONING_KEYS)
-        return text or ("" if calls else fs(step, ("text_delta",))), think, calls
+            think = think or fs(step, _REASONING_KEYS)
+        if kind != "agent_response" and think and kind not in _SERVICE_STEP_KINDS:
+            self._note_step_text_drift(kind)
+        return text, think, calls
+
+    def _note_step_text_drift(self, kind: str) -> None:
+        """Зафиксировать дрейф протокола: текст незнакомого step_type ушел в reasoning.
+
+        WARNING пишется один раз на уникальный kind (дедуп против спама
+        progressive-дельт); повторы считаются по kind в реестре экземпляра.
+        Реестр растёт только со словарём протокола — без TTL и числовых лимитов.
+        """
+        counts = self._step_text_drift
+        counts[kind] = counts.get(kind, 0) + 1
+        if counts[kind] == 1:
+            _LOG.warning("agy_step_text_routed_to_reasoning kind=%r", kind)
 
     def _generic_parts(self, payload: _Dict) -> tuple[str, str, list[_Dict]]:
         text = self._extract_string(payload, ("content", "delta", "text", "response"))
