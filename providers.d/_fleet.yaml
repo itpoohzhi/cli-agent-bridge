@@ -52,6 +52,10 @@ aliases:
   deepseek-v4.1-flash-speed-high: {backend_id: deepseek-v4.1-flash-speed, backend: neuralwatt-speed, effort: high}
   deepseek-v4.1-flash-speed-xhigh: {backend_id: deepseek-v4.1-flash-speed, backend: neuralwatt-speed, effort: xhigh}
   deepseek-v4.1-flash-speed-max: {backend_id: deepseek-v4.1-flash-speed, backend: neuralwatt-speed, effort: max}
+  deepseek-v4.1-flash-1214-off: {backend_id: deepseek-v4.1-flash-1214, backend: openkodo, effort: 'off'}
+  deepseek-v4.1-flash-1214-low: {backend_id: deepseek-v4.1-flash-1214, backend: openkodo, effort: low}
+  deepseek-v4.1-flash-1214-high: {backend_id: deepseek-v4.1-flash-1214, backend: openkodo, effort: high}
+  deepseek-v4.1-flash-1214-max: {backend_id: deepseek-v4.1-flash-1214, backend: openkodo, effort: max}
   glm-5.3-flex-low: {backend_id: glm-5.3-flex, backend: neuralwatt-flex, effort: low}
   glm-5.3-flex-high: {backend_id: glm-5.3-flex, backend: neuralwatt-flex, effort: high}
   glm-5.3-flex-max: {backend_id: glm-5.3-flex, backend: neuralwatt-flex, effort: max}

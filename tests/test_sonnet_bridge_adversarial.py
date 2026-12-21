@@ -166,7 +166,7 @@ def test_fleet_delta_only_allowed_additions() -> None:
     # Later provider/catalogue waves are intentional. Freeze their measured state;
     # any subsequent edit still needs explicit review of this exact snapshot.
     raw = (ROOT / "fleet.json").read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == "fd982b9bcfa8a33b4c9fa9cd7465a188b8b39008b9e0861c6feb3788b582f5c7"
+    assert hashlib.sha256(raw).hexdigest() == "69fc62b925a4168722cb3ee313f0381122b844deaeaab551e024fa0d0cf8f7f9"
     cur = json.loads(raw)
     assert cur["backends"][BRIDGE]["kind"] == "passthrough"
     models = {m["id"]: m for m in cur["models"]}

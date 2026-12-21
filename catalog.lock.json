@@ -1,11 +1,11 @@
 {
-  "compiled_at": "2026-12-20T00:00:00+0300",
+  "compiled_at": "2026-12-21T00:00:00Z",
   "compiler_version": 1,
-  "fleet_sha256": "21d6911172befcaaa6d8d0953407afae673358d8bc95aa4a2e45ab60c2b993d8",
+  "fleet_sha256": "67dc9930422b583f51873fef194807dce4de5363801b86755cb3d81ce9697aac",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
-      "_fleet.yaml": "7676a6ce9eeda942503a847f441a15bed9b6650720b4b095efe8f58e423d5cea",
+      "_fleet.yaml": "abae2dff67e1c5729f3c6eca0bb19466e6e56de3a155f19f778d807ecc11f803",
       "agy.yaml": "71ebd923e036abe9f1824cfa3d8ad7069a264c1158afe8dafc1d5009d1cd975d",
       "claude-p.yaml": "2750b4b51e153a3d87049a08299388a48f781da630096cd08a5b1219e4d0164a",
       "cloudru.yaml": "81fc64c0f71362d4ccb08a453e59e8b9ebe0d5880226958e2b936f7e85ec6ab5",
@@ -33,10 +33,11 @@
       "opencode-resident.yaml": "8453a5d1911744e0b15096215fc3dbf9d9415f33d1b948a6d0672e24c29295c7",
       "opencode-zen-muse.yaml": "52531c95fddaca92bebcba28558365315504c76f4a016b78f9a7e8153f9fa4ff",
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
+      "openkodo.yaml": "f750eb09bfbd34dd071a43004d3c736a4e82628b1930369995e669abbe57492a",
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "caad7b2a43299ae9ea8e7285792e1c8c9164c0f976d94414f9ae790a41429040"
+    "manifests_sha256": "891824fc7246166f866a73fad80f436ea5699fd6880085ad048072313eaa61c7"
   },
   "models": {
     "beam-free": {
@@ -149,6 +150,18 @@
       "provider": "opencode-go",
       "quorum_eligible": false,
       "quota_group": "opencode-go",
+      "status": "quarantine"
+    },
+    "deepseek-v4.1-flash-1214": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "DeepSeek",
+      "family_source": "exact_map",
+      "history": [],
+      "in_fleet": true,
+      "provider": "openkodo",
+      "quorum_eligible": false,
+      "quota_group": "openkodo",
       "status": "quarantine"
     },
     "deepseek-v4.1-flash-flex": {
@@ -1510,6 +1523,36 @@
       "kind": "passthrough",
       "max_concurrent": 128,
       "quota_group": "opencode-zen",
+      "timeout_s": 600
+    },
+    "openkodo": {
+      "allow_base_url": [
+        {
+          "host": "127.0.0.1",
+          "path_prefix": "/openkodo",
+          "port": 10830,
+          "scheme": "http"
+        }
+      ],
+      "bridge": true,
+      "direct": {
+        "http": {
+          "api_key_ref": {
+            "fallback_file": "~/.config/opencode/openkodo.key"
+          },
+          "base_url": "http://127.0.0.1:10830/openkodo/v1",
+          "path": "/chat/completions",
+          "response": {
+            "field": "choices[0].message.content"
+          },
+          "stream": true
+        },
+        "type": "http"
+      },
+      "enabled": true,
+      "kind": "passthrough",
+      "max_concurrent": 8,
+      "quota_group": "openkodo",
       "timeout_s": 600
     },
     "qoder-acp": {
