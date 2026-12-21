@@ -16,8 +16,10 @@ from core import passthrough_effort_map as _pem
 from core import param_adapter
 from core.anthropic_cache_control import (
     STRATEGY_ANTHROPIC_EPHEMERAL,
+    STRATEGY_STRIP_CLIENT,
     inject_anthropic_cache_control,
     is_anthropic_cache_control_enabled,
+    strip_cache_control,
 )
 from core.backend_params import validate_backend_params
 from core.logical_effort import EFFORT_KEYS, LOGICAL_OFF, canonicalize_logical_effort, is_thinking_disabled
@@ -114,7 +116,10 @@ def _maybe_translate_off(
 
 
 def _apply_cache_control(out: dict[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
-    if params.get("cache_control_strategy") != STRATEGY_ANTHROPIC_EPHEMERAL:
+    strategy = params.get("cache_control_strategy")
+    if strategy == STRATEGY_STRIP_CLIENT:
+        return strip_cache_control(out)
+    if strategy != STRATEGY_ANTHROPIC_EPHEMERAL:
         return out
     return inject_anthropic_cache_control(out) if is_anthropic_cache_control_enabled() else out
 

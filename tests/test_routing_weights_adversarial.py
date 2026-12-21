@@ -141,7 +141,9 @@ def test_real_fleet_hot_path_distribution_and_zero_reserve(monkeypatch: pytest.M
     eff_zero = rwr.effective_model_routing("claude-haiku-5-5", haiku)
     assert eff_zero is not None
     eff_haiku_zero = {**haiku, "routing": eff_zero}
-    assert {tuple(route_order("claude-haiku-5-5", eff_haiku_zero, f"zero-{i}")) for i in range(50)} == {("opencode-go-claude",)}
+    assert {tuple(route_order("claude-haiku-5-5", eff_haiku_zero, f"zero-{i}")) for i in range(50)} == {
+        ("opencode-go-claude", "openkodo")
+    }
 
 
 def test_real_fleet_model_override_beats_provider_without_bleed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

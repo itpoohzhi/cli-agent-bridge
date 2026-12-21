@@ -59,16 +59,39 @@ def test_new_1214_model_is_primary_with_supported_efforts() -> None:
     assert model["max_tokens"] == 65536
 
 
-def test_only_1214_is_served() -> None:
+def test_served_models_are_1214_and_haiku() -> None:
     doc = _manifest()
-    assert doc["discovery"]["static"] == ["deepseek-v4.1-flash-1214"]
-    assert set(doc["models_overrides"]) == {"deepseek-v4.1-flash-1214"}
-    assert set(doc["family_rule"]["exact_map"]) == {"deepseek-v4.1-flash-1214"}
+    assert doc["discovery"]["static"] == ["deepseek-v4.1-flash-1214", "claude-haiku-5-5"]
+    assert set(doc["models_overrides"]) == {"deepseek-v4.1-flash-1214", "claude-haiku-5-5"}
+    assert set(doc["family_rule"]["exact_map"]) == {"deepseek-v4.1-flash-1214", "claude-haiku-5-5"}
 
 
-def test_family_mapping_is_deepseek() -> None:
+def test_family_mapping_is_deepseek_and_anthropic() -> None:
     assert _manifest()["family_rule"]["exact_map"] == {
         "deepseek-v4.1-flash-1214": "DeepSeek",
+        "claude-haiku-5-5": "Anthropic",
+    }
+
+
+def test_haiku_is_reserve_route_with_openkodo_caps() -> None:
+    model = _manifest()["models_overrides"]["claude-haiku-5-5"]
+    assert model["route_weight"] == 0
+    assert model["efforts"] == ["off", "low", "medium", "high"]
+    assert model["default_effort"] == "low"
+    assert model["context_window"] == 1000000
+    assert model["max_tokens"] == 64000
+    assert model["input"] == ["text"]
+
+
+def test_fleet_haiku_routes_include_openkodo_reserve() -> None:
+    routes = {
+        r["backend"]: (r["weight"], r["priority"], r["max_tokens"])
+        for r in _model(_fleet(), "claude-haiku-5-5")["routing"]["routes"]
+    }
+    assert routes == {
+        "claude-p": (100, 10, 128000),
+        "opencode-go-claude": (0, 15, 128000),
+        "openkodo": (0, 20, 64000),
     }
 
 
@@ -138,6 +161,12 @@ def test_manifest_and_fleet_disable_nonstream_via_stream() -> None:
     fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
     params = fleet["backends"][PROVIDER]["params"]
     assert params["nonstream_via_stream"] is False
+
+
+def test_manifest_and_fleet_strip_client_cache_control() -> None:
+    assert _manifest()["params"]["cache_control_strategy"] == "strip_client"
+    params = _fleet()["backends"][PROVIDER]["params"]
+    assert params["cache_control_strategy"] == "strip_client"
 
 
 def test_backend_via_stream_disabled_matrix() -> None:

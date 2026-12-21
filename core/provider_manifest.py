@@ -799,7 +799,7 @@ def _parse_params(raw: Any, defaults: Defaults, env: Mapping[str, str], err: _Er
         or not isinstance(effort_map, dict)
         or strip is None
         or not isinstance(tools, bool)
-        or (strategy := raw.get("cache_control_strategy")) not in (None, "anthropic_ephemeral")
+        or (strategy := raw.get("cache_control_strategy")) not in (None, "anthropic_ephemeral", "strip_client")
         or (inc_cache is not None and not isinstance(inc_cache, bool))
         or (via_stream is not None and not isinstance(via_stream, bool))
     ):

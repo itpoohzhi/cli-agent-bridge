@@ -25,7 +25,7 @@ BACKEND_PARAMS_KEYS = frozenset(
 )
 _EFFORT_FIELDS = ("reasoning_effort", "effort", "none")
 _DEFAULT_EFFORT_FIELD = "reasoning_effort"
-_CACHE_STRATEGIES = (None, "anthropic_ephemeral")
+_CACHE_STRATEGIES = (None, "anthropic_ephemeral", "strip_client")
 
 
 def _str_list(value: Any) -> bool:
