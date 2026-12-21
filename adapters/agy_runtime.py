@@ -22,6 +22,10 @@ from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from core.backend_adapter import (
     BackendProtocolError, BackendUnavailable, StreamSink, TurnContext, TurnResult, Usage,
 )
+from core.context_overflow_wire import OVERFLOW_ERROR_CODE, OVERFLOW_HTTP_STATUS, OVERFLOW_MESSAGE_PREFIX
+from core.lossless_chunker import ChunkLimitExceededError
+from core.lossless_turn_delivery import AckAction, SyntheticAckGate, TurnFramePlan, build_cold_turn_frames
+from core.resident_identity import ResidentRequestError
 
 __all__ = ("AgyTurnPolicy", "AgyRuntime")
 
@@ -132,14 +136,17 @@ class AgyRuntime:
         process: subprocess.Popen[bytes] | None = None
         try:
             img_dir = self._stage_images(ctx, turn_id, snap)
+            prompt = ctx.prompt
+            if img_dir is not None:
+                prompt += "\n\n" + "\n".join(str(p) for p in sorted(img_dir.iterdir()))
+            plan = self._build_delivery_plan(prompt, ctx, snap)
             process = self._spawn_fn(
                 self.build_command(ctx, snap), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, env=self.prepare_child_env(os.environ, ctx.fwd_env),
                 cwd=ctx.cwd or None, start_new_session=True,
             )
             self._state.supervisor_lossless.supervisor_pgids.add(process.pid)
-            self._send_prompt(process, ctx, img_dir)
-            return self._consume(process, (ctx, sse_writer), snap)
+            return self._deliver_framed(process, (ctx, sse_writer), snap, plan)
         except OSError as exc:
             raise BackendUnavailable("agy_spawn_or_io_failed") from exc
         finally:
@@ -150,17 +157,72 @@ class AgyRuntime:
                 self.cleanup_staged_images(img_dir)
                 self._state.admission.release_turn(turn_id)
 
-    def _send_prompt(
-        self, process: subprocess.Popen[bytes], ctx: TurnContext, img_dir: Path | None,
-    ) -> None:
-        """Отправляет один NDJSON-ход и закрывает вход одноразового процесса."""
+    def _build_delivery_plan(
+        self, prompt: str, ctx: TurnContext, snap: AgyConfigSnapshot,
+    ) -> TurnFramePlan:
+        """Строит план кадров ДО спавна: переполнение даёт 413 без лишнего процесса."""
+        try:
+            return build_cold_turn_frames(
+                prompt,
+                single_frame_encoder=AgyStreamJsonDriver(snap.resident).encode_turn,
+                limits=snap.lossless,
+                framing_enabled=snap.chunk_framing_enabled,
+                tool_emulation=ctx.emulate_tools,
+            )
+        except ChunkLimitExceededError as exc:
+            raise ResidentRequestError(
+                http_status=OVERFLOW_HTTP_STATUS, code=OVERFLOW_ERROR_CODE,
+                message=(
+                    f"{OVERFLOW_MESSAGE_PREFIX}: resident prompt exceeds "
+                    f"lossless max_chunks ({exc.max_chunks}) capacity"
+                ),
+            ) from exc
+
+    def _deliver_framed(
+        self, process: subprocess.Popen[bytes], delivery: tuple[TurnContext, StreamSink | None],
+        snap: AgyConfigSnapshot, plan: TurnFramePlan,
+    ) -> TurnResult:
+        """Пишет кадры по одному, дожидаясь ACK каждого synthetic-кадра.
+
+        Interleaved-доставка исключает pipe-дедлок: следующий кадр не пишется,
+        пока не прочитано подтверждение предыдущего, поэтому stdout CLI
+        дренируется непрерывно и не может переполнить буфер пайпа.
+        """
         if process.stdin is None:
             raise BackendProtocolError("agy_missing_stdin")
-        prompt = ctx.prompt
-        if img_dir is not None:
-            prompt += "\n\n" + "\n".join(str(p) for p in sorted(img_dir.iterdir()))
-        _ = process.stdin.write(AgyStreamJsonDriver().encode_turn(prompt))
-        process.stdin.close()
+        driver = AgyStreamJsonDriver(snap.resident)
+        gate = SyntheticAckGate(plan.synthetic_count)
+        lines = self._lines(process, snap)
+        for index, frame in enumerate(plan.frames):
+            _ = process.stdin.write(frame)
+            process.stdin.flush()
+            if index + 1 == plan.chunk_count:
+                process.stdin.close()
+            elif plan.synthetic_count:
+                gate = self._await_ack(lines, gate, driver)
+        return self._consume(delivery, snap, gate, lines, driver)
+
+    def _await_ack(
+        self, lines: Iterator[str], gate: SyntheticAckGate, driver: AgyStreamJsonDriver,
+    ) -> SyntheticAckGate:
+        """Поглощает события фазы ACK до подтверждения одного synthetic-кадра.
+
+        EOF или ошибка до ACK — протокольный отказ хода (fail-closed): финальный
+        результат никогда не выдаётся молча проглоченным как чужое ACK.
+        """
+        for line in lines:
+            chunk = driver.decode_line(line)
+            if chunk is None:
+                continue
+            action = gate.feed(chunk.is_terminal, chunk.error is not None)
+            if action is AckAction.SUPPRESS_DELTA:
+                continue
+            if action is AckAction.ACK_ERROR:
+                raise BackendProtocolError("agy_stream_error")
+            if action is AckAction.ACK_CONSUMED:
+                return gate.consume_ack()
+            raise BackendProtocolError("agy_ack_phase_unexpected_event")
+        raise BackendProtocolError("agy_ack_phase_eof")
 
     def _lines(
         self, process: subprocess.Popen[bytes], snap: AgyConfigSnapshot,
@@ -192,18 +254,25 @@ class AgyRuntime:
                 yield text
 
     def _consume(
-        self, process: subprocess.Popen[bytes], delivery: tuple[TurnContext, StreamSink | None],
-        snap: AgyConfigSnapshot,
+        self, delivery: tuple[TurnContext, StreamSink | None], snap: AgyConfigSnapshot,
+        gate: SyntheticAckGate, lines: Iterator[str], driver: AgyStreamJsonDriver,
     ) -> TurnResult:
         """Переводит нормализованные кадры драйвера в контракт результата."""
         ctx, writer = delivery
-        driver = AgyStreamJsonDriver(snap.resident)
         texts: list[str] = []
         thoughts: list[str] = []
         usage, calls = Usage(), 0
-        for line in self._lines(process, snap):
+        for line in lines:
             chunk = driver.decode_line(line)
             if chunk is None:
+                continue
+            if gate.feed(chunk.is_terminal, chunk.error is not None) is not AckAction.SURFACE:
+                raise BackendProtocolError("agy_ack_gate_not_exhausted")
+            action = gate.feed(chunk.is_terminal, chunk.error is not None)
+            if action is AckAction.SUPPRESS_DELTA:
+                continue
+            if action is AckAction.ACK_CONSUMED:
+                gate = gate.consume_ack()
                 continue
             if chunk.error:
                 raise BackendProtocolError("agy_stream_error")
