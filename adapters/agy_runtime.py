@@ -22,10 +22,9 @@ from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from core.backend_adapter import (
     BackendProtocolError, BackendUnavailable, StreamSink, TurnContext, TurnResult, Usage,
 )
-from core.context_overflow_wire import OVERFLOW_ERROR_CODE, OVERFLOW_HTTP_STATUS, OVERFLOW_MESSAGE_PREFIX
+from core.context_overflow_wire import build_context_overflow_request_error
 from core.lossless_chunker import ChunkLimitExceededError
 from core.lossless_turn_delivery import AckAction, SyntheticAckGate, TurnFramePlan, build_cold_turn_frames
-from core.resident_identity import ResidentRequestError
 
 __all__ = ("AgyTurnPolicy", "AgyRuntime")
 
@@ -170,12 +169,14 @@ class AgyRuntime:
                 tool_emulation=ctx.emulate_tools,
             )
         except ChunkLimitExceededError as exc:
-            raise ResidentRequestError(
-                http_status=OVERFLOW_HTTP_STATUS, code=OVERFLOW_ERROR_CODE,
-                message=(
-                    f"{OVERFLOW_MESSAGE_PREFIX}: resident prompt exceeds "
-                    f"lossless max_chunks ({exc.max_chunks}) capacity"
+            # RATCHET-CTX-OVERFLOW-001: единственный эмиттер фасада, без текста промпта.
+            raise build_context_overflow_request_error(
+                detail=(
+                    f"resident prompt exceeds lossless max_chunks "
+                    f"({exc.max_chunks}) capacity"
                 ),
+                prompt_raw=prompt.encode("utf-8"),
+                reason="lossless_max_chunks_exceeded",
             ) from exc
 
     def _deliver_framed(
@@ -257,7 +258,13 @@ class AgyRuntime:
         self, delivery: tuple[TurnContext, StreamSink | None], snap: AgyConfigSnapshot,
         gate: SyntheticAckGate, lines: Iterator[str], driver: AgyStreamJsonDriver,
     ) -> TurnResult:
-        """Переводит нормализованные кадры драйвера в контракт результата."""
+        """Переводит нормализованные кадры драйвера в контракт результата.
+
+        Терминальная фаза: гейт обязан быть исчерпан (0 pending ACK), любой
+        терминал без него — протокольный отказ; EOF до терминала — отказ.
+        """
+        if gate.pending_acks > 0:
+            raise BackendProtocolError("agy_ack_gate_not_exhausted")
         ctx, writer = delivery
         texts: list[str] = []
         thoughts: list[str] = []
@@ -265,14 +272,6 @@ class AgyRuntime:
         for line in lines:
             chunk = driver.decode_line(line)
             if chunk is None:
-                continue
-            if gate.feed(chunk.is_terminal, chunk.error is not None) is not AckAction.SURFACE:
-                raise BackendProtocolError("agy_ack_gate_not_exhausted")
-            action = gate.feed(chunk.is_terminal, chunk.error is not None)
-            if action is AckAction.SUPPRESS_DELTA:
-                continue
-            if action is AckAction.ACK_CONSUMED:
-                gate = gate.consume_ack()
                 continue
             if chunk.error:
                 raise BackendProtocolError("agy_stream_error")

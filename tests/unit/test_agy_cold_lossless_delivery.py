@@ -5,8 +5,8 @@
 возврат чанковой доставки (`core/lossless_*`) в cold-лейн хаба.
 """
 
-# Private seam `_send_prompt` — намерительная цель теста (прецедент
-# tests/unit/test_agy_chunk_delivery.py).
+# Private seams `_build_delivery_plan`/`_deliver_framed` — намерительные цели
+# теста (прецедент tests/unit/test_agy_chunk_delivery.py).
 # pyright: reportAny=false, reportPrivateUsage=false
 
 from __future__ import annotations
@@ -107,6 +107,34 @@ class _AckingPopen:
         index = len(self.stdin.frames) - 1
         line = _result_line(self.final_text) if index + 1 == self.total_frames else _result_line("ack")
         _ = os.write(self._write_fd, (line + "\n").encode("utf-8"))
+
+    def wait(self, timeout: float | None = None) -> int:
+        del timeout
+        return 0
+
+    def close_streams(self) -> None:
+        """Освобождает пайп двойника (runtime закрывает только свою сторону)."""
+        try:
+            os.close(self._write_fd)
+        except OSError:
+            pass
+        if self.stdout is not None:
+            try:
+                self.stdout.close()
+            except OSError:
+                pass
+
+
+class _SilentPopen:
+    """Живой CLI без ACK: stdout-пайп открыт, но данных нет (протокольный дедлок-тест)."""
+
+    def __init__(self) -> None:
+        self.stdin: _RecordingStdin = _RecordingStdin()
+        read_fd, write_fd = os.pipe()
+        self._write_fd: int = write_fd
+        self.stdout: IO[bytes] | None = os.fdopen(read_fd, "rb", buffering=0)
+        self.stderr: None = None
+        self.pid: int = 2**31 - 1
 
     def wait(self, timeout: float | None = None) -> int:
         del timeout
@@ -395,6 +423,47 @@ async def test_ack_phase_deltas_are_suppressed_not_delivered(tmp_path: Path) -> 
     assert result.text == "final-text"
     assert result.reasoning == ""
     assert events == [("content", "final-text")]
+
+
+async def test_silent_cli_in_ack_phase_times_out_fails_closed(tmp_path: Path) -> None:
+    """Живой молчащий CLI: ACK-фаза ограничена таймаутом `_lines`, ход fail-closed."""
+    prompt = _SECRET + "cold " * 20_000
+    assert _expected_chunks(prompt) == 2
+    # safety_cap (ext_max) клампит окно даже при дефолтном first_token: срок
+    # реакции ACK-фазы ограничен конфигурируемым таймаутом без новых литералов.
+    env = {"AGY_EXT_MAX_TIMEOUT_S": "0.5"}
+    state = AgyAdapterState("cold-lossless-test", tmp_path / "ns")
+    resolver = AgyConfigResolver(tmp_path, env=env)
+    proc = _SilentPopen()
+
+    def spawn_fn(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        del args, kwargs
+        return cast("subprocess.Popen[bytes]", cast("object", proc))
+
+    runtime = AgyRuntime(
+        state, resolver, spawn_fn=cast("Callable[..., subprocess.Popen[bytes]]", spawn_fn)
+    )
+    try:
+        with pytest.raises(BackendProtocolError, match="agy_stream_timeout"):
+            _ = runtime.execute_turn(_ctx(prompt), _sink([]))
+        # Финальный кадр не писется: процесс не сотрудничает; finally-cleanup
+        # закрывает pipe и освобождает слот (нет зависшего хода).
+        assert len(proc.stdin.frames) == 1
+        assert proc.stdin.closed
+    finally:
+        proc.close_streams()
+
+
+async def test_all_acks_then_eof_fails_closed_missing_terminal(tmp_path: Path) -> None:
+    """Полный ACK-цикл, затем EOF до терминала — отказ, а не пустой успех."""
+    prompt = _SECRET + "chunk " * 33_000
+    chunks = _expected_chunks(prompt)
+    assert chunks >= 2
+    runtime, _proc, _spawns = _make_runtime(
+        tmp_path, {}, [_result_line("ack")] * (chunks - 1)
+    )
+    with pytest.raises(BackendProtocolError, match="agy_missing_terminal"):
+        _ = runtime.execute_turn(_ctx(prompt), _sink([]))
 
 
 async def test_framing_off_kill_switch_delivers_plain_chunks(tmp_path: Path) -> None:
