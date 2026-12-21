@@ -59,6 +59,20 @@ def test_new_1214_model_is_primary_with_supported_efforts() -> None:
     assert model["max_tokens"] == 65536
 
 
+def test_1214_model_confirms_vision_passthrough() -> None:
+    """Vision подтверждён живой пробой через :10830/openkodo/v1 (PNG 32x32, HTTP 200, image_tokens=184)."""
+    model = _manifest()["models_overrides"]["deepseek-v4.1-flash-1214"]
+    assert model["input"] == ["text", "image"]
+    assert model["images"]["status"] == "confirmed"
+    assert model["images"]["method"] == "passthrough-image-url"
+    assert model["images"]["proof"]["formats"] == ["image/png"]
+    assert model["images"]["proof"]["verified_at"] == "2026-12-21"
+
+    fleet_model = _model(_fleet(), "deepseek-v4.1-flash-1214")
+    assert fleet_model["input"] == ["text", "image"]
+    assert fleet_model["images"]["status"] == "confirmed"
+
+
 def test_served_models_are_1214_and_haiku() -> None:
     doc = _manifest()
     assert doc["discovery"]["static"] == ["deepseek-v4.1-flash-1214", "claude-haiku-5-5"]
