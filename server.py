@@ -7574,6 +7574,7 @@ def main() -> None:
         raise SystemExit(1)
     _w2_seam.startup(FLEET_PATH, _flr.lock_path_for(FLEET_PATH), _PROVIDERS_DIR)  # до любого использования FLEET
     _flr.sync_loaded(sys.modules[__name__])  # автоперекомпиляция -> FLEET/MODEL_ID/BACKENDS = диск
+    ENGINE_RUNTIME.start()  # in-process адаптеры (AGY/Zen) по флагам профиля, атомарно с откатом
     _budget = _ByteBudget(int(FLEET["admission"]["max_inflight_body_bytes"]))
     try:
         WORKSPACE.mkdir(parents=True, exist_ok=True)
