@@ -138,3 +138,45 @@ def test_manifest_and_fleet_disable_nonstream_via_stream() -> None:
     fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
     params = fleet["backends"][PROVIDER]["params"]
     assert params["nonstream_via_stream"] is False
+
+
+def test_backend_via_stream_disabled_matrix() -> None:
+    from core.liveness_signals import _backend_via_stream_disabled
+
+    assert _backend_via_stream_disabled({"params": {"nonstream_via_stream": False}}) is True
+    assert _backend_via_stream_disabled({"params": {"nonstream_via_stream": True}}) is False
+    assert _backend_via_stream_disabled({"params": {}}) is False
+    assert _backend_via_stream_disabled({}) is False
+    assert _backend_via_stream_disabled(None) is False
+    assert _backend_via_stream_disabled(["not", "a", "mapping"]) is False
+
+
+def test_internal_stream_requested_optout_overrides_flag(monkeypatch: Any) -> None:
+    from core.liveness_signals import internal_stream_requested
+
+    monkeypatch.setenv("BRIDGE_NONSTREAM_VIA_STREAM_ENABLED", "true")
+    path = "/v1/chat/completions"
+    request = {"messages": []}
+
+    assert internal_stream_requested(path, request, None) is True
+    assert internal_stream_requested(path, request, {"params": {"nonstream_via_stream": False}}) is False
+    assert internal_stream_requested(path, request, {"params": {"nonstream_via_stream": True}}) is True
+    assert internal_stream_requested(path, {"stream": True}, {"params": {"nonstream_via_stream": False}}) is False
+
+
+def test_serialize_sidecar_params_carries_nonstream_via_stream() -> None:
+    from types import SimpleNamespace
+
+    from core.backend_params import serialize_sidecar_params
+
+    base: dict[str, Any] = {
+        "effort_field": "reasoning_effort",
+        "effort_map": {},
+        "adaptive_whitelist": [],
+        "strip_always": [],
+        "tool_emulation": True,
+    }
+    with_opt = serialize_sidecar_params(SimpleNamespace(**base, nonstream_via_stream=False))
+    assert with_opt["nonstream_via_stream"] is False
+    without_opt = serialize_sidecar_params(SimpleNamespace(**base))
+    assert "nonstream_via_stream" not in without_opt
