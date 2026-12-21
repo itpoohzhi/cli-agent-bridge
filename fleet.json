@@ -1426,6 +1426,7 @@
           "reasoning_effort"
         ],
         "strip_always": [],
+        "cache_control_strategy": "strip_client",
         "nonstream_via_stream": false
       }
     },
@@ -2121,6 +2122,16 @@
             "input": [
               "text",
               "image"
+            ]
+          },
+          {
+            "route_id": "openkodo",
+            "backend": "openkodo",
+            "weight": 0,
+            "priority": 20,
+            "max_tokens": 64000,
+            "input": [
+              "text"
             ]
           }
         ]

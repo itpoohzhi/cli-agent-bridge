@@ -190,6 +190,7 @@ def test_flag_on_without_strategy_untouched(monkeypatch: pytest.MonkeyPatch) -> 
 def test_validate_backend_params_strategy() -> None:
     assert validate_backend_params({"cache_control_strategy": None}) == ""
     assert validate_backend_params({"cache_control_strategy": "anthropic_ephemeral"}) == ""
+    assert validate_backend_params({"cache_control_strategy": "strip_client"}) == ""
     assert validate_backend_params({"cache_control_strategy": "bogus"}) == BACKEND_PARAMS_INVALID
     assert validate_backend_params({"cache_control_strategy": 5}) == BACKEND_PARAMS_INVALID
 
@@ -213,6 +214,106 @@ def test_serialize_sidecar_params() -> None:
     assert "cache_control_strategy" not in base
     with_strategy = serialize_sidecar_params(ParamsConfig(cache_control_strategy="anthropic_ephemeral"))
     assert with_strategy["cache_control_strategy"] == "anthropic_ephemeral"
+
+
+# ---- cache_control_strategy: strip_client ---------------------------------------------
+
+
+def test_strip_cache_control_removes_marks_without_mutation() -> None:
+    from core.anthropic_cache_control import strip_cache_control
+
+    payload = {
+        "model": "claude-haiku-5-5",
+        "messages": [
+            {"role": "system", "content": [{"type": "text", "text": LONG, "cache_control": {"type": "ephemeral"}}]},
+            {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]},
+        ],
+        "tools": [{"type": "function", "function": {"name": "t"}, "cache_control": {"type": "ephemeral"}}],
+    }
+    before = copy.deepcopy(payload)
+    out = strip_cache_control(payload)
+    assert payload == before
+    assert _count_breakpoints(out) == 0
+    assert out["messages"][0]["content"][0]["text"] == LONG
+    assert out["tools"] == [{"type": "function", "function": {"name": "t"}}]
+
+
+def test_strip_cache_control_preserves_tool_schema_and_user_data() -> None:
+    from core.anthropic_cache_control import strip_cache_control
+
+    schema = {
+        "type": "object",
+        "properties": {"cache_control": {"type": "object", "properties": {"type": {"type": "string"}}}},
+        "required": ["cache_control"],
+    }
+    payload = {
+        "model": "claude-haiku-5-5",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu1",
+                        "cache_control": {"type": "ephemeral"},
+                        "content": [{"type": "text", "text": "ok", "cache_control": {"type": "ephemeral"}}],
+                    }
+                ],
+            },
+            {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]},
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "cache_control": {"type": "ephemeral"},
+                "function": {"name": "t", "parameters": schema},
+            }
+        ],
+    }
+    out = strip_cache_control(payload)
+    assert "cache_control" not in out["tools"][0]
+    assert "cache_control" not in out["messages"][0]["content"][0]
+    assert "cache_control" not in out["messages"][0]["content"][0]["content"][0]
+    assert "cache_control" not in out["messages"][1]["content"][0]
+    assert out["tools"][0]["function"]["parameters"] == schema
+    assert out["messages"][0]["content"][0]["content"][0] == {"type": "text", "text": "ok"}
+
+
+def test_strip_cache_control_preserves_nested_non_tool_result_data() -> None:
+    from core.anthropic_cache_control import strip_cache_control
+
+    payload = {
+        "model": "claude-haiku-5-5",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "custom",
+                        "content": [{"type": "record", "cache_control": "user-value"}],
+                    }
+                ],
+            }
+        ],
+    }
+    out = strip_cache_control(payload)
+    assert out["messages"][0]["content"][0]["content"][0] == {"type": "record", "cache_control": "user-value"}
+
+
+def test_strategy_strip_client_strips_marks_in_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(FLAG_ANTHROPIC_CACHE_CONTROL, "1")
+    route, body, adapter = _stubs({"cache_control_strategy": "strip_client"})
+    prepared = {
+        "model": "claude-haiku-5-5",
+        "messages": [
+            {"role": "system", "content": [{"type": "text", "text": LONG, "cache_control": {"type": "ephemeral"}}]},
+            {"role": "user", "content": "hi"},
+        ],
+    }
+    out = apply_passthrough_transforms(prepared, route, body, adapter)
+    assert _count_breakpoints(out) == 0
+    assert out["messages"][0]["content"][0]["text"] == LONG
+    assert _count_breakpoints(prepared) == 1
 
 
 # ---- манифест opencode-go-claude -------------------------------------------------------

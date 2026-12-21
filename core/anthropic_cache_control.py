@@ -26,6 +26,7 @@ FLAG_ANTHROPIC_CACHE_TOKEN_AWARE: Final[str] = "BRIDGE_ANTHROPIC_CACHE_TOKEN_AWA
 _FLAG: Final[DynamicFlagSource] = DynamicFlagSource(FLAG_ANTHROPIC_CACHE_CONTROL, default=False)
 _TOKEN_FLAG: Final[DynamicFlagSource] = DynamicFlagSource(FLAG_ANTHROPIC_CACHE_TOKEN_AWARE, default=False)
 STRATEGY_ANTHROPIC_EPHEMERAL = "anthropic_ephemeral"
+STRATEGY_STRIP_CLIENT = "strip_client"
 _SYSTEM_ROLES = ("system", "developer")
 _SCAN_KEYS = ("messages", "tools", "system")
 _Gate = Callable[[list[Any]], bool]
@@ -177,3 +178,41 @@ def inject_anthropic_cache_control(
     gate = _make_gate(payload.get("model"), threshold, token_aware)
     _mark_all(out["messages"], gate, budget, per_block_idempotent)
     return out
+
+
+def strip_cache_control(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Копия payload без клиентских меток `cache_control` в позициях маркеров кэша.
+
+    Метки снимаются с записей `tools[]`, блоков `system[]` и `messages[].content[]`
+    (включая вложенные блоки `tool_result.content[]`). Одноимённые ключи внутри схем
+    инструментов и пользовательских данных не тронуты.
+    """
+    out = copy.deepcopy(dict(payload))
+    _strip_block_marks(out.get("system"))
+    tools = out.get("tools")
+    if isinstance(tools, list):
+        for tool in tools:
+            if isinstance(tool, dict):
+                tool.pop("cache_control", None)
+    messages = out.get("messages")
+    if isinstance(messages, list):
+        for message in messages:
+            if isinstance(message, dict):
+                _strip_block_marks(message.get("content"))
+    return out
+
+
+def _strip_block_marks(blocks: Any) -> None:
+    if not isinstance(blocks, list):
+        return
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        block.pop("cache_control", None)
+        if block.get("type") != "tool_result":
+            continue
+        inner = block.get("content")
+        if isinstance(inner, list):
+            for item in inner:
+                if isinstance(item, dict) and isinstance(item.get("type"), str):
+                    item.pop("cache_control", None)

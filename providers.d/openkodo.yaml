@@ -1,7 +1,8 @@
 # Провайдер openkodo: OpenKodo (api.openkodo.ai, OpenAI-совместимый) через геороутер :10830/openkodo/v1.
 # Подписка пула ai-subscription-pool (вендор openkodo, аккаунт ok1; окна plan/5h/7d, usage /api/plugin/usage).
-# Обслуживает ТОЛЬКО новую deepseek-v4.1-flash-1214 (route_weight 100); резервные маршруты для
-# claude-haiku-5-5 / minimax-m4 / gpt-6.1-terra НЕ подключаются в этом PR: мультимаршрутные слоты
+# Обслуживает deepseek-v4.1-flash-1214 (route_weight 100) и резервный маршрут claude-haiku-5-5
+# (route_weight 0, priority 20; директива владельца 21.12.2026 «добавь опенкодо транспортом для Haiku»).
+# Резервные маршруты для minimax-m4 / gpt-6.1-terra НЕ подключаются: мультимаршрутные слоты
 # codex/claude-p/minimax требуют согласования route_id-контракта (codex-app-server-v2) — отдельная задача.
 # Квоты тарифа RPM/TPM провайдером не публикуются (/v1/rate_limits 404): max_concurrent=8 — консервативно,
 # по живому burst-замеру (10/10 параллельных 200 OK за 4 с; $RUN/raw/burst.json) и аналогу minimax-plan.
@@ -36,11 +37,12 @@ allow_base_url:
 limits: {max_concurrent: 8, quota_group: openkodo, timeout_s: 600}
 discovery:
   method: static
-  static: [deepseek-v4.1-flash-1214]
+  static: [deepseek-v4.1-flash-1214, claude-haiku-5-5]
 family_rule:
   type: exact_map
   exact_map:
     deepseek-v4.1-flash-1214: DeepSeek
+    claude-haiku-5-5: Anthropic
 models_overrides:
   deepseek-v4.1-flash-1214:
     route_weight: 100
@@ -51,7 +53,20 @@ models_overrides:
     max_tokens: 65536
     input: [text]
     images: {status: unverified}
+  claude-haiku-5-5:
+    route_weight: 0
+    name: Claude Haiku 5.5 (OpenKodo)
+    efforts: ['off', low, medium, high]
+    default_effort: low
+    context_window: 1000000
+    max_tokens: 64000
+    input: [text]
+    images: {status: unverified}
 params:
+  # OpenKodo игнорирует reasoning_effort none/off при блоках с cache_control (скрытые размышления
+  # съедают бюджет ответа; при малом max_tokens — пустой поток). Метки кэша снимаются: провайдер и
+  # так кэширует префикс сам (cached_tokens в зондах без меток), а без них off работает честно.
+  cache_control_strategy: strip_client
   effort_field: reasoning_effort
   effort_map:
     'off': {reasoning_effort: none}
