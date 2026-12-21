@@ -95,29 +95,25 @@ class EngineRuntime:
         if self.agy_factory is not None:
             return self.agy_factory()
         return cast(Callable[[], BackendAdapter], getattr(importlib.import_module("adapters.agy_adapter"), "AgyAdapter"))()
+    def _start_and_register(self, adapter: BackendAdapter) -> None:
+        try:
+            result = adapter.startup()
+            if not result.ok:
+                raise RuntimeError(result.reason)
+            self.registry.register(adapter)
+        except Exception:
+            adapter.shutdown()
+            raise
+
     def start(self) -> None:
         if isinstance(self.profile, HubProfile) and self.profile.agy_in_process_enabled and self.agy_adapter is None:
             adapter = self.resolve_in_process_agy_adapter()
             if adapter is not None:
-                try:
-                    result = adapter.startup()
-                    if not result.ok:
-                        raise RuntimeError(result.reason)
-                    self.registry.register(adapter)
-                except Exception:
-                    adapter.shutdown()
-                    raise
+                self._start_and_register(adapter)
                 self.agy_adapter = adapter
         if isinstance(self.profile, HubProfile) and self.profile.zen_in_process_enabled and self.zen_adapter is None:
             adapter = load_in_process_zen_adapter(self.zen_factory)
-            try:
-                result = adapter.startup()
-                if not result.ok:
-                    raise RuntimeError(result.reason)
-                self.registry.register(adapter)
-            except Exception:
-                adapter.shutdown()
-                raise
+            self._start_and_register(adapter)
             self.zen_adapter = adapter
     def close(self) -> None:
         try:
