@@ -93,6 +93,8 @@ class EngineRuntime:
     def resolve_in_process_agy_adapter(self) -> BackendAdapter | None:
         if not isinstance(self.profile, HubProfile) or not self.profile.agy_in_process_enabled:
             return None
+        if (existing := self.registry.get("agy")) is not None:  # fleet kind:agy уже зарегистрирован — адаптируем, второй не создаём
+            return existing
         if self.agy_factory is not None:
             return self.agy_factory()
         return cast(Callable[[], BackendAdapter], getattr(importlib.import_module("adapters.agy_adapter"), "AgyAdapter"))()
@@ -103,7 +105,7 @@ class EngineRuntime:
         zen = load_in_process_zen_adapter(self.zen_factory) if self.profile.zen_in_process_enabled and self.zen_adapter is None else None
         pending = [adapter for adapter in (agy, zen) if adapter is not None]
         start_all(pending)
-        register_all(self.registry, pending)
+        register_all(self.registry, [a for a in pending if self.registry.get(a.id) is not a])  # адаптированные уже в реестре; чужой id — fail-closed
         self.agy_adapter, self.zen_adapter = (agy or self.agy_adapter), (zen or self.zen_adapter)
     def close(self) -> None:
         try:

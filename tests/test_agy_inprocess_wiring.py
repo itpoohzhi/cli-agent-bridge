@@ -178,3 +178,29 @@ def test_partial_register_failure_deregisters_and_retry_succeeds() -> None:
     runtime.start()
     assert runtime.registry.get("agy") is agy
     assert runtime.agy_adapter is agy
+
+
+def test_start_adopts_fleet_registered_agy_adapter() -> None:
+    """Флот уже зарегистрировал бэкенд 'agy' (kind: agy): второй экземпляр не создаётся.
+
+    Живой дефект 37236fb3: resolve создавал дефолтный AgyAdapter() при зарегистрированном
+    fleet-экземпляре -> duplicate_backend_id:agy -> отказ загрузки хаба (crash-loop).
+    """
+    fleet_adapter = _FakeInProcessAdapter("agy")
+    registry = AdapterRegistry()
+    registry.register(fleet_adapter)
+    factory_calls: list[int] = []
+
+    def factory() -> BackendAdapter:
+        factory_calls.append(1)
+        return _FakeInProcessAdapter("agy")
+
+    runtime = EngineRuntime.for_hub(
+        registry, type("B", (), {"git_head_sha": "x", "boot_ts": "0"})(),
+        env={"BRIDGE_AGY_IN_PROCESS_ENABLED": "true"}, agy_factory=factory,
+    )
+    runtime.start()
+    assert factory_calls == []
+    assert fleet_adapter.started is True
+    assert registry.get("agy") is fleet_adapter
+    assert runtime.agy_adapter is fleet_adapter
