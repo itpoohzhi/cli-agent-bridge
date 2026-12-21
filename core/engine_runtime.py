@@ -64,6 +64,7 @@ class EngineRuntime:
     env: Mapping[str, str]
     agy_factory: Callable[[], BackendAdapter] | None = None
     zen_factory: Callable[[], BackendAdapter] | None = None
+    agy_adapter: BackendAdapter | None = field(default=None, init=False)
     zen_adapter: BackendAdapter | None = field(default=None, init=False)
     security_dropped_headers: int = field(default=0, init=False)
     _security_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
@@ -95,6 +96,18 @@ class EngineRuntime:
             return self.agy_factory()
         return cast(Callable[[], BackendAdapter], getattr(importlib.import_module("adapters.agy_adapter"), "AgyAdapter"))()
     def start(self) -> None:
+        if isinstance(self.profile, HubProfile) and self.profile.agy_in_process_enabled and self.agy_adapter is None:
+            adapter = self.resolve_in_process_agy_adapter()
+            if adapter is not None:
+                try:
+                    result = adapter.startup()
+                    if not result.ok:
+                        raise RuntimeError(result.reason)
+                    self.registry.register(adapter)
+                except Exception:
+                    adapter.shutdown()
+                    raise
+                self.agy_adapter = adapter
         if isinstance(self.profile, HubProfile) and self.profile.zen_in_process_enabled and self.zen_adapter is None:
             adapter = load_in_process_zen_adapter(self.zen_factory)
             try:
