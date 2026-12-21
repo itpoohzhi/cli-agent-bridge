@@ -217,7 +217,7 @@ class SseProgress:
         return chunk
 
 
-def _backend_via_stream_disabled(backend_config: Mapping[str, Any] | None) -> bool:
+def backend_via_stream_disabled(backend_config: Mapping[str, Any] | None) -> bool:
     """Per-provider opt-out: провайдер с дефектным SSE не гоняет non-stream через stream."""
     if not isinstance(backend_config, Mapping):
         return False
@@ -229,7 +229,7 @@ def internal_stream_requested(
     path: str, request: Mapping[str, Any], backend_config: Mapping[str, Any] | None = None
 ) -> bool:
     route_ok = path.split("?", 1)[0].endswith("/chat/completions")
-    if _backend_via_stream_disabled(backend_config):
+    if backend_via_stream_disabled(backend_config):
         return False
     return flag_enabled(FLAG_VIA_STREAM) and not request.get("stream") and route_ok
 

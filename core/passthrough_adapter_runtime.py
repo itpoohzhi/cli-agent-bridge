@@ -17,7 +17,7 @@ from typing import Any, Protocol, TypedDict, cast, final
 from core import defaults as D, passthrough_precommit
 from core.request_retry_transport import bind_scoped_deadline, raise_scoped_open_error, raise_scoped_refusal
 from core.backend_adapter import PreSendTransientError
-from core.liveness_signals import LivenessWindow, passthrough_window
+from core.liveness_signals import LivenessWindow, backend_via_stream_disabled, passthrough_window
 from core.nonstream_aggregator import internal_stream_body, request_deadlines
 from core.nonstream_resilience import nonstream_retry_headers_eligible
 from core.nonstream_usage import internal_usage_injected
@@ -135,8 +135,12 @@ class _RequestRuntime:
         self._stream_opt_key = (str(getattr(adapter, "id", "")), str(getattr(adapter, "_port", "")), model_scope_hash(exchange.request.get("model")), str(exchange.path))
         internal = internal_stream_body(exchange.path, exchange.request, raw, supports_stream_options=supports and not cache.is_rejected(self._stream_opt_key, time.monotonic()), backend_config=getattr(adapter, "config", None))
         self.internal = internal is not None
-        window = passthrough_window(adapter.limits, exchange.path, exchange.request, getattr(adapter, "config", None)) or exchange.window
+        backend_cfg = getattr(adapter, "config", None)
+        window = exchange.window
+        if exchange.window is not None and backend_via_stream_disabled(backend_cfg):
+            window = passthrough_window(adapter.limits, exchange.path, exchange.request, backend_cfg)
         if internal is not None:
+            window = window or passthrough_window(adapter.limits, exchange.path, exchange.request, backend_cfg)
             raw, self._stream_options_injected = internal, internal_usage_injected(raw, internal)
         else:
             enabled = flag_enabled("BRIDGE_PASSTHROUGH_STREAM_USAGE_ENABLED") if os.getenv("BRIDGE_PASSTHROUGH_STREAM_USAGE_ENABLED") is not None else D.BRIDGE_PASSTHROUGH_STREAM_USAGE_ENABLED

@@ -389,3 +389,61 @@ class TestInternalStreamFallback400:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class _WindowTag:
+    """Различимый маркер окна, переданного вызывающей стороной."""
+
+
+def _runtime_with(adapter: _FakeAdapter, window: object) -> _RequestRuntime:
+    raw = json.dumps({"model": "m", "messages": []}).encode()
+    request = PassthroughRequest(
+        path="/v1/chat/completions",
+        raw_body=raw,
+        request={"model": "m", "stream": True},
+        headers={},
+        sink=_FakeSink(),
+        window=window,  # type: ignore[arg-type]
+    )
+    return _RequestRuntime(
+        adapter,
+        request,
+        RuntimeOptions(
+            sliding_enabled=lambda: False,
+            deadlines_fn=lambda _limits, _internal: (30.0, 30.0),
+        ),
+    )
+
+
+def test_window_recomputed_for_via_stream_disabled_provider(monkeypatch) -> None:
+    recomputed = object()
+    monkeypatch.setattr(
+        "core.passthrough_adapter_runtime.passthrough_window",
+        lambda *_args: recomputed,
+    )
+    adapter = _FakeAdapter()
+    adapter.config = {"params": {"nonstream_via_stream": False}}
+    runtime = _runtime_with(adapter, _WindowTag())
+    assert runtime.exchange.window is recomputed
+
+
+def test_window_preserved_for_ordinary_provider(monkeypatch) -> None:
+    def _boom(*_args: object) -> object:
+        raise AssertionError("ordinary provider must not recompute the facade window")
+
+    monkeypatch.setattr("core.passthrough_adapter_runtime.passthrough_window", _boom)
+    adapter = _FakeAdapter()
+    passed = _WindowTag()
+    runtime = _runtime_with(adapter, passed)
+    assert runtime.exchange.window is passed
+
+
+def test_window_stays_none_without_facade_window(monkeypatch) -> None:
+    def _boom(*_args: object) -> object:
+        raise AssertionError("no facade window and no internal stream must not create a window")
+
+    monkeypatch.setattr("core.passthrough_adapter_runtime.passthrough_window", _boom)
+    adapter = _FakeAdapter()
+    adapter.config = {"params": {"nonstream_via_stream": False}}
+    runtime = _runtime_with(adapter, None)
+    assert runtime.exchange.window is None
