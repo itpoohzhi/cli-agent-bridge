@@ -10,18 +10,20 @@ from core.backend_adapter import (
 from core.engine_runtime import EngineRuntime
 
 
-class _FakeAgyAdapter(BackendAdapter):
+class _FakeInProcessAdapter(BackendAdapter):
     kind = "agy"
     adapter_api = 2
 
-    def __init__(self, *, ok: bool = True) -> None:
-        super().__init__("agy", {}, None, None)
+    def __init__(self, backend_id: str = "agy", *, ok: bool = True) -> None:
+        super().__init__(backend_id, {}, None, None)
         self.started = False
+        self.startup_calls = 0
         self.shut_down = False
         self._ok = ok
 
     def startup(self) -> StartupResult:
         self.started = True
+        self.startup_calls += 1
         return StartupResult(ok=self._ok, reason="" if self._ok else "namespace_locked")
 
     def shutdown(self) -> None:
@@ -55,7 +57,7 @@ def _runtime(env: dict[str, str], factory) -> EngineRuntime:
 
 
 def test_start_registers_started_agy_adapter_when_enabled() -> None:
-    adapter = _FakeAgyAdapter()
+    adapter = _FakeInProcessAdapter("agy")
     runtime = _runtime({"BRIDGE_AGY_IN_PROCESS_ENABLED": "true"}, lambda: adapter)
     runtime.start()
     assert adapter.started is True
@@ -63,7 +65,7 @@ def test_start_registers_started_agy_adapter_when_enabled() -> None:
 
 
 def test_start_skips_agy_adapter_when_disabled() -> None:
-    adapter = _FakeAgyAdapter()
+    adapter = _FakeInProcessAdapter("agy")
     runtime = _runtime({}, lambda: adapter)
     runtime.start()
     assert adapter.started is False
@@ -71,7 +73,7 @@ def test_start_skips_agy_adapter_when_disabled() -> None:
 
 
 def test_start_failure_shuts_down_and_reraises() -> None:
-    adapter = _FakeAgyAdapter(ok=False)
+    adapter = _FakeInProcessAdapter("agy", ok=False)
     runtime = _runtime({"BRIDGE_AGY_IN_PROCESS_ENABLED": "true"}, lambda: adapter)
     with pytest.raises(RuntimeError, match="namespace_locked"):
         runtime.start()
@@ -80,8 +82,41 @@ def test_start_failure_shuts_down_and_reraises() -> None:
 
 
 def test_start_is_idempotent_for_agy() -> None:
-    adapter = _FakeAgyAdapter()
+    adapter = _FakeInProcessAdapter("agy")
     runtime = _runtime({"BRIDGE_AGY_IN_PROCESS_ENABLED": "true"}, lambda: adapter)
     runtime.start()
     runtime.start()
     assert runtime.registry.get("agy") is adapter
+    assert adapter.startup_calls == 1
+
+
+def test_zen_startup_failure_rolls_back_started_agy() -> None:
+    agy = _FakeInProcessAdapter("agy")
+    zen = _FakeInProcessAdapter("opencode-zen", ok=False)
+    runtime = EngineRuntime.for_hub(
+        AdapterRegistry(), type("B", (), {"git_head_sha": "x", "boot_ts": "0"})(),
+        env={"BRIDGE_AGY_IN_PROCESS_ENABLED": "true", "BRIDGE_ZEN_IN_PROCESS_ENABLED": "true"},
+        agy_factory=lambda: agy, zen_factory=lambda: zen,
+    )
+    with pytest.raises(RuntimeError, match="namespace_locked"):
+        runtime.start()
+    assert agy.shut_down is True
+    assert runtime.agy_adapter is None
+    assert runtime.registry.get("agy") is None
+    assert runtime.registry.get("opencode-zen") is None
+
+
+def test_register_failure_shuts_down_and_reraises() -> None:
+    class _RefusingRegistry(AdapterRegistry):
+        def register(self, adapter: object) -> None:
+            raise ValueError("duplicate_backend_id:agy")
+
+    adapter = _FakeInProcessAdapter("agy")
+    runtime = EngineRuntime.for_hub(
+        _RefusingRegistry(), type("B", (), {"git_head_sha": "x", "boot_ts": "0"})(),
+        env={"BRIDGE_AGY_IN_PROCESS_ENABLED": "true"}, agy_factory=lambda: adapter,
+    )
+    with pytest.raises(ValueError, match="duplicate_backend_id"):
+        runtime.start()
+    assert adapter.shut_down is True
+    assert runtime.agy_adapter is None
