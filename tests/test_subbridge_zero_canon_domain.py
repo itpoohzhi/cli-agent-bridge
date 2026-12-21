@@ -14,7 +14,6 @@ import pytest
 
 from core import subbridge_zero_canon as zc
 from core.stdio_resident.zero_canon_router import (
-    DEFAULT_CLAUDE_BRIDGE_URL,
     KIND_BRIDGE,
     KIND_EPHEMERAL,
     KIND_RESIDENT,
@@ -137,9 +136,12 @@ def test_router_default_flag_off_never_routes_to_bridge(tmp_path) -> None:
 
 
 def test_router_flag_on_routes_zero_canon_claude_to_bridge() -> None:
+    # С 76723e35/#353 default URL удалён вместе с портом 9881: маршрут bridge — только явным env.
+    default_hub = {"HUB_ZERO_CANON_ROUTING_ENABLED": "1", "HUB_ZERO_CANON_CLAUDE_BRIDGE_URL": "http://127.0.0.1:19882/v1"}
+    route = decide_zero_canon_route("Zero-Canon", "claude-stream-json", default_hub)
+    assert (route.kind, route.base_url) == (KIND_BRIDGE, "http://127.0.0.1:19882/v1")
     env = {"HUB_ZERO_CANON_ROUTING_ENABLED": "1"}
-    route = decide_zero_canon_route("Zero-Canon", "claude-stream-json", env)
-    assert (route.kind, route.base_url) == (KIND_BRIDGE, DEFAULT_CLAUDE_BRIDGE_URL)
+    assert decide_zero_canon_route("zero-canon", "claude-stream-json", env).kind == KIND_EPHEMERAL
     custom = {**env, "HUB_ZERO_CANON_CLAUDE_BRIDGE_URL": "http://127.0.0.1:19881/v1"}
     assert decide_zero_canon_route("zero-canon", "claude-stream-json", custom).base_url.endswith(":19881/v1")
     # Не-Claude протоколы и стандартный профиль мост не затрагивает.

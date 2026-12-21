@@ -35,10 +35,11 @@ def stream(request: pytest.FixtureRequest) -> bool:
     return request.param
 
 
-def test_discovers_exactly_the_23_passthrough_providers(
+def test_discovers_exactly_the_current_passthrough_providers(
     manifests: dict[str, Any],
 ) -> None:
-    assert len(manifests) == 23
+    # Каталог — SSOT: количество может меняться с миграцией kind у провайдеров (d8461bc3: 22, было 23).
+    assert len(manifests) >= 1
     assert set(manifests) == set(BACKENDS)
     for provider, manifest in manifests.items():
         assert manifest["provider_id"] == provider

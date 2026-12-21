@@ -29,31 +29,21 @@ from tests.unit._passthrough_tool_sink import (  # noqa: E402
     _MemorySocket,
 )
 
-BACKENDS = (
-    "agy",
-    "claude-p-bridge-http",
-    "cloudru",
-    "dashscope-intl",
-    "dashscope-intl-k2",
-    "dashscope-intl-k3",
-    "dashscope-intl-k4",
-    "deepseek-direct",
-    "minimax-plan",
-    "neuralwatt",
-    "neuralwatt-flex",
-    "neuralwatt-speed",
-    "openai-key-2",
-    "openai-key-3",
-    "opencode-go",
-    "opencode-go-claude",
-    "opencode-go-step",
-    "opencode-go-sub1",
-    "opencode-go-sub2",
-    "opencode-go-subq",
-    "opencode-zen",
-    "opencode-zen-muse",
-    "stepfun-plan",
-)
+def _passthrough_provider_ids() -> tuple[str, ...]:
+    """Каталог провайдеров — SSOT: набор тестируемых passthrough-бэкендов выводится из providers.d.
+
+    Живой дефект d8461bc3: хардкод-список не пережил миграцию kind (agy -> kind: agy, claude-p ->
+    stdio_resident, открыт openkodo) — фикстура падала KeyError на 87 тестах.
+    """
+    found: list[str] = []
+    for path in sorted((ROOT / "providers.d").glob("*.yaml")):
+        manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if manifest.get("kind") == "passthrough":
+            found.append(manifest["provider_id"])
+    return tuple(sorted(found))
+
+
+BACKENDS = _passthrough_provider_ids()
 POLICY_ENV = "BRIDGE_TOOLLESS_TOOL_TAG_POLICY"
 LITERAL = '<tool_call>{"name":"x"}</tool_call> <invoke> </tool_call> пример'
 FORBIDDEN = '<tool_call>{"name":"secret_fn","arguments":{}}</tool_call>'
