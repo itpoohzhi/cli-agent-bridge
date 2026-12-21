@@ -35,6 +35,8 @@ family_rule:
     kimi-k3.1-pro: Moonshot
 models_overrides:
   deepseek-v4.1-flash:
+    # Последний резерв логического ID: собственный upstream-ID, не upstream OpenKodo.
+    upstream_model: deepseek-v4.1-flash
     route_weight: 0
     name: DeepSeek V4.1 Flash (NeuralWatt)
     efforts: ['off', low, high, xhigh, max]

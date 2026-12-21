@@ -35,7 +35,7 @@ def test_neuralwatt_standard_manifest_loaded_and_valid() -> None:
     assert by_id["opencode-go-sub2"].routing.weight == 0
 
 
-def test_opencode_go_primary_routing_and_neuralwatt_reserve_order() -> None:
+def test_openkodo_primary_and_opencode_go_neuralwatt_reserve_order() -> None:
     fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
     assert "neuralwatt" in fleet["backends"]
     assert "neuralwatt-flex" in fleet["backends"]

@@ -42,6 +42,8 @@ family_rule:
   exact_map: {deepseek-v4.1-flash: DeepSeek, deepseek-v4.1-flash-speed: DeepSeek}
 models_overrides:
   deepseek-v4.1-flash:
+    # Резерв логического ID: явный upstream-ID не даёт унаследовать upstream primary OpenKodo (1214).
+    upstream_model: deepseek-v4.1-flash
     route_weight: 0
     route_priority: 4
     name: DeepSeek V4.1 Flash (OpenCode Go bridge)

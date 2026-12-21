@@ -80,8 +80,8 @@ def test_published_efforts_match_factory_capabilities(
     )
 
 
-def test_removed_droid_models_absent_or_routed_via_opencode_go() -> None:
-    """DeepSeek идёт через OpenCode Go, Kimi — через NeuralWatt; оба вне Droid."""
+def test_removed_droid_models_absent_or_routed_via_openkodo() -> None:
+    """DeepSeek идёт через OpenKodo, Kimi — через NeuralWatt; оба вне Droid."""
     fleet = cast(
         _FleetConfig,
         json.loads((ROOT / "fleet.json").read_text(encoding="utf-8")),
