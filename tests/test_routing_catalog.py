@@ -275,7 +275,7 @@ def test_stage_w2_t_generated_artifacts_route_owners_and_digest() -> None:
     lock = json.loads((ROOT / "catalog.lock.json").read_bytes())
     models = {record["id"]: record for record in fleet["models"]}
     actual = {mid: models[mid]["backend"] for mid in ("gpt-6.1-sol", "gpt-6.1-terra", "deepseek-v4.1-flash")}
-    semantic_equal(actual, {"gpt-6.1-sol": "codex", "gpt-6.1-terra": "codex", "deepseek-v4.1-flash": "opencode-go"},
+    semantic_equal(actual, {"gpt-6.1-sol": "codex", "gpt-6.1-terra": "codex", "deepseek-v4.1-flash": "openkodo"},
                    "generated_weighted_catalog")
     assert lock["fleet_sha256"] == hashlib.sha256((ROOT / "fleet.json").read_bytes()).hexdigest()
     for mid, owner in actual.items():
