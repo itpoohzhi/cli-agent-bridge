@@ -884,6 +884,12 @@ class AdapterRegistry:
         return registry
 
     # -- доступ -------------------------------------------------------------------------
+
+    def unregister(self, backend_id: str) -> None:
+        """Удаляет адаптер из реестра (откат частичной регистрации при старте)."""
+        with self._lock:
+            self._adapters.pop(backend_id, None)
+
     def get(self, backend_id: str) -> "BackendAdapter | None":
         return self._adapters.get(backend_id)
 

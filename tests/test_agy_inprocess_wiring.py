@@ -14,16 +14,19 @@ class _FakeInProcessAdapter(BackendAdapter):
     kind = "agy"
     adapter_api = 2
 
-    def __init__(self, backend_id: str = "agy", *, ok: bool = True) -> None:
+    def __init__(self, backend_id: str = "agy", *, ok: bool = True, raises: bool = False) -> None:
         super().__init__(backend_id, {}, None, None)
         self.started = False
         self.startup_calls = 0
         self.shut_down = False
         self._ok = ok
+        self._raises = raises
 
     def startup(self) -> StartupResult:
         self.started = True
         self.startup_calls += 1
+        if self._raises:
+            raise RuntimeError("startup_boom")
         return StartupResult(ok=self._ok, reason="" if self._ok else "namespace_locked")
 
     def shutdown(self) -> None:
@@ -144,3 +147,34 @@ def test_register_failure_shuts_down_and_reraises() -> None:
         runtime.start()
     assert adapter.shut_down is True
     assert runtime.agy_adapter is None
+
+
+def test_startup_exception_shuts_down_and_reraises() -> None:
+    adapter = _FakeInProcessAdapter("agy", raises=True)
+    runtime = _runtime({"BRIDGE_AGY_IN_PROCESS_ENABLED": "true"}, lambda: adapter)
+    with pytest.raises(RuntimeError, match="startup_boom"):
+        runtime.start()
+    assert adapter.shut_down is True
+    assert runtime.agy_adapter is None
+    assert runtime.registry.get("agy") is None
+
+
+def test_partial_register_failure_deregisters_and_retry_succeeds() -> None:
+    agy = _FakeInProcessAdapter("agy")
+    zen = _FakeInProcessAdapter("opencode-zen")
+    registry = AdapterRegistry()
+    registry.register(_FakeInProcessAdapter("opencode-zen"))
+    runtime = EngineRuntime.for_hub(
+        registry, type("B", (), {"git_head_sha": "x", "boot_ts": "0"})(),
+        env={"BRIDGE_AGY_IN_PROCESS_ENABLED": "true", "BRIDGE_ZEN_IN_PROCESS_ENABLED": "true"},
+        agy_factory=lambda: agy, zen_factory=lambda: zen,
+    )
+    with pytest.raises(ValueError, match="duplicate_backend_id"):
+        runtime.start()
+    assert agy.shut_down is True
+    assert runtime.registry.get("agy") is None
+    assert runtime.agy_adapter is None
+    registry.unregister("opencode-zen")
+    runtime.start()
+    assert runtime.registry.get("agy") is agy
+    assert runtime.agy_adapter is agy

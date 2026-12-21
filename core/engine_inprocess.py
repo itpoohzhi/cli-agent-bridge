@@ -18,11 +18,15 @@ def shutdown_all(adapters: Sequence[BackendAdapter]) -> None:
 
 
 def register_all(registry: AdapterRegistry, adapters: Sequence[BackendAdapter]) -> None:
-    """Регистрация всех адаптеров; при сбое — shutdown всех, первичная ошибка сохраняется."""
+    """Атомарная регистрация; при сбое — deregister зарегистрированных и shutdown всех."""
+    registered: list[BackendAdapter] = []
     try:
         for adapter in adapters:
             registry.register(adapter)
+            registered.append(adapter)
     except BaseException:
+        for adapter in registered:
+            registry.unregister(adapter.id)
         shutdown_all(adapters)
         raise
 
@@ -32,8 +36,8 @@ def start_all(adapters: Sequence[BackendAdapter]) -> None:
     started: list[BackendAdapter] = []
     try:
         for adapter in adapters:
-            result = adapter.startup()
             started.append(adapter)
+            result = adapter.startup()
             if not result.ok:
                 raise RuntimeError(result.reason)
     except BaseException:
