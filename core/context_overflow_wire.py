@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from typing import Final
+from typing import Final, cast
 
 from core.lossless_contracts import LossReceipt, build_loss_receipt
+from core.resident_identity import ResidentRequestError
 
 OVERFLOW_HTTP_STATUS: Final[int] = 413
 OVERFLOW_ERROR_TYPE: Final[str] = "invalid_request_error"
@@ -72,4 +73,28 @@ def build_context_overflow_wire(
         detail=detail,
         redact_fn=redact_fn,
         extra_error_fields=extra_error_fields,
+    )
+
+
+def build_context_overflow_request_error(
+    *,
+    detail: str,
+    prompt_raw: bytes,
+    reason: str,
+    digest_mode: str = "omitted",
+) -> ResidentRequestError:
+    """Единый эмиттер 413-отказа resident-контура (RATCHET-CTX-OVERFLOW-001).
+
+    Единственная точка сборки `ResidentRequestError` переполнения контекста:
+    статус/код/префикс берутся строго из констант фасада, деталь обрезается
+    и никогда не содержит текст промпта.
+    """
+    http_status, wire = build_context_overflow_wire(
+        detail=detail, prompt_raw=prompt_raw, reason=reason, digest_mode=digest_mode,
+    )
+    error = cast("Mapping[str, object]", wire["error"])
+    return ResidentRequestError(
+        http_status=http_status,
+        code=str(error["code"]),
+        message=str(error["message"]),
     )

@@ -17,7 +17,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from adapters.agy_adapter import AgyBackendAdapter
-from adapters.agy_config import AgyConfigResolver, classify_agy_identifier
+from adapters.agy_config import AgyConfigResolver, AgyConfigSnapshot, classify_agy_identifier
 from adapters.agy_state import FORBIDDEN_LEGACY_AGY_MODULES, STATE_OWNER_POSITIONS, AgyAdapterState, NamespaceLock, NamespaceLockError
 from core.adapter_hooks import HealthDetails, LifecycleDescriptor, LifecycleOwnership, LifecyclePhase
 from core.backend_adapter import AdapterRegistry, BackendAdapter
@@ -136,6 +136,37 @@ def test_config_domains_reload(tmp_path: Path) -> None:
     p12.write_text('{"tool_call_cap_cutoff_enabled":false}')
     assert resolver.reload().ok
     assert resolver.snapshot().max_concurrent == 8 and not resolver.snapshot().tool_call_cap_cutoff_enabled
+def test_broken_agy_json_fallback_keeps_startup_env_overrides(tmp_path: Path) -> None:
+    agy = tmp_path / "agy.json"
+    agy.write_text("{")
+    env = {"AGY_BRIDGE_DYNAMIC_CONFIG_PATH": str(agy), "AGY_MAX_CONCURRENT": "9"}
+    snap = AgyConfigResolver(tmp_path, env).snapshot()
+    # Битый JSON -> env-only резолв: startup-override владельца не теряется.
+    assert snap.max_concurrent == 9
+    assert snap.revision == 1 and snap.chunk_framing_enabled
+def test_broken_json_and_invalid_env_fall_to_pure_defaults(tmp_path: Path) -> None:
+    agy = tmp_path / "agy.json"
+    agy.write_text("{")
+    env = {"AGY_BRIDGE_DYNAMIC_CONFIG_PATH": str(agy), "AGY_MAX_CONCURRENT": "not-an-int"}
+    defaults = AgyConfigSnapshot(revision=1, dynamic_config_path=tmp_path, p12_flags_path=None)
+    snap = AgyConfigResolver(tmp_path, env).snapshot()
+    assert snap.max_concurrent == defaults.max_concurrent
+    assert snap.revision == 1
+def test_chunk_framing_flag_json_wins_over_env(tmp_path: Path) -> None:
+    agy = tmp_path / "agy.json"
+    agy.write_text('{"chunk_framing_enabled": false}')
+    env = {"AGY_BRIDGE_DYNAMIC_CONFIG_PATH": str(agy)}
+    assert AgyConfigResolver(tmp_path, env).snapshot().chunk_framing_enabled is False
+    env_json_false_env_true = {
+        "AGY_BRIDGE_DYNAMIC_CONFIG_PATH": str(agy),
+        "AGY_BRIDGE_LOSSLESS_CHUNK_FRAMING_ENABLED": "1",
+    }
+    assert AgyConfigResolver(tmp_path, env_json_false_env_true).snapshot().chunk_framing_enabled is False
+    env_kill_switch = {"AGY_BRIDGE_LOSSLESS_CHUNK_FRAMING_ENABLED": "0"}
+    assert AgyConfigResolver(tmp_path, env_kill_switch).snapshot().chunk_framing_enabled is False
+    # Битый тип в JSON валит весь файл: env-only fallback возвращает дефолт (включён).
+    agy.write_text('{"chunk_framing_enabled": "yes"}')
+    assert AgyConfigResolver(tmp_path, {"AGY_BRIDGE_DYNAMIC_CONFIG_PATH": str(agy)}).snapshot().chunk_framing_enabled is True
 @pytest.mark.parametrize("reverse", [False, True])
 def test_state_isolation_and_ast(tmp_path: Path, reverse: bool) -> None:
     state_leaks = 0

@@ -22,10 +22,13 @@ from core.agy_dynamic_config_path import (
     AGY_DYNAMIC_CONFIG_ENV as AGY_DYNAMIC_CONFIG_ENV, resolve_agy_dynamic_config_path,
 )
 from core.backend_adapter import is_bridge_secret_name
+from core.lossless_chunk_framing import is_chunk_framing_enabled
+from core.lossless_contracts import LosslessLimits, resolve_lossless_limits
 
 __all__ = [
     "AGY_DYNAMIC_CONFIG_ENV", "P12_DYNAMIC_FLAGS_ENV", "AgyConfigCategory",
-    "classify_agy_identifier", "AgyConfigSnapshot", "ReloadOutcome", "AgyConfigResolver",
+    "classify_agy_identifier", "AgyConfigSnapshot", "LosslessRuntimeConfig",
+    "ReloadOutcome", "AgyConfigResolver",
 ]
 
 P12_DYNAMIC_FLAGS_ENV: Final[str] = "BRIDGE_DYNAMIC_FLAGS_PATH"
@@ -86,6 +89,8 @@ class AgyConfigSnapshot:
     image_fallback_enabled: bool = False
     zero_canon_enabled: bool = False
     resident: AgyResidentConfig = field(default_factory=AgyResidentConfig)
+    lossless: LosslessLimits = field(default_factory=LosslessLimits)
+    chunk_framing_enabled: bool = True
 
 @dataclass(frozen=True, slots=True)
 class ReloadOutcome:
@@ -233,6 +238,33 @@ def _resolve_timeouts(
         result[field_name] = _resolve_float(agy_data, env, field_name, env_name, default_val)
     return result
 
+@dataclass(frozen=True, slots=True)
+class LosslessRuntimeConfig:
+    """Типизированный результат резолва lossless-домена одного снимка."""
+
+    lossless: LosslessLimits
+    chunk_framing_enabled: bool
+
+
+def _resolve_chunk_framing(
+    agy_data: Mapping[str, object] | None, env: Mapping[str, str]
+) -> bool:
+    """AGY dynamic config JSON > startup env > default True (RATCHET-CONFIGSPLIT-001)."""
+    if agy_data is not None and "chunk_framing_enabled" in agy_data:
+        return _as_bool(agy_data, "chunk_framing_enabled", True)
+    return is_chunk_framing_enabled(env)
+
+
+def _resolve_lossless(
+    agy_data: Mapping[str, object] | None, env: Mapping[str, str]
+) -> LosslessRuntimeConfig:
+    """Резолвит lossless-лимиты и framed-флаг: AGY dynamic config > startup env > default."""
+    return LosslessRuntimeConfig(
+        lossless=resolve_lossless_limits(env, agy_data),
+        chunk_framing_enabled=_resolve_chunk_framing(agy_data, env),
+    )
+
+
 class AgyConfigResolver:
     """Потокобезопасный держатель ревизируемого `AgyConfigSnapshot` адаптера `agy`."""
     _startup_env: dict[str, str]
@@ -256,14 +288,35 @@ class AgyConfigResolver:
         )
         try:
             agy_data, p12_data = self._read_domain_files()
-            fields = _resolve_counts_flags(agy_data, p12_data, self._startup_env, defaults)
-            timeouts = _resolve_timeouts(agy_data, self._startup_env, defaults)
-            self._snapshot = AgyConfigSnapshot(
-                revision=1, dynamic_config_path=self._dynamic_config_path,
-                p12_flags_path=self._p12_flags_path, resident=resident_cfg, **fields, **timeouts,
+            self._snapshot = self._compose_snapshot(
+                1, agy_data, p12_data, base=defaults, resident=resident_cfg
             )
         except ValueError:
-            self._snapshot = defaults
+            try:
+                # Битый AGY/P12 JSON: env-only резолв без файлов, чтобы не терять
+                # startup-override владельца (прежний путь `defaults` опускал их).
+                self._snapshot = self._compose_snapshot(
+                    1, None, None, base=defaults, resident=resident_cfg
+                )
+            except ValueError:
+                self._snapshot = defaults
+
+    def _compose_snapshot(
+        self, revision: int, agy_data: Mapping[str, object] | None,
+        p12_data: Mapping[str, object] | None, *, base: AgyConfigSnapshot,
+        resident: AgyResidentConfig,
+    ) -> AgyConfigSnapshot:
+        """Собирает снимок ревизии: валидный файл > startup env > default."""
+        fields = _resolve_counts_flags(agy_data, p12_data, self._startup_env, base)
+        timeouts = _resolve_timeouts(agy_data, self._startup_env, base)
+        lossless_cfg = _resolve_lossless(agy_data, self._startup_env)
+        return AgyConfigSnapshot(
+            revision=revision, dynamic_config_path=self._dynamic_config_path,
+            p12_flags_path=self._p12_flags_path, resident=resident,
+            lossless=lossless_cfg.lossless,
+            chunk_framing_enabled=lossless_cfg.chunk_framing_enabled,
+            **fields, **timeouts,
+        )
 
     def _read_domain_files(self) -> tuple[dict[str, object] | None, dict[str, object] | None]:
         """Читает AGY- и P12-файлы раздельно; поднимает `ValueError` при битом JSON."""
@@ -282,14 +335,12 @@ class AgyConfigResolver:
             current = self._snapshot
             try:
                 agy_data, p12_data = self._read_domain_files()
-                fields = _resolve_counts_flags(agy_data, p12_data, self._startup_env, self._defaults)
-                timeouts = _resolve_timeouts(agy_data, self._startup_env, self._defaults)
+                self._snapshot = self._compose_snapshot(
+                    current.revision + 1, agy_data, p12_data,
+                    base=self._defaults, resident=current.resident,
+                )
             except ValueError as exc:
                 return ReloadOutcome(ok=False, revision=current.revision, kept_previous=True, error=str(exc))
-            self._snapshot = AgyConfigSnapshot(
-                revision=current.revision + 1, dynamic_config_path=current.dynamic_config_path,
-                p12_flags_path=current.p12_flags_path, resident=current.resident, **fields, **timeouts,
-            )
             return ReloadOutcome(ok=True, revision=self._snapshot.revision)
 
     def scrubbed_child_env(self, base_env: Mapping[str, str]) -> dict[str, str]:
