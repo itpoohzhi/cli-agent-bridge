@@ -46,8 +46,9 @@ PRIMARY = {
 ALTERNATES = {
     "gpt-6.1-sol": ["openai-key-2", "openai-key-3", "droid"],
     "gpt-6.1-terra": ["openai-key-2", "openai-key-3"],
-    "claude-sonnet-5-5": ["agy", "claude-p-bridge-http", "droid"],
-    "claude-haiku-5-5": ["claude-p-bridge-http", "opencode-go-claude"],
+    # В каталоге один backend claude-p (флагман) и agy; прежний bridge-http alias удалён.
+    "claude-sonnet-5-5": ["agy", "droid"],
+    "claude-haiku-5-5": ["opencode-go-claude", "openkodo"],
 }
 DIRECT_MODELS = (
     "deepseek-v4.1-flash",
