@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar, cast
 from core.adapter_hooks import DrainStatus, ResponseHeaders
 from core.backend_adapter import AdapterRegistry, BackendAdapter
+from core.engine_inprocess import register_all, start_all
 from core.engine_profile import (EngineProfile, HubProfile, SingleAdapterProfile, build_hub_profile,
                                  build_single_adapter_profile, resolve_expected_tokens, verify_client_token)
 from core.response_header_policy import build_authoritative_headers, filter_adapter_headers
@@ -64,6 +65,7 @@ class EngineRuntime:
     env: Mapping[str, str]
     agy_factory: Callable[[], BackendAdapter] | None = None
     zen_factory: Callable[[], BackendAdapter] | None = None
+    agy_adapter: BackendAdapter | None = field(default=None, init=False)
     zen_adapter: BackendAdapter | None = field(default=None, init=False)
     security_dropped_headers: int = field(default=0, init=False)
     _security_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
@@ -95,17 +97,14 @@ class EngineRuntime:
             return self.agy_factory()
         return cast(Callable[[], BackendAdapter], getattr(importlib.import_module("adapters.agy_adapter"), "AgyAdapter"))()
     def start(self) -> None:
-        if isinstance(self.profile, HubProfile) and self.profile.zen_in_process_enabled and self.zen_adapter is None:
-            adapter = load_in_process_zen_adapter(self.zen_factory)
-            try:
-                result = adapter.startup()
-                if not result.ok:
-                    raise RuntimeError(result.reason)
-                self.registry.register(adapter)
-            except Exception:
-                adapter.shutdown()
-                raise
-            self.zen_adapter = adapter
+        if not isinstance(self.profile, HubProfile):
+            return
+        agy = self.resolve_in_process_agy_adapter() if self.profile.agy_in_process_enabled and self.agy_adapter is None else None
+        zen = load_in_process_zen_adapter(self.zen_factory) if self.profile.zen_in_process_enabled and self.zen_adapter is None else None
+        pending = [adapter for adapter in (agy, zen) if adapter is not None]
+        start_all(pending)
+        register_all(self.registry, pending)
+        self.agy_adapter, self.zen_adapter = (agy or self.agy_adapter), (zen or self.zen_adapter)
     def close(self) -> None:
         try:
             _ = self.begin_drain_all()
