@@ -141,14 +141,14 @@ def test_manifest_and_fleet_disable_nonstream_via_stream() -> None:
 
 
 def test_backend_via_stream_disabled_matrix() -> None:
-    from core.liveness_signals import _backend_via_stream_disabled
+    from core.liveness_signals import backend_via_stream_disabled
 
-    assert _backend_via_stream_disabled({"params": {"nonstream_via_stream": False}}) is True
-    assert _backend_via_stream_disabled({"params": {"nonstream_via_stream": True}}) is False
-    assert _backend_via_stream_disabled({"params": {}}) is False
-    assert _backend_via_stream_disabled({}) is False
-    assert _backend_via_stream_disabled(None) is False
-    assert _backend_via_stream_disabled(["not", "a", "mapping"]) is False
+    assert backend_via_stream_disabled({"params": {"nonstream_via_stream": False}}) is True
+    assert backend_via_stream_disabled({"params": {"nonstream_via_stream": True}}) is False
+    assert backend_via_stream_disabled({"params": {}}) is False
+    assert backend_via_stream_disabled({}) is False
+    assert backend_via_stream_disabled(None) is False
+    assert backend_via_stream_disabled(["not", "a", "mapping"]) is False
 
 
 def test_internal_stream_requested_optout_overrides_flag(monkeypatch: Any) -> None:

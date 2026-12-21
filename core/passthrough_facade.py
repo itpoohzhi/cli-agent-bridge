@@ -67,7 +67,7 @@ def serve_passthrough(handler: Any, host: Any, call: PassthroughCall) -> None:
     host._log(f"passthrough route model={call.model_id} backend={adapter.id} {handler._trace_log_fields()}")
     raw, request = host._strip_passthrough_env(call.raw, call.request)
     live_id = host.new_passthrough_turn_id() if host.flag_enabled(host.FLAG_TELEMETRY) else ""
-    window = host.passthrough_window(adapter.limits, handler.path, request, getattr(adapter, "config", None)) if live_id else None
+    window = host.passthrough_window(adapter.limits, handler.path, request) if live_id else None
     client_id = handler.headers.get("X-Turn-Id") or ""
     turn = register_turn(handler, host, client_id, live_id, call.model_id) if client_id else None
     if client_id and turn is None:
