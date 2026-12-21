@@ -447,3 +447,32 @@ def test_window_stays_none_without_facade_window(monkeypatch) -> None:
     adapter.config = {"params": {"nonstream_via_stream": False}}
     runtime = _runtime_with(adapter, None)
     assert runtime.exchange.window is None
+
+
+def test_window_short_circuits_on_internal_stream_with_facade_window(monkeypatch) -> None:
+    def _boom(*_args: object) -> object:
+        raise AssertionError("facade window must not be recomputed on internal-stream path")
+
+    monkeypatch.setattr("core.passthrough_adapter_runtime.passthrough_window", _boom)
+    monkeypatch.setenv("BRIDGE_NONSTREAM_VIA_STREAM_ENABLED", "true")
+    adapter = _FakeAdapter()
+    passed = _WindowTag()
+    raw = json.dumps({"model": "m", "messages": []}).encode()
+    request = PassthroughRequest(
+        path="/v1/chat/completions",
+        raw_body=raw,
+        request={"model": "m"},
+        headers={},
+        sink=_FakeSink(),
+        window=passed,  # type: ignore[arg-type]
+    )
+    runtime = _RequestRuntime(
+        adapter,
+        request,
+        RuntimeOptions(
+            sliding_enabled=lambda: False,
+            deadlines_fn=lambda _limits, _internal: (30.0, 30.0),
+        ),
+    )
+    assert runtime.internal is True
+    assert runtime.exchange.window is passed
