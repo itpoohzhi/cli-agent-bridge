@@ -62,6 +62,15 @@ def test_start_registers_started_agy_adapter_when_enabled() -> None:
     runtime.start()
     assert adapter.started is True
     assert runtime.registry.get("agy") is adapter
+    assert runtime.agy_adapter is adapter
+    assert runtime.zen_adapter is None
+
+
+def test_start_is_noop_for_single_adapter_profile() -> None:
+    adapter = _FakeInProcessAdapter("agy")
+    runtime = EngineRuntime.for_single_adapter(adapter, git_head_sha="x", boot_ts="0")
+    runtime.start()
+    assert runtime.agy_adapter is None
 
 
 def test_start_skips_agy_adapter_when_disabled() -> None:
