@@ -133,11 +133,11 @@ class _RequestRuntime:
             setattr(adapter, "_stream_opt_neg_cache", cache)
         self._stream_opt_cache = cache
         self._stream_opt_key = (str(getattr(adapter, "id", "")), str(getattr(adapter, "_port", "")), model_scope_hash(exchange.request.get("model")), str(exchange.path))
-        internal = internal_stream_body(exchange.path, exchange.request, raw, supports_stream_options=supports and not cache.is_rejected(self._stream_opt_key, time.monotonic()))
+        internal = internal_stream_body(exchange.path, exchange.request, raw, supports_stream_options=supports and not cache.is_rejected(self._stream_opt_key, time.monotonic()), backend_config=getattr(adapter, "config", None))
         self.internal = internal is not None
         window = exchange.window
         if internal is not None:
-            window = window or passthrough_window(adapter.limits, exchange.path, exchange.request)
+            window = window or passthrough_window(adapter.limits, exchange.path, exchange.request, getattr(adapter, "config", None))
             raw, self._stream_options_injected = internal, internal_usage_injected(raw, internal)
         else:
             enabled = flag_enabled("BRIDGE_PASSTHROUGH_STREAM_USAGE_ENABLED") if os.getenv("BRIDGE_PASSTHROUGH_STREAM_USAGE_ENABLED") is not None else D.BRIDGE_PASSTHROUGH_STREAM_USAGE_ENABLED

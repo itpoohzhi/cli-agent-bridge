@@ -109,7 +109,6 @@ jobs:
           # baseline-свидетельстве реформы): не чинятся в этом МР, deselect до
           # фикса на dev. Удалить флаги ниже после починки на dev.
           python -m pytest "${FILES[@]}" -q --durations=10 \
-            --deselect tests/test_native_provider_affinity.py::test_exact_effort_alias_count \
             --deselect tests/test_transport_isolation.py::test_dependency_directions_and_no_new_cycles \
             --deselect tests/test_transport_isolation.py::test_new_runtime_state_has_private_request_or_pool_owner
 

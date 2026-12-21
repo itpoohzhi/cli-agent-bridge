@@ -970,3 +970,14 @@ def test_relay_stream_nested_response_id_registers_affinity(monkeypatch) -> None
 
     assert ok is True
     assert recorded == [("resp_nested_123", "aff_uuid_1", "scope_1")]
+
+
+def test_internal_stream_body_backend_opt_out(monkeypatch):
+    monkeypatch.setenv("BRIDGE_NONSTREAM_VIA_STREAM_ENABLED", "true")
+    request = {"model": "deepseek-v4.1-flash-1214", "stream": False}
+    raw = json.dumps(request).encode()
+    assert internal_stream_body("/v1/chat/completions", request, raw) is not None
+    disabled = {"params": {"nonstream_via_stream": False}}
+    assert internal_stream_body("/v1/chat/completions", request, raw, backend_config=disabled) is None
+    enabled = {"params": {"nonstream_via_stream": True}}
+    assert internal_stream_body("/v1/chat/completions", request, raw, backend_config=enabled) is not None

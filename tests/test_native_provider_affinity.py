@@ -84,7 +84,7 @@ EXPECTED_FAMILY_PROVIDER = {
     "Google": "agy",
     "Anthropic": "claude-p",
     "OpenAI": "codex",
-    "DeepSeek": {"opencode-go", "neuralwatt", "neuralwatt-flex", "neuralwatt-speed"},
+    "DeepSeek": {"opencode-go", "neuralwatt", "neuralwatt-flex", "neuralwatt-speed", "openkodo"},
     "Meta": "muse",
 }
 
@@ -228,7 +228,7 @@ def test_exact_effort_alias_count():
     compiled = compile_from_disk(providers_path=ROOT / "providers.d",
         fleet_meta_path=ROOT / "providers.d" / "_fleet.yaml", kinds=default_kinds())
     assert _load_fleet()["aliases"] == compiled.fleet["aliases"]
-    assert len(_load_fleet()["aliases"]) == 80
+    assert len(_load_fleet()["aliases"]) == 88
 
 
 def test_manifest_priority_values():

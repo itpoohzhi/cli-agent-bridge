@@ -247,6 +247,26 @@
       "backend": "neuralwatt-speed",
       "effort": "max"
     },
+    "deepseek-v4.1-flash-1214-off": {
+      "backend_id": "deepseek-v4.1-flash-1214",
+      "backend": "openkodo",
+      "effort": "off"
+    },
+    "deepseek-v4.1-flash-1214-low": {
+      "backend_id": "deepseek-v4.1-flash-1214",
+      "backend": "openkodo",
+      "effort": "low"
+    },
+    "deepseek-v4.1-flash-1214-high": {
+      "backend_id": "deepseek-v4.1-flash-1214",
+      "backend": "openkodo",
+      "effort": "high"
+    },
+    "deepseek-v4.1-flash-1214-max": {
+      "backend_id": "deepseek-v4.1-flash-1214",
+      "backend": "openkodo",
+      "effort": "max"
+    },
     "glm-5.3-flex-low": {
       "backend_id": "glm-5.3-flex",
       "backend": "neuralwatt-flex",
@@ -1361,6 +1381,52 @@
         "strip_always": [
           "thinking"
         ]
+      }
+    },
+    "openkodo": {
+      "kind": "passthrough",
+      "enabled": true,
+      "owned_by": "openkodo",
+      "max_concurrent": 8,
+      "base_url": "http://127.0.0.1:10830/openkodo/v1",
+      "failover_statuses": [
+        401,
+        402,
+        403,
+        429,
+        503
+      ],
+      "failover_error_types": [
+        "permission_error",
+        "credit_exhausted",
+        "payment_required",
+        "rate_limit_error",
+        "authentication_error"
+      ],
+      "failover_message_markers": [
+        "credit",
+        "quota",
+        "payment",
+        "insufficient",
+        "rate limit",
+        "balance"
+      ],
+      "failover_pool": "openkodo",
+      "failover_pool_label": "OpenKodo",
+      "quota_group": "openkodo",
+      "api_key_ref": "file:~/.config/opencode/openkodo.key",
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {
+          "off": {
+            "reasoning_effort": "none"
+          }
+        },
+        "adaptive_whitelist": [
+          "reasoning_effort"
+        ],
+        "strip_always": [],
+        "nonstream_via_stream": false
       }
     },
     "qoder-acp": {
@@ -2978,6 +3044,23 @@
       "default_effort": "medium",
       "context_window": 1000000,
       "max_tokens": 384000,
+      "images": {
+        "status": "unverified"
+      }
+    },
+    {
+      "id": "deepseek-v4.1-flash-1214",
+      "backend": "openkodo",
+      "name": "DeepSeek V4.1 Flash 1214 (OpenKodo)",
+      "efforts": [
+        "off",
+        "low",
+        "high",
+        "max"
+      ],
+      "default_effort": "high",
+      "context_window": 1000000,
+      "max_tokens": 65536,
       "images": {
         "status": "unverified"
       }

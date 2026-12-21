@@ -239,7 +239,8 @@
         "strip_always": {"type": "array", "items": {"type": "string"}},
         "tool_emulation": {"type": "boolean", "default": true},
         "cache_control_strategy": {"type": ["string", "null"], "enum": ["anthropic_ephemeral", null]},
-        "input_includes_cache": {"type": ["boolean", "null"]}
+        "input_includes_cache": {"type": ["boolean", "null"]},
+        "nonstream_via_stream": {"type": ["boolean", "null"]}
       }
     },
     "probe": {
