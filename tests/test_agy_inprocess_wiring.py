@@ -73,6 +73,21 @@ def test_start_is_noop_for_single_adapter_profile() -> None:
     assert runtime.agy_adapter is None
 
 
+def test_start_assigns_both_fields_when_both_enabled() -> None:
+    agy = _FakeInProcessAdapter("agy")
+    zen = _FakeInProcessAdapter("opencode-zen")
+    runtime = EngineRuntime.for_hub(
+        AdapterRegistry(), type("B", (), {"git_head_sha": "x", "boot_ts": "0"})(),
+        env={"BRIDGE_AGY_IN_PROCESS_ENABLED": "true", "BRIDGE_ZEN_IN_PROCESS_ENABLED": "true"},
+        agy_factory=lambda: agy, zen_factory=lambda: zen,
+    )
+    runtime.start()
+    assert runtime.agy_adapter is agy
+    assert runtime.zen_adapter is zen
+    assert runtime.registry.get("agy") is agy
+    assert runtime.registry.get("opencode-zen") is zen
+
+
 def test_start_skips_agy_adapter_when_disabled() -> None:
     adapter = _FakeInProcessAdapter("agy")
     runtime = _runtime({}, lambda: adapter)
