@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar, cast
 from core.adapter_hooks import DrainStatus, ResponseHeaders
 from core.backend_adapter import AdapterRegistry, BackendAdapter
+from core.engine_inprocess import start_and_register
 from core.engine_profile import (EngineProfile, HubProfile, SingleAdapterProfile, build_hub_profile,
                                  build_single_adapter_profile, resolve_expected_tokens, verify_client_token)
 from core.response_header_policy import build_authoritative_headers, filter_adapter_headers
@@ -95,25 +96,14 @@ class EngineRuntime:
         if self.agy_factory is not None:
             return self.agy_factory()
         return cast(Callable[[], BackendAdapter], getattr(importlib.import_module("adapters.agy_adapter"), "AgyAdapter"))()
-    def _start_and_register(self, adapter: BackendAdapter) -> None:
-        try:
-            result = adapter.startup()
-            if not result.ok:
-                raise RuntimeError(result.reason)
-            self.registry.register(adapter)
-        except Exception:
-            adapter.shutdown()
-            raise
-
     def start(self) -> None:
         if isinstance(self.profile, HubProfile) and self.profile.agy_in_process_enabled and self.agy_adapter is None:
-            adapter = self.resolve_in_process_agy_adapter()
-            if adapter is not None:
-                self._start_and_register(adapter)
+            if (adapter := self.resolve_in_process_agy_adapter()) is not None:
+                start_and_register(self.registry, adapter)
                 self.agy_adapter = adapter
         if isinstance(self.profile, HubProfile) and self.profile.zen_in_process_enabled and self.zen_adapter is None:
             adapter = load_in_process_zen_adapter(self.zen_factory)
-            self._start_and_register(adapter)
+            start_and_register(self.registry, adapter)
             self.zen_adapter = adapter
     def close(self) -> None:
         try:
