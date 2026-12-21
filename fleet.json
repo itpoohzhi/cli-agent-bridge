@@ -2688,76 +2688,6 @@
       ]
     },
     {
-      "id": "deepseek-v4.1-flash",
-      "backend": "opencode-go",
-      "name": "DeepSeek V4.1 Flash (OpenCode Go bridge)",
-      "efforts": [
-        "off",
-        "low",
-        "high",
-        "max"
-      ],
-      "default_effort": "high",
-      "context_window": 1000000,
-      "max_tokens": 384000,
-      "input": [
-        "text",
-        "image"
-      ],
-      "images": {
-        "cli_registry": "explicit_supported",
-        "status": "confirmed",
-        "method": "passthrough-image-url",
-        "proof": {
-          "method": "passthrough-image-url",
-          "impl_version": 1,
-          "formats": [
-            "image/png"
-          ],
-          "efforts_proven": [
-            "high"
-          ],
-          "verified_at": "2026-12-10"
-        }
-      },
-      "policy_lines": [
-        106,
-        394,
-        432
-      ],
-      "routing": {
-        "algorithm": "weighted-sha256-v1",
-        "enabled": true,
-        "catalog_hash": "599e6de35281bf69a4e0c20bef21deec6ee6ae816648d248e679a4280e8a7a26",
-        "legacy_backend": "opencode-go",
-        "disabled_backend": "neuralwatt",
-        "routes": [
-          {
-            "route_id": "neuralwatt",
-            "backend": "neuralwatt",
-            "weight": 0,
-            "priority": 5,
-            "max_tokens": 393216,
-            "input": [
-              "text",
-              "image"
-            ]
-          },
-          {
-            "route_id": "opencode-go",
-            "backend": "opencode-go",
-            "weight": 100,
-            "priority": 10,
-            "max_tokens": 384000,
-            "input": [
-              "text",
-              "image"
-            ]
-          }
-        ]
-      }
-    },
-    {
       "id": "step-3.5-flash",
       "backend": "stepfun-plan",
       "name": "Step 3.5 Flash (StepFun Step Plan)",
@@ -3057,6 +2987,68 @@
       "max_tokens": 384000,
       "images": {
         "status": "unverified"
+      }
+    },
+    {
+      "id": "deepseek-v4.1-flash",
+      "backend": "openkodo",
+      "name": "DeepSeek V4.1 Flash (OpenKodo upstream 1214)",
+      "efforts": [
+        "off",
+        "low",
+        "high",
+        "max"
+      ],
+      "default_effort": "high",
+      "context_window": 1000000,
+      "max_tokens": 65536,
+      "images": {
+        "status": "unverified"
+      },
+      "upstream_model": "deepseek-v4.1-flash-1214",
+      "routing": {
+        "algorithm": "weighted-sha256-v1",
+        "enabled": true,
+        "catalog_hash": "383cb8f59055c9115527b998defeeb134406bccd19514d297daa2f9caa8a8a15",
+        "legacy_backend": "openkodo",
+        "disabled_backend": "openkodo",
+        "routes": [
+          {
+            "route_id": "neuralwatt",
+            "backend": "neuralwatt",
+            "weight": 0,
+            "priority": 5,
+            "upstream_model": "deepseek-v4.1-flash",
+            "max_tokens": 393216,
+            "input": [
+              "text",
+              "image"
+            ]
+          },
+          {
+            "route_id": "opencode-go",
+            "backend": "opencode-go",
+            "weight": 0,
+            "priority": 4,
+            "upstream_model": "deepseek-v4.1-flash",
+            "max_tokens": 384000,
+            "input": [
+              "text",
+              "image"
+            ]
+          },
+          {
+            "route_id": "openkodo",
+            "backend": "openkodo",
+            "weight": 100,
+            "priority": 3,
+            "upstream_model": "deepseek-v4.1-flash-1214",
+            "max_tokens": 65536,
+            "input": [
+              "text"
+            ]
+          }
+        ]
       }
     },
     {
