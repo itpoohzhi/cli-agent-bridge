@@ -25,6 +25,7 @@ from core.backend_adapter import (
 from core.context_overflow_wire import build_context_overflow_request_error
 from core.lossless_chunker import ChunkLimitExceededError
 from core.lossless_turn_delivery import AckAction, SyntheticAckGate, TurnFramePlan, build_cold_turn_frames
+from core.stdio_resident.terminal_reconcile import TerminalTextReconciler, should_reconcile_protocol
 
 __all__ = ("AgyTurnPolicy", "AgyRuntime")
 
@@ -262,17 +263,24 @@ class AgyRuntime:
 
         Терминальная фаза: гейт обязан быть исчерпан (0 pending ACK), любой
         терминал без него — протокольный отказ; EOF до терминала — отказ.
+        Протоколы с progressive-дельтами (agy-stream-json) шлют terminal-кадр
+        с полным ответом: core-реконсилятор снимает дубль, чтобы контент
+        уходил клиенту ровно один раз (инцидент dsh-agy-content-leak).
         """
         if gate.pending_acks > 0:
             raise BackendProtocolError("agy_ack_gate_not_exhausted")
         ctx, writer = delivery
+        reconciler = TerminalTextReconciler(
+            enabled=should_reconcile_protocol(self._driver_protocol(driver))
+        )
         texts: list[str] = []
         thoughts: list[str] = []
         usage, calls = Usage(), 0
         for line in lines:
-            chunk = driver.decode_line(line)
-            if chunk is None:
+            decoded = driver.decode_line(line)
+            if decoded is None:
                 continue
+            chunk = reconciler.apply(decoded)
             if chunk.error:
                 raise BackendProtocolError("agy_stream_error")
             if snap.tool_call_cap_cutoff_enabled and snap.max_tool_calls > 0:
@@ -290,6 +298,14 @@ class AgyRuntime:
             if chunk.is_terminal:
                 return TurnResult(text="".join(texts), reasoning="".join(thoughts), usage=usage)
         raise BackendProtocolError("agy_missing_terminal")
+
+    @staticmethod
+    def _driver_protocol(driver: AgyStreamJsonDriver) -> str | None:
+        """Протокол драйвера для allowlist терминальной реконсиляции (паритет с resident-лейном)."""
+        proto = getattr(driver, "protocol", None)
+        if not isinstance(proto, str):
+            proto = getattr(getattr(driver, "capabilities", None), "protocol_name", None)
+        return proto if isinstance(proto, str) else None
 
     @staticmethod
     def _append_delta(

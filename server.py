@@ -210,6 +210,7 @@ from core.liveness_registry import (  # noqa: E402
     get_registry,
     new_passthrough_turn_id as new_passthrough_turn_id,
 )
+from core.live_delivery_replay import LiveLaneReplayGuard  # noqa: E402
 from core.liveness_signals import (  # noqa: E402
     FLAG_TELEMETRY,
     passthrough_window as passthrough_window,
@@ -7217,7 +7218,12 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             payload = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": shown_model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
             return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
-        live_sent, reasoning_live_chars = [0], 0  # RW-211: байты, реально отданные этим запросом
+        # RW-211: байты, реально отданные этим запросом (ошибки/фолбэк), и пер-лейновые
+        # guard'ы живой доставки: replay переигрывает только непокрытый живым стримом
+        # остаток, сверяя фактический префикс (core/live_delivery_replay.py).
+        live_sent = [0]
+        content_live_guard = LiveLaneReplayGuard()
+        reasoning_live_guard = LiveLaneReplayGuard()
         sse_lock, sink_closed = threading.RLock(), threading.Event()
 
         def emit(frame: str) -> bool:
@@ -7288,7 +7294,6 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
                 return write_live(kind, text)
 
         def write_live(kind: str, text: str) -> bool:
-            nonlocal reasoning_live_chars
             # AD-002/AD-003: честная живая доставка — content/reasoning_content уходят прямо
             # отсюда, по мере готовности (с коалесацией ~40мс на стороне _execute), а не одним
             # куском после полного хода. Разрыв соединения здесь — тот же сигнал, что у keepalive.
@@ -7296,6 +7301,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             # который не читает SSE (окно забито), не держит T/L всю длину connection timeout;
             # TimeoutError/socket.timeout — подвид OSError, _emit его уже превращает в False.
             field = "content" if kind == "content" else "reasoning_content"
+            live_guard = content_live_guard if kind == "content" else reasoning_live_guard
             ok = True
             prev_timeout = self.connection.gettimeout()
             try:
@@ -7309,8 +7315,10 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
                             break
                         self._telemetry_note(chunk=True)
                         live_sent[0] += len(piece.encode("utf-8"))
-                        if kind == "reasoning":
-                            reasoning_live_chars += len(piece)
+                        # Фрагмент реально ушёл клиенту: guard лейна сверит его
+                        # с replay-событиями доставки (agy/zen шлют "reasoning_content",
+                        # muse — "reasoning"; любой не-content kind — reasoning-лейн).
+                        live_guard.observe_live(piece)
             finally:
                 self.connection.settimeout(prev_timeout)
             if not ok and not gate.failed_closed:
@@ -7377,18 +7385,27 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             # Доставка — отдельный этап: T/L уже свободны, checkpoint записан; обрыв клиента
             # здесь ни на что, кроме самого ответа, не влияет. У droid content/reasoning уже ушли
             # живьём из _execute (sse_writer выше): здесь остаются только tool_call-кадры.
-            live_backend = out.get("backend_kind") == "droid" or (out.get("backend_kind") == "stdio_resident" and live_sent[0] > 0)
-            reasoning_to_skip = reasoning_live_chars
+            # Живой стрим любого бэкенда (agy/zen/stdio_resident) учитывается per-kind:
+            # переигрывается только остаток каждого лейна, не покрытый живой доставкой
+            # (инцидент dsh-agy-content-leak); критерий агент-агностический — фактически
+            # отданный текст, не kind и не имя бэкенда. Лейн, ничего не отдавший живьём,
+            # воспроизводится из events целиком.
             for kind, value in out.get("events") or []:
                 if kind in ("content", "reasoning"):
-                    if live_backend:
+                    # Guard сверяет событие с фактически доставленным живым префиксом
+                    # лейна (контент-матчинг, не только длина): совпавший префикс
+                    # снимается, несовпадение — fail-open, событие уходит целиком
+                    # (дубль возможен, потеря исключена; расхождение журналируется).
+                    guard = content_live_guard if kind == "content" else reasoning_live_guard
+                    mismatches_before = guard.mismatches
+                    value = guard.replay(value)
+                    if guard.mismatches > mismatches_before:
+                        _log(
+                            f"live_replay_mismatch lane={kind} live_chars={guard.live_chars} "
+                            f"event_chars={len(value)} (fail-open: событие доставлено целиком)"
+                        )
+                    if not value:
                         continue
-                    if kind == "reasoning" and reasoning_to_skip:
-                        skipped = min(reasoning_to_skip, len(value))
-                        value = value[skipped:]
-                        reasoning_to_skip -= skipped
-                        if not value:
-                            continue
                     field = "content" if kind == "content" else "reasoning_content"
                     # Большое событие выдаётся срезами: в памяти одновременно только один срез SSE-кадра.
                     delivered = (
@@ -7413,9 +7430,11 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             # Шлём только при ненулевых токенах, чтобы нулевой usage от droid
             # не превращался в ложные "0 tok/s / 0%".
             self._telemetry_usage(out.get("usage") or {})
-            usage_meta = SseUsageMeta(
-                completion_id, created, shown_model, None if live_backend else finish
-            )
+            # Терминальный finish уже излучён кадром выше — usage-кадр никогда не
+            # дублирует finish_reason (иначе клиент любого бэкенда видит его дважды;
+            # раунд Совета R3: прежняя ветка kind=="droid" маскировала дубль для
+            # остальных лейнов). Семантика протокола, не имя бэкенда.
+            usage_meta = SseUsageMeta(completion_id, created, shown_model, None)
             if (usage_frame := sse_usage_chunk(out, usage_meta, _wire_usage)) is not None:
                 emit(usage_frame)
         elif err.get("type") == "live_prefix_invalidated" or live_sent[0] > 0:

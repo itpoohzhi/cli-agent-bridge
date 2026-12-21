@@ -19,7 +19,7 @@ import sys
 import threading
 import unittest
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Optional, cast
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
@@ -1192,7 +1192,18 @@ import server as hub_server  # noqa: E402
 from adapters import ADAPTER_KINDS  # noqa: E402
 from adapters.passthrough_adapter import PassthroughLimits  # noqa: E402
 from bridge_testlib import BridgeCase, install_droid_stand, load_raw_fleet  # noqa: E402
-from core.backend_adapter import AdapterRegistry  # noqa: E402
+from core.backend_adapter import (  # noqa: E402
+    AdapterRegistry,
+    BackendAdapter,
+    Qualification,
+    StreamSink,
+    ToolCall,
+    ToolFunction,
+    TurnContext,
+    TurnEvent,
+    TurnResult,
+    Usage,
+)
 from core.model_penalty import ModelPenaltyTracker  # noqa: E402
 from core.liveness_registry import get_registry  # noqa: E402
 from core.cli_runtime_config import NonstreamConfig  # noqa: E402
@@ -1828,6 +1839,494 @@ class NonstreamViaStreamHubE2ETests(BridgeCase):
         self.assertEqual(json.loads(raw)["error"]["type"], "upstream_timeout")
         self.assertGreaterEqual(elapsed, 1.2)
         self.assertLess(elapsed, 4.5)  # без потолка поток шёл бы ~6 с и дал 200
+
+
+class _LiveOnceAgyAdapter(BackendAdapter):
+    """Стаб AGY-лейна: контент отдан живьём через sse_writer и тем же текстом в TurnResult.
+
+    Воспроизводит контракт холодного AGY-хода после реконсиляции terminal-кадра
+    (см. tests/unit/test_agy_cold_content_leak.py): живые дельты уже ушли клиенту,
+    `TurnResult.text` — тот же канонический ответ.
+    """
+
+    kind = "agy"
+    LIVE_TEXT = "Финальный ответ ровно один раз."
+
+    def __init__(self) -> None:
+        super().__init__("agy", {}, lambda: hub_server.FLEET, None)
+
+    def get_models(self):  # noqa: ANN201
+        return self._catalog_models()
+
+    def qualify(self) -> Qualification:
+        return Qualification(True, "")
+
+    def is_healthy(self) -> bool:
+        return True
+
+    def spawn_session(self, ctx: TurnContext) -> object:  # noqa: ARG002
+        return object()
+
+    def execute_turn(
+        self, ctx: TurnContext, sse_writer: "Optional[StreamSink]"
+    ) -> TurnResult:
+        del ctx
+        if sse_writer is not None:
+            if not sse_writer("content", self.LIVE_TEXT):
+                raise RuntimeError("sse_writer refused live delivery")
+        return TurnResult(text=self.LIVE_TEXT)
+
+    def close_session(self, sid: str) -> None:
+        del sid
+
+    def shutdown(self) -> None:
+        return None
+
+
+class _SilentAgyAdapter(_LiveOnceAgyAdapter):
+    """Стаб без живой доставки: content/reasoning приходят только через events доставки.
+
+    Контракт лейна, не отдавшего ни одного живого байта (live chars == 0):
+    события воспроизводятся из `out['events']` целиком — ровно один раз.
+    """
+
+    REASONING = "Разбираюсь с вопросом."
+
+    def execute_turn(
+        self, ctx: TurnContext, sse_writer: "Optional[StreamSink]"
+    ) -> TurnResult:
+        del ctx, sse_writer
+        return TurnResult(text=self.LIVE_TEXT, reasoning=self.REASONING)
+
+
+class _PartialLiveAgyAdapter(_LiveOnceAgyAdapter):
+    """Стаб частичного live: reasoning ушёл живьём, content есть только в TurnResult.
+
+    Раунд Совета R1: критерий «live_sent > 0 => не переигрывать ничего» терял бы
+    content такого хода. Доставка обязана переигрывать только непокрытый живым
+    стримом остаток каждого лейна (per-kind), а не всё подряд.
+    """
+
+    REASONING = "Сначала подумаю."
+
+    def execute_turn(
+        self, ctx: TurnContext, sse_writer: "Optional[StreamSink]"
+    ) -> TurnResult:
+        del ctx
+        if sse_writer is not None:
+            if not sse_writer("reasoning_content", self.REASONING):
+                raise RuntimeError("sse_writer refused live delivery")
+        return TurnResult(text=self.LIVE_TEXT, reasoning=self.REASONING)
+
+
+class _ParityLaneAdapter(_LiveOnceAgyAdapter):
+    """Паритет-стаб лейна (Совет R2): `kind` задаётся инстансом.
+
+    Регистрируется под id бэкенда, обслуживающего модель запроса (маршрутизация
+    по модели не меняется), а `kind` — он же `out['backend_kind']` — варьируется:
+    стадия доставки проверяется для droid/stdio_resident/zen/muse без их CLI.
+    Поле live-reasoning тоже параметризовано: muse шлёт kind "reasoning",
+    agy/zen/resident — "reasoning_content".
+    """
+
+    REASONING = "Думаю над вопросом."
+
+    def __init__(self, kind: str, reasoning_field: str = "reasoning_content") -> None:
+        super().__init__()
+        self.kind = kind
+        self.reasoning_field = reasoning_field
+
+    def execute_turn(
+        self, ctx: TurnContext, sse_writer: "Optional[StreamSink]"
+    ) -> TurnResult:
+        del ctx
+        if sse_writer is not None:
+            if not sse_writer("content", self.LIVE_TEXT):
+                raise RuntimeError("sse_writer refused live delivery")
+            if not sse_writer(self.reasoning_field, self.REASONING):
+                raise RuntimeError("sse_writer refused live delivery")
+        return TurnResult(text=self.LIVE_TEXT, reasoning=self.REASONING)
+
+
+class _ParitySilentLaneAdapter(_ParityLaneAdapter):
+    """Паритет-стаб без живой доставки: текст приходит только через events."""
+
+    def execute_turn(
+        self, ctx: TurnContext, sse_writer: "Optional[StreamSink]"
+    ) -> TurnResult:
+        del ctx, sse_writer
+        return TurnResult(text=self.LIVE_TEXT, reasoning=self.REASONING)
+
+
+class _DivergentLiveAdapter(_LiveOnceAgyAdapter):
+    """Стаб расхождения live/events: живьём ушёл XYZ, TurnResult.text = ABC.
+
+    Раунд Совета R2 (seat 2/3, ДЕФЕКТ): guard обязан сверять фактический
+    доставленный префикс, а не только длину; несовпадение — fail-open,
+    событие уходит целиком (дубль возможен, потеря исключена).
+    """
+
+    LIVE_OTHER = "XYZ-живой-текст"
+
+    def execute_turn(
+        self, ctx: TurnContext, sse_writer: "Optional[StreamSink]"
+    ) -> TurnResult:
+        del ctx
+        if sse_writer is not None:
+            if not sse_writer("content", self.LIVE_OTHER):
+                raise RuntimeError("sse_writer refused live delivery")
+        return TurnResult(text=self.LIVE_TEXT)
+
+
+class _PartialPrefixLiveAdapter(_LiveOnceAgyAdapter):
+    """Стаб частичного префикса: живьём ушёл префикс, events продолжают его."""
+
+    LIVE_HEAD = "abc"
+
+    def execute_turn(
+        self, ctx: TurnContext, sse_writer: "Optional[StreamSink]"
+    ) -> TurnResult:
+        del ctx
+        if sse_writer is not None:
+            if not sse_writer("content", self.LIVE_HEAD):
+                raise RuntimeError("sse_writer refused live delivery")
+        return TurnResult(text=self.LIVE_HEAD + "def")
+
+
+class _MultiEventLiveAdapter(_LiveOnceAgyAdapter):
+    """Стаб multi-event: два content-события в events, оба покрыты живым стримом."""
+
+    PIECE_A = "Кусок первый."
+    PIECE_B = " Кусок второй."
+
+    def execute_turn(
+        self, ctx: TurnContext, sse_writer: "Optional[StreamSink]"
+    ) -> TurnResult:
+        del ctx
+        if sse_writer is not None:
+            if not sse_writer("content", self.PIECE_A):
+                raise RuntimeError("sse_writer refused live delivery")
+            if not sse_writer("content", self.PIECE_B):
+                raise RuntimeError("sse_writer refused live delivery")
+        return TurnResult(
+            text=self.PIECE_A + self.PIECE_B,
+            events=(
+                TurnEvent("content", self.PIECE_A),
+                TurnEvent("content", self.PIECE_B),
+            ),
+        )
+
+
+class _ToolTurnAdapter(_LiveOnceAgyAdapter):
+    """Стаб tool-хода по протоколу agy: преамбула — reasoning, ответ — content.
+
+    Раунд Совета R3: сервисная преамбула tool-хода маршрутизируется в reasoning
+    ДО живой отправки (инвариант L2) — её нет в content ни в одном лейне;
+    финальный ответ уходит живьём в content и повторяется в events.
+    """
+
+    PREAMBLE = "Сначала прочитаю файл."
+    TOOL = ToolCall(
+        index=0,
+        id="call_parity_read",
+        function=ToolFunction("read_file", '{"Path": "/etc/hostname"}'),
+    )
+
+    def __init__(
+        self, kind: str = "agy", *, live: bool = True, usage: "Usage | None" = None
+    ) -> None:
+        super().__init__()
+        self.kind = kind
+        self.live = live
+        self.turn_usage = usage
+
+    def execute_turn(
+        self, ctx: TurnContext, sse_writer: "Optional[StreamSink]"
+    ) -> TurnResult:
+        del ctx
+        usage = self.turn_usage or Usage()
+        if not self.live:
+            # Tool-only ход без живых байтов: только tool_call-событие и usage.
+            return TurnResult(
+                text="",
+                events=(TurnEvent("tool_call", self.TOOL),),
+                tool_calls=(self.TOOL,),
+                usage=usage,
+            )
+        if sse_writer is not None:
+            if not sse_writer("reasoning_content", self.PREAMBLE):
+                raise RuntimeError("sse_writer refused live delivery")
+            if not sse_writer("content", self.LIVE_TEXT):
+                raise RuntimeError("sse_writer refused live delivery")
+        return TurnResult(
+            text=self.LIVE_TEXT,
+            reasoning=self.PREAMBLE,
+            events=(
+                TurnEvent("content", self.LIVE_TEXT),
+                TurnEvent("tool_call", self.TOOL),
+            ),
+            tool_calls=(self.TOOL,),
+            usage=usage,
+        )
+
+
+class LiveDeliveryReplayGuardTests(BridgeCase):
+    """Инцидент dsh-agy-content-leak: контент, отданный живьём, не переигрывается на доставке.
+
+    Стадия доставки SSE переигрывала `out['events']` целиком для любого бэкенда вне
+    allowlist (droid/stdio_resident): AGY-лейн с живым стримом выдавал ответ дважды
+    (живая дельта + повтор), finish_reason=stop тоже приходил дважды.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.dict(os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        tracker = ModelPenaltyTracker(storage_path=Path(self._tmp.name) / "penalties.json")
+        penalty = mock.patch.object(hub_server, "_PENALTY_TRACKER", tracker)
+        penalty.start()
+        self.addCleanup(penalty.stop)
+        self._tmp_cfg = Path(self._tmp.name) / "no-dynamic-config.json"  # не существует
+        os.environ["BRIDGE_DYNAMIC_CONFIG_PATH"] = str(self._tmp_cfg)
+        for name in _ALL_FLAGS:
+            os.environ[name] = "false"
+        data = load_raw_fleet()
+        hub_server.FLEET = hub_server._build_catalog(data)
+        hub_server.BACKENDS = AdapterRegistry.from_fleet(
+            hub_server.FLEET, ADAPTER_KINDS, lambda: hub_server.FLEET, hub_server
+        )
+        # AGY-бэкенд замещается стабом: спавн реального CLI не нужен, проверяется
+        # только стадия доставки фасада для kind="agy".
+        if hub_server.BACKENDS.get("agy") is not None:
+            hub_server.BACKENDS.unregister("agy")
+        hub_server.BACKENDS.register(_LiveOnceAgyAdapter())
+        self.addCleanup(self._drain_registry)
+
+    def _drain_registry(self) -> None:
+        registry = get_registry()
+        for turn_id in list(registry._entries):  # noqa: SLF001 - страховка изоляции тестов
+            registry.finish(turn_id)
+
+    def _swap_stub(self, adapter: "BackendAdapter") -> None:
+        """Подменяет AGY-бэкенд целевым стабом лейна (регистрация уже сделана в setUp)."""
+        if hub_server.BACKENDS.get("agy") is not None:
+            hub_server.BACKENDS.unregister("agy")
+        hub_server.BACKENDS.register(adapter)
+
+    def _post_stream_and_collect(self) -> tuple[list[str], list[str], list[str]]:
+        """Живой SSE-запрос к gemini-лейну: (content-куски, reasoning-куски, finish-кадры)."""
+        body = {
+            "model": "gemini-4-hydrogen",
+            "messages": [{"role": "user", "content": "привет"}],
+            "stream": True,
+        }
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        try:
+            headers = {"Content-Type": "application/json", "Authorization": "Bearer test-key"}
+            conn.request("POST", "/v1/chat/completions", body=json.dumps(body), headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+        finally:
+            conn.close()
+        self.assertEqual(resp.status, 200, raw[:400])
+        text = raw.decode("utf-8")
+        self.assertIn("data: [DONE]", text)
+        chunks = [
+            json.loads(line[len("data: ") :])
+            for line in text.splitlines()
+            if line.startswith("data: {")
+        ]
+        contents = [
+            piece
+            for chunk in chunks
+            for piece in [chunk["choices"][0]["delta"].get("content")]
+            if piece
+        ]
+        reasonings = [
+            piece
+            for chunk in chunks
+            for piece in [chunk["choices"][0]["delta"].get("reasoning_content")]
+            if piece
+        ]
+        finishes = [
+            chunk["choices"][0]["finish_reason"]
+            for chunk in chunks
+            if chunk["choices"][0].get("finish_reason") is not None
+        ]
+        return contents, reasonings, finishes
+
+    def test_live_streamed_content_is_not_replayed_at_delivery(self) -> None:
+        contents, reasonings, finishes = self._post_stream_and_collect()
+        # Живой стрим уже отдал ответ: стадия доставки не переигрывает его повторно.
+        self.assertEqual(contents, [_LiveOnceAgyAdapter.LIVE_TEXT])
+        self.assertEqual(reasonings, [])
+        self.assertEqual(finishes, ["stop"])
+
+    def test_silent_lane_replays_events_once(self) -> None:
+        """Лейн без живых байтов: events воспроизводятся целиком, ровно один раз."""
+        self._swap_stub(_SilentAgyAdapter())
+        contents, reasonings, finishes = self._post_stream_and_collect()
+        self.assertEqual(contents, [_SilentAgyAdapter.LIVE_TEXT])
+        self.assertEqual(reasonings, [_SilentAgyAdapter.REASONING])
+        self.assertEqual(finishes, ["stop"])
+
+    def test_partial_live_lane_delivers_uncovered_content(self) -> None:
+        """Совет R1: live reasoning + content только в TurnResult — content не теряется.
+
+        Доставка переигрывает только непокрытый живым стримом остаток каждого лейна:
+        reasoning уже ушёл живьём (не дублируется), content приходит из events один раз.
+        """
+        self._swap_stub(_PartialLiveAgyAdapter())
+        contents, reasonings, finishes = self._post_stream_and_collect()
+        self.assertEqual(contents, [_PartialLiveAgyAdapter.LIVE_TEXT])
+        self.assertEqual(reasonings, [_PartialLiveAgyAdapter.REASONING])
+        self.assertEqual(finishes, ["stop"])
+
+    _PARITY_CASES = (
+        ("agy", "reasoning_content"),
+        ("droid", "reasoning_content"),
+        ("stdio_resident", "reasoning_content"),
+        ("zen", "reasoning_content"),
+        ("muse", "reasoning"),
+    )
+
+    def test_parity_live_equals_events_is_not_replayed(self) -> None:
+        """Совет R2: live==events для каждого kind — переигрывания нет.
+
+        Allowlist по backend kind в replay-логике отсутствует: критерий —
+        фактический живой префикс каждого лейна (core/live_delivery_replay.py).
+        """
+        for kind, reasoning_field in self._PARITY_CASES:
+            with self.subTest(kind=kind):
+                self._swap_stub(_ParityLaneAdapter(kind, reasoning_field))
+                contents, reasonings, finishes = self._post_stream_and_collect()
+                self.assertEqual(contents, [_LiveOnceAgyAdapter.LIVE_TEXT], kind)
+                self.assertEqual(reasonings, [_ParityLaneAdapter.REASONING], kind)
+                self.assertEqual(finishes, ["stop"], kind)
+
+    def test_parity_silent_lane_replays_events_once(self) -> None:
+        """Совет R2: лейн без живых байтов каждого kind воспроизводит events ровно 1x."""
+        for kind, reasoning_field in self._PARITY_CASES:
+            with self.subTest(kind=kind):
+                self._swap_stub(_ParitySilentLaneAdapter(kind, reasoning_field))
+                contents, reasonings, finishes = self._post_stream_and_collect()
+                self.assertEqual(contents, [_LiveOnceAgyAdapter.LIVE_TEXT], kind)
+                self.assertEqual(reasonings, [_ParityLaneAdapter.REASONING], kind)
+                self.assertEqual(finishes, ["stop"], kind)
+
+    def test_live_events_divergence_is_fail_open_no_loss(self) -> None:
+        """Совет R2 (ДЕФЕКТ): live != префикс events — событие не отрезается.
+
+        Живой XYZ и replay-ABC не совпали: клиент получает оба текста целиком;
+        молчаливая потеря начала канонического ответа исключена (fail-open).
+        """
+        self._swap_stub(_DivergentLiveAdapter())
+        contents, reasonings, finishes = self._post_stream_and_collect()
+        self.assertEqual(contents, [_DivergentLiveAdapter.LIVE_OTHER, _LiveOnceAgyAdapter.LIVE_TEXT])
+        self.assertEqual(reasonings, [])
+        self.assertEqual(finishes, ["stop"])
+
+    def test_partial_prefix_replays_only_uncovered_tail(self) -> None:
+        """Совет R2: частичный префикс внутри одного события — доставляется только хвост."""
+        self._swap_stub(_PartialPrefixLiveAdapter())
+        contents, _reasonings, finishes = self._post_stream_and_collect()
+        self.assertEqual(contents, [_PartialPrefixLiveAdapter.LIVE_HEAD, "def"])
+        self.assertEqual(finishes, ["stop"])
+
+    def test_multi_event_same_kind_full_live_coverage(self) -> None:
+        """Совет R2: несколько events одного kind против кумулятивного живого префикса."""
+        self._swap_stub(_MultiEventLiveAdapter())
+        contents, _reasonings, finishes = self._post_stream_and_collect()
+        self.assertEqual(
+            contents, [_MultiEventLiveAdapter.PIECE_A, _MultiEventLiveAdapter.PIECE_B]
+        )
+        self.assertEqual(finishes, ["stop"])
+
+    def _post_stream_and_chunks(self) -> list[dict]:
+        """Живой SSE-запрос: список всех разобранных чанков потока."""
+        body = {
+            "model": "gemini-4-hydrogen",
+            "messages": [{"role": "user", "content": "прочитай файл"}],
+            "stream": True,
+        }
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        try:
+            headers = {"Content-Type": "application/json", "Authorization": "Bearer test-key"}
+            conn.request("POST", "/v1/chat/completions", body=json.dumps(body), headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+        finally:
+            conn.close()
+        self.assertEqual(resp.status, 200, raw[:400])
+        text = raw.decode("utf-8")
+        return [
+            json.loads(line[len("data: ") :])
+            for line in text.splitlines()
+            if line.startswith("data: {")
+        ]
+
+    def test_tool_calls_live_turn_routes_preamble_to_reasoning(self) -> None:
+        """Совет R3: tool-ход с живым стримом — преамбула в reasoning, ответ в content.
+
+        Сервисная преамбула маршрутизируется в reasoning ДО живой отправки
+        (инвариант L2): в content её нет ни в одном кадре; финальный ответ —
+        ровно 1x живьём (guard снимает replay), tool_call-кадр один,
+        finish_reason=tool_calls ровно один.
+        """
+        self._swap_stub(_ToolTurnAdapter(kind="agy", live=True))
+        chunks = self._post_stream_and_chunks()
+        contents = [
+            piece
+            for chunk in chunks
+            for piece in [chunk["choices"][0]["delta"].get("content")]
+            if piece
+        ]
+        reasonings = [
+            piece
+            for chunk in chunks
+            for piece in [chunk["choices"][0]["delta"].get("reasoning_content")]
+            if piece
+        ]
+        tool_calls = [
+            call
+            for chunk in chunks
+            for call in chunk["choices"][0]["delta"].get("tool_calls") or []
+        ]
+        finishes = [
+            chunk["choices"][0]["finish_reason"]
+            for chunk in chunks
+            if chunk["choices"][0].get("finish_reason") is not None
+        ]
+        self.assertEqual(contents, [_LiveOnceAgyAdapter.LIVE_TEXT])
+        self.assertNotIn(_ToolTurnAdapter.PREAMBLE, "".join(contents), "preamble leaked into content")
+        self.assertEqual(reasonings, [_ToolTurnAdapter.PREAMBLE])
+        self.assertEqual(len(tool_calls), 1)
+        self.assertEqual(tool_calls[0]["function"]["name"], "read_file")
+        self.assertEqual(finishes, ["tool_calls"])
+
+    def test_tool_only_usage_keeps_single_finish_per_kind(self) -> None:
+        """Совет R3 (ДЕФЕКТ): usage-кадр не дублирует finish ни для одного kind.
+
+        Прежняя ветка kind=='droid' маскировала двойной finish_reason для
+        остальных лейнов (seat 1 R3). Семантика протокола: терминальный кадр
+        уже излучил finish — usage-кадр несёт finish=None для ЛЮБОГО kind.
+        Параметризация по всем 5 kind ловит регресс обеих сторон.
+        """
+        for kind, _reasoning_field in self._PARITY_CASES:
+            with self.subTest(kind=kind):
+                self._swap_stub(_ToolTurnAdapter(kind=kind, live=False, usage=Usage(10, 20)))
+                chunks = self._post_stream_and_chunks()
+                finishes = [
+                    chunk["choices"][0]["finish_reason"]
+                    for chunk in chunks
+                    if chunk["choices"][0].get("finish_reason") is not None
+                ]
+                usage_frames = [chunk for chunk in chunks if chunk.get("usage")]
+                self.assertEqual(finishes, ["tool_calls"], kind)
+                self.assertTrue(usage_frames, f"{kind}: usage-кадр с ненулевыми токенами обязан прийти")
+                for frame in usage_frames:
+                    self.assertIsNone(frame["choices"][0].get("finish_reason"), kind)
 
 
 if __name__ == "__main__":
