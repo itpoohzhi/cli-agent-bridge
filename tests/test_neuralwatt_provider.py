@@ -46,23 +46,25 @@ def test_opencode_go_primary_routing_and_neuralwatt_reserve_order() -> None:
 
     models_by_id = {m["id"]: m for m in fleet["models"]}
     ds = models_by_id["deepseek-v4.1-flash"]
-    assert ds["backend"] == "opencode-go"
-    assert ds["name"] == "DeepSeek V4.1 Flash (OpenCode Go bridge)"
+    assert ds["backend"] == "openkodo"
+    assert ds["upstream_model"] == "deepseek-v4.1-flash-1214"
+    assert ds["name"] == "DeepSeek V4.1 Flash (OpenKodo upstream 1214)"
     assert ds["efforts"] == ["off", "low", "high", "max"]
     assert ds["default_effort"] == "high"
     assert ds["context_window"] == 1000000
-    assert ds["max_tokens"] == 384000
+    assert ds["max_tokens"] == 65536
 
     # deepseek-direct отключён в providers.d/deepseek-direct.yaml (enabled: false, Wave B3).
-    # Явный нулевой вес NeuralWatt оставляет его резервом и исключает из основного выбора.
+    # Директива владельца 21.12.2026: openkodo primary (upstream 1214), opencode-go первый резерв, neuralwatt weight 0.
     routes = {r["backend"]: (r["weight"], r["priority"]) for r in ds["routing"]["routes"]}
     assert routes == {
-        "opencode-go": (100, 10),
+        "openkodo": (100, 3),
+        "opencode-go": (0, 4),
         "neuralwatt": (0, 5),
     }
     for i in range(100):
         order = list(route_order("deepseek-v4.1-flash", ds, f"seed-{i}"))
-        assert order == ["opencode-go", "neuralwatt"]
+        assert order == ["openkodo", "opencode-go", "neuralwatt"]
 
     # Новые модели NeuralWatt Standard и Flex
     assert models_by_id["glm-5.3"]["backend"] == "neuralwatt"
@@ -86,17 +88,17 @@ def test_compile_from_disk_accepts_neuralwatt_and_flex_together() -> None:
     assert "neuralwatt" in res.fleet["backends"]
     assert "neuralwatt-flex" in res.fleet["backends"]
     ds_entry = next(m for m in res.fleet["models"] if m["id"] == "deepseek-v4.1-flash")
-    assert ds_entry["backend"] == "opencode-go"
+    assert ds_entry["backend"] == "openkodo"
 
 
-def test_deepseek_public_card_advertises_384000_and_max_without_internal_gate() -> None:
+def test_deepseek_public_card_advertises_openkodo_caps_and_max_without_internal_gate() -> None:
     import server
 
     assert "deepseek-v4.1-flash" not in server.INTERNAL_MODEL_IDS
     assert "deepseek-v4.1-flash-free" in server.INTERNAL_MODEL_IDS
     card = next(c for c in server._build_models_list() if c["id"] == "deepseek-v4.1-flash")
-    assert card["owned_by"] == "opencode-go"
-    assert card["max_output_tokens"] == 384000
+    assert card["owned_by"] == "openkodo"
+    assert card["max_output_tokens"] == 65536
     fields = server.resolve_model_effort_fields("deepseek-v4.1-flash", server._effort_specs())
     assert fields is not None
     assert tuple(fields.supported_efforts) == ("off", "low", "high", "max")

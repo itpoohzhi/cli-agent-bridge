@@ -59,16 +59,17 @@ def test_new_1214_model_is_primary_with_supported_efforts() -> None:
     assert model["max_tokens"] == 65536
 
 
-def test_served_models_are_1214_and_haiku() -> None:
+def test_served_models_are_logical_flash_1214_and_haiku() -> None:
     doc = _manifest()
-    assert doc["discovery"]["static"] == ["deepseek-v4.1-flash-1214", "claude-haiku-5-5"]
-    assert set(doc["models_overrides"]) == {"deepseek-v4.1-flash-1214", "claude-haiku-5-5"}
-    assert set(doc["family_rule"]["exact_map"]) == {"deepseek-v4.1-flash-1214", "claude-haiku-5-5"}
+    assert doc["discovery"]["static"] == ["deepseek-v4.1-flash-1214", "deepseek-v4.1-flash", "claude-haiku-5-5"]
+    assert set(doc["models_overrides"]) == {"deepseek-v4.1-flash-1214", "deepseek-v4.1-flash", "claude-haiku-5-5"}
+    assert set(doc["family_rule"]["exact_map"]) == {"deepseek-v4.1-flash-1214", "deepseek-v4.1-flash", "claude-haiku-5-5"}
 
 
 def test_family_mapping_is_deepseek_and_anthropic() -> None:
     assert _manifest()["family_rule"]["exact_map"] == {
         "deepseek-v4.1-flash-1214": "DeepSeek",
+        "deepseek-v4.1-flash": "DeepSeek",
         "claude-haiku-5-5": "Anthropic",
     }
 
@@ -93,6 +94,19 @@ def test_fleet_haiku_routes_include_openkodo_reserve() -> None:
         "opencode-go-claude": (0, 15, 128000),
         "openkodo": (0, 20, 64000),
     }
+
+
+def test_logical_flash_is_primary_and_maps_upstream_to_1214() -> None:
+    model = _manifest()["models_overrides"]["deepseek-v4.1-flash"]
+    assert model["upstream_model"] == "deepseek-v4.1-flash-1214"
+    assert model["route_weight"] == 100
+    assert model["route_priority"] == 3
+    assert model["efforts"] == ["off", "low", "high", "max"]
+    assert model["default_effort"] == "high"
+    assert model["context_window"] == 1000000
+    assert model["max_tokens"] == 65536
+    assert model["input"] == ["text"]
+    assert model["images"] == {"status": "unverified"}
 
 
 def test_off_effort_maps_to_none() -> None:
@@ -131,6 +145,24 @@ def test_fleet_1214_aliases_point_to_openkodo() -> None:
         assert alias["backend"] == PROVIDER
         assert alias["backend_id"] == "deepseek-v4.1-flash-1214"
         assert alias["effort"] == effort
+
+
+def test_fleet_logical_flash_primary_is_openkodo_with_opencode_go_reserve() -> None:
+    from core.transport_routing import route_order
+
+    fleet = _fleet()
+    model = _model(fleet, "deepseek-v4.1-flash")
+    assert model["backend"] == PROVIDER
+    assert model["upstream_model"] == "deepseek-v4.1-flash-1214"
+    assert model["max_tokens"] == 65536
+    routes = {r["backend"]: (r["weight"], r["priority"]) for r in model["routing"]["routes"]}
+    assert routes == {
+        "openkodo": (100, 3),
+        "opencode-go": (0, 4),
+        "neuralwatt": (0, 5),
+    }
+    for seed in (f"order-{i}" for i in range(32)):
+        assert list(route_order("deepseek-v4.1-flash", model, seed)) == ["openkodo", "opencode-go", "neuralwatt"]
 
 
 def test_fleet_existing_models_untouched() -> None:

@@ -42,6 +42,7 @@ PRIMARY = {
     "claude-haiku-5-5": "claude-p",
     "gemini-4-carbon": "agy",
     "gpt-6.1-terra": "codex",
+    "deepseek-v4.1-flash": "openkodo",
 }
 ALTERNATES = {
     "gpt-6.1-sol": ["openai-key-2", "openai-key-3", "droid"],
@@ -49,9 +50,7 @@ ALTERNATES = {
     "claude-sonnet-5-5": ["agy", "claude-p-bridge-http", "droid"],
     "claude-haiku-5-5": ["claude-p-bridge-http", "opencode-go-claude"],
 }
-DIRECT_MODELS = (
-    "deepseek-v4.1-flash",
-)  # вне Droid: OpenCode Go с резервным NeuralWatt и отключёнными старыми маршрутами
+DIRECT_MODELS: tuple[str, ...] = ()  # вне Droid: deepseek-v4.1-flash переведён в PRIMARY (openkodo)
 SUFFIX_ALIASES = {
     **{
         f"gemini-3.8-flash-droid-{effort}": {
@@ -320,7 +319,7 @@ def test_suffix_alias_resolves_to_base_with_effort(compiled: Any, alias: str) ->
 
 def test_deepseek_flash_is_not_redirected_to_free(compiled: Any) -> None:
     models = build_catalog(compiled.fleet, ADAPTER_KINDS)["models"]
-    assert models["deepseek-v4.1-flash"]["backend"] == "opencode-go"  # не droid и не free
+    assert models["deepseek-v4.1-flash"]["backend"] == "openkodo"  # не droid и не free
     assert "deepseek-v4.1-flash" not in _aliases()
     assert (
         "deepseek-v4.1-flash-free" in models

@@ -169,7 +169,7 @@ def test_real_fleet_model_override_beats_provider_without_bleed(monkeypatch: pyt
     [
         ("claude-sonnet-5-5", ["claude-p=100", "agy=0"], "claude-p"),
         ("muse-ember-1.1", ["muse=0", "opencode-zen-muse=100"], "opencode-zen-muse"),
-        ("deepseek-v4.1-flash", ["neuralwatt=0", "opencode-go=100"], "opencode-go"),
+        ("deepseek-v4.1-flash", ["neuralwatt=0", "opencode-go=0", "openkodo=100"], "openkodo"),
     ],
 )
 def test_real_fleet_multi_route_models_hot_path(

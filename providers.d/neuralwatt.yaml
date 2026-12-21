@@ -1,5 +1,5 @@
 # NeuralWatt Standard (deepseek-v4.1-flash, non-flex) через локальный model-georouter :10830/neuralwatt -> AI-group :10820.
-# Первичный маршрут 100% (priority 5, weight 100) для остальных Standard-моделей; deepseek-v4.1-flash переведён на opencode-go (решение владельца 2026-12-17), здесь его резервный вес 0.
+# Первичный маршрут 100% (priority 5, weight 100) для остальных Standard-моделей; deepseek-v4.1-flash — последний резерв weight 0 priority 5 (primary openkodo priority 3, первый резерв opencode-go priority 4; директива владельца 21.12.2026).
 manifest_version: 1
 provider_id: neuralwatt
 kind: passthrough

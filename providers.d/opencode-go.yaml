@@ -1,4 +1,6 @@
-# Провайдер opencode-go: единственная активная подписка OpenCode Go через :10830/go (основной транспорт deepseek-v4.1-flash, kind passthrough; решение владельца 2026-12-17).
+# Провайдер opencode-go: единственная активная подписка OpenCode Go через :10830/go (kind passthrough).
+# deepseek-v4.1-flash: первый резерв weight 0 priority 4 после openkodo weight 100 priority 3
+# (директива владельца 21.12.2026).
 # Единая точка правды для ключа — текущий активный аккаунт OpenCode Go (~/.config/opencode/opencode-go.key через opencode.json).
 manifest_version: 1
 provider_id: opencode-go
@@ -40,7 +42,8 @@ family_rule:
   exact_map: {deepseek-v4.1-flash: DeepSeek, deepseek-v4.1-flash-speed: DeepSeek}
 models_overrides:
   deepseek-v4.1-flash:
-    route_weight: 100
+    route_weight: 0
+    route_priority: 4
     name: DeepSeek V4.1 Flash (OpenCode Go bridge)
     efforts: ['off', low, high, max]
     default_effort: high
