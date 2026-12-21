@@ -54,7 +54,7 @@ def _monolith_base() -> str:
     return result.stdout.strip()
 
 
-ZERO_GROWTH_MONOLITHS = frozenset({"server.py", "core/route_attempts.py"})
+ZERO_GROWTH_MONOLITHS = frozenset({"server.py", "core/route_attempts.py", "core/passthrough_facade.py"})
 
 
 def _assert_monolith_numstat(rows: list[list[str]]) -> None:
@@ -166,13 +166,15 @@ def test_fleet_delta_only_allowed_additions() -> None:
     # Later provider/catalogue waves are intentional. Freeze their measured state;
     # any subsequent edit still needs explicit review of this exact snapshot.
     raw = (ROOT / "fleet.json").read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == "69fc62b925a4168722cb3ee313f0381122b844deaeaab551e024fa0d0cf8f7f9"
+    assert hashlib.sha256(raw).hexdigest() == "14681767377b8e590a111e37d0a7e708e1d321b831dfab8600977142b09341dc"
     cur = json.loads(raw)
-    assert cur["backends"][BRIDGE]["kind"] == "passthrough"
+    # Single-bridge: agy хостится хабом нативно (kind: agy), без внешнего passthrough.
+    assert cur["backends"]["agy"]["kind"] == "agy"
     models = {m["id"]: m for m in cur["models"]}
-    for mid in (SONNET, "claude-haiku-5-5"):
-        routes = models[mid]["routing"]["routes"]
-        assert any(r["backend"] == BRIDGE and r["weight"] == 0 for r in routes)
+    routes = models[SONNET]["routing"]["routes"]
+    assert any(r["backend"] == "agy" and r["weight"] == 0 for r in routes)
+    routes = models["claude-haiku-5-5"]["routing"]["routes"]
+    assert any(r["backend"] == "opencode-go-claude" and r["weight"] == 0 for r in routes)
 
 
 def _complexity(node: ast.AST) -> int:
@@ -193,7 +195,7 @@ def _arg_count(node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
 
 
 def test_modularity_file_and_function_budgets() -> None:
-    for rel in (*SMALL_PY, "providers.d/claude-p-bridge-http.yaml"):
+    for rel in SMALL_PY:
         text = (ROOT / rel).read_text(encoding="utf-8")
         assert len(text.splitlines()) <= 300, rel
     for rel in SMALL_PY:
