@@ -17,6 +17,7 @@ from core.backend_routing_models import (
     TurnEvent,
     TurnResult,
 )
+from core.live_invoke_policy import live_invoke_normalization_enabled
 from core.resident_history import build_assistant_transcript_item
 from core.tool_emulation import StreamNormalizer
 from core.tool_emulation import sanitize_tool_call  # pyright: ignore[reportUnknownVariableType]
@@ -98,6 +99,7 @@ class LiveToolStreamBridge:
                 strict_live=True,
                 tool_schemas=self._tool_schemas,
             )
+            self._normalizer.configure_invoke_envelopes(live_invoke_normalization_enabled())
 
     def _emit_content(self, text: str) -> None:
         if not text:

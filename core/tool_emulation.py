@@ -60,6 +60,7 @@ from core.tool_mode import (
     rejected_envelope_prefix_len,
     _tool_choice_none as _tool_choice_none,
 )
+from core.stream_tag_prefix import has_tool_prefix_candidate, invoke_normalizable_envelope, partial_prefix_len
 
 logger = logging.getLogger(__name__)
 _recover_trailing_braces = _tbp.recover_trailing_braces
@@ -1594,6 +1595,7 @@ class StreamNormalizer:
         self._post_call_state = _tpcp.PostCallState.ACTIVE
         self._tool_buf: _tsb.ToolStreamBuffer | None = None
         self._tail_suppressed = False
+        self._invoke_envelopes_enabled = True
 
     def _apply_mode_spec(self, mode_spec: NormalizerModeSpec) -> None:
         # OFF/FORBID+TEXT: проза с tool-like тегами без fail-closed (REQ-P3-003, AD-010).
@@ -1602,6 +1604,7 @@ class StreamNormalizer:
         self._reject_tools = active and mode_spec.mode is not ToolMode.EMULATE
         # EMULATE+strict_live тоже fail-closed: голый конверт вне <tool_call> — утечка.
         self._reject_envelopes = self._reject_tools or (active and self.strict_live)
+        self._live_invoke_envelopes = self._invoke_envelopes_enabled and mode_spec.mode is ToolMode.EMULATE
         if mode_spec.mode is ToolMode.EMULATE:
             self._parser = ToolCallParser(
                 self._emit_content,
@@ -1640,6 +1643,11 @@ class StreamNormalizer:
             self._parser._diagnostic_window_chars = policy.diagnostic_window_chars
             self._parser._diagnostic_redact_margin_chars = policy.diagnostic_redact_margin_chars
             self._parser.configure_json_repair(policy.json_repair_enabled)
+
+    def configure_invoke_envelopes(self, enabled: bool) -> None:
+        """LIVE-INVOKE-001: kill-switch текстовых invoke/execute-конвертов (дефолт включено)."""
+        self._invoke_envelopes_enabled = bool(enabled)
+        self._live_invoke_envelopes = self._invoke_envelopes_enabled and self._parser is not None
 
     def suppress_tail(self) -> None:
         self._tail_suppressed, self._buf, self._state, self._tool_buf = True, "", "text", None
@@ -1745,15 +1753,8 @@ class StreamNormalizer:
                 self._parser.feed(text)
 
     def _partial_prefix_len(self, literals) -> int:
-        """Длина хвоста буфера — собственного префикса одного из литералов."""
-        best = 0
-        for literal in literals:
-            limit = min(len(literal) - 1, len(self._buf))
-            for length in range(limit, best, -1):
-                if self._buf[-length:] == literal[:length]:
-                    best = length
-                    break
-        return best
+        """Фасад к ``core.stream_tag_prefix.partial_prefix_len``."""
+        return partial_prefix_len(self._buf, literals)
 
     def _drain(self, final: bool) -> None:
         while not self._tail_suppressed:
@@ -1766,11 +1767,18 @@ class StreamNormalizer:
             elif not self._drain_text(final):
                 return
 
+    def _rejected_envelope_candidate(self) -> tuple[int, str] | None:
+        """Первый tool-конверт как orphan-кандидат; invoke-нормализуемые — мимо (в парсер)."""
+        envelope = find_rejected_envelope(self._buf) if self._reject_envelopes else None
+        if envelope is not None and self._live_invoke_envelopes and invoke_normalizable_envelope(envelope[1]):
+            return None
+        return envelope
+
     def _drain_text(self, final: bool) -> bool:
         """S_PREFIX_HOLD не считается открытым блоком S_TOOL_GATE."""
         found = ((self._buf.find(item[0]), item) for item in self._candidates)
         found = min((item for item in found if item[0] >= 0), key=lambda item: item[0], default=None)
-        envelope = find_rejected_envelope(self._buf) if self._reject_envelopes else None
+        envelope = self._rejected_envelope_candidate()
         if envelope is not None and (found is None or envelope[0] <= found[0]):
             found = (envelope[0], (envelope[1], "orphan", ""))
         if found is None:
@@ -1791,16 +1799,8 @@ class StreamNormalizer:
             return True
         return self._handle_candidate(candidate, final)
 
-    def _has_tool_prefix_candidate(self, text: str) -> bool:
-        """True — удержанный хвост оборван на префиксе тега; голый `</` — не префикс."""
-        if len(text) < 2 or text == "</":
-            return False
-        if any(literal.startswith(text) for literal, _kind, tag in self._candidates if not tag):
-            return True
-        return self._reject_envelopes and rejected_envelope_prefix_len(text) == len(text)
-
     def _finish_prefix_hold(self) -> None:
-        if self._reject_tools and self._has_tool_prefix_candidate(self._buf):
+        if self._reject_tools and has_tool_prefix_candidate(self._buf, self._candidates, self._reject_envelopes):
             if _code_context(self._doc + self._buf, len(self._doc), True) != "code":
                 raise LiveParserError("unresolved tool/service tag prefix at finish")
         if self._parser is not None:

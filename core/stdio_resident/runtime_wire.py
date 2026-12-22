@@ -22,11 +22,11 @@ from core.stdio_resident.protocol_driver import DecodedChunk
 from core.stdio_resident.resident_poll_slice import PollSliceOptions, assert_child_alive, read_next_with_poll_slice, resolve_keepalive_interval_s
 from core.stdio_resident.runtime_types import PreDispatchResidentError, ResidentCancelledError, ResidentStreamError, TurnTimeoutError
 from core.stdio_resident.session_manager import _build_cancel_payload, _track_fsm_ids
+from core.stdio_resident.activity_kinds import useful_activity_kind as _useful_activity_kind
 from core.stdio_resident.slot_mcp_gateway import build_or_reuse_turn_mcp_context, default_slot_mcp_registry
 from core.stdio_resident.terminal_reconcile import TerminalTextReconciler, should_reconcile_protocol
 from core.stdio_resident.turn_binding import TurnBindingError, verify_binding_receipt
 from core.stdio_resident.turn_deadlines import _TurnDeadlines, _resolve_deadlines
-from core.timeout_ladder import ActivityKind
 logger = logging.getLogger(__name__)
 def _resolve_spawn_env(driver: Any, fwd_env: Mapping[str, str], iso: Any) -> dict[str, str] | None:
     base_env = {**os.environ, **fwd_env}
@@ -120,18 +120,6 @@ def _decode_tagged_line(driver: Any, handle: Any, tagged: Any, turn_ctx: dict[st
     return chunk, is_term, bool(chunk)
 def build_turn_deadlines(cfg: object, ctx: Mapping[str, Any], *, now: float | None = None, environ: Mapping[str, str] | None = None) -> _TurnDeadlines:
     return _resolve_deadlines(cfg, ctx, time.monotonic() if now is None else now, environ=environ)
-def _useful_activity_kind(chunk: DecodedChunk | None, is_term: bool) -> ActivityKind | None:
-    if is_term:
-        return ActivityKind.CONTENT
-    if chunk is None:
-        return None
-    if getattr(chunk, "tool_calls", None):
-        return ActivityKind.TOOL_CALLS
-    if getattr(chunk, "text", ""):
-        return ActivityKind.CONTENT
-    if getattr(chunk, "reasoning", "") or getattr(chunk, "reasoning_text", ""):
-        return ActivityKind.REASONING
-    return None
 def _is_useful_chunk(chunk: DecodedChunk | None, is_term: bool) -> bool:  # pyright: ignore[reportUnusedFunction]
     return _useful_activity_kind(chunk, is_term) is not None
 def _read_decoded_step(driver: Any, handle: Any, idle_or_dl: float | _TurnDeadlines, turn_ctx: dict[str, Any], opts: PollSliceOptions) -> tuple[DecodedChunk | None, bool, bool]:

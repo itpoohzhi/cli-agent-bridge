@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from core.stdio_resident.codex_item_activity import item_activity_chunk
 from core.stdio_resident.codex_protocol_fsm import EffectKind, ProtocolEffect
 from core.stdio_resident.protocol_driver import DecodedChunk
 from core.stdio_resident.usage_extract import UsageExtractPolicy, extract_usage_by_policy
@@ -230,7 +231,7 @@ def codex_v2_effects_to_chunk(
         effects, payload, active_thread_id, active_turn_id, guard_enabled
     )
     if not effects and usage is None:
-        return None
+        return item_activity_chunk(payload)
     text, reasoning, error, is_term = _collect_effect_parts(effects)
     return DecodedChunk(
         text=text,
