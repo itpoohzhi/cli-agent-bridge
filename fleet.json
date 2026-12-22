@@ -182,6 +182,36 @@
       "backend": "claude-p",
       "effort": "high"
     },
+    "claude-sonnet-5-6-low": {
+      "backend_id": "claude-sonnet-5-6",
+      "backend": "claude-p",
+      "effort": "low"
+    },
+    "claude-sonnet-5-6-medium": {
+      "backend_id": "claude-sonnet-5-6",
+      "backend": "claude-p",
+      "effort": "medium"
+    },
+    "claude-sonnet-5-6-high": {
+      "backend_id": "claude-sonnet-5-6",
+      "backend": "claude-p",
+      "effort": "high"
+    },
+    "claude-sonnet-5-6-max": {
+      "backend_id": "claude-sonnet-5-6",
+      "backend": "claude-p",
+      "effort": "max"
+    },
+    "claude-opus-5-6-medium": {
+      "backend_id": "claude-opus-5-6",
+      "backend": "claude-p",
+      "effort": "medium"
+    },
+    "claude-opus-5-6-high": {
+      "backend_id": "claude-opus-5-6",
+      "backend": "claude-p",
+      "effort": "high"
+    },
     "claude-haiku-5-5-low": {
       "backend_id": "claude-haiku-5-5",
       "backend": "claude-p",
@@ -2183,6 +2213,22 @@
       }
     },
     {
+      "id": "claude-opus-5-6",
+      "backend": "claude-p",
+      "name": "Claude Opus 5.6 (Claude-p bridge)",
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "default_effort": "high",
+      "context_window": 1000000,
+      "max_tokens": 128000,
+      "images": {
+        "status": "unverified"
+      }
+    },
+    {
       "id": "claude-sonnet-5-5",
       "backend": "claude-p",
       "name": "Claude Sonnet 5.5 (Claude-p bridge)",
@@ -2226,6 +2272,23 @@
             ]
           }
         ]
+      }
+    },
+    {
+      "id": "claude-sonnet-5-6",
+      "backend": "claude-p",
+      "name": "Claude Sonnet 5.6 (Claude-p bridge)",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "max"
+      ],
+      "default_effort": "high",
+      "context_window": 1000000,
+      "max_tokens": 128000,
+      "images": {
+        "status": "unverified"
       }
     },
     {
