@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TypeAlias, cast
 from core import exec_profile_codex_wire as codex_wire
-from core.stdio_resident import codex_service_tier as cst, rate_limit_env as rle, retry_strategy as rs
+from core.stdio_resident import codex_reasoning_summary as crs, codex_service_tier as cst, rate_limit_env as rle, retry_strategy as rs
 
 JsonMap: TypeAlias = Mapping[str, object]
 
@@ -160,7 +160,7 @@ def _start_turn(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
     raw_in = p.get("input")
     items: list[object] = list(cast(list[object], raw_in)) if isinstance(raw_in, list) else [{"type": "text", "text": str(p.get("prompt", ""))}]
     model, effort = _str(p.get("model")) or s.requested_model, _str(p.get("effort")) or s.requested_effort
-    summary = _str(p.get("summary"))
+    summary = crs.wire_summary_or_none(p.get("summary"), origin="turn/start")
     raw_tier = p.get("service_tier") if p.get("service_tier") is not None else p.get("serviceTier")
     wire_tier, next_tier = cst.resolve_turn_wire_tier_with_flag(raw_tier, s.requested_service_tier, cst.TurnWireTierRequest(model=model, current_model=s.requested_model, policy_resolved=bool(p.get("service_tier_resolved", False)), flag_state=event.flag_state))
     params: dict[str, object] = {"threadId": s.thread_id, "input": items}

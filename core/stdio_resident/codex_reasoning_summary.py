@@ -25,14 +25,51 @@ __all__ = [
     "VALID_REASONING_SUMMARIES",
     "enrich_reasoning_summary_params",
     "resolve_reasoning_summary",
+    "validate_reasoning_summary",
+    "wire_summary_or_none",
 ]
 
 
-def _normalize(raw: object) -> str | None:
-    if isinstance(raw, str):
-        value = raw.strip().lower()
-        return value or None
-    return None
+def _normalize(raw: object, *, origin: str) -> str | None:
+    """None — отсутствие; строка — нормализация; иной тип — ValueError (fail-closed)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(
+            f"invalid_reasoning_summary: non-string {raw!r} at {origin} (expected str)"
+        )
+    value = raw.strip().lower()
+    return value or None
+
+
+def validate_reasoning_summary(raw: object, *, origin: str = "wire") -> str:
+    """Строгий wire-валидатор: `auto|concise|detailed|none`; иное — ValueError.
+
+    `None`/пустая строка — отсутствие настройки (возвращает default).
+    """
+    value = _normalize(raw, origin=origin)
+    if value is None:
+        return DEFAULT_REASONING_SUMMARY
+    if value not in VALID_REASONING_SUMMARIES:
+        raise ValueError(
+            f"invalid_reasoning_summary: {value!r} at {origin} (expected one of {sorted(VALID_REASONING_SUMMARIES)})"
+        )
+    return value
+
+
+def wire_summary_or_none(raw: object, *, origin: str = "wire") -> str | None:
+    """Wire-граница: None/пустая строка — отсутствие (None); иное значение — строго.
+
+    Нестроковое значение или недопустимая строка — ValueError (fail-closed до отправки кадра).
+    """
+    value = _normalize(raw, origin=origin)
+    if value is None:
+        return None
+    if value not in VALID_REASONING_SUMMARIES:
+        raise ValueError(
+            f"invalid_reasoning_summary: {value!r} at {origin} (expected one of {sorted(VALID_REASONING_SUMMARIES)})"
+        )
+    return value
 
 
 def resolve_reasoning_summary(
@@ -43,16 +80,16 @@ def resolve_reasoning_summary(
     `none` — штатный kill-switch стриминга reasoning-сводок.
     """
     source = os.environ if env is None else env
-    for raw in (explicit, source.get(REASONING_SUMMARY_ENV)):
-        value = _normalize(raw)
-        if value is None:
-            continue
-        if value not in VALID_REASONING_SUMMARIES:
-            raise ValueError(
-                f"invalid_reasoning_summary: {value!r} (expected one of {sorted(VALID_REASONING_SUMMARIES)})"
-            )
-        return value
-    return DEFAULT_REASONING_SUMMARY
+    value = _normalize(explicit, origin="explicit")
+    if value is None:
+        value = _normalize(source.get(REASONING_SUMMARY_ENV), origin="env")
+    if value is None:
+        return DEFAULT_REASONING_SUMMARY
+    if value not in VALID_REASONING_SUMMARIES:
+        raise ValueError(
+            f"invalid_reasoning_summary: {value!r} (expected one of {sorted(VALID_REASONING_SUMMARIES)})"
+        )
+    return value
 
 
 def enrich_reasoning_summary_params(

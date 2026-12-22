@@ -137,6 +137,36 @@ def test_resolver_fail_closed_on_invalid_values() -> None:
         resolve_reasoning_summary(None, env={REASONING_SUMMARY_ENV: "sometimes"})
 
 
+@pytest.mark.parametrize("bad", [1, 0, False, True, [], {}, 3.5])
+def test_resolver_rejects_non_string_values(bad: object) -> None:
+    """F-001@seat-1/F-001@seat-3 (C1): нестроковое explicit — не отсутствие, а ValueError."""
+    with pytest.raises(ValueError):
+        resolve_reasoning_summary(bad, env={})
+    with pytest.raises(ValueError):
+        resolve_reasoning_summary(None, env={REASONING_SUMMARY_ENV: bad})  # type: ignore[dict-item]
+
+
+def test_resolver_keeps_absence_semantics() -> None:
+    assert resolve_reasoning_summary(None, env={}) == "auto"
+    assert resolve_reasoning_summary("", env={}) == "auto"
+    assert resolve_reasoning_summary("  ", env={}) == "auto"
+
+
+@pytest.mark.parametrize("bad", [1, 0, False, True, [], {}, 3.5, "verbose"])
+def test_fsm_rejects_invalid_summary_before_wire(bad: object) -> None:
+    """F-002@seat-1 (C2): недопустимое summary — ValueError до отправки кадра turn/start."""
+    with pytest.raises(ValueError):
+        _boot_turn(summary=bad)  # type: ignore[arg-type]
+
+
+def test_fsm_empty_string_summary_keeps_absence() -> None:
+    """Пустая строка в payload — отсутствие настройки: ключа `summary` в кадре нет."""
+    _s, frame = _boot_turn(summary="")
+    params = frame["params"]
+    assert isinstance(params, dict)
+    assert "summary" not in params
+
+
 def test_enrich_reasoning_summary_params_sets_wire_field() -> None:
     params = enrich_reasoning_summary_params({"prompt": "PING"}, explicit=None, env={})
     assert params["summary"] == "auto"
@@ -149,7 +179,7 @@ def test_enrich_reasoning_summary_params_sets_wire_field() -> None:
 def test_summary_delta_flows_to_reasoning_chunk_and_sse_lane() -> None:
     """item/reasoning/summaryTextDelta -> DecodedChunk.reasoning -> SSE reasoning_content."""
     s, _ = _summary_delta(_boot_turn()[0], "рассуждаю")
-    s2, effects = _summary_delta(s, "шаг 2", item_id="i2")
+    _s2, effects = _summary_delta(s, "шаг 2", item_id="i2")
     delta_effects = [e for e in effects if e.kind is EF.EMIT_DELTA]
     assert delta_effects, "FSM обязан эмитить reasoning_summary-дельты"
     chunk = codex_v2_effects_to_chunk(
