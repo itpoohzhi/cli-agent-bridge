@@ -74,6 +74,7 @@ def test_codex_image_parts_formats() -> None:
 
 def _fake_driver(monkeypatch: pytest.MonkeyPatch) -> Any:
     mod = ctx_mod
+    monkeypatch.delenv("BRIDGE_CODEX_REASONING_SUMMARY", raising=False)
     monkeypatch.setattr(mod, "read_live_fast_flag", lambda env: None)
     monkeypatch.setattr(mod, "effective_env_for_service_tier", lambda env: {})
     monkeypatch.setattr(mod, "_zero_canon", lambda ctx, current: False)
@@ -109,13 +110,28 @@ def test_encode_v2_without_images_has_no_extra_parts(monkeypatch: pytest.MonkeyP
     for ctx in ({}, {"images": []}, {"images": [{"mime": "text/plain", "data": PNG}]}):
         params = _v2(driver, ctx)
         assert params["input"] == [TEXT_PART]
-        assert set(params) == {"threadId", "input", "exec_plan"}
+        # `summary` — штатное поле wire-контракта turn/start (инцидент 720s/840s:
+        # без него app-server не стримит reasoning-сводки).
+        assert set(params) == {"threadId", "input", "exec_plan", "summary"}
 
 
 def test_encode_v2_with_images(monkeypatch: pytest.MonkeyPatch) -> None:
     driver = _fake_driver(monkeypatch)
     params = _v2(driver, {"images": [{"mime": "image/png", "data": PNG}]})
     assert params["input"] == [TEXT_PART, IMAGE_PART]
+
+
+def test_encode_v2_summary_env_and_ctx_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """C5/C6 (Совет R1): источник summary — os.environ (daemon kill-switch) + явный ctx override."""
+    driver = _fake_driver(monkeypatch)
+    assert _v2(driver, {})["summary"] == "auto"
+    monkeypatch.setenv("BRIDGE_CODEX_REASONING_SUMMARY", "concise")
+    assert _v2(driver, {})["summary"] == "concise"
+    assert _v2(driver, {"reasoning_summary": "none"})["summary"] == "none"
+    with pytest.raises(ValueError):
+        _v2(driver, {"reasoning_summary": "verbose"})
+    with pytest.raises(ValueError):
+        _v2(driver, {"reasoning_summary": 1})
 
 
 def test_driver_encode_turn_parity(monkeypatch: pytest.MonkeyPatch) -> None:
