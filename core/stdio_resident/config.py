@@ -16,12 +16,23 @@ FLAG_PERSISTENT_MCP_GATEWAY_ENABLED = "BRIDGE_STDIO_PERSISTENT_MCP_GATEWAY_ENABL
 FLAG_SUPPRESS_BUILTIN_TOOLS_ENABLED = "BRIDGE_STDIO_SUPPRESS_BUILTIN_TOOLS_ENABLED"
 FLAG_CLEAN_CLI_HOME_ENABLED = "BRIDGE_STDIO_CLEAN_CLI_HOME_ENABLED"
 ENV_CLEAN_CLI_HOME_ROOT = "BRIDGE_STDIO_CLEAN_CLI_HOME_ROOT"
+FLAG_RESIDENT_TOOL_ACTIVITY_ENABLED = "BRIDGE_RESIDENT_TOOL_ACTIVITY_ENABLED"
 
 _S = NumSpec
 
 
 def _read_flag(flag: str, environ: Mapping[str, str] | None = None) -> bool:
     return flag_enabled(flag) if environ is None else env_bool(environ, (flag,), False)
+
+
+def resident_tool_activity_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """TOOL-ACTIVITY-001: события tool-фазы движка двигают idle/first_progress-окно.
+
+    Kill-switch `BRIDGE_RESIDENT_TOOL_ACTIVITY_ENABLED` (дефолт True): `0/false/no/off`
+    возвращает прежний обрыв молчаливой tool-фазы по idle_timeout.
+    """
+    env = os.environ if environ is None else environ
+    return env_bool(env, (FLAG_RESIDENT_TOOL_ACTIVITY_ENABLED,), True)
 
 
 def mcp_tool_capture_enabled(environ: Mapping[str, str] | None = None) -> bool:

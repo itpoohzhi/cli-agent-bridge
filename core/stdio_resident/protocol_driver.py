@@ -34,6 +34,7 @@ class DecodedChunk:
     error: str | None = None
     usage: UsageUpdate | None = None
     total_credits: float | None = None
+    tool_activity: bool = False
 
 
 @runtime_checkable

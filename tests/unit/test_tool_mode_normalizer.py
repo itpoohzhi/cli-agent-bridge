@@ -330,11 +330,20 @@ def test_fenced_envelope_literal_is_lossless_in_every_mode(
     assert not calls
 
 
-@pytest.mark.parametrize("text", ('<invoke name="x">secret</invoke>', "<antml:invoke/>"))
-def test_emulate_strict_rejects_bare_envelope_outside_tool_call(text: str) -> None:
+def test_emulate_strict_normalizes_bare_invoke_envelope_into_tool_call() -> None:
+    """LIVE-INVOKE-001: текстовый invoke-конверт движка в EMULATE+strict — tool_call, не отказ."""
+    norm, content, _, calls = _normalizer("EMULATE", strict_live=True)
+    _feed_chars(norm, '<invoke name="x">secret</invoke>')
+    norm.finish()
+    assert norm.content == "" and not content
+    assert [call["name"] for call in calls] == ["x"]
+
+
+def test_emulate_strict_still_rejects_unsupported_antml_envelope() -> None:
+    """antml-формы invoke-нормализация не поддерживает — fail-closed сохранён."""
     norm, content, _, calls = _normalizer("EMULATE", strict_live=True)
     with pytest.raises(emulation.LiveParserError):
-        _feed_chars(norm, text)
+        _feed_chars(norm, "<antml:invoke/>")
         norm.finish()
     assert norm.content == "" and not content and not calls
 

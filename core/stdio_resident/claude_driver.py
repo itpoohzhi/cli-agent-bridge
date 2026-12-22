@@ -25,7 +25,7 @@ from core.exec_profile_claude_wire import (
 )
 from core.stdio_resident.claude_turn_wire import encode_user_turn
 from core.stdio_resident.codex_std_home import claude_std_filtered_settings_path
-from core.stdio_resident.config import suppress_builtin_tools_enabled
+from core.stdio_resident.config import resident_tool_activity_enabled, suppress_builtin_tools_enabled
 from core.stdio_resident.protocol_driver import (
     DecodedChunk,
     DriverCapabilities,
@@ -114,6 +114,7 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
             return None
 
         text = reasoning = ""
+        tool_activity = False
         event = self._mapping(payload.get("event"))
         if payload.get("type") == "stream_event" and event is not None:
             if event.get("type") == "content_block_delta":
@@ -122,6 +123,13 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
                     text = self._string(delta.get("text"))
                 elif delta is not None and delta.get("type") == "thinking_delta":
                     reasoning = self._string(delta.get("thinking"))
+                elif (
+                    delta is not None
+                    and delta.get("type") == "input_json_delta"
+                    and resident_tool_activity_enabled()
+                ):
+                    # TOOL-ACTIVITY-001: стриминг аргументов tool_use — живой прогресс tool-фазы.
+                    tool_activity = True
 
         is_terminal = payload.get("type") == "result"
         is_error = payload.get("is_error") is True or payload.get("status") == "error"
@@ -143,6 +151,7 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
             tool_calls=tool_calls,
             is_terminal=is_terminal,
             is_tool_stop=tool_stop,
+            tool_activity=tool_activity,
             raw=payload if is_error or error else {},
             error=error,
             usage=extract_claude_usage(payload),
