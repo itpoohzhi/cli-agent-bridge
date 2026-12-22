@@ -109,7 +109,9 @@ def test_encode_v2_without_images_has_no_extra_parts(monkeypatch: pytest.MonkeyP
     for ctx in ({}, {"images": []}, {"images": [{"mime": "text/plain", "data": PNG}]}):
         params = _v2(driver, ctx)
         assert params["input"] == [TEXT_PART]
-        assert set(params) == {"threadId", "input", "exec_plan"}
+        # `summary` — штатное поле wire-контракта turn/start (инцидент 720s/840s:
+        # без него app-server не стримит reasoning-сводки).
+        assert set(params) == {"threadId", "input", "exec_plan", "summary"}
 
 
 def test_encode_v2_with_images(monkeypatch: pytest.MonkeyPatch) -> None:

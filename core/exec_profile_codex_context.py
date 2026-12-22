@@ -14,6 +14,7 @@ from core.exec_profile_codex_wire import is_server_exec_plan
 from core.exec_profile_types import ExecPlan
 from core.stdio_resident.codex_fast_flag_store import read_live_fast_flag
 from core.stdio_resident.codex_protocol_fsm import EffectKind, EventKind, ProtocolEvent, ProtocolPhase, ProtocolState
+from core.stdio_resident.codex_reasoning_summary import enrich_reasoning_summary_params
 from core.stdio_resident.codex_service_tier import effective_env_for_service_tier, enrich_service_tier_params
 from core.stdio_resident.codex_std_home import is_codex_usage_frame_guard_enabled
 from core.subbridge_zero_canon import is_zero_canon_profile
@@ -123,6 +124,9 @@ def encode_codex_v2_turn(driver: Any, prompt: str, turn_context: Mapping[str, An
         build_turn_params(prompt, ctx, zc), explicit=ctx.get("service_tier"),
         fallback_model=driver._state.requested_model, env=eff_env, flag_state=flag_state,
     )
+    # Инцидент req_1b4dea97c6091a1f: без `summary` app-server не стримит reasoning-сводки,
+    # ход без полезных чанков рвётся по first_progress/idle (Vibe 720s, мост 840s).
+    params = enrich_reasoning_summary_params(params, explicit=ctx.get("reasoning_summary"))
     image_parts = codex_image_parts(ctx.get("images"))
     if image_parts:
         params["input"] = [{"type": "text", "text": prompt}, *image_parts]
