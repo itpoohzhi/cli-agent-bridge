@@ -1,13 +1,13 @@
 {
-  "compiled_at": "2026-12-21T20:25:58+0300",
+  "compiled_at": "2026-12-22T04:10:08+0300",
   "compiler_version": 1,
-  "fleet_sha256": "4c953faedf3178616ca83c47e4da6a71c52733515be8df3ebfda5d7951332d77",
+  "fleet_sha256": "5dc802e156e68eb419159fcca472c018a0bbebb1ce063578f098e06b6c45acbc",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
-      "_fleet.yaml": "abae2dff67e1c5729f3c6eca0bb19466e6e56de3a155f19f778d807ecc11f803",
+      "_fleet.yaml": "703fdc08505d6cf85a79a852373851528d168ac2be5b2c0b20c79022a5ed341c",
       "agy.yaml": "71ebd923e036abe9f1824cfa3d8ad7069a264c1158afe8dafc1d5009d1cd975d",
-      "claude-p.yaml": "2750b4b51e153a3d87049a08299388a48f781da630096cd08a5b1219e4d0164a",
+      "claude-p.yaml": "4fff848698572eab445e8df09dde4c461a6e1da67254524fe0bf412dcc005dd7",
       "cloudru.yaml": "81fc64c0f71362d4ccb08a453e59e8b9ebe0d5880226958e2b936f7e85ec6ab5",
       "codex.yaml": "2515ee707cc3595919f48c197614142f3db30d8bae2dc9c255e2ebb06b9d76dd",
       "dashscope-intl-k2.yaml": "ca41f670761df17cda3bb91c6b1f37630f02323c1c8f8b7f2ec4e00098559203",
@@ -37,7 +37,7 @@
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "4e0bc072938dccf92b6c4a34171ddf235d329cea7e1ef3068866b648b771b065"
+    "manifests_sha256": "bbe54a132b825ccbadb1819ebe79db643f24ef9888748addbb9c5d31e9f96f4d"
   },
   "models": {
     "beam-free": {
@@ -99,6 +99,18 @@
       "quota_group": "anthropic-claude",
       "status": "quarantine"
     },
+    "claude-opus-5-6": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "Anthropic",
+      "family_source": "owned_by",
+      "history": [],
+      "in_fleet": true,
+      "provider": "claude-p",
+      "quorum_eligible": false,
+      "quota_group": "anthropic-claude",
+      "status": "quarantine"
+    },
     "claude-sonnet-5-5": {
       "alternates": [
         {
@@ -128,6 +140,18 @@
       "provider": "droid",
       "quorum_eligible": false,
       "quota_group": "factory-droid",
+      "status": "quarantine"
+    },
+    "claude-sonnet-5-6": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "Anthropic",
+      "family_source": "owned_by",
+      "history": [],
+      "in_fleet": true,
+      "provider": "claude-p",
+      "quorum_eligible": false,
+      "quota_group": "anthropic-claude",
       "status": "quarantine"
     },
     "deepseek-v4.1-flash": {
