@@ -26,24 +26,25 @@
 - `bridges/` — специализированные мосты (`agy-bridge`, `muse-bridge`, `opencode-zen-bridge`).
 
 ## Верификация и тесты
-Перед фиксацией любых изменений запускать набор тестов:
+Перед фиксацией любых изменений запускать локальные проверки ниже:
 ```bash
-pytest tests/ -v
+pytest tests/ -q
 ```
 Код должен следовать правилам строгой типизации, не ломать обратную совместимость API и изолировать особенности конкретных вендоров внутри соответствующих адаптеров.
 
-## Локальный Docker-гейт тестов и управляемые хуки $WORK
-Локальный Docker-гейт обязателен перед коммитом и пушем. Он дополняет удалённый CI, а не заменяет его.
+## Локальные проверки перед коммитом и пушем
+Проверки обязательны перед коммитом и пушем и дополняют удалённый CI, а не заменяют его. Запускаются из `.venv` репозитория (`python -m ...`).
 
-- **Единый универсальный фасад:** `~/work/ai_harness/skils/tools/docker-test-gate/run_docker_test_gate.py --repo <WORK> --tier {pre-commit,pre-push,full}`. Согласно Gate 18 дублировать движок гейта в этом репозитории запрещено: репозиторий хранит только корневой маркер.
-- **Корневой маркер:** `.docker-test-gate.json` (`schema: "docker-test-gate-repo/v1"`, `profile: "cli-agent-bridge"`). Схема строгая (`additionalProperties: false`), других полей добавлять нельзя.
-- **Управляемые хуки:** `work_sandbox.py init` автоматически ставит хуки в `$WORK/.git/hooks/{pre-commit,pre-push}`. `core.hooksPath` не используется, хуки никогда не ставятся в `<дом>`, результат не зависит от стартового CWD.
-- **Профиль `py313`** (образ `ai-harness-test-gate:py313`):
-  - `/repo:ro`, `--tmpfs /tmp:rw,exec`, `CLAUDE_P_BRIDGE_WORKSPACE=/tmp/claude-p-workspace`, `AGY_BRIDGE_WORKSPACE=/tmp/agy-workspace`. Writable sub-mounts внутри `/repo:ro` отсутствуют (ноль).
-  - Постоянный volume `/cache`.
-  - `pre-commit` (`--cpus=8`): быстрый `ruff` по staged-файлам, `basedpyright` и затронутые unit-тесты.
-  - `pre-push` (`--cpus=14`): 9 Linux `BASE_TESTS`, изменённые `tests/test_*.py`, прогон `kill_switch` с `BRIDGE_DRAIN_POLICY_ENABLED=0`, а также `ruff`, `basedpyright` и `fleet_compile.py --check`.
+- **Затронутые тесты:** `python -m pytest <изменённые tests/test_*.py и тесты затронутых модулей> -q`. Полный прогон: `python -m pytest tests/ -q`.
+- **Компилятор каталога:** `python tools/fleet_compile.py --check` — собранный каталог эквивалентен `fleet.json`. После правок `providers.d/*.yaml` или `_fleet.yaml`: `python tools/fleet_compile.py --write --output fleet.json --sidecar catalog.lock.json`, затем снова `--check`.
+- **Каталог и профили:** `python3 fleet_check.py` — read-only, секреты не раскрываются. Проверка каталога (классы моделей, схема) выполняется всегда; проверки политики, efforts и профилей DSH требуют внешних входов владельца (`~/Мой диск/Context/models.md`, `~/.hermes/droid-cli-proxy/model-efforts.json`, профили `~/.dsh/profiles/*`). Если входа нет, проверка печатает имя отсутствующего файла и завершается `rc=1` — это состояние окружения, а не дефект правки; блокирует только провал проверки каталога.
+- **Линт:** `python -m ruff check <изменённые .py>` — набор `E4/E7/E9/F` из `ruff.toml`, exit 0.
+- **Типы:** `env -u GITHUB_ACTIONS python -m basedpyright --level error <изменённые .py>` — exit 0 и ноль ошибок (уровень как в CI); предупреждения не блокируют.
+- **Хуки:** автоматической установки хуков в `$WORK` нет; `core.hooksPath` не используется, хуки в `<дом>` не ставятся.
+- **Изоляция рабочих каталогов субмостов:** `CLAUDE_P_BRIDGE_WORKSPACE` и `AGY_BRIDGE_WORKSPACE` переопределяют `workspace/` соответствующего моста; пустое или незаданное значение возвращает дефолт.
 - **Remote CI:** job `drain-macos` сохраняется без изменений (`OPEN-16`).
+
+Внешний Docker-гейт из контура скиллов удалён (коммит `45ed8c5f`, 2026-12-09): его требование и корневой маркер не применяются. Дублировать движок такого гейта в этом репозитории по-прежнему запрещено (Gate 18).
 
 ## Регламент комплексного тестирования мостов и стриминга (L1 / L2 / L3)
 Каждая доработка мостов обязана сопровождаться трехуровневым контролем качества:

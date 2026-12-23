@@ -13,7 +13,7 @@ blue/green-генерацию и вывод из эксплуатации дуб
 ## Предусловия
 
 - Репозиторий чист на коммите, прошедшем Council/ACCEPT, CI зелёный.
-- Локальный Docker-гейт (`pre-push`) зелёный: `~/work/ai_harness/skils/tools/docker-test-gate/run_docker_test_gate.py --repo <WORK> --tier pre-push`.
+- Локальные проверки (`AGENTS.md`, раздел «Локальные проверки перед коммитом и пушем») зелёные: затронутый `pytest`, `fleet_compile.py --check`, `fleet_check.py`, `ruff`, `basedpyright`.
 - `~/work/backups/` смонтирован и доступен на запись.
 - Владелец явно подтвердил начало cutover (см. §«Owner ack»).
 

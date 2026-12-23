@@ -97,15 +97,8 @@ def test_unset_or_blank_env_falls_back_to_default(
     assert Path(result["lc"]) == bridge_dir / "workspace"
 
 
-def test_docker_test_gate_marker_contract() -> None:
-    path = REPO / ".docker-test-gate.json"
-    assert path.is_file()
-    data = cast(object, json.loads(path.read_text(encoding="utf-8")))
-    assert isinstance(data, dict)
-    payload = cast(dict[str, object], data)
-    assert set(payload) == {"schema", "profile"}
-    assert payload["schema"] == "docker-test-gate-repo/v1"
-    assert payload["profile"] == "cli-agent-bridge"
+def test_docker_test_gate_marker_retired() -> None:
+    assert not (REPO / ".docker-test-gate.json").exists()
 
 
 @pytest.mark.parametrize("test_path", BASE_TESTS)
@@ -149,8 +142,10 @@ def test_pyproject_dependencies_are_exact_pins() -> None:
 @pytest.mark.parametrize(
     "token",
     [
-        "run_docker_test_gate.py",
-        ".docker-test-gate.json",
+        "fleet_compile.py --check",
+        "fleet_check.py",
+        "ruff check",
+        "basedpyright",
         ENV_NAME,
         "AGY_BRIDGE_WORKSPACE",
         "drain-macos",

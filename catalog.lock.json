@@ -1,7 +1,7 @@
 {
-  "compiled_at": "2026-12-22T04:10:08+0300",
+  "compiled_at": "2026-12-23T15:20:00+0300",
   "compiler_version": 1,
-  "fleet_sha256": "5dc802e156e68eb419159fcca472c018a0bbebb1ce063578f098e06b6c45acbc",
+  "fleet_sha256": "dc9c68db3d2729217481d0e2a9c3a335c5c0ad72627f7dac4cb14b19baea4ff9",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
@@ -29,7 +29,7 @@
       "opencode-go-sub1.yaml": "cfec5e987e81f50f9e2f1db08296d7b39ce6a91c53f1ff09d52f34a31a2d9913",
       "opencode-go-sub2.yaml": "a0a9a852f7751c54d875ebb71e526a585b263e85bebd9cb9d2533f3fdb5faea7",
       "opencode-go-subq.yaml": "327c0af01bd35b9b8269817872c3253fa282d14fb48f5436a22ae2ebc1203a17",
-      "opencode-go.yaml": "0da3d0e4455ae2221073607e33c3e4834da2b952b925ee3ac6be4f5945c9a21b",
+      "opencode-go.yaml": "bf236bd90e8d6fb2f6dad09a4ba1cc67ae24b5fd6ef4c61c5cfd7ccb2bd21043",
       "opencode-resident.yaml": "8453a5d1911744e0b15096215fc3dbf9d9415f33d1b948a6d0672e24c29295c7",
       "opencode-zen-muse.yaml": "52531c95fddaca92bebcba28558365315504c76f4a016b78f9a7e8153f9fa4ff",
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
@@ -37,7 +37,7 @@
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "bbe54a132b825ccbadb1819ebe79db643f24ef9888748addbb9c5d31e9f96f4d"
+    "manifests_sha256": "4885bb99bc35149227ce0afd8c5c709d673f89da9beceb5ed3864d8211551ea2"
   },
   "models": {
     "beam-free": {
@@ -733,6 +733,18 @@
       "provider": "opencode-resident",
       "quorum_eligible": false,
       "quota_group": "opencode",
+      "status": "quarantine"
+    },
+    "opencode-go/glm-5.3": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "Zhipu",
+      "family_source": "exact_map",
+      "history": [],
+      "in_fleet": true,
+      "provider": "opencode-go",
+      "quorum_eligible": false,
+      "quota_group": "opencode-go",
       "status": "quarantine"
     },
     "qwen4-max": {
