@@ -2751,6 +2751,24 @@
       ]
     },
     {
+      "id": "opencode-go/glm-5.3",
+      "backend": "opencode-go",
+      "name": "GLM 5.3 (OpenCode Go bridge)",
+      "efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "default_effort": "max",
+      "context_window": 1000000,
+      "max_tokens": 131072,
+      "images": {
+        "cli_registry": "explicit_unsupported",
+        "status": "unsupported"
+      },
+      "upstream_model": "glm-5.3"
+    },
+    {
       "id": "step-3.5-flash",
       "backend": "stepfun-plan",
       "name": "Step 3.5 Flash (StepFun Step Plan)",
