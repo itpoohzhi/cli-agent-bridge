@@ -20,6 +20,7 @@ LimitKind: TypeAlias = Literal["calls", "bytes"]
 EXEC_SYNONYMS: frozenset[str] = frozenset(
     {"execute", "run_command", "shell", "terminal"}
 )
+EXEC_TOOL_FAMILY: frozenset[str] = EXEC_SYNONYMS | {"bash"}
 _SHELL_METADATA_TOOLS: frozenset[str] = frozenset({"bash", "pwsh"})
 _COMMAND_ALIASES: tuple[str, ...] = ("cmd", "CommandLine", "script")
 _LEGACY_META_KEYS: tuple[str, ...] = ("summary", "toolSummary", "description")
@@ -176,6 +177,18 @@ def strip_undeclared_bash_metadata(
             _ = args.pop(internal_key, None)
 
 
+def _resolve_exec_name(name: str, schemas: JsonMap | None) -> str:
+    """Сводит exec-семейство к объявленному клиентом имени (при неоднозначности не меняет)."""
+    if schemas is None:
+        return "bash" if name.casefold() in EXEC_SYNONYMS else name
+    if _has_tool_schema(schemas, name):
+        return name
+    if _has_tool_schema(schemas, "bash"):
+        return "bash"
+    matches = [key for key in schemas if key.casefold() in EXEC_SYNONYMS]
+    return matches[0] if len(matches) == 1 else name
+
+
 def canonicalize_tool_invocation(
     name: str,
     arguments: JsonMap,
@@ -188,14 +201,8 @@ def canonicalize_tool_invocation(
     arg_map = _as_map(arguments)
     args: MutableJsonMap = dict(arg_map) if arg_map is not None else {}
     schemas = _as_map(tool_schemas)
-    if clean_name.casefold() in EXEC_SYNONYMS:
-        own_declared = (
-            schemas is not None
-            and _has_tool_schema(schemas, clean_name)
-            and not _has_tool_schema(schemas, "bash")
-        )
-        if not own_declared:
-            clean_name = "bash"
+    if clean_name.casefold() in EXEC_TOOL_FAMILY:
+        clean_name = _resolve_exec_name(clean_name, schemas)
     if clean_name.casefold() not in _SHELL_METADATA_TOOLS:
         return clean_name, args
     if clean_name in _SHELL_METADATA_TOOLS or schemas is not None:
