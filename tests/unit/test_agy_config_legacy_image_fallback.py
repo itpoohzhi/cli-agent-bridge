@@ -31,6 +31,7 @@ def _resolver(
         ({"image_fallback_enabled": False, "IMAGE_FALLBACK_ENABLED": True}, "true", False),
         ({"AGY_IMAGE_FALLBACK_ENABLED": False, "IMAGE_FALLBACK_ENABLED": True}, "true", False),
         ({"IMAGE_FALLBACK_ENABLED": False}, "true", False),
+        ({"image_fallback_enabled": False}, "true", False),
         ({}, "true", True),
         ({}, None, False),
         (None, "true", True),

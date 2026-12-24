@@ -256,6 +256,13 @@ def test_non_image_names_become_neutral_bin(
     assert sorted(files) == [f"image-{index}.bin" for index in range(4)]
 
 
+def test_image_suffix_uses_last_extension_case_insensitively(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, files = _stage(monkeypatch, tmp_path, ("SHOT.PNG", "shell.sh.png", "AGENTS.png.md"))
+    assert files == {"SHOT.PNG": b"0", "shell.sh.png": b"1", "image-2.bin": b"2"}
+
+
 def test_duplicate_image_names_stay_distinct(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

@@ -181,6 +181,8 @@ def resolve_exec_tool_name(
     name: str, schemas: JsonMap | None, *, fallback_to_bash_without_schema: bool = True
 ) -> str:
     """Сводит имя exec-семейства к объявленному клиентом (при неоднозначности не меняет)."""
+    if name.casefold() not in EXEC_TOOL_FAMILY:
+        return name
     if schemas is None:
         if fallback_to_bash_without_schema and name.casefold() in EXEC_SYNONYMS:
             return "bash"
@@ -213,7 +215,7 @@ def _normalize_renamed_exec_args(
 ) -> None:
     """Приводит аргументы переименованного exec-вызова к объявленному ``command``."""
     params = resolve_parameters_schema(tool_name, schemas)
-    if params is None or "command" in args or "command" not in _declared_parameter_names(params):
+    if params is None or "command" not in _declared_parameter_names(params):
         return
     _promote_command_alias(args)
     strip_undeclared_bash_metadata(

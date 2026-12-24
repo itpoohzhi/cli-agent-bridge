@@ -74,6 +74,27 @@ def test_resolve_exec_tool_name_parity(
     assert canonicalize_tool_invocation(called, {}, schemas)[0] == expected
 
 
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"command": "id", "cmd": "pwd", "description": "d"},
+        {"command": "id", "description": "d"},
+    ],
+)
+def test_renamed_exec_tool_drops_extras_when_command_present(
+    arguments: dict[str, object],
+) -> None:
+    original = dict(arguments)
+    result = canonicalize_tool_invocation("bash", arguments, _schemas(("terminal",)))
+    assert result == ("terminal", {"command": "id"})
+    assert arguments == original
+
+
+def test_resolve_exec_tool_name_keeps_non_exec_tool() -> None:
+    assert resolve_exec_tool_name("read_file", _schemas(("terminal",))) == "read_file"
+    assert resolve_exec_tool_name("read_file", None) == "read_file"
+
+
 def test_resolve_exec_tool_name_without_bash_fallback() -> None:
     resolved = resolve_exec_tool_name("terminal", None, fallback_to_bash_without_schema=False)
     assert resolved == "terminal"
