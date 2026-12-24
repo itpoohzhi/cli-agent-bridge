@@ -1,7 +1,7 @@
 {
-  "compiled_at": "2026-12-23T15:20:00+0300",
+  "compiled_at": "2026-12-24T19:58:35+0300",
   "compiler_version": 1,
-  "fleet_sha256": "dc9c68db3d2729217481d0e2a9c3a335c5c0ad72627f7dac4cb14b19baea4ff9",
+  "fleet_sha256": "3694ebe26f1ab2702432e1888d2a83d779e4a7b3065ec9b56d3f66ffe82a2d83",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
@@ -19,6 +19,7 @@
       "gigachat-corp.yaml": "9d2057f720ce39f913a6a9d600391fab72e66a60a4c881b0f9ac2f28797d147f",
       "minimax-plan.yaml": "f2305b21433a7853230b5afd089f7775beb9d21235dd4bb38457c6095b02f772",
       "muse.yaml": "c987867b4126e807cce5cbff7ca76bd7ac6de21a3afe47925498fe91bbb4b155",
+      "nanogpt.yaml": "38f4d310a40b9cfe5a0bb008a284e05c73ebe84f4847e5fa73a4ab6a1c61eac9",
       "neuralwatt-flex.yaml": "fc6264b9ff09069f9f9936d2bd364cf313ab5a992562ac048684b55bd692112d",
       "neuralwatt-speed.yaml": "2f9606892d6cd4f4a39ed725cf426fbca6fcf4ed2d4731c4ca47ba2a6e6d4453",
       "neuralwatt.yaml": "cb9dc64b8aaa2afb02f04b1c98a7da9baeee9f0708ba3322b9d9d6337094be39",
@@ -37,7 +38,7 @@
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "4885bb99bc35149227ce0afd8c5c709d673f89da9beceb5ed3864d8211551ea2"
+    "manifests_sha256": "779ca9bf9b36b77daa8a624c557c10c6d5cf9a1c6d1f0cc8018e345ba9b9ae00"
   },
   "models": {
     "beam-free": {
@@ -235,6 +236,18 @@
       "provider": "neuralwatt-speed",
       "quorum_eligible": false,
       "quota_group": "neuralwatt-speed",
+      "status": "quarantine"
+    },
+    "deepseek/deepseek-v4.1-flash-1214-uncensored": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "DeepSeek",
+      "family_source": "exact_map",
+      "history": [],
+      "in_fleet": true,
+      "provider": "nanogpt",
+      "quorum_eligible": false,
+      "quota_group": "nanogpt",
       "status": "quarantine"
     },
     "flint-40b-free": {
@@ -850,6 +863,30 @@
       "quorum_eligible": false,
       "quota_group": "opencode-go",
       "status": "quarantine"
+    },
+    "z-ai/glm-5.3-flash-uncensored": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "Z.ai",
+      "family_source": "exact_map",
+      "history": [],
+      "in_fleet": true,
+      "provider": "nanogpt",
+      "quorum_eligible": false,
+      "quota_group": "nanogpt",
+      "status": "quarantine"
+    },
+    "z-ai/glm-5.4": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "Z.ai",
+      "family_source": "exact_map",
+      "history": [],
+      "in_fleet": true,
+      "provider": "nanogpt",
+      "quorum_eligible": false,
+      "quota_group": "nanogpt",
+      "status": "quarantine"
     }
   },
   "providers": {
@@ -1137,6 +1174,22 @@
       "max_concurrent": 64,
       "quota_group": "meta-muse",
       "timeout_s": 600
+    },
+    "nanogpt": {
+      "allow_base_url": [
+        {
+          "host": "127.0.0.1",
+          "path_prefix": "/nanogpt/v1",
+          "port": 10830,
+          "scheme": "http"
+        }
+      ],
+      "bridge": true,
+      "enabled": true,
+      "kind": "passthrough",
+      "max_concurrent": 8,
+      "quota_group": "nanogpt",
+      "timeout_s": 300
     },
     "neuralwatt": {
       "allow_base_url": [
