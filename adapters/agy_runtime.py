@@ -5,16 +5,17 @@ from __future__ import annotations
 import contextlib
 import os
 import io
-import json
+import re
 import select
 import shutil
 import signal
 import subprocess
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import cast, final
 
 from adapters.agy_config import AgyConfigResolver, AgyConfigSnapshot
 from adapters.agy_state import AgyAdapterState
@@ -22,10 +23,13 @@ from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from core.backend_adapter import (
     BackendProtocolError, BackendUnavailable, StreamSink, TurnContext, TurnResult, Usage,
 )
+from core.backend_routing_models import TurnEvent
 from core.context_overflow_wire import build_context_overflow_request_error
 from core.lossless_chunker import ChunkLimitExceededError
 from core.lossless_turn_delivery import AckAction, SyntheticAckGate, TurnFramePlan, build_cold_turn_frames
 from core.stdio_resident.terminal_reconcile import TerminalTextReconciler, should_reconcile_protocol
+from core.stdio_resident.tool_turn_outcome import LiveToolStreamBridge
+from core.tool_emulation import LiveParserError
 
 __all__ = ("AgyTurnPolicy", "AgyRuntime")
 
@@ -39,6 +43,84 @@ class AgyTurnPolicy:
     image_fallback_enabled: bool
     zero_canon_enabled: bool
     config_revision: int
+
+
+_SAFE_IMAGE_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
+_SAFE_IMAGE_SUFFIX_RE = re.compile(r"[.][A-Za-z0-9]{1,10}")
+
+
+def _staged_image_name(raw: object, index: int) -> str:
+    """Безопасный basename вложения; для небезопасного имени сохраняется только расширение."""
+    name = os.path.basename(raw) if isinstance(raw, str) else ""
+    if _SAFE_IMAGE_NAME_RE.fullmatch(name):
+        return name
+    suffix = os.path.splitext(name)[1]
+    return f"image-{index}{suffix if _SAFE_IMAGE_SUFFIX_RE.fullmatch(suffix) else ''}"
+
+
+@final
+class _TurnStream:
+    """Дельты одного хода: при эмуляции через LiveToolStreamBridge, иначе напрямую."""
+
+    def __init__(self, ctx: TurnContext, writer: StreamSink | None) -> None:
+        self._ctx: TurnContext = ctx
+        self._writer: StreamSink | None = writer
+        self._texts: list[str] = []
+        self._thoughts: list[str] = []
+        self.usage: Usage = Usage()
+        self._bridge: LiveToolStreamBridge | None = None
+        if ctx.emulate_tools:
+            self._bridge = LiveToolStreamBridge(
+                emulate_tools=True, sse_writer=self._forward,
+                tool_schemas=ctx.tool_schemas, tool_choice=getattr(ctx, "tool_choice", None),
+            )
+
+    def _forward(self, kind: str, value: str) -> bool:
+        """Единственный выход к клиенту; отказ доставки прерывает ход."""
+        lane = "reasoning_content" if kind == "reasoning" else kind
+        if self._writer is not None and not self._writer(lane, value):
+            raise BackendProtocolError("client_disconnected")
+        return True
+
+    def _notify(self, kind: str) -> None:
+        if self._ctx.on_activity is not None:
+            self._ctx.on_activity(kind)
+
+    def delta(self, kind: str, value: str) -> None:
+        """Сохраняет и передаёт непустую текстовую дельту."""
+        if not value:
+            return
+        (self._texts if kind == "content" else self._thoughts).append(value)
+        self._notify(kind)
+        if self._bridge is None:
+            _ = self._forward(kind, value)
+        else:
+            _ = self._bridge.on_sse_event("content" if kind == "content" else "reasoning", value)
+
+    def tool_calls(self, calls: Sequence[object]) -> None:
+        """Структурные вызовы не пишутся в SSE: сервер отправил бы их в reasoning_content."""
+        if not calls:
+            return
+        self._notify("tool_calls")
+        if self._bridge is not None:
+            self._bridge.on_delta_tool_calls(cast("Sequence[Mapping[str, object]]", calls))
+
+    def result(self) -> TurnResult:
+        """Собирает результат с events, совпадающими с уже отданным live-потоком."""
+        if self._bridge is not None:
+            # raw_text не передаётся: fallback вернул бы клиенту подавленную разметку вызова.
+            final_result = self._bridge.finalize()
+            return TurnResult(
+                text=final_result.text, reasoning=final_result.reasoning, usage=self.usage,
+                tool_calls=final_result.tool_calls, events=final_result.events,
+            )
+        text, reasoning = "".join(self._texts), "".join(self._thoughts)
+        events: list[TurnEvent] = []
+        if reasoning:
+            events.append(TurnEvent("reasoning", reasoning))
+        if text:
+            events.append(TurnEvent("content", text))
+        return TurnResult(text=text, reasoning=reasoning, usage=self.usage, events=tuple(events))
 
 
 class AgyRuntime:
@@ -110,7 +192,9 @@ class AgyRuntime:
         self._state.hygiene_images.active_img_dirs.add(str(img_dir))
         try:
             for index, image in enumerate(ctx.images):
-                path = img_dir / f"image-{index}"
+                path = img_dir / _staged_image_name(getattr(image, "name", ""), index)
+                while path.exists():
+                    path = img_dir / f"image-{index}-{path.name}"
                 with path.open("xb") as output:
                     _ = output.write(image.data)
                 path.chmod(0o600)
@@ -143,7 +227,7 @@ class AgyRuntime:
             process = self._spawn_fn(
                 self.build_command(ctx, snap), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, env=self.prepare_child_env(os.environ, ctx.fwd_env),
-                cwd=ctx.cwd or None, start_new_session=True,
+                cwd=str(img_dir) if img_dir is not None else (ctx.cwd or None), start_new_session=True,
             )
             self._state.supervisor_lossless.supervisor_pgids.add(process.pid)
             return self._deliver_framed(process, (ctx, sse_writer), snap, plan)
@@ -269,13 +353,25 @@ class AgyRuntime:
         """
         if gate.pending_acks > 0:
             raise BackendProtocolError("agy_ack_gate_not_exhausted")
-        ctx, writer = delivery
+        stream = _TurnStream(*delivery)
+        try:
+            return self._pump(stream, snap, lines, driver)
+        except LiveParserError as exc:
+            # strict_live отклонил битый вызов инструмента: сырой текст клиенту не уходит.
+            return TurnResult(
+                state="live_invalidated", rc=1, err=str(exc)[:500], events=(), usage=stream.usage,
+            )
+
+    def _pump(
+        self, stream: _TurnStream, snap: AgyConfigSnapshot,
+        lines: Iterator[str], driver: AgyStreamJsonDriver,
+    ) -> TurnResult:
+        """Читает кадры до терминала или отсечки по лимиту вызовов."""
         reconciler = TerminalTextReconciler(
             enabled=should_reconcile_protocol(self._driver_protocol(driver))
         )
-        texts: list[str] = []
-        thoughts: list[str] = []
-        usage, calls = Usage(), 0
+        cap = snap.max_tool_calls if snap.tool_call_cap_cutoff_enabled else 0
+        calls = 0
         for line in lines:
             decoded = driver.decode_line(line)
             if decoded is None:
@@ -283,20 +379,19 @@ class AgyRuntime:
             chunk = reconciler.apply(decoded)
             if chunk.error:
                 raise BackendProtocolError("agy_stream_error")
-            if snap.tool_call_cap_cutoff_enabled and snap.max_tool_calls > 0:
-                chunk.tool_calls = chunk.tool_calls[:max(0, snap.max_tool_calls - calls)]
+            if cap > 0:
+                chunk.tool_calls = chunk.tool_calls[:max(0, cap - calls)]
             calls += len(chunk.tool_calls)
-            self._append_delta(texts, delivery, "content", chunk.text)
-            self._append_delta(thoughts, delivery, "reasoning_content", chunk.reasoning)
-            if chunk.tool_calls:
-                self._deliver(ctx, writer, "tool_calls", json.dumps(chunk.tool_calls))
+            stream.delta("content", chunk.text)
+            stream.delta("reasoning_content", chunk.reasoning)
+            stream.tool_calls(chunk.tool_calls)
             if chunk.usage is not None:
-                usage = Usage(chunk.usage.input_tokens or 0, chunk.usage.output_tokens or 0,
-                              chunk.usage.cache_read_tokens, chunk.usage.cache_creation_tokens)
-            if snap.tool_call_cap_cutoff_enabled and snap.max_tool_calls > 0 and calls >= snap.max_tool_calls:
-                return TurnResult(state="tool_calls", text="".join(texts), reasoning="".join(thoughts), usage=usage)
+                stream.usage = Usage(chunk.usage.input_tokens or 0, chunk.usage.output_tokens or 0,
+                                     chunk.usage.cache_read_tokens, chunk.usage.cache_creation_tokens)
+            if cap > 0 and calls >= cap:
+                return replace(stream.result(), state="tool_calls")
             if chunk.is_terminal:
-                return TurnResult(text="".join(texts), reasoning="".join(thoughts), usage=usage)
+                return stream.result()
         raise BackendProtocolError("agy_missing_terminal")
 
     @staticmethod
@@ -306,23 +401,6 @@ class AgyRuntime:
         if not isinstance(proto, str):
             proto = getattr(getattr(driver, "capabilities", None), "protocol_name", None)
         return proto if isinstance(proto, str) else None
-
-    @staticmethod
-    def _append_delta(
-        target: list[str], delivery: tuple[TurnContext, StreamSink | None], kind: str, value: str,
-    ) -> None:
-        """Сохраняет и передаёт непустую текстовую дельту."""
-        if value:
-            target.append(value)
-            AgyRuntime._deliver(*delivery, kind, value)
-
-    @staticmethod
-    def _deliver(ctx: TurnContext, writer: StreamSink | None, kind: str, value: str) -> None:
-        """Сохраняет обратную связь доставки и уведомления об активности."""
-        if ctx.on_activity is not None:
-            ctx.on_activity(kind)
-        if writer is not None and not writer(kind, value):
-            raise BackendProtocolError("client_disconnected")
 
     @staticmethod
     def _terminate_group(pgid: int, sig: signal.Signals = signal.SIGTERM) -> None:

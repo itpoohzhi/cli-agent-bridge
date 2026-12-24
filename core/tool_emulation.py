@@ -252,8 +252,10 @@ def _schema_arg_keys(text: str, tool_schemas: dict[str, Any] | None) -> tuple[fr
         return None, None
     name = match.group(1).strip()
     params = _resolve_parameters_schema(name, tool_schemas)
-    if params is None and name.casefold() in _EXEC_SYNONYMS:
-        params = _resolve_parameters_schema("bash", tool_schemas)
+    if params is None and name.casefold() in (_EXEC_SYNONYMS | {"bash"}):
+        alt = [k for k in (tool_schemas or {}) if k.casefold() in _EXEC_SYNONYMS]
+        params = _resolve_parameters_schema("bash", tool_schemas) or (
+            _resolve_parameters_schema(alt[0], tool_schemas) if len(alt) == 1 else None)
     if params is None:
         return None, None
     props, req = params.get("properties"), params.get("required")
