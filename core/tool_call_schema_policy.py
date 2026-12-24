@@ -177,16 +177,51 @@ def strip_undeclared_bash_metadata(
             _ = args.pop(internal_key, None)
 
 
-def _resolve_exec_name(name: str, schemas: JsonMap | None) -> str:
-    """Сводит exec-семейство к объявленному клиентом имени (при неоднозначности не меняет)."""
+def resolve_exec_tool_name(
+    name: str, schemas: JsonMap | None, *, fallback_to_bash_without_schema: bool = True
+) -> str:
+    """Сводит имя exec-семейства к объявленному клиентом (при неоднозначности не меняет)."""
     if schemas is None:
-        return "bash" if name.casefold() in EXEC_SYNONYMS else name
+        if fallback_to_bash_without_schema and name.casefold() in EXEC_SYNONYMS:
+            return "bash"
+        return name
     if _has_tool_schema(schemas, name):
         return name
     if _has_tool_schema(schemas, "bash"):
         return "bash"
     matches = [key for key in schemas if key.casefold() in EXEC_SYNONYMS]
     return matches[0] if len(matches) == 1 else name
+
+
+def _promote_command_alias(args: MutableJsonMap) -> None:
+    """Переносит первый присутствующий alias в ``command`` и удаляет все alias."""
+    if "command" not in args:
+        for alias in _COMMAND_ALIASES:
+            if alias in args:
+                args["command"] = args.pop(alias)
+                break
+    for alias in _COMMAND_ALIASES:
+        _ = args.pop(alias, None)
+
+
+def _normalize_renamed_exec_args(
+    args: MutableJsonMap,
+    schemas: JsonMap,
+    tool_name: str,
+    *,
+    synthesize_required_description: bool,
+) -> None:
+    """Приводит аргументы переименованного exec-вызова к объявленному ``command``."""
+    params = resolve_parameters_schema(tool_name, schemas)
+    if params is None or "command" in args or "command" not in _declared_parameter_names(params):
+        return
+    _promote_command_alias(args)
+    strip_undeclared_bash_metadata(
+        args,
+        schemas,
+        tool_name,
+        synthesize_required_description=synthesize_required_description,
+    )
 
 
 def canonicalize_tool_invocation(
@@ -201,18 +236,18 @@ def canonicalize_tool_invocation(
     arg_map = _as_map(arguments)
     args: MutableJsonMap = dict(arg_map) if arg_map is not None else {}
     schemas = _as_map(tool_schemas)
+    requested_name = clean_name
     if clean_name.casefold() in EXEC_TOOL_FAMILY:
-        clean_name = _resolve_exec_name(clean_name, schemas)
+        clean_name = resolve_exec_tool_name(clean_name, schemas)
     if clean_name.casefold() not in _SHELL_METADATA_TOOLS:
+        if schemas is not None and clean_name != requested_name:
+            _normalize_renamed_exec_args(
+                args, schemas, clean_name,
+                synthesize_required_description=synthesize_required_description,
+            )
         return clean_name, args
     if clean_name in _SHELL_METADATA_TOOLS or schemas is not None:
-        if "command" not in args:
-            for alias in _COMMAND_ALIASES:
-                if alias in args:
-                    args["command"] = args.pop(alias)
-                    break
-        for alias in _COMMAND_ALIASES:
-            _ = args.pop(alias, None)
+        _promote_command_alias(args)
     strip_undeclared_bash_metadata(
         args,
         tool_schemas,

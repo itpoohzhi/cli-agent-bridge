@@ -45,6 +45,9 @@ _NON_ENV_EXACT: Final[frozenset[str]] = frozenset({"AGY_BRIDGE_PREFIX"})
 _NON_ENV_PREFIXES: Final[tuple[str, ...]] = ("AGY_STREAM_", "AGY_EVENT_", "AGY_SCHEMA_", "AGY_PROTOCOL_")
 _TRUE_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
+_IMAGE_FALLBACK_KEYS: Final[tuple[str, ...]] = (
+    "image_fallback_enabled", "AGY_IMAGE_FALLBACK_ENABLED", "IMAGE_FALLBACK_ENABLED",
+)
 
 class AgyConfigCategory(str, Enum):
     """Категория жизненного цикла AGY-идентификатора."""
@@ -195,6 +198,16 @@ def _resolve_bool(
         return False
     raise ValueError(f"{env_key} must be bool, got {raw!r}")
 
+def _resolve_bool_keys(
+    data: Mapping[str, object] | None, env: Mapping[str, str], keys: tuple[str, ...], env_key: str, default: bool
+) -> bool:
+    """Приоритет: первый присутствующий в файле ключ из `keys` > переменная окружения > `default`."""
+    if data is not None:
+        for key in keys:
+            if key in data:
+                return _as_bool(data, key, default)
+    return _resolve_bool(None, env, keys[0], env_key, default)
+
 def _resolve_counts_flags(
     agy_data: Mapping[str, object] | None,
     p12_data: Mapping[str, object] | None,
@@ -209,8 +222,8 @@ def _resolve_counts_flags(
         "max_concurrent": min(128, max(1, concurrent)),
         "request_queue_size": min(4096, max(16, q_size)),
         "max_tool_calls": max(0, tool_calls),
-        "image_fallback_enabled": _resolve_bool(
-            agy_data, env, "image_fallback_enabled", "AGY_IMAGE_FALLBACK_ENABLED", base.image_fallback_enabled
+        "image_fallback_enabled": _resolve_bool_keys(
+            agy_data, env, _IMAGE_FALLBACK_KEYS, "AGY_IMAGE_FALLBACK_ENABLED", base.image_fallback_enabled
         ),
         "zero_canon_enabled": _resolve_bool(
             agy_data, env, "zero_canon_enabled", "AGY_ZERO_CANON_ENABLED", base.zero_canon_enabled

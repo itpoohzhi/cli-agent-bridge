@@ -88,10 +88,13 @@ def _no_kill(_pgid: int, _sig: int) -> None:
     return None
 
 
-def _runtime(root: Path, spawn: Callable[..., subprocess.Popen[bytes]]) -> agy_runtime.AgyRuntime:
+def _runtime(
+    root: Path, spawn: Callable[..., subprocess.Popen[bytes]], max_tool_calls: int = 0
+) -> agy_runtime.AgyRuntime:
     snap = SimpleNamespace(
         max_concurrent=1, image_fallback_enabled=True, resident=None, lossless=None,
-        chunk_framing_enabled=False, tool_call_cap_cutoff_enabled=False, max_tool_calls=0,
+        chunk_framing_enabled=False, tool_call_cap_cutoff_enabled=max_tool_calls > 0,
+        max_tool_calls=max_tool_calls,
         timeout_s=5, first_token_timeout_s=5.0, ext_idle_timeout_s=5.0,
         ext_max_timeout_s=10.0, keepalive_s=1.0,
     )
@@ -113,9 +116,10 @@ def _run(
     monkeypatch: pytest.MonkeyPatch, root: Path, steps: list[dict[str, object]], *,
     emulate: bool = True, images: tuple[object, ...] = (), accept: bool = True,
     on_spawn: Callable[[str | None], None] | None = None,
+    plan: Callable[..., SimpleNamespace] = _fake_plan, max_tool_calls: int = 0,
 ) -> tuple[TurnResult, list[tuple[str, str]]]:
     monkeypatch.setattr(agy_runtime, "AgyStreamJsonDriver", _FakeDriver)
-    monkeypatch.setattr(agy_runtime, "build_cold_turn_frames", _fake_plan)
+    monkeypatch.setattr(agy_runtime, "build_cold_turn_frames", plan)
     monkeypatch.setattr(agy_runtime, "TerminalTextReconciler", _PassReconciler)
     monkeypatch.setattr(os, "killpg", _no_kill)
     payload = b"".join(json.dumps(step).encode() + b"\n" for step in steps)
@@ -135,7 +139,7 @@ def _run(
         tool_choice=None, on_activity=None, cwd=None, fwd_env=None, target_model="",
         model="m", effort=None, conversation_id=None,
     )
-    result = _runtime(root, spawn).execute_turn(
+    result = _runtime(root, spawn, max_tool_calls).execute_turn(
         cast("TurnContext", cast("object", ctx)), cast("StreamSink", writer)
     )
     return result, written
@@ -160,12 +164,13 @@ def test_emulated_tool_call_never_reaches_content(
     assert result.events == (TurnEvent("tool_call", result.tool_calls[0]),)
 
 
+@pytest.mark.parametrize("max_tool_calls", [0, 1])
 def test_unclosed_tool_call_invalidates_turn_without_leak(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, max_tool_calls: int
 ) -> None:
     steps: list[dict[str, object]] = [{"text": OPEN}, {"text": BODY[:20]}, {"terminal": True}]
-    result, written = _run(monkeypatch, tmp_path, steps)
-    assert OPEN not in _content(written)
+    result, written = _run(monkeypatch, tmp_path, steps, max_tool_calls=max_tool_calls)
+    assert all(OPEN not in value for _, value in written)
     assert (result.state, result.rc) == ("live_invalidated", 1)
     assert not result.tool_calls
 
@@ -222,3 +227,54 @@ def test_images_keep_safe_names_and_become_cwd(
     _ = _run(monkeypatch, tmp_path, [{"terminal": True}], images=images, on_spawn=inspect)
     assert seen == {"img-1.png": (b"PNGDATA", 0o600), "evil.png": (b"EVIL", 0o600)}
     assert Path(cwds[0]).parent == tmp_path / "img"
+
+
+def _stage(
+    monkeypatch: pytest.MonkeyPatch, root: Path, names: tuple[str, ...],
+    plan: Callable[..., SimpleNamespace] = _fake_plan,
+) -> tuple[str, dict[str, bytes]]:
+    cwds: list[str] = []
+    files: dict[str, bytes] = {}
+
+    def inspect(cwd: str | None) -> None:
+        assert cwd is not None
+        cwds.append(cwd)
+        files.update((path.name, path.read_bytes()) for path in Path(cwd).iterdir())
+
+    images = tuple(
+        SimpleNamespace(name=name, mime="image/png", data=str(index).encode())
+        for index, name in enumerate(names)
+    )
+    _ = _run(monkeypatch, root, [{"terminal": True}], images=images, on_spawn=inspect, plan=plan)
+    return cwds[0], files
+
+
+def test_non_image_names_become_neutral_bin(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, files = _stage(monkeypatch, tmp_path, ("AGENTS.md", "GEMINI.md", "shell.sh", "noext"))
+    assert sorted(files) == [f"image-{index}.bin" for index in range(4)]
+
+
+def test_duplicate_image_names_stay_distinct(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, files = _stage(monkeypatch, tmp_path, ("img-1.png", "img-1.png"))
+    assert files == {"img-1.png": b"0", "image-1-img-1.png": b"1"}
+
+
+def test_prompt_frame_carries_absolute_image_paths(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    prompts: list[str] = []
+
+    def capture(prompt: str, **kwargs: object) -> SimpleNamespace:
+        prompts.append(prompt)
+        return _fake_plan(prompt, **kwargs)
+
+    cwd, _ = _stage(monkeypatch, tmp_path, ("img-1.png",), plan=capture)
+    path = Path(cwd) / "img-1.png"
+    assert path.is_absolute()
+    assert prompts == [
+        f"hi\n\nOpen the attached image file(s) using these exact absolute paths:\n{path}"
+    ]

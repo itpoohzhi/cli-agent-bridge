@@ -46,16 +46,20 @@ class AgyTurnPolicy:
 
 
 _SAFE_IMAGE_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
-_SAFE_IMAGE_SUFFIX_RE = re.compile(r"[.][A-Za-z0-9]{1,10}")
+_ALLOWED_IMAGE_SUFFIXES: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"}
+)
 
 
 def _staged_image_name(raw: object, index: int) -> str:
-    """Безопасный basename вложения; для небезопасного имени сохраняется только расширение."""
+    """Безопасный basename изображения; всё вне allowlist расширений получает нейтральное `.bin`."""
     name = os.path.basename(raw) if isinstance(raw, str) else ""
+    suffix = os.path.splitext(name)[1].lower()
+    if suffix not in _ALLOWED_IMAGE_SUFFIXES:
+        return f"image-{index}.bin"
     if _SAFE_IMAGE_NAME_RE.fullmatch(name):
         return name
-    suffix = os.path.splitext(name)[1]
-    return f"image-{index}{suffix if _SAFE_IMAGE_SUFFIX_RE.fullmatch(suffix) else ''}"
+    return f"image-{index}{suffix}"
 
 
 @final
@@ -222,7 +226,9 @@ class AgyRuntime:
             img_dir = self._stage_images(ctx, turn_id, snap)
             prompt = ctx.prompt
             if img_dir is not None:
-                prompt += "\n\n" + "\n".join(str(p) for p in sorted(img_dir.iterdir()))
+                prompt += "\n\nOpen the attached image file(s) using these exact absolute paths:\n" + "\n".join(
+                    str(p) for p in sorted(img_dir.iterdir())
+                )
             plan = self._build_delivery_plan(prompt, ctx, snap)
             process = self._spawn_fn(
                 self.build_command(ctx, snap), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
