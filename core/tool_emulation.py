@@ -23,6 +23,7 @@ from core.invoke_xml_parser import (
 )
 from core.tool_call_schema_policy import (
     canonicalize_tool_invocation as _canonicalize_tool_invocation,
+    resolve_exec_tool_name as _resolve_exec_tool_name,
     resolve_parameters_schema as _resolve_parameters_schema,
     strip_undeclared_bash_metadata as _strip_undeclared_bash_metadata,
 )
@@ -253,9 +254,7 @@ def _schema_arg_keys(text: str, tool_schemas: dict[str, Any] | None) -> tuple[fr
     name = match.group(1).strip()
     params = _resolve_parameters_schema(name, tool_schemas)
     if params is None and name.casefold() in (_EXEC_SYNONYMS | {"bash"}):
-        alt = [k for k in (tool_schemas or {}) if k.casefold() in _EXEC_SYNONYMS]
-        params = _resolve_parameters_schema("bash", tool_schemas) or (
-            _resolve_parameters_schema(alt[0], tool_schemas) if len(alt) == 1 else None)
+        params = _resolve_parameters_schema(_resolve_exec_tool_name(name, tool_schemas), tool_schemas)
     if params is None:
         return None, None
     props, req = params.get("properties"), params.get("required")
