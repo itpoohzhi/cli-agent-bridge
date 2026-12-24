@@ -1363,6 +1363,27 @@
         "strip_always": []
       }
     },
+    "nanogpt": {
+      "kind": "passthrough",
+      "enabled": true,
+      "owned_by": "nanogpt",
+      "max_concurrent": 8,
+      "base_url": "http://127.0.0.1:10830/nanogpt/v1",
+      "api_key_env": "NANOGPT_API_KEY",
+      "quota_group": "nanogpt",
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {
+          "off": {
+            "reasoning_effort": "none"
+          }
+        },
+        "adaptive_whitelist": [
+          "reasoning_effort"
+        ],
+        "strip_always": []
+      }
+    },
     "openai-key-2": {
       "kind": "passthrough",
       "enabled": false,
@@ -3068,6 +3089,109 @@
       "max_tokens": 384000,
       "images": {
         "status": "unverified"
+      }
+    },
+    {
+      "id": "deepseek/deepseek-v4.1-flash-1214-uncensored",
+      "backend": "nanogpt",
+      "name": "DeepSeek V4.1 Flash 1214 Uncensored (NanoGPT)",
+      "efforts": [
+        "off",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": "high",
+      "context_window": 1048576,
+      "max_tokens": 256000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "images": {
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "high"
+          ],
+          "verified_at": "2026-12-24"
+        }
+      }
+    },
+    {
+      "id": "z-ai/glm-5.3-flash-uncensored",
+      "backend": "nanogpt",
+      "name": "GLM 5.3 Flash Uncensored (NanoGPT)",
+      "efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "default_effort": "high",
+      "context_window": 1048576,
+      "max_tokens": 32768,
+      "input": [
+        "text",
+        "image"
+      ],
+      "images": {
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "high"
+          ],
+          "verified_at": "2026-12-24"
+        }
+      }
+    },
+    {
+      "id": "z-ai/glm-5.4",
+      "backend": "nanogpt",
+      "name": "GLM 5.4 (NanoGPT)",
+      "efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "default_effort": "high",
+      "context_window": 1048576,
+      "max_tokens": 131072,
+      "input": [
+        "text",
+        "image"
+      ],
+      "images": {
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "high"
+          ],
+          "verified_at": "2026-12-24"
+        }
       }
     },
     {

@@ -198,8 +198,8 @@ def test_compile_is_byte_deterministic() -> None:
     assert fc.canonical_json(first.sidecar) == fc.canonical_json(second.sidecar)
     standard = (json.dumps(first.fleet, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     assert render_fleet_json(first.fleet) == standard
-    assert len(standard.splitlines()) <= 3500  # 3294 после gemini-helium (2026-12-18); запас ~200 строк (~3-4 модели).
-    assert len(render_fleet_json(first.sidecar).splitlines()) <= 1643  # 1643 после opencode-go/glm-5.3 (2026-12-23); 1610 после openkodo/deepseek-v4.1-flash-1214 (2026-12-20).
+    assert len(standard.splitlines()) <= 3603  # 3603 после nanogpt (+3 модели, 2026-12-24); 3294 после gemini-helium (2026-12-18).
+    assert len(render_fleet_json(first.sidecar).splitlines()) <= 1696  # 1696 после nanogpt (+3 модели, 2026-12-24); 1643 после opencode-go/glm-5.3 (2026-12-23).
 
 
 def test_input_order_does_not_change_output() -> None:
