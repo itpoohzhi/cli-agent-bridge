@@ -40,7 +40,7 @@ HAIKU = "claude-haiku-5-5"
 BRIDGE = "claude-p-bridge-http"
 BRIDGE_KEY = "test-claude-p-bridge-key"
 SONNET_HASH = "a3f47ee2ec963cf44b9c4d559858c2e78b28961ee375ddbc07faabf7e9e7402d"
-HAIKU_HASH = "a3f47ee2ec963cf44b9c4d559858c2e78b28961ee375ddbc07faabf7e9e7402d"
+HAIKU_HASH = "62ec7d99822503e8d463871b583316dce26e4856bf9c6f37e351a8887e989af5"
 SCOPED_PATHS = (
     "/v1/providers/claude-code/v1/chat/completions",
     "/v1/providers/claude-code/chat/completions",
@@ -229,12 +229,16 @@ def _assert_reserve_contract(fleet: dict[str, Any]) -> None:
     primary = fleet["backends"]["claude-p"]
     assert primary["kind"] == "stdio_resident" and primary["owned_by"] == "claude-p-bridge"
     models = {m["id"]: m for m in fleet["models"]}
-    checks = ((SONNET, "agy", 20, SONNET_HASH), ("claude-opus-5-5", "agy", 20, SONNET_HASH), (HAIKU, "opencode-go-claude", 15, HAIKU_HASH))
-    for mid, reserve, prio, digest in checks:
+    checks = (
+        (SONNET, "claude-p", "agy", 20, SONNET_HASH),
+        ("claude-opus-5-5", "claude-p", "agy", 20, SONNET_HASH),
+        (HAIKU, "opencode-go-claude", "claude-p", 15, HAIKU_HASH),
+    )
+    for mid, primary_backend, reserve, prio, digest in checks:
         model = models[mid]
-        assert model["backend"] == "claude-p" and model["routing"]["catalog_hash"] == digest
+        assert model["backend"] == primary_backend and model["routing"]["catalog_hash"] == digest
         routes = {r["backend"]: r for r in model["routing"]["routes"]}
-        assert BRIDGE not in routes and (routes["claude-p"]["weight"], routes["claude-p"]["priority"]) == (100, 10)
+        assert BRIDGE not in routes and (routes[primary_backend]["weight"], routes[primary_backend]["priority"]) == (100, 10)
         assert (routes[reserve]["weight"], routes[reserve]["priority"]) == (0, prio)
 
 
