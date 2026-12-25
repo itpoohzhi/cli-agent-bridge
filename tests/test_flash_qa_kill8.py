@@ -138,11 +138,11 @@ def test_terminal_tool_fragments_missing_reasoning_usage_and_image_string() -> N
     assert facts.completion_tokens == 10 and facts.reasoning_tokens is None
     assert facts.outcome != "reasoning_budget_exhausted"
     prepared = prepare_multimodal_compaction_request(
-        {"messages": [{"role": "user", "content": ["data:image/png;base64,AA=="]}]},
+        {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]},
         alias="compaction-resilient", strip_images=True,
     )
     assert prepared.payload["messages"] == [
-        {"role": "user", "content": [OMITTED_IMAGE_PLACEHOLDER]},
+        {"role": "user", "content": [{"type": "text", "text": OMITTED_IMAGE_PLACEHOLDER}]},
     ]
 
 
@@ -153,7 +153,7 @@ def test_admission_explicit_image_support_null_budget_and_local_context(
     monkeypatch.setenv("BRIDGE_COMPACTION_OUTPUT_DEFAULT", "65536")
     monkeypatch.setenv("BRIDGE_UNKNOWN_BOUND_OUTPUT_CAP", "65536")
     image_request: dict[str, object] = {
-        "messages": [{"role": "user", "content": ["data:image/png;base64,AA=="]}],
+        "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}],
     }
     for supports, status, expected in (
         (False, "supported", "image_unsupported"), (True, "disabled", None),

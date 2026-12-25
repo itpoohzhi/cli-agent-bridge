@@ -111,7 +111,7 @@ class RequestRetryScope:
         self.completion_tokens: int | None = None
         self.reasoning_seen = self.tool_fragment_open = self._tools_invalid = False
         self._text_seen = False
-        self._tools: dict[int, dict[str, str]] = {}
+        self._tools: dict[int, dict[str, list[str]]] = {}
         self._tool_bytes = 0
 
     def retry_deadline(self, budget_deadline: float) -> float:
@@ -172,6 +172,9 @@ class RequestRetryScope:
             self.reasoning_tokens = _token(usage["reasoning_tokens"])
 
     def _choice(self, choice: Mapping[str, object], delivered: bool) -> None:
+        control = {k: v for k, v in choice.items() if k not in ("delta", "message")}
+        if _semantic_choice(control):
+            self.commit()
         reason = choice.get("finish_reason")
         if isinstance(reason, str):
             self.finish_reason = reason
@@ -205,8 +208,8 @@ class RequestRetryScope:
     def _reasoning(self, delta: Mapping[str, object], delivered: bool) -> None:
         if delta.get("reasoning_content") or delta.get("reasoning"):
             self.reasoning_seen = True
+            self.commit()
             if delivered:
-                self.commit()
                 self.tracker.mark_reasoning("observed")
 
     def _observe_tools(self, calls: object) -> None:
@@ -216,8 +219,7 @@ class RequestRetryScope:
         else:
             for call in cast(list[object], calls):
                 self._tools_invalid |= not self._merge_tool(call)
-        self.tool_fragment_open = self._tools_invalid or not self._valid_tools()
-        self.useful_output_seen |= not self.tool_fragment_open
+        self.tool_fragment_open = True
 
     def _merge_tool(self, call: object) -> bool:
         call = _map(call)
@@ -226,35 +228,31 @@ class RequestRetryScope:
         idx, fn = call.get("index", 0), _map(call.get("function"))
         if type(idx) is not int or fn is None:
             return False
-        extra = {k: v for k, v in fn.items() if k in ("name", "arguments")}
+        extra = {k: v for k, v in fn.items() if k in ("name", "arguments") and v is not None}
         if any(not isinstance(v, str) for v in extra.values()):
             return False
         self._tool_bytes += len(json.dumps(extra).encode())
         if self._tool_bytes > MAX_TURN_TEXT_BYTES:
             return False
-        prev = self._tools.setdefault(idx, {"name": "", "arguments": ""})
+        prev = self._tools.setdefault(idx, {"name": [], "arguments": []})
         for key, value in cast(dict[str, str], extra).items():
-            prev[key] += value
+            prev[key].append(value)
         return True
 
     def _valid_tools(self) -> bool:
-        if not self._tools:
-            return False
-        for fn in self._tools.values():
-            if not fn["name"]:
-                return False
-            try:
-                json.loads(fn["arguments"])
-            except ValueError:
-                return False
-        return True
+        return bool(self._tools) and not self._tools_invalid and (
+            self.terminal_facts().outcome == "success_tool_only"
+        )
 
     def terminal_facts(self) -> TurnTerminalFacts:
         """Classify a constant-size reasoning marker and bounded tool-call state."""
         delta: Mapping[str, object] = {
             "content": "seen" if self._text_seen else "",
             "reasoning_content": "seen" if self.reasoning_seen else "",
-            "tool_calls": [dict(index=i, function=fn) for i, fn in self._tools.items()],
+            "tool_calls": [
+                dict(index=i, function={k: "".join(v) for k, v in fn.items()})
+                for i, fn in self._tools.items()
+            ] + ([dict(index=max(self._tools, default=-1) + 1, function={})] if self._tools_invalid else []),
         }
         chunk = {
             "choices": [{"delta": delta, "finish_reason": self.finish_reason}],
@@ -266,6 +264,10 @@ class RequestRetryScope:
             },
         }
         facts = classify_turn_terminal_outcome([chunk])
+        self.tool_fragment_open = self._tools_invalid or (
+            bool(self._tools) and facts.outcome != "success_tool_only"
+        )
+        self.useful_output_seen |= facts.useful_output_seen
         return replace(facts, replay_safe=facts.replay_safe and self.replay_safe)
 
     def commit(self) -> None:

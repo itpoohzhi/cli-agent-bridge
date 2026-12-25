@@ -56,20 +56,16 @@ class MultimodalCompactionRequest:
     estimate_provenance: str = "structural"
 
 
-def _image_source(value: str) -> bool:
-    return value.startswith("data:image/") or value == SANITIZED_IMAGE_URL
-
-
 def _measure(value: object) -> tuple[int, int]:
     if isinstance(value, Mapping):
         block = cast(Mapping[str, object], value)
-        if block.get("type") in _IMAGE_TYPES:
+        if block.get("type") in _IMAGE_TYPES or "image_url" in block:
             return 0, 1
         parts = (_measure(child) for child in block.values())
     elif isinstance(value, (list, tuple)):
         parts = (_measure(child) for child in cast(Sequence[object], value))
     elif isinstance(value, str):
-        return (0, 1) if _image_source(value) else (len(value), 0)
+        return len(value), 0
     else:
         return 0, 0
     characters, images = 0, 0
@@ -114,16 +110,15 @@ def estimate_multimodal_input(
 def _copy_payload(value: object, strip_images: bool) -> object:
     if isinstance(value, Mapping):
         block = cast(Mapping[str, object], value)
-        if strip_images and block.get("type") in _IMAGE_TYPES:
-            return {"type": "text", "text": OMITTED_IMAGE_PLACEHOLDER}
+        if strip_images and (block.get("type") in _IMAGE_TYPES or "image_url" in block):
+            kind = "input_text" if block.get("type") == "input_image" else "text"
+            return {"type": kind, "text": OMITTED_IMAGE_PLACEHOLDER}
         return {key: _copy_payload(child, strip_images) for key, child in block.items()}
     if isinstance(value, (list, tuple)):
         return [
             _copy_payload(child, strip_images)
             for child in cast(Sequence[object], value)
         ]
-    if strip_images and isinstance(value, str) and _image_source(value):
-        return OMITTED_IMAGE_PLACEHOLDER
     return value
 
 

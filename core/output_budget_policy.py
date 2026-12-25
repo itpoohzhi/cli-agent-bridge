@@ -71,13 +71,10 @@ def _default(options: OutputBudgetOptions, key: str, env: str) -> int:
     value = cast(Mapping[str, object], options).get(key)
     if value is not None:
         return _number(value, minimum=0 if key == "safety_margin" else 1)
-    try:
-        return _number(
-            int(os.environ.get(env, "65536")),
-            minimum=0 if key == "safety_margin" else 1,
-        )
-    except ValueError:
-        return int("65536")
+    return _number(
+        int(os.environ.get(env, "65536")),
+        minimum=0 if key == "safety_margin" else 1,
+    )
 
 
 def _settings(options: OutputBudgetOptions, payload: Mapping[str, object]) -> _Settings:
@@ -117,9 +114,9 @@ def _explicit(payload: Mapping[str, object]) -> int | None:
     for source in (payload, _mapping(payload.get("extra_body"))):
         for field in _ALIASES:
             value = source.get(field)
-            if value is None or isinstance(value, bool):
+            if value is None:
                 continue
-            if not isinstance(value, int) or value <= 0:
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError("Output limits must be positive integers.")
             limits.append(value)
     return min(limits) if limits else None
@@ -153,6 +150,8 @@ def _limit(
     settings: _Settings, explicit: int | None, available: int | None
 ) -> int | None:
     caps = [settings.route]
+    if settings.context is not None:
+        caps.append(settings.context)
     if settings.compact is not None:
         caps.append(settings.compact)
     if settings.bound is None or settings.provenance not in ("exact", "tokenizer"):

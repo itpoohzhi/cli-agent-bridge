@@ -126,10 +126,10 @@ def _is_valid_tool_call(call: _ToolCall) -> bool:
     if not call.name or not call.arguments:
         return False
     try:
-        json.loads(call.arguments)
+        parsed = json.loads(call.arguments)
     except (json.JSONDecodeError, ValueError):
         return False
-    return True
+    return isinstance(parsed, dict)
 
 
 def _apply_choice(state: _Scan, choice: JsonObj) -> None:
@@ -137,13 +137,16 @@ def _apply_choice(state: _Scan, choice: JsonObj) -> None:
     fr = choice.get("finish_reason")
     if isinstance(fr, str):
         state.finish_reason = fr
-    delta = _as_mapping(choice.get("delta")) or {}
+    delta = _as_mapping(choice.get("delta", choice.get("message"))) or {}
     content = delta.get("content")
     if isinstance(content, str) and content:
         state.useful_content = True
     reasoning = delta.get("reasoning_content")
     if isinstance(reasoning, str) and reasoning:
         state.reasoning_seen = True
+    legacy = _as_mapping(delta.get("function_call"))
+    if legacy is not None:
+        _merge_tool_call_delta(state.tool_calls, {"function": legacy})
     for entry in _as_sequence(delta.get("tool_calls")) or ():
         entry_map = _as_mapping(entry)
         if entry_map is not None:
@@ -206,6 +209,8 @@ def _resolve_tool_calls_terminal(scan: _Scan) -> tuple[str, bool, bool, bool]:
 def _resolve_terminal_outcome(scan: _Scan) -> tuple[str, bool, bool, bool]:
     """Классифицирует исход хода по накопленному скану и токенам usage."""
     fr = scan.finish_reason
+    if fr in (None, "stop", "function_call") and scan.tool_call_count:
+        return _resolve_tool_calls_terminal(scan)
     if fr is None:
         return _resolve_abrupt_end(scan)
     if fr in (_CONTENT_FILTER, _RESPONSE_FILTER):

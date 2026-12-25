@@ -98,9 +98,6 @@ class RequestAttemptSink:
         if self.pending:
             data = bytes(self.pending)
             self.pending.clear()
-            if self.scope.reasoning_seen and not self.scope.content_committed:
-                self.scope.commit()
-                self.scope.tracker.mark_reasoning("buffered")
             _ = self.inner.write(data)
 
     def write(self, data: bytes) -> None:
@@ -111,7 +108,11 @@ class RequestAttemptSink:
             finally:
                 self._forward_frames = False
         else:
-            self.scope.observe(b"data: " + data + b"\n\n", delivered=False)
+            try:
+                normalized = json.dumps(json.loads(data)).encode()
+            except (ValueError, UnicodeError):
+                normalized = data
+            self.scope.observe(b"data: " + normalized + b"\n\n", delivered=False)
             self._deliver(data)
 
     def _deliver(self, data: bytes) -> None:

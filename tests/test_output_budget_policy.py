@@ -34,7 +34,7 @@ def known_budget(**overrides: Unpack[OutputBudgetOptions]) -> OutputBudgetOption
     return options
 
 
-@pytest.mark.parametrize("value", [None, True, False])
+@pytest.mark.parametrize("value", [None])
 @pytest.mark.parametrize("field", ["max_tokens", "max_completion_tokens"])
 def test_budget_ignored_aliases(value: object, field: str) -> None:
     result = resolve_output_budget({field: value}, **known_budget())
@@ -42,7 +42,7 @@ def test_budget_ignored_aliases(value: object, field: str) -> None:
     assert result.payload == {"max_tokens": 384_000}
 
 
-@pytest.mark.parametrize("value", [0, -1, 1.5, "1024", [], {}])
+@pytest.mark.parametrize("value", [True, False, 0, -1, 1.5, "1024", [], {}])
 @pytest.mark.parametrize("nested", [False, True])
 def test_budget_invalid_limits(value: object, nested: bool) -> None:
     payload: dict[str, object] = {"max_completion_tokens": value, "max_tokens": 32}
@@ -152,11 +152,12 @@ def test_budget_legacy_optout(metadata_key: str) -> None:
 
 
 @pytest.mark.parametrize("raw", ["bad", "0", "-3", "True"])
-def test_budget_invalid_environment_falls_back(
+def test_budget_invalid_environment_raises(
     raw: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("BRIDGE_UNKNOWN_BOUND_OUTPUT_CAP", raw)
-    assert resolve_output_budget({}).effective_output_limit == 65_536
+    with pytest.raises(ValueError):
+        resolve_output_budget({})
 
 
 def test_budget_environment_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
