@@ -3,7 +3,7 @@
   "project": "cli-agent-bridge",
   "trust_domain": "public",
   "runtime": "python-3.13",
-  "base_image": "python:3.12-slim",
+  "base_image": "ai-harness-test-gate:py313",
   "lockfiles": ["pyproject.toml"],
   "default_branch": "dev",
   "budget": {"cpu_slots": 4, "ram_mib": 4096, "max_workers": 4},
