@@ -116,8 +116,8 @@ from core.session_plane import (
     resolve_canonical_identity,
 )
 from core.subbridge_zero_canon import should_forward_review_profile
-from core.telemetry_hooks import telemetry_usage
-from core.usage_wire import positive_wire_usage
+from adapters import passthrough_terminal_policy as terminal_policy
+from adapters.passthrough_terminal_policy import published_call_count as _published_call_count
 
 _SLIDING_WIN_FLAG = DynamicFlagSource(FLAG_PASSTHROUGH_SLIDING_WINDOW)
 
@@ -643,6 +643,10 @@ class StreamOutcome:
     last_usage: Optional[dict[str, Any]] = None
     unfinished_choices: Optional[set[int]] = None
     reader_stopped: bool = False
+    terminal_capture: terminal_policy.TerminalCapture = field(default_factory=terminal_policy.TerminalCapture)
+    finish_reason: str | None = None
+    terminal_outcome: str | None = None
+    useful_output_seen: bool = False
 
 
 class _TimedSseReader:
@@ -823,15 +827,8 @@ def _delta_frame(base: Mapping[str, Any], index: int, delta: dict[str, Any]) -> 
     return _data_frame(payload)
 
 
-def _published_call_count(calls: Any) -> int:
-    if not isinstance(calls, list):
-        return 0
-    return sum(isinstance(call, dict) and bool(call.get("id")) for call in calls)
-
-
 class _SseRelay:
     """Состояние одного relay; парсеры и буферы изолированы по choice.index."""
-
     def __init__(
         self,
         write: Callable[[bytes], None],
@@ -843,6 +840,7 @@ class _SseRelay:
         self.spec: NormalizerModeSpec = options.get("mode_spec", DEFAULT_EMULATE_SPEC)
         self.sanitize = bool(options.get("sanitize", True))
         self.trusted = bool(options.get("trusted_tools", False))
+        self.native_tools = (not self.sanitize) or self.trusted
         self.input_includes_cache: bool | None = options.get("input_includes_cache")
         self.outcome: StreamOutcome = options.get("state") or StreamOutcome()
         self.acc = ToolCallAccumulator(limits, options.get("process"))
@@ -988,9 +986,7 @@ class _SseRelay:
             raise _EmptyToolCall()
         return calls
 
-    def _consume_chunk(self, chunk: dict[str, Any], choices: list[Any]) -> bool:
-        self.last_chunk = {key: chunk.get(key) for key in ("id", "created", "model")}
-        self.outcome.last_chunk = {**self.last_chunk, **self.terminal_context} if terminal_contract_enabled() else self.last_chunk
+    def _consume_choices(self, choices: list[Any]) -> tuple[bool, list[dict[str, Any]]]:
         modified = False
         terminals: list[dict[str, Any]] = []
         for choice in choices:
@@ -1000,10 +996,14 @@ class _SseRelay:
                 modified = self._consume_choice(choice) or modified
                 if choice.get("finish_reason"):
                     terminals.append(choice)
+        return modified, sorted(terminals, key=lambda item: choice_index(item.get("index")))
+
+    def _consume_chunk(self, chunk: dict[str, Any], choices: list[Any]) -> bool:
+        self.last_chunk = {key: chunk.get(key) for key in ("id", "created", "model")}
+        self.outcome.last_chunk = {**self.last_chunk, **self.terminal_context} if terminal_contract_enabled() else self.last_chunk
+        modified, terminals = self._consume_choices(choices)
         self.outcome.unfinished_choices = self.seen - self.finished
-        for choice in sorted(
-            terminals, key=lambda item: choice_index(item.get("index"))
-        ):
+        for choice in terminals:
             modified = self._terminal(choice, chunk) or modified
         return modified
 
@@ -1056,38 +1056,38 @@ class _SseRelay:
             return
         self.write(_data_frame(chunk))
 
+    def _handle_chunk(self, raw: bytes, chunk: dict[str, Any]) -> bool:
+        usage_modified = _normalize_chunk_usage(chunk, self.input_includes_cache)
+        # Capture structure before sanitization removes native fragments; publication
+        # counts alone cannot prove that every sibling call is complete.
+        terminal_policy.observe_stream(self.outcome, chunk, native_tools=True)
+        if terminal_policy.is_terminal_error_event(raw, chunk):
+            self.acc.close()
+            self.outcome.error_emitted = self.outcome.incomplete = self.outcome.done = True
+            self.write(raw)
+            self.write(b"data: [DONE]\n\n")
+            return True
+        choices = chunk.get("choices")
+        if not isinstance(choices, list):
+            if self._other_chunk(chunk):
+                return True
+            self.write(_data_frame(chunk) if usage_modified else raw)
+            return False
+        if extract_stream_chunk_error(chunk) is not None:
+            # Помечаем ошибку, но чанк идёт ниже: finish_reason закроет choices.
+            self.outcome.error_emitted = True
+        self._write_chunk(raw, chunk, self._consume_chunk(chunk, choices) or usage_modified)
+        return False
+
     def run(self, reader: _TimedSseReader) -> StreamOutcome:
         for raw, data in iter_sse_events(reader.readline, self.limits.max_body_bytes):
             chunk = reader.progress.note(data)
-            usage_modified = False
-            if isinstance(chunk, dict):
-                usage_modified = _normalize_chunk_usage(chunk, self.input_includes_cache)
-                self.outcome.last_usage = (
-                    positive_wire_usage(chunk.get("usage")) or self.outcome.last_usage
-                )
             if data is not None and data.strip() == "[DONE]":
                 return self._end(raw)
-            if chunk is None:
+            if not isinstance(chunk, dict):
                 self.write(raw)
-                continue
-            if re.search(rb"(?m)^event:\s*error\s*$", raw) and isinstance(chunk.get("error"), dict) and chunk["error"].get("terminal") is True:
-                self.acc.close()
-                self.outcome.error_emitted = self.outcome.incomplete = self.outcome.done = True
-                self.write(raw)
-                self.write(b"data: [DONE]\n\n")
+            elif self._handle_chunk(raw, chunk):
                 return self.outcome
-            choices = chunk.get("choices")
-            if not isinstance(choices, list):
-                if self._other_chunk(chunk):
-                    return self.outcome
-                self.write(_data_frame(chunk) if usage_modified else raw)
-                continue
-            if extract_stream_chunk_error(chunk) is not None:
-                # Помечаем ошибку, но чанк идёт ниже: finish_reason закроет choices.
-                self.outcome.error_emitted = True
-            self._write_chunk(
-                raw, chunk, self._consume_chunk(chunk, choices) or usage_modified
-            )
         return self._end()
 
 
@@ -1124,6 +1124,7 @@ def relay_sse(
         relay.acc.close()
         reader.close()
         relay.outcome.reader_stopped = not reader.thread.is_alive()
+        terminal_policy.stream_facts(relay.outcome)
 
 
 def _relay_error(relay: _SseRelay, error: Exception) -> StreamOutcome:
@@ -1714,9 +1715,8 @@ class PassthroughAdapter(BackendAdapter):
         )
         encoding = (resp.getheader("Content-Encoding") or "identity").lower()
         if resp.status == 200 and "json" in media and encoding == "identity":
-            normalized = normalize_completion_payload(
-                body, input_includes_cache=self._input_includes_cache()
-            )
+            # publish_body runs once post-normalization in _emit_response; no duplicate here.
+            normalized = normalize_completion_payload(body, input_includes_cache=self._input_includes_cache())
             return sanitize_completion_body(
                 normalized,
                 options["tool_schemas"],
@@ -1774,6 +1774,8 @@ class PassthroughAdapter(BackendAdapter):
         result: tuple[bytes, bool],
     ) -> bool:
         body, aggregate = result
+        if resp.status == 200:
+            terminal_policy.publish_body(getattr(sink, "_handler", None), body)
         headers = self._response_headers(resp) + [("Content-Length", str(len(body)))]
         if aggregate:
             headers = [
@@ -1784,15 +1786,40 @@ class PassthroughAdapter(BackendAdapter):
         sink.write(body)
         return True
 
+    @staticmethod
+    def _register_body_affinity(status: int, body: object, kw: Mapping[str, Any]) -> None:
+        aff = kw.get("affinity_uuid")
+        if status != 200 or not aff or not isinstance(body, (bytes, str)):
+            return
+        try:
+            data = json.loads(body)
+        except (ValueError, TypeError, UnicodeError):
+            return
+        resp_id = _extract_response_id(data)
+        if resp_id:
+            register_response_affinity(resp_id, aff, scope=kw.get("affinity_scope") or "")
+
+    def _respond_nonstream(
+        self, resp: http.client.HTTPResponse, request: Mapping[str, Any], sink: Any, kw: dict[str, Any]
+    ) -> bool:
+        try:
+            body, aggregate = self._response_body(resp, kw)
+            body = self._normalize_body(resp, (body, aggregate), kw)
+        except (
+            NonstreamError, UpstreamBodyTooLarge, LiveParserError,
+            PreSendTransientError, OSError, http.client.HTTPException,
+        ) as exc:
+            model, request_id = fail_context(request, kw.get("headers") or {}, self.host)
+            return self._response_error(sink, exc, kw, model=model, request_id=request_id)
+        self._register_body_affinity(resp.status, body, kw)
+        return self._emit_response(resp, sink, (body, aggregate))
+
     def _respond(
-        self,
-        resp: http.client.HTTPResponse,
-        request: Mapping[str, Any],
-        *context: Any,
-        **kw: Any,
+        self, resp: http.client.HTTPResponse, request: Mapping[str, Any], *context: Any, **kw: Any
     ) -> bool:
         """Сохраняет позиционный контракт (sink, deadline), группируя параметры исполнения."""
         sink = context[0]
+        kw["telemetry_handler"] = getattr(sink, "_handler", None)
         deadline = context[1] if len(context) > 1 else kw.get("deadline")
         sanitize = self._sanitize_enabled()
         kw.update(
@@ -1808,34 +1835,7 @@ class PassthroughAdapter(BackendAdapter):
         if resp.status == 200 and "text/event-stream" in content_type and not aggregate:
             kw["deadline"] = kw.get("slide") or deadline
             return self._relay_stream(resp, kw["tool_schemas"], sink, sanitize, **kw)
-        try:
-            body, aggregate = self._response_body(resp, kw)
-            body = self._normalize_body(resp, (body, aggregate), kw)
-        except (
-            NonstreamError,
-            UpstreamBodyTooLarge,
-            LiveParserError,
-            PreSendTransientError,
-            OSError,
-            http.client.HTTPException,
-        ) as exc:
-            model, request_id = fail_context(
-                request, kw.get("headers") or {}, self.host
-            )
-            return self._response_error(
-                sink, exc, kw, model=model, request_id=request_id
-            )
-        aff = kw.get("affinity_uuid")
-        scope = kw.get("affinity_scope") or ""
-        if resp.status == 200 and aff and isinstance(body, (bytes, str)):
-            try:
-                data = json.loads(body)
-            except (ValueError, TypeError, UnicodeError):
-                data = None
-            resp_id = _extract_response_id(data)
-            if resp_id:
-                register_response_affinity(resp_id, aff, scope=scope)
-        return self._emit_response(resp, sink, (body, aggregate))
+        return self._respond_nonstream(resp, request, sink, kw)
 
     def _get_retry_bulkhead(self) -> NonstreamRetryBulkhead:
         raw = os.environ.get("BRIDGE_NONSTREAM_RETRY_MAX_INFLIGHT")
@@ -2025,7 +2025,7 @@ class PassthroughAdapter(BackendAdapter):
         except (socket.timeout, OSError, http.client.HTTPException) as exc:
             return self._stream_io_error(sink, outcome, {**kw, "error": exc})
         finally:
-            telemetry_usage(telemetry_handler, outcome.last_usage)
+            terminal_policy.publish_stream(telemetry_handler, outcome)
             sink.close()
         ok = self._stream_success(outcome)
         if ok:

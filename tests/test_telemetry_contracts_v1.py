@@ -77,9 +77,9 @@ def test_pyproject_declares_duckdb_dependency() -> None:
 
 
 def test_schema_manifest_matches_telemetry_sql_names() -> None:
-    """AC-4: манифест содержит ровно 45 уникальных колонок и совпадает с `telemetry_sql.NAMES`."""
-    assert len(BRIDGE_REQUESTS_SCHEMA_MANIFEST) == 45
-    assert len(set(BRIDGE_REQUESTS_SCHEMA_MANIFEST)) == 45
+    """AC-4: манифест содержит ровно 46 уникальных колонок и совпадает с `telemetry_sql.NAMES`."""
+    assert len(BRIDGE_REQUESTS_SCHEMA_MANIFEST) == 46
+    assert len(set(BRIDGE_REQUESTS_SCHEMA_MANIFEST)) == 46
     assert BRIDGE_REQUESTS_SCHEMA_MANIFEST == telemetry_sql.NAMES
 
 
