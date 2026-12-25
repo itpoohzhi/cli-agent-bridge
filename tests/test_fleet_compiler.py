@@ -583,7 +583,7 @@ def test_sidecar_shape() -> None:
     assert sidecar["models"]["claude-sonnet-5-5"]["family"] == "Anthropic"
     assert sidecar["models"]["muse-wonder-full-1.0"]["family"] == "Meta"
     assert sidecar["models"]["deepseek-v4.1-flash"]["provider"] == "openkodo"
-    assert sidecar["models"]["kimi-k3.1-pro"]["provider"] == "neuralwatt"
+    assert sidecar["models"]["kimi-k3.1-pro"]["provider"] == "dashscope-intl"
     assert sidecar["models"]["deepseek-v4.1-flash"]["family"] == "DeepSeek"
     assert all(entry["status"] == "quarantine" for entry in sidecar["models"].values())
     for provider in sidecar["providers"].values():

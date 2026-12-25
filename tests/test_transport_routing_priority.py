@@ -102,13 +102,13 @@ def test_golden_tiers_equal_v1_on_real_fleet(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_kimi_invariant(monkeypatch: pytest.MonkeyPatch) -> None:
-    """kimi-k3.1-pro: взвешенный маршрут с наименьшим priority идёт первым."""
+    """kimi-k3.1-pro: без neuralwatt остаются только dashscope-intl* резервы (weight=0), первым — priority=10."""
     monkeypatch.setenv(_FLAG, "1")
     routes = _fleet_models()["kimi-k3.1-pro"]
-    expected = min(
-        (route for route in routes if route.enabled and route.weight > 0),
-        key=lambda route: (route.priority, route.route_id, route.backend),
-    ).backend
+    enabled = [route for route in routes if route.enabled]
+    weighted = [route for route in enabled if route.weight > 0]
+    pool = weighted or enabled
+    expected = min(pool, key=lambda route: (route.priority, route.route_id, route.backend)).backend
     for seed in _SEEDS:
         for sub in _SUBAGENTS:
             order = _order(routes, seed, sub)

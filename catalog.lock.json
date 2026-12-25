@@ -1,11 +1,11 @@
 {
-  "compiled_at": "2026-12-26T01:50:42+0300",
+  "compiled_at": "2026-12-26T02:10:21+0300",
   "compiler_version": 1,
-  "fleet_sha256": "1c4ec240104a2d5cebef0d724b46afdd486f7ca61ab7909f7b89d6db7a891a27",
+  "fleet_sha256": "c510480871e1372b33a6782d68c65d2bd6791891550ca98de93aa37d9c25a2d4",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
-      "_fleet.yaml": "703fdc08505d6cf85a79a852373851528d168ac2be5b2c0b20c79022a5ed341c",
+      "_fleet.yaml": "dbbaf5ac67149c96eef7a5909a4adeaf08ab217e5428f4d15b0a5498267a484e",
       "agy.yaml": "78f9e56c6525883d7f29abb29b9bc42b44113bd4b0226e67e7c41fc79d11b993",
       "claude-p.yaml": "8a4e4ecc9354d8a1da5e9c0bf0e09e5da7ae29d6df43cbdb34a0749648b2aad0",
       "cloudru.yaml": "81fc64c0f71362d4ccb08a453e59e8b9ebe0d5880226958e2b936f7e85ec6ab5",
@@ -20,9 +20,9 @@
       "minimax-plan.yaml": "f2305b21433a7853230b5afd089f7775beb9d21235dd4bb38457c6095b02f772",
       "muse.yaml": "c987867b4126e807cce5cbff7ca76bd7ac6de21a3afe47925498fe91bbb4b155",
       "nanogpt.yaml": "38f4d310a40b9cfe5a0bb008a284e05c73ebe84f4847e5fa73a4ab6a1c61eac9",
-      "neuralwatt-flex.yaml": "fc6264b9ff09069f9f9936d2bd364cf313ab5a992562ac048684b55bd692112d",
-      "neuralwatt-speed.yaml": "2f9606892d6cd4f4a39ed725cf426fbca6fcf4ed2d4731c4ca47ba2a6e6d4453",
-      "neuralwatt.yaml": "cb9dc64b8aaa2afb02f04b1c98a7da9baeee9f0708ba3322b9d9d6337094be39",
+      "neuralwatt-flex.yaml": "19a3bdf6298929e58cb2f5f72eb1827a7add50e78a4bffe389b9ae926c9d6400",
+      "neuralwatt-speed.yaml": "bdc08a0872a0896e4cc67bd667d1c874d1f4acefa44e33d3eac0fcb05cce793a",
+      "neuralwatt.yaml": "001ae3279579f44ebf2684f4c892303ee2f860fbb20823aa05acbf51ebab6e1a",
       "openai-key-2.yaml": "1478a3b76bf106fe3ba224f4a29302eadd142aa81de628d465b9b9cdb71e78d6",
       "openai-key-3.yaml": "5861a72e452d86474e6602475d4b33ed5519a87e1a1f86f7b3acd958f7a8b752",
       "opencode-go-claude.yaml": "ffc222d915481eac07cb90035b7507bf0f5565eeb1741ba245fa55c30133358b",
@@ -38,7 +38,7 @@
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "048a99fd9f99104340719f72aa9fef2d5ce6a37fb4bccec98b7817dd4c3255c7"
+    "manifests_sha256": "0f955287dea4b0e7357dcdf1bdee097fdcb8d11894167be7b90b2aed8ae0b126"
   },
   "models": {
     "beam-free": {
@@ -222,10 +222,10 @@
     "deepseek-v4.1-flash-speed": {
       "alternates": [
         {
-          "provider": "neuralwatt"
+          "provider": "neuralwatt-speed"
         },
         {
-          "provider": "opencode-go"
+          "provider": "neuralwatt"
         }
       ],
       "efforts_proven": [],
@@ -233,9 +233,9 @@
       "family_source": "exact_map",
       "history": [],
       "in_fleet": true,
-      "provider": "neuralwatt-speed",
+      "provider": "opencode-go",
       "quorum_eligible": false,
-      "quota_group": "neuralwatt-speed",
+      "quota_group": "opencode-go",
       "status": "quarantine"
     },
     "deepseek/deepseek-v4.1-flash-1214-uncensored": {
@@ -526,7 +526,7 @@
     "kimi-k3.1-pro": {
       "alternates": [
         {
-          "provider": "dashscope-intl"
+          "provider": "neuralwatt"
         },
         {
           "provider": "dashscope-intl-k2"
@@ -543,9 +543,9 @@
       "family_source": "exact_map",
       "history": [],
       "in_fleet": true,
-      "provider": "neuralwatt",
+      "provider": "dashscope-intl",
       "quorum_eligible": false,
-      "quota_group": "neuralwatt",
+      "quota_group": "dashscope-intl",
       "status": "quarantine"
     },
     "kimi-k3.1-pro-flex": {
@@ -1209,7 +1209,7 @@
         },
         "type": "cli"
       },
-      "enabled": true,
+      "enabled": false,
       "kind": "passthrough",
       "max_concurrent": 20,
       "quota_group": "neuralwatt",
@@ -1233,7 +1233,7 @@
         },
         "type": "cli"
       },
-      "enabled": true,
+      "enabled": false,
       "kind": "passthrough",
       "max_concurrent": 20,
       "quota_group": "neuralwatt-flex",
@@ -1257,7 +1257,7 @@
         },
         "type": "cli"
       },
-      "enabled": true,
+      "enabled": false,
       "kind": "passthrough",
       "max_concurrent": 20,
       "quota_group": "neuralwatt-speed",

@@ -173,14 +173,12 @@ def test_fleet_logical_flash_primary_is_openkodo_with_opencode_go_reserve() -> N
     assert routes == {
         "openkodo": (100, 3),
         "opencode-go": (0, 4),
-        "neuralwatt": (0, 5),
     }
     # Каждый резерв обязан нести собственный upstream-ID: иначе merge унаследует 1214 от primary.
     upstream = {r["backend"]: r.get("upstream_model") for r in model["routing"]["routes"]}
     assert upstream == {
         "openkodo": "deepseek-v4.1-flash-1214",
         "opencode-go": "deepseek-v4.1-flash",
-        "neuralwatt": "deepseek-v4.1-flash",
     }
     from core.fallback_route_select import _merge_route_entry
     from core.http_post_routing import prepare_route_request
@@ -190,7 +188,7 @@ def test_fleet_logical_flash_primary_is_openkodo_with_opencode_go_reserve() -> N
         prepared = prepare_route_request({"model": "deepseek-v4.1-flash"}, merged, "deepseek-v4.1-flash")
         assert prepared["model"] == upstream[route["backend"]]
     for seed in (f"order-{i}" for i in range(32)):
-        assert list(route_order("deepseek-v4.1-flash", model, seed)) == ["openkodo", "opencode-go", "neuralwatt"]
+        assert list(route_order("deepseek-v4.1-flash", model, seed)) == ["openkodo", "opencode-go"]
 
 
 def test_fleet_existing_models_untouched() -> None:

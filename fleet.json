@@ -254,27 +254,27 @@
     },
     "deepseek-v4.1-flash-speed-off": {
       "backend_id": "deepseek-v4.1-flash-speed",
-      "backend": "neuralwatt-speed",
+      "backend": "opencode-go",
       "effort": "off"
     },
     "deepseek-v4.1-flash-speed-low": {
       "backend_id": "deepseek-v4.1-flash-speed",
-      "backend": "neuralwatt-speed",
+      "backend": "opencode-go",
       "effort": "low"
     },
     "deepseek-v4.1-flash-speed-high": {
       "backend_id": "deepseek-v4.1-flash-speed",
-      "backend": "neuralwatt-speed",
+      "backend": "opencode-go",
       "effort": "high"
     },
     "deepseek-v4.1-flash-speed-xhigh": {
       "backend_id": "deepseek-v4.1-flash-speed",
-      "backend": "neuralwatt-speed",
+      "backend": "opencode-go",
       "effort": "xhigh"
     },
     "deepseek-v4.1-flash-speed-max": {
       "backend_id": "deepseek-v4.1-flash-speed",
-      "backend": "neuralwatt-speed",
+      "backend": "opencode-go",
       "effort": "max"
     },
     "deepseek-v4.1-flash-1214-off": {
@@ -374,33 +374,28 @@
     },
     "kimi-k3.1-pro-off": {
       "backend_id": "kimi-k3.1-pro",
-      "backend": "neuralwatt",
+      "backend": "dashscope-intl",
       "effort": "off"
     },
     "kimi-k3.1-pro-low": {
       "backend_id": "kimi-k3.1-pro",
-      "backend": "neuralwatt",
+      "backend": "dashscope-intl",
       "effort": "low"
     },
     "kimi-k3.1-pro-medium": {
       "backend_id": "kimi-k3.1-pro",
-      "backend": "neuralwatt",
+      "backend": "dashscope-intl",
       "effort": "medium"
     },
     "kimi-k3.1-pro-high": {
       "backend_id": "kimi-k3.1-pro",
-      "backend": "neuralwatt",
+      "backend": "dashscope-intl",
       "effort": "high"
     },
     "kimi-k3.1-pro-xhigh": {
       "backend_id": "kimi-k3.1-pro",
-      "backend": "neuralwatt",
+      "backend": "dashscope-intl",
       "effort": "xhigh"
-    },
-    "kimi-k3.1-pro-max": {
-      "backend_id": "kimi-k3.1-pro",
-      "backend": "neuralwatt",
-      "effort": "max"
     },
     "gigachat-4-708b-a41-off": {
       "backend_id": "gigachat-4-708b-a41",
@@ -536,7 +531,7 @@
   "backends": {
     "neuralwatt-speed": {
       "kind": "passthrough",
-      "enabled": true,
+      "enabled": false,
       "owned_by": "neuralwatt-speed",
       "max_concurrent": 20,
       "base_url": "http://127.0.0.1:10830/neuralwatt/v1",
@@ -608,7 +603,7 @@
     },
     "neuralwatt": {
       "kind": "passthrough",
-      "enabled": true,
+      "enabled": false,
       "owned_by": "neuralwatt",
       "max_concurrent": 20,
       "base_url": "http://127.0.0.1:10830/neuralwatt/v1",
@@ -1297,7 +1292,7 @@
     },
     "neuralwatt-flex": {
       "kind": "passthrough",
-      "enabled": true,
+      "enabled": false,
       "owned_by": "neuralwatt-flex",
       "max_concurrent": 20,
       "base_url": "http://127.0.0.1:10830/neuralwatt/v1",
@@ -1681,85 +1676,6 @@
   },
   "models": [
     {
-      "id": "deepseek-v4.1-flash-speed",
-      "backend": "neuralwatt-speed",
-      "name": "DeepSeek V4.1 Flash Speed (NeuralWatt)",
-      "efforts": [
-        "off",
-        "low",
-        "high",
-        "xhigh",
-        "max"
-      ],
-      "default_effort": "xhigh",
-      "context_window": 1048560,
-      "max_tokens": 393216,
-      "input": [
-        "text",
-        "image"
-      ],
-      "images": {
-        "cli_registry": "explicit_supported",
-        "status": "confirmed",
-        "method": "passthrough-image-url",
-        "proof": {
-          "method": "passthrough-image-url",
-          "impl_version": 1,
-          "formats": [
-            "image/png"
-          ],
-          "efforts_proven": [
-            "xhigh"
-          ],
-          "verified_at": "2026-12-10"
-        }
-      },
-      "routing": {
-        "algorithm": "weighted-sha256-v1",
-        "enabled": true,
-        "catalog_hash": "9d5eed36797a4bde388108fbc24b1d7f873e4993ef5b87267a362cd6a0771251",
-        "legacy_backend": "neuralwatt-speed",
-        "disabled_backend": "neuralwatt-speed",
-        "routes": [
-          {
-            "route_id": "neuralwatt",
-            "backend": "neuralwatt",
-            "weight": 0,
-            "priority": 5,
-            "upstream_model": "deepseek-v4.1-flash",
-            "max_tokens": 393216,
-            "input": [
-              "text",
-              "image"
-            ]
-          },
-          {
-            "route_id": "neuralwatt-speed",
-            "backend": "neuralwatt-speed",
-            "weight": 100,
-            "priority": 4,
-            "max_tokens": 393216,
-            "input": [
-              "text",
-              "image"
-            ]
-          },
-          {
-            "route_id": "opencode-go",
-            "backend": "opencode-go",
-            "weight": 0,
-            "priority": 10,
-            "upstream_model": "deepseek-v4.1-flash",
-            "max_tokens": 384000,
-            "input": [
-              "text",
-              "image"
-            ]
-          }
-        ]
-      }
-    },
-    {
       "id": "gigachat-4-708b-a41",
       "backend": "gigachat-corp",
       "name": "GigaChat 4 708B A41B (Corp OpenAI API)",
@@ -1869,102 +1785,6 @@
       "images": {
         "cli_registry": "explicit_unsupported",
         "status": "unsupported"
-      }
-    },
-    {
-      "id": "kimi-k3.1-pro",
-      "backend": "neuralwatt",
-      "name": "Kimi K3.1 Pro (NeuralWatt)",
-      "efforts": [
-        "off",
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max"
-      ],
-      "default_effort": "high",
-      "context_window": 1048560,
-      "max_tokens": 131072,
-      "input": [
-        "text",
-        "image"
-      ],
-      "images": {
-        "cli_registry": "explicit_supported",
-        "status": "confirmed",
-        "method": "passthrough-image-url",
-        "proof": {
-          "method": "passthrough-image-url",
-          "impl_version": 1,
-          "formats": [
-            "image/png"
-          ],
-          "efforts_proven": [
-            "high"
-          ],
-          "verified_at": "2026-12-10"
-        }
-      },
-      "routing": {
-        "algorithm": "weighted-sha256-v1",
-        "enabled": true,
-        "catalog_hash": "d744e33d3cfdeacc5ec5f7cbb258d9e1d14117577feee88bd1b5da3b7020d55f",
-        "legacy_backend": "neuralwatt",
-        "disabled_backend": "neuralwatt",
-        "routes": [
-          {
-            "route_id": "dashscope-intl",
-            "backend": "dashscope-intl",
-            "weight": 0,
-            "priority": 10,
-            "max_tokens": 65536,
-            "input": [
-              "text"
-            ]
-          },
-          {
-            "route_id": "dashscope-intl-k2",
-            "backend": "dashscope-intl-k2",
-            "weight": 0,
-            "priority": 11,
-            "max_tokens": 65536,
-            "input": [
-              "text"
-            ]
-          },
-          {
-            "route_id": "dashscope-intl-k3",
-            "backend": "dashscope-intl-k3",
-            "weight": 0,
-            "priority": 12,
-            "max_tokens": 65536,
-            "input": [
-              "text"
-            ]
-          },
-          {
-            "route_id": "dashscope-intl-k4",
-            "backend": "dashscope-intl-k4",
-            "weight": 0,
-            "priority": 13,
-            "max_tokens": 65536,
-            "input": [
-              "text"
-            ]
-          },
-          {
-            "route_id": "neuralwatt",
-            "backend": "neuralwatt",
-            "weight": 100,
-            "priority": 5,
-            "max_tokens": 131072,
-            "input": [
-              "text",
-              "image"
-            ]
-          }
-        ]
       }
     },
     {
@@ -2376,6 +2196,73 @@
       }
     },
     {
+      "id": "kimi-k3.1-pro",
+      "backend": "dashscope-intl",
+      "name": "Kimi K3.1 Pro (DashScope SG)",
+      "efforts": [
+        "off",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "default_effort": "high",
+      "context_window": 1000000,
+      "max_tokens": 65536,
+      "images": {
+        "status": "unverified"
+      },
+      "routing": {
+        "algorithm": "weighted-sha256-v1",
+        "enabled": true,
+        "catalog_hash": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "legacy_backend": "dashscope-intl",
+        "disabled_backend": "dashscope-intl",
+        "routes": [
+          {
+            "route_id": "dashscope-intl",
+            "backend": "dashscope-intl",
+            "weight": 0,
+            "priority": 10,
+            "max_tokens": 65536,
+            "input": [
+              "text"
+            ]
+          },
+          {
+            "route_id": "dashscope-intl-k2",
+            "backend": "dashscope-intl-k2",
+            "weight": 0,
+            "priority": 11,
+            "max_tokens": 65536,
+            "input": [
+              "text"
+            ]
+          },
+          {
+            "route_id": "dashscope-intl-k3",
+            "backend": "dashscope-intl-k3",
+            "weight": 0,
+            "priority": 12,
+            "max_tokens": 65536,
+            "input": [
+              "text"
+            ]
+          },
+          {
+            "route_id": "dashscope-intl-k4",
+            "backend": "dashscope-intl-k4",
+            "weight": 0,
+            "priority": 13,
+            "max_tokens": 65536,
+            "input": [
+              "text"
+            ]
+          }
+        ]
+      }
+    },
+    {
       "id": "qwen4-max",
       "backend": "dashscope-intl",
       "name": "Qwen4 Max (DashScope SG)",
@@ -2738,6 +2625,42 @@
       "policy_lines": [
         321
       ]
+    },
+    {
+      "id": "deepseek-v4.1-flash-speed",
+      "backend": "opencode-go",
+      "name": "DeepSeek V4.1 Flash Speed (OpenCode Go backfill)",
+      "efforts": [
+        "off",
+        "low",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": "xhigh",
+      "context_window": 1000000,
+      "max_tokens": 384000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "images": {
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "xhigh"
+          ],
+          "verified_at": "2026-12-10"
+        }
+      },
+      "upstream_model": "deepseek-v4.1-flash"
     },
     {
       "id": "opencode-go/glm-5.3",
@@ -3260,18 +3183,6 @@
         "legacy_backend": "openkodo",
         "disabled_backend": "openkodo",
         "routes": [
-          {
-            "route_id": "neuralwatt",
-            "backend": "neuralwatt",
-            "weight": 0,
-            "priority": 5,
-            "upstream_model": "deepseek-v4.1-flash",
-            "max_tokens": 393216,
-            "input": [
-              "text",
-              "image"
-            ]
-          },
           {
             "route_id": "opencode-go",
             "backend": "opencode-go",
