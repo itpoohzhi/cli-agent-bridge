@@ -138,6 +138,23 @@ _MISC_SYSTEM_CODES: Final[frozenset[str]] = frozenset(
     )
 )
 
+# Дополнительные безопасные коды отказа маршрутов для телеметрии `route_failure`.
+REFUSAL_TELEMETRY_EXTRA_SAFE_CODES: Final[frozenset[str]] = frozenset(
+    (
+        "empty_result",
+        "bad_gateway",
+        "client_disconnected",
+        "upstream_http_502",
+        "upstream_unavailable",
+        "upstream_stream_error",
+        "proxy_connect_failed",
+    )
+)
+
+REFUSAL_TELEMETRY_SAFE_CODES: Final[frozenset[str]] = (
+    ERROR_TAXONOMY_CODES | REFUSAL_TELEMETRY_EXTRA_SAFE_CODES
+)
+
 SYSTEM_REASON_CODES: Final[frozenset[str]] = (
     _MISC_SYSTEM_CODES
     | ERROR_TAXONOMY_CODES
@@ -146,6 +163,7 @@ SYSTEM_REASON_CODES: Final[frozenset[str]] = (
     | frozenset((CAPACITY_REASON,))
     | CLAUDE_CACHE_FIELD_CODES
     | TURN_ERROR_EXTRA_SAFE_CODES
+    | REFUSAL_TELEMETRY_EXTRA_SAFE_CODES
     | AGY_LOG_EVENT_NAMES
 )
 
@@ -155,6 +173,8 @@ __all__ = (
     "CLAUDE_CACHE_FIELD_CODES",
     "ERROR_TAXONOMY_CODES",
     "ERR_TOOL_EVENT_FORBIDDEN",
+    "REFUSAL_TELEMETRY_EXTRA_SAFE_CODES",
+    "REFUSAL_TELEMETRY_SAFE_CODES",
     "SSE_BRIDGE_EXTRA_SAFE_CODES",
     "SYSTEM_REASON_CODES",
     "TURN_ERROR_EXTRA_SAFE_CODES",
