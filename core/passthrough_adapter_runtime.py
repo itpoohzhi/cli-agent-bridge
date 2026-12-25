@@ -178,6 +178,8 @@ class _RequestRuntime:
     def _watch(self) -> None:
         while not self._stop.wait(min(self.adapter.limits.poll_interval_s, max(0.0, self.slide.deadline_s - time.monotonic()))):
             if self.exchange.sink.client_gone():
+                if not getattr(getattr(self.exchange.sink, "scope", None), "content_committed", False):
+                    latch_client_gone(self.exchange.sink)
                 self._fsm.on_client_gone() if fsm_enabled() else self._abort_io()
                 return
             if time.monotonic() >= self.slide.deadline_s:
