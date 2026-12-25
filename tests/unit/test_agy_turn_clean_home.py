@@ -225,6 +225,7 @@ def test_clean_home_contents_and_cleanup(tmp_path: Path, fail_during_turn: bool)
             isolation = cast(Any, result)
             home = Path(isolation.ephemeral_home)
             cwd = Path(isolation.ephemeral_cwd)
+            assert home.is_relative_to(tmp_path / 'namespace')
             _assert_turn_contents(isolation, source, raw_settings)
             if fail_during_turn:
                 raise TurnFailure('failure inside isolated turn')

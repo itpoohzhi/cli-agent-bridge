@@ -5,6 +5,7 @@ import pytest
 
 from adapters.stdio_resident_adapter import StdioResidentAdapter
 from core.session_plane.capabilities import (
+    DEFAULT_CAPABILITIES,
     DriverCapabilities,
     clean_home_stdio_requires_flag,
     clean_home_stdio_zc_backends,
@@ -79,6 +80,9 @@ def test_effective_capabilities_lookup_and_binary_drift() -> None:
     for digest, expected in (("sha2", False), ("sha1", True)):
         caps = effective_capabilities("drv", registry={"drv": drv}, runtime_binary_hash=digest)
         assert caps.supports_logical_context_reset is expected
+    assert effective_capabilities("alias", registry={"alias": drv}).protocol == "drv"
+    agy_reg = {"k": DEFAULT_CAPABILITIES["agy-stream-json"]}
+    assert effective_capabilities("agy-stream-json", registry=agy_reg).vendor_id == "agy"
 
 
 def test_clean_home_stdio_zc_backends():
