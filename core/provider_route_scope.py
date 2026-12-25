@@ -175,6 +175,14 @@ def dispatch_scoped_single(
     _ = dispatch_fn(scoped_route, wire)
 
 
+def has_scoped_routes(route: _RouteLike, routes: Sequence[T]) -> bool:
+    """Проверяет без reject, есть ли маршруты в пределах provider_id."""
+    provider_id, scopes, backends = _route_scope_context(route)
+    if provider_id is None:
+        return bool(routes)
+    return bool(scope_routes(routes, provider_id, scopes, backends))
+
+
 def filter_dispatch_routes(
     route: _RouteLike, routes: Sequence[T]
 ) -> tuple[T, ...] | None:

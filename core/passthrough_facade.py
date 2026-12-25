@@ -21,7 +21,7 @@ from core.http_post_routing import prepare_post_body, resolve_post_route, select
 import core.passthrough_effort_map as _pem
 from core.passthrough_exchange import _validate_endpoint, internal_trace_scope
 from core.passthrough_turn_store import _RecordingSink, begin_attempt, flush_terminal, note_attempt_error, passthrough_headers, record_outcome, register_turn, turn_lifecycle
-from core.provider_route_scope import dispatch_scoped_single, filter_dispatch_routes
+from core.provider_route_scope import dispatch_scoped_single, filter_dispatch_routes, has_scoped_routes
 from core.quota_classifier import QuotaRules
 from core.retry_control import MAX_TOTAL_ATTEMPTS_LIMIT, CircuitPolicy, RetryReservation, RetrySizing, RetryTokenBucket, RouteCandidate
 from core.route_cb import RouteCB, RouteCBConfig, RouteCircuitBreaker, resolve_provider
@@ -332,7 +332,8 @@ def _dispatch(route: Any) -> None:
     routes = tuple(spec for spec in all_specs if _eligible(route, spec, policy))
     if not routes and policy.requires_images and all_specs:
         text_policy = replace(policy, requires_images=False)
-        if any(_eligible(route, spec, text_policy) for spec in all_specs):
+        text_routes = tuple(spec for spec in all_specs if _eligible(route, spec, text_policy))
+        if has_scoped_routes(route, text_routes):
             _ = route.reject(
                 400,
                 "image_input_not_supported",

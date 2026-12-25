@@ -10,11 +10,17 @@ from unittest.mock import ANY, MagicMock
 import pytest
 
 from core import passthrough_facade as facade
+from core import provider_route_scope
 
 
 @dataclass(frozen=True)
 class _Policy:
     requires_images: bool
+
+
+@dataclass(frozen=True)
+class _Spec:
+    backend: str
 
 
 @dataclass(frozen=True)
@@ -26,8 +32,12 @@ class _Route:
 
 
 def _run_dispatch(
-    monkeypatch: pytest.MonkeyPatch, *, text_eligible: bool
-) -> tuple[MagicMock, MagicMock]:
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    specs: tuple[_Spec, ...],
+    text_eligible: bool,
+    provider_id: str | None = None,
+) -> MagicMock:
     host = MagicMock()
     host.flag_enabled.return_value = True
     reject = MagicMock()
@@ -37,44 +47,80 @@ def _run_dispatch(
         host=host,
         reject=reject,
     )
-    spec = object()
-    filter_routes = MagicMock(return_value=None)
+    scopes: dict[str, tuple[str, ...]] = (
+        {} if provider_id is None else {provider_id: (provider_id,)}
+    )
+
+    def scope_context(
+        _route: object,
+    ) -> tuple[str | None, dict[str, tuple[str, ...]], None]:
+        return provider_id, scopes, None
 
     def request_policy(_route: object) -> _Policy:
         return _Policy(requires_images=True)
 
-    def parse_routes(_model: object) -> tuple[object, ...]:
-        return (spec,)
+    def parse_routes(_model: object) -> tuple[_Spec, ...]:
+        return specs
 
     def eligible(_route: object, _spec: object, policy: _Policy) -> bool:
         return text_eligible and not policy.requires_images
 
+    # Подменяется только источник provider_id/scopes: has_scoped_routes,
+    # filter_dispatch_routes и scope_routes остаются настоящими.
+    monkeypatch.setattr(provider_route_scope, "_route_scope_context", scope_context)
     monkeypatch.setattr(
         facade, "effective_model_routing", lambda _m, _cfg: {"enabled": True}
     )
     monkeypatch.setattr(facade, "_request_policy", request_policy)
     monkeypatch.setattr(facade, "parse_routes", parse_routes)
     monkeypatch.setattr(facade, "_eligible", eligible)
-    monkeypatch.setattr(facade, "filter_dispatch_routes", filter_routes)
 
     facade._dispatch(route)
-    return reject, filter_routes
+    return reject
 
 
-def test_dispatch_returns_400_when_only_text_routes_eligible(
+def test_dispatch_returns_400_when_in_scope_text_route_eligible(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    reject, filter_routes = _run_dispatch(monkeypatch, text_eligible=True)
+    reject = _run_dispatch(
+        monkeypatch,
+        specs=(_Spec(backend="allowed-vendor"),),
+        text_eligible=True,
+        provider_id="allowed-vendor",
+    )
 
     reject.assert_called_once_with(400, "image_input_not_supported", ANY)
-    filter_routes.assert_not_called()
 
 
-def test_dispatch_keeps_503_when_no_routes_even_without_images(
+def test_dispatch_returns_503_when_text_route_excluded_by_provider_scope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    reject, filter_routes = _run_dispatch(monkeypatch, text_eligible=False)
+    reject = _run_dispatch(
+        monkeypatch,
+        specs=(_Spec(backend="other-vendor"),),
+        text_eligible=True,
+        provider_id="allowed-vendor",
+    )
 
-    assert filter_routes.call_count == 1
-    assert filter_routes.call_args[0][1] == ()
-    reject.assert_not_called()
+    reject.assert_called_once()
+    assert reject.call_args.args[:2] == (503, "provider_route_unavailable")
+
+
+def test_dispatch_returns_503_when_no_routes_even_without_images(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reject = _run_dispatch(
+        monkeypatch,
+        specs=(_Spec(backend="allowed-vendor"),),
+        text_eligible=False,
+    )
+
+    reject.assert_called_once_with(503, "route_unavailable", ANY)
+
+
+def test_dispatch_returns_503_when_all_specs_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reject = _run_dispatch(monkeypatch, specs=(), text_eligible=True)
+
+    reject.assert_called_once_with(503, "route_unavailable", ANY)
