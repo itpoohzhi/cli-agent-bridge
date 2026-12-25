@@ -39,7 +39,7 @@ PRIMARY = {
     "claude-sonnet-5-5-droid": "droid",
     "gemini-3.8-flash-droid": "droid",
     "claude-opus-5-5": "claude-p",
-    "claude-haiku-5-5": "claude-p",
+    "claude-haiku-5-5": "opencode-go-claude",
     "gemini-4-carbon": "agy",
     "gpt-6.1-terra": "codex",
 }
@@ -48,7 +48,7 @@ ALTERNATES = {
     "gpt-6.1-terra": ["openai-key-2", "openai-key-3"],
     # В каталоге один backend claude-p (флагман) и agy; прежний bridge-http alias удалён.
     "claude-sonnet-5-5": ["agy", "droid"],
-    "claude-haiku-5-5": ["opencode-go-claude", "openkodo"],
+    "claude-haiku-5-5": ["claude-p", "openkodo"],
 }
 DIRECT_MODELS = (
     "deepseek-v4.1-flash",
@@ -195,7 +195,7 @@ def test_provider_priorities() -> None:
         "muse": 10,
         "codex": 10,
         "opencode-go": 10,
-        "opencode-go-claude": 15,
+        "opencode-go-claude": 10,
         "opencode-zen": 50,
         "openai-key-2": 20,
         "openai-key-3": 20,
