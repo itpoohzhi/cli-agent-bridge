@@ -102,13 +102,21 @@ def _settings(options: OutputBudgetOptions, payload: Mapping[str, object]) -> _S
         for key in ("disable_injection", "disable_output_budget_injection")
     )
     route = options.get("route_output_cap")
+    context = None if context is None else _number(context)
+    margin = _default(options, "safety_margin", "BRIDGE_DEFAULT_SAFETY_MARGIN")
+    if options.get("safety_margin") is None and "BRIDGE_DEFAULT_SAFETY_MARGIN" not in os.environ:
+        margin = (
+            min(DEFAULT_SAFETY_MARGIN, max(0, context // 8))
+            if context is not None
+            else DEFAULT_SAFETY_MARGIN
+        )
     return _Settings(
-        None if context is None else _number(context),
+        context,
         _default(options, "default_output_cap", "BRIDGE_DEFAULT_OUTPUT_CAP")
         if route is None
         else _number(route),
         None if bound is None else _number(bound, minimum=0),
-        _default(options, "safety_margin", "BRIDGE_DEFAULT_SAFETY_MARGIN"),
+        margin,
         _default(
             options, "compaction_output_default", "BRIDGE_COMPACTION_OUTPUT_DEFAULT"
         )

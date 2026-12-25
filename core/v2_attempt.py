@@ -61,14 +61,21 @@ def classify_turn_terminal_result(
 ) -> BridgeResult:
     """Адаптирует W1 ``TurnTerminalFacts`` к тому же контракту ``BridgeResult``.
 
-    Тонкий мост поверх ``classify_turn_result``: ошибка исполнения приоритетна,
-    иначе решает ``facts.useful_output_seen`` (уже учитывает tool_calls/content/
-    reasoning-only-завершение). Не меняет сигнатуру/поведение исходной функции.
+    Ошибка исполнения приоритетна; успех требует useful_output_seen.
+    Reasoning-only без полезного ответа остаётся EMPTY_RESULT. Неизвестный
+    полезный исход учитывается как текст для совместимости будущих исходов.
     """
+    has_tool_calls = facts.useful_output_seen and facts.outcome == "success_tool_only"
+    has_text = facts.useful_output_seen and facts.outcome == "success"
+    has_reasoning = facts.useful_output_seen and facts.outcome in (
+        "reasoning_only_no_answer", "reasoning_budget_exhausted"
+    )
+    if facts.useful_output_seen and not (has_tool_calls or has_text or has_reasoning):
+        has_text = True
     return classify_turn_result(
-        has_text=False,
-        has_reasoning=False,
-        has_tool_calls=facts.useful_output_seen,
+        has_text=has_text,
+        has_reasoning=has_reasoning,
+        has_tool_calls=has_tool_calls,
         has_error=has_error,
     )
 
