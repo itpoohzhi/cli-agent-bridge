@@ -112,6 +112,16 @@ def seed_home(home: Path, *, auth: bool) -> None:
     settings = home / ".gemini" / "antigravity-cli" / "settings.json"
     settings.parent.mkdir(parents=True, exist_ok=True)
     settings.write_text("{}", encoding="utf-8")
+    egress_bin = home / ".config" / "antigravity-egress" / "bin" / "agy-egress-env"
+    egress_bin.parent.mkdir(parents=True, exist_ok=True)
+    egress_bin.write_text(
+        "#!/usr/bin/env python3\nimport json\nprint(json.dumps({"
+        "'front_alive': True, 'georouter_alive': True, 'front_host': '127.0.0.1', "
+        "'front_port': 20920, 'georouter_host': '127.0.0.1', 'georouter_port': 20921, "
+        "'proxy_url': 'http://127.0.0.1:20920'}))\n",
+        encoding="utf-8",
+    )
+    egress_bin.chmod(0o755)
     for name in AGY_CANON_FILE_NAMES:
         target = home / name
         target.parent.mkdir(parents=True, exist_ok=True)
