@@ -55,6 +55,8 @@ models_overrides:
     context_window: 1000000
     max_tokens: 128000
     input: [text]
+    route_weight: 0
+    route_priority: 15
     images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
 params:
   effort_field: none

@@ -104,8 +104,8 @@ def test_fleet_haiku_routes_include_openkodo_reserve() -> None:
         for r in _model(_fleet(), "claude-haiku-5-5")["routing"]["routes"]
     }
     assert routes == {
-        "claude-p": (100, 10, 128000),
-        "opencode-go-claude": (0, 15, 128000),
+        "opencode-go-claude": (100, 10, 128000),
+        "claude-p": (0, 15, 128000),
         "openkodo": (0, 20, 64000),
     }
 
@@ -195,7 +195,7 @@ def test_fleet_logical_flash_primary_is_openkodo_with_opencode_go_reserve() -> N
 
 def test_fleet_existing_models_untouched() -> None:
     fleet = _fleet()
-    assert _model(fleet, "claude-haiku-5-5")["backend"] == "claude-p"
+    assert _model(fleet, "claude-haiku-5-5")["backend"] == "opencode-go-claude"
     assert _model(fleet, "minimax-m4")["backend"] == "minimax-plan"
     assert _model(fleet, "gpt-6.1-terra")["backend"] == "codex"
 

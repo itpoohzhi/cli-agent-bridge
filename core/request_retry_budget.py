@@ -19,7 +19,7 @@ import uuid
 
 from core.malformed_tool_policy import RetryContext, extract_retry_context
 from core.operation_ledger import AttemptDecision, DurableOperationLedger, OperationState, get_process_ledger, durable_retry_ledger_enabled
-from core.route_attempts import RouteRefusal, is_credential_refusal
+from core.route_attempts import RouteRefusal, is_credential_refusal, is_policy_refusal
 from core.sse_terminal_contract import TerminalReasonCode
 
 
@@ -132,7 +132,11 @@ class LedgerRetryReservation(RetryReservation):
         self._published = True
 
     @contextmanager
-    def execution(self) -> Iterator[None]:
+    def execution(
+        self,
+        *,
+        is_failover_eligible: Callable[[BaseException], bool] | None = None,
+    ) -> Iterator[None]:
         if self.active:
             yield
             return
@@ -148,7 +152,7 @@ class LedgerRetryReservation(RetryReservation):
         try:
             yield
         except BaseException as error:
-            self._record_failure(error)
+            self._record_failure(error, is_failover_eligible)
             raise
         else:
             # Even an empty successful transport cannot be replayed automatically.
@@ -158,20 +162,50 @@ class LedgerRetryReservation(RetryReservation):
         finally:
             self.active = False
 
-    def _record_failure(self, error: BaseException) -> None:
+    def _record_failure(
+        self, error: BaseException, is_failover_eligible: Callable[[BaseException], bool] | None = None,
+    ) -> None:
         # A pre-output credential refusal is the backend's verdict, not a committed operation:
-        # another backend may still serve. Policy-like 403s stay TERMINAL (`is_credential_refusal`).
-        auth = (not self.published and not self._published and isinstance(error, RouteRefusal)
+        # another backend may still serve. Policy-like 403s stay TERMINAL (`is_policy_refusal`).
+        pre_publish = not self.published and not self._published
+        policy_refusal = isinstance(error, RouteRefusal) and is_policy_refusal(error.status_code, error.response_body or b'')
+        auth = (pre_publish and not policy_refusal and isinstance(error, RouteRefusal)
                 and is_credential_refusal(error.status_code, error.response_body or b''))
-        auth_cap_hit = (not self.context.operation_id and auth
-                        and self.decision.attempt >= _NO_OPERATION_ID_CAP)
-        permanent = auth_cap_hit or (not auth and _permanent(error))
+        checker = is_failover_eligible if is_failover_eligible is not None else _FAILOVER_CHECK.get()
+        if checker is None:
+            eligible = auth
+        else:
+            # A checker refusal (no next route) keeps the row TERMINAL.
+            checker_ok = bool(checker(error))
+            eligible = pre_publish and not policy_refusal and checker_ok and (not self._auth_failover_only or auth)
+        cap_hit = (not self.context.operation_id and eligible
+                   and self.decision.attempt >= _NO_OPERATION_ID_CAP)
+        permanent = policy_refusal or cap_hit or _permanent(error, allow_failover=eligible)
         _ = self.ledger.mark_uncommitted_failure(self.operation_id, self.route, permanent=permanent)
         if permanent or (self._auth_failover_only and not auth):
             self._released = True
 
 
-def _permanent(error: BaseException) -> bool:
+_FAILOVER_CHECK: ContextVar[Callable[[BaseException], bool] | None] = ContextVar(
+    "ledger_failover_check",
+    default=None,
+)
+
+
+@contextmanager
+def ledger_failover_check(
+    predicate: Callable[[BaseException], bool] | None,
+) -> Iterator[None]:
+    token = _FAILOVER_CHECK.set(predicate)
+    try:
+        yield
+    finally:
+        _FAILOVER_CHECK.reset(token)
+
+
+def _permanent(error: BaseException, *, allow_failover: bool = False) -> bool:
+    if allow_failover:
+        return False
     from core.request_retry_orchestrator import failure_kind
     return failure_kind(error) not in ('presend', 'transport', 'transient', 'empty_result', 'circuit_open')
 
@@ -217,10 +251,13 @@ def ledger_request_scope(route: Any) -> Iterator[None]:
         _LEDGER_REQUEST.reset(token)
 
 
-def ledger_attempt_scope() -> AbstractContextManager[None]:
+def ledger_attempt_scope(
+    *,
+    is_failover_eligible: Callable[[BaseException], bool] | None = None,
+) -> AbstractContextManager[None]:
     if _LEDGER_REQUEST.get() is None:
         return nullcontext()
-    return begin_ledger_request().execution()
+    return begin_ledger_request().execution(is_failover_eligible=is_failover_eligible)
 
 
 class PublicationReservation(Protocol):

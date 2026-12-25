@@ -31,11 +31,15 @@ def test_claude_model_uses_resident_primary_with_unverified_images(
     fleet: dict[str, object], model_id: str
 ) -> None:
     model = _models(fleet)[model_id]
-    assert model["backend"] == "claude-p"
+    if model_id == "claude-haiku-5-5":
+        backend, image_status, resident_weight = "opencode-go-claude", "confirmed", 0
+    else:
+        backend, image_status, resident_weight = "claude-p", "unverified", 100
+    assert model["backend"] == backend
 
     images = model["images"]
     assert isinstance(images, dict)
-    assert images["status"] == "unverified"
+    assert images["status"] == image_status
 
     routing = model["routing"]
     assert isinstance(routing, dict)
@@ -46,7 +50,7 @@ def test_claude_model_uses_resident_primary_with_unverified_images(
 
     resident = [route for route in routes if route.get("route_id") == "claude-p"]
     assert len(resident) == 1
-    assert resident[0]["weight"] == 100
+    assert resident[0]["weight"] == resident_weight
     assert resident[0]["backend"] == "claude-p"
 
 
