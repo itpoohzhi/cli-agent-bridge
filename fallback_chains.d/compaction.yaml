@@ -15,6 +15,9 @@ chains:
     disabled_target: "claude-haiku-5-5"
     preserve_alias_in_response: true
     exhausted_status_code: 429
+    strip_images: true  # Runs before max_images admission: omit images cleanly.
+    default_output_tokens: 65536  # providers.d/openkodo.yaml: deepseek-v4.1-flash-1214 max output; resolve_output_budget clamps per model.
+    max_images: 50  # dsh-projection.yaml image_request_context.default.maxRequestImages; upper bound when not stripped.
     candidates:
       - model: "claude-haiku-5-5"
         quota_scope: "claude"

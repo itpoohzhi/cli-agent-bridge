@@ -18,7 +18,7 @@ USAGE_LOG_FIELDS: tuple[str, ...] = (
 USAGE_LOG_V2_OPTIONAL_FIELDS: tuple[str, ...] = (
     "session_mode", "review_profile", "uncached_prompt_tokens", "cache_eligible",
     "transport_kind", "usage_validity", "pck_digest",
-    "effort", "account_id", "plan", "egress_proxy", "total_credits",
+    "effort", "account_id", "plan", "egress_proxy", "total_credits", "finish_reason",
 )
 
 USAGE_DB_SOURCE_MAP: dict[str, str] = {
@@ -169,6 +169,7 @@ def normalize_usage_record_aliases(record: Mapping[str, Any]) -> dict[str, Any]:
     )
     normalized["usage_validity"] = classify_usage_validity(record)
     normalized["cache_eligible"] = is_cache_eligible(record.get("prompt_tokens"))
+    normalized["finish_reason"] = record.get("finish_reason")
     return normalized
 
 

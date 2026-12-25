@@ -5,6 +5,8 @@ from __future__ import annotations
 from enum import Enum
 from types import TracebackType
 
+from core.turn_terminal_facts import TurnTerminalFacts
+
 
 class DeliveryState(Enum):
     """Степень определённости доставки запроса исполнителю."""
@@ -36,7 +38,8 @@ class AttemptFsm:
     ) -> bool:
         """Проверяет безопасность повтора и остаток выделенных ресурсов."""
         return (
-            delivery in {DeliveryState.NOT_SENT, DeliveryState.REJECTED_BEFORE_EXECUTION}
+            delivery
+            in {DeliveryState.NOT_SENT, DeliveryState.REJECTED_BEFORE_EXECUTION}
             and attempt_index < max_attempts
             and remaining_budget_s > 0
         )
@@ -53,8 +56,34 @@ def classify_turn_result(
     return BridgeResult.EMPTY_RESULT
 
 
+def classify_turn_terminal_result(
+    facts: TurnTerminalFacts, *, has_error: bool = False
+) -> BridgeResult:
+    """Адаптирует W1 ``TurnTerminalFacts`` к тому же контракту ``BridgeResult``.
+
+    Ошибка исполнения приоритетна; успех требует useful_output_seen.
+    Reasoning-only без полезного ответа остаётся EMPTY_RESULT. Неизвестный
+    полезный исход учитывается как текст для совместимости будущих исходов.
+    """
+    has_tool_calls = facts.useful_output_seen and facts.outcome == "success_tool_only"
+    has_text = facts.useful_output_seen and facts.outcome == "success"
+    has_reasoning = facts.useful_output_seen and facts.outcome in (
+        "reasoning_only_no_answer", "reasoning_budget_exhausted"
+    )
+    if facts.useful_output_seen and not (has_tool_calls or has_text or has_reasoning):
+        has_text = True
+    return classify_turn_result(
+        has_text=has_text,
+        has_reasoning=has_reasoning,
+        has_tool_calls=has_tool_calls,
+        has_error=has_error,
+    )
+
+
 class SlotTracker:
     """Отслеживает захваты слотов; контекст освобождает слот даже при отмене."""
+
+    active_slots: int
 
     def __init__(self) -> None:
         self.active_slots = 0

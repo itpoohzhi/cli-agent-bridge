@@ -92,7 +92,7 @@ def test_flag_on_defaults_no_180s_and_env_override() -> None:
     assert config.connect_timeout_s == 10.0
     assert eff(config, "effective_first_event_s") == 840.0
     assert eff(config, "effective_idle_s") == 600.0
-    assert eff(config, "effective_read_chunk_s") == 840.0
+    assert eff(config, "effective_read_chunk_s") == 870.0
     assert config.safety_cap_s == 3600.0
     values = (
         config.connect_timeout_s,
@@ -265,3 +265,10 @@ def test_first_event_default_840s_survives_780s_silence_and_expires_at_840s() ->
     clock.set(840.0)
     assert call(policy, "is_expired") is True
     assert call(policy, "expiry_reason") == "first_event_timeout"
+
+
+def test_default_read_chunk_exceeds_first_event_and_idle_headroom() -> None:
+    cfg = TimeoutLadderConfig()
+    assert cfg.read_chunk_timeout_s > max(cfg.first_event_timeout_s, cfg.idle_timeout_s)
+    assert cfg.legacy_read_chunk_s > max(cfg.legacy_first_event_s, cfg.legacy_idle_s)
+    assert cfg.read_chunk_timeout_s - cfg.first_event_timeout_s == pytest.approx(cfg.legacy_read_chunk_s - cfg.legacy_first_event_s)
