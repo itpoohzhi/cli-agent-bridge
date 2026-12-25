@@ -6,12 +6,14 @@ from dataclasses import is_dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import MagicMock
 
 import pytest
 
 from core.agy_clean_home import (
     AgyIsolationError,
     apply_agy_zero_canon_argv,
+    is_zero_canon_turn,
     prepare_agy_turn_isolation,
 )
 from core.agy_zero_canon import (
@@ -54,6 +56,69 @@ def assert_error(exc: AgyIsolationError, code: str, status: int) -> None:
     assert exc.response.code == response_code
     assert cast(dict[str, Any], exc.response.body)['error']['code'] == response_code
     assert any(cls.__name__ == 'ResidentTurnError' for cls in type(exc).__mro__)
+
+
+@pytest.mark.parametrize(
+    ('handler_profile', 'identity_profile', 'expected'),
+    [
+        ('Zero-Canon', None, True),
+        ('zErO-cAnOn', 'standard', True),
+        ('standard', 'zero-canon', True),
+        ('standard', None, False),
+        (None, None, False),
+    ],
+)
+def test_is_zero_canon_turn_profile_sources(
+    handler_profile: str | None,
+    identity_profile: str | None,
+    expected: bool,
+) -> None:
+    ctx = SimpleNamespace(
+        handler=SimpleNamespace(_review_profile=handler_profile),
+        resident_identity=SimpleNamespace(review_profile=identity_profile),
+    )
+    assert is_zero_canon_turn(ctx) is expected
+
+
+def test_is_zero_canon_turn_rejects_mock_profiles() -> None:
+    assert is_zero_canon_turn(MagicMock()) is False
+    ctx = SimpleNamespace(handler=MagicMock(), resident_identity=MagicMock())
+    assert is_zero_canon_turn(ctx) is False
+
+
+@pytest.mark.parametrize('stage', ['_build_root', '_setup_isolated_dir'])
+def test_zero_canon_home_oserror_is_isolation_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    source = tmp_path / 'source'
+    source.mkdir()
+    ns = tmp_path / 'namespace'
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise OSError('simulated clean-home failure')
+
+    monkeypatch.setattr(f'core.agy_clean_home.{stage}', fail)
+    with pytest.raises(AgyIsolationError) as caught:
+        with prepare_agy_turn_isolation(
+            make_ctx('zero-canon'), make_env(source), True, namespace_dir=ns,
+        ):
+            pytest.fail('Isolation unexpectedly succeeded')
+    assert_error(caught.value, 'zero_canon_home_failed', 502)
+    assert 'OSError' in str(caught.value)
+    if ns.exists():
+        assert list(ns.iterdir()) == []
+
+
+def test_spawn_oserror_is_not_wrapped(tmp_path: Path) -> None:
+    source = tmp_path / 'source'
+    seed_auth(source)
+    ns = tmp_path / 'namespace'
+    with pytest.raises(OSError, match='spawn failed'):
+        with prepare_agy_turn_isolation(
+            make_ctx('zero-canon'), make_env(source), True, namespace_dir=ns,
+        ):
+            raise OSError('spawn failed')
+    assert list(ns.iterdir()) == []
 
 
 def assert_mode(path: Path, expected: int) -> None:
