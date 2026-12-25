@@ -37,7 +37,6 @@ _EMPTY = b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DON
 
 class _HandlerSinkLike:
     """Нижнее звено цепочки: HTTP-sink хаба живёт вне core."""
-
     def __init__(self, *, gone: bool = False, handler: object | None = None) -> None:
         self._handler: Any = NS() if handler is None else handler
         self._client_gone_flag, self.accepts_presend_errors = False, False
@@ -45,18 +44,24 @@ class _HandlerSinkLike:
         self.gone_calls, self.status, self.wire = 0, 200, bytearray()
         self.write = self.wire.extend
         self.error_type = lambda: "" if self.status < 400 else "bad_gateway"
-
     def client_gone(self) -> bool:
         self.gone_calls += 1
         return self.gone
-
     def start(self, status: int, headers: list[tuple[str, str]]) -> None:
         if self.broken:
             self._client_gone_flag = True
             raise BrokenPipeError(len(headers))
         self.status = status
 
+class _SlottedWrap:
+    __slots__ = ("_inner",)
+    def __init__(self, inner: object) -> None:
+        self._inner = inner
+    def __getattr__(self, n: str) -> object:
+        return getattr(self._inner, n)
+
 _SlotsOnlyHandler = type("_SlotsOnlyHandler", (), {"__slots__": ()})
+_ProxyOnly = type("_ProxyOnly", (), {"__getattr__": lambda _, n: {"client_gone": lambda: True}.get(n)})
 
 def _config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, text: str) -> None:
     path = tmp_path / "dynamic.json"
@@ -75,16 +80,14 @@ def _scope(*, detect_empty: bool = True) -> RequestRetryScope:
 
 def _chain(bottom: _HandlerSinkLike, *, detect_empty: bool = True) -> RequestAttemptSink:
     reservation: Any = NS(active=False, before_publish=lambda: None, after_publish=lambda: None)
-    recording = _RecordingSink(_LedgerPublicationSink(cast(Any, bottom), reservation))
-    return RequestAttemptSink(recording, _scope(detect_empty=detect_empty))
+    return RequestAttemptSink(_RecordingSink(_LedgerPublicationSink(cast(Any, bottom), reservation)), _scope(detect_empty=detect_empty))
 
 def _record(bottom: _HandlerSinkLike, sink: object) -> list[str]:
     calls: list[str] = []
     lease = NS(record_success=lambda: calls.append("success"), record_failure=lambda: calls.append("failure"),
                record_discard=lambda reason: calls.append(f"discard:{reason}"))
     tracker = NS(release_probe=lambda *_: calls.append("release_probe"),
-                 record_start_success=lambda *_: calls.append("tracker_ok"),
-                 record_start_failure=lambda *_: calls.append("tracker_fail"))
+                 record_start_success=lambda *_: calls.append("tracker_ok"), record_start_failure=lambda *_: calls.append("tracker_fail"))
     handler = bottom._handler
     handler._current_lease, handler._transport_attempt, handler._trace = lambda: lease, None, NS(request_id="r1")
     host = NS(_passthrough_discard_reason=lambda *_: "", _PENALTY_TRACKER=tracker, FLEET={"models": {}})
@@ -101,8 +104,7 @@ def _attempt_env(monkeypatch: pytest.MonkeyPatch, handler: object, attempt: Call
                  should_defer_failure=lambda _: False, note_telemetry=lambda _: None)
     ports = NS(_credential_scope=lambda *_: "c", _effort=lambda _: "high", _RUNTIME=NS(), _attempt=attempt,
                note_attempt_error=lambda *_: calls.append("note_err"), _route_failover=lambda *_: None)
-    route = NS(handler=handler, host=NS(), model_id="m1", request={})
-    ctx = dispatch._AttemptContext(route, NS(backend="b1"), {}, cast(Any, runtime), None, ports, 1)
+    ctx = dispatch._AttemptContext(NS(handler=handler, host=NS(), model_id="m1", request={}), NS(backend="b1"), {}, cast(Any, runtime), None, ports, 1)
     return ctx, guard, calls
 
 def _run_turn(monkeypatch: pytest.MonkeyPatch, bottom: _HandlerSinkLike, payload: bytes) -> tuple[Any, Any, Any, list[str]]:
@@ -131,10 +133,8 @@ def test_domain_sink_chain_ledger_and_slots() -> None:
     top = _chain(bottom)
     chain = cg.unwrap_sink_chain(top)
     assert [type(x) for x in chain] == [RequestAttemptSink, _RecordingSink, _LedgerPublicationSink, _HandlerSinkLike]
-    assert cg.is_latched_client_gone(top) is False and bottom.gone_calls == 0
-    assert cg.probe_sink_client_gone(top) is True and bottom.gone_calls == 1
-    assert cg.latch_client_gone(top) is True and bottom._client_gone_flag is True
-    assert "_client_gone_flag" not in vars(chain[2])
+    assert cg.is_latched_client_gone(top) is False and bottom.gone_calls == 0 and cg.probe_sink_client_gone(top) is True and bottom.gone_calls == 1
+    assert cg.latch_client_gone(top) is True and bottom._client_gone_flag is True and "_client_gone_flag" not in vars(chain[2])
     assert cg.is_latched_client_gone(top) and cg.probe_sink_client_gone(top) and bottom.gone_calls == 1
     assert cg.is_handler_client_gone_latched(bottom._handler) is True
     cg.clear_handler_client_gone_latched(bottom._handler)
@@ -145,24 +145,29 @@ def test_domain_sink_chain_ledger_and_slots() -> None:
     assert cg.is_handler_client_gone_latched(slots._handler) is False
 
 @pytest.mark.usefixtures("flag_on")
+def test_domain_foreign_wrappers_probe_and_delivery_guard() -> None:
+    leaf = _HandlerSinkLike()
+    wrap = _SlottedWrap(leaf)
+    assert cg.unwrap_sink_chain(wrap) == (wrap, leaf) and cg.is_latched_client_gone(wrap) is False and cg.latch_client_gone(wrap) is True and cg.is_latched_client_gone(wrap) is True
+    assert leaf in cg.unwrap_sink_chain(NS(inner=None, boundary=NS(sink=leaf))) and cg.probe_sink_client_gone(NS(client_gone=lambda: True)) is True and cg.probe_sink_client_gone(NS(client_gone="not_callable")) is False
+    assert cg.probe_sink_client_gone(_SlottedWrap(_ProxyOnly())) is True and cg.probe_sink_client_gone(NS(inner=_ProxyOnly(), client_gone=lambda: False)) is False
+    assert cg.should_suppress_empty_result(NS(content_committed=True, client_gone=lambda: True), enabled=True) is False
+
+@pytest.mark.usefixtures("flag_on")
 def test_delivered_response_eof_preserves_success(monkeypatch: pytest.MonkeyPatch) -> None:
     bottom = _HandlerSinkLike()
     top, _, _, calls = _run_turn(monkeypatch, bottom, _DELIVERED)
-    assert top.scope.content_committed is True and b"[DONE]" in bottom.wire
-    assert calls == ["succeed", "release"]
+    assert top.scope.content_committed is True and b"[DONE]" in bottom.wire and calls == ["succeed", "release"]
     outcome = _record(bottom, top)
-    assert outcome[0] == "success" and not any(x.startswith("discard") for x in outcome)
-    assert turn_outcome(top) == "completed"
+    assert outcome[0] == "success" and not any(x.startswith("discard") for x in outcome) and turn_outcome(top) == "completed"
     assert bottom.gone_calls == 0 and bottom._client_gone_flag is False
 
 @pytest.mark.usefixtures("flag_on")
 def test_domain_ttfb_client_gone_suppresses_502_and_penalty(monkeypatch: pytest.MonkeyPatch) -> None:
     bottom = _HandlerSinkLike(gone=True)
     top, ctx, guard, calls = _run_turn(monkeypatch, bottom, b"")
-    assert calls == ["release"] and not bottom.wire
-    assert bottom._client_gone_flag and cg.is_handler_client_gone_latched(bottom._handler)
-    assert _record(bottom, top) == ["discard:client_disconnected", "release_probe"]
-    assert turn_outcome(top) == "client_gone"
+    assert calls == ["release"] and not bottom.wire and bottom._client_gone_flag and cg.is_handler_client_gone_latched(bottom._handler)
+    assert _record(bottom, top) == ["discard:client_disconnected", "release_probe"] and turn_outcome(top) == "client_gone"
     calls.clear()
     errors = (RetryFailure("bad_gateway"), OSError("broken"))
     for error in errors:
@@ -205,8 +210,7 @@ def _opening_runtime(monkeypatch: pytest.MonkeyPatch, bottom: _HandlerSinkLike, 
     runtime.__dict__.update(
         exchange=PassthroughRequest(path="/v1", raw_body=b"{}", request={}, headers={}, sink=sink), adapter=adapter,
         delivery=DeliveryState.NOT_SENT, attempt_index=0, internal=False, computed_upstream_headers={},
-        open_deadline=deadline, slide=NS(deadline_s=deadline), _aborted=threading.Event(),
-        _fsm=PassthroughAbortFSM(lambda: None),
+        open_deadline=deadline, slide=NS(deadline_s=deadline), _aborted=threading.Event(), _fsm=PassthroughAbortFSM(lambda: None),
     )
     return runtime, failures
 
@@ -222,25 +226,23 @@ def test_domain_open_response_fsm_off_and_presend_client_gone(monkeypatch: pytes
     assert bottom._client_gone_flag is True and not failures
     live = _HandlerSinkLike()
     runtime, failures = _opening_runtime(monkeypatch, live, kind("boom"), False)
-    assert runtime.open_response() is False
-    assert failures == [True] and live._client_gone_flag is False
+    assert runtime.open_response() is False and failures == [True] and live._client_gone_flag is False
 
 def test_flag_lifecycle_off_on_off_and_corrupt_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    deep = NS(inner=NS(_client_gone_flag=True))
     for text, expected in ((_OFF, False), (_ON, True), (_OFF, False), (_ON, True), ("{bad", False)):
         _config(monkeypatch, tmp_path, text)
         assert cg.client_gone_terminal_enabled() is expected
+        assert cg.classify_passthrough_client_gone(deep).is_gone is expected
     _config(monkeypatch, tmp_path, _OFF)
     bottom = _HandlerSinkLike(gone=True)
     top = _chain(bottom)
-    assert cg.latch_client_gone(top) is False and cg.check_open_client_gone(top) is False
-    assert cg.should_suppress_empty_result(top) is False
+    assert cg.latch_client_gone(top) is False and cg.check_open_client_gone(top) is False and cg.should_suppress_empty_result(top) is False
     with pytest.raises(RetryFailure):
         top.finish()
-    assert bottom.gone_calls == 0 and bottom._client_gone_flag is False
-    assert cg.classify_passthrough_client_gone(top).is_gone is False
+    assert bottom.gone_calls == 0 and bottom._client_gone_flag is False and cg.classify_passthrough_client_gone(top).is_gone is False
     bottom._client_gone_flag = True
-    legacy = cg.ClientGoneTerminal(True, cg.CLIENT_DISCONNECTED_REASON, True)
-    assert cg.classify_passthrough_client_gone(top) == legacy
+    assert cg.classify_passthrough_client_gone(top) == cg.ClientGoneTerminal(True, cg.CLIENT_DISCONNECTED_REASON, True)
 
 @pytest.mark.usefixtures("flag_on")
 def test_control_preserved_empty_200_and_upstream_502_and_taxonomy() -> None:
@@ -255,13 +257,10 @@ def test_control_preserved_empty_200_and_upstream_502_and_taxonomy() -> None:
     failed.start(502, [("Content-Type", "application/json")])
     failed.write(RetryFailure("bad_gateway").response_body or b"")
     failed.finish()
-    assert extract_safe_refusal_code(bytes(bottom.wire)) == "bad_gateway"
-    assert _record(bottom, failed)[0] == "failure"
-    assert turn_outcome(failed) == "error"
+    assert extract_safe_refusal_code(bytes(bottom.wire)) == "bad_gateway" and _record(bottom, failed)[0] == "failure" and turn_outcome(failed) == "error"
     for code in ("empty_result", "bad_gateway", "client_disconnected", "upstream_http_502"):
         assert extract_safe_refusal_code(json.dumps({"error": {"code": code}})) == code
-    assert extract_safe_refusal_code(b'{"error":{"code":"totally_made_up"}}') == "unknown"
-    assert extract_safe_refusal_code(json.dumps({"pad": "x" * 600, "code": "empty_result"})) is None
+    assert extract_safe_refusal_code(b'{"error":{"code":"totally_made_up"}}') == "unknown" and extract_safe_refusal_code(json.dumps({"pad": "x" * 600, "code": "empty_result"})) is None
     assert REFUSAL_TELEMETRY_EXTRA_SAFE_CODES <= SYSTEM_REASON_CODES
     for code in REFUSAL_TELEMETRY_SAFE_CODES:
         assert code in redact_log_text(f"route refused: {code}")
@@ -278,18 +277,24 @@ def _imports(tree: ast.Module) -> Iterator[str]:
         prefix = f"{node.module}." if isinstance(node, ast.ImportFrom) else ""
         yield from (prefix + alias.name for alias in node.names)
 
-def test_mmod_or_monolith_invariants() -> None:
-    lines = {p.stem: len(p.read_text("utf-8").splitlines()) for p in (_ROOT / "core").glob("*.py")}
-    tree = ast.parse((_ROOT / "core" / "passthrough_client_gone.py").read_text("utf-8"))
-    assert lines["passthrough_client_gone"] <= 300
+def _check_functions(tree: ast.Module) -> None:
     for node in (n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
         args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs, node.args.vararg, node.args.kwarg]
         assert len([a for a in args if a is not None and a.arg not in ("self", "cls")]) <= 5, node.name
         assert (node.end_lineno or 0) - node.lineno < 40 and _complexity(node) <= 10, node.name
-    banned = ("adapters", "bridges", "server", "core.passthrough_facade", "core.tool_emulation")
-    assert not [m for m in _imports(tree) if any(m == b or m.startswith(f"{b}.") for b in banned)]
-    assert not [k for k, v in vars(cg).items() if not k.startswith("__") and isinstance(v, (dict, list, set))]
+
+def _check_ceilings(lines: dict[str, int]) -> None:
     ceilings = {"request_retry_sink": 300, "request_retry_dispatch": 305, "route_failure_telemetry": 300,
                 "passthrough_adapter_runtime": 414, "passthrough_turn_store": 333}
     assert not {name: lines[name] for name, limit in ceilings.items() if lines[name] > limit}
     assert [lines[n] for n in ("codex_zero_canon_policy", "passthrough_facade", "request_retry_scope")] == [305, 360, 309]
+
+def test_mmod_or_monolith_invariants() -> None:
+    lines = {p.stem: len(p.read_text("utf-8").splitlines()) for p in (_ROOT / "core").glob("*.py")}
+    tree = ast.parse((_ROOT / "core" / "passthrough_client_gone.py").read_text("utf-8"))
+    assert lines["passthrough_client_gone"] <= 300
+    _check_functions(tree)
+    banned = ("adapters", "bridges", "server", "core.passthrough_facade", "core.tool_emulation")
+    assert not [m for m in _imports(tree) if any(m == b or m.startswith(f"{b}.") for b in banned)]
+    assert not [k for k, v in vars(cg).items() if not k.startswith("__") and isinstance(v, (dict, list, set))]
+    _check_ceilings(lines)
