@@ -261,9 +261,19 @@ def test_run_spawn_after_close_refuses_spawn() -> None:
     _assert_spawn_refused(resume)
 
 
-def test_begin_drain_closes_resume_and_blocks_replay(tmp_path: Path) -> None:
+def test_begin_drain_blocks_replay_but_not_primary_spawn(tmp_path: Path) -> None:
+    # oracle_change F-001 / RW-001: begin_drain() means 'draining', not 'closed'.
+    # A replay is refused; the first spawn of an admitted turn must still run.
     resume = AgyTurnResume()
     state = AgyAdapterState('ns-test', tmp_path)
     runtime = AgyRuntime(state, cast('Any', MagicMock()), resume=resume)
     runtime.begin_drain()
-    _assert_spawn_refused(resume)
+    spawn = MagicMock()
+    register = MagicMock()
+    with pytest.raises(BackendUnavailable, match='agy_draining_or_overloaded'):
+        resume.run_spawn(cast('Any', spawn), cast('Any', register), is_replay=True)
+    spawn.assert_not_called()
+    register.assert_not_called()
+    resume.run_spawn(cast('Any', spawn), cast('Any', register), is_replay=False)
+    spawn.assert_called_once()
+    register.assert_called_once()

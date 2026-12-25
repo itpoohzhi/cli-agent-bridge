@@ -249,7 +249,7 @@ class AgyRuntime:
         process = self._resume.run_spawn(lambda: self._spawn_fn(
             apply_agy_zero_canon_argv(self.build_command(ctx, snap), launch.iso.extra_cli_flags), stdin=p, stdout=p,
             stderr=subprocess.DEVNULL, start_new_session=True, env=launch.iso.env, cwd=launch.cwd),
-            self._state.supervisor_lossless.supervisor_pgids.add)
+            self._state.supervisor_lossless.supervisor_pgids.add, is_replay=attempt._is_replay)
         try:
             return attempt.settle(process, self._deliver_framed(process, (ctx, sse_writer), snap, plan, attempt.guard))
         finally:
@@ -442,7 +442,7 @@ class AgyRuntime:
 
     def begin_drain(self) -> tuple[int, int]:
         """Атомарно запрещает новые ходы без ожидания активных."""
-        self._resume.close()
+        self._resume.begin_drain()
         return self._state.admission.begin_drain()
 
     def active_count(self) -> int:
@@ -469,6 +469,7 @@ class AgyRuntime:
 
     def shutdown(self) -> None:
         """Завершает собственные группы и освобождает namespace."""
+        self._resume.close()
         _ = self.begin_drain()
         for pgid in tuple(self._state.supervisor_lossless.supervisor_pgids):
             self._terminate_group(pgid)

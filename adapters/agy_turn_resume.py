@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, cast, final
 
 from adapters.agy_resume_config_io import agy_resume_config_sha256
 from adapters.agy_resume_guard import ResumeCidMismatch, ResumeLineGuard, ResumeStreamTainted
+from adapters.agy_resume_lifecycle import ResumeLifecycleGate
 from core.agy_conversation_store import AgyConversationStore, ConversationRecord
 from core.agy_resume_plan import TurnShape, build_echo, make_checkpoint, select_delta, shape_fingerprint
 from core.agy_resume_policy import agy_resume_enabled
@@ -20,7 +21,6 @@ from core.backend_adapter import BackendUnavailable, TurnContext, TurnResult
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
-
     from adapters.agy_config import AgyConfigSnapshot
     from core.agy_clean_home import AgyTurnIsolation
     from core.lossless_turn_delivery import TurnFramePlan
@@ -66,6 +66,7 @@ class ResumeAttempt:
     _reason: str
     _model: str
     _full_prompt_len: int
+    _is_replay: bool = False
 
     def settle(self, process: subprocess.Popen[bytes], result: TurnResult) -> TurnResult:
         target = self._target
@@ -92,6 +93,8 @@ class ResumeAttempt:
         if target.is_resume and tokens < target.prev_input_tokens:
             return None, "context_shrunk"
         checkpoint = make_checkpoint(target.prompt, target.fingerprint, echo)
+        if not checkpoint.digest or not checkpoint.echo:
+            return None, "checkpoint_failed"
         return ConversationRecord(cid=cid, checkpoint=checkpoint, input_tokens=tokens), ""
 
 
@@ -132,7 +135,7 @@ class AgyTurnResume:
         self._enabled = enabled
         self._exit_grace_s = float(exit_grace_s)
         self._config_sha: str | None = None
-        self._closed = False
+        self._lifecycle = ResumeLifecycleGate()
         self._lock = threading.Lock()
 
     def run(self, request: ResumeRequest, execute: Callable[[ResumeAttempt], TurnResult]) -> TurnResult:
@@ -144,28 +147,20 @@ class AgyTurnResume:
         try:
             return execute(attempt)
         except (ResumeCidMismatch, BrokenPipeError) as exc:
-            if self._is_closed():
+            if self._lifecycle.is_closed() or self._lifecycle.is_draining():
                 raise BackendUnavailable("agy_draining_or_overloaded") from exc
             if bool(getattr(attempt.guard, "emitted", False)):
                 raise ResumeStreamTainted("agy_resume_stream_tainted") from exc
             reason = "cid_mismatch" if isinstance(exc, ResumeCidMismatch) else "broken_pipe"
         assert key is not None
         replay = self._make_replay(request, key, fp, reason, expected_epoch=pinned_epoch)
+        replay._is_replay = True
         _log_decision(replay, "fallback", reason)
         return execute(replay)
 
     def run_spawn(self, spawn: Callable[[], subprocess.Popen[bytes]],
-                  register: Callable[[int], None]) -> subprocess.Popen[bytes]:
-        with self._lock:
-            if self._closed:
-                raise BackendUnavailable("agy_draining_or_overloaded")
-            process = spawn()
-            register(process.pid)
-            return process
-
-    def _is_closed(self) -> bool:
-        with self._lock:
-            return self._closed
+                  register: Callable[[int], None], *, is_replay: bool = False) -> subprocess.Popen[bytes]:
+        return self._lifecycle.run_spawn(spawn, register, is_replay=is_replay)
 
     def _log_start(self, attempt: ResumeAttempt, key: tuple[str, str] | None) -> None:
         reason = attempt._reason
@@ -174,10 +169,11 @@ class AgyTurnResume:
         action = "resume" if attempt.is_resume else ("bypass" if key is None else "replay")
         _log_decision(attempt, action, reason, attempt.ctx.conversation_id)
 
+    def begin_drain(self) -> None:
+        self._lifecycle.begin_drain(self._store.clear)
+
     def close(self) -> None:
-        with self._lock:
-            self._closed = True
-            self._store.clear()
+        self._lifecycle.close(self._store.clear)
 
     def _sync_enabled(self) -> tuple[bool, bool]:
         is_on = self._enabled()
