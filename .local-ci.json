@@ -1,0 +1,55 @@
+{
+  "schema": "local-ci/v1",
+  "project": "cli-agent-bridge",
+  "trust_domain": "public",
+  "runtime": "python-3.13",
+  "base_image": "ai-harness-test-gate:py313",
+  "lockfiles": ["pyproject.toml"],
+  "default_branch": "dev",
+  "budget": {"cpu_slots": 4, "ram_mib": 4096, "max_workers": 4},
+  "checks": [
+    {
+      "name": "ruff-check",
+      "command": ["python", "-m", "ruff", "check", "core/drain_policy.py", "core/drain_response.py", "core/lifecycle.py", "core/subbridge_lifecycle.py", "server.py", "scripts/check_branch_protection.py"],
+      "runner": "docker",
+      "timeout_s": 180
+    },
+    {
+      "name": "basedpyright",
+      "command": ["python", "-m", "basedpyright", "--level", "error", "core/drain_policy.py", "core/drain_response.py", "scripts/check_branch_protection.py", "core/lifecycle.py", "core/subbridge_lifecycle.py"],
+      "runner": "docker",
+      "timeout_s": 240
+    },
+    {
+      "name": "drain-tests-linux",
+      "command": ["python", "-m", "pytest", "tests/test_drain_policy.py", "tests/test_drain_contract_http.py", "tests/test_drain_launchd_consistency.py", "tests/test_drain_multistep_restart.py", "tests/test_graceful_shutdown_drain.py", "tests/test_subbridge_graceful_drain.py", "tests/test_subbridge_lifecycle.py", "tests/test_stream_drain_finish_reason.py", "tests/test_model_lifecycle.py", "-q"],
+      "runner": "docker",
+      "timeout_s": 600
+    },
+    {
+      "name": "drain-macos-isolated",
+      "command": ["python", "-m", "pytest", "tests/test_drain_policy.py", "tests/test_drain_contract_http.py", "tests/test_drain_launchd_consistency.py", "tests/test_drain_multistep_restart.py", "tests/test_graceful_shutdown_drain.py", "tests/test_subbridge_graceful_drain.py", "tests/test_subbridge_lifecycle.py", "tests/test_stream_drain_finish_reason.py", "tests/test_bridge_stream_lifecycle.py", "tests/test_rpc_lifecycle.py", "tests/test_model_lifecycle.py", "-q"],
+      "runner": "native-macos",
+      "timeout_s": 600
+    },
+    {
+      "name": "kill-switch",
+      "command": ["env", "BRIDGE_DRAIN_POLICY_ENABLED=0", "python", "-m", "pytest", "tests/test_drain_contract_http.py", "-q", "-k", "kill_switch"],
+      "runner": "native-macos",
+      "timeout_s": 180,
+      "env_allow": ["BRIDGE_DRAIN_POLICY_ENABLED"]
+    },
+    {
+      "name": "phase1-offline",
+      "command": ["python", "tools/phase1_gate.py", "--offline"],
+      "runner": "host-native",
+      "timeout_s": 180
+    },
+    {
+      "name": "adoption-test",
+      "command": ["python", "-m", "pytest", "tests/test_docker_test_gate_adoption.py", "-q"],
+      "runner": "host-native",
+      "timeout_s": 180
+    }
+  ]
+}
