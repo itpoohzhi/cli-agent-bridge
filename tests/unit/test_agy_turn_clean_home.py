@@ -24,10 +24,8 @@ SETTINGS = Path('.gemini/antigravity-cli/settings.json')
 FLAGS = ('--disable-slash-commands', '--settings', '{}')
 
 
-def make_ctx(profile: str) -> Any:
-    return SimpleNamespace(
-        resident_identity=SimpleNamespace(review_profile=profile),
-    )
+def make_ctx(profile: str, cwd: str | None = None) -> Any:
+    return SimpleNamespace(resident_identity=SimpleNamespace(review_profile=profile), cwd=cwd)
 
 
 def make_env(home: Path) -> dict[str, str]:
@@ -48,11 +46,7 @@ def seed_auth(home: Path) -> None:
 
 
 def assert_error(exc: AgyIsolationError, code: str, status: int) -> None:
-    response_code = (
-        'zero_canon_unsupported_by_driver'
-        if status == 503
-        else 'zero_canon_attestation_failed'
-    )
+    response_code = 'zero_canon_unsupported_by_driver' if status == 503 else 'zero_canon_attestation_failed'
     assert exc.code == code
     assert exc.http_status == status
     assert is_dataclass(exc.response)
@@ -247,19 +241,56 @@ def test_clean_home_contents_and_cleanup(tmp_path: Path, fail_during_turn: bool)
     assert json.loads(settings.read_text(encoding='utf-8')) == raw_settings
 
 
-@pytest.mark.parametrize(
-    ('argv', 'expected'),
-    [
-        (['agy', 'run'], ['agy', 'run']),
-        (['agy', '--settings', 'old.json', 'run'], ['agy', 'run']),
-        (['agy', '--settings=old.json', 'run'], ['agy', 'run']),
-        (
-            ['agy', '--settings', 'one', '--settings=two', '--verbose'],
-            ['agy', '--verbose'],
-        ),
-    ],
-)
-def test_argv_replaces_settings_and_appends_flags(
-    argv: list[str], expected: list[str],
+@pytest.mark.parametrize(('argv', 'expected'), [
+    ('agy run', 'agy run'), ('agy --settings old.json run', 'agy run'),
+    ('agy --settings=old.json run', 'agy run'),
+    ('agy --settings one --settings=two --verbose', 'agy --verbose')])
+def test_argv_replaces_settings_and_appends_flags(argv: str, expected: str) -> None:
+    got = tuple(apply_agy_zero_canon_argv(argv.split(), FLAGS))
+    assert got == (*expected.split(), *FLAGS)
+
+
+def zero_canon(source: Path) -> Any:
+    return prepare_agy_turn_isolation(make_ctx('zero-canon'), make_env(source), True)
+
+
+@pytest.mark.parametrize('is_link', [False, True])
+def test_zero_canon_rejects_missing_or_symlink_home(
+    tmp_path: Path, is_link: bool,
 ) -> None:
-    assert tuple(apply_agy_zero_canon_argv(argv, FLAGS)) == (*expected, *FLAGS)
+    source = tmp_path / 'source'
+    if is_link:
+        seed_auth(tmp_path / 'real')
+        source.symlink_to(tmp_path / 'real', target_is_directory=True)
+    with pytest.raises(AgyIsolationError) as caught, zero_canon(source):
+        pass
+    assert_error(caught.value, 'zero_canon_home_failed', 502)
+
+
+def test_zero_canon_rejects_leaked_canon_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / 'source'
+    seed_auth(source)
+    def leak(zc_home: Path, *_args: object, **_kwargs: object) -> None:
+        zc_home.mkdir(parents=True, exist_ok=True)
+        _ = (zc_home / AGY_CANON_FILE_NAMES[0]).write_text('x', encoding='utf-8')
+    monkeypatch.setattr('core.agy_clean_home._seed_empty_layout', leak)
+    with pytest.raises(AgyIsolationError) as caught, zero_canon(source):
+        pass
+    assert_error(caught.value, 'zero_canon_canon_file_present', 502)
+
+
+def test_zero_canon_default_temp_root(tmp_path: Path) -> None:
+    source = tmp_path / 'source'
+    seed_auth(source)
+    with zero_canon(source) as isolation:
+        home, cwd = Path(str(isolation.ephemeral_home)), Path(str(isolation.ephemeral_cwd))
+        assert home.is_dir() and cwd.is_dir()
+    assert (home.exists(), cwd.exists()) == (False, False)
+
+
+def test_standard_turn_normalizes_empty_cwd() -> None:
+    for raw, expected in (('', None), ('/tmp/w', '/tmp/w')):
+        with prepare_agy_turn_isolation(make_ctx('standard', raw), {}, True) as iso:
+            assert iso.cwd == expected

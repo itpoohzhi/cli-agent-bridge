@@ -13,7 +13,6 @@ from typing import Any
 
 from core.session_plane.capabilities import (
     clean_home_stdio_requires_flag,
-    clean_home_stdio_zc_backends,
     clean_home_stdio_zc_kinds,
 )
 from core.subbridge_zero_canon import is_zero_canon_profile
@@ -45,8 +44,6 @@ def _allows_clean_home_without_codex_proof(backend: str | None, out: Mapping[str
     if not isinstance(backend, str):
         return False
     norm = backend.strip().lower()
-    if norm not in clean_home_stdio_zc_backends():
-        return False
     kind = str(out.get("backend_kind") or "").strip().lower()
     if kind not in clean_home_stdio_zc_kinds(norm):
         return False

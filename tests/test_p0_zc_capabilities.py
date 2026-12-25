@@ -5,9 +5,11 @@ import pytest
 
 from adapters.stdio_resident_adapter import StdioResidentAdapter
 from core.session_plane.capabilities import (
+    DriverCapabilities,
     clean_home_stdio_requires_flag,
     clean_home_stdio_zc_backends,
     clean_home_stdio_zc_kinds,
+    effective_capabilities,
 )
 from core.zc_http_barrier import emit_nonstream_headers
 
@@ -63,6 +65,20 @@ def _emit(backend, kind, clean_home=None, tool_calls=False):
         backend=backend,
     )
     return result, handler
+
+
+def test_effective_capabilities_lookup_and_binary_drift() -> None:
+    assert effective_capabilities("agy").protocol == "agy-stream-json"
+    agy = effective_capabilities("agy-stream-json")
+    assert agy.nonstream_zc_kinds == ("stdio_resident", "agy")
+    assert agy.require_clean_home_flag is True
+    assert effective_capabilities("unknown-driver").transport_class == "http_passthrough"
+    drv = DriverCapabilities(
+        "v", "drv", "stdio_resident", True, True, certified_binary_hash="sha1"
+    )
+    for digest, expected in (("sha2", False), ("sha1", True)):
+        caps = effective_capabilities("drv", registry={"drv": drv}, runtime_binary_hash=digest)
+        assert caps.supports_logical_context_reset is expected
 
 
 def test_clean_home_stdio_zc_backends():

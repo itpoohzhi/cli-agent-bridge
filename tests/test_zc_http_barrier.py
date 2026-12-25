@@ -295,7 +295,12 @@ def test_zc_codex_and_unknown_backend_still_fail_closed_502_without_proof(backen
     assert "missing_completion_proof" in json.loads(body)["error"]["message"]
 
 
-def _emit_agy_zero_canon(*, clean_home=True, kind="agy", tool_calls=None):
+def _emit_agy_zero_canon(
+    *,
+    clean_home: object = True,
+    kind: object = "agy",
+    tool_calls: list[dict[str, object]] | None = None,
+) -> tuple[bool, FakeHandler]:
     h = FakeHandler(profile="Zero-Canon", proof=None)
     metadata = {"backend_kind": kind, "zero_canon_clean_home": clean_home}
     if tool_calls is not None:
