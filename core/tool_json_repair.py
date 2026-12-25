@@ -29,6 +29,12 @@ DEFAULT_MAX_ODD_CLOSE_CANDIDATES: Final[int] = (
 _JSON_MARKERS: Final[re.Pattern[str]] = re.compile(r'["\\<]')
 _STR_LIT_RE: Final[re.Pattern[str]] = re.compile(r'"(?:[^"\\]|\\.)*"?')
 _IN_STR_ESC_RE: Final[re.Pattern[str]] = re.compile(r'\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt]|.)')
+_JSON_LITERALS: Final[frozenset[str]] = frozenset(("true", "false", "null", "NaN", "Infinity"))
+_CALL_KEYS: Final[frozenset[str]] = frozenset(("name", "arguments", "id", "type"))
+_PROSE_FORBIDDEN: Final[tuple[str, ...]] = (
+    *("```", "{", "}", "<tool_call", "</tool_call"),
+    *("<function_call", "</function_call", "<invoke", "</invoke"),
+)
 
 
 def _fix_one_escape(match: re.Match[str]) -> str:
@@ -63,8 +69,52 @@ def repair_unescaped_json_quotes(
     )
 
 
+def _strict_object(candidate: str) -> dict[str, object] | None:
+    result = parse_object_with_allowed_tail(candidate, strict=True)
+    return result.obj if result.ok and result.tail_kind == "clean" else None
+
+
+def _is_named_call(obj: dict[str, object]) -> bool:
+    name = obj.get("name")
+    return isinstance(name, str) and bool(name) and isinstance(obj.get("arguments"), dict)
+
+
+def _is_prose_paragraph(tail: str) -> bool:
+    """Абзац прозы после пустой строки: с буквы, не с JSON-литерала, без тегов, `{}` и ```."""
+    return (
+        re.match(r"^\s*\n\s*\n\S", tail) is not None
+        and not any(marker in tail for marker in _PROSE_FORBIDDEN)
+        and re.match(r"[A-Za-zА-Яа-яЁё]", tail.lstrip()) is not None
+        and tail.split()[0] not in _JSON_LITERALS
+    )
+
+
+def repair_missing_closing_brace(text: str) -> str | None:
+    """Fail-closed добавляет ровно одну внешнюю `}` к объекту вызова инструмента."""
+    body = text.strip(" \t\r\n")
+    if not (body.startswith("{") and body.endswith("}")):
+        return None
+    depth, in_string, escaped = 0, False, False
+    for char in body:
+        if escaped:
+            escaped = False
+        elif in_string:
+            escaped, in_string = char == "\\", char != '"'
+        elif char == '"':
+            in_string = True
+        elif char in "{}":
+            depth += 1 if char == "{" else -1
+    if in_string or depth != 1:
+        return None
+    candidate = body + "}"
+    obj = _strict_object(candidate)
+    if obj is None or not _is_named_call(obj) or not set(obj) <= _CALL_KEYS:
+        return None
+    return candidate
+
+
 def repair_trailing_tool_noise(text: str) -> str | None:
-    """Удаляет только буквенный мусор после arguments или корневого объекта."""
+    """Удаляет буквенный мусор после arguments/объекта или абзац прозы после объекта."""
     body = text.strip(" \t\r\n")
     inside = False
     try:
@@ -78,16 +128,18 @@ def repair_trailing_tool_noise(text: str) -> str | None:
     except (ValueError, RecursionError):
         return None
     words = tail.split()
-    if not words or any(
-        not word.isalpha() or word in {"true", "false", "null", "NaN", "Infinity"}
-        for word in words
-    ):
+    alpha_noise = (
+        bool(words)
+        and all(word.isalpha() and word not in _JSON_LITERALS for word in words)
+        and all(ch.isalpha() or ch in " \t\r\n" for ch in tail)
+    )
+    prose = not alpha_noise and not inside and _is_prose_paragraph(tail)
+    if not (alpha_noise or prose):
         return None
-    if any(not (ch.isalpha() or ch in " \t\r\n") for ch in tail):
+    obj = _strict_object(candidate)
+    if obj is None or not isinstance(obj.get("arguments"), dict):
         return None
-    result = parse_object_with_allowed_tail(candidate, strict=True)
-    obj = result.obj
-    if not result.ok or result.tail_kind != "clean" or obj is None or not isinstance(obj.get("arguments"), dict):
+    if prose and not _is_named_call(obj):
         return None
     if inside and next(reversed(obj)) != "arguments":
         return None
