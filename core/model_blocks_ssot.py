@@ -100,7 +100,7 @@ def resolve_notes_path_pure(explicit: str | None, env: Mapping[str, str], real_h
     home = (str(env.get("HOME") or "") if strict_isolated else real_home).rstrip("/")
     if not home:
         raise ValueError("HOME is required for strict_isolated notes path")
-    return f"{home}/Мой диск/Context/model-notes.md", False
+    return f"{home}/work/ai_harness/agent-canon/model-notes.md", False
 def normalize_transport(token: str) -> str:  # Канонический токен транспорта (`agy-cli.sh` -> `agy`, `:9882` -> `bridge`); неизвестный — как есть.
     key = " ".join(str(token).strip().strip("`").lower().split())
     prefix = next((p for p in _COLON_PREFIXES if key == p or key.startswith(p + "/")), "") if key.startswith(":") else ""

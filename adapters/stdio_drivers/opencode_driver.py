@@ -8,10 +8,12 @@ import collections.abc
 import hashlib
 import json
 import os
+import shutil
 import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, ClassVar, cast, override
 
 from core.stdio_resident.protocol_driver import DecodedChunk, DriverCapabilities
@@ -50,6 +52,18 @@ def _merge_config_content(existing_raw: str) -> str:
     config_obj = _parse_config_content(existing_raw)
     config_obj.setdefault("permission", {"*": "allow"})
     return json.dumps(config_obj, ensure_ascii=False)
+
+
+def _resolve_opencode_binary(executable: str) -> str:
+    """Resolve the bare `opencode` name; explicit paths and other CLIs pass through."""
+    if executable != "opencode":
+        return executable
+    if found := shutil.which("opencode"):
+        return found
+    candidate = Path.home() / ".opencode" / "bin" / "opencode"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return executable
 
 
 class OpenCodeAcpDriver(AcpDriver):
@@ -106,6 +120,8 @@ class OpenCodeAcpDriver(AcpDriver):
     @override
     def build_argv(self, base_argv: list[str], options: Mapping[str, Any]) -> list[str]:
         argv = list(base_argv)
+        if argv:
+            argv[0] = _resolve_opencode_binary(argv[0])
         if "acp" not in argv:
             argv.append("acp")
         return argv

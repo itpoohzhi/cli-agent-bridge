@@ -18,14 +18,17 @@ import urllib.error
 import urllib.request
 from typing import Any, Literal, NamedTuple, overload
 str(Path(__file__).resolve().parents[1]) in sys.path or sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from core.model_blocks_ssot import resolve_notes_path_pure  # noqa: E402
 from core.model_notes_filter import ModelNotesFilter  # noqa: E402
 
 
 DEFAULT_MODELS_MD = Path(
-    os.environ.get("MODELS_MD_PATH") or "~/Мой диск/Context/models.md"
+    os.environ.get("MODELS_MD_PATH") or "~/work/ai_harness/agent-canon/models.md"
 ).expanduser()
 DEFAULT_MODEL_NOTES_MD = Path(
-    os.environ.get("MODEL_NOTES_MD_PATH") or "~/Мой диск/Context/model-notes.md"
+    resolve_notes_path_pure(
+        os.environ.get("MODEL_NOTES_MD_PATH"), os.environ, str(Path.home())
+    )[0]
 ).expanduser()
 DEFAULT_HUB_URL = os.environ.get("HUB_BRIDGE_URL", "http://127.0.0.1:9882/v1")
 
