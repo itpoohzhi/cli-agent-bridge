@@ -122,7 +122,7 @@ def _exit_reason(process: subprocess.Popen[bytes], grace_s: float) -> str:
 
 def _log_decision(attempt: ResumeAttempt, action: str, reason: str, cid: str = "") -> None:
     cid_sha8 = hashlib.sha256(cid.encode()).hexdigest()[:8] if cid else ""
-    logging.getLogger(__name__).info(
+    logging.getLogger(__name__).warning(
         "agy_resume_decision action=%s reason=%s model=%s prompt_len=%d delta_len=%d cid_sha8=%s",
         action, reason, attempt._model, attempt._full_prompt_len, len(attempt.prompt), cid_sha8)
 
@@ -188,7 +188,7 @@ class AgyTurnResume:
             if config_changed:
                 self._store.clear()
         if config_changed:
-            logging.getLogger(__name__).info("agy_resume_decision action=clear reason=config_changed")
+            logging.getLogger(__name__).warning("agy_resume_decision action=clear reason=config_changed")
         return is_on, config_changed
 
     def _bypass_reason(self, request: ResumeRequest) -> str:
