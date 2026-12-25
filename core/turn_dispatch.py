@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import asdict, replace
 from typing import Any
@@ -17,9 +17,12 @@ from core.backend_adapter import (
     TranscriptItem,
     TurnContext,
 )
+from core.request_id import current_request_id, is_valid as is_valid_request_id
 from core.runtime_env import synthesize_required_bash_desc_enabled
 from core.spi_v2_gateway import dispatch as spi_v2_dispatch
 from core.spi_v2_models import TurnResultV1Ext
+from core.tool_block_telemetry import ToolBlockTelemetryContext, bind_tool_block_telemetry
+from core.tool_json_repair_policy import read_tool_json_repair_enabled_ssot
 from core.turn_usage_result import turn_usage_of
 from core.usage_fields import enrich_turn_usage_dict
 
@@ -201,6 +204,29 @@ def _format_turn_output(result: Any, backend_kind: str) -> dict[str, Any]:
     return out
 
 
+def _resolve_dispatch_req_id(request_id: object) -> str:
+    current = current_request_id.get()
+    if current is not None and current.strip() not in ("", "-"):
+        return current
+    if isinstance(request_id, str) and is_valid_request_id(request_id):
+        return request_id
+    return "-"
+
+
+def _turn_telemetry(
+    adapter_id: str, turn: TurnContext, request_id: object
+) -> AbstractContextManager[ToolBlockTelemetryContext]:
+    repair = read_tool_json_repair_enabled_ssot() if turn.emulate_tools else None
+    adapter_name = adapter_id or turn.backend or "-"
+    model_name = turn.model or "-"
+    return bind_tool_block_telemetry(
+        adapter=adapter_name,
+        model=model_name,
+        req_id=_resolve_dispatch_req_id(request_id),
+        repair_enabled=repair,
+    )
+
+
 def dispatch_turn(
     handler: Any, ctx: dict[str, Any], keepalive: Any, sse_writer: Any = None
 ) -> dict[str, Any]:
@@ -212,9 +238,10 @@ def dispatch_turn(
     adapter = srv.BACKENDS.get(ctx["backend"])
     if adapter is None:
         return {"state": "launcher_unavailable", "rc": 1, "text": "", "usage": {}, "result": {}, "err": "", "tool_calls": [], "events": []}
-    turn = _build_turn_context(handler, ctx, keepalive, managed_turn, getattr(adapter, "id", ""))
+    adapter_id = getattr(adapter, "id", "")
+    turn = _build_turn_context(handler, ctx, keepalive, managed_turn, adapter_id)
     t0 = time.monotonic()
-    with ToolSchemaScope.bind(turn.tool_schemas):
+    with ToolSchemaScope.bind(turn.tool_schemas), _turn_telemetry(adapter_id, turn, ctx.get("request_id")):
         raw_turn_result = spi_v2_dispatch(adapter, turn, sse_writer, registry=srv.BACKENDS)
     if isinstance(raw_turn_result, TurnResultV1Ext):
         raw_turn_result = raw_turn_result.legacy
