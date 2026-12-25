@@ -317,3 +317,50 @@ def test_manifest_loaded_cleanly() -> None:
         "opencode-go/deepseek-v4.1-flash",
         "opencode-go/claude-haiku-5-5",
     )
+
+
+_WHICH_TARGET = "adapters.stdio_drivers.opencode_driver.shutil.which"
+
+
+def _install_home_opencode(home: Path, mode: int) -> Path:
+    binary = home / ".opencode" / "bin" / "opencode"
+    binary.parent.mkdir(parents=True)
+    _ = binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(mode)
+    return binary
+
+
+def test_build_argv_prefers_opencode_on_path(monkeypatch: Any, tmp_path: Path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _ = _install_home_opencode(tmp_path, 0o755)
+    monkeypatch.setattr(_WHICH_TARGET, lambda _name: "/opt/tools/opencode")
+
+    assert OpenCodeAcpDriver().build_argv(["opencode"], {}) == ["/opt/tools/opencode", "acp"]
+
+
+def test_build_argv_falls_back_to_home_opencode(monkeypatch: Any, tmp_path: Path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    binary = _install_home_opencode(tmp_path, 0o755)
+    monkeypatch.setattr(_WHICH_TARGET, lambda _name: None)
+
+    assert OpenCodeAcpDriver().build_argv(["opencode"], {}) == [str(binary), "acp"]
+
+
+def test_build_argv_keeps_bare_name_without_binary(monkeypatch: Any, tmp_path: Path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(_WHICH_TARGET, lambda _name: None)
+    driver = OpenCodeAcpDriver()
+
+    assert driver.build_argv(["opencode"], {}) == ["opencode", "acp"]
+    _ = _install_home_opencode(tmp_path, 0o644)
+    assert driver.build_argv(["opencode"], {}) == ["opencode", "acp"]
+
+
+def test_build_argv_leaves_explicit_and_foreign_binaries(monkeypatch: Any, tmp_path: Path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _ = _install_home_opencode(tmp_path, 0o755)
+    monkeypatch.setattr(_WHICH_TARGET, lambda _name: "/opt/tools/opencode")
+    driver = OpenCodeAcpDriver()
+
+    for executable in ("/usr/local/bin/opencode", "qodercli"):
+        assert driver.build_argv([executable], {}) == [executable, "acp"]

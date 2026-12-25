@@ -292,3 +292,54 @@ def test_parse_blocked_models_projection_and_snapshot_types() -> None:
 
     snap = NotesSnapshot((), frozenset({"a"}), ("p-",), frozenset({"droid"}), (1, 2, 3, 4))
     assert snap.signature == (1, 2, 3, 4)
+
+
+_NOTES_ENV_KEYS = ("MODEL_NOTES_PATH", "BRIDGE_MODEL_NOTES_PATH", "LIGHT_LOOP_MODEL_NOTES_PATH")
+
+
+def test_default_notes_path_is_agent_canon(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in _NOTES_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+
+    expected = Path.home() / "work/ai_harness/agent-canon/model-notes.md"
+    assert ModelNotesFilter().path == expected
+
+
+def test_notes_path_env_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in _NOTES_ENV_KEYS:
+        monkeypatch.setenv(key, str(tmp_path / f"{key}.md"))
+
+    for key in _NOTES_ENV_KEYS:
+        assert ModelNotesFilter().path == tmp_path / f"{key}.md"
+        monkeypatch.delenv(key)
+
+
+def test_missing_notes_warning_is_deduplicated_and_rearmed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr("core.model_notes_filter._resolve_read_budget_s", lambda: 5.0)
+    caplog.set_level("WARNING", logger="core.model_notes_filter")
+    notes = tmp_path / "model-notes.md"
+    flt = ModelNotesFilter(notes, ttl_s=0.0)
+
+    def warning_count() -> int:
+        return sum(
+            r.name == "core.model_notes_filter" and r.levelname == "WARNING"
+            for r in caplog.records
+        )
+
+    assert flt.is_blocked("claude-sonnet-5-5") is False
+    assert flt.is_blocked("claude-sonnet-5-5") is False
+    assert warning_count() == 1
+
+    row = _s1_row("`claude-sonnet-5-5` / `bridge`", until="до 2030-01-01 12:00 MSK")
+    _ = notes.write_text(_s1(row), encoding="utf-8")
+    monkeypatch.setattr(time, "time", lambda: _EXPIRES_UTC - 1.0)
+    assert flt.is_blocked("claude-sonnet-5-5") is True
+    assert warning_count() == 1
+
+    notes.unlink()
+    assert flt.is_blocked("claude-sonnet-5-5") is False
+    assert warning_count() == 2

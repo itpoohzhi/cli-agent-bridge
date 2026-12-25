@@ -1,6 +1,7 @@
 """Pure domain filter and non-blocking snapshot cache for model-notes.md."""
 from __future__ import annotations
 
+import logging
 import math
 import os
 import threading
@@ -15,11 +16,11 @@ from core.model_blocks_ssot import (
     is_pair_blocked,
     normalize_transport,
     parse_section1_blocks,
+    resolve_notes_path_pure,
     section2_denied_sets,
     strip_effort,
 )
 
-_DEFAULT_NOTES_PATH = "~/Мой диск/Context/model-notes.md"
 _DEFAULT_TTL_S = 0.0
 _DEFAULT_BUDGET_S = 0.02
 _MAX_BUDGET_S = 0.04
@@ -124,9 +125,12 @@ class ModelNotesFilter:
         quota_check: Callable[[str], bool] | None = None,
         transport_resolver: Callable[[str], str | None] | None = None,
     ) -> None:
-        env_path = (os.environ.get("BRIDGE_MODEL_NOTES_PATH") or "").strip()
-        default_path = Path(env_path or _DEFAULT_NOTES_PATH).expanduser()
-        self.path = default_path if path is None else Path(path)
+        if path is None:
+            resolved, _ = resolve_notes_path_pure(None, os.environ, str(Path.home()))
+            self.path = Path(resolved).expanduser()
+        else:
+            self.path = Path(path)
+        self._warned_errors: set[tuple[Path, str]] = set()
         self.ttl_s = ttl_s
         self._quota_check = quota_check
         self._transport_resolver = transport_resolver
@@ -152,9 +156,24 @@ class ModelNotesFilter:
             if sig == prev.signature:
                 return prev
             text = self.path.read_text(encoding="utf-8")
-            return _parse_snapshot(text, sig)
-        except (OSError, UnicodeError, ValueError):
+            snapshot = _parse_snapshot(text, sig)
+        except (OSError, UnicodeError, ValueError) as exc:
+            self._warn_load_error(exc)
             return _empty_snapshot()
+        self._warned_errors.clear()
+        return snapshot
+
+    def _warn_load_error(self, exc: Exception) -> None:
+        key = (self.path, type(exc).__name__)
+        if key in self._warned_errors:
+            return
+        self._warned_errors.add(key)
+        logging.getLogger(__name__).warning(
+            "model-notes unavailable, filter is fail-open: path=%s error=%s: %s",
+            self.path,
+            key[1],
+            exc,
+        )
 
     def _refresh_worker(
         self,
