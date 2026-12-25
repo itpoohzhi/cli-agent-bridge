@@ -12,8 +12,8 @@ import pytest
 
 from core import model_blocks_ssot as ssot
 
-DEFAULT_CANON_PATH = (
-    "/Users/aazhiry1/Мой диск/skils/panel-backends/scripts/model_blocks_ssot.py"
+DEFAULT_CANON_PATH = str(
+    Path.home() / "work/ai_harness/skils/panel-backends/scripts/model_blocks_ssot.py"
 )
 FIXED_NOW = datetime(2026, 11, 30, 12, 0, tzinfo=UTC).timestamp()
 

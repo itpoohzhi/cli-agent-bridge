@@ -328,7 +328,18 @@ def _dispatch(route: Any) -> None:
     if route.model_id.endswith("-" + route.model["backend"]) and not selected_route_allowed(route):
         return
     policy = _request_policy(route)
-    routes = tuple(spec for spec in parse_routes(route.model) if _eligible(route, spec, policy))
+    all_specs = tuple(parse_routes(route.model))
+    routes = tuple(spec for spec in all_specs if _eligible(route, spec, policy))
+    if not routes and policy.requires_images and all_specs:
+        text_policy = replace(policy, requires_images=False)
+        if any(_eligible(route, spec, text_policy) for spec in all_specs):
+            _ = route.reject(
+                400,
+                "image_input_not_supported",
+                f"model '{route.model_id}' does not support image input "
+                "on any eligible transport",
+            )
+            return
     if (routes := filter_dispatch_routes(route, routes)) is None:
         return
     seed = resolve_transport_seed(dict(route.handler.headers.items()), {**route.request, **route.ingress.transport_controls})
