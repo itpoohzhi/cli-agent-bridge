@@ -4,7 +4,14 @@ from types import SimpleNamespace
 import pytest
 
 from adapters.stdio_resident_adapter import StdioResidentAdapter
-from core.session_plane.capabilities import clean_home_stdio_zc_backends
+from core.session_plane.capabilities import (
+    DEFAULT_CAPABILITIES,
+    DriverCapabilities,
+    clean_home_stdio_flag_mode,
+    clean_home_stdio_zc_backends,
+    clean_home_stdio_zc_kinds,
+    effective_capabilities,
+)
 from core.zc_http_barrier import emit_nonstream_headers
 
 
@@ -61,12 +68,35 @@ def _emit(backend, kind, clean_home=None, tool_calls=False):
     return result, handler
 
 
+def test_effective_capabilities_lookup_and_binary_drift() -> None:
+    assert effective_capabilities("agy").protocol == "agy-stream-json"
+    agy = effective_capabilities("agy-stream-json")
+    assert agy.nonstream_zc_kinds == ("stdio_resident", "agy")
+    assert agy.clean_home_flag_mode == "require_true"
+    assert effective_capabilities("unknown-driver").transport_class == "http_passthrough"
+    drv = DriverCapabilities(
+        "v", "drv", "stdio_resident", True, True, certified_binary_hash="sha1"
+    )
+    for digest, expected in (("sha2", False), ("sha1", True)):
+        caps = effective_capabilities("drv", registry={"drv": drv}, runtime_binary_hash=digest)
+        assert caps.supports_logical_context_reset is expected
+    assert effective_capabilities("alias", registry={"alias": drv}).protocol == "drv"
+    agy_reg = {"k": DEFAULT_CAPABILITIES["agy-stream-json"]}
+    assert effective_capabilities("agy-stream-json", registry=agy_reg).vendor_id == "agy"
+
+
 def test_clean_home_stdio_zc_backends():
     backends = clean_home_stdio_zc_backends()
 
     assert isinstance(backends, frozenset)
-    assert backends == frozenset({"muse", "claude-p", "qoder-acp"})
+    assert backends == frozenset({"muse", "claude-p", "qoder-acp", "agy"})
     assert "opencode-resident" not in backends
+    assert clean_home_stdio_zc_kinds("agy") == frozenset({"stdio_resident", "agy"})
+    assert clean_home_stdio_zc_kinds("passthrough") == frozenset()
+    assert clean_home_stdio_flag_mode("agy") == "require_true"
+    assert clean_home_stdio_flag_mode("qoder-acp") == "reject_false"
+    assert clean_home_stdio_flag_mode("muse") == "ignore"
+    assert clean_home_stdio_flag_mode("claude-p") == "ignore"
 
 
 @pytest.mark.parametrize(
@@ -79,7 +109,18 @@ def test_clean_home_stdio_zc_backends():
         ("opencode-resident", "stdio_resident", True, False, False),
         ("muse", "stdio_resident", None, False, True),
         ("claude-p", "stdio_resident", None, False, True),
+        ("muse", "stdio_resident", False, False, True),
+        ("muse", "stdio_resident", True, False, True),
+        ("claude-p", "stdio_resident", False, False, True),
+        ("claude-p", "stdio_resident", True, False, True),
         ("qoder-acp", "passthrough", True, False, False),
+        ("agy", "agy", True, False, True),
+        ("agy", "stdio_resident", True, False, True),
+        ("agy", "agy", None, False, False),
+        ("agy", "agy", False, False, False),
+        ("agy", "agy", True, True, False),
+        ("agy", "passthrough", True, False, False),
+        ("agy", "droid", True, False, False),
     ],
 )
 def test_nonstream_zero_canon_http_barrier(

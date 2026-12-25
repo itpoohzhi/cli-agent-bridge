@@ -179,6 +179,27 @@ def test_zc_broken_pipe_during_200_commit_propagates():
     assert h.wfile.getvalue() == b""
 
 
+@pytest.mark.parametrize(
+    ("backend", "clean_home", "expected_ok"),
+    [
+        ("muse", None, True),
+        ("muse", False, True),
+        ("muse", True, True),
+        ("claude-p", None, True),
+        ("claude-p", False, True),
+        ("claude-p", True, True),
+        ("qoder-acp", None, True),
+        ("qoder-acp", False, False),
+        ("qoder-acp", True, True),
+    ],
+)
+def test_zc_clean_home_flag_matrix(backend: str, clean_home: object, expected_ok: bool) -> None:
+    from core.zc_http_barrier import _allows_clean_home_without_codex_proof
+
+    out = {"backend_kind": "stdio_resident", "zero_canon_clean_home": clean_home}
+    assert _allows_clean_home_without_codex_proof(backend, out) is expected_ok
+
+
 @pytest.mark.parametrize("backend", ["muse", "claude-p", "qoder-acp"])
 def test_zc_non_codex_backend_allows_200_without_codex_proof(backend):
     h = FakeHandler(profile="Zero-Canon", proof=None)
@@ -293,3 +314,73 @@ def test_zc_codex_and_unknown_backend_still_fail_closed_502_without_proof(backen
     assert_framed(h, 502, body)
     assert json.loads(body)["error"]["code"] == "zero_canon_attestation_failed"
     assert "missing_completion_proof" in json.loads(body)["error"]["message"]
+
+
+def _emit_agy_zero_canon(
+    *,
+    clean_home: object = True,
+    kind: object = "agy",
+    tool_calls: list[dict[str, object]] | None = None,
+) -> tuple[bool, FakeHandler]:
+    h = FakeHandler(profile="Zero-Canon", proof=None)
+    metadata = {"backend_kind": kind, "zero_canon_clean_home": clean_home}
+    if tool_calls is not None:
+        metadata["tool_calls"] = tool_calls
+    res = barrier.emit_nonstream_headers(
+        h,
+        19,
+        [("X-Request-Id", "req-agy-1")],
+        ("X-Context-Pruned", None),
+        metadata,
+        backend="agy",
+    )
+    return res, h
+
+
+def test_zc_agy_clean_home_true_without_tool_calls_200():
+    res, h = _emit_agy_zero_canon(clean_home=True)
+
+    assert res is True
+    assert h.statuses == [200] and h.ended == 1
+    assert h.header("Content-Length") == "19"
+    assert h.wfile.getvalue() == b""
+
+
+@pytest.mark.parametrize(
+    "clean_home",
+    [False, None, "true", 1],
+    ids=["false", "none", "string-true", "integer-one"],
+)
+def test_zc_agy_requires_literal_clean_home_true_502(clean_home):
+    res, h = _emit_agy_zero_canon(clean_home=clean_home)
+
+    assert res is False
+    assert_framed(h, 502, h.wfile.getvalue())
+
+
+def test_zc_agy_clean_home_tool_calls_forbidden_502():
+    res, h = _emit_agy_zero_canon(
+        clean_home=True,
+        tool_calls=[
+            {
+                "id": "call-agy-1",
+                "type": "function",
+                "function": {"name": "example", "arguments": "{}"},
+            }
+        ],
+    )
+
+    assert res is False
+    body = h.wfile.getvalue()
+    assert_framed(h, 502, body)
+    err = json.loads(body)["error"]
+    assert err["code"] == "zero_canon_attestation_failed"
+    assert "zero_canon_tool_calls_forbidden" in err["message"]
+
+
+@pytest.mark.parametrize("kind", ["passthrough", "", None, "droid"])
+def test_zc_agy_unsupported_backend_kind_502(kind):
+    res, h = _emit_agy_zero_canon(clean_home=True, kind=kind)
+
+    assert res is False
+    assert_framed(h, 502, h.wfile.getvalue())
