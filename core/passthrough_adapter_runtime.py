@@ -22,6 +22,7 @@ from core.nonstream_aggregator import internal_stream_body, request_deadlines
 from core.nonstream_resilience import nonstream_retry_headers_eligible
 from core.nonstream_usage import internal_usage_injected
 from core.passthrough_abort_fsm import PassthroughAbortFSM, abort_socket_locked, fsm_enabled, pick_reopen_fn
+from core.passthrough_client_gone import check_open_client_gone, latch_client_gone
 from core.passthrough_sliding_window import FLAG_PASSTHROUGH_SLIDING_WINDOW, open_sliding_deadline
 from core.passthrough_stream_options import (BoundedNegativeCache, model_scope_hash, prepare_stream_usage_body, should_retry_stream_options, strip_stream_options)
 from core.refusal_policy import emit_local_refusal, is_canonical_local_refusal, transport_refusal
@@ -144,10 +145,7 @@ class _RequestRuntime:
             raw, self._stream_options_injected = internal, internal_usage_injected(raw, internal)
         else:
             enabled = flag_enabled("BRIDGE_PASSTHROUGH_STREAM_USAGE_ENABLED") if os.getenv("BRIDGE_PASSTHROUGH_STREAM_USAGE_ENABLED") is not None else D.BRIDGE_PASSTHROUGH_STREAM_USAGE_ENABLED
-            raw, self._stream_options_injected = prepare_stream_usage_body(
-                exchange.path, exchange.request, raw, enabled=enabled,
-                supports=supports, negative_hit=cache.is_rejected(self._stream_opt_key, time.monotonic()),
-            )
+            raw, self._stream_options_injected = prepare_stream_usage_body(exchange.path, exchange.request, raw, enabled=enabled, supports=supports, negative_hit=cache.is_rejected(self._stream_opt_key, time.monotonic()))
         path = exchange.path
         prepare_wire = getattr(adapter, "_prepare_wire_exchange", None)
         uses_responses = getattr(adapter, "_uses_responses_api", None)
@@ -180,6 +178,8 @@ class _RequestRuntime:
     def _watch(self) -> None:
         while not self._stop.wait(min(self.adapter.limits.poll_interval_s, max(0.0, self.slide.deadline_s - time.monotonic()))):
             if self.exchange.sink.client_gone():
+                if not getattr(getattr(self.exchange.sink, "scope", None), "content_committed", False):
+                    latch_client_gone(self.exchange.sink)
                 self._fsm.on_client_gone() if fsm_enabled() else self._abort_io()
                 return
             if time.monotonic() >= self.slide.deadline_s:
@@ -212,6 +212,8 @@ class _RequestRuntime:
             self.delivery = DeliveryState.RESPONSE_STARTED
             self._check()
         except PreSendTransientError as error:
+            if check_open_client_gone(request.sink):
+                raise adapter._client_gone_exc() from error
             if self.retry_allowed() and getattr(request.sink, "accepts_presend_errors", False):
                 raise
             model, request_id = fail_context(request.request, request.headers, adapter.host)
@@ -220,6 +222,9 @@ class _RequestRuntime:
         except (OSError, EOFError, http.client.HTTPException) as error:
             if fsm_enabled() and (self._fsm.is_client_cancelled() or request.sink.client_gone()):
                 self._fsm.on_client_gone()
+                latch_client_gone(request.sink)
+                raise adapter._client_gone_exc() from error
+            if check_open_client_gone(request.sink):
                 raise adapter._client_gone_exc() from error
             raise_scoped_open_error(self, error)
             model, request_id = fail_context(request.request, request.headers, adapter.host)
@@ -299,11 +304,7 @@ class _RequestRuntime:
                 setattr(request.sink, "local_trusted", getattr(refusal, "local_trusted", False))
                 if evaluation.is_refusal or is_canonical_local_refusal(refusal):
                     self.delivery = DeliveryState.REJECTED_BEFORE_EXECUTION
-                if (
-                    self.delivery is DeliveryState.REJECTED_BEFORE_EXECUTION
-                    and self.retry_allowed()
-                    and getattr(request.sink, "accepts_presend_errors", False)
-                ):
+                if self.delivery is DeliveryState.REJECTED_BEFORE_EXECUTION and self.retry_allowed() and getattr(request.sink, "accepts_presend_errors", False):
                     raise refusal
                 if emit_local_refusal(refusal, request.sink):
                     return
@@ -321,6 +322,7 @@ class _RequestRuntime:
 
     def trigger_client_gone(self) -> None:
         self._fsm.on_client_gone() if fsm_enabled() else self._abort_io()
+        latch_client_gone(self.exchange.sink)
 
     def _can_reuse(self) -> bool:
         response = self.response
@@ -345,17 +347,10 @@ class _RequestRuntime:
                     response.close()
             finally:
                 if connection is not None:
-                    self.adapter._pool.release_connection(
-                        self.adapter._host,
-                        self.adapter._port,
-                        connection,
-                        can_reuse=can_reuse,
-                    )
+                    self.adapter._pool.release_connection(self.adapter._host, self.adapter._port, connection, can_reuse=can_reuse)
 
 
-def handle_request(
-    adapter: Any, exchange: PassthroughRequest, options: RuntimeOptions | None = None
-) -> None:
+def handle_request(adapter: Any, exchange: PassthroughRequest, options: RuntimeOptions | None = None) -> None:
     from core.passthrough_pool_lease import run_pool_attempt
     run_pool_attempt(adapter, exchange, lambda current, factory: _handle_request(current, exchange, options, factory), _RequestRuntime, fail_context)
 
@@ -383,6 +378,8 @@ def _handle_request(
         if status == "timeout":
             model, req_id = fail_context(exchange.request, exchange.headers, adapter.host)
             adapter._fail(exchange.sink, 503, "overloaded", "passthrough backend is saturated", model=model, request_id=req_id)
+        else:
+            latch_client_gone(exchange.sink)
         return
     runtime.slot_tracker.acquire()
     try:

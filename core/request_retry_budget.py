@@ -118,7 +118,11 @@ class LedgerRetryReservation(RetryReservation):
         self._published = True
 
     @contextmanager
-    def execution(self) -> Iterator[None]:
+    def execution(
+        self,
+        *,
+        is_failover_eligible: Callable[[BaseException], bool] | None = None,
+    ) -> Iterator[None]:
         if self.active:
             yield
             return
@@ -134,7 +138,17 @@ class LedgerRetryReservation(RetryReservation):
         try:
             yield
         except BaseException as error:
-            _ = self.ledger.mark_uncommitted_failure(self.operation_id, self.route, permanent=_permanent(error))
+            checker = (
+                is_failover_eligible
+                if is_failover_eligible is not None
+                else _FAILOVER_CHECK.get()
+            )
+            allow_failover = bool(checker is not None and checker(error))
+            _ = self.ledger.mark_uncommitted_failure(
+                self.operation_id,
+                self.route,
+                permanent=_permanent(error, allow_failover=allow_failover),
+            )
             raise
         else:
             # Even an empty successful transport cannot be replayed automatically.
@@ -145,7 +159,26 @@ class LedgerRetryReservation(RetryReservation):
             self.active = False
 
 
-def _permanent(error: BaseException) -> bool:
+_FAILOVER_CHECK: ContextVar[Callable[[BaseException], bool] | None] = ContextVar(
+    "ledger_failover_check",
+    default=None,
+)
+
+
+@contextmanager
+def ledger_failover_check(
+    predicate: Callable[[BaseException], bool] | None,
+) -> Iterator[None]:
+    token = _FAILOVER_CHECK.set(predicate)
+    try:
+        yield
+    finally:
+        _FAILOVER_CHECK.reset(token)
+
+
+def _permanent(error: BaseException, *, allow_failover: bool = False) -> bool:
+    if allow_failover:
+        return False
     from core.request_retry_orchestrator import failure_kind
     return failure_kind(error) not in ('presend', 'transport', 'transient', 'empty_result', 'circuit_open')
 
@@ -191,10 +224,13 @@ def ledger_request_scope(route: Any) -> Iterator[None]:
         _LEDGER_REQUEST.reset(token)
 
 
-def ledger_attempt_scope() -> AbstractContextManager[None]:
+def ledger_attempt_scope(
+    *,
+    is_failover_eligible: Callable[[BaseException], bool] | None = None,
+) -> AbstractContextManager[None]:
     if _LEDGER_REQUEST.get() is None:
         return nullcontext()
-    return begin_ledger_request().execution()
+    return begin_ledger_request().execution(is_failover_eligible=is_failover_eligible)
 
 
 class PublicationReservation(Protocol):

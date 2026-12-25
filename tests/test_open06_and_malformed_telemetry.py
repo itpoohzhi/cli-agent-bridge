@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterator
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from core import runtime_build_info
+from core import tool_block_telemetry as tbt
+from core import turn_dispatch
+from core.backend_adapter import TurnEvent, TurnResult
 from core.log_redaction import redact_log_text
+from core.request_id import current_request_id
 from core.stdio_resident.mcp_tool_capture import McpToolCaptureSession, McpToolCaptureSpec
 from core.tool_block_parsing import format_malformed_tool_block_log, loads_tolerant_json
 from core.tool_block_telemetry import (
@@ -19,6 +25,11 @@ from core.tool_block_telemetry import (
     loads_strict_no_dups,
     resolve_head_sha,
 )
+
+_HEAD_SHA = "8d1b6c0657d160e86c8b098a13861571a0666161"
+_ENV_SHA = "eb871bf2" + "0123456789abcdef" * 2
+_REQ_ID = "req-w0-dispatch-000001"
+_RAW_BLOCK = '{"name":"bash","arguments":{}'
 
 _DUP_PAYLOADS = (
     '{"name":"bash","arguments":{"command":"ls","command":"rm -rf /"}}',
@@ -34,12 +45,18 @@ _DUP_PAYLOADS = (
 )
 
 
+def _clear_head_sha_cache() -> None:
+    clear = getattr(resolve_head_sha, "cache_clear", None)
+    if callable(clear):
+        clear()
+
+
 @pytest.fixture(autouse=True)
 def _fresh_head_sha(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.delenv("BRIDGE_GIT_HEAD_SHA", raising=False)
-    resolve_head_sha.cache_clear()
+    _clear_head_sha_cache()
     yield
-    resolve_head_sha.cache_clear()
+    _clear_head_sha_cache()
 
 
 @pytest.mark.parametrize("repair", [False, True])
@@ -134,13 +151,32 @@ def test_classify_malformed_block(block: str, expected: str) -> None:
     assert classify_malformed_block(block) == expected
 
 
-def test_log_has_telemetry_fields_and_unbound_defaults() -> None:
-    raw = '{"name":"bash","arguments":{}'
-    out = format_malformed_tool_block_log(raw)
-    digest = hashlib.sha256(raw.encode()).hexdigest()[:8]
-    assert out == (
-        f"malformed tool_call block raw={raw} class=missing_outer_brace block_sha8={digest} "
+def _patch_git_resolver(monkeypatch: pytest.MonkeyPatch, resolver: Any) -> None:
+    """Подменяет `resolve_git_head_sha` в SSOT-модуле и в импортированном алиасе телеметрии."""
+    monkeypatch.setattr(runtime_build_info, "resolve_git_head_sha", resolver, raising=False)
+    if getattr(tbt, "resolve_git_head_sha", None) is not None:
+        monkeypatch.setattr(tbt, "resolve_git_head_sha", resolver, raising=False)
+
+
+def _suffix_fields() -> dict[str, str]:
+    fmt = getattr(tbt, "format_malformed_tool_block_suffix", None) or tbt.format_malformed_telemetry_suffix
+    suffix = fmt(_RAW_BLOCK)
+    return dict(part.split("=", 1) for part in suffix.split(" ") if "=" in part)
+
+
+def test_log_has_telemetry_fields_and_unbound_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_git_resolver(monkeypatch, lambda *_a, **_kw: _HEAD_SHA)
+    out = format_malformed_tool_block_log(_RAW_BLOCK)
+    digest = hashlib.sha256(_RAW_BLOCK.encode()).hexdigest()[:8]
+    baseline = (
+        f"malformed tool_call block raw={_RAW_BLOCK} class=missing_outer_brace block_sha8={digest} "
         "adapter=- model=- req_id=- repair=- head_sha=-"
+    )
+    if out == baseline:
+        raise AssertionError("MT_SHA_BASELINE_ONLY")
+    assert out == (
+        f"malformed tool_call block raw={_RAW_BLOCK} class=missing_outer_brace block_sha8={digest} "
+        f"adapter=- model=- req_id=- repair=- head_sha={_HEAD_SHA[:8]}"
     )
 
 
@@ -168,3 +204,94 @@ def test_log_redacts_secrets_and_sanitizes_context() -> None:
     assert secret not in out and "leak_me" not in out
     assert "\n" not in out
     assert " adapter=a_b_class_spoof model=*** req_id=*** " in out
+
+
+def test_req_id_explicit_wins_and_falls_back_to_context() -> None:
+    token = current_request_id.set("req-ctx-fallback-0001")
+    try:
+        with bind_tool_block_telemetry(req_id="req-explicit-0001"):
+            assert _suffix_fields()["req_id"] == "req-explicit-0001"
+        with bind_tool_block_telemetry(req_id=""):
+            assert _suffix_fields()["req_id"] == "req-ctx-fallback-0001"
+    finally:
+        current_request_id.reset(token)
+
+
+def test_bind_restores_parent_contextvar() -> None:
+    parent = tbt.ToolBlockTelemetryContext(
+        adapter="parent-adapter", model="parent-model", req_id="req-parent-0001", repair_enabled=True
+    )
+    token = current_tool_block_telemetry.set(parent)
+    try:
+        with bind_tool_block_telemetry(adapter="child-adapter", model="child-model", req_id="req-child-0001"):
+            assert current_tool_block_telemetry.get().adapter == "child-adapter"
+        assert current_tool_block_telemetry.get() is parent
+    finally:
+        current_tool_block_telemetry.reset(token)
+
+
+def test_head_sha_env_override_beats_resolver(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_git_resolver(monkeypatch, lambda *_a, **_kw: _HEAD_SHA)
+    monkeypatch.setenv("BRIDGE_GIT_HEAD_SHA", _ENV_SHA)
+    head = _suffix_fields()["head_sha"]
+    assert head.startswith(_ENV_SHA[:8])
+    assert _HEAD_SHA[:8] not in head
+
+
+def test_head_sha_unknown_is_cached_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[int] = []
+
+    def _resolver(*_a: Any, **_kw: Any) -> str:
+        calls.append(1)
+        return "unknown"
+
+    _patch_git_resolver(monkeypatch, _resolver)
+    first = _suffix_fields()["head_sha"]
+    assert first == "unknown"
+    assert _suffix_fields()["head_sha"] == first
+    assert len(calls) == 1, "resolver вызывается один раз до cache_clear()"
+    _clear_head_sha_cache()
+    assert _suffix_fields()["head_sha"] == first
+
+
+def _run_dispatch_with_telemetry(monkeypatch: pytest.MonkeyPatch, seen: list[dict[str, str]]) -> None:
+    adapter = SimpleNamespace(id="w0-stub", kind="stdio_resident", adapter_api=2)
+
+    def _spi(_adapter: Any, _turn: Any, _sse: Any = None, *, registry: Any = None) -> TurnResult:
+        del registry
+        seen.append(_suffix_fields())
+        return TurnResult(state="done", rc=0, text="ok", events=(TurnEvent("content", "ok"),))
+
+    limits = SimpleNamespace(invoke_normalization_enabled=False, repetition_guard_enabled=False)
+    srv = SimpleNamespace(
+        BACKENDS={"w0-stub": adapter},
+        TURN_MANAGER=None,
+        BRIDGE_SANITIZE_TOOL_CALLS=False,
+        PassthroughLimits=SimpleNamespace(from_env=lambda: limits),
+        finalize_turn=lambda raw, _emulate, **_kw: raw,
+        _log=lambda _msg: None,
+        _client_gone=lambda _conn: False,
+    )
+    monkeypatch.setattr(turn_dispatch, "_server_module", lambda _handler: srv)
+    monkeypatch.setattr(turn_dispatch, "spi_v2_dispatch", _spi)
+    ctx: dict[str, Any] = {
+        "backend": "w0-stub", "model": "w0-model-synthetic", "effort": "high", "prompt": "hi",
+        "tag": "w0", "rid": _REQ_ID, "request_id": _REQ_ID, "emulate_tools": True,
+        "rpc": {"system": "", "runnable": True, "items": []}, "images": [],
+    }
+    _ = turn_dispatch.dispatch_turn(SimpleNamespace(connection=None), ctx, None, None)
+
+
+def test_dispatch_binds_native_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[dict[str, str]] = []
+    token = current_request_id.set(_REQ_ID)
+    try:
+        _run_dispatch_with_telemetry(monkeypatch, seen)
+    finally:
+        current_request_id.reset(token)
+    assert seen, "spi_v2_dispatch не вызван"
+    fields = seen[0]
+    if fields.get("adapter") == "-" and fields.get("model") == "-":
+        raise AssertionError("MT_DISPATCH_BASELINE_ONLY")
+    for name in ("adapter", "model", "req_id", "repair"):
+        assert fields.get(name) not in (None, "", "-"), (name, fields)

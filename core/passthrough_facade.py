@@ -215,7 +215,7 @@ def _replay_gate(route: Any, state: AttemptState | None, config: RetryBudgetConf
 def _route_failover(route: Any, backend: str) -> RouteFailover:
     """Per-route opt-in: контракт только этого бэкенда, без объединения по модели."""
     registries = getattr(route.host, "BACKENDS", None)
-    adapter = registries.get(backend) if isinstance(registries, Mapping) else None
+    adapter = registries.get(backend) if callable(getattr(registries, "get", None)) else None
     return failover_from_mapping(
         getattr(adapter, "config", None) if adapter is not None else None
     )
@@ -226,7 +226,7 @@ def _credential_scope(route: Any, spec: Any) -> str:
     if isinstance(ref, str) and ref:
         return ref
     registries = getattr(route.host, "BACKENDS", None)
-    adapter = registries.get(spec.backend) if isinstance(registries, Mapping) else None
+    adapter = registries.get(spec.backend) if callable(getattr(registries, "get", None)) else None
     cfg = getattr(adapter, "config", None) if adapter is not None else None
     if isinstance(cfg, Mapping):
         for key in ("api_key_ref", "quota_group", "api_key_env"):

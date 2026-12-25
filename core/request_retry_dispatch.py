@@ -9,16 +9,18 @@ from typing import Any
 
 from core.backend_adapter import PreSendTransientError as AdapterPreSendError
 from core.log_redaction import redact_log_text
+from core.passthrough_client_gone import clear_handler_client_gone_latched, client_gone_terminal_enabled, is_handler_client_gone_latched
 from core.refusal_error_view import MAX_REFUSAL_ERROR_WIRE_BYTES, extract_refusal_error_view
 from core.request_retry_orchestrator import RequestRetryOrchestrator
 from core.request_retry_scope import RequestRetryFlags, RequestRetryScope, _CURRENT
 from core.resilience import ResilienceFlags, RetryPolicy
 from core.quota_classifier import QuotaRules
 from core.retry_control import MAX_TOTAL_ATTEMPTS_LIMIT, RouteCandidate
-from core.route_attempts import AttemptPhase, RouteAttempt, RouteRefusal
+from core.route_attempts import STATELESS_REPLAY_ENDPOINTS, AttemptPhase, RouteAttempt, RouteRefusal
 from core.route_cb import resolve_provider
 from core.route_cb_guard import CBAttemptGuard, acquire_cb_guard, get_route_cb
 from core.route_failure_telemetry import emit_route_failure, finalize_routes_exit
+from core.request_retry_budget import ledger_failover_check
 from core.request_retry_refusal import _blocked_refusal
 from core.retry_policy_engine import make_record_final_failure
 from core.route_health_policy import RetryBudgetConfig
@@ -26,13 +28,7 @@ from core.routing_contract import PreSendTransientError, RouteSpec
 from core.stream_framing import format_stream_error_sse
 
 
-def run_routes_if_enabled(
-    route: Any,
-    routes: Sequence[RouteSpec],
-    seed: str,
-    policy: Any,
-    ports: Any,
-) -> bool:
+def run_routes_if_enabled(route: Any, routes: Sequence[RouteSpec], seed: str, policy: Any, ports: Any) -> bool:
     if not RequestRetryFlags.read().request_retry_orchestrator_enabled:
         return False
     from core.routing_contract import ROUTING_ALGORITHM
@@ -130,8 +126,6 @@ def _key_failover(ports: Any, route: Any, source: str, target: str, error: BaseE
     return source != target
 
 
-
-
 @dataclass(frozen=True)
 class _AttemptContext:
     route: Any
@@ -141,6 +135,7 @@ class _AttemptContext:
     policy: Any
     ports: Any
     route_count: int
+    key_failover_check: Any = None
 
 
 def _acquire_attempt_guard(ctx: _AttemptContext) -> tuple[float, CBAttemptGuard]:
@@ -163,6 +158,8 @@ def _acquire_attempt_guard(ctx: _AttemptContext) -> tuple[float, CBAttemptGuard]
 
 
 def _record_attempt_error(ctx: _AttemptContext, guard: CBAttemptGuard, error: BaseException) -> None:
+    if client_gone_terminal_enabled() and is_handler_client_gone_latched(ctx.route.handler):
+        return
     defer = ctx.runtime.should_defer_failure(error)
     ctx.runtime.deferred_error = error if defer else None
     if not defer:
@@ -198,8 +195,16 @@ def _execute_attempt(ctx: _AttemptContext) -> None:
     attempt = RouteAttempt(budget, now + budget, time.monotonic)
     attempt.advance(AttemptPhase.CONNECTING)
     try:
-        ctx.ports._attempt(ctx.route, ctx.spec, ctx.body, attempt)
-        guard.succeed(time.monotonic())
+        clear_handler_client_gone_latched(ctx.route.handler)
+        check = ctx.key_failover_check
+        with ledger_failover_check(
+            (lambda err: bool(check(ctx.spec.backend, err)))
+            if callable(check)
+            else None
+        ):
+            ctx.ports._attempt(ctx.route, ctx.spec, ctx.body, attempt)
+        if not (client_gone_terminal_enabled() and is_handler_client_gone_latched(ctx.route.handler)):
+            guard.succeed(time.monotonic())
     except BaseException as error:
         _record_attempt_error(ctx, guard, error)
         raise
@@ -267,6 +272,39 @@ def _build_runtime(setup: _RetrySetup, ports: Any) -> tuple[RequestRetryOrchestr
     return runtime, reservation
 
 
+def _make_key_failover_check(
+    *,
+    flags: Any,
+    scope: Any,
+    runtime: Any,
+    route: Any,
+    ports: Any,
+    order: tuple[Any, ...],
+) -> Any:
+    def check(backend: Any, error: BaseException) -> bool:
+        if not flags.request_retry_failover_enabled:
+            return False
+        if backend not in order:
+            return False
+        idx = order.index(backend)
+        if idx >= len(order) - 1:
+            return False
+        next_backend = order[idx + 1]
+        if scope.content_committed or scope.possible_effect_reached:
+            return False
+        if not runtime.tools_safe:
+            return False
+        if scope.endpoint not in STATELESS_REPLAY_ENDPOINTS:
+            return False
+        if scope.headers_committed and not flags.retry_after_keepalive_headers_enabled:
+            return False
+        if route.host._client_gone(route.handler.connection):
+            return False
+        return bool(_key_failover(ports, route, backend, next_backend, error))
+
+    return check
+
+
 def run_request(
     route: Any,
     routes: Sequence[RouteSpec],
@@ -286,11 +324,16 @@ def run_request(
     runtime.record_final_failure = make_record_final_failure(route, by_backend, ports, route_count)
     token = _CURRENT.set(scope)
     route.handler._request_retry_scope = scope
+    key_failover_check = _make_key_failover_check(
+        flags=flags, scope=scope, runtime=runtime, route=route, ports=ports, order=order
+    )
     try:
         body = ports.prepare_post_body(route)
         runtime.run(
             order,
-            lambda b: _execute(route, by_backend[b], body, runtime, policy, ports, route_count),
+            lambda b: _execute(
+                route, by_backend[b], body, runtime, policy, ports, route_count, key_failover_check
+            ),
         )
     except (RouteRefusal, PreSendTransientError, AdapterPreSendError) as error:
         # После keepalive-флаша заголовки нельзя заменить.

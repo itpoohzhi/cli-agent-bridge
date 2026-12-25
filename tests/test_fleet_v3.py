@@ -113,7 +113,7 @@ class TestLiveFleetV3(unittest.TestCase):
         catalog = server._build_catalog(data)
         self.assertEqual(catalog["order"], published_ids(data))
         self.assertEqual(catalog["models"]["claude-sonnet-5-5"]["backend"], "claude-p")
-        self.assertEqual(catalog["models"]["claude-haiku-5-5"]["backend"], "claude-p")
+        self.assertEqual(catalog["models"]["claude-haiku-5-5"]["backend"], "opencode-go-claude")
         self.assertEqual(catalog["models"]["gemini-4-neon"]["backend"], "agy")
         self.assertEqual(catalog["models"]["gemini-4-carbon"]["backend"], "agy")
         self.assertEqual(catalog["models"]["gemini-4-hydrogen"]["backend"], "agy")

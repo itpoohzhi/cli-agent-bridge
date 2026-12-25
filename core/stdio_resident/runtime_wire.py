@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, suppress
 from dataclasses import replace
 from typing import Any, cast
+from core.agy_egress_env import apply_agy_egress_env
 from core.exec_profile_claude_wire import is_claude_server_exec
 from core.exec_profile_resident import sanitize_exec_spawn_env
 from core.resident_canonical import _fail_if
@@ -47,6 +48,9 @@ def prepare_runtime_spec(driver: Any, envelope: Any, base_argv: list[str], iso: 
     argv = iso_argv + [f for f in sb_args if not bool({f} & set(iso_argv))]
     cwd = str(iso.cwd) if all((bool(iso.active), bool(iso.cwd))) else str(envelope.cwd_norm)
     spawn_env = _resolve_spawn_env(driver, envelope.fwd_env, iso)
+    if _driver_protocol(driver) == "agy-stream-json" and (iso.active or spawn_env is None):
+        candidate_env = {**os.environ, **envelope.fwd_env} if spawn_env is None else spawn_env
+        spawn_env = apply_agy_egress_env(candidate_env, source_env=os.environ)
     model, effort = str(getattr(envelope, "model", "") or ""), str(getattr(envelope, "effort", "") or "")
     exec_plan = getattr(envelope, "exec_plan", None)
     settings_mode: SettingsMode = "explicit_only" if (is_claude_server_exec(exec_plan) and exec_plan.effective_profile == "ro") else "standard"

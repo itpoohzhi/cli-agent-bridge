@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
-from core.codex_zero_canon_policy import ERROR_TAXONOMY
+from core.system_reason_codes import REFUSAL_TELEMETRY_SAFE_CODES
 from core.route_attempts import RouteFailover, RouteRefusal, build_pool_exhausted_error
 from core.telemetry_hooks import known_model
 
@@ -130,7 +130,7 @@ def extract_safe_refusal_code(body: bytes | bytearray | str | None) -> str | Non
             candidate = m.group(1).decode("ascii", errors="ignore")
     if candidate is None:
         return "unknown" if has_code_key else None
-    return candidate if (_SAFE_CODE_RE.fullmatch(candidate) and candidate in ERROR_TAXONOMY) else "unknown"
+    return candidate if (_SAFE_CODE_RE.fullmatch(candidate) and candidate in REFUSAL_TELEMETRY_SAFE_CODES) else "unknown"
 
 
 def _record_failure(route: Any, status: int, error_type: str, nbytes: int, extra: str = "") -> None:

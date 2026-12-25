@@ -928,6 +928,71 @@
         "strip_always": []
       }
     },
+    "opencode-go-claude": {
+      "kind": "passthrough",
+      "enabled": true,
+      "owned_by": "opencode-go-claude",
+      "max_concurrent": 64,
+      "base_url": "http://127.0.0.1:10830/go/v1",
+      "failover_statuses": [
+        401,
+        402,
+        403,
+        429,
+        503
+      ],
+      "failover_error_types": [
+        "permission_error",
+        "authentication_error",
+        "credit_exhausted",
+        "payment_required",
+        "rate_limit_error"
+      ],
+      "failover_message_markers": [
+        "credit",
+        "subscription",
+        "usage limit",
+        "go usage",
+        "payment",
+        "workspace",
+        "credential"
+      ],
+      "failover_pool": "opencode-go",
+      "failover_pool_label": "OpenCode Go",
+      "quota_failover_opt_in": true,
+      "quota_group": "opencode-go-claude",
+      "api_key_ref": "file:~/.config/opencode/opencode-go.key",
+      "headers_from_json": {
+        "file": "~/.config/opencode/opencode.json",
+        "json_path": [
+          "provider",
+          "opencode-go",
+          "options",
+          "headers"
+        ],
+        "pick": [
+          "User-Agent"
+        ]
+      },
+      "per_request_headers": {
+        "x-opencode-session": "{session_affinity}"
+      },
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {
+          "off": {
+            "reasoning_effort": "none"
+          }
+        },
+        "adaptive_whitelist": [
+          "reasoning_effort"
+        ],
+        "strip_always": [
+          "thinking"
+        ],
+        "cache_control_strategy": "anthropic_ephemeral"
+      }
+    },
     "stepfun-plan": {
       "kind": "passthrough",
       "enabled": true,
@@ -1276,45 +1341,6 @@
         "strip_always": [
           "thinking"
         ]
-      }
-    },
-    "opencode-go-claude": {
-      "kind": "passthrough",
-      "enabled": true,
-      "owned_by": "opencode-go-claude",
-      "max_concurrent": 64,
-      "base_url": "http://127.0.0.1:10830/go/v1",
-      "quota_group": "opencode-go-claude",
-      "api_key_ref": "file:~/.config/opencode/opencode-go.key",
-      "headers_from_json": {
-        "file": "~/.config/opencode/opencode.json",
-        "json_path": [
-          "provider",
-          "opencode-go",
-          "options",
-          "headers"
-        ],
-        "pick": [
-          "User-Agent"
-        ]
-      },
-      "per_request_headers": {
-        "x-opencode-session": "{session_affinity}"
-      },
-      "params": {
-        "effort_field": "reasoning_effort",
-        "effort_map": {
-          "off": {
-            "reasoning_effort": "none"
-          }
-        },
-        "adaptive_whitelist": [
-          "reasoning_effort"
-        ],
-        "strip_always": [
-          "thinking"
-        ],
-        "cache_control_strategy": "anthropic_ephemeral"
       }
     },
     "opencode-resident": {
@@ -2131,63 +2157,6 @@
       }
     },
     {
-      "id": "claude-haiku-5-5",
-      "backend": "claude-p",
-      "name": "Claude Haiku 5.5 (Claude-p bridge)",
-      "efforts": [
-        "off",
-        "low",
-        "medium",
-        "high"
-      ],
-      "default_effort": "low",
-      "context_window": 1000000,
-      "max_tokens": 128000,
-      "images": {
-        "status": "unverified"
-      },
-      "routing": {
-        "algorithm": "weighted-sha256-v1",
-        "enabled": true,
-        "catalog_hash": "a3f47ee2ec963cf44b9c4d559858c2e78b28961ee375ddbc07faabf7e9e7402d",
-        "legacy_backend": "claude-p",
-        "disabled_backend": "claude-p",
-        "routes": [
-          {
-            "route_id": "claude-p",
-            "backend": "claude-p",
-            "weight": 100,
-            "priority": 10,
-            "max_tokens": 128000,
-            "input": [
-              "text"
-            ]
-          },
-          {
-            "route_id": "opencode-go-claude",
-            "backend": "opencode-go-claude",
-            "weight": 0,
-            "priority": 15,
-            "max_tokens": 128000,
-            "input": [
-              "text",
-              "image"
-            ]
-          },
-          {
-            "route_id": "openkodo",
-            "backend": "openkodo",
-            "weight": 0,
-            "priority": 20,
-            "max_tokens": 64000,
-            "input": [
-              "text"
-            ]
-          }
-        ]
-      }
-    },
-    {
       "id": "claude-opus-5-5",
       "backend": "claude-p",
       "name": "Claude Opus 5.5 (Claude-p bridge)",
@@ -2787,6 +2756,80 @@
         "status": "unsupported"
       },
       "upstream_model": "glm-5.3"
+    },
+    {
+      "id": "claude-haiku-5-5",
+      "backend": "opencode-go-claude",
+      "name": "Claude Haiku 5.5 (OpenCode Go georouter)",
+      "efforts": [
+        "off",
+        "low",
+        "medium",
+        "high"
+      ],
+      "default_effort": "low",
+      "context_window": 1000000,
+      "max_tokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
+      "images": {
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "passthrough-image-url",
+        "proof": {
+          "method": "passthrough-image-url",
+          "impl_version": 1,
+          "formats": [
+            "image/png"
+          ],
+          "efforts_proven": [
+            "low"
+          ],
+          "verified_at": "2026-12-10"
+        }
+      },
+      "routing": {
+        "algorithm": "weighted-sha256-v1",
+        "enabled": true,
+        "catalog_hash": "62ec7d99822503e8d463871b583316dce26e4856bf9c6f37e351a8887e989af5",
+        "legacy_backend": "opencode-go-claude",
+        "disabled_backend": "opencode-go-claude",
+        "routes": [
+          {
+            "route_id": "claude-p",
+            "backend": "claude-p",
+            "weight": 0,
+            "priority": 15,
+            "max_tokens": 128000,
+            "input": [
+              "text"
+            ]
+          },
+          {
+            "route_id": "opencode-go-claude",
+            "backend": "opencode-go-claude",
+            "weight": 100,
+            "priority": 10,
+            "max_tokens": 128000,
+            "input": [
+              "text",
+              "image"
+            ]
+          },
+          {
+            "route_id": "openkodo",
+            "backend": "openkodo",
+            "weight": 0,
+            "priority": 20,
+            "max_tokens": 64000,
+            "input": [
+              "text"
+            ]
+          }
+        ]
+      }
     },
     {
       "id": "step-3.5-flash",

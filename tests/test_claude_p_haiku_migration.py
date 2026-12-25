@@ -106,21 +106,21 @@ def test_standby_default_argv_normalizes_off(raw: str, _clean_env: None) -> None
     assert argv[argv.index("--effort") + 1] == "low" and FLAG in argv and "off" not in argv
 
 
-def test_recompiled_fleet_haiku_primary_claude_p_with_failover() -> None:
+def test_recompiled_fleet_haiku_primary_opencode_go_claude_with_failover() -> None:
     fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
     models = {m["id"]: m for m in fleet["models"]}
     haiku = models[HAIKU]
     routes = {r["route_id"]: (r["weight"], r["priority"]) for r in haiku["routing"]["routes"]}
-    assert haiku["backend"] == "claude-p" and "off" in haiku["efforts"] and haiku["context_window"] == 1_000_000
-    assert routes == {"claude-p": (100, 10), "opencode-go-claude": (0, 15), "openkodo": (0, 20)}
+    assert haiku["backend"] == "opencode-go-claude" and "off" in haiku["efforts"] and haiku["context_window"] == 1_000_000
+    assert routes == {"opencode-go-claude": (100, 10), "claude-p": (0, 15), "openkodo": (0, 20)}
     for mid in ("claude-sonnet-5-5", "claude-opus-5-5"):
         assert models[mid]["backend"] == "claude-p"
         assert {r["route_id"]: (r["weight"], r["priority"]) for r in models[mid]["routing"]["routes"]}["agy"] == (0, 20)
 
 
-def test_routing_weights_status_haiku_primary_share_100() -> None:
+def test_routing_weights_status_haiku_opencode_go_claude_share_100() -> None:
     fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
     lock = json.loads((ROOT / "catalog.lock.json").read_text(encoding="utf-8"))
     view = build_catalog_routing_view(fleet, doc=None, lock_data=lock)
     routes = {r["backend"]: r for r in view["models"][HAIKU]["routes"]}
-    assert routes["claude-p"]["share_pct"] == 100.0 and routes["opencode-go-claude"]["share_pct"] == 0.0
+    assert routes["opencode-go-claude"]["share_pct"] == 100.0 and routes["claude-p"]["share_pct"] == 0.0

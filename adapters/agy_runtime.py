@@ -23,6 +23,7 @@ from adapters.agy_config import AgyConfigResolver, AgyConfigSnapshot
 from adapters.agy_state import AgyAdapterState
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from core.agy_clean_home import apply_agy_zero_canon_argv, prepare_agy_turn_isolation
+from core.agy_egress_env import apply_agy_egress_env
 from core.backend_adapter import BackendProtocolError, BackendUnavailable, StreamSink, TurnContext, TurnResult, Usage
 from core.backend_routing_models import TurnEvent
 from core.context_overflow_wire import build_context_overflow_request_error
@@ -47,9 +48,6 @@ class AgyTurnPolicy:
     image_fallback_enabled: bool
     zero_canon_enabled: bool
     config_revision: int
-
-
-
 
 
 @final
@@ -248,7 +246,8 @@ class AgyRuntime:
         plan = self._build_delivery_plan(attempt.prompt, ctx, snap) if attempt.is_resume else launch.plan
         process = self._resume.run_spawn(lambda: self._spawn_fn(
             apply_agy_zero_canon_argv(self.build_command(ctx, snap), launch.iso.extra_cli_flags), stdin=p, stdout=p,
-            stderr=subprocess.DEVNULL, start_new_session=True, env=launch.iso.env, cwd=launch.cwd),
+            stderr=subprocess.DEVNULL, start_new_session=True,
+            env=apply_agy_egress_env(launch.iso.env, source_env=os.environ), cwd=launch.cwd),
             self._state.supervisor_lossless.supervisor_pgids.add, is_replay=attempt._is_replay)
         try:
             return attempt.settle(process, self._deliver_framed(process, (ctx, sse_writer), snap, plan, attempt.guard))

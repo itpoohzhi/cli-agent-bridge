@@ -7,7 +7,7 @@ import os
 from typing import Protocol, cast, final
 
 from core.backend_adapter import TurnResult
-
+from core.passthrough_client_gone import is_latched_client_gone, latch_client_gone, should_suppress_empty_result
 from core.refusal_error_view import MAX_REFUSAL_BODY_PARSE_BYTES
 from core.refusal_policy import UpstreamStreamRefusal
 from core.request_retry_orchestrator import RetryFailure
@@ -40,6 +40,11 @@ def _partial_delim_len(buf: bytearray | bytes) -> int:
     if buf.endswith(b"\n\r"):
         return 2
     return 1 if buf.endswith((b"\n", b"\r")) else 0
+
+
+def _str_field(mapping: dict[str, object], key: str) -> str:
+    value = mapping.get(key)
+    return value.strip() if isinstance(value, str) else ""
 
 
 class _SinkPort(Protocol):
@@ -128,8 +133,8 @@ class RequestAttemptSink:
                 self._flush()
 
     def _accept_frame(self, frame: bytes) -> None:
-        if not self.scope.content_committed:
-            self._raise_on_stream_error(frame)
+        if not self.scope.content_committed and self._raise_on_stream_error(frame):
+            return
         if not self._forward_frames:
             return
         self.scope.observe(frame, delivered=False)
@@ -139,34 +144,26 @@ class RequestAttemptSink:
         else:
             self._deliver(frame + b"\n\n")
 
-    def _raise_on_stream_error(self, frame: bytes) -> None:
+    def _raise_on_stream_error(self, frame: bytes) -> bool:
         """Поднимает UpstreamStreamRefusal, если кадр несёт незакоммиченный error-узел."""
         raw_payload = _sse_frame_payload(frame)
-        if raw_payload is None:
-            return
-        if b'"error"' not in raw_payload and b"\\u" not in raw_payload:
-            return
+        if raw_payload is None or (b'"error"' not in raw_payload and b"\\u" not in raw_payload):
+            return False
         try:
             obj = cast(object, json.loads(raw_payload))
         except (ValueError, UnicodeError):
-            return
+            return False
         if not isinstance(obj, dict):
-            return
+            return False
         err_node = cast(dict[str, object], obj).get("error")
         if not err_node:
-            return
-        err_map = (
-            cast(dict[str, object], err_node) if isinstance(err_node, dict) else {}
-        )
-        raw_code, raw_type = err_map.get("code"), err_map.get("type")
-        error_code = raw_code.strip() if isinstance(raw_code, str) else ""
-        error_type = raw_type.strip() if isinstance(raw_type, str) else ""
+            return False
+        if should_suppress_empty_result(self):
+            return True
+        err_map = cast(dict[str, object], err_node) if isinstance(err_node, dict) else {}
         raise UpstreamStreamRefusal(
-            502,
-            (("Content-Type", "application/json"),),
-            json.dumps(obj).encode(),  # Preserve the canonical refusal-body contract.
-            error_code=error_code,
-            error_type=error_type,
+            502, (("Content-Type", "application/json"),), json.dumps(obj).encode(),
+            error_code=_str_field(err_map, "code"), error_type=_str_field(err_map, "type"),
         )
 
     @property
@@ -262,14 +259,16 @@ class RequestAttemptSink:
             self._drain_scan_tail()
         finally:
             self._forward_frames = False
-        if (
-            self.scope.flags.empty_result_detection_enabled
-            and not self.scope.content_committed
-            and self.scope.replay_safe
-            and self.scope.result() is BridgeResult.EMPTY_RESULT
-        ):
+        if not self.scope.content_committed and should_suppress_empty_result(self):
+            return
+        if self.scope.flags.empty_result_detection_enabled and not self.scope.content_committed and self.scope.replay_safe and self.scope.result() is BridgeResult.EMPTY_RESULT:
             raise RetryFailure("empty_result")
-        self._flush()
+        try:
+            self._flush()
+        except Exception:
+            if is_latched_client_gone(self):
+                latch_client_gone(self)
+            raise
 
 
 def note_native_frame(handler: object, data: str) -> None:
@@ -281,10 +280,7 @@ def note_native_frame(handler: object, data: str) -> None:
 
 def native_result(handler: object, result: TurnResult) -> None:
     scope = cast(object, getattr(handler, "_request_retry_scope", None))
-    if (
-        not isinstance(scope, RequestRetryScope)
-        or not scope.flags.empty_result_detection_enabled
-    ):
+    if not isinstance(scope, RequestRetryScope) or not scope.flags.empty_result_detection_enabled:
         return
     if scope.content_committed or not scope.replay_safe:
         return

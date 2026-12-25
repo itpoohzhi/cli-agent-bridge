@@ -203,7 +203,7 @@ class TestRealAdapters(unittest.TestCase):
         self.assertIn("muse", ids)
         self.assertIn("neuralwatt", ids)
         routes = server.FLEET["models"]["claude-haiku-5-5"]["routing"]["routes"]
-        self.assertEqual({r["backend"]: r["priority"] for r in routes}["opencode-go-claude"], 15)
+        self.assertEqual({r["backend"]: r["priority"] for r in routes}["opencode-go-claude"], 10)
 
     def test_model_routing(self) -> None:
         reg = server.BACKENDS
