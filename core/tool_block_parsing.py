@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Final, cast
 
 from core.tool_json_repair import (
-    repair_invalid_json_escapes, repair_json_quotes_strict,
+    repair_invalid_json_escapes, repair_json_quotes_strict, repair_missing_closing_brace,
     repair_trailing_tool_noise, resolve_odd_quote_tool_close,
 )
 from core.tool_json_repair_policy import ToolJsonRepairPolicy, read_tool_json_repair_policy
@@ -136,7 +136,7 @@ def _try_fallbacks(
             if ok:
                 return True, parsed
     if json_repair_enabled:
-        repaired = repair_trailing_tool_noise(text)
+        repaired = repair_trailing_tool_noise(text) or repair_missing_closing_brace(text)
         if repaired is not None:
             return _try_loads(repaired)
         quoted = repair_json_quotes_strict(
