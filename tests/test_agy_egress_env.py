@@ -423,11 +423,12 @@ def test_strip_google_from_no_proxy_normalization() -> None:
         "ACCOUNTS.GOOGLE.:443,daily-cloudcode-pa.googleapis.com,a*b.corp"
     )
     assert strip_google_from_no_proxy(value) == (
-        "LOCALHOST:80,[::1]:8080,127.0.0.1:80,.Internal.Corp.:443"
+        "LOCALHOST:80,localhost.,[::1]:8080,::1,127.0.0.1:80,"
+        ".Internal.Corp.:443,internal.corp,127.0.0.1"
     )
     assert strip_google_from_no_proxy(
         "GEOROUTER.INTERNAL:80", extra_loopback=("georouter.internal",)
-    ) == "GEOROUTER.INTERNAL:80,localhost,127.0.0.1,::1"
+    ) == "GEOROUTER.INTERNAL:80,localhost,127.0.0.1,::1,georouter.internal"
 
 
 @pytest.mark.parametrize(
@@ -513,4 +514,59 @@ def test_resolve_agy_egress_contour_huge_integer_json(
             resolve_agy_egress_contour(_base_env(AGY_EGRESS_ENV_BIN=str(bin_path)))
     finally:
         sys.set_int_max_str_digits(previous_limit)
+
+
+@pytest.mark.parametrize(
+    ("value", "extra_loopback", "expected"),
+    [
+        (
+            "localhost googleapis.com",
+            (),
+            "localhost,127.0.0.1,::1",
+        ),
+        (
+            "internal.corp\tgoogle.com",
+            (),
+            "internal.corp,localhost,127.0.0.1,::1",
+        ),
+        (
+            "googleapis.com:,[::1]:,127.0.0.1:80,internal.corp:80,"
+            "internal.corp:443,*.*.googleapis.com,google.com.example.org",
+            (),
+            "[::1]:,127.0.0.1:80,internal.corp:80,internal.corp:443,"
+            "google.com.example.org,localhost,127.0.0.1,::1",
+        ),
+        (
+            "127.0.0.1:80",
+            ("127.0.0.1",),
+            "127.0.0.1:80,localhost,127.0.0.1,::1",
+        ),
+        (
+            "[::1]:8080",
+            (),
+            "[::1]:8080,localhost,127.0.0.1,::1",
+        ),
+        (
+            "internal.corp:80,internal.corp:443",
+            (),
+            "internal.corp:80,internal.corp:443,localhost,127.0.0.1,::1",
+        ),
+        (
+            "127.0.0.1:",
+            (),
+            "127.0.0.1:,localhost,127.0.0.1,::1",
+        ),
+        (
+            "INTERNAL.corp:80,internal.corp:80,internal.corp:443",
+            (),
+            "INTERNAL.corp:80,internal.corp:443,localhost,127.0.0.1,::1",
+        ),
+    ],
+)
+def test_strip_google_from_no_proxy_tokenization_and_port_scoped_deduplication(
+    value: str, extra_loopback: tuple[str, ...], expected: str
+) -> None:
+    from core.agy_egress_env import strip_google_from_no_proxy
+
+    assert strip_google_from_no_proxy(value, extra_loopback=extra_loopback) == expected
 

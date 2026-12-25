@@ -178,25 +178,32 @@ def resolve_agy_egress_contour(env: Mapping[str, str]) -> AgyEgressContour:
 
 def strip_google_from_no_proxy(value: str, *, extra_loopback: tuple[str, ...] = ()) -> str:
     """Удаляет Google-домены из NO_PROXY, чтобы трафик Antigravity шёл через выделенный контур."""
-    def normalize(item: str) -> str:
+    def normalize(item: str) -> tuple[str, str]:
         entry = item.strip().lower()
-        bracketed = re.fullmatch(r"\[([^\]]+)\](?::[0-9]+)?", entry)
+        port = ""
+        bracketed = re.fullmatch(r"\[([^\]]+)\](?::([0-9]*))?", entry)
         if bracketed is not None:
             entry = bracketed.group(1)
+            explicit_port = bracketed.group(2)
+            if explicit_port is not None:
+                port = explicit_port or ":"
         elif entry.count(":") == 1:
-            host, _, port = entry.rpartition(":")
-            if port.isdecimal():
+            host, _, explicit_port = entry.rpartition(":")
+            if not explicit_port or explicit_port.isdecimal():
                 entry = host
+                port = explicit_port or ":"
         entry = entry.rstrip(".")
-        if entry.startswith("*."):
+        while entry.startswith("*."):
             entry = entry[2:]
-        return entry.lstrip(".")
+        # An empty explicit port must not suppress a required bare loopback.
+        return entry.lstrip("."), port
 
     kept: list[str] = []
-    seen: set[str] = set()
-    for raw_item in value.split(","):
+    seen: set[tuple[str, str]] = set()
+    for raw_item in re.split(r"[,\s]+", value):
         item = raw_item.strip()
-        entry = normalize(item)
+        key = normalize(item)
+        entry, _ = key
         if not entry or "*" in entry:
             continue
         if any(
@@ -206,14 +213,16 @@ def strip_google_from_no_proxy(value: str, *, extra_loopback: tuple[str, ...] = 
             for domain in _GOOGLE_TARGET_DOMAINS
         ):
             continue
-        if entry not in seen:
+        if key not in seen:
             kept.append(item)
-            seen.add(entry)
-    for item in ("localhost", "127.0.0.1", "::1", *extra_loopback):
-        entry = normalize(item)
-        if entry and entry not in seen:
+            seen.add(key)
+    for raw_item in ("localhost", "127.0.0.1", "::1", *extra_loopback):
+        item = raw_item.strip()
+        key = normalize(item)
+        entry, _ = key
+        if entry and key not in seen:
             kept.append(item)
-            seen.add(entry)
+            seen.add(key)
     return ",".join(kept)
 
 
