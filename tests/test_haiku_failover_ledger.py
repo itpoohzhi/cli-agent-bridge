@@ -236,6 +236,33 @@ def test_permanent_respects_allow_failover(monkeypatch: pytest.MonkeyPatch, tmp_
             ["claude-p"], "TERMINAL", 1,
             id="case-d-403-last-route-terminal",
         ),
+        pytest.param(
+            ("opencode-go-claude", "claude-p"),
+            {
+                "opencode-go-claude": _json_refusal(402, "payment_required", "Payment required"),
+                "claude-p": None,
+            },
+            ["opencode-go-claude", "claude-p"], "PUBLISHED", 2,
+            id="case-e-402-quota-failover",
+        ),
+        pytest.param(
+            ("opencode-go-claude", "claude-p"),
+            {
+                "opencode-go-claude": _json_refusal(429, "rate_limit_error", "Rate limited"),
+                "claude-p": None,
+            },
+            ["opencode-go-claude", "claude-p"], "PUBLISHED", 2,
+            id="case-f-429-quota-failover",
+        ),
+        pytest.param(
+            ("opencode-go-claude", "claude-p"),
+            {
+                "opencode-go-claude": _json_refusal(503, "api_error", "Service unavailable"),
+                "claude-p": None,
+            },
+            ["opencode-go-claude", "claude-p"], "PUBLISHED", 2,
+            id="case-g-503-failover",
+        ),
     ],
 )
 def test_haiku_failover_end_to_end_ledger(
@@ -256,3 +283,4 @@ def test_haiku_failover_end_to_end_ledger(
     state, attempts = _read_operation_row(ledger_path)
     assert state == expected_state
     assert attempts == expected_attempts
+    assert not hasattr(route.handler, "_key_failover_check")

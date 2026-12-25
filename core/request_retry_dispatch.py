@@ -135,6 +135,7 @@ class _AttemptContext:
     policy: Any
     ports: Any
     route_count: int
+    key_failover_check: Any = None
 
 
 def _acquire_attempt_guard(ctx: _AttemptContext) -> tuple[float, CBAttemptGuard]:
@@ -195,7 +196,7 @@ def _execute_attempt(ctx: _AttemptContext) -> None:
     attempt.advance(AttemptPhase.CONNECTING)
     try:
         clear_handler_client_gone_latched(ctx.route.handler)
-        check = getattr(ctx.route.handler, "_key_failover_check", None)
+        check = ctx.key_failover_check
         with ledger_failover_check(
             (lambda err: bool(check(ctx.spec.backend, err)))
             if callable(check)
@@ -323,19 +324,16 @@ def run_request(
     runtime.record_final_failure = make_record_final_failure(route, by_backend, ports, route_count)
     token = _CURRENT.set(scope)
     route.handler._request_retry_scope = scope
-    route.handler._key_failover_check = _make_key_failover_check(
-        flags=flags,
-        scope=scope,
-        runtime=runtime,
-        route=route,
-        ports=ports,
-        order=order,
+    key_failover_check = _make_key_failover_check(
+        flags=flags, scope=scope, runtime=runtime, route=route, ports=ports, order=order
     )
     try:
         body = ports.prepare_post_body(route)
         runtime.run(
             order,
-            lambda b: _execute(route, by_backend[b], body, runtime, policy, ports, route_count),
+            lambda b: _execute(
+                route, by_backend[b], body, runtime, policy, ports, route_count, key_failover_check
+            ),
         )
     except (RouteRefusal, PreSendTransientError, AdapterPreSendError) as error:
         # После keepalive-флаша заголовки нельзя заменить.
@@ -345,7 +343,6 @@ def run_request(
             emit_route_failure(route, error, [], [], None)
     finally:
         route.handler._request_retry_scope = None
-        route.handler._key_failover_check = None
         _CURRENT.reset(token)
         finalize_routes_exit(route, reservation)
         ports.flush_terminal(route)
