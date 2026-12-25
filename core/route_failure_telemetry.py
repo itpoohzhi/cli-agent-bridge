@@ -28,7 +28,7 @@ _FAILURE_LEDGER: contextvars.ContextVar[set[tuple[int, int, int, str]] | None] =
     "_route_failure_ledger", default=None
 )
 
-ALLOWED_REFUSAL_STATUSES: frozenset[int] = frozenset({402, 408, 429, 502, 503, 504})
+ALLOWED_REFUSAL_STATUSES: frozenset[int] = frozenset({401, 402, 403, 408, 409, 429, 502, 503, 504})
 CLOSED_ERROR_TYPES: frozenset[str] = frozenset(
     {"all_routes_open", "RouteRefusal", "pool_exhausted", "route_unavailable"}
 )

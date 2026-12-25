@@ -243,23 +243,22 @@ def test_native_codex_models_still_follow_backend_flag(enabled: bool) -> None:
 
 
 def test_deepseek_canonical_owner_is_neuralwatt_not_local_go_fixture() -> None:
-    """Fleet contract: deepseek-v4.1-flash canonical owner is neuralwatt with reserve routes."""
+    """Fleet contract: after disabling neuralwatt*, deepseek-v4.1-flash owner is openkodo with opencode-go reserve."""
     data = root_fleet()
     catalog = build_catalog(data, ADAPTER_KINDS)
     model = catalog["models"][DEEPSEEK]
-    assert model["backend"] == "neuralwatt"
-    assert model["routing"]["legacy_backend"] == "neuralwatt"
-    assert model["routing"]["disabled_backend"] == "neuralwatt"
+    assert model["backend"] == "openkodo"
+    assert model["routing"]["legacy_backend"] == "openkodo"
+    assert model["routing"]["disabled_backend"] == "openkodo"
     routes = {route["backend"]: route["weight"] for route in model["routing"]["routes"]}
-    # deepseek-direct отключён в манифесте (enabled: false): компилятор маршрутов
-    # включает только enabled-провайдеров, поэтому резерв представлен opencode-go.
     assert routes == {
-        "neuralwatt": 100,
+        "openkodo": 100,
         "opencode-go": 0,
     }
     registry = AdapterRegistry.from_fleet(catalog, ADAPTER_KINDS, lambda: catalog)
     try:
-        assert registry.adapter_for_model(DEEPSEEK).id == "neuralwatt"
+        assert registry.adapter_for_model(DEEPSEEK).id == "openkodo"
+        assert registry.get("neuralwatt") is None
         assert DEEPSEEK in {m.id for m in registry.get("opencode-go").get_models()}
     finally:
         registry.shutdown()

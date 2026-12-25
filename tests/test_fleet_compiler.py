@@ -198,7 +198,7 @@ def test_compile_is_byte_deterministic() -> None:
     assert fc.canonical_json(first.sidecar) == fc.canonical_json(second.sidecar)
     standard = (json.dumps(first.fleet, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     assert render_fleet_json(first.fleet) == standard
-    assert len(standard.splitlines()) <= 3603  # 3603 после nanogpt (+3 модели, 2026-12-24); 3294 после gemini-helium (2026-12-18).
+    assert len(standard.splitlines()) <= 3645  # После PR #398 (origin/dev 5223bebb).
     assert len(render_fleet_json(first.sidecar).splitlines()) <= 1696  # 1696 после nanogpt (+3 модели, 2026-12-24); 1643 после opencode-go/glm-5.3 (2026-12-23).
 
 
@@ -583,7 +583,7 @@ def test_sidecar_shape() -> None:
     assert sidecar["models"]["claude-sonnet-5-5"]["family"] == "Anthropic"
     assert sidecar["models"]["muse-wonder-full-1.0"]["family"] == "Meta"
     assert sidecar["models"]["deepseek-v4.1-flash"]["provider"] == "openkodo"
-    assert sidecar["models"]["kimi-k3.1-pro"]["provider"] == "neuralwatt"
+    assert sidecar["models"]["kimi-k3.1-pro"]["provider"] == "dashscope-intl"
     assert sidecar["models"]["deepseek-v4.1-flash"]["family"] == "DeepSeek"
     assert all(entry["status"] == "quarantine" for entry in sidecar["models"].values())
     for provider in sidecar["providers"].values():

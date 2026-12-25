@@ -3,9 +3,18 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import Mock
+
+import pytest
 
 from adapters import ADAPTER_KINDS
+from core.backend_adapter import AdapterRegistry, build_catalog
 from core.fleet_compiler import compile_from_disk
+from core.http_post_context import PostRequestContext
+from core.http_post_routing import resolve_post_route
+from core.routing_weights_domain import WeightsOverrideDoc, apply_weight_overrides, build_catalog_routing_view
 from core.provider_manifest import load_manifests, providers_dir
 from core.transport_routing import route_order
 
@@ -16,12 +25,12 @@ def test_neuralwatt_standard_manifest_loaded_and_valid() -> None:
     loaded = load_manifests(providers_dir(), ADAPTER_KINDS)
     by_id = {m.provider_id: m for m in loaded.manifests}
     assert "neuralwatt" in by_id
-    assert "neuralwatt-flex" in by_id  # flex transport stays intact
+    assert "neuralwatt-flex" in by_id
     m = by_id["neuralwatt"]
     assert m.kind == "passthrough"
-    assert m.enabled is True
+    assert m.enabled is False
     assert m.priority == 5
-    assert m.routing.weight == 100
+    assert m.routing.weight == 0
     assert m.owned_by == "neuralwatt"
     assert m.limits.max_concurrent == 20
     assert m.limits.quota_group == "neuralwatt"
@@ -54,31 +63,30 @@ def test_openkodo_primary_and_opencode_go_neuralwatt_reserve_order() -> None:
     assert ds["context_window"] == 1000000
     assert ds["max_tokens"] == 65536
 
-    # deepseek-direct отключён в providers.d/deepseek-direct.yaml (enabled: false, Wave B3).
-    # Директива владельца 21.12.2026: openkodo primary (upstream 1214), opencode-go первый резерв, neuralwatt weight 0.
+    # Директива владельца 26.12.2026: neuralwatt/flex/speed отключены (enabled: false, weight: 0).
+    assert backend["enabled"] is False
+    assert fleet["backends"]["neuralwatt-flex"]["enabled"] is False
+    assert fleet["backends"]["neuralwatt-speed"]["enabled"] is False
     routes = {r["backend"]: (r["weight"], r["priority"]) for r in ds["routing"]["routes"]}
     assert routes == {
         "openkodo": (100, 3),
         "opencode-go": (0, 4),
-        "neuralwatt": (0, 5),
     }
     for i in range(100):
         order = list(route_order("deepseek-v4.1-flash", ds, f"seed-{i}"))
-        assert order == ["openkodo", "opencode-go", "neuralwatt"]
+        assert order == ["openkodo", "opencode-go"]
 
-    # Новые модели NeuralWatt Standard и Flex
-    assert models_by_id["glm-5.3"]["backend"] == "neuralwatt"
+    # Модели только на NeuralWatt Standard/Flex остаются в raw fleet.json с отключённым backend.
+    for mid in ("glm-5.3", "glm-5.3-flash"):
+        assert models_by_id[mid]["backend"] == "neuralwatt"
+        assert fleet["backends"][models_by_id[mid]["backend"]]["enabled"] is False
     assert models_by_id["glm-5.3"]["efforts"] == ["low", "high", "max"]
     assert models_by_id["glm-5.3"]["default_effort"] == "max"
     assert models_by_id["glm-5.3"].get("input", ["text"]) == ["text"]
-    assert fleet["aliases"]["glm-5.3-max"]["backend_id"] == "glm-5.3"
-    assert fleet["aliases"]["glm-5.3-max"]["backend"] == "neuralwatt"
-    assert fleet["aliases"]["glm-5.3-max"]["effort"] == "max"
-    assert models_by_id["glm-5.3-flash"]["backend"] == "neuralwatt"
-    assert models_by_id["kimi-k3.1-pro-flex"]["backend"] == "neuralwatt-flex"
-    assert models_by_id["deepseek-v4.1-flash-flex"]["backend"] == "neuralwatt-flex"
-    assert models_by_id["glm-5.3-flex"]["backend"] == "neuralwatt-flex"
-    assert models_by_id["mimo-v2.6-pro-flex"]["backend"] == "neuralwatt-flex"
+    assert fleet["aliases"]["glm-5.3-max"] == {"backend_id": "glm-5.3", "backend": "neuralwatt", "effort": "max"}
+    for mid in ("kimi-k3.1-pro-flex", "deepseek-v4.1-flash-flex", "glm-5.3-flex", "mimo-v2.6-pro-flex"):
+        assert models_by_id[mid]["backend"] == "neuralwatt-flex"
+        assert fleet["backends"][models_by_id[mid]["backend"]]["enabled"] is False
 
 
 def test_compile_from_disk_accepts_neuralwatt_and_flex_together() -> None:
@@ -219,3 +227,78 @@ def test_fleet_max_tokens_cache_does_not_poison_on_parse_error(tmp_path: Path, m
     assert server._fleet_max_tokens_map() == {}
     assert server._FLEET_MAX_TOKENS_CACHE == (None, {})
     assert server._model_max_output_tokens({}, "deepseek-v4.1-flash") == server.MAX_OUTPUT_TOKENS
+
+
+@pytest.fixture
+def runtime_catalog(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    import server
+    monkeypatch.setattr(server, "EFFORT_ALIAS_ENABLED", True)
+    monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(tmp_path / "absent.json"))
+    monkeypatch.setenv("BRIDGE_ROUTING_ZERO_WEIGHT_OVERRIDE_EXCLUDE", "true")
+    fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
+    disabled = {"neuralwatt", "neuralwatt-flex", "neuralwatt-speed"}
+    doc = WeightsOverrideDoc(providers={p: 0 for p in fleet["backends"] if p in disabled or p.startswith("dashscope-intl")})
+    lock = json.loads((ROOT / "catalog.lock.json").read_text(encoding="utf-8"))
+    view = build_catalog_routing_view(fleet, doc, lock)
+    for bid, cfg in fleet["backends"].items():
+        if cfg.get("enabled", True):
+            assert bid not in disabled and "/neuralwatt" not in str(cfg.get("base_url", ""))
+            assert "api.neuralwatt.com" not in str(cfg.get("base_url", ""))
+    assert all(view["providers"][bid]["enabled"] is False for bid in disabled)
+    assert "kimi-k3.1-pro-max" not in fleet["aliases"]
+    catalog = build_catalog(fleet, ADAPTER_KINDS)
+    for mid, model in catalog["models"].items():
+        if "routing" in model:
+            model["routing"] = apply_weight_overrides(mid, model["routing"], doc)
+    registry = AdapterRegistry.from_fleet(catalog, ADAPTER_KINDS, lambda: catalog)
+    host = SimpleNamespace(FLEET=catalog, BACKENDS=registry, PROVIDER_SCOPES={}, INTERNAL_MODEL_IDS=set(),
+        _auth_ok=lambda _h: True, _MODEL_NOTES_FILTER=SimpleNamespace(is_blocked=lambda _m: False),
+        _PENALTY_TRACKER=SimpleNamespace(get_model_status=lambda _m: {"is_penalized": False}),
+        flag_enabled=lambda name: name == "BRIDGE_TRANSPORT_ROUTING_ENABLED",
+        _resolve_model_alias=server._resolve_model_alias, clamp_effort_downward=server.clamp_effort_downward,
+        describe_clamp=server.describe_clamp, _LOG_EFFORT_MAX=server._LOG_EFFORT_MAX, _log=Mock())
+    try:
+        assert {a.id for a in registry.adapters()}.isdisjoint(disabled)
+        yield host, view
+    finally:
+        registry.shutdown()
+
+
+@pytest.mark.parametrize("model_id,suffix,expected", [
+    ("glm-5.3", None, None), ("glm-5.3", "max", None),
+    ("glm-5.3-flash", None, None), ("glm-5.3-flash", "high", None),
+    ("deepseek-v4.1-flash-flex", None, None), ("deepseek-v4.1-flash-flex", "high", None),
+    ("glm-5.3-flex", None, None), ("glm-5.3-flex", "high", None),
+    ("kimi-k3.1-pro-flex", None, None), ("kimi-k3.1-pro-flex", "high", None),
+    ("mimo-v2.6-pro-flex", None, None), ("mimo-v2.6-pro-flex", "high", None),
+    ("deepseek-v4.1-flash", None, ["openkodo", "opencode-go"]), ("deepseek-v4.1-flash", "max", ["openkodo", "opencode-go"]),
+    ("deepseek-v4.1-flash-speed", None, ["opencode-go"]), ("deepseek-v4.1-flash-speed", "high", ["opencode-go"]),
+    ("kimi-k3.1-pro", None, []), ("kimi-k3.1-pro", "high", []), ("kimi-k3.1-pro", "max", []),
+])
+def test_runtime_neuralwatt_alias_routes(runtime_catalog, model_id: str, suffix: str | None, expected) -> None:
+    host, view = runtime_catalog
+    requested = f"{model_id}-{suffix}" if suffix else model_id
+    handler = SimpleNamespace(path="/v1/chat/completions", headers={}, _reject=Mock(), _send=Mock(), _telemetry_meta=Mock())
+    context = PostRequestContext(cast(Any, handler), cast(Any, host))
+    context.prepare_route(b"{}", {"model": requested})
+    route = resolve_post_route(context)
+    if expected is None:
+        assert route is None, requested
+        handler._reject.assert_called_once()
+        assert handler._reject.call_args.args[:2] == (404, "model_not_found")
+        assert view["models"][model_id]["category"] == "disabled_only"
+        assert host.BACKENDS.adapter_for_model(model_id) is None
+        return
+    assert route is not None and route.model_id == model_id
+    assert route.alias_effort == suffix
+    assert not route.model["backend"].startswith("neuralwatt")
+    assert host.BACKENDS.adapter_for_model(model_id).id == route.model["backend"]
+    if model_id == "kimi-k3.1-pro" and suffix == "max":
+        assert route.model["backend"] == "dashscope-intl"
+        assert host.clamp_effort_downward(
+            suffix, route.model["efforts"], route.model.get("default_effort", "medium")
+        ) == ("xhigh", True)
+    for seed in range(10):
+        assert list(route_order(route.model_id, route.model, f"seed-{seed}")) == expected
+    handler._reject.assert_not_called()
+    handler._send.assert_not_called()
