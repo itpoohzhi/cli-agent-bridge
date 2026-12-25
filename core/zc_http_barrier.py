@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from core.session_plane.capabilities import (
-    clean_home_stdio_requires_flag,
+    clean_home_stdio_flag_mode,
     clean_home_stdio_zc_kinds,
 )
 from core.subbridge_zero_canon import is_zero_canon_profile
@@ -47,9 +47,12 @@ def _allows_clean_home_without_codex_proof(backend: str | None, out: Mapping[str
     kind = str(out.get("backend_kind") or "").strip().lower()
     if kind not in clean_home_stdio_zc_kinds(norm):
         return False
-    if clean_home_stdio_requires_flag(norm):
+    mode = clean_home_stdio_flag_mode(norm)
+    if mode == "require_true":
         return out.get("zero_canon_clean_home") is True
-    return out.get("zero_canon_clean_home") is not False
+    if mode == "reject_false":
+        return out.get("zero_canon_clean_home") is not False
+    return True
 
 
 def _prevalidate(handler: Any, out: Mapping[str, Any]) -> Any:

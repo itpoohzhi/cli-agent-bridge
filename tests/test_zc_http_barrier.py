@@ -179,6 +179,27 @@ def test_zc_broken_pipe_during_200_commit_propagates():
     assert h.wfile.getvalue() == b""
 
 
+@pytest.mark.parametrize(
+    ("backend", "clean_home", "expected_ok"),
+    [
+        ("muse", None, True),
+        ("muse", False, True),
+        ("muse", True, True),
+        ("claude-p", None, True),
+        ("claude-p", False, True),
+        ("claude-p", True, True),
+        ("qoder-acp", None, True),
+        ("qoder-acp", False, False),
+        ("qoder-acp", True, True),
+    ],
+)
+def test_zc_clean_home_flag_matrix(backend: str, clean_home: object, expected_ok: bool) -> None:
+    from core.zc_http_barrier import _allows_clean_home_without_codex_proof
+
+    out = {"backend_kind": "stdio_resident", "zero_canon_clean_home": clean_home}
+    assert _allows_clean_home_without_codex_proof(backend, out) is expected_ok
+
+
 @pytest.mark.parametrize("backend", ["muse", "claude-p", "qoder-acp"])
 def test_zc_non_codex_backend_allows_200_without_codex_proof(backend):
     h = FakeHandler(profile="Zero-Canon", proof=None)

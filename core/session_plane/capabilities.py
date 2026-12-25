@@ -8,6 +8,7 @@ from typing import Literal
 
 TransportClass = Literal["stdio_resident", "local_sub_bridge", "http_passthrough"]
 ZeroCanonAttestation = Literal["none", "codex_v2_proof", "clean_home_stdio"]
+CleanHomeFlagMode = Literal["ignore", "reject_false", "require_true"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,7 +28,7 @@ class DriverCapabilities:
     zero_canon_attestation: ZeroCanonAttestation = "none"
     backend_ids: tuple[str, ...] = ()
     nonstream_zc_kinds: tuple[str, ...] = ()
-    require_clean_home_flag: bool = False
+    clean_home_flag_mode: CleanHomeFlagMode = "ignore"
 
     def __post_init__(self) -> None:
         if self.max_wait_queue <= 0 and self.max_slots > 0:
@@ -107,15 +108,18 @@ DEFAULT_CAPABILITIES: Mapping[str, DriverCapabilities] = {
         slots=20,
         backends=("opencode-resident",),
     ),
-    "qoder-acp": _caps(
-        "qoder",
-        "qoder-acp",
-        "stdio_resident",
-        warm=True,
-        reset=True,
-        slots=20,
-        zc="clean_home_stdio",
-        backends=("qoder-acp",),
+    "qoder-acp": replace(
+        _caps(
+            "qoder",
+            "qoder-acp",
+            "stdio_resident",
+            warm=True,
+            reset=True,
+            slots=20,
+            zc="clean_home_stdio",
+            backends=("qoder-acp",),
+        ),
+        clean_home_flag_mode="reject_false",
     ),
     "agy-stream-json": replace(
         _caps(
@@ -129,7 +133,7 @@ DEFAULT_CAPABILITIES: Mapping[str, DriverCapabilities] = {
             backends=("agy",),
         ),
         nonstream_zc_kinds=("stdio_resident", "agy"),
-        require_clean_home_flag=True,
+        clean_home_flag_mode="require_true",
     ),
     "agy-bridge": _caps("agy", "agy-bridge", "local_sub_bridge", warm=True, reset=True, slots=16),
     "opencode-zen": _caps(
@@ -191,14 +195,19 @@ def clean_home_stdio_zc_kinds(
     return frozenset()
 
 
-def clean_home_stdio_requires_flag(
+def clean_home_stdio_flag_mode(
     backend: str,
     registry: Mapping[str, DriverCapabilities] | None = None,
-) -> bool:
-    """Требует явный True, если это предписывает clean-home драйвер бэкенда."""
+) -> CleanHomeFlagMode:
+    """Возвращает самый строгий режим флага среди clean-home драйверов бэкенда."""
     table = DEFAULT_CAPABILITIES if registry is None else registry
-    return any(
-        caps.require_clean_home_flag
+    modes = {
+        caps.clean_home_flag_mode
         for caps in table.values()
         if caps.zero_canon_attestation == "clean_home_stdio" and backend in caps.backend_ids
-    )
+    }
+    if "require_true" in modes:
+        return "require_true"
+    if "reject_false" in modes:
+        return "reject_false"
+    return "ignore"
