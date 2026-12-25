@@ -942,20 +942,20 @@
         503
       ],
       "failover_error_types": [
-        "permission_error",
         "authentication_error",
         "credit_exhausted",
         "payment_required",
         "rate_limit_error"
       ],
       "failover_message_markers": [
-        "credit",
-        "subscription",
+        "workspace access denied",
+        "credit exhausted",
+        "insufficient credit",
+        "subscription required",
         "usage limit",
         "go usage",
-        "payment",
-        "workspace",
-        "credential"
+        "payment required",
+        "invalid api key"
       ],
       "failover_pool": "opencode-go",
       "failover_pool_label": "OpenCode Go",

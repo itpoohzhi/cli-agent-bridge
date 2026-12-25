@@ -9,8 +9,8 @@ priority: 10
 routing: {weight: 100}
 failover:
   statuses: [401, 402, 403, 429, 503]
-  error_types: [permission_error, authentication_error, credit_exhausted, payment_required, rate_limit_error]
-  message_markers: [credit, subscription, 'usage limit', 'go usage', payment, workspace, credential]
+  error_types: [authentication_error, credit_exhausted, payment_required, rate_limit_error]
+  message_markers: ['workspace access denied', 'credit exhausted', 'insufficient credit', 'subscription required', 'usage limit', 'go usage', 'payment required', 'invalid api key']
   pool: opencode-go
   pool_label: 'OpenCode Go'
   quota_failover_opt_in: true
