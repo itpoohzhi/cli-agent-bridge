@@ -18,6 +18,7 @@ from typing import Any
 from core.backend_adapter import TurnResult
 from core.operation_ledger import durable_retry_ledger_enabled
 from core.malformed_tool_policy import build_downstream_retry_headers
+from core.passthrough_client_gone import classify_passthrough_client_gone
 from core.request_retry_budget import PublicationReservation, PublicationSink, current_ledger_reservation
 from core.quarantine_outcome import QuarantineOutcome, apply_outcome, penalty_filter, terminal_outcome
 from core.refusal_policy import quarantine_refusal_view, quarantine_sink_view
@@ -30,9 +31,7 @@ _SSE_DONE = b"[DONE]"
 # Заголовки, которые нельзя пересылать upstream при hub-авторизации без собственного ключа.
 _HUB_AUTH_HEADERS = frozenset({"authorization", "x-api-key", "x-turn-owner-token"})
 # Исход -> (state, rc) для TurnResult; всё неизвестное — отказ backend.
-_OUTCOME_STATES: Mapping[str, tuple[str, int]] = MappingProxyType(
-    {"completed": ("done", 0), "client_gone": ("client_gone", 1), "timeout": ("timeout", 1)}
-)
+_OUTCOME_STATES: Mapping[str, tuple[str, int]] = MappingProxyType({"completed": ("done", 0), "client_gone": ("client_gone", 1), "timeout": ("timeout", 1)})
 
 
 def passthrough_headers(handler: Any, host: Any, call: Any) -> dict[str, str]:
@@ -116,8 +115,9 @@ def record_outcome(handler: Any, host: Any, sink: Any, model_id: str, origin: tu
     sink.status = error.status_code if error is not None else sink.status
     model_id, error_type = _canonical_model_and_err(host, sink, model_id)
     discard = host._passthrough_discard_reason(sink.status, error_type)
-    if sink._client_gone_flag or discard:
-        reason = "client_disconnected" if sink._client_gone_flag else discard
+    gone = classify_passthrough_client_gone(sink)
+    if gone.is_gone or discard:
+        reason = gone.reason if gone.is_gone else discard
         lease.record_discard(reason)
         _release_probe(handler, host, model_id, transport, reason)
         return
@@ -239,7 +239,7 @@ def register_turn(handler: Any, host: Any, client_id: str, live_id: str, model_i
 
 def turn_outcome(sink: Any) -> str:
     """Исход хода для терминального снапшота: client_gone / completed / error."""
-    if sink._client_gone_flag:
+    if classify_passthrough_client_gone(sink).is_gone:
         return "client_gone"
     return "completed" if 200 <= sink.status < 300 and not sink.error_type() else "error"
 

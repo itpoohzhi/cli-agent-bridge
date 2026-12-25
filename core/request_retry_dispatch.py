@@ -9,6 +9,7 @@ from typing import Any
 
 from core.backend_adapter import PreSendTransientError as AdapterPreSendError
 from core.log_redaction import redact_log_text
+from core.passthrough_client_gone import clear_handler_client_gone_latched, client_gone_terminal_enabled, is_handler_client_gone_latched
 from core.refusal_error_view import MAX_REFUSAL_ERROR_WIRE_BYTES, extract_refusal_error_view
 from core.request_retry_orchestrator import RequestRetryOrchestrator
 from core.request_retry_scope import RequestRetryFlags, RequestRetryScope, _CURRENT
@@ -26,13 +27,7 @@ from core.routing_contract import PreSendTransientError, RouteSpec
 from core.stream_framing import format_stream_error_sse
 
 
-def run_routes_if_enabled(
-    route: Any,
-    routes: Sequence[RouteSpec],
-    seed: str,
-    policy: Any,
-    ports: Any,
-) -> bool:
+def run_routes_if_enabled(route: Any, routes: Sequence[RouteSpec], seed: str, policy: Any, ports: Any) -> bool:
     if not RequestRetryFlags.read().request_retry_orchestrator_enabled:
         return False
     from core.routing_contract import ROUTING_ALGORITHM
@@ -130,8 +125,6 @@ def _key_failover(ports: Any, route: Any, source: str, target: str, error: BaseE
     return source != target
 
 
-
-
 @dataclass(frozen=True)
 class _AttemptContext:
     route: Any
@@ -163,6 +156,8 @@ def _acquire_attempt_guard(ctx: _AttemptContext) -> tuple[float, CBAttemptGuard]
 
 
 def _record_attempt_error(ctx: _AttemptContext, guard: CBAttemptGuard, error: BaseException) -> None:
+    if client_gone_terminal_enabled() and is_handler_client_gone_latched(ctx.route.handler):
+        return
     defer = ctx.runtime.should_defer_failure(error)
     ctx.runtime.deferred_error = error if defer else None
     if not defer:
@@ -198,8 +193,10 @@ def _execute_attempt(ctx: _AttemptContext) -> None:
     attempt = RouteAttempt(budget, now + budget, time.monotonic)
     attempt.advance(AttemptPhase.CONNECTING)
     try:
+        clear_handler_client_gone_latched(ctx.route.handler)
         ctx.ports._attempt(ctx.route, ctx.spec, ctx.body, attempt)
-        guard.succeed(time.monotonic())
+        if not (client_gone_terminal_enabled() and is_handler_client_gone_latched(ctx.route.handler)):
+            guard.succeed(time.monotonic())
     except BaseException as error:
         _record_attempt_error(ctx, guard, error)
         raise
