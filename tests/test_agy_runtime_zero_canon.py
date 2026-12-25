@@ -145,6 +145,7 @@ def _sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(source_home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(source_home / ".config"))
     monkeypatch.delenv("AGY_EGRESS_ENV_BIN", raising=False)
+    monkeypatch.delenv("AGY_REAL_HOME", raising=False)
     monkeypatch.setattr(os, "kill", _ignore)
     monkeypatch.setattr(os, "killpg", _ignore)
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import re
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -15,11 +17,16 @@ DEFAULT_NO_PROXY: Final[str] = "localhost,127.0.0.1,::1"
 EGRESS_ENV_BIN_ENV: Final[str] = "AGY_EGRESS_ENV_BIN"
 
 _PROXY_KEYS: Final[tuple[str, ...]] = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
-_GOOGLE_NO_PROXY_MARKERS: Final[tuple[str, ...]] = (
+_GOOGLE_TARGET_DOMAINS: Final[tuple[str, ...]] = (
     "googleapis.com",
     "google.com",
     "antigravity.google",
     "accounts.google",
+    "daily-cloudcode-pa.googleapis.com",
+)
+_HOST_LABEL_RE: Final[re.Pattern[str]] = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
 )
 
 
@@ -58,14 +65,14 @@ def _run_resolver(bin_path: Path, env: Mapping[str, str]) -> object:
             timeout=5,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
         raise AgyEgressUnavailableError(f"не удалось запустить {bin_path}: {exc}") from exc
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
         raise AgyEgressUnavailableError(f"резолвер egress вернул код {proc.returncode}: {detail}")
     try:
         return cast(object, json.loads(proc.stdout))
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, ValueError) as exc:
         raise AgyEgressUnavailableError(f"резолвер egress вернул некорректный JSON: {exc}") from exc
 
 
@@ -78,7 +85,19 @@ def _require_host(data: Mapping[str, object], key: str) -> str:
     value = data.get(key)
     if not isinstance(value, str) or not value.strip():
         raise AgyEgressUnavailableError(f"некорректный {key}: ожидается непустая строка")
-    return value.strip()
+    host = value
+    if any(char.isspace() or char in "/@?#[]" for char in host):
+        raise AgyEgressUnavailableError(f"некорректный {key}: {host!r}")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError as exc:
+        if len(host) > 253 or _HOST_LABEL_RE.fullmatch(host) is None:
+            raise AgyEgressUnavailableError(f"некорректный {key}: {host!r}") from exc
+    return host
+
+
+def _format_host_for_url(host: str) -> str:
+    return f"[{host}]" if ":" in host else host
 
 
 def _require_port(data: Mapping[str, object], key: str) -> int:
@@ -92,22 +111,31 @@ def _require_port(data: Mapping[str, object], key: str) -> int:
     return value
 
 
-def _require_proxy_url(data: Mapping[str, object]) -> str:
+def _require_proxy_url(
+    data: Mapping[str, object], *, front_host: str, front_port: int
+) -> str:
     value = data.get("proxy_url")
     if not isinstance(value, str) or not value.strip():
         raise AgyEgressUnavailableError("некорректный proxy_url: ожидается непустая строка")
     proxy_url = value.strip()
     if not proxy_url.startswith(("http://", "https://")):
         raise AgyEgressUnavailableError(f"некорректный proxy_url: {proxy_url!r}")
-    parsed = urlparse(proxy_url)
-    if not parsed.hostname:
-        raise AgyEgressUnavailableError(f"некорректный proxy_url: {proxy_url!r}")
     try:
+        parsed = urlparse(proxy_url)
+        hostname = parsed.hostname
         port = parsed.port
+        username = parsed.username
+        password = parsed.password
     except ValueError as exc:
-        raise AgyEgressUnavailableError(f"некорректный порт в proxy_url: {proxy_url!r}") from exc
-    if port is not None and port in LEGACY_LEASED_PORTS:
+        raise AgyEgressUnavailableError(f"некорректный proxy_url: {proxy_url!r}") from exc
+    if not hostname or username is not None or password is not None:
+        raise AgyEgressUnavailableError(f"некорректный proxy_url: {proxy_url!r}")
+    if port is None or not 1 <= port <= 65535:
+        raise AgyEgressUnavailableError(f"некорректный порт в proxy_url: {proxy_url!r}")
+    if port in LEGACY_LEASED_PORTS:
         raise AgyEgressUnavailableError(f"proxy_url указывает на legacy-арендованный порт {port}")
+    if port != front_port or hostname.lower() != front_host.lower():
+        raise AgyEgressUnavailableError(f"proxy_url не соответствует front: {proxy_url!r}")
     return proxy_url
 
 
@@ -124,29 +152,69 @@ def resolve_agy_egress_contour(env: Mapping[str, str]) -> AgyEgressContour:
     front_port = _require_port(data, "front_port")
     georouter_host = _require_host(data, "georouter_host")
     georouter_port = _require_port(data, "georouter_port")
-    proxy_url = _require_proxy_url(data)
+    proxy_url = _require_proxy_url(data, front_host=front_host, front_port=front_port)
+    cloud_code_url = f"http://{_format_host_for_url(georouter_host)}:{georouter_port}/cloudcode"
+    try:
+        parsed = urlparse(cloud_code_url)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise AgyEgressUnavailableError(f"некорректный CLOUD_CODE_URL: {cloud_code_url!r}") from exc
+    if (
+        hostname != georouter_host.lower()
+        or port != georouter_port
+        or port in LEGACY_LEASED_PORTS
+    ):
+        raise AgyEgressUnavailableError(f"некорректный CLOUD_CODE_URL: {cloud_code_url!r}")
     return AgyEgressContour(
         front_host=front_host,
         front_port=front_port,
         georouter_host=georouter_host,
         georouter_port=georouter_port,
         proxy_url=proxy_url,
-        cloud_code_url=f"http://{georouter_host}:{georouter_port}/cloudcode",
+        cloud_code_url=cloud_code_url,
     )
 
 
-def strip_google_from_no_proxy(value: str) -> str:
+def strip_google_from_no_proxy(value: str, *, extra_loopback: tuple[str, ...] = ()) -> str:
     """Удаляет Google-домены из NO_PROXY, чтобы трафик Antigravity шёл через выделенный контур."""
+    def normalize(item: str) -> str:
+        entry = item.strip().lower()
+        bracketed = re.fullmatch(r"\[([^\]]+)\](?::[0-9]+)?", entry)
+        if bracketed is not None:
+            entry = bracketed.group(1)
+        elif entry.count(":") == 1:
+            host, _, port = entry.rpartition(":")
+            if port.isdecimal():
+                entry = host
+        entry = entry.rstrip(".")
+        if entry.startswith("*."):
+            entry = entry[2:]
+        return entry.lstrip(".")
+
     kept: list[str] = []
+    seen: set[str] = set()
     for raw_item in value.split(","):
         item = raw_item.strip()
-        if not item:
+        entry = normalize(item)
+        if not entry or "*" in entry:
             continue
-        lowered = item.lower()
-        if any(marker in lowered for marker in _GOOGLE_NO_PROXY_MARKERS):
+        if any(
+            entry == domain
+            or entry.endswith("." + domain)
+            or domain.endswith("." + entry)
+            for domain in _GOOGLE_TARGET_DOMAINS
+        ):
             continue
-        kept.append(item)
-    return ",".join(kept) if kept else DEFAULT_NO_PROXY
+        if entry not in seen:
+            kept.append(item)
+            seen.add(entry)
+    for item in ("localhost", "127.0.0.1", "::1", *extra_loopback):
+        entry = normalize(item)
+        if entry and entry not in seen:
+            kept.append(item)
+            seen.add(entry)
+    return ",".join(kept)
 
 
 def apply_agy_egress_env(
@@ -163,7 +231,8 @@ def apply_agy_egress_env(
     out.pop("ALL_PROXY", None)
     out.pop("all_proxy", None)
     no_proxy = strip_google_from_no_proxy(
-        out.get("NO_PROXY") or out.get("no_proxy") or DEFAULT_NO_PROXY
+        out.get("NO_PROXY") or out.get("no_proxy") or DEFAULT_NO_PROXY,
+        extra_loopback=(contour.georouter_host,),
     )
     out["NO_PROXY"] = no_proxy
     out["no_proxy"] = no_proxy

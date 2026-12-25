@@ -75,7 +75,7 @@ def _write_resolver_at(path: Path, payload: object | str) -> Path:
 
 def test_strip_google_from_no_proxy() -> None:
     value = "localhost, .googleapis.com, 127.0.0.1, google.com, .ru, antigravity.google, accounts.google"
-    assert strip_google_from_no_proxy(value) == "localhost,127.0.0.1,.ru"
+    assert strip_google_from_no_proxy(value) == "localhost,127.0.0.1,.ru,::1"
     assert strip_google_from_no_proxy("google.com, .googleapis.com") == DEFAULT_NO_PROXY
 
 
@@ -170,10 +170,14 @@ def test_source_env_overrides_ephemeral_home(tmp_path: Path) -> None:
     assert out["HTTP_PROXY"] == "http://127.0.0.1:20920"
 
 
-def test_agy_stream_json_driver_build_env(tmp_path: Path) -> None:
+def test_agy_stream_json_driver_build_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     bin_path = _write_resolver(tmp_path, _valid_payload())
+    monkeypatch.setenv("AGY_EGRESS_ENV_BIN", str(bin_path))
     base = _base_env(
-        AGY_EGRESS_ENV_BIN=str(bin_path),
+        AGY_EGRESS_ENV_BIN="/nonexistent/hijack",
+        HOME="/nonexistent/home",
         HTTP_PROXY="http://127.0.0.1:10820",
         ALL_PROXY="socks5://127.0.0.1:1080",
         NO_PROXY="localhost,googleapis.com,.ru",
@@ -182,7 +186,7 @@ def test_agy_stream_json_driver_build_env(tmp_path: Path) -> None:
     out = driver.build_env(base, turn_sandbox=None)
     assert out["HTTP_PROXY"] == "http://127.0.0.1:20920"
     assert "ALL_PROXY" not in out
-    assert out["NO_PROXY"] == "localhost,.ru"
+    assert out["NO_PROXY"] == "localhost,.ru,127.0.0.1,::1"
 
 
 class _FakeIso:
@@ -396,3 +400,117 @@ def test_agy_runtime_execute_turn_passes_egress_env(
     assert recorded["env"]["HTTP_PROXY"] == "http://127.0.0.1:20920"
     assert recorded["env"]["HTTPS_PROXY"] == "http://127.0.0.1:20920"
     assert recorded["env"]["CLOUD_CODE_URL"] == "http://127.0.0.1:20921/cloudcode"
+
+
+@pytest.mark.parametrize("value", ["*", "localhost,*", ".com", "com", ".google"])
+def test_strip_google_from_no_proxy_broad_entries(value: str) -> None:
+    assert strip_google_from_no_proxy(value) == DEFAULT_NO_PROXY
+
+
+def test_strip_google_from_no_proxy_domain_boundaries() -> None:
+    assert strip_google_from_no_proxy("google.com.example.org") == (
+        "google.com.example.org,localhost,127.0.0.1,::1"
+    )
+    assert strip_google_from_no_proxy(
+        "internal.corp", extra_loopback=("georouter.internal",)
+    ) == "internal.corp,localhost,127.0.0.1,::1,georouter.internal"
+
+
+def test_strip_google_from_no_proxy_normalization() -> None:
+    value = (
+        "LOCALHOST:80,localhost.,[::1]:8080,::1,127.0.0.1:80,"
+        ".Internal.Corp.:443,internal.corp,*.googleapis.com:443,"
+        "ACCOUNTS.GOOGLE.:443,daily-cloudcode-pa.googleapis.com,a*b.corp"
+    )
+    assert strip_google_from_no_proxy(value) == (
+        "LOCALHOST:80,[::1]:8080,127.0.0.1:80,.Internal.Corp.:443"
+    )
+    assert strip_google_from_no_proxy(
+        "GEOROUTER.INTERNAL:80", extra_loopback=("georouter.internal",)
+    ) == "GEOROUTER.INTERNAL:80,localhost,127.0.0.1,::1"
+
+
+@pytest.mark.parametrize(
+    "proxy_url",
+    [
+        "http://127.0.0.1",
+        "http://127.0.0.1:20922",
+        "http://other-host:20920",
+        "http://127.0.0.1:0",
+        "http://u:p@127.0.0.1:20920",
+        "http://[",
+    ],
+)
+def test_resolve_agy_egress_contour_rejects_invalid_proxy_url(
+    tmp_path: Path, proxy_url: str
+) -> None:
+    payload = _valid_payload()
+    payload["proxy_url"] = proxy_url
+    bin_path = _write_resolver(tmp_path, payload)
+    with pytest.raises(AgyEgressUnavailableError):
+        resolve_agy_egress_contour(_base_env(AGY_EGRESS_ENV_BIN=str(bin_path)))
+
+
+@pytest.mark.parametrize(
+    "georouter_host",
+    [
+        "127.0.0.1:10820/",
+        "user@127.0.0.1",
+        "127.0.0.1?x=1",
+        "127.0.0.1#f",
+        "bad host",
+        "-invalid.example",
+        "invalid-.example",
+    ],
+)
+def test_resolve_agy_egress_contour_rejects_invalid_georouter_host(
+    tmp_path: Path, georouter_host: str
+) -> None:
+    payload = _valid_payload()
+    payload["georouter_host"] = georouter_host
+    bin_path = _write_resolver(tmp_path, payload)
+    with pytest.raises(AgyEgressUnavailableError):
+        resolve_agy_egress_contour(_base_env(AGY_EGRESS_ENV_BIN=str(bin_path)))
+
+
+def test_resolve_agy_egress_contour_ipv6_georouter(tmp_path: Path) -> None:
+    payload = _valid_payload()
+    payload["georouter_host"] = "::1"
+    bin_path = _write_resolver(tmp_path, payload)
+    contour = resolve_agy_egress_contour(_base_env(AGY_EGRESS_ENV_BIN=str(bin_path)))
+    assert contour.cloud_code_url == "http://[::1]:20921/cloudcode"
+
+
+def test_resolve_agy_egress_contour_invalid_utf8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def invalid_utf8(*_args: object, **_kwargs: object) -> None:
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    bin_path = _write_resolver(tmp_path, _valid_payload())
+    monkeypatch.setattr("core.agy_egress_env.subprocess.run", invalid_utf8)
+    with pytest.raises(AgyEgressUnavailableError, match="не удалось запустить"):
+        resolve_agy_egress_contour(_base_env(AGY_EGRESS_ENV_BIN=str(bin_path)))
+
+
+def test_resolve_agy_egress_contour_huge_integer_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    import sys
+
+    def huge_integer(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=[], returncode=0, stdout='{"value":' + "9" * 5000 + "}", stderr=""
+        )
+
+    bin_path = _write_resolver(tmp_path, _valid_payload())
+    monkeypatch.setattr("core.agy_egress_env.subprocess.run", huge_integer)
+    previous_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(4300)
+        with pytest.raises(AgyEgressUnavailableError, match="некорректный JSON"):
+            resolve_agy_egress_contour(_base_env(AGY_EGRESS_ENV_BIN=str(bin_path)))
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
+

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+import os
 from collections.abc import Mapping
 from dataclasses import asdict, replace
 from typing import ClassVar, SupportsFloat, cast, override
@@ -138,7 +139,7 @@ class AgyStreamJsonDriver(StreamJsonDriver):
     ) -> dict[str, str]:
         """Применяет SSOT выделенного контура Antigravity к окружению резидентного процесса."""
         _ = turn_sandbox
-        return apply_agy_egress_env(base_env)
+        return apply_agy_egress_env(base_env, source_env=os.environ)
 
     @override
     def encode_turn(self, prompt: str, turn_context: _Map | None = None) -> bytes:
