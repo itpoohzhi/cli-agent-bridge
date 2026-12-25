@@ -10,11 +10,12 @@ from dataclasses import dataclass, is_dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast, final
 
-from adapters.agy_resume_guard import ResumeCidMismatch, ResumeLineGuard
+from adapters.agy_resume_config_io import agy_resume_config_sha256
+from adapters.agy_resume_guard import ResumeCidMismatch, ResumeLineGuard, ResumeStreamTainted
 from core.agy_conversation_store import AgyConversationStore, ConversationRecord
 from core.agy_resume_plan import TurnShape, build_echo, make_checkpoint, select_delta, shape_fingerprint
-from core.agy_resume_policy import agy_resume_config_sha256, agy_resume_enabled
-from core.backend_adapter import TurnContext, TurnResult
+from core.agy_resume_policy import agy_resume_enabled
+from core.backend_adapter import BackendUnavailable, TurnContext, TurnResult
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -71,8 +72,7 @@ class ResumeAttempt:
         if target is None:
             return result
         record, reason = self._build_record(result, target)
-        if record is not None:
-            reason = _exit_reason(process, target.exit_grace_s)
+        reason = reason if record is None else _exit_reason(process, target.exit_grace_s)
         if record is None or reason:
             _log_decision(self, "skip", reason, self.guard.cid or "")
         elif target.store.commit(target.key, record, expected_epoch=target.expected_epoch, is_enabled=target.enabled):
@@ -85,7 +85,7 @@ class ResumeAttempt:
         cid, reason = self.guard.cid, _reject_reason(result, self.guard)
         if reason or not cid:
             return None, reason or "guard_rejected"
-        echo = build_echo(result.text, tuple(tc.function.name for tc in result.tool_calls if tc.function.name))
+        echo = build_echo(result.text, (), tool_calls=result.tool_calls)
         if not echo:
             return None, "empty_echo"
         tokens = result.usage.input_tokens
@@ -112,30 +112,27 @@ def _with_cid(ctx: TurnContext, cid: str) -> TurnContext:
 
 def _exit_reason(process: subprocess.Popen[bytes], grace_s: float) -> str:
     try:
-        rc = process.wait(timeout=grace_s)
+        return "exit_nonzero" if process.wait(timeout=grace_s) != 0 else ""
     except subprocess.TimeoutExpired:
         return "exit_timeout"
-    return "exit_nonzero" if rc != 0 else ""
 
 
 def _log_decision(attempt: ResumeAttempt, action: str, reason: str, cid: str = "") -> None:
     cid_sha8 = hashlib.sha256(cid.encode()).hexdigest()[:8] if cid else ""
     logging.getLogger(__name__).info(
         "agy_resume_decision action=%s reason=%s model=%s prompt_len=%d delta_len=%d cid_sha8=%s",
-        action, reason, attempt._model, attempt._full_prompt_len, len(attempt.prompt), cid_sha8,
-    )
+        action, reason, attempt._model, attempt._full_prompt_len, len(attempt.prompt), cid_sha8)
 
 
 @final
 class AgyTurnResume:
-    def __init__(
-        self, store: AgyConversationStore | None = None, *,
-        enabled: Callable[[], bool] = agy_resume_enabled, exit_grace_s: float = 2.0,
-    ) -> None:
+    def __init__(self, store: AgyConversationStore | None = None, *,
+                 enabled: Callable[[], bool] = agy_resume_enabled, exit_grace_s: float = 2.0) -> None:
         self._store = store if store is not None else AgyConversationStore()
         self._enabled = enabled
         self._exit_grace_s = float(exit_grace_s)
         self._config_sha: str | None = None
+        self._closed = False
         self._lock = threading.Lock()
 
     def run(self, request: ResumeRequest, execute: Callable[[ResumeAttempt], TurnResult]) -> TurnResult:
@@ -143,16 +140,32 @@ class AgyTurnResume:
         self._log_start(attempt, key)
         if not attempt.is_resume:
             return execute(attempt)
+        pinned_epoch = attempt._target.expected_epoch if attempt._target is not None else None
         try:
             return execute(attempt)
-        except ResumeCidMismatch:
-            reason = "cid_mismatch"
-        except BrokenPipeError:
-            reason = "broken_pipe"
+        except (ResumeCidMismatch, BrokenPipeError) as exc:
+            if self._is_closed():
+                raise BackendUnavailable("agy_draining_or_overloaded") from exc
+            if bool(getattr(attempt.guard, "emitted", False)):
+                raise ResumeStreamTainted("agy_resume_stream_tainted") from exc
+            reason = "cid_mismatch" if isinstance(exc, ResumeCidMismatch) else "broken_pipe"
         assert key is not None
-        replay = self._make_replay(request, key, fp, reason)
+        replay = self._make_replay(request, key, fp, reason, expected_epoch=pinned_epoch)
         _log_decision(replay, "fallback", reason)
         return execute(replay)
+
+    def run_spawn(self, spawn: Callable[[], subprocess.Popen[bytes]],
+                  register: Callable[[int], None]) -> subprocess.Popen[bytes]:
+        with self._lock:
+            if self._closed:
+                raise BackendUnavailable("agy_draining_or_overloaded")
+            process = spawn()
+            register(process.pid)
+            return process
+
+    def _is_closed(self) -> bool:
+        with self._lock:
+            return self._closed
 
     def _log_start(self, attempt: ResumeAttempt, key: tuple[str, str] | None) -> None:
         reason = attempt._reason
@@ -162,22 +175,24 @@ class AgyTurnResume:
         _log_decision(attempt, action, reason, attempt.ctx.conversation_id)
 
     def close(self) -> None:
-        self._store.clear()
+        with self._lock:
+            self._closed = True
+            self._store.clear()
 
     def _sync_enabled(self) -> tuple[bool, bool]:
         is_on = self._enabled()
-        config_changed = False
-        if self._enabled is agy_resume_enabled:
-            with self._lock:
-                cur_sha = agy_resume_config_sha256()
-                if self._config_sha is not None and cur_sha != self._config_sha:
-                    self._store.clear()
-                    config_changed = True
-                self._config_sha = cur_sha
-        if config_changed:
-            logging.getLogger(__name__).info("agy_resume_decision action=clear reason=config_changed")
         if not is_on:
             self._store.clear()
+        if not is_on or self._enabled is not agy_resume_enabled:
+            return is_on, False
+        cur_sha = agy_resume_config_sha256()
+        with self._lock:
+            config_changed = self._config_sha is not None and cur_sha != self._config_sha
+            self._config_sha = cur_sha
+            if config_changed:
+                self._store.clear()
+        if config_changed:
+            logging.getLogger(__name__).info("agy_resume_decision action=clear reason=config_changed")
         return is_on, config_changed
 
     def _bypass_reason(self, request: ResumeRequest) -> str:
@@ -195,17 +210,15 @@ class AgyTurnResume:
     def _gate_reason(self, request: ResumeRequest) -> str:
         if request.is_zero_canon:
             return "zero_canon"
-        is_on, _ = self._sync_enabled()
-        if not is_on:
-            return "flag_off"
-        return self._bypass_reason(request)
+        return self._bypass_reason(request) if self._sync_enabled()[0] else "flag_off"
 
     def _make_bypass(self, request: ResumeRequest, reason: str) -> ResumeAttempt:
         ctx, guard = _with_cid(request.ctx, ""), ResumeLineGuard(enabled=False)
         return ResumeAttempt(ctx, request.prompt, False, guard, None, reason, ctx.model, len(request.prompt))
 
-    def _make_replay(self, request: ResumeRequest, key: tuple[str, str], fp: str, reason: str) -> ResumeAttempt:
-        prompt, epoch = request.prompt, self._store.current_epoch()
+    def _make_replay(self, request: ResumeRequest, key: tuple[str, str], fp: str, reason: str,
+                     expected_epoch: int | None = None) -> ResumeAttempt:
+        prompt, epoch = request.prompt, self._store.current_epoch() if expected_epoch is None else expected_epoch
         target = CommitTarget(self._store, key, fp, prompt, epoch, 0, False, self._enabled, self._exit_grace_s)
         ctx, guard = _with_cid(request.ctx, ""), ResumeLineGuard(enabled=True)
         return ResumeAttempt(ctx, prompt, False, guard, target, reason, ctx.model, len(prompt))
@@ -232,6 +245,5 @@ class AgyTurnResume:
             return self._make_replay(request, key, fp, "claim_lost")
         prompt, tokens = request.prompt, record.input_tokens
         target = CommitTarget(self._store, key, fp, prompt, epoch, tokens, True, self._enabled, self._exit_grace_s)
-        ctx = _with_cid(request.ctx, record.cid)
-        guard = ResumeLineGuard(expected_cid=record.cid, enabled=True)
+        ctx, guard = _with_cid(request.ctx, record.cid), ResumeLineGuard(expected_cid=record.cid, enabled=True)
         return ResumeAttempt(ctx, decision.delta, True, guard, target, decision.reason, ctx.model, len(prompt))

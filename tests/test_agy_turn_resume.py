@@ -108,13 +108,13 @@ def test_coordinator_four_turns_resume_delta() -> None:
     resume = AgyTurnResume(store, enabled=lambda: True)
     ident = _Identity("owner-1")
     seen: list[tuple[bool, str, str]] = []
-    prompts = ["u0", "u0 e0 u1", "u0 e0 u1 e1 u2", "u0 e0 u1 e1 u2 e2 u3"]
+    prompts = ["u0", "u0\n\n[assistant]\ne0\n\n[user]\nu1", "u0\n\n[assistant]\ne0\n\n[user]\nu1\n\n[assistant]\ne1\n\n[user]\nu2", "u0\n\n[assistant]\ne0\n\n[user]\nu1\n\n[assistant]\ne1\n\n[user]\nu2\n\n[assistant]\ne2\n\n[user]\nu3"]
     for i, prompt in enumerate(prompts):
         ctx = _fake_ctx(prompt, identity=ident)
         result = _fake_result(input_tokens=10 + i * 5, text=f"e{i}")
         resume.run(_req(ctx, prompt), _recording_execute(seen, result=result))
     assert [x[:2] for x in seen] == [(False, ""), (True, "cid-1"), (True, "cid-1"), (True, "cid-1")]
-    assert [x[2] for x in seen] == ["u0", " e0 u1", " e1 u2", " e2 u3"]
+    assert [x[2] for x in seen] == ["u0", "\n\n[assistant]\ne0\n\n[user]\nu1", "\n\n[assistant]\ne1\n\n[user]\nu2", "\n\n[assistant]\ne2\n\n[user]\nu3"]
 
 
 def test_identity_raw_cid_never_leaks_and_owners_isolated() -> None:
@@ -125,7 +125,7 @@ def test_identity_raw_cid_never_leaks_and_owners_isolated() -> None:
     for ident, cid in ((a, "cid-a"), (b, "cid-b")):
         resume.run(_req(_fake_ctx("hello", identity=ident, raw_cid="raw-chat-id"), "hello"), _recording_execute(seen, cid=cid))
     for ident, cid in ((a, "cid-a"), (b, "cid-b")):
-        resume.run(_req(_fake_ctx("hello echo more", identity=ident, raw_cid="raw-chat-id"), "hello echo more"), _recording_execute(seen, cid=cid))
+        resume.run(_req(_fake_ctx("hello\n\n[assistant]\necho\n\n[user]\nmore", identity=ident, raw_cid="raw-chat-id"), "hello\n\n[assistant]\necho\n\n[user]\nmore"), _recording_execute(seen, cid=cid))
     assert [x[:2] for x in seen] == [(False, ""), (False, ""), (True, "cid-a"), (True, "cid-b")]
     assert all("raw-chat-id" not in x[1] for x in seen) and store.size() == 2
     e_seen: list[tuple[bool, str, str]] = []
@@ -157,9 +157,9 @@ def test_identity_flag_toggle_on_off_on_clears_and_rejects_stale_commit() -> Non
         resume.run(_req(_fake_ctx("hello", identity=ident), "hello"), _recording_execute([], cid="cid-off"))
         on["v"] = True
         return _settle(attempt, cid="cid-2")
-    resume.run(_req(_fake_ctx("hello echo world", identity=ident), "hello echo world"), outer)
+    resume.run(_req(_fake_ctx("hello\n\n[assistant]\necho\n\n[user]\nworld", identity=ident), "hello\n\n[assistant]\necho\n\n[user]\nworld"), outer)
     assert store.size() == 0
-    resume.run(_req(_fake_ctx("hello echo world", identity=ident), "hello echo world"), _recording_execute(seen, cid="cid-3"))
+    resume.run(_req(_fake_ctx("hello\n\n[assistant]\necho\n\n[user]\nworld", identity=ident), "hello\n\n[assistant]\necho\n\n[user]\nworld"), _recording_execute(seen, cid="cid-3"))
     assert [x[0] for x in seen] == [False, True, False]
 
 
@@ -172,9 +172,9 @@ def test_parallel_turns_get_distinct_cids() -> None:
     resume.run(_req(_fake_ctx("hello", identity=ident), "hello"), _recording_execute(seen, cid="cid-1"))
     def outer(attempt: ResumeAttempt) -> TurnResult:
         seen.append((attempt.is_resume, attempt.ctx.conversation_id, attempt.prompt))
-        resume.run(_req(_fake_ctx("hello echo world", identity=ident), "hello echo world"), _recording_execute(nested, cid="cid-2"))
+        resume.run(_req(_fake_ctx("hello\n\n[assistant]\necho\n\n[user]\nworld", identity=ident), "hello\n\n[assistant]\necho\n\n[user]\nworld"), _recording_execute(nested, cid="cid-2"))
         return _settle(attempt, cid="cid-1", result=_fake_result(rc=1))
-    resume.run(_req(_fake_ctx("hello echo world", identity=ident), "hello echo world"), outer)
+    resume.run(_req(_fake_ctx("hello\n\n[assistant]\necho\n\n[user]\nworld", identity=ident), "hello\n\n[assistant]\necho\n\n[user]\nworld"), outer)
     assert [x[0] for x in seen] == [False, True] and [x[0] for x in nested] == [False]
     assert seen[1][1] == "cid-1" and nested[0][1] == ""
 
@@ -188,7 +188,7 @@ def test_commit_rejected_on_failures(case: str) -> None:
         resume.run(_req(_fake_ctx("hello", identity=ident), "hello"), _recording_execute([], cid="cid-1", input_tokens=100))
         assert store.size() == 1
     proc, result = _failure_io(case)
-    prompt = "hello echo world" if case == "context_shrunk" else "hello"
+    prompt = "hello\n\n[assistant]\necho\n\n[user]\nworld" if case == "context_shrunk" else "hello"
     def execute(attempt: ResumeAttempt) -> TurnResult:
         if case == "enabled_off":
             on["v"] = False
@@ -229,9 +229,9 @@ def test_cid_mismatch_triggers_single_replay() -> None:
         if calls["n"] == 1:
             raise ResumeCidMismatch("mismatch")
         return _settle(attempt, cid="cid-2")
-    resume.run(_req(_fake_ctx("hello echo world", identity=ident), "hello echo world"), execute)
+    resume.run(_req(_fake_ctx("hello\n\n[assistant]\necho\n\n[user]\nworld", identity=ident), "hello\n\n[assistant]\necho\n\n[user]\nworld"), execute)
     assert calls["n"] == 2 and [x[0] for x in seen] == [True, False]
-    assert seen[1][1] == "" and seen[1][2] == "hello echo world"
+    assert seen[1][1] == "" and seen[1][2] == "hello\n\n[assistant]\necho\n\n[user]\nworld"
 
 
 def test_flag_off_preserves_immediate_sigterm_without_exit_grace() -> None:

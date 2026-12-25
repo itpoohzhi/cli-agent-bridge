@@ -84,9 +84,10 @@ class AgyConversationStore:
         is_enabled: Callable[[], bool] | None = None,
     ) -> bool:
         """Сохраняет запись, если resume включён и эпоха не изменилась."""
+        if is_enabled is not None and not is_enabled():
+            return False
         with self._lock:
-            disabled = is_enabled is not None and not is_enabled()
-            if disabled or self._epoch != expected_epoch:
+            if self._epoch != expected_epoch:
                 return False
             self._records[key] = (record, self._clock())
             self._records.move_to_end(key)

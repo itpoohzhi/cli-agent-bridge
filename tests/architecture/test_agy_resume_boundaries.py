@@ -11,6 +11,7 @@ NEW_MODULES = (
     "adapters/agy_resume_guard.py",
     "adapters/agy_image_names.py",
     "adapters/agy_turn_resume.py",
+    "adapters/agy_resume_config_io.py",
 )
 FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
 
@@ -91,8 +92,23 @@ def _violates(mods: set[str], prefixes: tuple[str, ...]) -> set[str]:
     return {m for m in mods if any(m == p or m.startswith(f"{p}.") for p in prefixes)}
 
 
+_FORBIDDEN_IO = frozenset(
+    (
+        "os sys socket ssl subprocess asyncio httpx aiohttp websockets requests urllib curl_cffi "
+        "litestar sqlalchemy asyncpg psycopg sqlite3 redis valkey stat pathlib io hashlib fcntl "
+        "shutil tempfile time logging pickle ctypes importlib selectors select signal threading"
+    ).split()
+)
+
+
+def test_resume_policy_is_pure_no_io_imports() -> None:
+    imported = _imported_modules(_parse("core/agy_resume_policy.py"))
+    bad = sorted({name for name in imported if name.split(".")[0] in _FORBIDDEN_IO})
+    assert not bad, bad
+
+
 def test_line_limits() -> None:
-    limits = {"core/agy_resume_policy.py": 80, "core/agy_conversation_store.py": 160, "core/agy_resume_plan.py": 160, "adapters/agy_resume_guard.py": 160, "adapters/agy_image_names.py": 60, "adapters/agy_turn_resume.py": 250, "adapters/agy_runtime.py": 478, "adapters/agy_adapter.py": 225}
+    limits = {"core/agy_resume_policy.py": 80, "core/agy_conversation_store.py": 160, "core/agy_resume_plan.py": 160, "adapters/agy_resume_guard.py": 160, "adapters/agy_image_names.py": 60, "adapters/agy_resume_config_io.py": 80, "adapters/agy_turn_resume.py": 250, "adapters/agy_runtime.py": 478, "adapters/agy_adapter.py": 225}
     over = {path: (n, limit) for path, limit in limits.items() if (n := _line_count(path)) > limit}
     assert not over, over
 
@@ -121,7 +137,7 @@ def test_no_mutable_module_state() -> None:
 
 
 def test_import_boundaries() -> None:
-    rules = {"core/agy_resume_policy.py": ("adapters", "bridges"), "core/agy_conversation_store.py": ("adapters", "bridges"), "core/agy_resume_plan.py": ("adapters", "bridges"), "adapters/agy_resume_guard.py": ("bridges", "adapters.agy_runtime"), "adapters/agy_image_names.py": ("bridges", "adapters.agy_runtime"), "adapters/agy_turn_resume.py": ("bridges", "adapters.agy_runtime"), "adapters/agy_runtime.py": ("bridges", "core.agy_conversation_store"), "adapters/agy_adapter.py": ("bridges", "core.agy_conversation_store")}
+    rules = {"core/agy_resume_policy.py": ("adapters", "bridges"), "core/agy_conversation_store.py": ("adapters", "bridges"), "core/agy_resume_plan.py": ("adapters", "bridges"), "adapters/agy_resume_guard.py": ("bridges", "adapters.agy_runtime"), "adapters/agy_image_names.py": ("bridges", "adapters.agy_runtime"), "adapters/agy_resume_config_io.py": ("bridges", "adapters.agy_runtime"), "adapters/agy_turn_resume.py": ("bridges", "adapters.agy_runtime"), "adapters/agy_runtime.py": ("bridges", "core.agy_conversation_store"), "adapters/agy_adapter.py": ("bridges", "core.agy_conversation_store")}
     for rel, prefixes in rules.items():
         bad = _violates(_imported_modules(_parse(rel)), prefixes)
         assert not bad, (rel, bad)
