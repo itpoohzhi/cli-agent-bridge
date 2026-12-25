@@ -5,8 +5,15 @@ provider_id: opencode-go-claude
 kind: passthrough
 enabled: true
 required: false
-priority: 15
-routing: {weight: 0}
+priority: 10
+routing: {weight: 100}
+failover:
+  statuses: [401, 402, 403, 429, 503]
+  error_types: [permission_error, authentication_error, credit_exhausted, payment_required, rate_limit_error]
+  message_markers: [credit, subscription, 'usage limit', 'go usage', payment, workspace, credential]
+  pool: opencode-go
+  pool_label: 'OpenCode Go'
+  quota_failover_opt_in: true
 owned_by: opencode-go-claude
 transport:
   bridge: {base_url: 'http://127.0.0.1:10830/go/v1'}

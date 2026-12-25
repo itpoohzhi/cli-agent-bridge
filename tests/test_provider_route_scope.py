@@ -173,12 +173,12 @@ def test_thinking_suffix_not_in_hub_effort_suffixes(monkeypatch: pytest.MonkeyPa
     assert calls == [] and agy_up.post_count == 0 and status == 404 and json.loads(raw)["error"]["type"] == "model_not_found"
 
 
-def test_haiku_uses_claude_p_primary_and_keeps_opencode_go_failover_without_agy() -> None:
+def test_haiku_uses_opencode_go_claude_primary_and_keeps_claude_p_failover_without_agy() -> None:
     fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
     haiku = next(item for item in fleet["models"] if item["id"] == "claude-haiku-5-5")
     routes = haiku.get("routing", {}).get("routes", [])
-    failover = next(r for r in routes if r.get("route_id") == "opencode-go-claude")
-    assert haiku["backend"] == "claude-p" and failover["weight"] == 0
+    failover = next(r for r in routes if r.get("route_id") == "claude-p")
+    assert haiku["backend"] == "opencode-go-claude" and failover["weight"] == 0
     assert all(r.get("backend") != "agy" and r.get("route_id") != "agy" for r in routes)
 
 

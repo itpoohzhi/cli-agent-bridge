@@ -166,7 +166,7 @@ def test_fleet_delta_only_allowed_additions() -> None:
     # Later provider/catalogue waves are intentional. Freeze their measured state;
     # any subsequent edit still needs explicit review of this exact snapshot.
     raw = (ROOT / "fleet.json").read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == "14681767377b8e590a111e37d0a7e708e1d321b831dfab8600977142b09341dc"
+    assert hashlib.sha256(raw).hexdigest() == "acb9b77f8cdd82491013dfbfa1e09a6305bf4559a33b473725312199dd0bbd2e"
     cur = json.loads(raw)
     # Single-bridge: agy хостится хабом нативно (kind: agy), без внешнего passthrough.
     assert cur["backends"]["agy"]["kind"] == "agy"
@@ -174,7 +174,7 @@ def test_fleet_delta_only_allowed_additions() -> None:
     routes = models[SONNET]["routing"]["routes"]
     assert any(r["backend"] == "agy" and r["weight"] == 0 for r in routes)
     routes = models["claude-haiku-5-5"]["routing"]["routes"]
-    assert any(r["backend"] == "opencode-go-claude" and r["weight"] == 0 for r in routes)
+    assert any(r["backend"] == "opencode-go-claude" and r["weight"] == 100 for r in routes)
 
 
 def _complexity(node: ast.AST) -> int:
