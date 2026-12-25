@@ -2177,6 +2177,25 @@
       }
     },
     {
+      "id": "gpt-6.2-sol",
+      "backend": "codex",
+      "name": "GPT-6.2 Sol (Codex resident)",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "default_effort": "low",
+      "context_window": 500000,
+      "max_tokens": 64000,
+      "images": {
+        "cli_registry": "explicit_supported",
+        "status": "unverified"
+      }
+    },
+    {
       "id": "gpt-6.3-astra",
       "backend": "codex",
       "name": "GPT-6.3 Astra (Codex resident)",
