@@ -30,6 +30,7 @@ import core.stdio_resident.protocol_driver as protocol_driver  # noqa: E402
 from adapters.stdio_resident_delta import stream_assembled_deltas  # noqa: E402
 from core import sse_reasoning_heartbeat as hb  # noqa: E402
 from core.stdio_resident import codex_protocol_fsm as fsm  # noqa: E402
+from core.stdio_resident.codex_attestation_wire import ZeroCanonSseHeaderGate  # noqa: E402
 from core.stdio_resident.codex_usage import codex_v2_effects_to_chunk  # noqa: E402
 from core.stdio_resident.activity_kinds import useful_activity_kind as _useful_activity_kind  # noqa: E402
 from core.stdio_resident.turn_deadlines import _TurnDeadlines  # noqa: E402
@@ -129,6 +130,29 @@ def test_reasoning_item_completed_delivers_summary_as_reasoning() -> None:
     assert chunk.progress is True
     delta = TurnStreamAssembler(usage_enabled=False).process_chunk(chunk)
     assert delta.reasoning_content == "**Проверяю**\n\nсчитаю"
+
+
+@pytest.mark.parametrize("turn_params", [{}, {"turnId": None}, {"turnId": "OTHER"}, {"turnId": "t1"}])
+def test_item_completed_summary_requires_matching_turn_id(
+    turn_params: dict[str, object],
+) -> None:
+    s = _boot_turn()
+    params: dict[str, object] = {
+        "threadId": "thr-1",
+        "item": {"type": "reasoning", "id": "rs-1", "summary": ["Итог"]},
+        **turn_params,
+    }
+    next_state, effects = _frame(s, "item/completed", params)
+    assert next_state == s
+    if turn_params.get("turnId") == "OTHER":
+        assert effects == ()
+    elif turn_params.get("turnId") == "t1":
+        assert [e.kind for e in effects] == [EF.EMIT_DELTA, EF.EMIT_PROGRESS]
+        assert effects[0].payload["delta"] == "Итог"
+    else:
+        assert [e.kind for e in effects] == [EF.EMIT_PROGRESS]
+    _, thread_effects = _frame(s, "thread/status/changed", {"threadId": "thr-1"})
+    assert [e.kind for e in thread_effects] == [EF.EMIT_PROGRESS]
 
 
 def test_summary_streamed_by_deltas_is_not_duplicated_at_item_completed() -> None:
@@ -279,6 +303,14 @@ def test_auxiliary_activity_frames_slide_window(method: str) -> None:
     assert [e.kind for e in effects] == [EF.EMIT_PROGRESS]
 
 
+def test_decoded_chunk_positional_tool_activity_preserved() -> None:
+    chunk = protocol_driver.DecodedChunk(
+        "", "", [], False, False, {}, None, None, None, True
+    )
+    assert chunk.tool_activity is True
+    assert chunk.progress is False
+
+
 def test_progress_chunk_does_not_emit_empty_sse_frames() -> None:
     progress_chunk = protocol_driver.DecodedChunk(
         progress=True, raw={"method": "item/started"}
@@ -409,8 +441,9 @@ class _GateFakeHandler:
         return None
 
 
-def _heartbeat_gate(handler: _GateFakeHandler, *, defer_zc: bool, child_alive: bool = True) -> object:
-    from core.stdio_resident.codex_attestation_wire import ZeroCanonSseHeaderGate
+def _heartbeat_gate(
+    handler: _GateFakeHandler, *, defer_zc: bool, child_alive: bool = True
+) -> ZeroCanonSseHeaderGate:
 
     gate = ZeroCanonSseHeaderGate(
         handler=handler,
@@ -433,7 +466,7 @@ def test_heartbeat_flag_off_never_flushes_deferred_headers(monkeypatch: pytest.M
     monkeypatch.delenv("BRIDGE_KEEPALIVE_KILLSWITCH_PATH", raising=False)
     handler = _GateFakeHandler()
     gate = _heartbeat_gate(handler, defer_zc=False)
-    assert gate.allow_keepalive(heartbeat=True) is False  # type: ignore[attr-defined]
+    assert gate.allow_keepalive(heartbeat=True) is False
     assert handler.responses == []
     assert handler._headers_already_sent is False
 
@@ -446,9 +479,9 @@ def test_heartbeat_flag_on_flushes_headers_for_live_child(monkeypatch: pytest.Mo
     monkeypatch.delenv("BRIDGE_KEEPALIVE_KILLSWITCH_PATH", raising=False)
     handler = _GateFakeHandler()
     gate = _heartbeat_gate(handler, defer_zc=False)
-    assert gate.allow_keepalive() is False  # type: ignore[attr-defined]
+    assert gate.allow_keepalive() is False
     assert handler.responses == []
-    assert gate.allow_keepalive(heartbeat=True) is True  # type: ignore[attr-defined]
+    assert gate.allow_keepalive(heartbeat=True) is True
     assert handler.responses == [200]
     assert handler._headers_already_sent is True
     assert ("X-Bridge-Keepalive-Mode", "pre-header-live") in handler.headers_list
@@ -462,11 +495,11 @@ def test_heartbeat_never_bypasses_zero_canon_or_dead_child(monkeypatch: pytest.M
     monkeypatch.delenv("BRIDGE_KEEPALIVE_KILLSWITCH_PATH", raising=False)
     zc_handler = _GateFakeHandler()
     zc_gate = _heartbeat_gate(zc_handler, defer_zc=True)
-    assert zc_gate.allow_keepalive(heartbeat=True) is False  # type: ignore[attr-defined]
+    assert zc_gate.allow_keepalive(heartbeat=True) is False
     assert zc_handler.responses == []
     dead_handler = _GateFakeHandler()
     dead_gate = _heartbeat_gate(dead_handler, defer_zc=False, child_alive=False)
-    assert dead_gate.allow_keepalive(heartbeat=True) is False  # type: ignore[attr-defined]
+    assert dead_gate.allow_keepalive(heartbeat=True) is False
     assert dead_handler.responses == []
 
 
@@ -551,6 +584,10 @@ def _patch_sse_heartbeat_env(
     monkeypatch.setattr(server.time, "monotonic", lambda: clock[0])
     monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(tmp_path / "none.json"))
     monkeypatch.delenv(hb.HEARTBEAT_ENABLED_FLAG, raising=False)
+    monkeypatch.delenv(hb.HEARTBEAT_INTERVAL_ENV, raising=False)
+    monkeypatch.delenv(hb.HEARTBEAT_TEXT_ENV, raising=False)
+    monkeypatch.delenv("BRIDGE_STREAM_SSE_REASONING_HEARTBEAT_INTERVAL_S", raising=False)
+    monkeypatch.delenv("BRIDGE_STREAM_SSE_REASONING_HEARTBEAT_TEXT", raising=False)
     monkeypatch.delenv("BRIDGE_PRE_HEADER_KEEPALIVE_ENABLED", raising=False)
     monkeypatch.delenv("BRIDGE_KEEPALIVE_KILLSWITCH_PATH", raising=False)
     monkeypatch.setattr(server, "_trace_headers", lambda _t: ())
@@ -564,6 +601,42 @@ def _patch_sse_heartbeat_env(
 
     monkeypatch.setattr(ZeroCanonSseHeaderGate, "for_request", staticmethod(_capture_gate))
     return server, gates
+
+
+def test_serve_sse_heartbeat_does_not_reset_clock_on_failed_emit() -> None:
+    import ast
+    import inspect
+    import textwrap
+    from types import SimpleNamespace
+
+    import server
+
+    source = textwrap.dedent(inspect.getsource(server.Handler._serve_sse_body))
+    helper = next(
+        node for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.FunctionDef) and node.name == "emit_reasoning_heartbeat"
+    )
+    last_live_at = [1000.0]
+    emitted: list[object] = []
+
+    def failed_emit(frame: object) -> bool:
+        emitted.append(frame)
+        return False
+
+    namespace: dict[str, Any] = {
+        "gate": SimpleNamespace(ensure_live_headers=lambda: True),
+        "_sse_heartbeat": SimpleNamespace(heartbeat_text=lambda: hb.DEFAULT_TEXT),
+        "chunk": lambda payload: payload,
+        "emit": failed_emit,
+        "last_live_at": last_live_at,
+        "time": SimpleNamespace(monotonic=lambda: 2000.0),
+    }
+    module = ast.Module(body=[helper], type_ignores=[])
+    exec(compile(module, "<heartbeat-helper>", "exec"), namespace)
+    heartbeat = cast(Callable[[], bool], namespace["emit_reasoning_heartbeat"])
+    assert heartbeat() is False
+    assert emitted == [{"reasoning_content": hb.DEFAULT_TEXT}]
+    assert last_live_at == [1000.0]
 
 
 def test_serve_sse_heartbeat_emits_on_silence_and_resets_on_live_write(

@@ -37,8 +37,8 @@ class DecodedChunk:
     error: str | None = None
     usage: UsageUpdate | None = None
     total_credits: float | None = None
-    progress: bool = False
     tool_activity: bool = False
+    progress: bool = False
 
 
 def progress_frame_is_empty(chunk: DecodedChunk, delta: "AssembledStreamDelta") -> bool:

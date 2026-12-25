@@ -7305,8 +7305,10 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
         def emit_reasoning_heartbeat() -> bool:
             if not gate.ensure_live_headers():
                 return True
-            last_live_at[0] = time.monotonic()
-            return emit(chunk({"reasoning_content": _sse_heartbeat.heartbeat_text()}))
+            ok = emit(chunk({"reasoning_content": _sse_heartbeat.heartbeat_text()}))
+            if ok:
+                last_live_at[0] = time.monotonic()
+            return ok
 
         def sse_writer(kind: str, text: str) -> bool:
             with sse_lock:

@@ -289,7 +289,7 @@ def _on_activity(s: ProtocolState, method: str, p: JsonMap) -> TransitionResult:
     if p.get("threadId") != s.thread_id or p.get("turnId") not in (None, s.turn_id):
         return s, ()
     effects: list[ProtocolEffect] = []
-    if method == "item/completed" and (summary := _correlated_summary_text(p)):
+    if method == "item/completed" and p.get("turnId") == s.turn_id and (summary := _correlated_summary_text(p)):
         item = _as_map(p.get("item")) or {}
         raw_item_id = item.get("id")
         item_id = "" if raw_item_id is None else str(raw_item_id)
