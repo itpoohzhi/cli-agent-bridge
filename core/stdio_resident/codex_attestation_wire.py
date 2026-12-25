@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, cast
 
+from core import sse_reasoning_heartbeat as _sse_heartbeat
 from core.codex_zero_canon_policy import CodexZeroCanonPolicyError
 from core.resident_failover import pre_header_keepalive_allowed, send_json_with_headers, should_defer_sse_headers
 from core.stdio_resident.codex_protocol_fsm import ProtocolPhase, ProtocolState
@@ -250,13 +251,19 @@ class ZeroCanonSseHeaderGate:
         """Emit deferred SSE headers on first live chunk, failing closed without admission proof."""
         return self.ensure_headers(phase="admitted", emit_initial=True)
 
-    def allow_keepalive(self) -> bool:
-        """Return False while deferred headers remain unsent, unless pre-header-live flush is safe."""
+    def allow_keepalive(self, *, heartbeat: bool = False) -> bool:
+        """Return False while deferred headers remain unsent, unless pre-header-live flush is safe.
+
+        `heartbeat=True` разрешает тот же pre-header-live флеш для живого reasoning-heartbeat
+        (`BRIDGE_SSE_REASONING_HEARTBEAT_ENABLED`, по умолчанию выключен): клиент получает
+        настоящую дельту `reasoning_content`, пока Codex ещё думает, а не тишину.
+        """
         if self.failed_closed:
             return False
         if not self._defer_any or bool(getattr(self.handler, "_headers_already_sent", False)):
             return True
-        if self.defer_zc_headers or not pre_header_keepalive_allowed(self.ctx) or not self._is_post_dispatch_live():
+        allowed = pre_header_keepalive_allowed(self.ctx) or (heartbeat and _sse_heartbeat.heartbeat_enabled())
+        if self.defer_zc_headers or not allowed or not self._is_post_dispatch_live():
             return False
         alive_fn = self._resolve_child_alive_fn()
         if alive_fn is None or not alive_fn():

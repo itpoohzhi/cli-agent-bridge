@@ -240,4 +240,5 @@ def codex_v2_effects_to_chunk(
         raw=payload,
         error=error,
         usage=usage,
+        progress=any(eff.kind is EffectKind.EMIT_PROGRESS for eff in effects),
     )

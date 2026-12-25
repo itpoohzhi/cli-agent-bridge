@@ -22,7 +22,7 @@ from core.stdio_resident.codex_attestation_wire import (
     wrap_v2_sse_writer,
 )
 from core.stdio_resident.disconnect_guard import tick_keepalive_or_raise
-from core.stdio_resident.protocol_driver import DecodedChunk
+from core.stdio_resident.protocol_driver import DecodedChunk, progress_frame_is_empty
 from core.stdio_resident.resident_poll_slice import effective_pre_header_keepalive_enabled
 from core.stdio_resident.runtime_types import ResourceLimitError
 from core.stdio_resident.tool_turn_outcome import LiveToolStreamBridge
@@ -69,12 +69,12 @@ def stream_assembled_deltas(
     assembler = TurnStreamAssembler(usage_enabled=usage_enabled)
     for chunk in chunks:
         delta = assembler.process_chunk(chunk)
-        if usage_enabled and usage_sink is not None and assembler.current_usage is not None:
-            if not usage_sink or usage_sink[-1] != assembler.current_usage:
-                usage_sink.append(assembler.current_usage)
-        if usage_enabled and credits_sink is not None and assembler.current_total_credits is not None:
-            if not credits_sink or credits_sink[-1] != assembler.current_total_credits:
-                credits_sink.append(assembler.current_total_credits)
+        if usage_enabled and usage_sink is not None and assembler.current_usage is not None and usage_sink[-1:] != [assembler.current_usage]:
+            usage_sink.append(assembler.current_usage)
+        if usage_enabled and credits_sink is not None and assembler.current_total_credits is not None and credits_sink[-1:] != [assembler.current_total_credits]:
+            credits_sink.append(assembler.current_total_credits)
+        if progress_frame_is_empty(chunk, delta):
+            continue
         yield format_stream_delta(delta, usage_enabled=usage_enabled)
     assembler.finalize()
 
