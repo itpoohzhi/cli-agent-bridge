@@ -15,6 +15,9 @@ chains:
     disabled_target: "claude-haiku-5-5"
     preserve_alias_in_response: true
     exhausted_status_code: 429
+    strip_images: true
+    default_output_tokens: 65536
+    max_images: 50
     candidates:
       - model: "claude-haiku-5-5"
         quota_scope: "claude"

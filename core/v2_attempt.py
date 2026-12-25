@@ -5,6 +5,8 @@ from __future__ import annotations
 from enum import Enum
 from types import TracebackType
 
+from core.turn_terminal_facts import TurnTerminalFacts
+
 
 class DeliveryState(Enum):
     """Степень определённости доставки запроса исполнителю."""
@@ -36,7 +38,8 @@ class AttemptFsm:
     ) -> bool:
         """Проверяет безопасность повтора и остаток выделенных ресурсов."""
         return (
-            delivery in {DeliveryState.NOT_SENT, DeliveryState.REJECTED_BEFORE_EXECUTION}
+            delivery
+            in {DeliveryState.NOT_SENT, DeliveryState.REJECTED_BEFORE_EXECUTION}
             and attempt_index < max_attempts
             and remaining_budget_s > 0
         )
@@ -53,8 +56,27 @@ def classify_turn_result(
     return BridgeResult.EMPTY_RESULT
 
 
+def classify_turn_terminal_result(
+    facts: TurnTerminalFacts, *, has_error: bool = False
+) -> BridgeResult:
+    """Адаптирует W1 ``TurnTerminalFacts`` к тому же контракту ``BridgeResult``.
+
+    Тонкий мост поверх ``classify_turn_result``: ошибка исполнения приоритетна,
+    иначе решает ``facts.useful_output_seen`` (уже учитывает tool_calls/content/
+    reasoning-only-завершение). Не меняет сигнатуру/поведение исходной функции.
+    """
+    return classify_turn_result(
+        has_text=False,
+        has_reasoning=False,
+        has_tool_calls=facts.useful_output_seen,
+        has_error=has_error,
+    )
+
+
 class SlotTracker:
     """Отслеживает захваты слотов; контекст освобождает слот даже при отмене."""
+
+    active_slots: int
 
     def __init__(self) -> None:
         self.active_slots = 0

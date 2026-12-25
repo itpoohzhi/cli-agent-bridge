@@ -15,7 +15,7 @@ from core.request_telemetry import RequestTelemetryStore
 from core.telemetry_hooks import TelemetryHooksMixin
 from core.telemetry_sql import COLUMNS, INSERT_SQL, MIGRATION_COLUMNS, NAMES, SCHEMA, make_row, sanitize_scalar
 
-LEGACY_34_COLUMNS = COLUMNS[:-11]
+LEGACY_34_COLUMNS = COLUMNS[:-12]
 LEGACY_34_NAMES = tuple(name for name, _ in LEGACY_34_COLUMNS)
 REORDERED_34_COLUMNS = tuple(reversed(LEGACY_34_COLUMNS))
 
@@ -69,13 +69,13 @@ def _seed_legacy_table(
 
 def test_insert_sql_is_explicitly_named_for_all_columns() -> None:
     assert INSERT_SQL.startswith(f"INSERT INTO bridge_requests ({', '.join(NAMES)}) VALUES (")
-    assert (len(LEGACY_34_COLUMNS), len(COLUMNS)) == (34, 45)
+    assert (len(LEGACY_34_COLUMNS), len(COLUMNS)) == (34, 46)
     assert (NAMES.count("egress_proxy"), SCHEMA.count("egress_proxy")) == (1, 1)
-    assert all(f in NAMES and f in SCHEMA and (f, "VARCHAR") in COLUMNS and (f, "VARCHAR") in MIGRATION_COLUMNS for f in ("effort", "account_id", "plan"))
+    assert all(f in NAMES and f in SCHEMA and (f, "VARCHAR") in COLUMNS and (f, "VARCHAR") in MIGRATION_COLUMNS for f in ("effort", "account_id", "plan", "finish_reason"))
     assert ("total_credits", "DOUBLE") in COLUMNS and ("total_credits", "DOUBLE") in MIGRATION_COLUMNS
-    assert [name for name, _ in MIGRATION_COLUMNS[-11:-4]] == "turn_id canon_version history_digest_prefix fallback_count retry_count hash_mismatch_count bridge_source".split()
-    assert [name for name, _ in MIGRATION_COLUMNS[-4:-1]] == ["effort", "account_id", "plan"]
-    assert MIGRATION_COLUMNS[-1] == ("total_credits", "DOUBLE")
+    assert [name for name, _ in MIGRATION_COLUMNS[-12:-5]] == "turn_id canon_version history_digest_prefix fallback_count retry_count hash_mismatch_count bridge_source".split()
+    assert [name for name, _ in MIGRATION_COLUMNS[-5:-2]] == ["effort", "account_id", "plan"]
+    assert tuple(MIGRATION_COLUMNS[-2:]) == (("total_credits", "DOUBLE"), ("finish_reason", "VARCHAR"))
 
 
 @pytest.mark.parametrize(
@@ -253,7 +253,7 @@ def test_legacy_41_migration_adds_auth_fields_idempotently(tmp_path: Path, force
         pytest.importorskip("duckdb")
     db_path = tmp_path / "db" / "legacy41.duckdb"
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    _seed_legacy_table(db_path, COLUMNS[:-4], force_sqlite=force_sqlite, request_id="legacy-41")
+    _seed_legacy_table(db_path, COLUMNS[:-5], force_sqlite=force_sqlite, request_id="legacy-41")
     store = _make_store(db_path, force_sqlite=force_sqlite)
     try:
         assert store.ensure_open()

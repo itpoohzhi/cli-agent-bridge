@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import cast
 
 from core import defaults as D
 from core.runtime_env import flag_enabled
@@ -17,48 +17,47 @@ from core.telemetry_contracts import EventRecordLike, SinkName, SinkState
 from core.telemetry_sql import sanitize_scalar
 from core.usage_schema import USAGE_LOG_FIELDS, USAGE_LOG_V2_OPTIONAL_FIELDS, resolve_usage_log_source_value
 
-_TAIL_CHUNK_BYTES = 65536
-_TAIL_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+# fmt: off
 
 @dataclass(frozen=True)
 class UsageLogConfig:
     """Параметры записи и ротации JSONL-лога использования токенов."""
-    path: str
-    max_bytes: int
-    backup_count: int
-    retention_days: int
-    rotate_daily: bool
-    enabled: bool | None = None
-
-def _resolve_event_id(row_map: Mapping[str, Any], *, fallback_request_id: bool) -> str | None:
+    path: str; max_bytes: int; backup_count: int; retention_days: int; rotate_daily: bool; enabled: bool | None = None  # noqa: E702
+def _resolve_event_id(row_map: Mapping[str, object], *, fallback_request_id: bool) -> str | None:
     for key in (("event_id", "_spool_id", "request_id") if fallback_request_id else ("event_id", "_spool_id")):
-        if isinstance(clean := sanitize_scalar(row_map.get(key)), str) and clean:
+        if isinstance(clean := cast(object, sanitize_scalar(row_map.get(key))), str) and clean:
             return clean
     return None
 
-def row_to_usage_record(row_map: Mapping[str, Any]) -> dict[str, Any]:
+def row_to_usage_record(row_map: Mapping[str, object]) -> dict[str, object]:
     """Строка телеметрии -> 18 обязательных полей + присутствующие V2-поля и event_id."""
-    vals = {f: sanitize_scalar(resolve_usage_log_source_value(row_map, f)) for f in USAGE_LOG_FIELDS}
+    vals = {f: cast(object, sanitize_scalar(resolve_usage_log_source_value(row_map, f))) for f in USAGE_LOG_FIELDS}
     if isinstance(vals.get("elapsed_ms"), float):
-        vals["elapsed_ms"] = round(vals["elapsed_ms"], 2)
+        vals["elapsed_ms"] = round(cast(float, vals["elapsed_ms"]), 2)
     for field in USAGE_LOG_V2_OPTIONAL_FIELDS:
-        if (clean := sanitize_scalar(resolve_usage_log_source_value(row_map, field))) is not None:
+        clean = cast(object, sanitize_scalar(resolve_usage_log_source_value(row_map, field)))
+        if field == "finish_reason" and (not isinstance(clean, str) or not clean):
+            continue
+        if clean is not None:
             vals[field] = clean
     if (event_id := _resolve_event_id(row_map, fallback_request_id=False)) is not None:
         vals["event_id"] = event_id
     return vals
 
-def _encode_rows(rows: Sequence[Any], col_names: Sequence[str] | None) -> list[bytes]:
+def _encode_rows(rows: Sequence[object], col_names: Sequence[str] | None) -> list[bytes]:
     encoded: list[bytes] = []
     for row in rows:
         if isinstance(row, Mapping):
-            mapping: Mapping[str, Any] = row
+            mapping = cast(Mapping[str, object], row)
         elif col_names is not None and isinstance(row, (tuple, list)):
-            mapping = dict(zip(col_names, row, strict=False))
+            mapping = dict(zip(col_names, cast(Sequence[object], row), strict=False))
         else:
             raise TypeError("row must be Mapping or tuple/list with col_names")
         encoded.append((json.dumps(row_to_usage_record(mapping), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
     return encoded
+
+_TAIL_CHUNK_BYTES = 65536
+_TAIL_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 def _read_tail_lines(path: str, limit: int) -> list[bytes]:
     """Читает последние <= limit строк регулярного файла (O_NONBLOCK + O_NOFOLLOW + fstat) без byte-cap."""
@@ -84,16 +83,18 @@ def _read_tail_lines(path: str, limit: int) -> list[bytes]:
         return []
     finally:
         os.close(fd)
-
 def _extract_event_key(raw: bytes) -> str | None:
     try:
-        obj: object = json.loads(raw.decode("utf-8"))
+        obj = cast(object, json.loads(raw.decode("utf-8")))
     except (UnicodeDecodeError, ValueError):
         return None
-    ev = obj.get("event_id") if isinstance(obj, dict) else None
-    key = ev if isinstance(ev, str) and ev else (obj.get("request_id") if isinstance(obj, dict) else None)
+    mapping: Mapping[str, object] = cast(Mapping[str, object], obj) if isinstance(obj, dict) else {}
+    ev = mapping.get("event_id")
+    key = ev if isinstance(ev, str) and ev else mapping.get("request_id")
     return key if isinstance(key, str) and key else None
-
+def _archive_suffix(name: str, prefix: str, backup_count: int) -> bool:
+    suffix = name[len(prefix):]
+    return name.startswith(prefix) and suffix.isascii() and suffix.isdigit() and suffix == str(int(suffix)) and 1 <= int(suffix) <= backup_count
 def _candidate_tail_paths(path: str, backup_count: int) -> list[str]:
     base = os.path.expanduser(path)
     if backup_count <= 0:
@@ -101,11 +102,10 @@ def _candidate_tail_paths(path: str, backup_count: int) -> list[str]:
     parent, prefix = os.path.dirname(base) or ".", f"{os.path.basename(base)}."
     try:
         with os.scandir(parent) as entries:
-            archives = sorted((int(s), e.path) for e in entries if e.name.startswith(prefix) and (s := e.name[len(prefix):]).isascii() and s.isdigit() and s == str(int(s)) and 1 <= int(s) <= backup_count)
+            archives = sorted((int(e.name[len(prefix):]), e.path) for e in entries if _archive_suffix(e.name, prefix, backup_count))
     except OSError:
         return [base]
     return [base, *(p for _, p in archives)]
-
 def tail_scan_event_ids(path: str, limit: int = 100, *, backup_count: int = 0) -> frozenset[str]:
     """Извлекает <= limit свежих ключей из active + архивов (O_NONBLOCK + O_NOFOLLOW + fstat)."""
     keys: set[str] = set()
@@ -120,15 +120,15 @@ def tail_scan_event_ids(path: str, limit: int = 100, *, backup_count: int = 0) -
 class RotatingUsageLogWriter:
     """Потокобезопасный fail-open JSONL-writer с ротацией по размеру, суткам и TTL."""
     def __init__(self, cfg: UsageLogConfig) -> None:
-        self._cfg = cfg
-        self._path = os.path.expanduser(cfg.path)
-        self._lock = threading.Lock()
+        self._cfg: UsageLogConfig = cfg
+        self._path: str = os.path.expanduser(cfg.path)
+        self._lock: threading.Lock = threading.Lock()
         self._stats: dict[str, int] = {"written": 0, "rotations": 0, "pruned_files": 0, "usage_log_errors": 0}
         self._active_day: str | None = None
         self._last_error: str = ""
     def is_enabled(self) -> bool:
         return flag_enabled("BRIDGE_USAGE_LOG_ENABLED") if self._cfg.enabled is None else bool(self._cfg.enabled)
-    def write_rows(self, rows: Sequence[Any], col_names: Sequence[str] | None = None) -> int:
+    def write_rows(self, rows: Sequence[object], col_names: Sequence[str] | None = None) -> int:
         """Записывает пачку строк в JSONL с авторотацией; при ошибках не бросает."""
         if not self.is_enabled() or not rows:
             return 0
@@ -146,7 +146,7 @@ class RotatingUsageLogWriter:
     def recover_tail_keys(self, limit: int = 100) -> frozenset[str]:
         with self._lock:
             return tail_scan_event_ids(self._path, limit, backup_count=self._cfg.backup_count)
-    def status_snapshot(self) -> dict[str, Any]:
+    def status_snapshot(self) -> dict[str, object]:
         enabled = self.is_enabled()
         with self._lock:
             stats, last_error = dict(self._stats), self._last_error
@@ -206,8 +206,8 @@ class RotatingUsageLogWriter:
 class UsageLogSinkAdapter:
     """Адаптер RotatingUsageLogWriter к SinkAdapterProtocol (SinkName.USAGE_JSONL)."""
     def __init__(self, writer: RotatingUsageLogWriter) -> None:
-        self._writer = writer
-        self._last_status = SinkState.ACTIVE.value if writer.is_enabled() else SinkState.DISABLED.value
+        self._writer: RotatingUsageLogWriter = writer
+        self._last_status: str = SinkState.ACTIVE.value if writer.is_enabled() else SinkState.DISABLED.value
     @property
     def sink_name(self) -> SinkName: return SinkName.USAGE_JSONL
     @property
@@ -219,21 +219,21 @@ class UsageLogSinkAdapter:
         if not self._writer.is_enabled() or not events:
             self._last_status = SinkState.ACTIVE.value if self._writer.is_enabled() else SinkState.DISABLED.value
             return 0
-        before = int(self._writer.status_snapshot()["usage_log_errors"])
+        before = cast(int, self._writer.status_snapshot()["usage_log_errors"])
         written = self._writer.write_rows([self._with_event_id(ev) for ev in events])
-        self._last_status = "error" if int(self._writer.status_snapshot()["usage_log_errors"]) > before else SinkState.ACTIVE.value
+        self._last_status = "error" if cast(int, self._writer.status_snapshot()["usage_log_errors"]) > before else SinkState.ACTIVE.value
         return written
-    def status_snapshot(self) -> dict[str, Any]:
+    def status_snapshot(self) -> dict[str, object]:
         return {**self._writer.status_snapshot(), "sink": self.sink_name.value, "last_status": self.last_status}
     @staticmethod
     def _with_event_id(event: EventRecordLike) -> EventRecordLike:
         eid = _resolve_event_id(event, fallback_request_id=True)
         return event if eid is None or event.get("event_id") == eid else {**event, "event_id": eid}
 
-def create_usage_log_writer(cfg: Mapping[str, Any] | None = None) -> RotatingUsageLogWriter:
+def create_usage_log_writer(cfg: Mapping[str, object] | None = None) -> RotatingUsageLogWriter:
     """Создаёт RotatingUsageLogWriter из явного конфига, env или defaults."""
     opts, en = cfg or {}, (cfg or {}).get("usage_log_enabled")
-    def _i(k: str, e: str) -> int: return int(opts[k] if k in opts else D.get_env_int(e, getattr(D, e)))
+    def _i(k: str, e: str) -> int: return int(cast(int | str, opts[k] if k in opts else D.get_env_int(e, cast(int, getattr(D, e)))))
     return RotatingUsageLogWriter(UsageLogConfig(
         str(opts.get("usage_log_path", D.get_env_str("BRIDGE_USAGE_LOG_PATH", D.BRIDGE_USAGE_LOG_PATH))),
         _i("usage_log_max_bytes", "BRIDGE_USAGE_LOG_MAX_BYTES"), _i("usage_log_backup_count", "BRIDGE_USAGE_LOG_BACKUP_COUNT"),

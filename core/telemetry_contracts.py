@@ -215,4 +215,5 @@ BRIDGE_REQUESTS_SCHEMA_MANIFEST: tuple[str, ...] = (
     "account_id",
     "plan",
     "total_credits",
+    "finish_reason",
 )

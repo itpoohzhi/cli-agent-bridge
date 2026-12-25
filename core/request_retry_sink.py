@@ -1,14 +1,17 @@
 """Attempt-local control buffering and request-global semantic commit boundary."""
+
 from __future__ import annotations
 
 import json
 import os
-from typing import Any
+from typing import Protocol, cast, final
+
+from core.backend_adapter import TurnResult
 
 from core.refusal_error_view import MAX_REFUSAL_BODY_PARSE_BYTES
 from core.refusal_policy import UpstreamStreamRefusal
 from core.request_retry_orchestrator import RetryFailure
-from core.request_retry_scope import RequestRetryScope, semantic_frame
+from core.request_retry_scope import RequestRetryScope
 from core.turn_session_manager import MAX_TURN_TEXT_BYTES
 from core.v2_attempt import BridgeResult
 
@@ -39,27 +42,42 @@ def _partial_delim_len(buf: bytearray | bytes) -> int:
     return 1 if buf.endswith((b"\n", b"\r")) else 0
 
 
+class _SinkPort(Protocol):
+    def start(self, status: int, headers: list[tuple[str, str]]) -> object: ...
+    def write(self, data: bytes) -> object: ...
+
+
+@final
 class RequestAttemptSink:
     """Keep one downstream stream across attempts; suppress empty terminal success."""
 
-    def __init__(self, inner: Any, scope: RequestRetryScope) -> None:
-        self.inner, self.scope = inner, scope
+    def __init__(self, inner: object, scope: RequestRetryScope) -> None:
+        self.inner, self.scope = cast(_SinkPort, inner), scope
         self.headers: tuple[int, list[tuple[str, str]]] | None = None
         self.pending = bytearray()
         self.streaming = False
         self.semantic = False
-        self.accepts_presend_errors = bool(getattr(inner, "accepts_presend_errors", False))
+        self.accepts_presend_errors = bool(
+            cast(object, getattr(inner, "accepts_presend_errors", False))
+        )
         self._scan_buf: bytearray = bytearray()
         self._scan_overflow: bool = False
         self._scan_overflow_cr = False
         self._scan_max_frame_bytes = _max_scan_frame_bytes()
+        self._forward_frames = False
+        reset = cast(object, getattr(scope, "begin_attempt", None))
+        if callable(reset):
+            _ = reset()
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.inner, name)
+    def __getattr__(self, name: str) -> object:
+        return cast(object, getattr(self.inner, name))
 
     def start(self, status: int, headers: list[tuple[str, str]]) -> None:
         self.headers = status, headers
-        self.streaming = "text/event-stream" in dict((k.lower(), v) for k, v in headers).get("content-type", "").lower()
+        self.streaming = (
+            "text/event-stream"
+            in dict((k.lower(), v) for k, v in headers).get("content-type", "").lower()
+        )
         if status >= 400:
             self.scope.commit()  # unclassified error already escaped transport handling
         if self.semantic or self.scope.content_committed:
@@ -68,11 +86,11 @@ class RequestAttemptSink:
     def _start(self) -> None:
         if self.headers is not None:
             if not self.scope.headers_committed:
-                self.inner.start(*self.headers)
+                _ = self.inner.start(*self.headers)
                 self.scope.headers_committed = True
-                handler = getattr(self.inner, "_handler", None)
+                handler = cast(object, getattr(self.inner, "_handler", None))
                 if handler is not None:
-                    handler._headers_already_sent = True
+                    setattr(handler, "_headers_already_sent", True)
             self.headers = None
 
     def _flush(self) -> None:
@@ -80,30 +98,45 @@ class RequestAttemptSink:
         if self.pending:
             data = bytes(self.pending)
             self.pending.clear()
-            self.inner.write(data)
+            if self.scope.reasoning_seen and not self.scope.content_committed:
+                self.scope.commit()
+                self.scope.tracker.mark_reasoning("buffered")
+            _ = self.inner.write(data)
 
     def write(self, data: bytes) -> None:
-        if self.streaming and data.strip() in (b": keepalive", b": ping"):
-            self._start()
-            self.scope.tracker.mark_keepalive()
-            self.inner.write(data)
-            return
         if self.streaming:
-            semantic = semantic_frame(data)
-            self._stream_failure(data)
+            self._forward_frames = True
+            try:
+                self._stream_failure(data)
+            finally:
+                self._forward_frames = False
         else:
-            semantic = self._json_semantic(data)
-        if semantic:
-            self.semantic = True
-            self.scope.commit()  # BEFORE any downstream write, including a failed one
-        if self.semantic or self.scope.content_committed:
+            self.scope.observe(b"data: " + data + b"\n\n", delivered=False)
+            self._deliver(data)
+
+    def _deliver(self, data: bytes) -> None:
+        self.semantic |= self.scope.content_committed
+        if self.semantic:
             self._flush()
-            self.inner.write(data)
+            _ = self.inner.write(data)
         else:
             self.pending.extend(data)
             if len(self.pending) > MAX_TURN_TEXT_BYTES:
                 self.scope.commit()
+                self.semantic = True
                 self._flush()
+
+    def _accept_frame(self, frame: bytes) -> None:
+        if not self.scope.content_committed:
+            self._raise_on_stream_error(frame)
+        if not self._forward_frames:
+            return
+        self.scope.observe(frame, delivered=False)
+        if frame.strip() in (b": keepalive", b": ping"):
+            self._start()
+            _ = self.inner.write(frame + b"\n\n")
+        else:
+            self._deliver(frame + b"\n\n")
 
     def _raise_on_stream_error(self, frame: bytes) -> None:
         """Поднимает UpstreamStreamRefusal, если кадр несёт незакоммиченный error-узел."""
@@ -113,16 +146,17 @@ class RequestAttemptSink:
         if b'"error"' not in raw_payload and b"\\u" not in raw_payload:
             return
         try:
-            obj = json.loads(raw_payload)
+            obj = cast(object, json.loads(raw_payload))
         except (ValueError, UnicodeError):
             return
         if not isinstance(obj, dict):
             return
-        err_node = obj.get("error")
+        err_node = cast(dict[str, object], obj).get("error")
         if not err_node:
             return
-        # Безопасно извлекаем код и тип ошибки только если error представлен словарём.
-        err_map: dict[Any, Any] = err_node if isinstance(err_node, dict) else {}
+        err_map = (
+            cast(dict[str, object], err_node) if isinstance(err_node, dict) else {}
+        )
         raw_code, raw_type = err_map.get("code"), err_map.get("type")
         error_code = raw_code.strip() if isinstance(raw_code, str) else ""
         error_type = raw_type.strip() if isinstance(raw_type, str) else ""
@@ -145,13 +179,8 @@ class RequestAttemptSink:
         self._scan_overflow_cr = False
 
     def _stream_failure(self, data: bytes) -> None:
-        """Scan SSE incrementally in O(N), searching only newly appended bytes.
-
-        BRIDGE_SSE_SCAN_MAX_FRAME_BYTES bounds retained frame memory; oversized
-        frames are skipped until their delimiter, retaining one boundary byte.
-        CRLF normalization carries a trailing CR across arbitrary chunk boundaries.
-        """
-        if self.scope.content_committed:
+        """Bounded linear SSE scan; preserve split LF/CRLF boundaries."""
+        if self.scope.content_committed and not self._forward_frames:
             self._scan_tail = b""
             return
         if not data:
@@ -171,15 +200,17 @@ class RequestAttemptSink:
         """Discard an oversized frame through its delimiter without accumulating it."""
         boundary = bytes(self._scan_buf) + data
         end = boundary.find(b"\n\n")
+        if self._forward_frames:
+            size = len(data) if end < 0 else max(0, end + 2 - len(self._scan_buf))
+            self._deliver(data[:size])
         self._scan_buf.clear()
         if end < 0:
             self._retain_scan_boundary(boundary)
             return b""
         self._scan_overflow = False
-        return boundary[end + 2:]
+        return boundary[end + 2 :]
 
     def _retain_scan_boundary(self, data: bytes | bytearray) -> None:
-        # A split LF/CRLF delimiter needs one retained LF plus a pending-CR bit.
         self._scan_overflow_cr = data.endswith(b"\n\r")
         tail = data[-1:] if data.endswith((b"\r", b"\n")) else b""
         self._scan_buf[:] = b"\n" if self._scan_overflow_cr else tail
@@ -192,49 +223,69 @@ class RequestAttemptSink:
             while (end := self._scan_buf.find(b"\n\n", search_from)) >= 0:
                 frame_start, start = start, end + 2
                 if end - frame_start <= self._scan_max_frame_bytes:
-                    self._raise_on_stream_error(bytes(self._scan_buf[frame_start:end]))
+                    self._accept_frame(bytes(self._scan_buf[frame_start:end]))
+                elif self._forward_frames:
+                    self.scope.commit()
+                    self._deliver(bytes(self._scan_buf[frame_start:start]))
                 search_from = start
         finally:
             del self._scan_buf[:start]
-        if len(self._scan_buf) - _partial_delim_len(self._scan_buf) > self._scan_max_frame_bytes:
+        if (
+            len(self._scan_buf) - _partial_delim_len(self._scan_buf)
+            > self._scan_max_frame_bytes
+        ):
             self._scan_overflow = True
+            if self._forward_frames:
+                self.scope.commit()
+                self._deliver(bytes(self._scan_buf))
             self._retain_scan_boundary(self._scan_buf)
 
     def _drain_scan_tail(self) -> None:
         """Parse an EOF frame only when it fits the uncommitted scanner window."""
-        if self.scope.content_committed or self._scan_overflow or not self._scan_buf:
+        if (
+            (self.scope.content_committed and not self._forward_frames)
+            or self._scan_overflow
+            or not self._scan_buf
+        ):
             self._scan_tail = b""
             return
         frame = bytes(self._scan_buf)
         self._scan_tail = b""
         if len(frame) - _partial_delim_len(frame) > self._scan_max_frame_bytes:
             return
-        self._raise_on_stream_error(frame)
-
-    def _json_semantic(self, data: bytes) -> bool:
-        try:
-            return semantic_frame(b"data: " + json.dumps(json.loads(data)).encode() + b"\n\n")
-        except (ValueError, UnicodeError):
-            return True
+        self._accept_frame(frame)
 
     def finish(self) -> None:
-        self._drain_scan_tail()
-        if self.scope.flags.empty_result_detection_enabled and self.scope.result() is BridgeResult.EMPTY_RESULT:
+        self._forward_frames = self.streaming
+        try:
+            self._drain_scan_tail()
+        finally:
+            self._forward_frames = False
+        if (
+            self.scope.flags.empty_result_detection_enabled
+            and not self.scope.content_committed
+            and self.scope.replay_safe
+            and self.scope.result() is BridgeResult.EMPTY_RESULT
+        ):
             raise RetryFailure("empty_result")
         self._flush()
 
 
-def note_native_frame(handler: Any, data: str) -> None:
-    scope = getattr(handler, "_request_retry_scope", None)
+def note_native_frame(handler: object, data: str) -> None:
+    scope = cast(object, getattr(handler, "_request_retry_scope", None))
     if isinstance(scope, RequestRetryScope):
         scope.headers_committed = True
         scope.observe(data.encode())
 
 
-def native_result(handler: Any, result: Any) -> None:
-    """Semantic result classification is independent of provider usage counters."""
-    scope = getattr(handler, "_request_retry_scope", None)
-    if not isinstance(scope, RequestRetryScope) or not scope.flags.empty_result_detection_enabled:
+def native_result(handler: object, result: TurnResult) -> None:
+    scope = cast(object, getattr(handler, "_request_retry_scope", None))
+    if (
+        not isinstance(scope, RequestRetryScope)
+        or not scope.flags.empty_result_detection_enabled
+    ):
+        return
+    if scope.content_committed or not scope.replay_safe:
         return
     if result.text or result.reasoning or result.tool_calls:
         return
@@ -242,4 +293,7 @@ def native_result(handler: Any, result: Any) -> None:
         return
     from core.stdio_resident.runtime_types import ResidentStreamError
     from core.stdio_resident.turn_error_sse import ResidentTurnError, build_turn_error
-    raise ResidentTurnError(build_turn_error(ResidentStreamError("empty_result", code="empty_result")))
+
+    raise ResidentTurnError(
+        build_turn_error(ResidentStreamError("empty_result", code="empty_result"))
+    )

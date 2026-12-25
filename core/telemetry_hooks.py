@@ -20,6 +20,7 @@ from core.hash_dual_run import apply_hash_telemetry_defaults, begin_hash_mismatc
 from core.http_accept import attach_admission_telemetry
 from core.telemetry_usage import extract_usage, tail_limit
 from core.telemetry_util import as_int, as_str, first_truthy, header_value, origin_allowed
+from core.turn_terminal_facts import extract_finish_reason_tail
 from core.usage_fields import finalize_event_usage, telemetry_usage_updates
 
 _ROLE_RE = re.compile(r"^[a-z0-9-]{1,64}$")
@@ -56,13 +57,11 @@ def http_error_type(status: int) -> str | None:
     return f"http_{status}" if status >= 400 else None
 
 def telemetry_note(handler: Any, nbytes: int | str = 0, chunk: bool = False, first_byte: bool = False) -> None:
-    note = getattr(handler, "_telemetry_note", None)
-    if callable(note):
+    if callable(note := getattr(handler, "_telemetry_note", None)):
         note(nbytes, chunk=chunk, first_byte=first_byte)
 
 def telemetry_tail(handler: Any, data: bytes) -> None:
-    tail = getattr(handler, "_telemetry_tail", None)
-    if callable(tail):
+    if callable(tail := getattr(handler, "_telemetry_tail", None)):
         tail(data)
 
 def telemetry_usage(handler: Any, usage: Any) -> None:
@@ -137,8 +136,7 @@ class TelemetryHooksMixin:
         self._req_queue_ms, self._req_ttfb_ms = 0.0, None
         self._req_stream_chunks, self._req_bytes, self._req_recorded = 0, 0, False
         self._req_meta = {"endpoint": self.path.split("?", 1)[0], "route_mode": "rejected"}
-        self._req_tail = b""
-        self._req_tracking = self._tracking()
+        self._req_tail, self._req_tracking = b"", self._tracking()
 
     def _tracking(self) -> bool:
         try:
@@ -148,8 +146,7 @@ class TelemetryHooksMixin:
         return bool(gate())
 
     def _telemetry_note(self, nbytes: int | str = 0, chunk: bool = False, first_byte: bool = False) -> None:
-        started = self._req_started_mono
-        if started is None:
+        if (started := self._req_started_mono) is None:
             return
         self._req_bytes += len(nbytes.encode("utf-8")) if isinstance(nbytes, str) else nbytes
         self._req_stream_chunks += int(chunk)
@@ -194,11 +191,10 @@ class TelemetryHooksMixin:
         self._telemetry_meta(status_code=499, error_type="client_disconnected")
 
     def _telemetry_error(self, err: dict[str, Any] | None) -> None:
-        if not err:
-            return
-        code = err.get("code")
-        status = code if isinstance(code, int) else 502
-        self._telemetry_meta(status_code=status if status >= 400 else 502, error_type=err.get("type"))
+        if err:
+            code = err.get("code")
+            status = code if isinstance(code, int) and code >= 400 else 502
+            self._telemetry_meta(status_code=status, error_type=err.get("type"))
 
     def _telemetry_error_response(self, code: int, payload: Any, body: bytes) -> None:
         error = payload.get("error") if isinstance(payload, dict) else {}
@@ -209,6 +205,7 @@ class TelemetryHooksMixin:
 
     def _telemetry_passthrough_done(self, status: int) -> None:
         self._telemetry_usage(extract_usage(self._req_tail))
+        self._telemetry_meta(finish_reason=extract_finish_reason_tail(self._req_tail))
         self._record_telemetry(status_code=first_truthy(status, None), error_type=http_error_type(status))
 
     def _telemetry_serve_get(self) -> None:
@@ -220,8 +217,7 @@ class TelemetryHooksMixin:
             window_hours=_query_number(qs, "window_hours", 24.0, float),
             limit=_query_number(qs, "limit", store.recent_limit, int),
         )
-        payload = attach_admission_telemetry(payload, getattr(self, "server", None))
-        self._send(200, payload)
+        self._send(200, attach_admission_telemetry(payload, getattr(self, "server", None)))
 
     def _telemetry_srv_optional(self) -> Any:
         try:

@@ -1,4 +1,4 @@
-# pyright: reportImportCycles=false
+# pyright: reportImportCycles=false, reportAny=false, reportExplicitAny=false, reportPrivateUsage=false
 """Разрешение модели и ограничений POST без исполнения транспорта."""
 from __future__ import annotations
 
@@ -8,15 +8,8 @@ from types import MappingProxyType
 from typing import Any, cast
 
 from core import zero_canon_routing as _zcr
-from core.http_post_access import (
-    _auth_allowed as _auth_allowed,
-    _internal_allowed as _internal_allowed,
-    _notes_allow as _notes_allow,
-    _penalty_allowed as _penalty_allowed,
-    _provider_allowed as _provider_allowed,
-    _request_allowed as _request_allowed,
-    has_valid_internal_service_key as has_valid_internal_service_key,
-)
+from core.fallback_admission import evaluate_route_budget_and_modality as evaluate_route_budget_and_modality
+from core.http_post_access import _auth_allowed as _auth_allowed, _internal_allowed as _internal_allowed, _notes_allow as _notes_allow, _penalty_allowed as _penalty_allowed, _provider_allowed as _provider_allowed, _request_allowed as _request_allowed, has_valid_internal_service_key as has_valid_internal_service_key
 from core.http_post_context import PostRequestContext
 from core.http_post_ingress import clean_transport_request
 from core.muse_usage_failover import check_muse_usage_gate as check_muse_usage_gate
@@ -76,15 +69,12 @@ def prepare_post_body(route: PostRoute) -> PreparedPostBody:
 def prepare_route_request(request: dict[str, Any], selected_model: dict[str, Any], canonical_id: str, alias_effort: str | None = None, effort_on: bool = True) -> dict[str, Any]:
     """Накладывает выбранный маршрут на чистый исходный запрос (клиент сильнее defaults)."""
     params = selected_model.get("params")
-    prepared = {**(params if isinstance(params, dict) else {}), **request}
-    prepared.pop("transport_seed", None)
+    prepared: dict[str, Any] = {**(cast(dict[str, Any], params) if isinstance(params, dict) else {}), **request}
+    _ = prepared.pop("transport_seed", None)
     prepared["model"] = resolve_target_model(selected_model, canonical_id)
-    route_cap = selected_model.get("max_tokens")
-    if isinstance(route_cap, int) and not isinstance(route_cap, bool) and route_cap > 0:
-        for tok_key in ("max_tokens", "max_completion_tokens"):
-            val = prepared.get(tok_key)
-            if isinstance(val, int) and not isinstance(val, bool) and val > route_cap:
-                prepared[tok_key] = route_cap
+    prepared, error_code, error_message = evaluate_route_budget_and_modality(prepared, selected_model, model_id=canonical_id, enforce_image_support=False, enforce_headroom=False)
+    if error_code is not None:
+        raise ValueError(f"{error_code}: {error_message or error_code}")
     options = PassthroughOptions(alias_effort=alias_effort if request.get("reasoning_effort") is None else None, effort_on=effort_on)
     prepared, _ = prepare_passthrough_request(prepared, selected_model, canonical_id, options)
     return prepared
@@ -127,12 +117,12 @@ def _selected_backend_in_provider_scope(route: PostRoute, kept: list[Any] | None
     if (pid := route.ingress.provider_id) is None:
         return True
     scopes = getattr(route.host, "PROVIDER_SCOPES", None)
-    allowed = scopes.get(pid) if isinstance(scopes, Mapping) else None
+    allowed = cast(Mapping[str, Any], scopes).get(pid) if isinstance(scopes, Mapping) else None
     if allowed is not None:
         allowed_owners = (allowed,) if isinstance(allowed, str) else tuple(cast(Iterable[str], allowed))
         backends = getattr(route.host, "BACKENDS", None)
         for item in kept or (route.model,):
-            adapter = _lookup_backend(backends, item.get("backend") if isinstance(item, dict) else None)
+            adapter = _lookup_backend(backends, cast(dict[str, Any], item).get("backend") if isinstance(item, dict) else None)
             if not (owner := getattr(adapter, "owned_by", "")) or owner not in allowed_owners:
                 break
         else:
@@ -148,26 +138,26 @@ def _zero_canon_route_allowed(route: PostRoute) -> bool:
         if profile != ZERO_CANON_HEADER_VALUE:
             return True
         routing = route.model.get("routing")
-        routes = routing.get("routes") if isinstance(routing, dict) else None
-        kept = filter_zero_canon_providers(routes if isinstance(routes, list) else [route.model], profile, provider_configs=_backend_configs(route.host), model_id=route.model_id)
+        routes = cast(dict[str, Any], routing).get("routes") if isinstance(routing, dict) else None
+        kept = filter_zero_canon_providers(cast(list[Any], routes) if isinstance(routes, list) else [route.model], profile, provider_configs=_backend_configs(route.host), model_id=route.model_id)
     except ZeroCanonHttpError as exc:
         return route.reject(exc.status_code, exc.code, str(exc))
     if not kept:
         return route.reject(503, "route_unavailable", "no Zero-Canon eligible provider is available")
     if isinstance(routing, dict) and isinstance(routes, list):
-        if _apply_filtered_routes(route, routing, kept) is None:
+        if _apply_filtered_routes(route, cast(dict[str, Any], routing), kept) is None:
             return route.reject(503, "route_unavailable", "no active Zero-Canon route with positive weight")
     return _selected_backend_in_provider_scope(route, kept)
 
 
 def _finalize_route_model(route: PostRoute) -> bool:
-    routing = route.model.get("routing")
-    if isinstance(routing, dict):
+    routing = cast(dict[str, Any], raw) if isinstance(raw := route.model.get("routing"), dict) else None
+    if routing is not None:
         backend, legacy, disabled = route.model.get("backend"), routing.get("legacy_backend"), routing.get("disabled_backend")
         if legacy not in (None, backend) and (disabled is None or backend != disabled):
-            route.model.pop("routing", None)
+            _ = route.model.pop("routing", None)
             routing = None
-    if isinstance(routing, dict) and not route.host.flag_enabled("BRIDGE_TRANSPORT_ROUTING_ENABLED") and routing.get("disabled_backend"):
+    if routing is not None and not route.host.flag_enabled("BRIDGE_TRANSPORT_ROUTING_ENABLED") and routing.get("disabled_backend"):
         route.model["backend"] = routing["disabled_backend"]
     return _zero_canon_route_allowed(route)
 
@@ -178,19 +168,18 @@ def resolve_post_route(context: PostRequestContext) -> PostRoute | None:
     if route is None or not _notes_allow(route, route.model_id):
         return None
     requested_id, host = route.model_id, route.host
-    models = host.FLEET.get("models", {}) if isinstance(host.FLEET, dict) else {}
+    fleet = cast(dict[str, Any], host.FLEET) if isinstance(host.FLEET, dict) else {}
+    models: Mapping[str, Any] = cast(Mapping[str, Any], fleet.get("models", {})) if isinstance(fleet.get("models"), Mapping) else {}
     _resolve_alias(route, models)
-    if isinstance(models, Mapping) and route.model_id in models:
-        route.model = dict(models[route.model_id])
+    if route.model_id in models:
+        route.model = dict(cast(Mapping[str, Any], models[route.model_id]))
     if not _request_allowed(route, requested_id):
         return None
     route.handler._telemetry_meta(model=route.model_id)
     if route.model_id not in models:
         route.handler._reject(404, "model_not_found", "model is not in the catalogue", "unknown", route.model_len)
         return None
-    if not check_muse_usage_gate(route):
-        return None
-    return route if _finalize_route_model(route) else None
+    return route if check_muse_usage_gate(route) and _finalize_route_model(route) else None
 
 
 def log_route(route: PostRoute, mode: str) -> None:
@@ -209,41 +198,47 @@ def native_autonomy(route: PostRoute) -> tuple[Any, str] | None:
             return decision.value, decision.source
         host.validate_autonomy_request(route.request.get("autonomy"))
     except host.AutonomyViolation as error:
-        route.reject(400, error.reason, str(error))
+        _ = route.reject(400, error.reason, str(error))
         return None
     return route.request.get("autonomy"), "request"
 
+def _route_admission_allowed(route: PostRoute) -> bool:
+    req, model = getattr(route, "request", None), getattr(route, "model", None)
+    if not isinstance(req, Mapping) or not isinstance(model, Mapping):
+        return True
+    _, error_code, error_message = evaluate_route_budget_and_modality(
+        cast(Mapping[str, Any], req), cast(Mapping[str, Any], model), model_id=str(getattr(route, "model_id", "") or ""), enforce_image_support=False, enforce_headroom=False
+    )
+    return route.reject(400, error_code, error_message or error_code) if error_code is not None else True
+
+def _quarantine_route_allowed(route: PostRoute) -> bool:
+    transport = str(route.model.get("backend") or "").strip().lower() or None
+    if try_allow_interactive(route, "selected", transport_id=transport):
+        return True
+    if not selected_pair_allowed(route):
+        return False
+    if (denial := route.host._quarantine_denial(route.model_id, route.handler.headers.get("X-Subagent-Id"))) is None:
+        return True
+    route.handler._log_reject(denial.reason, route.model_id, route.model_len)
+    route.handler.close_connection = True
+    route.handler._send(denial.http, denial.body())
+    return False
 
 def selected_route_allowed(route: PostRoute) -> bool:
     """Сохраняет post-selection deny и проверку отложенной авторизации."""
     handler, host = route.handler, route.host
     if str(route.model.get("backend") or "").strip().lower() == "droid":
         trace = getattr(handler, "_trace", None) or host._resolve_trace(dict(handler.headers.items()), route.request)
-        if host.denied_subagent(
-            "DROID", str(handler.headers.get("X-Subagent-Id") or ""), trace.subagent_id,
-        ):
-            return route.reject(403, "droid_forbidden_for_role",
-                                "droid route is forbidden for this subagent role")
-    transport = str(route.model.get("backend") or "").strip().lower() or None
-    if not try_allow_interactive(route, "selected", transport_id=transport):
-        if not selected_pair_allowed(route):
-            return False
-        denial = host._quarantine_denial(route.model_id, handler.headers.get("X-Subagent-Id"))
-        if denial is not None:
-            handler._log_reject(denial.reason, route.model_id, route.model_len)
-            handler.close_connection = True
-            handler._send(denial.http, denial.body())
-            return False
+        if host.denied_subagent("DROID", str(handler.headers.get("X-Subagent-Id") or ""), trace.subagent_id):
+            return route.reject(403, "droid_forbidden_for_role", "droid route is forbidden for this subagent role")
+    if not _quarantine_route_allowed(route):
+        return False
     if route.ingress.deferred_passthrough_auth:
         selected = host.BACKENDS.get(route.model["backend"])
         if not isinstance(selected, host.PassthroughAdapter) or not selected.validate_client_token(host._extract_auth_token(handler)):
             route.ingress.send_error(401, "auth_error", "unauthorized")
             return False
-    return True
+    return _route_admission_allowed(route)
 
 
-__all__ = (
-    "PostRoute", "PreparedPostBody", "prepare_post_body", "prepare_route_request",
-    "_notes_allow", "_internal_allowed", "_penalty_allowed", "_provider_allowed",
-    "selected_route_allowed",
-)
+__all__ = ("PostRoute", "PreparedPostBody", "evaluate_route_budget_and_modality", "prepare_post_body", "prepare_route_request", "_notes_allow", "_internal_allowed", "_penalty_allowed", "_provider_allowed", "selected_route_allowed")

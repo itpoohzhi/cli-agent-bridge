@@ -40,7 +40,7 @@ def _open_for_kind(tmp_path: Path, kind: TelemetryBackendKind, max_rows: int = 1
 
 
 def test_w04_module_limits_and_schema_invariants() -> None:
-    """Инварианты W04: бюджет LOC, <=40 LOC/fn, <=5 params, 0 dict DTO, 45 колонок и DDL хэшей."""
+    """Инварианты W04: бюджет LOC, <=40 LOC/fn, <=5 params, 0 dict DTO, 46 колонок и DDL хэшей."""
     budgets = (("core/telemetry_sql.py", 255), ("core/telemetry_backend.py", 262), ("tests/test_telemetry_backend_v1.py", 240))
     for rel, limit in budgets:
         src = (_ROOT / rel).read_text(encoding="utf-8")
@@ -53,7 +53,7 @@ def test_w04_module_limits_and_schema_invariants() -> None:
                 assert params <= 5, (rel, node.name)
             if rel == "core/telemetry_backend.py" and isinstance(node, ast.AnnAssign):
                 assert not any(isinstance(p, ast.Name) and p.id == "dict" for p in ast.walk(node.annotation))
-    assert len(NAMES) == 45
+    assert len(NAMES) == 46
     assert "telemetry_ingested_hashes" in INGESTED_HASHES_SCHEMA
     assert "PRIMARY KEY (source_id, event_id)" in INGESTED_HASHES_SCHEMA
 

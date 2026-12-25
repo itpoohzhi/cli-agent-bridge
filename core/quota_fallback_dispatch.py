@@ -1,8 +1,4 @@
-"""Агент-агностичный выбор модели до первого байта, без собственного кэша квот.
-Транспорт возвращает разобранные JSON-чанки и обязан освобождать ресурсы при
-отмене send/aclose. HTTP-фасад отправляет заголовки только после dispatch,
-закрывает возвращённый stream при отключении клиента и сам кодирует SSE.
-"""
+"""Агент-агностичный выбор модели до первого байта без собственного кэша квот."""
 
 from __future__ import annotations
 
@@ -15,21 +11,11 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 
-from core.fallback_chain_overrides import apply_fallback_overrides
-from core.model_fallback_chain import (
-    FallbackCandidate,
-    FallbackCatalog,
-    FallbackChain,
-    QuotaBreakerPort,
-    candidate_blocked,
-    quota_pair_key,
-    scope_key,
-)
+from core import fallback_chain_overrides as _ov
+from core import model_fallback_chain as _mfc
 from core.quota_classifier import QuotaClassification, QuotaRules, classify_429
 
 Payload = Mapping[str, object]
-_LOCAL_SKIP = frozenset({"blocked", "penalized", "notes_blocked", "permission_denied", "no_http_transport"})
-_QUOTA_CLASSES = frozenset({"blocked", "429_quota", "http_429"})
 
 
 class CandidateSkippedError(Exception):
@@ -41,19 +27,13 @@ class CandidateSkippedError(Exception):
         self.retry_after_s: float | None = retry_after_s
 
 
-def _network_attempts(attempts: list[tuple[str, str]]) -> int:
-    return sum(reason not in _LOCAL_SKIP for _, reason in attempts)
-
-
-def _positive_delay(value: float | None) -> float | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
-        return float(value)
+def _pos_delay(val: float | None) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val) if math.isfinite(val) and val > 0 else None
     return None
 
 
 class ChunkStream(Protocol):
-    """Разобранный поток с явным освобождением ресурсов, в том числе до чтения."""
-
     def __aiter__(self) -> ChunkStream: ...
     async def __anext__(self) -> Payload: ...
     async def aclose(self) -> None: ...
@@ -75,7 +55,7 @@ class DispatchPorts:
     """Внедряемые транспорт, единый breaker, штрафы и монотонные часы."""
 
     send: Callable[[Payload, float | None], Awaitable[DispatchResponse]]
-    breaker: QuotaBreakerPort
+    breaker: _mfc.QuotaBreakerPort
     record_start_failure: Callable[[str, str], object]
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     monotonic: Callable[[], float] = time.monotonic
@@ -92,10 +72,8 @@ class _ModelStream:
 
     async def __anext__(self) -> Payload:
         try:
-            chunk = self.first
-            self.first = None
-            if chunk is None:
-                chunk = await anext(self.source)
+            chunk, self.first = self.first, None
+            chunk = await anext(self.source) if chunk is None else chunk
             return {**chunk, "model": self.model}
         except BaseException:
             await self.aclose()
@@ -115,36 +93,30 @@ class _Ready:
 @dataclass(slots=True)
 class _Run:
     alias: str
-    chain: FallbackChain
+    chain: _mfc.FallbackChain
     deadline: float
     attempts: list[tuple[str, str]] = field(default_factory=list)
     retry_at: list[float] = field(default_factory=list)
+    rejections: list[dict[str, object]] = field(default_factory=list)
+    provenance: str = "unknown"
 
 
-def _present(ready: _Ready, public_model: str, model: str, count: int) -> DispatchResponse:
-    response = ready.response
-    headers = {
-        key: value
-        for key, value in response.headers.items()
-        if key.lower() not in {"x-bridge-fallback-model", "x-bridge-fallback-attempts"}
-    }
-    headers.update({"x-bridge-fallback-model": model, "x-bridge-fallback-attempts": str(count)})
-    success = 200 <= response.status_code < 300
-    return replace(
-        response,
-        headers=headers,
-        payload={**response.payload, "model": public_model} if success else response.payload,
-        stream=_ModelStream(response.stream, public_model, ready.first)
-        if response.stream is not None and success
-        else response.stream,
-    )
+def _present(ready: _Ready, public: str, model: str, count: int) -> DispatchResponse:
+    r = ready.response
+    drop = {"x-bridge-fallback-model", "x-bridge-fallback-attempts"}
+    hdrs = {k: v for k, v in r.headers.items() if k.lower() not in drop}
+    hdrs |= {"x-bridge-fallback-model": model, "x-bridge-fallback-attempts": str(count)}
+    ok, src = 200 <= r.status_code < 300, r.stream
+    body = {**r.payload, "model": public} if ok else r.payload
+    stream = _ModelStream(src, public, ready.first) if src is not None and ok else src
+    return replace(r, headers=hdrs, payload=body, stream=stream)
 
 
 @dataclass(slots=True)
 class FallbackDispatcher:
     """Dispatch принимает исходный запрос; send не должен писать байты клиенту."""
 
-    catalog: FallbackCatalog
+    catalog: _mfc.FallbackCatalog
     ports: DispatchPorts
     env: Mapping[str, str] | None = None
 
@@ -154,150 +126,173 @@ class FallbackDispatcher:
         if not isinstance(alias, str):
             raise ValueError("model must be a string")
         env = os.environ if self.env is None else self.env
-        enabled = env.get("BRIDGE_MODEL_FALLBACK_ENABLED", "false").strip().lower() == "true"
+        flag = env.get("BRIDGE_MODEL_FALLBACK_ENABLED", "false").strip().lower()
         chain = self.catalog.chains.get(alias)
-        if not enabled or chain is None:
+        if flag != "true" or chain is None:
             return await self._direct(request, chain)
         rules = QuotaRules.from_config(self.catalog.quota_rules, env=env)
-        run = _Run(alias, chain, self.ports.monotonic() + self.catalog.total_budget_s)
-        for candidate in chain.candidates:
-            if candidate_blocked(self.ports.breaker, candidate):
-                run.attempts.append((candidate.model, "blocked"))
-        for candidate in self.catalog.select_candidates(alias, request, self.ports.breaker):
+        prep = _ov.prepare_alias_request(
+            request, alias, chain, chars_per_token=self.catalog.chars_per_token
+        )
+        dl = self.ports.monotonic() + self.catalog.total_budget_s
+        run = _Run(alias, chain, dl, provenance=prep.estimate_provenance)
+        for cand in self._select(run, prep):
             if self.ports.monotonic() >= run.deadline:
                 break
-            response = await self._candidate(apply_fallback_overrides(request, chain, candidate), run, rules)
-            if response is not None:
-                return response
+            req = _ov.apply_fallback_overrides(prep.payload, chain, cand)
+            if (resp := await self._candidate(req, run, rules)) is not None:
+                return resp
         return self._exhausted(run, rules)
 
-    async def _direct(self, request: Payload, chain: FallbackChain | None) -> DispatchResponse:
-        model = chain.disabled_target if chain else str(request["model"])
-        response = await self.ports.send(apply_fallback_overrides(request, chain), None)
-        if response.status_code in (402, 408, 429) or response.status_code >= 500:
-            _ = self.ports.record_start_failure(model, f"http_{response.status_code}")
+    def _select(
+        self, run: _Run, prep: _ov.PreparedAliasRequest
+    ) -> tuple[_mfc.FallbackCandidate, ...]:
+        brk, ch, cat = self.ports.breaker, run.chain, self.catalog
+        blk = [c.model for c in ch.candidates if _mfc.candidate_blocked(brk, c)]
+        run.attempts.extend((m, "blocked") for m in blk)
+        over = ch.max_images is not None and prep.retained_image_count > ch.max_images
+        skip = over or prep.budget_error_code == "context_budget_exhausted"
+        sel = () if skip else cat.select_candidates(run.alias, prep.payload, brk)
+        sids = {c.model for c in sel}
+        rejs = _ov.collect_local_rejections(ch, prep, sids, set(blk), allow_paid=cat.allow_paid)
+        run.rejections.extend(rejs)
+        return sel
+
+    async def _direct(
+        self, request: Payload, chain: _mfc.FallbackChain | None
+    ) -> DispatchResponse:
+        alias = str(request["model"])
+        model = chain.disabled_target if chain else alias
+        payload: Payload = request
+        if chain is not None:
+            cpt = self.catalog.chars_per_token
+            payload = _ov.prepare_alias_request(
+                request, alias, chain, chars_per_token=cpt, target_model=model
+            ).payload
+        resp = await self.ports.send(_ov.apply_fallback_overrides(payload, chain), None)
+        if resp.status_code in (402, 408, 429) or resp.status_code >= 500:
+            _ = self.ports.record_start_failure(model, f"http_{resp.status_code}")
         if chain is None:
-            return response
-        public = str(request["model"]) if chain.preserve_alias_in_response else model
-        return _present(_Ready(response), public, model, 1)
+            return resp
+        public = alias if chain.preserve_alias_in_response else model
+        return _present(_Ready(resp), public, model, 1)
 
     async def _open(self, request: Payload, timeout: float) -> _Ready:
-        response = await self.ports.send(request, timeout)
-        if response.stream is None or not 200 <= response.status_code < 300:
-            return _Ready(response)
+        resp = await self.ports.send(request, timeout)
+        if resp.stream is None or not 200 <= resp.status_code < 300:
+            return _Ready(resp)
         try:
-            first = await anext(response.stream)
+            first = await anext(resp.stream)
         except BaseException as exc:
-            await response.stream.aclose()
+            await resp.stream.aclose()
             if isinstance(exc, StopAsyncIteration):
                 raise OSError("empty upstream stream") from None
             raise
-        return _Ready(response, first)
+        return _Ready(resp, first)
 
     async def _attempt(self, request: Payload, run: _Run) -> _Ready | None:
-        remaining = run.deadline - self.ports.monotonic()
-        if remaining <= 0:
+        rem = run.deadline - self.ports.monotonic()
+        if rem <= 0:
             return None
         model = str(request["model"])
-        timeout = min(remaining, self.catalog.attempt_first_byte_timeout_s)
+        tout = min(rem, self.catalog.attempt_first_byte_timeout_s)
         try:
-            ready = await asyncio.wait_for(self._open(request, timeout), timeout)
+            ready = await asyncio.wait_for(self._open(request, tout), tout)
         except CandidateSkippedError as exc:
-            run.attempts.append((model, exc.reason))
-            if (delay := _positive_delay(exc.retry_after_s)) is not None:
+            why = exc.reason
+            if why in _ov.ADMISSION_REJECTION_REASONS:
+                run.rejections.append(
+                    {"candidate": model, "reason": why, "local": True}
+                )
+            else:
+                run.attempts.append((model, why))
+            if (delay := _pos_delay(exc.retry_after_s)) is not None:
                 run.retry_at.append(self.ports.monotonic() + delay)
             return None
         except PermissionError:
             run.attempts.append((model, "permission_denied"))
             return None
         except (TimeoutError, OSError) as exc:
-            reason = "first_byte_timeout" if isinstance(exc, TimeoutError) else "pre_first_byte_failure"
-            run.attempts.append((model, reason))
-            _ = self.ports.record_start_failure(model, reason)
+            is_to = isinstance(exc, TimeoutError)
+            why = "first_byte_timeout" if is_to else "pre_first_byte_failure"
+            run.attempts.append((model, why))
+            _ = self.ports.record_start_failure(model, why)
             return None
         return await self._finish_attempt(ready, run, model)
 
-    async def _finish_attempt(self, ready: _Ready, run: _Run, model: str) -> _Ready | None:
-        status = ready.response.status_code
-        if status != 429:
-            run.attempts.append((model, "ok" if 200 <= status < 300 else f"http_{status}"))
-        if status in (402, 408) or status >= 500:
-            _ = self.ports.record_start_failure(model, f"http_{status}")
+    async def _finish_attempt(
+        self, ready: _Ready, run: _Run, model: str
+    ) -> _Ready | None:
+        st = ready.response.status_code
+        if st != 429:
+            run.attempts.append((model, "ok" if 200 <= st < 300 else f"http_{st}"))
+        if st in (402, 408) or st >= 500:
+            _ = self.ports.record_start_failure(model, f"http_{st}")
             if ready.response.stream is not None:
                 await ready.response.stream.aclose()
             return None
         return ready
 
     def _quota(
-        self, response: DispatchResponse, run: _Run, rules: QuotaRules, model: str
+        self, resp: DispatchResponse, run: _Run, rules: QuotaRules, model: str
     ) -> QuotaClassification:
-        body = response.body or json.dumps(response.payload, ensure_ascii=False).encode("utf-8")
-        decision = classify_429(response.headers, body, rules)
-        reason = "429_quota" if decision.is_quota else "http_429"
-        run.attempts.append((model, reason))
-        if decision.is_quota:
-            meta = self._candidate_meta(run, model)
-            pair = quota_pair_key(meta)
-            self.ports.breaker.record_429(pair or model, ttl_s=decision.reset_s, reason=reason)
-            scope = scope_key(meta)
-            if scope:
-                self.ports.breaker.record_429(scope, ttl_s=decision.reset_s, reason=reason)
-            run.retry_at.append(self.ports.monotonic() + decision.reset_s)
+        raw = resp.body or json.dumps(resp.payload, ensure_ascii=False).encode()
+        dec = classify_429(resp.headers, raw, rules)
+        why = "429_quota" if dec.is_quota else "http_429"
+        run.attempts.append((model, why))
+        if dec.is_quota:
+            meta = next(c for c in run.chain.candidates if c.model == model)
+            pair = _mfc.quota_pair_key(meta)
+            self.ports.breaker.record_429(pair or model, ttl_s=dec.reset_s, reason=why)
+            if scope := _mfc.scope_key(meta):
+                self.ports.breaker.record_429(scope, ttl_s=dec.reset_s, reason=why)
+            run.retry_at.append(self.ports.monotonic() + dec.reset_s)
         else:
-            _ = self.ports.record_start_failure(model, reason)
-            if decision.retry_after_s is not None:
-                run.retry_at.append(self.ports.monotonic() + decision.retry_after_s)
-        return decision
+            _ = self.ports.record_start_failure(model, why)
+            if dec.retry_after_s is not None:
+                run.retry_at.append(self.ports.monotonic() + dec.retry_after_s)
+        return dec
 
-    @staticmethod
-    def _candidate_meta(run: _Run, model: str) -> FallbackCandidate:
-        return next(c for c in run.chain.candidates if c.model == model)
+    async def _sleep_retry(
+        self, dec: QuotaClassification, run: _Run, retried: bool
+    ) -> bool:
+        delay, rem = dec.retry_after_s, run.deadline - self.ports.monotonic()
+        if retried or not dec.retry_allowed or delay is None or delay >= rem:
+            return False
+        try:
+            await asyncio.wait_for(self.ports.sleep(delay), rem)
+        except TimeoutError:
+            return False
+        return True
 
-    async def _candidate(self, request: Payload, run: _Run, rules: QuotaRules) -> DispatchResponse | None:
+    async def _candidate(
+        self, request: Payload, run: _Run, rules: QuotaRules
+    ) -> DispatchResponse | None:
         model = str(request["model"])
-        meta = self._candidate_meta(run, model)
+        meta = next(c for c in run.chain.candidates if c.model == model)
         for retried in (False, True):
-            if candidate_blocked(self.ports.breaker, meta):
+            if _mfc.candidate_blocked(self.ports.breaker, meta):
                 return None
             ready = await self._attempt(request, run)
             if ready is None:
                 return None
             if ready.response.status_code != 429:
-                public = run.alias if run.chain.preserve_alias_in_response else model
-                return _present(ready, public, model, _network_attempts(run.attempts))
-            decision = self._quota(ready.response, run, rules, model)
+                pub = run.alias if run.chain.preserve_alias_in_response else model
+                cnt = _ov.network_attempt_count(run.attempts)
+                return _present(ready, pub, model, cnt)
+            dec = self._quota(ready.response, run, rules, model)
             if ready.response.stream is not None:
                 await ready.response.stream.aclose()
-            delay, remaining = decision.retry_after_s, run.deadline - self.ports.monotonic()
-            if retried or not decision.retry_allowed or delay is None or delay >= remaining:
-                return None
-            try:
-                await asyncio.wait_for(self.ports.sleep(delay), remaining)
-            except TimeoutError:
+            if not await self._sleep_retry(dec, run, retried):
                 return None
         return None
 
     def _exhausted(self, run: _Run, rules: QuotaRules) -> DispatchResponse:
-        now = self.ports.monotonic()
-        remaining = [deadline - now for deadline in run.retry_at if deadline > now]
-        # Порт bool не раскрывает TTL ранее сохранённых блокировок: используем конфиг.
-        retry = min(min(remaining, default=rules.cooldown_default_s), rules.cooldown_max_s)
-        cap = int(rules.cooldown_max_s) if rules.cooldown_max_s >= 1 else None
-        retry_after = max(1, min(math.ceil(retry), cap) if cap is not None else math.ceil(retry))
-        has_quota = any(reason in _QUOTA_CLASSES for _, reason in run.attempts)
-        attempts = [{"model": model, "class": reason} for model, reason in run.attempts]
-        return DispatchResponse(
-            status_code=run.chain.exhausted_status_code if has_quota else 503,
-            headers={
-                "Retry-After": str(retry_after),
-                "x-bridge-fallback-attempts": str(_network_attempts(run.attempts)),
-            },
-            payload={
-                "error": {
-                    "message": "No eligible fallback candidate succeeded",
-                    "type": "rate_limit_error" if has_quota else "service_unavailable_error",
-                    "code": "fallback_chain_exhausted",
-                    "attempts": attempts,
-                }
-            },
+        now, dflt = self.ports.monotonic(), rules.cooldown_default_s
+        wait = _ov.retry_after_seconds(run.retry_at, now, dflt, rules.cooldown_max_s)
+        code, prov = run.chain.exhausted_status_code, run.provenance
+        st, net, body = _ov.build_exhausted_result(
+            run.alias, run.attempts, run.rejections, exhausted_status_code=code, estimate_provenance=prov
         )
+        hdrs = {"Retry-After": str(wait), "x-bridge-fallback-attempts": str(net)}
+        return DispatchResponse(status_code=st, headers=hdrs, payload=body)

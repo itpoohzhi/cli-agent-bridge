@@ -23,7 +23,7 @@ SCHEMA = (
     "usage_source VARCHAR, usage_missing_reason VARCHAR, cache_creation_tokens INTEGER, "
     "turn_id VARCHAR, canon_version VARCHAR, history_digest_prefix VARCHAR, "
     "fallback_count INTEGER, retry_count INTEGER, hash_mismatch_count INTEGER, bridge_source VARCHAR, "
-    "effort VARCHAR, account_id VARCHAR, plan VARCHAR, total_credits DOUBLE"
+    "effort VARCHAR, account_id VARCHAR, plan VARCHAR, total_credits DOUBLE, finish_reason VARCHAR"
 )
 COLUMNS: tuple[tuple[str, str], ...] = tuple((n, t) for n, t in (part.split() for part in SCHEMA.split(", ")))
 NAMES = tuple(name for name, _ in COLUMNS)
@@ -51,6 +51,7 @@ MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("account_id", "VARCHAR"),
     ("plan", "VARCHAR"),
     ("total_credits", "DOUBLE"),
+    ("finish_reason", "VARCHAR"),
 )
 _OK = "(status_code >= 200 AND status_code < 400)"
 _Q = "quantile_cont({}, {})"
@@ -216,7 +217,7 @@ def make_row(event: Mapping[str, Any], max_len: int | None = None, scan_len: int
     vals["auth_mode"] = first_truthy(vals["auth_mode"], "none")
     present = vals["usage_present"]
     vals["usage_present"] = None if present is None else bool(present)
-    for key in ("usage_source", "usage_missing_reason", "effort", "account_id", "plan"):
+    for key in ("usage_source", "usage_missing_reason", "effort", "account_id", "plan", "finish_reason"):
         vals[key] = first_truthy(vals[key], None)
     return tuple(_coerce(typ, vals[name]) for name, typ in COLUMNS)
 
