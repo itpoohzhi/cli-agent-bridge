@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Final, cast
+from typing import Final
 
+from core.tool_block_telemetry import (
+    DuplicateJsonKeyError, format_malformed_telemetry_suffix, loads_strict_no_dups,
+    try_loads_no_dups as _try_loads,
+)
 from core.tool_json_repair import (
     repair_invalid_json_escapes, repair_json_quotes_strict, repair_missing_closing_brace,
     repair_trailing_tool_noise, resolve_odd_quote_tool_close,
@@ -102,13 +105,6 @@ def recover_trailing_braces(
     return _recover_tail(text, max_extra_braces=max_extra_braces, allow_semicolon=True)
 
 
-def _try_loads(text: str) -> tuple[bool, object]:
-    try:
-        return True, cast("object", json.loads(text, strict=False))
-    except (ValueError, RecursionError):
-        return False, None
-
-
 def _try_candidate(
     candidate: str, *, allow_quote: bool = False, allow_semicolon: bool = False
 ) -> tuple[bool, object]:
@@ -154,13 +150,15 @@ def loads_tolerant_json(
 ) -> object:
     """Толерантный JSON-конвейер: strict -> escape -> schema-rescue -> quote-repair."""
     try:
-        return cast("object", json.loads(text, strict=False))
+        return loads_strict_no_dups(text)
     except (ValueError, RecursionError) as exc:
         if isinstance(exc, RecursionError):
             raise ValueError("JSON is nested too deeply") from exc
+        if isinstance(exc, DuplicateJsonKeyError):
+            raise
         cleaned = strict_tool_artifact_text(text, enabled=json_repair_enabled)
         if cleaned != text:
-            return cast("object", json.loads(cleaned, strict=False))
+            return loads_strict_no_dups(cleaned)
         escaped = (
             repair_invalid_json_escapes(text) if json_repair_enabled
             else repair_invalid_single_quote_escape(text)
@@ -278,7 +276,8 @@ def format_malformed_tool_block_log(
     center = (rel if redact_fn is None or len(redacted) == len(pre_window)
         else min(len(redacted), len(redact_fn(pre_window[:rel])))
     )
-    return f"malformed tool_call block raw={redacted[max(0, center - win) : center + win]}"
+    window = redacted[max(0, center - win) : center + win]
+    return f"malformed tool_call block raw={window} {format_malformed_telemetry_suffix(raw_block, err_pos=err_pos)}"
 
 
 def odd_span_regex(open_tag: str, close_tag: str) -> re.Pattern[str]:

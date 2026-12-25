@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, cast, override
 
+from core.tool_block_telemetry import loads_strict_no_dups
 from core.tool_mode import ToolMode
 
 
@@ -128,12 +129,29 @@ def _coerce_arguments(raw_args: Any) -> dict[str, Any] | None:
         return dict(raw_map)
     if isinstance(raw_args, str):
         try:
-            parsed: Any = json.loads(raw_args)
-        except json.JSONDecodeError:
+            parsed: Any = loads_strict_no_dups(raw_args)
+        except (ValueError, RecursionError):
             return None
         parsed_map = _as_mapping(parsed)
         return dict(parsed_map) if parsed_map is not None else None
     return None
+
+
+def _required_arguments(raw_schema: Any) -> tuple[str, ...]:
+    """`required` из flat / `parameters` / `function.parameters` схемы (как в tools/list)."""
+    schema = _as_mapping(raw_schema)
+    if schema is None:
+        return ()
+    fn = _as_mapping(schema.get("function"))
+    if fn is not None:
+        schema = fn
+    params = _as_mapping(schema.get("parameters") or schema.get("inputSchema"))
+    if params is not None:
+        schema = params
+    required = schema.get("required")
+    if not isinstance(required, (list, tuple)):
+        return ()
+    return tuple(key for key in cast("tuple[Any, ...]", required) if isinstance(key, str))
 
 
 class McpToolCaptureSession:
@@ -201,6 +219,12 @@ class McpToolCaptureSession:
             self._spec.server_name)
         if self._spec.tool_schemas and canonical not in self._spec.tool_schemas:
             return McpRpcResponse(200, _rpc_err(req_id, -32602, f"unknown tool: {canonical}"))
+        if canonical in self._spec.tool_schemas:
+            required = _required_arguments(self._spec.tool_schemas[canonical])
+            missing = [key for key in required if key not in args_dict]
+            if missing:
+                return McpRpcResponse(200, _rpc_err(req_id, -32602,
+                    f"missing required arguments: {', '.join(missing)}"))
         with self._lock:
             if len(self._captured_calls) >= self._spec.max_calls:
                 return McpRpcResponse(200, _rpc_err(req_id, -32002, "tool capture limit exceeded"))
