@@ -244,9 +244,28 @@ def extract_claude_usage(payload: Mapping[str, Any]) -> UsageUpdate | None:
     return update
 
 
-def extract_agy_usage(payload: Mapping[str, Any]) -> UsageUpdate | None:
-    """Extract Agy stream-json UsageUpdate from result frames."""
-    return extract_usage_by_policy(payload, _AGY_POLICY)
+def _agy_total_proves_inclusive_output(update: UsageUpdate) -> bool:
+    """True when total == input + output, i.e. thinking is already inside output_tokens."""
+    total, in_tok, out_tok = update.reported_total_tokens, update.input_tokens, update.output_tokens
+    if not (type(total) is int and type(in_tok) is int and type(out_tok) is int):
+        return False
+    if min(total, in_tok, out_tok) < 0 or total != in_tok + out_tok:
+        return False
+    reasoning = update.reasoning_tokens
+    return reasoning is None or (type(reasoning) is int and 0 <= reasoning <= out_tok)
+
+
+def extract_agy_usage(
+    payload: Mapping[str, Any], *, scope: UsageScope = UsageScope.TURN_SNAPSHOT
+) -> UsageUpdate | None:
+    """Extract Agy stream-json UsageUpdate from step_update or result frames."""
+    update = extract_usage_by_policy(payload, _AGY_POLICY)
+    if update is None:
+        return None
+    update = replace(update, scope=scope)
+    if _agy_total_proves_inclusive_output(update):
+        return replace(update, output_includes_reasoning=True)
+    return update
 
 
 def extract_opencode_usage(payload: Mapping[str, Any]) -> UsageUpdate | None:

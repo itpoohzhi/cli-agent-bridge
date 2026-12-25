@@ -28,6 +28,7 @@ from core.stdio_resident.protocol_driver import (
     StreamJsonDriver,
 )
 from core.stdio_resident.usage_extract import extract_agy_usage
+from core.turn_usage import UsageScope
 
 __all__ = [
     "FLAG_AGY_RESIDENT",
@@ -199,7 +200,15 @@ class AgyStreamJsonDriver(StreamJsonDriver):
         think = self._extract_string(payload, _REASONING_KEYS)
         calls = self._calls(payload)
         chunk = self._chunk(payload, text, think, calls, err)
-        return replace(chunk, is_terminal=True, is_tool_stop=False, usage=extract_agy_usage(payload))
+        # num_turns > 1: result.usage — накопленная сумма сессии, не снимок хода.
+        num_turns = inner.get("num_turns", payload.get("num_turns"))
+        scope = (
+            UsageScope.SESSION_COUNTER
+            if type(num_turns) is int and num_turns > 1
+            else UsageScope.TURN_SNAPSHOT
+        )
+        usage = extract_agy_usage(payload, scope=scope)
+        return replace(chunk, is_terminal=True, is_tool_stop=False, usage=usage)
 
     def _result_error(self, payload: _Dict, inner: _Dict, text: str) -> str | None:
         if (error := self._error_text(inner) or self._error_text(payload)) is not None:
@@ -213,7 +222,11 @@ class AgyStreamJsonDriver(StreamJsonDriver):
         calls = self._calls(step) or self._calls(payload)
         text, think, calls = self._step_fields(kind, step, calls)
         err = self._error_text(step) or self._error_text(payload)
-        return self._chunk(payload, text, think, calls, err)
+        chunk = self._chunk(payload, text, think, calls, err)
+        if str(step.get("state") or "").upper() == "DONE" and step.get("usage"):
+            usage = extract_agy_usage(step, scope=UsageScope.TURN_SNAPSHOT)
+            return replace(chunk, usage=usage)
+        return chunk
 
     def _step_fields(
         self, kind: str, step: _Dict, calls: list[_Dict]
