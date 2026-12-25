@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 TransportClass = Literal["stdio_resident", "local_sub_bridge", "http_passthrough"]
@@ -46,8 +46,6 @@ def _caps(
     certified: str = "",
     zc: ZeroCanonAttestation = "none",
     backends: tuple[str, ...] = (),
-    nonstream_zc_kinds: tuple[str, ...] = (),
-    require_clean_home_flag: bool = False,
 ) -> DriverCapabilities:
     return DriverCapabilities(
         vendor,
@@ -63,8 +61,6 @@ def _caps(
         certified_binary_hash=certified,
         zero_canon_attestation=zc,
         backend_ids=backends,
-        nonstream_zc_kinds=nonstream_zc_kinds,
-        require_clean_home_flag=require_clean_home_flag,
     )
 
 
@@ -121,15 +117,17 @@ DEFAULT_CAPABILITIES: Mapping[str, DriverCapabilities] = {
         zc="clean_home_stdio",
         backends=("qoder-acp",),
     ),
-    "agy-stream-json": _caps(
-        "agy",
-        "agy-stream-json",
-        "stdio_resident",
-        warm=True,
-        reset=True,
-        slots=16,
-        zc="clean_home_stdio",
-        backends=("agy",),
+    "agy-stream-json": replace(
+        _caps(
+            "agy",
+            "agy-stream-json",
+            "stdio_resident",
+            warm=True,
+            reset=True,
+            slots=16,
+            zc="clean_home_stdio",
+            backends=("agy",),
+        ),
         nonstream_zc_kinds=("stdio_resident", "agy"),
         require_clean_home_flag=True,
     ),
@@ -143,6 +141,14 @@ DEFAULT_CAPABILITIES: Mapping[str, DriverCapabilities] = {
 }
 
 
+def _find_caps(table: Mapping[str, DriverCapabilities], key: str) -> DriverCapabilities | None:
+    """Ищет capabilities по ключу таблицы, затем по vendor_id или protocol."""
+    found = table.get(key)
+    if found is not None:
+        return found
+    return next((item for item in table.values() if item.vendor_id == key or item.protocol == key), None)
+
+
 def effective_capabilities(
     protocol_or_vendor: str,
     *,
@@ -152,30 +158,11 @@ def effective_capabilities(
     """Возвращает capabilities и отключает logical reset при дрейфе бинаря."""
     table = DEFAULT_CAPABILITIES if registry is None else registry
     key = str(protocol_or_vendor or "")
-    found = table.get(key)
-    if found is None:
-        found = next((item for item in table.values() if item.vendor_id == key or item.protocol == key), None)
+    found = _find_caps(table, key)
     if found is None:
         return DriverCapabilities(key, key, "http_passthrough")
     if found.certified_binary_hash and runtime_binary_hash and runtime_binary_hash != found.certified_binary_hash:
-        return DriverCapabilities(
-            found.vendor_id,
-            found.protocol,
-            found.transport_class,
-            found.supports_warm_zero_canon,
-            False,
-            found.supports_keyed_single_turn,
-            found.supports_clean_home_attest,
-            found.supports_affinity_routing,
-            found.max_slots,
-            found.max_wait_queue,
-            found.max_rss_mb,
-            found.certified_binary_hash,
-            found.zero_canon_attestation,
-            found.backend_ids,
-            nonstream_zc_kinds=found.nonstream_zc_kinds,
-            require_clean_home_flag=found.require_clean_home_flag,
-        )
+        return replace(found, supports_logical_context_reset=False)
     return found
 
 

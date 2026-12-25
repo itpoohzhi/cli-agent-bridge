@@ -138,11 +138,7 @@ class TurnFailure(RuntimeError):
     pass
 
 
-@pytest.mark.parametrize('fail_during_turn', [False, True])
-def test_clean_home_contents_and_cleanup(
-    tmp_path: Path, fail_during_turn: bool,
-) -> None:
-    source = tmp_path / 'source'
+def _seed_source(source: Path) -> tuple[Path, dict[str, Any]]:
     seed_auth(source)
     settings = source / SETTINGS
     settings.parent.mkdir(parents=True, exist_ok=True)
@@ -158,6 +154,71 @@ def test_clean_home_contents_and_cleanup(
     settings.write_text(json.dumps(raw_settings), encoding='utf-8')
     for name in AGY_CANON_FILE_NAMES:
         (source / name).write_text('source-only content', encoding='utf-8')
+    return settings, raw_settings
+
+
+def _assert_isolation_flags(isolation: Any) -> None:
+    assert isolation.zero_canon_clean_home is True
+    assert isolation.is_zero_canon is True
+    assert isolation.extra_cli_flags == FLAGS
+
+
+def _assert_isolation_env(isolation: Any, source: Path, home: Path, cwd: Path) -> None:
+    assert home.is_dir()
+    assert cwd.is_dir()
+    assert home != source
+    assert isolation.env['HOME'] == str(home)
+    assert Path(isolation.env['XDG_CONFIG_HOME']).is_relative_to(home)
+    assert 'BRIDGE_KEY' not in isolation.env
+    assert 'AGY_REAL_HOME' not in isolation.env
+
+
+def _assert_auth_copied(source: Path, home: Path) -> None:
+    for relative in AGY_ZC_AUTH_RELPATHS:
+        copied = home / relative
+        assert copied.read_bytes() == (source / relative).read_bytes()
+        assert not copied.is_symlink()
+        assert_mode(copied, 0o600)
+
+
+def _assert_filtered_settings(home: Path, raw_settings: dict[str, Any]) -> None:
+    filtered_path = home / SETTINGS
+    filtered = json.loads(filtered_path.read_text(encoding='utf-8'))
+    assert filtered == {
+        key: value for key, value in raw_settings.items()
+        if key in {'selectedAuthType', 'theme', 'security', 'auth'}
+    } | {'hooks': {}, 'mcpServers': {}}
+    assert_mode(filtered_path, 0o600)
+
+
+def _assert_empty_layout(home: Path) -> None:
+    base = home / '.gemini' / 'antigravity-cli'
+    for relative, mode in (
+        ('builtin/skills', 0o500), ('builtin/plugins', 0o500),
+        ('conversations', 0o700), ('brain', 0o700),
+    ):
+        directory = base / relative
+        assert directory.is_dir()
+        assert list(directory.iterdir()) == []
+        assert_mode(directory, mode)
+    for name in AGY_CANON_FILE_NAMES:
+        assert list(home.rglob(name)) == []
+
+
+def _assert_turn_contents(isolation: Any, source: Path, raw_settings: dict[str, Any]) -> None:
+    home = Path(isolation.ephemeral_home)
+    cwd = Path(isolation.ephemeral_cwd)
+    _assert_isolation_flags(isolation)
+    _assert_isolation_env(isolation, source, home, cwd)
+    _assert_auth_copied(source, home)
+    _assert_filtered_settings(home, raw_settings)
+    _assert_empty_layout(home)
+
+
+@pytest.mark.parametrize('fail_during_turn', [False, True])
+def test_clean_home_contents_and_cleanup(tmp_path: Path, fail_during_turn: bool) -> None:
+    source = tmp_path / 'source'
+    settings, raw_settings = _seed_source(source)
     env = make_env(source)
     home: Path | None = None
     cwd: Path | None = None
@@ -165,45 +226,12 @@ def test_clean_home_contents_and_cleanup(
     def run_turn() -> None:
         nonlocal home, cwd
         with prepare_agy_turn_isolation(
-            make_ctx('zero-canon'), env, True,
-            namespace_dir=tmp_path / 'namespace',
+            make_ctx('zero-canon'), env, True, namespace_dir=tmp_path / 'namespace',
         ) as result:
             isolation = cast(Any, result)
-            assert isolation.zero_canon_clean_home is True
-            assert isolation.is_zero_canon is True
-            assert isolation.extra_cli_flags == FLAGS
             home = Path(isolation.ephemeral_home)
             cwd = Path(isolation.ephemeral_cwd)
-            assert home.is_dir()
-            assert cwd.is_dir()
-            assert home != source
-            assert isolation.env['HOME'] == str(home)
-            assert Path(isolation.env['XDG_CONFIG_HOME']).is_relative_to(home)
-            assert 'BRIDGE_KEY' not in isolation.env
-            assert 'AGY_REAL_HOME' not in isolation.env
-            for relative in AGY_ZC_AUTH_RELPATHS:
-                copied = home / relative
-                assert copied.read_bytes() == (source / relative).read_bytes()
-                assert not copied.is_symlink()
-                assert_mode(copied, 0o600)
-            filtered_path = home / SETTINGS
-            filtered = json.loads(filtered_path.read_text(encoding='utf-8'))
-            assert filtered == {
-                key: value for key, value in raw_settings.items()
-                if key in {'selectedAuthType', 'theme', 'security', 'auth'}
-            } | {'hooks': {}, 'mcpServers': {}}
-            assert_mode(filtered_path, 0o600)
-            base = home / '.gemini' / 'antigravity-cli'
-            for relative, mode in (
-                ('builtin/skills', 0o500), ('builtin/plugins', 0o500),
-                ('conversations', 0o700), ('brain', 0o700),
-            ):
-                directory = base / relative
-                assert directory.is_dir()
-                assert list(directory.iterdir()) == []
-                assert_mode(directory, mode)
-            for name in AGY_CANON_FILE_NAMES:
-                assert list(home.rglob(name)) == []
+            _assert_turn_contents(isolation, source, raw_settings)
             if fail_during_turn:
                 raise TurnFailure('failure inside isolated turn')
 

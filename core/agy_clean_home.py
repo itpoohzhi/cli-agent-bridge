@@ -210,6 +210,30 @@ def _isolation_flags() -> tuple[str, ...]:
     return (*flags, "--settings", zero_canon_settings_cli_arg())
 
 
+def _passthrough_isolation(ctx: object, child_env: Mapping[str, str]) -> AgyTurnIsolation:
+    """Describe a non Zero-Canon turn: caller env and cwd, no isolation."""
+    return AgyTurnIsolation(
+        env=dict(child_env), cwd=getattr(ctx, "cwd", None) or None, extra_cli_flags=(),
+        zero_canon_clean_home=False, is_zero_canon=False,
+    )
+
+
+def _setup_isolated_dir(source_home: Path, zc_root: Path) -> tuple[Path, Path]:
+    """Populate the clean home and ephemeral cwd under zc_root."""
+    zc_home = zc_root / "home"
+    ensure_private_dir(zc_home)
+    zc_cwd = make_ephemeral_zc_cwd(zc_root, prefix="cwd-")
+    try:
+        _copy_auth_files(source_home, zc_home)
+        _copy_filtered_settings(source_home, zc_home)
+        _seed_empty_layout(zc_home)
+        _assert_no_canon_files(zc_home, zc_cwd)
+    except BaseException:
+        cleanup_ephemeral_zc_cwd(zc_cwd)
+        raise
+    return zc_home, zc_cwd
+
+
 @contextmanager
 def prepare_agy_turn_isolation(
     ctx: object,
@@ -221,31 +245,17 @@ def prepare_agy_turn_isolation(
 ) -> Iterator[AgyTurnIsolation]:
     """Yield a fail-closed clean-home isolation for a single agy turn."""
     if not is_zero_canon_turn(ctx):
-        yield AgyTurnIsolation(
-            env=dict(child_env),
-            cwd=getattr(ctx, "cwd", None) or None,
-            extra_cli_flags=(),
-            zero_canon_clean_home=False,
-            is_zero_canon=False,
-        )
+        yield _passthrough_isolation(ctx, child_env)
         return
     if not zero_canon_enabled:
         raise AgyIsolationError(
-            "zero_canon_disabled",
-            "Zero-Canon isolation is disabled for agy",
-            http_status=503,
+            "zero_canon_disabled", "Zero-Canon isolation is disabled for agy", http_status=503,
         )
     source_home = _resolve_source_home(source_env if source_env is not None else child_env)
     zc_root = _build_root(namespace_dir)
     zc_cwd: Path | None = None
     try:
-        zc_home = zc_root / "home"
-        ensure_private_dir(zc_home)
-        zc_cwd = make_ephemeral_zc_cwd(zc_root, prefix="cwd-")
-        _copy_auth_files(source_home, zc_home)
-        _copy_filtered_settings(source_home, zc_home)
-        _seed_empty_layout(zc_home)
-        _assert_no_canon_files(zc_home, zc_cwd)
+        zc_home, zc_cwd = _setup_isolated_dir(source_home, zc_root)
         env = sanitize_zero_canon_env(child_env, zc_home)
         env.pop("AGY_REAL_HOME", None)
         yield AgyTurnIsolation(
