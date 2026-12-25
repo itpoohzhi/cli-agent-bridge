@@ -27,6 +27,7 @@ class EventKind(str, Enum):
 class EffectKind(str, Enum):
     SEND_FRAME, EMIT_DELTA, EMIT_TURN_ACK = "send_frame", "emit_delta", "emit_turn_ack"
     EMIT_TERMINAL, EMIT_ERROR = "emit_terminal", "emit_error"
+    EMIT_PROGRESS = "emit_progress"
 
 
 @dataclass(frozen=True)
@@ -67,6 +68,9 @@ class ProtocolState:
     requested_service_tier: str | None = None
     actual_service_tier: str | None = None
     exec_plan: codex_wire.ExecPlan | None = None
+    # item_id reasoning-элементов, чья сводка уже стримнута дельтами summaryTextDelta
+    # (защита от дубля при item/completed); живёт в пределах состояния слота.
+    streamed_summary_items: tuple[str, ...] = ()
 
 
 TransitionResult: TypeAlias = tuple[ProtocolState, tuple[ProtocolEffect, ...]]
@@ -250,8 +254,50 @@ def _on_delta(s: ProtocolState, channel: str, p: JsonMap) -> TransitionResult:
     if s.turn_id is None or p.get("threadId") != s.thread_id or p.get("turnId") != s.turn_id or not isinstance(delta, str):
         return s, ()
     dec = rs.on_useful_progress(rs.ReconnectState(seen=s.retry_errors_seen, terminal=s.phase in _TERMINAL_PHASES, thread_id=s.thread_id, turn_id=s.turn_id, epoch=s.epoch), thread_id=s.thread_id, turn_id=s.turn_id, epoch=s.epoch)
-    data: dict[str, object] = {"channel": channel, "delta": delta, "item_id": str(p.get("itemId", "")), "thread_id": s.thread_id, "turn_id": s.turn_id}
-    return replace(s, retry_errors_seen=dec.state.seen), (ProtocolEffect(EffectKind.EMIT_DELTA, data),)
+    item_id = str(p.get("itemId", ""))
+    s = replace(s, retry_errors_seen=dec.state.seen)
+    if channel == "reasoning_summary" and item_id and item_id not in s.streamed_summary_items:
+        s = replace(s, streamed_summary_items=(*s.streamed_summary_items, item_id))
+    data: dict[str, object] = {"channel": channel, "delta": delta, "item_id": item_id, "thread_id": s.thread_id, "turn_id": s.turn_id}
+    return s, (ProtocolEffect(EffectKind.EMIT_DELTA, data),)
+
+
+_ACTIVITY_METHODS: frozenset[str] = frozenset({
+    "item/started", "item/completed", "thread/tokenUsage/updated", "thread/status/changed",
+    "thread/settings/updated", "mcpServer/startupStatus/updated", "hook/started",
+    "hook/completed", "account/rateLimits/updated", "turn/moderationMetadata",
+})
+
+
+def _correlated_summary_text(p: JsonMap) -> str:
+    """Текст reasoning-сводки из `item/completed` (app-server отдаёт её только в финале item)."""
+    item = _as_map(p.get("item"))
+    if item is None or item.get("type") != "reasoning":
+        return ""
+    summary = item.get("summary")
+    if not isinstance(summary, list):
+        return ""
+    parts = [part for part in summary if isinstance(part, str) and part.strip()]
+    return "\n\n".join(parts)
+
+
+def _on_activity(s: ProtocolState, method: str, p: JsonMap) -> TransitionResult:
+    """Живые фреймы хода без клиентской дельты продлевают окно активности (AD-001)."""
+    if s.phase is not ProtocolPhase.TURN_ACTIVE or s.thread_id is None or s.turn_id is None:
+        return s, ()
+    if p.get("threadId") != s.thread_id or p.get("turnId") not in (None, s.turn_id):
+        return s, ()
+    effects: list[ProtocolEffect] = []
+    if method == "item/completed" and (summary := _correlated_summary_text(p)):
+        item = _as_map(p.get("item")) or {}
+        item_id = str(item.get("id", ""))
+        # F-001/F-008 (Совет r1): сводка, уже стримнутая дельтами summaryTextDelta,
+        # повторно не отдаётся — иначе клиент видит дубль reasoning. item без id
+        # сопоставить нельзя — отдаём (потеря данных хуже дубля).
+        if item_id not in s.streamed_summary_items:
+            effects.append(ProtocolEffect(EffectKind.EMIT_DELTA, {"channel": "reasoning", "delta": summary, "item_id": item_id, "thread_id": s.thread_id, "turn_id": s.turn_id}))
+    effects.append(ProtocolEffect(EffectKind.EMIT_PROGRESS, {"kind": method, "thread_id": s.thread_id, "turn_id": s.turn_id}))
+    return s, tuple(effects)
 
 
 def _on_turn_started(s: ProtocolState, p: JsonMap) -> TransitionResult:
@@ -270,6 +316,8 @@ def _on_turn_notification(s: ProtocolState, method: str, p: JsonMap) -> Transiti
         return _on_turn_completed(s, p)
     if method in _DELTAS:
         return _on_delta(s, _DELTAS[method], p)
+    if method in _ACTIVITY_METHODS:
+        return _on_activity(s, method, p)
     if method == "error":
         if p.get("threadId") not in (None, s.thread_id):
             return s, ()

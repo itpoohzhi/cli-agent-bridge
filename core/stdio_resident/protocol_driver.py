@@ -7,9 +7,12 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Protocol, cast, override, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast, override, runtime_checkable
 
 from core.turn_usage import UsageUpdate
+
+if TYPE_CHECKING:
+    from core.stdio_resident.turn_stream import AssembledStreamDelta
 
 
 @dataclass(frozen=True)
@@ -34,7 +37,13 @@ class DecodedChunk:
     error: str | None = None
     usage: UsageUpdate | None = None
     total_credits: float | None = None
+    progress: bool = False
     tool_activity: bool = False
+
+
+def progress_frame_is_empty(chunk: DecodedChunk, delta: "AssembledStreamDelta") -> bool:
+    """True, когда прогресс-чак не несёт полезной нагрузки для клиентского SSE-кадра."""
+    return chunk.progress and not (delta.content or delta.reasoning_content or delta.tool_calls or delta.is_terminal or delta.usage is not None or delta.total_credits is not None)
 
 
 @runtime_checkable

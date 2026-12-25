@@ -295,7 +295,7 @@ class TurnStreamAssembler:
         if _is_chunk_step_boundary(chunk):
             self.mark_step_boundary()
 
-        if chunk.text or chunk.reasoning or chunk.tool_calls:
+        if chunk.text or chunk.reasoning or chunk.tool_calls or chunk.progress:
             if self._on_activity is not None:
                 self._on_activity()
 

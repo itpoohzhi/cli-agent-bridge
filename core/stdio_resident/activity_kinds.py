@@ -11,7 +11,7 @@ from core.timeout_ladder import ActivityKind
 
 
 def useful_activity_kind(chunk: DecodedChunk | None, is_term: bool) -> ActivityKind | None:
-    """Полезный вид активности: terminal | tool_calls | tool_activity | text | reasoning."""
+    """Полезный вид активности: terminal | tool_calls | tool_activity | text | reasoning | progress."""
     if is_term:
         return ActivityKind.CONTENT
     if chunk is None:
@@ -22,6 +22,6 @@ def useful_activity_kind(chunk: DecodedChunk | None, is_term: bool) -> ActivityK
         return ActivityKind.TOOL_CALLS
     if getattr(chunk, "text", ""):
         return ActivityKind.CONTENT
-    if getattr(chunk, "reasoning", "") or getattr(chunk, "reasoning_text", ""):
+    if getattr(chunk, "reasoning", "") or getattr(chunk, "reasoning_text", "") or getattr(chunk, "progress", False):
         return ActivityKind.REASONING
     return None
