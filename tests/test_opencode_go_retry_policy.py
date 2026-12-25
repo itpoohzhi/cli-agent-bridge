@@ -166,13 +166,14 @@ def _ledger_reservation_cap(tmp_path, monkeypatch, model_id, route_patterns=None
 
 def test_ledger_allows_authenticated_route_opt_in_without_operation_id(tmp_path, monkeypatch):
     monkeypatch.setenv("BRIDGE_OPERATION_LEDGER_UNTRUSTED_ATTEMPT_CAP", "3")
-    assert _ledger_reservation_cap(tmp_path / "default", monkeypatch, "opencode-go/deepseek-v4.1-flash") == 1
+    # AD-002: без operation id маршрут вне allowlist получает cap 2 (primary + failover по pre-output 401/403).
+    assert _ledger_reservation_cap(tmp_path / "default", monkeypatch, "opencode-go/deepseek-v4.1-flash") == 2
     assert _ledger_reservation_cap(
         tmp_path / "opted", monkeypatch, "opencode-go/deepseek-v4.1-flash", "opencode-go/*"
     ) == 3
     assert _ledger_reservation_cap(
         tmp_path / "other", monkeypatch, "other/model", "opencode-go/*"
-    ) == 1
+    ) == 2
 
 
 def test_ledger_allows_gemini_4_neon_via_the_plist_allowlist_value(
@@ -195,7 +196,7 @@ def test_ledger_allows_gemini_4_neon_via_the_plist_allowlist_value(
     )
     assert (
         _ledger_reservation_cap(tmp_path / "other", monkeypatch, "other-model", routes)
-        == 1
+        == 2
     )
 
 

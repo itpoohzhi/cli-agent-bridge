@@ -1,7 +1,7 @@
 {
-  "compiled_at": "2026-12-26T02:00:38+0300",
+  "compiled_at": "2026-12-26T02:10:21+0300",
   "compiler_version": 1,
-  "fleet_sha256": "cb7c64825eea1af6101ea30230a641db354aa638537586e41841459c1aab4fb2",
+  "fleet_sha256": "c510480871e1372b33a6782d68c65d2bd6791891550ca98de93aa37d9c25a2d4",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
@@ -25,7 +25,7 @@
       "neuralwatt.yaml": "001ae3279579f44ebf2684f4c892303ee2f860fbb20823aa05acbf51ebab6e1a",
       "openai-key-2.yaml": "1478a3b76bf106fe3ba224f4a29302eadd142aa81de628d465b9b9cdb71e78d6",
       "openai-key-3.yaml": "5861a72e452d86474e6602475d4b33ed5519a87e1a1f86f7b3acd958f7a8b752",
-      "opencode-go-claude.yaml": "a51b2b1b0fef765fa7d497f2c940ce5dcda81364e7e26b43d5a9aa5b25573a4b",
+      "opencode-go-claude.yaml": "ffc222d915481eac07cb90035b7507bf0f5565eeb1741ba245fa55c30133358b",
       "opencode-go-step.yaml": "2cef1fda3f1dcf571d2e00950c0e2a2ac0dc4ac2819d1b570725ff7c41b19e5f",
       "opencode-go-sub1.yaml": "cfec5e987e81f50f9e2f1db08296d7b39ce6a91c53f1ff09d52f34a31a2d9913",
       "opencode-go-sub2.yaml": "a0a9a852f7751c54d875ebb71e526a585b263e85bebd9cb9d2533f3fdb5faea7",
@@ -38,7 +38,7 @@
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "55a6fe87995d38f55fe91c6ec3b76da0141106a132ec907954be07405c8f61a8"
+    "manifests_sha256": "0f955287dea4b0e7357dcdf1bdee097fdcb8d11894167be7b90b2aed8ae0b126"
   },
   "models": {
     "beam-free": {

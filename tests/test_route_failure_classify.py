@@ -18,7 +18,7 @@ from core.telemetry_hooks import known_model
 
 
 def test_constants() -> None:
-    assert ALLOWED_REFUSAL_STATUSES == frozenset({402, 408, 429, 502, 503, 504})
+    assert ALLOWED_REFUSAL_STATUSES == frozenset({401, 402, 403, 408, 409, 429, 502, 503, 504})
     assert CLOSED_ERROR_TYPES == frozenset(
         {"all_routes_open", "RouteRefusal", "pool_exhausted", "route_unavailable"}
     )
