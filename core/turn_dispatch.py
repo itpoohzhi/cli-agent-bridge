@@ -185,8 +185,9 @@ def _format_turn_output(result: Any, backend_kind: str) -> dict[str, Any]:
             for ev in result.events or ()
         ],
         "backend_kind": backend_kind,
-        "zero_canon_clean_home": getattr(result, "zero_canon_clean_home", False) is True,
     }
+    if (zc_clean := getattr(result, "zero_canon_clean_home", None)) is not None:
+        out["zero_canon_clean_home"] = zc_clean is True
     if (turn_usage := turn_usage_of(result)) is not None:
         out["usage"] = enrich_turn_usage_dict(out["usage"], turn_usage)
         out["turn_usage"] = turn_usage

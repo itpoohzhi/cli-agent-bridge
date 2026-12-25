@@ -15,7 +15,7 @@ from adapters.agy_runtime import AgyRuntime
 from adapters.agy_state import AgyAdapterState
 from core.agy_clean_home import AgyIsolationError
 from core.agy_zero_canon import AGY_ZC_AUTH_RELPATHS
-from core.backend_adapter import TurnContext
+from core.backend_adapter import TurnContext, TurnResult
 from core.turn_dispatch import _format_turn_output  # pyright: ignore[reportPrivateUsage]
 from core.zc_http_barrier import emit_nonstream_headers
 
@@ -264,3 +264,11 @@ def test_nonstream_zero_canon_forbids_tool_calls(tmp_path: Path) -> None:
     assert _emit(handler, out) is False
     error = _assert_refused(handler)
     assert "zero_canon_tool_calls_forbidden" in str(error["message"])
+
+
+def test_default_turn_result_keeps_non_agy_clean_home_unflagged() -> None:
+    out = _format_turn_output(TurnResult(), "stdio_resident")
+    assert "zero_canon_clean_home" not in out
+    handler = FakeHandler()
+    assert emit_nonstream_headers(handler, 19, [], ("standard", None), out, backend="muse") is True
+    assert handler.statuses == [200]

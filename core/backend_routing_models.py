@@ -209,4 +209,4 @@ class TurnResult:
     events: tuple[TurnEvent, ...] | None = None
     tool_calls: tuple[ToolCall, ...] = ()
     total_credits: float | None = None
-    zero_canon_clean_home: bool = False
+    zero_canon_clean_home: bool | None = None
