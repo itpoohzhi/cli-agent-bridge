@@ -14,6 +14,7 @@ from typing import Any, cast, override
 from adapters.agy_config import AgyConfigResolver
 from adapters.agy_runtime import AgyRuntime
 from adapters.agy_state import AgyAdapterState, NamespaceLockError
+from core.agy_resume_policy import agy_resume_enabled
 from core.adapter_hooks import (
     DrainStatus, HealthDetails, LifecycleDescriptor, LifecycleOwnership, LifecyclePhase,
     ResponseHeaderContext, ResponseHeaders, StartupResult,
@@ -59,6 +60,7 @@ class AgyBackendAdapter(BackendAdapter):
         self._started: bool = False
         self._closed: bool = False
         self._lifecycle_lock: threading.RLock = threading.RLock()
+        self._identity_secret: bytes = os.urandom(32)
 
     @staticmethod
     def _select_namespace(
@@ -85,6 +87,17 @@ class AgyBackendAdapter(BackendAdapter):
         source = os.environ if env is None else env
         return str(settings.get("launcher_path") or settings.get("wrapper")
                    or source.get("AGY_LAUNCHER_PATH") or "agy")
+
+    @property
+    @override
+    def uses_resident_identity(self) -> bool:  # pyright: ignore[reportIncompatibleVariableOverride]
+        """Идентичность чата нужна только при включённом resume."""
+        return agy_resume_enabled()
+
+    @override
+    def resident_identity_config(self) -> tuple[bytes, str, bool]:
+        """Включает HMAC-подпись identity без новых 401; без principal ход остаётся эфемерным."""
+        return (self._identity_secret, "agy-stream-json", False)
 
     @override
     def get_models(self) -> list[BackendModel]:
