@@ -30,6 +30,34 @@ _SAFE_REASONS = {
     503: "upstream unavailable (HTTP 503)",
 }
 
+# Единый SSOT-классификатор отказа слота: маркеры намеренно узкие — голые `credit`,
+# `payment`, `subscription`, `account`, `api key`, `billing` ложно ловят policy-отказы.
+CREDENTIAL_REFUSAL_KINDS: Final[frozenset[str]] = frozenset(
+    ("authentication_error", "invalid_api_key", "credit_exhausted", "payment_required")
+)
+CREDENTIAL_REFUSAL_MARKERS: Final[tuple[str, ...]] = (
+    "workspace access denied",
+    "credit exhausted",
+    "insufficient credit",
+    "subscription required",
+    "usage limit",
+    "go usage",
+    "payment required",
+    "invalid api key",
+    "quota exceeded",
+)
+_REJECT_REFUSAL_KINDS: Final[tuple[str, ...]] = (
+    "policy", "safety", "moderation", "content", "guardrail", "harm",
+    "prohibited", "filtered", "internal_model_forbidden", "authorization_denied",
+)
+# Голого "forbidden" здесь нет: обычный 403 без явного policy-контракта сохраняет
+# прежнюю auth/key-failover семантику (`test_plain_403_keeps_existing_auth_semantics_not_quota`).
+_REJECT_REFUSAL_MESSAGES: Final[tuple[str, ...]] = (
+    "policy", "safety", "moderation", "guardrail", "prohibited",
+    "content blocked", "content forbidden", "disallowed content", "harmful",
+    "filtered", "internal_model_forbidden", "authorization denied",
+)
+
 def parse_upstream_error(body: bytes) -> tuple[str, str]:
     """Извлекает `(error.type|code, error.message)` из JSON-тела отказа; мусор — пустые строки."""
     try:
@@ -44,6 +72,41 @@ def parse_upstream_error(body: bytes) -> tuple[str, str]:
     message = node.get("message") or ""
     return (kind if isinstance(kind, str) else "", message if isinstance(message, str) else "")
 
+def is_policy_refusal(status: int, body: bytes = b"") -> bool:
+    """`True` только для 403 с явным policy/safety-контрактом в теле.
+
+    Такой отказ НИКОГДА не считается отказом слота: другая учётка не меняет
+    решение модели (`AUTHZ_BYPASS`). Пустое/незнакомое тело остаётся нейтральным.
+    """
+    if status != 403:
+        return False
+    kind, message = parse_upstream_error(body)
+    key, text = kind.lower(), message.lower()
+    if key == "forbidden":
+        return True
+    if any(token in key for token in _REJECT_REFUSAL_KINDS):
+        return True
+    return any(token in text for token in _REJECT_REFUSAL_MESSAGES)
+
+def is_credential_refusal(status: int, body: bytes = b"") -> bool:
+    """`True` для credential/subscription отказа: слот можно заменить другим ключом.
+
+    `401` — безусловно credentials. У `403` приоритет у policy-контракта:
+    policy/safety-подобный отказ fail-closed (не повторяется), иначе решают
+    суженные маркеры/типы (`CREDENTIAL_REFUSAL_KINDS`/`CREDENTIAL_REFUSAL_MARKERS`).
+    """
+    if status == 401:
+        return True
+    if status != 403:
+        return False
+    if is_policy_refusal(status, body):
+        return False
+    kind, message = parse_upstream_error(body)
+    if kind.lower() in CREDENTIAL_REFUSAL_KINDS:
+        return True
+    text = message.lower()
+    return any(token in text for token in CREDENTIAL_REFUSAL_MARKERS)
+
 def is_route_refusal_status(
     status: int,
     body: bytes = b"",
@@ -54,15 +117,16 @@ def is_route_refusal_status(
 ) -> bool:
     """Отказ слота: defaults или явно настроенный статус маршрута.
 
-    429 требует `extra_statuses`; квотный переход также требует opt-in и
-    разные непустые quota_group. Расширение действует для статусов конкретного
-    маршрута. Если маршрут объявил `extra_error_types` и/или `message_markers`,
-    отказом считается только совпадение типа ошибки или маркера в сообщении
-    (без захардкоженных провайдерных эвристик ядра: 402 сам по себе и чужие
-    маркеры ничего не форсируют), чтобы не-Go 403 (`internal_model_forbidden`)
-    не повторялся другим ключом. Статус-only opt-in (ни типов, ни маркеров)
-    считает сам статус из `extra_statuses` явным объявлением отказа слота.
+    429 требует `extra_statuses`; квотный переход также требует opt-in и разные
+    непустые quota_group. Если маршрут объявил `extra_error_types` и/или
+    `message_markers`, отказом считается только совпадение типа ошибки или
+    маркера (без провайдерных эвристик ядра: 402 сам по себе и чужие маркеры
+    ничего не форсируют), чтобы не-Go 403 не повторялся другим ключом.
+    Статус-only opt-in считает статус из `extra_statuses` явным объявлением.
+    Policy/safety `403` (`is_policy_refusal`) — terminal при любом opt-in.
     """
+    if is_policy_refusal(status, body):
+        return False
     if status in DEFAULT_ROUTE_FAILOVER_STATUSES:
         return True
     if status not in frozenset(extra_statuses) & ALLOWED_FAILOVER_STATUSES:
@@ -122,6 +186,10 @@ class RouteFailover:
     def is_refusal(self, status: int, body: bytes = b"") -> bool:
         """Любой не-2xx — pre-commit кандидат; payload-контракт может сузить статус."""
         if 200 <= status < 300:
+            return False
+        # Policy/safety `403` — вердикт модели, а не слота: terminal даже при пустых
+        # `error_types`/`message_markers` и выключенном durable ledger.
+        if is_policy_refusal(status, body):
             return False
         if status in self.statuses and (self.error_types or self.message_markers):
             return self.matches(status, body)

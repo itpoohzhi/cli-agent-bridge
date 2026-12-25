@@ -18,11 +18,23 @@ import json
 import uuid
 
 from core.malformed_tool_policy import RetryContext, extract_retry_context
-from core.operation_ledger import AttemptDecision, OperationState, get_process_ledger, durable_retry_ledger_enabled
-from core.route_attempts import RouteRefusal
+from core.operation_ledger import AttemptDecision, DurableOperationLedger, OperationState, get_process_ledger, durable_retry_ledger_enabled
+from core.route_attempts import RouteRefusal, is_credential_refusal
 from core.sse_terminal_contract import TerminalReasonCode
 
 
+_NO_OPERATION_ID_CAP = 2  # primary + one failover after a pre-output credential refusal
+
+
+def _no_operation_id_cap(ledger: DurableOperationLedger, requested: int | None) -> int:
+    """Cap without an operation id: never above the hard cap or the caller's budget.
+
+    `requested_budget=0` means zero retries, i.e. exactly one total attempt, exactly
+    as `DurableOperationLedger.attempt_cap` reads the same field.
+    """
+    hard = ledger.config.hard_attempt_cap if ledger.config is not None else _NO_OPERATION_ID_CAP
+    budget = _NO_OPERATION_ID_CAP if requested is None else max(1, requested)
+    return min(_NO_OPERATION_ID_CAP, hard, budget)
 
 
 def _no_operation_id_route_allowed(route_id: str) -> bool:
@@ -71,8 +83,10 @@ class LedgerRetryReservation(RetryReservation):
         self.route_id = binding.model_id
         self.operation_id = self.context.operation_id or uuid.uuid4().hex
         cap = self.ledger.attempt_cap(self.context.operation_id, self.context.options) if self.ledger.available else 0
-        if not self.context.operation_id and self.context.options.trusted_caller and not _no_operation_id_route_allowed(self.route_id):
-            cap = 1
+        self._auth_failover_only = (not self.context.operation_id and self.context.options.trusted_caller
+                                    and not _no_operation_id_route_allowed(self.route_id))
+        if self.ledger.available and self._auth_failover_only:
+            cap = _no_operation_id_cap(self.ledger, self.context.options.requested_budget)
         self._initial_cap = cap
         self.decision = AttemptDecision(True, 0, cap, OperationState.NEW, '')
         self._released = False
@@ -134,7 +148,7 @@ class LedgerRetryReservation(RetryReservation):
         try:
             yield
         except BaseException as error:
-            _ = self.ledger.mark_uncommitted_failure(self.operation_id, self.route, permanent=_permanent(error))
+            self._record_failure(error)
             raise
         else:
             # Even an empty successful transport cannot be replayed automatically.
@@ -143,6 +157,18 @@ class LedgerRetryReservation(RetryReservation):
                 self.after_publish()
         finally:
             self.active = False
+
+    def _record_failure(self, error: BaseException) -> None:
+        # A pre-output credential refusal is the backend's verdict, not a committed operation:
+        # another backend may still serve. Policy-like 403s stay TERMINAL (`is_credential_refusal`).
+        auth = (not self.published and not self._published and isinstance(error, RouteRefusal)
+                and is_credential_refusal(error.status_code, error.response_body or b''))
+        auth_cap_hit = (not self.context.operation_id and auth
+                        and self.decision.attempt >= _NO_OPERATION_ID_CAP)
+        permanent = auth_cap_hit or (not auth and _permanent(error))
+        _ = self.ledger.mark_uncommitted_failure(self.operation_id, self.route, permanent=permanent)
+        if permanent or (self._auth_failover_only and not auth):
+            self._released = True
 
 
 def _permanent(error: BaseException) -> bool:

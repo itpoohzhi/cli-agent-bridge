@@ -8,6 +8,7 @@ required: false
 priority: 15
 routing: {weight: 0}
 owned_by: opencode-go-claude
+failover: {statuses: [402, 403], error_types: [credit_exhausted, payment_required], message_markers: ['workspace access denied', credit, subscription, 'usage limit', 'go usage', payment], pool: opencode-go, pool_label: 'OpenCode Go'}
 transport:
   bridge: {base_url: 'http://127.0.0.1:10830/go/v1'}
   direct:

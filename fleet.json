@@ -1284,6 +1284,24 @@
       "owned_by": "opencode-go-claude",
       "max_concurrent": 64,
       "base_url": "http://127.0.0.1:10830/go/v1",
+      "failover_statuses": [
+        402,
+        403
+      ],
+      "failover_error_types": [
+        "credit_exhausted",
+        "payment_required"
+      ],
+      "failover_message_markers": [
+        "workspace access denied",
+        "credit",
+        "subscription",
+        "usage limit",
+        "go usage",
+        "payment"
+      ],
+      "failover_pool": "opencode-go",
+      "failover_pool_label": "OpenCode Go",
       "quota_group": "opencode-go-claude",
       "api_key_ref": "file:~/.config/opencode/opencode-go.key",
       "headers_from_json": {
