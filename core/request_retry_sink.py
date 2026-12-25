@@ -7,7 +7,7 @@ import os
 from typing import Protocol, cast, final
 
 from core.backend_adapter import TurnResult
-
+from core.passthrough_client_gone import is_latched_client_gone, latch_client_gone, should_suppress_empty_result
 from core.refusal_error_view import MAX_REFUSAL_BODY_PARSE_BYTES
 from core.refusal_policy import UpstreamStreamRefusal
 from core.request_retry_orchestrator import RetryFailure
@@ -262,14 +262,16 @@ class RequestAttemptSink:
             self._drain_scan_tail()
         finally:
             self._forward_frames = False
-        if (
-            self.scope.flags.empty_result_detection_enabled
-            and not self.scope.content_committed
-            and self.scope.replay_safe
-            and self.scope.result() is BridgeResult.EMPTY_RESULT
-        ):
+        if not self.scope.content_committed and should_suppress_empty_result(self):
+            return
+        if self.scope.flags.empty_result_detection_enabled and not self.scope.content_committed and self.scope.replay_safe and self.scope.result() is BridgeResult.EMPTY_RESULT:
             raise RetryFailure("empty_result")
-        self._flush()
+        try:
+            self._flush()
+        except Exception:
+            if is_latched_client_gone(self):
+                latch_client_gone(self)
+            raise
 
 
 def note_native_frame(handler: object, data: str) -> None:
@@ -281,10 +283,7 @@ def note_native_frame(handler: object, data: str) -> None:
 
 def native_result(handler: object, result: TurnResult) -> None:
     scope = cast(object, getattr(handler, "_request_retry_scope", None))
-    if (
-        not isinstance(scope, RequestRetryScope)
-        or not scope.flags.empty_result_detection_enabled
-    ):
+    if not isinstance(scope, RequestRetryScope) or not scope.flags.empty_result_detection_enabled:
         return
     if scope.content_committed or not scope.replay_safe:
         return
