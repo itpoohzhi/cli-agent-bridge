@@ -222,7 +222,7 @@ def test_primary_and_alternates_follow_priority(compiled: Any) -> None:
         assert compiled.sidecar["models"][mid]["alternates"] == [
             {"provider": provider} for provider in DIRECT_ALTERNATES[mid]
         ]
-    assert compiled.sidecar["models"]["kimi-k3.1-pro"]["provider"] == "neuralwatt"
+    assert compiled.sidecar["models"]["kimi-k3.1-pro"]["provider"] == "dashscope-intl"
     assert compiled.rejected == {} and compiled.rejected_providers == {}
 
 
@@ -313,8 +313,12 @@ def test_suffix_aliases_match_pinned_ids_and_catalog(compiled: Any) -> None:
         else:
             assert aliases[key] == entry
     by_id = {m["id"]: m for m in compiled.fleet["models"]}
-    for entry in aliases.values():
+    disabled_neuralwatt = {"neuralwatt", "neuralwatt-flex", "neuralwatt-speed"}
+    for alias_id, entry in aliases.items():
         model = by_id[entry.get("backend_id", entry.get("target"))]
+        if entry.get("backend") in disabled_neuralwatt:
+            assert compiled.fleet["backends"][entry["backend"]]["enabled"] is False, alias_id
+            continue
         if "backend" in entry:
             assert entry["backend"] in {
                 model["backend"],

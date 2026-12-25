@@ -1,7 +1,7 @@
 {
-  "compiled_at": "2026-12-26T00:18:51+0300",
+  "compiled_at": "2026-12-26T01:49:25+0300",
   "compiler_version": 1,
-  "fleet_sha256": "acb9b77f8cdd82491013dfbfa1e09a6305bf4559a33b473725312199dd0bbd2e",
+  "fleet_sha256": "c7660668f462bbd3c2dbcb2764d67b3fa595653351816b2ff355f191d05652bc",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
@@ -20,9 +20,9 @@
       "minimax-plan.yaml": "f2305b21433a7853230b5afd089f7775beb9d21235dd4bb38457c6095b02f772",
       "muse.yaml": "c987867b4126e807cce5cbff7ca76bd7ac6de21a3afe47925498fe91bbb4b155",
       "nanogpt.yaml": "38f4d310a40b9cfe5a0bb008a284e05c73ebe84f4847e5fa73a4ab6a1c61eac9",
-      "neuralwatt-flex.yaml": "fc6264b9ff09069f9f9936d2bd364cf313ab5a992562ac048684b55bd692112d",
-      "neuralwatt-speed.yaml": "2f9606892d6cd4f4a39ed725cf426fbca6fcf4ed2d4731c4ca47ba2a6e6d4453",
-      "neuralwatt.yaml": "cb9dc64b8aaa2afb02f04b1c98a7da9baeee9f0708ba3322b9d9d6337094be39",
+      "neuralwatt-flex.yaml": "19a3bdf6298929e58cb2f5f72eb1827a7add50e78a4bffe389b9ae926c9d6400",
+      "neuralwatt-speed.yaml": "bdc08a0872a0896e4cc67bd667d1c874d1f4acefa44e33d3eac0fcb05cce793a",
+      "neuralwatt.yaml": "001ae3279579f44ebf2684f4c892303ee2f860fbb20823aa05acbf51ebab6e1a",
       "openai-key-2.yaml": "1478a3b76bf106fe3ba224f4a29302eadd142aa81de628d465b9b9cdb71e78d6",
       "openai-key-3.yaml": "5861a72e452d86474e6602475d4b33ed5519a87e1a1f86f7b3acd958f7a8b752",
       "opencode-go-claude.yaml": "a51b2b1b0fef765fa7d497f2c940ce5dcda81364e7e26b43d5a9aa5b25573a4b",
@@ -38,7 +38,7 @@
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "206c721303cf09887fc8820ea2a266c246639ddcf63ad7f98a3e9735fc141f11"
+    "manifests_sha256": "235406e705f541dedc4dd530c2a74388f7fa99469acc07591f1f6b4f7a4277d2"
   },
   "models": {
     "beam-free": {
@@ -222,10 +222,10 @@
     "deepseek-v4.1-flash-speed": {
       "alternates": [
         {
-          "provider": "neuralwatt"
+          "provider": "neuralwatt-speed"
         },
         {
-          "provider": "opencode-go"
+          "provider": "neuralwatt"
         }
       ],
       "efforts_proven": [],
@@ -233,9 +233,9 @@
       "family_source": "exact_map",
       "history": [],
       "in_fleet": true,
-      "provider": "neuralwatt-speed",
+      "provider": "opencode-go",
       "quorum_eligible": false,
-      "quota_group": "neuralwatt-speed",
+      "quota_group": "opencode-go",
       "status": "quarantine"
     },
     "deepseek/deepseek-v4.1-flash-1214-uncensored": {
@@ -526,7 +526,7 @@
     "kimi-k3.1-pro": {
       "alternates": [
         {
-          "provider": "dashscope-intl"
+          "provider": "neuralwatt"
         },
         {
           "provider": "dashscope-intl-k2"
@@ -543,9 +543,9 @@
       "family_source": "exact_map",
       "history": [],
       "in_fleet": true,
-      "provider": "neuralwatt",
+      "provider": "dashscope-intl",
       "quorum_eligible": false,
-      "quota_group": "neuralwatt",
+      "quota_group": "dashscope-intl",
       "status": "quarantine"
     },
     "kimi-k3.1-pro-flex": {
@@ -925,7 +925,7 @@
       "kind": "agy",
       "max_concurrent": 128,
       "quota_group": "google-agy",
-      "timeout_s": 1800
+      "timeout_s": 1800.0
     },
     "claude-p": {
       "allow_base_url": [],
@@ -934,7 +934,7 @@
       "kind": "stdio_resident",
       "max_concurrent": 20,
       "quota_group": "anthropic-claude",
-      "timeout_s": 180
+      "timeout_s": 180.0
     },
     "cloudru": {
       "allow_base_url": [
@@ -964,7 +964,7 @@
       "kind": "passthrough",
       "max_concurrent": 10,
       "quota_group": "cloudru",
-      "timeout_s": 300
+      "timeout_s": 300.0
     },
     "codex": {
       "allow_base_url": [],
@@ -973,7 +973,7 @@
       "kind": "stdio_resident",
       "max_concurrent": 20,
       "quota_group": "openai-codex",
-      "timeout_s": 180
+      "timeout_s": 180.0
     },
     "dashscope-intl": {
       "allow_base_url": [
@@ -1003,7 +1003,7 @@
       "kind": "passthrough",
       "max_concurrent": 20,
       "quota_group": "dashscope-intl",
-      "timeout_s": 300
+      "timeout_s": 300.0
     },
     "dashscope-intl-k2": {
       "allow_base_url": [
@@ -1033,7 +1033,7 @@
       "kind": "passthrough",
       "max_concurrent": 20,
       "quota_group": "dashscope-intl-k2",
-      "timeout_s": 300
+      "timeout_s": 300.0
     },
     "dashscope-intl-k3": {
       "allow_base_url": [
@@ -1063,7 +1063,7 @@
       "kind": "passthrough",
       "max_concurrent": 20,
       "quota_group": "dashscope-intl-k3",
-      "timeout_s": 300
+      "timeout_s": 300.0
     },
     "dashscope-intl-k4": {
       "allow_base_url": [
@@ -1093,7 +1093,7 @@
       "kind": "passthrough",
       "max_concurrent": 20,
       "quota_group": "dashscope-intl-k4",
-      "timeout_s": 300
+      "timeout_s": 300.0
     },
     "deepseek-direct": {
       "allow_base_url": [
@@ -1109,7 +1109,7 @@
       "kind": "passthrough",
       "max_concurrent": 20,
       "quota_group": "deepseek-direct",
-      "timeout_s": 180
+      "timeout_s": 180.0
     },
     "droid": {
       "allow_base_url": [],
@@ -1118,7 +1118,7 @@
       "kind": "droid",
       "max_concurrent": 64,
       "quota_group": "factory-droid",
-      "timeout_s": 450
+      "timeout_s": 450.0
     },
     "gigachat-corp": {
       "allow_base_url": [
@@ -1134,7 +1134,7 @@
       "kind": "gigachat_gopro_openai",
       "max_concurrent": 10,
       "quota_group": "gigachat-corp",
-      "timeout_s": 1800
+      "timeout_s": 1800.0
     },
     "minimax-plan": {
       "allow_base_url": [
@@ -1164,7 +1164,7 @@
       "kind": "passthrough",
       "max_concurrent": 8,
       "quota_group": "minimax-plan",
-      "timeout_s": 600
+      "timeout_s": 600.0
     },
     "muse": {
       "allow_base_url": [],
@@ -1173,7 +1173,7 @@
       "kind": "stdio_resident",
       "max_concurrent": 64,
       "quota_group": "meta-muse",
-      "timeout_s": 600
+      "timeout_s": 600.0
     },
     "nanogpt": {
       "allow_base_url": [
@@ -1189,7 +1189,7 @@
       "kind": "passthrough",
       "max_concurrent": 8,
       "quota_group": "nanogpt",
-      "timeout_s": 300
+      "timeout_s": 300.0
     },
     "neuralwatt": {
       "allow_base_url": [
@@ -1209,11 +1209,11 @@
         },
         "type": "cli"
       },
-      "enabled": true,
+      "enabled": false,
       "kind": "passthrough",
       "max_concurrent": 20,
       "quota_group": "neuralwatt",
-      "timeout_s": 900
+      "timeout_s": 900.0
     },
     "neuralwatt-flex": {
       "allow_base_url": [
@@ -1233,11 +1233,11 @@
         },
         "type": "cli"
       },
-      "enabled": true,
+      "enabled": false,
       "kind": "passthrough",
       "max_concurrent": 20,
       "quota_group": "neuralwatt-flex",
-      "timeout_s": 600
+      "timeout_s": 600.0
     },
     "neuralwatt-speed": {
       "allow_base_url": [
@@ -1257,11 +1257,11 @@
         },
         "type": "cli"
       },
-      "enabled": true,
+      "enabled": false,
       "kind": "passthrough",
       "max_concurrent": 20,
       "quota_group": "neuralwatt-speed",
-      "timeout_s": 900
+      "timeout_s": 900.0
     },
     "openai-key-2": {
       "allow_base_url": [
@@ -1277,7 +1277,7 @@
       "kind": "passthrough",
       "max_concurrent": 20,
       "quota_group": "openai-key-2",
-      "timeout_s": 180
+      "timeout_s": 180.0
     },
     "openai-key-3": {
       "allow_base_url": [
@@ -1293,7 +1293,7 @@
       "kind": "passthrough",
       "max_concurrent": 20,
       "quota_group": "openai-key-3",
-      "timeout_s": 180
+      "timeout_s": 180.0
     },
     "opencode-go": {
       "allow_base_url": [
@@ -1342,7 +1342,7 @@
       "kind": "passthrough",
       "max_concurrent": 20,
       "quota_group": "opencode-go",
-      "timeout_s": 600
+      "timeout_s": 600.0
     },
     "opencode-go-claude": {
       "allow_base_url": [
@@ -1391,7 +1391,7 @@
       "kind": "passthrough",
       "max_concurrent": 64,
       "quota_group": "opencode-go-claude",
-      "timeout_s": 180
+      "timeout_s": 180.0
     },
     "opencode-go-step": {
       "allow_base_url": [
@@ -1440,7 +1440,7 @@
       "kind": "passthrough",
       "max_concurrent": 20,
       "quota_group": "opencode-go",
-      "timeout_s": 600
+      "timeout_s": 600.0
     },
     "opencode-go-sub1": {
       "allow_base_url": [
@@ -1484,7 +1484,7 @@
       "kind": "passthrough",
       "max_concurrent": 64,
       "quota_group": "opencode-go-sub1",
-      "timeout_s": 180
+      "timeout_s": 180.0
     },
     "opencode-go-sub2": {
       "allow_base_url": [
@@ -1528,7 +1528,7 @@
       "kind": "passthrough",
       "max_concurrent": 64,
       "quota_group": "opencode-go-sub2",
-      "timeout_s": 180
+      "timeout_s": 180.0
     },
     "opencode-go-subq": {
       "allow_base_url": [
@@ -1577,7 +1577,7 @@
       "kind": "passthrough",
       "max_concurrent": 20,
       "quota_group": "opencode-go",
-      "timeout_s": 600
+      "timeout_s": 600.0
     },
     "opencode-resident": {
       "allow_base_url": [],
@@ -1586,7 +1586,7 @@
       "kind": "stdio_resident",
       "max_concurrent": 20,
       "quota_group": "opencode",
-      "timeout_s": 600
+      "timeout_s": 600.0
     },
     "opencode-zen": {
       "allow_base_url": [
@@ -1602,7 +1602,7 @@
       "kind": "passthrough",
       "max_concurrent": 128,
       "quota_group": "opencode-zen",
-      "timeout_s": 180
+      "timeout_s": 180.0
     },
     "opencode-zen-muse": {
       "allow_base_url": [
@@ -1618,7 +1618,7 @@
       "kind": "passthrough",
       "max_concurrent": 128,
       "quota_group": "opencode-zen",
-      "timeout_s": 600
+      "timeout_s": 600.0
     },
     "openkodo": {
       "allow_base_url": [
@@ -1648,7 +1648,7 @@
       "kind": "passthrough",
       "max_concurrent": 8,
       "quota_group": "openkodo",
-      "timeout_s": 600
+      "timeout_s": 600.0
     },
     "qoder-acp": {
       "allow_base_url": [],
@@ -1657,7 +1657,7 @@
       "kind": "stdio_resident",
       "max_concurrent": 20,
       "quota_group": "qoder",
-      "timeout_s": 300
+      "timeout_s": 300.0
     },
     "stepfun-plan": {
       "allow_base_url": [
@@ -1687,7 +1687,7 @@
       "kind": "passthrough",
       "max_concurrent": 10,
       "quota_group": "stepfun-plan",
-      "timeout_s": 900
+      "timeout_s": 900.0
     }
   },
   "rejected": {},

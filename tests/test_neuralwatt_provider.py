@@ -16,12 +16,12 @@ def test_neuralwatt_standard_manifest_loaded_and_valid() -> None:
     loaded = load_manifests(providers_dir(), ADAPTER_KINDS)
     by_id = {m.provider_id: m for m in loaded.manifests}
     assert "neuralwatt" in by_id
-    assert "neuralwatt-flex" in by_id  # flex transport stays intact
+    assert "neuralwatt-flex" in by_id
     m = by_id["neuralwatt"]
     assert m.kind == "passthrough"
-    assert m.enabled is True
+    assert m.enabled is False
     assert m.priority == 5
-    assert m.routing.weight == 100
+    assert m.routing.weight == 0
     assert m.owned_by == "neuralwatt"
     assert m.limits.max_concurrent == 20
     assert m.limits.quota_group == "neuralwatt"
@@ -54,31 +54,31 @@ def test_openkodo_primary_and_opencode_go_neuralwatt_reserve_order() -> None:
     assert ds["context_window"] == 1000000
     assert ds["max_tokens"] == 65536
 
-    # deepseek-direct отключён в providers.d/deepseek-direct.yaml (enabled: false, Wave B3).
-    # Директива владельца 21.12.2026: openkodo primary (upstream 1214), opencode-go первый резерв, neuralwatt weight 0.
+    # Директива владельца 26.12.2026: neuralwatt/flex/speed отключены (enabled: false, weight: 0).
+    assert backend["enabled"] is False
+    assert fleet["backends"]["neuralwatt-flex"]["enabled"] is False
+    assert fleet["backends"]["neuralwatt-speed"]["enabled"] is False
     routes = {r["backend"]: (r["weight"], r["priority"]) for r in ds["routing"]["routes"]}
     assert routes == {
         "openkodo": (100, 3),
         "opencode-go": (0, 4),
-        "neuralwatt": (0, 5),
     }
     for i in range(100):
         order = list(route_order("deepseek-v4.1-flash", ds, f"seed-{i}"))
-        assert order == ["openkodo", "opencode-go", "neuralwatt"]
+        assert order == ["openkodo", "opencode-go"]
 
-    # Новые модели NeuralWatt Standard и Flex
-    assert models_by_id["glm-5.3"]["backend"] == "neuralwatt"
+    # Модели только на NeuralWatt Standard/Flex остаются в raw fleet.json с отключённым backend.
+    for mid in ("glm-5.3", "glm-5.3-flash"):
+        assert models_by_id[mid]["backend"] == "neuralwatt"
+        assert fleet["backends"][models_by_id[mid]["backend"]]["enabled"] is False
     assert models_by_id["glm-5.3"]["efforts"] == ["low", "high", "max"]
     assert models_by_id["glm-5.3"]["default_effort"] == "max"
     assert models_by_id["glm-5.3"].get("input", ["text"]) == ["text"]
     assert fleet["aliases"]["glm-5.3-max"]["backend_id"] == "glm-5.3"
-    assert fleet["aliases"]["glm-5.3-max"]["backend"] == "neuralwatt"
     assert fleet["aliases"]["glm-5.3-max"]["effort"] == "max"
-    assert models_by_id["glm-5.3-flash"]["backend"] == "neuralwatt"
-    assert models_by_id["kimi-k3.1-pro-flex"]["backend"] == "neuralwatt-flex"
-    assert models_by_id["deepseek-v4.1-flash-flex"]["backend"] == "neuralwatt-flex"
-    assert models_by_id["glm-5.3-flex"]["backend"] == "neuralwatt-flex"
-    assert models_by_id["mimo-v2.6-pro-flex"]["backend"] == "neuralwatt-flex"
+    for mid in ("kimi-k3.1-pro-flex", "deepseek-v4.1-flash-flex", "glm-5.3-flex", "mimo-v2.6-pro-flex"):
+        assert models_by_id[mid]["backend"] == "neuralwatt-flex"
+        assert fleet["backends"][models_by_id[mid]["backend"]]["enabled"] is False
 
 
 def test_compile_from_disk_accepts_neuralwatt_and_flex_together() -> None:
@@ -219,3 +219,42 @@ def test_fleet_max_tokens_cache_does_not_poison_on_parse_error(tmp_path: Path, m
     assert server._fleet_max_tokens_map() == {}
     assert server._FLEET_MAX_TOKENS_CACHE == (None, {})
     assert server._model_max_output_tokens({}, "deepseek-v4.1-flash") == server.MAX_OUTPUT_TOKENS
+
+
+def test_no_enabled_neuralwatt_backend_and_registry_skips_all() -> None:
+    from core.backend_adapter import AdapterRegistry, build_catalog
+
+    fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
+    for bid, cfg in fleet["backends"].items():
+        if cfg.get("enabled", True):
+            base_url = str(cfg.get("base_url") or "")
+            assert "/neuralwatt" not in base_url, (bid, base_url)
+            assert "api.neuralwatt.com" not in base_url, (bid, base_url)
+            assert bid not in {"neuralwatt", "neuralwatt-flex", "neuralwatt-speed"}
+
+    for bid in ("neuralwatt", "neuralwatt-flex", "neuralwatt-speed"):
+        assert fleet["backends"][bid]["enabled"] is False
+
+    catalog = build_catalog(fleet, ADAPTER_KINDS)
+    disabled_models = (
+        "glm-5.3",
+        "glm-5.3-flash",
+        "deepseek-v4.1-flash-flex",
+        "glm-5.3-flex",
+        "kimi-k3.1-pro-flex",
+        "mimo-v2.6-pro-flex",
+    )
+    for mid in disabled_models:
+        assert mid not in catalog["models"]
+
+    registry = AdapterRegistry.from_fleet(catalog, ADAPTER_KINDS, lambda: catalog)
+    try:
+        adapter_ids = {adapter.id for adapter in registry.adapters()}
+        assert adapter_ids.isdisjoint({"neuralwatt", "neuralwatt-flex", "neuralwatt-speed"})
+        for mid in disabled_models:
+            assert registry.adapter_for_model(mid) is None
+        assert registry.adapter_for_model("deepseek-v4.1-flash").id == "openkodo"
+        assert registry.adapter_for_model("deepseek-v4.1-flash-speed").id == "opencode-go"
+        assert registry.adapter_for_model("kimi-k3.1-pro").id == "dashscope-intl"
+    finally:
+        registry.shutdown()
