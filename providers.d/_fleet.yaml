@@ -53,11 +53,11 @@ aliases:
   deepseek-v4.1-flash-flex-high: {backend_id: deepseek-v4.1-flash-flex, backend: neuralwatt-flex, effort: high}
   deepseek-v4.1-flash-flex-xhigh: {backend_id: deepseek-v4.1-flash-flex, backend: neuralwatt-flex, effort: xhigh}
   deepseek-v4.1-flash-flex-max: {backend_id: deepseek-v4.1-flash-flex, backend: neuralwatt-flex, effort: max}
-  deepseek-v4.1-flash-speed-off: {backend_id: deepseek-v4.1-flash-speed, backend: neuralwatt-speed, effort: 'off'}
-  deepseek-v4.1-flash-speed-low: {backend_id: deepseek-v4.1-flash-speed, backend: neuralwatt-speed, effort: low}
-  deepseek-v4.1-flash-speed-high: {backend_id: deepseek-v4.1-flash-speed, backend: neuralwatt-speed, effort: high}
-  deepseek-v4.1-flash-speed-xhigh: {backend_id: deepseek-v4.1-flash-speed, backend: neuralwatt-speed, effort: xhigh}
-  deepseek-v4.1-flash-speed-max: {backend_id: deepseek-v4.1-flash-speed, backend: neuralwatt-speed, effort: max}
+  deepseek-v4.1-flash-speed-off: {backend_id: deepseek-v4.1-flash-speed, backend: opencode-go, effort: 'off'}
+  deepseek-v4.1-flash-speed-low: {backend_id: deepseek-v4.1-flash-speed, backend: opencode-go, effort: low}
+  deepseek-v4.1-flash-speed-high: {backend_id: deepseek-v4.1-flash-speed, backend: opencode-go, effort: high}
+  deepseek-v4.1-flash-speed-xhigh: {backend_id: deepseek-v4.1-flash-speed, backend: opencode-go, effort: xhigh}
+  deepseek-v4.1-flash-speed-max: {backend_id: deepseek-v4.1-flash-speed, backend: opencode-go, effort: max}
   deepseek-v4.1-flash-1214-off: {backend_id: deepseek-v4.1-flash-1214, backend: openkodo, effort: 'off'}
   deepseek-v4.1-flash-1214-low: {backend_id: deepseek-v4.1-flash-1214, backend: openkodo, effort: low}
   deepseek-v4.1-flash-1214-high: {backend_id: deepseek-v4.1-flash-1214, backend: openkodo, effort: high}
@@ -77,12 +77,11 @@ aliases:
   qwen4-max-low: {backend_id: qwen4-max, backend: dashscope-intl, effort: low}
   qwen4-max-high: {backend_id: qwen4-max, backend: dashscope-intl, effort: high}
   qwen4-max-xhigh: {backend_id: qwen4-max, backend: dashscope-intl, effort: xhigh}
-  kimi-k3.1-pro-off: {backend_id: kimi-k3.1-pro, backend: neuralwatt, effort: 'off'}
-  kimi-k3.1-pro-low: {backend_id: kimi-k3.1-pro, backend: neuralwatt, effort: low}
-  kimi-k3.1-pro-medium: {backend_id: kimi-k3.1-pro, backend: neuralwatt, effort: medium}
-  kimi-k3.1-pro-high: {backend_id: kimi-k3.1-pro, backend: neuralwatt, effort: high}
-  kimi-k3.1-pro-xhigh: {backend_id: kimi-k3.1-pro, backend: neuralwatt, effort: xhigh}
-  kimi-k3.1-pro-max: {backend_id: kimi-k3.1-pro, backend: neuralwatt, effort: max}
+  kimi-k3.1-pro-off: {backend_id: kimi-k3.1-pro, backend: dashscope-intl, effort: 'off'}
+  kimi-k3.1-pro-low: {backend_id: kimi-k3.1-pro, backend: dashscope-intl, effort: low}
+  kimi-k3.1-pro-medium: {backend_id: kimi-k3.1-pro, backend: dashscope-intl, effort: medium}
+  kimi-k3.1-pro-high: {backend_id: kimi-k3.1-pro, backend: dashscope-intl, effort: high}
+  kimi-k3.1-pro-xhigh: {backend_id: kimi-k3.1-pro, backend: dashscope-intl, effort: xhigh}
   gigachat-4-708b-a41-off: {backend_id: gigachat-4-708b-a41, backend: gigachat-corp, effort: 'off'}
   gigachat-4-708b-a41-high: {backend_id: gigachat-4-708b-a41, backend: gigachat-corp, effort: high}
   gigachat-4-708b-a41-openai-off: {backend_id: gigachat-4-708b-a41, backend: gigachat-corp, effort: 'off'}

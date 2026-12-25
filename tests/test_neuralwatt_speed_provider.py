@@ -75,8 +75,7 @@ def test_neuralwatt_speed_compiled_routes_and_standard_backfill() -> None:
         ("max", "max"),
     ):
         alias = fleet["aliases"][f"deepseek-v4.1-flash-speed-{suffix}"]
-        assert alias["backend_id"] == "deepseek-v4.1-flash-speed"
-        assert alias["effort"] == effort
+        assert alias == {"backend_id": "deepseek-v4.1-flash-speed", "backend": "opencode-go", "effort": effort}
 
 
 def test_backfill_route_rewrites_upstream_model_to_standard() -> None:

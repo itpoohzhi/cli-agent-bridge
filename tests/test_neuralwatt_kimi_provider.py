@@ -74,9 +74,11 @@ def test_compiled_kimi_primary_neuralwatt_100pct_and_failover_chain() -> None:
     for i in range(100):
         assert list(route_order("kimi-k3.1-pro", kimi, f"seed-{i}")) == expected
 
-    for eff in ("off", "low", "medium", "high", "xhigh", "max"):
-        assert fleet["aliases"][f"kimi-k3.1-pro-{eff}"]["backend_id"] == "kimi-k3.1-pro"
-        assert fleet["aliases"][f"kimi-k3.1-pro-{eff}"]["effort"] == eff
+    for eff in ("off", "low", "medium", "high", "xhigh"):
+        assert fleet["aliases"][f"kimi-k3.1-pro-{eff}"] == {
+            "backend_id": "kimi-k3.1-pro", "backend": "dashscope-intl", "effort": eff,
+        }
+    assert "kimi-k3.1-pro-max" not in fleet["aliases"]
 
     # qwen4-max stays 100% on dashscope-intl primary
     qwen = models_by_id["qwen4-max"]

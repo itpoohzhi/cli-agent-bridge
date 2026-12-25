@@ -313,18 +313,13 @@ def test_suffix_aliases_match_pinned_ids_and_catalog(compiled: Any) -> None:
         else:
             assert aliases[key] == entry
     by_id = {m["id"]: m for m in compiled.fleet["models"]}
-    disabled_neuralwatt = {"neuralwatt", "neuralwatt-flex", "neuralwatt-speed"}
     for alias_id, entry in aliases.items():
         model = by_id[entry.get("backend_id", entry.get("target"))]
-        if entry.get("backend") in disabled_neuralwatt:
-            assert compiled.fleet["backends"][entry["backend"]]["enabled"] is False, alias_id
-            continue
-        if "backend" in entry:
-            assert entry["backend"] in {
-                model["backend"],
-                *(r["backend"] for r in model.get("routing", {}).get("routes", [])),
-            }
-        assert entry.get("effort", entry.get("default_effort")) in model["efforts"]
+        assert entry["backend"] in {
+            model["backend"],
+            *(r["backend"] for r in model.get("routing", {}).get("routes", [])),
+        }, alias_id
+        assert entry.get("effort", entry.get("default_effort")) in model["efforts"], alias_id
 
 
 @pytest.mark.parametrize(
