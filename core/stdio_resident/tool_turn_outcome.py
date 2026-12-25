@@ -21,7 +21,9 @@ from core.live_invoke_policy import live_invoke_normalization_enabled
 from core.resident_history import build_assistant_transcript_item
 from core.tool_emulation import StreamNormalizer
 from core.tool_emulation import sanitize_tool_call  # pyright: ignore[reportUnknownVariableType]
+from core.tool_json_repair_policy import read_tool_json_repair_enabled_ssot
 from core.tool_mode import NormalizerModeSpec, NormalizerSinks, ToolMode, resolve_tool_mode
+from core.tool_post_call_policy import PostCallPolicy
 from core.turn_usage import TurnUsage
 from core.turn_usage_result import make_turn_result
 
@@ -100,6 +102,9 @@ class LiveToolStreamBridge:
                 tool_schemas=self._tool_schemas,
             )
             self._normalizer.configure_invoke_envelopes(live_invoke_normalization_enabled())
+            self._normalizer.configure_post_call_policy(
+                PostCallPolicy(json_repair_enabled=read_tool_json_repair_enabled_ssot())
+            )
 
     def _emit_content(self, text: str) -> None:
         if not text:

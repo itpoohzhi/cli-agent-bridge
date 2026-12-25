@@ -30,6 +30,9 @@ from core.lossless_turn_delivery import AckAction, SyntheticAckGate, TurnFramePl
 from core.stdio_resident.terminal_reconcile import TerminalTextReconciler, should_reconcile_protocol
 from core.stdio_resident.tool_turn_outcome import LiveToolStreamBridge
 from core.tool_emulation import LiveParserError
+from core.turn_usage import UsageUpdate
+from core.turn_usage_accumulator import UsageAccumulator
+from core.turn_usage_result import make_turn_result, turn_usage_to_legacy
 
 __all__ = ("AgyTurnPolicy", "AgyRuntime")
 
@@ -72,6 +75,7 @@ class _TurnStream:
         self._texts: list[str] = []
         self._thoughts: list[str] = []
         self.usage: Usage = Usage()
+        self._usage_accumulator: UsageAccumulator = UsageAccumulator()
         self._bridge: LiveToolStreamBridge | None = None
         if ctx.emulate_tools:
             self._bridge = LiveToolStreamBridge(
@@ -109,13 +113,19 @@ class _TurnStream:
         if self._bridge is not None:
             self._bridge.on_delta_tool_calls(cast("Sequence[Mapping[str, object]]", calls))
 
+    def observe_usage(self, update: UsageUpdate | None) -> None:
+        """Берёт последний валидный снимок хода; накопленный счётчик сессии отклоняется."""
+        turn_usage = self._usage_accumulator.observe(update)
+        if turn_usage is not None:
+            self.usage = turn_usage_to_legacy(turn_usage)
+
     def result(self) -> TurnResult:
         """Собирает результат с events, совпадающими с уже отданным live-потоком."""
         if self._bridge is not None:
             # raw_text не передаётся: fallback вернул бы клиенту подавленную разметку вызова.
             final_result = self._bridge.finalize()
-            return TurnResult(
-                text=final_result.text, reasoning=final_result.reasoning, usage=self.usage,
+            return make_turn_result(
+                final_result.text, final_result.reasoning, self._usage_accumulator.current,
                 tool_calls=final_result.tool_calls, events=final_result.events,
             )
         text, reasoning = "".join(self._texts), "".join(self._thoughts)
@@ -124,7 +134,9 @@ class _TurnStream:
             events.append(TurnEvent("reasoning", reasoning))
         if text:
             events.append(TurnEvent("content", text))
-        return TurnResult(text=text, reasoning=reasoning, usage=self.usage, events=tuple(events))
+        return make_turn_result(
+            text, reasoning, self._usage_accumulator.current, events=tuple(events),
+        )
 
 
 class AgyRuntime:
@@ -391,9 +403,7 @@ class AgyRuntime:
             stream.delta("content", chunk.text)
             stream.delta("reasoning_content", chunk.reasoning)
             stream.tool_calls(chunk.tool_calls)
-            if chunk.usage is not None:
-                stream.usage = Usage(chunk.usage.input_tokens or 0, chunk.usage.output_tokens or 0,
-                                     chunk.usage.cache_read_tokens, chunk.usage.cache_creation_tokens)
+            stream.observe_usage(chunk.usage)
             if cap > 0 and calls >= cap:
                 return replace(stream.result(), state="tool_calls")
             if chunk.is_terminal:
