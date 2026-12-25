@@ -4,7 +4,11 @@ from types import SimpleNamespace
 import pytest
 
 from adapters.stdio_resident_adapter import StdioResidentAdapter
-from core.session_plane.capabilities import clean_home_stdio_zc_backends
+from core.session_plane.capabilities import (
+    clean_home_stdio_requires_flag,
+    clean_home_stdio_zc_backends,
+    clean_home_stdio_zc_kinds,
+)
 from core.zc_http_barrier import emit_nonstream_headers
 
 
@@ -65,8 +69,12 @@ def test_clean_home_stdio_zc_backends():
     backends = clean_home_stdio_zc_backends()
 
     assert isinstance(backends, frozenset)
-    assert backends == frozenset({"muse", "claude-p", "qoder-acp"})
+    assert backends == frozenset({"muse", "claude-p", "qoder-acp", "agy"})
     assert "opencode-resident" not in backends
+    assert clean_home_stdio_zc_kinds("agy") == frozenset({"stdio_resident", "agy"})
+    assert clean_home_stdio_zc_kinds("passthrough") == frozenset()
+    assert clean_home_stdio_requires_flag("agy") is True
+    assert clean_home_stdio_requires_flag("muse") is False
 
 
 @pytest.mark.parametrize(
@@ -80,6 +88,13 @@ def test_clean_home_stdio_zc_backends():
         ("muse", "stdio_resident", None, False, True),
         ("claude-p", "stdio_resident", None, False, True),
         ("qoder-acp", "passthrough", True, False, False),
+        ("agy", "agy", True, False, True),
+        ("agy", "stdio_resident", True, False, True),
+        ("agy", "agy", None, False, False),
+        ("agy", "agy", False, False, False),
+        ("agy", "agy", True, True, False),
+        ("agy", "passthrough", True, False, False),
+        ("agy", "droid", True, False, False),
     ],
 )
 def test_nonstream_zero_canon_http_barrier(

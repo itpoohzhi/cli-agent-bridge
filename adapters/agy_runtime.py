@@ -20,9 +20,8 @@ from typing import cast, final
 from adapters.agy_config import AgyConfigResolver, AgyConfigSnapshot
 from adapters.agy_state import AgyAdapterState
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
-from core.backend_adapter import (
-    BackendProtocolError, BackendUnavailable, StreamSink, TurnContext, TurnResult, Usage,
-)
+from core.agy_clean_home import apply_agy_zero_canon_argv, prepare_agy_turn_isolation
+from core.backend_adapter import BackendProtocolError, BackendUnavailable, StreamSink, TurnContext, TurnResult, Usage
 from core.backend_routing_models import TurnEvent
 from core.context_overflow_wire import build_context_overflow_request_error
 from core.lossless_chunker import ChunkLimitExceededError
@@ -233,31 +232,32 @@ class AgyRuntime:
         if not self._state.admission.try_admit(turn_id, snap.max_concurrent):
             raise BackendUnavailable("agy_draining_or_overloaded")
         img_dir: Path | None = None
-        process: subprocess.Popen[bytes] | None = None
         try:
             img_dir = self._stage_images(ctx, turn_id, snap)
             prompt = ctx.prompt
             if img_dir is not None:
-                prompt += "\n\nOpen the attached image file(s) using these exact absolute paths:\n" + "\n".join(
-                    str(p) for p in sorted(img_dir.iterdir())
-                )
+                paths = "\n".join(str(p) for p in sorted(img_dir.iterdir()))
+                prompt += f"\n\nOpen the attached image file(s) using these exact absolute paths:\n{paths}"
             plan = self._build_delivery_plan(prompt, ctx, snap)
-            process = self._spawn_fn(
-                self.build_command(ctx, snap), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, env=self.prepare_child_env(os.environ, ctx.fwd_env),
-                cwd=str(img_dir) if img_dir is not None else (ctx.cwd or None), start_new_session=True,
-            )
-            self._state.supervisor_lossless.supervisor_pgids.add(process.pid)
-            return self._deliver_framed(process, (ctx, sse_writer), snap, plan)
+            base_env = self.prepare_child_env(os.environ, ctx.fwd_env)
+            zc_on = bool(getattr(snap, "zero_canon_enabled", False))
+            with prepare_agy_turn_isolation(ctx, base_env, zc_on, source_env=os.environ) as iso:
+                process = self._spawn_fn(
+                    apply_agy_zero_canon_argv(self.build_command(ctx, snap), iso.extra_cli_flags),
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
+                    env=iso.env, cwd=iso.cwd if iso.is_zero_canon else (str(img_dir) if img_dir else ctx.cwd or None),
+                )
+                try:
+                    self._state.supervisor_lossless.supervisor_pgids.add(process.pid)
+                    result = self._deliver_framed(process, (ctx, sse_writer), snap, plan)
+                    return replace(result, zero_canon_clean_home=iso.zero_canon_clean_home)
+                finally:
+                    self._release_process(process, snap)
         except OSError as exc:
             raise BackendUnavailable("agy_spawn_or_io_failed") from exc
         finally:
-            try:
-                if process is not None:
-                    self._release_process(process, snap)
-            finally:
-                self.cleanup_staged_images(img_dir)
-                self._state.admission.release_turn(turn_id)
+            self.cleanup_staged_images(img_dir)
+            self._state.admission.release_turn(turn_id)
 
     def _build_delivery_plan(
         self, prompt: str, ctx: TurnContext, snap: AgyConfigSnapshot,

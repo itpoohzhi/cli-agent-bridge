@@ -26,6 +26,8 @@ class DriverCapabilities:
     certified_binary_hash: str = ""
     zero_canon_attestation: ZeroCanonAttestation = "none"
     backend_ids: tuple[str, ...] = ()
+    nonstream_zc_kinds: tuple[str, ...] = ()
+    require_clean_home_flag: bool = False
 
     def __post_init__(self) -> None:
         if self.max_wait_queue <= 0 and self.max_slots > 0:
@@ -44,6 +46,8 @@ def _caps(
     certified: str = "",
     zc: ZeroCanonAttestation = "none",
     backends: tuple[str, ...] = (),
+    nonstream_zc_kinds: tuple[str, ...] = (),
+    require_clean_home_flag: bool = False,
 ) -> DriverCapabilities:
     return DriverCapabilities(
         vendor,
@@ -59,6 +63,8 @@ def _caps(
         certified_binary_hash=certified,
         zero_canon_attestation=zc,
         backend_ids=backends,
+        nonstream_zc_kinds=nonstream_zc_kinds,
+        require_clean_home_flag=require_clean_home_flag,
     )
 
 
@@ -115,7 +121,18 @@ DEFAULT_CAPABILITIES: Mapping[str, DriverCapabilities] = {
         zc="clean_home_stdio",
         backends=("qoder-acp",),
     ),
-    "agy-stream-json": _caps("agy", "agy-stream-json", "stdio_resident", warm=True, reset=True, slots=16),
+    "agy-stream-json": _caps(
+        "agy",
+        "agy-stream-json",
+        "stdio_resident",
+        warm=True,
+        reset=True,
+        slots=16,
+        zc="clean_home_stdio",
+        backends=("agy",),
+        nonstream_zc_kinds=("stdio_resident", "agy"),
+        require_clean_home_flag=True,
+    ),
     "agy-bridge": _caps("agy", "agy-bridge", "local_sub_bridge", warm=True, reset=True, slots=16),
     "opencode-zen": _caps(
         "opencode", "opencode-zen", "local_sub_bridge", warm=False, reset=True, slots=16, affinity=True
@@ -156,6 +173,8 @@ def effective_capabilities(
             found.certified_binary_hash,
             found.zero_canon_attestation,
             found.backend_ids,
+            nonstream_zc_kinds=found.nonstream_zc_kinds,
+            require_clean_home_flag=found.require_clean_home_flag,
         )
     return found
 
@@ -170,4 +189,29 @@ def clean_home_stdio_zc_backends(
         for caps in table.values()
         if caps.zero_canon_attestation == "clean_home_stdio"
         for backend_id in caps.backend_ids
+    )
+
+
+def clean_home_stdio_zc_kinds(
+    backend: str,
+    registry: Mapping[str, DriverCapabilities] | None = None,
+) -> frozenset[str]:
+    """Возвращает разрешённые non-stream виды для clean-home бэкенда."""
+    table = DEFAULT_CAPABILITIES if registry is None else registry
+    for caps in table.values():
+        if caps.zero_canon_attestation == "clean_home_stdio" and backend in caps.backend_ids:
+            return frozenset({"stdio_resident", *caps.nonstream_zc_kinds})
+    return frozenset()
+
+
+def clean_home_stdio_requires_flag(
+    backend: str,
+    registry: Mapping[str, DriverCapabilities] | None = None,
+) -> bool:
+    """Требует явный True, если это предписывает clean-home драйвер бэкенда."""
+    table = DEFAULT_CAPABILITIES if registry is None else registry
+    return any(
+        caps.require_clean_home_flag
+        for caps in table.values()
+        if caps.zero_canon_attestation == "clean_home_stdio" and backend in caps.backend_ids
     )
