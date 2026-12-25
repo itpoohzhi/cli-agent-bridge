@@ -26,7 +26,6 @@ _PRIORITY_FINISH_REASONS = (
     "stop",
 )
 
-
 @dataclass(slots=True)
 class _ToolAcc:
     """Per-index tool call accumulator: name plus argument fragments until valid."""
@@ -35,18 +34,17 @@ class _ToolAcc:
     args: str = ""
     valid: bool = False
 
-
 @dataclass(slots=True)
 class TerminalCapture:
     """Stream observations; retains tool-call arguments only, never response text."""
 
+    malformed_tools: bool = False
     content_seen: bool = False
     reasoning_seen: bool = False
     tools_seen: bool = False
     valid_tool_count: int = 0
-    tool_calls_by_index: dict[int, _ToolAcc] = field(default_factory=dict)
+    tool_calls_by_index: dict[tuple[int, int], _ToolAcc] = field(default_factory=dict)
     finish_reasons: dict[int, str] = field(default_factory=dict)
-
 
 class StreamTerminal(Protocol):
     terminal_capture: TerminalCapture
@@ -57,15 +55,12 @@ class StreamTerminal(Protocol):
     last_usage: dict[str, object] | None
     tool_calls_published: int
 
-
 def _mapping(value: object) -> Mapping[str, object]:
     return cast(Mapping[str, object], value) if isinstance(value, Mapping) else {}
-
 
 def _index(item: Mapping[str, object], default: int = 0) -> int:
     raw = item.get("index")
     return raw if isinstance(raw, int) else default
-
 
 def is_terminal_error_event(raw: bytes, chunk: Mapping[str, object]) -> bool:
     """Return True when raw SSE carries a terminal `event: error` payload."""
@@ -73,7 +68,6 @@ def is_terminal_error_event(raw: bytes, chunk: Mapping[str, object]) -> bool:
         re.search(rb"(?m)^event:\s*error\s*$", raw) is not None
         and _mapping(chunk.get("error")).get("terminal") is True
     )
-
 
 def _has_nonempty_text(value: object) -> bool:
     """True iff a plain string or a content-block list carries real text."""
@@ -84,23 +78,19 @@ def _has_nonempty_text(value: object) -> bool:
     texts = (_mapping(item).get("text") for item in cast(Sequence[object], value))
     return any(isinstance(t, str) and bool(t.strip()) for t in texts)
 
-
 def _sequence(value: object) -> Sequence[object]:
     if isinstance(value, (list, tuple)):
         return cast(Sequence[object], value)
     return ()
 
-
 def _choices(payload: Mapping[str, object]) -> list[Mapping[str, object]]:
     return [_mapping(choice) for choice in _sequence(payload.get("choices"))]
-
 
 def _usage(payload: Mapping[str, object]) -> dict[str, object] | None:
     for raw in (payload.get("usage"), *(c.get("usage") for c in _choices(payload))):
         if isinstance(raw, Mapping):
             return dict(cast(Mapping[str, object], raw))
     return None
-
 
 def _classifier_usage(usage: Mapping[str, object] | None) -> dict[str, object]:
     normalized = dict(usage or {})
@@ -110,7 +100,6 @@ def _classifier_usage(usage: Mapping[str, object] | None) -> dict[str, object]:
     if "completion_tokens" not in normalized and "output_tokens" in normalized:
         normalized["completion_tokens"] = normalized["output_tokens"]
     return normalized
-
 
 def _classify(
     choice: Mapping[str, object], usage: Mapping[str, object] | None
@@ -131,7 +120,6 @@ def _classify(
         return replace(facts, outcome=outcome, replay_safe=safe)
     return facts
 
-
 def _pick_finish_reason(
     reasons: Mapping[int, str], fallback: str | None = None
 ) -> str | None:
@@ -143,7 +131,6 @@ def _pick_finish_reason(
         return fallback
     return list(reasons.values())[-1] if reasons else None
 
-
 def _acc_valid(acc: _ToolAcc) -> bool:
     """Named call whose arguments are a complete JSON object."""
     if not acc.name or not acc.args.rstrip().endswith("}"):
@@ -153,12 +140,14 @@ def _acc_valid(acc: _ToolAcc) -> bool:
     except (ValueError, RecursionError):
         return False
 
-
-def _merge_tool_calls(state: TerminalCapture, entries: Sequence[object]) -> None:
+def _merge_tool_calls(state: TerminalCapture, entries: Sequence[object], choice_index: int) -> None:
     """Fold `delta.tool_calls` fragments into per-index accumulators."""
     for entry in entries:
-        item = _mapping(entry)
-        acc = state.tool_calls_by_index.setdefault(_index(item), _ToolAcc())
+        if not isinstance(entry, Mapping):
+            state.malformed_tools = True
+            continue
+        item = cast(Mapping[str, object], entry)
+        acc = state.tool_calls_by_index.setdefault((choice_index, _index(item)), _ToolAcc())
         function = _mapping(item.get("function"))
         name, args = function.get("name"), function.get("arguments")
         if isinstance(name, str) and name:
@@ -167,7 +156,6 @@ def _merge_tool_calls(state: TerminalCapture, entries: Sequence[object]) -> None
             acc.args += args
         acc.valid = _acc_valid(acc)
     state.valid_tool_count = sum(a.valid for a in state.tool_calls_by_index.values())
-
 
 def _observe_choice(
     outcome: StreamTerminal, choice: Mapping[str, object], native_tools: bool
@@ -178,12 +166,11 @@ def _observe_choice(
     state.reasoning_seen |= _has_nonempty_text(delta.get("reasoning_content"))
     state.tools_seen |= bool(delta.get("tool_calls"))
     if native_tools and delta.get("tool_calls"):
-        _merge_tool_calls(state, _sequence(delta.get("tool_calls")))
+        _merge_tool_calls(state, _sequence(delta.get("tool_calls")), _index(choice))
     reason = choice.get("finish_reason")
     if isinstance(reason, str) and reason:
         state.finish_reasons[_index(choice)] = reason
         outcome.finish_reason = _pick_finish_reason(state.finish_reasons, reason)
-
 
 def observe_stream(
     outcome: StreamTerminal, chunk: Mapping[str, object], *, native_tools: bool = False
@@ -198,6 +185,10 @@ def observe_stream(
         last = outcome.last_chunk or {}
         outcome.last_chunk = {**last, "finish_reason": outcome.finish_reason}
 
+def _complete_calls(state: TerminalCapture) -> bool:
+    return bool(state.tool_calls_by_index) and not state.malformed_tools and all(
+        acc.valid for acc in state.tool_calls_by_index.values()
+    )
 
 def stream_facts(outcome: StreamTerminal) -> TurnTerminalFacts:
     """Summarize already validated/published tools without buffering their JSON."""
@@ -207,9 +198,8 @@ def stream_facts(outcome: StreamTerminal) -> TurnTerminalFacts:
         delta["content"] = "observed"
     if state.reasoning_seen:
         delta["reasoning_content"] = "observed"
-    calls = state.tool_calls_by_index
     published = getattr(outcome, "tool_calls_published", 0) or state.valid_tool_count
-    if calls and all(acc.valid for acc in calls.values()):
+    if _complete_calls(state):
         # Only when EVERY observed index is a complete, valid call may it stand
         # in as proof of a useful turn; one truncated sibling fails the turn.
         delta["tool_calls"] = [{"function": {"name": "published", "arguments": "{}"}}]
@@ -219,13 +209,12 @@ def stream_facts(outcome: StreamTerminal) -> TurnTerminalFacts:
         # classifier marks it unfinished (replay_safe=False, not a success).
         delta["tool_calls"] = [{"function": {"name": "", "arguments": ""}}]
     facts = _classify(
-        {"delta": delta, "finish_reason": getattr(outcome, "finish_reason", None)},
+        {"delta": delta, "finish_reason": None if getattr(outcome, "error_emitted", False) else getattr(outcome, "finish_reason", None)},
         getattr(outcome, "last_usage", None),
     )
     outcome.terminal_outcome = facts.outcome
     outcome.useful_output_seen = facts.useful_output_seen
     return replace(facts, tool_call_count=published or int(state.tools_seen))
-
 
 def _publish(
     handler: object, facts: TurnTerminalFacts, usage: Mapping[str, object] | None
@@ -246,10 +235,13 @@ def _publish(
     except Exception:
         _LOG.debug("passthrough telemetry hook failed", exc_info=True)
 
-
 def publish_stream(handler: object, outcome: StreamTerminal) -> None:
     _publish(handler, stream_facts(outcome), getattr(outcome, "last_usage", None))
 
+def _text(value: object) -> str:
+    if isinstance(value, str):
+        return value
+    return "".join(t for b in _sequence(value) if isinstance(t := _mapping(b).get("text"), str))
 
 def _aggregate_choices(choices: Sequence[Mapping[str, object]]) -> dict[str, object]:
     """Deterministically (by `index`) merge all choices into one terminal choice."""
@@ -258,11 +250,10 @@ def _aggregate_choices(choices: Sequence[Mapping[str, object]]) -> dict[str, obj
     msgs = [_mapping(c.get("message")) or _mapping(c.get("delta")) for c in ordered]
 
     def joined(key: str) -> str:
-        return "".join(v for m in msgs if isinstance(v := m.get(key), str))
+        return "".join(_text(m.get(key)) for m in msgs)
 
     raw_calls = [c for m in msgs for c in _sequence(m.get("tool_calls"))]
-    kept: list[object] = [c for c in raw_calls if isinstance(c, Mapping)]
-    calls = [{**_mapping(c), "index": i} for i, c in enumerate(kept)]
+    calls = [{**_mapping(c), "index": i} for i, c in enumerate(raw_calls)]
     reasons = {
         i: r for i, c in enumerate(ordered) if isinstance(r := c.get("finish_reason"), str)
     }
@@ -272,7 +263,6 @@ def _aggregate_choices(choices: Sequence[Mapping[str, object]]) -> dict[str, obj
         "tool_calls": calls,
     }
     return {"delta": delta, "finish_reason": _pick_finish_reason(reasons)}
-
 
 def publish_body(handler: object, body: bytes) -> TurnTerminalFacts | None:
     """Accept JSON completions, including the result of SSE aggregation."""
@@ -287,7 +277,6 @@ def publish_body(handler: object, body: bytes) -> TurnTerminalFacts | None:
     facts = _classify(_aggregate_choices(choices), usage)
     _publish(handler, facts, usage)
     return facts
-
 
 def published_call_count(calls: object) -> int:
     """Preserve the relay's existing trusted publication counter."""

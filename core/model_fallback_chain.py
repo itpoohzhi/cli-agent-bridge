@@ -141,7 +141,9 @@ def _chain(raw: object, env: Mapping[str, str]) -> FallbackChain:
     disabled = data.get("disabled_target", candidates[0].model)
     if not isinstance(disabled, str) or disabled not in models:
         raise ValueError("chain disabled_target must name a candidate")
-    status = data.get("exhausted_status_code", int(env.get("BRIDGE_FALLBACK_EXHAUSTED_STATUS", "429")))
+    status = data.get("exhausted_status_code")
+    if status is None:
+        status = int(env.get("BRIDGE_FALLBACK_EXHAUSTED_STATUS", "429"))
     if not isinstance(status, int) or status not in (429, 503):
         raise ValueError("chain exhausted_status_code must be 429 or 503")
     return FallbackChain(
@@ -185,7 +187,9 @@ def _input_chars(request: Mapping[str, object], cpt: float) -> int:
 
 def _output_tokens(chain: FallbackChain, request: Mapping[str, object]) -> int:
     """Явный max_tokens клиента приоритетен; иначе — дефолт выходного бюджета алиаса."""
-    raw = request.get("max_tokens", request.get("max_completion_tokens"))
+    raw = request.get("max_tokens")
+    if raw is None:
+        raw = request.get("max_completion_tokens")
     if raw is None:
         return chain.default_output_tokens or 0
     if not isinstance(raw, int) or isinstance(raw, bool) or raw < 0:

@@ -1,5 +1,7 @@
 """Edge branches in terminal facts, fallback admission, retry safety and relay."""
 
+from __future__ import annotations
+
 # Direct observation is intentional for the malformed tool fragment regression.
 # pyright: reportPrivateUsage=false
 
@@ -252,7 +254,8 @@ def test_route_headroom_structural_provenance(monkeypatch: pytest.MonkeyPatch) -
     assert err is None and "max_tokens" not in compact
 
 
-async def test_dispatch_headers_and_alias_without_default_output() -> None:
+async def test_dispatch_headers_and_alias_without_default_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BRIDGE_DEFAULT_SAFETY_MARGIN", "0")
     chain = FallbackChain(
         candidates=(FallbackCandidate("m1", "subscription", 10000),),
         declared_context_window=10000, disabled_target="m1",

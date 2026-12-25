@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from typing import final
 
 from core.fallback_chain_overrides import prepare_alias_request
@@ -25,7 +27,8 @@ class _StubSink:
         self.writes.append(data)
 
 
-def test_prepare_alias_null_max_tokens_with_no_chain_default() -> None:
+def test_prepare_alias_null_max_tokens_with_no_chain_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BRIDGE_DEFAULT_SAFETY_MARGIN", "0")
     chain = FallbackChain(
         candidates=(FallbackCandidate("m1", "subscription", 10_000),),
         declared_context_window=10_000,

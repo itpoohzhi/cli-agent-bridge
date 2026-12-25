@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import os
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol, TypedDict, Unpack, cast
@@ -134,7 +133,7 @@ def _field_and_key(payload: Mapping[str, object]) -> tuple[str, bool]:
         else (payload,)
     )
     k1, k2 = "max_tokens", "max_completion_tokens"
-    has_key = any(k in s for s in srcs for k in (k1, k2))
+    has_key = any(s.get(k) is not None for s in srcs for k in (k1, k2))
     mt, mct = any(_pos(s.get(k1)) for s in srcs), any(_pos(s.get(k2)) for s in srcs)
     return (k2 if mct and not mt else k1), has_key
 
@@ -156,8 +155,6 @@ def _budget_opts(
         opts["route_output_cap"] = cap
         if chain.strip_images:
             opts["compaction_output_default"] = cap
-    if win <= 65536 and "BRIDGE_DEFAULT_SAFETY_MARGIN" not in os.environ:
-        opts["safety_margin"] = 0
     return opts
 
 
@@ -264,7 +261,7 @@ def _is_quota(
     attempts: Sequence[tuple[str, str]], rep: _adm.FallbackAdmissionReport
 ) -> bool:
     if rep.network_quota_failures > 0:
-        return True
+        return rep.network_quota_failures == rep.network_attempts
     if not attempts or any(r != "blocked" for _, r in attempts):
         return False
     return all(e.get("reason") == "quota_quarantined" for e in rep.candidate_rejections)

@@ -181,10 +181,13 @@ def _local_error(status: int, code: str, message: str, attempts: list[dict[str, 
     if attempts is not None:
         err["attempts"] = attempts
     return DispatchResponse(status_code=status, headers={"x-bridge-fallback-attempts": "0"}, payload={"error": err})
+def _strip_images(alias: str) -> bool:
+    chain = _catalog().chains.get(alias)
+    return chain.strip_images if chain is not None else False
 def _prepare_dispatch_request(request: Payload, alias: str) -> tuple[Payload, DispatchResponse | None]:
     if (check := resolve_output_budget(request)).error_code == "invalid_output_limit":
         return request, _local_error(400, check.error_code, check.error_message or "Invalid output limit")
-    base: Mapping[str, Any] = prepare_multimodal_compaction_request(request, alias=alias, strip_images=True).payload if "compaction" in alias.lower() and count_input_images(request) > 0 else request
+    base: Mapping[str, Any] = prepare_multimodal_compaction_request(request, alias=alias, strip_images=True).payload if _strip_images(alias) and count_input_images(request) > 0 else request
     return {k: v for k, v in base.items() if k not in ("max_tokens", "max_completion_tokens") or (v is not None and not isinstance(v, bool))}, None
 
 def _prepare_candidate(candidate: Payload, selected: SelectedFallbackRoute, handler: Any, host: Any, alias: str) -> tuple[str, dict[str, Any], str | None, str | None]:
@@ -194,7 +197,7 @@ def _prepare_candidate(candidate: Payload, selected: SelectedFallbackRoute, hand
         prepared["step_job_id"] = key
     prepared["model"] = host.resolve_target_model(selected.model_entry, model)
     from core.http_post_routing import evaluate_route_budget_and_modality
-    prepared, err_code, err_msg = evaluate_route_budget_and_modality(prepared, selected.model_entry, alias=alias, is_compaction="compaction" in alias.lower())
+    prepared, err_code, err_msg = evaluate_route_budget_and_modality(prepared, selected.model_entry, alias=alias, is_compaction=_strip_images(alias))
     if err_code is not None:
         return model, prepared, err_code, err_msg
     return model, host._strip_passthrough_env(json.dumps(prepared).encode("utf-8"), prepared)[1], None, None

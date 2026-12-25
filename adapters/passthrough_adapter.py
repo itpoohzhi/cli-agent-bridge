@@ -1001,7 +1001,6 @@ class _SseRelay:
     def _consume_chunk(self, chunk: dict[str, Any], choices: list[Any]) -> bool:
         self.last_chunk = {key: chunk.get(key) for key in ("id", "created", "model")}
         self.outcome.last_chunk = {**self.last_chunk, **self.terminal_context} if terminal_contract_enabled() else self.last_chunk
-        terminal_policy.observe_stream(self.outcome, chunk, native_tools=self.native_tools)
         modified, terminals = self._consume_choices(choices)
         self.outcome.unfinished_choices = self.seen - self.finished
         for choice in terminals:

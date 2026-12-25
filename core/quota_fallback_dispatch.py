@@ -17,7 +17,6 @@ from core.quota_classifier import QuotaClassification, QuotaRules, classify_429
 
 Payload = Mapping[str, object]
 
-
 class CandidateSkippedError(Exception):
     """Локальный пропуск кандидата до обращения к upstream без штрафа старта."""
 
@@ -26,18 +25,15 @@ class CandidateSkippedError(Exception):
         self.reason: str = reason
         self.retry_after_s: float | None = retry_after_s
 
-
 def _pos_delay(val: float | None) -> float | None:
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         return float(val) if math.isfinite(val) and val > 0 else None
     return None
 
-
 class ChunkStream(Protocol):
     def __aiter__(self) -> ChunkStream: ...
     async def __anext__(self) -> Payload: ...
     async def aclose(self) -> None: ...
-
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DispatchResponse:
@@ -49,7 +45,6 @@ class DispatchResponse:
     stream: ChunkStream | None = None
     body: bytes = b""
 
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DispatchPorts:
     """Внедряемые транспорт, единый breaker, штрафы и монотонные часы."""
@@ -59,7 +54,6 @@ class DispatchPorts:
     record_start_failure: Callable[[str, str], object]
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     monotonic: Callable[[], float] = time.monotonic
-
 
 @dataclass(slots=True)
 class _ModelStream:
@@ -83,12 +77,10 @@ class _ModelStream:
         self.first = None
         await self.source.aclose()
 
-
 @dataclass(frozen=True, slots=True)
 class _Ready:
     response: DispatchResponse
     first: Payload | None = None
-
 
 @dataclass(slots=True)
 class _Run:
@@ -100,7 +92,6 @@ class _Run:
     rejections: list[dict[str, object]] = field(default_factory=list)
     provenance: str = "unknown"
 
-
 def _present(ready: _Ready, public: str, model: str, count: int) -> DispatchResponse:
     r = ready.response
     drop = {"x-bridge-fallback-model", "x-bridge-fallback-attempts"}
@@ -110,7 +101,6 @@ def _present(ready: _Ready, public: str, model: str, count: int) -> DispatchResp
     body = {**r.payload, "model": public} if ok else r.payload
     stream = _ModelStream(src, public, ready.first) if src is not None and ok else src
     return replace(r, headers=hdrs, payload=body, stream=stream)
-
 
 @dataclass(slots=True)
 class FallbackDispatcher:
@@ -166,9 +156,14 @@ class FallbackDispatcher:
         payload: Payload = request
         if chain is not None:
             cpt = self.catalog.chars_per_token
-            payload = _ov.prepare_alias_request(
+            prep = _ov.prepare_alias_request(
                 request, alias, chain, chars_per_token=cpt, target_model=model
-            ).payload
+            )
+            if prep.budget_error_code == "context_budget_exhausted":
+                run = _Run(alias, chain, self.ports.monotonic(), provenance=prep.estimate_provenance)
+                run.rejections = _ov.collect_local_rejections(chain, prep, (), ())
+                return self._exhausted(run, QuotaRules.from_config(self.catalog.quota_rules, env=self.env))
+            payload = prep.payload
         resp = await self.ports.send(_ov.apply_fallback_overrides(payload, chain), None)
         if resp.status_code in (402, 408, 429) or resp.status_code >= 500:
             _ = self.ports.record_start_failure(model, f"http_{resp.status_code}")
