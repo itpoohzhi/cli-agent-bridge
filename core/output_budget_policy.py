@@ -16,6 +16,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TypedDict, Unpack, cast
 
+# Headroom for JSON/message framing and tokenizer rounding, below 32K windows.
+DEFAULT_SAFETY_MARGIN = 1024
+# Configurable route/compaction caps; admission still clamps these to headroom.
+DEFAULT_OUTPUT_CAP = 65536
+
 _ALIASES = ("max_tokens", "max_completion_tokens")
 
 
@@ -72,7 +77,16 @@ def _default(options: OutputBudgetOptions, key: str, env: str) -> int:
     if value is not None:
         return _number(value, minimum=0 if key == "safety_margin" else 1)
     return _number(
-        int(os.environ.get(env, "65536")),
+        int(
+            os.environ.get(
+                env,
+                str(
+                    DEFAULT_SAFETY_MARGIN
+                    if key == "safety_margin"
+                    else DEFAULT_OUTPUT_CAP
+                ),
+            )
+        ),
         minimum=0 if key == "safety_margin" else 1,
     )
 

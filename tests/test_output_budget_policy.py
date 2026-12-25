@@ -71,7 +71,7 @@ def test_budget_explicit_minimum_and_extra_body(nested: bool) -> None:
 
 @pytest.mark.parametrize("bound, expected", [(0, 384_000), (700_000, 234_464)])
 def test_budget_headroom(bound: int, expected: int) -> None:
-    result = resolve_output_budget({}, **known_budget(input_upper_bound=bound))
+    result = resolve_output_budget({}, **known_budget(input_upper_bound=bound, safety_margin=65_536))
     assert result.effective_output_limit == expected
     assert result.error_code is None
 
@@ -80,19 +80,19 @@ def test_budget_headroom(bound: int, expected: int) -> None:
 @pytest.mark.parametrize("disabled", [False, True])
 def test_budget_exhausted(bound: int, disabled: bool) -> None:
     result = resolve_output_budget(
-        {}, **known_budget(input_upper_bound=bound, disable_injection=disabled)
+        {}, **known_budget(input_upper_bound=bound, disable_injection=disabled, safety_margin=65_536)
     )
     assert result.error_code == "context_budget_exhausted"
     assert result.effective_output_limit is None and result.error_message
 
 
 def test_budget_available_boundary_and_explicit_clamping() -> None:
-    boundary = resolve_output_budget({}, **known_budget(input_upper_bound=934_463))
+    boundary = resolve_output_budget({}, **known_budget(input_upper_bound=934_463, safety_margin=65_536))
     assert boundary.effective_output_limit == 1
     clamped = resolve_output_budget({"max_tokens": 500_000}, **known_budget())
     assert clamped.effective_output_limit == 384_000
     pressure = resolve_output_budget(
-        {"max_tokens": 300_000}, **known_budget(input_upper_bound=700_000)
+        {"max_tokens": 300_000}, **known_budget(input_upper_bound=700_000, safety_margin=65_536)
     )
     assert pressure.effective_output_limit == 234_464
 
@@ -213,3 +213,8 @@ def test_budget_invalid_options(options: dict[str, object]) -> None:
         _ = resolve_output_budget(
             {}, **cast(OutputBudgetOptions, cast(object, options))
         )
+
+
+def test_default_safety_margin() -> None:
+    result = resolve_output_budget({}, **known_budget(input_upper_bound=700_000))
+    assert result.effective_output_limit == 298_976

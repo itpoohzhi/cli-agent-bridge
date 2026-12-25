@@ -1058,7 +1058,9 @@ class _SseRelay:
 
     def _handle_chunk(self, raw: bytes, chunk: dict[str, Any]) -> bool:
         usage_modified = _normalize_chunk_usage(chunk, self.input_includes_cache)
-        terminal_policy.observe_stream(self.outcome, chunk, native_tools=self.native_tools)
+        # Capture structure before sanitization removes native fragments; publication
+        # counts alone cannot prove that every sibling call is complete.
+        terminal_policy.observe_stream(self.outcome, chunk, native_tools=True)
         if terminal_policy.is_terminal_error_event(raw, chunk):
             self.acc.close()
             self.outcome.error_emitted = self.outcome.incomplete = self.outcome.done = True

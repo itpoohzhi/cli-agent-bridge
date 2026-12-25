@@ -16,6 +16,7 @@ from adapters.passthrough_terminal_policy import (
     TerminalCapture,
     observe_stream,
     published_call_count,
+    stream_facts,
 )
 from core import fallback_http_hook as hook
 from core.fallback_admission import build_fallback_admission_report
@@ -188,6 +189,8 @@ def test_candidate_admission_image_limit_and_empty_finish_reason() -> None:
     observe_stream(out_nt, tc_chunk, native_tools=False)
     assert out_nt.terminal_capture.valid_tool_count == 0
     observe_stream(out_nt, tc_chunk, native_tools=True)
+    assert out_nt.terminal_capture.valid_tool_count == 0
+    assert stream_facts(out_nt).tool_call_count == 1
     assert out_nt.terminal_capture.valid_tool_count == 1
 
 

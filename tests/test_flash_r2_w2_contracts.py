@@ -51,7 +51,8 @@ def test_tool_only_terminal(reason: str | None, key: str) -> None:
     facts = classify_turn_terminal_outcome([
         {"choices": [{"delta": {key: value}, "finish_reason": reason}]}
     ])
-    assert facts.outcome == "success_tool_only"
+    assert facts.outcome == ("partial_tool_abort" if reason is None else "success_tool_only")
+    assert facts.replay_safe is False
 
 
 def test_nullable_continuation_and_invalid_sibling() -> None:
@@ -82,9 +83,9 @@ def test_image_like_text_is_preserved(text: str) -> None:
 @pytest.mark.parametrize("kind,expected", [("input_image", "input_text"), ("image_url", "text")])
 def test_image_replacement_type(kind: str, expected: str) -> None:
     result = prepare_multimodal_compaction_request(
-        {"type": kind, "image_url": "data:image/png;base64,abc"}, strip_images=True
+        {"messages": [{"role": "user", "content": [{"type": kind, "image_url": "data:image/png;base64,abc"}]}]}, strip_images=True
     )
-    assert result.payload["type"] == expected
+    assert result.payload["messages"][0]["content"][0]["type"] == expected
 
 
 def test_unknown_budget_cannot_exceed_context() -> None:
@@ -127,5 +128,17 @@ def test_tool_arguments_parse_only_at_terminal() -> None:
             state._observe_tools([{"function": {"arguments": " "}}])
         state._observe_tools([{"function": {"arguments": "}"}}])
         assert loads.call_count == 0
+        state.finish_reason = "tool_calls"
         assert state.terminal_facts().outcome == "success_tool_only"
         assert loads.call_count == 1
+
+
+@pytest.mark.parametrize("reason", ["content_filter", "response_filter", None])
+def test_unsafe_choice_overrides_success(reason: str | None) -> None:
+    facts = classify_turn_terminal_outcome([{"choices": [
+        {"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"},
+        {"index": 1, "delta": {"content": "partial"}, "finish_reason": reason},
+    ]}])
+    assert facts.outcome == (reason or "partial_content_abort")
+    assert not facts.useful_output_seen
+    assert not facts.replay_safe

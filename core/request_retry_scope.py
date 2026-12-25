@@ -13,7 +13,12 @@ from core.content_delivery_tracker import ContentDeliveryTracker
 from core.passthrough_sliding_window import SlidingDeadline
 from core.runtime_env import flag_enabled
 from core.turn_session_manager import MAX_TURN_TEXT_BYTES
-from core.turn_terminal_facts import TurnTerminalFacts, classify_turn_terminal_outcome
+from core.turn_terminal_facts import (
+    TurnTerminalFacts,
+    TerminalAccumulator,
+    normalized_text,
+    _extract_usage_tokens,
+)
 from core.v2_attempt import BridgeResult, classify_turn_terminal_result
 
 
@@ -70,7 +75,11 @@ def _semantic_payload(payload: object) -> bool:
 def semantic_frame(data: bytes) -> bool:
     """Keep the conservative legacy probe; observations use parsed terminal facts."""
     for frame in data.replace(b"\r\n", b"\n").split(b"\n\n"):
-        if not frame or frame.strip() in (b": keepalive", b": ping", b"data: [DONE]"):
+        if (
+            not frame
+            or frame.lstrip().startswith(b":")
+            or frame.strip() == b"data: [DONE]"
+        ):
             continue
         if not frame.startswith(b"data: "):
             return True
@@ -111,7 +120,7 @@ class RequestRetryScope:
         self.completion_tokens: int | None = None
         self.reasoning_seen = self.tool_fragment_open = self._tools_invalid = False
         self._text_seen = False
-        self._tools: dict[int, dict[str, list[str]]] = {}
+        self._terminal = TerminalAccumulator()
         self._tool_bytes = 0
 
     def retry_deadline(self, budget_deadline: float) -> float:
@@ -124,7 +133,7 @@ class RequestRetryScope:
         for frame in data.replace(b"\r\n", b"\n").split(b"\n\n"):
             if not frame:
                 continue
-            if frame.strip() in (b": keepalive", b": ping"):
+            if frame.lstrip().startswith(b":"):
                 self.tracker.mark_keepalive()
                 continue
             raw = b"\n".join(
@@ -146,6 +155,12 @@ class RequestRetryScope:
         if payload is None or not ({"choices", "usage"} & payload.keys()):
             self.commit()
             return
+        allowed = (
+            "id object created model choices usage system_fingerprint service_tier"
+        )
+        if set(payload) - set(allowed.split()):
+            self.commit()
+        self._terminal.observe(payload)
         self.last_upstream_progress = time.monotonic()
         self._usage(payload.get("usage"))
         choices = payload.get("choices", [])
@@ -163,13 +178,7 @@ class RequestRetryScope:
         usage = _map(usage)
         if usage is None:
             return
-        if "completion_tokens" in usage:
-            self.completion_tokens = _token(usage["completion_tokens"])
-        details = _map(usage.get("completion_tokens_details"))
-        if details is not None and "reasoning_tokens" in details:
-            self.reasoning_tokens = _token(details["reasoning_tokens"])
-        elif "reasoning_tokens" in usage:
-            self.reasoning_tokens = _token(usage["reasoning_tokens"])
+        self.completion_tokens, self.reasoning_tokens = _extract_usage_tokens(usage)
 
     def _choice(self, choice: Mapping[str, object], delivered: bool) -> None:
         control = {k: v for k, v in choice.items() if k not in ("delta", "message")}
@@ -182,15 +191,17 @@ class RequestRetryScope:
         if delta is None:
             self.commit()
             return
-        if delta.get("content") or delta.get("refusal"):
+        if normalized_text(delta)[0]:
             self._text_seen = self.useful_output_seen = True
             self.commit()
         self._reasoning(delta, delivered)
         calls = delta.get("tool_calls")
         if calls not in (None, []):
-            self._observe_tools(calls)
+            self.commit()
+            self.tool_fragment_open = True
         if delta.get("function_call"):
-            self._observe_tools([dict(function=delta["function_call"])])
+            self.commit()
+            self.tool_fragment_open = True
         self._choice_control(delta)
 
     def _choice_control(self, delta: Mapping[str, object]) -> None:
@@ -206,7 +217,7 @@ class RequestRetryScope:
             self.commit()
 
     def _reasoning(self, delta: Mapping[str, object], delivered: bool) -> None:
-        if delta.get("reasoning_content") or delta.get("reasoning"):
+        if normalized_text(delta)[1]:
             self.reasoning_seen = True
             self.commit()
             if delivered:
@@ -214,61 +225,59 @@ class RequestRetryScope:
 
     def _observe_tools(self, calls: object) -> None:
         self.commit()
+        self.tool_fragment_open = True
         if not isinstance(calls, list):
             self._tools_invalid = True
-        else:
-            for call in cast(list[object], calls):
-                self._tools_invalid |= not self._merge_tool(call)
-        self.tool_fragment_open = True
+            return
+        for call in cast(list[object], calls):
+            self._merge_tool(call)
 
     def _merge_tool(self, call: object) -> bool:
-        call = _map(call)
-        if call is None:
+        entry = _map(call)
+        fn = _map(entry.get("function")) if entry is not None else None
+        if (
+            entry is None
+            or type(entry.get("index", 0)) is not int
+            or fn is None
+            or any(fn.get(k) is not None and not isinstance(fn[k], str)
+                   for k in ("name", "arguments"))
+        ):
+            self._tools_invalid = True
             return False
-        idx, fn = call.get("index", 0), _map(call.get("function"))
-        if type(idx) is not int or fn is None:
+        size = len(json.dumps(entry, ensure_ascii=False).encode())
+        if self._tool_bytes + size > MAX_TURN_TEXT_BYTES:
+            self._tools_invalid = True
             return False
-        extra = {k: v for k, v in fn.items() if k in ("name", "arguments") and v is not None}
-        if any(not isinstance(v, str) for v in extra.values()):
-            return False
-        self._tool_bytes += len(json.dumps(extra).encode())
-        if self._tool_bytes > MAX_TURN_TEXT_BYTES:
-            return False
-        prev = self._tools.setdefault(idx, {"name": [], "arguments": []})
-        for key, value in cast(dict[str, str], extra).items():
-            prev[key].append(value)
+        self._tool_bytes += size
+        self._terminal.observe({"choices": [{
+            "delta": {"tool_calls": [entry]}, "finish_reason": self.finish_reason,
+        }]})
         return True
 
     def _valid_tools(self) -> bool:
-        return bool(self._tools) and not self._tools_invalid and (
-            self.terminal_facts().outcome == "success_tool_only"
-        )
+        facts = self._terminal.facts()
+        return (not self._tools_invalid and bool(facts.tool_call_count)
+                and all(scan.tool_calls_valid for scan in self._terminal.choices.values()))
 
     def terminal_facts(self) -> TurnTerminalFacts:
         """Classify a constant-size reasoning marker and bounded tool-call state."""
-        delta: Mapping[str, object] = {
-            "content": "seen" if self._text_seen else "",
-            "reasoning_content": "seen" if self.reasoning_seen else "",
-            "tool_calls": [
-                dict(index=i, function={k: "".join(v) for k, v in fn.items()})
-                for i, fn in self._tools.items()
-            ] + ([dict(index=max(self._tools, default=-1) + 1, function={})] if self._tools_invalid else []),
-        }
-        chunk = {
-            "choices": [{"delta": delta, "finish_reason": self.finish_reason}],
-            "usage": {
-                "completion_tokens": self.completion_tokens,
-                "completion_tokens_details": {
-                    "reasoning_tokens": self.reasoning_tokens
-                },
-            },
-        }
-        facts = classify_turn_terminal_outcome([chunk])
-        self.tool_fragment_open = self._tools_invalid or (
-            bool(self._tools) and facts.outcome != "success_tool_only"
+        if self.finish_reason is not None and all(
+            scan.finish_reason is None for scan in self._terminal.choices.values()
+        ):
+            self._terminal.observe({"choices": [{"finish_reason": self.finish_reason}]})
+        facts = self._terminal.facts()
+        if self._tools_invalid:
+            facts = replace(facts, outcome="partial_tool_abort",
+                            useful_output_seen=False, replay_safe=False)
+        self.tool_fragment_open = (
+            bool(facts.tool_call_count) and facts.outcome != "success_tool_only"
         )
         self.useful_output_seen |= facts.useful_output_seen
-        return replace(facts, replay_safe=facts.replay_safe and self.replay_safe)
+        return replace(
+            facts,
+            useful_output_seen=facts.useful_output_seen,
+            replay_safe=facts.replay_safe and self.replay_safe,
+        )
 
     def commit(self) -> None:
         """Latch before downstream exposure, including opaque/partial tool frames."""

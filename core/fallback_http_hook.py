@@ -201,8 +201,14 @@ def _prepare_candidate(candidate: Payload, selected: SelectedFallbackRoute, hand
     if err_code is not None:
         return model, prepared, err_code, err_msg
     return model, host._strip_passthrough_env(json.dumps(prepared).encode("utf-8"), prepared)[1], None, None
-def _finalize_response(alias: str, response: DispatchResponse, rejections: list[dict[str, object]], net_attempts: int) -> DispatchResponse:
+def _finalize_response(alias: str, response: DispatchResponse, rejections: list[dict[str, object]], net_attempts: int, candidates: set[str] | None = None) -> DispatchResponse:
     if response.status_code < 400 or not rejections or net_attempts > 0:
+        return response
+    # A missing candidate may have been filtered by the quota breaker before send.
+    # Only complete permanent rejection coverage justifies a non-retryable 400.
+    permanent = {"image_unsupported", "image_limit_exceeded", "context_window_exceeded", "context_budget_exhausted", "cost_disallowed"}
+    rejected = {str(r.get("candidate")) for r in rejections if r.get("reason") in permanent}
+    if candidates is None or not candidates or not candidates.issubset(rejected) or any(r.get("reason") not in permanent for r in rejections):
         return response
     report = build_fallback_admission_report(alias, rejections, 0, estimate_provenance="structural")
     return _local_error(400, str(report.candidate_rejections[-1]["reason"]), "No fallback candidate satisfied route budget/modality admission", [dict(r) for r in report.candidate_rejections])
@@ -268,7 +274,8 @@ async def _serve(handler: Any, request: Payload, host: Any, upstream: Callable[.
         tid = _route_transport(routes.get(model), fn)
         return fn(model, reason, transport=tid) if tid else fn(model, reason)
     ports = DispatchPorts(send=send, breaker=host._QUOTA_CB_CACHE, record_start_failure=record_failure)
-    response = _finalize_response(alias, await FallbackDispatcher(_catalog(), ports).dispatch(dispatch_req), rejections, net_attempts[0])
+    catalog = _catalog()
+    response = _finalize_response(alias, await FallbackDispatcher(catalog, ports).dispatch(dispatch_req), rejections, net_attempts[0], {c.model for c in catalog.chains[alias].candidates})
     await _write_response(host._HandlerSink(handler, extra_headers=host._trace_headers(handler._trace)), response, alias)
 def is_alias_request(request: Mapping[str, Any]) -> bool:
     """Возвращает True, если включён fallback-хук и model является алиасом цепочки."""

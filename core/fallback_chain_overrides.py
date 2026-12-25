@@ -264,7 +264,7 @@ def _is_quota(
         return rep.network_quota_failures == rep.network_attempts
     if not attempts or any(r != "blocked" for _, r in attempts):
         return False
-    return all(e.get("reason") == "quota_quarantined" for e in rep.candidate_rejections)
+    return bool(rep.candidate_rejections) and all(e.get("reason") == "quota_quarantined" for e in rep.candidate_rejections)
 
 
 def build_exhausted_result(

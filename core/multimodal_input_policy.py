@@ -56,12 +56,47 @@ class MultimodalCompactionRequest:
     estimate_provenance: str = "structural"
 
 
+def _image(block: Mapping[str, object]) -> bool:
+    kind = block.get("type")
+    return kind in _IMAGE_TYPES and any(
+        key in block for key in ("image_url", "source", "image", "url", "data")
+    )
+
+
+def _content_payload(value: object) -> object:
+    """Enter only message content; schemas and request controls are opaque."""
+    if isinstance(value, Mapping):
+        block = cast(Mapping[str, object], value)
+        if "messages" in block:
+            messages = block["messages"]
+            if isinstance(messages, (list, tuple)):
+                return [
+                    cast(Mapping[str, object], m).get("content")
+                    for m in cast(Sequence[object], messages)
+                    if isinstance(m, Mapping)
+                ]
+        return block.get("content", cast(object, block))
+    return value
+
+
 def _measure(value: object) -> tuple[int, int]:
     if isinstance(value, Mapping):
         block = cast(Mapping[str, object], value)
-        if block.get("type") in _IMAGE_TYPES or "image_url" in block:
+        if _image(block):
             return 0, 1
-        parts = (_measure(child) for child in block.values())
+        parts = (
+            _measure(child)
+            for key, child in block.items()
+            if key
+            not in (
+                "tools",
+                "functions",
+                "response_format",
+                "parameters",
+                "properties",
+                "$defs",
+            )
+        )
     elif isinstance(value, (list, tuple)):
         parts = (_measure(child) for child in cast(Sequence[object], value))
     elif isinstance(value, str):
@@ -77,15 +112,17 @@ def _measure(value: object) -> tuple[int, int]:
 
 def count_input_images(payload: object) -> int:
     """Count image blocks recursively, including nested tool results, once each."""
-    return _measure(payload)[1]
+    return _measure(_content_payload(payload))[1]
 
 
 def _estimation_settings(options: EstimateOptions) -> tuple[float, int]:
+    # Heuristic SSOT: 3 chars/token rounds visible text conservatively; configurable.
     ratio = float(
         options.get(
             "chars_per_token", os.environ.get("BRIDGE_MULTIMODAL_CHARS_PER_TOKEN", "3")
         )
     )
+    # Heuristic SSOT: 1024 tokens/image reserves a coarse visual allowance.
     cost = options.get("image_tokens")
     if cost is None:
         cost = int(os.environ.get("BRIDGE_MULTIMODAL_IMAGE_TOKENS", "1024"))
@@ -99,7 +136,7 @@ def estimate_multimodal_input(
 ) -> MultimodalInputEstimate:
     """Estimate visible strings plus configured per-image cost, excluding sources."""
     ratio, cost = _estimation_settings(options)
-    characters, images = _measure(payload)
+    characters, images = _measure(_content_payload(payload))
     text_tokens = math.ceil(characters / ratio)
     image_tokens = images * cost
     return MultimodalInputEstimate(
@@ -110,10 +147,23 @@ def estimate_multimodal_input(
 def _copy_payload(value: object, strip_images: bool) -> object:
     if isinstance(value, Mapping):
         block = cast(Mapping[str, object], value)
-        if strip_images and (block.get("type") in _IMAGE_TYPES or "image_url" in block):
+        if strip_images and (_image(block)):
             kind = "input_text" if block.get("type") == "input_image" else "text"
             return {"type": kind, "text": OMITTED_IMAGE_PLACEHOLDER}
-        return {key: _copy_payload(child, strip_images) for key, child in block.items()}
+        return {
+            key: _copy_payload(child, strip_images)
+            if key
+            not in (
+                "tools",
+                "functions",
+                "response_format",
+                "parameters",
+                "$defs",
+                "properties",
+            )
+            else child
+            for key, child in block.items()
+        }
     if isinstance(value, (list, tuple)):
         return [
             _copy_payload(child, strip_images)
@@ -134,7 +184,20 @@ def prepare_multimodal_compaction_request(
     returned payload. The alias is metadata and never selects policy implicitly.
     """
     images = count_input_images(payload)
-    prepared = cast(dict[str, object], _copy_payload(payload, strip_images))
+    prepared = dict(payload)
+    messages = payload.get("messages")
+    if isinstance(messages, (list, tuple)):
+        prepared["messages"] = [
+            {
+                **cast(Mapping[str, object], message),
+                "content": _copy_payload(
+                    cast(Mapping[str, object], message).get("content"), strip_images
+                ),
+            }
+            if isinstance(message, Mapping) and "content" in message
+            else message
+            for message in cast(Sequence[object], messages)
+        ]
     estimate = estimate_multimodal_input(prepared, **options)
     return MultimodalCompactionRequest(
         payload=prepared,
