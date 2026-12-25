@@ -10,12 +10,20 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import cache
+from pathlib import Path
+from threading import Lock
 from typing import Final, cast
 
+from core import runtime_build_info
 from core.log_redaction import mask_credential_context
+from core.request_id import current_request_id
 
 _HEAD_SHA_ENV: Final[str] = "BRIDGE_GIT_HEAD_SHA"
+_MISSING: Final[str] = "-"
+_UNKNOWN_SHA: Final[str] = "unknown"
+_SHA8_LEN: Final[int] = 8
+_FULL_SHA_LENS: Final[frozenset[int]] = frozenset((40, 64))
+_HEX_DIGITS: Final[frozenset[str]] = frozenset("0123456789abcdef")
 # Незакрытая строка матчится тем же шаблоном (пустая группа), поэтому проход линейный.
 _JSON_STRING_RE: Final[re.Pattern[str]] = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*(")?', re.DOTALL)
 _WRONG_CLOSE_RE: Final[re.Pattern[str]] = re.compile(r"</tool>|</function|</invoke")
@@ -121,14 +129,71 @@ def classify_malformed_block(raw_block: str, *, err_pos: int | None = None) -> s
     return _syntax_class(body, error)
 
 
-@cache
-def resolve_head_sha() -> str:
-    """SHA сборки из env (кэш на процесс); без subprocess на горячем пути."""
-    return _field(os.environ.get(_HEAD_SHA_ENV, "").strip())
-
-
 def _field(value: str) -> str:
-    return _UNSAFE_VALUE_RE.sub("_", mask_credential_context(value)) or "-"
+    return _UNSAFE_VALUE_RE.sub("_", mask_credential_context(value)) or _MISSING
+
+
+def _usable(value: str | None) -> str | None:
+    """Значение поля или `None`, если оно пустое/`-` («адаптер не сообщил»)."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return None if cleaned in ("", _MISSING) else cleaned
+
+
+def _resolve_req_id(explicit: str) -> str:
+    """Приоритет: явный контекст хода → `current_request_id` → `-`."""
+    for candidate in (explicit, current_request_id.get()):
+        cleaned = _usable(candidate)
+        if cleaned is not None:
+            return _field(cleaned)
+    return _MISSING
+
+
+def _normalize_sha(raw: str) -> str:
+    """Полный 40/64-hex SHA → первые 8 hex (нижний регистр); иначе строка через `_field`."""
+    lowered = raw.strip().lower()
+    if len(lowered) in _FULL_SHA_LENS and set(lowered) <= _HEX_DIGITS:
+        return _field(lowered[:_SHA8_LEN])
+    return _field(raw)
+
+
+def _probe_head_sha() -> str:
+    """Полный SHA из SSOT-провенанса; любой сбой резолвера — `unknown`."""
+    try:
+        return runtime_build_info.resolve_git_head_sha(Path(__file__).resolve().parents[1])
+    except Exception:
+        return _UNKNOWN_SHA
+
+
+class _ProcessHeadSha:
+    """Единственный владелец процессного кэша SHA сборки (git — один раз на процесс)."""
+
+    def __init__(self) -> None:
+        self._value: str | None = None
+        self._lock: Lock = Lock()
+
+    def cache_clear(self) -> None:
+        """Сбрасывает кэш: следующий вызов снова спросит провенанс."""
+        with self._lock:
+            self._value = None
+
+    def __call__(self) -> str:
+        """Хвост SHA; env `BRIDGE_GIT_HEAD_SHA` приоритетнее и не кэшируется."""
+        declared = _usable(os.environ.get(_HEAD_SHA_ENV, ""))
+        if declared is not None:
+            return _normalize_sha(declared)
+        with self._lock:
+            value = self._value
+            if value is None:
+                value = _normalize_sha(_probe_head_sha())
+                self._value = value
+            return value
+
+
+# Приватный канонический владелец кэша: горячий путь не зависит от подмены публичного имени.
+_PROCESS_HEAD_SHA: Final[_ProcessHeadSha] = _ProcessHeadSha()
+resolve_head_sha: Final[_ProcessHeadSha] = _PROCESS_HEAD_SHA
 
 
 def format_malformed_telemetry_suffix(
@@ -137,11 +202,12 @@ def format_malformed_telemetry_suffix(
     """`class=… block_sha8=… adapter=… model=… req_id=… repair=… head_sha=…`."""
     context = current_tool_block_telemetry.get()
     cls = classify_malformed_block(raw_block, err_pos=err_pos) if err_class is None else err_class
-    digest = hashlib.sha256(raw_block.encode("utf-8", "replace")).hexdigest()[:8]
-    repair = "-" if context.repair_enabled is None else ("on" if context.repair_enabled else "off")
-    head_sha = resolve_head_sha() if context.head_sha == "-" else _field(context.head_sha)
+    digest = hashlib.sha256(raw_block.encode("utf-8", "replace")).hexdigest()[:_SHA8_LEN]
+    repair = _MISSING if context.repair_enabled is None else ("on" if context.repair_enabled else "off")
+    declared_sha = _usable(context.head_sha)
+    head_sha = _PROCESS_HEAD_SHA() if declared_sha is None else _field(declared_sha)
     return (
         f"class={_field(cls)} block_sha8={digest} adapter={_field(context.adapter)} "
-        f"model={_field(context.model)} req_id={_field(context.req_id)} "
+        f"model={_field(context.model)} req_id={_resolve_req_id(context.req_id)} "
         f"repair={repair} head_sha={head_sha}"
     )
