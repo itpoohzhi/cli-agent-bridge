@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, replace
 from typing import ClassVar, SupportsFloat, cast, override
 
+from core.agy_egress_env import apply_agy_egress_env
 from core.cli_turn_flags import format_print_timeout
 from core.context_overflow_wire import OVERFLOW_ERROR_CODE, OVERFLOW_MESSAGE_PREFIX
 from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES
@@ -131,6 +132,13 @@ class AgyStreamJsonDriver(StreamJsonDriver):
         if cid := self._option_str(options, "conversation", "conversation_id", "cid"):
             self._ensure_pair(argv, "--conversation", cid)
         return argv
+
+    def build_env(
+        self, base_env: Mapping[str, str], *, turn_sandbox: str | None = None
+    ) -> dict[str, str]:
+        """Применяет SSOT выделенного контура Antigravity к окружению резидентного процесса."""
+        _ = turn_sandbox
+        return apply_agy_egress_env(base_env)
 
     @override
     def encode_turn(self, prompt: str, turn_context: _Map | None = None) -> bytes:

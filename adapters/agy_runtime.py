@@ -21,6 +21,7 @@ from adapters.agy_config import AgyConfigResolver, AgyConfigSnapshot
 from adapters.agy_state import AgyAdapterState
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from core.agy_clean_home import apply_agy_zero_canon_argv, prepare_agy_turn_isolation
+from core.agy_egress_env import apply_agy_egress_env
 from core.backend_adapter import BackendProtocolError, BackendUnavailable, StreamSink, TurnContext, TurnResult, Usage
 from core.backend_routing_models import TurnEvent
 from core.context_overflow_wire import build_context_overflow_request_error
@@ -242,10 +243,11 @@ class AgyRuntime:
             base_env = self.prepare_child_env(os.environ, ctx.fwd_env)
             zc_on = bool(getattr(snap, "zero_canon_enabled", False))
             with prepare_agy_turn_isolation(ctx, base_env, zc_on, source_env=os.environ) as iso:
+                spawn_env = apply_agy_egress_env(iso.env, source_env=os.environ)
                 process = self._spawn_fn(
                     apply_agy_zero_canon_argv(self.build_command(ctx, snap), iso.extra_cli_flags),
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
-                    env=iso.env, cwd=iso.cwd if iso.is_zero_canon else (str(img_dir) if img_dir else ctx.cwd or None),
+                    env=spawn_env, cwd=iso.cwd if iso.is_zero_canon else (str(img_dir) if img_dir else ctx.cwd or None),
                 )
                 try:
                     self._state.supervisor_lossless.supervisor_pgids.add(process.pid)

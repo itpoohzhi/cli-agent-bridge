@@ -132,8 +132,19 @@ def _sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         auth_file = source_home / relpath
         auth_file.parent.mkdir(parents=True, exist_ok=True)
         _ = auth_file.write_text(json.dumps({"token": "test-token"}), encoding="utf-8")
+    egress_bin = source_home / ".config" / "antigravity-egress" / "bin" / "agy-egress-env"
+    egress_bin.parent.mkdir(parents=True, exist_ok=True)
+    _ = egress_bin.write_text(
+        "#!/bin/sh\n"
+        'echo \'{"front_host":"127.0.0.1","front_port":20920,"georouter_host":"127.0.0.1",'
+        '"georouter_port":20921,"proxy_url":"http://127.0.0.1:20920",'
+        '"front_alive":true,"georouter_alive":true}\'\n',
+        encoding="utf-8",
+    )
+    egress_bin.chmod(0o755)
     monkeypatch.setenv("HOME", str(source_home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(source_home / ".config"))
+    monkeypatch.delenv("AGY_EGRESS_ENV_BIN", raising=False)
     monkeypatch.setattr(os, "kill", _ignore)
     monkeypatch.setattr(os, "killpg", _ignore)
 
