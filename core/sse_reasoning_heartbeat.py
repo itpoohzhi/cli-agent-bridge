@@ -90,7 +90,7 @@ def heartbeat_text(
         raw = env.get(HEARTBEAT_TEXT_ENV)
     if not isinstance(raw, str):
         return DEFAULT_TEXT
-    text = raw.strip()
+    text = " ".join(raw.split())
     return text or DEFAULT_TEXT
 
 
