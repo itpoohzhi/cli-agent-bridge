@@ -162,22 +162,23 @@ class LedgerRetryReservation(RetryReservation):
         finally:
             self.active = False
 
-    def _record_failure(
-        self, error: BaseException, is_failover_eligible: Callable[[BaseException], bool] | None = None,
-    ) -> None:
-        # A pre-output credential refusal is the backend's verdict, not a committed operation:
-        # another backend may still serve. Policy-like 403s stay TERMINAL (`is_policy_refusal`).
+    def _refusal_flags(self, error: BaseException) -> tuple[bool, bool, bool]:
         pre_publish = not self.published and not self._published
         policy_refusal = isinstance(error, RouteRefusal) and is_policy_refusal(error.status_code, error.response_body or b'')
         auth = (pre_publish and not policy_refusal and isinstance(error, RouteRefusal)
                 and is_credential_refusal(error.status_code, error.response_body or b''))
+        return pre_publish, policy_refusal, auth
+
+    def _allow_failover(self, checker_ok: bool, pre_publish: bool, policy: bool, auth: bool) -> bool:
+        return (pre_publish and not policy and checker_ok
+                and (not self._auth_failover_only or auth))
+
+    def _record_failure(
+        self, error: BaseException, is_failover_eligible: Callable[[BaseException], bool] | None = None,
+    ) -> None:
+        pre_publish, policy_refusal, auth = self._refusal_flags(error)
         checker = is_failover_eligible if is_failover_eligible is not None else _FAILOVER_CHECK.get()
-        if checker is None:
-            eligible = auth
-        else:
-            # A checker refusal (no next route) keeps the row TERMINAL.
-            checker_ok = bool(checker(error))
-            eligible = pre_publish and not policy_refusal and checker_ok and (not self._auth_failover_only or auth)
+        eligible = auth if checker is None else self._allow_failover(bool(checker(error)), pre_publish, policy_refusal, auth)
         cap_hit = (not self.context.operation_id and eligible
                    and self.decision.attempt >= _NO_OPERATION_ID_CAP)
         permanent = policy_refusal or cap_hit or _permanent(error, allow_failover=eligible)

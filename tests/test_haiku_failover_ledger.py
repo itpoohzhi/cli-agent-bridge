@@ -187,7 +187,9 @@ def test_opencode_go_claude_manifest_failover() -> None:
     assert result.manifest is not None
     failover = result.manifest.failover
     assert failover.statuses == (401, 402, 403, 429, 503)
-    assert "permission_error" in failover.error_types
+    # F-001 AUTHZ_BYPASS: failover для 403 только по точным фразам, не по типу permission_error.
+    assert "permission_error" not in failover.error_types
+    assert "workspace access denied" in failover.message_markers
     assert "authentication_error" in failover.error_types
     assert failover.pool == "opencode-go"
     assert failover.quota_failover_opt_in is True

@@ -19,7 +19,7 @@ import yaml
 
 import core.passthrough_facade as facade
 from core.operation_ledger import AttemptOptions, DurableOperationLedger
-from core.request_retry_budget import ledger_attempt_scope, ledger_request_scope
+from core.request_retry_budget import LedgerRetryReservation, ledger_attempt_scope, ledger_request_scope
 from core.request_retry_dispatch import _key_failover
 from core.request_retry_orchestrator import RequestRetryOrchestrator
 from core.request_retry_scope import RequestRetryFlags, RequestRetryScope
@@ -32,10 +32,13 @@ SOURCE, TARGET, THIRD = "opencode-go-claude", "claude-p", "third-backend"
 MODEL, CHAT, BODY = "claude-haiku-5-5", "/v1/chat/completions", b'{"model":"claude-haiku-5-5"}'
 ROOT = Path(__file__).resolve().parents[1]
 BACKENDS = {
-    SOURCE: {"failover_statuses": [402, 403], "quota_group": "opencode-go-claude",
-             "failover_error_types": ["credit_exhausted", "payment_required"],
-             "failover_message_markers": ["workspace access denied", "credit", "subscription",
-                                          "usage limit", "go usage", "payment"]},
+    SOURCE: {"failover_statuses": [401, 402, 403, 429, 503], "quota_group": "opencode-go-claude",
+             "failover_error_types": ["authentication_error", "credit_exhausted",
+                                      "payment_required", "rate_limit_error"],
+             "failover_message_markers": ["workspace access denied", "credit exhausted",
+                                          "insufficient credit", "subscription required",
+                                          "usage limit", "go usage", "payment required",
+                                          "invalid api key"]},
     TARGET: {"quota_group": "anthropic-claude"},
     THIRD: {"quota_group": "third"},
 }
@@ -222,6 +225,7 @@ def _after_output(mode: str, error: RouteRefusal) -> Attempt:
         if mode == "content_committed":
             scope.commit()
         else:
+            assert isinstance(reservation, LedgerRetryReservation)
             reservation.before_publish()
             if mode == "published":
                 reservation.after_publish()
@@ -280,9 +284,12 @@ def test_opencode_go_claude_manifest_declares_permission_failover() -> None:
     compiled = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))["backends"][SOURCE]
     declared = manifest.get("failover", {})
     assert manifest["transport"]["direct"]["http"]["path"] == "/chat/completions"
-    assert sorted(declared.get("statuses", [])) == [402, 403]
+    assert sorted(declared.get("statuses", [])) == [401, 402, 403, 429, 503]
     assert "workspace access denied" in declared.get("message_markers", [])
     assert "permission_error" not in declared.get("error_types", [])
-    assert sorted(compiled.get("failover_statuses", [])) == [402, 403]
+    assert sorted(compiled.get("failover_statuses", [])) == [401, 402, 403, 429, 503]
     assert "workspace access denied" in compiled.get("failover_message_markers", [])
     assert "permission_error" not in compiled.get("failover_error_types", [])
+    bare_markers = {"credit", "subscription", "payment", "workspace", "credential"}
+    assert bare_markers.isdisjoint(declared.get("message_markers", []))
+    assert bare_markers.isdisjoint(compiled.get("failover_message_markers", []))
