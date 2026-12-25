@@ -7225,6 +7225,9 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
         content_live_guard = LiveLaneReplayGuard()
         reasoning_live_guard = LiveLaneReplayGuard()
         sse_lock, sink_closed = threading.RLock(), threading.Event()
+        from core import sse_reasoning_heartbeat as _sse_heartbeat
+
+        last_live_at = [time.monotonic()]
 
         def emit(frame: str) -> bool:
             with sse_lock:
@@ -7275,7 +7278,8 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
                 return write_keepalive()
 
         def write_keepalive() -> bool:
-            if not gate.allow_keepalive():
+            heartbeat_due = reasoning_heartbeat_due()
+            if not gate.allow_keepalive(heartbeat=heartbeat_due):
                 return True
             # RW-201/RW-009: та же защита, что у sse_writer ниже — запись ограничена
             # LIVE_WRITE_TIMEOUT_S, а не таймаутом соединения (300с), иначе клиент,
@@ -7283,9 +7287,28 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             prev_timeout = self.connection.gettimeout()
             try:
                 self.connection.settimeout(LIVE_WRITE_TIMEOUT_S)
+                if heartbeat_due:
+                    return emit_reasoning_heartbeat()
                 return emit(": keepalive\n\n")
             finally:
                 self.connection.settimeout(prev_timeout)
+
+        def reasoning_heartbeat_due() -> bool:
+            # Клиенты вроде Mistral Vibe игнорируют SSE-комментарии и рвут стрим по
+            # таймауту молчания; живая дельта reasoning_content сбрасывает их таймер.
+            if self._client_write_dead or gate.failed_closed or sink_closed.is_set():
+                return False
+            if not _sse_heartbeat.heartbeat_enabled():
+                return False
+            return time.monotonic() - last_live_at[0] >= _sse_heartbeat.heartbeat_interval_s()
+
+        def emit_reasoning_heartbeat() -> bool:
+            if not gate.ensure_live_headers():
+                return True
+            ok = emit(chunk({"reasoning_content": _sse_heartbeat.heartbeat_text()}))
+            if ok:
+                last_live_at[0] = time.monotonic()
+            return ok
 
         def sse_writer(kind: str, text: str) -> bool:
             with sse_lock:
@@ -7321,6 +7344,8 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
                         live_guard.observe_live(piece)
             finally:
                 self.connection.settimeout(prev_timeout)
+            if ok:
+                last_live_at[0] = time.monotonic()
             if not ok and not gate.failed_closed:
                 # RW-203: отказ фиксируется на Handler — _serve_sse больше не отправит
                 # этому клиенту ни одного терминального кадра (включая keepalive).
