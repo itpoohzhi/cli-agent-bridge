@@ -392,7 +392,7 @@ def test_agy_runtime_execute_turn_passes_egress_env(
     resolver = _PermissiveCtx(snapshot=lambda: snap)
     runtime = _Runtime(cast("Any", state), cast("Any", resolver), spawn_fn=spawn)
 
-    ctx = _PermissiveCtx(fwd_env={}, cwd=None, images=(), prompt="hello")
+    ctx = _PermissiveCtx(fwd_env={}, cwd=None, images=(), model="test-model", prompt="hello")
     with pytest.raises(_StopTest):
         _ = runtime.execute_turn(cast("Any", ctx), None)
 

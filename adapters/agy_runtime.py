@@ -5,8 +5,10 @@ from __future__ import annotations
 import contextlib
 import os
 import io
-import re
 import select
+from adapters.agy_image_names import staged_image_name as _staged_image_name
+from adapters.agy_resume_guard import ResumeLineGuard
+from adapters.agy_turn_resume import AgyLaunch, AgyTurnResume, ResumeAttempt, ResumeRequest
 import shutil
 import signal
 import subprocess
@@ -46,23 +48,6 @@ class AgyTurnPolicy:
     image_fallback_enabled: bool
     zero_canon_enabled: bool
     config_revision: int
-
-
-_SAFE_IMAGE_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
-_ALLOWED_IMAGE_SUFFIXES: frozenset[str] = frozenset(
-    {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"}
-)
-
-
-def _staged_image_name(raw: object, index: int) -> str:
-    """Безопасный basename изображения; всё вне allowlist расширений получает нейтральное `.bin`."""
-    name = os.path.basename(raw) if isinstance(raw, str) else ""
-    suffix = os.path.splitext(name)[1].lower()
-    if suffix not in _ALLOWED_IMAGE_SUFFIXES:
-        return f"image-{index}.bin"
-    if _SAFE_IMAGE_NAME_RE.fullmatch(name):
-        return name
-    return f"image-{index}{suffix}"
 
 
 @final
@@ -145,7 +130,7 @@ class AgyRuntime:
     def __init__(
         self, state: AgyAdapterState, config_resolver: AgyConfigResolver, *,
         launcher_path: str = "", spawn_fn: Callable[..., subprocess.Popen[bytes]] | None = None,
-        clock: Callable[[], float] | None = None,
+        clock: Callable[[], float] | None = None, resume: AgyTurnResume | None = None,
     ) -> None:
         self._state: AgyAdapterState = state
         self._config_resolver: AgyConfigResolver = config_resolver
@@ -153,6 +138,7 @@ class AgyRuntime:
         self.has_injected_spawn: bool = spawn_fn is not None
         self._spawn_fn: Callable[..., subprocess.Popen[bytes]] = spawn_fn or subprocess.Popen
         self._clock: Callable[[], float] = clock or time.monotonic
+        self._resume: AgyTurnResume = resume or AgyTurnResume()
         self._boot: tuple[float, float] = (time.time(), self._clock())
 
     @property
@@ -243,23 +229,30 @@ class AgyRuntime:
             base_env = self.prepare_child_env(os.environ, ctx.fwd_env)
             zc_on = bool(getattr(snap, "zero_canon_enabled", False))
             with prepare_agy_turn_isolation(ctx, base_env, zc_on, source_env=os.environ) as iso:
-                spawn_env = apply_agy_egress_env(iso.env, source_env=os.environ)
-                process = self._spawn_fn(
-                    apply_agy_zero_canon_argv(self.build_command(ctx, snap), iso.extra_cli_flags),
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
-                    env=spawn_env, cwd=iso.cwd if iso.is_zero_canon else (str(img_dir) if img_dir else ctx.cwd or None),
-                )
-                try:
-                    self._state.supervisor_lossless.supervisor_pgids.add(process.pid)
-                    result = self._deliver_framed(process, (ctx, sse_writer), snap, plan)
-                    return replace(result, zero_canon_clean_home=iso.zero_canon_clean_home)
-                finally:
-                    self._release_process(process, snap)
+                cwd = iso.cwd if iso.is_zero_canon else (str(img_dir) if img_dir else ctx.cwd or None)
+                launch = AgyLaunch(snap, plan, iso, cwd)
+                result = self._resume.run(
+                    ResumeRequest(ctx, prompt, str(cwd or ""), iso.is_zero_canon),
+                    lambda attempt: self._run_attempt(attempt, launch, sse_writer))
+                return replace(result, zero_canon_clean_home=iso.zero_canon_clean_home)
         except OSError as exc:
             raise BackendUnavailable("agy_spawn_or_io_failed") from exc
         finally:
             self.cleanup_staged_images(img_dir)
             self._state.admission.release_turn(turn_id)
+
+    def _run_attempt(self, attempt: ResumeAttempt, launch: AgyLaunch, sse_writer: StreamSink | None) -> TurnResult:
+        ctx, snap, p = attempt.ctx, launch.snap, subprocess.PIPE
+        plan = self._build_delivery_plan(attempt.prompt, ctx, snap) if attempt.is_resume else launch.plan
+        process = self._resume.run_spawn(lambda: self._spawn_fn(
+            apply_agy_zero_canon_argv(self.build_command(ctx, snap), launch.iso.extra_cli_flags), stdin=p, stdout=p,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+            env=apply_agy_egress_env(launch.iso.env, source_env=os.environ), cwd=launch.cwd),
+            self._state.supervisor_lossless.supervisor_pgids.add, is_replay=attempt._is_replay)
+        try:
+            return attempt.settle(process, self._deliver_framed(process, (ctx, sse_writer), snap, plan, attempt.guard))
+        finally:
+            self._release_process(process, snap)
 
     def _build_delivery_plan(
         self, prompt: str, ctx: TurnContext, snap: AgyConfigSnapshot,
@@ -286,7 +279,7 @@ class AgyRuntime:
 
     def _deliver_framed(
         self, process: subprocess.Popen[bytes], delivery: tuple[TurnContext, StreamSink | None],
-        snap: AgyConfigSnapshot, plan: TurnFramePlan,
+        snap: AgyConfigSnapshot, plan: TurnFramePlan, guard: ResumeLineGuard | None = None,
     ) -> TurnResult:
         """Пишет кадры по одному, дожидаясь ACK каждого synthetic-кадра.
 
@@ -299,6 +292,8 @@ class AgyRuntime:
         driver = AgyStreamJsonDriver(snap.resident)
         gate = SyntheticAckGate(plan.synthetic_count)
         lines = self._lines(process, snap)
+        if guard is not None:
+            lines = guard.wrap(lines)
         for index, frame in enumerate(plan.frames):
             _ = process.stdin.write(frame)
             process.stdin.flush()
@@ -446,6 +441,7 @@ class AgyRuntime:
 
     def begin_drain(self) -> tuple[int, int]:
         """Атомарно запрещает новые ходы без ожидания активных."""
+        self._resume.begin_drain()
         return self._state.admission.begin_drain()
 
     def active_count(self) -> int:
@@ -472,6 +468,7 @@ class AgyRuntime:
 
     def shutdown(self) -> None:
         """Завершает собственные группы и освобождает namespace."""
+        self._resume.close()
         _ = self.begin_drain()
         for pgid in tuple(self._state.supervisor_lossless.supervisor_pgids):
             self._terminate_group(pgid)
