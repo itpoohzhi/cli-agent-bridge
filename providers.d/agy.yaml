@@ -95,8 +95,8 @@ models_overrides:
         method: passthrough-image-url
         impl_version: 1
         formats: [image/png, image/jpeg, image/gif, image/webp]
-        efforts_proven: [low, medium, high, xhigh]
-        verified_at: '2026-12-18'
+        efforts_proven: [medium, high, xhigh]
+        verified_at: '2026-12-25'
   gemini-pro-orchestrator:
     name: Gemini Pro Orchestrator (AGY)
     efforts: ['off']
