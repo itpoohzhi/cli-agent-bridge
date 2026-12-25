@@ -13,11 +13,11 @@ from core.agy_zero_canon import (
     AGY_CANON_FILE_NAMES,
     AGY_ZC_AUTH_RELPATHS,
     filter_agy_settings,
-    is_zero_canon_review_profile,
     serialize_agy_json,
     zero_canon_settings_cli_arg,
 )
 from core.cli_turn_flags import build_turn_cli_flags
+from core.subbridge_zero_canon import is_zero_canon_profile
 from core.stdio_resident.turn_error_sse import ResidentTurnError, TurnErrorResponse
 from core.zero_canon_fs import (
     cleanup_ephemeral_zc_cwd,
@@ -89,10 +89,14 @@ class AgyTurnIsolation:
 
 
 def is_zero_canon_turn(ctx: object) -> bool:
-    """Return True when the turn's resident identity is a Zero-Canon profile."""
+    """Return True when either strict turn profile source is Zero-Canon."""
+    handler = getattr(ctx, "handler", None)
     identity = getattr(ctx, "resident_identity", None)
-    profile = getattr(identity, "review_profile", None)
-    return bool(is_zero_canon_review_profile(profile))
+    candidates = (
+        getattr(handler, "_review_profile", None),
+        getattr(identity, "review_profile", None),
+    )
+    return any(isinstance(p, str) and is_zero_canon_profile(p) for p in candidates)
 
 
 def apply_agy_zero_canon_argv(
@@ -234,6 +238,25 @@ def _setup_isolated_dir(source_home: Path, zc_root: Path) -> tuple[Path, Path]:
     return zc_home, zc_cwd
 
 
+def _prepare_clean_home(
+    source_home: Path, namespace_dir: Path | None
+) -> tuple[Path, Path, Path]:
+    zc_root: Path | None = None
+    try:
+        try:
+            zc_root = _build_root(namespace_dir)
+            zc_home, zc_cwd = _setup_isolated_dir(source_home, zc_root)
+        except OSError as exc:
+            raise AgyIsolationError(
+                "zero_canon_home_failed", type(exc).__name__
+            ) from exc
+        return zc_root, zc_home, zc_cwd
+    except BaseException:
+        if zc_root is not None:
+            remove_entry(zc_root)
+        raise
+
+
 @contextmanager
 def prepare_agy_turn_isolation(
     ctx: object,
@@ -252,10 +275,8 @@ def prepare_agy_turn_isolation(
             "zero_canon_disabled", "Zero-Canon isolation is disabled for agy", http_status=503,
         )
     source_home = _resolve_source_home(source_env if source_env is not None else child_env)
-    zc_root = _build_root(namespace_dir)
-    zc_cwd: Path | None = None
+    zc_root, zc_home, zc_cwd = _prepare_clean_home(source_home, namespace_dir)
     try:
-        zc_home, zc_cwd = _setup_isolated_dir(source_home, zc_root)
         env = sanitize_zero_canon_env(child_env, zc_home)
         env.pop("AGY_REAL_HOME", None)
         yield AgyTurnIsolation(

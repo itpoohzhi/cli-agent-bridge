@@ -318,10 +318,13 @@ class ProbeContext:
     request_ids: List[str] = field(default_factory=list)
     journal_markers: bool = False
 
-    def post(self, payload: Dict[str, Any], stream: bool) -> HttpResult:
-        result = self.http(
-            self.chat_url, self.headers, payload, self.settings.timeout_s, stream
-        )
+    def post(
+        self, payload: dict[str, Any], stream: bool, *, include_zero_canon: bool = True
+    ) -> HttpResult:
+        headers = self.headers if include_zero_canon else {
+            k: v for k, v in self.headers.items() if k.lower() != "x-review-profile"
+        }
+        result = self.http(self.chat_url, headers, payload, self.settings.timeout_s, stream)
         rid = result.request_id
         if rid and rid not in self.request_ids:
             self.request_ids.append(rid)
@@ -541,21 +544,19 @@ def _tool_prompt(nonce: str) -> str:
     )
 
 
-def _tool_payload(
-    ctx: ProbeContext, messages: List[Dict[str, Any]], stream: bool
-) -> Dict[str, Any]:
-    return ctx.base(
-        messages,
-        tools=_tools_spec(),
-        tool_choice="auto",
-        max_tokens=ctx.settings.max_tokens,
-        stream=stream,
+def _tool_post(
+    ctx: ProbeContext, messages: list[dict[str, Any]], stream: bool
+) -> HttpResult:
+    payload = ctx.base(
+        messages, tools=_tools_spec(), tool_choice="auto",
+        max_tokens=ctx.settings.max_tokens, stream=stream,
     )
+    return ctx.post(payload, stream, include_zero_canon=False)
 
 
 def _p3_round_trip(ctx: ProbeContext, nonce: str) -> CheckOutcome:
     user = {"role": "user", "content": _tool_prompt(nonce)}
-    first = ctx.post(_tool_payload(ctx, [user], False), False)
+    first = _tool_post(ctx, [user], False)
     problem = _transport_problem(first)
     if problem is not None:
         return problem
@@ -596,7 +597,7 @@ def _p3_round_trip(ctx: ProbeContext, nonce: str) -> CheckOutcome:
         ],
     }
     tool = {"role": "tool", "tool_call_id": call_id, "content": "ECHO-" + nonce}
-    second = ctx.post(_tool_payload(ctx, [user, assistant, tool], False), False)
+    second = _tool_post(ctx, [user, assistant, tool], False)
     problem = _transport_problem(second)
     if problem is not None:
         return problem
@@ -628,12 +629,7 @@ def check_p5(ctx: ProbeContext) -> CheckOutcome:
     """До первого `delta.tool_calls` нет непустого `delta.content` (преамбулы - в reasoning)."""
     for _ in range(ctx.settings.tool_repeats):
         nonce = _new_nonce()
-        res = ctx.post(
-            _tool_payload(
-                ctx, [{"role": "user", "content": _tool_prompt(nonce)}], True
-            ),
-            True,
-        )
+        res = _tool_post(ctx, [{"role": "user", "content": _tool_prompt(nonce)}], True)
         problem = _transport_problem(res)
         if problem is not None:
             return problem
