@@ -580,31 +580,29 @@ class AgyToolingTests(unittest.TestCase):
             self.assertEqual(err2["message"], "upstream emitted a malformed tool call")
 
     def test_kill_switch_toggle_and_orphan_reasoning_close(self) -> None:
-        valid_call = "".join(_TOOL_DELTAS[1:])
+        valid_call, store = "".join(_TOOL_DELTAS[1:]), self.srv._GUARD_FLAGS_STORE
+        self.addCleanup(store.refresh)
         with mock.patch.dict(os.environ, {"BRIDGE_POST_CALL_CUTOFF_ENABLED": "0"}):
+            store.refresh()
             self._scenario([valid_call + "</tool_call>tail"])
             status, raw, _ = self._post(self._body(stream=False, tools=_TOOLS))
             self.assertEqual(status, 502, raw)
             err = json.loads(raw)["error"]
-            self.assertEqual(err["type"], "tool_call_parse_error")
-            self.assertEqual(err["code"], 502)
-            self.assertEqual(err["message"], "upstream emitted a malformed tool call")
-
+            self.assertEqual((err["type"], err["code"], err["message"]), (
+                "tool_call_parse_error", 502, "upstream emitted a malformed tool call"))
         with mock.patch.dict(os.environ, {"BRIDGE_POST_CALL_CUTOFF_ENABLED": "1"}):
+            store.refresh()
             self._scenario([valid_call + "</tool_call>tail"])
             status2, raw2, _ = self._post(self._body(stream=False, tools=_TOOLS))
             self.assertEqual(status2, 200, raw2)
             choice = json.loads(raw2)["choices"][0]
-            self.assertEqual(choice["finish_reason"], "tool_calls")
-            self.assertEqual(len(choice["message"]["tool_calls"]), 1)
-
+            self.assertEqual((choice["finish_reason"], len(choice["message"]["tool_calls"])), ("tool_calls", 1))
             self._scenario([valid_call + "</think>"])
             status3, raw3, _ = self._post(self._body(stream=False, tools=_TOOLS))
             # Cutoff suppresses an orphan reasoning close after a complete call too.
             self.assertEqual(status3, 200, raw3)
             choice3 = json.loads(raw3)["choices"][0]
-            self.assertEqual(choice3["finish_reason"], "tool_calls")
-            self.assertEqual(len(choice3["message"]["tool_calls"]), 1)
+            self.assertEqual((choice3["finish_reason"], len(choice3["message"]["tool_calls"])), ("tool_calls", 1))
 
 
 class TestD1SettleGuards(unittest.TestCase):
@@ -663,25 +661,25 @@ class TestD1SettleGuards(unittest.TestCase):
 
     def test_post_call_suppressed_settle_and_max_bytes(self) -> None:
         bridge = _load_bridge()
-        with tempfile.TemporaryDirectory(prefix="agy-post-call-") as td, mock.patch.dict(
-            os.environ,
-            {
+        try:
+            with tempfile.TemporaryDirectory(prefix="agy-post-call-") as td, mock.patch.dict(os.environ, {
                 "BRIDGE_DYNAMIC_CONFIG_PATH": str(Path(td) / "dynamic_config.json"),
                 "BRIDGE_POST_CALL_CUTOFF_ENABLED": "1",
                 "AGY_MAX_TOOL_BYTES": "120",
-            },
-        ):
-            turn = bridge._ToolTurn(_TOOLS, lambda _c: True, lambda _r: True, lambda _k: True)
-            self.assertTrue(turn.feed("".join(_TOOL_DELTAS[1:]) + "</tool_call>"))
-            self.assertTrue(turn._normalizer.post_call_suppressed)
-            self.assertEqual(turn.error, "")
-            self.assertTrue(turn.feed("z" * 500))
-            self.assertEqual(turn.error, "")
-            turn._calls_closed_ts = time.monotonic() - 10.0
-            turn._last_chunk_ts = turn._calls_closed_ts
-            dec = turn.settle_decision(proc_exited=False, result_received=False)
-            self.assertEqual(dec.action, "clean_complete")
-            self.assertTrue(dec.tool_turn_clean_eof)
+            }):
+                bridge._GUARD_FLAGS_STORE.refresh()
+                turn = bridge._ToolTurn(_TOOLS, lambda _c: True, lambda _r: True, lambda _k: True)
+                self.assertTrue(turn.feed("".join(_TOOL_DELTAS[1:]) + "</tool_call>"))
+                self.assertTrue(turn._normalizer.post_call_suppressed)
+                self.assertEqual(turn.error, "")
+                self.assertTrue(turn.feed("z" * 500))
+                self.assertEqual(turn.error, "")
+                turn._calls_closed_ts = turn._last_chunk_ts = time.monotonic() - 10.0
+                dec = turn.settle_decision(proc_exited=False, result_received=False)
+                self.assertEqual(dec.action, "clean_complete")
+                self.assertTrue(dec.tool_turn_clean_eof)
+        finally:
+            bridge._GUARD_FLAGS_STORE.refresh()
 
     def test_tool_turn_repetition_loop_classification(self) -> None:
         """_ToolTurn классифицирует RepetitionLoopDetected как upstream_repetition_loop, а не malformed tool call."""

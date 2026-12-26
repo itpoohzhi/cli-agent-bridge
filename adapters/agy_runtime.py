@@ -136,8 +136,9 @@ class AgyRuntime:
         self.has_injected_spawn: bool = spawn_fn is not None
         self._spawn_fn: Callable[..., subprocess.Popen[bytes]] = spawn_fn or subprocess.Popen
         self._clock: Callable[[], float] = clock or time.monotonic
-        self._resume: AgyTurnResume = resume or AgyTurnResume()
-        _ = get_default_flag_store()
+        self._resume: AgyTurnResume = (
+            resume if resume is not None else AgyTurnResume(flag_store=get_default_flag_store(), owns_flag_store=False)
+        )
         self._boot: tuple[float, float] = (time.time(), self._clock())
 
     @property

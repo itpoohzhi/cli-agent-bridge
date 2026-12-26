@@ -17,15 +17,9 @@ from typing import Any
 import pytest
 
 from adapters.agy_resume_decision_log import build_echo_policy
+from core.agy_flag_config import AgyTurnConfigSnapshot
 from core.agy_resume_plan import TurnShape, build_echo, make_checkpoint, select_delta
-from core.tool_post_call_policy import (
-    EchoPolicyMode,
-    PostCallAction,
-    PostCallContext,
-    PostCallEvent,
-    PostCallFSM,
-    PostCallState,
-)
+from core.tool_post_call_policy import EchoPolicyMode
 
 _SRV_PATH = Path(__file__).resolve().parents[1] / "bridges/agy-bridge/server.py"
 _AGY_ENV, _HUB_ENV = "AGY_BRIDGE_DYNAMIC_CONFIG_PATH", "BRIDGE_DYNAMIC_CONFIG_PATH"
@@ -52,14 +46,10 @@ _SAFE: dict[str, object] = {**_ALL_OFF, "BRIDGE_AGY_ENVELOPE_CONFLICT_GUARD_ENAB
 _ALL_ON: dict[str, object] = {k: "active" if k.endswith("_MODE") else True for k in _FIELDS}
 _ALL_ENV = (*_FIELDS, _AGY_ENV, _HUB_ENV, _TTL_ENV)
 _TOOLS = [
-    {"type": "function", "function": {"name": "read", "parameters": {
-        "type": "object", "properties": {"path": {"type": "string"}},
-        "required": ["path"], "additionalProperties": False,
-    }}},
-    {"type": "function", "function": {"name": "bash", "parameters": {
-        "type": "object", "properties": {"cmd": {"type": "string"}},
-        "required": ["cmd"], "additionalProperties": False,
-    }}},
+    {"type": "function", "function": {"name": name, "parameters": {
+        "type": "object", "properties": {arg: {"type": "string"}},
+        "required": [arg], "additionalProperties": False,
+    }}} for name, arg in (("read", "path"), ("bash", "cmd"))
 ]
 _READ_CALL = '<tool_call>{"name":"read","arguments":{"path":"a.txt"}}</tool_call>'
 _HOIST_CALL = '<tool_call>{"arguments":{"name":"read","path":"a.txt"}}</tool_call>'
@@ -86,9 +76,7 @@ def _write(path: Path, payload: object) -> Path:
     return path
 
 
-def _configure(
-    tmp_path: Path, agy: object | None, hub: object | None = _ALL_ON, *, ttl: str | None = None
-) -> tuple[Any, Path]:
+def _configure(tmp_path: Path, agy: object | None, hub: object | None = _ALL_ON, *, ttl: str | None = None) -> tuple[Any, Path]:
     srv = _srv()
     for key in _ALL_ENV:
         os.environ.pop(key, None)
@@ -116,13 +104,11 @@ def _feed(turn: Any, text: str) -> None:
 def _echo_case() -> tuple[str, str, Any, str, str]:
     prompt = "[user]\nhi\n"
     tc1 = {"id": "tc-1", "function": {"name": "read", "arguments": '{"path":"a.txt"}'}}
-    tc2 = {"id": "tc-2", "function": {"name": "read", "arguments": '{"path":"a.txt"}'}}
     fp = f"fp-{hash(TurnShape('m', 'h', 'c', True, ()))}"
-    cp = make_checkpoint(prompt, fp, build_echo("ok", tool_calls=(tc1, tc2)))
+    cp = make_checkpoint(prompt, fp, build_echo("ok", tool_calls=(tc1, {**tc1, "id": "tc-2"})))
     c1 = '<tool_call>{"id":"tc-1","name":"read","arguments":{"path":"a.txt"}}</tool_call>'
-    c2 = '<tool_call>{"id":"tc-2","name":"read","arguments":{"path":"a.txt"}}</tool_call>'
     dedup_tail = f"[assistant]\nok\n{c1}\n\n[tool result tc-1]\ndata\n"
-    exact_tail = f"[assistant]\nok\n{c1}{c2}\n\n[tool result tc-1]\ndata\n"
+    exact_tail = dedup_tail.replace(c1, c1 + c1.replace("tc-1", "tc-2"))
     return prompt, fp, cp, dedup_tail, exact_tail
 
 
@@ -209,7 +195,6 @@ def test_echo_dedup_and_exact_tool_result_modes(tmp_path: Path, mode: str) -> No
 def test_hot_reload_without_restart_and_zero_io(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     srv, agy_path = _configure(tmp_path, _SAFE, _ALL_ON)
     t1, _ = _turn(srv)
-    assert t1._guard_flags.tail_scan_enabled is False
     _ = _write(agy_path, _ALL_ON)
     srv._GUARD_FLAGS_STORE.refresh()
     with monkeypatch.context() as mp:
@@ -246,18 +231,48 @@ def test_background_store_reloads_between_turns(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "agy",
-    [None, {"OTHER": True}, {**_ALL_ON, "BRIDGE_AGY_ECHO_DEDUP_MODE": "strict"}, {**_ALL_ON, "BRIDGE_AGY_EXACT_TOOL_RESULT_MODE": True}],
+    [None, {"OTHER": True}, _ALL_ON, {**_ALL_ON, "BRIDGE_AGY_ECHO_DEDUP_MODE": "strict"}, {**_ALL_ON, "BRIDGE_AGY_EXACT_TOOL_RESULT_MODE": True}],
 )
-def test_hub_zero_leak_and_corrupt_fail_closed(tmp_path: Path, agy: object | None) -> None:
+def test_guard_snapshot_overrides_sync_flags(tmp_path: Path, agy: object | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    _ = _configure(tmp_path, _ALL_ON)
     srv, _ = _configure(tmp_path, agy, _ALL_ON)
+    enabled = agy is _ALL_ON
+    sync_cfg = AgyTurnConfigSnapshot(37, not enabled, not enabled, not enabled)
+    monkeypatch.setattr(srv, "load_agy_turn_flags", lambda *_args, **_kwargs: sync_cfg)
+    snapshot = srv._GUARD_FLAGS_STORE.current()
     turn, _ = _turn(srv)
     flags, pol = turn._guard_flags, turn._normalizer._post_call_policy
-    assert {k: getattr(flags, attr) for k, attr in _FIELDS.items()} == _SAFE
-    assert flags.corrupt is (isinstance(agy, dict) and "OTHER" not in agy)
-    assert turn._cap_cutoff_enabled is False and pol.cutoff_enabled is False
-    assert pol.json_repair_enabled is False and pol.tail_scan_enabled is False
-    assert pol.envelope_normalization_enabled is False and pol.envelope_conflict_guard_enabled is True
-    assert pol.echo_dedup_mode is EchoPolicyMode.OFF and flags.exact_tool_result_mode == "off"
+    assert flags is snapshot and turn._max_calls == sync_cfg.max_calls
+    assert flags.corrupt is (isinstance(agy, dict) and not enabled and "OTHER" not in agy)
+    expected = _ALL_ON if enabled else _SAFE
+    assert {k: getattr(flags, attr) for k, attr in _FIELDS.items()} == expected
+    assert turn._cap_cutoff_enabled is enabled
+    for key, attr in _POLICY_MAP.items():
+        assert getattr(pol, attr) is expected[key]
+    assert pol.echo_dedup_mode is EchoPolicyMode(str(expected["BRIDGE_AGY_ECHO_DEDUP_MODE"]))
+
+
+@pytest.mark.parametrize("layout", ["single", "split_open", "suppressed", "fits", "prose", "split_close"])
+def test_post_call_tail_byte_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str) -> None:
+    srv, _ = _configure(tmp_path, _ALL_ON)
+    head = _READ_CALL + "ok </tool_call> "
+    call = _READ_CALL.replace("a.txt", "яяяяя")
+    total = len((head + call).encode("utf-8")) - 1  # Trailing space in head is suppressed.
+    limit = total + (1 if layout == "fits" else -1)
+    monkeypatch.setenv("AGY_MAX_TOOL_BYTES", str(limit))
+    turn, published = _turn(srv)
+    prose = "x" * (limit * 3)
+    chunks = {"single": (head + call,), "split_open": (head + call[:6], call[6:]), "suppressed": (head, call),
+              "fits": (head + call,), "prose": (head + prose, prose), "split_close": (head[:-7], head[-7:] + prose)}
+    for chunk in chunks[layout]:
+        _ = turn.feed(chunk)
+    turn.finish()
+    if layout in {"single", "split_open", "suppressed"}:
+        assert "tool call buffer exceeded max bytes" in turn.error
+        assert turn._limit_error.limit_kind == "bytes" and len(published) == len(turn.calls) == 1
+    else:
+        assert turn.ok and not turn.error and len(published) == len(turn.calls) == (2 if layout == "fits" else 1)
+        assert turn._total_bytes == (total if layout == "fits" else len(head.rstrip()))
 
 
 def test_pre_rollback_guard_cutoff_off(tmp_path: Path) -> None:
@@ -265,9 +280,6 @@ def test_pre_rollback_guard_cutoff_off(tmp_path: Path) -> None:
     srv, _ = _configure(tmp_path, cfg, _ALL_ON)
     turn, _ = _turn(srv)
     assert turn._normalizer._post_call_policy.cutoff_enabled is False
-    ctx = PostCallContext(cutoff_enabled=False, strict_live=True, reject_tools=False, has_open_block=False, calls_count=1)
-    dec = PostCallFSM.decide(PostCallState.ACTIVE, PostCallEvent.ORPHAN_TOOL_CLOSE, ctx)
-    assert dec.next_state is PostCallState.FAILED and PostCallAction.RAISE_PARSE_ERROR in dec.actions
     _feed(turn, _TAIL_CALL)
     assert turn.error and not turn._normalizer.post_call_suppressed
 

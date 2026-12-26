@@ -71,10 +71,17 @@ def build_agy_live_bridge(
     if emulate_tools:
         store = get_default_flag_store() if flag_store is None else flag_store
         policy = agy_post_call_policy(store.current())
+    if policy is not None:
+        return LiveToolStreamBridge.from_policy(
+            emulate_tools=emulate_tools,
+            sse_writer=sse_writer,
+            post_call_policy=policy,
+            tool_schemas=tool_schemas,
+            tool_choice=tool_choice,
+        )
     return LiveToolStreamBridge(
         emulate_tools=emulate_tools,
         sse_writer=sse_writer,
         tool_schemas=tool_schemas,
         tool_choice=tool_choice,
-        post_call_policy=policy,
     )

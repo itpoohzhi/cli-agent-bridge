@@ -1537,14 +1537,12 @@ class StreamNormalizer:
         self._on_content = sinks.on_content or (lambda _text: None)
         self._on_reasoning = sinks.on_reasoning or (lambda _text: None)
         self._on_tool_call = sinks.on_tool_call or (lambda _call: None)
-        self.strict_live = strict_live
-        self._tags = REASONING_TAGS
+        self.strict_live, self._tags = strict_live, REASONING_TAGS
         self._max_depth = DEFAULT_MAX_REASONING_DEPTH
         self._tool_schemas: dict[str, Any] | None = None
         self._parser: ToolCallParser | None = None
         self._buf, self._tag, self._doc = "", "", ""
         self._state = "text"  # text | reasoning | tool
-        self._reject_envelopes = False
         self._depth = 0
         self._pending_content: list[str] = []
         self._content_pieces: list[str] = []
@@ -1552,6 +1550,7 @@ class StreamNormalizer:
         self._calls: list[dict] = []
         self._post_call_policy = _tpcp.PostCallPolicy()
         self._post_call_state = _tpcp.PostCallState.ACTIVE
+        self._on_reopen_bytes: Callable[[int], bool] | None = None
         self._tail_scanner = _tpct.PostCallTailScanner()
         self._tool_buf: _tsb.ToolStreamBuffer | None = None
         self._tail_suppressed = False
@@ -1605,6 +1604,18 @@ class StreamNormalizer:
             self._parser.configure_json_repair(policy.json_repair_enabled)
             self._parser._envelope_hoist_enabled = policy.envelope_normalization_enabled
             self._parser._envelope_conflict_guard_enabled = policy.envelope_conflict_guard_enabled
+
+    def configure_reopen_bytes_guard(self, guard: Callable[[int], bool] | None) -> None:
+        """Charge reopened bytes and refund the precharged remainder on suppression."""
+        self._on_reopen_bytes = guard
+
+    def budgeted_close_prefix(self, text: bytes, budget: int) -> bytes:
+        """Let the parser inspect a possible orphan close before charging its tail."""
+        if self.post_call_suppressed or not (self._post_call_policy.cutoff_enabled and self._post_call_policy.tail_scan_enabled):
+            return b""
+        marker, overlap = TOOL_CALL_CLOSE.encode(), self._buf[1 - len(TOOL_CALL_CLOSE):].encode()
+        index = (overlap + text[:budget]).rfind(marker)
+        return text[:index + len(marker) - len(overlap)] if index >= 0 else b""
 
     def configure_invoke_envelopes(self, enabled: bool) -> None:
         """LIVE-INVOKE-001: kill-switch текстовых invoke/execute-конвертов (дефолт включено)."""
@@ -1800,9 +1811,10 @@ class StreamNormalizer:
             rf = _tfr.redact_tool_fragment(res.reopen_text)
             logger.warning("post_call_tail_tool_open frag=%s sha8=%s", rf.fragment, rf.snippet_sha8)
             raise LiveParserError("unexpected service tag: tool_call")
-        if dec.next_state is _tpcp.PostCallState.ACTIVE:
-            self._buf = res.reopen_text
-            self._drain(final=False)
+        if self._on_reopen_bytes is not None and not self._on_reopen_bytes(len(res.reopen_text.encode("utf-8"))):
+            return
+        self._buf = res.reopen_text
+        self._drain(final=False)
 
     def _handle_orphan_tag(self, literal: str, tag: str) -> bool | None:
         if tag and self._toolless_text and not self.strict_live:
@@ -1820,6 +1832,8 @@ class StreamNormalizer:
             rem = _tpct.split_orphan_remainder(self._buf, literal)
             self._apply_post_call_suppression(dec)
             if rem:
+                if self._on_reopen_bytes is not None:
+                    _ = self._on_reopen_bytes(-len(rem.encode("utf-8")))
                 self._handle_suppressed_text(rem)
             return False
         if tag and not self._toolless_text and not self._reject_tools:

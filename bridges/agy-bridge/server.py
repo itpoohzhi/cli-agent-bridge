@@ -5332,28 +5332,25 @@ class _ToolTurn:
         on_calls: Callable[[list[dict[str, object]]], bool],
     ) -> None:
         self._schemas = build_tool_schemas(tools)
-        self._on_content = on_content
-        self._on_reasoning = on_reasoning
-        self._on_calls = on_calls
+        self._on_content, self._on_reasoning, self._on_calls = on_content, on_reasoning, on_calls
         self.calls: list[dict[str, object]] = []
-        self.error = ""
-        self.ok = True
-        self._is_repetition_loop = False
-        self._finished = False
-        turn_cfg = load_agy_turn_flags(DYNAMIC_CONFIG_PATH, default_max_calls=DEFAULT_AGY_MAX_TOOL_CALLS)
+        self.error, self.ok = "", True
+        self._is_repetition_loop = self._finished = False
+        self._max_calls = load_agy_turn_flags(DYNAMIC_CONFIG_PATH, default_max_calls=DEFAULT_AGY_MAX_TOOL_CALLS).max_calls
         flags = self._guard_flags = _GUARD_FLAGS_STORE.current()
-        ok, self._max_calls = not flags.corrupt, turn_cfg.max_calls
-        self._cap_cutoff_enabled, self._cap_cutoff = ok and turn_cfg.cap_cutoff_enabled, False
+        ok = not flags.corrupt
+        self._cap_cutoff_enabled, self._cap_cutoff = ok and flags.cap_cutoff_enabled, False
         self._limit_error: ToolCallLimitExceededError | None = None
         self._max_bytes = _safe_int_env("AGY_MAX_TOOL_BYTES", 10 * 1024 * 1024)
         self._settle_cfg = _lsc.tool_settle_config(config_path=DYNAMIC_CONFIG_PATH)
         self._settle_timeout_s, self._stall_timeout_s = self._settle_cfg.settle_timeout_s, self._settle_cfg.stall_timeout_s
         self._total_bytes, self._last_chunk_ts, self._last_open_chunk_ts, self._calls_closed_ts = 0, time.monotonic(), 0.0, 0.0
         self._normalizer = StreamNormalizer(self._content, self._reasoning, self._call, strict_live=True, tool_schemas=self._schemas)
+        self._normalizer.configure_reopen_bytes_guard(lambda n: tool_turn_helpers.check_bytes_limit(self, n, _log, reopen=True))
         self._normalizer.configure_post_call_policy(PostCallPolicy(
-            cutoff_enabled=ok and turn_cfg.post_call_cutoff_enabled, diagnostic_window_chars=read_diagnostic_window_chars(),
-            diagnostic_redact_margin_chars=read_diagnostic_redact_margin_chars(), json_repair_enabled=ok and turn_cfg.tool_json_repair_enabled,
-            tail_scan_enabled=flags.tail_scan_enabled, envelope_normalization_enabled=flags.envelope_hoist_enabled,
+            cutoff_enabled=ok and flags.post_call_cutoff_enabled, diagnostic_window_chars=read_diagnostic_window_chars(),
+            diagnostic_redact_margin_chars=read_diagnostic_redact_margin_chars(), json_repair_enabled=ok and flags.repair_enabled,
+            tail_scan_enabled=ok and flags.tail_scan_enabled, envelope_normalization_enabled=ok and flags.envelope_hoist_enabled,
             envelope_conflict_guard_enabled=flags.envelope_conflict_guard_enabled, echo_dedup_mode=EchoPolicyMode(flags.echo_dedup_mode),
         ))
 
@@ -5404,12 +5401,17 @@ class _ToolTurn:
         """Принять дельту; ошибки разбора и превышение лимитов — fail-closed."""
         if tool_turn_helpers.should_ignore_feed(self, text):
             return self.ok
-        if not tool_turn_helpers.check_bytes_limit(self, len(text.encode("utf-8")), _log):
+        raw = text.encode("utf-8")
+        while len(raw) > (room := self._max_bytes - self._total_bytes) and (prefix := self._normalizer.budgeted_close_prefix(raw, room)):
+            ok = self.feed(prefix.decode("utf-8"))
+            raw = raw[len(prefix):]
+            text = raw.decode("utf-8")
+            if not ok or tool_turn_helpers.should_ignore_feed(self, text):
+                return self.ok
+        if not tool_turn_helpers.check_bytes_limit(self, len(raw), _log):
             return self.ok
         if not suppress_post_call_content(has_calls=bool(self.calls), has_open_tool_call=self._normalizer.has_open_tool_call()):
             self.notify_activity()
-        if self._normalizer.has_open_tool_call():
-            self._last_open_chunk_ts = self._last_chunk_ts
         self._run_normalizer(lambda: self._normalizer.feed_text(text), "feed")
         if self._normalizer.has_open_tool_call():
             self._last_open_chunk_ts = self._last_chunk_ts
@@ -5459,8 +5461,7 @@ class _ToolTurn:
 
     def error_body(self) -> dict[str, Any]:
         return build_tool_turn_error_body(
-            (self.error or "")[:500],
-            is_repetition_loop=self._is_repetition_loop,
+            (self.error or "")[:500], is_repetition_loop=self._is_repetition_loop,
             limit_error=self._limit_error,
         )
 

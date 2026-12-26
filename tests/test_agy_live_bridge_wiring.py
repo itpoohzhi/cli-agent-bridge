@@ -4,20 +4,25 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
 
+from adapters import agy_resume_decision_log as dlog
+from adapters.agy_config import AgyConfigResolver
 from adapters.agy_live_bridge import (
     build_agy_live_bridge,
     get_default_flag_store,
     reset_default_flag_store,
 )
-from adapters.agy_runtime import _TurnStream
+from adapters.agy_runtime import AgyRuntime, _TurnStream
+from adapters.agy_state import AgyAdapterState
+from adapters.agy_turn_resume import ResumeAttempt, ResumeRequest
 from core import tool_json_repair_policy
-from core.backend_adapter import TurnContext
+from core.backend_adapter import ToolCall, ToolFunction, TurnContext, TurnResult, Usage
 from core.stdio_resident import tool_turn_outcome
 from core.stdio_resident.tool_turn_outcome import LiveToolStreamBridge
 from core.tool_emulation import LiveParserError
@@ -157,3 +162,126 @@ def test_turn_stream_second_call_after_orphan_close(
         ("read_file", {"path": "a.py"}),
         ("write_file", {"path": "b.py"}),
     ]
+
+
+@dataclass(frozen=True)
+class _ResumeIdentity:
+    scoped_session_id: str
+    ephemeral: bool = False
+
+
+class _FakeProc:
+    def wait(self, timeout: float | None = None) -> int:
+        del timeout
+        return 0
+
+
+def _write_resume_config(path: Path, *, dedup: str, exact: str) -> None:
+    payload = {
+        "BRIDGE_AGY_CONVERSATION_RESUME_ENABLED": True,
+        "BRIDGE_AGY_ECHO_DEDUP_MODE": dedup,
+        "BRIDGE_AGY_EXACT_TOOL_RESULT_MODE": exact,
+    }
+    _ = path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _resume_ctx(prompt: str, ident: _ResumeIdentity) -> TurnContext:
+    return TurnContext(
+        model="gemini-test", effort="high", prompt=prompt, emulate_tools=True,
+        resident_identity=cast("Any", ident), owner_hash="owner", conversation_ephemeral=False,
+    )
+
+
+def _seed_and_run_resume(
+    runtime: AgyRuntime, ident: _ResumeIdentity, *, dup: bool, tail: str,
+) -> ResumeAttempt:
+    prompt1 = "user start"
+    args = json.dumps({"path": "a.py"})
+    calls = [ToolCall(index=0, id="tc-1", function=ToolFunction(name="read_file", arguments=args))]
+    if dup:
+        calls.append(ToolCall(index=1, id="tc-2", function=ToolFunction(name="read_file", arguments=args)))
+
+    def seed(attempt: ResumeAttempt) -> TurnResult:
+        lines = (
+            '{"type":"assistant","conversation_id":"cid-wiring-01","delta":"ok"}',
+            '{"type":"result","conversation_id":"cid-wiring-01"}',
+        )
+        _ = list(attempt.guard.wrap(iter(lines)))
+        result = TurnResult(state="done", rc=0, text="ok", tool_calls=tuple(calls), usage=Usage(input_tokens=10))
+        return attempt.settle(cast("Any", _FakeProc()), result)
+
+    _ = runtime._resume.run(ResumeRequest(_resume_ctx(prompt1, ident), prompt1, "repo", False), seed)
+    prompt2 = f"{prompt1}\n\n{tail}"
+    captured: list[ResumeAttempt] = []
+
+    def follow(attempt: ResumeAttempt) -> TurnResult:
+        captured.append(attempt)
+        return TurnResult(state="done", rc=0, text="ok2", usage=Usage(input_tokens=20))
+
+    _ = runtime._resume.run(ResumeRequest(_resume_ctx(prompt2, ident), prompt2, "repo", False), follow)
+    assert len(captured) == 1
+    return captured[0]
+
+
+def _assert_exact_modes(runtime: AgyRuntime, agy_path: Path, tc1: str) -> None:
+    store = get_default_flag_store()
+    tail = f"[assistant]\nok\n<tool_call>{tc1}</tool_call>\n\n[user]\nnext"
+    for mode, want_resume, want_reason, want_mismatch in (
+        ("off", True, "resumed", False),
+        ("shadow", True, "resumed", True),
+        ("active", False, "echo_mismatch", True),
+    ):
+        _write_resume_config(agy_path, dedup="off", exact=mode)
+        _ = store.refresh()
+        attempt = _seed_and_run_resume(runtime, _ResumeIdentity(f"exact-{mode}"), dup=False, tail=tail)
+        assert (attempt.is_resume, attempt._reason, attempt._meta.exact_result_mismatch) == (
+            want_resume, want_reason, want_mismatch,
+        )
+
+
+def _assert_dedup_modes(
+    runtime: AgyRuntime, agy_path: Path, tc1: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # AgyToolGuardFlags has no repeatable allowlist; forward one explicitly to exercise echo_dedup_mode transitions.
+    real_build_policy = dlog.build_echo_policy
+    monkeypatch.setattr(
+        dlog, "build_echo_policy",
+        lambda flags, schemas=None: real_build_policy(flags, schemas, repeatable_tool_names=("read_file",)),
+    )
+    store = get_default_flag_store()
+    tail = f"[assistant]\nok\n<tool_call>{tc1}</tool_call>\n\n[tool result tc-1]\ndone\n\n[user]\nnext"
+    for mode, want_resume, want_reason, want_cand, want_dropped in (
+        ("off", False, "echo_mismatch", False, 0),
+        ("shadow", False, "echo_mismatch", True, 1),
+        ("active", True, "resumed", True, 1),
+    ):
+        _write_resume_config(agy_path, dedup=mode, exact="active")
+        _ = store.refresh()
+        attempt = _seed_and_run_resume(runtime, _ResumeIdentity(f"dedup-{mode}"), dup=True, tail=tail)
+        assert (attempt.is_resume, attempt._reason, attempt._meta.dedup_candidate, attempt._meta.dropped) == (
+            want_resume, want_reason, want_cand, want_dropped,
+        )
+
+
+def test_default_agy_runtime_wires_flag_store_and_refreshes_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agy_path = tmp_path / "agy.json"
+    _write_resume_config(agy_path, dedup="off", exact="off")
+    monkeypatch.setenv("AGY_BRIDGE_DYNAMIC_CONFIG_PATH", str(agy_path))
+    monkeypatch.setenv("AGY_FLAG_CACHE_TTL_S", "60")
+    state = AgyAdapterState("w-c2-a", tmp_path / "ns")
+    resolver = AgyConfigResolver(tmp_path, env={"AGY_BRIDGE_DYNAMIC_CONFIG_PATH": str(agy_path)})
+    runtime = AgyRuntime(state, resolver)
+    try:
+        store = get_default_flag_store()
+        assert runtime._resume._flag_store is store
+        assert runtime._resume._owns_flag_store is False
+        tc1 = json.dumps({"id": "tc-1", "name": "read_file", "arguments": {"path": "a.py"}})
+        _assert_exact_modes(runtime, agy_path, tc1)
+        _assert_dedup_modes(runtime, agy_path, tc1, monkeypatch)
+        runtime.shutdown()
+        assert store._thread is not None and store._thread.is_alive()
+    finally:
+        runtime.shutdown()
+        reset_default_flag_store()

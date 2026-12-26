@@ -10,7 +10,7 @@ import pytest
 
 from core.recovery_flags import POST_CALL_CUTOFF_FLAG_ENV, TOOL_JSON_REPAIR_FLAG_ENV
 from core.stdio_resident import tool_turn_outcome
-from core.stdio_resident.tool_turn_outcome import LiveToolStreamBridge
+from core.stdio_resident.tool_turn_outcome import LiveToolStreamBridge, mint_turn_call_id
 from core.stdio_resident.turn_error_sse import build_turn_error
 from core.tool_emulation import LiveParserError
 from core.tool_post_call_policy import EchoPolicyMode, PostCallPolicy
@@ -32,7 +32,7 @@ def hub_repair_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
 
 
 def test_default_policy_reads_hub_and_repairs_json(hub_repair_reader: Mock) -> None:
-    bridge = LiveToolStreamBridge(emulate_tools=True, sse_writer=None, post_call_policy=None)
+    bridge = LiveToolStreamBridge(emulate_tools=True, sse_writer=None)
     hub_repair_reader.assert_called_once_with()
 
     assert bridge.on_sse_event("content", _BROKEN_CALL)
@@ -42,7 +42,7 @@ def test_default_policy_reads_hub_and_repairs_json(hub_repair_reader: Mock) -> N
     ]
 
 
-@pytest.mark.parametrize("via_constructor", [True, False], ids=["constructor", "setter"])
+@pytest.mark.parametrize("via_constructor", [True, False], ids=["from_policy", "setter"])
 def test_injected_snapshot_takes_precedence(hub_repair_reader: Mock, via_constructor: bool) -> None:
     policy = PostCallPolicy(
         json_repair_enabled=False,
@@ -54,14 +54,15 @@ def test_injected_snapshot_takes_precedence(hub_repair_reader: Mock, via_constru
         diagnostic_window_chars=64,
         diagnostic_redact_margin_chars=1024,
     )
-    bridge = LiveToolStreamBridge(
-        emulate_tools=True,
-        sse_writer=None,
-        post_call_policy=policy if via_constructor else None,
-    )
     if via_constructor:
+        bridge = LiveToolStreamBridge.from_policy(
+            emulate_tools=True,
+            sse_writer=None,
+            post_call_policy=policy,
+        )
         hub_repair_reader.assert_not_called()
     else:
+        bridge = LiveToolStreamBridge(emulate_tools=True, sse_writer=None)
         hub_repair_reader.assert_called_once_with()
         hub_repair_reader.reset_mock()
         bridge.configure_post_call_policy(policy)
@@ -77,7 +78,7 @@ def test_injected_snapshot_takes_precedence(hub_repair_reader: Mock, via_constru
 
 @pytest.mark.parametrize("tail_scan_enabled", [False, True])
 def test_live_bridge_tail_scan_controls_second_call(tail_scan_enabled: bool) -> None:
-    bridge = LiveToolStreamBridge(
+    bridge = LiveToolStreamBridge.from_policy(
         emulate_tools=True,
         sse_writer=None,
         post_call_policy=PostCallPolicy(cutoff_enabled=True, tail_scan_enabled=tail_scan_enabled),
@@ -99,3 +100,11 @@ def test_live_bridge_tail_scan_controls_second_call(tail_scan_enabled: bool) -> 
         ("read_file", {"path": "a.py"}),
         ("write_file", {"path": "b.py"}),
     ]
+
+
+def test_constructor_accepts_turn_seed_with_deterministic_call_ids(hub_repair_reader: Mock) -> None:
+    bridge = LiveToolStreamBridge(emulate_tools=True, sse_writer=None, turn_seed="seed-1")
+    hub_repair_reader.assert_called_once_with()
+    assert bridge.on_sse_event("content", _FIRST_CALL)
+    calls = bridge.finalize().tool_calls
+    assert [call.id for call in calls] == [mint_turn_call_id("seed-1", 0)]

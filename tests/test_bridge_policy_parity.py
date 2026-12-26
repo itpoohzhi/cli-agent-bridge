@@ -91,7 +91,7 @@ def _spy_normalizer(norm: Any) -> list[LiveParserError]:
 
 
 def _run_live_bridge(chunks: tuple[str, ...], tail_scan: bool) -> tuple[list[str], LiveParserError | None]:
-    bridge = LiveToolStreamBridge(
+    bridge = LiveToolStreamBridge.from_policy(
         emulate_tools=True, sse_writer=None, tool_schemas=_SCHEMAS,
         post_call_policy=PostCallPolicy(cutoff_enabled=True, tail_scan_enabled=tail_scan),
     )
