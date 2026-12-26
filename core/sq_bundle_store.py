@@ -7,48 +7,39 @@ leaves the outcome unknown until the caller reads the bundle back.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 import os
 import stat
+from collections.abc import Callable
 from contextlib import AbstractContextManager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from enum import Enum
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import cast
 
-from core.sq_checkpoint_codec import CheckpointCorruptError, CheckpointEnvelope, encode_checkpoint, validate_envelope
+from core.sq_bundle_codec import (
+    _CONTENT_ERRORS, _FIELDS, BUNDLE_SCHEMA_VERSION, BundleState, _decode, _encode,
+    _identity_of, _lock_timeout, _receipt_of, _require_successor,
+)
+from core.sq_bundle_readback import FrameMatchKind, match_frame
+from core.sq_bundle_receipt import BundleIdentity, DurableReadback, RecoveryResult, RecoveryTicket, WriteReceipt
+from core.sq_checkpoint_codec import CheckpointCorruptError
 from core.sq_file_lock import file_lock, open_regular
-from core.sq_mirror_fsm import RESERVED_KEYS, CacheLockError, Records, is_owned_record, record_expiry, record_stamp
 from core.sq_policy import validate_policy_config
 from core.sq_types import ConfigSnapshot
 
-BUNDLE_SCHEMA_VERSION = 2
-# The policy default doubles as the ceiling: settings may only shorten the wait.
-_LOCK_TIMEOUT_CEILING_S = ConfigSnapshot().file_lock_timeout_s
-# CacheLockError is an OSError, but the mirror validators raise it for bad content.
-_CONTENT_ERRORS = (CacheLockError, ValueError, TypeError, OverflowError, RecursionError)
+__all__ = [
+    "BUNDLE_SCHEMA_VERSION", "BundleCommitError", "BundleState", "CommitStatus", "HealthBundleStore",
+    "_FIELDS", "_decode", "_encode", "_lock_timeout", "_require_successor",
+]
 
-
-@dataclass(frozen=True, slots=True)
-class BundleState:
-    """One generation of SQ health; ``seal`` identifies the persisted payload.
-
-    The store always recomputes ``seal``, so a stale value never reaches the disk.
-    """
-
-    profile: str
-    colour: str
-    epoch: int
-    boot_id: str
-    seq: int
-    checkpoint: CheckpointEnvelope
-    mirror_entries: Records
-    mirror_tombstones: Records
-    fence_epoch: int
-    seal: str = ""
+_FRAME_FAILURES = {
+    FrameMatchKind.MISSING: RecoveryResult.MISSING,
+    FrameMatchKind.INCOMPLETE: RecoveryResult.INCOMPLETE,
+    FrameMatchKind.MISMATCH: RecoveryResult.MISMATCH,
+    FrameMatchKind.CORRUPT: RecoveryResult.CORRUPT,
+    FrameMatchKind.IO_ERROR: RecoveryResult.IO_ERROR,
+}
 
 
 class CommitStatus(Enum):
@@ -60,129 +51,15 @@ class CommitStatus(Enum):
 
 
 class BundleCommitError(OSError):
-    """A save that was not confirmed; ``status`` tells whether the file changed."""
+    """An unconfirmed save; ``receipt`` describes the frame of a COMMIT_UNKNOWN."""
 
-    def __init__(self, message: str, *, status: CommitStatus, path: Path) -> None:
+    def __init__(
+        self, message: str, *, status: CommitStatus, path: Path, receipt: WriteReceipt | None = None,
+    ) -> None:
         super().__init__(f"{message} [{status.value}]: {path}")
         self.status: CommitStatus = status
         self.path: Path = path
-
-
-_FIELDS = frozenset((*BundleState.__dataclass_fields__, "schema_version"))
-
-
-def _require_successor(candidate: BundleState, known: BundleState | None) -> None:
-    """Refuse a state that cannot follow a known one; an exact retry is allowed."""
-    if known is None:
-        return
-    if (candidate.profile, candidate.colour) != (known.profile, known.colour):
-        raise CheckpointCorruptError("Bundle belongs to another profile or colour")
-    if candidate.fence_epoch < known.fence_epoch or candidate.epoch < known.epoch:
-        raise CheckpointCorruptError("Bundle epoch or fence regressed")
-    if candidate.epoch > known.epoch:
-        return
-    if candidate.boot_id != known.boot_id:
-        raise CheckpointCorruptError("Bundle epoch is owned by another boot")
-    if candidate.seq < known.seq or (candidate.seq == known.seq and candidate.seal != known.seal):
-        raise CheckpointCorruptError("Bundle sequence did not advance")
-
-
-def _lock_timeout(value: float) -> float:
-    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
-        raise ValueError("SQ bundle lock timeout must be finite and positive")
-    return min(float(value), _LOCK_TIMEOUT_CEILING_S)
-
-
-def _canonical(body: dict[str, object]) -> bytes:
-    return json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-
-
-def _digest(body: dict[str, object]) -> str:
-    return hashlib.sha256(_canonical(body)).hexdigest()
-
-
-def _unique_object(items: list[tuple[str, object]]) -> dict[str, object]:
-    result = dict(items)
-    if len(result) != len(items):
-        raise CheckpointCorruptError("Duplicate JSON key")
-    return result
-
-
-def _text(body: dict[str, object], name: str) -> str:
-    value = body[name]
-    if not isinstance(value, str) or not value.strip():
-        raise CheckpointCorruptError(f"Bundle {name} must be a non-empty string")
-    return value
-
-
-def _count(body: dict[str, object], name: str) -> int:
-    value = body[name]
-    if type(value) is not int or value < 0:
-        raise CheckpointCorruptError(f"Bundle {name} must be a non-negative integer")
-    return value
-
-
-def _mirror_records(body: dict[str, object], name: str, epoch: int) -> Records:
-    """Validate mirror entries or tombstones against the bundle epoch."""
-    value = body[name]
-    if not isinstance(value, dict):
-        raise CheckpointCorruptError(f"Bundle {name} must be an object")
-    records = cast(Records, value)
-    for key, record in records.items():
-        if not key.strip() or key in RESERVED_KEYS or not isinstance(record, dict):
-            raise CheckpointCorruptError(f"Invalid record in bundle {name}")
-        stamp = record_stamp(record)
-        if name == "mirror_tombstones":
-            valid = stamp is not None and "expires_at" not in record
-        else:
-            valid = record_expiry(record) >= 0 and isinstance(record.get("reason"), str)
-        if not valid or (stamp is not None and stamp[1] > epoch):
-            raise CheckpointCorruptError(f"Malformed or too new record in bundle {name}")
-    return records
-
-
-def _parse_state(body: dict[str, object], seal: str, config: ConfigSnapshot, now_s: float | None) -> BundleState:
-    """Build a state whose parts agree on their epoch and owner."""
-    epoch, boot_id, fence_epoch = _count(body, "epoch"), _text(body, "boot_id"), _count(body, "fence_epoch")
-    checkpoint = validate_envelope(body["checkpoint"], config, now_s)
-    if fence_epoch > epoch or checkpoint.epoch > epoch:
-        raise CheckpointCorruptError("Bundle part is newer than its bundle")
-    if checkpoint.epoch == epoch and checkpoint.boot_id != boot_id:
-        raise CheckpointCorruptError("Checkpoint and bundle owners differ")
-    entries = _mirror_records(body, "mirror_entries", epoch)
-    tombstones = _mirror_records(body, "mirror_tombstones", epoch)
-    if any(key in tombstones and is_owned_record(record) for key, record in entries.items()):
-        raise CheckpointCorruptError("Mirror key is both active and removed")
-    return BundleState(_text(body, "profile"), _text(body, "colour"), epoch, boot_id,
-                       _count(body, "seq"), checkpoint, entries, tombstones, fence_epoch, seal)
-
-
-def _decode(payload: bytes, config: ConfigSnapshot, now_s: float | None) -> BundleState:
-    """Verify size, keys, schema and seal before trusting any value."""
-    try:
-        if len(payload) > config.checkpoint_max_bytes:
-            raise CheckpointCorruptError("Bundle byte capacity exceeded")
-        raw: object = json.loads(payload, object_pairs_hook=_unique_object)
-        if not isinstance(raw, dict) or raw.keys() != _FIELDS:
-            raise CheckpointCorruptError("Invalid bundle fields")
-        body = cast("dict[str, object]", raw)
-        seal = body.pop("seal")
-        if not isinstance(seal, str) or seal != _digest(body):
-            raise CheckpointCorruptError("Bundle seal mismatch")
-        if _count(body, "schema_version") != BUNDLE_SCHEMA_VERSION:
-            raise CheckpointCorruptError("Unknown bundle schema")
-        return _parse_state(body, seal, config, now_s)
-    except _CONTENT_ERRORS as error:
-        raise CheckpointCorruptError(f"Invalid bundle: {error}") from error
-
-
-def _encode(state: BundleState, config: ConfigSnapshot) -> tuple[BundleState, bytes]:
-    """Seal a state and prove that the reader accepts the bytes before publishing."""
-    body: dict[str, object] = {name: getattr(state, name) for name in _FIELDS - {"seal", "schema_version"}}
-    body["schema_version"] = BUNDLE_SCHEMA_VERSION
-    body["checkpoint"] = json.loads(encode_checkpoint(state.checkpoint, config))
-    payload = _canonical({**body, "seal": _digest(body)})
-    return _decode(payload, config, None), payload
+        self.receipt: WriteReceipt | None = receipt
 
 
 class HealthBundleStore:
@@ -198,7 +75,13 @@ class HealthBundleStore:
         self._config: ConfigSnapshot = validate_policy_config(asdict(config) if config is not None else None)
         timeout_s = self._config.file_lock_timeout_s if file_lock_timeout_s is None else file_lock_timeout_s
         self.file_lock_timeout_s: float = _lock_timeout(timeout_s)
-        self._observed: BundleState | None = None
+        # Recovery proves bytes without decoding them, so it leaves only an identity here.
+        self._observed: BundleState | BundleIdentity | None = None
+
+    @property
+    def _observed_identity(self) -> BundleIdentity | None:
+        known = self._observed
+        return _identity_of(known) if isinstance(known, BundleState) else known
 
     def sealed(self, state: BundleState) -> BundleState:
         """Return the state as it would be persisted, for a later read-back comparison."""
@@ -216,7 +99,7 @@ class HealthBundleStore:
             with self._locked(self.file_lock_timeout_s):
                 state = self._read(now_s)
                 if state is not None:
-                    _require_successor(state, self._observed)
+                    _require_successor(state, self._observed_identity)
                     self._observed = state
                 return state
         except FileNotFoundError:
@@ -228,20 +111,62 @@ class HealthBundleStore:
         Returns COMMITTED or raises BundleCommitError. After COMMIT_UNKNOWN the
         caller must read the bundle back; saving the same state again is allowed.
         """
-        failure_status = CommitStatus.ABORTED_BEFORE_REPLACE
+        replaced: tuple[BundleState, bytes] | None = None
         try:
             candidate, payload = _encode(state, self._config)
             timeout_s = self.file_lock_timeout_s if file_lock_timeout_s is None else file_lock_timeout_s
             with self._locked(_lock_timeout(timeout_s)):
                 _require_successor(candidate, self._read(None))
-                _require_successor(candidate, self._observed)
+                _require_successor(candidate, self._observed_identity)
                 self._stage_and_replace(payload)
-                failure_status = CommitStatus.COMMIT_UNKNOWN
+                replaced = candidate, payload
                 self._fsync_dir(self.path.parent)
                 self._observed = candidate
         except (OSError, *_CONTENT_ERRORS) as error:
-            raise BundleCommitError("SQ bundle save not confirmed", status=failure_status, path=self.path) from error
+            status = CommitStatus.ABORTED_BEFORE_REPLACE if replaced is None else CommitStatus.COMMIT_UNKNOWN
+            receipt = None if replaced is None else _receipt_of(*replaced)
+            raise BundleCommitError("SQ bundle save not confirmed", status=status,
+                                    path=self.path, receipt=receipt) from error
         return CommitStatus.COMMITTED
+
+    def verify_unknown(
+        self, ticket: RecoveryTicket, confirm: Callable[[DurableReadback], bool], *, chunk_bytes: int = 65536,
+    ) -> RecoveryResult:
+        """Prove that an unknown commit is durable and acknowledge it under one flock.
+
+        ``confirm`` runs with the flock held, so it must not call back into the store.
+        """
+        locked, result = False, RecoveryResult.IO_ERROR
+        try:
+            with self._locked(self.file_lock_timeout_s):
+                locked = True
+                result = self._verify_locked(ticket, confirm, chunk_bytes)
+        except OSError as error:
+            if not locked and isinstance(error, TimeoutError):
+                return RecoveryResult.LOCK_TIMEOUT
+        # A failed unlock must not hide an acknowledgement that already happened.
+        return result
+
+    def _verify_locked(
+        self, ticket: RecoveryTicket, confirm: Callable[[DurableReadback], bool], chunk_bytes: int,
+    ) -> RecoveryResult:
+        identity = ticket.receipt.identity
+        frame = match_frame(self.path, ticket.receipt, max_bytes=self._config.checkpoint_max_bytes,
+                            chunk_bytes=chunk_bytes)
+        if frame.kind is not FrameMatchKind.MATCH:
+            return _FRAME_FAILURES[frame.kind]
+        try:
+            _require_successor(identity, self._observed_identity)
+        except CheckpointCorruptError:
+            return RecoveryResult.MISMATCH
+        try:
+            self._fsync_dir(self.path.parent)
+        except OSError:
+            return RecoveryResult.DIR_SYNC_FAILED
+        if not confirm(DurableReadback(ticket)):
+            return RecoveryResult.STALE
+        self._observed = identity
+        return RecoveryResult.ACKED
 
     def _locked(self, timeout_s: float) -> AbstractContextManager[None]:
         return file_lock(self.lock_path, file_lock_timeout_s=timeout_s,
