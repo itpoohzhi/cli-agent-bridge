@@ -290,7 +290,7 @@ def verify_sandbox_self_test(
                     raise failed("sandbox self-test failed", "unexpected command")
                 supervise(proc, settings, deadline, cancel, sandboxed=True)
                 os.set_blocking(proc.stdout.fileno(), False)
-                if proc.returncode or proc.stdout.read(len(_PROBE_OK) + 1) != _PROBE_OK:
+                if (proc.returncode, proc.stdout.read(len(_PROBE_OK) + 1)) != (0, _PROBE_OK):
                     raise failed("sandbox self-test failed", f"rc={proc.returncode}")
     except AttachmentError:
         raise

@@ -184,6 +184,10 @@ class PdfScan:
         if isinstance(context, tuple):
             targets = self.uris if action == b"/URI" else self.bad_actions
             targets.add(context)
+        self._action(entries, action, context)
+
+    @staticmethod
+    def _action(entries: Entries, action: Value, context: _Context) -> None:
         if action == b"/URI":
             if isinstance(context, bytes) and context != b"/A":
                 raise invalid_pdf("Автоматический переход по URI в PDF")
