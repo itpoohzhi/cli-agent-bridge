@@ -27,19 +27,21 @@ def _models(document: dict[str, object]) -> dict[str, dict[str, object]]:
 
 
 @pytest.mark.parametrize("model_id", CLAUDE_IMAGE_FALLBACK_MODELS)
-def test_claude_model_uses_resident_primary_with_unverified_images(
+def test_claude_model_images_confirmed_without_retired_route(
     fleet: dict[str, object], model_id: str
 ) -> None:
     model = _models(fleet)[model_id]
     if model_id == "claude-haiku-5-5":
         backend, image_status, resident_weight = "opencode-go-claude", "confirmed", 0
     else:
-        backend, image_status, resident_weight = "claude-p", "unverified", 100
+        backend, image_status, resident_weight = "claude-p", "confirmed", 100
     assert model["backend"] == backend
 
     images = model["images"]
     assert isinstance(images, dict)
     assert images["status"] == image_status
+    if backend == "claude-p":
+        assert images["method"] == "claude-inline-image"
 
     routing = model["routing"]
     assert isinstance(routing, dict)
