@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
+import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from io import BytesIO
@@ -13,12 +15,15 @@ import pytest
 from core import delivery_methods as dm
 from core.attachment_admission import AdmissionLease, AttachmentAdmission
 from core.attachment_container import inspect_ooxml_container
+from core.attachment_container_rels import _override_key
 from core.attachment_contract import AttachmentBlock, AttachmentError, AttachmentSet, AttachmentSettings, settings_from_mapping
 from core.attachment_history import canonicalize_history
 from core.attachment_image import validate_image_bytes
 from core.attachment_ingress_parser import parse_attachment_source_blocks
 from core.attachment_pdf import inspect_pdf_bytes
+from core.attachment_pdf_lex import ArrayState
 from core.attachment_validation import validate_attachment_set
+from core.office_proc import wrapper_target
 from core.stdio_resident.claude_attachment_wire import encode_attachment_block
 from core.stdio_resident.claude_turn_wire import encode_user_turn, extract_claude_content_blocks
 from scripts.attachment_capability_probe import _part, _pptx, _sample
@@ -67,6 +72,21 @@ def test_unsafe_zip_entry(name: str) -> None:
     assert error.value.code == "attachment_zip_slip"
 
 
+def test_office_wrapper_requires_bin_sh() -> None:
+    assert wrapper_target(BytesIO(b'#!/bin/sh\nexec /bin/true "$@"\n')) == b"/bin/true"
+    assert wrapper_target(BytesIO(b'#!/usr/bin/env sh\nexec /bin/true "$@"\n')) is None
+
+
+@pytest.mark.parametrize("part_name", [
+    "/ppt/slides/slide%ZZ.xml", "/ppt/slides/slide1.xml?q=1", "/ppt/slides/slide\x01.xml",
+])
+def test_override_key_checks_uri_and_decoded_path(part_name: str) -> None:
+    assert _override_key("/ppt/slides/slide%31.xml") == "ppt/slides/slide1.xml"
+    with pytest.raises(AttachmentError, match="URI PartName") as error:
+        _override_key(part_name)
+    assert error.value.code == _INVALID
+
+
 @pytest.mark.parametrize("header", [
     b"<< /Length 3",
     b"<< /Length 99999999 >>",
@@ -93,6 +113,37 @@ def test_pdf_object_stream_numeric_fields(field: bytes, invalid: bytes, message:
     with pytest.raises(AttachmentError) as error:
         inspect_pdf_bytes(pdf.replace(field, invalid, 1), _ON)
     assert (error.value.code, error.value.http_status, error.value.message) == (_INVALID, 422, message)
+
+
+def test_pdf_single_flate_requires_one_item() -> None:
+    array = ArrayState(b"[/FlateDecode 0]", 1)
+    array.add(b"/FlateDecode")
+    assert array.single_flate is True
+    array.add(b"0")
+    assert array.single_flate is False
+
+
+def test_pdf_object_stream_rejects_duplicate_flate() -> None:
+    data = zlib.compress(b"3 0 << /Type /Page >>")
+    pdf = (b"%PDF-1.5\n1 0 obj << /Type /ObjStm /N 1 /First 4 /Filter [/FlateDecode] "
+           + f"/Length {len(data)} >>\nstream\n".encode() + data + b"\nendstream\nendobj\n%%EOF")
+    assert inspect_pdf_bytes(pdf, _ON).page_count == 1
+    with pytest.raises(AttachmentError, match="Неподдерживаемый фильтр") as error:
+        inspect_pdf_bytes(pdf.replace(b"[/FlateDecode]", b"[/FlateDecode /FlateDecode]", 1), _ON)
+    assert error.value.code == _INVALID
+
+
+@pytest.mark.parametrize("section,message", [
+    ("", "Нет подразделов xref"),
+    ("0 0\n", "Некорректный диапазон xref"),
+    (f"{sys.maxsize} 1\n0000000000 65535 f \n", "Некорректный диапазон xref"),
+], ids=["missing", "zero-count", "overflow"])
+def test_pdf_xref_requires_valid_subsection(section: str, message: str) -> None:
+    pdf = (b"%PDF-1.5\n1 0 obj << /Type /Page >>\nendobj\nxref\n"
+           + section.encode() + b"trailer << /Size 2 >>\n%%EOF")
+    with pytest.raises(AttachmentError, match=message) as error:
+        inspect_pdf_bytes(pdf, _ON)
+    assert error.value.code == _INVALID
 
 
 @pytest.mark.parametrize("block,code,message", [
