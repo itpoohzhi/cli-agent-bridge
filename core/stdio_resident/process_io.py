@@ -68,9 +68,8 @@ def _stdin_limit(limits: Mapping[str, int]) -> int:
         if value := _env_positive_int(("BRIDGE_STDIO_STDIN_MAX_BYTES",), 0):
             return value
         cfg = settings_from_mapping(None, os.environ)
-        raw = max(cfg.max_image_bytes, cfg.max_document_bytes)
-        base64_wire = ((raw + 2) // 3) * 4
-        return base64_wire + cfg.stdin_chunk_bytes
+        base64_wire = ((cfg.max_total_attachment_bytes + 2) // 3) * 4
+        return base64_wire + DEFAULT_FRAME_MAX_BYTES
     value = limits["stdin_max_bytes"]
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
         raise ValueError("stdin_max_bytes must be a positive integer")
