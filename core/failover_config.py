@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Hashable, Mapping
+from collections.abc import Collection, Hashable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -17,6 +17,7 @@ from yaml.nodes import MappingNode
 from core.route_health_policy import RetryBudgetConfig, validate_retry_config
 
 _CONFIG_ENV: Final = "BRIDGE_POOL_FAILOVER_CONFIG"
+_QUEUE_CLASS_NAMES: Final = ("A", "B", "C")
 
 
 class FailoverConfigError(ValueError):
@@ -37,6 +38,7 @@ class FailoverBudgets:
     split_reserve_next_hop_s: float
     split_reserve_terminal_s: float
     retry_after_jitter_pct: float
+    disconnect_poll_s: float = 0.25
 
 
 @dataclass(frozen=True)
@@ -145,6 +147,12 @@ def _parse_field(value: object, expected: object, location: str) -> object:
             if all(isinstance(item, str) for item in items):
                 return tuple(items)
         raise FailoverConfigError(f"{location} must be a list of strings")
+    # YAML пишет целые секунды без точки; bool подклассом int здесь не считается.
+    if expected is float and type(value) is int:
+        try:
+            value = float(value)
+        except OverflowError:
+            raise FailoverConfigError(f"{location} must be finite") from None
     if not isinstance(expected, type) or type(value) is not expected:
         raise FailoverConfigError(f"{location} must be {expected}")
     if isinstance(value, float) and not math.isfinite(value):
@@ -158,50 +166,127 @@ def _required(data: Mapping[object, object], key: str, prefix: str = "") -> obje
     return data[key]
 
 
-def _parse_section[T](raw: object, section_type: type[T], location: str) -> T:
-    data = _mapping(raw, location)
+def _reject_unknown(
+    data: Mapping[object, object], allowed: Collection[str], location: str
+) -> None:
+    unknown = sorted(str(key) for key in data if key not in allowed)
+    if unknown:
+        raise FailoverConfigError(f"Unknown keys in {location}: {', '.join(unknown)}")
+
+
+def _parse_section[T](
+    source: Mapping[object, object], name: str, section_type: type[T], prefix: str = ""
+) -> T:
+    location = f"{prefix}{name}"
+    data = _mapping(_required(source, name, prefix), location)
     annotations: dict[str, object] = get_type_hints(section_type)
+    _reject_unknown(data, annotations, location)
     prefix = f"{location}."
+    # Поле с дефолтом в датаклассе остаётся атрибутом класса и может отсутствовать.
     return section_type(
         **{
             key: _parse_field(_required(data, key, prefix), expected, f"{prefix}{key}")
             for key, expected in annotations.items()
+            if key in data or not hasattr(section_type, key)
         }
     )
 
 
 def _parse_config(document: object) -> FailoverConfig:
     root = _mapping(document, "Failover config")
+    _reject_unknown(root, get_type_hints(FailoverConfig), "Failover config")
     classes = _mapping(_required(root, "queue_classes"), "queue_classes")
+    _reject_unknown(classes, _QUEUE_CLASS_NAMES, "queue_classes")
     return FailoverConfig(
-        flags=_parse_section(_required(root, "flags"), FailoverFlags, "flags"),
-        budgets=_parse_section(_required(root, "budgets"), FailoverBudgets, "budgets"),
+        flags=_parse_section(root, "flags", FailoverFlags),
+        budgets=_parse_section(root, "budgets", FailoverBudgets),
         queue_classes=MappingProxyType(
             {
-                name: _parse_section(
-                    _required(classes, name, "queue_classes."),
-                    QueueClassConfig,
-                    f"queue_classes.{name}",
-                )
-                for name in ("A", "B", "C")
+                name: _parse_section(classes, name, QueueClassConfig, "queue_classes.")
+                for name in _QUEUE_CLASS_NAMES
             }
         ),
-        hysteresis=_parse_section(
-            _required(root, "hysteresis"), HysteresisConfig, "hysteresis"
-        ),
-        overflow=_parse_section(
-            _required(root, "overflow"), OverflowConfig, "overflow"
-        ),
-        revocation_cache=_parse_section(
-            _required(root, "revocation_cache"),
-            RevocationCacheConfig,
-            "revocation_cache",
-        ),
-        break_glass=_parse_section(
-            _required(root, "break_glass"), BreakGlassConfig, "break_glass"
-        ),
-        alerts=_parse_section(_required(root, "alerts"), AlertsConfig, "alerts"),
+        hysteresis=_parse_section(root, "hysteresis", HysteresisConfig),
+        overflow=_parse_section(root, "overflow", OverflowConfig),
+        revocation_cache=_parse_section(root, "revocation_cache", RevocationCacheConfig),
+        break_glass=_parse_section(root, "break_glass", BreakGlassConfig),
+        alerts=_parse_section(root, "alerts", AlertsConfig),
     )
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise FailoverConfigError(message)
+
+
+def _require_positive(section: object, location: str, *names: str) -> None:
+    for name in names:
+        _require(getattr(section, name) > 0, f"{location}.{name} must be positive")
+
+
+def _validate_budgets(budgets: FailoverBudgets, retry_cfg: RetryBudgetConfig) -> None:
+    minimum_next_hop = Decimal(str(retry_cfg.min_attempt_budget_s)) + Decimal("1.0")
+    _require(
+        Decimal(str(budgets.split_reserve_next_hop_s)) >= minimum_next_hop,
+        "budgets.split_reserve_next_hop_s must cover min_attempt_budget_s plus 1.0 s",
+    )
+    reserves = ("split_reserve_next_hop_s", "split_reserve_terminal_s")
+    _require_positive(budgets, "budgets", *reserves, "disconnect_poll_s")
+    _require(
+        0.0 <= budgets.retry_after_jitter_pct <= 1.0,
+        "budgets.retry_after_jitter_pct must be in [0, 1]",
+    )
+
+
+def _validate_queue_classes(classes: Mapping[str, QueueClassConfig]) -> None:
+    _require(bool(classes), "queue_classes must not be empty")
+    priorities: set[int] = set()
+    owners: dict[str, str] = {}
+    for name, item in classes.items():
+        location = f"queue_classes.{name}"
+        _require(bool(item.models), f"{location}.models must not be empty")
+        _require_positive(item, location, "max_depth", "wait_cap_s", "priority")
+        _require(item.priority not in priorities, f"{location}.priority must be unique")
+        priorities.add(item.priority)
+        for model in item.models:
+            # Регистр не различается, как и при классификации в очереди.
+            _require(
+                owners.setdefault(model.lower(), name) == name,
+                f"{location}.models overlaps another queue class: {model}",
+            )
+
+
+def _validate_hysteresis(hysteresis: HysteresisConfig) -> None:
+    thresholds = ("trip_s_eff_gt_s", "restore_s_eff_le_s")
+    counters = ("min_completions", "consecutive_breaches")
+    _require_positive(hysteresis, "hysteresis", *counters, *thresholds)
+    _require(0.0 < hysteresis.ema_alpha <= 1.0, "hysteresis.ema_alpha must be in (0, 1]")
+    _require(
+        hysteresis.restore_s_eff_le_s < hysteresis.trip_s_eff_gt_s,
+        "hysteresis.restore_s_eff_le_s must be below trip_s_eff_gt_s",
+    )
+
+
+def _validate_overflow(overflow: OverflowConfig) -> None:
+    slots = ("openkodo_overflow_budget", "openkodo_deepseek_reserve")
+    for name in (*slots, "dual_hub_step_up_delay_s"):
+        _require(getattr(overflow, name) >= 0, f"overflow.{name} must be non-negative")
+    _require(
+        overflow.openkodo_deepseek_reserve <= overflow.openkodo_overflow_budget,
+        "overflow.openkodo_overflow_budget must cover openkodo_deepseek_reserve",
+    )
+
+
+def _reject_unwired_controls(config: FailoverConfig) -> None:
+    """Флаг без runtime-потребителя нельзя включить: это был бы молчаливый no-op."""
+    controls = {
+        "flags.m0_shadow_enabled": config.flags.m0_shadow_enabled,
+        "flags.m3_stale_grace_enabled": config.flags.m3_stale_grace_enabled,
+        "flags.m4_break_glass_enabled": config.flags.m4_break_glass_enabled,
+        "break_glass.enabled": config.break_glass.enabled,
+    }
+    enabled = ", ".join(f"{name}=true" for name, value in controls.items() if value)
+    _require(not enabled, f"unsupported {enabled}; fail-closed (no runtime consumer)")
 
 
 def _validate_config(config: FailoverConfig, retry_cfg: RetryBudgetConfig) -> None:
@@ -209,24 +294,16 @@ def _validate_config(config: FailoverConfig, retry_cfg: RetryBudgetConfig) -> No
         _ = validate_retry_config(retry_cfg)
     except ValueError as exc:
         raise FailoverConfigError(f"Invalid retry budget: {exc}") from exc
-    minimum_next_hop = Decimal(str(retry_cfg.min_attempt_budget_s)) + Decimal("1.0")
-    if Decimal(str(config.budgets.split_reserve_next_hop_s)) < minimum_next_hop:
-        raise FailoverConfigError(
-            "budgets.split_reserve_next_hop_s must cover min_attempt_budget_s plus 1.0 s"
-        )
-    if config.budgets.split_reserve_terminal_s <= 0:
-        raise FailoverConfigError("budgets.split_reserve_terminal_s must be positive")
-    if config.hysteresis.restore_s_eff_le_s >= config.hysteresis.trip_s_eff_gt_s:
-        raise FailoverConfigError(
-            "hysteresis.restore_s_eff_le_s must be below trip_s_eff_gt_s"
-        )
-    if (
-        config.overflow.openkodo_overflow_budget
-        < config.overflow.openkodo_deepseek_reserve
-    ):
-        raise FailoverConfigError(
-            "overflow.openkodo_overflow_budget must cover openkodo_deepseek_reserve"
-        )
+    _reject_unwired_controls(config)
+    _validate_budgets(config.budgets, retry_cfg)
+    _validate_queue_classes(config.queue_classes)
+    _validate_hysteresis(config.hysteresis)
+    _validate_overflow(config.overflow)
+    cache_limits = ("cooldown_ttl_s", "tombstone_max_entries")
+    _require_positive(config.revocation_cache, "revocation_cache", *cache_limits)
+    glass_limits = ("rpm_limit", "max_concurrent", "daily_limit")
+    _require_positive(config.break_glass, "break_glass", *glass_limits)
+    _require_positive(config.alerts, "alerts", "dedup_window_s")
 
 
 def load_failover_config(
