@@ -148,11 +148,11 @@ def test_cleanup_error_precedence() -> None:
     cancel.set()
     with patch.object(os, "killpg"), patch.object(sandbox, "_snapshot", side_effect=OSError), pytest.raises(AttachmentError) as error:
         sandbox.supervise(proc, _ON, time.monotonic() + 1, cancel)
-    assert error.value.code == "client_disconnected" and "office_cleanup_failed:OSError" in error.value.__notes__
-    cancel.clear()
+    assert error.value.code == "client_disconnected" and "office_cleanup_failed:phase=snapshot:error=OSError" in error.value.__notes__
     with patch.object(os, "killpg"), patch.object(sandbox, "_leader_exited", return_value=True), patch.object(sandbox, "_snapshot"), \
-         patch.object(sandbox, "_wait_gone", side_effect=OSError("cleanup")), pytest.raises(OSError, match="cleanup"):
-        sandbox.supervise(proc, _ON, time.monotonic() + 1, cancel)
+         patch.object(sandbox, "_wait_gone", side_effect=OSError("cleanup")), pytest.raises(AttachmentError) as caught:
+        sandbox.supervise(proc, _ON, time.monotonic() + 1, Event())
+    assert isinstance(caught.value.__cause__, OSError) and caught.value.detail == "office_cleanup_failed:phase=wait_gone:error=OSError"
 
 @pytest.mark.parametrize("enabled", [True, False])
 def test_frame_limit_before_first_byte(enabled: bool) -> None:
