@@ -20,37 +20,27 @@ from adapters.agy_resume_decision_log import build_echo_policy
 from core.agy_flag_config import AgyTurnConfigSnapshot
 from core.agy_resume_plan import TurnShape, build_echo, make_checkpoint, select_delta
 from core.tool_post_call_policy import EchoPolicyMode
+from core.tool_post_call_tail import budgeted_close_prefix
 
 _SRV_PATH = Path(__file__).resolve().parents[1] / "bridges/agy-bridge/server.py"
-_AGY_ENV, _HUB_ENV = "AGY_BRIDGE_DYNAMIC_CONFIG_PATH", "BRIDGE_DYNAMIC_CONFIG_PATH"
-_TTL_ENV = "AGY_FLAG_CACHE_TTL_S"
+_AGY_ENV, _HUB_ENV, _TTL_ENV = "AGY_BRIDGE_DYNAMIC_CONFIG_PATH", "BRIDGE_DYNAMIC_CONFIG_PATH", "AGY_FLAG_CACHE_TTL_S"
 _FIELDS: dict[str, str] = {
-    "BRIDGE_TOOL_JSON_REPAIR_ENABLED": "repair_enabled",
-    "BRIDGE_POST_CALL_CUTOFF_ENABLED": "post_call_cutoff_enabled",
-    "BRIDGE_TOOL_CALL_CAP_CUTOFF_ENABLED": "cap_cutoff_enabled",
-    "BRIDGE_AGY_POST_CALL_TAIL_SCAN_ENABLED": "tail_scan_enabled",
-    "BRIDGE_AGY_ECHO_DEDUP_MODE": "echo_dedup_mode",
-    "BRIDGE_AGY_EXACT_TOOL_RESULT_MODE": "exact_tool_result_mode",
+    "BRIDGE_TOOL_JSON_REPAIR_ENABLED": "repair_enabled", "BRIDGE_POST_CALL_CUTOFF_ENABLED": "post_call_cutoff_enabled",
+    "BRIDGE_TOOL_CALL_CAP_CUTOFF_ENABLED": "cap_cutoff_enabled", "BRIDGE_AGY_POST_CALL_TAIL_SCAN_ENABLED": "tail_scan_enabled",
+    "BRIDGE_AGY_ECHO_DEDUP_MODE": "echo_dedup_mode", "BRIDGE_AGY_EXACT_TOOL_RESULT_MODE": "exact_tool_result_mode",
     "BRIDGE_AGY_ENVELOPE_NORMALIZATION_ENABLED": "envelope_hoist_enabled",
     "BRIDGE_AGY_ENVELOPE_CONFLICT_GUARD_ENABLED": "envelope_conflict_guard_enabled",
 }
 _POLICY_MAP = {
-    "BRIDGE_TOOL_JSON_REPAIR_ENABLED": "json_repair_enabled",
-    "BRIDGE_POST_CALL_CUTOFF_ENABLED": "cutoff_enabled",
-    "BRIDGE_AGY_POST_CALL_TAIL_SCAN_ENABLED": "tail_scan_enabled",
-    "BRIDGE_AGY_ENVELOPE_NORMALIZATION_ENABLED": "envelope_normalization_enabled",
+    "BRIDGE_TOOL_JSON_REPAIR_ENABLED": "json_repair_enabled", "BRIDGE_POST_CALL_CUTOFF_ENABLED": "cutoff_enabled",
+    "BRIDGE_AGY_POST_CALL_TAIL_SCAN_ENABLED": "tail_scan_enabled", "BRIDGE_AGY_ENVELOPE_NORMALIZATION_ENABLED": "envelope_normalization_enabled",
     "BRIDGE_AGY_ENVELOPE_CONFLICT_GUARD_ENABLED": "envelope_conflict_guard_enabled",
 }
 _ALL_OFF: dict[str, object] = {k: "off" if k.endswith("_MODE") else False for k in _FIELDS}
 _SAFE: dict[str, object] = {**_ALL_OFF, "BRIDGE_AGY_ENVELOPE_CONFLICT_GUARD_ENABLED": True}
 _ALL_ON: dict[str, object] = {k: "active" if k.endswith("_MODE") else True for k in _FIELDS}
 _ALL_ENV = (*_FIELDS, _AGY_ENV, _HUB_ENV, _TTL_ENV)
-_TOOLS = [
-    {"type": "function", "function": {"name": name, "parameters": {
-        "type": "object", "properties": {arg: {"type": "string"}},
-        "required": [arg], "additionalProperties": False,
-    }}} for name, arg in (("read", "path"), ("bash", "cmd"))
-]
+_TOOLS = [{"type": "function", "function": {"name": n, "parameters": {"type": "object", "properties": {a: {"type": "string"}}, "required": [a], "additionalProperties": False}}} for n, a in (("read", "path"), ("bash", "cmd"))]
 _READ_CALL = '<tool_call>{"name":"read","arguments":{"path":"a.txt"}}</tool_call>'
 _HOIST_CALL = '<tool_call>{"arguments":{"name":"read","path":"a.txt"}}</tool_call>'
 _CONFLICT_CALL = '<tool_call>{"name":"read","arguments":{"name":"bash","path":"a.txt"}}</tool_call>'
@@ -69,9 +59,8 @@ def _srv() -> Any:
 
 
 def _write(path: Path, payload: object) -> Path:
-    text = payload if isinstance(payload, str) else json.dumps(payload)
     tmp = path.with_suffix(".tmp")
-    _ = tmp.write_text(text, encoding="utf-8")
+    _ = tmp.write_text(payload if isinstance(payload, str) else json.dumps(payload), encoding="utf-8")
     os.replace(tmp, path)
     return path
 
@@ -124,21 +113,11 @@ def _restore_store_env() -> Iterator[None]:
         srv._GUARD_FLAGS_STORE.refresh()
 
 
-@pytest.mark.parametrize(
-    ("tail", "hoist", "guard", "dedup"),
-    list(itertools.product([False, True], [False, True], [False, True], ["off", "active"])),
-)
-def test_matrix_16_independent_flag_masks(
-    tmp_path: Path, tail: bool, hoist: bool, guard: bool, dedup: str
-) -> None:
-    cfg = {
-        **_ALL_OFF,
-        "BRIDGE_POST_CALL_CUTOFF_ENABLED": True,
-        "BRIDGE_AGY_POST_CALL_TAIL_SCAN_ENABLED": tail,
-        "BRIDGE_AGY_ENVELOPE_NORMALIZATION_ENABLED": hoist,
-        "BRIDGE_AGY_ENVELOPE_CONFLICT_GUARD_ENABLED": guard,
-        "BRIDGE_AGY_ECHO_DEDUP_MODE": dedup,
-    }
+@pytest.mark.parametrize(("tail", "hoist", "guard", "dedup"), list(itertools.product([False, True], [False, True], [False, True], ["off", "active"])))
+def test_matrix_16_independent_flag_masks(tmp_path: Path, tail: bool, hoist: bool, guard: bool, dedup: str) -> None:
+    cfg = {**_ALL_OFF, "BRIDGE_POST_CALL_CUTOFF_ENABLED": True, "BRIDGE_AGY_POST_CALL_TAIL_SCAN_ENABLED": tail,
+           "BRIDGE_AGY_ENVELOPE_NORMALIZATION_ENABLED": hoist, "BRIDGE_AGY_ENVELOPE_CONFLICT_GUARD_ENABLED": guard,
+           "BRIDGE_AGY_ECHO_DEDUP_MODE": dedup}
     hub = {k: ("off" if v == "active" else "active" if k.endswith("_MODE") else not v) for k, v in cfg.items()}
     srv, _ = _configure(tmp_path, cfg, hub)
     t_tail, c_tail = _turn(srv)
@@ -229,10 +208,7 @@ def test_background_store_reloads_between_turns(tmp_path: Path) -> None:
         srv._GUARD_FLAGS_STORE.stop()
 
 
-@pytest.mark.parametrize(
-    "agy",
-    [None, {"OTHER": True}, _ALL_ON, {**_ALL_ON, "BRIDGE_AGY_ECHO_DEDUP_MODE": "strict"}, {**_ALL_ON, "BRIDGE_AGY_EXACT_TOOL_RESULT_MODE": True}],
-)
+@pytest.mark.parametrize("agy", [None, {"OTHER": True}, _ALL_ON, {**_ALL_ON, "BRIDGE_AGY_ECHO_DEDUP_MODE": "strict"}, {**_ALL_ON, "BRIDGE_AGY_EXACT_TOOL_RESULT_MODE": True}])
 def test_guard_snapshot_overrides_sync_flags(tmp_path: Path, agy: object | None, monkeypatch: pytest.MonkeyPatch) -> None:
     _ = _configure(tmp_path, _ALL_ON)
     srv, _ = _configure(tmp_path, agy, _ALL_ON)
@@ -273,6 +249,28 @@ def test_post_call_tail_byte_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     else:
         assert turn.ok and not turn.error and len(published) == len(turn.calls) == (2 if layout == "fits" else 1)
         assert turn._total_bytes == (total if layout == "fits" else len(head.rstrip()))
+
+
+def test_orphan_think_tail_budget_and_refund(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agy_runtime.tool_turn_helpers import check_bytes_limit
+    srv, _ = _configure(tmp_path, _ALL_ON)
+    head = _READ_CALL + "</think>"
+    limit, prose = len(head.encode("utf-8")), "x" * (len(head) * 3)
+    monkeypatch.setenv("AGY_MAX_TOOL_BYTES", str(limit))
+    payload, splits = head + prose, [None, *range(head.index("</tool_call>"), len(head) + 1)]
+    for idx in splits:
+        turn, published = _turn(srv)
+        for chunk in ((payload,) if idx is None else (payload[:idx], payload[idx:])):
+            _ = turn.feed(chunk)
+        turn.finish()
+        assert turn.ok and not turn.error and len(published) == len(turn.calls) == 1
+        assert turn._total_bytes == limit
+    assert budgeted_close_prefix("</thi", b"nk>x", 0, ("</think>",)) == b""
+    assert budgeted_close_prefix("</thi", b"nk>x", -1, ("</think>",)) == b""
+    assert budgeted_close_prefix("яя</thi", b"nk>tail", 5, ("</think>",)) == b"nk>"
+    turn, _ = _turn(srv)
+    turn._total_bytes = 5
+    assert check_bytes_limit(turn, -10, lambda _m: None, reopen=True) is True and turn._total_bytes == 0
 
 
 def test_pre_rollback_guard_cutoff_off(tmp_path: Path) -> None:

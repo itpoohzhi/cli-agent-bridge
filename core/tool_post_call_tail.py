@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -76,6 +77,24 @@ class PostCallTailScanner:
         return _INCOMPLETE_AT_EOF if incomplete else _NOT_FOUND
 
 
+def budgeted_close_prefix(
+    buf: str, text: bytes, budget: int, close_tags: Sequence[str]
+) -> bytes:
+    """Возвращает префикс до самого позднего закрывающего тега в пределах `budget` байт."""
+    if budget <= 0 or not text:
+        return b""
+    buf_bytes, head, best = buf.encode("utf-8"), text[:budget], 0
+    for tag in close_tags:
+        marker = tag.encode("utf-8")
+        if not marker:
+            continue
+        overlap = buf_bytes[1 - len(marker) :] if len(marker) > 1 else b""
+        index = (overlap + head).rfind(marker)
+        if index >= 0:
+            best = max(best, index + len(marker) - len(overlap))
+    return text[:best] if best > 0 else b""
+
+
 def split_orphan_remainder(buf: str, literal: str) -> str:
     """Возвращает текст после `literal`, только если буфер действительно с него начинается.
 
@@ -88,5 +107,6 @@ __all__: tuple[str, ...] = (
     "DEFAULT_TOOL_OPEN_MARKERS",
     "PostCallTailScanner",
     "TailScanResult",
+    "budgeted_close_prefix",
     "split_orphan_remainder",
 )

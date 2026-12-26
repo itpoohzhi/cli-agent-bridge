@@ -1613,9 +1613,7 @@ class StreamNormalizer:
         """Let the parser inspect a possible orphan close before charging its tail."""
         if self.post_call_suppressed or not (self._post_call_policy.cutoff_enabled and self._post_call_policy.tail_scan_enabled):
             return b""
-        marker, overlap = TOOL_CALL_CLOSE.encode(), self._buf[1 - len(TOOL_CALL_CLOSE):].encode()
-        index = (overlap + text[:budget]).rfind(marker)
-        return text[:index + len(marker) - len(overlap)] if index >= 0 else b""
+        return _tpct.budgeted_close_prefix(self._buf, text, budget, (TOOL_CALL_CLOSE, *(f"</{t}>" for t in self._tags)))
 
     def configure_invoke_envelopes(self, enabled: bool) -> None:
         """LIVE-INVOKE-001: kill-switch текстовых invoke/execute-конвертов (дефолт включено)."""

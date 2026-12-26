@@ -108,11 +108,12 @@ def check_bytes_limit(
     turn: Any, chunk_bytes: int, log_fn: Callable[[str], None], *, reopen: bool = False
 ) -> bool:
     """Проверяет байтовый бюджет и возвращает списанные байты при подавлении хвоста."""
+    if chunk_bytes < 0:
+        turn._total_bytes = max(0, turn._total_bytes + chunk_bytes)
+        return True
     if not reopen and getattr(getattr(turn, "_normalizer", None), "post_call_suppressed", False) is True:
         return True
-    decision = evaluate_bytes_cap(
-        current_bytes=turn._total_bytes + min(0, chunk_bytes), chunk_bytes=chunk_bytes, max_bytes=turn._max_bytes
-    )
+    decision = evaluate_bytes_cap(current_bytes=turn._total_bytes, chunk_bytes=chunk_bytes, max_bytes=turn._max_bytes)
     if decision.action == "allow":
         turn._total_bytes += chunk_bytes
         return True
