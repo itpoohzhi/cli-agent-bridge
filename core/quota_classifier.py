@@ -16,12 +16,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # Без произвольного порога длины (заменяет {0,40}): однострочная именная группа
 # наблюдаемых сообщений `hit your [<modifiers>] limit` без пересечения границ предложений.
-# Исключение `limit`/`hit your` внутри модификаторов предотвращает квадратичный откат:
-# на 64 KiB (body_max_bytes) adversarial-входе поиск линеен (<3 мс).
+# Границы старта и `limit` согласованы с `[A-Za-z0-9_-]+`, а lookahead `limit`/`hit your`
+# внутри модификаторов предотвращает квадратичный откат на 64 KiB adversarial-входах.
 _BODY_DEFAULT = (
     r"quota|usage[_ ]?limit|insufficient_quota|billing",
     r"\b\d+-hour\s+limit\b|\bweekly\s+limit\b"
-    r"|\bhit[ \t]+your[ \t]+(?:(?!(?:limit\b|hit[ \t]+your\b))[A-Za-z0-9_-]+[ \t]+)*limit\b",
+    r"|(?<![A-Za-z0-9_-])hit[ \t]+your[ \t]+"
+    r"(?:(?!(?:limit(?![A-Za-z0-9_-])|hit[ \t]+your(?![A-Za-z0-9_-])))[A-Za-z0-9_-]+[ \t]+)*"
+    r"limit(?![A-Za-z0-9_-])",
 )
 _RESET_DEFAULT = (
     r"\bresets?\s+in\s+(?P<duration>(?:\d+(?:\.\d+)?\s*[dhms]\s*)+)",
@@ -171,9 +173,9 @@ def _valid_clock_timestamps(day: date, hour: int, minute: int, tz: ZoneInfo) -> 
 def _clock_reset_seconds(groups: Mapping[str, str | None], now_s: float) -> float | None:
     """Ближайший будущий timestamp на текущей дате (fold 0/1), иначе на +1 дне.
 
-    Несуществующее локальное время (весенний пропуск DST) не проходит round-trip и
-    пропускается; если ни текущая дата, ни +1 день не дают валидного будущего кандидата,
-    возвращается None (явный fallback к rules.cooldown_default_s).
+    Если на текущей локальной дате время не существует (весенний пропуск DST), сразу
+    возвращается None (fallback к rules.cooldown_default_s) без переноса на +1 день;
+    перенос на +1 день выполняется только после валидного прошедшего времени.
     """
     parsed = _parse_clock_hm(groups)
     if parsed is None:
@@ -184,10 +186,12 @@ def _clock_reset_seconds(groups: Mapping[str, str | None], now_s: float) -> floa
         base_date = datetime.fromtimestamp(now_s, tz=tz).date()
         for day_offset in (0, 1):
             candidates = _valid_clock_timestamps(base_date + timedelta(days=day_offset), hour, minute, tz)
-            future = [ts for ts in candidates if ts > now_s]
-            if future:
-                delta = min(future) - now_s
-                return delta if math.isfinite(delta) and delta >= 0 else None
+            if not candidates:
+                return None
+            for ts in candidates:
+                if ts > now_s:
+                    delta = ts - now_s
+                    return delta if math.isfinite(delta) else None
     except (ZoneInfoNotFoundError, ValueError, OverflowError):
         return None
     return None

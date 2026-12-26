@@ -106,9 +106,9 @@ def test_quota_classifier_weekly_and_clock_variants(body: str, anchor_iso: str, 
         ("2026-11-01T05:45:00Z", "5-hour limit \u00b7 resets 1:30am (America/New_York)", 2700.0),
         ("2026-11-01T05:15:00Z", "5-hour limit \u00b7 resets 1:30am (America/New_York)", 900.0),
         ("2026-11-01T06:30:00Z", "5-hour limit \u00b7 resets 1:30am (America/New_York)", 86400.0),
-        ("2026-03-08T06:00:00Z", "5-hour limit \u00b7 resets 2:30am (America/New_York)", 88200.0),
+        ("2026-03-08T06:00:00Z", "5-hour limit \u00b7 resets 2:30am (America/New_York)", 3600.0),
         ("2026-03-08T04:00:00Z", "5-hour limit \u00b7 resets 2:30am (America/New_York)", 3600.0),
-        ("2026-03-08T08:00:00Z", "5-hour limit \u00b7 resets 2:30am (America/New_York)", 81000.0),
+        ("2026-03-08T08:00:00Z", "5-hour limit \u00b7 resets 2:30am (America/New_York)", 3600.0),
     ],
 )
 def test_quota_classifier_dst_fold_and_gap(anchor_iso: str, body: str, expected_s: float) -> None:
@@ -118,20 +118,50 @@ def test_quota_classifier_dst_fold_and_gap(anchor_iso: str, body: str, expected_
     assert (result.is_quota, result.reason) == (True, "quota") and result.reset_s == pytest.approx(expected_s)
 
 
+@pytest.mark.parametrize("anchor_iso", ["2026-03-08T06:00:00Z", "2026-03-08T08:00:00Z"])
+def test_quota_classifier_dst_gap_uses_configured_default(anchor_iso: str) -> None:
+    rules = QuotaRules.from_config({}, env={"BRIDGE_QUOTA_COOLDOWN_DEFAULT_S": "1234"})
+    body = b"5-hour limit \xc2\xb7 resets 2:30am (America/New_York)"
+    result = classify_429({}, body, rules, now_s=datetime.fromisoformat(anchor_iso).timestamp())
+    assert (result.is_quota, result.reason) == (True, "quota") and result.reset_s == pytest.approx(1234.0)
+
+
 @pytest.mark.parametrize(
     ("body", "expected_quota"),
     [
         ("You've hit your extended enterprise weekly organization usage limit", True),
+        ("You've hit your 5-hour limit", True),
         ("You've hit your limit.", True),
         ("You've hit your target. Please check rate limit", False),
         ("You've hit your target\nrate limit", False),
+        ("You've -hit your limit.", False),
+        ("You've a-hit your limit.", False),
+        ("You've hit your limit-foo", False),
+        ("You've hit your daily limit-bar.", False),
+        ("You've hit your daily limit_baz", False),
         ("hit your " * 7200, False),
+        ("-hit your " * 6550, False),
+        ("a-hit your " * 5950, False),
     ],
 )
 def test_quota_classifier_hit_your_grammar_bounds(body: str, expected_quota: bool) -> None:
+    rules = QuotaRules.from_config({}, env={})
     t0 = time.perf_counter()
-    result = classify_429({}, body.encode("utf-8"), QuotaRules.from_config({}, env={}), now_s=ANCHOR_MSK)
-    assert result.is_quota is expected_quota and (time.perf_counter() - t0) < 0.5
+    result = classify_429({}, body.encode("utf-8"), rules, now_s=ANCHOR_MSK)
+    elapsed = time.perf_counter() - t0
+    assert result.is_quota is expected_quota and elapsed < 0.01
+
+
+@pytest.mark.parametrize("pattern", ["-hit your ", "a-hit your ", "hit your "])
+def test_quota_classifier_hit_your_linear_scaling_64k(pattern: str) -> None:
+    rules, times = QuotaRules.from_config({}, env={}), []
+    for size in (16384, 32768, 65536):
+        payload = (pattern * (size // len(pattern))).encode("utf-8")
+        t0 = time.perf_counter()
+        result = classify_429({}, payload, rules, now_s=ANCHOR_MSK)
+        times.append(time.perf_counter() - t0)
+        assert result.is_quota is False
+    assert times[-1] < 0.01 and times[-1] <= max(0.002, times[0] * 8)
 
 
 @pytest.mark.parametrize(("anchor_iso", "expected_s"), [("2026-12-26T15:10:00+03:00", 86400.0), ("2026-12-26T16:00:00+03:00", 83400.0)])
