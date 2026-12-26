@@ -17,7 +17,8 @@ from core.attachment_contract import (
     make_attachment_error, settings_from_mapping,
 )
 from core.office_proc import (
-    abort_command, kill_group, leader_exited as _leader_exited, process_rows, read_stdout, reap_leader, update_tree,
+    abort_command, kill_group, leader_exited as _leader_exited, office_reaper_slot,
+    process_rows, read_stdout, reap_leader, update_tree,
 )
 
 logger = logging.getLogger(__name__)
@@ -268,14 +269,14 @@ def verify_sandbox_self_test(
         deadline = time.monotonic() + settings.office_timeout_s
     remaining_time(deadline, cancel)
     try:
-        with tempfile.NamedTemporaryFile(dir=job_dir.parent) as sentinel:
+        with office_reaper_slot(), tempfile.NamedTemporaryFile(dir=job_dir.parent) as sentinel:
             argv = [
-                settings.sandbox_exec_binary, "-p", build_sandbox_profile(job_dir),
-                "/usr/bin/python3", "-I", "-S", "-c", _PROBE_SOURCE,
-                sentinel.name, _PROBE_OK.decode("ascii"), "/private/tmp",
+                settings.sandbox_exec_binary, "-p", build_sandbox_profile(job_dir), "/usr/bin/python3",
+                "-I", "-S", "-c", _PROBE_SOURCE, sentinel.name, _PROBE_OK.decode("ascii"), "/private/tmp",
             ]
             if os.access("/opt/homebrew", os.W_OK):
                 argv.append("/opt/homebrew")
+            remaining_time(deadline, cancel)
             proc = subprocess.Popen(
                 argv, cwd=job_dir, env=job_env(job_dir), stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
@@ -291,6 +292,8 @@ def verify_sandbox_self_test(
                     raise failed("sandbox self-test failed", f"rc={proc.returncode}")
     except AttachmentError:
         raise
+    except RuntimeError as err:
+        raise failed("sandbox self-test failed", str(err)) from err
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise failed("sandbox self-test failed", type(error).__name__) from error
     remaining_time(deadline, cancel)

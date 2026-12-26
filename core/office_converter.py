@@ -20,15 +20,12 @@ from core.attachment_contract import (
     AttachmentBlock, AttachmentError, AttachmentSettings, make_attachment_error, settings_from_mapping,
 )
 from core.attachment_pdf import inspect_pdf_bytes
-from core.office_proc import wrapper_target
+from core.office_proc import office_reaper_slot, wrapper_target
 from core.office_sandbox import (
     build_sandbox_profile, failed, job_env, remaining_time, run_bounded_command, supervise, verify_sandbox_self_test,
 )
 
-__all__ = (
-    "OfficeConverter", "build_sandbox_profile", "convert_office", "startup_gc",
-    "verify_sandbox_self_test",
-)
+__all__ = ("OfficeConverter", "build_sandbox_profile", "convert_office", "startup_gc", "verify_sandbox_self_test")
 
 _JOB_PREFIX = "cab-office-"
 _INPUT_NAME = "in.pptx"
@@ -150,16 +147,19 @@ def _soffice_argv(settings: AttachmentSettings, job_dir: Path) -> list[str]:
     ]
 
 
-def _run_soffice(
-    settings: AttachmentSettings, job_dir: Path, cancel: threading.Event, deadline: float,
-) -> None:
+def _run_soffice(settings: AttachmentSettings, job_dir: Path, cancel: threading.Event, deadline: float) -> None:
     argv = _soffice_argv(settings, job_dir)
     remaining_time(deadline, cancel)
-    proc = subprocess.Popen(
-        argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        cwd=job_dir, env=job_env(job_dir), start_new_session=True,
-    )
-    supervise(proc, settings, deadline, cancel, sandboxed=True)
+    try:
+        with office_reaper_slot():
+            remaining_time(deadline, cancel)
+            proc = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                cwd=job_dir, env=job_env(job_dir), start_new_session=True,
+            )
+            supervise(proc, settings, deadline, cancel, sandboxed=True)
+    except RuntimeError as err:
+        raise failed("soffice недоступен", str(err)) from err
     if proc.returncode != 0:
         raise failed("soffice завершился с ошибкой", f"rc={proc.returncode}")
 

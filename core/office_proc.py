@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from typing import BinaryIO
 
 from core.pgid_reaper import DEFAULT_REAPER_BOUND
@@ -21,6 +21,8 @@ from core.runtime_env import positive_int
 logger = logging.getLogger(__name__)
 _deferred: list[subprocess.Popen[bytes]] = []
 _defer_lock = threading.Lock()
+_reserved: int = 0
+_slot = threading.local()
 _reaper_wake = threading.Event()
 _reaper_thread: threading.Thread | None = None
 
@@ -76,13 +78,10 @@ def kill_group(pid: int, sig: signal.Signals) -> None:
         os.killpg(pid, sig)
 
 
-def _reap_deferred(proc: subprocess.Popen[bytes]) -> None:
-    if proc.returncode is None:
-        with suppress(OSError):
-            kill_group(proc.pid, signal.SIGKILL)
-    with suppress(OSError, subprocess.SubprocessError):
-        if proc.poll() is not None:
-            with _defer_lock:
+def _drain_deferred_locked() -> None:
+    for proc in _deferred.copy():
+        with suppress(OSError, subprocess.SubprocessError):
+            if proc.poll() is not None:
                 _deferred.remove(proc)
 
 
@@ -92,35 +91,84 @@ def _run_reaper() -> None:
     while True:
         with _defer_lock:
             _reaper_wake.clear()
-            pending = _deferred.copy()
-        for proc in pending:
-            _reap_deferred(proc)
-        with _defer_lock:
-            if not _deferred:
+            # Не даём параллельному poll() освободить PID между проверкой и killpg.
+            for proc in _deferred:
+                if proc.returncode is None:
+                    with suppress(OSError):
+                        kill_group(proc.pid, signal.SIGKILL)
+            _drain_deferred_locked()
+            if not _deferred and _reserved == 0:
                 # Новая запись после этой проверки должна запустить свой поток.
                 _reaper_thread = None
                 return
         _reaper_wake.wait(timeout=min(interval, threading.TIMEOUT_MAX))
 
 
-def defer_reap(proc: subprocess.Popen[bytes]) -> None:
-    """Один поток опрашивает всех зависших лидеров до опустошения очереди."""
+def _ensure_reaper_locked() -> None:
     global _reaper_thread
+    if _reaper_thread is None or not _reaper_thread.is_alive():
+        try:
+            _reaper_thread = threading.Thread(target=_run_reaper, args=(), daemon=True)
+            _reaper_thread.start()
+        except RuntimeError:
+            _reaper_thread = None
+            raise
+
+
+@contextmanager
+def office_reaper_slot() -> Iterator[None]:
+    """Резервируем место и запускаем поток до появления дочернего процесса."""
+    global _reserved
+    previous = getattr(_slot, "held", False)
     with _defer_lock:
-        if proc not in _deferred:
-            limit = positive_int(os.environ, "BRIDGE_OFFICE_REAPER_MAX_PENDING", DEFAULT_REAPER_BOUND)
-            if len(_deferred) < limit:
-                _deferred.append(proc)
-            else:
-                logger.warning("office_deferred_reaper_queue_full")
+        _drain_deferred_locked()
+        limit = positive_int(os.environ, "BRIDGE_OFFICE_REAPER_MAX_PENDING", DEFAULT_REAPER_BOUND)
+        if len(_deferred) + _reserved >= limit:
+            raise RuntimeError("office_deferred_reaper_queue_full")
+        _ensure_reaper_locked()
+        _reserved += 1
+        _slot.held = True
+    try:
+        yield
+    finally:
+        with _defer_lock:
+            if _slot.held:
+                _reserved -= 1
+            _slot.held = previous
+            _reaper_wake.set()
+
+
+def _enqueue_locked(proc: subprocess.Popen[bytes]) -> None:
+    """Передаём резерв лидеру атомарно. Вспомогательные команды занимают только свободные места."""
+    global _reserved
+    if proc in _deferred:
+        return
+    if getattr(_slot, "held", False):
+        _slot.held = False
+        _reserved -= 1
+    else:
+        limit = positive_int(os.environ, "BRIDGE_OFFICE_REAPER_MAX_PENDING", DEFAULT_REAPER_BOUND)
+        if len(_deferred) + _reserved >= limit:
+            logger.warning("office_deferred_reaper_queue_full")
+            return
+    _deferred.append(proc)
+
+
+def defer_reap(proc: subprocess.Popen[bytes]) -> None:
+    """Сигнал предшествует любому отказу очереди или запуска потока."""
+    if proc.returncode is None:
+        with suppress(OSError):
+            kill_group(proc.pid, signal.SIGKILL)
+    with suppress(OSError, subprocess.SubprocessError):
+        if proc.poll() is not None:
+            return
+    with _defer_lock:
+        _enqueue_locked(proc)
         _reaper_wake.set()
-        if _reaper_thread is None or not _reaper_thread.is_alive():
-            try:
-                _reaper_thread = threading.Thread(target=_run_reaper, args=(), daemon=True)
-                _reaper_thread.start()
-            except RuntimeError:
-                _reaper_thread = None
-                logger.warning("office_deferred_reaper_start_failed")
+        try:
+            _ensure_reaper_locked()
+        except RuntimeError:
+            logger.warning("office_deferred_reaper_start_failed")
 
 
 def reap_leader(proc: subprocess.Popen[bytes], end: float) -> None:
@@ -139,10 +187,15 @@ def abort_command(proc: subprocess.Popen[bytes], poll_slice_s: float, primary: B
         kill_group(proc.pid, signal.SIGKILL)
     except Exception as err:
         primary.add_note(f"office_cleanup_failed:phase=kill:error={type(err).__name__}")
+    # Вложенный ps не владеет резервом наблюдаемого процесса Office.
+    previous = getattr(_slot, "held", False)
+    _slot.held = False
     try:
         reap_leader(proc, end)
     except Exception as err:
         primary.add_note(f"office_cleanup_failed:phase=wait:error={type(err).__name__}")
+    finally:
+        _slot.held = previous
 
 
 def leader_exited(proc: subprocess.Popen[bytes]) -> bool:
