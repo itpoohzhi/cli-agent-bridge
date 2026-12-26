@@ -29,7 +29,8 @@ from core.route_cb_guard import acquire_cb_guard, get_route_cb
 from core.route_attempts import AttemptPhase, AttemptState, RouteAttempt, RouteFailover, RouteRefusal, failover_from_mapping
 from core.route_failure_telemetry import finalize_passthrough_serve, finalize_routes_exit
 from core.refusal_policy import SQGateRefusal
-from core.sq_http_boundary import SQ_STORAGE_UNAVAILABLE, SQRequestBoundaryState, handle_sq_http_error, is_sq_boundary_error, should_skip_route_cb, sq_request_boundary
+from core.http_error_boundary import handle_post_exception
+from core.sq_http_boundary import SQ_STORAGE_UNAVAILABLE, SQRequestBoundaryState, is_sq_boundary_error, should_skip_route_cb, sq_request_boundary
 from core.sq_route_gate import emit_gated_route_failure as emit_route_failure
 from core.route_eligibility import EligibilityFacts, request_snapshot, route_eligible
 from core.route_health_policy import RetryBudgetConfig, compute_attempt_decision
@@ -340,6 +341,10 @@ def _dispatch(route: Any) -> None:
     seed = resolve_transport_seed(dict(route.handler.headers.items()), {**route.request, **route.ingress.transport_controls})
     _run_routes(route, routes, seed, policy)
 
+# Граница фасада handle_post: обработка исключений вынесена в
+# core/http_error_boundary.py (handle_post_exception), чтобы фасад оставался
+# тонким делегатом и не смешивал маршрутизацию с политикой ошибок
+# (SQ -> 503, TransportControlError -> 400, прочие ValueError -> 500 и лог).
 def handle_post(handler: Any, host: Any) -> None:
     """Общие auth/admission/alias и routing для всех API/CLI-входов."""
     context = None
@@ -349,12 +354,7 @@ def handle_post(handler: Any, host: Any) -> None:
         if read_post_request(context) and observe_post_contract(context) and (route := resolve_post_route(context)) is not None:
             _dispatch(route)
     except Exception as exc:
-        if is_sq_boundary_error(exc):
-            handle_sq_http_error(handler, exc)
-        elif isinstance(exc, ValueError):
-            handler._reject(400, "invalid_request", "invalid transport controls")
-        else:
-            raise
+        handle_post_exception(handler, host, exc)
     finally:
         if context is not None:
             _cleanup_post(context)

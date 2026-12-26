@@ -9,12 +9,26 @@ import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import cast
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-_BODY_DEFAULT = (r"quota|usage[_ ]?limit|insufficient_quota|billing",)
-_RESET_DEFAULT = (r"\bresets?\s+in\s+(?P<duration>(?:\d+(?:\.\d+)?\s*[dhms]\s*)+)",)
+# Без произвольного порога длины (заменяет {0,40}): однострочная именная группа
+# наблюдаемых сообщений `hit your [<modifiers>] limit` без пересечения границ предложений.
+# Границы старта и `limit` согласованы с `[A-Za-z0-9_-]+`, а lookahead `limit`/`hit your`
+# внутри модификаторов предотвращает квадратичный откат на 64 KiB adversarial-входах.
+_BODY_DEFAULT = (
+    r"quota|usage[_ ]?limit|insufficient_quota|billing",
+    r"\b\d+-hour\s+limit\b|\bweekly\s+limit\b"
+    r"|(?<![A-Za-z0-9_-])hit[ \t]+your[ \t]+"
+    r"(?:(?!(?:limit(?![A-Za-z0-9_-])|hit[ \t]+your(?![A-Za-z0-9_-])))[A-Za-z0-9_-]+[ \t]+)*"
+    r"limit(?![A-Za-z0-9_-])",
+)
+_RESET_DEFAULT = (
+    r"\bresets?\s+in\s+(?P<duration>(?:\d+(?:\.\d+)?\s*[dhms]\s*)+)",
+    r"\bresets?\s+(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>am|pm)\s*\((?P<tz>[A-Za-z0-9_/\-+]+)\)",
+)
 _DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)\s*([dhms])", re.IGNORECASE)
 _UNIT_SECONDS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
 
@@ -131,12 +145,69 @@ def _header_seconds(
     return max(0.0, seconds - now_s if epoch else seconds)
 
 
-def _body_resets(text: str, rules: QuotaRules) -> list[float]:
+def _parse_clock_hm(groups: Mapping[str, str | None]) -> tuple[int, int, str] | None:
+    hour_text, ampm, tz_name = groups.get("hour"), groups.get("ampm"), groups.get("tz")
+    if hour_text is None or ampm is None or tz_name is None:
+        return None
+    hour_raw, minute = int(hour_text), int(groups.get("minute") or "0")
+    if not (1 <= hour_raw <= 12) or not (0 <= minute <= 59):
+        return None
+    return (hour_raw % 12) + (12 if ampm.lower() == "pm" else 0), minute, tz_name
+
+
+def _valid_clock_timestamps(day: date, hour: int, minute: int, tz: ZoneInfo) -> list[float]:
+    """Возвращает реальные UTC-timestamp для локального времени (fold 0 и 1, с проверкой round-trip)."""
+    timestamps: list[float] = []
+    for fold in (0, 1):
+        cand = datetime(day.year, day.month, day.day, hour, minute, tzinfo=tz, fold=fold)
+        utc_dt = cand.astimezone(timezone.utc)
+        roundtrip = utc_dt.astimezone(tz)
+        if roundtrip.replace(tzinfo=None) != cand.replace(tzinfo=None) or roundtrip.fold != fold:
+            continue
+        ts = utc_dt.timestamp()
+        if ts not in timestamps:
+            timestamps.append(ts)
+    return sorted(timestamps)
+
+
+def _clock_reset_seconds(groups: Mapping[str, str | None], now_s: float) -> float | None:
+    """Ближайший будущий timestamp на текущей дате (fold 0/1), иначе на +1 дне.
+
+    Если на текущей локальной дате время не существует (весенний пропуск DST), сразу
+    возвращается None (fallback к rules.cooldown_default_s) без переноса на +1 день;
+    перенос на +1 день выполняется только после валидного прошедшего времени.
+    """
+    parsed = _parse_clock_hm(groups)
+    if parsed is None:
+        return None
+    hour, minute, tz_name = parsed
+    try:
+        tz = ZoneInfo(tz_name)
+        base_date = datetime.fromtimestamp(now_s, tz=tz).date()
+        for day_offset in (0, 1):
+            candidates = _valid_clock_timestamps(base_date + timedelta(days=day_offset), hour, minute, tz)
+            if not candidates:
+                return None
+            for ts in candidates:
+                if ts > now_s:
+                    delta = ts - now_s
+                    return delta if math.isfinite(delta) else None
+    except (ZoneInfoNotFoundError, ValueError, OverflowError):
+        return None
+    return None
+
+
+def _body_resets(text: str, rules: QuotaRules, *, now_s: float | None = None) -> list[float]:
+    anchor = time.time() if now_s is None else now_s
     values: list[float] = []
     for pattern in rules.reset_body_patterns:
         for match in pattern.finditer(text):
-            duration = match.groupdict().get("duration")
-            value = _duration_seconds(duration if duration is not None else match[0])
+            groups = match.groupdict()
+            if groups.get("hour") is not None:
+                value = _clock_reset_seconds(groups, anchor)
+            else:
+                duration = groups.get("duration")
+                value = _duration_seconds(duration if duration is not None else match[0])
             if value is not None:
                 values.append(value)
     return values
@@ -166,7 +237,7 @@ def classify_429(
     """Классифицирует 429 по ограниченному телу и максимуму сроков сброса."""
     now = time.time() if now_s is None else now_s
     text = body[: rules.body_max_bytes].decode("utf-8", errors="replace")
-    resets = _body_resets(text, rules)
+    resets = _body_resets(text, rules, now_s=now)
     retry_after = None
     pairs = headers.items() if isinstance(headers, Mapping) else headers
     for name, value in pairs:
