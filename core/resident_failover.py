@@ -15,6 +15,13 @@ from core.runtime_env import env_bool
 from core.stdio_resident.resident_poll_slice import effective_pre_header_keepalive_enabled
 from core.stdio_resident.sse_error_bridge import sanitize_log_text
 from core.stdio_resident.turn_error_sse import ResidentTurnError
+from core.terminal_outcome_v2 import (
+    OperationPhase,
+    TerminalOutcomeCode,
+    TerminalOutcomeRecord,
+    is_failover_allowed_phase,
+    resolve_outcome,
+)
 
 _JSON_HEADERS: tuple[tuple[str, str], ...] = (("Content-Type", "application/json"),)
 PRECOMMIT_CODE_LOG_ENV: Final[str] = "BRIDGE_RESIDENT_PRECOMMIT_CODE_LOG_ENABLED"
@@ -71,12 +78,25 @@ def send_json_with_headers(
     cast(_JsonHandlerWithHeaders, handler)._send(status, body, extra_headers=clean)  # pyright: ignore[reportPrivateUsage]
 
 
+def get_ledger_phase(handler: object) -> OperationPhase | str | None:
+    """Возвращает фазу операции с приоритетом значения обработчика."""
+    phase: object = getattr(handler, "_op_ledger_phase", None)
+    if phase is None:
+        attempt: object = getattr(handler, "_transport_attempt", None)
+        phase = getattr(attempt, "ledger_phase", None)
+    if phase is None or isinstance(phase, (OperationPhase, str)):
+        return phase
+    return str(phase)
+
+
 def is_precommit(handler: object, live_sent: int = 0) -> bool:
-    """True только если попытка routed, заголовки не ушли, live_sent == 0 и нет commit."""
+    """Проверяет фазу операции и возможность смены маршрута до фиксации ответа."""
     if type(live_sent) is not int or live_sent != 0:
         return False
     attempt: object = getattr(handler, "_transport_attempt", None)
     if attempt is None:
+        return False
+    if not is_failover_allowed_phase(get_ledger_phase(handler)):
         return False
     scope = getattr(handler, "_request_retry_scope", None)
     if scope is not None:
@@ -87,14 +107,42 @@ def is_precommit(handler: object, live_sent: int = 0) -> bool:
     return not bool(getattr(state, "committed", False))
 
 
+def build_post_reserved_outcome(handler: object, exc: ResidentTurnError) -> TerminalOutcomeRecord | None:
+    """Формирует исход ошибки для фазы, запрещающей смену маршрута."""
+    phase = get_ledger_phase(handler)
+    if is_failover_allowed_phase(phase):
+        return None
+    op_id = str(getattr(handler, "_operation_id", "") or "")
+    code = (
+        TerminalOutcomeCode.TURN_FAILED
+        if phase in (OperationPhase.TERMINAL, "TERMINAL")
+        else TerminalOutcomeCode.SUBMISSION_UNKNOWN
+    )
+    detail = sanitize_log_text(exc.response.message, extra_code=exc.response.code, max_chars=96)
+    return resolve_outcome(code, operation_id=op_id, detail=detail)
+
+
+def persist_post_reserved_outcome(handler: object, outcome: TerminalOutcomeRecord) -> bool:
+    """Фиксирует пост-RESERVED исход в sink или ledger обработчика."""
+    if not outcome.operation_id:
+        return False
+    if callable(sink := getattr(handler, "_op_ledger_sink", None)):
+        return bool(sink(outcome))
+    ledger: object = getattr(handler, "_op_ledger_v2", None)
+    if outcome.code is TerminalOutcomeCode.SUBMISSION_UNKNOWN:
+        mark_unknown: object = getattr(ledger, "mark_submission_unknown", None)
+        if callable(mark_unknown):
+            return bool(mark_unknown(outcome.operation_id))
+    mark_terminal: object = getattr(ledger, "mark_terminal", None)
+    return bool(mark_terminal(outcome.operation_id, outcome.code)) if callable(mark_terminal) else False
+
+
 def cli_resident_refusal(exc: ResidentTurnError) -> RouteRefusal:
     """Преобразует ResidentTurnError в RouteRefusal для роутера попыток."""
     raw_status: object = getattr(exc, "status", 502)
     status_code = (
         int(raw_status)
-        if isinstance(raw_status, int)
-        and not isinstance(raw_status, bool)
-        and raw_status >= 400
+        if isinstance(raw_status, int) and not isinstance(raw_status, bool) and raw_status >= 400
         else 502
     )
     raw_body: object = exc.response.body
@@ -103,12 +151,9 @@ def cli_resident_refusal(exc: ResidentTurnError) -> RouteRefusal:
     elif isinstance(raw_body, str):
         response_body = raw_body.encode("utf-8")
     else:
-        response_body = json.dumps(
-            raw_body, ensure_ascii=False, default=str
-        ).encode("utf-8")
+        response_body = json.dumps(raw_body, ensure_ascii=False, default=str).encode("utf-8")
     extra = tuple((k, v) for k, v in _safe_headers(exc.response.headers).items() if k.lower() != "content-type")
     refusal = RouteRefusal(status_code=status_code, response_headers=(*_JSON_HEADERS, *extra), response_body=response_body)
-    # AD-011: чистые метаданные pre-commit отказа для терминального seam (wire-контракт неизменен).
     refusal.local_trusted = True  # pyright: ignore[reportAttributeAccessIssue]
     refusal.error_code = exc.response.code  # pyright: ignore[reportAttributeAccessIssue]
     refusal.retry_after = exc.response.headers.get("Retry-After")  # pyright: ignore[reportAttributeAccessIssue]
@@ -125,7 +170,6 @@ def _is_single_route(ctx: Mapping[str, object]) -> bool:
 def pre_header_keepalive_allowed(
     ctx: Mapping[str, object], *, environ: Mapping[str, str] | None = None
 ) -> bool:
-    """Возвращает True, если разрешён pre-header SSE keepalive (с учётом флага и killswitch)."""
     if ctx is not None and bool(ctx.get("attached_existing")):
         return False
     return effective_pre_header_keepalive_enabled(environ)
@@ -134,7 +178,6 @@ def pre_header_keepalive_allowed(
 def should_defer_sse_headers(
     handler: object, ctx: Mapping[str, object], *, environ: Mapping[str, str] | None = None
 ) -> bool:
-    """Откладывает SSE-заголовки только для свежей pre-commit routed CLI-попытки."""
     if bool(ctx.get("attached_existing")):
         return False
     if not is_precommit(handler, live_sent=0):
@@ -148,7 +191,6 @@ def should_defer_sse_headers(
 def check_precommit_drain_refusal(
     *, draining: bool = False, request_id: str | None = None, environ: Mapping[str, str] | None = None
 ) -> None:
-    """Inert D4 drain DI: emits 503 bridge_draining + deterministic Retry-After >= 1 only when draining and flag enabled."""
     if not draining:
         return
     env = os.environ if environ is None else environ
@@ -184,8 +226,6 @@ def _log_precommit_refusal(
     safe_code = raw_code if _SAFE_CODE_RE.fullmatch(raw_code) else "unknown"
     safe_exc_class = _safe_exc_class(exc.__cause__ if exc.__cause__ is not None else exc)
     safe_reason = _safe_precommit_reason(exc, safe_code)
-    # AD-010: единый конвейер sanitize_log_text ДО записи; коды причин (SYSTEM_REASON_CODES +
-    # extra_code) остаются видимыми, любые секреты в строке маскируются в ***.
     line = sanitize_log_text(
         f"resident_precommit_refusal status={exc.status} code={safe_code} "
         f"exc_class={safe_exc_class} reason={safe_reason!r}",
@@ -200,15 +240,36 @@ def handle_json_resident_error(
     exc: ResidentTurnError,
     log_fn: Callable[[str], None],
 ) -> None:
-    """Pre-commit отдаёт RouteRefusal роутеру; post-commit логирует и отвечает клиенту."""
     if is_precommit(handler, live_sent=0):
         _log_precommit_refusal(exc, log_fn)
         lease.record_failure(exc)
         raise cli_resident_refusal(exc) from exc
+    post_outcome = build_post_reserved_outcome(handler, exc)
+    if post_outcome is not None:
+        log_fn(f"json_resident_error status={post_outcome.http_status} outcome={post_outcome.code.value}")
+        lease.record_failure(exc)
+        has_store = (
+            callable(getattr(handler, "_op_ledger_sink", None))
+            or getattr(handler, "_op_ledger_v2", None) is not None
+        )
+        persisted = persist_post_reserved_outcome(handler, post_outcome)
+        if has_store and not persisted:
+            log_fn(
+                f"json_resident_error_persist_failed outcome={post_outcome.code.value} "
+                f"op={post_outcome.operation_id}"
+            )
+            post_outcome = resolve_outcome(
+                TerminalOutcomeCode.SUBMISSION_UNKNOWN, operation_id=post_outcome.operation_id, detail="persist_failed"
+            )
+        send_json_with_headers(
+            handler,
+            post_outcome.http_status,
+            post_outcome.to_wire_dict(),
+            {**exc.response.headers, **post_outcome.headers_dict()},
+        )
+        return
     safe_err = sanitize_log_text(exc.response.message, extra_code=exc.response.code)
-    log_fn(
-        f"json_resident_error status={exc.status} code={exc.response.code} err={safe_err!r}"
-    )
+    log_fn(f"json_resident_error status={exc.status} code={exc.response.code} err={safe_err!r}")
     lease.record_failure(exc)
     send_json_with_headers(handler, exc.status, exc.response.body, exc.response.headers)
 
@@ -220,10 +281,8 @@ def maybe_raise_sse_precommit_refusal(
     live_sent: int,
     log_fn: Callable[[str], None] | None = None,
 ) -> None:
-    """Бросает RouteRefusal для pre-commit ResidentTurnError в SSE; иначе возвращает None."""
-    if isinstance(exc, ResidentTurnError) and is_precommit(
-        handler, live_sent=live_sent
-    ):
+    """Поднимает отказ для смены маршрута только до фазы RESERVED."""
+    if isinstance(exc, ResidentTurnError) and is_precommit(handler, live_sent=live_sent):
         if log_fn is None:
             handler_log = getattr(handler, "log_message", None)
             if callable(handler_log):
