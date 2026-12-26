@@ -12,7 +12,7 @@ budgets:
   split_reserve_next_hop_s: 5.25 # [wired]
   split_reserve_terminal_s: 1.25 # [wired]
   retry_after_jitter_pct: 0.20 # [wired]
-  disconnect_poll_s: 0.25 # [reserved: no runtime consumer yet]
+  disconnect_poll_s: 0.25 # [wired]
 
 queue_classes: # [wired] при m2_queue_enabled
   A:
