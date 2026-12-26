@@ -1888,7 +1888,7 @@ def _parse_data_url(url: str) -> tuple:
 @_inline_attachments.wrap_collector(lambda: FLEET, os.environ, IMAGE_EXTENSIONS)
 def _collect_images(request: dict, model: dict, effort: str) -> list:
     """Проверить изображения запроса (C-08); [] — изображений нет."""
-    from core.delivery_methods import effective_formats
+    from core.delivery_methods import effective_formats, probe_formats
     parts = _collect_image_parts(request.get("messages"))
     if not parts:
         return []
@@ -1904,8 +1904,7 @@ def _collect_images(request: dict, model: dict, effort: str) -> list:
     max_images = int(limits.get("max_images") or 0)
     max_image_bytes = int(limits.get("max_image_bytes") or 0)
     max_total = int(limits.get("max_total_image_bytes") or 0)
-    probe_types = limits.get("max_types") if status == "probe" and not model["images"].get("proof") else ()
-    allowed = effective_formats(model, FLEET) or [str(t).lower() for t in (probe_types or ())]
+    allowed = effective_formats(model, FLEET) or probe_formats(model, FLEET)
     images = []
     total = 0
     for role, item in parts:

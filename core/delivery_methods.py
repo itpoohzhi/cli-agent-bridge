@@ -146,6 +146,24 @@ def effective_formats(
     return frozenset(global_types) & frozenset(_string_list(proof.get("formats")))
 
 
+def probe_formats(
+    model: Mapping[str, object],
+    fleet: Mapping[str, object],
+    kind: str = "image",
+) -> frozenset[str]:
+    """Ограничивает пробу без proof общими форматами каталога и метода доставки."""
+    images = _as_mapping(model.get("images"))
+    if images.get("status") != "probe" or images.get("proof"):
+        return frozenset()
+    method = images.get("method")
+    record = DELIVERY_METHODS.get(method) if isinstance(method, str) else None
+    if record is None or (kind == "document" and not record.supports_documents):
+        return frozenset()
+    limits_key = "document_limits" if kind == "document" else "image_limits"
+    global_types = _string_list(_as_mapping(fleet.get(limits_key)).get("types"))
+    return frozenset(global_types) & frozenset(record.default_formats)
+
+
 def get_active_attachment_set() -> AttachmentSet | None:
     """Возвращает набор вложений текущего потока или корутины."""
     return _ACTIVE_SET.get()
