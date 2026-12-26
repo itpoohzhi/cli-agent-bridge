@@ -51,11 +51,11 @@ def _has_marker(data: bytes, settings: AttachmentSettings) -> bool:
     # LibreOffice embeds a subset font. Decode the fixture's single-byte TJ glyphs via ToUnicode.
     remaining = settings.max_pdf_objstm_bytes
     glyphs, cmap = bytearray(), dict[int, str]()
-    for entries, raw in attachment_pdf._sections(data, attachment_pdf.PdfScan(settings.max_pdf_pages)):
-        stream = attachment_pdf._inflate(raw, remaining) if entries.get(b"/Filter") == b"/FlateDecode" else bytes(raw)
-        remaining -= len(stream)
-        if b"CAB71" in stream:
-            return True
+    for _, entries, raw in attachment_pdf._sections(data, attachment_pdf.PdfScan(settings.max_pdf_pages), attachment_pdf.XrefState(), set()):
+        stream, remaining = (attachment_pdf.decode_stream(entries, raw, remaining) if entries.get(b"/Filter") == b"/FlateDecode"
+                             else (bytes(raw), remaining - len(raw)))
+        if remaining < 0 or b"CAB71" in stream:
+            return remaining >= 0
         if b"beginbfchar" in stream:
             cmap.update((int(k, 16), chr(int(v, 16))) for k, v in re.findall(rb"<(..)>\s+<(.{4})>", stream))
         for run in re.findall(rb"\[([^]]+)\]\s*TJ", stream):
@@ -134,7 +134,6 @@ def _endpoint(url: str) -> str:
 @dataclass(frozen=True, slots=True)
 class WireMessage:
     content: str
-
 @dataclass(frozen=True, slots=True)
 class WireRequestBody:
     model: str
@@ -145,7 +144,6 @@ class WireRequestBody:
         content = [{"type": "text", "text": self.message.content}, self.part.wire()]
         extra = {"reasoning_effort": self.effort} if self.effort is not None else {}
         return {"model": self.model, "messages": [{"role": "user", "content": content}], "stream": False, **extra}
-
 @dataclass(frozen=True, slots=True)
 class WireChoice:
     message: WireMessage
@@ -159,7 +157,7 @@ class WireServerIdentity:
     binary_sha256: frozenset[str]
     effort: frozenset[str]
     git_head_sha: frozenset[str]
-
+    body_model: str | None = None
 @dataclass(frozen=True, slots=True)
 class WireResponse:
     status: int
@@ -182,8 +180,8 @@ def _http_request(request: ProbeRequest, part: ProbePart) -> http.Request:
 
 def _identity(request: ProbeRequest, proof: WireServerIdentity, binary: str) -> bool:
     git_ok = not proof.git_head_sha or (UNKNOWN not in proof.git_head_sha and proof.git_head_sha == {resolve_git_head_sha(REPO_ROOT)})
-    return all((git_ok, proof.model == {request.model}, proof.backend == {"claude-p"}, proof.binary_sha256 == {binary},
-                request.effort is None or proof.effort == {request.effort}))
+    return all((git_ok, request.expect_reject or proof.body_model == request.model, proof.model == {request.model},
+                proof.backend == {"claude-p"}, proof.binary_sha256 == {binary}, request.effort is None or proof.effort == {request.effort}))
 
 def _judge(request: ProbeRequest, response: WireResponse) -> ProbeResponse:
     status = response.status
@@ -222,17 +220,19 @@ def _choice(value: object) -> WireChoice:
     return WireChoice(WireMessage(_string(message["content"])))
 
 def _response(status: int, headers: Mapping[str, object], doc: Mapping[str, object]) -> WireResponse:
+    if status == 200 and "model" not in doc:
+        raise ValueError("missing body model")
     metadata = _object(doc.get("metadata", {}))
+    def optional(source: Mapping[str, object], key: str = "request_id") -> str | None:
+        return _string(source[key]) if key in source else None
     def values(field: str) -> frozenset[str]:
         key = "x-bridge-" + field.replace("_", "-")
         return frozenset(_string(src[k]) for src, k in ((doc, field), (metadata, field), (headers, key)) if k in src)
     proof = WireServerIdentity(values("model"), values("backend"), values("binary_sha256"),
-                               values("effort") | values("reasoning_effort"), values("git_head_sha"))
+                               values("effort") | values("reasoning_effort"), values("git_head_sha"), optional(doc, "model"))
     choices = doc.get("choices", [])
     if not isinstance(choices, list) or ("choices" in doc) == ("error" in doc) or bool(choices) != ("choices" in doc):
         raise ValueError("invalid response")
-    def optional(source: Mapping[str, object], key: str = "request_id") -> str | None:
-        return _string(source[key]) if key in source else None
     failure = _object(doc.get("error", {}))
     for key in ("message", "type"):
         optional(failure, key)
