@@ -1,10 +1,11 @@
 """Полная запись кадра в stdin резидента: чанки, дедлайн, отмена и признак частичной записи.
 
 Поток обязан быть небуферизованным (`bufsize=0`): при реальном fd запись идёт через `os.write`.
-`WritePolicy.enabled` здесь не читается: выбор прежнего пути записи принадлежит вызывающему.
+`write_frame` выбирает режим записи, `write_all` всегда применяет дедлайн.
 """
 from __future__ import annotations
 
+import logging
 import os
 import selectors
 import threading
@@ -12,13 +13,28 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Protocol, cast
+from typing import IO, Any, Protocol, cast
 
-from core.attachment_contract import ATTACHMENT_ERROR_STATUS, WritePolicy
+from core.attachment_contract import ATTACHMENT_ERROR_STATUS, WritePolicy, settings_from_mapping, write_policy_from_settings
+
+from .process_reaper import terminate_process_group
+
+logger = logging.getLogger(__name__)
 
 __all__ = (
     "StdioFullWriteError", "StdioWriteCancelled", "StdioWriteTimeout", "WriteResult", "write_all",
+    "StdioIoError", "StdioWriteError", "poisoned_kill_grace_s", "write_with_cleanup", "write_frame",
 )
+
+
+class StdioIoError(Exception):
+    """Base error raised by resident-process I/O operations."""
+
+
+class StdioWriteError(StdioIoError):
+    """Raised when data cannot be written to process stdin."""
+    partial_written: bool = False
+    poisoned: bool = False
 
 
 class StdioFullWriteError(OSError):
@@ -59,7 +75,7 @@ class WriteResult:
 class _Sink(Protocol):
     """Минимальный контракт потока без файлового дескриптора."""
 
-    def write(self, data: bytes, /) -> int | None:
+    def write(self, data: memoryview, /) -> int | None:
         """Принимает байты и возвращает их число; None означает отсутствие прогресса."""
         ...
 
@@ -132,7 +148,7 @@ def _write_sink(sink: _Sink, view: memoryview, run: _WriteRun) -> None:
     """Дописывает кадр через `.write()`, продолжая после коротких записей."""
     while run.offset < len(view):
         run.checkpoint()
-        chunk = bytes(run.next_chunk(view))
+        chunk = run.next_chunk(view)
         written = sink.write(chunk) or 0
         run.advance(written, len(chunk))
         run.checkpoint()
@@ -171,19 +187,22 @@ def _write_fd(fd: int, view: memoryview, run: _WriteRun) -> None:
 def write_all(
     stream: object, data: bytes, policy: WritePolicy,
     cancel_event: threading.Event | None = None,
-    *, clock: Callable[[], float] | None = None,
+    *, clock: Callable[[], float] | None = None, allow_no_fd: bool = False,
 ) -> int:
     """Записывает `data` целиком и возвращает число байтов.
 
     Любая `OSError` получает атрибут `partial_written`: при True процесс уже видел часть
     кадра, и владелец слота обязан выставить `poisoned_generation`.
+    `allow_no_fd` разрешён только для тестовых потоков без блокирующей записи.
     """
+    fd = _real_fd(stream)
+    if fd is None and not allow_no_fd:
+        raise StdioFullWriteError("stream has no real file descriptor for bounded write", partial_written=False)
     if not data:
         return 0
     if policy.chunk_bytes <= 0:
         raise ValueError("chunk_bytes должен быть больше нуля")
     run = _WriteRun(policy, cancel_event, clock or time.monotonic)
-    fd = _real_fd(stream)
     try:
         with memoryview(data) as view:
             if fd is None:
@@ -194,3 +213,63 @@ def write_all(
         setattr(error, "partial_written", run.result(failed=True).partial_before_error)
         raise
     return run.result().bytes_written
+
+
+def write_frame(
+    stdin: IO[bytes] | None, data: bytes, frame_max_bytes: int,
+    policy: WritePolicy | None, cancel_event: threading.Event | None,
+) -> None:
+    """Записывает кадр и сообщает владельцу, можно ли переиспользовать поколение."""
+    if stdin is None:
+        raise StdioWriteError("process stdin is unavailable")
+    policy = policy or write_policy_from_settings(settings_from_mapping(None, os.environ))
+    try:
+        if policy.enabled:
+            _ = write_all(stdin, data, policy, cancel_event)
+        else:
+            if len(data) > min(frame_max_bytes, policy.chunk_bytes):
+                raise StdioWriteError("frame exceeds safe legacy stdin write limit")
+            written = stdin.write(data)
+            if written != len(data):
+                raise StdioFullWriteError("short legacy stdin write", partial_written=bool(written))
+            stdin.flush()
+    except (OSError, ValueError) as exc:
+        partial = bool(getattr(exc, "partial_written", False))
+        error = StdioWriteError("failed to write to process stdin")
+        error.partial_written = partial
+        error.poisoned = partial or not isinstance(exc, StdioFullWriteError)
+        raise error from exc
+
+
+def poisoned_kill_grace_s() -> float:
+    """Единый таймаут остановки слота при повреждении кадра или сбое отвязки MCP."""
+    return settings_from_mapping(None, os.environ).poisoned_kill_grace_s
+
+
+def write_with_cleanup(handle: Any, payload: bytes, **options: threading.Event | None) -> None:
+    """При ошибке записи исключает повторное использование повреждённого слота."""
+    try:
+        handle.write(payload, **options)
+    except Exception:
+        if getattr(handle, "_poisoned", False):
+            _terminate_poisoned(handle)
+        raise
+
+
+def _terminate_poisoned(handle: Any) -> None:
+    """Гасит повреждённый слот до release, сохраняя исходную ошибку записи."""
+    grace_s = poisoned_kill_grace_s()
+    try:
+        _ = handle.terminate_gracefully(grace_s=grace_s)
+        return
+    except Exception as term_err:
+        logger.warning("resident_poisoned_terminate_failed: %s", type(term_err).__name__)
+    try:
+        if not terminate_process_group(handle.proc, handle._pgid, handle._start_time, cancel_grace_s=0.0, already_dead=False):
+            logger.warning("resident_poisoned_group_still_alive")
+    except Exception as group_err:
+        logger.warning("resident_poisoned_group_terminate_failed: %s", type(group_err).__name__)
+    try:
+        _ = handle.proc.wait(timeout=grace_s)
+    except Exception as wait_err:
+        logger.warning("resident_poisoned_wait_failed: %s", type(wait_err).__name__)

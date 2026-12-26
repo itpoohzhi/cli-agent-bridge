@@ -11,13 +11,14 @@ import time
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import BinaryIO, Final
+from typing import Any, BinaryIO, Final
 
-from core.attachment_contract import WritePolicy, settings_from_mapping, write_policy_from_settings
+from core.attachment_contract import WritePolicy
 from core.child_registry import finalize_group_close, register_child
 from core.proc_groups import spawn_registered
 
-from .full_write import StdioFullWriteError, write_all
+from .full_write import StdioIoError as StdioIoError, StdioWriteError as StdioWriteError
+from .full_write import poisoned_kill_grace_s as poisoned_kill_grace_s, write_frame, write_with_cleanup
 from .process_reaper import get_pgid_rss_bytes, get_process_start_time, terminate_process_group
 
 DEFAULT_FRAME_MAX_BYTES: Final[int] = 4_194_304
@@ -26,24 +27,19 @@ DEFAULT_STDERR_RING_BYTES: Final[int] = 65_536
 _STDERR_RING_MAX_BYTES: Final[int] = DEFAULT_STDERR_RING_BYTES
 _READ_CHUNK_BYTES: Final[int] = 8192
 _LIMIT_SPECS: Final[tuple[tuple[str, tuple[str, ...], int], ...]] = (
-    ("frame_max_bytes", ("BRIDGE_STDIO_FRAME_MAX_BYTES", "BRIDGE_STDIO_MAX_TURN_OUTPUT_BYTES"),
-     DEFAULT_FRAME_MAX_BYTES),
+    (
+        "frame_max_bytes",
+        ("BRIDGE_STDIO_FRAME_MAX_BYTES", "BRIDGE_STDIO_MAX_TURN_OUTPUT_BYTES"),
+        DEFAULT_FRAME_MAX_BYTES,
+    ),
     ("stdout_queue_bytes", ("BRIDGE_STDIO_STDOUT_QUEUE_BYTES",), DEFAULT_STDOUT_QUEUE_BYTES),
     ("stderr_ring_bytes", ("BRIDGE_STDIO_STDERR_RING_BYTES",), DEFAULT_STDERR_RING_BYTES),
 )
 _LIMIT_KEYS: Final[frozenset[str]] = frozenset(spec[0] for spec in _LIMIT_SPECS)
-_OVERFLOW_ERRORS: Final[frozenset[str]] = frozenset({"output_limit_exceeded", "stdout_queue_limit_exceeded"})
+_OVERFLOW_ERRORS: Final[frozenset[str]] = frozenset(
+    {"output_limit_exceeded", "stdout_queue_limit_exceeded"}
+)
 LINE, TIMEOUT, EOF = "line", "timeout", "eof"
-
-
-class StdioIoError(Exception):
-    """Base error raised by resident-process I/O operations."""
-
-
-class StdioWriteError(StdioIoError):
-    """Raised when data cannot be written to process stdin."""
-    partial_written: bool = False
-    poisoned: bool = False
 
 
 class StdioProcessTerminated(StdioIoError):
@@ -141,8 +137,12 @@ class ResidentProcessHandle:
 
     @classmethod
     def spawn(
-        cls, argv: list[str], cwd: str, env: Mapping[str, str] | None = None,
-        max_output_bytes: int | None = None, **limits: int,
+        cls,
+        argv: list[str],
+        cwd: str,
+        env: Mapping[str, str] | None = None,
+        max_output_bytes: int | None = None,
+        **limits: int,
     ) -> ResidentProcessHandle:
         """Start a subprocess and daemon readers for stdout queue and stderr ring."""
         proc = spawn_registered(
@@ -157,9 +157,13 @@ class ResidentProcessHandle:
             raise StdioIoError("process output pipes were not created")
         handle = cls(proc, max_output_bytes=max_output_bytes, **limits)
         register_child(proc.pid, proc.pid, argv[0], handle._start_time)  # переживает SIGKILL хаба
-        for target, stream, suffix in ((handle._read_stdout, stdout, "out"), (handle._read_stderr, stderr, "err")):
+        for target, stream, suffix in (
+            (handle._read_stdout, stdout, "out"),
+            (handle._read_stderr, stderr, "err"),
+        ):
             thread = threading.Thread(
-                target=target, args=(stream,), daemon=True, name=f"stdio-reader-{proc.pid}-{suffix}",
+                target=target, args=(stream,), daemon=True,
+                name=f"stdio-reader-{proc.pid}-{suffix}",
             )
             handle._reader_threads.append(thread)
             thread.start()
@@ -174,21 +178,12 @@ class ResidentProcessHandle:
     def write(
         self, data: bytes, *, policy: WritePolicy | None = None, cancel_event: threading.Event | None = None
     ) -> None:
-        """Write the whole frame; a torn or broken stdin marks the handle poisoned."""
-        if (stdin := self.proc.stdin) is None:
-            raise StdioWriteError("process stdin is unavailable")
         try:
-            if not (policy := policy or write_policy_from_settings(settings_from_mapping(None, os.environ))).enabled:
-                _ = stdin.write(data)
-                stdin.flush()
-            else:
-                _ = write_all(stdin, data, policy, cancel_event)
-        except (OSError, ValueError) as exc:
-            partial = bool(getattr(exc, "partial_written", False))
-            self._poisoned |= partial or not isinstance(exc, StdioFullWriteError)
-            error = StdioWriteError("failed to write to process stdin")
-            error.partial_written, error.poisoned = partial, self._poisoned
-            raise error from exc
+            write_frame(self.proc.stdin, data, self._frame_max_bytes, policy, cancel_event)
+        except StdioWriteError as exc:
+            self._poisoned |= exc.poisoned
+            exc.poisoned = self._poisoned
+            raise
 
     def read_line(self, timeout_s: float | None = None) -> TaggedLine | None:
         """Return the next active-generation line; None on timeout or EOF (legacy)."""
@@ -375,3 +370,8 @@ class ResidentProcessHandle:
                 raise
         finally:
             self._queue.put(None)
+
+
+def write_turn_input(handle: Any, payload: bytes, cancel_event: threading.Event | None) -> None:
+    options = {"cancel_event": cancel_event} if isinstance(handle, ResidentProcessHandle) else {}
+    write_with_cleanup(handle, payload, **options)
