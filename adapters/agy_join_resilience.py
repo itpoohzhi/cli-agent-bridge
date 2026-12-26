@@ -119,6 +119,13 @@ class QuarantineRegistry:
         if ids:
             self._entries = [e for e in self._entries if id(e) not in ids]
             self._orphans = [e for e in self._orphans if id(e) not in ids]
+    def _complete_reader(self, reader: ReapableReader) -> None:
+        with self._lock:
+            matched = self._unique_locked(lambda e: e.reader is reader)
+            self._drop_ids_locked({id(e) for e in matched})
+        for e in matched:
+            e.done.set()
+            _ = e.guard.try_close()
     def register_late(self, readers: Sequence[ReapableReader], guard: DeferredHomeGuard) -> None:
         with self._lock:
             for r in readers:
@@ -172,16 +179,18 @@ class QuarantineRegistry:
         return False
     def reap_bounded(self, reader: ReapableReader, *, wait_s: float, max_watchers: int) -> bool:
         reader.interrupt_active_conn()
-        if reader.finalize_exited():
-            with self._lock:
-                matched = self._unique_locked(lambda e: e.reader is reader)
-                self._drop_ids_locked({id(e) for e in matched})
-            for e in matched:
-                e.done.set()
-                _ = e.guard.try_close()
+        if not reader.is_reader_alive():
+            reader.join_blocking()
+            _ = reader.finalize_exited()
+            self._complete_reader(reader)
             return True
         entry, claimed = self._claim_slot(reader, max_watchers)
         if entry is None:
+            if max_watchers <= 0 and wait_s > 0.0:
+                reader.join_blocking()
+                finalized = reader.finalize_exited()
+                self._complete_reader(reader)
+                return finalized
             return False
         if not claimed:
             if wait_s > 0.0:
@@ -202,7 +211,11 @@ class QuarantineRegistry:
             _ = self.sweep_orphans()
     def reap_fallback(self, readers: Sequence[ReapableReader], guard: DeferredHomeGuard, *, max_watchers: int) -> None:
         for reader in readers:
-            _ = self.reap_bounded(reader, wait_s=0.0, max_watchers=max_watchers)
+            reap_fn = getattr(reader, "reap", None)
+            if callable(reap_fn):
+                _ = reap_fn()
+            else:
+                _ = self.reap_bounded(reader, wait_s=0.0, max_watchers=max_watchers)
         _ = guard.try_close()
         _ = self.sweep_orphans()
     def await_cid_release(self, cid: str, *, timeout_s: float) -> bool:

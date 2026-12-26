@@ -15,13 +15,20 @@ from threading import Lock, Thread
 
 from adapters import agy_cid_binding as binding
 from adapters.agy_config import AgyConfigSnapshot
+from adapters.agy_join_resilience import (
+    DEFAULT_QUARANTINE_REGISTRY,
+    JoinDisposition,
+    classify_unjoined_reader,
+    handoff_late_readers,
+)
 from adapters.agy_late_reaper import DEFAULT_LATE_REAPER
 from adapters.agy_reasoning_runner import (
     AgyReasoningRunner,
     evaluate_sqlite_reasoning_policy,
 )
-from adapters.agy_sqlite_ro import SqliteReadHooks, SqliteReadStatus
-from adapters.agy_sqlite_ro import read_sqlite_max_idx
+from adapters.agy_sqlite_ro import (
+    SqliteReadHooks, SqliteReadStatus, read_sqlite_max_idx,
+)
 from adapters.agy_turn_resume import AgyLaunch, ResumeAttempt
 from adapters.agy_turn_stream import AgyTurnStream, TurnStreamOptions
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
@@ -30,6 +37,10 @@ from core.backend_adapter import BackendProtocolError, StreamSink, TurnContext
 from core.stdio_resident.disconnect_guard import raise_client_disconnected
 
 _log = logging.getLogger(__name__)
+
+
+def _sweep_orphans() -> None:
+    _ = DEFAULT_QUARANTINE_REGISTRY.sweep_orphans()
 
 
 def _eligible_dir(ctx: TurnContext, launch: AgyLaunch) -> Path | None:
@@ -41,25 +52,19 @@ def _eligible_dir(ctx: TurnContext, launch: AgyLaunch) -> Path | None:
     return binding.resolve_conversations_dir(iso.env, is_zero_canon=iso.is_zero_canon)
 
 
-def _read_anchor(
-    cid: str,
-    directory: Path | None,
-    config_path: Path | None = None,
-    hooks: SqliteReadHooks = SqliteReadHooks(),
-    deadline_s: float | None = None,
-) -> int | None:
+def _read_anchor(cid: str, directory: Path | None, config_path: Path | None = None,
+                 hooks: SqliteReadHooks = SqliteReadHooks(),
+                 deadline_s: float | None = None) -> int | None:
     if not directory or not cid:
         return None
     policy = evaluate_sqlite_reasoning_policy(config_path=config_path)
-    # The standalone two-argument API has no turn configuration.
     standalone = config_path is None and deadline_s is None
     if not policy.enabled and not (
         standalone and policy.reason == "json_missing" and policy.env_permits
     ):
         return None
-    result = read_sqlite_max_idx(
-        directory / f"{cid}.db", conv_dir=directory, hooks=hooks, deadline_s=deadline_s
-    )
+    result = read_sqlite_max_idx(directory / f"{cid}.db", conv_dir=directory,
+                                 hooks=hooks, deadline_s=deadline_s)
     if result.status is SqliteReadStatus.OK and result.max_idx is not None:
         return result.max_idx + 1
     return None
@@ -68,26 +73,24 @@ def _read_anchor(
 def _preexisting(directory: Path, cid: str, spawn_wall_ns: int | None) -> bool:
     try:
         info = os.lstat(directory / f"{cid}.db")
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
+    except OSError as exc:
+        return not isinstance(exc, FileNotFoundError)
     birth = getattr(info, "st_birthtime_ns", None)
     if not isinstance(birth, int):
         bt = getattr(info, "st_birthtime", None)
-        if not isinstance(bt, (float, int)):
+        if not isinstance(bt, float | int):
             return True
-        # Round conservatively across the float timestamp's precision loss.
         birth = int(bt * 1_000_000_000) - 1024
     return spawn_wall_ns is None or birth <= spawn_wall_ns
 
 
 class TurnRunner(AgyReasoningRunner):
-    """Stop before the stream can wait on a stalled writer's lock."""
-
     timed_out = False
     _is_cancelled: Callable[[], bool] | None = None
+    _disposition: JoinDisposition = JoinDisposition.OPEN
 
+    def _client_cancelled(self) -> bool:
+        return self._is_cancelled is not None and self._is_cancelled()
     def _final_drain(self, thread: Thread | None) -> None:
         cfg = self._config
         deadline = time.monotonic() + cfg.join_timeout_s
@@ -96,46 +99,66 @@ class TurnRunner(AgyReasoningRunner):
         super()._final_drain(thread)
         remaining = max(0.0, deadline - time.monotonic())
         self._config = replace(cfg, join_timeout_s=remaining)
-
     def _stop(self, allow_final_drain: bool) -> None:
         if self.timed_out or self.metrics().joined:
             return
         cfg = self._config
         try:
             if super().stop_and_drain(allow_final_drain=allow_final_drain):
+                self._disposition = JoinDisposition.JOINED
                 return
         finally:
             self._config = cfg
+        disp = classify_unjoined_reader(
+            sink_in_flight=self.sink_in_flight, cancelled=self._client_cancelled()
+        )
+        self._disposition = disp
+        if allow_final_drain and disp is JoinDisposition.DEFERRED_READER:
+            self.interrupt_active_conn()
+            _log.warning("agy_sqlite_join_deferred budget_s=%s", cfg.join_timeout_s)
+            return
         self.timed_out = True
         self.cancel("join_timeout")
         _log.warning("agy_sqlite_join_timeout budget_s=%s", cfg.join_timeout_s)
-
+    def _stop_result(self, allow_final_drain: bool) -> bool:
+        if self._client_cancelled():
+            raise_client_disconnected()
+        if self.timed_out and allow_final_drain:
+            raise BackendProtocolError("agy_sqlite_join_timeout")
+        deferred = self._disposition is JoinDisposition.DEFERRED_READER
+        return not (self.timed_out or deferred)
     def stop_and_drain(self, *, allow_final_drain: bool = True) -> bool:
-        self._stop(allow_final_drain)
-        if not self.timed_out:
-            return True
-        if not allow_final_drain:
-            if self._is_cancelled is not None and self._is_cancelled():
-                raise_client_disconnected()
-            return False
-        raise BackendProtocolError("agy_sqlite_join_timeout")
-
-    def join(self, late: list[TurnRunner]) -> None:
-        self._stop(False)
         if self.timed_out:
+            return self._stop_result(allow_final_drain)
+        deferred = self._disposition is JoinDisposition.DEFERRED_READER
+        if not allow_final_drain and deferred:
+            if self._client_cancelled():
+                raise_client_disconnected()
+            return not self.is_reader_alive() and self.finalize_exited()
+        if allow_final_drain and self._client_cancelled():
+            self._stop(False)
+            raise_client_disconnected()
+        self._stop(allow_final_drain)
+        return self._stop_result(allow_final_drain)
+    def join(self, late: list[TurnRunner]) -> None:
+        if self._disposition is not JoinDisposition.DEFERRED_READER:
+            self._stop(False)
+        elif not self.is_reader_alive():
+            _ = self.finalize_exited()
+        if not self.is_finalized:
             late.append(self)
-
     def reap(self) -> None:
-        if self._thread is not None:
-            self._thread.join()
-        super().stop_and_drain(allow_final_drain=False)
+        _ = DEFAULT_QUARANTINE_REGISTRY.reap_bounded(
+            self, wait_s=self._config.idle_poll_s,
+            max_watchers=DEFAULT_LATE_REAPER._max_pending,
+        )
 
 
 def _hooks(runner: AgyReasoningRunner, ctx: TurnContext) -> SqliteReadHooks:
-    def cancelled() -> bool:
-        return runner._read_cancelled() or binding.is_cancelled(ctx)
-
-    return SqliteReadHooks(is_cancelled=cancelled, register_conn=runner._register)
+    return SqliteReadHooks(
+        is_cancelled=lambda: runner._read_cancelled() or binding.is_cancelled(ctx),
+        register_conn=runner._register,
+    )
 
 
 @contextmanager
@@ -148,21 +171,16 @@ def turn_resources() -> Iterator[tuple[ExitStack, list[TurnRunner]]]:
         finally:
             if late:
                 moved = home.pop_all()
-                if not DEFAULT_LATE_REAPER.submit(late, moved.close):
-                    for reader in late:
-                        reader.reap()
-                    moved.close()
+                _ = handoff_late_readers(
+                    late, moved.close, submit=DEFAULT_LATE_REAPER.submit,
+                    max_watchers=DEFAULT_LATE_REAPER._max_pending,
+                )
 
 
 class _Delivery:
-    def __init__(
-        self,
-        attempt: ResumeAttempt,
-        snap: AgyConfigSnapshot,
-        writer: StreamSink | None,
-        directory: Path | None,
-        driver: AgyStreamJsonDriver | None = None,
-    ) -> None:
+    def __init__(self, attempt: ResumeAttempt, snap: AgyConfigSnapshot,
+                 writer: StreamSink | None, directory: Path | None,
+                 driver: AgyStreamJsonDriver | None = None) -> None:
         self.attempt, self.snap, self.directory = attempt, snap, directory
         self.driver = driver or AgyStreamJsonDriver(snap.resident)
         self.lock, self.deadline = Lock(), float("-inf")
@@ -175,13 +193,10 @@ class _Delivery:
         path = getattr(snap, "dynamic_config_path", None)
         self.policy = partial(evaluate_sqlite_reasoning_policy, config_path=path)
         options = TurnStreamOptions(
-            sqlite_lane=directory is not None,
-            mark_emitted=attempt.mark_emitted,
-            extend_deadline=self.extend,
-            policy_eval=self.policy,
+            sqlite_lane=directory is not None, mark_emitted=attempt.mark_emitted,
+            extend_deadline=self.extend, policy_eval=self.policy,
         )
         self.stream = AgyTurnStream(attempt.ctx, writer, options=options)
-
     def begin(self, clock: Callable[[], float]) -> None:
         with self.lock:
             if self.deadline == float("-inf"):
@@ -191,21 +206,17 @@ class _Delivery:
                 return
             else:
                 start = clock()
-            # Start stdout's first-event window once, keeping the original safety cap.
             self._stdout_started = self.spawn_wall_ns is not None
             self.deadline = min(self.safety, start + self.snap.first_token_timeout_s)
-
     def extend(self, deadline: float) -> None:
         with self.lock:
             if self.idle:
                 deadline = max(self.deadline, deadline)
             self.idle, self.deadline = True, min(self.safety, deadline)
-
     def wait_timeout(self) -> float:
         with self.lock:
             delay = self.deadline - self.clock()
             if self.runner and not self.idle:
-                # A first SQLite delta can shorten the window during select.
                 delay = min(delay, self.snap.ext_idle_timeout_s)
         ctx = self.attempt.ctx
         if self.runner and (ctx.cancel_event is not None or ctx.client_gone):
@@ -215,49 +226,38 @@ class _Delivery:
         if delay <= 0:
             raise BackendProtocolError("agy_stream_timeout")
         return delay
-
     def fsm_config(self) -> FsmConfig:
-        return FsmConfig(
-            idle_timeout_s=self.snap.ext_idle_timeout_s,
-            safety_cap_deadline_s=self.safety,
-        )
-
+        return FsmConfig(idle_timeout_s=self.snap.ext_idle_timeout_s,
+                         safety_cap_deadline_s=self.safety)
     def _request(self, cid: str, anchor: int | None) -> binding.BindRequest:
         directory = self.directory
         assert directory is not None
-        resumed = self.attempt.is_resume
-        provenance = binding.CidProvenance
-        source = (
-            provenance.PRE_SPAWN_RESUME if resumed else provenance.NATIVE_CONTROL_FRAME
-        )
+        resumed, src = self.attempt.is_resume, binding.CidProvenance
         return binding.BindRequest(
-            uuid.uuid4().hex,
-            cid,
-            source,
-            directory,
-            is_resumed=resumed,
-            watermark=max(0, anchor or 0),
+            uuid.uuid4().hex, cid,
+            src.PRE_SPAWN_RESUME if resumed else src.NATIVE_CONTROL_FRAME, directory,
+            is_resumed=resumed, watermark=max(0, anchor or 0),
             preexisting_db_exists=not resumed
             and _preexisting(directory, cid, self.spawn_wall_ns),
         )
-
     def _arm(self, runner: AgyReasoningRunner, cid: str, floor: int | None) -> bool:
         self.begin(self.clock)
         if isinstance(runner, TurnRunner):
             runner._is_cancelled = partial(binding.is_cancelled, self.attempt.ctx)
+            runner._on_thread_exit = _sweep_orphans
+            _ = DEFAULT_QUARANTINE_REGISTRY.await_cid_release(
+                cid, timeout_s=runner._config.join_timeout_s
+            )
         if not runner.arm(self._request(cid, floor)):
             return False
         self.cid = cid
-        if not self.attempt.is_resume:
-            return True
-        # arm invokes attempt.note_post_ack_anchor under the provider's CID lease.
-        anchor = self.attempt.anchor_idx
-        if anchor is None:
-            return self._advance("resume_anchor_failed", 1)
-        runner.begin_ack()
-        runner.complete_ack(1, anchor)
+        if self.attempt.is_resume:
+            anchor = self.attempt.anchor_idx
+            if anchor is None:
+                return self._advance("resume_anchor_failed", 1)
+            runner.begin_ack()
+            runner.complete_ack(1, anchor)
         return True
-
     def bind(self, cid: str, anchor: int | None, synthetic: int) -> None:
         runner = self.runner
         if not runner or not self.directory:
@@ -272,28 +272,22 @@ class _Delivery:
         self.stream.attach_runner(runner)
         if not self.attempt.is_resume:
             runner.start()
-
     def _advance(self, reason: str, generation: int) -> bool:
         runner = self.runner
         assert runner is not None
-        # Reuse the FSM barrier to advance a reserved CID before polling.
         if generation == 1:
             runner.begin_ack()
-        hooks = _hooks(runner, self.attempt.ctx)
-        # SQLite uses the system monotonic clock even with an injected clock.
         deadline = time.monotonic() + (self.deadline - self.clock())
-        anchor = _read_anchor(
-            self.cid, self.directory, self.snap.dynamic_config_path, hooks, deadline
-        )
+        anchor = _read_anchor(self.cid, self.directory, self.snap.dynamic_config_path,
+                              _hooks(runner, self.attempt.ctx), deadline)
         if anchor is None or anchor < 0 or (self.post_ack_done and anchor == 0):
             self.cid, self.attempt.anchor_idx = "", None
             runner.cancel(reason)
-            runner.stop_and_drain(allow_final_drain=False)
+            _ = runner.stop_and_drain(allow_final_drain=False)
             return False
         self.attempt.note_post_ack_anchor(anchor)
         runner.complete_ack(generation, anchor)
         return True
-
     def post_ack(self) -> None:
         self.post_ack_done = True
         if self.runner and self.cid and self._advance("ack_anchor_failed", 2):
