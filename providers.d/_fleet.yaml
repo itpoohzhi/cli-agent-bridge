@@ -109,7 +109,20 @@ image_limits:
   max_image_bytes: 20971520
   max_total_image_bytes: 20971520
   max_body_bytes: 67108864
-  types: [image/png]
+  types: [image/png, image/jpeg, image/gif, image/webp]
+  # Форматы, обязательные в proof модели: защищает пруфы codex/muse, доказанные только на PNG.
+  required_proof_types: [image/png]
+  # Лимиты вложений; kill-switch флаги здесь не задаются и остаются выключенными.
+  max_documents: 4
+  max_document_bytes: 20971520
+  max_total_attachment_bytes: 41943040
+  max_pdf_pages: 100
+  office_timeout_s: 30.0
+  history_window_turns: 1
+  history_max_bytes: 20971520
+  heavy_max_inflight: 2
+  office_max_inflight: 1
+  max_total_slots: 4
 admission:
   max_http_connections: 128
   max_inflight_body_bytes: 536870912
