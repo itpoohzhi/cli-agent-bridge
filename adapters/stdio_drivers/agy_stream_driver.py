@@ -101,7 +101,6 @@ class ResidentAgyPool:
         with self._lock:
             while self._reaping_count > 0 and (rem := deadline - time.monotonic()) > 0.0:
                 self._reap_cond.wait(timeout=rem)
-
     def abort_turn(self, key: ResidentAffinityKey, epoch: int) -> bool:
         with self._lock:
             slot = self._slots.get(key.canonical_key())
@@ -112,7 +111,6 @@ class ResidentAgyPool:
                 return False
         self._finish_teardown(slot)
         return True
-
     def _claim_teardown(self, slot: _Slot) -> bool:
         if slot.teardown_started:
             return False
@@ -142,7 +140,6 @@ class ResidentAgyPool:
             with self._lock:
                 self._reaping_count = max(0, self._reaping_count - int(dead))
                 self._reap_cond.notify_all()
-
     def _owns_slot(self, slot: _Slot, epoch: int) -> bool:
         with self._lock:
             return self._slots.get(slot.key.canonical_key()) is slot and slot.epoch == epoch and not slot.retired
@@ -164,17 +161,18 @@ class ResidentAgyPool:
         except OSError:
             self._home_store.remove_slot_home(home_dir)
             return None
+        except RuntimeError:
+            self._reaping_count += 1
+            return None
         now, self._epoch_seq = self._deps.clock(), self._epoch_seq + 1
         st, _ = transition_slot(SlotState.STARTING, SlotEvent.READY, self._epoch_seq, self._epoch_seq)
         st, _ = transition_slot(st, SlotEvent.ACQUIRE, self._epoch_seq, self._epoch_seq)
         return _Slot(key, gen, self._epoch_seq, st, transport, home_dir, now, now, ctx.cwd, _env_digest(ctx.fwd_env))
-
     def _is_expired(self, slot: _Slot, now: float) -> bool:
         return slot.retired or not slot.transport.alive() or bool(self._policy.evaluate_eviction(turns=slot.turns, age_s=now - slot.created_at, idle_s=now - slot.last_used_at, rss_mb=slot.transport.rss_mb()))
 
     def _sweep_expired(self, now: float, skip_key: str) -> list[_Slot]:
         return [s for sk, s in list(self._slots.items()) if sk != skip_key and s.state is not SlotState.BUSY and self._is_expired(s, now) and self._claim_teardown(s)]
-
     def _try_reuse_or_evict(self, ctx: TurnContext, slot_key: str, now: float) -> tuple[_Slot | None, list[_Slot], int]:
         victims = self._sweep_expired(now, slot_key)
         slot = self._slots.get(slot_key)
@@ -226,8 +224,10 @@ class ResidentAgyPool:
                 slot.private_cid = cid
             if chunk is not None:
                 acc.usage, acc.err = merge_usage(chunk, acc.usage), (chunk.error or acc.err)
-                if not emit_chunk(sink, chunk, acc):
-                    acc.err = "client_disconnected"
+                def fenced_sink(kind: str, text: str) -> bool:
+                    return False if (sink is None or not self._owns_slot(slot, epoch)) else sink(kind, text)
+                if not emit_chunk(None if sink is None else fenced_sink, chunk, acc):
+                    acc.err = "client_disconnected" if self._owns_slot(slot, epoch) else "aborted_or_evicted"
                     return False
         if self._driver.is_terminal(line, chunk):
             acc.done = True

@@ -114,7 +114,8 @@ class SubprocessWorkerTransport:
                 if pipe is not None:
                     os.set_blocking(pipe.fileno(), False)
         except BaseException:
-            _ = self.terminate_group(1.0)
+            if not self.terminate_group(1.0):
+                raise RuntimeError(f"worker_init_reap_failed pgid={self._pgid}") from None
             raise
 
     @property
