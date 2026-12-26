@@ -76,6 +76,13 @@ def evaluate_sqlite_reasoning_policy(
     return flags.resolve_sqlite_reasoning_flag(snapshot, veto, snapshot_corrupt=bad)
 
 
+def _rows_within_budget(
+    seen: tuple[ro.SqliteStepRow, ...], max_bytes: int
+) -> list[ro.SqliteStepRow]:
+    used = accumulate(0 if r.blob_oversized else r.raw_byte_len for r in seen)
+    return [r for r, total in zip(seen, used) if total <= max_bytes]
+
+
 class AgyReasoningRunner:
     """Serve one turn. After start() only the worker polls and delivers.
 
@@ -206,8 +213,7 @@ class AgyReasoningRunner:
         busy, cfg = status is kinds.BUSY, self._config
         error = status in (kinds.ERROR, kinds.INCOMPATIBLE, kinds.UNSAFE_PATH)
         self._failures = 0 if status is kinds.OK else self._failures + busy + error
-        used = accumulate(0 if r.blob_oversized else r.raw_byte_len for r in seen)
-        rows = [r for r, total in zip(seen, used) if total <= cfg.max_tick_blobs_bytes]
+        rows = _rows_within_budget(seen, cfg.max_tick_blobs_bytes)
         self._counts.update(polls=1, busy_count=busy, error_count=error)
         self._counts.update(rows_read=len(rows))
         # Finals may still grow, so re-read them until they hide newer steps.

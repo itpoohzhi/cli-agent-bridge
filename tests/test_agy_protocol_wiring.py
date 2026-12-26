@@ -35,13 +35,32 @@ def _call_name(call: ast.Call) -> str:
     return func.id
 
 
+def _import_aliases(nodes: list[ast.AST]) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    for node in nodes:
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.asname:
+                    aliases[alias.asname] = alias.name
+    return aliases
+
+
+def _function_bodies(nodes: list[ast.AST], name: str) -> list[ast.FunctionDef]:
+    return [n for n in nodes if isinstance(n, ast.FunctionDef) and n.name == name]
+
+
+def _function_calls(bodies: list[ast.FunctionDef]) -> list[ast.Call]:
+    calls: list[ast.Call] = []
+    for body in bodies:
+        calls.extend(n for n in ast.walk(body) if isinstance(n, ast.Call))
+    return calls
+
+
 def _called_names(path: str, function: str) -> set[str]:
     """Имена, вызванные внутри функции, с раскрытием as-импортов."""
     nodes = list(ast.walk(ast.parse((ROOT / path).read_text(encoding="utf-8"))))
-    aliases = [a for n in nodes if isinstance(n, ast.ImportFrom) for a in n.names]
-    real = {a.asname: a.name for a in aliases if a.asname}
-    bodies = [n for n in nodes if isinstance(n, ast.FunctionDef) and n.name == function]
-    calls = [n for b in bodies for n in ast.walk(b) if isinstance(n, ast.Call)]
+    real = _import_aliases(nodes)
+    calls = _function_calls(_function_bodies(nodes, function))
     return {real.get(name, name) for name in map(_call_name, calls)}
 
 
