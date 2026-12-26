@@ -3,44 +3,38 @@
 from __future__ import annotations
 
 import re
-import sys
 import zlib
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from core.attachment_contract import AttachmentError, AttachmentSettings, make_attachment_error
+from core.attachment_contract import AttachmentSettings, make_attachment_error
+from core.attachment_pdf_lex import (
+    END,
+    HEADER,
+    SEP,
+    WS,
+    Entries,
+    ObjRef,
+    Offsets,
+    PdfScan,
+    Value,
+    _invalid,
+    _uint,
+    has_overlap,
+    read_control,
+    read_value,
+    skip,
+)
 
 __all__ = ("PdfInfo", "estimate_pdf_tokens", "inspect_pdf_bytes")
 
 _EOF_WINDOW = 4096
-_PAGE = re.compile(rb"/Type\s*/Page(?![A-Za-z])")
-_NAME_END = rb"(?=[\x00\s()<>\[\]{}/%]|\Z)"
-_FORBIDDEN = re.compile(
-    rb"/(?:Encrypt|JavaScript|JS|Launch|GoToR|GoToE|OpenAction|AA|SubmitForm|ImportData|"
-    rb"RichMediaExecute|Rendition|Sound|Movie|Named)" + _NAME_END
-)
-_URI = re.compile(rb"/URI" + _NAME_END)
-_HEADER = rb"(?<!\S)(\d+)\s+(\d+)\s+obj" + _NAME_END
-_INTEGER = re.compile(_HEADER + rb"\s+(\d+)\s+endobj" + _NAME_END)
-_SPECIAL = re.compile(
-    rb"%[^\r\n]*|\(|#[0-9a-fA-F]{2}|(?<=[>\s])(?:endobj\b|xref\b|stream[ \t]*(?:\r\n?|\n))|" + _HEADER
-)
-_PAREN = re.compile(rb"\\[\s\S]|[()]")
-_BOUNDARY = re.compile(rb"\b(?:endobj|startxref)\b")
-_END_STREAM = re.compile(rb"(?:\r\n?|\n)?endstream\s+endobj" + _NAME_END)
-_OVERLAP = re.compile(rb"\bendstream\s+endobj\b|\bstartxref\b|(?<!\S)\d+\s+\d+\s+obj\b")
-_TOKEN = re.compile(
-    rb"<<|>>|\[\]|\[|\]|\(\)|<[\da-fA-F\s]*>|(\d+\s+\d+)\s+(R|obj)" + _NAME_END
-    + rb"|/?[^\s()<>\[\]/%]+|[^\s]"
-)
-_SUBSECTION = re.compile(rb"\s+(\d+)\s+(\d+)")
-_TRAILER = re.compile(rb"\s+trailer\b")
-_ENTRY = re.compile(rb"\s+(\d{10})\s+(\d{5})\s+([nf])\b")
-_Offsets = set[tuple[int, bytes]]
-_Stack = list[tuple[bytes, list[bytes], bool]]
-_Lengths = dict[bytes, tuple[int, bytes] | None]
-_Actions = tuple[set[bytes], set[bytes]]  # Ссылки на действия и объекты с недопустимым /S.
-_Entries = dict[bytes, bytes]
+_STREAM = re.compile(rb"stream[\x00\t\x0c ]*+(?:\r\n?|\n)")
+_END_STREAM = re.compile(rb"endstream" + SEP + rb"(endobj" + END + rb")?")
+_END_OBJ = re.compile(rb"endobj" + END)
+_INDEX_TOKEN = re.compile(b"[^" + WS + b"]++")
+_Lengths = dict[ObjRef, bytes | None]
+_Pending = list[tuple[int, int, Entries]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,161 +52,100 @@ def estimate_pdf_tokens(page_count: int, settings: AttachmentSettings) -> int:
     return settings.pdf_base_tokens + max(page_count, 1) * settings.pdf_tokens_per_page
 
 
-def _invalid(message: str) -> AttachmentError:
-    return make_attachment_error("attachment_invalid_structure", message)
+def _boundary(data: bytes, start: int, limit: int) -> int | None:
+    """Поиск без повторного просмотра содержимого комментариев."""
+    for candidate in _END_STREAM.finditer(data, start, limit):
+        if candidate[1]:
+            return candidate.end()
+    return None
 
 
-def _literal_end(data: bytes, start: int) -> int:
-    """Пропускает строку со вложенными и экранированными скобками."""
-    depth = 1
-    for token in _PAREN.finditer(data, start):
-        if token[0] == b"(":
-            depth += 1
-        elif token[0] == b")":
-            depth -= 1
-            if not depth:
-                if _BOUNDARY.search(data, start, token.start()):
-                    raise _invalid("Строка пересекает границу объекта PDF")
-                return token.end()
-    raise _invalid("Незакрытая строка PDF")
-
-
-def _uint(value: bytes) -> int:
-    if not value.isdigit():
-        raise _invalid("Некорректная длина потока или запись xref PDF")
-    digits = value.lstrip(b"0") or b"0"
-    if len(digits) > len(str(sys.maxsize)):
-        raise _invalid("Слишком большое число в заголовке потока или xref PDF")
-    return int(digits)
-
-
-def _xref(data: bytes, pos: int, required: _Offsets) -> int:
-    """Сверка с видимыми заголовками отложена до конца файла (линеаризация)."""
-    while section := _SUBSECTION.match(data, pos):
-        pos = section.end()
-        first = _uint(section[1])
-        for number in range(first, first + _uint(section[2])):
-            entry = _ENTRY.match(data, pos)
-            if not entry:
-                raise _invalid("Некорректная запись xref PDF")
-            pos = entry.end()
-            if entry[3] == b"n":
-                ref = b"%d %d" % (number, int(entry[2]))
-                required.add((int(entry[1]), ref))
-    if not _TRAILER.match(data, pos):
-        raise _invalid("Некорректная таблица xref PDF")
-    return pos
-
-
-def _dictionary(items: list[bytes], action: bool, ref: bytes, actions: _Actions) -> _Entries:
-    entries = dict(zip(items[::2], items[1::2]))
-    if len(entries) * 2 != len(items) or not all(key.startswith(b"/") for key in entries):
-        raise _invalid("Неполный словарь потока или повторный ключ PDF")
-    if entries.get(b"/S") not in (None, b"/URI", b"/GoTo"):
-        if action or entries.get(b"/Type") == b"/Action":
-            raise _invalid("Недопустимое действие PDF")
-        actions[1].add(ref)
-    return entries
-
-
-def _close(stack: _Stack, token: bytes, ref: bytes, actions: _Actions) -> tuple[bytes, _Entries]:
-    if not stack:
-        raise _invalid("Лишняя скобка PDF")
-    opening, items, action = stack.pop()
-    if (opening == b"<<") != (token == b">>"):
-        raise _invalid("Несогласованные скобки PDF")
-    if opening == b"[":
-        return (b"[/FlateDecode]" if items == [b"/FlateDecode"] else b"[]"), {}
-    return b"<<>>", _dictionary(items, action, ref if not stack else b"", actions)
-
-
-def _top_level_dict_entries(header: bytes, actions: _Actions) -> _Entries:
-    """Сворачивает вложенные значения, оставляя ключи только текущего словаря."""
-    stack: _Stack = []
-    entries: _Entries = {}
-    ref = b""
-    for match in _TOKEN.finditer(header):
-        token = match[0]
-        if match[2] == b"obj":
-            ref = b" ".join(match[1].split())
-        elif match[2] == b"R":
-            target = b" ".join(match[1].split())
-            if _action_context(stack):
-                actions[0].add(target)
-            token = target + b" R"
-        elif token in (b"<<", b"["):
-            stack.append((token, [], _action_context(stack)))
-            continue
-        elif token in (b">>", b"]"):
-            token, entries = _close(stack, token, ref, actions)
-        if stack:
-            stack[-1][1].append(token)
-    if stack:
-        raise _invalid("Незакрытый словарь потока или объекта PDF")
-    return entries if header.rstrip().endswith(b">>") else {}
-
-
-def _action_context(stack: _Stack) -> bool:
-    if not stack:
-        return False
-    opening, items, action = stack[-1]
-    return action if opening == b"[" else len(items) % 2 == 1 and items[-1] in (b"/A", b"/Next")
-
-
-def _stream(
-    data: bytes, start: int, length: bytes, lengths: _Lengths, required: _Offsets
-) -> tuple[memoryview, int]:
-    if length.endswith(b" R"):
-        ref = length[:-2]
-        if (candidate := lengths.get(ref)) is None:
-            raise _invalid("Не найдена длина потока PDF")
-        offset, length = candidate
-        required.add((offset, ref))
-    size = _uint(length)
-    if size > len(data) - start:
+def _stream(data: bytes, start: int, length: bytes) -> tuple[memoryview, int]:
+    stop = start + _uint(length)
+    if stop > len(data):
         raise _invalid("Длина потока выходит за границу PDF")
-    end = _END_STREAM.match(data, start + size)
-    if not end or _OVERLAP.search(data, start, start + size):
+    pos = stop
+    if data.startswith(b"\r", pos):
+        pos += 1
+    if data.startswith(b"\n", pos):
+        pos += 1
+    end = _END_STREAM.match(data, pos)
+    if (
+        not end
+        or not end[1]
+        or has_overlap(data, start, stop)
+        or _boundary(data, start, stop)
+    ):
         raise _invalid("Некорректная граница потока PDF")
-    return memoryview(data)[start : start + size], end.end()
+    return memoryview(data)[start:stop], end.end()
 
 
-def _sections(data: bytes, actions: _Actions, lengths: _Lengths) -> Iterator[tuple[bytes, _Entries, memoryview | None]]:
-    """Длина из предварительного прохода действительна только для видимого объекта."""
-    visible: _Offsets = set()
-    required: _Offsets = set()
-    syntax = bytearray()
-    pos = 0
-    while match := _SPECIAL.search(data, pos):
-        syntax.extend(data[pos : match.start()])
-        pos = match.end()
-        token = match[0]
-        if match[1]:
-            visible.add((match.start(), match[1] + b" " + match[2]))
-            syntax.extend(token)
-        elif token == b"xref":
-            pos = _xref(data, pos, required)
-        elif token.startswith(b"%"):
-            syntax.extend(b" ")
-        elif token == b"(":
-            pos = _literal_end(data, pos)
-            syntax.extend(b"()")
-        elif token.startswith(b"#"):
-            value = bytes.fromhex(token[1:].decode("ascii"))
-            syntax.extend(value if value.isalpha() else token)
+def _read_stream(
+    data: bytes, pos: int, entries: Entries, pending: _Pending
+) -> tuple[memoryview | None, int]:
+    if not (stream := _STREAM.match(data, pos)):
+        raise _invalid("Некорректный заголовок потока PDF")
+    start = stream.end()
+    length = entries.get(b"/Length", b"")
+    if isinstance(length, bytes):
+        return _stream(data, start, length)
+    # Предварительная граница нужна лишь для поиска следующих объектов.
+    # До проверки точной длины данные потока не выдаются.
+    boundary = _boundary(data, start, len(data))
+    if boundary is None:
+        raise _invalid("Не найден конец потока PDF")
+    pending.append((start, boundary, entries))
+    return None, boundary
+
+
+def _record_length(lengths: _Lengths, ref: ObjRef, value: Entries | Value) -> None:
+    if ref in lengths or not isinstance(value, bytes) or not value.isdigit():
+        lengths[ref] = None
+    else:
+        lengths[ref] = value
+
+
+def _resolve_streams(
+    data: bytes, pending: _Pending, lengths: _Lengths
+) -> Iterator[tuple[Entries, memoryview]]:
+    for start, expected, entries in pending:
+        ref = entries[b"/Length"]
+        if not isinstance(ref, tuple) or (length := lengths.get(ref)) is None:
+            raise _invalid("Не найдена однозначная длина потока PDF")
+        raw, pos = _stream(data, start, length)
+        if pos != expected:
+            raise _invalid("Неоднозначная граница потока PDF")
+        yield entries, raw
+
+
+def _sections(data: bytes, scan: PdfScan) -> Iterator[tuple[Entries, memoryview]]:
+    """Косвенные длины сверяются только с разобранными объектами, включая будущие."""
+    visible: Offsets = set()
+    required: Offsets = set()
+    lengths: _Lengths = {}
+    pending: _Pending = []
+    pos = skip(data, 0)
+    while pos < len(data):
+        if not (header := HEADER.match(data, pos)):
+            pos = skip(data, read_control(data, pos, required, scan))
+            continue
+        ref = (_uint(header[1]), _uint(header[2]))
+        visible.add((pos, ref))
+        value, pos = read_value(data, header.end(), ref, scan)
+        pos = skip(data, pos)
+        _record_length(lengths, ref, value)
+        if end := _END_OBJ.match(data, pos):
+            pos = end.end()
+        elif isinstance(value, dict):
+            raw, pos = _read_stream(data, pos, value, pending)
+            if raw is not None:
+                yield value, raw
         else:
-            header = bytes(syntax).replace(b"\0", b" ")
-            syntax.clear()
-            entries = _top_level_dict_entries(header, actions)
-            raw = None
-            if token != b"endobj":
-                raw, pos = _stream(data, pos, entries.get(b"/Length", b""), lengths, required)
-            yield header, entries, raw
+            raise _invalid("Некорректный заголовок потока или объекта PDF")
+        pos = skip(data, pos)
     if not required <= visible:
         raise _invalid("Ссылка вне границ объекта PDF")
-    syntax.extend(data[pos:])
-    tail = bytes(syntax).replace(b"\0", b" ")
-    yield tail, _top_level_dict_entries(tail, actions), None
+    yield from _resolve_streams(data, pending, lengths)
 
 
 def _inflate(raw: memoryview, remaining: int) -> bytes:
@@ -225,43 +158,70 @@ def _inflate(raw: memoryview, remaining: int) -> bytes:
     except (zlib.error, OverflowError) as error:
         raise _invalid("Повреждённый FlateDecode в PDF") from error
     if len(payload) > remaining:
-        raise make_attachment_error("attachment_zip_bomb", "Превышен лимит распаковки ObjStm")
+        raise make_attachment_error(
+            "attachment_zip_bomb", "Превышен лимит распаковки ObjStm"
+        )
     if not decoder.eof or decoder.unused_data.strip():
         raise _invalid("Неполный поток ObjStm или лишние данные")
     return payload
 
 
-def _packed(payload: bytes, entries: _Entries, actions: _Actions) -> Iterator[bytes]:
-    """Восстанавливает номера объектов для косвенных ссылок /A и /Next."""
-    first = _uint(entries.get(b"/First", b"0"))
-    index = payload[:first].split() or [b"0", b"0"]
-    if len(index) % 2 or not all(item.isdigit() for item in index):
-        raise _invalid("Некорректный индекс ObjStm")
-    end = len(payload)
-    while index:
-        start = first + _uint(index.pop())
-        number = index.pop()
-        if start >= end:
+def _index_pairs(payload: bytes, first: int, n: int) -> Iterator[tuple[int, int]]:
+    tokens = _INDEX_TOKEN.finditer(payload, 0, first)
+    for _ in range(n):
+        number = next(tokens, None)
+        offset = next(tokens, None)
+        if not number or not offset:
+            raise _invalid("Неполный индекс ObjStm")
+        yield _uint(number[0]), _uint(offset[0])
+    if next(tokens, None):
+        raise _invalid("Лишние данные в индексе ObjStm")
+
+
+def _index(payload: bytes, entries: Entries) -> dict[int, int]:
+    n = _uint(entries.get(b"/N", b""))
+    first = _uint(entries.get(b"/First", b""))
+    if first > len(payload) or (n == 0 and payload.strip(WS)):
+        raise _invalid("Некорректный заголовок ObjStm")
+    offsets: dict[int, int] = {}
+    previous = -1
+    for num, off in _index_pairs(payload, first, n):
+        if num in offsets or not previous < off < len(payload) - first:
             raise _invalid("Некорректная граница объекта ObjStm")
-        for obj, _, nested in _sections(number + b" 0 obj\n" + payload[start:end], actions, {}):
-            if nested is not None:
-                raise _invalid("Вложенный поток в ObjStm")
-            yield obj
+        if not offsets and off != 0:
+            raise _invalid("Пропуск в начале ObjStm")
+        offsets[num] = first + off
+        previous = off
+    return offsets
+
+
+def _packed(payload: bytes, entries: Entries, scan: PdfScan) -> None:
+    """Проверяет весь индекс до разбора первого объекта."""
+    offsets = _index(payload, entries)
+    end = len(payload)
+    for number, start in reversed(offsets.items()):
+        body = payload[start:end]
+        _, pos = read_value(body, 0, (number, 0), scan)
+        if skip(body, pos) != len(body):
+            raise _invalid("Лишние данные или вложенный поток в ObjStm")
         end = start
-    if end != first:
-        raise _invalid("Неполный индекс ObjStm")
 
 
-def _objects(data: bytes, remaining: int) -> Iterator[bytes]:
-    """Отдаёт обычные и упакованные объекты, расходуя единый бюджет FlateDecode."""
-    actions: _Actions = (set(), set())
-    lengths: _Lengths = {}
-    for match in _INTEGER.finditer(data):
-        ref = match[1] + b" " + match[2]
-        lengths[ref] = None if ref in lengths else (match.start(), match[3])
-    for syntax, entries, raw in _sections(data, actions, lengths):
-        yield syntax
-        if raw is None or entries.get(b"/Type") != b"/ObjStm":
+def _is_object_stream(entries: Entries) -> bool:
+    kind = entries.get(b"/Type")
+    if kind is not None and (not isinstance(kind, bytes) or not kind.startswith(b"/")):
+        raise _invalid("Косвенный или некорректный тип потока PDF")
+    if kind == b"/XRef":
+        raise _invalid("Неподдерживаемый поток xref PDF")
+    return kind == b"/ObjStm" or {b"/N", b"/First"} <= entries.keys()
+
+
+def _objects(data: bytes, settings: AttachmentSettings) -> PdfScan:
+    """Проверяет обычные и упакованные объекты с общим бюджетом FlateDecode."""
+    scan = PdfScan(settings.max_pdf_pages)
+    remaining = settings.max_pdf_objstm_bytes
+    for entries, raw in _sections(data, scan):
+        if not _is_object_stream(entries):
             continue
         if entries.keys() & {b"/DecodeParms", b"/DP"}:
             raise _invalid("Недопустимые параметры ObjStm")
@@ -272,9 +232,9 @@ def _objects(data: bytes, remaining: int) -> Iterator[bytes]:
             raise _invalid("Неподдерживаемый фильтр ObjStm")
         else:
             payload = bytes(raw)
-        yield from _packed(payload, entries, actions)
-    if not actions[0].isdisjoint(actions[1]):
-        raise _invalid("Недопустимое косвенное действие PDF")
+        _packed(payload, entries, scan)
+    scan.check_actions()
+    return scan
 
 
 def inspect_pdf_bytes(data: bytes, settings: AttachmentSettings) -> PdfInfo:
@@ -282,19 +242,15 @@ def inspect_pdf_bytes(data: bytes, settings: AttachmentSettings) -> PdfInfo:
     if not data.startswith(b"%PDF-") or b"%%EOF" not in data[-_EOF_WINDOW:]:
         raise _invalid("Отсутствует заголовок или конец PDF")
     if len(data) > settings.max_document_bytes:
-        raise make_attachment_error("attachment_payload_too_large", "Превышен размер PDF")
-    pages = 0
-    hyperlinks = False
-    for obj in _objects(data, settings.max_pdf_objstm_bytes):
-        if _FORBIDDEN.search(obj):
-            raise _invalid("Шифрование или активное действие в PDF")
-        hyperlinks = hyperlinks or bool(_URI.search(obj))
-        for _ in _PAGE.finditer(obj):
-            pages += 1
-            if pages > settings.max_pdf_pages:
-                raise make_attachment_error(
-                    "attachment_payload_too_large", "Слишком много страниц PDF"
-                )
-    if not pages:
+        raise make_attachment_error(
+            "attachment_payload_too_large", "Превышен размер PDF"
+        )
+    scan = _objects(data, settings)
+    if not scan.pages:
         raise _invalid("Не найдены страницы PDF")
-    return PdfInfo(len(data), pages, estimate_pdf_tokens(pages, settings), hyperlinks)
+    return PdfInfo(
+        len(data),
+        scan.pages,
+        estimate_pdf_tokens(scan.pages, settings),
+        scan.hyperlinks,
+    )
