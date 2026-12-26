@@ -1,19 +1,34 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import os
 import sqlite3
+import sys
 from contextlib import closing
 from dataclasses import is_dataclass
 from pathlib import Path
+from subprocess import Popen
+from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import pytest
 
 from adapters import agy_resume_config_io
-from adapters.agy_sqlite_ro import SqliteReadStatus, read_sqlite_snapshot
+from adapters.agy_config import AgyConfigResolver, AgyConfigSnapshot
+from adapters.agy_runtime import AgyRuntime, _Delivery
+from adapters.agy_sqlite_ro import (
+    SqliteReadHooks,
+    SqliteReadStatus,
+    SqliteSnapshot,
+    read_sqlite_snapshot,
+)
+from adapters.agy_state import AgyAdapterState
 from adapters.agy_turn_resume import ResumeRequest
 from adapters.agy_turn_stream import AgyTurnStream, TurnStreamOptions
-from core.agy_reasoning_fsm import EmitReasoningDelta
+from core import agy_reasoning_proto
+from core.agy_reasoning_fsm import EmitReasoningDelta, ExtendSlidingWindow
 from core.agy_reasoning_proto import ProtoExtractStatus, extract_step_reasoning_text
 from core.backend_adapter import TurnContext
 
@@ -111,3 +126,89 @@ def test_tool_calls_drain_only_when_nonempty() -> None:
         assert activity == ["reasoning_content", "tool_calls"]
 
     assert [entry.function.name for entry in stream.finish().tool_calls] == ["run"]
+
+
+def test_sqlite_cancel_inside_proto_walk_discards_snapshot(tmp_path: Path) -> None:
+    conv = tmp_path.resolve()
+    db = conv / "cid.db"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INT, status INT, step_payload BLOB)"
+        )
+        conn.execute("INSERT INTO steps VALUES (0, 15, 8, ?)", (b"\x08\x01" * 65,))
+
+    def cancelled_in_walk() -> bool:
+        # Outer checks stay False, otherwise they would mask the extractor status.
+        return sys._getframe(1).f_code.co_filename == agy_reasoning_proto.__file__
+
+    hooks = SqliteReadHooks(is_cancelled=cancelled_in_walk)
+    snapshot = read_sqlite_snapshot(db, conv_dir=conv, hooks=hooks)
+    assert snapshot == SqliteSnapshot(SqliteReadStatus.CANCELLED, (), "cancelled")
+
+
+def test_only_useful_chunks_slide_stdout_deadline(tmp_path: Path) -> None:
+    now = [100.0]
+    state = AgyAdapterState("edges", tmp_path / "ns")
+    resolver = AgyConfigResolver(tmp_path, {})
+    runtime = AgyRuntime(state, resolver, clock=lambda: now[0])
+    snap = AgyConfigSnapshot(1, tmp_path / "agy.json", None, first_token_timeout_s=10)
+    request = ResumeRequest(TurnContext("m", "e", "p"), "p", ".", False)
+    delivery = _Delivery(request.attempt("cold", None), snap, None, None)
+    read, write = os.pipe()
+    with io.FileIO(read) as stdout, io.FileIO(write, "w") as feed:
+        process = cast("Popen[bytes]", cast("object", SimpleNamespace(stdout=stdout)))
+        lines = runtime._lines(process, delivery)
+        for useful, line in (
+            (False, "not-json"),
+            (False, '{"type":"step_update","conversation_id":"cid"}'),
+            (True, '{"text":"answer"}'),
+            (True, '{"reasoning":"thought"}'),
+            (True, '{"tool_calls":[{"id":"c","name":"run"}]}'),
+        ):
+            before = delivery.deadline
+            now[0] += 1
+            feed.write(f"{line}\n".encode())
+            assert next(lines) == line
+            if useful:
+                assert delivery.deadline == now[0] + snap.ext_idle_timeout_s
+            elif before == float("-inf"):
+                assert delivery.deadline == now[0] + snap.first_token_timeout_s
+            else:
+                assert delivery.deadline == before
+    runtime.shutdown()
+
+
+def test_sqlite_lane_early_returns_leave_no_output() -> None:
+    activity: list[str] = []
+    log: list[tuple[str, str]] = []
+    ctx = TurnContext("m", "e", "p", on_activity=activity.append)
+    stream = AgyTurnStream(
+        ctx,
+        lambda kind, value: log.append((kind, value)),
+        options=TurnStreamOptions(sqlite_lane=True),
+    )
+    with patch.object(stream, "drain_before_content") as drain:
+        stream.delta("content", "")
+        drain.assert_not_called()
+    assert activity == [] and log == []
+
+    stream.delta("reasoning_content", "stdout-drop")
+    assert activity == ["reasoning_content"] and log == []
+    result = stream.finish()
+    assert (result.text, result.reasoning) == ("", "")
+
+
+def test_runner_effects_are_ignored_without_sqlite_lane() -> None:
+    log: list[tuple[str, str]] = []
+    deadlines: list[float] = []
+    options = TurnStreamOptions(sqlite_lane=False, extend_deadline=deadlines.append)
+    stream = AgyTurnStream(
+        TurnContext("m", "e", "p"),
+        lambda kind, value: log.append((kind, value)),
+        options=options,
+    )
+    stream.handle_runner_effects(
+        (EmitReasoningDelta(0, "ignored", 0, True), ExtendSlidingWindow(5.0))
+    )
+    assert log == [] and deadlines == []
+    assert stream.finish().reasoning == ""
