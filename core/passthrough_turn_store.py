@@ -110,16 +110,12 @@ def record_outcome(handler: Any, host: Any, sink: Any, model_id: str, origin: tu
     (transport, error), lease = origin, handler._current_lease()
     sink.status = error.status_code if error is not None else sink.status
     model_id, error_type = _canonical_model_and_err(host, sink, model_id)
-    discard = host._passthrough_discard_reason(sink.status, error_type)
+    discard = host._passthrough_discard_reason(sink.status, error_type) or classify_passthrough_format_error(error_type) or ""
     gone = classify_passthrough_client_gone(sink)
     if gone.is_gone or discard:
         reason = gone.reason if gone.is_gone else discard
         lease.record_discard(reason)
         _release_probe(handler, host, model_id, transport, reason)
-        return
-    discard = classify_passthrough_format_error(error_type) or ""
-    if discard:
-        lease.record_discard(discard)
         return
     _record_lease_result(lease, sink.status, error_type)
     view = quarantine_refusal_view(error, error_type) if error is not None else quarantine_sink_view(sink, error_type)

@@ -125,9 +125,15 @@ def test_exact_bracket_tail_requires_repair_and_resilience(
 ) -> None:
     suffix = " \t" + tail + "\r\n"
     raw = _CALL + suffix
-    assert is_allowed_tail_suffix(suffix) == (True, kind)
-    assert has_allowed_trailing_suffix(raw)
-    assert strip_allowed_trailing_noise(raw) == _CALL
+    assert is_allowed_tail_suffix(suffix) == (False, "disallowed_tail")
+    assert is_allowed_tail_suffix(suffix, allow_bracket_tail=False) == (False, "disallowed_tail")
+    assert is_allowed_tail_suffix(suffix, allow_bracket_tail=True) == (True, kind)
+    assert not has_allowed_trailing_suffix(raw)
+    assert not has_allowed_trailing_suffix(raw, allow_bracket_tail=False)
+    assert has_allowed_trailing_suffix(raw, allow_bracket_tail=True)
+    assert strip_allowed_trailing_noise(raw) is None
+    assert strip_allowed_trailing_noise(raw, allow_bracket_tail=False) is None
+    assert strip_allowed_trailing_noise(raw, allow_bracket_tail=True) == _CALL
     monkeypatch.delenv("BRIDGE_TOOL_RESILIENCE_MODE", raising=False)
     assert loads_tolerant_json(raw, json_repair_enabled=True) == json.loads(_CALL)
     assert recover_trailing_braces(raw) is None
@@ -139,22 +145,33 @@ def test_exact_bracket_tail_requires_repair_and_resilience(
 
 
 @pytest.mark.parametrize("tail", ["]", "]}"])
+@pytest.mark.parametrize("repair", [False, True])
 @pytest.mark.parametrize("body", [
     '{"arguments":{}}', '{"name":" ","arguments":{}}', '{"name":"read"}',
     '{"name":"read","arguments":{"x":1,"x":2}}', _CALL[:-1] + ",}",
     r'{"name":"read","arguments":{"path":"bad\q"}}',
     '{"name":"read","arguments":{"path":"a\nb"}}',
 ])
-def test_bracket_tail_requires_intact_named_envelope(body: str, tail: str) -> None:
+def test_bracket_tail_requires_intact_named_envelope(body: str, tail: str, repair: bool) -> None:
     with pytest.raises(ValueError):
-        loads_tolerant_json(body + tail, json_repair_enabled=True)
+        loads_tolerant_json(body + tail, json_repair_enabled=repair)
 
 
 @pytest.mark.parametrize("tail", ["]]", "] }", "]}}", "]>", "] prose", "],", ",]"])
 def test_bracket_tail_cannot_be_combined(tail: str) -> None:
-    assert not is_allowed_tail_suffix(tail)[0]
+    assert is_allowed_tail_suffix(tail) == (False, "disallowed_tail")
+    assert is_allowed_tail_suffix(tail, allow_bracket_tail=True) == (False, "disallowed_tail")
+    assert strip_allowed_trailing_noise(_CALL + tail) is None
+    assert strip_allowed_trailing_noise(_CALL + tail, allow_bracket_tail=True) is None
     with pytest.raises(ValueError):
         loads_tolerant_json(_CALL + tail, json_repair_enabled=True)
+
+
+def test_bracket_ending_inside_json_object_is_not_trailing_noise() -> None:
+    raw = '{"items":[{}]}'
+    assert has_allowed_trailing_suffix(raw)
+    assert has_allowed_trailing_suffix(raw, allow_bracket_tail=True)
+    assert strip_allowed_trailing_noise(raw, allow_bracket_tail=True) is None
 
 
 @pytest.mark.parametrize("path", ["x", r"bad\q"])

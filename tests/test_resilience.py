@@ -93,27 +93,33 @@ def test_req001_cli_other_errors_are_penalized(
     assert tracker.mock_calls == [call.record_start_failure("m1", state)]
 
 
-@pytest.mark.parametrize(("error_code", "status", "discard"), [
-    ("tool_call_parse_error", 200, "malformed_tool_call"),
-    ("upstream_tool_mode_violation", 200, "unauthorized_tool_call"),
-    ("upstream_repetition_loop", 200, None),
-    ("upstream_response_filter", 200, None),
-    ("bad_gateway", 502, None),
+@pytest.mark.parametrize(("error_code", "status", "client_gone", "discard"), [
+    ("tool_call_parse_error", 200, False, "malformed_tool_call"),
+    ("upstream_tool_mode_violation", 200, False, "unauthorized_tool_call"),
+    ("upstream_repetition_loop", 200, False, None),
+    ("upstream_response_filter", 200, False, None),
+    ("bad_gateway", 502, False, None),
+    ("tool_call_parse_error", 504, False, "turn_timeout_or_stream_incomplete"),
+    ("tool_call_parse_error", 504, True, "client_disconnected"),
 ])
 def test_req001_passthrough_outcomes(
-    monkeypatch: pytest.MonkeyPatch, error_code: str, status: int, discard: str | None
+    monkeypatch: pytest.MonkeyPatch, error_code: str, status: int,
+    client_gone: bool, discard: str | None,
 ) -> None:
-    lease, apply_outcome = Mock(), Mock()
+    lease, apply_outcome, release_probe = Mock(), Mock(), Mock()
     monkeypatch.setattr(passthrough_turn_store, "apply_outcome", apply_outcome)
-    handler = SimpleNamespace(_current_lease=lambda: lease)
-    sink = SimpleNamespace(status=status, error_type=lambda: error_code)
+    monkeypatch.setattr(server, "_PENALTY_TRACKER", SimpleNamespace(release_probe=release_probe))
+    handler = SimpleNamespace(_current_lease=lambda: lease, _trace=SimpleNamespace(request_id="req-1"))
+    sink = SimpleNamespace(status=status, error_type=lambda: error_code, _client_gone_flag=client_gone)
 
     passthrough_turn_store.record_outcome(handler, server, sink, "m1", ("b1", None))
 
     if discard is not None:
         assert lease.mock_calls == [call.record_discard(discard)]
+        release_probe.assert_called_once_with("m1", "b1", "req-1", discard)
         apply_outcome.assert_not_called()
     else:
+        release_probe.assert_not_called()
         assert lease.mock_calls == [call.record_failure()]
 
 

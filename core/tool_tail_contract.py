@@ -95,12 +95,13 @@ def is_allowed_tail_suffix(
     tail: str,
     *,
     max_extra_braces: int = DEFAULT_MAX_EXTRA_BRACES,
+    allow_bracket_tail: bool = False,
 ) -> tuple[bool, str]:
     """Классифицирует точный хвост без внешних пробельных символов JSON."""
     trimmed = tail.strip(_WS)
     if not trimmed:
         return True, "clean"
-    if trimmed in {"]", "]}"}:
+    if allow_bracket_tail and trimmed in {"]", "]}"}:
         return True, "trailing_bracket" if trimmed == "]" else "trailing_bracket_brace"
     if trimmed in {",", "/"}:
         return True, "trailing_comma" if trimmed == "," else "trailing_slash"
@@ -171,12 +172,10 @@ def parse_object_with_allowed_tail(
     tail_ok, tail_kind = is_allowed_tail_suffix(
         body[end:],
         max_extra_braces=max_extra_braces,
+        allow_bracket_tail=allow_bracket_tail,
     )
     if not tail_ok:
         return TailParseResult(False, None, tail_kind, end, tail_kind)
-    # Вызывающие без явного допуска ремонта сохраняют прежнюю грамматику.
-    if not allow_bracket_tail and tail_kind in BRACKET_TAILS:
-        return TailParseResult(False, None, "disallowed_tail", end, "disallowed_tail")
     return TailParseResult(True, cast("dict[str, object]", obj), tail_kind, end, "ok")
 
 
@@ -184,21 +183,26 @@ def strip_allowed_trailing_noise(
     text: str,
     *,
     max_extra_braces: int = DEFAULT_MAX_EXTRA_BRACES,
+    allow_bracket_tail: bool = False,
 ) -> str | None:
     """Возвращает срез `body[:end]` при непустом допустимом хвосте, иначе None."""
     body = text.lstrip(_WS)
-    result = parse_object_with_allowed_tail(body, max_extra_braces=max_extra_braces, allow_bracket_tail=True)
+    result = parse_object_with_allowed_tail(
+        body, max_extra_braces=max_extra_braces, allow_bracket_tail=allow_bracket_tail,
+    )
     if not result.ok or result.tail_kind == "clean":
         return None
     return body[: result.end_pos]
 
 
-def has_allowed_trailing_suffix(prefix: str) -> bool:
-    """Быстрая предварительная проверка окончания без разбора самого объекта."""
+def has_allowed_trailing_suffix(prefix: str, *, allow_bracket_tail: bool = False) -> bool:
+    """Быстрая проверка окончания с разбором в случае неоднозначного `]}`."""
     rest = prefix.rstrip(_WS)
     if not rest:
         return False
-    if rest.endswith("]"):
+    if rest.endswith("]}"):
+        return parse_object_with_allowed_tail(rest, allow_bracket_tail=allow_bracket_tail).ok
+    if allow_bracket_tail and rest.endswith("]"):
         return rest[:-1].rstrip(_WS).endswith("}")
     if rest[-1] in ';",/':
         quote = rest[-1] == '"'
