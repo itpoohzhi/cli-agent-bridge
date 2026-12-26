@@ -18,6 +18,8 @@ from core.route_health_policy import RetryBudgetConfig, normalize_model_route, v
 
 _CONFIG_ENV: Final = "BRIDGE_POOL_FAILOVER_CONFIG"
 _QUEUE_CLASS_NAMES: Final = ("A", "B", "C")
+MAX_QUEUE_CLASS_DEPTH: Final = 1024
+MAX_UNCLAIMED_RELEASE_HISTORY: Final = MAX_QUEUE_CLASS_DEPTH * len(_QUEUE_CLASS_NAMES)
 
 
 class FailoverConfigError(ValueError):
@@ -245,7 +247,7 @@ def _validate_queue_classes(classes: Mapping[str, QueueClassConfig]) -> None:
         location = f"queue_classes.{name}"
         _require(bool(item.models), f"{location}.models must not be empty")
         _require_positive(item, location, "max_depth", "wait_cap_s", "priority")
-        _require(item.max_depth <= 1024, f"{location}.max_depth must be <= 1024")
+        _require(item.max_depth <= MAX_QUEUE_CLASS_DEPTH, f"{location}.max_depth must be <= {MAX_QUEUE_CLASS_DEPTH}")
         _require(item.priority not in priorities, f"{location}.priority must be unique")
         priorities.add(item.priority)
         for model in item.models:

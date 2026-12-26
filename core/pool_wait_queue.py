@@ -10,7 +10,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final, Literal, TypeAlias
 
-from core.failover_config import FailoverConfig, FailoverConfigError, HysteresisConfig
+from core.failover_config import (
+    MAX_UNCLAIMED_RELEASE_HISTORY,
+    FailoverConfig,
+    FailoverConfigError,
+    HysteresisConfig,
+)
 from core.route_health_policy import normalize_model_route
 
 QueueReason: TypeAlias = Literal[
@@ -116,7 +121,7 @@ class PoolWaitQueue:
         self._unclaimed_releases: int = 0
         history_limit = sum(settings.max_depth for settings in self._classes.values())
         self._unclaimed_release_seqs: Final[deque[int]] = deque(
-            maxlen=min(max(1, history_limit), 1024)
+            maxlen=min(max(1, history_limit), MAX_UNCLAIMED_RELEASE_HISTORY)
         )
 
     def classify_model(self, model: str) -> str | None:
@@ -206,11 +211,15 @@ class PoolWaitQueue:
         with self._changed:
             if self._tracker.tripped and settings.priority == self._lowest_priority:
                 return "queue_tripped"
-            if release_marker is not None:
+            # Часы нужны, когда есть метка или кого вычищать. В пустой очереди
+            # без метки истёкший срок отработает ``_await_grant``.
+            if release_marker is not None or self._waiters:
                 now = time.monotonic()
                 if now >= deadline:
                     return "wait_timeout"
-                if self._claim_release_locked(release_marker):
+                # Просроченный ожидающий не занимает глубину и не блокирует метку.
+                self._purge_expired_locked(now)
+                if release_marker is not None and self._claim_release_locked(release_marker):
                     return _Waiter(
                         queue_class, settings.priority, self._sequence, deadline, granted_at=now
                     )
@@ -243,12 +252,15 @@ class PoolWaitQueue:
                 # Срок проверяется при выдаче. Поток может проснуться уже после него.
                 if waiter.granted:
                     return "slot_released"
-                if time.monotonic() >= waiter.deadline:
+                expired = time.monotonic() >= waiter.deadline
+                if expired:
                     self._waiters.discard(waiter)
-                    return "wait_timeout"
             # Вне замка; выданный ушедшему клиенту слот вернёт ``_leave``.
+            # После срока проба финальная: уход клиента важнее ``wait_timeout``.
             if is_disconnected():
                 return "client_disconnected"
+            if expired:
+                return "wait_timeout"
 
     def _leave(self, waiter: _Waiter, *, used: bool) -> None:
         with self._changed:
@@ -257,10 +269,13 @@ class PoolWaitQueue:
             if waiter.granted and not used:
                 _ = self._grant_next_locked()
 
-    def _grant_next_locked(self) -> bool:
-        now = time.monotonic()
+    def _purge_expired_locked(self, now: float) -> None:
         expired = [waiter for waiter in self._waiters if waiter.deadline <= now]
         self._waiters.difference_update(expired)
+
+    def _grant_next_locked(self) -> bool:
+        now = time.monotonic()
+        self._purge_expired_locked(now)
         if not self._waiters:
             self._unclaimed_releases += 1
             self._unclaimed_release_seqs.append(self._unclaimed_releases)
