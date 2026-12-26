@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-# Лексика PDF, разбор одного значения и проверка ссылок действий.
-
 import re
 import sys
 from collections import deque
@@ -39,10 +37,8 @@ _DICT_KEYS = frozenset(
     b"/Type /S /Filter /DecodeParms /DP /Length /N /First /Size /W /Index /Prev "
     b"/XRefStm /Predictor /Columns /Colors /BitsPerComponent".split()
 )
-# Максимум 3 у CAB71 (Impress 26.2.4) и PDF-фикстур. Запас >20 раз,
-# до 64 кадров явного стека без рекурсии, независимо от ширины массивов.
-_MAX_DEPTH = 64
-
+_MAX_DEPTH = 64  # >20x максимальной глубины 3 у CAB71 (Impress 26.2.4) и PDF-фикстур.
+_MAX_DICT_KEYS = 4096  # >340x измеренного max_keys=12 в PDF LibreOffice Impress CAB71.
 ObjRef = tuple[int, int]
 _Context = bytes | ObjRef | None
 
@@ -73,6 +69,7 @@ Entries = dict[bytes, Value]
 @dataclass(slots=True)
 class _Dictionary:
     entries: Entries = field(default_factory=dict)
+    seen: set[bytes] = field(default_factory=set)
     key: bytes | None = None
 
     def add(self, item: Value) -> None:
@@ -80,10 +77,13 @@ class _Dictionary:
             if self.key in _DICT_KEYS:
                 self.entries[self.key] = item
             self.key = None
-        elif isinstance(item, bytes) and item[:1] == b"/" and item not in self.entries:
-            self.key = item
-        else:
+            return
+        if not (isinstance(item, bytes) and item.startswith(b"/")) or item in self.seen:
             raise invalid_pdf("Некорректный или повторный ключ словаря потока PDF")
+        if len(self.seen) >= _MAX_DICT_KEYS:
+            raise invalid_pdf("Слишком много ключей в словаре PDF")
+        self.seen.add(item)
+        self.key = item
 
 
 _Stack = list[tuple[_Dictionary | ArrayState, _Context]]

@@ -201,6 +201,8 @@ def _png_up(entries: Entries, columns: int) -> bool:
 
 def _frames(chunks: Iterator[bytes | memoryview], step: int) -> Iterator[memoryview]:
     """Между блоками сохраняем только хвост незавершённой записи."""
+    if step <= 0:
+        raise invalid_pdf("Некорректная ширина записи xref PDF")
     tail = bytearray()
     for chunk in chunks:
         view = memoryview(chunk)
@@ -259,14 +261,17 @@ def parse_xref_stream(
 ) -> int:
     _targets(entries, state)
     widths = _widths(entries.get(b"/W"))
-    png = _png_up(entries, sum(widths))
+    step = sum(widths)
+    if step <= 0:
+        raise invalid_pdf("Некорректная ширина записи xref PDF")
+    png = _png_up(entries, step)
     compressed = b"/Filter" in entries
     chunks = (
         _inflate(entries, raw, remaining, zlib.DEF_BUF_SIZE)
         if compressed
         else iter((raw,))
     )
-    rows = _rows(chunks, sum(widths), png)
+    rows = _rows(chunks, step, png)
     for section in _ranges(entries):
         for number in section:
             row = next(rows, None)
