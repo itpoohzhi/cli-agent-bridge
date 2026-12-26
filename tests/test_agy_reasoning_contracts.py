@@ -4,6 +4,7 @@ import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -22,6 +23,7 @@ from core import agy_reasoning_flags as flags
 from core import agy_reasoning_fsm as fsm
 from core.agy_reasoning_proto import ProtoExtractStatus as Status
 from core.agy_reasoning_proto import extract_step_reasoning_text
+from core.backend_adapter import TurnContext
 
 
 @pytest.mark.parametrize(
@@ -286,3 +288,12 @@ def test_sqlite_reasoning_env_veto_matches_health(
 def test_empty_config_path_has_no_digest(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(resume, "select_agy_config_path", lambda **_: ("", "none"))
     assert resume.agy_resume_config_sha256() == ""
+
+
+def test_resume_anchor_is_single_use() -> None:
+    provider = Mock(return_value=7)
+    anchor = cid._ResumeAnchor(TurnContext("m", "high", "p"), provider, Mock())
+    assert anchor.read("c1") == 7
+    assert provider.call_count == 1
+    assert anchor.read("c1") is None
+    assert provider.call_count == 1
