@@ -17,7 +17,6 @@ from core.sq_checkpoint import (CheckpointCorruptError, CheckpointEnvelope, Heal
 from core.sq_epoch import EpochOwner
 from core.sq_flush import clamp_checkpoint_saved_at
 from core.sq_health_owner import PairHealthOwner
-from core.sq_mirror_fsm import MirrorSnapshot, apply_mirror_batch
 from core.sq_runtime_effects import RuntimeEffects
 from core.sq_scheduler import ProbeScheduler
 from core.sq_storage import BUNDLE_SUFFIX
@@ -70,7 +69,7 @@ class RuntimeLifecycle:
         self._control, self._restore_lock = RLock(), RLock()
         self._timed_out_bundle_worker: BundleWriter | None = None
         self._pre_stop_epoch: int | None = None
-        self.shutdown_complete = True
+        self.shutdown_complete, self._starting = True, False
         self.last_error: str | None = None
     def cancelled(self) -> bool:
         return self.stop_event.is_set() or (self.drain_event is not None and self.drain_event.is_set())
@@ -88,12 +87,11 @@ class RuntimeLifecycle:
                 return
             if self._timed_out_bundle_worker is not None and _writer_alive(self._timed_out_bundle_worker):
                 raise RuntimeError("sq_previous_worker_still_alive")
-            with effects._lock:  # a writer revoked by stop() is replaced only if it retires clean
+            with effects._lock:
                 bundle = effects._bundle
                 if bundle is not None and bundle.worker.is_revoked:
-                    effects._bundle = bundle = rebind_bundle(bundle, bundle.store)
-                if bundle is not None and runtime._restored and not _writer_alive(bundle):
-                    bundle.worker.start()
+                    guard = getattr(bundle.worker, "_is_owner_active", None)
+                    effects._bundle = rebind_bundle(bundle, bundle.store, is_owner_active=guard)
             with runtime._lock:
                 if runtime._ticking:
                     return
@@ -101,8 +99,17 @@ class RuntimeLifecycle:
                     self._finish(time.time() if now_s is None else now_s)
                 self.stop_event.clear()
                 self._pre_stop_epoch, runtime._stopped = None, False
-            runtime._refresh_wiring()
-            runtime._reload(time.time() if now_s is None else now_s)  # cold restore, no runtime._lock
+            self._starting = True
+            try:
+                runtime._refresh_wiring()
+                runtime._reload(time.time() if now_s is None else now_s)
+            finally:
+                self._starting = False
+            with effects._lock:
+                bundle = effects._bundle
+                if (bundle is not None and runtime._restored and not _writer_alive(bundle)
+                        and not runtime._stopped and not bundle.worker.is_revoked):
+                    bundle.worker.start()
             with runtime._lock:
                 runtime._started = True
             self.shutdown_complete = False
@@ -135,22 +142,25 @@ class RuntimeLifecycle:
             if effects._bundle is not bundle:
                 raise RuntimeError("sq_bundle_rebound_during_restore")
             candidate = self._prepare(saved, high, now)
-            base = MirrorSnapshot({}, {}, {}) if state is None else MirrorSnapshot(
-                state.mirror_entries, {}, state.mirror_tombstones, state.fence_epoch)
-            if apply_mirror_batch(base, candidate.deltas, now, runtime._config.max_pairs)[1].rejected:
-                raise CacheLockError("SQ cache projection rejected")
             plan = prepare_bundle_commit(bundle, state, candidate.envelope, candidate.deltas, now, runtime._config.max_pairs)
+            if not bundle.worker.try_reserve_io():
+                raise RuntimeError("sq_bundle_writer_busy")
         try:
-            commit_bundle_plan(plan)
+            commit_bundle_plan(plan, adopt_projection=False)
         except BundleCommitError as exc:
-            unknown = exc.status is CommitStatus.COMMIT_UNKNOWN
-            effects.last_error = "bundle_commit_unknown" if unknown else "bundle_save_failed"
+            with effects._lock:
+                effects.last_error = "bundle_commit_unknown" if exc.status is CommitStatus.COMMIT_UNKNOWN else "bundle_save_failed"
             raise
+        else:
+            with effects._lock:
+                if effects._bundle is not bundle:
+                    raise RuntimeError("sq_bundle_rebound_during_restore")
+                bundle._seq, bundle._projection = plan.target_seq, plan.projection
+                self._adopt(candidate, now)
+        finally:
+            bundle.worker.release_io()
         with effects._lock:
-            if effects._bundle is not bundle:
-                raise RuntimeError("sq_bundle_rebound_during_restore")
-            self._adopt(candidate, now)
-            if not (runtime._stopped or bundle.worker.is_revoked):
+            if effects._bundle is bundle and not (self._starting or runtime._stopped or bundle.worker.is_revoked):
                 plan.bundle.worker.start()
     def _prepare(self, saved: CheckpointEnvelope | None, high: int, now: float) -> _RestoreCandidate:
         """Reconcile generations and expiry in detached owners; only a probe can recover a pair."""
@@ -262,11 +272,16 @@ class RuntimeLifecycle:
         with self._control:
             deadline = time.monotonic() + runtime._config.ticker_join_timeout_s
             self.stop_event.set()
-            with runtime._lock:
-                self._fence(time.time() if now_s is None else now_s)
-                worker, bundle = self.thread, runtime.effects._bundle
+            bundle = runtime.effects._bundle
             if bundle is not None:
                 bundle.worker.revoke_binding()
+            with runtime._lock:
+                self._fence(time.time() if now_s is None else now_s)
+                worker, current = self.thread, runtime.effects._bundle
+            if current is not None and current is not bundle:
+                bundle = current
+                if not bundle.worker.is_revoked:
+                    bundle.worker.revoke_binding()
             # Never hold runtime state lock while waiting for probe or writer cleanup.
             if worker is not None and worker is not current_thread():
                 worker.join(max(0.0, deadline - time.monotonic()))

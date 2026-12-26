@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 
 from core.sq_bundle_receipt import make_token
 from core.sq_bundle_store import BundleCommitError, BundleState, CommitStatus, HealthBundleStore
+from core.sq_cache_lock import CacheLockError
 from core.sq_cache_projection import CacheProjectionDelta
 from core.sq_checkpoint import CheckpointEnvelope
 from core.sq_mirror_fsm import MirrorSnapshot, apply_mirror_batch
@@ -78,7 +79,9 @@ def prepare_bundle_commit(
 ) -> BundleRestorePlan:
     """Compose the next bundle on top of the stored state without I/O or mutation."""
     base_seq, base = _baseline(bundle, state)
-    projection, _ = apply_mirror_batch(base, deltas, now_s, max_pairs)
+    projection, result = apply_mirror_batch(base, deltas, now_s, max_pairs)
+    if result.rejected:
+        raise CacheLockError("SQ cache projection rejected")
     target_seq = base_seq + 1
     target_state = BundleState(
         bundle.profile, bundle.colour, envelope.epoch, envelope.boot_id, target_seq, envelope,
@@ -87,9 +90,10 @@ def prepare_bundle_commit(
     return BundleRestorePlan(bundle, state, target_seq, target_state, projection)
 
 
-def commit_bundle_plan(plan: BundleRestorePlan) -> None:
-    """Write the plan and advance its writer only after a confirmed commit.
+def commit_bundle_plan(plan: BundleRestorePlan, *, adopt_projection: bool = True) -> None:
+    """Write the plan and optionally advance its writer after a confirmed commit.
 
+    Detached callers adopt the projection under their own lock after this returns.
     Raises BundleCommitError if the bundle was not committed.
     """
     bundle = plan.bundle
@@ -97,8 +101,9 @@ def commit_bundle_plan(plan: BundleRestorePlan) -> None:
     status = bundle.store.save_atomic(plan.target_state)
     if status is not CommitStatus.COMMITTED:
         raise BundleNotCommittedError(status)
-    bundle._seq = plan.target_seq
-    bundle._projection = plan.projection
+    if adopt_projection:
+        bundle._seq = plan.target_seq
+        bundle._projection = plan.projection
 
 
 def retire_bundle_for_rebind(
@@ -153,10 +158,9 @@ def rebind_bundle(
 ) -> BundleWriter | None:
     """Reuse the current writer or replace it after a clean retire; no bundle file I/O."""
     # A new token or owner guard cannot be applied to a live writer, so it forces a retire.
-    refence = (
-        current is not None
-        and (binding_token is not None or is_owner_active is not None)
-        and current.worker.binding_token is not binding_token
+    refence = current is not None and (
+        (binding_token is not None and current.worker.binding_token is not binding_token)
+        or (is_owner_active is not None and getattr(current.worker, "_is_owner_active", None) is not is_owner_active)
     )
     reused, _ = retire_bundle_for_rebind(current, None if refence else store)
     if reused:

@@ -26,7 +26,7 @@ class StorageWorker(StorageQueue[PayloadT]):
         if unknown is None or self._verify_fn is None or not self._idle.is_set() or not self._policy().enabled:
             return self.interval_s
         deadline = unknown.backoff.next_retry_at_s
-        return self.interval_s if deadline is None else min(self.interval_s, max(0.0, deadline - self._clock()))
+        return self.interval_s if deadline is None else min(self.interval_s, max(0.0, deadline - self._mono_clock()))
 
     def _run(self) -> None:
         while not self._stopping.is_set() and not self._revoked:
@@ -69,6 +69,7 @@ class BundleWriter:
     def __init__(
         self, store: HealthBundleStore, *, binding_token: object | None = None,
         recovery_config: RecoveryConfig | None = None, is_owner_active: Callable[[], bool] | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
     ) -> None:
         self.store = store
         directory = store.path.parent
@@ -78,6 +79,7 @@ class BundleWriter:
         )
         self.worker: StorageWorker[BundleState] = StorageWorker(
             self._save, binding_token=binding_token, recovery_config=recovery_config, is_owner_active=is_owner_active,
+            monotonic_clock=monotonic_clock,
             verify_fn=lambda ticket, confirm, chunk: self.store.verify_unknown(ticket, confirm, chunk_bytes=chunk),
         )
         self._projection = MirrorSnapshot({}, {}, {})
