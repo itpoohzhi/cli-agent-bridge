@@ -4,6 +4,17 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
+from core.agy_v2_wire import map_v2_turn_error_outcome as classify_v2_outcome_error
+
+__all__ = (
+    "NEUTRAL_FORMAT_ERROR_KINDS",
+    "PASSTHROUGH_FORMAT_ERROR_CODES",
+    "classify_neutral_format_error",
+    "classify_passthrough_format_error",
+    "classify_v2_outcome_error",
+    "format_discard_reason",
+)
+
 NEUTRAL_FORMAT_ERROR_KINDS: Final[frozenset[str]] = frozenset({
     "malformed_tool_call",
     "unclosed_tool_call",
