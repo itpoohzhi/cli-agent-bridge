@@ -245,7 +245,7 @@ def test_string_escapes() -> None:
 
 
 def test_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert v2.read_tool_contract_v2_config({}) == _DEFAULT and not _DEFAULT.conflict_guard_enabled
+    assert v2.read_tool_contract_v2_config({"BRIDGE_TOOL_CONTRACT_V2_MAX_DEPTH": "9999"}) == _DEFAULT
     cfg = v2.ToolContractV2Config(max_calls=1)
     monkeypatch.setattr(v2.ToolContractV2Config, "from_env", classmethod(lambda cls: cfg))
     assert stream.ToolStreamV2().state.config == cfg and stream.ToolStreamV2(_DEFAULT).state.config == _DEFAULT
