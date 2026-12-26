@@ -265,7 +265,18 @@ def test_helium_tail_oracle_live_snapshot() -> None:
     assert audit["zero_prompt_on_missing"] == 0
 
 
-def test_flag_defaults_off_zero_side_effects() -> None:
+def test_flag_defaults_off_zero_side_effects(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BRIDGE_AGY_USAGE_V2_ENABLED", "1")
+    monkeypatch.setenv("BRIDGE_AGY_TRACE_V2_ENABLED", "1")
+    assert is_agy_usage_v2_enabled() is True
+    assert is_bridge_trace_v2_enabled() is True
     assert is_agy_usage_v2_enabled({}) is False
     assert is_bridge_trace_v2_enabled({}) is False
     assert resolve_agy_egress_proxy({}) == "unknown"
+    key, url = "BRIDGE_AGY_TRACE_LEASE_TTL_S", "http://127.0.0.1:1"
+    monkeypatch.setenv(key, "7")
+    for env, ttl in ((None, 7), ({key: "12"}, 12), ({key: "   "}, 300), ({}, 300)):
+        binder = GatewayTraceBinder(clock_ns=lambda: 0, env=env)
+        assert binder.acquire(f"cid-{ttl}", url).expires_ns == ttl * 1_000_000_000
+    with pytest.raises(LeaseError):
+        GatewayTraceBinder(env={key: "bad"})
