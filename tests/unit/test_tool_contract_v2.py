@@ -156,8 +156,9 @@ def test_direct_frame_boundaries() -> None:
     assert accept_result(()).tool_dispatch_allowed is False
     prefix = b'{"id":"one","name":"t","arguments":{"s":"' + b"\\" * 3 + b'"'
     assert _parse(_frame(prefix + b' </tool_call> "}}')) == _OK
+    assert _parse(_frame(b'{"id":"one","name":"t","arguments":{"s":"\\\\"}}')) == _OK
     assert _parse(_frame(prefix)) == _rejected(_ENVELOPE, "unclosed")
-    for payload in (b"</tool_call>" + _FRAME, b"<tool_callx"):
+    for payload in (b"</tool_call>", b"</tool_call>" + _FRAME, b"<tool_callx"):
         assert _parse(payload) == _rejected(_ENVELOPE, "unexpected_service_tag")
 
 
@@ -171,8 +172,7 @@ def test_name_conflict() -> None:
 
 def test_non_tag_scan_position() -> None:
     s = ToolStreamV2()
-    assert s.feed(_OPEN + b"<x") == ()
-    assert s.phase is ToolStreamPhase.IN_BLOCK and s.state.scan_pos == 2
+    assert s.feed(_OPEN + b"<x") == () and s.phase is ToolStreamPhase.IN_BLOCK and s.state.scan_pos == 2
 
 
 @pytest.mark.parametrize("tail", (b"\xff", b"\xf0\x9f", "\ud800".encode("utf-8", "surrogatepass")))
@@ -253,10 +253,10 @@ def test_epoch_and_cancel() -> None:
 
 
 def test_parser_round_trip_and_rejection() -> None:
-    parser = StrictToolCallParser()
-    assert parser.parse_all(calls_to_markup((_FIRST, _SECOND))) == (_FIRST, _SECOND)
-    for payload in (_frame(_DUP), _FRAME + b" prose", _frame(_BAD_ESCAPE)):
-        assert parser.parse_all(payload.decode()) is None
+    parser, markup = StrictToolCallParser(), calls_to_markup((_FIRST, _SECOND))
+    assert parser.parse_all(markup) == (_FIRST, _SECOND)
+    assert StrictToolCallParser(ToolContractV2Config(max_calls=1)).parse_all(markup) is None
+    assert all(parser.parse_all(p.decode()) is None for p in (_frame(_DUP), _FRAME + b" prose", _frame(_BAD_ESCAPE)))
 
 
 @pytest.mark.parametrize("field_name", ("max_frame_bytes", "max_depth", "max_keys", "max_calls"))
