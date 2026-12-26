@@ -122,9 +122,7 @@ def _response_reusable(response: http.client.HTTPResponse) -> bool:
 @final
 class _RequestRuntime:
     def __init__(self, adapter: Any, exchange: PassthroughRequest, options: RuntimeOptions) -> None:
-        self.adapter = adapter
-        self.delivery = DeliveryState.NOT_SENT
-        self.slot_tracker = SlotTracker()
+        self.adapter, self.delivery, self.slot_tracker = adapter, DeliveryState.NOT_SENT, SlotTracker()
         raw = adapter._with_body_defaults(exchange.raw_body)
         supports_fn = getattr(adapter, "_supports_stream_options", None)
         supports = bool(supports_fn(exchange.path, exchange.request)) if callable(supports_fn) else True
@@ -160,12 +158,12 @@ class _RequestRuntime:
         self.exchange = replace(exchange, path=path, raw_body=raw, window=window)
         self.connection: http.client.HTTPConnection | None = None
         self.response: http.client.HTTPResponse | None = None
+        self.error_content_type: str | None = None
+        self.error_body: bytes | None = None
         self.successful, self.pooling = False, False
         self._socket: socket.socket | None = None
         self._stop, self._aborted = threading.Event(), threading.Event()
-        self._transport_lock = threading.Lock()
-        self._fsm = PassthroughAbortFSM(self._abort_io)
-        self.attempt_index = 0
+        self._transport_lock, self._fsm, self.attempt_index = threading.Lock(), PassthroughAbortFSM(self._abort_io), 0
         self.watcher = threading.Thread(target=self._watch, daemon=True, name="passthrough-deadline")
 
     def _abort_io(self) -> None:
@@ -297,6 +295,7 @@ class _RequestRuntime:
             evaluation = evaluate_presend_candidate(response.status, lambda: adapter._read_presend_body(response), failover)
             if evaluation.body is not None:
                 body = evaluation.body
+                self.error_body, self.error_content_type = body[:4096], response.getheader("Content-Type")
                 headers = tuple(adapter._response_headers(response)) + (("Content-Length", str(len(body))),)
                 self._check()
                 refusal = transport_refusal(PassthroughRouteRefusal(response.status, headers, body), getattr(adapter, "base_url", None) or (getattr(adapter, "config", None) or {}).get("base_url"))

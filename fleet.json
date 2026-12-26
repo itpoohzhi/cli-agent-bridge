@@ -917,9 +917,8 @@
       "headers_from_json": {
         "file": "~/.config/opencode/opencode.json",
         "json_path": [
-          "provider",
+          "providers",
           "opencode-go",
-          "options",
           "headers"
         ],
         "pick": [
@@ -981,9 +980,8 @@
       "headers_from_json": {
         "file": "~/.config/opencode/opencode.json",
         "json_path": [
-          "provider",
+          "providers",
           "opencode-go",
-          "options",
           "headers"
         ],
         "pick": [
@@ -1134,9 +1132,8 @@
       "headers_from_json": {
         "file": "~/.config/opencode/opencode.json",
         "json_path": [
-          "provider",
+          "providers",
           "opencode-go",
-          "options",
           "headers"
         ],
         "pick": [
@@ -1237,9 +1234,8 @@
       "headers_from_json": {
         "file": "~/.config/opencode/opencode.json",
         "json_path": [
-          "provider",
+          "providers",
           "opencode-go",
-          "options",
           "headers"
         ],
         "pick": [
@@ -1568,9 +1564,8 @@
       "headers_from_json": {
         "file": "~/.config/opencode/opencode.json",
         "json_path": [
-          "provider",
+          "providers",
           "opencode-go",
-          "options",
           "headers"
         ],
         "pick": [
@@ -1627,9 +1622,8 @@
       "headers_from_json": {
         "file": "~/.config/opencode/opencode.json",
         "json_path": [
-          "provider",
+          "providers",
           "opencode-go",
-          "options",
           "headers"
         ],
         "pick": [
@@ -1705,9 +1699,8 @@
       "headers_from_json": {
         "file": "~/.config/opencode/opencode.json",
         "json_path": [
-          "provider",
+          "providers",
           "opencode-go",
-          "options",
           "headers"
         ],
         "pick": [

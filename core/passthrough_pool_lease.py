@@ -12,10 +12,9 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Final
 
 from core import runtime_env
-from core.bridge_revocation_cache import (
-    PoolResilienceRuntime, failover_runtime_from_config, resolve_pool_purpose,
-)
+from core.bridge_revocation_cache import PoolResilienceRuntime, failover_runtime_from_config, resolve_pool_purpose
 from core.failover_chain import FailoverTierPolicy, strip_internal_pool_headers, tier_policy_for_purpose
+from core.waf_403_classifier import classify_http_403, extract_exception_http_meta, extract_runtime_http_meta
 from core.passthrough_client_gone import latch_client_gone
 from core.pool_presend_refusal import PoolSocketTransientError, build_pool_capacity_refusal
 from core.session_affinity import cache_series_affinity_enabled, session_affinity
@@ -99,12 +98,14 @@ class AttemptPoolLease:
         self.shortage = shortage  # причина static fallback
         self.status_code: int | None = None
         self.retry_after: str | None = None
+        self.content_type: str | None = None
+        self.error_body: bytes | None = None
         self.failed_exc: BaseException | None = None
         self._client = client
         self._closed = False
 
-    def record_status(self, status_code: int, retry_after_header: str | None = None) -> None:
-        self.status_code, self.retry_after = status_code, retry_after_header
+    def record_status(self, status_code: int, retry_after_header: str | None = None, *, content_type: str | None = None, body: bytes | None = None) -> None:
+        self.status_code, self.retry_after, self.content_type, self.error_body = status_code, retry_after_header, content_type, body
 
     def record_error(self, exc: BaseException) -> None:
         self.failed_exc = exc
@@ -113,7 +114,9 @@ class AttemptPoolLease:
         status = self.status_code
         if status is not None and 200 <= status < 300:
             return True, "ACCOUNT", "ok"
-        if status in (429, 401, 402, 403):
+        if status == 403:
+            return classify_http_403(self.content_type, self.error_body)
+        if status in (429, 401, 402):
             return False, "ACCOUNT", f"http_{status}"
         if status is not None and status >= 500:
             return False, "TRANSIENT", f"http_{status}"
@@ -231,21 +234,18 @@ class _TrackedRuntime:
 
     def close(self) -> None:
         try:
-            response = self._runtime.response
-            if response is not None:
-                self._lease.record_status(response.status, response.getheader("Retry-After"))
+            status, retry, content_type, body = extract_runtime_http_meta(self._runtime)
+            if status is not None:
+                self._lease.record_status(status, retry, content_type=content_type, body=body)
         finally:
             self._runtime.close()
 
 
 def _record_exception(lease: AttemptPoolLease, exc: BaseException) -> None:
     lease.record_error(exc)
-    status = getattr(exc, "status", None)
-    if isinstance(status, int):
-        headers = getattr(exc, "headers", ())
-        items = headers.items() if isinstance(headers, Mapping) else headers
-        retry = next((str(v) for k, v in items if str(k).lower() == "retry-after"), None)
-        lease.record_status(status, retry)
+    status, retry, content_type, body = extract_exception_http_meta(exc)
+    if status is not None:
+        lease.record_status(status, retry, content_type=content_type, body=body)
 
 
 def _acquire_with_policy(
