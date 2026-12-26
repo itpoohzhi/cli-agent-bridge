@@ -1,6 +1,5 @@
-"""AGY session counter deltas and typed usage export."""
-
 from __future__ import annotations
+# AGY session counter deltas and typed usage export.
 
 import json
 import os
@@ -8,17 +7,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final, Literal, TypeGuard, cast
+from urllib.parse import urlsplit
 
-from core.turn_usage import (
-    NormalizeResult,
-    TurnUsage,
-    UsageScope,
-    UsageUpdate,
-    normalize_usage_update,
-)
+from core.turn_usage import NormalizeResult, TurnUsage, UsageScope, UsageUpdate, normalize_usage_update
 
 FLAG_AGY_USAGE_V2: Final[str] = "BRIDGE_AGY_USAGE_V2_ENABLED"
+DEFAULT_USAGE_SOURCE: Final[str] = "agy_stream_json"
 _WITHOUT_BASELINE: Final[str] = "session_counter_without_baseline"
+_CTRL_TRANS: Final[dict[int, None]] = dict.fromkeys((*range(32), 127))
+_SECRET_MARKERS: Final[tuple[str, ...]] = ("bearer", "token=", "password=", "secret=", "api_key=", "cookie:")
 
 
 def is_agy_usage_v2_enabled(env: Mapping[str, str] | None = None) -> bool:
@@ -39,6 +36,8 @@ class SessionBaseline:
     cache_read_tokens: int | None
     cache_creation_tokens: int | None
     reasoning_tokens: int | None
+    input_includes_cache: bool = True
+    output_includes_reasoning: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +46,7 @@ class UsageExportContext:
     not_reached: bool = False
     missing_reason: str | None = None
     egress_proxy: str | None = None
-    source: str = "agy_stream_json"
+    source: str | None = None
     advisory: str | None = None
 
 
@@ -75,66 +74,70 @@ def _is_integer_counter(value: object) -> TypeGuard[int]:
 
 
 def _optional_counter(value: object) -> int | None:
-    if _is_integer_counter(value) and value >= 0:
-        return value
-    return None
+    return value if _is_integer_counter(value) and value >= 0 else None
 
-
-def _read_session_baseline(
-    update: UsageUpdate,
-) -> tuple[SessionBaseline | None, str | None]:
-    rejection = update.rejection_reason
-    if rejection:
-        return None, rejection
-    raw_input = update.input_tokens
-    raw_output = update.output_tokens
-    if not (_is_integer_counter(raw_input) and _is_integer_counter(raw_output)):
+def _read_session_baseline(update: UsageUpdate) -> tuple[SessionBaseline | None, str | None]:
+    if update.rejection_reason:
+        return None, update.rejection_reason
+    raw_in, raw_out = update.input_tokens, update.output_tokens
+    if not (_is_integer_counter(raw_in) and _is_integer_counter(raw_out)):
         return None, "invalid_counter_type"
-    if raw_input < 0 or raw_output < 0:
+    if raw_in < 0 or raw_out < 0:
         return None, "negative_counter"
     return SessionBaseline(
-        input_tokens=raw_input,
-        output_tokens=raw_output,
-        cache_read_tokens=_optional_counter(update.cache_read_tokens),
-        cache_creation_tokens=_optional_counter(update.cache_creation_tokens),
-        reasoning_tokens=_optional_counter(update.reasoning_tokens),
+        raw_in, raw_out, _optional_counter(update.cache_read_tokens),
+        _optional_counter(update.cache_creation_tokens), _optional_counter(update.reasoning_tokens),
+        update.input_includes_cache, update.output_includes_reasoning,
     ), None
 
+def _canonical_totals(b: SessionBaseline) -> tuple[int, int]:
+    cache = (b.cache_read_tokens or 0) + (b.cache_creation_tokens or 0)
+    prompt = b.input_tokens if b.input_includes_cache else b.input_tokens + cache
+    out = b.output_tokens if b.output_includes_reasoning else b.output_tokens + (b.reasoning_tokens or 0)
+    return prompt, out
+
+def _opt_pairs(cur: SessionBaseline, base: SessionBaseline) -> tuple[tuple[int | None, int | None], ...]:
+    return ((cur.cache_read_tokens, base.cache_read_tokens), (cur.cache_creation_tokens, base.cache_creation_tokens), (cur.reasoning_tokens, base.reasoning_tokens))
+
+def _has_counter_reset(cur: SessionBaseline, base: SessionBaseline) -> bool:
+    cur_p, cur_c = _canonical_totals(cur)
+    base_p, base_c = _canonical_totals(base)
+    return cur_p < base_p or cur_c < base_c or any(
+        c is not None and b is not None and c < b for c, b in _opt_pairs(cur, base)
+    )
+
+def _has_new_optional(cur: SessionBaseline, base: SessionBaseline) -> bool:
+    return any(b is None and c is not None for c, b in _opt_pairs(cur, base))
 
 def _optional_delta(current: int | None, baseline: int | None) -> int | None:
-    if current is None or baseline is None or current < baseline:
-        return None
-    return current - baseline
+    return None if current is None or baseline is None or current < baseline else current - baseline
 
-
-def _normalize_session_delta(
-    current: SessionBaseline, baseline: SessionBaseline, update: UsageUpdate
-) -> NormalizeResult:
-    input_tokens = current.input_tokens - baseline.input_tokens
-    output_tokens = current.output_tokens - baseline.output_tokens
-    cache_read = _optional_delta(current.cache_read_tokens, baseline.cache_read_tokens)
-    cache_creation = _optional_delta(
-        current.cache_creation_tokens, baseline.cache_creation_tokens
-    )
-    reasoning = _optional_delta(current.reasoning_tokens, baseline.reasoning_tokens)
-    if not any((input_tokens, output_tokens, cache_read, cache_creation, reasoning)):
+def _normalize_session_delta(cur: SessionBaseline, base: SessionBaseline, source: str) -> NormalizeResult:
+    cur_p, cur_c = _canonical_totals(cur)
+    base_p, base_c = _canonical_totals(base)
+    in_d, out_d = cur_p - base_p, cur_c - base_c
+    c_read = _optional_delta(cur.cache_read_tokens, base.cache_read_tokens)
+    c_create = _optional_delta(cur.cache_creation_tokens, base.cache_creation_tokens)
+    reas = _optional_delta(cur.reasoning_tokens, base.reasoning_tokens)
+    if not any((in_d, out_d, c_read, c_create, reas)):
         return NormalizeResult(None, "session_counter_duplicate")
+    return normalize_usage_update(UsageUpdate(
+        in_d, out_d, c_read, c_create, reas, None, True, True, source, UsageScope.TURN_SNAPSHOT,
+    ))
 
-    return normalize_usage_update(
-        UsageUpdate(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cache_read_tokens=cache_read,
-            cache_creation_tokens=cache_creation,
-            reasoning_tokens=reasoning,
-            reported_total_tokens=None,
-            input_includes_cache=update.input_includes_cache,
-            output_includes_reasoning=update.output_includes_reasoning,
-            source=update.source,
-            scope=UsageScope.TURN_SNAPSHOT,
-        )
-    )
-
+def _eval_session_step(
+    cur: SessionBaseline, base: SessionBaseline, source: str
+) -> tuple[TurnUsage | None, str | None, bool]:
+    if _has_counter_reset(cur, base):
+        return None, "session_counter_reset", True
+    if cur == base:
+        return None, "session_counter_duplicate", False
+    res = _normalize_session_delta(cur, base, source)
+    if res.usage is not None:
+        return res.usage, None, True
+    if res.reason == "session_counter_duplicate" and _has_new_optional(cur, base):
+        return None, "session_counter_baseline_updated", True
+    return None, res.reason or "invalid", False
 
 class SessionUsageTracker:
     """Track cumulative counters in memory for sequential observations."""
@@ -145,28 +148,19 @@ class SessionUsageTracker:
     def observe_session_counter(
         self, key: SessionCounterKey | None, update: UsageUpdate
     ) -> tuple[TurnUsage | None, str | None]:
+        cur, reason = _read_session_baseline(update)
+        if cur is None:
+            return None, reason
         if key is None:
             return None, _WITHOUT_BASELINE
-
-        baseline = self._baselines.get(key)
-        current, reason = _read_session_baseline(update)
-        if current is None:
-            return None, _WITHOUT_BASELINE if baseline is None else reason
-        if baseline is None:
-            self._baselines[key] = current
+        base = self._baselines.get(key)
+        if base is None:
+            self._baselines[key] = cur
             return None, _WITHOUT_BASELINE
-        if (
-            current.input_tokens < baseline.input_tokens
-            or current.output_tokens < baseline.output_tokens
-        ):
-            self._baselines[key] = current
-            return None, "session_counter_reset"
-
-        result = _normalize_session_delta(current, baseline, update)
-        if result.usage is None:
-            return None, result.reason or "invalid"
-        self._baselines[key] = current
-        return result.usage, None
+        usage, step_reason, advance = _eval_session_step(cur, base, update.source)
+        if advance:
+            self._baselines[key] = cur
+        return usage, step_reason
 
     def reset(self, key: SessionCounterKey) -> None:
         self._baselines.pop(key, None)
@@ -176,25 +170,16 @@ def is_expected_agy_cache_total(update: UsageUpdate, usage: TurnUsage) -> bool:
     reported = update.reported_total_tokens
     if update.source != "agy_stream_json" or type(reported) is not int:
         return False
-    uncached_prompt = (
-        usage.prompt_tokens
-        - (usage.cache_read_tokens or 0)
-        - (usage.cache_creation_tokens or 0)
-    )
-    return reported == uncached_prompt + usage.completion_tokens
+    uncached = usage.prompt_tokens - (usage.cache_read_tokens or 0) - (usage.cache_creation_tokens or 0)
+    return reported == uncached + usage.completion_tokens
 
 
 def evaluate_agy_usage_v2(update: UsageUpdate) -> NormalizeResult:
     """Normalize a usage update with the AGY cache-excluded total convention."""
-    result = normalize_usage_update(update)
-    usage = result.usage
-    if (
-        usage is not None
-        and result.advisory == "usage_total_mismatch"
-        and is_expected_agy_cache_total(update, usage)
-    ):
-        return replace(result, advisory=None)
-    return result
+    res = normalize_usage_update(update)
+    if res.usage is not None and res.advisory == "usage_total_mismatch" and is_expected_agy_cache_total(update, res.usage):
+        return replace(res, advisory=None)
+    return res
 
 
 def _nonempty_text(value: object) -> str | None:
@@ -208,6 +193,29 @@ def _proxy_address(value: object) -> str | None:
     if proxy is not None and proxy.startswith(":") and " (" in proxy:
         return None
     return proxy
+
+def _strip_url_userinfo(text: str) -> str:
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+    except ValueError:
+        return "unknown"
+    host = parts.hostname
+    if not parts.scheme or not host:
+        return "unknown"
+    host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return f"{parts.scheme}://{host}:{port}" if port is not None else f"{parts.scheme}://{host}"
+
+def _sanitize_egress_proxy(value: object) -> str:
+    if not isinstance(value, str):
+        return "unknown"
+    text = _proxy_address(value.translate(_CTRL_TRANS))
+    if text is None:
+        return "unknown"
+    if "://" in text and "@" in text.split("://", 1)[1].split("/", 1)[0]:
+        text = _strip_url_userinfo(text)
+    lower = text.lower()
+    return "unknown" if any(m in lower for m in _SECRET_MARKERS) else text
 
 
 def _front_status_proxy(path: Path) -> str | None:
@@ -239,56 +247,41 @@ def resolve_agy_egress_proxy(
         values.get("BRIDGE_AGY_EGRESS_PROXY")
     )
     if proxy is not None:
-        return proxy
+        return _sanitize_egress_proxy(proxy)
     if front_status_path is None and is_agy_usage_v2_enabled(values):
         configured_path = _nonempty_text(values.get("BRIDGE_AGY_FRONT_STATUS_PATH"))
         if configured_path is not None:
             front_status_path = Path(configured_path)
     if front_status_path is None:
         return "unknown"
-    return _front_status_proxy(front_status_path) or "unknown"
-
+    return _sanitize_egress_proxy(_front_status_proxy(front_status_path))
 
 def _export_missing_usage(ctx: UsageExportContext) -> UsageExportRecordV2:
-    fallback_reason = "hop_not_reached" if ctx.not_reached else "usage_missing_in_stream"
+    fallback = "hop_not_reached" if ctx.not_reached else "usage_missing_in_stream"
+    egress = None if ctx.egress_proxy is None else _sanitize_egress_proxy(ctx.egress_proxy)
     return UsageExportRecordV2(
         usage_state="not_reached" if ctx.not_reached else "missing",
-        usage_present=False,
-        usage_missing_reason=ctx.missing_reason or fallback_reason,
-        prompt_tokens=None,
-        completion_tokens=None,
-        cached_tokens=None,
-        cache_creation_tokens=None,
-        reasoning_tokens=None,
-        total_tokens=None,
-        http_status=ctx.http_status,
-        status=ctx.http_status,
-        egress_proxy=ctx.egress_proxy,
-        source=ctx.source,
-        advisory=ctx.advisory,
+        usage_present=False, usage_missing_reason=ctx.missing_reason or fallback,
+        prompt_tokens=None, completion_tokens=None, cached_tokens=None,
+        cache_creation_tokens=None, reasoning_tokens=None, total_tokens=None,
+        http_status=ctx.http_status, status=ctx.http_status,
+        egress_proxy=egress, source=ctx.source or DEFAULT_USAGE_SOURCE, advisory=ctx.advisory,
     )
-
 
 def export_agy_usage_record_v2(
     usage: TurnUsage | None, ctx: UsageExportContext | None = None
 ) -> UsageExportRecordV2:
     """Export a measured snapshot or an explicit missing-usage state."""
     context = ctx if ctx is not None else UsageExportContext()
-    if usage is None:
+    if context.not_reached or usage is None:
         return _export_missing_usage(context)
+    egress = None if context.egress_proxy is None else _sanitize_egress_proxy(context.egress_proxy)
     return UsageExportRecordV2(
-        usage_state="measured",
-        usage_present=True,
-        usage_missing_reason=None,
-        prompt_tokens=usage.prompt_tokens,
-        completion_tokens=usage.completion_tokens,
-        cached_tokens=usage.cache_read_tokens,
-        cache_creation_tokens=usage.cache_creation_tokens,
-        reasoning_tokens=usage.reasoning_tokens,
-        total_tokens=usage.total_tokens,
-        http_status=context.http_status,
-        status=context.http_status,
-        egress_proxy=context.egress_proxy,
-        source=context.source,
+        usage_state="measured", usage_present=True, usage_missing_reason=None,
+        prompt_tokens=usage.prompt_tokens, completion_tokens=usage.completion_tokens,
+        cached_tokens=usage.cache_read_tokens, cache_creation_tokens=usage.cache_creation_tokens,
+        reasoning_tokens=usage.reasoning_tokens, total_tokens=usage.total_tokens,
+        http_status=context.http_status, status=context.http_status, egress_proxy=egress,
+        source=context.source if context.source is not None else usage.source,
         advisory=context.advisory,
     )

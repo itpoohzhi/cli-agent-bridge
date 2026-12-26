@@ -181,7 +181,8 @@ def test_trace_zero_false_joins_on_identical_timestamps() -> None:
         assert (record.correlation_id, record.status) == (a.correlation_id, status)
         assert (record.dur_ms, record.ttft_ms) == (None, None)
     assert _hops_by_name(b_trace) == {"client": b_client, "bridge": b_bridge}
-    assert compute_coverage_report(joined).false_joins == 1
+    report = compute_coverage_report(joined)
+    assert (report.false_joins, report.rejected_conflicts) == (0, 1)
 
 
 def test_gateway_trace_binder_lifecycle_and_validation() -> None:
@@ -275,7 +276,7 @@ def test_flag_defaults_off_zero_side_effects(monkeypatch: pytest.MonkeyPatch) ->
     assert resolve_agy_egress_proxy({}) == "unknown"
     key, url = "BRIDGE_AGY_TRACE_LEASE_TTL_S", "http://127.0.0.1:1"
     monkeypatch.setenv(key, "7")
-    for env, ttl in ((None, 7), ({key: "12"}, 12), ({key: "   "}, 300), ({}, 300)):
+    for env, ttl in ((None, 7), ({key: "12"}, 12), ({key: "   "}, 1800), ({}, 1800)):
         binder = GatewayTraceBinder(clock_ns=lambda: 0, env=env)
         assert binder.acquire(f"cid-{ttl}", url).expires_ns == ttl * 1_000_000_000
     with pytest.raises(LeaseError):

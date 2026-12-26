@@ -1,6 +1,6 @@
-"""Тонкий адаптер арендованной корреляционной привязки к изолированному шлюзу."""
-
 from __future__ import annotations
+
+# Тонкий адаптер арендованной корреляционной привязки к изолированному шлюзу.
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -20,10 +20,14 @@ from core.agy_trace_v2 import (
 )
 
 ENV_LEASE_TTL_S: Final[str] = "BRIDGE_AGY_TRACE_LEASE_TTL_S"
-DEFAULT_LEASE_TTL_S: Final[float] = 300.0
+# Derived from live Helium snapshot OPEN-15: max=1522.649s + ~18% safety margin (old 300s < p99=696.575s).
+DEFAULT_LEASE_TTL_S: Final[float] = 1800.0
 LEASE_HEADER: Final[str] = "X-Gateway-Lease-Id"
+GATEWAY_HOP: Final[str] = "gateway"
 
 _NS_PER_SECOND: Final[int] = 1_000_000_000
+_MAX_TTL_NS: Final[int] = 1 << 62
+# 64-bit random hex entropy combined with monotonic epoch counter.
 _LEASE_TOKEN_BYTES: Final[int] = 8
 _ALLOWED_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
 _MANAGED_HEADERS_LOWER: Final[frozenset[str]] = frozenset(
@@ -48,29 +52,39 @@ class GatewayTraceBinding:
     revoked: bool = False
 
 
-def _validate_ttl_s(value: float) -> float:
-    """Проверяет, что TTL — конечное положительное число (не bool)."""
-    if isinstance(value, bool) or not math.isfinite(value) or value <= 0.0:
+def _validate_ttl_ns(value: float) -> int:
+    """Проверяет TTL и переводит его в наносекунды в безопасном диапазоне."""
+    raw_value: object = value
+    if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
         raise LeaseError("TTL must be a positive finite number")
-    return float(value)
+    try:
+        is_valid = math.isfinite(raw_value) and raw_value > 0.0
+        ttl_ns = int(raw_value * _NS_PER_SECOND) if is_valid else 0
+    except (OverflowError, ValueError) as exc:
+        raise LeaseError("TTL is out of representable range") from exc
+    if not is_valid:
+        raise LeaseError("TTL must be a positive finite number")
+    if not (1 <= ttl_ns <= _MAX_TTL_NS):
+        raise LeaseError("TTL must be between 1 nanosecond and 2^62 nanoseconds")
+    return ttl_ns
 
 
-def _resolve_default_ttl_s(
+def _resolve_default_ttl_ns(
     default_ttl_s: float | None,
     env: Mapping[str, str] | None,
-) -> float:
-    """Определяет TTL по умолчанию: аргумент конструктора -> ENV -> безопасный fallback."""
+) -> int:
+    """Определяет TTL по умолчанию в наносекундах: аргумент -> ENV -> fallback."""
     if default_ttl_s is not None:
-        return _validate_ttl_s(default_ttl_s)
+        return _validate_ttl_ns(default_ttl_s)
     source = os.environ if env is None else env
     raw = source.get(ENV_LEASE_TTL_S)
     if raw is None or not raw.strip():
-        return DEFAULT_LEASE_TTL_S
+        return _validate_ttl_ns(DEFAULT_LEASE_TTL_S)
     try:
         parsed = float(raw.strip())
     except ValueError as exc:
         raise LeaseError(f"Invalid {ENV_LEASE_TTL_S} value") from exc
-    return _validate_ttl_s(parsed)
+    return _validate_ttl_ns(parsed)
 
 
 def _has_embedded_credentials(
@@ -106,10 +120,10 @@ class GatewayTraceBinder:
     """Потокобезопасный реестр арендованных корреляций шлюза без I/O и фоновых потоков.
 
     TTL по умолчанию настраивается через аргумент ``default_ttl_s`` или переменную
-    окружения ``BRIDGE_AGY_TRACE_LEASE_TTL_S`` (безопасный fallback: ``300.0`` с).
+    окружения ``BRIDGE_AGY_TRACE_LEASE_TTL_S`` (безопасный fallback: ``1800.0`` с).
     """
 
-    __slots__ = ("_default_ttl_s", "_clock_ns", "_lock", "_epoch", "_bindings")
+    __slots__ = ("_default_ttl_ns", "_clock_ns", "_lock", "_epoch", "_bindings")
 
     def __init__(
         self,
@@ -118,7 +132,7 @@ class GatewayTraceBinder:
         clock_ns: Callable[[], int] = time.monotonic_ns,
         env: Mapping[str, str] | None = None,
     ) -> None:
-        self._default_ttl_s: float = _resolve_default_ttl_s(default_ttl_s, env)
+        self._default_ttl_ns: int = _resolve_default_ttl_ns(default_ttl_s, env)
         self._clock_ns: Callable[[], int] = clock_ns
         self._lock: threading.Lock = threading.Lock()
         self._epoch: int = 0
@@ -136,12 +150,9 @@ class GatewayTraceBinder:
         if valid_cid is None:
             raise LeaseError("Invalid correlation_id")
         clean_url = _validate_gateway_url(gateway_url)
-        effective_ttl = (
-            self._default_ttl_s if ttl_s is None else _validate_ttl_s(ttl_s)
+        ttl_ns = (
+            self._default_ttl_ns if ttl_s is None else _validate_ttl_ns(ttl_s)
         )
-        ttl_ns = int(effective_ttl * _NS_PER_SECOND)
-        if ttl_ns <= 0:
-            raise LeaseError("TTL must be at least 1 nanosecond")
         with self._lock:
             self._epoch += 1
             epoch = self._epoch
@@ -191,11 +202,16 @@ class GatewayTraceBinder:
         self,
         headers: Mapping[str, str],
         lease_id: str,
+        gateway_url: str | None = None,
     ) -> dict[str, str]:
         """Копирует заголовки, проверяет активную аренду и проставляет correlation/lease."""
         binding = self.lookup(lease_id)
         if binding is None:
             raise LeaseError("Lease is missing, expired, or revoked")
+        if gateway_url is not None:
+            clean_url = _validate_gateway_url(gateway_url)
+            if clean_url != binding.gateway_url:
+                raise LeaseError("gateway_url does not match active lease")
         result = {
             key: value
             for key, value in headers.items()
@@ -204,6 +220,24 @@ class GatewayTraceBinder:
         result[CORRELATION_HEADER] = binding.correlation_id
         result[LEASE_HEADER] = binding.lease_id
         return result
+
+    def start_gateway_span(
+        self,
+        lease_id: str,
+        *,
+        clock_ns: Callable[[], int] | None = None,
+    ) -> TraceSpan:
+        """Открывает gateway-спан, привязанный к активной аренде."""
+        binding = self.lookup(lease_id)
+        if binding is None:
+            raise LeaseError("Lease is missing, expired, or revoked")
+        span = TraceSpan.start(
+            correlation_id=binding.correlation_id,
+            hop=GATEWAY_HOP,
+            clock_ns=self._clock_ns if clock_ns is None else clock_ns,
+        )
+        span.bind_lease(binding.lease_id)
+        return span
 
     def record_gateway_hop(
         self,
@@ -219,6 +253,10 @@ class GatewayTraceBinder:
             raise LeaseError("Lease is missing, expired, or revoked")
         if span.correlation_id != binding.correlation_id:
             raise LeaseError("Span correlation_id does not match active lease")
+        if span.hop != GATEWAY_HOP:
+            raise LeaseError("Span hop must be 'gateway'")
+        if span.lease_id is not None and span.lease_id != binding.lease_id:
+            raise LeaseError("Span lease_id does not match active lease")
         if not_reached:
             return HopRecord(
                 correlation_id=binding.correlation_id,
@@ -240,6 +278,7 @@ class GatewayTraceBinder:
 __all__ = [
     "DEFAULT_LEASE_TTL_S",
     "ENV_LEASE_TTL_S",
+    "GATEWAY_HOP",
     "GatewayTraceBinder",
     "GatewayTraceBinding",
     "LEASE_HEADER",
