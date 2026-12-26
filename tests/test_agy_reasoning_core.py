@@ -40,19 +40,20 @@ from tests.test_agy_reasoning_runtime import Rig, rig as rig
 def test_flag_env_and_json(
     env: str | None, permits: bool, rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    reason = (
-        "env_unset" if env is None else "env_enabled" if permits else "env_disabled"
+    env_reason, why, mode, health_mode = (
+        ("env_enabled", "enabled", "active", "live")
+        if permits
+        else ("env_disabled", "env_disabled", "off", "off")
     )
+    reason = "env_unset" if env is None else env_reason
     assert env_permits_sqlite_reasoning(env) == (permits, reason)
-    why = "enabled" if permits else "env_disabled"
-    mode = "active" if permits else "off"
     assert resolve({KEY: True}, env) == Decision(permits, why, mode, True, permits)
     assert resolve({KEY: False}, env) == Decision(
         False, "json_disabled", "off", False, permits
     )
     if env is not None:
         monkeypatch.setenv("AGY_SQLITE_REASONING_ENABLED", env)
-    assert rig.health()["sqlite_reasoning_mode"] == ("live" if permits else "off")
+    assert rig.health()["sqlite_reasoning_mode"] == health_mode
     assert bool(rig.turn().reasoning) is permits
     assert bool(rig.opens) is permits
 

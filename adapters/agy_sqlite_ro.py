@@ -224,9 +224,9 @@ def _steps(
     rows: list[SqliteStepRow] = []
     with closing(conn.execute(sql, (*params, limit))) as cursor:
         for idx, status, size in cast(Iterator[_Metadata], cursor):
-            if not isinstance(idx, int) or not isinstance(status, int) or size == -1:
+            if any((not isinstance(idx, int), not isinstance(status, int), size == -1)):
                 raise ValueError
-            size = size or 0
+            idx, status, size = cast(tuple[int, int, int], (idx, status, size or 0))
             if size > cap:
                 oversized = ProtoExtractStatus.OVERSIZED
                 rows.append(SqliteStepRow(idx, status, oversized, "", size, 0, True))

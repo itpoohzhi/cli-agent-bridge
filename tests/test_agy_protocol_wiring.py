@@ -65,6 +65,15 @@ def _called_names(path: str, function: str) -> set[str]:
     return {real.get(name, name) for name in map(_call_name, calls)}
 
 
+def _has_top_level_base(module: ast.Module, class_name: str, base_name: str) -> bool:
+    return any(
+        isinstance(base, ast.Name) and base.id == base_name
+        for node in module.body
+        if isinstance(node, ast.ClassDef) and node.name == class_name
+        for base in node.bases
+    )
+
+
 @pytest.mark.parametrize(
     "wiring_ref",
     (
@@ -156,12 +165,7 @@ def test_runtime_delegates_to_turn_delivery() -> None:
     assert imports["_eligible_dir"] == "_eligible_dir"
     assert imports["AgyReasoningRunner"] == "TurnRunner"
     delivery = ast.parse((ROOT / DELIVERY).read_text(encoding="utf-8"))
-    assert any(
-        isinstance(base, ast.Name) and base.id == "AgyReasoningRunner"
-        for node in delivery.body
-        if isinstance(node, ast.ClassDef) and node.name == "TurnRunner"
-        for base in node.bases
-    )
+    assert _has_top_level_base(delivery, "TurnRunner", "AgyReasoningRunner")
 
 
 def test_sqlite_reasoning_every_wiring_ref_verified() -> None:
