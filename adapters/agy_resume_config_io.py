@@ -35,8 +35,7 @@ def _read_config() -> bytes | None:
 
 
 def agy_resume_config_sha256() -> str:
-    raw = _read_config()
-    return sha256(raw).hexdigest() if raw is not None else ""
+    return sha256(raw).hexdigest() if (raw := _read_config()) is not None else ""
 
 
 def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -71,12 +70,11 @@ def agy_resume_config_v2_sha256(raw: bytes | None = None) -> str:
 def sync_resume_config_digests(
     prev_v1: str | None, prev_v2: str | None, fetch_v1: Callable[[], str]
 ) -> tuple[bool, str, str]:
-    if fetch_v1 is agy_resume_config_sha256:
-        raw = _read_config()
-        cur_v1 = sha256(raw).hexdigest() if raw is not None else ""
-        cur_v2 = agy_resume_config_v2_sha256(raw) if raw is not None else ""
-    else:
-        cur_v1, cur_v2 = fetch_v1(), ""
+    cur_v1 = cur_v2 = ""
+    if fetch_v1 is not agy_resume_config_sha256:
+        cur_v1 = fetch_v1()
+    elif (raw := _read_config()) is not None:
+        cur_v1, cur_v2 = sha256(raw).hexdigest(), agy_resume_config_v2_sha256(raw)
     changed = prev_v1 is not None and cur_v1 != prev_v1
     compatible = cur_v2.startswith("v2:") and cur_v2 == prev_v2
     return changed and not compatible, cur_v1, cur_v2
