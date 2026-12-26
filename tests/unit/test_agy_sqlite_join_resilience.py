@@ -26,7 +26,6 @@ from core.stdio_resident.runtime_types import ResidentStreamError
 _CFG = RunnerConfig(join_timeout_s=0.15, final_drain_budget_s=0.01)
 _ENABLED = resolve_sqlite_reasoning_flag({"SQLITE_REASONING_ENABLED": True})
 
-
 @contextmanager
 def _armed(
     directory: Path, sink: Callable[[tuple[FsmEffect, ...]], None] = lambda _: None
@@ -35,7 +34,7 @@ def _armed(
     runner = TurnRunner(_CFG, sink, binder, policy_eval=lambda: _ENABLED)
     source = CidProvenance.NATIVE_CONTROL_FRAME
     request = BindRequest("turn", "c1", source, directory.resolve())
-    with patch.object(binder, "release", wraps=binder.release) as released:
+    with patch.object(binder, "release", side_effect=binder.release) as released:
         assert runner.arm(request)
         try:
             yield runner, released
@@ -45,16 +44,13 @@ def _armed(
                 runner.join_blocking()
                 _ = runner.finalize_exited()
 
-
 @contextmanager
 def _blocked_poll(runner: TurnRunner) -> Generator[None]:
     entered, release = Event(), Event()
-
     def poll_once(now_s: float | None = None) -> float:
         entered.set()
         _ = release.wait(5)
         return _CFG.idle_poll_s
-
     with patch.object(runner, "poll_once", poll_once):
         try:
             assert runner.start()
@@ -65,36 +61,35 @@ def _blocked_poll(runner: TurnRunner) -> Generator[None]:
             release.set()
         runner.join_blocking()
 
-
 @final
 class _Reader:
     def __init__(self, cid: str = "c1") -> None:
-        self.bound_cid = cid
-        self.is_finalized = False
-        self.release, self.waiting = Event(), Event()
+        self.bound_cid, self.is_finalized, self.reaps = cid, False, 0
+        self.release, self.waiting, self.closed = Event(), Event(), Event()
         self.watcher: Thread | None = None
-        self.reaps = 0
-
+        self.finalize_gate: Event | None = None
     def is_reader_alive(self) -> bool:
         return not self.release.is_set()
-
-    def interrupt_active_conn(self) -> None:
-        pass
-
+    def interrupt_active_conn(self) -> None: ...
     def join_blocking(self) -> None:
         self.watcher = current_thread()
         self.waiting.set()
         _ = self.release.wait(5)
-
     def finalize_exited(self) -> bool:
+        self.waiting.set()
+        assert self.finalize_gate is None or self.finalize_gate.wait(5)
         self.is_finalized = not self.is_reader_alive()
         return self.is_finalized
-
     def reap(self) -> None:
         self.reaps += 1
         self.release.set()
         _ = self.finalize_exited()
 
+def _park(reg: joins.QuarantineRegistry, cid: str) -> _Reader:
+    reader = _Reader(cid)
+    reg.register_late([reader], joins.DeferredHomeGuard([reader], reader.closed.set))
+    assert not reg.reap_bounded(reader, wait_s=0.0, max_watchers=0)
+    return reader
 
 def test_classify_unjoined_reader_matrix() -> None:
     for busy, cancelled, expected in (
@@ -103,11 +98,8 @@ def test_classify_unjoined_reader_matrix() -> None:
         (False, True, joins.JoinDisposition.CANCELLED),
         (True, True, joins.JoinDisposition.CANCELLED),
     ):
-        result = joins.classify_unjoined_reader(
-            sink_in_flight=busy, cancelled=cancelled
-        )
-        assert result is expected
-
+        got = joins.classify_unjoined_reader(sink_in_flight=busy, cancelled=cancelled)
+        assert got is expected
 
 def test_delivery_gate_reentrant_and_seal_barrier() -> None:
     gate, sealed = joins.DeliveryGate(), Event()
@@ -128,7 +120,6 @@ def test_delivery_gate_reentrant_and_seal_barrier() -> None:
     assert not gate.sink_in_flight
     assert not gate.try_enter_sink()
 
-
 def test_deferred_reader_delivers_content_without_timeout(tmp_path: Path) -> None:
     writer = Mock(return_value=True)
     ctx = TurnContext(model="agy", effort="high", prompt="test")
@@ -147,14 +138,11 @@ def test_deferred_reader_delivers_content_without_timeout(tmp_path: Path) -> Non
         assert runner.finalize_exited()
         released.assert_called_once_with("c1", "turn")
 
-
 def test_stalled_sink_raises_join_timeout(tmp_path: Path) -> None:
     entered, release = Event(), Event()
-
     def sink(_effects: tuple[FsmEffect, ...]) -> None:
         entered.set()
         _ = release.wait(5)
-
     row = ro.SqliteStepRow(1, 3, ProtoExtractStatus.OK, "x", 1, 1)
     snapshot = ro.SqliteSnapshot(ro.SqliteReadStatus.OK, (row,))
     read = patch.object(ro, "read_sqlite_snapshot", return_value=snapshot)
@@ -169,7 +157,6 @@ def test_stalled_sink_raises_join_timeout(tmp_path: Path) -> None:
         finally:
             release.set()
 
-
 @pytest.mark.parametrize("before", [True, False])
 def test_cancel_before_and_after_drain_raises_client_disconnected(
     tmp_path: Path, before: bool
@@ -183,11 +170,9 @@ def test_cancel_before_and_after_drain_raises_client_disconnected(
         assert exc.value.code == "client_disconnected"
         assert cancelled.call_count == (1 if before else 2)
 
-
 def test_reap_bounded_frees_caller_and_caps_watchers() -> None:
-    registry = joins.QuarantineRegistry()
+    registry, close1, close2 = joins.QuarantineRegistry(), Mock(), Mock()
     first, second = _Reader(), _Reader("c2")
-    close1, close2 = Mock(), Mock()
     registry.register_late([first], joins.DeferredHomeGuard([first], close1))
     registry.register_late([second], joins.DeferredHomeGuard([second], close2))
     try:
@@ -208,7 +193,6 @@ def test_reap_bounded_frees_caller_and_caps_watchers() -> None:
     close1.assert_called_once_with()
     close2.assert_called_once_with()
 
-
 def test_deferred_home_guard_closes_once_after_all_finalized() -> None:
     first, second, cleanup = _Reader(), _Reader(), Mock()
     guard = joins.DeferredHomeGuard([first, second], cleanup)
@@ -221,7 +205,6 @@ def test_deferred_home_guard_closes_once_after_all_finalized() -> None:
     assert not guard.try_close()
     cleanup.assert_called_once_with()
 
-
 def test_await_cid_release_busy_then_succeeds() -> None:
     registry, reader = joins.QuarantineRegistry(), _Reader("c1")
     registry.register_late([reader], joins.DeferredHomeGuard([reader], Mock()))
@@ -231,7 +214,6 @@ def test_await_cid_release_busy_then_succeeds() -> None:
         reader.release.set()
     assert registry.await_cid_release("c1", timeout_s=0.03)
     assert reader.is_finalized
-
 
 @pytest.mark.parametrize("accept", [True, False])
 def test_handoff_late_readers_accept_and_fallback(accept: bool) -> None:
@@ -258,7 +240,6 @@ def test_handoff_late_readers_accept_and_fallback(accept: bool) -> None:
         reader.release.set()
         _ = registry.sweep_orphans()
 
-
 def test_healthy_turns_not_capped_at_max_pending(tmp_path: Path) -> None:
     for _ in range(18):
         with _armed(tmp_path) as (runner, released):
@@ -268,22 +249,52 @@ def test_healthy_turns_not_capped_at_max_pending(tmp_path: Path) -> None:
             released.assert_called_once_with("c1", "turn")
         assert joins.DEFAULT_QUARANTINE_REGISTRY.stats() == (0, 0, 0)
 
-
 def test_concurrent_finalize_releases_cid_once(tmp_path: Path) -> None:
-    barrier = Barrier(2, timeout=5)
-    with _armed(tmp_path) as (runner, released):
+    barrier, done, returned = Barrier(2, timeout=5), Event(), Event()
+    with _armed(tmp_path) as (runner, released), ThreadPoolExecutor(2) as pool:
         with _blocked_poll(runner):
             assert runner.stop_and_drain(allow_final_drain=True) is False
         assert not runner.is_reader_alive()
         released.assert_not_called()
-
+        original = cast(Callable[[str, str], None], released.side_effect)
+        def release(cid: str, turn: str) -> None:
+            assert not returned.wait(0.05)
+            original(cid, turn)
+            done.set()
+        released.side_effect = release
         def finalize() -> bool:
             _ = barrier.wait()
-            return runner.finalize_exited()
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            calls = [pool.submit(finalize) for _ in range(2)]
-            results = [call.result(timeout=5) for call in calls]
+            result = runner.finalize_exited()
+            returned.set()
+            assert done.is_set()
+            return result
+        calls = [pool.submit(finalize) for _ in range(2)]
+        results = [call.result(timeout=5) for call in calls]
         assert any(results)
         assert runner.is_finalized
         released.assert_called_once_with("c1", "turn")
+
+def test_sweep_orphans_keeps_entry_visible_during_finalize() -> None:
+    registry = joins.QuarantineRegistry()
+    reader = _park(registry, "c1")
+    reader.finalize_gate = Event()
+    reader.release.set()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        sweep = pool.submit(registry.sweep_orphans)
+        try:
+            assert reader.waiting.wait(5)
+            assert not registry.await_cid_release("c1", timeout_s=0.02)
+        finally:
+            reader.finalize_gate.set()
+        _ = sweep.result(timeout=5)
+    assert reader.closed.is_set() and registry.stats() == (0, 0, 0)
+
+def test_notify_exit_and_cid_filter_isolation() -> None:
+    registry = joins.QuarantineRegistry()
+    first, second = _park(registry, "c1"), _park(registry, "c2")
+    second.release.set()
+    assert not registry.await_cid_release("c1", timeout_s=0.02)
+    assert not second.closed.is_set()
+    first.release.set()
+    registry.notify_exit(poll_s=0.02)
+    assert first.closed.wait(5) and second.closed.wait(5)

@@ -39,10 +39,6 @@ from core.stdio_resident.disconnect_guard import raise_client_disconnected
 _log = logging.getLogger(__name__)
 
 
-def _sweep_orphans() -> None:
-    _ = DEFAULT_QUARANTINE_REGISTRY.sweep_orphans()
-
-
 def _eligible_dir(ctx: TurnContext, launch: AgyLaunch) -> Path | None:
     iso, path = launch.iso, getattr(launch.snap, "dynamic_config_path", None)
     if not path or iso.is_zero_canon or getattr(ctx, "conversation_ephemeral", True):
@@ -244,7 +240,10 @@ class _Delivery:
         self.begin(self.clock)
         if isinstance(runner, TurnRunner):
             runner._is_cancelled = partial(binding.is_cancelled, self.attempt.ctx)
-            runner._on_thread_exit = _sweep_orphans
+            runner._on_thread_exit = partial(
+                DEFAULT_QUARANTINE_REGISTRY.notify_exit,
+                poll_s=runner._config.active_poll_s,
+            )
             _ = DEFAULT_QUARANTINE_REGISTRY.await_cid_release(
                 cid, timeout_s=runner._config.join_timeout_s
             )

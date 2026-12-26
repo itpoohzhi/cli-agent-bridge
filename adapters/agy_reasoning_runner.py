@@ -179,15 +179,15 @@ class AgyReasoningRunner:
     @property
     def sink_in_flight(self) -> bool:
         return self._delivery_gate.sink_in_flight
-
     @property
     def bound_cid(self) -> str | None:
-        return self._bound.cid if self._bound is not None else None
-
+        bound = self._bound
+        return bound.cid if bound is not None else None
     @property
     def is_finalized(self) -> bool:
-        released = self._wake.is_set() and self._bound is None
-        return released and not self.is_reader_alive()
+        with self._lease_lock:
+            released = self._bound is None
+        return self._wake.is_set() and released and not self.is_reader_alive()
 
     def is_reader_alive(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
@@ -207,11 +207,11 @@ class AgyReasoningRunner:
     def _release_bound(self) -> None:
         with self._lease_lock:
             bound, req = self._bound, self._request
-            if bound is None or req is None:
-                return
-            self._bound = None
-        self._binder.release(bound.cid, req.turn_id)
-
+            if bound is not None and req is not None:
+                try:
+                    self._binder.release(bound.cid, req.turn_id)
+                finally:
+                    self._bound = None
     def finalize_exited(self) -> bool:
         if self.is_reader_alive():
             return False
