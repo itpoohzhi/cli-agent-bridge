@@ -29,6 +29,7 @@ from core.route_cb_guard import acquire_cb_guard, get_route_cb
 from core.route_attempts import AttemptPhase, AttemptState, RouteAttempt, RouteFailover, RouteRefusal, failover_from_mapping
 from core.route_failure_telemetry import finalize_passthrough_serve, finalize_routes_exit
 from core.refusal_policy import SQGateRefusal
+from core.sq_http_boundary import SQ_STORAGE_UNAVAILABLE, SQRequestBoundaryState, handle_sq_http_error, is_sq_boundary_error, should_skip_route_cb, sq_request_boundary
 from core.sq_route_gate import emit_gated_route_failure as emit_route_failure
 from core.route_eligibility import EligibilityFacts, request_snapshot, route_eligible
 from core.route_health_policy import RetryBudgetConfig, compute_attempt_decision
@@ -41,14 +42,10 @@ from core.wave1_contract_hook import observe_post_contract
 
 _SAFE_EFFORT_HEADER_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 
-
 def _sanitize_effort_header_token(value: object) -> str:
     """Строгий ASCII-токен для HTTP-заголовков X-Effort-* (без CR/LF и не-ASCII)."""
-    if not isinstance(value, str):
-        return ""
-    norm = value.strip().lower()
+    norm = value.strip().lower() if isinstance(value, str) else ""
     return norm if _SAFE_EFFORT_HEADER_RE.fullmatch(norm) else ""
-
 
 @dataclass(frozen=True)
 class PassthroughCall:
@@ -78,11 +75,7 @@ def serve_passthrough(handler: Any, host: Any, call: PassthroughCall) -> None:
         req_e = _sanitize_effort_header_token(call.effort_clamp[0])
         eff_e = _sanitize_effort_header_token(call.effort_clamp[1])
         if req_e and eff_e and req_e != eff_e:
-            headers.extend((
-                ("X-Effort-Requested", req_e),
-                ("X-Effort-Effective", eff_e),
-                ("X-Effort-Degraded", "true"),
-            ))
+            headers.extend((("X-Effort-Requested", req_e), ("X-Effort-Effective", eff_e), ("X-Effort-Degraded", "true")))
     sink = host._HandlerSink(handler, extra_headers=headers)
     from core.passthrough_turn_store import ledger_publication_sink
     sink = ledger_publication_sink(sink)
@@ -141,7 +134,9 @@ def _eligible(route: Any, spec: Any, policy: Any) -> bool:
         # preflight/is_healthy выше — свежие локальные проверки, не кэш probe.
         facts = EligibilityFacts(ready=ready, circuit_open=circuit["state"] == "OPEN", blocked_models=(), probe_age_s=0.0, max_stale_age_s=0.0, env_drift_keys=(), supports_images=supports_images(selected.model, getattr(route, "model_id", "")), backend_kind=adapter.kind)
         return route_eligible(spec, facts, policy)
-    except (ValueError, OSError):
+    except (ValueError, OSError) as exc:
+        if is_sq_boundary_error(exc):
+            raise
         return False
 
 @dataclass
@@ -173,13 +168,8 @@ def _breaker() -> RouteCircuitBreaker:
     """Legacy singleton сохраняет здоровье доменов при BRIDGE_ROUTE_CB_ENABLED=0."""
     return get_route_cb(_RUNTIME)[1] or RouteCircuitBreaker(CircuitPolicy())
 
-def _route_request(route: Any) -> Mapping[str, Any]:
-    """Payload маршрута; отсутствие `request` (деградированный маршрут) не падает."""
-    request = getattr(route, "request", None)
-    return request if isinstance(request, Mapping) else {}
-
 def _effort(route: Any) -> str:
-    return _pem.logical_effort(_route_request(route), getattr(route, "alias_effort", None), getattr(route, "model", None))
+    return _pem.logical_effort(getattr(route, "request", None), getattr(route, "alias_effort", None), getattr(route, "model", None))
 
 def _pin_effort(route: Any) -> Any:
     """Закрепляет replay-effort в payload до наложения параметров маршрута."""
@@ -212,22 +202,20 @@ def _replay_gate(route: Any, state: AttemptState | None, config: RetryBudgetConf
     from core.request_retry_replay import replay_gate
     return replay_gate(route, state, config, declared, _effort(route))
 
-def _route_failover(route: Any, backend: str) -> RouteFailover:
-    """Per-route opt-in: контракт только этого бэкенда, без объединения по модели."""
+def _backend_config(route: Any, backend: str) -> Any:
     registries = getattr(route.host, "BACKENDS", None)
     adapter = registries.get(backend) if callable(getattr(registries, "get", None)) else None
-    return failover_from_mapping(
-        getattr(adapter, "config", None) if adapter is not None else None
-    )
+    return getattr(adapter, "config", None)
+
+def _route_failover(route: Any, backend: str) -> RouteFailover:
+    return failover_from_mapping(_backend_config(route, backend))
 
 def _credential_scope(route: Any, spec: Any) -> str:
     """Уникальный scope учётных данных слота (чтобы 429 одного слота не блокировал соседний)."""
     ref = getattr(spec, "credential_ref", None)
     if isinstance(ref, str) and ref:
         return ref
-    registries = getattr(route.host, "BACKENDS", None)
-    adapter = registries.get(spec.backend) if callable(getattr(registries, "get", None)) else None
-    cfg = getattr(adapter, "config", None) if adapter is not None else None
+    cfg = _backend_config(route, spec.backend)
     if isinstance(cfg, Mapping):
         for key in ("api_key_ref", "quota_group", "api_key_env"):
             val = cfg.get(key)
@@ -295,8 +283,14 @@ def _run_routes(route: Any, routes: Any, seed: str, policy: Any) -> None:
                 state = replace(attempt.state, timed_out=not isinstance(error, RouteRefusal) and attempt.remaining_s() <= 0)
                 last_error = note_attempt_error(route, backend, recorded_refusal if recorded_refusal is not None else error)
             except BaseException as exc:
-                guard.record_exception(exc)
-                raise
+                if not should_skip_route_cb(exc):
+                    guard.record_exception(exc)
+                    raise
+                if sq_request_boundary(route.handler).phase is not SQRequestBoundaryState.NOT_STARTED:
+                    raise
+                last_error = SQGateRefusal(error_code=SQ_STORAGE_UNAVAILABLE)
+                last_error.__cause__ = exc
+                break
             finally:
                 guard.release()
         retry_after = breakers[0].retry_after_s(cb_blocked, time.monotonic()) if breakers[0] is not None and cb_blocked and walk.attempts == 0 else None
@@ -348,13 +342,19 @@ def _dispatch(route: Any) -> None:
 
 def handle_post(handler: Any, host: Any) -> None:
     """Общие auth/admission/alias и routing для всех API/CLI-входов."""
-    context = begin_post(handler, host)
-    if context is None:
-        return
+    context = None
     try:
+        if (context := begin_post(handler, host)) is None:
+            return
         if read_post_request(context) and observe_post_contract(context) and (route := resolve_post_route(context)) is not None:
             _dispatch(route)
-    except ValueError:
-        handler._reject(400, "invalid_request", "invalid transport controls")
+    except Exception as exc:
+        if is_sq_boundary_error(exc):
+            handle_sq_http_error(handler, exc)
+        elif isinstance(exc, ValueError):
+            handler._reject(400, "invalid_request", "invalid transport controls")
+        else:
+            raise
     finally:
-        _cleanup_post(context)
+        if context is not None:
+            _cleanup_post(context)
