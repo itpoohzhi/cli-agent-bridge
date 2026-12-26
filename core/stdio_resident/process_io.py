@@ -8,12 +8,12 @@ import queue
 import subprocess
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, BinaryIO, Final
 
-from core.attachment_contract import WritePolicy
+from core.attachment_contract import WritePolicy, settings_from_mapping
 from core.child_registry import finalize_group_close, register_child
 from core.proc_groups import spawn_registered
 
@@ -27,18 +27,12 @@ DEFAULT_STDERR_RING_BYTES: Final[int] = 65_536
 _STDERR_RING_MAX_BYTES: Final[int] = DEFAULT_STDERR_RING_BYTES
 _READ_CHUNK_BYTES: Final[int] = 8192
 _LIMIT_SPECS: Final[tuple[tuple[str, tuple[str, ...], int], ...]] = (
-    (
-        "frame_max_bytes",
-        ("BRIDGE_STDIO_FRAME_MAX_BYTES", "BRIDGE_STDIO_MAX_TURN_OUTPUT_BYTES"),
-        DEFAULT_FRAME_MAX_BYTES,
-    ),
+    ("frame_max_bytes", ("BRIDGE_STDIO_FRAME_MAX_BYTES", "BRIDGE_STDIO_MAX_TURN_OUTPUT_BYTES"), DEFAULT_FRAME_MAX_BYTES),
     ("stdout_queue_bytes", ("BRIDGE_STDIO_STDOUT_QUEUE_BYTES",), DEFAULT_STDOUT_QUEUE_BYTES),
     ("stderr_ring_bytes", ("BRIDGE_STDIO_STDERR_RING_BYTES",), DEFAULT_STDERR_RING_BYTES),
 )
-_LIMIT_KEYS: Final[frozenset[str]] = frozenset(spec[0] for spec in _LIMIT_SPECS)
-_OVERFLOW_ERRORS: Final[frozenset[str]] = frozenset(
-    {"output_limit_exceeded", "stdout_queue_limit_exceeded"}
-)
+_LIMIT_KEYS: Final[frozenset[str]] = frozenset(spec[0] for spec in _LIMIT_SPECS) | {"stdin_max_bytes"}
+_OVERFLOW_ERRORS: Final[frozenset[str]] = frozenset({"output_limit_exceeded", "stdout_queue_limit_exceeded"})
 LINE, TIMEOUT, EOF = "line", "timeout", "eof"
 
 
@@ -74,9 +68,17 @@ def _env_positive_int(keys: tuple[str, ...], default: int) -> int:
     return default
 
 
+def _stdin_limit(limits: Mapping[str, int]) -> int:
+    if "stdin_max_bytes" not in limits:
+        return _env_positive_int(("BRIDGE_STDIO_STDIN_MAX_BYTES",), settings_from_mapping(None, os.environ).max_body_bytes)
+    value = limits["stdin_max_bytes"]
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError("stdin_max_bytes must be a positive integer")
+    return value
+
+
 def _resolve_bounds(max_output_bytes: int | None, limits: Mapping[str, int]) -> tuple[int, int, int]:
-    extra = set(limits) - _LIMIT_KEYS
-    if extra:
+    if extra := set(limits) - _LIMIT_KEYS:
         raise TypeError(f"unexpected limit keyword(s): {sorted(extra)}")
     resolved: list[int] = []
     for name, env_keys, default in _LIMIT_SPECS:
@@ -94,9 +96,12 @@ class ResidentProcessHandle:
     """Own a resident subprocess and its generation-aware output readers."""
 
     def __init__(
-        self, proc: subprocess.Popen[bytes], max_output_bytes: int | None = None, **limits: int
+        self, proc: subprocess.Popen[bytes], max_output_bytes: int | None = None,
+        *, cli_argv: Sequence[str] = (), **limits: int,
     ) -> None:
         frame_max, queue_max, stderr_max = _resolve_bounds(max_output_bytes, limits)
+        self._stdin_max_bytes: int = _stdin_limit(limits)
+        self.cli_argv: tuple[str, ...] = tuple(cli_argv)
         self.proc: subprocess.Popen[bytes] = proc
         self.pid: int = proc.pid
         self.generation: int = 0
@@ -137,16 +142,14 @@ class ResidentProcessHandle:
 
     @classmethod
     def spawn(
-        cls,
-        argv: list[str],
-        cwd: str,
-        env: Mapping[str, str] | None = None,
-        max_output_bytes: int | None = None,
-        **limits: int,
+        cls, argv: list[str], cwd: str, env: Mapping[str, str] | None = None,
+        max_output_bytes: int | None = None, **limits: int,
     ) -> ResidentProcessHandle:
         """Start a subprocess and daemon readers for stdout queue and stderr ring."""
+        limits["stdin_max_bytes"] = _stdin_limit(limits)
+        cli_argv = tuple(argv)
         proc = spawn_registered(
-            argv, cwd=cwd, env=dict(env) if env is not None else None,
+            cli_argv, cwd=cwd, env=dict(env) if env is not None else None,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             bufsize=0, start_new_session=True,
         )
@@ -155,16 +158,13 @@ class ResidentProcessHandle:
             with suppress(OSError):
                 proc.kill()
             raise StdioIoError("process output pipes were not created")
-        handle = cls(proc, max_output_bytes=max_output_bytes, **limits)
-        register_child(proc.pid, proc.pid, argv[0], handle._start_time)  # переживает SIGKILL хаба
+        handle = cls(proc, max_output_bytes=max_output_bytes, cli_argv=cli_argv, **limits)
+        register_child(proc.pid, proc.pid, cli_argv[0], handle._start_time)  # переживает SIGKILL хаба
         for target, stream, suffix in (
             (handle._read_stdout, stdout, "out"),
             (handle._read_stderr, stderr, "err"),
         ):
-            thread = threading.Thread(
-                target=target, args=(stream,), daemon=True,
-                name=f"stdio-reader-{proc.pid}-{suffix}",
-            )
+            thread = threading.Thread(target=target, args=(stream,), daemon=True, name=f"stdio-reader-{proc.pid}-{suffix}")
             handle._reader_threads.append(thread)
             thread.start()
         return handle
@@ -179,7 +179,7 @@ class ResidentProcessHandle:
         self, data: bytes, *, policy: WritePolicy | None = None, cancel_event: threading.Event | None = None
     ) -> None:
         try:
-            write_frame(self.proc.stdin, data, self._frame_max_bytes, policy, cancel_event)
+            write_frame(self.proc.stdin, data, self._stdin_max_bytes, policy, cancel_event)
         except StdioWriteError as exc:
             self._poisoned |= exc.poisoned
             exc.poisoned = self._poisoned

@@ -228,13 +228,13 @@ def write_frame(
     """Записывает кадр и сообщает владельцу, можно ли переиспользовать поколение."""
     if stdin is None:
         raise StdioWriteError("process stdin is unavailable")
-    policy = policy or write_policy_from_settings(settings_from_mapping(None, os.environ))
+    if len(data) > frame_max_bytes:
+        raise StdioWriteError("frame exceeds stdin write limit")
     try:
-        if policy.enabled:
+        if _real_fd(stdin) is not None:
+            policy = policy or write_policy_from_settings(settings_from_mapping(None, os.environ))
             _ = write_all(stdin, data, policy, cancel_event)
         else:
-            if len(data) > min(frame_max_bytes, policy.chunk_bytes):
-                raise StdioWriteError("frame exceeds safe legacy stdin write limit")
             written = stdin.write(data)
             if written != len(data):
                 raise StdioFullWriteError("short legacy stdin write", partial_written=bool(written))
