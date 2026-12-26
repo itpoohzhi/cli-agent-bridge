@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import cast, final
 
 from adapters.agy_config import AgyConfigResolver, AgyConfigSnapshot
+from adapters.agy_live_bridge import build_agy_live_bridge, get_default_flag_store
 from adapters.agy_state import AgyAdapterState
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from core.agy_clean_home import apply_agy_zero_canon_argv, prepare_agy_turn_isolation
@@ -30,7 +31,6 @@ from core.context_overflow_wire import build_context_overflow_request_error
 from core.lossless_chunker import ChunkLimitExceededError
 from core.lossless_turn_delivery import AckAction, SyntheticAckGate, TurnFramePlan, build_cold_turn_frames
 from core.stdio_resident.terminal_reconcile import TerminalTextReconciler, should_reconcile_protocol
-from core.stdio_resident.tool_turn_outcome import LiveToolStreamBridge
 from core.tool_emulation import LiveParserError
 from core.turn_usage import UsageUpdate
 from core.turn_usage_accumulator import UsageAccumulator
@@ -61,12 +61,10 @@ class _TurnStream:
         self._thoughts: list[str] = []
         self.usage: Usage = Usage()
         self._usage_accumulator: UsageAccumulator = UsageAccumulator()
-        self._bridge: LiveToolStreamBridge | None = None
-        if ctx.emulate_tools:
-            self._bridge = LiveToolStreamBridge(
-                emulate_tools=True, sse_writer=self._forward,
-                tool_schemas=ctx.tool_schemas, tool_choice=getattr(ctx, "tool_choice", None),
-            )
+        self._bridge = build_agy_live_bridge(
+            emulate_tools=True, sse_writer=self._forward,
+            tool_schemas=ctx.tool_schemas, tool_choice=getattr(ctx, "tool_choice", None),
+        ) if ctx.emulate_tools else None
 
     def _forward(self, kind: str, value: str) -> bool:
         """Единственный выход к клиенту; отказ доставки прерывает ход."""
@@ -138,7 +136,9 @@ class AgyRuntime:
         self.has_injected_spawn: bool = spawn_fn is not None
         self._spawn_fn: Callable[..., subprocess.Popen[bytes]] = spawn_fn or subprocess.Popen
         self._clock: Callable[[], float] = clock or time.monotonic
-        self._resume: AgyTurnResume = resume or AgyTurnResume()
+        self._resume: AgyTurnResume = (
+            resume if resume is not None else AgyTurnResume(flag_store=get_default_flag_store(), owns_flag_store=False)
+        )
         self._boot: tuple[float, float] = (time.time(), self._clock())
 
     @property
