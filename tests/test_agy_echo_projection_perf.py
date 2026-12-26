@@ -79,14 +79,14 @@ def _echo_payload_chars(echo: tuple[str, ...]) -> int:
     return sum(len(item.split(":", 1)[1]) for item in echo)
 
 
-def _measure(fn: Callable[[], object], *, repeats: int = 1) -> tuple[float, float]:
-    fn()
-    gc.collect()
-    with _block_io():
-        start = time.process_time()
-        for _ in range(repeats):
-            fn()
-        elapsed_ms = (time.process_time() - start) * 1000.0 / repeats
+def _batch_ms(fn: Callable[[], object], repeats: int) -> float:
+    start = time.process_time()
+    for _ in range(repeats):
+        fn()
+    return (time.process_time() - start) * 1000.0 / repeats
+
+
+def _peak_mib(fn: Callable[[], object]) -> float:
     gc.collect()
     tracemalloc.start()
     try:
@@ -95,7 +95,38 @@ def _measure(fn: Callable[[], object], *, repeats: int = 1) -> tuple[float, floa
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    return elapsed_ms, peak / _MIB
+    return peak / _MIB
+
+
+def _measure(fn: Callable[[], object], *, repeats: int = 1) -> tuple[float, float]:
+    fn()
+    gc.collect()
+    with _block_io():
+        elapsed_ms = _batch_ms(fn, repeats)
+    return elapsed_ms, _peak_mib(fn)
+
+
+def _measure_pair(
+    first: Callable[[], object],
+    second: Callable[[], object],
+    *,
+    repeats: int = 20,
+    batches: int = 3,
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    first()
+    second()
+    first_samples: list[float] = []
+    second_samples: list[float] = []
+    with _block_io():
+        for idx in range(batches):
+            gc.collect()
+            if idx % 2 == 0:
+                first_samples.append(_batch_ms(first, repeats))
+                second_samples.append(_batch_ms(second, repeats))
+            else:
+                second_samples.append(_batch_ms(second, repeats))
+                first_samples.append(_batch_ms(first, repeats))
+    return (min(first_samples), _peak_mib(first)), (min(second_samples), _peak_mib(second))
 
 
 def _run_e2e(
@@ -127,8 +158,12 @@ def test_mode_a_bounded_real_max_echo_chars(total: int, unique: int) -> None:
 def test_mode_b_project_late_duplicates_perf(kind: str) -> None:
     calls_2500 = _echo_calls(2500, 1 if kind == "dup" else 2500)
     calls_5000 = _echo_calls(5000, 1 if kind == "dup" else 5000)
-    ms_2500, mib_2500 = _measure(lambda: project_late_duplicates(calls_2500, _REPEATABLE), repeats=20)
-    ms_5000, mib_5000 = _measure(lambda: project_late_duplicates(calls_5000, _REPEATABLE), repeats=20)
+    (ms_2500, mib_2500), (ms_5000, mib_5000) = _measure_pair(
+        lambda: project_late_duplicates(calls_2500, _REPEATABLE),
+        lambda: project_late_duplicates(calls_5000, _REPEATABLE),
+        repeats=20,
+        batches=3,
+    )
     ratio = ms_5000 / ms_2500 if ms_2500 > 0 else float("inf")
     print(f"\nPERF proj_{kind}: 2500={ms_2500:.3f}ms/{mib_2500:.3f}MiB 5000={ms_5000:.3f}ms/{mib_5000:.3f}MiB ratio={ratio:.2f}")
     assert ms_2500 <= 100.0

@@ -19,7 +19,7 @@ import pytest
 from adapters.agy_resume_decision_log import build_echo_policy
 from core.agy_flag_config import AgyTurnConfigSnapshot
 from core.agy_resume_plan import TurnShape, build_echo, make_checkpoint, select_delta
-from core.tool_post_call_policy import EchoPolicyMode
+from core.tool_post_call_policy import EchoPolicyMode, PostCallState
 from core.tool_post_call_tail import budgeted_close_prefix
 
 _SRV_PATH = Path(__file__).resolve().parents[1] / "bridges/agy-bridge/server.py"
@@ -268,9 +268,11 @@ def test_orphan_think_tail_budget_and_refund(tmp_path: Path, monkeypatch: pytest
     assert budgeted_close_prefix("</thi", b"nk>x", 0, ("</think>",)) == b""
     assert budgeted_close_prefix("</thi", b"nk>x", -1, ("</think>",)) == b""
     assert budgeted_close_prefix("яя</thi", b"nk>tail", 5, ("</think>",)) == b"nk>"
-    turn, _ = _turn(srv)
-    turn._total_bytes = 5
-    assert check_bytes_limit(turn, -10, lambda _m: None, reopen=True) is True and turn._total_bytes == 0
+    for reopen, state in ((True, PostCallState.ACTIVE), (False, PostCallState.POST_CALL_SUPPRESSED)):
+        turn, _ = _turn(srv)
+        turn._total_bytes, turn._normalizer._post_call_state = 5, state
+        assert turn._normalizer.post_call_suppressed is (not reopen)
+        assert check_bytes_limit(turn, -10, lambda _m: None, reopen=reopen) is True and turn._total_bytes == 0
 
 
 def test_pre_rollback_guard_cutoff_off(tmp_path: Path) -> None:
