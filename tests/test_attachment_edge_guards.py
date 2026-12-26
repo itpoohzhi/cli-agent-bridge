@@ -170,13 +170,13 @@ def test_inline_method_and_protocol() -> None:
     assert dm.is_method_compatible(inline, "acp") is False
     assert dm.is_method_compatible("unknown", "acp") is False
 
-
 @pytest.mark.parametrize("session_id", ["sid-1", ""])
 @pytest.mark.parametrize("bad", [123, {"type": "image", "text": "ignored"}, {"type": "text", "text": 123}])
 def test_attachment_wire_filters_invalid_blocks(session_id: str, bad: object) -> None:
     files = _val([_part(*_sample("png"))], _ON)
     context = {"attachment_set": files, "suppress_builtin_tools": True,
-               "session_id": session_id, "claude_content_blocks": [bad]}
+               "session_id": session_id, "claude_content_blocks": [bad],
+               "cli_argv": ("claude", "--setting-sources", "user", "--strict-mcp-config", "--no-session-persistence", "--tools", "")}
     payload = json.loads(encode_user_turn("fallback", context))
     fallback = {"type": "text", "text": "fallback"}
     assert payload["message"]["content"] == [fallback, encode_attachment_block(files.blocks[0])]

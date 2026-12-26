@@ -27,7 +27,7 @@ from core.backend_adapter import AdapterRegistry, InlineAttachmentIngress
 from core.resident_turn_envelope import ResidentTurnEnvelope
 from core.stdio_resident.full_write import StdioWriteCancelled, StdioWriteTimeout, write_all
 from core.stdio_resident.process_io import ResidentProcessHandle, StdioWriteError
-from core.stdio_resident.protocol_driver import DecodedChunk
+from core.stdio_resident.protocol_driver import DecodedChunk, StdioProbeIsolationProtocol
 from core.stdio_resident.runtime_types import ResidentTurnOptions
 from scripts.attachment_capability_probe import _part, _pptx, _sample
 from tests.transport_wire_support import RunningHTTPServer
@@ -112,10 +112,10 @@ def test_env_timeout_and_legacy_switch(resident: ResidentProcessHandle, monkeypa
     assert isinstance(error.value.__cause__, StdioWriteTimeout)
     assert error.value.__cause__.http_status == 504 and not resident._poisoned
     monkeypatch.setenv("BRIDGE_CLAUDE_P_STDIN_FULL_WRITE_ENABLED", "0")
+    monkeypatch.setenv("BRIDGE_CLAUDE_P_STDIN_WRITE_TIMEOUT_S", "10")
     resident.write(b"legacy\n")
     line = resident.read_stdout_line(5)
     assert line is not None and line.line == "legacy"
-
 
 @pytest.fixture
 def admission() -> AttachmentAdmission:
@@ -233,19 +233,19 @@ def test_office_interrupt_reaps_child_and_cleans_job(cancelled: bool, monkeypatc
                 child.kill()
                 child.wait(timeout=2)
 
-
 @pytest.fixture
 def gateway(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[tuple[int, list[bytes]]]:
     wires: list[bytes] = []
-
     def capture(envelope: ResidentTurnEnvelope, options: ResidentTurnOptions) -> Iterator[DecodedChunk]:
-        context = options.extra_turn_context or {}
+        context = dict(options.extra_turn_context or {})
         assert context.get("attachment_set") is dm.get_active_attachment_set()
         if dm.get_active_attachment_set():
             assert envelope.identity.ephemeral and not context["conversation_key"]
-        wires.append(adapter._driver.encode_turn(envelope.full_prompt, context))
+        driver = adapter._driver
+        assert isinstance(driver, StdioProbeIsolationProtocol)
+        context["cli_argv"] = driver.build_zero_canon_argv(driver.build_argv(["claude"], {"model": _MODEL, "review_profile": "Zero-Canon"}))
+        wires.append(driver.encode_turn(envelope.full_prompt, context))
         yield DecodedChunk(text="received", is_terminal=True)
-
     for flag in ("TELEMETRY", "RESILIENCE", "DETACHED_TURNS", "NONSTREAM_VIA_STREAM", "TRANSPORT_ROUTING"):
         monkeypatch.setenv(f"BRIDGE_{flag}_ENABLED", "0")
     for flag in ("STDIO_RESIDENT", "STDIO_SUPPRESS_BUILTIN_TOOLS", "ATTACHMENTS"):
@@ -274,7 +274,7 @@ def _post(port: int, fmt: str = "") -> tuple[int, str | None]:
         parts.append(_part(*_sample(fmt)))
     body = json.dumps({"model": _MODEL, "messages": [{"role": "user", "content": parts}]})
     with closing(HTTPConnection("127.0.0.1", port, timeout=30)) as conn:
-        conn.request("POST", "/v1/chat/completions", body, {"Authorization": "Bearer local-test", "Content-Type": "application/json"})
+        conn.request("POST", "/v1/chat/completions", body, {"Authorization": "Bearer local-test", "Content-Type": "application/json", "X-Review-Profile": "Zero-Canon"})
         response = conn.getresponse()
         return response.status, json.loads(response.read()).get("error", {}).get("code")
 

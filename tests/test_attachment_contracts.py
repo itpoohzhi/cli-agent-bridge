@@ -41,7 +41,6 @@ def test_admission_heavy_request_disjunction() -> None:
     assert gate.is_heavy_request(0, has_attachments=True) is True
     assert gate.is_heavy_request(0, has_attachments=False) is False
 
-
 def test_safe_defaults_and_layered_settings() -> None:
     defaults = AttachmentSettings()
     assert settings_from_mapping() == defaults
@@ -214,7 +213,8 @@ def test_current_duplicates_and_cached_text_on_wire() -> None:
     assert [b.source_index for b in files.blocks] == [0, 1, 2, 3]
     assert files.total_bytes == 4 * len(data)
     text = {"type": "text", "text": "cached", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
-    context = {"claude_content_blocks": [text], "attachment_set": files, "suppress_builtin_tools": True}
+    context = {"claude_content_blocks": [text], "attachment_set": files, "suppress_builtin_tools": True,
+               "cli_argv": ("claude", "--setting-sources", "user", "--strict-mcp-config", "--no-session-persistence", "--tools", "")}
     content = json.loads(encode_user_turn("fallback", context))["message"]["content"]
     source = {"type": "base64", "data": base64.b64encode(data).decode(), "media_type": mime}
     assert content == [text] + [{"type": "image", "source": source}] * 4

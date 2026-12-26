@@ -35,7 +35,7 @@ _ON = AttachmentSettings(office_enabled=True, heavy_admission_enabled=True, hist
 _DOC = AttachmentBlock("document", "text/plain", b"x", "digest", 1, source_turn=1)
 _FILES = AttachmentSet(blocks=(_DOC,), documents_present=1)
 _METHOD = "claude-inline-image"
-_SAFE = ("claude", "--no-session-persistence", "--tools", "")
+_SAFE = ("claude", "--setting-sources", "user", "--strict-mcp-config", "--no-session-persistence", "--tools", "")
 
 
 def test_output_symlink_refused_before_opening_pdf(tmp_path: Path) -> None:
@@ -91,7 +91,7 @@ def test_self_test_reaps_detached_descendant(
 ) -> None:
     proc, child = detached_tree
     event = Event()
-    settings = replace(_ON, stdin_kill_grace_s=0.5, stdin_poll_slice_s=0.1)
+    settings = replace(_ON, stdin_kill_grace_s=0.5, stdin_poll_slice_s=0.25)
     deadline = time.monotonic() + settings.office_timeout_s
     clock = SimpleNamespace(monotonic=time.monotonic, sleep=time.sleep)
 
@@ -114,7 +114,6 @@ def test_self_test_reaps_detached_descendant(
     with pytest.raises(ProcessLookupError):
         os.kill(child, 0)
 
-
 def test_single_monotonic_deadline_through_conversion(monkeypatch: pytest.MonkeyPatch) -> None:
     event = Event()
     clock = Mock()
@@ -122,7 +121,7 @@ def test_single_monotonic_deadline_through_conversion(monkeypatch: pytest.Monkey
     check = Mock(side_effect=lambda *a, **kw: setattr(clock.monotonic, "return_value", 12))
     run = Mock(side_effect=TimeoutError)
     monkeypatch.setattr(office, "time", clock)
-    monkeypatch.setattr(office, "_boot_id", lambda: "boot")
+    monkeypatch.setattr(office, "_boot_id", lambda *_: "boot")
     monkeypatch.setattr(office, "verify_sandbox_self_test", check)
     monkeypatch.setattr(office, "_run_soffice", run)
     with patch.object(sandbox, "time", clock), pytest.raises(AttachmentError):
@@ -153,7 +152,7 @@ def test_omission_on_text_turn_and_marker_cost(enabled: bool, turn: int) -> None
     assert plan.reason != "text_only" and not files.blocks and dm.has_attachments(files)
     (marker,) = files.markers
     assert marker.source_turn == 1 and "omitted" in marker.text
-    wire = encode_attachment_turn("Q", files, {"suppress_builtin_tools": True})
+    wire = encode_attachment_turn("Q", files, {"suppress_builtin_tools": True, "cli_argv": _SAFE})
     assert json.loads(wire)["message"]["content"][-1]["text"] == marker.text
     assert estimate_attachment_set_tokens(replace(files, markers=(replace(marker, text="x"),)), settings) == 1
 
@@ -190,17 +189,18 @@ def test_no_fd_requires_opt_in_and_receives_views() -> None:
     chunks = [item.args[0] for item in sink.write.call_args_list]
     assert all(isinstance(chunk, memoryview) for chunk in chunks) and chunks == [b"ab", b"c"]
 
-
 def test_legacy_frame_limit_and_poisoned_turn_escalation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BRIDGE_CLAUDE_P_STDIN_FULL_WRITE_ENABLED", "1")
     proc = Mock(pid=42)
     with patch.object(process_io, "get_process_start_time", return_value="start"):
-        handle = process_io.ResidentProcessHandle(proc, frame_max_bytes=2)
+        handle = process_io.ResidentProcessHandle(proc, stdin_max_bytes=2)
     with pytest.raises(full_write.StdioWriteError, match="limit"):
         handle.write(b"abc", policy=WritePolicy(enabled=False))
     proc.stdin.write.assert_not_called()
     driver = SimpleNamespace(encode_turn=lambda *_: b"x")
-    with patch.object(full_write, "write_all", side_effect=BrokenPipeError), \
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb", buffering=0) as proc.stdin, \
          patch.object(handle, "terminate_gracefully", side_effect=OSError) as stop, \
          patch.object(full_write, "terminate_process_group") as kill, pytest.raises(full_write.StdioWriteError) as exc:
         runtime_wire._send_turn_input(driver, handle, "Q", {}, 1)
@@ -209,9 +209,8 @@ def test_legacy_frame_limit_and_poisoned_turn_escalation(monkeypatch: pytest.Mon
     kill.assert_called_once_with(proc, 42, "start", cancel_grace_s=0.0, already_dead=False)
     proc.wait.assert_called_once()
 
-
 @pytest.mark.parametrize("context", [
-    {}, *[{"suppress_builtin_tools": value} for value in (None, False, "true")],
+    {}, *[{"suppress_builtin_tools": value, **ctx} for ctx in ({}, {"cli_argv": _SAFE}) for value in (None, False, "true")],
     {"suppress_builtin_tools": True, "cli_argv": [*_SAFE, "--add-dir", "/tmp"]},
     {"suppress_builtin_tools": True, "cli_argv": [*_SAFE[:-1], "Read"]},
 ])
@@ -284,7 +283,6 @@ def test_probe_flags_and_no_print_calls() -> None:
     for module in (probe, support):
         assert "print(" not in Path(module.__file__).read_text()
 
-
 def test_probe_auth_scope_and_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BRIDGE_KEY", "dummy-probe-key")
     monkeypatch.setenv("HUB_BRIDGE_URL", "http://127.0.0.1:8001/v1")
@@ -293,8 +291,10 @@ def test_probe_auth_scope_and_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     other = replace(request, hub_url="http://127.0.0.1:8002/v1")
     assert probe._http_request(request, part).get_header("Authorization") == "Bearer dummy-probe-key"
     assert not probe._http_request(other, part).has_header("Authorization")
-    doc = {"model": request.model, "binary_sha256": "a" * 64, "choices": [{"message": {"content": "red"}}]}
+    doc = {"backend": "claude-p", "model": request.model, "binary_sha256": "a" * 64, "choices": [{"message": {"content": "red"}}]}
     for change in ({}, {"binary_sha256": "b" * 64}, {"model": "other"}):
         raw = json.dumps(doc | change).encode()
         response = probe._decode_response(request, "a" * 64, 200, {"x-request-id": "probe-1"}, raw)
         assert response.passed is (not change)
+    del doc["backend"]
+    assert probe._decode_response(request, "a" * 64, 200, {"x-request-id": "probe-1"}, json.dumps(doc).encode()).passed is False
