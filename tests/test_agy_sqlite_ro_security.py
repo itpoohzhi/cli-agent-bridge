@@ -1,12 +1,22 @@
 from __future__ import annotations
 
+import os
 import sqlite3
 from collections.abc import Iterator
+from contextlib import ExitStack
 from pathlib import Path
+from threading import Event
+from unittest.mock import ANY, Mock, patch
 
 import pytest
 
 from adapters import agy_sqlite_ro as ro
+from adapters.agy_cid_binding import _ResumeAnchor
+from adapters.agy_config import AgyConfigResolver
+from adapters.agy_runtime import AgyRuntime
+from adapters.agy_state import AgyAdapterState
+from adapters.agy_turn_resume import ResumeRequest
+from core.backend_adapter import TurnContext, TurnResult
 
 CONNECT = sqlite3.connect
 TABLE = "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INT, status INT, step_payload BLOB)"
@@ -227,3 +237,64 @@ def test_missing_db_returns_missing_status(tmp_path: Path) -> None:
         ro.read_sqlite_max_idx(db, conv_dir=tmp_path).status
         is ro.SqliteReadStatus.MISSING
     )
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_cancelled_resume_anchor(before: bool) -> None:
+    event = Event()
+    ctx = TurnContext("m", "e", "p", cancel_event=event)
+    calls: list[str] = []
+
+    def provider(cid: str) -> int:
+        calls.append(cid)
+        event.set()
+        return 7
+
+    if before:
+        event.set()
+    assert _ResumeAnchor(ctx, provider, Mock()).read("cid") is None
+    assert calls == ([] if before else ["cid"])
+
+
+def test_injected_spawn_flag(tmp_path: Path) -> None:
+    state, cfg = AgyAdapterState("test", tmp_path), AgyConfigResolver(tmp_path, {})
+    assert AgyRuntime(state, cfg, spawn_fn=None).has_injected_spawn is False
+    assert AgyRuntime(state, cfg, spawn_fn=Mock()).has_injected_spawn is True
+
+
+@pytest.mark.parametrize("cwd", ["/workspace", ""])
+def test_resume_request_cwd(tmp_path: Path, cwd: str) -> None:
+    ctx = TurnContext("m", "e", "p", cwd=cwd)
+    state = AgyAdapterState("test", tmp_path)
+    runtime = AgyRuntime(state, AgyConfigResolver(tmp_path, {}))
+    with patch.object(runtime._resume, "run", return_value=TurnResult()) as run:
+        _ = runtime.execute_turn(ctx, None)
+    run.assert_called_once_with(ResumeRequest(ctx, ctx.prompt, cwd, False), ANY)
+
+
+def test_admit_rejects_wrong_inode(wal: tuple[Path, sqlite3.Connection]) -> None:
+    db, _ = wal
+    expected, other, fstat = db.stat(), db.with_name("cid.db-wal").stat(), os.fstat
+
+    def swapped(fd: int) -> os.stat_result:
+        info = fstat(fd)
+        return other if os.path.samestat(info, expected) else info
+
+    with patch.object(os, "fstat", swapped), ExitStack() as stack:
+        with pytest.raises(PermissionError):
+            _ = ro._admit(db, db.parent, stack)
+        assert ro.read_sqlite_snapshot(db).status is ro.SqliteReadStatus.UNSAFE_PATH
+
+
+def test_wrong_database_list_path(wal: tuple[Path, sqlite3.Connection]) -> None:
+    db, _ = wal
+
+    def register(conn: sqlite3.Connection | None) -> None:
+        if conn is not None:
+            conn.row_factory = lambda _, row: (
+                (0, "main", "other.db") if row == (0, "main", str(db)) else row
+            )
+
+    hooks = ro.SqliteReadHooks(register_conn=register)
+    result = ro.read_sqlite_snapshot(db, hooks=hooks)
+    assert (result.status, result.rows) == (ro.SqliteReadStatus.UNSAFE_PATH, ())
