@@ -32,6 +32,9 @@ from tests.bridge_testlib import load_raw_fleet  # noqa: E402
 MODEL = "gemini-4-hydrogen"
 AUTH_KEY = "test-key"
 MARKER = "ZERO_CANON_E2E_OK"
+FAKE_EGRESS_HOST = "127.0.0.1"
+FAKE_FRONT_PORT = 20920
+FAKE_GEOROUTER_PORT = 20921
 
 
 @dataclass
@@ -112,13 +115,19 @@ def seed_home(home: Path, *, auth: bool) -> None:
     settings = home / ".gemini" / "antigravity-cli" / "settings.json"
     settings.parent.mkdir(parents=True, exist_ok=True)
     settings.write_text("{}", encoding="utf-8")
+    egress_payload = {
+        "front_alive": True,
+        "georouter_alive": True,
+        "front_host": FAKE_EGRESS_HOST,
+        "front_port": FAKE_FRONT_PORT,
+        "georouter_host": FAKE_EGRESS_HOST,
+        "georouter_port": FAKE_GEOROUTER_PORT,
+        "proxy_url": f"http://{FAKE_EGRESS_HOST}:{FAKE_FRONT_PORT}",
+    }
     egress_bin = home / ".config" / "antigravity-egress" / "bin" / "agy-egress-env"
     egress_bin.parent.mkdir(parents=True, exist_ok=True)
     egress_bin.write_text(
-        "#!/usr/bin/env python3\nimport json\nprint(json.dumps({"
-        "'front_alive': True, 'georouter_alive': True, 'front_host': '127.0.0.1', "
-        "'front_port': 20920, 'georouter_host': '127.0.0.1', 'georouter_port': 20921, "
-        "'proxy_url': 'http://127.0.0.1:20920'}))\n",
+        f"#!/usr/bin/env python3\nprint({json.dumps(egress_payload)!r})\n",
         encoding="utf-8",
     )
     egress_bin.chmod(0o755)

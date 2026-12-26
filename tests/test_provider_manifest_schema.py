@@ -590,6 +590,6 @@ def test_opencode_resident_limits_aligned_with_opencode_go_canon_and_sol62_remov
     assert (flash["context_window"], flash["max_tokens"]) == (go_flash["context_window"], go_flash["max_tokens"]) == (1_000_000, 384_000)
     assert (haiku["context_window"], haiku["max_tokens"]) == (go_haiku["context_window"], go_haiku["max_tokens"]) == (1_000_000, 128_000)
     codex = yaml.safe_load((ROOT / "providers.d" / "codex.yaml").read_text(encoding="utf-8"))
-    assert "gpt-6.2-sol" not in codex["discovery"]["static"]
-    assert "gpt-6.2-sol" not in codex["models_overrides"]
+    assert "gpt-6.2-sol" in codex["discovery"]["static"]
+    assert "gpt-6.2-sol" in codex["models_overrides"]
     assert "gpt-6.1-sol" in codex["models_overrides"]

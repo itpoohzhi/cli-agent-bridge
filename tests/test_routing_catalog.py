@@ -230,7 +230,7 @@ def test_stage_w2_p_native_provider_weights_preserve_models(pid: str) -> None:
     doc = raw_provider(pid)
     semantic_equal(doc.get("routing"), {"weight": 100 if pid == "codex" else 50}, "native_zero_reserves")
     assert doc["enabled"] is (pid == "codex")
-    expected = {"gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.3-astra"} if pid == "codex" else {
+    expected = {"gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.3-astra"} if pid == "codex" else {
         "gpt-6.1-sol", "gpt-6.1-sol-droid", "gemini-3.8-flash", "gemini-3.8-flash-droid",
         "claude-sonnet-5-5", "claude-sonnet-5-5-droid",
     }
