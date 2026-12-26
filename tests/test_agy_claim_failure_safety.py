@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hashlib
+import logging
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -8,7 +11,7 @@ import pytest
 
 from adapters import agy_resume_decision_log as dlog
 from adapters.agy_resume_guard import ResumeCidMismatch, ResumeStreamTainted
-from adapters.agy_turn_resume import AgyTurnResume, ResumeAttempt, ResumeRequest
+from adapters.agy_turn_resume import AgyTurnResume, ResumeAttempt, ResumeRequest, _reject_reason
 from core.agy_conversation_store import AgyConversationStore, ConversationRecord
 from core.agy_resume_plan import TurnShape, shape_fingerprint
 from core.backend_adapter import TurnContext, TurnResult, Usage
@@ -209,3 +212,80 @@ def test_pre_emit_fallback_failure_never_restores_claimed_record(
 
     assert seen_resumes == [True, False] and res.rc == 1
     assert store.peek(key) is None and store.size() == 0 and commit_after_claim == 0
+
+
+@dataclass(frozen=True)
+class _LogStartCase:
+    reason: str
+    enabled: bool
+    is_resume: bool
+    key: tuple[str, str] | None
+    expected_action: str | None
+
+
+class _StopSpy:
+    def __init__(self) -> None:
+        self.stop_calls = 0
+
+    def stop(self) -> None:
+        self.stop_calls += 1
+
+
+@pytest.mark.parametrize(
+    ("result_kw", "guard_kw", "expected"),
+    [
+        ({"rc": 0, "err": "", "state": "done"}, {"ended_on_result": True, "cid": _CID_T1, "tainted": False}, ""),
+        ({"rc": 0, "err": "", "state": "done"}, {"ended_on_result": False, "cid": _CID_T1, "tainted": False}, "guard_rejected"),
+        ({"rc": 0, "err": "", "state": "done"}, {"ended_on_result": True, "cid": "", "tainted": False}, "guard_rejected"),
+        ({"rc": 0, "err": "", "state": "done"}, {"ended_on_result": True, "cid": _CID_T1, "tainted": True}, "guard_rejected"),
+        ({"rc": 1, "err": "", "state": "done"}, {"ended_on_result": True, "cid": _CID_T1, "tainted": False}, "turn_failed"),
+        ({"rc": 0, "err": "boom", "state": "done"}, {"ended_on_result": True, "cid": _CID_T1, "tainted": False}, "turn_failed"),
+        ({"rc": 0, "err": "", "state": "error"}, {"ended_on_result": True, "cid": _CID_T1, "tainted": False}, "turn_failed"),
+    ],
+)
+def test_reject_reason_covers_turn_and_guard_branches(
+    result_kw: dict[str, Any], guard_kw: dict[str, Any], expected: str
+) -> None:
+    result = TurnResult(text="ok", usage=Usage(input_tokens=1), **result_kw)
+    guard = cast("Any", SimpleNamespace(**guard_kw))
+    assert _reject_reason(result, guard) == expected
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _LogStartCase("flag_off", False, False, None, None),
+        _LogStartCase("flag_off", True, False, None, None),
+        _LogStartCase("zero_canon", False, False, None, None),
+        _LogStartCase("zero_canon", True, False, None, "bypass"),
+        _LogStartCase("no_record", False, False, ("s", "fp"), "replay"),
+        _LogStartCase("no_record", True, False, ("s", "fp"), "replay"),
+        _LogStartCase("resumed", True, True, ("s", "fp"), "resume"),
+    ],
+)
+def test_log_start_filters_and_selects_action(case: _LogStartCase, caplog: pytest.LogCaptureFixture) -> None:
+    resume = AgyTurnResume(AgyConversationStore(), enabled=lambda: case.enabled)
+    ctx = TurnContext(model="m", effort="e", prompt=_PROMPT_T1, conversation_id=_CID_T1 if case.is_resume else "")
+    attempt = ResumeAttempt(ctx, _PROMPT_T1, case.is_resume, cast("Any", SimpleNamespace()), None, case.reason, "m", len(_PROMPT_T1))
+    with caplog.at_level(logging.INFO, logger="adapters.agy_turn_resume"):
+        resume._log_start(attempt, case.key)
+    msgs = [rec.getMessage() for rec in caplog.records if "agy_resume_decision" in rec.getMessage()]
+    if case.expected_action is None:
+        assert msgs == []
+        return
+    assert len(msgs) == 1 and f"action={case.expected_action} reason={case.reason} " in msgs[0]
+    if case.is_resume:
+        assert f"cid_sha8={hashlib.sha256(_CID_T1.encode()).hexdigest()[:8]} " in msgs[0]
+
+
+@pytest.mark.parametrize("method", ["begin_drain", "close"])
+@pytest.mark.parametrize(("owns", "has_store"), [(True, True), (False, True), (True, False)])
+def test_lifecycle_stop_respects_flag_store_ownership(method: str, owns: bool, has_store: bool) -> None:
+    store = AgyConversationStore()
+    spy = _StopSpy()
+    resume = AgyTurnResume(store, enabled=lambda: True, flag_store=cast("Any", spy) if has_store else None, owns_flag_store=owns)
+    _seed_turn1(resume, store, _Identity(f"scoped-{method}-{owns}-{has_store}"))
+    assert store.size() == 1
+    getattr(resume, method)()
+    assert store.size() == 0
+    assert spy.stop_calls == (1 if owns and has_store else 0)

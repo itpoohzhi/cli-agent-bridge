@@ -247,3 +247,19 @@ def test_build_echo_policy_stays_conservative_without_allowlist() -> None:
     )
     corrupt = AgyToolGuardFlags(echo_dedup_mode="active", exact_tool_result_mode="active", corrupt=True)
     assert dlog.build_echo_policy(corrupt, schemas, repeatable_tool_names=["read_file"]) == EchoPolicy()
+
+
+@pytest.mark.parametrize(
+    ("prompt", "offset", "max_chars", "expected"),
+    [
+        ("abcdef", -1, 4, "-"),
+        ("abcdef", -1, 256, "-"),
+        ("abcdef", len("abcdef"), 4, "-"),
+        ("abcdef", 0, 0, "-"),
+        ("abcdef", 0, 1, _sha8("a")),
+        ("abcdef", 0, 4, _sha8("abcd")),
+        ("abcdef", 1, 3, _sha8("bcd")),
+    ],
+)
+def test_hash_snippet_boundaries(prompt: str, offset: int, max_chars: int, expected: str) -> None:
+    assert dlog.hash_snippet(prompt, offset, max_chars) == expected
