@@ -206,12 +206,39 @@ def test_f009_f050_f052_binder_lease_hop_and_ttl_validation() -> None:
         binder.record_gateway_hop(lease_a.lease_id, wrong_hop)
     with pytest.raises(LeaseError):
         binder.record_gateway_hop(lease_a.lease_id, wrong_hop, not_reached=True)
-    for bad_ttl in (1e308, 1e-12):
+    from typing import cast
+
+    for bad_ttl in (1e308, 1e-12, True, 0.0, -1.0, float("nan"), float("inf")):
         with pytest.raises(LeaseError):
             binder.acquire("cid-ttl", "http://127.0.0.1:8080", ttl_s=bad_ttl)
+    with pytest.raises(LeaseError):
+        binder.acquire("cid-ttl", "http://127.0.0.1:8080", ttl_s=cast(float, cast(object, "bad")))
+    with pytest.raises(LeaseError):
+        GatewayTraceBinder(env={"BRIDGE_AGY_TRACE_LEASE_TTL_S": "nan"})
 
 
 def test_f023_future_annotations_is_line_one() -> None:
     root = Path(__file__).resolve().parents[2]
     for rel in ("core/agy_trace_v2.py", "adapters/agy_gateway_trace_v2.py"):
         assert (root / rel).read_text(encoding="utf-8").splitlines()[0] == "from __future__ import annotations"
+
+
+def test_add_turn_usage_optional_fields_and_source_fallback() -> None:
+    from core.turn_usage import TurnUsage
+    from core.turn_usage_accumulator import _add_turn_usage
+
+    prev = TurnUsage(10, 2, None, None, None, "agy_stream_json", None)
+    delta = TurnUsage(5, 1, 3, None, None, "", 1.5)
+    assert _add_turn_usage(prev, delta) == TurnUsage(15, 3, 3, None, None, "agy_stream_json", 1.5)
+
+    rev = _add_turn_usage(
+        TurnUsage(10, 2, 4, None, None, "agy_stream_json", 2.0),
+        TurnUsage(5, 1, None, None, None, "", None),
+    )
+    assert rev == TurnUsage(15, 3, 4, None, None, "agy_stream_json", 2.0)
+
+    both = _add_turn_usage(
+        TurnUsage(10, 2, 4, None, None, "agy_stream_json", 2.0),
+        TurnUsage(5, 1, 3, None, None, "agy_stream_json", 1.5),
+    )
+    assert both == TurnUsage(15, 3, 7, None, None, "agy_stream_json", 3.5)
