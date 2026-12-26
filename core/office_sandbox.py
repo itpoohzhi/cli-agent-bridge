@@ -284,7 +284,7 @@ def verify_sandbox_self_test(settings: AttachmentSettings, job_dir: Path, *,
             assert proc.stdout is not None
             with proc.stdout:
                 if proc.args != argv:
-                    supervise(proc, settings, deadline, cancel)
+                    supervise(proc, settings, deadline, cancel, sandboxed=True)
                     raise failed("sandbox self-test failed", "unexpected command")
                 supervise(proc, settings, deadline, cancel, sandboxed=True)
                 os.set_blocking(proc.stdout.fileno(), False)

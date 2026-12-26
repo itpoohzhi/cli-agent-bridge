@@ -146,10 +146,10 @@ def _enqueue_locked(proc: subprocess.Popen[bytes]) -> None:
     """Атомарно передаём в очередь только резерв текущего процесса."""
     global _reserved
     frames = _slot_frames()
-    if not frames or not frames[-1]:
-        raise RuntimeError("office_reaper_slot_missing")
     if proc in _deferred:
         return
+    if not frames or not frames[-1]:
+        raise RuntimeError("office_reaper_slot_missing")
     _deferred.append(proc)
     frames[-1] = False
     _reserved -= 1
@@ -164,9 +164,9 @@ def defer_reap(proc: subprocess.Popen[bytes]) -> None:
         if proc.poll() is not None:
             return
     with _defer_lock:
-        _ensure_reaper_locked()
         _enqueue_locked(proc)
         _reaper_wake.set()
+        _ensure_reaper_locked()
 
 
 def reap_leader(proc: subprocess.Popen[bytes], end: float) -> None:
