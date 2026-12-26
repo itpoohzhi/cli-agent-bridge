@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from core.attachment_contract import AttachmentBlock, AttachmentSet, settings_from_mapping
 from core.attachment_history import canonicalize_history
 from core.backend_adapter import strip_bridge_secrets
+from core.delivery_methods import get_active_attachment_set, has_attachments
 from core.subbridge_zero_canon import is_zero_canon_profile
 from core.zero_canon_fs import _SECRET_ENV_EXACT, _SECRET_ENV_SUFFIXES
 from core.exec_profile_host import ExecProfileService, get_exec_service
@@ -120,11 +121,7 @@ def _server_attachments(
     if protocol != _ATTACHMENT_PROTOCOL:
         return None
     raw: object = data.get("attachment_set")
-    current = raw if isinstance(raw, AttachmentSet) else None
-    if current is None:
-        from core.delivery_methods import get_active_attachment_set
-
-        current = get_active_attachment_set()
+    current = raw if isinstance(raw, AttachmentSet) else get_active_attachment_set()
     history = next(
         (found for key in _HISTORY_BLOCK_KEYS if (found := _attachment_blocks(data.get(key)))), ()
     )
@@ -135,6 +132,7 @@ def _server_attachments(
 
 def _apply_attachments(
     adapter: Any,
+    data: Mapping[str, Any],
     current: AttachmentSet,
     history: tuple[AttachmentBlock, ...],
     context: dict[str, Any],
@@ -149,7 +147,14 @@ def _apply_attachments(
     settings = settings_from_mapping(
         cast(Mapping[str, object], base) if isinstance(base, Mapping) else None, os.environ
     )
-    active = canonicalize_history(history, current.blocks, settings).active_set
+    current_turn = data.get("current_turn")
+    if type(current_turn) is not int or current_turn < 0:
+        messages = data.get("messages")
+        items = cast(Sequence[object], messages) if isinstance(messages, (list, tuple)) else ()
+        current_turn = sum(
+            1 for msg in items if isinstance(msg, Mapping) and msg.get("role") == "user"
+        ) or None
+    active = canonicalize_history(history, current.blocks, settings, current_turn=current_turn).active_set
     context["attachment_set"] = replace(
         active, version=current.version, markers=(*current.markers, *active.markers)
     )
@@ -160,7 +165,7 @@ def _isolate_attachment_turn(
 ) -> ResidentTurnEnvelope:
     """Ход с вложениями не должен попадать в тёплую сессию (в т.ч. только с PDF)."""
     active: object = context.get("attachment_set")
-    if not isinstance(active, AttachmentSet) or not (active.blocks or active.markers):
+    if not isinstance(active, AttachmentSet) or not has_attachments(active):
         return envelope
     if envelope.identity.ephemeral:
         return envelope
@@ -180,7 +185,7 @@ def _resident_context(
     attachments = _server_attachments(adapter._protocol, data)
     if attachments is not None:
         # data[images] не декодируем повторно: те же картинки уже лежат в AttachmentSet.
-        _apply_attachments(adapter, *attachments, context)
+        _apply_attachments(adapter, data, *attachments, context)
     else:
         from core.stdio_resident.inline_image_wire import normalize_inline_images
 
@@ -211,7 +216,7 @@ def prepare_resident_chat(
     )
     context = _resident_context(adapter, data, envelope, raw_prompt)
     envelope = _isolate_attachment_turn(envelope, context)
-    native =exec_plan is not None and exec_plan.execution_mode == "server"
+    native = exec_plan is not None and exec_plan.execution_mode == "server"
     if native:
         assert exec_plan is not None
         context.update(
