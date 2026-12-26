@@ -24,8 +24,32 @@ _HYPERLINK_TARGET = re.compile(
 )
 
 
+def _invalid(message: str) -> AttachmentError:
+    return make_attachment_error("attachment_invalid_structure", message)
+
+
 def _is_xml_content_type(content_type: str) -> bool:
-    return "xml" in content_type or "vml" in content_type
+    mime = content_type.split(";", 1)[0].strip().lower()
+    return mime.endswith(("+xml", "+vml")) or mime in (
+        "application/xml", "text/xml", "application/vnd.openxmlformats-officedocument.vml+xml",
+        "application/vnd.ms-vml",
+    )
+
+
+def _override_key(part_name: str) -> str:
+    """Декодирует URI до проверки пути, чтобы normpath не скрыл выход за корень."""
+    try:
+        path = unquote(part_name, errors="strict").replace("\\", "/")
+    except UnicodeDecodeError as error:
+        raise _invalid("Некорректная кодировка PartName") from error
+    if re.search(r"%(?![0-9a-fA-F]{2})|[?#]", part_name) or _UNSAFE_TARGET.search(path):
+        raise _invalid("Недопустимый URI PartName")
+    if path.startswith("//") or path.endswith("/") or ".." in path.split("/"):
+        raise _invalid("Небезопасный путь PartName")
+    key = posixpath.normpath(path.lstrip("/")).casefold()
+    if key == "." or ":" in key.split("/", 1)[0]:
+        raise _invalid("Недопустимое имя части PartName")
+    return key
 
 
 class ContentTypeMap:
@@ -45,18 +69,27 @@ class ContentTypeMap:
                     "Макросный тип содержимого запрещён",
                 )
         kind = tag.rpartition("}")[2]
-        content_type = attrs.get("ContentType", "").lower()
         if kind == "Default" and "Extension" in attrs:
-            self._defaults[attrs["Extension"].casefold()] = content_type
-        elif kind == "Override" and "PartName" in attrs:
-            path = attrs["PartName"].replace("\\", "/").lstrip("/")
-            self._overrides[posixpath.normpath(path).casefold()] = content_type
+            mapping, key = self._defaults, attrs["Extension"].casefold()
+        elif kind == "Override":
+            mapping, key = self._overrides, _override_key(attrs.get("PartName", ""))
+        else:
+            return
+        if key in mapping:
+            raise _invalid("Повторная или конфликтующая декларация ContentType")
+        mapping[key] = attrs.get("ContentType", "")
 
     def is_xml(self, key: str) -> bool:
+        """Проверка по суффиксу защищает XML от DTD даже без декларации типа."""
+        key = key.casefold()
+        return key.endswith((".xml", ".rels", ".vml")) or self.has_xml_declaration(key)
+
+    def has_xml_declaration(self, key: str) -> bool:
         """Явный тип части приоритетнее типа по расширению."""
+        key = key.casefold()
         extension = posixpath.splitext(key)[1].removeprefix(".")
         content_type = self._overrides.get(key, self._defaults.get(extension, ""))
-        return key.endswith((".xml", ".rels", ".vml")) or _is_xml_content_type(content_type)
+        return _is_xml_content_type(content_type)
 
 
 def _external_link() -> AttachmentError:

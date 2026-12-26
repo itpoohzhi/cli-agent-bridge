@@ -213,22 +213,22 @@ def _webp_frame_dimensions(kind: bytes, body: memoryview) -> tuple[int, int]:
     raise _invalid("WebP: не распознан заголовок кадра")
 
 
-def _check_anmf(body: memoryview, canvas: tuple[int, int] | None, budget: Iterator[int]) -> None:
+def _check_anmf(body: memoryview, canvas: tuple[int, int], budget: Iterator[int]) -> None:
     """Проверяет прямоугольник кадра и вложенные чанки в пределах ANMF."""
-    if canvas is None or len(body) < _ANMF_HEADER_LEN:
-        raise _invalid("WebP: ANMF без холста или полного заголовка")
     half_x, half_y, w, h = (int.from_bytes(body[i:i + 3], "little") for i in range(0, 12, 3))
     width, height = w + 1, h + 1
     if 2 * half_x + width > canvas[0] or 2 * half_y + height > canvas[1]:
         raise _invalid("WebP: кадр выходит за границы холста")
-    has_frame = False
-    for kind, frame in _iter_webp_chunks(body[_ANMF_HEADER_LEN:], budget):
-        if kind in (b"VP8 ", b"VP8L"):
-            if _webp_frame_dimensions(kind, frame) != (width, height):
-                raise _invalid("WebP: размеры кадра не совпадают с ANMF")
-            has_frame = True
-    if not has_frame:
-        raise _invalid("WebP: в ANMF отсутствует кадр с данными")
+    chunks = _iter_webp_chunks(body[_ANMF_HEADER_LEN:], budget)
+    kind, frame = next(chunks, (b"", body))
+    allowed = (b"VP8 ", b"VP8L")
+    if kind == b"ALPH":
+        kind, frame = next(chunks, (b"", body))
+        allowed = (b"VP8 ",)
+    if kind not in allowed or _webp_frame_dimensions(kind, frame) != (width, height):
+        raise _invalid("WebP: неверный битстрим или размеры кадра ANMF")
+    if any(tag in (b"ALPH", b"VP8 ", b"VP8L", b"VP8X", b"ANIM", b"ANMF") for tag, _ in chunks):
+        raise _invalid("WebP: недопустимый чанк после битстрима ANMF")
 
 
 def _webp_dimensions(data: bytes, max_chunks: int) -> tuple[int, int]:
@@ -241,15 +241,16 @@ def _webp_dimensions(data: bytes, max_chunks: int) -> tuple[int, int]:
     if first is None:
         raise _invalid("WebP: отсутствует кадр с данными")
     dimensions = _webp_frame_dimensions(*first)
-    canvas = dimensions if first[0] == b"VP8X" else None
-    has_frame = canvas is None
+    has_frame = first[0] != b"VP8X"
     for kind, body in chunks:
         if kind in (b"VP8 ", b"VP8L"):
             if _webp_frame_dimensions(kind, body) != dimensions:
                 raise _invalid("WebP: размеры кадра не совпадают с холстом")
             has_frame = True
         elif kind == b"ANMF":
-            _check_anmf(body, canvas, budget)
+            if first[0] != b"VP8X" or len(body) < _ANMF_HEADER_LEN:
+                raise _invalid("WebP: ANMF без холста или полного заголовка")
+            _check_anmf(body, dimensions, budget)
             has_frame = True
     if not has_frame:
         raise _invalid("WebP: отсутствует кадр с данными")

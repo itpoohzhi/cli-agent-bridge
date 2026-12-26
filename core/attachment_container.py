@@ -31,6 +31,7 @@ _UTF8_FLAG = 0x800
 _XML_FORBIDDEN = re.compile(rb"\x00|<!DOCTYPE|<!ENTITY", re.IGNORECASE)
 _XML_OVERLAP = len(b"<!DOCTYPE") - 1
 _CONTENT_TYPES = "[content_types].xml"
+_INVALID_LINK_SOURCE = "Исходная часть внешней связи не имеет XML-типа"
 _PRESENTATION = "ppt/presentation.xml"
 _SLIDES_DIR = "ppt/slides"
 _SYMLINK_MODE = 0o120000
@@ -149,6 +150,9 @@ def _xml_parser(
     key: str, links: dict[str, set[str]], types: ContentTypeMap,
 ) -> expat.XMLParserType | None:
     """Потоковые обработчики метаданных и ссылок не строят дерево XML."""
+    # Суффикс требует проверки DTD, но сам по себе не разрешает разбор источника.
+    if key in links and not types.has_xml_declaration(key):
+        raise _invalid(_INVALID_LINK_SOURCE)
     parser = expat.ParserCreate(namespace_separator="}")
     if key == _CONTENT_TYPES:
         parser.StartElementHandler = types.scan
@@ -223,11 +227,13 @@ def _entry_phase(key: str) -> int:
 
 
 def _check_link_sources(
-    index: dict[str, zipfile.ZipInfo], links: dict[str, set[str]],
+    index: dict[str, zipfile.ZipInfo], links: dict[str, set[str]], types: ContentTypeMap,
 ) -> None:
-    """Только обычные части проверены через check_link_usage после чтения связей."""
-    for key in links:
-        if key not in index or key == _CONTENT_TYPES or key.endswith(".rels"):
+    """Каждый источник должен попасть в XML-разбор с check_link_usage."""
+    for source in links:
+        if source not in index or not types.is_xml(source):
+            raise _invalid(_INVALID_LINK_SOURCE)
+        if source == _CONTENT_TYPES or source.endswith(".rels"):
             raise _invalid("Не удалось определить исходную часть внешней связи OOXML")
 
 
@@ -258,10 +264,10 @@ def _inspect_archive(
     for key in sorted(index, key=_entry_phase):
         info = index[key]
         _check_local_header(data, info)
-        xml = key in links or types.is_xml(key)
+        xml = types.is_xml(key)
         parser = _xml_parser(key, links, types) if xml else None
         total += _read_entry(archive, info, limit - total, xml, parser)
-    _check_link_sources(index, links)
+    _check_link_sources(index, links, types)
     slides = sum(1 for key in index if _is_slide(key))
     return ContainerInfo(mime, len(infos), total, slides, bool(links))
 
