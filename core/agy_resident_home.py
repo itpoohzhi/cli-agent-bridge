@@ -14,6 +14,7 @@ import re
 import subprocess
 from types import MappingProxyType
 from typing import Final, Protocol, runtime_checkable
+import uuid
 
 from core.agy_clean_home import is_zero_canon_turn
 from core.agy_zero_canon import AGY_ZC_AUTH_RELPATHS
@@ -254,11 +255,12 @@ class ResidentHomeStore:
             ensure_private_dir(self.root, 0o700)
         except (OSError, RuntimeError) as exc:
             raise ResidentHomeError(f"failed to prepare root {self.root}: {exc}") from exc
-        slot_dir = self.root / f"slot-{key.key_digest()}-{generation}"
+        slot_dir = self.root / f"slot-{key.key_digest()}-{generation}-{uuid.uuid4().hex[:12]}"
         if slot_dir.is_symlink():
             raise ResidentHomeError(f"slot_dir must not be a symlink: {slot_dir}")
         try:
-            ensure_private_dir(slot_dir, 0o700)
+            slot_dir.mkdir(mode=0o700, exist_ok=False)
+            os.chmod(slot_dir, 0o700)
             self._populate_slot_home(slot_dir, source_home)
         except Exception as exc:
             _safe_remove(slot_dir)
@@ -268,6 +270,8 @@ class ResidentHomeStore:
         return slot_dir
 
     def remove_slot_home(self, home_path: Path) -> None:
+        if home_path.is_symlink() or home_path.parent != self.root:
+            raise ResidentHomeError(f"slot home must be direct non-symlink child of root: {home_path}")
         root_res, target_res = self.root.resolve(strict=False), home_path.resolve(strict=False)
         if target_res == root_res or not target_res.is_relative_to(root_res):
             raise ResidentHomeError(f"slot home outside root: {home_path}")

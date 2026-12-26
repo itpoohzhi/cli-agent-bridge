@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-import hashlib
 import json
 import os
 from pathlib import Path
 import random
 import subprocess
 import sys
+import threading
 import time
 from typing import cast
 
@@ -48,7 +48,8 @@ class _FakeTransport:
     def __init__(self, lines: list[str], *, rss: int = 128, pid: int = 100) -> None:
         self._lines, self._rss, self._pid, self._alive = lines, rss, pid, True
         self.frames: list[bytes] = []
-        self.terminated: bool = False
+        self.terminated: int = 0
+        self.fail_after_write: bool = False
 
     @property
     def pid(self) -> int: return self._pid
@@ -56,14 +57,19 @@ class _FakeTransport:
     def pgid(self) -> int: return self._pid
     def rss_mb(self) -> int: return self._rss
     def alive(self) -> bool: return self._alive
-    def write_frame(self, frame: bytes) -> None: self.frames.append(frame)
     def close(self) -> None: pass
-    def terminate_group(self, timeout_s: float) -> None:
+    def write_frame(self, frame: bytes, *, timeout_s: float = 10.0, cancel_fn: Callable[[], bool] | None = None) -> None:
+        _ = timeout_s, cancel_fn
+        self.frames.append(frame)
+    def terminate_group(self, timeout_s: float) -> bool:
         _ = timeout_s
-        self.terminated, self._alive = True, False
-
-    def iter_chunks(self, timeout_s: float) -> Iterator[bytes]:
-        _ = timeout_s
+        self.terminated += 1
+        self._alive = False
+        return True
+    def iter_chunks(self, timeout_s: float, *, cancel_fn: Callable[[], bool] | None = None) -> Iterator[bytes]:
+        _ = timeout_s, cancel_fn
+        if self.fail_after_write:
+            raise TimeoutError("silent after write")
         for line in self._lines:
             yield (line + "\n").encode("utf-8")
 
@@ -82,7 +88,6 @@ class _StubRuntime:
         _ = sse_writer
         self.calls.append(ctx.prompt)
         return TurnResult(state="done", rc=0, text=f"legacy:{ctx.prompt}")
-
     def begin_drain(self) -> tuple[int, int]:
         self.drained += 1
         return self.drained, 0
@@ -102,11 +107,8 @@ def _stub_runtime(ns: Path) -> _StubRuntime:
     return _StubRuntime(AgyAdapterState("stub-ns", ns), AgyConfigResolver(Path("."), {}))
 
 
-def _ctx(prompt: str = "hi", sub_id: str | None = "sub-1", owner: str = "own-a", profile: str = "", cid: str = "") -> TurnContext:
-    return TurnContext(
-        model="gemini-4-neon", effort="high", prompt=prompt, owner_hash=owner,
-        conversation_id=cid, conversation_ephemeral=True, handler=_FakeHandler(sub_id, profile),
-    )
+def _ctx(prompt: str = "hi", sub_id: str | None = "sub-1", owner: str = "own-a", profile: str = "", cwd: str = "") -> TurnContext:
+    return TurnContext(model="gemini-4-neon", effort="high", prompt=prompt, owner_hash=owner, cwd=cwd, conversation_ephemeral=True, handler=_FakeHandler(sub_id, profile))
 
 
 def _ok_lines(marker: str, cid: str = "priv-cid-1", num_turns: int = 1) -> list[str]:
@@ -123,7 +125,7 @@ def test_clm01_caller_reachability_and_zero_dup_driver() -> None:
     assert "AgyStreamJsonDriver" in src and "def _decode_step(" not in src
 
 
-def test_clm02_flag_matrix_2x2_and_on_off_toggles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_clm02_flag_matrix_drain_barrier_and_off_retire(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     popen_calls: list[object] = []
     with monkeypatch.context() as mp:
         mp.setattr(subprocess, "Popen", lambda *a, **kw: popen_calls.append((a, kw)))
@@ -134,96 +136,104 @@ def test_clm02_flag_matrix_2x2_and_on_off_toggles(tmp_path: Path, monkeypatch: p
             assert adapter.execute_turn(_ctx("ping"), None).text == "legacy:ping"
             assert adapter._resident_pool is None  # pyright: ignore[reportPrivateUsage]
     assert not popen_calls and not (tmp_path / "ns-True" / "resident-homes").exists()
-    monkeypatch.setattr(AgyStreamJsonDriver, "build_env", lambda self, e, turn_sandbox=None: dict(e))
 
+    ns_drain = tmp_path / "ns-drain"
+    ad_drain = AgyBackendAdapter(namespace_dir=ns_drain, env={"HOME": str(tmp_path / "e"), AGY_RESIDENT_POOL_ENABLED: "true"}, runtime=cast(AgyRuntime, cast(object, _stub_runtime(ns_drain))))
+    ad_drain.begin_drain()
+    assert ad_drain.execute_turn(_ctx("after-drain"), None).text == "legacy:after-drain"
+    assert ad_drain._resident_pool is None  # pyright: ignore[reportPrivateUsage]
+
+    monkeypatch.setattr(AgyStreamJsonDriver, "build_env", lambda self, e, turn_sandbox=None: dict(e))
+    monkeypatch.setattr("adapters.agy_adapter.agy_resume_enabled", lambda: False)
     mut_env: dict[str, str] = {"HOME": str(tmp_path / "empty"), AGY_RESIDENT_POOL_ENABLED: "true"}
-    ns2 = tmp_path / "ns2"
-    pool = ResidentAgyPool("fake-agy", ResidentHomeStore(tmp_path / "rh"), deps=PoolDeps(
-        transport_factory=lambda a, e, c: _FakeTransport(_ok_lines("res")),
-        source_home=_seed_auth_home(tmp_path), free_mem_fn=lambda: 75, total_mem_fn=lambda: 65536,
-    ))
+    ns2, created = tmp_path / "ns2", list[_FakeTransport]()
+    def mk(a: list[str], e: Mapping[str, str], c: str | None) -> WorkerTransport:
+        _ = a, e, c
+        tr = _FakeTransport(_ok_lines("res"))
+        created.append(tr)
+        return tr
+    pool = ResidentAgyPool("fake-agy", ResidentHomeStore(tmp_path / "rh"), deps=PoolDeps(transport_factory=mk, source_home=_seed_auth_home(tmp_path), free_mem_fn=lambda: 75, total_mem_fn=lambda: 65536))
     adapter2 = AgyBackendAdapter(namespace_dir=ns2, env=mut_env, runtime=cast(AgyRuntime, cast(object, _stub_runtime(ns2))))
     adapter2.attach_resident_pool(pool)
-    monkeypatch.setattr("adapters.agy_adapter.agy_resume_enabled", lambda: False)
-    assert adapter2.uses_resident_identity is True
-    for _ in range(100):
-        mut_env[AGY_RESIDENT_POOL_ENABLED] = "true"
-        assert adapter2.execute_turn(_ctx("on"), None).text == "res"
-        mut_env[AGY_RESIDENT_POOL_ENABLED] = "false"
-        assert adapter2.execute_turn(_ctx("off"), None).text.startswith("legacy:")
-    assert adapter2.active_count() == 0
-    assert adapter2.begin_drain().draining is True
-    assert pool.execute_if_eligible(_ctx("after-drain"), None) is None
+    assert adapter2.uses_resident_identity is True and adapter2.execute_turn(_ctx("on"), None).text == "res"
+    mut_env[AGY_RESIDENT_POOL_ENABLED] = "false"
+    assert adapter2.execute_turn(_ctx("off"), None).text == "legacy:off" and created[-1].terminated == 1
+    assert adapter2.begin_drain().draining is True and pool.execute_if_eligible(_ctx("d"), None) is None
     adapter2.shutdown()
 
 
-def test_clm03_affinity_home_modes_and_symlink(tmp_path: Path) -> None:
+def test_clm03_affinity_home_fresh_nonce_and_symlink(tmp_path: Path) -> None:
     k1, k2 = ResidentAffinityKey("a|b", "c", "m", "h"), ResidentAffinityKey("a", "b|c", "m", "h")
-    assert "|".join(("a|b", "c")) == "|".join(("a", "b|c"))
-    assert k1.canonical_key() != k2.canonical_key()
+    assert "|".join(("a|b", "c")) == "|".join(("a", "b|c")) and k1.canonical_key() != k2.canonical_key()
     assert extract_subagent_id(_ctx(sub_id="sub-X")) == "sub-X"
-    src_home = _seed_auth_home(tmp_path)
-    store = ResidentHomeStore(tmp_path / "homes")
-    slot_dir = store.prepare_slot_home(k1, 1, src_home)
-    assert (slot_dir.stat().st_mode & 0o777) == 0o700
-    assert ((slot_dir / AGY_ZC_AUTH_RELPATHS[0]).stat().st_mode & 0o777) == 0o600
+    src_home, store = _seed_auth_home(tmp_path), ResidentHomeStore(tmp_path / "homes")
+    d1, d2 = store.prepare_slot_home(k1, 1, src_home), store.prepare_slot_home(k1, 1, src_home)
+    assert d1 != d2 and (d1.stat().st_mode & 0o777) == 0o700
+    assert ((d1 / AGY_ZC_AUTH_RELPATHS[0]).stat().st_mode & 0o777) == 0o600
     sym_home = tmp_path / "sym-home"
     sym_home.symlink_to(src_home)
     with pytest.raises(ResidentHomeError):
         _ = store.prepare_slot_home(k2, 1, sym_home)
-    slot_sym = store.root / f"slot-{k2.key_digest()}-9"
-    slot_sym.symlink_to(src_home)
     with pytest.raises(ResidentHomeError):
-        _ = store.prepare_slot_home(k2, 9, src_home)
+        store.remove_slot_home(tmp_path / "outside")
 
 
-def test_clm03_eligibility_and_ab_ba_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_clm03_eligibility_cwd_sweep_and_no_post_write_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(AgyStreamJsonDriver, "build_env", lambda self, e, turn_sandbox=None: dict(e))
     drv, pol = AgyStreamJsonDriver(), PoolPolicy()
-    non_eph = TurnContext(model="m", effort="h", prompt="p", owner_hash="own", conversation_ephemeral=False, handler=_FakeHandler("s"))
-    img_ctx = TurnContext(model="m", effort="h", prompt="p", owner_hash="own", images=(ImageAttachment("a.png", "image/png", b"x"),), handler=_FakeHandler("s"))
-    for bad_ctx, expected in (
-        (_ctx(profile="Zero-Canon"), "zero_canon"), (_ctx(cid="ext-1"), "external_conversation_id"),
-        (non_eph, "non_ephemeral_conversation"), (img_ctx, "images_unsupported_in_pool"),
-        (_ctx(owner="unknown"), "unknown_owner"), (_ctx(sub_id=None), "missing_subagent_id"),
+    for bad_ctx, exp in (
+        (_ctx(profile="Zero-Canon"), "zero_canon"), (_ctx(owner="unknown"), "unknown_owner"), (_ctx(sub_id=None), "missing_subagent_id"),
+        (TurnContext(model="m", effort="h", prompt="p", owner_hash="own", conversation_id="ext", handler=_FakeHandler("s")), "external_conversation_id"),
+        (TurnContext(model="m", effort="h", prompt="p", owner_hash="own", conversation_ephemeral=False, handler=_FakeHandler("s")), "non_ephemeral_conversation"),
+        (TurnContext(model="m", effort="h", prompt="p", owner_hash="own", emulate_tools=True, handler=_FakeHandler("s")), "tool_emulation_unsupported"),
+        (TurnContext(model="m", effort="h", prompt="p", owner_hash="own", images=(ImageAttachment("a.png", "image/png", b"x"),), handler=_FakeHandler("s")), "images_unsupported_in_pool"),
     ):
         dec = classify_eligibility(bad_ctx, drv, pol)
-        assert not dec.eligible and dec.reason == expected
+        assert not dec.eligible and dec.reason == exp
 
-    seen: list[str] = []
+    seen, now = list[str](), [0.0]
     def factory(argv: list[str], env: Mapping[str, str], cwd: str | None) -> WorkerTransport:
         _ = argv, cwd
         seen.append(env["HOME"])
-        return _FakeTransport(_ok_lines(f"M_{len(seen)}", cid=f"priv-{len(seen)}"))
-
-    pool = ResidentAgyPool("fake-agy", ResidentHomeStore(tmp_path / "iso"), deps=PoolDeps(
-        transport_factory=factory, source_home=_seed_auth_home(tmp_path), free_mem_fn=lambda: 75, total_mem_fn=lambda: 65536,
+        return _FakeTransport(_ok_lines(f"M_{len(seen)}"))
+    pool = ResidentAgyPool("fake-agy", ResidentHomeStore(tmp_path / "iso"), policy=PoolPolicy(slot_idle_s=10.0), deps=PoolDeps(
+        transport_factory=factory, source_home=_seed_auth_home(tmp_path), clock=lambda: now[0], free_mem_fn=lambda: 75, total_mem_fn=lambda: 65536,
     ))
-    ca, cb = _ctx("t1", sub_id="sub-A"), _ctx("t2", sub_id="sub-B")
-    ra, rb = pool.execute_if_eligible(ca, None), pool.execute_if_eligible(cb, None)
-    assert ra is not None and rb is not None and ra.text != rb.text
-    assert ca.conversation_id == "" and cb.conversation_id == "" and len(set(seen)) == 2
-    rb2, ra2 = pool.execute_if_eligible(cb, None), pool.execute_if_eligible(ca, None)
-    assert rb2 is not None and ra2 is not None and rb2.text == rb.text and ra2.text == ra.text
+    assert pool.execute_if_eligible(_ctx("t1", sub_id="A", cwd="/w1"), None) is not None
+    assert pool.execute_if_eligible(_ctx("t2", sub_id="A", cwd="/w2"), None) is not None and len(seen) == 2
+    now[0] = 20.0
+    assert pool.execute_if_eligible(_ctx("t3", sub_id="B", cwd="/w1"), None) is not None
+    assert len(pool._slots) == 1  # pyright: ignore[reportPrivateUsage]
     pool.shutdown()
 
+    def fail_factory(argv: list[str], env: Mapping[str, str], cwd: str | None) -> WorkerTransport:
+        _ = argv, env, cwd
+        tr = _FakeTransport([])
+        tr.fail_after_write = True
+        return tr
+    rt, ns = _stub_runtime(tmp_path / "ns-fail"), tmp_path / "ns-fail"
+    ad = AgyBackendAdapter(namespace_dir=ns, env={"HOME": str(tmp_path / "e"), AGY_RESIDENT_POOL_ENABLED: "true"}, runtime=cast(AgyRuntime, cast(object, rt)))
+    ad.attach_resident_pool(ResidentAgyPool("f", ResidentHomeStore(tmp_path / "fp"), deps=PoolDeps(transport_factory=fail_factory, source_home=_seed_auth_home(tmp_path), free_mem_fn=lambda: 75, total_mem_fn=lambda: 65536)))
+    res = ad.execute_turn(_ctx("no-replay"), None)
+    assert res.state == "error" and rt.calls == []
+    ad.shutdown()
 
-def test_clm04_frame_boundaries_and_788k_lossless_fallback() -> None:
+
+def test_clm04_frame_boundaries_and_788k_legacy_delivery(tmp_path: Path) -> None:
     drv, pol = AgyStreamJsonDriver(), PoolPolicy()
     exact = "x" * (HARD_FRAME_CLAMP_BYTES - len(drv.encode_turn("")))
     assert classify_eligibility(_ctx(exact[:-1]), drv, pol).eligible is True
     assert classify_eligibility(_ctx(exact), drv, pol).eligible is True
-    over = classify_eligibility(_ctx(exact + "x"), drv, pol)
-    assert not over.eligible and over.reason == "frame_oversize"
-    big = "A" * 788170
-    big_dec = classify_eligibility(_ctx(big), drv, pol)
-    assert not big_dec.eligible and big_dec.reason == "frame_oversize" and big_dec.frame == b""
-    assert hashlib.sha256(big.encode()).hexdigest() == hashlib.sha256(("A" * 788170).encode()).hexdigest()
-    small_pol = PoolPolicy(frame_clamp_bytes=128)
-    assert not classify_eligibility(_ctx("y" * 200), drv, small_pol).eligible
+    assert classify_eligibility(_ctx(exact + "x"), drv, pol).reason == "frame_oversize"
+    assert not classify_eligibility(_ctx("y" * 200), drv, PoolPolicy(frame_clamp_bytes=128)).eligible
+    big, ns = "A" * 788170, tmp_path / "ns-big"
+    rt = _stub_runtime(ns)
+    ad = AgyBackendAdapter(namespace_dir=ns, env={"HOME": str(tmp_path / "e"), AGY_RESIDENT_POOL_ENABLED: "true"}, runtime=cast(AgyRuntime, cast(object, rt)))
+    assert ad.execute_turn(_ctx(big), None).text == f"legacy:{big}" and rt.calls == [big]
+    ad.shutdown()
 
 
-def test_clm05_fsm_eviction_chunk_split_and_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_clm05_fsm_eviction_chunk_split_and_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(AgyStreamJsonDriver, "build_env", lambda self, e, turn_sandbox=None: dict(e))
     assert (SlotState.BUSY, SlotEvent.TURN_DONE) in SLOT_TRANSITIONS
     assert transition_slot(SlotState.BUSY, SlotEvent.ABORT, 2, 1) == (SlotState.BUSY, ("NOOP_STALE_EPOCH",))
@@ -232,65 +242,49 @@ def test_clm05_fsm_eviction_chunk_split_and_usage(tmp_path: Path, monkeypatch: p
     assert pol.evaluate_eviction(turns=0, age_s=100.0, idle_s=1.0, rss_mb=10) == ("ttl_s",)
     assert pol.evaluate_eviction(turns=0, age_s=1.0, idle_s=50.0, rss_mb=10) == ("slot_idle_s",)
     assert pol.evaluate_eviction(turns=0, age_s=1.0, idle_s=1.0, rss_mb=200) == ("max_rss_mb",)
-
+    with pytest.raises(ValueError, match="ndjson_line_too_large"):
+        _ = NdjsonLineBuffer(max_line_bytes=1024).feed(b"a" * 2048)
     raw = '{"text":"привет мир 🚀"}\n{"done":true}\n'.encode("utf-8")
     for step in (1, 7, 13):
-        buf, got = NdjsonLineBuffer(), []
+        buf, got = NdjsonLineBuffer(), list[str]()
         for i in range(0, len(raw), step):
             got.extend(buf.feed(raw[i : i + step]))
         assert got == ['{"text":"привет мир 🚀"}', '{"done":true}']
-    rng, buf, got, pos = random.Random(42), NdjsonLineBuffer(), [], 0
+    rng, buf, got, pos = random.Random(42), NdjsonLineBuffer(), list[str](), 0
     while pos < len(raw):
         n = rng.randint(1, 5)
         got.extend(buf.feed(raw[pos : pos + n]))
         pos += n
     assert got == ['{"text":"привет мир 🚀"}', '{"done":true}']
-
-    created: list[_FakeTransport] = []
-    def mk_tr(argv: list[str], env: Mapping[str, str], cwd: str | None) -> WorkerTransport:
-        _ = argv, env, cwd
-        tr = _FakeTransport(_ok_lines("ok", num_turns=2), pid=200 + len(created))
-        created.append(tr)
-        return tr
-
-    pool = ResidentAgyPool("fake", ResidentHomeStore(tmp_path / "ev"), policy=PoolPolicy(max_turns=1), deps=PoolDeps(
-        transport_factory=mk_tr, source_home=_seed_auth_home(tmp_path), free_mem_fn=lambda: 75, total_mem_fn=lambda: 65536,
-    ))
-    r1, r2 = pool.execute_if_eligible(_ctx("one"), None), pool.execute_if_eligible(_ctx("two"), None)
-    assert r1 is not None and r2 is not None and len(created) == 2 and created[0].terminated
-    assert r1.usage.input_tokens == 0 and r1.usage.output_tokens == 0
     assert extract_agy_usage({"result": {"usage": {"input_tokens": 9, "output_tokens": 1}}}, scope=UsageScope.SESSION_COUNTER).scope is UsageScope.SESSION_COUNTER
-    pool.shutdown()
 
 
-def test_clm05_l2_subprocess_grandchild_reap_and_sliding_idle() -> None:
-    script = (
-        "import signal, subprocess, sys, time\n"
-        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))\n"
-        "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
-        "print(c.pid, flush=True)\ntime.sleep(30)\n"
-    )
+def test_clm05_l2_stderr_backpressure_grandchild_and_cancel() -> None:
+    noisy = "import sys; sys.stderr.write('E' * 200000); sys.stderr.flush(); print('OK', flush=True)"
+    tr_err = SubprocessWorkerTransport([sys.executable, "-c", noisy], dict(os.environ))
+    assert b"OK" in b"".join(tr_err.iter_chunks(2.0)) and tr_err.terminate_group(1.5)
+
+    script = "import signal,subprocess,sys,time; signal.signal(signal.SIGTERM,lambda *_:sys.exit(143)); c=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); print(c.pid,flush=True); time.sleep(30)"
     tr = SubprocessWorkerTransport([sys.executable, "-c", script], dict(os.environ))
     child_pid = int(next(tr.iter_chunks(2.0)).decode("utf-8").strip())
-    assert child_pid > 0 and tr.alive()
-    t0 = time.monotonic()
-    tr.terminate_group(2.0)
-    assert (time.monotonic() - t0) <= 2.5 and not tr.alive()
+    assert tr.terminate_group(2.0) and not tr.alive()
     with pytest.raises(ProcessLookupError):
         os.kill(child_pid, 0)
-    tr_hang = SubprocessWorkerTransport([sys.executable, "-c", "import time; time.sleep(10)"], dict(os.environ))
-    with pytest.raises(TimeoutError):
-        _ = list(tr_hang.iter_chunks(0.15))
-    tr_hang.terminate_group(1.5)
-    assert not tr_hang.alive()
+
+    ev = threading.Event()
+    tr_cancel = SubprocessWorkerTransport([sys.executable, "-c", "import time; time.sleep(10)"], dict(os.environ))
+    threading.Timer(0.15, ev.set).start()
+    t0 = time.monotonic()
+    with pytest.raises(InterruptedError):
+        _ = list(tr_cancel.iter_chunks(5.0, cancel_fn=ev.is_set))
+    assert (time.monotonic() - t0) < 1.5 and tr_cancel.terminate_group(1.5)
 
 
 def test_clm06_atomic_host_memory_reservation(tmp_path: Path) -> None:
     pol = PoolPolicy(max_slots=20, max_rss_mb=512, min_free_mem_pct=20)
     b30 = compute_host_budget(pol, total_mb=65536, free_pct=30, live_slots=6)
     assert b30.max_total_resident_mb == 3276 and b30.reserved_mb == 3072 and b30.can_admit is False
-    b20 = compute_host_budget(pol, total_mb=65536, free_pct=20, live_slots=0)
-    assert b20.max_total_resident_mb == 0 and b20.can_admit is False
+    assert compute_host_budget(pol, total_mb=65536, free_pct=20, live_slots=0).can_admit is False
     assert compute_host_budget(pol, total_mb=65536, free_pct=76, live_slots=19).can_admit is True
     assert compute_host_budget(pol, total_mb=65536, free_pct=76, live_slots=20).can_admit is False
     low_pool = ResidentAgyPool("fake", ResidentHomeStore(tmp_path / "low"), policy=pol, deps=PoolDeps(

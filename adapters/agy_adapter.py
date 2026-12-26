@@ -63,6 +63,7 @@ class AgyBackendAdapter(BackendAdapter):
         )
         self._env: Mapping[str, str] | None = env
         self._resident_pool: ResidentAgyPool | None = None
+        self._draining: bool = False
         self._startup_hook: Callable[[], None] | None = startup_hook
         self._started: bool = False
         self._closed: bool = False
@@ -103,8 +104,10 @@ class AgyBackendAdapter(BackendAdapter):
     def _pool_enabled(self) -> bool:
         return read_agy_flag_bool(AGY_RESIDENT_POOL_ENABLED, default=False, env=self._env)
 
-    def _get_resident_pool(self) -> ResidentAgyPool:
+    def _get_resident_pool(self) -> ResidentAgyPool | None:
         with self._lifecycle_lock:
+            if self._draining or self._state.admission.draining or self._closed:
+                return None
             if self._resident_pool is None:
                 env_map = os.environ if self._env is None else self._env
                 store = ResidentHomeStore(self._state.namespace_dir / "resident-homes")
@@ -155,10 +158,13 @@ class AgyBackendAdapter(BackendAdapter):
 
     @override
     def execute_turn(self, ctx: TurnContext, sse_writer: StreamSink | None) -> TurnResult:
-        """При включённом kill-switch пробует resident-пул, иначе идёт в legacy AgyRuntime."""
+        """При включённом kill-switch пробует resident-пул; при OFF дренирует idle-слоты."""
         if self._pool_enabled():
-            if (result := self._get_resident_pool().execute_if_eligible(ctx, sse_writer)) is not None:
+            pool = self._get_resident_pool()
+            if pool is not None and (result := pool.execute_if_eligible(ctx, sse_writer)) is not None:
                 return result
+        elif (existing := self._resident_pool) is not None:
+            _ = existing.retire_idle()
         return self._runtime.execute_turn(ctx, sse_writer)
 
     @override
@@ -193,6 +199,7 @@ class AgyBackendAdapter(BackendAdapter):
     def begin_drain(self) -> DrainStatus:
         """Запрещает новые ходы и возвращает поколение drain."""
         with self._lifecycle_lock:
+            self._draining = True
             gen, active = self._runtime.begin_drain()
             if self._resident_pool is not None:
                 _, pool_active = self._resident_pool.begin_drain()

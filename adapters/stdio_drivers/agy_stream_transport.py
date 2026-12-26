@@ -10,14 +10,13 @@ import os
 import select
 import signal
 import subprocess
+import threading
 import time
 from typing import Protocol
 
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from core.agy_clean_home import is_zero_canon_turn
-from core.agy_resident_home import (
-    PoolPolicy, ResidentAffinityKey, extract_subagent_id, is_known_owner,
-)
+from core.agy_resident_home import PoolPolicy, ResidentAffinityKey, extract_subagent_id, is_known_owner
 from core.backend_adapter import StreamSink, TurnContext, TurnResult
 from core.backend_routing_models import Usage
 from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES
@@ -30,12 +29,17 @@ __all__ = (
     "TransportFactory", "WorkerTransport", "classify_eligibility",
 )
 
+_POLL_TICK_S = 0.1
+_DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024
+
 @dataclass(frozen=True, slots=True)
 class EligibilityDecision:
     eligible: bool
     reason: str
     key: ResidentAffinityKey | None = None
     frame: bytes = b""
+
+CancelFn = Callable[[], bool]
 
 class WorkerTransport(Protocol):
     @property
@@ -44,9 +48,9 @@ class WorkerTransport(Protocol):
     def pgid(self) -> int: ...
     def rss_mb(self) -> int: ...
     def alive(self) -> bool: ...
-    def write_frame(self, frame: bytes) -> None: ...
-    def iter_chunks(self, timeout_s: float) -> Iterator[bytes]: ...
-    def terminate_group(self, timeout_s: float) -> None: ...
+    def write_frame(self, frame: bytes, *, timeout_s: float = 10.0, cancel_fn: CancelFn | None = None) -> None: ...
+    def iter_chunks(self, timeout_s: float, *, cancel_fn: CancelFn | None = None) -> Iterator[bytes]: ...
+    def terminate_group(self, timeout_s: float) -> bool: ...
     def close(self) -> None: ...
 
 TransportFactory = Callable[[list[str], Mapping[str, str], str | None], WorkerTransport]
@@ -61,7 +65,6 @@ class StreamAcc:
     err: str = ""
 
 def pgid_alive(pgid: int) -> bool:
-    """Возвращает True, если в процессной группе ещё есть живые процессы."""
     try:
         if pgid <= 0:
             return False
@@ -72,16 +75,16 @@ def pgid_alive(pgid: int) -> bool:
     except OSError:
         return True
 
-def _read_rss_kb(pid: int) -> int:
-    try:
-        proc = subprocess.run(
-            ["ps", "-o", "rss=", "-p", str(pid)],
-            capture_output=True, text=True, check=False, timeout=2.0,
-        )
-        out = proc.stdout.strip()
-        return int(out) if out.isdigit() else 0
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return 0
+def _read_pgid_rss_kb(pid: int, pgid: int) -> int:
+    for args in (["ps", "-o", "rss=", "-g", str(pgid)], ["ps", "-o", "rss=", "-p", str(pid)]):
+        try:
+            proc = subprocess.run(args, capture_output=True, text=True, check=False, timeout=2.0)
+            vals = [int(tok) for tok in proc.stdout.split() if tok.isdigit()]
+            if vals:
+                return sum(vals)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+    return 0
 
 def _read_chunk_retry(fd: int) -> bytes | None:
     try:
@@ -89,6 +92,8 @@ def _read_chunk_retry(fd: int) -> bytes | None:
     except OSError as exc:
         if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
             return None
+        if exc.errno == errno.EBADF:
+            return b""
         raise
 
 def _kill_pgid(pgid: int, sig: int) -> None:
@@ -97,48 +102,74 @@ def _kill_pgid(pgid: int, sig: int) -> None:
     except OSError:
         pass
 
+def _check_cancel(cancel_fn: CancelFn | None) -> bool:
+    return bool(cancel_fn()) if cancel_fn is not None else False
+
 class SubprocessWorkerTransport:
-    """Транспорт дочернего процесса в отдельной PGID со sliding idle-окном."""
+    """Транспорт дочернего процесса в отдельной PGID (DEVNULL stderr, cancel-aware I/O)."""
 
     def __init__(self, argv: list[str], env: Mapping[str, str], cwd: str | None = None) -> None:
+        self._io_lock = threading.RLock()
+        self._closed = False
         self._proc = subprocess.Popen(
-            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             env=dict(env), cwd=cwd or None, start_new_session=True, bufsize=0,
         )
         try:
             self._pgid = os.getpgid(self._proc.pid)
         except OSError:
             self._pgid = self._proc.pid
+        if self._proc.stdin is not None:
+            os.set_blocking(self._proc.stdin.fileno(), False)
 
     @property
-    def pid(self) -> int:
-        return self._proc.pid
-
+    def pid(self) -> int: return self._proc.pid
     @property
-    def pgid(self) -> int:
-        return self._pgid
+    def pgid(self) -> int: return self._pgid
+    def alive(self) -> bool: return self._proc.poll() is None
+    def rss_mb(self) -> int: return 0 if not self.alive() else _read_pgid_rss_kb(self._proc.pid, self._pgid) // 1024
 
-    def alive(self) -> bool:
-        return self._proc.poll() is None
-
-    def rss_mb(self) -> int:
-        return 0 if not self.alive() else _read_rss_kb(self._proc.pid) // 1024
-
-    def write_frame(self, frame: bytes) -> None:
-        if self._proc.stdin is None:
+    def write_frame(self, frame: bytes, *, timeout_s: float = 10.0, cancel_fn: CancelFn | None = None) -> None:
+        if self._closed or self._proc.stdin is None:
             raise BrokenPipeError("worker stdin closed")
-        self._proc.stdin.write(frame)
-        self._proc.stdin.flush()
+        fd, view, sent = self._proc.stdin.fileno(), memoryview(frame), 0
+        deadline = time.monotonic() + max(0.05, timeout_s)
+        while sent < len(view):
+            if _check_cancel(cancel_fn):
+                raise InterruptedError("cancelled")
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise TimeoutError("worker stdin write timeout")
+            if select.select([], [fd], [], min(_POLL_TICK_S, rem))[1]:
+                sent += self._write_some(fd, view[sent:])
 
-    def iter_chunks(self, timeout_s: float) -> Iterator[bytes]:
-        if self._proc.stdout is None:
+    @staticmethod
+    def _write_some(fd: int, chunk: memoryview) -> int:
+        try:
+            return os.write(fd, chunk)
+        except BlockingIOError:
+            return 0
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                return 0
+            raise
+
+    def iter_chunks(self, timeout_s: float, *, cancel_fn: CancelFn | None = None) -> Iterator[bytes]:
+        if self._closed or self._proc.stdout is None:
             return
         fd, window = self._proc.stdout.fileno(), max(0.01, timeout_s)
         deadline = time.monotonic() + window
-        while True:
+        while not self._closed:
+            if _check_cancel(cancel_fn):
+                raise InterruptedError("cancelled")
             rem = deadline - time.monotonic()
-            if rem <= 0.0 or not select.select([fd], [], [], rem)[0]:
+            if rem <= 0.0:
                 raise TimeoutError(f"worker idle timeout ({window}s)")
+            ready = self._select_stdout(fd, min(_POLL_TICK_S, rem))
+            if ready is None:
+                return
+            if not ready:
+                continue
             data = _read_chunk_retry(fd)
             if data is None:
                 continue
@@ -147,13 +178,22 @@ class SubprocessWorkerTransport:
             deadline = time.monotonic() + window
             yield data
 
+    def _select_stdout(self, fd: int, wait_s: float) -> list[int] | None:
+        with self._io_lock:
+            if self._closed:
+                return None
+            try:
+                return select.select([fd], [], [], wait_s)[0]
+            except (OSError, ValueError):
+                return None
+
     def _wait_quiet(self, timeout_s: float) -> None:
         try:
             self._proc.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:
             pass
 
-    def terminate_group(self, timeout_s: float) -> None:
+    def terminate_group(self, timeout_s: float) -> bool:
         half = max(0.05, timeout_s / 2.0)
         if self.alive() or pgid_alive(self._pgid):
             _kill_pgid(self._pgid, signal.SIGTERM)
@@ -164,29 +204,38 @@ class SubprocessWorkerTransport:
             deadline = time.monotonic() + half
             while pgid_alive(self._pgid) and time.monotonic() < deadline:
                 time.sleep(0.01)
+        dead = not self.alive() and not pgid_alive(self._pgid)
         self.close()
+        return dead
 
     def close(self) -> None:
-        for pipe in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
-            if pipe is not None:
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
+        with self._io_lock:
+            self._closed = True
+            for pipe in (self._proc.stdin, self._proc.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
 
 class NdjsonLineBuffer:
-    """Склейка произвольных байтовых чанков (включая разорванный UTF-8) в NDJSON."""
+    """Ограниченный буфер склейки произвольных байтовых чанков (UTF-8) в NDJSON."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_line_bytes: int = _DEFAULT_MAX_LINE_BYTES) -> None:
         self._dec = codecs.getincrementaldecoder("utf-8")("replace")
+        self._max_line_bytes = max(1024, max_line_bytes)
         self._buf = ""
 
     def feed(self, chunk: bytes) -> list[str]:
         self._buf += self._dec.decode(chunk, final=False)
         if "\n" not in self._buf:
+            if len(self._buf.encode("utf-8")) > self._max_line_bytes:
+                raise ValueError("ndjson_line_too_large")
             return []
         parts = self._buf.split("\n")
         self._buf = parts.pop()
+        if len(self._buf.encode("utf-8")) > self._max_line_bytes:
+            raise ValueError("ndjson_line_too_large")
         return [line.rstrip("\r") for line in parts]
 
     def flush(self) -> str:
@@ -203,9 +252,9 @@ def _encode_checked(prompt: str, driver: AgyStreamJsonDriver, policy: PoolPolicy
     return "frame_oversize" if len(frame) > limit else frame
 
 def classify_eligibility(ctx: TurnContext, driver: AgyStreamJsonDriver, policy: PoolPolicy) -> EligibilityDecision:
-    """Fail-closed допуск хода в резидентный пул до любого side effect."""
     checks = (
         (is_zero_canon_turn(ctx), "zero_canon"),
+        (bool(ctx.emulate_tools), "tool_emulation_unsupported"),
         (bool(ctx.conversation_id), "external_conversation_id"),
         (not ctx.conversation_ephemeral, "non_ephemeral_conversation"),
         (bool(ctx.images), "images_unsupported_in_pool"),
@@ -218,11 +267,9 @@ def classify_eligibility(ctx: TurnContext, driver: AgyStreamJsonDriver, policy: 
     encoded = _encode_checked(ctx.prompt, driver, policy)
     if isinstance(encoded, str):
         return EligibilityDecision(False, encoded)
-    key = ResidentAffinityKey(ctx.owner_hash, sub_id, ctx.target_model or ctx.model, ctx.effort, "standard")
-    return EligibilityDecision(True, "ok", key, encoded)
+    return EligibilityDecision(True, "ok", ResidentAffinityKey(ctx.owner_hash, sub_id, ctx.target_model or ctx.model, ctx.effort, "standard"), encoded)
 
 def merge_usage(chunk: DecodedChunk, current: Usage) -> Usage:
-    """Не экспортирует cumulative SESSION_COUNTER как снимок одного хода."""
     u = chunk.usage
     if u is None or u.scope is UsageScope.SESSION_COUNTER or u.input_tokens is None or u.output_tokens is None:
         return current
