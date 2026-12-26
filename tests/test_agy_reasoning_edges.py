@@ -9,6 +9,7 @@ from contextlib import closing
 from dataclasses import is_dataclass
 from pathlib import Path
 from subprocess import Popen
+from time import monotonic
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
@@ -26,7 +27,7 @@ from adapters.agy_sqlite_ro import (
     read_sqlite_snapshot,
 )
 from adapters.agy_state import AgyAdapterState
-from adapters.agy_turn_delivery import TurnRunner
+from adapters.agy_turn_delivery import TurnRunner, _read_anchor
 from adapters.agy_turn_resume import ResumeRequest
 from adapters.agy_turn_stream import AgyTurnStream, TurnStreamOptions
 from core import agy_reasoning_proto
@@ -74,6 +75,30 @@ def test_sqlite_rejects_text_step_payload(tmp_path: Path) -> None:
     assert snapshot.reason == "invalid_step"
 
 
+def test_read_anchor_standalone_missing_config_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path.resolve()
+    monkeypatch.setenv("HOME", str(directory))
+    monkeypatch.delenv("AGY_BRIDGE_DYNAMIC_CONFIG_PATH", raising=False)
+    monkeypatch.setenv("AGY_SQLITE_REASONING_ENABLED", "1")
+    missing_path = directory / ".dsh/bridges/agy-bridge/dynamic_config.json"
+    cid, max_idx = "cid", 4
+    with closing(sqlite3.connect(directory / f"{cid}.db")) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INT, status INT, step_payload BLOB)"
+        )
+        writer.executemany(
+            "INSERT INTO steps VALUES (?, 15, 3, x'')", ((0,), (max_idx,))
+        )
+        writer.commit()
+
+        assert _read_anchor(cid, directory) == max_idx + 1
+        assert _read_anchor(cid, directory, config_path=missing_path) is None
+        assert _read_anchor(cid, directory, deadline_s=monotonic() + 60) is None
+
+
 def test_resume_config_hashes_complete_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -87,6 +112,19 @@ def test_resume_config_hashes_complete_file(
     )
     expected = hashlib.sha256(raw).hexdigest()
     assert agy_resume_config_io.agy_resume_config_sha256() == expected
+
+
+def test_resume_v2_sha256_reads_config_when_raw_is_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(agy_resume_config_io, "_read_config", lambda: None)
+    assert agy_resume_config_io.agy_resume_config_v2_sha256() == ""
+
+    raw = b'{"a":1,"SQLITE_REASONING_ENABLED":true}'
+    monkeypatch.setattr(agy_resume_config_io, "_read_config", lambda: raw)
+    digest = agy_resume_config_io.agy_resume_config_v2_sha256()
+    assert digest.startswith("v2:")
+    assert digest == agy_resume_config_io.agy_resume_config_v2_sha256(b'{"a":1}')
 
 
 def test_resume_attempt_preserves_dataclass_context() -> None:
