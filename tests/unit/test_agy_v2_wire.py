@@ -225,7 +225,15 @@ def test_default_open_tag_matches_explicit_and_single_flag_snapshot(
     seg1 = '{"name":"read_file","arguments":{"path":"a"}}'
     seg2 = '{"name":"read_file","arguments":{"path":"b"}}'
     multi = seg1 + _OPEN_TAG + seg2
-    assert parse_tool_blocks_if_v2(multi) == parse_tool_blocks_if_v2(multi, open_tag=_OPEN_TAG)
+    expected = (
+        True,
+        [
+            {"name": "read_file", "arguments": {"path": "a"}},
+            {"name": "read_file", "arguments": {"path": "b"}},
+        ],
+    )
+    assert parse_tool_blocks_if_v2(multi) == expected
+    assert parse_tool_blocks_if_v2(multi, open_tag=_OPEN_TAG) == expected
     assert parse_tool_block_if_v2(seg1, v2_enabled=False) == (False, None)
     assert parse_tool_blocks_if_v2(multi, v2_enabled=False) == (False, None)
 
@@ -235,7 +243,45 @@ def test_shared_ledger_rejects_conflicting_path(
     tmp_path: Path,
 ) -> None:
     _set_flags(monkeypatch, tmp_path, **{OP_LEDGER_V2_FLAG: True})
+    monkeypatch.setenv("BRIDGE_AGY_OP_LEDGER_V2_PATH", str(tmp_path / "default.sqlite3"))
+    get_shared_operation_ledger_v2()
+    with pytest.raises(ValueError, match="different path"):
+        get_shared_operation_ledger_v2(path=tmp_path / "other.sqlite3")
+    reset_shared_operation_ledger_v2_for_tests()
     get_shared_operation_ledger_v2(path=tmp_path / "a.sqlite3")
     with pytest.raises(ValueError, match="different path"):
         get_shared_operation_ledger_v2(path=tmp_path / "b.sqlite3")
+
+
+def test_custom_parser_bypasses_v2_flag_and_single_flag_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core import agy_v2_wire, tool_emulation
+
+    reads = 0
+
+    def _flip() -> bool:
+        nonlocal reads
+        reads += 1
+        return reads == 1
+
+    monkeypatch.setattr(agy_v2_wire, "is_tool_contract_v2_enabled", _flip)
+    custom_called = False
+
+    def _custom(_inner: str) -> list[dict[str, object]]:
+        nonlocal custom_called
+        custom_called = True
+        return [{"name": "ok", "arguments": {}}]
+
+    emitted: list[dict[str, object]] = []
+    parser = tool_emulation.ToolCallParser(emitted.append, lambda _t: None, parse_blocks=_custom)
+    assert parser._resolve_active_calls("x", _OPEN_TAG, _CLOSE_TAG) == [{"name": "ok", "arguments": {}}]
+    assert custom_called is True
+    assert reads == 0
+
+    std_parser = tool_emulation.ToolCallParser(emitted.append, lambda _t: None)
+    res = std_parser._resolve_active_calls('{"name":"read_file","arguments":{"path":"a"}}', _OPEN_TAG, _CLOSE_TAG)
+    assert res == [{"name": "read_file", "arguments": {"path": "a"}}]
+    assert reads == 1
+
 

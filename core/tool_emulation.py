@@ -1228,7 +1228,7 @@ class ToolCallParser:
         return _parse_tool_call_blocks(inner, self._tool_schemas, json_repair_enabled=repair, envelope_hoist_enabled=self._envelope_hoist_enabled, envelope_conflict_guard_enabled=self._envelope_conflict_guard_enabled, v2_enabled=v2_enabled) if self._parse_blocks is _parse_tool_call_blocks else self._parse_blocks(inner)
 
     def _resolve_active_calls(self, inner: str, open_tag: str, close_tag: str) -> list[dict[str, Any]] | None:
-        v2_on = _avw.is_tool_contract_v2_enabled()
+        v2_on = self._parse_blocks is _parse_tool_call_blocks and _avw.is_tool_contract_v2_enabled()
         has_span = not v2_on and self._json_repair_enabled and close_tag in inner and bool(_tbp.odd_span_regex(open_tag, close_tag).search(inner))
         calls = self._parse_active_inner(inner, repair=not v2_on and self._json_repair_enabled and not has_span, v2_enabled=v2_on)
         if calls is None and has_span:

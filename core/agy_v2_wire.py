@@ -10,6 +10,7 @@ from core.operation_ledger_v2 import (
     OP_LEDGER_V2_FLAG,
     OperationLedgerV2,
     agy_op_ledger_v2_enabled,
+    resolve_ledger_v2_path,
 )
 from core.terminal_outcome_v2 import (
     LedgerAlreadyCompletedError,
@@ -35,6 +36,7 @@ RESUME_V2_FLAG = "BRIDGE_AGY_RESUME_V2_ENABLED"
 
 _LEDGER_LOCK = threading.Lock()
 _shared_ledger: OperationLedgerV2 | None = None
+_shared_ledger_path: Path | None = None
 _recovered = False
 
 
@@ -133,12 +135,14 @@ def parse_tool_blocks_if_v2(
 def get_shared_operation_ledger_v2(
     *, path: Path | None = None,
 ) -> OperationLedgerV2:
-    global _shared_ledger, _recovered
+    global _shared_ledger, _shared_ledger_path, _recovered
 
     with _LEDGER_LOCK:
         if _shared_ledger is None:
-            _shared_ledger = OperationLedgerV2(path=path)
-        elif path is not None and _shared_ledger._path is not None and path.resolve() != _shared_ledger._path.resolve():
+            resolved = (path if path is not None else resolve_ledger_v2_path()).resolve()
+            _shared_ledger = OperationLedgerV2(path=resolved)
+            _shared_ledger_path = resolved
+        elif path is not None and _shared_ledger_path is not None and path.resolve() != _shared_ledger_path:
             raise ValueError("shared OperationLedgerV2 already initialized with a different path")
         if _shared_ledger.is_enabled() and not _recovered:
             _shared_ledger.recover_on_restart()
@@ -147,10 +151,11 @@ def get_shared_operation_ledger_v2(
 
 
 def reset_shared_operation_ledger_v2_for_tests() -> None:
-    global _shared_ledger, _recovered
+    global _shared_ledger, _shared_ledger_path, _recovered
 
     with _LEDGER_LOCK:
         _shared_ledger = None
+        _shared_ledger_path = None
         _recovered = False
 
 
