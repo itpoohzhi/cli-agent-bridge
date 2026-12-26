@@ -1201,14 +1201,10 @@ def probe_cli(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Capability probe P1..P5 for one model"
-    )
+    parser = argparse.ArgumentParser(description="Capability probe P1..P5, or --attachments --help for P6/P7")
     parser.add_argument("--model", required=True)
     parser.add_argument("--provider", default=None)
-    parser.add_argument(
-        "--hub-url", default=os.environ.get("HUB_BRIDGE_URL", DEFAULT_HUB_URL)
-    )
+    parser.add_argument("--hub-url", default=os.environ.get("HUB_BRIDGE_URL", DEFAULT_HUB_URL))
     parser.add_argument("--providers-dir", type=Path, default=None)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--json", dest="as_json", action="store_true")
@@ -1217,6 +1213,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    if "--attachments" in (options := sys.argv[1:] if argv is None else argv):
+        from scripts.attachment_capability_probe import main as probe_attachments
+        return probe_attachments([arg for arg in options if arg != "--attachments"])
     try:
         args = build_parser().parse_args(list(argv) if argv is not None else None)
     except SystemExit as exc:
