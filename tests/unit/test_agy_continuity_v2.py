@@ -65,7 +65,6 @@ def _run(
             effect(attempt)
         result = TurnResult(state="done", rc=rc, text="e0", usage=Usage(input_tokens=1), err="failed" if rc else "")
         return attempt.settle(cast("Any", _FakeProc()), result)
-
     request = ResumeRequest(ctx=ctx, prompt=prompt, cwd="repo", is_zero_canon=False, operation_id=op_id)
     return resume.run(request, execute=execute)
 
@@ -80,7 +79,6 @@ def _make_rig(path: Path, prompt: str) -> _Rig:
         target = attempt._target  # pyright: ignore[reportPrivateUsage]
         assert target is not None
         keys.append(target.key)
-
     _run(resume, prompt, "op-t1", capture)
     (key,) = keys
     saved = store.peek_v2(key)
@@ -125,7 +123,10 @@ def test_cas_lease_release_and_matching_update(rig: _Rig) -> None:
     assert rig.store.lease_v2(rig.key, 1, "other") is not None
     assert rig.store.ack_v2(rig.key, rig.checkpoint, expected_version=1, lease_token="other")[0]
     assert rig.store.peek_v2(rig.key) == (rig.checkpoint, 2)
-
+    lru = AgyConversationStore(max_entries=1)
+    assert lru.ack_v2(("a", "f"), rig.checkpoint, expected_version=0, lease_token="")[0]
+    assert lru.ack_v2(("b", "f"), rig.checkpoint, expected_version=0, lease_token="")[0]
+    assert lru.size_v2() == 1 and lru.peek_v2(("a", "f")) is None
 @pytest.mark.parametrize(("version", "token"), [(0, "owner"), (1, "other"), (1, "")])
 def test_stale_writer_preserves_checkpoint(rig: _Rig, version: int, token: str) -> None:
     assert rig.store.lease_v2(rig.key, 1, "owner") is not None
@@ -143,7 +144,6 @@ def test_turn_failed_preserves_acked_checkpoint(rig: _Rig) -> None:
     assert _run(rig.resume, _P2, "op-failed", check_resume, rc=1).rc == 1
     assert rig.store.peek_v2(rig.key) == (rig.checkpoint, 1)
     _assert_ledger(rig, "op-failed", OperationPhase.TERMINAL, TerminalOutcomeCode.TURN_FAILED)
-
 def test_rewritten_prefix_never_replays_full_prompt(rig: _Rig) -> None:
     calls: list[ResumeAttempt] = []
     rewritten = _P2.replace("ORIGINAL_PREFIX", "REWRITTEN_PREFIX", 1)
@@ -290,9 +290,9 @@ def test_injected_enabled_skips_v2_config_open(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(os, "open", observe_open)
     _run(AgyTurnResume(AgyConversationStore(), enabled=lambda: True), "prompt", "op-config")
     assert "dynamic_config.json" not in opened
-
 def test_ledger_blocked_does_not_leak_lease(rig: _Rig) -> None:
     with pytest.raises(LedgerBlockedError):
         _run(rig.resume, _P2, "op-t1")
     assert rig.store.peek_v2(rig.key) == (rig.checkpoint, 1)
     assert rig.store.lease_v2(rig.key, 1, "free") is not None
+    assert _run(AgyTurnResume(AgyConversationStore(max_entries=1), enabled=lambda: True, v2_enabled=lambda: True, ledger_v2=rig.ledger), "hello", "").rc == 0 and rig.ledger.get_record("") is None

@@ -13,25 +13,11 @@ from typing import NoReturn
 
 import pytest
 from core.operation_ledger_v2 import (
-    LedgerDecision,
-    LedgerRecord,
-    LedgerV2Config,
-    OperationLedgerV2,
-    check_v2_pre_dispatch,
+    LedgerDecision, LedgerRecord, LedgerV2Config, OperationLedgerV2, check_v2_pre_dispatch,
 )
-from core.terminal_outcome_v2 import (
-    OUTCOME_TABLE,
-    RESUME_SCHEMA_V1,
-    RESUME_SCHEMA_V2,
-    LedgerBlockedError,
-    OperationPhase as Phase,
-    ResumeV2ConflictError,
-    TerminalOutcomeCode as OutcomeCode,
-    classify_resume_decision_v2,
-    is_failover_allowed_phase,
-    parse_turn_record,
-    resolve_outcome,
-)
+from core.terminal_outcome_v2 import (OUTCOME_TABLE, RESUME_SCHEMA_V1, RESUME_SCHEMA_V2, LedgerBlockedError,
+    OperationPhase as Phase, ResumeV2ConflictError, SubmissionUnknownError, TerminalOutcomeCode as OutcomeCode,
+    classify_resume_decision_v2, is_failover_allowed_phase, parse_turn_record, resolve_outcome)
 
 def _spy_on_io(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     calls: list[str] = []
@@ -60,7 +46,7 @@ def test_disabled_ledger_performs_no_io(tmp_path: Path, monkeypatch: pytest.Monk
         calls = _spy_on_io(patch)
         ledger = OperationLedgerV2(db_path, enabled=lambda: False)
         ledger.admit_or_reject("op-off", "dig-off")
-        ledger.reserve("op-off", "dig-off")
+        assert ledger.reserve("op-off", "dig-off").reason == "disabled"
         assert ledger.mark_dispatched("op-off") is False
         assert ledger.mark_terminal("op-off", OutcomeCode.TOOL_PARSE_ERROR) is False
         ledger.mark_submission_unknown("op-off")
@@ -272,6 +258,8 @@ def test_error_outcome_rejects_http_200() -> None:
     assert classify_resume_decision_v2("echo_mismatch", has_acked_checkpoint=False) is None
     conflict = resolve_outcome(OutcomeCode.RESUME_CONFLICT)
     assert str(ResumeV2ConflictError(conflict)) == "resume_conflict"
+    assert parse_turn_record({"outcome_code": 123}).code is OutcomeCode.TURN_FAILED
+    assert str(SubmissionUnknownError(resolve_outcome(OutcomeCode.SUBMISSION_UNKNOWN))) == "submission_unknown"
 
 def test_purge_expired_keeps_unexpired_record(tmp_path: Path) -> None:
     db_path = tmp_path / "expiry" / "ledger.sqlite3"
