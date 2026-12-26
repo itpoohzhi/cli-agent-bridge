@@ -5,6 +5,8 @@ import base64
 import socket
 import struct
 import subprocess
+import threading
+import time
 import urllib.request
 import zlib
 from collections.abc import Iterator, Sequence
@@ -17,6 +19,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 
+from core import office_sandbox
 from core.attachment_container import inspect_ooxml_container
 from core.attachment_contract import PPTX_MIME, AttachmentError, AttachmentSettings
 from core.attachment_image import validate_image_bytes
@@ -181,6 +184,30 @@ def test_double_padding_at_exact_decoded_limit() -> None:
     with patch.object(base64, "b64decode", wraps=base64.b64decode) as decode, _rejected("attachment_payload_too_large", 413):
         validate_attachment_set([source], replace(settings, max_document_bytes=9), frozenset())
     decode.assert_not_called()
+
+
+def test_text_document_size_limit_before_encoding() -> None:
+    settings = replace(_ON, max_document_bytes=4)
+    source = AttachmentSourceBlock("document", "text/plain", "abcd", True, 0, 0)
+    assert validate_attachment_set([source], settings, frozenset()).blocks[0].data == b"abcd"
+    # A surrogate distinguishes early rejection from the post-encoding size check.
+    for suffix in ("e", "\ud800"):
+        oversized = replace(source, payload=source.payload + suffix)
+        with _rejected("attachment_payload_too_large", 413):
+            validate_attachment_set([oversized], settings, frozenset())
+
+
+def test_text_document_rejects_lone_surrogate() -> None:
+    source = AttachmentSourceBlock("document", "text/plain", "\ud800", True, 0, 0)
+    with _rejected():
+        validate_attachment_set([source], _ON, frozenset())
+
+
+def test_expired_office_deadline_reports_timeout() -> None:
+    with pytest.raises(AttachmentError) as caught:
+        office_sandbox.remaining_time(time.monotonic() - 1.0, threading.Event())
+    error = caught.value
+    assert (error.http_status, error.code, error.detail) == (422, "office_conversion_failed", "timeout")
 
 
 def test_validator_only_accepts_typed_sources() -> None:
