@@ -12,7 +12,6 @@ from core.terminal_outcome_v2 import (
 
 AGY_RESUME_FLAG = "BRIDGE_AGY_CONVERSATION_RESUME_ENABLED"
 AGY_RESUME_V2_FLAG = "BRIDGE_AGY_RESUME_V2_ENABLED"
-AGY_OP_LEDGER_V2_FLAG = "BRIDGE_AGY_OP_LEDGER_V2_ENABLED"
 
 
 def agy_resume_enabled() -> bool:
@@ -25,17 +24,13 @@ def agy_resume_v2_enabled() -> bool:
     return read_agy_flag_bool(AGY_RESUME_V2_FLAG, default=False)
 
 
-def agy_op_ledger_v2_enabled() -> bool:
-    """Читает флаг журнала операций v2 через единый резолвер AGY."""
-    return read_agy_flag_bool(AGY_OP_LEDGER_V2_FLAG, default=False)
-
-
 @dataclass(frozen=True, slots=True)
 class V2LeaseContext:
     key: tuple[str, str]
     version: int
     lease_token: str
     operation_id: str
+    v2_epoch: int = -1
 
 
 def resolve_v2_prepare_conflict(reason: str, *, has_acked: bool, operation_id: str = "") -> None:
@@ -57,7 +52,7 @@ def resolve_v2_stream_abort(operation_id: str = "", detail: str = "submission_un
 
 
 def map_v2_settle_outcome(reason: str) -> TerminalOutcomeCode:
-    if reason in ("", "committed"):
+    if reason in ("", "committed", "flag_off_inflight"):
         return TerminalOutcomeCode.COMPLETED
     if reason in ("resume_conflict", "epoch_stale", "claim_lost"):
         return TerminalOutcomeCode.RESUME_CONFLICT
@@ -68,11 +63,3 @@ def map_v2_settle_outcome(reason: str) -> TerminalOutcomeCode:
     if reason == "submission_unknown":
         return TerminalOutcomeCode.SUBMISSION_UNKNOWN
     return TerminalOutcomeCode.TURN_FAILED
-
-
-def evaluate_v2_prepare(reason: str, *, has_acked: bool, operation_id: str = "") -> None:
-    resolve_v2_prepare_conflict(reason, has_acked=has_acked, operation_id=operation_id)
-
-
-def settle_v2_outcome(reason: str) -> TerminalOutcomeCode:
-    return map_v2_settle_outcome(reason)

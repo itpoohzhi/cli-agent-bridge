@@ -26,6 +26,7 @@ __all__ = (
     "ResumeV2ConflictError",
     "SubmissionUnknownError",
     "LedgerBlockedError",
+    "LedgerAlreadyCompletedError",
 )
 
 RESUME_SCHEMA_V1: Final[str] = "agy-turn/1"
@@ -127,6 +128,7 @@ _LEGACY_CODES: Final[Mapping[str, TerminalOutcomeCode]] = MappingProxyType({
     "done": TerminalOutcomeCode.COMPLETED,
     "ok": TerminalOutcomeCode.COMPLETED,
     "tool_call_parse_error": TerminalOutcomeCode.TOOL_PARSE_ERROR,
+    "tool_parse_error": TerminalOutcomeCode.TOOL_PARSE_ERROR,
     "claim_lost": TerminalOutcomeCode.RESUME_CONFLICT,
     "epoch_stale": TerminalOutcomeCode.RESUME_CONFLICT,
 })
@@ -260,6 +262,14 @@ class SubmissionUnknownError(RuntimeError):
 
 
 class LedgerBlockedError(RuntimeError):
+    def __init__(self, outcome: TerminalOutcomeRecord, submit_count: int) -> None:
+        super().__init__(outcome.detail or outcome.code.value)
+        self.outcome: TerminalOutcomeRecord = outcome
+        self.headers: dict[str, str] = outcome.headers_dict()
+        self.submit_count: int = submit_count
+
+
+class LedgerAlreadyCompletedError(RuntimeError):
     def __init__(self, outcome: TerminalOutcomeRecord, submit_count: int) -> None:
         super().__init__(outcome.detail or outcome.code.value)
         self.outcome: TerminalOutcomeRecord = outcome

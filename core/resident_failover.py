@@ -122,6 +122,23 @@ def build_post_reserved_outcome(handler: object, exc: ResidentTurnError) -> Term
     return resolve_outcome(code, operation_id=op_id, detail=detail)
 
 
+def persist_post_reserved_outcome(handler: object, outcome: TerminalOutcomeRecord) -> bool:
+    """Фиксирует пост-RESERVED исход в sink или ledger обработчика."""
+    if not outcome.operation_id:
+        return False
+    sink: object = getattr(handler, "_op_ledger_sink", None)
+    if callable(sink):
+        _ = sink(outcome)
+        return True
+    ledger: object = getattr(handler, "_op_ledger_v2", None)
+    if outcome.code is TerminalOutcomeCode.SUBMISSION_UNKNOWN:
+        mark_unknown: object = getattr(ledger, "mark_submission_unknown", None)
+        if callable(mark_unknown):
+            return bool(mark_unknown(outcome.operation_id))
+    mark_terminal: object = getattr(ledger, "mark_terminal", None)
+    return bool(mark_terminal(outcome.operation_id, outcome.code)) if callable(mark_terminal) else False
+
+
 def cli_resident_refusal(exc: ResidentTurnError) -> RouteRefusal:
     """Преобразует ResidentTurnError в RouteRefusal для роутера попыток."""
     raw_status: object = getattr(exc, "status", 502)
@@ -237,6 +254,7 @@ def handle_json_resident_error(
     if post_outcome is not None:
         log_fn(f"json_resident_error status={post_outcome.http_status} outcome={post_outcome.code.value}")
         lease.record_failure(exc)
+        _ = persist_post_reserved_outcome(handler, post_outcome)
         send_json_with_headers(
             handler,
             post_outcome.http_status,
