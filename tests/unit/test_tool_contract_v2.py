@@ -192,7 +192,7 @@ def test_bounded_utf8(binary: bool) -> None:
 
 
 def test_oversized_unicode_allocation() -> None:
-    text = "é" * 5_000_000
+    text = v2.OPEN_TAG + '{"x":"' + "é" * 5_000_000
     cfg = v2.ToolContractV2Config(max_frame_bytes=1024)
     tracemalloc.start()
     try:
@@ -252,24 +252,33 @@ def test_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
     assert stream.ToolStreamV2().state.config == cfg and stream.ToolStreamV2(_DEFAULT).state.config == _DEFAULT
 
 
-def test_utf8_offsets_and_overflow() -> None:
+def test_utf8_offsets_and_overflow(monkeypatch: pytest.MonkeyPatch) -> None:
     for tail in (b"\xff", b"\xf0\x9f\x98", b"\xf0\x9f\x98x"):
-        raw = _FRAME + tail
-        assert _parity(raw, Detail.INVALID_UTF8).byte_length == len(raw)
-    assert stream.ToolStreamV2().feed(_FRAME + b"\xff")
-    assert v2.parse_tool_block_v2(_BODY).calls == (_CALL,)
+        assert _parity(_FRAME + tail, Detail.INVALID_UTF8).byte_length == len(_FRAME + tail)
+    assert stream.ToolStreamV2().feed(_FRAME + b"\xff") and v2.parse_tool_block_v2(_BODY).calls == (_CALL,)
     cfg = v2.ToolContractV2Config(max_frame_bytes=16)
-    oversized = v2.parse_block_with_budget('{"name":"t"}', cfg, preverified_bytes=17)[0]
-    assert oversized.detail_class is Detail.PAYLOAD_TOO_LARGE
-    assert import_module("core.strict_tool_call_parser").StrictToolCallParser().parse_all(123) is None
+    pytest.raises(ValueError, v2.parse_block_with_budget, _BODY, cfg, keys_used=-1)
+    pytest.raises(ValueError, v2.ToolContractV2Config, max_depth=v2.MAX_SUPPORTED_DEPTH + 1)
+    assert v2.parse_block_with_budget("a" * 20, cfg)[0].detail_class is Detail.PAYLOAD_TOO_LARGE
+    for split in _SPLITS:
+        assert (res := _run(b" " * 17, split, cfg)).detail_class is Detail.PAYLOAD_TOO_LARGE and res.byte_length == 17
     assert _parity(_frame(_body('{"a":true,"b":false,"c":null}')), Detail.OK).ok
     assert _parity(_frame(_body('{"a":trux}')), Detail.OTHER_SYNTAX).code is Code.OTHER_SYNTAX
     prefix = '{"x":"' + "a" * 4100
     assert _parity(_frame(_body(prefix + r'\\"}')), Detail.OK).ok
     assert _parity(_frame(_body(prefix + '\x01"}')), Detail.OTHER_SYNTAX).code is Code.OTHER_SYNTAX
-    for split in _SPLITS:
-        result = _run(b" " * 17, split, cfg)
-        assert result.detail_class is Detail.PAYLOAD_TOO_LARGE and result.byte_length == 17
+    assert _parity(b'<tool_call>\\"</tool_call>', Detail.UNCLOSED).byte_length == 25
+    nested = b'{"name":"read","arguments":"{\\"x\\":1,\\"x\\":2}"}'
+    assert v2.parse_tool_block_v2(nested).byte_length == 42
+    assert _parity(_frame(nested.decode()), Detail.DUPLICATE_KEY).byte_length == 53
+    for raw, c in ((b"prose" + b" " * 100, cfg), (b"prose\xff", _DEFAULT), (_frame(_DUP) + b"\xff", _DEFAULT)):
+        assert _run(raw, "whole", c) == v2.parse_tool_calls_v2(raw, c)
+    s = stream.ToolStreamV2()
+    for i in range(5001):
+        s.feed(v2.OPEN_TAG.encode() if i == 0 else b"x")
+    assert (chunks := s.state.block_chunks) is not None and chunks.prev is not None and chunks.prev.prev is None
+    monkeypatch.setenv(v2.TOOL_CONTRACT_V2_FLAG, "1")
+    assert import_module("core.strict_tool_call_parser").StrictToolCallParser().parse_all(123) is None
 
 
 @pytest.mark.parametrize("size", [64 * 1024, 8 * 1024 * 1024])

@@ -147,10 +147,19 @@ def _join_chunks(chunks: _ChunkNode | None) -> str:
     return "".join(parts)
 
 
+_PAGE_SIZE = 4096
+
+
+def _push_chunk(chunks: _ChunkNode | None, part: str) -> _ChunkNode | None:
+    if not part:
+        return chunks
+    if chunks is not None and len(chunks.text) < _PAGE_SIZE and len(chunks.text) + len(part) <= _PAGE_SIZE:
+        return _ChunkNode(chunks.text + part, chunks.prev)
+    return _ChunkNode(part, chunks)
+
+
 def _close(state: ToolStreamState, chunks: _ChunkNode | None, size: int) -> ToolStreamState:
-    result, used = v2.parse_block_with_budget(
-        _join_chunks(chunks), state.config, keys_used=state.keys_used, preverified_bytes=size,
-    )
+    result, used = v2._parse_verified_block(_join_chunks(chunks), size, state.config, state.keys_used)
     if not result.ok:
         return _stop(state, replace(result, byte_length=state.block_start_byte + result.byte_length))
     return replace(
@@ -163,7 +172,7 @@ def _close(state: ToolStreamState, chunks: _ChunkNode | None, size: int) -> Tool
 def _block(state: ToolStreamState, text: str, pos: int) -> tuple[ToolStreamState, int]:
     end, quoted, escaped = _scan(text, pos, state.in_string, state.escaped)
     part = text[pos:end]
-    chunks = _ChunkNode(part, state.block_chunks) if part else state.block_chunks
+    chunks = _push_chunk(state.block_chunks, part)
     if end == len(text):
         size = state.total_bytes - len(state.pending_utf8) - state.block_start_byte
     else:
