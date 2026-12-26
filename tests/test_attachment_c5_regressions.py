@@ -8,7 +8,6 @@ import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
-from functools import partial
 from io import BytesIO
 from pathlib import Path
 from threading import Event
@@ -95,53 +94,54 @@ def test_office_reaper_preserves_timeout(reaper_thread: Mock, limit: int) -> Non
 
 @pytest.mark.parametrize("slot,reason", [(False, "office_reaper_slot_missing"), (True, "office_deferred_reaper_start_failed")])
 def test_office_defer_reap_errors(reaper_thread: Mock, slot: bool, reason: str) -> None:
-    proc = Mock(pid=5, returncode=None, **{"poll.return_value": None})
+    proc, other = (Mock(pid=i, returncode=None, **{"poll.return_value": None}) for i in (5, 6))
     with patch.object(office_proc, "kill_group", proc.kill_group), office_proc.office_reaper_slot() if slot else nullcontext():
-        reaper_thread.return_value.is_alive.return_value = False
+        reaper_thread.return_value.is_alive.return_value = not slot
         reaper_thread.return_value.start.side_effect = RuntimeError("can't restart thread") if slot else None
-        with pytest.raises(RuntimeError, match=f"^{reason}$"):
-            office_proc.defer_reap(proc)
-        assert not office_proc._deferred and (not slot or office_proc._reaper_thread is None)
-    assert proc.method_calls == [call.kill_group(proc.pid, signal.SIGKILL), call.poll()]
+        pytest.raises(RuntimeError, office_proc.defer_reap, proc).match(f"^{reason}$")
+        assert office_proc._deferred == ([proc] if slot else []) and (not slot or office_proc._reaper_thread is None)
+        assert office_proc._reserved == 0 and proc.method_calls == [call.kill_group(proc.pid, signal.SIGKILL), call.poll()]
+        if not slot:
+            with office_proc.office_reaper_slot():
+                office_proc.defer_reap(other)
+                office_proc.defer_reap(other)
+                pytest.raises(RuntimeError, office_proc.defer_reap, proc).match("^office_reaper_slot_missing$")
+                assert (office_proc._deferred, office_proc._reserved) == ([other], 0)
 
 def test_office_reaper_skips_reaped_pid(reaper_thread: Mock) -> None:
     with patch.object(office_proc, "kill_group") as kill:
         office_proc.defer_reap(Mock(pid=5, returncode=0, **{"poll.return_value": 0}))
         assert not kill.called and not reaper_thread.called
 
-@pytest.mark.parametrize("probe,full,result,starts", [(False, False, None, 2), (True, False, True, 2), (False, True, None, 1)],
-                         ids=["soffice", "probe", "full"])
-def test_office_reaper_refuses_before_spawn(reaper_thread: Mock, probe: bool, full: bool, result: bool | None, starts: int) -> None:
-    run = (partial(office_sandbox.verify_sandbox_self_test, _ON, Path("/job")) if probe else
-           partial(office_converter._run_soffice, _ON, Path("/job"), Mock(**{"is_set.return_value": False}), float("inf")))
-    detail = "office_deferred_reaper_queue_full" if full else "office_deferred_reaper_start_failed"
-    with patch.dict(os.environ, BRIDGE_OFFICE_REAPER_MAX_PENDING="1"), patch.object(office_converter, "_soffice_argv"), \
-         patch.object(office_sandbox, "run_bounded_command") as command, patch.object(office_sandbox, "_ps", command), \
-         patch.object(office_converter, "run_bounded_command", command), patch.object(os, "set_blocking"), \
-         patch("tempfile.NamedTemporaryFile"), patch.object(office_sandbox, "_probe_argv", return_value=["probe"]), \
-         patch.object(office_sandbox, "_leader_exited", side_effect=[probe, True, True] * 2), patch.object(os, "killpg"), \
-         patch.object(office_converter, "supervise", wraps=office_sandbox.supervise) as supervise, \
-         patch.object(subprocess, "Popen") as spawn:
+@pytest.mark.parametrize("case", ["soffice", "probe", "full", "mismatch"])
+def test_office_reaper_refuses_before_spawn(reaper_thread: Mock, case: str) -> None:
+    probe, full = case in {"probe", "mismatch"}, case == "full"
+    run, args = (office_sandbox.verify_sandbox_self_test, (_ON, Path("/job"))) if probe else (
+        office_converter._run_soffice, (_ON, Path("/job"), Mock(**{"is_set.return_value": False}), float("inf")))
+    command, supervise = Mock(), Mock(wraps=office_sandbox.supervise)
+    with patch.dict(os.environ, BRIDGE_OFFICE_REAPER_MAX_PENDING="1"), patch("tempfile.NamedTemporaryFile"), \
+         patch.multiple(office_converter, _soffice_argv=Mock(), supervise=supervise, run_bounded_command=command), \
+         patch.multiple(office_sandbox, _probe_argv=Mock(return_value=["probe"]), _ps=command, run_bounded_command=command,
+                        supervise=supervise, _leader_exited=Mock(side_effect=[probe, True, True] * 2)), \
+         patch.multiple(os, killpg=Mock(), set_blocking=Mock()), patch.object(subprocess, "Popen") as spawn:
         proc, start = spawn.return_value, reaper_thread.return_value.start
+        start.side_effect = None if full else [RuntimeError("arbitrary OS diagnostic"), None]
         if full:
             proc.returncode = proc.poll.return_value = None
             proc.wait.side_effect = subprocess.TimeoutExpired("soffice", 0)
-            with pytest.raises(AttachmentError):
-                run()
+            pytest.raises(AttachmentError, run, *args)
             assert office_proc._deferred == [proc]
             spawn.reset_mock(return_value=True)
-        else:
-            start.side_effect = [RuntimeError("arbitrary OS diagnostic"), None]
-        with pytest.raises(AttachmentError) as error:
-            run()
-        assert (error.value.code, error.value.detail) == ("office_conversion_failed", detail)
+        error = pytest.raises(AttachmentError, run, *args).value
+        assert (error.code, error.detail) == ("office_conversion_failed", f"office_deferred_reaper_{'queue_full' if full else 'start_failed'}")
         assert (spawn.called, office_proc._reserved, start.call_args_list) == (False, 0, [call()])
         proc.poll.return_value = spawn.return_value.returncode = 0
-        spawn.return_value.args, spawn.return_value.stdout.read.return_value = ["probe"], office_sandbox._PROBE_OK
-        assert run() is result
+        spawn.return_value.args, spawn.return_value.stdout.read.return_value = [case], office_sandbox._PROBE_OK
+        result = pytest.raises(AttachmentError, run, *args).value.detail if case == "mismatch" else run(*args)
         command.assert_not_called()
-        assert supervise.call_args_list == ([] if probe else [call(ANY, _ON, float("inf"), ANY, sandboxed=True)] * (1 + full))
-        assert (spawn.call_count, start.call_count, office_proc._reserved, office_proc._deferred) == (1, starts, 0, [])
+        assert result == "unexpected command" if case == "mismatch" else result is (True if probe else None)
+        assert supervise.call_args_list == [call(ANY, _ON, ANY if probe else float("inf"), ANY, sandboxed=True)] * (1 + full)
+        assert (spawn.call_count, start.call_count, office_proc._reserved, office_proc._deferred) == (1, 2 - full, 0, [])
 
 @pytest.mark.parametrize("limit", [1, 2])
 def test_nested_reaper_slots(reaper_thread: Mock, limit: int) -> None:
