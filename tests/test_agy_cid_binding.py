@@ -1,4 +1,4 @@
-"""W07: CID берётся только из нативных control-кадров agy и привязывается к одному ходу."""
+"""Привязка CID к ходу agy и совместимость конфигурации при resume."""
 
 from __future__ import annotations
 
@@ -6,10 +6,13 @@ import json
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from itertools import permutations
 from pathlib import Path
 
 import pytest
 
+from adapters import agy_resume_config_io as config
 from adapters.agy_cid_binding import (
     AgyCidBinder,
     BindingDecision,
@@ -67,18 +70,8 @@ def test_native_control_frame_yields_cid(frame: dict[str, object], cid: str) -> 
 
 @pytest.mark.parametrize(
     "kind",
-    [
-        "assistant",
-        "text",
-        "text_delta",
-        "delta",
-        "content",
-        "agent_response",
-        "tool_output",
-        "tool_use",
-        "result",
-        "user",
-    ],
+    ["assistant", "text", "text_delta", "delta", "content"]
+    + ["agent_response", "tool_output", "tool_use", "result", "user"],
 )
 @pytest.mark.parametrize("key", ["text", "delta", "text_delta", "content", "result"])
 def test_forged_text_frame_yields_no_cid(kind: str, key: str) -> None:
@@ -115,21 +108,8 @@ def test_conflicting_or_missing_control_kind_is_rejected(
 
 @pytest.mark.parametrize(
     "cid",
-    [
-        "../bad",
-        "_bad",
-        "-bad",
-        "кириллица",
-        "a" * 129,
-        "",
-        "a/b",
-        "a.db",
-        "cid\n",
-        " cid",
-        7,
-        None,
-        ["cid"],
-    ],
+    ["../bad", "_bad", "-bad", "кириллица", "a" * 129, ""]
+    + ["a/b", "a.db", "cid\n", " cid", 7, None, ["cid"]],
 )
 @pytest.mark.parametrize("kind", ["init", "step_update"])
 def test_invalid_cid_is_rejected(kind: str, cid: object) -> None:
@@ -287,3 +267,30 @@ def test_parallel_resume_has_single_owner_until_release(iso_home: Path) -> None:
     assert bind(owner).status is Status.ADMITTED
     binder.release("cid-1", owner)
     assert bind(loser).status is Status.ADMITTED
+
+
+def test_resume_config_v2_excludes_only_sqlite_reasoning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def check(old: bytes, new: bytes, *, changed: bool, valid: bool = True) -> None:
+        monkeypatch.setattr(config, "_read_config", lambda: new)
+        v1_old, v1_new = sha256(old).hexdigest(), sha256(new).hexdigest()
+        v2_old = config.agy_resume_config_v2_sha256(old)
+        v2_new = config.agy_resume_config_v2_sha256(new)
+        assert v2_old.startswith("v2:")
+        assert v2_new.startswith("v2:") is valid
+        assert (v2_new != v2_old) is changed
+        if not valid:
+            assert v2_new == v1_new
+        result = config.sync_resume_config_digests(v1_old, v2_old, lambda: v1_new)
+        assert result == (changed, v1_new, v2_new)
+
+    on = b'{"SQLITE_REASONING_ENABLED": true}'
+    off = b'{"SQLITE_REASONING_ENABLED": false}'
+    for old, new in permutations((on, off, b"{}"), 2):
+        check(old, new, changed=False)
+    check(b'{"mode":1}', b'{"mode":1,"SQLITE_REASONING_ENABLED":true}', changed=False)
+    check(b'{"BRIDGE_MAX_INFLIGHT": 1}', b'{"BRIDGE_MAX_INFLIGHT": 2}', changed=True)
+    duplicate = b'{"SQLITE_REASONING_ENABLED": true, "SQLITE_REASONING_ENABLED": false}'
+    check(on, duplicate, changed=True, valid=False)
+    check(on, b'{"SQLITE_REASONING_ENABLED": NaN}', changed=True, valid=False)
