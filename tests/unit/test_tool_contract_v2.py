@@ -267,9 +267,10 @@ def test_utf8_offsets_and_overflow(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _parity(_frame(_body(prefix + r'\\"}')), Detail.OK).ok
     assert _parity(_frame(_body(prefix + '\x01"}')), Detail.OTHER_SYNTAX).code is Code.OTHER_SYNTAX
     assert _parity(b'<tool_call>\\"</tool_call>', Detail.UNCLOSED).byte_length == 25
-    nested = b'{"name":"read","arguments":"{\\"x\\":1,\\"x\\":2}"}'
-    assert v2.parse_tool_block_v2(nested).byte_length == 42
-    assert _parity(_frame(nested.decode()), Detail.DUPLICATE_KEY).byte_length == 53
+    dup = b'{"name":"read","arguments":"{\\"x\\":1,\\"x\\":2}","id":"ok"}'
+    assert (v2.parse_tool_block_v2(dup).byte_length, _parity(_frame('""'), Detail.WRONG_ENVELOPE_OTHER).ok) == (42, False)
+    assert _parity(_frame(dup.decode()), Detail.DUPLICATE_KEY).byte_length == 53
+    assert _parity(_frame(_body('{"x":' + '9' * 400 + '}')), Detail.OK).ok
     for raw, c in ((b"prose" + b" " * 100, cfg), (b"prose\xff", _DEFAULT), (_frame(_DUP) + b"\xff", _DEFAULT)):
         assert _run(raw, "whole", c) == v2.parse_tool_calls_v2(raw, c)
     s = stream.ToolStreamV2()
