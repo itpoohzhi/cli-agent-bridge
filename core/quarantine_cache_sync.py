@@ -1,7 +1,6 @@
 """Единые транспортные ключи и зеркало активного карантина в quota cache."""
 from __future__ import annotations
 
-import errno
 import fcntl
 import json
 import logging
@@ -13,16 +12,39 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, cast
 
 from core.quarantine_v2_format import safe_peek
+from core.quarantine_v2_writer_gate import GateLayer, SqStoreBoundError, refuse_bound_cache, refuse_bound_process, refuse_bound_store
 
+_Observe = Callable[[], tuple[float, float | None] | None]
+_Admit = Callable[[Path, Mapping[str, object]], None]
+_SAFE_FLAGS = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+_MIRROR_ERRORS = (OSError, ValueError, RuntimeError, SqStoreBoundError)
 
 class QuotaCache(Protocol):
     """Минимальный контракт записи квотного запрета."""
-
     def record_429(self, model_id: str, ttl_s: float, reason: str) -> None: ...
+
+@dataclass(frozen=True, slots=True)
+class _FileTarget:
+    path: Path
+    scope: str
+
+@dataclass(frozen=True, slots=True)
+class _WriteRequest:
+    reason: str
+    now: float
+    observe: _Observe
+    fenced: bool
+
+@dataclass(frozen=True, slots=True)
+class _MirrorDispatchRequest:
+    scope: str
+    cache: QuotaCache | None
+    write: _WriteRequest
 
 def canonical_transport(transport: str) -> str:
     """HTTP-маршрут и адаптер используют одну транспортную пару."""
@@ -45,9 +67,9 @@ def _nonnegative_env(name: str, default: float) -> float:
 def _lock_timeout_s() -> float:
     return _nonnegative_env("BRIDGE_QUOTA_CACHE_LOCK_TIMEOUT_S", 0.5)
 
-
 _LOGGER = logging.getLogger(__name__)
 _mirror_failures = 0
+_b10_refusals = 0
 _FAILURE_LOCK = threading.Lock()
 _MIRROR_ORDER_LOCK = threading.Lock()
 _MEM_MIRROR_VERSION: dict[tuple[int, str], tuple[float, QuotaCache]] = {}
@@ -57,39 +79,48 @@ def get_mirror_failure_count() -> int:
     with _FAILURE_LOCK:
         return _mirror_failures
 
+def get_b10_refusal_count() -> int:
+    """Возвращает число отказов B-10 (подмножество неудач зеркала)."""
+    with _FAILURE_LOCK:
+        return _b10_refusals
+
 def _expiry(value: object) -> int | float | None:
     if not isinstance(value, dict):
         return None
     expires = cast(dict[str, object], value).get("expires_at")
     return expires if isinstance(expires, (int, float)) and not isinstance(expires, bool) else None
 
-def _live_entries(path: Path, now: float) -> dict[str, object]:
-    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-             | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0))
+def _require_trusted(fd: int, what: str) -> None:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1 or st.st_mode & 0o077:
+        raise PermissionError(f"untrusted {what}")
+
+def _live_entries(path: Path, now: float, admit: _Admit | None = None) -> dict[str, object]:
     try:
-        fd = os.open(path, flags)
+        fd = os.open(path, os.O_RDONLY | _SAFE_FLAGS)
     except FileNotFoundError:
+        if admit is not None:
+            admit(path, {})
         return {}
-    with os.fdopen(fd, "rb") as stream:
-        st = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
-                or st.st_nlink != 1 or (st.st_mode & 0o077)):
-            raise PermissionError("untrusted quota cache file")
-        data = cast(object, json.load(stream))
-    if not isinstance(data, dict):
-        raise ValueError("quota cache must contain an object")
-    return {k: v for k, v in cast(dict[str, object], data).items()
-            if (expires := _expiry(v)) is None or not expires <= now}
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            _require_trusted(stream.fileno(), "quota cache file")
+            data = cast(object, json.load(stream))
+        if not isinstance(data, dict):
+            raise ValueError("quota cache must contain an object")
+    except ValueError as exc:
+        if admit is None:
+            raise
+        raise SqStoreBoundError("store_unreadable", GateLayer.STORE_UNREADABLE) from exc
+    if admit is not None:
+        admit(path, cast("dict[str, object]", data))
+    return {k: v for k, v in cast("dict[str, object]", data).items() if (expires := _expiry(v)) is None or not expires <= now}
+_DEFAULT_LIVE_ENTRIES = _live_entries
 
 def _open_lock_fd(lock_path: Path) -> int:
-    flags = (os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-             | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0))
-    fd = os.open(lock_path, flags, 0o600)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | _SAFE_FLAGS, 0o600)
     try:
-        st = os.fstat(fd)
-        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
-                or st.st_nlink != 1 or st.st_mode & 0o077):
-            raise PermissionError("untrusted quota cache lock file")
+        _require_trusted(fd, "quota cache lock file")
         return fd
     except BaseException:
         os.close(fd)
@@ -102,11 +133,8 @@ def _acquire_lock(fd: int) -> None:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return
-        except OSError as exc:
-            if not isinstance(exc, BlockingIOError) and exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
-                raise
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+        except BlockingIOError as exc:  # EAGAIN/EWOULDBLOCK
+            if (remaining := deadline - time.monotonic()) <= 0:
                 raise TimeoutError("quota cache lock busy") from exc
             time.sleep(min(poll, remaining))
 
@@ -125,18 +153,17 @@ def _replace_entries(path: Path, entries: dict[str, object]) -> None:
             Path(temporary).unlink(missing_ok=True)
 
 def _record_mirror_failure(scope: str, exc: Exception) -> None:
-    global _mirror_failures
+    global _mirror_failures, _b10_refusals
     with _FAILURE_LOCK:
         _mirror_failures += 1
+        _b10_refusals += int(isinstance(exc, SqStoreBoundError))
     _LOGGER.warning("quota cache mirror failed for %s: %s", scope, exc)
 
 def _number(value: object) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
 
-def _observation(
-    key: str, record: Mapping[str, object] | None, now: float,
-    state_dir: Path | None, version: float | None,
-) -> tuple[float, float | None] | None:
+def _observation(key: str, record: Mapping[str, object] | None, now: float,
+                 state_dir: Path | None, version: float | None) -> tuple[float, float | None] | None:
     fresh = safe_peek(state_dir, key, read_only=True) if state_dir is not None else record
     if fresh is None or fresh.get("state") != "QUARANTINE":
         return None
@@ -144,46 +171,44 @@ def _observation(
     revision = _number(version if version is not None and state_dir is None else fresh.get("last_event_at"))
     return (until, revision) if until is not None and until > now else None
 
-def _record_file_429(
-    path: Path, scope: str, ttl_s: float, reason: str, now: float,
-    observe: Callable[[], tuple[float, float | None] | None] | None = None, fenced: bool = True,
-) -> None:
-    """Сериализует refresh/read-modify-replace через постоянный lock-файл."""
+def _write_file_429(target: _FileTarget, req: _WriteRequest) -> None:
+    """Гейт B-10 и refresh/read-modify-replace через постоянный lock-файл."""
     try:
-        fd = _open_lock_fd(path.with_name(path.name + ".lock"))
+        refuse_bound_process(os.environ)
+        real_path = Path(os.path.realpath(target.path.parent)) / target.path.name
+        fd = _open_lock_fd(real_path.with_name(real_path.name + ".lock"))
         try:
             _acquire_lock(fd)
-            entries = _live_entries(path, now)
-            observation = observe() if observe is not None else (now + ttl_s, None)
-            if observation is None:
+            entries = (_live_entries(real_path, req.now, lambda p, d: refuse_bound_store(p, d, os.environ))
+                       if _live_entries is _DEFAULT_LIVE_ENTRIES else _live_entries(real_path, req.now))
+            if (observation := req.observe()) is None:
                 return
             until, version = observation
-            existing = entries.get(scope)
-            old = cast(dict[str, object], existing) if isinstance(existing, dict) else {}
+            old = cast("dict[str, object]", raw) if isinstance(raw := entries.get(target.scope), dict) else {}
             previous = _number(old.get("mirror_version"))
             if old.get("reason") == "quarantine_v2":
-                if fenced and previous is not None and (version is None or previous > version):
+                if req.fenced and previous is not None and (version is None or previous > version):
                     return
             elif (_expiry(old) or 0) > until:
                 return
-            entry: dict[str, object] = {"expires_at": until, "reason": reason}
-            if version is not None:
-                entry["mirror_version"] = version
-            entries[scope] = entry
-            _replace_entries(path, entries)
+            entries[target.scope] = {"expires_at": until, "reason": req.reason,
+                                     **({} if version is None else {"mirror_version": version})}
+            _replace_entries(real_path, entries)
         finally:
             os.close(fd)
-    except (OSError, ValueError, RuntimeError) as exc:
-        _record_mirror_failure(scope, exc)
+    except _MIRROR_ERRORS as exc:
+        _record_mirror_failure(target.scope, exc)
 
-def _record_memory_429(
-    cache: QuotaCache, scope: str, now: float,
-    observe: Callable[[], tuple[float, float | None] | None], fenced: bool = True,
-) -> None:
+def _record_file_429(path: Path, scope: str, ttl_s: float, reason: str, now: float,
+                     observe: _Observe | None = None, fenced: bool = True) -> None:
+    _write_file_429(_FileTarget(path, scope), _WriteRequest(reason, now, observe or (lambda: (now + ttl_s, None)), fenced))
+
+def _record_memory_429(cache: QuotaCache, scope: str, now: float, observe: _Observe, fenced: bool = True) -> None:
     try:
+        refuse_bound_process(os.environ)
+        refuse_bound_cache(cache, os.environ)
         with _MIRROR_ORDER_LOCK:
-            observation = observe()
-            if observation is None:
+            if (observation := observe()) is None:
                 return
             until, version = observation
             cache_key = (id(cache), scope)
@@ -193,27 +218,28 @@ def _record_memory_429(
             cache.record_429(scope, until - now, "quarantine_v2")
             if version is not None:
                 _MEM_MIRROR_VERSION[cache_key] = (version, cache)
-    except (OSError, ValueError, RuntimeError) as exc:
+    except _MIRROR_ERRORS as exc:
         _record_mirror_failure(scope, exc)
 
-def mirror_quarantine(
-    key: str, record: Mapping[str, object] | None, now: float, mode: str,
-    cache: QuotaCache | None = None, state_dir: Path | None = None, version: float | None = None,
-) -> None:
+def _dispatch_mirror(req: _MirrorDispatchRequest) -> None:
+    """Гейт процесса до выбора ветки, затем запись в memory- или файловое зеркало."""
+    try:
+        refuse_bound_process(os.environ)
+    except _MIRROR_ERRORS as exc:
+        return _record_mirror_failure(req.scope, exc)
+    path, cache, write = os.environ.get("BRIDGE_QUOTA_CACHE_PATH"), req.cache, req.write
+    if cache is None and not path:
+        cache = next((c for n in ("__main__", "server") if (c := getattr(sys.modules.get(n), "_QUOTA_CB_CACHE", None)) is not None), None)
+    if cache is not None:
+        return _record_memory_429(cache, req.scope, write.now, write.observe, write.fenced)
+    file_path = Path(path or "/tmp/cli-agent-bridge-429-cache.json")
+    _record_file_429(file_path, req.scope, 0, write.reason, write.now, write.observe, write.fenced)
+
+def mirror_quarantine(key: str, record: Mapping[str, object] | None, now: float, mode: str,
+                      cache: QuotaCache | None = None, state_dir: Path | None = None, version: float | None = None) -> None:
     """Публикует свежий карантин под блокировкой соответствующего зеркала."""
     if mode != "enforcing" or (state_dir is None and _observation(key, record, now, None, version) is None):
         return
     model, transport = key.split("|", 1)
-    scope = f"{model}@{canonical_transport(transport)}"
-    path = os.environ.get("BRIDGE_QUOTA_CACHE_PATH")
-    if cache is None and not path:
-        for name in ("__main__", "server"):
-            cache = getattr(sys.modules.get(name), "_QUOTA_CB_CACHE", None)
-            if cache is not None:
-                break
-    def observe() -> tuple[float, float | None] | None:
-        return _observation(key, record, now, state_dir, version)
-    if cache is not None:
-        _record_memory_429(cache, scope, now, observe, state_dir is None)
-    else:
-        _record_file_429(Path(path or "/tmp/cli-agent-bridge-429-cache.json"), scope, 0, "quarantine_v2", now, observe, state_dir is None)
+    write = _WriteRequest("quarantine_v2", now, lambda: _observation(key, record, now, state_dir, version), state_dir is None)
+    _dispatch_mirror(_MirrorDispatchRequest(f"{model}@{canonical_transport(transport)}", cache, write))
