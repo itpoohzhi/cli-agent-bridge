@@ -13,7 +13,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import BinaryIO, Final
 
-from core.attachment_contract import WritePolicy
+from core.attachment_contract import WritePolicy, settings_from_mapping, write_policy_from_settings
 from core.child_registry import finalize_group_close, register_child
 from core.proc_groups import spawn_registered
 
@@ -178,11 +178,11 @@ class ResidentProcessHandle:
         if (stdin := self.proc.stdin) is None:
             raise StdioWriteError("process stdin is unavailable")
         try:
-            if policy is not None and not policy.enabled:
+            if not (policy := policy or write_policy_from_settings(settings_from_mapping(None, os.environ))).enabled:
                 _ = stdin.write(data)
                 stdin.flush()
             else:
-                _ = write_all(stdin, data, policy or WritePolicy(), cancel_event)
+                _ = write_all(stdin, data, policy, cancel_event)
         except (OSError, ValueError) as exc:
             partial = bool(getattr(exc, "partial_written", False))
             self._poisoned |= partial or not isinstance(exc, StdioFullWriteError)

@@ -61,9 +61,11 @@ def build_sandbox_profile(job_dir: Path) -> str:
     allowed = "".join(
         f'(allow file-read* (subpath "{root}"))' for root in (escaped, *_READABLE_ROOTS)
     )
+    # Побеждает последнее совпавшее правило: allow для `job_dir` идёт после deny /Users.
     return (
         "(version 1)(allow default)(deny network-outbound)"
         f'(deny file-read* (subpath "{_USERS_ROOT}")){allowed}'
+        f'(deny file-write* (subpath "{_USERS_ROOT}"))(allow file-write* (subpath "{escaped}"))'
     )
 
 
