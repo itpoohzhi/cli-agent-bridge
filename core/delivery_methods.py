@@ -184,6 +184,26 @@ def attachment_set_scope() -> Iterator[None]:
         _ACTIVE_SET.reset(token)
 
 
+def collect_inline_blocks(messages: object) -> tuple[list[Mapping[str, object]], str]:
+    """Собирает вложения по порядку и отмечает любое вложение вне роли user."""
+    blocks: list[Mapping[str, object]] = []
+    role = "user"
+    if not isinstance(messages, list):
+        return blocks, role
+    for item in cast(list[object], messages):
+        message = _as_mapping(item)
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for value in cast(list[object], content):
+            block = _as_mapping(value)
+            if block.get("type") in ATTACHMENT_BLOCK_TYPES:
+                blocks.append(block)
+                if message.get("role") != "user":
+                    role = "invalid"
+    return blocks, role
+
+
 def _strip_part(part: object) -> object:
     """Заменяет бинарный блок текстовым маркером, остальное не трогает."""
     if _as_mapping(part).get("type") in ATTACHMENT_BLOCK_TYPES:

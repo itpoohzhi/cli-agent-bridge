@@ -51,6 +51,13 @@ def _attachment_items(value: object) -> Sequence[object]:
     return cast(Sequence[object], value) if isinstance(value, list) else ()
 
 
+@dataclass(frozen=True, slots=True)
+class _IngressEnv:
+    fleet: Callable[[], Mapping[str, object]]
+    environ: Mapping[str, str]
+    extensions: Mapping[str, str]
+
+
 class InlineAttachmentIngress:
     """Владеет допуском на время проверки вложений inline-маршрута."""
 
@@ -69,36 +76,29 @@ class InlineAttachmentIngress:
     def wrap_collector(
         self, fleet: Callable[[], Mapping[str, object]], environ: Mapping[str, str], extensions: Mapping[str, str],
     ) -> Callable[[_CollectImages[_AttachmentRequest]], _CollectImages[_AttachmentRequest]]:
+        env = _IngressEnv(fleet, environ, extensions)
+
         def decorate(legacy: _CollectImages[_AttachmentRequest]) -> _CollectImages[_AttachmentRequest]:
             @wraps(legacy)
             def collect(request: _AttachmentRequest, model: _AttachmentRequest, effort: str) -> list[Mapping[str, str | bytes]]:
-                admitted = self._validate(request.get("messages"), model, fleet(), environ, effort, extensions)
+                admitted = self._validate(request.get("messages"), model, effort, env)
                 return legacy(request, model, effort) if admitted is None else admitted
             return collect
         return decorate
 
     def _validate(
-        self, messages: object, model: Mapping[str, object], fleet: Mapping[str, object],
-        environ: Mapping[str, str], effort: str, extensions: Mapping[str, str],
+        self, messages: object, model: Mapping[str, object], effort: str, env: _IngressEnv,
     ) -> list[Mapping[str, str | bytes]] | None:
         """Проверяет весь набор запроса. None оставляет прежний путь доставки."""
+        fleet = env.fleet()
         _delivery.set_active_attachment_set(None)  # keep-alive поток не наследует прошлый запрос
         route = _attachment_mapping(model.get("images"))
         if route.get("method") != "claude-inline-image":
             return None
-        blocks: list[Mapping[str, object]] = []
-        role = "user"
-        for item in _attachment_items(messages):
-            message = _attachment_mapping(item)
-            for value in _attachment_items(message.get("content")):
-                block = _attachment_mapping(value)
-                if block.get("type") in _delivery.ATTACHMENT_BLOCK_TYPES:
-                    blocks.append(block)
-                    if message.get("role") != "user":
-                        role = "invalid"
+        blocks, role = _delivery.collect_inline_blocks(messages)
         if not blocks:
             return []
-        settings = settings_from_mapping(_attachment_mapping(fleet.get("image_limits")), environ)
+        settings = settings_from_mapping(_attachment_mapping(fleet.get("image_limits")), env.environ)
         if not (settings.enabled and settings.inline_enabled):
             raise AttachmentError("office_converter_disabled", "Inline-доставка вложений выключена")
         proof = _attachment_mapping(route.get("proof"))
@@ -112,7 +112,7 @@ class InlineAttachmentIngress:
             with admission.acquire_lease(0, office=pptx):
                 attachments = _delivery.coerce_claude_attachments(attachments, settings, convert_office)
         _delivery.set_active_attachment_set(attachments)
-        return _delivery.inline_image_parts(attachments, extensions)
+        return _delivery.inline_image_parts(attachments, env.extensions)
 
 
 def attachment_rejection(
