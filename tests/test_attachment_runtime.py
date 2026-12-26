@@ -40,12 +40,12 @@ _FRAME = 5 * 1024**2
 
 class _ShortWriter:
     def __init__(self) -> None:
-        self.parts: list[bytes] = []
+        self.parts: list[memoryview] = []
 
-    def write(self, data: bytes) -> int:
+    def write(self, data: object) -> int:
+        assert isinstance(data, memoryview)
         self.parts.append(data[:7])
         return len(self.parts[-1])
-
 
 def test_cancel_before_first_byte_and_short_writes() -> None:
     sink = _ShortWriter()
@@ -53,10 +53,10 @@ def test_cancel_before_first_byte_and_short_writes() -> None:
     cancel.set()
     data = bytes(range(256)) * 4
     with pytest.raises(StdioWriteCancelled) as error:
-        write_all(sink, data, WritePolicy(), cancel)
+        write_all(sink, data, WritePolicy(), cancel, allow_no_fd=True)
     assert error.value.partial_written is False and not sink.parts
     cancel.clear()
-    assert write_all(sink, data, WritePolicy(), cancel) == 1024
+    assert write_all(sink, data, WritePolicy(), cancel, allow_no_fd=True) == 1024
     assert len(sink.parts) == 147 and b"".join(sink.parts) == data
 
 
@@ -248,7 +248,8 @@ def gateway(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[tuple[i
 
     for flag in ("TELEMETRY", "RESILIENCE", "DETACHED_TURNS", "NONSTREAM_VIA_STREAM", "TRANSPORT_ROUTING"):
         monkeypatch.setenv(f"BRIDGE_{flag}_ENABLED", "0")
-    monkeypatch.setenv("BRIDGE_STDIO_RESIDENT_ENABLED", "1")
+    for flag in ("STDIO_RESIDENT", "STDIO_SUPPRESS_BUILTIN_TOOLS", "ATTACHMENTS"):
+        monkeypatch.setenv(f"BRIDGE_{flag}_ENABLED", "1")
     monkeypatch.setattr(server, "_log", lambda _: None)
     monkeypatch.setattr(server, "AUTH_KEY", "local-test")
     monkeypatch.setattr(server, "TOKEN_CACHE", server.TokenCache(path=tmp_path / "absent", environ={"BRIDGE_KEY": "local-test"}))
@@ -267,8 +268,7 @@ def gateway(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[tuple[i
     finally:
         adapter.shutdown(2)
 
-
-def _post(port: int, fmt: str = "") -> int:
+def _post(port: int, fmt: str = "") -> tuple[int, str | None]:
     parts: list[dict[str, object]] = [{"type": "text", "text": "test input"}]
     if fmt:
         parts.append(_part(*_sample(fmt)))
@@ -276,15 +276,12 @@ def _post(port: int, fmt: str = "") -> int:
     with closing(HTTPConnection("127.0.0.1", port, timeout=30)) as conn:
         conn.request("POST", "/v1/chat/completions", body, {"Authorization": "Bearer local-test", "Content-Type": "application/json"})
         response = conn.getresponse()
-        response.read()
-        return response.status
-
+        return response.status, json.loads(response.read()).get("error", {}).get("code")
 
 @pytest.mark.parametrize("fmt", ["png", "pdf", pytest.param("pptx", marks=_MAC)])
 def test_http_ingress_to_wire(gateway: tuple[int, list[bytes]], monkeypatch: pytest.MonkeyPatch, fmt: str) -> None:
     port, wires = gateway
-    monkeypatch.setenv("BRIDGE_ATTACHMENTS_ENABLED", "1")
-    assert _post(port, fmt) == 200
+    assert _post(port, fmt) == (200, None)
     text, block = json.loads(wires[0])["message"]["content"]
     mime, data = _sample(fmt)
     assert "[attachment]" in text["text"] and base64.b64encode(data).decode() not in text["text"]
@@ -295,6 +292,9 @@ def test_http_ingress_to_wire(gateway: tuple[int, list[bytes]], monkeypatch: pyt
         assert source["media_type"] == "application/pdf" and inspect_pdf_bytes(decoded, _OFFICE).page_count == 1
     else:
         assert (source["media_type"], decoded) == (mime, data)
+    with monkeypatch.context() as disabled:
+        disabled.setenv("BRIDGE_CLAUDE_P_INLINE_ATTACHMENTS_ENABLED", "0")
+        assert _post(port, fmt) == (503, "inline_attachments_disabled") and len(wires) == 1
     monkeypatch.setenv("BRIDGE_ATTACHMENTS_ENABLED", "0")
-    assert _post(port, fmt) == 503 and len(wires) == 1
-    assert _post(port) == 200 and "test input" in json.loads(wires[1])["message"]["content"]
+    assert _post(port, fmt) == (503, "inline_attachments_disabled") and len(wires) == 1
+    assert _post(port) == (200, None) and "test input" in json.loads(wires[1])["message"]["content"]

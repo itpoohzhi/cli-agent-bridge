@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from io import BytesIO
+from typing import cast
 from zipfile import ZipFile, ZipInfo
 
 import pytest
@@ -11,9 +13,10 @@ import pytest
 from core import delivery_methods as dm
 from core.attachment_admission import AdmissionLease, AttachmentAdmission
 from core.attachment_container import inspect_ooxml_container
-from core.attachment_contract import AttachmentBlock, AttachmentError, AttachmentSettings, settings_from_mapping
+from core.attachment_contract import AttachmentBlock, AttachmentError, AttachmentSet, AttachmentSettings, settings_from_mapping
 from core.attachment_history import canonicalize_history
 from core.attachment_image import validate_image_bytes
+from core.attachment_ingress_parser import parse_attachment_source_blocks
 from core.attachment_pdf import inspect_pdf_bytes
 from core.attachment_validation import validate_attachment_set
 from core.stdio_resident.claude_attachment_wire import encode_attachment_block
@@ -24,6 +27,11 @@ _ON = AttachmentSettings(enabled=True, inline_enabled=True, documents_enabled=Tr
                          history_window_enabled=True, heavy_admission_enabled=True)
 _INVALID = "attachment_invalid_structure"
 _PNG = frozenset({"image/png"})
+
+
+def _val(raw: Sequence[Mapping[str, object]], settings: AttachmentSettings,
+         formats: frozenset[str] = _PNG, role: str = "user") -> AttachmentSet:
+    return validate_attachment_set(parse_attachment_source_blocks(raw, role), settings, formats)
 
 
 def test_settings_strict_scalar_types() -> None:
@@ -82,16 +90,16 @@ def test_invalid_pdf_stream(header: bytes) -> None:
 ])
 def test_invalid_block_or_url(block: object, code: str, message: str) -> None:
     with pytest.raises(AttachmentError, match=message) as error:
-        validate_attachment_set([block], _ON, _PNG)
+        _val([cast(Mapping[str, object], block)], _ON)
     assert error.value.code == code
 
 
 def test_data_url_must_match_explicit_mime() -> None:
     file = {"file_data": "data:text/plain;base64,YWJj", "mime": "text/plain"}
-    valid = validate_attachment_set([{"type": "file", "file": file}], _ON, _PNG)
+    valid = _val([{"type": "file", "file": file}], _ON)
     assert valid.blocks[0].data == b"abc"
     with pytest.raises(AttachmentError, match="MIME") as error:
-        validate_attachment_set([{"type": "file", "file": {**file, "mime": "application/pdf"}}], _ON, _PNG)
+        _val([{"type": "file", "file": {**file, "mime": "application/pdf"}}], _ON)
     assert error.value.code == _INVALID
 
 
@@ -142,16 +150,14 @@ def test_refill_ignores_stalled_and_reversed_clock() -> None:
             assert gate.snapshot()["bucket_tokens"] == expected
 
 
-def test_zero_heavy_limit_still_allows_one_lease() -> None:
+def test_zero_heavy_limit_rejects_first_lease() -> None:
     gate = AttachmentAdmission(replace(_ON, heavy_max_inflight=0), clock=lambda: 0.0)
     assert gate.is_heavy_request(0, has_attachments=True)
-    assert gate.snapshot()["effective_heavy_cap"] == 1
-    with gate.acquire_lease(0, heavy=True):
-        with pytest.raises(AttachmentError, match="heavy") as error:
-            gate.acquire_lease(0, heavy=True)
-        assert error.value.code == "attachment_capacity_exhausted"
-    with gate.acquire_lease(0, heavy=True):
-        assert gate.snapshot()["heavy_inflight"] == 1
+    assert gate.snapshot()["effective_heavy_cap"] == 0
+    with pytest.raises(AttachmentError) as error:
+        gate.acquire_lease(0, heavy=True)
+    assert (error.value.http_status, error.value.code) == (429, "attachment_capacity_exhausted")
+    assert "kind=heavy limit=0 " in error.value.detail
     assert gate.snapshot()["heavy_inflight"] == 0
 
 
@@ -168,7 +174,7 @@ def test_inline_method_and_protocol() -> None:
 @pytest.mark.parametrize("session_id", ["sid-1", ""])
 @pytest.mark.parametrize("bad", [123, {"type": "image", "text": "ignored"}, {"type": "text", "text": 123}])
 def test_attachment_wire_filters_invalid_blocks(session_id: str, bad: object) -> None:
-    files = validate_attachment_set([_part(*_sample("png"))], _ON, _PNG)
+    files = _val([_part(*_sample("png"))], _ON)
     context = {"attachment_set": files, "suppress_builtin_tools": True,
                "session_id": session_id, "claude_content_blocks": [bad]}
     payload = json.loads(encode_user_turn("fallback", context))

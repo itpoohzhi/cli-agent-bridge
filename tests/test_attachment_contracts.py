@@ -6,6 +6,7 @@ import hashlib
 import json
 import zlib
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
@@ -15,15 +16,16 @@ import pytest
 import yaml
 
 import server
-from core import backend_adapter, delivery_methods as dm, fleet_model_validation, image_proof
+from core import backend_adapter, delivery_methods as dm, fleet_compiler, fleet_model_validation, image_proof
 from core.attachment_admission import AttachmentAdmission
 from core.attachment_container import inspect_ooxml_container
-from core.attachment_contract import AttachmentBlock, AttachmentError, AttachmentSettings, settings_from_mapping
+from core.attachment_contract import AttachmentBlock, AttachmentError, AttachmentSet, AttachmentSettings, settings_from_mapping
 from core.attachment_history import canonicalize_history
 from core.attachment_image import validate_image_bytes
+from core.attachment_ingress_parser import parse_attachment_source_blocks
 from core.attachment_pdf import inspect_pdf_bytes
 from core.attachment_validation import validate_attachment_set
-from core.multimodal_input_policy import attachment_capability_fields, estimate_attachment_set_tokens
+from core.multimodal_input_policy import AttachmentCapabilityFields, attachment_capability_fields, estimate_attachment_set_tokens
 from core.stdio_resident.claude_attachment_wire import encode_attachment_block
 from core.stdio_resident.claude_turn_wire import encode_user_turn
 from scripts.attachment_capability_probe import _part, _pptx, _sample
@@ -137,7 +139,6 @@ def test_unsafe_ooxml(options: dict[str, str], code: str) -> None:
         inspect_ooxml_container(_deck(**options), dm.PPTX_MIME, _ON)
     assert error.value.code == code
 
-
 def _linked_pdf(padding: int = 0, action: bytes = b"/URI") -> bytes:
     objects = (b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources <<>> /Annots [4 0 R] >>",
@@ -151,13 +152,11 @@ def _linked_pdf(padding: int = 0, action: bytes = b"/URI") -> bytes:
     table.append(f"trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{len(doc)}\n%%EOF\n")
     return bytes(doc) + "".join(table).encode()
 
-
 @pytest.mark.parametrize("name", ["Encrypt", "JavaScript", "JS", "Launch", "GoToR", "OpenAction", "AA", "J#53"])
 def test_pdf_forbidden_names(name: str) -> None:
     with pytest.raises(AttachmentError) as error:
         inspect_pdf_bytes(_linked_pdf(action=b"/" + name.encode()), _ON)
     assert error.value.code == _INVALID
-
 
 def test_pdf_compressed_pages_and_expansion_limit() -> None:
     page = b"<< /Type /Page >> "
@@ -172,15 +171,18 @@ def test_pdf_compressed_pages_and_expansion_limit() -> None:
         inspect_pdf_bytes(pdf, replace(_ON, max_pdf_objstm_bytes=len(payload) - 1))
     assert error.value.code == "attachment_zip_bomb"
 
+def _val(raw: Sequence[Mapping[str, object]], settings: AttachmentSettings,
+         formats: frozenset[str] = _PNG, role: str = "user") -> AttachmentSet:
+    return validate_attachment_set(parse_attachment_source_blocks(raw, role), settings, formats)
 
 def test_pdf_page_cost_independent_of_payload() -> None:
     settings = replace(_ON, pdf_base_tokens=100, pdf_tokens_per_page=27, image_tokens_max=444)
     pdf = _linked_pdf(6 * 1024**2)
     assert inspect_pdf_bytes(pdf, settings).has_user_hyperlinks
-    files = validate_attachment_set([_part("application/pdf", pdf)], settings, _PNG)
+    files = _val([_part("application/pdf", pdf)], settings)
     assert estimate_attachment_set_tokens(files, settings) == 127
-    assert attachment_capability_fields(settings) == {"image_tokens": 444, "document_tokens": 127}
-
+    assert attachment_capability_fields(settings) == AttachmentCapabilityFields(
+        image_tokens=444, document_tokens=100 + 27 * settings.max_pdf_pages)
 
 @pytest.mark.parametrize("bad,code", [
     ({"type": "image_url", "image_url": {"url": "https://example.org/x"}}, "attachment_external_url"),
@@ -191,24 +193,24 @@ def test_pdf_page_cost_independent_of_payload() -> None:
 def test_mixed_set_rejected_atomically(bad: dict[str, object], code: str) -> None:
     valid = _part(*_sample("png"))
     with pytest.raises(AttachmentError) as error:
-        validate_attachment_set([valid, bad, valid], _ON, _PNG)
+        _val([valid, bad, valid], _ON)
     assert error.value.code == code
-
 
 def test_only_user_and_size_before_base64_decode() -> None:
     with pytest.raises(AttachmentError) as error:
-        validate_attachment_set([_part(*_sample("png"))], _ON, _PNG, role="assistant")
+        _val([_part(*_sample("png"))], _ON, role="assistant")
     assert error.value.code == "attachment_role_not_supported"
     # При обратном порядке некорректный base64 дал бы 422.
     bad = {"type": "image_url", "image_url": "data:image/png;base64,!!!!!!!!"}
     with pytest.raises(AttachmentError) as error:
-        validate_attachment_set([bad], replace(_ON, max_image_bytes=3), _PNG)
+        _val([bad], replace(_ON, max_image_bytes=3))
     assert (error.value.code, error.value.http_status) == (_LARGE, 413)
-
 
 def test_current_duplicates_and_cached_text_on_wire() -> None:
     mime, data = _sample("png")
-    files = validate_attachment_set([_part(mime, data)] * 4, _ON, _PNG)
+    parsed = parse_attachment_source_blocks([_part(mime, data)] * 4)
+    assert [b.source_index for b in parsed] == [0, 1, 2, 3]
+    files = validate_attachment_set(parsed, _ON, _PNG)
     assert [b.source_index for b in files.blocks] == [0, 1, 2, 3]
     assert files.total_bytes == 4 * len(data)
     text = {"type": "text", "text": "cached", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
@@ -217,23 +219,20 @@ def test_current_duplicates_and_cached_text_on_wire() -> None:
     source = {"type": "base64", "data": base64.b64encode(data).decode(), "media_type": mime}
     assert content == [text] + [{"type": "image", "source": source}] * 4
 
-
 def test_text_baseline_zero_canon_and_raw_pptx() -> None:
     assert encode_user_turn("hello") == b'{"type": "user", "message": {"role": "user", "content": "hello"}}\n'
-    files = validate_attachment_set([_part(*_sample("png"))], _ON, _PNG)
+    files = _val([_part(*_sample("png"))], _ON)
     with pytest.raises(AttachmentError) as error:
         encode_user_turn("hello", {"attachment_set": files, "suppress_builtin_tools": False})
     assert (error.value.code, error.value.http_status) == ("zero_canon_required", 403)
-    deck = validate_attachment_set([_part(dm.PPTX_MIME, _pptx())], _ON, _PNG)
+    deck = _val([_part(dm.PPTX_MIME, _pptx())], _ON)
     with pytest.raises(AttachmentError) as error:
         encode_attachment_block(deck.blocks[0])
     assert error.value.code == "office_conversion_failed"
 
-
 def _turn(i: int) -> AttachmentBlock:
     data = str(i).encode() * (5 * 1024**2)
     return AttachmentBlock("document", "text/plain", data, hashlib.sha256(data).hexdigest(), len(data), source_turn=i)
-
 
 def test_history_fourth_turn_rebase_and_closed_budget() -> None:
     old, current = [_turn(i) for i in range(1, 4)], [_turn(4)]
@@ -245,15 +244,13 @@ def test_history_fourth_turn_rebase_and_closed_budget() -> None:
         canonicalize_history(old, current, replace(_ON, history_max_bytes=19 * 1024**2))
     assert (error.value.code, error.value.http_status) == ("attachment_history_budget", 413)
 
-
-def test_history_dedup_preserves_current_multiplicity() -> None:
+def test_history_dedup_keeps_first_current_block() -> None:
     old = _turn(1)
     current = (replace(old, source_turn=2), replace(old, source_turn=2, source_index=1))
-    settings = replace(_ON, history_window_enabled=True, history_window_turns=2)
-    plan = canonicalize_history([old], current, settings)
-    assert plan.active_set.blocks == current and (plan.deduped_count, plan.evicted_count) == (1, 0)
-    assert plan.markers[0].sha256 == old.sha256 and "deduplicated" in plan.markers[0].text
-
+    plan = canonicalize_history([old], current, replace(_ON, history_window_enabled=True, history_window_turns=2))
+    assert plan.active_set.blocks == (current[0],) and (plan.deduped_count, plan.evicted_count) == (2, 0)
+    assert [(m.source_turn, m.source_index) for m in plan.markers] == [(2, 1), (1, 0)]
+    assert all(m.sha256 == old.sha256 and "deduplicated" in m.text for m in plan.markers)
 
 def test_haiku_claude_route_remains_text_only() -> None:
     key = "claude-haiku-5-5"
@@ -262,21 +259,25 @@ def test_haiku_claude_route_remains_text_only() -> None:
     model = next(m for m in json.loads((_ROOT / "fleet.json").read_bytes())["models"] if m["id"] == key)
     assert [r["input"] for r in model["routing"]["routes"] if r["backend"] == "claude-p"] == [["text"]]
 
+def _locked_confirmed_count() -> int:
+    compiled = fleet_compiler.compile_from_disk(_ROOT / "providers.d")
+    assert compiled.sidecar["fleet_sha256"] == json.loads((_ROOT / "catalog.lock.json").read_bytes())["fleet_sha256"]
+    return sum(m.get("images", {}).get("status") == "confirmed" for m in compiled.fleet["models"])
 
 def test_fleet_proofs_and_png_only_collectors(monkeypatch: pytest.MonkeyPatch) -> None:
     fleet = json.loads((_ROOT / "fleet.json").read_bytes())
     confirmed = [m for m in fleet["models"] if m.get("images", {}).get("status") == "confirmed"]
-    assert len(confirmed) == 30
+    assert len(confirmed) == _locked_confirmed_count() > 0
     assert set(fleet["image_limits"]["types"]) == {"image/png", "image/jpeg", "image/gif", "image/webp"}
-    refs = [fleet["backends"][name]["technical_ref"] for name in ("codex", "muse", "claude-p")]
+    expected = {"codex": 2, "muse": 5, "claude-p": 4}
+    refs = [fleet["backends"][name]["technical_ref"] for name in expected]
     pins = {str(Path(ref["binary_path"]).expanduser()): str(ref["binary_sha256"]) for ref in refs}
     monkeypatch.setattr(server, "FLEET", fleet)
     monkeypatch.setattr(server, "_file_sha256", pins.__getitem__)
-    routes = [m for m in confirmed if m["backend"] in {"codex", "muse", "claude-p"}]
-    assert Counter(m["backend"] for m in routes) == {"codex": 2, "muse": 5, "claude-p": 4}
+    routes = [m for m in confirmed if m["backend"] in expected]
+    assert Counter(m["backend"] for m in routes) == expected
     for model in routes:
-        proof = model["images"]["proof"]
-        effort = proof["efforts_proven"][0]
+        effort = model["images"]["proof"]["efforts_proven"][0]
         assert image_proof.image_proof_reason(model, effort, fleet=fleet, file_sha256=pins.__getitem__,
                                              method_impl_version=server.METHOD_IMPL_VERSION) == ""
         assert image_proof.image_proof_reason(model, effort, fleet=fleet, file_sha256=lambda _: "0" * 64,
@@ -285,7 +286,6 @@ def test_fleet_proofs_and_png_only_collectors(monkeypatch: pytest.MonkeyPatch) -
             assert dm.effective_formats(model, fleet) == set(fleet["image_limits"]["types"])
             continue
         _assert_png_only_collector(model, fleet, effort)
-
 
 def _assert_png_only_collector(model: dict[str, object], fleet: dict[str, object], effort: str) -> None:
     assert dm.effective_formats(model, fleet) == _PNG
