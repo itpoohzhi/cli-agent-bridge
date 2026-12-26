@@ -17,6 +17,7 @@ import pytest
 
 from adapters import agy_resume_config_io
 from adapters.agy_config import AgyConfigResolver, AgyConfigSnapshot
+from adapters.agy_reasoning_runner import RunnerConfig
 from adapters.agy_runtime import AgyRuntime, _Delivery
 from adapters.agy_sqlite_ro import (
     SqliteReadHooks,
@@ -25,12 +26,14 @@ from adapters.agy_sqlite_ro import (
     read_sqlite_snapshot,
 )
 from adapters.agy_state import AgyAdapterState
+from adapters.agy_turn_delivery import TurnRunner
 from adapters.agy_turn_resume import ResumeRequest
 from adapters.agy_turn_stream import AgyTurnStream, TurnStreamOptions
 from core import agy_reasoning_proto
 from core.agy_reasoning_fsm import EmitReasoningDelta, ExtendSlidingWindow
 from core.agy_reasoning_proto import ProtoExtractStatus, extract_step_reasoning_text
-from core.backend_adapter import TurnContext
+from core.backend_adapter import BackendProtocolError, TurnContext
+from core.stdio_resident.runtime_types import ResidentStreamError
 
 
 @pytest.mark.parametrize("format_code", ("B", "b"))
@@ -176,6 +179,40 @@ def test_only_useful_chunks_slide_stdout_deadline(tmp_path: Path) -> None:
             else:
                 assert delivery.deadline == before
     runtime.shutdown()
+
+
+def test_build_command_prefers_target_model_over_model(tmp_path: Path) -> None:
+    state = AgyAdapterState("edges", tmp_path / "ns")
+    runtime = AgyRuntime(state, AgyConfigResolver(tmp_path, {}))
+    snap = AgyConfigSnapshot(1, tmp_path / "agy.json", None)
+
+    target_ctx = TurnContext("base-m", "off", "p", target_model="tgt-m")
+    fallback_ctx = TurnContext("base-m", "off", "p", target_model="")
+    target_argv = runtime.build_command(target_ctx, snap)
+    fallback_argv = runtime.build_command(fallback_ctx, snap)
+    runtime.shutdown()
+
+    assert target_argv[target_argv.index("--model") + 1] == "tgt-m"
+    assert "base-m" not in target_argv
+    assert fallback_argv[fallback_argv.index("--model") + 1] == "base-m"
+
+
+@pytest.mark.parametrize("allow_final_drain", (True, False))
+def test_turn_runner_stop_and_drain_returns_true_without_timeout(
+    allow_final_drain: bool,
+) -> None:
+    runner = TurnRunner(RunnerConfig(), on_effects=lambda _effects: None)
+    assert runner.stop_and_drain(allow_final_drain=allow_final_drain) is True
+
+    runner.timed_out = True
+    if allow_final_drain:
+        with pytest.raises(BackendProtocolError) as timeout:
+            runner.stop_and_drain(allow_final_drain=allow_final_drain)
+        assert timeout.value.reason == "agy_sqlite_join_timeout"
+    else:
+        with pytest.raises(ResidentStreamError) as disconnect:
+            runner.stop_and_drain(allow_final_drain=allow_final_drain)
+        assert disconnect.value.code == "client_disconnected"
 
 
 def test_sqlite_lane_early_returns_leave_no_output() -> None:
