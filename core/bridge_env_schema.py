@@ -11,7 +11,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Final, Literal, cast
 
 MAX_COMMON_ENV_BYTES: Final[int] = 65536
@@ -32,7 +34,12 @@ FORBIDDEN_COMMON_KEYS: Final[frozenset[str]] = frozenset({
 })
 """Ключи, никогда не допустимые в общем env-файле (системные/служебные)."""
 
+_SQ_PATH_KEYS: Final[frozenset[str]] = frozenset({
+    "BRIDGE_QUOTA_CACHE_PATH", "BRIDGE_SQ_CHECKPOINT_PATH",
+})
+
 GENERATION_ONLY_KEYS: Final[frozenset[str]] = frozenset({
+    *_SQ_PATH_KEYS,
     "BRIDGE_COMMON_ENV_FILE", "BRIDGE_PORT", "BRIDGE_STATE_DIR", "BRIDGE_WORKSPACE",
     "AGY_BRIDGE_PORT", "AGY_BRIDGE_WORKSPACE", "AGY_WORKSPACE", "AGY_BRIDGE_ROOT",
     "AGY_BRIDGE_CLEAN_HOME", "BRIDGE_GENERATION", "BRIDGE_RUNTIME_RECEIPT_PATH",
@@ -61,7 +68,17 @@ _SECRET_EXACT_NAMES: Final[frozenset[str]] = frozenset({
 _SECRET_SUFFIXES: Final[tuple[str, ...]] = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
 """Секретные суффиксы: имя, оканчивающееся на один из них, — секретное."""
 
+SQ_THRESHOLD_ENV_DEFAULTS: Final[Mapping[str, str]] = MappingProxyType({
+    "BRIDGE_SQ_WORKER_INTERVAL_S": "1.0",
+    "BRIDGE_SQ_OLDEST_UNACKED_FAIL_CLOSED_S": "3.0",
+    "BRIDGE_SQ_FLOCK_TIMEOUT_S": "0.5",
+    "BRIDGE_SQ_CUTOVER_BUDGET_S": "10.0",
+    "BRIDGE_SQ_MAX_PAIRS": "128",
+})
+SQ_THRESHOLD_ENV_KEYS: Final[frozenset[str]] = frozenset(SQ_THRESHOLD_ENV_DEFAULTS)
+
 HUB_ALLOWED_COMMON_KEYS: Final[frozenset[str]] = frozenset({
+    *SQ_THRESHOLD_ENV_KEYS,
     "BRIDGE_OPERATION_LEDGER_PATH", "BRIDGE_DURABLE_RETRY_LEDGER",
     "BRIDGE_DEMAND_STANDBY_MAX_TOTAL_RSS_MB", "BRIDGE_EXIT_TIMEOUT_S",
     "BRIDGE_MAX_CONCURRENT", "BRIDGE_MAX_HTTP_CONNECTIONS",
@@ -73,6 +90,7 @@ HUB_ALLOWED_COMMON_KEYS: Final[frozenset[str]] = frozenset({
 """Явный allowlist hub-профиля: безопасные несекретные ключи поверх префиксов."""
 
 AGY_ALLOWED_COMMON_KEYS: Final[frozenset[str]] = frozenset({
+    *SQ_THRESHOLD_ENV_KEYS,
     "BRIDGE_OPERATION_LEDGER_PATH", "BRIDGE_DURABLE_RETRY_LEDGER",
     "BRIDGE_DEMAND_STANDBY_MAX_TOTAL_RSS_MB", "AGY_RESIDENT_MAX_RSS_MB",
     "BRIDGE_EXIT_TIMEOUT_S", "BRIDGE_MAX_CONCURRENT", "BRIDGE_MAX_HTTP_CONNECTIONS",
@@ -98,6 +116,20 @@ class BridgeEnvError(ValueError):
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
+
+
+def validate_quarantine_v2_binding(env: Mapping[str, str]) -> None:
+    """B-10: запретить вторую запись из V2 при привязке хранилища SQ."""
+    truthy = {"1", "true", "yes", "on"}
+    if env.get("BRIDGE_QUARANTINE_V2_ENABLED", "").strip().lower() not in truthy:
+        return
+    # Приоритет имён совпадает с sq_config_adapter.
+    enabled = env.get("BRIDGE_SLIDING_QUARANTINE_ENABLED", env.get("BRIDGE_SQ_ENABLED", ""))
+    if enabled.strip().lower() in truthy or not _SQ_PATH_KEYS.isdisjoint(env):
+        raise BridgeEnvError(
+            "QUARANTINE_V2_FILE_WRITER_FORBIDDEN",
+            "BRIDGE_QUARANTINE_V2_ENABLED conflicts with SQ storage binding",
+        )
 
 
 def is_secret_key(key: str) -> bool:
