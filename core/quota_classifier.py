@@ -9,12 +9,19 @@ import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import cast
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-_BODY_DEFAULT = (r"quota|usage[_ ]?limit|insufficient_quota|billing",)
-_RESET_DEFAULT = (r"\bresets?\s+in\s+(?P<duration>(?:\d+(?:\.\d+)?\s*[dhms]\s*)+)",)
+_BODY_DEFAULT = (
+    r"quota|usage[_ ]?limit|insufficient_quota|billing",
+    r"\b\d+-hour\s+limit\b|\bweekly\s+limit\b|\bhit\s+your\s+[^\n]{0,40}\blimit\b",
+)
+_RESET_DEFAULT = (
+    r"\bresets?\s+in\s+(?P<duration>(?:\d+(?:\.\d+)?\s*[dhms]\s*)+)",
+    r"\bresets?\s+(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>am|pm)\s*\((?P<tz>[A-Za-z0-9_/\-+]+)\)",
+)
 _DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)\s*([dhms])", re.IGNORECASE)
 _UNIT_SECONDS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
 
@@ -131,12 +138,43 @@ def _header_seconds(
     return max(0.0, seconds - now_s if epoch else seconds)
 
 
-def _body_resets(text: str, rules: QuotaRules) -> list[float]:
+def _parse_clock_hm(groups: Mapping[str, str | None]) -> tuple[int, int, str] | None:
+    hour_text, ampm, tz_name = groups.get("hour"), groups.get("ampm"), groups.get("tz")
+    if hour_text is None or ampm is None or tz_name is None:
+        return None
+    hour_raw, minute = int(hour_text), int(groups.get("minute") or "0")
+    if not (1 <= hour_raw <= 12) or not (0 <= minute <= 59):
+        return None
+    return (hour_raw % 12) + (12 if ampm.lower() == "pm" else 0), minute, tz_name
+
+
+def _clock_reset_seconds(groups: Mapping[str, str | None], now_s: float) -> float | None:
+    parsed = _parse_clock_hm(groups)
+    if parsed is None:
+        return None
+    hour, minute, tz_name = parsed
+    try:
+        now_dt = datetime.fromtimestamp(now_s, tz=ZoneInfo(tz_name))
+        target = now_dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if target <= now_dt or target.timestamp() <= now_s:
+            target += timedelta(days=1)
+        delta = target.timestamp() - now_s
+    except (ZoneInfoNotFoundError, ValueError, OverflowError):
+        return None
+    return delta if math.isfinite(delta) and delta >= 0 else None
+
+
+def _body_resets(text: str, rules: QuotaRules, *, now_s: float | None = None) -> list[float]:
+    anchor = time.time() if now_s is None else now_s
     values: list[float] = []
     for pattern in rules.reset_body_patterns:
         for match in pattern.finditer(text):
-            duration = match.groupdict().get("duration")
-            value = _duration_seconds(duration if duration is not None else match[0])
+            groups = match.groupdict()
+            if groups.get("hour") is not None:
+                value = _clock_reset_seconds(groups, anchor)
+            else:
+                duration = groups.get("duration")
+                value = _duration_seconds(duration if duration is not None else match[0])
             if value is not None:
                 values.append(value)
     return values
@@ -166,7 +204,7 @@ def classify_429(
     """Классифицирует 429 по ограниченному телу и максимуму сроков сброса."""
     now = time.time() if now_s is None else now_s
     text = body[: rules.body_max_bytes].decode("utf-8", errors="replace")
-    resets = _body_resets(text, rules)
+    resets = _body_resets(text, rules, now_s=now)
     retry_after = None
     pairs = headers.items() if isinstance(headers, Mapping) else headers
     for name, value in pairs:

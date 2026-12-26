@@ -21,8 +21,10 @@ _LOG = logging.getLogger(__name__)
 
 def is_sq_boundary_error(exc: BaseException) -> bool:
     """Classify before the client ValueError handler: a corrupt checkpoint is a ValueError."""
-    return isinstance(exc, SQ_PERSISTENCE_ERRORS) or (
-        isinstance(exc, RuntimeError) and str(exc).startswith("sq_")
+    return (
+        isinstance(exc, SQ_PERSISTENCE_ERRORS)
+        or (isinstance(exc, RuntimeError) and str(exc).startswith("sq_"))
+        or (isinstance(exc, ValueError) and str(exc).startswith("SQ checkpoint "))
     )
 
 
@@ -40,6 +42,8 @@ def log_sq_boundary_error(exc: BaseException, *, phase: str) -> None:
         kind = "commit_unknown"
     elif isinstance(exc, SQ_PERSISTENCE_ERRORS):
         kind = type(exc).__name__
+    elif isinstance(exc, ValueError) and str(exc).startswith("SQ checkpoint "):
+        kind = "checkpoint_capacity_exceeded"
     elif type(exc) is RuntimeError and str(exc) == "sq_storage_fail_closed":
         kind = "storage_fail_closed"
     elif type(exc) is RuntimeError and str(exc) == "sq_startup_checkpoint_not_persisted":

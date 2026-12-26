@@ -24,6 +24,10 @@ ROUTING_FLAG = "BRIDGE_TRANSPORT_ROUTING_ENABLED"
 TEST_SEED_FLAG = "BRIDGE_TRANSPORT_TEST_SEED_ENABLED"
 
 
+class TransportControlError(ValueError):
+    """Ошибка валидации клиентских transport controls (seed)."""
+
+
 def routing_enabled() -> bool:
     """Читает общий DynamicFlagSource; ошибка снимка закрывает kill-switch."""
     return flag_enabled(ROUTING_FLAG)
@@ -101,13 +105,13 @@ class TransportSettings:
 
 def _validate_seed(value: object, limit: int) -> str:
     if not isinstance(value, str) or not value.strip():
-        raise ValueError("transport_seed_invalid")
+        raise TransportControlError("transport_seed_invalid")
     if len(value) > limit:
-        raise ValueError("transport_seed_too_large")
+        raise TransportControlError("transport_seed_too_large")
     if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in value):
-        raise ValueError("transport_seed_invalid")
+        raise TransportControlError("transport_seed_invalid")
     if len(value.encode("utf-8")) > limit:
-        raise ValueError("transport_seed_too_large")
+        raise TransportControlError("transport_seed_too_large")
     return value
 
 
@@ -120,7 +124,7 @@ def _request_seeds(
             continue
         checked = _validate_seed(value, limit)
         if header_seed is not None and header_seed != checked:
-            raise ValueError("transport_seed_conflicting_headers")
+            raise TransportControlError("transport_seed_conflicting_headers")
         header_seed = checked
     body_seed = _validate_seed(body["transport_seed"], limit) if "transport_seed" in body else None
     return header_seed, body_seed
