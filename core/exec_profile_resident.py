@@ -4,12 +4,15 @@ from __future__ import annotations
 
 # pyright: reportAny=false, reportExplicitAny=false, reportPrivateUsage=false
 
-from collections.abc import Mapping
+import os
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
+from core.attachment_contract import AttachmentBlock, AttachmentSet, settings_from_mapping
+from core.attachment_history import canonicalize_history
 from core.backend_adapter import strip_bridge_secrets
 from core.subbridge_zero_canon import is_zero_canon_profile
 from core.zero_canon_fs import _SECRET_ENV_EXACT, _SECRET_ENV_SUFFIXES
@@ -28,6 +31,11 @@ from core.stdio_resident.runtime_types import ResidentTurnOptions
 
 if TYPE_CHECKING:
     from adapters.stdio_resident_runtime import ResidentTrustConfig
+
+
+# Единственный wire, который умеет кодировать AttachmentSet.
+_ATTACHMENT_PROTOCOL: Final = "claude-stream-json"
+_HISTORY_BLOCK_KEYS: Final = ("attachment_history_blocks", "history_attachment_blocks")
 
 
 def sanitize_exec_spawn_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -97,6 +105,62 @@ def verify_internal_exec_trust(
     return plan, lease, svc
 
 
+def _attachment_blocks(raw: object) -> tuple[AttachmentBlock, ...]:
+    """Оставляет только серверные экземпляры: JSON клиента их создать не может."""
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    items = cast(Sequence[object], raw)
+    return tuple(item for item in items if isinstance(item, AttachmentBlock))
+
+
+def _server_attachments(
+    protocol: str, data: Mapping[str, Any]
+) -> tuple[AttachmentSet, tuple[AttachmentBlock, ...]] | None:
+    """Текущий набор и блоки истории; `None` — ход без вложений."""
+    if protocol != _ATTACHMENT_PROTOCOL:
+        return None
+    raw: object = data.get("attachment_set")
+    current = raw if isinstance(raw, AttachmentSet) else None
+    history = next(
+        (found for key in _HISTORY_BLOCK_KEYS if (found := _attachment_blocks(data.get(key)))), ()
+    )
+    if current is None and not history:
+        return None
+    return current or AttachmentSet(), history
+
+
+def _apply_attachments(
+    adapter: Any,
+    current: AttachmentSet,
+    history: tuple[AttachmentBlock, ...],
+    context: dict[str, Any],
+) -> None:
+    """Делает windowed-rebase до resident_history; байты передаются по ссылке."""
+    base: object = getattr(adapter, "_driver_config", None)
+    settings = settings_from_mapping(
+        cast(Mapping[str, object], base) if isinstance(base, Mapping) else None, os.environ
+    )
+    active = canonicalize_history(history, current.blocks, settings).active_set
+    for key in _HISTORY_BLOCK_KEYS:
+        _ = context.pop(key, None)
+    context["attachment_set"] = replace(
+        active, version=current.version, markers=(*current.markers, *active.markers)
+    )
+
+
+def _isolate_attachment_turn(
+    envelope: ResidentTurnEnvelope, context: dict[str, Any]
+) -> ResidentTurnEnvelope:
+    """Ход с вложениями не должен попадать в тёплую сессию (в т.ч. только с PDF)."""
+    active: object = context.get("attachment_set")
+    if not isinstance(active, AttachmentSet) or not (active.blocks or active.markers):
+        return envelope
+    if envelope.identity.ephemeral:
+        return envelope
+    context.update(ephemeral=True, conversation_key="")
+    return envelope.with_ephemeral_identity("attachments_present")
+
+
 def _resident_context(
     adapter: Any, data: Mapping[str, Any], envelope: ResidentTurnEnvelope, prompt: str
 ) -> dict[str, Any]:
@@ -106,12 +170,17 @@ def _resident_context(
     for key in ("exec_plan", "_exec_plan", "_exec_lease", "_exec_service", "images"):
         _ = context.pop(key, None)
     context = attach_claude_content_blocks(adapter._protocol, data, envelope, context)
-    from core.stdio_resident.inline_image_wire import normalize_inline_images
+    attachments = _server_attachments(adapter._protocol, data)
+    if attachments is not None:
+        # data[images] не декодируем повторно: те же картинки уже лежат в AttachmentSet.
+        _apply_attachments(adapter, *attachments, context)
+    else:
+        from core.stdio_resident.inline_image_wire import normalize_inline_images
 
-    # Только серверно-валидированные изображения (data[images]); клиентский turn_context[images] отброшен.
-    images = normalize_inline_images(data.get("images"))
-    if images:
-        context["images"] = images
+        # Только серверно-валидированные изображения (data[images]); клиентский turn_context[images] отброшен.
+        images = normalize_inline_images(data.get("images"))
+        if images:
+            context["images"] = images
     identity = envelope.identity
     context["ephemeral"] = bool(identity.ephemeral)
     # Zero-Canon определяется профилем ревью, а не запретом warm reuse (ephemeral).
@@ -134,7 +203,8 @@ def prepare_resident_chat(
         adapter.id, data, adapter._hmac_secret, trust
     )
     context = _resident_context(adapter, data, envelope, raw_prompt)
-    native = exec_plan is not None and exec_plan.execution_mode == "server"
+    envelope = _isolate_attachment_turn(envelope, context)
+    native =exec_plan is not None and exec_plan.execution_mode == "server"
     if native:
         assert exec_plan is not None
         context.update(

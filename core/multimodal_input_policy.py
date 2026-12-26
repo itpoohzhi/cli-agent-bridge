@@ -3,6 +3,7 @@
 BRIDGE_MULTIMODAL_CHARS_PER_TOKEN and BRIDGE_MULTIMODAL_IMAGE_TOKENS
 configure estimation per call. Explicit options take precedence over the environment.
 No image source is fetched or passed through text tokenization.
+Validated attachment sets are costed from their own estimates, never from bytes.
 """
 
 from __future__ import annotations
@@ -15,6 +16,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TypedDict, Unpack, cast
 
+from core.attachment_contract import AttachmentSet, AttachmentSettings
+
+# Coarse allowance for short ASCII history markers only.
+_MARKER_CHARS_PER_TOKEN = 4
 OMITTED_IMAGE_PLACEHOLDER = "[image omitted during compaction]"
 SANITIZED_IMAGE_URL = "https://example.invalid/assets/synthetic-chart.png"
 _IMAGE_TYPES = ("image_url", "input_image", "image")
@@ -142,6 +147,29 @@ def estimate_multimodal_input(
     return MultimodalInputEstimate(
         images, characters, text_tokens, image_tokens, text_tokens + image_tokens
     )
+
+
+def estimate_attachment_set_tokens(
+    attachment_set: AttachmentSet, settings: AttachmentSettings
+) -> int:
+    """Sum validated block estimates and marker text; bytes are never tokenized.
+
+    Block estimates were already computed under settings during validation.
+    """
+    del settings
+    blocks = sum(block.token_estimate for block in attachment_set.blocks)
+    markers = sum(
+        len(marker.text) // _MARKER_CHARS_PER_TOKEN for marker in attachment_set.markers
+    )
+    return blocks + markers
+
+
+def attachment_capability_fields(settings: AttachmentSettings) -> dict[str, int]:
+    """Per-modality token fields in the shape context_resilience passports expect."""
+    return {
+        "image_tokens": settings.image_tokens_max,
+        "document_tokens": settings.pdf_base_tokens + settings.pdf_tokens_per_page,
+    }
 
 
 def _copy_payload(value: object, strip_images: bool) -> object:
