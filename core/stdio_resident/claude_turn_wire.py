@@ -5,17 +5,22 @@ Pure functions only: no logging, no filesystem, no clock, no randomness.
 
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
+from core.attachment_contract import AttachmentSet
 from core.claude_effort import normalize_claude_cli_effort
+from core.stdio_resident.claude_attachment_wire import (
+    MAX_CACHE_BLOCKS as _DEFAULT_MAX_CACHE_BLOCKS,
+    _cached_text_blocks,
+    _clean_text_block,
+    _encode_payload,
+    encode_attachment_turn,
+)
 
-_WIRE_TURN_KEYS: Final[frozenset[str]] = frozenset({"session_id"})
 MULTIBLOCK_CACHE_ENV: Final[str] = "BRIDGE_CLAUDE_P_MULTIBLOCK_CACHE_ENABLED"
 MAX_CACHE_BLOCKS_ENV: Final[str] = "BRIDGE_CLAUDE_P_MAX_CACHE_BLOCKS"
-_DEFAULT_MAX_CACHE_BLOCKS: Final[int] = 4
 _FALSY: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
 
 
@@ -40,43 +45,13 @@ def is_multiblock_cache_enabled(environ: Mapping[str, str] | None = None) -> boo
     return raw.strip().lower() not in _FALSY
 
 
-def _sanitize_cache_control(raw: object) -> dict[str, Any] | None:
-    if not isinstance(raw, Mapping):
-        return None
-    if raw.get("type") != "ephemeral":
-        return None
-    out: dict[str, Any] = {"type": "ephemeral"}
-    ttl = raw.get("ttl")
-    if isinstance(ttl, str) and ttl.strip():
-        out["ttl"] = ttl.strip()
-    return out
-
-
 def sanitize_claude_content_blocks(
     blocks: object, *, environ: Mapping[str, str] | None = None
 ) -> list[dict[str, Any]] | None:
     """Проверить и скопировать text-блоки с 1..4 блоками cache_control=ephemeral."""
     if not isinstance(blocks, (list, tuple)) or not blocks:
         return None
-    out: list[dict[str, Any]] = []
-    cc_count = 0
-    for item in blocks:
-        if not isinstance(item, Mapping):
-            return None
-        if item.get("type") != "text":
-            return None
-        text = item.get("text")
-        if not isinstance(text, str):
-            return None
-        if not text:
-            continue
-        clean: dict[str, Any] = {"type": "text", "text": text}
-        cc = _sanitize_cache_control(item.get("cache_control"))
-        if cc is not None:
-            clean["cache_control"] = cc
-            cc_count += 1
-        out.append(clean)
-    return out if (out and 1 <= cc_count <= _max_cache_blocks(environ)) else None
+    return _cached_text_blocks(blocks, _max_cache_blocks(environ))
 
 
 def _extract_system_blocks(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -88,13 +63,30 @@ def _extract_system_blocks(messages: Sequence[Mapping[str, Any]]) -> list[dict[s
             sys_blocks.append({"type": "text", "text": content})
         elif isinstance(content, (list, tuple)):
             for part in content:
-                if isinstance(part, Mapping) and part.get("type") == "text" and isinstance(part.get("text"), str) and part["text"]:
-                    block: dict[str, Any] = {"type": "text", "text": part["text"]}
-                    cc = _sanitize_cache_control(part.get("cache_control"))
-                    if cc is not None:
-                        block["cache_control"] = cc
+                block = _clean_text_block(part)
+                if block is not None and block["text"]:
                     sys_blocks.append(block)
     return sys_blocks
+
+
+def _single_user_turn(
+    messages: object,
+) -> tuple[list[Mapping[str, Any]], Mapping[str, Any]] | None:
+    if not isinstance(messages, (list, tuple)) or not messages:
+        return None
+    sys_msgs: list[Mapping[str, Any]] = []
+    user: Mapping[str, Any] | None = None
+    for item in messages:
+        if not isinstance(item, Mapping):
+            return None
+        role = str(item.get("role") or "").strip().lower()
+        if role in ("system", "developer"):
+            sys_msgs.append(item)
+        elif role == "user" and user is None:
+            user = item
+        else:
+            return None
+    return (sys_msgs, user) if user is not None else None
 
 
 def extract_claude_content_blocks(
@@ -106,21 +98,11 @@ def extract_claude_content_blocks(
     """Извлечь multi-block content для single-turn claude-p запроса (passthrough cache_control, <= 4)."""
     if emulate_tools or not is_multiblock_cache_enabled(environ):
         return None
-    if not isinstance(messages, (list, tuple)) or not messages:
+    turn = _single_user_turn(messages)
+    if turn is None:
         return None
-    sys_msgs: list[Mapping[str, Any]] = []
-    non_sys: list[Mapping[str, Any]] = []
-    for item in messages:
-        if not isinstance(item, Mapping):
-            return None
-        role = str(item.get("role") or "").strip().lower()
-        if role in ("system", "developer"):
-            sys_msgs.append(item)
-        else:
-            non_sys.append(item)
-    if len(non_sys) != 1 or str(non_sys[0].get("role") or "").strip().lower() != "user":
-        return None
-    user_blocks = sanitize_claude_content_blocks(non_sys[0].get("content"), environ=environ)
+    sys_msgs, user = turn
+    user_blocks = sanitize_claude_content_blocks(user.get("content"), environ=environ)
     if not user_blocks:
         return None
     combined = [*_extract_system_blocks(sys_msgs), *user_blocks]
@@ -155,21 +137,18 @@ def encode_user_turn(
     prompt: str, turn_context: Mapping[str, Any] | None = None
 ) -> bytes:
     """Encode one user turn, preserving multi-block cache_control when enabled."""
-    content: Any = prompt
+    attachment_set = turn_context.get("attachment_set") if turn_context else None
+    if isinstance(attachment_set, AttachmentSet) and (attachment_set.blocks or attachment_set.markers):
+        return encode_attachment_turn(prompt, attachment_set, turn_context)
     if turn_context and is_multiblock_cache_enabled():
         blocks = sanitize_claude_content_blocks(turn_context.get("claude_content_blocks"))
         if blocks is not None:
-            content = blocks
-    payload: dict[str, Any] = {
-        "type": "user",
-        "message": {"role": "user", "content": content},
-    }
-    if turn_context:
-        for key in _WIRE_TURN_KEYS:
-            val = turn_context.get(key)
-            if isinstance(val, str) and bool(val):
-                payload[key] = val
-    return (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+            return _encode_payload(blocks, turn_context)
+    return _encode_payload(prompt, turn_context)
+
+
+def _envelope_text(envelope: object, key: str) -> str:
+    return str(getattr(envelope, key, "") or "").strip()
 
 
 def build_claude_turn_options(
@@ -177,13 +156,13 @@ def build_claude_turn_options(
 ) -> dict[str, Any]:
     """Derive per-turn options from ``envelope`` without mutating inputs."""
     opts: dict[str, Any] = dict(base_options)
-    review_profile = str(getattr(envelope, "review_profile", "") or "").strip()
+    review_profile = _envelope_text(envelope, "review_profile")
     if review_profile:
         opts.setdefault("review_profile", review_profile)
-    model = str(getattr(envelope, "model", "") or "").strip()
+    model = _envelope_text(envelope, "model")
     if model:
         opts.setdefault("model", model)
-    raw_effort = str(getattr(envelope, "effort", "") or "").strip()
+    raw_effort = _envelope_text(envelope, "effort")
     if raw_effort and raw_effort.lower() != "default":
         opts.setdefault(
             "effort",
@@ -192,7 +171,7 @@ def build_claude_turn_options(
     opts.setdefault("include_partial_messages", True)
     emulate = bool(getattr(envelope, "emulate_tools", False))
     opts.setdefault("emulate_tools", emulate)
-    slot_profile = str(getattr(envelope, "slot_profile", "") or "").strip()
+    slot_profile = _envelope_text(envelope, "slot_profile")
     if slot_profile == "tools-suppressed":
         opts.setdefault("suppress_builtin_tools", True)
     elif slot_profile in ("default", "emulate-unsuppressed"):
