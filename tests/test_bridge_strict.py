@@ -1021,7 +1021,7 @@ class TestHealthAndModels(BridgeCase):
         self.assertEqual(status, 200)
         self.assertEqual(body["object"], "list")
         # Exact catalog composition plus FakeDroid legacy models outside the catalog.
-        catalog_ids = {m["id"] for m in load_raw_fleet()["models"]}
+        catalog_ids = {m["id"] for raw in [droidify_raw_fleet(load_raw_fleet())] for m in raw["models"] if raw["backends"][m["backend"]]["enabled"] or any(raw["backends"][r["backend"]]["enabled"] for r in m.get("routing", {}).get("routes", ()))}
         legacy_extra = [m for m in _DROID_LEGACY_MODELS if m["id"] not in catalog_ids]
         expected_ids = catalog_ids | {m["id"] for m in legacy_extra}
         self.assertEqual({m["id"] for m in body["data"]}, expected_ids)
