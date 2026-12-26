@@ -15,7 +15,7 @@ class _SinkHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            self._sink(record.getMessage())
+            self._sink(self.format(record))
         except Exception:  # pragma: no cover - логгер не должен ронять запрос
             self.handleError(record)
 
