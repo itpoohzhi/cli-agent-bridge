@@ -56,21 +56,21 @@ LineOutcome = tuple[str, TaggedLine | None]
 
 def _env_positive_int(keys: tuple[str, ...], default: int) -> int:
     for key in keys:
-        raw = os.environ.get(key)
-        if not raw or not raw.strip():
-            continue
-        try:
-            value = int(raw.strip())
-        except ValueError:
-            continue
-        if value > 0:
-            return value
+        with suppress(ValueError):
+            value = int(os.environ.get(key, "0").strip())
+            if value > 0:
+                return value
     return default
 
 
 def _stdin_limit(limits: Mapping[str, int]) -> int:
     if "stdin_max_bytes" not in limits:
-        return _env_positive_int(("BRIDGE_STDIO_STDIN_MAX_BYTES",), settings_from_mapping(None, os.environ).max_body_bytes)
+        if value := _env_positive_int(("BRIDGE_STDIO_STDIN_MAX_BYTES",), 0):
+            return value
+        cfg = settings_from_mapping(None, os.environ)
+        raw = max(cfg.max_image_bytes, cfg.max_document_bytes)
+        base64_wire = ((raw + 2) // 3) * 4
+        return base64_wire + cfg.stdin_chunk_bytes
     value = limits["stdin_max_bytes"]
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
         raise ValueError("stdin_max_bytes must be a positive integer")
