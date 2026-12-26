@@ -14,6 +14,7 @@ from typing import Any, cast
 
 import pytest
 
+from core.recovery_flags import read_envelope_conflict_guard_enabled
 from core.stdio_resident.tool_turn_outcome import LiveToolStreamBridge
 from core.tool_emulation import LiveParserError, build_tool_schemas
 from core.tool_mode import NormalizerModeSpec, ToolMode
@@ -25,6 +26,7 @@ _AGY_PATH = _ROOT / "bridges" / "agy-bridge" / "server.py"
 _HUB_ENV, _AGY_ENV = "BRIDGE_DYNAMIC_CONFIG_PATH", "AGY_BRIDGE_DYNAMIC_CONFIG_PATH"
 _HUB_CUTOFF = "BRIDGE_POST_CALL_CUTOFF_ENABLED"
 _HUB_TAIL, _AGY_TAIL = "BRIDGE_POST_CALL_TAIL_SCAN_ENABLED", "BRIDGE_AGY_POST_CALL_TAIL_SCAN_ENABLED"
+_HUB_GUARD, _AGY_GUARD = "BRIDGE_ENVELOPE_CONFLICT_GUARD_ENABLED", "BRIDGE_AGY_ENVELOPE_CONFLICT_GUARD_ENABLED"
 _PATH_SCHEMA: dict[str, object] = {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
 _TOOLS: list[dict[str, object]] = [
     {"type": "function", "function": {"name": name, "parameters": _PATH_SCHEMA}}
@@ -65,7 +67,7 @@ def _write_json(path: Path, payload: object) -> Path:
 
 
 def _clear_flag_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for key in (_HUB_ENV, _AGY_ENV, _HUB_CUTOFF, _HUB_TAIL, _AGY_TAIL):
+    for key in (_HUB_ENV, _AGY_ENV, _HUB_CUTOFF, _HUB_TAIL, _AGY_TAIL, _HUB_GUARD, _AGY_GUARD):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -201,6 +203,48 @@ def test_claude_p_tail_scan_reader_own_hub_config_fail_closed(
 
     monkeypatch.setenv(_HUB_ENV, str(absent))
     assert reader() is True
+
+
+@pytest.mark.parametrize(
+    ("config", "env_value", "expected"),
+    [
+        (None, None, True), (None, "false", False), (None, "0", False), (None, "true", True), (None, "garbage", True),
+        ({}, None, True), ({_HUB_GUARD: False}, None, False), ({_HUB_GUARD: True}, None, True),
+        ({_HUB_GUARD: True}, "false", False), ({_HUB_GUARD: False}, "true", False),
+        ({_HUB_GUARD: "false"}, None, True), ({_AGY_GUARD: False}, None, True),
+        ("{corrupt-json", None, True), ("{corrupt-json", "off", False),
+    ],
+)
+def test_envelope_conflict_guard_reader_defaults_on_with_veto(
+    config: object, env_value: str | None, expected: bool, tmp_path: Path
+) -> None:
+    path = tmp_path / "hub.json"
+    if config is not None:
+        _ = _write_json(path, config)
+    env = {} if env_value is None else {_HUB_GUARD: env_value}
+    assert read_envelope_conflict_guard_enabled(env, path) is expected
+    assert read_envelope_conflict_guard_enabled({**env, _HUB_ENV: str(path)}) is expected
+
+
+@pytest.mark.parametrize("guard", [True, False])
+def test_claude_p_execution_takes_conflict_guard_from_hub_config(
+    guard: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_flag_env(monkeypatch)
+    monkeypatch.setenv(_HUB_ENV, str(_write_json(tmp_path / "hub.json", {_HUB_GUARD: guard})))
+    monkeypatch.setenv(_AGY_ENV, str(_write_json(tmp_path / "agy.json", {_HUB_GUARD: not guard, _AGY_GUARD: not guard})))
+    schema = {"type": "object", "properties": {"name": {"type": "string", "description": "Skill"}}, "required": ["name"]}
+    tools = [*_TOOLS, {"type": "function", "function": {"name": "skill_view", "parameters": schema}}]
+    calls: list[dict[str, object]] = []
+    cb = SimpleNamespace(
+        on_text=lambda _t: True, on_reasoning=lambda _r: True,
+        on_tool_call=lambda c: calls.append(c) or True, keepalive=None,
+    )
+    ex = _claude_srv()._Execution(SimpleNamespace(), cb, NormalizerModeSpec(ToolMode.EMULATE), tools)
+    assert ex.normalizer._post_call_policy.envelope_conflict_guard_enabled is guard
+    ex.normalizer.feed_text('<tool_call>{"name":"skill_view","arguments":{"name":"answer-review-loop"}}</tool_call>')
+    ex.normalizer.finish()
+    assert [_call_name(c) for c in calls] == ["skill_view"]
 
 
 @pytest.mark.parametrize("chunks", _CHUNK_SETS, ids=["single", "split_orphan"])
