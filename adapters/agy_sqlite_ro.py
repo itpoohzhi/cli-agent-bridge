@@ -1,14 +1,16 @@
 """Short-lived read-only queries against an admitted AGY conversation."""
 
-from __future__ import annotations
-
+import os
 import sqlite3
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from enum import Enum
+from functools import partial
 from pathlib import Path
-from typing import Final
+from time import monotonic
+from typing import cast
 
 from core.agy_reasoning_proto import (
     DEFAULT_MAX_STEP_BLOB_BYTES,
@@ -16,12 +18,11 @@ from core.agy_reasoning_proto import (
     extract_step_reasoning_text,
 )
 
-_STEPS: Final = """
-SELECT idx, status, length(step_payload) AS blob_len,
-       CASE WHEN length(step_payload) <= ? THEN step_payload ELSE NULL END AS step_payload
-FROM steps WHERE step_type = ? AND idx >= ? AND status IN (?, ?)
-ORDER BY idx ASC LIMIT ?
-"""
+_MAX_ROWS, _MAX_BYTES = 16, DEFAULT_MAX_STEP_BLOB_BYTES
+_FILTER = "FROM steps WHERE step_type = ? AND idx >= ? AND status IN (?, ?)"
+_LENGTH = "CASE typeof(step_payload) WHEN 'blob' THEN length(step_payload) WHEN 'null' THEN NULL ELSE -1 END"
+type _Query[T] = Callable[[sqlite3.Connection], T]
+type _Metadata = tuple[object, object, int | None]
 
 
 class SqliteReadStatus(str, Enum):
@@ -37,10 +38,11 @@ class SqliteReadStatus(str, Enum):
 @dataclass(frozen=True, slots=True)
 class SqliteReadConfig:
     busy_timeout_ms: int = 30
-    max_rows: int = 16
-    max_blob_bytes: int = DEFAULT_MAX_STEP_BLOB_BYTES
+    max_rows: int = _MAX_ROWS
+    max_blob_bytes: int = _MAX_BYTES
     step_type: int = 15
     statuses: tuple[int, int] = (8, 3)
+    max_batch_bytes: int = _MAX_BYTES
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,169 +81,218 @@ class SqliteReadHooks:
             raise InterruptedError
 
 
-def _path_status(db: Path, conv_dir: Path | None) -> SqliteReadStatus:
-    if conv_dir is not None and db.parent != conv_dir:
-        return SqliteReadStatus.UNSAFE_PATH
-    if not db.is_absolute() or ".." in db.parts or db.suffix != ".db":
-        return SqliteReadStatus.UNSAFE_PATH
-    for part in reversed(db.parents):
-        if not stat.S_ISDIR(part.lstat().st_mode):
-            return SqliteReadStatus.UNSAFE_PATH
-    if not stat.S_ISREG(db.lstat().st_mode):
-        return SqliteReadStatus.UNSAFE_PATH
-    return _sidecar_status(db)
+_DEFAULT_CONFIG, _DEFAULT_HOOKS = SqliteReadConfig(), SqliteReadHooks()
 
 
-def _sidecar_status(db: Path) -> SqliteReadStatus:
-    for suffix in ("-wal", "-shm"):
-        try:
-            mode = db.with_name(db.name + suffix).lstat().st_mode
-        except FileNotFoundError:
-            continue
-        if not stat.S_ISREG(mode):
-            return SqliteReadStatus.UNSAFE_PATH
-    return SqliteReadStatus.OK
+def _identity(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
 
 
-def _fetch(
-    db_path: Path,
-    config: SqliteReadConfig,
-    hooks: SqliteReadHooks,
-    sql: str,
-    params: tuple[int, ...],
-) -> list[tuple[object, ...]]:
-    register = hooks.register_conn
-    conn = sqlite3.connect(
-        f"{db_path.as_uri()}?mode=ro",
-        uri=True,
-        check_same_thread=False,
-        timeout=max(0.001, config.busy_timeout_ms / 1000.0),
-    )
+def _file_id(
+    name: str | Path, parent: int | None, kind: int = stat.S_IFREG
+) -> tuple[int, int] | None:
     try:
-        cursor = conn.cursor()
-        try:
-            cursor.execute(f"PRAGMA busy_timeout = {int(config.busy_timeout_ms)}")
-            if register is not None:
-                register(conn)
-            if hooks.is_cancelled is not None:
-                conn.set_progress_handler(hooks.is_cancelled, hooks.progress_ops)
-            hooks.check_cancelled()
-            cursor.execute(sql, params)
-            return cursor.fetchall()
-        finally:
-            cursor.close()
-    finally:
-        try:
-            if register is not None:
-                register(None)
-        finally:
-            conn.close()
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if stat.S_IFMT(info.st_mode) != kind:
+        raise PermissionError
+    return _identity(info)
 
 
-def _sqlite_status(exc: sqlite3.Error) -> SqliteReadStatus:
-    name = getattr(exc, "sqlite_errorname", "")
-    if name.startswith(("SQLITE_BUSY", "SQLITE_LOCKED")):
-        return SqliteReadStatus.BUSY
-    if name == "SQLITE_INTERRUPT":
-        return SqliteReadStatus.CANCELLED
-    if name in ("SQLITE_ERROR", "SQLITE_NOTADB", "SQLITE_SCHEMA"):
-        return SqliteReadStatus.INCOMPATIBLE
-    return SqliteReadStatus.ERROR
+def _open_parent(path: Path, stack: ExitStack) -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd, uid = os.open(path.anchor, flags), os.geteuid()
+    _ = stack.callback(os.close, fd)
+    for part in path.parts[1:]:
+        info = os.fstat(fd)
+        shared = info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
+        if part == ".." or info.st_uid not in (0, uid) or shared:
+            raise PermissionError
+        fd = os.open(part, flags, dir_fd=fd)
+        _ = stack.callback(os.close, fd)
+    info = os.fstat(fd)
+    if info.st_uid != uid or info.st_mode & 0o022:
+        raise PermissionError
+    return fd
 
 
-def _read(
+def _admit(db: Path, conv_dir: Path | None, stack: ExitStack) -> Callable[[], None]:
+    absolute = db.is_absolute()
+    if not absolute or db.suffix != ".db" or db.parent != (conv_dir or db.parent):
+        raise PermissionError
+    parent = _open_parent(db.parent, stack)
+    directory = _identity(os.fstat(parent))
+    names = (db.name + suffix for suffix in ("", "-wal", "-shm", "-journal"))
+    files = {name: _file_id(name, parent) for name in names}
+    if files[db.name] is None:
+        raise FileNotFoundError
+    flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(db.name, flags, dir_fd=parent)
+    except FileNotFoundError as exc:
+        raise PermissionError from exc
+    _ = stack.callback(os.close, fd)
+    if files[db.name] != _identity(os.fstat(fd)):
+        raise PermissionError
+
+    def verify() -> None:
+        if _file_id(db.parent, None, stat.S_IFDIR) != directory:
+            raise PermissionError
+        for name, before in files.items():
+            current = _file_id(name, parent)
+            if before is not None and current != before:
+                raise PermissionError
+            files[name] = current
+
+    return verify
+
+
+def _fetch[T](
     db: Path,
     conv_dir: Path | None,
-    config: SqliteReadConfig,
+    timeout: float,
     hooks: SqliteReadHooks,
-    query: tuple[str, tuple[int, ...]],
-) -> tuple[SqliteReadStatus, list[tuple[object, ...]]]:
+    query: _Query[T],
+) -> T:
+    with ExitStack() as stack:
+        verify = _admit(db, conv_dir, stack)
+        try:
+            uri = db.as_uri() + "?mode=ro"
+            conn = sqlite3.connect(
+                uri, uri=True, check_same_thread=False, timeout=timeout
+            )
+            _ = stack.callback(conn.close)
+            verify()
+            if (register := hooks.register_conn) is not None:
+                _ = stack.callback(register, None)
+                register(conn)
+            conn.set_progress_handler(hooks.is_cancelled, max(1, hooks.progress_ops))
+            hooks.check_cancelled()
+            if conn.execute("PRAGMA database_list").fetchone()[2] != str(db):
+                raise PermissionError
+            _ = conn.execute("BEGIN")
+            return query(conn)
+        finally:
+            verify()
+
+
+def _read[T](
+    db: Path,
+    conv_dir: Path | None,
+    timeout: float,
+    hooks: SqliteReadHooks,
+    query: _Query[T],
+) -> tuple[SqliteReadStatus, T | None]:
     try:
-        status = _path_status(db, conv_dir)
-        if status is not SqliteReadStatus.OK:
-            return status, []
-        return status, _fetch(db, config, hooks, *query)
+        hooks.check_cancelled()
+        result = _fetch(db, conv_dir, max(0, timeout), hooks, query)
+        hooks.check_cancelled()
+        return SqliteReadStatus.OK, result
     except FileNotFoundError:
-        return SqliteReadStatus.MISSING, []
+        return SqliteReadStatus.MISSING, None
     except InterruptedError:
-        return SqliteReadStatus.CANCELLED, []
-    except (OSError, ValueError):
-        return SqliteReadStatus.UNSAFE_PATH, []
-    except sqlite3.Error as exc:
-        return _sqlite_status(exc), []
-    except OverflowError:
-        return SqliteReadStatus.ERROR, []
+        return SqliteReadStatus.CANCELLED, None
+    except (OSError, AttributeError, NotImplementedError):
+        return SqliteReadStatus.UNSAFE_PATH, None
+    except ValueError:
+        return SqliteReadStatus.INCOMPATIBLE, None
+    except (sqlite3.Error, OverflowError) as exc:
+        name = getattr(exc, "sqlite_errorname", "")
+        if name.startswith(("SQLITE_BUSY", "SQLITE_LOCKED")):
+            return SqliteReadStatus.BUSY, None
+        if name == "SQLITE_INTERRUPT":
+            return SqliteReadStatus.CANCELLED, None
+        if name in ("SQLITE_ERROR", "SQLITE_NOTADB", "SQLITE_SCHEMA"):
+            return SqliteReadStatus.INCOMPATIBLE, None
+        return SqliteReadStatus.ERROR, None
 
 
-def _decode(
-    row: tuple[object, ...],
-    config: SqliteReadConfig,
-    cancelled: Callable[[], bool] | None,
-) -> SqliteStepRow:
-    idx, status, size, blob = row
-    if not isinstance(idx, int) or not isinstance(status, int):
-        raise ValueError
-    if isinstance(size, int) and size > config.max_blob_bytes:
-        oversized = ProtoExtractStatus.OVERSIZED
-        return SqliteStepRow(idx, status, oversized, "", size, 0, True)
-    if blob is not None and not isinstance(blob, bytes):
-        raise ValueError
-    result = extract_step_reasoning_text(
-        blob,
-        final=status == config.statuses[1],
-        max_blob_bytes=config.max_blob_bytes,
-        is_cancelled=cancelled,
-    )
-    if result.status is ProtoExtractStatus.CANCELLED:
-        raise InterruptedError
-    text = result.text
-    return SqliteStepRow(
-        idx, status, result.status, text, result.raw_byte_len, len(text.encode())
-    )
+def _steps(
+    conn: sqlite3.Connection,
+    cfg: SqliteReadConfig,
+    watermark: int,
+    hooks: SqliteReadHooks,
+) -> SqliteSnapshot:
+    batch = min(cfg.max_batch_bytes, _MAX_BYTES)
+    if cfg.max_blob_bytes > _MAX_BYTES:
+        batch = max(cfg.max_batch_bytes, cfg.max_blob_bytes)
+    cap = min(cfg.max_blob_bytes, batch)
+    params = (cfg.step_type, watermark, *cfg.statuses)
+    limit = min(cfg.max_rows, _MAX_ROWS)
+    sql = f"SELECT idx, status, {_LENGTH} {_FILTER} ORDER BY idx ASC LIMIT ?"
+    bounded = "substr(CAST(step_payload AS BLOB), 1, ?)"
+    payload = f"SELECT {bounded} {_FILTER} AND idx = ? LIMIT 1"
+    extract = partial(extract_step_reasoning_text, is_cancelled=hooks.is_cancelled)
+    rows: list[SqliteStepRow] = []
+    with closing(conn.execute(sql, (*params, limit))) as cursor:
+        for idx, status, size in cast(Iterator[_Metadata], cursor):
+            if not isinstance(idx, int) or not isinstance(status, int) or size == -1:
+                raise ValueError
+            size = size or 0
+            if size > cap:
+                oversized = ProtoExtractStatus.OVERSIZED
+                rows.append(SqliteStepRow(idx, status, oversized, "", size, 0, True))
+                continue
+            if size > batch:
+                reason = "budget_deferred"
+                return SqliteSnapshot(SqliteReadStatus.OK, tuple(rows), reason)
+            hooks.check_cancelled()
+            args = (size, *params, idx)
+            part = cast(tuple[bytes | None], conn.execute(payload, args).fetchone())
+            batch -= size
+            item = extract(part[0], final=status == cfg.statuses[1], max_blob_bytes=cap)
+            if item.status is ProtoExtractStatus.CANCELLED:
+                raise InterruptedError
+            text, raw = item.text, item.raw_byte_len
+            row = SqliteStepRow(idx, status, item.status, text, raw, len(text.encode()))
+            rows.append(row)
+    return SqliteSnapshot(SqliteReadStatus.OK, tuple(rows))
 
 
 def read_sqlite_snapshot(
     db_path: Path,
     *,
     watermark: int = 0,
-    config: SqliteReadConfig = SqliteReadConfig(),
+    config: SqliteReadConfig = _DEFAULT_CONFIG,
     conv_dir: Path | None = None,
-    hooks: SqliteReadHooks = SqliteReadHooks(),
+    hooks: SqliteReadHooks = _DEFAULT_HOOKS,
 ) -> SqliteSnapshot:
-    if config.max_rows <= 0 or config.max_blob_bytes <= 0:
+    if min(config.max_rows, config.max_blob_bytes, config.max_batch_bytes) <= 0:
         return SqliteSnapshot(SqliteReadStatus.ERROR, (), "invalid_limits")
-    cap, kind = config.max_blob_bytes, config.step_type
-    params = (cap, kind, watermark, *config.statuses, config.max_rows)
-    try:
-        hooks.check_cancelled()
-        status, raw = _read(db_path, conv_dir, config, hooks, (_STEPS, params))
-        if status is not SqliteReadStatus.OK:
-            return SqliteSnapshot(status, (), status.value)
-        rows = []
-        for row in raw:
-            hooks.check_cancelled()
-            rows.append(_decode(row, config, hooks.is_cancelled))
-        hooks.check_cancelled()
-        return SqliteSnapshot(status, tuple(rows))
-    except InterruptedError:
-        return SqliteSnapshot(SqliteReadStatus.CANCELLED, (), "cancelled")
-    except ValueError:
-        return SqliteSnapshot(SqliteReadStatus.INCOMPATIBLE, (), "invalid_step")
+    query = partial(_steps, cfg=config, watermark=watermark, hooks=hooks)
+    status, snap = _read(db_path, conv_dir, config.busy_timeout_ms / 1000, hooks, query)
+    return snap or SqliteSnapshot(status, (), status.value)
 
 
 def read_sqlite_max_idx(
     db_path: Path,
     *,
-    config: SqliteReadConfig = SqliteReadConfig(),
+    config: SqliteReadConfig = _DEFAULT_CONFIG,
     conv_dir: Path | None = None,
+    hooks: SqliteReadHooks | None = None,
+    deadline_s: float | None = None,
 ) -> MaxIdxResult:
-    query = ("SELECT MAX(idx) FROM steps", ())
-    status, rows = _read(db_path, conv_dir, config, SqliteReadHooks(), query)
+    """Read an anchor under an optional absolute monotonic deadline."""
+    hooks = hooks or _DEFAULT_HOOKS
+    timeout = config.busy_timeout_ms / 1000
+    if deadline_s is not None:
+        timeout = min(timeout, deadline_s - monotonic())
+        cancelled = hooks.is_cancelled
+
+        def expired() -> bool:
+            return monotonic() >= deadline_s or bool(cancelled and cancelled())
+
+        hooks = SqliteReadHooks(expired, hooks.register_conn, hooks.progress_ops)
+
+    def query(conn: sqlite3.Connection) -> object:
+        return cast(
+            tuple[object], conn.execute("SELECT MAX(idx) FROM steps").fetchone()
+        )[0]
+
+    status, idx = _read(db_path, conv_dir, timeout, hooks, query)
     if status is not SqliteReadStatus.OK:
         return MaxIdxResult(status, None, status.value)
-    idx = rows[0][0]
-    if idx is None:
-        return MaxIdxResult(status, -1)
-    if not isinstance(idx, int):
-        return MaxIdxResult(SqliteReadStatus.INCOMPATIBLE, None, "invalid_idx")
-    return MaxIdxResult(status, idx)
+    if idx is None or isinstance(idx, int):
+        return MaxIdxResult(status, -1 if idx is None else idx)
+    return MaxIdxResult(SqliteReadStatus.INCOMPATIBLE, None, "invalid_idx")

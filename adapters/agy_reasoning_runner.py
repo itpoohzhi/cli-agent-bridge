@@ -218,7 +218,11 @@ class AgyReasoningRunner:
         self._counts.update(rows_read=len(rows))
         # Finals may still grow, so re-read them until they hide newer steps.
         finals = [r.idx for r in takewhile(lambda r: r.status == _FINAL_STATUS, rows)]
-        if finals and (len(rows) < len(seen) or len(seen) >= cfg.max_rows_per_tick):
+        if finals and (
+            snapshot.reason == "budget_deferred"
+            or len(rows) < len(seen)
+            or len(seen) >= cfg.max_rows_per_tick
+        ):
             self._cursor = finals[-1] + 1
         return [r for r in rows if r.text]
 

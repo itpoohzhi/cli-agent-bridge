@@ -27,28 +27,34 @@ from core.agy_reasoning_proto import (
     ProtoReasoningExtract as Extract,
     extract_step_reasoning_text as extract,
 )
+from tests.test_agy_reasoning_runtime import Rig, rig as rig
 
 
 @pytest.mark.parametrize(
-    ("envs", "permits", "reason"),
-    (
-        ((None,), True, "env_unset"),
-        (("1", " TRUE ", "YeS", "on"), True, "env_enabled"),
-        (("0", " false ", "NO", "off"), False, "env_disabled"),
-        (("", " \t", "2", "maybe"), False, "env_invalid"),
-    ),
+    ("env", "permits"),
+    [(v, True) for v in (None, "", "  ", " \t", "2", "maybe", "off!")]
+    + [(v, True) for v in ("1", "true", "yes", "on", " TRUE ", "YeS")]
+    + [(v, False) for v in ("0", "false", "no", "off")]
+    + [(v, False) for v in (" 0 ", " FaLsE ", "NO", "\tOff\n")],
 )
 def test_flag_env_and_json(
-    envs: tuple[str | None, ...], permits: bool, reason: str
+    env: str | None, permits: bool, rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    for env in envs:
-        assert env_permits_sqlite_reasoning(env) == (permits, reason)
-        why = "enabled" if permits else reason
-        mode = "active" if permits else "off"
-        assert resolve({KEY: True}, env) == Decision(permits, why, mode, True, permits)
-        assert resolve({KEY: False}, env) == Decision(
-            False, "json_disabled", "off", False, permits
-        )
+    reason = (
+        "env_unset" if env is None else "env_enabled" if permits else "env_disabled"
+    )
+    assert env_permits_sqlite_reasoning(env) == (permits, reason)
+    why = "enabled" if permits else "env_disabled"
+    mode = "active" if permits else "off"
+    assert resolve({KEY: True}, env) == Decision(permits, why, mode, True, permits)
+    assert resolve({KEY: False}, env) == Decision(
+        False, "json_disabled", "off", False, permits
+    )
+    if env is not None:
+        monkeypatch.setenv("AGY_SQLITE_REASONING_ENABLED", env)
+    assert rig.health()["sqlite_reasoning_mode"] == ("live" if permits else "off")
+    assert bool(rig.turn().reasoning) is permits
+    assert bool(rig.opens) is permits
 
 
 def test_flag_requires_boolean_json_and_rejects_corruption() -> None:

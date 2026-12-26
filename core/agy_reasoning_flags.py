@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Final, Literal
+from typing import Final, Literal, cast
 
 SQLITE_REASONING_JSON_KEY: Final[str] = "SQLITE_REASONING_ENABLED"
 SQLITE_REASONING_ENV_KEY: Final[str] = "AGY_SQLITE_REASONING_ENABLED"
@@ -20,27 +20,24 @@ class SqliteReasoningFlagDecision:
 
 
 def env_permits_sqlite_reasoning(env_value: str | None) -> tuple[bool, str]:
+    """Only explicit negative tokens can veto the JSON opt-in."""
     if env_value is None:
         return True, "env_unset"
-    value = env_value.strip().lower()
-    if value in {"1", "true", "yes", "on"}:
-        return True, "env_enabled"
-    if value in {"0", "false", "no", "off"}:
+    if env_value.strip().lower() in {"0", "false", "no", "off"}:
         return False, "env_disabled"
-    return False, "env_invalid"
+    return True, "env_enabled"
 
 
-def _json_policy(
-    snapshot: Mapping[str, object] | None, snapshot_corrupt: bool
-) -> tuple[bool, str]:
+def _json_policy(snapshot: object, snapshot_corrupt: bool) -> tuple[bool, str]:
     if snapshot_corrupt:
         return False, "json_corrupt"
     if snapshot is None:
         return False, "json_missing"
     if not isinstance(snapshot, Mapping):
         return False, "json_invalid_type"
+    data = cast(Mapping[object, object], snapshot)
     missing = object()
-    value = snapshot.get(SQLITE_REASONING_JSON_KEY, missing)
+    value = data.get(SQLITE_REASONING_JSON_KEY, missing)
     if value is missing:
         return False, "json_missing"
     if type(value) is not bool:

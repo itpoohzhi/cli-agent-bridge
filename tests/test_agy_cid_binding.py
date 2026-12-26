@@ -283,7 +283,7 @@ def test_resume_config_v2_excludes_only_sqlite_reasoning(
         if not valid:
             assert v2_new == v1_new
         result = config.sync_resume_config_digests(v1_old, v2_old, lambda: v1_new)
-        assert result == (changed, v1_new, v2_new)
+        assert result == (v1_old != v1_new, v1_new, "")
 
     on = b'{"SQLITE_REASONING_ENABLED": true}'
     off = b'{"SQLITE_REASONING_ENABLED": false}'

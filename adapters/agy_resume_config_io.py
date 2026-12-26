@@ -71,10 +71,12 @@ def agy_resume_config_v2_sha256(raw: bytes | None = None) -> str:
 def sync_resume_config_digests(
     prev_v1: str | None, prev_v2: str | None, fetch_v1: Callable[[], str]
 ) -> tuple[bool, str, str]:
-    cur_v1 = fetch_v1()
-    if cur_v1 == prev_v1 and prev_v2:
-        return False, cur_v1, prev_v2
-    cur_v2 = agy_resume_config_v2_sha256()
+    if fetch_v1 is agy_resume_config_sha256:
+        raw = _read_config()
+        cur_v1 = sha256(raw).hexdigest() if raw is not None else ""
+        cur_v2 = agy_resume_config_v2_sha256(raw) if raw is not None else ""
+    else:
+        cur_v1, cur_v2 = fetch_v1(), ""
     changed = prev_v1 is not None and cur_v1 != prev_v1
     compatible = cur_v2.startswith("v2:") and cur_v2 == prev_v2
     return changed and not compatible, cur_v1, cur_v2

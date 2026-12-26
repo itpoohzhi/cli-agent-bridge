@@ -4,6 +4,7 @@ import logging
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -11,6 +12,7 @@ from unittest.mock import Mock, call, create_autospec, patch
 
 import pytest
 
+from adapters import agy_resume_config_io as config_io
 from adapters import agy_turn_resume as tr
 from adapters.agy_config import AgyConfigSnapshot
 from adapters.agy_reasoning_runner import AgyReasoningRunner, RunnerConfig
@@ -238,3 +240,56 @@ def test_lost_claim_replays_full_prompt() -> None:
         attempt = resume._prepare(_request(NEXT))
     assert attempt._reason == "claim_lost" and attempt._target is not None
     assert not attempt.is_resume and attempt.prompt == NEXT
+
+
+def test_resume_one_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "dynamic_config.json"
+    monkeypatch.setenv("AGY_BRIDGE_DYNAMIC_CONFIG_PATH", str(path))
+    monkeypatch.setenv("BRIDGE_AGY_CONVERSATION_RESUME_ENABLED", "1")
+    a, b = b'{"mode":1}', b'{"mode":2}'
+    _ = path.write_bytes(a)
+    store, _ = _seeded()
+    resume = tr.AgyTurnResume(store)
+    read = config_io._read_config
+
+    def swap_after_read() -> bytes | None:
+        raw = read()
+        _ = path.write_bytes(b)
+        return raw
+
+    with patch.object(config_io, "_read_config", side_effect=swap_after_read) as spy:
+        assert resume._sync_enabled() == (True, False)
+    spy.assert_called_once_with()
+    assert resume._config_sha == sha256(a).hexdigest()
+    assert resume._config_v2 == config_io.agy_resume_config_v2_sha256(a)
+    _ = path.write_bytes(a)
+    assert resume._sync_enabled() == (True, False)
+    assert store.size() == 1
+    _ = path.write_bytes(b)
+    assert resume._sync_enabled() == (True, True)
+    assert store.size() == 0
+    attempt = resume._prepare(_request("p"))
+    assert list(attempt.guard.wrap(iter([RESULT]))) == [RESULT]
+    assert attempt.settle(_process(), GOOD) is GOOD
+    _ = path.write_bytes(b'{"mode":2,"SQLITE_REASONING_ENABLED":true}')
+    assert resume._prepare(_request(NEXT)).ctx.conversation_id == "cid"
+    with patch.object(config_io, "_read_config", return_value=None) as missing:
+        assert resume._sync_enabled() == (True, True)
+    missing.assert_called_once_with()
+    assert (resume._config_sha, resume._config_v2) == ("", "")
+
+
+def test_resume_custom_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "dynamic_config.json"
+    _ = path.write_text('{"BRIDGE_AGY_CONVERSATION_RESUME_ENABLED":true}')
+    monkeypatch.setenv("AGY_BRIDGE_DYNAMIC_CONFIG_PATH", str(path))
+    store, _ = _seeded()
+    resume = tr.AgyTurnResume(store)
+    with (
+        patch.object(tr, "agy_resume_config_sha256", side_effect=["a", "b"]),
+        patch.object(config_io, "_read_config", wraps=config_io._read_config) as read,
+    ):
+        assert resume._sync_enabled() == (True, False)
+        assert resume._sync_enabled() == (True, True)
+    assert store.size() == 0 and resume._config_v2 == ""
+    read.assert_not_called()
