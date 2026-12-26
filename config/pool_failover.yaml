@@ -1,0 +1,56 @@
+flags:
+  m0_shadow_enabled: false
+  m1_presend_failover_enabled: false
+  m2_queue_enabled: false
+  m3_stale_grace_enabled: false
+  m4_break_glass_enabled: false
+
+budgets:
+  split_reserve_next_hop_s: 5.25
+  split_reserve_terminal_s: 1.25
+  retry_after_jitter_pct: 0.20
+
+queue_classes:
+  A:
+    models: ["claude-haiku-5-5"]
+    max_depth: 1
+    wait_cap_s: 5.0
+    priority: 1
+  B:
+    models: ["deepseek-v4.1-flash", "step-5"]
+    max_depth: 2
+    wait_cap_s: 12.0
+    priority: 2
+  C:
+    models: ["opencode-go/glm-5.3", "glm-5.3"]
+    max_depth: 3
+    wait_cap_s: 30.0
+    priority: 3
+
+hysteresis:
+  min_completions: 20
+  ema_alpha: 0.20
+  trip_s_eff_gt_s: 6.0
+  restore_s_eff_le_s: 5.0
+  consecutive_breaches: 2
+
+overflow:
+  openkodo_overflow_budget: 5
+  openkodo_deepseek_reserve: 3
+  dual_hub_step_up_delay_s: 60.0
+
+revocation_cache:
+  cooldown_ttl_s: 300.0
+  tombstone_max_entries: 512
+
+break_glass:
+  enabled: false
+  rpm_limit: 6
+  max_concurrent: 1
+  daily_limit: 60
+
+alerts:
+  dedup_window_s: 600.0
+  t1_to_t2_escalation_enabled: true
+  class_ab_503_enabled: true
+  class_c_503_enabled: true
