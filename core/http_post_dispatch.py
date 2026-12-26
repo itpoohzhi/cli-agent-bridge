@@ -19,7 +19,12 @@ from typing import Any, cast
 
 from core import first_progress_policy as _first_progress_policy
 from core import manifest_dialect_dispatch as _mdd
-from core.delivery_methods import RESIDENT_INLINE_METHODS
+from core.delivery_methods import (
+    RESIDENT_INLINE_METHODS,
+    attachment_set_scope,
+    get_active_attachment_set,
+    strip_attachment_payloads,
+)
 from core.exec_loop_facade import dispatch_passthrough_entry
 from core.exec_profile_dispatch import (
     apply_exec_plan_to_ctx, authorize_route_execution,
@@ -466,68 +471,57 @@ def _native_inputs(route: PostRoute, ctx: dict[str, Any]) -> Any:
     return adapter if ctx["fwd_env"] is not False and valid else None
 
 
-def _native_tools(
-    route: PostRoute, ctx: dict[str, Any]
-) -> list[dict[str, Any]]:
+def _native_tools(route: PostRoute, ctx: dict[str, Any]) -> list[dict[str, Any]]:
     request, host = route.request, route.host
     messages = request.get("messages")
     ctx["messages"] = messages if isinstance(messages, list) else []
     raw_tools = request.get("tools")
     tools: list[dict[str, Any]] = (
-        [
-            cast(dict[str, Any], item)
-            for item in cast(list[object], raw_tools)
-            if isinstance(item, dict)
-        ]
+        [cast(dict[str, Any], item) for item in cast(list[object], raw_tools) if isinstance(item, dict)]
         if isinstance(raw_tools, list)
         else []
     )
     ctx["native_payload"] = build_native_turn_payload(request)
-    ctx["emulate_tools"] = bool(tools) and not host._tool_choice_none(
-        request.get("tool_choice")
-    )
+    ctx["emulate_tools"] = bool(tools) and not host._tool_choice_none(request.get("tool_choice"))
     ctx["tool_schemas"] = host.build_tool_schemas(raw_tools)
     return tools
 
 
-def _render_native(
-    route: PostRoute, ctx: dict[str, Any], adapter: Any
-) -> bool:
+def _render_native(route: PostRoute, ctx: dict[str, Any], adapter: Any) -> bool:
     request, host, handler = route.request, route.host, route.handler
     tools = _native_tools(route, ctx)
     choice, images = request.get("tool_choice"), ctx["images"]
     chat = host.resolve_chat_key(
         request, namespace=host.RPC_NAMESPACE, sources=host.SOURCES_CACHE_KEY_ONLY, lenient=True
     )
-    ctx["raw_key"] = (
-        chat.value if chat.keyed else request.get("prompt_cache_key")
-    )
+    ctx["raw_key"] = chat.value if chat.keyed else request.get("prompt_cache_key")
     ctx["keyed"], ctx["route"] = chat.keyed, chat.route
-    if images or host._is_title_request(ctx["messages"], tools, request):
-        ctx["route"] = "image" if images else "title"
+    active_att = get_active_attachment_set()
+    has_attachments = active_att is not None and bool(active_att.blocks)
+    if has_attachments or images:
+        ctx["route"] = "image"
+    elif host._is_title_request(ctx["messages"], tools, request):
+        ctx["route"] = "title"
     image_method = (route.model.get("images") or {}).get("method")
     prompt_images = [] if image_method in RESIDENT_INLINE_METHODS else images
     overhead = host.compute_tools_budget_overhead(tools, choice, bool(prompt_images))
+    render_ctx = ctx
+    if has_attachments:
+        render_ctx = {**ctx, "messages": strip_attachment_payloads(ctx["messages"])}
     handler._instr_truncated = False
     instr = handler._prompt_guard(
-        ctx["messages"],
-        ctx["route"],
-        ctx["raw_key"],
-        ctx["cwd"],
-        route.model_id,
-        route.model_len,
-        adapter,
-        overhead,
+        render_ctx["messages"], ctx["route"], ctx["raw_key"], ctx["cwd"],
+        route.model_id, route.model_len, adapter, overhead,
     )
     if instr is None:
         return False
-    transcript = safe_transcribe(route, ctx, tools, choice, prompt_images)
+    transcript = safe_transcribe(route, render_ctx, tools, choice, prompt_images)
     if transcript is None:
         return False
+    if has_attachments:
+        ctx["prompt"] = render_ctx["prompt"]
     ctx["rpc"] = transcript
-    ctx["instr"] = (
-        instr if ctx["route"] in ("keyed", "nokey") else (0, "-", 0)
-    )
+    ctx["instr"] = instr if ctx["route"] in ("keyed", "nokey") else (0, "-", 0)
     return True
 
 
@@ -661,37 +655,34 @@ def _run_native_scoped(
             _serve_native(route, ctx, snap)
 
 
-def dispatch_route(
-    route: PostRoute, body: PreparedPostBody | None = None
-) -> None:
+def dispatch_route(route: PostRoute, body: PreparedPostBody | None = None) -> None:
     """Разделяет raw passthrough и CLI, не повторяя исполненный POST."""
-    if not selected_route_allowed(route) or not guard_route_payload(route):
-        return
-    try:
-        snap = _resolve_first_progress_snapshot(route)
-    except _RejectedFirstProgressHeader:
-        return
-    ctx: dict[str, Any] = {}
-    try:
-        adapter = route.host.BACKENDS.get(route.model["backend"])
-        exec_bound = authorize_route_execution(route, adapter)
-        if exec_bound is None:
+    with attachment_set_scope():
+        if not selected_route_allowed(route) or not guard_route_payload(route):
             return
-        if isinstance(adapter, route.host.PassthroughAdapter):
-            dispatch_passthrough_entry(route, adapter, body, exec_bound, _passthrough)
+        try:
+            snap = _resolve_first_progress_snapshot(route)
+        except _RejectedFirstProgressHeader:
             return
-        ctx = _native_parameters(route) or {}
-        if not ctx:
-            return
-        adapter = _native_inputs(route, ctx)
-        if adapter is None or not apply_exec_plan_to_ctx(
-            route, ctx, exec_bound[0]
-        ):
-            return
-        if _render_native(route, ctx, adapter):
-            _run_native_scoped(route, ctx, adapter, snap)
-    finally:
-        finalize_route_execution(route, ctx)
+        ctx: dict[str, Any] = {}
+        try:
+            adapter = route.host.BACKENDS.get(route.model["backend"])
+            exec_bound = authorize_route_execution(route, adapter)
+            if exec_bound is None:
+                return
+            if isinstance(adapter, route.host.PassthroughAdapter):
+                dispatch_passthrough_entry(route, adapter, body, exec_bound, _passthrough)
+                return
+            ctx = _native_parameters(route) or {}
+            if not ctx:
+                return
+            adapter = _native_inputs(route, ctx)
+            if adapter is None or not apply_exec_plan_to_ctx(route, ctx, exec_bound[0]):
+                return
+            if _render_native(route, ctx, adapter):
+                _run_native_scoped(route, ctx, adapter, snap)
+        finally:
+            finalize_route_execution(route, ctx)
 
 
 def _cleanup_post(context: PostRequestContext) -> None:

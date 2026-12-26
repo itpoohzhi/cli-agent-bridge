@@ -121,6 +121,10 @@ def _server_attachments(
         return None
     raw: object = data.get("attachment_set")
     current = raw if isinstance(raw, AttachmentSet) else None
+    if current is None:
+        from core.delivery_methods import get_active_attachment_set
+
+        current = get_active_attachment_set()
     history = next(
         (found for key in _HISTORY_BLOCK_KEYS if (found := _attachment_blocks(data.get(key)))), ()
     )
@@ -136,13 +140,16 @@ def _apply_attachments(
     context: dict[str, Any],
 ) -> None:
     """Делает windowed-rebase до resident_history; байты передаются по ссылке."""
+    for key in _HISTORY_BLOCK_KEYS:
+        _ = context.pop(key, None)
+    if not history:
+        context["attachment_set"] = current
+        return
     base: object = getattr(adapter, "_driver_config", None)
     settings = settings_from_mapping(
         cast(Mapping[str, object], base) if isinstance(base, Mapping) else None, os.environ
     )
     active = canonicalize_history(history, current.blocks, settings).active_set
-    for key in _HISTORY_BLOCK_KEYS:
-        _ = context.pop(key, None)
     context["attachment_set"] = replace(
         active, version=current.version, markers=(*current.markers, *active.markers)
     )
