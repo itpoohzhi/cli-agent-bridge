@@ -48,7 +48,7 @@ def _label_flags(decision: PolicyDecision) -> list[str]:
 def _network_flags(cfg: DockerConfig) -> list[str]:
     flags = ["--add-host", "host.docker.internal:host-gateway", "--network", cfg.network]
     if cfg.use_proxy:
-        env = {**os.environ, "AGY_LIVE_PROXY": cfg.proxy_url} if cfg.proxy_url else dict(os.environ)
+        env = {**os.environ, "AGY_LIVE_PROXY": cfg.proxy_url}
         proxy = resolve_live_proxy(env, cfg.real_home, use_proxy=True)
         flags += ["--env", f"HTTPS_PROXY={proxy}", "--env", f"HTTP_PROXY={proxy}", "--env", "NO_PROXY=127.0.0.1,localhost"]
     return flags

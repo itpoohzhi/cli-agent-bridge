@@ -76,20 +76,20 @@ def resolve_oauth_client(
 def oauth_opener(url: str) -> urllib.request.OpenerDirector:
     if urllib.parse.urlparse(url).hostname in {"127.0.0.1", "localhost"}:
         return urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    port = os.environ.get("AGY_PROXY_PORT", "").strip()
     proxy = ""
-    if port and port.isascii() and port.isdecimal():
-        normalized_port = port.lstrip("0") or "0"
-        if len(normalized_port) <= 5:
-            port_number = int(normalized_port)
-            if 1 <= port_number <= 65535 and port_number not in LEGACY_EGRESS_PORTS:
-                proxy = f"http://127.0.0.1:{port}"
+    for name in ("HTTPS_PROXY", "HTTP_PROXY"):
+        value = os.environ.get(name, "").strip()
+        if value and not url_port_is_legacy(value):
+            proxy = value
+            break
     if not proxy:
-        for name in ("HTTPS_PROXY", "HTTP_PROXY"):
-            value = os.environ.get(name, "").strip()
-            if value and not url_port_is_legacy(value):
-                proxy = value
-                break
+        port = os.environ.get("AGY_PROXY_PORT", "").strip()
+        if port and port.isascii() and port.isdecimal():
+            normalized_port = port.lstrip("0") or "0"
+            if len(normalized_port) <= 5:
+                port_number = int(normalized_port)
+                if 1 <= port_number <= 65535 and port_number not in LEGACY_EGRESS_PORTS:
+                    proxy = f"http://127.0.0.1:{port_number}"
     if not proxy:
         proxy = f"http://127.0.0.1:{resolve_egress_front_port(os.environ, _real_home(os.environ))}"
     return urllib.request.build_opener(

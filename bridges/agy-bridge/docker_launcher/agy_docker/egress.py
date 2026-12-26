@@ -15,10 +15,15 @@ LEGACY_EGRESS_PORTS: frozenset[int] = frozenset(
 
 def url_port_is_legacy(url: str) -> bool:
     """Return True if URL explicitly targets a legacy leased proxy port."""
+    candidate = url.strip()
+    if not candidate:
+        return False
+    if "://" not in candidate and not candidate.startswith("//"):
+        candidate = "http://" + candidate
     try:
-        port = urllib.parse.urlparse(url).port
+        port = urllib.parse.urlparse(candidate).port
     except ValueError as exc:
-        raise RuntimeError(f"Invalid proxy URL: {url!r}") from exc
+        raise RuntimeError("Invalid proxy URL") from exc
     return port is not None and port in LEGACY_EGRESS_PORTS
 
 

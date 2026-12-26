@@ -110,3 +110,78 @@ def test_resolve_live_proxy_uses_egress_env_and_rejects_legacy() -> None:
         assert egress.resolve_live_proxy(
             {"AGY_EGRESS_ENV_BIN": "/nonexistent/agy-egress-env"}, home, use_proxy=False,
         ) == ""
+
+
+@pytest.mark.parametrize(("url", "expected"), [
+    ("127.0.0.1:10820", True),
+    ("localhost:10820", True),
+    ("[::1]:10820", True),
+    ("host.docker.internal:10820", True),
+    ("//host.docker.internal:10820", True),
+    ("http://host.docker.internal:10820", True),
+    ("http://host.docker.internal:20920", False),
+    ("  localhost:10820  ", True),
+    ("   ", False),
+])
+def test_url_port_is_legacy(url: str, expected: bool) -> None:
+    egress = importlib.import_module("agy_docker.egress")
+    assert egress.url_port_is_legacy(url) is expected
+
+
+def test_url_port_is_legacy_hides_credentials_in_invalid_url() -> None:
+    egress = importlib.import_module("agy_docker.egress")
+    with pytest.raises(RuntimeError, match="^Invalid proxy URL$"):
+        egress.url_port_is_legacy("http://user:secret@host:99999")
+
+
+def test_resolve_live_proxy_rejects_schemeless_legacy_proxy(tmp_path: Path) -> None:
+    egress = importlib.import_module("agy_docker.egress")
+    with pytest.raises(RuntimeError, match="AGY_LIVE_PROXY uses a legacy leased port"):
+        egress.resolve_live_proxy(
+            {"AGY_LIVE_PROXY": "host.docker.internal:10820"}, tmp_path, use_proxy=True,
+        )
+
+
+def test_oauth_opener_ignores_schemeless_legacy_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "127.0.0.1:10820")
+    monkeypatch.setenv("HTTP_PROXY", "localhost:10820")
+    monkeypatch.setenv("AGY_PROXY_PORT", "10820")
+
+    opener = oauth_client.oauth_opener("https://example.com")
+    handler, = (handler for handler in opener.handlers if isinstance(handler, ProxyHandler))
+    assert getattr(handler, "proxies") == dict.fromkeys(("http", "https"), "http://127.0.0.1:20920")
+
+
+def test_network_flags_ignores_ambient_live_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    launch = importlib.import_module("agy_docker.launch")
+    monkeypatch.setenv("AGY_LIVE_PROXY", "http://host.docker.internal:10820")
+    cfg = launch.load_docker_config(env={"AGY_LIVE_USE_PROXY": "1"})
+
+    flags = launch._network_flags(cfg)
+    assert "HTTPS_PROXY=http://host.docker.internal:20920" in flags
+    assert "HTTP_PROXY=http://host.docker.internal:20920" in flags
+
+
+@pytest.mark.parametrize(("https_proxy", "http_proxy", "port", "expected_port"), [
+    ("http://127.0.0.1:21000", "", "20920", 21000),
+    ("http://127.0.0.1:10820", "", "20920", 20920),
+    ("127.0.0.1:10820", "http://127.0.0.1:21001", "20920", 21001),
+    ("", "", "00021002", 21002),
+])
+def test_oauth_opener_proxy_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    https_proxy: str,
+    http_proxy: str,
+    port: str,
+    expected_port: int,
+) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", https_proxy)
+    monkeypatch.setenv("HTTP_PROXY", http_proxy)
+    monkeypatch.setenv("AGY_PROXY_PORT", port)
+    monkeypatch.setenv("AGY_EGRESS_ENV_BIN", "/nonexistent/agy-egress-env")
+
+    opener = oauth_client.oauth_opener("https://example.com")
+    handler, = (handler for handler in opener.handlers if isinstance(handler, ProxyHandler))
+    assert getattr(handler, "proxies") == dict.fromkeys(
+        ("http", "https"), f"http://127.0.0.1:{expected_port}",
+    )
