@@ -14,6 +14,9 @@ from typing import Any, cast, override
 from adapters.agy_config import AgyConfigResolver
 from adapters.agy_runtime import AgyRuntime
 from adapters.agy_state import AgyAdapterState, NamespaceLockError
+from adapters.stdio_drivers.agy_stream_driver import PoolDeps, ResidentAgyPool
+from core.agy_flag_config import read_agy_flag_bool
+from core.agy_resident_home import ResidentHomeStore, load_pool_policy
 from core.agy_resume_policy import agy_resume_enabled
 from core.adapter_hooks import (
     DrainStatus, HealthDetails, LifecycleDescriptor, LifecycleOwnership, LifecyclePhase,
@@ -24,7 +27,9 @@ from core.backend_adapter import (
     SESSIONS_RESIDENT, STREAMING_NATIVE, StreamSink, TurnContext, TurnResult,
 )
 
-__all__ = ("AgyBackendAdapter", "AgyAdapter")
+__all__ = ("AGY_RESIDENT_POOL_ENABLED", "AgyBackendAdapter", "AgyAdapter")
+
+AGY_RESIDENT_POOL_ENABLED = "AGY_RESIDENT_POOL_ENABLED"
 
 
 class AgyBackendAdapter(BackendAdapter):
@@ -56,6 +61,8 @@ class AgyBackendAdapter(BackendAdapter):
         self._runtime: AgyRuntime = runtime or AgyRuntime(
             self._state, self._config_resolver, launcher_path=self._launcher(settings, env),
         )
+        self._env: Mapping[str, str] | None = env
+        self._resident_pool: ResidentAgyPool | None = None
         self._startup_hook: Callable[[], None] | None = startup_hook
         self._started: bool = False
         self._closed: bool = False
@@ -88,11 +95,30 @@ class AgyBackendAdapter(BackendAdapter):
         return str(settings.get("launcher_path") or settings.get("wrapper")
                    or source.get("AGY_LAUNCHER_PATH") or "agy")
 
+    def attach_resident_pool(self, pool: ResidentAgyPool | None) -> None:
+        """Подключает внешний ResidentAgyPool (DI для L1/L2 проверок)."""
+        with self._lifecycle_lock:
+            self._resident_pool = pool
+
+    def _pool_enabled(self) -> bool:
+        return read_agy_flag_bool(AGY_RESIDENT_POOL_ENABLED, default=False, env=self._env)
+
+    def _get_resident_pool(self) -> ResidentAgyPool:
+        with self._lifecycle_lock:
+            if self._resident_pool is None:
+                env_map = os.environ if self._env is None else self._env
+                store = ResidentHomeStore(self._state.namespace_dir / "resident-homes")
+                deps = PoolDeps(base_env=env_map)
+                self._resident_pool = ResidentAgyPool(
+                    self._runtime.launcher_path, store, policy=load_pool_policy(env_map), deps=deps,
+                )
+            return self._resident_pool
+
     @property
     @override
     def uses_resident_identity(self) -> bool:  # pyright: ignore[reportIncompatibleVariableOverride]
-        """Идентичность чата нужна только при включённом resume."""
-        return agy_resume_enabled()
+        """Идентичность чата нужна при включённом resume или resident-пуле."""
+        return agy_resume_enabled() or self._pool_enabled()
 
     @override
     def resident_identity_config(self) -> tuple[bytes, str, bool]:
@@ -129,7 +155,10 @@ class AgyBackendAdapter(BackendAdapter):
 
     @override
     def execute_turn(self, ctx: TurnContext, sse_writer: StreamSink | None) -> TurnResult:
-        """Передаёт ход рантайму, сохраняя точную типизацию SPI."""
+        """При включённом kill-switch пробует resident-пул, иначе идёт в legacy AgyRuntime."""
+        if self._pool_enabled():
+            if (result := self._get_resident_pool().execute_if_eligible(ctx, sse_writer)) is not None:
+                return result
         return self._runtime.execute_turn(ctx, sse_writer)
 
     @override
@@ -165,12 +194,16 @@ class AgyBackendAdapter(BackendAdapter):
         """Запрещает новые ходы и возвращает поколение drain."""
         with self._lifecycle_lock:
             gen, active = self._runtime.begin_drain()
+            if self._resident_pool is not None:
+                _, pool_active = self._resident_pool.begin_drain()
+                active += pool_active
         return DrainStatus(draining=True, active_count=active, reason=f"gen:{gen}")
 
     @override
     def active_count(self) -> int:
         """Возвращает число активных ходов за O(1)."""
-        return self._runtime.active_count()
+        pool_active = self._resident_pool.active_count() if self._resident_pool is not None else 0
+        return self._runtime.active_count() + pool_active
 
     @override
     def health_details(self) -> HealthDetails:
@@ -203,16 +236,20 @@ class AgyBackendAdapter(BackendAdapter):
 
     @override
     def shutdown(self) -> None:
-        """Останавливает рантайм и удаляет только собственный временный namespace."""
+        """Останавливает пул, рантайм и удаляет только собственный временный namespace."""
         with self._lifecycle_lock:
             try:
-                self._runtime.shutdown()
+                if self._resident_pool is not None:
+                    self._resident_pool.shutdown()
             finally:
-                self._state.close()
-                if self._owns_temp_ns:
-                    shutil.rmtree(self._state.namespace_dir, ignore_errors=True)
-                self._started = False
-                self._closed = True
+                try:
+                    self._runtime.shutdown()
+                finally:
+                    self._state.close()
+                    if self._owns_temp_ns:
+                        shutil.rmtree(self._state.namespace_dir, ignore_errors=True)
+                    self._started = False
+                    self._closed = True
 
 
 AgyAdapter = AgyBackendAdapter
