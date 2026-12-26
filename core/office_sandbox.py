@@ -130,14 +130,13 @@ def _ps(argv: list[str], end: float, cancel: threading.Event | None, poll: float
     return subprocess.check_output(argv, timeout=timeout, text=True)
 
 def _process_rows(
-    timeout: float, cancel: threading.Event | None = None, poll_slice_s: float | None = None,
+    end: float, cancel: threading.Event | None = None, poll_slice_s: float | None = None,
 ) -> Iterator[tuple[int, int, int, str]]:
     argv = ["/bin/ps", "-axo", "pid=,ppid=,pgid=,lstart="]
-    return process_rows(_ps(argv, time.monotonic() + timeout, cancel, poll_slice_s))
+    return process_rows(_ps(argv, end, cancel, poll_slice_s))
 
-def _snapshot(root: int, tracked: dict[int, str], timeout: float,
-              cancel: threading.Event | None = None, poll: float | None = None) -> None:
-    update_tree(root, tracked, _process_rows(timeout, cancel, poll))
+def _snapshot(root: int, tracked: dict[int, str], timeout: float = 0.0, *, end: float | None = None) -> None:
+    update_tree(root, tracked, _process_rows(time.monotonic() + timeout if end is None else end))
 
 def _matches(pid: int, start: str, end: float, cancel: threading.Event | None = None,
              poll_slice_s: float | None = None) -> bool:
@@ -178,9 +177,8 @@ def _terminate(
         if remaining <= 0:
             break
         time.sleep(min(settings.stdin_poll_slice_s, remaining))
-        remaining = term_end - time.monotonic()
-        if tracked is not None and remaining > 0:
-            _snapshot(proc.pid, tracked, remaining)
+        if tracked is not None and time.monotonic() < term_end:
+            _snapshot(proc.pid, tracked, end=term_end)
 
 
 def _wait_gone(tracked: dict[int, str], settings: AttachmentSettings, end: float) -> None:
@@ -205,9 +203,8 @@ def _stop_group(
     term_end = end - kill_reserve
     phase = "snapshot"
     try:
-        remaining = term_end - time.monotonic()
-        if tracked is not None and remaining > 0:
-            _snapshot(proc.pid, tracked, remaining)
+        if tracked is not None and time.monotonic() < term_end:
+            _snapshot(proc.pid, tracked, end=term_end)
         phase = "term"
         _terminate(proc, settings, tracked, term_end)
     except subprocess.TimeoutExpired as err:
@@ -224,7 +221,7 @@ def _stop_group(
         finally:
             phase = "wait"
             try:
-                reap_leader(proc, end - time.monotonic(), kill_reserve)
+                reap_leader(proc, end)
                 phase = "wait_gone"
                 if tracked is not None:
                     _wait_gone(tracked, settings, end)
@@ -242,7 +239,7 @@ def supervise(
         remaining_time(deadline, cancel)
         while not _leader_exited(proc):
             if tracked is not None:
-                _snapshot(proc.pid, tracked, remaining_time(deadline, cancel), cancel, settings.stdin_poll_slice_s)
+                update_tree(proc.pid, tracked, _process_rows(deadline, cancel, settings.stdin_poll_slice_s))
             cancel.wait(min(settings.stdin_poll_slice_s, remaining_time(deadline, cancel)))
         remaining_time(deadline, cancel)
     except BaseException as error:

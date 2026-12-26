@@ -7,14 +7,20 @@ import re
 import select
 import signal
 import subprocess
+import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import suppress
 from typing import BinaryIO
+from weakref import WeakSet
+
+_deferred: WeakSet[subprocess.Popen[bytes]] = WeakSet()
+_defer_lock = threading.Lock()
 
 
 def wrapper_target(stream: BinaryIO) -> bytes | None:
     """Извлекает путь только из единственной команды передачи аргументов."""
-    if stream.readline(64).rstrip() != b"#!/bin/sh":
+    if stream.readline() not in (b"#!/bin/sh\n", b"#!/bin/sh\r\n"):
         return None
     cmd = b""
     for line in stream:
@@ -24,8 +30,14 @@ def wrapper_target(stream: BinaryIO) -> bytes | None:
         if cmd:
             return None
         cmd = line
-    match = re.fullmatch(rb"""(?:exec\s+)?(['"]?)([^'"\r\n]+)\1\s+"\$@"\s*""", cmd)
-    return match[2] if match else None
+    match = re.fullmatch(
+        rb"(?:exec[ \t]+)?(?:'(/[^'\r\n\x00]+)'"
+        rb'|"(/[^$`\\"\r\n\x00]+)"'
+        rb"""|(/[^\s'"\\$`;&|<>()*?\[\]#~\x00]+))"""
+        rb'[ \t]+"\$@"',
+        cmd,
+    )
+    return (match[1] or match[2] or match[3]) if match else None
 
 
 def read_stdout(proc: subprocess.Popen[bytes], remaining: Callable[[], float], poll_slice_s: float) -> str:
@@ -57,15 +69,32 @@ def kill_group(pid: int, sig: signal.Signals) -> None:
         os.killpg(pid, sig)
 
 
-def reap_leader(proc: subprocess.Popen[bytes], timeout: float, reserve: float) -> None:
-    try:
-        proc.wait(timeout=max(0.0, timeout))
-    except subprocess.TimeoutExpired:
+def _reap_deferred(proc: subprocess.Popen[bytes]) -> None:
+    with suppress(OSError):
         kill_group(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=reserve)
+    with suppress(subprocess.SubprocessError):
+        proc.wait()
+
+
+def defer_reap(proc: subprocess.Popen[bytes]) -> None:
+    """Отдельный поток на зависшего лидера, чтобы не задерживать остальных."""
+    with _defer_lock:
+        if proc in _deferred:
+            return
+        threading.Thread(target=_reap_deferred, args=(proc,), daemon=True).start()
+        _deferred.add(proc)
+
+
+def reap_leader(proc: subprocess.Popen[bytes], end: float) -> None:
+    try:
+        proc.wait(timeout=max(0.0, end - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        defer_reap(proc)
+        raise
 
 
 def abort_command(proc: subprocess.Popen[bytes], poll_slice_s: float, primary: BaseException) -> None:
+    end = time.monotonic() + poll_slice_s
     if proc.returncode is not None:
         return
     try:
@@ -73,7 +102,7 @@ def abort_command(proc: subprocess.Popen[bytes], poll_slice_s: float, primary: B
     except Exception as err:
         primary.add_note(f"office_cleanup_failed:phase=kill:error={type(err).__name__}")
     try:
-        reap_leader(proc, poll_slice_s, poll_slice_s)
+        reap_leader(proc, end)
     except Exception as err:
         primary.add_note(f"office_cleanup_failed:phase=wait:error={type(err).__name__}")
 
