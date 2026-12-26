@@ -81,6 +81,20 @@ def test_invalid_pdf_stream(header: bytes) -> None:
     assert error.value.code == _INVALID
 
 
+@pytest.mark.parametrize("field,invalid,message", [
+    (b"/First 4", b"/First 2 0 R", "Некорректная длина потока или запись xref PDF"),
+    (b"/First 4", b"/First /abc", "Некорректная длина потока или запись xref PDF"),
+    (b"/Length 21", b"/Length 99999", "Длина потока выходит за границу PDF"),
+], ids=["indirect-first", "non-numeric-first", "length-past-eof"])
+def test_pdf_object_stream_numeric_fields(field: bytes, invalid: bytes, message: str) -> None:
+    pdf = (b"%PDF-1.5\n1 0 obj << /Type /ObjStm /N 1 /First 4 /Length 21 >>\n"
+           b"stream\n3 0 << /Type /Page >>\nendstream\nendobj\n%%EOF")
+    assert inspect_pdf_bytes(pdf, _ON).page_count == 1
+    with pytest.raises(AttachmentError) as error:
+        inspect_pdf_bytes(pdf.replace(field, invalid, 1), _ON)
+    assert (error.value.code, error.value.http_status, error.value.message) == (_INVALID, 422, message)
+
+
 @pytest.mark.parametrize("block,code,message", [
     (123, _INVALID, "объект"),
     ({"type": "image_url", "image_url": {"url": 123}}, _INVALID, "строка"),
