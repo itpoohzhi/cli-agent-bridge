@@ -158,13 +158,15 @@ class AgyBackendAdapter(BackendAdapter):
 
     @override
     def execute_turn(self, ctx: TurnContext, sse_writer: StreamSink | None) -> TurnResult:
-        """При включённом kill-switch пробует resident-пул; при OFF дренирует idle-слоты."""
+        """При включённом kill-switch пробует resident-пул; при OFF закрывает admission и дренирует idle."""
         if self._pool_enabled():
             pool = self._get_resident_pool()
-            if pool is not None and (result := pool.execute_if_eligible(ctx, sse_writer)) is not None:
-                return result
+            if pool is not None:
+                _ = pool.set_enabled(True)
+                if (result := pool.execute_if_eligible(ctx, sse_writer)) is not None:
+                    return result
         elif (existing := self._resident_pool) is not None:
-            _ = existing.retire_idle()
+            _ = existing.set_enabled(False)
         return self._runtime.execute_turn(ctx, sse_writer)
 
     @override
@@ -253,7 +255,8 @@ class AgyBackendAdapter(BackendAdapter):
                     self._runtime.shutdown()
                 finally:
                     self._state.close()
-                    if self._owns_temp_ns:
+                    has_unreaped = self._resident_pool is not None and self._resident_pool.has_unreaped()
+                    if self._owns_temp_ns and not has_unreaped:
                         shutil.rmtree(self._state.namespace_dir, ignore_errors=True)
                     self._started = False
                     self._closed = True

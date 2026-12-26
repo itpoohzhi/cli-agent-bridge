@@ -50,6 +50,7 @@ class _FakeTransport:
         self.frames: list[bytes] = []
         self.terminated: int = 0
         self.fail_after_write: bool = False
+        self.fail_terminate: bool = False
 
     @property
     def pid(self) -> int: return self._pid
@@ -63,6 +64,8 @@ class _FakeTransport:
         self.frames.append(frame)
     def terminate_group(self, timeout_s: float) -> bool:
         _ = timeout_s
+        if self.fail_terminate:
+            raise RuntimeError("teardown boom")
         self.terminated += 1
         self._alive = False
         return True
@@ -158,7 +161,7 @@ def test_clm02_flag_matrix_drain_barrier_and_off_retire(tmp_path: Path, monkeypa
     assert adapter2.uses_resident_identity is True and adapter2.execute_turn(_ctx("on"), None).text == "res"
     mut_env[AGY_RESIDENT_POOL_ENABLED] = "false"
     assert adapter2.execute_turn(_ctx("off"), None).text == "legacy:off" and created[-1].terminated == 1
-    assert adapter2.begin_drain().draining is True and pool.execute_if_eligible(_ctx("d"), None) is None
+    assert pool.set_enabled(True) == 0 and adapter2.begin_drain().draining is True and pool.execute_if_eligible(_ctx("d"), None) is None
     adapter2.shutdown()
 
 
@@ -191,31 +194,28 @@ def test_clm03_eligibility_cwd_sweep_and_no_post_write_replay(tmp_path: Path, mo
         dec = classify_eligibility(bad_ctx, drv, pol)
         assert not dec.eligible and dec.reason == exp
 
-    seen, now = list[str](), [0.0]
+    seen_env, now = list[dict[str, str]](), [0.0]
     def factory(argv: list[str], env: Mapping[str, str], cwd: str | None) -> WorkerTransport:
         _ = argv, cwd
-        seen.append(env["HOME"])
-        return _FakeTransport(_ok_lines(f"M_{len(seen)}"))
-    pool = ResidentAgyPool("fake-agy", ResidentHomeStore(tmp_path / "iso"), policy=PoolPolicy(slot_idle_s=10.0), deps=PoolDeps(
-        transport_factory=factory, source_home=_seed_auth_home(tmp_path), clock=lambda: now[0], free_mem_fn=lambda: 75, total_mem_fn=lambda: 65536,
-    ))
-    assert pool.execute_if_eligible(_ctx("t1", sub_id="A", cwd="/w1"), None) is not None
-    assert pool.execute_if_eligible(_ctx("t2", sub_id="A", cwd="/w2"), None) is not None and len(seen) == 2
+        seen_env.append(dict(env))
+        return _FakeTransport(_ok_lines(f"M_{len(seen_env)}"))
+    pool = ResidentAgyPool("fake-agy", ResidentHomeStore(tmp_path / "iso"), policy=PoolPolicy(slot_idle_s=10.0), deps=PoolDeps(transport_factory=factory, source_home=_seed_auth_home(tmp_path), clock=lambda: now[0], free_mem_fn=lambda: 75, total_mem_fn=lambda: 65536))
+    assert pool.execute_if_eligible(_ctx("t1", sub_id="A", cwd="/w1"), None) is not None and seen_env[-1]["XDG_CONFIG_HOME"].startswith(seen_env[-1]["HOME"])
+    assert pool.execute_if_eligible(_ctx("t2", sub_id="A", cwd="/w2"), None) is not None and len(seen_env) == 2
+    assert pool.execute_if_eligible(TurnContext(model="m", effort="h", prompt="t2b", owner_hash="own-a", cwd="/w2", fwd_env={"K": "V"}, handler=_FakeHandler("A")), None) is not None and len(seen_env) == 3
     now[0] = 20.0
-    assert pool.execute_if_eligible(_ctx("t3", sub_id="B", cwd="/w1"), None) is not None
-    assert len(pool._slots) == 1  # pyright: ignore[reportPrivateUsage]
+    assert pool.execute_if_eligible(_ctx("t3", sub_id="B", cwd="/w1"), None) is not None and len(pool._slots) == 1  # pyright: ignore[reportPrivateUsage]
     pool.shutdown()
 
-    def fail_factory(argv: list[str], env: Mapping[str, str], cwd: str | None) -> WorkerTransport:
-        _ = argv, env, cwd
+    def mk_fail(a: list[str], e: Mapping[str, str], c: str | None) -> WorkerTransport:
+        _ = a, e, c
         tr = _FakeTransport([])
-        tr.fail_after_write = True
+        tr.fail_after_write, tr.fail_terminate = True, True
         return tr
     rt, ns = _stub_runtime(tmp_path / "ns-fail"), tmp_path / "ns-fail"
     ad = AgyBackendAdapter(namespace_dir=ns, env={"HOME": str(tmp_path / "e"), AGY_RESIDENT_POOL_ENABLED: "true"}, runtime=cast(AgyRuntime, cast(object, rt)))
-    ad.attach_resident_pool(ResidentAgyPool("f", ResidentHomeStore(tmp_path / "fp"), deps=PoolDeps(transport_factory=fail_factory, source_home=_seed_auth_home(tmp_path), free_mem_fn=lambda: 75, total_mem_fn=lambda: 65536)))
-    res = ad.execute_turn(_ctx("no-replay"), None)
-    assert res.state == "error" and rt.calls == []
+    ad.attach_resident_pool(ResidentAgyPool("f", ResidentHomeStore(tmp_path / "fp"), deps=PoolDeps(transport_factory=mk_fail, source_home=_seed_auth_home(tmp_path), free_mem_fn=lambda: 75, total_mem_fn=lambda: 65536)))
+    assert ad.execute_turn(_ctx("no-replay"), None).state == "error" and rt.calls == []
     ad.shutdown()
 
 
@@ -244,6 +244,10 @@ def test_clm05_fsm_eviction_chunk_split_and_bounds(tmp_path: Path, monkeypatch: 
     assert pol.evaluate_eviction(turns=0, age_s=1.0, idle_s=1.0, rss_mb=200) == ("max_rss_mb",)
     with pytest.raises(ValueError, match="ndjson_line_too_large"):
         _ = NdjsonLineBuffer(max_line_bytes=1024).feed(b"a" * 2048)
+    with pytest.raises(ValueError, match="ndjson_line_too_large"):
+        b_edge = NdjsonLineBuffer(max_line_bytes=1024)
+        _ = b_edge.feed(b"a" * 1024)
+        _ = b_edge.feed(b"b\n")
     raw = '{"text":"привет мир 🚀"}\n{"done":true}\n'.encode("utf-8")
     for step in (1, 7, 13):
         buf, got = NdjsonLineBuffer(), list[str]()
@@ -278,6 +282,9 @@ def test_clm05_l2_stderr_backpressure_grandchild_and_cancel() -> None:
     with pytest.raises(InterruptedError):
         _ = list(tr_cancel.iter_chunks(5.0, cancel_fn=ev.is_set))
     assert (time.monotonic() - t0) < 1.5 and tr_cancel.terminate_group(1.5)
+    tr_race = SubprocessWorkerTransport([sys.executable, "-c", "import time; time.sleep(10)"], dict(os.environ))
+    threading.Timer(0.1, tr_race.close).start()
+    assert list(tr_race.iter_chunks(2.0)) == [] and tr_race.terminate_group(1.5)
 
 
 def test_clm06_atomic_host_memory_reservation(tmp_path: Path) -> None:

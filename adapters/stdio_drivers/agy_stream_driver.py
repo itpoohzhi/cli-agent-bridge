@@ -47,6 +47,7 @@ class _Slot:
     private_cid: str = ""
     retired: bool = False
     teardown_started: bool = False
+    emit_lock: threading.Lock = field(default_factory=threading.Lock)
 
 def _env_digest(fwd_env: Mapping[str, str] | None) -> str:
     items = sorted((k, v) for k, v in (fwd_env or {}).items())
@@ -68,30 +69,39 @@ class ResidentAgyPool:
         self._base_env = dict(self._deps.base_env)
         self._driver = self._deps.driver if self._deps.driver is not None else AgyStreamJsonDriver(load_agy_resident_config(self._base_env))
         self._lock, self._slots = threading.RLock(), dict[str, _Slot]()
-        self._reaping_count, self._gen_seq, self._epoch_seq, self._drain_gen, self._draining = 0, 0, 0, 0, False
+        self._reap_cond = threading.Condition(self._lock)
+        self._reaping_count, self._gen_seq, self._epoch_seq, self._drain_gen, self._draining, self._enabled = 0, 0, 0, 0, False, True
 
+    def has_unreaped(self) -> bool:
+        with self._lock:
+            return self._reaping_count > 0
+    def set_enabled(self, enabled: bool) -> int:
+        with self._lock:
+            self._enabled = enabled
+            victims = [] if enabled else [s for s in list(self._slots.values()) if s.state is not SlotState.BUSY and self._claim_teardown(s)]
+        for slot in victims:
+            self._finish_teardown(slot)
+        return len(victims)
     def begin_drain(self) -> tuple[int, int]:
         with self._lock:
             self._draining, self._drain_gen = True, self._drain_gen + 1
             return self._drain_gen, self.active_count()
-
     def active_count(self) -> int:
         with self._lock:
             return sum(1 for s in self._slots.values() if s.state is SlotState.BUSY)
-
     def retire_idle(self) -> int:
-        with self._lock:
-            victims = [s for s in list(self._slots.values()) if s.state is not SlotState.BUSY and self._claim_teardown(s)]
-        for slot in victims:
-            self._finish_teardown(slot)
-        return len(victims)
+        return self.set_enabled(False)
 
     def shutdown(self) -> None:
         with self._lock:
-            self._draining = True
+            self._draining, self._enabled = True, False
             victims = [s for s in list(self._slots.values()) if self._claim_teardown(s)]
         for slot in victims:
             self._finish_teardown(slot)
+        deadline = time.monotonic() + max(0.05, self._policy.reap_timeout_s)
+        with self._lock:
+            while self._reaping_count > 0 and (rem := deadline - time.monotonic()) > 0.0:
+                self._reap_cond.wait(timeout=rem)
 
     def abort_turn(self, key: ResidentAffinityKey, epoch: int) -> bool:
         with self._lock:
@@ -116,6 +126,8 @@ class ResidentAgyPool:
     def _finish_teardown(self, slot: _Slot) -> None:
         dead = False
         try:
+            with slot.emit_lock:
+                pass
             dead = slot.transport.terminate_group(self._policy.reap_timeout_s)
             if dead:
                 try:
@@ -124,9 +136,13 @@ class ResidentAgyPool:
                     pass
             else:
                 _LOG.warning("resident_pgid_not_confirmed_dead pgid=%s", slot.transport.pgid)
+        except Exception as exc:
+            _LOG.warning("resident_teardown_error pgid=%s err=%s", slot.transport.pgid, type(exc).__name__)
         finally:
             with self._lock:
-                self._reaping_count = max(0, self._reaping_count - (1 if dead else 0))
+                if dead:
+                    self._reaping_count = max(0, self._reaping_count - 1)
+                self._reap_cond.notify_all()
 
     def _owns_slot(self, slot: _Slot, epoch: int) -> bool:
         with self._lock:
@@ -158,16 +174,10 @@ class ResidentAgyPool:
         return _Slot(key, gen, self._epoch_seq, st, transport, home_dir, now, now, ctx.cwd, _env_digest(ctx.fwd_env))
 
     def _is_expired(self, slot: _Slot, now: float) -> bool:
-        return slot.retired or not slot.transport.alive() or bool(self._policy.evaluate_eviction(
-            turns=slot.turns, age_s=now - slot.created_at, idle_s=now - slot.last_used_at, rss_mb=slot.transport.rss_mb(),
-        ))
+        return slot.retired or not slot.transport.alive() or bool(self._policy.evaluate_eviction(turns=slot.turns, age_s=now - slot.created_at, idle_s=now - slot.last_used_at, rss_mb=slot.transport.rss_mb()))
 
     def _sweep_expired(self, now: float, skip_key: str) -> list[_Slot]:
-        victims: list[_Slot] = []
-        for sk, slot in list(self._slots.items()):
-            if sk != skip_key and slot.state is not SlotState.BUSY and self._is_expired(slot, now) and self._claim_teardown(slot):
-                victims.append(slot)
-        return victims
+        return [s for sk, s in list(self._slots.items()) if sk != skip_key and s.state is not SlotState.BUSY and self._is_expired(s, now) and self._claim_teardown(s)]
 
     def _try_reuse_or_evict(self, ctx: TurnContext, slot_key: str, now: float) -> tuple[_Slot | None, list[_Slot], int]:
         victims = self._sweep_expired(now, slot_key)
@@ -186,7 +196,7 @@ class ResidentAgyPool:
     def _admit_new(self, key: ResidentAffinityKey, ctx: TurnContext, next_gen: int) -> _Slot | None:
         slot_key = key.canonical_key()
         with self._lock:
-            if self._draining or slot_key in self._slots:
+            if self._draining or not self._enabled or slot_key in self._slots:
                 return None
             live = len(self._slots) + self._reaping_count
             if not compute_host_budget(self._policy, self._deps.total_mem_fn(), self._deps.free_mem_fn(), live).can_admit:
@@ -199,7 +209,7 @@ class ResidentAgyPool:
 
     def _acquire_slot(self, key: ResidentAffinityKey, ctx: TurnContext) -> _Slot | None:
         with self._lock:
-            if self._draining:
+            if self._draining or not self._enabled:
                 return None
             reused, victims, next_gen = self._try_reuse_or_evict(ctx, key.canonical_key(), self._deps.clock())
         for v in victims:
@@ -211,26 +221,27 @@ class ResidentAgyPool:
     def _consume_line(self, line: str, slot: _Slot, epoch: int, acc: StreamAcc, sink: StreamSink | None) -> bool:
         if not line.strip():
             return True
-        if not self._owns_slot(slot, epoch):
-            acc.err = "aborted_or_evicted"
-            return False
         chunk = self._driver.decode_line(line)
-        if (cid := self._driver.extract_control_cid(line)):
-            slot.private_cid = cid
-        if chunk is not None:
-            acc.usage, acc.err = merge_usage(chunk, acc.usage), (chunk.error or acc.err)
-            if not emit_chunk(sink, chunk, acc):
-                acc.err = "client_disconnected"
+        with slot.emit_lock:
+            if not self._owns_slot(slot, epoch):
+                acc.err = "aborted_or_evicted"
                 return False
+            if (cid := self._driver.extract_control_cid(line)):
+                slot.private_cid = cid
+            if chunk is not None:
+                acc.usage, acc.err = merge_usage(chunk, acc.usage), (chunk.error or acc.err)
+                if not emit_chunk(sink, chunk, acc):
+                    acc.err = "client_disconnected"
+                    return False
         if self._driver.is_terminal(line, chunk):
             acc.done = True
         return True
 
-    def _feed_lines(self, lines: list[str], slot: _Slot, acc: StreamAcc, sink: StreamSink | None) -> bool:
-        return all(self._consume_line(ln, slot, slot.epoch, acc, sink) and not acc.done for ln in lines)
+    def _feed_lines(self, lines: list[str], slot: _Slot, epoch: int, acc: StreamAcc, sink: StreamSink | None) -> bool:
+        return all(self._consume_line(ln, slot, epoch, acc, sink) and not acc.done for ln in lines)
 
     def _run_stream(self, slot: _Slot, ctx: TurnContext, frame: bytes, acc: StreamAcc, sink: StreamSink | None) -> None:
-        buf, idle_s = NdjsonLineBuffer(), max(0.05, float(ctx.idle_timeout_s or self._policy.turn_idle_s))
+        epoch, buf, idle_s = slot.epoch, NdjsonLineBuffer(), max(0.05, float(ctx.idle_timeout_s or self._policy.turn_idle_s))
         if ctx.register_pgid is not None:
             ctx.register_pgid(slot.transport.pgid)
         cancel_fn = lambda: is_cancelled(ctx)  # noqa: E731
@@ -239,12 +250,12 @@ class ResidentAgyPool:
             if is_cancelled(ctx):
                 acc.err = "cancelled"
                 return
-            if not self._feed_lines(buf.feed(raw), slot, acc, sink):
+            if not self._feed_lines(buf.feed(raw), slot, epoch, acc, sink):
                 return
             if ctx.on_activity is not None:
                 ctx.on_activity("chunk")
         if not acc.done and (tail := buf.flush()):
-            self._consume_line(tail, slot, slot.epoch, acc, sink)
+            self._consume_line(tail, slot, epoch, acc, sink)
 
     def _retire(self, slot: _Slot) -> None:
         with self._lock:
@@ -254,7 +265,7 @@ class ResidentAgyPool:
 
     def _release(self, slot: _Slot, epoch: int) -> bool:
         with self._lock:
-            if self._slots.get(slot.key.canonical_key()) is slot and slot.epoch == epoch and not slot.retired:
+            if self._slots.get(slot.key.canonical_key()) is slot and slot.epoch == epoch and not slot.retired and self._enabled:
                 slot.turns += 1
                 slot.last_used_at = self._deps.clock()
                 slot.state, _ = transition_slot(slot.state, SlotEvent.TURN_DONE, epoch, epoch)
@@ -276,13 +287,10 @@ class ResidentAgyPool:
         return TurnResult(state="done", rc=0, text="".join(acc.texts), reasoning="".join(acc.reasonings), usage=acc.usage, zero_canon_clean_home=False)
 
     def execute_if_eligible(self, ctx: TurnContext, sse_writer: StreamSink | None) -> TurnResult | None:
-        if self._draining:
-            return None
-        decision = classify_eligibility(ctx, self._driver, self._policy)
-        if not decision.eligible or decision.key is None:
+        if self._draining or not self._enabled or not (dec := classify_eligibility(ctx, self._driver, self._policy)).eligible or dec.key is None:
             return None
         if is_cancelled(ctx):
             return TurnResult(state="error", rc=1, err="cancelled")
-        if (slot := self._acquire_slot(decision.key, ctx)) is None:
+        if (slot := self._acquire_slot(dec.key, ctx)) is None:
             return None
-        return self._execute_on_slot(slot, ctx, decision.frame, sse_writer)
+        return self._execute_on_slot(slot, ctx, dec.frame, sse_writer)
