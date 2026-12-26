@@ -229,7 +229,6 @@ def _stop_group(
             except Exception as err:
                 raise _cleanup_error(phase, err) from err
 
-
 def supervise(
     proc: subprocess.Popen[bytes], settings: AttachmentSettings,
     deadline: float, cancel: threading.Event, sandboxed: bool = False,
@@ -258,11 +257,17 @@ def supervise(
             primary.add_note(note)
     remaining_time(deadline, cancel)
 
+def _probe_argv(settings: AttachmentSettings, job_dir: Path, sentinel_name: str) -> list[str]:
+    argv = [
+        settings.sandbox_exec_binary, "-p", build_sandbox_profile(job_dir), "/usr/bin/python3",
+        "-I", "-S", "-c", _PROBE_SOURCE, sentinel_name, _PROBE_OK.decode("ascii"), "/private/tmp",
+    ]
+    if os.access("/opt/homebrew", os.W_OK):
+        argv.append("/opt/homebrew")
+    return argv
 
-def verify_sandbox_self_test(
-    settings: AttachmentSettings, job_dir: Path, *,
-    deadline: float | None = None, cancel_event: threading.Event | None = None,
-) -> bool:
+def verify_sandbox_self_test(settings: AttachmentSettings, job_dir: Path, *,
+                             deadline: float | None = None, cancel_event: threading.Event | None = None) -> bool:
     """Подтверждает именно EPERM для каждого запрета до обработки входного файла."""
     cancel = cancel_event or threading.Event()
     if deadline is None:
@@ -270,12 +275,7 @@ def verify_sandbox_self_test(
     remaining_time(deadline, cancel)
     try:
         with office_reaper_slot(), tempfile.NamedTemporaryFile(dir=job_dir.parent) as sentinel:
-            argv = [
-                settings.sandbox_exec_binary, "-p", build_sandbox_profile(job_dir), "/usr/bin/python3",
-                "-I", "-S", "-c", _PROBE_SOURCE, sentinel.name, _PROBE_OK.decode("ascii"), "/private/tmp",
-            ]
-            if os.access("/opt/homebrew", os.W_OK):
-                argv.append("/opt/homebrew")
+            argv = _probe_argv(settings, job_dir, sentinel.name)
             remaining_time(deadline, cancel)
             proc = subprocess.Popen(
                 argv, cwd=job_dir, env=job_env(job_dir), stdin=subprocess.DEVNULL,
