@@ -40,7 +40,12 @@ class _Waiter:
     queue_class: str
     priority: int
     sequence: int
-    granted: bool = False
+    deadline: float
+    granted_at: float | None = None
+
+    @property
+    def granted(self) -> bool:
+        return self.granted_at is not None
 
 
 class _EffectiveServiceTracker:
@@ -97,25 +102,27 @@ class PoolWaitQueue:
         self._class_by_model: Final[dict[str, str]] = {}
         for name, settings in self._classes.items():
             for model in settings.models:
-                if self._class_by_model.setdefault(model.lower(), name) != name:
+                key = normalize_model_route(model).canonical_model.lower()
+                if self._class_by_model.setdefault(key, name) != name:
                     raise FailoverConfigError(f"Model {model} is in several classes")
         self._lowest_priority: Final = min(
             settings.priority for settings in self._classes.values()
         )
         self._changed: Final = threading.Condition()
         self._tracker: Final = _EffectiveServiceTracker(config.hysteresis)
-        self._waiters: Final[list[_Waiter]] = []
+        # Только ожидающие. При равном приоритете порядок задаёт sequence.
+        self._waiters: Final[set[_Waiter]] = set()
         self._sequence: int = 0
         self._unclaimed_releases: int = 0
         history_limit = sum(settings.max_depth for settings in self._classes.values())
         self._unclaimed_release_seqs: Final[deque[int]] = deque(
-            maxlen=max(1, history_limit)
+            maxlen=min(max(1, history_limit), 1024)
         )
 
     def classify_model(self, model: str) -> str | None:
         """Класс модели (суффикс effort не важен) либо ``None`` вне политики."""
         try:
-            route = normalize_model_route(model, known_models=self._class_by_model)
+            route = normalize_model_route(model)
         except ValueError:
             return None
         return self._class_by_model.get(route.canonical_model.lower())
@@ -179,37 +186,44 @@ class PoolWaitQueue:
             return self._decide(started, queue_class, "client_disconnected")
         cap_s = self._classes[queue_class].wait_cap_s
         deadline = started + (cap_s if max_wait_s is None else min(cap_s, max_wait_s))
-        entry = self._enter(queue_class, release_marker)
+        entry = self._enter(queue_class, release_marker, deadline)
         if not isinstance(entry, _Waiter):
             return self._decide(started, queue_class, entry)
-        reason: QueueReason = "client_disconnected"
+        used = False
         try:
-            granted = self._await_grant(entry, deadline, is_disconnected)
-            if not is_disconnected():
-                reason = "slot_released" if granted else "wait_timeout"
+            reason = self._await_grant(entry, is_disconnected)
+            if reason == "slot_released" and is_disconnected():
+                reason = "client_disconnected"
+            used = reason == "slot_released"
         finally:
-            self._leave(entry, used=reason == "slot_released")
-        return self._decide(started, queue_class, reason)
+            self._leave(entry, used=used)
+        return self._decide(started, queue_class, reason, entry.granted_at if used else None)
 
     def _enter(
-        self, queue_class: str, release_marker: int | None
+        self, queue_class: str, release_marker: int | None, deadline: float
     ) -> _Waiter | QueueReason:
         settings = self._classes[queue_class]
         with self._changed:
             if self._tracker.tripped and settings.priority == self._lowest_priority:
                 return "queue_tripped"
-            if self._claim_release_locked(release_marker):
-                return "slot_released"
+            if release_marker is not None:
+                now = time.monotonic()
+                if now >= deadline:
+                    return "wait_timeout"
+                if self._claim_release_locked(release_marker):
+                    return _Waiter(
+                        queue_class, settings.priority, self._sequence, deadline, granted_at=now
+                    )
             if self._depth_locked(queue_class) >= settings.max_depth:
                 return "queue_full"
             self._sequence += 1
-            waiter = _Waiter(queue_class, settings.priority, self._sequence)
-            self._waiters.append(waiter)
+            waiter = _Waiter(queue_class, settings.priority, self._sequence, deadline)
+            self._waiters.add(waiter)
             return waiter
 
-    def _claim_release_locked(self, release_marker: int | None) -> bool:
+    def _claim_release_locked(self, release_marker: int) -> bool:
         """Забрать одно освобождение, случившееся после метки, в обход ожидания."""
-        if release_marker is None or any(not w.granted for w in self._waiters):
+        if self._waiters:
             return False
         for index, seq in enumerate(self._unclaimed_release_seqs):
             if seq > release_marker:
@@ -218,52 +232,59 @@ class PoolWaitQueue:
         return False
 
     def _await_grant(
-        self, waiter: _Waiter, deadline: float, is_disconnected: Callable[[], bool]
-    ) -> bool:
+        self, waiter: _Waiter, is_disconnected: Callable[[], bool]
+    ) -> QueueReason:
         while True:
             with self._changed:
+                if not waiter.granted:
+                    remaining = waiter.deadline - time.monotonic()
+                    if remaining > 0:
+                        _ = self._changed.wait(timeout=min(remaining, self._disconnect_poll_s))
+                # Срок проверяется при выдаче. Поток может проснуться уже после него.
                 if waiter.granted:
-                    return True
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                _ = self._changed.wait(timeout=min(remaining, self._disconnect_poll_s))
+                    return "slot_released"
+                if time.monotonic() >= waiter.deadline:
+                    self._waiters.discard(waiter)
+                    return "wait_timeout"
             # Вне замка; выданный ушедшему клиенту слот вернёт ``_leave``.
             if is_disconnected():
-                return False
+                return "client_disconnected"
 
     def _leave(self, waiter: _Waiter, *, used: bool) -> None:
         with self._changed:
-            self._waiters.remove(waiter)
-            # Слот, выданный ушедшему клиенту (в том числе в миг таймаута),
-            # переходит следующему, а не теряется.
+            self._waiters.discard(waiter)
+            # Проба вне замка могла увидеть отключение уже после выдачи слота.
             if waiter.granted and not used:
                 _ = self._grant_next_locked()
 
     def _grant_next_locked(self) -> bool:
-        pending = [waiter for waiter in self._waiters if not waiter.granted]
-        if not pending:
+        now = time.monotonic()
+        expired = [waiter for waiter in self._waiters if waiter.deadline <= now]
+        self._waiters.difference_update(expired)
+        if not self._waiters:
             self._unclaimed_releases += 1
             self._unclaimed_release_seqs.append(self._unclaimed_releases)
             return False
-        best = max(pending, key=lambda waiter: (waiter.priority, -waiter.sequence))
-        best.granted = True
+        best = max(self._waiters, key=lambda waiter: (waiter.priority, -waiter.sequence))
+        self._waiters.remove(best)
+        best.granted_at = now
         self._changed.notify_all()
         return True
 
     def _depth_locked(self, queue_class: str) -> int:
-        return sum(
-            waiter.queue_class == queue_class and not waiter.granted
-            for waiter in self._waiters
-        )
+        return sum(waiter.queue_class == queue_class for waiter in self._waiters)
 
     def _decide(
-        self, started: float, queue_class: str | None, reason: QueueReason
+        self,
+        started: float,
+        queue_class: str | None,
+        reason: QueueReason,
+        granted_at: float | None = None,
     ) -> QueueWaitDecision:
         with self._changed:
             return QueueWaitDecision(
                 admitted=reason == "slot_released",
-                waited_s=time.monotonic() - started,
+                waited_s=(time.monotonic() if granted_at is None else granted_at) - started,
                 queue_class=queue_class,
                 reason=reason,
                 s_eff_s=self._tracker.s_eff_s,

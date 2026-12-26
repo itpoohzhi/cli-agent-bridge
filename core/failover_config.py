@@ -14,7 +14,7 @@ from typing import Final, cast, get_type_hints, override
 import yaml
 from yaml.nodes import MappingNode
 
-from core.route_health_policy import RetryBudgetConfig, validate_retry_config
+from core.route_health_policy import RetryBudgetConfig, normalize_model_route, validate_retry_config
 
 _CONFIG_ENV: Final = "BRIDGE_POOL_FAILOVER_CONFIG"
 _QUEUE_CLASS_NAMES: Final = ("A", "B", "C")
@@ -232,10 +232,9 @@ def _validate_budgets(budgets: FailoverBudgets, retry_cfg: RetryBudgetConfig) ->
     )
     reserves = ("split_reserve_next_hop_s", "split_reserve_terminal_s")
     _require_positive(budgets, "budgets", *reserves, "disconnect_poll_s")
-    _require(
-        0.0 <= budgets.retry_after_jitter_pct <= 1.0,
-        "budgets.retry_after_jitter_pct must be in [0, 1]",
-    )
+    _require(budgets.disconnect_poll_s <= 5.0, "budgets.disconnect_poll_s must be <= 5.0")
+    if not 0.0 <= budgets.retry_after_jitter_pct <= 1.0:
+        raise FailoverConfigError("budgets.retry_after_jitter_pct must be in [0, 1]")
 
 
 def _validate_queue_classes(classes: Mapping[str, QueueClassConfig]) -> None:
@@ -246,14 +245,16 @@ def _validate_queue_classes(classes: Mapping[str, QueueClassConfig]) -> None:
         location = f"queue_classes.{name}"
         _require(bool(item.models), f"{location}.models must not be empty")
         _require_positive(item, location, "max_depth", "wait_cap_s", "priority")
+        _require(item.max_depth <= 1024, f"{location}.max_depth must be <= 1024")
         _require(item.priority not in priorities, f"{location}.priority must be unique")
         priorities.add(item.priority)
         for model in item.models:
-            # Регистр не различается, как и при классификации в очереди.
-            _require(
-                owners.setdefault(model.lower(), name) == name,
-                f"{location}.models overlaps another queue class: {model}",
-            )
+            try:
+                key = normalize_model_route(model).canonical_model.lower()
+            except ValueError as exc:
+                raise FailoverConfigError(f"{location}.models: {exc}") from exc
+            if owners.setdefault(key, name) != name:
+                raise FailoverConfigError(f"{location}.models overlaps another queue class: {model}")
 
 
 def _validate_hysteresis(hysteresis: HysteresisConfig) -> None:
@@ -297,6 +298,9 @@ def _validate_config(config: FailoverConfig, retry_cfg: RetryBudgetConfig) -> No
     _reject_unwired_controls(config)
     _validate_budgets(config.budgets, retry_cfg)
     _validate_queue_classes(config.queue_classes)
+    min_wait = min(item.wait_cap_s for item in config.queue_classes.values())
+    if config.budgets.disconnect_poll_s > min_wait:
+        raise FailoverConfigError("budgets.disconnect_poll_s must not exceed wait_cap_s")
     _validate_hysteresis(config.hysteresis)
     _validate_overflow(config.overflow)
     cache_limits = ("cooldown_ttl_s", "tombstone_max_entries")
@@ -306,12 +310,8 @@ def _validate_config(config: FailoverConfig, retry_cfg: RetryBudgetConfig) -> No
     _require_positive(config.alerts, "alerts", "dedup_window_s")
 
 
-def load_failover_config(
-    *, retry_cfg: RetryBudgetConfig | None = None
-) -> FailoverConfig:
+def load_failover_config(*, retry_cfg: RetryBudgetConfig | None = None) -> FailoverConfig:
     """Read the config afresh. Resolve relative paths from the project root."""
     config = _parse_config(_read_document())
-    _validate_config(
-        config, retry_cfg if retry_cfg is not None else RetryBudgetConfig()
-    )
+    _validate_config(config, retry_cfg if retry_cfg is not None else RetryBudgetConfig())
     return config
