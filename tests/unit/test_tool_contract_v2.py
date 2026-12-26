@@ -1,5 +1,7 @@
 """Проверки контракта v2 без внешних зависимостей времени выполнения."""
 
+from __future__ import annotations
+
 import json
 from collections.abc import Iterable, Iterator
 from dataclasses import replace
@@ -10,26 +12,14 @@ import pytest
 
 from core.strict_tool_call_parser import StrictToolCallParser, calls_to_markup
 from core.strict_tool_stream_v2 import (
-    EmitToolCallEffect,
-    StreamCompletedEffect,
-    ToolStreamEffect,
-    ToolStreamPhase,
-    ToolStreamV2,
+    EmitToolCallEffect, StreamCompletedEffect, ToolStreamPhase, ToolStreamV2,
 )
 from core.tool_contract_v2 import (
-    CLOSE_TAG,
-    DEFAULT_MAX_FRAME_BYTES,
-    OPEN_TAG,
-    TOOL_CONTRACT_V2_FLAG,
-    ContractVerdict,
-    ToolContractCode as Code,
-    ToolContractResult,
-    ToolContractV2Config,
-    accept_result,
-    is_tool_contract_v2_enabled,
-    parse_tool_block_v2,
+    CLOSE_TAG, DEFAULT_MAX_FRAME_BYTES, OPEN_TAG, TOOL_CONTRACT_V2_FLAG, ContractVerdict, ToolContractResult,
+    ToolContractV2Config, accept_result, is_tool_contract_v2_enabled, parse_tool_block_v2, parse_tool_calls_v2,
     read_tool_contract_v2_config,
 )
+from core.tool_contract_v2 import ToolContractCode as Code
 from core.transport_failure_contracts import ParsedToolCall
 
 Expected = tuple[ContractVerdict, Code, str]
@@ -38,13 +28,11 @@ _BODY = b'{"id":"one","name":"t","arguments":{}}'
 _BODY_TWO = _BODY.replace(b'"one"', b'"two"')
 _FRAME = _OPEN + _BODY + _CLOSE
 _FIRST, _SECOND = ParsedToolCall("one", "t", "{}"), ParsedToolCall("two", "t", "{}")
-_OK: Expected = ContractVerdict.ACCEPT, Code.OK, accept_result((_FIRST,)).detail_class
+_OK: Expected = ContractVerdict.ACCEPT, Code.OK, "ok"
 _ENVELOPE, _LIMIT = Code.UNCLOSED_OR_WRONG_ENVELOPE, Code.KEYS_LIMIT_EXCEEDED
 _DEPTH = ToolContractV2Config(max_depth=3)
 _UTF8_ARGS = {"s": 'Привет 😀 " </tool_call> \\'}
-_UTF8_BODY = json.dumps(
-    {"id": "one", "name": "t", "arguments": _UTF8_ARGS}, ensure_ascii=False,
-).encode()
+_UTF8_BODY = json.dumps({"id": "one", "name": "t", "arguments": _UTF8_ARGS}, ensure_ascii=False).encode()
 _DUP = rb'{"name":"t","arguments":{"a":1,"\u0061":2}}'
 _BAD_ESCAPE = rb'{"name":"t","arguments":{"a":"\x"}}'
 _STRING_DUP = json.dumps({"name": "t", "arguments": r'{"a":1,"\u0061":2}'}).encode()
@@ -63,8 +51,7 @@ def _assert_result(
 ) -> None:
     assert (result.verdict, result.code, result.detail_class) == expected
     assert result.calls == calls
-    assert result.retryable is False
-    assert result.terminal is True
+    assert result.retryable is False and result.terminal is True
     assert result.contract_version == "tool_call/v2"
     assert result.byte_length == byte_length
     assert result.ok is (expected[0] is ContractVerdict.ACCEPT)
@@ -77,7 +64,6 @@ def _check_stream(
 ) -> None:
     stream = ToolStreamV2(config)
     offset = 0
-    effects: tuple[ToolStreamEffect, ...] = ()
     for width in widths:
         end = min(offset + width, len(payload))
         effects = stream.feed(payload[offset:end])
@@ -85,7 +71,7 @@ def _check_stream(
         if effects:
             assert len(effects) == 1 and isinstance(effects[0], StreamCompletedEffect)
             break
-    if not effects:
+    else:
         assert offset == len(payload)
         effects = stream.finish()
     state, result = stream.state, stream.result
@@ -103,13 +89,10 @@ def _check_stream(
 
 
 def _widths(size: int, split: str) -> Iterator[int]:
-    if split in ("whole", "1B", "7B"):
-        width = size if split == "whole" else int(split[0])
-        yield from (width for _ in range(0, size, width))
-        return
+    fixed = {"whole": size, "1B": 1, "7B": 7}.get(split)
     rng = Random(20261226)
     while size > 0:
-        width = rng.randint(1, 3 + 5 * int(split[-1]))
+        width = fixed if fixed is not None else rng.randint(1, 3 + 5 * int(split[-1]))
         yield width
         size -= width
 
@@ -121,58 +104,75 @@ def _call(body: bytes, arguments: dict[str, object]) -> ParsedToolCall:
 
 
 @pytest.mark.parametrize("split", ("whole", "1B", "7B", "rand1", "rand2", "rand3"))
-@pytest.mark.parametrize(
-    ("payloads", "code", "detail"),
-    [
-        pytest.param((_frame(_UTF8_BODY),), Code.OK, None, id="valid_utf8"),
-        pytest.param((_frame(_DUP),), Code.DUPLICATE_KEY, None, id="dup_decoded_key"),
-        pytest.param((_FRAME + b" prose",), Code.TRAILING_AFTER_JSON, "trailing_after_json", id="trailing_prose"),
-        pytest.param((_frame(_BAD_ESCAPE), _frame(_BAD_ESCAPE.replace(rb"\x", rb"\'"))),
-                     Code.INVALID_ESCAPE, None, id="invalid_escape"),
-        pytest.param((_FRAME[:-1], _OPEN[:-1], _FRAME + _CLOSE[:-1], b" \n"), _ENVELOPE, "unclosed", id="unclosed"),
-        pytest.param((_CLOSE, _FRAME + _CLOSE, _OPEN + _FRAME + _CLOSE),
-                     _ENVELOPE, "unexpected_service_tag", id="unexpected_tag"),
-        pytest.param((_frame(_BODY[:-1]),), _ENVELOPE, None, id="unsafe_truncated_brace"),
-        pytest.param(tuple(map(_frame, (
-            rb'{"name":"t","arguments":{"d":{"a":1,"\u0061":2}}}',
-            rb'{"name":"t","arguments":{"d":[{"a":1,"\u0061":2}]}}', _STRING_DUP,
-        ))), Code.DUPLICATE_KEY, None, id="unsafe_nested_dup"),
-        pytest.param(tuple(map(_frame, (
-            b'{"name":"t","arguments":{"a":{"b":{}}}}',
-            b'{"name":"t","arguments":{"a":' + b"[" * 128 + b"0" + b"]" * 128 + b"}}",
-        ))), Code.DEPTH_LIMIT_EXCEEDED, None, id="depth_exceeded"),
-    ],
-)
-def test_clm05(payloads: tuple[bytes, ...], code: Code, detail: str | None, split: str) -> None:
-    config = _DEPTH if code is Code.DEPTH_LIMIT_EXCEEDED else None
+@pytest.mark.parametrize(("payloads", "expected"), [
+    pytest.param((_frame(_UTF8_BODY),), _OK, id="valid_utf8"),
+    pytest.param((_frame(_DUP),), _rejected(Code.DUPLICATE_KEY, "duplicate_key"), id="dup_decoded_key"),
+    pytest.param((_FRAME + b" prose",), _rejected(Code.TRAILING_AFTER_JSON, "trailing_after_json"), id="trailing_prose"),
+    pytest.param((_frame(_BAD_ESCAPE), _frame(_BAD_ESCAPE.replace(rb"\x", rb"\'"))),
+                 _rejected(Code.INVALID_ESCAPE, "invalid_escape"), id="invalid_escape"),
+    pytest.param((_FRAME[:-1], _OPEN[:-1], _FRAME + _CLOSE[:-1], b" \n"),
+                 _rejected(_ENVELOPE, "unclosed"), id="unclosed"),
+    pytest.param((_CLOSE, _FRAME + _CLOSE, _OPEN + _FRAME + _CLOSE),
+                 _rejected(_ENVELOPE, "unexpected_service_tag"), id="unexpected_tag"),
+    pytest.param((_frame(_BODY[:-1]),), _rejected(_ENVELOPE, "unclosed"), id="unsafe_truncated_brace"),
+    pytest.param(tuple(map(_frame, (
+        rb'{"name":"t","arguments":{"d":{"a":1,"\u0061":2}}}',
+        rb'{"name":"t","arguments":{"d":[{"a":1,"\u0061":2}]}}', _STRING_DUP,
+    ))), _rejected(Code.DUPLICATE_KEY, "duplicate_key"), id="unsafe_nested_dup"),
+    pytest.param(tuple(map(_frame, (
+        b'{"name":"t","arguments":{"a":{"b":{}}}}',
+        b'{"name":"t","arguments":{"a":' + b"[" * 128 + b"0" + b"]" * 128 + b"}}",
+    ))), _rejected(Code.DEPTH_LIMIT_EXCEEDED, "depth_limit_exceeded"), id="depth_exceeded"),
+])
+def test_clm05(payloads: tuple[bytes, ...], expected: Expected, split: str) -> None:
+    config = _DEPTH if expected[1] is Code.DEPTH_LIMIT_EXCEEDED else None
+    calls = (_call(_UTF8_BODY, _UTF8_ARGS),) if expected == _OK else ()
     for payload in payloads:
-        calls: tuple[ParsedToolCall, ...] = ()
-        if code is Code.OK:
-            expected, calls = _OK, (_call(_UTF8_BODY, _UTF8_ARGS),)
-        else:
-            body = payload[len(_OPEN):-len(_CLOSE)]
-            detail_class = parse_tool_block_v2(body, config).detail_class if detail is None else detail
-            expected = _rejected(code, detail_class)
         _check_stream(payload, _widths(len(payload), split), expected, calls, config)
 
 
-@pytest.mark.parametrize(
-    ("bodies", "code", "detail"),
-    [
-        ((b'{"name":"t","arguments":{"x":1,}}', b'{"name":"t","arguments":{x:1}}',
-          b'{"name":"t","arguments":{"x":"\x01"}}',
-          *(b'{"name":"t","arguments":{"x":' + token + b"}}" for token in (b"NaN", b"Infinity", b"1e9999"))),
-         Code.OTHER_SYNTAX, "other_syntax"),
-        ((b'{"arguments":{}}', b'{"id":"one","arguments":{}}',
-          b'{"name":"t","arguments":{},"tool":"t"}', b'{"name":"../x","arguments":{}}',
-          b'{"name":"t","arguments":{},"tool":"u"}', b"[]", b'{"name":"t","arguments":{},"id":1}'),
-         _ENVELOPE, "wrong_envelope_other"),
-    ],
-)
+@pytest.mark.parametrize(("bodies", "code", "detail"), [
+    ((b'{"name":"t","arguments":{"x":1,}}', b'{"name":"t","arguments":{x:1}}',
+      b'{"name":"t","arguments":{"x":"\x01"}}',
+      *(b'{"name":"t","arguments":{"x":' + token + b"}}" for token in (b"NaN", b"Infinity", b"1e9999"))),
+     Code.OTHER_SYNTAX, "other_syntax"),
+    ((b'{"arguments":{}}', b'{"id":"one","arguments":{}}',
+      b'{"name":"t","arguments":{},"tool":"t"}', b'{"name":"../x","arguments":{}}',
+      b'{"name":"t","arguments":{},"tool":"u"}', b"[]", b'{"name":"t","arguments":{},"id":1}'),
+     _ENVELOPE, "wrong_envelope_other"),
+])
 def test_rejected_bodies(bodies: tuple[bytes, ...], code: Code, detail: str) -> None:
     for body in bodies:
         payload = _frame(body)
         _check_stream(payload, (len(payload),), _rejected(code, detail))
+
+
+def _parse(payload: bytes, config: ToolContractV2Config | None = None) -> Expected:
+    result = parse_tool_calls_v2(payload, config=config)
+    return result.verdict, result.code, result.detail_class
+
+
+def test_direct_frame_boundaries() -> None:
+    assert accept_result(()).tool_dispatch_allowed is False
+    prefix = b'{"id":"one","name":"t","arguments":{"s":"' + b"\\" * 3 + b'"'
+    assert _parse(_frame(prefix + b' </tool_call> "}}')) == _OK
+    assert _parse(_frame(prefix)) == _rejected(_ENVELOPE, "unclosed")
+    for payload in (b"</tool_call>" + _FRAME, b"<tool_callx"):
+        assert _parse(payload) == _rejected(_ENVELOPE, "unexpected_service_tag")
+
+
+def test_name_conflict() -> None:
+    for body in (b'{"name":"t","arguments":{"name":"u"}}', b'{"name":"t","arguments":{"name":1}}'):
+        assert _parse(_frame(body)) == _rejected(_ENVELOPE, "wrong_envelope_other")
+    assert _parse(_frame(b'{"id":"one","name":"t","arguments":{"name":"t"}}')) == _OK
+    config = ToolContractV2Config(conflict_guard_enabled=False)
+    assert _parse(_frame(b'{"id":"one","name":"t","arguments":{"name":"u"}}'), config) == _OK
+
+
+def test_non_tag_scan_position() -> None:
+    s = ToolStreamV2()
+    assert s.feed(_OPEN + b"<x") == ()
+    assert s.phase is ToolStreamPhase.IN_BLOCK and s.state.scan_pos == 2
 
 
 @pytest.mark.parametrize("tail", (b"\xff", b"\xf0\x9f", "\ud800".encode("utf-8", "surrogatepass")))
@@ -187,8 +187,7 @@ def test_frame_byte_limit() -> None:
     overflow = _rejected(Code.TOOL_PAYLOAD_TOO_LARGE, "payload_too_large")
     _check_stream(exact, (cap,), _OK, (_FIRST,))
     _check_stream(exact + b" ", (cap, 1), overflow)
-    start = _OPEN + b'{"name":"t","arguments":{"s":"'
-    end = b'"}}' + _CLOSE
+    start, end = _OPEN + b'{"name":"t","arguments":{"s":"', b'"}}' + _CLOSE
     room = cap + 1 - len(start) - len(end)
     payload = start + "é".encode() * (room // 2) + b"a" * (room % 2) + end
     assert len(payload.decode()) < cap and len(payload) == cap + 1
@@ -230,8 +229,7 @@ def test_atomic_reject() -> None:
     effects = stream.feed(tail)
     result = stream.result
     assert result is not None
-    expected = _rejected(Code.DUPLICATE_KEY, parse_tool_block_v2(_DUP).detail_class)
-    _assert_result(result, expected, (), len(_FRAME) + len(tail))
+    _assert_result(result, _rejected(Code.DUPLICATE_KEY, "duplicate_key"), (), len(_FRAME) + len(tail))
     assert effects == (StreamCompletedEffect(result),)
     assert stream.finish() == () and stream.state.staged_calls == ()
     _check_stream(b" prose", (6,), _rejected(_ENVELOPE, "wrong_envelope_other"))
@@ -279,12 +277,12 @@ def test_environment(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize("size", (65_536, 8_388_608))
 def test_last_byte_decision_p95(size: int) -> None:
-    inside = 65_536 - len(_FRAME)
-    payload = b" " * (size - 65_536) + _frame(b" " * inside + _BODY)
-    prefix, last = payload[:-1], payload[-1:]
-    expected = (EmitToolCallEffect(_FIRST), StreamCompletedEffect(accept_result((_FIRST,), byte_length=size)))
+    head = _OPEN + b'{"id":"one","name":"t","arguments":{"p":"'
+    tail = b'"}}' + _CLOSE
+    padding = b"a" * (size - len(head) - len(tail))
+    prefix, last = head + padding + tail[:-1], tail[-1:]
     samples: list[float] = []
-    for _ in range(20):
+    for idx in range(20):
         stream = ToolStreamV2()
         assert stream.feed(prefix) == ()
         assert stream.phase is ToolStreamPhase.IN_BLOCK
@@ -292,5 +290,11 @@ def test_last_byte_decision_p95(size: int) -> None:
         closing = stream.feed(last)
         effects = stream.finish()
         samples.append(perf_counter() - start)
-        assert closing == () and effects == expected
+        result = stream.result
+        assert result is not None and result.ok is True
+        assert closing == () and len(effects) == 2 and result.byte_length == size
+        (call,) = result.calls
+        assert effects == (EmitToolCallEffect(call), StreamCompletedEffect(result))
+        if idx == 0:
+            assert json.loads(call.arguments_json) == {"p": padding.decode()}
     assert sorted(samples)[18] <= 0.050

@@ -1,5 +1,7 @@
 """Потоковая проверка кадра вызовов инструментов версии 2."""
 
+from __future__ import annotations
+
 import re
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
