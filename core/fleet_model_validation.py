@@ -95,15 +95,17 @@ def _model_efforts(item: Mapping[str, object], mid: str) -> list[str]:
     return efforts
 
 
+def _proof_fields_ok(proof: Mapping[str, object], method: str) -> bool:
+    version, formats = proof.get("impl_version"), proof.get("formats")
+    return (_PASSTHROUGH_PROOF_KEYS.issubset(proof)
+            and type(version) is int and version == IMPLEMENTED_METHODS.get(method)
+            and _str_list(formats) and bool(formats)
+            and all(item.startswith("image/") for item in formats))
+
+
 def _passthrough_proof_header(proof: Mapping[str, object], mid: str, method: str) -> None:
-    if not _PASSTHROUGH_PROOF_KEYS.issubset(proof):
-        raise FleetViolation("confirmed_proof_malformed", mid)
-    version, formats, verified = (
-        proof.get("impl_version"), proof.get("formats"), proof.get("verified_at")
-    )
-    if (type(version) is not int or version != IMPLEMENTED_METHODS.get(method)
-        or not _str_list(formats) or not formats
-        or any(not item.startswith("image/") for item in formats)
+    verified = proof.get("verified_at")
+    if (not _proof_fields_ok(proof, method)
         or not isinstance(verified, str) or not re.match(r"^\d{4}-\d{2}-\d{2}(?:$|T)", verified)
         or any(not isinstance(value, str) for key, value in proof.items()
                if key not in _PASSTHROUGH_PROOF_KEYS)
