@@ -8,6 +8,8 @@ import re
 import threading
 import inspect
 from abc import ABC, abstractmethod
+from contextlib import ExitStack
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
 from types import MappingProxyType
@@ -18,8 +20,9 @@ from core import delivery_methods as _delivery
 from core.adapter_hooks import AdapterHooksMixin
 from core.delivery_methods import IMPLEMENTED_METHODS as IMPLEMENTED_METHODS
 from core.office_converter import convert_office
-from core.attachment_admission import AttachmentAdmission
-from core.attachment_contract import AttachmentError, AttachmentSettings, settings_from_mapping
+from core.attachment_admission import AdmissionLease, AttachmentAdmission
+from core.attachment_contract import ERR_INLINE_DISABLED, AttachmentError, AttachmentSettings, settings_from_mapping
+from core.attachment_ingress_parser import parse_attachment_source_blocks
 from core.attachment_validation import validate_attachment_set
 from core.backend_params import validate_backend_params
 from core.effort_policy import EFFORT_LEVELS as _RANKED_EFFORT_LEVELS
@@ -41,56 +44,52 @@ StreamSink = Callable[[str, str], bool]
 PollCallback = Callable[[], bool]
 _AttachmentRequest = TypeVar("_AttachmentRequest", bound=Mapping[str, object])
 _CollectImages = Callable[[_AttachmentRequest, _AttachmentRequest, str], list[Mapping[str, str | bytes]]]
+_IngressEnv = tuple[Mapping[str, object], Mapping[str, str], Mapping[str, str]]
 
 
 def _attachment_mapping(value: object) -> Mapping[str, object]:
     return cast(Mapping[str, object], value) if isinstance(value, Mapping) else {}
 
 
-def _attachment_items(value: object) -> Sequence[object]:
-    return cast(Sequence[object], value) if isinstance(value, list) else ()
-
-
-@dataclass(frozen=True, slots=True)
-class _IngressEnv:
-    fleet: Callable[[], Mapping[str, object]]
-    environ: Mapping[str, str]
-    extensions: Mapping[str, str]
-
-
 class InlineAttachmentIngress:
-    """Владеет допуском на время проверки вложений inline-маршрута."""
+    """Владеет допуском до конца POST, вне HTTP — до конца проверки."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._settings = AttachmentSettings()
         self._admission = AttachmentAdmission(self._settings)
+        self.pending_turn = ContextVar[ExitStack | None]("pending_attachment_turn")
 
-    def _admission_for(self, settings: AttachmentSettings) -> AttachmentAdmission:
+    def _admission_for(self, settings: AttachmentSettings, local: ExitStack | None = None) -> AttachmentAdmission:
         with self._lock:
             if settings != self._settings:
                 self._admission = AttachmentAdmission(settings)
                 self._settings = settings
-            return self._admission
+            admission = self._admission
+        if local is not None and (owner := self.pending_turn.get(local)) is not None:
+            owner.enter_context(admission.acquire_lease(0, heavy=True))
+            if owner is not local:
+                self.pending_turn.set(None)
+        return admission
+
+    def acquire_pre_body_lease(self, length: int, environ: Mapping[str, str], limits: object = None) -> AdmissionLease | None:
+        gate = self._admission_for(settings_from_mapping(_attachment_mapping(limits), environ))
+        return gate.acquire_lease(length, heavy=True) if gate.is_heavy_request(length, has_attachments=False) else None
 
     def wrap_collector(
         self, fleet: Callable[[], Mapping[str, object]], environ: Mapping[str, str], extensions: Mapping[str, str],
     ) -> Callable[[_CollectImages[_AttachmentRequest]], _CollectImages[_AttachmentRequest]]:
-        env = _IngressEnv(fleet, environ, extensions)
-
         def decorate(legacy: _CollectImages[_AttachmentRequest]) -> _CollectImages[_AttachmentRequest]:
             @wraps(legacy)
             def collect(request: _AttachmentRequest, model: _AttachmentRequest, effort: str) -> list[Mapping[str, str | bytes]]:
-                admitted = self._validate(request.get("messages"), model, effort, env)
+                admitted = self._validate(request.get("messages"), model, effort, (fleet(), environ, extensions))
                 return legacy(request, model, effort) if admitted is None else admitted
             return collect
         return decorate
 
-    def _validate(
-        self, messages: object, model: Mapping[str, object], effort: str, env: _IngressEnv,
-    ) -> list[Mapping[str, str | bytes]] | None:
-        """Проверяет весь набор запроса. None оставляет прежний путь доставки."""
-        fleet = env.fleet()
+    def _validate(self, messages: object, model: Mapping[str, object], effort: str,
+                  env: _IngressEnv) -> list[Mapping[str, str | bytes]] | None:
+        fleet, environ, extensions = env
         _delivery.set_active_attachment_set(None)  # keep-alive поток не наследует прошлый запрос
         route = _attachment_mapping(model.get("images"))
         if route.get("method") != "claude-inline-image":
@@ -98,21 +97,22 @@ class InlineAttachmentIngress:
         blocks, role = _delivery.collect_inline_blocks(messages)
         if not blocks:
             return []
-        settings = settings_from_mapping(_attachment_mapping(fleet.get("image_limits")), env.environ)
-        if not (settings.enabled and settings.inline_enabled):
-            raise AttachmentError("office_converter_disabled", "Inline-доставка вложений выключена")
-        proof = _attachment_mapping(route.get("proof"))
+        settings = settings_from_mapping(_attachment_mapping(fleet.get("image_limits")), environ)
+        if not all((settings.enabled, settings.inline_enabled)):
+            raise AttachmentError(ERR_INLINE_DISABLED, "Inline-доставка вложений выключена")
+        proven = _attachment_mapping(route.get("proof")).get("efforts_proven")
         formats = _delivery.effective_formats(model, fleet)
-        if effort and effort not in _attachment_items(proof.get("efforts_proven")):
+        if effort and (not isinstance(proven, list) or effort not in proven):
             formats = frozenset()
-        admission = self._admission_for(settings)  # тело уже проверено при чтении; класс задаёт наличие блока
-        with admission.acquire_lease(0, heavy=True):
-            attachments = validate_attachment_set(blocks, settings, formats, role)
-            pptx = any(block.mime == _delivery.PPTX_MIME for block in attachments.blocks)
-            with admission.acquire_lease(0, office=pptx):
-                attachments = _delivery.coerce_claude_attachments(attachments, settings, convert_office)
-        _delivery.set_active_attachment_set(attachments)
-        return _delivery.inline_image_parts(attachments, env.extensions)
+        with ExitStack() as local:
+            admission = self._admission_for(settings, local)
+            parsed = parse_attachment_source_blocks(blocks, role)
+            attachments = validate_attachment_set(parsed, settings, formats)
+            if any(block.mime == _delivery.PPTX_MIME for block in attachments.blocks):
+                with admission.acquire_lease(0, office=True):
+                    attachments = _delivery.coerce_claude_attachments(attachments, settings, convert_office)
+            _delivery.set_active_attachment_set(attachments)
+            return _delivery.inline_image_parts(attachments, extensions)
 
 
 def attachment_rejection(
@@ -120,7 +120,7 @@ def attachment_rejection(
     reject_code: Callable[[int, str, str | int], str | int],
 ) -> tuple[int, str, str, str | int]:
     """Сохраняет тип ошибки вложения при общем отказе POST по ValueError."""
-    if isinstance(error, AttachmentError) and (status, code) == (400, "invalid_request"):
+    if isinstance(error, AttachmentError) and (status, code) in ((400, "invalid_request"), (error.http_status, error.code)):
         return error.http_status, error.code, error.message, error.code
     return status, code, message, reject_code(status, code, code if code == "model_not_found" else status)
 
