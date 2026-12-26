@@ -5,93 +5,103 @@ import math
 import os
 import stat
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
 from typing import cast
 
 from core.sq_cache_projection import CacheProjectionDelta
 from core.sq_file_lock import file_lock, open_regular
+from core.sq_mirror_fsm import (
+    FENCE_KEY,
+    OVERLAYS_KEY,
+    RESERVED_KEYS,
+    TOMBSTONES_KEY,
+    CacheApplyResult as CacheApplyResult,
+    CacheLockError as CacheLockError,
+    MirrorSnapshot,
+    Record as Record,
+    Records as Records,
+    Stamp as Stamp,
+    active_records,
+    apply_mirror_batch,
+    generation_high_water_mark,
+    is_owned_record as is_owned_record,
+    record_expiry,
+    record_stamp,
+    stamp_record,
+)
 from core.sq_types import ConfigSnapshot
 
-
-class CacheLockError(OSError):
-    """Безопасный отказ при повреждении, переполнении или небезопасном пути."""
-
-
-@dataclass(frozen=True, slots=True)
-class CacheApplyResult:
-    """Количество принятых, отклонённых и просроченных записей пакета."""
-
-    applied: int
-    rejected: int
-    pruned: int
-
-
-Record = dict[str, object]
-Records = dict[str, Record]
-Stamp = tuple[str, int, int]
-_STAMP_FIELDS = ("mirror_boot_id", "mirror_epoch", "mirror_version")
 _THREAD_LOCK = RLock()
-_SQ_REASONS = ("sliding_quarantine", "quarantine_v2")
 
 
-def _stamp(record: Mapping[str, object]) -> Stamp | None:
-    """Проверяет полное поколение; старый формат без поколения допустим."""
-    if "mirror_boot_id" not in record and "mirror_epoch" not in record:
-        return None
-    boot, epoch, version = (record.get(field) for field in _STAMP_FIELDS)
-    if not isinstance(boot, str) or not boot.strip():
-        raise CacheLockError("Некорректный mirror_boot_id")
-    if type(epoch) is not int or type(version) is not int:
-        raise CacheLockError("Некорректное поколение")
-    if epoch < 0 or version < 0:
-        raise CacheLockError("Отрицательное поколение")
-    return boot, epoch, version
-
-
-def _owned(record: Mapping[str, object]) -> bool:
-    """Recognize SQ generations and the migrated legacy quarantine projection."""
-    return _stamp(record) is not None or record.get("reason") in _SQ_REASONS
-
-
-def is_owned_record(record: Mapping[str, object]) -> bool:
-    """Expose the single SQ ownership predicate to runtime confirmation checks."""
-    return _owned(record)
-
-
-def _expiry(record: Record) -> float:
-    """Проверяет конечное время истечения записи."""
-    value = record.get("expires_at")
-    if type(value) not in (int, float):
-        raise CacheLockError("Некорректный expires_at")
-    result = float(cast("int | float", value))
-    if not math.isfinite(result) or result < 0:
-        raise CacheLockError("Некорректный expires_at")
-    return result
-
-
-def _records(value: object, tombstones: bool = False) -> Records:
-    """Проверяет структуру записей перед любым изменением файла."""
+def _records(value: object, tombstones: bool | None = False) -> Records:
+    """Validate entries, tombstones, or mixed stamped overlays."""
     if not isinstance(value, dict):
         raise CacheLockError("Ожидался JSON-объект")
     records = cast(Records, value)
     for key, record in records.items():
-        if not isinstance(key, str) or not key.strip() or key == "_tombstones":
+        if not isinstance(key, str) or not key.strip() or key in RESERVED_KEYS:
             raise CacheLockError("Некорректный ключ")
         if not isinstance(record, dict):
             raise CacheLockError("Некорректная запись")
-        stamp = _stamp(record)
-        if tombstones:
-            if stamp is None:
-                raise CacheLockError("Tombstone без поколения")
-        else:
-            _ = _expiry(record)
+        stamp = record_stamp(record)
+        if stamp is None and tombstones is not False:
+            raise CacheLockError("Tombstone без поколения")
+        if stamp is not None and tombstones is True:
+            records[key] = stamp_record(stamp)
+        if tombstones is False or (tombstones is None and "expires_at" in record):
+            _ = record_expiry(record)
             if not isinstance(record.get("reason"), str):
                 raise CacheLockError("Некорректный reason")
     return records
+
+
+def _fence_epoch(value: object) -> int:
+    if isinstance(value, dict):
+        epoch: object = value.get("epoch")
+        if type(epoch) is int and epoch >= 0:
+            return epoch
+    raise CacheLockError("Некорректный _sq_fence")
+
+
+def _decode_snapshot(raw: dict[str, object]) -> tuple[MirrorSnapshot, bool]:
+    fence = _fence_epoch(raw.pop(FENCE_KEY)) if FENCE_KEY in raw else None
+    overlays = _records(raw.pop(OVERLAYS_KEY, {}), tombstones=None)
+    tombstones = _records(raw.pop(TOMBSTONES_KEY, {}), tombstones=True)
+    owned: Records = {}
+    unowned: Records = {}
+    for key, record in _records(raw).items():
+        (owned if is_owned_record(record) else unowned)[key] = record
+    if owned.keys() & tombstones.keys():
+        raise CacheLockError("Ключ одновременно активен и удалён")
+    migrate_overlap = bool(unowned.keys() & tombstones.keys())
+    for key, record in overlays.items():
+        if key in owned or key in tombstones:
+            raise CacheLockError("Некорректное перекрытие SQ")
+        # A legacy writer can remove its quota before this mirror prunes it.
+        migrate_overlap |= key not in unowned
+        (owned if "expires_at" in record else tombstones)[key] = record
+    return MirrorSnapshot(owned, unowned, tombstones, fence), migrate_overlap
+
+
+def _encode_snapshot(snapshot: MirrorSnapshot) -> dict[str, object]:
+    """Keep legacy quotas at their original keys and store SQ overlap separately."""
+    data: dict[str, object] = dict(snapshot.unowned)
+    tombstones: Records = {}
+    overlays: Records = {}
+    for key, record in snapshot.owned.items():
+        (overlays if key in data else data)[key] = record
+    for key, record in snapshot.tombstones.items():
+        (overlays if key in snapshot.unowned else tombstones)[key] = record
+    data[TOMBSTONES_KEY] = tombstones
+    if overlays:
+        data[OVERLAYS_KEY] = overlays
+    if snapshot.fence_epoch is not None:
+        data[FENCE_KEY] = {"epoch": snapshot.fence_epoch}
+    return data
 
 
 def _pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -104,28 +114,8 @@ def _pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _allowed(delta: CacheProjectionDelta, previous: Record | None) -> bool:
-    """Сравнивает эпохи; разные загрузки одной эпохи несравнимы и отклоняются."""
-    old = _stamp(previous) if previous is not None else None
-    if old is None:
-        return True
-    if delta.epoch != old[1]:
-        return delta.epoch > old[1]
-    if delta.boot_id != old[0]:
-        return False
-    return delta.pair_version > old[2] or (
-        delta.action == "clear" and delta.pair_version == old[2]
-    )
-
-
 class LockedCacheMirror:
-    """Зеркало с ограниченным числом ключей без вытеснения защиты от воскресания.
-
-    Эпоха монотонна между загрузками. Tombstone хранится бессрочно: TTL не
-    гарантирует защиту от произвольно задержанного сообщения. При заполнении
-    max_keys новая запись отклоняется целиком, существующие ключи обслуживаются.
-    Каталог принадлежит вызывающему и не должен заменяться сторонними писателями.
-    """
+    """Persist SQ ownership and generation fences under a separate file lock."""
 
     def __init__(
         self,
@@ -182,27 +172,21 @@ class LockedCacheMirror:
             except (OSError, ValueError, OverflowError) as exc:
                 raise CacheLockError(str(exc)) from exc
 
-    def _read(self) -> tuple[Records, Records]:
+    def _read(self) -> tuple[MirrorSnapshot, bool]:
         """Читает без следования симлинкам; повреждение никогда не затирается."""
         try:
             fd = open_regular(self.cache_path, os.O_RDONLY)
         except FileNotFoundError:
-            return {}, {}
+            return MirrorSnapshot({}, {}, {}), False
         with os.fdopen(fd, "r") as stream:
             value: object = json.load(stream, object_pairs_hook=_pairs)
         if not isinstance(value, dict):
             raise CacheLockError("Корень кэша должен быть объектом")
-        raw = cast("dict[str, object]", value)
-        tombstones = _records(raw.pop("_tombstones", {}), tombstones=True)
-        entries = _records(raw)
-        if any(_owned(entries[k]) for k in entries.keys() & tombstones.keys()):
-            raise CacheLockError("Ключ одновременно активен и удалён")
-        return entries, tombstones
+        return _decode_snapshot(cast("dict[str, object]", value))
 
-    def _write(self, entries: Records, tombstones: Records) -> None:
+    def _write(self, snapshot: MirrorSnapshot) -> None:
         """Публикует полностью записанный файл 0600 атомарной заменой inode."""
-        data: dict[str, object] = dict(entries)
-        data["_tombstones"] = tombstones
+        data = _encode_snapshot(snapshot)
         temporary: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", dir=self.cache_path.parent, delete=False) as stream:
@@ -217,46 +201,6 @@ class LockedCacheMirror:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
-    @staticmethod
-    def _prune(entries: Records, tombstones: Records, now_s: float) -> int:
-        """Удаляет просроченные значения, сохраняя известные поколения."""
-        expired = [key for key, record in entries.items() if _owned(record) and _expiry(record) <= now_s]
-        for key in expired:
-            record = entries.pop(key)
-            if _stamp(record) is not None:
-                tombstones[key] = {field: record[field] for field in _STAMP_FIELDS}
-        return len(expired)
-
-    def _apply(
-        self,
-        delta: CacheProjectionDelta,
-        state: tuple[Records, Records, set[str]],
-        now_s: float,
-    ) -> bool:
-        """Применяет одно допущенное намерение в памяти под общей блокировкой."""
-        entries, tombstones, owned_keys = state
-        if delta.cache_key == "_tombstones":
-            raise CacheLockError("Зарезервированный ключ")
-        if not isinstance(delta.reason, str):
-            raise CacheLockError("Некорректный reason")
-        previous = entries.get(delta.cache_key, tombstones.get(delta.cache_key))
-        if delta.cache_key in entries and not _owned(entries[delta.cache_key]):
-            return False
-        if not _allowed(delta, previous):
-            return False
-        if previous is None and len(owned_keys) >= self.max_keys:
-            raise CacheLockError("Превышен max_keys; защита не вытесняется")
-        record: Record = dict(zip(_STAMP_FIELDS, (delta.boot_id, delta.epoch, delta.pair_version)))
-        owned_keys.add(delta.cache_key)
-        entries.pop(delta.cache_key, None)
-        tombstones.pop(delta.cache_key, None)
-        if delta.action == "set" and delta.expires_at_s > now_s:
-            record.update(expires_at=delta.expires_at_s, reason=delta.reason)
-            entries[delta.cache_key] = record
-        else:
-            tombstones[delta.cache_key] = record
-        return True
-
     def apply_deltas(
         self, deltas: tuple[CacheProjectionDelta, ...], now_s: float
     ) -> CacheApplyResult:
@@ -264,33 +208,26 @@ class LockedCacheMirror:
         if not math.isfinite(now_s):
             raise ValueError("now_s должен быть конечным")
         with self._locked():
-            entries, tombstones = self._read()
-            pruned = self._prune(entries, tombstones, now_s)
-            cleaned = [k for k in entries.keys() & tombstones.keys() if not _owned(entries[k])]
-            for key in cleaned:
-                (entries if _expiry(entries[key]) <= now_s else tombstones).pop(key, None)
-            owned_keys = set(tombstones)
-            owned_keys.update(key for key, record in entries.items() if _owned(record))
-            state = (entries, tombstones, owned_keys)
-            applied = sum(self._apply(delta, state, now_s) for delta in deltas)
-            if applied or pruned or cleaned:
-                self._write(entries, tombstones)
-            return CacheApplyResult(applied, len(deltas) - applied, pruned)
+            snapshot, migrate_overlap = self._read()
+            updated, result = apply_mirror_batch(snapshot, deltas, now_s, self.max_keys)
+            legacy_cleanup = migrate_overlap or len(updated.unowned) != len(snapshot.unowned)
+            if result.applied or result.pruned or (not deltas and legacy_cleanup):
+                self._write(updated)
+            return result
 
-    def read_active(self, now_s: float) -> dict[str, dict[str, object]]:
+    def read_active(self, now_s: float) -> Records:
         """Возвращает только активные пользовательские записи под flock."""
         if not math.isfinite(now_s):
             raise ValueError("now_s должен быть конечным")
         with self._locked():
-            entries, _ = self._read()
-            return {k: v for k, v in entries.items() if _expiry(v) > now_s}
+            snapshot, _ = self._read()
+            return active_records(snapshot, now_s)
 
     def generation_high_water_mark(self) -> int:
-        """Read the persisted epoch fence, including expired entries and tombstones."""
+        """Return the largest epoch from live records, tombstones and the fence."""
         with self._locked():
-            entries, tombstones = self._read()
-            stamps = (_stamp(record) for record in (*entries.values(), *tombstones.values()))
-            return max((stamp[1] for stamp in stamps if stamp is not None), default=0)
+            snapshot, _ = self._read()
+            return generation_high_water_mark(snapshot)
 
     def clear_key(self, cache_key: str, stamp: Stamp, now_s: float) -> bool:
         """Возвращает признак принятого удаления, включая создание tombstone."""
