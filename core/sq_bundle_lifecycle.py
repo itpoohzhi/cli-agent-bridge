@@ -111,11 +111,20 @@ def retire_bundle_for_rebind(
     """
     if current is None:
         return False, None
-    if store is not None and current.store is store and not current.worker.is_revoked:
+    worker = current.worker
+    if store is not None and current.store is store and not worker.is_revoked:
         return True, None
-    if not current.worker.try_retire_if_clean():
-        raise RuntimeError("SQ bundle storage has unacknowledged or active writes")
-    current.worker.stop(0.0)
+    if not worker.try_retire_if_clean():
+        # A clean runtime stop may already have revoked the writer.
+        with worker._lock:
+            if not (
+                worker.is_revoked
+                and worker._pending is None
+                and worker._unknown_seq is None
+                and worker._idle.is_set()
+            ):
+                raise RuntimeError("SQ bundle storage has unacknowledged or active writes")
+    worker.stop(0.0)
     return False, "unbound" if store is None else "store_replaced"
 
 
