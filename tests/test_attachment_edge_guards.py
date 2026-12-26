@@ -188,3 +188,13 @@ def test_system_text_filter_and_non_mapping_fallback() -> None:
     user = {"role": "user", "content": [cached]}
     assert extract_claude_content_blocks([system, user], environ={}) == [text, cached]
     assert extract_claude_content_blocks([system, 123, user], environ={}) is None
+
+
+def test_rejects_two_user_messages() -> None:
+    first = {"role": "user", "content": "first"}
+    second = {"role": "user", "content": "second"}
+    assert extract_claude_content_blocks([first, second]) is None
+    cached = {"type": "text", "text": "second", "cache_control": {"type": "ephemeral"}}
+    cached_second = {"role": "user", "content": [cached]}
+    assert extract_claude_content_blocks([cached_second], environ={}) == [cached]
+    assert extract_claude_content_blocks([first, cached_second], environ={}) is None
