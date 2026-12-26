@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -20,8 +20,9 @@ from core.attachment_contract import (
     AttachmentBlock, AttachmentError, AttachmentSettings, make_attachment_error, settings_from_mapping,
 )
 from core.attachment_pdf import inspect_pdf_bytes
+from core.office_proc import wrapper_target
 from core.office_sandbox import (
-    build_sandbox_profile, failed, job_env, remaining_time, supervise, verify_sandbox_self_test,
+    build_sandbox_profile, failed, job_env, remaining_time, run_bounded_command, supervise, verify_sandbox_self_test,
 )
 
 __all__ = (
@@ -36,20 +37,23 @@ _Identity = tuple[int, int]
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _BOOT_ID_CACHE: str | None = None
-_SOFFICE = Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")
-_WRAPPER_MAX_BYTES = 4096
 
 
-def _boot_id(timeout_s: float | None = None) -> str:
+def _boot_id(
+    timeout_s: float | None = None, cancel: threading.Event | None = None,
+    deadline: float | None = None, settings: AttachmentSettings | None = None,
+) -> str:
     """Числовая часть kern.boottime не зависит от часового пояса."""
     global _BOOT_ID_CACHE
     if _BOOT_ID_CACHE is not None:
         return _BOOT_ID_CACHE
-    if timeout_s is None:
-        timeout_s = settings_from_mapping(environ=os.environ).office_timeout_s
+    settings = settings or settings_from_mapping(environ=os.environ)
+    if deadline is None:
+        deadline = time.monotonic() + (settings.office_timeout_s if timeout_s is None else timeout_s)
     try:
-        value = subprocess.check_output(
-            ["/usr/sbin/sysctl", "-n", "kern.boottime"], text=True, timeout=timeout_s,
+        value = run_bounded_command(
+            ["/usr/sbin/sysctl", "-n", "kern.boottime"], deadline,
+            cancel or threading.Event(), settings.stdin_poll_slice_s,
         )
     except (OSError, subprocess.SubprocessError):
         return "unknown"
@@ -125,21 +129,13 @@ def startup_gc(
 def _resolve_office_binary(binary: str) -> str:
     """Обходит только обёртку LibreOffice, которой потребовался бы fork."""
     found = shutil.which(binary)
-    if not found:
+    if not found or not Path(found).is_file():
         return binary
-    with suppress(OSError):
-        path = Path(found).resolve(strict=True)
-        if path.name == "soffice.wrapper.sh" and _SOFFICE.is_file():
-            return str(_SOFFICE)
-        info = path.stat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size > _WRAPPER_MAX_BYTES:
-            return binary
-        with path.open("rb") as stream:
-            script = stream.read(_WRAPPER_MAX_BYTES + 1)
-        target = re.escape(os.fsencode(_SOFFICE))
-        wrapper = rb"""#!/bin/sh\s+(?:exec\s+)?(['"]?)""" + target + rb'\1\s+"\$@"\s*'
-        if re.fullmatch(wrapper, script):
-            return str(_SOFFICE)
+    with suppress(OSError, ValueError), open(found, "rb") as stream:
+        if raw := wrapper_target(stream):
+            target = os.fsdecode(raw)
+            if Path(target).is_file() and os.access(target, os.X_OK):
+                return target
     return binary
 
 
@@ -163,7 +159,7 @@ def _run_soffice(
         argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         cwd=job_dir, env=job_env(job_dir), start_new_session=True,
     )
-    supervise(proc, settings, deadline, cancel)
+    supervise(proc, settings, deadline, cancel, sandboxed=True)
     if proc.returncode != 0:
         raise failed("soffice завершился с ошибкой", f"rc={proc.returncode}")
 
@@ -183,8 +179,10 @@ def _prepare_job(
         os.mkdir("profile", mode=0o700, dir_fd=fd)
         descriptor = os.open(_INPUT_NAME, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
         with os.fdopen(descriptor, "wb") as stream:
-            remaining_time(deadline, cancel)
-            stream.write(input_bytes)
+            data = memoryview(input_bytes)
+            for offset in range(0, len(data), io.DEFAULT_BUFFER_SIZE):
+                remaining_time(deadline, cancel)
+                stream.write(data[offset:offset + io.DEFAULT_BUFFER_SIZE])
     remaining_time(deadline, cancel)
     return job_id, out_id
 
@@ -200,16 +198,18 @@ def _read_output(
     job_id, out_id = identities
     with _directory(job_dir, job_id) as job_fd, _directory("out", out_id, job_fd) as out_fd:
         fd = os.open(_OUTPUT_NAME, _FILE_FLAGS, dir_fd=out_fd)
-        try:
+        with os.fdopen(fd, "rb") as stream:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise failed("Результат конвертации не является файлом")
-            with os.fdopen(fd, "rb", closefd=False) as stream:
+            result = bytearray()
+            while len(result) <= limit:
                 remaining_time(deadline, cancel)
-                result = stream.read(limit + 1)
-        finally:
-            os.close(fd)
+                part = stream.read(min(io.DEFAULT_BUFFER_SIZE, limit + 1 - len(result)))
+                if not part:
+                    break
+                result.extend(part)
     remaining_time(deadline, cancel)
-    return result
+    return bytes(result)
 
 
 class OfficeConverter:
@@ -228,7 +228,7 @@ class OfficeConverter:
         marker = settings.office_boot_marker
         if not marker or Path(marker).name != marker or marker == "..":
             raise failed("Недопустимое имя маркера загрузки")
-        boot = _boot_id(remaining_time(deadline, cancel))
+        boot = _boot_id(None, cancel, deadline, settings)
         remaining_time(deadline, cancel)
         job_dir = Path(tempfile.mkdtemp(prefix=_JOB_PREFIX)).resolve()
         try:

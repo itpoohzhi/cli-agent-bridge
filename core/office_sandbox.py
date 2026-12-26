@@ -14,7 +14,10 @@ from pathlib import Path
 
 from core.attachment_contract import (
     ERR_CLIENT_DISCONNECTED, ERR_OFFICE_FAILED, AttachmentError, AttachmentSettings,
-    make_attachment_error,
+    make_attachment_error, settings_from_mapping,
+)
+from core.office_proc import (
+    abort_command, kill_group, leader_exited as _leader_exited, process_rows, read_stdout, reap_leader, update_tree,
 )
 
 logger = logging.getLogger(__name__)
@@ -106,157 +109,153 @@ def remaining_time(deadline: float, cancel: threading.Event) -> float:
     return remaining
 
 
-def _leader_exited(proc: subprocess.Popen[bytes]) -> bool:
-    """WNOWAIT удерживает PID лидера до последнего killpg."""
-    flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+def run_bounded_command(
+    argv: list[str], deadline: float, cancel: threading.Event, poll_slice_s: float,
+) -> str:
+    remaining_time(deadline, cancel)
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
     try:
-        return os.waitid(os.P_PID, proc.pid, flags) is not None
-    except ChildProcessError:
-        return True
+        return read_stdout(proc, lambda: remaining_time(deadline, cancel), poll_slice_s)
+    except BaseException as error:
+        abort_command(proc, poll_slice_s, error)
+        raise
 
+def _ps(argv: list[str], end: float, cancel: threading.Event | None, poll: float | None) -> str:
+    if cancel is not None:
+        interval = poll or settings_from_mapping(environ=os.environ).stdin_poll_slice_s
+        return run_bounded_command(argv, end, cancel, interval)
+    timeout = end - time.monotonic()
+    if timeout <= 0:
+        raise subprocess.TimeoutExpired(argv, 0)
+    return subprocess.check_output(argv, timeout=timeout, text=True)
 
-def _process_rows(timeout: float) -> Iterator[tuple[int, int, int, str]]:
-    table = subprocess.check_output(
-        ["/bin/ps", "-axo", "pid=,ppid=,pgid=,lstart="], timeout=timeout, text=True,
-    )
-    for line in table.splitlines():
-        parts = line.split(None, 3)
-        if len(parts) != 4 or not all(field.isdecimal() for field in parts[:3]):
-            continue
-        pid, parent, group = map(int, parts[:3])
-        if pid > 0:
-            yield pid, parent, group, parts[3].strip()
+def _process_rows(
+    timeout: float, cancel: threading.Event | None = None, poll_slice_s: float | None = None,
+) -> Iterator[tuple[int, int, int, str]]:
+    argv = ["/bin/ps", "-axo", "pid=,ppid=,pgid=,lstart="]
+    return process_rows(_ps(argv, time.monotonic() + timeout, cancel, poll_slice_s))
 
+def _snapshot(root: int, tracked: dict[int, str], timeout: float,
+              cancel: threading.Event | None = None, poll: float | None = None) -> None:
+    update_tree(root, tracked, _process_rows(timeout, cancel, poll))
 
-def _snapshot(root: int, tracked: dict[int, str], timeout: float) -> None:
-    """Сохраняет живых потомков даже после setsid и переподчинения launchd."""
-    children: dict[int, list[int]] = {}
-    live: dict[int, str] = {}
-    for pid, parent, group, identity in _process_rows(timeout):
-        if pid == root or tracked.get(pid, identity) != identity:
-            continue
-        live[pid] = identity
-        children.setdefault(root if group == root else parent, []).append(pid)
-    for pid, start in tracked.copy().items():
-        if live.get(pid) != start:
-            del tracked[pid]
-    pending = [root, *tracked]
-    while pending:
-        for pid in children.get(pending.pop(), ()):
-            if pid not in tracked:
-                tracked[pid] = live[pid]
-                pending.append(pid)
-
-
-def _cleanup_time(end: float) -> float:
-    remaining = end - time.monotonic()
-    if remaining <= 0:
-        raise failed("Превышено время завершения конвертера")
-    return remaining
-
-
-def _matches(pid: int, start: str, end: float) -> bool:
+def _matches(pid: int, start: str, end: float, cancel: threading.Event | None = None,
+             poll_slice_s: float | None = None) -> bool:
     try:
-        actual = subprocess.check_output(
-            ["/bin/ps", "-p", str(pid), "-o", "lstart="], text=True, timeout=_cleanup_time(end),
-        )
+        row = _ps(["/bin/ps", "-p", str(pid), "-o", "uid=,lstart="], end, cancel, poll_slice_s).split(None, 1)
     except subprocess.CalledProcessError as error:
         if error.returncode == 1:
             return False
         raise
-    return actual.strip() == start
+    return len(row) == 2 and row[0] == str(os.geteuid()) and row[1].strip() == start
 
 
 def _signal_tree(root: int, tracked: dict[int, str], sig: signal.Signals, end: float | None = None) -> None:
     if end is None:
-        end = time.monotonic() + AttachmentSettings().stdin_kill_grace_s
-    with suppress(ProcessLookupError, PermissionError):
-        os.killpg(root, sig)
-    for pid in tracked:
+        end = time.monotonic() + settings_from_mapping(environ=os.environ).stdin_kill_grace_s
+    kill_group(root, sig)
+    for pid, start in tracked.items():
         with suppress(ProcessLookupError, PermissionError):
-            if _matches(pid, tracked[pid], end):
+            if _matches(pid, start, end):
                 os.kill(pid, sig)
 
 
+def _signal(root: int, tracked: dict[int, str] | None, sig: signal.Signals, end: float) -> None:
+    if tracked is None:  # Seatbelt запрещает fork; PID лидера удерживается через WNOWAIT.
+        kill_group(root, sig)
+    else:
+        _signal_tree(root, tracked, sig, end)
+
+
 def _terminate(
-    proc: subprocess.Popen[bytes], settings: AttachmentSettings, tracked: dict[int, str], end: float,
+    proc: subprocess.Popen[bytes], settings: AttachmentSettings, tracked: dict[int, str] | None, term_end: float,
 ) -> None:
-    """Снимок перед TERM и перед KILL, в том числе после смерти лидера."""
-    timeout = max(settings.stdin_kill_grace_s, settings.stdin_poll_slice_s)
-    _snapshot(proc.pid, tracked, min(timeout, _cleanup_time(end)))
-    if _leader_exited(proc) and not tracked:
+    if term_end <= time.monotonic() or (_leader_exited(proc) and not tracked):
         return
-    _signal_tree(proc.pid, tracked, signal.SIGTERM, end)
-    # Оставляем последний интервал опроса на KILL и сбор процессов.
-    term_end = end - settings.stdin_poll_slice_s
+    _signal(proc.pid, tracked, signal.SIGTERM, term_end)
     while tracked or not _leader_exited(proc):
         remaining = term_end - time.monotonic()
         if remaining <= 0:
             break
         time.sleep(min(settings.stdin_poll_slice_s, remaining))
         remaining = term_end - time.monotonic()
-        if remaining > 0:
-            _snapshot(proc.pid, tracked, min(timeout, remaining))
+        if tracked is not None and remaining > 0:
+            _snapshot(proc.pid, tracked, remaining)
 
 
-def _wait_gone(tracked: dict[int, str], settings: AttachmentSettings, end: float | None = None) -> None:
-    if end is None:
-        end = time.monotonic() + settings.stdin_kill_grace_s
+def _wait_gone(tracked: dict[int, str], settings: AttachmentSettings, end: float) -> None:
     while tracked:
         for pid, start in tracked.copy().items():
             if not _matches(pid, start, end):
                 del tracked[pid]
-                continue
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                del tracked[pid]
-            except PermissionError:
-                continue
         if tracked:
-            time.sleep(min(settings.stdin_poll_slice_s, _cleanup_time(end)))
+            time.sleep(min(settings.stdin_poll_slice_s, max(0.0, end - time.monotonic())))
+
+
+def _cleanup_error(phase: str, err: Exception) -> AttachmentError:
+    return failed("Сбой очистки Office", f"office_cleanup_failed:phase={phase}:error={type(err).__name__}")
 
 
 def _stop_group(
-    proc: subprocess.Popen[bytes], settings: AttachmentSettings, tracked: dict[int, str],
+    proc: subprocess.Popen[bytes], settings: AttachmentSettings, tracked: dict[int, str] | None,
+    primary: BaseException | None = None,
 ) -> None:
-    """Держит PID лидера до последнего сигнала и проверяет уход потомков."""
     end = time.monotonic() + settings.stdin_kill_grace_s
+    kill_reserve = settings.stdin_kill_grace_s / 2.0
+    term_end = end - kill_reserve
+    phase = "snapshot"
     try:
-        _terminate(proc, settings, tracked, end)
+        remaining = term_end - time.monotonic()
+        if tracked is not None and remaining > 0:
+            _snapshot(proc.pid, tracked, remaining)
+        phase = "term"
+        _terminate(proc, settings, tracked, term_end)
+    except subprocess.TimeoutExpired as err:
+        if primary is not None and phase == "snapshot":
+            primary.add_note(f"office_cleanup_escalated:phase={phase}:error={type(err).__name__}")
+    except Exception as err:
+        raise _cleanup_error(phase, err) from err
     finally:
         try:
-            _signal_tree(proc.pid, tracked, signal.SIGKILL, end)
+            phase = "kill"
+            _signal(proc.pid, tracked, signal.SIGKILL, end)
+        except Exception as err:
+            raise _cleanup_error(phase, err) from err
         finally:
-            proc.wait(timeout=max(0.0, end - time.monotonic()))
-            _wait_gone(tracked, settings, end)
+            phase = "wait"
+            try:
+                reap_leader(proc, end - time.monotonic(), kill_reserve)
+                phase = "wait_gone"
+                if tracked is not None:
+                    _wait_gone(tracked, settings, end)
+            except Exception as err:
+                raise _cleanup_error(phase, err) from err
 
 
 def supervise(
     proc: subprocess.Popen[bytes], settings: AttachmentSettings,
-    deadline: float, cancel: threading.Event,
+    deadline: float, cancel: threading.Event, sandboxed: bool = False,
 ) -> None:
-    tracked: dict[int, str] = {}
+    tracked: dict[int, str] | None = None if sandboxed else {}
     primary: BaseException | None = None
     try:
-        try:
-            remaining_time(deadline, cancel)
-            while not _leader_exited(proc):
-                _snapshot(proc.pid, tracked, remaining_time(deadline, cancel))
-                cancel.wait(min(settings.stdin_poll_slice_s, remaining_time(deadline, cancel)))
-            remaining_time(deadline, cancel)
-        except subprocess.TimeoutExpired as error:
-            raise failed("Превышено время конвертации", "timeout") from error
+        remaining_time(deadline, cancel)
+        while not _leader_exited(proc):
+            if tracked is not None:
+                _snapshot(proc.pid, tracked, remaining_time(deadline, cancel), cancel, settings.stdin_poll_slice_s)
+            cancel.wait(min(settings.stdin_poll_slice_s, remaining_time(deadline, cancel)))
+        remaining_time(deadline, cancel)
     except BaseException as error:
         primary = error
         raise
     finally:
         try:
-            _stop_group(proc, settings, tracked)
-        except BaseException as cleanup_err:
+            _stop_group(proc, settings, tracked, primary)
+        except Exception as cleanup_err:
+            failure = cleanup_err if isinstance(cleanup_err, AttachmentError) else _cleanup_error("wait", cleanup_err)
             if primary is None:
-                raise
-            note = f"office_cleanup_failed:{type(cleanup_err).__name__}"
+                raise failure
+            note = failure.detail
             logger.warning("%s", note)
             primary.add_note(note)
     remaining_time(deadline, cancel)
@@ -286,7 +285,10 @@ def verify_sandbox_self_test(
             )
             assert proc.stdout is not None
             with proc.stdout:
-                supervise(proc, settings, deadline, cancel)
+                if proc.args != argv:
+                    supervise(proc, settings, deadline, cancel)
+                    raise failed("sandbox self-test failed", "unexpected command")
+                supervise(proc, settings, deadline, cancel, sandboxed=True)
                 os.set_blocking(proc.stdout.fileno(), False)
                 if proc.returncode or proc.stdout.read(len(_PROBE_OK) + 1) != _PROBE_OK:
                     raise failed("sandbox self-test failed", f"rc={proc.returncode}")
