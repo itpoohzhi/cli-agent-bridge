@@ -18,7 +18,7 @@ from core.stdio_resident.claude_thinking_rewriter import maybe_wire_thinking_off
 from core.stdio_resident.disconnect_guard import check_cancel_event
 from core.stdio_resident.mcp_capture_server import McpLoopbackServer, TurnMcpSessionSpec, TurnWireSessionScope
 from core.stdio_resident.mcp_tool_capture import McpToolCaptureSession
-from core.stdio_resident.process_io import TIMEOUT
+from core.stdio_resident.process_io import TIMEOUT, poisoned_kill_grace_s, write_turn_input
 from core.stdio_resident.protocol_driver import DecodedChunk
 from core.stdio_resident.resident_poll_slice import PollSliceOptions, assert_child_alive, read_next_with_poll_slice, resolve_keepalive_interval_s
 from core.stdio_resident.runtime_types import PreDispatchResidentError, ResidentCancelledError, ResidentStreamError, TurnTimeoutError
@@ -97,13 +97,13 @@ def _send_turn_input(driver: Any, handle: Any, prompt: str, turn_context: dict[s
         raise TurnBindingError("missing_or_stale_turn_binding")
     if (lease := turn_context.get("_exec_lease")) is not None:
         svc = turn_context.get("_exec_service")
-        if svc is None or not svc.revalidate_lease(lease):
-            raise PreDispatchResidentError("exec_profile_forbidden", 403)
-        if lease.phase == "AUTHORIZED" and not lease.mark_possible_effect():
-            raise PreDispatchResidentError("exec_lease_revoked", 403)
-        elif lease.phase != "POSSIBLE_EFFECT":
-            raise PreDispatchResidentError("exec_lease_revoked", 403)
-    handle.write(driver.encode_turn(prompt, turn_context))
+        _fail_if(svc is None or not svc.revalidate_lease(lease), PreDispatchResidentError("exec_profile_forbidden", 403))
+        _fail_if(lease.phase == "AUTHORIZED" and not lease.mark_possible_effect(), PreDispatchResidentError("exec_lease_revoked", 403))
+        _fail_if(lease.phase != "POSSIBLE_EFFECT", PreDispatchResidentError("exec_lease_revoked", 403))
+    _ = turn_context.pop("cli_argv", None)
+    if cli_argv := getattr(handle, "cli_argv", None):
+        turn_context["cli_argv"] = cli_argv
+    write_turn_input(handle, driver.encode_turn(prompt, turn_context), turn_context.get("cancel_event"))
 def _decode_tagged_line(driver: Any, handle: Any, tagged: Any, turn_ctx: dict[str, Any], timeout_s: float = 10.0) -> tuple[DecodedChunk | None, bool, bool]:
     chunk: DecodedChunk | None = None
     is_term = False
@@ -156,7 +156,7 @@ def _build_turn_mcp_context(envelope: Any, ctx: Mapping[str, Any]) -> tuple[McpL
 def _unbind_persistent_mcp(handle: Any, seq: int, wait_s: float, registry: Any = None) -> None:
     reg = registry if registry is not None else default_slot_mcp_registry()
     if not reg.unbind_turn(handle, seq, drain_timeout_s=wait_s) and callable(term := getattr(handle, "terminate_gracefully", None)):
-        _ = term(grace_s=0.1)
+        _ = term(grace_s=poisoned_kill_grace_s())
 def _resolve_cancel_payload(driver: Any, turn_ctx: Mapping[str, object]) -> bytes | None:
     scope = TurnWireSessionScope.current()
     lease = raw if isinstance(raw := turn_ctx.get("_turn_lease_token"), str) else None

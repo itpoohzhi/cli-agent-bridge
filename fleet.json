@@ -512,8 +512,24 @@
     "max_total_image_bytes": 20971520,
     "max_body_bytes": 67108864,
     "types": [
+      "image/png",
+      "image/jpeg",
+      "image/gif",
+      "image/webp"
+    ],
+    "required_proof_types": [
       "image/png"
-    ]
+    ],
+    "max_documents": 4,
+    "max_document_bytes": 20971520,
+    "max_total_attachment_bytes": 41943040,
+    "max_pdf_pages": 100,
+    "office_timeout_s": 30.0,
+    "history_window_turns": 1,
+    "history_max_bytes": 20971520,
+    "heavy_max_inflight": 2,
+    "office_max_inflight": 1,
+    "max_total_slots": 4
   },
   "admission": {
     "max_http_connections": 128,
@@ -677,6 +693,11 @@
       "owned_by": "claude-p-bridge",
       "max_concurrent": 20,
       "wrapper": "claude --print --input-format stream-json --output-format stream-json --verbose",
+      "technical_ref": {
+        "version": "2.1.358",
+        "binary_sha256": "82c0947e258f28cc8531d6d37fb367f06f2731c9bc06368a54038250c34b8d89",
+        "binary_path": "~/.local/bin/claude"
+      },
       "quota_group": "anthropic-claude",
       "params": {
         "effort_field": "none",
@@ -2026,8 +2047,31 @@
       "default_effort": "high",
       "context_window": 1000000,
       "max_tokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "claude-inline-image",
+        "proof": {
+          "method": "claude-inline-image",
+          "impl_version": 1,
+          "binary_sha256": "82c0947e258f28cc8531d6d37fb367f06f2731c9bc06368a54038250c34b8d89",
+          "formats": [
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp"
+          ],
+          "efforts_proven": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "verified_at": "2026-12-26"
+        }
       },
       "routing": {
         "algorithm": "weighted-sha256-v1",
@@ -2053,7 +2097,8 @@
             "priority": 10,
             "max_tokens": 128000,
             "input": [
-              "text"
+              "text",
+              "image"
             ]
           }
         ]
@@ -2071,8 +2116,31 @@
       "default_effort": "high",
       "context_window": 1000000,
       "max_tokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "claude-inline-image",
+        "proof": {
+          "method": "claude-inline-image",
+          "impl_version": 1,
+          "binary_sha256": "82c0947e258f28cc8531d6d37fb367f06f2731c9bc06368a54038250c34b8d89",
+          "formats": [
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp"
+          ],
+          "efforts_proven": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "verified_at": "2026-12-26"
+        }
       }
     },
     {
@@ -2088,8 +2156,32 @@
       "default_effort": "high",
       "context_window": 1000000,
       "max_tokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "claude-inline-image",
+        "proof": {
+          "method": "claude-inline-image",
+          "impl_version": 1,
+          "binary_sha256": "82c0947e258f28cc8531d6d37fb367f06f2731c9bc06368a54038250c34b8d89",
+          "formats": [
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp"
+          ],
+          "efforts_proven": [
+            "low",
+            "medium",
+            "high",
+            "max"
+          ],
+          "verified_at": "2026-12-26"
+        }
       },
       "routing": {
         "algorithm": "weighted-sha256-v1",
@@ -2115,7 +2207,8 @@
             "priority": 10,
             "max_tokens": 128000,
             "input": [
-              "text"
+              "text",
+              "image"
             ]
           }
         ]
@@ -2134,8 +2227,32 @@
       "default_effort": "high",
       "context_window": 1000000,
       "max_tokens": 128000,
+      "input": [
+        "text",
+        "image"
+      ],
       "images": {
-        "status": "unverified"
+        "cli_registry": "explicit_supported",
+        "status": "confirmed",
+        "method": "claude-inline-image",
+        "proof": {
+          "method": "claude-inline-image",
+          "impl_version": 1,
+          "binary_sha256": "82c0947e258f28cc8531d6d37fb367f06f2731c9bc06368a54038250c34b8d89",
+          "formats": [
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp"
+          ],
+          "efforts_proven": [
+            "low",
+            "medium",
+            "high",
+            "max"
+          ],
+          "verified_at": "2026-12-26"
+        }
       }
     },
     {

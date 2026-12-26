@@ -5,9 +5,13 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from types import MappingProxyType
 from typing import NotRequired, TypedDict, TypeGuard, cast
 
+from core.delivery_methods import (
+    FLAT_PROOF_METHODS as _FLAT_PROOF_METHODS,
+    IMPLEMENTED_METHODS as IMPLEMENTED_METHODS,
+    RESIDENT_INLINE_METHODS as _RESIDENT_INLINE_METHODS,
+)
 from core.effort_policy import EFFORT_LEVELS as _RANKED_EFFORT_LEVELS
 from core.routing_contract import FleetViolation
 from core.routing_schema import RoutingDocument, validate_model_routing
@@ -19,10 +23,6 @@ FLEET_MODEL_KEYS = frozenset({
 })
 EFFORT_LEVELS = ("off", *_RANKED_EFFORT_LEVELS)
 IMAGE_STATUSES = ("unsupported", "unverified", "probe", "confirmed")
-IMPLEMENTED_METHODS = MappingProxyType(
-    {"workspace-read": 1, "passthrough-image-url": 1, "msp-inline-image": 1, "codex-inline-image": 1}
-)
-_FLAT_PROOF_METHODS = ("passthrough-image-url", "msp-inline-image", "codex-inline-image")
 _PROOF_KEYS = frozenset({
     "droid_version", "droid_binary_sha256", "method", "impl_version", "formats",
 })
@@ -95,19 +95,21 @@ def _model_efforts(item: Mapping[str, object], mid: str) -> list[str]:
     return efforts
 
 
+def _proof_fields_ok(proof: Mapping[str, object], method: str) -> bool:
+    version, formats = proof.get("impl_version"), proof.get("formats")
+    return (_PASSTHROUGH_PROOF_KEYS.issubset(proof)
+            and type(version) is int and version == IMPLEMENTED_METHODS.get(method)
+            and _str_list(formats) and bool(formats)
+            and all(item.startswith("image/") for item in formats))
+
+
 def _passthrough_proof_header(proof: Mapping[str, object], mid: str, method: str) -> None:
-    if not _PASSTHROUGH_PROOF_KEYS.issubset(proof):
-        raise FleetViolation("confirmed_proof_malformed", mid)
-    version, formats, verified = (
-        proof.get("impl_version"), proof.get("formats"), proof.get("verified_at")
-    )
-    if (type(version) is not int or version != IMPLEMENTED_METHODS.get(method)
-        or not _str_list(formats) or not formats
-        or any(not item.startswith("image/") for item in formats)
+    verified = proof.get("verified_at")
+    if (not _proof_fields_ok(proof, method)
         or not isinstance(verified, str) or not re.match(r"^\d{4}-\d{2}-\d{2}(?:$|T)", verified)
         or any(not isinstance(value, str) for key, value in proof.items()
                if key not in _PASSTHROUGH_PROOF_KEYS)
-        or (method in ("msp-inline-image", "codex-inline-image")
+        or (method in _RESIDENT_INLINE_METHODS
             and not _SHA256_HEX.fullmatch(str(proof.get("binary_sha256"))))):
         raise FleetViolation("confirmed_proof_malformed", mid)
     try:

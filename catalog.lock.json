@@ -1,13 +1,13 @@
 {
-  "compiled_at": "2026-12-26T07:34:15+0300",
+  "compiled_at": "2026-12-26T18:44:22+0300",
   "compiler_version": 1,
-  "fleet_sha256": "f0f855bb47320c9f7b2d03e3a3d6db0b75d9cbeffa4bfdb4ca5bccd709a6d3ff",
+  "fleet_sha256": "aac453b19569266617ec011410b332091df7f41bef047ac4ad2df3cf1f968891",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
-      "_fleet.yaml": "dbbaf5ac67149c96eef7a5909a4adeaf08ab217e5428f4d15b0a5498267a484e",
+      "_fleet.yaml": "29bd8a215363a6ee262e525232dd8f217f5f60baa67aeba8499b0ad414d3b2d9",
       "agy.yaml": "78f9e56c6525883d7f29abb29b9bc42b44113bd4b0226e67e7c41fc79d11b993",
-      "claude-p.yaml": "8a4e4ecc9354d8a1da5e9c0bf0e09e5da7ae29d6df43cbdb34a0749648b2aad0",
+      "claude-p.yaml": "01db036c35bdce837230468607586cc79380e1844c0d6a8bcd5b9361c5ceb2bf",
       "cloudru.yaml": "81fc64c0f71362d4ccb08a453e59e8b9ebe0d5880226958e2b936f7e85ec6ab5",
       "codex.yaml": "020a0fdab1a6fc2e033e175bdd06a0b477a42efbfca6e4b62f5062b2e6e12afc",
       "dashscope-intl-k2.yaml": "ca41f670761df17cda3bb91c6b1f37630f02323c1c8f8b7f2ec4e00098559203",
@@ -39,7 +39,7 @@
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "fcce7ce6d0d95d849e2072289f461217c89558eba244f707ae2710c1fcf51388"
+    "manifests_sha256": "e0176d2c5df56a78e5c615403b5f7a84e8d01c33ab97278db16a2c0a232a5a5e"
   },
   "models": {
     "beam-free": {

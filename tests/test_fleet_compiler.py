@@ -151,7 +151,7 @@ def test_fleet_json_schema_keys_not_extended() -> None:
             assert inputs == (
                 ["text", "image", "tools"] if model["backend"] == "agy" else ["text", "image"]
             )
-            assert model["images"].get("method") == {"muse": "msp-inline-image", "codex": "codex-inline-image"}.get(model["backend"], "passthrough-image-url")
+            assert model["images"].get("method") == {"muse": "msp-inline-image", "codex": "codex-inline-image", "claude-p": "claude-inline-image"}.get(model["backend"], "passthrough-image-url")
             assert isinstance(model["images"].get("proof"), dict)
         else:
             if model["backend"] == "agy":
@@ -198,8 +198,8 @@ def test_compile_is_byte_deterministic() -> None:
     assert fc.canonical_json(first.sidecar) == fc.canonical_json(second.sidecar)
     standard = (json.dumps(first.fleet, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     assert render_fleet_json(first.fleet) == standard
-    assert len(standard.splitlines()) <= 3645  # После PR #398 (origin/dev 5223bebb).
-    assert len(render_fleet_json(first.sidecar).splitlines()) <= 1696  # 1696 после nanogpt (+3 модели, 2026-12-24); 1643 после opencode-go/glm-5.3 (2026-12-23).
+    assert len(standard.splitlines()) <= 3730  # После claude-inline-image/image_limits и opencode-go-breakglass.
+    assert len(render_fleet_json(first.sidecar).splitlines()) <= 1762  # После gpt-6.2-sol и opencode-go-breakglass.
 
 
 def test_input_order_does_not_change_output() -> None:

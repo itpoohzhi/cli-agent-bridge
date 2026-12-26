@@ -7,12 +7,17 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack
+from contextvars import ContextVar
 from typing import Any, cast
 from urllib.parse import urlparse
 
 from core import exec_profile_http
+from core.attachment_admission import AdmissionLease
+from core.attachment_contract import AttachmentError
 from core.http_post_context import PostHandler, PostHost, PostRequestContext
 from core.message_history_sanitizer import sanitize_request_payload
 from core.p12_hub_cancel_seam import strip_http_message_turn_mode
@@ -139,22 +144,34 @@ def _content_length(context: PostRequestContext) -> int | None:
     return int(values[0])
 
 
+def _bind_attachment_lease(context: PostRequestContext, pending: ContextVar[ExitStack | None], lease: AdmissionLease | None) -> None:
+    """Общий release_body закрывает допуск даже при отказе до dispatch_route."""
+    scope = ExitStack()
+    scope.callback(context.release_body)
+    setattr(context, "release_body", scope.close)
+    if lease is not None:
+        scope.callback(lease.release)
+    token = pending.set(scope if lease is None else None)  # None — heavy уже занят этим POST.
+    scope.callback(pending.reset, token)
+
+
 def _admit_body(context: PostRequestContext) -> bool:
     length = _content_length(context)
     if length is None:
         return False
-    # (2) длина тела: 413 до чтения.
-    limit = int((context.host.FLEET.get("image_limits") or {}).get("max_body_bytes") or 0)
-    if length > limit:
-        context.handler._reject(
-            413, "payload_too_large", "request body exceeds the bridge limit",
-        )
+    limits = context.host.FLEET.get("image_limits") or {}
+    if length > int(limits.get("max_body_bytes") or 0):
+        context.handler._reject(413, "payload_too_large", "request body exceeds the bridge limit")
         return False
-    # (3) admission: резерв байт по заявленному Content-Length до чтения тела.
+    if (ingress := getattr(context.host, "_inline_attachments", None)) is not None:
+        try:
+            lease = ingress.acquire_pre_body_lease(length, os.environ, limits)
+        except AttachmentError as error:
+            context.handler._reject(error.http_status, error.code, error.message)
+            return False
+        _bind_attachment_lease(context, ingress.pending_turn, lease)
     if not context.reserve_body(length):
-        context.handler._reject(
-            503, "overloaded", "bridge overloaded: body budget exhausted",
-        )
+        context.handler._reject(503, "overloaded", "bridge overloaded: body budget exhausted")
         return False
     return True
 
@@ -273,18 +290,11 @@ def _read_request(context: PostRequestContext) -> bool:
 
 
 def read_post_request(context: PostRequestContext) -> bool:
-    """Читает принятый POST; успешный dispatch затем освобождает body budget.
-
-    False означает завершённый HTTP-ответ, включая успешную отмену хода.
-    Исключение чтения/телеметрии тоже не оставляет резерв ingress.
-    """
-    if not _admit_body(context):
-        return False
+    """Передаёт резервы dispatch только при успехе, иначе освобождает их сам."""
+    accepted = False
     try:
-        accepted = _read_request(context)
-    except BaseException:
-        context.release_body()
-        raise
-    if not accepted:
-        context.release_body()
-    return accepted
+        accepted = _admit_body(context) and _read_request(context)
+        return accepted
+    finally:
+        if not accepted:
+            context.release_body()

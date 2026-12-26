@@ -3,6 +3,7 @@
 BRIDGE_MULTIMODAL_CHARS_PER_TOKEN and BRIDGE_MULTIMODAL_IMAGE_TOKENS
 configure estimation per call. Explicit options take precedence over the environment.
 No image source is fetched or passed through text tokenization.
+Validated attachment sets are costed from their own estimates, never from bytes.
 """
 
 from __future__ import annotations
@@ -14,6 +15,8 @@ import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TypedDict, Unpack, cast
+
+from core.attachment_contract import AttachmentSet, AttachmentSettings
 
 OMITTED_IMAGE_PLACEHOLDER = "[image omitted during compaction]"
 SANITIZED_IMAGE_URL = "https://example.invalid/assets/synthetic-chart.png"
@@ -142,6 +145,44 @@ def estimate_multimodal_input(
     return MultimodalInputEstimate(
         images, characters, text_tokens, image_tokens, text_tokens + image_tokens
     )
+
+
+def estimate_attachment_set_tokens(
+    attachment_set: AttachmentSet, settings: AttachmentSettings
+) -> int:
+    """Sum validated block estimates and marker text; bytes are never tokenized.
+
+    Block estimates were already computed under settings during validation.
+    """
+    chars_per_token = max(settings.marker_chars_per_token, 1)
+    blocks = sum(block.token_estimate for block in attachment_set.blocks)
+    markers = sum(
+        math.ceil(len(marker.text) / chars_per_token) for marker in attachment_set.markers
+    )
+    return blocks + markers
+
+
+@dataclass(frozen=True, slots=True)
+class AttachmentCapabilityFields:
+    image_tokens: int
+    document_tokens: int | None
+
+    def as_dict(self) -> dict[str, int]:
+        """Omit the document estimate when the passport has no page ceiling."""
+        fields = {"image_tokens": self.image_tokens}
+        if self.document_tokens is not None:
+            fields["document_tokens"] = self.document_tokens
+        return fields
+
+
+def attachment_capability_fields(settings: AttachmentSettings) -> AttachmentCapabilityFields:
+    """Estimate per-attachment costs at the configured modality limits."""
+    pages = settings.max_pdf_pages
+    document_tokens = (
+        settings.pdf_base_tokens + settings.pdf_tokens_per_page * pages
+        if pages > 0 else None
+    )
+    return AttachmentCapabilityFields(settings.image_tokens_max, document_tokens)
 
 
 def _copy_payload(value: object, strip_images: bool) -> object:

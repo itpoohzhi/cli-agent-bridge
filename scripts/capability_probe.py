@@ -37,6 +37,7 @@ import contextlib
 import fcntl
 import functools
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -63,7 +64,7 @@ from typing import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
+if __name__ == "__main__" or str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from core import discovery as _discovery  # noqa: E402
@@ -1127,17 +1128,14 @@ def probe_cli(
     picked = _select_core_manifest(loaded.manifests, model_id, provider_id)
     manifest, problem = picked.manifest, picked.problem
     if manifest is None:
-        print("USAGE: %s (model=%s)" % (problem, model_id), file=sys.stderr)
+        sys.stderr.write("USAGE: %s (model=%s)\n" % (problem, model_id))
         return EXIT_USAGE
     if not manifest.probe.enabled:
-        print(
-            "USAGE: probe_disabled (provider=%s)" % manifest.provider_id,
-            file=sys.stderr,
-        )
+        sys.stderr.write("USAGE: probe_disabled (provider=%s)\n" % manifest.provider_id)
         return EXIT_USAGE
     api_key = resolve_api_key(source)
     if not api_key:
-        print("USAGE: bridge key not found (BRIDGE_KEY/HUB_API_KEY)", file=sys.stderr)
+        sys.stderr.write("USAGE: bridge key not found (BRIDGE_KEY/HUB_API_KEY)\n")
         return EXIT_USAGE
     try:
         result = run_probe(
@@ -1152,7 +1150,7 @@ def probe_cli(
             state_dir=state_dir,
         )
     except ProbeBusy as exc:
-        print(mask_secret("INCONCLUSIVE: probe busy (%s)" % exc, api_key), file=stream)
+        stream.write(mask_secret("INCONCLUSIVE: probe busy (%s)" % exc, api_key) + "\n")
         return EXIT_INCONCLUSIVE
     summary = {
         "verdict": result.verdict,
@@ -1169,14 +1167,13 @@ def probe_cli(
         },
     }
     if as_json:
-        print(
+        stream.write(
             mask_secret(
                 json.dumps(summary, ensure_ascii=False, sort_keys=True), api_key
-            ),
-            file=stream,
+            ) + "\n"
         )
     else:
-        print(
+        stream.write(
             mask_secret(
                 "%s model=%s provider=%s efforts=%s receipt=%s"
                 % (
@@ -1187,28 +1184,23 @@ def probe_cli(
                     result.receipt_path,
                 ),
                 api_key,
-            ),
-            file=stream,
+            ) + "\n"
         )
     if promote and result.verdict == VERDICT_CONFIRMED:
         request = PromoteRequest.from_probe(result, manifest.provider_id, model_id)
         target = state_dir or resolve_state_dir(source)
         failure = promote_confirmed(request, target, providers_dir=providers_dir, env=source)
         if failure:
-            print("FAIL: promote_failed (%s)" % failure, file=sys.stderr)
+            sys.stderr.write("FAIL: promote_failed (%s)\n" % failure)
             return EXIT_FAILED
     return result.exit_code
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Capability probe P1..P5 for one model"
-    )
+    parser = argparse.ArgumentParser(description="Capability probe P1..P5, or --attachments --help for P6/P7")
     parser.add_argument("--model", required=True)
     parser.add_argument("--provider", default=None)
-    parser.add_argument(
-        "--hub-url", default=os.environ.get("HUB_BRIDGE_URL", DEFAULT_HUB_URL)
-    )
+    parser.add_argument("--hub-url", default=os.environ.get("HUB_BRIDGE_URL", DEFAULT_HUB_URL))
     parser.add_argument("--providers-dir", type=Path, default=None)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--json", dest="as_json", action="store_true")
@@ -1216,7 +1208,10 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
+    if "--attachments" in (options := sys.argv[1:] if argv is None else argv):
+        probe_attachments = importlib.import_module("scripts.attachment_capability_probe").main
+        return probe_attachments([arg for arg in options if arg != "--attachments"])
     try:
         args = build_parser().parse_args(list(argv) if argv is not None else None)
     except SystemExit as exc:

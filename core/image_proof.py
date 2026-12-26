@@ -7,10 +7,13 @@ import re
 from collections.abc import Callable, Mapping
 from typing import cast
 
-from core.fleet_model_validation import IMPLEMENTED_METHODS
+from core.delivery_methods import (
+    IMPLEMENTED_METHODS as IMPLEMENTED_METHODS,
+    INLINE_IMAGE_METHODS as INLINE_IMAGE_METHODS,
+    RESIDENT_INLINE_METHODS,
+)
 
-INLINE_IMAGE_METHODS = frozenset({"passthrough-image-url", "msp-inline-image", "codex-inline-image"})
-_RESIDENT_INLINE_METHODS = frozenset({"msp-inline-image", "codex-inline-image"})
+_RESIDENT_INLINE_METHODS = RESIDENT_INLINE_METHODS
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _Hasher = Callable[[str], str]
 
@@ -35,8 +38,9 @@ def _effort_ok(proof: Mapping[str, object], effort: str) -> bool:
 
 def _formats_cover(proof: Mapping[str, object], fleet: Mapping[str, object]) -> bool:
     formats = _items(proof.get("formats"))
-    types = _items(_mapping(fleet.get("image_limits")).get("types"))
-    return all(kind in formats for kind in types)
+    limits = _mapping(fleet.get("image_limits"))
+    required = _items(limits.get("required_proof_types")) or _items(limits.get("types"))
+    return all(kind in formats for kind in required)
 
 
 def _passthrough_reason(proof: Mapping[str, object], effort: str) -> str:
@@ -117,7 +121,7 @@ def image_proof_reason(
 ) -> str:
     """Применимость proof (класс II) -> пустая строка (ок) или причина деградации.
 
-    Ветки: passthrough-image-url, msp-inline-image и прежняя (workspace-read и прочие).
+    Ветки: passthrough-image-url, резидентные inline-методы и прежняя (workspace-read и прочие).
     Ошибка чтения бинаря — тоже несовпадение.
     """
     raw = _mapping(model.get("images")).get("proof")

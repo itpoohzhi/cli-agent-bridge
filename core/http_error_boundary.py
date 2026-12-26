@@ -9,6 +9,7 @@ import traceback
 from collections.abc import Mapping
 from typing import Any
 
+from core.attachment_contract import AttachmentError
 from core.log_redaction import redact_log_text
 from core.request_id import current_request_id
 from core.runtime_env import positive_int
@@ -86,6 +87,9 @@ def handle_post_exception(handler: Any, host: Any, exc: Exception) -> None:
     """Маршрутизирует SQ -> 503, TransportControlError -> 400, прочие ValueError -> 500."""
     if is_sq_boundary_error(exc):
         _ = handle_sq_http_error(handler, exc)
+        return
+    if isinstance(exc, AttachmentError):
+        handler._reject(exc.http_status, exc.code, exc.message)
         return
     if isinstance(exc, TransportControlError):
         handler._reject(400, "invalid_request", "invalid transport controls")

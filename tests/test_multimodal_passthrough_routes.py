@@ -210,7 +210,6 @@ def test_catalog_modalities(
     backend_enabled: bool, inputs: list[str], expected: list[str],
 ) -> None:
     """AC2: GET models advertises enabled multimodal reserves only."""
-
     model = {"input": ["text"], "routing": {"enabled": routing_enabled, "routes": [
         {"route_id": "r", "backend": "r", "weight": 0, "priority": 15,
          "enabled": route_enabled, "input": inputs}]}}
@@ -292,7 +291,7 @@ def test_real_fleet_modalities(monkeypatch: pytest.MonkeyPatch) -> None:
     assert all(r["backend"] != "claude-p-bridge-http" for m in compiled["models"].values()
                for r in m.get("routing", {}).get("routes", ()))
     expected = {
-        "claude-sonnet-5-5": ["text"], "claude-opus-5-5": ["text"],
+        "claude-sonnet-5-5": ["text", "image"], "claude-opus-5-5": ["text", "image"],
         "claude-haiku-5-5": ["text", "image"], "step-5": ["text", "image"],
         "glm-5.3-flash": ["text"], "step-3.5-flash": ["text"], "minimax-m4": ["text", "image"],
     }
@@ -301,14 +300,15 @@ def test_real_fleet_modalities(monkeypatch: pytest.MonkeyPatch) -> None:
         for model_id, modalities in expected.items():
             assert server._model_modalities({}, model_id) == modalities, model_id
     for mid, expected in (
-        ("claude-sonnet-5-5", ("claude-p", "unverified")),
-        ("claude-opus-5-5", ("claude-p", "unverified")),
+        ("claude-sonnet-5-5", ("claude-p", "confirmed")),
+        ("claude-opus-5-5", ("claude-p", "confirmed")),
         ("claude-haiku-5-5", ("opencode-go-claude", "confirmed")),
     ):
         m = compiled["models"][mid]
         assert (m["backend"], m["images"]["status"]) == expected
     for model_id, route_inputs in {
-        "claude-sonnet-5-5": {"claude-p": ["text"]},
+        "claude-sonnet-5-5": {"claude-p": ["text", "image"]},
+        "claude-opus-5-5": {"claude-p": ["text", "image"]},
         "claude-haiku-5-5": {"claude-p": ["text"], "opencode-go-claude": ["text", "image"]},
         "step-5": {"stepfun-plan": ["text", "image"], "opencode-go-step": ["text", "image"]},
     }.items():

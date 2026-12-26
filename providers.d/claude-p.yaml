@@ -11,6 +11,11 @@ transport:
   bridge:
     wrapper: 'claude --print --input-format stream-json --output-format stream-json --verbose'
 limits: {max_concurrent: 20, quota_group: anthropic-claude, timeout_s: 180}
+# `binary_path` пинит CLI `~/.local/bin/claude`; на этом образе сняты живые vision-пробы, правки только владельцем.
+fingerprint:
+  binary_path: ~/.local/bin/claude
+  binary_sha256: 82c0947e258f28cc8531d6d37fb367f06f2731c9bc06368a54038250c34b8d89
+  version: "2.1.358"
 discovery:
   method: static
   static: [claude-sonnet-5-5, claude-sonnet-5-6, claude-opus-5-5, claude-opus-5-6, claude-haiku-5-5]
@@ -22,32 +27,48 @@ models_overrides:
     default_effort: high
     context_window: 1000000
     max_tokens: 128000
-    input: [text]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: claude-inline-image
+      proof: {method: claude-inline-image, impl_version: 1, binary_sha256: 82c0947e258f28cc8531d6d37fb367f06f2731c9bc06368a54038250c34b8d89, formats: [image/png, image/jpeg, image/gif, image/webp], efforts_proven: [low, medium, high, max], verified_at: '2026-12-26'}
   claude-opus-5-5:
     name: Claude Opus 5.5 (Claude-p bridge)
     efforts: [low, medium, high]
     default_effort: high
     context_window: 1000000
     max_tokens: 128000
-    input: [text]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: claude-inline-image
+      proof: {method: claude-inline-image, impl_version: 1, binary_sha256: 82c0947e258f28cc8531d6d37fb367f06f2731c9bc06368a54038250c34b8d89, formats: [image/png, image/jpeg, image/gif, image/webp], efforts_proven: [low, medium, high], verified_at: '2026-12-26'}
   claude-sonnet-5-6:
     name: Claude Sonnet 5.6 (Claude-p bridge)
     efforts: [low, medium, high, max]
     default_effort: high
     context_window: 1000000
     max_tokens: 128000
-    input: [text]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: claude-inline-image
+      proof: {method: claude-inline-image, impl_version: 1, binary_sha256: 82c0947e258f28cc8531d6d37fb367f06f2731c9bc06368a54038250c34b8d89, formats: [image/png, image/jpeg, image/gif, image/webp], efforts_proven: [low, medium, high, max], verified_at: '2026-12-26'}
   claude-opus-5-6:
     name: Claude Opus 5.6 (Claude-p bridge)
     efforts: [low, medium, high]
     default_effort: high
     context_window: 1000000
     max_tokens: 128000
-    input: [text]
-    images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
+    input: [text, image]
+    images:
+      cli_registry: explicit_supported
+      status: confirmed
+      method: claude-inline-image
+      proof: {method: claude-inline-image, impl_version: 1, binary_sha256: 82c0947e258f28cc8531d6d37fb367f06f2731c9bc06368a54038250c34b8d89, formats: [image/png, image/jpeg, image/gif, image/webp], efforts_proven: [low, medium, high], verified_at: '2026-12-26'}
   claude-haiku-5-5:
     name: Claude Haiku 5.5 (Claude-p bridge)
     efforts: ['off', low, medium, high]
