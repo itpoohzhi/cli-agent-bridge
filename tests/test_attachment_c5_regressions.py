@@ -19,6 +19,7 @@ from core.attachment_container import inspect_ooxml_container
 from core.attachment_container_rels import ContentTypeMap, _is_xml_content_type
 from core.attachment_contract import PPTX_MIME, AttachmentError, AttachmentSettings
 from core.attachment_pdf import inspect_pdf_bytes
+from core.attachment_pdf_xref import _frames
 from core.stdio_resident import process_io
 from scripts.attachment_probe_support import _rels
 from tests.test_attachment_c2_security import _ON, _TYPES, _deck, _pdf, _rejected, _stream
@@ -238,10 +239,29 @@ def test_pdf_xref_rejects_bad_offset_before_inflating_entire_stream() -> None:
 
 @pytest.mark.parametrize("width", [20, 20_000])
 def test_pdf_dictionary_bounded_memory(width: int) -> None:
-    keys = b"".join(b"/k%d [] " % i for i in range(width))
-    data = _pdf(b"<< " + keys + b">>")
-    with _peak_below(64 * 1024):
-        assert inspect_pdf_bytes(data, _ON).page_count == 1
+    data = _pdf(b"<< " + b"".join(b"/k%d [] " % i for i in range(width)) + b">>")
+    if width == 20:
+        with _peak_below(64 * 1024):
+            assert inspect_pdf_bytes(data, _ON).page_count == 1
+    else:
+        with _peak_below(1_000_000), _rejected():
+            inspect_pdf_bytes(data, _ON)
+
+
+def test_pdf_xref_zero_step_rejected_before_first_frame() -> None:
+    with _rejected():
+        next(_frames(iter([b"x"]), 0))
+
+
+@pytest.mark.parametrize("data,reason", [
+    (_pdf(b"<< /custom 1 /custom 2 >>"), "повторный ключ"),
+    (_pdf(b"<< /Size 1 /Size 2 >>"), "повторный ключ"),
+    (_stream(b"\0", b"/Type /XRef /Size 1 /W [0 0 0]"), "ширина записи xref"),
+    (_stream(zlib.compress(b"\0"), b"/Type /XRef /Size 1 /W [0 0 0] /Filter /FlateDecode"), "ширина записи xref"),
+])
+def test_pdf_rejects_duplicate_keys_and_zero_width_xref(data: bytes, reason: str) -> None:
+    with pytest.raises(AttachmentError, match=reason):
+        inspect_pdf_bytes(data, _ON)
 
 
 def test_pdf_uri_requires_clickable_context() -> None:
