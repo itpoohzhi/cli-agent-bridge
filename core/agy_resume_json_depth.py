@@ -10,7 +10,8 @@ from core.agy_resume_json_atoms import (
     AtomBudgetState,
     charge_atom,
     charge_container_repeat,
-    exceeds_budget,
+    exceeds_absolute_budget,
+    exceeds_final_budget,
 )
 from core.agy_resume_json_snapshot import is_empty_tuple, is_exact_atom, is_exact_container
 from core.canonical_hash import _MAX_DEPTH as RESUME_JSON_MAX_DEPTH
@@ -44,7 +45,7 @@ def _measure_dict(mapping: dict[object, object], state: _GraphState) -> int | No
         if (vlen := _val_cost(val, state.budget, state.sizes)) is None:
             return None
         total += sep + klen + vlen
-        if exceeds_budget(total, state.budget):
+        if exceeds_absolute_budget(total, state.budget):
             return None
     return total
 
@@ -58,7 +59,7 @@ def _measure_seq(items: Sequence[object], state: _GraphState) -> int | None:
         if (vlen := _val_cost(val, state.budget, state.sizes)) is None:
             return None
         total += sep + vlen
-        if exceeds_budget(total, state.budget):
+        if exceeds_absolute_budget(total, state.budget):
             return None
     return total
 
@@ -69,7 +70,7 @@ def _record_node(node: object, state: _GraphState) -> bool:
     state.heights[nid] = max((1 + state.heights[id(c)] for c in children), default=1)
     total = _measure_dict(cast("dict[object, object]", node), state) if type(node) is dict else _measure_seq(cast("Sequence[object]", node), state)
     state.active.remove(nid)
-    if total is None or exceeds_budget(total, state.budget):
+    if total is None or exceeds_absolute_budget(total, state.budget):
         return True
     state.sizes[nid] = total
     return False
@@ -80,19 +81,21 @@ def _visit_enter(node: object, depth: int, state: _GraphState, stack: list[tuple
     if nid in state.active:
         return True
     if (cached := state.heights.get(nid)) is not None:
-        if not is_empty_tuple(node):
+        if is_empty_tuple(node):
+            state.budget.unique_chars += 2
+        else:
             charge_container_repeat(state.sizes[nid], state.budget)
-        return depth + cached > state.max_depth or exceeds_budget(state.sizes[nid], state.budget)
+        return depth + cached > state.max_depth or exceeds_absolute_budget(state.sizes[nid], state.budget)
     if depth + 1 > state.max_depth:
         return True
     state.active.add(nid)
     stack.append((node, depth, True))
-    stack.extend((child, depth + 1, False) for child in _child_containers(node))
+    stack.extend((child, depth + 1, False) for child in reversed(_child_containers(node)))
     return False
 
 
 def _root_invalid(value: object, budget: AtomBudgetState) -> bool:
-    return (not is_exact_atom(value)) or exceeds_budget(charge_atom(value, budget), budget)
+    return (not is_exact_atom(value)) or exceeds_absolute_budget(charge_atom(value, budget), budget)
 def _bad_limits(max_expanded_chars: int | None, max_shared_chars: int | None) -> bool:
     return (max_expanded_chars is not None and max_expanded_chars < 1) or (max_shared_chars is not None and max_shared_chars < 0)
 def exceeds_object_depth(
@@ -114,4 +117,4 @@ def exceeds_object_depth(
         node, depth, exiting = stack.pop()
         if (exiting and _record_node(node, state)) or (not exiting and _visit_enter(node, depth, state, stack)):
             return True
-    return False
+    return exceeds_final_budget(budget)

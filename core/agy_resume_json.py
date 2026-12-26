@@ -60,7 +60,7 @@ def safe_dumps_json(
     max_shared_chars: int | None = None,
     default_str: bool = False,
 ) -> str | None:
-    """Двухфазный снимок точных типов + проверка глубины/DAG + канонический JSON."""
+    """Двухфазный снимок точных типов + проверка глубины/DAG + канонический JSON (enum/подклассы — None)."""
     if (max_expanded_chars is not None and max_expanded_chars < 1) or (max_shared_chars is not None and max_shared_chars < 0):
         return None
     try:
@@ -73,11 +73,11 @@ def safe_dumps_json(
 
 
 def safe_canonical_digest(messages: Sequence[object], scope: str = "") -> str | None:
-    """Вычисляет canonical_digest по точному снимку с защитой от глубины, циклов и DAG."""
+    """Вычисляет canonical_digest по точному снимку (enum/подклассы — None)."""
     try:
         snap = snapshot_exact(messages, RESUME_JSON_MAX_DEPTH, False)
         if exceeds_object_depth(snap):
             return None
         return canonical_digest(cast("list[dict[str, object]]", snap), scope=scope)
-    except (TypeError, ValueError, RecursionError, RuntimeError, KeyError):
+    except (TypeError, ValueError, RecursionError, RuntimeError):
         return None

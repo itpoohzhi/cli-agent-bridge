@@ -7,7 +7,8 @@ from typing import cast
 from core.agy_capacity_guard import DEFAULT_RAW_MAX_CHARS, _RAW_WINDOW_FACTOR
 
 RESUME_JSON_MAX_SHARED_CHARS = DEFAULT_RAW_MAX_CHARS
-# total = unique + shared <= 4 * unique (SSOT _RAW_WINDOW_FACTOR): линейный JSON (msgs20k=1.28, pairs5k=2.04) проходит.
+# Фактическая граница: total <= max(unique + RESUME_JSON_MAX_SHARED_CHARS, 4 * unique);
+# линейный JSON (msgs20k_py=1.28, pairs5k_py=2.04) проходит при ratio <= 3.
 _DEFAULT_MAX_SHARED_RATIO = _RAW_WINDOW_FACTOR - 1
 _INT_LOG10_2_NUM, _INT_LOG10_2_DEN, _INT_SIGN_ROUND_PAD = 302, 1000, 3  # log10(2) < 302/1000; +3 sign/rounding.
 _FLOAT_MAX_REPR_LEN = 24  # IEEE-754 double round-trip repr max chars.
@@ -18,7 +19,8 @@ __all__ = (
     "AtomBudgetState",
     "charge_atom",
     "charge_container_repeat",
-    "exceeds_budget",
+    "exceeds_absolute_budget",
+    "exceeds_final_budget",
     "primitive_json_len",
 )
 
@@ -65,21 +67,21 @@ def _is_cpython_singleton(value: object) -> bool:
 
 
 def charge_atom(value: object, state: AtomBudgetState, *, is_key: bool = False) -> int:
-    """Кэширует размер атома по id и начисляет повтор в единый shared_chars."""
+    """Кэширует размер атома по id; синтаксис кавычек ключа всегда идёт в unique_chars."""
     aid = id(value)
     if (size := state.atom_lens.get(aid)) is None:
         size = primitive_json_len(value)
         state.atom_lens[aid] = size
     quote_pad = 2 if (is_key and type(value) is not str) else 0
-    total = size + quote_pad
+    state.unique_chars += quote_pad
     if _is_cpython_singleton(value):
-        state.unique_chars += total
+        state.unique_chars += size
     elif aid in state.seen_atoms:
-        state.shared_chars += total
+        state.shared_chars += size
     else:
         state.seen_atoms.add(aid)
-        state.unique_chars += total
-    return total
+        state.unique_chars += size
+    return size + quote_pad
 
 
 def charge_container_repeat(size: int, state: AtomBudgetState) -> None:
@@ -87,10 +89,15 @@ def charge_container_repeat(size: int, state: AtomBudgetState) -> None:
     state.shared_chars += size
 
 
-def exceeds_budget(total: int, state: AtomBudgetState) -> bool:
-    """Проверяет общий лимит размера и единый бюджет повторов (атомы + контейнеры)."""
+def exceeds_absolute_budget(total: int, state: AtomBudgetState) -> bool:
+    """Ранний отказ только по явным абсолютным лимитам (порядок обхода не влияет)."""
     if state.max_expanded_chars is not None and total > state.max_expanded_chars:
         return True
+    return state.max_shared_chars is not None and state.shared_chars > state.max_shared_chars
+
+
+def exceeds_final_budget(state: AtomBudgetState) -> bool:
+    """Проверка относительного потолка после полного обхода (независимо от порядка ключей)."""
     if state.max_shared_chars is not None:
         return state.shared_chars > state.max_shared_chars
     limit = max(RESUME_JSON_MAX_SHARED_CHARS, state.unique_chars * _DEFAULT_MAX_SHARED_RATIO)

@@ -60,7 +60,8 @@ def test_configure_info_logger_routes_info_exc_and_stack_idempotently() -> None:
 
 @pytest.mark.parametrize("script", [_DIAMOND_CODE, _SCALAR_DICT_BOMB_CODE, _SCALAR_LIST_BOMB_CODE])
 def test_acyclic_dag_bombs_fail_fast_without_full_dumps(script: str) -> None:
-    assert _run_py(script).returncode == 0
+    proc = _run_py(script)
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_linear_json_20k_msgs_5k_pairs_singletons_and_empty_strings_pass() -> None:
@@ -141,7 +142,12 @@ def test_nested_subclasses_hooks_and_depth_before_default_str() -> None:
     d: dict[str, object] = {}
     for _ in range(30):
         d = {"l": d, "r": d}
-    shared = {"x": 1}
+    # height=2 subtree: at max_depth=3, visiting via short path (depth=1) succeeds (1+2<=3),
+    # then deeper path (depth=2) fits depth+1<=3 but MUST fail on depth+heights[nid]=4>3.
+    shared = {"x": {"y": 1}}
+    t: object = ("x" * 32768,)
+    for _ in range(15):
+        t = (t, t)
     with unittest.mock.patch("core.agy_resume_json.canonical_digest") as mock_cd, unittest.mock.patch("core.agy_resume_json.json.dumps") as mock_jd:
         for bad in (SneakyList(d), [SneakyList(d)], {"a": SneakyList(d)}, SneakyStr("z"), [SneakyStr("x" * 100)], {"a": SneakyStr("z")}):
             assert safe_dumps_json(bad, max_depth=64, default_str=True) is None
@@ -149,8 +155,9 @@ def test_nested_subclasses_hooks_and_depth_before_default_str() -> None:
         for bad_hook in (HookObj(), [HookObj()]):
             assert exceeds_object_depth(bad_hook, max_depth=64) is True and safe_canonical_digest(bad_hook) is None
         assert safe_dumps_json({"a": Counter(), HookObj(): 1}, default_str=True) is None
+        assert safe_dumps_json({t: 1}, max_depth=64, default_str=True) is None
         assert safe_dumps_json([(), Counter()], max_depth=1, default_str=True) is None
-        assert safe_dumps_json({"a": shared, "b": {"c": shared}, "d": Counter()}, max_depth=2, default_str=True) is None
+        assert safe_dumps_json({"b": {"c": shared}, "a": shared, "d": Counter()}, max_depth=3, default_str=True) is None
         mock_cd.assert_not_called()
         mock_jd.assert_not_called()
     assert HookMeta.calls == 0 and Counter.calls == 0 and SneakyList.calls == 0 and SneakyStr.calls == 0
@@ -208,14 +215,40 @@ def test_default_str_exact_check_single_call_blob_stateful_and_narrow_errors() -
                 raise e
 
         assert safe_dumps_json({"a": _Bad()}, default_str=True) is None
+    class _NoCall:
+        calls = 0
+
+        def __str__(self) -> str:
+            _NoCall.calls += 1
+            return "nope"
+
+    with unittest.mock.patch("core.agy_resume_json.json.dumps") as mock_jd:
+        assert safe_dumps_json({"a": _NoCall()}, default_str=True, max_expanded_chars=0) is None
+        assert safe_dumps_json({"a": _NoCall()}, default_str=True, max_expanded_chars=-1) is None
+        assert safe_dumps_json({"a": _NoCall()}, default_str=True, max_shared_chars=-1) is None
+        mock_jd.assert_not_called()
+    assert _NoCall.calls == 0
     with unittest.mock.patch("core.agy_resume_json.exceeds_object_depth", side_effect=KeyError("bug")):
         with pytest.raises(KeyError, match="bug"):
             safe_dumps_json({"a": 1})
     with unittest.mock.patch("core.agy_resume_json.exceeds_object_depth", side_effect=RuntimeError("race")):
         assert safe_canonical_digest([{"a": 1}]) is None
+    with unittest.mock.patch("core.agy_resume_json.canonical_digest", side_effect=KeyError("cd_bug")):
+        with pytest.raises(KeyError, match="cd_bug"):
+            safe_canonical_digest([{"a": 1}])
 
 
-def test_key_quotes_atom_cache_golden_digest_and_bounds() -> None:
+def test_order_independence_key_quotes_empty_tuples_and_bounds() -> None:
+    f, g = 1.5, 2.5
+    assert safe_dumps_json({f: f, g: f}, max_shared_chars=48) == safe_dumps_json({g: f, f: f}, max_shared_chars=48)
+    assert safe_dumps_json({f: f, g: f}, max_shared_chars=47) is None
+    assert safe_dumps_json({g: f, f: f}, max_shared_chars=47) is None
+    fwd = [{"role": "system", "content": "x" * 100_000}] + [{"role": "assistant", "content": ""} for _ in range(3000)]
+    rev = list(reversed(fwd))
+    assert exceeds_object_depth(fwd, max_depth=16) is False and exceeds_object_depth(rev, max_depth=16) is False
+    st_et = AtomBudgetState(max_expanded_chars=None, max_shared_chars=None)
+    assert exceeds_object_depth([(), ()], max_depth=2) is False
+    assert charge_atom(1.5, st_et, is_key=True) == 26 and charge_atom(1.5, st_et, is_key=False) == 24
     st = AtomBudgetState(max_expanded_chars=None, max_shared_chars=None)
     flt = -1.7976931348623157e308
     assert charge_atom(flt, st, is_key=True) == 26 and charge_atom(flt, st, is_key=False) == 24
