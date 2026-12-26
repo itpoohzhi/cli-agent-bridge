@@ -5,14 +5,15 @@ from __future__ import annotations
 import math
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias
 
 from core.failover_config import FailoverConfig, FailoverConfigError, HysteresisConfig
 from core.route_health_policy import normalize_model_route
 
-type QueueReason = Literal[
+QueueReason: TypeAlias = Literal[
     "slot_released",
     "client_disconnected",
     "queue_tripped",
@@ -85,7 +86,12 @@ class PoolWaitQueue:
     встаёт сюда после отказа аренды и при ``admitted`` пробует её снова.
     """
 
-    def __init__(self, config: FailoverConfig) -> None:
+    def __init__(
+        self, config: FailoverConfig, *, disconnect_poll_s: float = 0.25
+    ) -> None:
+        if not math.isfinite(disconnect_poll_s) or disconnect_poll_s <= 0:
+            raise ValueError("disconnect_poll_s must be finite and positive")
+        self._disconnect_poll_s: Final = disconnect_poll_s
         self._classes: Final = config.queue_classes
         self._class_by_model: Final[dict[str, str]] = {}
         for name, settings in self._classes.items():
@@ -100,6 +106,10 @@ class PoolWaitQueue:
         self._waiters: Final[list[_Waiter]] = []
         self._sequence: int = 0
         self._unclaimed_releases: int = 0
+        history_limit = sum(settings.max_depth for settings in self._classes.values())
+        self._unclaimed_release_seqs: Final[deque[int]] = deque(
+            maxlen=max(1, history_limit)
+        )
 
     def classify_model(self, model: str) -> str | None:
         """Класс модели (суффикс effort не важен) либо ``None`` вне политики."""
@@ -151,13 +161,18 @@ class PoolWaitQueue:
         max_wait_s: float | None = None,
         release_marker: int | None = None,
     ) -> QueueWaitDecision:
-        """Дождаться слота; ``max_wait_s`` лишь сужает ``wait_cap_s`` класса."""
+        """Дождаться слота; ``max_wait_s`` лишь сужает ``wait_cap_s`` класса.
+
+        При ``max_wait_s <= 0`` очередь не затрагивается: сразу ``wait_timeout``.
+        """
         if max_wait_s is not None and math.isnan(max_wait_s):
             raise ValueError("max_wait_s must not be NaN")
         started = time.monotonic()
         queue_class = self.classify_model(model)
         if queue_class is None:
             return self._decide(started, None, "unclassified_model")
+        if max_wait_s is not None and max_wait_s <= 0:
+            return self._decide(started, queue_class, "wait_timeout")
         # Проба сокета клиента идёт вне замка: она не должна тормозить очередь.
         if is_disconnected():
             return self._decide(started, queue_class, "client_disconnected")
@@ -168,7 +183,7 @@ class PoolWaitQueue:
             return self._decide(started, queue_class, entry)
         reason: QueueReason = "client_disconnected"
         try:
-            granted = self._await_grant(entry, deadline)
+            granted = self._await_grant(entry, deadline, is_disconnected)
             if not is_disconnected():
                 reason = "slot_released" if granted else "wait_timeout"
         finally:
@@ -182,7 +197,7 @@ class PoolWaitQueue:
         with self._changed:
             if self._tracker.tripped and settings.priority == self._lowest_priority:
                 return "queue_tripped"
-            if release_marker is not None and release_marker < self._unclaimed_releases:
+            if self._claim_release_locked(release_marker):
                 return "slot_released"
             if self._depth_locked(queue_class) >= settings.max_depth:
                 return "queue_full"
@@ -191,14 +206,30 @@ class PoolWaitQueue:
             self._waiters.append(waiter)
             return waiter
 
-    def _await_grant(self, waiter: _Waiter, deadline: float) -> bool:
-        with self._changed:
-            while not waiter.granted:
+    def _claim_release_locked(self, release_marker: int | None) -> bool:
+        """Забрать одно освобождение, случившееся после метки, в обход ожидания."""
+        if release_marker is None or any(not w.granted for w in self._waiters):
+            return False
+        for index, seq in enumerate(self._unclaimed_release_seqs):
+            if seq > release_marker:
+                del self._unclaimed_release_seqs[index]
+                return True
+        return False
+
+    def _await_grant(
+        self, waiter: _Waiter, deadline: float, is_disconnected: Callable[[], bool]
+    ) -> bool:
+        while True:
+            with self._changed:
+                if waiter.granted:
+                    return True
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    break
-                _ = self._changed.wait(timeout=remaining)
-            return waiter.granted
+                    return False
+                _ = self._changed.wait(timeout=min(remaining, self._disconnect_poll_s))
+            # Вне замка; выданный ушедшему клиенту слот вернёт ``_leave``.
+            if is_disconnected():
+                return False
 
     def _leave(self, waiter: _Waiter, *, used: bool) -> None:
         with self._changed:
@@ -212,6 +243,7 @@ class PoolWaitQueue:
         pending = [waiter for waiter in self._waiters if not waiter.granted]
         if not pending:
             self._unclaimed_releases += 1
+            self._unclaimed_release_seqs.append(self._unclaimed_releases)
             return False
         best = max(pending, key=lambda waiter: (waiter.priority, -waiter.sequence))
         best.granted = True

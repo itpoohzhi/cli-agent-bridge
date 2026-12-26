@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
 from threading import Event, Semaphore
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -12,7 +13,7 @@ import pytest
 from core import pool_wait_queue
 from core.failover_config import FailoverConfig, load_failover_config
 from core.overflow_budget import OverflowBudgetManager, OverflowSnapshot
-from core.pool_wait_queue import PoolWaitQueue
+from core.pool_wait_queue import PoolWaitQueue, QueueWaitDecision
 
 MODEL_A = "claude-haiku-5-5"
 MODEL_B = "deepseek-v4.1-flash"
@@ -27,13 +28,15 @@ def config(monkeypatch: pytest.MonkeyPatch) -> FailoverConfig:
 
 
 def test_release_wakes_condition_without_polling(config: FailoverConfig) -> None:
-    queue = PoolWaitQueue(config)
+    poll_s = 1.0
+    queue = PoolWaitQueue(config, disconnect_poll_s=poll_s)
     parked = Event()
     wait = queue._changed.wait
 
     def observe_wait(timeout: float | None = None) -> bool:
         parked.set()
-        return wait(timeout)
+        assert wait(timeout)
+        return True
 
     clock = SimpleNamespace(monotonic=Mock(side_effect=(100.0, 100.0, 101.0)))
     with (
@@ -51,35 +54,71 @@ def test_release_wakes_condition_without_polling(config: FailoverConfig) -> None
         assert not waiter.done()
         assert queue.wake_on_release(MODEL_B)
         assert waiter.result(timeout=WAIT_S).reason == "slot_released"
-        condition_wait.assert_called_once_with(timeout=WAIT_S)
+        condition_wait.assert_called_once_with(timeout=poll_s)
     assert queue.depth("A") == 0
 
 
-def test_release_marker_handles_release_before_waiter_registration(
+def test_one_release_admits_only_one_caller(config: FailoverConfig) -> None:
+    queue = PoolWaitQueue(config)
+    marked, claimed = Event(), Event()
+    m1 = queue.release_marker()
+
+    def wait_second() -> QueueWaitDecision:
+        m2 = queue.release_marker()
+        marked.set()
+        assert claimed.wait(WAIT_S)
+        return queue.wait_for_slot(
+            MODEL_B, lambda: False, max_wait_s=0.1, release_marker=m2
+        )
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as threads,
+        patch.object(queue._changed, "wait", wraps=queue._changed.wait) as wait,
+    ):
+        second = threads.submit(wait_second)
+        assert marked.wait(WAIT_S)
+        assert not queue.wake_on_release(MODEL_C)
+        assert queue.release_marker() > m1
+        first = queue.wait_for_slot(MODEL_A, lambda: False, release_marker=m1)
+        assert first.admitted and first.reason == "slot_released"
+        wait.assert_not_called()
+        assert queue.depth("A") == 0
+        claimed.set()
+        assert second.result(timeout=WAIT_S).reason == "wait_timeout"
+        wait.assert_called()
+
+
+def test_newer_marker_preserves_older_credit(config: FailoverConfig) -> None:
+    queue = PoolWaitQueue(config)
+    assert not queue.wake_on_release(MODEL_C)
+    late = queue.wait_for_slot(
+        MODEL_B, lambda: False, max_wait_s=0.01, release_marker=1
+    )
+    assert not late.admitted and late.reason == "wait_timeout"
+    early = queue.wait_for_slot(MODEL_A, lambda: False, release_marker=0)
+    assert early.admitted and early.reason == "slot_released"
+
+
+def test_zero_wait_does_not_enter_queue_or_consume_credit(
     config: FailoverConfig,
 ) -> None:
     queue = PoolWaitQueue(config)
-    before_attempt = queue.release_marker()
     assert not queue.wake_on_release(MODEL_B)
-    after_release = queue.release_marker()
-    assert after_release > before_attempt
-
-    with patch.object(
-        queue._changed, "wait", side_effect=AssertionError("unexpected wait")
-    ):
+    with patch.object(queue, "_enter", wraps=queue._enter) as enter:
         decision = queue.wait_for_slot(
-            MODEL_A, lambda: False, release_marker=before_attempt
+            MODEL_A, lambda: False, max_wait_s=0.0, release_marker=0
         )
-    assert decision.admitted and decision.reason == "slot_released"
-    assert queue.depth("A") == 0
-    later = queue.wait_for_slot(
-        MODEL_A, lambda: False, max_wait_s=0.0, release_marker=after_release
-    )
-    assert not later.admitted and later.reason == "wait_timeout"
+        enter.assert_not_called()
+    assert not decision.admitted and decision.reason == "wait_timeout"
+    assert queue.wait_for_slot(MODEL_A, lambda: False, release_marker=0).admitted
 
 
 def test_release_prioritizes_c_then_b_over_earlier_a(config: FailoverConfig) -> None:
-    queue = PoolWaitQueue(config)
+    classes = dict(config.queue_classes)
+    classes["C"] = replace(classes["C"], max_depth=1)
+    queue = PoolWaitQueue(replace(config, queue_classes=classes))
+    marker = queue.release_marker()
+    assert not queue.wake_on_release(MODEL_C)
     parked = Semaphore(0)
     wait = queue._changed.wait
 
@@ -100,6 +139,10 @@ def test_release_prioritizes_c_then_b_over_earlier_a(config: FailoverConfig) -> 
                 assert parked.acquire(timeout=WAIT_S)
                 assert queue.depth(name) == 1
 
+            rejected = queue.wait_for_slot(
+                MODEL_A, lambda: False, release_marker=marker
+            )
+            assert not rejected.admitted and rejected.reason == "queue_full"
             for name, pending in (("C", ("A", "B")), ("B", ("A",)), ("A", ())):
                 assert queue.wake_on_release(MODEL_A)
                 decision = waiters[name].result(timeout=WAIT_S)
@@ -125,6 +168,19 @@ def test_disconnected_client_is_rejected_before_waiting(config: FailoverConfig) 
     assert queue.depth("A") == 0
 
 
+def test_disconnect_wakes_waiter_before_thirty_second_cap(
+    config: FailoverConfig,
+) -> None:
+    queue = PoolWaitQueue(config)
+    assert config.queue_classes["C"].wait_cap_s == 30.0
+    disconnect_at = monotonic() + 0.05
+    with patch.object(queue._changed, "wait", wraps=queue._changed.wait) as wait:
+        decision = queue.wait_for_slot(MODEL_C, lambda: monotonic() >= disconnect_at)
+        wait.assert_called()
+    assert not decision.admitted and decision.reason == "client_disconnected"
+    assert decision.waited_s < 1.0 and queue.depth("C") == 0
+
+
 def test_trip_requires_at_least_twenty_completions(config: FailoverConfig) -> None:
     queue = PoolWaitQueue(config)
     for _ in range(19):
@@ -137,8 +193,11 @@ def test_trip_requires_at_least_twenty_completions(config: FailoverConfig) -> No
     assert not queue.wake_on_release(MODEL_A)
     decision = queue.wait_for_slot(MODEL_A, lambda: False, release_marker=marker)
     assert not decision.admitted and decision.reason == "queue_tripped"
-    for model in (MODEL_B, MODEL_C):
-        assert queue.wait_for_slot(model, lambda: False, release_marker=marker).admitted
+    assert queue.wait_for_slot(MODEL_B, lambda: False, release_marker=marker).admitted
+    third = queue.wait_for_slot(
+        MODEL_C, lambda: False, max_wait_s=0.01, release_marker=marker
+    )
+    assert not third.admitted and third.reason == "wait_timeout"
 
 
 def test_trip_requires_two_consecutive_samples_strictly_over_six(
@@ -175,7 +234,7 @@ def test_restore_needs_twenty_new_completions_and_s_eff_at_most_five(
         queue.record_completion(MODEL_A, 5.0)
         assert queue.tripped
     queue.record_completion(MODEL_A, twentieth_sample)
-    decision = queue.wait_for_slot(MODEL_A, lambda: False, max_wait_s=0.0)
+    decision = queue.wait_for_slot(MODEL_A, lambda: False, max_wait_s=0.01)
     assert decision.s_eff_s == twentieth_sample
     assert decision.tripped is still_tripped
     assert decision.reason == ("queue_tripped" if still_tripped else "wait_timeout")
@@ -209,6 +268,15 @@ def test_dual_hub_uses_ceil_and_floor_shares(config: FailoverConfig) -> None:
     second = OverflowBudgetManager(config.overflow, hub_index=1, active_hubs=2)
     assert first.snapshot() == OverflowSnapshot(3, 1, 0, 0)
     assert second.snapshot() == OverflowSnapshot(2, 1, 0, 0)
+    for budget in (first, second):
+        budget.update_topology(
+            active_hubs=2, peer_idle_s=config.overflow.dual_hub_step_up_delay_s + 10.0
+        )
+    assert (first.snapshot().limit, second.snapshot().limit) == (3, 2)
+    assert first.snapshot().limit + second.snapshot().limit <= 5
+    for budget in (first, second):
+        budget.update_topology(active_hubs=1, peer_idle_s=60.0)
+        assert budget.snapshot().limit == 5
 
 
 @pytest.mark.parametrize(("hub_index", "split_limit"), [(0, 3), (1, 2)])
