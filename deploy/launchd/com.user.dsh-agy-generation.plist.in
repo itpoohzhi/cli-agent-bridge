@@ -20,8 +20,12 @@
 		<string>@COMMON_ENV_FILE@</string>
 		<key>BRIDGE_EXIT_TIMEOUT_S</key>
 		<string>180</string>
+		<key>BRIDGE_QUOTA_CACHE_PATH</key>
+		<string>__HOME__/work/bridge-generations/state/agy/@GENERATION@/admission/cooldowns.v2.json</string>
 		<key>BRIDGE_RUNTIME_RECEIPT_PATH</key>
 		<string>@WORKSPACE_DIR@/runtime-receipt.json</string>
+		<key>BRIDGE_SQ_CHECKPOINT_PATH</key>
+		<string>__HOME__/work/bridge-generations/state/agy/@GENERATION@/admission/health.v2.json</string>
 		<key>HOME</key>
 		<string>__HOME__</string>
 		<key>PATH</key>
