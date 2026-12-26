@@ -52,8 +52,20 @@ def test_binary_office_types_are_not_xml(kind: str) -> None:
     assert not _is_xml_content_type(_OFFICE + kind)
 
 
-def test_office_cleanup_defers_once_at_deadline() -> None:
-    proc, clock = Mock(pid=5), Mock(spec=["monotonic"])
+@pytest.fixture
+def reaper_thread() -> Iterator[Mock]:
+    with (
+        patch.multiple(office_proc, _deferred=[], _reaper_thread=None),
+        patch.object(office_proc, "_reaper_wake") as wake,
+        patch.object(office_proc.threading, "Thread") as thread,
+    ):
+        wake.wait.side_effect = AssertionError("unexpected reaper retry")
+        thread.return_value.is_alive.return_value = True
+        yield thread
+
+
+def test_office_cleanup_defers_once_at_deadline(reaper_thread: Mock) -> None:
+    proc, clock = Mock(pid=5, returncode=None), Mock(spec=["monotonic"])
     grace = _ON.stdin_kill_grace_s
     clock.monotonic.return_value = 0.0
 
@@ -62,9 +74,7 @@ def test_office_cleanup_defers_once_at_deadline() -> None:
         if sig == signal.SIGTERM:
             clock.monotonic.return_value += grace / 2
 
-    def wait(timeout: float | None = None) -> int:
-        if timeout is None:
-            return 0
+    def wait(timeout: float) -> int:
         clock.monotonic.return_value += timeout
         raise subprocess.TimeoutExpired("soffice", timeout)
 
@@ -74,7 +84,6 @@ def test_office_cleanup_defers_once_at_deadline() -> None:
         patch.object(office_proc, "time", clock),
         patch.object(office_sandbox, "_leader_exited", return_value=False),
         patch.object(os, "killpg", side_effect=signal_group),
-        patch.object(office_proc.threading, "Thread") as thread,
         patch.object(office_proc, "defer_reap", wraps=office_proc.defer_reap) as handoff,
     ):
         with pytest.raises(AttachmentError) as error:
@@ -83,11 +92,35 @@ def test_office_cleanup_defers_once_at_deadline() -> None:
         assert clock.monotonic.return_value == grace
         proc.wait.assert_called_once_with(timeout=grace / 2)
         handoff.assert_called_once_with(proc)
-        thread.assert_called_once()
-        thread.return_value.start.assert_called_once_with()
-        job = thread.call_args.kwargs
+        reaper_thread.assert_called_once()
+        reaper_thread.return_value.start.assert_called_once_with()
+        assert office_proc._deferred == [proc]
+        proc.poll.return_value = 0
+        job = reaper_thread.call_args.kwargs
         job["target"](*job["args"])
-        assert proc.wait.call_args_list == [call(timeout=grace / 2), call()]
+        proc.poll.assert_called_once_with()
+        assert proc.wait.call_args_list == [call(timeout=grace / 2)]
+        assert not office_proc._deferred and office_proc._reaper_thread is None
+
+
+@pytest.mark.parametrize("count,fail_start", [(10, False), (1, True)])
+def test_office_reaper_preserves_timeout(reaper_thread: Mock, count: int, fail_start: bool) -> None:
+    if fail_start:
+        reaper_thread.return_value.start.side_effect = RuntimeError
+    procs = [Mock(returncode=None) for _ in range(count)]
+    with patch.dict(os.environ, BRIDGE_OFFICE_REAPER_MAX_PENDING=str(count)):
+        for proc in procs:
+            proc.poll.return_value = None
+            timeout = subprocess.TimeoutExpired("soffice", 0)
+            proc.wait.side_effect = timeout
+            with pytest.raises(subprocess.TimeoutExpired) as error:
+                office_proc.reap_leader(proc, 0)
+            assert error.value is timeout
+    assert office_proc._deferred == procs
+    reaper_thread.assert_called_once()
+    reaper_thread.return_value.start.assert_called_once_with()
+    if fail_start:
+        assert office_proc._reaper_thread is None
 
 
 @pytest.mark.parametrize("command,expected", [
