@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Callable
 from pathlib import Path
 from threading import RLock
 
+from core.sq_bundle_lifecycle import bundle_status_error, rebind_bundle
+from core.sq_bundle_receipt import OfferResult
 from core.sq_bundle_store import BundleState, HealthBundleStore
 from core.sq_cache_lock import CacheLockError, LockedCacheMirror, is_owned_record
 from core.sq_cache_projection import CacheProjectionDelta, CoalescingCacheProjector
@@ -70,20 +73,21 @@ class RuntimeEffects:
         worker = self.storage_worker
         return worker is not None and worker.commit_unknown
 
-    def _bind_bundle(self, store: HealthBundleStore | None) -> None:
-        if self._bundle is not None:
-            if store is not None and self._bundle.store.path == store.path:
-                return
-            worker = self._bundle.worker
-            if worker.oldest_unacked_at_s is not None:
-                raise RuntimeError("SQ bundle storage has unacknowledged writes")
-            worker.stop(0.0)
-        self._bundle = BundleWriter(store) if store is not None else None
+    def _bind_bundle(self, store: HealthBundleStore | None, *, binding_token: object | None = None,
+                     is_owner_active: Callable[[], bool] | None = None) -> None:
+        self._bundle = rebind_bundle(self._bundle, store, binding_token=binding_token, is_owner_active=is_owner_active)
 
     def bind_storage(self, binding: StorageBinding) -> None:
         """Swap persistence and publication targets under the effects lock."""
+        self.bind_storage_fenced(binding)
+
+    def bind_storage_fenced(
+        self, binding: StorageBinding, *, binding_token: object | None = None,
+        is_owner_active: Callable[[], bool] | None = None,
+    ) -> None:
+        """Like bind_storage(), but tie the bundle writer to a binding token and owner guard."""
         with self._lock:
-            self._bind_bundle(binding.bundle_store)
+            self._bind_bundle(binding.bundle_store, binding_token=binding_token, is_owner_active=is_owner_active)
             self.mirror = binding.mirror
             self.checkpoint_path = binding.checkpoint_path
             self.checkpoint = binding.checkpoint
@@ -121,13 +125,9 @@ class RuntimeEffects:
                 effect.ttl_s,
                 mirror_ttl_s(record.quarantine_until_s, effect.at_s, self.config),
             )
-            accepted = self.projector.enqueue_set(
-                record.pair, expires_at, stamp.boot_id, stamp.epoch, record.version,
-            )
+            accepted = self.projector.enqueue_set(record.pair, expires_at, stamp.boot_id, stamp.epoch, record.version)
         else:
-            accepted = self.projector.enqueue_clear(
-                record.pair, stamp.boot_id, stamp.epoch, record.version,
-            )
+            accepted = self.projector.enqueue_clear(record.pair, stamp.boot_id, stamp.epoch, record.version)
         if not accepted:
             self.last_error = "projection_enqueue_rejected"
             raise CacheLockError(self.last_error)
@@ -201,26 +201,27 @@ class RuntimeEffects:
             self.last_error = "bundle_owner_fence_unverified"
             return False
         deltas = self.projector.drain(self.config.max_pairs)
+        offered: OfferResult | None = None
         try:
             if pending is None and deltas:
                 self._capture(now_s)
                 pending = self._pending_checkpoint
             if pending is not None:
-                bundle.submit(pending, deltas, now_s, self.config.max_pairs)
-                self._pending_checkpoint = None
-                self._force_pending = False
-        except Exception:
-            for delta in deltas:
-                self.projector.enqueue_delta(delta)
-            raise
+                offered = bundle.offer(pending, deltas, now_s, self.config.max_pairs)
+        finally:
+            if offered is not OfferResult.ACCEPTED:
+                for delta in deltas:
+                    self.projector.enqueue_delta(delta)
+        if offered is OfferResult.ACCEPTED:
+            self._pending_checkpoint = None
+            self._force_pending = False
+        elif offered is not None:
+            if offered is OfferResult.REJECTED:
+                self.last_error = "bundle_storage_revoked"
+            return False
         status = bundle.worker.status
         self.last_successful_flush_at_s = status.last_successful_flush_at_s
-        if status.commit_unknown:
-            self.last_error = "bundle_commit_unknown"
-        elif status.consecutive_write_failures:
-            self.last_error = "bundle_save_failed"
-        else:
-            self.last_error = None
+        self.last_error = bundle_status_error(status)
         return not status.commit_unknown and status.oldest_unacked_at_s is None
 
     def _save_checkpoint(self, pending: CheckpointEnvelope) -> bool:
