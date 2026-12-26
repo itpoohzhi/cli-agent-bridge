@@ -72,7 +72,7 @@ def _xml_fields(node: ET.Element) -> dict[str, ET.Element]:
     return {key.text: value for key, value in zip(entries, entries, strict=True) if key.text is not None}
 
 
-def _copy_hub(source: Path, common: Path) -> GenerationPairSide:
+def _copy_hub(source: Path, common: Path, *, drop_keys: tuple[str, ...] = ()) -> GenerationPairSide:
     copy = common.parent / source.name
     shutil.copyfile(source, copy)
     fields = _xml_fields(ET.parse(copy).getroot()[0])
@@ -80,6 +80,8 @@ def _copy_hub(source: Path, common: Path) -> GenerationPairSide:
     assert COMMON in raw
     allowed = ("BRIDGE_PORT", "BRIDGE_STATE_DIR", "BRIDGE_WORKSPACE", CACHE, CHECKPOINT, SQ, SHORT_SQ, V2)
     env = {key: raw[key].text for key in allowed if key in raw}
+    for key in drop_keys:
+        env.pop(key, None)
     env[COMMON] = str(common)
     # В загрузчик попадает только очищенная копия с подменённым common.env.
     copy.write_bytes(plistlib.dumps({
@@ -89,9 +91,10 @@ def _copy_hub(source: Path, common: Path) -> GenerationPairSide:
         "EnvironmentVariables": env,
     }))
     item = generation(copy)
+    assert (item.quota_cache_path is None) == (CACHE in drop_keys)
+    assert (item.sq_checkpoint_path is None) == (CHECKPOINT in drop_keys)
     assert item.effective is not None and item.effective.managed
     assert item.effective.common_env_path == str(common)
-    assert item.quota_cache_path is None and item.sq_checkpoint_path is None
     return GenerationPairSide(
         label=item.label, profile="hub", release=str(item.release), working_dir=str(item.writes[2]),
         workspace=str(item.workspace), state_dir=str(item.state), writes=tuple(map(str, item.writes)),
@@ -108,15 +111,30 @@ def _missing_plist() -> bool:
     return False
 
 
-@pytest.mark.skipif(_missing_plist(), reason="local hub generation plist missing")
-def test_live_plist_copies_require_explicit_storage(tmp_path: Path) -> None:
+def _make_common(tmp_path: Path) -> Path:
     common = tmp_path.resolve() / "common.env"
     common.write_bytes(_common(common.parent))
     common.chmod(0o600)
-    blue, green = (_copy_hub(path, common) for path in LIVE_PLISTS)
+    return common
+
+
+@pytest.mark.skipif(_missing_plist(), reason="local hub generation plist missing")
+def test_live_plist_copies_enforce_isolated_sq_storage(tmp_path: Path) -> None:
+    common = _make_common(tmp_path)
+    blue, green = (_copy_hub(path, common, drop_keys=()) for path in LIVE_PLISTS)
+    validate_generation_pair(blue, green)
+    validate_sq_generation_isolation(blue, green, require_paths=True)
+
+
+@pytest.mark.skipif(_missing_plist(), reason="local hub generation plist missing")
+@pytest.mark.parametrize("drop_keys", [(CACHE,), (CHECKPOINT,), (CACHE, CHECKPOINT)], ids=["no-cache", "no-checkpoint", "no-both"])
+def test_live_plist_copies_reject_missing_sq_storage(tmp_path: Path, drop_keys: tuple[str, ...]) -> None:
+    common = _make_common(tmp_path)
+    blue, green = (_copy_hub(path, common, drop_keys=drop_keys) for path in LIVE_PLISTS)
     with pytest.raises(PairInvariantError) as error:
         validate_sq_generation_isolation(blue, green, require_paths=True)
     assert error.value.code == "SQ_CACHE_PATH_MISSING"
+    assert drop_keys[0] in str(error.value)
 
 
 def test_managed_pair_without_sq_is_compatible_until_strict_check(tmp_path: Path) -> None:
