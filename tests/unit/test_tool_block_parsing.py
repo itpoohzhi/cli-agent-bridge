@@ -17,6 +17,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from core import recovery_flags as rf  # noqa: E402
+from core import tool_block_parsing as parsing  # noqa: E402
 from core import tool_emulation as te  # noqa: E402
 from core.log_redaction import redact_log_text  # noqa: E402
 from core.tool_block_parsing import (  # noqa: E402
@@ -27,6 +28,13 @@ from core.tool_block_parsing import (  # noqa: E402
     loads_tolerant_json,
     recover_trailing_braces,
     repair_invalid_single_quote_escape,
+)
+from core.tool_block_telemetry import format_malformed_telemetry_suffix  # noqa: E402
+from core.tool_tail_contract import (  # noqa: E402
+    has_allowed_trailing_suffix,
+    is_allowed_tail_suffix,
+    parse_object_with_allowed_tail,
+    strip_allowed_trailing_noise,
 )
 from core.tool_turn_settle_policy import (  # noqa: E402
     ToolTurnSettleConfig,
@@ -107,6 +115,180 @@ def test_loads_tolerant_json_order_and_errors() -> None:
 
     with pytest.raises(ValueError, match="nested too deeply"):
         _ = loads_tolerant_json("[" * 60000 + "]" * 60000)
+
+
+_CALL = '{"name":"read","arguments":{"path":"x"}}'
+
+
+@pytest.mark.parametrize("tail,kind,default_suffix_allowed", [
+    ("]", "trailing_bracket", False),
+    ("]}", "trailing_bracket_brace", True),
+])
+def test_exact_bracket_tail_requires_repair_and_resilience(
+    tail: str, kind: str, default_suffix_allowed: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    suffix = " \t" + tail + "\r\n"
+    raw = _CALL + suffix
+    assert is_allowed_tail_suffix(suffix) == (False, "disallowed_tail")
+    assert is_allowed_tail_suffix(suffix, allow_bracket_tail=False) == (False, "disallowed_tail")
+    assert is_allowed_tail_suffix(suffix, allow_bracket_tail=True) == (True, kind)
+    assert has_allowed_trailing_suffix(raw) is default_suffix_allowed
+    assert has_allowed_trailing_suffix(raw, allow_bracket_tail=False) is default_suffix_allowed
+    assert has_allowed_trailing_suffix(raw, allow_bracket_tail=True)
+    assert strip_allowed_trailing_noise(raw) is None
+    assert strip_allowed_trailing_noise(raw, allow_bracket_tail=False) is None
+    assert strip_allowed_trailing_noise(raw, allow_bracket_tail=True) == _CALL
+    monkeypatch.delenv("BRIDGE_TOOL_RESILIENCE_MODE", raising=False)
+    assert loads_tolerant_json(raw, json_repair_enabled=True) == json.loads(_CALL)
+    assert recover_trailing_braces(raw) is None
+    with pytest.raises(ValueError):
+        loads_tolerant_json(raw, json_repair_enabled=False)
+    monkeypatch.setenv("BRIDGE_TOOL_RESILIENCE_MODE", "off")
+    with pytest.raises(ValueError):
+        loads_tolerant_json(raw, json_repair_enabled=True)
+
+
+@pytest.mark.parametrize("raw", [
+    '{"name":"read","arguments":{"paths":["a"]}',
+    'text {"a":[1]}',
+    _CALL + "]}",
+    '{"items":[{}]}',
+])
+def test_bracket_brace_ending_matches_base_suffix_precheck(raw: str) -> None:
+    assert has_allowed_trailing_suffix(raw)
+    assert has_allowed_trailing_suffix(raw, allow_bracket_tail=False)
+
+
+def test_bracket_brace_tail_is_rejected_by_default() -> None:
+    raw = _CALL + "]}"
+    assert strip_allowed_trailing_noise(raw) is None
+    assert strip_allowed_trailing_noise(raw, allow_bracket_tail=False) is None
+    assert not parse_object_with_allowed_tail(raw).ok
+    assert not parse_object_with_allowed_tail(raw, allow_bracket_tail=False).ok
+
+
+@pytest.mark.parametrize("tail", ["]", "]}"])
+@pytest.mark.parametrize("repair", [False, True])
+@pytest.mark.parametrize("body", [
+    '{"arguments":{}}', '{"name":" ","arguments":{}}', '{"name":"read"}',
+    '{"name":"read","arguments":{"x":1,"x":2}}', _CALL[:-1] + ",}",
+    r'{"name":"read","arguments":{"path":"bad\q"}}',
+    '{"name":"read","arguments":{"path":"a\nb"}}',
+])
+def test_bracket_tail_requires_intact_named_envelope(body: str, tail: str, repair: bool) -> None:
+    with pytest.raises(ValueError):
+        loads_tolerant_json(body + tail, json_repair_enabled=repair)
+
+
+@pytest.mark.parametrize("tail", ["]]", "] }", "]}}", "]>", "] prose", "],", ",]"])
+def test_bracket_tail_cannot_be_combined(tail: str) -> None:
+    assert is_allowed_tail_suffix(tail) == (False, "disallowed_tail")
+    assert is_allowed_tail_suffix(tail, allow_bracket_tail=True) == (False, "disallowed_tail")
+    assert strip_allowed_trailing_noise(_CALL + tail) is None
+    assert strip_allowed_trailing_noise(_CALL + tail, allow_bracket_tail=True) is None
+    with pytest.raises(ValueError):
+        loads_tolerant_json(_CALL + tail, json_repair_enabled=True)
+
+
+def test_bracket_ending_inside_json_object_is_not_trailing_noise() -> None:
+    raw = '{"items":[{}]}'
+    assert has_allowed_trailing_suffix(raw)
+    assert has_allowed_trailing_suffix(raw, allow_bracket_tail=True)
+    assert strip_allowed_trailing_noise(raw, allow_bracket_tail=True) is None
+
+
+@pytest.mark.parametrize("path", ["x", r"bad\q"])
+def test_outer_brace_repair_checks_candidate(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = '{"name":"read","arguments":{"path":"' + path + '"}'
+    expected = {"name": "read", "arguments": {"path": path}}
+    with pytest.raises(ValueError):
+        loads_tolerant_json(raw, json_repair_enabled=False)
+    candidates: list[str] = []
+    original = parsing._try_candidate
+
+    def observe(candidate: str, **kwargs: bool) -> tuple[bool, object]:
+        candidates.append(candidate)
+        return original(candidate, **kwargs)
+
+    monkeypatch.setattr(parsing, "_try_candidate", observe)
+    assert loads_tolerant_json(raw, json_repair_enabled=True) == expected
+    assert candidates[-1] == json.dumps(expected, separators=(",", ":"))
+
+
+@pytest.mark.parametrize("raw", [
+    '{"arguments":{}} noise',
+    '{"name":"  ","arguments":{}',
+    _CALL + " trailing prose",
+    _CALL + " Note: done.",
+    _CALL + " trailing prose }",
+])
+@pytest.mark.parametrize("repair", [False, True])
+def test_fallback_refuses_missing_name_and_inline_prose(raw: str, repair: bool) -> None:
+    with pytest.raises(ValueError):
+        loads_tolerant_json(raw, json_repair_enabled=repair)
+
+
+@pytest.mark.parametrize("repair", [False, True])
+@pytest.mark.parametrize("raw", [
+    pytest.param('{"arguments":{"path":"x"}}', id="args-only"),
+    pytest.param('{"name":"read","arguments":{"path":"x}}', id="truncated-string"),
+    pytest.param('{"name":"read","arguments":{"opts":{}', id="two-missing-braces"),
+    pytest.param('{"name":"read","name":"write","arguments":{}', id="duplicate-key"),
+    pytest.param(_CALL + "," + _CALL, id="two-calls"),
+    pytest.param("Please read the file.", id="prose"),
+    pytest.param(_CALL + "\n\nNote: see {here}.", id="object-prose-brace"),
+])
+def test_repair_never_emits_ambiguous_call(raw: str, repair: bool) -> None:
+    calls: list[object] = []
+    parser = te.ToolCallParser(lambda _: None, calls.append, strict_live=True)
+    parser.configure_json_repair(repair)
+    with pytest.raises(te.LiveParserError):
+        parser.feed("<tool_call>" + raw + "</tool_call>")
+        parser.finish()
+    assert not calls
+
+
+@pytest.mark.parametrize("raw,code,pos", [
+    ('{"SECRET_CANARY_TOKEN_987654":1,"SECRET_CANARY_TOKEN_987654":2}', "duplicate_key", -1),
+    (r'"\q"', "invalid_escape", 1),
+    ('"unfinished', "unterminated_string", 0),
+    ('{}]}', "extra_data", 2),
+    ('{"x":1', "expecting_delimiter", 6),
+    ('{"x":', "expecting_value", 5),
+    ('{oops', "other_json_error", 1),
+    ("[" * 60000 + "]" * 60000, "recursion_error", -1),
+    ('{"arguments":{}}', "none", -1),
+])
+def test_safe_json_diagnostic_codes(raw: str, code: str, pos: int) -> None:
+    suffix = format_malformed_telemetry_suffix(raw)
+    assert "SECRET_CANARY_TOKEN_987654" not in suffix
+    fields = dict(part.split("=", 1) for part in suffix.split())
+    assert fields["json_err"] == code
+    assert fields["err_pos"] == str(pos)
+
+
+@pytest.mark.parametrize("control,expected", [
+    ("", "false"), (r"\n", "false"), ("\n", "true"), ("\t", "true"), ("\x01", "true"),
+])
+def test_safe_diagnostics_ignore_escaped_string_brackets(control: str, expected: str) -> None:
+    raw = r'{"arguments":[{"x":"SECRET_CANARY_TOKEN_987654\"}]]' + control + r'\\"}' + "\r\n\t"
+    suffix = format_malformed_telemetry_suffix(raw)
+    assert "SECRET_CANARY_TOKEN_987654" not in suffix and "arguments" not in suffix
+    fields = dict(part.split("=", 1) for part in suffix.split())
+    assert (fields["brace_bal"], fields["bracket_bal"], fields["has_ctrl"]) == ("1", "1", expected)
+
+
+@pytest.mark.parametrize("raw", ["\f{}", "{}\x1c", '{"x":"abc\n'])
+def test_diagnostics_detect_controls_at_block_edges(raw: str) -> None:
+    assert "has_ctrl=true" in format_malformed_telemetry_suffix(raw)
+
+
+def test_redacted_log_carries_final_error_fields() -> None:
+    raw = _CALL + "]}"
+    log = format_malformed_tool_block_log(raw, redact_fn=lambda _: "***")
+    assert f"json_err=extra_data err_pos={len(_CALL)}" in log
+    assert "brace_bal=-1 bracket_bal=-1 has_ctrl=false" in log
+    assert "arguments" not in log
 
 
 def test_tool_close_cursor_chunk_invariance_reset_and_linear_time() -> None:
@@ -250,8 +432,9 @@ def test_tool_turn_settle_post_call_suppressed_clean_complete() -> None:
 
 def test_agy_tool_turn_cutoff_and_error_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     srv = _load_agy_server()
-    monkeypatch.setenv(rf.CONFIG_PATH_ENV, str(_ROOT / ".nonexistent-l1-cfg.json"))
-    monkeypatch.setenv(rf.POST_CALL_CUTOFF_FLAG_ENV, "1")
+    # _ToolTurn берёт готовый снимок, созданный при импорте сервера.
+    flags = srv.AgyFlagSnapshotStore(env={rf.POST_CALL_CUTOFF_FLAG_ENV: "1"})
+    monkeypatch.setattr(srv, "_GUARD_FLAGS_STORE", flags)
     monkeypatch.setattr(srv, "_log", lambda *_a, **_kw: None)
     tools = [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
     seen_calls: list[dict[str, object]] = []

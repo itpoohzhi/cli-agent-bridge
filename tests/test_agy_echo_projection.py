@@ -6,11 +6,13 @@ import json
 
 import pytest
 
+from adapters.agy_resume_decision_log import build_echo_policy
 from core import agy_resume_plan
 from core.agy_echo_projection import (
     EchoCall,
     EchoPolicy,
     ProjectionResult,
+    parse_assistant_segment,
     project_late_duplicates,
     verify_tool_results_for_calls,
 )
@@ -22,6 +24,7 @@ from core.agy_resume_plan import (
     select_delta,
     shape_fingerprint,
 )
+from core.agy_tool_guard_flags import AgyToolGuardFlags
 from core.prompt_rendering import _render_message, escape_role_delimiters
 
 _PREFIX = "System: rules\nUser: check files\n"
@@ -123,6 +126,97 @@ def test_baseline_active_projection_resumes() -> None:
     tail = _tail(_ANSWER, _BASE_SURVIVING)
     decision = _decide(_BASE_CALLS, tail)
     assert decision == DeltaDecision(tail, "resumed", dropped=1, dedup_candidate=True)
+
+
+_PATCH: CallSpec = ("p1", "patch", {"path": "b"})
+_PATCH_DUP: CallSpec = ("p2", "patch", {"path": "b"})
+_TERMINAL: CallSpec = ("t1", "terminal", {"command": "pwd"})
+_TERMINAL_DUP: CallSpec = ("t2", "terminal", {"command": "pwd"})
+_SCHEMAS = {" read_file ": {}, "patch": {}, "terminal": {}}
+_MIXED_CALLS = (_C1, _PATCH, _C3, _TERMINAL, _PATCH_DUP, _C4, _TERMINAL_DUP)
+_MIXED_SURVIVING = (_C1, _PATCH, _TERMINAL, _C4)
+
+
+def _schema_dedup_policy(tool_schemas: object = _SCHEMAS) -> EchoPolicy:
+    flags = AgyToolGuardFlags(echo_dedup_mode="active", echo_dedup_all_tools_enabled=True)
+    return build_echo_policy(flags, tool_schemas)
+
+
+def test_schema_dedup_is_disabled_by_default() -> None:
+    flags = AgyToolGuardFlags(echo_dedup_mode="active")
+    policy = build_echo_policy(flags, _SCHEMAS)
+
+    assert policy.repeatable_tool_names == frozenset()
+    assert _decide(_MIXED_CALLS, _tail(_ANSWER, _MIXED_SURVIVING), policy=policy) == DeltaDecision("", "echo_mismatch")
+
+
+@pytest.mark.parametrize(
+    ("schemas", "expected"),
+    [
+        ({" read_file ": {"name": "untrusted_value"}, " ": {}, 1: {}}, frozenset({"read_file"})),
+        ([{"name": " read_file "}, {"function": {"name": " patch "}}, {"function": 1}, "terminal"],
+         frozenset({"read_file", "patch"})),
+        ("read_file", frozenset()),
+        (b"read_file", frozenset()),
+        (None, frozenset()),
+    ],
+)
+def test_schema_dedup_extracts_only_valid_names(schemas: object, expected: frozenset[str]) -> None:
+    assert _schema_dedup_policy(schemas).repeatable_tool_names == expected
+
+
+def test_schema_dedup_extends_the_selected_allowlist_and_fails_closed() -> None:
+    flags = AgyToolGuardFlags(
+        echo_dedup_mode="active", exact_tool_result_mode="active",
+        repeatable_tool_names=frozenset({"grep_search"}), echo_dedup_all_tools_enabled=True,
+    )
+    schemas = iter([{"name": "read_file"}])
+    assert build_echo_policy(flags, schemas) == EchoPolicy("active", "active", frozenset({"grep_search", "read_file"}))
+    assert build_echo_policy(flags, _SCHEMAS, repeatable_tool_names=[" stat_file "]).repeatable_tool_names == frozenset(
+        {"stat_file", "read_file", "patch", "terminal"}
+    )
+    corrupt = AgyToolGuardFlags(echo_dedup_mode="active", echo_dedup_all_tools_enabled=True, corrupt=True)
+    assert build_echo_policy(corrupt, _SCHEMAS, repeatable_tool_names=["stat_file"]) == EchoPolicy()
+
+
+@pytest.mark.parametrize(
+    ("original", "surviving", "dropped"),
+    [((_C1, _C3, _C5), (_C1,), 2), (_MIXED_CALLS, _MIXED_SURVIVING, 3)],
+    ids=["read_file_only", "read_file_patch_terminal"],
+)
+def test_schema_dedup_resumes_with_first_ids_in_order(
+    original: Sequence[CallSpec], surviving: Sequence[CallSpec], dropped: int,
+) -> None:
+    tail = _tail(_ANSWER, surviving)
+    decision = _decide(original, tail, policy=_schema_dedup_policy())
+
+    assert decision == DeltaDecision(tail, "resumed", dropped=dropped, dedup_candidate=True)
+    segment = parse_assistant_segment(decision.delta)
+    assert segment is not None
+    assert tuple(call_id for _, _, call_id in segment.calls) == tuple(call_id for call_id, _, _ in surviving)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        _tail(_ANSWER, (_C1, _PATCH, _TERMINAL)),
+        _tail(_ANSWER, (_C3, _PATCH, _TERMINAL, _C4)),
+        _tail(_ANSWER, _MIXED_SURVIVING, [("c1", "ok"), ("p1", "ok"), ("t1", "ok")]),
+        _tail(_ANSWER, (_C1, ("p1", "patch", {"path": "changed"}), _TERMINAL, _C4)),
+    ],
+    ids=["drop_unique_call", "keep_later_id", "missing_result", "changed_args"],
+)
+def test_schema_dedup_rejects_other_echo_changes(tail: str) -> None:
+    assert _decide(_MIXED_CALLS, tail, policy=_schema_dedup_policy()) == DeltaDecision("", "echo_mismatch")
+
+
+def test_schema_dedup_requires_exact_echo_for_tools_outside_schemas() -> None:
+    original = (_C1, _C2, _C3, ("c2b", "write_file", {"path": "b"}))
+    policy = _schema_dedup_policy()
+    tail = _tail(_ANSWER, original)
+
+    assert _decide(original, tail, policy=policy) == DeltaDecision(tail, "resumed")
+    assert _decide(original, _tail(_ANSWER, (_C1, _C2)), policy=policy) == DeltaDecision("", "echo_mismatch")
 
 
 @pytest.mark.parametrize(

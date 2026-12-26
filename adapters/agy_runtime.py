@@ -323,7 +323,7 @@ class AgyRuntime:
         except LiveParserError as exc:
             # strict_live отклонил битый вызов инструмента: сырой текст клиенту не уходит.
             stream.cancel_hard("live_invalidated")
-            return TurnResult(state="live_invalidated", rc=1, err=str(exc)[:500], events=(), usage=stream.usage)
+            return TurnResult(state="live_invalidated", rc=1, err=str(exc)[:500], events=(), usage=stream.usage, error_kind=exc.error_kind)
 
     def _pump(self, stream: _TurnStream, snap: AgyConfigSnapshot, lines: Iterator[str], driver: AgyStreamJsonDriver) -> TurnResult:
         """Читает кадры до терминала или отсечки по лимиту вызовов."""

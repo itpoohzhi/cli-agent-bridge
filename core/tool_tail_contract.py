@@ -7,12 +7,15 @@ from dataclasses import dataclass
 from typing import Final, cast
 
 DEFAULT_MAX_EXTRA_BRACES: Final[int] = 16
+BRACKET_TAILS: Final = frozenset({"trailing_bracket", "trailing_bracket_brace"})
 _WS: Final[str] = " \t\r\n"
 
 __all__ = [
+    "BRACKET_TAILS",
     "DEFAULT_MAX_EXTRA_BRACES",
     "TailParseResult",
     "has_allowed_trailing_suffix",
+    "has_inline_prose",
     "is_allowed_tail_suffix",
     "parse_object_with_allowed_tail",
     "strip_allowed_trailing_noise",
@@ -92,11 +95,14 @@ def is_allowed_tail_suffix(
     tail: str,
     *,
     max_extra_braces: int = DEFAULT_MAX_EXTRA_BRACES,
+    allow_bracket_tail: bool = False,
 ) -> tuple[bool, str]:
-    """Validate legacy tails or exactly one comma, slash, or comma plus quote."""
+    """Классифицирует точный хвост без внешних пробельных символов JSON."""
     trimmed = tail.strip(_WS)
     if not trimmed:
         return True, "clean"
+    if allow_bracket_tail and trimmed in {"]", "]}"}:
+        return True, "trailing_bracket" if trimmed == "]" else "trailing_bracket_brace"
     if trimmed in {",", "/"}:
         return True, "trailing_comma" if trimmed == "," else "trailing_slash"
     if trimmed.startswith(",") and trimmed[1:].strip(_WS) == '"':
@@ -114,6 +120,17 @@ def is_allowed_tail_suffix(
     if braces > max(0, max_extra_braces):
         return False, "too_many_braces"
     return True, _classify_tail_kind(braces, has_gt, end_mark)
+
+
+def has_inline_prose(text: str, candidate: str) -> bool:
+    """После удаления шума отличает фразу от одиночного слова и отдельного абзаца."""
+    body = text.lstrip(_WS)
+    if not body.startswith(candidate):
+        return False
+    tail = body[len(candidate):].rstrip(_WS)
+    words = tail.lstrip(_WS)
+    gap = tail[:len(tail) - len(words)]
+    return bool(words) and not words.isalpha() and gap.count("\n") < 2
 
 
 def _raw_decode_object(body: str, *, strict: bool) -> tuple[object | None, int, str]:
@@ -141,6 +158,7 @@ def parse_object_with_allowed_tail(
     *,
     max_extra_braces: int = DEFAULT_MAX_EXTRA_BRACES,
     strict: bool = False,
+    allow_bracket_tail: bool = False,
 ) -> TailParseResult:
     """Разбирает первый JSON-объект и валидирует хвост по конечной грамматике."""
     body = text.lstrip(_WS)
@@ -154,6 +172,7 @@ def parse_object_with_allowed_tail(
     tail_ok, tail_kind = is_allowed_tail_suffix(
         body[end:],
         max_extra_braces=max_extra_braces,
+        allow_bracket_tail=allow_bracket_tail,
     )
     if not tail_ok:
         return TailParseResult(False, None, tail_kind, end, tail_kind)
@@ -164,20 +183,29 @@ def strip_allowed_trailing_noise(
     text: str,
     *,
     max_extra_braces: int = DEFAULT_MAX_EXTRA_BRACES,
+    allow_bracket_tail: bool = False,
 ) -> str | None:
     """Возвращает срез `body[:end]` при непустом допустимом хвосте, иначе None."""
     body = text.lstrip(_WS)
-    result = parse_object_with_allowed_tail(body, max_extra_braces=max_extra_braces)
+    result = parse_object_with_allowed_tail(
+        body, max_extra_braces=max_extra_braces, allow_bracket_tail=allow_bracket_tail,
+    )
     if not result.ok or result.tail_kind == "clean":
         return None
     return body[: result.end_pos]
 
 
-def has_allowed_trailing_suffix(prefix: str) -> bool:
-    """Быстро проверяет окончание `}` с опциональным `>` и `;` или `"`."""
+def has_allowed_trailing_suffix(prefix: str, *, allow_bracket_tail: bool = False) -> bool:
+    """Синтаксически проверяет хвост без разбора JSON, сканируя только окончание.
+
+    После `}` допускаются необязательные `>` и завершающий знак `;`, `"`, `/` или `,`.
+    Окончание `}` с последующей `]` допускается только при `allow_bracket_tail=True`.
+    """
     rest = prefix.rstrip(_WS)
     if not rest:
         return False
+    if allow_bracket_tail and rest.endswith("]"):
+        return rest[:-1].rstrip(_WS).endswith("}")
     if rest[-1] in ';",/':
         quote = rest[-1] == '"'
         rest = rest[:-1].rstrip(_WS)

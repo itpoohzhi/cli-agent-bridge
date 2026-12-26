@@ -1,9 +1,4 @@
-"""Durable-регистрация passthrough-хода и учёт его исхода (REQ-008/011, AD-005/011, CD-001).
-
-Единственный владелец отображения ``client X-Turn-Id -> qualified turn_id`` (``_records``); регистрация,
-снапшот и owner-проверки — только публичные API ``TurnSessionManager`` (retention/TTL остаются у него).
-Сюда же вынесены ``passthrough_headers`` и терминальный учёт исхода (``record_outcome``/``flush_terminal``).
-"""
+"""Учёт исхода passthrough-хода и привязка X-Turn-Id к ходу в TurnSessionManager (REQ-008/011, AD-005/011, CD-001)."""
 from __future__ import annotations
 
 import json
@@ -24,6 +19,7 @@ from core.quarantine_outcome import QuarantineOutcome, apply_outcome, penalty_fi
 from core.refusal_dispatch_policy import is_sq_outcome_eligible
 from core.refusal_policy import quarantine_refusal_view, quarantine_sink_view
 from core.route_attempts import BRIDGE_OWNER, RouteRefusal, build_georouter_headers
+from core.turn_error_outcome import classify_passthrough_format_error
 from core.turn_session_manager import MAX_TURN_TEXT_BYTES
 
 PASSTHROUGH_BACKEND_KIND = "passthrough"
@@ -114,7 +110,7 @@ def record_outcome(handler: Any, host: Any, sink: Any, model_id: str, origin: tu
     (transport, error), lease = origin, handler._current_lease()
     sink.status = error.status_code if error is not None else sink.status
     model_id, error_type = _canonical_model_and_err(host, sink, model_id)
-    discard = host._passthrough_discard_reason(sink.status, error_type)
+    discard = host._passthrough_discard_reason(sink.status, error_type) or classify_passthrough_format_error(error_type) or ""
     gone = classify_passthrough_client_gone(sink)
     if gone.is_gone or discard:
         reason = gone.reason if gone.is_gone else discard

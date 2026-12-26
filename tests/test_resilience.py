@@ -18,13 +18,20 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import server  # noqa: E402
+from adapters.agy_runtime import AgyRuntime  # noqa: E402
+from core import passthrough_turn_store  # noqa: E402
+from core.backend_adapter import TurnContext, TurnResult  # noqa: E402
+from core.lossless_turn_delivery import SyntheticAckGate  # noqa: E402
 from core.stream_framing import build_stream_error_chunk, format_sse_event  # noqa: E402
+from core.tool_emulation import LiveParserError  # noqa: E402
+from core.turn_dispatch import _format_turn_output  # noqa: E402
 from core.resilience import (  # noqa: E402
     BulkheadCapacityExceeded,
     CircuitBreaker,
@@ -44,6 +51,110 @@ ALL_ON = {
     "BULKHEAD_ENABLED": True,
     "RETRY_ENABLED": True,
 }
+
+
+@pytest.mark.parametrize("error_kind", [
+    "malformed_tool_call", "unclosed_tool_call", "unauthorized_tool_call",
+])
+def test_req001_cli_format_errors_are_neutral(
+    monkeypatch: pytest.MonkeyPatch, error_kind: str
+) -> None:
+    lease, tracker = Mock(), Mock()
+    monkeypatch.setattr(server, "_PENALTY_TRACKER", tracker)
+    out = {"state": "live_invalidated", "rc": 1, "error_kind": error_kind}
+
+    for _ in range(5):
+        server.Handler._record_turn_outcome(lease, out, {"code": 502}, "m1")
+
+    assert lease.mock_calls == [call.record_discard(error_kind)] * 5
+    assert tracker.mock_calls == []
+
+
+@pytest.mark.parametrize(("state", "error_kind"), [
+    ("live_invalidated", "repetition_loop"),
+    ("live_invalidated", "run_q_overflow"),
+    ("live_invalidated", "retract"),
+    ("live_invalidated", "response_filter"),
+    ("live_invalidated", ""),
+    ("live_invalidated", None),
+    ("live_invalidated", "unknown_kind"),
+    ("backend_error", None),
+])
+def test_req001_cli_other_errors_are_penalized(
+    monkeypatch: pytest.MonkeyPatch, state: str, error_kind: str | None
+) -> None:
+    lease, tracker = Mock(), Mock()
+    monkeypatch.setattr(server, "_PENALTY_TRACKER", tracker)
+    out = {"state": state, "rc": 1, "error_kind": error_kind, "err": "malformed_tool_call"}
+
+    server.Handler._record_turn_outcome(lease, out, {"code": 502}, "m1")
+
+    assert lease.mock_calls == [call.record_failure()]
+    assert tracker.mock_calls == [call.record_start_failure("m1", state)]
+
+
+@pytest.mark.parametrize(("error_code", "status", "client_gone", "discard"), [
+    ("tool_call_parse_error", 200, False, "malformed_tool_call"),
+    ("upstream_tool_mode_violation", 200, False, "unauthorized_tool_call"),
+    ("upstream_repetition_loop", 200, False, None),
+    ("upstream_response_filter", 200, False, None),
+    ("bad_gateway", 502, False, None),
+    ("tool_call_parse_error", 504, False, "turn_timeout_or_stream_incomplete"),
+    ("tool_call_parse_error", 504, True, "client_disconnected"),
+])
+def test_req001_passthrough_outcomes(
+    monkeypatch: pytest.MonkeyPatch, error_code: str, status: int,
+    client_gone: bool, discard: str | None,
+) -> None:
+    lease, apply_outcome, release_probe = Mock(), Mock(), Mock()
+    monkeypatch.setattr(passthrough_turn_store, "apply_outcome", apply_outcome)
+    monkeypatch.setattr(server, "_PENALTY_TRACKER", SimpleNamespace(release_probe=release_probe))
+    handler = SimpleNamespace(_current_lease=lambda: lease, _trace=SimpleNamespace(request_id="req-1"))
+    sink = SimpleNamespace(status=status, error_type=lambda: error_code, _client_gone_flag=client_gone)
+
+    passthrough_turn_store.record_outcome(handler, server, sink, "m1", ("b1", None))
+
+    if discard is not None:
+        assert lease.mock_calls == [call.record_discard(discard)]
+        release_probe.assert_called_once_with("m1", "b1", "req-1", discard)
+        apply_outcome.assert_not_called()
+    else:
+        release_probe.assert_not_called()
+        assert lease.mock_calls == [call.record_failure()]
+
+
+def test_req001_agy_runtime_preserves_parser_error_kind(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = AgyRuntime(Mock(), Mock(), resume=Mock())
+    ctx = TurnContext(model="m1", effort="", prompt="test")
+    error = LiveParserError("invalid tool call", error_kind="malformed_tool_call")
+    monkeypatch.setattr(runtime, "_pump", Mock(side_effect=error))
+
+    result = runtime._consume((ctx, None), Mock(), SyntheticAckGate(0), iter(()), Mock())
+
+    assert (result.state, result.rc, result.error_kind) == (
+        "live_invalidated", 1, "malformed_tool_call",
+    )
+
+
+@pytest.mark.parametrize("error_kind", ["malformed_tool_call", ""])
+def test_req001_turn_dispatch_preserves_error_kind_for_outcome(
+    monkeypatch: pytest.MonkeyPatch, error_kind: str
+) -> None:
+    lease, tracker = Mock(), Mock()
+    monkeypatch.setattr(server, "_PENALTY_TRACKER", tracker)
+    result = TurnResult(state="live_invalidated", rc=1, error_kind=error_kind)
+
+    out = _format_turn_output(result, "agy")
+    server.Handler._record_turn_outcome(lease, out, {"code": 502}, "m1")
+
+    if error_kind:
+        assert out["error_kind"] == error_kind
+        assert lease.mock_calls == [call.record_discard(error_kind)]
+        assert tracker.mock_calls == []
+    else:
+        assert "error_kind" not in out
+        assert lease.mock_calls == [call.record_failure()]
+        assert tracker.mock_calls == [call.record_start_failure("m1", "live_invalidated")]
 
 
 class FakeClock:

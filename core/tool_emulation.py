@@ -296,13 +296,13 @@ def _parse_tool_call_block(
 class LiveParserError(Exception):
     """Strict-live (AD-002): recognized `<tool_call>` блок невалиден либо не закрыт.
 
-    Поднимается только при `strict_live=True`; legacy-режим (stream=false либо
-    без sink) этот блок, как раньше, молча отдаёт текстом — исключение означает
-    fail-close всего live-хода (сырой XML клиенту не уходит).
+    При `strict_live=True` исключение завершает весь ход без выдачи сырого XML.
+    Legacy-режим (stream=false либо без sink) отдаёт блок текстом.
     """
 
-    def __init__(self, *args: object) -> None:
+    def __init__(self, *args: object, error_kind: str = "") -> None:
         super().__init__(*(redact_log_text(str(arg)) for arg in args))
+        self.error_kind: str = error_kind
 
 
 def _is_quoted_open(text: str, start: int) -> bool:
@@ -988,7 +988,7 @@ class ToolCallParser:
         if self._allowed_tools is None or name in self._allowed_tools:
             return True
         if self.strict_live:
-            raise LiveParserError(f"unauthorized tool: {name}")
+            raise LiveParserError(f"unauthorized tool: {name}", error_kind="unauthorized_tool_call")
         return False
 
     def _emit_invoke_call(self, name: str, arguments: dict) -> None:
@@ -1086,7 +1086,7 @@ class ToolCallParser:
                 self._finish_active_block(recovered, open_tag, close_tag)
             elif inner_so_far.strip():
                 if self.strict_live:
-                    raise LiveParserError("unclosed tool_call block")
+                    raise LiveParserError("unclosed tool_call block", error_kind="unclosed_tool_call")
                 self._emit(self._active[0] + inner_so_far)
             self._active = self._scanner = None
         self._drain(final=True)
@@ -1237,7 +1237,7 @@ class ToolCallParser:
             return
         if self.strict_live:
             _log_malformed_tool_block(inner, self._diagnostic_window_chars, self._diagnostic_redact_margin_chars)
-            raise LiveParserError("malformed tool_call block")
+            raise LiveParserError("malformed tool_call block", error_kind="malformed_tool_call")
         self._emit(open_tag + inner + close_tag)
 
     def _feed_active(self, text: str) -> None:
@@ -1939,7 +1939,7 @@ class StreamNormalizer:
             self._post_call_state = _tpcp.PostCallFSM.decide(self._post_call_state, _tpcp.PostCallEvent.UNCLOSED_AT_EOF, self._post_call_ctx()).next_state
             rf = _tfr.redact_tool_fragment(raw)
             logger.warning("unclosed_tool_call frag=%s sha8=%s", rf.fragment, rf.snippet_sha8)
-            raise LiveParserError("unclosed tool_call block")
+            raise LiveParserError("unclosed tool_call block", error_kind="unclosed_tool_call")
         self._feed_parser(raw)
         self._buf, self._state, self._tool_buf = "", "text", None
         return False

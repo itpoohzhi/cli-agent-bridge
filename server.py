@@ -230,6 +230,7 @@ from core.http_usage import (  # noqa: E402
     sse_usage_chunk,
 )
 from core.turn_dispatch import ToolSchemaScope, dispatch_turn  # noqa: E402
+from core.turn_error_outcome import classify_neutral_format_error  # noqa: E402
 from core.request_telemetry import RequestTelemetryStore  # noqa: E402
 from core.agy_auth_metadata import capture_agy_slot_header  # noqa: E402
 from core.telemetry_hooks import (  # noqa: E402
@@ -5479,7 +5480,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
         proc_watchdog = ProcessWatchdog(log_fn=_log) if watchdog_enabled else None
         watchdog_seeded_pid = [0]
 
-        def state(name: str, rc: int, err: str = "") -> dict:
+        def state(name: str, rc: int, err: str = "", error_kind: str = "") -> dict:
             return {
                 "rc": rc,
                 "text": "".join(pieces),
@@ -5487,6 +5488,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
                 "result": result_ev,
                 "state": name,
                 "err": err,
+                "error_kind": error_kind,
                 "session_id": result_ev.get("session_id") or "",
                 "duration_ms": result_ev.get("duration_ms"),
                 "num_turns": result_ev.get("num_turns"),
@@ -5715,7 +5717,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
                         else:
                             add_content(text)
                     except LiveParserError as exc:
-                        return state("live_invalidated", 1, str(exc)[:500])
+                        return state("live_invalidated", 1, str(exc)[:500], exc.error_kind)
                     except _LiveBudgetExceeded:
                         return state(
                             "delivery_budget",
@@ -5770,7 +5772,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
                     try:
                         parser.finish()  # досбрасываем хвост незакрытого блока текстом
                     except LiveParserError as exc:
-                        return state("live_invalidated", 1, str(exc)[:500])
+                        return state("live_invalidated", 1, str(exc)[:500], exc.error_kind)
                     except _LiveBudgetExceeded:
                         return state(
                             "delivery_budget",
@@ -5788,7 +5790,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
                         else:
                             add_content(final_text)
                     except LiveParserError as exc:
-                        return state("live_invalidated", 1, str(exc)[:500])
+                        return state("live_invalidated", 1, str(exc)[:500], exc.error_kind)
                     except _LiveBudgetExceeded:
                         return state(
                             "delivery_budget",
@@ -6843,19 +6845,16 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
             lease.record_success()
             if model_id:
                 _PENALTY_TRACKER.record_start_success(model_id)
-        elif out.get("state") in _RESILIENCE_NEUTRAL_STATES:
-            # Локальная перегрузка/хранилище моста — не вина бэкенда: брейкер не штрафуем.
-            lease.record_discard(str(out.get("state")))
+            return
+        state = out.get("state")
+        neutral = state if state in _RESILIENCE_NEUTRAL_STATES else classify_neutral_format_error(out.get("error_kind"))
+        if neutral:
+            lease.record_discard(str(neutral))
         else:
             lease.record_failure()
             if model_id:
-                reason = str(
-                    out.get("error") or out.get("state") or "rc_non_zero"
-                ).strip()[:120]
-                _PENALTY_TRACKER.record_start_failure(
-                    model_id,
-                    reason,
-                )
+                reason = str(out.get("error") or state or "rc_non_zero").strip()[:120]
+                _PENALTY_TRACKER.record_start_failure(model_id, reason)
 
     def _current_lease(self) -> ResilienceLease:
         """Lease текущего запроса; вне `_serve_resilient` (тесты, прямой вызов) — пустой (no-op)."""
