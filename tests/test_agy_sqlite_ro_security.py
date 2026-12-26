@@ -215,3 +215,15 @@ def test_expired_anchor_never_opens(
     monkeypatch.setattr(ro, "monotonic", lambda: 5.0)
     result = ro.read_sqlite_max_idx(db, deadline_s=5.0)
     assert (result.status, result.max_idx) == (ro.SqliteReadStatus.CANCELLED, None)
+
+
+def test_missing_db_returns_missing_status(tmp_path: Path) -> None:
+    db = tmp_path / "absent.db"
+    assert (
+        ro.read_sqlite_snapshot(db, conv_dir=tmp_path).status
+        is ro.SqliteReadStatus.MISSING
+    )
+    assert (
+        ro.read_sqlite_max_idx(db, conv_dir=tmp_path).status
+        is ro.SqliteReadStatus.MISSING
+    )
