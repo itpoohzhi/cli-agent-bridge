@@ -289,6 +289,6 @@ def test_clm06_atomic_host_memory_reservation(tmp_path: Path) -> None:
     flips = [0]
     def flip_owns(slot: object, epoch: int) -> bool:
         flips[0] += 1
-        return orig_owns(slot, epoch) if flips[0] == 1 else False  # type: ignore[arg-type]
+        return orig_owns(slot, epoch) if flips[0] <= 2 else False  # type: ignore[arg-type]
     fp._owns_slot = flip_owns  # type: ignore[method-assign] # pyright: ignore[reportPrivateUsage]
     assert fp.execute_if_eligible(_ctx("fenced"), late_sink).state == "error" and delivered == []  # type: ignore[union-attr]
