@@ -91,10 +91,16 @@ class _ClaimSpy:
             self.post_claim_restore += 1
 
 
-def _run_t2_failure(
-    case: str, resume: AgyTurnResume, store: AgyConversationStore,
-    ident: _Identity, spy: _ClaimSpy, key: tuple[str, str],
-) -> tuple[TurnResult | None, list[tuple[str, str]]]:
+@dataclass(frozen=True)
+class _T2Harness:
+    resume: AgyTurnResume
+    store: AgyConversationStore
+    ident: _Identity
+    spy: _ClaimSpy
+    key: tuple[str, str]
+
+
+def _run_t2_failure(case: str, h: _T2Harness) -> tuple[TurnResult | None, list[tuple[str, str]]]:
     logged: list[tuple[str, str]] = []
     real_log = dlog.log_attempt_decision
 
@@ -105,7 +111,7 @@ def _run_t2_failure(
     def execute_t2(attempt: ResumeAttempt) -> TurnResult:
         assert attempt.is_resume is True and attempt.ctx.conversation_id == _CID_T1
         assert attempt.prompt == _DELTA_T2
-        spy.check(store, key)
+        h.spy.check(h.store, h.key)
         if case in ("broken_pipe", "cid_mismatch"):
             _feed_guard(attempt, cid=_CID_T1, terminal=False)
             raise BrokenPipeError("delta pipe broken") if case == "broken_pipe" else ResumeCidMismatch("cid drifted")
@@ -113,15 +119,15 @@ def _run_t2_failure(
             raise RuntimeError("boom after delta")
         _feed_guard(attempt, cid=_CID_T1, terminal=True)
         res = attempt.settle(cast("Any", _FakeProc()), TurnResult(state="done", rc=1, text="echo-2", usage=Usage(input_tokens=20)))
-        spy.check(store, key)
+        h.spy.check(h.store, h.key)
         return res
 
     with patch.object(dlog, "log_attempt_decision", side_effect=spy_log):
         if case == "abort_settle_rc1":
-            return resume.run(_req(_PROMPT_T2, ident), execute_t2), logged
+            return h.resume.run(_req(_PROMPT_T2, h.ident), execute_t2), logged
         expected: type[BaseException] = ResumeStreamTainted if case in ("broken_pipe", "cid_mismatch") else RuntimeError
         with pytest.raises(expected):
-            resume.run(_req(_PROMPT_T2, ident), execute_t2)
+            h.resume.run(_req(_PROMPT_T2, h.ident), execute_t2)
         return None, logged
 
 
@@ -153,7 +159,7 @@ def test_claim_not_restored_after_post_delta_failure(case: str) -> None:
         patch.object(store, "claim", side_effect=wrap_claim),
         patch.object(store, "commit", side_effect=wrap_commit),
     ):
-        result, logged = _run_t2_failure(case, resume, store, ident, spy, key)
+        result, logged = _run_t2_failure(case, _T2Harness(resume, store, ident, spy, key))
 
     spy.check(store, key)
     assert len(spy.claimed_epochs) == 1 and spy.claimed_epochs[0] is not None

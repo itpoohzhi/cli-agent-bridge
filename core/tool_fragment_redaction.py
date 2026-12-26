@@ -76,20 +76,23 @@ def _placeholder(value: object) -> str:
     return "<obj>" if isinstance(value, dict) else "<arr>"
 
 
+def _render_key(key: str) -> str:
+    safe_key = _SAFE_KEY_RE.fullmatch(key) is not None and _CREDENTIAL_SHAPE_RE.search(key) is None
+    return f'"{key}"' if safe_key else f'"<key:{len(key)}>"'
+
+
+def _render_value(key: str, value: object, *, envelope: bool, nest: bool) -> str:
+    if nest and key in _NESTED_KEYS and isinstance(value, dict):
+        is_fn = key == "function"
+        return _render_object(cast("dict[str, object]", value), envelope=is_fn, nest=is_fn)
+    if envelope and key == "name" and isinstance(value, str) and _safe_name(value):
+        return f'"{value}"'
+    return _placeholder(value)
+
+
 def _render_object(obj: dict[str, object], *, envelope: bool, nest: bool) -> str:
     """Конверт и один уровень аргументов; более глубокие структуры — только тип."""
-    parts: list[str] = []
-    for key, value in obj.items():
-        safe_key = _SAFE_KEY_RE.fullmatch(key) is not None and _CREDENTIAL_SHAPE_RE.search(key) is None
-        shown = f'"{key}"' if safe_key else f'"<key:{len(key)}>"'
-        if nest and key in _NESTED_KEYS and isinstance(value, dict):
-            child = cast("dict[str, object]", value)
-            rendered = _render_object(child, envelope=key == "function", nest=key == "function")
-        elif envelope and key == "name" and isinstance(value, str) and _safe_name(value):
-            rendered = f'"{value}"'
-        else:
-            rendered = _placeholder(value)
-        parts.append(f"{shown}:{rendered}")
+    parts = [f"{_render_key(key)}:{_render_value(key, value, envelope=envelope, nest=nest)}" for key, value in obj.items()]
     return "{" + ",".join(parts) + "}"
 
 
@@ -107,6 +110,23 @@ def _render_json(raw: str) -> str | None:
     return head + _render_object(cast("dict[str, object]", parsed), envelope=True, nest=True) + tail
 
 
+def _mask_literal(text: str) -> str:
+    if text == "null":
+        return "<null>"
+    return "<bool>" if text in ("true", "false") else "<num>"
+
+
+def _mask_string(match: re.Match[str], raw: str, name_start: int) -> str:
+    text = match.group(0)
+    closed = len(text) > 1 and text.endswith(text[0])
+    content = text[1:-1] if closed else text[1:]
+    if match.start() == name_start and _safe_name(content):
+        return text
+    if closed and content in _KNOWN_KEYS and _KEY_COLON_RE.match(raw, match.end()):
+        return text
+    return "<redacted-secret>" if _SECRET_HINT_RE.search(content) else f"<str:{len(content)}>"
+
+
 def _mask_token(match: re.Match[str], raw: str, name_start: int) -> str:
     kind, text = match.lastgroup, match.group(0)
     if kind == "tag":
@@ -116,15 +136,9 @@ def _mask_token(match: re.Match[str], raw: str, name_start: int) -> str:
     if kind == "space":
         return " "
     if kind == "literal":
-        return "<null>" if text == "null" else "<bool>" if text in ("true", "false") else "<num>"
+        return _mask_literal(text)
     if kind == "string":
-        closed = len(text) > 1 and text.endswith(text[0])
-        content = text[1:-1] if closed else text[1:]
-        if match.start() == name_start and _safe_name(content):
-            return text
-        if closed and content in _KNOWN_KEYS and _KEY_COLON_RE.match(raw, match.end()):
-            return text
-        return "<redacted-secret>" if _SECRET_HINT_RE.search(content) else f"<str:{len(content)}>"
+        return _mask_string(match, raw, name_start)
     return "<redacted-secret>" if _SECRET_HINT_RE.search(text) else "<redacted>"
 
 

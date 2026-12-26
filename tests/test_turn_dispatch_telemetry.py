@@ -263,7 +263,7 @@ def test_live_bridge_malformed_log_carries_dispatch_metadata(
     monkeypatch.setattr(live_outcome, "read_tool_json_repair_enabled_ssot", reader)
     def run(turn: TurnContext, writer: _SseWriter) -> TurnResult:
         bridge = live_outcome.LiveToolStreamBridge(emulate_tools=turn.emulate_tools, sse_writer=writer,
-                                                   tool_schemas=turn.tool_schemas, turn_seed="synthetic-seed")
+                                                   tool_schemas=turn.tool_schemas).configure_turn_seed("synthetic-seed")
         bridge.on_sse_event("content", f"<tool_call>{_BAD_BLOCK}</tool_call>")
         return TurnResult(text="unreachable")
     with caplog.at_level(logging.WARNING, logger="core.tool_emulation"):

@@ -156,18 +156,20 @@ def _run_claude_execution(
     return [_call_name(c) for c in calls], None
 
 
+def _imported_module_names(tree: ast.AST) -> list[str]:
+    names: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            names.append(node.module)
+        elif isinstance(node, ast.Import):
+            names.extend(alias.name for alias in node.names)
+    return names
+
+
 def test_claude_p_bridge_isolated_from_agy_config_and_guard_module() -> None:
     source = _CLAUDE_PATH.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(_CLAUDE_PATH))
-    bad_from = [
-        n.module or "" for n in ast.walk(tree)
-        if isinstance(n, ast.ImportFrom) and "agy_tool_guard_flags" in (n.module or "")
-    ]
-    bad_imp = [
-        a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names
-        if "agy_tool_guard_flags" in a.name
-    ]
-    assert not (bad_from or bad_imp)
+    assert not [name for name in _imported_module_names(tree) if "agy_tool_guard_flags" in name]
     assert _AGY_ENV not in source and _AGY_TAIL not in source
     assert callable(cast("Callable[..., bool]", _claude_srv().read_post_call_tail_scan_enabled))
 

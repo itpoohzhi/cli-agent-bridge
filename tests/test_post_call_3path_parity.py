@@ -207,12 +207,12 @@ def _echo_mode_effect(flags: Any) -> tuple[str, str]:
 
 
 @pytest.mark.parametrize("chunks", _CHUNK_SETS, ids=["single", "split_orphan", "straddle"])
-@pytest.mark.parametrize("tail_scan", [False, True])
-@pytest.mark.parametrize("cutoff", [False, True])
+@pytest.mark.parametrize("flags", ((False, False), (False, True), (True, False), (True, True)))
 @pytest.mark.parametrize("contour", list(_RUNNERS))
 def test_all_3_paths_4_combos_zero_silent_loss(
-    contour: str, cutoff: bool, tail_scan: bool, chunks: tuple[str, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    contour: str, flags: tuple[bool, bool], chunks: tuple[str, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    cutoff, tail_scan = flags
     names, exc, err, suppressed = _RUNNERS[contour](cutoff, tail_scan, chunks, tmp_path, monkeypatch)
     if cutoff and tail_scan:
         assert exc is None and not err and names == ["read_file", "write_file"]
@@ -225,27 +225,34 @@ def test_all_3_paths_4_combos_zero_silent_loss(
         assert contour != "agy_tool_turn" or "unexpected service tag: tool_call" in err
 
 
+def _drill_kill_switch(srv: Any, switch: tuple[str, str, bool | str], tmp_path: Path, mp: pytest.MonkeyPatch) -> tuple[float, int, int]:
+    _, key, off_val = switch
+    expected = {**_ALL_ON, key: off_val}
+    t0 = time.perf_counter()
+    _ = _configure_pair(tmp_path, mp, expected, _opposite(expected), agy_srv=srv)
+    turn = srv._ToolTurn(_TOOLS, lambda _t: True, lambda _t: True, lambda _b: True)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    got = {k: getattr(turn._guard_flags, attr) for k, attr in _FIELDS.items()}
+    live_got = {k: getattr(get_default_flag_store().current(), attr) for k, attr in _FIELDS.items()}
+    if key in (_DEDUP_KEY, _EXACT_KEY):
+        want = ("echo_mismatch",) * 2 if key == _DEDUP_KEY else ("resumed",) * 2
+        assert _echo_mode_effect(turn._guard_flags) == want
+    return elapsed_ms, int(got != expected or live_got != expected), int(turn._guard_flags.corrupt)
+
+
 def test_e0_to_e6_kill_switch_drill_and_pre_rollback_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     keys = [key for _, key, _ in _KILL_SWITCHES]
-    assert len(keys) == len(set(keys)) == 6 and {_EXACT_KEY, _DEDUP_KEY}.issubset(keys)
+    assert len(keys) == len(set(keys)) == 6
+    assert {_EXACT_KEY, _DEDUP_KEY}.issubset(keys)
     srv = _agy_srv()
     _ = _configure_pair(tmp_path, monkeypatch, {**_ALL_OFF, _REPAIR_KEY: True, _GUARD_KEY: True}, _ALL_OFF, agy_srv=srv)
     t_e0 = srv._ToolTurn(_TOOLS, lambda _t: True, lambda _t: True, lambda _b: True)
-    assert t_e0._normalizer._post_call_policy.json_repair_enabled is True and get_default_flag_store().current().repair_enabled is True
-    toggles_ms, hub_fallbacks, migration_errors = [], 0, 0
-    for _stage, key, off_val in _KILL_SWITCHES:
-        expected = {**_ALL_ON, key: off_val}
-        t0 = time.perf_counter()
-        _ = _configure_pair(tmp_path, monkeypatch, expected, _opposite(expected), agy_srv=srv)
-        turn = srv._ToolTurn(_TOOLS, lambda _t: True, lambda _t: True, lambda _b: True)
-        toggles_ms.append((time.perf_counter() - t0) * 1000.0)
-        got = {k: getattr(turn._guard_flags, attr) for k, attr in _FIELDS.items()}
-        live_got = {k: getattr(get_default_flag_store().current(), attr) for k, attr in _FIELDS.items()}
-        hub_fallbacks += int(got != expected or live_got != expected)
-        migration_errors += int(turn._guard_flags.corrupt)
-        if key in (_DEDUP_KEY, _EXACT_KEY):
-            assert _echo_mode_effect(turn._guard_flags) == (("echo_mismatch",) * 2 if key == _DEDUP_KEY else ("resumed",) * 2)
-    assert hub_fallbacks == 0 and migration_errors == 0 and sorted(toggles_ms)[int(0.95 * (len(toggles_ms) - 1))] <= 1000.0
+    assert t_e0._normalizer._post_call_policy.json_repair_enabled is True
+    assert get_default_flag_store().current().repair_enabled is True
+    toggles_ms, fallbacks, errors = zip(*(_drill_kill_switch(srv, sw, tmp_path, monkeypatch) for sw in _KILL_SWITCHES), strict=True)
+    assert sum(fallbacks) == 0
+    assert sum(errors) == 0
+    assert sorted(toggles_ms)[int(0.95 * (len(toggles_ms) - 1))] <= 1000.0
     assert ("FAIL" if any((True, False, False)) else "PASS") == "FAIL"
     assert ("PASS" if not any((False, False, False)) else "FAIL") == "PASS"
 

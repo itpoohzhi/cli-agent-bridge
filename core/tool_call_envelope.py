@@ -116,8 +116,23 @@ def _name_conflicts(
     )
 
 
-def _hoist_failure(candidate: str, arguments: dict[str, object], rest: dict[str, object],
-                   tool_schemas: object) -> str | None:
+def _rival_schema_failure(
+    candidate: str, arguments: dict[str, object], schemas: Mapping[str, JsonSchema],
+) -> str | None:
+    for name, rival in schemas.items():
+        if name == candidate:
+            continue
+        check = validate_schema_subset(arguments, rival)
+        if not check.supported:
+            return "unsupported_rival_schema"
+        if check.valid:
+            return "matching_rival_schema"
+    return None
+
+
+def _hoist_failure(
+    candidate: str, arguments: dict[str, object], rest: dict[str, object], tool_schemas: object,
+) -> str | None:
     schemas = normalize_tool_schemas(tool_schemas)
     if schemas is None or candidate not in schemas:
         return "undeclared_tool"
@@ -130,15 +145,7 @@ def _hoist_failure(candidate: str, arguments: dict[str, object], rest: dict[str,
     check = validate_schema_subset(rest, schema)
     if not check.valid:
         return check.reason
-    for name, rival in schemas.items():
-        if name == candidate:
-            continue
-        check = validate_schema_subset(arguments, rival)
-        if not check.supported:
-            return "unsupported_rival_schema"
-        if check.valid:
-            return "matching_rival_schema"
-    return None
+    return _rival_schema_failure(candidate, arguments, schemas)
 
 
 def _args_only(arguments: dict[str, object], tool_schemas: object, hoist_enabled: bool) -> EnvelopeVerdict:
@@ -156,23 +163,36 @@ def _args_only(arguments: dict[str, object], tool_schemas: object, hoist_enabled
     return EnvelopeVerdict(EnvelopeKind.HOISTED, candidate, rest, "ok", EnvelopeKind.HOISTED.value)
 
 
-def _classify_object(
-    obj: dict[str, object], tool_schemas: object, hoist_enabled: bool, conflict_guard_enabled: bool,
-) -> EnvelopeVerdict:
-    other = EnvelopeKind.WRONG_ENVELOPE_OTHER
+def _extract_target(obj: dict[str, object]) -> tuple[str | None, dict[str, object] | None]:
     # Защита действует и для форм, которые может принять прежний парсер.
     function = obj.get("function")
     target = cast("dict[str, object]", function) if "name" not in obj and isinstance(function, dict) else obj
     top_name = _nonempty_name(target["name"]) if "name" in target else extract_tool_call_name(target)
     raw_arguments = target.get("arguments")
     if not isinstance(raw_arguments, dict):
-        return _reject(other, "arguments_not_object")
-    arguments = cast("dict[str, object]", raw_arguments)
-    if top_name is not None and conflict_guard_enabled and "name" in arguments:
-        if _name_conflicts(top_name, arguments, tool_schemas):
-            return _reject(EnvelopeKind.NAME_CONFLICT, "top_nested_name_conflict")
-    if top_name is not None and _path_like(top_name):
+        return top_name, None
+    return top_name, cast("dict[str, object]", raw_arguments)
+
+
+def _top_name_rejection(
+    top_name: str, arguments: dict[str, object], tool_schemas: object, conflict_guard_enabled: bool,
+) -> EnvelopeVerdict | None:
+    if conflict_guard_enabled and "name" in arguments and _name_conflicts(top_name, arguments, tool_schemas):
+        return _reject(EnvelopeKind.NAME_CONFLICT, "top_nested_name_conflict")
+    if _path_like(top_name):
         return _reject(EnvelopeKind.WRONG_ENVELOPE_PATH_AS_NAME, "path_as_name")
+    return None
+
+
+def _classify_object(
+    obj: dict[str, object], tool_schemas: object, hoist_enabled: bool, conflict_guard_enabled: bool,
+) -> EnvelopeVerdict:
+    other = EnvelopeKind.WRONG_ENVELOPE_OTHER
+    top_name, arguments = _extract_target(obj)
+    if arguments is None:
+        return _reject(other, "arguments_not_object")
+    if top_name is not None and (rej := _top_name_rejection(top_name, arguments, tool_schemas, conflict_guard_enabled)) is not None:
+        return rej
     if "name" in obj:
         if top_name is None:
             return _reject(other, "invalid_top_name")

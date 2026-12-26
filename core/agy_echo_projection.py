@@ -10,6 +10,7 @@ from typing import Literal, NoReturn, cast
 from core.agy_resume_json import RESUME_JSON_MAX_DEPTH, RESUME_JSON_MAX_SHARED_CHARS, exceeds_json_text_depth, safe_dumps_json
 EchoMode = Literal["off", "shadow", "active"]
 _FAST_MAX_KEYS, _FAST_MAX_CHARS, _FAST_MAX_DEPTH = min(64, RESUME_JSON_MAX_SHARED_CHARS // 128), RESUME_JSON_MAX_SHARED_CHARS // 4, 2
+_FLAT_TYPES = frozenset((str, int, bool, float, type(None)))
 _STD_LOADS, _STD_DUMPS = json.loads, json.dumps
 _SECTION_END_RE = re.compile(r"\n\n\[(?:user|assistant|system|developer|tool result[^\n\]]*)\](?:\n| |$)")
 _RESULT_SECTION_RE = re.compile(r"(?:\A|\n\n)\[(?:tool result (?P<id>[^\[\]\r\n]+)|user|assistant|system|developer|attachments)\](?=[ \n]|\Z)")
@@ -98,7 +99,7 @@ def _flat_state(mapping: dict[object, object]) -> int:
         return 0
     for key, val in dict.items(mapping):
         t = type(val)
-        if type(key) is not str or (t is not float and val is not None and t is not bool and t is not str and t is not int):
+        if type(key) is not str or t not in _FLAT_TYPES:
             return 0
         if t is float and not math.isfinite(cast("float", val)):
             return -1

@@ -64,7 +64,6 @@ def build_agy_live_bridge(
     sse_writer: Callable[[str, str], object] | None,
     tool_schemas: Mapping[str, object] | None = None,
     tool_choice: object = None,
-    turn_seed: str | None = None,
     flag_store: AgyFlagSnapshotStore | None = None,
 ) -> LiveToolStreamBridge:
     """Зафиксировать политику AGY на весь ход с эмуляцией инструментов."""
@@ -77,6 +76,5 @@ def build_agy_live_bridge(
         sse_writer=sse_writer,
         tool_schemas=tool_schemas,
         tool_choice=tool_choice,
-        turn_seed=turn_seed,
         post_call_policy=policy,
     )

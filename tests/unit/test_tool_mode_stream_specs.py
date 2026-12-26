@@ -23,13 +23,9 @@ def test_off_text_passes_tool_markup_through_as_content() -> None:
 
 
 @pytest.mark.parametrize("mode,policy", STRICT_MODES)
-def test_error_policy_rejects_tool_open_in_off_and_forbid(
-    mode: ToolMode, policy: ToollessTagPolicy
-) -> None:
+def test_error_policy_rejects_tool_open_in_off_and_forbid(mode: ToolMode, policy: ToollessTagPolicy) -> None:
     capture = make(mode, policy)
-    with pytest.raises(
-        emulation.LiveParserError, match="unexpected service tag: tool_call"
-    ):
+    with pytest.raises(emulation.LiveParserError, match="unexpected service tag: tool_call"):
         capture.feed_chars(VALID_CALL)
         capture.normalizer.finish()
     assert capture.text == "" and capture.calls == []
@@ -45,9 +41,7 @@ def test_emulate_accepts_tool_open_under_both_policies_and_parses_it() -> None:
 
 
 @pytest.mark.parametrize("mode,policy", STRICT_MODES)
-def test_strict_modes_reject_invoke_family_but_off_text_keeps_it(
-    mode: ToolMode, policy: ToollessTagPolicy
-) -> None:
+def test_strict_modes_reject_invoke_family_but_off_text_keeps_it(mode: ToolMode, policy: ToollessTagPolicy) -> None:
     capture = make(mode, policy)
     with pytest.raises(emulation.LiveParserError):
         capture.feed_chars("<invoke>")
@@ -59,22 +53,16 @@ def test_strict_modes_reject_invoke_family_but_off_text_keeps_it(
 
 
 @pytest.mark.parametrize("mode,policy", STRICT_MODES)
-def test_non_strict_live_still_rejects_tool_blocks_fail_closed(
-    mode: ToolMode, policy: ToollessTagPolicy
-) -> None:
+def test_non_strict_live_still_rejects_tool_blocks_fail_closed(mode: ToolMode, policy: ToollessTagPolicy) -> None:
     capture = make(mode, policy, strict_live=False)
-    with pytest.raises(
-        emulation.LiveParserError, match="unexpected service tag: tool_call"
-    ):
+    with pytest.raises(emulation.LiveParserError, match="unexpected service tag: tool_call"):
         capture.feed_chars(VALID_CALL)
     assert capture.normalizer._state == "text"
     assert capture.text == "" and capture.calls == []
 
 
 @pytest.mark.parametrize("mode,policy", STRICT_MODES)
-def test_non_strict_live_prefix_hold_at_eof_fails_closed(
-    mode: ToolMode, policy: ToollessTagPolicy
-) -> None:
+def test_non_strict_live_prefix_hold_at_eof_fails_closed(mode: ToolMode, policy: ToollessTagPolicy) -> None:
     capture = make(mode, policy, strict_live=False)
     capture.feed_chars("answer <tool_c")
     assert capture.text == "answer "
@@ -84,12 +72,8 @@ def test_non_strict_live_prefix_hold_at_eof_fails_closed(
     assert capture.text == "answer "
 
 
-@pytest.mark.parametrize(
-    "mode,policy", ((EMULATE, TEXT), (EMULATE, ERROR), (OFF, TEXT), (FORBID, TEXT))
-)
-def test_non_strict_live_keeps_literals_outside_strict_modes(
-    mode: ToolMode, policy: ToollessTagPolicy
-) -> None:
+@pytest.mark.parametrize("mode,policy", ((EMULATE, TEXT), (EMULATE, ERROR), (OFF, TEXT), (FORBID, TEXT)))
+def test_non_strict_live_keeps_literals_outside_strict_modes(mode: ToolMode, policy: ToollessTagPolicy) -> None:
     capture = make(mode, policy, strict_live=False)
     capture.feed_chars("see </tool_call> and <tool_c")
     capture.normalizer.finish()
@@ -98,9 +82,7 @@ def test_non_strict_live_keeps_literals_outside_strict_modes(
 
 
 @pytest.mark.parametrize("mode", (FORBID, OFF))
-def test_prefix_hold_inside_open_code_fence_is_flushed_not_rejected(
-    mode: ToolMode,
-) -> None:
+def test_prefix_hold_inside_open_code_fence_is_flushed_not_rejected(mode: ToolMode) -> None:
     capture = make(mode, ERROR)
     capture.feed_chars("```\n<tool_c")
     assert capture.normalizer.has_open_tool_call() is True
@@ -120,9 +102,7 @@ def test_prefix_hold_outside_code_raises_with_no_leak(mode: ToolMode) -> None:
 
 @pytest.mark.parametrize("policy", (TEXT, ERROR))
 @pytest.mark.parametrize("tail", ("<t", "<tool_c", "</t"))
-def test_emulate_prefix_hold_is_flushed_not_rejected_at_finish(
-    tail: str, policy: ToollessTagPolicy
-) -> None:
+def test_emulate_prefix_hold_is_flushed_not_rejected_at_finish(tail: str, policy: ToollessTagPolicy) -> None:
     capture = make(EMULATE, policy)
     capture.feed_chars("see " + tail)
     assert capture.normalizer.has_open_tool_call() is True
@@ -168,9 +148,7 @@ def test_unclosed_backtick_does_not_shield_tool_open(mode: ToolMode) -> None:
 
 def test_orphan_tool_close_in_emulate_strict_raises() -> None:
     capture = make(EMULATE)
-    with pytest.raises(
-        emulation.LiveParserError, match="unexpected service tag: tool_call"
-    ):
+    with pytest.raises(emulation.LiveParserError, match="unexpected service tag: tool_call"):
         capture.feed_chars("</tool_call>")
         capture.normalizer.finish()
     assert capture.text == ""
@@ -184,9 +162,7 @@ def test_orphan_tool_close_in_emulate_non_strict_is_content() -> None:
 
 
 @pytest.mark.parametrize("mode,policy", ((OFF, TEXT), (EMULATE, TEXT), (FORBID, TEXT)))
-def test_orphan_reasoning_close_without_calls_is_safe(
-    mode: ToolMode, policy: ToollessTagPolicy
-) -> None:
+def test_orphan_reasoning_close_without_calls_is_safe(mode: ToolMode, policy: ToollessTagPolicy) -> None:
     capture = make(mode, policy)
     capture.feed_chars("</think>")
     capture.normalizer.finish()
@@ -237,13 +213,8 @@ def test_orphan_tool_close_calls_zero_fails_closed_even_with_cutoff() -> None:
 
 
 @pytest.mark.parametrize("mode,policy", STRICT_MODES)
-@pytest.mark.parametrize(
-    "tag,expected",
-    (("</tool_call>", "unexpected service tag: tool_call"), ("</arg_key>", "unexpected service tag: arg_key")),
-)
-def test_non_strict_reject_tools_fails_closed_on_orphan_tags(
-    mode: ToolMode, policy: ToollessTagPolicy, tag: str, expected: str
-) -> None:
+@pytest.mark.parametrize("tag,expected", (("</tool_call>", "unexpected service tag: tool_call"), ("</arg_key>", "unexpected service tag: arg_key")))
+def test_non_strict_reject_tools_fails_closed_on_orphan_tags(mode: ToolMode, policy: ToollessTagPolicy, tag: str, expected: str) -> None:
     capture = make(mode, policy, strict_live=False)
     capture.normalizer.configure_post_call_policy(PostCallPolicy(cutoff_enabled=True))
     with pytest.raises(emulation.LiveParserError, match=expected):
@@ -252,9 +223,7 @@ def test_non_strict_reject_tools_fails_closed_on_orphan_tags(
 
 
 @pytest.mark.parametrize("mode,policy", ((EMULATE, TEXT), (EMULATE, ERROR), (OFF, TEXT), (FORBID, TEXT)))
-def test_non_strict_without_reject_tools_keeps_orphan_tags_active(
-    mode: ToolMode, policy: ToollessTagPolicy
-) -> None:
+def test_non_strict_without_reject_tools_keeps_orphan_tags_active(mode: ToolMode, policy: ToollessTagPolicy) -> None:
     capture = make(mode, policy, strict_live=False)
     capture.normalizer.configure_post_call_policy(PostCallPolicy(cutoff_enabled=True))
     capture.feed_chars("a </tool_call> b </arg_key> c")
@@ -275,9 +244,7 @@ def test_orphan_reasoning_close_after_calls_with_cutoff_suppresses_tail() -> Non
     assert capture.text == "" and capture.reasoning == []
 
 
-def test_post_call_cutoff_toggle_logs_once_and_clears_tail(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+def test_post_call_cutoff_toggle_logs_once_and_clears_tail(caplog: pytest.LogCaptureFixture) -> None:
     off = make(EMULATE)
     with pytest.raises(emulation.LiveParserError, match="unexpected service tag: tool_call"):
         off.feed_chars(VALID_CALL + "</tool_call>tail")
@@ -300,9 +267,7 @@ def test_post_call_cutoff_toggle_logs_once_and_clears_tail(
 
     caplog.clear()
     reopen = make(EMULATE)
-    reopen.normalizer.configure_post_call_policy(
-        PostCallPolicy(cutoff_enabled=True, tail_scan_enabled=True)
-    )
+    reopen.normalizer.configure_post_call_policy(PostCallPolicy(cutoff_enabled=True, tail_scan_enabled=True))
     with caplog.at_level("INFO", logger="core.tool_emulation"):
         reopen.feed_chars(VALID_CALL + "</tool_call>dropped_tail" + VALID_CALL)
         reopen.normalizer.finish()

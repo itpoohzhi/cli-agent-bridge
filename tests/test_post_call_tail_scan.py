@@ -67,19 +67,24 @@ class _Driver:
             if self.buf.startswith(_CLOSE):
                 self._orphan()
                 return
-            block = next((pair for pair in _BLOCKS if self.buf.startswith(pair[0])), None)
-            if block is not None:
-                end = self.buf.find(block[1])
-                if end < 0:
-                    return
-                cut = end + len(block[1])
-                self.calls.append(self.buf[:cut])
-                self.buf = self.buf[cut:]
-            elif any(tag.startswith(self.buf) for tag in (_CLOSE, _OPEN, _BLOCKS[1][0])):
+            if not self._consume_non_orphan():
                 return
-            else:
-                start = self.buf.find("<", 1)
-                self.buf = self.buf[start:] if start > 0 else ""
+
+    def _consume_non_orphan(self) -> bool:
+        block = next((pair for pair in _BLOCKS if self.buf.startswith(pair[0])), None)
+        if block is not None:
+            end = self.buf.find(block[1])
+            if end < 0:
+                return False
+            cut = end + len(block[1])
+            self.calls.append(self.buf[:cut])
+            self.buf = self.buf[cut:]
+            return True
+        if any(tag.startswith(self.buf) for tag in (_CLOSE, _OPEN, _BLOCKS[1][0])):
+            return False
+        start = self.buf.find("<", 1)
+        self.buf = self.buf[start:] if start > 0 else ""
+        return True
 
     def _orphan(self) -> None:
         if not self._decide(PostCallEvent.ORPHAN_TOOL_CLOSE).drop_silently:

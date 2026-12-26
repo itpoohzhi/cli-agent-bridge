@@ -31,24 +31,31 @@ def _mapping(value: object) -> JsonSchema | None:
     return None
 
 
+def _function_schema_entries(raw: list[object]) -> list[tuple[object, object]] | None:
+    definitions: list[tuple[object, object]] = []
+    for item in raw:
+        tool = _mapping(item)
+        if tool is None or tool.get("type") != "function":
+            return None
+        function = _mapping(tool.get("function"))
+        if function is None:
+            return None
+        definitions.append((function.get("name"), function.get("parameters")))
+    return definitions
+
+
 def normalize_tool_schemas(raw: object) -> dict[str, JsonSchema] | None:
     """Преобразует каталог схем или список OpenAI tools в отображение имя → parameters."""
-    result: dict[str, JsonSchema] = {}
     if isinstance(raw, Mapping):
         entries = cast("Mapping[object, object]", raw).items()
     elif isinstance(raw, list):
-        definitions: list[tuple[object, object]] = []
-        for item in cast("list[object]", raw):
-            tool = _mapping(item)
-            if tool is None or tool.get("type") != "function":
-                return None
-            function = _mapping(tool.get("function"))
-            if function is None:
-                return None
-            definitions.append((function.get("name"), function.get("parameters")))
+        definitions = _function_schema_entries(cast("list[object]", raw))
+        if definitions is None:
+            return None
         entries = definitions
     else:
         return None
+    result: dict[str, JsonSchema] = {}
     for name, parameters in entries:
         schema = _mapping(parameters)
         if not isinstance(name, str) or not name.strip() or name in result or schema is None:
@@ -70,39 +77,74 @@ def _json_value(value: object) -> bool:
     return value is None or isinstance(value, (str, bool)) or _number(value)
 
 
-def _schema_issue(raw: object) -> str | None:
-    schema = _mapping(raw)
-    if schema is None:
-        return "invalid_schema"
-    if schema.keys() - _KEYWORDS:
-        return "unsupported_keyword"
-    kind, required, choices = schema.get("type"), schema.get("required"), schema.get("enum")
-    if "type" in schema and (not isinstance(kind, str) or kind not in _TYPES):
-        return "unsupported_type"
-    if "required" in schema and (
-        not isinstance(required, list) or not all(isinstance(key, str) for key in required)
-        or len(set(required)) != len(required)
-    ):
-        return "invalid_required"
-    if "enum" in schema and (not isinstance(choices, list) or not choices or not _json_value(choices)):
-        return "invalid_enum"
+def _valid_required(value: object) -> bool:
+    return (
+        isinstance(value, list)
+        and all(isinstance(key, str) for key in value)
+        and len(set(value)) == len(value)
+    )
+
+
+def _has_enum_choices(value: object) -> bool:
+    return isinstance(value, list) and bool(value)
+
+
+def _schema_bound_issue(schema: JsonSchema) -> str | None:
     for key in schema.keys() & set(_LIMITS):
         bound = schema[key]
         if type(bound) is not int or bound < 0:
             return "invalid_length_bound"
     if any(not _number(schema[key]) for key in schema.keys() & set(_BOUNDS)):
         return "invalid_numeric_bound"
+    return None
+
+
+def _schema_header(schema: JsonSchema) -> tuple[str | None, object]:
+    if schema.keys() - _KEYWORDS:
+        return "unsupported_keyword", None
+    kind, required, choices = schema.get("type"), schema.get("required"), schema.get("enum")
+    if "type" in schema and (not isinstance(kind, str) or kind not in _TYPES):
+        return "unsupported_type", None
+    if "required" in schema and not _valid_required(required):
+        return "invalid_required", None
+    return None, choices
+
+
+def _schema_children(schema: JsonSchema) -> list[object] | None:
     children: list[object] = []
     if "properties" in schema:
         props = _mapping(schema["properties"])
         if props is None:
-            return "invalid_properties"
+            return None
         children.extend(props.values())
     if "items" in schema:
         children.append(schema["items"])
     if "additionalProperties" in schema and not isinstance(schema["additionalProperties"], bool):
         children.append(schema["additionalProperties"])
+    return children
+
+
+def _schema_issue(raw: object) -> str | None:
+    schema = _mapping(raw)
+    if schema is None:
+        return "invalid_schema"
+    issue, choices = _schema_header(schema)
+    if issue is not None:
+        return issue
+    if "enum" in schema and (not _has_enum_choices(choices) or not _json_value(choices)):
+        return "invalid_enum"
+    if issue := _schema_bound_issue(schema):
+        return issue
+    children = _schema_children(schema)
+    if children is None:
+        return "invalid_properties"
     return next((issue for child in children if (issue := _schema_issue(child))), None)
+
+
+def _json_scalar_equal(left: object, right: object) -> bool:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    return left == right
 
 
 def _json_equal(left: object, right: object) -> bool:
@@ -110,9 +152,7 @@ def _json_equal(left: object, right: object) -> bool:
         return left.keys() == right.keys() and all(_json_equal(left[k], right[k]) for k in left)
     if isinstance(left, list) and isinstance(right, list):
         return len(left) == len(right) and all(_json_equal(a, b) for a, b in zip(left, right))
-    if isinstance(left, bool) or isinstance(right, bool):
-        return left is right
-    return left == right
+    return _json_scalar_equal(left, right)
 
 
 def _matches_type(value: object, kind: str) -> bool:
@@ -141,8 +181,18 @@ def _matches_object(value: JsonSchema, schema: JsonSchema) -> bool:
     return True
 
 
+def _matches_declared_type(value: object, schema: JsonSchema) -> bool:
+    return "type" not in schema or _matches_type(value, cast("str", schema["type"]))
+
+
+def _matches_scalar(value: object, schema: JsonSchema) -> bool:
+    if isinstance(value, str):
+        return _in_bounds(len(value), schema, "minLength", "maxLength")
+    return not _number(value) or _in_bounds(cast("int | float", value), schema, "minimum", "maximum")
+
+
 def _matches(value: object, schema: JsonSchema) -> bool:
-    if "type" in schema and not _matches_type(value, cast("str", schema["type"])):
+    if not _matches_declared_type(value, schema):
         return False
     if "enum" in schema and not any(_json_equal(value, item) for item in cast("list[object]", schema["enum"])):
         return False
@@ -152,9 +202,7 @@ def _matches(value: object, schema: JsonSchema) -> bool:
         return _in_bounds(len(value), schema, "minItems", "maxItems") and (
             "items" not in schema or all(_matches(item, cast("JsonSchema", schema["items"])) for item in value)
         )
-    if isinstance(value, str):
-        return _in_bounds(len(value), schema, "minLength", "maxLength")
-    return not _number(value) or _in_bounds(cast("int | float", value), schema, "minimum", "maximum")
+    return _matches_scalar(value, schema)
 
 
 def validate_schema_subset(value: object, schema: object) -> SchemaCheckResult:
