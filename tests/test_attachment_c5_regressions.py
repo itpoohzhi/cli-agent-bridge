@@ -30,7 +30,6 @@ from tests.test_attachment_c4_regressions import _URI, _flate_object, _override,
 _OFFICE = "application/vnd.openxmlformats-officedocument."
 _VML = _OFFICE + "vmlDrawing"
 
-
 @pytest.mark.parametrize("suffix", ["dat", "vml"])
 def test_vml_declaration_requires_xml_checks(suffix: str) -> None:
     name = f"ppt/drawings/drawing1.{suffix}"
@@ -41,7 +40,6 @@ def test_vml_declaration_requires_xml_checks(suffix: str) -> None:
     with _rejected():
         inspect_ooxml_container(_deck(parts), PPTX_MIME, _ON)
 
-
 def test_vml_clickable_link() -> None:
     name = "ppt/drawings/drawing1.vml"
     rel = _rels("hyperlink", "https://example.invalid").replace("Target=", 'TargetMode="External" Target=')
@@ -49,11 +47,9 @@ def test_vml_clickable_link() -> None:
     parts = {_TYPES: _override(name, _VML), name: drawing, "ppt/drawings/_rels/drawing1.vml.rels": rel.encode()}
     assert inspect_ooxml_container(_deck(parts), PPTX_MIME, _ON).has_user_hyperlinks
 
-
 @pytest.mark.parametrize("kind", ["oleObject", "spreadsheetml.sheet", "printerSettings", "presentationml.printerSettings"])
 def test_binary_office_types_are_not_xml(kind: str) -> None:
     assert not _is_xml_content_type(_OFFICE + kind)
-
 
 @pytest.fixture
 def reaper_thread() -> Iterator[Mock]:
@@ -64,33 +60,22 @@ def reaper_thread() -> Iterator[Mock]:
         yield thread
 
 def test_office_cleanup_defers_once_at_deadline(reaper_thread: Mock) -> None:
-    proc, clock = Mock(pid=5, returncode=None), Mock(spec=["monotonic"])
     grace = _ON.stdin_kill_grace_s
-    clock.monotonic.return_value = 0.0
-
-    def signal_group(pid: int, sig: signal.Signals) -> None:
-        # Model a leader that consumes the entire TERM window before KILL.
-        if sig == signal.SIGTERM:
-            clock.monotonic.return_value += grace / 2
-
-    def wait(timeout: float) -> int:
-        clock.monotonic.return_value += timeout
-        raise subprocess.TimeoutExpired("soffice", timeout)
-
-    proc.wait.side_effect = wait
-    proc.poll.side_effect = [None, 0]
+    proc = Mock(pid=5, returncode=None, **{"poll.side_effect": [None, 0]})
+    proc.wait.side_effect = subprocess.TimeoutExpired("soffice", grace / 2)
+    clock = Mock(spec=["monotonic"])
     with patch.object(office_sandbox, "time", clock), patch.object(office_proc, "time", clock), \
-         patch.object(office_sandbox, "_leader_exited", return_value=False), \
-         patch.object(os, "killpg", side_effect=signal_group), \
+         patch.object(office_sandbox, "_leader_exited", return_value=False), patch.object(os, "killpg") as kill, \
          patch.object(office_proc, "defer_reap", wraps=office_proc.defer_reap) as handoff:
+        # TERM consumes half the budget, wait consumes its timeout.
+        clock.monotonic.side_effect = lambda: (grace / 2 if call(proc.pid, signal.SIGTERM) in kill.call_args_list else 0) + sum(
+            c.kwargs["timeout"] for c in proc.wait.call_args_list)
         with pytest.raises(AttachmentError) as error:
             office_sandbox._stop_group(proc, _ON, None)
         assert error.value.detail == "office_cleanup_failed:phase=wait:error=TimeoutExpired"
-        assert clock.monotonic.return_value == grace
-        proc.wait.assert_called_once_with(timeout=grace / 2)
+        assert clock.monotonic() == grace and proc.wait.call_count == 1
         handoff.assert_called_once_with(proc)
-        reaper_thread.assert_called_once()
-        reaper_thread.return_value.start.assert_called_once_with()
+        assert reaper_thread.call_count == 1 and reaper_thread.return_value.start.call_args_list == [call()]
         assert office_proc._deferred == [proc]
         job = reaper_thread.call_args.kwargs
         job["target"](*job["args"])
@@ -100,59 +85,88 @@ def test_office_cleanup_defers_once_at_deadline(reaper_thread: Mock) -> None:
 
 @pytest.mark.parametrize("count,limit,fail_start", [(10, 10, False), (2, 1, False), (1, 1, True)])
 def test_office_reaper_preserves_timeout(reaper_thread: Mock, count: int, limit: int, fail_start: bool) -> None:
-    if fail_start:
-        reaper_thread.return_value.start.side_effect = RuntimeError("can't start new thread")
-    procs = [Mock(pid=i + 5, returncode=None) for i in range(count)]
+    reaper_thread.return_value.start.side_effect = RuntimeError("can't start new thread") if fail_start else None
+    procs = [Mock(pid=i + 5, returncode=None, **{"poll.return_value": None}) for i in range(count)]
     with patch.dict(os.environ, BRIDGE_OFFICE_REAPER_MAX_PENDING=str(limit)):
         for proc in procs:
-            proc.poll.return_value = None
             proc.wait.side_effect = timeout = subprocess.TimeoutExpired("soffice", 0)
             with patch.object(office_proc, "kill_group", proc.kill_group), pytest.raises(subprocess.TimeoutExpired) as error:
                 office_proc.reap_leader(proc, 0)
             assert error.value is timeout
             assert proc.method_calls == [call.wait(timeout=0), call.kill_group(proc.pid, signal.SIGKILL), call.poll()]
     assert office_proc._deferred == procs[:limit]
-    reaper_thread.assert_called_once()
-    reaper_thread.return_value.start.assert_called_once_with()
-    if fail_start:
-        assert office_proc._reaper_thread is None
+    assert reaper_thread.call_count == 1 and reaper_thread.return_value.start.call_args_list == [call()]
+    assert (office_proc._reaper_thread is None) == fail_start
 
 def test_office_reaper_skips_reaped_pid(reaper_thread: Mock) -> None:
     with patch.object(office_proc, "kill_group") as kill:
         office_proc.defer_reap(Mock(pid=5, returncode=0, **{"poll.return_value": 0}))
-        kill.assert_not_called()
-        reaper_thread.assert_not_called()
+        assert not kill.called and not reaper_thread.called
 
-@pytest.mark.parametrize("fail_start", [False, True])
-def test_office_reaper_refuses_before_spawn(reaper_thread: Mock, fail_start: bool) -> None:
-    def run() -> None:
+@pytest.mark.parametrize("probe,full", [(False, False), (True, False), (False, True)], ids=["soffice", "probe", "full"])
+def test_office_reaper_refuses_before_spawn(reaper_thread: Mock, probe: bool, full: bool) -> None:
+    def run() -> bool | None:
+        if probe:
+            return office_sandbox.verify_sandbox_self_test(_ON, Path("/job"))
         office_converter._run_soffice(_ON, Path("/job"), Event(), float("inf"))
-
-    first = Mock(pid=5, returncode=None, **{"poll.return_value": None})
-    with patch.dict(os.environ, BRIDGE_OFFICE_REAPER_MAX_PENDING="1"), \
-         patch.object(office_converter, "_soffice_argv"), patch.object(office_sandbox, "_leader_exited", return_value=True), \
-         patch.object(os, "killpg"), patch.object(subprocess, "Popen", return_value=first) as spawn:
-        if fail_start:
-            detail = "can't start new thread"
-            reaper_thread.return_value.start.side_effect = RuntimeError(detail)
-        else:
-            detail = "office_deferred_reaper_queue_full"
-            first.wait.side_effect = subprocess.TimeoutExpired("soffice", 0)
+    start = reaper_thread.return_value.start
+    detail = "office_deferred_reaper_queue_full" if full else "office_deferred_reaper_start_failed"
+    with patch.dict(os.environ, BRIDGE_OFFICE_REAPER_MAX_PENDING="1"), patch.object(office_converter, "_soffice_argv"), \
+         patch("tempfile.NamedTemporaryFile"), patch.object(office_sandbox, "_probe_argv", return_value=["probe"]), \
+         patch.object(office_sandbox, "_leader_exited", return_value=True), patch.object(os, "set_blocking"), \
+         patch.object(os, "killpg"), patch.object(subprocess, "Popen") as spawn:
+        proc = spawn.return_value
+        if full:
+            proc.returncode = proc.poll.return_value = None
+            proc.wait.side_effect = subprocess.TimeoutExpired("soffice", 0)
             with pytest.raises(AttachmentError):
                 run()
-            assert office_proc._deferred == [first]
-            spawn.reset_mock()
+            assert office_proc._deferred == [proc]
+            spawn.reset_mock(return_value=True)
+        else:
+            start.side_effect = [RuntimeError("arbitrary OS diagnostic"), None]
         with pytest.raises(AttachmentError) as error:
             run()
-        spawn.assert_not_called()
-        assert error.value.code == "office_conversion_failed" and error.value.detail == detail
-        reaper_thread.return_value.start.assert_called_once_with()
-        if not fail_start:
-            first.poll.return_value = 0
-            spawn.return_value = Mock(pid=6, returncode=0)
-            run()
-            spawn.assert_called_once()
-            assert not office_proc._deferred
+        assert (error.value.code, error.value.detail) == ("office_conversion_failed", detail)
+        assert not spawn.called and office_proc._reserved == 0 and start.call_args_list == [call()]
+        proc.poll.return_value = spawn.return_value.returncode = 0
+        spawn.return_value.args, spawn.return_value.stdout.read.return_value = ["probe"], office_sandbox._PROBE_OK
+        assert run() is (True if probe else None)
+        assert spawn.call_count == 1 and start.call_count == (1 if full else 2)
+        assert not office_proc._deferred and office_proc._reserved == 0
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_nested_reaper_slots(reaper_thread: Mock, limit: int) -> None:
+    office, ps = (Mock(pid=i, returncode=None, **{"poll.side_effect": [None, 0]}) for i in (5, 6))
+    office.wait.side_effect = ps.wait.side_effect = subprocess.TimeoutExpired("wait", 0)
+    def spawn_ps(*args: object, **kwargs: object) -> Mock:
+        assert office_proc._reserved == 2
+        return ps
+    expected = [ps, office] if limit == 2 else [office]
+    with patch.dict(os.environ, BRIDGE_OFFICE_REAPER_MAX_PENDING=str(limit)), patch.object(os, "killpg") as kill, \
+         patch.object(subprocess, "Popen", side_effect=spawn_ps) as spawn, patch.object(office_sandbox, "read_stdout") as read:
+        with office_proc.office_reaper_slot():
+            read.side_effect = subprocess.TimeoutExpired("ps", 0)
+            full = pytest.raises(RuntimeError, match="^office_deferred_reaper_queue_full$")
+            with full if limit == 1 else pytest.raises(subprocess.TimeoutExpired):
+                office_sandbox.run_bounded_command(["/bin/ps"], float("inf"), Event(), _ON.stdin_poll_slice_s)
+            assert spawn.call_count == limit - 1 and office_proc._reserved == 1 and office_proc._deferred == expected[:-1]
+            with pytest.raises(subprocess.TimeoutExpired):
+                office_proc.reap_leader(office, 0)
+            assert office_proc._reserved == 0
+        assert office_proc._reserved == 0 and office_proc._deferred == expected
+        assert all(call(proc.pid, signal.SIGKILL) in kill.call_args_list for proc in expected)
+        office_proc._run_reaper()
+        assert not office_proc._deferred and office_proc._reaper_thread is None
+
+def test_bounded_command_releases_slot(reaper_thread: Mock) -> None:
+    with patch.object(subprocess, "Popen", side_effect=[OSError, Mock()]), \
+         patch.object(office_sandbox, "read_stdout", return_value="ok"):
+        with pytest.raises(OSError):
+            office_sandbox.run_bounded_command(["ps"], float("inf"), Event(), _ON.stdin_poll_slice_s)
+        assert office_proc._reserved == 0 and reaper_thread.return_value.start.call_count == 1
+        assert office_sandbox.run_bounded_command(["ps"], float("inf"), Event(), _ON.stdin_poll_slice_s) == "ok"
+        assert office_proc._reserved == 0 and not office_proc._deferred
 
 @pytest.mark.parametrize("command,expected", [
     (b"'/path with spaces/soffice' \"$@\"", b"/path with spaces/soffice"),
@@ -163,12 +177,10 @@ def test_office_reaper_refuses_before_spawn(reaper_thread: Mock, fail_start: boo
 def test_wrapper_literal_path(command: bytes, expected: bytes | None) -> None:
     assert office_proc.wrapper_target(BytesIO(b"#!/bin/sh\n" + command + b"\n")) == expected
 
-
 def test_wrapper_unterminated_shebang() -> None:
     # The old bounded readline split a single line into a shebang and a command.
     script = b"#!/bin/sh".ljust(64) + b'exec /opt/bin/soffice "$@"\n'
     assert office_proc.wrapper_target(BytesIO(script)) is None
-
 
 def _stdin_budget(settings: AttachmentSettings, **env: str) -> int:
     with (
@@ -178,14 +190,12 @@ def _stdin_budget(settings: AttachmentSettings, **env: str) -> int:
     ):
         return process_io.ResidentProcessHandle(Mock(pid=5))._stdin_max_bytes
 
-
 def test_stdin_budget_independent_of_chunk_body_and_output() -> None:
     budget = _stdin_budget(_ON)
     assert _stdin_budget(replace(_ON, stdin_chunk_bytes=17)) == budget
     assert _stdin_budget(replace(_ON, max_body_bytes=128 << 20)) == budget
     assert _stdin_budget(_ON, BRIDGE_STDIO_MAX_TURN_OUTPUT_BYTES="8192") == budget
     assert _stdin_budget(replace(_ON, max_total_attachment_bytes=0)) == process_io.DEFAULT_FRAME_MAX_BYTES == 4_194_304
-
 
 def test_stdin_override_bypasses_settings() -> None:
     with (
@@ -195,7 +205,6 @@ def test_stdin_override_bypasses_settings() -> None:
     ):
         assert process_io.ResidentProcessHandle(Mock(pid=5))._stdin_max_bytes == 12345
         settings.assert_not_called()
-
 
 @pytest.mark.parametrize("literal", [True, False], ids=["literal", "stream"])
 @pytest.mark.parametrize("token,count", [(b"1%", 100_000), (b"startxref%", 20_000), (b"endstream%", 20_000)])
@@ -207,11 +216,9 @@ def test_pdf_comment_scan(literal: bool, token: bytes, count: int) -> None:
     assert perf_counter() - start < 0.5
     assert info.page_count == 1
 
-
 def test_pdf_comment_cannot_hide_object_header() -> None:
     with _rejected():
         inspect_pdf_bytes(_stream(b"9 %\n0 obj"), _ON)
-
 
 @pytest.mark.parametrize("stream", [False, True], ids=["table", "stream"])
 def test_linearized_pdf_startxref(stream: bool) -> None:
@@ -233,7 +240,6 @@ def test_linearized_pdf_startxref(stream: bool) -> None:
     with _rejected():
         inspect_pdf_bytes(body.replace(b"startxref\n0", b"startxref\n1") + final, _ON)
 
-
 def test_hybrid_pdf_empty_xref_subsection() -> None:
     prefix, footer = _xref_pdf(False).rsplit(b"startxref\n", 1)
     offset = int(footer.splitlines()[0])
@@ -242,7 +248,6 @@ def test_hybrid_pdf_empty_xref_subsection() -> None:
     assert inspect_pdf_bytes(prefix + table % offset + final, _ON).page_count == 1
     with _rejected():
         inspect_pdf_bytes(prefix + table % (offset + 1) + final, _ON)
-
 
 @contextmanager
 def _peak_below(limit: int) -> Iterator[None]:
@@ -257,7 +262,6 @@ def _peak_below(limit: int) -> Iterator[None]:
         if not tracing:
             tracemalloc.stop()
 
-
 def test_pdf_xref_rejects_bad_offset_before_inflating_entire_stream() -> None:
     size = _ON.max_pdf_objstm_bytes - 1
     attrs = b"/Type /XRef /Size %d /W [0 1 0] /Filter /FlateDecode" % size
@@ -265,7 +269,6 @@ def test_pdf_xref_rejects_bad_offset_before_inflating_entire_stream() -> None:
     with _peak_below(2_000_000), pytest.raises(AttachmentError, match="вне границ объекта") as error:
         inspect_pdf_bytes(data, _ON)
     assert error.value.code == "attachment_invalid_structure"
-
 
 @pytest.mark.parametrize("width", [20, 20_000])
 def test_pdf_dictionary_bounded_memory(width: int) -> None:
@@ -277,11 +280,9 @@ def test_pdf_dictionary_bounded_memory(width: int) -> None:
         with _peak_below(1_000_000), _rejected():
             inspect_pdf_bytes(data, _ON)
 
-
 def test_pdf_xref_zero_step_rejected_before_first_frame() -> None:
     with _rejected():
         next(_frames(iter([b"x"]), 0))
-
 
 @pytest.mark.parametrize("data,reason", [
     (_pdf(b"<< /custom 1 /custom 2 >>"), "повторный ключ"),
@@ -292,7 +293,6 @@ def test_pdf_xref_zero_step_rejected_before_first_frame() -> None:
 def test_pdf_rejects_duplicate_keys_and_zero_width_xref(data: bytes, reason: str) -> None:
     with pytest.raises(AttachmentError, match=reason):
         inspect_pdf_bytes(data, _ON)
-
 
 def test_pdf_uri_requires_clickable_context() -> None:
     assert inspect_pdf_bytes(_pdf(b"<< /A " + _URI + b" >>"), _ON).has_user_hyperlinks
