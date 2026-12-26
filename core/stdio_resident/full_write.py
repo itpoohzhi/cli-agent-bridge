@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import partial
 from typing import IO, Any, Protocol, cast
 
 from core.attachment_contract import ATTACHMENT_ERROR_STATUS, WritePolicy, settings_from_mapping, write_policy_from_settings
@@ -187,7 +188,7 @@ def _write_fd(fd: int, view: memoryview, run: _WriteRun) -> None:
 def write_all(
     stream: object, data: bytes, policy: WritePolicy,
     cancel_event: threading.Event | None = None,
-    *, clock: Callable[[], float] | None = None, allow_no_fd: bool = False,
+    *, allow_no_fd: bool = False,
 ) -> int:
     """Записывает `data` целиком и возвращает число байтов.
 
@@ -202,13 +203,18 @@ def write_all(
         return 0
     if policy.chunk_bytes <= 0:
         raise ValueError("chunk_bytes должен быть больше нуля")
+    writer = partial(_write_sink, cast(_Sink, stream)) if fd is None else partial(_write_fd, fd)
+    return _write_all_clocked(writer, data, policy, cancel_event)
+
+
+def _write_all_clocked(
+    writer: Callable[[memoryview, _WriteRun], None], data: bytes, policy: WritePolicy,
+    cancel_event: threading.Event | None, *, clock: Callable[[], float] | None = None,
+) -> int:
     run = _WriteRun(policy, cancel_event, clock or time.monotonic)
     try:
         with memoryview(data) as view:
-            if fd is None:
-                _write_sink(cast(_Sink, stream), view, run)
-            else:
-                _write_fd(fd, view, run)
+            writer(view, run)
     except OSError as error:
         setattr(error, "partial_written", run.result(failed=True).partial_before_error)
         raise

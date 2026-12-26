@@ -131,6 +131,15 @@ def _server_attachments(
     return current or AttachmentSet(), history
 
 
+def _attachment_turn_number(data: Mapping[str, Any]) -> int | None:
+    current_turn = data.get("current_turn")
+    if type(current_turn) is int and current_turn >= 0:
+        return current_turn
+    messages = data.get("messages")
+    items = cast(Sequence[object], messages) if isinstance(messages, (list, tuple)) else ()
+    return sum(1 for msg in items if isinstance(msg, Mapping) and msg.get("role") == "user") or None
+
+
 def _apply_attachments(
     adapter: Any,
     data: Mapping[str, Any],
@@ -148,13 +157,7 @@ def _apply_attachments(
     settings = settings_from_mapping(
         cast(Mapping[str, object], base) if isinstance(base, Mapping) else None, os.environ
     )
-    current_turn = data.get("current_turn")
-    if type(current_turn) is not int or current_turn < 0:
-        messages = data.get("messages")
-        items = cast(Sequence[object], messages) if isinstance(messages, (list, tuple)) else ()
-        current_turn = sum(
-            1 for msg in items if isinstance(msg, Mapping) and msg.get("role") == "user"
-        ) or None
+    current_turn = _attachment_turn_number(data)
     active = canonicalize_history(history, current.blocks, settings, current_turn=current_turn).active_set
     context["attachment_set"] = replace(
         active, version=current.version, markers=(*current.markers, *active.markers)

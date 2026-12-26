@@ -26,6 +26,7 @@ from core.attachment_ingress_parser import parse_attachment_source_blocks
 from core.attachment_validation import validate_attachment_set
 from core.backend_params import validate_backend_params
 from core.effort_policy import EFFORT_LEVELS as _RANKED_EFFORT_LEVELS
+from core.image_proof import _effort_ok
 from core.stdio_resident.parallel_reap import map_parallel
 from core.route_attempts import ALLOWED_FAILOVER_STATUSES
 from core.routing_contract import FleetViolation as FleetViolation
@@ -100,14 +101,13 @@ class InlineAttachmentIngress:
         settings = settings_from_mapping(_attachment_mapping(fleet.get("image_limits")), environ)
         if not all((settings.enabled, settings.inline_enabled)):
             raise AttachmentError(ERR_INLINE_DISABLED, "Inline-доставка вложений выключена")
-        proven = _attachment_mapping(route.get("proof")).get("efforts_proven")
+        proof = _attachment_mapping(route.get("proof"))
         formats = _delivery.effective_formats(model, fleet)
-        if effort and (not isinstance(proven, list) or effort not in proven):
+        if effort and not _effort_ok(proof, effort):
             formats = frozenset()
         with ExitStack() as local:
             admission = self._admission_for(settings, local)
-            parsed = parse_attachment_source_blocks(blocks, role)
-            attachments = validate_attachment_set(parsed, settings, formats)
+            attachments = validate_attachment_set(parse_attachment_source_blocks(blocks, role), settings, formats)
             if any(block.mime == _delivery.PPTX_MIME for block in attachments.blocks):
                 with admission.acquire_lease(0, office=True):
                     attachments = _delivery.coerce_claude_attachments(attachments, settings, convert_office)

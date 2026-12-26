@@ -163,25 +163,31 @@ def encode_attachment_block(block: AttachmentBlock) -> dict[str, object]:
     return _attachment_block(block).as_dict()
 
 
+def _zero_canon_arg_allowed(
+    argv: Sequence[object], index: int, arg: object, tools_index: int | None,
+) -> bool:
+    if not isinstance(arg, str) or arg in ("--", "--add-dir"):
+        return False
+    if arg.startswith(("--add-dir=", "--tools=", "--no-session-persistence=")):
+        return False
+    if arg == "--tools":
+        return tools_index is None and index + 1 < len(argv) and argv[index + 1] == ""
+    # У вариативного --tools после пустой строки не должно быть второго значения.
+    return tools_index is None or index != tools_index + 2 or arg.startswith("-")
+
+
 def _zero_canon_argv(argv: object) -> bool:
     if not isinstance(argv, Sequence) or isinstance(argv, (str, bytes)):
         return False
     tools_index: int | None = None
     no_persistence = False
     for index, arg in enumerate(argv):
-        if not isinstance(arg, str) or arg in ("--", "--add-dir") or arg.startswith("--add-dir="):
-            return False
-        if arg.startswith(("--tools=", "--no-session-persistence=")):
+        if not _zero_canon_arg_allowed(argv, index, arg, tools_index):
             return False
         if arg == "--no-session-persistence":
             no_persistence = True
         if arg == "--tools":
-            if tools_index is not None or index + 1 >= len(argv) or argv[index + 1] != "":
-                return False
             tools_index = index
-        # У вариативного --tools после пустой строки не должно быть второго значения.
-        elif tools_index is not None and index == tools_index + 2 and not arg.startswith("-"):
-            return False
     return tools_index is not None and no_persistence
 
 
