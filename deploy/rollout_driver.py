@@ -24,6 +24,9 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from core.agy_protocol_parity import evaluate_hub_protocol_parity  # noqa: E402
+from core.sq_bundle_store import HealthBundleStore  # noqa: E402
+from core.sq_config_adapter import SlidingQuarantineConfigAdapter  # noqa: E402
+from deploy import sq_cutover  # noqa: E402
 from deploy.rollout_checks import pre_drain, preflight  # noqa: E402
 from deploy.rollout_model import (  # noqa: E402
     HUB_PROFILE, PROFILES, Generation, NotReady, RolloutError, ServiceProfile,
@@ -36,7 +39,7 @@ from deploy.rollout_transaction import (  # noqa: E402
 )
 
 SINGLE_BRIDGE_RETIRE_GUARD: Final[str] = "parity_gate_pass"
-
+T = TypeVar("T")
 
 def verify_single_bridge_parity(reference_keys: Sequence[str]) -> tuple[bool, tuple[str, ...]]:
     """Гейт паритета single-bridge: без зелёного результата снятие :9887 запрещено (AD-004/AD-007)."""
@@ -46,10 +49,6 @@ def verify_single_bridge_parity(reference_keys: Sequence[str]) -> tuple[bool, tu
     failures = tuple(report.missing) + tuple(report.unknown)
     return report.gate_pass, failures
 
-
-T = TypeVar("T")
-
-
 @dataclass
 class Rollout:
     config: Config
@@ -58,7 +57,6 @@ class Rollout:
     _snapshots: tuple[Snapshot, ...] = field(init=False, default=(), repr=False)
     phase: str = field(init=False, default="A")
     last_env_snapshot: dict[str, object] | None = field(init=False, default=None)
-
     def probe(
         self, port: int, path: str, timeout: float, token: str = "", data: bytes | None = None,
     ) -> tuple[object, Identity, bool]:
@@ -95,14 +93,12 @@ class Rollout:
                 if remaining <= 0:
                     raise RolloutError(f"readiness timeout: {exc}") from None
                 time.sleep(min(self.config.poll_interval_s, remaining))
-
     def health(self, port: int, timeout: float) -> Identity:
         body, identity, draining = self.probe(port, "/health", timeout)
         status = cast(dict[str, object], body) if isinstance(body, dict) else {}
         if status.get("ok") is not True or draining or status.get("draining") is True or not all(identity):
             raise NotReady("/health: ok is not true, draining or missing build identity")
         return identity
-
     def readiness(self, candidate_port: int, expected_sha: str, auth_token_reader: Callable[[], str]) -> Identity:
         token = auth_token_reader()
         identity = self.wait(lambda limit: self.health(candidate_port, limit))
@@ -119,7 +115,6 @@ class Rollout:
             if self.health(self.config.public_port, limit) != expected:
                 raise NotReady("proxy route identity mismatch")
         self.wait(check)
-
     def metadata(self, label: str, field: str) -> int:
         output = self.runner(["launchctl", "print", f"{self.config.domain}/{label}"], self.config.ready_timeout_s)
         matches = cast(list[str], re.findall(rf"^[ \t]*{field}[ \t]*=[ \t]*(\d+)[ \t]*$", output, re.MULTILINE))
@@ -147,8 +142,18 @@ class Rollout:
         args = cast(list[str], proxy["ProgramArguments"])
         args[argument_index(args, "--backend-port")] = str(candidate.port)
         aligned, candidate_bytes = plistlib.dumps(proxy, sort_keys=False), candidate.plist_path.read_bytes()
-        _ = self.runner(["launchctl", "bootstrap", c.domain, str(candidate.plist_path)], c.ready_timeout_s)
+        prepared = None
+        sq_paths = (active.quota_cache_path, active.sq_checkpoint_path, candidate.quota_cache_path, candidate.sq_checkpoint_path)
+        # Managed templates declare SQ paths even before storage has been initialized.
+        if all(sq_paths) and (active.effective is None or any(p is not None and os.path.lexists(p) for p in sq_paths)
+                              or any({"BRIDGE_SLIDING_QUARANTINE_ENABLED", "BRIDGE_SQ_ENABLED"} & env.keys()
+                                     or os.path.lexists(env.get("BRIDGE_DYNAMIC_CONFIG_PATH", ""))
+                                     for env in (dict(active.env), dict(candidate.env)))):
+            prepared = sq_cutover.prepare_cutover(active, candidate, now_s=time.time())
+        bootstrapped = False
         try:
+            _ = self.runner(["launchctl", "bootstrap", c.domain, str(candidate.plist_path)], c.ready_timeout_s)
+            bootstrapped = True
             print_timeout = self.metadata(candidate.label, "exit timeout")
             check_exit_timeout(print_timeout, candidate.exit_timeout)
             identity = self.readiness(candidate.port, sha, lambda: auth_token(c.profile))
@@ -158,9 +163,18 @@ class Rollout:
                 raise RolloutError("STOP: proxy PID changed")
             self.validate_new(old)
             self.last_env_snapshot = capture_effective_env_snapshot(active, candidate)
-            self.phase = "B"
             write_atomic = resolve_replace(replace)
-            publish(c.control_file, candidate.port, pid)
+            def publish_candidate(target: Generation) -> None:
+                self.phase = "B"
+                publish(c.control_file, target.port, pid)
+            if prepared is None:
+                publish_candidate(candidate)
+            else:
+                # Readiness checked HTTP identity. Read the SQ epoch from the sealed bundle.
+                assert candidate.sq_checkpoint_path is not None
+                store = HealthBundleStore(candidate.sq_checkpoint_path, config=SlidingQuarantineConfigAdapter().current(),
+                                          file_lock_timeout_s=prepared.budget.remaining())
+                _ = sq_cutover.commit_cutover(prepared, lambda: store.load(prepared.now_s), publish_candidate)
             write_atomic(c.proxy_plist, aligned)
             write_atomic(installed[1], candidate_bytes)
             self.validate_new(identity)
@@ -173,11 +187,14 @@ class Rollout:
             _ = self.runner(["launchctl", "bootout", f"{c.domain}/{active.label}"], active.exit_timeout + c.ready_timeout_s)
             installed[0].unlink(missing_ok=True)
         except (Exception, KeyboardInterrupt):
-            self.rollback(candidate, old, pid, aligned, candidate_bytes)
+            if bootstrapped or prepared is not None:
+                self.rollback(candidate, old, pid, aligned, candidate_bytes, prepared=prepared)
             raise
 
-    def rollback(self, candidate: Generation, old: Identity, pid: int, proxy: bytes, rendered: bytes) -> None:
+    def rollback(self, candidate: Generation, old: Identity, pid: int, proxy: bytes, rendered: bytes,
+                 *, prepared: sq_cutover.PreparedCutover | None = None) -> None:
         bootout = ["launchctl", "bootout", f"{self.config.domain}/{candidate.label}"]
+        route_restored = self.phase == "A"
         try:
             if not decide_recovery(self.phase):
                 _ = self.runner(bootout, self.config.ready_timeout_s)
@@ -194,6 +211,7 @@ class Rollout:
                 if snapshot is installed:
                     os.kill(pid, signal.SIGHUP)
                     self.validate_new(old)
+                    route_restored = True
                     _ = self.runner(bootout, self.config.ready_timeout_s)
                 if (current := Snapshot.read(snapshot.path).data) not in (snapshot.data, written):
                     raise RolloutError("rollout file changed externally")
@@ -204,7 +222,9 @@ class Rollout:
                         write_atomic(snapshot.path, snapshot.data)
         except (RuntimeError, OSError) as exc:
             raise RolloutError(f"rollback failed: {exc}") from exc
-
+        finally:
+            if prepared is not None and route_restored:
+                _ = sq_cutover.reverse_cutover(prepared.active, candidate)
 
 def rollout(config: Config, runner: Runner = run_command, opener: Opener = open_local) -> None:
     validate_numbers(config)
@@ -226,7 +246,6 @@ def rollout(config: Config, runner: Runner = run_command, opener: Opener = open_
         raise RolloutError("STOP: rollout.lock is held") from None
     except (OSError, ValueError, KeyError, TypeError, IndexError, plistlib.InvalidFileException):
         raise RolloutError("STOP: invalid rollout files or operating-system failure") from None
-
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -251,10 +270,9 @@ def main(argv: list[str] | None = None) -> int:
             args.response_bytes, args.proxy_pid, args.chat_probe_model, args.dry_run, profile,
             args.pre_drain_timeout_s, args.min_free_memory_mb,
         ))
-    except RolloutError as exc:
+    except (RolloutError, sq_cutover.CutoverError) as exc:
         parser.exit(1, f"{exc}\n")
     return 0
-
 
 _FACADE_EXPORTS: dict[str, object] = {
     "Config": Config, "Generation": Generation, "HUB_PROFILE": HUB_PROFILE, "PROFILES": PROFILES,
@@ -269,7 +287,6 @@ _FACADE_EXPORTS: dict[str, object] = {
     "validate_numbers": validate_numbers,
 }
 
-
 def bind_facade(namespace: dict[str, object], module_name: str) -> None:
     """Populate thin compatibility facade `deploy.blue_green_rollout` and run CLI if `__main__`."""
     namespace.update(_FACADE_EXPORTS)
@@ -278,7 +295,6 @@ def bind_facade(namespace: dict[str, object], module_name: str) -> None:
     namespace["__all__"] = tuple(_FACADE_EXPORTS)
     if module_name == "__main__":
         raise SystemExit(main())
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
