@@ -236,8 +236,11 @@ def test_invalid_json(args: str) -> None:
 
 
 def test_string_escapes() -> None:
-    for args in (r'{"x":"\\"}', r'{"x":"\\\" </tool_call> "}', r'{"x":"\" </tool_call> "}'):
+    for args in (r'{"x":"\\"}', r'{"x":"\n"}', r'{"x":"\\\" </tool_call> "}', r'{"x":"\" </tool_call> "}'):
         assert _parity(_frame(_body(args)), Detail.OK).calls == (ParsedToolCall("c", "read", args),)
+    assert _parity(_frame(_body('{"x":"' + 'a' * 4100 + r'\"' + '"}')), Detail.OK).ok
+    assert not v2.ToolContractResult(v2.ContractVerdict.ACCEPT, Code.OTHER_SYNTAX, Detail.OTHER_SYNTAX, 0).ok
+    assert not v2.ToolContractResult(v2.ContractVerdict.ACCEPT, Code.OK, Detail.OK, 0, ()).tool_dispatch_allowed
     for args in (r'{"x":"\z"}', r'{"x":"\u12xz"}'):
         assert _parity(_frame(_body(args)), Detail.INVALID_ESCAPE).code is Code.INVALID_ESCAPE
 
