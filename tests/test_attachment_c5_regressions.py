@@ -115,10 +115,10 @@ def test_office_reaper_skips_reaped_pid(reaper_thread: Mock) -> None:
 
 @pytest.mark.parametrize("case", ["soffice", "probe", "full", "mismatch"])
 def test_office_reaper_refuses_before_spawn(reaper_thread: Mock, case: str) -> None:
-    probe, full = case in {"probe", "mismatch"}, case == "full"
+    probe, full, mismatch = case in {"probe", "mismatch"}, case == "full", case == "mismatch"
     run, args = (office_sandbox.verify_sandbox_self_test, (_ON, Path("/job"))) if probe else (
         office_converter._run_soffice, (_ON, Path("/job"), Mock(**{"is_set.return_value": False}), float("inf")))
-    command, supervise = Mock(), Mock(wraps=office_sandbox.supervise)
+    command, supervise = Mock(return_value=""), Mock(wraps=office_sandbox.supervise)
     with patch.dict(os.environ, BRIDGE_OFFICE_REAPER_MAX_PENDING="1"), patch("tempfile.NamedTemporaryFile"), \
          patch.multiple(office_converter, _soffice_argv=Mock(), supervise=supervise, run_bounded_command=command), \
          patch.multiple(office_sandbox, _probe_argv=Mock(return_value=["probe"]), _ps=command, run_bounded_command=command,
@@ -127,21 +127,21 @@ def test_office_reaper_refuses_before_spawn(reaper_thread: Mock, case: str) -> N
         proc, start = spawn.return_value, reaper_thread.return_value.start
         start.side_effect = None if full else [RuntimeError("arbitrary OS diagnostic"), None]
         if full:
-            proc.returncode = proc.poll.return_value = None
-            proc.wait.side_effect = subprocess.TimeoutExpired("soffice", 0)
-            pytest.raises(AttachmentError, run, *args)
-            assert office_proc._deferred == [proc]
+            proc.returncode, proc.poll.return_value, proc.wait.side_effect = None, None, subprocess.TimeoutExpired("soffice", 0)
+            assert (pytest.raises(AttachmentError, run, *args).value.code, office_proc._deferred) == ("office_conversion_failed", [proc])
             spawn.reset_mock(return_value=True)
-        error = pytest.raises(AttachmentError, run, *args).value
-        assert (error.code, error.detail) == ("office_conversion_failed", f"office_deferred_reaper_{'queue_full' if full else 'start_failed'}")
-        assert (spawn.called, office_proc._reserved, start.call_args_list) == (False, 0, [call()])
+        failures = {"soffice": ["start_failed"], "full": ["queue_full"]}.get(case, ["start_failed", "queue_full"])
+        for attempt, reason in enumerate(failures, 1):
+            error = pytest.raises(AttachmentError, run, *args).value
+            assert (error.code, error.detail) == ("office_conversion_failed", f"office_deferred_reaper_{reason}")
+            assert (spawn.called, office_proc._reserved, start.call_args_list) == (False, 0, [call()] * attempt)
+        os.environ["BRIDGE_OFFICE_REAPER_MAX_PENDING"] = "2" if probe else "1"
         proc.poll.return_value = spawn.return_value.returncode = 0
         spawn.return_value.args, spawn.return_value.stdout.read.return_value = [case], office_sandbox._PROBE_OK
-        result = pytest.raises(AttachmentError, run, *args).value.detail if case == "mismatch" else run(*args)
-        command.assert_not_called()
-        assert result == "unexpected command" if case == "mismatch" else result is (True if probe else None)
-        assert supervise.call_args_list == [call(ANY, _ON, ANY if probe else float("inf"), ANY, sandboxed=True)] * (1 + full)
-        assert (spawn.call_count, start.call_count, office_proc._reserved, office_proc._deferred) == (1, 2 - full, 0, [])
+        assert pytest.raises(AttachmentError, run, *args).value.detail == "unexpected command" if mismatch else run(*args) is (True if probe else None)
+        assert supervise.call_args_list == ([call(proc, _ON, ANY, ANY)] if mismatch else
+                                            [call(ANY, _ON, ANY if probe else float("inf"), ANY, sandboxed=True)] * (1 + full))
+        assert (spawn.call_count, start.call_count, command.call_count, office_proc._reserved, office_proc._deferred) == (1, 2 - full, int(mismatch), 0, [])
 
 @pytest.mark.parametrize("limit", [1, 2])
 def test_nested_reaper_slots(reaper_thread: Mock, limit: int) -> None:
