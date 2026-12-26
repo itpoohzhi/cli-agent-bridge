@@ -156,20 +156,21 @@ def test_mode_a_bounded_real_max_echo_chars(total: int, unique: int) -> None:
 
 @pytest.mark.parametrize("kind", ["dup", "uniq"])
 def test_mode_b_project_late_duplicates_perf(kind: str) -> None:
-    calls_2500 = _echo_calls(2500, 1 if kind == "dup" else 2500)
-    calls_5000 = _echo_calls(5000, 1 if kind == "dup" else 5000)
-    (ms_2500, mib_2500), (ms_5000, mib_5000) = _measure_pair(
-        lambda: project_late_duplicates(calls_2500, _REPEATABLE),
-        lambda: project_late_duplicates(calls_5000, _REPEATABLE),
+    # (5000, 10000) keeps both sizes past CPython 3.14's 4x set resize threshold at len=4915.
+    calls_small = _echo_calls(5000, 1 if kind == "dup" else 5000)
+    calls_large = _echo_calls(10000, 1 if kind == "dup" else 10000)
+    (ms_small, mib_small), (ms_large, mib_large) = _measure_pair(
+        lambda: project_late_duplicates(calls_small, _REPEATABLE),
+        lambda: project_late_duplicates(calls_large, _REPEATABLE),
         repeats=20,
         batches=3,
     )
-    ratio = ms_5000 / ms_2500 if ms_2500 > 0 else float("inf")
-    print(f"\nPERF proj_{kind}: 2500={ms_2500:.3f}ms/{mib_2500:.3f}MiB 5000={ms_5000:.3f}ms/{mib_5000:.3f}MiB ratio={ratio:.2f}")
-    assert ms_2500 <= 100.0
-    assert ms_5000 <= 100.0
-    assert mib_2500 <= 2.0
-    assert mib_5000 <= 2.0
+    ratio = ms_large / ms_small if ms_small > 0 else float("inf")
+    print(f"\nPERF proj_{kind}: 5000={ms_small:.3f}ms/{mib_small:.3f}MiB 10000={ms_large:.3f}ms/{mib_large:.3f}MiB ratio={ratio:.2f}")
+    assert ms_small <= 100.0
+    assert ms_large <= 100.0
+    assert mib_small <= 2.0
+    assert mib_large <= 2.0
     assert ratio <= 2.5
 
 
