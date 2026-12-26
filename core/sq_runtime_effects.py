@@ -4,18 +4,17 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Callable
 from pathlib import Path
 from threading import RLock
 
+from core.sq_bundle_lifecycle import bundle_status_error, rebind_bundle
+from core.sq_bundle_receipt import OfferResult
 from core.sq_bundle_store import BundleState, HealthBundleStore
 from core.sq_cache_lock import CacheLockError, LockedCacheMirror, is_owned_record
 from core.sq_cache_projection import CacheProjectionDelta, CoalescingCacheProjector
-from core.sq_checkpoint import (
-    CheckpointCorruptError,
-    CheckpointEnvelope,
-    HealthCheckpointStore,
-    records_to_entries,
-)
+from core.sq_checkpoint import (CheckpointCorruptError, CheckpointEnvelope,
+                                HealthCheckpointStore, records_to_entries)
 from core.sq_episode_policy import mirror_ttl_s
 from core.sq_epoch import EpochOwner
 from core.sq_flush import clamp_checkpoint_saved_at, reconcile_and_save
@@ -31,16 +30,9 @@ class RuntimeEffects:
     """Persist already-applied owner transitions and their cache projections."""
 
     def __init__(
-        self,
-        owner: PairHealthOwner,
-        epoch_owner: EpochOwner,
-        checkpoint: HealthCheckpointStore,
-        projector: CoalescingCacheProjector,
-        mirror: LockedCacheMirror,
-        checkpoint_path: str | Path,
-        config: ConfigSnapshot,
-        *,
-        bundle_store: HealthBundleStore | None = None,
+        self, owner: PairHealthOwner, epoch_owner: EpochOwner, checkpoint: HealthCheckpointStore,
+        projector: CoalescingCacheProjector, mirror: LockedCacheMirror, checkpoint_path: str | Path,
+        config: ConfigSnapshot, *, bundle_store: HealthBundleStore | None = None,
     ) -> None:
         self.owner = owner
         self.epoch_owner = epoch_owner
@@ -54,6 +46,7 @@ class RuntimeEffects:
         self._needs_reconcile = False
         self._owner_fence_epoch: int | None = None
         self._lock = RLock()
+        self._stop_fenced = False
         self._bundle: BundleWriter | None = None
         self._bind_bundle(bundle_store)
         self.last_successful_flush_at_s: float | None = None
@@ -70,20 +63,36 @@ class RuntimeEffects:
         worker = self.storage_worker
         return worker is not None and worker.commit_unknown
 
-    def _bind_bundle(self, store: HealthBundleStore | None) -> None:
-        if self._bundle is not None:
-            if store is not None and self._bundle.store.path == store.path:
-                return
-            worker = self._bundle.worker
-            if worker.oldest_unacked_at_s is not None:
-                raise RuntimeError("SQ bundle storage has unacknowledged writes")
-            worker.stop(0.0)
-        self._bundle = BundleWriter(store) if store is not None else None
+    def _bind_bundle(self, store: HealthBundleStore | None, *, binding_token: object | None = None,
+                     is_owner_active: Callable[[], bool] | None = None) -> None:
+        if self._stop_fenced:
+            raise RuntimeError("sq_storage_stop_fenced")
+        self._bundle = rebind_bundle(self._bundle, store, binding_token=binding_token, is_owner_active=is_owner_active)
+
+    def begin_stop_fence(self) -> BundleWriter | None:
+        with self._lock:
+            if self._bundle is not None:
+                self._bundle.worker.revoke_binding()
+            self._stop_fenced = True
+            return self._bundle
+
+    def end_stop_fence(self) -> None:
+        with self._lock:
+            self._stop_fenced = False
 
     def bind_storage(self, binding: StorageBinding) -> None:
         """Swap persistence and publication targets under the effects lock."""
+        self.bind_storage_fenced(binding)
+
+    def bind_storage_fenced(
+        self, binding: StorageBinding, *, binding_token: object | None = None,
+        is_owner_active: Callable[[], bool] | None = None,
+    ) -> None:
+        """Like bind_storage(), but tie the bundle writer to a binding token and owner guard."""
         with self._lock:
-            self._bind_bundle(binding.bundle_store)
+            if self._stop_fenced:
+                raise RuntimeError("sq_storage_stop_fenced")
+            self._bind_bundle(binding.bundle_store, binding_token=binding_token, is_owner_active=is_owner_active)
             self.mirror = binding.mirror
             self.checkpoint_path = binding.checkpoint_path
             self.checkpoint = binding.checkpoint
@@ -104,9 +113,7 @@ class RuntimeEffects:
         if len(records) > self.config.max_pairs:
             raise ValueError("SQ checkpoint pending capacity exceeded")
         saved_at = clamp_checkpoint_saved_at(now_s, records)
-        self._pending_checkpoint = CheckpointEnvelope(
-            stamp.boot_id, stamp.epoch, saved_at, records_to_entries(records)
-        )
+        self._pending_checkpoint = CheckpointEnvelope(stamp.boot_id, stamp.epoch, saved_at, records_to_entries(records))
 
     def _enqueue_mirror_effect(self, effect: Effect) -> None:
         if effect.kind not in (EffectKind.MIRROR_CACHE_SET, EffectKind.MIRROR_CACHE_CLEAR):
@@ -117,17 +124,10 @@ class RuntimeEffects:
             return
         stamp = self.epoch_owner.current()
         if effect.kind is EffectKind.MIRROR_CACHE_SET:
-            expires_at = effect.at_s + max(
-                effect.ttl_s,
-                mirror_ttl_s(record.quarantine_until_s, effect.at_s, self.config),
-            )
-            accepted = self.projector.enqueue_set(
-                record.pair, expires_at, stamp.boot_id, stamp.epoch, record.version,
-            )
+            expires_at = effect.at_s + max(effect.ttl_s, mirror_ttl_s(record.quarantine_until_s, effect.at_s, self.config))
+            accepted = self.projector.enqueue_set(record.pair, expires_at, stamp.boot_id, stamp.epoch, record.version)
         else:
-            accepted = self.projector.enqueue_clear(
-                record.pair, stamp.boot_id, stamp.epoch, record.version,
-            )
+            accepted = self.projector.enqueue_clear(record.pair, stamp.boot_id, stamp.epoch, record.version)
         if not accepted:
             self.last_error = "projection_enqueue_rejected"
             raise CacheLockError(self.last_error)
@@ -135,13 +135,8 @@ class RuntimeEffects:
     def apply(self, effects: tuple[Effect, ...], now_s: float) -> bool:
         """Capture updated owner state; quarantine/recovery force a durable flush."""
         with self._lock:
-            durable = any(
-                effect.kind in (
-                    EffectKind.PERSIST_CHECKPOINT, EffectKind.MIRROR_CACHE_SET,
-                    EffectKind.MIRROR_CACHE_CLEAR,
-                )
-                for effect in effects
-            )
+            durable = any(e.kind in (EffectKind.PERSIST_CHECKPOINT, EffectKind.MIRROR_CACHE_SET,
+                                     EffectKind.MIRROR_CACHE_CLEAR) for e in effects)
             if durable:
                 self._capture(now_s)
             for effect in effects:
@@ -155,9 +150,7 @@ class RuntimeEffects:
             self._capture(now_s)
             self._force_pending = True
             try:
-                self.projector.reproject(
-                    self.owner.snapshots(), self.epoch_owner.current(), now_s=now_s, config=self.config,
-                )
+                self.projector.reproject(self.owner.snapshots(), self.epoch_owner.current(), now_s=now_s, config=self.config)
             except Exception:
                 self.last_error = "projection_enqueue_failed"
                 raise
@@ -201,26 +194,27 @@ class RuntimeEffects:
             self.last_error = "bundle_owner_fence_unverified"
             return False
         deltas = self.projector.drain(self.config.max_pairs)
+        offered: OfferResult | None = None
         try:
             if pending is None and deltas:
                 self._capture(now_s)
                 pending = self._pending_checkpoint
             if pending is not None:
-                bundle.submit(pending, deltas, now_s, self.config.max_pairs)
-                self._pending_checkpoint = None
-                self._force_pending = False
-        except Exception:
-            for delta in deltas:
-                self.projector.enqueue_delta(delta)
-            raise
+                offered = bundle.offer(pending, deltas, now_s, self.config.max_pairs)
+        finally:
+            if offered is not OfferResult.ACCEPTED:
+                for delta in deltas:
+                    self.projector.enqueue_delta(delta)
+        if offered is OfferResult.ACCEPTED:
+            self._pending_checkpoint = None
+            self._force_pending = False
+        elif offered is not None:
+            if offered is OfferResult.REJECTED:
+                self.last_error = "bundle_storage_revoked"
+            return False
         status = bundle.worker.status
         self.last_successful_flush_at_s = status.last_successful_flush_at_s
-        if status.commit_unknown:
-            self.last_error = "bundle_commit_unknown"
-        elif status.consecutive_write_failures:
-            self.last_error = "bundle_save_failed"
-        else:
-            self.last_error = None
+        self.last_error = bundle_status_error(status)
         return not status.commit_unknown and status.oldest_unacked_at_s is None
 
     def _save_checkpoint(self, pending: CheckpointEnvelope) -> bool:
@@ -276,15 +270,9 @@ class RuntimeEffects:
             if delta.action == "clear" or delta.expires_at_s <= now_s:
                 if record is not None:
                     return False
-            elif record is None or any(
-                record.get(field) != value
-                for field, value in (
-                    ("mirror_boot_id", delta.boot_id),
-                    ("mirror_epoch", delta.epoch),
-                    ("mirror_version", delta.pair_version),
-                    ("expires_at", delta.expires_at_s),
-                    ("reason", delta.reason),
-                )
-            ):
+            elif record is None or any(record.get(f) != v for f, v in (
+                ("mirror_boot_id", delta.boot_id), ("mirror_epoch", delta.epoch),
+                ("mirror_version", delta.pair_version), ("expires_at", delta.expires_at_s), ("reason", delta.reason),
+            )):
                 return False
         return True
