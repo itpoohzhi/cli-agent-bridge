@@ -31,7 +31,7 @@ def _invalid(message: str) -> AttachmentError:
 def _is_xml_content_type(content_type: str) -> bool:
     mime = content_type.split(";", 1)[0].strip().lower()
     return mime.endswith(("+xml", "+vml")) or mime in (
-        "application/xml", "text/xml", "application/vnd.openxmlformats-officedocument.vml+xml",
+        "application/xml", "text/xml", "application/vnd.openxmlformats-officedocument.vmldrawing",
         "application/vnd.ms-vml",
     )
 
