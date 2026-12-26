@@ -210,7 +210,6 @@ def test_catalog_modalities(
     backend_enabled: bool, inputs: list[str], expected: list[str],
 ) -> None:
     """AC2: GET models advertises enabled multimodal reserves only."""
-
     model = {"input": ["text"], "routing": {"enabled": routing_enabled, "routes": [
         {"route_id": "r", "backend": "r", "weight": 0, "priority": 15,
          "enabled": route_enabled, "input": inputs}]}}

@@ -278,13 +278,17 @@ def test_fleet_proofs_and_png_only_collectors(monkeypatch: pytest.MonkeyPatch) -
         if model["backend"] == "claude-p":
             assert dm.effective_formats(model, fleet) == set(fleet["image_limits"]["types"])
             continue
-        assert dm.effective_formats(model, fleet) == _PNG
-        with dm.attachment_set_scope():
-            for fmt in ("png", "jpeg"):
-                request = {"messages": [{"role": "user", "content": [_part(*_sample(fmt))]}]}
-                if fmt == "png":
-                    assert server._collect_images(request, model, effort)[0]["data"] == _sample(fmt)[1]
-                else:
-                    with pytest.raises(server.ImageReject) as error:
-                        server._collect_images(request, model, effort)
-                    assert error.value.reason == "unsupported_image_type"
+        _assert_png_only_collector(model, fleet, effort)
+
+
+def _assert_png_only_collector(model: dict[str, object], fleet: dict[str, object], effort: str) -> None:
+    assert dm.effective_formats(model, fleet) == _PNG
+    with dm.attachment_set_scope():
+        for fmt in ("png", "jpeg"):
+            request = {"messages": [{"role": "user", "content": [_part(*_sample(fmt))]}]}
+            if fmt == "png":
+                assert server._collect_images(request, model, effort)[0]["data"] == _sample(fmt)[1]
+            else:
+                with pytest.raises(server.ImageReject) as error:
+                    server._collect_images(request, model, effort)
+                assert error.value.reason == "unsupported_image_type"
