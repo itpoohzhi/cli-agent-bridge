@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import replace
+from io import BytesIO
+from zipfile import ZipFile, ZipInfo
+
+import pytest
+
+from core import delivery_methods as dm
+from core.attachment_admission import AdmissionLease, AttachmentAdmission
+from core.attachment_container import inspect_ooxml_container
+from core.attachment_contract import AttachmentBlock, AttachmentError, AttachmentSettings, settings_from_mapping
+from core.attachment_history import canonicalize_history
+from core.attachment_image import validate_image_bytes
+from core.attachment_pdf import inspect_pdf_bytes
+from core.attachment_validation import validate_attachment_set
+from core.stdio_resident.claude_attachment_wire import encode_attachment_block
+from core.stdio_resident.claude_turn_wire import encode_user_turn, extract_claude_content_blocks
+from scripts.attachment_capability_probe import _part, _pptx, _sample
+
+_ON = AttachmentSettings(enabled=True, inline_enabled=True, documents_enabled=True, office_enabled=True,
+                         history_window_enabled=True, heavy_admission_enabled=True)
+_INVALID = "attachment_invalid_structure"
+_PNG = frozenset({"image/png"})
+
+
+def test_settings_strict_scalar_types() -> None:
+    defaults = AttachmentSettings()
+    direct = settings_from_mapping({"enabled": True, "stdin_full_write_enabled": False})
+    assert direct.enabled is True and direct.stdin_full_write_enabled is False
+    assert settings_from_mapping({"stdin_full_write_enabled": "0"}).stdin_full_write_enabled is False
+    assert settings_from_mapping({"max_images": "abc"}).max_images == defaults.max_images
+    assert settings_from_mapping({"max_images": True, "office_timeout_s": True}) == defaults
+    assert settings_from_mapping({"max_images": " 42 "}).max_images == 42
+
+
+@pytest.mark.parametrize("old,new", [(b"WEBP", b"WAVE"), (b"RIFF", b"NOTR")])
+def test_webp_needs_both_signatures(old: bytes, new: bytes) -> None:
+    mime, data = _sample("webp")
+    assert validate_image_bytes(data, mime, _ON).mime == "image/webp"
+    with pytest.raises(AttachmentError, match="типу изображения") as error:
+        validate_image_bytes(data.replace(old, new, 1), mime, _ON)
+    assert error.value.code == _INVALID
+
+
+@pytest.mark.parametrize("name", ["/abs", "C:drive", "", "a\x00b", r"..\escape", "link"])
+def test_unsafe_zip_entry(name: str) -> None:
+    buf = BytesIO(_pptx())
+    # ZipInfo обрезает имя по NUL, поэтому вставляем его после записи обоих заголовков.
+    entry = ZipInfo(name.replace("\x00", "@"))
+    if name == "link":
+        entry.external_attr = 0o120777 << 16
+    with ZipFile(buf, "a") as archive:
+        archive.writestr(entry, b"target")
+    with pytest.raises(AttachmentError, match="запись архива") as error:
+        inspect_ooxml_container(buf.getvalue().replace(b"a@b", b"a\x00b"), dm.PPTX_MIME, _ON)
+    assert error.value.code == "attachment_zip_slip"
+
+
+@pytest.mark.parametrize("header", [
+    b"<< /Length 3",
+    b"<< /Length 99999999 >>",
+    pytest.param(b"<< /Length " + b"9" * 5000 + b" >>", id="integer-conversion-limit"),
+])
+def test_invalid_pdf_stream(header: bytes) -> None:
+    prefix = b"%PDF-1.5\n1 0 obj << /Type /Page >>\nendobj\n2 0 obj "
+    suffix = b"\nstream\nabc\nendstream\nendobj\n%%EOF"
+    assert inspect_pdf_bytes(prefix + b"<< /Length 3 >>" + suffix, _ON).page_count == 1
+    with pytest.raises(AttachmentError, match="потока") as error:
+        inspect_pdf_bytes(prefix + header + suffix, _ON)
+    assert error.value.code == _INVALID
+
+
+@pytest.mark.parametrize("block,code,message", [
+    (123, _INVALID, "объект"),
+    ({"type": "image_url", "image_url": {"url": 123}}, _INVALID, "строка"),
+    ({"type": "image_url", "image_url": {"url": "https://example.invalid/x"}}, "attachment_external_url", "URL"),
+    ({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "https://example.invalid"}},
+     "attachment_external_url", "URL"),
+])
+def test_invalid_block_or_url(block: object, code: str, message: str) -> None:
+    with pytest.raises(AttachmentError, match=message) as error:
+        validate_attachment_set([block], _ON, _PNG)
+    assert error.value.code == code
+
+
+def test_data_url_must_match_explicit_mime() -> None:
+    file = {"file_data": "data:text/plain;base64,YWJj", "mime": "text/plain"}
+    valid = validate_attachment_set([{"type": "file", "file": file}], _ON, _PNG)
+    assert valid.blocks[0].data == b"abc"
+    with pytest.raises(AttachmentError, match="MIME") as error:
+        validate_attachment_set([{"type": "file", "file": {**file, "mime": "application/pdf"}}], _ON, _PNG)
+    assert error.value.code == _INVALID
+
+
+def _turn(index: int, size: int = 1) -> AttachmentBlock:
+    data = str(index).encode() * size
+    return AttachmentBlock("document", "text/plain", data, hashlib.sha256(data).hexdigest(), len(data),
+                           source_turn=index)
+
+
+def test_empty_history_is_text_only() -> None:
+    plan = canonicalize_history([], [], _ON)
+    assert plan.reason == "text_only" and not plan.rebase
+    assert plan.active_set.blocks == plan.markers == ()
+
+
+@pytest.mark.parametrize("window,old,current,kept,evicted", [(1, [1], 2, [2], 1), (3, [0, 1], 3, [3, 1], 0)])
+def test_history_window_boundary(window: int, old: list[int], current: int, kept: list[int], evicted: int) -> None:
+    history = [_turn(i) for i in old]
+    plan = canonicalize_history(history, [_turn(current)], replace(_ON, history_window_turns=window))
+    assert [b.source_turn for b in plan.active_set.blocks] == kept
+    assert [m.source_turn for m in plan.markers] == [evicted]
+    assert plan.evicted_count == 1
+
+
+@pytest.mark.parametrize("size", [2, 4])
+def test_history_budget_keeps_newest_at_exact_limit(size: int) -> None:
+    large, small, current = _turn(1, size), _turn(2), _turn(3)
+    settings = replace(_ON, history_window_turns=3, history_max_bytes=2)
+    plan = canonicalize_history([large, small], [current], settings)
+    assert plan.active_set.blocks == (current, small) and plan.active_set.total_bytes == 2
+    assert [m.sha256 for m in plan.markers] == [large.sha256]
+    assert plan.evicted_count == 1 and "omitted" in plan.markers[0].text
+
+
+def test_lease_releases_once() -> None:
+    calls: list[str] = []
+    lease = AdmissionLease(lambda: calls.append("release"))
+    lease.release()
+    lease.release()
+    assert lease.released and calls == ["release"]
+
+
+def test_refill_ignores_stalled_and_reversed_clock() -> None:
+    now = 10.0
+    gate = AttachmentAdmission(replace(_ON, heavy_burst=3, heavy_rate_rps=1.0), clock=lambda: now)
+    for now, expected in [(10.0, 2), (10.0, 1), (9.0, 0)]:
+        with gate.acquire_lease(0, heavy=True):
+            assert gate.snapshot()["bucket_tokens"] == expected
+
+
+def test_zero_heavy_limit_still_allows_one_lease() -> None:
+    gate = AttachmentAdmission(replace(_ON, heavy_max_inflight=0), clock=lambda: 0.0)
+    assert gate.is_heavy_request(0, has_attachments=True)
+    assert gate.snapshot()["effective_heavy_cap"] == 1
+    with gate.acquire_lease(0, heavy=True):
+        with pytest.raises(AttachmentError, match="heavy") as error:
+            gate.acquire_lease(0, heavy=True)
+        assert error.value.code == "attachment_capacity_exhausted"
+    with gate.acquire_lease(0, heavy=True):
+        assert gate.snapshot()["heavy_inflight"] == 1
+    assert gate.snapshot()["heavy_inflight"] == 0
+
+
+def test_inline_method_and_protocol() -> None:
+    inline = "claude-inline-image"
+    assert dm.is_inline_method(inline) is True
+    assert dm.is_inline_method("workspace-read") is False
+    assert dm.is_inline_method(123) is False
+    assert dm.is_method_compatible(inline, "claude-stream-json") is True
+    assert dm.is_method_compatible(inline, "acp") is False
+    assert dm.is_method_compatible("unknown", "acp") is False
+
+
+@pytest.mark.parametrize("session_id", ["sid-1", ""])
+@pytest.mark.parametrize("bad", [123, {"type": "image", "text": "ignored"}, {"type": "text", "text": 123}])
+def test_attachment_wire_filters_invalid_blocks(session_id: str, bad: object) -> None:
+    files = validate_attachment_set([_part(*_sample("png"))], _ON, _PNG)
+    context = {"attachment_set": files, "suppress_builtin_tools": True,
+               "session_id": session_id, "claude_content_blocks": [bad]}
+    payload = json.loads(encode_user_turn("fallback", context))
+    fallback = {"type": "text", "text": "fallback"}
+    assert payload["message"]["content"] == [fallback, encode_attachment_block(files.blocks[0])]
+    if session_id:
+        assert payload["session_id"] == session_id
+    else:
+        assert "session_id" not in payload
+
+
+def test_system_text_filter_and_non_mapping_fallback() -> None:
+    text = {"type": "text", "text": "system"}
+    parts = [text, {"type": "text", "text": ""}, {"type": "image", "text": "ignored"}]
+    system = {"role": "system", "content": parts}
+    cached = {"type": "text", "text": "user", "cache_control": {"type": "ephemeral"}}
+    user = {"role": "user", "content": [cached]}
+    assert extract_claude_content_blocks([system, user], environ={}) == [text, cached]
+    assert extract_claude_content_blocks([system, 123, user], environ={}) is None
