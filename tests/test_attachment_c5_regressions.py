@@ -6,13 +6,14 @@ import subprocess
 import tracemalloc
 import zlib
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from threading import Event
 from time import perf_counter
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 
 import pytest
 
@@ -60,43 +61,48 @@ def reaper_thread() -> Iterator[Mock]:
         yield thread
 
 def test_office_cleanup_defers_once_at_deadline(reaper_thread: Mock) -> None:
-    grace = _ON.stdin_kill_grace_s
-    proc = Mock(pid=5, returncode=None, **{"poll.side_effect": [None, 0]})
+    grace, proc = _ON.stdin_kill_grace_s, Mock(pid=5, returncode=None, **{"poll.side_effect": [None, 0]})
     proc.wait.side_effect = subprocess.TimeoutExpired("soffice", grace / 2)
-    clock = Mock(spec=["monotonic"])
-    with patch.object(office_sandbox, "time", clock), patch.object(office_proc, "time", clock), \
+    with patch.object(office_sandbox, "time", spec=["monotonic"]) as clock, patch.object(office_proc, "time", clock), \
          patch.object(office_sandbox, "_leader_exited", return_value=False), patch.object(os, "killpg") as kill, \
          patch.object(office_proc, "defer_reap", wraps=office_proc.defer_reap) as handoff:
-        # TERM consumes half the budget, wait consumes its timeout.
         clock.monotonic.side_effect = lambda: (grace / 2 if call(proc.pid, signal.SIGTERM) in kill.call_args_list else 0) + sum(
             c.kwargs["timeout"] for c in proc.wait.call_args_list)
-        with pytest.raises(AttachmentError) as error:
+        with office_proc.office_reaper_slot(), pytest.raises(AttachmentError) as error:
             office_sandbox._stop_group(proc, _ON, None)
         assert error.value.detail == "office_cleanup_failed:phase=wait:error=TimeoutExpired"
         assert (clock.monotonic(), proc.wait.call_count) == (grace, 1)
-        handoff.assert_called_once_with(proc)
-        assert reaper_thread.call_count == 1 and reaper_thread.return_value.start.call_args_list == [call()]
-        assert office_proc._deferred == [proc]
+        assert (handoff.call_args_list, office_proc._deferred) == ([call(proc)], [proc])
+        assert (reaper_thread.call_count, reaper_thread.return_value.start.call_args_list) == (1, [call()])
         job = reaper_thread.call_args.kwargs
         job["target"](*job["args"])
-        assert proc.poll.call_args_list == [call(), call()]
-        assert proc.wait.call_args_list == [call(timeout=grace / 2)]
+        assert proc.method_calls == [call.wait(timeout=grace / 2), call.poll(), call.poll()]
         assert not office_proc._deferred and office_proc._reaper_thread is None
 
-@pytest.mark.parametrize("count,limit,fail_start", [(10, 10, False), (2, 1, False), (1, 1, True)])
-def test_office_reaper_preserves_timeout(reaper_thread: Mock, count: int, limit: int, fail_start: bool) -> None:
-    reaper_thread.return_value.start.side_effect = RuntimeError("can't start new thread") if fail_start else None
-    procs = [Mock(pid=i + 5, returncode=None, **{"poll.return_value": None}) for i in range(count)]
+@pytest.mark.parametrize("limit", [1, 10])
+def test_office_reaper_preserves_timeout(reaper_thread: Mock, limit: int) -> None:
+    procs = [Mock(pid=i + 5, returncode=None, **{"poll.return_value": None}) for i in range(limit)]
     with patch.dict(os.environ, BRIDGE_OFFICE_REAPER_MAX_PENDING=str(limit)):
         for proc in procs:
             proc.wait.side_effect = timeout = subprocess.TimeoutExpired("soffice", 0)
-            with patch.object(office_proc, "kill_group", proc.kill_group), pytest.raises(subprocess.TimeoutExpired) as error:
+            with office_proc.office_reaper_slot(), patch.object(office_proc, "kill_group", proc.kill_group), \
+                 pytest.raises(subprocess.TimeoutExpired) as error:
                 office_proc.reap_leader(proc, 0)
             assert error.value is timeout
             assert proc.method_calls == [call.wait(timeout=0), call.kill_group(proc.pid, signal.SIGKILL), call.poll()]
-    assert office_proc._deferred == procs[:limit]
+    assert (office_proc._deferred, office_proc._reserved, office_proc._reaper_thread) == (procs, 0, reaper_thread.return_value)
     assert reaper_thread.call_count == 1 and reaper_thread.return_value.start.call_args_list == [call()]
-    assert (office_proc._reaper_thread is None) == fail_start
+
+@pytest.mark.parametrize("slot,reason", [(False, "office_reaper_slot_missing"), (True, "office_deferred_reaper_start_failed")])
+def test_office_defer_reap_errors(reaper_thread: Mock, slot: bool, reason: str) -> None:
+    proc = Mock(pid=5, returncode=None, **{"poll.return_value": None})
+    with patch.object(office_proc, "kill_group", proc.kill_group), office_proc.office_reaper_slot() if slot else nullcontext():
+        reaper_thread.return_value.is_alive.return_value = False
+        reaper_thread.return_value.start.side_effect = RuntimeError("can't restart thread") if slot else None
+        with pytest.raises(RuntimeError, match=f"^{reason}$"):
+            office_proc.defer_reap(proc)
+        assert not office_proc._deferred and (not slot or office_proc._reaper_thread is None)
+    assert proc.method_calls == [call.kill_group(proc.pid, signal.SIGKILL), call.poll()]
 
 def test_office_reaper_skips_reaped_pid(reaper_thread: Mock) -> None:
     with patch.object(office_proc, "kill_group") as kill:
@@ -106,15 +112,16 @@ def test_office_reaper_skips_reaped_pid(reaper_thread: Mock) -> None:
 @pytest.mark.parametrize("probe,full,result,starts", [(False, False, None, 2), (True, False, True, 2), (False, True, None, 1)],
                          ids=["soffice", "probe", "full"])
 def test_office_reaper_refuses_before_spawn(reaper_thread: Mock, probe: bool, full: bool, result: bool | None, starts: int) -> None:
-    def run() -> bool | None:
-        if probe:
-            return office_sandbox.verify_sandbox_self_test(_ON, Path("/job"))
-        office_converter._run_soffice(_ON, Path("/job"), Event(), float("inf"))
+    run = (partial(office_sandbox.verify_sandbox_self_test, _ON, Path("/job")) if probe else
+           partial(office_converter._run_soffice, _ON, Path("/job"), Mock(**{"is_set.return_value": False}), float("inf")))
     detail = "office_deferred_reaper_queue_full" if full else "office_deferred_reaper_start_failed"
     with patch.dict(os.environ, BRIDGE_OFFICE_REAPER_MAX_PENDING="1"), patch.object(office_converter, "_soffice_argv"), \
+         patch.object(office_sandbox, "run_bounded_command") as command, patch.object(office_sandbox, "_ps", command), \
+         patch.object(office_converter, "run_bounded_command", command), patch.object(os, "set_blocking"), \
          patch("tempfile.NamedTemporaryFile"), patch.object(office_sandbox, "_probe_argv", return_value=["probe"]), \
-         patch.object(office_sandbox, "_leader_exited", return_value=True), patch.object(os, "set_blocking"), \
-         patch.object(os, "killpg"), patch.object(subprocess, "Popen") as spawn:
+         patch.object(office_sandbox, "_leader_exited", side_effect=[probe, True, True] * 2), patch.object(os, "killpg"), \
+         patch.object(office_converter, "supervise", wraps=office_sandbox.supervise) as supervise, \
+         patch.object(subprocess, "Popen") as spawn:
         proc, start = spawn.return_value, reaper_thread.return_value.start
         if full:
             proc.returncode = proc.poll.return_value = None
@@ -132,8 +139,9 @@ def test_office_reaper_refuses_before_spawn(reaper_thread: Mock, probe: bool, fu
         proc.poll.return_value = spawn.return_value.returncode = 0
         spawn.return_value.args, spawn.return_value.stdout.read.return_value = ["probe"], office_sandbox._PROBE_OK
         assert run() is result
-        assert (spawn.call_count, start.call_count) == (1, starts)
-        assert not office_proc._deferred and office_proc._reserved == 0
+        command.assert_not_called()
+        assert supervise.call_args_list == ([] if probe else [call(ANY, _ON, float("inf"), ANY, sandboxed=True)] * (1 + full))
+        assert (spawn.call_count, start.call_count, office_proc._reserved, office_proc._deferred) == (1, starts, 0, [])
 
 @pytest.mark.parametrize("limit", [1, 2])
 def test_nested_reaper_slots(reaper_thread: Mock, limit: int) -> None:
@@ -171,9 +179,7 @@ def test_bounded_command_releases_slot(reaper_thread: Mock) -> None:
 @pytest.mark.parametrize("command,expected", [
     (b"'/path with spaces/soffice' \"$@\"", b"/path with spaces/soffice"),
     (b'exec /opt/bin/soffice "$@"', b"/opt/bin/soffice"),
-    (b'/path with space "$@"', None),
-    (b'exec "/opt/$VAR/soffice" "$@"', None),
-])
+    (b'/path with space "$@"', None), (b'exec "/opt/$VAR/soffice" "$@"', None)])
 def test_wrapper_literal_path(command: bytes, expected: bytes | None) -> None:
     assert office_proc.wrapper_target(BytesIO(b"#!/bin/sh\n" + command + b"\n")) == expected
 
@@ -183,11 +189,8 @@ def test_wrapper_unterminated_shebang() -> None:
     assert office_proc.wrapper_target(BytesIO(script)) is None
 
 def _stdin_budget(settings: AttachmentSettings, **env: str) -> int:
-    with (
-        patch.dict(os.environ, env, clear=True),
-        patch.object(process_io, "get_process_start_time"),
-        patch.object(process_io, "settings_from_mapping", return_value=settings),
-    ):
+    with patch.dict(os.environ, env, clear=True), patch.object(process_io, "get_process_start_time"), \
+         patch.object(process_io, "settings_from_mapping", return_value=settings):
         return process_io.ResidentProcessHandle(Mock(pid=5))._stdin_max_bytes
 
 def test_stdin_budget_independent_of_chunk_body_and_output() -> None:
@@ -198,11 +201,8 @@ def test_stdin_budget_independent_of_chunk_body_and_output() -> None:
     assert _stdin_budget(replace(_ON, max_total_attachment_bytes=0)) == process_io.DEFAULT_FRAME_MAX_BYTES == 4_194_304
 
 def test_stdin_override_bypasses_settings() -> None:
-    with (
-        patch.dict(os.environ, BRIDGE_STDIO_STDIN_MAX_BYTES="12345", clear=True),
-        patch.object(process_io, "get_process_start_time"),
-        patch.object(process_io, "settings_from_mapping") as settings,
-    ):
+    with patch.dict(os.environ, BRIDGE_STDIO_STDIN_MAX_BYTES="12345", clear=True), \
+         patch.object(process_io, "get_process_start_time"), patch.object(process_io, "settings_from_mapping") as settings:
         assert process_io.ResidentProcessHandle(Mock(pid=5))._stdin_max_bytes == 12345
         settings.assert_not_called()
 
