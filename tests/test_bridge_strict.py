@@ -639,7 +639,7 @@ class TestCatalogClassI(unittest.TestCase):
         self._expect("env_model_invalid", "kimi-k3")
 
     def test_status_input_inconsistent(self):
-        find_model(self.data, "claude-sonnet-5-5")["input"] = ["text", "image"]
+        find_model(self.data, "claude-sonnet-5-5")["images"]["status"] = "unverified"
         self._expect("status_inconsistent", "claude-sonnet-5-5")
 
     def test_explicit_unsupported_must_be_unsupported(self):

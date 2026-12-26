@@ -151,7 +151,7 @@ def test_fleet_json_schema_keys_not_extended() -> None:
             assert inputs == (
                 ["text", "image", "tools"] if model["backend"] == "agy" else ["text", "image"]
             )
-            assert model["images"].get("method") == {"muse": "msp-inline-image", "codex": "codex-inline-image"}.get(model["backend"], "passthrough-image-url")
+            assert model["images"].get("method") == {"muse": "msp-inline-image", "codex": "codex-inline-image", "claude-p": "claude-inline-image"}.get(model["backend"], "passthrough-image-url")
             assert isinstance(model["images"].get("proof"), dict)
         else:
             if model["backend"] == "agy":
