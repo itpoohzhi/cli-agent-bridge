@@ -41,6 +41,14 @@ class PostCallAction(str, Enum):
     FINISH_CLEAN = "finish_clean"
 
 
+class EchoPolicyMode(str, Enum):
+    """Режим политики дедупликации эхо-повторов (по умолчанию выключена)."""
+
+    OFF = "off"
+    SHADOW = "shadow"
+    ACTIVE = "active"
+
+
 @dataclass(frozen=True, slots=True)
 class PostCallPolicy:
     """Конфигурация политики пост-вызовного отсечения и окна диагностики."""
@@ -49,6 +57,11 @@ class PostCallPolicy:
     diagnostic_window_chars: int = 120
     diagnostic_redact_margin_chars: int = 2048
     json_repair_enabled: bool = False
+    tail_scan_enabled: bool = False
+    # Поля guard-политик объявлены контрактом; сама FSM их пока не читает.
+    envelope_normalization_enabled: bool = False
+    envelope_conflict_guard_enabled: bool = True
+    echo_dedup_mode: EchoPolicyMode = EchoPolicyMode.OFF
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +73,7 @@ class PostCallContext:
     reject_tools: bool
     has_open_block: bool
     calls_count: int
+    tail_scan_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +124,14 @@ _SUPPRESSED_EOF: Final = PostCallDecision(
 _FAILED_PARSE: Final = PostCallDecision(
     PostCallState.FAILED, (PostCallAction.RAISE_PARSE_ERROR,)
 )
+_REOPEN_REFUSED: Final = PostCallDecision(
+    PostCallState.FAILED,
+    (PostCallAction.RAISE_PARSE_ERROR,),
+    "post_call_tool_open_without_tail_scan",
+)
+_REOPEN_TAIL_SCAN: Final = PostCallDecision(
+    PostCallState.ACTIVE, (PostCallAction.CONTINUE,), "post_call_tail_scan_reopen"
+)
 
 
 def _active_continue(_ctx: PostCallContext) -> PostCallDecision:
@@ -149,6 +171,11 @@ def _suppressed_eof(_ctx: PostCallContext) -> PostCallDecision:
     return _SUPPRESSED_EOF
 
 
+def _suppressed_tool_open(ctx: PostCallContext) -> PostCallDecision:
+    """B-05: новый вызов после отсечения не теряется молча — разбор либо отказ."""
+    return _REOPEN_TAIL_SCAN if ctx.tail_scan_enabled else _REOPEN_REFUSED
+
+
 def _failed_always(_ctx: PostCallContext) -> PostCallDecision:
     return _FAILED_PARSE
 
@@ -169,6 +196,7 @@ def _build_transitions() -> Mapping[tuple[PostCallState, PostCallEvent], Transit
             _suppressed_eof if event is PostCallEvent.EOF else _suppressed_drop
         )
         table[(PostCallState.FAILED, event)] = _failed_always
+    table[(PostCallState.POST_CALL_SUPPRESSED, PostCallEvent.TOOL_OPEN)] = _suppressed_tool_open
     return MappingProxyType(table)
 
 

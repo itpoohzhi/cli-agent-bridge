@@ -135,6 +135,10 @@ def test_post_call_fsm_suppressed_and_failed_states() -> None:
 
     for ev in E:
         dec = mod.PostCallFSM.decide(S.POST_CALL_SUPPRESSED, ev, ctx)
+        if ev is E.TOOL_OPEN:
+            assert dec.next_state is S.FAILED
+            assert dec.raise_parse_error is True
+            continue
         assert dec.raise_parse_error is False
         if ev is E.EOF:
             assert dec.clean_complete is True

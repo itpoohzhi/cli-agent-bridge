@@ -17,6 +17,7 @@ from typing import Final, cast
 from core import runtime_build_info
 from core.log_redaction import mask_credential_context
 from core.request_id import current_request_id
+from core.tool_call_envelope import EnvelopeKind, extract_tool_call_name, extract_tool_call_name_strict
 
 _HEAD_SHA_ENV: Final[str] = "BRIDGE_GIT_HEAD_SHA"
 _MISSING: Final[str] = "-"
@@ -90,17 +91,17 @@ def bind_tool_block_telemetry(
         current_tool_block_telemetry.reset(token)
 
 
-def _syntax_class(body: str, error: json.JSONDecodeError | None) -> str:
+def _syntax_class(body: str, error: json.JSONDecodeError) -> str:
     skeleton = _JSON_STRING_RE.sub(lambda m: "" if m.group(1) else '"', body)
-    if error is not None and error.msg == "Extra data" and body.startswith("{"):
+    if error.msg == "Extra data" and body.startswith("{"):
         tail = body[error.pos :]
         return "wrong_close_tag" if _WRONG_CLOSE_RE.search(tail) else "trailing_after_json"
     depth = skeleton.count("{") - skeleton.count("}")
     if depth == 1 and '"' not in skeleton and body.startswith("{") and body.endswith("}"):
         return "missing_outer_brace"
-    if error is not None and "escape" in error.msg:
+    if "escape" in error.msg:
         return "invalid_escape"
-    if error is not None and error.msg.startswith("Unterminated string"):
+    if error.msg.startswith("Unterminated string"):
         return "unterminated_string"
     if _WRONG_CLOSE_RE.search(skeleton):
         return "wrong_close_tag"
@@ -109,24 +110,42 @@ def _syntax_class(body: str, error: json.JSONDecodeError | None) -> str:
     return "other_syntax"
 
 
+def _envelope_class(parsed: object) -> str:
+    """Класс конверта валидного JSON; SSOT формы — `core.tool_call_envelope`.
+
+    Стандартный конверт сохраняет прежний `other_syntax`: причина отказа не в его форме.
+    """
+    if not isinstance(parsed, dict):
+        return EnvelopeKind.NON_OBJECT_JSON.value
+    obj = cast("dict[str, object]", parsed)
+    unnamed = "name" not in obj and "function" not in obj and extract_tool_call_name(obj) is None
+    if unnamed and ("path" in obj or "file_path" in obj):
+        return EnvelopeKind.WRONG_ENVELOPE_PATH_AS_NAME.value
+    try:
+        # Перекодирование убирает сырые управляющие символы, допустимые лишь при `strict=False`.
+        verdict = extract_tool_call_name_strict(json.dumps(obj))
+    except (ValueError, RecursionError):
+        return "other_syntax"
+    return "other_syntax" if verdict.kind is EnvelopeKind.STANDARD else verdict.telemetry_class
+
+
 def classify_malformed_block(raw_block: str, *, err_pos: int | None = None) -> str:
-    """Детерминированный класс синтаксической формы блока (не намерения модели)."""
+    """Детерминированный класс синтаксиса или конверта блока (не намерения модели)."""
     del err_pos  # класс определяется только по самому блоку
     body = raw_block.strip()
     if body.startswith(("```", "~~~")):
         newline = body.find("\n")
         body = body[newline + 1 :] if newline != -1 else body[3:]
     body = body.strip().removesuffix("```").removesuffix("~~~").strip()
-    error: json.JSONDecodeError | None = None
     try:
-        _ = loads_strict_no_dups(body)
+        parsed = loads_strict_no_dups(body)
     except DuplicateJsonKeyError:
         return "duplicate_key"
     except json.JSONDecodeError as exc:
-        error = exc
+        return _syntax_class(body, exc)
     except (ValueError, RecursionError):
         return "other_syntax"
-    return _syntax_class(body, error)
+    return _envelope_class(parsed)
 
 
 def _field(value: str) -> str:

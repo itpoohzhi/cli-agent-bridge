@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import hashlib
-import logging
 import subprocess
 import threading
+import time
 from dataclasses import dataclass, is_dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast, final
 
+from adapters import agy_resume_decision_log as dlog
 from adapters.agy_resume_config_io import agy_resume_config_sha256
 from adapters.agy_resume_guard import ResumeCidMismatch, ResumeLineGuard, ResumeStreamTainted
 from adapters.agy_resume_lifecycle import ResumeLifecycleGate
@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from adapters.agy_config import AgyConfigSnapshot
     from core.agy_clean_home import AgyTurnIsolation
+    from core.agy_tool_guard_flags import AgyFlagSnapshotStore
     from core.lossless_turn_delivery import TurnFramePlan
 
 
@@ -33,14 +34,12 @@ class ResumeRequest:
     cwd: str
     is_zero_canon: bool
 
-
 @dataclass(frozen=True, slots=True)
 class AgyLaunch:
     snap: AgyConfigSnapshot
     plan: TurnFramePlan
     iso: AgyTurnIsolation
     cwd: str | Path | None
-
 
 @dataclass(frozen=True, slots=True)
 class CommitTarget:
@@ -54,7 +53,6 @@ class CommitTarget:
     enabled: Callable[[], bool]
     exit_grace_s: float
 
-
 @final
 @dataclass(slots=True)
 class ResumeAttempt:
@@ -67,6 +65,11 @@ class ResumeAttempt:
     _model: str
     _full_prompt_len: int
     _is_replay: bool = False
+    _meta: dlog.DecisionLogMeta = dlog.EMPTY_DECISION_META
+
+    def with_meta(self, meta: dlog.DecisionLogMeta) -> ResumeAttempt:
+        self._meta = meta
+        return self
 
     def settle(self, process: subprocess.Popen[bytes], result: TurnResult) -> TurnResult:
         target = self._target
@@ -75,11 +78,11 @@ class ResumeAttempt:
         record, reason = self._build_record(result, target)
         reason = reason if record is None else _exit_reason(process, target.exit_grace_s)
         if record is None or reason:
-            _log_decision(self, "skip", reason, self.guard.cid or "")
+            dlog.log_attempt_decision(self, "skip", reason, self.guard.cid or "")
         elif target.store.commit(target.key, record, expected_epoch=target.expected_epoch, is_enabled=target.enabled):
-            _log_decision(self, "commit", "committed", record.cid)
+            dlog.log_attempt_decision(self, "commit", "committed", record.cid)
         else:
-            _log_decision(self, "skip", "epoch_stale" if target.enabled() else "flag_off_inflight", record.cid)
+            dlog.log_attempt_decision(self, "skip", "epoch_stale" if target.enabled() else "flag_off_inflight", record.cid)
         return result
 
     def _build_record(self, result: TurnResult, target: CommitTarget) -> tuple[ConversationRecord | None, str]:
@@ -101,10 +104,7 @@ class ResumeAttempt:
 def _reject_reason(result: TurnResult, guard: ResumeLineGuard) -> str:
     if result.rc != 0 or bool(result.err) or result.state != "done":
         return "turn_failed"
-    if not guard.ended_on_result or not guard.cid or guard.tainted:
-        return "guard_rejected"
-    return ""
-
+    return "guard_rejected" if not guard.ended_on_result or not guard.cid or guard.tainted else ""
 
 def _with_cid(ctx: TurnContext, cid: str) -> TurnContext:
     """Возвращает копию контекста с заменённым conversation_id (dataclass или SimpleNamespace)."""
@@ -112,31 +112,22 @@ def _with_cid(ctx: TurnContext, cid: str) -> TurnContext:
         return replace(ctx, conversation_id=cid)
     return cast("TurnContext", cast("object", SimpleNamespace(**{**vars(ctx), "conversation_id": cid})))
 
-
 def _exit_reason(process: subprocess.Popen[bytes], grace_s: float) -> str:
     try:
         return "exit_nonzero" if process.wait(timeout=grace_s) != 0 else ""
     except subprocess.TimeoutExpired:
         return "exit_timeout"
 
-
-def _log_decision(attempt: ResumeAttempt, action: str, reason: str, cid: str = "") -> None:
-    cid_sha8 = hashlib.sha256(cid.encode()).hexdigest()[:8] if cid else ""
-    logging.getLogger(__name__).info(
-        "agy_resume_decision action=%s reason=%s model=%s prompt_len=%d delta_len=%d cid_sha8=%s",
-        action, reason, attempt._model, attempt._full_prompt_len, len(attempt.prompt), cid_sha8)
-
-
 @final
 class AgyTurnResume:
     def __init__(self, store: AgyConversationStore | None = None, *,
-                 enabled: Callable[[], bool] = agy_resume_enabled, exit_grace_s: float = 2.0) -> None:
+                 enabled: Callable[[], bool] = agy_resume_enabled, exit_grace_s: float = 2.0,
+                 flag_store: AgyFlagSnapshotStore | None = None, owns_flag_store: bool = False) -> None:
         self._store = store if store is not None else AgyConversationStore()
-        self._enabled = enabled
-        self._exit_grace_s = float(exit_grace_s)
+        self._enabled, self._exit_grace_s = enabled, float(exit_grace_s)
+        self._flag_store, self._owns_flag_store = flag_store, bool(owns_flag_store)
         self._config_sha: str | None = None
-        self._lifecycle = ResumeLifecycleGate()
-        self._lock = threading.Lock()
+        self._lifecycle, self._lock = ResumeLifecycleGate(), threading.Lock()
 
     def run(self, request: ResumeRequest, execute: Callable[[ResumeAttempt], TurnResult]) -> TurnResult:
         attempt, key, fp = self._prepare(request)
@@ -153,9 +144,9 @@ class AgyTurnResume:
                 raise ResumeStreamTainted("agy_resume_stream_tainted") from exc
             reason = "cid_mismatch" if isinstance(exc, ResumeCidMismatch) else "broken_pipe"
         assert key is not None
-        replay = self._make_replay(request, key, fp, reason, expected_epoch=pinned_epoch)
+        replay = self._make_replay(request, key, fp, reason, expected_epoch=pinned_epoch).with_meta(attempt._meta)
         replay._is_replay = True
-        _log_decision(replay, "fallback", reason)
+        dlog.log_attempt_decision(replay, "fallback", reason)
         return execute(replay)
 
     def run_spawn(self, spawn: Callable[[], subprocess.Popen[bytes]],
@@ -163,17 +154,19 @@ class AgyTurnResume:
         return self._lifecycle.run_spawn(spawn, register, is_replay=is_replay)
 
     def _log_start(self, attempt: ResumeAttempt, key: tuple[str, str] | None) -> None:
-        reason = attempt._reason
-        if reason == "flag_off" or (reason == "zero_canon" and not self._enabled()):
-            return
-        action = "resume" if attempt.is_resume else ("bypass" if key is None else "replay")
-        _log_decision(attempt, action, reason, attempt.ctx.conversation_id)
+        if attempt._reason != "flag_off" and (attempt._reason != "zero_canon" or self._enabled()):
+            action = "resume" if attempt.is_resume else ("bypass" if key is None else "replay")
+            dlog.log_attempt_decision(attempt, action, attempt._reason, attempt.ctx.conversation_id)
 
     def begin_drain(self) -> None:
         self._lifecycle.begin_drain(self._store.clear)
+        if self._owns_flag_store and self._flag_store is not None:
+            self._flag_store.stop()
 
     def close(self) -> None:
         self._lifecycle.close(self._store.clear)
+        if self._owns_flag_store and self._flag_store is not None:
+            self._flag_store.stop()
 
     def _sync_enabled(self) -> tuple[bool, bool]:
         is_on = self._enabled()
@@ -188,7 +181,7 @@ class AgyTurnResume:
             if config_changed:
                 self._store.clear()
         if config_changed:
-            logging.getLogger(__name__).info("agy_resume_decision action=clear reason=config_changed")
+            dlog.log_resume_decision("clear", "config_changed")
         return is_on, config_changed
 
     def _bypass_reason(self, request: ResumeRequest) -> str:
@@ -220,26 +213,29 @@ class AgyTurnResume:
         return ResumeAttempt(ctx, prompt, False, guard, target, reason, ctx.model, len(prompt))
 
     def _prepare(self, request: ResumeRequest) -> tuple[ResumeAttempt, tuple[str, str] | None, str]:
-        reason = self._gate_reason(request)
+        t0, reason = time.perf_counter(), self._gate_reason(request)
         if reason:
-            return self._make_bypass(request, reason), None, ""
+            return self._make_bypass(request, reason).with_meta(dlog.DecisionLogMeta(prepare_ms=dlog.elapsed_ms(t0))), None, ""
         ctx = request.ctx
         tools = (ctx.tool_schemas, getattr(ctx, "tool_choice", None))
         fp = shape_fingerprint(TurnShape(ctx.model, ctx.effort, request.cwd, ctx.emulate_tools, tools))
         key = (str(getattr(ctx.resident_identity, "scoped_session_id", "")), fp)
-        return self._try_resume(request, key, fp), key, fp
+        return self._try_resume(request, key, fp, t0), key, fp
 
-    def _try_resume(self, request: ResumeRequest, key: tuple[str, str], fp: str) -> ResumeAttempt:
+    def _try_resume(self, request: ResumeRequest, key: tuple[str, str], fp: str, t0: float) -> ResumeAttempt:
         record = self._store.peek(key)
         if record is None:
-            return self._make_replay(request, key, fp, "no_record")
-        decision = select_delta(request.prompt, fp, record.checkpoint)
+            return self._make_replay(request, key, fp, "no_record").with_meta(dlog.DecisionLogMeta(prepare_ms=dlog.elapsed_ms(t0)))
+        policy = dlog.build_echo_policy(self._flag_store.current(), request.ctx.tool_schemas) if self._flag_store else None
+        ts = time.perf_counter()
+        decision = select_delta(request.prompt, fp, record.checkpoint, policy=policy)
+        meta = dlog.make_decision_meta(decision, t0, dlog.elapsed_ms(ts), request.prompt, record.checkpoint.length)
         if decision.reason != "resumed":
-            return self._make_replay(request, key, fp, decision.reason)
+            return self._make_replay(request, key, fp, decision.reason).with_meta(meta)
         epoch = self._store.claim(key, record)
         if epoch is None:
-            return self._make_replay(request, key, fp, "claim_lost")
+            return self._make_replay(request, key, fp, "claim_lost").with_meta(meta)
         prompt, tokens = request.prompt, record.input_tokens
         target = CommitTarget(self._store, key, fp, prompt, epoch, tokens, True, self._enabled, self._exit_grace_s)
         ctx, guard = _with_cid(request.ctx, record.cid), ResumeLineGuard(expected_cid=record.cid, enabled=True)
-        return ResumeAttempt(ctx, decision.delta, True, guard, target, decision.reason, ctx.model, len(prompt))
+        return ResumeAttempt(ctx, decision.delta, True, guard, target, decision.reason, ctx.model, len(prompt), False, meta)

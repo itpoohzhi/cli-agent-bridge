@@ -2,18 +2,17 @@
 from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
-import re
 from typing import cast
 from core.agy_capacity_guard import DEFAULT_RAW_MAX_CHARS
 from core.agy_conversation_store import PromptCheckpoint
-from core.agy_resume_json import safe_canonical_digest, safe_dumps_json, safe_loads_dict
+from core.agy_echo_projection import (
+    AssistantSegment, EchoCall, EchoPolicy, ProjectionResult, dump_canonical_dict, dump_tool_call,
+    loads_strict_dict, parse_assistant_segment, project_late_duplicates,
+)
+from core.agy_resume_json import safe_canonical_digest, safe_dumps_json
 from core.prompt_rendering import escape_role_delimiters
 
 MAX_ECHO_CHARS = DEFAULT_RAW_MAX_CHARS
-_SECTION_END_RE = re.compile(r"\n\n\[(?:user|assistant|system|developer|tool result[^\n\]]*)\](?:\n| |$)")
-_OPEN_TC_RE = re.compile(r"(?<!\\)<tool_call>")
-_CLOSE_TC_RE = re.compile(r"(?<!\\)</tool_call>")
-_TC_BLOCK_RE = re.compile(r"(?<!\\)<tool_call>(.*?)(?<!\\)</tool_call>\s*", re.DOTALL)
 
 @dataclass(frozen=True, slots=True)
 class TurnShape:
@@ -28,6 +27,9 @@ class DeltaDecision:
     """Результат проверки префикса и извлечения дельты промпта."""
     delta: str
     reason: str
+    dropped: int = 0
+    dedup_candidate: bool = False
+    exact_result_mismatch: bool = False
 
 def shape_fingerprint(shape: TurnShape) -> str:
     """Вычисляет детерминированный отпечаток конфигурации хода."""
@@ -38,15 +40,12 @@ def shape_fingerprint(shape: TurnShape) -> str:
 def _prefix_digest(prefix: str, fingerprint: str) -> str | None:
     return safe_canonical_digest([{"role": "prompt", "content": prefix}], scope=fingerprint)
 
-def _dump_call(tc_id: str, name: str, args: dict[str, object]) -> str | None:
-    return safe_dumps_json({"id": tc_id, "name": name, "arguments": args})
-
 def _parse_args(raw: object) -> dict[str, object] | None:
     if raw is None or raw == "":
         return {}
     if isinstance(raw, dict):
         return cast("dict[str, object]", raw)
-    return safe_loads_dict(raw) if isinstance(raw, str) else None
+    return loads_strict_dict(raw) if isinstance(raw, str) else None
 
 def _encode_tool_call(tc: object) -> str | None:
     if isinstance(tc, dict):
@@ -61,7 +60,7 @@ def _encode_tool_call(tc: object) -> str | None:
     name, args = str(raw_name or "").strip(), _parse_args(raw_args)
     if not name or args is None:
         return None
-    dumped = _dump_call(str(raw_id or ""), name, args)
+    dumped = dump_tool_call(str(raw_id or ""), name, args)
     return None if dumped is None else "tc:" + dumped
 
 def _encode_calls(tool_calls: Sequence[object], tool_names: Sequence[str]) -> list[str] | None:
@@ -80,7 +79,7 @@ def build_echo(text: str, tool_names: Sequence[str] = (), *, tool_calls: Sequenc
     if call_items is None:
         return ()
     items.extend(call_items)
-    return () if sum(len(i.split(":", 1)[1]) for i in items) > MAX_ECHO_CHARS else tuple(items)
+    return () if sum(len(i) - i.index(":") - 1 for i in items) > MAX_ECHO_CHARS else tuple(items)
 
 def make_checkpoint(prompt: str, fingerprint: str, echo: tuple[str, ...]) -> PromptCheckpoint:
     """Создаёт контрольную точку префикса промпта для последующего сравнения."""
@@ -88,40 +87,6 @@ def make_checkpoint(prompt: str, fingerprint: str, echo: tuple[str, ...]) -> Pro
     if not digest or not fingerprint:
         return PromptCheckpoint(length=len(prompt), digest="", echo=())
     return PromptCheckpoint(length=len(prompt), digest=digest, echo=tuple(echo))
-
-def _parse_tc_block(raw_json: str) -> tuple[str, str] | None:
-    obj = safe_loads_dict(raw_json)
-    if obj is None:
-        return None
-    name, args, raw_id = obj.get("name"), obj.get("arguments"), obj.get("id")
-    if not isinstance(name, str) or not name.strip() or not isinstance(args, dict) or not isinstance(raw_id, (str, type(None))):
-        return None
-    dumped = _dump_call(raw_id or "", name, cast("dict[str, object]", args))
-    return None if dumped is None else (name, dumped)
-
-def _parse_tool_calls(calls_part: str) -> list[tuple[str, str]] | None:
-    calls: list[tuple[str, str]] = []
-    pos = 0
-    while pos < len(calls_part):
-        block = _TC_BLOCK_RE.match(calls_part, pos)
-        if block is None or (parsed := _parse_tc_block(block.group(1))) is None:
-            return None
-        calls.append(parsed)
-        pos = block.end()
-    return calls
-
-def _parse_assistant_segment(tail: str) -> tuple[str, list[tuple[str, str]]] | None:
-    stripped = tail.lstrip("\r\n")
-    if not stripped.startswith("[assistant]\n"):
-        return None
-    end_m = _SECTION_END_RE.search(rest := stripped[12:])
-    body = rest[:end_m.start()] if end_m else rest
-    open_m = _OPEN_TC_RE.search(body)
-    text = (body[:open_m.start()] if open_m else body).strip()
-    if _CLOSE_TC_RE.search(text):
-        return None
-    calls = _parse_tool_calls(body[open_m.start():]) if open_m else []
-    return None if calls is None else (text, calls)
 
 def _parse_echo(echo: tuple[str, ...]) -> tuple[str, list[str]] | None:
     if not echo:
@@ -134,15 +99,49 @@ def _parse_echo(echo: tuple[str, ...]) -> tuple[str, list[str]] | None:
             calls.append(item)
         else:
             return None
-    return (text, calls)
-def _calls_match(actual: list[tuple[str, str]], expected: list[str]) -> bool:
-    return len(actual) == len(expected) and all((d if m.startswith("tc:") else n) == m[3 if m.startswith("tc:") else 5:] for (n, d), m in zip(actual, expected, strict=True))
+    return text, calls
 
-def _echo_matches(echo: tuple[str, ...], tail: str) -> bool:
-    expected, segment = _parse_echo(echo), _parse_assistant_segment(tail)
-    return expected is not None and segment is not None and segment[0] == expected[0] and _calls_match(segment[1], expected[1])
+def _project_calls(markers: list[str], repeatable_names: frozenset[str]) -> ProjectionResult | None:
+    calls: list[EchoCall] = []
+    for marker in markers:
+        obj = loads_strict_dict(marker[3:]) if marker.startswith("tc:") else None
+        if obj is None:
+            return None
+        call_id, name, args = obj.get("id"), obj.get("name"), obj.get("arguments")
+        if not isinstance(call_id, str) or not isinstance(name, str) or not isinstance(args, dict):
+            return None
+        canonical_args = dump_canonical_dict(args)
+        if canonical_args is None:
+            return None
+        calls.append(EchoCall(call_id, name, canonical_args))
+    return project_late_duplicates(calls, repeatable_names)
 
-def select_delta(prompt: str, fingerprint: str, checkpoint: PromptCheckpoint) -> DeltaDecision:
+def _echo_decision(echo: tuple[str, ...], tail: str, policy: EchoPolicy | None) -> DeltaDecision:
+    expected, segment = _parse_echo(echo), parse_assistant_segment(tail)
+    if expected is None or segment is None or segment.text != expected[0]:
+        return DeltaDecision("", "echo_mismatch")
+    markers = expected[1]
+    if segment.matches(markers):
+        if policy is None or policy.exact_tool_result_mode == "off" or segment.has_tool_results(tail):
+            return DeltaDecision(tail, "resumed")
+        if policy.exact_tool_result_mode == "active":
+            return DeltaDecision("", "echo_mismatch", exact_result_mismatch=True)
+        return DeltaDecision(tail, "resumed", exact_result_mismatch=True)
+    return _dedup_decision(segment, markers, tail, policy)
+
+def _dedup_decision(segment: AssistantSegment, markers: list[str], tail: str, policy: EchoPolicy | None) -> DeltaDecision:
+    if policy is None or policy.echo_dedup_mode == "off" or not policy.repeatable_tool_names or len(segment.calls) >= len(markers):
+        return DeltaDecision("", "echo_mismatch")
+    projection = _project_calls(markers, policy.repeatable_tool_names)
+    if projection is None or not segment.matches([markers[i] for i in projection.retained_indices]):
+        return DeltaDecision("", "echo_mismatch")
+    if not segment.has_tool_results(tail):
+        return DeltaDecision("", "echo_mismatch")
+    if policy.echo_dedup_mode == "active":
+        return DeltaDecision(tail, "resumed", dropped=projection.dropped, dedup_candidate=True)
+    return DeltaDecision("", "echo_mismatch", dropped=projection.dropped, dedup_candidate=True)
+
+def select_delta(prompt: str, fingerprint: str, checkpoint: PromptCheckpoint, *, policy: EchoPolicy | None = None) -> DeltaDecision:
     """Проверяет неизменность префикса и возвращает дельту промпта."""
     if not fingerprint or not checkpoint.digest or len(prompt) < checkpoint.length:
         return DeltaDecision("", "prompt_rewritten")
@@ -151,4 +150,4 @@ def select_delta(prompt: str, fingerprint: str, checkpoint: PromptCheckpoint) ->
     tail = prompt[checkpoint.length:]
     if not tail.strip():
         return DeltaDecision("", "empty_delta")
-    return DeltaDecision(tail, "resumed") if _echo_matches(checkpoint.echo, tail) else DeltaDecision("", "echo_mismatch")
+    return _echo_decision(checkpoint.echo, tail, policy)

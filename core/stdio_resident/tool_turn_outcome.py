@@ -83,6 +83,7 @@ class LiveToolStreamBridge:
         tool_schemas: Mapping[str, object] | None = None,
         tool_choice: object = None,
         turn_seed: str | None = None,
+        post_call_policy: PostCallPolicy | None = None,
     ) -> None:
         self._structural_calls: list[dict[str, object]] = []
         self._turn_seed: str = turn_seed or secrets.token_hex(16)
@@ -102,9 +103,14 @@ class LiveToolStreamBridge:
                 tool_schemas=self._tool_schemas,
             )
             self._normalizer.configure_invoke_envelopes(live_invoke_normalization_enabled())
-            self._normalizer.configure_post_call_policy(
-                PostCallPolicy(json_repair_enabled=read_tool_json_repair_enabled_ssot())
-            )
+            if post_call_policy is None:
+                post_call_policy = PostCallPolicy(json_repair_enabled=read_tool_json_repair_enabled_ssot())
+            self._normalizer.configure_post_call_policy(post_call_policy)
+
+    def configure_post_call_policy(self, policy: PostCallPolicy) -> None:
+        """Apply the supplied policy snapshot to the active normalizer."""
+        if self._normalizer is not None:
+            self._normalizer.configure_post_call_policy(policy)
 
     def _emit_content(self, text: str) -> None:
         if not text:

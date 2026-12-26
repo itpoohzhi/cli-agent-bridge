@@ -286,13 +286,30 @@ def test_post_call_cutoff_toggle_logs_once_and_clears_tail(
     on = make(EMULATE)
     on.normalizer.configure_post_call_policy(PostCallPolicy(cutoff_enabled=True))
     with caplog.at_level("INFO", logger="core.tool_emulation"):
-        on.feed_chars(VALID_CALL + "</tool_call>dropped_tail" + VALID_CALL)
+        on.feed_chars(VALID_CALL + "</tool_call>dropped_tail")
         on.feed_chars("extra_after_cutoff")
-        on.normalizer.finish()
-    assert on.normalizer.post_call_suppressed is True
+        assert on.normalizer.post_call_suppressed is True
+        assert on.normalizer._buf == ""
+        with pytest.raises(emulation.LiveParserError, match="unexpected service tag: tool_call"):
+            on.feed_chars(VALID_CALL)
+    assert on.normalizer.post_call_suppressed is False
     assert on.normalizer._buf == ""
     assert len(on.calls) == 1
     assert on.text == ""
+    assert len([r for r in caplog.records if "post_call_cutoff" in r.getMessage()]) == 1
+
+    caplog.clear()
+    reopen = make(EMULATE)
+    reopen.normalizer.configure_post_call_policy(
+        PostCallPolicy(cutoff_enabled=True, tail_scan_enabled=True)
+    )
+    with caplog.at_level("INFO", logger="core.tool_emulation"):
+        reopen.feed_chars(VALID_CALL + "</tool_call>dropped_tail" + VALID_CALL)
+        reopen.normalizer.finish()
+    assert reopen.normalizer.post_call_suppressed is False
+    assert reopen.normalizer._buf == ""
+    assert len(reopen.calls) == 2
+    assert reopen.text == ""
     assert len([r for r in caplog.records if "post_call_cutoff" in r.getMessage()]) == 1
 
 

@@ -101,16 +101,15 @@ def handle_tool_call(
 
 def should_ignore_feed(turn: Any, text: str) -> bool:
     """True, если ход уже завершён/отсечён/с ошибкой или дельта пуста."""
-    return any((
-        bool(turn.error), bool(turn._finished), bool(turn._cap_cutoff),
-        not text, turn._normalizer.post_call_suppressed is True,
-    ))
+    return any((bool(turn.error), bool(turn._finished), bool(turn._cap_cutoff), not text))
 
 
 def check_bytes_limit(
     turn: Any, chunk_bytes: int, log_fn: Callable[[str], None]
 ) -> bool:
     """Проверяет байтовый бюджет `_ToolTurn` и классифицирует превышение."""
+    if getattr(getattr(turn, "_normalizer", None), "post_call_suppressed", False) is True:
+        return True
     decision = evaluate_bytes_cap(
         current_bytes=turn._total_bytes, chunk_bytes=chunk_bytes, max_bytes=turn._max_bytes
     )

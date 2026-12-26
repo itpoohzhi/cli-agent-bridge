@@ -256,8 +256,9 @@ from core.log_redaction import mask_credential_context, mask_long_tokens, redact
 from core.log_rotation_adapters import emit_service_log as _emit_rotated_log  # noqa: E402
 from core.http_server_error import handle_accept_error  # noqa: E402
 from core.agy_flag_config import DEFAULT_AGY_MAX_TOOL_CALLS, load_agy_turn_flags  # noqa: E402
+from core.agy_tool_guard_flags import AgyFlagSnapshotStore  # noqa: E402
 from core.recovery_flags import read_diagnostic_redact_margin_chars, read_diagnostic_window_chars  # noqa: E402
-from core.tool_post_call_policy import PostCallPolicy, format_live_parser_error_log  # noqa: E402
+from core.tool_post_call_policy import EchoPolicyMode, PostCallPolicy, format_live_parser_error_log  # noqa: E402
 from core.agy_capacity_guard import (  # noqa: E402
     CAPACITY_REASON,
     capacity_error_body,
@@ -863,6 +864,7 @@ AGY_BIN = os.path.expanduser(os.environ.get("AGY_BRIDGE_AGY_BIN", "")) or str(
 SQLITE_POLL_S = _env_float("AGY_BRIDGE_SQLITE_POLL", 0.5, 0.5, 2.0)
 # Рантайм-флаг SQLITE_REASONING_ENABLED лежит рядом с server.py (в git не коммитится).
 DYNAMIC_CONFIG_PATH = resolve_agy_dynamic_config_path(ROOT)
+_GUARD_FLAGS_STORE = AgyFlagSnapshotStore(default_path=DYNAMIC_CONFIG_PATH)
 FLAG_NAME = "SQLITE_REASONING_ENABLED"
 FLAG_TTL_S = 1.0
 # Процесс вышел: окно финального дренирования источников мышления. Env
@@ -3204,10 +3206,9 @@ _group_alive = _supervisor.group_alive
 _kill_group = _supervisor.kill_group
 def _lifecycle_cleanup() -> None:
     try:
-        _supervisor.kill_all(
-            [p for p in _active.copy().values() if p.returncode is None]
-        )
+        _supervisor.kill_all([p for p in _active.copy().values() if p.returncode is None])
     finally:
+        _GUARD_FLAGS_STORE.stop()
         _PERSISTENT_POOL.shutdown()
         with _HYGIENE_LOCK:
             rt, p12 = _HYGIENE_RT, _P12_SEAM
@@ -5340,23 +5341,20 @@ class _ToolTurn:
         self._is_repetition_loop = False
         self._finished = False
         turn_cfg = load_agy_turn_flags(DYNAMIC_CONFIG_PATH, default_max_calls=DEFAULT_AGY_MAX_TOOL_CALLS)
-        self._max_calls, self._cap_cutoff_enabled = turn_cfg.max_calls, turn_cfg.cap_cutoff_enabled
-        self._cap_cutoff = False
+        flags = self._guard_flags = _GUARD_FLAGS_STORE.current()
+        ok, self._max_calls = not flags.corrupt, turn_cfg.max_calls
+        self._cap_cutoff_enabled, self._cap_cutoff = ok and turn_cfg.cap_cutoff_enabled, False
         self._limit_error: ToolCallLimitExceededError | None = None
         self._max_bytes = _safe_int_env("AGY_MAX_TOOL_BYTES", 10 * 1024 * 1024)
         self._settle_cfg = _lsc.tool_settle_config(config_path=DYNAMIC_CONFIG_PATH)
-        self._settle_timeout_s = self._settle_cfg.settle_timeout_s
-        self._stall_timeout_s = self._settle_cfg.stall_timeout_s
-        self._total_bytes = 0
-        self._last_chunk_ts = time.monotonic()
-        self._last_open_chunk_ts = 0.0
-        self._calls_closed_ts = 0.0
+        self._settle_timeout_s, self._stall_timeout_s = self._settle_cfg.settle_timeout_s, self._settle_cfg.stall_timeout_s
+        self._total_bytes, self._last_chunk_ts, self._last_open_chunk_ts, self._calls_closed_ts = 0, time.monotonic(), 0.0, 0.0
         self._normalizer = StreamNormalizer(self._content, self._reasoning, self._call, strict_live=True, tool_schemas=self._schemas)
         self._normalizer.configure_post_call_policy(PostCallPolicy(
-            cutoff_enabled=turn_cfg.post_call_cutoff_enabled,
-            diagnostic_window_chars=read_diagnostic_window_chars(),
-            diagnostic_redact_margin_chars=read_diagnostic_redact_margin_chars(),
-            json_repair_enabled=turn_cfg.tool_json_repair_enabled,
+            cutoff_enabled=ok and turn_cfg.post_call_cutoff_enabled, diagnostic_window_chars=read_diagnostic_window_chars(),
+            diagnostic_redact_margin_chars=read_diagnostic_redact_margin_chars(), json_repair_enabled=ok and turn_cfg.tool_json_repair_enabled,
+            tail_scan_enabled=flags.tail_scan_enabled, envelope_normalization_enabled=flags.envelope_hoist_enabled,
+            envelope_conflict_guard_enabled=flags.envelope_conflict_guard_enabled, echo_dedup_mode=EchoPolicyMode(flags.echo_dedup_mode),
         ))
 
     @property
@@ -6553,8 +6551,8 @@ class Handler(BaseHTTPRequestHandler):
                 gone[0] = True
 
         def note_tool(p: object) -> None:
-            if isinstance(p, Mapping) and isinstance(p.get("name"), str) and p["name"].strip():
-                tool_event_names.append(p["name"].strip())
+            if isinstance(p, Mapping) and isinstance((name := p.get("name")), str) and name.strip():
+                tool_event_names.append(name.strip())
 
         def deliver(events: list) -> None:
             nonlocal tool_events
@@ -8283,6 +8281,7 @@ def main() -> None:
     WORKSPACE.mkdir(parents=True, exist_ok=True)
     _ = _load_persisted_sessions()
     _ = _sweep_workspace()
+    _GUARD_FLAGS_STORE.start()
     threading.Thread(target=_sweep_loop, daemon=True).start()
     _stat_sha_cache.DEFAULT_STAT_SHA_CACHE.warm_up(AGY_BIN)
     if _live_catalog_preflight_enabled():
