@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -10,8 +11,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
-from functools import cache
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from core.attachment_container import inspect_ooxml_container
@@ -35,20 +35,29 @@ _OUTPUT_NAME = "in.pdf"
 _Identity = tuple[int, int]
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+_BOOT_ID_CACHE: str | None = None
+_SOFFICE = Path("/Applications/LibreOffice.app/Contents/MacOS/soffice")
+_WRAPPER_MAX_BYTES = 4096
 
 
-@cache
-def _boot_id() -> str:
+def _boot_id(timeout_s: float | None = None) -> str:
     """Числовая часть kern.boottime не зависит от часового пояса."""
+    global _BOOT_ID_CACHE
+    if _BOOT_ID_CACHE is not None:
+        return _BOOT_ID_CACHE
+    if timeout_s is None:
+        timeout_s = settings_from_mapping(environ=os.environ).office_timeout_s
     try:
         value = subprocess.check_output(
-            ["/usr/sbin/sysctl", "-n", "kern.boottime"], text=True,
-            timeout=AttachmentSettings().office_timeout_s,
+            ["/usr/sbin/sysctl", "-n", "kern.boottime"], text=True, timeout=timeout_s,
         )
-        timestamp, brace, _ = value.partition("}")
-        return (timestamp + brace).strip() or "unknown"
     except (OSError, subprocess.SubprocessError):
         return "unknown"
+    timestamp, brace, _ = value.partition("}")
+    boot = (timestamp + brace).strip() or "unknown"
+    if boot != "unknown":
+        _BOOT_ID_CACHE = boot  # pyright: ignore[reportConstantRedefinition]
+    return boot
 
 
 def _identity(info: os.stat_result) -> _Identity:
@@ -101,11 +110,11 @@ def startup_gc(
 ) -> int:
     """Старые загрузки удаляем сразу. Для mtime на диске нужны календарные часы."""
     cutoff = (time.time() if now is None else now) - max_age_s
-    current = _boot_id() if boot_id is None else boot_id
-    marker = settings_from_mapping(environ=os.environ).office_boot_marker
+    settings = settings_from_mapping(environ=os.environ)
+    current = _boot_id(settings.office_timeout_s) if boot_id is None else boot_id
     try:
         with os.scandir(root_dir) as entries:
-            stale = [Path(e.path) for e in entries if _is_stale_job(e, cutoff, marker, current)]
+            stale = [Path(e.path) for e in entries if _is_stale_job(e, cutoff, settings.office_boot_marker, current)]
     except OSError:
         return 0
     for path in stale:
@@ -113,12 +122,33 @@ def startup_gc(
     return sum(1 for path in stale if not os.path.lexists(path))
 
 
+def _resolve_office_binary(binary: str) -> str:
+    """Обходит только обёртку LibreOffice, которой потребовался бы fork."""
+    found = shutil.which(binary)
+    if not found:
+        return binary
+    with suppress(OSError):
+        path = Path(found).resolve(strict=True)
+        if path.name == "soffice.wrapper.sh" and _SOFFICE.is_file():
+            return str(_SOFFICE)
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _WRAPPER_MAX_BYTES:
+            return binary
+        with path.open("rb") as stream:
+            script = stream.read(_WRAPPER_MAX_BYTES + 1)
+        target = re.escape(os.fsencode(_SOFFICE))
+        wrapper = rb"""#!/bin/sh\s+(?:exec\s+)?(['"]?)""" + target + rb'\1\s+"\$@"\s*'
+        if re.fullmatch(wrapper, script):
+            return str(_SOFFICE)
+    return binary
+
+
 def _soffice_argv(settings: AttachmentSettings, job_dir: Path) -> list[str]:
     """Команда `soffice` с отдельным профилем пользователя внутри задания."""
     profile_uri = (job_dir / "profile").as_uri()
     return [
         settings.sandbox_exec_binary, "-p", build_sandbox_profile(job_dir),
-        settings.office_binary, "--headless", "--norestore", "--invisible",
+        _resolve_office_binary(settings.office_binary), "--headless", "--norestore", "--invisible",
         f"-env:UserInstallation={profile_uri}", "--convert-to", "pdf",
         "--outdir", str(job_dir / "out"), str(job_dir / _INPUT_NAME),
     ]
@@ -127,19 +157,24 @@ def _soffice_argv(settings: AttachmentSettings, job_dir: Path) -> list[str]:
 def _run_soffice(
     settings: AttachmentSettings, job_dir: Path, cancel: threading.Event, deadline: float,
 ) -> None:
+    argv = _soffice_argv(settings, job_dir)
     remaining_time(deadline, cancel)
-    with subprocess.Popen(
-        _soffice_argv(settings, job_dir), stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    proc = subprocess.Popen(
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         cwd=job_dir, env=job_env(job_dir), start_new_session=True,
-    ) as proc:
-        supervise(proc, settings, deadline, cancel)
-        if proc.returncode != 0:
-            raise failed("soffice завершился с ошибкой", f"rc={proc.returncode}")
+    )
+    supervise(proc, settings, deadline, cancel)
+    if proc.returncode != 0:
+        raise failed("soffice завершился с ошибкой", f"rc={proc.returncode}")
 
 
-def _prepare_job(job_dir: Path, input_bytes: bytes) -> tuple[_Identity, _Identity]:
+def _prepare_job(
+    job_dir: Path, input_bytes: bytes, deadline: float | None = None, cancel: threading.Event | None = None,
+) -> tuple[_Identity, _Identity]:
     """Запоминает идентичность каталогов до передачи управления конвертеру."""
+    cancel = cancel or threading.Event()
+    if deadline is None:
+        deadline = time.monotonic() + settings_from_mapping(environ=os.environ).office_timeout_s
     job_id = _identity(job_dir.lstat())
     with _directory(job_dir, job_id) as fd:
         os.fchmod(fd, 0o700)
@@ -148,12 +183,20 @@ def _prepare_job(job_dir: Path, input_bytes: bytes) -> tuple[_Identity, _Identit
         os.mkdir("profile", mode=0o700, dir_fd=fd)
         descriptor = os.open(_INPUT_NAME, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
         with os.fdopen(descriptor, "wb") as stream:
+            remaining_time(deadline, cancel)
             stream.write(input_bytes)
+    remaining_time(deadline, cancel)
     return job_id, out_id
 
 
-def _read_output(job_dir: Path, limit: int, identities: tuple[_Identity, _Identity]) -> bytes:
+def _read_output(
+    job_dir: Path, limit: int, identities: tuple[_Identity, _Identity],
+    deadline: float | None = None, cancel: threading.Event | None = None,
+) -> bytes:
     """Каждый компонент пути открывается относительно уже проверенного каталога."""
+    cancel = cancel or threading.Event()
+    if deadline is None:
+        deadline = time.monotonic() + settings_from_mapping(environ=os.environ).office_timeout_s
     job_id, out_id = identities
     with _directory(job_dir, job_id) as job_fd, _directory("out", out_id, job_fd) as out_fd:
         fd = os.open(_OUTPUT_NAME, _FILE_FLAGS, dir_fd=out_fd)
@@ -161,9 +204,12 @@ def _read_output(job_dir: Path, limit: int, identities: tuple[_Identity, _Identi
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise failed("Результат конвертации не является файлом")
             with os.fdopen(fd, "rb", closefd=False) as stream:
-                return stream.read(limit + 1)
+                remaining_time(deadline, cancel)
+                result = stream.read(limit + 1)
         finally:
             os.close(fd)
+    remaining_time(deadline, cancel)
+    return result
 
 
 class OfficeConverter:
@@ -172,33 +218,36 @@ class OfficeConverter:
     def __init__(self) -> None:
         """Создаёт пустой реестр заданий."""
         self._active_jobs: dict[str, Path] = {}
-        self._active_job_started_mono: dict[str, float] = {}
         self._lock: threading.Lock = threading.Lock()
 
-    def _open_job(self, settings: AttachmentSettings) -> tuple[str, Path]:
+    def _open_job(
+        self, settings: AttachmentSettings, deadline: float, cancel: threading.Event,
+    ) -> tuple[str, Path]:
         """Создаёт каталог задания и сразу берёт его на учёт."""
         # Seatbelt сравнивает реальные пути: /var и /tmp на macOS являются симлинками.
         marker = settings.office_boot_marker
         if not marker or Path(marker).name != marker or marker == "..":
             raise failed("Недопустимое имя маркера загрузки")
+        boot = _boot_id(remaining_time(deadline, cancel))
+        remaining_time(deadline, cancel)
         job_dir = Path(tempfile.mkdtemp(prefix=_JOB_PREFIX)).resolve()
-        started = time.monotonic()
         try:
-            with (job_dir / marker).open("x") as stream:
-                stream.write(_boot_id())
+            with _directory(job_dir, _identity(job_dir.lstat())) as fd:
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                with os.fdopen(os.open(marker, flags, 0o600, dir_fd=fd), "w") as stream:
+                    stream.write(boot)
+            remaining_time(deadline, cancel)
         except BaseException:
             shutil.rmtree(job_dir, ignore_errors=True)
             raise
         with self._lock:
             self._active_jobs[job_dir.name] = job_dir
-            self._active_job_started_mono[job_dir.name] = started
         return job_dir.name, job_dir
 
     def cleanup_job(self, job_id: str) -> None:
         """Удаляет каталог задания и снимает его с учёта; повторный вызов безопасен."""
         with self._lock:
             job_dir = self._active_jobs.pop(job_id, None)
-            self._active_job_started_mono.pop(job_id, None)
         if job_dir is not None:
             shutil.rmtree(job_dir, ignore_errors=True)
 
@@ -211,32 +260,34 @@ class OfficeConverter:
             raise make_attachment_error(ERR_OFFICE_FORMAT, "Формат Office не разрешён")
         if not settings.office_enabled:
             raise make_attachment_error(ERR_OFFICE_DISABLED, "Конвертер Office выключен")
-        _ = inspect_ooxml_container(input_bytes, mime, settings)
+        deadline = time.monotonic() + settings.office_timeout_s
         cancel = cancel_event or threading.Event()
+        remaining_time(deadline, cancel)
+        _ = inspect_ooxml_container(input_bytes, mime, settings)
         try:
-            pdf_bytes = self._convert_in_job(input_bytes, settings, cancel)
+            pdf_bytes = self._convert_in_job(input_bytes, settings, cancel, deadline)
         except (OSError, subprocess.SubprocessError) as error:
             raise failed("Сбой ввода-вывода конвертера", type(error).__name__) from error
         info = inspect_pdf_bytes(pdf_bytes, settings)
-        return AttachmentBlock(
+        block = AttachmentBlock(
             kind=KIND_DOCUMENT, mime=PDF_MIME, data=pdf_bytes,
             sha256=hashlib.sha256(pdf_bytes).hexdigest(), byte_length=len(pdf_bytes),
             page_count=info.page_count, token_estimate=info.token_estimate,
             origin=ORIGIN_CONVERTED, origin_sha256=hashlib.sha256(input_bytes).hexdigest(),
         )
+        remaining_time(deadline, cancel)
+        return block
 
     def _convert_in_job(
-        self, input_bytes: bytes, settings: AttachmentSettings, cancel: threading.Event,
+        self, input_bytes: bytes, settings: AttachmentSettings, cancel: threading.Event, deadline: float,
     ) -> bytes:
         """Проводит задание целиком; каталог удаляется при любом исходе."""
-        deadline = time.monotonic() + settings.office_timeout_s
-        remaining_time(deadline, cancel)
-        job_id, job_dir = self._open_job(settings)
+        job_id, job_dir = self._open_job(settings, deadline, cancel)
         try:
-            identities = _prepare_job(job_dir, input_bytes)
+            identities = _prepare_job(job_dir, input_bytes, deadline, cancel)
             _ = verify_sandbox_self_test(settings, job_dir, deadline=deadline, cancel_event=cancel)
             _run_soffice(settings, job_dir, deadline=deadline, cancel=cancel)
-            return _read_output(job_dir, settings.max_document_bytes, identities)
+            return _read_output(job_dir, settings.max_document_bytes, identities, deadline, cancel)
         finally:
             self.cleanup_job(job_id)
 

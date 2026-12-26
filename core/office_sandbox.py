@@ -1,12 +1,14 @@
 """Seatbelt, проверка изоляции и общий надзор за процессами Office."""
 from __future__ import annotations
 
+import logging
 import os
 import signal
 import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
 
@@ -15,6 +17,7 @@ from core.attachment_contract import (
     make_attachment_error,
 )
 
+logger = logging.getLogger(__name__)
 _READ_ROOTS = (
     "/opt/homebrew", "/usr", "/Library", "/System", "/dev", "/private/etc",
     "/Applications/LibreOffice.app",
@@ -41,7 +44,13 @@ def check_write(directory):
         os.unlink(path)
     denied(lambda: os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), cleanup)
 
+def check_fork():
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+
 os.listdir(".")
+denied(check_fork)
 with socket.socket() as sock:
     denied(lambda: sock.connect(("127.0.0.1", 9)))
 with socket.socket() as sock:
@@ -59,10 +68,10 @@ def build_sandbox_profile(job_dir: Path) -> str:
     """Только канонический каталог задания доступен на запись, кроме /dev/null."""
     job = str(job_dir).replace("\\", "\\\\").replace('"', '\\"')
     reads = "".join(f'(allow file-read* (subpath "{path}"))' for path in _READ_ROOTS)
-    # Homebrew запускает soffice через /bin/sh. dyld открывает сам корень для openat.
+    # dyld открывает сам корень для openat.
     return (
         "(version 1)(deny default)(deny network*)(deny network-outbound)(deny network-inbound)"
-        "(allow process-exec)(allow process-fork)(allow signal (target self))(allow sysctl-read)"
+        "(allow process-exec)(allow signal (target self))(allow sysctl-read)"
         '(allow mach-lookup (global-name "com.apple.coreservices.launchservicesd")'
         ' (global-name "com.apple.windowserver.active"))'
         '(allow file-read* (literal "/"))'
@@ -100,100 +109,156 @@ def remaining_time(deadline: float, cancel: threading.Event) -> float:
 def _leader_exited(proc: subprocess.Popen[bytes]) -> bool:
     """WNOWAIT удерживает PID лидера до последнего killpg."""
     flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
-    return os.waitid(os.P_PID, proc.pid, flags) is not None
+    try:
+        return os.waitid(os.P_PID, proc.pid, flags) is not None
+    except ChildProcessError:
+        return True
 
 
-def _snapshot(root: int, tracked: set[int], timeout: float) -> None:
-    """Сохраняет живых потомков даже после setsid и переподчинения launchd."""
+def _process_rows(timeout: float) -> Iterator[tuple[int, int, int, str]]:
     table = subprocess.check_output(
-        ["/bin/ps", "-axo", "pid=,ppid=,pgid="], timeout=timeout, text=True,
+        ["/bin/ps", "-axo", "pid=,ppid=,pgid=,lstart="], timeout=timeout, text=True,
     )
-    children: dict[int, list[int]] = {}
-    live: set[int] = set()
     for line in table.splitlines():
-        pid, parent, group = map(int, line.split())
-        live.add(pid)
-        children.setdefault(parent, []).append(pid)
-        if group == root and pid != root:
-            tracked.add(pid)
-    tracked.intersection_update(live)
+        parts = line.split(None, 3)
+        if len(parts) != 4 or not all(field.isdecimal() for field in parts[:3]):
+            continue
+        pid, parent, group = map(int, parts[:3])
+        if pid > 0:
+            yield pid, parent, group, parts[3].strip()
+
+
+def _snapshot(root: int, tracked: dict[int, str], timeout: float) -> None:
+    """Сохраняет живых потомков даже после setsid и переподчинения launchd."""
+    children: dict[int, list[int]] = {}
+    live: dict[int, str] = {}
+    for pid, parent, group, identity in _process_rows(timeout):
+        if pid == root or tracked.get(pid, identity) != identity:
+            continue
+        live[pid] = identity
+        children.setdefault(root if group == root else parent, []).append(pid)
+    for pid, start in tracked.copy().items():
+        if live.get(pid) != start:
+            del tracked[pid]
     pending = [root, *tracked]
     while pending:
         for pid in children.get(pending.pop(), ()):
             if pid not in tracked:
-                tracked.add(pid)
+                tracked[pid] = live[pid]
                 pending.append(pid)
 
 
-def _signal_tree(root: int, tracked: set[int], sig: signal.Signals) -> None:
+def _cleanup_time(end: float) -> float:
+    remaining = end - time.monotonic()
+    if remaining <= 0:
+        raise failed("Превышено время завершения конвертера")
+    return remaining
+
+
+def _matches(pid: int, start: str, end: float) -> bool:
+    try:
+        actual = subprocess.check_output(
+            ["/bin/ps", "-p", str(pid), "-o", "lstart="], text=True, timeout=_cleanup_time(end),
+        )
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 1:
+            return False
+        raise
+    return actual.strip() == start
+
+
+def _signal_tree(root: int, tracked: dict[int, str], sig: signal.Signals, end: float | None = None) -> None:
+    if end is None:
+        end = time.monotonic() + AttachmentSettings().stdin_kill_grace_s
     with suppress(ProcessLookupError, PermissionError):
         os.killpg(root, sig)
     for pid in tracked:
-        with suppress(ProcessLookupError):
-            os.kill(pid, sig)
+        with suppress(ProcessLookupError, PermissionError):
+            if _matches(pid, tracked[pid], end):
+                os.kill(pid, sig)
 
 
 def _terminate(
-    proc: subprocess.Popen[bytes], settings: AttachmentSettings, tracked: set[int],
+    proc: subprocess.Popen[bytes], settings: AttachmentSettings, tracked: dict[int, str], end: float,
 ) -> None:
     """Снимок перед TERM и перед KILL, в том числе после смерти лидера."""
     timeout = max(settings.stdin_kill_grace_s, settings.stdin_poll_slice_s)
-    _snapshot(proc.pid, tracked, timeout)
+    _snapshot(proc.pid, tracked, min(timeout, _cleanup_time(end)))
     if _leader_exited(proc) and not tracked:
         return
-    _signal_tree(proc.pid, tracked, signal.SIGTERM)
-    end = time.monotonic() + settings.stdin_kill_grace_s
+    _signal_tree(proc.pid, tracked, signal.SIGTERM, end)
+    # Оставляем последний интервал опроса на KILL и сбор процессов.
+    term_end = end - settings.stdin_poll_slice_s
     while tracked or not _leader_exited(proc):
-        remaining = end - time.monotonic()
+        remaining = term_end - time.monotonic()
         if remaining <= 0:
             break
         time.sleep(min(settings.stdin_poll_slice_s, remaining))
-        _snapshot(proc.pid, tracked, timeout)
+        remaining = term_end - time.monotonic()
+        if remaining > 0:
+            _snapshot(proc.pid, tracked, min(timeout, remaining))
 
 
-def _wait_gone(tracked: set[int], settings: AttachmentSettings) -> None:
-    end = time.monotonic() + settings.stdin_kill_grace_s
+def _wait_gone(tracked: dict[int, str], settings: AttachmentSettings, end: float | None = None) -> None:
+    if end is None:
+        end = time.monotonic() + settings.stdin_kill_grace_s
     while tracked:
-        for pid in tracked.copy():
+        for pid, start in tracked.copy().items():
+            if not _matches(pid, start, end):
+                del tracked[pid]
+                continue
             try:
                 os.kill(pid, 0)
             except ProcessLookupError:
-                tracked.remove(pid)
-        if not tracked:
-            return
-        remaining = end - time.monotonic()
-        if remaining <= 0:
-            raise failed("Потомки конвертера не завершились")
-        time.sleep(min(settings.stdin_poll_slice_s, remaining))
+                del tracked[pid]
+            except PermissionError:
+                continue
+        if tracked:
+            time.sleep(min(settings.stdin_poll_slice_s, _cleanup_time(end)))
 
 
 def _stop_group(
-    proc: subprocess.Popen[bytes], settings: AttachmentSettings, tracked: set[int],
+    proc: subprocess.Popen[bytes], settings: AttachmentSettings, tracked: dict[int, str],
 ) -> None:
     """Держит PID лидера до последнего сигнала и проверяет уход потомков."""
+    end = time.monotonic() + settings.stdin_kill_grace_s
     try:
-        _terminate(proc, settings, tracked)
+        _terminate(proc, settings, tracked, end)
     finally:
         try:
-            _signal_tree(proc.pid, tracked, signal.SIGKILL)
+            _signal_tree(proc.pid, tracked, signal.SIGKILL, end)
         finally:
-            proc.wait()
-            _wait_gone(tracked, settings)
+            proc.wait(timeout=max(0.0, end - time.monotonic()))
+            _wait_gone(tracked, settings, end)
 
 
 def supervise(
     proc: subprocess.Popen[bytes], settings: AttachmentSettings,
     deadline: float, cancel: threading.Event,
 ) -> None:
-    tracked: set[int] = set()
+    tracked: dict[int, str] = {}
+    primary: BaseException | None = None
     try:
-        while not _leader_exited(proc):
-            _snapshot(proc.pid, tracked, remaining_time(deadline, cancel))
-            cancel.wait(min(settings.stdin_poll_slice_s, remaining_time(deadline, cancel)))
-    except subprocess.TimeoutExpired as error:
-        raise failed("Превышено время конвертации", "timeout") from error
+        try:
+            remaining_time(deadline, cancel)
+            while not _leader_exited(proc):
+                _snapshot(proc.pid, tracked, remaining_time(deadline, cancel))
+                cancel.wait(min(settings.stdin_poll_slice_s, remaining_time(deadline, cancel)))
+            remaining_time(deadline, cancel)
+        except subprocess.TimeoutExpired as error:
+            raise failed("Превышено время конвертации", "timeout") from error
+    except BaseException as error:
+        primary = error
+        raise
     finally:
-        _stop_group(proc, settings, tracked)
+        try:
+            _stop_group(proc, settings, tracked)
+        except BaseException as cleanup_err:
+            if primary is None:
+                raise
+            note = f"office_cleanup_failed:{type(cleanup_err).__name__}"
+            logger.warning("%s", note)
+            primary.add_note(note)
     remaining_time(deadline, cancel)
 
 
@@ -215,12 +280,13 @@ def verify_sandbox_self_test(
             ]
             if os.access("/opt/homebrew", os.W_OK):
                 argv.append("/opt/homebrew")
-            with subprocess.Popen(
+            proc = subprocess.Popen(
                 argv, cwd=job_dir, env=job_env(job_dir), stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
-            ) as proc:
+            )
+            assert proc.stdout is not None
+            with proc.stdout:
                 supervise(proc, settings, deadline, cancel)
-                assert proc.stdout is not None
                 os.set_blocking(proc.stdout.fileno(), False)
                 if proc.returncode or proc.stdout.read(len(_PROBE_OK) + 1) != _PROBE_OK:
                     raise failed("sandbox self-test failed", f"rc={proc.returncode}")
@@ -228,4 +294,5 @@ def verify_sandbox_self_test(
         raise
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise failed("sandbox self-test failed", type(error).__name__) from error
+    remaining_time(deadline, cancel)
     return True
