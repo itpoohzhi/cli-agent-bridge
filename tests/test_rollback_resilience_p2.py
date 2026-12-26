@@ -14,7 +14,7 @@ from core import bridge_revocation_cache as revocation, passthrough_pool_lease a
 from core.bridge_revocation_cache import (
     BridgeRevocationCache, PoolResilienceRuntime, RevocationEntry, failover_runtime_from_config,
 )
-from core.failover_config import RevocationCacheConfig
+from core.failover_config import FailoverConfigError, RevocationCacheConfig, load_failover_config
 from core.pool_presend_refusal import PoolCapacityRefusal
 from core.pool_wait_queue import PoolWaitQueue
 from core.subscription_pool_client import LeaseAcquisition, PoolLeaseUnavailableError
@@ -70,8 +70,20 @@ def _edit(path: Path, change: Callable[[Document], object]) -> None:
     path.write_text(yaml.safe_dump(document), encoding="utf-8")
 
 
+def _update(path: Path, section: str, values: dict[str, Any]) -> None:
+    """Обновить секцию по пути через точку; пустой путь — корень документа."""
+
+    def change(document: Document) -> None:
+        target: Any = document
+        for key in filter(None, section.split(".")):
+            target = target[key]
+        target.update(values)
+
+    _edit(path, change)
+
+
 def _set_flag(path: Path, name: str, enabled: bool) -> None:
-    _edit(path, lambda document: document["flags"].update({name: enabled}))
+    _update(path, "flags", {name: enabled})
 
 
 def _run_attempt() -> tuple[SimpleNamespace, SimpleNamespace, Mock]:
@@ -194,6 +206,62 @@ def test_repaired_policy_recovers_state_from_last_good_runtime(policy_file: Path
     assert failover_runtime_from_config() is None
     policy_file.write_bytes(DEFAULT_CONFIG.read_bytes())
     _assert_state_kept(before, _runtime())
+
+
+@pytest.mark.parametrize(("section", "name"), [
+    ("flags", "m0_shadow_enabled"), ("flags", "m3_stale_grace_enabled"),
+    ("flags", "m4_break_glass_enabled"), ("break_glass", "enabled"),
+])
+def test_unwired_control_rejects_whole_policy(policy_file: Path, section: str, name: str) -> None:
+    assert not load_failover_config().break_glass.enabled  # штатный конфиг со всеми false
+    _update(policy_file, section, {name: True})
+    with pytest.raises(FailoverConfigError, match=f"{section}.{name}=true"):
+        _ = load_failover_config()
+
+
+def test_integer_yaml_literals_load_as_float(policy_file: Path) -> None:
+    _update(policy_file, "queue_classes.A", {"wait_cap_s": 5})
+    _update(policy_file, "revocation_cache", {"cooldown_ttl_s": 300})
+    _update(policy_file, "budgets", {"disconnect_poll_s": 1})
+    config = load_failover_config()
+    values = (
+        config.queue_classes["A"].wait_cap_s, config.revocation_cache.cooldown_ttl_s,
+        config.budgets.disconnect_poll_s,
+    )
+    assert values == (5.0, 300.0, 1.0) and {type(value) for value in values} == {float}
+
+
+@pytest.mark.parametrize(("section", "values", "message"), [
+    ("queue_classes.A", {"wait_cap_s": True}, "wait_cap_s must be <class 'float'>"),
+    ("queue_classes.A", {"wait_cap_s": float("nan")}, "wait_cap_s must be finite"),
+    ("queue_classes.A", {"wait_cap_s": float("inf")}, "wait_cap_s must be finite"),
+    ("", {"extra": {}}, "Unknown keys in Failover config: extra"),
+    ("budgets", {"extra": 1}, "Unknown keys in budgets: extra"),
+    ("queue_classes", {"D": {}}, "Unknown keys in queue_classes: D"),
+    ("queue_classes.A", {"extra": 1}, "Unknown keys in queue_classes.A: extra"),
+    ("queue_classes.A", {"max_depth": 0}, "max_depth must be positive"),
+    ("queue_classes.B", {"models": ["Claude-Haiku-5-5"]}, "overlaps another queue class"),
+    ("hysteresis", {"ema_alpha": 0}, "ema_alpha must be in"),
+    ("hysteresis", {"restore_s_eff_le_s": 6.0, "trip_s_eff_gt_s": 6.0}, "must be below trip_s_eff_gt_s"),
+    ("overflow", {"openkodo_deepseek_reserve": 6, "openkodo_overflow_budget": 5}, "must cover openkodo_deepseek"),
+    ("budgets", {"disconnect_poll_s": 0}, "disconnect_poll_s must be positive"),
+    ("budgets", {"disconnect_poll_s": -1}, "disconnect_poll_s must be positive"),
+])
+def test_invalid_policy_is_rejected(policy_file: Path, section: str, values: dict[str, Any], message: str) -> None:
+    _update(policy_file, section, values)
+    with pytest.raises(FailoverConfigError, match=message):
+        _ = load_failover_config()
+
+
+def test_reload_rebuilds_queue_only_when_disconnect_poll_changes(policy_file: Path) -> None:
+    before = _runtime()
+    _set_flag(policy_file, "m1_presend_failover_enabled", True)
+    same = _runtime()
+    assert same is not before and same.queue is before.queue
+    _update(policy_file, "budgets", {"disconnect_poll_s": 0.5})
+    after = PoolResilienceRuntime.from_config(load_failover_config(), same)
+    assert after.queue is not same.queue and after.queue._disconnect_poll_s == 0.5
+    assert after.revocations is same.revocations and after.overflow is same.overflow
 
 
 def test_cooldown_expires_at_ttl_and_is_purged() -> None:

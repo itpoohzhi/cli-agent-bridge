@@ -1,8 +1,10 @@
 """Wire and attempt-lifecycle contracts for pre-send pool refusals."""
 
 import json
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
@@ -11,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
+import yaml
 
 from core import passthrough_pool_lease as pool, pool_presend_refusal, subscription_pool_client
 from core.bridge_revocation_cache import PoolResilienceRuntime
@@ -32,8 +35,9 @@ from core.route_attempts import RouteFailover, RouteRefusal
 from core.route_cb import RouteCB, RouteCBConfig
 from core.route_cb_guard import acquire_cb_guard
 from core.routing_contract import PreSendTransientError
-from core.subscription_pool_client import PoolClientConfig
+from core.subscription_pool_client import PoolClientConfig, PoolLeaseUnavailableError, SubscriptionPoolClient
 
+ROOT = Path(__file__).parents[1]
 MODEL = "claude-haiku-5-5"
 WAIT_S = 3.0
 SECRET = "oc_sk_fake_pool_key"
@@ -238,3 +242,78 @@ def test_socket_refusal_is_presend_transient(resilience: PoolResilienceRuntime, 
     assert raised.value.status_code is None and SECRET not in str(raised.value)
     lease_socket.connect.assert_called_once_with("/unused/lease.sock")
     lease_socket.sendall.assert_not_called()
+
+
+@pytest.fixture(params=["fleet", "manifest"])
+def breakglass(request: pytest.FixtureRequest) -> Iterator[dict[str, object]]:
+    """Боевая запись break-glass: по суффиксу (fleet.json) и по явному opt-out (манифест)."""
+    if request.param == "fleet":
+        fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
+        yield fleet["backends"]["opencode-go-breakglass"]
+    else:
+        yield yaml.safe_load((ROOT / "providers.d/opencode-go-breakglass.yaml").read_text(encoding="utf-8"))
+
+
+def test_breakglass_never_leases_from_vendor_pool(
+    breakglass: dict[str, object], lease_socket: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BRIDGE_SUBSCRIPTION_POOL_ENABLED", "1")
+    monkeypatch.setattr(pool, "pool_vendors", lambda: frozenset({"opencode-go"}))
+    assert pool.pool_lease_enabled() and pool.resolve_pool_vendor({"id": "opencode-go-test"}) == "opencode-go"
+    original = deepcopy(breakglass)
+    assert pool.resolve_pool_vendor(breakglass) is None and not pool.pool_credential_ready(breakglass)
+
+    adapter = SimpleNamespace(config=breakglass)
+    exchange = SimpleNamespace(request={"model": "opencode-go/glm-5.3"}, headers={}, sink=SimpleNamespace())
+    invoke = Mock()
+    with patch.object(SubscriptionPoolClient, "acquire_lease") as acquire:
+        pool.run_pool_attempt(adapter, exchange, invoke, Mock(), Mock())
+
+    acquire.assert_not_called()
+    lease_socket.connect.assert_not_called()
+    assert invoke.call_args.args[0] is adapter and adapter.config == original  # api_key_ref не подменён
+
+
+def _short_pool_attempt(
+    monkeypatch: pytest.MonkeyPatch, base: PoolResilienceRuntime, *, m1: bool, m2: bool
+) -> tuple[PoolResilienceRuntime, Mock, int]:
+    """Попытка без свободных слотов; чужой слот освобождается во время первой аренды."""
+    flags = replace(base.config.flags, m1_presend_failover_enabled=m1, m2_queue_enabled=m2)
+    runtime = PoolResilienceRuntime.from_config(replace(base.config, flags=flags))
+    monkeypatch.setattr(pool, "failover_runtime_from_config", lambda: runtime)
+    sink = SimpleNamespace(client_gone=lambda: False, accepts_presend_errors=True)
+    exchange = SimpleNamespace(request={"model": MODEL}, headers={}, sink=sink)
+    adapter = SimpleNamespace(config={"id": "opencode-go-test"}, host="upstream", _fail=Mock())
+
+    def shortage(**_lease: object) -> None:
+        if acquire.call_count == 1:
+            runtime.on_lease_released(exchange, time.monotonic(), "USER")
+        raise PoolLeaseUnavailableError("no free slot")
+
+    with patch.object(SubscriptionPoolClient, "acquire_lease", side_effect=shortage) as acquire:
+        pool.run_pool_attempt(adapter, exchange, Mock(), Mock(), Mock(return_value=(MODEL, "request")))
+    return runtime, adapter._fail, acquire.call_count
+
+
+@pytest.mark.parametrize("m1", [False, True], ids=["m1-off", "m1-on"])
+def test_m1_flag_switches_legacy_503_to_presend_refusal(
+    resilience: PoolResilienceRuntime, lease_socket: MagicMock, monkeypatch: pytest.MonkeyPatch, m1: bool
+) -> None:
+    if m1:
+        with pytest.raises(PoolCapacityRefusal):
+            _short_pool_attempt(monkeypatch, resilience, m1=m1, m2=False)
+    else:
+        _, fail, _ = _short_pool_attempt(monkeypatch, resilience, m1=m1, m2=False)
+        fail.assert_called_once()
+
+
+@pytest.mark.parametrize("m2", [False, True], ids=["m2-off", "m2-on"])
+def test_m2_flag_gates_release_accounting_and_queue_retry(
+    resilience: PoolResilienceRuntime, lease_socket: MagicMock, monkeypatch: pytest.MonkeyPatch, m2: bool
+) -> None:
+    runtime, fail, attempts = _short_pool_attempt(monkeypatch, resilience, m1=False, m2=m2)
+    fail.assert_called_once()
+    assert attempts == 1 + m2  # повтор только после wait_for_slot
+    assert runtime.queue.release_marker() == int(m2)
+    observed = runtime.queue.wait_for_slot(MODEL, lambda: False, max_wait_s=0)
+    assert (observed.s_eff_s is not None) is m2
