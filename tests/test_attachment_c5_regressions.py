@@ -100,7 +100,7 @@ def test_office_defer_reap_errors(reaper_thread: Mock, slot: bool, reason: str) 
         reaper_thread.return_value.start.side_effect = RuntimeError("can't restart thread") if slot else None
         pytest.raises(RuntimeError, office_proc.defer_reap, proc).match(f"^{reason}$")
         assert office_proc._deferred == ([proc] if slot else []) and (not slot or office_proc._reaper_thread is None)
-        assert office_proc._reserved == 0 and proc.method_calls == [call.kill_group(proc.pid, signal.SIGKILL), call.poll()]
+        assert (office_proc._reserved, proc.method_calls) == (0, [call.kill_group(proc.pid, signal.SIGKILL), call.poll()])
         if not slot:
             with office_proc.office_reaper_slot():
                 office_proc.defer_reap(other)
@@ -135,7 +135,7 @@ def test_office_reaper_refuses_before_spawn(reaper_thread: Mock, case: str) -> N
             error = pytest.raises(AttachmentError, run, *args).value
             assert (error.code, error.detail) == ("office_conversion_failed", f"office_deferred_reaper_{reason}")
             assert (spawn.called, office_proc._reserved, start.call_args_list) == (False, 0, [call()] * attempt)
-        os.environ["BRIDGE_OFFICE_REAPER_MAX_PENDING"] = "2" if probe else "1"
+        os.environ["BRIDGE_OFFICE_REAPER_MAX_PENDING"] = str(1 + probe)
         proc.poll.return_value = spawn.return_value.returncode = 0
         spawn.return_value.args, spawn.return_value.stdout.read.return_value = [case], office_sandbox._PROBE_OK
         assert pytest.raises(AttachmentError, run, *args).value.detail == "unexpected command" if mismatch else run(*args) is (True if probe else None)
