@@ -72,7 +72,7 @@ def _xml_fields(node: ET.Element) -> dict[str, ET.Element]:
     return {key.text: value for key, value in zip(entries, entries, strict=True) if key.text is not None}
 
 
-def _copy_hub(source: Path, common: Path) -> GenerationPairSide:
+def _copy_hub(source: Path, common: Path, *, remove_sq_paths: bool = False) -> GenerationPairSide:
     copy = common.parent / source.name
     shutil.copyfile(source, copy)
     fields = _xml_fields(ET.parse(copy).getroot()[0])
@@ -80,6 +80,9 @@ def _copy_hub(source: Path, common: Path) -> GenerationPairSide:
     assert COMMON in raw
     allowed = ("BRIDGE_PORT", "BRIDGE_STATE_DIR", "BRIDGE_WORKSPACE", CACHE, CHECKPOINT, SQ, SHORT_SQ, V2)
     env = {key: raw[key].text for key in allowed if key in raw}
+    if remove_sq_paths:
+        env.pop(CACHE, None)
+        env.pop(CHECKPOINT, None)
     env[COMMON] = str(common)
     # В загрузчик попадает только очищенная копия с подменённым common.env.
     copy.write_bytes(plistlib.dumps({
@@ -91,7 +94,6 @@ def _copy_hub(source: Path, common: Path) -> GenerationPairSide:
     item = generation(copy)
     assert item.effective is not None and item.effective.managed
     assert item.effective.common_env_path == str(common)
-    assert item.quota_cache_path is None and item.sq_checkpoint_path is None
     return GenerationPairSide(
         label=item.label, profile="hub", release=str(item.release), working_dir=str(item.writes[2]),
         workspace=str(item.workspace), state_dir=str(item.state), writes=tuple(map(str, item.writes)),
@@ -109,11 +111,18 @@ def _missing_plist() -> bool:
 
 
 @pytest.mark.skipif(_missing_plist(), reason="local hub generation plist missing")
-def test_live_plist_copies_require_explicit_storage(tmp_path: Path) -> None:
+@pytest.mark.parametrize("remove_sq_paths", [False, True], ids=["as-configured", "without-sq-paths"])
+def test_live_plist_copies_enforce_isolated_sq_storage(tmp_path: Path, remove_sq_paths: bool) -> None:
     common = tmp_path.resolve() / "common.env"
     common.write_bytes(_common(common.parent))
     common.chmod(0o600)
-    blue, green = (_copy_hub(path, common) for path in LIVE_PLISTS)
+    blue, green = (_copy_hub(path, common, remove_sq_paths=remove_sq_paths) for path in LIVE_PLISTS)
+    if not remove_sq_paths and all(
+        side.effective.env_dict().get(key) for side in (blue, green) for key in (CACHE, CHECKPOINT)
+    ):
+        validate_generation_pair(blue, green)
+        validate_sq_generation_isolation(blue, green, require_paths=True)
+        return
     with pytest.raises(PairInvariantError) as error:
         validate_sq_generation_isolation(blue, green, require_paths=True)
     assert error.value.code == "SQ_CACHE_PATH_MISSING"
