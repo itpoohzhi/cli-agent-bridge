@@ -155,6 +155,7 @@ def test_clm02_flag_matrix_2x2_and_on_off_toggles(tmp_path: Path, monkeypatch: p
         assert adapter2.execute_turn(_ctx("off"), None).text.startswith("legacy:")
     assert adapter2.active_count() == 0
     assert adapter2.begin_drain().draining is True
+    assert pool.execute_if_eligible(_ctx("after-drain"), None) is None
     adapter2.shutdown()
 
 
@@ -172,6 +173,10 @@ def test_clm03_affinity_home_modes_and_symlink(tmp_path: Path) -> None:
     sym_home.symlink_to(src_home)
     with pytest.raises(ResidentHomeError):
         _ = store.prepare_slot_home(k2, 1, sym_home)
+    slot_sym = store.root / f"slot-{k2.key_digest()}-9"
+    slot_sym.symlink_to(src_home)
+    with pytest.raises(ResidentHomeError):
+        _ = store.prepare_slot_home(k2, 9, src_home)
 
 
 def test_clm03_eligibility_and_ab_ba_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -216,6 +221,8 @@ def test_clm04_frame_boundaries_and_788k_lossless_fallback() -> None:
     big_dec = classify_eligibility(_ctx(big), drv, pol)
     assert not big_dec.eligible and big_dec.reason == "frame_oversize" and big_dec.frame == b""
     assert hashlib.sha256(big.encode()).hexdigest() == hashlib.sha256(("A" * 788170).encode()).hexdigest()
+    small_pol = PoolPolicy(frame_clamp_bytes=128)
+    assert not classify_eligibility(_ctx("y" * 200), drv, small_pol).eligible
 
 
 def test_clm05_fsm_eviction_chunk_split_and_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
