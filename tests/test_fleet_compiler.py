@@ -198,8 +198,8 @@ def test_compile_is_byte_deterministic() -> None:
     assert fc.canonical_json(first.sidecar) == fc.canonical_json(second.sidecar)
     standard = (json.dumps(first.fleet, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     assert render_fleet_json(first.fleet) == standard
-    assert len(standard.splitlines()) <= 3645  # После PR #398 (origin/dev 5223bebb).
-    assert len(render_fleet_json(first.sidecar).splitlines()) <= 1696  # 1696 после nanogpt (+3 модели, 2026-12-24); 1643 после opencode-go/glm-5.3 (2026-12-23).
+    assert len(standard.splitlines()) <= 3692  # После подтверждения claude-inline-image и добавления image_limits.
+    assert len(render_fleet_json(first.sidecar).splitlines()) <= 1708  # После возврата gpt-6.2-sol (5e363311).
 
 
 def test_input_order_does_not_change_output() -> None:

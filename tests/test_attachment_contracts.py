@@ -16,6 +16,7 @@ import yaml
 
 import server
 from core import backend_adapter, delivery_methods as dm, fleet_model_validation, image_proof
+from core.attachment_admission import AttachmentAdmission
 from core.attachment_container import inspect_ooxml_container
 from core.attachment_contract import AttachmentBlock, AttachmentError, AttachmentSettings, settings_from_mapping
 from core.attachment_history import canonicalize_history
@@ -32,6 +33,11 @@ _ON = AttachmentSettings(enabled=True, inline_enabled=True, documents_enabled=Tr
 _PNG = frozenset({"image/png"})
 _INVALID = "attachment_invalid_structure"
 _LARGE = "attachment_payload_too_large"
+
+def test_admission_heavy_request_disjunction() -> None:
+    gate = AttachmentAdmission(_ON)
+    assert gate.is_heavy_request(0, has_attachments=True) is True
+    assert gate.is_heavy_request(0, has_attachments=False) is False
 
 
 def test_safe_defaults_and_layered_settings() -> None:
