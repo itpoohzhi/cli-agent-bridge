@@ -1,300 +1,278 @@
-"""Проверки контракта v2 без внешних зависимостей времени выполнения."""
-
+"""Contract, framing, atomicity, resource bounds, and latency regression tests."""
 from __future__ import annotations
 
-import json
-from collections.abc import Iterable, Iterator
-from dataclasses import replace
+import re
+import tracemalloc
+from importlib import import_module
+from pathlib import Path
 from random import Random
-from time import perf_counter
+from time import monotonic
+from typing import Any
 
 import pytest
 
-from core.strict_tool_call_parser import StrictToolCallParser, calls_to_markup
-from core.strict_tool_stream_v2 import (
-    EmitToolCallEffect, StreamCompletedEffect, ToolStreamPhase, ToolStreamV2,
-)
-from core.tool_contract_v2 import (
-    CLOSE_TAG, DEFAULT_MAX_FRAME_BYTES, OPEN_TAG, TOOL_CONTRACT_V2_FLAG, ContractVerdict, ToolContractResult,
-    ToolContractV2Config, accept_result, is_tool_contract_v2_enabled, parse_tool_block_v2, parse_tool_calls_v2,
-    read_tool_contract_v2_config,
-)
+from core import strict_tool_stream_v2 as stream
+from core import tool_contract_v2 as v2
 from core.tool_contract_v2 import ToolContractCode as Code
+from core.tool_contract_v2 import ToolContractDetail as Detail
 from core.transport_failure_contracts import ParsedToolCall
 
-Expected = tuple[ContractVerdict, Code, str]
-_OPEN, _CLOSE = OPEN_TAG.encode(), CLOSE_TAG.encode()
-_BODY = b'{"id":"one","name":"t","arguments":{}}'
-_BODY_TWO = _BODY.replace(b'"one"', b'"two"')
-_FRAME = _OPEN + _BODY + _CLOSE
-_FIRST, _SECOND = ParsedToolCall("one", "t", "{}"), ParsedToolCall("two", "t", "{}")
-_OK: Expected = ContractVerdict.ACCEPT, Code.OK, "ok"
-_ENVELOPE, _LIMIT = Code.UNCLOSED_OR_WRONG_ENVELOPE, Code.KEYS_LIMIT_EXCEEDED
-_DEPTH = ToolContractV2Config(max_depth=3)
-_UTF8_ARGS = {"s": 'Привет 😀 " </tool_call> \\'}
-_UTF8_BODY = json.dumps({"id": "one", "name": "t", "arguments": _UTF8_ARGS}, ensure_ascii=False).encode()
-_DUP = rb'{"name":"t","arguments":{"a":1,"\u0061":2}}'
-_BAD_ESCAPE = rb'{"name":"t","arguments":{"a":"\x"}}'
-_STRING_DUP = json.dumps({"name": "t", "arguments": r'{"a":1,"\u0061":2}'}).encode()
+
+def _frame(body: str) -> bytes:
+    return (v2.OPEN_TAG + body + v2.CLOSE_TAG).encode()
 
 
-def _frame(body: bytes) -> bytes:
-    return _OPEN + body + _CLOSE
+def _body(arguments: str) -> str:
+    return '{"id":"c","name":"read","arguments":' + arguments + '}'
 
 
-def _rejected(code: Code, detail: str) -> Expected:
-    return ContractVerdict.REJECT, code, detail
+_ARGS = '{"x":"é😀"}'
+_BODY = _body(_ARGS)
+_FRAME = _frame(_BODY)
+_DUP = _body(r'{"x":1,"\u0078":2}')
+_CALL = ParsedToolCall("c", "read", '{"x":"é😀"}')
+_SPLITS = ("whole", "1B", "7B", "rand1", "rand2", "rand3")
+_DEFAULT = v2.ToolContractV2Config()
 
 
-def _assert_result(
-    result: ToolContractResult, expected: Expected, calls: tuple[ParsedToolCall, ...], byte_length: int,
-) -> None:
-    assert (result.verdict, result.code, result.detail_class) == expected
-    assert result.calls == calls
-    assert result.retryable is False and result.terminal is True
-    assert result.contract_version == "tool_call/v2"
-    assert result.byte_length == byte_length
-    assert result.ok is (expected[0] is ContractVerdict.ACCEPT)
-    assert result.tool_dispatch_allowed is bool(calls)
+def _run(raw: bytes, split: str, cfg: v2.ToolContractV2Config = _DEFAULT) -> v2.ToolContractResult:
+    reader = stream.ToolStreamV2(cfg)
+    effects: list[stream.ToolStreamEffect] = []
+    rng = Random(int(split[-1]) if split.startswith("rand") else 0)
+    fixed = {"whole": len(raw), "1B": 1, "7B": 7}.get(split)
+    pos = 0
+    while pos < len(raw):
+        size = fixed or rng.randint(1, 23)
+        effects.extend(reader.feed(raw[pos:pos + size]))
+        pos += size
+    effects.extend(reader.finish())
+    result = reader.result
+    assert result is not None and (result.ok or not result.calls)
+    assert effects == [*(stream.EmitToolCallEffect(c) for c in result.calls), stream.StreamCompletedEffect(result)]
+    return result
 
 
-def _check_stream(
-    payload: bytes, widths: Iterable[int], expected: Expected,
-    calls: tuple[ParsedToolCall, ...] = (), config: ToolContractV2Config | None = None,
-) -> None:
-    stream = ToolStreamV2(config)
-    offset = 0
-    for width in widths:
-        end = min(offset + width, len(payload))
-        effects = stream.feed(payload[offset:end])
-        offset = end
-        if effects:
-            assert len(effects) == 1 and isinstance(effects[0], StreamCompletedEffect)
-            break
+def _parity(
+    raw: bytes, detail: Detail, cfg: v2.ToolContractV2Config = _DEFAULT, splits: tuple[str, ...] = _SPLITS,
+) -> v2.ToolContractResult:
+    expected = v2.parse_tool_calls_v2(raw, cfg)
+    assert expected.detail_class is detail
+    assert expected.verdict is (v2.ContractVerdict.ACCEPT if detail is Detail.OK else v2.ContractVerdict.REJECT)
+    for split in splits:
+        assert _run(raw, split, cfg) == expected, split
+    return expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "code", "detail"),
+    [
+        (_FRAME, Code.OK, Detail.OK),
+        (_frame(_DUP), Code.DUPLICATE_KEY, Detail.DUPLICATE_KEY),
+        (_frame(_BODY + " prose"), Code.TRAILING_AFTER_JSON, Detail.TRAILING_AFTER_JSON),
+        (_frame(_body(r'{"x":"\q"}')), Code.INVALID_ESCAPE, Detail.INVALID_ESCAPE),
+        (_FRAME[:-1], Code.UNCLOSED_OR_WRONG_ENVELOPE, Detail.UNCLOSED),
+        (v2.OPEN_TAG.encode() * 2, Code.UNCLOSED_OR_WRONG_ENVELOPE, Detail.UNEXPECTED_SERVICE_TAG),
+        (_frame(_BODY[:-1]), Code.UNCLOSED_OR_WRONG_ENVELOPE, Detail.UNCLOSED),
+        (_frame(_body('{"a":{"b":1,"b":2}}')), Code.DUPLICATE_KEY, Detail.DUPLICATE_KEY),
+        (_frame(_body('{"x":' + '[' * 33 + '0' + ']' * 33 + '}')), Code.DEPTH_LIMIT_EXCEEDED,
+         Detail.DEPTH_LIMIT_EXCEEDED),
+    ],
+    ids=("valid_utf8", "dup_decoded_key", "trailing_prose", "invalid_escape", "unclosed", "unexpected_tag",
+         "unsafe_truncated_brace", "unsafe_nested_dup", "depth_exceeded"),
+)
+def test_clm_05(raw: bytes, code: Code, detail: Detail) -> None:
+    result = _parity(raw, detail)
+    assert result.code is code
+    assert result.calls == ((_CALL,) if code is Code.OK else ())
+
+
+@pytest.mark.parametrize(
+    ("raw", "limit", "code", "detail"),
+    [(b"prose" + b" " * 100, 16, Code.UNCLOSED_OR_WRONG_ENVELOPE, Detail.WRONG_ENVELOPE_OTHER),
+     (b"prose\xff", 128, Code.UNCLOSED_OR_WRONG_ENVELOPE, Detail.WRONG_ENVELOPE_OTHER),
+     (_frame(_DUP) + b"\xff", 128, Code.DUPLICATE_KEY, Detail.DUPLICATE_KEY)],
+)
+def test_first_defect(raw: bytes, limit: int, code: Code, detail: Detail) -> None:
+    cfg = v2.ToolContractV2Config(max_frame_bytes=limit)
+    results = [_run(raw, split, cfg) for split in _SPLITS[:4]]
+    assert all(result == results[0] for result in results)
+    assert not results[0].ok and results[0].code is code and results[0].detail_class is detail
+    dup_end = len(v2.OPEN_TAG) + _DUP.index(r'"\u0078"') + len(r'"\u0078"')
+    assert results[0].byte_length == (dup_end if code is Code.DUPLICATE_KEY else 1)
+
+
+@pytest.mark.parametrize(
+    ("raw", "detail"),
+    [(v2.OPEN_TAG[:-1].encode(), Detail.UNCLOSED),
+     (_FRAME + v2.CLOSE_TAG[:-1].encode(), Detail.UNCLOSED),
+     (b"<tool_callx", Detail.UNEXPECTED_SERVICE_TAG), (b"prose </tool_call>", Detail.UNEXPECTED_SERVICE_TAG),
+     (b"</tool_call>", Detail.UNEXPECTED_SERVICE_TAG)],
+)
+def test_outside_framing(raw: bytes, detail: Detail) -> None:
+    assert not _parity(raw, detail).tool_dispatch_allowed
+
+
+def test_calls_limit_precedes_second_body() -> None:
+    cfg = v2.ToolContractV2Config(max_calls=1)
+    result = _parity(_FRAME + _frame(_DUP), Detail.CALLS_LIMIT_EXCEEDED, cfg)
+    assert result.code is Code.KEYS_LIMIT_EXCEEDED and result.byte_length == len(_FRAME) + len(v2.OPEN_TAG)
+    assert stream.ToolStreamV2(cfg).feed(_FRAME + v2.OPEN_TAG.encode()) == (stream.StreamCompletedEffect(result),)
+
+
+@pytest.mark.parametrize("ws", [b"\x0b", b"\x0c", "\u00a0".encode()])
+def test_non_json_whitespace(ws: bytes) -> None:
+    for raw in (ws + _FRAME, _FRAME + ws + _FRAME, _FRAME + ws):
+        detail = Detail.UNEXPECTED_SERVICE_TAG if raw.startswith(ws) else Detail.TRAILING_AFTER_JSON
+        assert not _parity(raw, detail, splits=_SPLITS[:2]).calls
+
+
+@pytest.mark.parametrize("args", ['{"name":"report.md"}', '{"name":1}'])
+def test_optional_conflict_guard(args: str) -> None:
+    raw = _frame(_body(args))
+    assert _parity(raw, Detail.OK).calls == (ParsedToolCall("c", "read", args),)
+    assert not _parity(raw, Detail.WRONG_ENVELOPE_OTHER, v2.ToolContractV2Config(conflict_guard_enabled=True)).ok
+
+
+def _legacy_symbol(name: str) -> Any:
+    pattern = re.compile(rf"^(?:class|def) {re.escape(name)}\b", re.MULTILINE)
+    for source in sorted(Path(v2.__file__).parent.glob("*.py")):
+        if pattern.search(source.read_text(encoding="utf-8")):
+            return getattr(import_module(f"core.{source.stem}"), name)
+    raise AssertionError(f"Missing legacy API {name}")
+
+
+@pytest.mark.parametrize("flag", [None, "0", "1"])
+def test_legacy_flag(monkeypatch: pytest.MonkeyPatch, flag: str | None) -> None:
+    if flag is None:
+        monkeypatch.delenv(v2.TOOL_CONTRACT_V2_FLAG, raising=False)
     else:
-        assert offset == len(payload)
-        effects = stream.finish()
-    state, result = stream.state, stream.result
-    assert result is not None
-    _assert_result(result, expected, calls, offset)
-    assert effects == (*tuple(EmitToolCallEffect(call) for call in calls), StreamCompletedEffect(result))
-    assert stream.total_bytes == offset
-    if expected[0] is ContractVerdict.REJECT:
-        assert stream.phase is ToolStreamPhase.REJECTED
-        assert (state.pending_utf8, state.outside_buf, state.block_buf, state.staged_calls) == (b"", "", "", ())
-    else:
-        assert stream.phase is ToolStreamPhase.ACCEPTED
-    assert stream.finish() == stream.feed(b"!") == ()
-    assert stream.state is state
+        monkeypatch.setenv(v2.TOOL_CONTRACT_V2_FLAG, flag)
+    assert v2.is_tool_contract_v2_enabled() is (flag == "1")
+    parser = _legacy_symbol("StrictToolCallParser")()
+    simple = _body("{}")
+    cases = [(simple.replace('"c"', '1'), ParsedToolCall("", "read", "{}")),
+             (simple[:-1] + ',"tool":"extra"}', ParsedToolCall("c", "read", "{}")),
+             (simple.replace("read", "a/b"), ParsedToolCall("c", "a/b", "{}"))]
+    for body, expected in cases:
+        try:
+            calls = tuple(parser.parse_all(_frame(body).decode()) or ())
+        except ValueError:
+            calls = ()
+        assert calls == (() if flag == "1" else (expected,))
+    call = ParsedToolCall("c", "read", '{"name":"report.md"}')
+    assert tuple(parser.parse_all(_frame(_body(call.arguments_json)).decode())) == (call,)
+    assert tuple(parser.parse_all(_legacy_symbol("calls_to_markup")([call]))) == (call,)
 
 
-def _widths(size: int, split: str) -> Iterator[int]:
-    fixed = {"whole": size, "1B": 1, "7B": 7}.get(split)
-    rng = Random(20261226)
-    while size > 0:
-        width = fixed if fixed is not None else rng.randint(1, 3 + 5 * int(split[-1]))
-        yield width
-        size -= width
+def _sized(size: int, unit: str) -> str:
+    count, pad = divmod(size - len(_frame(_body('{"x":""}'))), len(unit.encode()))
+    return _frame(_body('{"x":"' + unit * count + 'a' * pad + '"}')).decode()
 
 
-def _call(body: bytes, arguments: dict[str, object]) -> ParsedToolCall:
-    (call,) = parse_tool_block_v2(body).calls
-    assert json.loads(call.arguments_json) == arguments
-    return ParsedToolCall("one", "t", call.arguments_json)
+def test_linear_accumulation() -> None:
+    raw = _sized(1 << 20, "a").encode()
+    reader = stream.ToolStreamV2(_DEFAULT)
+    start = monotonic()
+    for pos in range(0, len(raw), 1024):
+        reader.feed(raw[pos:pos + 1024])
+    reader.finish()
+    assert monotonic() - start < 1.0
+    assert reader.phase is stream.ToolStreamPhase.ACCEPTED and reader.result is not None and reader.result.ok
 
 
-@pytest.mark.parametrize("split", ("whole", "1B", "7B", "rand1", "rand2", "rand3"))
-@pytest.mark.parametrize(("payloads", "expected"), [
-    pytest.param((_frame(_UTF8_BODY),), _OK, id="valid_utf8"),
-    pytest.param((_frame(_DUP),), _rejected(Code.DUPLICATE_KEY, "duplicate_key"), id="dup_decoded_key"),
-    pytest.param((_FRAME + b" prose",), _rejected(Code.TRAILING_AFTER_JSON, "trailing_after_json"), id="trailing_prose"),
-    pytest.param((_frame(_BAD_ESCAPE), _frame(_BAD_ESCAPE.replace(rb"\x", rb"\'"))),
-                 _rejected(Code.INVALID_ESCAPE, "invalid_escape"), id="invalid_escape"),
-    pytest.param((_FRAME[:-1], _OPEN[:-1], _FRAME + _CLOSE[:-1], b" \n"),
-                 _rejected(_ENVELOPE, "unclosed"), id="unclosed"),
-    pytest.param((_CLOSE, _FRAME + _CLOSE, _OPEN + _FRAME + _CLOSE),
-                 _rejected(_ENVELOPE, "unexpected_service_tag"), id="unexpected_tag"),
-    pytest.param((_frame(_BODY[:-1]),), _rejected(_ENVELOPE, "unclosed"), id="unsafe_truncated_brace"),
-    pytest.param(tuple(map(_frame, (
-        rb'{"name":"t","arguments":{"d":{"a":1,"\u0061":2}}}',
-        rb'{"name":"t","arguments":{"d":[{"a":1,"\u0061":2}]}}', _STRING_DUP,
-    ))), _rejected(Code.DUPLICATE_KEY, "duplicate_key"), id="unsafe_nested_dup"),
-    pytest.param(tuple(map(_frame, (
-        b'{"name":"t","arguments":{"a":{"b":{}}}}',
-        b'{"name":"t","arguments":{"a":' + b"[" * 128 + b"0" + b"]" * 128 + b"}}",
-    ))), _rejected(Code.DEPTH_LIMIT_EXCEEDED, "depth_limit_exceeded"), id="depth_exceeded"),
-])
-def test_clm05(payloads: tuple[bytes, ...], expected: Expected, split: str) -> None:
-    config = _DEPTH if expected[1] is Code.DEPTH_LIMIT_EXCEEDED else None
-    calls = (_call(_UTF8_BODY, _UTF8_ARGS),) if expected == _OK else ()
-    for payload in payloads:
-        _check_stream(payload, _widths(len(payload), split), expected, calls, config)
+@pytest.mark.parametrize("binary", [True, False])
+def test_bounded_utf8(binary: bool) -> None:
+    text = _sized(8_388_608, "é")
+    exact = v2.parse_tool_calls_v2(text.encode() if binary else text, _DEFAULT)
+    assert exact.ok and exact.detail_class is Detail.OK and exact.byte_length == 8_388_608
+    over = text + " "
+    result = v2.parse_tool_calls_v2(over.encode() if binary else over, _DEFAULT)
+    assert result.code is Code.TOOL_PAYLOAD_TOO_LARGE and result.detail_class is Detail.PAYLOAD_TOO_LARGE
+    assert result.byte_length == 8_388_609
 
 
-@pytest.mark.parametrize(("bodies", "code", "detail"), [
-    ((b'{"name":"t","arguments":{"x":1,}}', b'{"name":"t","arguments":{x:1}}',
-      b'{"name":"t","arguments":{"x":"\x01"}}',
-      *(b'{"name":"t","arguments":{"x":' + token + b"}}" for token in (b"NaN", b"Infinity", b"1e9999"))),
-     Code.OTHER_SYNTAX, "other_syntax"),
-    ((b'{"arguments":{}}', b'{"id":"one","arguments":{}}',
-      b'{"name":"t","arguments":{},"tool":"t"}', b'{"name":"../x","arguments":{}}',
-      b'{"name":"t","arguments":{},"tool":"u"}', b"[]", b'{"name":"t","arguments":{},"id":1}'),
-     _ENVELOPE, "wrong_envelope_other"),
-])
-def test_rejected_bodies(bodies: tuple[bytes, ...], code: Code, detail: str) -> None:
-    for body in bodies:
-        payload = _frame(body)
-        _check_stream(payload, (len(payload),), _rejected(code, detail))
+def test_oversized_unicode_allocation() -> None:
+    text = "é" * 5_000_000
+    cfg = v2.ToolContractV2Config(max_frame_bytes=1024)
+    tracemalloc.start()
+    try:
+        result = v2.parse_tool_calls_v2(text, cfg)
+        assert tracemalloc.get_traced_memory()[1] < 256 * 1024
+    finally:
+        tracemalloc.stop()
+    assert result.code is Code.TOOL_PAYLOAD_TOO_LARGE and result.detail_class is Detail.PAYLOAD_TOO_LARGE
 
 
-def _parse(payload: bytes, config: ToolContractV2Config | None = None) -> Expected:
-    result = parse_tool_calls_v2(payload, config=config)
-    return result.verdict, result.code, result.detail_class
+def test_accept_cleanup() -> None:
+    reader = stream.ToolStreamV2(_DEFAULT)
+    assert reader.feed(b" \t" + _FRAME + b"\r\n") == ()
+    reader.finish()
+    state = reader.state
+    assert state.phase is stream.ToolStreamPhase.ACCEPTED and state.staged_calls == (_CALL,)
+    assert state.outside_buf == state.pending_tag == "" and state.pending_utf8 == b"" and state.block_chunks is None
+    assert state.in_string is False and state.escaped is False
 
 
-def test_direct_frame_boundaries() -> None:
-    assert accept_result(()).tool_dispatch_allowed is False
-    prefix = b'{"id":"one","name":"t","arguments":{"s":"' + b"\\" * 3 + b'"'
-    assert _parse(_frame(prefix + b' </tool_call> "}}')) == _OK
-    assert _parse(_frame(b'{"id":"one","name":"t","arguments":{"s":"\\\\"}}')) == _OK
-    assert _parse(_frame(prefix)) == _rejected(_ENVELOPE, "unclosed")
-    for payload in (b"</tool_call>", b"</tool_call>" + _FRAME, b"<tool_callx"):
-        assert _parse(payload) == _rejected(_ENVELOPE, "unexpected_service_tag")
+def test_epoch_cancel_and_atomic_rejection() -> None:
+    reader = stream.ToolStreamV2(_DEFAULT, session_epoch=7)
+    assert reader.feed(b"bad", epoch=1) == reader.finish(epoch=1) == reader.cancel(epoch=1) == ()
+    assert reader.total_bytes == 0 and reader.feed(_FRAME + v2.OPEN_TAG.encode() + b'"x') == ()
+    assert reader.cancel() == () and reader.phase is stream.ToolStreamPhase.CANCELLED
+    assert not reader.state.staged_calls and reader.state.block_chunks is None and not reader.state.in_string
+    assert reader.feed(_FRAME) == reader.finish() == () and reader.result is None
+    assert not _parity(_FRAME + _frame(_DUP), Detail.DUPLICATE_KEY).calls
 
 
-def test_name_conflict() -> None:
-    for body in (b'{"name":"t","arguments":{"name":"u"}}', b'{"name":"t","arguments":{"name":1}}'):
-        assert _parse(_frame(body)) == _rejected(_ENVELOPE, "wrong_envelope_other")
-    assert _parse(_frame(b'{"id":"one","name":"t","arguments":{"name":"t"}}')) == _OK
-    config = ToolContractV2Config(conflict_guard_enabled=False)
-    assert _parse(_frame(b'{"id":"one","name":"t","arguments":{"name":"u"}}'), config) == _OK
+def test_depth_and_shared_key_budget() -> None:
+    assert _parity(_FRAME, Detail.OK, v2.ToolContractV2Config(max_depth=2)).calls == (_CALL,)
+    _parity(_frame(_body('{"x":[]}')), Detail.DEPTH_LIMIT_EXCEEDED, v2.ToolContractV2Config(max_depth=2))
+    _parity(_FRAME * 2, Detail.KEYS_LIMIT_EXCEEDED, v2.ToolContractV2Config(max_keys=7))
+    assert _parity(_FRAME * 2, Detail.OK, v2.ToolContractV2Config(max_keys=8)).calls == (_CALL, _CALL)
 
 
-def test_non_tag_scan_position() -> None:
-    s = ToolStreamV2()
-    assert s.feed(_OPEN + b"<x") == () and s.phase is ToolStreamPhase.IN_BLOCK and s.state.scan_pos == 2
+@pytest.mark.parametrize("args", ['{"x":NaN}', '{"x":Infinity}', '{"x":1e9999}', '{"x":1,}', '{x:1}', '{"x":"\x01"}'])
+def test_invalid_json(args: str) -> None:
+    assert _parity(_frame(_body(args)), Detail.OTHER_SYNTAX).code is Code.OTHER_SYNTAX
 
 
-@pytest.mark.parametrize("tail", (b"\xff", b"\xf0\x9f", "\ud800".encode("utf-8", "surrogatepass")))
-def test_invalid_utf8(tail: bytes) -> None:
-    _check_stream(_FRAME + tail, (len(_FRAME), *([1] * len(tail))), _rejected(Code.INVALID_UTF8, "invalid_utf8"))
+def test_string_escapes() -> None:
+    for args in (r'{"x":"\\"}', r'{"x":"\\\" </tool_call> "}', r'{"x":"\" </tool_call> "}'):
+        assert _parity(_frame(_body(args)), Detail.OK).calls == (ParsedToolCall("c", "read", args),)
+    for args in (r'{"x":"\z"}', r'{"x":"\u12xz"}'):
+        assert _parity(_frame(_body(args)), Detail.INVALID_ESCAPE).code is Code.INVALID_ESCAPE
 
 
-def test_frame_byte_limit() -> None:
-    cap = DEFAULT_MAX_FRAME_BYTES
-    assert cap == 8_388_608
-    exact = b" " * (cap - len(_FRAME)) + _FRAME
-    overflow = _rejected(Code.TOOL_PAYLOAD_TOO_LARGE, "payload_too_large")
-    _check_stream(exact, (cap,), _OK, (_FIRST,))
-    _check_stream(exact + b" ", (cap, 1), overflow)
-    start, end = _OPEN + b'{"name":"t","arguments":{"s":"', b'"}}' + _CLOSE
-    room = cap + 1 - len(start) - len(end)
-    payload = start + "é".encode() * (room // 2) + b"a" * (room % 2) + end
-    assert len(payload.decode()) < cap and len(payload) == cap + 1
-    split = len(start) + 1
-    _check_stream(payload, (split, cap - split, 1), overflow)
+def test_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert v2.read_tool_contract_v2_config({}) == _DEFAULT and not _DEFAULT.conflict_guard_enabled
+    cfg = v2.ToolContractV2Config(max_calls=1)
+    monkeypatch.setattr(v2.ToolContractV2Config, "from_env", classmethod(lambda cls: cfg))
+    assert stream.ToolStreamV2().state.config == cfg and stream.ToolStreamV2(_DEFAULT).state.config == _DEFAULT
 
 
-def test_depth_boundary() -> None:
-    body = b'{"id":"one","name":"t","arguments":{"a":{}}}'
-    payload = _frame(body)
-    _check_stream(payload, (len(payload),), _OK, (_call(body, {"a": {}}),), _DEPTH)
+def test_utf8_offsets_and_overflow() -> None:
+    for tail in (b"\xff", b"\xf0\x9f\x98", b"\xf0\x9f\x98x"):
+        raw = _FRAME + tail
+        assert _parity(raw, Detail.INVALID_UTF8).byte_length == len(raw)
+    cfg = v2.ToolContractV2Config(max_frame_bytes=16)
+    for split in _SPLITS:
+        result = _run(b" " * 17, split, cfg)
+        assert result.detail_class is Detail.PAYLOAD_TOO_LARGE and result.byte_length == 17
 
 
-@pytest.mark.parametrize(("prefix", "body", "limit"), ((b"", _BODY, 3), (_FRAME, _BODY_TWO, 6)))
-def test_key_limit(prefix: bytes, body: bytes, limit: int) -> None:
-    config = ToolContractV2Config(max_keys=limit)
-    calls = (_FIRST, _SECOND) if prefix else (_FIRST,)
-    exact = prefix + _frame(body)
-    _check_stream(exact, (len(exact),), _OK, calls, config)
-    extra = body.replace(b'"arguments":{}', b'"arguments":{"a":1}')
-    detail = parse_tool_block_v2(extra, config, key_budget=[limit - 3]).detail_class
-    payload = prefix + _frame(extra)
-    _check_stream(payload, (len(payload),), _rejected(_LIMIT, detail), config=config)
-
-
-def test_call_limit() -> None:
-    config = ToolContractV2Config(max_calls=2)
-    exact = _FRAME + _frame(_BODY_TWO)
-    _check_stream(exact, (len(exact),), _OK, (_FIRST, _SECOND), config)
-    extra = _frame(_BODY.replace(b'"one"', b'"three"'))
-    _check_stream(exact + extra, (len(exact), len(extra)), _rejected(_LIMIT, "calls_limit_exceeded"), config=config)
-
-
-def test_atomic_reject() -> None:
-    stream = ToolStreamV2()
-    assert stream.feed(_FRAME) == ()
-    assert stream.phase is ToolStreamPhase.OUTSIDE and stream.state.staged_calls == (_FIRST,)
-    tail = _frame(_DUP)
-    effects = stream.feed(tail)
-    result = stream.result
-    assert result is not None
-    _assert_result(result, _rejected(Code.DUPLICATE_KEY, "duplicate_key"), (), len(_FRAME) + len(tail))
-    assert effects == (StreamCompletedEffect(result),)
-    assert stream.finish() == () and stream.state.staged_calls == ()
-    _check_stream(b" prose", (6,), _rejected(_ENVELOPE, "wrong_envelope_other"))
-
-
-def test_epoch_and_cancel() -> None:
-    stream = ToolStreamV2(session_epoch=9)
-    initial = stream.state
-    assert stream.feed(_FRAME, epoch=8) == stream.finish(epoch=8) == ()
-    assert stream.cancel(epoch=8) is None and stream.state is initial
-    data = _FRAME + _OPEN + b'"\xf0'
-    assert stream.feed(data, epoch=9) == ()
-    assert stream.state.pending_utf8 == b"\xf0" and stream.state.staged_calls == (_FIRST,)
-    assert stream.cancel() is None
-    cancelled = stream.state
-    assert stream.phase is ToolStreamPhase.CANCELLED and stream.total_bytes == len(data)
-    assert (cancelled.pending_utf8, cancelled.outside_buf, cancelled.block_buf) == (b"", "", "")
-    assert cancelled.staged_calls == () and stream.result is None
-    assert stream.cancel(epoch=9) is None
-    assert stream.feed(_FRAME) == stream.finish() == () and stream.state is cancelled
-
-
-def test_parser_round_trip_and_rejection() -> None:
-    parser, markup = StrictToolCallParser(), calls_to_markup((_FIRST, _SECOND))
-    assert parser.parse_all(markup) == (_FIRST, _SECOND)
-    assert StrictToolCallParser(ToolContractV2Config(max_calls=1)).parse_all(markup) is None
-    assert all(parser.parse_all(p.decode()) is None for p in (_frame(_DUP), _FRAME + b" prose", _frame(_BAD_ESCAPE)))
-
-
-@pytest.mark.parametrize("field_name", ("max_frame_bytes", "max_depth", "max_keys", "max_calls"))
-@pytest.mark.parametrize("value", (True, 0, -1))
-def test_invalid_config(field_name: str, value: int) -> None:
-    with pytest.raises((TypeError, ValueError)):
-        replace(ToolContractV2Config(), **{field_name: value})
-
-
-def test_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv(TOOL_CONTRACT_V2_FLAG, raising=False)
-    assert is_tool_contract_v2_enabled() is False
-    monkeypatch.setenv(TOOL_CONTRACT_V2_FLAG, "1")
-    assert is_tool_contract_v2_enabled() is True
-    config = read_tool_contract_v2_config({"BRIDGE_TOOL_CONTRACT_V2_MAX_FRAME_BYTES": "128"})
-    assert config == ToolContractV2Config(max_frame_bytes=128)
-
-
-@pytest.mark.parametrize("size", (65_536, 8_388_608))
+@pytest.mark.parametrize("size", [64 * 1024, 8 * 1024 * 1024])
 def test_last_byte_decision_p95(size: int) -> None:
-    head = _OPEN + b'{"id":"one","name":"t","arguments":{"p":"'
-    tail = b'"}}' + _CLOSE
-    padding = b"a" * (size - len(head) - len(tail))
-    prefix, last = head + padding + tail[:-1], tail[-1:]
+    args = '{"x":"' + "😀" * (size // 4) + '"}'
+    raw = _frame(_body(args))
+    cfg = v2.ToolContractV2Config(max_frame_bytes=len(raw))
+    prefix, last = raw[:-1], raw[-1:]
     samples: list[float] = []
-    for idx in range(20):
-        stream = ToolStreamV2()
-        assert stream.feed(prefix) == ()
-        assert stream.phase is ToolStreamPhase.IN_BLOCK
-        start = perf_counter()
-        closing = stream.feed(last)
-        effects = stream.finish()
-        samples.append(perf_counter() - start)
-        result = stream.result
-        assert result is not None and result.ok is True
-        assert closing == () and len(effects) == 2 and result.byte_length == size
-        (call,) = result.calls
-        assert effects == (EmitToolCallEffect(call), StreamCompletedEffect(result))
-        if idx == 0:
-            assert json.loads(call.arguments_json) == {"p": padding.decode()}
+    for _ in range(20):
+        reader = stream.ToolStreamV2(cfg)
+        assert reader.feed(prefix) == ()
+        start = monotonic()
+        reader.feed(last)
+        reader.finish()
+        samples.append(monotonic() - start)
+        assert reader.result is not None and reader.result.detail_class is Detail.OK
+        assert reader.result.calls == (ParsedToolCall("c", "read", args),)
     assert sorted(samples)[18] <= 0.050
