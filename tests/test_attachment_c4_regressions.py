@@ -21,7 +21,7 @@ from core.attachment_contract import PPTX_MIME, AttachmentError
 from core.attachment_image import validate_image_bytes
 from core.attachment_pdf import inspect_pdf_bytes
 from core.stdio_resident import process_io
-from core.stdio_resident.process_io import ResidentProcessHandle
+from core.stdio_resident.process_io import DEFAULT_FRAME_MAX_BYTES, ResidentProcessHandle
 from scripts import attachment_capability_probe as probe
 from scripts.attachment_probe_support import _rels
 from tests.test_attachment_c2_security import _ON, _TYPES, _deck, _pdf, _rejected, _stream, _webp
@@ -109,7 +109,8 @@ def test_bounded_command_cancel_during_poll() -> None:
         sandbox.run_bounded_command(["/bin/ps"], float("inf"), cancel, _ON.stdin_poll_slice_s)
     assert select.call_args.args[-1] == _ON.stdin_poll_slice_s
     group.assert_called_once_with(5, signal.SIGKILL)
-    proc.wait.assert_called_once_with(timeout=_ON.stdin_poll_slice_s)
+    assert proc.wait.call_count == 1
+    assert 0.0 < proc.wait.call_args.kwargs["timeout"] <= _ON.stdin_poll_slice_s
 
 @pytest.mark.parametrize("phase", ["snapshot", "wait"])
 def test_cleanup_timeout_note(phase: str) -> None:
@@ -117,7 +118,8 @@ def test_cleanup_timeout_note(phase: str) -> None:
     cancel.set()
     timeout = subprocess.TimeoutExpired(phase, 1)
     proc.wait.side_effect = timeout if phase == "wait" else None
-    with patch.object(sandbox, "_snapshot", side_effect=timeout if phase == "snapshot" else None), \
+    with patch.object(office_proc, "defer_reap"), \
+         patch.object(sandbox, "_snapshot", side_effect=timeout if phase == "snapshot" else None), \
          patch.object(sandbox, "_leader_exited", return_value=True), patch.object(os, "killpg"), pytest.raises(AttachmentError) as exc:
         sandbox.supervise(proc, _ON, float("inf"), cancel)
     kind = "escalated" if phase == "snapshot" else "failed"
@@ -143,17 +145,16 @@ def test_custom_office_wrapper(tmp_path: Path, name: str, padding: int) -> None:
     wrapper.chmod(0o700)
     assert office._resolve_office_binary(str(wrapper)) == str(target)
 
-_STDIN = 28_027_564
+_STDIN = ((_ON.max_total_attachment_bytes + 2) // 3) * 4 + DEFAULT_FRAME_MAX_BYTES
 
 @pytest.mark.parametrize("size", [_STDIN, _STDIN + 1, 32 << 20])
 def test_stdin_frame_boundary(size: int) -> None:
     sink = BytesIO()
     with patch.dict(os.environ, clear=True), patch.object(process_io, "get_process_start_time"):
         handle = ResidentProcessHandle(Mock(pid=5, stdin=sink))
-    raw = max(_ON.max_image_bytes, _ON.max_document_bytes)
-    assert handle._stdin_max_bytes == ((raw + 2) // 3) * 4 + _ON.stdin_chunk_bytes == _STDIN
+    assert handle._stdin_max_bytes == _STDIN == 60_118_360
     frame = b"x" * size
-    if size == _STDIN:
+    if size <= _STDIN:
         handle.write(frame)
         assert sink.getvalue() == frame
     else:
@@ -170,12 +171,12 @@ def test_stdin_independent_limits(output: int, body: int) -> None:
         handle = ResidentProcessHandle(Mock(pid=5))
     assert handle.frame_max_bytes == output and handle._stdin_max_bytes == _STDIN
 
-@pytest.mark.parametrize("image,document", [(7, 3), (3, 8), (9, 9)])
-def test_stdin_base64_rounding(image: int, document: int) -> None:
-    settings = replace(_ON, max_image_bytes=image, max_document_bytes=document, stdin_chunk_bytes=16)
+@pytest.mark.parametrize("total", [7, 8, 9])
+def test_stdin_base64_rounding(total: int) -> None:
+    settings = replace(_ON, max_total_attachment_bytes=total)
     with patch.dict(os.environ, clear=True), patch.object(process_io, "get_process_start_time"), \
          patch.object(process_io, "settings_from_mapping", return_value=settings):
-        assert ResidentProcessHandle(Mock(pid=5))._stdin_max_bytes == 12 + 16
+        assert ResidentProcessHandle(Mock(pid=5))._stdin_max_bytes == 12 + DEFAULT_FRAME_MAX_BYTES
 
 @pytest.mark.parametrize("env,limits,expected", [
     ("101", {}, 101), ("", {"stdin_max_bytes": 202}, 202), ("101", {"stdin_max_bytes": 202}, 202),

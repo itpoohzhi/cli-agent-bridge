@@ -1,0 +1,217 @@
+"""Cycle 5 regressions for OOXML types, Office cleanup, stdin and PDF inspection."""
+
+import os
+import signal
+import subprocess
+import tracemalloc
+import zlib
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import replace
+from io import BytesIO
+from time import perf_counter
+from unittest.mock import Mock, call, patch
+
+import pytest
+
+from core import office_proc, office_sandbox
+from core.attachment_container import inspect_ooxml_container
+from core.attachment_container_rels import ContentTypeMap, _is_xml_content_type
+from core.attachment_contract import PPTX_MIME, AttachmentError, AttachmentSettings
+from core.attachment_pdf import inspect_pdf_bytes
+from core.stdio_resident import process_io
+from scripts.attachment_probe_support import _rels
+from tests.test_attachment_c2_security import _ON, _TYPES, _deck, _pdf, _rejected, _stream
+from tests.test_attachment_c4_regressions import _URI, _flate_object, _override, _xref_pdf
+
+_OFFICE = "application/vnd.openxmlformats-officedocument."
+_VML = _OFFICE + "vmlDrawing"
+
+
+@pytest.mark.parametrize("suffix", ["dat", "vml"])
+def test_vml_declaration_requires_xml_checks(suffix: str) -> None:
+    name = f"ppt/drawings/drawing1.{suffix}"
+    types = ContentTypeMap()
+    types.scan("Override", {"PartName": "/" + name, "ContentType": _VML})
+    assert types.is_xml(name) and types.has_xml_declaration(name)
+    parts = {_TYPES: _override(name, _VML), name: b"<!DOCTYPE xml><xml/>"}
+    with _rejected():
+        inspect_ooxml_container(_deck(parts), PPTX_MIME, _ON)
+
+
+def test_vml_clickable_link() -> None:
+    name = "ppt/drawings/drawing1.vml"
+    rel = _rels("hyperlink", "https://example.invalid").replace("Target=", 'TargetMode="External" Target=')
+    drawing = b'<xml xmlns:v="urn:schemas-microsoft-com:vml"><v:shape><hlinkClick id="rId1"/></v:shape></xml>'
+    parts = {_TYPES: _override(name, _VML), name: drawing, "ppt/drawings/_rels/drawing1.vml.rels": rel.encode()}
+    assert inspect_ooxml_container(_deck(parts), PPTX_MIME, _ON).has_user_hyperlinks
+
+
+@pytest.mark.parametrize("kind", ["oleObject", "spreadsheetml.sheet", "printerSettings", "presentationml.printerSettings"])
+def test_binary_office_types_are_not_xml(kind: str) -> None:
+    assert not _is_xml_content_type(_OFFICE + kind)
+
+
+def test_office_cleanup_defers_once_at_deadline() -> None:
+    proc, clock = Mock(pid=5), Mock(spec=["monotonic"])
+    grace = _ON.stdin_kill_grace_s
+    clock.monotonic.return_value = 0.0
+
+    def signal_group(pid: int, sig: signal.Signals) -> None:
+        # Model a leader that consumes the entire TERM window before KILL.
+        if sig == signal.SIGTERM:
+            clock.monotonic.return_value += grace / 2
+
+    def wait(timeout: float | None = None) -> int:
+        if timeout is None:
+            return 0
+        clock.monotonic.return_value += timeout
+        raise subprocess.TimeoutExpired("soffice", timeout)
+
+    proc.wait.side_effect = wait
+    with (
+        patch.object(office_sandbox, "time", clock),
+        patch.object(office_proc, "time", clock),
+        patch.object(office_sandbox, "_leader_exited", return_value=False),
+        patch.object(os, "killpg", side_effect=signal_group),
+        patch.object(office_proc.threading, "Thread") as thread,
+        patch.object(office_proc, "defer_reap", wraps=office_proc.defer_reap) as handoff,
+    ):
+        with pytest.raises(AttachmentError) as error:
+            office_sandbox._stop_group(proc, _ON, None)
+        assert error.value.detail == "office_cleanup_failed:phase=wait:error=TimeoutExpired"
+        assert clock.monotonic.return_value == grace
+        proc.wait.assert_called_once_with(timeout=grace / 2)
+        handoff.assert_called_once_with(proc)
+        thread.assert_called_once()
+        thread.return_value.start.assert_called_once_with()
+        job = thread.call_args.kwargs
+        job["target"](*job["args"])
+        assert proc.wait.call_args_list == [call(timeout=grace / 2), call()]
+
+
+@pytest.mark.parametrize("command,expected", [
+    (b"'/path with spaces/soffice' \"$@\"", b"/path with spaces/soffice"),
+    (b'exec /opt/bin/soffice "$@"', b"/opt/bin/soffice"),
+    (b'/path with space "$@"', None),
+    (b'exec "/opt/$VAR/soffice" "$@"', None),
+])
+def test_wrapper_literal_path(command: bytes, expected: bytes | None) -> None:
+    assert office_proc.wrapper_target(BytesIO(b"#!/bin/sh\n" + command + b"\n")) == expected
+
+
+def test_wrapper_unterminated_shebang() -> None:
+    # The old bounded readline split a single line into a shebang and a command.
+    script = b"#!/bin/sh".ljust(64) + b'exec /opt/bin/soffice "$@"\n'
+    assert office_proc.wrapper_target(BytesIO(script)) is None
+
+
+def _stdin_budget(settings: AttachmentSettings, **env: str) -> int:
+    with (
+        patch.dict(os.environ, env, clear=True),
+        patch.object(process_io, "get_process_start_time"),
+        patch.object(process_io, "settings_from_mapping", return_value=settings),
+    ):
+        return process_io.ResidentProcessHandle(Mock(pid=5))._stdin_max_bytes
+
+
+def test_stdin_budget_independent_of_chunk_body_and_output() -> None:
+    budget = _stdin_budget(_ON)
+    assert _stdin_budget(replace(_ON, stdin_chunk_bytes=17)) == budget
+    assert _stdin_budget(replace(_ON, max_body_bytes=128 << 20)) == budget
+    assert _stdin_budget(_ON, BRIDGE_STDIO_MAX_TURN_OUTPUT_BYTES="8192") == budget
+    assert _stdin_budget(replace(_ON, max_total_attachment_bytes=0)) == process_io.DEFAULT_FRAME_MAX_BYTES == 4_194_304
+
+
+def test_stdin_override_bypasses_settings() -> None:
+    with (
+        patch.dict(os.environ, BRIDGE_STDIO_STDIN_MAX_BYTES="12345", clear=True),
+        patch.object(process_io, "get_process_start_time"),
+        patch.object(process_io, "settings_from_mapping") as settings,
+    ):
+        assert process_io.ResidentProcessHandle(Mock(pid=5))._stdin_max_bytes == 12345
+        settings.assert_not_called()
+
+
+@pytest.mark.parametrize("literal", [True, False], ids=["literal", "stream"])
+@pytest.mark.parametrize("token,count", [(b"1%", 100_000), (b"startxref%", 20_000), (b"endstream%", 20_000)])
+def test_pdf_comment_scan(literal: bool, token: bytes, count: int) -> None:
+    payload = token * count
+    data = _pdf(b"(" + payload + b")") if literal else _stream(payload)
+    start = perf_counter()
+    info = inspect_pdf_bytes(data, _ON)
+    assert perf_counter() - start < 0.5
+    assert info.page_count == 1
+
+
+def test_pdf_comment_cannot_hide_object_header() -> None:
+    with _rejected():
+        inspect_pdf_bytes(_stream(b"9 %\n0 obj"), _ON)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["table", "stream"])
+def test_linearized_pdf_startxref(stream: bool) -> None:
+    header = b"%PDF-1.5\n1 0 obj << /Linearized 1 /N 1 >> endobj\n"
+    offset = header.index(b"1 0 obj")
+    section = b"xref\n1 1\n%010d 00000 n \ntrailer << /Size 4 /Prev 0000000000 >>\n" % offset
+    if stream:
+        attrs = b"/Type /XRef /Size 4 /Index [1 1] /W [1 1 1] /Prev 0000000000"
+        section = _flate_object(3, attrs, bytes([1, offset, 0]))
+    first = header + section + b"startxref\n0\n%%EOF\n"
+    page = b"2 0 obj << /Type /Page >> endobj\n"
+    main = b"xref\n2 1\n%010d 00000 n \ntrailer << /Size 4 >>\n" % len(first)
+    # Keep offsets stable when linking the first-page section to the main table.
+    body = first.replace(b"/Prev 0000000000", b"/Prev %010d" % (len(first) + len(page))) + page + main
+    final = b"startxref\n%d\n%%%%EOF" % len(header)
+    assert inspect_pdf_bytes(body + final, _ON).page_count == 1
+    with _rejected():
+        inspect_pdf_bytes(body + b"startxref\n0\n%%EOF", _ON)
+    with _rejected():
+        inspect_pdf_bytes(body.replace(b"startxref\n0", b"startxref\n1") + final, _ON)
+
+
+def test_hybrid_pdf_empty_xref_subsection() -> None:
+    prefix, footer = _xref_pdf(False).rsplit(b"startxref\n", 1)
+    offset = int(footer.splitlines()[0])
+    table = b"xref\n0 0\ntrailer << /Size 6 /Root 1 0 R /XRefStm %d >>\n"
+    final = b"startxref\n%d\n%%%%EOF" % len(prefix)
+    assert inspect_pdf_bytes(prefix + table % offset + final, _ON).page_count == 1
+    with _rejected():
+        inspect_pdf_bytes(prefix + table % (offset + 1) + final, _ON)
+
+
+@contextmanager
+def _peak_below(limit: int) -> Iterator[None]:
+    tracing = tracemalloc.is_tracing()
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        baseline = tracemalloc.get_traced_memory()[0]
+        yield
+        assert tracemalloc.get_traced_memory()[1] - baseline < limit
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+
+
+def test_pdf_xref_rejects_bad_offset_before_inflating_entire_stream() -> None:
+    size = _ON.max_pdf_objstm_bytes - 1
+    attrs = b"/Type /XRef /Size %d /W [0 1 0] /Filter /FlateDecode" % size
+    data = _stream(zlib.compress(bytes(size)), attrs)
+    with _peak_below(2_000_000), pytest.raises(AttachmentError, match="вне границ объекта") as error:
+        inspect_pdf_bytes(data, _ON)
+    assert error.value.code == "attachment_invalid_structure"
+
+
+@pytest.mark.parametrize("width", [20, 20_000])
+def test_pdf_dictionary_bounded_memory(width: int) -> None:
+    keys = b"".join(b"/k%d [] " % i for i in range(width))
+    data = _pdf(b"<< " + keys + b">>")
+    with _peak_below(64 * 1024):
+        assert inspect_pdf_bytes(data, _ON).page_count == 1
+
+
+def test_pdf_uri_requires_clickable_context() -> None:
+    assert inspect_pdf_bytes(_pdf(b"<< /A " + _URI + b" >>"), _ON).has_user_hyperlinks
+    with _rejected():
+        inspect_pdf_bytes(_pdf(b"<< /Unknown " + _URI + b" >>"), _ON)

@@ -135,9 +135,8 @@ def test_pdf_object_stream_rejects_duplicate_flate() -> None:
 
 @pytest.mark.parametrize("section,message", [
     ("", "Нет подразделов xref"),
-    ("0 0\n", "Некорректный диапазон xref"),
     (f"{sys.maxsize} 1\n0000000000 65535 f \n", "Некорректный диапазон xref"),
-], ids=["missing", "zero-count", "overflow"])
+], ids=["missing", "overflow"])
 def test_pdf_xref_requires_valid_subsection(section: str, message: str) -> None:
     pdf = (b"%PDF-1.5\n1 0 obj << /Type /Page >>\nendobj\nxref\n"
            + section.encode() + b"trailer << /Size 2 >>\n%%EOF")
