@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import urllib.parse
 from collections.abc import Mapping
@@ -11,19 +12,60 @@ from pathlib import Path
 LEGACY_EGRESS_PORTS: frozenset[int] = frozenset(
     {10820, 10821, 10827, 10828, 10829, 10830, 10831}
 )
+_SINGLE_SLASH_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:/([^/]|$)")
+_AUTHORITY_SPLIT_RE = re.compile(r"[/?#]")
+
+
+def parse_proxy_url(url: str) -> tuple[str, int | None]:
+    """Validate and canonicalize a proxy URL, returning ``(canonical_url, port)``."""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise RuntimeError("Invalid proxy URL")
+    candidate = url.strip(" ")
+    if not candidate:
+        return "", None
+    if any(ch.isspace() for ch in candidate):
+        raise RuntimeError("Invalid proxy URL")
+    if _SINGLE_SLASH_SCHEME_RE.match(candidate):
+        raise RuntimeError("Invalid proxy URL")
+    if candidate.startswith("//"):
+        candidate = "http:" + candidate
+    elif "://" not in candidate:
+        candidate = "http://" + candidate
+    scheme_raw, rest = candidate.split("://", 1)
+    scheme = scheme_raw.lower()
+    if scheme not in {"http", "https"}:
+        raise RuntimeError("Invalid proxy URL")
+    split_match = _AUTHORITY_SPLIT_RE.search(rest)
+    if split_match is not None:
+        authority, suffix = rest[: split_match.start()], rest[split_match.start() :]
+    else:
+        authority, suffix = rest, ""
+    userinfo, sep, hostport = authority.rpartition("@")
+    hostport = urllib.parse.unquote(hostport)
+    if any(
+        ch in "/?#@\\" or ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F
+        for ch in hostport
+    ):
+        raise RuntimeError("Invalid proxy URL")
+    canonical_candidate = f"{scheme}://{userinfo}{sep}{hostport}{suffix}"
+    try:
+        parsed = urllib.parse.urlsplit(canonical_candidate)
+        port = parsed.port
+    except ValueError:
+        raise RuntimeError("Invalid proxy URL") from None
+    if not parsed.netloc or not parsed.hostname:
+        raise RuntimeError("Invalid proxy URL")
+    return (
+        urllib.parse.urlunsplit(
+            (scheme, parsed.netloc, parsed.path, parsed.query, parsed.fragment)
+        ),
+        port,
+    )
 
 
 def url_port_is_legacy(url: str) -> bool:
     """Return True if URL explicitly targets a legacy leased proxy port."""
-    candidate = url.strip()
-    if not candidate:
-        return False
-    if "://" not in candidate and not candidate.startswith("//"):
-        candidate = "http://" + candidate
-    try:
-        port = urllib.parse.urlparse(candidate).port
-    except ValueError as exc:
-        raise RuntimeError("Invalid proxy URL") from exc
+    _, port = parse_proxy_url(url)
     return port is not None and port in LEGACY_EGRESS_PORTS
 
 
@@ -70,9 +112,10 @@ def resolve_live_proxy(
     """Resolve Docker proxy URL without legacy :10820 fallback."""
     if not use_proxy:
         return ""
-    explicit = eff_env.get("AGY_LIVE_PROXY", "").strip()
-    if explicit:
-        if url_port_is_legacy(explicit):
+    explicit = eff_env.get("AGY_LIVE_PROXY", "")
+    canonical, port = parse_proxy_url(explicit)
+    if canonical:
+        if port is not None and port in LEGACY_EGRESS_PORTS:
             raise RuntimeError("AGY_LIVE_PROXY uses a legacy leased port")
-        return explicit
+        return canonical
     return f"http://host.docker.internal:{resolve_egress_front_port(eff_env, home)}"

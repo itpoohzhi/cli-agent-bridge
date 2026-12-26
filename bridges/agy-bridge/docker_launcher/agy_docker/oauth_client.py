@@ -12,7 +12,12 @@ from pathlib import Path
 from typing import Any
 
 from .contracts import _real_home
-from .egress import LEGACY_EGRESS_PORTS, resolve_egress_front_port, url_port_is_legacy
+from .egress import (
+    LEGACY_EGRESS_PORTS,
+    parse_proxy_url,
+    resolve_egress_front_port,
+    url_port_is_legacy as url_port_is_legacy,
+)
 
 
 def _pairs(value: Any) -> Iterator[tuple[str, str]]:
@@ -78,10 +83,12 @@ def oauth_opener(url: str) -> urllib.request.OpenerDirector:
         return urllib.request.build_opener(urllib.request.ProxyHandler({}))
     proxy = ""
     for name in ("HTTPS_PROXY", "HTTP_PROXY"):
-        value = os.environ.get(name, "").strip()
-        if value and not url_port_is_legacy(value):
-            proxy = value
-            break
+        value = os.environ.get(name, "")
+        canonical, port_val = parse_proxy_url(value)
+        if not canonical or (port_val is not None and port_val in LEGACY_EGRESS_PORTS):
+            continue
+        proxy = canonical
+        break
     if not proxy:
         port = os.environ.get("AGY_PROXY_PORT", "").strip()
         if port and port.isascii() and port.isdecimal():
