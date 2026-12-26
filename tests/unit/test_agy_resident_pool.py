@@ -58,7 +58,6 @@ class _FakeTransport:
     def alive(self) -> bool: return self._alive
     def write_frame(self, frame: bytes) -> None: self.frames.append(frame)
     def close(self) -> None: pass
-
     def terminate_group(self, timeout_s: float) -> None:
         _ = timeout_s
         self.terminated, self._alive = True, False
@@ -87,7 +86,6 @@ class _StubRuntime:
     def begin_drain(self) -> tuple[int, int]:
         self.drained += 1
         return self.drained, 0
-
     def active_count(self) -> int: return 0
     def shutdown(self) -> None: self.shutdowns += 1
 
@@ -120,8 +118,7 @@ def _ok_lines(marker: str, cid: str = "priv-cid-1", num_turns: int = 1) -> list[
 
 
 def test_clm01_caller_reachability_and_zero_dup_driver() -> None:
-    assert ADAPTER_KINDS["agy"] is AgyBackendAdapter
-    assert HARD_FRAME_CLAMP_BYTES == 98304
+    assert ADAPTER_KINDS["agy"] is AgyBackendAdapter and HARD_FRAME_CLAMP_BYTES == 98304
     src = Path("adapters/stdio_drivers/agy_stream_driver.py").read_text(encoding="utf-8")
     assert "AgyStreamJsonDriver" in src and "def _decode_step(" not in src
 
@@ -147,6 +144,7 @@ def test_clm02_flag_matrix_2x2_and_on_off_toggles(tmp_path: Path, monkeypatch: p
     ))
     adapter2 = AgyBackendAdapter(namespace_dir=ns2, env=mut_env, runtime=cast(AgyRuntime, cast(object, _stub_runtime(ns2))))
     adapter2.attach_resident_pool(pool)
+    monkeypatch.setattr("adapters.agy_adapter.agy_resume_enabled", lambda: False)
     assert adapter2.uses_resident_identity is True
     for _ in range(100):
         mut_env[AGY_RESIDENT_POOL_ENABLED] = "true"
@@ -287,7 +285,7 @@ def test_clm05_l2_subprocess_grandchild_reap_and_sliding_idle() -> None:
     assert not tr_hang.alive()
 
 
-def test_clm06_atomic_host_memory_reservation() -> None:
+def test_clm06_atomic_host_memory_reservation(tmp_path: Path) -> None:
     pol = PoolPolicy(max_slots=20, max_rss_mb=512, min_free_mem_pct=20)
     b30 = compute_host_budget(pol, total_mb=65536, free_pct=30, live_slots=6)
     assert b30.max_total_resident_mb == 3276 and b30.reserved_mb == 3072 and b30.can_admit is False
@@ -295,3 +293,7 @@ def test_clm06_atomic_host_memory_reservation() -> None:
     assert b20.max_total_resident_mb == 0 and b20.can_admit is False
     assert compute_host_budget(pol, total_mb=65536, free_pct=76, live_slots=19).can_admit is True
     assert compute_host_budget(pol, total_mb=65536, free_pct=76, live_slots=20).can_admit is False
+    low_pool = ResidentAgyPool("fake", ResidentHomeStore(tmp_path / "low"), policy=pol, deps=PoolDeps(
+        transport_factory=lambda a, e, c: _FakeTransport(_ok_lines("x")), source_home=_seed_auth_home(tmp_path), free_mem_fn=lambda: 18, total_mem_fn=lambda: 65536,
+    ))
+    assert low_pool.execute_if_eligible(_ctx("p"), None) is None
