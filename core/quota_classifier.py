@@ -9,14 +9,19 @@ import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+# Без произвольного порога длины (заменяет {0,40}): однострочная именная группа
+# наблюдаемых сообщений `hit your [<modifiers>] limit` без пересечения границ предложений.
+# Исключение `limit`/`hit your` внутри модификаторов предотвращает квадратичный откат:
+# на 64 KiB (body_max_bytes) adversarial-входе поиск линеен (<3 мс).
 _BODY_DEFAULT = (
     r"quota|usage[_ ]?limit|insufficient_quota|billing",
-    r"\b\d+-hour\s+limit\b|\bweekly\s+limit\b|\bhit\s+your\s+[^\n]{0,40}\blimit\b",
+    r"\b\d+-hour\s+limit\b|\bweekly\s+limit\b"
+    r"|\bhit[ \t]+your[ \t]+(?:(?!(?:limit\b|hit[ \t]+your\b))[A-Za-z0-9_-]+[ \t]+)*limit\b",
 )
 _RESET_DEFAULT = (
     r"\bresets?\s+in\s+(?P<duration>(?:\d+(?:\.\d+)?\s*[dhms]\s*)+)",
@@ -148,20 +153,44 @@ def _parse_clock_hm(groups: Mapping[str, str | None]) -> tuple[int, int, str] | 
     return (hour_raw % 12) + (12 if ampm.lower() == "pm" else 0), minute, tz_name
 
 
+def _valid_clock_timestamps(day: date, hour: int, minute: int, tz: ZoneInfo) -> list[float]:
+    """Возвращает реальные UTC-timestamp для локального времени (fold 0 и 1, с проверкой round-trip)."""
+    timestamps: list[float] = []
+    for fold in (0, 1):
+        cand = datetime(day.year, day.month, day.day, hour, minute, tzinfo=tz, fold=fold)
+        utc_dt = cand.astimezone(timezone.utc)
+        roundtrip = utc_dt.astimezone(tz)
+        if roundtrip.replace(tzinfo=None) != cand.replace(tzinfo=None) or roundtrip.fold != fold:
+            continue
+        ts = utc_dt.timestamp()
+        if ts not in timestamps:
+            timestamps.append(ts)
+    return sorted(timestamps)
+
+
 def _clock_reset_seconds(groups: Mapping[str, str | None], now_s: float) -> float | None:
+    """Ближайший будущий timestamp на текущей дате (fold 0/1), иначе на +1 дне.
+
+    Несуществующее локальное время (весенний пропуск DST) не проходит round-trip и
+    пропускается; если ни текущая дата, ни +1 день не дают валидного будущего кандидата,
+    возвращается None (явный fallback к rules.cooldown_default_s).
+    """
     parsed = _parse_clock_hm(groups)
     if parsed is None:
         return None
     hour, minute, tz_name = parsed
     try:
-        now_dt = datetime.fromtimestamp(now_s, tz=ZoneInfo(tz_name))
-        target = now_dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if target <= now_dt or target.timestamp() <= now_s:
-            target += timedelta(days=1)
-        delta = target.timestamp() - now_s
+        tz = ZoneInfo(tz_name)
+        base_date = datetime.fromtimestamp(now_s, tz=tz).date()
+        for day_offset in (0, 1):
+            candidates = _valid_clock_timestamps(base_date + timedelta(days=day_offset), hour, minute, tz)
+            future = [ts for ts in candidates if ts > now_s]
+            if future:
+                delta = min(future) - now_s
+                return delta if math.isfinite(delta) and delta >= 0 else None
     except (ZoneInfoNotFoundError, ValueError, OverflowError):
         return None
-    return delta if math.isfinite(delta) and delta >= 0 else None
+    return None
 
 
 def _body_resets(text: str, rules: QuotaRules, *, now_s: float | None = None) -> list[float]:

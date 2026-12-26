@@ -7,6 +7,7 @@ import importlib
 import importlib.util
 import logging
 import re
+import time
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,9 +17,11 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from core import passthrough_facade
+from core.defaults import BRIDGE_TELEMETRY_MAX_FIELD_LEN
 from core.quota_classifier import QuotaRules, classify_429
 from core.sq_http_boundary import is_sq_boundary_error, sq_request_boundary
 from core.stdio_resident import rate_limit_policy as rl
+from core.stdio_resident.sse_error_bridge import DEFAULT_LOG_MAX_CHARS, SSE_ERROR_LOG_MAX_CHARS_ENV
 from core.transport_settings import TransportControlError
 
 LIVE_CLAUDE_429 = (
@@ -52,13 +55,7 @@ class _FakeHandler:
         self.sent: list[tuple[int, dict[str, dict[str, str]], dict[str, str]]] = []
         self.rejected: list[tuple[int, str, str]] = []
 
-    def _send(
-        self,
-        code: int,
-        payload: dict[str, dict[str, str]],
-        *,
-        extra_headers: dict[str, str],
-    ) -> None:
+    def _send(self, code: int, payload: dict[str, dict[str, str]], *, extra_headers: dict[str, str]) -> None:
         self.sent.append((code, payload, extra_headers))
 
     def _reject(self, code: int, reason: str, message: str) -> None:
@@ -97,32 +94,50 @@ def test_quota_classifier_claude_5h_limit_exact() -> None:
         ("5-hour limit \u00b7 resets 3pm (Europe/Moscow)", "2026-12-26T14:00:00+03:00", 3600.0),
     ],
 )
-def test_quota_classifier_weekly_and_clock_variants(
-    body: str, anchor_iso: str, expected_s: float
-) -> None:
+def test_quota_classifier_weekly_and_clock_variants(body: str, anchor_iso: str, expected_s: float) -> None:
     rules = QuotaRules.from_config({}, env={})
-    anchor = datetime.fromisoformat(anchor_iso).timestamp()
-    result = classify_429({}, body.encode("utf-8"), rules, now_s=anchor)
-    assert result.is_quota is True
-    assert result.reason == "quota"
-    assert result.reset_s == pytest.approx(expected_s)
+    result = classify_429({}, body.encode("utf-8"), rules, now_s=datetime.fromisoformat(anchor_iso).timestamp())
+    assert (result.is_quota, result.reason) == (True, "quota") and result.reset_s == pytest.approx(expected_s)
 
 
 @pytest.mark.parametrize(
-    ("anchor_iso", "expected_s"),
+    ("anchor_iso", "body", "expected_s"),
     [
-        ("2026-12-26T15:10:00+03:00", 86400.0),
-        ("2026-12-26T16:00:00+03:00", 83400.0),
+        ("2026-11-01T05:45:00Z", "5-hour limit \u00b7 resets 1:30am (America/New_York)", 2700.0),
+        ("2026-11-01T05:15:00Z", "5-hour limit \u00b7 resets 1:30am (America/New_York)", 900.0),
+        ("2026-11-01T06:30:00Z", "5-hour limit \u00b7 resets 1:30am (America/New_York)", 86400.0),
+        ("2026-03-08T06:00:00Z", "5-hour limit \u00b7 resets 2:30am (America/New_York)", 88200.0),
+        ("2026-03-08T04:00:00Z", "5-hour limit \u00b7 resets 2:30am (America/New_York)", 3600.0),
+        ("2026-03-08T08:00:00Z", "5-hour limit \u00b7 resets 2:30am (America/New_York)", 81000.0),
     ],
 )
-def test_quota_classifier_clock_reset_rollover_next_day(
-    anchor_iso: str, expected_s: float
-) -> None:
+def test_quota_classifier_dst_fold_and_gap(anchor_iso: str, body: str, expected_s: float) -> None:
     rules = QuotaRules.from_config({}, env={})
     anchor = datetime.fromisoformat(anchor_iso).timestamp()
-    result = classify_429({}, LIVE_CLAUDE_429.encode("utf-8"), rules, now_s=anchor)
-    assert result.is_quota is True
-    assert result.reset_s == pytest.approx(expected_s)
+    result = classify_429({}, body.encode("utf-8"), rules, now_s=anchor)
+    assert (result.is_quota, result.reason) == (True, "quota") and result.reset_s == pytest.approx(expected_s)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_quota"),
+    [
+        ("You've hit your extended enterprise weekly organization usage limit", True),
+        ("You've hit your limit.", True),
+        ("You've hit your target. Please check rate limit", False),
+        ("You've hit your target\nrate limit", False),
+        ("hit your " * 7200, False),
+    ],
+)
+def test_quota_classifier_hit_your_grammar_bounds(body: str, expected_quota: bool) -> None:
+    t0 = time.perf_counter()
+    result = classify_429({}, body.encode("utf-8"), QuotaRules.from_config({}, env={}), now_s=ANCHOR_MSK)
+    assert result.is_quota is expected_quota and (time.perf_counter() - t0) < 0.5
+
+
+@pytest.mark.parametrize(("anchor_iso", "expected_s"), [("2026-12-26T15:10:00+03:00", 86400.0), ("2026-12-26T16:00:00+03:00", 83400.0)])
+def test_quota_classifier_clock_reset_rollover_next_day(anchor_iso: str, expected_s: float) -> None:
+    result = classify_429({}, LIVE_CLAUDE_429.encode("utf-8"), QuotaRules.from_config({}, env={}), now_s=datetime.fromisoformat(anchor_iso).timestamp())
+    assert result.is_quota is True and result.reset_s == pytest.approx(expected_s)
 
 
 def test_quota_classifier_clock_reset_clamped_to_max() -> None:
@@ -217,8 +232,50 @@ def _assert_redacted_value_error_log(line: str, secret: str) -> None:
     expected = ("req_id=req_test_12345", "model=claude-opus-5-6", "exc_type=ValueError", "location=test_claude_quota_and_error_masking.py:")
     assert secret not in line and all(part in line for part in expected)
     match = re.search(r"msg=(.*)$", line)
-    assert match is not None and len(match.group(1)) <= 160
+    assert match is not None and len(match.group(1)) <= DEFAULT_LOG_MAX_CHARS == BRIDGE_TELEMETRY_MAX_FIELD_LEN
     assert "bad phase state" in match.group(1) and "***" in match.group(1)
+
+
+@pytest.mark.parametrize(("env_val", "raw", "expected_tail"), [
+    (None, ("ab " * 60)[:DEFAULT_LOG_MAX_CHARS], ("ab " * 60)[:DEFAULT_LOG_MAX_CHARS]),
+    ("0", ("ab " * 60)[:DEFAULT_LOG_MAX_CHARS + 5], ("ab " * 60)[:DEFAULT_LOG_MAX_CHARS]),
+    (None, "x " * 79 + " Bearer sk-edge123456789012345678901234", "x " * 79 + " *"),
+    ("20", "x " * 9 + "Bearer sk-edge123456789012345678901234", "x " * 9 + "**"),
+])
+def test_error_boundary_log_ssot_and_redaction_order(
+    monkeypatch: pytest.MonkeyPatch, env_val: str | None, raw: str, expected_tail: str
+) -> None:
+    monkeypatch.delenv(SSE_ERROR_LOG_MAX_CHARS_ENV, raising=False)
+    if env_val is not None:
+        monkeypatch.setenv(SSE_ERROR_LOG_MAX_CHARS_ENV, env_val)
+    handler, host = _FakeHandler(), _FakeHost()
+    _load_http_error_boundary().handle_post_exception(handler, host, ValueError(raw))
+    match = re.search(r"msg=(.*)$", host.logs[0])
+    assert match is not None and match.group(1) == expected_tail
+    assert "sk-edge" not in host.logs[0] and "Bearer" not in host.logs[0]
+
+
+@pytest.mark.parametrize("sink_fail", ["host_pre", "host_headers", "host_sq", "logger_pre"])
+def test_error_boundary_log_sink_oserror_best_effort(
+    monkeypatch: pytest.MonkeyPatch, sink_fail: str
+) -> None:
+    mod = _load_http_error_boundary()
+    handler, host = _FakeHandler(headers_sent=(sink_fail == "host_headers")), _FakeHost()
+    if sink_fail == "host_sq":
+        sq_request_boundary(handler).commit(sse_started=True)
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+    if sink_fail == "logger_pre":
+        monkeypatch.setattr(mod._LOG, "error", _boom)
+    else:
+        monkeypatch.setattr(host, "_log", _boom)
+    mod.handle_post_exception(handler, host, ValueError("orig_secret_boom"))
+    assert handler.close_connection is True and handler.sent == []
+    if sink_fail in ("host_headers", "host_sq"):
+        assert handler.rejected == []
+    else:
+        assert handler.rejected == [(500, "internal_error", "internal server error")]
+        assert (len(host.logs) == 1) if sink_fail == "logger_pre" else True
 
 
 def test_error_boundary_internal_value_error_500_and_redacted_log(

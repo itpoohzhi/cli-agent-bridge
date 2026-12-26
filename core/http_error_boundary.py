@@ -2,24 +2,36 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import traceback
 from collections.abc import Mapping
-from typing import Any, Final
+from typing import Any
 
 from core.log_redaction import redact_log_text
 from core.request_id import current_request_id
+from core.runtime_env import positive_int
 from core.sq_http_boundary import (
     SQRequestBoundaryState,
     handle_sq_http_error,
     is_sq_boundary_error,
     sq_request_boundary,
 )
+from core.stdio_resident.sse_error_bridge import (
+    DEFAULT_LOG_MAX_CHARS,
+    SSE_ERROR_LOG_MAX_CHARS_ENV,
+)
 from core.transport_settings import TransportControlError
 
 _LOG = logging.getLogger(__name__)
-_MAX_ERROR_LOG_CHARS: Final[int] = 160
+
+
+def _error_log_max_chars() -> int:
+    # SSOT бюджета логов ошибок: core/stdio_resident/sse_error_bridge.py
+    # (DEFAULT_LOG_MAX_CHARS=160, env BRIDGE_SSE_ERROR_LOG_MAX_CHARS; совпадает с
+    # core/defaults.py:BRIDGE_TELEMETRY_MAX_FIELD_LEN=160).
+    return positive_int(os.environ, SSE_ERROR_LOG_MAX_CHARS_ENV, DEFAULT_LOG_MAX_CHARS)
 
 
 def _clean_single_line(raw: object) -> str:
@@ -50,18 +62,24 @@ def _request_context(handler: Any) -> tuple[str, str]:
 
 
 def _log_internal_value_error(handler: Any, host: Any, exc: ValueError) -> None:
-    req_id, model = _request_context(handler)
-    location = _error_location(exc)
-    # Редактирование секретов выполняется строго до усечения.
-    msg = _clean_single_line(redact_log_text(str(exc)))[:_MAX_ERROR_LOG_CHARS]
-    line = (
-        f"http_post_internal_value_error req_id={req_id} model={model} "
-        f"exc_type={type(exc).__name__} location={location} msg={msg}"
-    )
-    _LOG.error("%s", line)
-    log_fn: object = getattr(host, "_log", None)
-    if callable(log_fn):
-        log_fn(line)
+    """Best-effort диагностический лог: сбой любого sink не должен срывать HTTP-границу."""
+    try:
+        req_id, model = _request_context(handler)
+        location = _error_location(exc)
+        # Редактирование секретов выполняется строго до усечения.
+        msg = _clean_single_line(redact_log_text(str(exc)))[: _error_log_max_chars()]
+        line = (
+            f"http_post_internal_value_error req_id={req_id} model={model} "
+            f"exc_type={type(exc).__name__} location={location} msg={msg}"
+        )
+    except Exception:
+        return
+    with contextlib.suppress(Exception):
+        _LOG.error("%s", line)
+    with contextlib.suppress(Exception):
+        log_fn: object = getattr(host, "_log", None)
+        if callable(log_fn):
+            log_fn(line)
 
 
 def handle_post_exception(handler: Any, host: Any, exc: Exception) -> None:
@@ -74,13 +92,13 @@ def handle_post_exception(handler: Any, host: Any, exc: Exception) -> None:
         return
     if not isinstance(exc, ValueError):
         raise exc
-    _log_internal_value_error(handler, host, exc)
+    handler.close_connection = True
     state = sq_request_boundary(handler)
     already_sent = (
         bool(getattr(handler, "_headers_already_sent", False))
         or state.phase is not SQRequestBoundaryState.NOT_STARTED
     )
-    handler.close_connection = True
+    _log_internal_value_error(handler, host, exc)
     if already_sent:
         return
     state.commit()
@@ -88,4 +106,5 @@ def handle_post_exception(handler: Any, host: Any, exc: Exception) -> None:
     try:
         handler._reject(500, "internal_error", "internal server error")
     except OSError:
-        _LOG.debug("http_error_boundary_write_failed")
+        with contextlib.suppress(Exception):
+            _LOG.debug("http_error_boundary_write_failed")

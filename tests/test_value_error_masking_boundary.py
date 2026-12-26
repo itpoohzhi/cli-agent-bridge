@@ -24,6 +24,7 @@ from core.route_cb import RouteCB
 from core.routing_contract import routes_catalog_hash
 from core.sq_composition import SlidingQuarantineRuntime
 from core.sq_config_adapter import SlidingQuarantineConfigAdapter
+from core.stdio_resident.sse_error_bridge import DEFAULT_LOG_MAX_CHARS
 
 MODEL = "ve-boundary-model"
 BACKENDS = ("ve-a", "ve-b")
@@ -227,7 +228,7 @@ def test_socket_internal_value_error_is_500_without_leaking_text(gateway: Gatewa
 
 def _assert_secret_absent(raw: bytes, line: str, caplog_text: str, forbidden: tuple[str, ...]) -> None:
     match = re.search(r"msg=(.*)$", line)
-    assert match is not None and len(match.group(1)) <= 160
+    assert match is not None and len(match.group(1)) <= DEFAULT_LOG_MAX_CHARS
     assert all(
         token.encode() not in raw and token not in line and token not in caplog_text
         for token in forbidden
@@ -273,6 +274,29 @@ def test_socket_internal_value_error_after_sse_headers_no_second_status(gateway:
     assert b"invalid transport controls" not in wire.raw
     assert b"internal server error" not in wire.raw
     assert len(_error_logs(gateway.logs)) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_socket_host_log_oserror_keeps_http_contract(
+    gateway: Gateway, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    raised: list[bool] = []
+
+    def _broken_log(line: str) -> None:
+        if "http_post_internal_value_error" in line:
+            raised.append(True)
+            raise OSError("log disk full")
+
+    monkeypatch.setattr(importlib.import_module("server"), "_log", _broken_log)
+    script = _sse_then_raise("boom after sse") if stream else _raise_script(ValueError("orig_boom"))
+    for upstream in gateway.upstreams.values():
+        upstream.script = script
+    wire = gateway.post(stream=stream)
+    assert raised == [True]
+    assert (wire.status, wire.status_lines) == ((200, 1) if stream else (500, 1)), wire.raw
+    assert all(bad not in wire.raw for bad in (b"orig_boom", b"log disk full"))
+    if not stream:
+        assert b"internal server error" in wire.raw
 
 
 def test_non_value_error_not_swallowed() -> None:
