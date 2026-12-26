@@ -73,7 +73,7 @@ def test_office_cleanup_defers_once_at_deadline(reaper_thread: Mock) -> None:
         with pytest.raises(AttachmentError) as error:
             office_sandbox._stop_group(proc, _ON, None)
         assert error.value.detail == "office_cleanup_failed:phase=wait:error=TimeoutExpired"
-        assert clock.monotonic() == grace and proc.wait.call_count == 1
+        assert (clock.monotonic(), proc.wait.call_count) == (grace, 1)
         handoff.assert_called_once_with(proc)
         assert reaper_thread.call_count == 1 and reaper_thread.return_value.start.call_args_list == [call()]
         assert office_proc._deferred == [proc]
@@ -103,19 +103,19 @@ def test_office_reaper_skips_reaped_pid(reaper_thread: Mock) -> None:
         office_proc.defer_reap(Mock(pid=5, returncode=0, **{"poll.return_value": 0}))
         assert not kill.called and not reaper_thread.called
 
-@pytest.mark.parametrize("probe,full", [(False, False), (True, False), (False, True)], ids=["soffice", "probe", "full"])
-def test_office_reaper_refuses_before_spawn(reaper_thread: Mock, probe: bool, full: bool) -> None:
+@pytest.mark.parametrize("probe,full,result,starts", [(False, False, None, 2), (True, False, True, 2), (False, True, None, 1)],
+                         ids=["soffice", "probe", "full"])
+def test_office_reaper_refuses_before_spawn(reaper_thread: Mock, probe: bool, full: bool, result: bool | None, starts: int) -> None:
     def run() -> bool | None:
         if probe:
             return office_sandbox.verify_sandbox_self_test(_ON, Path("/job"))
         office_converter._run_soffice(_ON, Path("/job"), Event(), float("inf"))
-    start = reaper_thread.return_value.start
     detail = "office_deferred_reaper_queue_full" if full else "office_deferred_reaper_start_failed"
     with patch.dict(os.environ, BRIDGE_OFFICE_REAPER_MAX_PENDING="1"), patch.object(office_converter, "_soffice_argv"), \
          patch("tempfile.NamedTemporaryFile"), patch.object(office_sandbox, "_probe_argv", return_value=["probe"]), \
          patch.object(office_sandbox, "_leader_exited", return_value=True), patch.object(os, "set_blocking"), \
          patch.object(os, "killpg"), patch.object(subprocess, "Popen") as spawn:
-        proc = spawn.return_value
+        proc, start = spawn.return_value, reaper_thread.return_value.start
         if full:
             proc.returncode = proc.poll.return_value = None
             proc.wait.side_effect = subprocess.TimeoutExpired("soffice", 0)
@@ -128,11 +128,11 @@ def test_office_reaper_refuses_before_spawn(reaper_thread: Mock, probe: bool, fu
         with pytest.raises(AttachmentError) as error:
             run()
         assert (error.value.code, error.value.detail) == ("office_conversion_failed", detail)
-        assert not spawn.called and office_proc._reserved == 0 and start.call_args_list == [call()]
+        assert (spawn.called, office_proc._reserved, start.call_args_list) == (False, 0, [call()])
         proc.poll.return_value = spawn.return_value.returncode = 0
         spawn.return_value.args, spawn.return_value.stdout.read.return_value = ["probe"], office_sandbox._PROBE_OK
-        assert run() is (True if probe else None)
-        assert spawn.call_count == 1 and start.call_count == (1 if full else 2)
+        assert run() is result
+        assert (spawn.call_count, start.call_count) == (1, starts)
         assert not office_proc._deferred and office_proc._reserved == 0
 
 @pytest.mark.parametrize("limit", [1, 2])
@@ -142,7 +142,7 @@ def test_nested_reaper_slots(reaper_thread: Mock, limit: int) -> None:
     def spawn_ps(*args: object, **kwargs: object) -> Mock:
         assert office_proc._reserved == 2
         return ps
-    expected = [ps, office] if limit == 2 else [office]
+    expected = [ps, office][-limit:]
     with patch.dict(os.environ, BRIDGE_OFFICE_REAPER_MAX_PENDING=str(limit)), patch.object(os, "killpg") as kill, \
          patch.object(subprocess, "Popen", side_effect=spawn_ps) as spawn, patch.object(office_sandbox, "read_stdout") as read:
         with office_proc.office_reaper_slot():
@@ -150,11 +150,11 @@ def test_nested_reaper_slots(reaper_thread: Mock, limit: int) -> None:
             full = pytest.raises(RuntimeError, match="^office_deferred_reaper_queue_full$")
             with full if limit == 1 else pytest.raises(subprocess.TimeoutExpired):
                 office_sandbox.run_bounded_command(["/bin/ps"], float("inf"), Event(), _ON.stdin_poll_slice_s)
-            assert spawn.call_count == limit - 1 and office_proc._reserved == 1 and office_proc._deferred == expected[:-1]
+            assert (spawn.call_count, office_proc._reserved, office_proc._deferred) == (limit - 1, 1, expected[:-1])
             with pytest.raises(subprocess.TimeoutExpired):
                 office_proc.reap_leader(office, 0)
             assert office_proc._reserved == 0
-        assert office_proc._reserved == 0 and office_proc._deferred == expected
+        assert (office_proc._reserved, office_proc._deferred) == (0, expected)
         assert all(call(proc.pid, signal.SIGKILL) in kill.call_args_list for proc in expected)
         office_proc._run_reaper()
         assert not office_proc._deferred and office_proc._reaper_thread is None
