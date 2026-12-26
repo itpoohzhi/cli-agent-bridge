@@ -196,12 +196,14 @@ def strip_allowed_trailing_noise(
 
 
 def has_allowed_trailing_suffix(prefix: str, *, allow_bracket_tail: bool = False) -> bool:
-    """Быстрая проверка окончания с разбором в случае неоднозначного `]}`."""
+    """Синтаксически проверяет хвост без разбора JSON, сканируя только окончание.
+
+    После `}` допускаются необязательные `>` и завершающий знак `;`, `"`, `/` или `,`.
+    Окончание `}` с последующей `]` допускается только при `allow_bracket_tail=True`.
+    """
     rest = prefix.rstrip(_WS)
     if not rest:
         return False
-    if rest.endswith("]}"):
-        return parse_object_with_allowed_tail(rest, allow_bracket_tail=allow_bracket_tail).ok
     if allow_bracket_tail and rest.endswith("]"):
         return rest[:-1].rstrip(_WS).endswith("}")
     if rest[-1] in ';",/':

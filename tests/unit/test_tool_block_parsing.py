@@ -33,6 +33,7 @@ from core.tool_block_telemetry import format_malformed_telemetry_suffix  # noqa:
 from core.tool_tail_contract import (  # noqa: E402
     has_allowed_trailing_suffix,
     is_allowed_tail_suffix,
+    parse_object_with_allowed_tail,
     strip_allowed_trailing_noise,
 )
 from core.tool_turn_settle_policy import (  # noqa: E402
@@ -119,17 +120,20 @@ def test_loads_tolerant_json_order_and_errors() -> None:
 _CALL = '{"name":"read","arguments":{"path":"x"}}'
 
 
-@pytest.mark.parametrize("tail,kind", [("]", "trailing_bracket"), ("]}", "trailing_bracket_brace")])
+@pytest.mark.parametrize("tail,kind,default_suffix_allowed", [
+    ("]", "trailing_bracket", False),
+    ("]}", "trailing_bracket_brace", True),
+])
 def test_exact_bracket_tail_requires_repair_and_resilience(
-    tail: str, kind: str, monkeypatch: pytest.MonkeyPatch,
+    tail: str, kind: str, default_suffix_allowed: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     suffix = " \t" + tail + "\r\n"
     raw = _CALL + suffix
     assert is_allowed_tail_suffix(suffix) == (False, "disallowed_tail")
     assert is_allowed_tail_suffix(suffix, allow_bracket_tail=False) == (False, "disallowed_tail")
     assert is_allowed_tail_suffix(suffix, allow_bracket_tail=True) == (True, kind)
-    assert not has_allowed_trailing_suffix(raw)
-    assert not has_allowed_trailing_suffix(raw, allow_bracket_tail=False)
+    assert has_allowed_trailing_suffix(raw) is default_suffix_allowed
+    assert has_allowed_trailing_suffix(raw, allow_bracket_tail=False) is default_suffix_allowed
     assert has_allowed_trailing_suffix(raw, allow_bracket_tail=True)
     assert strip_allowed_trailing_noise(raw) is None
     assert strip_allowed_trailing_noise(raw, allow_bracket_tail=False) is None
@@ -142,6 +146,25 @@ def test_exact_bracket_tail_requires_repair_and_resilience(
     monkeypatch.setenv("BRIDGE_TOOL_RESILIENCE_MODE", "off")
     with pytest.raises(ValueError):
         loads_tolerant_json(raw, json_repair_enabled=True)
+
+
+@pytest.mark.parametrize("raw", [
+    '{"name":"read","arguments":{"paths":["a"]}',
+    'text {"a":[1]}',
+    _CALL + "]}",
+    '{"items":[{}]}',
+])
+def test_bracket_brace_ending_matches_base_suffix_precheck(raw: str) -> None:
+    assert has_allowed_trailing_suffix(raw)
+    assert has_allowed_trailing_suffix(raw, allow_bracket_tail=False)
+
+
+def test_bracket_brace_tail_is_rejected_by_default() -> None:
+    raw = _CALL + "]}"
+    assert strip_allowed_trailing_noise(raw) is None
+    assert strip_allowed_trailing_noise(raw, allow_bracket_tail=False) is None
+    assert not parse_object_with_allowed_tail(raw).ok
+    assert not parse_object_with_allowed_tail(raw, allow_bracket_tail=False).ok
 
 
 @pytest.mark.parametrize("tail", ["]", "]}"])
