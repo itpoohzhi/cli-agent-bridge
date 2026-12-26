@@ -13,6 +13,7 @@ from core.attachment_contract import (
     PPTX_MIME,
     TEXT_MIME,
     AttachmentError,
+    AttachmentSettings,
     make_attachment_error,
 )
 
@@ -58,6 +59,12 @@ def _invalid(message: str) -> AttachmentError:
     return make_attachment_error("attachment_invalid_structure", message)
 
 
+def _too_large() -> AttachmentError:
+    return make_attachment_error(
+        "attachment_payload_too_large", "Превышен лимит вложений"
+    )
+
+
 def _mapping(value: object) -> Mapping[str, object]:
     if not isinstance(value, Mapping) or not all(isinstance(key, str) for key in value):
         raise _invalid("Ожидался объект вложения")
@@ -77,39 +84,53 @@ def _reject_external(value: object) -> None:
         )
 
 
-def _inline(payload: str, mime: str = "") -> _Source:
+def _inline(payload: str, mime: str = "", *, limit: int) -> tuple[_Source, int]:
     _reject_external(payload)
+    start = 0
     if match := _DATA_URL.match(payload):
         declared = match[1].lower()
         if mime and mime != declared:
             raise _invalid("Несогласованные MIME-типы вложения")
-        return _Source(declared, payload[match.end() :])
-    if not mime:
+        mime = declared
+        start = match.end()
+    elif not mime:
         raise _invalid("Отсутствует MIME-тип вложения")
-    return _Source(mime, payload)
+    body_len = len(payload) - start
+    padding = int(payload.endswith("=")) + int(payload.endswith("=="))
+    size = (body_len * 3) // 4 - padding
+    if body_len > 0 and size > limit:
+        raise _too_large()
+    return _Source(mime, payload[start:] if start else payload), max(0, size)
 
 
-def _source_field(source: Mapping[str, object]) -> _Source:
+def _source_field(
+    source: Mapping[str, object], limit: int, max_document_bytes: int
+) -> tuple[_Source, int]:
     kind = source.get("type")
     payload = _string(source.get("data"))
     mime = _string(source.get("media_type")).lower()
     if kind == "text" and mime == TEXT_MIME:
-        return _Source(mime, payload, text=True)
+        if len(payload) > min(limit, max_document_bytes):
+            raise _too_large()
+        return _Source(mime, payload, text=True), len(payload)
     if kind != "base64":
         raise _invalid("Неизвестный способ кодирования вложения")
-    return _inline(payload, mime)
+    return _inline(payload, mime, limit=limit)
 
 
-def _file_source(file: Mapping[str, object]) -> _Source:
+def _file_source(file: Mapping[str, object], limit: int) -> tuple[_Source, int]:
     data = _string(file.get("file_data"))
     mime = file.get("mime", file.get("mime_type", file.get("media_type")))
     if mime is None and not _DATA_URL.match(data):
         extension = _string(file.get("filename", "")).rpartition(".")[2].lower()
         mime = _FILE_MIMES.get(extension)
-    return _inline(data, "" if mime is None else _string(mime).lower())
+    return _inline(data, "" if mime is None else _string(mime).lower(), limit=limit)
 
 
-def _source(block: Mapping[str, object], kind: _Kind) -> _Source:
+def _source(
+    block: Mapping[str, object], kind: _Kind, limits: AttachmentSettings, remaining: int
+) -> tuple[_Source, int]:
+    """Возвращает источник и нижнюю границу его размера в байтах."""
     for key in ("url", "file_url", "image_url", "file", "source", "file_data"):
         value = block.get(key)
         if isinstance(value, Mapping):
@@ -118,13 +139,18 @@ def _source(block: Mapping[str, object], kind: _Kind) -> _Source:
                 _reject_external(nested.get(field))
         else:
             _reject_external(value)
+    per_block = limits.max_image_bytes if kind == "image" else limits.max_document_bytes
+    limit = min(per_block, remaining)
     if "source" in block:
-        return _source_field(_mapping(block["source"]))
+        return _source_field(
+            _mapping(block["source"]), limit, limits.max_document_bytes
+        )
     if kind == "document":
-        return _file_source(_mapping(block.get("file", block)))
+        return _file_source(_mapping(block.get("file", block)), limit)
     url = block.get("image_url", block.get("url"))
     return _inline(
-        _string(_mapping(url).get("url") if isinstance(url, Mapping) else url)
+        _string(_mapping(url).get("url") if isinstance(url, Mapping) else url),
+        limit=limit,
     )
 
 
@@ -149,9 +175,16 @@ def _kind(block_type: object, role: str) -> _Kind:
 
 
 def parse_attachment_source_blocks(
-    raw_blocks: Sequence[Mapping[str, object]], role: str = "user"
+    raw_blocks: Sequence[Mapping[str, object]],
+    role: str = "user",
+    *,
+    settings: AttachmentSettings | None = None,
 ) -> tuple[AttachmentSourceBlock, ...]:
     """Пропускает текст, сохраняя исходные индексы и порядок вложений."""
+    limits = settings or AttachmentSettings()
+    slots = {"image": limits.max_images, "document": limits.max_documents}
+    remaining = limits.max_total_attachment_bytes
+    image_remaining = limits.max_total_image_bytes
     blocks: list[AttachmentSourceBlock] = []
     for index, raw in enumerate(raw_blocks):
         block = _mapping(raw)
@@ -159,7 +192,14 @@ def parse_attachment_source_blocks(
         if block_type == "text":
             continue
         kind = _kind(block_type, role)
-        source = _source(block, kind)
+        if slots[kind] <= 0:
+            raise _too_large()
+        slots[kind] -= 1
+        budget = min(remaining, image_remaining) if kind == "image" else remaining
+        source, size = _source(block, kind, limits, budget)
+        remaining -= size
+        if kind == "image":
+            image_remaining -= size
         blocks.append(
             AttachmentSourceBlock(
                 kind=kind,

@@ -107,7 +107,7 @@ class InlineAttachmentIngress:
             formats = frozenset()
         with ExitStack() as local:
             admission = self._admission_for(settings, local)
-            attachments = validate_attachment_set(parse_attachment_source_blocks(blocks, role), settings, formats)
+            attachments = validate_attachment_set(parse_attachment_source_blocks(blocks, role, settings=settings), settings, formats)
             if any(block.mime == _delivery.PPTX_MIME for block in attachments.blocks):
                 with admission.acquire_lease(0, office=True):
                     attachments = _delivery.coerce_claude_attachments(attachments, settings, convert_office)
