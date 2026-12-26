@@ -89,8 +89,9 @@ def test_shipped_manifests_all_valid() -> None:
         (
             "agy claude-p cloudru codex dashscope-intl dashscope-intl-k2 "
             "dashscope-intl-k3 dashscope-intl-k4 deepseek-direct droid gigachat-corp minimax-plan muse nanogpt "
-            "neuralwatt neuralwatt-flex neuralwatt-speed openai-key-2 openai-key-3 opencode-go opencode-go-claude "
-            "opencode-go-step opencode-go-sub1 opencode-go-sub2 opencode-go-subq opencode-resident opencode-zen opencode-zen-muse openkodo qoder-acp stepfun-plan"
+            "neuralwatt neuralwatt-flex neuralwatt-speed openai-key-2 openai-key-3 opencode-go "
+            "opencode-go-breakglass opencode-go-claude opencode-go-step opencode-go-sub1 opencode-go-sub2 "
+            "opencode-go-subq opencode-resident opencode-zen opencode-zen-muse openkodo qoder-acp stepfun-plan"
         ).split()
     )
 
