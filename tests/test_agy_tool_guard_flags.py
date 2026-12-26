@@ -21,12 +21,14 @@ from core.agy_tool_guard_flags import (
 )
 
 _ALLOWLIST_KEY = "BRIDGE_AGY_REPEATABLE_TOOL_NAMES"
+_DEDUP_ALL_KEY = "BRIDGE_AGY_ECHO_DEDUP_ALL_TOOLS_ENABLED"
 _BOOL_AND_MODE_FIELDS: dict[str, str] = {
     "BRIDGE_TOOL_JSON_REPAIR_ENABLED": "repair_enabled",
     "BRIDGE_POST_CALL_CUTOFF_ENABLED": "post_call_cutoff_enabled",
     "BRIDGE_TOOL_CALL_CAP_CUTOFF_ENABLED": "cap_cutoff_enabled",
     "BRIDGE_AGY_POST_CALL_TAIL_SCAN_ENABLED": "tail_scan_enabled",
     "BRIDGE_AGY_ECHO_DEDUP_MODE": "echo_dedup_mode",
+    _DEDUP_ALL_KEY: "echo_dedup_all_tools_enabled",
     "BRIDGE_AGY_EXACT_TOOL_RESULT_MODE": "exact_tool_result_mode",
     "BRIDGE_AGY_ENVELOPE_NORMALIZATION_ENABLED": "envelope_hoist_enabled",
     "BRIDGE_AGY_ENVELOPE_CONFLICT_GUARD_ENABLED": "envelope_conflict_guard_enabled",
@@ -100,6 +102,24 @@ def test_hub_config_ignored_without_agy_config(tmp_path: Path) -> None:
     assert dict(flags.sources) == dict.fromkeys(_FIELDS, "default")
 
 
+def test_dedup_all_tools_env_and_snapshot_override(tmp_path: Path) -> None:
+    env = _env(tmp_path, {}, _OFF)
+    env[_DEDUP_ALL_KEY] = "true"
+    env[_ALLOWLIST_KEY] = " read_file, , grep_search, read_file "
+    store = AgyFlagSnapshotStore(env=env)
+
+    flags = store.current()
+    assert flags.echo_dedup_all_tools_enabled is True
+    assert flags.repeatable_tool_names == _REPEATABLE_NAMES
+    assert dict(flags.sources)[_DEDUP_ALL_KEY] == "env"
+
+    _ = _write(tmp_path / "agy.json", {_DEDUP_ALL_KEY: False, _ALLOWLIST_KEY: []})
+    flags = store.refresh()
+    assert flags.echo_dedup_all_tools_enabled is False
+    assert flags.repeatable_tool_names == frozenset()
+    assert dict(flags.sources)[_DEDUP_ALL_KEY] == "agy_dynamic_config"
+
+
 @pytest.mark.parametrize(
     "broken",
     [
@@ -110,6 +130,7 @@ def test_hub_config_ignored_without_agy_config(tmp_path: Path) -> None:
         {**_ON, "BRIDGE_AGY_ECHO_DEDUP_MODE": "strict"},
         {**_ON, "BRIDGE_AGY_EXACT_TOOL_RESULT_MODE": True},
         {**_ON, "BRIDGE_TOOL_JSON_REPAIR_ENABLED": "maybe"},
+        {**_ON, _DEDUP_ALL_KEY: "maybe"},
         {**_ON, "BRIDGE_AGY_ENVELOPE_CONFLICT_GUARD_ENABLED": None},
     ],
 )

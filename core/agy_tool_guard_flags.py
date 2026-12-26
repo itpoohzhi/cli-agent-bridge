@@ -1,4 +1,4 @@
-"""Иммутабельный снимок девяти guard-флагов AGY с фоновой перезагрузкой.
+"""Иммутабельный снимок десяти guard-флагов AGY с фоновой перезагрузкой.
 
 Приоритет каждого флага: AGY dynamic_config -> env -> default. Hub-конфиг
 не читается никогда. Горячий путь (`current()`) не выполняет ввода-вывода.
@@ -27,6 +27,7 @@ _BOOL_FLAGS: Final = (
     ("BRIDGE_AGY_POST_CALL_TAIL_SCAN_ENABLED", "tail_scan_enabled", False),
     ("BRIDGE_AGY_ENVELOPE_NORMALIZATION_ENABLED", "envelope_hoist_enabled", False),
     ("BRIDGE_AGY_ENVELOPE_CONFLICT_GUARD_ENABLED", "envelope_conflict_guard_enabled", True),
+    ("BRIDGE_AGY_ECHO_DEDUP_ALL_TOOLS_ENABLED", "echo_dedup_all_tools_enabled", False),
 )
 _MODE_FLAGS: Final = (
     ("BRIDGE_AGY_ECHO_DEDUP_MODE", "echo_dedup_mode"),
@@ -46,7 +47,7 @@ _LOG: Final = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class AgyToolGuardFlags:
-    """Эффективные значения девяти флагов и сведения об их происхождении."""
+    """Эффективные значения десяти флагов и сведения об их происхождении."""
 
     repair_enabled: bool = False
     post_call_cutoff_enabled: bool = False
@@ -60,6 +61,7 @@ class AgyToolGuardFlags:
     selected_path: str | None = None
     corrupt: bool = False
     repeatable_tool_names: frozenset[str] = frozenset()
+    echo_dedup_all_tools_enabled: bool = False
 
 
 def _corrupt_flags(selected_path: str | None) -> AgyToolGuardFlags:
@@ -212,7 +214,7 @@ class AgyFlagSnapshotStore:
 
 
 def format_agy_effective_flags(flags: AgyToolGuardFlags) -> str:
-    """Сериализовать девять флагов и их источники для диагностики."""
+    """Сериализовать десять флагов и их источники для диагностики."""
     sources = dict(flags.sources)
     effective: dict[str, dict[str, bool | str | list[str]]] = {}
     for key, name in _FLAG_FIELDS:

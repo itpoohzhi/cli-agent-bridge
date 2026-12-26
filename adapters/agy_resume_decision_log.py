@@ -101,15 +101,42 @@ def _normalize_allowlist(raw: object) -> frozenset[str]:
         return frozenset()
     return frozenset(s for item in cast("Iterable[object]", raw) if isinstance(item, str) and (s := item.strip()))
 
+
+def _extract_schema_tool_names(tool_schemas: object) -> frozenset[str]:
+    """Извлечь имена из ключей реестра или из отдельных схем инструментов."""
+    if isinstance(tool_schemas, Mapping):
+        return _normalize_allowlist(cast("Mapping[object, object]", tool_schemas).keys())
+    if isinstance(tool_schemas, (str, bytes)) or not isinstance(tool_schemas, Iterable):
+        return frozenset()
+
+    names: set[str] = set()
+    for item in cast("Iterable[object]", tool_schemas):
+        if not isinstance(item, Mapping):
+            continue
+        schema = cast("Mapping[object, object]", item)
+        direct_name = schema.get("name")
+        if isinstance(direct_name, str) and (name := direct_name.strip()):
+            names.add(name)
+            continue
+        function = schema.get("function")
+        if isinstance(function, Mapping):
+            nested_name = cast("Mapping[object, object]", function).get("name")
+            if isinstance(nested_name, str) and (name := nested_name.strip()):
+                names.add(name)
+    return frozenset(names)
+
+
 def build_echo_policy(
     flags: AgyToolGuardFlags, tool_schemas: object = None, *, repeatable_tool_names: Iterable[str] | None = None,
 ) -> EchoPolicy:
-    """Build conservative EchoPolicy; tool schemas alone never authorize dedup."""
-    del tool_schemas  # No explicit repeatability contract on schemas; fail closed.
+    """Распознать схемы как источник разрешённых имён при явном opt-in."""
     if flags.corrupt:
         return EchoPolicy()
     raw = repeatable_tool_names if repeatable_tool_names is not None else getattr(flags, "repeatable_tool_names", None)
-    return EchoPolicy(flags.echo_dedup_mode, flags.exact_tool_result_mode, _normalize_allowlist(raw))
+    allowlist = _normalize_allowlist(raw)
+    if bool(getattr(flags, "echo_dedup_all_tools_enabled", False)):
+        allowlist |= _extract_schema_tool_names(tool_schemas)
+    return EchoPolicy(flags.echo_dedup_mode, flags.exact_tool_result_mode, allowlist)
 
 def log_resume_decision(
     action: str,

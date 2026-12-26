@@ -12,6 +12,7 @@ from core.tool_block_telemetry import (
     DuplicateJsonKeyError, format_malformed_telemetry_suffix, loads_strict_no_dups,
     try_loads_no_dups as _try_loads,
 )
+from core.tool_call_envelope import EnvelopeKind, extract_tool_call_name_strict
 from core.tool_json_repair import (
     repair_invalid_json_escapes, repair_json_quotes_strict, repair_missing_closing_brace,
     repair_trailing_tool_noise, resolve_odd_quote_tool_close,
@@ -19,10 +20,9 @@ from core.tool_json_repair import (
 from core.tool_json_repair_policy import ToolJsonRepairPolicy, read_tool_json_repair_policy
 from core.tool_schema_rescue import rescue_unquoted_arg_kv
 from core.tool_trailing_semicolon_repair import strict_tool_artifact_text
-from core.tool_tail_contract import DEFAULT_MAX_EXTRA_BRACES, parse_object_with_allowed_tail
+from core.tool_tail_contract import BRACKET_TAILS, DEFAULT_MAX_EXTRA_BRACES, has_inline_prose, parse_object_with_allowed_tail
 
 _DEFAULT_CLOSE_TAG: Final[str] = "</tool_call>"
-_DEFAULT_MAX_EXTRA_BRACES: Final[int] = DEFAULT_MAX_EXTRA_BRACES
 _DEFAULT_WINDOW_CHARS: Final[int] = 120
 _DEFAULT_REDACT_MARGIN_CHARS: Final[int] = 2048
 _STRING_STOP_RE: Final[re.Pattern[str]] = re.compile(r'["\\]')
@@ -82,15 +82,18 @@ def _strip_trailing_commas(text: str) -> str:
     return "".join(out)
 
 def _recover_tail(
-    text: str, *, max_extra_braces: int = _DEFAULT_MAX_EXTRA_BRACES,
-    allow_quote: bool = True, allow_semicolon: bool = False,
+    text: str, *, max_extra_braces: int = DEFAULT_MAX_EXTRA_BRACES,
+    allow_quote: bool = True, allow_semicolon: bool = False, allow_bracket: bool = False,
 ) -> dict[str, object] | None:
-    res = parse_object_with_allowed_tail(text, max_extra_braces=max_extra_braces, strict=False)
+    res = parse_object_with_allowed_tail(text, max_extra_braces=max_extra_braces, allow_bracket_tail=allow_bracket)
     kind = res.tail_kind
     if not res.ok or kind in {"trailing_comma", "trailing_slash", "trailing_comma_quote"} or kind == "clean" or (not allow_quote and "trailing_quote" in kind):
         return None
     if not _is_resilience_enabled():
         return res.obj if kind == "extra_braces" else None
+    if kind in BRACKET_TAILS:
+        verdict = extract_tool_call_name_strict(text.lstrip(" \t\r\n")[:res.end_pos])
+        return res.obj if verdict.kind is EnvelopeKind.STANDARD else None
     if "trailing_semicolon" not in kind:
         return res.obj
     if not allow_semicolon or kind not in _SEMICOLON_TAILS:
@@ -98,15 +101,13 @@ def _recover_tail(
     strict = parse_object_with_allowed_tail(text, max_extra_braces=max_extra_braces, strict=True)
     return strict.obj if strict.ok else None
 
-def recover_trailing_braces(
-    text: str, *, max_extra_braces: int = _DEFAULT_MAX_EXTRA_BRACES
-) -> dict[str, object] | None:
+def recover_trailing_braces(text: str, *, max_extra_braces: int = DEFAULT_MAX_EXTRA_BRACES) -> dict[str, object] | None:
     """Первый JSON-объект с допустимым хвостом по SSOT-контракту; иначе None."""
     return _recover_tail(text, max_extra_braces=max_extra_braces, allow_semicolon=True)
 
 
 def _try_candidate(
-    candidate: str, *, allow_quote: bool = False, allow_semicolon: bool = False
+    candidate: str, *, allow_quote: bool = False, allow_strict_tail: bool = False
 ) -> tuple[bool, object]:
     if (res := _try_loads(candidate))[0]:
         return res
@@ -116,7 +117,7 @@ def _try_candidate(
             return res
         if (rec := _recover_tail(cleaned, allow_quote=allow_quote)) is not None:
             return True, rec
-    rec = _recover_tail(candidate, allow_quote=allow_quote, allow_semicolon=allow_semicolon)
+    rec = _recover_tail(candidate, allow_quote=allow_quote, allow_semicolon=allow_strict_tail, allow_bracket=allow_strict_tail)
     return (True, rec) if rec is not None else (False, None)
 
 def _try_fallbacks(
@@ -124,17 +125,16 @@ def _try_fallbacks(
     allowed: frozenset[str] | None, required: frozenset[str] | None,
 ) -> tuple[bool, object]:
     if _is_resilience_enabled() and allowed:
-        rescued = rescue_unquoted_arg_kv(
-            escaped, allowed_arg_keys=allowed, required_arg_keys=required
-        )
+        rescued = rescue_unquoted_arg_kv(escaped, allowed_arg_keys=allowed, required_arg_keys=required)
         if rescued.rescued and rescued.text is not None:
-            ok, parsed = _try_candidate(rescued.text, allow_quote=True)
-            if ok:
-                return True, parsed
+            if (res := _try_candidate(rescued.text, allow_quote=True))[0]:
+                return res
     if json_repair_enabled:
-        repaired = repair_trailing_tool_noise(text) or repair_missing_closing_brace(text)
+        repaired = repair_trailing_tool_noise(text) or repair_missing_closing_brace(escaped)
         if repaired is not None:
-            return _try_loads(repaired)
+            if has_inline_prose(text, repaired) or extract_tool_call_name_strict(repaired).kind is not EnvelopeKind.STANDARD:
+                return False, None
+            return _try_candidate(repaired)
         quoted = repair_json_quotes_strict(
             text, escaped, allowed_arg_keys=allowed, required_arg_keys=required,
             policy=read_tool_json_repair_policy(),
@@ -163,8 +163,7 @@ def loads_tolerant_json(
             repair_invalid_json_escapes(text) if json_repair_enabled
             else repair_invalid_single_quote_escape(text)
         )
-        raw_semi = json_repair_enabled and escaped == text
-        if (res := _try_candidate(escaped, allow_semicolon=raw_semi))[0]:
+        if (res := _try_candidate(escaped, allow_strict_tail=json_repair_enabled and escaped == text))[0]:
             return res[1]
         if (res := _try_fallbacks(
             text, escaped, json_repair_enabled=json_repair_enabled,
@@ -277,7 +276,8 @@ def format_malformed_tool_block_log(
         else min(len(redacted), len(redact_fn(pre_window[:rel])))
     )
     window = redacted[max(0, center - win) : center + win]
-    return f"malformed tool_call block raw={window} {format_malformed_telemetry_suffix(raw_block, err_pos=err_pos)}"
+    suffix = format_malformed_telemetry_suffix(raw_block, err_pos=err_pos, diagnostics=redact_fn is not None)
+    return f"malformed tool_call block raw={window} {suffix}"
 
 
 def odd_span_regex(open_tag: str, close_tag: str) -> re.Pattern[str]:
