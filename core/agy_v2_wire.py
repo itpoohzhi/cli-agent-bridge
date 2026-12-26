@@ -19,6 +19,7 @@ from core.terminal_outcome_v2 import (
     TerminalOutcomeCode,
 )
 from core.tool_contract_v2 import (
+    OPEN_TAG,
     TOOL_CONTRACT_V2_FLAG,
     ToolContractV2Config,
     parse_block_with_budget,
@@ -73,8 +74,10 @@ def parse_tool_block_if_v2(
     inner: str,
     *,
     config: ToolContractV2Config | None = None,
+    v2_enabled: bool | None = None,
 ) -> tuple[bool, dict[str, object] | None]:
-    if not is_tool_contract_v2_enabled():
+    enabled = is_tool_contract_v2_enabled() if v2_enabled is None else v2_enabled
+    if not enabled:
         return False, None
 
     res = parse_tool_block_v2(inner, config or read_tool_contract_v2_config())
@@ -88,10 +91,12 @@ def parse_tool_block_if_v2(
 def parse_tool_blocks_if_v2(
     inner: str,
     *,
-    open_tag: str = "<tool_call>",
+    open_tag: str = OPEN_TAG,
     config: ToolContractV2Config | None = None,
+    v2_enabled: bool | None = None,
 ) -> tuple[bool, list[dict[str, object]] | None]:
-    if not is_tool_contract_v2_enabled():
+    enabled = is_tool_contract_v2_enabled() if v2_enabled is None else v2_enabled
+    if not enabled:
         return False, None
 
     cfg = config or read_tool_contract_v2_config()
@@ -133,6 +138,8 @@ def get_shared_operation_ledger_v2(
     with _LEDGER_LOCK:
         if _shared_ledger is None:
             _shared_ledger = OperationLedgerV2(path=path)
+        elif path is not None and _shared_ledger._path is not None and path.resolve() != _shared_ledger._path.resolve():
+            raise ValueError("shared OperationLedgerV2 already initialized with a different path")
         if _shared_ledger.is_enabled() and not _recovered:
             _shared_ledger.recover_on_restart()
             _recovered = True

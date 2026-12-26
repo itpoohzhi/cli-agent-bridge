@@ -215,3 +215,27 @@ def test_persist_v2_post_reserved_error(
     assert rec_failed.phase.name == "TERMINAL"
     assert rec_failed.outcome_code == TerminalOutcomeCode.TURN_FAILED.value
     assert rec_failed.submit_count == 1
+
+
+def test_default_open_tag_matches_explicit_and_single_flag_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _set_flags(monkeypatch, tmp_path, **{TOOL_CONTRACT_V2_FLAG: True})
+    seg1 = '{"name":"read_file","arguments":{"path":"a"}}'
+    seg2 = '{"name":"read_file","arguments":{"path":"b"}}'
+    multi = seg1 + _OPEN_TAG + seg2
+    assert parse_tool_blocks_if_v2(multi) == parse_tool_blocks_if_v2(multi, open_tag=_OPEN_TAG)
+    assert parse_tool_block_if_v2(seg1, v2_enabled=False) == (False, None)
+    assert parse_tool_blocks_if_v2(multi, v2_enabled=False) == (False, None)
+
+
+def test_shared_ledger_rejects_conflicting_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _set_flags(monkeypatch, tmp_path, **{OP_LEDGER_V2_FLAG: True})
+    get_shared_operation_ledger_v2(path=tmp_path / "a.sqlite3")
+    with pytest.raises(ValueError, match="different path"):
+        get_shared_operation_ledger_v2(path=tmp_path / "b.sqlite3")
+
