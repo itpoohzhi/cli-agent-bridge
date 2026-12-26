@@ -5,19 +5,31 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
 from types import MappingProxyType
-from typing import Literal, cast
+from typing import Final, Literal, cast
+
+PPTX_MIME: Final[str] = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+PDF_MIME: Final[str] = "application/pdf"
+TEXT_MIME: Final[str] = "text/plain"
+KIND_IMAGE: Final[Literal["image"]] = "image"
+KIND_DOCUMENT: Final[Literal["document"]] = "document"
+ORIGIN_INLINE: Final[Literal["inline"]] = "inline"
+ORIGIN_CONVERTED: Final[Literal["converted"]] = "converted"
+ERR_OFFICE_FAILED: Final[str] = "office_conversion_failed"
+ERR_OFFICE_DISABLED: Final[str] = "office_converter_disabled"
+ERR_OFFICE_FORMAT: Final[str] = "office_format_not_enabled"
+ERR_INLINE_DISABLED: Final[str] = "inline_attachments_disabled"
+ERR_CLIENT_DISCONNECTED: Final[str] = "client_disconnected"
 
 ATTACHMENT_ERROR_STATUS: MappingProxyType[str, int] = MappingProxyType({
     "attachment_payload_too_large": 413, "attachment_type_not_allowed": 415,
-    "attachment_route_format_not_proved": 415, "office_format_not_enabled": 415,
+    "attachment_route_format_not_proved": 415, ERR_OFFICE_FORMAT: 415,
     "attachment_invalid_structure": 422, "attachment_external_url": 422,
     "attachment_zip_slip": 422, "attachment_zip_bomb": 413,
     "attachment_macro_forbidden": 422, "attachment_external_link": 422,
     "attachment_unsupported_block_type": 422, "attachment_role_not_supported": 422,
     "attachment_history_budget": 413, "attachment_capacity_exhausted": 429,
-    "office_converter_disabled": 503, "office_conversion_failed": 422,
-    "zero_canon_required": 403, "stdin_write_timeout": 504,
-    "client_disconnected": 499,
+    ERR_OFFICE_DISABLED: 503, ERR_INLINE_DISABLED: 503, ERR_OFFICE_FAILED: 422,
+    "zero_canon_required": 403, "stdin_write_timeout": 504, ERR_CLIENT_DISCONNECTED: 499,
 })
 
 class AttachmentError(ValueError):
@@ -54,7 +66,7 @@ class AttachmentBlock:
     token_estimate: int = 0
     source_turn: int = 0
     source_index: int = 0
-    origin: Literal["inline", "converted"] = "inline"
+    origin: Literal["inline", "converted"] = ORIGIN_INLINE
     origin_sha256: str | None = None
 
 @dataclass(frozen=True, slots=True)
@@ -144,15 +156,18 @@ class AttachmentSettings:
     image_tokens_max: int = 4096
     allowed_image_types: tuple[str, ...] = ("image/png", "image/jpeg", "image/gif", "image/webp")
     required_proof_types: tuple[str, ...] = ("image/png",)
-    allowed_document_types: tuple[str, ...] = (
-        "application/pdf", "text/plain",
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    )
-    office_enabled_types: tuple[str, ...] = (
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    )
+    allowed_document_types: tuple[str, ...] = (PDF_MIME, TEXT_MIME, PPTX_MIME)
+    office_enabled_types: tuple[str, ...] = (PPTX_MIME,)
     office_binary: str = "soffice"
     sandbox_exec_binary: str = "/usr/bin/sandbox-exec"
+    admission_token_cost: int = 1
+    admission_cap_floor: int = 1
+    admission_recalibrated_cap: int = 1
+    history_digest_preview_chars: int = 12
+    marker_chars_per_token: int = 4
+    poisoned_kill_grace_s: float = stdin_kill_grace_s  # Общий дефолт завершения процесса.
+    webp_max_chunks: int = 256  # Ограничение числа RIFF-чанков в недоверенном WebP.
+    office_boot_marker: str = ".cab-office-boot"
 
 _ENV_NAMES: MappingProxyType[str, str] = MappingProxyType({
     "enabled": "BRIDGE_ATTACHMENTS_ENABLED",
@@ -169,6 +184,14 @@ _ENV_NAMES: MappingProxyType[str, str] = MappingProxyType({
     "office_timeout_s": "BRIDGE_CLAUDE_P_OFFICE_TIMEOUT_S",
     "history_window_turns": "BRIDGE_CLAUDE_P_HISTORY_WINDOW_TURNS",
     "office_binary": "BRIDGE_CLAUDE_P_OFFICE_BINARY",
+    "admission_token_cost": "BRIDGE_CLAUDE_P_ADMISSION_TOKEN_COST",
+    "admission_cap_floor": "BRIDGE_CLAUDE_P_ADMISSION_CAP_FLOOR",
+    "admission_recalibrated_cap": "BRIDGE_CLAUDE_P_ADMISSION_RECALIBRATED_CAP",
+    "history_digest_preview_chars": "BRIDGE_CLAUDE_P_HISTORY_DIGEST_PREVIEW_CHARS",
+    "marker_chars_per_token": "BRIDGE_CLAUDE_P_MARKER_CHARS_PER_TOKEN",
+    "poisoned_kill_grace_s": "BRIDGE_CLAUDE_P_POISONED_KILL_GRACE_S",
+    "webp_max_chunks": "BRIDGE_CLAUDE_P_WEBP_MAX_CHUNKS",
+    "office_boot_marker": "BRIDGE_CLAUDE_P_OFFICE_BOOT_MARKER",
 })
 _BOOL_VALUES: MappingProxyType[str, bool] = MappingProxyType({
     "true": True, "1": True, "yes": True, "on": True,
