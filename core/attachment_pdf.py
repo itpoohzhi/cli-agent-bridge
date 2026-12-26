@@ -21,6 +21,7 @@ from core.attachment_pdf_lex import (
     invalid_pdf,
     parse_uint,
     read_value,
+    sequence,
     skip,
 )
 from core.attachment_pdf_xref import (
@@ -35,9 +36,9 @@ __all__ = ("PdfInfo", "estimate_pdf_tokens", "inspect_pdf_bytes")
 
 _EOF_WINDOW = 4096
 _STREAM = re.compile(rb"stream[\x00\t\x0c ]*+(?:\r\n?|\n)")
-_END_STREAM = re.compile(rb"endstream" + SEP + rb"(endobj" + END + rb")?")
-_BOUNDARY = re.compile(rb"(?<!\w)" + _END_STREAM.pattern)
+_END_STREAM = re.compile(rb"endstream" + SEP + rb"endobj" + END)
 _END_OBJ = re.compile(rb"endobj" + END)
+_BOUNDARY = (re.compile(rb"\bendstream"), _END_OBJ)
 _INDEX_TOKEN = re.compile(b"[^" + WS + b"]++")
 _Lengths = dict[ObjRef, bytes | None]
 _Pending = list[tuple[int, int, int, Entries]]
@@ -61,10 +62,8 @@ def estimate_pdf_tokens(page_count: int, settings: AttachmentSettings) -> int:
 
 def _boundary(data: bytes, start: int, limit: int) -> int | None:
     """Поиск без повторного просмотра содержимого комментариев."""
-    for candidate in _BOUNDARY.finditer(data, start, limit):
-        if candidate[1]:
-            return candidate.end()
-    return None
+    end = next(sequence(data, start, limit, _BOUNDARY), None)
+    return end.end() if end else None
 
 
 def _stream(data: bytes, start: int, length: bytes) -> tuple[memoryview, int]:
@@ -77,12 +76,7 @@ def _stream(data: bytes, start: int, length: bytes) -> tuple[memoryview, int]:
     if data.startswith(b"\n", pos):
         pos += 1
     end = _END_STREAM.match(data, pos)
-    if (
-        not end
-        or not end[1]
-        or has_overlap(data, start, stop)
-        or _boundary(data, start, stop)
-    ):
+    if not end or has_overlap(data, start, stop) or _boundary(data, start, stop):
         raise invalid_pdf("Некорректная граница потока PDF")
     return memoryview(data)[start:stop], end.end()
 
@@ -150,11 +144,11 @@ def _sections(
                 raise invalid_pdf("Отсутствует поток xref PDF")
             pos = end.end()
         elif isinstance(value, dict):
-            raw, pos = _read_stream(data, pos, ref[0], value, pending)
-            if xref:
-                state.xref_offsets.add(header_pos)
+            # Для XRef нужна позиция заголовка, для ObjStm — номер объекта.
+            identity = header_pos if xref else ref[0]
+            raw, pos = _read_stream(data, pos, identity, value, pending)
             if raw is not None:
-                yield ref[0], value, raw
+                yield identity, value, raw
         else:
             raise invalid_pdf("Некорректный заголовок потока или объекта PDF")
         pos = skip(data, pos)
@@ -215,23 +209,22 @@ def _objects(data: bytes, settings: AttachmentSettings) -> PdfScan:
     scan = PdfScan(settings.max_pdf_pages)
     remaining = settings.max_pdf_objstm_bytes
     state = XrefState()
-    visible: Offsets = set()
-    parsed_objstm: dict[int, set[int]] = {}
-    for number, entries, raw in _sections(data, scan, state, visible):
+    xref_streams: list[_Section] = []
+    for identity, entries, raw in _sections(data, scan, state, state.visible):
         if entries.get(b"/Type") == b"/XRef":
-            remaining = parse_xref_stream(entries, raw, remaining, state)
+            xref_streams.append((identity, entries, raw))
         elif _is_object_stream(entries):
             if entries.keys() & {b"/DecodeParms", b"/DP"}:
                 raise invalid_pdf("Недопустимые параметры ObjStm")
             payload, remaining = decode_stream(entries, raw, remaining)
-            parsed_objstm[number] = _packed(payload, entries, scan)
-    if not state.required <= visible:
+            state.parsed_objstm[identity] = _packed(payload, entries, scan)
+            del payload
+    if not state.required <= state.visible:
         raise invalid_pdf("Ссылка вне границ объекта PDF")
-    if not (state.startxref_targets | state.prev_targets) <= state.xref_offsets:
-        raise invalid_pdf("Ссылка вне границ xref PDF")
-    for number, objects in state.stm_refs.items():
-        if number not in parsed_objstm or not objects <= parsed_objstm[number]:
-            raise invalid_pdf("Не найдены объекты ObjStm из xref PDF")
+    for header_pos, entries, raw in xref_streams:
+        state.xref_offsets.add(header_pos)
+        remaining = parse_xref_stream(entries, raw, remaining, state)
+    state.check_targets()
     scan.check_actions()
     return scan
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import sys
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from core.attachment_contract import AttachmentError, make_attachment_error
@@ -17,21 +18,11 @@ END = rb"(?=[" + _DELIMITERS + rb"]|\Z)"
 _PAIR = rb"(\d++)" + SEP + rb"(\d++)" + SEP
 HEADER = re.compile(_PAIR + rb"obj" + END)
 _REF = re.compile(_PAIR + rb"R" + END)
-_OVERLAP = re.compile(rb"(?<!\d)" + HEADER.pattern)
-_EOF = re.compile(rb"\bstartxref" + SEP + rb"\d++" + SPACE + rb"++%%EOF")
-# При неудаче тоже потребляем уже прочитанные комментарии, чтобы finditer
-# не начинал проверку заново на каждом слове endobj внутри комментария.
-_AFTER_OBJECT = re.compile(
-    rb"\bendobj"
-    + SEP
-    + rb"(?:\d++"
-    + SEP
-    + rb"(?:\d++"
-    + SEP
-    + rb"(obj)"
-    + END
-    + rb")?)?"
-)
+_SPACE_SEP = re.compile(SPACE + rb"++")
+_NUMBER = re.compile(rb"(?<!\d)\d++")
+_OVERLAP = (_NUMBER, _NUMBER, re.compile(rb"obj" + END))
+_AFTER_OBJECT = (re.compile(rb"\bendobj"), *_OVERLAP)
+_EOF = (re.compile(rb"\bstartxref"), re.compile(rb"\d++" + SPACE + rb"++%%EOF"))
 _PAREN = re.compile(rb"\\[\s\S]|[()]")
 _GAP = re.compile(SEP)
 _NAME = re.compile(rb"/[^" + _DELIMITERS + rb"]*+")
@@ -44,6 +35,10 @@ _FORBIDDEN = frozenset(
     b"/ImportData /RichMediaExecute /Rendition /Sound /Movie /Named".split()
 )
 _ACTION_KEYS = (b"/A", b"/Next", b"/NA", b"/PA")
+_DICT_KEYS = frozenset(
+    b"/Type /S /Filter /DecodeParms /DP /Length /N /First /Size /W /Index /Prev "
+    b"/XRefStm /Predictor /Columns /Colors /BitsPerComponent".split()
+)
 # Максимум 3 у CAB71 (Impress 26.2.4) и PDF-фикстур. Запас >20 раз,
 # до 64 кадров явного стека без рекурсии, независимо от ширины массивов.
 _MAX_DEPTH = 64
@@ -82,13 +77,10 @@ class _Dictionary:
 
     def add(self, item: Value) -> None:
         if self.key is not None:
-            self.entries[self.key] = item
+            if self.key in _DICT_KEYS:
+                self.entries[self.key] = item
             self.key = None
-        elif (
-            isinstance(item, bytes)
-            and item.startswith(b"/")
-            and item not in self.entries
-        ):
+        elif isinstance(item, bytes) and item[:1] == b"/" and item not in self.entries:
             self.key = item
         else:
             raise invalid_pdf("Некорректный или повторный ключ словаря потока PDF")
@@ -115,16 +107,41 @@ def skip(data: bytes, pos: int) -> int:
     return gap.end() if gap else pos
 
 
-def has_overlap(data: bytes, start: int, stop: int) -> bool:
-    return bool(_OVERLAP.search(data, start, stop)) or _crosses_boundary(
-        data, start, stop
-    )
+def _gaps(data: bytes, stop: int, matches: Iterator[re.Match[bytes]]) -> Iterator[int]:
+    # Выдаём конец комментариев один раз, после всех кандидатов внутри них.
+    pending = -1
+    for match in matches:
+        pos = match.end()
+        if 0 <= pending <= pos:
+            yield pending
+            pending = -1
+        if space := _SPACE_SEP.match(data, pos, stop):
+            pos = space.end()
+        if data.startswith(b"%", pos, stop):
+            if pending < 0 and (gap := _GAP.match(data, pos, stop)):
+                pending = gap.end()
+        elif space and pos != pending:
+            yield pos
+    if pending >= 0:
+        yield pending
 
 
-def _crosses_boundary(data: bytes, start: int, stop: int) -> bool:
-    if _EOF.search(data, start, stop):
+def sequence(
+    data: bytes, start: int, stop: int, tokens: tuple[re.Pattern[bytes], ...]
+) -> Iterator[re.Match[bytes]]:
+    if len(tokens) == 1:
+        yield from tokens[0].finditer(data, start, stop)
+        return
+    for pos in _gaps(data, stop, sequence(data, start, stop, tokens[:-1])):
+        if match := tokens[-1].match(data, pos, stop):
+            yield match
+
+
+def has_overlap(data: bytes, start: int, stop: int, *, literal: bool = False) -> bool:
+    if data.find(b"%%EOF", start, stop) >= 0 and any(sequence(data, start, stop, _EOF)):
         return True
-    return any(match[1] for match in _AFTER_OBJECT.finditer(data, start, stop))
+    obj = _AFTER_OBJECT if literal else _OVERLAP
+    return data.find(b"obj", start, stop) >= 0 and any(sequence(data, start, stop, obj))
 
 
 def _literal_end(data: bytes, start: int) -> int:
@@ -136,7 +153,7 @@ def _literal_end(data: bytes, start: int) -> int:
         elif token[0] == b")":
             depth -= 1
             if not depth:
-                if _crosses_boundary(data, start, token.start()):
+                if has_overlap(data, start, token.start(), literal=True):
                     raise invalid_pdf("Строка пересекает границу объекта PDF")
                 return token.end()
     raise invalid_pdf("Незакрытая строка PDF")
@@ -189,7 +206,7 @@ class PdfScan:
     @staticmethod
     def _action(entries: Entries, action: Value, context: _Context) -> None:
         if action == b"/URI":
-            if isinstance(context, bytes) and context != b"/A":
+            if context != b"/A" and not isinstance(context, tuple):
                 raise invalid_pdf("Автоматический переход по URI в PDF")
         elif isinstance(context, bytes) or entries.get(b"/Type") == b"/Action":
             raise invalid_pdf("Недопустимое действие PDF")

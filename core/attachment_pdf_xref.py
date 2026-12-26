@@ -37,9 +37,21 @@ _UINT = re.compile(rb"\d++" + END)
 class XrefState:
     required: Offsets = field(default_factory=set)
     xref_offsets: set[int] = field(default_factory=set)
-    startxref_targets: set[int] = field(default_factory=set)
+    startxref_targets: list[int] = field(default_factory=list)
     prev_targets: set[int] = field(default_factory=set)
-    stm_refs: dict[int, set[int]] = field(default_factory=dict)
+    visible: Offsets = field(default_factory=set)
+    parsed_objstm: dict[int, set[int]] = field(default_factory=dict)
+
+    def check_targets(self) -> None:
+        # Нулевой startxref допустим лишь до последней секции (линеаризация).
+        starts = self.startxref_targets
+        if not self.prev_targets <= self.xref_offsets:
+            raise invalid_pdf("Ссылка вне границ xref PDF")
+        for i, target in enumerate(starts):
+            if target == 0 and i < len(starts) - 1:
+                continue
+            if target not in self.xref_offsets:
+                raise invalid_pdf("Ссылка вне границ xref PDF")
 
 
 def _targets(entries: Entries, state: XrefState) -> None:
@@ -55,7 +67,7 @@ def _table(data: bytes, pos: int, required: Offsets) -> int:
     while section:
         pos = section.end()
         first, count = parse_uint(section[1]), parse_uint(section[2])
-        if not count or first + count > sys.maxsize:
+        if first + count > sys.maxsize:
             raise invalid_pdf("Некорректный диапазон xref PDF")
         for number in range(first, first + count):
             entry = _ENTRY.match(data, pos)
@@ -76,7 +88,7 @@ def read_control(data: bytes, pos: int, state: XrefState, scan: PdfScan) -> int:
         state.xref_offsets.add(pos)
         return _table(data, token.end(), state.required)
     if token := _START.match(data, pos):
-        state.startxref_targets.add(parse_uint(token[1]))
+        state.startxref_targets.append(parse_uint(token[1]))
         return token.end()
     if token := _DICT.match(data, pos):
         value, pos = read_value(data, token.end(), None, scan)
@@ -92,22 +104,36 @@ def decode_stream(
     """Общий бюджет FlateDecode для ObjStm и XRef до снятия предиктора."""
     if b"/Filter" not in entries:
         return bytes(raw), remaining
+    chunk_size = max(len(raw), remaining + 1)
+    payload = b"".join(_inflate(entries, raw, remaining, chunk_size))
+    return payload, remaining - len(payload)
+
+
+def _inflate(
+    entries: Entries, raw: memoryview, remaining: int, chunk_size: int
+) -> Iterator[bytes]:
     if entries[b"/Filter"] not in (b"/FlateDecode", b"[/FlateDecode]"):
         raise invalid_pdf("Неподдерживаемый фильтр потока PDF")
     if remaining < 0:
         raise make_attachment_error("attachment_zip_bomb", "Недопустимый лимит PDF")
     decoder = zlib.decompressobj()
-    try:
-        payload = decoder.decompress(raw, max_length=remaining + 1)
-    except (zlib.error, OverflowError) as error:
-        raise invalid_pdf("Повреждённый FlateDecode в PDF") from error
-    if len(payload) > remaining:
-        raise make_attachment_error(
-            "attachment_zip_bomb", "Превышен лимит распаковки PDF"
-        )
-    if not decoder.eof or decoder.unused_data.strip():
+    pos = 0
+    while not decoder.eof and pos < len(raw):
+        # Ограничиваем и вход: zlib копирует unconsumed_tail при каждом вызове.
+        block = raw[pos : pos + chunk_size]
+        try:
+            payload = decoder.decompress(block, min(chunk_size, remaining + 1))
+        except (zlib.error, OverflowError) as error:
+            raise invalid_pdf("Повреждённый FlateDecode в PDF") from error
+        pos += len(block) - len(decoder.unconsumed_tail)
+        remaining -= len(payload)
+        if remaining < 0:
+            raise make_attachment_error(
+                "attachment_zip_bomb", "Превышен лимит распаковки PDF"
+            )
+        yield payload
+    if not decoder.eof or decoder.unused_data.strip() or re.search(rb"\S", raw[pos:]):
         raise invalid_pdf("Неполный поток PDF или лишние данные")
-    return payload, remaining - len(payload)
 
 
 def _numbers(array: ArrayState) -> Iterator[int]:
@@ -173,17 +199,35 @@ def _png_up(entries: Entries, columns: int) -> bool:
     return True
 
 
-def _rows(payload: bytes, width: int, png: bool) -> Iterator[memoryview]:
-    step = width + int(png)
-    if len(payload) % step:
+def _frames(chunks: Iterator[bytes | memoryview], step: int) -> Iterator[memoryview]:
+    """Между блоками сохраняем только хвост незавершённой записи."""
+    tail = bytearray()
+    for chunk in chunks:
+        view = memoryview(chunk)
+        pos = 0
+        if tail:
+            pos = min(step - len(tail), len(view))
+            tail.extend(view[:pos])
+            if len(tail) == step:
+                yield memoryview(tail)
+                tail = bytearray()
+        while len(view) - pos >= step:
+            yield view[pos : pos + step]
+            pos += step
+        tail.extend(view[pos:])
+    if tail:
         raise invalid_pdf("Неполная строка xref PDF")
-    view = memoryview(payload)
+
+
+def _rows(
+    chunks: Iterator[bytes | memoryview], width: int, png: bool
+) -> Iterator[memoryview]:
     previous = None
-    for pos in range(0, len(payload), step):
-        row = view[pos + int(png) : pos + step]
-        if png and payload[pos] not in (0, 2):
+    for frame in _frames(chunks, width + int(png)):
+        row = frame[int(png) :]
+        if png and frame[0] not in (0, 2):
             raise invalid_pdf("Недопустимый фильтр строки xref PDF")
-        if png and payload[pos] == 2 and previous is not None:
+        if png and frame[0] == 2 and previous is not None:
             row = memoryview(bytes((a + b) & 255 for a, b in zip(row, previous)))
         yield row
         previous = row
@@ -201,9 +245,11 @@ def _record(
     if max(target, extra) > sys.maxsize:
         raise invalid_pdf("Переполнение поля xref PDF")
     if kind == 1 and extra <= 65535:
-        state.required.add((target, (number, extra)))
+        if (target, (number, extra)) not in state.visible:
+            raise invalid_pdf("Ссылка вне границ объекта PDF")
     elif kind == 2:
-        state.stm_refs.setdefault(target, set()).add(number)
+        if number not in state.parsed_objstm.get(target, ()):
+            raise invalid_pdf("Не найдены объекты ObjStm из xref PDF")
     else:
         raise invalid_pdf("Некорректная запись потока xref PDF")
 
@@ -214,14 +260,21 @@ def parse_xref_stream(
     _targets(entries, state)
     widths = _widths(entries.get(b"/W"))
     png = _png_up(entries, sum(widths))
-    payload, remaining = decode_stream(entries, raw, remaining)
-    rows = _rows(payload, sum(widths), png)
+    compressed = b"/Filter" in entries
+    chunks = (
+        _inflate(entries, raw, remaining, zlib.DEF_BUF_SIZE)
+        if compressed
+        else iter((raw,))
+    )
+    rows = _rows(chunks, sum(widths), png)
     for section in _ranges(entries):
         for number in section:
             row = next(rows, None)
             if row is None:
                 raise invalid_pdf("Недостаточно записей в потоке xref PDF")
             _record(row, widths, number, state)
+            if compressed:
+                remaining -= len(row) + int(png)
     if next(rows, None) is not None:
         raise invalid_pdf("Лишние записи в потоке xref PDF")
     return remaining
