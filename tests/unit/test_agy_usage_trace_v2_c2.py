@@ -229,16 +229,66 @@ def test_add_turn_usage_optional_fields_and_source_fallback() -> None:
 
     prev = TurnUsage(10, 2, None, None, None, "agy_stream_json", None)
     delta = TurnUsage(5, 1, 3, None, None, "", 1.5)
-    assert _add_turn_usage(prev, delta) == TurnUsage(15, 3, 3, None, None, "agy_stream_json", 1.5)
+    assert _add_turn_usage(prev, delta) == TurnUsage(15, 3, None, None, None, "agy_stream_json", None)
 
     rev = _add_turn_usage(
         TurnUsage(10, 2, 4, None, None, "agy_stream_json", 2.0),
         TurnUsage(5, 1, None, None, None, "", None),
     )
-    assert rev == TurnUsage(15, 3, 4, None, None, "agy_stream_json", 2.0)
+    assert rev == TurnUsage(15, 3, None, None, None, "agy_stream_json", None)
 
     both = _add_turn_usage(
         TurnUsage(10, 2, 4, None, None, "agy_stream_json", 2.0),
         TurnUsage(5, 1, 3, None, None, "agy_stream_json", 1.5),
     )
     assert both == TurnUsage(15, 3, 7, None, None, "agy_stream_json", 3.5)
+
+
+def test_c3_egress_url_always_stripped_and_empty_source_preserved() -> None:
+    assert resolve_agy_egress_proxy({}, explicit_proxy="http://proxy.local:8080/path?sig=secret#frag") == "http://proxy.local:8080"
+    assert export_agy_usage_record_v2(None, UsageExportContext(source="")).source == ""
+
+
+def test_c3_session_counter_raw_reset_and_non_comparable_flip() -> None:
+    tracker = SessionUsageTracker()
+    k_reset, k_flip = SessionCounterKey("s-c3-reset", 1), SessionCounterKey("s-c3-flip", 1)
+    assert tracker.observe_session_counter(k_reset, _session_frame(100, 20, cache_read=10, input_includes_cache=False)) == (
+        None, "session_counter_without_baseline",
+    )
+    assert tracker.observe_session_counter(k_reset, _session_frame(95, 20, cache_read=25, input_includes_cache=False)) == (
+        None, "session_counter_reset",
+    )
+    assert tracker.observe_session_counter(k_flip, _session_frame(100, 20, cache_read=None, input_includes_cache=True)) == (
+        None, "session_counter_without_baseline",
+    )
+    assert tracker.observe_session_counter(k_flip, _session_frame(100, 20, cache_read=40, input_includes_cache=False)) == (
+        None, "session_counter_baseline_updated",
+    )
+
+
+def test_c3_trace_conflict_order_independent_unexpected_hop_and_false_join_count() -> None:
+    from core.agy_trace_v2 import JoinedTrace
+
+    op = ExpectedOperation("cid-c3", "helium", "dsh", expected_hops=("client", "gateway"), not_reached_hops=frozenset({"upstream"}))
+    client_rec, gateway_rec = HopRecord("cid-c3", "client", "observed"), HopRecord("cid-c3", "gateway", "observed")
+    unexp = join_trace_hops([op], [client_rec, gateway_rec, HopRecord("cid-c3", "upstream", "observed")])[0]
+    assert unexp.complete is True
+    assert unexp.false_join_rejected == 1
+    nr = HopRecord("cid-c3", "gateway", "not_reached")
+    for order in ([client_rec, gateway_rec, nr], [client_rec, nr, gateway_rec]):
+        trace = join_trace_hops([op], order)[0]
+        assert trace.false_join_rejected == 1
+        assert trace.complete is False
+    bad = JoinedTrace("cid-c3", "helium", "dsh", {"client": HopRecord("other", "client", "observed")}, False, ("gateway",), (), 0)
+    assert compute_coverage_report([bad]).false_joins == 1
+
+
+def test_c3_adapter_rejects_unbound_span_and_near_overflow_ttl() -> None:
+    binder = GatewayTraceBinder(default_ttl_s=1.0, clock_ns=lambda: 0, env={})
+    lease = binder.acquire("cid-ok", "http://127.0.0.1:8080").lease_id
+    with pytest.raises(LeaseError):
+        binder.record_gateway_hop(lease, TraceSpan.start("cid-ok", "gateway", clock_ns=lambda: 0))
+    with pytest.raises(ValueError):
+        binder.start_gateway_span(lease).bind_lease("other-lease")
+    with pytest.raises(LeaseError):
+        binder.acquire("cid-ovf", "http://127.0.0.1:8080", ttl_s=4_611_686_018.427388)

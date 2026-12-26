@@ -199,16 +199,18 @@ def test_gateway_trace_binder_lifecycle_and_validation() -> None:
         CORRELATION_HEADER: cid, LEASE_HEADER: lease, "Accept": "application/json",
     }
     assert binder.lookup(lease) == binding
-    span = TraceSpan.start(cid, "gateway", clock_ns=clock_ns)
+    span = binder.start_gateway_span(lease)
     tick += 2_000_000
     span.mark_first_byte()
     tick += 3_000_000
     observed = binder.record_gateway_hop(lease, span, http_status=200)
     assert (observed.correlation_id, observed.hop, observed.status) == (cid, "gateway", "observed")
     assert (observed.http_status, observed.dur_ms, observed.ttft_ms) == (200, 5.0, 2.0)
-    unreached = TraceSpan.start(cid, "gateway", clock_ns=clock_ns)
+    unreached = binder.start_gateway_span(lease)
     record = binder.record_gateway_hop(lease, unreached, not_reached=True)
     assert (record.correlation_id, record.hop, record.status) == (cid, "gateway", "not_reached")
+    with pytest.raises(LeaseError):
+        binder.record_gateway_hop(lease, TraceSpan.start(cid, "gateway", clock_ns=clock_ns))
     with pytest.raises(LeaseError):
         binder.record_gateway_hop(lease, TraceSpan.start("cid-other", "gateway", clock_ns=clock_ns))
     tick += 1_000_000_000

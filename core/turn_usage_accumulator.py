@@ -32,14 +32,14 @@ def _default_log(message: str) -> None:
 
 
 def _add_opt(first: int | None, second: int | None) -> int | None:
-    return second if first is None else (first if second is None else first + second)
+    return None if first is None or second is None else first + second
 
 
 def _add_turn_usage(prev: TurnUsage, delta: TurnUsage) -> TurnUsage:
     credits = (
-        delta.total_credits
-        if prev.total_credits is None
-        else (prev.total_credits if delta.total_credits is None else prev.total_credits + delta.total_credits)
+        None
+        if prev.total_credits is None or delta.total_credits is None
+        else prev.total_credits + delta.total_credits
     )
     return TurnUsage(
         prev.prompt_tokens + delta.prompt_tokens,

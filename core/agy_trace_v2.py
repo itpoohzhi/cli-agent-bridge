@@ -120,10 +120,7 @@ class TraceSpan:
     """Монотонный спан одного хопа трассировки."""
     __slots__ = ("correlation_id", "hop", "model", "client", "lease_id", "_clock_ns", "start_ns", "first_byte_ns", "end_ns")
 
-    def __init__(
-        self, correlation_id: str, hop: str, *, model: str | None = None,
-        client: str | None = None, clock_ns: Callable[[], int] = time.monotonic_ns,
-    ) -> None:
+    def __init__(self, correlation_id: str, hop: str, *, model: str | None = None, client: str | None = None, clock_ns: Callable[[], int] = time.monotonic_ns) -> None:
         valid_cid = validate_correlation_id(correlation_id)
         if valid_cid is None:
             raise ValueError("Invalid correlation_id")
@@ -140,15 +137,16 @@ class TraceSpan:
         self.end_ns: int | None = None
 
     @classmethod
-    def start(
-        cls, correlation_id: str, hop: str, *, model: str | None = None,
-        client: str | None = None, clock_ns: Callable[[], int] = time.monotonic_ns,
-    ) -> TraceSpan:
+    def start(cls, correlation_id: str, hop: str, *, model: str | None = None, client: str | None = None, clock_ns: Callable[[], int] = time.monotonic_ns) -> TraceSpan:
         """Создаёт и запускает спан хопа на заданных монотонных часах."""
         return cls(correlation_id, hop, model=model, client=client, clock_ns=clock_ns)
 
     def bind_lease(self, lease_id: str) -> None:
-        """Привязывает спан к идентификатору аренды шлюза."""
+        """Однократно привязывает спан к идентификатору аренды шлюза."""
+        if not lease_id:
+            raise ValueError("lease_id must be non-empty")
+        if self.lease_id is not None and self.lease_id != lease_id:
+            raise ValueError("span is already bound to a different lease")
         self.lease_id = lease_id
 
     def mark_first_byte(self) -> None:
@@ -200,25 +198,24 @@ def _record_single_hop(op: ExpectedOperation, idx: _OpIndex, rec: HopRecord) -> 
     hop = rec.hop
     if rec.status == "observed":
         if hop in op.not_reached_hops or hop in idx.not_reached:
-            idx.rejected += 1
-            if hop not in op.not_reached_hops:
-                idx.conflicts.add(hop)
+            idx.conflicts.add(hop)
         elif hop not in idx.observed:
             idx.observed[hop] = rec
     elif rec.status == "not_reached":
         if hop in idx.observed:
-            idx.rejected += 1
             idx.conflicts.add(hop)
         idx.not_reached.setdefault(hop, rec)
 def _index_records_for_op(op: ExpectedOperation, op_records: Sequence[HopRecord]) -> _OpIndex:
     """Индексирует валидные записи операции по хопам и считает отклонённые конфликты."""
     idx = _OpIndex(observed={}, not_reached={}, conflicts=set())
+    meta_rejected = 0
     for rec in op_records:
         existing = idx.observed.get(rec.hop) or idx.not_reached.get(rec.hop)
         if _has_meta_conflict(op, rec, existing):
-            idx.rejected += 1
+            meta_rejected += 1
         else:
             _record_single_hop(op, idx, rec)
+    idx.rejected = len(idx.conflicts) + meta_rejected
     return idx
 
 def _join_single_op(op: ExpectedOperation, op_records: Sequence[HopRecord]) -> JoinedTrace:
@@ -236,7 +233,7 @@ def _join_single_op(op: ExpectedOperation, op_records: Sequence[HopRecord]) -> J
         else:
             hops[hop] = _synthesize_hop(op, hop, "missing")
             missing.append(hop)
-    complete = not missing and not idx.conflicts
+    complete = not missing and not (idx.conflicts & set(op.expected_hops))
     return JoinedTrace(op.correlation_id, op.model, op.client, hops, complete, tuple(missing), tuple(not_reached), idx.rejected)
 
 def _build_ambiguous_trace(op: ExpectedOperation, rejected: int) -> JoinedTrace:
@@ -278,6 +275,12 @@ def _build_cell_coverage(cell: str, cell_traces: Sequence[JoinedTrace]) -> CellC
     missing_total = sum(len(t.missing_hops) for t in cell_traces)
     return CellCoverage(cell, total_ops, covered_ops, covered_pct, missing_total, sum(len(t.not_reached_hops) for t in cell_traces))
 
+def _is_false_observed_hop(trace: JoinedTrace, hop_key: str, rec: HopRecord, dup_cid: bool) -> bool:
+    return dup_cid or rec.correlation_id != trace.correlation_id or rec.hop != hop_key or _str_conflict(trace.model, rec.model) or _str_conflict(trace.client, rec.client)
+def _count_accepted_false_joins(traces: Sequence[JoinedTrace]) -> int:
+    """Считает ошибочно принятые observed-записи в собранных трассах."""
+    obs_cids = Counter(t.correlation_id for t in traces if any(r.status == "observed" for r in t.hops.values()))
+    return sum(1 for tr in traces for k, r in tr.hops.items() if r.status == "observed" and _is_false_observed_hop(tr, k, r, obs_cids[tr.correlation_id] > 1))
 def compute_coverage_report(traces: Sequence[JoinedTrace]) -> CoverageReport:
     """Агрегирует покрытие по ячейкам model:client и суммарные конфликты."""
     grouped: dict[tuple[str, str], list[JoinedTrace]] = {}
@@ -285,7 +288,8 @@ def compute_coverage_report(traces: Sequence[JoinedTrace]) -> CoverageReport:
         grouped.setdefault((t.model, t.client), []).append(t)
     cells = {k: _build_cell_coverage(k, items) for p, items in grouped.items() for k in (_format_cell_key(p),)}
     rejected = sum(t.false_join_rejected for t in traces)
-    return CoverageReport(cells, len(traces), 0, min((c.covered_pct for c in cells.values()), default=0.0), rejected)
+    erroneous_joins = _count_accepted_false_joins(traces)
+    return CoverageReport(cells, len(traces), false_joins=erroneous_joins, min_cell_pct=min((c.covered_pct for c in cells.values()), default=0.0), rejected_conflicts=rejected)
 
 __all__ = [
     "CANONICAL_HOPS", "CORRELATION_HEADER", "CORRELATION_ID_RE", "CellCoverage", "CoverageReport", "ExpectedOperation", "FLAG_AGY_TRACE_V2", "HopRecord", "HopStatus", "JoinedTrace",

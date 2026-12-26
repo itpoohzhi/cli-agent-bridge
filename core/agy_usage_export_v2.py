@@ -99,10 +99,15 @@ def _canonical_totals(b: SessionBaseline) -> tuple[int, int]:
 def _opt_pairs(cur: SessionBaseline, base: SessionBaseline) -> tuple[tuple[int | None, int | None], ...]:
     return ((cur.cache_read_tokens, base.cache_read_tokens), (cur.cache_creation_tokens, base.cache_creation_tokens), (cur.reasoning_tokens, base.reasoning_tokens))
 
+def _axis_comparable(same_flag: bool, pairs: tuple[tuple[int | None, int | None], ...]) -> bool:
+    return same_flag or all((a is None) == (b is None) for a, b in pairs)
+def _raw_decreased(cur: SessionBaseline, base: SessionBaseline) -> bool:
+    same_in, same_out = cur.input_includes_cache == base.input_includes_cache, cur.output_includes_reasoning == base.output_includes_reasoning
+    return (same_in and cur.input_tokens < base.input_tokens) or (same_out and cur.output_tokens < base.output_tokens)
 def _has_counter_reset(cur: SessionBaseline, base: SessionBaseline) -> bool:
     cur_p, cur_c = _canonical_totals(cur)
     base_p, base_c = _canonical_totals(base)
-    return cur_p < base_p or cur_c < base_c or any(
+    return cur_p < base_p or cur_c < base_c or _raw_decreased(cur, base) or any(
         c is not None and b is not None and c < b for c, b in _opt_pairs(cur, base)
     )
 
@@ -128,6 +133,11 @@ def _normalize_session_delta(cur: SessionBaseline, base: SessionBaseline, source
 def _eval_session_step(
     cur: SessionBaseline, base: SessionBaseline, source: str
 ) -> tuple[TurnUsage | None, str | None, bool]:
+    in_pairs = ((cur.cache_read_tokens, base.cache_read_tokens), (cur.cache_creation_tokens, base.cache_creation_tokens))
+    out_pairs = ((cur.reasoning_tokens, base.reasoning_tokens),)
+    same_in, same_out = cur.input_includes_cache == base.input_includes_cache, cur.output_includes_reasoning == base.output_includes_reasoning
+    if not (_axis_comparable(same_in, in_pairs) and _axis_comparable(same_out, out_pairs)):
+        return None, "session_counter_baseline_updated", True
     if _has_counter_reset(cur, base):
         return None, "session_counter_reset", True
     if cur == base:
@@ -201,10 +211,11 @@ def _strip_url_userinfo(text: str) -> str:
     except ValueError:
         return "unknown"
     host = parts.hostname
-    if not parts.scheme or not host:
+    if not parts.scheme or not host or "@" in parts.path:
         return "unknown"
     host = f"[{host}]" if ":" in host and not host.startswith("[") else host
-    return f"{parts.scheme}://{host}:{port}" if port is not None else f"{parts.scheme}://{host}"
+    out = f"{parts.scheme}://{host}:{port}" if port is not None else f"{parts.scheme}://{host}"
+    return "unknown" if "@" in out else out
 
 def _sanitize_egress_proxy(value: object) -> str:
     if not isinstance(value, str):
@@ -212,7 +223,7 @@ def _sanitize_egress_proxy(value: object) -> str:
     text = _proxy_address(value.translate(_CTRL_TRANS))
     if text is None:
         return "unknown"
-    if "://" in text and "@" in text.split("://", 1)[1].split("/", 1)[0]:
+    if "://" in text:
         text = _strip_url_userinfo(text)
     lower = text.lower()
     return "unknown" if any(m in lower for m in _SECRET_MARKERS) else text
@@ -265,7 +276,7 @@ def _export_missing_usage(ctx: UsageExportContext) -> UsageExportRecordV2:
         prompt_tokens=None, completion_tokens=None, cached_tokens=None,
         cache_creation_tokens=None, reasoning_tokens=None, total_tokens=None,
         http_status=ctx.http_status, status=ctx.http_status,
-        egress_proxy=egress, source=ctx.source or DEFAULT_USAGE_SOURCE, advisory=ctx.advisory,
+        egress_proxy=egress, source=ctx.source if ctx.source is not None else DEFAULT_USAGE_SOURCE, advisory=ctx.advisory,
     )
 
 def export_agy_usage_record_v2(

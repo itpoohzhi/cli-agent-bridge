@@ -54,19 +54,21 @@ class GatewayTraceBinding:
 
 def _validate_ttl_ns(value: float) -> int:
     """Проверяет TTL и переводит его в наносекунды в безопасном диапазоне."""
+    from fractions import Fraction
+
     raw_value: object = value
     if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
         raise LeaseError("TTL must be a positive finite number")
     try:
         is_valid = math.isfinite(raw_value) and raw_value > 0.0
-        ttl_ns = int(raw_value * _NS_PER_SECOND) if is_valid else 0
     except (OverflowError, ValueError) as exc:
         raise LeaseError("TTL is out of representable range") from exc
     if not is_valid:
         raise LeaseError("TTL must be a positive finite number")
-    if not (1 <= ttl_ns <= _MAX_TTL_NS):
+    exact_ns = Fraction(raw_value) * _NS_PER_SECOND
+    if exact_ns < Fraction(1) or exact_ns > Fraction(_MAX_TTL_NS):
         raise LeaseError("TTL must be between 1 nanosecond and 2^62 nanoseconds")
-    return ttl_ns
+    return int(exact_ns)
 
 
 def _resolve_default_ttl_ns(
@@ -255,7 +257,7 @@ class GatewayTraceBinder:
             raise LeaseError("Span correlation_id does not match active lease")
         if span.hop != GATEWAY_HOP:
             raise LeaseError("Span hop must be 'gateway'")
-        if span.lease_id is not None and span.lease_id != binding.lease_id:
+        if span.lease_id != binding.lease_id:
             raise LeaseError("Span lease_id does not match active lease")
         if not_reached:
             return HopRecord(
