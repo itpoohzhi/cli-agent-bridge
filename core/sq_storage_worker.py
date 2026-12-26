@@ -2,175 +2,45 @@
 
 from __future__ import annotations
 
-import logging
 import math
-import os
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
-from threading import TIMEOUT_MAX, Event, Lock, Thread, current_thread
-from typing import Generic, TypeVar
+from threading import TIMEOUT_MAX, Thread, current_thread
 
-from core.bridge_env_schema import SQ_THRESHOLD_ENV_DEFAULTS
-from core.sq_bundle_store import BundleCommitError, BundleState, CommitStatus, HealthBundleStore
+from core.sq_bundle_receipt import OfferResult
+from core.sq_bundle_store import BundleState, CommitStatus, HealthBundleStore
 from core.sq_cache_projection import CacheProjectionDelta
 from core.sq_checkpoint import CheckpointEnvelope
 from core.sq_mirror_fsm import MirrorSnapshot, apply_mirror_batch
+from core.sq_storage_queue import PayloadT, RecoveryMetrics, StorageQueue, StorageStatus, UnknownCommit
+from core.sq_storage_recovery import RecoveryConfig
 
-_LOG = logging.getLogger(__name__)
-_Payload = TypeVar("_Payload")
-_WRITE_FAILURE_THRESHOLD = 10
-
-
-def _seconds(name: str) -> float:
-    default = SQ_THRESHOLD_ENV_DEFAULTS[name]
-    try:
-        value = float(os.environ.get(name, default))
-    except ValueError:
-        return float(default)
-    return value if 0 < value <= TIMEOUT_MAX else float(default)
+__all__ = ["BundleWriter", "RecoveryMetrics", "StorageStatus", "StorageWorker", "UnknownCommit"]
 
 
-@dataclass(frozen=True, slots=True)
-class StorageStatus:
-    acked_seq: int
-    oldest_unacked_at_s: float | None
-    commit_unknown: bool
-    consecutive_write_failures: int
-    last_successful_flush_at_s: float | None
-
-
-class StorageWorker(Generic[_Payload]):
+class StorageWorker(StorageQueue[PayloadT]):
     """Queue complete snapshots. Use start() for background writes or flush_once() to drive it."""
 
-    def __init__(
-        self, save_fn: Callable[[_Payload], CommitStatus | bool | None], *,
-        clock: Callable[[], float] | None = None,
-    ) -> None:
-        self._save_fn = save_fn
-        self._clock = clock or time.time
-        self.interval_s = _seconds("BRIDGE_SQ_WORKER_INTERVAL_S")
-        self.fail_closed_after_s = _seconds("BRIDGE_SQ_OLDEST_UNACKED_FAIL_CLOSED_S")
-        self._lock = Lock()
-        self._wake = Event()
-        self._stopping = Event()
-        self._idle = Event()
-        self._idle.set()
-        self._thread: Thread | None = None
-        self._pending: tuple[int, _Payload] | None = None
-        self._acked_seq = -1
-        self._oldest_unacked_at_s: float | None = None
-        self._unknown_seq: int | None = None
-        self._consecutive_write_failures = 0
-        self._last_successful_flush_at_s: float | None = None
-
-    @property
-    def status(self) -> StorageStatus:
-        with self._lock:
-            return StorageStatus(
-                self._acked_seq, self._oldest_unacked_at_s, self._unknown_seq is not None,
-                self._consecutive_write_failures, self._last_successful_flush_at_s,
-            )
-
-    @property
-    def acked_seq(self) -> int:
-        return self.status.acked_seq
-
-    @property
-    def oldest_unacked_at_s(self) -> float | None:
-        return self.status.oldest_unacked_at_s
-
-    @property
-    def commit_unknown(self) -> bool:
-        return self.status.commit_unknown
-
-    def submit(self, seq: int, payload: _Payload, *, now_s: float | None = None) -> None:
-        """Replace older pending work without advancing the first unacked timestamp."""
-        submitted_at = self._clock() if now_s is None else now_s
-        with self._lock:
-            if seq <= self._acked_seq or (self._pending is not None and seq <= self._pending[0]):
-                return
-            self._pending = (seq, payload)
-            if self._oldest_unacked_at_s is None:
-                self._oldest_unacked_at_s = submitted_at
-            self._wake.set()
-
-    def is_fail_closed(self, now_s: float) -> bool:
-        status = self.status
-        oldest = status.oldest_unacked_at_s
-        return status.commit_unknown or (
-            oldest is not None and now_s - oldest >= self.fail_closed_after_s
-        )
-
-    def _ack(self, seq: int, now_s: float) -> None:
-        self._acked_seq = max(self._acked_seq, seq)
-        if self._pending is not None and self._pending[0] <= self._acked_seq:
-            self._pending = None
-            self._oldest_unacked_at_s = None
-        self._consecutive_write_failures = 0
-        self._last_successful_flush_at_s = now_s
-
-    def mark_reconciled(self, seq: int) -> None:
-        """Acknowledge verified read-back covering the uncertain write."""
-        now_s = self._clock()
-        with self._lock:
-            if self._unknown_seq is None or seq < self._unknown_seq:
-                return
-            self._ack(seq, now_s)
-            self._unknown_seq = None
-            self._wake.set()
-
-    def _save(self, payload: _Payload) -> CommitStatus:
-        try:
-            result = self._save_fn(payload)
-        except BundleCommitError as exc:
-            return exc.status
-        except Exception:
-            return CommitStatus.ABORTED_BEFORE_REPLACE
-        if isinstance(result, CommitStatus):
-            return result
-        return CommitStatus.ABORTED_BEFORE_REPLACE if result is False else CommitStatus.COMMITTED
-
-    def flush_once(self, now_s: float) -> bool:
-        """Try at most one write. A concurrent writer or unknown commit defers the step."""
-        return self._flush_once(now_s, background=False)
-
-    def _flush_once(self, now_s: float, *, background: bool) -> bool:
-        with self._lock:
-            if (background and self._stopping.is_set()) or self._unknown_seq is not None:
-                return False
-            if self._pending is None:
-                return True
-            if not self._idle.is_set():
-                return False
-            seq, payload = self._pending
-            self._idle.clear()
-        try:
-            result = self._save(payload)
-            with self._lock:
-                if result is CommitStatus.COMMITTED:
-                    self._ack(seq, now_s)
-                    return True
-                if result is CommitStatus.COMMIT_UNKNOWN:
-                    self._unknown_seq = seq
-                self._consecutive_write_failures += 1
-                threshold_crossed = self._consecutive_write_failures == _WRITE_FAILURE_THRESHOLD
-            if threshold_crossed:
-                _LOG.warning("sq_storage_write_failed seq=%d failures=%d", seq, _WRITE_FAILURE_THRESHOLD)
-            return False
-        finally:
-            self._idle.set()
+    def _wait_timeout_s(self) -> float:
+        unknown = self._unknown
+        if unknown is None or self._verify_fn is None or not self._idle.is_set() or not self._policy().enabled:
+            return self.interval_s
+        deadline = unknown.backoff.next_retry_at_s
+        return self.interval_s if deadline is None else min(self.interval_s, max(0.0, deadline - self._clock()))
 
     def _run(self) -> None:
-        while not self._stopping.is_set():
-            self._wake.wait(self.interval_s)
+        while not self._stopping.is_set() and not self._revoked:
+            self._wake.wait(self._wait_timeout_s())
             self._wake.clear()
-            self._flush_once(self._clock(), background=True)
+            self.reconcile_once(self._clock())
+            self.flush_once(self._clock(), background=True)
 
     def start(self) -> None:
-        """Start the background writer once."""
+        """Start the background writer once; a warm call does not take the lock."""
+        if self._thread is not None:
+            return
         with self._lock:
-            if self._thread is None and not self._stopping.is_set():
+            if self._thread is None and not self._stopping.is_set() and not self._revoked:
                 thread = Thread(target=self._run, name="sq-storage-worker", daemon=True)
                 thread.start()
                 self._thread = thread
@@ -196,14 +66,20 @@ class StorageWorker(Generic[_Payload]):
 class BundleWriter:
     """Maintain the latest complete projection for callers that serialize submissions."""
 
-    def __init__(self, store: HealthBundleStore) -> None:
+    def __init__(
+        self, store: HealthBundleStore, *, binding_token: object | None = None,
+        recovery_config: RecoveryConfig | None = None, is_owner_active: Callable[[], bool] | None = None,
+    ) -> None:
         self.store = store
         directory = store.path.parent
         self.profile, self.colour = (
             (directory.parent.parent.name, directory.parent.name)
             if directory.name == "admission" else ("local", "local")
         )
-        self.worker = StorageWorker(self._save)
+        self.worker: StorageWorker[BundleState] = StorageWorker(
+            self._save, binding_token=binding_token, recovery_config=recovery_config, is_owner_active=is_owner_active,
+            verify_fn=lambda ticket, confirm, chunk: self.store.verify_unknown(ticket, confirm, chunk_bytes=chunk),
+        )
         self._projection = MirrorSnapshot({}, {}, {})
         self._seq = 0
 
@@ -211,16 +87,34 @@ class BundleWriter:
         self.store.path.parent.mkdir(parents=True, exist_ok=True)
         return self.store.save_atomic(state)
 
-    def submit(
-        self, checkpoint: CheckpointEnvelope, deltas: tuple[CacheProjectionDelta, ...],
-        now_s: float, max_keys: int,
-    ) -> None:
+    def _compose(
+        self, checkpoint: CheckpointEnvelope, deltas: tuple[CacheProjectionDelta, ...], now_s: float, max_keys: int,
+    ) -> tuple[BundleState, MirrorSnapshot]:
         projection, _ = apply_mirror_batch(self._projection, deltas, now_s, max_keys)
         seq = max(self._seq, self.worker.acked_seq) + 1
         state = BundleState(
             self.profile, self.colour, checkpoint.epoch, checkpoint.boot_id, seq, checkpoint,
             projection.owned, projection.tombstones, projection.fence_epoch or 0,
         )
+        return state, projection
+
+    def submit(
+        self, checkpoint: CheckpointEnvelope, deltas: tuple[CacheProjectionDelta, ...], now_s: float, max_keys: int,
+    ) -> None:
+        state, projection = self._compose(checkpoint, deltas, now_s, max_keys)
         self.worker.start()
-        self.worker.submit(seq, state, now_s=now_s)
-        self._seq, self._projection = seq, projection
+        self.worker.submit(state.seq, state, now_s=now_s)
+        self._seq, self._projection = state.seq, projection
+
+    def offer(
+        self, checkpoint: CheckpointEnvelope, deltas: tuple[CacheProjectionDelta, ...], now_s: float, max_keys: int,
+    ) -> OfferResult:
+        """Non-blocking submit; the projection advances only when the queue accepts."""
+        if self.worker.is_revoked:
+            return OfferResult.REJECTED
+        state, projection = self._compose(checkpoint, deltas, now_s, max_keys)
+        result = self.worker.try_submit(state.seq, state, now_s=now_s)
+        if result is OfferResult.ACCEPTED:
+            self._seq, self._projection = state.seq, projection
+            self.worker.start()
+        return result
