@@ -251,7 +251,7 @@ def classify_outside_prefix(rem: str, has_calls: bool, *, eof: bool) -> ToolCont
     if OPEN_TAG.startswith(rem) or CLOSE_TAG[:-1].startswith(rem):
         return _reject(_D.UNCLOSED, len(rem)) if eof else None
     tag = re.compile(f"{CLOSE_TAG}|{OPEN_TAG[:-1]}.?", re.DOTALL)
-    if m := (tag.match(rem) if has_calls else tag.search(rem)):
+    if m := tag.match(rem):
         return _reject(_D.UNEXPECTED_SERVICE_TAG, len(rem[:m.end()].encode()))
     end = 1 + max(len(commonprefix([rem, OPEN_TAG])), len(commonprefix([rem, CLOSE_TAG])))
     detail = _D.TRAILING_AFTER_JSON if has_calls else _D.WRONG_ENVELOPE_OTHER

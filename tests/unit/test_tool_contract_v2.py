@@ -105,7 +105,7 @@ def test_first_defect(raw: bytes, limit: int, code: Code, detail: Detail) -> Non
     ("raw", "detail"),
     [(v2.OPEN_TAG[:-1].encode(), Detail.UNCLOSED),
      (_FRAME + v2.CLOSE_TAG[:-1].encode(), Detail.UNCLOSED),
-     (b"<tool_callx", Detail.UNEXPECTED_SERVICE_TAG), (b"prose </tool_call>", Detail.UNEXPECTED_SERVICE_TAG),
+     (b"<tool_callx", Detail.UNEXPECTED_SERVICE_TAG), (b"prose </tool_call>", Detail.WRONG_ENVELOPE_OTHER),
      (b"</tool_call>", Detail.UNEXPECTED_SERVICE_TAG)],
 )
 def test_outside_framing(raw: bytes, detail: Detail) -> None:
@@ -122,7 +122,7 @@ def test_calls_limit_precedes_second_body() -> None:
 @pytest.mark.parametrize("ws", [b"\x0b", b"\x0c", "\u00a0".encode()])
 def test_non_json_whitespace(ws: bytes) -> None:
     for raw in (ws + _FRAME, _FRAME + ws + _FRAME, _FRAME + ws):
-        detail = Detail.UNEXPECTED_SERVICE_TAG if raw.startswith(ws) else Detail.TRAILING_AFTER_JSON
+        detail = Detail.WRONG_ENVELOPE_OTHER if raw.startswith(ws) else Detail.TRAILING_AFTER_JSON
         assert not _parity(raw, detail, splits=_SPLITS[:2]).calls
 
 
