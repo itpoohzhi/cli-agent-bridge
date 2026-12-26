@@ -253,9 +253,12 @@ def test_resumed_turn_skips_history_and_the_synthetic_ack(db: Db) -> None:
     db.put(0, "old")
 
     def execute(attempt: ResumeAttempt) -> TurnResult:
-        assert attempt.is_resume and attempt.anchor_idx == 1
+        assert attempt.is_resume and attempt.anchor_idx is None
         stream = client.stream(mark_emitted=attempt.mark_emitted)
-        runner = db.attach(stream, watermark=attempt.anchor_idx)
+        runner = db.attach(stream)
+        assert attempt.anchor_idx == 1
+        runner.poll_once()
+        assert client.writes() == []
         runner.begin_ack()
         db.put(1, "ack")
         runner.poll_once()

@@ -174,7 +174,12 @@ def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Rig]:
 def test_fresh_wal_before_content(rig: Rig, extra: int) -> None:
     rig.ctx = replace(rig.ctx, prompt=rig.ctx.prompt + "x" * extra)
     result = rig.turn()
-    assert not rig.resumed and bool(rig.acks) == bool(extra) and rig.started
+    assert not rig.resumed and rig.acks == int(bool(extra))
+    if extra:
+        assert not rig.started and not rig.opens
+        assert rig.events == [ANSWER] and not result.reasoning and result.text == "echo"
+        return
+    assert rig.started
     assert rig.events == [(THINK, "fresh"), ANSWER]
     assert (result.reasoning, result.text) == ("fresh", "echo")
     assert rig.opens and all(path.endswith("?mode=ro") for path in rig.opens)
