@@ -102,28 +102,31 @@ def _file_id(
 
 def _open_parent(path: Path, stack: ExitStack) -> int:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd, uid = os.open(path.anchor, flags), os.geteuid()
-    _ = stack.callback(os.close, fd)
-    for part in path.parts[1:]:
+    uid, fd = os.geteuid(), os.open(path.anchor, flags)
+    try:
+        for part in path.parts[1:]:
+            info = os.fstat(fd)
+            shared = info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
+            if part == ".." or info.st_uid not in (0, uid) or shared:
+                raise PermissionError
+            previous, fd = fd, os.open(part, flags, dir_fd=fd)
+            os.close(previous)
         info = os.fstat(fd)
-        shared = info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
-        if part == ".." or info.st_uid not in (0, uid) or shared:
+        if info.st_uid != uid or info.st_mode & 0o022:
             raise PermissionError
-        fd = os.open(part, flags, dir_fd=fd)
         _ = stack.callback(os.close, fd)
-    info = os.fstat(fd)
-    if info.st_uid != uid or info.st_mode & 0o022:
-        raise PermissionError
+    except BaseException:
+        os.close(fd)
+        raise
     return fd
 
 
 def _admit(db: Path, conv_dir: Path | None, stack: ExitStack) -> Callable[[], None]:
-    absolute = db.is_absolute()
-    if not absolute or db.suffix != ".db" or db.parent != (conv_dir or db.parent):
+    if not all((db.is_absolute(), db.suffix == ".db", conv_dir in (None, db.parent))):
         raise PermissionError
     parent = _open_parent(db.parent, stack)
     directory = _identity(os.fstat(parent))
-    names = (db.name + suffix for suffix in ("", "-wal", "-shm", "-journal"))
+    names = (db.name, db.name + "-wal", db.name + "-shm", db.name + "-journal")
     files = {name: _file_id(name, parent) for name in names}
     if files[db.name] is None:
         raise FileNotFoundError
@@ -212,8 +215,6 @@ def _steps(
     conn: sqlite3.Connection, cfg: SqliteReadConfig, start: int, hooks: SqliteReadHooks
 ) -> SqliteSnapshot:
     batch = min(cfg.max_batch_bytes, _MAX_BYTES)
-    if cfg.max_blob_bytes > _MAX_BYTES:
-        batch = max(cfg.max_batch_bytes, cfg.max_blob_bytes)
     cap = min(cfg.max_blob_bytes, batch)
     params = (cfg.step_type, start, *cfg.statuses)
     limit = min(cfg.max_rows, _MAX_ROWS)
@@ -288,9 +289,8 @@ def read_sqlite_max_idx(
         hooks = SqliteReadHooks(expired, hooks.register_conn, hooks.progress_ops)
 
     def query(conn: sqlite3.Connection) -> object:
-        return cast(
-            tuple[object], conn.execute("SELECT MAX(idx) FROM steps").fetchone()
-        )[0]
+        row = conn.execute("SELECT MAX(idx) FROM steps").fetchone()
+        return cast(tuple[object], row)[0]
 
     status, idx = _read(db_path, conv_dir, timeout, hooks, query)
     if status is not SqliteReadStatus.OK:

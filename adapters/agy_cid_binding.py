@@ -130,6 +130,11 @@ class _ResumeContext(Protocol):
     def client_gone(self) -> Callable[[], bool] | None: ...
 
 
+def is_cancelled(ctx: _ResumeContext) -> bool:
+    event, gone = ctx.cancel_event, ctx.client_gone
+    return bool(event and event.is_set()) or bool(gone and gone())
+
+
 @dataclass(slots=True)
 class _ResumeAnchor:
     ctx: _ResumeContext
@@ -137,19 +142,15 @@ class _ResumeAnchor:
     publish: Callable[[int], None]
     used: bool = False
 
-    def cancelled(self) -> bool:
-        event, gone = self.ctx.cancel_event, self.ctx.client_gone
-        return bool(event and event.is_set()) or bool(gone and gone())
-
     def read(self, cid: str) -> int | None:
         if self.used:
             return None
         self.used = True
         try:
-            if self.cancelled():
+            if is_cancelled(self.ctx):
                 return None
             anchor = self.provider(cid)
-            if self.cancelled():
+            if is_cancelled(self.ctx):
                 return None
         except (Exception, CancelledError):
             return None

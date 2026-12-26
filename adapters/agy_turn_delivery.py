@@ -15,6 +15,7 @@ from threading import Lock, Thread
 
 from adapters import agy_cid_binding as binding
 from adapters.agy_config import AgyConfigSnapshot
+from adapters.agy_late_reaper import DEFAULT_LATE_REAPER
 from adapters.agy_reasoning_runner import (
     AgyReasoningRunner,
     evaluate_sqlite_reasoning_policy,
@@ -72,14 +73,20 @@ def _preexisting(directory: Path, cid: str, spawn_wall_ns: int | None) -> bool:
     except OSError:
         return True
     birth = getattr(info, "st_birthtime_ns", None)
-    created = birth if birth is not None else min(info.st_mtime_ns, info.st_ctime_ns)
-    return spawn_wall_ns is None or created <= spawn_wall_ns
+    if not isinstance(birth, int):
+        bt = getattr(info, "st_birthtime", None)
+        if not isinstance(bt, (float, int)):
+            return True
+        # Round conservatively across the float timestamp's precision loss.
+        birth = int(bt * 1_000_000_000) - 1024
+    return spawn_wall_ns is None or birth <= spawn_wall_ns
 
 
 class TurnRunner(AgyReasoningRunner):
     """Stop before the stream can wait on a stalled writer's lock."""
 
     timed_out = False
+    _is_cancelled: Callable[[], bool] | None = None
 
     def _final_drain(self, thread: Thread | None) -> None:
         cfg = self._config
@@ -108,7 +115,9 @@ class TurnRunner(AgyReasoningRunner):
         if not self.timed_out:
             return True
         if not allow_final_drain:
-            raise_client_disconnected()
+            if self._is_cancelled is not None and self._is_cancelled():
+                raise_client_disconnected()
+            return False
         raise BackendProtocolError("agy_sqlite_join_timeout")
 
     def join(self, late: list[TurnRunner]) -> None:
@@ -122,22 +131,11 @@ class TurnRunner(AgyReasoningRunner):
         super().stop_and_drain(allow_final_drain=False)
 
 
-def _cancelled(ctx: TurnContext) -> bool:
-    event, gone = ctx.cancel_event, ctx.client_gone
-    return bool(event and event.is_set()) or bool(gone and gone())
-
-
 def _hooks(runner: AgyReasoningRunner, ctx: TurnContext) -> SqliteReadHooks:
     def cancelled() -> bool:
-        return runner._read_cancelled() or _cancelled(ctx)
+        return runner._read_cancelled() or binding.is_cancelled(ctx)
 
     return SqliteReadHooks(is_cancelled=cancelled, register_conn=runner._register)
-
-
-def _reap(readers: list[TurnRunner], home: ExitStack) -> None:
-    for reader in readers:
-        reader.reap()
-    home.close()
 
 
 @contextmanager
@@ -149,7 +147,11 @@ def turn_resources() -> Iterator[tuple[ExitStack, list[TurnRunner]]]:
             yield home, late
         finally:
             if late:
-                Thread(target=_reap, args=(late, home.pop_all()), daemon=True).start()
+                moved = home.pop_all()
+                if not DEFAULT_LATE_REAPER.submit(late, moved.close):
+                    for reader in late:
+                        reader.reap()
+                    moved.close()
 
 
 class _Delivery:
@@ -168,6 +170,7 @@ class _Delivery:
         self.runner: AgyReasoningRunner | None = None
         self.cid, self.post_ack_done = "", False
         self.spawn_wall_ns: int | None = None
+        self._stdout_started = False
         self.clock: Callable[[], float] = time.monotonic
         path = getattr(snap, "dynamic_config_path", None)
         self.policy = partial(evaluate_sqlite_reasoning_policy, config_path=path)
@@ -184,8 +187,13 @@ class _Delivery:
             if self.deadline == float("-inf"):
                 self.clock, start = clock, clock()
                 self.safety = start + self.snap.ext_max_timeout_s
-                first = start + self.snap.first_token_timeout_s
-                self.deadline = min(self.safety, first)
+            elif self.spawn_wall_ns is None or self._stdout_started or self.idle:
+                return
+            else:
+                start = clock()
+            # Start stdout's first-event window once, keeping the original safety cap.
+            self._stdout_started = self.spawn_wall_ns is not None
+            self.deadline = min(self.safety, start + self.snap.first_token_timeout_s)
 
     def extend(self, deadline: float) -> None:
         with self.lock:
@@ -201,7 +209,7 @@ class _Delivery:
                 delay = min(delay, self.snap.ext_idle_timeout_s)
         ctx = self.attempt.ctx
         if self.runner and (ctx.cancel_event is not None or ctx.client_gone):
-            if _cancelled(ctx):
+            if binding.is_cancelled(ctx):
                 raise_client_disconnected()
             delay = min(delay, self.runner._config.active_poll_s)
         if delay <= 0:
@@ -233,23 +241,36 @@ class _Delivery:
             and _preexisting(directory, cid, self.spawn_wall_ns),
         )
 
+    def _arm(self, runner: AgyReasoningRunner, cid: str, floor: int | None) -> bool:
+        self.begin(self.clock)
+        if isinstance(runner, TurnRunner):
+            runner._is_cancelled = partial(binding.is_cancelled, self.attempt.ctx)
+        if not runner.arm(self._request(cid, floor)):
+            return False
+        self.cid = cid
+        if not self.attempt.is_resume:
+            return True
+        # arm invokes attempt.note_post_ack_anchor under the provider's CID lease.
+        anchor = self.attempt.anchor_idx
+        if anchor is None:
+            return self._advance("resume_anchor_failed", 1)
+        runner.begin_ack()
+        runner.complete_ack(1, anchor)
+        return True
+
     def bind(self, cid: str, anchor: int | None, synthetic: int) -> None:
         runner = self.runner
         if not runner or not self.directory:
             return
         if self.post_ack_done and synthetic:
             return runner.cancel("late_cid_after_ack")
-        self.begin(self.clock)
-        if not runner.arm(self._request(cid, anchor)):
-            return
-        self.cid = cid
-        self.stream.attach_runner(runner)
-        resumed = self.attempt.is_resume
-        if resumed and not self._advance("resume_anchor_failed", 1):
+        if not self._arm(runner, cid, anchor):
             return
         if synthetic:
             runner.begin_ack()
-        elif not resumed:
+            return
+        self.stream.attach_runner(runner)
+        if not self.attempt.is_resume:
             runner.start()
 
     def _advance(self, reason: str, generation: int) -> bool:
@@ -275,5 +296,5 @@ class _Delivery:
 
     def post_ack(self) -> None:
         self.post_ack_done = True
-        if self.runner and self.cid:
-            self._advance("ack_anchor_failed", 2)
+        if self.runner and self.cid and self._advance("ack_anchor_failed", 2):
+            self.stream.attach_runner(self.runner)
