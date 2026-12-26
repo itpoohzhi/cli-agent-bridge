@@ -110,16 +110,16 @@ def remaining_time(deadline: float, cancel: threading.Event) -> float:
     return remaining
 
 
-def run_bounded_command(
-    argv: list[str], deadline: float, cancel: threading.Event, poll_slice_s: float,
-) -> str:
-    remaining_time(deadline, cancel)
-    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
-    try:
-        return read_stdout(proc, lambda: remaining_time(deadline, cancel), poll_slice_s)
-    except BaseException as error:
-        abort_command(proc, poll_slice_s, error)
-        raise
+def run_bounded_command(argv: list[str], deadline: float, cancel: threading.Event, poll_slice_s: float) -> str:
+    with office_reaper_slot():
+        remaining_time(deadline, cancel)
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            return read_stdout(proc, lambda: remaining_time(deadline, cancel), poll_slice_s)
+        except BaseException as error:
+            abort_command(proc, poll_slice_s, error)
+            raise
+
 
 def _ps(argv: list[str], end: float, cancel: threading.Event | None, poll: float | None) -> str:
     if cancel is not None:

@@ -110,16 +110,23 @@ def _ensure_reaper_locked() -> None:
         try:
             _reaper_thread = threading.Thread(target=_run_reaper, args=(), daemon=True)
             _reaper_thread.start()
-        except RuntimeError:
+        except RuntimeError as err:
             _reaper_thread = None
-            raise
+            raise RuntimeError("office_deferred_reaper_start_failed") from err
+
+
+def _slot_frames() -> list[bool]:
+    frames: list[bool] | None = getattr(_slot, "frames", None)
+    if frames is None:
+        frames = _slot.frames = []
+    return frames
 
 
 @contextmanager
 def office_reaper_slot() -> Iterator[None]:
     """Резервируем место и запускаем поток до появления дочернего процесса."""
     global _reserved
-    previous = getattr(_slot, "held", False)
+    frames = _slot_frames()
     with _defer_lock:
         _drain_deferred_locked()
         limit = positive_int(os.environ, "BRIDGE_OFFICE_REAPER_MAX_PENDING", DEFAULT_REAPER_BOUND)
@@ -127,24 +134,24 @@ def office_reaper_slot() -> Iterator[None]:
             raise RuntimeError("office_deferred_reaper_queue_full")
         _ensure_reaper_locked()
         _reserved += 1
-        _slot.held = True
+        frames.append(True)
     try:
         yield
     finally:
         with _defer_lock:
-            if _slot.held:
+            if frames.pop():
                 _reserved -= 1
-            _slot.held = previous
             _reaper_wake.set()
 
 
 def _enqueue_locked(proc: subprocess.Popen[bytes]) -> None:
-    """Передаём резерв лидеру атомарно. Вспомогательные команды занимают только свободные места."""
+    """Атомарно передаём в очередь только резерв текущего процесса."""
     global _reserved
     if proc in _deferred:
         return
-    if getattr(_slot, "held", False):
-        _slot.held = False
+    frames = _slot_frames()
+    if frames and frames[-1]:
+        frames[-1] = False
         _reserved -= 1
     else:
         limit = positive_int(os.environ, "BRIDGE_OFFICE_REAPER_MAX_PENDING", DEFAULT_REAPER_BOUND)
@@ -187,15 +194,10 @@ def abort_command(proc: subprocess.Popen[bytes], poll_slice_s: float, primary: B
         kill_group(proc.pid, signal.SIGKILL)
     except Exception as err:
         primary.add_note(f"office_cleanup_failed:phase=kill:error={type(err).__name__}")
-    # Вложенный ps не владеет резервом наблюдаемого процесса Office.
-    previous = getattr(_slot, "held", False)
-    _slot.held = False
     try:
         reap_leader(proc, end)
     except Exception as err:
         primary.add_note(f"office_cleanup_failed:phase=wait:error={type(err).__name__}")
-    finally:
-        _slot.held = previous
 
 
 def leader_exited(proc: subprocess.Popen[bytes]) -> bool:
