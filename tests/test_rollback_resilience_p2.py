@@ -27,7 +27,6 @@ LEASE = LeaseAcquisition(
     "lease", "slot", "opencode-go", "account", MODEL, "session", 1, "direct",
     "2099-01-01T00:00:00Z", "fake-secret",
 )
-type Document = dict[str, dict[str, Any]]
 
 
 @pytest.fixture(autouse=True)
@@ -64,22 +63,18 @@ def no_queue(monkeypatch: pytest.MonkeyPatch) -> Mock:
     return wait
 
 
-def _edit(path: Path, change: Callable[[Document], object]) -> None:
-    document: Document = yaml.safe_load(path.read_text(encoding="utf-8"))
-    _ = change(document)
+def _edit(path: Path, section: str, change: Callable[[dict[str, Any]], object]) -> None:
+    """Изменить секцию по пути через точку; пустой путь — корень документа."""
+    document: Any = yaml.safe_load(path.read_text(encoding="utf-8"))
+    target = document
+    for key in filter(None, section.split(".")):
+        target = target[key]
+    _ = change(target)
     path.write_text(yaml.safe_dump(document), encoding="utf-8")
 
 
 def _update(path: Path, section: str, values: dict[str, Any]) -> None:
-    """Обновить секцию по пути через точку; пустой путь — корень документа."""
-
-    def change(document: Document) -> None:
-        target: Any = document
-        for key in filter(None, section.split(".")):
-            target = target[key]
-        target.update(values)
-
-    _edit(path, change)
+    _edit(path, section, lambda target: target.update(values))
 
 
 def _set_flag(path: Path, name: str, enabled: bool) -> None:
@@ -146,12 +141,12 @@ def _break_syntax(path: Path) -> None:
 
 
 def _drop_required_key(path: Path) -> None:
-    _edit(path, lambda document: document["revocation_cache"].pop("cooldown_ttl_s"))
+    _edit(path, "revocation_cache", lambda target: target.pop("cooldown_ttl_s"))
 
 
 def _underfund_next_hop(path: Path) -> None:
     # Минимум равен min_attempt_budget_s (4.0) плюс 1.0 с.
-    _edit(path, lambda document: document["budgets"].update(split_reserve_next_hop_s=4.99))
+    _update(path, "budgets", {"split_reserve_next_hop_s": 4.99})
 
 
 @pytest.mark.parametrize("corrupt", [_break_syntax, _drop_required_key, _underfund_next_hop, Path.unlink])
@@ -224,10 +219,8 @@ def test_integer_yaml_literals_load_as_float(policy_file: Path) -> None:
     _update(policy_file, "revocation_cache", {"cooldown_ttl_s": 300})
     _update(policy_file, "budgets", {"disconnect_poll_s": 1})
     config = load_failover_config()
-    values = (
-        config.queue_classes["A"].wait_cap_s, config.revocation_cache.cooldown_ttl_s,
-        config.budgets.disconnect_poll_s,
-    )
+    budgets, cache = config.budgets, config.revocation_cache
+    values = (config.queue_classes["A"].wait_cap_s, cache.cooldown_ttl_s, budgets.disconnect_poll_s)
     assert values == (5.0, 300.0, 1.0) and {type(value) for value in values} == {float}
 
 
@@ -240,17 +233,27 @@ def test_integer_yaml_literals_load_as_float(policy_file: Path) -> None:
     ("queue_classes", {"D": {}}, "Unknown keys in queue_classes: D"),
     ("queue_classes.A", {"extra": 1}, "Unknown keys in queue_classes.A: extra"),
     ("queue_classes.A", {"max_depth": 0}, "max_depth must be positive"),
+    ("queue_classes.A", {"max_depth": 2048}, "max_depth must be <= 1024"),
+    ("queue_classes.A", {"max_depth": 10**20}, "max_depth must be <= 1024"),
     ("queue_classes.B", {"models": ["Claude-Haiku-5-5"]}, "overlaps another queue class"),
+    ("queue_classes.B", {"models": [f"{MODEL}-high"]}, f"overlaps another queue class: {MODEL}-high"),
     ("hysteresis", {"ema_alpha": 0}, "ema_alpha must be in"),
     ("hysteresis", {"restore_s_eff_le_s": 6.0, "trip_s_eff_gt_s": 6.0}, "must be below trip_s_eff_gt_s"),
     ("overflow", {"openkodo_deepseek_reserve": 6, "openkodo_overflow_budget": 5}, "must cover openkodo_deepseek"),
     ("budgets", {"disconnect_poll_s": 0}, "disconnect_poll_s must be positive"),
     ("budgets", {"disconnect_poll_s": -1}, "disconnect_poll_s must be positive"),
+    ("budgets", {"disconnect_poll_s": 6.0}, "disconnect_poll_s must be <= 5.0"),
+    ("queue_classes.A", {"wait_cap_s": 0.2}, "disconnect_poll_s must not exceed wait_cap_s"),
 ])
 def test_invalid_policy_is_rejected(policy_file: Path, section: str, values: dict[str, Any], message: str) -> None:
     _update(policy_file, section, values)
     with pytest.raises(FailoverConfigError, match=message):
         _ = load_failover_config()
+
+
+def test_effort_alias_with_single_owner_keeps_class(policy_file: Path) -> None:
+    _update(policy_file, "queue_classes.A", {"models": [MODEL, f"{MODEL}-high"]})
+    assert PoolWaitQueue(load_failover_config()).classify_model(f"{MODEL}-high") == "A"
 
 
 def test_reload_rebuilds_queue_only_when_disconnect_poll_changes(policy_file: Path) -> None:
