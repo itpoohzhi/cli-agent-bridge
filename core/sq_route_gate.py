@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from core.drain_policy import MIN_RETRY_AFTER_S
 from core.provider_route_scope import backend_matches_provider
+from core.refusal_dispatch_policy import encode_sq_gate_refusal_wire, unpack_sq_gate_refusal_message
 from core.refusal_policy import SQGateRefusal
 from core.sq_http_boundary import (
     SQ_PERSISTENCE_ERRORS, SQ_STORAGE_BODY, SQ_STORAGE_RETRY_AFTER_S, SQ_STORAGE_UNAVAILABLE,
@@ -60,11 +61,9 @@ def build_sq_gate_refusal(retry_after_s: int, message: str) -> SQGateRefusal:
     """Формирует локальный SQ-отказ с Retry-After без учёта в SQ-исходах."""
     headers = {"Retry-After": str(max(MIN_RETRY_AFTER_S, retry_after_s))}
     return SQGateRefusal(
-        status_code=503,
-        response_headers=headers,
-        response_body=message,
-        error_code="model_penalized",
-        local_trusted=True,
+        status_code=503, response_headers=headers,
+        response_body=encode_sq_gate_refusal_wire(message, "model_penalized"),
+        error_code="model_penalized", local_trusted=True,
     )
 
 def _supports_kwarg(fn: Callable[..., object], name: str) -> bool:
@@ -199,9 +198,7 @@ def _evaluate_pairs(
             return True, None
         if _is_single_route_protected(runtime, route_count):
             return _evaluate_single_route_denied(runtime, denied, now, ingress)
-        return False, max(
-            MIN_RETRY_AFTER_S, runtime.owner.min_review_after_s(denied, now)
-        )
+        return False, max(MIN_RETRY_AFTER_S, runtime.owner.min_review_after_s(denied, now))
 
 _DEFAULT_EVALUATE_PAIRS = _evaluate_pairs
 
@@ -215,21 +212,23 @@ def _call_evaluate_pairs(
         return fn(runtime, model_id, transport_id, route_count=rc, ingress=ingress)
     return fn(runtime, model_id, transport_id, route_count=rc)
 
-def _reject_quarantined(route: PostRoute, message: str, retry_after_s: int) -> bool:
+def _reject_quarantined(route: PostRoute, message: str, retry_after_s: int, *, allow_defer: bool = True) -> bool:
     """Отклоняет запрос на SQ-гейте и пробрасывает заголовок Retry-After."""
     refusal = build_sq_gate_refusal(retry_after_s, message)
-    headers = dict(refusal.response_headers)
+    extra_headers = {
+        k: v for k, v in refusal.response_headers if k.lower() not in ("content-type", "content-length")
+    }
     handler = getattr(route, "handler", None)
-    if getattr(handler, "_transport_attempt", None) is not None:
+    if allow_defer and getattr(handler, "_transport_attempt", None) is not None:
         raise refusal  # Defer the client response until the route walk is exhausted.
     reject_fn = getattr(handler, "_reject", None)
     if callable(reject_fn) and _supports_extra_headers(reject_fn):
-        reject_fn(refusal.status_code, refusal.error_code, message, route.model_id, route.model_len, extra_headers=headers)
+        reject_fn(refusal.status_code, refusal.error_code, message, route.model_id, route.model_len, extra_headers=extra_headers)
         return False
     send_fn = getattr(handler, "_send", None)
     if callable(send_fn) and _supports_extra_headers(send_fn):
-        payload = {"error": {"message": message, "type": refusal.error_code, "code": refusal.error_code}}
-        send_fn(refusal.status_code, payload, extra_headers=headers)
+        payload = {"error": {"code": refusal.error_code, "type": refusal.error_code, "message": message}}
+        send_fn(refusal.status_code, payload, extra_headers=extra_headers)
         return False
     raise RuntimeError(
         "SQ gate: handler supports neither _reject(..., extra_headers=...) "
@@ -295,6 +294,7 @@ def emit_gated_route_failure(route: Any, error: Any, refusals: Any, skipped: Any
         else:
             _ = handle_sq_http_error(route.handler, cause, model_id=route.model_id, model_len=route.model_len)
     elif isinstance(error, SQGateRefusal):
-        _reject_quarantined(route, error.response_body.decode("utf-8"), int(dict(error.response_headers)["Retry-After"]))
+        msg = unpack_sq_gate_refusal_message(error.response_body)
+        _reject_quarantined(route, msg, int(dict(error.response_headers)["Retry-After"]), allow_defer=False)
     else:
         emit_route_failure(route, error, refusals, skipped, retry_after)

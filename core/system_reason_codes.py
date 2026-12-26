@@ -148,6 +148,7 @@ REFUSAL_TELEMETRY_EXTRA_SAFE_CODES: Final[frozenset[str]] = frozenset(
         "upstream_unavailable",
         "upstream_stream_error",
         "proxy_connect_failed",
+        "model_penalized",
     )
 )
 

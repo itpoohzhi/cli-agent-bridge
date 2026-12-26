@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from core.quota_classifier import QuotaRules
+from core.refusal_dispatch_policy import AttemptErrorAction, classify_attempt_error
 from core.resilience import RetryPolicy
 from core.retry_control import RouteCandidate
 from core.route_attempts import RouteRefusal
@@ -131,13 +132,13 @@ def current_retry_policy() -> RetryPolicyEngine:
 
 
 def record_final_failure(
-    route: Any,
-    spec: Any,
-    error: BaseException,
-    ports: Any,
-    route_count: int,
-) -> None:
+    route: Any, spec: Any, error: BaseException, ports: Any, route_count: int,
+) -> RouteRefusal | None:
     """Record route CB/quota state only after retry rotation is exhausted."""
+    action = classify_attempt_error(error)
+    if action is AttemptErrorAction.LOCAL_NEUTRAL:
+        # Локальный neutral-отказ не должен затрагивать route CB.
+        return None
     now = time.monotonic()
     candidate = RouteCandidate(
         spec.backend,
@@ -155,17 +156,17 @@ def record_final_failure(
     )
     if guard.blocked:
         guard.release()
-        return
+        return None
     try:
-        if isinstance(error, RouteRefusal):
-            guard.record_error(
+        if action is AttemptErrorAction.UPSTREAM_REFUSAL and isinstance(error, RouteRefusal):
+            return guard.record_error(
                 error,
                 route.host,
                 ports._route_failover(route, spec.backend),
                 QuotaRules.from_config(),
             )
-        else:
-            guard.record_exception(error)
+        guard.record_exception(error)
+        return None
     finally:
         guard.release()
 
@@ -176,9 +177,10 @@ def make_record_final_failure(
     ports: Any,
     route_count: int,
 ) -> Any:
-    def record(backend: str, error: BaseException) -> None:
+    def record(backend: str, error: BaseException) -> RouteRefusal | None:
         spec = by_backend.get(backend)
         if spec is not None:
-            record_final_failure(route, spec, error, ports, route_count)
+            return record_final_failure(route, spec, error, ports, route_count)
+        return None
 
     return record
