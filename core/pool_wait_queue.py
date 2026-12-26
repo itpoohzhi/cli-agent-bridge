@@ -87,11 +87,12 @@ class PoolWaitQueue:
     """
 
     def __init__(
-        self, config: FailoverConfig, *, disconnect_poll_s: float = 0.25
+        self, config: FailoverConfig, *, disconnect_poll_s: float | None = None
     ) -> None:
-        if not math.isfinite(disconnect_poll_s) or disconnect_poll_s <= 0:
+        poll_s = config.budgets.disconnect_poll_s if disconnect_poll_s is None else disconnect_poll_s
+        if not (math.isfinite(poll_s) and poll_s > 0):
             raise ValueError("disconnect_poll_s must be finite and positive")
-        self._disconnect_poll_s: Final = disconnect_poll_s
+        self._disconnect_poll_s: Final = poll_s
         self._classes: Final = config.queue_classes
         self._class_by_model: Final[dict[str, str]] = {}
         for name, settings in self._classes.items():

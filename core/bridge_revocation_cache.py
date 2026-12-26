@@ -128,7 +128,11 @@ class PoolResilienceRuntime:
         if previous is None:
             return fresh
         old = previous.config
-        same_queue = (old.queue_classes, old.hysteresis) == (config.queue_classes, config.hysteresis)
+        same_queue = (
+            old.queue_classes, old.hysteresis, old.budgets.disconnect_poll_s
+        ) == (
+            config.queue_classes, config.hysteresis, config.budgets.disconnect_poll_s
+        )
         same_cache = old.revocation_cache == config.revocation_cache
         return cls(
             config, previous.queue if same_queue else fresh.queue,
