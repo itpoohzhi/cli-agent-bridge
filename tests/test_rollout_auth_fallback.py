@@ -1,14 +1,15 @@
 # pyright: strict
 """REQ-002: lazy secure dotenv fallback, control-char validation, traceback hygiene and rotation."""
 from __future__ import annotations
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from email.message import Message
 import inspect
 import json
 import os
 from pathlib import Path
 import plistlib
-from types import MappingProxyType, TracebackType
+import traceback
+from types import MappingProxyType
 from typing import cast
 from urllib.request import Request
 import pytest
@@ -20,6 +21,7 @@ from deploy.rollout_model import AGY_PROFILE, HUB_PROFILE, RolloutError, Service
 from deploy.rollout_transaction import Config, Opener, active_generation
 
 _SECRET_SENTINEL = "S3CR3T-SENTINEL-DO-NOT-LEAK-94721"
+_OUTER_SECRET = "0UTER-S3CR3T-CALLER-51873"
 _SHA_OLD, _SHA_NEW = "a" * 40, "b" * 40
 _VM_OK = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:  200000.\nPages inactive:  1.\nPages speculative:  1.\n"
 
@@ -44,32 +46,31 @@ def _contains_sentinel(value: object, sentinel: str, seen: set[int]) -> bool:
     if isinstance(value, Mapping):
         return any(_contains_sentinel(k, sentinel, seen) or _contains_sentinel(v, sentinel, seen) for k, v in cast(Mapping[object, object], value).items())
     return isinstance(value, (list, tuple, set, frozenset)) and any(_contains_sentinel(i, sentinel, seen) for i in tuple(cast(Iterable[object], value)))
-def _assert_clean_branch2(exc: RolloutError, profile: ServiceProfile, reason: str, caplog_text: str, *, allow_param_environ: bool = False) -> None:
-    assert str(exc) == f"{' or '.join(profile.token_envs)} is required ({reason})"
-    assert all(x is None for x in (exc.__cause__, exc.__context__)) and _SECRET_SENTINEL not in str(exc) and _SECRET_SENTINEL not in caplog_text
-    cur: TracebackType | None = exc.__traceback__
-    assert cur is not None
-    callees: list[TracebackType] = []
-    while (cur := cur.tb_next) is not None:  # Skip pytest.raises frame; inspect auth_token and callees.
-        callees.append(cur)
-    assert any(f.tb_frame.f_code.co_name == "auth_token" for f in callees)
-    for f in callees:
-        loc = dict(f.tb_frame.f_locals)
-        if allow_param_environ and f.tb_frame.f_code.co_name == "auth_token":
-            loc.pop("environ", None)
-        assert {"raw_bytes", "text", "parsed"}.isdisjoint(loc)
-        assert not _contains_sentinel(loc, _SECRET_SENTINEL, set()), f"Sentinel leaked in {f.tb_frame.f_code.co_name}: {sorted(loc)}"
-def _assert_branch1(exc: RolloutError, profile: ServiceProfile) -> None:
-    assert str(exc) == f"{' or '.join(profile.token_envs)} is required" and all(x is None for x in (exc.__cause__, exc.__context__))
-def _expect_b1(profile: ServiceProfile, environ: Mapping[str, str] | None = None) -> None:
+def _assert_clean_frames(exc: RolloutError, environ: Mapping[str, str] | None) -> None:
+    assert (tb := exc.__traceback__) is not None
+    frames = [frame for frame, _ in traceback.walk_tb(tb.tb_next)]  # Skip pytest.raises frame; inspect auth_token and callees.
+    assert any(f.f_code.co_name == "auth_token" for f in frames)
+    for f in frames:
+        loc = dict(f.f_locals)
+        assert {"raw_bytes", "text", "parsed"}.isdisjoint(loc) and (environ is None or all(v is not environ for v in loc.values()))
+        assert not _contains_sentinel(loc, _SECRET_SENTINEL, set()), f"Sentinel leaked in {f.f_code.co_name}: {sorted(loc)}"
+def _expect_error(profile: ServiceProfile, reason: str | None = None, environ: Mapping[str, str] | None = None) -> None:
+    before = dict(environ or {})
     with pytest.raises(RolloutError) as exc_info:
-        auth_token(profile) if environ is None else auth_token(profile, environ=environ)
-    _assert_branch1(exc_info.value, profile)
+        try:  # Every refusal is raised inside an active caller except block.
+            raise RuntimeError(_OUTER_SECRET)
+        except RuntimeError:
+            auth_token(profile) if environ is None else auth_token(profile, environ=environ)
+    exc = exc_info.value
+    assert str(exc) == f"{' or '.join(profile.token_envs)} is required" + (f" ({reason})" if reason else "")
+    assert exc.__cause__ is None and exc.__context__ is None and exc.__suppress_context__ is True
+    assert all(x not in "".join(traceback.format_exception(exc)) for x in (_SECRET_SENTINEL, _OUTER_SECRET))
+    assert dict(environ or {}) == before
+    _assert_clean_frames(exc, environ)
 def _expect_b2(profile: ServiceProfile, reason: str, caplog: pytest.LogCaptureFixture, environ: Mapping[str, str] | None = None) -> None:
-    with pytest.raises(RolloutError) as exc_info:
-        auth_token(profile) if environ is None else auth_token(profile, environ=environ)
-    _assert_clean_branch2(exc_info.value, profile, reason, caplog.text, allow_param_environ=environ is not None)
-def _install_io_spies(monkeypatch: pytest.MonkeyPatch, *, spy_resolve: bool = False) -> dict[str, int]:
+    _expect_error(profile, reason, environ)
+    assert _SECRET_SENTINEL not in caplog.text
+def _install_io_spies(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
     calls, orig_r, orig_res = {"read": 0, "resolve": 0}, rollout_model.read_secure_common_env_bytes, rollout_model.resolve_env_file_path
     def spy_read(path: Path, *, expected_uid: int | None = None, max_bytes: int = MAX_COMMON_ENV_BYTES) -> tuple[bytes, int, int]:
         calls["read"] += 1
@@ -78,26 +79,22 @@ def _install_io_spies(monkeypatch: pytest.MonkeyPatch, *, spy_resolve: bool = Fa
         calls["resolve"] += 1
         return orig_res(environ)
     monkeypatch.setattr(rollout_model, "read_secure_common_env_bytes", spy_read)
-    if spy_resolve:
-        monkeypatch.setattr(rollout_model, "resolve_env_file_path", spy_res)
+    monkeypatch.setattr(rollout_model, "resolve_env_file_path", spy_res)
     return calls
 
 @pytest.fixture(autouse=True)
-def _isolated_auth_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def _isolated_auth_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for key in ("BRIDGE_KEY", "DROID_DSH_BRIDGE_KEY", "AGY_BRIDGE_KEY", "HUB_API_KEY", "OPENAI_API_KEY"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("BRIDGE_ENV_FILE_PATH", str(tmp_path / "missing.env"))
-    yield
 
 def test_hub_priority_and_foreign_key_rejection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     f = _write_secure_env(tmp_path / "hub.env", "HUB_API_KEY=ignored-hub\nOPENAI_API_KEY=ignored-oai\nAGY_BRIDGE_KEY=ignored-agy\nBRIDGE_KEY=file-primary\nDROID_DSH_BRIDGE_KEY=file-secondary\n")
     monkeypatch.setenv("BRIDGE_ENV_FILE_PATH", str(f))
     for env_kv, text, exp in (
-        ({}, None, "file-primary"),
-        ({}, "BRIDGE_KEY=   \nDROID_DSH_BRIDGE_KEY=file-secondary\n", "file-secondary"),
+        ({}, None, "file-primary"), ({}, "BRIDGE_KEY=   \nDROID_DSH_BRIDGE_KEY=file-secondary\n", "file-secondary"),
         ({"DROID_DSH_BRIDGE_KEY": "env-secondary"}, "BRIDGE_KEY=file-primary\n", "env-secondary"),
-        ({"BRIDGE_KEY": "   "}, None, "env-secondary"),
-        ({"BRIDGE_KEY": "env-primary"}, None, "env-primary"),
+        ({"BRIDGE_KEY": "   "}, None, "env-secondary"), ({"BRIDGE_KEY": "env-primary"}, None, "env-primary"),
     ):
         _setenv(monkeypatch, env_kv)
         if text is not None:
@@ -107,12 +104,12 @@ def test_hub_priority_and_foreign_key_rejection(tmp_path: Path, monkeypatch: pyt
         monkeypatch.delenv(k)
     _setenv(monkeypatch, {"HUB_API_KEY": "ignored-hub", "OPENAI_API_KEY": "ignored-oai", "AGY_BRIDGE_KEY": "ignored-agy"})
     _write_secure_env(f, "HUB_API_KEY=ignored\nOPENAI_API_KEY=ignored\nAGY_BRIDGE_KEY=ignored\n")
-    _expect_b1(HUB_PROFILE)
+    _expect_error(HUB_PROFILE)
 
 def test_agy_strict_scope_ignores_hub_and_foreign_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     f = _write_secure_env(tmp_path / "agy.env", "BRIDGE_KEY=hub-1\nDROID_DSH_BRIDGE_KEY=hub-2\nHUB_API_KEY=hub-3\nOPENAI_API_KEY=oai\n")
     _setenv(monkeypatch, {"BRIDGE_ENV_FILE_PATH": str(f), "BRIDGE_KEY": "env-hub-1", "DROID_DSH_BRIDGE_KEY": "env-hub-2", "HUB_API_KEY": "env-hub-3", "OPENAI_API_KEY": "env-oai"})
-    _expect_b1(AGY_PROFILE)
+    _expect_error(AGY_PROFILE)
     _write_secure_env(f, "BRIDGE_KEY=hub-1\nAGY_BRIDGE_KEY=agy-from-file\n")
     assert auth_token(AGY_PROFILE) == "agy-from-file"
     monkeypatch.setenv("AGY_BRIDGE_KEY", "agy-from-env")
@@ -127,12 +124,15 @@ def test_preserves_raw_token_without_stripping(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setenv("BRIDGE_ENV_FILE_PATH", str(_write_secure_env(tmp_path / "raw.env", f'BRIDGE_KEY="{raw}"\n')))
     assert auth_token(HUB_PROFILE) == raw
 
-@pytest.mark.parametrize("mapping", [{}, {"BRIDGE_KEY": "   "}, {"BRIDGE_KEY": "", "DROID_DSH_BRIDGE_KEY": "\t"}])
-def test_explicit_environ_performs_zero_file_io(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mapping: dict[str, str]) -> None:
+@pytest.mark.parametrize(("mapping", "reason"), [
+    ({}, None), ({"BRIDGE_KEY": "   "}, None), ({"BRIDGE_KEY": "", "DROID_DSH_BRIDGE_KEY": "\t"}, None),
+    ({"BRIDGE_KEY": f"{_SECRET_SENTINEL}\r"}, "invalid_token_control_char"),
+    ({"BRIDGE_KEY": "   ", "HUB_API_KEY": _SECRET_SENTINEL}, None), ({"HUB_API_KEY": _SECRET_SENTINEL}, None)])
+def test_explicit_environ_performs_zero_file_io(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mapping: dict[str, str], reason: str | None) -> None:
     f = _write_secure_env(tmp_path / "valid.env", "BRIDGE_KEY=file-tok\nAGY_BRIDGE_KEY=file-agy\n")
     _setenv(monkeypatch, {"BRIDGE_ENV_FILE_PATH": str(f), "BRIDGE_KEY": "os-env-tok", "AGY_BRIDGE_KEY": "os-env-agy"})
-    calls = _install_io_spies(monkeypatch, spy_resolve=True)
-    _expect_b1(HUB_PROFILE, mapping)
+    calls = _install_io_spies(monkeypatch)
+    _expect_error(HUB_PROFILE, reason, mapping)
     assert calls == {"read": 0, "resolve": 0}
     assert auth_token(HUB_PROFILE, environ={"BRIDGE_KEY": "explicit-tok"}) == "explicit-tok"
     assert calls == {"read": 0, "resolve": 0}
@@ -170,7 +170,7 @@ def test_file_not_found_fails_closed_without_home_fallback(tmp_path: Path, monke
         monkeypatch.setenv("HOME", str(home))
         monkeypatch.setenv("BRIDGE_ENV_FILE_PATH", path) if path else monkeypatch.delenv("BRIDGE_ENV_FILE_PATH", raising=False)
         for profile in (HUB_PROFILE, AGY_PROFILE):
-            _expect_b1(profile)
+            _expect_error(profile)
     monkeypatch.setenv("HOME", str(fake_home))
     assert (auth_token(HUB_PROFILE), auth_token(AGY_PROFILE)) == ("home-hub", "home-agy")
 
@@ -184,7 +184,7 @@ def test_dotenv_grammar_and_unclosed_quote_cases(tmp_path: Path, monkeypatch: py
         assert auth_token(HUB_PROFILE) == exp
         assert dict(os.environ) == before
     _write_secure_env(f, 'BRIDGE_KEY="unclosed\n')
-    _expect_b1(HUB_PROFILE)
+    _expect_error(HUB_PROFILE)
     assert dict(os.environ) == before
 
 def test_branch2_fs_path_type_and_mode_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:

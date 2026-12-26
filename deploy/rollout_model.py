@@ -9,7 +9,7 @@ from pathlib import Path
 import plistlib
 import re
 import sys
-from typing import NamedTuple, cast
+from typing import NamedTuple, NoReturn, cast
 
 _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
@@ -125,19 +125,38 @@ def _resolve_dotenv_token(token_envs: tuple[str, ...]) -> tuple[str | None, str 
     return _extract_token_or_reason(parsed, token_envs)
 
 
-def auth_token(profile: ServiceProfile = HUB_PROFILE, environ: Mapping[str, str] | None = None) -> str:
+def _resolve_auth_token_or_reason(
+    profile: ServiceProfile,
+    environ: Mapping[str, str] | None,
+) -> tuple[str | None, str | None]:
     if environ is not None:
-        token, reason = _extract_token_or_reason(environ, profile.token_envs)
-    else:
-        token, reason = _extract_token_or_reason(os.environ, profile.token_envs)
-        if token is None and reason is None:
-            token, reason = _resolve_dotenv_token(profile.token_envs)
+        return _extract_token_or_reason(environ, profile.token_envs)
+    token, reason = _extract_token_or_reason(os.environ, profile.token_envs)
+    if token is None and reason is None:
+        return _resolve_dotenv_token(profile.token_envs)
+    return token, reason
+
+
+def _raise_clean_rollout_error(message: str) -> NoReturn:
+    """Поднять `RolloutError` без ссылок на активное исключение вызывающей стороны."""
+    try:
+        raise RolloutError(message)
+    except RolloutError as err:
+        err.__cause__ = None
+        err.__context__ = None
+        err.__suppress_context__ = True
+        raise
+
+
+def auth_token(profile: ServiceProfile = HUB_PROFILE, environ: Mapping[str, str] | None = None) -> str:
+    try:
+        token, reason = _resolve_auth_token_or_reason(profile, environ)
+    finally:
+        environ = None  # traceback кадра не должен удерживать mapping с секретами
     if token is not None:
         return token
     msg = " or ".join(profile.token_envs) + " is required"
-    if reason is not None:
-        raise RolloutError(f"{msg} ({reason})")
-    raise RolloutError(msg)
+    _raise_clean_rollout_error(msg if reason is None else f"{msg} ({reason})")
 
 
 def _resolved(raw: str | None) -> Path:
