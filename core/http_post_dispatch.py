@@ -19,11 +19,11 @@ from typing import Any, cast
 
 from core import first_progress_policy as _first_progress_policy
 from core import manifest_dialect_dispatch as _mdd
+from core.delivery_methods import RESIDENT_INLINE_METHODS
 from core.exec_loop_facade import dispatch_passthrough_entry
 from core.exec_profile_dispatch import (
     apply_exec_plan_to_ctx, authorize_route_execution,
-    bind_managed_execution,
-    cleanup_post_execution,
+    bind_managed_execution, cleanup_post_execution,
     execution_session_id,
     finalize_route_execution,
     serve_native_with_exec,
@@ -506,7 +506,7 @@ def _render_native(
     if images or host._is_title_request(ctx["messages"], tools, request):
         ctx["route"] = "image" if images else "title"
     image_method = (route.model.get("images") or {}).get("method")
-    prompt_images = [] if image_method in ("msp-inline-image", "codex-inline-image") else images
+    prompt_images = [] if image_method in RESIDENT_INLINE_METHODS else images
     overhead = host.compute_tools_budget_overhead(tools, choice, bool(prompt_images))
     handler._instr_truncated = False
     instr = handler._prompt_guard(
