@@ -8,6 +8,7 @@ from subprocess import Popen, TimeoutExpired
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast, final
 
+from adapters.agy_cid_binding import resume_anchor_scope
 from adapters.agy_resume_config_io import agy_resume_config_sha256
 from adapters.agy_resume_config_io import sync_resume_config_digests
 from adapters.agy_resume_guard import ResumeCidMismatch, ResumeLineGuard
@@ -159,7 +160,10 @@ class AgyTurnResume:
         if not attempt.is_resume or target is None:
             return execute(attempt)
         try:
-            return execute(attempt)
+            with resume_anchor_scope(
+                attempt.ctx, self._anchor_provider, attempt.note_post_ack_anchor
+            ):
+                return execute(attempt)
         except (ResumeCidMismatch, BrokenPipeError) as exc:
             if self._lifecycle.is_closed() or self._lifecycle.is_draining():
                 raise BackendUnavailable("agy_draining_or_overloaded") from exc
@@ -243,8 +247,4 @@ class AgyTurnResume:
             return req.attempt("claim_lost", target)
         tokens = record.input_tokens
         target = CommitTarget(store, key, fp, full, epoch, tokens, True, on, grace)
-        attempt = req.attempt(decision.reason, target, record.cid, decision.delta)
-        if self._anchor_provider is not None:
-            anchor = self._anchor_provider(record.cid)
-            attempt.anchor_idx = anchor if anchor is not None and anchor >= 0 else None
-        return attempt
+        return req.attempt(decision.reason, target, record.cid, decision.delta)

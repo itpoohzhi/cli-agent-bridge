@@ -209,16 +209,13 @@ def _read[T](
 
 
 def _steps(
-    conn: sqlite3.Connection,
-    cfg: SqliteReadConfig,
-    watermark: int,
-    hooks: SqliteReadHooks,
+    conn: sqlite3.Connection, cfg: SqliteReadConfig, start: int, hooks: SqliteReadHooks
 ) -> SqliteSnapshot:
     batch = min(cfg.max_batch_bytes, _MAX_BYTES)
     if cfg.max_blob_bytes > _MAX_BYTES:
         batch = max(cfg.max_batch_bytes, cfg.max_blob_bytes)
     cap = min(cfg.max_blob_bytes, batch)
-    params = (cfg.step_type, watermark, *cfg.statuses)
+    params = (cfg.step_type, start, *cfg.statuses)
     limit = min(cfg.max_rows, _MAX_ROWS)
     sql = f"SELECT idx, status, {_LENGTH} {_FILTER} ORDER BY idx ASC LIMIT ?"
     bounded = "substr(CAST(step_payload AS BLOB), 1, ?)"
@@ -258,9 +255,14 @@ def read_sqlite_snapshot(
     conv_dir: Path | None = None,
     hooks: SqliteReadHooks = _DEFAULT_HOOKS,
 ) -> SqliteSnapshot:
+    def query(conn: sqlite3.Connection) -> SqliteSnapshot:
+        try:
+            return _steps(conn, config, watermark, hooks)
+        except ValueError:
+            return SqliteSnapshot(SqliteReadStatus.INCOMPATIBLE, (), "invalid_step")
+
     if min(config.max_rows, config.max_blob_bytes, config.max_batch_bytes) <= 0:
         return SqliteSnapshot(SqliteReadStatus.ERROR, (), "invalid_limits")
-    query = partial(_steps, cfg=config, watermark=watermark, hooks=hooks)
     status, snap = _read(db_path, conv_dir, config.busy_timeout_ms / 1000, hooks, query)
     return snap or SqliteSnapshot(status, (), status.value)
 

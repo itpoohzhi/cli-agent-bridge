@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -9,7 +10,14 @@ import pytest
 from adapters import agy_cid_binding as cid
 from adapters import agy_resume_config_io as resume
 from adapters import agy_sqlite_ro as ro
-from adapters.agy_reasoning_runner import AgyReasoningRunner, RunnerConfig
+from adapters.agy_config import AGY_DYNAMIC_CONFIG_ENV, AgyConfigResolver
+from adapters.agy_reasoning_runner import (
+    AgyReasoningRunner,
+    RunnerConfig,
+    evaluate_sqlite_reasoning_policy,
+)
+from adapters.agy_runtime import AgyRuntime
+from adapters.agy_state import AgyAdapterState
 from core import agy_reasoning_flags as flags
 from core import agy_reasoning_fsm as fsm
 from core.agy_reasoning_proto import ProtoExtractStatus as Status
@@ -224,6 +232,55 @@ def test_empty_and_sealed_deliveries_skip_callback() -> None:
     assert runner._deliver((fsm.EmitReasoningDelta(0, "late", 1, True),)) is False
     assert deliveries == []
     assert runner.metrics().emitted_bytes == 0
+
+
+@pytest.mark.parametrize("json_enabled", [True, False], ids=["json-on", "json-off"])
+@pytest.mark.parametrize(
+    ("env_value", "env_permits"),
+    [
+        pytest.param(None, True, id="unset"),
+        pytest.param("", True, id="empty"),
+        pytest.param("  ", True, id="whitespace"),
+        ("1", True),
+        ("true", True),
+        ("yes", True),
+        ("on", True),
+        ("unknown", True),
+        (" 0 ", False),
+        (" FaLsE ", False),
+        (" nO ", False),
+        (" OfF ", False),
+    ],
+)
+def test_sqlite_reasoning_env_veto_matches_health(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    json_enabled: bool,
+    env_value: str | None,
+    env_permits: bool,
+) -> None:
+    """RW-009 (F-029): only explicit negative env tokens can veto JSON opt-in."""
+    monkeypatch.delenv(AGY_DYNAMIC_CONFIG_ENV, raising=False)
+    if env_value is None:
+        monkeypatch.delenv(flags.SQLITE_REASONING_ENV_KEY, raising=False)
+    else:
+        monkeypatch.setenv(flags.SQLITE_REASONING_ENV_KEY, env_value)
+    path = tmp_path / "dynamic_config.json"
+    _ = path.write_text(json.dumps({flags.SQLITE_REASONING_JSON_KEY: json_enabled}))
+    runtime = AgyRuntime(
+        AgyAdapterState("test", tmp_path / "ns"), AgyConfigResolver(tmp_path, {})
+    )
+
+    decision = evaluate_sqlite_reasoning_policy(config_path=path)
+    reason = "enabled" if env_permits else "env_disabled"
+    assert (decision.enabled, decision.reason) == (
+        json_enabled and env_permits,
+        reason if json_enabled else "json_disabled",
+    )
+    assert decision.env_permits is env_permits
+    assert runtime.health_snapshot(draining=False)["sqlite_reasoning_mode"] == (
+        "live" if decision.enabled else "off"
+    )
 
 
 def test_empty_config_path_has_no_digest(monkeypatch: pytest.MonkeyPatch) -> None:

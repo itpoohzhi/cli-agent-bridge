@@ -10,6 +10,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNTIME = "adapters/agy_runtime.py"
+DELIVERY = "adapters/agy_turn_delivery.py"
 RUNNER = "adapters/agy_reasoning_runner.py"
 STREAM = "adapters/agy_turn_stream.py"
 
@@ -119,10 +120,15 @@ def test_unwired_features_unknown(feature: str) -> None:
 @pytest.mark.parametrize(
     ("path", "function", "symbol"),
     (
-        (RUNTIME, "_eligible_dir", "evaluate_sqlite_reasoning_policy"),
-        (RUNTIME, "_read_anchor", "read_sqlite_max_idx"),
-        (RUNTIME, "__init__", "AgyTurnStream"),
-        (RUNTIME, "prepare", "AgyReasoningRunner"),
+        (DELIVERY, "_eligible_dir", "evaluate_sqlite_reasoning_policy"),
+        (DELIVERY, "_read_anchor", "read_sqlite_max_idx"),
+        (DELIVERY, "__init__", "AgyTurnStream"),
+        (DELIVERY, "bind", "attach_runner"),
+        (DELIVERY, "_advance", "_read_anchor"),
+        (RUNTIME, "execute_turn", "_run_attempt"),
+        (RUNTIME, "_run_attempt", "_eligible_dir"),
+        (RUNTIME, "_run_attempt", "prepare"),
+        (RUNTIME, "prepare", "TurnRunner"),
         (RUNTIME, "guarded", "extract_control_cid"),
         (RUNTIME, "_deliver_framed", "start"),
         (RUNNER, "evaluate_sqlite_reasoning_policy", "resolve_sqlite_reasoning_flag"),
@@ -134,6 +140,28 @@ def test_sqlite_reasoning_turn_path_calls(
 ) -> None:
     """Источник вызывается на пути хода, запись в health_snapshot не в счёт."""
     assert symbol in _called_names(path, function)
+
+
+def test_runtime_delegates_to_turn_delivery() -> None:
+    """В prepare имя AgyReasoningRunner ссылается на подкласс из модуля доставки."""
+    runtime = ast.parse((ROOT / RUNTIME).read_text(encoding="utf-8"))
+    imports = {
+        alias.asname or alias.name: alias.name
+        for node in runtime.body
+        if isinstance(node, ast.ImportFrom)
+        and node.module == "adapters.agy_turn_delivery"
+        for alias in node.names
+    }
+    assert imports["_Delivery"] == "_Delivery"
+    assert imports["_eligible_dir"] == "_eligible_dir"
+    assert imports["AgyReasoningRunner"] == "TurnRunner"
+    delivery = ast.parse((ROOT / DELIVERY).read_text(encoding="utf-8"))
+    assert any(
+        isinstance(base, ast.Name) and base.id == "AgyReasoningRunner"
+        for node in delivery.body
+        if isinstance(node, ast.ClassDef) and node.name == "TurnRunner"
+        for base in node.bases
+    )
 
 
 def test_sqlite_reasoning_every_wiring_ref_verified() -> None:
