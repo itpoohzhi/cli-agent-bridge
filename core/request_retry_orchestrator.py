@@ -8,6 +8,7 @@ from typing import Any
 
 from core.backend_adapter import PreSendTransientError as AdapterPreSendError
 from core.error_taxonomy import BridgeErrorCode, map_bridge_failure_code
+from core.refusal_dispatch_policy import is_sq_outcome_eligible
 from core.refusal_error_view import extract_refusal_error_view
 from core.refusal_policy import UpstreamStreamRefusal
 from core.request_retry_scope import RequestRetryScope
@@ -132,8 +133,10 @@ def failure_kind(error: BaseException, policy_engine: RetryPolicyEngine | None =
 class RequestRetryOrchestrator:
     """Budget includes same-route, failover, keepalive and empty retries alike."""
 
-    record_final_failure: Callable[[str, BaseException], None] | None = None
+    record_final_failure: Callable[[str, BaseException], RouteRefusal | None] | None = None
     deferred_error: BaseException | None = None
+    effective_error: RouteRefusal | None = None
+    _effective_error_source: BaseException | None = None
     _last_error: BaseException | None = None
     _policy_engine: RetryPolicyEngine | None = None
     fallback_count: int = 0
@@ -163,18 +166,30 @@ class RequestRetryOrchestrator:
         if callable(meta):
             meta(retry_count=max(self.attempts - 1, 0), fallback_count=self.fallback_count)
 
+    def effective_error_for(self, error: BaseException) -> RouteRefusal | None:
+        """Возвращает итоговый отказ CB только для исходного исключения error."""
+        return self.effective_error if self._effective_error_source is error else None
+
     def should_defer_failure(self, error: BaseException) -> bool:
         """Defer CB/quota recording while a retryable attempt may still rotate."""
+        if not is_sq_outcome_eligible(error):
+            # Локальный neutral-отказ никогда не откладывается в deferred_error.
+            return False
         if not self.policy_engine.facade_enabled:
             return False
         kind = failure_kind(error, self.policy_engine)
         return kind in ("presend", "transport", "transient") and self._allowed(error)
 
-    def _record_deferred(self, backend: str, error: BaseException) -> None:
+    def _record_deferred(self, backend: str, error: BaseException) -> RouteRefusal | None:
         if self.deferred_error is error:
             self.deferred_error = None
             if self.record_final_failure is not None:
-                self.record_final_failure(backend, error)
+                recorded = self.record_final_failure(backend, error)
+                if recorded is not None:
+                    self.effective_error = recorded
+                    self._effective_error_source = error
+                return recorded
+        return None
 
     def _allowed(self, error: BaseException) -> bool:
         scope, kind = self.scope, failure_kind(error)
@@ -234,6 +249,8 @@ class RequestRetryOrchestrator:
             try:
                 execute(backend)
                 self.deferred_error = None
+                self.effective_error = None
+                self._effective_error_source = None
                 return
             except (RouteRefusal, PreSendTransientError, AdapterPreSendError) as error:
                 self._last_error = error
