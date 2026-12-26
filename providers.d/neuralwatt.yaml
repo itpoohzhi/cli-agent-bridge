@@ -3,10 +3,10 @@
 manifest_version: 1
 provider_id: neuralwatt
 kind: passthrough
-enabled: true
+enabled: false  # Отключён 2026-12-26 по прямой команде владельца (исключён из всех моделей).
 required: false
 priority: 5
-routing: {weight: 100}
+routing: {weight: 0}
 owned_by: neuralwatt
 failover: {statuses: [402, 403, 429, 503], error_types: [permission_error, credit_exhausted, payment_required, rate_limit_error], message_markers: [credit, quota, payment, insufficient], pool: neuralwatt, pool_label: 'NeuralWatt', quota_failover_opt_in: true}
 transport:

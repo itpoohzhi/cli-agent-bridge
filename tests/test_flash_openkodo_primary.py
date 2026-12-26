@@ -41,7 +41,7 @@ def _limit(payload: Mapping[str, object], entry: Mapping[str, object]) -> object
 def test_catalog_keeps_openkodo_primary_and_each_route_owns_its_cap() -> None:
     routes = _flash_routes()
     assert [(backend, weight) for backend, weight, _ in routes] == [
-        ("openkodo", 100), ("opencode-go", 0), ("neuralwatt", 0),
+        ("openkodo", 100), ("opencode-go", 0),
     ]
     primary, reserve = routes[0][2], routes[1][2]
     omitted = fx.make_budget_incident_payload()

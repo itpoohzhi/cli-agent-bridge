@@ -35,8 +35,9 @@ def test_neuralwatt_manifest_declares_canonical_kimi_k31() -> None:
     assert dict(loaded.rejected_providers) == {}
     by_id = {m.provider_id: m for m in loaded.manifests}
     nw = by_id["neuralwatt"]
+    assert nw.enabled is False
     assert nw.priority == 5
-    assert nw.routing.weight == 100
+    assert nw.routing.weight == 0
     assert "kimi-k3.1-pro" in nw.discovery.static
     assert "kimi-k3.1-pro-flex" not in nw.discovery.static
     assert nw.family_rule.exact_map["kimi-k3.1-pro"] == "Moonshot"
@@ -52,33 +53,32 @@ def test_compiled_kimi_primary_neuralwatt_100pct_and_failover_chain() -> None:
     fleet = _load_fleet()
     models_by_id = {m["id"]: m for m in fleet["models"]}
     kimi = models_by_id["kimi-k3.1-pro"]
-    assert kimi["backend"] == "neuralwatt"
-    assert kimi["efforts"] == ["off", "low", "medium", "high", "xhigh", "max"]
+    assert kimi["backend"] == "dashscope-intl"
+    assert kimi["efforts"] == ["off", "low", "medium", "high", "xhigh"]
     assert kimi["default_effort"] == "high"
-    assert kimi["context_window"] == 1048560
-    assert kimi["max_tokens"] == 131072
+    assert kimi["context_window"] == 1000000
+    assert kimi["max_tokens"] == 65536
     assert "weight_sources" not in kimi["routing"]
 
     routes = {r["backend"]: (r["weight"], r["priority"]) for r in kimi["routing"]["routes"]}
     assert routes == {
-        "neuralwatt": (100, 5),
         "dashscope-intl": (0, 10),
         "dashscope-intl-k2": (0, 11),
         "dashscope-intl-k3": (0, 12),
         "dashscope-intl-k4": (0, 13),
     }
+    assert "neuralwatt" not in routes
     assert "neuralwatt-flex" not in routes
 
-    expected = ["neuralwatt", *DASHSCOPE_FAILOVER]
+    expected = list(DASHSCOPE_FAILOVER)
     for i in range(100):
         assert list(route_order("kimi-k3.1-pro", kimi, f"seed-{i}")) == expected
 
-    for eff in ("off", "low", "medium", "high", "xhigh", "max"):
+    for eff in ("off", "low", "medium", "high", "xhigh"):
         assert fleet["aliases"][f"kimi-k3.1-pro-{eff}"] == {
-            "backend_id": "kimi-k3.1-pro",
-            "backend": "neuralwatt",
-            "effort": eff,
+            "backend_id": "kimi-k3.1-pro", "backend": "dashscope-intl", "effort": eff,
         }
+    assert "kimi-k3.1-pro-max" not in fleet["aliases"]
 
     # qwen4-max stays 100% on dashscope-intl primary
     qwen = models_by_id["qwen4-max"]
@@ -136,10 +136,19 @@ def _kimi_base_request() -> dict:
 
 
 def test_kimi_prepare_route_request_neuralwatt_effort_map() -> None:
-    fleet = _load_fleet()
-    kimi = next(m for m in fleet["models"] if m["id"] == "kimi-k3.1-pro")
-    nw_route = next(r for r in kimi["routing"]["routes"] if r["backend"] == "neuralwatt")
-    nw_selected = {**kimi, **nw_route, "backend": "neuralwatt"}
+    nw_manifest = load_manifests(providers_dir(), ADAPTER_KINDS).manifests
+    nw = next(m for m in nw_manifest if m.provider_id == "neuralwatt")
+    rule = nw.rule_for("kimi-k3.1-pro")
+    assert rule is not None
+    nw_selected = {
+        "id": "kimi-k3.1-pro",
+        "backend": "neuralwatt",
+        "efforts": list(rule.fields["efforts"]),
+        "default_effort": rule.fields["default_effort"],
+        "context_window": rule.fields["context_window"],
+        "max_tokens": rule.fields["max_tokens"],
+        "input": list(rule.fields["input"]),
+    }
 
     prepared_nw = prepare_route_request(
         _kimi_base_request(),
@@ -153,8 +162,7 @@ def test_kimi_prepare_route_request_neuralwatt_effort_map() -> None:
     assert prepared_nw["top_p"] == 0.9
     assert prepared_nw["max_tokens"] == 131072
 
-    nw_manifest = load_manifests(providers_dir(), ADAPTER_KINDS).manifests
-    nw_params = next(m for m in nw_manifest if m.provider_id == "neuralwatt").params
+    nw_params = nw.params
     adapter = SimpleNamespace(
         id="neuralwatt",
         config={"params": {"effort_field": nw_params.effort_field, "effort_map": nw_params.effort_map}},
@@ -199,9 +207,9 @@ def test_model_blocks_ssot_includes_neuralwatt_for_kimi() -> None:
 
 def test_compile_from_disk_neuralwatt_kimi_k31_primary() -> None:
     res = compile_from_disk(kinds=ADAPTER_KINDS)
-    assert res.fleet["backends"]["neuralwatt"]["base_url"]
+    assert res.fleet["backends"]["neuralwatt"]["enabled"] is False
     kimi = next(m for m in res.fleet["models"] if m["id"] == "kimi-k3.1-pro")
-    assert kimi["backend"] == "neuralwatt"
+    assert kimi["backend"] == "dashscope-intl"
     assert kimi["routing"]["algorithm"] == ROUTING_ALGORITHM
 
 

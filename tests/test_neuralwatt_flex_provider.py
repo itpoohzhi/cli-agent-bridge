@@ -19,7 +19,8 @@ def test_neuralwatt_flex_manifest_loaded_and_valid() -> None:
     assert "neuralwatt-flex" in by_id
     m = by_id["neuralwatt-flex"]
     assert m.kind == "passthrough"
-    assert m.enabled is True
+    assert m.enabled is False
+    assert m.routing.weight == 0
     assert m.owned_by == "neuralwatt-flex"
     assert m.limits.max_concurrent == 20
     assert m.limits.timeout_s == 600
@@ -30,12 +31,13 @@ def test_neuralwatt_flex_compiled_into_fleet_json() -> None:
     assert "neuralwatt-flex" in fleet["backends"]
     backend = fleet["backends"]["neuralwatt-flex"]
     assert backend["base_url"] == "http://127.0.0.1:10830/neuralwatt/v1"
+    assert backend["enabled"] is False
     assert backend["api_key_env"] == "NEURALWATT_API_KEY"
     assert backend["max_concurrent"] == 20
 
     models_by_id = {m["id"]: m for m in fleet["models"]}
     assert "kimi-k3.1-pro-flex" in models_by_id
-    assert models_by_id["kimi-k3.1-pro"]["backend"] == "neuralwatt"
+    assert models_by_id["kimi-k3.1-pro"]["backend"] == "dashscope-intl"
     kimi = models_by_id["kimi-k3.1-pro-flex"]
     assert kimi["backend"] == "neuralwatt-flex"
     assert kimi["name"] == "Kimi K3.1 Pro Flex (NeuralWatt)"
@@ -110,8 +112,9 @@ def test_neuralwatt_concurrency_budget_20_each() -> None:
 
 def test_neuralwatt_three_route_backfill_invariant() -> None:
     data = _load_yaml("neuralwatt")
+    assert data["enabled"] is False
     assert data["priority"] == 5
-    assert data["routing"]["weight"] == 100
+    assert data["routing"]["weight"] == 0
     assert "deepseek-v4.1-flash-speed" in data["discovery"]["static"]
     speed = data["models_overrides"]["deepseek-v4.1-flash-speed"]
     assert speed["upstream_model"] == "deepseek-v4.1-flash"

@@ -39,7 +39,7 @@ PRIMARY = {
     "claude-sonnet-5-5-droid": "droid",
     "gemini-3.8-flash-droid": "droid",
     "claude-opus-5-5": "claude-p",
-    "claude-haiku-5-5": "claude-p",
+    "claude-haiku-5-5": "opencode-go-claude",
     "gemini-4-carbon": "agy",
     "gpt-6.1-terra": "codex",
 }
@@ -48,7 +48,7 @@ ALTERNATES = {
     "gpt-6.1-terra": ["openai-key-2", "openai-key-3"],
     # В каталоге один backend claude-p (флагман) и agy; прежний bridge-http alias удалён.
     "claude-sonnet-5-5": ["agy", "droid"],
-    "claude-haiku-5-5": ["opencode-go-claude", "openkodo"],
+    "claude-haiku-5-5": ["claude-p", "openkodo"],
 }
 DIRECT_MODELS = (
     "deepseek-v4.1-flash",
@@ -195,7 +195,7 @@ def test_provider_priorities() -> None:
         "muse": 10,
         "codex": 10,
         "opencode-go": 10,
-        "opencode-go-claude": 15,
+        "opencode-go-claude": 10,
         "opencode-zen": 50,
         "openai-key-2": 20,
         "openai-key-3": 20,
@@ -222,7 +222,7 @@ def test_primary_and_alternates_follow_priority(compiled: Any) -> None:
         assert compiled.sidecar["models"][mid]["alternates"] == [
             {"provider": provider} for provider in DIRECT_ALTERNATES[mid]
         ]
-    assert compiled.sidecar["models"]["kimi-k3.1-pro"]["provider"] == "neuralwatt"
+    assert compiled.sidecar["models"]["kimi-k3.1-pro"]["provider"] == "dashscope-intl"
     assert compiled.rejected == {} and compiled.rejected_providers == {}
 
 
@@ -313,14 +313,13 @@ def test_suffix_aliases_match_pinned_ids_and_catalog(compiled: Any) -> None:
         else:
             assert aliases[key] == entry
     by_id = {m["id"]: m for m in compiled.fleet["models"]}
-    for entry in aliases.values():
+    for alias_id, entry in aliases.items():
         model = by_id[entry.get("backend_id", entry.get("target"))]
-        if "backend" in entry:
-            assert entry["backend"] in {
-                model["backend"],
-                *(r["backend"] for r in model.get("routing", {}).get("routes", [])),
-            }
-        assert entry.get("effort", entry.get("default_effort")) in model["efforts"]
+        assert entry["backend"] in {
+            model["backend"],
+            *(r["backend"] for r in model.get("routing", {}).get("routes", [])),
+        }, alias_id
+        assert entry.get("effort", entry.get("default_effort")) in model["efforts"], alias_id
 
 
 @pytest.mark.parametrize(

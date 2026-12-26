@@ -300,9 +300,13 @@ def test_real_fleet_modalities(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(server, "FLEET", fleet)
         for model_id, modalities in expected.items():
             assert server._model_modalities({}, model_id) == modalities, model_id
-    for mid in ("claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"):
+    for mid, expected in (
+        ("claude-sonnet-5-5", ("claude-p", "unverified")),
+        ("claude-opus-5-5", ("claude-p", "unverified")),
+        ("claude-haiku-5-5", ("opencode-go-claude", "confirmed")),
+    ):
         m = compiled["models"][mid]
-        assert m["backend"] == "claude-p" and m["images"]["status"] == "unverified"
+        assert (m["backend"], m["images"]["status"]) == expected
     for model_id, route_inputs in {
         "claude-sonnet-5-5": {"claude-p": ["text"]},
         "claude-haiku-5-5": {"claude-p": ["text"], "opencode-go-claude": ["text", "image"]},

@@ -164,7 +164,7 @@ def test_write_ahead_before_sink_and_no_replay(enabled: Path, broken: bool) -> N
 def test_missing_or_untrusted_identity_cannot_retry(enabled: Path, operation: str, trusted: bool) -> None:
     with ledger_request_scope(make_route(operation, trusted)):
         reservation = facade._begin_retry_request(RetryBudgetConfig(), 4)
-        assert reservation.max_total_attempts == 1
+        assert reservation.max_total_attempts == (2 if (not operation and trusted) else 1)
         with pytest.raises(PreSendTransientError):
             with ledger_attempt_scope():
                 raise PreSendTransientError('presend')
@@ -228,10 +228,13 @@ def test_permanent_failures_cannot_retry(enabled: Path, status: int) -> None:
         with pytest.raises(RouteRefusal):
             with ledger_attempt_scope():
                 raise RouteRefusal(status)
-        assert _state(enabled) == ('TERMINAL', 1)
-        with pytest.raises(RouteRefusal):
-            with ledger_attempt_scope():
-                pytest.fail('permanent operation replayed')
+        # Empty-body 403 stays TERMINAL (fail-closed).
+        failover = status == 401
+        assert _state(enabled) == ('UNCOMMITTED' if failover else 'TERMINAL', 1)
+        if not failover:
+            with pytest.raises(RouteRefusal):
+                with ledger_attempt_scope():
+                    pytest.fail('permanent operation replayed')
         reservation.release_unused()
 
 

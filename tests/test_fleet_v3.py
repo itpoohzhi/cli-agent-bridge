@@ -113,7 +113,7 @@ class TestLiveFleetV3(unittest.TestCase):
         catalog = server._build_catalog(data)
         self.assertEqual(catalog["order"], published_ids(data))
         self.assertEqual(catalog["models"]["claude-sonnet-5-5"]["backend"], "claude-p")
-        self.assertEqual(catalog["models"]["claude-haiku-5-5"]["backend"], "claude-p")
+        self.assertEqual(catalog["models"]["claude-haiku-5-5"]["backend"], "opencode-go-claude")
         self.assertEqual(catalog["models"]["gemini-4-neon"]["backend"], "agy")
         self.assertEqual(catalog["models"]["gemini-4-carbon"]["backend"], "agy")
         self.assertEqual(catalog["models"]["gemini-4-hydrogen"]["backend"], "agy")
@@ -127,7 +127,7 @@ class TestLiveFleetV3(unittest.TestCase):
         self.assertEqual(
             catalog["models"]["deepseek-v4.1-flash"]["backend"], "openkodo"
         )
-        self.assertEqual(catalog["models"]["kimi-k3.1-pro"]["backend"], "neuralwatt")
+        self.assertEqual(catalog["models"]["kimi-k3.1-pro"]["backend"], "dashscope-intl")
         for mid in MUSE_MODELS:
             model = catalog["models"][mid]
             self.assertEqual(model["backend"], "muse")
@@ -148,7 +148,8 @@ class TestLiveFleetV3(unittest.TestCase):
         self.assertFalse(raw_v3()["backends"]["droid"]["enabled"])
         self.assertEqual(catalog["default_model"], "muse-wonder-full-1.0")
         self.assertNotIn("grok-4.7", catalog["models"])
-        self.assertEqual(catalog["models"]["glm-5.3"]["backend"], "neuralwatt")
+        self.assertFalse(raw_v3()["backends"]["neuralwatt"]["enabled"])
+        self.assertNotIn("glm-5.3", catalog["models"])
 
     def test_technical_ref_and_limits_preserved(self):
         catalog = server._build_catalog(raw_v3())

@@ -104,8 +104,8 @@ def test_fleet_haiku_routes_include_openkodo_reserve() -> None:
         for r in _model(_fleet(), "claude-haiku-5-5")["routing"]["routes"]
     }
     assert routes == {
-        "claude-p": (100, 10, 128000),
-        "opencode-go-claude": (0, 15, 128000),
+        "opencode-go-claude": (100, 10, 128000),
+        "claude-p": (0, 15, 128000),
         "openkodo": (0, 20, 64000),
     }
 
@@ -173,14 +173,12 @@ def test_fleet_logical_flash_primary_is_openkodo_with_opencode_go_reserve() -> N
     assert routes == {
         "openkodo": (100, 3),
         "opencode-go": (0, 4),
-        "neuralwatt": (0, 5),
     }
     # Каждый резерв обязан нести собственный upstream-ID: иначе merge унаследует 1214 от primary.
     upstream = {r["backend"]: r.get("upstream_model") for r in model["routing"]["routes"]}
     assert upstream == {
         "openkodo": "deepseek-v4.1-flash-1214",
         "opencode-go": "deepseek-v4.1-flash",
-        "neuralwatt": "deepseek-v4.1-flash",
     }
     from core.fallback_route_select import _merge_route_entry
     from core.http_post_routing import prepare_route_request
@@ -190,12 +188,12 @@ def test_fleet_logical_flash_primary_is_openkodo_with_opencode_go_reserve() -> N
         prepared = prepare_route_request({"model": "deepseek-v4.1-flash"}, merged, "deepseek-v4.1-flash")
         assert prepared["model"] == upstream[route["backend"]]
     for seed in (f"order-{i}" for i in range(32)):
-        assert list(route_order("deepseek-v4.1-flash", model, seed)) == ["openkodo", "opencode-go", "neuralwatt"]
+        assert list(route_order("deepseek-v4.1-flash", model, seed)) == ["openkodo", "opencode-go"]
 
 
 def test_fleet_existing_models_untouched() -> None:
     fleet = _fleet()
-    assert _model(fleet, "claude-haiku-5-5")["backend"] == "claude-p"
+    assert _model(fleet, "claude-haiku-5-5")["backend"] == "opencode-go-claude"
     assert _model(fleet, "minimax-m4")["backend"] == "minimax-plan"
     assert _model(fleet, "gpt-6.1-terra")["backend"] == "codex"
 

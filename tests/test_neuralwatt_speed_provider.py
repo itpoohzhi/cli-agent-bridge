@@ -12,7 +12,6 @@ from core.param_adapter import strip_zero_temperature_for_reasoning
 from core.passthrough_facade import _selected
 from core.provider_manifest import load_manifests, providers_dir
 from core.routing_contract import parse_routes
-from core.transport_routing import route_order
 from core.zero_canon_http import filter_zero_canon_providers, should_forward_review_profile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,9 +23,9 @@ def test_neuralwatt_speed_manifest_loaded_and_quota_invariants() -> None:
     assert "neuralwatt-speed" in by_id
     m = by_id["neuralwatt-speed"]
     assert m.kind == "passthrough"
-    assert m.enabled is True
+    assert m.enabled is False
     assert m.priority == 4
-    assert m.routing.weight == 100
+    assert m.routing.weight == 0
     assert m.owned_by == "neuralwatt-speed"
     assert m.limits.max_concurrent == 20
     assert m.limits.quota_group == "neuralwatt-speed"
@@ -46,36 +45,27 @@ def test_neuralwatt_speed_compiled_routes_and_standard_backfill() -> None:
     fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
     assert "neuralwatt-speed" in fleet["backends"]
     backend = fleet["backends"]["neuralwatt-speed"]
+    assert backend["enabled"] is False
     assert backend["base_url"] == "http://127.0.0.1:10830/neuralwatt/v1"
     assert backend["api_key_env"] == "NEURALWATT_API_KEY"
     assert backend["max_concurrent"] == 20
 
     models_by_id = {m["id"]: m for m in fleet["models"]}
     ds_speed = models_by_id["deepseek-v4.1-flash-speed"]
-    assert ds_speed["backend"] == "neuralwatt-speed"
+    assert ds_speed["backend"] == "opencode-go"
+    assert ds_speed["upstream_model"] == "deepseek-v4.1-flash"
     assert ds_speed["efforts"] == ["off", "low", "high", "xhigh", "max"]
     assert ds_speed["default_effort"] == "xhigh"
-    assert ds_speed["context_window"] == 1048560
-    assert ds_speed["max_tokens"] == 393216
+    assert ds_speed["context_window"] == 1000000
+    assert ds_speed["max_tokens"] == 384000
+    assert "routing" not in ds_speed
 
-    routes = {r["backend"]: r for r in ds_speed["routing"]["routes"]}
-    assert set(routes) == {"neuralwatt-speed", "neuralwatt", "opencode-go"}
-    assert (routes["neuralwatt-speed"]["weight"], routes["neuralwatt-speed"]["priority"]) == (100, 4)
-    assert (routes["neuralwatt"]["weight"], routes["neuralwatt"]["priority"]) == (0, 5)
-    assert routes["neuralwatt"]["upstream_model"] == "deepseek-v4.1-flash"
-    assert (routes["opencode-go"]["weight"], routes["opencode-go"]["priority"]) == (0, 10)
-    assert routes["opencode-go"]["upstream_model"] == "deepseek-v4.1-flash"
-
-    for i in range(50):
-        order = list(route_order("deepseek-v4.1-flash-speed", ds_speed, f"seed-{i}"))
-        assert order == ["neuralwatt-speed", "neuralwatt", "opencode-go"]
-
-    # Non-speed Standard deepseek-v4.1-flash is owned by opencode-go; speed model above is untouched.
+    # Non-speed Standard deepseek-v4.1-flash is owned by openkodo with opencode-go reserve; neuralwatt* removed.
     ds_std = models_by_id["deepseek-v4.1-flash"]
-    assert ds_std["backend"] == "opencode-go"
+    assert ds_std["backend"] == "openkodo"
     assert {r["backend"]: r["weight"] for r in ds_std["routing"]["routes"]} == {
-        "neuralwatt": 0,
-        "opencode-go": 100,
+        "openkodo": 100,
+        "opencode-go": 0,
     }
     for suffix, effort in (
         ("off", "off"),
@@ -85,13 +75,15 @@ def test_neuralwatt_speed_compiled_routes_and_standard_backfill() -> None:
         ("max", "max"),
     ):
         alias = fleet["aliases"][f"deepseek-v4.1-flash-speed-{suffix}"]
-        assert alias == {"backend_id": "deepseek-v4.1-flash-speed", "backend": "neuralwatt-speed", "effort": effort}
+        assert alias == {"backend_id": "deepseek-v4.1-flash-speed", "backend": "opencode-go", "effort": effort}
 
 
 def test_backfill_route_rewrites_upstream_model_to_standard() -> None:
+    from core.routing_contract import RouteSpec
+
     fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
     ds_speed = next(m for m in fleet["models"] if m["id"] == "deepseek-v4.1-flash-speed")
-    specs = {spec.backend: spec for spec in parse_routes(ds_speed)}
+    assert parse_routes(ds_speed) == ()
     fake_host = SimpleNamespace(BACKENDS={"neuralwatt-speed": object(), "neuralwatt": object(), "opencode-go": object()})
 
     @dataclass_stub
@@ -101,46 +93,25 @@ def test_backfill_route_rewrites_upstream_model_to_standard() -> None:
 
     base_route = _Route(model=ds_speed, host=fake_host)
 
-    # Primary speed route sends deepseek-v4.1-flash-speed
-    sel_speed, _ = _selected(base_route, specs["neuralwatt-speed"])
-    prep_speed = prepare_route_request(
-        {"model": "deepseek-v4.1-flash-speed", "reasoning_effort": "xhigh", "messages": [{"role": "user", "content": "hi"}]},
-        sel_speed.model,
-        "deepseek-v4.1-flash-speed",
-    )
-    assert prep_speed["model"] == "deepseek-v4.1-flash-speed"
-
-    # Standard backfill route rewrites upstream model to deepseek-v4.1-flash (non-speed)
-    sel_std, _ = _selected(base_route, specs["neuralwatt"])
-    prep_std = prepare_route_request(
-        {"model": "deepseek-v4.1-flash-speed", "reasoning_effort": "xhigh", "messages": [{"role": "user", "content": "hi"}]},
-        sel_std.model,
-        "deepseek-v4.1-flash-speed",
-    )
-    assert prep_std["model"] == "deepseek-v4.1-flash"
-
-    # OpenCode Go backfill also rewrites upstream model to deepseek-v4.1-flash, accepts xhigh, and clamps max_tokens
-    sel_go, _ = _selected(base_route, specs["opencode-go"])
-    assert "xhigh" in sel_go.model["efforts"]
-    assert sel_go.model["default_effort"] == "xhigh"
-    prep_go = prepare_route_request(
+    # Active opencode-go route rewrites upstream model to deepseek-v4.1-flash and clamps max_tokens
+    prep_active = prepare_route_request(
         {
             "model": "deepseek-v4.1-flash-speed",
             "reasoning_effort": "xhigh",
             "max_tokens": 393216,
             "messages": [{"role": "user", "content": "hi"}],
         },
-        sel_go.model,
+        ds_speed,
         "deepseek-v4.1-flash-speed",
     )
-    assert prep_go["model"] == "deepseek-v4.1-flash"
-    assert prep_go["max_tokens"] == 384000
+    assert prep_active["model"] == "deepseek-v4.1-flash"
+    assert prep_active["max_tokens"] == 384000
 
     # OpenCode Go backfill off contract uses thinking: {type: disabled}
     from core.passthrough_effort_map import apply_prepared_off_patch
 
     off_go = apply_prepared_off_patch(
-        prep_go,
+        prep_active,
         {"model": "deepseek-v4.1-flash-speed", "reasoning_effort": "off"},
         {"model": "deepseek-v4.1-flash-speed", "reasoning_effort": "off"},
         SimpleNamespace(id="opencode-go", config={}),
@@ -148,6 +119,24 @@ def test_backfill_route_rewrites_upstream_model_to_standard() -> None:
     )
     assert off_go.get("thinking") == {"type": "disabled"}
     assert "reasoning_effort" not in off_go
+
+    # Synthetic Standard backfill route contract remains intact if ever re-enabled
+    sel_std, _ = _selected(
+        base_route,
+        RouteSpec(
+            route_id="neuralwatt",
+            backend="neuralwatt",
+            weight=0,
+            priority=5,
+            upstream_model="deepseek-v4.1-flash",
+        ),
+    )
+    prep_std = prepare_route_request(
+        {"model": "deepseek-v4.1-flash-speed", "reasoning_effort": "xhigh", "messages": [{"role": "user", "content": "hi"}]},
+        sel_std.model,
+        "deepseek-v4.1-flash-speed",
+    )
+    assert prep_std["model"] == "deepseek-v4.1-flash"
 
 
 def test_parse_route_rejects_empty_or_none_upstream_model() -> None:
@@ -185,16 +174,23 @@ def test_neuralwatt_speed_strips_zero_temp_and_enforces_zero_canon_isolation() -
     # Zero-Canon header isolation: external loopback georouter never receives X-Review-Profile
     assert should_forward_review_profile("http://127.0.0.1:10830/neuralwatt/v1", "") is False
 
-    # Zero-Canon provider allowlist admits neuralwatt-speed + neuralwatt + opencode-go on :10830
+    # Zero-Canon provider allowlist admits loopback :10830 georouter routes; compiled ds_speed has no routing block.
+    from core.routing_contract import RouteSpec
+
     fleet = json.loads((ROOT / "fleet.json").read_text(encoding="utf-8"))
     ds_speed = next(m for m in fleet["models"] if m["id"] == "deepseek-v4.1-flash-speed")
-    specs = parse_routes(ds_speed)
+    assert parse_routes(ds_speed) == ()
+    synthetic_specs = [
+        RouteSpec(route_id="neuralwatt", backend="neuralwatt", weight=0, priority=5),
+        RouteSpec(route_id="neuralwatt-speed", backend="neuralwatt-speed", weight=100, priority=4),
+        RouteSpec(route_id="opencode-go", backend="opencode-go", weight=0, priority=10),
+    ]
     provider_configs = {
         bid: fleet["backends"][bid]
         for bid in ("neuralwatt-speed", "neuralwatt", "opencode-go")
     }
     allowed = filter_zero_canon_providers(
-        specs,
+        synthetic_specs,
         model_id="deepseek-v4.1-flash-speed",
         provider_configs=provider_configs,
     )

@@ -12,6 +12,12 @@ from pathlib import Path
 from typing import Any
 
 from .contracts import _real_home
+from .egress import (
+    LEGACY_EGRESS_PORTS,
+    parse_proxy_url,
+    resolve_egress_front_port,
+    url_port_is_legacy as url_port_is_legacy,
+)
 
 
 def _pairs(value: Any) -> Iterator[tuple[str, str]]:
@@ -75,11 +81,24 @@ def resolve_oauth_client(
 def oauth_opener(url: str) -> urllib.request.OpenerDirector:
     if urllib.parse.urlparse(url).hostname in {"127.0.0.1", "localhost"}:
         return urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    port = os.environ.get("AGY_PROXY_PORT", "10820").strip() or "10820"
-    proxy = (
-        os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
-        or f"http://127.0.0.1:{port}"
-    )
+    proxy = ""
+    for name in ("HTTPS_PROXY", "HTTP_PROXY"):
+        value = os.environ.get(name, "")
+        canonical, port_val = parse_proxy_url(value)
+        if not canonical or (port_val is not None and port_val in LEGACY_EGRESS_PORTS):
+            continue
+        proxy = canonical
+        break
+    if not proxy:
+        port = os.environ.get("AGY_PROXY_PORT", "").strip()
+        if port and port.isascii() and port.isdecimal():
+            normalized_port = port.lstrip("0") or "0"
+            if len(normalized_port) <= 5:
+                port_number = int(normalized_port)
+                if 1 <= port_number <= 65535 and port_number not in LEGACY_EGRESS_PORTS:
+                    proxy = f"http://127.0.0.1:{port_number}"
+    if not proxy:
+        proxy = f"http://127.0.0.1:{resolve_egress_front_port(os.environ, _real_home(os.environ))}"
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({"http": proxy, "https": proxy})
     )
