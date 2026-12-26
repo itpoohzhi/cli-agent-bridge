@@ -2,7 +2,48 @@
 
 from __future__ import annotations
 
+import ast
+from pathlib import Path
+from types import MappingProxyType
+
 import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+RUNTIME = "adapters/agy_runtime.py"
+RUNNER = "adapters/agy_reasoning_runner.py"
+STREAM = "adapters/agy_turn_stream.py"
+
+# Флаг читается только для health, источник reasoning не создаётся.
+HEARTBEAT_ONLY = """
+from adapters.agy_reasoning_runner import evaluate_sqlite_reasoning_policy
+
+def health_snapshot():
+    enabled = evaluate_sqlite_reasoning_policy().enabled
+    return {"sqlite_reasoning_mode": "live" if enabled else "off"}
+"""
+
+
+def _call_name(call: ast.Call) -> str:
+    """Имя вызываемого, для getattr с литералом имя запрошенного атрибута."""
+    func = call.func
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    if not isinstance(func, ast.Name):
+        return ""
+    if func.id == "getattr" and isinstance(call.args[1], ast.Constant):
+        return str(call.args[1].value)
+    return func.id
+
+
+def _called_names(path: str, function: str) -> set[str]:
+    """Имена, вызванные внутри функции, с раскрытием as-импортов."""
+    nodes = list(ast.walk(ast.parse((ROOT / path).read_text(encoding="utf-8"))))
+    aliases = [a for n in nodes if isinstance(n, ast.ImportFrom) for a in n.names]
+    real = {a.asname: a.name for a in aliases if a.asname}
+    bodies = [n for n in nodes if isinstance(n, ast.FunctionDef) and n.name == function]
+    calls = [n for b in bodies for n in ast.walk(b) if isinstance(n, ast.Call)]
+    return {real.get(name, name) for name in map(_call_name, calls)}
+
 
 @pytest.mark.parametrize(
     "wiring_ref",
@@ -36,7 +77,7 @@ def test_wiring_verified_negative_cases() -> None:
 
 @pytest.mark.parametrize(
     "feature",
-    ("tool_emulation", "zero_canon", "lossless_delivery"),
+    ("sqlite_reasoning", "tool_emulation", "zero_canon", "lossless_delivery"),
 )
 def test_wired_features_covered(feature: str) -> None:
     """Подключённые на agy-пути контракты обязаны быть covered."""
@@ -47,10 +88,62 @@ def test_wired_features_covered(feature: str) -> None:
 
 @pytest.mark.parametrize(
     "feature",
-    ("ban_dash_p", "effort_required", "sqlite_reasoning", "session_continuity", "tool_call_cap"),
+    ("ban_dash_p", "effort_required", "session_continuity", "tool_call_cap"),
 )
 def test_unwired_features_unknown(feature: str) -> None:
     """Неподключённые контракты остаются unknown до Phase 4 (AD-001)."""
     from core import agy_protocol_parity as parity
 
     assert feature not in parity.hub_feature_coverage()
+
+
+@pytest.mark.parametrize(
+    ("path", "function", "symbol"),
+    (
+        (RUNTIME, "_eligible_dir", "evaluate_sqlite_reasoning_policy"),
+        (RUNTIME, "_read_anchor", "read_sqlite_max_idx"),
+        (RUNTIME, "__init__", "AgyTurnStream"),
+        (RUNTIME, "prepare", "AgyReasoningRunner"),
+        (RUNTIME, "guarded", "extract_control_cid"),
+        (RUNTIME, "_deliver_framed", "start"),
+        (RUNNER, "evaluate_sqlite_reasoning_policy", "resolve_sqlite_reasoning_flag"),
+        (STREAM, "_close_reasoning_lane", "stop_and_drain"),
+    ),
+)
+def test_sqlite_reasoning_turn_path_calls(
+    path: str, function: str, symbol: str
+) -> None:
+    """Источник вызывается на пути хода, запись в health_snapshot не в счёт."""
+    assert symbol in _called_names(path, function)
+
+
+def test_sqlite_reasoning_every_wiring_ref_verified() -> None:
+    """any() в coverage скрыл бы устаревшую ссылку, поэтому проверяется каждая."""
+    from core import agy_protocol_parity as parity
+
+    refs = parity.PROTOCOL_FEATURE_WIRING["sqlite_reasoning"]
+    assert refs
+    assert [ref for ref in refs if not parity._wiring_verified(ref)] == []
+
+
+@pytest.mark.parametrize("case", ("empty", "missing_symbol", "heartbeat_only"))
+def test_sqlite_reasoning_drops_without_consumer(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Пустая декларация, чужой символ и один heartbeat не дают covered."""
+    from core import agy_protocol_parity as parity
+
+    heartbeat = tmp_path / "heartbeat.py"
+    heartbeat.write_text(HEARTBEAT_ONLY, encoding="utf-8")
+    real = parity.PROTOCOL_FEATURE_WIRING
+    symbols = [ref.partition(":")[2] for ref in real["sqlite_reasoning"]]
+    refs = {
+        "empty": (),
+        "missing_symbol": (f"{RUNTIME}:definitely_missing_symbol",),
+        "heartbeat_only": tuple(f"{heartbeat}:{symbol}" for symbol in symbols),
+    }[case]
+    before = parity.hub_feature_coverage()
+    patched = MappingProxyType({**real, "sqlite_reasoning": refs})
+    monkeypatch.setattr(parity, "PROTOCOL_FEATURE_WIRING", patched)
+
+    assert set(before) - set(parity.hub_feature_coverage()) == {"sqlite_reasoning"}
