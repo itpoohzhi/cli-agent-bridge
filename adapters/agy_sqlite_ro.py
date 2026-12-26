@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Final
-from urllib.parse import quote
 
 from core.agy_reasoning_proto import (
     DEFAULT_MAX_STEP_BLOB_BYTES,
@@ -113,7 +112,7 @@ def _fetch(
 ) -> list[tuple[object, ...]]:
     register = hooks.register_conn
     conn = sqlite3.connect(
-        f"file:{quote(str(db_path))}?mode=ro",
+        f"{db_path.as_uri()}?mode=ro",
         uri=True,
         check_same_thread=False,
         timeout=max(0.001, config.busy_timeout_ms / 1000.0),

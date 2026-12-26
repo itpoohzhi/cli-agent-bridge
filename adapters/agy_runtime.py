@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from threading import Lock
-from typing import TypedDict, Unpack
+from typing import TypedDict, Unpack, cast
 
 # fmt: off
 from adapters.agy_cid_binding import AgyCidBinder, BindRequest, CidProvenance, resolve_conversations_dir
@@ -363,28 +363,30 @@ class AgyRuntime:
                     delivery.extend(self._clock() + delivery.snap.ext_idle_timeout_s)
                 yield text
 
-    def _consume(self, delivery: _Delivery, gate: SyntheticAckGate, lines: Iterator[str]) -> TurnResult:  # fmt: skip
+    def _consume(self, target: _Delivery | tuple[TurnContext, StreamSink | None], *rest: object) -> TurnResult:  # fmt: skip
         """Принимает финальный ответ только после всех ACK. EOF до терминала — отказ.
 
-        В agy-stream-json терминальный кадр повторяет полный ответ после дельт.
-        Реконсилятор ядра снимает дубль (инцидент dsh-agy-content-leak)."""
+        Аргументы: (delivery, gate, lines) или ((ctx, writer), snap, gate, lines, driver).
+        В agy-stream-json терминал повторяет ответ после дельт: ядро снимает дубль (инцидент dsh-agy-content-leak)."""
+        if isinstance(target, _Delivery):
+            gate, lines = cast("tuple[SyntheticAckGate, Iterator[str]]", rest)
+            stream, snap, driver = target.stream, target.snap, target.driver
+        else:
+            snap, gate, lines, driver = cast("tuple[AgyConfigSnapshot, SyntheticAckGate, Iterator[str], AgyStreamJsonDriver]", rest)  # fmt: skip
+            stream = _TurnStream(*target)
         if gate.pending_acks > 0:
             raise BackendProtocolError("agy_ack_gate_not_exhausted")
-        stream = delivery.stream
         try:
-            return self._pump(delivery, lines)
+            return self._pump(stream, snap, lines, driver)
         except LiveParserError as exc:
             # strict_live отклонил битый вызов инструмента: сырой текст клиенту не уходит.
             stream.cancel_hard("live_invalidated")
             return TurnResult(state="live_invalidated", rc=1, err=str(exc)[:500], events=(), usage=stream.usage)  # fmt: skip
 
-    def _pump(self, delivery: _Delivery, lines: Iterator[str]) -> TurnResult:
+    def _pump(self, stream: _TurnStream, snap: AgyConfigSnapshot, lines: Iterator[str], driver: AgyStreamJsonDriver) -> TurnResult:  # fmt: skip
         """Читает кадры до терминала или отсечки по лимиту вызовов."""
-        stream, snap, driver = delivery.stream, delivery.snap, delivery.driver
-        enabled = should_reconcile_protocol(self._driver_protocol(driver))
-        reconciler = TerminalTextReconciler(enabled=enabled)
-        cap = snap.max_tool_calls if snap.tool_call_cap_cutoff_enabled else 0
-        calls = 0
+        reconciler = TerminalTextReconciler(enabled=should_reconcile_protocol(self._driver_protocol(driver)))  # fmt: skip
+        cap, calls = snap.max_tool_calls if snap.tool_call_cap_cutoff_enabled else 0, 0
         for decoded in filter(None, map(driver.decode_line, lines)):
             chunk = reconciler.apply(decoded)
             if chunk.error:
@@ -407,8 +409,7 @@ class AgyRuntime:
         """Протокол драйвера для allowlist терминальной реконсиляции (паритет с resident-лейном)."""
         proto = getattr(driver, "protocol", None)
         if not isinstance(proto, str):
-            caps = getattr(driver, "capabilities", None)
-            proto = getattr(caps, "protocol_name", None)
+            proto = getattr(getattr(driver, "capabilities", None), "protocol_name", None)  # fmt: skip
         return proto if isinstance(proto, str) else None
 
     @staticmethod
@@ -446,8 +447,7 @@ class AgyRuntime:
         """Возвращает golden-снимок `:9887` из кэша состояния и политики без I/O БД."""
         if draining:
             return {"ok": False, "draining": True, "active": self.active_count()}
-        active, st = self.active_count(), self.state
-        snap = self.config_resolver.snapshot()
+        active, st, snap = self.active_count(), self.state, self.config_resolver.snapshot()  # fmt: skip
         path = getattr(snap, "dynamic_config_path", None)
         enabled = path and evaluate_sqlite_reasoning_policy(config_path=path).enabled
         with self._metrics_lock:
