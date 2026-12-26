@@ -12,8 +12,6 @@ _NON_JSON_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"text/plain", "text/
 
 
 def _is_json_object(text: str) -> bool:
-    if not text.startswith("{"):
-        return False
     try:
         return isinstance(json.loads(text), dict)
     except (ValueError, TypeError):
