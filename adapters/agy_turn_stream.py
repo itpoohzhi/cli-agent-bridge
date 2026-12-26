@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from threading import Event, Lock
 from typing import cast, final
 
+from adapters.agy_live_bridge import build_agy_live_bridge
 from adapters.agy_reasoning_runner import AgyReasoningRunner
 from core.agy_reasoning_flags import SqliteReasoningFlagDecision
 from core.agy_reasoning_fsm import EmitReasoningDelta, ExtendSlidingWindow, FsmEffect
@@ -24,12 +25,13 @@ from core.stdio_resident.disconnect_guard import (
     raise_client_disconnected,
 )
 from core.stdio_resident.runtime_types import ResidentStreamError
-from core.stdio_resident.tool_turn_outcome import LiveToolStreamBridge
 from core.turn_usage import UsageUpdate
 from core.turn_usage_accumulator import UsageAccumulator
 from core.turn_usage_result import make_turn_result, turn_usage_to_legacy
 
 __all__ = ("AgyTurnStream", "TurnStreamOptions")
+
+_Writer = StreamSink | Callable[[str, str], object]
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,12 +56,16 @@ class AgyTurnStream:
     def __init__(
         self,
         ctx: TurnContext,
-        sse_writer: StreamSink | Callable[[str, str], object] | None,
+        sse_writer: _Writer | None = None,
         *,
         options: TurnStreamOptions | None = None,
+        writer: _Writer | None = None,
     ) -> None:
+        # The former runtime._TurnStream accepted the keyword writer.
+        if writer is not None and sse_writer is not None:
+            raise TypeError("Pass only one of writer and sse_writer")
         self._ctx = ctx
-        self._writer = sse_writer
+        self._writer = sse_writer if writer is None else writer
         self._options = options or TurnStreamOptions()
         self._runner = self._options.runner
         self._texts: list[str] = []
@@ -69,14 +75,16 @@ class AgyTurnStream:
         self._stream_lock = Lock()
         self._cancel_event = Event()
         self._client_gone = self._content_barrier = self._marked = False
-        self._bridge: LiveToolStreamBridge | None = None
-        if ctx.emulate_tools:
-            self._bridge = LiveToolStreamBridge(
+        self._bridge = (
+            build_agy_live_bridge(
                 emulate_tools=True,
                 sse_writer=self._forward,
                 tool_schemas=ctx.tool_schemas,
                 tool_choice=getattr(ctx, "tool_choice", None),
             )
+            if ctx.emulate_tools
+            else None
+        )
 
     def attach_runner(self, runner: AgyReasoningRunner) -> None:
         """Bind late on a cold spawn. A closed lane stops the runner at once."""

@@ -1672,6 +1672,44 @@
         ],
         "strip_always": []
       }
+    },
+    "opencode-go-breakglass": {
+      "kind": "passthrough",
+      "enabled": false,
+      "owned_by": "opencode-go",
+      "max_concurrent": 1,
+      "base_url": "http://127.0.0.1:10830/go/v1",
+      "quota_group": "opencode-go-breakglass",
+      "api_key_ref": "file:~/.config/opencode/opencode-go.key",
+      "headers_from_json": {
+        "file": "~/.config/opencode/opencode.json",
+        "json_path": [
+          "provider",
+          "opencode-go",
+          "options",
+          "headers"
+        ],
+        "pick": [
+          "User-Agent"
+        ]
+      },
+      "per_request_headers": {
+        "x-opencode-session": "{session_affinity}"
+      },
+      "params": {
+        "effort_field": "none",
+        "effort_map": {
+          "off": {
+            "thinking": {
+              "type": "disabled"
+            }
+          }
+        },
+        "adaptive_whitelist": [
+          "thinking"
+        ],
+        "strip_always": []
+      }
     }
   },
   "models": [

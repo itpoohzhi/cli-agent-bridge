@@ -17,6 +17,7 @@ from typing import Final, cast
 from core import runtime_build_info
 from core.log_redaction import mask_credential_context
 from core.request_id import current_request_id
+from core.tool_call_envelope import EnvelopeKind, extract_tool_call_name, extract_tool_call_name_strict
 
 _HEAD_SHA_ENV: Final[str] = "BRIDGE_GIT_HEAD_SHA"
 _MISSING: Final[str] = "-"
@@ -33,7 +34,6 @@ _UNSAFE_VALUE_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._:/@+*-]+")
 class DuplicateJsonKeyError(ValueError):
     """Дубликат ключа JSON-объекта: fail-closed, ремонту не подлежит."""
 
-
 def reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     """`object_pairs_hook`: отклоняет повтор ключа на любом уровне вложенности."""
     parsed: dict[str, object] = {}
@@ -43,11 +43,9 @@ def reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, obj
         parsed[key] = value
     return parsed
 
-
 def loads_strict_no_dups(text: str) -> object:
     """`json.loads(strict=False)` без молчаливого last-wins."""
     return cast("object", json.loads(text, strict=False, object_pairs_hook=reject_duplicate_json_keys))
-
 
 def try_loads_no_dups(text: str) -> tuple[bool, object]:
     """Проба кандидата ремонта; дубликат ключа не проба, а окончательный отказ."""
@@ -58,28 +56,21 @@ def try_loads_no_dups(text: str) -> tuple[bool, object]:
     except (ValueError, RecursionError):
         return False, None
 
-
 @dataclass(frozen=True, slots=True)
 class ToolBlockTelemetryContext:
     """Контекст хода для строки лога; `-` означает «адаптер не сообщил»."""
-
     adapter: str = "-"
     model: str = "-"
     req_id: str = "-"
     repair_enabled: bool | None = None
     head_sha: str = "-"
 
-
 _UNBOUND: Final[ToolBlockTelemetryContext] = ToolBlockTelemetryContext()
-current_tool_block_telemetry: ContextVar[ToolBlockTelemetryContext] = ContextVar(
-    "current_tool_block_telemetry", default=_UNBOUND
-)
-
+current_tool_block_telemetry: ContextVar[ToolBlockTelemetryContext] = ContextVar("current_tool_block_telemetry", default=_UNBOUND)
 
 @contextmanager
 def bind_tool_block_telemetry(
-    *, adapter: str = "-", model: str = "-", req_id: str = "-",
-    repair_enabled: bool | None = None, head_sha: str = "-",
+    *, adapter: str = "-", model: str = "-", req_id: str = "-", repair_enabled: bool | None = None, head_sha: str = "-",
 ) -> Iterator[ToolBlockTelemetryContext]:
     """Привязывает контекст телеметрии на время блока `with`."""
     context = ToolBlockTelemetryContext(adapter, model, req_id, repair_enabled, head_sha)
@@ -89,18 +80,20 @@ def bind_tool_block_telemetry(
     finally:
         current_tool_block_telemetry.reset(token)
 
-
-def _syntax_class(body: str, error: json.JSONDecodeError | None) -> str:
-    skeleton = _JSON_STRING_RE.sub(lambda m: "" if m.group(1) else '"', body)
-    if error is not None and error.msg == "Extra data" and body.startswith("{"):
-        tail = body[error.pos :]
-        return "wrong_close_tag" if _WRONG_CLOSE_RE.search(tail) else "trailing_after_json"
-    depth = skeleton.count("{") - skeleton.count("}")
-    if depth == 1 and '"' not in skeleton and body.startswith("{") and body.endswith("}"):
+def _tail_or_brace_class(body: str, skeleton: str, error: json.JSONDecodeError) -> str | None:
+    if error.msg == "Extra data" and body.startswith("{"):
+        return "wrong_close_tag" if _WRONG_CLOSE_RE.search(body[error.pos :]) else "trailing_after_json"
+    if skeleton.count("{") - skeleton.count("}") == 1 and '"' not in skeleton and body.startswith("{") and body.endswith("}"):
         return "missing_outer_brace"
-    if error is not None and "escape" in error.msg:
+    return None
+
+def _syntax_class(body: str, error: json.JSONDecodeError) -> str:
+    skeleton = _JSON_STRING_RE.sub(lambda m: "" if m.group(1) else '"', body)
+    if (early := _tail_or_brace_class(body, skeleton, error)) is not None:
+        return early
+    if "escape" in error.msg:
         return "invalid_escape"
-    if error is not None and error.msg.startswith("Unterminated string"):
+    if error.msg.startswith("Unterminated string"):
         return "unterminated_string"
     if _WRONG_CLOSE_RE.search(skeleton):
         return "wrong_close_tag"
@@ -108,30 +101,41 @@ def _syntax_class(body: str, error: json.JSONDecodeError | None) -> str:
         return "lost_prefix"
     return "other_syntax"
 
+def _envelope_class(parsed: object) -> str:
+    """Класс конверта валидного JSON; стандартный сохраняет `other_syntax`."""
+    if not isinstance(parsed, dict):
+        return EnvelopeKind.NON_OBJECT_JSON.value
+    obj = cast("dict[str, object]", parsed)
+    unnamed = "name" not in obj and "function" not in obj and extract_tool_call_name(obj) is None
+    if unnamed and ("path" in obj or "file_path" in obj):
+        return EnvelopeKind.WRONG_ENVELOPE_PATH_AS_NAME.value
+    try:
+        # Перекодирование убирает сырые управляющие символы, допустимые лишь при `strict=False`.
+        verdict = extract_tool_call_name_strict(json.dumps(obj))
+    except (ValueError, RecursionError):
+        return "other_syntax"
+    return "other_syntax" if verdict.kind is EnvelopeKind.STANDARD else verdict.telemetry_class
 
 def classify_malformed_block(raw_block: str, *, err_pos: int | None = None) -> str:
-    """Детерминированный класс синтаксической формы блока (не намерения модели)."""
+    """Детерминированный класс синтаксиса или конверта блока (не намерения модели)."""
     del err_pos  # класс определяется только по самому блоку
     body = raw_block.strip()
     if body.startswith(("```", "~~~")):
         newline = body.find("\n")
         body = body[newline + 1 :] if newline != -1 else body[3:]
     body = body.strip().removesuffix("```").removesuffix("~~~").strip()
-    error: json.JSONDecodeError | None = None
     try:
-        _ = loads_strict_no_dups(body)
+        parsed = loads_strict_no_dups(body)
     except DuplicateJsonKeyError:
         return "duplicate_key"
     except json.JSONDecodeError as exc:
-        error = exc
+        return _syntax_class(body, exc)
     except (ValueError, RecursionError):
         return "other_syntax"
-    return _syntax_class(body, error)
-
+    return _envelope_class(parsed)
 
 def _field(value: str) -> str:
     return _UNSAFE_VALUE_RE.sub("_", mask_credential_context(value)) or _MISSING
-
 
 def _usable(value: str | None) -> str | None:
     """Значение поля или `None`, если оно пустое/`-` («адаптер не сообщил»)."""
@@ -139,7 +143,6 @@ def _usable(value: str | None) -> str | None:
         return None
     cleaned = value.strip()
     return None if cleaned in ("", _MISSING) else cleaned
-
 
 def _resolve_req_id(explicit: str) -> str:
     """Приоритет: явный контекст хода → `current_request_id` → `-`."""
@@ -149,14 +152,12 @@ def _resolve_req_id(explicit: str) -> str:
             return _field(cleaned)
     return _MISSING
 
-
 def _normalize_sha(raw: str) -> str:
     """Полный 40/64-hex SHA → первые 8 hex (нижний регистр); иначе строка через `_field`."""
     lowered = raw.strip().lower()
     if len(lowered) in _FULL_SHA_LENS and set(lowered) <= _HEX_DIGITS:
         return _field(lowered[:_SHA8_LEN])
     return _field(raw)
-
 
 def _probe_head_sha() -> str:
     """Полный SHA из SSOT-провенанса; любой сбой резолвера — `unknown`."""
@@ -165,19 +166,15 @@ def _probe_head_sha() -> str:
     except Exception:
         return _UNKNOWN_SHA
 
-
 class _ProcessHeadSha:
     """Единственный владелец процессного кэша SHA сборки (git — один раз на процесс)."""
-
     def __init__(self) -> None:
         self._value: str | None = None
         self._lock: Lock = Lock()
-
     def cache_clear(self) -> None:
         """Сбрасывает кэш: следующий вызов снова спросит провенанс."""
         with self._lock:
             self._value = None
-
     def __call__(self) -> str:
         """Хвост SHA; env `BRIDGE_GIT_HEAD_SHA` приоритетнее и не кэшируется."""
         declared = _usable(os.environ.get(_HEAD_SHA_ENV, ""))
@@ -190,11 +187,9 @@ class _ProcessHeadSha:
                 self._value = value
             return value
 
-
 # Приватный канонический владелец кэша: горячий путь не зависит от подмены публичного имени.
 _PROCESS_HEAD_SHA: Final[_ProcessHeadSha] = _ProcessHeadSha()
 resolve_head_sha: Final[_ProcessHeadSha] = _PROCESS_HEAD_SHA
-
 
 def format_malformed_telemetry_suffix(
     raw_block: str, *, err_pos: int | None = None, err_class: str | None = None
@@ -206,8 +201,5 @@ def format_malformed_telemetry_suffix(
     repair = _MISSING if context.repair_enabled is None else ("on" if context.repair_enabled else "off")
     declared_sha = _usable(context.head_sha)
     head_sha = _PROCESS_HEAD_SHA() if declared_sha is None else _field(declared_sha)
-    return (
-        f"class={_field(cls)} block_sha8={digest} adapter={_field(context.adapter)} "
-        f"model={_field(context.model)} req_id={_resolve_req_id(context.req_id)} "
-        f"repair={repair} head_sha={head_sha}"
-    )
+    return (f"class={_field(cls)} block_sha8={digest} adapter={_field(context.adapter)} "
+            f"model={_field(context.model)} req_id={_resolve_req_id(context.req_id)} repair={repair} head_sha={head_sha}")

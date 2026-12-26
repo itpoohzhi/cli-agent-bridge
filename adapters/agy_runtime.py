@@ -22,6 +22,7 @@ from typing import TypedDict, Unpack, cast
 from adapters.agy_cid_binding import AgyCidBinder
 from adapters.agy_config import AgyConfigResolver, AgyConfigSnapshot
 from adapters.agy_image_names import staged_image_name as _staged_image_name
+from adapters.agy_live_bridge import get_default_flag_store
 from adapters.agy_reasoning_runner import RunnerConfig, evaluate_sqlite_reasoning_policy
 from adapters.agy_turn_delivery import (
     _Delivery, _eligible_dir, _read_anchor as _read_anchor, TurnRunner as AgyReasoningRunner, turn_resources,
@@ -72,7 +73,10 @@ class AgyRuntime:
         self._clock = overrides.get("clock") or time.monotonic
         self._cid_binder, self._metrics_lock = AgyCidBinder(), Lock()
         self._sqlite_breaker_open, self._sqlite_drain_deadline_count = False, 0
-        self._resume = overrides.get("resume") or AgyTurnResume()
+        resume = overrides.get("resume")
+        self._resume = resume if resume is not None else AgyTurnResume(
+            flag_store=get_default_flag_store(), owns_flag_store=False,
+        )
         self._boot = time.time(), self._clock()
 
     @property

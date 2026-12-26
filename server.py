@@ -91,7 +91,9 @@ from tools.receipt_schema import (  # noqa: E402,F401
 )
 from core import exec_profile_host, hub_auth_keys  # noqa: E402
 from core.fleet_model_validation import IMPLEMENTED_METHODS as IMPLEMENTED_METHODS  # noqa: E402
-from core.sq_cache_lock import LockedCacheMirror, is_owned_record  # noqa: E402
+from core.sq_cache_lock import LockedCacheMirror  # noqa: E402
+from core.sq_http_boundary import handle_sq_http_error, is_sq_boundary_error, sq_request_boundary  # noqa: E402
+from core.sq_legacy_quota import QuotaCircuitBreakerCache  # noqa: E402
 from core.sq_composition import get_runtime as get_sq_runtime  # noqa: E402
 from core import canon_seen_guard as _canon_guard  # noqa: E402
 from core.canon_seen_guard import CanonPersistCfg, CanonPersistError  # noqa: E402
@@ -1542,122 +1544,6 @@ _CHAT_PATHS = ("/v1/chat/completions", "/chat/completions")
 _LOOPBACK_PEERS = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
 
-def _base_quota_model(model: str) -> str:
-    return re.sub(r"-(?:minimal|low|medium|high|xhigh|max)$", "", model)
-
-class QuotaCircuitBreakerCache:
-    """Thread-safe quota deadlines, persisted best-effort using wall-clock time."""
-    def __init__(self, path: Path | None = None) -> None:
-        self.path = Path(path or os.environ.get(
-            "BRIDGE_QUOTA_CACHE_PATH", "/tmp/cli-agent-bridge-429-cache.json"))
-        self.lock = threading.Lock()
-        self.entries: dict[str, dict] = {}
-        self._file_sig: tuple[int, int] | None = None
-        try:
-            self._load()
-        except (OSError, ValueError, UnicodeDecodeError):
-            pass
-    def _load(self) -> None:
-        try:
-            st = self.path.stat()
-            signature = (st.st_mtime_ns, st.st_size)
-            if signature == self._file_sig:
-                return
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            entries: dict[str, dict] = {}
-            now = time.time()
-            if isinstance(data, dict):
-                for model, entry in data.items():
-                    # Sliding Quarantine owns its own tombstones/entries in this same cache file
-                    # (`mirror_boot_id` present, or `reason` in sliding_quarantine/quarantine_v2);
-                    # never load or re-save them here, or `_save()` collides with SQ's writes.
-                    if isinstance(entry, dict) and not is_owned_record(entry):
-                        expires = float(entry.get("expires_at", 0))
-                        if math.isfinite(expires) and expires > now:
-                            entries[str(model)] = dict(entry, expires_at=expires,
-                                                       reason=str(entry.get("reason", "429_quota")))
-            self.entries, self._file_sig = entries, signature
-        except FileNotFoundError:
-            if self._file_sig is not None:
-                self.entries, self._file_sig = {}, None
-        except (OSError, ValueError, UnicodeDecodeError, TypeError):
-            pass
-    def _save(self, updates: dict[str, dict] | None = None, *, remove: str | None = None, clear: bool = False) -> None:
-        temporary = None
-        try:
-            import tempfile
-            with LockedCacheMirror(self.path)._locked():
-                try:
-                    entries = json.loads(self.path.read_text(encoding="utf-8"))
-                except FileNotFoundError:
-                    entries = {}
-                if not isinstance(entries, dict):
-                    return
-                now = time.time()
-                if clear:
-                    entries = {}
-                tombstones = entries.get("_tombstones")
-                for key, entry in ((k, v) for k, v in (self.entries if updates is None else updates).items() if k != "_tombstones"):
-                    previous = previous if isinstance(previous := entries.get(key), dict) else {}
-                    old = 0 if entry.get("reason") == previous.get("reason") == "quarantine_v2" else previous.get("expires_at", 0)
-                    entries[key] = dict(entry, expires_at=max(old, entry["expires_at"]))
-                    if isinstance(tombstones, dict):
-                        tombstones.pop(key, None)
-                if remove is not None:
-                    entries.pop(remove, None)
-                entries = {key: entry for key, entry in entries.items()
-                           if not isinstance(entry, dict) or "expires_at" not in entry or entry["expires_at"] > now}
-                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
-                                                 prefix=self.path.name + ".", delete=False) as stream:
-                    temporary = stream.name
-                    json.dump(entries, stream)
-                    stream.flush()
-                os.replace(temporary, self.path)
-                self._file_sig = None
-                self._load()
-                for key, entry in entries.items():
-                    if (
-                        key != "_tombstones"
-                        and isinstance(entry, dict)
-                        and entry.get("reason") in ("sliding_quarantine", "quarantine_v2")
-                        and key in (self.entries if updates is None else updates)
-                    ):
-                        self.entries[key] = entry
-        except (OSError, ValueError, TypeError):
-            pass
-        finally:
-            if temporary is not None:
-                try:
-                    Path(temporary).unlink(missing_ok=True)
-                except OSError:
-                    pass
-    def clear(self) -> None:
-        with self.lock:
-            self._save({}, clear=True)
-    def remove(self, key: str) -> None:
-        with self.lock:
-            self._save({}, remove=key)
-    def record_429(
-        self, model_id: str, ttl_s: float = 1800.0, reason: str = "429_quota"
-    ) -> None:
-        if not math.isfinite(ttl_s):
-            ttl_s = 1800.0
-        expires = time.time() + max(0.0, ttl_s)
-        with self.lock:
-            updates = {key: {"expires_at": expires, "reason": reason}
-                       for key in {model_id, _base_quota_model(model_id)}}
-            for key, entry in updates.items():
-                old = self.entries.get(key, {})
-                self.entries[key] = dict(entry, expires_at=max(0 if reason == old.get("reason") == "quarantine_v2" else old.get("expires_at", 0), expires))
-            self._save(updates)
-    def is_blocked(self, model_id: str) -> bool:
-        with self.lock:
-            self._load()
-            now = time.time()
-            return any(
-                self.entries.get(key, {}).get("expires_at", 0) > now
-                for key in {model_id, _base_quota_model(model_id)}
-            )
 _QUOTA_CB_CACHE = QuotaCircuitBreakerCache()
 
 class ModelNotesFilter(_NotesFilterBase):
@@ -1737,6 +1623,23 @@ def _passthrough_discard_reason(status: int, error_type: str) -> str:
     return ""
 
 
+_SSE_DONE_FRAME = re.compile(rb"\ndata: ?\[DONE\]\r?\n\r?\n")
+_SSE_DONE_WIDTH = len(b"\ndata: [DONE]\r\n\r\n")
+
+
+def _note_sse_write(handler: Any, data: bytes) -> None:
+    """Track a terminal event even when its bytes span several passthrough writes."""
+    if getattr(handler, "_sq_sse", False) is not True:
+        return
+    tail = getattr(handler, "_sq_sse_tail", b"")
+    if not isinstance(tail, bytes):
+        tail = b""
+    edge = tail + data[:_SSE_DONE_WIDTH]
+    if _SSE_DONE_FRAME.search(edge) or _SSE_DONE_FRAME.search(data):
+        sq_request_boundary(handler).finish()
+    handler._sq_sse_tail = (data if len(data) >= _SSE_DONE_WIDTH else edge)[-_SSE_DONE_WIDTH:]
+
+
 class _HandlerSink(ResponseSink):
     """Запись ответа passthrough-шва в сокет клиента; сбой записи — ClientGone."""
 
@@ -1810,6 +1713,7 @@ class _HandlerSink(ResponseSink):
     def write(self, data: bytes) -> None:
         """Отправить чанк сразу, включая сброс буфера wfile для SSE."""
         telemetry_tail(self._handler, data)
+        _note_sse_write(self._handler, data)
         try:
             self._handler.wfile.write(data)
             self._handler.wfile.flush()
@@ -5121,6 +5025,20 @@ def release_turn_slot(handler: Any, t_held: bool, t_released: list[bool]) -> Non
                 _subagent_slots.release()
             _qos_lock.notify_all()
 
+def _sq_http_entry(method: Callable[[Handler], None]) -> Callable[[Handler], None]:
+    """Cover control endpoints, admission and cleanup outside route dispatch."""
+    @functools.wraps(method)
+    def wrapped(self: Handler) -> None:
+        try:
+            method(self)
+        except Exception as exc:
+            if not is_sq_boundary_error(exc):
+                raise
+            handle_sq_http_error(self, exc)
+
+    return wrapped
+
+
 class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 3600
@@ -5131,20 +5049,36 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
     _context_pruned: str | None = None  # X-DSH-Context-Pruned запроса (CD-003)
     _trace: RequestTrace | None = None
     _response_status = 0
+    _sq_sse: bool | None = None
+    _sq_sse_tail = b"\n"
 
     def setup(self) -> None:
         super().setup()
         configure_accepted_socket(self.connection)
         apply_connection_phase_timeout(self.connection, "idle")
 
+    def send_response_only(self, code: int, message: str | None = None) -> None:
+        # An informational response (notably 100 Continue) still permits a final 503.
+        self._sq_sse = False if code >= 200 else None
+        self._sq_sse_tail = b"\n"
+        super().send_response_only(code, message)
+
+    def send_header(self, keyword: str, value: str) -> None:
+        if self._sq_sse is not None and keyword.lower() == "content-type":
+            self._sq_sse = value.partition(";")[0].strip().lower() == "text/event-stream"
+        super().send_header(keyword, value)
+
     def end_headers(self) -> None:
         if LIFECYCLE.is_draining():
             self.close_connection = True
             self.send_header("Connection", "close")
+        if self._sq_sse is not None:
+            sq_request_boundary(self).commit(sse_started=self._sq_sse)
         super().end_headers()
 
     def handle_one_request(self) -> None:
         self._turn_mode = None
+        self._headers_already_sent = False
         try:
             super().handle_one_request()
         finally:
@@ -5262,8 +5196,10 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
     def _emit(self, data: str) -> bool:
         from core.request_retry_sink import note_native_frame
         note_native_frame(self, data)
+        encoded = data.encode("utf-8")
+        _note_sse_write(self, encoded)
         try:
-            self.wfile.write(data.encode("utf-8"))
+            self.wfile.write(encoded)
             self.wfile.flush()
             self._telemetry_note(data)
             return True
@@ -6512,6 +6448,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
 
     # ---- HTTP --------------------------------------------------------------------
     @_w2_seam.request_scope
+    @_sq_http_entry
     def do_GET(self) -> None:  # noqa: N802
         self._trace = self._req_started_mono = (
             None  # GET-ответы (_send) в телеметрию запросов не попадают
@@ -6704,6 +6641,7 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
         self._send(200, snap)
 
     @_w2_seam.request_scope
+    @_sq_http_entry
     def do_POST(self) -> None:  # noqa: N802
         self._pre_dispatch_503_scope = not self.path.startswith("/v1/quarantine")
         return _transport_facade.handle_post(self, sys.modules[__name__])

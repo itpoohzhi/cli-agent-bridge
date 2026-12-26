@@ -33,6 +33,10 @@
 		<string>@STATE_DIR@/runtime-receipt.json</string>
 		<key>BRIDGE_WORKSPACE</key>
 		<string>@WORKSPACE_DIR@</string>
+		<key>BRIDGE_QUOTA_CACHE_PATH</key>
+		<string>__HOME__/work/bridge-generations/state/hub/@GENERATION@/admission/cooldowns.v2.json</string>
+		<key>BRIDGE_SQ_CHECKPOINT_PATH</key>
+		<string>__HOME__/work/bridge-generations/state/hub/@GENERATION@/admission/health.v2.json</string>
 	</dict>
 	<key>StandardOutPath</key>
 	<string>@RELEASE_DIR@/logs/launchd.stdout.log</string>

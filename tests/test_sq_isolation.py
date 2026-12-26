@@ -171,5 +171,13 @@ def test_legacy_projection_migration_preserves_quota(
     assert mirror.read_active(1.0)["unrelated"] == unrelated
     assert ("legacy" in mirror.read_active(1.0)) is (action == "set")
     protected = CacheProjectionDelta("unrelated", action, 999.0, "boot", 1, 0)
-    assert mirror.apply_deltas((protected,), 1.0).rejected == 1
+    result = mirror.apply_deltas((protected,), 1.0)
+    assert (result.applied, result.rejected) == (1, 0)
     assert mirror.read_active(1.0)["unrelated"] == unrelated
+    # A2. При равных сроках read_active показывает квоту, а SQ хранит свой stamp отдельно.
+    raw = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+    assert raw["unrelated"] == unrelated
+    expected: dict[str, object] = {"mirror_boot_id": "boot", "mirror_epoch": 1, "mirror_version": 0}
+    if action == "set":
+        expected.update(reason="sliding_quarantine", expires_at=999.0)
+    assert cast(dict[str, object], raw["_sq_overlays"])["unrelated"] == expected

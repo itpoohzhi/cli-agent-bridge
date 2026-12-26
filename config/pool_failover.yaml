@@ -1,0 +1,60 @@
+# Метки: [wired] — читается в runtime; [reserved: no runtime consumer yet] —
+# проверяется при загрузке, но на трафик не влияет; [unsupported: fail-closed if true] —
+# значение true отклоняет весь конфиг. Неизвестные ключи тоже отклоняются.
+flags:
+  m0_shadow_enabled: false # [unsupported: fail-closed if true]
+  m1_presend_failover_enabled: false # [wired]
+  m2_queue_enabled: false # [wired]
+  m3_stale_grace_enabled: false # [unsupported: fail-closed if true]
+  m4_break_glass_enabled: false # [unsupported: fail-closed if true]
+
+budgets:
+  split_reserve_next_hop_s: 5.25 # [wired]
+  split_reserve_terminal_s: 1.25 # [wired]
+  retry_after_jitter_pct: 0.20 # [wired]
+  disconnect_poll_s: 0.25 # [wired]
+
+queue_classes: # [wired] при m2_queue_enabled
+  A:
+    models: ["claude-haiku-5-5"]
+    max_depth: 1
+    wait_cap_s: 5.0
+    priority: 1
+  B:
+    models: ["deepseek-v4.1-flash", "step-5"]
+    max_depth: 2
+    wait_cap_s: 12.0
+    priority: 2
+  C:
+    models: ["opencode-go/glm-5.3", "glm-5.3"]
+    max_depth: 3
+    wait_cap_s: 30.0
+    priority: 3
+
+hysteresis: # [wired] при m2_queue_enabled
+  min_completions: 20
+  ema_alpha: 0.20
+  trip_s_eff_gt_s: 6.0
+  restore_s_eff_le_s: 5.0
+  consecutive_breaches: 2
+
+overflow: # [reserved: no runtime consumer yet]
+  openkodo_overflow_budget: 5
+  openkodo_deepseek_reserve: 3
+  dual_hub_step_up_delay_s: 60.0
+
+revocation_cache: # [reserved: no runtime consumer yet]
+  cooldown_ttl_s: 300.0
+  tombstone_max_entries: 512
+
+break_glass: # лимиты: [reserved: no runtime consumer yet]
+  enabled: false # [unsupported: fail-closed if true]
+  rpm_limit: 6
+  max_concurrent: 1
+  daily_limit: 60
+
+alerts: # [reserved: no runtime consumer yet]
+  dedup_window_s: 600.0
+  t1_to_t2_escalation_enabled: true
+  class_ab_503_enabled: true
+  class_c_503_enabled: true

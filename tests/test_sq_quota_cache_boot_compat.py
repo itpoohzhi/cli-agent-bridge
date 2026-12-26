@@ -187,15 +187,29 @@ def _restart_runtime(tmp_path: Path, mirror: LockedCacheMirror,
     host = _RuntimeHost(config, mirror, effects, checkpoint, projector, owner, scheduler)
     return host, projector
 
-def test_quota_record_clears_mirror_tombstone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_quota_record_preserves_mirror_tombstone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """По B-01 при продлении квоты проверяем сохранение защиты поколений SQ вместо её сброса."""
     path = tmp_path / "quota.json"
-    mirror = LockedCacheMirror(path)
+    mirror = LockedCacheMirror(path, max_keys=1)
+    assert mirror.clear_key("compacted", ("old-boot", 95, 1), NOW)
     assert mirror.clear_key(KEY, ("old-boot", 96, 1), NOW)
     monkeypatch.setattr("time.time", lambda: NOW)
-    _ = QuotaCircuitBreakerCache(path).record_429(KEY, ttl_s=600, reason="quota")
-    healed = LockedCacheMirror(path)
-    assert healed.read_active(NOW)[KEY]["reason"] == "quota"
-    assert healed.generation_high_water_mark() == 0
+    quota = QuotaCircuitBreakerCache(path)
+    quota.record_429(KEY, ttl_s=30, reason="quota")
+    assert mirror.read_active(NOW)[KEY]["expires_at"] == NOW + 30
+    quota.record_429(KEY, ttl_s=600, reason="quota")
+    reopened = LockedCacheMirror(path)
+    assert reopened.read_active(NOW + 30)[KEY] == _foreign_record()
+    assert reopened.generation_high_water_mark() == 96
+    expired = NOW + 600
+    stale = (
+        CacheProjectionDelta(KEY, "set", expired + 60, "old-boot", 96, 1),
+        CacheProjectionDelta("compacted", "set", expired + 60, "old-boot", 95, 2),
+    )
+    result = reopened.apply_deltas(stale, expired)
+    assert (result.applied, result.rejected) == (0, 2)
+    assert reopened.generation_high_water_mark() == 96
+    assert reopened.read_active(expired) == {}
 
 def test_foreign_overlap_is_readable_and_healed(tmp_path: Path) -> None:
     path = tmp_path / "quota.json"

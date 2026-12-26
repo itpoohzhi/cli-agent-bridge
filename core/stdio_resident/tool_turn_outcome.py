@@ -84,6 +84,37 @@ class LiveToolStreamBridge:
         tool_choice: object = None,
         turn_seed: str | None = None,
     ) -> None:
+        self._init_state(sse_writer=sse_writer, tool_schemas=tool_schemas, turn_seed=turn_seed)
+        if emulate_tools:
+            policy = PostCallPolicy(json_repair_enabled=read_tool_json_repair_enabled_ssot())
+            self._init_normalizer(tool_schemas=tool_schemas, tool_choice=tool_choice, post_call_policy=policy)
+
+    @classmethod
+    def from_policy(
+        cls,
+        *,
+        emulate_tools: bool,
+        sse_writer: Callable[[str, str], object] | None,
+        post_call_policy: PostCallPolicy,
+        tool_schemas: Mapping[str, object] | None = None,
+        tool_choice: object = None,
+    ) -> LiveToolStreamBridge:
+        """Build a bridge with an explicit policy snapshot without reading hub SSOT."""
+        bridge = cls.__new__(cls)
+        bridge._init_state(sse_writer=sse_writer, tool_schemas=tool_schemas, turn_seed=None)
+        if emulate_tools:
+            bridge._init_normalizer(
+                tool_schemas=tool_schemas, tool_choice=tool_choice, post_call_policy=post_call_policy
+            )
+        return bridge
+
+    def _init_state(
+        self,
+        *,
+        sse_writer: Callable[[str, str], object] | None,
+        tool_schemas: Mapping[str, object] | None,
+        turn_seed: str | None,
+    ) -> None:
         self._structural_calls: list[dict[str, object]] = []
         self._turn_seed: str = turn_seed or secrets.token_hex(16)
         self._emitted_content: list[str] = []
@@ -91,20 +122,36 @@ class LiveToolStreamBridge:
         self._writer: Callable[[str, str], object] | None = sse_writer
         self._tool_schemas: dict[str, object] | None = dict(tool_schemas) if tool_schemas else None
         self._normalizer: StreamNormalizer | None = None
-        if emulate_tools:
-            mode = resolve_tool_mode(tool_schemas or {"_": {}}, tool_choice)
-            if mode is ToolMode.OFF:
-                mode = ToolMode.EMULATE
-            self._normalizer = StreamNormalizer.for_mode(
-                NormalizerModeSpec(mode),
-                sinks=NormalizerSinks(on_content=self._emit_content, on_reasoning=self._emit_reasoning),
-                strict_live=True,
-                tool_schemas=self._tool_schemas,
-            )
-            self._normalizer.configure_invoke_envelopes(live_invoke_normalization_enabled())
-            self._normalizer.configure_post_call_policy(
-                PostCallPolicy(json_repair_enabled=read_tool_json_repair_enabled_ssot())
-            )
+
+    def _init_normalizer(
+        self,
+        *,
+        tool_schemas: Mapping[str, object] | None,
+        tool_choice: object,
+        post_call_policy: PostCallPolicy,
+    ) -> None:
+        mode = resolve_tool_mode(tool_schemas or {"_": {}}, tool_choice)
+        if mode is ToolMode.OFF:
+            mode = ToolMode.EMULATE
+        self._normalizer = StreamNormalizer.for_mode(
+            NormalizerModeSpec(mode),
+            sinks=NormalizerSinks(on_content=self._emit_content, on_reasoning=self._emit_reasoning),
+            strict_live=True,
+            tool_schemas=self._tool_schemas,
+        )
+        self._normalizer.configure_invoke_envelopes(live_invoke_normalization_enabled())
+        self._normalizer.configure_post_call_policy(post_call_policy)
+
+    def configure_turn_seed(self, seed: str) -> LiveToolStreamBridge:
+        """Set the seed for deterministic tool call IDs before finalizing the turn."""
+        if seed:
+            self._turn_seed = seed
+        return self
+
+    def configure_post_call_policy(self, policy: PostCallPolicy) -> None:
+        """Apply the supplied policy snapshot to the active normalizer."""
+        if self._normalizer is not None:
+            self._normalizer.configure_post_call_policy(policy)
 
     def _emit_content(self, text: str) -> None:
         if not text:
