@@ -115,7 +115,6 @@ def _live_entries(path: Path, now: float, admit: _Admit | None = None) -> dict[s
     if admit is not None:
         admit(path, cast("dict[str, object]", data))
     return {k: v for k, v in cast("dict[str, object]", data).items() if (expires := _expiry(v)) is None or not expires <= now}
-
 _DEFAULT_LIVE_ENTRIES = _live_entries
 
 def _open_lock_fd(lock_path: Path) -> int:
@@ -176,11 +175,12 @@ def _write_file_429(target: _FileTarget, req: _WriteRequest) -> None:
     """Гейт B-10 и refresh/read-modify-replace через постоянный lock-файл."""
     try:
         refuse_bound_process(os.environ)
-        fd = _open_lock_fd(target.path.with_name(target.path.name + ".lock"))
+        real_path = Path(os.path.realpath(target.path.parent)) / target.path.name
+        fd = _open_lock_fd(real_path.with_name(real_path.name + ".lock"))
         try:
             _acquire_lock(fd)
-            entries = (_live_entries(target.path, req.now, lambda p, d: refuse_bound_store(p, d, os.environ))
-                       if _live_entries is _DEFAULT_LIVE_ENTRIES else _live_entries(target.path, req.now))
+            entries = (_live_entries(real_path, req.now, lambda p, d: refuse_bound_store(p, d, os.environ))
+                       if _live_entries is _DEFAULT_LIVE_ENTRIES else _live_entries(real_path, req.now))
             if (observation := req.observe()) is None:
                 return
             until, version = observation
@@ -193,7 +193,7 @@ def _write_file_429(target: _FileTarget, req: _WriteRequest) -> None:
                 return
             entries[target.scope] = {"expires_at": until, "reason": req.reason,
                                      **({} if version is None else {"mirror_version": version})}
-            _replace_entries(target.path, entries)
+            _replace_entries(real_path, entries)
         finally:
             os.close(fd)
     except _MIRROR_ERRORS as exc:

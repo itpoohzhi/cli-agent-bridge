@@ -41,9 +41,10 @@ class OpaqueCache(FakeCache):
 def path(monkeypatch: MP, tmp_path: Path) -> Path:
     for name in [n for n in os.environ if n.startswith("BRIDGE_SQ_") or "V2" in n]:
         monkeypatch.delenv(name)
-    cache_path = tmp_path / "cache.json"
-    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(cache_path))
-    return cache_path
+    monkeypatch.delenv("BRIDGE_SLIDING_QUARANTINE_ENABLED", raising=False)
+    monkeypatch.setenv("BRIDGE_DYNAMIC_CONFIG_PATH", str(tmp_path / "absent-dynamic.json"))
+    monkeypatch.setenv("BRIDGE_QUOTA_CACHE_PATH", str(tmp_path / "cache.json"))
+    return tmp_path / "cache.json"
 
 def store(path: Path, data: bytes | Mapping[str, object]) -> str:
     path.write_bytes(data if isinstance(data, bytes) else json.dumps(data).encode())
