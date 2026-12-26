@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Protocol, TypedDict, cast, final
 
-from core import defaults as D, passthrough_precommit
+from core import defaults as D, passthrough_precommit, waf_403_classifier
 from core.request_retry_transport import bind_scoped_deadline, raise_scoped_open_error, raise_scoped_refusal
 from core.backend_adapter import PreSendTransientError
 from core.liveness_signals import LivenessWindow, backend_via_stream_disabled, passthrough_window
@@ -295,7 +295,7 @@ class _RequestRuntime:
             evaluation = evaluate_presend_candidate(response.status, lambda: adapter._read_presend_body(response), failover)
             if evaluation.body is not None:
                 body = evaluation.body
-                self.error_body, self.error_content_type = body[:4096], response.getheader("Content-Type")
+                self.error_body, self.error_content_type = waf_403_classifier.capture_error_body(body), response.getheader("Content-Type")
                 headers = tuple(adapter._response_headers(response)) + (("Content-Length", str(len(body))),)
                 self._check()
                 refusal = transport_refusal(PassthroughRouteRefusal(response.status, headers, body), getattr(adapter, "base_url", None) or (getattr(adapter, "config", None) or {}).get("base_url"))
