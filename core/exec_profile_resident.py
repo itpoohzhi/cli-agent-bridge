@@ -28,6 +28,7 @@ from core.resident_turn_envelope import (
 )
 from core.stdio_resident.claude_turn_wire import attach_claude_content_blocks
 from core.stdio_resident.runtime_types import ResidentTurnOptions
+from core.stdio_resident.types import SLOT_PROFILE_TOOLS_SUPPRESSED
 
 
 if TYPE_CHECKING:
@@ -179,7 +180,7 @@ def _resident_context(
     """Копирует клиентский контекст, удаляя недоверенные execution-поля."""
     raw: object = data.get("turn_context")
     context = dict(cast(Mapping[str, Any], raw)) if isinstance(raw, Mapping) else {}
-    for key in ("exec_plan", "_exec_plan", "_exec_lease", "_exec_service", "images"):
+    for key in ("exec_plan", "_exec_plan", "_exec_lease", "_exec_service", "images", "suppress_builtin_tools"):
         _ = context.pop(key, None)
     context = attach_claude_content_blocks(adapter._protocol, data, envelope, context)
     attachments = _server_attachments(adapter._protocol, data)
@@ -198,6 +199,8 @@ def _resident_context(
     # Zero-Canon определяется профилем ревью, а не запретом warm reuse (ephemeral).
     profile = str(getattr(envelope, "review_profile", "") or "")
     context["zero_canon"] = is_zero_canon_profile(profile) or bool(getattr(identity, "zero_canon", False))
+    slot_profile = str(getattr(envelope, "slot_profile", "") or "")
+    context["suppress_builtin_tools"] = context["zero_canon"] or slot_profile == SLOT_PROFILE_TOOLS_SUPPRESSED
     context["principal_hash"] = identity.principal_hash
     context["conversation_key"] = "" if identity.ephemeral else identity.scoped_session_id
     context["_full_prompt_fallback"] = prompt

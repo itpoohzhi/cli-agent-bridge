@@ -19,10 +19,9 @@ from typing import Any, cast
 
 from core import first_progress_policy as _first_progress_policy
 from core import manifest_dialect_dispatch as _mdd
-from core.delivery_methods import (
-    RESIDENT_INLINE_METHODS, attachment_route_kind, attachment_set_scope,
-    get_active_attachment_set, has_attachments, strip_attachment_payloads,
-)
+from core.delivery_methods import (RESIDENT_INLINE_METHODS, attachment_route_kind,
+                                   attachment_set_scope, get_active_attachment_set,
+                                   has_attachments, strip_attachment_payloads)
 from core.exec_loop_facade import dispatch_passthrough_entry
 from core.exec_profile_dispatch import (
     apply_exec_plan_to_ctx, authorize_route_execution,
@@ -494,18 +493,14 @@ def _native_tools(
     return tools
 
 
-def _render_native(
-    route: PostRoute, ctx: dict[str, Any], adapter: Any
-) -> bool:
+def _render_native(route: PostRoute, ctx: dict[str, Any], adapter: Any) -> bool:
     request, host, handler = route.request, route.host, route.handler
     tools = _native_tools(route, ctx)
     choice, images = request.get("tool_choice"), ctx["images"]
     chat = host.resolve_chat_key(
         request, namespace=host.RPC_NAMESPACE, sources=host.SOURCES_CACHE_KEY_ONLY, lenient=True
     )
-    ctx["raw_key"] = (
-        chat.value if chat.keyed else request.get("prompt_cache_key")
-    )
+    ctx["raw_key"] = chat.value if chat.keyed else request.get("prompt_cache_key")
     ctx["keyed"], ctx["route"] = chat.keyed, chat.route
     active_att = get_active_attachment_set()
     has_att = has_attachments(active_att)
@@ -518,10 +513,8 @@ def _render_native(
     overhead = host.compute_tools_budget_overhead(tools, choice, bool(prompt_images))
     render_ctx = dict(ctx, messages=strip_attachment_payloads(ctx["messages"])) if has_att else ctx
     handler._instr_truncated = False
-    instr = handler._prompt_guard(
-        render_ctx["messages"], ctx["route"], ctx["raw_key"], ctx["cwd"],
-        route.model_id, route.model_len, adapter, overhead,
-    )
+    instr = handler._prompt_guard(render_ctx["messages"], ctx["route"], ctx["raw_key"], ctx["cwd"],
+                                  route.model_id, route.model_len, adapter, overhead)
     if instr is None:
         return False
     transcript = safe_transcribe(route, render_ctx, tools, choice, prompt_images)
@@ -530,9 +523,7 @@ def _render_native(
     if has_att:
         ctx["prompt"] = render_ctx["prompt"]
     ctx["rpc"] = transcript
-    ctx["instr"] = (
-        instr if ctx["route"] in ("keyed", "nokey") else (0, "-", 0)
-    )
+    ctx["instr"] = instr if ctx["route"] in ("keyed", "nokey") else (0, "-", 0)
     return True
 
 
@@ -666,9 +657,7 @@ def _run_native_scoped(
             _serve_native(route, ctx, snap)
 
 
-def dispatch_route(
-    route: PostRoute, body: PreparedPostBody | None = None
-) -> None:
+def dispatch_route(route: PostRoute, body: PreparedPostBody | None = None) -> None:
     """Разделяет raw passthrough и CLI, не повторяя исполненный POST."""
     with attachment_set_scope(preserve=True):
         ctx: dict[str, Any] | None = None
@@ -691,9 +680,7 @@ def dispatch_route(
             if not ctx:
                 return
             adapter = _native_inputs(route, ctx)
-            if adapter is None or not apply_exec_plan_to_ctx(
-                route, ctx, exec_bound[0]
-            ):
+            if adapter is None or not apply_exec_plan_to_ctx(route, ctx, exec_bound[0]):
                 return
             if _render_native(route, ctx, adapter):
                 _run_native_scoped(route, ctx, adapter, snap)
