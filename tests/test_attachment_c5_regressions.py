@@ -9,12 +9,14 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from io import BytesIO
+from pathlib import Path
+from threading import Event
 from time import perf_counter
 from unittest.mock import Mock, call, patch
 
 import pytest
 
-from core import office_proc, office_sandbox
+from core import office_converter, office_proc, office_sandbox
 from core.attachment_container import inspect_ooxml_container
 from core.attachment_container_rels import ContentTypeMap, _is_xml_content_type
 from core.attachment_contract import PPTX_MIME, AttachmentError, AttachmentSettings
@@ -55,15 +57,11 @@ def test_binary_office_types_are_not_xml(kind: str) -> None:
 
 @pytest.fixture
 def reaper_thread() -> Iterator[Mock]:
-    with (
-        patch.multiple(office_proc, _deferred=[], _reaper_thread=None),
-        patch.object(office_proc, "_reaper_wake") as wake,
-        patch.object(office_proc.threading, "Thread") as thread,
-    ):
+    with patch.multiple(office_proc, _deferred=[], _reserved=0, _reaper_thread=None), \
+         patch.object(office_proc, "_reaper_wake") as wake, patch.object(office_proc.threading, "Thread") as thread:
         wake.wait.side_effect = AssertionError("unexpected reaper retry")
         thread.return_value.is_alive.return_value = True
         yield thread
-
 
 def test_office_cleanup_defers_once_at_deadline(reaper_thread: Mock) -> None:
     proc, clock = Mock(pid=5, returncode=None), Mock(spec=["monotonic"])
@@ -80,13 +78,11 @@ def test_office_cleanup_defers_once_at_deadline(reaper_thread: Mock) -> None:
         raise subprocess.TimeoutExpired("soffice", timeout)
 
     proc.wait.side_effect = wait
-    with (
-        patch.object(office_sandbox, "time", clock),
-        patch.object(office_proc, "time", clock),
-        patch.object(office_sandbox, "_leader_exited", return_value=False),
-        patch.object(os, "killpg", side_effect=signal_group),
-        patch.object(office_proc, "defer_reap", wraps=office_proc.defer_reap) as handoff,
-    ):
+    proc.poll.side_effect = [None, 0]
+    with patch.object(office_sandbox, "time", clock), patch.object(office_proc, "time", clock), \
+         patch.object(office_sandbox, "_leader_exited", return_value=False), \
+         patch.object(os, "killpg", side_effect=signal_group), \
+         patch.object(office_proc, "defer_reap", wraps=office_proc.defer_reap) as handoff:
         with pytest.raises(AttachmentError) as error:
             office_sandbox._stop_group(proc, _ON, None)
         assert error.value.detail == "office_cleanup_failed:phase=wait:error=TimeoutExpired"
@@ -96,33 +92,67 @@ def test_office_cleanup_defers_once_at_deadline(reaper_thread: Mock) -> None:
         reaper_thread.assert_called_once()
         reaper_thread.return_value.start.assert_called_once_with()
         assert office_proc._deferred == [proc]
-        proc.poll.return_value = 0
         job = reaper_thread.call_args.kwargs
         job["target"](*job["args"])
-        proc.poll.assert_called_once_with()
+        assert proc.poll.call_args_list == [call(), call()]
         assert proc.wait.call_args_list == [call(timeout=grace / 2)]
         assert not office_proc._deferred and office_proc._reaper_thread is None
 
-
-@pytest.mark.parametrize("count,fail_start", [(10, False), (1, True)])
-def test_office_reaper_preserves_timeout(reaper_thread: Mock, count: int, fail_start: bool) -> None:
+@pytest.mark.parametrize("count,limit,fail_start", [(10, 10, False), (2, 1, False), (1, 1, True)])
+def test_office_reaper_preserves_timeout(reaper_thread: Mock, count: int, limit: int, fail_start: bool) -> None:
     if fail_start:
-        reaper_thread.return_value.start.side_effect = RuntimeError
-    procs = [Mock(returncode=None) for _ in range(count)]
-    with patch.dict(os.environ, BRIDGE_OFFICE_REAPER_MAX_PENDING=str(count)):
+        reaper_thread.return_value.start.side_effect = RuntimeError("can't start new thread")
+    procs = [Mock(pid=i + 5, returncode=None) for i in range(count)]
+    with patch.dict(os.environ, BRIDGE_OFFICE_REAPER_MAX_PENDING=str(limit)):
         for proc in procs:
             proc.poll.return_value = None
-            timeout = subprocess.TimeoutExpired("soffice", 0)
-            proc.wait.side_effect = timeout
-            with pytest.raises(subprocess.TimeoutExpired) as error:
+            proc.wait.side_effect = timeout = subprocess.TimeoutExpired("soffice", 0)
+            with patch.object(office_proc, "kill_group", proc.kill_group), pytest.raises(subprocess.TimeoutExpired) as error:
                 office_proc.reap_leader(proc, 0)
             assert error.value is timeout
-    assert office_proc._deferred == procs
+            assert proc.method_calls == [call.wait(timeout=0), call.kill_group(proc.pid, signal.SIGKILL), call.poll()]
+    assert office_proc._deferred == procs[:limit]
     reaper_thread.assert_called_once()
     reaper_thread.return_value.start.assert_called_once_with()
     if fail_start:
         assert office_proc._reaper_thread is None
 
+def test_office_reaper_skips_reaped_pid(reaper_thread: Mock) -> None:
+    with patch.object(office_proc, "kill_group") as kill:
+        office_proc.defer_reap(Mock(pid=5, returncode=0, **{"poll.return_value": 0}))
+        kill.assert_not_called()
+        reaper_thread.assert_not_called()
+
+@pytest.mark.parametrize("fail_start", [False, True])
+def test_office_reaper_refuses_before_spawn(reaper_thread: Mock, fail_start: bool) -> None:
+    def run() -> None:
+        office_converter._run_soffice(_ON, Path("/job"), Event(), float("inf"))
+
+    first = Mock(pid=5, returncode=None, **{"poll.return_value": None})
+    with patch.dict(os.environ, BRIDGE_OFFICE_REAPER_MAX_PENDING="1"), \
+         patch.object(office_converter, "_soffice_argv"), patch.object(office_sandbox, "_leader_exited", return_value=True), \
+         patch.object(os, "killpg"), patch.object(subprocess, "Popen", return_value=first) as spawn:
+        if fail_start:
+            detail = "can't start new thread"
+            reaper_thread.return_value.start.side_effect = RuntimeError(detail)
+        else:
+            detail = "office_deferred_reaper_queue_full"
+            first.wait.side_effect = subprocess.TimeoutExpired("soffice", 0)
+            with pytest.raises(AttachmentError):
+                run()
+            assert office_proc._deferred == [first]
+            spawn.reset_mock()
+        with pytest.raises(AttachmentError) as error:
+            run()
+        spawn.assert_not_called()
+        assert error.value.code == "office_conversion_failed" and error.value.detail == detail
+        reaper_thread.return_value.start.assert_called_once_with()
+        if not fail_start:
+            first.poll.return_value = 0
+            spawn.return_value = Mock(pid=6, returncode=0)
+            run()
+            spawn.assert_called_once()
+            assert not office_proc._deferred
 
 @pytest.mark.parametrize("command,expected", [
     (b"'/path with spaces/soffice' \"$@\"", b"/path with spaces/soffice"),
