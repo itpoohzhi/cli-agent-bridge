@@ -62,11 +62,13 @@ def encode_sq_gate_refusal_wire(
     message: str, error_code: str = "model_penalized"
 ) -> bytes:
     """Собрать компактный JSON отказа в пределах лимита wire-байт."""
+    too_big = "error_code does not fit into the refusal wire limit"
+    if len(error_code) > MAX_REFUSAL_ERROR_WIRE_BYTES:
+        raise ValueError(too_big)
     code = _utf8_safe(error_code)
     best = _dump_wire("", code)
     if len(best) > MAX_REFUSAL_ERROR_WIRE_BYTES:
-        msg = "error_code does not fit into the refusal wire limit"
-        raise ValueError(msg)
+        raise ValueError(too_big)
     # Символ занимает минимум байт: префикс длиннее лимита не нужен
     text = _utf8_safe(message[:MAX_REFUSAL_ERROR_WIRE_BYTES])
     low, high = 1, len(text)
@@ -82,7 +84,10 @@ def encode_sq_gate_refusal_wire(
 
 
 def unpack_sq_gate_refusal_message(body: bytes | bytearray | str) -> str:
-    """Извлечь error.message, чтобы не заворачивать JSON повторно."""
+    """Извлечь error.message; вход свыше лимита — префикс без разбора JSON."""
+    if len(body) > MAX_REFUSAL_ERROR_WIRE_BYTES:
+        head = body[:MAX_REFUSAL_ERROR_WIRE_BYTES]
+        return head if isinstance(head, str) else head.decode("utf-8", errors="ignore")
     raw = body if isinstance(body, str) else body.decode("utf-8", errors="ignore")
     try:
         parsed: object = json.loads(raw)

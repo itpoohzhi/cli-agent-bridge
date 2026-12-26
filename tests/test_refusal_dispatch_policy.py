@@ -197,6 +197,37 @@ def test_module_budgets() -> None:
         assert _complexity(node) <= _MAX_COMPLEXITY, node.name
 
 
+def test_encode_rejects_oversized_error_code_before_serialization() -> None:
+    import pytest
+
+    from core import refusal_dispatch_policy as policy
+
+    def fail_dumps(*args: object, **kwargs: object) -> str:
+        raise AssertionError("json.dumps must not run")
+
+    oversized = "e" * (policy.MAX_REFUSAL_ERROR_WIRE_BYTES + 1)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(policy.json, "dumps", fail_dumps)
+        with pytest.raises(ValueError, match="does not fit"):
+            policy.encode_sq_gate_refusal_wire("message", oversized)
+
+
+def test_unpack_skips_json_loads_for_oversized_body() -> None:
+    import pytest
+
+    from core import refusal_dispatch_policy as policy
+
+    def fail_loads(*args: object, **kwargs: object) -> object:
+        raise AssertionError("json.loads must not run")
+
+    limit = policy.MAX_REFUSAL_ERROR_WIRE_BYTES
+    text = '{"error": {"message": "' + "m" * limit + '"}}'
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(policy.json, "loads", fail_loads)
+        for body in (text, text.encode("utf-8"), bytearray(text, "utf-8")):
+            assert policy.unpack_sq_gate_refusal_message(body) == text[:limit]
+
+
 def test_module_imports_are_allowed() -> None:
     imported: set[str] = set()
     for node in ast.walk(ast.parse(_MODULE_PATH.read_text(encoding="utf-8"))):
