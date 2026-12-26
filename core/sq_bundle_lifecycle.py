@@ -160,7 +160,7 @@ def rebind_bundle(
     # A new token or owner guard cannot be applied to a live writer, so it forces a retire.
     refence = current is not None and (
         (binding_token is not None and current.worker.binding_token is not binding_token)
-        or (is_owner_active is not None and getattr(current.worker, "_is_owner_active", None) is not is_owner_active)
+        or (is_owner_active is not None and getattr(current.worker, "owner_active_guard", None) is not is_owner_active)
     )
     reused, _ = retire_bundle_for_rebind(current, None if refence else store)
     if reused:

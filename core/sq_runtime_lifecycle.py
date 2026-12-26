@@ -90,8 +90,7 @@ class RuntimeLifecycle:
             with effects._lock:
                 bundle = effects._bundle
                 if bundle is not None and bundle.worker.is_revoked:
-                    guard = getattr(bundle.worker, "_is_owner_active", None)
-                    effects._bundle = rebind_bundle(bundle, bundle.store, is_owner_active=guard)
+                    effects._bundle = rebind_bundle(bundle, bundle.store, is_owner_active=getattr(bundle.worker, "owner_active_guard", None))
             with runtime._lock:
                 if runtime._ticking:
                     return
@@ -272,15 +271,15 @@ class RuntimeLifecycle:
         with self._control:
             deadline = time.monotonic() + runtime._config.ticker_join_timeout_s
             self.stop_event.set()
-            bundle = runtime.effects._bundle
-            if bundle is not None:
-                bundle.worker.revoke_binding()
             with runtime._lock:
+                with runtime.effects._lock:
+                    bundle = runtime.effects._bundle
+                    if bundle is not None:
+                        bundle.worker.revoke_binding()
                 self._fence(time.time() if now_s is None else now_s)
                 worker, current = self.thread, runtime.effects._bundle
-            if current is not None and current is not bundle:
-                bundle = current
-                if not bundle.worker.is_revoked:
+                if current is not None and current is not bundle:
+                    bundle = current
                     bundle.worker.revoke_binding()
             # Never hold runtime state lock while waiting for probe or writer cleanup.
             if worker is not None and worker is not current_thread():

@@ -1,7 +1,11 @@
-"""Barriered regressions for the five SQ recovery rework items.
+"""Barriered regressions for the SQ recovery rework.
 
-UNVERIFIED: not run, linted or type-checked. Assumed: runtime.start/stop(now), lifecycle
-restore/_fence, BundleState.seq, and a failed directory fsync giving COMMIT_UNKNOWN.
+RW-01: detached restore reserves the IO slot, blocks retire and releases the slot on error.
+RW-02: rebind re-fences on a new owner guard, and stop/restart preserves the guard.
+RW-03: stop revokes before fencing and holds off a concurrent bind_storage until after it.
+RW-04: recovery backoff follows the monotonic clock and ignores wall-clock jumps.
+RW-05: readback acceptance takes a distinct but equal ticket instance.
+RW-06: a restore ending in COMMIT_UNKNOWN records bundle_commit_unknown as the last error.
 """
 
 from __future__ import annotations
@@ -67,7 +71,6 @@ def test_rw01_detached_restore_reserves_io_slot_blocking_retire_and_releases_on_
     entered, release = Event(), Event()
     errors: list[CommitStatus] = []
     real_save = HealthBundleStore.save_atomic
-
     def gated(store: HealthBundleStore, state: BundleState) -> CommitStatus:
         entered.set()
         assert release.wait(WAIT_S)
@@ -95,6 +98,7 @@ def test_rw01_detached_restore_reserves_io_slot_blocking_retire_and_releases_on_
         assert errors == [] and bundle._seq == seq + 1
     else:
         assert errors == [outcome]
+        assert runtime.effects.last_error == "bundle_commit_unknown"
         assert bundle._seq == seq and bundle._projection is projection
 
 
@@ -135,23 +139,62 @@ def test_rw03_stop_revokes_binding_before_fence_lease_check(
         bundle = runtime.effects._bundle
         assert bundle is not None
         real_fence, real_revoke = runtime.lifecycle._fence, bundle.worker.revoke_binding
-
         def revoke() -> None:
             if "revoke" not in order:  # worker.stop() may revoke again, idempotently
                 order.append("revoke")
             real_revoke()
-
         def fence(now: float) -> None:
             revoked_at_fence.append(bundle.worker.is_revoked)
             order.append("fence")
             real_fence(now)
-
         monkeypatch.setattr(bundle.worker, "revoke_binding", revoke)
         monkeypatch.setattr(runtime.lifecycle, "_fence", fence)
         runtime.stop(NOW)
         assert order == ["revoke", "fence"]
         assert revoked_at_fence == [True]
     finally:
+        runtime.stop(NOW)
+
+
+def test_rw03_stop_blocks_concurrent_bind_storage_swap_until_after_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime, _ = _bound_runtime(tmp_path, monkeypatch)
+    other = tmp_path / "other-cooldown.json"
+    mirror = LockedCacheMirror(other, runtime._config.max_pairs)
+    calling, flags = Event(), list[bool]()
+    seen: list[tuple[bool, bool, bool, bool]] = []
+    def bind() -> None:
+        flags.append(runtime._lock.acquire(blocking=False))
+        if flags[0]:
+            runtime._lock.release()
+        calling.set()
+        runtime.bind_storage(mirror, mirror_path=other)
+        flags.append(True)
+    thread = Thread(target=bind, daemon=True)
+    try:
+        runtime.start(NOW)
+        bundle = runtime.effects._bundle
+        assert bundle is not None
+        real_fence = runtime.lifecycle._fence
+        def fence(now: float) -> None:
+            monkeypatch.setattr(runtime.lifecycle, "_fence", real_fence)
+            revoked = bundle.worker.is_revoked
+            thread.start()
+            assert calling.wait(WAIT_S)
+            thread.join(0.2)
+            same = runtime.effects._bundle is bundle
+            real_fence(now)
+            seen.append((revoked, thread.is_alive(), same, runtime.effects._bundle is bundle))
+        monkeypatch.setattr(runtime.lifecycle, "_fence", fence)
+        runtime.stop(NOW)
+        thread.join(WAIT_S)
+        assert flags == [False, True] and not thread.is_alive()
+        assert seen == [(True, True, True, True)]
+        assert runtime.effects._bundle is not bundle
+    finally:
+        if thread.ident is not None:
+            thread.join(WAIT_S)
         runtime.stop(NOW)
 
 
@@ -187,10 +230,8 @@ def test_rw04_backoff_uses_monotonic_clock_ignoring_wall_clock_jumps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     wall, mono = [NOW], [100.0]
-
     def verify(ticket: RecoveryTicket, accept: Accept, chunk: int) -> RecoveryResult:
         return RecoveryResult.IO_ERROR
-
     queue = _unknown_queue(tmp_path, monkeypatch, verify, wall, mono)
     wall[0] -= 3600.0
     mono[0] += 1.0
@@ -207,13 +248,11 @@ def test_rw05_accept_readback_accepts_distinct_equal_ticket_instance(
 ) -> None:
     wall, mono = [NOW], [100.0]
     accepted: list[bool] = []
-
     def verify(ticket: RecoveryTicket, accept: Accept, chunk: int) -> RecoveryResult:
         clone = RecoveryTicket(ticket.binding_token, ticket.attempt_token, ticket.receipt)
         assert clone is not ticket
         accepted.append(accept(DurableReadback(clone)))
         return RecoveryResult.ACKED
-
     queue = _unknown_queue(tmp_path, monkeypatch, verify, wall, mono)
     unknown = queue._unknown
     assert unknown is not None
