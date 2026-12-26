@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import os
 import re
 import select
@@ -12,10 +13,16 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import suppress
 from typing import BinaryIO
-from weakref import WeakSet
 
-_deferred: WeakSet[subprocess.Popen[bytes]] = WeakSet()
+from core.pgid_reaper import DEFAULT_REAPER_BOUND
+from core.proc_groups import _env_seconds
+from core.runtime_env import positive_int
+
+logger = logging.getLogger(__name__)
+_deferred: list[subprocess.Popen[bytes]] = []
 _defer_lock = threading.Lock()
+_reaper_wake = threading.Event()
+_reaper_thread: threading.Thread | None = None
 
 
 def wrapper_target(stream: BinaryIO) -> bytes | None:
@@ -70,19 +77,50 @@ def kill_group(pid: int, sig: signal.Signals) -> None:
 
 
 def _reap_deferred(proc: subprocess.Popen[bytes]) -> None:
-    with suppress(OSError):
-        kill_group(proc.pid, signal.SIGKILL)
-    with suppress(subprocess.SubprocessError):
-        proc.wait()
+    if proc.returncode is None:
+        with suppress(OSError):
+            kill_group(proc.pid, signal.SIGKILL)
+    with suppress(OSError, subprocess.SubprocessError):
+        if proc.poll() is not None:
+            with _defer_lock:
+                _deferred.remove(proc)
+
+
+def _run_reaper() -> None:
+    global _reaper_thread
+    interval = _env_seconds("BRIDGE_KILL_POLL_INTERVAL_S", 0.05, 0.005)
+    while True:
+        with _defer_lock:
+            _reaper_wake.clear()
+            pending = _deferred.copy()
+        for proc in pending:
+            _reap_deferred(proc)
+        with _defer_lock:
+            if not _deferred:
+                # Новая запись после этой проверки должна запустить свой поток.
+                _reaper_thread = None
+                return
+        _reaper_wake.wait(timeout=min(interval, threading.TIMEOUT_MAX))
 
 
 def defer_reap(proc: subprocess.Popen[bytes]) -> None:
-    """Отдельный поток на зависшего лидера, чтобы не задерживать остальных."""
+    """Один поток опрашивает всех зависших лидеров до опустошения очереди."""
+    global _reaper_thread
     with _defer_lock:
-        if proc in _deferred:
-            return
-        threading.Thread(target=_reap_deferred, args=(proc,), daemon=True).start()
-        _deferred.add(proc)
+        if proc not in _deferred:
+            limit = positive_int(os.environ, "BRIDGE_OFFICE_REAPER_MAX_PENDING", DEFAULT_REAPER_BOUND)
+            if len(_deferred) < limit:
+                _deferred.append(proc)
+            else:
+                logger.warning("office_deferred_reaper_queue_full")
+        _reaper_wake.set()
+        if _reaper_thread is None or not _reaper_thread.is_alive():
+            try:
+                _reaper_thread = threading.Thread(target=_run_reaper, args=(), daemon=True)
+                _reaper_thread.start()
+            except RuntimeError:
+                _reaper_thread = None
+                logger.warning("office_deferred_reaper_start_failed")
 
 
 def reap_leader(proc: subprocess.Popen[bytes], end: float) -> None:
