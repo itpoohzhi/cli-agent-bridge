@@ -11,6 +11,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 import zipfile
 from collections.abc import Mapping
 from contextlib import suppress
@@ -20,14 +21,15 @@ from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import patch
 
-from core import office_converter
-from core.attachment_contract import PPTX_MIME, AttachmentError, AttachmentSet, AttachmentSettings, settings_from_mapping
-from core.backend_adapter import InlineAttachmentIngress
+from adapters.stdio_resident_adapter import StdioResidentAdapter
+from adapters.stdio_resident_runtime import ResidentTrustConfig
+from core import backend_adapter, exec_profile_resident, office_converter
+from core.attachment_contract import PDF_MIME, PPTX_MIME, AttachmentBlock, AttachmentError, AttachmentSet, AttachmentSettings, settings_from_mapping
 from core.claude_session import SessionConfig, SessionStore, assert_zero_canon_argv_safe, plan_session
-from core.delivery_methods import attachment_set_scope
+from core.delivery_methods import attachment_set_scope, get_active_attachment_set
 from core.stdio_resident.claude_attachment_wire import encode_attachment_turn
-from core.stdio_resident.claude_driver import ClaudeStreamJsonDriver
-from core.stdio_resident.claude_turn_wire import build_claude_turn_options
+from core.stdio_resident import runtime_wire
+from core.stdio_resident.zero_canon_router import zero_canon_isolation
 
 # Однопиксельные красные кадры. Ожидаемый цвет не передаётся в подсказке.
 _PIXELS = MappingProxyType({
@@ -94,7 +96,7 @@ def _sample(case: str) -> tuple[str, bytes]:
     if case in ("pptx", "raw-pptx", "soffice-timeout", "rollback"):
         return PPTX_MIME, _pptx()
     if case == "pdf":
-        return "application/pdf", _pdf()
+        return PDF_MIME, _pdf()
     fmt = case if case in _PIXELS else "png"
     return f"image/{fmt}", base64.b64decode(_PIXELS[fmt], validate=True)
 
@@ -147,49 +149,66 @@ class ProbeReceipt:
     SESSION_PERSISTENCE_CANARY_HITS: int | None
     schema: str = "attachment-probe-receipt/1"
 
+    def to_dict(self) -> dict[str, object]:
+        return {k: v for k, v in asdict(self).items() if v is not None or k == "binary_sha256"}
+
 def _object(value: object) -> Mapping[str, object]:
     if not isinstance(value, dict):
         raise ValueError("expected JSON object")
     return value
 
 def _rollback(part: Mapping[str, object]) -> ProbeResponse:
-    settings = settings_from_mapping({}, os.environ)
-
-    @InlineAttachmentIngress().wrap_collector(lambda: {"image_limits": asdict(settings)}, {}, {})
-    def collect(request: Mapping[str, object], model: Mapping[str, object], effort: str) -> list[Mapping[str, str | bytes]]:
-        raise RuntimeError("unexpected legacy fallback")
-
+    base = replace(settings_from_mapping({}, os.environ), inline_enabled=True, documents_enabled=True, office_enabled=True)
     model = {"images": {"method": "claude-inline-image"}}
-    content: list[Mapping[str, object]] = [{"type": "text", "text": "OK"}]
-    request = {"messages": [{"role": "user", "content": content}]}
-    with attachment_set_scope():
-        wire = encode_attachment_turn("OK", AttachmentSet(), settings=settings)
-        if collect(request, model, "") or _object(_object(json.loads(wire))["message"])["content"] != "OK":
-            return ProbeResponse(200, False)
-        content.append(part)
-        try:
-            collect(request, model, "")
-        except AttachmentError as error:
-            disabled = not settings.enabled and not (settings.inline_enabled and settings.office_enabled)
-            typed = error.code in ("inline_attachments_disabled", "office_converter_disabled")
-            return ProbeResponse(error.http_status, disabled and typed and error.http_status == 503, error.code)
-    return ProbeResponse(200, False)
+    converted = AttachmentBlock("document", PDF_MIME, pdf := _pdf(), "probe", len(pdf), page_count=1)
+    for enabled in (False, True):
+        settings = replace(base, enabled=enabled)
+        content: list[Mapping[str, object]] = [{"type": "text", "text": "OK"}]
+        collect = partial(backend_adapter.InlineAttachmentIngress()._validate, [{"role": "user", "content": content}],
+                          model, "", ({"image_limits": asdict(settings)}, {}, {}))
+        with attachment_set_scope(), patch.object(backend_adapter, "convert_office", return_value=converted) as convert:
+            if collect() != [] or get_active_attachment_set() is not None:
+                return ProbeResponse(200, False)
+            wire = encode_attachment_turn("OK", AttachmentSet(), settings=settings)
+            if wire != b'{"type": "user", "message": {"role": "user", "content": "OK"}}\n':
+                return ProbeResponse(200, False)
+            content.append(part)
+            try:
+                collect()
+            except AttachmentError as error:
+                if any((enabled, convert.called, get_active_attachment_set(), error.http_status != 503,
+                        error.code != "inline_attachments_disabled")):
+                    return ProbeResponse(error.http_status, False, error.code)
+            else:
+                if not all((enabled, convert.call_count == 1, get_active_attachment_set())):
+                    return ProbeResponse(200, False)
+    return ProbeResponse(503, True, "inline_attachments_disabled")
 
 def _zero_canon(files: AttachmentSet, request: ProbeRequest) -> ProbeResponse:
-    driver = ClaudeStreamJsonDriver()
-    envelope = SimpleNamespace(review_profile="Zero-Canon", slot_profile="tools-suppressed",
-                               model=request.model, effort=request.effort)
-    options = build_claude_turn_options({}, envelope)
-    argv = driver.build_zero_canon_argv(driver.build_argv(["claude"], options))
-    assert_zero_canon_argv_safe(argv, zero_canon=True)
-    if argv[argv.index("--tools") + 1] != "" or any(a.split("=")[0] == "--add-dir" for a in argv):
-        return ProbeResponse(0, False)
+    adapter = StdioResidentAdapter("claude-p", {"protocol": "claude-stream-json"}, cli_argv=["claude"])
+    driver = adapter._driver
+    data = dict(review_profile="Zero-Canon", prompt="OK", model=request.model, effort=request.effort, attachment_set=files)
     store = SessionStore(SessionConfig(enabled=True))
-    headers = {"X-Review-Profile": options["review_profile"], "X-Session-Id": "persistence-canary"}
-    with plan_session(store, {}, headers) as (plan, lease):
-        context = dict(options, cli_argv=argv, attachment_set=files, session_id=plan.session_id)
-        wire = driver.encode_turn("OK", context)
-        hits = int(lease is not None) + len(store.snapshot()) + int("session_id" in _object(json.loads(wire)))
+    with patch.object(SessionStore, "lease", autospec=True, side_effect=SessionStore.lease) as sink:
+        turn = exec_profile_resident.prepare_resident_chat(adapter, data, ResidentTrustConfig())
+        env, context = turn.envelope, turn.extra_turn_context
+        headers = {"X-Review-Profile": env.review_profile, "X-Session-Id": "persistence-canary"}
+        with plan_session(store, data, headers) as (plan, lease), zero_canon_isolation(driver, env.review_profile) as iso:
+            argv = iso.argv(turn.options.argv_builder(), env.model, env.effort)
+            assert_zero_canon_argv_safe(argv, zero_canon=True)
+            if (not {("--tools", ""), ("--setting-sources", "user")} <= set(zip(argv, argv[1:]))
+                    or not {"--no-session-persistence", "--strict-mcp-config"} <= set(argv)
+                    or any(a.partition("=")[0] == "--add-dir" for a in argv)):
+                return ProbeResponse(0, False)
+            stream = io.BytesIO()
+            handle = SimpleNamespace(generation=1, cli_argv=tuple(argv), write=stream.write)
+            context["session_id"] = plan.session_id
+            runtime_wire._send_turn_input(driver, handle, env.full_prompt, context, adapter._config.handshake_timeout_s)
+            wire = _object(json.loads(stream.getvalue()))
+    hits = sink.call_count
+    if any((lease, store.snapshot(), "session_id" in wire, context.get("cli_argv") != tuple(argv),
+            not isinstance(_object(wire["message"])["content"], list))):
+        return ProbeResponse(0, False, canary_hits=hits)
     try:
         driver.encode_turn("OK", dict(context, suppress_builtin_tools=False))
     except AttachmentError as error:
@@ -197,28 +216,33 @@ def _zero_canon(files: AttachmentSet, request: ProbeRequest) -> ProbeResponse:
         return ProbeResponse(error.http_status, valid, error.code, canary_hits=hits)
     return ProbeResponse(200, False, canary_hits=hits)
 
-_TREE = """
-import os, signal
+_TREE = """import os, signal
 if not os.fork():
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     os.write(1, str(os.getpid()).encode() + b'\\n')
 signal.pause()
 """
 
-def _check_launch(argv: tuple[str, ...], cwd: Path) -> None:
-    if Path(argv[0]).name != "sandbox-exec" or argv[1] != "-p" or "--convert-to" not in argv:
+def _check_launch(argv: tuple[str, ...], cwd: Path, env: Mapping[str, str]) -> None:
+    if (Path(argv[0]).name, argv[1]) != ("sandbox-exec", "-p") or "--convert-to" not in argv:
         raise ValueError("unexpected converter argv")
-    if not all(rule in argv[2] for rule in ("(deny default)", "(deny network-outbound)")):
+    if not all(("(allow process-fork)" not in argv[2], "(deny default)" in argv[2], "(deny network-outbound)" in argv[2])):
         raise ValueError("missing sandbox restrictions")
+    if (env.get("HOME"), env.get("TMPDIR")) != (str(cwd), str(cwd)) or env.keys() & {"BRIDGE_KEY", "HUB_API_KEY", "ANTHROPIC_API_KEY"}:
+        raise ValueError("unsafe converter environment")
     modes = tuple(stat.S_IMODE(path.lstat().st_mode) for path in (cwd, cwd / "in.pptx"))
     if modes != (0o700, 0o600) or not cwd.name.startswith("cab-office-"):
         raise ValueError("unsafe job")
 
 def _launch(argv: tuple[str, ...], cwd: Path, env: Mapping[str, str], timeout: float) -> tuple[subprocess.Popen[bytes], int]:
-    _check_launch(argv, cwd)
-    proc = subprocess.Popen([*argv[:3], "/usr/bin/python3", "-I", "-S", "-c", _TREE],
-                            cwd=cwd, env=env, start_new_session=True, stdout=subprocess.PIPE,
-                            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _check_launch(argv, cwd, env)
+    python = ["/usr/bin/python3", "-I", "-S", "-c"]
+    check = "import errno, os\ntry: os.fork()\nexcept OSError as e:\n if e.errno == errno.EPERM: os.write(1, b'denied')"
+    probe = subprocess.check_output([*argv[:3], *python, check], cwd=cwd, env=env, timeout=timeout, stderr=subprocess.DEVNULL)
+    if probe != b"denied":
+        raise RuntimeError("fork not denied")
+    proc = subprocess.Popen([*python, _TREE], cwd=cwd, env=env, start_new_session=True,
+                            stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         if proc.stdout is None or not select.select([proc.stdout], [], [], timeout)[0]:
             raise RuntimeError("missing descendant")
@@ -228,50 +252,49 @@ def _launch(argv: tuple[str, ...], cwd: Path, env: Mapping[str, str], timeout: f
             os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
         raise
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
 
-def _stopped(proc: subprocess.Popen[bytes], child: int) -> bool:
-    try:
-        os.kill(child, 0)
-    except ProcessLookupError:
-        return proc.returncode in (-signal.SIGTERM, -signal.SIGKILL)
-    return False
-
-def _cleanup(proc: subprocess.Popen[bytes], child: int, grace: float) -> None:
-    if not _stopped(proc, child):
-        with suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=grace)
+def _stopped(proc: subprocess.Popen[bytes], child: int, settings: AttachmentSettings) -> bool:
+    end = time.monotonic() + settings.stdin_kill_grace_s
+    while True:
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            return proc.poll() in (-signal.SIGTERM, -signal.SIGKILL)
+        if (remaining := end - time.monotonic()) <= 0:
+            return False
+        time.sleep(min(remaining, settings.stdin_poll_slice_s))
 
 def _stop_probe(data: bytes, cancel: bool) -> ProbeResponse:
     event = threading.Event()
-    defaults = {} if cancel else {"office_timeout_s": AttachmentSettings().stdin_kill_grace_s}
-    settings = replace(settings_from_mapping(defaults, os.environ), office_enabled=True)
+    base = settings_from_mapping({}, os.environ)
+    settings = replace(base, office_enabled=True, office_timeout_s=base.stdin_kill_grace_s,
+                       stdin_poll_slice_s=base.stdin_kill_grace_s / 2)  # Reserve half the grace for KILL and reaping.
     children: list[tuple[subprocess.Popen[bytes], int]] = []
-    recorded: list[tuple[str, ...]] = []
-
     def launch(argv: list[str], *, cwd: Path, env: Mapping[str, str], **kwargs: object) -> subprocess.Popen[bytes]:
         if kwargs.get("start_new_session") is not True:
             raise ValueError("missing process group")
-        recorded.append(tuple(argv))
-        tree = _launch(recorded[-1], cwd, env, settings.office_timeout_s)
-        children.append(tree)
+        children.append(_launch(tuple(argv), cwd, env, AttachmentSettings().office_timeout_s))
         if cancel:
             event.set()
-        return tree[0]
-
+        return children[-1][0]
     with tempfile.TemporaryDirectory() as root:
         jobs = SimpleNamespace(mkdtemp=partial(tempfile.mkdtemp, dir=root))
-        runner = SimpleNamespace(Popen=launch, DEVNULL=subprocess.DEVNULL, check_output=subprocess.check_output,
-                                 SubprocessError=subprocess.SubprocessError)
+        runner = SimpleNamespace(**dict(vars(subprocess), Popen=launch))
         try:
             with patch.object(office_converter, "subprocess", runner), patch.object(office_converter, "tempfile", jobs):
                 office_converter.convert_office(data, PPTX_MIME, settings, event)
         except AttachmentError as error:
             expected = ("client_disconnected", 499, "") if cancel else ("office_conversion_failed", 422, "timeout")
-            stopped = len(recorded) == len(children) == 1 and _stopped(*children[0]) and not os.listdir(root)
-            valid = stopped and (error.code, error.http_status, error.detail) == expected
-            return ProbeResponse(error.http_status, valid, error.code)
+            valid = (error.code, error.http_status, error.detail) == expected and not getattr(error, "__notes__", ())
+            stopped = len(children) == 1 and _stopped(*children[0], settings)
+            return ProbeResponse(error.http_status, all((valid, stopped, not os.listdir(root))), error.code)
         finally:
             for proc, child in children:
-                _cleanup(proc, child, settings.stdin_kill_grace_s)
+                if not _stopped(proc, child, settings):
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=settings.stdin_kill_grace_s)
     return ProbeResponse(200, False)
