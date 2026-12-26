@@ -56,6 +56,8 @@ class BridgeRevocationCache:
         with self._lock:
             previous = self._entries.get(slot_id)
             if previous is None or previous.expires_at is not None:
+                if len(self._entries) >= self._config.tombstone_max_entries:
+                    self._purge_expired_locked(current)
                 expires_at = current + self._config.cooldown_ttl_s
                 self._store_locked(slot_id, RevocationEntry(reason, expires_at))
 
@@ -78,17 +80,25 @@ class BridgeRevocationCache:
         """Удалить истёкшие cooldown и вернуть их число."""
         current = time.monotonic() if now is None else now
         with self._lock:
-            expired = [s for s, entry in self._entries.items() if entry.expired(current)]
-            for slot in expired:
-                del self._entries[slot]
+            return self._purge_expired_locked(current)
+
+    def _purge_expired_locked(self, now: float) -> int:
+        expired = [s for s, entry in self._entries.items() if entry.expired(now)]
+        for slot in expired:
+            del self._entries[slot]
         return len(expired)
 
     def _store_locked(self, slot_id: str, entry: RevocationEntry) -> None:
         _ = self._entries.pop(slot_id, None)
         if len(self._entries) >= self._config.tombstone_max_entries:
-            # Старейший cooldown (он же истекает первым) уходит раньше hard block.
+            # Cooldown вытесняется первым. Бессрочную запись вытесняет только hard block.
             cooldowns = (s for s, e in self._entries.items() if e.expires_at is not None)
-            del self._entries[next(cooldowns, next(iter(self._entries)))]
+            oldest = next(cooldowns, None)
+            if oldest is None:
+                if entry.expires_at is not None:
+                    return
+                oldest = next(iter(self._entries))
+            del self._entries[oldest]
         self._entries[slot_id] = entry
 
 

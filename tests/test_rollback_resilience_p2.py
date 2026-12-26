@@ -229,6 +229,16 @@ def test_full_cache_evicts_cooldowns_before_older_hard_blocks() -> None:
     assert set(cache._entries) == {"blocked", "first", "third", "fourth"}
 
 
+def test_cooldown_is_skipped_when_cache_is_full_of_hard_blocks() -> None:
+    cache = _cache(limit=2)
+    for slot in ("first", "second"):
+        cache.record_hard_block(slot, "http_401", now=100.0)
+    cache.record_cooldown("third", "http_403", now=101.0)
+    for slot in ("first", "second"):
+        assert cache.lookup(slot, now=101.0) == RevocationEntry("http_401", None)
+    assert cache.lookup("third", now=101.0) is None
+
+
 @pytest.mark.parametrize("hard", [False, True], ids=["cooldown", "hard-block"])
 def test_cache_size_never_exceeds_limit(hard: bool) -> None:
     cache = _cache(limit=3)
