@@ -286,7 +286,7 @@ def load_docker_config(env: Mapping[str, str] | None = None) -> DockerConfig:
         container_home=_text(eff_env, "AGY_DOCKER_CONTAINER_HOME", "/home/agy"),
         extra_deny_roots=deny_roots,
         use_proxy=_text(eff_env, "AGY_LIVE_USE_PROXY", "1") == "1",
-        proxy_url=_text(eff_env, "AGY_LIVE_PROXY", "http://host.docker.internal:10820"),
+        proxy_url=_text(eff_env, "AGY_LIVE_PROXY", ""),
         network=_text(eff_env, "AGY_LIVE_NETWORK", "bridge"),
         tmpfs_size=_text(eff_env, "AGY_DOCKER_TMPFS_SIZE", "64m"),
         cleanup_timeout_s=_duration(eff_env, "AGY_DOCKER_CLEANUP_TIMEOUT_S", 5.0),

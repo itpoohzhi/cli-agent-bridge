@@ -47,3 +47,66 @@ def test_oauth_opener_proxy_selection(monkeypatch, url, port, expected):
     assert oauth_client.oauth_opener(url) is build.return_value
     handler, = build.call_args.args
     assert isinstance(handler, ProxyHandler) and getattr(handler, "proxies") == expected
+
+
+def test_oauth_opener_ignores_legacy_10820_and_uses_egress_env() -> None:
+    import os
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    with TemporaryDirectory() as directory:
+        executable = Path(directory) / "agy-egress-env"
+        executable.write_text(
+            "#!/bin/sh\nprintf '%s\\n' '{\"front_alive\":true,\"front_port\":20920}'\n",
+            encoding="utf-8",
+        )
+        executable.chmod(0o755)
+        with patch.dict(os.environ, {
+            "AGY_PROXY_PORT": "10820",
+            "HTTPS_PROXY": "http://127.0.0.1:10820",
+            "AGY_EGRESS_ENV_BIN": str(executable),
+        }, clear=True):
+            opener = oauth_client.oauth_opener("https://example.com")
+        handlers = [handler for handler in opener.handlers if isinstance(handler, ProxyHandler)]
+        assert len(handlers) == 1
+        assert getattr(handlers[0], "proxies") == {
+            "http": "http://127.0.0.1:20920",
+            "https": "http://127.0.0.1:20920",
+        }
+
+
+def test_oauth_opener_fail_closed_without_egress_env() -> None:
+    import os
+    from unittest.mock import patch
+
+    with patch.dict(os.environ, {
+        "AGY_EGRESS_ENV_BIN": "/nonexistent/agy-egress-env",
+    }, clear=True):
+        with pytest.raises(RuntimeError):
+            oauth_client.oauth_opener("https://example.com")
+
+
+def test_resolve_live_proxy_uses_egress_env_and_rejects_legacy() -> None:
+    from tempfile import TemporaryDirectory
+
+    egress = importlib.import_module("agy_docker.egress")
+
+    with TemporaryDirectory() as directory:
+        home = Path(directory)
+        executable = home / "agy-egress-env"
+        executable.write_text(
+            "#!/bin/sh\nprintf '%s\\n' '{\"front_alive\":true,\"front_port\":20920}'\n",
+            encoding="utf-8",
+        )
+        executable.chmod(0o755)
+        env = {"AGY_EGRESS_ENV_BIN": str(executable)}
+        assert egress.resolve_live_proxy(env, home, use_proxy=True) == (
+            "http://host.docker.internal:20920"
+        )
+        env["AGY_LIVE_PROXY"] = "http://host.docker.internal:10820"
+        with pytest.raises(RuntimeError, match="AGY_LIVE_PROXY uses a legacy leased port"):
+            egress.resolve_live_proxy(env, home, use_proxy=True)
+        assert egress.resolve_live_proxy(env, home, use_proxy=False) == ""
+        assert egress.resolve_live_proxy(
+            {"AGY_EGRESS_ENV_BIN": "/nonexistent/agy-egress-env"}, home, use_proxy=False,
+        ) == ""
