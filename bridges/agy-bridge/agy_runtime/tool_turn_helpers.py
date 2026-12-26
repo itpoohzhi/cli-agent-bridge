@@ -101,19 +101,19 @@ def handle_tool_call(
 
 def should_ignore_feed(turn: Any, text: str) -> bool:
     """True, если ход уже завершён/отсечён/с ошибкой или дельта пуста."""
-    return any((
-        bool(turn.error), bool(turn._finished), bool(turn._cap_cutoff),
-        not text, turn._normalizer.post_call_suppressed is True,
-    ))
+    return any((bool(turn.error), bool(turn._finished), bool(turn._cap_cutoff), not text))
 
 
 def check_bytes_limit(
-    turn: Any, chunk_bytes: int, log_fn: Callable[[str], None]
+    turn: Any, chunk_bytes: int, log_fn: Callable[[str], None], *, reopen: bool = False
 ) -> bool:
-    """Проверяет байтовый бюджет `_ToolTurn` и классифицирует превышение."""
-    decision = evaluate_bytes_cap(
-        current_bytes=turn._total_bytes, chunk_bytes=chunk_bytes, max_bytes=turn._max_bytes
-    )
+    """Проверяет байтовый бюджет и возвращает списанные байты при подавлении хвоста."""
+    if chunk_bytes < 0:
+        turn._total_bytes = max(0, turn._total_bytes + chunk_bytes)
+        return True
+    if not reopen and getattr(getattr(turn, "_normalizer", None), "post_call_suppressed", False) is True:
+        return True
+    decision = evaluate_bytes_cap(current_bytes=turn._total_bytes, chunk_bytes=chunk_bytes, max_bytes=turn._max_bytes)
     if decision.action == "allow":
         turn._total_bytes += chunk_bytes
         return True

@@ -12,55 +12,19 @@ import re
 import uuid
 from dataclasses import dataclass, replace
 from typing import Any, Callable
-from core import tool_block_parsing as _tbp, tool_json_repair as _tjr, tool_post_call_policy as _tpcp, tool_stream_buffer as _tsb
+from core import (
+    tool_block_parsing as _tbp, tool_call_envelope as _tce, tool_fragment_redaction as _tfr,
+    tool_json_repair as _tjr, tool_post_call_policy as _tpcp, tool_post_call_tail as _tpct, tool_stream_buffer as _tsb,
+)
 from core.backend_adapter import ToolCall, ToolFunction, TurnEvent, TurnResult
 from core.log_redaction import redact_log_text
-from core.invoke_xml_parser import (
-    INVOKE_CANDIDATE_RE as _INVOKE_CANDIDATE_RE,
-    drain_invoke as _drain_invoke_impl,
-    parse_execute_block as _parse_execute_block_impl,
-    parse_invoke_arguments as _parse_invoke_arguments_impl,
-)
-from core.tool_call_schema_policy import (
-    canonicalize_tool_invocation as _canonicalize_tool_invocation,
-    resolve_exec_tool_name as _resolve_exec_tool_name,
-    resolve_parameters_schema as _resolve_parameters_schema,
-    strip_undeclared_bash_metadata as _strip_undeclared_bash_metadata,
-)
-from core.tool_call_shape import (
-    DEFAULT_MAX_PARALLEL_DEPTH as DEFAULT_MAX_PARALLEL_DEPTH,
-    _PARALLEL_NAME,
-    _SUBCALL_ARGS_KEYS,
-    _call_name_and_args as _call_name_and_args,
-    _has_unnamed as _has_unnamed,
-    _normalize_arguments as _normalize_arguments,
-    _normalize_tool_call as _normalize_tool_call,
-    _parallel_items as _parallel_items,
-    _subcall_name as _subcall_name,
-    _with_arguments as _with_arguments,
-    has_any_unnamed_call as has_any_unnamed_call,
-    has_unnamed_call as has_unnamed_call,
-)
-from core.prompt_prefix_stability import (
-    PrefixStabilityConfig as PrefixStabilityConfig,
-    _render_message as _render_stable_message,
-    _render_tools_section,
-    assemble_prompt_blocks,
-    compute_tools_budget_overhead as compute_tools_budget_overhead,
-    escape_role_delimiters as escape_role_delimiters,
-)
+from core.invoke_xml_parser import INVOKE_CANDIDATE_RE as _INVOKE_CANDIDATE_RE, drain_invoke as _drain_invoke_impl, parse_execute_block as _parse_execute_block_impl, parse_invoke_arguments as _parse_invoke_arguments_impl
+from core.tool_call_schema_policy import canonicalize_tool_invocation as _canonicalize_tool_invocation, resolve_exec_tool_name as _resolve_exec_tool_name, resolve_parameters_schema as _resolve_parameters_schema, strip_undeclared_bash_metadata as _strip_undeclared_bash_metadata
+from core.tool_call_shape import DEFAULT_MAX_PARALLEL_DEPTH as DEFAULT_MAX_PARALLEL_DEPTH, _PARALLEL_NAME, _SUBCALL_ARGS_KEYS, _call_name_and_args as _call_name_and_args, _has_unnamed as _has_unnamed, _normalize_arguments as _normalize_arguments, _normalize_tool_call as _normalize_tool_call, _parallel_items as _parallel_items, _subcall_name as _subcall_name, _with_arguments as _with_arguments, has_any_unnamed_call as has_any_unnamed_call, has_unnamed_call as has_unnamed_call
+from core.prompt_prefix_stability import PrefixStabilityConfig as PrefixStabilityConfig, _render_message as _render_stable_message, _render_tools_section, assemble_prompt_blocks, compute_tools_budget_overhead as compute_tools_budget_overhead, escape_role_delimiters as escape_role_delimiters
 from core.stream_fsm.repetition_guard import StreamRepetitionGuard
 from core.tool_trailing_semicolon_repair import recover_eof_tool_inner
-from core.tool_mode import (
-    DEFAULT_EMULATE_SPEC,
-    NormalizerModeSpec,
-    NormalizerSinks,
-    ToollessTagPolicy,
-    ToolMode,
-    find_rejected_envelope,
-    rejected_envelope_prefix_len,
-    _tool_choice_none as _tool_choice_none,
-)
+from core.tool_mode import DEFAULT_EMULATE_SPEC, NormalizerModeSpec, NormalizerSinks, ToollessTagPolicy, ToolMode, find_rejected_envelope, rejected_envelope_prefix_len, _tool_choice_none as _tool_choice_none
 from core.stream_tag_prefix import has_tool_prefix_candidate, invoke_normalizable_envelope, partial_prefix_len
 
 logger = logging.getLogger(__name__)
@@ -295,11 +259,28 @@ def _extract_name_and_args(obj: dict[str, Any]) -> tuple[str, dict[str, Any]] | 
     return None if (name is None or arguments is None) else (name, arguments)
 
 
+def _envelope_schemas(tool_schemas: dict[str, Any] | None) -> Any:
+    if not isinstance(tool_schemas, dict):
+        return tool_schemas
+    return {
+        k: (v["function"].get("parameters") if isinstance(v, dict) and isinstance(v.get("function"), dict)
+            else (v["parameters"] if isinstance(v, dict) and "name" in v and isinstance(v.get("parameters"), dict) else v))
+        for k, v in tool_schemas.items()
+    }
+
+
 def _parse_tool_call_block(
-    inner: str, tool_schemas: dict[str, Any] | None = None, *, json_repair_enabled: bool = False
+    inner: str, tool_schemas: dict[str, Any] | None = None, *, json_repair_enabled: bool = False,
+    envelope_hoist_enabled: bool = False, envelope_conflict_guard_enabled: bool = True,
 ) -> dict | None:
     """Содержимое блока -> {"name","arguments"}; None, если блок невалиден."""
     stripped = _strip_code_fence(inner)
+    verdict = _tce.extract_tool_call_name_strict(stripped, tool_schemas=_envelope_schemas(tool_schemas), hoist_enabled=envelope_hoist_enabled, conflict_guard_enabled=envelope_conflict_guard_enabled)
+    if verdict.kind in (_tce.EnvelopeKind.NAME_CONFLICT, _tce.EnvelopeKind.WRONG_ENVELOPE_ARGS_ONLY):
+        return None
+    if verdict.kind is _tce.EnvelopeKind.HOISTED and verdict.name is not None:
+        name, arguments = _canonical_tool_invocation(verdict.name, verdict.arguments or {}, tool_schemas)
+        return {"name": name, "arguments": arguments}
     allowed, required = _schema_arg_keys(stripped, tool_schemas) if json_repair_enabled else (None, None)
     try:
         obj = _loads_tolerant(stripped, json_repair_enabled=json_repair_enabled, allowed_arg_keys=allowed, required_arg_keys=required)
@@ -370,10 +351,11 @@ def _split_tool_call_inner(inner: str) -> list[str]:
 
 
 def _parse_tool_call_blocks(
-    inner: str, tool_schemas: dict[str, Any] | None = None, *, json_repair_enabled: bool = False
+    inner: str, tool_schemas: dict[str, Any] | None = None, *, json_repair_enabled: bool = False,
+    envelope_hoist_enabled: bool = False, envelope_conflict_guard_enabled: bool = True,
 ) -> list[dict] | None:
     """Содержимое блока -> список вызовов; None, если блок (или любой его член) невалиден."""
-    single = _parse_tool_call_block(inner, tool_schemas, json_repair_enabled=json_repair_enabled)
+    single = _parse_tool_call_block(inner, tool_schemas, json_repair_enabled=json_repair_enabled, envelope_hoist_enabled=envelope_hoist_enabled, envelope_conflict_guard_enabled=envelope_conflict_guard_enabled)
     if single is not None:
         return [single]
     if TOOL_CALL_OPEN not in inner:
@@ -383,7 +365,7 @@ def _parse_tool_call_blocks(
         return None
     calls: list[dict] = []
     for segment in segments:
-        call = _parse_tool_call_block(segment, tool_schemas, json_repair_enabled=json_repair_enabled)
+        call = _parse_tool_call_block(segment, tool_schemas, json_repair_enabled=json_repair_enabled, envelope_hoist_enabled=envelope_hoist_enabled, envelope_conflict_guard_enabled=envelope_conflict_guard_enabled)
         if call is None:
             return None
         calls.append(call)
@@ -612,26 +594,9 @@ def _pack_guard_state(
     skip_table_eol: bool = False,
     last_cr: int = 0,
 ) -> _GuardState | None:
-    if (
-        fence_len
-        or inline_ticks
-        or in_table
-        or pending_line
-        or line_mid
-        or skip_table_eol
-        or last_cr
-    ):
-        return (
-            fence_char,
-            fence_len,
-            inline_ticks,
-            in_table,
-            pending_line,
-            line_mid,
-            skip_table_eol,
-            last_cr,
-        )
-    return None
+    return (fence_char, fence_len, inline_ticks, in_table, pending_line, line_mid, skip_table_eol, last_cr) if (
+        fence_len or inline_ticks or in_table or pending_line or line_mid or skip_table_eol or last_cr
+    ) else None
 
 
 def _may_be_exempt_prefix(raw_line: str, in_table: bool) -> bool:
@@ -837,16 +802,7 @@ def _strip_code_for_guard(
             last_cr = 2 if last_line_emitted else 1
         else:
             last_cr = 0
-    return "".join(out), _pack_guard_state(
-        fence_char,
-        fence_len,
-        inline_ticks,
-        in_table,
-        pending_line,
-        line_mid,
-        skip_table_eol,
-        last_cr,
-    )
+    return "".join(out), _pack_guard_state(fence_char, fence_len, inline_ticks, in_table, pending_line, line_mid, skip_table_eol, last_cr)
 
 
 class RepetitionGuard:
@@ -946,7 +902,7 @@ def _log_malformed_tool_block(inner: str, window_chars: int, redact_margin_chars
         err_pos = exc.pos + max(0, inner.find(stripped))
     except ValueError:
         pass
-    logger.warning("%s", _tbp.format_malformed_tool_block_log(inner, err_pos=err_pos, window_chars=window_chars, redact_margin_chars=redact_margin_chars, redact_fn=redact_log_text))
+    logger.warning("%s", _tbp.format_malformed_tool_block_log(inner, err_pos=err_pos, window_chars=window_chars, redact_margin_chars=redact_margin_chars, redact_fn=lambda s: _tfr.redact_tool_fragment(s).fragment))
 
 
 class ToolCallParser:
@@ -954,6 +910,8 @@ class ToolCallParser:
     _diagnostic_window_chars: int = 120
     _diagnostic_redact_margin_chars: int = 2048
     _json_repair_enabled: bool = False
+    _envelope_hoist_enabled: bool = False
+    _envelope_conflict_guard_enabled: bool = True
     _suppressed: bool = False
     _scanner: _tjr.ActiveBlockScanner | None = None
     def configure_json_repair(self, enabled: bool) -> None: self._json_repair_enabled = bool(enabled)
@@ -1090,7 +1048,7 @@ class ToolCallParser:
 
     def _odd_parse_fn(self, open_tag: str, close_tag: str) -> Callable[[str], object | None]:
         span_re = _tbp.odd_span_regex(open_tag, close_tag)
-        base_fn = (lambda s: _parse_tool_call_blocks(s, self._tool_schemas, json_repair_enabled=True)) if self._parse_blocks is _parse_tool_call_blocks else self._parse_blocks
+        base_fn = (lambda s: _parse_tool_call_blocks(s, self._tool_schemas, json_repair_enabled=True, envelope_hoist_enabled=self._envelope_hoist_enabled, envelope_conflict_guard_enabled=self._envelope_conflict_guard_enabled)) if self._parse_blocks is _parse_tool_call_blocks else self._parse_blocks
         return lambda s: None if (close_tag in s and span_re.search(s)) else base_fn(s)
 
     def _recover_odd_active_blocks(self) -> None:
@@ -1259,7 +1217,7 @@ class ToolCallParser:
             self._on_tool_call(call)
 
     def _parse_active_inner(self, inner: str, repair: bool) -> list[dict[str, Any]] | None:
-        return _parse_tool_call_blocks(inner, self._tool_schemas, json_repair_enabled=repair) if self._parse_blocks is _parse_tool_call_blocks else self._parse_blocks(inner)
+        return _parse_tool_call_blocks(inner, self._tool_schemas, json_repair_enabled=repair, envelope_hoist_enabled=self._envelope_hoist_enabled, envelope_conflict_guard_enabled=self._envelope_conflict_guard_enabled) if self._parse_blocks is _parse_tool_call_blocks else self._parse_blocks(inner)
 
     def _resolve_active_calls(self, inner: str, open_tag: str, close_tag: str) -> list[dict[str, Any]] | None:
         has_span = self._json_repair_enabled and close_tag in inner and bool(_tbp.odd_span_regex(open_tag, close_tag).search(inner))
@@ -1579,14 +1537,12 @@ class StreamNormalizer:
         self._on_content = sinks.on_content or (lambda _text: None)
         self._on_reasoning = sinks.on_reasoning or (lambda _text: None)
         self._on_tool_call = sinks.on_tool_call or (lambda _call: None)
-        self.strict_live = strict_live
-        self._tags = REASONING_TAGS
+        self.strict_live, self._tags = strict_live, REASONING_TAGS
         self._max_depth = DEFAULT_MAX_REASONING_DEPTH
         self._tool_schemas: dict[str, Any] | None = None
         self._parser: ToolCallParser | None = None
         self._buf, self._tag, self._doc = "", "", ""
         self._state = "text"  # text | reasoning | tool
-        self._reject_envelopes = False
         self._depth = 0
         self._pending_content: list[str] = []
         self._content_pieces: list[str] = []
@@ -1594,6 +1550,8 @@ class StreamNormalizer:
         self._calls: list[dict] = []
         self._post_call_policy = _tpcp.PostCallPolicy()
         self._post_call_state = _tpcp.PostCallState.ACTIVE
+        self._on_reopen_bytes: Callable[[int], bool] | None = None
+        self._tail_scanner = _tpct.PostCallTailScanner()
         self._tool_buf: _tsb.ToolStreamBuffer | None = None
         self._tail_suppressed = False
         self._invoke_envelopes_enabled = True
@@ -1644,6 +1602,18 @@ class StreamNormalizer:
             self._parser._diagnostic_window_chars = policy.diagnostic_window_chars
             self._parser._diagnostic_redact_margin_chars = policy.diagnostic_redact_margin_chars
             self._parser.configure_json_repair(policy.json_repair_enabled)
+            self._parser._envelope_hoist_enabled = policy.envelope_normalization_enabled
+            self._parser._envelope_conflict_guard_enabled = policy.envelope_conflict_guard_enabled
+
+    def configure_reopen_bytes_guard(self, guard: Callable[[int], bool] | None) -> None:
+        """Charge reopened bytes and refund the precharged remainder on suppression."""
+        self._on_reopen_bytes = guard
+
+    def budgeted_close_prefix(self, text: bytes, budget: int) -> bytes:
+        """Let the parser inspect a possible orphan close before charging its tail."""
+        if self.post_call_suppressed or not (self._post_call_policy.cutoff_enabled and self._post_call_policy.tail_scan_enabled):
+            return b""
+        return _tpct.budgeted_close_prefix(self._buf, text, budget, (TOOL_CALL_CLOSE, *(f"</{t}>" for t in self._tags)))
 
     def configure_invoke_envelopes(self, enabled: bool) -> None:
         """LIVE-INVOKE-001: kill-switch текстовых invoke/execute-конвертов (дефолт включено)."""
@@ -1674,7 +1644,7 @@ class StreamNormalizer:
         if not text or self._tail_suppressed:
             return
         if self._post_call_state is _tpcp.PostCallState.POST_CALL_SUPPRESSED:
-            _tpcp.PostCallFSM.decide(self._post_call_state, _tpcp.PostCallEvent.TEXT_CHUNK, self._post_call_ctx())
+            self._handle_suppressed_text(text)
             return
         if self._state == "tool" and self._tool_buf is not None:
             try:
@@ -1702,8 +1672,13 @@ class StreamNormalizer:
                 self.feed_text(text)
 
     def finish(self) -> None:
-        if self._tail_suppressed or (self._post_call_state is _tpcp.PostCallState.POST_CALL_SUPPRESSED and _tpcp.PostCallFSM.decide(self._post_call_state, _tpcp.PostCallEvent.EOF, self._post_call_ctx()).clean_complete):
+        if self._tail_suppressed:
             return
+        if self._post_call_state is _tpcp.PostCallState.POST_CALL_SUPPRESSED:
+            if self._tail_scanner.finish().incomplete_at_eof:
+                raise LiveParserError("incomplete post-call marker")
+            if _tpcp.PostCallFSM.decide(self._post_call_state, _tpcp.PostCallEvent.EOF, self._post_call_ctx()).clean_complete:
+                return
         self._drain(final=True)
         if self._tail_suppressed:
             return
@@ -1803,6 +1778,8 @@ class StreamNormalizer:
     def _finish_prefix_hold(self) -> None:
         if self._reject_tools and has_tool_prefix_candidate(self._buf, self._candidates, self._reject_envelopes):
             if _code_context(self._doc + self._buf, len(self._doc), True) != "code":
+                rf = _tfr.redact_tool_fragment(self._buf)
+                logger.warning("unresolved_tag_prefix frag=%s sha8=%s", rf.fragment, rf.snippet_sha8)
                 raise LiveParserError("unresolved tool/service tag prefix at finish")
         if self._parser is not None:
             self._parser.finish()
@@ -1811,13 +1788,8 @@ class StreamNormalizer:
         self._buf = ""
 
     def _post_call_ctx(self) -> _tpcp.PostCallContext:
-        has_open = self._state in ("tool", "reasoning") or (
-            self._parser is not None and self._parser._active is not None
-        )
-        return _tpcp.PostCallContext(
-            self._post_call_policy.cutoff_enabled, self.strict_live,
-            self._reject_tools, has_open, len(self._calls),
-        )
+        has_open = self._state in ("tool", "reasoning") or (self._parser is not None and self._parser._active is not None)
+        return _tpcp.PostCallContext(self._post_call_policy.cutoff_enabled, self.strict_live, self._reject_tools, has_open, len(self._calls), tail_scan_enabled=self._post_call_policy.tail_scan_enabled)
 
     def _apply_post_call_suppression(self, dec: _tpcp.PostCallDecision) -> None:
         if dec.log_cutoff_once:
@@ -1826,6 +1798,21 @@ class StreamNormalizer:
             self._buf = ""
             if self._parser is not None:
                 self._parser._buf = ""
+
+    def _handle_suppressed_text(self, text: str) -> None:
+        res = self._tail_scanner.feed(text)
+        if not res.found:
+            return
+        dec = _tpcp.PostCallFSM.decide(self._post_call_state, _tpcp.PostCallEvent.TOOL_OPEN, self._post_call_ctx())
+        self._post_call_state = dec.next_state
+        if dec.raise_parse_error:
+            rf = _tfr.redact_tool_fragment(res.reopen_text)
+            logger.warning("post_call_tail_tool_open frag=%s sha8=%s", rf.fragment, rf.snippet_sha8)
+            raise LiveParserError("unexpected service tag: tool_call")
+        if self._on_reopen_bytes is not None and not self._on_reopen_bytes(len(res.reopen_text.encode("utf-8"))):
+            return
+        self._buf = res.reopen_text
+        self._drain(final=False)
 
     def _handle_orphan_tag(self, literal: str, tag: str) -> bool | None:
         if tag and self._toolless_text and not self.strict_live:
@@ -1836,9 +1823,16 @@ class StreamNormalizer:
         dec = _tpcp.PostCallFSM.decide(self._post_call_state, ev, self._post_call_ctx())
         self._post_call_state = dec.next_state
         if dec.raise_parse_error:
+            rf = _tfr.redact_tool_fragment(self._buf)
+            logger.warning("unexpected_service_tag frag=%s sha8=%s", rf.fragment, rf.snippet_sha8)
             raise LiveParserError(f"unexpected service tag: {literal.strip('<>/')}")
         if dec.drop_silently:
+            rem = _tpct.split_orphan_remainder(self._buf, literal)
             self._apply_post_call_suppression(dec)
+            if rem:
+                if self._on_reopen_bytes is not None:
+                    _ = self._on_reopen_bytes(-len(rem.encode("utf-8")))
+                self._handle_suppressed_text(rem)
             return False
         if tag and not self._toolless_text and not self._reject_tools:
             self._buf = self._buf[len(literal):]
@@ -1852,6 +1846,8 @@ class StreamNormalizer:
             return True
         if kind == "tool_open":
             if self._reject_tools and not tag:
+                rf = _tfr.redact_tool_fragment(self._buf)
+                logger.warning("unexpected_service_tag frag=%s sha8=%s", rf.fragment, rf.snippet_sha8)
                 raise LiveParserError(f"unexpected service tag: {literal.strip('<>/')}")
             self._state, self._tool_buf = "tool", _tsb.ToolStreamBuffer(TOOL_CALL_OPEN, TOOL_CALL_CLOSE)
             try:
@@ -1941,6 +1937,8 @@ class StreamNormalizer:
             return not self._tail_suppressed
         if self.strict_live:
             self._post_call_state = _tpcp.PostCallFSM.decide(self._post_call_state, _tpcp.PostCallEvent.UNCLOSED_AT_EOF, self._post_call_ctx()).next_state
+            rf = _tfr.redact_tool_fragment(raw)
+            logger.warning("unclosed_tool_call frag=%s sha8=%s", rf.fragment, rf.snippet_sha8)
             raise LiveParserError("unclosed tool_call block")
         self._feed_parser(raw)
         self._buf, self._state, self._tool_buf = "", "text", None
@@ -2193,9 +2191,9 @@ def finalize_turn(
 ) -> TurnResult:
     """Сырой итог адаптера -> `out` фасада с буфером `events` (content/reasoning/tool_call).
 
-    Готовый `out` (в нём уже есть `events`, как у droid-пути, где разбор идёт по потоку)
+    Готовый `out` (в нём уже есть `events`, как у потокового пути, где разбор идёт по потоку)
     возвращается без изменений. Для остальных: размышления идут мимо парсера, текст — через
-    `ToolCallParser` при `emulate_tools`, вызовы получают `call_<hex>` как в droid-пути.
+    `ToolCallParser` при `emulate_tools`, вызовы получают `call_<hex>` как в потоковом пути.
     При `sanitize` каждый вызов проходит `sanitize_tool_call` (в т.ч. распаковка `parallel`).
     """
     if raw.events is not None:

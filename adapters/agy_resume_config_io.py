@@ -1,55 +1,80 @@
-"""Ограниченное чтение и отпечаток dynamic_config.json AGY для resume разговоров.
-
-Функция agy_resume_config_sha256 перенесена из core.agy_resume_policy:
-вызывающий код должен импортировать её из этого модуля.
-"""
-
 from __future__ import annotations
 
-import hashlib
+import json
 import os
 import stat
+from collections.abc import Callable
+from hashlib import sha256
 from pathlib import Path
-from typing import Final
 
 from core.agy_flag_config import select_agy_config_path
+from core.agy_reasoning_flags import SQLITE_REASONING_JSON_KEY
 from core.agy_snapshot_limits import snapshot_read_limits
-
-_CHUNK_BYTES: Final = 65536
 
 
 def _read_regular_file(path: Path, max_bytes: int) -> bytes | None:
-    """Читает обычный файл не больше max_bytes без перехода по symlink; иначе None."""
-    # O_NONBLOCK: открытие FIFO без writer не блокируется, затем отсекается по типу.
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        st = os.fstat(fd)
+    def opener(name: str, flags: int) -> int:
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    with open(path, "rb", opener=opener) as stream:
+        st = os.fstat(stream.fileno())
         if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
             return None
-        buffer = bytearray()
-        # Лишний байт сверх лимита выявляет рост файла после fstat.
-        while len(buffer) <= max_bytes:
-            chunk = os.read(fd, min(_CHUNK_BYTES, max_bytes - len(buffer) + 1))
-            if not chunk:
-                break
-            buffer.extend(chunk)
-        if len(buffer) > max_bytes:
-            return None
-        return bytes(buffer)
-    finally:
-        os.close(fd)
+        raw = stream.read(st.st_size + 1)
+        return raw if len(raw) == st.st_size else None
 
 
-def agy_resume_config_sha256() -> str:
-    """Возвращает sha256 выбранного dynamic_config.json AGY (без fallback на хаб) или ''."""
+def _read_config() -> bytes | None:
     try:
         path, _ = select_agy_config_path(allow_legacy_hub=False)
         if not path:
-            return ""
-        _, max_bytes = snapshot_read_limits()
-        raw = _read_regular_file(Path(path).expanduser(), max_bytes)
-    except (OSError, RuntimeError):
+            return None
+        return _read_regular_file(Path(path).expanduser(), snapshot_read_limits()[1])
+    except (OSError, RuntimeError, ValueError, OverflowError):
+        return None
+
+
+def agy_resume_config_sha256() -> str:
+    return sha256(raw).hexdigest() if (raw := _read_config()) is not None else ""
+
+
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate config key")
+    return result
+
+
+def _invalid_constant(token: str) -> None:
+    raise ValueError(token)
+
+
+def agy_resume_config_v2_sha256(raw: bytes | None = None) -> str:
+    if raw is None and (raw := _read_config()) is None:
         return ""
-    if raw is None:
-        return ""
-    return hashlib.sha256(raw).hexdigest()
+    try:
+        obj = json.loads(
+            raw.decode(), object_pairs_hook=_unique, parse_constant=_invalid_constant
+        )
+        if isinstance(obj, dict):
+            obj.pop(SQLITE_REASONING_JSON_KEY, None)
+            canonical = json.dumps(
+                obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            )
+            return "v2:" + sha256(canonical.encode()).hexdigest()
+    except (ValueError, RecursionError):
+        pass
+    return sha256(raw).hexdigest()
+
+
+def sync_resume_config_digests(
+    prev_v1: str | None, prev_v2: str | None, fetch_v1: Callable[[], str]
+) -> tuple[bool, str, str]:
+    cur_v1 = cur_v2 = ""
+    if fetch_v1 is not agy_resume_config_sha256:
+        cur_v1 = fetch_v1()
+    elif (raw := _read_config()) is not None:
+        cur_v1, cur_v2 = sha256(raw).hexdigest(), agy_resume_config_v2_sha256(raw)
+    changed = prev_v1 is not None and cur_v1 != prev_v1
+    compatible = cur_v2.startswith("v2:") and cur_v2 == prev_v2
+    return changed and not compatible, cur_v1, cur_v2

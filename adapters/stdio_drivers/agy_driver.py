@@ -16,6 +16,7 @@ from core.context_overflow_wire import OVERFLOW_ERROR_CODE, OVERFLOW_MESSAGE_PRE
 from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES
 from core.resident_identity import ResidentRequestError
 
+from adapters.agy_cid_binding import extract_trusted_control_cid
 from adapters.stdio_drivers.agy_config import (
     FLAG_AGY_RESIDENT,
     AgyResidentConfig,
@@ -25,7 +26,6 @@ from adapters.stdio_drivers.agy_config import (
 )
 from core.stdio_resident.protocol_driver import (
     DecodedChunk,
-    DecodedChunk as _Chunk,
     DriverCapabilities,
     StreamJsonDriver,
 )
@@ -49,19 +49,17 @@ _EVENT_KEYS = ("type", "event")
 _THINK_TYPES = ("thinking", "reasoning")
 _THINK_KEYS = ("thinking", "reasoning", "text")
 _TOOL_TYPES = ("tool_use", "tool_call")
-# step_type, чей текст — заведомо сервисный (протокол agy): маршрутизация в reasoning
-# не требует журналирования. Незнакомый тип с текстом — возможный дрейф протокола
-# (например, новое поле финального ответа): текст уйдёт в reasoning, факт фиксируется
-# предупреждением (инцидент dsh-agy-content-leak, раунды Совета R1/R2).
-_SERVICE_STEP_KINDS = frozenset({
-    "tool", "tool_use", "tool_call",
-    "reasoning", "thinking", "thought",
-    "todo", "skill", "plan",
-})
 # Tool-шаги: преамбула приходит полем text_delta; ключи text/content у tool-шагов
 # не извлекаются — в них лежат сырые payload результатов инструментов, а не
 # сервисный текст (раунд Совета R2).
 _TOOL_STEP_KINDS = frozenset({"tool", "tool_use", "tool_call"})
+# step_type, чей текст — заведомо сервисный (протокол agy): маршрутизация в reasoning
+# не требует журналирования. Незнакомый тип с текстом — возможный дрейф протокола
+# (например, новое поле финального ответа): текст уйдёт в reasoning, факт фиксируется
+# предупреждением (инцидент dsh-agy-content-leak, раунды Совета R1/R2).
+_SERVICE_STEP_KINDS = _TOOL_STEP_KINDS.union(
+    ("reasoning", "thinking", "thought", "todo", "skill", "plan")
+)
 # Ключи таймаутов разделены: явный print-timeout vs бюджеты (progress/idle/total/safety).
 _PRINT_TIMEOUT_KEYS = ("print_timeout", "print_timeout_s")
 _BUDGET_TIMEOUT_KEYS = (
@@ -90,7 +88,7 @@ class AgyStreamJsonDriver(StreamJsonDriver):
     @staticmethod
     def _set_pair(argv: list[str], flag: str, value: str) -> None:
         prefix = f"{flag}="
-        eq_idx = next((i for i, item in enumerate(argv) if item.startswith(prefix)), None)
+        eq_idx = next((i for i, a in enumerate(argv) if a.startswith(prefix)), None)
         fl_idx = next((i for i, item in enumerate(argv) if item == flag), None)
         if not isinstance(eq_idx, type(None)):
             argv[eq_idx] = f"{flag}={value}"
@@ -104,8 +102,7 @@ class AgyStreamJsonDriver(StreamJsonDriver):
     def _parse_timeout_val(value: object) -> float:
         try:
             fv = float(cast("SupportsFloat | str | bytes", value))
-            bad = any((isinstance(value, bool), not math.isfinite(fv), fv > 86400))
-            if bad:
+            if isinstance(value, bool) or not math.isfinite(fv) or fv > 86400:
                 raise ValueError("invalid timeout")
             return fv
         except (TypeError, ValueError, OverflowError) as exc:
@@ -113,18 +110,19 @@ class AgyStreamJsonDriver(StreamJsonDriver):
 
     @classmethod
     def validate_timeout(cls, options: _Map) -> int:
-        raw_vals = [options.get(k) for k in (*_PRINT_TIMEOUT_KEYS, *_BUDGET_TIMEOUT_KEYS)]
-        parsed = [cls._parse_timeout_val(v) for v in raw_vals if not isinstance(v, type(None))]
+        keys = (*_PRINT_TIMEOUT_KEYS, *_BUDGET_TIMEOUT_KEYS)
+        raw_vals = [options.get(k) for k in keys]
+        parsed = [cls._parse_timeout_val(v) for v in raw_vals if v is not None]
         positives = [math.ceil(v) for v in parsed if v > 0]
-        res = min(max(1, min(positives)), 86400) if positives else 30
-        return res
+        return min(max(1, min(positives)), 86400) if positives else 30
 
     @override
     def build_argv(self, base_argv: list[str], options: _Map) -> list[str]:
         argv = list(base_argv)
         self._ensure_pair(argv, "--input-format", "stream-json")
         self._ensure_pair(argv, "--output-format", "stream-json")
-        self._set_pair(argv, "--print-timeout", format_print_timeout(self.validate_timeout(options)))
+        print_timeout = format_print_timeout(self.validate_timeout(options))
+        self._set_pair(argv, "--print-timeout", print_timeout)
         if model := self._option_str(options, "model"):
             self._ensure_pair(argv, "--model", model)
         if effort := self._option_str(options, "effort"):
@@ -143,10 +141,7 @@ class AgyStreamJsonDriver(StreamJsonDriver):
 
     @override
     def encode_turn(self, prompt: str, turn_context: _Map | None = None) -> bytes:
-        msg: _Dict = {
-            "role": "user",
-            "content": [{"type": "text", "text": prompt}],
-        }
+        msg: _Dict = {"role": "user", "content": [{"type": "text", "text": prompt}]}
         payload: _Dict = {"type": "user", "event": "user", "message": msg}
         for key, value in (turn_context or {}).items():
             if key not in _INTERNAL_CTX_KEYS and key not in payload:
@@ -177,6 +172,17 @@ class AgyStreamJsonDriver(StreamJsonDriver):
         text, think, calls = self._generic_parts(payload)
         return self._chunk(payload, text, think, calls, self._error_text(payload))
 
+    def extract_control_cid(self, source: str | DecodedChunk | None) -> str | None:
+        """CID только из нативного control-кадра init/step_update, не из текста модели.
+
+        Доверие решает `extract_trusted_control_cid` по конверту кадра; содержимое
+        текстовых полей не разбирается, поэтому вложенный в ответ JSON CID не даёт.
+        """
+        raw = source.raw if isinstance(source, DecodedChunk) else None
+        if isinstance(source, str):
+            raw = self._parse_object(source)
+        return extract_trusted_control_cid(self._mapping(raw))
+
     @override
     def is_terminal(self, raw_line: str, decoded: DecodedChunk | None) -> bool:
         if decoded is not None and decoded.is_terminal:
@@ -191,11 +197,8 @@ class AgyStreamJsonDriver(StreamJsonDriver):
 
     @override
     def compute_fingerprint(self) -> str:
-        obj = {
-            "protocol": "agy-stream-json",
-            "version": "v1",
-            "config": asdict(self._config),
-        }
+        config = asdict(self._config)
+        obj = {"protocol": "agy-stream-json", "version": "v1", "config": config}
         return hashlib.sha256(encode_json_bytes(obj, sort_keys=True)).hexdigest()
 
     def _decode_result(self, payload: _Dict) -> DecodedChunk:
@@ -211,11 +214,8 @@ class AgyStreamJsonDriver(StreamJsonDriver):
         chunk = self._chunk(payload, text, think, calls, err)
         # num_turns > 1: result.usage — накопленная сумма сессии, не снимок хода.
         num_turns = inner.get("num_turns", payload.get("num_turns"))
-        scope = (
-            UsageScope.SESSION_COUNTER
-            if type(num_turns) is int and num_turns > 1
-            else UsageScope.TURN_SNAPSHOT
-        )
+        session = type(num_turns) is int and num_turns > 1
+        scope = UsageScope.SESSION_COUNTER if session else UsageScope.TURN_SNAPSHOT
         usage = extract_agy_usage(payload, scope=scope)
         return replace(chunk, is_terminal=True, is_tool_stop=False, usage=usage)
 
@@ -317,7 +317,7 @@ class AgyStreamJsonDriver(StreamJsonDriver):
     def _chunk(
         raw: _Dict, text: str, think: str, calls: list[_Dict], err: str | None
     ) -> DecodedChunk:
-        return _Chunk(text, think, calls, err is not None, bool(calls), raw, err)
+        return DecodedChunk(text, think, calls, err is not None, bool(calls), raw, err)
 
     @staticmethod
     def _error_text(container: _Map) -> str | None:
@@ -338,14 +338,8 @@ class AgyStreamJsonDriver(StreamJsonDriver):
 
     @staticmethod
     def _option_str(options: _Map, *keys: str) -> str:
-        return next(
-            (
-                s
-                for k in keys
-                if (v := options.get(k)) is not None and (s := str(v).strip())
-            ),
-            "",
-        )
+        values = (options.get(k) for k in keys)
+        return next((s for v in values if v is not None and (s := str(v).strip())), "")
 
     @staticmethod
     def _ensure_pair(argv: list[str], flag: str, value: str) -> None:

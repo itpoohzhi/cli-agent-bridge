@@ -10,6 +10,7 @@ from typing import Any
 from core.backend_adapter import PreSendTransientError as AdapterPreSendError
 from core.log_redaction import redact_log_text
 from core.passthrough_client_gone import clear_handler_client_gone_latched, client_gone_terminal_enabled, is_handler_client_gone_latched
+from core.refusal_dispatch_policy import AttemptErrorAction, classify_attempt_error, effective_recorded_refusal
 from core.refusal_error_view import MAX_REFUSAL_ERROR_WIRE_BYTES, extract_refusal_error_view
 from core.request_retry_orchestrator import RequestRetryOrchestrator
 from core.request_retry_scope import RequestRetryFlags, RequestRetryScope, _CURRENT
@@ -19,12 +20,13 @@ from core.retry_control import MAX_TOTAL_ATTEMPTS_LIMIT, RouteCandidate
 from core.route_attempts import STATELESS_REPLAY_ENDPOINTS, AttemptPhase, RouteAttempt, RouteRefusal
 from core.route_cb import resolve_provider
 from core.route_cb_guard import CBAttemptGuard, acquire_cb_guard, get_route_cb
-from core.route_failure_telemetry import emit_route_failure, finalize_routes_exit
+from core.route_failure_telemetry import finalize_routes_exit
 from core.request_retry_budget import ledger_failover_check
 from core.request_retry_refusal import _blocked_refusal
 from core.retry_policy_engine import make_record_final_failure
 from core.route_health_policy import RetryBudgetConfig
 from core.routing_contract import PreSendTransientError, RouteSpec
+from core.sq_route_gate import emit_gated_route_failure as emit_route_failure
 from core.stream_framing import format_stream_error_sse
 
 
@@ -157,22 +159,26 @@ def _acquire_attempt_guard(ctx: _AttemptContext) -> tuple[float, CBAttemptGuard]
     return now, guard
 
 
-def _record_attempt_error(ctx: _AttemptContext, guard: CBAttemptGuard, error: BaseException) -> None:
+def _record_attempt_error(ctx: _AttemptContext, guard: CBAttemptGuard, error: BaseException) -> BaseException:
     if client_gone_terminal_enabled() and is_handler_client_gone_latched(ctx.route.handler):
-        return
+        return error
+    action = classify_attempt_error(error)
+    if action is AttemptErrorAction.LOCAL_NEUTRAL:
+        return error  # локальный отказ не трогает CB, SQ и deferred_error
     defer = ctx.runtime.should_defer_failure(error)
     ctx.runtime.deferred_error = error if defer else None
+    recorded: RouteRefusal | None = None
     if not defer:
-        if isinstance(error, RouteRefusal):
-            guard.record_error(
-                error,
-                ctx.route.host,
-                ctx.ports._route_failover(ctx.route, ctx.spec.backend),
-                QuotaRules.from_config(),
-            )
+        if action is AttemptErrorAction.UPSTREAM_REFUSAL and isinstance(error, RouteRefusal):
+            failover = ctx.ports._route_failover(ctx.route, ctx.spec.backend)
+            recorded = guard.record_error(error, ctx.route.host, failover, QuotaRules.from_config())
         else:
             guard.record_exception(error)
+    if recorded is not None:
+        ctx.runtime.effective_error = recorded
+        ctx.runtime._effective_error_source = error
     ctx.ports.note_attempt_error(ctx.route, ctx.spec.backend, error)
+    return effective_recorded_refusal(error, recorded)
 
 
 def _finish_attempt(ctx: _AttemptContext, guard: CBAttemptGuard) -> None:
@@ -207,7 +213,7 @@ def _execute_attempt(ctx: _AttemptContext) -> None:
             guard.succeed(time.monotonic())
     except BaseException as error:
         _record_attempt_error(ctx, guard, error)
-        raise
+        raise  # наружу уходит исходный error: на его identity опирается планировщик
     finally:
         _finish_attempt(ctx, guard)
         ctx.runtime.note_telemetry(ctx.route)
@@ -215,6 +221,7 @@ def _execute_attempt(ctx: _AttemptContext) -> None:
 
 def _execute(*args: Any) -> None:
     _execute_attempt(_AttemptContext(*args))
+
 
 def _emit_committed_stream_error(route: Any, error: BaseException) -> None:
     if isinstance(error, RouteRefusal):
@@ -226,14 +233,8 @@ def _emit_committed_stream_error(route: Any, error: BaseException) -> None:
         code, err_type = str(getattr(error, 'kind', '') or 'presend'), 'stream_error'
         raw_msg = redact_log_text(str(error)).strip()
         msg = raw_msg.encode('utf-8')[:MAX_REFUSAL_ERROR_WIRE_BYTES].decode('utf-8', errors='ignore') or code
-    route.handler._emit(
-        format_stream_error_sse(
-            msg,
-            model=route.model_id,
-            code=code,
-            error_type=err_type,
-        )
-    )
+    event = format_stream_error_sse(msg, model=route.model_id, code=code, error_type=err_type)
+    route.handler._emit(event)
 
 
 @dataclass(frozen=True)
@@ -273,13 +274,7 @@ def _build_runtime(setup: _RetrySetup, ports: Any) -> tuple[RequestRetryOrchestr
 
 
 def _make_key_failover_check(
-    *,
-    flags: Any,
-    scope: Any,
-    runtime: Any,
-    route: Any,
-    ports: Any,
-    order: tuple[Any, ...],
+    *, flags: Any, scope: Any, runtime: Any, route: Any, ports: Any, order: tuple[Any, ...]
 ) -> Any:
     def check(backend: Any, error: BaseException) -> bool:
         if not flags.request_retry_failover_enabled:
@@ -336,11 +331,12 @@ def run_request(
             ),
         )
     except (RouteRefusal, PreSendTransientError, AdapterPreSendError) as error:
+        wire_error = effective_recorded_refusal(error, runtime.effective_error_for(error))
         # После keepalive-флаша заголовки нельзя заменить.
         if scope.headers_committed:
-            _emit_committed_stream_error(route, error)
+            _emit_committed_stream_error(route, wire_error)
         else:
-            emit_route_failure(route, error, [], [], None)
+            emit_route_failure(route, wire_error, [], [], None)
     finally:
         route.handler._request_retry_scope = None
         _CURRENT.reset(token)

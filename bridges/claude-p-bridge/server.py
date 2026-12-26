@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, NamedTuple, cast
@@ -59,7 +59,7 @@ from core.claude_zero_canon import (  # noqa: E402
 from core.stdio_resident.claude_standby_adapter import ClaudeRunRequest, acquire_claude_run_proc  # noqa: E402
 from core.zero_canon_fs import should_exclude_dynamic_system_prompt_sections  # noqa: E402
 from core.proc_groups import live_proc_groups, spawn_registered as _spawn_registered  # noqa: E402
-from core.recovery_flags import read_diagnostic_redact_margin_chars, read_diagnostic_window_chars, read_post_call_cutoff_enabled  # noqa: E402
+from core.recovery_flags import read_diagnostic_redact_margin_chars, read_diagnostic_window_chars, read_envelope_conflict_guard_enabled, read_post_call_cutoff_enabled, read_recovery_switch  # noqa: E402
 from core.subbridge_lifecycle import SubbridgeHooks, SubbridgeLifecycle  # noqa: E402
 from core.tool_post_call_policy import PostCallPolicy  # noqa: E402
 from core.usage_wire import CACHE_READ_KEYS, build_wire_usage, extract_cache_creation_tokens  # noqa: E402
@@ -228,12 +228,7 @@ def _auth_ok(handler: BaseHTTPRequestHandler) -> bool:
 def _extract_request_images(req: dict) -> list:
     """Изображения всей истории `messages` -> [{"name", "mime", "data"}] (core, AD-003)."""
     messages = req.get("messages") if isinstance(req.get("messages"), list) else []
-    return extract_data_url_images(
-        messages,
-        max_images=MAX_IMAGES,
-        max_image_bytes=MAX_IMAGE_BYTES,
-        max_total_bytes=MAX_TOTAL_IMAGE_BYTES,
-    )
+    return extract_data_url_images(messages, max_images=MAX_IMAGES, max_image_bytes=MAX_IMAGE_BYTES, max_total_bytes=MAX_TOTAL_IMAGE_BYTES)
 
 
 def _stage_images(images: list) -> Path | None:
@@ -507,6 +502,11 @@ def _watchdog_for(run: Run) -> Any:
     return controller
 
 
+def read_post_call_tail_scan_enabled(env: Mapping[str, str] | None = None, config_path: Path | None = None) -> bool:
+    """Флаг tail-scan из собственного hub-конфига/env (fail-closed, default False)."""
+    return read_recovery_switch("BRIDGE_POST_CALL_TAIL_SCAN_ENABLED", env=env, config_path=config_path)
+
+
 class _Execution:
     """Состояние одного транспорта; протокольный разбор остаётся в core."""
 
@@ -524,9 +524,9 @@ class _Execution:
             strict_live=True, tool_schemas=self.schemas,
         )
         self.normalizer.configure_post_call_policy(PostCallPolicy(
-            cutoff_enabled=read_post_call_cutoff_enabled(),
-            diagnostic_window_chars=read_diagnostic_window_chars(),
-            diagnostic_redact_margin_chars=read_diagnostic_redact_margin_chars(),
+            cutoff_enabled=read_post_call_cutoff_enabled(), tail_scan_enabled=read_post_call_tail_scan_enabled(),
+            diagnostic_window_chars=read_diagnostic_window_chars(), diagnostic_redact_margin_chars=read_diagnostic_redact_margin_chars(),
+            envelope_conflict_guard_enabled=read_envelope_conflict_guard_enabled(),
         ))
 
     def state(self, name: str, rc: int, err: str = "") -> dict:

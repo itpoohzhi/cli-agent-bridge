@@ -5,6 +5,7 @@ import pytest
 
 from core.log_redaction import redact_log_text
 from core.route_failure_telemetry import extract_safe_refusal_code
+from core.system_reason_codes import SYSTEM_REASON_CODES
 
 CODES = (
     "PROFILE_MAXBYTES_UNREADABLE", "unsupported_reasoning_effort", "drain_subagents_grace_start",
@@ -26,6 +27,14 @@ def test_system_codes_survive_second_pass(code):
 @pytest.mark.parametrize("code", ["slot_lease_timeout", "all_routes_open"])
 def test_safe_refusal_code_taxonomy(code):
     assert extract_safe_refusal_code(json.dumps({"error": {"code": code}})) == code
+
+
+def test_model_penalized_is_a_safe_refusal_code() -> None:
+    payload = json.dumps(
+        {"error": {"code": "model_penalized", "type": "model_penalized", "message": "quarantined"}}
+    )
+    assert extract_safe_refusal_code(payload) == "model_penalized"
+    assert "model_penalized" in SYSTEM_REASON_CODES
 
 
 @pytest.mark.parametrize("secret", ["Bearer abcdefghijklmnopqrstuvwxyz", "sk-abcdefghijklmnopqrstuvwxyz", "7zKs3Pm9Vx2Na5Qw8Rt1Cy6Ub4De0FgH"])

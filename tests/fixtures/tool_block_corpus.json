@@ -1,0 +1,266 @@
+{
+  "schemas": {
+    "terminal": {
+      "type": "object",
+      "properties": {"command": {"type": "string"}, "timeout": {"type": "integer"}},
+      "required": ["command"],
+      "additionalProperties": false
+    },
+    "skill_view": {
+      "type": "object",
+      "properties": {"name": {"type": "string"}},
+      "required": ["name"],
+      "additionalProperties": false
+    },
+    "cron_add": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string"},
+        "command": {"type": "string"},
+        "timeout": {"type": "integer"}
+      },
+      "required": ["name", "command"],
+      "additionalProperties": false
+    },
+    "terminal_ref": {
+      "properties": {"command": {"type": "string"}},
+      "$ref": "#/definitions/terminal"
+    },
+    "terminal_any_of": {
+      "properties": {"command": {"anyOf": [{"type": "string"}, {"type": "integer"}]}}
+    },
+    "terminal_one_of": {
+      "properties": {"command": {"oneOf": [{"type": "string"}, {"type": "integer"}]}}
+    },
+    "terminal_all_of": {
+      "properties": {"command": {"allOf": [{"type": "string"}, {"minLength": 1}]}}
+    },
+    "terminal_pattern": {
+      "properties": {"command": {"type": "string", "pattern": "^pwd$"}}
+    }
+  },
+  "cases": [
+    {
+      "id": "terminal-hoist",
+      "raw": "{\"arguments\": {\"name\": \"terminal\", \"command\": \"python3 -c 'print(1671)'\", \"timeout\": 5}}",
+      "kind": "hoisted",
+      "kind_disabled": "wrong_envelope_args_only",
+      "reason": "ok",
+      "name": "terminal",
+      "arguments": {"command": "python3 -c 'print(1671)'", "timeout": 5}
+    },
+    {
+      "id": "skill-view-keeps-name-argument",
+      "raw": "{\"name\":\"skill_view\",\"arguments\":{\"name\":\"review\"}}",
+      "tools": {"terminal": "terminal", "skill_view": "skill_view"},
+      "kind": "standard",
+      "reason": "ok",
+      "name": "skill_view",
+      "arguments": {"name": "review"}
+    },
+    {
+      "id": "cron-add-rival-matches-original-arguments",
+      "raw": "{\"arguments\": {\"name\": \"terminal\", \"command\": \"python3 -c 'print(1671)'\", \"timeout\": 5}}",
+      "tools": {"terminal": "terminal", "cron_add": "cron_add"},
+      "kind": "wrong_envelope_args_only",
+      "reason": "matching_rival_schema"
+    },
+    {
+      "id": "skill-view-cannot-be-hoisted",
+      "raw": "{\"arguments\":{\"name\":\"skill_view\"}}",
+      "tools": {"skill_view": "skill_view"},
+      "kind": "wrong_envelope_args_only",
+      "reason": "ambiguous_target_schema"
+    },
+    {
+      "id": "top-and-nested-name-conflict-with-schemas",
+      "raw": "{\"name\":\"skill_view\",\"arguments\":{\"name\":\"terminal\"}}",
+      "tools": {"terminal": "terminal", "skill_view": "skill_view"},
+      "kind": "name_conflict",
+      "reason": "top_nested_name_conflict"
+    },
+    {
+      "id": "top-and-nested-name-conflict-without-schemas",
+      "raw": "{\"name\":\"skill_view\",\"arguments\":{\"name\":\"terminal\"}}",
+      "tools": null,
+      "kind": "name_conflict",
+      "reason": "top_nested_name_conflict"
+    },
+    {
+      "id": "path-field-is-not-a-name",
+      "raw": "{\"path\": \"a.txt\"}",
+      "kind": "wrong_envelope_other",
+      "reason": "arguments_not_object"
+    },
+    {
+      "id": "path-as-nested-name",
+      "raw": "{\"arguments\":{\"name\":\"./a.txt\",\"command\":\"pwd\"}}",
+      "tools": {"./a.txt": "terminal"},
+      "kind": "wrong_envelope_path_as_name",
+      "reason": "path_as_name"
+    },
+    {
+      "id": "concatenated-objects",
+      "raw": "{\"arguments\":{\"name\":\"terminal\",\"command\":\"pwd\"}}{\"name\":\"terminal\",\"arguments\":{\"command\":\"pwd\"}}",
+      "kind": "invalid_syntax",
+      "reason": "trailing_after_json",
+      "telemetry_class": "trailing_after_json"
+    },
+    {
+      "id": "duplicate-top-level-key",
+      "raw": "{\"arguments\":{},\"arguments\":{\"name\":\"terminal\",\"command\":\"pwd\"}}",
+      "kind": "invalid_syntax",
+      "reason": "duplicate_key",
+      "telemetry_class": "duplicate_key"
+    },
+    {
+      "id": "duplicate-nested-key",
+      "raw": "{\"arguments\":{\"name\":\"cron_add\",\"name\":\"terminal\",\"command\":\"pwd\"}}",
+      "kind": "invalid_syntax",
+      "reason": "duplicate_key",
+      "telemetry_class": "duplicate_key"
+    },
+    {
+      "id": "truncated-json",
+      "raw": "{\"arguments\":{\"name\":\"terminal\",\"command\":\"pwd\"}",
+      "kind": "invalid_syntax",
+      "reason": "other_syntax",
+      "telemetry_class": "other_syntax"
+    },
+    {
+      "id": "array-root",
+      "raw": "[{\"arguments\":{\"name\":\"terminal\",\"command\":\"pwd\"}}]",
+      "kind": "non_object_json",
+      "reason": "root_not_object"
+    },
+    {
+      "id": "number-root",
+      "raw": "1671",
+      "kind": "non_object_json",
+      "reason": "root_not_object"
+    },
+    {
+      "id": "string-root",
+      "raw": "\"terminal\"",
+      "kind": "non_object_json",
+      "reason": "root_not_object"
+    },
+    {
+      "id": "null-root",
+      "raw": "null",
+      "kind": "non_object_json",
+      "reason": "root_not_object"
+    },
+    {
+      "id": "non-object-arguments",
+      "raw": "{\"arguments\":[{\"name\":\"terminal\",\"command\":\"pwd\"}]}",
+      "kind": "wrong_envelope_other",
+      "reason": "arguments_not_object"
+    },
+    {
+      "id": "unknown-tool",
+      "raw": "{\"arguments\":{\"name\":\"undeclared\",\"command\":\"pwd\"}}",
+      "kind": "wrong_envelope_args_only",
+      "reason": "undeclared_tool"
+    },
+    {
+      "id": "boolean-for-integer",
+      "raw": "{\"arguments\":{\"name\":\"terminal\",\"command\":\"pwd\",\"timeout\":true}}",
+      "kind": "wrong_envelope_args_only",
+      "reason": "schema_mismatch"
+    },
+    {
+      "id": "unsupported-ref",
+      "raw": "{\"arguments\":{\"name\":\"terminal\",\"command\":\"pwd\"}}",
+      "tools": {"terminal": "terminal_ref"},
+      "kind": "wrong_envelope_args_only",
+      "reason": "unsupported_keyword"
+    },
+    {
+      "id": "unsupported-any-of",
+      "raw": "{\"arguments\":{\"name\":\"terminal\",\"command\":\"pwd\"}}",
+      "tools": {"terminal": "terminal_any_of"},
+      "kind": "wrong_envelope_args_only",
+      "reason": "unsupported_keyword"
+    },
+    {
+      "id": "unsupported-one-of",
+      "raw": "{\"arguments\":{\"name\":\"terminal\",\"command\":\"pwd\"}}",
+      "tools": {"terminal": "terminal_one_of"},
+      "kind": "wrong_envelope_args_only",
+      "reason": "unsupported_keyword"
+    },
+    {
+      "id": "unsupported-all-of",
+      "raw": "{\"arguments\":{\"name\":\"terminal\",\"command\":\"pwd\"}}",
+      "tools": {"terminal": "terminal_all_of"},
+      "kind": "wrong_envelope_args_only",
+      "reason": "unsupported_keyword"
+    },
+    {
+      "id": "unsupported-pattern",
+      "raw": "{\"arguments\":{\"name\":\"terminal\",\"command\":\"pwd\"}}",
+      "tools": {"terminal": "terminal_pattern"},
+      "kind": "wrong_envelope_args_only",
+      "reason": "unsupported_keyword"
+    },
+    {
+      "id": "unsupported-rival-schema",
+      "raw": "{\"arguments\":{\"name\":\"terminal\",\"command\":\"pwd\"}}",
+      "tools": {"terminal": "terminal", "rival": "terminal_pattern"},
+      "kind": "wrong_envelope_args_only",
+      "reason": "unsupported_rival_schema"
+    },
+    {
+      "id": "nan",
+      "raw": "{\"arguments\":{\"name\":\"terminal\",\"command\":\"pwd\",\"timeout\":NaN}}",
+      "kind": "invalid_syntax",
+      "reason": "non_finite_number",
+      "telemetry_class": "other_syntax"
+    },
+    {
+      "id": "infinity",
+      "raw": "{\"arguments\":{\"name\":\"terminal\",\"command\":\"pwd\",\"timeout\":Infinity}}",
+      "kind": "invalid_syntax",
+      "reason": "non_finite_number",
+      "telemetry_class": "other_syntax"
+    },
+    {
+      "id": "overflowed-number",
+      "raw": "{\"arguments\":{\"name\":\"terminal\",\"command\":\"pwd\",\"timeout\":1e999}}",
+      "kind": "invalid_syntax",
+      "reason": "non_finite_number",
+      "telemetry_class": "other_syntax"
+    },
+    {
+      "id": "extra-argument-disallowed",
+      "raw": "{\"arguments\":{\"name\":\"terminal\",\"command\":\"pwd\",\"extra\":\"keep me\"}}",
+      "kind": "wrong_envelope_args_only",
+      "reason": "undeclared_argument"
+    },
+    {
+      "id": "missing-required-argument",
+      "raw": "{\"arguments\":{\"name\":\"terminal\",\"timeout\":5}}",
+      "kind": "wrong_envelope_args_only",
+      "reason": "schema_mismatch"
+    },
+    {
+      "id": "empty-nested-name",
+      "raw": "{\"arguments\":{\"name\":\"\",\"command\":\"pwd\"}}",
+      "kind": "wrong_envelope_args_only",
+      "reason": "invalid_nested_name"
+    },
+    {
+      "id": "blank-nested-name",
+      "raw": "{\"arguments\":{\"name\":\" \\t\",\"command\":\"pwd\"}}",
+      "kind": "wrong_envelope_args_only",
+      "reason": "invalid_nested_name"
+    },
+    {
+      "id": "extra-envelope-field",
+      "raw": "{\"id\":\"call_1\",\"arguments\":{\"name\":\"terminal\",\"command\":\"pwd\"}}",
+      "kind": "wrong_envelope_other",
+      "reason": "nonstandard_envelope"
+    }
+  ]
+}

@@ -21,7 +21,7 @@ PROTOCOL_FEATURE_REFS: Mapping[str, str] = MappingProxyType(
     {
         "ban_dash_p": "core/agy_protocol_parity.py:sanitize_cli_flags",
         "effort_required": "core/agy_protocol_parity.py:require_effort_level",
-        "sqlite_reasoning": "core/agy_flag_config.py",
+        "sqlite_reasoning": "core/agy_reasoning_flags.py:resolve_sqlite_reasoning_flag",
         "tool_emulation": "core/tool_emulation.py",
         "zero_canon": "core/zero_canon_persisted_home.py",
         "lossless_delivery": "core/lossless_contracts.py",
@@ -53,14 +53,20 @@ PROTOCOL_FEATURE_WIRING: Mapping[str, tuple[str, ...]] = MappingProxyType(
         "ban_dash_p": (),
         # require_effort_level не подключён к обработке запросов — unknown до подключения.
         "effort_required": (),
-        # Потребитель SQLITE_REASONING на agy-пути хаба отсутствует — unknown.
-        "sqlite_reasoning": (),
+        # AgyRuntime создаёт runner и передаёт его эффекты в поток хода. Чтение флага
+        # здесь не указано: его делает и health_snapshot, а для covered хватает одной ссылки.
+        "sqlite_reasoning": (
+            "adapters/agy_runtime.py:AgyReasoningRunner",
+            "adapters/agy_runtime.py:handle_runner_effects",
+        ),
         "tool_emulation": ("server.py:tool_emulation",),
         "zero_canon": (
             "core/stdio_resident/pool_tier_policy.py:zero_canon_fs",
             "core/stdio_resident/proxy_policy.py:zero_canon",
         ),
-        "lossless_delivery": ("adapters/stdio_drivers/agy_driver.py:lossless_contracts",),
+        "lossless_delivery": (
+            "adapters/stdio_drivers/agy_driver.py:lossless_contracts",
+        ),
         # session_continuity не подключён на agy-пути — unknown до подключения.
         "session_continuity": (),
         # tool_call_cap: passthrough-адаптер не участвует в нативном kind: agy;
@@ -105,7 +111,9 @@ def hub_feature_coverage() -> dict[str, str]:
         feature_id: COVERED
         for feature_id, reference in PROTOCOL_FEATURE_REFS.items()
         if _reference_is_available(reference)
-        and any(_wiring_verified(w) for w in PROTOCOL_FEATURE_WIRING.get(feature_id, ()))
+        and any(
+            _wiring_verified(w) for w in PROTOCOL_FEATURE_WIRING.get(feature_id, ())
+        )
     }
 
 
@@ -116,7 +124,12 @@ def verified_reference_keys() -> frozenset[str]:
 
     # Literal потребителя: core/lossless_contracts.py:222.
     return frozenset(
-        (*_TURN_FLAG_KEYS, AGY_MAX_TOOL_CALLS_ENV, AGY_ZERO_CANON_FLAG, "lossless_delivery_enabled")
+        (
+            *_TURN_FLAG_KEYS,
+            AGY_MAX_TOOL_CALLS_ENV,
+            AGY_ZERO_CANON_FLAG,
+            "lossless_delivery_enabled",
+        )
     )
 
 

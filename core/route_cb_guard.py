@@ -183,6 +183,9 @@ class CBAttemptGuard:
     def record_exception(self, exc: BaseException, now: float | None = None) -> None:
         if self.done:
             return
+        if getattr(exc, "cb_counts", True) is False:
+            self.release()
+            return
         if self.route_cb is not None:
             self._record_outcome(FailureOutcome(error=exc, route_count=self.route_count))
             return
@@ -211,6 +214,9 @@ class CBAttemptGuard:
     def record_error(self, error: BaseException, host: Any, failover: RouteFailover, quota_rules: QuotaRules, now: float | None = None) -> RouteRefusal | None:
         if self.done:
             return None
+        if getattr(error, "cb_counts", True) is False:
+            self.release()
+            return error if isinstance(error, RouteRefusal) else None
         if self.legacy is not None:
             return self._record_legacy_error(error, host, failover, quota_rules, now)
         try:

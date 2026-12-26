@@ -19,6 +19,7 @@ _QUOTA_TEXT_MARKERS = (
     "insufficient_quota", "insufficient quota", "quota", "usage limit", "usage_limit",
     "limit reached", "billing", "usagelimitexceeded", "sessionbudgetexceeded",
     "usage_limit_exceeded", "session_budget_exceeded", "session_budget",
+    "5-hour limit", "weekly limit", "hit your",
 )
 _TRANSIENT_TEXT_MARKERS = ("retry-after", "retry_after", "too many requests", "temporarily", "overloaded")
 _EXPLICIT_429_MARKERS = ("429", "too many requests", "rate limit", "rate_limit", "rate_limited")

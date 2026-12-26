@@ -21,6 +21,7 @@ from core.malformed_tool_policy import build_downstream_retry_headers
 from core.passthrough_client_gone import classify_passthrough_client_gone
 from core.request_retry_budget import PublicationReservation, PublicationSink, current_ledger_reservation
 from core.quarantine_outcome import QuarantineOutcome, apply_outcome, penalty_filter, terminal_outcome
+from core.refusal_dispatch_policy import is_sq_outcome_eligible
 from core.refusal_policy import quarantine_refusal_view, quarantine_sink_view
 from core.route_attempts import BRIDGE_OWNER, RouteRefusal, build_georouter_headers
 from core.turn_session_manager import MAX_TURN_TEXT_BYTES
@@ -30,7 +31,6 @@ _SSE_DATA = b"data:"
 _SSE_DONE = b"[DONE]"
 # Заголовки, которые нельзя пересылать upstream при hub-авторизации без собственного ключа.
 _HUB_AUTH_HEADERS = frozenset({"authorization", "x-api-key", "x-turn-owner-token"})
-# Исход -> (state, rc) для TurnResult; всё неизвестное — отказ backend.
 _OUTCOME_STATES: Mapping[str, tuple[str, int]] = MappingProxyType({"completed": ("done", 0), "client_gone": ("client_gone", 1), "timeout": ("timeout", 1)})
 
 
@@ -88,7 +88,7 @@ def flush_terminal(route: Any) -> None:
 
 def note_attempt_error(route: Any, backend: str, error: Any) -> Any:
     """RouteRefusal не из serve_passthrough (CLI pre-commit, AD-011) -> отложенный исход симметрично."""
-    if isinstance(error, RouteRefusal) and getattr(route.handler, "_terminal_pending", None) is None:
+    if isinstance(error, RouteRefusal) and is_sq_outcome_eligible(error) and getattr(route.handler, "_terminal_pending", None) is None:
         view = quarantine_refusal_view(error)
         model_id, _ = _canonical_model_and_err(route.host, view, route.model_id)
         route.handler._terminal_pending = _penalty_outcome(route.handler, view, model_id, backend)
