@@ -248,8 +248,10 @@ def test_turn_runner_stop_and_drain_returns_true_without_timeout(
             runner.stop_and_drain(allow_final_drain=allow_final_drain)
         assert timeout.value.reason == "agy_sqlite_join_timeout"
     else:
-        with pytest.raises(ResidentStreamError) as disconnect:
-            runner.stop_and_drain(allow_final_drain=allow_final_drain)
+        assert runner.stop_and_drain(allow_final_drain=False) is False
+        with patch.object(runner, "_is_cancelled", return_value=True):
+            with pytest.raises(ResidentStreamError) as disconnect:
+                runner.stop_and_drain(allow_final_drain=False)
         assert disconnect.value.code == "client_disconnected"
 
 

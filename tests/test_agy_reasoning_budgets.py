@@ -32,7 +32,6 @@ from core.backend_adapter import TurnContext, TurnResult
 from tests.test_agy_reasoning_runtime import Rig, rig as rig  # Reused fixture.
 
 Policy = Callable[[], flags.SqliteReasoningFlagDecision]
-Writer = Callable[[str, str], bool]
 THINK, KIB, JSON_ON = "reasoning_content", 1024, '{"SQLITE_REASONING_ENABLED":true}'
 CONNECT = sqlite3.connect  # Test writers bypass the open counter.
 
@@ -60,12 +59,11 @@ def _fd_count() -> int:
     return len(os.listdir("/dev/fd"))
 
 class Turn:  # Real runner and stream over one conversation.
-    def __init__(self, directory: Path, cid: str, policy: Policy, binder: AgyCidBinder | None = None,
-                 writer: Writer | None = None) -> None:
+    def __init__(self, directory: Path, cid: str, policy: Policy, binder: AgyCidBinder | None = None) -> None:
         self.events: list[tuple[str, str]] = []
         self.thought = Event()
         options = ts.TurnStreamOptions(sqlite_lane=True, policy_eval=policy)
-        self.stream = ts.AgyTurnStream(TurnContext("m", "high", "hi"), writer or self.write, options=options)
+        self.stream = ts.AgyTurnStream(TurnContext("m", "high", "hi"), self.write, options=options)
         self.runner = rr.AgyReasoningRunner(rr.RunnerConfig(), self.stream.handle_runner_effects, binder, policy)
         self.request = BindRequest(uuid.uuid4().hex, cid, CidProvenance.NATIVE_CONTROL_FRAME, directory)
 
@@ -86,13 +84,16 @@ def policy(tmp_path: Path) -> Policy:
     _ = path.write_text(JSON_ON)
     return partial(rr.evaluate_sqlite_reasoning_policy, {}, config_path=path)
 
-def test_limits_and_two_mib_turn_cap() -> None:
-    runner, read, cap = rr.RunnerConfig(), ro.SqliteReadConfig(), 2048 * KIB
+def test_default_runner_and_reader_limits() -> None:
+    runner, read = rr.RunnerConfig(), ro.SqliteReadConfig()
     assert (runner.active_poll_s, runner.idle_poll_s) == (0.1, 0.5)
     assert (runner.max_rows_per_tick, runner.max_tick_blobs_bytes) == (16, 256 * KIB)
     assert (runner.final_drain_budget_s, runner.join_timeout_s) == (0.12, 0.15)
     assert (read.max_rows, read.max_blob_bytes) == (16, 256 * KIB)
     assert max(runner.busy_timeout_ms, read.busy_timeout_ms) <= 50
+
+def test_limits_and_two_mib_turn_cap() -> None:
+    cap = 2048 * KIB
     assert fsm.FsmConfig().max_turn_bytes == cap
     step, text = fsm.step_reasoning_fsm, "a" * (cap + 128 * KIB)
     state, _ = step(fsm.ReasoningFsmState(), fsm.InitializeTurn(True))
@@ -190,15 +191,15 @@ def test_writer_lock_cost(tmp_path: Path, journal: str, lock: str, status: str, 
         db.close()
 
 def test_hung_client_does_not_block_cancel(tmp_path: Path, policy: Policy) -> None:
-    directory = tmp_path.resolve()
     entered, release = Event(), Event()
 
-    def hung(kind: str, text: str) -> bool:
-        return entered.set() or release.wait(5)
+    class HungTurn(Turn):
+        def write(self, kind: str, text: str) -> bool:
+            return entered.set() or release.wait(5)
 
     before = _fd_count()
-    db = _wal(directory, "cid", "slow")
-    turn = Turn(directory, "cid", policy, writer=hung)
+    db = _wal(tmp_path, "cid", "slow")
+    turn = HungTurn(tmp_path.resolve(), "cid", policy)
     try:
         assert turn.arm().runner.start() and entered.wait(2)
         began = time.perf_counter()
@@ -215,21 +216,20 @@ def test_hung_client_does_not_block_cancel(tmp_path: Path, policy: Policy) -> No
 
 def test_oversized_step_is_never_materialised(tmp_path: Path) -> None:
     db = _wal(tmp_path, "cid", "x" * (4096 * KIB), "tail")
-    path, peaks = tmp_path.resolve() / "cid.db", list[int]()
+    tracemalloc.start()
     try:
-        for cap in (256 * KIB, 8192 * KIB):  # The second read is the control.
-            config = ro.SqliteReadConfig(max_blob_bytes=cap)
-            tracemalloc.start()
-            try:
-                big, tail = ro.read_sqlite_snapshot(path, config=config).rows
-                peaks.append(tracemalloc.get_traced_memory()[1])
-            finally:
-                tracemalloc.stop()
-            assert big.blob_oversized == (cap == 256 * KIB) and tail.text == "tail"
-            assert big.raw_byte_len > 4096 * KIB
+        for cap in (256 * KIB, 8192 * KIB):
+            config = ro.SqliteReadConfig(max_blob_bytes=cap, max_batch_bytes=cap)
+            big, tail = ro.read_sqlite_snapshot(tmp_path.resolve() / "cid.db", config=config).rows
+            assert big.blob_oversized is True and tail.text == "tail" and big.raw_byte_len > 4096 * KIB
+            assert tracemalloc.get_traced_memory()[1] < 256 * KIB
+            tracemalloc.clear_traces()
+        _ = db.execute("SELECT step_payload FROM steps WHERE idx = 0").fetchone()
+        control_peak = tracemalloc.get_traced_memory()[1]
+        assert control_peak > 4096 * KIB
     finally:
+        tracemalloc.stop()
         db.close()
-    assert peaks[0] < 256 * KIB and peaks[1] > 4096 * KIB
 
 def test_tick_is_bounded_by_rows_and_bytes(tmp_path: Path, policy: Policy) -> None:
     directory = tmp_path.resolve()
