@@ -90,7 +90,8 @@ from tools.receipt_schema import (  # noqa: E402,F401
     validate_receipt_components,
 )
 from core import exec_profile_host, hub_auth_keys  # noqa: E402
-from core.fleet_model_validation import IMPLEMENTED_METHODS as IMPLEMENTED_METHODS  # noqa: E402
+from core.delivery_methods import IMPLEMENTED_METHODS as IMPLEMENTED_METHODS  # noqa: E402
+from core import backend_adapter as _attachment_ingress  # noqa: E402
 from core.sq_cache_lock import LockedCacheMirror, is_owned_record  # noqa: E402
 from core.sq_composition import get_runtime as get_sq_runtime  # noqa: E402
 from core import canon_seen_guard as _canon_guard  # noqa: E402
@@ -607,6 +608,7 @@ ENGINE_RUNTIME = EngineRuntime.for_hub(BACKENDS, BUILD_INFO, env=os.environ)
 _last_ok = [0.0]
 # Байтовый бюджет admission; включается в main() (в тестах/импорте — None).
 _budget = None
+_inline_attachments = _attachment_ingress.InlineAttachmentIngress()
 
 # ---- ОТКАЗОУСТОЙЧИВОСТЬ КОНТЕКСТА (EYE-33873, ADR-0006): общее ядро core/context_resilience.
 # Флаги читаются из локального снимка GigaRC (дефолт false = прежнее поведение хаба).
@@ -1883,11 +1885,9 @@ def _parse_data_url(url: str) -> tuple:
     return mime, data
 
 
+@_inline_attachments.wrap_collector(lambda: FLEET, os.environ, IMAGE_EXTENSIONS)
 def _collect_images(request: dict, model: dict, effort: str) -> list:
     """Проверить изображения запроса (C-08); [] — изображений нет.
-
-    Порядок: применимость модели/proof (класс II) -> форма частей -> data-URL ->
-    сигнатура -> формат -> лимиты (число, размер, сумма).
     """
     messages = request.get("messages")
     parts = _collect_image_parts(messages)
@@ -5432,10 +5432,10 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
 
     def _reject(self, code: int, reason: str, message: str, model: str = "unknown", model_len: int = 0, extra_headers: dict[str, str] | None = None) -> None:
         """Отказ (до SSE): строка `reject …` в журнал и общий формат ошибки."""
+        code, reason, message, err_code = _attachment_ingress.attachment_rejection(sys.exc_info()[1], int(code), reason, message, _w2_reject_code)
         self._log_reject(reason, model, model_len)
         self._telemetry_meta(model=known_model(model))
         self.close_connection = True
-        err_code = _w2_reject_code(int(code), reason, {"model_not_found": reason}.get(reason, int(code)))
         self._send(code, {"error": {"message": message, "type": reason, "code": err_code}}, extra_headers=extra_headers)
 
     def _acquire_slot(self, keepalive):

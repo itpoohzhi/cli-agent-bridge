@@ -1,11 +1,5 @@
-"""Контракт адаптера бэкенда и реестр адаптеров мульти-бинарного хаба (ADR 0002).
-
-Фасад (`server.py`) знает только этот модуль: HTTP, авторизация, `b_guard`, лимиты и
-формат ответа остаются в нём, а запуск конкретного консольного бинарника делает адаптер.
-Модуль не импортирует ни `server`, ни конкретные адаптеры (зависимость однонаправленная:
-`adapters.* -> core.*`). Загрузка адаптеров из конфигурации невозможна по построению:
-`kind` из `fleet.json` разрешается только через словарь, заданный в коде
-(`adapters.ADAPTER_KINDS`), и передаётся в `AdapterRegistry.from_fleet` вызывающим.
+"""Контракт и реестр адаптеров (ADR 0002). Фасад владеет HTTP, адаптер запускает CLI.
+Зависимость направлена от adapters к core. Виды из fleet разрешаются через переданный реестр.
 """
 
 from __future__ import annotations
@@ -15,14 +9,17 @@ import threading
 import inspect
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from functools import wraps
 from types import MappingProxyType
-from typing import (
-    Any, Callable, Literal, Mapping, NamedTuple, Optional, Sequence, cast, get_type_hints,
-)
+from typing import Any, Callable, Literal, Mapping, NamedTuple, Optional, Sequence, TypeVar, cast, get_type_hints
 from core import backend_routing_models as _routing_models
 from core import url_origin_policy as _origin_policy
 from core.adapter_hooks import AdapterHooksMixin
-from core.fleet_model_validation import IMPLEMENTED_METHODS as IMPLEMENTED_METHODS
+from core.delivery_methods import IMPLEMENTED_METHODS as IMPLEMENTED_METHODS
+from core.delivery_methods import effective_formats
+from core.attachment_admission import AttachmentAdmission
+from core.attachment_contract import AttachmentError, AttachmentSettings, settings_from_mapping
+from core.attachment_validation import validate_attachment_set
 from core.backend_params import validate_backend_params
 from core.effort_policy import EFFORT_LEVELS as _RANKED_EFFORT_LEVELS
 from core.stdio_resident.parallel_reap import map_parallel
@@ -41,20 +38,99 @@ STREAMING_EMULATED = "emulated"
 
 StreamSink = Callable[[str, str], bool]
 PollCallback = Callable[[], bool]
+_AttachmentRequest = TypeVar("_AttachmentRequest", bound=Mapping[str, object])
+_CollectImages = Callable[[_AttachmentRequest, _AttachmentRequest, str], list[Mapping[str, str | bytes]]]
+
+
+def _attachment_mapping(value: object) -> Mapping[str, object]:
+    return cast(Mapping[str, object], value) if isinstance(value, Mapping) else {}
+
+
+def _attachment_items(value: object) -> Sequence[object]:
+    return cast(Sequence[object], value) if isinstance(value, list) else ()
+
+
+class InlineAttachmentIngress:
+    """Владеет допуском на время проверки вложений inline-маршрута."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._settings = AttachmentSettings()
+        self._admission = AttachmentAdmission(self._settings)
+
+    def _admission_for(self, settings: AttachmentSettings) -> AttachmentAdmission:
+        with self._lock:
+            if settings != self._settings:
+                self._admission = AttachmentAdmission(settings)
+                self._settings = settings
+            return self._admission
+
+    def wrap_collector(
+        self, fleet: Callable[[], Mapping[str, object]], environ: Mapping[str, str], extensions: Mapping[str, str],
+    ) -> Callable[[_CollectImages[_AttachmentRequest]], _CollectImages[_AttachmentRequest]]:
+        def decorate(legacy: _CollectImages[_AttachmentRequest]) -> _CollectImages[_AttachmentRequest]:
+            @wraps(legacy)
+            def collect(request: _AttachmentRequest, model: _AttachmentRequest, effort: str) -> list[Mapping[str, str | bytes]]:
+                admitted = self._validate(request.get("messages"), model, fleet(), environ, effort, extensions)
+                return legacy(request, model, effort) if admitted is None else admitted
+            return collect
+        return decorate
+
+    def _validate(
+        self, messages: object, model: Mapping[str, object], fleet: Mapping[str, object],
+        environ: Mapping[str, str], effort: str, extensions: Mapping[str, str],
+    ) -> list[Mapping[str, str | bytes]] | None:
+        """Проверяет весь набор запроса. None оставляет прежний путь доставки."""
+        route = _attachment_mapping(model.get("images"))
+        if route.get("method") != "claude-inline-image":
+            return None
+        blocks: list[Mapping[str, object]] = []
+        role = "user"
+        for item in _attachment_items(messages):
+            message = _attachment_mapping(item)
+            for value in _attachment_items(message.get("content")):
+                block = _attachment_mapping(value)
+                if block.get("type") in ("image_url", "image", "input_image", "document", "file", "input_file"):
+                    blocks.append(block)
+                    if message.get("role") != "user":
+                        role = "invalid"
+        if not blocks:
+            return []
+        settings = settings_from_mapping(_attachment_mapping(fleet.get("image_limits")), environ)
+        if not settings.enabled:
+            raise AttachmentError("office_converter_disabled", "Обработка вложений выключена")
+        proof = _attachment_mapping(route.get("proof"))
+        formats = effective_formats(model, fleet)
+        if effort and effort not in _attachment_items(proof.get("efforts_proven")):
+            formats = frozenset()
+        # Размер HTTP-тела уже проверен при чтении; наличие блока определяет класс допуска.
+        with self._admission_for(settings).acquire_lease(0, heavy=True):
+            attachments = validate_attachment_set(blocks, settings, formats, role)
+        if attachments.documents_present:
+            raise AttachmentError("attachment_type_not_allowed", "HTTP-маршрут пока принимает только изображения")
+        return [
+            {"name": f"img-{index}.{extensions.get(block.mime, 'bin')}", "mime": block.mime, "data": block.data}
+            for index, block in enumerate(attachments.blocks, 1)
+        ]
+
+
+def attachment_rejection(
+    error: BaseException | None, status: int, code: str, message: str,
+    reject_code: Callable[[int, str, str | int], str | int],
+) -> tuple[int, str, str, str | int]:
+    """Сохраняет тип ошибки вложения при общем отказе POST по ValueError."""
+    if isinstance(error, AttachmentError) and (status, code) == (400, "invalid_request"):
+        return error.http_status, error.code, error.message, error.code
+    return status, code, message, reject_code(status, code, code if code == "model_not_found" else status)
 
 
 class PreSendTransientError(ConnectionError):
-    """Временный HTTP/сетевой отказ до начала downstream-ответа транспорта.
-
-    Фасад разрешает повтор только до первого байта клиенту. HTTP-запрос мог уже
-    уйти upstream; этот контракт не разрешает переигрывать произвольный CLI-ход.
-    Адаптер закрывает соединение неудачной попытки в своём finally.
+    """Сетевой отказ до ответа клиенту. Адаптер закрывает соединение в finally.
+    Upstream мог получить запрос, поэтому произвольный CLI-ход переигрывать нельзя.
     """
 
     def __init__(
-        self,
-        message: str,
-        *,
+        self, message: str, *,
         status_code: int | None = None,
         response_headers: tuple[tuple[str, str], ...] = (),
         response_body: bytes | None = None,
@@ -67,9 +143,7 @@ class PreSendTransientError(ConnectionError):
 
 # Секреты хаба в окружении потомков (ADR 0015, BLOCKER-SAFETY B1): `BRIDGE_KEY`, любое имя на
 # `_BRIDGE_KEY`, `CODEX_LB_API_KEY` и любое вида `BRIDGE_*KEY`; регистр не важен.
-_BRIDGE_SECRET_NAME = re.compile(
-    r"(?:^|_)BRIDGE_[A-Z0-9_]*KEY|.*_BRIDGE_KEY$|CODEX_LB_API_KEY$", re.IGNORECASE
-)
+_BRIDGE_SECRET_NAME = re.compile(r"(?:^|_)BRIDGE_[A-Z0-9_]*KEY|.*_BRIDGE_KEY$|CODEX_LB_API_KEY$", re.IGNORECASE)
 
 
 def is_bridge_secret_name(name: str) -> bool:
@@ -104,14 +178,9 @@ class Capabilities:
 
 
 from core.backend_routing_models import (  # noqa: E402
-    ImageAttachment as ImageAttachment,
-    ToolCall as ToolCall,
-    ToolFunction as ToolFunction,
-    Transcript as Transcript,
-    TranscriptItem as TranscriptItem,
-    TurnEvent as TurnEvent,
-    TurnResult as TurnResult,
-    Usage as Usage,
+    ImageAttachment as ImageAttachment, ToolCall as ToolCall, ToolFunction as ToolFunction,
+    Transcript as Transcript, TranscriptItem as TranscriptItem, TurnEvent as TurnEvent,
+    TurnResult as TurnResult, Usage as Usage,
 )
 
 
@@ -154,8 +223,7 @@ class TurnContext:
     conversation_id: str = ""
     conversation_ephemeral: bool = True
     cache_key: str = ""
-    # Проброшенное окружение extra_body.env (ADR-0016): уже санитизировано мостом; адаптеры без
-    # поддержки поле игнорируют; repr скрыт, чтобы секреты не попадали в логи/трейсы.
+    # Санитизированный extra_body.env (ADR-0016). Скрыт из repr, поддержка опциональна.
     fwd_env: dict[str, str] | None = field(default=None, repr=False)
     target_model: str = ""
 
@@ -169,37 +237,27 @@ class BackendModel:
     context_window: int
 
 
-# ---- schema 3: единая проверка записи `backends[id]` (RW-005) ------------------------
-# Ключи записи бэкенда; проверка одна для загрузчика сервера (`_build_backends`) и
-# `fleet_check`: обе стороны обязаны принимать ровно одно множество каталогов.
-BACKEND_KEYS = frozenset(
-    {
+# Ключи schema 3 для общей проверки загрузчика и fleet_check (RW-005).
+BACKEND_KEYS = frozenset({
         "kind", "enabled", "required", "owned_by", "max_concurrent", "wrapper", "technical_ref",
         "proxy_port", "idle_timeout_s", "safety_cap_s", "base_url", "api_key_env", "api_key",
         "options", "api_key_ref", "headers_from_json", "per_request_headers", "default_body_extra",
         "failover_statuses", "failover_error_types", "failover_message_markers", "failover_pool",
         "failover_pool_label", "quota_failover_opt_in", "params", "trusted_tool_sanitizer", "quota_group",
-    }
-)
-# Необязательные upstream-параметры raw-HTTP шва (только виды с `base_url`): откуда брать ключ и
-# заголовки, какие заголовки генерировать на каждый запрос и какие поля тела подставлять по умолчанию.
-UPSTREAM_PARAM_KEYS = frozenset(
-    {
+})
+# Необязательные upstream-параметры видов с base_url.
+UPSTREAM_PARAM_KEYS = frozenset({
         "api_key_ref", "headers_from_json", "per_request_headers", "default_body_extra",
         "failover_statuses", "failover_error_types", "failover_message_markers",
         "failover_pool", "failover_pool_label", "quota_failover_opt_in",
-    }
-)
+})
 TECHNICAL_REF_KEYS = frozenset({"version", "binary_path", "binary_sha256"})
 PROXY_PORT_MIN = 1
 PROXY_PORT_MAX = 65535
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
-# Виды, для которых pin технического образа обязателен (AD-007): без него `qualify()`
-# нечего сверять, и допуск вырождается в «любой файл, который найдёт обёртка».
-PIN_REQUIRED_KINDS = frozenset({"muse"})
-# Вид без собственного процесса: исполнение — raw HTTP-шов к upstream из `base_url` (ADR 0011).
-PASSTHROUGH_KIND = "passthrough"
-# Корпоративный GoPro-шов того же семейства (AD-001): удалённый https-origin, credentials в RAM.
+PIN_REQUIRED_KINDS = frozenset({"muse"})  # AD-007: проверка образа при qualify().
+PASSTHROUGH_KIND = "passthrough"  # ADR 0011: raw HTTP к base_url.
+# Корпоративный GoPro (AD-001): удалённый HTTPS, credentials в RAM.
 GIGACHAT_GOPRO_KIND = "gigachat_gopro"
 GIGACHAT_GOPRO_OPENAI_KIND = "gigachat_gopro_openai"
 
@@ -276,10 +334,8 @@ def upstream_params_error(entry: Mapping[str, Any]) -> str:
 
 @dataclass(frozen=True)
 class KindConstraints:
-    """Жёсткие транспортные ограничения вида; манифест провайдера может только сужать их.
-
-    Объявляется адаптером как атрибут класса `CONSTRAINTS` (замена вендорских литералов
-    `PIN_REQUIRED_KINDS` и `kind == ...` при `BRIDGE_PROVIDER_CONSTRAINTS_ENABLED`).
+    """Ограничения адаптера из CONSTRAINTS при BRIDGE_PROVIDER_CONSTRAINTS_ENABLED.
+    Манифест провайдера может только сузить ограничения.
     """
 
     max_concurrent_max: Optional[int] = None  # None = без потолка
@@ -304,13 +360,11 @@ class AllowEntry:
     def matches(self, url: str) -> bool:
         """Совпадает ли `url` со схемой, хостом, портом и границей префикса пути."""
         return _origin_policy.host_matches_allowlist(
-            url,
-            ({"scheme": self.scheme, "host": self.host, "port": self.port, "path_prefix": self.path_prefix},),
+            url, ({"scheme": self.scheme, "host": self.host, "port": self.port, "path_prefix": self.path_prefix},),
         )
 
 
-# Дефолтная политика базового URL (env BRIDGE_DEFAULT_BASE_URL_POLICY — regex fullmatch).
-# SSOT уже отдаёт готовую строку-паттерн, а не скомпилированный `re.Pattern`.
+# Строка regex fullmatch из BRIDGE_DEFAULT_BASE_URL_POLICY.
 DEFAULT_BASE_URL_POLICY = _origin_policy.DEFAULT_BASE_URL_POLICY
 
 
@@ -343,20 +397,12 @@ def _base_url_allowed(
 
 
 def backend_entry_error(
-    backend_id: Any,
-    entry: Any,
-    kinds: Mapping[str, Any],
-    *,
+    backend_id: Any, entry: Any, kinds: Mapping[str, Any], *,
     constraints_enabled: bool = False,
     allowlist: Optional[Mapping[str, Sequence[AllowEntry]]] = None,
 ) -> str:
-    """Причина отказа записи `backends[id]` schema 3 ('' — запись валидна).
-
-    Короткий slug класса I (без пользовательских данных): его пишут в журнал/отчёт и
-    сервер, и `fleet_check`. `kinds` — реестр видов, заданный В КОДЕ
-    (`adapters.ADAPTER_KINDS`), а не конфигурация. При `constraints_enabled` вендорские
-    проверки заменяются `KindConstraints` адаптера и allowlist базовых URL; ветка
-    `# legacy:` физически сохранена до снятия флага.
+    """Возвращает безопасный slug ошибки schema 3 или пустую строку.
+    При constraints_enabled действуют KindConstraints реестра и allowlist URL.
     """
     if not isinstance(backend_id, str) or not backend_id:
         return "backend_invalid"
@@ -430,8 +476,7 @@ def backend_entry_error(
             elif options.get("streaming_mode", "exec") not in ("exec", "serve"):
                 return "backend_streaming_mode_invalid"
     base_url_kind = (
-        constraints.base_url_allowed if constraints is not None
-        else kind in _origin_policy.PASSTHROUGH_FAMILY_KINDS
+        constraints.base_url_allowed if constraints is not None else kind in _origin_policy.PASSTHROUGH_FAMILY_KINDS
     )
     if base_url_kind:
         base_url = entry.get("base_url")
@@ -439,8 +484,7 @@ def backend_entry_error(
             return "backend_base_url_missing"
         if constraints is not None:
             if not _base_url_allowed(
-                backend_id, base_url, allowlist,
-                kind=kind, remote_https_allowed=constraints.remote_https_allowed,
+                backend_id, base_url, allowlist, kind=kind, remote_https_allowed=constraints.remote_https_allowed,
             ):
                 return "backend_base_url_invalid"
         elif not isinstance(base_url, str) or not _origin_policy.base_url_allowed(
@@ -501,31 +545,18 @@ def backend_entry_error(
     return ""
 
 
-FLEET_TOP_KEYS = frozenset(
-    {
-        "schema_version",
-        "catalogue",
-        "default_model",
-        "policy_ref",
-        "technical_ref",
-        "image_limits",
-        "admission",
-        "backends",
-        "models",
-        "aliases",
-    }
-)
+FLEET_TOP_KEYS = frozenset({
+    "schema_version", "catalogue", "default_model", "policy_ref", "technical_ref",
+    "image_limits", "admission", "backends", "models", "aliases",
+})
 FLEET_MODEL_KEYS = _routing_models.FLEET_MODEL_KEYS
 # Шкала каталога: `off` (отключённый reasoning) плюс ранжированные уровни политики effort.
 EFFORT_LEVELS = ("off", *_RANKED_EFFORT_LEVELS)
 IMAGE_STATUSES = ("unsupported", "unverified", "probe", "confirmed")
 
 IMPLICIT_DROID_BACKEND = {
-    "kind": "droid",
-    "enabled": True,
-    "required": True,
-    "owned_by": "factory-droid",
-    "max_concurrent": 4,
+    "kind": "droid", "enabled": True, "required": True,
+    "owned_by": "factory-droid", "max_concurrent": 4,
 }
 
 
@@ -541,21 +572,16 @@ def _normalize_model(
 
 
 def build_catalog(
-    data: Any,
-    kinds: Mapping[str, Any],
-    *,
+    data: Any, kinds: Mapping[str, Any], *,
     env_model: str = "",
     image_probe: bool = False,
     mode: Literal["strict", "isolate"] = "strict",
     constraints_enabled: bool = False,
     allowlist: Optional[Mapping[str, Sequence[AllowEntry]]] = None,
 ) -> dict:
-    """Единая полная структурная проверка и нормализация schema 2/3, без I/O.
-
-    `strict` (дефолт): любой дефект — `FleetViolation`. `isolate`: дефект записи модели или
-    не-`required` бэкенда изолируется (`rejected[mid] = reason`), остальные модели
-    обслуживаются; дефекты глобального уровня (класс I) по-прежнему фатальны. Ключ
-    `rejected` возвращается всегда (в `strict` он пуст).
+    """Проверяет и нормализует schema 2/3 без I/O.
+    strict отклоняет весь каталог. isolate записывает в rejected дефекты отдельных
+    моделей и необязательных бэкендов. Глобальные дефекты фатальны в обоих режимах.
     """
     isolate = mode == "isolate"
     if not isinstance(data, dict):
@@ -578,11 +604,7 @@ def build_catalog(
         backends = {}
         for bid, entry in raw.items():
             reason = backend_entry_error(
-                bid,
-                entry,
-                kinds,
-                constraints_enabled=constraints_enabled,
-                allowlist=allowlist,
+                bid, entry, kinds, constraints_enabled=constraints_enabled, allowlist=allowlist,
             )
             if reason:
                 required = isinstance(entry, dict) and entry.get("required") is True
@@ -604,10 +626,7 @@ def build_catalog(
     if not isinstance(limits, dict):
         raise FleetViolation("limits_invalid")
     for key in (
-        "max_images",
-        "max_image_bytes",
-        "max_total_image_bytes",
-        "max_body_bytes",
+        "max_images", "max_image_bytes", "max_total_image_bytes", "max_body_bytes",
     ):
         if (
             not isinstance(limits.get(key), int)
@@ -732,18 +751,14 @@ class BackendAdapter(AdapterHooksMixin, ABC):
     CONSTRAINTS: KindConstraints = KindConstraints()
 
     def __init__(
-        self,
-        backend_id: str,
-        config: Mapping[str, Any],
-        catalog_source: Callable[[], Mapping[str, Any]],
-        host: Any = None,
+        self, backend_id: str, config: Mapping[str, Any],
+        catalog_source: Callable[[], Mapping[str, Any]], host: Any = None,
     ):
         self.id = backend_id
         self.config = dict(config)
         self._catalog_source = catalog_source
         self.host = host
 
-    # -- общие вспомогательные свойства -------------------------------------------------
     @property
     def owned_by(self) -> str:
         return str(self.config.get("owned_by") or self.id)
@@ -767,13 +782,8 @@ class BackendAdapter(AdapterHooksMixin, ABC):
 
     def preflight(self) -> Qualification:
         """Дешёвая проверка перед ходом: (ok, reason). По умолчанию — is_healthy()."""
-        return (
-            Qualification(True, "")
-            if self.is_healthy()
-            else Qualification(False, "backend_unhealthy")
-        )
+        return Qualification(True, "") if self.is_healthy() else Qualification(False, "backend_unhealthy")
 
-    # -- контракт -----------------------------------------------------------------------
     @abstractmethod
     def get_models(self) -> list[BackendModel]:
         """Модели бэкенда (записи каталога); чистая функция конфигурации, без spawn."""
@@ -791,9 +801,7 @@ class BackendAdapter(AdapterHooksMixin, ABC):
         """Открыть резидентную сессию (sessions=none -> BackendNotSupported)."""
 
     @abstractmethod
-    def execute_turn(
-        self, ctx: TurnContext, sse_writer: Optional[StreamSink]
-    ) -> TurnResult:
+    def execute_turn(self, ctx: TurnContext, sse_writer: Optional[StreamSink]) -> TurnResult:
         """Выполнить ход и вернуть TurnResult; tool_call разбирает фасад core.tool_emulation."""
 
     @abstractmethod
@@ -858,16 +866,11 @@ class AdapterRegistry:
 
     @classmethod
     def from_fleet(
-        cls,
-        catalog: Mapping[str, Any],
-        kinds: Mapping[str, Any],
-        catalog_source: Callable[[], Mapping[str, Any]],
-        host: Any = None,
+        cls, catalog: Mapping[str, Any], kinds: Mapping[str, Any],
+        catalog_source: Callable[[], Mapping[str, Any]], host: Any = None,
     ) -> "AdapterRegistry":
-        """Создать адаптеры включённых бэкендов каталога (порядок — как в fleet.json).
-
-        `kinds` — словарь `kind -> класс`, заданный В КОДЕ; неизвестный kind — ValueError
-        (конфигурация не может подключить произвольный код).
+        """Создаёт включённые адаптеры в порядке fleet из переданного реестра классов.
+        Неизвестный вид вызывает ValueError.
         """
         registry = cls()
         registry._catalog_source = catalog_source
@@ -883,8 +886,6 @@ class AdapterRegistry:
             registry.register(factory(backend_id, config, catalog_source, host))
         return registry
 
-    # -- доступ -------------------------------------------------------------------------
-
     def unregister(self, backend_id: str) -> None:
         """Удаляет адаптер из реестра (откат частичной регистрации при старте)."""
         with self._lock:
@@ -898,9 +899,7 @@ class AdapterRegistry:
 
     def adapter_for_model(self, model_id: str) -> "BackendAdapter | None":
         """Адаптер, обслуживающий модель (по текущему каталогу); None — модели нет."""
-        return _routing_models.registry_adapter(
-            self._adapters, self._catalog_source, model_id,
-        )
+        return _routing_models.registry_adapter(self._adapters, self._catalog_source, model_id)
 
     def models(self) -> list[tuple[BackendAdapter, BackendModel]]:
         """Объединение моделей всех активных адаптеров: [(адаптер, модель)] в порядке реестра."""
