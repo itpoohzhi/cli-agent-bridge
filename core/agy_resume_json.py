@@ -57,23 +57,27 @@ def safe_dumps_json(
     *,
     max_depth: int = RESUME_JSON_MAX_DEPTH,
     max_expanded_chars: int | None = None,
+    max_shared_chars: int | None = None,
     default_str: bool = False,
 ) -> str | None:
     """Двухфазный снимок точных типов + проверка глубины/DAG + канонический JSON."""
-    if max_expanded_chars is not None and max_expanded_chars < 1:
+    if (max_expanded_chars is not None and max_expanded_chars < 1) or (max_shared_chars is not None and max_shared_chars < 0):
         return None
     try:
         snap = snapshot_exact(payload, max_depth, default_str)
-        if exceeds_object_depth(snap, max_depth, max_expanded_chars=max_expanded_chars):
+        if exceeds_object_depth(snap, max_depth, max_expanded_chars=max_expanded_chars, max_shared_chars=max_shared_chars):
             return None
         return json.dumps(snap, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=None)
-    except Exception:
+    except (TypeError, ValueError, RecursionError):
         return None
 
 
 def safe_canonical_digest(messages: Sequence[object], scope: str = "") -> str | None:
-    """Вычисляет canonical_digest с защитой от глубины, циклов и раздувания DAG."""
+    """Вычисляет canonical_digest по точному снимку с защитой от глубины, циклов и DAG."""
     try:
-        return None if exceeds_object_depth(messages) else canonical_digest(cast("list[dict[str, object]]", messages), scope=scope)
-    except (TypeError, ValueError, RecursionError):
+        snap = snapshot_exact(messages, RESUME_JSON_MAX_DEPTH, False)
+        if exceeds_object_depth(snap):
+            return None
+        return canonical_digest(cast("list[dict[str, object]]", snap), scope=scope)
+    except (TypeError, ValueError, RecursionError, RuntimeError, KeyError):
         return None
