@@ -22,9 +22,6 @@ from core.attachment_contract import (
 
 __all__ = ("AdmissionLease", "AttachmentAdmission", "acquire_lease")
 
-_TOKEN_COST: Final[int] = 1
-_CAP_FLOOR: Final[int] = 1
-_RECALIBRATED_CAP: Final[int] = 1
 _HEAVY_COUNTER: Final[str] = "heavy"
 _OFFICE_COUNTER: Final[str] = "office"
 _SLOT_COUNTER: Final[str] = "slot"
@@ -112,10 +109,10 @@ class AttachmentAdmission:
         self._settings = settings
         self._clock = clock if clock is not None else time.monotonic
         self._lock = threading.Lock()
-        self._heavy_sem = threading.BoundedSemaphore(max(settings.heavy_max_inflight, _CAP_FLOOR))
-        self._office_sem = threading.BoundedSemaphore(max(settings.office_max_inflight, _CAP_FLOOR))
-        self._total_slots_sem = threading.BoundedSemaphore(max(settings.max_total_slots, _CAP_FLOOR))
-        self._effective_heavy_cap = max(settings.heavy_max_inflight, _CAP_FLOOR)
+        self._heavy_sem = self._semaphore(settings.heavy_max_inflight)
+        self._office_sem = self._semaphore(settings.office_max_inflight)
+        self._total_slots_sem = self._semaphore(settings.max_total_slots)
+        self._effective_heavy_cap = max(settings.heavy_max_inflight, 0)
         self._effective_heavy_threshold = settings.heavy_body_threshold_bytes
         self._heavy_inflight = 0
         self._office_inflight = 0
@@ -124,19 +121,26 @@ class AttachmentAdmission:
         self._bucket_last = self._clock()
         self._recalibrated = False
 
+    def _semaphore(self, limit: int) -> threading.BoundedSemaphore:
+        """Нижняя граница размера семафора не расширяет лимит допуска."""
+        size = max(limit, self._settings.admission_cap_floor) if limit > 0 else 0
+        return threading.BoundedSemaphore(size)
+
     def is_heavy_request(self, body_bytes: int, has_attachments: bool = False) -> bool:
         """Тяжёлый ли запрос: вложения либо тело выше эффективного порога."""
         return has_attachments or body_bytes >= self._effective_heavy_threshold
 
-    def _refill(self) -> None:
-        """Пополняет token bucket по монотонным часам (вызывается под `_lock`)."""
-        now = self._clock()
+    def _charge_heavy(self, body_bytes: int) -> None:
+        """Фиксирует пополнение и списание вместе после захвата всех семафоров."""
+        now = max(self._bucket_last, self._clock())
         elapsed = now - self._bucket_last
-        if elapsed <= 0.0:
-            return
+        burst = self._settings.heavy_burst
+        available = min(float(burst), self._bucket_tokens + elapsed * self._settings.heavy_rate_rps)
+        cost = self._settings.admission_token_cost
+        if available < cost:
+            raise self._exhausted("heavy_rate", burst, body_bytes)
+        self._bucket_tokens = available - cost
         self._bucket_last = now
-        burst = float(self._settings.heavy_burst)
-        self._bucket_tokens = min(burst, self._bucket_tokens + elapsed * self._settings.heavy_rate_rps)
 
     def _try_take_semaphore(self, semaphore: threading.BoundedSemaphore) -> bool:
         """Неблокирующая попытка захвата семафора без очереди ожидания."""
@@ -151,62 +155,45 @@ class AttachmentAdmission:
         )
 
     def _take_heavy(self, body_bytes: int) -> None:
-        """Захватывает heavy-слот: token bucket, затем семафор."""
-        with self._lock:
-            self._refill()
-            if self._bucket_tokens < _TOKEN_COST:
-                raise self._exhausted("heavy_rate", self._settings.heavy_burst, body_bytes)
-            if self._heavy_inflight >= self._effective_heavy_cap:
-                raise self._exhausted("heavy", self._effective_heavy_cap, body_bytes)
-            if not self._try_take_semaphore(self._heavy_sem):
-                raise self._exhausted("heavy", self._effective_heavy_cap, body_bytes)
-            self._bucket_tokens -= _TOKEN_COST
-            self._heavy_inflight += 1
+        """Захватывает heavy-слот под общим замком до списания токенов."""
+        limit = self._effective_heavy_cap
+        if self._heavy_inflight >= limit or not self._try_take_semaphore(self._heavy_sem):
+            raise self._exhausted("heavy", limit, body_bytes)
+        self._heavy_inflight += 1
 
     def _take_office(self, body_bytes: int) -> None:
         """Захватывает Office-слот."""
-        with self._lock:
-            if self._office_inflight >= self._settings.office_max_inflight:
-                raise self._exhausted("office", self._settings.office_max_inflight, body_bytes)
-            if not self._try_take_semaphore(self._office_sem):
-                raise self._exhausted("office", self._settings.office_max_inflight, body_bytes)
-            self._office_inflight += 1
+        limit = self._settings.office_max_inflight
+        if self._office_inflight >= limit or not self._try_take_semaphore(self._office_sem):
+            raise self._exhausted("office", limit, body_bytes)
+        self._office_inflight += 1
 
     def _take_slot(self, body_bytes: int) -> None:
         """Захватывает единый слот resident + ephemeral Claude children."""
-        with self._lock:
-            if self._slot_inflight >= self._settings.max_total_slots:
-                raise self._exhausted("slot", self._settings.max_total_slots, body_bytes)
-            if not self._try_take_semaphore(self._total_slots_sem):
-                raise self._exhausted("slot", self._settings.max_total_slots, body_bytes)
-            self._slot_inflight += 1
+        limit = self._settings.max_total_slots
+        if self._slot_inflight >= limit or not self._try_take_semaphore(self._total_slots_sem):
+            raise self._exhausted("slot", limit, body_bytes)
+        self._slot_inflight += 1
 
     def _rollback(self, taken: Sequence[str]) -> None:
-        """Откатывает уже захваченные счётчики при отказе на следующем шаге."""
-        for kind in reversed(tuple(taken)):
+        """Возвращает семафоры и счётчики под общим замком при отказе или release."""
+        for kind in reversed(taken):
             if kind == _HEAVY_COUNTER:
-                self._release_one(self._heavy_sem, _HEAVY_COUNTER)
+                self._heavy_sem.release()
+                self._heavy_inflight -= 1
             elif kind == _OFFICE_COUNTER:
-                self._release_one(self._office_sem, _OFFICE_COUNTER)
+                self._office_sem.release()
+                self._office_inflight -= 1
             else:
-                self._release_one(self._total_slots_sem, _SLOT_COUNTER)
-
-    def _release_one(self, semaphore: threading.BoundedSemaphore, counter: str) -> None:
-        """Возвращает один семафор и уменьшает соответствующий счётчик под `_lock`."""
-        with self._lock:
-            semaphore.release()
-            if counter == _HEAVY_COUNTER:
-                self._heavy_inflight = max(self._heavy_inflight - 1, 0)
-            elif counter == _OFFICE_COUNTER:
-                self._office_inflight = max(self._office_inflight - 1, 0)
-            else:
-                self._slot_inflight = max(self._slot_inflight - 1, 0)
+                self._total_slots_sem.release()
+                self._slot_inflight -= 1
 
     def _make_release(self, taken: tuple[str, ...]) -> Callable[[], None]:
         """Строит callback освобождения; идемпотентность обеспечивает `AdmissionLease`."""
 
         def release() -> None:
-            self._rollback(taken)
+            with self._lock:
+                self._rollback(taken)
 
         return release
 
@@ -220,15 +207,19 @@ class AttachmentAdmission:
             (office, self._take_office, _OFFICE_COUNTER),
             (slot, self._take_slot, _SLOT_COUNTER),
         )
-        try:
-            for enabled, step, label in steps:
-                if enabled:
-                    step(body_bytes)
-                    taken.append(label)
-        except AttachmentError:
-            self._rollback(taken)
-            raise
-        return AdmissionLease(_release_callback=self._make_release(tuple(taken)))
+        with self._lock:
+            try:
+                for enabled, step, label in steps:
+                    if enabled:
+                        step(body_bytes)
+                        taken.append(label)
+                lease = AdmissionLease(_release_callback=self._make_release(tuple(taken)))
+                if heavy:
+                    self._charge_heavy(body_bytes)
+                return lease
+            except BaseException:
+                self._rollback(taken)
+                raise
 
     def acquire_lease(
         self,
@@ -248,14 +239,16 @@ class AttachmentAdmission:
         return self._acquire_unchecked(body_bytes, heavy, office, slot)
 
     def record_rss_sample(self, observed_rss_bytes: int, reserved_bytes: int) -> bool:
-        """Перекалибровка `G-k2-05`: RSS выше резерва на pct% → heavy cap = 1."""
+        """Снижает лимит heavy при превышении порога RSS."""
         if reserved_bytes <= 0:
             return False
         limit = reserved_bytes * (1.0 + self._settings.rss_recalibration_pct / 100.0)
         if observed_rss_bytes <= limit:
             return False
         with self._lock:
-            self._effective_heavy_cap = _RECALIBRATED_CAP
+            self._effective_heavy_cap = min(
+                self._effective_heavy_cap, max(self._settings.admission_recalibrated_cap, 0)
+            )
             self._recalibrated = True
         return True
 

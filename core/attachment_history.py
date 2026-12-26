@@ -23,7 +23,6 @@ from core.attachment_contract import (
 
 __all__ = ("canonicalize_history",)
 
-_SHA_PREVIEW_CHARS: Final[int] = 12
 _REASON_TEXT_ONLY: Final[str] = "text_only"
 _REASON_CURRENT_TURN: Final[str] = "current_turn"
 _REASON_WINDOWED_REBASE: Final[str] = "windowed_rebase"
@@ -44,12 +43,12 @@ class _Rebase:
     evicted_count: int = 0
 
 
-def _marker(block: AttachmentBlock, reason: str) -> HistoryMarker:
+def _marker(block: AttachmentBlock, reason: str, settings: AttachmentSettings) -> HistoryMarker:
     """Строит видимый маркер с turn/idx/mime/bytes/усечённым digest."""
     text = (
         f"[attachment {reason} turn={block.source_turn} idx={block.source_index} "
         f"mime={block.mime} bytes={block.byte_length} "
-        f"sha256={block.sha256[:_SHA_PREVIEW_CHARS]}]"
+        f"sha256={block.sha256[:settings.history_digest_preview_chars]}]"
     )
     return HistoryMarker(
         source_turn=block.source_turn,
@@ -88,19 +87,21 @@ def _over_budget(state: _Rebase, block: AttachmentBlock, settings: AttachmentSet
     return state.active_bytes + block.byte_length > settings.history_max_bytes
 
 
-def _apply_window(
+def _apply_blocks(
     state: _Rebase,
-    history: Sequence[AttachmentBlock],
-    max_turn: int,
+    blocks: Sequence[AttachmentBlock],
     settings: AttachmentSettings,
+    max_turn: int | None = None,
 ) -> None:
-    """Удерживает старые блоки в окне и бюджете, остальные получают маркер."""
-    for block in history:
+    """Дедуплицирует оба набора. Окно и вытеснение применяются только к истории."""
+    for block in blocks:
         if block.sha256 in state.seen:
-            state.markers.append(_marker(block, _MARK_DEDUPLICATED))
+            state.markers.append(_marker(block, _MARK_DEDUPLICATED, settings))
             state.deduped_count += 1
-        elif _out_of_window(block, max_turn, settings) or _over_budget(state, block, settings):
-            state.markers.append(_marker(block, _MARK_OMITTED))
+        elif max_turn is not None and (
+            _out_of_window(block, max_turn, settings) or _over_budget(state, block, settings)
+        ):
+            state.markers.append(_marker(block, _MARK_OMITTED, settings))
             state.evicted_count += 1
         else:
             state.seen.add(block.sha256)
@@ -114,7 +115,7 @@ def _active_set(state: _Rebase) -> AttachmentSet:
     return AttachmentSet(
         blocks=blocks,
         markers=tuple(state.markers),
-        total_bytes=sum(item.byte_length for item in blocks),
+        total_bytes=state.active_bytes,
         total_tokens=sum(item.token_estimate for item in blocks),
         images_present=sum(1 for item in blocks if item.kind == "image"),
         documents_present=sum(1 for item in blocks if item.kind == "document"),
@@ -164,28 +165,30 @@ def canonicalize_history(
     history_blocks: Sequence[AttachmentBlock],
     current_blocks: Sequence[AttachmentBlock],
     settings: AttachmentSettings,
+    *,
+    current_turn: int | None = None,
 ) -> HistoryPlan:
-    """Строит план windowed-rebase: текущий ход сохраняется целиком."""
+    """Сохраняет уникальные блоки текущего хода и учитывает ходы без вложений."""
     current = tuple(current_blocks)
-    current_bytes = sum(item.byte_length for item in current)
+    state = _Rebase(blocks=[], markers=[], seen=set(), active_bytes=0)
+    _apply_blocks(state, current, settings)
+    current_bytes = state.active_bytes
     if current_bytes > settings.history_max_bytes:
         raise make_attachment_error(
             "attachment_history_budget",
             "Текущий ход превышает бюджет истории вложений",
             f"current_bytes={current_bytes} budget={settings.history_max_bytes}",
         )
-    state = _Rebase(
-        blocks=list(current),
-        markers=[],
-        seen={item.sha256 for item in current},
-        active_bytes=current_bytes,
-    )
     if not settings.history_window_enabled:
         _reject_unsafe_history(current_bytes, history_blocks, settings)
+        for block in history_blocks:
+            state.markers.append(_marker(block, _MARK_OMITTED, settings))
+            state.evicted_count += 1
         return _plan(state, _REASON_WINDOW_DISABLED)
     if history_blocks:
         ordered = _newest_first(history_blocks)
-        _apply_window(state, ordered, _max_turn(current, ordered), settings)
+        max_turn = current_turn if current_turn is not None else _max_turn(current, ordered)
+        _apply_blocks(state, ordered, settings, max_turn)
         if state.markers:
             return _plan(state, _REASON_WINDOWED_REBASE)
     return _plan(state, _REASON_CURRENT_TURN)
