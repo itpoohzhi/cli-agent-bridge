@@ -1629,9 +1629,12 @@ _SSE_DONE_WIDTH = len(b"\ndata: [DONE]\r\n\r\n")
 
 def _note_sse_write(handler: Any, data: bytes) -> None:
     """Track a terminal event even when its bytes span several passthrough writes."""
-    if not getattr(handler, "_sq_sse", False):
+    if getattr(handler, "_sq_sse", False) is not True:
         return
-    edge = handler._sq_sse_tail + data[:_SSE_DONE_WIDTH]
+    tail = getattr(handler, "_sq_sse_tail", b"")
+    if not isinstance(tail, bytes):
+        tail = b""
+    edge = tail + data[:_SSE_DONE_WIDTH]
     if _SSE_DONE_FRAME.search(edge) or _SSE_DONE_FRAME.search(data):
         sq_request_boundary(handler).finish()
     handler._sq_sse_tail = (data if len(data) >= _SSE_DONE_WIDTH else edge)[-_SSE_DONE_WIDTH:]

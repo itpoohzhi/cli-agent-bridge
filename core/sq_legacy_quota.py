@@ -36,9 +36,16 @@ def _quota_keys(model_id: str) -> set[str]:
     return {key for key in (model_id, base) if key.strip() and key not in RESERVED_KEYS}
 
 
+def _prior_expiry(previous: Record, entry: Record) -> float:
+    """Only an unstamped quarantine_v2 refresh can shorten its own deadline."""
+    if entry.get("reason") == previous.get("reason") == "quarantine_v2" and record_stamp(previous) is None:
+        return 0.0
+    return record_expiry(previous)
+
+
 def _extend(records: Records, key: str, entry: Record) -> bool:
     previous = records.get(key)
-    if previous is not None and record_expiry(previous) >= record_expiry(entry):
+    if previous is not None and _prior_expiry(previous, entry) >= record_expiry(entry):
         return False
     records[key] = entry
     return True
@@ -49,8 +56,9 @@ def _merge_quota(snapshot: MirrorSnapshot, key: str, entry: Record) -> None:
     projection = snapshot.owned.get(key)
     if projection is not None and record_stamp(projection) is None:
         # A pre-stamp projection cannot be encoded as a stamped SQ overlay.
-        if record_expiry(projection) > record_expiry(entry):
-            entry = dict(entry, expires_at=record_expiry(projection))
+        old = _prior_expiry(projection, entry)
+        if old > record_expiry(entry):
+            entry = dict(entry, expires_at=old)
         del snapshot.owned[key]
     if is_owned_record(entry):
         if key not in snapshot.owned and key not in snapshot.tombstones and key not in snapshot.unowned:
@@ -197,12 +205,16 @@ class QuotaCircuitBreakerCache:
             return {key: entry.copy() for key, entry in self.entries.items() if record_expiry(entry) > now}
 
     def is_in_cooldown(self, model_id: str, now_s: float | None = None) -> bool:
+        keys = _quota_keys(model_id)
+        # A slot can be its own quota scope. Keep other model@scope pairs isolated.
+        if model_id in keys and "@" not in model_id and not model_id.startswith("scope:"):
+            keys.add(f"{model_id}@{model_id}")
         with self.lock:
             self._load()
             now = time.time() if now_s is None else now_s
             return any(
                 record_expiry(entry) > now
-                for key in _quota_keys(model_id)
+                for key in keys
                 if (entry := self.entries.get(key)) is not None
             )
 
