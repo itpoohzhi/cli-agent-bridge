@@ -65,15 +65,15 @@ class RuntimeEffects:
 
     def _bind_bundle(self, store: HealthBundleStore | None, *, binding_token: object | None = None,
                      is_owner_active: Callable[[], bool] | None = None) -> None:
-        if self._stop_fenced and store is not None:
+        if self._stop_fenced:
             raise RuntimeError("sq_storage_stop_fenced")
         self._bundle = rebind_bundle(self._bundle, store, binding_token=binding_token, is_owner_active=is_owner_active)
 
     def begin_stop_fence(self) -> BundleWriter | None:
         with self._lock:
-            self._stop_fenced = True
             if self._bundle is not None:
                 self._bundle.worker.revoke_binding()
+            self._stop_fenced = True
             return self._bundle
 
     def end_stop_fence(self) -> None:
@@ -90,6 +90,8 @@ class RuntimeEffects:
     ) -> None:
         """Like bind_storage(), but tie the bundle writer to a binding token and owner guard."""
         with self._lock:
+            if self._stop_fenced:
+                raise RuntimeError("sq_storage_stop_fenced")
             self._bind_bundle(binding.bundle_store, binding_token=binding_token, is_owner_active=is_owner_active)
             self.mirror = binding.mirror
             self.checkpoint_path = binding.checkpoint_path
