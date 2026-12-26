@@ -97,7 +97,7 @@ def test_office_defer_reap_errors(reaper_thread: Mock, slot: bool, reason: str) 
         reaper_thread.return_value.is_alive.return_value = not slot
         reaper_thread.return_value.start.side_effect = RuntimeError("can't restart thread") if slot else None
         pytest.raises(RuntimeError, office_proc.defer_reap, proc).match(f"^{reason}$")
-        assert office_proc._deferred == ([proc] if slot else []) and (not slot or office_proc._reaper_thread is None)
+        assert (office_proc._deferred, office_proc._reaper_thread) == ([proc] if slot else [], None)
         assert (office_proc._reserved, proc.method_calls) == (0, [call.kill_group(proc.pid, signal.SIGKILL), call.poll()])
         if not slot:
             with office_proc.office_reaper_slot():
