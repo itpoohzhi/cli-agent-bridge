@@ -211,7 +211,7 @@ def test_epoch_cancel_and_atomic_rejection() -> None:
     reader = stream.ToolStreamV2(_DEFAULT, session_epoch=7)
     assert reader.feed(b"bad", epoch=1) == reader.finish(epoch=1) == reader.cancel(epoch=1) == ()
     assert reader.total_bytes == 0 and reader.feed(_FRAME + v2.OPEN_TAG.encode() + b'"x') == ()
-    assert reader.cancel(epoch=7) == () and reader.phase is stream.ToolStreamPhase.CANCELLED
+    assert reader.cancel() == () and reader.phase is stream.ToolStreamPhase.CANCELLED
     assert not reader.state.staged_calls and reader.state.block_chunks is None and not reader.state.in_string
     assert reader.feed(_FRAME) == reader.finish() == () and reader.result is None
     assert not _parity(_FRAME + _frame(_DUP), Detail.DUPLICATE_KEY).calls
