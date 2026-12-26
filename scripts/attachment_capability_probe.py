@@ -5,24 +5,19 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
-import io
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
-import threading
 import urllib.error
 import urllib.request
-import zipfile
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path
-from types import MappingProxyType
-from unittest.mock import patch
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 if __name__ == "__main__":
@@ -30,185 +25,75 @@ if __name__ == "__main__":
 
 from core import office_converter
 from core.attachment_container import inspect_ooxml_container
-from core.attachment_contract import ATTACHMENT_ERROR_STATUS, AttachmentError, AttachmentSet, AttachmentSettings
+from core.attachment_contract import (
+    ATTACHMENT_ERROR_STATUS, PDF_MIME, PPTX_MIME, AttachmentBlock, AttachmentError,
+    AttachmentSet, AttachmentSettings, settings_from_mapping,
+)
+from core.attachment_ingress_parser import parse_attachment_source_blocks
 from core.attachment_validation import validate_attachment_set
-from core.backend_adapter import InlineAttachmentIngress
-from core.delivery_methods import PPTX_MIME, attachment_set_scope, coerce_claude_attachments
+from core.delivery_methods import coerce_claude_attachments
+from core.runtime_build_info import UNKNOWN, resolve_git_head_sha
 from core.runtime_env import positive_int
 from core.stdio_resident.claude_attachment_wire import encode_attachment_block, encode_attachment_turn
 from core.stdio_resident.proxy_policy import NoRedirectHandler, ensure_loopback_url, resolve_proxy_timeout_s
+from scripts.attachment_probe_support import (
+    _LOCAL, _PIXELS, ProbePart, ProbeReceipt, ProbeRequest, ProbeResponse,
+    _object, _part as _part, _pptx as _pptx, _rollback, _sample, _stop_probe, _zero_canon,
+)
+from scripts.capability_probe import DEFAULT_HUB_URL, REPO_ROOT, mask_secret
 
 __all__ = ("main",)
-_ON = AttachmentSettings(enabled=True, inline_enabled=True, documents_enabled=True, office_enabled=True)
-# Однопиксельные красные кадры. Ожидаемый цвет не передаётся в подсказке.
-_PIXELS = MappingProxyType({
-    "png": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
-    "jpeg": ("/9j//gAQTGF2YzYyLjI4LjEwMQD/2wBDAAgEBAQEBAUFBQUFBQYGBgYGBgYGBgYGBgYHBwcICAgHBwcGBgcH"
-             "CAgICAkJCQgICAgJCQoKCgwMCwsODg4RERT/xABNAAEBAAAAAAAAAAAAAAAAAAAABgEBAQEAAAAAAAAAAAAAAAAA"
-             "AAYHEAEAAAAAAAAAAAAAAAAAAAAAEQEAAAAAAAAAAAAAAAAAAAAA/8AAEQgAAQABAwESAAISAAMSAP/aAAwDAQACEQMRAD8AixJjfx//2Q=="),
-    "gif": "R0lGODlhAQABAIAAAP8AAAAAACwAAAAAAQABAAACAkQBADs=",
-    "webp": "UklGRhYAAABXRUJQVlA4TAoAAAAvAAAAAIj+R/8D",
-})
-_LOCAL = ("raw-pptx", "zero-canon", "soffice-timeout", "rollback")
-_XML = "http://schemas.openxmlformats.org"
-_REL = f"{_XML}/officeDocument/2006/relationships"
+_ON = replace(settings_from_mapping({}, os.environ), enabled=True, inline_enabled=True,
+              documents_enabled=True, office_enabled=True)
 
-def _pdf() -> bytes:
-    text = "BT /F1 32 Tf 50 120 Td (CAB71) Tj ET"
-    objects = (
-        "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 250] /Contents 4 0 R "
-        "/Resources << /Font << /F1 5 0 R >> >> >>",
-        f"<< /Length {len(text)} >>\nstream\n{text}\nendstream",
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-    )
-    doc = "%PDF-1.4\n"
-    xref = "xref\n0 6\n0000000000 65535 f \n"
-    for index, obj in enumerate(objects, 1):
-        xref += f"{len(doc):010} 00000 n \n"
-        doc += f"{index} 0 obj\n{obj}\nendobj\n"
-    return f"{doc}{xref}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{len(doc)}\n%%EOF\n".encode()
+def _first(value: object) -> Mapping[str, object]:
+    if not isinstance(value, list) or not value:
+        raise ValueError("empty or invalid array")
+    return _object(value[0])
 
-def _rels(kind: str, target: str) -> str:
-    return (f'<Relationships xmlns="{_XML}/package/2006/relationships">'
-            f'<Relationship Id="rId1" Type="{_REL}/{kind}" Target="{target}"/></Relationships>')
+def _convert(data: bytes, mime: str, settings: AttachmentSettings) -> AttachmentBlock:
+    block = office_converter.convert_office(data, mime, settings)
+    expected = (PDF_MIME, "converted", 1, hashlib.sha256(data).hexdigest())
+    if (block.mime, block.origin, block.page_count, block.origin_sha256) != expected:
+        raise ValueError("invalid conversion provenance")
+    return block
 
-def _pptx() -> bytes:
-    ns = f'xmlns:p="{_XML}/presentationml/2006/main" xmlns:r="{_REL}" xmlns:a="{_XML}/drawingml/2006/main"'
-    mime = "application/vnd.openxmlformats-officedocument.presentationml"
-    parts = {
-        "[Content_Types].xml": (
-            f'<Types xmlns="{_XML}/package/2006/content-types">'
-            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
-            f'<Override PartName="/ppt/presentation.xml" ContentType="{mime}.presentation.main+xml"/>'
-            f'<Override PartName="/ppt/slides/slide1.xml" ContentType="{mime}.slide+xml"/></Types>'),
-        "_rels/.rels": _rels("officeDocument", "ppt/presentation.xml"),
-        "ppt/presentation.xml": (
-            f'<p:presentation {ns}><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>'
-            '<p:sldSz cx="9144000" cy="6858000"/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>'),
-        "ppt/_rels/presentation.xml.rels": _rels("slide", "slides/slide1.xml"),
-        "ppt/slides/slide1.xml": (
-            f'<p:sld {ns}><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/>'
-            '<p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr>'
-            '<p:cNvPr id="2" name="Code"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
-            '<p:spPr><a:xfrm><a:off x="1000000" y="1000000"/><a:ext cx="6000000" cy="3000000"/>'
-            '</a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="3200"/><a:t>CAB71</a:t>'
-            '</a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>'),
-    }
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as archive:
-        for path, body in parts.items():
-            archive.writestr(zipfile.ZipInfo(path), body)
-    return buf.getvalue()
-
-def _sample(case: str) -> tuple[str, bytes]:
-    if case in ("pptx", "raw-pptx", "soffice-timeout"):
-        return PPTX_MIME, _pptx()
-    if case == "pdf":
-        return "application/pdf", _pdf()
-    fmt = case if case in _PIXELS else "png"
-    return f"image/{fmt}", base64.b64decode(_PIXELS[fmt], validate=True)
-
-def _part(mime: str, data: bytes) -> dict[str, object]:
-    url = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
-    if mime.startswith("image/"):
-        return {"type": "image_url", "image_url": {"url": url}}
-    ext = "pptx" if mime == PPTX_MIME else "pdf"
-    return {"type": "file", "file": {"filename": f"probe.{ext}", "file_data": url}}
-
-@dataclass(frozen=True, slots=True)
-class _Result:
-    status: int
-    passed: bool
-    code: str = ""
-
-def _rollback(part: Mapping[str, object]) -> None:
-    off = AttachmentSettings(enabled=False, inline_enabled=True)
-    @InlineAttachmentIngress().wrap_collector(lambda: {"image_limits": asdict(off)}, {}, {})
-    def collect(request: Mapping[str, object], model: Mapping[str, object], effort: str) -> list[Mapping[str, str | bytes]]:
-        raise RuntimeError("unexpected legacy fallback")
-
-    model = {"images": {"method": "claude-inline-image"}}
-    content: list[Mapping[str, object]] = [{"type": "text", "text": "OK"}]
-    request = {"messages": [{"role": "user", "content": content}]}
-    with attachment_set_scope():
-        try:
-            wire = encode_attachment_turn("OK", AttachmentSet(), settings=off)
-            if collect(request, model, "") or json.loads(wire)["message"]["content"] != "OK":
-                raise RuntimeError("text regression")
-        except AttachmentError as error:
-            raise RuntimeError("text rejected") from error
-        content.append(part)
-        collect(request, model, "")
-
-def _stopped(proc: subprocess.Popen[bytes], job: Path) -> bool:
-    killed = proc.returncode in (-signal.SIGTERM, -signal.SIGKILL)
-    return killed and job.name.startswith("cab-office-") and not job.exists()
-
-def _stop_probe(data: bytes, cancel: bool) -> _Result:
-    """Подменяем только запуск soffice. Сигналы, wait и cleanup выполняет конвертер."""
-    event = threading.Event()
-    settings = _ON if cancel else replace(_ON, office_timeout_s=0.0)
-    children: list[tuple[subprocess.Popen[bytes], Path]] = []
-
-    def launch(argv: list[str], *, cwd: Path, env: Mapping[str, str], **_: object) -> subprocess.Popen[bytes]:
-        proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", "import signal; signal.pause()"],
-                                cwd=cwd, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
-        children.append((proc, cwd))
-        if cancel:
-            event.set()
-        return proc
-
-    try:
-        with (patch.object(office_converter, "verify_sandbox_self_test", return_value=True),
-              patch.object(office_converter, "subprocess", DEVNULL=subprocess.DEVNULL) as runner):
-            runner.Popen.side_effect = launch
-            office_converter.convert_office(data, PPTX_MIME, settings, event)
-    except AttachmentError as error:
-        expected = ("client_disconnected", 499, "") if cancel else ("office_conversion_failed", 422, "timeout")
-        stopped = len(children) == 1 and _stopped(*children[0])
-        return _Result(error.http_status, stopped and (error.code, error.http_status, error.detail) == expected, error.code)
-    finally:
-        for proc, _ in children:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=settings.stdin_kill_grace_s)
-    return _Result(200, False)
-
-def _roundtrip(files: AttachmentSet, reject: bool) -> _Result:
+def _roundtrip(files: AttachmentSet, reject: bool) -> ProbeResponse:
     if files.blocks[0].mime == PPTX_MIME:
         if inspect_ooxml_container(files.blocks[0].data, PPTX_MIME, _ON).slide_count != 1:
-            return _Result(422, False)
-        pdf = validate_attachment_set([_part("application/pdf", _pdf())], _ON, frozenset())
-        files = coerce_claude_attachments(files, _ON, lambda *_: pdf.blocks[0])
+            return ProbeResponse(422, False)
+        files = coerce_claude_attachments(files, _ON, _convert)
     wire = encode_attachment_turn("OK", files, {"suppress_builtin_tools": True}, _ON)
-    source = json.loads(wire)["message"]["content"][-1]["source"]
+    content = _object(_object(json.loads(wire))["message"])["content"]
+    if not isinstance(content, list) or not content:
+        return ProbeResponse(200, False)
+    source = _object(_object(content[-1])["source"])
     block = files.blocks[0]
     valid = (block.width, block.height) == (1, 1) if block.kind == "image" else block.page_count == 1
-    intact = source["media_type"] == block.mime and base64.b64decode(source["data"], validate=True) == block.data
-    return _Result(200, valid and intact and not reject)
+    encoded = source["data"]
+    intact = isinstance(encoded, str) and base64.b64decode(encoded, validate=True) == block.data
+    return ProbeResponse(200, all((valid, intact, source["media_type"] == block.mime, not reject)))
 
-def _local(case: str, part: Mapping[str, object], reject: bool) -> _Result:
-    files = validate_attachment_set([part], _ON, frozenset(_ON.allowed_image_types))
+def _local(request: ProbeRequest, sample: ProbePart) -> ProbeResponse:
+    part = sample.wire()
+    if request.case == "rollback":
+        return _rollback(part)
+    blocks = parse_attachment_source_blocks([part])
+    files = validate_attachment_set(blocks, _ON, frozenset(_ON.allowed_image_types))
     block = files.blocks[0]
-    if case == "soffice-timeout":
+    if request.case == "soffice-timeout":
         timeout, cancel = _stop_probe(block.data, False), _stop_probe(block.data, True)
         return cancel if not cancel.passed else timeout
-    expected = {"raw-pptx": ("office_conversion_failed", 422), "zero-canon": ("zero_canon_required", 403),
-                "rollback": ("office_converter_disabled", 503)}
+    if request.case == "zero-canon":
+        return _zero_canon(files, request)
+    if request.case != "raw-pptx":
+        return _roundtrip(files, request.expect_reject)
     try:
-        if case == "rollback":
-            _rollback(part)
-        elif case == "raw-pptx":
-            encode_attachment_block(block)
-        elif case == "zero-canon":
-            encode_attachment_turn("OK", files, {"suppress_builtin_tools": False})
-        else:
-            return _roundtrip(files, reject)
+        encode_attachment_block(block)
     except AttachmentError as error:
-        match = expected.get(case) == (error.code, error.http_status)
-        return _Result(error.http_status, match and (reject or case != "raw-pptx"), error.code)
-    return _Result(200, False)
+        match = (error.code, error.http_status) == ("office_conversion_failed", 422)
+        return ProbeResponse(error.http_status, match and request.expect_reject, error.code)
+    return ProbeResponse(200, False)
 
 def resolve_api_key() -> str:
     return os.environ.get("BRIDGE_KEY") or os.environ.get("HUB_API_KEY") or ""
@@ -217,73 +102,148 @@ def _binary_sha256() -> str | None:
     path = shutil.which(os.environ.get("CLAUDE_P_BRIDGE_BIN") or "claude")
     if path:
         with open(path, "rb") as stream:
-            digest = hashlib.sha256()
-            while chunk := stream.read(io.DEFAULT_BUFFER_SIZE):
-                digest.update(chunk)
-            return digest.hexdigest()
+            return hashlib.file_digest(stream, "sha256").hexdigest()
     return None
 
-def _live(args: argparse.Namespace, part: Mapping[str, object]) -> _Result:
-    url = ensure_loopback_url(args.hub_url) + "/chat/completions"
-    image = args.case in _PIXELS
-    prompt = "Name the pixel color in one English word." if image else "Return only the code in the document."
-    content = [{"type": "text", "text": prompt}, part]
-    body = {"model": args.model, "messages": [{"role": "user", "content": content}], "stream": False}
+def _catalog_matches(request: ProbeRequest, binary: str | None) -> bool:
+    fleet = _object(json.loads((REPO_ROOT / "fleet.json").read_bytes()))
+    backend = _object(_object(fleet["backends"])["claude-p"])
+    if not binary or binary != _object(backend["technical_ref"])["binary_sha256"]:
+        return False
+    models = fleet["models"]
+    if not isinstance(models, list):
+        return False
+    return any(m.get("id") == request.model and m.get("backend") == "claude-p" for m in map(_object, models))
+
+def _endpoint(url: str) -> str:
+    base = ensure_loopback_url(url)
+    parsed = urlsplit(base)
+    if parsed.username is not None or not parsed.port or parsed.query or parsed.fragment or parsed.path != "/v1":
+        raise ValueError("invalid hub endpoint")
+    return base
+
+def _http_request(request: ProbeRequest, part: ProbePart) -> urllib.request.Request:
+    url = _endpoint(request.hub_url)
+    prompt = ("Name the pixel color in one English word." if request.case in _PIXELS
+              else "Return only the code in the document.")
+    content = [{"type": "text", "text": prompt}, part.wire()]
+    body: dict[str, object] = {"model": request.model, "messages": [{"role": "user", "content": content}], "stream": False}
+    if request.effort is not None:
+        body["reasoning_effort"] = request.effort
     headers = {"Content-Type": "application/json", "X-Review-Profile": "Zero-Canon",
                "X-Subagent-Id": "attach-probe-" + hashlib.sha256(uuid4().bytes).hexdigest()[:16]}
-    if key := resolve_api_key():
+    if url == _endpoint(os.environ.get("HUB_BRIDGE_URL", DEFAULT_HUB_URL)) and (key := resolve_api_key()):
         headers["Authorization"] = "Bearer " + key
-    request = urllib.request.Request(url, json.dumps(body).encode(), headers)
+    return urllib.request.Request(url + "/chat/completions", json.dumps(body).encode(), headers)
+
+def _identity(request: ProbeRequest, doc: Mapping[str, object], headers: Mapping[str, str], binary: str) -> bool:
+    metadata = _object(doc.get("metadata", {}))
+    expected = {"model": request.model, "backend": "claude-p", "binary_sha256": binary}
+    if request.effort is not None:
+        expected.update(effort=request.effort, reasoning_effort=request.effort)
+    if any(("x-bridge-git-head-sha" in headers, "git_head_sha" in metadata, "git_head_sha" in doc)):
+        expected["git_head_sha"] = resolve_git_head_sha(REPO_ROOT)
+        if expected["git_head_sha"] == UNKNOWN:
+            return False
+    for field, value in expected.items():
+        key = "x-bridge-" + field.replace("_", "-")
+        if (doc.get(field, value), metadata.get(field, value), headers.get(key, value)) != (value, value, value):
+            return False
+    return request.expect_reject or doc.get("model") == request.model
+
+def _judge(request: ProbeRequest, status: int, doc: Mapping[str, object]) -> ProbeResponse:
+    if request.expect_reject:
+        code = _object(doc["error"])["code"]
+        if isinstance(code, str) and status in (403, 413, 415, 422, 503) and ATTACHMENT_ERROR_STATUS.get(code) == status:
+            return ProbeResponse(status, True, code)
+        return ProbeResponse(status, False)
+    answer = _object(_first(doc["choices"])["message"])["content"]
+    expected = "red" if request.case in _PIXELS else "cab71"
+    return ProbeResponse(status, status == 200 and isinstance(answer, str) and answer.strip().lower() == expected)
+
+def _live(request: ProbeRequest, part: ProbePart, binary: str) -> ProbeResponse:
+    http = _http_request(request, part)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler())
     limit = positive_int(os.environ, "BRIDGE_PROBE_MAX_BYTES", _ON.max_body_bytes)
     try:
-        with opener.open(request, timeout=resolve_proxy_timeout_s(None)) as response:
-            status, raw = response.status, response.read(limit + 1)
+        response = opener.open(http, timeout=resolve_proxy_timeout_s(None))
     except urllib.error.HTTPError as error:
-        with error:
-            status, raw = error.code, error.read(limit + 1)
-    if len(raw) > limit:
-        return _Result(status, False)
-    return _judge(status, raw, image, args.expect_reject)
+        response = error
+    with response:
+        status, raw = response.getcode(), response.read(limit + 1)
+        if not isinstance(status, int):
+            return ProbeResponse(0, False)
+        headers = {k.lower(): v for k, v in response.headers.items()}
+    return _decode_response(request, binary, status, headers, raw if len(raw) <= limit else b"")
 
-def _judge(status: int, raw: bytes, image: bool, reject: bool) -> _Result:
+def _request_id(value: object) -> str | None:
+    if not isinstance(value, str) or not value.strip() or mask_secret(value, resolve_api_key()) != value:
+        return None
+    return value
+
+def _decode_response(request: ProbeRequest, binary: str, status: int, headers: Mapping[str, str],
+                     raw: bytes) -> ProbeResponse:
+    rid = _request_id(headers.get("x-request-id"))
     try:
-        doc = json.loads(raw)
-        if reject:
-            code = doc["error"]["code"]
-            matched = status in (403, 413, 415, 422, 503) and ATTACHMENT_ERROR_STATUS.get(code) == status
-            return _Result(status, matched, code if matched else "")
-        answer = doc["choices"][0]["message"]["content"]
-    except (ValueError, TypeError, LookupError):
-        return _Result(status, False)
-    expected = "red" if image else "cab71"
-    return _Result(status, status == 200 and isinstance(answer, str) and answer.strip().lower() == expected)
+        doc = _object(json.loads(raw))
+        metadata = _object(doc.get("metadata", {}))
+        rid = rid or _request_id(doc.get("request_id", metadata.get("request_id", doc.get("id"))))
+        if not rid or not _identity(request, doc, headers, binary):
+            raise ValueError("missing or inconsistent server identity")
+        return replace(_judge(request, status, doc), request_id=rid)
+    except (ValueError, TypeError, LookupError, RecursionError):
+        return ProbeResponse(status, False, request_id=rid)
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _parse(argv: Sequence[str] | None) -> ProbeRequest:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", required=True, choices=(*_PIXELS, "pdf", "pptx", *_LOCAL))
+    parser.add_argument("--case", choices=(*_PIXELS, "pdf", "pptx", *_LOCAL))
     parser.add_argument("--expect-reject", action="store_true", help="require typed rejection (use for raw-pptx)")
+    parser.add_argument("--expect-cleanup", action="store_true", help="require cleanup on timeout and cancellation")
+    parser.add_argument("--rollback-drill", action="store_true")
+    parser.add_argument("--effort")
     parser.add_argument("--model", default="claude-sonnet-5-6")
-    parser.add_argument("--hub-url", default="http://127.0.0.1:9882/v1")
+    parser.add_argument("--hub-url", default=os.environ.get("HUB_BRIDGE_URL", DEFAULT_HUB_URL))
     parser.add_argument("--live", action="store_true", help="POST to loopback hub for image, PDF or PPTX")
     args = parser.parse_args(argv)
+    if args.rollback_drill:
+        if args.case not in (None, "rollback"):
+            parser.error("--rollback-drill conflicts with --case")
+        args.case = "rollback"
+    if not args.case:
+        parser.error("--case or --rollback-drill required")
     if args.live and args.case in _LOCAL:
         parser.error("this case requires local execution")
-    mime, data = _sample(args.case)
-    part = _part(mime, data)
+    if args.expect_cleanup and args.case != "soffice-timeout":
+        parser.error("--expect-cleanup requires --case soffice-timeout")
+    return ProbeRequest(args.case, args.model, args.effort, args.hub_url, args.live, args.expect_reject, args.expect_cleanup)
+
+def main(argv: Sequence[str] | None = None) -> int:
+    request = _parse(argv)
+    part = ProbePart(*_sample(request.case))
     binary = None
     try:
-        binary = _binary_sha256() if args.live else None
-        result = _live(args, part) if args.live else _local(args.case, part, args.expect_reject)
+        if request.live:
+            binary = _binary_sha256()
+            if not binary or not _catalog_matches(request, binary):
+                raise ValueError("catalog identity mismatch")
+            result = _live(request, part, binary)
+        else:
+            result = _local(request, part)
+    except AttachmentError as error:
+        result = ProbeResponse(error.http_status, False, error.code)
     except (OSError, ValueError, RuntimeError, HTTPException, LookupError, TypeError, subprocess.SubprocessError):
-        result = _Result(0, False)
-    receipt = {"schema": "attachment-probe-receipt/1", "case": args.case, "model": args.model,
-               "status": result.status, "verdict": "pass" if result.passed else "fail",
-               "sha256": hashlib.sha256(data).hexdigest(), "binary_sha256": binary,
-               "verified_at": datetime.now(timezone.utc).isoformat(), "live": args.live}
-    if result.code:
-        receipt["code"] = result.code
-    print(json.dumps(receipt, sort_keys=True))
+        result = ProbeResponse(0, False)
+    receipt = ProbeReceipt(
+        case=request.case, model=request.model, status=result.status, verdict="pass" if result.passed else "fail",
+        sha256=hashlib.sha256(part.data).hexdigest(), binary_sha256=binary,
+        verified_at=datetime.now(timezone.utc).isoformat(), live=request.live, effort=request.effort,
+        request_id=result.request_id, code=result.code or None, SESSION_PERSISTENCE_CANARY_HITS=result.canary_hits,
+    )
+    fields = asdict(receipt)
+    for name in ("code", "effort", "SESSION_PERSISTENCE_CANARY_HITS"):
+        if fields[name] is None:
+            del fields[name]
+    sys.stdout.write(json.dumps(fields, sort_keys=True) + "\n")
     return int(not result.passed)
 
 if __name__ == "__main__":
