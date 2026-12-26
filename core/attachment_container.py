@@ -4,15 +4,31 @@ from __future__ import annotations
 import copy
 import io
 import posixpath
+import re
 import struct
 import zipfile
 import zlib
 from dataclasses import dataclass
-from xml.etree import ElementTree
+from functools import partial
+from xml.parsers import expat
 
-from core.attachment_contract import AttachmentError, AttachmentSettings, make_attachment_error
+from core.attachment_container_rels import (
+    check_link_usage,
+    relationship_source,
+    scan_relationship,
+)
+from core.attachment_contract import (
+    PPTX_MIME,
+    AttachmentError,
+    AttachmentSettings,
+    make_attachment_error,
+)
 
-_PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+_LOCAL_HEADER = struct.Struct("<4sHHHHHIIIHH")
+_DATA_DESCRIPTOR_FLAG = 0x8
+_UTF8_FLAG = 0x800
+_XML_FORBIDDEN = re.compile(rb"\x00|<!DOCTYPE|<!ENTITY", re.IGNORECASE)
+_XML_OVERLAP = len(b"<!DOCTYPE") - 1
 _CONTENT_TYPES = "[content_types].xml"
 _PRESENTATION = "ppt/presentation.xml"
 _SLIDES_DIR = "ppt/slides"
@@ -21,10 +37,28 @@ _FILE_TYPE_MASK = 0o170000
 _ENCRYPTED_FLAG = 0x1
 # Только STORED и DEFLATED: для bzip2/lzma zipfile не ограничивает выход распаковки.
 _ALLOWED_COMPRESSION = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
-_MACRO_SUFFIXES = ("vbaproject.bin", ".xlsm", ".pptm", ".docm")
-_MACRO_PATHS = ("/embeddings/oleobject", "activex/")
-_MACRO_CONTENT_TYPES = ("macroenabled", "vbaproject")
-_HYPERLINK_SUFFIX = "/relationships/hyperlink"
+_MACRO_SUFFIXES = (
+    "vbaproject.bin",
+    "vbadata.xml",
+    ".xlsm",
+    ".pptm",
+    ".docm",
+    ".ppam",
+    ".potm",
+    ".ppsm",
+    ".xlam",
+    ".xlsb",
+    ".dotm",
+)
+_MACRO_PATHS = ("/embeddings/", "activex/")
+_MACRO_CONTENT_TYPES = (
+    "macroenabled",
+    "vbaproject",
+    "oleobject",
+    "activex",
+    "vbadata",
+    "olepackage",
+)
 _ZIP_FAILURES = (
     zipfile.BadZipFile, zlib.error, struct.error, ValueError, OverflowError,
     NotImplementedError, RuntimeError, EOFError, OSError,
@@ -91,68 +125,96 @@ def _index_entries(
     return index
 
 
-def _read_entry(archive: zipfile.ZipFile, info: zipfile.ZipInfo, limit: int) -> bytes:
-    """Читает запись с потолком по реальным байтам, не доверяя заголовку."""
-    probe = copy.copy(info)
-    # zipfile обрезает поток по file_size, поэтому для проверки поднимаем его до потолка.
-    probe.file_size = limit + 1
-    with archive.open(probe) as stream:
-        payload = stream.read(limit + 1)
-    if len(payload) > info.file_size:
-        raise _zip_bomb("Реальный размер записи больше заявленного")
-    if len(payload) != info.file_size:
-        raise _invalid("Реальный размер записи меньше заявленного")
-    return payload
+def _check_local_header(data: bytes, info: zipfile.ZipInfo) -> None:
+    """Сверяет локальный заголовок с каталогом до открытия потока."""
+    header = _LOCAL_HEADER.unpack_from(data, info.header_offset)
+    signature, _, flags, method, _, _, crc, _, _, name_length, _ = header
+    start = info.header_offset + _LOCAL_HEADER.size
+    filename = data[start : start + name_length]
+    encoding = "utf-8" if info.flag_bits & _UTF8_FLAG else "cp437"
+    if (
+        signature != b"PK\x03\x04"
+        or filename != info.orig_filename.encode(encoding)
+        or method != info.compress_type
+        or (flags ^ info.flag_bits) & (_ENCRYPTED_FLAG | _DATA_DESCRIPTOR_FLAG)
+        or (not flags & _DATA_DESCRIPTOR_FLAG and crc != info.CRC)
+    ):
+        raise _invalid("Локальный заголовок не соответствует каталогу ZIP")
 
 
-def _parse_xml(payload: bytes) -> ElementTree.Element:
-    """Разбирает XML, заранее отвергая DTD, сущности и не-ASCII-совместимые кодировки."""
-    # NUL означает UTF-16/32, где байтовый поиск DOCTYPE/ENTITY не сработал бы.
-    if b"\x00" in payload or b"<!DOCTYPE" in payload or b"<!ENTITY" in payload:
-        raise _invalid("XML с DTD, сущностями или неподдерживаемой кодировкой")
-    try:
-        return ElementTree.fromstring(payload)
-    except (ElementTree.ParseError, LookupError, ValueError) as error:
-        raise _invalid("Некорректный XML в контейнере") from error
-
-
-def _reject_macro_types(root: ElementTree.Element) -> None:
+def _reject_macro_types(_tag: str, attrs: dict[str, str]) -> None:
     """Отвергает объявления макросных типов в [Content_Types].xml."""
-    for element in root.iter():
-        for value in element.attrib.values():
-            lowered = value.lower()
-            if any(mark in lowered for mark in _MACRO_CONTENT_TYPES):
-                raise make_attachment_error(
-                    "attachment_macro_forbidden", "Макросный тип содержимого запрещён",
-                )
-
-
-def _scan_relationships(root: ElementTree.Element) -> bool:
-    """Разрешает внешними только гиперссылки; сообщает об их наличии."""
-    has_hyperlinks = False
-    for element in root.iter():
-        if element.get("TargetMode", "").strip().lower() != "external":
-            continue
-        if not element.get("Type", "").endswith(_HYPERLINK_SUFFIX):
+    for value in attrs.values():
+        lowered = value.lower()
+        if any(mark in lowered for mark in _MACRO_CONTENT_TYPES):
             raise make_attachment_error(
-                "attachment_external_link", "Автозагружаемая внешняя связь запрещена",
+                "attachment_macro_forbidden",
+                "Макросный тип содержимого запрещён",
             )
-        has_hyperlinks = True
-    return has_hyperlinks
 
 
-def _inspect_parts(
-    archive: zipfile.ZipFile, index: dict[str, zipfile.ZipInfo], limit: int,
-) -> bool:
-    """Проверяет типы содержимого и все relationships."""
-    content_types = _read_entry(archive, index[_CONTENT_TYPES], limit)
-    _reject_macro_types(_parse_xml(content_types))
-    has_hyperlinks = False
-    for key, info in index.items():
-        if key.endswith(".rels"):
-            root = _parse_xml(_read_entry(archive, info, limit))
-            has_hyperlinks = _scan_relationships(root) or has_hyperlinks
-    return has_hyperlinks
+def _xml_parser(key: str, links: dict[str, set[str]]) -> expat.XMLParserType | None:
+    """Потоковые обработчики метаданных и ссылок не строят дерево XML."""
+    parser = expat.ParserCreate(namespace_separator="}")
+    if key == _CONTENT_TYPES:
+        parser.StartElementHandler = _reject_macro_types
+    elif key.endswith(".rels"):
+        parser.StartElementHandler = partial(
+            scan_relationship, relationship_source(key), links
+        )
+    elif key in links:
+        parser.StartElementHandler = partial(check_link_usage, links[key])
+    else:
+        return None
+    return parser
+
+
+def _feed_xml(parser: expat.XMLParserType | None, tail: bytes, chunk: bytes) -> bytes:
+    """Проверяет все XML-части до разбора, включая маркеры на стыках чанков."""
+    window = tail + chunk
+    if _XML_FORBIDDEN.search(window):
+        raise _invalid("XML с DTD, сущностями или неподдерживаемой кодировкой")
+    if parser is not None:
+        try:
+            parser.Parse(chunk, not chunk)
+        except AttachmentError:
+            raise
+        except (expat.ExpatError, LookupError, ValueError) as error:
+            raise _invalid("Некорректный XML в контейнере") from error
+    return window[-_XML_OVERLAP:]
+
+
+def _read_entry(
+    archive: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    remaining: int,
+    key: str,
+    links: dict[str, set[str]],
+) -> int:
+    """Проверяет реальный размер и CRC записи, удерживая только текущий чанк."""
+    ceiling = min(remaining, info.file_size)
+    probe = copy.copy(info)
+    probe.file_size = ceiling + 1
+    # На лишнем байте zipfile сочтёт усечённый поток завершённым. Проверяем
+    # CRC сами после проверки размера, чтобы отличить переполнение от порчи.
+    del probe.CRC
+    xml = key.endswith((".xml", ".rels"))
+    parser = _xml_parser(key, links) if xml else None
+    tail = b""
+    actual = crc = 0
+    with archive.open(probe) as stream:
+        while chunk := stream.read(min(io.DEFAULT_BUFFER_SIZE, ceiling + 1 - actual)):
+            actual += len(chunk)
+            if actual > ceiling:
+                raise _zip_bomb("Реальный размер записи превышает заявленный или лимит")
+            crc = zlib.crc32(chunk, crc)
+            if xml:
+                tail = _feed_xml(parser, tail, chunk)
+    if actual != info.file_size or crc != info.CRC:
+        raise _invalid("Неверный размер или CRC записи ZIP")
+    if parser is not None:
+        _feed_xml(parser, tail, b"")
+    return actual
 
 
 def _is_slide(key: str) -> bool:
@@ -162,23 +224,35 @@ def _is_slide(key: str) -> bool:
 
 
 def _inspect_archive(
-    archive: zipfile.ZipFile, packed_size: int, mime: str, settings: AttachmentSettings,
+    archive: zipfile.ZipFile,
+    data: bytes,
+    mime: str,
+    settings: AttachmentSettings,
 ) -> ContainerInfo:
     """Проверяет бюджеты, обязательные части и содержимое открытого архива."""
     infos = archive.infolist()
     index = _index_entries(infos, settings.max_zip_entries)
-    limit = int(min(
-        settings.max_zip_uncompressed_bytes, max(packed_size, 1) * settings.max_zip_ratio,
-    ))
-    total = sum(info.file_size for info in infos)
-    if total > limit:
-        raise _zip_bomb("Превышен объём или коэффициент распаковки")
-    missing_presentation = mime == _PPTX_MIME and _PRESENTATION not in index
-    if _CONTENT_TYPES not in index or missing_presentation:
+    limit = int(
+        min(
+            settings.max_zip_uncompressed_bytes,
+            max(len(data), 1) * settings.max_zip_ratio,
+        )
+    )
+    if limit < 0:
+        raise _zip_bomb("Недопустимый бюджет распаковки")
+    if _CONTENT_TYPES not in index or (
+        mime == PPTX_MIME and _PRESENTATION not in index
+    ):
         raise _invalid("Отсутствуют обязательные части OOXML")
-    has_hyperlinks = _inspect_parts(archive, index, limit)
+    total = 0
+    links: dict[str, set[str]] = {}
+    # Сначала собираем rId, затем проверяем их использование независимо от порядка ZIP.
+    for key in sorted(index, key=lambda name: not name.endswith(".rels")):
+        info = index[key]
+        _check_local_header(data, info)
+        total += _read_entry(archive, info, limit - total, key, links)
     slides = sum(1 for key in index if _is_slide(key))
-    return ContainerInfo(mime, len(infos), total, slides, has_hyperlinks)
+    return ContainerInfo(mime, len(infos), total, slides, bool(links))
 
 
 def inspect_ooxml_container(
@@ -194,7 +268,7 @@ def inspect_ooxml_container(
         if not zipfile.is_zipfile(io.BytesIO(data)):
             raise _invalid("Документ не является ZIP-контейнером")
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            return _inspect_archive(archive, len(data), mime.lower(), settings)
+            return _inspect_archive(archive, data, mime.lower(), settings)
     except AttachmentError:
         raise
     except _ZIP_FAILURES as error:
