@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import inspect
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from core.drain_policy import MIN_RETRY_AFTER_S
 from core.provider_route_scope import backend_matches_provider
 from core.refusal_policy import SQGateRefusal
-from core.sq_types import PairKey
+from core.sq_http_boundary import (
+    SQ_PERSISTENCE_ERRORS, SQ_STORAGE_BODY, SQ_STORAGE_RETRY_AFTER_S, SQ_STORAGE_UNAVAILABLE,
+    handle_sq_http_error, is_commit_unknown, is_sq_boundary_error, log_sq_boundary_error,
+)
+from core.sq_types import HealthState, PairKey
 
 if TYPE_CHECKING:
     from core.http_post_routing import PostRoute
@@ -16,18 +20,13 @@ if TYPE_CHECKING:
     from core.sq_episode_policy import EpisodeRecord
     from core.sq_types import ConfigSnapshot
 
-_EXTRA_HEADERS_KINDS = (
-    inspect.Parameter.POSITIONAL_OR_KEYWORD,
-    inspect.Parameter.KEYWORD_ONLY,
-)
+_EXTRA_HEADERS_KINDS = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 _EXTRA_HEADERS_CACHE: dict[object, bool] = {}
 
-def _route_item_backend(
-    item: object,
-    provider_id: str | None,
-    scopes: Any,
-    route_backends: Any,
-) -> str | None:
+class _SQStorageRefusal(SQGateRefusal):
+    cb_counts = False
+
+def _route_item_backend(item: object, provider_id: str | None, scopes: Any, route_backends: Any) -> str | None:
     if not isinstance(item, Mapping):
         return None
     backend, weight = item.get("backend"), item.get("weight")
@@ -35,35 +34,27 @@ def _route_item_backend(
         return None
     if isinstance(weight, (int, float)) and weight <= 0:
         return None
-    if provider_id is not None and provider_id in scopes:
-        if not backend_matches_provider(backend, provider_id, scopes, route_backends):
-            return None
+    if provider_id is not None and provider_id in scopes and not backend_matches_provider(
+        backend, provider_id, scopes, route_backends,
+    ):
+        return None
     return backend
 
 def _available_route_count(route: PostRoute) -> int:
     """Count distinct active backends available within this request's scope."""
     routing = route.model.get("routing") if isinstance(route.model, Mapping) else None
     routes = routing.get("routes") if isinstance(routing, Mapping) else None
-    if isinstance(routes, list):
-        provider_id = route.ingress.provider_id
-        scopes = getattr(route.host, "PROVIDER_SCOPES", {})
-        raw_backends = getattr(route.host, "BACKENDS", None)
-        route_backends = (
-            raw_backends if callable(getattr(raw_backends, "get", None)) else None
-        )
-        backends = {
-            backend
-            for item in routes
-            if (
-                backend := _route_item_backend(
-                    item, provider_id, scopes, route_backends
-                )
-            )
-            is not None
-        }
-        if backends:
-            return len(backends)
-    return int(bool(route.model))
+    if not isinstance(routes, list):
+        return int(bool(route.model))
+    provider_id = route.ingress.provider_id
+    scopes = getattr(route.host, "PROVIDER_SCOPES", {})
+    registry = getattr(route.host, "BACKENDS", None)
+    route_backends = registry if callable(getattr(registry, "get", None)) else None
+    backends = {
+        backend for item in routes
+        if (backend := _route_item_backend(item, provider_id, scopes, route_backends)) is not None
+    }
+    return len(backends) or int(bool(route.model))
 
 def build_sq_gate_refusal(retry_after_s: int, message: str) -> SQGateRefusal:
     """Формирует локальный SQ-отказ с Retry-After без учёта в SQ-исходах."""
@@ -86,9 +77,6 @@ def _supports_kwarg(fn: Callable[..., object], name: str) -> bool:
         p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
     )
 
-def _inspect_extra_headers(fn: Callable[..., object]) -> bool:
-    return _supports_kwarg(fn, "extra_headers")
-
 def _supports_extra_headers(fn: Callable[..., object]) -> bool:
     """Проверяет поддержку именованного параметра extra_headers с мемоизацией."""
     key = getattr(fn, "__func__", fn)
@@ -96,16 +84,12 @@ def _supports_extra_headers(fn: Callable[..., object]) -> bool:
         if key in _EXTRA_HEADERS_CACHE:
             return _EXTRA_HEADERS_CACHE[key]
     except TypeError:
-        return _inspect_extra_headers(fn)
-    supported = _inspect_extra_headers(fn)
+        return _supports_kwarg(fn, "extra_headers")
+    supported = _supports_kwarg(fn, "extra_headers")
     _EXTRA_HEADERS_CACHE[key] = supported
     return supported
 
-def _collect_candidate_pairs(
-    runtime: SlidingQuarantineRuntime,
-    model_id: str,
-    transport_id: str | None,
-) -> list[PairKey]:
+def _collect_candidate_pairs(runtime: SlidingQuarantineRuntime, model_id: str, transport_id: str | None) -> list[PairKey]:
     aggregate = PairKey(model_id, "bridge")
     pairs = [aggregate] if runtime.owner.snapshot(aggregate) is not None else []
     if transport_id is not None:
@@ -114,25 +98,13 @@ def _collect_candidate_pairs(
             pairs.append(actual)
     return pairs
 
-def _is_single_route_protected(
-    runtime: SlidingQuarantineRuntime, route_count: int | None
-) -> bool:
+def _is_single_route_protected(runtime: SlidingQuarantineRuntime, route_count: int | None) -> bool:
     enabled = getattr(runtime._config, "single_route_protection_enabled", False)
     return route_count is not None and route_count <= 1 and bool(enabled)
 
-def _denied_snapshots(
-    runtime: SlidingQuarantineRuntime,
-    denied: list[PairKey],
-) -> list[tuple[PairKey, EpisodeRecord]]:
-    return [
-        (pair, rec)
-        for pair in denied
-        if (rec := runtime.owner.snapshot(pair)) is not None
-    ]
-
 def _preflight_single_route(
     gate: Any,
-    candidates: list[tuple[PairKey, EpisodeRecord]],
+    candidates: Sequence[tuple[PairKey, EpisodeRecord]],
     now: float,
     config: ConfigSnapshot,
     ingress: object | None,
@@ -156,22 +128,42 @@ def _evaluate_single_route_denied(
     gate = getattr(runtime, "single_route_gate", None)
     if gate is None:
         return False, MIN_RETRY_AFTER_S
-    candidates = _denied_snapshots(runtime, denied)
-    allowed, retry_after = _preflight_single_route(
-        gate, candidates, now, runtime._config, ingress
-    )
+    candidates = [(pair, rec) for pair in denied if (rec := runtime.owner.snapshot(pair)) is not None]
+    allowed, retry_after = _preflight_single_route(gate, candidates, now, runtime._config, ingress)
     if not allowed:
         return False, retry_after
     mark = getattr(runtime.owner, "mark_probe_attempt", None)
     for pair, rec in candidates:
-        allowed, retry_after, granted = gate.evaluate(
-            rec, pair, now, runtime._config, ingress
-        )
+        allowed, retry_after, granted = gate.evaluate(rec, pair, now, runtime._config, ingress)
         if not allowed:
             return False, MIN_RETRY_AFTER_S if retry_after is None else retry_after
         if granted and callable(mark):
             mark(pair, now)
     return True, None
+
+def _storage_fail_closed(runtime: SlidingQuarantineRuntime, now: float) -> bool:
+    effects = getattr(runtime, "effects", None)
+    worker = effects.storage_worker if effects is not None else None
+    return worker is not None and worker.is_fail_closed(now)
+
+def _warm_live_fallback(
+    runtime: SlidingQuarantineRuntime, pairs: list[PairKey], now: float, error: BaseException,
+) -> bool:
+    if (
+        not pairs or not isinstance(error, SQ_PERSISTENCE_ERRORS) or not runtime._restored
+        or is_commit_unknown(error) or _storage_fail_closed(runtime, time.time())
+    ):
+        return False
+    epoch = runtime.epoch_owner.epoch
+    for pair in pairs:
+        record = runtime.owner.snapshot(pair)
+        if record is None or record.epoch != epoch or record.state is not HealthState.LIVE:
+            return False
+        decision = runtime.owner.decide(pair, now, epoch)
+        if not decision.allow or decision.state is not HealthState.LIVE or decision.reason == "disabled":
+            return False
+    log_sq_boundary_error(error, phase="route_gate_warm_live")
+    return True
 
 def _evaluate_pairs(
     runtime: SlidingQuarantineRuntime,
@@ -184,13 +176,24 @@ def _evaluate_pairs(
     """Сверяет истечения и решает допуск пар под блокировкой runtime."""
     with runtime._lock:
         now = time.time()
-        if not runtime._reload(now):
-            return True, None
-        pairs = _collect_candidate_pairs(runtime, model_id, transport_id)
-        epoch = runtime.epoch_owner.epoch
-        for pair in pairs:
-            if effects := runtime.owner.reconcile_expiries(now, epoch, pair):
-                runtime._effects(effects, now)
+        denied_before = False
+        try:
+            if not runtime._reload(now):
+                return True, None
+            pairs = _collect_candidate_pairs(runtime, model_id, transport_id)
+            epoch = runtime.epoch_owner.epoch
+            denied_before = any(not runtime.owner.decide(pair, now, epoch).allow for pair in pairs)
+            for pair in pairs:
+                if effects := runtime.owner.reconcile_expiries(now, epoch, pair):
+                    runtime._effects(effects, now)
+        except SQ_PERSISTENCE_ERRORS as error:
+            if not denied_before and _warm_live_fallback(
+                runtime, _collect_candidate_pairs(runtime, model_id, transport_id), now, error,
+            ):
+                return True, None
+            raise
+        if _storage_fail_closed(runtime, time.time()):
+            raise RuntimeError("sq_storage_fail_closed")
         denied = [p for p in pairs if not runtime.owner.decide(p, now, epoch).allow]
         if not denied:
             return True, None
@@ -203,10 +206,7 @@ def _evaluate_pairs(
 _DEFAULT_EVALUATE_PAIRS = _evaluate_pairs
 
 def _call_evaluate_pairs(
-    runtime: SlidingQuarantineRuntime,
-    model_id: str,
-    transport_id: str | None,
-    route: PostRoute,
+    runtime: SlidingQuarantineRuntime, model_id: str, transport_id: str | None, route: PostRoute,
 ) -> tuple[bool, int | None]:
     rc = _available_route_count(route)
     fn = _evaluate_pairs
@@ -215,11 +215,7 @@ def _call_evaluate_pairs(
         return fn(runtime, model_id, transport_id, route_count=rc, ingress=ingress)
     return fn(runtime, model_id, transport_id, route_count=rc)
 
-def _reject_quarantined(
-    route: PostRoute,
-    message: str,
-    retry_after_s: int,
-) -> bool:
+def _reject_quarantined(route: PostRoute, message: str, retry_after_s: int) -> bool:
     """Отклоняет запрос на SQ-гейте и пробрасывает заголовок Retry-After."""
     refusal = build_sq_gate_refusal(retry_after_s, message)
     headers = dict(refusal.response_headers)
@@ -228,42 +224,49 @@ def _reject_quarantined(
         raise refusal  # Defer the client response until the route walk is exhausted.
     reject_fn = getattr(handler, "_reject", None)
     if callable(reject_fn) and _supports_extra_headers(reject_fn):
-        reject_fn(
-            refusal.status_code,
-            refusal.error_code,
-            message,
-            route.model_id,
-            route.model_len,
-            extra_headers=headers,
-        )
+        reject_fn(refusal.status_code, refusal.error_code, message, route.model_id, route.model_len, extra_headers=headers)
         return False
     send_fn = getattr(handler, "_send", None)
     if callable(send_fn) and _supports_extra_headers(send_fn):
-        send_fn(
-            refusal.status_code,
-            {
-                "error": {
-                    "message": message,
-                    "type": refusal.error_code,
-                    "code": refusal.error_code,
-                }
-            },
-            extra_headers=headers,
-        )
+        payload = {"error": {"message": message, "type": refusal.error_code, "code": refusal.error_code}}
+        send_fn(refusal.status_code, payload, extra_headers=headers)
         return False
     raise RuntimeError(
         "SQ gate: handler supports neither _reject(..., extra_headers=...) "
         "nor _send(..., extra_headers=...); refusing to emit a headerless 503"
     )
 
-def aggregate_route_allowed(route: PostRoute, requested_id: str) -> bool | None:
-    """Проверяет существующую bridge-запись; None делегирует legacy-политике."""
+def _transport_id(route: PostRoute, selected: bool) -> str | None:
+    if not selected:
+        return None
+    adapter = route.host.BACKENDS.get(route.model["backend"])
+    return getattr(adapter, "id", None)
+
+def _route_gate(route: PostRoute, requested_id: str, *, selected: bool = False) -> bool | None:
     from core.sq_composition import get_runtime
 
-    runtime = get_runtime()
-    if not runtime.is_enabled():
-        return None
-    allowed, retry_after_s = _call_evaluate_pairs(runtime, route.model_id, None, route)
+    try:
+        runtime = get_runtime()
+        try:
+            if not runtime.is_enabled():
+                return None
+        except SQ_PERSISTENCE_ERRORS as error:
+            with runtime._lock:
+                pairs = _collect_candidate_pairs(runtime, route.model_id, _transport_id(route, selected))
+                if _warm_live_fallback(runtime, pairs, time.time(), error):
+                    return True
+            raise
+        allowed, retry_after_s = _call_evaluate_pairs(runtime, route.model_id, _transport_id(route, selected), route)
+    except Exception as error:
+        if not is_sq_boundary_error(error):
+            raise
+        if getattr(route.handler, "_transport_attempt", None) is not None:
+            raise _SQStorageRefusal(
+                503, {"Retry-After": str(SQ_STORAGE_RETRY_AFTER_S), "Content-Type": "application/json"},
+                SQ_STORAGE_BODY, SQ_STORAGE_UNAVAILABLE,
+            ) from error
+        _ = handle_sq_http_error(route.handler, error, model_id=route.model_id, model_len=route.model_len)
+        return False
     if allowed:
         return True
     return _reject_quarantined(
@@ -272,29 +275,26 @@ def aggregate_route_allowed(route: PostRoute, requested_id: str) -> bool | None:
         retry_after_s if retry_after_s is not None else MIN_RETRY_AFTER_S,
     )
 
+def aggregate_route_allowed(route: PostRoute, requested_id: str) -> bool | None:
+    """Проверяет существующую bridge-запись; None делегирует legacy-политике."""
+    return _route_gate(route, requested_id)
+
 def selected_pair_allowed(route: PostRoute) -> bool:
     """Проверяет фактический адаптер для канонического и провайдерного входа."""
-    from core.sq_composition import get_runtime
-
-    runtime = get_runtime()
-    if not runtime.is_enabled():
-        return True
-    selected = route.host.BACKENDS.get(route.model["backend"])
-    tid = getattr(selected, "id", None)
-    allowed, retry_after_s = _call_evaluate_pairs(runtime, route.model_id, tid, route)
-    if allowed:
-        return True
-    return _reject_quarantined(
-        route,
-        f"Model '{route.model_id}' is temporarily quarantined",
-        retry_after_s if retry_after_s is not None else MIN_RETRY_AFTER_S,
-    )
-
+    return _route_gate(route, route.model_id, selected=True) is not False
 
 def emit_gated_route_failure(route: Any, error: Any, refusals: Any, skipped: Any, retry_after: int | None) -> None:
     """Сохраняет wire-ответ SQ после исчерпания маршрутов без раннего 503."""
     from core.route_failure_telemetry import emit_route_failure
-    if isinstance(error, SQGateRefusal):
+    if isinstance(error, SQGateRefusal) and error.error_code == SQ_STORAGE_UNAVAILABLE:
+        quota = next((ref for _, ref, _ in reversed(refusals + skipped) if ref.status_code == 429), None)
+        cause = error.__cause__ or RuntimeError(SQ_STORAGE_UNAVAILABLE)
+        if quota is not None:
+            log_sq_boundary_error(cause, phase="route_gate_preserved_quota")
+            emit_route_failure(route, quota, refusals, skipped, retry_after)
+        else:
+            _ = handle_sq_http_error(route.handler, cause, model_id=route.model_id, model_len=route.model_len)
+    elif isinstance(error, SQGateRefusal):
         _reject_quarantined(route, error.response_body.decode("utf-8"), int(dict(error.response_headers)["Retry-After"]))
     else:
         emit_route_failure(route, error, refusals, skipped, retry_after)
