@@ -24,26 +24,30 @@ from scripts import sync_codex_catalog  # noqa: E402
 import test_passthrough_adapter as passthrough_seam  # noqa: E402
 import test_passthrough_upstream_params as upstream_params  # noqa: E402
 
-CODEX_IDS = frozenset({rcc.SOL_MODEL_ID, rcc.TERRA_MODEL_ID, rcc.ASTRA_MODEL_ID})
+CODEX_IDS = frozenset({rcc.SOL_MODEL_ID, rcc.SOL62_MODEL_ID, rcc.TERRA_MODEL_ID, rcc.ASTRA_MODEL_ID})
 DEEPSEEK = "deepseek-v4.1-flash"
 EXPECTED_CONTEXT = {
     rcc.SOL_MODEL_ID: 500_000,
+    rcc.SOL62_MODEL_ID: 500_000,
     rcc.TERRA_MODEL_ID: 500_000,
     rcc.ASTRA_MODEL_ID: 272_000,
 }
 EXPECTED_MAX_TOKENS = {
     rcc.SOL_MODEL_ID: 64_000,
+    rcc.SOL62_MODEL_ID: 64_000,
     rcc.TERRA_MODEL_ID: 128_000,
     rcc.ASTRA_MODEL_ID: 128_000,
 }
 EXPECTED_EFFORTS = {
     rcc.SOL_MODEL_ID: list(rcc.SOL_EFFORTS),
+    rcc.SOL62_MODEL_ID: list(rcc.SOL62_EFFORTS),
     rcc.TERRA_MODEL_ID: list(rcc.TERRA_EFFORTS),
     rcc.ASTRA_MODEL_ID: list(rcc.ASTRA_EFFORTS),
 }
 # REQ-002: канонический default_effort каталога Codex — low (явные high/max допустимы).
 EXPECTED_DEFAULT_EFFORT = {
     rcc.SOL_MODEL_ID: "low",
+    rcc.SOL62_MODEL_ID: "low",
     rcc.TERRA_MODEL_ID: "low",
     rcc.ASTRA_MODEL_ID: "low",
 }
@@ -119,11 +123,7 @@ def test_route_contract_separation_rejects_mixed_kinds_and_forbidden_aliases() -
             enabled=False,
             zero_canon_attested=True,
         )
-    with pytest.raises(rcc.RouteCatalogContractError, match="forbidden_model_alias"):
-        rcc.validate_no_forbidden_aliases({"gpt-6.2-sol": {"backend_id": rcc.SOL_MODEL_ID}})
-    assert rcc.SOL62_MODEL_ID in rcc.UNAVAILABLE_MODEL_IDS
-    assert rcc.SOL62_MODEL_ID not in {m.model_id for m in rcc.build_codex_v2_primary_route().capabilities}
-    assert rcc.SOL62_MODEL_ID in rcc.FORBIDDEN_ALIAS_MODEL_IDS
+    assert rcc.SOL62_MODEL_ID in {m.model_id for m in rcc.build_codex_v2_primary_route().capabilities}
     assert rcc.ASTRA_MODEL_ID in {m.model_id for m in rcc.build_codex_v2_primary_route().capabilities}
 
 
