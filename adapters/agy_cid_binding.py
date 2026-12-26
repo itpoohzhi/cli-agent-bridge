@@ -12,10 +12,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, TypeGuard
-
-if TYPE_CHECKING:
-    from core.backend_adapter import TurnContext
+from typing import Final, Protocol, TypeGuard
 
 CID_RE_PATTERN: Final = r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}"
 _CID_RE: Final = re.compile(CID_RE_PATTERN)
@@ -122,9 +119,20 @@ class BindingDecision:
     reason: str
 
 
+class _ResumeContext(Protocol):
+    @property
+    def conversation_id(self) -> str: ...
+
+    @property
+    def cancel_event(self) -> threading.Event | None: ...
+
+    @property
+    def client_gone(self) -> Callable[[], bool] | None: ...
+
+
 @dataclass(slots=True)
 class _ResumeAnchor:
-    ctx: TurnContext
+    ctx: _ResumeContext
     provider: Callable[[str], int | None]
     publish: Callable[[int], None]
     used: bool = False
@@ -155,7 +163,7 @@ _RESUME_ANCHOR: Final = ContextVar[_ResumeAnchor | None](
 
 @contextmanager
 def resume_anchor_scope(
-    ctx: TurnContext,
+    ctx: _ResumeContext,
     provider: Callable[[str], int | None] | None,
     publish: Callable[[int], None],
 ) -> Iterator[None]:
