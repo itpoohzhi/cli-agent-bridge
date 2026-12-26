@@ -104,14 +104,13 @@ class AgyTurnStream:
 
     def tool_calls(self, calls: Sequence[object]) -> None:
         """Never written to SSE: the server would send them as reasoning_content."""
-        if not calls:
-            return
-        self.drain_before_content()
-        self._notify("tool_calls")
-        if self._bridge is not None:
-            self._bridge.on_delta_tool_calls(
-                cast("Sequence[Mapping[str, object]]", calls)
-            )
+        if calls:
+            self.drain_before_content()
+            self._notify("tool_calls")
+            if self._bridge is not None:
+                self._bridge.on_delta_tool_calls(
+                    cast("Sequence[Mapping[str, object]]", calls)
+                )
 
     def observe_usage(self, update: UsageUpdate | None) -> None:
         """Take the last valid snapshot, a cumulative session counter is rejected."""
