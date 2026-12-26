@@ -82,9 +82,10 @@ class OverflowBudgetManager:
     ) -> None:
         """Учесть число активных хабов и простой соседа.
 
-        Сплит включается сразу, а снимается только по измеренному простою
-        ``peer_idle_s >= dual_hub_step_up_delay_s``: одного ``active_hubs == 1``
-        мало, у соседа ещё могут доживать запросы. Уже выданные слоты при
+        Два активных хаба всегда держат сплит, каким бы ни был простой соседа.
+        Снимается он только при ``active_hubs == 1`` и измеренном простое
+        ``peer_idle_s >= dual_hub_step_up_delay_s``: без измерения состояние не
+        меняется, у соседа ещё могут доживать запросы. Уже выданные слоты при
         сужении доли не отзываются, новые не выдаются до их освобождения.
         """
         if active_hubs not in (_SOLO_HUB, _HUB_PAIR):
@@ -92,10 +93,10 @@ class OverflowBudgetManager:
         if peer_idle_s is not None and (math.isnan(peer_idle_s) or peer_idle_s < 0):
             raise ValueError("peer_idle_s must be non-negative")
         with self._lock:
-            if peer_idle_s is not None:
-                self._split = peer_idle_s < self._config.dual_hub_step_up_delay_s
-            elif active_hubs == _HUB_PAIR:
+            if active_hubs == _HUB_PAIR:
                 self._split = True
+            elif peer_idle_s is not None:
+                self._split = peer_idle_s < self._config.dual_hub_step_up_delay_s
 
     def try_acquire(self, *, is_deepseek: bool = False) -> OverflowPermit | None:
         """Занять слот без ожидания; ``None`` — бюджет исчерпан.
