@@ -11,7 +11,11 @@ type JsonSchema = Mapping[str, object]
 
 _LIMITS = ("minLength", "maxLength", "minItems", "maxItems")
 _BOUNDS = ("minimum", "maximum")
-_KEYWORDS = {"type", "properties", "required", "enum", "items", "additionalProperties", *_LIMITS, *_BOUNDS}
+# Аннотации не ограничивают значение; валидационные ключевые слова сюда не добавлять (fail-closed).
+_ANNOTATIONS = ("description", "title", "default", "examples", "$comment")
+_KEYWORDS = {
+    "type", "properties", "required", "enum", "items", "additionalProperties", *_LIMITS, *_BOUNDS, *_ANNOTATIONS,
+}
 _TYPES = {"object": Mapping, "string": str, "integer": int, "number": float,
           "boolean": bool, "array": list, "null": type(None)}
 

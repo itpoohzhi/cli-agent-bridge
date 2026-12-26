@@ -27,11 +27,13 @@ CONFIG_MAX_BYTES_ENV = "BRIDGE_RECOVERY_CONFIG_MAX_BYTES"
 POST_CALL_CUTOFF_FLAG_ENV = "BRIDGE_POST_CALL_CUTOFF_ENABLED"
 TOOL_JSON_REPAIR_FLAG_ENV = "BRIDGE_TOOL_JSON_REPAIR_ENABLED"
 TOOL_CALL_CAP_CUTOFF_FLAG_ENV = "BRIDGE_TOOL_CALL_CAP_CUTOFF_ENABLED"
+ENVELOPE_CONFLICT_GUARD_FLAG_ENV = "BRIDGE_ENVELOPE_CONFLICT_GUARD_ENABLED"
 DIAGNOSTIC_WINDOW_ENV = "BRIDGE_DIAGNOSTIC_WINDOW_CHARS"
 DIAGNOSTIC_MARGIN_ENV = "BRIDGE_DIAGNOSTIC_REDACT_MARGIN_CHARS"
 DEFAULT_CONFIG_MAX_BYTES = 65536
 DEFAULT_CONFIG_PATH = "~/.config/cli-agent-bridge/dynamic_config.json"
 TRUE_VALUES = ("1", "true", "yes", "on")
+FALSE_VALUES = ("0", "false", "no", "off")
 ABSENT = None
 INVALID = False
 _REGULAR_FILE = 0o100000
@@ -162,6 +164,20 @@ def read_tool_call_cap_cutoff_enabled(
 ) -> bool:
     """Kill-switch graceful cap-cutoff на границе max_calls (default False)."""
     return read_recovery_switch(TOOL_CALL_CAP_CUTOFF_FLAG_ENV, env=env, config_path=config_path)
+
+
+def read_envelope_conflict_guard_enabled(
+    env: Mapping[str, str] | None = None, config_path: Path | None = None
+) -> bool:
+    """Аварийный выключатель защиты от конфликта имён: default `True`, снимает только явное `false`.
+
+    Вето любого источника выключает защиту; нет источников, битый файл или мусор её сохраняют.
+    """
+    values = _env(env)
+    if values.get(ENVELOPE_CONFLICT_GUARD_FLAG_ENV, "").strip().lower() in FALSE_VALUES:
+        return False
+    config = _load(values, config_path)
+    return not (isinstance(config, dict) and config.get(ENVELOPE_CONFLICT_GUARD_FLAG_ENV) is False)
 
 
 def read_diagnostic_window_chars(

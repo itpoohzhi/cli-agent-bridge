@@ -59,7 +59,7 @@ from core.claude_zero_canon import (  # noqa: E402
 from core.stdio_resident.claude_standby_adapter import ClaudeRunRequest, acquire_claude_run_proc  # noqa: E402
 from core.zero_canon_fs import should_exclude_dynamic_system_prompt_sections  # noqa: E402
 from core.proc_groups import live_proc_groups, spawn_registered as _spawn_registered  # noqa: E402
-from core.recovery_flags import read_diagnostic_redact_margin_chars, read_diagnostic_window_chars, read_post_call_cutoff_enabled, read_recovery_switch  # noqa: E402
+from core.recovery_flags import read_diagnostic_redact_margin_chars, read_diagnostic_window_chars, read_envelope_conflict_guard_enabled, read_post_call_cutoff_enabled, read_recovery_switch  # noqa: E402
 from core.subbridge_lifecycle import SubbridgeHooks, SubbridgeLifecycle  # noqa: E402
 from core.tool_post_call_policy import PostCallPolicy  # noqa: E402
 from core.usage_wire import CACHE_READ_KEYS, build_wire_usage, extract_cache_creation_tokens  # noqa: E402
@@ -526,6 +526,7 @@ class _Execution:
         self.normalizer.configure_post_call_policy(PostCallPolicy(
             cutoff_enabled=read_post_call_cutoff_enabled(), tail_scan_enabled=read_post_call_tail_scan_enabled(),
             diagnostic_window_chars=read_diagnostic_window_chars(), diagnostic_redact_margin_chars=read_diagnostic_redact_margin_chars(),
+            envelope_conflict_guard_enabled=read_envelope_conflict_guard_enabled(),
         ))
 
     def state(self, name: str, rc: int, err: str = "") -> dict:

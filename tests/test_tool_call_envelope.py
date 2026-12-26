@@ -9,7 +9,7 @@ from typing import NotRequired, TypedDict, cast
 import pytest
 
 from core.tool_call_envelope import EnvelopeKind, EnvelopeVerdict, extract_tool_call_name_strict
-from core.tool_schema_subset import JsonSchema, normalize_tool_schemas
+from core.tool_schema_subset import JsonSchema, SchemaCheckResult, normalize_tool_schemas, validate_schema_subset
 
 
 class CorpusCase(TypedDict):
@@ -102,3 +102,61 @@ def test_unsupported_schema_forms_fail_closed(tool_schemas: object) -> None:
     assert verdict == EnvelopeVerdict(
         EnvelopeKind.WRONG_ENVELOPE_ARGS_ONLY, None, None, "undeclared_tool", "wrong_envelope_args_only",
     )
+
+
+def _skill_view_schema(**name_extra: object) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "The skill name", **name_extra},
+            "file_path": {"type": "string", "description": "Optional path"},
+        },
+        "required": ["name"],
+    }
+
+
+def _skill_view_tools(schema: dict[str, object]) -> list[object]:
+    return [{"type": "function", "function": {"name": "skill_view", "parameters": schema}}, _OPENAI_TERMINAL]
+
+
+_SKILL_VIEW_RAW = '{"name":"skill_view","arguments":{"name":"answer-review-loop"}}'
+_ANNOTATIONS: dict[str, object] = {
+    "title": "Name", "default": None, "examples": ["cel", 1], "$comment": "internal note",
+}
+_CONFLICT = EnvelopeVerdict(EnvelopeKind.NAME_CONFLICT, None, None, "top_nested_name_conflict", "name_conflict")
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [_skill_view_schema(), _skill_view_schema(**_ANNOTATIONS), {**_skill_view_schema(), **_ANNOTATIONS, "description": "View"}],
+    ids=["description", "all-annotations", "root-annotations"],
+)
+def test_annotated_skill_view_schema_is_standard(schema: dict[str, object]) -> None:
+    arguments: dict[str, object] = {"name": "answer-review-loop"}
+    assert validate_schema_subset(arguments, schema) == SchemaCheckResult(True, True, "ok")
+    assert validate_schema_subset({"name": 7}, schema) == SchemaCheckResult(True, False, "schema_mismatch")
+    verdict = extract_tool_call_name_strict(_SKILL_VIEW_RAW, tool_schemas=_skill_view_tools(schema))
+    assert verdict == EnvelopeVerdict(EnvelopeKind.STANDARD, "skill_view", arguments, "ok", "standard")
+
+
+@pytest.mark.parametrize(
+    ("keyword", "value"),
+    [
+        ("pattern", "^[a-z-]+$"), ("format", "uri"), ("const", "answer-review-loop"), ("nullable", True),
+        ("anyOf", [{"type": "string"}]), ("oneOf", [{"type": "string"}]), ("allOf", [{"type": "string"}]),
+    ],
+)
+def test_validation_keywords_stay_fail_closed(keyword: str, value: object) -> None:
+    schema = _skill_view_schema(**{keyword: value})
+    check = validate_schema_subset({"name": "answer-review-loop"}, schema)
+    assert check == SchemaCheckResult(False, False, "unsupported_keyword")
+    assert extract_tool_call_name_strict(_SKILL_VIEW_RAW, tool_schemas=_skill_view_tools(schema)) == _CONFLICT
+
+
+def test_real_name_conflict_is_still_rejected() -> None:
+    read_file = {"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}
+    verdict = extract_tool_call_name_strict(
+        '{"name":"terminal","arguments":{"name":"read_file","command":"pwd"}}',
+        tool_schemas=[*_skill_view_tools(_skill_view_schema()), read_file],
+    )
+    assert verdict == _CONFLICT
