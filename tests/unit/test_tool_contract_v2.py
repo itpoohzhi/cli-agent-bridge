@@ -253,7 +253,17 @@ def test_utf8_offsets_and_overflow() -> None:
     for tail in (b"\xff", b"\xf0\x9f\x98", b"\xf0\x9f\x98x"):
         raw = _FRAME + tail
         assert _parity(raw, Detail.INVALID_UTF8).byte_length == len(raw)
+    assert stream.ToolStreamV2().feed(_FRAME + b"\xff")
+    assert v2.parse_tool_block_v2(_BODY).calls == (_CALL,)
     cfg = v2.ToolContractV2Config(max_frame_bytes=16)
+    oversized = v2.parse_block_with_budget('{"name":"t"}', cfg, preverified_bytes=17)[0]
+    assert oversized.detail_class is Detail.PAYLOAD_TOO_LARGE
+    assert import_module("core.strict_tool_call_parser").StrictToolCallParser().parse_all(123) is None
+    assert _parity(_frame(_body('{"a":true,"b":false,"c":null}')), Detail.OK).ok
+    assert _parity(_frame(_body('{"a":trux}')), Detail.OTHER_SYNTAX).code is Code.OTHER_SYNTAX
+    prefix = '{"x":"' + "a" * 4100
+    assert _parity(_frame(_body(prefix + r'\\"}')), Detail.OK).ok
+    assert _parity(_frame(_body(prefix + '\x01"}')), Detail.OTHER_SYNTAX).code is Code.OTHER_SYNTAX
     for split in _SPLITS:
         result = _run(b" " * 17, split, cfg)
         assert result.detail_class is Detail.PAYLOAD_TOO_LARGE and result.byte_length == 17

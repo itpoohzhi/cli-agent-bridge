@@ -175,14 +175,15 @@ class _JsonParser:
         if (end := self.text.find('"', self.pos)) - self.pos > 4096 and _plain(chunk := self.text[self.pos:end]):
             self.pos = end + 1
             return _Plain(chunk)
-        parts: list[str] = []
+        parts, clean = list[str](), True
         while m := _SPECIAL.search(self.text, self.pos):
             parts.append(self.text[self.pos:m.start()])
             self.pos = m.end()
             if m[0] == '"':
-                return "".join(parts)
+                return _Plain("".join(parts)) if clean else "".join(parts)
             _require(m[0] == "\\")
-            parts.append(self._escape())
+            parts.append(esc := self._escape())
+            clean = clean and ord(esc) >= 0x20 and esc not in '"\\'
         self.pos = len(self.text)
         raise ValueError(_D.UNCLOSED, 0)
     def _hex(self) -> int:
