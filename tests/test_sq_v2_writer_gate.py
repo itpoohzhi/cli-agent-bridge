@@ -209,6 +209,8 @@ def test_bundle_sibling_layouts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     with pytest.raises(gate.SqStoreBoundError, match="bundle_layout"):
         gate.refuse_bound_store(store, {}, env)
     gate.refuse_bound_store(tmp_path / "quota.json", {}, env)
+    (store.parent / "health.v2.json").unlink()
+    assert gate.has_bundle_sibling(tmp_path / "alias" / store.name, env) == (True, False)
 
 def test_bundle_sibling_lstat_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Сбой lstat, отличный от ENOENT, считается ошибкой, а не отсутствием bundle."""
