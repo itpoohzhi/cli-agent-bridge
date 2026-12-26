@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from core import pool_wait_queue
-from core.failover_config import FailoverConfig, load_failover_config
+from core.failover_config import MAX_UNCLAIMED_RELEASE_HISTORY, FailoverConfig, load_failover_config
 from core.overflow_budget import OverflowBudgetManager, OverflowSnapshot
 from core.pool_wait_queue import PoolWaitQueue, QueueWaitDecision
 
@@ -209,7 +209,8 @@ def test_release_skips_expired_waiter_and_admits_live_caller(
 def test_release_history_is_bounded(config: FailoverConfig, depth: int) -> None:
     item = replace(config.queue_classes["A"], max_depth=depth)
     queue = PoolWaitQueue(replace(config, queue_classes={"A": item}))
-    assert queue._unclaimed_release_seqs.maxlen == 1024
+    expected = 1024 if depth == 1024 else MAX_UNCLAIMED_RELEASE_HISTORY
+    assert queue._unclaimed_release_seqs.maxlen == expected
 
 
 def test_trip_requires_at_least_twenty_completions(config: FailoverConfig) -> None:
