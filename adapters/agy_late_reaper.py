@@ -3,7 +3,7 @@
 import logging
 from collections import deque
 from collections.abc import Callable, Sequence
-from threading import Event, Lock, Thread
+from threading import Lock, Thread
 from typing import Any
 
 _log = logging.getLogger(__name__)
@@ -15,7 +15,6 @@ class BoundedLateReaper:
     def __init__(self, max_pending: int = 16) -> None:
         self._max_pending = max_pending
         self._lock = Lock()
-        self._ready = Event()
         self._jobs: deque[tuple[tuple[Any, ...], Callable[[], None]]] = deque()
         self._active_count = 0
         self._worker: Thread | None = None
@@ -40,7 +39,6 @@ class BoundedLateReaper:
                 return False
             self._jobs.append(job)
             self._active_count += 1
-            self._ready.set()
             return True
 
     def _ensure_worker(self) -> bool:
@@ -52,18 +50,21 @@ class BoundedLateReaper:
             worker.start()
         except (RuntimeError, OSError):
             return False
+        if not worker.is_alive():
+            return False
         self._worker = worker
-        return worker.is_alive()
+        return True
 
     def _run(self) -> None:
         while True:
-            self._ready.wait()
             with self._lock:
-                job = self._jobs.popleft()
                 if not self._jobs:
-                    self._ready.clear()
+                    # Retire under the same lock as submit so the next job gets a worker.
+                    self._worker = None
+                    return
+                job = self._jobs.popleft()
             self._run_job(*job)
-            del job  # Release the readers and cleanup before waiting for work.
+            del job  # Release readers and cleanup outside the queue lock.
 
     def _run_job(self, readers: Sequence[Any], cleanup: Callable[[], None]) -> None:
         # Isolate callbacks so even an exception such as SystemExit cannot kill the worker.

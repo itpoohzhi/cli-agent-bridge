@@ -244,8 +244,12 @@ def test_stalled_reader(rig: Rig, monkeypatch: pytest.MonkeyPatch, query: bool) 
         assert 0 <= calls.join_spy.call_args_list[0].args[0] <= budget
         assert rig.child.is_dir() and not rig.started[-1].metrics().joined
     finally:
+        worker = td.DEFAULT_LATE_REAPER._worker
         release.set()
         assert done.wait(1)
+        if worker is not None:
+            worker.join(2)
+            assert not worker.is_alive()
     names = [c[0] for c in calls.mock_calls]
     blocking = calls.mock_calls.index(call.join_spy())
     assert names.index("_release_process") < names.index("_join") < blocking

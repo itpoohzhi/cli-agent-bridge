@@ -136,12 +136,17 @@ def test_post_ack_stalled_reader(
             assert rig.child.is_dir() and not rig.started[0].metrics().joined
             stall.exit.assert_not_called()
     finally:
+        worker = reaper._worker
         stall.release.set()
-    assert stall.closed.wait(2) and not rig.child.exists()
+        assert stall.closed.wait(2)
+        if worker is not None:
+            worker.join(2)
+    if not refused:
+        assert worker is not None and not worker.is_alive()
+    assert not rig.child.exists()
     stall.exit.assert_called_once_with(False)
-    stall.reaping.assert_called_once_with(
-        current_thread() if refused else reaper._worker, True, True
-    )
+    expected = current_thread() if refused else worker
+    stall.reaping.assert_called_once_with(expected, True, True)
 
 
 @pytest.mark.parametrize("injected", [True, False])

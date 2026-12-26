@@ -41,6 +41,8 @@ def test_cleanup_starts_after_reader_finishes() -> None:
         home.callback(cleanup)
         try:
             assert reaper.submit([reader], transferred.close)
+            worker = reaper._worker
+            assert worker is not None
             transferred.enter_context(home.pop_all())
             assert reader.started.wait(_WAIT_S)
             cleanup.assert_not_called()
@@ -49,6 +51,9 @@ def test_cleanup_starts_after_reader_finishes() -> None:
             reader.release.set()
 
         reaper.completed.get(timeout=_WAIT_S)
+        worker.join(_WAIT_S)
+        assert not worker.is_alive()
+        assert reaper._worker is None
         cleanup.assert_called_once_with()
     assert reaper.active_count == 0
 
@@ -61,6 +66,8 @@ def test_full_reaper_refuses_ownership_without_starting_another_worker() -> None
 
     try:
         assert reaper.submit([reader], cleanup)
+        worker = reaper._worker
+        assert worker is not None
         assert reader.started.wait(_WAIT_S)
         with patch.object(Thread, "start") as start:
             assert reaper.submit([refused_reader], refused_cleanup) is False
@@ -70,6 +77,8 @@ def test_full_reaper_refuses_ownership_without_starting_another_worker() -> None
         reader.release.set()
 
     reaper.completed.get(timeout=_WAIT_S)
+    worker.join(_WAIT_S)
+    assert not worker.is_alive()
     cleanup.assert_called_once_with()
     refused_reader.reap.assert_not_called()
     refused_cleanup.assert_not_called()
@@ -86,11 +95,20 @@ def test_submit_without_live_worker_keeps_ownership_with_caller(
     with patch.object(Thread, "start", side_effect=error) as start:
         assert reaper.submit([refused_reader], refused_cleanup) is False
         start.assert_called_once()
+    assert reaper._worker is None
     assert reaper.active_count == 0
 
-    reader, cleanup = Mock(), Mock()
-    assert reaper.submit([reader], cleanup)
+    blocker = _BlockedReader()
+    reader, cleanup = Mock(wraps=blocker), Mock()
+    try:
+        assert reaper.submit([reader], cleanup)
+        worker = reaper._worker
+        assert worker is not None
+    finally:
+        blocker.release.set()
     reaper.completed.get(timeout=_WAIT_S)
+    worker.join(_WAIT_S)
+    assert not worker.is_alive()
     reader.reap.assert_called_once_with()
     cleanup.assert_called_once_with()
     refused_reader.reap.assert_not_called()
@@ -100,11 +118,19 @@ def test_submit_without_live_worker_keeps_ownership_with_caller(
 
 def test_reader_error_still_reaps_remaining_readers_and_cleans_up() -> None:
     reaper = _ObservedReaper(max_pending=1)
-    broken, remaining, cleanup = Mock(), Mock(), Mock()
+    blocker = _BlockedReader()
+    broken, remaining, cleanup = Mock(), Mock(wraps=blocker), Mock()
     broken.reap.side_effect = RuntimeError
 
-    assert reaper.submit([broken, remaining], cleanup)
+    try:
+        assert reaper.submit([broken, remaining], cleanup)
+        worker = reaper._worker
+        assert worker is not None
+    finally:
+        blocker.release.set()
     reaper.completed.get(timeout=_WAIT_S)
+    worker.join(_WAIT_S)
+    assert not worker.is_alive()
     broken.reap.assert_called_once_with()
     remaining.reap.assert_called_once_with()
     cleanup.assert_called_once_with()
@@ -118,6 +144,8 @@ def test_cleanup_error_releases_capacity_and_worker_continues() -> None:
 
     try:
         assert reaper.submit([reader], broken_cleanup)
+        worker = reaper._worker
+        assert worker is not None
         assert reader.started.wait(_WAIT_S)
         with patch.object(Thread, "start") as start:
             assert reaper.submit([], queued_cleanup)
@@ -129,6 +157,8 @@ def test_cleanup_error_releases_capacity_and_worker_continues() -> None:
 
     reaper.completed.get(timeout=_WAIT_S)
     reaper.completed.get(timeout=_WAIT_S)
+    worker.join(_WAIT_S)
+    assert not worker.is_alive()
     broken_cleanup.assert_called_once_with()
     queued_cleanup.assert_called_once_with()
     assert reaper.active_count == 0
