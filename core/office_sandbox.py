@@ -274,7 +274,7 @@ def verify_sandbox_self_test(settings: AttachmentSettings, job_dir: Path, *,
         deadline = time.monotonic() + settings.office_timeout_s
     remaining_time(deadline, cancel)
     try:
-        with office_reaper_slot(), office_reaper_slot(), tempfile.NamedTemporaryFile(dir=job_dir.parent) as sentinel:
+        with office_reaper_slot(2), tempfile.NamedTemporaryFile(dir=job_dir.parent) as sentinel:
             argv = _probe_argv(settings, job_dir, sentinel.name)
             remaining_time(deadline, cancel)
             proc = subprocess.Popen(

@@ -113,32 +113,41 @@ def _ensure_reaper_locked() -> None:
             raise RuntimeError("office_deferred_reaper_start_failed") from err
 
 
-def _slot_frames() -> list[bool]:
-    frames: list[bool] | None = getattr(_slot, "frames", None)
+def _slot_frames() -> list[int]:
+    frames: list[int] | None = getattr(_slot, "frames", None)
     if frames is None:
         frames = _slot.frames = []
     return frames
 
 
 @contextmanager
-def office_reaper_slot() -> Iterator[None]:
-    """Резервируем место и запускаем поток до появления дочернего процесса."""
+def office_reaper_slot(count: int = 1) -> Iterator[None]:
+    """Вложенная команда может занять свободное место сверх резерва лидера."""
     global _reserved
+    if count < 1:
+        raise ValueError("count must be positive")
     frames = _slot_frames()
     with _defer_lock:
         _drain_deferred_locked()
-        limit = positive_int(os.environ, "BRIDGE_OFFICE_REAPER_MAX_PENDING", DEFAULT_REAPER_BOUND)
-        if len(_deferred) + _reserved >= limit:
-            raise RuntimeError("office_deferred_reaper_queue_full")
-        _ensure_reaper_locked()
-        _reserved += 1
-        frames.append(True)
+        borrowed = bool(frames and frames[-1] > 1 and count == 1)
+        if borrowed:
+            frames[-1] -= 1
+        else:
+            limit = positive_int(os.environ, "BRIDGE_OFFICE_REAPER_MAX_PENDING", DEFAULT_REAPER_BOUND)
+            if len(_deferred) + _reserved + count > limit:
+                raise RuntimeError("office_deferred_reaper_queue_full")
+            _ensure_reaper_locked()
+            _reserved += count
+        frames.append(count)
     try:
         yield
     finally:
         with _defer_lock:
-            if frames.pop():
-                _reserved -= 1
+            left = frames.pop()
+            if borrowed:
+                frames[-1] += left
+            else:
+                _reserved -= left
             _reaper_wake.set()
 
 
@@ -148,10 +157,10 @@ def _enqueue_locked(proc: subprocess.Popen[bytes]) -> None:
     frames = _slot_frames()
     if proc in _deferred:
         return
-    if not frames or not frames[-1]:
+    if not frames or frames[-1] < 1:
         raise RuntimeError("office_reaper_slot_missing")
     _deferred.append(proc)
-    frames[-1] = False
+    frames[-1] -= 1
     _reserved -= 1
 
 
@@ -160,10 +169,10 @@ def defer_reap(proc: subprocess.Popen[bytes]) -> None:
     if proc.returncode is None:
         with suppress(OSError):
             kill_group(proc.pid, signal.SIGKILL)
-    with suppress(OSError, subprocess.SubprocessError):
-        if proc.poll() is not None:
-            return
     with _defer_lock:
+        with suppress(OSError, subprocess.SubprocessError):
+            if proc.poll() is not None:
+                return
         _enqueue_locked(proc)
         _reaper_wake.set()
         _ensure_reaper_locked()
