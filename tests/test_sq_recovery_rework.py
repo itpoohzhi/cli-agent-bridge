@@ -2,7 +2,7 @@
 
 RW-01: detached restore reserves the IO slot, blocks retire and releases the slot on error.
 RW-02: rebind re-fences on a new owner guard, and stop/restart preserves the guard.
-RW-03: stop revokes before fencing and holds off a concurrent bind_storage until after it.
+RW-03: stop revokes before fencing and prevents runtime and direct storage swaps during stop.
 RW-04: recovery backoff follows the monotonic clock and ignores wall-clock jumps.
 RW-05: readback acceptance takes a distinct but equal ticket instance.
 RW-06: a restore ending in COMMIT_UNKNOWN records bundle_commit_unknown as the last error.
@@ -132,8 +132,7 @@ def test_rw03_stop_revokes_binding_before_fence_lease_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runtime, _ = _bound_runtime(tmp_path, monkeypatch)
-    order: list[str] = []
-    revoked_at_fence: list[bool] = []
+    order, revoked_at_fence = list[str](), list[bool]()
     try:
         runtime.start(NOW)
         bundle = runtime.effects._bundle
@@ -150,20 +149,14 @@ def test_rw03_stop_revokes_binding_before_fence_lease_check(
         monkeypatch.setattr(bundle.worker, "revoke_binding", revoke)
         monkeypatch.setattr(runtime.lifecycle, "_fence", fence)
         runtime.stop(NOW)
-        assert order == ["revoke", "fence"]
-        assert revoked_at_fence == [True]
+        assert order == ["revoke", "fence"] and revoked_at_fence == [True]
     finally:
         runtime.stop(NOW)
 
 
-def test_rw03_stop_blocks_concurrent_bind_storage_swap_until_after_fence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime, _ = _bound_runtime(tmp_path, monkeypatch)
-    other = tmp_path / "other-cooldown.json"
+def _bind_thread(runtime: SlidingQuarantineRuntime, other: Path) -> tuple[Thread, Event, list[bool]]:
     mirror = LockedCacheMirror(other, runtime._config.max_pairs)
     calling, flags = Event(), list[bool]()
-    seen: list[tuple[bool, bool, bool, bool]] = []
     def bind() -> None:
         flags.append(runtime._lock.acquire(blocking=False))
         if flags[0]:
@@ -171,30 +164,72 @@ def test_rw03_stop_blocks_concurrent_bind_storage_swap_until_after_fence(
         calling.set()
         runtime.bind_storage(mirror, mirror_path=other)
         flags.append(True)
-    thread = Thread(target=bind, daemon=True)
+    return Thread(target=bind, daemon=True), calling, flags
+
+
+def test_rw03_stop_blocks_concurrent_bind_storage_swap_until_after_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime, _ = _bound_runtime(tmp_path, monkeypatch)
+    thread, calling, flags = _bind_thread(runtime, tmp_path / "other-cooldown.json")
     try:
         runtime.start(NOW)
         bundle = runtime.effects._bundle
         assert bundle is not None
-        real_fence = runtime.lifecycle._fence
-        def fence(now: float) -> None:
-            monkeypatch.setattr(runtime.lifecycle, "_fence", real_fence)
-            revoked = bundle.worker.is_revoked
+        real_fence, real_revoke, fenced = runtime.lifecycle._fence, bundle.worker.revoke_binding, Event()
+        def revoke() -> None:
+            real_revoke()
+            patch.setattr(bundle.worker, "revoke_binding", real_revoke)
             thread.start()
             assert calling.wait(WAIT_S)
             thread.join(0.2)
-            same = runtime.effects._bundle is bundle
+            assert thread.is_alive()
+        def fence(now: float) -> None:
+            assert bundle.worker.is_revoked and thread.is_alive() and runtime.effects._bundle is bundle
             real_fence(now)
-            seen.append((revoked, thread.is_alive(), same, runtime.effects._bundle is bundle))
-        monkeypatch.setattr(runtime.lifecycle, "_fence", fence)
-        runtime.stop(NOW)
+            assert bundle.worker.is_revoked and thread.is_alive() and runtime.effects._bundle is bundle
+            fenced.set()
+        with monkeypatch.context() as patch:
+            patch.setattr(bundle.worker, "revoke_binding", revoke)
+            patch.setattr(runtime.lifecycle, "_fence", fence)
+            runtime.stop(NOW)
         thread.join(WAIT_S)
-        assert flags == [False, True] and not thread.is_alive()
-        assert seen == [(True, True, True, True)]
+        assert fenced.is_set() and flags == [False, True] and not thread.is_alive()
         assert runtime.effects._bundle is not bundle
     finally:
         if thread.ident is not None:
             thread.join(WAIT_S)
+        runtime.stop(NOW)
+
+
+def test_rw03_direct_effects_bind_storage_refused_during_stop_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime, _ = _bound_runtime(tmp_path, monkeypatch)
+    other, checkpoint = tmp_path / "other-cooldown.json", tmp_path / f"other{BUNDLE_SUFFIX}"
+    binding = build_storage_binding(
+        LockedCacheMirror(other, runtime._config.max_pairs), mirror_path=other,
+        explicit_checkpoint_path=checkpoint, fallback_checkpoint_path=checkpoint, config=runtime._config,
+    )
+    try:
+        runtime.start(NOW)
+        bundle = runtime.effects._bundle
+        assert bundle is not None and binding.bundle_store is not None
+        real_fence, fenced = runtime.lifecycle._fence, Event()
+        def fence(now: float) -> None:
+            with pytest.raises(RuntimeError, match="sq_storage_stop_fenced"):
+                runtime.effects.bind_storage(binding)
+            assert runtime.effects._bundle is bundle
+            real_fence(now)
+            fenced.set()
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime.lifecycle, "_fence", fence)
+            runtime.stop(NOW)
+        assert fenced.is_set()
+        runtime.effects.bind_storage(binding)
+        rebound = runtime.effects._bundle
+        assert rebound is not None and rebound.store is binding.bundle_store
+    finally:
         runtime.stop(NOW)
 
 

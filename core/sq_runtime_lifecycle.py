@@ -87,6 +87,7 @@ class RuntimeLifecycle:
                 return
             if self._timed_out_bundle_worker is not None and _writer_alive(self._timed_out_bundle_worker):
                 raise RuntimeError("sq_previous_worker_still_alive")
+            effects.end_stop_fence()
             with effects._lock:
                 bundle = effects._bundle
                 if bundle is not None and bundle.worker.is_revoked:
@@ -272,15 +273,12 @@ class RuntimeLifecycle:
             deadline = time.monotonic() + runtime._config.ticker_join_timeout_s
             self.stop_event.set()
             with runtime._lock:
-                with runtime.effects._lock:
-                    bundle = runtime.effects._bundle
-                    if bundle is not None:
-                        bundle.worker.revoke_binding()
-                self._fence(time.time() if now_s is None else now_s)
-                worker, current = self.thread, runtime.effects._bundle
-                if current is not None and current is not bundle:
-                    bundle = current
-                    bundle.worker.revoke_binding()
+                bundle = runtime.effects.begin_stop_fence()
+                try:
+                    self._fence(time.time() if now_s is None else now_s)
+                finally:
+                    runtime.effects.end_stop_fence()
+                worker = self.thread
             # Never hold runtime state lock while waiting for probe or writer cleanup.
             if worker is not None and worker is not current_thread():
                 worker.join(max(0.0, deadline - time.monotonic()))
