@@ -274,7 +274,7 @@ def verify_sandbox_self_test(settings: AttachmentSettings, job_dir: Path, *,
         deadline = time.monotonic() + settings.office_timeout_s
     remaining_time(deadline, cancel)
     try:
-        with office_reaper_slot(), tempfile.NamedTemporaryFile(dir=job_dir.parent) as sentinel:
+        with office_reaper_slot(), office_reaper_slot(), tempfile.NamedTemporaryFile(dir=job_dir.parent) as sentinel:
             argv = _probe_argv(settings, job_dir, sentinel.name)
             remaining_time(deadline, cancel)
             proc = subprocess.Popen(
@@ -284,7 +284,7 @@ def verify_sandbox_self_test(settings: AttachmentSettings, job_dir: Path, *,
             assert proc.stdout is not None
             with proc.stdout:
                 if proc.args != argv:
-                    supervise(proc, settings, deadline, cancel, sandboxed=True)
+                    supervise(proc, settings, deadline, cancel)
                     raise failed("sandbox self-test failed", "unexpected command")
                 supervise(proc, settings, deadline, cancel, sandboxed=True)
                 os.set_blocking(proc.stdout.fileno(), False)
