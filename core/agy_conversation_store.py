@@ -118,7 +118,7 @@ class AgyConversationStore:
     def lease_v2(self, key: tuple[str, str], expected_version: int, lease_token: str) -> int | None:
         with self._lock:
             live = self._v2_live(key)
-            if live is None or live[1] != expected_version or (live[2] and live[2] != lease_token):
+            if live is None or not lease_token or live[1] != expected_version or (live[2] and live[2] != lease_token):
                 return None
             self._v2[key] = (live[0], live[1], lease_token, self._v2[key][3])
             self._v2.move_to_end(key)
@@ -130,7 +130,7 @@ class AgyConversationStore:
             live = self._v2_live(key)
             if live is None and expected_version != 0:
                 return False, "resume_conflict"
-            if live is not None and (live[1], live[2]) != (expected_version, lease_token):
+            if live is not None and (not lease_token or (live[1], live[2]) != (expected_version, lease_token)):
                 return False, "resume_conflict"
             self._v2[key] = (record, expected_version + 1, "", self._clock())
             self._v2.move_to_end(key)
