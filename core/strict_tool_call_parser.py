@@ -45,7 +45,7 @@ def _parse_block(body: str) -> ParsedToolCall | None:
 
 
 def _legacy_parse_all(text: str) -> tuple[ParsedToolCall, ...] | None:
-    if not isinstance(text, str) or not _ONLY_BLOCKS.fullmatch(text):
+    if not _ONLY_BLOCKS.fullmatch(text):
         return None
     calls: list[ParsedToolCall] = []
     for match in _BLOCK.finditer(text):
@@ -61,6 +61,8 @@ class StrictToolCallParser:
         self._config = config
 
     def parse_all(self, text: str) -> tuple[ParsedToolCall, ...] | None:
+        if not isinstance(text, str):
+            return None
         if not is_tool_contract_v2_enabled():
             return _legacy_parse_all(text)
         result = self.parse_v2(text)
