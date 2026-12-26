@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import io
-import logging
 import os
 import re
 import select
@@ -18,7 +17,6 @@ from core.pgid_reaper import DEFAULT_REAPER_BOUND
 from core.proc_groups import _env_seconds
 from core.runtime_env import positive_int
 
-logger = logging.getLogger(__name__)
 _deferred: list[subprocess.Popen[bytes]] = []
 _defer_lock = threading.Lock()
 _reserved: int = 0
@@ -147,18 +145,14 @@ def office_reaper_slot() -> Iterator[None]:
 def _enqueue_locked(proc: subprocess.Popen[bytes]) -> None:
     """Атомарно передаём в очередь только резерв текущего процесса."""
     global _reserved
+    frames = _slot_frames()
+    if not frames or not frames[-1]:
+        raise RuntimeError("office_reaper_slot_missing")
     if proc in _deferred:
         return
-    frames = _slot_frames()
-    if frames and frames[-1]:
-        frames[-1] = False
-        _reserved -= 1
-    else:
-        limit = positive_int(os.environ, "BRIDGE_OFFICE_REAPER_MAX_PENDING", DEFAULT_REAPER_BOUND)
-        if len(_deferred) + _reserved >= limit:
-            logger.warning("office_deferred_reaper_queue_full")
-            return
     _deferred.append(proc)
+    frames[-1] = False
+    _reserved -= 1
 
 
 def defer_reap(proc: subprocess.Popen[bytes]) -> None:
@@ -170,12 +164,9 @@ def defer_reap(proc: subprocess.Popen[bytes]) -> None:
         if proc.poll() is not None:
             return
     with _defer_lock:
+        _ensure_reaper_locked()
         _enqueue_locked(proc)
         _reaper_wake.set()
-        try:
-            _ensure_reaper_locked()
-        except RuntimeError:
-            logger.warning("office_deferred_reaper_start_failed")
 
 
 def reap_leader(proc: subprocess.Popen[bytes], end: float) -> None:
