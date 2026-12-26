@@ -26,13 +26,9 @@ def _body(arguments: str) -> str:
     return '{"id":"c","name":"read","arguments":' + arguments + '}'
 
 
-_ARGS = '{"x":"é😀"}'
-_BODY = _body(_ARGS)
-_FRAME = _frame(_BODY)
-_DUP = _body(r'{"x":1,"\u0078":2}')
-_CALL = ParsedToolCall("c", "read", '{"x":"é😀"}')
-_SPLITS = ("whole", "1B", "7B", "rand1", "rand2", "rand3")
-_DEFAULT = v2.ToolContractV2Config()
+_ARGS, _DEFAULT = '{"x":"é😀"}', v2.ToolContractV2Config()
+_BODY, _DUP, _CALL = _body(_ARGS), _body(r'{"x":1,"\u0078":2}'), ParsedToolCall("c", "read", _ARGS)
+_FRAME, _SPLITS = _frame(_BODY), ("whole", "1B", "7B", "rand1", "rand2", "rand3")
 
 
 def _run(raw: bytes, split: str, cfg: v2.ToolContractV2Config = _DEFAULT) -> v2.ToolContractResult:
@@ -52,9 +48,7 @@ def _run(raw: bytes, split: str, cfg: v2.ToolContractV2Config = _DEFAULT) -> v2.
     return result
 
 
-def _parity(
-    raw: bytes, detail: Detail, cfg: v2.ToolContractV2Config = _DEFAULT, splits: tuple[str, ...] = _SPLITS,
-) -> v2.ToolContractResult:
+def _parity(raw: bytes, detail: Detail, cfg: v2.ToolContractV2Config = _DEFAULT, splits: tuple[str, ...] = _SPLITS) -> v2.ToolContractResult:
     expected = v2.parse_tool_calls_v2(raw, cfg)
     assert expected.detail_class is detail
     assert expected.verdict is (v2.ContractVerdict.ACCEPT if detail is Detail.OK else v2.ContractVerdict.REJECT)
@@ -217,7 +211,7 @@ def test_epoch_cancel_and_atomic_rejection() -> None:
     reader = stream.ToolStreamV2(_DEFAULT, session_epoch=7)
     assert reader.feed(b"bad", epoch=1) == reader.finish(epoch=1) == reader.cancel(epoch=1) == ()
     assert reader.total_bytes == 0 and reader.feed(_FRAME + v2.OPEN_TAG.encode() + b'"x') == ()
-    assert reader.cancel() == () and reader.phase is stream.ToolStreamPhase.CANCELLED
+    assert reader.cancel(epoch=7) == () and reader.phase is stream.ToolStreamPhase.CANCELLED
     assert not reader.state.staged_calls and reader.state.block_chunks is None and not reader.state.in_string
     assert reader.feed(_FRAME) == reader.finish() == () and reader.result is None
     assert not _parity(_FRAME + _frame(_DUP), Detail.DUPLICATE_KEY).calls
@@ -228,6 +222,7 @@ def test_depth_and_shared_key_budget() -> None:
     _parity(_frame(_body('{"x":[]}')), Detail.DEPTH_LIMIT_EXCEEDED, v2.ToolContractV2Config(max_depth=2))
     _parity(_FRAME * 2, Detail.KEYS_LIMIT_EXCEEDED, v2.ToolContractV2Config(max_keys=7))
     assert _parity(_FRAME * 2, Detail.OK, v2.ToolContractV2Config(max_keys=8)).calls == (_CALL, _CALL)
+    pytest.raises(ValueError, v2.ToolContractV2Config, max_frame_bytes=True)
 
 
 @pytest.mark.parametrize("args", ['{"x":NaN}', '{"x":Infinity}', '{"x":1e9999}', '{"x":1,}', '{x:1}', '{"x":"\x01"}'])
@@ -239,8 +234,12 @@ def test_string_escapes() -> None:
     for args in (r'{"x":"\\"}', r'{"x":"\n"}', r'{"x":"\\\" </tool_call> "}', r'{"x":"\" </tool_call> "}'):
         assert _parity(_frame(_body(args)), Detail.OK).calls == (ParsedToolCall("c", "read", args),)
     assert _parity(_frame(_body('{"x":"' + 'a' * 4100 + r'\"' + '"}')), Detail.OK).ok
+    assert v2.parse_tool_block_v2(b'{"name":"t","arguments":{"x":"\xff"}}').byte_length == 31
+    assert v2.parse_tool_block_v2("é" * 2048, v2.ToolContractV2Config(max_frame_bytes=4096)).detail_class is Detail.OTHER_SYNTAX
     assert not v2.ToolContractResult(v2.ContractVerdict.ACCEPT, Code.OTHER_SYNTAX, Detail.OTHER_SYNTAX, 0).ok
     assert not v2.ToolContractResult(v2.ContractVerdict.ACCEPT, Code.OK, Detail.OK, 0, ()).tool_dispatch_allowed
+    parser = import_module("core.strict_tool_call_parser").StrictToolCallParser()
+    assert parser.parse_all('<tool_call>{"name":" ","arguments":{}}</tool_call>') is None
     for args in (r'{"x":"\z"}', r'{"x":"\u12xz"}'):
         assert _parity(_frame(_body(args)), Detail.INVALID_ESCAPE).code is Code.INVALID_ESCAPE
 
