@@ -1,4 +1,4 @@
-"""Иммутабельный снимок восьми guard-флагов AGY с фоновой перезагрузкой.
+"""Иммутабельный снимок девяти guard-флагов AGY с фоновой перезагрузкой.
 
 Приоритет каждого флага: AGY dynamic_config -> env -> default. Hub-конфиг
 не читается никогда. Горячий путь (`current()`) не выполняет ввода-вывода.
@@ -32,7 +32,13 @@ _MODE_FLAGS: Final = (
     ("BRIDGE_AGY_ECHO_DEDUP_MODE", "echo_dedup_mode"),
     ("BRIDGE_AGY_EXACT_TOOL_RESULT_MODE", "exact_tool_result_mode"),
 )
-_FLAG_FIELDS: Final = tuple((key, name) for key, name, _ in _BOOL_FLAGS) + _MODE_FLAGS
+_ALLOWLIST_KEY: Final = "BRIDGE_AGY_REPEATABLE_TOOL_NAMES"
+_ALLOWLIST_FIELD: Final = "repeatable_tool_names"
+_FLAG_FIELDS: Final = (
+    tuple((key, name) for key, name, _ in _BOOL_FLAGS)
+    + _MODE_FLAGS
+    + ((_ALLOWLIST_KEY, _ALLOWLIST_FIELD),)
+)
 _MODES: Final[Mapping[str, EchoMode]] = {"off": "off", "shadow": "shadow", "active": "active"}
 _READ_ERRORS: Final = (OSError, ValueError, TypeError, RuntimeError, RecursionError)
 _LOG: Final = logging.getLogger(__name__)
@@ -40,7 +46,7 @@ _LOG: Final = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class AgyToolGuardFlags:
-    """Эффективные значения восьми флагов и сведения об их происхождении."""
+    """Эффективные значения девяти флагов и сведения об их происхождении."""
 
     repair_enabled: bool = False
     post_call_cutoff_enabled: bool = False
@@ -53,6 +59,7 @@ class AgyToolGuardFlags:
     sources: tuple[tuple[str, str], ...] = ()
     selected_path: str | None = None
     corrupt: bool = False
+    repeatable_tool_names: frozenset[str] = frozenset()
 
 
 def _corrupt_flags(selected_path: str | None) -> AgyToolGuardFlags:
@@ -92,6 +99,27 @@ def _resolve_mode(
     return ("off", "default") if mode is None else (mode, "env")
 
 
+def _resolve_allowlist(
+    key: str, env: Mapping[str, str], snapshot: Mapping[str, object] | None, origin: AgyConfigOrigin
+) -> tuple[frozenset[str], str]:
+    if snapshot is not None and key in snapshot:
+        raw = snapshot[key]
+        if not isinstance(raw, list):
+            return frozenset(), "corrupt_fallback"
+        names: set[str] = set()
+        for item in cast("list[object]", raw):
+            if not isinstance(item, str) or not (name := item.strip()):
+                return frozenset(), "corrupt_fallback"
+            names.add(name)
+        return frozenset(names), origin.path_source
+
+    raw_env = env.get(key)
+    if not isinstance(raw_env, str) or not raw_env.strip():
+        return frozenset(), "default"
+    items = frozenset(name for part in raw_env.split(",") if (name := part.strip()))
+    return items, "env" if items else "default"
+
+
 def _load_flags(env: Mapping[str, str], default_path: str | Path | None) -> AgyToolGuardFlags:
     """Собрать новый снимок из выбранного AGY-конфига и окружения."""
     selected: str | None = None
@@ -104,7 +132,7 @@ def _load_flags(env: Mapping[str, str], default_path: str | Path | None) -> AgyT
         _LOG.debug("agy guard flags unreadable: %s", type(exc).__name__)
         return _corrupt_flags(selected)
     origin = AgyConfigOrigin(selected, path_source)
-    values: dict[str, bool | EchoMode] = {}
+    values: dict[str, bool | EchoMode | frozenset[str]] = {}
     sources: list[tuple[str, str]] = []
     for key, name, default in _BOOL_FLAGS:
         res = resolve_agy_bool_flag(key, default=default, env=env, snapshot=snapshot, origin=origin)
@@ -113,6 +141,8 @@ def _load_flags(env: Mapping[str, str], default_path: str | Path | None) -> AgyT
     for key, name in _MODE_FLAGS:
         values[name], source = _resolve_mode(key, env, snapshot, origin)
         sources.append((key, source))
+    values[_ALLOWLIST_FIELD], source = _resolve_allowlist(_ALLOWLIST_KEY, env, snapshot, origin)
+    sources.append((_ALLOWLIST_KEY, source))
     if any(source == "corrupt_fallback" for _, source in sources):
         return _corrupt_flags(selected)
     # Имена и типы values заданы таблицами флагов выше.
@@ -182,11 +212,14 @@ class AgyFlagSnapshotStore:
 
 
 def format_agy_effective_flags(flags: AgyToolGuardFlags) -> str:
-    """Сериализовать восемь флагов и их источники для диагностики."""
+    """Сериализовать девять флагов и их источники для диагностики."""
     sources = dict(flags.sources)
-    effective = {
-        key: {"value": getattr(flags, name), "source": sources.get(key, "default")}
-        for key, name in _FLAG_FIELDS
-    }
+    effective: dict[str, dict[str, bool | str | list[str]]] = {}
+    for key, name in _FLAG_FIELDS:
+        value = cast("bool | EchoMode | frozenset[str]", getattr(flags, name))
+        effective[key] = {
+            "value": sorted(value) if isinstance(value, frozenset) else value,
+            "source": sources.get(key, "default"),
+        }
     report = {"agy_effective_flags": effective, "selected_path": flags.selected_path}
     return json.dumps({**report, "corrupt": flags.corrupt}, ensure_ascii=False)

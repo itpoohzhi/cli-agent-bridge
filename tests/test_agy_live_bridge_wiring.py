@@ -11,7 +11,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from adapters import agy_resume_decision_log as dlog
 from adapters.agy_config import AgyConfigResolver
 from adapters.agy_live_bridge import (
     build_agy_live_bridge,
@@ -52,6 +51,7 @@ def isolate_default_flag_store(monkeypatch: pytest.MonkeyPatch) -> Iterator[None
     reset_default_flag_store()
     monkeypatch.delenv("AGY_FLAG_CACHE_TTL_S", raising=False)
     monkeypatch.delenv("AGY_DYNAMIC_CONFIG_MAX_BYTES", raising=False)
+    monkeypatch.delenv("BRIDGE_AGY_REPEATABLE_TOOL_NAMES", raising=False)
     try:
         yield
     finally:
@@ -176,12 +176,16 @@ class _FakeProc:
         return 0
 
 
-def _write_resume_config(path: Path, *, dedup: str, exact: str) -> None:
-    payload = {
+def _write_resume_config(
+    path: Path, *, dedup: str, exact: str, repeatable_tool_names: list[str] | None = None,
+) -> None:
+    payload: dict[str, object] = {
         "BRIDGE_AGY_CONVERSATION_RESUME_ENABLED": True,
         "BRIDGE_AGY_ECHO_DEDUP_MODE": dedup,
         "BRIDGE_AGY_EXACT_TOOL_RESULT_MODE": exact,
     }
+    if repeatable_tool_names is not None:
+        payload["BRIDGE_AGY_REPEATABLE_TOOL_NAMES"] = repeatable_tool_names
     _ = path.write_text(json.dumps(payload), encoding="utf-8")
 
 
@@ -239,28 +243,21 @@ def _assert_exact_modes(runtime: AgyRuntime, agy_path: Path, tc1: str) -> None:
         )
 
 
-def _assert_dedup_modes(
-    runtime: AgyRuntime, agy_path: Path, tc1: str, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # AgyToolGuardFlags has no repeatable allowlist; forward one explicitly to exercise echo_dedup_mode transitions.
-    real_build_policy = dlog.build_echo_policy
-    monkeypatch.setattr(
-        dlog, "build_echo_policy",
-        lambda flags, schemas=None: real_build_policy(flags, schemas, repeatable_tool_names=("read_file",)),
-    )
+def _assert_dedup_modes(runtime: AgyRuntime, agy_path: Path, tc1: str) -> None:
     store = get_default_flag_store()
     tail = f"[assistant]\nok\n<tool_call>{tc1}</tool_call>\n\n[tool result tc-1]\ndone\n\n[user]\nnext"
-    for mode, want_resume, want_reason, want_cand, want_dropped in (
-        ("off", False, "echo_mismatch", False, 0),
-        ("shadow", False, "echo_mismatch", True, 1),
-        ("active", True, "resumed", True, 1),
+    for case, mode, names, expected in (
+        ("off", "off", ["read_file"], (False, "echo_mismatch", False, 0)),
+        ("shadow", "shadow", ["read_file"], (False, "echo_mismatch", True, 1)),
+        ("active", "active", ["read_file"], (True, "resumed", True, 1)),
+        ("missing", "active", None, (False, "echo_mismatch", False, 0)),
+        ("empty", "active", [], (False, "echo_mismatch", False, 0)),
     ):
-        _write_resume_config(agy_path, dedup=mode, exact="active")
+        _write_resume_config(agy_path, dedup=mode, exact="active", repeatable_tool_names=names)
         _ = store.refresh()
-        attempt = _seed_and_run_resume(runtime, _ResumeIdentity(f"dedup-{mode}"), dup=True, tail=tail)
-        assert (attempt.is_resume, attempt._reason, attempt._meta.dedup_candidate, attempt._meta.dropped) == (
-            want_resume, want_reason, want_cand, want_dropped,
-        )
+        attempt = _seed_and_run_resume(runtime, _ResumeIdentity(f"dedup-{case}"), dup=True, tail=tail)
+        outcome = (attempt.is_resume, attempt._reason, attempt._meta.dedup_candidate, attempt._meta.dropped)
+        assert outcome == expected, case
 
 
 def test_default_agy_runtime_wires_flag_store_and_refreshes_modes(
@@ -279,7 +276,7 @@ def test_default_agy_runtime_wires_flag_store_and_refreshes_modes(
         assert runtime._resume._owns_flag_store is False
         tc1 = json.dumps({"id": "tc-1", "name": "read_file", "arguments": {"path": "a.py"}})
         _assert_exact_modes(runtime, agy_path, tc1)
-        _assert_dedup_modes(runtime, agy_path, tc1, monkeypatch)
+        _assert_dedup_modes(runtime, agy_path, tc1)
         runtime.shutdown()
         assert store._thread is not None and store._thread.is_alive()
     finally:
