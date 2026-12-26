@@ -12,7 +12,6 @@ import subprocess
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -20,18 +19,19 @@ from threading import Lock
 from typing import TypedDict, Unpack, cast
 
 # fmt: off
-from adapters.agy_cid_binding import AgyCidBinder, BindRequest, CidProvenance, resolve_conversations_dir
+from adapters.agy_cid_binding import AgyCidBinder
 from adapters.agy_config import AgyConfigResolver, AgyConfigSnapshot
 from adapters.agy_image_names import staged_image_name as _staged_image_name
-from adapters.agy_reasoning_runner import AgyReasoningRunner, RunnerConfig, evaluate_sqlite_reasoning_policy
-from adapters.agy_sqlite_ro import SqliteReadStatus, read_sqlite_max_idx
+from adapters.agy_reasoning_runner import RunnerConfig, evaluate_sqlite_reasoning_policy
+from adapters.agy_turn_delivery import (
+    _Delivery, _eligible_dir, _read_anchor as _read_anchor, TurnRunner as AgyReasoningRunner, turn_resources,
+)
 from adapters.agy_state import AgyAdapterState
 from adapters.agy_turn_resume import AgyLaunch, AgyTurnResume, ResumeAttempt, ResumeRequest
-from adapters.agy_turn_stream import AgyTurnStream as _TurnStream, TurnStreamOptions
+from adapters.agy_turn_stream import AgyTurnStream as _TurnStream
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from core.agy_clean_home import apply_agy_zero_canon_argv, prepare_agy_turn_isolation
 from core.agy_egress_env import apply_agy_egress_env
-from core.agy_reasoning_fsm import FsmConfig
 from core.backend_adapter import BackendProtocolError, BackendUnavailable, StreamSink, TurnContext, TurnResult
 from core.context_overflow_wire import build_context_overflow_request_error
 from core.lossless_chunker import ChunkLimitExceededError
@@ -59,92 +59,6 @@ class _Overrides(TypedDict, total=False):
     resume: AgyTurnResume | None
 
 
-# fmt: off
-def _read_anchor(cid: str, directory: Path | None) -> int | None:
-    if not directory or not cid:
-        return None
-    res = read_sqlite_max_idx(directory / f"{cid}.db", conv_dir=directory)
-    return res.max_idx + 1 if res.status is SqliteReadStatus.OK and res.max_idx is not None else None
-
-def _eligible_dir(ctx: TurnContext, launch: AgyLaunch) -> Path | None:
-    iso, path = launch.iso, getattr(launch.snap, "dynamic_config_path", None)
-    if not path or iso.is_zero_canon or getattr(ctx, "conversation_ephemeral", True):
-        return None
-    policy = evaluate_sqlite_reasoning_policy(config_path=path)
-    return resolve_conversations_dir(iso.env, is_zero_canon=iso.is_zero_canon) if policy.enabled else None
-
-class _Delivery:
-    """Общее окно активности stdout и SQLite одной попытки."""
-
-    def __init__(self, attempt: ResumeAttempt, snap: AgyConfigSnapshot, writer: StreamSink | None,
-                 directory: Path | None) -> None:
-        self.attempt, self.snap, self.directory = attempt, snap, directory
-        self.driver = AgyStreamJsonDriver(snap.resident)
-        self.lock, self.deadline = Lock(), float("-inf")
-        self.runner: AgyReasoningRunner | None = None
-        self.cid, self.existing = "", frozenset[str]()
-        self.post_ack_done = False
-        self.source = CidProvenance.PRE_SPAWN_RESUME if attempt.is_resume else CidProvenance.NATIVE_CONTROL_FRAME
-        self.policy = partial(evaluate_sqlite_reasoning_policy, config_path=getattr(snap, "dynamic_config_path", None))
-        options = TurnStreamOptions(sqlite_lane=directory is not None, mark_emitted=attempt.mark_emitted,
-                                    extend_deadline=self.extend, policy_eval=self.policy)
-        self.stream = _TurnStream(attempt.ctx, writer, options=options)
-
-    def extend(self, deadline: float) -> None:
-        with self.lock:
-            self.deadline = max(self.deadline, deadline)
-
-    def prepare(self, binder: AgyCidBinder, clock: Callable[[], float], plan: TurnFramePlan, resume: AgyTurnResume) -> None:
-        assert self.directory is not None
-        fsm = FsmConfig(idle_timeout_s=self.snap.ext_idle_timeout_s, safety_cap_deadline_s=clock() + self.snap.ext_max_timeout_s)
-        self.runner = AgyReasoningRunner(RunnerConfig(fsm_config=fsm), self.stream.handle_runner_effects,
-                                         binder, self.policy, clock)
-        if self.attempt.is_resume:
-            cid = self.attempt.ctx.conversation_id
-            if self.attempt.anchor_idx is None and getattr(resume, "_anchor_provider", None) is None:
-                self.attempt.anchor_idx = _read_anchor(cid, self.directory)
-            self.bind(cid, self.attempt.anchor_idx, plan.synthetic_count)
-        else:
-            try:
-                self.existing = frozenset(n[:-3] for n in os.listdir(self.directory) if n.endswith(".db"))
-            except OSError as exc:
-                if not isinstance(exc, FileNotFoundError):
-                    self.runner.cancel("namespace_unreadable")
-
-    def bind(self, cid: str, anchor: int | None, synthetic: int) -> None:
-        if not self.runner or not cid or anchor is None or anchor < 0:
-            return
-        resumed = self.attempt.is_resume
-        request = BindRequest(uuid.uuid4().hex, cid, self.source, self.directory, watermark=anchor,
-                              is_resumed=resumed, preexisting_db_exists=cid in self.existing)
-        if self.runner.arm(request):
-            self.cid = cid
-            self.stream.attach_runner(self.runner)
-            if synthetic and not self.post_ack_done:
-                self.runner.begin_ack()
-            elif not resumed or self.post_ack_done:
-                self.runner.start()
-
-    def post_ack(self) -> None:
-        self.post_ack_done = True
-        if not self.runner or not self.cid:
-            return
-        anchor = _read_anchor(self.cid, self.directory) if self.policy().enabled else None
-        if anchor is None:
-            return self.runner.cancel("ack_anchor_failed")
-        self.attempt.note_post_ack_anchor(anchor)
-        self.runner.complete_ack(1, anchor)
-
-    def guarded(self, lines: Iterator[str], synthetic: int) -> Iterator[str]:
-        extract = getattr(self.driver, "extract_control_cid", None)
-        cold = self.runner is not None and not self.attempt.is_resume
-        for line in self.attempt.guard.wrap(lines):
-            if cold and extract and (cid := extract(line)):
-                self.bind(cid, 0, synthetic)
-                cold = False
-            yield line
-
-# fmt: on
 class AgyRuntime:
     """Владеет только процессами и ресурсами собственного namespace."""
 
@@ -156,10 +70,9 @@ class AgyRuntime:
         self.launcher_path, self.has_injected_spawn = launcher_path or "agy", spawn_fn is not None
         self._spawn_fn = spawn_fn or subprocess.Popen
         self._clock = overrides.get("clock") or time.monotonic
-        self._directory = ContextVar[Path | None]("agy_conversations", default=None)
         self._cid_binder, self._metrics_lock = AgyCidBinder(), Lock()
         self._sqlite_breaker_open, self._sqlite_drain_deadline_count = False, 0
-        self._resume = overrides.get("resume") or AgyTurnResume(anchor_provider=lambda cid: _read_anchor(cid, self._directory.get()))
+        self._resume = overrides.get("resume") or AgyTurnResume()
         self._boot = time.time(), self._clock()
 
     @property
@@ -193,7 +106,9 @@ class AgyRuntime:
         return self._stage_images(ctx, turn_id, self._config_resolver.snapshot())
 
     # fmt: on
-    def _stage_images(self, ctx: TurnContext, turn_id: str, snap: AgyConfigSnapshot) -> Path | None:  # fmt: skip
+    def _stage_images(
+        self, ctx: TurnContext, turn_id: str, snap: AgyConfigSnapshot
+    ) -> Path | None:
         """Создаёт приватный staging без доверия именам файлов клиента."""
         if not ctx.images or not snap.image_fallback_enabled:
             return None
@@ -241,12 +156,12 @@ class AgyRuntime:
             base_env = self.prepare_child_env(os.environ, ctx.fwd_env)
             zc_on = bool(getattr(snap, "zero_canon_enabled", False))
             isolation = prepare_agy_turn_isolation(ctx, base_env, zc_on, source_env=os.environ)
-            with isolation as iso, contextlib.ExitStack() as scope:
+            with turn_resources() as (home, late):
+                iso = home.enter_context(isolation)
                 cwd = iso.cwd if iso.is_zero_canon else (str(img_dir) if img_dir else ctx.cwd or None)
                 launch = AgyLaunch(snap, plan, iso, cwd)
-                scope.callback(self._directory.reset, self._directory.set(_eligible_dir(ctx, launch)))
                 request = ResumeRequest(ctx, prompt, str(cwd or ""), iso.is_zero_canon)
-                result = self._resume.run(request, lambda attempt: self._run_attempt(attempt, launch, sse_writer))
+                result = self._resume.run(request, lambda attempt: self._run_attempt(attempt, launch, sse_writer, late))
                 return replace(result, zero_canon_clean_home=iso.zero_canon_clean_home)
         except OSError as exc:
             raise BackendUnavailable("agy_spawn_or_io_failed") from exc
@@ -254,38 +169,60 @@ class AgyRuntime:
             self.cleanup_staged_images(img_dir)
             self._state.admission.release_turn(turn_id)
 
-    def _run_attempt(self, attempt: ResumeAttempt, launch: AgyLaunch, sse_writer: StreamSink | None) -> TurnResult:
-        ctx, snap, p = attempt.ctx, launch.snap, subprocess.PIPE
+    def _run_attempt(self, attempt: ResumeAttempt, launch: AgyLaunch, sse_writer: StreamSink | None,
+                     late: list[AgyReasoningRunner]) -> TurnResult:
+        ctx, snap = attempt.ctx, launch.snap
         plan = self._build_delivery_plan(attempt.prompt, ctx, snap) if attempt.is_resume else launch.plan
-        directory = self._directory.get()
-        delivery = _Delivery(attempt, snap, sse_writer, directory) if directory else None
+        directory = _eligible_dir(ctx, launch)
+        create = partial(_Delivery, attempt, snap, sse_writer, directory, AgyStreamJsonDriver(snap.resident))
         with contextlib.ExitStack() as cleanup:
+            delivery = create() if directory else None
+            if delivery:
+                runner = self.prepare(delivery)
+                cleanup.callback(self._join, runner, late)
+                if attempt.is_resume:
+                    delivery.bind(ctx.conversation_id, attempt.anchor_idx, plan.synthetic_count)
+            process = self._resume.run_spawn(
+                lambda: self._spawn(ctx, launch, delivery),
+                self._state.supervisor_lossless.supervisor_pgids.add, is_replay=attempt._is_replay)
+            cleanup.callback(self._release_process, process, snap)
+            delivery = delivery or create()
             try:
-                if delivery:
-                    delivery.prepare(self._cid_binder, self._clock, plan, self._resume)
-                process = self._resume.run_spawn(lambda: self._spawn_fn(
-                    apply_agy_zero_canon_argv(self.build_command(ctx, snap), launch.iso.extra_cli_flags), stdin=p, stdout=p,
-                    stderr=subprocess.DEVNULL, start_new_session=True,
-                    env=apply_agy_egress_env(launch.iso.env, source_env=os.environ), cwd=launch.cwd),
-                    self._state.supervisor_lossless.supervisor_pgids.add, is_replay=attempt._is_replay)
-                cleanup.callback(self._release_process, process, snap)
-                delivery = delivery or _Delivery(attempt, snap, sse_writer, None)
                 return attempt.settle(process, self._deliver_framed(process, delivery, plan))
             except BaseException:
-                if delivery:
-                    delivery.stream.cancel_hard("attempt_failed")
+                delivery.stream.cancel_hard("attempt_failed")
                 raise
-            finally:
-                if delivery and delivery.runner:
-                    self._join(delivery.runner)
 
-    def _join(self, runner: AgyReasoningRunner) -> None:
-        while not runner.stop_and_drain(allow_final_drain=False):
-            runner.cancel("join_timeout")
+    def _spawn(self, ctx: TurnContext, launch: AgyLaunch, delivery: _Delivery | None) -> subprocess.Popen[bytes]:
+        command = apply_agy_zero_canon_argv(self.build_command(ctx, launch.snap), launch.iso.extra_cli_flags)
+        env = apply_agy_egress_env(launch.iso.env, source_env=os.environ)
+        if delivery:
+            delivery.spawn_wall_ns = time.time_ns()
+        return self._spawn_fn(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, start_new_session=True, env=env, cwd=launch.cwd)
+
+    def prepare(self, delivery: _Delivery) -> AgyReasoningRunner:
+        delivery.begin(self._clock)
+        delivery.runner = AgyReasoningRunner(
+            RunnerConfig(fsm_config=delivery.fsm_config()), delivery.stream.handle_runner_effects,
+            self._cid_binder, delivery.policy, self._clock)
+        return delivery.runner
+
+    def _join(self, runner: AgyReasoningRunner, late: list[AgyReasoningRunner]) -> None:
+        runner.join(late)
         metrics = runner.metrics()
         with self._metrics_lock:
             self._sqlite_breaker_open = metrics.breaker_state == "open"
-            self._sqlite_drain_deadline_count += metrics.drain_deadline_hits
+            self._sqlite_drain_deadline_count += max(metrics.drain_deadline_hits, int(runner.timed_out))
+
+    def guarded(self, delivery: _Delivery, lines: Iterator[str], synthetic: int) -> Iterator[str]:
+        extract = getattr(delivery.driver, "extract_control_cid", None)
+        cold = delivery.runner is not None and not delivery.attempt.is_resume
+        for line in delivery.attempt.guard.wrap(lines):
+            if cold and extract and (cid := extract(line)):
+                delivery.bind(cid, 0, synthetic)
+                cold = False
+            yield line
 
     def _build_delivery_plan(self, prompt: str, ctx: TurnContext, snap: AgyConfigSnapshot) -> TurnFramePlan:
         """Строит план кадров ДО спавна: переполнение даёт 413 без лишнего процесса."""
@@ -298,8 +235,7 @@ class AgyRuntime:
                 detail=f"resident prompt exceeds lossless max_chunks ({exc.max_chunks}) capacity",
                 prompt_raw=prompt.encode("utf-8"), reason="lossless_max_chunks_exceeded") from exc
 
-    # fmt: on
-    def _deliver_framed(self, process: subprocess.Popen[bytes], delivery: _Delivery, plan: TurnFramePlan) -> TurnResult:  # fmt: skip
+    def _deliver_framed(self, process: subprocess.Popen[bytes], delivery: _Delivery, plan: TurnFramePlan) -> TurnResult:
         """Пишет кадры по одному, дожидаясь ACK каждого synthetic-кадра.
 
         Interleaved-доставка исключает pipe-дедлок: следующий кадр не пишется, пока не прочитано
@@ -307,7 +243,7 @@ class AgyRuntime:
         if process.stdin is None:
             raise BackendProtocolError("agy_missing_stdin")
         gate = SyntheticAckGate(plan.synthetic_count)
-        lines = delivery.guarded(self._lines(process, delivery), plan.synthetic_count)
+        lines = self.guarded(delivery, self._lines(process, delivery), plan.synthetic_count)
         for index, frame in enumerate(plan.frames):
             if index and index == plan.synthetic_count:
                 delivery.post_ack()
@@ -320,7 +256,7 @@ class AgyRuntime:
             delivery.runner.start()
         return self._consume(delivery, gate, lines)
 
-    def _await_ack(self, lines: Iterator[str], gate: SyntheticAckGate, driver: AgyStreamJsonDriver) -> SyntheticAckGate:  # fmt: skip
+    def _await_ack(self, lines: Iterator[str], gate: SyntheticAckGate, driver: AgyStreamJsonDriver) -> SyntheticAckGate:
         """Поглощает события фазы ACK до подтверждения одного synthetic-кадра.
 
         EOF или ошибка до ACK — протокольный отказ хода (fail-closed): финальный
@@ -336,21 +272,22 @@ class AgyRuntime:
             raise BackendProtocolError("agy_ack_phase_unexpected_event")
         raise BackendProtocolError("agy_ack_phase_eof")
 
-    def _lines(self, process: subprocess.Popen[bytes], delivery: _Delivery) -> Iterator[str]:  # fmt: skip
+    # fmt: on
+    def _lines(
+        self, process: subprocess.Popen[bytes], delivery: _Delivery
+    ) -> Iterator[str]:
         """Читает NDJSON со скользящим окном полезной активности."""
         if process.stdout is None:
             raise BackendProtocolError("agy_missing_stdout")
-        start, snap = self._clock(), delivery.snap
-        safety, buffer = start + snap.ext_max_timeout_s, b""
-        delivery.extend(start + snap.first_token_timeout_s)
+        delivery.begin(self._clock)
+        buffer = b""
         size = max(1, int(os.getenv("AGY_STREAM_READ_BYTES", io.DEFAULT_BUFFER_SIZE)))
         while True:
-            with delivery.lock:
-                remaining = min(delivery.deadline, safety) - self._clock()
-            if remaining <= 0:
-                raise BackendProtocolError("agy_stream_timeout")
-            if not select.select([process.stdout], [], [], remaining)[0]:
+            if not select.select([process.stdout], [], [], delivery.wait_timeout())[0]:
                 continue  # SQLite мог продлить окно во время select.
+            # A disconnect or the first SQLite delta can change the wait mid-select.
+            if delivery.runner:
+                delivery.wait_timeout()
             data = os.read(process.stdout.fileno(), size)
             if not data:
                 yield from filter(str.strip, (buffer.decode("utf-8"),))
@@ -363,7 +300,8 @@ class AgyRuntime:
                     delivery.extend(self._clock() + delivery.snap.ext_idle_timeout_s)
                 yield text
 
-    def _consume(self, target: _Delivery | tuple[TurnContext, StreamSink | None], *rest: object) -> TurnResult:  # fmt: skip
+    # fmt: off
+    def _consume(self, target: _Delivery | tuple[TurnContext, StreamSink | None], *rest: object) -> TurnResult:
         """Принимает финальный ответ только после всех ACK. EOF до терминала — отказ.
 
         Аргументы: (delivery, gate, lines) или ((ctx, writer), snap, gate, lines, driver).
@@ -372,7 +310,7 @@ class AgyRuntime:
             gate, lines = cast("tuple[SyntheticAckGate, Iterator[str]]", rest)
             stream, snap, driver = target.stream, target.snap, target.driver
         else:
-            snap, gate, lines, driver = cast("tuple[AgyConfigSnapshot, SyntheticAckGate, Iterator[str], AgyStreamJsonDriver]", rest)  # fmt: skip
+            snap, gate, lines, driver = cast("tuple[AgyConfigSnapshot, SyntheticAckGate, Iterator[str], AgyStreamJsonDriver]", rest)
             stream = _TurnStream(*target)
         if gate.pending_acks > 0:
             raise BackendProtocolError("agy_ack_gate_not_exhausted")
@@ -381,11 +319,11 @@ class AgyRuntime:
         except LiveParserError as exc:
             # strict_live отклонил битый вызов инструмента: сырой текст клиенту не уходит.
             stream.cancel_hard("live_invalidated")
-            return TurnResult(state="live_invalidated", rc=1, err=str(exc)[:500], events=(), usage=stream.usage)  # fmt: skip
+            return TurnResult(state="live_invalidated", rc=1, err=str(exc)[:500], events=(), usage=stream.usage)
 
-    def _pump(self, stream: _TurnStream, snap: AgyConfigSnapshot, lines: Iterator[str], driver: AgyStreamJsonDriver) -> TurnResult:  # fmt: skip
+    def _pump(self, stream: _TurnStream, snap: AgyConfigSnapshot, lines: Iterator[str], driver: AgyStreamJsonDriver) -> TurnResult:
         """Читает кадры до терминала или отсечки по лимиту вызовов."""
-        reconciler = TerminalTextReconciler(enabled=should_reconcile_protocol(self._driver_protocol(driver)))  # fmt: skip
+        reconciler = TerminalTextReconciler(enabled=should_reconcile_protocol(self._driver_protocol(driver)))
         cap, calls = snap.max_tool_calls if snap.tool_call_cap_cutoff_enabled else 0, 0
         for decoded in filter(None, map(driver.decode_line, lines)):
             chunk = reconciler.apply(decoded)
@@ -404,12 +342,15 @@ class AgyRuntime:
                 return stream.result()
         raise BackendProtocolError("agy_missing_terminal")
 
+    # fmt: on
     @staticmethod
     def _driver_protocol(driver: AgyStreamJsonDriver) -> str | None:
         """Протокол драйвера для allowlist терминальной реконсиляции (паритет с resident-лейном)."""
         proto = getattr(driver, "protocol", None)
         if not isinstance(proto, str):
-            proto = getattr(getattr(driver, "capabilities", None), "protocol_name", None)  # fmt: skip
+            proto = getattr(
+                getattr(driver, "capabilities", None), "protocol_name", None
+            )
         return proto if isinstance(proto, str) else None
 
     @staticmethod
@@ -418,7 +359,9 @@ class AgyRuntime:
         with contextlib.suppress(OSError):
             os.killpg(pgid, sig)
 
-    def _release_process(self, process: subprocess.Popen[bytes], snap: AgyConfigSnapshot) -> None:  # fmt: skip
+    def _release_process(
+        self, process: subprocess.Popen[bytes], snap: AgyConfigSnapshot
+    ) -> None:
         """Завершает процесс, закрывает каналы и освобождает регистрацию."""
         try:
             self._terminate_group(process.pid)
@@ -447,7 +390,8 @@ class AgyRuntime:
         """Возвращает golden-снимок `:9887` из кэша состояния и политики без I/O БД."""
         if draining:
             return {"ok": False, "draining": True, "active": self.active_count()}
-        active, st, snap = self.active_count(), self.state, self.config_resolver.snapshot()  # fmt: skip
+        active, st = self.active_count(), self.state
+        snap = self.config_resolver.snapshot()
         path = getattr(snap, "dynamic_config_path", None)
         enabled = path and evaluate_sqlite_reasoning_policy(config_path=path).enabled
         with self._metrics_lock:

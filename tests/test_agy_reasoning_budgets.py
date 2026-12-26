@@ -236,7 +236,12 @@ def test_tick_is_bounded_by_rows_and_bytes(tmp_path: Path, policy: Policy) -> No
     texts = [chr(ord("a") + i) * 20000 for i in range(20)]
     db = _wal(directory, "cid", *texts)
     try:
-        assert len(ro.read_sqlite_snapshot(directory / "cid.db").rows) == 16
+        path = directory / "cid.db"
+        snapshot = ro.read_sqlite_snapshot(path)
+        assert len(snapshot.rows) == 13 and snapshot.reason == "budget_deferred"
+        tail = ro.read_sqlite_snapshot(path, watermark=13)
+        assert snapshot.status is tail.status is ro.SqliteReadStatus.OK and not tail.reason
+        assert [(row.idx, row.text) for row in (*snapshot.rows, *tail.rows)] == list(enumerate(texts))
         turn = Turn(directory, "cid", policy).arm()
         _ = turn.runner.poll_once()
         first = turn.runner.metrics()
