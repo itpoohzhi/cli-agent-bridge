@@ -15,8 +15,7 @@ from core.bridge_env_schema import BridgeEnvError, validate_quarantine_v2_bindin
 
 B10_CODE: Final[str] = "QUARANTINE_V2_FILE_WRITER_FORBIDDEN"
 MAX_DYNAMIC_CONFIG_BYTES: Final[int] = 65536
-_TRUE = frozenset({"1", "true", "yes", "on"})
-_FALSE = frozenset({"0", "false", "no", "off"})
+_TRUE, _FALSE = frozenset({"1", "true", "yes", "on"}), frozenset({"0", "false", "no", "off"})
 _SQ_ENABLED_ENV_KEYS = ("BRIDGE_SLIDING_QUARANTINE_ENABLED", "BRIDGE_SQ_ENABLED")
 _SQ_ENABLED_JSON_KEYS = (*_SQ_ENABLED_ENV_KEYS, "enabled")
 _SQ_STORE_TOP_KEYS = frozenset({"mirror_boot_id", "mirror_epoch", "_sq_overlays"})
@@ -52,12 +51,14 @@ class GateDecision:
 
 class SqStoreBoundError(RuntimeError):
     def __init__(self, reason: str, layer: GateLayer) -> None:
+        """Сохраняет код, причину и слой отказа."""
         super().__init__(f"{B10_CODE}: {reason} (layer={layer.value})")
         self.code: str = B10_CODE
         self.reason: str = reason
         self.layer: GateLayer = layer
 
 def _read_json_object(path: Path, limit: int | None) -> dict[str, object] | None:
+    """Читает JSON-объект одним неблокирующим open: нет файла — {}, любой сбой — None."""
     try:
         with open(path, "rb", opener=lambda name, _: os.open(name, _OPEN_FLAGS)) as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
@@ -79,15 +80,15 @@ def read_dynamic_switch(env: Mapping[str, str]) -> SqSwitch:
     data = _read_json_object(dynamic_config_path(env), MAX_DYNAMIC_CONFIG_BYTES)
     if data is None:
         return SqSwitch.UNREADABLE
-    for key in _SQ_ENABLED_JSON_KEYS:
-        if key in data:
-            val = data[key]
-            return (SqSwitch.ON if val else SqSwitch.OFF) if isinstance(val, bool) else SqSwitch.UNREADABLE
-    nested = data.get("sliding_quarantine", {})
-    val = cast("dict[str, object]", nested).get("enabled", False) if isinstance(nested, dict) else None
-    return (SqSwitch.ON if val else SqSwitch.OFF) if isinstance(val, bool) else SqSwitch.UNREADABLE
+    found = [data[key] for key in _SQ_ENABLED_JSON_KEYS if key in data]
+    if not found:
+        nested = data.get("sliding_quarantine", {})
+        section = cast("dict[str, object]", nested) if isinstance(nested, dict) else None
+        found = [None if section is None else section.get("enabled", False)]
+    return (SqSwitch.ON if found[0] else SqSwitch.OFF) if isinstance(found[0], bool) else SqSwitch.UNREADABLE
 
 def _env_sq_switch(env: Mapping[str, str]) -> SqSwitch:
+    """Определяет флаг SQ по env: решает первый присутствующий ключ."""
     for key in _SQ_ENABLED_ENV_KEYS:
         if key in env:
             value = env[key].strip().lower()
@@ -102,8 +103,7 @@ def evaluate_prelock_gate(env: Mapping[str, str], switch: SqSwitch) -> GateDecis
         return GateDecision(False, B10_CODE, "env_binding", GateLayer.ENV)
     for state, layer in ((_env_sq_switch(env), GateLayer.ENV), (switch, GateLayer.DYNAMIC_CONFIG)):
         if state is not SqSwitch.OFF:
-            reason = "sq_switch" if state is SqSwitch.ON else "config_unreadable"
-            return GateDecision(False, B10_CODE, reason, layer)
+            return GateDecision(False, B10_CODE, "sq_switch" if state is SqSwitch.ON else "config_unreadable", layer)
     return GateDecision(True, "", "", GateLayer.NONE)
 
 def refuse_bound_process(env: Mapping[str, str]) -> None:
@@ -114,10 +114,13 @@ def refuse_bound_process(env: Mapping[str, str]) -> None:
 
 def has_bundle_sibling(path: Path, env: Mapping[str, str] | None = None) -> tuple[bool, bool]:
     """Возвращает (is_bound, is_error) по соседнему health.v2.json; только lstat, без open."""
-    del env
     real = Path(os.path.realpath(path))
     if real.name != "cooldowns.v2.json":
         return False, False
+    if env and (cp := env.get("BRIDGE_SQ_CHECKPOINT_PATH")):
+        cp_real = Path(os.path.realpath(cp))
+        if cp_real.name == "health.v2.json" and cp_real.parent == real.parent:
+            return True, False
     try:
         os.lstat(real.parent / "health.v2.json")
     except OSError as exc:
@@ -165,5 +168,4 @@ def refuse_bound_cache(cache: object, env: Mapping[str, str]) -> None:
     """Бросает SqStoreBoundError, если кэш привязан к SQ или привязка неизвестна."""
     binding = inspect_cache_sq_binding(cache, env)
     if binding is not CacheBinding.UNBOUND:
-        reason = "cache_bound_to_sq" if binding is CacheBinding.BOUND else "cache_binding_unknown"
-        raise SqStoreBoundError(reason, GateLayer.CACHE_BINDING)
+        raise SqStoreBoundError("cache_bound_to_sq" if binding is CacheBinding.BOUND else "cache_binding_unknown", GateLayer.CACHE_BINDING)
