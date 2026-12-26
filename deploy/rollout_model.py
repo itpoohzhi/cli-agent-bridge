@@ -15,9 +15,14 @@ _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from adapters.bridge_env_io import load_effective_bridge_config  # noqa: E402
+from adapters.bridge_env_io import (  # noqa: E402
+    BridgeEnvIOError,
+    load_effective_bridge_config,
+    read_secure_common_env_bytes,
+)
 from core.bridge_config_domain import EffectiveBridgeConfig  # noqa: E402
 from core.bridge_env_schema import BridgeEnvError, BridgeProfileName  # noqa: E402
+from core.env_hot_reload import parse_env_text, resolve_env_file_path  # noqa: E402
 
 
 class RolloutError(RuntimeError):
@@ -81,12 +86,58 @@ def validate_finite_float(value: object, name: str, *, allow_zero: bool) -> floa
     return number
 
 
+def _validate_header_token(value: str) -> tuple[str | None, str | None]:
+    if any(ch in value for ch in ("\r", "\n", "\x00")):
+        return None, "invalid_token_control_char"
+    if not value.strip():
+        return None, None
+    return value, None
+
+
+def _extract_token_or_reason(
+    source: Mapping[str, str],
+    token_envs: tuple[str, ...],
+) -> tuple[str | None, str | None]:
+    for name in token_envs:
+        if name not in source:
+            continue
+        raw = source[name]
+        if not isinstance(raw, str):
+            continue
+        token, reason = _validate_header_token(raw)
+        if token is not None or reason is not None:
+            return token, reason
+    return None, None
+
+
+def _resolve_dotenv_token(token_envs: tuple[str, ...]) -> tuple[str | None, str | None]:
+    try:
+        path = resolve_env_file_path()
+        raw_bytes, _, _ = read_secure_common_env_bytes(path)
+        text = raw_bytes.decode("utf-8")
+        parsed = parse_env_text(text)
+    except BridgeEnvIOError as exc:
+        if exc.code == "FILE_NOT_FOUND":
+            return None, None
+        return None, f"bridge_env_io_error:{exc.code}"
+    except UnicodeDecodeError:
+        return None, "invalid_utf8"
+    return _extract_token_or_reason(parsed, token_envs)
+
+
 def auth_token(profile: ServiceProfile = HUB_PROFILE, environ: Mapping[str, str] | None = None) -> str:
-    source = os.environ if environ is None else environ
-    token = next((source[name] for name in profile.token_envs if source.get(name)), "")
-    if not token:
-        raise RolloutError(" or ".join(profile.token_envs) + " is required")
-    return token
+    if environ is not None:
+        token, reason = _extract_token_or_reason(environ, profile.token_envs)
+    else:
+        token, reason = _extract_token_or_reason(os.environ, profile.token_envs)
+        if token is None and reason is None:
+            token, reason = _resolve_dotenv_token(profile.token_envs)
+    if token is not None:
+        return token
+    msg = " or ".join(profile.token_envs) + " is required"
+    if reason is not None:
+        raise RolloutError(f"{msg} ({reason})")
+    raise RolloutError(msg)
 
 
 def _resolved(raw: str | None) -> Path:
