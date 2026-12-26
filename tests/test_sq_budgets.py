@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import errno
 import fcntl
 import io
 import json
@@ -16,23 +17,27 @@ import time
 from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
-from threading import Barrier, Event, current_thread
+from threading import Barrier, Event, Thread, current_thread
 from types import SimpleNamespace
 from typing import ParamSpec, TypeVar
+from unittest.mock import patch
 
 import pytest
 
-from core import sq_config_adapter, sq_file_lock
-from core.sq_bundle_store import BundleState, HealthBundleStore
+from core import sq_cache_lock, sq_config_adapter, sq_file_lock, sq_storage_worker
+from core.sq_bundle_store import BundleState, CommitStatus, HealthBundleStore
 from core.sq_cache_lock import CacheLockError, LockedCacheMirror
 from core.sq_cache_projection import CacheProjectionDelta
 from core.sq_checkpoint import CheckpointEntry, CheckpointEnvelope
 from core.sq_composition import SlidingQuarantineRuntime
+from core.sq_legacy_quota import QuotaCircuitBreakerCache
 from core.sq_mirror_fsm import Records, stamp_record
 from core.sq_storage_worker import BundleWriter, StorageWorker
 from core.sq_types import ConfigSnapshot, HealthState, PairKey
 from tests.sq_test_support import FakeClock, SqPaths, sq_isolation as sq_isolation
+from tests.sq_test_support import Stoppable, sq_runtimes as sq_runtimes
 
 NOW = 1_800_000_000.0
 BAN_UNTIL = NOW + 1200
@@ -277,3 +282,68 @@ def test_hot_path_decide_route_has_no_file_io(
     p95_sweep = _p95([sample for _, sweeps in results for sample in sweeps])
     assert p95_route <= 0.002, f"p95 decide_route={p95_route * 1000:.3f} ms"
     assert p95_sweep <= 0.025, f"p95 53-model sweep={p95_sweep * 1000:.3f} ms"
+
+
+def test_storage_stop_joins_started_worker(monkeypatch: pytest.MonkeyPatch, sq_isolation: SqPaths) -> None:
+    joined: list[Thread] = []
+
+    class ObservedThread(Thread):
+        def join(self, timeout: float | None = None) -> None:
+            super().join(timeout)
+            joined.append(self)
+
+    monkeypatch.setattr(sq_storage_worker, "Thread", ObservedThread)
+    assert StorageWorker[int](lambda _: True).stop(0) and not joined
+    worker = StorageWorker[int](lambda _: True)
+    worker.start()
+    assert worker.stop(5)
+    thread, = joined
+    assert thread.name == "sq-storage-worker" and not thread.is_alive()
+
+
+def test_bundle_new_epoch_accepts_new_boot_and_zero_seq(tmp_path: Path) -> None:
+    store = HealthBundleStore(tmp_path / "health.v2.json")
+    old = BundleState("hub", "blue", 7, "old", 9, CheckpointEnvelope("old", 7, NOW, ()), {}, {}, 6)
+    new = replace(old, epoch=8, boot_id="new", seq=0, checkpoint=CheckpointEnvelope("new", 8, NOW, ()))
+    assert store.save_atomic(old) is CommitStatus.COMMITTED
+    assert store.save_atomic(new) is CommitStatus.COMMITTED
+    assert HealthBundleStore(store.path).load(NOW) == store.sealed(new)
+
+
+def test_quota_unchanged_signature_skips_file_reads(monkeypatch: pytest.MonkeyPatch, sq_isolation: SqPaths) -> None:
+    path = sq_isolation.quota_cache
+    path.write_text(json.dumps({"limited": {"expires_at": BAN_UNTIL, "reason": "429_quota"}}))
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    with patch.object(sq_cache_lock, "open_regular", wraps=sq_cache_lock.open_regular) as opened:
+        quota = QuotaCircuitBreakerCache(path)
+        opened.assert_called_once_with(path, os.O_RDONLY)
+        opened.reset_mock()
+        assert quota.is_blocked("limited") and quota.read_active(NOW)["limited"]["expires_at"] == BAN_UNTIL
+        opened.assert_not_called()
+
+
+def test_cache_replace_failure_removes_staged_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = tmp_path / "cache.json"
+    cache.write_text("{}")
+    mirror = LockedCacheMirror(cache)
+
+    def refuse_replace(source: Path, destination: Path) -> None:
+        assert source.parent == tmp_path and source != cache and source.is_file() and destination == cache
+        raise OSError(errno.EIO, "injected cache replace failure")
+
+    monkeypatch.setattr(os, "replace", refuse_replace)
+    delta = CacheProjectionDelta("banned@route", "set", BAN_UNTIL, "boot", 7, 1)
+    with pytest.raises(OSError, match="injected cache replace failure"):
+        _ = mirror.apply_deltas((delta,), NOW)
+    assert cache.read_text() == "{}" and set(tmp_path.iterdir()) == {cache, mirror.lock_path}
+
+
+def test_lifecycle_repeated_start_keeps_drain_event(sq_isolation: SqPaths, sq_runtimes: list[Stoppable]) -> None:
+    runtime = SlidingQuarantineRuntime(cache_path=sq_isolation.quota_cache, checkpoint_path=sq_isolation.checkpoint)
+    sq_runtimes.append(runtime)
+    drain = Event()
+    runtime.lifecycle.start(NOW, drain_event=drain)
+    runtime.lifecycle.start(NOW, drain_event=None)
+    assert runtime.lifecycle.drain_event is drain
+    drain.set()
+    assert runtime.lifecycle.cancelled()
