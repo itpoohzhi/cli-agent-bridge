@@ -44,7 +44,7 @@ def _mod(*names: str) -> Any:
 deploy = _mod("docker_launcher.agy_docker.deploy", "agy_docker.deploy")
 REAL_LAUNCHER_DIR = _BRIDGE / "docker_launcher"
 _EXEC = ("agy-docker-dispatch.sh", "agy-docker-launcher", "dispatch_main.py", "launch_main.py")
-_REQUIRED_MODULES = ("__init__.py", "audit.py", "bundle_sources.py", "cleanup.py", "contracts.py", "deploy.py", "dispatch.py", "ephemeral_cwd.py", "launch.py", "oauth_client.py", "paths.py", "policy.py", "selection.py", "slot_keepalive.py", "slot_publish.py", "state_profile.py", "state_runtime.py", "token_guard.py", "token_guard_runtime.py")
+_REQUIRED_MODULES = ("__init__.py", "audit.py", "bundle_sources.py", "cleanup.py", "contracts.py", "deploy.py", "dispatch.py", "egress.py", "ephemeral_cwd.py", "launch.py", "oauth_client.py", "paths.py", "policy.py", "selection.py", "slot_keepalive.py", "slot_publish.py", "state_profile.py", "state_runtime.py", "token_guard.py", "token_guard_runtime.py")
 _RUNTIME_MODULES = ("__init__.py", "config.py", "contracts.py", "fd_walk.py", "filesystem.py", "layout.py")
 _LEGACY = ("bridges/agy-bridge/server.py", "bridges/agy-bridge/agy_runtime/persistent_run_hooks.py")
 _LIMIT = 300
