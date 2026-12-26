@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import cast
+
+from core.attachment_contract import AttachmentBlock, AttachmentError, AttachmentSet, AttachmentSettings
+
+PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+ATTACHMENT_BLOCK_TYPES = ("image_url", "image", "input_image", "document", "file", "input_file")
+_ACTIVE_SET: ContextVar[AttachmentSet | None] = ContextVar("active_attachment_set", default=None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,3 +144,77 @@ def effective_formats(
         return frozenset()
     proof = _as_mapping(images.get("proof"))
     return frozenset(global_types) & frozenset(_string_list(proof.get("formats")))
+
+
+def get_active_attachment_set() -> AttachmentSet | None:
+    """Возвращает набор вложений текущего потока или корутины."""
+    return _ACTIVE_SET.get()
+
+
+def set_active_attachment_set(attachments: AttachmentSet | None) -> None:
+    """Заменяет набор вложений текущего контекста."""
+    _ = _ACTIVE_SET.set(attachments)
+
+
+@contextmanager
+def attachment_set_scope() -> Iterator[None]:
+    """Изолирует набор одного запроса и восстанавливает прежний при выходе."""
+    token = _ACTIVE_SET.set(None)
+    try:
+        yield
+    finally:
+        _ACTIVE_SET.reset(token)
+
+
+def _strip_part(part: object) -> object:
+    """Заменяет бинарный блок текстовым маркером, остальное не трогает."""
+    if _as_mapping(part).get("type") in ATTACHMENT_BLOCK_TYPES:
+        return {"type": "text", "text": "[attachment]"}
+    return part
+
+
+def strip_attachment_payloads(messages: Sequence[Mapping[str, object]]) -> list[Mapping[str, object]]:
+    """Возвращает копию сообщений без бинарных данных; вход не мутируется."""
+    stripped: list[Mapping[str, object]] = []
+    for message in messages:
+        content = _as_mapping(message).get("content")
+        if isinstance(content, list):
+            parts = [_strip_part(part) for part in cast(list[object], content)]
+            stripped.append({**message, "content": parts})
+        else:
+            stripped.append(message)
+    return stripped
+
+
+def _convert_block(
+    block: AttachmentBlock,
+    settings: AttachmentSettings,
+    converter: Callable[[bytes, str, AttachmentSettings], AttachmentBlock],
+) -> AttachmentBlock:
+    """Заменяет inline-PPTX на PDF с прежней позицией; сырой PPTX не пропускает."""
+    if block.mime != PPTX_MIME:
+        return block
+    result = converter(block.data, block.mime, settings) if block.origin == "inline" else block
+    if result.mime != "application/pdf":
+        raise AttachmentError("office_conversion_failed", "Конвертер не вернул PDF")
+    return replace(result, origin="converted", source_turn=block.source_turn, source_index=block.source_index)
+
+
+def coerce_claude_attachments(
+    attachments: AttachmentSet,
+    settings: AttachmentSettings,
+    converter: Callable[[bytes, str, AttachmentSettings], AttachmentBlock],
+) -> AttachmentSet:
+    """Приводит набор к форматам Claude и повторно проверяет общий бюджет байтов."""
+    blocks = tuple(_convert_block(block, settings, converter) for block in attachments.blocks)
+    total = sum(block.byte_length for block in blocks)
+    if total > settings.max_total_attachment_bytes:
+        raise AttachmentError("attachment_payload_too_large", "Превышен лимит вложений после конвертации")
+    tokens = sum(block.token_estimate for block in blocks)
+    return replace(attachments, blocks=blocks, total_bytes=total, total_tokens=tokens)
+
+
+def inline_image_parts(attachments: AttachmentSet, extensions: Mapping[str, str]) -> list[Mapping[str, str | bytes]]:
+    """Строит image-dict только для изображений; документы остаются в активном наборе."""
+    images = enumerate((block for block in attachments.blocks if block.kind == "image"), 1)
+    return [{"name": f"img-{i}.{extensions.get(b.mime, 'bin')}", "mime": b.mime, "data": b.data} for i, b in images]

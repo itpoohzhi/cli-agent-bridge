@@ -14,9 +14,10 @@ from types import MappingProxyType
 from typing import Any, Callable, Literal, Mapping, NamedTuple, Optional, Sequence, TypeVar, cast, get_type_hints
 from core import backend_routing_models as _routing_models
 from core import url_origin_policy as _origin_policy
+from core import delivery_methods as _delivery
 from core.adapter_hooks import AdapterHooksMixin
 from core.delivery_methods import IMPLEMENTED_METHODS as IMPLEMENTED_METHODS
-from core.delivery_methods import effective_formats
+from core.office_converter import convert_office
 from core.attachment_admission import AttachmentAdmission
 from core.attachment_contract import AttachmentError, AttachmentSettings, settings_from_mapping
 from core.attachment_validation import validate_attachment_set
@@ -81,6 +82,7 @@ class InlineAttachmentIngress:
         environ: Mapping[str, str], effort: str, extensions: Mapping[str, str],
     ) -> list[Mapping[str, str | bytes]] | None:
         """Проверяет весь набор запроса. None оставляет прежний путь доставки."""
+        _delivery.set_active_attachment_set(None)  # keep-alive поток не наследует прошлый запрос
         route = _attachment_mapping(model.get("images"))
         if route.get("method") != "claude-inline-image":
             return None
@@ -90,28 +92,27 @@ class InlineAttachmentIngress:
             message = _attachment_mapping(item)
             for value in _attachment_items(message.get("content")):
                 block = _attachment_mapping(value)
-                if block.get("type") in ("image_url", "image", "input_image", "document", "file", "input_file"):
+                if block.get("type") in _delivery.ATTACHMENT_BLOCK_TYPES:
                     blocks.append(block)
                     if message.get("role") != "user":
                         role = "invalid"
         if not blocks:
             return []
         settings = settings_from_mapping(_attachment_mapping(fleet.get("image_limits")), environ)
-        if not settings.enabled:
-            raise AttachmentError("office_converter_disabled", "Обработка вложений выключена")
+        if not (settings.enabled and settings.inline_enabled):
+            raise AttachmentError("office_converter_disabled", "Inline-доставка вложений выключена")
         proof = _attachment_mapping(route.get("proof"))
-        formats = effective_formats(model, fleet)
+        formats = _delivery.effective_formats(model, fleet)
         if effort and effort not in _attachment_items(proof.get("efforts_proven")):
             formats = frozenset()
-        # Размер HTTP-тела уже проверен при чтении; наличие блока определяет класс допуска.
-        with self._admission_for(settings).acquire_lease(0, heavy=True):
+        admission = self._admission_for(settings)  # тело уже проверено при чтении; класс задаёт наличие блока
+        with admission.acquire_lease(0, heavy=True):
             attachments = validate_attachment_set(blocks, settings, formats, role)
-        if attachments.documents_present:
-            raise AttachmentError("attachment_type_not_allowed", "HTTP-маршрут пока принимает только изображения")
-        return [
-            {"name": f"img-{index}.{extensions.get(block.mime, 'bin')}", "mime": block.mime, "data": block.data}
-            for index, block in enumerate(attachments.blocks, 1)
-        ]
+            pptx = any(block.mime == _delivery.PPTX_MIME for block in attachments.blocks)
+            with admission.acquire_lease(0, office=pptx):
+                attachments = _delivery.coerce_claude_attachments(attachments, settings, convert_office)
+        _delivery.set_active_attachment_set(attachments)
+        return _delivery.inline_image_parts(attachments, extensions)
 
 
 def attachment_rejection(
