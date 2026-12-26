@@ -11,6 +11,7 @@ from typing import Any, Final
 
 from core.attachment_contract import AttachmentSet
 from core.claude_effort import normalize_claude_cli_effort
+from core.delivery_methods import has_attachments
 from core.stdio_resident.claude_attachment_wire import (
     MAX_CACHE_BLOCKS as _DEFAULT_MAX_CACHE_BLOCKS,
     _cached_text_blocks,
@@ -51,7 +52,8 @@ def sanitize_claude_content_blocks(
     """Проверить и скопировать text-блоки с 1..4 блоками cache_control=ephemeral."""
     if not isinstance(blocks, (list, tuple)) or not blocks:
         return None
-    return _cached_text_blocks(blocks, _max_cache_blocks(environ))
+    cached = _cached_text_blocks(blocks, _max_cache_blocks(environ))
+    return [block.as_dict() for block in cached] if cached is not None else None
 
 
 def _extract_system_blocks(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -64,8 +66,8 @@ def _extract_system_blocks(messages: Sequence[Mapping[str, Any]]) -> list[dict[s
         elif isinstance(content, (list, tuple)):
             for part in content:
                 block = _clean_text_block(part)
-                if block is not None and block["text"]:
-                    sys_blocks.append(block)
+                if block is not None and block.text:
+                    sys_blocks.append(block.as_dict())
     return sys_blocks
 
 
@@ -138,17 +140,13 @@ def encode_user_turn(
 ) -> bytes:
     """Encode one user turn, preserving multi-block cache_control when enabled."""
     attachment_set = turn_context.get("attachment_set") if turn_context else None
-    if isinstance(attachment_set, AttachmentSet) and (attachment_set.blocks or attachment_set.markers):
+    if isinstance(attachment_set, AttachmentSet) and has_attachments(attachment_set):
         return encode_attachment_turn(prompt, attachment_set, turn_context)
     if turn_context and is_multiblock_cache_enabled():
-        blocks = sanitize_claude_content_blocks(turn_context.get("claude_content_blocks"))
+        blocks = _cached_text_blocks(turn_context.get("claude_content_blocks"), _max_cache_blocks())
         if blocks is not None:
             return _encode_payload(blocks, turn_context)
     return _encode_payload(prompt, turn_context)
-
-
-def _envelope_text(envelope: object, key: str) -> str:
-    return str(getattr(envelope, key, "") or "").strip()
 
 
 def build_claude_turn_options(
@@ -156,13 +154,13 @@ def build_claude_turn_options(
 ) -> dict[str, Any]:
     """Derive per-turn options from ``envelope`` without mutating inputs."""
     opts: dict[str, Any] = dict(base_options)
-    review_profile = _envelope_text(envelope, "review_profile")
+    review_profile = str(getattr(envelope, "review_profile", "") or "").strip()
     if review_profile:
         opts.setdefault("review_profile", review_profile)
-    model = _envelope_text(envelope, "model")
+    model = str(getattr(envelope, "model", "") or "").strip()
     if model:
         opts.setdefault("model", model)
-    raw_effort = _envelope_text(envelope, "effort")
+    raw_effort = str(getattr(envelope, "effort", "") or "").strip()
     if raw_effort and raw_effort.lower() != "default":
         opts.setdefault(
             "effort",
@@ -171,7 +169,7 @@ def build_claude_turn_options(
     opts.setdefault("include_partial_messages", True)
     emulate = bool(getattr(envelope, "emulate_tools", False))
     opts.setdefault("emulate_tools", emulate)
-    slot_profile = _envelope_text(envelope, "slot_profile")
+    slot_profile = str(getattr(envelope, "slot_profile", "") or "").strip()
     if slot_profile == "tools-suppressed":
         opts.setdefault("suppress_builtin_tools", True)
     elif slot_profile in ("default", "emulate-unsuppressed"):
