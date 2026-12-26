@@ -1,5 +1,4 @@
 from __future__ import annotations
-
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -21,7 +20,6 @@ from core.terminal_outcome_v2 import (
     LedgerBlockedError, OperationPhase, ResumeV2ConflictError,
     SubmissionUnknownError, TerminalOutcomeCode, parse_turn_record,
 )
-
 _P1 = "ORIGINAL_PREFIX\n" + "a" * 310_000
 _DELTA = "\n\n[assistant]\ne0\n\n[user]\nu1"
 _P2 = _P1 + _DELTA
@@ -137,6 +135,8 @@ def test_stale_writer_preserves_checkpoint(rig: _Rig, version: int, token: str) 
 
 def test_turn_failed_preserves_acked_checkpoint(rig: _Rig) -> None:
     def check_resume(attempt: ResumeAttempt) -> None:
+        rec = rig.ledger.get_record("op-failed")
+        assert rec is not None and rec.phase is OperationPhase.DISPATCHED
         assert attempt.is_resume is True
         assert (attempt.ctx.conversation_id, attempt.prompt) == ("acked-turn-1", _DELTA)
 
@@ -196,6 +196,7 @@ def test_stream_abort_never_replays(rig: _Rig, error_type: type[Exception]) -> N
     assert len(calls) == 1
     assert rig.store.peek_v2(rig.key) == (rig.checkpoint, 1)
     _assert_ledger(rig, "op-abort", OperationPhase.SUBMISSION_UNKNOWN, TerminalOutcomeCode.SUBMISSION_UNKNOWN)
+    assert rig.store.lease_v2(rig.key, 1, "after-abort") is not None
 
 def test_flag_off_inflight_skips_ack_and_preserves_checkpoint(rig: _Rig) -> None:
     def disable(_: ResumeAttempt) -> None:
@@ -212,7 +213,9 @@ class _Handler:
     def __init__(self, phase: OperationPhase | str | None, via_attempt: bool) -> None:
         self.sent: list[tuple[int, dict[str, object]]] = []
         state = AttemptState(phase=AttemptPhase.CONNECTING, committed=False)
-        self._transport_attempt = SimpleNamespace(state=state, ledger_phase=phase if via_attempt else None)
+        self._transport_attempt = SimpleNamespace(
+            state=state, ledger_phase=phase if via_attempt else None
+        )
         if not via_attempt:
             self._op_ledger_phase = phase
 
