@@ -257,12 +257,13 @@ def test_astra_zero_canon_effort_and_attestation() -> None:
     assert pol.CODEX_DEFAULT_EFFORTS[ASTRA] == "low"
 
 
-def test_gpt62_sol_fail_closed_and_sol61_zero_canon_attestation() -> None:
-    """gpt-6.2-sol RETIRED 27.11.2026: прямой запрос — FAIL CLOSED; gpt-6.1-sol: default low (REQ-002), явные high/max допустимы."""
-    assert "gpt-6.2-sol" not in pol.CODEX_EFFORT_MATRIX
-    assert "gpt-6.2-sol" not in pol.CODEX_DEFAULT_EFFORTS
+def test_gpt62_sol_enabled_and_sol61_zero_canon_attestation() -> None:
+    """gpt-6.2-sol возвращена владельцем 24.12.2026; gpt-6.1-sol: default low (REQ-002), явные high/max допустимы."""
+    assert "gpt-6.2-sol" in pol.CODEX_EFFORT_MATRIX
+    assert pol.CODEX_DEFAULT_EFFORTS["gpt-6.2-sol"] == "low"
+    assert pol.validate_codex_model_effort("gpt-6.2-sol", "high") == ("gpt-6.2-sol", "high")
     with pytest.raises(PERR) as gone:
-        pol.validate_codex_model_effort("gpt-6.2-sol", "high")
+        pol.validate_codex_model_effort("gpt-6.2-sol", "ultra")
     assert gone.value.http_status == 400
     for eff in ("low", "medium", "high", "xhigh", "max"):
         assert pol.validate_codex_model_effort("gpt-6.1-sol", eff) == ("gpt-6.1-sol", eff)
@@ -293,11 +294,9 @@ def test_filter_zero_canon_providers_codex_ingress() -> None:
             codex_p, ZC, codex_v2_enabled=True,
             model_id="gpt-6.1-sol", reasoning_effort="ultra")
     assert (e2.value.http_status, e2.value.code) == (400, "unsupported_model_effort")
-    with pytest.raises(HERR) as e2b:
-        zhttp.filter_zero_canon_providers(
-            codex_p, ZC, codex_v2_enabled=True,
-            model_id="gpt-6.2-sol", reasoning_effort="high")
-    assert (e2b.value.http_status, e2b.value.code) == (400, "unsupported_model")
+    assert zhttp.filter_zero_canon_providers(
+        codex_p, ZC, codex_v2_enabled=True,
+        model_id="gpt-6.2-sol", reasoning_effort="high") == codex_p
     assert zhttp.filter_zero_canon_providers(
         codex_p, ZC, codex_v2_enabled=True,
         model_id="gpt-6.1-sol", reasoning_effort="high") == codex_p

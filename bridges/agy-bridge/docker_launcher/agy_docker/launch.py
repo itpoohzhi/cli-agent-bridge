@@ -14,6 +14,7 @@ from typing import Any
 from . import token_guard
 from .cleanup import make_container_name, remove_container_bounded
 from .contracts import DecisionKind, DockerConfig, MountSpec, PolicyDecision, _real_home, load_docker_config
+from .egress import resolve_live_proxy
 from .policy import evaluate_policy
 from .slot_keepalive import KeepaliveStatus, ensure_slot_token_fresh, prepare_container_gemini_dir, sanitize_token_bytes
 from .state_runtime import acquire_verified_state_lease
@@ -47,7 +48,9 @@ def _label_flags(decision: PolicyDecision) -> list[str]:
 def _network_flags(cfg: DockerConfig) -> list[str]:
     flags = ["--add-host", "host.docker.internal:host-gateway", "--network", cfg.network]
     if cfg.use_proxy:
-        flags += ["--env", f"HTTPS_PROXY={cfg.proxy_url}", "--env", f"HTTP_PROXY={cfg.proxy_url}", "--env", "NO_PROXY=127.0.0.1,localhost"]
+        env = {**os.environ, "AGY_LIVE_PROXY": cfg.proxy_url}
+        proxy = resolve_live_proxy(env, cfg.real_home, use_proxy=True)
+        flags += ["--env", f"HTTPS_PROXY={proxy}", "--env", f"HTTP_PROXY={proxy}", "--env", "NO_PROXY=127.0.0.1,localhost"]
     return flags
 @dataclass(frozen=True, slots=True)
 class DockerArgvOptions:
