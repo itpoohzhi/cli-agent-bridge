@@ -9,9 +9,11 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import cast
 
-from core.attachment_contract import AttachmentBlock, AttachmentError, AttachmentSet, AttachmentSettings
+from core.attachment_contract import (
+    KIND_DOCUMENT, KIND_IMAGE, PDF_MIME, PPTX_MIME as PPTX_MIME, TEXT_MIME,
+    AttachmentBlock, AttachmentError, AttachmentSet, AttachmentSettings,
+)
 
-PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 ATTACHMENT_BLOCK_TYPES = ("image_url", "image", "input_image", "document", "file", "input_file")
 _ACTIVE_SET: ContextVar[AttachmentSet | None] = ContextVar("active_attachment_set", default=None)
 
@@ -27,6 +29,7 @@ class DeliveryMethod:
     protocols: frozenset[str]
     supports_documents: bool
     default_formats: tuple[str, ...]
+    default_document_formats: tuple[str, ...] = ()
 
 
 DELIVERY_METHODS: MappingProxyType[str, DeliveryMethod] = MappingProxyType({
@@ -74,6 +77,7 @@ DELIVERY_METHODS: MappingProxyType[str, DeliveryMethod] = MappingProxyType({
         protocols=frozenset({"claude-stream-json"}),
         supports_documents=True,
         default_formats=("image/png", "image/jpeg", "image/gif", "image/webp"),
+        default_document_formats=(PDF_MIME, TEXT_MIME),
     ),
 })
 
@@ -157,11 +161,29 @@ def probe_formats(
         return frozenset()
     method = images.get("method")
     record = DELIVERY_METHODS.get(method) if isinstance(method, str) else None
-    if record is None or (kind == "document" and not record.supports_documents):
+    if record is None:
         return frozenset()
-    limits_key = "document_limits" if kind == "document" else "image_limits"
+    if kind == KIND_DOCUMENT:
+        if not record.supports_documents:
+            return frozenset()
+        limits_key, defaults = "document_limits", record.default_document_formats
+    else:
+        limits_key, defaults = "image_limits", record.default_formats
     global_types = _string_list(_as_mapping(fleet.get(limits_key)).get("types"))
-    return frozenset(global_types) & frozenset(record.default_formats)
+    return frozenset(global_types).intersection(defaults)
+
+
+def has_attachments(attachment_set: AttachmentSet | None) -> bool:
+    """Учитывает как активные блоки, так и маркеры истории."""
+    return attachment_set is not None and bool(attachment_set.blocks or attachment_set.markers)
+
+
+def attachment_route_kind(attachment_set: AttachmentSet | None, has_legacy_images: bool) -> str | None:
+    """Маркеры без активных блоков используют документный маршрут при отсутствии изображений."""
+    kinds = {block.kind for block in attachment_set.blocks} if attachment_set else set()
+    if has_legacy_images or KIND_IMAGE in kinds:
+        return "mixed" if KIND_DOCUMENT in kinds else KIND_IMAGE
+    return KIND_DOCUMENT if has_attachments(attachment_set) else None
 
 
 def get_active_attachment_set() -> AttachmentSet | None:
@@ -175,9 +197,9 @@ def set_active_attachment_set(attachments: AttachmentSet | None) -> None:
 
 
 @contextmanager
-def attachment_set_scope() -> Iterator[None]:
-    """Изолирует набор одного запроса и восстанавливает прежний при выходе."""
-    token = _ACTIVE_SET.set(None)
+def attachment_set_scope(preserve: bool = False) -> Iterator[None]:
+    """Начинает запрос с пустым набором либо наследует набор внешнего сборщика."""
+    token = _ACTIVE_SET.set(_ACTIVE_SET.get() if preserve else None)
     try:
         yield
     finally:
@@ -233,7 +255,7 @@ def _convert_block(
     if block.mime != PPTX_MIME:
         return block
     result = converter(block.data, block.mime, settings) if block.origin == "inline" else block
-    if result.mime != "application/pdf":
+    if result.mime != PDF_MIME:
         raise AttachmentError("office_conversion_failed", "Конвертер не вернул PDF")
     return replace(result, origin="converted", source_turn=block.source_turn, source_index=block.source_index)
 
@@ -252,7 +274,25 @@ def coerce_claude_attachments(
     return replace(attachments, blocks=blocks, total_bytes=total, total_tokens=tokens)
 
 
+@dataclass(frozen=True, slots=True)
+class InlineImagePart:
+    """Данные изображения до сериализации для сборщика."""
+
+    name: str
+    mime: str
+    data: bytes
+
+    def as_dict(self) -> dict[str, str | bytes]:
+        return {"name": self.name, "mime": self.mime, "data": self.data}
+
+
+def to_image_part(idx: int, block: AttachmentBlock, extensions: Mapping[str, str]) -> InlineImagePart:
+    """Даёт изображению имя по его порядку среди изображений запроса."""
+    name = f"img-{idx}.{extensions.get(block.mime, 'bin')}"
+    return InlineImagePart(name, block.mime, block.data)
+
+
 def inline_image_parts(attachments: AttachmentSet, extensions: Mapping[str, str]) -> list[Mapping[str, str | bytes]]:
     """Строит image-dict только для изображений; документы остаются в активном наборе."""
-    images = enumerate((block for block in attachments.blocks if block.kind == "image"), 1)
-    return [{"name": f"img-{i}.{extensions.get(b.mime, 'bin')}", "mime": b.mime, "data": b.data} for i, b in images]
+    images = enumerate((block for block in attachments.blocks if block.kind == KIND_IMAGE), 1)
+    return [to_image_part(idx, block, extensions).as_dict() for idx, block in images]
