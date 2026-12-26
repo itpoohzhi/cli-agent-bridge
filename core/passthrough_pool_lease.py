@@ -52,12 +52,16 @@ def pool_vendors() -> frozenset[str]:
 
 def resolve_pool_vendor(config: Mapping[str, object], adapter_name: str | None = None) -> str | None:
     failover = config.get("failover")
-    pool = failover.get("pool") if isinstance(failover, Mapping) else None
+    details = failover if isinstance(failover, Mapping) else {}
+    pools = (config.get("failover_pool"), details.get("pool"))
+    names = (config.get("quota_group"), config.get("id"), config.get("name"), adapter_name)
+    # Явный opt-out важнее совпадения по префиксу: аварийный слот не входит в пул вендора.
+    if (details.get("quota_failover_opt_in") is False
+            or any(isinstance(value, str) and value.strip().lower() == "none" for value in pools)
+            or any(isinstance(value, str) and value.strip().lower().endswith("-breakglass") for value in names)):
+        return None
     vendors = sorted(pool_vendors(), key=lambda value: (-len(value), value))
-    candidates = (
-        config.get("quota_group"), config.get("failover_pool"), pool,
-        config.get("owned_by"), config.get("id"), config.get("name"), adapter_name,
-    )
+    candidates = (names[0], *pools, config.get("owned_by"), *names[1:])
     for candidate in candidates:
         for vendor in vendors if isinstance(candidate, str) else ():
             if f"{candidate}-".startswith(f"{vendor}-"):

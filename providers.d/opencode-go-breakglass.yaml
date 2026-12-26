@@ -1,6 +1,7 @@
 # Провайдер opencode-go-breakglass: аварийный (break-glass) резерв opencode-go/glm-5.3 через :10830/go/v1.
 # СТРОГО выключен по умолчанию (решение владельца A2): включает только владелец, осознанно и на время аварии.
-# Секция failover намеренно не задана: аварийный слот не входит в пул opencode-go и не участвует в его ротации.
+# Секция failover — явный opt-out: аварийный слот не входит в пул opencode-go и не участвует в его ротации.
+# Ключ pool здесь не задаётся: без statuses манифест с pool отклоняется (provider_manifest_invalid).
 # Ключ — файловая ссылка на текущий активный аккаунт OpenCode Go, как у провайдера opencode-go.
 manifest_version: 1
 provider_id: opencode-go-breakglass
@@ -10,6 +11,7 @@ required: false
 priority: 99
 routing: {weight: 0}
 owned_by: opencode-go
+failover: {quota_failover_opt_in: false}
 transport:
   bridge: {base_url: 'http://127.0.0.1:10830/go/v1'}
   direct:
