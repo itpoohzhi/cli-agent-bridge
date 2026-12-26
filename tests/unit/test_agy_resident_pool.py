@@ -22,15 +22,8 @@ from adapters.agy_config import AgyConfigResolver
 from adapters.agy_runtime import AgyRuntime
 from adapters.agy_state import AgyAdapterState
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
-from adapters.stdio_drivers.agy_stream_driver import (
-    NdjsonLineBuffer, PoolDeps, ResidentAgyPool, SubprocessWorkerTransport,
-    WorkerTransport, classify_eligibility,
-)
-from core.agy_resident_home import (
-    PoolPolicy, ResidentAffinityKey, ResidentHomeError, ResidentHomeStore,
-    SLOT_TRANSITIONS, SlotEvent, SlotState, compute_host_budget,
-    extract_subagent_id, transition_slot,
-)
+from adapters.stdio_drivers.agy_stream_driver import NdjsonLineBuffer, PoolDeps, ResidentAgyPool, SubprocessWorkerTransport, WorkerTransport, classify_eligibility
+from core.agy_resident_home import PoolPolicy, ResidentAffinityKey, ResidentHomeError, ResidentHomeStore, SLOT_TRANSITIONS, SlotEvent, SlotState, compute_host_budget, extract_subagent_id, transition_slot
 from core.agy_zero_canon import AGY_ZC_AUTH_RELPATHS
 from core.backend_adapter import ImageAttachment, StreamSink, TurnContext, TurnResult
 from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES
@@ -42,8 +35,6 @@ class _FakeHandler:
     def __init__(self, sub_id: str | None = None, profile: str = "") -> None:
         self.headers: dict[str, str] = {"X-Subagent-Id": sub_id} if sub_id else {}
         self._review_profile: str = profile
-
-
 class _FakeTransport:
     def __init__(self, lines: list[str], *, rss: int = 128, pid: int = 100) -> None:
         self._lines, self._rss, self._pid, self._alive = lines, rss, pid, True
@@ -96,38 +87,24 @@ class _StubRuntime:
         return self.drained, 0
     def active_count(self) -> int: return 0
     def shutdown(self) -> None: self.shutdowns += 1
-
-
 def _seed_auth_home(root: Path) -> Path:
     src = root / "real-home"
     auth = src / AGY_ZC_AUTH_RELPATHS[0]
     auth.parent.mkdir(parents=True, exist_ok=True)
     auth.write_text('{"token":"stub"}\n', encoding="utf-8")
     return src
-
-
 def _stub_runtime(ns: Path) -> _StubRuntime:
     return _StubRuntime(AgyAdapterState("stub-ns", ns), AgyConfigResolver(Path("."), {}))
-
-
 def _ctx(prompt: str = "hi", sub_id: str | None = "sub-1", owner: str = "own-a", profile: str = "", cwd: str = "") -> TurnContext:
     return TurnContext(model="gemini-4-neon", effort="high", prompt=prompt, owner_hash=owner, cwd=cwd, conversation_ephemeral=True, handler=_FakeHandler(sub_id, profile))
 
 
 def _ok_lines(marker: str, cid: str = "priv-cid-1", num_turns: int = 1) -> list[str]:
-    return [
-        json.dumps({"event": "init", "conversation_id": cid}),
-        json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": marker}}),
-        json.dumps({"event": "result", "result": {"status": "ok", "response": "", "num_turns": num_turns, "usage": {"input_tokens": 100, "output_tokens": 50}}}),
-    ]
-
-
+    return [json.dumps({"event": "init", "conversation_id": cid}), json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": marker}}), json.dumps({"event": "result", "result": {"status": "ok", "response": "", "num_turns": num_turns, "usage": {"input_tokens": 100, "output_tokens": 50}}})]
 def test_clm01_caller_reachability_and_zero_dup_driver() -> None:
     assert ADAPTER_KINDS["agy"] is AgyBackendAdapter and HARD_FRAME_CLAMP_BYTES == 98304
     src = Path("adapters/stdio_drivers/agy_stream_driver.py").read_text(encoding="utf-8")
     assert "AgyStreamJsonDriver" in src and "def _decode_step(" not in src
-
-
 def test_clm02_flag_matrix_drain_barrier_and_off_retire(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     popen_calls: list[object] = []
     with monkeypatch.context() as mp:
@@ -162,6 +139,12 @@ def test_clm02_flag_matrix_drain_barrier_and_off_retire(tmp_path: Path, monkeypa
     mut_env[AGY_RESIDENT_POOL_ENABLED] = "false"
     assert adapter2.execute_turn(_ctx("off"), None).text == "legacy:off" and created[-1].terminated == 1
     assert pool.set_enabled(True) == 0 and adapter2.begin_drain().draining is True and pool.execute_if_eligible(_ctx("d"), None) is None
+    busy_pool = ResidentAgyPool("f", ResidentHomeStore(tmp_path / "bp"), deps=PoolDeps(transport_factory=mk, source_home=_seed_auth_home(tmp_path), free_mem_fn=lambda: 75, total_mem_fn=lambda: 65536))
+    def off_sink(kind: str, val: str) -> bool:
+        _ = kind, val
+        return busy_pool.set_enabled(False) == 0
+    b_res = busy_pool.execute_if_eligible(_ctx("busy"), off_sink)
+    assert b_res is not None and b_res.state == "done" and b_res.rc == 0 and created[-1].terminated == 1 and not busy_pool._slots  # pyright: ignore[reportPrivateUsage]
     adapter2.shutdown()
 
 
@@ -202,7 +185,7 @@ def test_clm03_eligibility_cwd_sweep_and_no_post_write_replay(tmp_path: Path, mo
     pool = ResidentAgyPool("fake-agy", ResidentHomeStore(tmp_path / "iso"), policy=PoolPolicy(slot_idle_s=10.0), deps=PoolDeps(transport_factory=factory, source_home=_seed_auth_home(tmp_path), clock=lambda: now[0], free_mem_fn=lambda: 75, total_mem_fn=lambda: 65536))
     assert pool.execute_if_eligible(_ctx("t1", sub_id="A", cwd="/w1"), None) is not None and seen_env[-1]["XDG_CONFIG_HOME"].startswith(seen_env[-1]["HOME"])
     assert pool.execute_if_eligible(_ctx("t2", sub_id="A", cwd="/w2"), None) is not None and len(seen_env) == 2
-    assert pool.execute_if_eligible(TurnContext(model="m", effort="h", prompt="t2b", owner_hash="own-a", cwd="/w2", fwd_env={"K": "V"}, handler=_FakeHandler("A")), None) is not None and len(seen_env) == 3
+    assert pool.execute_if_eligible(TurnContext(model="gemini-4-neon", effort="high", prompt="t2b", owner_hash="own-a", cwd="/w2", fwd_env={"K": "V"}, handler=_FakeHandler("A")), None) is not None and len(seen_env) == 3 and len(pool._slots) == 1  # pyright: ignore[reportPrivateUsage]
     now[0] = 20.0
     assert pool.execute_if_eligible(_ctx("t3", sub_id="B", cwd="/w1"), None) is not None and len(pool._slots) == 1  # pyright: ignore[reportPrivateUsage]
     pool.shutdown()
@@ -285,6 +268,23 @@ def test_clm05_l2_stderr_backpressure_grandchild_and_cancel() -> None:
     tr_race = SubprocessWorkerTransport([sys.executable, "-c", "import time; time.sleep(10)"], dict(os.environ))
     threading.Timer(0.1, tr_race.close).start()
     assert list(tr_race.iter_chunks(2.0)) == [] and tr_race.terminate_group(1.5)
+    calls, spawned = [0], list[int]()
+    real_sb, real_popen = os.set_blocking, subprocess.Popen
+    def boom_sb(fd: int, blk: bool) -> None:
+        calls[0] += 1
+        if calls[0] == 2:
+            raise OSError("boom")
+        real_sb(fd, blk)
+    def cap_popen(*a: object, **kw: object) -> subprocess.Popen[bytes] | subprocess.Popen[str]:
+        p = real_popen(*a, **kw)  # type: ignore[call-overload]
+        spawned.append(p.pid)
+        return p
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(os, "set_blocking", boom_sb)
+        mp.setattr(subprocess, "Popen", cap_popen)
+        with pytest.raises(OSError, match="boom"):
+            _ = SubprocessWorkerTransport([sys.executable, "-c", "import time; time.sleep(10)"], dict(os.environ))
+    assert spawned and pytest.raises(ProcessLookupError, os.kill, spawned[0], 0)
 
 
 def test_clm06_atomic_host_memory_reservation(tmp_path: Path) -> None:

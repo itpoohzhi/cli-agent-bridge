@@ -104,8 +104,13 @@ class AgyBackendAdapter(BackendAdapter):
     def _pool_enabled(self) -> bool:
         return read_agy_flag_bool(AGY_RESIDENT_POOL_ENABLED, default=False, env=self._env)
 
-    def _get_resident_pool(self) -> ResidentAgyPool | None:
+    def _sync_pool_flag(self) -> ResidentAgyPool | None:
         with self._lifecycle_lock:
+            enabled = self._pool_enabled()
+            if not enabled:
+                if self._resident_pool is not None:
+                    _ = self._resident_pool.set_enabled(False)
+                return None
             if self._draining or self._state.admission.draining or self._closed:
                 return None
             if self._resident_pool is None:
@@ -115,6 +120,7 @@ class AgyBackendAdapter(BackendAdapter):
                 self._resident_pool = ResidentAgyPool(
                     self._runtime.launcher_path, store, policy=load_pool_policy(env_map), deps=deps,
                 )
+            _ = self._resident_pool.set_enabled(True)
             return self._resident_pool
 
     @property
@@ -158,15 +164,10 @@ class AgyBackendAdapter(BackendAdapter):
 
     @override
     def execute_turn(self, ctx: TurnContext, sse_writer: StreamSink | None) -> TurnResult:
-        """При включённом kill-switch пробует resident-пул; при OFF закрывает admission и дренирует idle."""
-        if self._pool_enabled():
-            pool = self._get_resident_pool()
-            if pool is not None:
-                _ = pool.set_enabled(True)
-                if (result := pool.execute_if_eligible(ctx, sse_writer)) is not None:
-                    return result
-        elif (existing := self._resident_pool) is not None:
-            _ = existing.set_enabled(False)
+        """Синхронизирует kill-switch под lock; при ON пробует resident-пул, иначе legacy."""
+        pool = self._sync_pool_flag()
+        if pool is not None and (result := pool.execute_if_eligible(ctx, sse_writer)) is not None:
+            return result
         return self._runtime.execute_turn(ctx, sse_writer)
 
     @override

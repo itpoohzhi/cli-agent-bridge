@@ -17,7 +17,6 @@ from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from adapters.stdio_drivers.agy_stream_transport import EligibilityDecision, NdjsonLineBuffer, StreamAcc, SubprocessWorkerTransport, TransportFactory, WorkerTransport, classify_eligibility, emit_chunk, error_result, is_cancelled, merge_usage
 from core.agy_resident_home import PoolPolicy, ResidentAffinityKey, ResidentHomeError, ResidentHomeStore, SlotEvent, SlotState, compute_host_budget, read_free_memory_pct, read_host_total_mb, transition_slot
 from core.backend_adapter import StreamSink, TurnContext, TurnResult
-
 __all__ = ("EligibilityDecision", "NdjsonLineBuffer", "PoolDeps", "ResidentAgyPool", "SubprocessWorkerTransport", "WorkerTransport", "classify_eligibility")
 _LOG = logging.getLogger(__name__)
 
@@ -124,10 +123,9 @@ class ResidentAgyPool:
         return True
 
     def _finish_teardown(self, slot: _Slot) -> None:
-        dead = False
+        dead, locked = False, False
         try:
-            with slot.emit_lock:
-                pass
+            locked = slot.emit_lock.acquire(timeout=min(0.25, self._policy.reap_timeout_s))
             dead = slot.transport.terminate_group(self._policy.reap_timeout_s)
             if dead:
                 try:
@@ -139,21 +137,19 @@ class ResidentAgyPool:
         except Exception as exc:
             _LOG.warning("resident_teardown_error pgid=%s err=%s", slot.transport.pgid, type(exc).__name__)
         finally:
+            if locked:
+                slot.emit_lock.release()
             with self._lock:
-                if dead:
-                    self._reaping_count = max(0, self._reaping_count - 1)
+                self._reaping_count = max(0, self._reaping_count - int(dead))
                 self._reap_cond.notify_all()
 
     def _owns_slot(self, slot: _Slot, epoch: int) -> bool:
         with self._lock:
             return self._slots.get(slot.key.canonical_key()) is slot and slot.epoch == epoch and not slot.retired
-
     def _source_home(self) -> Path:
         if self._deps.source_home is not None:
             return self._deps.source_home
-        raw = self._base_env.get("AGY_REAL_HOME") or os.environ.get("AGY_REAL_HOME") or self._base_env.get("HOME") or str(Path.home())
-        return Path(raw).expanduser()
-
+        return Path(self._base_env.get("AGY_REAL_HOME") or os.environ.get("AGY_REAL_HOME") or self._base_env.get("HOME") or str(Path.home())).expanduser()
     def _create_slot(self, key: ResidentAffinityKey, ctx: TurnContext, gen: int) -> _Slot | None:
         try:
             home_dir = self._home_store.prepare_slot_home(key, gen, self._source_home())
@@ -236,10 +232,8 @@ class ResidentAgyPool:
         if self._driver.is_terminal(line, chunk):
             acc.done = True
         return True
-
     def _feed_lines(self, lines: list[str], slot: _Slot, epoch: int, acc: StreamAcc, sink: StreamSink | None) -> bool:
         return all(self._consume_line(ln, slot, epoch, acc, sink) and not acc.done for ln in lines)
-
     def _run_stream(self, slot: _Slot, ctx: TurnContext, frame: bytes, acc: StreamAcc, sink: StreamSink | None) -> None:
         epoch, buf, idle_s = slot.epoch, NdjsonLineBuffer(), max(0.05, float(ctx.idle_timeout_s or self._policy.turn_idle_s))
         if ctx.register_pgid is not None:
@@ -263,14 +257,16 @@ class ResidentAgyPool:
         if claimed:
             self._finish_teardown(slot)
 
-    def _release(self, slot: _Slot, epoch: int) -> bool:
+    def _release(self, slot: _Slot, epoch: int) -> tuple[bool, bool]:
         with self._lock:
-            if self._slots.get(slot.key.canonical_key()) is slot and slot.epoch == epoch and not slot.retired and self._enabled:
+            if not (self._slots.get(slot.key.canonical_key()) is slot and slot.epoch == epoch and not slot.retired):
+                return False, False
+            if self._enabled and not self._draining:
                 slot.turns += 1
                 slot.last_used_at = self._deps.clock()
                 slot.state, _ = transition_slot(slot.state, SlotEvent.TURN_DONE, epoch, epoch)
-                return True
-            return False
+                return True, False
+            return True, self._claim_teardown(slot)
 
     def _execute_on_slot(self, slot: _Slot, ctx: TurnContext, frame: bytes, sse_writer: StreamSink | None) -> TurnResult:
         acc, epoch = StreamAcc(), slot.epoch
@@ -281,9 +277,15 @@ class ResidentAgyPool:
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
             return error_result(acc, str(exc) or type(exc).__name__)
-        if acc.err or not acc.done or not self._release(slot, epoch):
+        if acc.err or not acc.done:
             self._retire(slot)
             return error_result(acc, acc.err or "aborted_or_incomplete")
+        owned, should_retire = self._release(slot, epoch)
+        if not owned:
+            self._retire(slot)
+            return error_result(acc, "aborted_or_evicted")
+        if should_retire:
+            self._finish_teardown(slot)
         return TurnResult(state="done", rc=0, text="".join(acc.texts), reasoning="".join(acc.reasonings), usage=acc.usage, zero_canon_clean_home=False)
 
     def execute_if_eligible(self, ctx: TurnContext, sse_writer: StreamSink | None) -> TurnResult | None:

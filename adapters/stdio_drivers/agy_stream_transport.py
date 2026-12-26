@@ -107,13 +107,15 @@ class SubprocessWorkerTransport:
             argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             env=dict(env), cwd=cwd or None, start_new_session=True, bufsize=0,
         )
+        self._pgid = self._proc.pid
         try:
             self._pgid = os.getpgid(self._proc.pid)
-        except OSError:
-            self._pgid = self._proc.pid
-        for pipe in (self._proc.stdin, self._proc.stdout):
-            if pipe is not None:
-                os.set_blocking(pipe.fileno(), False)
+            for pipe in (self._proc.stdin, self._proc.stdout):
+                if pipe is not None:
+                    os.set_blocking(pipe.fileno(), False)
+        except BaseException:
+            _ = self.terminate_group(1.0)
+            raise
 
     @property
     def pid(self) -> int: return self._proc.pid
