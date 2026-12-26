@@ -95,7 +95,7 @@ def _validate_header_token(value: str) -> tuple[str | None, str | None]:
 
 
 def _extract_token_or_reason(
-    source: Mapping[str, str],
+    source: Mapping[str, object],
     token_envs: tuple[str, ...],
 ) -> tuple[str | None, str | None]:
     for name in token_envs:
