@@ -13,6 +13,7 @@ from functools import partial
 from xml.parsers import expat
 
 from core.attachment_container_rels import (
+    ContentTypeMap,
     check_link_usage,
     relationship_source,
     scan_relationship,
@@ -51,14 +52,6 @@ _MACRO_SUFFIXES = (
     ".dotm",
 )
 _MACRO_PATHS = ("/embeddings/", "activex/")
-_MACRO_CONTENT_TYPES = (
-    "macroenabled",
-    "vbaproject",
-    "oleobject",
-    "activex",
-    "vbadata",
-    "olepackage",
-)
 _ZIP_FAILURES = (
     zipfile.BadZipFile, zlib.error, struct.error, ValueError, OverflowError,
     NotImplementedError, RuntimeError, EOFError, OSError,
@@ -125,12 +118,22 @@ def _index_entries(
     return index
 
 
+def _checked_end(data: bytes, offset: int, length: int) -> int:
+    """Проверяет границы поля локального заголовка до чтения."""
+    end = offset + length
+    if offset < 0 or end > len(data):
+        raise _invalid("Локальный заголовок выходит за границы ZIP")
+    return end
+
+
 def _check_local_header(data: bytes, info: zipfile.ZipInfo) -> None:
     """Сверяет локальный заголовок с каталогом до открытия потока."""
+    start = _checked_end(data, info.header_offset, _LOCAL_HEADER.size)
     header = _LOCAL_HEADER.unpack_from(data, info.header_offset)
-    signature, _, flags, method, _, _, crc, _, _, name_length, _ = header
-    start = info.header_offset + _LOCAL_HEADER.size
-    filename = data[start : start + name_length]
+    signature, _, flags, method, _, _, crc, _, _, name_length, extra_length = header
+    name_end = _checked_end(data, start, name_length)
+    _checked_end(data, name_end, extra_length)
+    filename = data[start:name_end]
     encoding = "utf-8" if info.flag_bits & _UTF8_FLAG else "cp437"
     if (
         signature != b"PK\x03\x04"
@@ -142,22 +145,13 @@ def _check_local_header(data: bytes, info: zipfile.ZipInfo) -> None:
         raise _invalid("Локальный заголовок не соответствует каталогу ZIP")
 
 
-def _reject_macro_types(_tag: str, attrs: dict[str, str]) -> None:
-    """Отвергает объявления макросных типов в [Content_Types].xml."""
-    for value in attrs.values():
-        lowered = value.lower()
-        if any(mark in lowered for mark in _MACRO_CONTENT_TYPES):
-            raise make_attachment_error(
-                "attachment_macro_forbidden",
-                "Макросный тип содержимого запрещён",
-            )
-
-
-def _xml_parser(key: str, links: dict[str, set[str]]) -> expat.XMLParserType | None:
+def _xml_parser(
+    key: str, links: dict[str, set[str]], types: ContentTypeMap,
+) -> expat.XMLParserType | None:
     """Потоковые обработчики метаданных и ссылок не строят дерево XML."""
     parser = expat.ParserCreate(namespace_separator="}")
     if key == _CONTENT_TYPES:
-        parser.StartElementHandler = _reject_macro_types
+        parser.StartElementHandler = types.scan
     elif key.endswith(".rels"):
         parser.StartElementHandler = partial(
             scan_relationship, relationship_source(key), links
@@ -188,8 +182,8 @@ def _read_entry(
     archive: zipfile.ZipFile,
     info: zipfile.ZipInfo,
     remaining: int,
-    key: str,
-    links: dict[str, set[str]],
+    xml: bool,
+    parser: expat.XMLParserType | None,
 ) -> int:
     """Проверяет реальный размер и CRC записи, удерживая только текущий чанк."""
     ceiling = min(remaining, info.file_size)
@@ -198,8 +192,6 @@ def _read_entry(
     # На лишнем байте zipfile сочтёт усечённый поток завершённым. Проверяем
     # CRC сами после проверки размера, чтобы отличить переполнение от порчи.
     del probe.CRC
-    xml = key.endswith((".xml", ".rels"))
-    parser = _xml_parser(key, links) if xml else None
     tail = b""
     actual = crc = 0
     with archive.open(probe) as stream:
@@ -221,6 +213,22 @@ def _is_slide(key: str) -> bool:
     """Соответствует ли запись шаблону ppt/slides/slide*.xml."""
     folder, name = posixpath.split(key)
     return folder == _SLIDES_DIR and name.startswith("slide") and name.endswith(".xml")
+
+
+def _entry_phase(key: str) -> int:
+    """Типы частей, затем связи, затем их исходные части."""
+    if key == _CONTENT_TYPES:
+        return 0
+    return 1 if key.endswith(".rels") else 2
+
+
+def _check_link_sources(
+    index: dict[str, zipfile.ZipInfo], links: dict[str, set[str]],
+) -> None:
+    """Только обычные части проверены через check_link_usage после чтения связей."""
+    for key in links:
+        if key not in index or key == _CONTENT_TYPES or key.endswith(".rels"):
+            raise _invalid("Не удалось определить исходную часть внешней связи OOXML")
 
 
 def _inspect_archive(
@@ -245,12 +253,15 @@ def _inspect_archive(
     ):
         raise _invalid("Отсутствуют обязательные части OOXML")
     total = 0
+    types = ContentTypeMap()
     links: dict[str, set[str]] = {}
-    # Сначала собираем rId, затем проверяем их использование независимо от порядка ZIP.
-    for key in sorted(index, key=lambda name: not name.endswith(".rels")):
+    for key in sorted(index, key=_entry_phase):
         info = index[key]
         _check_local_header(data, info)
-        total += _read_entry(archive, info, limit - total, key, links)
+        xml = key in links or types.is_xml(key)
+        parser = _xml_parser(key, links, types) if xml else None
+        total += _read_entry(archive, info, limit - total, xml, parser)
+    _check_link_sources(index, links)
     slides = sum(1 for key in index if _is_slide(key))
     return ContainerInfo(mime, len(infos), total, slides, bool(links))
 

@@ -10,10 +10,53 @@ from core.attachment_contract import AttachmentError, make_attachment_error
 
 _HYPERLINK_SUFFIX = "/relationships/hyperlink"
 _MACRO_REL_TYPES = ("oleobject", "package", "control", "vbaproject")
+_MACRO_CONTENT_TYPES = (
+    "macroenabled",
+    "vbaproject",
+    "oleobject",
+    "activex",
+    "vbadata",
+    "olepackage",
+)
 _UNSAFE_TARGET = re.compile(r"[\\\x00-\x1f\x7f-\x9f]")
 _HYPERLINK_TARGET = re.compile(
     r"(?:https?://[^/?#]+|mailto:.+)", re.IGNORECASE | re.ASCII
 )
+
+
+def _is_xml_content_type(content_type: str) -> bool:
+    return "xml" in content_type or "vml" in content_type
+
+
+class ContentTypeMap:
+    """Типы частей OOXML из потокового разбора [Content_Types].xml."""
+
+    def __init__(self) -> None:
+        self._defaults: dict[str, str] = {}
+        self._overrides: dict[str, str] = {}
+
+    def scan(self, tag: str, attrs: dict[str, str]) -> None:
+        """Проверяет все атрибуты на макросы до регистрации типа."""
+        for value in attrs.values():
+            lowered = value.lower()
+            if any(mark in lowered for mark in _MACRO_CONTENT_TYPES):
+                raise make_attachment_error(
+                    "attachment_macro_forbidden",
+                    "Макросный тип содержимого запрещён",
+                )
+        kind = tag.rpartition("}")[2]
+        content_type = attrs.get("ContentType", "").lower()
+        if kind == "Default" and "Extension" in attrs:
+            self._defaults[attrs["Extension"].casefold()] = content_type
+        elif kind == "Override" and "PartName" in attrs:
+            path = attrs["PartName"].replace("\\", "/").lstrip("/")
+            self._overrides[posixpath.normpath(path).casefold()] = content_type
+
+    def is_xml(self, key: str) -> bool:
+        """Явный тип части приоритетнее типа по расширению."""
+        extension = posixpath.splitext(key)[1].removeprefix(".")
+        content_type = self._overrides.get(key, self._defaults.get(extension, ""))
+        return key.endswith((".xml", ".rels", ".vml")) or _is_xml_content_type(content_type)
 
 
 def _external_link() -> AttachmentError:

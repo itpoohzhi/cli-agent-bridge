@@ -185,21 +185,17 @@ def _gif_dimensions(data: bytes) -> tuple[int, int]:
     return int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little")
 
 
-def _iter_webp_chunks(data: bytes, max_chunks: int) -> Iterator[tuple[bytes, int, int]]:
+def _iter_webp_chunks(data: memoryview, budget: Iterator[int]) -> Iterator[tuple[bytes, memoryview]]:
     """Проверяет лимит и границы чанка RIFF вместе с байтом выравнивания."""
-    offset = 12
-    count = 0
-    while offset < len(data):
-        if count >= max_chunks:
+    while data:
+        if next(budget, None) is None:
             raise _invalid("WebP: превышен лимит чанков RIFF")
-        count += 1
-        start = offset + 8
-        size = int.from_bytes(data[offset + 4:start], "little")
-        end = start + size + (size & 1)
+        size = int.from_bytes(data[4:8], "little")
+        end = 8 + size + (size & 1)
         if end > len(data):
             raise _invalid("WebP: чанк выходит за конец потока")
-        yield data[offset:offset + 4], start, size
-        offset = end
+        yield bytes(data[:4]), data[8:8 + size]
+        data = data[end:]
 
 
 def _webp_frame_dimensions(kind: bytes, body: memoryview) -> tuple[int, int]:
@@ -217,23 +213,45 @@ def _webp_frame_dimensions(kind: bytes, body: memoryview) -> tuple[int, int]:
     raise _invalid("WebP: не распознан заголовок кадра")
 
 
+def _check_anmf(body: memoryview, canvas: tuple[int, int] | None, budget: Iterator[int]) -> None:
+    """Проверяет прямоугольник кадра и вложенные чанки в пределах ANMF."""
+    if canvas is None or len(body) < _ANMF_HEADER_LEN:
+        raise _invalid("WebP: ANMF без холста или полного заголовка")
+    half_x, half_y, w, h = (int.from_bytes(body[i:i + 3], "little") for i in range(0, 12, 3))
+    width, height = w + 1, h + 1
+    if 2 * half_x + width > canvas[0] or 2 * half_y + height > canvas[1]:
+        raise _invalid("WebP: кадр выходит за границы холста")
+    has_frame = False
+    for kind, frame in _iter_webp_chunks(body[_ANMF_HEADER_LEN:], budget):
+        if kind in (b"VP8 ", b"VP8L"):
+            if _webp_frame_dimensions(kind, frame) != (width, height):
+                raise _invalid("WebP: размеры кадра не совпадают с ANMF")
+            has_frame = True
+    if not has_frame:
+        raise _invalid("WebP: в ANMF отсутствует кадр с данными")
+
+
 def _webp_dimensions(data: bytes, max_chunks: int) -> tuple[int, int]:
     """Берёт размеры из первого чанка и проверяет весь RIFF, включая хвост."""
     if int.from_bytes(data[4:8], "little") + 8 != len(data):
         raise _invalid("WebP: размер RIFF не совпадает с длиной потока")
-    view = memoryview(data)
-    dimensions = None
-    has_frame = False
-    for kind, start, size in _iter_webp_chunks(data, max_chunks):
-        if dimensions is None:
-            dimensions = _webp_frame_dimensions(kind, view[start:start + size])
-            has_frame = kind != b"VP8X"
-        elif kind in (b"VP8 ", b"VP8L"):
-            _webp_frame_dimensions(kind, view[start:start + size])
+    budget = iter(range(max_chunks))
+    chunks = _iter_webp_chunks(memoryview(data)[12:], budget)
+    first = next(chunks, None)
+    if first is None:
+        raise _invalid("WebP: отсутствует кадр с данными")
+    dimensions = _webp_frame_dimensions(*first)
+    canvas = dimensions if first[0] == b"VP8X" else None
+    has_frame = canvas is None
+    for kind, body in chunks:
+        if kind in (b"VP8 ", b"VP8L"):
+            if _webp_frame_dimensions(kind, body) != dimensions:
+                raise _invalid("WebP: размеры кадра не совпадают с холстом")
             has_frame = True
-        elif kind == b"ANMF" and size > _ANMF_HEADER_LEN:
+        elif kind == b"ANMF":
+            _check_anmf(body, canvas, budget)
             has_frame = True
-    if dimensions is None or not has_frame:
+    if not has_frame:
         raise _invalid("WebP: отсутствует кадр с данными")
     return dimensions
 
