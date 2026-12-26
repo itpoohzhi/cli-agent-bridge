@@ -126,10 +126,8 @@ def persist_post_reserved_outcome(handler: object, outcome: TerminalOutcomeRecor
     """Фиксирует пост-RESERVED исход в sink или ledger обработчика."""
     if not outcome.operation_id:
         return False
-    sink: object = getattr(handler, "_op_ledger_sink", None)
-    if callable(sink):
-        _ = sink(outcome)
-        return True
+    if callable(sink := getattr(handler, "_op_ledger_sink", None)):
+        return bool(sink(outcome))
     ledger: object = getattr(handler, "_op_ledger_v2", None)
     if outcome.code is TerminalOutcomeCode.SUBMISSION_UNKNOWN:
         mark_unknown: object = getattr(ledger, "mark_submission_unknown", None)
@@ -144,9 +142,7 @@ def cli_resident_refusal(exc: ResidentTurnError) -> RouteRefusal:
     raw_status: object = getattr(exc, "status", 502)
     status_code = (
         int(raw_status)
-        if isinstance(raw_status, int)
-        and not isinstance(raw_status, bool)
-        and raw_status >= 400
+        if isinstance(raw_status, int) and not isinstance(raw_status, bool) and raw_status >= 400
         else 502
     )
     raw_body: object = exc.response.body
@@ -155,9 +151,7 @@ def cli_resident_refusal(exc: ResidentTurnError) -> RouteRefusal:
     elif isinstance(raw_body, str):
         response_body = raw_body.encode("utf-8")
     else:
-        response_body = json.dumps(
-            raw_body, ensure_ascii=False, default=str
-        ).encode("utf-8")
+        response_body = json.dumps(raw_body, ensure_ascii=False, default=str).encode("utf-8")
     extra = tuple((k, v) for k, v in _safe_headers(exc.response.headers).items() if k.lower() != "content-type")
     refusal = RouteRefusal(status_code=status_code, response_headers=(*_JSON_HEADERS, *extra), response_body=response_body)
     refusal.local_trusted = True  # pyright: ignore[reportAttributeAccessIssue]
@@ -254,7 +248,19 @@ def handle_json_resident_error(
     if post_outcome is not None:
         log_fn(f"json_resident_error status={post_outcome.http_status} outcome={post_outcome.code.value}")
         lease.record_failure(exc)
-        _ = persist_post_reserved_outcome(handler, post_outcome)
+        has_store = (
+            callable(getattr(handler, "_op_ledger_sink", None))
+            or getattr(handler, "_op_ledger_v2", None) is not None
+        )
+        persisted = persist_post_reserved_outcome(handler, post_outcome)
+        if has_store and not persisted:
+            log_fn(
+                f"json_resident_error_persist_failed outcome={post_outcome.code.value} "
+                f"op={post_outcome.operation_id}"
+            )
+            post_outcome = resolve_outcome(
+                TerminalOutcomeCode.SUBMISSION_UNKNOWN, operation_id=post_outcome.operation_id, detail="persist_failed"
+            )
         send_json_with_headers(
             handler,
             post_outcome.http_status,
@@ -263,9 +269,7 @@ def handle_json_resident_error(
         )
         return
     safe_err = sanitize_log_text(exc.response.message, extra_code=exc.response.code)
-    log_fn(
-        f"json_resident_error status={exc.status} code={exc.response.code} err={safe_err!r}"
-    )
+    log_fn(f"json_resident_error status={exc.status} code={exc.response.code} err={safe_err!r}")
     lease.record_failure(exc)
     send_json_with_headers(handler, exc.status, exc.response.body, exc.response.headers)
 
@@ -278,9 +282,7 @@ def maybe_raise_sse_precommit_refusal(
     log_fn: Callable[[str], None] | None = None,
 ) -> None:
     """Поднимает отказ для смены маршрута только до фазы RESERVED."""
-    if isinstance(exc, ResidentTurnError) and is_precommit(
-        handler, live_sent=live_sent
-    ):
+    if isinstance(exc, ResidentTurnError) and is_precommit(handler, live_sent=live_sent):
         if log_fn is None:
             handler_log = getattr(handler, "log_message", None)
             if callable(handler_log):

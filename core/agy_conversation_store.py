@@ -26,7 +26,6 @@ class ConversationRecord:
 @final
 class AgyConversationStore:
     """LRU-хранилище с TTL и независимыми эпохами инвалидации."""
-
     def __init__(self, *, max_entries: int = 256, ttl_s: float = 1800.0,
                  clock: Callable[[], float] = time.monotonic) -> None:
         self._lock = threading.Lock()
@@ -97,13 +96,17 @@ class AgyConversationStore:
             del self._v2[key]
             return None
         return (entry[0], entry[1], entry[2]) if entry is not None else None
-    def peek_v2(self, key: tuple[str, str]) -> tuple[ConversationRecord, int] | None:
+    def peek_v2_snapshot(self, key: tuple[str, str]) -> tuple[ConversationRecord | None, int, int]:
+        """Возвращает (record, version, v2_epoch) за один захват блокировки."""
         with self._lock:
             live = self._v2_live(key)
             if live is None:
-                return None
+                return None, 0, self._v2_epoch
             self._v2.move_to_end(key)
-            return live[0], live[1]
+            return live[0], live[1], self._v2_epoch
+    def peek_v2(self, key: tuple[str, str]) -> tuple[ConversationRecord, int] | None:
+        record, version, _ = self.peek_v2_snapshot(key)
+        return None if record is None else (record, version)
     def lease_v2(self, key: tuple[str, str], expected_version: int, lease_token: str, *,
                  expected_v2_epoch: int | None = None) -> int | None:
         with self._lock:
@@ -122,8 +125,7 @@ class AgyConversationStore:
         del self._v2[evict_key]
         return True
     def ack_v2(self, key: tuple[str, str], record: ConversationRecord, *,
-               expected_version: int, lease_token: str,
-               expected_v2_epoch: int | None = None) -> tuple[bool, str]:
+               expected_version: int, lease_token: str, expected_v2_epoch: int | None = None) -> tuple[bool, str]:
         with self._lock:
             if expected_v2_epoch is not None and self._v2_epoch != expected_v2_epoch:
                 return False, "resume_conflict"
