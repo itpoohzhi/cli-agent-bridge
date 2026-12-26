@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Callable
 
 from core.sq_cache_lock import LockedCacheMirror
 from core.sq_cache_projection import CoalescingCacheProjector
-from core.sq_checkpoint import HealthCheckpointStore
 from core.sq_config_adapter import SlidingQuarantineConfigAdapter
 from core.sq_episode_policy import is_probe_due
 from core.sq_epoch import EpochOwner
@@ -47,11 +46,10 @@ class SlidingQuarantineRuntime:
         self.scheduler, self._scheduler_config = ProbeScheduler(self._config), self._config
         self.dispatcher, self._explicit_cache_path, self._explicit_checkpoint_path = dispatcher or ProbeDispatcher(), cache_path, checkpoint_path
         path = Path(cache_path or os.environ.get("BRIDGE_QUOTA_CACHE_PATH") or os.path.expanduser("~/.cache/cli-agent-bridge/sq-quota.json"))
-        self._mirror = LockedCacheMirror(path, self._config.max_pairs)
-        self._checkpoint_path = Path(checkpoint_path or os.environ.get("BRIDGE_SQ_CHECKPOINT_PATH", f"{path}.sq-checkpoint"))
-        self.checkpoint = HealthCheckpointStore(self._checkpoint_path, config=self._config)
+        binding = build_storage_binding(LockedCacheMirror(path, self._config.max_pairs), mirror_path=path, explicit_checkpoint_path=checkpoint_path or None, fallback_checkpoint_path=path, config=self._config)
+        self._mirror, self._checkpoint_path, self.checkpoint = binding.mirror, binding.checkpoint_path, binding.checkpoint
         self.projector, self.single_route_gate = CoalescingCacheProjector(), SingleRouteProbeGate()
-        self.effects = RuntimeEffects(self.owner, self.epoch_owner, self.checkpoint, self.projector, self.mirror, self._checkpoint_path, self._config)
+        self.effects = RuntimeEffects(self.owner, self.epoch_owner, self.checkpoint, self.projector, self.mirror, self._checkpoint_path, self._config, bundle_store=binding.bundle_store)
         self._transports: dict[str, str] = {kind.value: kind.value for kind in BackendKind}
         self._started = self._stopped = self._ticking = self._restored = False
         self.wiring: ProbeRegistryWiring | None = None

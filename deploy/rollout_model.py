@@ -21,7 +21,7 @@ from adapters.bridge_env_io import (  # noqa: E402
     read_secure_common_env_bytes,
 )
 from core.bridge_config_domain import EffectiveBridgeConfig  # noqa: E402
-from core.bridge_env_schema import BridgeEnvError, BridgeProfileName  # noqa: E402
+from core.bridge_env_schema import BridgeEnvError, BridgeProfileName, validate_quarantine_v2_binding  # noqa: E402
 from core.env_hot_reload import parse_env_text, resolve_env_file_path  # noqa: E402
 
 
@@ -74,6 +74,8 @@ class Generation(NamedTuple):
     writes: tuple[Path, ...] = ()
     env: tuple[tuple[str, str], ...] = ()
     effective: EffectiveBridgeConfig | None = None
+    quota_cache_path: Path | None = None
+    sq_checkpoint_path: Path | None = None
 
 
 def validate_finite_float(value: object, name: str, *, allow_zero: bool) -> float:
@@ -165,14 +167,31 @@ def _resolved(raw: str | None) -> Path:
     return Path(raw).resolve()
 
 
-def _load_effective(profile: ServiceProfile, raw_env: Mapping[str, str]) -> EffectiveBridgeConfig:
+def _generation_env(
+    profile: ServiceProfile, raw_env: Mapping[str, str],
+) -> tuple[Mapping[str, str], EffectiveBridgeConfig | None]:
+    effective: EffectiveBridgeConfig | None = None
+    env = raw_env
     try:
-        return load_effective_bridge_config(
-            profile=cast(BridgeProfileName, profile.name),
-            generation_env=raw_env,
-        )
+        if "BRIDGE_COMMON_ENV_FILE" in raw_env:
+            effective = load_effective_bridge_config(
+                profile=cast(BridgeProfileName, profile.name),
+                generation_env=raw_env,
+            )
+            env = effective.env_dict()
+        validate_quarantine_v2_binding(env)
     except BridgeEnvError as exc:
         raise RolloutError(f"STOP: {exc}") from None
+    return env, effective
+
+
+def _sq_path(env: Mapping[str, str], key: str) -> Path | None:
+    if key not in env:
+        return None
+    raw = env[key]
+    if not Path(raw).is_absolute():
+        raise RolloutError(f"STOP: {key} must be an absolute path")
+    return _resolved(raw)
 
 
 def generation(path: Path, profile: ServiceProfile = HUB_PROFILE) -> Generation:
@@ -184,12 +203,7 @@ def generation(path: Path, profile: ServiceProfile = HUB_PROFILE) -> Generation:
     timeout = data["ExitTimeOut"]
     if type(timeout) is not int or timeout <= 0 or not re.fullmatch(r"[\w.-]+", cast(str, data["Label"])):
         raise RolloutError("STOP: invalid generation label or ExitTimeOut")
-    effective: EffectiveBridgeConfig | None = None
-    if "BRIDGE_COMMON_ENV_FILE" in raw_env:
-        effective = _load_effective(profile, raw_env)
-        env = effective.env_dict()
-    else:
-        env = raw_env
+    env, effective = _generation_env(profile, raw_env)
     if "BRIDGE_EXIT_TIMEOUT_S" in env and int(env["BRIDGE_EXIT_TIMEOUT_S"]) != timeout:
         raise RolloutError("BRIDGE_EXIT_TIMEOUT_S must match ExitTimeOut")
     if missing := [name for name in profile.required_envs if not env.get(name)]:
@@ -208,17 +222,14 @@ def generation(path: Path, profile: ServiceProfile = HUB_PROFILE) -> Generation:
     extra = [_resolved(env[name]) for name in ("AGY_WORKSPACE", "AGY_BRIDGE_CLEAN_HOME") if env.get(name)]
     if effective is not None and raw_env.get("BRIDGE_DYNAMIC_CONFIG_PATH"):
         extra.append(_resolved(raw_env["BRIDGE_DYNAMIC_CONFIG_PATH"]))
+    quota_cache_path = _sq_path(env, "BRIDGE_QUOTA_CACHE_PATH")
+    sq_checkpoint_path = _sq_path(env, "BRIDGE_SQ_CHECKPOINT_PATH")
+    for storage_path in (quota_cache_path, sq_checkpoint_path):
+        if storage_path is not None:
+            extra.extend((storage_path.parent, storage_path))
     writes = (state, workspace, working, *extra, *logs)
     return Generation(
-        cast(str, data["Label"]),
-        int(env[profile.port_env]),
-        state,
-        path,
-        release,
-        workspace,
-        timeout,
-        entry,
-        writes,
-        tuple(sorted(env.items())),
-        effective,
+        cast(str, data["Label"]), int(env[profile.port_env]), state, path, release,
+        workspace, timeout, entry, writes, tuple(sorted(env.items())), effective,
+        quota_cache_path=quota_cache_path, sq_checkpoint_path=sq_checkpoint_path,
     )

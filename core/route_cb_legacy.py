@@ -1,11 +1,14 @@
 """Legacy-error classification, Retry-After header normalization, and 429 quota helpers."""
 from __future__ import annotations
 
+import logging
 import math
+import time
 from typing import Any
 
-from core.quarantine_cache_sync import canonical_transport, cooldown_floor
 from core.local_backpressure import is_trusted_local_backpressure
+from core.quarantine_cache_sync import canonical_transport, cooldown_floor
+from core.quota_classifier import _header_seconds
 from core.refusal_error_view import extract_refusal_error_view
 from core.route_attempts import RouteFailover, RouteRefusal
 
@@ -20,27 +23,24 @@ def refusal_detail(error: RouteRefusal) -> str:
 
 def _with_retry_after(error: RouteRefusal, retry_after_s: int) -> RouteRefusal:
     """Add or raise Retry-After header on a RouteRefusal."""
-    headers = list(error.response_headers)
-    existing = 0
-    for k, v in headers:
-        if k.lower() == "retry-after":
-            try:
-                existing = max(existing, int(float(v)))
-            except ValueError:
-                pass
-    if retry_after_s > existing:
-        headers = [(k, v) for k, v in headers if k.lower() != "retry-after"]
-        headers.append(("Retry-After", str(retry_after_s)))
-    return RouteRefusal(error.status_code, tuple(headers), error.response_body)
+    headers = error.response_headers
+    now = time.time()
+    existing = (_header_seconds(v, now) or 0 for k, v in headers if k.lower() == "retry-after")
+    if retry_after_s > max(existing, default=0):
+        headers = tuple((k, v) for k, v in headers if k.lower() != "retry-after")
+        headers += (("Retry-After", str(retry_after_s)),)
+    return RouteRefusal(error.status_code, headers, error.response_body)
 
 
 def apply_quota_429(error: RouteRefusal, qdec: Any, host: Any, origin_route_id: str) -> RouteRefusal:
     """Record quota cooldown in the host cache and augment the refusal with Retry-After."""
     ttl_s = max(cooldown_floor(), float(qdec.reset_s))
     if (cache := getattr(host, "_QUOTA_CB_CACHE", None)) is not None and hasattr(cache, "record_429"):
-        cache.record_429(origin_route_id, ttl_s=ttl_s, reason=qdec.reason)
-        if (canonical := canonical_transport(origin_route_id)) != origin_route_id:
-            cache.record_429(canonical, ttl_s=ttl_s, reason=qdec.reason)
+        for key in dict.fromkeys((origin_route_id, canonical_transport(origin_route_id))):
+            try:
+                cache.record_429(key, ttl_s=ttl_s, reason=qdec.reason)
+            except OSError as exc:
+                logging.getLogger(__name__).warning("Quota cache unavailable (%s)", type(exc).__name__)
     return _with_retry_after(error, math.ceil(ttl_s))
 
 
