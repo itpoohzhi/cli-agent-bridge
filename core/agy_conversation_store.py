@@ -30,36 +30,28 @@ class ConversationRecord:
 
 @final
 class AgyConversationStore:
-    """LRU-хранилище с TTL и эпохой инвалидации."""
+    """LRU-хранилище с TTL и независимыми эпохами инвалидации."""
 
-    def __init__(
-        self,
-        *,
-        max_entries: int = 256,
-        ttl_s: float = 1800.0,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
+    def __init__(self, *, max_entries: int = 256, ttl_s: float = 1800.0,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self._lock = threading.Lock()
-        self._records: OrderedDict[tuple[str, str], tuple[ConversationRecord, float]] = (
-            OrderedDict()
-        )
+        self._records: OrderedDict[tuple[str, str], tuple[ConversationRecord, float]] = OrderedDict()
+        self._v2: OrderedDict[tuple[str, str], tuple[ConversationRecord, int, str, float]] = OrderedDict()
         self._epoch: int = 0
+        self._v2_epoch: int = 0
         self._max_entries = max(1, int(max_entries))
         self._ttl_s = float(ttl_s)
         self._clock = clock
 
     @property
     def epoch(self) -> int:
-        """Текущая эпоха; растёт при каждом clear()."""
         with self._lock:
             return self._epoch
 
     def current_epoch(self) -> int:
-        """Метод-эквивалент свойства epoch."""
         return self.epoch
 
     def peek(self, key: tuple[str, str]) -> ConversationRecord | None:
-        """Возвращает живую запись, не изымая её, и освежает LRU-позицию."""
         with self._lock:
             record = self._live_record(key)
             if record is not None:
@@ -67,7 +59,6 @@ class AgyConversationStore:
             return record
 
     def claim(self, key: tuple[str, str], record: ConversationRecord) -> int | None:
-        """Изымает совпадающую запись и возвращает эпоху захвата."""
         with self._lock:
             existing = self._live_record(key)
             if existing is None or existing != record:
@@ -75,15 +66,8 @@ class AgyConversationStore:
             _ = self._records.pop(key)
             return self._epoch
 
-    def commit(
-        self,
-        key: tuple[str, str],
-        record: ConversationRecord,
-        *,
-        expected_epoch: int,
-        is_enabled: Callable[[], bool] | None = None,
-    ) -> bool:
-        """Сохраняет запись, если resume включён и эпоха не изменилась."""
+    def commit(self, key: tuple[str, str], record: ConversationRecord, *,
+               expected_epoch: int, is_enabled: Callable[[], bool] | None = None) -> bool:
         if is_enabled is not None and not is_enabled():
             return False
         with self._lock:
@@ -96,7 +80,6 @@ class AgyConversationStore:
             return True
 
     def clear(self) -> int:
-        """Удаляет все записи, сдвигает эпоху и возвращает число удалённых."""
         with self._lock:
             removed = len(self._records)
             self._records.clear()
@@ -104,7 +87,6 @@ class AgyConversationStore:
             return removed
 
     def size(self) -> int:
-        """Число записей, включая ещё не вычищенные просроченные."""
         with self._lock:
             return len(self._records)
 
@@ -112,12 +94,65 @@ class AgyConversationStore:
         return now - ts >= self._ttl_s
 
     def _live_record(self, key: tuple[str, str]) -> ConversationRecord | None:
-        """Вызывается только под lock; просроченную запись удаляет."""
         entry = self._records.get(key)
-        if entry is None:
-            return None
-        record, ts = entry
-        if self._expired(ts, self._clock()):
+        if entry is not None and self._expired(entry[1], self._clock()):
             del self._records[key]
             return None
-        return record
+        return entry[0] if entry is not None else None
+
+    def _v2_live(self, key: tuple[str, str]) -> tuple[ConversationRecord, int, str] | None:
+        entry = self._v2.get(key)
+        if entry is not None and self._expired(entry[3], self._clock()):
+            del self._v2[key]
+            return None
+        return (entry[0], entry[1], entry[2]) if entry is not None else None
+
+    def peek_v2(self, key: tuple[str, str]) -> tuple[ConversationRecord, int] | None:
+        with self._lock:
+            live = self._v2_live(key)
+            if live is None:
+                return None
+            self._v2.move_to_end(key)
+            return live[0], live[1]
+
+    def lease_v2(self, key: tuple[str, str], expected_version: int, lease_token: str) -> int | None:
+        with self._lock:
+            live = self._v2_live(key)
+            if live is None or live[1] != expected_version or (live[2] and live[2] != lease_token):
+                return None
+            self._v2[key] = (live[0], live[1], lease_token, self._v2[key][3])
+            self._v2.move_to_end(key)
+            return live[1]
+
+    def ack_v2(self, key: tuple[str, str], record: ConversationRecord, *,
+               expected_version: int, lease_token: str) -> tuple[bool, str]:
+        with self._lock:
+            live = self._v2_live(key)
+            if live is None and expected_version != 0:
+                return False, "resume_conflict"
+            if live is not None and (live[1], live[2]) != (expected_version, lease_token):
+                return False, "resume_conflict"
+            self._v2[key] = (record, expected_version + 1, "", self._clock())
+            self._v2.move_to_end(key)
+            while live is None and len(self._v2) > self._max_entries:
+                _ = self._v2.popitem(last=False)
+            return True, ""
+
+    def release_v2(self, key: tuple[str, str], lease_token: str) -> bool:
+        with self._lock:
+            live = self._v2_live(key)
+            if live is None or not lease_token or live[2] != lease_token:
+                return False
+            self._v2[key] = (live[0], live[1], "", self._v2[key][3])
+            return True
+
+    def clear_v2(self) -> int:
+        with self._lock:
+            removed = len(self._v2)
+            self._v2.clear()
+            self._v2_epoch += 1
+            return removed
+
+    def size_v2(self) -> int:
+        with self._lock:
+            return len(self._v2)
