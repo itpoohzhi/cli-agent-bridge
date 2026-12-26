@@ -97,12 +97,12 @@ def _send_turn_input(driver: Any, handle: Any, prompt: str, turn_context: dict[s
         raise TurnBindingError("missing_or_stale_turn_binding")
     if (lease := turn_context.get("_exec_lease")) is not None:
         svc = turn_context.get("_exec_service")
-        if svc is None or not svc.revalidate_lease(lease):
-            raise PreDispatchResidentError("exec_profile_forbidden", 403)
-        if lease.phase == "AUTHORIZED" and not lease.mark_possible_effect():
-            raise PreDispatchResidentError("exec_lease_revoked", 403)
-        elif lease.phase != "POSSIBLE_EFFECT":
-            raise PreDispatchResidentError("exec_lease_revoked", 403)
+        _fail_if(svc is None or not svc.revalidate_lease(lease), PreDispatchResidentError("exec_profile_forbidden", 403))
+        _fail_if(lease.phase == "AUTHORIZED" and not lease.mark_possible_effect(), PreDispatchResidentError("exec_lease_revoked", 403))
+        _fail_if(lease.phase != "POSSIBLE_EFFECT", PreDispatchResidentError("exec_lease_revoked", 403))
+    _ = turn_context.pop("cli_argv", None)
+    if cli_argv := getattr(handle, "cli_argv", None):
+        turn_context["cli_argv"] = cli_argv
     write_turn_input(handle, driver.encode_turn(prompt, turn_context), turn_context.get("cancel_event"))
 def _decode_tagged_line(driver: Any, handle: Any, tagged: Any, turn_ctx: dict[str, Any], timeout_s: float = 10.0) -> tuple[DecodedChunk | None, bool, bool]:
     chunk: DecodedChunk | None = None

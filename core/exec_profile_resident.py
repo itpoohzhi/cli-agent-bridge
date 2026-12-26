@@ -183,7 +183,7 @@ def _resident_context(
     """Копирует клиентский контекст, удаляя недоверенные execution-поля."""
     raw: object = data.get("turn_context")
     context = dict(cast(Mapping[str, Any], raw)) if isinstance(raw, Mapping) else {}
-    for key in ("exec_plan", "_exec_plan", "_exec_lease", "_exec_service", "images", "suppress_builtin_tools"):
+    for key in ("exec_plan", "_exec_plan", "_exec_lease", "_exec_service", "images", "suppress_builtin_tools", "cli_argv"):
         _ = context.pop(key, None)
     context = attach_claude_content_blocks(adapter._protocol, data, envelope, context)
     attachments = _server_attachments(adapter._protocol, data)

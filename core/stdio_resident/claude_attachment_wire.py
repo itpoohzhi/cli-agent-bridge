@@ -163,32 +163,53 @@ def encode_attachment_block(block: AttachmentBlock) -> dict[str, object]:
     return _attachment_block(block).as_dict()
 
 
-def _zero_canon_arg_allowed(
-    argv: Sequence[object], index: int, arg: object, tools_index: int | None,
-) -> bool:
-    if not isinstance(arg, str) or arg in ("--", "--add-dir"):
+_ZERO_CANON_SWITCHES: Final = frozenset({
+    "--print", "-p", "--include-partial-messages", "--verbose",
+    "--disable-slash-commands", "--no-session-persistence", "--strict-mcp-config",
+    "--exclude-dynamic-system-prompt-sections",
+})
+_ZERO_CANON_VALUES: Final = {
+    "--input-format": "stream-json",
+    "--output-format": "stream-json",
+    "--setting-sources": "user",
+    "--tools": "",
+}
+_ZERO_CANON_REQUIRED: Final = frozenset({
+    "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "--tools",
+})
+
+
+def _zero_canon_operand(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and not value.startswith("-")
+
+
+def _zero_canon_value_allowed(flag: str, value: object, seen: set[str]) -> bool:
+    if flag in ("--tools", "--setting-sources") and flag in seen:
         return False
-    if arg.startswith(("--add-dir=", "--tools=", "--no-session-persistence=")):
-        return False
-    if arg == "--tools":
-        return tools_index is None and index + 1 < len(argv) and argv[index + 1] == ""
-    # У вариативного --tools после пустой строки не должно быть второго значения.
-    return tools_index is None or index != tools_index + 2 or arg.startswith("-")
+    if flag in ("--model", "--effort"):
+        return _zero_canon_operand(value)
+    return isinstance(value, str) and value == _ZERO_CANON_VALUES.get(flag)
 
 
 def _zero_canon_argv(argv: object) -> bool:
     if not isinstance(argv, Sequence) or isinstance(argv, (str, bytes)):
         return False
-    tools_index: int | None = None
-    no_persistence = False
-    for index, arg in enumerate(argv):
-        if not _zero_canon_arg_allowed(argv, index, arg, tools_index):
+    args = iter(argv)
+    if not _zero_canon_operand(next(args, None)):
+        return False
+    seen: set[str] = set()
+    for arg in args:
+        if not isinstance(arg, str):
             return False
-        if arg == "--no-session-persistence":
-            no_persistence = True
-        if arg == "--tools":
-            tools_index = index
-    return tools_index is not None and no_persistence
+        if arg in _ZERO_CANON_SWITCHES:
+            seen.add(arg)
+            continue
+        flag, sep, inline = arg.partition("=")
+        value = inline if sep else next(args, None)
+        if not _zero_canon_value_allowed(flag, value, seen):
+            return False
+        seen.add(flag)
+    return _ZERO_CANON_REQUIRED <= seen
 
 
 def encode_attachment_turn(
@@ -202,9 +223,7 @@ def encode_attachment_turn(
     if not has_attachments(attachment_set):
         cached = _cached_text_blocks(context.get("claude_content_blocks"))
         return _encode_payload(cached or prompt, context)
-    if context.get("suppress_builtin_tools") is not True or (
-        "cli_argv" in context and not _zero_canon_argv(context["cli_argv"])
-    ):
+    if context.get("suppress_builtin_tools") is not True or not _zero_canon_argv(context.get("cli_argv")):
         raise make_attachment_error(
             "zero_canon_required", "attachments require Zero-Canon tools suppression"
         )
