@@ -1,7 +1,7 @@
 {
-  "compiled_at": "2026-12-26T03:03:08+0300",
+  "compiled_at": "2026-12-26T05:13:24+0300",
   "compiler_version": 1,
-  "fleet_sha256": "fba31c0719c01e531d4bff396b39a3b161348f599e7823e5cc5f83b8de1712e0",
+  "fleet_sha256": "f0f855bb47320c9f7b2d03e3a3d6db0b75d9cbeffa4bfdb4ca5bccd709a6d3ff",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
@@ -25,6 +25,7 @@
       "neuralwatt.yaml": "001ae3279579f44ebf2684f4c892303ee2f860fbb20823aa05acbf51ebab6e1a",
       "openai-key-2.yaml": "1478a3b76bf106fe3ba224f4a29302eadd142aa81de628d465b9b9cdb71e78d6",
       "openai-key-3.yaml": "5861a72e452d86474e6602475d4b33ed5519a87e1a1f86f7b3acd958f7a8b752",
+      "opencode-go-breakglass.yaml": "acb9f9c99b9f20a6cf7593d020f261541c3d0041e1d5e7d103cf9f227f0bec14",
       "opencode-go-claude.yaml": "ffc222d915481eac07cb90035b7507bf0f5565eeb1741ba245fa55c30133358b",
       "opencode-go-step.yaml": "2cef1fda3f1dcf571d2e00950c0e2a2ac0dc4ac2819d1b570725ff7c41b19e5f",
       "opencode-go-sub1.yaml": "cfec5e987e81f50f9e2f1db08296d7b39ce6a91c53f1ff09d52f34a31a2d9913",
@@ -38,7 +39,7 @@
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "7ef8b571dcd00fafaa0ed1ccc6e1bc9e62a47f2ec7cbbebb280d94bb0f39a85c"
+    "manifests_sha256": "e35516e80a1a8f4b6e6e433a61b360f4eb465bd8276fc11d90e49828106f773c"
   },
   "models": {
     "beam-free": {
@@ -761,7 +762,11 @@
       "status": "quarantine"
     },
     "opencode-go/glm-5.3": {
-      "alternates": [],
+      "alternates": [
+        {
+          "provider": "opencode-go-breakglass"
+        }
+      ],
       "efforts_proven": [],
       "family": "Zhipu",
       "family_source": "exact_map",
@@ -1355,6 +1360,55 @@
       "max_concurrent": 20,
       "quota_group": "opencode-go",
       "timeout_s": 600
+    },
+    "opencode-go-breakglass": {
+      "allow_base_url": [
+        {
+          "host": "127.0.0.1",
+          "path_prefix": "/go/v1",
+          "port": 10830,
+          "scheme": "http"
+        }
+      ],
+      "bridge": true,
+      "direct": {
+        "http": {
+          "api_key_ref": {
+            "fallback_file": "~/.config/opencode/opencode-go.key",
+            "file_from_json": {
+              "key": "provider.opencode-go.options.apiKey",
+              "path": "~/.config/opencode/opencode.json",
+              "unwrap_file_ref": true
+            }
+          },
+          "base_url": "http://127.0.0.1:10830/go/v1",
+          "headers_from_json": {
+            "forbid_ua_prefix": [
+              "python"
+            ],
+            "key": "provider.opencode-go.options.headers",
+            "path": "~/.config/opencode/opencode.json",
+            "pick": [
+              "User-Agent"
+            ],
+            "required": []
+          },
+          "path": "/chat/completions",
+          "per_request_headers": {
+            "x-opencode-session": "{session_affinity}"
+          },
+          "response": {
+            "field": "choices[0].message.content"
+          },
+          "stream": true
+        },
+        "type": "http"
+      },
+      "enabled": false,
+      "kind": "passthrough",
+      "max_concurrent": 1,
+      "quota_group": "opencode-go-breakglass",
+      "timeout_s": 180
     },
     "opencode-go-claude": {
       "allow_base_url": [
