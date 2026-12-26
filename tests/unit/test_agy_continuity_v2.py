@@ -11,18 +11,14 @@ from unittest.mock import Mock
 import pytest
 
 from adapters import agy_turn_resume as turns
-from adapters.agy_resume_guard import ResumeCidMismatch
+from adapters.agy_resume_guard import ResumeCidMismatch, ResumeLineGuard
 from core import agy_conversation_store as stores, backend_adapter as backend, resident_failover as failover, route_attempts as route, terminal_outcome_v2 as outcomes
 from core.agy_resume_policy import map_v2_settle_outcome
 from core.operation_ledger_v2 import LedgerDecision, OperationLedgerV2
 from core.stdio_resident import turn_error_sse as sse
 from core.terminal_outcome_v2 import OperationPhase as Phase, TerminalOutcomeCode as Code
-
-_P1 = "ORIGINAL_PREFIX\n" + "a" * 310_000
-_DELTA = "\n\n[assistant]\ne0\n\n[user]\nu1"
+_P1, _DELTA, _CONFLICT = "ORIGINAL_PREFIX\n" + "a" * 310_000, "\n\n[assistant]\ne0\n\n[user]\nu1", (False, "resume_conflict")
 _P2 = _P1 + _DELTA
-_CONFLICT = (False, "resume_conflict")
-
 @dataclass(frozen=True)
 class _Rig:
     store: stores.AgyConversationStore
@@ -31,7 +27,6 @@ class _Rig:
     v2_on: dict[str, bool]
     key: tuple[str, str]
     checkpoint: stores.ConversationRecord
-
 def _request(prompt: str, op_id: str) -> turns.ResumeRequest:
     ident = cast("Any", SimpleNamespace(scoped_session_id="scoped-1", ephemeral=False))
     ctx = backend.TurnContext(model="m", effort="e", prompt=prompt, images=(), emulate_tools=True, resident_identity=ident, owner_hash="owner", conversation_id="", conversation_ephemeral=False)
@@ -72,27 +67,22 @@ def _assert_reset(error: outcomes.ResumeV2ConflictError, code: Code) -> None:
     outcome = error.outcome
     assert (outcome.code, outcome.http_status, outcome.headers_dict()["X-Resume-Reset"]) == (code, 409, "cold")
 def _rf_exc() -> sse.ResidentTurnError:
-    err = {"error": {"message": "boom", "type": "upstream_error", "code": "resident_unavailable"}}
-    return sse.ResidentTurnError(sse.TurnErrorResponse(503, "upstream_error", "resident_unavailable", "boom", 'data: {"error":{"message":"boom"}}\n\ndata: [DONE]\n\n', err))
-
+    return sse.ResidentTurnError(sse.TurnErrorResponse(503, "upstream_error", "resident_unavailable", "boom", 'data: {\"error\":{\"message\":\"boom\"}}\n\ndata: [DONE]\n\n', {"error": {"message": "boom", "type": "upstream_error", "code": "resident_unavailable"}}))
 def test_legacy_and_v2_namespaces_are_isolated(rig: _Rig, tmp_path: Path) -> None:
     path = tmp_path / "off.sqlite3"
     _run(_off_resume(path), _P1, "op-off")
     assert not path.exists() and rig.store.commit(rig.key, rig.checkpoint, expected_epoch=rig.store.epoch)
     assert rig.store.claim(rig.key, rig.checkpoint) is not None and rig.store.peek_v2(rig.key) == (rig.checkpoint, 1)
-    assert rig.store.commit(rig.key, rig.checkpoint, expected_epoch=rig.store.epoch)
-    assert rig.store.clear_v2() == 1 and rig.store.clear() == 1
+    assert rig.store.commit(rig.key, rig.checkpoint, expected_epoch=rig.store.epoch) and rig.store.clear_v2() == 1 and rig.store.clear() == 1
 def test_cas_lease_release_and_matching_update(rig: _Rig) -> None:
     assert rig.store.lease_v2(rig.key, 1, "") is None and rig.store.lease_v2(rig.key, 0, "stale") is None
     assert rig.store.lease_v2(rig.key, 1, "owner") is not None and rig.store.lease_v2(rig.key, 1, "other") is None
-    for key, token in ((rig.key, "other"), (rig.key, ""), (("missing", "f"), "owner")):
-        assert rig.store.release_v2(key, token) is False
+    assert all(rig.store.release_v2(k, t) is False for k, t in ((rig.key, "other"), (rig.key, ""), (("missing", "f"), "owner")))
     assert rig.store.release_v2(rig.key, "owner") and rig.store.peek_v2(rig.key) == (rig.checkpoint, 1)
     assert rig.store.lease_v2(rig.key, 1, "other") is not None and rig.store.ack_v2(rig.key, rig.checkpoint, expected_version=1, lease_token="other")[0]
     epoch = rig.store.v2_epoch
     assert rig.store.peek_v2(rig.key) == (rig.checkpoint, 2) and rig.store.clear_v2() == 1
-    assert rig.store.ack_v2(rig.key, rig.checkpoint, expected_version=1, lease_token="other") == _CONFLICT
-    assert rig.store.ack_v2(rig.key, rig.checkpoint, expected_version=0, lease_token="", expected_v2_epoch=epoch) == _CONFLICT
+    assert rig.store.ack_v2(rig.key, rig.checkpoint, expected_version=1, lease_token="other") == _CONFLICT and rig.store.ack_v2(rig.key, rig.checkpoint, expected_version=0, lease_token="", expected_v2_epoch=epoch) == _CONFLICT
 @pytest.mark.parametrize("elapsed", [0, 10**9], ids=["lru", "ttl"])
 def test_leased_checkpoint_survives_ttl_and_lru(rig: _Rig, monkeypatch: pytest.MonkeyPatch, elapsed: int) -> None:
     clock = Mock(return_value=1.0)
@@ -112,7 +102,6 @@ def test_stale_writer_preserves_checkpoint(rig: _Rig, version: int, token: str) 
 def test_peek_v2_snapshot_hit_and_miss(rig: _Rig) -> None:
     assert rig.store.peek_v2_snapshot(rig.key) == (rig.checkpoint, 1, rig.store.v2_epoch)
     assert rig.store.peek_v2_snapshot(("missing", "f")) == (None, 0, rig.store.v2_epoch)
-
 def test_turn_failed_preserves_acked_checkpoint(rig: _Rig) -> None:
     def check_resume(attempt: turns.ResumeAttempt) -> None:
         record = rig.ledger.get_record("op-failed")
@@ -200,10 +189,7 @@ def test_ledger_guards_targetless_legacy_and_missing_op_id(rig: _Rig, tmp_path: 
     with pytest.raises(outcomes.LedgerBlockedError):
         rig.resume.run(request, execute=lambda _: _result())
     ctx = request.ctx
-    for op_id, bypass in (
-        ("op-img", replace(ctx, images=(cast("Any", object()),))), ("op-no-tools", replace(ctx, emulate_tools=False)),
-        ("op-ephemeral", replace(ctx, conversation_ephemeral=True)), ("op-no-identity", replace(ctx, resident_identity=None)),
-    ):
+    for op_id, bypass in (("op-img", replace(ctx, images=(cast("Any", object()),))), ("op-no-tools", replace(ctx, emulate_tools=False)), ("op-ephemeral", replace(ctx, conversation_ephemeral=True)), ("op-no-identity", replace(ctx, resident_identity=None))):
         assert rig.resume.run(replace(request, ctx=bypass, operation_id=op_id), execute=lambda _: _result()).rc == 0
         _assert_ledger(rig, op_id, Phase.TERMINAL, Code.COMPLETED)
     rig.v2_on["v"] = False
@@ -211,9 +197,7 @@ def test_ledger_guards_targetless_legacy_and_missing_op_id(rig: _Rig, tmp_path: 
     _assert_ledger(rig, "op-leg-led", Phase.TERMINAL, Code.COMPLETED)
     path = tmp_path / "zero.sqlite3"
     zero = turns.AgyTurnResume(stores.AgyConversationStore(), enabled=lambda: True, v2_enabled=lambda: True, ledger_v2=OperationLedgerV2(path, enabled=lambda: True, owner_token="qa"))
-    for op_id in ("", "op-zero"):
-        assert zero.run(replace(request, is_zero_canon=True, operation_id=op_id), execute=lambda _: _result()).rc == 0
-    assert not path.exists()
+    assert all(zero.run(replace(request, is_zero_canon=True, operation_id=op_id), execute=lambda _: _result()).rc == 0 for op_id in ("", "op-zero")) and not path.exists()
 def test_dispatch_cas_false_blocks_execute(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[turns.ResumeAttempt] = []
     monkeypatch.setattr(OperationLedgerV2, "mark_dispatched", lambda *_args, **_kwargs: False)
@@ -227,7 +211,6 @@ def test_reserve_disabled_drops_ledger_and_skips_dispatch(rig: _Rig, monkeypatch
     monkeypatch.setattr(OperationLedgerV2, "mark_dispatched", dispatched)
     assert _run(rig.resume, _P2, "op-disabled", calls.append).rc == 0 and len(calls) == 1
     dispatched.assert_not_called()
-
 @pytest.mark.parametrize("via_attempt", [True, False])
 @pytest.mark.parametrize(("phase", "code"), [(None, None), (Phase.ADMITTED, None), (Phase.QUEUED, None), (Phase.RESERVED, "submission_unknown"), (Phase.DISPATCHED, "submission_unknown"), (Phase.SUBMISSION_UNKNOWN, "submission_unknown"), ("UNKNOWN_BAD_PHASE", "submission_unknown"), (Phase.TERMINAL, "turn_failed")])
 def test_resident_failover_boundary_and_persist(via_attempt: bool, phase: Phase | str | None, code: str | None) -> None:
@@ -270,21 +253,15 @@ def test_resident_failover_sink_false_downgrades_terminal() -> None:
     assert (status, payload["code"], payload["retryable"]) == (502, "submission_unknown", False)
 def test_off_restart_zero_side_effect_and_dual_read(tmp_path: Path) -> None:
     path = tmp_path / "off.sqlite3"
-    _run(_off_resume(path), _P1, "op-off")
-    _run(_off_resume(path), _P1, "op-restart")
-    assert not path.exists()
-    done = outcomes.parse_turn_record({"schema_version": "agy-turn/1", "reason": "done"})
-    reset = outcomes.parse_turn_record({"schema_version": "agy-turn/1", "reason": "resume_conflict_reset_cold"})
-    assert (done.schema_version, done.code, done.http_status) == ("agy-turn/1", Code.COMPLETED, 200)
-    assert (reset.code, reset.http_status, reset.headers_dict()["X-Resume-Reset"]) == (Code.PROMPT_REWRITTEN, 409, "cold")
-    for reason, code in (("resume_conflict", Code.RESUME_CONFLICT), ("submission_unknown", Code.SUBMISSION_UNKNOWN), ("flag_off_inflight", Code.COMPLETED)):
-        assert map_v2_settle_outcome(reason) == code
+    assert _run(_off_resume(path), _P1, "op-off").rc == 0 and _run(_off_resume(path), _P1, "op-restart").rc == 0 and not path.exists()
+    done, reset = outcomes.parse_turn_record({"schema_version": "agy-turn/1", "reason": "done"}), outcomes.parse_turn_record({"schema_version": "agy-turn/1", "reason": "resume_conflict_reset_cold"})
+    assert (done.schema_version, done.code, done.http_status, reset.code, reset.http_status, reset.headers_dict()["X-Resume-Reset"]) == ("agy-turn/1", Code.COMPLETED, 200, Code.PROMPT_REWRITTEN, 409, "cold")
+    assert all(map_v2_settle_outcome(r) == c for r, c in (("resume_conflict", Code.RESUME_CONFLICT), ("submission_unknown", Code.SUBMISSION_UNKNOWN), ("flag_off_inflight", Code.COMPLETED)))
 def test_injected_enabled_skips_v2_config_open(monkeypatch: pytest.MonkeyPatch) -> None:
     opened = Mock(wraps=os.open)
     monkeypatch.setattr(os, "open", opened)
     _run(turns.AgyTurnResume(stores.AgyConversationStore(), enabled=lambda: True), "prompt", "op-config")
-    paths = (call.args[0] if call.args else call.kwargs["path"] for call in opened.call_args_list)
-    assert all(Path(os.fsdecode(path)).name != "dynamic_config.json" for path in paths)
+    assert all(Path(os.fsdecode(call.args[0] if call.args else call.kwargs["path"])).name != "dynamic_config.json" for call in opened.call_args_list)
 def test_ledger_blocked_does_not_leak_lease(rig: _Rig) -> None:
     with pytest.raises(outcomes.LedgerBlockedError):
         _run(rig.resume, _P2, "op-t1")
@@ -293,3 +270,28 @@ def test_completed_op_live_replay_raises_already_completed(rig: _Rig) -> None:
     with pytest.raises(outcomes.LedgerAlreadyCompletedError):
         _run(rig.resume, _P1, "op-t1")
     assert rig.store.peek_v2(rig.key) == (rig.checkpoint, 1) and rig.store.lease_v2(rig.key, 1, "free") is not None
+def test_legacy_resume_guard_rejected_closes_turn_failed(rig: _Rig) -> None:
+    rig.v2_on["v"] = False
+    rig.resume._sync_config(True)  # pyright: ignore[reportPrivateUsage]
+    assert rig.store.commit(rig.key, rig.checkpoint, expected_epoch=rig.store.epoch)
+    def execute(attempt: turns.ResumeAttempt) -> backend.TurnResult:
+        guard = attempt.guard
+        assert attempt.is_resume and isinstance(guard, ResumeLineGuard) and bool(getattr(guard, "_enabled", False)) and not guard.ended_on_result
+        return _result(0)
+    assert rig.resume.run(_request(_P2, "op-leg-guard"), execute=execute).rc == 0
+    _assert_ledger(rig, "op-leg-guard", Phase.TERMINAL, Code.TURN_FAILED)
+def test_deferred_prepare_conflict_closes_reserved_row(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[turns.ResumeAttempt] = []
+    owner: Any = next(o for o in (turns, turns.AgyTurnResume, OperationLedgerV2) if hasattr(o, "_live_operation"))
+    monkeypatch.setattr(owner, "_live_operation", lambda *_a, **_kw: True)
+    with pytest.raises(outcomes.ResumeV2ConflictError) as caught:
+        _run(rig.resume, _P2.replace("ORIGINAL_PREFIX", "REWRITTEN_PREFIX", 1), "op-ttl-conflict", calls.append)
+    _assert_reset(caught.value, Code.PROMPT_REWRITTEN)
+    record = rig.ledger.get_record("op-ttl-conflict")
+    assert calls == [] and rig.store.peek_v2(rig.key) == (rig.checkpoint, 1) and record is not None and (record.phase, record.outcome_code) == (Phase.TERMINAL, Code.RESUME_CONFLICT.value)
+def test_unsettled_disabled_guard_rc_zero_not_failed(rig: _Rig) -> None:
+    def execute(attempt: turns.ResumeAttempt) -> backend.TurnResult:
+        object.__setattr__(attempt, "guard", ResumeLineGuard(enabled=False))
+        return _result(0)
+    assert rig.resume.run(_request(_P2, "op-guard-off"), execute=execute).rc == 0
+    _assert_ledger(rig, "op-guard-off", Phase.SUBMISSION_UNKNOWN, Code.SUBMISSION_UNKNOWN)

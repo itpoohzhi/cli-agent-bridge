@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 _ResumeOptions = TypedDict("_ResumeOptions", {"enabled": Callable[[], bool], "exit_grace_s": float, "v2_enabled": Callable[[], bool], "ledger_v2": OperationLedgerV2 | None, "owns_flag_store": bool}, total=False)
 _always_false: Callable[[], bool] = bool
 def _reject_reason(result: TurnResult, guard: ResumeLineGuard) -> str: return "turn_failed" if result.rc != 0 or bool(result.err) or result.state != "done" else ("guard_rejected" if not guard.ended_on_result or not guard.cid or guard.tainted else "")
-def _res_failed(res: TurnResult, guard: ResumeLineGuard, ctx: V2LeaseContext | None) -> bool: return bool(_reject_reason(res, guard)) if ctx is not None else (res.rc != 0 or bool(res.err) or res.state != "done")
+def _res_failed(res: TurnResult, guard: ResumeLineGuard, has_target: bool) -> bool: return bool(_reject_reason(res, guard)) if bool(getattr(guard, "_enabled", has_target)) else (res.rc != 0 or bool(res.err) or res.state != "done")
 @dataclass(frozen=True, slots=True)
 class ResumeRequest:
     ctx: TurnContext
@@ -112,14 +112,13 @@ class AgyTurnResume:
         self._store, self._enabled = (store if store is not None else AgyConversationStore()), options.get("enabled", agy_resume_enabled)
         self._v2_enabled, self._ledger_v2, self._exit_grace_s = options.get("v2_enabled", _always_false if "enabled" in options else agy_resume_v2_enabled), options.get("ledger_v2"), float(options.get("exit_grace_s", 2.0))
         self._flag_store, self._owns_flag_store, self._anchor_provider = flag_store, options.get("owns_flag_store", False), anchor_provider
-        self._config_sha = self._config_v2 = cast(str | None, None)
-        self._lifecycle, self._lock = agy_resume_lifecycle.ResumeLifecycleGate(), threading.Lock()
-        self._v2_was_on: bool = False
+        self._config_sha, self._config_v2, self._lifecycle, self._lock, self._v2_was_on = cast(str | None, None), cast(str | None, None), agy_resume_lifecycle.ResumeLifecycleGate(), threading.Lock(), False
     def run(self, request: ResumeRequest, execute: Callable[[ResumeAttempt], TurnResult]) -> TurnResult:
-        v2_on = self._v2_enabled()
-        if not v2_on and (self._v2_was_on or self._store.size_v2() > 0):
-            self._store.clear_v2()
-        self._v2_was_on = v2_on
+        with self._lock:
+            v2_on = self._v2_enabled()
+            if not v2_on and (self._v2_was_on or self._store.size_v2() > 0):
+                self._store.clear_v2()
+            self._v2_was_on = v2_on
         return self._run_guarded(request, execute, v2=v2_on) if v2_on or self._ledger_for(request) is not None else self._run_legacy(request, execute)
     def _run_legacy(self, request: ResumeRequest, execute: Callable[[ResumeAttempt], TurnResult]) -> TurnResult:
         if not (attempt := self._prepare(request)).is_resume or (target := attempt._target) is None:
@@ -144,11 +143,19 @@ class AgyTurnResume:
         if ledger is not None and not op_id:
             raise LedgerBlockedError(resolve_outcome(TerminalOutcomeCode.RESUME_CONFLICT, detail="missing_operation_id"), submit_count=0)
         return ledger is not None and (rec := ledger.get_record(op_id)) is not None and (rec.phase not in (OperationPhase.TERMINAL, OperationPhase.QUEUED) or rec.expires_ts > time.time())
+    def _prepare_reserved(self, request: ResumeRequest, op_id: str, ledger: OperationLedgerV2 | None, v2: bool) -> ResumeAttempt:
+        try:
+            return self._prepare(request, v2=v2)
+        except BaseException as exc:
+            if ledger is not None and isinstance(exc, ResumeV2ConflictError):
+                ledger.mark_terminal(op_id, TerminalOutcomeCode.RESUME_CONFLICT)
+            elif ledger is not None:
+                ledger.mark_submission_unknown(op_id)
+            raise
     def _run_guarded(self, request: ResumeRequest, execute: Callable[[ResumeAttempt], TurnResult], *, v2: bool) -> TurnResult:
         ledger, op_id, res, digest = self._ledger_for(request), self._op_id(request), None, hashlib.sha256(request.prompt.encode("utf-8")).hexdigest()
         attempt = None if self._live_operation(ledger, op_id) else self._prepare(request, v2=v2)
-        ledger = self._check_ledger(ledger, op_id, digest, request)
-        attempt = attempt or self._prepare(request, v2=v2)
+        ledger, attempt = (active := self._check_ledger(ledger, op_id, digest, request)), attempt or self._prepare_reserved(request, op_id, active, v2)
         try:
             self._lease_and_dispatch(attempt, op_id, ledger, digest)
             with self._anchor_scope(attempt):
@@ -177,7 +184,7 @@ class AgyTurnResume:
             self._store.release_v2(ctx.key, ctx.lease_token)
         if res is None or ledger is None or (ctx is not None and attempt._settled):
             return
-        if _res_failed(res, attempt.guard, ctx):
+        if _res_failed(res, attempt.guard, attempt._target is not None):
             ledger.mark_terminal(op_id, TerminalOutcomeCode.TURN_FAILED)
         elif ctx is not None:
             ledger.mark_submission_unknown(op_id)
@@ -187,15 +194,12 @@ class AgyTurnResume:
     def _clear_all(self) -> None:
         self._store.clear()
         self._store.clear_v2()
-    def _stop_flags(self) -> None:
+    def _end(self, fn: Callable[[Callable[[], None]], object]) -> None:
+        fn(self._clear_all)
         if self._owns_flag_store and self._flag_store is not None:
             self._flag_store.stop()
-    def begin_drain(self) -> None:
-        self._lifecycle.begin_drain(self._clear_all)
-        self._stop_flags()
-    def close(self) -> None:
-        self._lifecycle.close(self._clear_all)
-        self._stop_flags()
+    def begin_drain(self) -> None: self._end(self._lifecycle.begin_drain)
+    def close(self) -> None: self._end(self._lifecycle.close)
     def _sync_enabled(self) -> tuple[bool, bool]:
         if not (on := self._enabled()):
             self._store.clear()
@@ -212,8 +216,7 @@ class AgyTurnResume:
             self._sync_config(True)
         return "zero_canon" if request.is_zero_canon else "flag_off" if not v2 and not self._sync_enabled()[0] else "images_present" if request.ctx.images else "" if request.ctx.emulate_tools else "tools_not_emulated"
     def _prepare(self, request: ResumeRequest, *, v2: bool = False) -> ResumeAttempt:
-        start = time.perf_counter()
-        attempt = request.attempt(reason, None) if (reason := self._prep_reason(request, v2)) else self._try_resume(request, start, v2=v2)
+        start, attempt = (t0 := time.perf_counter()), request.attempt(reason, None) if (reason := self._prep_reason(request, v2)) else self._try_resume(request, t0, v2=v2)
         attempt._meta = dlog.DecisionLogMeta(prepare_ms=dlog.elapsed_ms(start)) if attempt._meta is dlog.EMPTY_DECISION_META else attempt._meta
         self._log_start(attempt, attempt._target.key if attempt._target else None)
         return attempt
@@ -225,16 +228,14 @@ class AgyTurnResume:
         return None if getattr(ctx, "conversation_ephemeral", True) or getattr(identity, "ephemeral", True) or not (isinstance(scoped, str) and scoped) else (scoped, plan.shape_fingerprint(plan.TurnShape(ctx.model, ctx.effort, req.cwd, ctx.emulate_tools, (ctx.tool_schemas, getattr(ctx, "tool_choice", None)))))
     def _target_entry(self, req: ResumeRequest, key: tuple[str, str], v2: bool) -> tuple[CommitTarget, tuple[ConversationRecord | None, int] | None]:
         epoch, (rec, ver, ep) = (0 if v2 else self._store.epoch), (self._store.peek_v2_snapshot(key) if v2 else (self._store.peek(key), 0, 0))
-        lease = V2LeaseContext(key, ver, "", self._op_id(req), v2_epoch=ep) if v2 else None
-        return CommitTarget(self._store, key, key[1], req.prompt, epoch, 0, False, self._v2_enabled if v2 else self._enabled, self._exit_grace_s, lease), (rec, ver) if rec is not None or not v2 else None
+        return CommitTarget(self._store, key, key[1], req.prompt, epoch, 0, False, self._v2_enabled if v2 else self._enabled, self._exit_grace_s, V2LeaseContext(key, ver, "", self._op_id(req), v2_epoch=ep) if v2 else None), (rec, ver) if rec is not None or not v2 else None
     def _try_resume(self, req: ResumeRequest, start: float, *, v2: bool = False) -> ResumeAttempt:
         if (key := self._shape_key(req)) is None:
             return req.attempt("no_identity", None)
         target, entry = self._target_entry(req, key, v2)
         if entry is None or (record := entry[0]) is None:
             return req.attempt("no_record", target)
-        policy, ts = (dlog.build_echo_policy(self._flag_store.current(), req.ctx.tool_schemas) if self._flag_store else None), time.perf_counter()
-        decision = plan.select_delta(req.prompt, key[1], record.checkpoint, policy=policy)
+        ts, decision = time.perf_counter(), plan.select_delta(req.prompt, key[1], record.checkpoint, policy=dlog.build_echo_policy(self._flag_store.current(), req.ctx.tool_schemas) if self._flag_store else None)
         meta, lease = dlog.make_decision_meta(decision, start, dlog.elapsed_ms(ts), req.prompt, record.checkpoint.length), target.v2_ctx
         if decision.reason != "resumed":
             if lease is not None:

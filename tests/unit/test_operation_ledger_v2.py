@@ -52,8 +52,7 @@ def test_disabled_ledger_performs_no_io(tmp_path: Path, monkeypatch: pytest.Monk
         calls = _spy_on_io(patch)
         ledger = OperationLedgerV2(db_path, enabled=lambda: False)
         ledger.admit_or_reject("op-off", "dig-off")
-        assert ledger.reserve("op-off", "dig-off").reason == "disabled"
-        assert ledger.mark_dispatched("op-off") is ledger.mark_terminal("op-off", OutcomeCode.TOOL_PARSE_ERROR) is False
+        assert ledger.reserve("op-off", "dig-off").reason == "disabled" and ledger.mark_dispatched("op-off") is ledger.mark_terminal("op-off", OutcomeCode.TOOL_PARSE_ERROR) is False
         ledger.mark_submission_unknown("op-off")
         assert ledger.recover_on_restart() == ledger.purge_expired(now_ts=100) == 0
         assert ledger.get_record("op-off") is ledger.phase_of("op-off") is None
@@ -70,8 +69,7 @@ def test_on_off_restart_leaves_database_untouched(tmp_path: Path, monkeypatch: p
     original = OperationLedgerV2(db_path, enabled=lambda: enabled, owner_token="tok-1")
     decision = original.reserve("op-off", "dig-off")
     assert (decision.allowed, decision.phase, decision.submit_count) == (True, Phase.RESERVED, 1) and db_path.exists()
-    before = {path.name: path.read_bytes() for path in db_path.parent.iterdir()}
-    mtime_ns = db_path.stat().st_mtime_ns
+    before, mtime_ns = {path.name: path.read_bytes() for path in db_path.parent.iterdir()}, db_path.stat().st_mtime_ns
     enabled = False
     with monkeypatch.context() as patch:
         calls = _spy_on_io(patch)
@@ -126,8 +124,7 @@ def test_live_owner_blocks_duplicate_and_changed_digest(tmp_path: Path, phase: P
     if phase is Phase.DISPATCHED:
         ledger.mark_dispatched("op-shared")
     second = OperationLedgerV2(db_path, enabled=lambda: True)
-    assert second.recover_on_restart() == 0 and second.reserve("op-shared", "d").reason == "already_reserved"
-    assert OperationLedgerV2(db_path, enabled=lambda: True, owner_token="alien").mark_submission_unknown("op-shared") is False
+    assert second.recover_on_restart() == 0 and second.reserve("op-shared", "d").reason == "already_reserved" and OperationLedgerV2(db_path, enabled=lambda: True, owner_token="alien").mark_submission_unknown("op-shared") is False
     repeat = ledger.reserve("op-shared", "d")
     assert (repeat.phase, repeat.reason) == (phase, "already_reserved")
     _assert_blocked(repeat, OutcomeCode.SUBMISSION_UNKNOWN, 1)
@@ -139,8 +136,7 @@ def test_live_owner_blocks_duplicate_and_changed_digest(tmp_path: Path, phase: P
 def test_terminal_replays_across_restart_and_pre_dispatch(tmp_path: Path) -> None:
     db_path = tmp_path / "terminal" / "ledger.sqlite3"
     original = OperationLedgerV2(db_path, enabled=lambda: True, owner_token="tok-1")
-    assert original.reserve("op-det", "dig-2").allowed is True and original.mark_dispatched("op-det") is True
-    assert original.phase_of("op-det") == Phase.DISPATCHED
+    assert original.reserve("op-det", "dig-2").allowed is True and original.mark_dispatched("op-det") is True and original.phase_of("op-det") == Phase.DISPATCHED
     original.mark_terminal("op-det", OutcomeCode.TOOL_PARSE_ERROR)
     restarted = OperationLedgerV2(db_path, enabled=lambda: True, owner_token="tok-2")
     for decision in (original.reserve("op-det", "dig-2"), restarted.reserve("op-det", "dig-2")):
@@ -149,8 +145,7 @@ def test_terminal_replays_across_restart_and_pre_dispatch(tmp_path: Path) -> Non
     with pytest.raises(LedgerBlockedError) as caught:
         check_v2_pre_dispatch(restarted, "op-det", "dig-2", attempt_index=1)
     assert caught.value.outcome.code == OutcomeCode.TOOL_PARSE_ERROR and (caught.value.outcome.http_status, caught.value.submit_count) == (422, 1) and caught.value.outcome.retryable is False
-    assert original.reserve("op-done", "dig-c").allowed is True and original.mark_dispatched("op-done") is True
-    assert original.mark_terminal("op-done", OutcomeCode.COMPLETED) is True
+    assert original.reserve("op-done", "dig-c").allowed is True and original.mark_dispatched("op-done") is True and original.mark_terminal("op-done", OutcomeCode.COMPLETED) is True
     with pytest.raises(LedgerAlreadyCompletedError):
         check_v2_pre_dispatch(restarted, "op-done", "dig-c", attempt_index=1)
 
@@ -224,19 +219,13 @@ def test_error_outcome_rejects_http_200() -> None:
         replace(resolve_outcome(OutcomeCode.TOOL_PARSE_ERROR), http_status=200)
     error = resolve_outcome(OutcomeCode.TURN_FAILED).to_wire_dict()["error"]
     assert isinstance(error, dict) and error["message"] == "turn_failed"
-    assert classify_resume_decision_v2("echo_mismatch", has_acked_checkpoint=True) is OutcomeCode.RESUME_CONFLICT
-    assert classify_resume_decision_v2("echo_mismatch", has_acked_checkpoint=False) is None
-    assert classify_resume_decision_v2("claim_lost", has_acked_checkpoint=False) is OutcomeCode.RESUME_CONFLICT
-    assert str(ResumeV2ConflictError(resolve_outcome(OutcomeCode.RESUME_CONFLICT))) == "resume_conflict"
-    assert parse_turn_record({"outcome_code": 123}).code is OutcomeCode.TURN_FAILED
-    assert parse_turn_record({"outcome_code": "tool_parse_error"}).code is OutcomeCode.TOOL_PARSE_ERROR
-    assert str(SubmissionUnknownError(resolve_outcome(OutcomeCode.SUBMISSION_UNKNOWN))) == "submission_unknown"
-    assert str(LedgerBlockedError(resolve_outcome(OutcomeCode.QUEUE_OVERFLOW), 0)) == "queue_overflow"
+    assert classify_resume_decision_v2("echo_mismatch", has_acked_checkpoint=True) is OutcomeCode.RESUME_CONFLICT and classify_resume_decision_v2("echo_mismatch", has_acked_checkpoint=False) is None and classify_resume_decision_v2("claim_lost", has_acked_checkpoint=False) is OutcomeCode.RESUME_CONFLICT
+    assert parse_turn_record({"outcome_code": 123}).code is OutcomeCode.TURN_FAILED and parse_turn_record({"outcome_code": "tool_parse_error"}).code is OutcomeCode.TOOL_PARSE_ERROR
+    assert str(ResumeV2ConflictError(resolve_outcome(OutcomeCode.RESUME_CONFLICT))) == "resume_conflict" and str(SubmissionUnknownError(resolve_outcome(OutcomeCode.SUBMISSION_UNKNOWN))) == "submission_unknown" and str(LedgerBlockedError(resolve_outcome(OutcomeCode.QUEUE_OVERFLOW), 0)) == "queue_overflow"
 
 def test_purge_expired_keeps_unexpired_record(tmp_path: Path) -> None:
     db_path = tmp_path / "expiry" / "ledger.sqlite3"
-    short = OperationLedgerV2(db_path, config=LedgerV2Config(ttl_s=60), enabled=lambda: True)
-    long = OperationLedgerV2(db_path, config=LedgerV2Config(ttl_s=3600), enabled=lambda: True)
+    short, long = OperationLedgerV2(db_path, config=LedgerV2Config(ttl_s=60), enabled=lambda: True), OperationLedgerV2(db_path, config=LedgerV2Config(ttl_s=3600), enabled=lambda: True)
     for ledger, op_id in ((short, "expired"), (long, "fresh")):
         assert ledger.reserve(op_id, "dig-expiry").allowed is True and ledger.mark_dispatched(op_id) is True and ledger.mark_terminal(op_id, OutcomeCode.COMPLETED) is True
     assert long.purge_expired(now_ts=int(time.time()) + 300) == 1 and long.get_record("expired") is None
@@ -244,8 +233,9 @@ def test_purge_expired_keeps_unexpired_record(tmp_path: Path) -> None:
     assert fresh is not None and (fresh.phase, fresh.submit_count) == (Phase.TERMINAL, 1)
 
 @pytest.mark.parametrize("phase", [Phase.RESERVED, Phase.DISPATCHED])
-def test_expired_active_record_survives_purge_and_preserves_submit_count(tmp_path: Path, phase: Phase) -> None:
-    ledger = OperationLedgerV2(tmp_path / "active.sqlite3", config=LedgerV2Config(ttl_s=1), enabled=lambda: True)
+def test_expired_active_record_survives_purge_and_preserves_submit_count(tmp_path: Path, phase: Phase, monkeypatch: pytest.MonkeyPatch) -> None:
+    enabled = True
+    ledger = OperationLedgerV2(tmp_path / "active.sqlite3", config=LedgerV2Config(ttl_s=1), enabled=lambda: enabled)
     assert ledger.reserve("op-act", "d").allowed is True
     if phase is Phase.DISPATCHED:
         ledger.mark_dispatched("op-act")
@@ -254,13 +244,16 @@ def test_expired_active_record_survives_purge_and_preserves_submit_count(tmp_pat
     assert record is not None and (record.phase, record.submit_count) == (phase, 1)
     ledger.mark_submission_unknown("op-act")
     _assert_unknown_record(ledger.get_record("op-act"))
+    assert ledger.purge_expired(now_ts=int(time.time() + 999999)) == 1
+    enabled = False
+    with monkeypatch.context() as patch:
+        calls = _spy_on_io(patch)
+        assert ledger.mark_terminal("op-act", OutcomeCode.COMPLETED) is False and calls == []
 
 def test_submission_unknown_idempotency_and_same_owner_terminal(tmp_path: Path) -> None:
     db_path = tmp_path / "unknown" / "ledger.sqlite3"
-    owner = OperationLedgerV2(db_path, enabled=lambda: True, owner_token="tok-own")
-    foreign = OperationLedgerV2(db_path, enabled=lambda: True, owner_token="other")
-    assert owner.reserve("op-u", "d").allowed is True and owner.mark_dispatched("op-u") is True
-    assert owner.mark_submission_unknown("op-u") is True and owner.mark_submission_unknown("op-u") is True
+    owner, foreign = OperationLedgerV2(db_path, enabled=lambda: True, owner_token="tok-own"), OperationLedgerV2(db_path, enabled=lambda: True, owner_token="other")
+    assert owner.reserve("op-u", "d").allowed is True and owner.mark_dispatched("op-u") is True and owner.mark_submission_unknown("op-u") is True and owner.mark_submission_unknown("op-u") is True
     _assert_unknown_record(owner.get_record("op-u"))
     assert foreign.mark_terminal("op-u", OutcomeCode.COMPLETED) is False
     _assert_unknown_record(owner.get_record("op-u"))
@@ -273,7 +266,7 @@ def test_off_finalizes_owned_row_and_expected_digest_guard(tmp_path: Path) -> No
     ledger = OperationLedgerV2(tmp_path / "r3b6" / "ledger.sqlite3", enabled=lambda: enabled, owner_token="tok-f")
     assert ledger.reserve("op-dig", "dig-a").allowed is True
     assert ledger.mark_dispatched("op-dig", expected_digest="dig-wrong") is False and ledger.phase_of("op-dig") == Phase.RESERVED
-    assert ledger.mark_dispatched("op-dig", expected_digest="dig-a") is True and ledger.phase_of("op-dig") == Phase.DISPATCHED
+    assert ledger.mark_dispatched("op-dig", expected_digest="dig-a") is True and ledger.mark_dispatched("op-dig", expected_digest="dig-a") is False and ledger.phase_of("op-dig") == Phase.DISPATCHED
     assert ledger.reserve("op-flip", "d").allowed is True
     enabled = False
     assert ledger.reserve("op-new", "d").reason == "disabled" and ledger.mark_terminal("op-flip", OutcomeCode.COMPLETED) is True
@@ -282,16 +275,24 @@ def test_off_finalizes_owned_row_and_expected_digest_guard(tmp_path: Path) -> No
     assert rec is not None and (rec.phase, rec.outcome_code) == (Phase.TERMINAL, OutcomeCode.COMPLETED.value)
 
 def test_pid_reuse_lockfile_recovery_and_after_fork(tmp_path: Path) -> None:
-    db_path = tmp_path / "pid-reuse" / "ledger.sqlite3"
-    pid = os.getppid()
-    assert OperationLedgerV2(db_path, enabled=lambda: True, owner_token="tok-seed").reserve("op-reuse", "d").allowed is True
+    db_path, pid = tmp_path / "pid-reuse" / "ledger.sqlite3", os.getppid()
+    seed = OperationLedgerV2(db_path, enabled=lambda: True, owner_token="tok-seed")
+    assert seed.reserve("op-reuse", "d").allowed is True and seed.reserve("op-reuse-2", "d").allowed is True
     _set_owner(db_path, pid, f"{pid}:deadbeef")
     lock_path = db_path.parent / f".{db_path.name}.owner-{pid}-deadbeef.lock"
     lock_path.touch(mode=0o600)
     restarted = OperationLedgerV2(db_path, enabled=lambda: True, owner_token="tok-new")
-    assert restarted.recover_on_restart() == 1 and not lock_path.exists()
+    assert restarted.recover_on_restart() == 2 and not lock_path.exists()
     _assert_unknown_record(restarted.get_record("op-reuse"))
+    _assert_unknown_record(restarted.get_record("op-reuse-2"))
+    assert seed.reserve("op-missing-lock", "d").allowed is True
+    _set_owner(db_path, pid, f"{pid}:cafebabe")
+    assert restarted.recover_on_restart() == 1
+    _assert_unknown_record(restarted.get_record("op-missing-lock"))
     before = ledger_mod._current_proc_owner()
+    ledger_mod._before_fork()
+    ledger_mod._after_parent()
+    assert ledger_mod._current_proc_owner() == before
     ledger_mod._after_fork()
     after = ledger_mod._current_proc_owner()
     assert before and after and str(os.getpid()) in str(after) and after == ledger_mod._current_proc_owner()
