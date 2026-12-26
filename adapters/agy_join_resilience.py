@@ -11,11 +11,8 @@ from threading import Event, Lock, Thread
 from typing import Protocol
 
 _LOG = logging.getLogger(__name__)
-__all__ = [
-    "DEFAULT_QUARANTINE_REGISTRY", "DeferredHomeGuard", "DeliveryGate",
-    "JoinDisposition", "QuarantineRegistry", "ReapableReader",
-    "classify_unjoined_reader", "handoff_late_readers",
-]
+__all__ = ["DEFAULT_QUARANTINE_REGISTRY", "DeferredHomeGuard", "DeliveryGate", "JoinDisposition",
+           "QuarantineRegistry", "ReapableReader", "classify_unjoined_reader", "handoff_late_readers"]
 class JoinDisposition(StrEnum):
     OPEN = "open"
     JOINED = "joined"
@@ -63,7 +60,6 @@ class ReapableReader(Protocol):
     def interrupt_active_conn(self) -> None: ...
     def join_blocking(self) -> None: ...
     def finalize_exited(self) -> bool: ...
-
 class DeferredHomeGuard:
     def __init__(self, readers: Sequence[ReapableReader], cleanup: Callable[[], None]) -> None:
         self._lock = Lock()
@@ -108,19 +104,22 @@ class QuarantineRegistry:
     def _park_orphan_locked(self, entry: _LateEntry) -> None:
         if not any(item is entry for item in self._orphans):
             self._orphans.append(entry)
+            if self._sweep_poll_s > 0.0:
+                self._ensure_sweeper_locked()
     def notify_exit(self, *, poll_s: float) -> None:
         with self._lock:
-            if not self._orphans and not self._entries:
-                return
             if poll_s > 0.0:
                 self._sweep_poll_s = poll_s
-            self._sweep_wake.set()
-            if self._sweeper is None or not self._sweeper.is_alive():
-                try:
-                    self._sweeper = Thread(target=self._run_sweeper, name="agy-orphan-sweeper", daemon=True)
-                    self._sweeper.start()
-                except (RuntimeError, OSError):
-                    self._sweeper = None
+            if self._orphans or self._entries:
+                self._ensure_sweeper_locked()
+    def _ensure_sweeper_locked(self) -> None:
+        self._sweep_wake.set()
+        if self._sweeper is None or not self._sweeper.is_alive():
+            try:
+                self._sweeper = Thread(target=self._run_sweeper, name="agy-orphan-sweeper", daemon=True)
+                self._sweeper.start()
+            except (RuntimeError, OSError):
+                self._sweeper = None
     def _run_sweeper(self) -> None:
         while True:
             self._sweep_wake.clear()
@@ -130,7 +129,7 @@ class QuarantineRegistry:
                     self._sweeper = None
                     return
                 wait_s = self._sweep_poll_s
-            _ = self._sweep_wake.wait(wait_s)
+            _ = self._sweep_wake.wait(wait_s if wait_s > 0.0 else 0.1)
     def _unique_locked(self, pred: Callable[[_LateEntry], bool]) -> list[_LateEntry]:
         out: list[_LateEntry] = []
         seen: set[int] = set()
@@ -258,34 +257,34 @@ class QuarantineRegistry:
         return True
     def sweep_orphans(self, *, cid_filter: str | None = None) -> int:
         with self._lock:
-            reaped = self._unique_locked(
-                lambda e: (cid_filter is None or e.cid == cid_filter)
-                and not e.watching and not e.reader.is_reader_alive()
-            )
+            reaped = self._unique_locked(lambda e: (cid_filter is None or e.cid == cid_filter)
+                                         and not e.watching and not e.reader.is_reader_alive())
             for entry in reaped:
                 entry.watching = True
         for entry in reaped:
+            finalized = False
             try:
-                _ = entry.reader.finalize_exited()
+                finalized = entry.reader.finalize_exited()
             except Exception as exc:
                 _LOG.warning("agy_sqlite_orphan_finalize_failed err=%s", type(exc).__name__)
             finally:
                 with self._lock:
-                    self._drop_ids_locked({id(entry)})
                     entry.watching = False
-                entry.done.set()
-                try:
-                    _ = entry.guard.try_close()
-                except Exception as exc:
-                    _LOG.warning("agy_sqlite_orphan_close_failed err=%s", type(exc).__name__)
+                    if finalized:
+                        self._drop_ids_locked({id(entry)})
+                if finalized:
+                    entry.done.set()
+                    try:
+                        _ = entry.guard.try_close()
+                    except Exception as exc:
+                        _LOG.warning("agy_sqlite_orphan_close_failed err=%s", type(exc).__name__)
         return len(reaped)
     def stats(self) -> tuple[int, int, int]:
         with self._lock:
             return (len(self._entries), self._active_watchers, len(self._orphans))
 DEFAULT_QUARANTINE_REGISTRY: QuarantineRegistry = QuarantineRegistry()
 def handoff_late_readers(
-    readers: Sequence[ReapableReader], cleanup: Callable[[], None],
-    *,
+    readers: Sequence[ReapableReader], cleanup: Callable[[], None], *,
     submit: Callable[[Sequence[ReapableReader], Callable[[], None]], bool],
     max_watchers: int,
 ) -> bool:
