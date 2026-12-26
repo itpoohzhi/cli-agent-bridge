@@ -21,7 +21,7 @@ class _SinkHandler(logging.Handler):
 
 
 def configure_info_logger(logger_name: str, sink: Callable[[str], None]) -> logging.Logger:
-    """Настраивает логгер на запись INFO в `sink` без дублирования хендлеров и без root WARNING."""
+    """Изолирует логгер (вкл. INFO/WARNING/ERROR) в `sink` серверного рантайма без root WARNING."""
     logger = logging.getLogger(logger_name)
     logger.setLevel(logging.INFO)
     logger.propagate = False

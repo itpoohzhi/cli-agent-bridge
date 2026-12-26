@@ -7,14 +7,14 @@ from typing import cast
 
 from core.agy_resume_json_depth import (
     RESUME_JSON_MAX_DEPTH,
-    RESUME_JSON_MAX_EXPANDED_NODES,
+    RESUME_JSON_MAX_SHARED_CHARS,
     exceeds_object_depth,
 )
 from core.session_continuity import canonical_digest
 
 __all__ = (
     "RESUME_JSON_MAX_DEPTH",
-    "RESUME_JSON_MAX_EXPANDED_NODES",
+    "RESUME_JSON_MAX_SHARED_CHARS",
     "exceeds_json_text_depth",
     "exceeds_object_depth",
     "safe_canonical_digest",
@@ -67,11 +67,16 @@ def safe_dumps_json(
     payload: object,
     *,
     max_depth: int = RESUME_JSON_MAX_DEPTH,
-    max_expanded_nodes: int = RESUME_JSON_MAX_EXPANDED_NODES,
+    max_expanded_chars: int | None = None,
     default_str: bool = False,
 ) -> str | None:
     """Безопасно сериализует объект в канонический JSON с проверкой глубины и размера."""
-    if exceeds_object_depth(payload, max_depth, max_expanded_nodes=max_expanded_nodes):
+    if exceeds_object_depth(
+        payload,
+        max_depth,
+        max_expanded_chars=max_expanded_chars,
+        default_str=default_str,
+    ):
         return None
     try:
         return json.dumps(
