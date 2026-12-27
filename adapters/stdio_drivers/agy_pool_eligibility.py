@@ -186,3 +186,20 @@ def log_pool_decision(
         "affinity_src=%s prompt_len=%d delta_len=%d frame_bytes=%d",
         action, reason, safe_model, ctx.emulate_tools, source, len(ctx.prompt), delta_len, frame_bytes,
     )
+
+
+_SAFE_REASON_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+def _safe_retire_token(value: str) -> str:
+    if _SAFE_REASON_RE.fullmatch(value) and _SECRET_MODEL_RE.search(value) is None:
+        return value
+    return "invalid"
+
+
+def log_pool_retire(reason: str, phase: str) -> None:
+    if not _LOG.isEnabledFor(logging.INFO):
+        return
+    safe_reason = _safe_retire_token(reason)
+    safe_phase = _safe_retire_token(phase)
+    _LOG.info("agy_resident_pool_retire reason=%s phase=%s", safe_reason, safe_phase)

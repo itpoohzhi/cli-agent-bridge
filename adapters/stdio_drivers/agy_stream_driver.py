@@ -14,9 +14,9 @@ from pathlib import Path
 from adapters.agy_reasoning_runner import RunnerConfig, evaluate_sqlite_reasoning_policy
 from adapters.stdio_drivers.agy_config import load_agy_resident_config
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
-from adapters.stdio_drivers.agy_pool_eligibility import EligibilityDecision, ModelAllowedFn, PoolAction, classify_eligibility, log_pool_decision
+from adapters.stdio_drivers.agy_pool_eligibility import EligibilityDecision, ModelAllowedFn, PoolAction, classify_eligibility, log_pool_decision, log_pool_retire
 from adapters.stdio_drivers.agy_pool_reap import PoolLifecycle, ReapTarget, env_digest, reap_slot, xdg_env
-from adapters.stdio_drivers.agy_pool_reasoning import MaxIdxFn, PolicyEvalFn, PoolReasoningLane, ResumeFloor, SlotReasoningState, prepare_warm_turn, verify_floor_unchanged
+from adapters.stdio_drivers.agy_pool_reasoning import MaxIdxFn, PolicyEvalFn, PoolReasoningLane, ResumeFloor, SlotReasoningState, prepare_warm_turn, snapshot_preexisting_dbs, verify_floor_unchanged
 from adapters.stdio_drivers.agy_pool_session import PoolFrame, PoolTurnStream, checkpoint_for, cold_frame, turn_fingerprint, warm_frame
 from adapters.stdio_drivers.agy_stream_transport import NdjsonLineBuffer, SubprocessWorkerTransport, TransportFactory, WorkerTransport, is_cancelled
 from core.agy_conversation_store import PromptCheckpoint
@@ -118,6 +118,7 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
         env = self._driver.build_env({**self._base_env, **(ctx.fwd_env or {}), **xdg_env(home_dir)})
         factory = self._deps.transport_factory or SubprocessWorkerTransport
         try:
+            snapshot_preexisting_dbs(reasoning_state)
             transport = factory(argv, env, ctx.cwd or None)
         except OSError:
             self._home_store.remove_slot_home(home_dir)
@@ -232,6 +233,8 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
                     lane.drain_and_close(allow_final_drain=clean_ok)
                     lane.record_turn_outcome(clean_terminal=clean_ok)
             if not clean_ok or (lane is not None and lane.retire_required):
+                if lane is None or not lane.retire_required:
+                    log_pool_retire("turn_not_clean", "execute")
                 self._retire(slot)
                 return result
             checkpoint = checkpoint_for(ctx, fingerprint, result)
@@ -239,12 +242,14 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
             self._retire(slot)
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
+            log_pool_retire("exception", "execute")
             reason = str(exc) or type(exc).__name__
             return stream.fail(reason) if stream is not None else TurnResult(state="error", rc=1, err=reason)
         owned, should_retire = self._release(slot, epoch, fingerprint, checkpoint)
         if not owned:
             return stream.fail("aborted_or_evicted")
         if should_retire:
+            log_pool_retire("release_retire", "release")
             self._finish_teardown(slot)
         return result
 

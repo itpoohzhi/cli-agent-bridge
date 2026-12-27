@@ -83,7 +83,7 @@ class AgyBackendAdapter(BackendAdapter):
         selected = namespace_dir or (Path(str(configured)) if configured else None)
         if selected is not None:
             return selected, False
-        return Path(tempfile.mkdtemp(prefix=f"agy-ns-{backend_id}-")), True
+        return Path(tempfile.mkdtemp(prefix=f"agy-ns-{backend_id}-")).resolve(), True
 
     @staticmethod
     def _empty_catalog() -> Mapping[str, object]:

@@ -11,6 +11,7 @@ from adapters.agy_cid_binding import (
 )
 from adapters.agy_reasoning_runner import AgyReasoningRunner, RunnerConfig, evaluate_sqlite_reasoning_policy
 from adapters.agy_sqlite_ro import MaxIdxResult, SqliteReadStatus, read_sqlite_max_idx
+from adapters.stdio_drivers.agy_pool_eligibility import log_pool_retire
 from core.agy_reasoning_flags import SqliteReasoningFlagDecision
 from core.agy_reasoning_fsm import EmitReasoningDelta, FsmEffect
 
@@ -49,6 +50,7 @@ class SlotReasoningState:
     db_identity: tuple[int, int] | None = None
     lane_poisoned: bool = False
     active_readers: list[AgyReasoningRunner] = field(default_factory=list)
+    preexisting_dbs: frozenset[str] | None = None
 
     def conv_dir(self) -> Path | None:
         return resolve_conversations_dir({"HOME": str(self.home_dir)}, is_zero_canon=False)
@@ -122,6 +124,21 @@ def prepare_warm_turn(
     floor = ResumeFloor(res.max_idx + 1, state.generation + 1, epoch, state.cid, identity)
     return WarmPrepDecision(True, True, False, "ok", floor=floor)
 
+def snapshot_preexisting_dbs(state: SlotReasoningState) -> None:
+    """Record database names before spawning the slot's worker."""
+    import os
+
+    state.preexisting_dbs = None
+    try:
+        conv_dir = state.conv_dir()
+        if conv_dir is None or not conv_dir.is_dir():
+            return
+        with os.scandir(conv_dir) as it:
+            state.preexisting_dbs = frozenset(entry.name for entry in it if entry.name.endswith(".db"))
+    except OSError:
+        state.preexisting_dbs = None
+
+
 class PoolReasoningLane:
     def __init__(
         self, state: SlotReasoningState, *, epoch: int, on_emit: Callable[[str], bool],
@@ -161,6 +178,7 @@ class PoolReasoningLane:
 
     def _poison(self, reason: str) -> None:
         self._state.lane_poisoned = self._retire_required = True
+        log_pool_retire(reason, "lane")
         if not self._drained:
             self.cancel("stale_generation" if reason == "stale_generation_or_idx" else reason)
 
@@ -185,7 +203,11 @@ class PoolReasoningLane:
             provenance=CidProvenance.PRE_SPAWN_RESUME if floor else CidProvenance.NATIVE_CONTROL_FRAME,
             watermark=floor.start_idx if floor else 0, is_resumed=floor is not None,
             is_zero_canon=False, is_ephemeral=False,
-            preexisting_db_exists=floor is not None or (conv_dir / f"{cid}.db").exists(),
+            preexisting_db_exists=floor is not None or (
+                (conv_dir / f"{cid}.db").exists()
+                if self._state.preexisting_dbs is None
+                else f"{cid}.db" in self._state.preexisting_dbs
+            ),
         )
         if not runner.arm(req, initial_generation=gen):
             self._poison("warm_arm_failed" if floor else "cold_arm_failed")
