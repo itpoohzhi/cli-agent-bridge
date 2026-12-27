@@ -14,6 +14,7 @@ from typing import Any, cast, override
 from adapters.agy_config import AgyConfigResolver
 from adapters.agy_runtime import AgyRuntime
 from adapters.agy_state import AgyAdapterState, NamespaceLockError
+from adapters.stdio_drivers.agy_pool_eligibility import ModelAllowedFn, bind_log_model_checker
 from adapters.stdio_drivers.agy_stream_driver import PoolDeps, ResidentAgyPool
 from core.agy_flag_config import read_agy_flag_bool
 from core.agy_resident_home import ResidentHomeStore, load_pool_policy
@@ -162,12 +163,33 @@ class AgyBackendAdapter(BackendAdapter):
             self._state.sessions.sessions[sid] = ctx.model
             return sid
 
+    def _is_known_pool_model(self, model: str) -> bool:
+        models = self.get_models()
+        if not models:
+            return False
+        cand = model.strip().lower()
+        ids = {m.id.strip().lower() for m in models if m.id.strip()}
+        if cand in ids:
+            return True
+        base, sep, effort = cand.rpartition("-")
+        return bool(sep) and base in ids and effort in (
+            "low", "medium", "high", "xhigh", "max", "minimal", "off",
+        )
+
+    def _pool_model_checker(self) -> ModelAllowedFn:
+        if self._catalog_source is self._empty_catalog:
+            return lambda _m: False
+        return self._is_known_pool_model
+
     @override
     def execute_turn(self, ctx: TurnContext, sse_writer: StreamSink | None) -> TurnResult:
         """Синхронизирует kill-switch под lock; при ON пробует resident-пул, иначе legacy."""
         pool = self._sync_pool_flag()
-        if pool is not None and (result := pool.execute_if_eligible(ctx, sse_writer)) is not None:
-            return result
+        if pool is not None:
+            with bind_log_model_checker(self._pool_model_checker()):
+                result = pool.execute_if_eligible(ctx, sse_writer)
+            if result is not None:
+                return result
         return self._runtime.execute_turn(ctx, sse_writer)
 
     @override

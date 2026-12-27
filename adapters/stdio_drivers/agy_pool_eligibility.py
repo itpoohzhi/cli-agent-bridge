@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from email.message import Message
 import json
@@ -20,7 +22,23 @@ from core.resident_identity import ResidentIdentity, ResidentRequestError
 
 AffinitySource = Literal["subagent", "scoped", "chat_header", "none"]
 PoolAction = Literal["hit_cold", "hit_reuse", "retire_respawn", "fallback"]
+ModelAllowedFn = Callable[[str], bool]
 _LOG = logging.getLogger(__name__)
+_LOG_MODEL_CHECKER: ContextVar[ModelAllowedFn | None] = ContextVar("agy_log_model_checker", default=None)
+_SECRET_MODEL_RE = re.compile(
+    r"^(?:(?:sk|pk|key|tok|token|secret|bearer|xox[abprs]?)[-_:]|aiza|ghp_|gho_|eyj)|"
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+    re.IGNORECASE,
+)
+
+
+@contextmanager
+def bind_log_model_checker(checker: ModelAllowedFn | None) -> Iterator[None]:
+    token = _LOG_MODEL_CHECKER.set(checker)
+    try:
+        yield
+    finally:
+        _LOG_MODEL_CHECKER.reset(token)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +117,8 @@ def _classify_eligibility(
     scoped = _scoped_session(ctx)
     if ctx.conversation_id and not scoped:
         return EligibilityDecision(False, "external_conversation_id")
+    if not ctx.conversation_ephemeral and not scoped:
+        return EligibilityDecision(False, "non_ephemeral_conversation")
     source, affinity, affinity_profile = _affinity(ctx, scoped)
     if not affinity:
         return EligibilityDecision(False, "missing_affinity_key")
@@ -111,14 +131,56 @@ def _classify_eligibility(
     return EligibilityDecision(True, "ok", key, encoded, source)
 
 
+def _log_identifiers(ctx: TurnContext) -> Iterator[object]:
+    yield _chat_header(ctx)
+    yield ctx.conversation_id
+    identity: object = ctx.resident_identity
+    if isinstance(identity, ResidentIdentity):
+        yield identity.conversation_id
+        yield identity.scoped_session_id
+    yield getattr(ctx, "cid", "")
+    headers: object = getattr(ctx.handler, "headers", None)
+    names = ("x-conversation-id", "x-session-id", "x-dsh-chat-id")
+    if isinstance(headers, (Mapping, Message)):
+        for name, value in cast("Mapping[str, object]", headers).items():
+            if name.lower() in names:
+                yield value
+    else:
+        get_header: object = getattr(headers, "get", None)
+        if callable(get_header):
+            for name in names:
+                yield get_header(name)
+                yield get_header(name.title())
+
+
+def sanitize_model_for_log(ctx: TurnContext, *, is_known_model: ModelAllowedFn | None = None) -> str:
+    model: object = ctx.target_model or ctx.model
+    if not isinstance(model, str) or len(model) > 48:
+        return "invalid"
+    if not re.fullmatch(r"[A-Za-z0-9._:/-]+", model) or _SECRET_MODEL_RE.search(model) is not None:
+        return "invalid"
+    try:
+        forbidden = {
+            value.strip().casefold() for value in _log_identifiers(ctx)
+            if isinstance(value, str) and value
+        }
+        if model.casefold() in forbidden:
+            return "invalid"
+        checker = is_known_model if is_known_model is not None else _LOG_MODEL_CHECKER.get()
+        if checker is not None and not checker(model):
+            return "invalid"
+    except Exception:
+        return "invalid"
+    return model
+
+
 def log_pool_decision(
     ctx: TurnContext, source: AffinitySource, action: PoolAction, reason: str, *,
-    delta_len: int, frame_bytes: int,
+    delta_len: int, frame_bytes: int, is_known_model: ModelAllowedFn | None = None,
 ) -> None:
     if not _LOG.isEnabledFor(logging.INFO):
         return
-    model = ctx.target_model or ctx.model
-    safe_model = model if re.fullmatch(r"[A-Za-z0-9._:/-]+", model) else "invalid"
+    safe_model = sanitize_model_for_log(ctx, is_known_model=is_known_model)
     _LOG.info(
         "agy_resident_pool_decision action=%s reason=%s model=%s emulate_tools=%s "
         "affinity_src=%s prompt_len=%d delta_len=%d frame_bytes=%d",

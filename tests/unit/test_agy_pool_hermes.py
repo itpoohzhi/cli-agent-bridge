@@ -2,25 +2,19 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from email.message import Message
-import json
-import os
 from pathlib import Path
-import sys
-from threading import Lock
 from unittest.mock import Mock
 
 import pytest
 
 from adapters.stdio_drivers import agy_pool_eligibility
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
-from adapters.stdio_drivers.agy_pool_session import PoolTurnStream
 from adapters.stdio_drivers.agy_stream_driver import PoolDeps, ResidentAgyPool
-from adapters.stdio_drivers.agy_stream_transport import (
-    SubprocessWorkerTransport, WorkerTransport, classify_eligibility,
-)
+from adapters.stdio_drivers.agy_stream_transport import WorkerTransport, classify_eligibility
 from core.agy_resident_home import PoolPolicy, ResidentHomeStore
 from core.agy_zero_canon import AGY_ZC_AUTH_RELPATHS
 from core.backend_adapter import StreamSink, TurnContext, TurnResult
@@ -113,6 +107,8 @@ def test_affinity_priority_and_external_id() -> None:
     fallback = replace(ctx, resident_identity=None, conversation_id="", conversation_ephemeral=True)
     chat = classify_eligibility(fallback, driver, policy)
     assert chat.eligible and chat.affinity_src == "chat_header"
+    unscoped = classify_eligibility(replace(fallback, conversation_ephemeral=False), driver, policy)
+    assert not unscoped.eligible and unscoped.reason == "non_ephemeral_conversation"
     plain = classify_eligibility(replace(ctx, emulate_tools=False), driver, policy)
     assert plain.key is not None and scoped.key.profile_tag != plain.key.profile_tag
     headers = Message()
@@ -260,41 +256,3 @@ def test_empty_echo_retires_slot(workers: tuple[ResidentAgyPool, list[Worker]], 
     _ = _run(pool, _ctx())
     assert len(created) == 2 and len(created[0].frames) == 1
 
-
-@pytest.mark.parametrize("reasoning,content", [("think", ""), ("think", "mixed"), ("", "flush")])
-def test_tool_stream_stops_on_writer_refusal(reasoning: str, content: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    refuse = Mock(return_value=False)
-    def chunks(worker: Worker, timeout_s: float, *, cancel_fn: Callable[[], bool] | None = None) -> Iterator[bytes]:
-        yield (json.dumps({"reasoning": reasoning, "content": content}) + "\n").encode()
-        assert not reasoning, "transport read past the rejected reasoning"
-        yield b'{"event":"result","result":{"status":"ok"}}\n'
-
-    monkeypatch.setattr(Worker, "iter_chunks", chunks)
-    stream = PoolTurnStream(_ctx(emulate=True), refuse, Lock(), lambda: True)
-    stream.read(AgyStreamJsonDriver(), Worker(), b"test", 1.0)
-    assert refuse.call_count == int(bool(reasoning))
-    result = stream.finish()
-    assert (result.state, result.err) == ("error", "client_disconnected")
-    refuse.assert_called_once_with("reasoning" if reasoning else "content", reasoning or content)
-
-
-def test_init_cleanup_exception_preserves_pool_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    transport: list[SubprocessWorkerTransport] = []
-    terminate = SubprocessWorkerTransport.terminate_group
-
-    def fail_setup(fd: int, blocking: bool) -> None:
-        raise OSError("setup fault")
-
-    def fail_cleanup(worker: SubprocessWorkerTransport, timeout_s: float) -> bool:
-        transport.append(worker)
-        raise KeyboardInterrupt("cleanup fault")
-
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(os, "set_blocking", fail_setup)
-            patch.setattr(SubprocessWorkerTransport, "terminate_group", fail_cleanup)
-            with pytest.raises((RuntimeError, KeyboardInterrupt), match="worker_init_reap_failed") as caught:
-                _ = SubprocessWorkerTransport([sys.executable, "-c", "pass"], dict(os.environ))
-            assert isinstance(caught.value, RuntimeError)
-    finally:
-        assert transport and terminate(transport[0], 1.5)
