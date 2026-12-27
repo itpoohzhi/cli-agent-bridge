@@ -1,6 +1,6 @@
-"""Фактическая политика парсера и безопасная телеметрия служебных тегов."""
-
 from __future__ import annotations
+
+# Фактическая политика парсера и безопасная телеметрия служебных тегов.
 
 from collections.abc import Callable, Iterator
 from inspect import signature
@@ -15,6 +15,7 @@ from core.tool_block_telemetry import (
     format_malformed_telemetry_suffix,
     format_tool_tag_telemetry_suffix,
     override_tool_repair_telemetry,
+    resolve_head_sha,
 )
 from core.tool_emulation import LiveParserError, StreamNormalizer, ToolCallParser
 from core.tool_post_call_policy import PostCallPolicy
@@ -65,14 +66,25 @@ class _Stream(StreamNormalizer):
         self._drain(final=True)
 
 
+def _stream_options(factory: Callable[..., StreamNormalizer], *, reject: bool) -> dict[str, bool]:
+    parameters = signature(factory).parameters
+    switches = {'tools_enabled': not reject, 'parse_tools': not reject, 'reject_tools': reject}
+    return {key: value for key, value in switches.items() if key in parameters}
+
+
 def _run_stream(
     wire: str, *, reject: bool = False, factory: Callable[..., _Stream] = _Stream,
 ) -> None:
-    parameters = signature(factory).parameters
-    switches = {'tools_enabled': not reject, 'parse_tools': not reject, 'reject_tools': reject}
-    options = {key: value for key, value in switches.items() if key in parameters}
-    stream = factory(strict_live=True, **options)
+    stream = factory(strict_live=True, **_stream_options(factory, reject=reject))
     stream.drain_wire(wire, reject=reject)
+
+
+def _policy_stream(
+    policy: PostCallPolicy, factory: Callable[..., StreamNormalizer] = StreamNormalizer,
+) -> StreamNormalizer:
+    stream = factory(strict_live=True, **_stream_options(factory, reject=False))
+    stream.configure_post_call_policy(policy)
+    return stream
 
 
 def _parser(repair: bool) -> ToolCallParser:
@@ -198,9 +210,90 @@ def test_finish_clears_previous_effective_repair(
     _reject_block(parser, _TRAILING)
     assert 'repair=off' in _warning(caplog, 'malformed tool_call block')
     caplog.clear()
-    # Прямой путь без записи нового snapshot должен использовать настройку парсера.
+    # Без новой отметки sentinel возвращает лог к настройке парсера.
     with patch.object(parser, '_resolve_active_calls', return_value=None):
         _reject_block(parser, _TRAILING)
     message = _warning(caplog, 'malformed tool_call block')
     assert 'repair=on' in message
     assert 'repair=off' not in message
+
+
+def test_post_call_tail_tool_open_telemetry(caplog: pytest.LogCaptureFixture) -> None:
+    stream = _policy_stream(PostCallPolicy(
+        json_repair_enabled=False, cutoff_enabled=True, tail_scan_enabled=False,
+    ))
+    _ = stream.feed(_OPEN + '{"name":"bash","arguments":{"command":"echo ok"}}' + _CLOSE)
+    with pytest.raises(LiveParserError, match='unexpected service tag'):
+        _ = stream.feed(_CLOSE + _OPEN + _PRIVATE)
+        _ = stream.finish()
+    message = _warning(caplog, 'post_call_tail_tool_open frag=')
+    assert 'cutoff=on tail_scan=off calls=1' in message
+    assert all(secret not in message for secret in (_SECRET, 'ARG_CANARY', _PRIVATE))
+
+
+def test_v2_disables_repair_in_tag_warnings(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv(_V2_ENV, 'true')
+    stream = _policy_stream(PostCallPolicy(
+        json_repair_enabled=True, cutoff_enabled=False, tail_scan_enabled=False,
+    ))
+    with pytest.raises(LiveParserError, match='unexpected service tag'):
+        _ = stream.feed(_CLOSE)
+        _ = stream.finish()
+    message = _warning(caplog, 'unexpected_service_tag')
+    assert 'repair=off' in message and 'repair=on' not in message
+
+
+def test_custom_parse_blocks_reports_unknown_repair(caplog: pytest.LogCaptureFixture) -> None:
+    parser = ToolCallParser(
+        on_content=lambda _: None, on_tool_call=lambda _: pytest.fail('unexpected tool call'),
+        parse_blocks=lambda _: None, strict_live=True,
+    )
+    parser.configure_json_repair(True)
+    _reject_block(parser, _TRAILING)
+    message = _warning(caplog, 'malformed tool_call block')
+    assert 'repair=-' in message.split() and 'repair=on' not in message
+
+
+def test_has_span_without_split_reports_repair_off(caplog: pytest.LogCaptureFixture) -> None:
+    inner = _TRAILING + _CLOSE + '\n' + _OPEN + _PRIVATE
+    with patch('core.tool_block_parsing.split_merged_odd_block', return_value=None) as split:
+        _reject_block(_parser(True), inner)
+    split.assert_called_once()
+    message = _warning(caplog, 'malformed tool_call block')
+    assert 'repair=off' in message.split()
+
+
+def test_override_restores_context_on_exception() -> None:
+    original = current_tool_block_telemetry.get()
+    with pytest.raises(RuntimeError, match='boom'):
+        with override_tool_repair_telemetry(False):
+            raise RuntimeError('boom')
+    assert current_tool_block_telemetry.get() is original
+    assert original.repair_enabled is True
+
+
+def test_finish_clears_repair_on_exception() -> None:
+    parser = _parser(True)
+    attr = '_last_repair_used'
+    unset = getattr(parser, attr)
+
+    def fail(*_: str) -> None:
+        setattr(parser, attr, False)
+        raise RuntimeError('boom')
+
+    with patch.object(parser, '_resolve_active_calls', side_effect=fail):
+        with pytest.raises(RuntimeError, match='boom'):
+            parser.flush_recovered_block(_TRAILING, _OPEN, _CLOSE)
+    assert getattr(parser, attr) is unset
+
+
+def test_tag_suffix_cold_head_sha(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv('BRIDGE_GIT_HEAD_SHA', raising=False)
+    resolve_head_sha.cache_clear()
+    try:
+        with bind_tool_block_telemetry():
+            assert 'head_sha=' in format_tool_tag_telemetry_suffix()
+    finally:
+        resolve_head_sha.cache_clear()

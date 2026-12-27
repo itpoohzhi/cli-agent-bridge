@@ -902,15 +902,13 @@ def _parse_execute_block(
     return _parse_execute_block_impl(buf, start, tool_schemas=tool_schemas)
 
 
-def _log_malformed_tool_block(inner: str, window_chars: int, redact_margin_chars: int, *, repair_enabled: bool | None = None) -> None:
+def _log_malformed_tool_block(inner: str, window_chars: int, redact_margin_chars: int, *, repair_enabled: bool | None = None, inherit_none: bool = True) -> None:
     stripped, err_pos = _strip_code_fence(inner), None
     try:
         _loads_tolerant(stripped)
-    except json.JSONDecodeError as exc:
-        err_pos = exc.pos + max(0, inner.find(stripped))
-    except ValueError:
-        pass
-    with _tbt.override_tool_repair_telemetry(repair_enabled):
+    except ValueError as exc:
+        err_pos = exc.pos + max(0, inner.find(stripped)) if isinstance(exc, json.JSONDecodeError) else None
+    with _tbt.override_tool_repair_telemetry(repair_enabled, inherit_none=inherit_none):
         logger.warning("%s", _tbp.format_malformed_tool_block_log(inner, err_pos=err_pos, window_chars=window_chars, redact_margin_chars=redact_margin_chars, redact_fn=lambda s: _tfr.redact_tool_fragment(s).fragment))
 
 class ToolCallParser:
@@ -918,7 +916,8 @@ class ToolCallParser:
     _diagnostic_window_chars: int = 120
     _diagnostic_redact_margin_chars: int = 2048
     _json_repair_enabled: bool = False
-    _last_repair_used: bool | None = None
+    _REPAIR_UNSET = object()
+    _last_repair_used: Any = _REPAIR_UNSET
     _envelope_hoist_enabled: bool = False
     _envelope_conflict_guard_enabled: bool = True
     _suppressed: bool = False
@@ -1228,28 +1227,28 @@ class ToolCallParser:
     def _parse_active_inner(self, inner: str, repair: bool, *, v2_enabled: bool | None = None) -> list[dict[str, Any]] | None:
         return _parse_tool_call_blocks(inner, self._tool_schemas, json_repair_enabled=repair, envelope_hoist_enabled=self._envelope_hoist_enabled, envelope_conflict_guard_enabled=self._envelope_conflict_guard_enabled, v2_enabled=v2_enabled) if self._parse_blocks is _parse_tool_call_blocks else self._parse_blocks(inner)
     def _resolve_active_calls(self, inner: str, open_tag: str, close_tag: str) -> list[dict[str, Any]] | None:
-        v2_on = self._parse_blocks is _parse_tool_call_blocks and _avw.is_tool_contract_v2_enabled()
-        self._last_repair_used = False if v2_on else self._json_repair_enabled
-        has_span = not v2_on and self._json_repair_enabled and close_tag in inner and bool(_tbp.odd_span_regex(open_tag, close_tag).search(inner))
-        calls = self._parse_active_inner(inner, repair=not v2_on and self._json_repair_enabled and not has_span, v2_enabled=v2_on)
-        if calls is None and has_span:
-            split = _tbp.split_merged_odd_block(inner, open_tag, close_tag, self._odd_parse_fn(open_tag, close_tag))
-            if split is not None:
-                calls, self._buf = self._parse_active_inner(split[0], repair=True, v2_enabled=False), split[1] + self._buf
+        if self._parse_blocks is not _parse_tool_call_blocks:
+            self._last_repair_used = None
+            return self._parse_blocks(inner)
+        has_span = not (v2_on := _avw.is_tool_contract_v2_enabled()) and self._json_repair_enabled and close_tag in inner and bool(_tbp.odd_span_regex(open_tag, close_tag).search(inner))
+        self._last_repair_used = first_repair = not v2_on and self._json_repair_enabled and not has_span
+        calls = self._parse_active_inner(inner, repair=first_repair, v2_enabled=v2_on)
+        if calls is None and has_span and (split := _tbp.split_merged_odd_block(inner, open_tag, close_tag, self._odd_parse_fn(open_tag, close_tag))) is not None:
+            self._last_repair_used = True
+            calls, self._buf = self._parse_active_inner(split[0], repair=True, v2_enabled=False), split[1] + self._buf
         return calls
     def _finish_active_block(self, inner: str, open_tag: str, close_tag: str) -> None:
-        if self._suppressed or not inner.strip():
-            return
-        calls = self._resolve_active_calls(inner, open_tag, close_tag)
-        repair_used = self._json_repair_enabled if self._last_repair_used is None else self._last_repair_used
-        self._last_repair_used = None
-        if calls is not None:
-            self._emit_parsed_calls(calls)
-            return
-        if self.strict_live:
-            _log_malformed_tool_block(inner, self._diagnostic_window_chars, self._diagnostic_redact_margin_chars, repair_enabled=repair_used)
-            raise LiveParserError("malformed tool_call block", error_kind="malformed_tool_call")
-        self._emit(open_tag + inner + close_tag)
+        if not self._suppressed and inner.strip():
+            try:
+                calls = self._resolve_active_calls(inner, open_tag, close_tag)
+            finally:
+                repair_used, self._last_repair_used = (self._json_repair_enabled if self._last_repair_used is self._REPAIR_UNSET else self._last_repair_used), self._REPAIR_UNSET
+            if calls is not None:
+                return self._emit_parsed_calls(calls)
+            if self.strict_live:
+                _log_malformed_tool_block(inner, self._diagnostic_window_chars, self._diagnostic_redact_margin_chars, repair_enabled=repair_used, inherit_none=False)
+                raise LiveParserError("malformed tool_call block", error_kind="malformed_tool_call")
+            self._emit(open_tag + inner + close_tag)
     def _feed_active(self, text: str) -> None:
         if self._scanner is None:
             assert self._active is not None
@@ -1785,7 +1784,8 @@ class StreamNormalizer:
             return True
         return self._handle_candidate(candidate, final)
     def _tag_telemetry(self) -> str:
-        return _tbt.format_tool_tag_telemetry_suffix(cutoff_enabled=self._post_call_policy.cutoff_enabled, tail_scan_enabled=self._post_call_policy.tail_scan_enabled, repair_enabled=self._post_call_policy.json_repair_enabled, calls_count=len(self._calls))
+        effective_repair = False if _avw.is_tool_contract_v2_enabled() else self._post_call_policy.json_repair_enabled
+        return _tbt.format_tool_tag_telemetry_suffix(cutoff_enabled=self._post_call_policy.cutoff_enabled, tail_scan_enabled=self._post_call_policy.tail_scan_enabled, repair_enabled=effective_repair, calls_count=len(self._calls))
     def _finish_prefix_hold(self) -> None:
         if self._reject_tools and has_tool_prefix_candidate(self._buf, self._candidates, self._reject_envelopes):
             if _code_context(self._doc + self._buf, len(self._doc), True) != "code":

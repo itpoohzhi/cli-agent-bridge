@@ -83,9 +83,9 @@ def bind_tool_block_telemetry(
         current_tool_block_telemetry.reset(token)
 
 @contextmanager
-def override_tool_repair_telemetry(repair_enabled: bool | None) -> Iterator[ToolBlockTelemetryContext]:
-    """Временно переопределяет флаг ремонта, не меняя остальные поля контекста."""
-    if repair_enabled is None:
+def override_tool_repair_telemetry(repair_enabled: bool | None, *, inherit_none: bool = True) -> Iterator[ToolBlockTelemetryContext]:
+    """Меняет только флаг ремонта; при `inherit_none=False` записывает и `None`."""
+    if repair_enabled is None and inherit_none:
         yield current_tool_block_telemetry.get()
         return
     token = current_tool_block_telemetry.set(replace(current_tool_block_telemetry.get(), repair_enabled=repair_enabled))
@@ -244,6 +244,10 @@ class _ProcessHeadSha:
 _PROCESS_HEAD_SHA: Final[_ProcessHeadSha] = _ProcessHeadSha()
 resolve_head_sha: Final[_ProcessHeadSha] = _PROCESS_HEAD_SHA
 
+def _resolve_head_sha(context: ToolBlockTelemetryContext) -> str:
+    declared_sha = _usable(context.head_sha)
+    return _PROCESS_HEAD_SHA() if declared_sha is None else _field(declared_sha)
+
 def _bool_flag(value: bool | None) -> str:
     return _MISSING if value is None else ("on" if value else "off")
 
@@ -254,8 +258,7 @@ def format_tool_tag_telemetry_suffix(
     """Безопасный контекст отказа служебного тега без содержимого потока."""
     context = current_tool_block_telemetry.get()
     effective_repair = context.repair_enabled if repair_enabled is None else repair_enabled
-    declared_sha = _usable(context.head_sha)
-    head_sha = _PROCESS_HEAD_SHA() if declared_sha is None else _field(declared_sha)
+    head_sha = _resolve_head_sha(context)
     calls = _MISSING if calls_count is None else str(calls_count)
     return (f"adapter={_field(context.adapter)} model={_field(context.model)} "
             f"req_id={_resolve_req_id(context.req_id)} repair={_bool_flag(effective_repair)} "
@@ -264,7 +267,7 @@ def format_tool_tag_telemetry_suffix(
 
 def format_malformed_telemetry_suffix(
     raw_block: str, *, err_pos: int | None = None, err_class: str | None = None,
-    diagnostics: bool = True, repair_enabled: bool | None = None,
+    diagnostics: bool = True,
 ) -> str:
     """Метаданные отказа без содержимого блока, аргументов и текста исключения."""
     context = current_tool_block_telemetry.get()
@@ -285,9 +288,7 @@ def format_malformed_telemetry_suffix(
         details = (f" json_err={code} err_pos={pos} brace_bal={braces}"
                    f" bracket_bal={brackets} has_ctrl={str(has_ctrl).lower()}")
     digest = hashlib.sha256(raw_block.encode("utf-8", "replace")).hexdigest()[:_SHA8_LEN]
-    effective_repair = context.repair_enabled if repair_enabled is None else repair_enabled
-    repair = _bool_flag(effective_repair)
-    declared_sha = _usable(context.head_sha)
-    head_sha = _PROCESS_HEAD_SHA() if declared_sha is None else _field(declared_sha)
+    repair = _bool_flag(context.repair_enabled)
+    head_sha = _resolve_head_sha(context)
     return (f"class={_field(cls)} block_sha8={digest} adapter={_field(context.adapter)} "
             f"model={_field(context.model)} req_id={_resolve_req_id(context.req_id)} repair={repair} head_sha={head_sha}{details}")
