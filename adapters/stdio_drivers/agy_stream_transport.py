@@ -1,4 +1,4 @@
-"""Транспорт, NDJSON-буфер, eligibility и стриминг-хелперы для резидентного пула agy."""
+"""Транспорт, NDJSON-буфер и стриминг-хелперы для резидентного пула agy."""
 
 from __future__ import annotations
 
@@ -14,13 +14,9 @@ import threading
 import time
 from typing import Protocol
 
-from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
-from core.agy_clean_home import is_zero_canon_turn
-from core.agy_resident_home import PoolPolicy, ResidentAffinityKey, extract_subagent_id, is_known_owner
+from adapters.stdio_drivers.agy_pool_eligibility import EligibilityDecision, classify_eligibility
 from core.backend_adapter import StreamSink, TurnContext, TurnResult
 from core.backend_routing_models import Usage
-from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES
-from core.resident_identity import ResidentRequestError
 from core.stdio_resident.protocol_driver import DecodedChunk
 from core.turn_usage import UsageScope
 
@@ -29,13 +25,6 @@ __all__ = ("EligibilityDecision", "NdjsonLineBuffer", "SubprocessWorkerTransport
 _POLL_TICK_S = 0.05
 _DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024
 CancelFn = Callable[[], bool]
-
-@dataclass(frozen=True, slots=True)
-class EligibilityDecision:
-    eligible: bool
-    reason: str
-    key: ResidentAffinityKey | None = None
-    frame: bytes = b""
 
 class WorkerTransport(Protocol):
     @property
@@ -114,7 +103,11 @@ class SubprocessWorkerTransport:
                 if pipe is not None:
                     os.set_blocking(pipe.fileno(), False)
         except BaseException:
-            if not self.terminate_group(1.0):
+            try:
+                reaped = self.terminate_group(1.0)
+            except BaseException:
+                reaped = False
+            if not reaped:
                 raise RuntimeError(f"worker_init_reap_failed pgid={self._pgid}") from None
             raise
 
@@ -242,32 +235,6 @@ class NdjsonLineBuffer:
         tail, self._buf = self._buf.rstrip("\r"), ""
         self._check_len(tail)
         return tail
-
-def _encode_checked(prompt: str, driver: AgyStreamJsonDriver, policy: PoolPolicy) -> bytes | str:
-    try:
-        frame = driver.encode_turn(prompt)
-    except ResidentRequestError as exc:
-        return "frame_oversize" if exc.http_status == 413 else "encode_error"
-    limit = min(policy.frame_clamp_bytes, HARD_FRAME_CLAMP_BYTES)
-    return "frame_oversize" if len(frame) > limit else frame
-
-def classify_eligibility(ctx: TurnContext, driver: AgyStreamJsonDriver, policy: PoolPolicy) -> EligibilityDecision:
-    checks = (
-        (is_zero_canon_turn(ctx), "zero_canon"),
-        (bool(ctx.emulate_tools), "tool_emulation_unsupported"),
-        (bool(ctx.conversation_id), "external_conversation_id"),
-        (not ctx.conversation_ephemeral, "non_ephemeral_conversation"),
-        (bool(ctx.images), "images_unsupported_in_pool"),
-        (not is_known_owner(ctx.owner_hash), "unknown_owner"),
-    )
-    if reason := next((r for bad, r in checks if bad), ""):
-        return EligibilityDecision(False, reason)
-    if not (sub_id := extract_subagent_id(ctx)):
-        return EligibilityDecision(False, "missing_subagent_id")
-    encoded = _encode_checked(ctx.prompt, driver, policy)
-    if isinstance(encoded, str):
-        return EligibilityDecision(False, encoded)
-    return EligibilityDecision(True, "ok", ResidentAffinityKey(ctx.owner_hash, sub_id, ctx.target_model or ctx.model, ctx.effort, "standard"), encoded)
 
 def merge_usage(chunk: DecodedChunk, current: Usage) -> Usage:
     u = chunk.usage

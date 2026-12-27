@@ -18,7 +18,7 @@ from adapters.agy_config import AgyConfigResolver
 from adapters.agy_runtime import AgyRuntime
 from adapters.agy_state import AgyAdapterState
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
-from adapters.stdio_drivers.agy_stream_driver import NdjsonLineBuffer, PoolDeps, ResidentAgyPool, SubprocessWorkerTransport, WorkerTransport, classify_eligibility
+from adapters.stdio_drivers.agy_stream_driver import NdjsonLineBuffer, PoolDeps, ResidentAgyPool, SubprocessWorkerTransport, WorkerTransport, _Slot, classify_eligibility
 from core.agy_resident_home import PoolPolicy, ResidentAffinityKey, ResidentHomeError, ResidentHomeStore, SLOT_TRANSITIONS, SlotEvent, SlotState, compute_host_budget, extract_subagent_id, transition_slot
 from core.agy_zero_canon import AGY_ZC_AUTH_RELPATHS
 from core.backend_adapter import ImageAttachment, StreamSink, TurnContext, TurnResult
@@ -106,13 +106,13 @@ def test_clm02_flag_matrix_drain_barrier_and_off_retire(tmp_path: Path, monkeypa
             ns = tmp_path / f"ns-{res_on}"
             adapter = AgyBackendAdapter(namespace_dir=ns, env=env, runtime=cast(AgyRuntime, cast(object, _stub_runtime(ns))))
             assert adapter.execute_turn(_ctx("ping"), None).text == "legacy:ping"
-            assert adapter._resident_pool is None  # pyright: ignore[reportPrivateUsage]
+            assert adapter._resident_pool is None
     assert not popen_calls and not (tmp_path / "ns-True" / "resident-homes").exists()
     ns_drain = tmp_path / "ns-drain"
     ad_drain = AgyBackendAdapter(namespace_dir=ns_drain, env={"HOME": str(tmp_path / "e"), AGY_RESIDENT_POOL_ENABLED: "true"}, runtime=cast(AgyRuntime, cast(object, _stub_runtime(ns_drain))))
     ad_drain.begin_drain()
     assert ad_drain.execute_turn(_ctx("after-drain"), None).text == "legacy:after-drain"
-    assert ad_drain._resident_pool is None  # pyright: ignore[reportPrivateUsage]
+    assert ad_drain._resident_pool is None
     monkeypatch.setattr(AgyStreamJsonDriver, "build_env", lambda self, e, turn_sandbox=None: dict(e))
     monkeypatch.setattr("adapters.agy_adapter.agy_resume_enabled", lambda: False)
     mut_env: dict[str, str] = {"HOME": str(tmp_path / "empty"), AGY_RESIDENT_POOL_ENABLED: "true"}
@@ -134,7 +134,7 @@ def test_clm02_flag_matrix_drain_barrier_and_off_retire(tmp_path: Path, monkeypa
         _ = kind, val
         return busy_pool.set_enabled(False) == 0
     b_res = busy_pool.execute_if_eligible(_ctx("busy"), off_sink)
-    assert b_res is not None and b_res.state == "done" and b_res.rc == 0 and created[-1].terminated == 1 and not busy_pool._slots  # pyright: ignore[reportPrivateUsage]
+    assert b_res is not None and b_res.state == "done" and b_res.rc == 0 and created[-1].terminated == 1 and not busy_pool._slots
     adapter2.shutdown()
 def test_clm03_affinity_home_fresh_nonce_and_symlink(tmp_path: Path) -> None:
     k1, k2 = ResidentAffinityKey("a|b", "c", "m", "h"), ResidentAffinityKey("a", "b|c", "m", "h")
@@ -154,10 +154,8 @@ def test_clm03_eligibility_cwd_sweep_and_no_post_write_replay(tmp_path: Path, mo
     monkeypatch.setattr(AgyStreamJsonDriver, "build_env", lambda self, e, turn_sandbox=None: dict(e))
     drv, pol = AgyStreamJsonDriver(), PoolPolicy()
     for bad_ctx, exp in (
-        (_ctx(profile="Zero-Canon"), "zero_canon"), (_ctx(owner="unknown"), "unknown_owner"), (_ctx(sub_id=None), "missing_subagent_id"),
+        (_ctx(profile="Zero-Canon"), "zero_canon"), (_ctx(owner="unknown"), "unknown_owner"), (_ctx(sub_id=None), "missing_affinity_key"),
         (TurnContext(model="m", effort="h", prompt="p", owner_hash="own", conversation_id="ext", handler=_FakeHandler("s")), "external_conversation_id"),
-        (TurnContext(model="m", effort="h", prompt="p", owner_hash="own", conversation_ephemeral=False, handler=_FakeHandler("s")), "non_ephemeral_conversation"),
-        (TurnContext(model="m", effort="h", prompt="p", owner_hash="own", emulate_tools=True, handler=_FakeHandler("s")), "tool_emulation_unsupported"),
         (TurnContext(model="m", effort="h", prompt="p", owner_hash="own", images=(ImageAttachment("a.png", "image/png", b"x"),), handler=_FakeHandler("s")), "images_unsupported_in_pool"),
     ):
         dec = classify_eligibility(bad_ctx, drv, pol)
@@ -170,9 +168,9 @@ def test_clm03_eligibility_cwd_sweep_and_no_post_write_replay(tmp_path: Path, mo
     pool = ResidentAgyPool("fake-agy", ResidentHomeStore(tmp_path / "iso"), policy=PoolPolicy(slot_idle_s=10.0), deps=PoolDeps(transport_factory=factory, source_home=_seed_auth_home(tmp_path), clock=lambda: now[0], free_mem_fn=lambda: 75, total_mem_fn=lambda: 65536))
     assert pool.execute_if_eligible(_ctx("t1", sub_id="A", cwd="/w1"), None) is not None and seen_env[-1]["XDG_CONFIG_HOME"].startswith(seen_env[-1]["HOME"])
     assert pool.execute_if_eligible(_ctx("t2", sub_id="A", cwd="/w2"), None) is not None and len(seen_env) == 2
-    assert pool.execute_if_eligible(TurnContext(model="gemini-4-neon", effort="high", prompt="t2", owner_hash="own-a", cwd="/w2", fwd_env={"K": "V"}, handler=_FakeHandler("A")), None) is not None and len(seen_env) == 3 and len(pool._slots) == 1  # pyright: ignore[reportPrivateUsage]
+    assert pool.execute_if_eligible(TurnContext(model="gemini-4-neon", effort="high", prompt="t2", owner_hash="own-a", cwd="/w2", fwd_env={"K": "V"}, handler=_FakeHandler("A")), None) is not None and len(seen_env) == 3 and len(pool._slots) == 1
     now[0] = 20.0
-    assert pool.execute_if_eligible(_ctx("t3", sub_id="B", cwd="/w1"), None) is not None and len(pool._slots) == 1  # pyright: ignore[reportPrivateUsage]
+    assert pool.execute_if_eligible(_ctx("t3", sub_id="B", cwd="/w1"), None) is not None and len(pool._slots) == 1
     pool.shutdown()
     def mk_fail(a: list[str], e: Mapping[str, str], c: str | None) -> WorkerTransport:
         _ = a, e, c
@@ -244,19 +242,18 @@ def test_clm05_l2_stderr_backpressure_grandchild_and_cancel() -> None:
     tr_race = SubprocessWorkerTransport([sys.executable, "-c", "import time; time.sleep(10)"], dict(os.environ))
     threading.Timer(0.1, tr_race.close).start()
     assert list(tr_race.iter_chunks(2.0)) == [] and tr_race.terminate_group(1.5)
-    calls, spawned, real_sb, real_popen = [0], list[int](), os.set_blocking, subprocess.Popen
+    calls, spawned, real_sb, real_getpgid = [0], list[int](), os.set_blocking, os.getpgid
     def boom_sb(fd: int, blk: bool) -> None:
         calls[0] += 1
         if calls[0] == 2:
             raise OSError("boom")
         real_sb(fd, blk)
-    def cap_popen(*a: object, **kw: object) -> subprocess.Popen[bytes] | subprocess.Popen[str]:
-        p = real_popen(*a, **kw)  # type: ignore[call-overload]
-        spawned.append(p.pid)
-        return p
+    def capture_getpgid(pid: int) -> int:
+        spawned.append(pid)
+        return real_getpgid(pid)
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(os, "set_blocking", boom_sb)
-        mp.setattr(subprocess, "Popen", cap_popen)
+        mp.setattr(os, "getpgid", capture_getpgid)
         with pytest.raises(OSError, match="boom"):
             _ = SubprocessWorkerTransport([sys.executable, "-c", "import time; time.sleep(10)"], dict(os.environ))
     assert spawned and pytest.raises(ProcessLookupError, os.kill, spawned[0], 0)
@@ -265,7 +262,8 @@ def test_clm05_l2_stderr_backpressure_grandchild_and_cancel() -> None:
         mp.setattr(SubprocessWorkerTransport, "terminate_group", lambda _self, _t: False)
         with pytest.raises(RuntimeError, match="worker_init_reap_failed"):
             _ = SubprocessWorkerTransport([sys.executable, "-c", "pass"], dict(os.environ))
-def test_clm06_atomic_host_memory_reservation(tmp_path: Path) -> None:
+def test_clm06_atomic_host_memory_reservation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(AgyStreamJsonDriver, "build_env", lambda self, env: dict(env))
     pol = PoolPolicy(max_slots=20, max_rss_mb=512, min_free_mem_pct=20)
     b30 = compute_host_budget(pol, total_mb=65536, free_pct=30, live_slots=6)
     assert b30.max_total_resident_mb == 3276 and b30.reserved_mb == 3072 and b30.can_admit is False
@@ -285,10 +283,11 @@ def test_clm06_atomic_host_memory_reservation(tmp_path: Path) -> None:
         _ = kind
         delivered.append(val)
         return True
-    orig_owns = fp._owns_slot  # pyright: ignore[reportPrivateUsage]
+    orig_owns = fp._owns_slot
     flips = [0]
-    def flip_owns(slot: object, epoch: int) -> bool:
+    def flip_owns(slot: _Slot, epoch: int) -> bool:
         flips[0] += 1
-        return orig_owns(slot, epoch) if flips[0] <= 2 else False  # type: ignore[arg-type]
-    fp._owns_slot = flip_owns  # type: ignore[method-assign] # pyright: ignore[reportPrivateUsage]
-    assert fp.execute_if_eligible(_ctx("fenced"), late_sink).state == "error" and delivered == []  # type: ignore[union-attr]
+        return flips[0] <= 3 and orig_owns(slot, epoch)
+    monkeypatch.setattr(fp, "_owns_slot", flip_owns)
+    fenced = fp.execute_if_eligible(_ctx("fenced"), late_sink)
+    assert fenced is not None and fenced.state == "error" and delivered == []

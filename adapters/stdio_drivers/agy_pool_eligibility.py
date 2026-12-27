@@ -1,0 +1,100 @@
+"""Допуск запроса к пулу AGY и журнал решения без идентификаторов сессии."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from email.message import Message
+import logging
+from typing import Literal, cast
+
+from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
+from core.agy_clean_home import is_zero_canon_turn
+from core.agy_resident_home import PoolPolicy, ResidentAffinityKey, extract_subagent_id, is_known_owner
+from core.backend_adapter import TurnContext
+from core.chat_key import SRC_HEADER_CHAT_ID, resolve_chat_key
+from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES
+from core.resident_identity import ResidentIdentity, ResidentRequestError
+
+AffinitySource = Literal["subagent", "scoped", "chat_header", "none"]
+PoolAction = Literal["hit_cold", "hit_reuse", "retire_respawn", "fallback"]
+_LOG = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class EligibilityDecision:
+    eligible: bool
+    reason: str
+    key: ResidentAffinityKey | None = None
+    frame: bytes = b""
+    affinity_src: AffinitySource = "none"
+
+
+def _scoped_session(ctx: TurnContext) -> str:
+    identity: object = ctx.resident_identity
+    if not isinstance(identity, ResidentIdentity) or identity.ephemeral or identity.principal_hash != ctx.owner_hash:
+        return ""
+    if identity.conversation_id != ctx.conversation_id:
+        return ""
+    scoped: object = identity.scoped_session_id
+    return scoped if isinstance(scoped, str) and scoped.isprintable() and scoped.strip() == scoped else ""
+
+
+def _affinity(ctx: TurnContext, scoped: str) -> tuple[AffinitySource, str]:
+    if subagent := extract_subagent_id(ctx):
+        return "subagent", subagent
+    if scoped:
+        return "scoped", scoped
+    headers: object = getattr(ctx.handler, "headers", None)
+    if isinstance(headers, (Mapping, Message)):
+        # HTTPMessage реализует нужные операции доступа, включая get_all для дублей.
+        chat = resolve_chat_key(None, headers=cast("Mapping[str, object]", headers), sources=(SRC_HEADER_CHAT_ID,))
+        if chat.keyed:
+            return "chat_header", chat.value
+    return "none", ""
+
+
+def encode_checked(prompt: str, driver: AgyStreamJsonDriver, policy: PoolPolicy) -> bytes | str:
+    try:
+        frame = driver.encode_turn(prompt)
+    except ResidentRequestError as exc:
+        return "frame_oversize" if exc.http_status == 413 else "encode_error"
+    except (TypeError, ValueError):
+        return "encode_error"
+    return "frame_oversize" if len(frame) > min(policy.frame_clamp_bytes, HARD_FRAME_CLAMP_BYTES) else frame
+
+
+def classify_eligibility(
+    ctx: TurnContext, driver: AgyStreamJsonDriver, policy: PoolPolicy, *, check_frame: bool = True,
+) -> EligibilityDecision:
+    if is_zero_canon_turn(ctx):
+        return EligibilityDecision(False, "zero_canon")
+    if ctx.images:
+        return EligibilityDecision(False, "images_unsupported_in_pool")
+    if not is_known_owner(ctx.owner_hash):
+        return EligibilityDecision(False, "unknown_owner")
+    scoped = _scoped_session(ctx)
+    if ctx.conversation_id and not scoped:
+        return EligibilityDecision(False, "external_conversation_id")
+    source, affinity = _affinity(ctx, scoped)
+    if not affinity:
+        return EligibilityDecision(False, "missing_affinity_key")
+    profile = f"standard:em={int(ctx.emulate_tools)}:{source}"
+    key = ResidentAffinityKey(ctx.owner_hash, affinity, ctx.target_model or ctx.model, ctx.effort, profile)
+    # При наличии слота лимит применяется к дельте; публичный вызов проверяет полный кадр.
+    encoded = encode_checked(ctx.prompt, driver, policy) if check_frame else b""
+    if isinstance(encoded, str):
+        return EligibilityDecision(False, encoded, affinity_src=source)
+    return EligibilityDecision(True, "ok", key, encoded, source)
+
+
+def log_pool_decision(
+    ctx: TurnContext, source: AffinitySource, action: PoolAction, reason: str, *,
+    delta_len: int, frame_bytes: int,
+) -> None:
+    model = ctx.target_model or ctx.model
+    _LOG.info(
+        "agy_resident_pool_decision action=%s reason=%s model=%s emulate_tools=%s "
+        "affinity_src=%s prompt_len=%d delta_len=%d frame_bytes=%d",
+        action, reason, "_".join(model.split()), ctx.emulate_tools, source, len(ctx.prompt), delta_len, frame_bytes,
+    )
