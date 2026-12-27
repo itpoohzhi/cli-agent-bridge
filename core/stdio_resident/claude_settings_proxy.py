@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, NoReturn, cast
 
@@ -28,7 +28,7 @@ PROXY_ALLOWLIST_ENV: Final[str] = "BRIDGE_CLAUDE_P_PROXY_ALLOWLIST"
 
 @dataclass(frozen=True, slots=True)
 class ResolvedClaudeProxySnapshot:
-    proxy_url: str
+    proxy_url: str = field(repr=False)
     signature: tuple[str, str]
 
 
@@ -49,13 +49,19 @@ def _resolve_control_env(
     return resolved
 
 
-def _digest(raw: str) -> str:
+def _digest(raw: str, error_code: str = "invalid_proxy_url") -> str:
     value = raw.strip()
-    return hashlib.sha256(value.encode("utf-8")).hexdigest() if value else ""
+    try:
+        return hashlib.sha256(value.encode("utf-8")).hexdigest() if value else ""
+    except UnicodeEncodeError:
+        raise ClaudeProxyPolicyError(error_code) from None
 
 
 def _sig_from_env(control: Mapping[str, str]) -> tuple[str, str]:
-    return _digest(control[UPSTREAM_PROXY_ENV]), _digest(control.get(PROXY_ALLOWLIST_ENV, ""))
+    return (
+        _digest(control[UPSTREAM_PROXY_ENV], "invalid_proxy_url"),
+        _digest(control.get(PROXY_ALLOWLIST_ENV, ""), "invalid_proxy_policy"),
+    )
 
 
 def resolve_claude_settings_proxy_snapshot(
@@ -85,7 +91,8 @@ def resolve_claude_settings_proxy_url(
 def claude_settings_proxy_sig(
     environ: Mapping[str, str] | None = None, control_environ: Mapping[str, str] | None = None,
 ) -> tuple[str, str]:
-    return _sig_from_env(_resolve_control_env(environ, control_environ))
+    control = _resolve_control_env(environ, control_environ)
+    return _sig_from_env(control) if control[UPSTREAM_PROXY_ENV] else ("", "")
 
 
 def apply_proxy_url(settings: Mapping[str, Any], proxy_url: str) -> dict[str, Any]:

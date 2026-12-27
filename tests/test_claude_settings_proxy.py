@@ -254,6 +254,92 @@ def test_isolated_standard_enforces_proxy_without_valid_host(
         apply_claude_std_isolation(["claude"], {"disable_user_settings": True}, _has_flag)
 
 
+def test_proxy_snapshot_encoding_and_redaction() -> None:
+    from core.stdio_resident import claude_settings_proxy as proxy
+
+    env = {proxy.UPSTREAM_PROXY_ENV: "http://secret-user:secret-password@127.0.0.1:18080",
+           proxy.PROXY_ALLOWLIST_ENV: "127.0.0.1:18080"}
+    for key, code in ((proxy.UPSTREAM_PROXY_ENV, "invalid_proxy_url"),
+                      (proxy.PROXY_ALLOWLIST_ENV, "invalid_proxy_policy")):
+        for resolve in (proxy.resolve_claude_settings_proxy_snapshot, proxy.claude_settings_proxy_sig):
+            with pytest.raises(proxy.ClaudeProxyPolicyError, match=f"^{code}$"):
+                resolve({**env, key: "\ud800"}, {})
+    snapshot = proxy.resolve_claude_settings_proxy_snapshot(env, {})
+    assert snapshot is not None
+    assert "secret-user" not in repr(snapshot) and "secret-password" not in repr(snapshot)
+    assert proxy.claude_settings_proxy_sig({proxy.PROXY_ALLOWLIST_ENV: "127.0.0.1:18080"}, {}) == ("", "")
+
+
+def _cycle3_host_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, mutate: bool) -> None:
+    from unittest.mock import Mock
+
+    from core.stdio_resident import claude_settings_proxy as proxy, codex_std_home as home
+
+    src = tmp_path / "settings.json"
+    if kind != "symlink":
+        src.write_text("{}" if kind == "valid" else "{", encoding="utf-8")
+    if kind in {"symlink", "overlay-link"}:
+        target = tmp_path / "target.json"
+        target.write_text("{}", encoding="utf-8")
+        link = src if kind == "symlink" else tmp_path / "proxy-settings.json"
+        link.symlink_to(target)
+    monkeypatch.setattr(home, "_claude_settings_source", Mock(return_value=src))
+    monkeypatch.setattr(home, "_stable_owned_dir", Mock(return_value=tmp_path))
+    read = home.read_regular_file_nofollow
+
+    def read_host(path: Path) -> bytes:
+        if mutate and path == src:
+            monkeypatch.setenv(proxy.UPSTREAM_PROXY_ENV, "")
+        return read(path)
+
+    monkeypatch.setattr(home, "read_regular_file_nofollow", read_host)
+
+
+@pytest.mark.parametrize(("kind", "mode"), [
+    ("corrupt", "unset"), ("corrupt", "blank"), ("corrupt", "proxy"),
+    ("symlink", "unset"), ("symlink", "blank"), ("symlink", "proxy"),
+    ("valid", "proxy"), ("overlay-link", "proxy"),
+])
+def test_host_settings_isolation_preserves_proxy_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, mode: str,
+) -> None:
+    import json
+    from unittest.mock import Mock
+
+    from core.stdio_resident import claude_settings_proxy as proxy, claude_std_isolation
+    from core.stdio_resident import codex_std_home as home
+
+    _cycle3_host_source(tmp_path, monkeypatch, kind, mode == "proxy" and kind in {"corrupt", "symlink"})
+    url = "http://127.0.0.1:18080"
+    monkeypatch.setenv(proxy.PROXY_ALLOWLIST_ENV, "127.0.0.1:18080")
+    if mode == "unset":
+        monkeypatch.delenv(proxy.UPSTREAM_PROXY_ENV, raising=False)
+    else:
+        monkeypatch.setenv(proxy.UPSTREAM_PROXY_ENV, url if mode == "proxy" else " \t")
+    validate = Mock(wraps=proxy.resolve_rewriter_config)
+    monkeypatch.setattr(proxy, "resolve_rewriter_config", validate)
+    if kind == "valid":
+        for _ in range(3):
+            assert home.ensure_claude_std_filtered_settings_file() is not None
+        assert validate.call_count == 3
+        return
+    argv = ["claude"]
+    # Exercise the branch used for disable_user_settings=True.
+    isolate = getattr(claude_std_isolation, "_isolated_user_settings")
+    if kind == "overlay-link":
+        with pytest.raises(proxy.ClaudeProxyPolicyError, match="^invalid_claude_proxy_settings$"):
+            isolate(argv, False)
+        return
+    isolate(argv, False)
+    if mode == "proxy":
+        overlay = tmp_path / "proxy-settings.json"
+        assert validate.call_count == 1
+        assert json.loads(overlay.read_bytes())["env"]["HTTPS_PROXY"] == url
+        assert argv == ["claude", "--setting-sources", "", "--settings", str(overlay)]
+    else:
+        assert argv == ["claude", "--setting-sources", ""]
+
+
 def test_single_validation_and_strict_json_parity(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     calls = 0
     orig = proxy_mod.resolve_rewriter_config
