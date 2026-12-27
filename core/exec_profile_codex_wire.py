@@ -134,6 +134,7 @@ def _merge_suppression_config(existing: object) -> dict[str, object]:
 
 def _policy_frame[E: _Payload](
     state: _State, effect: E, plan: ExecPlan | None, thread: bool,
+    *, event_config: object = None,
 ) -> E:
     frame = dict(effect.payload)
     params = dict(_mapping(frame.get("params")))
@@ -143,7 +144,8 @@ def _policy_frame[E: _Payload](
         if thread and plan is not None and plan.canonical_cwd is not None:
             params["cwd"] = plan.canonical_cwd
     elif thread and not state.zero_canon and state.suppress_tools:
-        params["config"] = _merge_suppression_config(params.get("config"))
+        base_cfg = params.get("config") if "config" in params else event_config
+        params["config"] = _merge_suppression_config(base_cfg)
     frame["params"] = params
     return replace(effect, payload=frame)
 
@@ -161,7 +163,10 @@ def start_policy[S: _State, E: _Payload, V: _Payload](
                 return nxt, effects
             try:
                 plan = _plan(state, event.payload, thread)
-                frames = tuple(_policy_frame(nxt, effect, plan, thread) for effect in effects)
+                frames = tuple(
+                    _policy_frame(nxt, effect, plan, thread, event_config=event.payload.get("config") if thread else None)
+                    for effect in effects
+                )
                 return replace(nxt, exec_plan=plan), frames
             except ValueError:
                 return fail(state, "exec_profile_unsupported_by_backend", "unsupported execution policy")
