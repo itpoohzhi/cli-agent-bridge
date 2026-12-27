@@ -1120,8 +1120,9 @@ def parse_profile_maxbytes(text: str) -> Optional[int]:
 
 
 _YAML_KV_RE = re.compile(
-    r"""^(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*(?:''[^']*)*)'|([A-Za-z0-9_.-]+))\s*:(?:\s+(.*)|$)$"""
+    r"""^(?:(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*(?:''[^']*)*)')\s*:\s*(.*)|(<<|[A-Za-z0-9_.-]+)\s*:(?:\s+(.*)|$))$"""
 )
+_YAML_DQ_KEY_RE = re.compile(r"""^"([^"\\]*(?:\\.[^"\\]*)*)"\s*:""")
 
 
 def _strip_yaml_comment(value: str) -> str:
@@ -1152,6 +1153,18 @@ def _strip_yaml_comment(value: str) -> str:
     return value.strip()
 
 
+def _has_yaml_dq_escaped_key(text: str) -> bool:
+    """True для double-quoted ключа с `\\`-экранированием (например `\\u0069d`, `\\x69d`)."""
+    match = _YAML_DQ_KEY_RE.match(text)
+    return bool(match and "\\" in match.group(1))
+
+
+def _has_yaml_double_escape(value: str) -> bool:
+    """True для double-quoted скаляра с `\\`-экранированием (fail-closed вместо полного YAML unescape)."""
+    cleaned = _strip_yaml_comment(value)
+    return len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"' and "\\" in cleaned[1:-1]
+
+
 def _unquote_yaml_scalar(value: str) -> str:
     cleaned = _strip_yaml_comment(value)
     if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
@@ -1163,17 +1176,20 @@ def _unquote_yaml_scalar(value: str) -> str:
 
 
 def _parse_yaml_kv(text: str) -> Optional[Tuple[str, str]]:
-    """Разбирает `key: value` (ключ без кавычек, в `'...'` или в `"..."`)."""
+    """Разбирает `key: value` (ключ без кавычек включая `<<`, в `'...'` или в `"..."`).
+
+    Для кавыченных ключей пробел после `:` опционален (YAML 1.2: `"id":"foo"`).
+    """
     match = _YAML_KV_RE.match(text)
     if not match:
         return None
     if match.group(1) is not None:
         key = match.group(1).replace('\\"', '"').replace("\\\\", "\\")
-    elif match.group(2) is not None:
+        return key, (match.group(3) or "")
+    if match.group(2) is not None:
         key = match.group(2).replace("''", "'")
-    else:
-        key = match.group(3)
-    return key, (match.group(4) or "")
+        return key, (match.group(3) or "")
+    return match.group(4), (match.group(5) or "")
 
 
 _SAFE_CORDIS_JS_SCALAR_RE = re.compile(
@@ -1200,6 +1216,11 @@ def _is_safe_cordis_js_scalar(value: str) -> bool:
     return not any(token in cleaned for token in _SUSPICIOUS_SCALAR_TOKENS)
 
 
+def _is_yaml_anchor_or_alias(value: str) -> bool:
+    cleaned = _strip_yaml_comment(value)
+    return bool(cleaned) and cleaned[0] in ("&", "*")
+
+
 def _is_yaml_anchor_or_flow(value: str) -> bool:
     cleaned = _strip_yaml_comment(value)
     return bool(cleaned) and cleaned[0] in ("{", "[", "&", "*", "!")
@@ -1207,38 +1228,56 @@ def _is_yaml_anchor_or_flow(value: str) -> bool:
 
 def _is_unreadable_yaml_scalar(value: str) -> bool:
     cleaned = _strip_yaml_comment(value)
-    return bool(cleaned) and cleaned[0] in ("{", "[", "&", "*", "!", "|", ">")
+    return (
+        not cleaned
+        or cleaned[0] in ("{", "[", "&", "*", "!", "|", ">")
+        or _has_yaml_double_escape(cleaned)
+    )
 
 
 def _extract_list_entry_kv(stripped: str) -> Tuple[bool, Optional[Tuple[str, str]]]:
     """Возвращает `(unreadable, kv)` для незакомментированной YAML-строки.
 
-    `unreadable=True` для flow-объектов, якорей, алиасов, неизвестных тегов и explicit keys,
+    `unreadable=True` для корневых flow-объектов/списков, компактных `- -`, якорей,
+    алиасов, `<<:`, экранированных double-quoted ключей, неизвестных тегов и explicit keys,
     которые строчный разбор без PyYAML обязан трактовать fail-closed.
     """
-    if stripped == "?" or stripped.startswith("? "):
+    if (
+        stripped == "?"
+        or stripped.startswith("? ")
+        or stripped[0] in ("{", "[", "&", "*", "!")
+    ):
         return True, None
     list_match = re.match(r"^-(?:\s+(.*)|$)$", stripped)
     if list_match:
-        rest = (list_match.group(1) or "").strip()
+        rest = _strip_yaml_comment(list_match.group(1) or "")
         if not rest:
             return False, None
-        if rest[0] in ("{", "[", "&", "*"):
+        if rest == "-" or rest.startswith("- ") or rest[0] in ("{", "[", "&", "*"):
             return True, None
         if rest[0] == "!":
             if _is_safe_cordis_js_scalar(rest):
                 return False, None
             return True, None
-        return False, _parse_yaml_kv(rest)
-    return False, _parse_yaml_kv(stripped)
+        if _has_yaml_dq_escaped_key(rest):
+            return True, None
+        kv = _parse_yaml_kv(rest)
+    else:
+        if _has_yaml_dq_escaped_key(stripped):
+            return True, None
+        kv = _parse_yaml_kv(stripped)
+    if kv is not None and (kv[0] == "<<" or _is_yaml_anchor_or_alias(kv[1])):
+        return True, None
+    return False, kv
 
 
 def _has_declared_plugin(lines: Sequence[str], plugin_id: str) -> bool:
     """Fail-closed проверка: есть ли в YAML объявление плагина `plugin_id` (или нечитаемый flow/anchor).
 
     Распознаёт `id`/`"id"`/`'id'` и `name` в любой позиции записи списка (включая flow-объекты
-    и записи, где `id:` идёт после `disabled:`/`name:`). При flow-списках `plugins`/`insert`,
-    flow/anchor элементах списка, ключах `<<:` и нечитаемых `id`/`name` возвращает True.
+    и записи, где `id:` идёт после `disabled:`/`name:`). При корневых flow-объектах/списках,
+    flow-списках `plugins`/`insert`, компактных `- -`, `<<:`, якорях/алиасах `&`/`*`,
+    `\\`-экранах и пустых/нечитаемых `id`/`name` возвращает True.
     """
     target_names = _PLUGIN_NAMES_BY_ID.get(plugin_id, ())
     for line in lines:
@@ -1309,11 +1348,11 @@ def _collect_yaml_list_entry(
         return True, -1, []
     dash_indent = len(match.group(1))
     raw_rest = match.group(2)
-    rest = (raw_rest or "").strip()
+    rest = _strip_yaml_comment(raw_rest or "")
     entries: List[Tuple[int, str]] = []
     key_indent = -1
     if rest:
-        if rest[0] in ("{", "[", "&", "*"):
+        if rest == "-" or rest.startswith("- ") or rest[0] in ("{", "[", "&", "*"):
             return True, -1, []
         if rest[0] == "!":
             if _is_safe_cordis_js_scalar(rest):
@@ -1354,6 +1393,9 @@ def _eval_project_instructions_entry(
     config_lines: List[Tuple[int, str]] = []
     in_direct_config = False
     for indent, content in entries:
+        if _has_yaml_dq_escaped_key(content):
+            unreadable_field = True
+            continue
         kv = _parse_yaml_kv(content)
         if indent == key_indent:
             in_direct_config = False
@@ -1361,7 +1403,7 @@ def _eval_project_instructions_entry(
                 unreadable_field = True
                 continue
             key, raw_val = kv
-            if key == "<<":
+            if key == "<<" or _is_yaml_anchor_or_alias(raw_val):
                 unreadable_field = True
                 continue
             if key == "id":
@@ -1412,14 +1454,22 @@ def _eval_project_instructions_entry(
     for indent, content in config_lines:
         if child_indent < 0:
             child_indent = indent
-        if indent == child_indent and re.match(r"^-(?:\s|$)", content):
+        if (
+            (indent == child_indent and re.match(r"^-(?:\s|$)", content))
+            or content == "?"
+            or content.startswith("? ")
+            or content[0] in ("{", "[", "&", "*", "!")
+            or _has_yaml_dq_escaped_key(content)
+        ):
             return True, None
         kv = _parse_yaml_kv(content)
         if kv is None:
             continue
-        if kv[0] == "<<":
+        if kv[0] == "<<" or _is_yaml_anchor_or_alias(kv[1]):
             return True, None
         if kv[0] == "maxBytes":
+            if _has_yaml_double_escape(kv[1]):
+                return True, None
             hits.append((_strip_yaml_comment(kv[1]), indent == child_indent))
     if (
         len(hits) != 1
@@ -1448,7 +1498,11 @@ def parse_project_instructions_maxbytes(text: str) -> Optional[int]:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if stripped == "?" or stripped.startswith("? "):
+        if (
+            stripped == "?"
+            or stripped.startswith("? ")
+            or stripped[0] in ("{", "[", "&", "*", "!")
+        ):
             return None
         if re.match(r"^-\s*$", stripped) or re.match(r"^-\s+", stripped):
             unreadable, key_indent, entries = _collect_yaml_list_entry(lines, idx)
@@ -1463,9 +1517,12 @@ def parse_project_instructions_maxbytes(text: str) -> Optional[int]:
                 plugins += 1
                 value = entry_value
             continue
+        if _has_yaml_dq_escaped_key(stripped):
+            return None
         kv = _parse_yaml_kv(stripped)
         if kv is not None and (
             kv[0] == "<<"
+            or _is_yaml_anchor_or_alias(kv[1])
             or (
                 kv[0] in ("plugins", "insert")
                 and _is_yaml_anchor_or_flow(kv[1])

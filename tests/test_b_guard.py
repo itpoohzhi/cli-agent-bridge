@@ -1214,6 +1214,135 @@ class TestRw002Profiles(unittest.TestCase):
                 self.assertEqual(len(found), 1, label)
                 self.assertIsNone(found[0][2], label)
 
+    def test_rw002_council_r2_yaml_edge_regressions(self):
+        """RW-002 (Совет r2): корневой flow, unicode/hex-экранирование, `<<: *base`,
+        `defs: &a {...}`, `"id":"project-instructions"`, пустой `id:`, `- - id:` и `-   # comment`."""
+        good_bundle = (
+            "- insert:\n"
+            "    - id: project-instructions\n"
+            "      name: dsh-project-instructions\n"
+            "      config:\n"
+            "        maxBytes: 500000\n"
+            "        order: 9600\n"
+        )
+        # 1. Прямая проверка _parse_yaml_kv: << и кавыченные ключи без пробела после `:`.
+        self.assertEqual(bg._parse_yaml_kv("<<: *base"), ("<<", "*base"))
+        self.assertEqual(
+            bg._parse_yaml_kv('"id":"project-instructions"'),
+            ("id", '"project-instructions"'),
+        )
+        self.assertEqual(
+            bg._parse_yaml_kv('"plugins":[{id: agent-instructions}]'),
+            ("plugins", "[{id: agent-instructions}]"),
+        )
+        self.assertEqual(
+            bg.parse_project_instructions_maxbytes(
+                '- "id":"project-instructions"\n'
+                '  "name":"dsh-project-instructions"\n'
+                '  "config":\n'
+                '    "maxBytes":250000\n'
+            ),
+            250000,
+        )
+        # 2. `-   # comment` не должен ставить key_indent по столбцу `#` (override должен видиться).
+        unreadable, key_indent, entries = bg._collect_yaml_list_entry(
+            ["-   # comment", "  id: project-instructions", "  config:", "    maxBytes: 300000"],
+            0,
+        )
+        self.assertFalse(unreadable)
+        self.assertEqual(key_indent, 2)
+        self.assertEqual(entries[0], (2, "id: project-instructions"))
+        self.assertEqual(
+            bg.parse_project_instructions_maxbytes(
+                "-   # comment\n"
+                "  id: project-instructions\n"
+                "  config:\n"
+                "    maxBytes: 300000\n"
+            ),
+            300000,
+        )
+        # 3. Fail-closed кейсы для _has_declared_plugin / _has_declared_preset / acp / мигрированного профиля.
+        fail_closed_patches = [
+            ("root_flow_list", "[{id: agent-instructions}]\n", True),
+            ("root_flow_object", "{id: agent-instructions}\n", True),
+            ("dq_unicode_escape_key", '- "\\u0069d": agent-instructions\n', True),
+            ("dq_hex_escape_key", '- "\\x69d":"project-instructions"\n', True),
+            ("dq_unicode_escape_value", '- id: "\\u0061gent-instructions"\n', True),
+            ("dq_hex_escape_name", '- name: "\\x64sh-project-instructions"\n', False),
+            ("merge_key_alias", "<<: *base\n", True),
+            ("anchor_defs_mapping", "defs: &a {id: agent-instructions}\n", True),
+            ("quoted_plugins_no_space", '"plugins":[{id: agent-instructions}]\n', False),
+            ("empty_id_scalar", "- id:\n    project-instructions\n", True),
+            ("empty_name_scalar", "- name: # comment\n    dsh-project-instructions\n", False),
+            ("compact_nested_list", "- - id: agent-instructions\n", True),
+        ]
+        for label, patch_text, expect_preset in fail_closed_patches:
+            lines = patch_text.splitlines()
+            with self.subTest(label=label, check="helpers"):
+                self.assertTrue(bg._has_declared_plugin(lines, "agent-instructions"), label)
+                self.assertTrue(bg._has_declared_plugin(lines, "project-instructions"), label)
+                if expect_preset:
+                    self.assertTrue(bg._has_declared_preset(lines), label)
+                self.assertIsNone(bg.parse_project_instructions_maxbytes(patch_text), label)
+            with self.subTest(label=label, check="acp"), tempfile.TemporaryDirectory() as tmp:
+                profs = Path(tmp) / "profiles"
+                self._write_migrated_profile(
+                    profs,
+                    "acp",
+                    bundles=["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-acp-app"],
+                    profile_patch=patch_text,
+                )
+                found = bg.find_profiles(str(profs))
+                self.assertEqual(len(found), 1, label)
+                self.assertEqual(found[0][0], "acp", label)
+                self.assertIsNone(found[0][2], label)
+            with self.subTest(label=label, check="migrated"), tempfile.TemporaryDirectory() as tmp:
+                profs = Path(tmp) / "profiles"
+                self._write_migrated_profile(
+                    profs,
+                    "desktop",
+                    profile_patch=patch_text,
+                    bundle_patch=good_bundle,
+                )
+                found = bg.find_profiles(str(profs))
+                self.assertEqual(len(found), 1, label)
+                self.assertIsNone(found[0][2], label)
+        # 4. `-   # comment` + битый override project-instructions не должен откатываться на бандл.
+        with tempfile.TemporaryDirectory() as tmp:
+            profs = Path(tmp) / "profiles"
+            self._write_migrated_profile(
+                profs,
+                "desktop",
+                profile_patch=(
+                    "-   # comment\n"
+                    "  id: project-instructions\n"
+                    "  disabled: true\n"
+                    "  config:\n"
+                    "    maxBytes: 300000\n"
+                ),
+                bundle_patch=good_bundle,
+            )
+            found = bg.find_profiles(str(profs))
+            self.assertEqual(len(found), 1)
+            self.assertIsNone(found[0][2])
+        # 5. `<<: *base` и `defs: &a ...` внутри config_lines также fail-closed.
+        for label, cfg_extra in (
+            ("config_merge_alias", "    <<: *base\n"),
+            ("config_anchor_val", "    extra: &a {maxBytes: 1}\n"),
+            ("config_dq_escaped_key", '    "\\u006daxBytes": 500000\n'),
+        ):
+            with self.subTest(label=label, check="config_lines"):
+                self.assertIsNone(
+                    bg.parse_project_instructions_maxbytes(
+                        "- id: project-instructions\n"
+                        "  name: dsh-project-instructions\n"
+                        "  config:\n"
+                        + cfg_extra
+                        + "    maxBytes: 500000\n"
+                    ),
+                    label,
+                )
+
 
 class TestTm018Guard(unittest.TestCase):
     """TM-018: коды выхода 0/1/2, граница предела блока, рост канона, рекомендуемый maxBytes."""
