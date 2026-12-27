@@ -15,6 +15,13 @@ from core.codex_zero_canon_policy import (
     classify_error,
     credential_unavailable_text,
 )
+from core.context_overflow_wire import (
+    OVERFLOW_ERROR_CODE,
+    OVERFLOW_ERROR_TYPE,
+    OVERFLOW_HTTP_STATUS,
+    OVERFLOW_MESSAGE_PREFIX,
+    is_context_overflow_text,
+)
 from core.error_code_v2 import event_code as _w2_event_code
 from core.log_redaction import redact_log_text
 from core.runtime_env import env_bool, positive_int
@@ -101,8 +108,8 @@ def _error_type_for(status: int, code: str) -> str:
         return "rate_limit_error"
     if status == 503:
         return "service_unavailable"
-    if status == 400:
-        return "invalid_request_error"
+    if status in (400, OVERFLOW_HTTP_STATUS) or code == OVERFLOW_ERROR_CODE:
+        return OVERFLOW_ERROR_TYPE
     return "upstream_error"
 
 
@@ -122,6 +129,8 @@ def _classify_typed_error(error: BaseException) -> tuple[int, str, str] | None:
         )
     code = getattr(error, "code", None)
     if isinstance(code, str) and code:
+        if code == "resident_protocol_failed" and is_context_overflow_text(str(error).lower()):
+            return OVERFLOW_HTTP_STATUS, OVERFLOW_ERROR_TYPE, OVERFLOW_ERROR_CODE
         default_status = ERROR_TAXONOMY[code][0] if code in ERROR_TAXONOMY else 502
         raw_status = getattr(error, "http_status", default_status)
         status = raw_status if isinstance(raw_status, int) else default_status
@@ -163,6 +172,8 @@ def _classify_message_text(lower: str) -> tuple[int, str, str]:
         return 502, "policy_error", ERR_TOOL_EVENT_FORBIDDEN
     if "output_limit_exceeded" in lower:
         return 502, "resource_limit_error", "output_limit_exceeded"
+    if is_context_overflow_text(lower):
+        return OVERFLOW_HTTP_STATUS, OVERFLOW_ERROR_TYPE, OVERFLOW_ERROR_CODE
     if "slot_lease_timeout" in lower or "waiting for a resident process slot" in lower:
         return 503, "service_unavailable", "slot_lease_timeout"
     if credential_unavailable_text(lower):
@@ -246,6 +257,13 @@ def build_turn_error(
     status, error_type, code = classify_turn_error(error)
     code = _w2_event_code(status, code)
     message = sanitize_error_message(error, max_chars=max_chars)
+    if code == OVERFLOW_ERROR_CODE and not message.startswith(OVERFLOW_MESSAGE_PREFIX):
+        limit = (
+            positive_int(os.environ, ERROR_MAX_CHARS_ENV, DEFAULT_ERROR_MAX_CHARS)
+            if max_chars is None
+            else max(1, max_chars)
+        )
+        message = f"{OVERFLOW_MESSAGE_PREFIX}: {message}"[:limit]
     body: dict[str, object] = {
         "error": {"message": message, "type": error_type, "code": code}
     }

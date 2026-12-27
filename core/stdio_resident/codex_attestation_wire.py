@@ -11,6 +11,7 @@ from core.codex_zero_canon_policy import CodexZeroCanonPolicyError
 from core.resident_failover import pre_header_keepalive_allowed, send_json_with_headers, should_defer_sse_headers
 from core.stdio_resident.codex_protocol_fsm import ProtocolPhase, ProtocolState
 from core.stdio_resident.sse_error_bridge import sanitize_log_text
+from core.context_overflow_wire import OVERFLOW_ERROR_CODE
 from core.stdio_resident.turn_error_sse import ResidentTurnError, build_turn_error, sanitize_error_message
 from core.subbridge_zero_canon import is_zero_canon_profile
 from core.zc_admission import TurnProofRecorder, ZeroCanonAdmissionError, evaluate_admission
@@ -274,13 +275,19 @@ class ZeroCanonSseHeaderGate:
         """Send pre-stream HTTP error JSON when deferred SSE headers were never flushed."""
         if not self._defer_any or self.failed_closed or getattr(self.handler, "_headers_already_sent", False) or getattr(self.handler, "_client_write_dead", False):
             return False
-        lease.record_failure(exc)
         if _is_attestation_error(exc):
+            lease.record_failure(exc)
             if log_fn is not None:
                 log_fn(f"sse_pre_stream_error status=502 code={_ATTESTATION_CODE} err={sanitize_log_text(str(exc), extra_code=_ATTESTATION_CODE)!r}")
             self._fail_closed(sanitize_error_message(exc))
             return True
         resp = exc.response if isinstance(exc, ResidentTurnError) else build_turn_error(exc, live_sent=0)
+        if resp.code == OVERFLOW_ERROR_CODE:
+            discard = getattr(lease, "record_discard", None)
+            if callable(discard):
+                discard(OVERFLOW_ERROR_CODE)
+        else:
+            lease.record_failure(exc)
         status = resp.status if resp.status >= 400 else 502
         if log_fn is not None:
             log_fn(f"sse_pre_stream_error status={status} code={resp.code} err={sanitize_log_text(resp.message, extra_code=resp.code)!r}")

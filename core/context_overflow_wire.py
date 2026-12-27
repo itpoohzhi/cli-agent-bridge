@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
 from typing import Final, cast
 
@@ -12,10 +13,32 @@ OVERFLOW_HTTP_STATUS: Final[int] = 413
 OVERFLOW_ERROR_TYPE: Final[str] = "invalid_request_error"
 OVERFLOW_ERROR_CODE: Final[str] = "context_length_exceeded"
 OVERFLOW_MESSAGE_PREFIX: Final[str] = "Prompt is too long: exceeds the context window"
+CONTEXT_OVERFLOW_MARKERS: Final[tuple[str, ...]] = (
+    "context_length_exceeded",
+    "context_window_exceeded",
+    "prompt is too long",
+    "prompt_too_large",
+    "prompt too large",
+    "exceeds the context window",
+    "maximum context length",
+    "input exceeds the maximum length",
+)
+_MAX_INPUT_LENGTH_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:input|prompt|request|context|messages?)\b[^.\n]{0,40}\bexceeds the maximum length\b",
+    re.IGNORECASE,
+)
 _MAX_DETAIL_CHARS: Final[int] = 500
 _CORE_ERROR_KEYS: Final[frozenset[str]] = frozenset(
     {"type", "code", "message", "x_bridge_loss", "detail"}
 )
+
+
+def is_context_overflow_text(text: str) -> bool:
+    """True when an upstream error text signals input/context length overflow."""
+    lower = text.lower()
+    if any(marker in lower for marker in CONTEXT_OVERFLOW_MARKERS):
+        return True
+    return _MAX_INPUT_LENGTH_RE.search(lower) is not None
 
 
 def build_context_overflow_from_receipt(
