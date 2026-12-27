@@ -11,8 +11,10 @@ import pytest
 from core.tool_block_parsing import format_malformed_tool_block_log
 from core.tool_block_telemetry import (
     bind_tool_block_telemetry,
+    current_tool_block_telemetry,
     format_malformed_telemetry_suffix,
     format_tool_tag_telemetry_suffix,
+    override_tool_repair_telemetry,
 )
 from core.tool_emulation import LiveParserError, StreamNormalizer, ToolCallParser
 from core.tool_post_call_policy import PostCallPolicy
@@ -86,6 +88,21 @@ def _parser(repair: bool) -> ToolCallParser:
 def _reject_block(parser: ToolCallParser, body: str) -> None:
     with pytest.raises(LiveParserError, match='malformed tool_call block'):
         parser.flush_recovered_block(body, _OPEN, _CLOSE)
+
+
+def test_override_tool_repair_telemetry_preserves_none_and_restores() -> None:
+    with override_tool_repair_telemetry(None) as ctx:
+        assert ctx.repair_enabled is True
+        assert ctx.adapter == 'agy'
+        assert ctx.model == 'gemini-helium'
+        assert ctx.req_id == 'call-01'
+        assert ctx.head_sha == 'deadbeef'
+    assert current_tool_block_telemetry.get().repair_enabled is True
+
+    with override_tool_repair_telemetry(False) as ctx:
+        assert ctx.repair_enabled is False
+        assert ctx.adapter == 'agy'
+    assert current_tool_block_telemetry.get().repair_enabled is True
 
 
 def test_stream_policy_overrides_hub_repair(caplog: pytest.LogCaptureFixture) -> None:
