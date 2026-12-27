@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import secrets
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -14,7 +13,7 @@ from core.backend_routing_models import ToolCall, ToolFunction, TranscriptItem, 
 from core.live_invoke_policy import live_invoke_normalization_enabled
 from core.resident_history import build_assistant_transcript_item
 from core.stdio_resident.disconnect_guard import raise_client_disconnected
-from core.stdio_resident.sampling_guard import pin_turn_ledger_config
+from core.stdio_resident.sampling_guard import pin_turn_ledger_config, read_suppress_custom_tool_policy
 from core.tool_emulation import StreamNormalizer
 from core.tool_emulation import sanitize_tool_call  # pyright: ignore[reportUnknownVariableType]
 from core.tool_json_repair_policy import read_tool_json_repair_enabled_ssot
@@ -58,8 +57,7 @@ def build_committed_assistant_item(
 
 def use_legacy_suppression_policy(env: Mapping[str, str] | None = None) -> bool:
     """Read the independent suppression rollback switch for each new profile."""
-    source = os.environ if env is None else env
-    return source.get("BRIDGE_SUPPRESS_CUSTOM_TOOL_POLICY", "").strip().lower() == "legacy"
+    return read_suppress_custom_tool_policy(env) == "legacy"
 
 
 @dataclass(frozen=True, slots=True)

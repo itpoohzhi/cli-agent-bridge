@@ -16,11 +16,7 @@ from core.exec_profile_resident import build_trusted_execution_trust
 from core.resident_canonical import thaw_frozen_value
 from core.runtime_env import stdio_usage_contract_enabled
 from core.stdio_resident.bridge_proxy_payload import build_toolless_zc_proxy_options
-from core.stdio_resident.codex_attestation_wire import (
-    record_v2_turn_completion,
-    should_wire_v2_zero_canon,
-    wrap_v2_sse_writer,
-)
+from core.stdio_resident.codex_attestation_wire import record_v2_turn_completion, should_wire_v2_zero_canon, wrap_v2_sse_writer
 from core.stdio_resident.disconnect_guard import tick_keepalive_or_raise
 from core.stdio_resident.protocol_driver import DecodedChunk, progress_frame_is_empty
 from core.stdio_resident.resident_poll_slice import effective_pre_header_keepalive_enabled
@@ -37,31 +33,13 @@ logger = logging.getLogger(__name__)
 _BRIDGE_STREAM_KINDS = frozenset({"content", "reasoning"})
 _INTERNAL_PROVENANCE_KEY = "_bridge_provenance"
 
-
 def _strip_bridge_provenance(tool_calls: Any) -> Any:
-    if not isinstance(tool_calls, list):
+    if not isinstance(tool_calls, list) or not any(isinstance(tc, Mapping) and _INTERNAL_PROVENANCE_KEY in tc for tc in cast(list[Any], tool_calls)):
         return tool_calls
-    items = cast(list[Any], tool_calls)
-    if not any(isinstance(tc, Mapping) and _INTERNAL_PROVENANCE_KEY in tc for tc in items):
-        return tool_calls
-    cleaned: list[Any] = []
-    for tc in items:
-        if isinstance(tc, Mapping) and _INTERNAL_PROVENANCE_KEY in tc:
-            tc_map = cast(Mapping[str, Any], tc)
-            cleaned.append({k: v for k, v in tc_map.items() if k != _INTERNAL_PROVENANCE_KEY})
-        else:
-            cleaned.append(tc)
-    return cleaned
+    return [{k: v for k, v in cast(Mapping[str, Any], tc).items() if k != _INTERNAL_PROVENANCE_KEY} if isinstance(tc, Mapping) and _INTERNAL_PROVENANCE_KEY in tc else tc for tc in cast(list[Any], tool_calls)]
 
-
-def format_stream_delta(
-    delta: AssembledStreamDelta,
-    *,
-    usage_enabled: bool = True,
-    pass_boundary: bool = False,
-) -> dict[str, Any]:
+def format_stream_delta(delta: AssembledStreamDelta, *, usage_enabled: bool = True, pass_boundary: bool = False) -> dict[str, Any]:
     """Serialize one AssembledStreamDelta to an OpenAI chat.completion.chunk dict."""
-    # `pass_boundary` and `_bridge_provenance` stay internal and never leak to client JSON.
     _ = pass_boundary
     payload: dict[str, Any] = {}
     if delta.content:
@@ -72,9 +50,7 @@ def format_stream_delta(
         payload["tool_calls"] = _strip_bridge_provenance(delta.tool_calls)
     stop = "tool_calls" if delta.is_tool_stop else "stop"
     reason = stop if delta.is_terminal else None
-    out: dict[str, Any] = {
-        "choices": [{"index": 0, "delta": payload, "finish_reason": reason}]
-    }
+    out: dict[str, Any] = {"choices": [{"index": 0, "delta": payload, "finish_reason": reason}]}
     if usage_enabled and delta.usage is not None:
         out["usage"] = build_turn_wire_usage(delta.usage)
     return out
@@ -114,17 +90,10 @@ def sample_usage_enabled(data: Mapping[str, Any]) -> bool:
 
 def _build_turn_request(adapter_id: str, ctx: TurnContext, profile: str) -> dict[str, Any]:
     return build_turn_request_from_ctx(adapter_id, ctx, profile)
-
-
 def _build_tool_stream_bridge(ctx: TurnContext, base_writer: StreamSink | None) -> LiveToolStreamBridge:
     raw_schemas = thaw_frozen_value(getattr(ctx, "tool_schemas", None))
     schemas = cast(Mapping[str, object], raw_schemas) if isinstance(raw_schemas, Mapping) else None
-    return LiveToolStreamBridge(
-        emulate_tools=bool(ctx.emulate_tools),
-        sse_writer=base_writer,
-        tool_schemas=schemas,
-        tool_choice=thaw_frozen_value(getattr(ctx, "tool_choice", None)),
-    )
+    return LiveToolStreamBridge(emulate_tools=bool(ctx.emulate_tools), sse_writer=base_writer, tool_schemas=schemas, tool_choice=thaw_frozen_value(getattr(ctx, "tool_choice", None)))
 
 
 def _wrap_bridge_sse_writer(
@@ -217,13 +186,7 @@ def _finalize_routed_result(
     active = bridge if bridge is not None else (LiveToolStreamBridge(emulate_tools=False, sse_writer=None) if routed.tool_calls else None)
     if active is None:
         return make_turn_result(routed.text, routed.reasoning, usage, total_credits=credits), None
-    result = active.finalize(
-        raw_text=routed.text,
-        raw_reasoning=routed.reasoning,
-        usage=usage,
-        structural_calls=routed.tool_calls,
-        total_credits=credits,
-    )
+    result = active.finalize(raw_text=routed.text, raw_reasoning=routed.reasoning, usage=usage, structural_calls=routed.tool_calls, total_credits=credits)
     return result, active
 
 
