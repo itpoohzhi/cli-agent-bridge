@@ -8,7 +8,7 @@ from enum import Enum
 from typing import TypeAlias, cast
 from core import exec_profile_codex_wire as codex_wire
 from core.context_overflow_wire import OVERFLOW_ERROR_CODE, is_context_overflow_text
-from core.stdio_resident import codex_reasoning_summary as crs, codex_service_tier as cst, rate_limit_env as rle, retry_strategy as rs
+from core.stdio_resident import codex_reasoning_summary as crs, codex_service_tier as cst, rate_limit_env as rle, retry_strategy as rs, sampling_guard as sg
 
 JsonMap: TypeAlias = Mapping[str, object]
 
@@ -69,9 +69,9 @@ class ProtocolState:
     requested_service_tier: str | None = None
     actual_service_tier: str | None = None
     exec_plan: codex_wire.ExecPlan | None = None
-    # item_id reasoning-элементов, чья сводка уже стримнута дельтами summaryTextDelta
-    # (защита от дубля при item/completed); сбрасывается на границах хода.
     streamed_summary_items: tuple[str, ...] = ()
+    saw_content_delta: bool = False
+    strict_epoch: bool = True
 
 
 TransitionResult: TypeAlias = tuple[ProtocolState, tuple[ProtocolEffect, ...]]
@@ -100,12 +100,12 @@ def _rpc(method: str, params: JsonMap, rid: int | None = None) -> ProtocolEffect
 
 
 def _fail(s: ProtocolState, code: str, msg: str) -> TransitionResult:
-    nxt = replace(s, phase=ProtocolPhase.FAILED, pending_request_id=None, interrupt_request_id=None, error_code=code, error_message=msg, retry_errors_seen=0, retry_policy=None, streamed_summary_items=())
+    nxt = replace(s, phase=ProtocolPhase.FAILED, pending_request_id=None, interrupt_request_id=None, error_code=code, error_message=msg, retry_errors_seen=0, retry_policy=None, streamed_summary_items=(), saw_content_delta=False)
     return nxt, (ProtocolEffect(EffectKind.EMIT_ERROR, {"code": code, "message": msg}),)
 
 
 def _term(s: ProtocolState, phase: ProtocolPhase, status: str, bump: bool = False) -> TransitionResult:
-    nxt = replace(s, phase=phase, epoch=s.epoch + int(bump), pending_request_id=None, interrupt_request_id=None, retry_errors_seen=0, retry_policy=None, streamed_summary_items=())
+    nxt = replace(s, phase=phase, epoch=s.epoch + int(bump), pending_request_id=None, interrupt_request_id=None, retry_errors_seen=0, retry_policy=None, streamed_summary_items=(), saw_content_delta=False)
     return nxt, (ProtocolEffect(EffectKind.EMIT_TERMINAL, {"status": status, "thread_id": s.thread_id, "turn_id": s.turn_id}),)
 
 
@@ -185,7 +185,7 @@ def _start_turn(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
     if zc or st:
         params["approvalPolicy"], params["sandboxPolicy"] = "never", {"type": "readOnly", "networkAccess": False}
     policy = rle.load_retry_policy_snapshot(zero_canon=zc)
-    nxt = replace(s, phase=ProtocolPhase.TURN_ACTIVE, epoch=s.epoch + 1, pending_request_id=rid, interrupt_request_id=None, next_request_id=rid + 1, turn_id=None, zero_canon=zc, suppress_tools=st, requested_model=model, requested_effort=effort, requested_service_tier=next_tier, error_code=None, error_message=None, retry_errors_seen=0, retry_policy=policy, streamed_summary_items=())
+    nxt = replace(s, phase=ProtocolPhase.TURN_ACTIVE, epoch=s.epoch + 1, pending_request_id=rid, interrupt_request_id=None, next_request_id=rid + 1, turn_id=None, zero_canon=zc, suppress_tools=st, requested_model=model, requested_effort=effort, requested_service_tier=next_tier, error_code=None, error_message=None, retry_errors_seen=0, retry_policy=policy, streamed_summary_items=(), saw_content_delta=False, strict_epoch=sg.pin_turn_ledger_config().strict_epoch)
     return nxt, (_rpc("turn/start", params, rid),)
 
 
@@ -193,6 +193,8 @@ def _cancel_turn(s: ProtocolState, _event: ProtocolEvent) -> TransitionResult:
     if s.phase is not ProtocolPhase.TURN_ACTIVE:
         return s, ()
     if s.thread_id and s.turn_id:
+        if not sg.should_emit_codex_cancel(s.interrupt_request_id, strict_epoch=s.strict_epoch):
+            return s, ()
         rid = s.next_request_id
         return replace(s, interrupt_request_id=rid, next_request_id=rid + 1), (_rpc("turn/interrupt", {"threadId": s.thread_id, "turnId": s.turn_id}, rid),)
     return _term(s, ProtocolPhase.CANCELLED, "interrupted", bump=True)
@@ -201,7 +203,7 @@ def _cancel_turn(s: ProtocolState, _event: ProtocolEvent) -> TransitionResult:
 def _advance_epoch(s: ProtocolState, _event: ProtocolEvent) -> TransitionResult:
     active = s.phase in _TURN_PHASES or s.phase is ProtocolPhase.TURN_ACTIVE
     phase = ProtocolPhase.THREAD_READY if active and s.thread_id else s.phase
-    return replace(s, phase=phase, epoch=s.epoch + 1, turn_id=None, pending_request_id=None, interrupt_request_id=None, retry_errors_seen=0, streamed_summary_items=()), ()
+    return replace(s, phase=phase, epoch=s.epoch + 1, turn_id=None, pending_request_id=None, interrupt_request_id=None, retry_errors_seen=0, streamed_summary_items=(), saw_content_delta=False), ()
 
 
 def _on_handshake_frame(s: ProtocolState, frame: JsonMap) -> TransitionResult:
@@ -263,18 +265,14 @@ def _on_delta(s: ProtocolState, channel: str, p: JsonMap) -> TransitionResult:
     dec = rs.on_useful_progress(rs.ReconnectState(seen=s.retry_errors_seen, terminal=s.phase in _TERMINAL_PHASES, thread_id=s.thread_id, turn_id=s.turn_id, epoch=s.epoch), thread_id=s.thread_id, turn_id=s.turn_id, epoch=s.epoch)
     raw_item_id = p.get("itemId")
     item_id = "" if raw_item_id is None else str(raw_item_id)
-    s = replace(s, retry_errors_seen=dec.state.seen)
+    s = replace(s, retry_errors_seen=dec.state.seen, saw_content_delta=s.saw_content_delta or (channel == "content" and bool(delta)))
     if channel == "reasoning_summary" and item_id and delta.strip() and item_id not in s.streamed_summary_items:
         s = replace(s, streamed_summary_items=(*s.streamed_summary_items, item_id))
     data: dict[str, object] = {"channel": channel, "delta": delta, "item_id": item_id, "thread_id": s.thread_id, "turn_id": s.turn_id}
     return s, (ProtocolEffect(EffectKind.EMIT_DELTA, data),)
 
 
-_ACTIVITY_METHODS: frozenset[str] = frozenset({
-    "item/started", "item/completed", "thread/tokenUsage/updated", "thread/status/changed",
-    "thread/settings/updated", "mcpServer/startupStatus/updated", "hook/started",
-    "hook/completed", "account/rateLimits/updated", "turn/moderationMetadata",
-})
+_ACTIVITY_METHODS: frozenset[str] = frozenset({"item/started", "item/completed", "thread/tokenUsage/updated", "thread/status/changed", "thread/settings/updated", "mcpServer/startupStatus/updated", "hook/started", "hook/completed", "account/rateLimits/updated", "turn/moderationMetadata"})
 
 
 def _correlated_summary_text(p: JsonMap) -> str:
@@ -291,23 +289,22 @@ def _correlated_summary_text(p: JsonMap) -> str:
 
 def _on_activity(s: ProtocolState, method: str, p: JsonMap) -> TransitionResult:
     """Живые фреймы хода без клиентской дельты продлевают окно активности (AD-001)."""
-    if s.phase is not ProtocolPhase.TURN_ACTIVE or s.thread_id is None or s.turn_id is None:
+    if s.phase is not ProtocolPhase.TURN_ACTIVE or s.thread_id is None or s.turn_id is None or p.get("threadId") != s.thread_id or p.get("turnId") not in (None, s.turn_id):
         return s, ()
-    if p.get("threadId") != s.thread_id or p.get("turnId") not in (None, s.turn_id):
-        return s, ()
+    if not s.zero_canon and sg.is_forbidden_native_tool_event(method, p, suppress_tools=s.suppress_tools):
+        return s, (ProtocolEffect(EffectKind.EMIT_PROGRESS, {"kind": "suppressed_native_tool_blocked", "blocked_method": method, "blocked_native_tool": True, "thread_id": s.thread_id, "turn_id": s.turn_id}),)
     effects: list[ProtocolEffect] = []
-    if method == "item/completed" and p.get("turnId") == s.turn_id and (summary := _correlated_summary_text(p)):
-        item = _as_map(p.get("item")) or {}
-        raw_item_id = item.get("id")
+    progress: dict[str, object] = {"kind": method, "thread_id": s.thread_id, "turn_id": s.turn_id}
+    if method == "item/completed":
+        raw_item_id = (_as_map(p.get("item")) or {}).get("id") or p.get("itemId")
         item_id = "" if raw_item_id is None else str(raw_item_id)
-        # F-001/F-008 (Совет r1): сводка, уже стримнутая дельтами summaryTextDelta,
-        # повторно не отдаётся — иначе клиент видит дубль reasoning. item без id
-        # сопоставить нельзя — отдаём (потеря данных хуже дубля).
-        if not item_id or item_id not in s.streamed_summary_items:
+        progress["item_id"], progress["item_completed"] = item_id, True
+        if p.get("turnId") == s.turn_id and (summary := _correlated_summary_text(p)) and (not item_id or item_id not in s.streamed_summary_items):
             effects.append(ProtocolEffect(EffectKind.EMIT_DELTA, {"channel": "reasoning", "delta": summary, "item_id": item_id, "thread_id": s.thread_id, "turn_id": s.turn_id}))
-    effects.append(ProtocolEffect(EffectKind.EMIT_PROGRESS, {"kind": method, "thread_id": s.thread_id, "turn_id": s.turn_id}))
-    return s, tuple(effects)
-
+    if sg.is_pass_boundary_event(method, saw_delta_in_turn=s.saw_content_delta, suppress_tools=s.suppress_tools):
+        progress["pass_boundary"], progress["suppressed_turn"] = True, s.suppress_tools
+        s = replace(s, saw_content_delta=False)
+    return s, (*effects, ProtocolEffect(EffectKind.EMIT_PROGRESS, progress))
 
 def _on_turn_started(s: ProtocolState, p: JsonMap) -> TransitionResult:
     tid = _extract_id(p, "turn", "turnId")
@@ -323,6 +320,10 @@ def _on_turn_notification(s: ProtocolState, method: str, p: JsonMap) -> Transiti
         return _on_turn_started(s, p)
     if method == "turn/completed":
         return _on_turn_completed(s, p)
+    if s.suppress_tools and not s.zero_canon and sg.is_forbidden_native_tool_event(method, p, suppress_tools=s.suppress_tools):
+        if s.phase is not ProtocolPhase.TURN_ACTIVE or s.thread_id is None or s.turn_id is None or p.get("threadId") != s.thread_id or p.get("turnId") not in (None, s.turn_id):
+            return s, ()
+        return s, (ProtocolEffect(EffectKind.EMIT_PROGRESS, {"kind": "suppressed_native_tool_blocked", "blocked_method": method, "blocked_native_tool": True, "thread_id": s.thread_id, "turn_id": s.turn_id}),)
     if method in _DELTAS:
         return _on_delta(s, _DELTAS[method], p)
     if method in _ACTIVITY_METHODS:
@@ -351,10 +352,7 @@ def _on_turn_frame(s: ProtocolState, frame: JsonMap) -> TransitionResult:
 
 
 _FRAMES: Mapping[ProtocolPhase, _Handler] = {ProtocolPhase.INITIALIZING: _on_handshake_frame, ProtocolPhase.THREAD_STARTING: _on_handshake_frame, ProtocolPhase.TURN_ACTIVE: _on_turn_frame}
-_CMDS: Mapping[EventKind, _CmdHandler] = {
-    EventKind.START_INITIALIZE: _start_initialize, EventKind.START_THREAD: _start_thread,
-    EventKind.START_TURN: _start_turn, EventKind.CANCEL_TURN: _cancel_turn, EventKind.ADVANCE_EPOCH: _advance_epoch,
-}
+_CMDS: Mapping[EventKind, _CmdHandler] = {EventKind.START_INITIALIZE: _start_initialize, EventKind.START_THREAD: _start_thread, EventKind.START_TURN: _start_turn, EventKind.CANCEL_TURN: _cancel_turn, EventKind.ADVANCE_EPOCH: _advance_epoch}
 
 
 def _on_server_frame(state: ProtocolState, event: ProtocolEvent) -> TransitionResult:

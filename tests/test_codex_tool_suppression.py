@@ -110,7 +110,7 @@ def _args(options: Mapping[str, object]) -> list[str]:
     return list(args)
 
 def test_codex_suppression_profile(monkeypatch: pytest.MonkeyPatch) -> None:
-    features = resolve_disabled_features({}) + ("code_mode", "code_mode_only", "multi_agent_v2", "standalone_web_search")
+    features = resolve_disabled_features({}) + ("code_mode", "code_mode_only", "multi_agent_v2", "standalone_web_search", "unified_exec_tty", "exec_permission_approvals", "write_stdin_approval")
     expected = {
         **SUPPRESSION_SLIM_CONFIG,
         "features": dict.fromkeys(features, False), "agents": {"enabled": False}, "web_search": "disabled",

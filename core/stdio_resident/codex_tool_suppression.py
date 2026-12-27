@@ -2,16 +2,29 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from core.codex_zero_canon_slim import resolve_disabled_features
+from core.stdio_resident.sampling_guard import SecurityPostureViolation, validate_suppressed_posture
+from core.stdio_resident.tool_turn_outcome import use_legacy_suppression_policy
 from core.stdio_resident.types import SLOT_PROFILE_TOOLS_SUPPRESSED
 from core.subbridge_zero_canon import is_zero_canon_profile
 
-EXTRA_DISABLED_FEATURES: Final[tuple[str, ...]] = (
+_LEGACY_DISABLED_FEATURES: Final[tuple[str, ...]] = (
     "code_mode", "code_mode_only", "multi_agent_v2", "standalone_web_search",
+)
+EXTRA_DISABLED_FEATURES: Final[tuple[str, ...]] = (
+    "code_mode",
+    "code_mode_host",
+    "code_mode_only",
+    "multi_agent_v2",
+    "standalone_web_search",
+    "unified_exec",
+    "unified_exec_tty",
+    "exec_permission_approvals",
+    "write_stdin_approval",
 )
 SUPPRESSION_DISABLED_TOOLS: Final[tuple[str, ...]] = (
     "update_plan", "experimental_request_user_input",
@@ -35,9 +48,19 @@ SUPPRESSION_DEVELOPER_INSTRUCTIONS: Final[str] = (
     "those external tools ARE enabled and executed by the caller whenever you output a plain-text tool_call XML element."
 )
 
+_POSTURE_KEYS: Final = frozenset({
+    "approval_policy", "approvalPolicy", "ask_for_approval", "sandbox",
+    "sandbox_mode", "sandboxMode", "sandbox_policy", "sandboxPolicy", "sandbox_workspace_write",
+})
+_POSTURE_FLAGS: Final = frozenset({
+    "--approval-policy", "--ask-for-approval", "--sandbox", "--full-auto",
+    "--dangerously-bypass-approvals-and-sandbox", "--yolo",
+})
+
 
 def disabled_suppression_features(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
-    return tuple(dict.fromkeys((*resolve_disabled_features(env), *EXTRA_DISABLED_FEATURES)))
+    extra = _LEGACY_DISABLED_FEATURES if use_legacy_suppression_policy(env) else EXTRA_DISABLED_FEATURES
+    return tuple(dict.fromkeys((*resolve_disabled_features(env), *extra)))
 
 
 def build_codex_suppression_config(env: Mapping[str, str] | None = None) -> dict[str, object]:
@@ -77,11 +100,37 @@ def should_suppress_codex_envelope(options: Mapping[str, Any], envelope: Any) ->
     return not getattr(identity, "zero_canon", False)
 
 
+def _validate_turn_posture(options: Mapping[str, Any], args: Sequence[object]) -> None:
+    sandbox: object = options.get("sandbox_mode", "read-only")
+    approval: object = options.get("approval_policy", "never")
+    if not isinstance(sandbox, str) or not isinstance(approval, str):
+        raise SecurityPostureViolation("Invalid sandbox or approval policy")
+    validate_suppressed_posture(suppress_tools=True, sandbox_policy=sandbox, approval_policy=approval)
+    if sandbox != "read-only" or approval != "never":
+        raise SecurityPostureViolation("Sandbox or approval override on a suppressed turn")
+    if (_POSTURE_KEYS - {"sandbox_mode", "approval_policy"}).intersection(options):
+        raise SecurityPostureViolation("Ambiguous sandbox or approval options")
+    config: object = options.get("config")
+    if isinstance(config, Mapping) and any(key in config for key in _POSTURE_KEYS):
+        raise SecurityPostureViolation("Sandbox or approval override in config")
+    for arg in args:
+        if not isinstance(arg, str):
+            continue
+        flag = arg.partition("=")[0]
+        if flag in _POSTURE_FLAGS or (not arg.startswith("--") and arg.startswith(("-a", "-s"))):
+            raise SecurityPostureViolation("Sandbox or approval override in CLI arguments")
+        setting = arg.removeprefix("--config=").removeprefix("-c").lstrip("= ")
+        key = setting.partition("=")[0].partition(".")[0].strip(" \"'")
+        if key in _POSTURE_KEYS:
+            raise SecurityPostureViolation("Sandbox or approval override in CLI config")
+
+
 def build_codex_turn_options(base_options: Mapping[str, Any], envelope: Any) -> Mapping[str, Any]:
     options = dict(base_options)
     if should_suppress_codex_envelope(base_options, envelope):
-        raw_args = base_options.get("cli_args")
-        args = list(raw_args) if isinstance(raw_args, (list, tuple)) else []
+        raw_args: object = base_options.get("cli_args")
+        args = list(cast(Sequence[object], raw_args)) if isinstance(raw_args, (list, tuple)) else []
+        _validate_turn_posture(base_options, args)
         args.extend(build_codex_suppression_cli_args())
         options["cli_args"] = args
     return options

@@ -35,9 +35,7 @@ class AggregateOutputLimitError(RuntimeError):
     def __init__(self, limit_bytes: int, total_bytes: int) -> None:
         self.limit_bytes: int = limit_bytes
         self.total_bytes: int = total_bytes
-        super().__init__(
-            f"output_limit_exceeded: aggregate output {total_bytes}B exceeds cap {limit_bytes}B"
-        )
+        super().__init__(f"output_limit_exceeded: aggregate output {total_bytes}B exceeds cap {limit_bytes}B")
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,14 +51,17 @@ class AssembledStreamDelta:
 
     content: str = ""
     reasoning_content: str = ""
-    tool_calls: list[dict[str, Any]] = field(  # pyright: ignore[reportExplicitAny]
-        default_factory=list
-    )
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)  # pyright: ignore[reportExplicitAny]
     is_terminal: bool = False
     is_tool_stop: bool = False
     usage: TurnUsage | None = None
     total_credits: float | None = None
     bridge_result: BridgeResult | None = None
+    pass_boundary: bool = False
+    item_id: str = ""
+    item_completed: bool = False
+    suppressed_turn: bool = False
+    blocked_native_tool: bool = False
 
 
 def _parse_positive_int(raw: object) -> int | None:
@@ -171,10 +172,7 @@ def _muse_reasoning_key(raw: object) -> tuple[bool, tuple[str, str]] | None:
         params = mapping.get("params")
         if not isinstance(params, Mapping):
             return False, ("", "")
-        return False, (
-            _muse_completed_item_id(cast(Mapping[str, object], params)),
-            "",
-        )
+        return False, (_muse_completed_item_id(cast(Mapping[str, object], params)), "")
     return None
 
 
@@ -275,23 +273,20 @@ class TurnStreamAssembler:
     def mark_step_boundary(self, separator: str | None = None) -> None:
         """Arm an explicit typed step boundary for the next content delta."""
         if self._has_emitted_content:
-            self._pending_step_separator = (
-                self._step_separator if separator is None else separator
-            )
+            self._pending_step_separator = self._step_separator if separator is None else separator
 
     def process_chunk(self, chunk: DecodedChunk | StepBoundary) -> AssembledStreamDelta:
         """Assemble one normalized chunk or typed step boundary into a response delta."""
         if isinstance(chunk, StepBoundary):
             self.mark_step_boundary(chunk.separator)
             return AssembledStreamDelta()
-
-        if _is_chunk_step_boundary(chunk):
+        raw_obj: object = getattr(chunk, "raw", None)
+        raw_prov = cast(Mapping[str, object], raw_obj).get("_bridge_provenance") if isinstance(raw_obj, Mapping) else None
+        prov = cast(Mapping[str, object], raw_prov) if isinstance(raw_prov, Mapping) else None
+        if _is_chunk_step_boundary(chunk) or (prov is not None and prov.get("pass_boundary") is True):
             self.mark_step_boundary()
-
-        if chunk.text or chunk.reasoning or chunk.tool_calls or chunk.progress:
-            if self._on_activity is not None:
-                self._on_activity()
-
+        if (chunk.text or chunk.reasoning or chunk.tool_calls or chunk.progress) and self._on_activity is not None:
+            self._on_activity()
         if self._usage_enabled:
             raw_credits = getattr(chunk, "total_credits", None)
             if raw_credits is None and chunk.usage is not None:
@@ -302,12 +297,16 @@ class TurnStreamAssembler:
                     self._total_credits = round((self._total_credits or 0.0) + credits_val, 10)
             if chunk.usage is not None:
                 self._usage_accumulator.observe(chunk.usage)
-
+        raw_id = prov.get("item_id") if prov is not None else None
         delta = AssembledStreamDelta(
-            is_terminal=chunk.is_terminal,
-            is_tool_stop=chunk.is_tool_stop,
+            is_terminal=chunk.is_terminal, is_tool_stop=chunk.is_tool_stop,
             usage=self.current_usage if chunk.is_terminal else None,
             total_credits=self.current_total_credits if chunk.is_terminal else None,
+            pass_boundary=bool(prov.get("pass_boundary")) if prov is not None else False,
+            item_id=raw_id if isinstance(raw_id, str) else "",
+            item_completed=bool(prov.get("item_completed")) if prov is not None else False,
+            suppressed_turn=bool(prov.get("suppressed_turn")) if prov is not None else False,
+            blocked_native_tool=bool(prov.get("blocked_native_tool")) if prov is not None else False,
         )
         if chunk.tool_calls:
             self._saw_tool_calls = True
@@ -321,10 +320,8 @@ class TurnStreamAssembler:
             self._saw_reasoning_content = True
         if chunk.error:
             self._saw_error = True
-
         if chunk.is_terminal:
             delta.bridge_result = self._classify()
-
         self._account_bytes(delta)
         return delta
 
@@ -336,10 +333,8 @@ class TurnStreamAssembler:
 
     def _classify(self) -> BridgeResult:
         result = classify_turn_result(
-            has_text=self._has_emitted_content,
-            has_reasoning=self._saw_reasoning_content,
-            has_tool_calls=self._saw_tool_calls,
-            has_error=self._saw_error,
+            has_text=self._has_emitted_content, has_reasoning=self._saw_reasoning_content,
+            has_tool_calls=self._saw_tool_calls, has_error=self._saw_error,
         )
         self._bridge_result = result
         return result
@@ -351,46 +346,22 @@ class TurnStreamAssembler:
         if event is None:
             return
         is_delta, cur_item_id = event
-        same_delta = (
-            is_delta
-            and self._last_was_delta
-            and (not cur_item_id or cur_item_id == self._last_item_id)
-        )
-        same_completed = (
-            not is_delta
-            and self._last_was_delta
-            and bool(cur_item_id)
-            and cur_item_id == self._last_item_id
-        )
+        same_delta = is_delta and self._last_was_delta and (not cur_item_id or cur_item_id == self._last_item_id)
+        same_completed = not is_delta and self._last_was_delta and bool(cur_item_id) and cur_item_id == self._last_item_id
         tail_ch = self._last_content_tail[-1:]
-        if (
-            not (same_delta or same_completed)
-            and self._has_emitted_content
-            and tail_ch not in ("", "\n", " ")
-        ):
+        if not (same_delta or same_completed) and self._has_emitted_content and tail_ch not in ("", "\n", " "):
             self.mark_step_boundary("\n\n")
         self._last_was_delta = is_delta
         self._last_item_id = cur_item_id if is_delta else ""
 
-    def _append_reasoning(
-        self, delta: AssembledStreamDelta, chunk: DecodedChunk
-    ) -> None:
+    def _append_reasoning(self, delta: AssembledStreamDelta, chunk: DecodedChunk) -> None:
         """Append reasoning text, separating distinct Muse items/summary fields by a blank line."""
         text = chunk.reasoning
         event = _muse_reasoning_key(getattr(chunk, "raw", None))
         if event is not None:
             is_delta, key = event
-            same_delta = (
-                is_delta
-                and self._last_reasoning_was_delta
-                and key == self._last_reasoning_key
-            )
-            same_completed = (
-                not is_delta
-                and self._last_reasoning_was_delta
-                and bool(key[0])
-                and key[0] == self._last_reasoning_key[0]
-            )
+            same_delta = is_delta and self._last_reasoning_was_delta and key == self._last_reasoning_key
+            same_completed = not is_delta and self._last_reasoning_was_delta and bool(key[0]) and key[0] == self._last_reasoning_key[0]
             if not (same_delta or same_completed) and self._has_emitted_reasoning:
                 text = _reasoning_separator(self._last_reasoning_tail, text) + text
             self._last_reasoning_was_delta = is_delta
@@ -409,9 +380,7 @@ class TurnStreamAssembler:
         content = text
         sep = self._pending_step_separator
         if sep and self._has_emitted_content:
-            if not self._last_content_tail.endswith(sep) and not content.startswith(
-                sep
-            ):
+            if not self._last_content_tail.endswith(sep) and not content.startswith(sep):
                 content = sep + content
             self._pending_step_separator = ""
         delta.content = content
