@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TypeAlias, cast
 from core import exec_profile_codex_wire as codex_wire
+from core.context_overflow_wire import OVERFLOW_ERROR_CODE, is_context_overflow_text
 from core.stdio_resident import codex_reasoning_summary as crs, codex_service_tier as cst, rate_limit_env as rle, retry_strategy as rs
 
 JsonMap: TypeAlias = Mapping[str, object]
@@ -112,6 +113,10 @@ def _err(err: object, default: str) -> str:
     return rle.error_text(err, default)
 
 
+def _rpc_error_code(msg: str) -> str:
+    return OVERFLOW_ERROR_CODE if is_context_overflow_text(msg) else "resident_protocol_failed"
+
+
 def _extract_id(res: JsonMap | None, obj: str, flat: str) -> str | None:
     if res is None:
         return None
@@ -200,12 +205,10 @@ def _advance_epoch(s: ProtocolState, _event: ProtocolEvent) -> TransitionResult:
 
 
 def _on_handshake_frame(s: ProtocolState, frame: JsonMap) -> TransitionResult:
-    if "id" not in frame:
+    if "id" not in frame or s.pending_request_id is None or frame.get("id") != s.pending_request_id:
         return s, ()
     if frame.get("error") is not None:
         return _fail(s, "resident_protocol_failed", _err(frame.get("error"), "rpc err"))
-    if frame.get("id") != s.pending_request_id:
-        return s, ()
     res = _as_map(frame.get("result"))
     if res is None:
         return _fail(s, "resident_protocol_failed", "handshake missing result")
@@ -219,13 +222,16 @@ def _on_handshake_frame(s: ProtocolState, frame: JsonMap) -> TransitionResult:
 
 
 def _on_turn_response(s: ProtocolState, frame: JsonMap) -> TransitionResult:
-    if frame.get("error") is not None:
-        return _fail(s, "resident_protocol_failed", _err(frame.get("error"), "rpc err"))
     fid = frame.get("id")
-    if fid == s.interrupt_request_id:
+    if s.interrupt_request_id is not None and fid == s.interrupt_request_id:
+        if frame.get("error") is not None:
+            return _fail(s, "resident_protocol_failed", _err(frame.get("error"), "rpc err"))
         return replace(s, interrupt_request_id=None), ()
-    if fid != s.pending_request_id:
+    if s.pending_request_id is None or fid != s.pending_request_id:
         return s, ()
+    if frame.get("error") is not None:
+        msg = _err(frame.get("error"), "rpc err")
+        return _fail(s, _rpc_error_code(msg), msg)
     res = _as_map(frame.get("result"))
     bound = _extract_id(res, "turn", "turnId") or s.turn_id
     obs_tier = _str(res.get("serviceTier")) if res is not None else None
@@ -324,13 +330,16 @@ def _on_turn_notification(s: ProtocolState, method: str, p: JsonMap) -> Transiti
     if method == "error":
         if p.get("threadId") not in (None, s.thread_id):
             return s, ()
+        msg = _err(p.get("error"), "upstream err")
+        if is_context_overflow_text(msg):
+            return _fail(s, OVERFLOW_ERROR_CODE, msg)
         if p.get("willRetry") is True and rle.ignore_retry(p.get("error")):
             policy = s.retry_policy if s.retry_policy is not None else rle.load_retry_policy_snapshot(zero_canon=s.zero_canon)
             dec = rs.on_will_retry(rs.ReconnectState(seen=s.retry_errors_seen, terminal=s.phase in _TERMINAL_PHASES, thread_id=s.thread_id, turn_id=s.turn_id, epoch=s.epoch), policy, thread_id=s.thread_id, turn_id=s.turn_id, epoch=s.epoch)
             if dec.should_fail:
-                return _fail(replace(s, retry_errors_seen=dec.state.seen, retry_policy=policy), "resident_protocol_failed", f"{_err(p.get('error'), 'upstream err')} (willRetry limit {policy.max_will_retry_count} exceeded)")
+                return _fail(replace(s, retry_errors_seen=dec.state.seen, retry_policy=policy), "resident_protocol_failed", f"{msg} (willRetry limit {policy.max_will_retry_count} exceeded)")
             return replace(s, retry_errors_seen=dec.state.seen, retry_policy=policy), ()
-        return _fail(s, "resident_protocol_failed", _err(p.get("error"), "upstream err"))
+        return _fail(s, "resident_protocol_failed", msg)
     return s, ()
 
 
