@@ -9,6 +9,7 @@ from typing import ClassVar, Protocol, cast
 
 from core.exec_profile_config import is_coder_unrestricted_enabled
 from core.exec_profile_types import ExecPlan as ExecPlan
+from core.stdio_resident.codex_tool_suppression import build_codex_suppression_config
 
 _TOOL_METHODS = frozenset((
     "item/tool/call item/tool/requestUserInput applyPatchApproval execCommandApproval "
@@ -16,7 +17,10 @@ _TOOL_METHODS = frozenset((
     "item/commandExecution/outputDelta item/fileChange/outputDelta item/commandExecution/terminalInteraction "
     "item/fileChange/patchUpdated item/mcpToolCall/progress"
 ).split())
-_TOOL_ITEMS = frozenset("commandExecution fileChange mcpToolCall dynamicToolCall collabAgentToolCall webSearch".split())
+_TOOL_ITEMS = frozenset((
+    "commandExecution fileChange mcpToolCall dynamicToolCall collabAgentToolCall webSearch "
+    "imageView sleep imageGeneration subAgentActivity hookPrompt"
+).split())
 
 
 def is_server_exec_plan(plan: object) -> bool:
@@ -121,11 +125,12 @@ def _policy_frame[E: _Payload](
     frame = dict(effect.payload)
     params = dict(_mapping(frame.get("params")))
     policy = thread_policy_params if thread else turn_policy_params
-    if is_server_exec_plan(plan) and not state.zero_canon:
+    if not state.zero_canon and is_server_exec_plan(plan):
         params.update(policy(plan, zero_canon=False, suppress_tools=state.suppress_tools))
-    if is_server_exec_plan(plan) and not state.zero_canon and thread and plan is not None:
-        if plan.canonical_cwd is not None:
+        if thread and plan is not None and plan.canonical_cwd is not None:
             params["cwd"] = plan.canonical_cwd
+    elif thread and not state.zero_canon and state.suppress_tools and "config" not in params:
+        params["config"] = build_codex_suppression_config()
     frame["params"] = params
     return replace(effect, payload=frame)
 
