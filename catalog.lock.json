@@ -1,11 +1,11 @@
 {
-  "compiled_at": "2026-12-26T18:44:22+0300",
+  "compiled_at": "2026-12-27T14:51:32+0300",
   "compiler_version": 1,
-  "fleet_sha256": "aac453b19569266617ec011410b332091df7f41bef047ac4ad2df3cf1f968891",
+  "fleet_sha256": "9e52a973203445f3a84982ee4b92278a43295aab8d7ded6c7810c5cd0d6fc57a",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
-      "_fleet.yaml": "29bd8a215363a6ee262e525232dd8f217f5f60baa67aeba8499b0ad414d3b2d9",
+      "_fleet.yaml": "4c674ed63069b2e812a9458c9d41ddab553cb8e599bd33c52ae5f1ace845d477",
       "agy.yaml": "78f9e56c6525883d7f29abb29b9bc42b44113bd4b0226e67e7c41fc79d11b993",
       "claude-p.yaml": "01db036c35bdce837230468607586cc79380e1844c0d6a8bcd5b9361c5ceb2bf",
       "cloudru.yaml": "81fc64c0f71362d4ccb08a453e59e8b9ebe0d5880226958e2b936f7e85ec6ab5",
@@ -35,11 +35,12 @@
       "opencode-resident.yaml": "8453a5d1911744e0b15096215fc3dbf9d9415f33d1b948a6d0672e24c29295c7",
       "opencode-zen-muse.yaml": "52531c95fddaca92bebcba28558365315504c76f4a016b78f9a7e8153f9fa4ff",
       "opencode-zen.yaml": "9239b0e1c543c23037f5407b6c64a0db04735d092ba7ccc53d197f83f91d1636",
+      "opendesign.yaml": "6d3b3aa8eb9499041f551fa9db819d47a6c026767709402b55450d03ac8ccbd2",
       "openkodo.yaml": "acc5c909b03cbed16696ec5152ccc4c8b4a773cf38fbeaa8474d95ec60766641",
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "e0176d2c5df56a78e5c615403b5f7a84e8d01c33ab97278db16a2c0a232a5a5e"
+    "manifests_sha256": "8ba9deed71bbb9b50ce42ae451329ae65b1c092de25e5b071383e007908ec889"
   },
   "models": {
     "beam-free": {
@@ -571,6 +572,18 @@
       "provider": "neuralwatt-flex",
       "quorum_eligible": false,
       "quota_group": "neuralwatt-flex",
+      "status": "quarantine"
+    },
+    "kimi-k3.2-flash": {
+      "alternates": [],
+      "efforts_proven": [],
+      "family": "Moonshot",
+      "family_source": "exact_map",
+      "history": [],
+      "in_fleet": true,
+      "provider": "opendesign",
+      "quorum_eligible": false,
+      "quota_group": "opendesign",
       "status": "quarantine"
     },
     "longcat-2.5-free": {
@@ -1684,6 +1697,36 @@
       "kind": "passthrough",
       "max_concurrent": 128,
       "quota_group": "opencode-zen",
+      "timeout_s": 600
+    },
+    "opendesign": {
+      "allow_base_url": [
+        {
+          "host": "127.0.0.1",
+          "path_prefix": "/opendesign",
+          "port": 10830,
+          "scheme": "http"
+        }
+      ],
+      "bridge": true,
+      "direct": {
+        "http": {
+          "api_key_ref": {
+            "fallback_file": "~/.config/opencode/opendesign.key"
+          },
+          "base_url": "http://127.0.0.1:10830/opendesign/v1",
+          "path": "/chat/completions",
+          "response": {
+            "field": "choices[0].message.content"
+          },
+          "stream": true
+        },
+        "type": "http"
+      },
+      "enabled": true,
+      "kind": "passthrough",
+      "max_concurrent": 4,
+      "quota_group": "opendesign",
       "timeout_s": 600
     },
     "openkodo": {
