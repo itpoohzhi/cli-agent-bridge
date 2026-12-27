@@ -19,6 +19,8 @@ from core.backend_adapter import (
 )
 from core.request_id import current_request_id, is_valid as is_valid_request_id
 from core.runtime_env import synthesize_required_bash_desc_enabled
+from core.sizing_reservation import ReservationLease, get_default_ledger
+from core.sizing_snapshot import active_attempt_sizing, resolve_attempt_sizing
 from core.spi_v2_gateway import dispatch as spi_v2_dispatch
 from core.spi_v2_models import TurnResultV1Ext
 from core.tool_block_telemetry import ToolBlockTelemetryContext, bind_tool_block_telemetry
@@ -27,6 +29,7 @@ from core.turn_usage_result import turn_usage_of
 from core.usage_fields import enrich_turn_usage_dict
 
 _UNBOUND: object = object()
+active_attempt_route_key: ContextVar[tuple[str, str] | None] = ContextVar("active_attempt_route_key", default=None)
 _TURN_OMIT_KEYS = frozenset(
     {
         "rpc",
@@ -39,6 +42,9 @@ _TURN_OMIT_KEYS = frozenset(
         "cancel_event",
         "exec_authorization_scope",
         "exec_effective_profile",
+        "canonical_model",
+        "canonical_model_id",
+        "sizing_decision",
     }
 )
 
@@ -241,29 +247,67 @@ def dispatch_turn(
     if adapter is None:
         return {"state": "launcher_unavailable", "rc": 1, "text": "", "usage": {}, "result": {}, "err": "", "tool_calls": [], "events": []}
     adapter_id = getattr(adapter, "id", "")
-    turn = _build_turn_context(handler, ctx, keepalive, managed_turn, adapter_id)
-    t0 = time.monotonic()
-    with ToolSchemaScope.bind(turn.tool_schemas), _turn_telemetry(adapter_id, turn, ctx.get("request_id")):
-        raw_turn_result = spi_v2_dispatch(adapter, turn, sse_writer, registry=srv.BACKENDS)
-    if isinstance(raw_turn_result, TurnResultV1Ext):
-        raw_turn_result = raw_turn_result.legacy
-    limits = srv.PassthroughLimits.from_env()
-    result = srv.finalize_turn(
-        raw_turn_result,
-        turn.emulate_tools,
-        tool_schemas=turn.tool_schemas,
-        invoke_normalization_enabled=limits.invoke_normalization_enabled,
-        repetition_guard_enabled=limits.repetition_guard_enabled,
-    )
-    result = _sanitize_result_calls(result, turn, srv)
-    if managed_turn is not None:
-        srv.TURN_MANAGER.complete_turn_from_result(managed_turn, result, backend_kind=adapter.kind)
-    out = _format_turn_output(result, adapter.kind)
-    if adapter.kind != "droid":
-        srv._log(
-            f"done model={ctx['model']} backend={adapter.id} rc={out.get('rc')} "
-            f"state={out.get('state')} out_bytes={len(str(out.get('text') or '').encode())} "
-            f"wall_s={time.monotonic() - t0:.1f} "
-            f"err_bytes={len(str(out.get('err') or '').encode())} {ctx['tag']}"
+    backend_key = str(ctx.get("backend") or adapter_id)
+    model_key = str(ctx.get("canonical_model") or ctx.get("canonical_model_id") or ctx.get("model") or "")
+    explicit_sizing = ctx.get("sizing_decision")
+    pinned = active_attempt_sizing.get()
+    if explicit_sizing is not None:
+        sizing = explicit_sizing
+    elif pinned is not None and active_attempt_route_key.get() == (backend_key, model_key):
+        sizing = pinned
+    else:
+        sizing = resolve_attempt_sizing(backend_key, model_key)
+    lease: ReservationLease | None = None
+    if sizing.mode == "enforce" and getattr(adapter, "kind", "") == "passthrough":
+        lease = get_default_ledger().try_reserve(sizing.generation, sizing.applied.slot_rss_bytes)
+        if lease is None:
+            return {
+                "state": "sizing_memory_admission",
+                "rc": 1,
+                "http_status": 503,
+                "text": "",
+                "usage": {},
+                "result": {},
+                "err": "sizing memory admission budget exhausted",
+                "tool_calls": [],
+                "events": [],
+                "backend_kind": getattr(adapter, "kind", ""),
+            }
+    sizing_token = active_attempt_sizing.set(sizing)
+    route_token = active_attempt_route_key.set((backend_key, model_key))
+    try:
+        try:
+            turn = _build_turn_context(handler, ctx, keepalive, managed_turn, adapter_id)
+            t0 = time.monotonic()
+            with ToolSchemaScope.bind(turn.tool_schemas), _turn_telemetry(adapter_id, turn, ctx.get("request_id")):
+                raw_turn_result = spi_v2_dispatch(adapter, turn, sse_writer, registry=srv.BACKENDS)
+        finally:
+            active_attempt_route_key.reset(route_token)
+            active_attempt_sizing.reset(sizing_token)
+        if isinstance(raw_turn_result, TurnResultV1Ext):
+            raw_turn_result = raw_turn_result.legacy
+        limits = srv.PassthroughLimits.from_env()
+        if hasattr(limits, "with_sizing"):
+            limits = limits.with_sizing(sizing)
+        result = srv.finalize_turn(
+            raw_turn_result,
+            turn.emulate_tools,
+            tool_schemas=turn.tool_schemas,
+            invoke_normalization_enabled=limits.invoke_normalization_enabled,
+            repetition_guard_enabled=limits.repetition_guard_enabled,
         )
-    return out
+        result = _sanitize_result_calls(result, turn, srv)
+        if managed_turn is not None:
+            srv.TURN_MANAGER.complete_turn_from_result(managed_turn, result, backend_kind=adapter.kind)
+        out = _format_turn_output(result, adapter.kind)
+        if adapter.kind != "droid":
+            srv._log(
+                f"done model={ctx['model']} backend={adapter.id} rc={out.get('rc')} "
+                f"state={out.get('state')} out_bytes={len(str(out.get('text') or '').encode())} "
+                f"wall_s={time.monotonic() - t0:.1f} "
+                f"err_bytes={len(str(out.get('err') or '').encode())} {ctx['tag']}"
+            )
+        return out
+    finally:
+        if lease is not None:
+            lease.release()

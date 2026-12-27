@@ -15,6 +15,7 @@ ERR_TOOL_EVENT_FORBIDDEN: Final[str] = "zero_canon_tool_event_forbidden"
 ERROR_TAXONOMY_CODES: Final[frozenset[str]] = frozenset(
     (
         "credential_unavailable",
+        "context_length_exceeded",
         "slot_lease_timeout",
         "all_routes_open",
         "server_overloaded",

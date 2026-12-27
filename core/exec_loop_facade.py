@@ -23,10 +23,9 @@ from core.exec_profile_dispatch import authorize_route_execution, release_route_
 from core.exec_profile_host import get_exec_service
 from core.exec_profile_http import reject_exec_error
 from core.exec_profile_sessions import ExecTurnLease
-from core.exec_profile_types import (
-    ERR_EXEC_PROFILE_FORBIDDEN, ERR_INVALID_EXEC_CWD, ExecConfigSnapshot, ExecPlan,
-)
+from core.exec_profile_types import ERR_EXEC_PROFILE_FORBIDDEN, ERR_INVALID_EXEC_CWD, ExecConfigSnapshot, ExecPlan
 from core.http_post_routing import PostRoute, PreparedPostBody, prepare_route_request
+from core.turn_dispatch import active_attempt_route_key, active_attempt_sizing
 from core.zero_canon_fs import resolve_hub_dynamic_config
 
 
@@ -120,9 +119,9 @@ def _run_loop(route: PostRoute, adapter: Any, body: PreparedPostBody | None,
     limits = resolve_loop_limits(snap)
     sink = _client_sink(route)
     prepared_req = dict(body.request if body is not None else route.request)
+    sizing = getattr(route, "sizing_decision", None)
     if route.host.flag_enabled("BRIDGE_TRANSPORT_ROUTING_ENABLED"):
-        prepared_req = prepare_route_request(prepared_req, route.model, route.model_id,
-                                             route.alias_effort)
+        prepared_req = prepare_route_request(prepared_req, route.model, route.model_id, route.alias_effort, sizing_decision=sizing)
     ctx = ExecLoopContext(profile=plan.effective_profile, canonical_cwd=plan.canonical_cwd or "",
                           sensitive_roots=snap.sensitive_roots, unrestricted_coder=unrestricted,
                           limits=limits, model_id=route.model_id,
@@ -145,7 +144,17 @@ def _run_loop(route: PostRoute, adapter: Any, body: PreparedPostBody | None,
     runtime = ExecLoopToolRuntime(cancel_check=lambda: cancelled() or poller(),
                                   deadline_s=time.monotonic() + _session_cap(snap))
     runner = ExecLoopRunner(invoke, runtime, cancel_check=cancelled, kill_switch_check=poller)
-    return runner.run(ctx, prepared_req, dict(route.handler.headers.items()), sink)
+    route_model: object = getattr(route, "model", None)
+    backend_id = str(cast(Mapping[str, object], route_model).get("backend") or "") if isinstance(route_model, Mapping) else ""
+    tok = active_attempt_sizing.set(sizing) if sizing is not None else None
+    rtok = active_attempt_route_key.set((backend_id, route.model_id)) if sizing is not None else None
+    try:
+        return runner.run(ctx, prepared_req, dict(route.handler.headers.items()), sink)
+    finally:
+        if rtok is not None:
+            active_attempt_route_key.reset(rtok)
+        if tok is not None:
+            active_attempt_sizing.reset(tok)
 
 
 def serve_passthrough_with_exec(route: PostRoute, adapter: Any, body: PreparedPostBody | None,

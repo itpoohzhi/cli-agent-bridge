@@ -92,9 +92,19 @@ def test_fallback_admission_image_status_and_upstream_model() -> None:
     for model_cfg, expected_err in cases:
         _, err_code, _ = evaluate_route_budget_and_modality(img_req, model_cfg)
         assert err_code == expected_err
-    out, err_code, _ = evaluate_route_budget_and_modality(
+    no_flag, err_no_flag, _ = evaluate_route_budget_and_modality(
         {"model": "alias-x", "messages": [{"role": "user", "content": "hi"}]},
         {"context_window": 100_000, "max_tokens": 4096, "upstream_model": "deepseek-chat"},
+    )
+    assert err_no_flag is None and "max_tokens" not in no_flag
+    out, err_code, _ = evaluate_route_budget_and_modality(
+        {"model": "alias-x", "messages": [{"role": "user", "content": "hi"}]},
+        {
+            "context_window": 100_000,
+            "max_tokens": 4096,
+            "upstream_model": "deepseek-chat",
+            "output_budget_injection": True,
+        },
     )
     assert err_code is None and out["max_tokens"] == 4096
 

@@ -29,6 +29,7 @@ from core.stdio_resident.tool_turn_outcome import LiveToolStreamBridge
 from core.stdio_resident.turn_stream import AssembledStreamDelta, TurnStreamAssembler
 from core.stdio_resident.zero_canon_router import execute_routed_turn_result
 from core.subbridge_zero_canon import review_profile_from_headers
+from core.turn_dispatch import active_attempt_sizing
 from core.turn_usage import TurnUsage
 from core.turn_usage_result import make_turn_result
 from core.usage_wire import build_turn_wire_usage
@@ -64,9 +65,12 @@ def stream_assembled_deltas(
     usage_enabled: bool = True,
     usage_sink: list[TurnUsage] | None = None,
     credits_sink: list[float] | None = None,
+    sizing_decision: object = None,
 ) -> Iterator[dict[str, Any]]:
     """Assemble DecodedChunks, record lossless TurnUsage into usage_sink, and yield OpenAI chunks."""
-    assembler = TurnStreamAssembler(usage_enabled=usage_enabled)
+    if sizing_decision is None:
+        sizing_decision = active_attempt_sizing.get()
+    assembler = TurnStreamAssembler(usage_enabled=usage_enabled, sizing_decision=sizing_decision)
     for chunk in chunks:
         delta = assembler.process_chunk(chunk)
         if usage_enabled and usage_sink is not None and assembler.current_usage is not None and usage_sink[-1:] != [assembler.current_usage]:

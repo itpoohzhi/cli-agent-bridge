@@ -644,3 +644,146 @@ def test_instruction_guard_debounces_a_transiently_unreadable_profile(
     assert "PROFILE_MAXBYTES_UNREADABLE" not in " ".join(reasons)
     assert max_bytes == 131072
     assert state in ("unsafe", "ok")  # canon is missing in this fixture; only maxBytes is under test
+
+
+def test_instruction_guard_debounces_migrated_profile_via_bundle_maxbytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Debounce re-read must recognize migrated dsh-project-instructions profiles too."""
+    import json
+    import server
+
+    profiles_dir = tmp_path / "profiles"
+    profile = profiles_dir / "desktop"
+    profile.mkdir(parents=True)
+    patch_path = profile / "cordis.patch.yml"
+    patch_path.write_text(
+        "- id: preset-standard\n"
+        "  config:\n"
+        "    plugins:\n"
+        "    - id: agent-instructions\n"
+        "      config: {maxBytes: 500000}\n",  # transiently broken on first pass
+        encoding="utf-8",
+    )
+    (profile / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "dsh-profile-desktop",
+                "dsh": {
+                    "profile": {
+                        "bundles": [
+                            "@deepseek-ai/dsh-base",
+                            "dsh-canon-section",
+                            "dsh-project-instructions",
+                        ]
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    bundle_dir = profile / "node_modules" / "dsh-project-instructions"
+    bundle_dir.mkdir(parents=True)
+    (bundle_dir / "cordis.patch.yml").write_text(
+        "- insert:\n"
+        "    - id: project-instructions\n"
+        "      name: dsh-project-instructions\n"
+        "      config:\n"
+        "        maxBytes: 500000\n"
+        "        order: 9600\n",
+        encoding="utf-8",
+    )
+
+    real_sleep = time.sleep
+    rewritten = []
+
+    def _fake_sleep(seconds: float) -> None:
+        if not rewritten:
+            patch_path.write_text(
+                "- id: preset-standard\n"
+                "  config:\n"
+                "    plugins:\n"
+                "    - id: persona\n"
+                "      config:\n"
+                "        prefix: x\n"
+                "            # - id: agent-instructions\n"
+                "            #   config:\n"
+                "            #     maxBytes: 500000\n",
+                encoding="utf-8",
+            )
+            rewritten.append(True)
+        real_sleep(0)
+
+    monkeypatch.setattr(server.time, "sleep", _fake_sleep)
+    monkeypatch.setattr(server, "GUARD_PROFILES_DIR", str(profiles_dir))
+    monkeypatch.setattr(server, "GUARD_CANON", str(tmp_path / "missing-canon.md"))
+
+    _state, reasons, max_bytes, _warnings = server.GUARD._evaluate()
+
+    assert rewritten
+    assert "PROFILE_MAXBYTES_UNREADABLE" not in " ".join(reasons)
+    assert max_bytes == 500000
+
+
+def test_instruction_guard_debounce_skips_recovered_acp_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Debounce re-read must skip acp if it recovers to a valid non-instruction profile."""
+    import json
+    import server
+
+    profiles_dir = tmp_path / "profiles"
+    acp = profiles_dir / "acp"
+    acp.mkdir(parents=True)
+    acp_patch = acp / "cordis.patch.yml"
+    acp_patch.write_text(
+        "- {id: agent-instructions}\n",  # transiently broken/non-exempt on first pass
+        encoding="utf-8",
+    )
+    (acp / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "dsh-profile-acp",
+                "dsh": {
+                    "profile": {
+                        "bundles": [
+                            "@deepseek-ai/dsh-base",
+                            "@deepseek-ai/dsh-acp-app",
+                        ]
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Second valid profile so the run is not empty/PROFILES_NOT_FOUND.
+    web = profiles_dir / "web"
+    web.mkdir(parents=True)
+    (web / "cordis.patch.yml").write_text(_PROFILE_TEMPLATE % "131072", encoding="utf-8")
+
+    real_sleep = time.sleep
+    rewritten = []
+
+    def _fake_sleep(seconds: float) -> None:
+        if not rewritten:
+            acp_patch.write_text(
+                "# skills-sync\n"
+                "- id: tool-skill\n"
+                "  config:\n"
+                "    catalogDescriptionMaxLength: 180\n",
+                encoding="utf-8",
+            )
+            rewritten.append(True)
+        real_sleep(0)
+
+    monkeypatch.setattr(server.time, "sleep", _fake_sleep)
+    monkeypatch.setattr(server, "GUARD_PROFILES_DIR", str(profiles_dir))
+    monkeypatch.setattr(server, "GUARD_CANON", str(tmp_path / "missing-canon.md"))
+
+    _state, reasons, max_bytes, _warnings = server.GUARD._evaluate()
+
+    assert rewritten
+    assert "PROFILE_MAXBYTES_UNREADABLE" not in " ".join(reasons)
+    assert "profile=acp" not in " ".join(reasons)
+    assert max_bytes == 131072

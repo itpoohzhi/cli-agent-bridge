@@ -156,7 +156,10 @@ def model_record(
     record["images"] = _model_images(override)
     if override.get("policy_lines"):
         record["policy_lines"] = list(override["policy_lines"])
-    for key in ("upstream_model", "resident", "pool_size", "alias_of"):
+    for key in (
+        "upstream_model", "resident", "pool_size", "alias_of",
+        "safe_input_tokens", "effective_context_bp", "output_budget_injection",
+    ):
         if override.get(key) is not None:
             record[key] = override[key]
     return record
