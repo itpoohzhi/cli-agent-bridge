@@ -128,51 +128,57 @@ def claude_std_proxy_overlay_path(base_env: Mapping[str, str] | None = None) -> 
     return str(base / f"pid-{os.getpid()}-claude-std-proxy-overlay" / "proxy-settings.json")
 
 
-def ensure_claude_std_proxy_overlay_file(base_env: Mapping[str, str] | None = None) -> str | None:
-    from core.stdio_resident.claude_settings_proxy import (
-        apply_claude_settings_proxy,
-        resolve_claude_settings_proxy_url,
-    )
+def _write_claude_std_proxy_overlay_file(proxy_url: str) -> str:
+    from core.stdio_resident.claude_rewriter_proxy import ClaudeProxyPolicyError
+    from core.stdio_resident.claude_settings_proxy import apply_proxy_url
 
-    proxy_url = resolve_claude_settings_proxy_url(base_env, os.environ)
-    if proxy_url is None:
-        return None
-    settings = apply_claude_settings_proxy({}, base_env, os.environ)
-    payload = serialize_claude_json(settings).encode("utf-8")
+    payload = serialize_claude_json(apply_proxy_url({}, proxy_url)).encode("utf-8")
     dst = _stable_owned_dir("claude-std-proxy-overlay") / "proxy-settings.json"
     with _OWNED_LOCK:
         try:
             current = read_regular_file_nofollow(dst)
         except FileNotFoundError:
             current = None
+        except OSError:
+            raise ClaudeProxyPolicyError("invalid_claude_proxy_settings") from None
         if current != payload:
             replace_atomic_0600(dst, payload)
     return str(dst)
 
 
+def ensure_claude_std_proxy_overlay_file(base_env: Mapping[str, str] | None = None) -> str | None:
+    from core.stdio_resident.claude_settings_proxy import resolve_claude_settings_proxy_snapshot
+
+    snapshot = resolve_claude_settings_proxy_snapshot(base_env, os.environ)
+    return None if snapshot is None else _write_claude_std_proxy_overlay_file(snapshot.proxy_url)
+
+
 def ensure_claude_std_filtered_settings_file(base_env: Mapping[str, str] | None = None) -> str | None:
     """Приватная filtered-копия settings.json; ошибки источника обрабатываются fail-closed."""
     from core.stdio_resident.claude_settings_proxy import (
-        apply_claude_settings_proxy,
-        claude_settings_proxy_sig,
+        apply_proxy_url,
+        reject_json_constant,
+        resolve_claude_settings_proxy_snapshot,
     )
 
+    snapshot = resolve_claude_settings_proxy_snapshot(base_env, os.environ)
     src = _claude_settings_source(base_env)
     if src is None:
-        return None
+        return None if snapshot is None else _write_claude_std_proxy_overlay_file(snapshot.proxy_url)
     try:
         payload = read_regular_file_nofollow(src)
     except FileNotFoundError:
-        return None
-    raw = json.loads(payload)
+        return None if snapshot is None else _write_claude_std_proxy_overlay_file(snapshot.proxy_url)
+    raw = json.loads(payload, parse_constant=reject_json_constant) if snapshot is not None else json.loads(payload)
     if not isinstance(raw, dict):
         raise ValueError("Claude settings must be a JSON object")
-    settings = apply_claude_settings_proxy(filter_claude_settings(raw), base_env, os.environ)
+    filtered_raw = filter_claude_settings(raw)
+    settings = filtered_raw if snapshot is None else apply_proxy_url(filtered_raw, snapshot.proxy_url)
     filtered = serialize_claude_json(settings).encode("utf-8")
     tag = _scope_tag(str(os.getuid()), os.path.realpath(src))
     dst = _stable_owned_dir(f"claude-std-settings-{tag}") / "filtered-settings.json"
     with _OWNED_LOCK:
-        sig = (_auth_sig(src), claude_settings_proxy_sig(base_env, os.environ))
+        sig = (_auth_sig(src), ("", "") if snapshot is None else snapshot.signature)
         try:
             current = read_regular_file_nofollow(dst)
         except OSError:

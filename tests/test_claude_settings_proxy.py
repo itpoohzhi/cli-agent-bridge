@@ -12,19 +12,18 @@ from typing import cast
 
 import pytest
 
+from core.stdio_resident import claude_settings_proxy as proxy_mod
 from core.stdio_resident import codex_std_home as home
 from core.stdio_resident.claude_driver import ClaudeStreamJsonDriver
-from core.stdio_resident.claude_rewriter_proxy import ClaudeProxyPolicyError
-from core.stdio_resident.claude_settings_proxy import (
-    PROXY_ALLOWLIST_ENV,
-    UPSTREAM_PROXY_ENV,
-    apply_claude_settings_proxy,
-    claude_settings_proxy_sig,
-    resolve_claude_settings_proxy_url,
-    sync_claude_settings_file_proxy,
+from core.stdio_resident.claude_rewriter_proxy import (
+    ClaudeProxyPolicyError,
+    ResolvedRewriter,
+    RewriterRequest,
 )
 from core.stdio_resident.claude_std_isolation import apply_claude_std_isolation
 
+UPSTREAM_PROXY_ENV = proxy_mod.UPSTREAM_PROXY_ENV
+PROXY_ALLOWLIST_ENV = proxy_mod.PROXY_ALLOWLIST_ENV
 _PROXY = "http://127.0.0.1:18080"
 _OTHER_PROXY = "http://127.0.0.1:18081"
 _ALLOWED = "127.0.0.1:18080"
@@ -36,14 +35,12 @@ def _isolate_bridge_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
     for key in (UPSTREAM_PROXY_ENV, PROXY_ALLOWLIST_ENV):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
-    monkeypatch.setattr(home, "is_claude_std_disable_user_settings_enabled", lambda: False)
-    monkeypatch.setattr(home, "is_claude_std_disable_slash_commands_enabled", lambda: False)
-    monkeypatch.setattr(home, "is_claude_std_strict_mcp_enabled", lambda: False)
+    for fn in ("disable_user_settings", "disable_slash_commands", "strict_mcp"):
+        monkeypatch.setattr(home, f"is_claude_std_{fn}_enabled", lambda: False)
 
 
 @pytest.fixture
 def driver() -> ClaudeStreamJsonDriver:
-    # These builders use no initialized driver state.
     return ClaudeStreamJsonDriver.__new__(ClaudeStreamJsonDriver)
 
 
@@ -63,11 +60,15 @@ def _assert_proxy_file(path: Path, proxy: str) -> None:
     assert {key: cast("dict[str, object]", env)[key] for key in _PROXY_KEYS} == _expected_env(proxy)
 
 
-def _host_settings(tmp_path: Path) -> Path:
+def _host_settings(tmp_path: Path, text: str = "{}") -> Path:
     path = tmp_path / "host" / ".claude" / "settings.json"
     path.parent.mkdir(parents=True)
-    _ = path.write_text("{}", encoding="utf-8")
+    _ = path.write_text(text, encoding="utf-8")
     return path
+
+
+def _host_base(source: Path) -> dict[str, str]:
+    return {"HOME": str(source.parent.parent), "CLAUDE_CONFIG_DIR": str(source.parent)}
 
 
 @pytest.mark.parametrize("value", [None, "", " \t "])
@@ -77,18 +78,17 @@ def test_unconfigured_proxy_is_noop(
     if value is not None:
         monkeypatch.setenv(UPSTREAM_PROXY_ENV, value)
     settings = {"env": ["untouched"]}
-    assert resolve_claude_settings_proxy_url() is None
-    assert claude_settings_proxy_sig() == ("", "")
-    result = apply_claude_settings_proxy(settings)
+    assert proxy_mod.resolve_claude_settings_proxy_url() is None
+    assert proxy_mod.claude_settings_proxy_sig() == ("", "")
+    result = proxy_mod.apply_claude_settings_proxy(settings)
     assert result == settings and result is not settings
 
     def _fail_read(_: Path) -> bytes:
         pytest.fail("unexpected read")
 
-    monkeypatch.setattr("core.stdio_resident.claude_settings_proxy.read_regular_file_nofollow", _fail_read)
+    monkeypatch.setattr(proxy_mod, "read_regular_file_nofollow", _fail_read)
     path = tmp_path / "missing" / "settings.json"
-    assert sync_claude_settings_file_proxy(path) is False
-    assert not path.parent.exists()
+    assert proxy_mod.sync_claude_settings_file_proxy(path) is False and not path.parent.exists()
     assert home.ensure_claude_std_proxy_overlay_file() is None
     argv = ["claude"]
     apply_claude_std_isolation(argv, {}, _has_flag)
@@ -98,7 +98,7 @@ def test_unconfigured_proxy_is_noop(
 def test_override_preserves_other_settings_without_mutation() -> None:
     env = {**_expected_env("old"), "UNRELATED": "keep"}
     settings = {"env": env, "other": True}
-    result = apply_claude_settings_proxy(settings, {UPSTREAM_PROXY_ENV: f"  {_PROXY}  "}, {})
+    result = proxy_mod.apply_claude_settings_proxy(settings, {UPSTREAM_PROXY_ENV: f"  {_PROXY}  "}, {})
     assert result == {"env": {**_expected_env(_PROXY), "UNRELATED": "keep"}, "other": True}
     assert settings == {"env": {**_expected_env("old"), "UNRELATED": "keep"}, "other": True}
     assert result["env"] is not env
@@ -107,13 +107,30 @@ def test_override_preserves_other_settings_without_mutation() -> None:
 def test_stripped_base_env_uses_control_proxy_and_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(UPSTREAM_PROXY_ENV, f" {_PROXY} ")
     monkeypatch.setenv(PROXY_ALLOWLIST_ENV, _ALLOWED)
-    assert resolve_claude_settings_proxy_url({}) == _PROXY
-    assert resolve_claude_settings_proxy_url({UPSTREAM_PROXY_ENV: ""}) == _PROXY
+    assert proxy_mod.resolve_claude_settings_proxy_url({}) == _PROXY
+    assert proxy_mod.resolve_claude_settings_proxy_url({UPSTREAM_PROXY_ENV: ""}) == _PROXY
     base_env = {UPSTREAM_PROXY_ENV: _OTHER_PROXY}
     with pytest.raises(ClaudeProxyPolicyError, match="disallowed_proxy"):
-        _ = resolve_claude_settings_proxy_url(base_env)
+        _ = proxy_mod.resolve_claude_settings_proxy_url(base_env)
     base_env[PROXY_ALLOWLIST_ENV] = "127.0.0.1:18081"
-    assert resolve_claude_settings_proxy_url(base_env) == _OTHER_PROXY
+    assert proxy_mod.resolve_claude_settings_proxy_url(base_env) == _OTHER_PROXY
+
+
+@pytest.mark.parametrize("blank", ["", " \t "])
+def test_blank_child_proxy_falls_back_to_control(monkeypatch: pytest.MonkeyPatch, blank: str) -> None:
+    monkeypatch.setenv(UPSTREAM_PROXY_ENV, f" {_PROXY} ")
+    monkeypatch.setenv(PROXY_ALLOWLIST_ENV, f" {_ALLOWED} ")
+    assert proxy_mod.resolve_claude_settings_proxy_url({UPSTREAM_PROXY_ENV: blank}) == _PROXY
+    assert proxy_mod.claude_settings_proxy_sig({UPSTREAM_PROXY_ENV: blank}) == proxy_mod.claude_settings_proxy_sig({})
+
+
+@pytest.mark.parametrize("blank", ["", " \t "])
+def test_blank_child_allowlist_keeps_control(monkeypatch: pytest.MonkeyPatch, blank: str) -> None:
+    monkeypatch.setenv(UPSTREAM_PROXY_ENV, _PROXY)
+    monkeypatch.setenv(PROXY_ALLOWLIST_ENV, _ALLOWED)
+    child = {UPSTREAM_PROXY_ENV: _OTHER_PROXY, PROXY_ALLOWLIST_ENV: blank}
+    with pytest.raises(ClaudeProxyPolicyError, match="disallowed_proxy"):
+        _ = proxy_mod.resolve_claude_settings_proxy_url(child)
 
 
 @pytest.mark.parametrize(("proxy", "error"), [
@@ -123,14 +140,11 @@ def test_stripped_base_env_uses_control_proxy_and_allowlist(monkeypatch: pytest.
 ])
 def test_proxy_policy_cannot_be_bypassed_by_loopback_upstream(proxy: str, error: str) -> None:
     control = {
-        UPSTREAM_PROXY_ENV: proxy,
-        PROXY_ALLOWLIST_ENV: _ALLOWED,
-        "BRIDGE_CLAUDE_P_UPSTREAM_HOST": "127.0.0.1",
-        "BRIDGE_CLAUDE_P_UPSTREAM_SCHEME": "http",
-        "BRIDGE_CLAUDE_P_PROXY_REQUIRE": "0",
+        UPSTREAM_PROXY_ENV: proxy, PROXY_ALLOWLIST_ENV: _ALLOWED, "BRIDGE_CLAUDE_P_PROXY_REQUIRE": "0",
+        "BRIDGE_CLAUDE_P_UPSTREAM_HOST": "127.0.0.1", "BRIDGE_CLAUDE_P_UPSTREAM_SCHEME": "http",
     }
     with pytest.raises(ClaudeProxyPolicyError, match=error):
-        _ = resolve_claude_settings_proxy_url({}, control)
+        _ = proxy_mod.resolve_claude_settings_proxy_url({}, control)
 
 
 @pytest.mark.parametrize("payload", ["{", "[]", '{"env": []}', '{"env": {}, "x": NaN}'])
@@ -138,40 +152,34 @@ def test_bad_settings_are_rejected_without_rewrite(tmp_path: Path, payload: str)
     path = tmp_path / "settings.json"
     _ = path.write_text(payload, encoding="utf-8")
     with pytest.raises(ClaudeProxyPolicyError, match="invalid_claude_proxy_settings"):
-        _ = sync_claude_settings_file_proxy(path, {UPSTREAM_PROXY_ENV: _PROXY}, {})
+        _ = proxy_mod.sync_claude_settings_file_proxy(path, {UPSTREAM_PROXY_ENV: _PROXY}, {})
     assert path.read_text(encoding="utf-8") == payload
 
 
 def test_symlink_settings_are_rejected(tmp_path: Path) -> None:
-    target = tmp_path / "target.json"
+    target, link = tmp_path / "target.json", tmp_path / "settings.json"
     _ = target.write_text("{}", encoding="utf-8")
-    link = tmp_path / "settings.json"
     link.symlink_to(target)
-    with pytest.raises((ClaudeProxyPolicyError, OSError)):
-        _ = sync_claude_settings_file_proxy(link, {UPSTREAM_PROXY_ENV: _PROXY}, {})
-    assert link.is_symlink()
-    assert target.read_text(encoding="utf-8") == "{}"
+    with pytest.raises(ClaudeProxyPolicyError, match="invalid_claude_proxy_settings"):
+        _ = proxy_mod.sync_claude_settings_file_proxy(link, {UPSTREAM_PROXY_ENV: _PROXY}, {})
+    assert link.is_symlink() and target.read_text(encoding="utf-8") == "{}"
 
 
 def test_credentials_are_not_in_signature_or_error() -> None:
     proxy = "http://fake-user:fake-password@127.0.0.1:18081"
     env = {UPSTREAM_PROXY_ENV: f" {proxy} ", PROXY_ALLOWLIST_ENV: f" {_ALLOWED} "}
-    assert claude_settings_proxy_sig(env, {}) == (
-        hashlib.sha256(proxy.encode("utf-8")).hexdigest(),
-        hashlib.sha256(_ALLOWED.encode("utf-8")).hexdigest(),
-    )
+    expected = (hashlib.sha256(proxy.encode()).hexdigest(), hashlib.sha256(_ALLOWED.encode()).hexdigest())
+    assert proxy_mod.claude_settings_proxy_sig(env, {}) == expected
     with pytest.raises(ClaudeProxyPolicyError) as error:
-        _ = resolve_claude_settings_proxy_url(env, {})
-    assert "fake-user" not in str(error.value)
-    assert "fake-password" not in str(error.value)
+        _ = proxy_mod.resolve_claude_settings_proxy_url(env, {})
+    assert "fake-user" not in str(error.value) and "fake-password" not in str(error.value)
 
 
 def test_filtered_settings_update_without_host_settings_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     source = _host_settings(tmp_path)
-    base = {"HOME": str(source.parent.parent), "CLAUDE_CONFIG_DIR": str(source.parent)}
-    before = source.stat()
+    base, before = _host_base(source), source.stat()
     monkeypatch.setenv(UPSTREAM_PROXY_ENV, _PROXY)
     path = home.ensure_claude_std_filtered_settings_file(base)
     assert path is not None
@@ -184,8 +192,7 @@ def test_filtered_settings_update_without_host_settings_change(
         _ = home.ensure_claude_std_filtered_settings_file(base)
     _assert_proxy_file(Path(path), _OTHER_PROXY)
     after = source.stat()
-    assert (after.st_mtime_ns, after.st_size) == (before.st_mtime_ns, before.st_size)
-    assert source.read_text(encoding="utf-8") == "{}"
+    assert (after.st_mtime_ns, after.st_size) == (before.st_mtime_ns, before.st_size) and source.read_text() == "{}"
 
 
 def test_standard_adds_only_proxy_overlay(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -198,43 +205,81 @@ def test_standard_adds_only_proxy_overlay(monkeypatch: pytest.MonkeyPatch) -> No
     _assert_proxy_file(path, _PROXY)
     original = path.stat()
     assert stat.S_IMODE(original.st_mode) == 0o600
-    assert home.ensure_claude_std_proxy_overlay_file() == overlay
-    assert path.stat().st_ino == original.st_ino
+    assert home.ensure_claude_std_proxy_overlay_file() == overlay and path.stat().st_ino == original.st_ino
 
 
 @pytest.mark.parametrize("flag", ["--settings", "--setting-sources"])
 def test_standard_respects_explicit_settings(monkeypatch: pytest.MonkeyPatch, flag: str) -> None:
     monkeypatch.setenv(UPSTREAM_PROXY_ENV, "broken")
-    argv = ["claude", f"{flag}=explicit"]
-    apply_claude_std_isolation(argv, {}, _has_flag)
-    assert argv == ["claude", f"{flag}=explicit"]
-    argv = ["claude"]
-    apply_claude_std_isolation(argv, {flag: "explicit"}, _has_flag)
-    assert argv == ["claude"]
+    for argv, opts in ((["claude", f"{flag}=explicit"], {}), (["claude"], {flag: "explicit"})):
+        expected = list(argv)
+        apply_claude_std_isolation(argv, opts, _has_flag)
+        assert argv == expected
 
 
 @pytest.mark.parametrize("isolated", [False, True])
 def test_standard_invalid_proxy_fails_closed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, isolated: bool,
 ) -> None:
-    source = _host_settings(tmp_path)
-    monkeypatch.setenv("HOME", str(source.parent.parent))
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(source.parent))
+    for k, v in _host_base(_host_settings(tmp_path)).items():
+        monkeypatch.setenv(k, v)
     monkeypatch.setenv(UPSTREAM_PROXY_ENV, "broken")
     with pytest.raises(ClaudeProxyPolicyError, match="invalid_proxy_url"):
         apply_claude_std_isolation(["claude"], {"disable_user_settings": isolated}, _has_flag)
 
 
+@pytest.mark.parametrize("state", ["no_home", "missing", "corrupt", "symlink"])
+def test_isolated_standard_enforces_proxy_without_valid_host(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state: str,
+) -> None:
+    if state == "no_home":
+        for k in ("HOME", "CLAUDE_CONFIG_DIR"):
+            monkeypatch.delenv(k, raising=False)
+    else:
+        cfg = tmp_path / "host" / ".claude"
+        cfg.mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(cfg.parent))
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cfg))
+        if state == "corrupt":
+            _ = (cfg / "settings.json").write_text("{", encoding="utf-8")
+        elif state == "symlink":
+            (cfg / "settings.json").symlink_to(tmp_path / "target.json")
+    monkeypatch.setenv(UPSTREAM_PROXY_ENV, _PROXY)
+    argv, overlay = ["claude"], home.claude_std_proxy_overlay_path()
+    apply_claude_std_isolation(argv, {"disable_user_settings": True}, _has_flag)
+    assert argv == ["claude", "--setting-sources", "", "--settings", overlay]
+    _assert_proxy_file(Path(overlay), _PROXY)
+    monkeypatch.setenv(UPSTREAM_PROXY_ENV, "broken")
+    with pytest.raises(ClaudeProxyPolicyError, match="invalid_proxy_url"):
+        apply_claude_std_isolation(["claude"], {"disable_user_settings": True}, _has_flag)
+
+
+def test_single_validation_and_strict_json_parity(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    calls = 0
+    orig = proxy_mod.resolve_rewriter_config
+
+    def _spy(request: RewriterRequest) -> ResolvedRewriter:
+        nonlocal calls
+        calls += 1
+        return orig(request)
+
+    monkeypatch.setattr(proxy_mod, "resolve_rewriter_config", _spy)
+    monkeypatch.setenv(UPSTREAM_PROXY_ENV, _PROXY)
+    assert proxy_mod.sync_claude_settings_file_proxy(tmp_path / "settings.json") is True and calls == 1
+    assert home.ensure_claude_std_proxy_overlay_file() == home.claude_std_proxy_overlay_path() and calls == 2
+    source = _host_settings(tmp_path, '{"env": {}, "x": NaN}')
+    with pytest.raises(ClaudeProxyPolicyError, match="invalid_claude_proxy_settings"):
+        _ = home.ensure_claude_std_filtered_settings_file(_host_base(source))
+
+
 def test_zero_canon_writes_private_settings_from_control_env(
     driver: ClaudeStreamJsonDriver, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    source = _host_settings(tmp_path)
-    base = {"HOME": str(source.parent.parent), "CLAUDE_CONFIG_DIR": str(source.parent)}
+    source, root = _host_settings(tmp_path), tmp_path / "isolated"
+    root.mkdir()
     monkeypatch.setenv(UPSTREAM_PROXY_ENV, _PROXY)
     monkeypatch.setenv(PROXY_ALLOWLIST_ENV, _ALLOWED)
-    root = tmp_path / "isolated"
-    root.mkdir()
-    _ = driver.build_zero_canon_env(base, str(root))
+    _ = driver.build_zero_canon_env(_host_base(source), str(root))
     path = root / ".claude" / "settings.json"
     _assert_proxy_file(path, _PROXY)
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
@@ -245,5 +290,4 @@ def test_zero_canon_strips_overlay_only_before_delimiter(driver: ClaudeStreamJso
     tail = ["--", "--settings", overlay]
     argv = driver.build_zero_canon_argv(["claude", "--settings", overlay, *tail])
     split = argv.index("--")
-    assert not _has_flag(argv[:split], "--settings")
-    assert argv[split:] == tail
+    assert not _has_flag(argv[:split], "--settings") and argv[split:] == tail

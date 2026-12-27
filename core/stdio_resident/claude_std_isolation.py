@@ -20,6 +20,9 @@ def _isolated_user_settings(argv: list[str], explicit_settings: bool) -> None:
         raise
     except (OSError, ValueError):
         _LOGGER.warning("Claude Standard settings isolation skipped: unsafe host settings")
+        overlay = home.ensure_claude_std_proxy_overlay_file()
+        if overlay is not None:
+            argv.extend(("--setting-sources", "", "--settings", overlay))
         return
     argv.extend(("--setting-sources", ""))
     if path is not None:
