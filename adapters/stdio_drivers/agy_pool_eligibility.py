@@ -188,18 +188,21 @@ def log_pool_decision(
     )
 
 
-_SAFE_REASON_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_ALLOWED_RETIRE_REASONS = frozenset({
+    "unsafe_conv_dir", "warm_arm_failed", "cold_arm_failed", "cid_conflict",
+    "stale_generation_or_idx", "late_commit_guard", "postdrain_max_idx_failed",
+    "turn_not_clean", "exception", "release_retire",
+})
+_ALLOWED_RETIRE_PHASES = frozenset({"lane", "execute", "release"})
 
 
-def _safe_retire_token(value: str) -> str:
-    if _SAFE_REASON_RE.fullmatch(value) and _SECRET_MODEL_RE.search(value) is None:
-        return value
-    return "invalid"
+def _safe_retire_token(value: str, allowed: frozenset[str]) -> str:
+    return value if value in allowed else "invalid"
 
 
 def log_pool_retire(reason: str, phase: str) -> None:
     if not _LOG.isEnabledFor(logging.INFO):
         return
-    safe_reason = _safe_retire_token(reason)
-    safe_phase = _safe_retire_token(phase)
+    safe_reason = _safe_retire_token(reason, _ALLOWED_RETIRE_REASONS)
+    safe_phase = _safe_retire_token(phase, _ALLOWED_RETIRE_PHASES)
     _LOG.info("agy_resident_pool_retire reason=%s phase=%s", safe_reason, safe_phase)

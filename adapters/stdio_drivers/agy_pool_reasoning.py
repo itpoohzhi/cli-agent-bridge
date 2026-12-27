@@ -51,6 +51,7 @@ class SlotReasoningState:
     lane_poisoned: bool = False
     active_readers: list[AgyReasoningRunner] = field(default_factory=list)
     preexisting_dbs: frozenset[str] | None = None
+    snapshot_failed: bool = False
 
     def conv_dir(self) -> Path | None:
         return resolve_conversations_dir({"HOME": str(self.home_dir)}, is_zero_canon=False)
@@ -126,17 +127,18 @@ def prepare_warm_turn(
 
 def snapshot_preexisting_dbs(state: SlotReasoningState) -> None:
     """Record database names before spawning the slot's worker."""
-    import os
-
     state.preexisting_dbs = None
+    state.snapshot_failed = True
     try:
         conv_dir = state.conv_dir()
         if conv_dir is None or not conv_dir.is_dir():
             return
         with os.scandir(conv_dir) as it:
-            state.preexisting_dbs = frozenset(entry.name for entry in it if entry.name.endswith(".db"))
+            names = frozenset(entry.name for entry in it if entry.name.endswith(".db"))
     except OSError:
-        state.preexisting_dbs = None
+        return
+    state.preexisting_dbs = names
+    state.snapshot_failed = False
 
 
 class PoolReasoningLane:
@@ -204,7 +206,9 @@ class PoolReasoningLane:
             watermark=floor.start_idx if floor else 0, is_resumed=floor is not None,
             is_zero_canon=False, is_ephemeral=False,
             preexisting_db_exists=floor is not None or (
-                (conv_dir / f"{cid}.db").exists()
+                True
+                if self._state.snapshot_failed
+                else (conv_dir / f"{cid}.db").exists()
                 if self._state.preexisting_dbs is None
                 else f"{cid}.db" in self._state.preexisting_dbs
             ),
