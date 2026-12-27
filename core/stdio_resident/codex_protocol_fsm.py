@@ -205,13 +205,10 @@ def _advance_epoch(s: ProtocolState, _event: ProtocolEvent) -> TransitionResult:
 
 
 def _on_handshake_frame(s: ProtocolState, frame: JsonMap) -> TransitionResult:
-    if "id" not in frame:
+    if "id" not in frame or s.pending_request_id is None or frame.get("id") != s.pending_request_id:
         return s, ()
     if frame.get("error") is not None:
-        msg = _err(frame.get("error"), "rpc err")
-        return _fail(s, _rpc_error_code(msg), msg)
-    if frame.get("id") != s.pending_request_id:
-        return s, ()
+        return _fail(s, "resident_protocol_failed", _err(frame.get("error"), "rpc err"))
     res = _as_map(frame.get("result"))
     if res is None:
         return _fail(s, "resident_protocol_failed", "handshake missing result")
@@ -225,14 +222,16 @@ def _on_handshake_frame(s: ProtocolState, frame: JsonMap) -> TransitionResult:
 
 
 def _on_turn_response(s: ProtocolState, frame: JsonMap) -> TransitionResult:
+    fid = frame.get("id")
+    if s.interrupt_request_id is not None and fid == s.interrupt_request_id:
+        if frame.get("error") is not None:
+            return _fail(s, "resident_protocol_failed", _err(frame.get("error"), "rpc err"))
+        return replace(s, interrupt_request_id=None), ()
+    if s.pending_request_id is None or fid != s.pending_request_id:
+        return s, ()
     if frame.get("error") is not None:
         msg = _err(frame.get("error"), "rpc err")
         return _fail(s, _rpc_error_code(msg), msg)
-    fid = frame.get("id")
-    if fid == s.interrupt_request_id:
-        return replace(s, interrupt_request_id=None), ()
-    if fid != s.pending_request_id:
-        return s, ()
     res = _as_map(frame.get("result"))
     bound = _extract_id(res, "turn", "turnId") or s.turn_id
     obs_tier = _str(res.get("serviceTier")) if res is not None else None

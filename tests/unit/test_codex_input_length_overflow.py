@@ -166,6 +166,103 @@ def test_codex_protocol_fsm_emits_context_length_exceeded_without_retry() -> Non
     assert effects2[0].payload["code"] == OVERFLOW_ERROR_CODE
 
 
+def test_codex_protocol_fsm_overflow_requires_matching_turn_start_request_id() -> None:
+    overflow_err = {"code": -32600, "message": RAW_CODEX_ERROR}
+
+    # Handshake (initialize / thread/start): mismatched id is ignored; matching id fails without overflow code.
+    for phase in (fsm.ProtocolPhase.INITIALIZING, fsm.ProtocolPhase.THREAD_STARTING):
+        hs = fsm.ProtocolState(phase=phase, epoch=1, next_request_id=2, pending_request_id=1)
+        nxt_stale, fx_stale = fsm.transition(
+            hs,
+            fsm.ProtocolEvent(
+                fsm.EventKind.SERVER_FRAME,
+                {"jsonrpc": "2.0", "id": 999, "error": overflow_err},
+                epoch=1,
+            ),
+        )
+        assert nxt_stale == hs and fx_stale == ()
+
+        nxt_match, fx_match = fsm.transition(
+            hs,
+            fsm.ProtocolEvent(
+                fsm.EventKind.SERVER_FRAME,
+                {"jsonrpc": "2.0", "id": 1, "error": overflow_err},
+                epoch=1,
+            ),
+        )
+        assert nxt_match.phase is fsm.ProtocolPhase.FAILED
+        assert nxt_match.error_code == "resident_protocol_failed"
+        assert fx_match[0].kind is fsm.EffectKind.EMIT_ERROR
+        assert fx_match[0].payload["code"] == "resident_protocol_failed"
+
+    # Turn active: mismatched id (and null id when pending/interrupt unset) must not classify as overflow.
+    turn_active = fsm.ProtocolState(
+        phase=fsm.ProtocolPhase.TURN_ACTIVE,
+        epoch=3,
+        next_request_id=5,
+        pending_request_id=3,
+        interrupt_request_id=4,
+        thread_id="thr-1",
+        turn_id="trn-1",
+    )
+    nxt_stale_turn, fx_stale_turn = fsm.transition(
+        turn_active,
+        fsm.ProtocolEvent(
+            fsm.EventKind.SERVER_FRAME,
+            {"jsonrpc": "2.0", "id": 999, "error": overflow_err},
+            epoch=3,
+        ),
+    )
+    assert nxt_stale_turn == turn_active and fx_stale_turn == ()
+
+    turn_acked = fsm.ProtocolState(
+        phase=fsm.ProtocolPhase.TURN_ACTIVE,
+        epoch=3,
+        next_request_id=4,
+        pending_request_id=None,
+        interrupt_request_id=None,
+        thread_id="thr-1",
+        turn_id="trn-1",
+    )
+    nxt_null, fx_null = fsm.transition(
+        turn_acked,
+        fsm.ProtocolEvent(
+            fsm.EventKind.SERVER_FRAME,
+            {"jsonrpc": "2.0", "id": None, "error": overflow_err},
+            epoch=3,
+        ),
+    )
+    assert nxt_null == turn_acked and fx_null == ()
+
+    # Error on interrupt_request_id with overflow text must fail with resident_protocol_failed, never overflow.
+    nxt_intr, fx_intr = fsm.transition(
+        turn_active,
+        fsm.ProtocolEvent(
+            fsm.EventKind.SERVER_FRAME,
+            {"jsonrpc": "2.0", "id": 4, "error": overflow_err},
+            epoch=3,
+        ),
+    )
+    assert nxt_intr.phase is fsm.ProtocolPhase.FAILED
+    assert nxt_intr.error_code == "resident_protocol_failed"
+    assert fx_intr[0].kind is fsm.EffectKind.EMIT_ERROR
+    assert fx_intr[0].payload["code"] == "resident_protocol_failed"
+
+    # Bound turn/start error (fid == pending_request_id) with overflow text still yields context_length_exceeded.
+    nxt_bound, fx_bound = fsm.transition(
+        turn_active,
+        fsm.ProtocolEvent(
+            fsm.EventKind.SERVER_FRAME,
+            {"jsonrpc": "2.0", "id": 3, "error": overflow_err},
+            epoch=3,
+        ),
+    )
+    assert nxt_bound.phase is fsm.ProtocolPhase.FAILED
+    assert nxt_bound.error_code == OVERFLOW_ERROR_CODE
+    assert fx_bound[0].kind is fsm.EffectKind.EMIT_ERROR
+    assert fx_bound[0].payload["code"] == OVERFLOW_ERROR_CODE
+
+
 def test_overflow_is_non_retryable_and_does_not_penalize_or_trip_cb() -> None:
     resp = tes.build_turn_error(RuntimeError(REAL_CODEX_ERROR), live_sent=0)
     exc = tes.ResidentTurnError(resp)
