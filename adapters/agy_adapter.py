@@ -176,8 +176,10 @@ class AgyBackendAdapter(BackendAdapter):
             "low", "medium", "high", "xhigh", "max", "minimal", "off",
         )
 
-    def _pool_model_checker(self) -> ModelAllowedFn | None:
-        return None if self._catalog_source is self._empty_catalog else self._is_known_pool_model
+    def _pool_model_checker(self) -> ModelAllowedFn:
+        if self._catalog_source is self._empty_catalog:
+            return lambda _m: False
+        return self._is_known_pool_model
 
     @override
     def execute_turn(self, ctx: TurnContext, sse_writer: StreamSink | None) -> TurnResult:

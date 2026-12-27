@@ -124,7 +124,8 @@ def test_model_redaction_against_identifiers_and_catalog() -> None:
         assert sanitize_model_for_log(_context(model=CHAT)) == "invalid"
         assert sanitize_model_for_log(_context(model="unlisted")) == "invalid"
         with bind_log_model_checker(None):
-            assert sanitize_model_for_log(_context(model=CHAT)) == "invalid"
+            for value in (CHAT, "sk-prod-ABC123", "AIzaSyDummy123456", "12345678-1234-1234-1234-1234567890ab", "a" * 49):
+                assert sanitize_model_for_log(_context(model=value)) == "invalid", repr(value)
         assert sanitize_model_for_log(unknown) == "invalid"
 
     adapter = cast(Any, AgyBackendAdapter)(catalog_source=_catalog)
@@ -133,7 +134,26 @@ def test_model_redaction_against_identifiers_and_catalog() -> None:
     checker = adapter._pool_model_checker()
     assert checker is not None and checker(MODEL)
     without_catalog = cast(Any, AgyBackendAdapter)()
-    assert without_catalog._pool_model_checker() is None
+    no_cat = without_catalog._pool_model_checker()
+    assert no_cat is not None and not no_cat("sk-prod-ABC123") and not no_cat(MODEL)
+
+
+def test_multi_chunk_prefix_guard_catches_split_t1_prefix(tmp_path: Path) -> None:
+    from adapters.stdio_drivers.agy_pool_reasoning import PoolReasoningLane, ResumeFloor, SlotReasoningState
+    from core.agy_reasoning_fsm import EmitReasoningDelta
+
+    state = SlotReasoningState(
+        home_dir=tmp_path, cid="cid-1", generation=1,
+        t1_delivered_texts=frozenset({"Previously delivered reasoning text"}),
+    )
+    floor = ResumeFloor(start_idx=1, generation=2, epoch=2, cid="cid-1", db_identity=None)
+    lane = PoolReasoningLane(
+        state, epoch=2, on_emit=lambda _t: True,
+        policy_eval=cast(Any, lambda: SimpleNamespace(enabled=True)), warm_floor=floor,
+    )
+    cast(Any, lane)._handle_effects([EmitReasoningDelta(1, "Previous", 2, True)])
+    cast(Any, lane)._handle_effects([EmitReasoningDelta(1, "ly deliv", 2, False)])
+    assert lane.late_commit_detected is True and lane.retire_required is True
 
 
 @contextmanager

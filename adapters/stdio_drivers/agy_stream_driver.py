@@ -2,21 +2,21 @@
 
 from __future__ import annotations
 
+import logging
+import os
+import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
-import logging
-import os
 from pathlib import Path
-import threading
-import time
 
 from adapters.agy_reasoning_runner import RunnerConfig, evaluate_sqlite_reasoning_policy
 from adapters.stdio_drivers.agy_config import load_agy_resident_config
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from adapters.stdio_drivers.agy_pool_eligibility import EligibilityDecision, ModelAllowedFn, PoolAction, classify_eligibility, log_pool_decision
 from adapters.stdio_drivers.agy_pool_reap import PoolLifecycle, ReapTarget, env_digest, reap_slot, xdg_env
-from adapters.stdio_drivers.agy_pool_reasoning import MaxIdxFn, PolicyEvalFn, PoolReasoningLane, ResumeFloor, SlotReasoningState, prepare_warm_turn
+from adapters.stdio_drivers.agy_pool_reasoning import MaxIdxFn, PolicyEvalFn, PoolReasoningLane, ResumeFloor, SlotReasoningState, prepare_warm_turn, verify_floor_unchanged
 from adapters.stdio_drivers.agy_pool_session import PoolFrame, PoolTurnStream, checkpoint_for, cold_frame, turn_fingerprint, warm_frame
 from adapters.stdio_drivers.agy_stream_transport import NdjsonLineBuffer, SubprocessWorkerTransport, TransportFactory, WorkerTransport, is_cancelled
 from core.agy_conversation_store import PromptCheckpoint
@@ -25,6 +25,7 @@ from core.backend_adapter import StreamSink, TurnContext, TurnResult
 
 __all__ = ("EligibilityDecision", "NdjsonLineBuffer", "PoolDeps", "ResidentAgyPool", "SubprocessWorkerTransport", "WorkerTransport", "classify_eligibility")
 _LOG = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True, slots=True)
 class PoolDeps:
@@ -39,6 +40,7 @@ class PoolDeps:
     reasoning_policy_eval: PolicyEvalFn | None = None
     max_idx_fn: MaxIdxFn | None = None
     runner_config: RunnerConfig | None = None
+
 
 @dataclass(slots=True)
 class _Slot:
@@ -61,6 +63,7 @@ class _Slot:
     teardown_started: bool = False
     reap_released: bool = False
     emit_lock: threading.Lock = field(default_factory=threading.Lock)
+
 
 class ResidentAgyPool(PoolLifecycle[_Slot]):
     """Lazy резидентный пул с резервом до завершения PGID и всех SQLite-ридеров."""
@@ -86,12 +89,14 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
                     self._reap_cond.notify_all()
 
         try:
-            readers = slot.reasoning_state.active_readers
             target = ReapTarget(
                 slot.transport.pgid, slot.home_dir, slot.emit_lock, slot.transport.terminate_group,
-                tuple(readers), self._home_store, self._policy.reap_timeout_s, on_complete,
+                readers=(), home_store=self._home_store, reap_timeout_s=self._policy.reap_timeout_s,
+                on_complete=on_complete, readers_fn=lambda: tuple(slot.reasoning_state.active_readers),
             )
             proof = reap_slot(target, ownership_ok=slot.teardown_started and not slot.reap_released)
+            if not proof.emit_lock_acquired and not slot.reap_released:
+                self.schedule_deferred_reap(slot)
             return proof.can_remove_home
         except Exception as exc:
             _LOG.warning("resident_teardown_error pgid=%s err=%s", slot.transport.pgid, type(exc).__name__)
@@ -187,23 +192,33 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
         policy = self._policy_eval()
         return bool(getattr(policy, "enabled", getattr(policy, "allowed", policy is True)))
 
+    def _attach_lane(self, stream: PoolTurnStream, slot: _Slot, epoch: int, warm_floor: ResumeFloor | None) -> PoolReasoningLane | None:
+        if warm_floor is None and not self._sqlite_enabled():
+            return None
+        lane = PoolReasoningLane(slot.reasoning_state, epoch=epoch, on_emit=stream.emit_sqlite_reasoning,
+            policy_eval=self._policy_eval, max_idx_fn=self._deps.max_idx_fn,
+            runner_config=self._deps.runner_config, warm_floor=warm_floor)
+        stream.attach_reasoning_lane(lane)
+        return lane
+
     def _execute_on_slot(self, slot: _Slot, ctx: TurnContext, frame: bytes, sse_writer: StreamSink | None, fingerprint: str,
                          warm_floor: ResumeFloor | None = None, lane_enabled: bool = True) -> TurnResult:
-        stream, epoch, lane = None, slot.epoch, None
+        stream, epoch = None, slot.epoch
         try:
             stream = PoolTurnStream(ctx, sse_writer, slot.emit_lock, partial(self._owns_slot, slot, epoch))
-            if lane_enabled and (warm_floor is not None or self._sqlite_enabled()):
-                lane = PoolReasoningLane(slot.reasoning_state, epoch=epoch, on_emit=stream.emit_sqlite_reasoning,
-                    policy_eval=self._policy_eval, max_idx_fn=self._deps.max_idx_fn,
-                    runner_config=self._deps.runner_config, warm_floor=warm_floor)
-                stream.attach_reasoning_lane(lane)
-                if warm_floor is not None and not lane.start_warm():
-                    self._retire(slot)
-                    return stream.fail("warm_reasoning_arm_failed")
+            lane = self._attach_lane(stream, slot, epoch, warm_floor) if lane_enabled else None
+            if lane is not None and warm_floor is not None and not lane.start_warm():
+                self._retire(slot)
+                return stream.fail("warm_reasoning_arm_failed")
             clean_ok = False
             try:
                 idle_s = max(0.05, float(ctx.idle_timeout_s or self._policy.turn_idle_s))
-                stream.read(self._driver, slot.transport, frame, idle_s)
+                if warm_floor is None:
+                    stream.read(self._driver, slot.transport, frame, idle_s)
+                else:
+                    stream.read(self._driver, slot.transport, frame, idle_s,
+                                pre_write_check=lambda: verify_floor_unchanged(
+                                    slot.reasoning_state, warm_floor, max_idx_fn=self._deps.max_idx_fn))
                 result = stream.finish()
                 clean_ok = result.state == "done" and result.rc == 0 and not result.err
             finally:

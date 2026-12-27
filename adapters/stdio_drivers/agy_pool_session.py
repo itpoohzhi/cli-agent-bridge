@@ -151,8 +151,6 @@ class PoolTurnStream:
             return True
         chunk = driver.decode_line(line)
         lane = self._reasoning_lane
-        if lane is not None:
-            lane.observe_control_line(line, chunk.raw if chunk is not None else None)
         if chunk is not None and (chunk.text or chunk.tool_calls):
             self._close_reasoning_before_content()
         with self._emit_lock:
@@ -161,6 +159,8 @@ class PoolTurnStream:
                 return False
             if self._acc.err:
                 return False
+            if lane is not None:
+                lane.observe_control_line(line, chunk.raw if chunk is not None else None)
             if chunk is not None:
                 effective = chunk
                 if lane is not None and lane.active and chunk.reasoning:
@@ -173,13 +173,23 @@ class PoolTurnStream:
     def _cancelled(self) -> bool:
         return is_cancelled(self._ctx)
 
-    def read(self, driver: AgyStreamJsonDriver, transport: WorkerTransport, frame: bytes, idle_s: float) -> None:
+    def read(
+        self, driver: AgyStreamJsonDriver, transport: WorkerTransport, frame: bytes, idle_s: float,
+        *, pre_write_check: Callable[[], bool] | None = None,
+    ) -> None:
         buf, ctx = NdjsonLineBuffer(), self._ctx
         if not self._owns_slot():
             self._acc.err = "aborted_or_evicted"
             return
         if ctx.register_pgid is not None:
             ctx.register_pgid(transport.pgid)
+        lane = self._reasoning_lane
+        if (
+            (pre_write_check is not None and not pre_write_check())
+            or (lane is not None and not lane.verify_pre_write())
+        ):
+            self._acc.err = "late_commit_detected"
+            return
         transport.write_frame(frame, timeout_s=idle_s, cancel_fn=self._cancelled)
         for raw in transport.iter_chunks(idle_s, cancel_fn=self._cancelled):
             if self._cancelled():

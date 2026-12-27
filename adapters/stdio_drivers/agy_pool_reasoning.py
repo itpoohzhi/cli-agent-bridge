@@ -66,6 +66,26 @@ def read_db_identity(db_path: Path) -> tuple[int, int] | None:
     except OSError:
         return None
 
+def verify_floor_unchanged(
+    state: SlotReasoningState, floor: ResumeFloor, *, max_idx_fn: MaxIdxFn | None = None,
+) -> bool:
+    if state.lane_poisoned:
+        return False
+    conv_dir = state.conv_dir()
+    if conv_dir is None:
+        state.lane_poisoned = True
+        return False
+    path = conv_dir / f"{floor.cid}.db"
+    res = (max_idx_fn or _probe)(path, conv_dir)
+    if res.status is not SqliteReadStatus.OK or res.max_idx != floor.start_idx - 1:
+        state.lane_poisoned = True
+        return False
+    cur_id = read_db_identity(path)
+    if floor.db_identity is not None and cur_id != floor.db_identity:
+        state.lane_poisoned = True
+        return False
+    return True
+
 def prepare_warm_turn(
     state: SlotReasoningState, epoch: int, *, policy_eval: PolicyEvalFn | None = None, max_idx_fn: MaxIdxFn | None = None,
 ) -> WarmPrepDecision:
@@ -144,6 +164,10 @@ class PoolReasoningLane:
         if not self._drained:
             self.cancel("stale_generation" if reason == "stale_generation_or_idx" else reason)
 
+    def verify_pre_write(self) -> bool:
+        floor = self._floor
+        return floor is None or verify_floor_unchanged(self._state, floor, max_idx_fn=self._max_idx_fn)
+
     def start_warm(self) -> bool:
         return self._floor is not None and (self.active or self._arm(self._floor.cid))
 
@@ -191,11 +215,20 @@ class PoolReasoningLane:
                 if eff.generation != floor.generation or idx < floor.start_idx:
                     self._poison("stale_generation_or_idx")
                     return
-                prefix = self._step_buf.setdefault(idx, step.strip()) if len(text) >= 4 and idx not in self._step_buf else ""
-                if ((clean := step.strip()) and clean in self._state.t1_delivered_texts) or (len(prefix) >= 16 and any(p.startswith(prefix) for p in self._state.t1_delivered_texts)):
+                clean = step.strip()
+                if clean and (
+                    clean in self._state.t1_delivered_texts
+                    or (
+                        len(clean) >= 16
+                        and idx not in self._step_buf
+                        and any(p.startswith(clean) for p in self._state.t1_delivered_texts)
+                    )
+                ):
                     self._late_commit_detected = True
                     self._poison("late_commit_guard")
                     return
+                if len(clean) >= 16:
+                    self._step_buf[idx] = clean
             self._delivered_by_idx[idx] = step
             if not self._on_emit(text):
                 self.cancel("client_disconnected")

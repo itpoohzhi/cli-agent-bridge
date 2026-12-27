@@ -5,18 +5,25 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from email.message import Message
-from threading import Lock
+from pathlib import Path
+from threading import Event, Lock, Thread
+from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
 
 from adapters.stdio_drivers import agy_pool_session
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
+from adapters.stdio_drivers.agy_pool_reap import ReapTarget, reap_slot
 from adapters.stdio_drivers.agy_pool_session import PoolTurnStream, checkpoint_for, turn_fingerprint
+from adapters.stdio_drivers.agy_stream_driver import PoolDeps, ResidentAgyPool
 from adapters.stdio_drivers.agy_stream_transport import SubprocessWorkerTransport
+from core.agy_resident_home import PoolPolicy, ResidentHomeStore
+from core.agy_zero_canon import AGY_ZC_AUTH_RELPATHS
 from core.backend_adapter import StreamSink, TurnContext, TurnResult
 from core.resident_identity import ResidentIdentity
 
@@ -31,6 +38,8 @@ class _Worker:
 
     def __init__(self, chunks: Iterator[bytes]) -> None:
         self._chunks = chunks
+        self.frames: list[bytes] = []
+        self.terminated = 0
 
     def rss_mb(self) -> int:
         return 1
@@ -39,12 +48,13 @@ class _Worker:
         return True
 
     def write_frame(self, frame: bytes, *, timeout_s: float = 10.0, cancel_fn: Callable[[], bool] | None = None) -> None:
-        pass
+        self.frames.append(frame)
 
     def iter_chunks(self, timeout_s: float, *, cancel_fn: Callable[[], bool] | None = None) -> Iterator[bytes]:
         return self._chunks
 
     def terminate_group(self, timeout_s: float) -> bool:
+        self.terminated += 1
         return True
 
     def close(self) -> None:
@@ -224,3 +234,62 @@ def test_init_cleanup_exception_preserves_pool_error(monkeypatch: pytest.MonkeyP
             assert isinstance(caught.value, RuntimeError)
     finally:
         assert transport and terminate(transport[0], 1.5)
+
+
+def test_pre_write_check_blocks_t2_stdin_write() -> None:
+    worker = _Worker(iter(()))
+    stream = PoolTurnStream(_ctx(), Mock(return_value=True), Lock(), lambda: True)
+    stream.read(AgyStreamJsonDriver(), worker, b"T2", 1.0, pre_write_check=lambda: False)
+    assert worker.frames == [] and stream.finish().err == "late_commit_detected"
+
+
+def test_reap_snapshots_readers_after_emit_lock(tmp_path: Path) -> None:
+    home = tmp_path / "h"
+    home.mkdir()
+    lock = Lock()
+    readers: list[Mock] = []
+    store, done, result = cast(ResidentHomeStore, Mock()), Mock(), Mock()
+    target = ReapTarget(
+        1, home, lock, Mock(return_value=True), (), store, 0.2, done,
+        readers_fn=lambda: cast(Any, tuple(readers)),
+    )
+    t = Thread(target=lambda: result(reap_slot(target)), daemon=True)
+    with lock:
+        t.start()
+        time.sleep(0.03)
+        r = Mock(is_finalized=False, bound_cid="c1")
+        r.is_reader_alive.return_value = True
+        readers.append(r)
+    t.join(2)
+    assert not t.is_alive() and result.call_args is not None
+    proof = result.call_args.args[0]
+    assert proof.pgid_exited is True and not proof.readers_finalized and not proof.can_remove_home and home.exists()
+    done.assert_not_called()
+
+
+def test_deferred_reap_retries_after_emit_lock_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    canon = tmp_path / "canon"
+    for path in (canon / rel for rel in AGY_ZC_AUTH_RELPATHS):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}", encoding="utf-8")
+    worker = _Worker(iter([
+        b'{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"ok"}}\n',
+        b'{"event":"result","result":{"status":"ok","response":"ok"}}\n',
+    ]))
+    monkeypatch.setattr(worker, "terminate_group", Mock(side_effect=lambda _t: setattr(worker, "terminated", worker.terminated + 1) or True))
+    monkeypatch.setattr(AgyStreamJsonDriver, "build_env", lambda _s, e: dict(e))
+    deps = PoolDeps(transport_factory=lambda *_a, **_kw: worker, source_home=canon, free_mem_fn=lambda: 75, total_mem_fn=lambda: 65536)
+    pool = ResidentAgyPool("fake-agy", ResidentHomeStore(tmp_path / "pool"), policy=PoolPolicy(reap_timeout_s=0.05), deps=deps)
+    pool.execute_if_eligible(_ctx(), Mock(return_value=True))
+    slot, started = next(iter(cast(Any, pool)._slots.values())), Event()
+    t = Thread(target=lambda: (started.set(), pool.abort_turn(slot.key, slot.epoch)), daemon=True)
+    with slot.emit_lock:
+        t.start()
+        assert started.wait(1)
+        time.sleep(0.08)
+        assert worker.terminated == 0 and slot.home_dir.exists()
+    t.join(2)
+    deadline = time.monotonic() + 2
+    while pool.has_unreaped() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert worker.terminated == 1 and not slot.home_dir.exists() and not pool.has_unreaped()

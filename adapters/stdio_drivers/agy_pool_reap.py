@@ -2,27 +2,22 @@
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 import hashlib
 import json
 import logging
-from pathlib import Path
-from threading import Condition, Lock, RLock
 import time
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Condition, Lock, RLock, Thread
 from typing import Protocol
 
-from adapters.agy_join_resilience import (
-    DEFAULT_QUARANTINE_REGISTRY,
-    ReapableReader,
-    handoff_late_readers,
-)
+from adapters.agy_join_resilience import DEFAULT_QUARANTINE_REGISTRY, ReapableReader, handoff_late_readers
 from adapters.agy_late_reaper import DEFAULT_LATE_REAPER
+from adapters.stdio_drivers.agy_stream_transport import WorkerTransport
 from core.agy_resident_home import PoolPolicy, ResidentAffinityKey, ResidentHomeError, ResidentHomeStore, SlotEvent, SlotState, transition_slot
 from core.backend_adapter import TurnContext
-
-from adapters.stdio_drivers.agy_stream_transport import WorkerTransport
 
 _LOG = logging.getLogger(__name__)
 
@@ -49,6 +44,7 @@ class ReapTarget:
     home_store: ResidentHomeStore
     reap_timeout_s: float
     on_complete: Callable[[bool], None]
+    readers_fn: Callable[[], tuple[ReapableReader, ...]] | None = None
 
 
 def env_digest(fwd_env: Mapping[str, str] | None) -> str:
@@ -73,14 +69,14 @@ def _safe_remove_home(store: ResidentHomeStore, home_dir: Path) -> None:
         _LOG.warning("resident_home_remove_failed")
 
 
-def _cleanup_once(target: ReapTarget) -> Callable[[], None]:
+def _cleanup_once(target: ReapTarget, readers: tuple[ReapableReader, ...]) -> Callable[[], None]:
     mutex = Lock()
     completed = False
 
     def _deferred_cleanup() -> None:
         nonlocal completed
         with mutex:
-            if completed or not all(r.is_finalized for r in target.readers):
+            if completed or not all(r.is_finalized for r in readers):
                 return
             completed = True
         _safe_remove_home(target.home_store, target.home_dir)
@@ -97,9 +93,7 @@ class _LateReapAdapter:
 
     def reap(self) -> None:
         _ = DEFAULT_QUARANTINE_REGISTRY.reap_bounded(
-            self._reader,
-            wait_s=self._wait_s,
-            max_watchers=self._max_watchers,
+            self._reader, wait_s=self._wait_s, max_watchers=self._max_watchers,
         )
 
 
@@ -109,35 +103,34 @@ def reap_slot(target: ReapTarget, *, ownership_ok: bool = True, max_watchers: in
     locked = target.emit_lock.acquire(timeout=min(0.25, target.reap_timeout_s))
     if not locked:
         _LOG.warning("resident_teardown_lock_busy pgid=%s", target.pgid)
-        return TeardownProof(True, False, False, all(r.is_finalized for r in target.readers))
+        finalized = target.readers_fn is None and all(r.is_finalized for r in target.readers)
+        return TeardownProof(True, False, False, finalized)
     try:
-        for reader in target.readers:
+        readers = target.readers_fn() if target.readers_fn is not None else target.readers
+        for reader in readers:
             if not reader.is_finalized:
                 reader.interrupt_active_conn()
         dead = target.terminate_group(target.reap_timeout_s)
         if not dead:
             _LOG.warning("resident_pgid_not_confirmed_dead pgid=%s", target.pgid)
-            return TeardownProof(True, True, False, all(r.is_finalized for r in target.readers))
-        for reader in target.readers:
+            return TeardownProof(True, True, False, all(r.is_finalized for r in readers))
+        for reader in readers:
             if not reader.is_finalized and not reader.is_reader_alive():
                 reader.finalize_exited()
-        unfinalized = tuple(r for r in target.readers if not r.is_finalized)
+        unfinalized = tuple(r for r in readers if not r.is_finalized)
         if not unfinalized:
             _safe_remove_home(target.home_store, target.home_dir)
             target.on_complete(True)
             return TeardownProof(True, True, True, True)
         mw = DEFAULT_LATE_REAPER._max_pending if max_watchers is None else max_watchers
-        _deferred_cleanup = _cleanup_once(target)
         wait_s = max(0.05, min(0.5, target.reap_timeout_s))
 
-        def _submit(readers: Sequence[ReapableReader], cb: Callable[[], None]) -> bool:
-            wrapped = tuple(_LateReapAdapter(r, wait_s, mw) for r in readers)
+        def _submit(batch: Sequence[ReapableReader], cb: Callable[[], None]) -> bool:
+            wrapped = tuple(_LateReapAdapter(r, wait_s, mw) for r in batch)
             return DEFAULT_LATE_REAPER.submit(wrapped, cb)
 
-        handoff_late_readers(
-            unfinalized, _deferred_cleanup, submit=_submit, max_watchers=mw
-        )
-        return TeardownProof(True, True, True, all(r.is_finalized for r in target.readers))
+        handoff_late_readers(unfinalized, _cleanup_once(target, readers), submit=_submit, max_watchers=mw)
+        return TeardownProof(True, True, True, all(r.is_finalized for r in readers))
     finally:
         target.emit_lock.release()
 
@@ -155,6 +148,8 @@ class _SlotProto(Protocol):
     last_used_at: float
     retired: bool
     teardown_started: bool
+    reap_released: bool
+
 
 class PoolLifecycle[_Slot: _SlotProto](ABC):
     """Владение слотами, резервирование reap и синхронизация остановки пула."""
@@ -167,10 +162,46 @@ class PoolLifecycle[_Slot: _SlotProto](ABC):
         self._reaping_count = self._drain_gen = 0
         self._gen_seq = self._epoch_seq = 0
         self._draining, self._enabled = False, True
+        self._deferred_reap: list[_Slot] = []
+        self._reap_retry_thread: Thread | None = None
+        self._retry_until = float("inf")
 
     @abstractmethod
     def _finish_teardown(self, slot: _Slot) -> bool:
         """Завершить ранее захваченный teardown вне блокировки пула."""
+
+    def schedule_deferred_reap(self, slot: _Slot) -> None:
+        with self._lock:
+            if not slot.teardown_started or slot.reap_released:
+                return
+            if all(pending is not slot for pending in self._deferred_reap):
+                self._deferred_reap.append(slot)
+            self._start_reap_retry()
+
+    def _start_reap_retry(self) -> None:
+        if not self._deferred_reap or time.monotonic() >= self._retry_until:
+            return
+        if self._reap_retry_thread is None or not self._reap_retry_thread.is_alive():
+            self._reap_retry_thread = Thread(target=self._run_deferred_reap, daemon=True)
+            self._reap_retry_thread.start()
+
+    def _run_deferred_reap(self) -> None:
+        while True:
+            with self._lock:
+                if not self._deferred_reap:
+                    self._reap_retry_thread = None
+                    return
+                batch, self._deferred_reap = self._deferred_reap, []
+            for index, slot in enumerate(batch):
+                with self._lock:
+                    if time.monotonic() >= self._retry_until:
+                        self._deferred_reap.extend(batch[index:])
+                        self._reap_retry_thread = None
+                        return
+                    if slot.reap_released:
+                        continue
+                self._finish_teardown(slot)
+            time.sleep(0.02)
 
     def set_enabled(self, enabled: bool) -> int:
         with self._lock:
@@ -198,9 +229,10 @@ class PoolLifecycle[_Slot: _SlotProto](ABC):
             victims = [s for s in list(self._slots.values()) if self._claim_teardown(s)]
         for slot in victims:
             self._finish_teardown(slot)
-        deadline = time.monotonic() + max(0.05, self._policy.reap_timeout_s)
         with self._lock:
-            while self._reaping_count > 0 and (rem := deadline - time.monotonic()) > 0.0:
+            self._retry_until = time.monotonic() + max(0.05, self._policy.reap_timeout_s)
+            while self._reaping_count > 0 and (rem := self._retry_until - time.monotonic()) > 0.0:
+                self._start_reap_retry()
                 self._reap_cond.wait(timeout=rem)
 
     def abort_turn(self, key: ResidentAffinityKey, epoch: int) -> bool:

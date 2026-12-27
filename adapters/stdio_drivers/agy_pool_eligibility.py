@@ -25,6 +25,11 @@ PoolAction = Literal["hit_cold", "hit_reuse", "retire_respawn", "fallback"]
 ModelAllowedFn = Callable[[str], bool]
 _LOG = logging.getLogger(__name__)
 _LOG_MODEL_CHECKER: ContextVar[ModelAllowedFn | None] = ContextVar("agy_log_model_checker", default=None)
+_SECRET_MODEL_RE = re.compile(
+    r"^(?:(?:sk|pk|key|tok|token|secret|bearer|xox[abprs]?)[-_:]|aiza|ghp_|gho_|eyj)|"
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+    re.IGNORECASE,
+)
 
 
 @contextmanager
@@ -150,7 +155,9 @@ def _log_identifiers(ctx: TurnContext) -> Iterator[object]:
 
 def sanitize_model_for_log(ctx: TurnContext, *, is_known_model: ModelAllowedFn | None = None) -> str:
     model: object = ctx.target_model or ctx.model
-    if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9._:/-]+", model):
+    if not isinstance(model, str) or len(model) > 48:
+        return "invalid"
+    if not re.fullmatch(r"[A-Za-z0-9._:/-]+", model) or _SECRET_MODEL_RE.search(model) is not None:
         return "invalid"
     try:
         forbidden = {
