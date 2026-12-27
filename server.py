@@ -7603,9 +7603,9 @@ def main() -> None:
     else:
         signal.signal(signal.SIGTERM, _kill_all)
         signal.signal(signal.SIGINT, _kill_all)
-    from core.telemetry_log_wiring import configure_info_logger
+    from core.telemetry_log_wiring import configure_resident_info_loggers
 
-    configure_info_logger("adapters.agy_turn_resume", _log)
+    configure_resident_info_loggers(_log)
     _log(f"listen {HOST}:{PORT} model={MODEL_ID} max_concurrent={MAX_CONCURRENT} "
          f"queue_timeout={QUEUE_TIMEOUT_S}s timeout={TIMEOUT_S}s keepalive={KEEPALIVE_S}s")
     print(f"[{cli_label('bridge')}] listening on http://{HOST}:{PORT}/v1", flush=True)
