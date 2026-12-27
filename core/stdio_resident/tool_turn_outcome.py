@@ -130,41 +130,32 @@ class LiveToolStreamBridge:
         if seed:
             self._turn_seed = seed
         return self
-
     def configure_post_call_policy(self, policy: PostCallPolicy) -> None:
         if self._normalizer is not None:
             self._normalizer.configure_post_call_policy(policy)
-
     def turn_ledger_mode(self) -> str:
         return self._turn_config.mode
-
     def last_snapshot(self) -> TurnOutcomeSnapshot | None:
         return self._snapshot
-
     def _track_item(self, item_id: str) -> None:
         if item_id and item_id != "_default":
             self._first_item_id = self._first_item_id or item_id
             self._multiple_items_seen = self._multiple_items_seen or item_id != self._first_item_id
-
     def set_current_item_id(self, item_id: str) -> None:
         if item_id:
             self._current_item_id = item_id
             self._track_item(item_id)
-
     def close_item(self, item_id: str) -> None:
         if self._current_item_id == item_id:
             self._current_item_id = ""
-        self._tc_tail = self._invoke_tail = ""
         if self._framer is not None and item_id:
             self._saw_item_close = True
             self._framer.close_item(item_id)
-
     def record_pass_boundary(self, *, suppressed: bool) -> None:
         if self._pass_ledger is not None:
             self._pass_ledger.mark_pass_boundary(suppressed=suppressed)
             if self._pass_boundaries[-1:] != [suppressed]:
                 self._pass_boundaries.append(suppressed)
-
     def _emit(self, kind: str, text: str) -> None:
         if not text:
             return
@@ -200,7 +191,6 @@ class LiveToolStreamBridge:
         else:
             self._normalizer.feed_text(chunk)
         return True
-
     def on_delta_tool_calls(self, tool_calls: Sequence[Mapping[str, object]]) -> None:
         self._structural_calls.extend(dict(call) for call in tool_calls)
 
@@ -233,30 +223,40 @@ class LiveToolStreamBridge:
                 final_calls.append(replace(item, index=out_idx, id=call_id))
         return final_calls
 
+    def _cross_item_tc_blocked(self) -> bool:
+        saw_tc = self._saw_tool_call_tag or (self._framer is not None and self._framer.saw_open_tag)
+        return (self._saw_item_close or self._multiple_items_seen) and saw_tc
     def _resolve_fallback_calls(self, *, is_active: bool) -> list[ToolCall]:
         if is_active and self._pass_ledger is not None:
             snap = self._pass_ledger.commit_snapshot(self._turn_seed)
             if snap.calls:
                 return self._normalize_raw_calls([c.to_openai_dict() for c in snap.calls])
-            saw_tc = self._saw_tool_call_tag or (self._framer is not None and self._framer.saw_open_tag)
-            if (self._saw_item_close or self._multiple_items_seen) and saw_tc:
+            if self._cross_item_tc_blocked():
                 return []
         return self._normalize_raw_calls(cast(Sequence[Mapping[str, object]], self._normalizer.tool_calls)) if self._normalizer is not None else []
 
     def _check_shadow_mismatch(self, final_calls: Sequence[ToolCall]) -> bool:
-        if self._shadow_failed or self._pass_ledger is None:
-            return self._shadow_failed
+        if self._shadow_failed:
+            return True
+        if self._pass_ledger is None:
+            return False
         try:
             shadow_snap = self._pass_ledger.commit_snapshot(self._turn_seed)
         except ToolPassError:
             return True
-        if not shadow_snap.calls and (not final_calls or self._saw_invoke_tag):
+        active_calls: list[ToolCall]
+        if shadow_snap.calls:
+            active_calls = self._normalize_raw_calls([c.to_openai_dict() for c in shadow_snap.calls])
+        elif self._cross_item_tc_blocked():
+            active_calls = []
+        elif self._saw_invoke_tag:
             return False
-        shadow_calls = self._normalize_raw_calls([c.to_openai_dict() for c in shadow_snap.calls])
-        shadow_pairs = [(c.function.name, c.function.arguments) for c in shadow_calls]
+        else:
+            active_calls = list(final_calls)
+        active_pairs = [(c.function.name, c.function.arguments) for c in active_calls]
         final_pairs = [(c.function.name, c.function.arguments) for c in final_calls]
-        if mismatch := shadow_pairs != final_pairs:
-            logger.info("turn_ledger_shadow_mismatch: seed=%s shadow=%d final=%d", self._turn_seed[:8], len(shadow_pairs), len(final_pairs))
+        if mismatch := active_pairs != final_pairs:
+            logger.info("turn_ledger_shadow_mismatch: seed=%s shadow=%d final=%d", self._turn_seed[:8], len(active_pairs), len(final_pairs))
         return mismatch
 
     def finalize(self, *, raw_text: str = "", raw_reasoning: str = "", usage: TurnUsage | None = None,
@@ -287,7 +287,6 @@ class LiveToolStreamBridge:
             self._snapshot = TurnOutcomeSnapshot(result, item, usage, tuple(self._pass_boundaries), shadow_mismatch=shadow_mismatch)
         self._finalized_result = result
         return result
-
     def committed_assistant_item(self, result: TurnResult) -> TranscriptItem | None:
         snapshot = self._snapshot
         if snapshot is not None and snapshot.result is result:

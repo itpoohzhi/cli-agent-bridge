@@ -28,6 +28,7 @@ _THREAD, _TURN = "thr_1", "turn_1"
 _READ = '<tool_call>{"name": "read_file", "arguments": {"path": "a.py"}}</tool_call>'
 _PAIR = _READ + '<tool_call>{"name": "terminal", "arguments": {"cmd": "ls"}}</tool_call>'
 _HEAD, _TAIL = '{"name": "read_file",', ' "arguments": {"path": "x.py"}}</tool_call>'
+_INVOKE = '<invoke name="bash"><parameter name="command">ls</parameter></invoke>'
 _LEGACY_EXCLUDED_FEATURES = ("unified_exec_tty", "write_stdin_approval", "exec_permission_approvals")
 _DISABLED_FEATURES = ("unified_exec", "code_mode", "code_mode_host", *_LEGACY_EXCLUDED_FEATURES)
 _NATIVE_ERROR = "builtin_tool_event_forbidden"
@@ -53,9 +54,9 @@ def _replay_frames() -> tuple[dict[str, object], ...]:
     return (_content("msg_0", _PAIR), _completed("msg_0"), _usage(),
             _content("msg_1", _PAIR), _completed("msg_1"))
 
-def _active_state(*, suppress_tools: bool = True) -> fsm.ProtocolState:
+def _active_state(*, suppress_tools: bool = True, zero_canon: bool = False) -> fsm.ProtocolState:
     return fsm.ProtocolState(phase=fsm.ProtocolPhase.TURN_ACTIVE, epoch=1, next_request_id=5, thread_id=_THREAD,
-                             turn_id=_TURN, suppress_tools=suppress_tools, zero_canon=False)
+                             turn_id=_TURN, suppress_tools=suppress_tools, zero_canon=zero_canon)
 
 def _codex_chunks(frames: tuple[dict[str, object], ...]):
     state = _active_state()
@@ -101,15 +102,13 @@ def test_wired_suppressed_replay_reconciles_at_usage_boundary() -> None:
     result = bridge.finalize()
     assert tuple(call.function.name for call in result.tool_calls) == ("read_file", "terminal")
     snapshot = bridge.last_snapshot()
-    assert snapshot is not None and snapshot.pass_boundaries == (True,)
-    assert bridge.finalize() is result
+    assert snapshot is not None and snapshot.pass_boundaries == (True,) and bridge.finalize() is result
 
 def test_usage_after_reasoning_summary_but_before_content_is_not_a_boundary() -> None:
     reasoning = _frame("item/reasoning/summaryTextDelta", itemId="reason_0", summaryIndex=0, delta="thinking")
     event = fsm.ProtocolEvent(kind=EventKind.SERVER_FRAME, payload=reasoning)
     state, effects = fsm.transition(_active_state(), event)
-    assert any(effect.kind is EffectKind.EMIT_DELTA for effect in effects)
-    assert state.saw_content_delta is False
+    assert any(effect.kind is EffectKind.EMIT_DELTA for effect in effects) and state.saw_content_delta is False
     usage = _usage()
     _, effects = fsm.transition(state, fsm.ProtocolEvent(kind=EventKind.SERVER_FRAME, payload=usage))
     chunk = codex_v2_effects_to_chunk(effects, usage)
@@ -121,7 +120,8 @@ def test_usage_after_reasoning_summary_but_before_content_is_not_a_boundary() ->
     ((_READ,), _READ, ("read_file", "read_file")),
     (("<tool_call>" + _HEAD,), _TAIL, ()),
     (("<tool", "_call>" + _HEAD), _TAIL, ()),
-), ids=("legitimate-AA", "split-XML", "split-opening-tag"))
+    (("<tool",), "_call>" + _HEAD + _TAIL, ()),
+), ids=("legitimate-AA", "split-XML", "split-opening-tag", "split-opening-across-items"))
 def test_item_completion_closes_item_without_creating_a_pass(
     left: tuple[str, ...], right: str, expected_names: tuple[str, ...],
 ) -> None:
@@ -156,44 +156,48 @@ def test_native_tool_events_fail_closed_only_on_suppressed_turns(method: str, it
         for e in blocked
     )
     assert not any(e.kind is EffectKind.EMIT_DELTA for e in blocked)
-    _, allowed = fsm.transition(_active_state(suppress_tools=False), event)
-    for effect in allowed:
-        if isinstance(effect.payload, Mapping):
-            assert "blocked_native_tool" not in effect.payload
-            assert effect.kind is not EffectKind.EMIT_ERROR or effect.payload.get("code") != _NATIVE_ERROR
+    for state in (_active_state(suppress_tools=False), _active_state(suppress_tools=True, zero_canon=True)):
+        _, effects = fsm.transition(state, event)
+        for effect in effects:
+            if isinstance(effect.payload, Mapping):
+                assert "blocked_native_tool" not in effect.payload
+                assert effect.kind is not EffectKind.EMIT_ERROR or effect.payload.get("code") != _NATIVE_ERROR
 
-@pytest.mark.parametrize(
-    ("replay", "max_item_bytes", "mismatch"), ((True, 131072, True), (True, 16, True), (False, 131072, False)),
-    ids=("replay", "overflow", "clean-single-pass"))
-def test_shadow_returns_legacy_calls_and_records_mismatch(replay: bool, max_item_bytes: int, mismatch: bool) -> None:
-    frames = _replay_frames() if replay else (_content("msg_0", _READ), _completed("msg_0"))
+@pytest.mark.parametrize(("frames", "max_item_bytes", "expected_count", "mismatch"), (
+    (_replay_frames(), 131072, 4, True),
+    (_replay_frames(), 16, 4, True),
+    ((_content("msg_0", _READ), _completed("msg_0")), 131072, 1, False),
+    ((_content("msg_0", _INVOKE + "<tool_call>" + _HEAD), _completed("msg_0"),
+      _content("msg_1", _TAIL), _completed("msg_1")), 131072, None, True),
+), ids=("replay", "overflow", "clean-single-pass", "mixed-invoke-split"))
+def test_shadow_returns_legacy_calls_and_records_mismatch(
+    frames: tuple[dict[str, object], ...], max_item_bytes: int, expected_count: int | None, mismatch: bool,
+) -> None:
     legacy_bridge = _bridge(BridgeTurnConfig(mode="legacy"))
     _drive(legacy_bridge, frames)
     legacy_result = legacy_bridge.finalize()
     bridge = _bridge(BridgeTurnConfig(mode="shadow", max_item_bytes=max_item_bytes))
     _drive(bridge, frames)
     result = bridge.finalize()
-    assert len(result.tool_calls) == (4 if replay else 1)
+    if expected_count is not None:
+        assert len(result.tool_calls) == expected_count and result.text == ""
+    else:
+        assert len(result.tool_calls) >= 1
     assert tuple((c.function.name, c.function.arguments) for c in result.tool_calls) == tuple(
         (c.function.name, c.function.arguments) for c in legacy_result.tool_calls
     )
-    assert result.text == legacy_result.text == ""
+    assert result.text == legacy_result.text
     snapshot = bridge.last_snapshot()
     assert snapshot is not None and snapshot.shadow_mismatch is mismatch
-    assert legacy_bridge.last_snapshot() is None
-    assert bridge.finalize() is result
+    assert legacy_bridge.last_snapshot() is None and bridge.finalize() is result
 
 @pytest.mark.parametrize(("emulate_tools", "text"), ((True, "hello"), (False, _READ)), ids=("text-only", "toolless"))
 def test_text_only_finalize_is_idempotent_and_publishes_snapshot(emulate_tools: bool, text: str) -> None:
     bridge = _bridge(BridgeTurnConfig(mode="active"), emulate_tools=emulate_tools)
-    if emulate_tools:
-        _drive(bridge, (_content("msg_0", text), _completed("msg_0")))
-    else:
-        bridge.on_sse_event("content", text)
+    _drive(bridge, (_content("msg_0", text), _completed("msg_0")))
     result = bridge.finalize()
     assert result.text == text and result.tool_calls == ()
-    assert bridge.finalize() is result
-    assert not emulate_tools or bridge.last_snapshot() is not None
+    assert bridge.finalize() is result and (not emulate_tools or bridge.last_snapshot() is not None)
 
 def test_execute_stdio_turn_binds_bridge_for_implicit_stream(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BRIDGE_TURN_LEDGER_MODE", "active")
@@ -202,10 +206,8 @@ def test_execute_stdio_turn_binds_bridge_for_implicit_stream(monkeypatch: pytest
         lambda *_a: {"model": "m", "prompt": "p", "turn_context": {}},
     )
     chunks = tuple(_codex_chunks(_replay_frames()))
-
     def execute_chat(*_args: object, **_kwargs: object):
         return stream_assembled_deltas(chunks)
-
     cfg = SimpleNamespace(max_turn_output_bytes=1048576)
     adapter = SimpleNamespace(id="codex", _config=cfg, _driver=None, _runtime=None, execute_chat=execute_chat)
     ctx = cast("TurnContext", cast("object", SimpleNamespace(
@@ -258,7 +260,6 @@ def test_codex_suppression_features_and_legacy_rollback(monkeypatch: pytest.Monk
 def test_marginal_core_memory_and_worst_case_cpu() -> None:
     frames = (("msg_pad", "p" * 98_304, True), *(("msg_work", f"delta-{i:02d} ", i == 66) for i in range(67)),
               ("msg_call", _READ, True), ("msg_end", "done", True))
-
     def profile_turn() -> tuple[ItemXmlFramer, ToolPassLedger]:
         framer, ledger = ItemXmlFramer(max_item_bytes=131072), ToolPassLedger()
         ledger.start(1)
@@ -270,13 +271,11 @@ def test_marginal_core_memory_and_worst_case_cpu() -> None:
             if close_after:
                 framer.close_item(item_id)
         return framer, ledger
-
     def batch_ns(turns: int) -> int:
         start = time.perf_counter_ns()
         for _ in range(turns):
             profile_turn()
         return time.perf_counter_ns() - start
-
     samples = 760
     gc.collect()
     tracemalloc.start()

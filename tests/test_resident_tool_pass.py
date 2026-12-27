@@ -17,22 +17,18 @@ from core.stdio_resident.tool_pass import (
     make_turn_call_id,
 )
 
-
 def _make_call(name: str, arg_value: str, item_id: str = "item-1") -> ParsedToolCall:
     return ParsedToolCall(name=name, arguments_json=f'{{"v": "{arg_value}"}}', item_id=item_id)
-
 
 def _ledger_collection_size(ledger: ToolPassLedger, attr: str) -> int:
     collection: object = getattr(ledger, attr)
     assert isinstance(collection, Sized)
     return len(collection)
 
-
 def _build_framed_payload(target_bytes: int) -> str:
     prefix = '<tool_call><name>write_file</name><arguments>{"data":"'
     suffix = '"}</arguments></tool_call>'
     return prefix + "x" * (target_bytes - len(prefix) - len(suffix)) + suffix
-
 
 def _measure_feed_time(payload: str, chunk_size: int = 256) -> float:
     framer = ItemXmlFramer(max_item_bytes=len(payload) + 1024)
@@ -44,7 +40,6 @@ def _measure_feed_time(payload: str, chunk_size: int = 256) -> float:
     framer.close_item("perf-item")
     assert parsed_count == 1
     return elapsed
-
 
 def test_config_from_env_and_mode_pinning(monkeypatch: pytest.MonkeyPatch) -> None:
     defaults = BridgeTurnConfig.from_env({})
@@ -74,7 +69,6 @@ def test_config_from_env_and_mode_pinning(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("BRIDGE_TURN_LEDGER_MODE", "legacy")
     assert ledger.commit_snapshot("pin").mode == "shadow"
 
-
 def test_matrix_preserves_legitimate_calls() -> None:
     call_a = _make_call("read", "a", "item-1")
     call_a2 = _make_call("read", "a", "item-2")
@@ -103,11 +97,8 @@ def test_matrix_preserves_legitimate_calls() -> None:
     assert snap.calls[0].id == make_turn_call_id("native:1", 0)
     assert snap.openai_tool_calls()[0]["type"] == "function"
 
-
 def test_suppressed_pass_boundary_reconciles() -> None:
-    a = _make_call("read", "a")
-    b = _make_call("edit", "b")
-    c = _make_call("test", "c")
+    a, b, c = _make_call("read", "a"), _make_call("edit", "b"), _make_call("test", "c")
     cases = (
         (((a, b), (a,)), True, ("read", "edit"), 1),
         (((a, b), (a, b)), True, ("read", "edit"), 2),
@@ -134,7 +125,6 @@ def test_suppressed_pass_boundary_reconciles() -> None:
         assert tuple(call.name for call in snap.calls) == expected_names
         assert ledger.reconciled_drop_count == expected_drops
 
-
 def test_split_xml_isolated_across_items() -> None:
     framer = ItemXmlFramer(max_item_bytes=128)
     assert framer.feed("item-1", "<tool") == []
@@ -158,18 +148,24 @@ def test_split_xml_isolated_across_items() -> None:
         framer.feed("oversized", "x" * 129)
     assert exc_info.value.code == "E_BUDGET"
 
-
-@pytest.mark.parametrize("body", (
-    '<name>read_file</name><arguments>{"path":"a.py"}</arguments>',
-    '{"name":"read_file","arguments":{"path":"a.py"}}',
-    'junk <tool_call>{"name":"read_file","arguments":{"path":"a.py"}}',
-), ids=("xml", "json", "nested-open-tag"))
-def test_literal_tool_call_tags_accept_xml_and_json(body: str) -> None:
+@pytest.mark.parametrize(("body", "expected"), (
+    ('<name>read_file</name><arguments>{"path":"a.py"}</arguments>',
+     ParsedToolCall(name="read_file", arguments_json='{"path": "a.py"}', item_id="item-1")),
+    ('{"name":"read_file","arguments":{"path":"a.py"}}',
+     ParsedToolCall(name="read_file", arguments_json='{"path": "a.py"}', item_id="item-1")),
+    ('junk <tool_call>{"name":"read_file","arguments":{"path":"a.py"}}',
+     ParsedToolCall(name="read_file", arguments_json='{"path": "a.py"}', item_id="item-1")),
+    ('{"name":"terminal","arguments":{"cmd":"echo <tool_call>"}}',
+     ParsedToolCall(name="terminal", arguments_json='{"cmd": "echo <tool_call>"}', item_id="item-1")),
+), ids=("xml", "json", "nested-open-tag", "tag-in-json-string"))
+def test_literal_tool_call_tags_accept_xml_and_json(body: str, expected: ParsedToolCall) -> None:
     framer = ItemXmlFramer(max_item_bytes=128)
-    assert framer.feed("item-1", f"<tool_call>{body}</tool_call>") == [
-        ParsedToolCall(name="read_file", arguments_json='{"path": "a.py"}', item_id="item-1"),
-    ]
+    assert framer.feed("item-1", f"<tool_call>{body}</tool_call>") == [expected]
 
+def test_malformed_tool_call_sets_saw_open_tag() -> None:
+    framer = ItemXmlFramer(max_item_bytes=128)
+    assert framer.feed("bad-item", "<tool_call>bad</tool_call>") == []
+    assert framer.saw_open_tag is True
 
 def test_framer_releases_open_item_budget_on_close() -> None:
     framer = ItemXmlFramer(max_item_bytes=128, max_open_items=2)
@@ -183,7 +179,6 @@ def test_framer_releases_open_item_budget_on_close() -> None:
     assert framer.feed("item-3", "<tool_ca") == []
     assert framer.active_item_count() == 2
 
-
 def test_empty_suppressed_boundaries_do_not_accumulate() -> None:
     ledger = ToolPassLedger()
     ledger.start(1)
@@ -193,7 +188,6 @@ def test_empty_suppressed_boundaries_do_not_accumulate() -> None:
         ledger.mark_pass_boundary(suppressed=True)
     assert _ledger_collection_size(ledger, "_passes") <= 2
     assert [call.name for call in ledger.commit_snapshot("empty-boundaries").calls] == ["read"]
-
 
 def test_inactive_calls_are_stale_without_recording_their_event_keys() -> None:
     ledger = ToolPassLedger()
@@ -210,7 +204,6 @@ def test_inactive_calls_are_stale_without_recording_their_event_keys() -> None:
     assert ledger.stale_drop_count == stale_after_cancel + 1
     assert _ledger_collection_size(ledger, "_seen_events") == seen_after_cancel
 
-
 def test_fsm_invariants_and_replay_conflicts() -> None:
     ledger = ToolPassLedger(BridgeTurnConfig(max_ledger_entries=2))
     assert ledger.start(1) == "SEND_START"
@@ -226,8 +219,7 @@ def test_fsm_invariants_and_replay_conflicts() -> None:
     assert ledger.send_cancel_count == 1
     assert ledger.start(1) == "STALE_DROP"
     assert ledger.start(2) == "SEND_START"
-    call_a = _make_call("read", "a")
-    call_b = _make_call("edit", "b")
+    call_a, call_b = _make_call("read", "a"), _make_call("edit", "b")
     assert ledger.record_call(1, "item-1", 1, call_a) is False
     assert ledger.record_call(2, "item-1", 1, call_a) is True
     assert ledger.record_call(2, "item-1", 1, call_a) is False
@@ -245,7 +237,6 @@ def test_fsm_invariants_and_replay_conflicts() -> None:
     assert ledger.terminal_publications == 1
     assert ledger.record_call(2, "item-1", 4, call_a) is False
 
-
 def test_usage_ordering_ignores_stale_zero_and_lower_seq() -> None:
     ledger = ToolPassLedger()
     ledger.start(1)
@@ -261,10 +252,8 @@ def test_usage_ordering_ignores_stale_zero_and_lower_seq() -> None:
     assert snapshot.usage == {"prompt_tokens": 20, "completion_tokens": 12}
     assert ledger.record_usage(2, 8, {"prompt_tokens": 99, "completion_tokens": 99}) is False
 
-
 def test_framer_cursor_linear_scaling_and_marginal_memory() -> None:
-    payload_1x = _build_framed_payload(98_304)
-    payload_2x = _build_framed_payload(196_608)
+    payload_1x, payload_2x = _build_framed_payload(98_304), _build_framed_payload(196_608)
     _measure_feed_time(payload_1x)
     _measure_feed_time(payload_2x)
     ratios = sorted(_measure_feed_time(payload_2x) / _measure_feed_time(payload_1x) for _ in range(7))
@@ -276,10 +265,7 @@ def test_framer_cursor_linear_scaling_and_marginal_memory() -> None:
         ledger.start(1)
         for idx in range(20):
             item_id = f"item-{idx}"
-            raw = (
-                f"<tool_call><name>op_{idx}</name>"
-                f'<arguments>{{"idx": {idx}, "ok": true}}</arguments></tool_call>'
-            )
+            raw = f'<tool_call><name>op_{idx}</name><arguments>{{"idx": {idx}, "ok": true}}</arguments></tool_call>'
             for call in framer.feed(item_id, raw):
                 assert ledger.record_call(1, item_id, idx + 1, call) is True
             framer.close_item(item_id)
