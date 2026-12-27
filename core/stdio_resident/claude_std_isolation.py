@@ -8,8 +8,22 @@ from typing import Any
 
 from core.subbridge_zero_canon import is_zero_canon_profile
 from core.stdio_resident import codex_std_home as home
+from core.stdio_resident.claude_rewriter_proxy import ClaudeProxyPolicyError
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _isolated_user_settings(argv: list[str], explicit_settings: bool) -> None:
+    try:
+        path = None if explicit_settings else home.ensure_claude_std_filtered_settings_file()
+    except ClaudeProxyPolicyError:
+        raise
+    except (OSError, ValueError):
+        _LOGGER.warning("Claude Standard settings isolation skipped: unsafe host settings")
+        return
+    argv.extend(("--setting-sources", ""))
+    if path is not None:
+        argv.extend(("--settings", path))
 
 
 def _user_settings(argv: list[str], norm: Mapping[str, Any],
@@ -18,18 +32,16 @@ def _user_settings(argv: list[str], norm: Mapping[str, Any],
                or norm.get("disable_user_settings") is True)
     explicit = (has_flag(argv, "--setting-sources")
                 or norm.get("setting_sources") is not None)
-    if not enabled or explicit:
+    if explicit:
         return
     explicit_settings = (has_flag(argv, "--settings")
                          or norm.get("settings") is not None)
-    try:
-        path = None if explicit_settings else home.ensure_claude_std_filtered_settings_file()
-    except (OSError, ValueError):
-        _LOGGER.warning("Claude Standard settings isolation skipped: unsafe host settings")
-        return
-    argv.extend(("--setting-sources", ""))
-    if path is not None:
-        argv.extend(("--settings", path))
+    if enabled:
+        _isolated_user_settings(argv, explicit_settings)
+    elif not explicit_settings:
+        overlay = home.ensure_claude_std_proxy_overlay_file()
+        if overlay is not None:
+            argv.extend(("--settings", overlay))
 
 
 def apply_claude_std_isolation(argv: list[str], options: Mapping[str, Any],
