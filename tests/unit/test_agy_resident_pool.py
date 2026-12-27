@@ -291,3 +291,47 @@ def test_clm06_atomic_host_memory_reservation(tmp_path: Path, monkeypatch: pytes
     monkeypatch.setattr(fp, "_owns_slot", flip_owns)
     fenced = fp.execute_if_eligible(_ctx("fenced"), late_sink)
     assert fenced is not None and fenced.state == "error" and delivered == []
+
+
+def test_create_slot_passes_safety_cap_as_print_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+    from typing import NoReturn
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(AgyStreamJsonDriver, "build_env", lambda self, e, turn_sandbox=None: dict(e))
+    captured: list[list[str]] = []
+
+    def transport_factory(argv: list[str], _env: Mapping[str, str], _cwd: str | None) -> NoReturn:
+        captured.append(list(argv))
+        # Аргументы уже сохранены, запускать процесс для этой проверки не нужно.
+        raise OSError("worker launch intercepted")
+
+    for index, (cap, expected) in enumerate(
+        ((None, "3600s"), (1200.0, "1200s"), (0.0, "3600s"), (float("inf"), "3600s")),
+        start=1,
+    ):
+        subagent_id = f"coder-{index}"
+        case_dir = tmp_path / subagent_id
+        case_dir.mkdir()
+        ctx = _ctx(sub_id=subagent_id)
+        if cap is not None:
+            ctx = replace(ctx, safety_cap_s=cap)
+        home_store = Mock(spec=ResidentHomeStore)
+        home_store.prepare_slot_home.return_value = case_dir
+        pool = ResidentAgyPool(
+            "agy",
+            home_store,
+            deps=PoolDeps(
+                transport_factory=transport_factory,
+                free_mem_fn=lambda: 100,
+                total_mem_fn=lambda: 65536,
+                source_home=case_dir,
+            ),
+        )
+        assert pool.execute_if_eligible(ctx, None) is None
+        assert len(captured) == 1, subagent_id
+        argv = captured.pop()
+        assert argv.count("--print-timeout") == 1, subagent_id
+        assert argv[argv.index("--print-timeout") + 1] == expected, subagent_id
