@@ -45,16 +45,11 @@ def tool_call_to_dict(call: ToolCall | Mapping[str, object]) -> dict[str, object
         raw_args = fn.get("arguments")
         if raw_args is None and "arguments" in call:
             raw_args = call.get("arguments")
-        args = raw_args if isinstance(raw_args, str) else json.dumps(
-            {} if raw_args is None else raw_args, ensure_ascii=False
-        )
+        args = raw_args if isinstance(raw_args, str) else json.dumps({} if raw_args is None else raw_args, ensure_ascii=False)
     return {"id": call_id, "type": "function", "function": {"name": name, "arguments": args}}
 
 
-def build_committed_assistant_item(
-    text: str,
-    tool_calls: Sequence[ToolCall | Mapping[str, object]] | None = None,
-) -> TranscriptItem | None:
+def build_committed_assistant_item(text: str, tool_calls: Sequence[ToolCall | Mapping[str, object]] | None = None) -> TranscriptItem | None:
     """Build a TranscriptItem representing the final committed assistant turn."""
     return build_assistant_transcript_item(text, [tool_call_to_dict(call) for call in (tool_calls or ())])
 
@@ -78,32 +73,17 @@ class TurnOutcomeSnapshot:
 class LiveToolStreamBridge:
     """Single owner of live tool/text stream normalization and final turn outcome."""
 
-    def __init__(
-        self,
-        *,
-        emulate_tools: bool,
-        sse_writer: Callable[[str, str], object] | None,
-        tool_schemas: Mapping[str, object] | None = None,
-        tool_choice: object = None,
-        turn_seed: str | None = None,
-        config: BridgeTurnConfig | None = None,
-    ) -> None:
+    def __init__(self, *, emulate_tools: bool, sse_writer: Callable[[str, str], object] | None, tool_schemas: Mapping[str, object] | None = None,
+                 tool_choice: object = None, turn_seed: str | None = None, config: BridgeTurnConfig | None = None) -> None:
         self._init_state(sse_writer=sse_writer, tool_schemas=tool_schemas, turn_seed=turn_seed, config=config)
         if emulate_tools:
             policy = PostCallPolicy(json_repair_enabled=read_tool_json_repair_enabled_ssot())
             self._init_normalizer(tool_schemas=tool_schemas, tool_choice=tool_choice, post_call_policy=policy)
 
     @classmethod
-    def from_policy(
-        cls,
-        *,
-        emulate_tools: bool,
-        sse_writer: Callable[[str, str], object] | None,
-        post_call_policy: PostCallPolicy,
-        tool_schemas: Mapping[str, object] | None = None,
-        tool_choice: object = None,
-        config: BridgeTurnConfig | None = None,
-    ) -> LiveToolStreamBridge:
+    def from_policy(cls, *, emulate_tools: bool, sse_writer: Callable[[str, str], object] | None,
+                    post_call_policy: PostCallPolicy, tool_schemas: Mapping[str, object] | None = None,
+                    tool_choice: object = None, config: BridgeTurnConfig | None = None) -> LiveToolStreamBridge:
         """Build a bridge with an explicit policy snapshot without reading hub SSOT."""
         bridge = cls.__new__(cls)
         bridge._init_state(sse_writer=sse_writer, tool_schemas=tool_schemas, turn_seed=None, config=config)
@@ -111,14 +91,8 @@ class LiveToolStreamBridge:
             bridge._init_normalizer(tool_schemas=tool_schemas, tool_choice=tool_choice, post_call_policy=post_call_policy)
         return bridge
 
-    def _init_state(
-        self,
-        *,
-        sse_writer: Callable[[str, str], object] | None,
-        tool_schemas: Mapping[str, object] | None,
-        turn_seed: str | None,
-        config: BridgeTurnConfig | None = None,
-    ) -> None:
+    def _init_state(self, *, sse_writer: Callable[[str, str], object] | None, tool_schemas: Mapping[str, object] | None,
+                    turn_seed: str | None, config: BridgeTurnConfig | None = None) -> None:
         cfg = config if config is not None else pin_turn_ledger_config()
         self._turn_config: BridgeTurnConfig = cfg
         self._snapshot: TurnOutcomeSnapshot | None = None
@@ -129,19 +103,14 @@ class LiveToolStreamBridge:
         self._current_item_id: str = ""
         self._item_seq: dict[str, int] = {}
         self._items_seen: set[str] = set()
-        self._saw_item_close: bool = False
-        self._saw_invoke_tag: bool = False
-        self._saw_tool_call_tag: bool = False
-        if cfg.mode in {"shadow", "active"}:
-            self._framer: ItemXmlFramer | None = ItemXmlFramer(
-                max_item_bytes=cfg.max_item_bytes,
-                max_open_items=cfg.max_open_items,
-            )
-            self._pass_ledger: ToolPassLedger | None = ToolPassLedger(cfg)
+        self._saw_item_close = self._saw_invoke_tag = self._saw_tool_call_tag = False
+        ledger_on = cfg.mode in {"shadow", "active"}
+        self._framer: ItemXmlFramer | None = (
+            ItemXmlFramer(max_item_bytes=cfg.max_item_bytes, max_open_items=cfg.max_open_items) if ledger_on else None
+        )
+        self._pass_ledger: ToolPassLedger | None = ToolPassLedger(cfg) if ledger_on else None
+        if self._pass_ledger is not None:
             self._pass_ledger.start(1)
-        else:
-            self._framer = None
-            self._pass_ledger = None
         self._turn_seed = turn_seed or secrets.token_hex(16)
         self._emitted_content: list[str] = []
         self._emitted_reasoning: list[str] = []
@@ -149,25 +118,12 @@ class LiveToolStreamBridge:
         self._tool_schemas = dict(tool_schemas) if tool_schemas else None
         self._normalizer: StreamNormalizer | None = None
 
-    def _init_normalizer(
-        self,
-        *,
-        tool_schemas: Mapping[str, object] | None,
-        tool_choice: object,
-        post_call_policy: PostCallPolicy,
-    ) -> None:
+    def _init_normalizer(self, *, tool_schemas: Mapping[str, object] | None, tool_choice: object, post_call_policy: PostCallPolicy) -> None:
         mode = resolve_tool_mode(tool_schemas or {"_": {}}, tool_choice)
         if mode is ToolMode.OFF:
             mode = ToolMode.EMULATE
-        self._normalizer = StreamNormalizer.for_mode(
-            NormalizerModeSpec(mode),
-            sinks=NormalizerSinks(
-                on_content=lambda text: self._emit("content", text),
-                on_reasoning=lambda text: self._emit("reasoning", text),
-            ),
-            strict_live=True,
-            tool_schemas=self._tool_schemas,
-        )
+        sinks = NormalizerSinks(on_content=lambda text: self._emit("content", text), on_reasoning=lambda text: self._emit("reasoning", text))
+        self._normalizer = StreamNormalizer.for_mode(NormalizerModeSpec(mode), sinks=sinks, strict_live=True, tool_schemas=self._tool_schemas)
         self._normalizer.configure_invoke_envelopes(live_invoke_normalization_enabled())
         self._normalizer.configure_post_call_policy(post_call_policy)
 
@@ -206,8 +162,7 @@ class LiveToolStreamBridge:
     def _emit(self, kind: str, text: str) -> None:
         if not text:
             return
-        buffer = self._emitted_content if kind == "content" else self._emitted_reasoning
-        buffer.append(text)
+        (self._emitted_content if kind == "content" else self._emitted_reasoning).append(text)
         if self._writer is not None and self._writer(kind, text) is False:
             raise_client_disconnected("client_disconnected: sse_writer returned False")
 
@@ -215,17 +170,14 @@ class LiveToolStreamBridge:
         if not chunk or kind not in {"content", "reasoning"}:
             return True
         if kind == "content":
-            if "<invoke" in chunk:
-                self._saw_invoke_tag = True
-            if "<tool_call" in chunk:
-                self._saw_tool_call_tag = True
+            self._saw_invoke_tag = self._saw_invoke_tag or "<invoke" in chunk
+            self._saw_tool_call_tag = self._saw_tool_call_tag or "<tool_call" in chunk
             eff_id = item_id or self._current_item_id or "_default"
             if eff_id != "_default":
                 self._items_seen.add(eff_id)
             if self._framer is not None and self._pass_ledger is not None:
                 for parsed in self._framer.feed(eff_id, chunk):
-                    seq = self._item_seq.get(eff_id, 0) + 1
-                    self._item_seq[eff_id] = seq
+                    seq = self._item_seq[eff_id] = self._item_seq.get(eff_id, 0) + 1
                     self._pass_ledger.record_call(1, eff_id, seq, parsed)
         if self._normalizer is None:
             self._emit(kind, chunk)
@@ -261,18 +213,11 @@ class LiveToolStreamBridge:
             name = str(fn["name"])
             if not name.strip():
                 continue
-            entry = ToolCall(
-                index=raw_idx,
-                id=mint_turn_call_id(self._turn_seed, raw_idx),
-                function=ToolFunction(name=name, arguments=str(fn["arguments"])),
-            )
-            sanitized = (
-                cast(list[ToolCall], sanitize_tool_call(entry, self._tool_schemas))
-                if self._tool_schemas else [entry]
-            )
+            entry = ToolCall(index=raw_idx, id=mint_turn_call_id(self._turn_seed, raw_idx),
+                             function=ToolFunction(name=name, arguments=str(fn["arguments"])))
+            sanitized = cast(list[ToolCall], sanitize_tool_call(entry, self._tool_schemas)) if self._tool_schemas else [entry]
             for item in sanitized:
-                out_idx = len(final_calls)
-                call_id = item.id
+                out_idx, call_id = len(final_calls), item.id
                 if is_active or not call_id.startswith("call_") or call_id in seen_ids:
                     call_id = mint_turn_call_id(self._turn_seed, out_idx)
                 seen_ids.add(call_id)
@@ -284,11 +229,7 @@ class LiveToolStreamBridge:
             snap = self._pass_ledger.commit_snapshot(self._turn_seed)
             if snap.calls:
                 return self._normalize_raw_calls([c.to_openai_dict() for c in snap.calls])
-            if (
-                (self._saw_item_close or len(self._items_seen) > 1)
-                and self._saw_tool_call_tag
-                and not self._saw_invoke_tag
-            ):
+            if (self._saw_item_close or len(self._items_seen) > 1) and self._saw_tool_call_tag and not self._saw_invoke_tag:
                 return []
         if self._normalizer is not None:
             return self._normalize_raw_calls(cast(Sequence[Mapping[str, object]], self._normalizer.tool_calls))
@@ -298,9 +239,7 @@ class LiveToolStreamBridge:
         if self._pass_ledger is None:
             return False
         shadow_snap = self._pass_ledger.commit_snapshot(self._turn_seed)
-        if not shadow_snap.calls and not final_calls:
-            return False
-        if self._saw_invoke_tag and not shadow_snap.calls:
+        if (not shadow_snap.calls and not final_calls) or (self._saw_invoke_tag and not shadow_snap.calls):
             return False
         shadow_pairs = [(c.name, c.arguments) for c in shadow_snap.calls]
         final_pairs = [(c.function.name, c.function.arguments) for c in final_calls]
@@ -309,19 +248,11 @@ class LiveToolStreamBridge:
             return True
         return False
 
-    def finalize(
-        self,
-        *,
-        raw_text: str = "",
-        raw_reasoning: str = "",
-        usage: TurnUsage | None = None,
-        structural_calls: Sequence[Mapping[str, object]] | None = None,
-        total_credits: float | None = None,
-    ) -> TurnResult:
+    def finalize(self, *, raw_text: str = "", raw_reasoning: str = "", usage: TurnUsage | None = None,
+                 structural_calls: Sequence[Mapping[str, object]] | None = None, total_credits: float | None = None) -> TurnResult:
         if self._finalized_result is not None:
             return self._finalized_result
-        is_active = self._turn_config.mode == "active"
-        is_shadow = self._turn_config.mode == "shadow"
+        is_active, is_shadow = self._turn_config.mode == "active", self._turn_config.mode == "shadow"
         if structural_calls:
             if is_active:
                 self._structural_calls.clear()  # The final structural view supersedes live deltas.
@@ -334,19 +265,15 @@ class LiveToolStreamBridge:
         final_reasoning = "".join(self._emitted_reasoning) or raw_reasoning
         content = "".join(self._emitted_content)
         final_text = (content if is_active else "") if final_calls else (content or raw_text)
-        events: list[TurnEvent] = []
-        if final_reasoning:
-            events.append(TurnEvent("reasoning", final_reasoning))
+        events: list[TurnEvent] = [TurnEvent("reasoning", final_reasoning)] if final_reasoning else []
         if final_text:
             events.append(TurnEvent("content", final_text))
         events.extend(TurnEvent("tool_call", call) for call in final_calls)
         if is_active:
-            if usage is not None:
-                self._usage = usage
+            self._usage = usage if usage is not None else self._usage
             usage = self._usage
         extra: dict[str, object] = {} if total_credits is None else {"total_credits": total_credits}
-        base = make_turn_result(final_text, final_reasoning, usage, **extra)
-        result = replace(base, tool_calls=tuple(final_calls), events=tuple(events))
+        result = replace(make_turn_result(final_text, final_reasoning, usage, **extra), tool_calls=tuple(final_calls), events=tuple(events))
         if is_active or is_shadow:
             item = build_committed_assistant_item(result.text, result.tool_calls)
             self._snapshot = TurnOutcomeSnapshot(result, item, usage, tuple(self._pass_boundaries), shadow_mismatch=shadow_mismatch)
