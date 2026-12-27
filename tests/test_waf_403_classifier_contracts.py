@@ -195,3 +195,55 @@ def test_f007_real_attempt_lease_close_reports_classified_outcomes() -> None:
         attempt.record_status(403, content_type=ct, body=body)
         attempt.close()
         assert reported[-1] == exp
+
+
+def test_rw003_override_capped_at_max_error_body_bytes_and_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(clf.MAX_ERROR_BODY_ENV, raising=False)
+    assert clf.max_error_body_bytes() == clf.MAX_ERROR_BODY_BYTES
+    for raw, expected in (
+        ("not-an-int", clf.MAX_ERROR_BODY_BYTES),
+        ("-10", clf.MAX_ERROR_BODY_BYTES),
+        ("0", clf.MAX_ERROR_BODY_BYTES),
+        ("1", 1),
+        ("32", 32),
+        (str(clf.MAX_ERROR_BODY_BYTES), clf.MAX_ERROR_BODY_BYTES),
+        (str(clf.MAX_ERROR_BODY_BYTES + 1), clf.MAX_ERROR_BODY_BYTES),
+        ("1048576", clf.MAX_ERROR_BODY_BYTES),
+    ):
+        monkeypatch.setenv(clf.MAX_ERROR_BODY_ENV, raw)
+        assert clf.max_error_body_bytes() == expected, raw
+
+
+def test_rw003_excessive_override_bounded_on_both_capture_paths_and_scan_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(clf.MAX_ERROR_BODY_ENV, "1048576")
+    cap, marker = clf.MAX_ERROR_BODY_BYTES, b"error code: 1010"
+    at_cap = b"a" * (cap - len(marker)) + marker
+    past_cap = b"a" * (cap + 1 - len(marker)) + marker
+    assert len(at_cap) == cap and len(past_cap) == cap + 1
+    assert _run_runtime_outcome("application/octet-stream", at_cap) == WAF_403
+    assert _run_exception_outcome("application/octet-stream", at_cap) == WAF_403
+    assert _run_runtime_outcome("application/octet-stream", past_cap) == ACCOUNT_403
+    assert _run_exception_outcome("application/octet-stream", past_cap) == ACCOUNT_403
+    exc_meta = clf.extract_exception_http_meta(PassthroughRouteRefusal(403, (), b"x" * (cap * 8)))
+    assert exc_meta[3] is not None and len(exc_meta[3]) == cap
+    rt_stub = SimpleNamespace(
+        response=_CustomResp("text/plain"), error_content_type="text/plain", error_body=b"x" * (cap * 8)
+    )
+    rt_meta = clf.extract_runtime_http_meta(rt_stub)
+    assert rt_meta[3] is not None and len(rt_meta[3]) == cap
+    assert clf.capture_error_body(b"x" * (cap * 8)) == b"x" * cap
+    seen_lens: list[int] = []
+    orig_scan = clf._json_status
+
+    def _spy_scan(text: str) -> str:
+        seen_lens.append(len(text))
+        return orig_scan(text)
+
+    monkeypatch.setattr(clf, "_json_status", _spy_scan)
+    huge_payload = b"[" * (cap * 16) + b"error code: 1010"
+    assert clf.classify_http_403("text/plain", huge_payload) == ACCOUNT_403
+    assert seen_lens == [cap]

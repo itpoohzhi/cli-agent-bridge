@@ -38,7 +38,7 @@ _JSON_NUM_PARTIAL_RE: Final[re.Pattern[str]] = re.compile(
 
 
 def max_error_body_bytes() -> int:
-    """Единый настраиваемый лимит захвата/классификации тела ошибки (default 4096 B)."""
+    """Единый лимит захвата/анализа тела ошибки (<= MAX_ERROR_BODY_BYTES = 4096 B)."""
     raw = os.environ.get(MAX_ERROR_BODY_ENV)
     if raw is None:
         return MAX_ERROR_BODY_BYTES
@@ -46,7 +46,7 @@ def max_error_body_bytes() -> int:
         value = int(raw.strip())
     except ValueError:
         return MAX_ERROR_BODY_BYTES
-    return value if value > 0 else MAX_ERROR_BODY_BYTES
+    return value if 0 < value <= MAX_ERROR_BODY_BYTES else MAX_ERROR_BODY_BYTES
 
 
 def capture_error_body(raw: object) -> bytes | None:
