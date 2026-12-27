@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import json
@@ -13,7 +13,11 @@ from threading import Condition, Lock, RLock
 import time
 from typing import Protocol
 
-from adapters.agy_join_resilience import ReapableReader, handoff_late_readers
+from adapters.agy_join_resilience import (
+    DEFAULT_QUARANTINE_REGISTRY,
+    ReapableReader,
+    handoff_late_readers,
+)
 from adapters.agy_late_reaper import DEFAULT_LATE_REAPER
 from core.agy_resident_home import PoolPolicy, ResidentAffinityKey, ResidentHomeError, ResidentHomeStore, SlotEvent, SlotState, transition_slot
 from core.backend_adapter import TurnContext
@@ -85,6 +89,20 @@ def _cleanup_once(target: ReapTarget) -> Callable[[], None]:
     return _deferred_cleanup
 
 
+class _LateReapAdapter:
+    def __init__(self, reader: ReapableReader, wait_s: float, max_watchers: int) -> None:
+        self._reader = reader
+        self._wait_s = wait_s
+        self._max_watchers = max_watchers
+
+    def reap(self) -> None:
+        _ = DEFAULT_QUARANTINE_REGISTRY.reap_bounded(
+            self._reader,
+            wait_s=self._wait_s,
+            max_watchers=self._max_watchers,
+        )
+
+
 def reap_slot(target: ReapTarget, *, ownership_ok: bool = True, max_watchers: int | None = None) -> TeardownProof:
     if not ownership_ok:
         return TeardownProof(False, False, False, False)
@@ -110,7 +128,15 @@ def reap_slot(target: ReapTarget, *, ownership_ok: bool = True, max_watchers: in
             return TeardownProof(True, True, True, True)
         mw = DEFAULT_LATE_REAPER._max_pending if max_watchers is None else max_watchers
         _deferred_cleanup = _cleanup_once(target)
-        handoff_late_readers(unfinalized, _deferred_cleanup, submit=DEFAULT_LATE_REAPER.submit, max_watchers=mw)
+        wait_s = max(0.05, min(0.5, target.reap_timeout_s))
+
+        def _submit(readers: Sequence[ReapableReader], cb: Callable[[], None]) -> bool:
+            wrapped = tuple(_LateReapAdapter(r, wait_s, mw) for r in readers)
+            return DEFAULT_LATE_REAPER.submit(wrapped, cb)
+
+        handoff_late_readers(
+            unfinalized, _deferred_cleanup, submit=_submit, max_watchers=mw
+        )
         return TeardownProof(True, True, True, all(r.is_finalized for r in target.readers))
     finally:
         target.emit_lock.release()
