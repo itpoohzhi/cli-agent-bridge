@@ -36,6 +36,7 @@ class OutputBudgetOptions(TypedDict, total=False):
     default_output_cap: int
     compaction_output_default: int
     unknown_bound_output_cap: int
+    sizing_decision: object
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +92,24 @@ def _default(options: OutputBudgetOptions, key: str, env: str) -> int:
     )
 
 
+def _sizing_tokens(raw: object) -> tuple[int | None, int | None]:
+    if raw is None:
+        return None, None
+    mode: object = getattr(raw, "mode", None)
+    if mode not in (None, "enforce"):
+        return None, None
+    decision: object = getattr(raw, "applied", raw) if mode == "enforce" else raw
+    tokens: object = getattr(decision, "tokens", None)
+    if tokens is None:
+        return None, None
+    ctx: object = getattr(tokens, "effective_context_window", None)
+    out: object = getattr(tokens, "max_output_tokens", None)
+    return (
+        None if ctx is None else _number(ctx),
+        None if out is None else _number(out),
+    )
+
+
 def _settings(options: OutputBudgetOptions, payload: Mapping[str, object]) -> _Settings:
     context, bound = options.get("context_window"), options.get("input_upper_bound")
     field = options.get("output_field", "max_tokens")
@@ -102,7 +121,11 @@ def _settings(options: OutputBudgetOptions, payload: Mapping[str, object]) -> _S
         for key in ("disable_injection", "disable_output_budget_injection")
     )
     route = options.get("route_output_cap")
-    context = None if context is None else _number(context)
+    s_ctx, s_out = _sizing_tokens(options.get("sizing_decision"))
+    if s_ctx is not None:
+        context = s_ctx
+    elif context is not None:
+        context = _number(context)
     margin = _default(options, "safety_margin", "BRIDGE_DEFAULT_SAFETY_MARGIN")
     if options.get("safety_margin") is None and "BRIDGE_DEFAULT_SAFETY_MARGIN" not in os.environ:
         margin = (
@@ -110,11 +133,15 @@ def _settings(options: OutputBudgetOptions, payload: Mapping[str, object]) -> _S
             if context is not None
             else DEFAULT_SAFETY_MARGIN
         )
+    if s_out is not None:
+        route_cap = s_out
+    elif route is None:
+        route_cap = _default(options, "default_output_cap", "BRIDGE_DEFAULT_OUTPUT_CAP")
+    else:
+        route_cap = _number(route)
     return _Settings(
         context,
-        _default(options, "default_output_cap", "BRIDGE_DEFAULT_OUTPUT_CAP")
-        if route is None
-        else _number(route),
+        route_cap,
         None if bound is None else _number(bound, minimum=0),
         margin,
         _default(

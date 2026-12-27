@@ -49,6 +49,7 @@ models_overrides:
     default_effort: high
     context_window: 1048576
     max_tokens: 256000
+    output_budget_injection: true
     input: [text, image]
     images:
       cli_registry: explicit_supported

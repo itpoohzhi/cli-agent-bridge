@@ -17,9 +17,9 @@ from core.routing_contract import FleetViolation
 from core.routing_schema import RoutingDocument, validate_model_routing
 
 FLEET_MODEL_KEYS = frozenset({
-    "id", "backend", "name", "efforts", "default_effort", "context_window",
-    "max_tokens", "input", "images", "policy_lines", "upstream_model",
-    "resident", "pool_size", "alias_of", "routing",
+    "id", "backend", "name", "efforts", "default_effort", "context_window", "safe_input_tokens",
+    "max_tokens", "input", "images", "policy_lines", "upstream_model", "effective_context_bp",
+    "resident", "pool_size", "alias_of", "routing", "output_budget_injection",
 })
 EFFORT_LEVELS = ("off", *_RANKED_EFFORT_LEVELS)
 IMAGE_STATUSES = ("unsupported", "unverified", "probe", "confirmed")
