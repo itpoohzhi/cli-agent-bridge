@@ -207,9 +207,15 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
         try:
             stream = PoolTurnStream(ctx, sse_writer, slot.emit_lock, partial(self._owns_slot, slot, epoch))
             lane = self._attach_lane(stream, slot, epoch, warm_floor) if lane_enabled else None
-            if lane is not None and warm_floor is not None and not lane.start_warm():
-                self._retire(slot)
-                return stream.fail("warm_reasoning_arm_failed")
+            if lane is not None and warm_floor is not None:
+                with slot.emit_lock:
+                    owned = self._owns_slot(slot, epoch)
+                    armed = owned and lane.start_warm()
+                if not owned:
+                    return stream.fail("aborted_or_evicted")
+                if not armed:
+                    self._retire(slot)
+                    return stream.fail("warm_reasoning_arm_failed")
             clean_ok = False
             try:
                 idle_s = max(0.05, float(ctx.idle_timeout_s or self._policy.turn_idle_s))

@@ -164,7 +164,6 @@ class PoolLifecycle[_Slot: _SlotProto](ABC):
         self._draining, self._enabled = False, True
         self._deferred_reap: list[_Slot] = []
         self._reap_retry_thread: Thread | None = None
-        self._retry_until = float("inf")
 
     @abstractmethod
     def _finish_teardown(self, slot: _Slot) -> bool:
@@ -179,7 +178,7 @@ class PoolLifecycle[_Slot: _SlotProto](ABC):
             self._start_reap_retry()
 
     def _start_reap_retry(self) -> None:
-        if not self._deferred_reap or time.monotonic() >= self._retry_until:
+        if not self._deferred_reap:
             return
         if self._reap_retry_thread is None or not self._reap_retry_thread.is_alive():
             self._reap_retry_thread = Thread(target=self._run_deferred_reap, daemon=True)
@@ -192,13 +191,9 @@ class PoolLifecycle[_Slot: _SlotProto](ABC):
                     self._reap_retry_thread = None
                     return
                 batch, self._deferred_reap = self._deferred_reap, []
-            for index, slot in enumerate(batch):
+            for slot in batch:
                 with self._lock:
-                    if time.monotonic() >= self._retry_until:
-                        self._deferred_reap.extend(batch[index:])
-                        self._reap_retry_thread = None
-                        return
-                    if slot.reap_released:
+                    if slot.reap_released or not slot.teardown_started:
                         continue
                 self._finish_teardown(slot)
             time.sleep(0.02)
@@ -230,8 +225,8 @@ class PoolLifecycle[_Slot: _SlotProto](ABC):
         for slot in victims:
             self._finish_teardown(slot)
         with self._lock:
-            self._retry_until = time.monotonic() + max(0.05, self._policy.reap_timeout_s)
-            while self._reaping_count > 0 and (rem := self._retry_until - time.monotonic()) > 0.0:
+            deadline = time.monotonic() + max(0.05, self._policy.reap_timeout_s)
+            while self._reaping_count > 0 and (rem := deadline - time.monotonic()) > 0.0:
                 self._start_reap_retry()
                 self._reap_cond.wait(timeout=rem)
 
