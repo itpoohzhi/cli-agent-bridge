@@ -9,7 +9,7 @@ import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Lock
 from typing import Final, cast
@@ -79,6 +79,18 @@ def bind_tool_block_telemetry(
     token = current_tool_block_telemetry.set(context)
     try:
         yield context
+    finally:
+        current_tool_block_telemetry.reset(token)
+
+@contextmanager
+def override_tool_repair_telemetry(repair_enabled: bool | None) -> Iterator[ToolBlockTelemetryContext]:
+    """Временно переопределяет флаг ремонта, не меняя остальные поля контекста."""
+    if repair_enabled is None:
+        yield current_tool_block_telemetry.get()
+        return
+    token = current_tool_block_telemetry.set(replace(current_tool_block_telemetry.get(), repair_enabled=repair_enabled))
+    try:
+        yield current_tool_block_telemetry.get()
     finally:
         current_tool_block_telemetry.reset(token)
 

@@ -264,7 +264,6 @@ def format_malformed_tool_block_log(
     raw_block: str, *, err_pos: int | None = None, window_chars: int = _DEFAULT_WINDOW_CHARS,
     redact_margin_chars: int = _DEFAULT_REDACT_MARGIN_CHARS,
     redact_fn: Callable[[str], str] | None = None,
-    repair_enabled: bool | None = None,
 ) -> str:
     """Редактирует O(1)-окрестность `err_pos` без инъекции sentinel и режет окно."""
     pos = max(0, min(len(raw_block), 0 if err_pos is None else err_pos))
@@ -277,7 +276,7 @@ def format_malformed_tool_block_log(
         else min(len(redacted), len(redact_fn(pre_window[:rel])))
     )
     window = redacted[max(0, center - win) : center + win]
-    suffix = format_malformed_telemetry_suffix(raw_block, err_pos=err_pos, diagnostics=redact_fn is not None, repair_enabled=repair_enabled)
+    suffix = format_malformed_telemetry_suffix(raw_block, err_pos=err_pos, diagnostics=redact_fn is not None)
     return f"malformed tool_call block raw={window} {suffix}"
 
 

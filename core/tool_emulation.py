@@ -910,8 +910,8 @@ def _log_malformed_tool_block(inner: str, window_chars: int, redact_margin_chars
         err_pos = exc.pos + max(0, inner.find(stripped))
     except ValueError:
         pass
-    logger.warning("%s", _tbp.format_malformed_tool_block_log(inner, err_pos=err_pos, window_chars=window_chars, redact_margin_chars=redact_margin_chars, redact_fn=lambda s: _tfr.redact_tool_fragment(s).fragment, repair_enabled=repair_enabled))
-
+    with _tbt.override_tool_repair_telemetry(repair_enabled):
+        logger.warning("%s", _tbp.format_malformed_tool_block_log(inner, err_pos=err_pos, window_chars=window_chars, redact_margin_chars=redact_margin_chars, redact_fn=lambda s: _tfr.redact_tool_fragment(s).fragment))
 
 class ToolCallParser:
     """Поток текстовых дельт -> content и завершённые вызовы инструментов."""
