@@ -285,7 +285,7 @@ def _on_activity(s: ProtocolState, method: str, p: JsonMap) -> TransitionResult:
     """Живые фреймы хода без клиентской дельты продлевают окно активности (AD-001)."""
     if s.phase is not ProtocolPhase.TURN_ACTIVE or s.thread_id is None or s.turn_id is None or p.get("threadId") != s.thread_id or p.get("turnId") not in (None, s.turn_id):
         return s, ()
-    if sg.is_forbidden_native_tool_event(method, p, suppress_tools=s.suppress_tools):
+    if not s.zero_canon and sg.is_forbidden_native_tool_event(method, p, suppress_tools=s.suppress_tools):
         return s, (ProtocolEffect(EffectKind.EMIT_PROGRESS, {"kind": "suppressed_native_tool_blocked", "blocked_method": method, "blocked_native_tool": True, "thread_id": s.thread_id, "turn_id": s.turn_id}),)
     effects: list[ProtocolEffect] = []
     progress: dict[str, object] = {"kind": method, "thread_id": s.thread_id, "turn_id": s.turn_id}
@@ -297,8 +297,8 @@ def _on_activity(s: ProtocolState, method: str, p: JsonMap) -> TransitionResult:
             effects.append(ProtocolEffect(EffectKind.EMIT_DELTA, {"channel": "reasoning", "delta": summary, "item_id": item_id, "thread_id": s.thread_id, "turn_id": s.turn_id}))
     if sg.is_pass_boundary_event(method, saw_delta_in_turn=s.saw_content_delta, suppress_tools=s.suppress_tools):
         progress["pass_boundary"], progress["suppressed_turn"] = True, s.suppress_tools
+        s = replace(s, saw_content_delta=False)
     return s, (*effects, ProtocolEffect(EffectKind.EMIT_PROGRESS, progress))
-
 
 def _on_turn_started(s: ProtocolState, p: JsonMap) -> TransitionResult:
     tid = _extract_id(p, "turn", "turnId")

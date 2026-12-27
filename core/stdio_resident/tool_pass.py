@@ -94,7 +94,7 @@ def _extract_tag(body: str, open_tag: str, close_tag: str, *, from_end: bool = F
     end = (body.rfind if from_end else body.find)(close_tag, content_start)
     return None if end == -1 else body[content_start:end]
 def _parse_tool_call_body(body: str, item_id: str) -> ParsedToolCall | None:
-    body = body.strip()
+    body = body.rsplit(_OPEN_TAG, 1)[-1].strip()
     try:
         if body.startswith("{"):
             obj: object = json.loads(body)
@@ -103,7 +103,6 @@ def _parse_tool_call_body(body: str, item_id: str) -> ParsedToolCall | None:
             fields = cast("dict[str, object]", obj)
             name, raw_args = fields.get("name"), fields.get("arguments")
         else:
-            body = body.rsplit(_OPEN_TAG, 1)[-1]
             name = _extract_tag(body, _NAME_OPEN, _NAME_CLOSE)
             raw_args = _extract_tag(body, _ARGS_OPEN, _ARGS_CLOSE, from_end=True)
         if not isinstance(name, str) or not (clean_name := name.strip()):
@@ -147,13 +146,12 @@ def _advance_inside(state: _ItemStreamState, chunk: str, pos: int, item_id: str,
     if parsed is not None:
         out.append(parsed)
     return close_idx + len(_CLOSE_TAG)
-
 class ItemXmlFramer:
     def __init__(self, max_item_bytes: int = 131072, max_open_items: int = 128) -> None:
         self._max_item_bytes: int = max_item_bytes
         self._max_open_items: int = max_open_items
         self._states: dict[str, _ItemStreamState] = {}
-
+        self.saw_open_tag: bool = False
     def feed(self, item_id: str, delta: str) -> list[ParsedToolCall]:
         if item_id not in self._states and len(self._states) >= self._max_open_items:
             raise ToolPassError("E_BUDGET", f"open items exceeded {self._max_open_items}")
@@ -168,6 +166,8 @@ class ItemXmlFramer:
         out: list[ParsedToolCall] = []
         while pos < len(chunk):
             pos = _advance_inside(state, chunk, pos, item_id, out) if state.in_call else _advance_outside(state, chunk, pos)
+        if state.in_call:
+            self.saw_open_tag = True
         return out
 
     def close_item(self, item_id: str) -> None:
