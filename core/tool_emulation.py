@@ -13,7 +13,7 @@ import uuid
 from dataclasses import dataclass, replace
 from typing import Any, Callable
 from core import (
-    agy_v2_wire as _avw, tool_block_parsing as _tbp, tool_call_envelope as _tce, tool_fragment_redaction as _tfr,
+    agy_v2_wire as _avw, tool_block_parsing as _tbp, tool_block_telemetry as _tbt, tool_call_envelope as _tce, tool_fragment_redaction as _tfr,
     tool_json_repair as _tjr, tool_post_call_policy as _tpcp, tool_post_call_tail as _tpct, tool_stream_buffer as _tsb,
 )
 from core.backend_adapter import ToolCall, ToolFunction, TurnEvent, TurnResult
@@ -902,22 +902,22 @@ def _parse_execute_block(
     return _parse_execute_block_impl(buf, start, tool_schemas=tool_schemas)
 
 
-def _log_malformed_tool_block(inner: str, window_chars: int, redact_margin_chars: int) -> None:
+def _log_malformed_tool_block(inner: str, window_chars: int, redact_margin_chars: int, *, repair_enabled: bool | None = None, inherit_none: bool = True) -> None:
     stripped, err_pos = _strip_code_fence(inner), None
     try:
         _loads_tolerant(stripped)
-    except json.JSONDecodeError as exc:
-        err_pos = exc.pos + max(0, inner.find(stripped))
-    except ValueError:
-        pass
-    logger.warning("%s", _tbp.format_malformed_tool_block_log(inner, err_pos=err_pos, window_chars=window_chars, redact_margin_chars=redact_margin_chars, redact_fn=lambda s: _tfr.redact_tool_fragment(s).fragment))
-
+    except ValueError as exc:
+        err_pos = exc.pos + max(0, inner.find(stripped)) if isinstance(exc, json.JSONDecodeError) else None
+    with _tbt.override_tool_repair_telemetry(repair_enabled, inherit_none=inherit_none):
+        logger.warning("%s", _tbp.format_malformed_tool_block_log(inner, err_pos=err_pos, window_chars=window_chars, redact_margin_chars=redact_margin_chars, redact_fn=lambda s: _tfr.redact_tool_fragment(s).fragment))
 
 class ToolCallParser:
     """Поток текстовых дельт -> content и завершённые вызовы инструментов."""
     _diagnostic_window_chars: int = 120
     _diagnostic_redact_margin_chars: int = 2048
     _json_repair_enabled: bool = False
+    _REPAIR_UNSET = object()
+    _last_repair_used: Any = _REPAIR_UNSET
     _envelope_hoist_enabled: bool = False
     _envelope_conflict_guard_enabled: bool = True
     _suppressed: bool = False
@@ -1226,29 +1226,29 @@ class ToolCallParser:
 
     def _parse_active_inner(self, inner: str, repair: bool, *, v2_enabled: bool | None = None) -> list[dict[str, Any]] | None:
         return _parse_tool_call_blocks(inner, self._tool_schemas, json_repair_enabled=repair, envelope_hoist_enabled=self._envelope_hoist_enabled, envelope_conflict_guard_enabled=self._envelope_conflict_guard_enabled, v2_enabled=v2_enabled) if self._parse_blocks is _parse_tool_call_blocks else self._parse_blocks(inner)
-
     def _resolve_active_calls(self, inner: str, open_tag: str, close_tag: str) -> list[dict[str, Any]] | None:
-        v2_on = self._parse_blocks is _parse_tool_call_blocks and _avw.is_tool_contract_v2_enabled()
-        has_span = not v2_on and self._json_repair_enabled and close_tag in inner and bool(_tbp.odd_span_regex(open_tag, close_tag).search(inner))
-        calls = self._parse_active_inner(inner, repair=not v2_on and self._json_repair_enabled and not has_span, v2_enabled=v2_on)
-        if calls is None and has_span:
-            split = _tbp.split_merged_odd_block(inner, open_tag, close_tag, self._odd_parse_fn(open_tag, close_tag))
-            if split is not None:
-                calls, self._buf = self._parse_active_inner(split[0], repair=True, v2_enabled=False), split[1] + self._buf
+        if self._parse_blocks is not _parse_tool_call_blocks:
+            self._last_repair_used = None
+            return self._parse_blocks(inner)
+        has_span = not (v2_on := _avw.is_tool_contract_v2_enabled()) and self._json_repair_enabled and close_tag in inner and bool(_tbp.odd_span_regex(open_tag, close_tag).search(inner))
+        self._last_repair_used = first_repair = not v2_on and self._json_repair_enabled and not has_span
+        calls = self._parse_active_inner(inner, repair=first_repair, v2_enabled=v2_on)
+        if calls is None and has_span and (split := _tbp.split_merged_odd_block(inner, open_tag, close_tag, self._odd_parse_fn(open_tag, close_tag))) is not None:
+            self._last_repair_used = True
+            calls, self._buf = self._parse_active_inner(split[0], repair=True, v2_enabled=False), split[1] + self._buf
         return calls
-
     def _finish_active_block(self, inner: str, open_tag: str, close_tag: str) -> None:
-        if self._suppressed or not inner.strip():
-            return
-        calls = self._resolve_active_calls(inner, open_tag, close_tag)
-        if calls is not None:
-            self._emit_parsed_calls(calls)
-            return
-        if self.strict_live:
-            _log_malformed_tool_block(inner, self._diagnostic_window_chars, self._diagnostic_redact_margin_chars)
-            raise LiveParserError("malformed tool_call block", error_kind="malformed_tool_call")
-        self._emit(open_tag + inner + close_tag)
-
+        if not self._suppressed and inner.strip():
+            try:
+                calls = self._resolve_active_calls(inner, open_tag, close_tag)
+            finally:
+                repair_used, self._last_repair_used = (self._json_repair_enabled if self._last_repair_used is self._REPAIR_UNSET else self._last_repair_used), self._REPAIR_UNSET
+            if calls is not None:
+                return self._emit_parsed_calls(calls)
+            if self.strict_live:
+                _log_malformed_tool_block(inner, self._diagnostic_window_chars, self._diagnostic_redact_margin_chars, repair_enabled=repair_used, inherit_none=False)
+                raise LiveParserError("malformed tool_call block", error_kind="malformed_tool_call")
+            self._emit(open_tag + inner + close_tag)
     def _feed_active(self, text: str) -> None:
         if self._scanner is None:
             assert self._active is not None
@@ -1783,19 +1783,20 @@ class StreamNormalizer:
             self._buf = self._buf[index:]
             return True
         return self._handle_candidate(candidate, final)
-
+    def _tag_telemetry(self) -> str:
+        effective_repair = False if _avw.is_tool_contract_v2_enabled() else self._post_call_policy.json_repair_enabled
+        return _tbt.format_tool_tag_telemetry_suffix(cutoff_enabled=self._post_call_policy.cutoff_enabled, tail_scan_enabled=self._post_call_policy.tail_scan_enabled, repair_enabled=effective_repair, calls_count=len(self._calls))
     def _finish_prefix_hold(self) -> None:
         if self._reject_tools and has_tool_prefix_candidate(self._buf, self._candidates, self._reject_envelopes):
             if _code_context(self._doc + self._buf, len(self._doc), True) != "code":
                 rf = _tfr.redact_tool_fragment(self._buf)
-                logger.warning("unresolved_tag_prefix frag=%s sha8=%s", rf.fragment, rf.snippet_sha8)
+                logger.warning("unresolved_tag_prefix frag=%s sha8=%s %s", rf.fragment, rf.snippet_sha8, self._tag_telemetry())
                 raise LiveParserError("unresolved tool/service tag prefix at finish")
         if self._parser is not None:
             self._parser.finish()
         self._doc += self._buf
         self._emit_content(self._buf)
         self._buf = ""
-
     def _post_call_ctx(self) -> _tpcp.PostCallContext:
         has_open = self._state in ("tool", "reasoning") or (self._parser is not None and self._parser._active is not None)
         return _tpcp.PostCallContext(self._post_call_policy.cutoff_enabled, self.strict_live, self._reject_tools, has_open, len(self._calls), tail_scan_enabled=self._post_call_policy.tail_scan_enabled)
@@ -1807,7 +1808,6 @@ class StreamNormalizer:
             self._buf = ""
             if self._parser is not None:
                 self._parser._buf = ""
-
     def _handle_suppressed_text(self, text: str) -> None:
         res = self._tail_scanner.feed(text)
         if not res.found:
@@ -1816,7 +1816,7 @@ class StreamNormalizer:
         self._post_call_state = dec.next_state
         if dec.raise_parse_error:
             rf = _tfr.redact_tool_fragment(res.reopen_text)
-            logger.warning("post_call_tail_tool_open frag=%s sha8=%s", rf.fragment, rf.snippet_sha8)
+            logger.warning("post_call_tail_tool_open frag=%s sha8=%s %s", rf.fragment, rf.snippet_sha8, self._tag_telemetry())
             raise LiveParserError("unexpected service tag: tool_call")
         if self._on_reopen_bytes is not None and not self._on_reopen_bytes(len(res.reopen_text.encode("utf-8"))):
             return
@@ -1833,7 +1833,7 @@ class StreamNormalizer:
         self._post_call_state = dec.next_state
         if dec.raise_parse_error:
             rf = _tfr.redact_tool_fragment(self._buf)
-            logger.warning("unexpected_service_tag frag=%s sha8=%s", rf.fragment, rf.snippet_sha8)
+            logger.warning("unexpected_service_tag frag=%s sha8=%s %s", rf.fragment, rf.snippet_sha8, self._tag_telemetry())
             raise LiveParserError(f"unexpected service tag: {literal.strip('<>/')}")
         if dec.drop_silently:
             rem = _tpct.split_orphan_remainder(self._buf, literal)
@@ -1856,7 +1856,7 @@ class StreamNormalizer:
         if kind == "tool_open":
             if self._reject_tools and not tag:
                 rf = _tfr.redact_tool_fragment(self._buf)
-                logger.warning("unexpected_service_tag frag=%s sha8=%s", rf.fragment, rf.snippet_sha8)
+                logger.warning("unexpected_service_tag frag=%s sha8=%s %s", rf.fragment, rf.snippet_sha8, self._tag_telemetry())
                 raise LiveParserError(f"unexpected service tag: {literal.strip('<>/')}")
             self._state, self._tool_buf = "tool", _tsb.ToolStreamBuffer(TOOL_CALL_OPEN, TOOL_CALL_CLOSE)
             try:
@@ -1947,7 +1947,7 @@ class StreamNormalizer:
         if self.strict_live:
             self._post_call_state = _tpcp.PostCallFSM.decide(self._post_call_state, _tpcp.PostCallEvent.UNCLOSED_AT_EOF, self._post_call_ctx()).next_state
             rf = _tfr.redact_tool_fragment(raw)
-            logger.warning("unclosed_tool_call frag=%s sha8=%s", rf.fragment, rf.snippet_sha8)
+            logger.warning("unclosed_tool_call frag=%s sha8=%s %s", rf.fragment, rf.snippet_sha8, self._tag_telemetry())
             raise LiveParserError("unclosed tool_call block", error_kind="unclosed_tool_call")
         self._feed_parser(raw)
         self._buf, self._state, self._tool_buf = "", "text", None
