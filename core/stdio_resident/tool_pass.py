@@ -1,12 +1,13 @@
 """Универсальное агент-агностичное ядро фрейминга и леджера проходов tool_call."""
 from __future__ import annotations
-from collections import Counter
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+
 import hashlib
 import json
 import os
-from typing import Literal
+from collections import Counter
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Literal, cast
 
 LedgerMode = Literal["active", "shadow", "legacy"]
 _MODES: dict[str, LedgerMode] = {"shadow": "shadow", "legacy": "legacy"}
@@ -23,14 +24,12 @@ class ToolPassError(RuntimeError):
 
 def _parse_mode(raw: str | None) -> LedgerMode:
     return _MODES.get((raw or "").strip().lower(), "active")
-
 def _parse_positive_int(raw: str | None, default: int) -> int:
     try:
         value = int((raw or "").strip())
     except ValueError:
         return default
     return value if value > 0 else default
-
 def _parse_bool(raw: str | None, default: bool) -> bool:
     val = (raw or "").strip().lower()
     return True if val in _TRUE_VALUES else (False if val in _FALSE_VALUES else default)
@@ -41,13 +40,17 @@ class BridgeTurnConfig:
     max_item_bytes: int = 131072
     max_ledger_entries: int = 1024
     strict_epoch: bool = True
+    max_open_items: int = 128
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> BridgeTurnConfig:
         src: Mapping[str, str] = os.environ if env is None else env
         return cls(
-            mode=_parse_mode(src.get("BRIDGE_TURN_LEDGER_MODE")), max_item_bytes=_parse_positive_int(src.get("BRIDGE_ITEM_MAX_BYTES"), 131072),
-            max_ledger_entries=_parse_positive_int(src.get("BRIDGE_LEDGER_MAX_ENTRIES"), 1024), strict_epoch=_parse_bool(src.get("BRIDGE_FSM_STRICT_EPOCH"), True),
+            mode=_parse_mode(src.get("BRIDGE_TURN_LEDGER_MODE")),
+            max_item_bytes=_parse_positive_int(src.get("BRIDGE_ITEM_MAX_BYTES"), 131072),
+            max_ledger_entries=_parse_positive_int(src.get("BRIDGE_LEDGER_MAX_ENTRIES"), 1024),
+            strict_epoch=_parse_bool(src.get("BRIDGE_FSM_STRICT_EPOCH"), True),
+            max_open_items=_parse_positive_int(src.get("BRIDGE_MAX_OPEN_ITEMS"), 128),
         )
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +61,7 @@ class ParsedToolCall:
 
     @property
     def signature(self) -> tuple[str, str]:
-        return (self.name, self.arguments_json)
+        return self.name, self.arguments_json
 
 @dataclass(frozen=True, slots=True)
 class CanonicalToolCall:
@@ -85,41 +88,40 @@ def make_turn_call_id(seed: str, index: int) -> str:
     return f"call_{digest}"
 
 def _extract_tag(body: str, open_tag: str, close_tag: str, *, from_end: bool = False) -> str | None:
-    start = body.find(open_tag)
-    if start == -1:
+    if (start := body.find(open_tag)) == -1:
         return None
     content_start = start + len(open_tag)
-    end = body.rfind(close_tag, content_start) if from_end else body.find(close_tag, content_start)
+    end = (body.rfind if from_end else body.find)(close_tag, content_start)
     return None if end == -1 else body[content_start:end]
-
-def _normalize_arguments_json(raw_args: str) -> str | None:
-    stripped = raw_args.strip()
-    if not stripped:
-        return None
+def _parse_tool_call_body(body: str, item_id: str) -> ParsedToolCall | None:
+    body = body.strip()
     try:
-        loaded: object = json.loads(stripped)
+        if body.startswith("{"):
+            obj: object = json.loads(body)
+            if not isinstance(obj, dict):
+                return None
+            fields = cast("dict[str, object]", obj)
+            name, raw_args = fields.get("name"), fields.get("arguments")
+        else:
+            body = body.rsplit(_OPEN_TAG, 1)[-1]
+            name = _extract_tag(body, _NAME_OPEN, _NAME_CLOSE)
+            raw_args = _extract_tag(body, _ARGS_OPEN, _ARGS_CLOSE, from_end=True)
+        if not isinstance(name, str) or not (clean_name := name.strip()):
+            return None
+        args: object = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
     except json.JSONDecodeError:
         return None
-    return json.dumps(loaded, sort_keys=True, ensure_ascii=False) if isinstance(loaded, dict) else None
-
-def _parse_tool_call_body(body: str, item_id: str) -> ParsedToolCall | None:
-    nested = body.rfind(_OPEN_TAG)
-    if nested != -1:
-        body = body[nested + len(_OPEN_TAG):]
-    name = _extract_tag(body, _NAME_OPEN, _NAME_CLOSE)
-    raw_args = _extract_tag(body, _ARGS_OPEN, _ARGS_CLOSE, from_end=True)
-    if name is None or raw_args is None:
+    if not isinstance(args, dict):
         return None
-    clean_name = name.strip()
-    normalized_args = _normalize_arguments_json(raw_args) if clean_name else None
-    return None if normalized_args is None else ParsedToolCall(name=clean_name, arguments_json=normalized_args, item_id=item_id)
+    normalized = json.dumps(cast("dict[str, object]", args), sort_keys=True, ensure_ascii=False)
+    return ParsedToolCall(clean_name, normalized, item_id)
 
 @dataclass(slots=True)
 class _ItemStreamState:
     bytes_seen: int = 0
     in_call: bool = False
     tail: str = ""
-    body_parts: list[str] = field(default_factory=list)
+    body_parts: list[str] = field(default_factory=list[str])
 
 def _advance_outside(state: _ItemStreamState, chunk: str, pos: int) -> int:
     open_idx = chunk.find(_OPEN_TAG, pos)
@@ -129,7 +131,6 @@ def _advance_outside(state: _ItemStreamState, chunk: str, pos: int) -> int:
     state.in_call = True
     state.body_parts.clear()
     return open_idx + len(_OPEN_TAG)
-
 def _advance_inside(state: _ItemStreamState, chunk: str, pos: int, item_id: str, out: list[ParsedToolCall]) -> int:
     close_idx = chunk.find(_CLOSE_TAG, pos)
     if close_idx == -1:
@@ -148,11 +149,14 @@ def _advance_inside(state: _ItemStreamState, chunk: str, pos: int, item_id: str,
     return close_idx + len(_CLOSE_TAG)
 
 class ItemXmlFramer:
-    def __init__(self, max_item_bytes: int = 131072) -> None:
+    def __init__(self, max_item_bytes: int = 131072, max_open_items: int = 128) -> None:
         self._max_item_bytes: int = max_item_bytes
+        self._max_open_items: int = max_open_items
         self._states: dict[str, _ItemStreamState] = {}
 
     def feed(self, item_id: str, delta: str) -> list[ParsedToolCall]:
+        if item_id not in self._states and len(self._states) >= self._max_open_items:
+            raise ToolPassError("E_BUDGET", f"open items exceeded {self._max_open_items}")
         state = self._states.setdefault(item_id, _ItemStreamState())
         delta_bytes = len(delta) if delta.isascii() else len(delta.encode("utf-8"))
         if state.bytes_seen + delta_bytes > self._max_item_bytes:
@@ -173,7 +177,8 @@ class ItemXmlFramer:
         return len(self._states)
 
 def _call_payload_hash(call: ParsedToolCall) -> str:
-    return hashlib.sha256(f"{call.item_id}\0{call.name}\0{call.arguments_json}".encode("utf-8")).hexdigest()
+    payload = f"{call.item_id}\0{call.name}\0{call.arguments_json}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 class ToolPassLedger:
     def __init__(self, config: BridgeTurnConfig | None = None) -> None:
@@ -222,16 +227,21 @@ class ToolPassLedger:
     def mark_pass_boundary(self, *, suppressed: bool) -> None:
         if self._committed is not None or not suppressed:
             return
-        self._suppressed_boundary, self._pass_index = True, self._pass_index + 1
+        self._suppressed_boundary = True
+        if not self._passes[-1]:
+            return
+        self._pass_index += 1
         self._passes.append([])
 
     def record_call(self, epoch: int, item_id: str, seq: int, call: ParsedToolCall) -> bool:
-        if self._committed is not None or epoch < self._epoch or epoch in self._canceled_epochs or (self._active_open and epoch != self._epoch):
+        if (
+            self._committed is not None or not self._active_open
+            or epoch != self._epoch or epoch in self._canceled_epochs
+        ):
             self.stale_drop_count += 1
             return False
         key, payload_hash = (epoch, item_id, seq), _call_payload_hash(call)
-        existing_hash = self._seen_events.get(key)
-        if existing_hash is not None:
+        if (existing_hash := self._seen_events.get(key)) is not None:
             if existing_hash != payload_hash:
                 self.identity_conflict_count += 1
                 raise ToolPassError("E_IDENTITY_CONFLICT", f"conflicting payload for {key}")
@@ -254,26 +264,27 @@ class ToolPassLedger:
         self._last_usage_key, self._last_usage = key, dict(usage)
         return True
 
-    def _merge_subsequent_pass(self, subsequent: list[ParsedToolCall], base_counts: Counter[tuple[str, str]], selected: list[ParsedToolCall]) -> None:
-        sub_counts = Counter(call.signature for call in subsequent)
-        if any(sub_counts[sig] > count for sig, count in base_counts.items()):
-            selected.extend(subsequent)
-            return
+    def _merge_subsequent_pass(
+        self, subsequent: list[ParsedToolCall], seen_counts: Counter[tuple[str, str]],
+        selected: list[ParsedToolCall],
+    ) -> None:
+        remaining = Counter(seen_counts)
         for call in subsequent:
-            if call.signature in base_counts:
+            signature = call.signature
+            if remaining[signature] > 0:
+                remaining[signature] -= 1
                 self.reconciled_drop_count += 1
             else:
                 selected.append(call)
+                seen_counts[signature] += 1
 
     def _reconcile_calls(self) -> list[ParsedToolCall]:
-        if not self._suppressed_boundary or len(self._passes) <= 1:
-            return [call for pass_calls in self._passes for call in pass_calls]
         non_empty = [pass_calls for pass_calls in self._passes if pass_calls]
-        if len(non_empty) <= 1:
-            return list(non_empty[0]) if non_empty else []
-        base_counts, selected = Counter(call.signature for call in non_empty[0]), list(non_empty[0])
+        if not self._suppressed_boundary or len(non_empty) <= 1:
+            return [call for pass_calls in non_empty for call in pass_calls]
+        selected, seen_counts = list(non_empty[0]), Counter(call.signature for call in non_empty[0])
         for subsequent in non_empty[1:]:
-            self._merge_subsequent_pass(subsequent, base_counts, selected)
+            self._merge_subsequent_pass(subsequent, seen_counts, selected)
         return selected
 
     def commit_snapshot(self, seed_prefix: str = "") -> TurnOutcomeSnapshot:

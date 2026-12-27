@@ -223,17 +223,26 @@ def _collect_effect_parts(
 def _extract_provenance(effects: tuple[ProtocolEffect, ...]) -> dict[str, object] | None:
     """Extract item and pass-boundary provenance from protocol effects."""
     item_id: str | None = None
-    pass_boundary = suppressed_turn = False
+    item_completed = pass_boundary = suppressed_turn = blocked_native_tool = False
     for eff in effects:
-        if eff.kind is EffectKind.EMIT_DELTA and item_id is None:
+        if eff.kind in (EffectKind.EMIT_DELTA, EffectKind.EMIT_PROGRESS) and item_id is None:
             raw_id = eff.payload.get("item_id")
-            item_id = raw_id if isinstance(raw_id, str) and raw_id else None
-        elif eff.kind is EffectKind.EMIT_PROGRESS:
+            if isinstance(raw_id, str) and raw_id:
+                item_id = raw_id
+        if eff.kind is EffectKind.EMIT_PROGRESS:
+            item_completed = item_completed or eff.payload.get("item_completed") is True
             pass_boundary = pass_boundary or eff.payload.get("pass_boundary") is True
             suppressed_turn = suppressed_turn or eff.payload.get("suppressed_turn") is True
-    if not (item_id or pass_boundary or suppressed_turn):
+            blocked_native_tool = blocked_native_tool or eff.payload.get("blocked_native_tool") is True
+    if not (item_id or item_completed or pass_boundary or suppressed_turn or blocked_native_tool):
         return None
-    return {"item_id": item_id, "pass_boundary": pass_boundary, "suppressed_turn": suppressed_turn}
+    return {
+        "item_id": item_id,
+        "item_completed": item_completed,
+        "pass_boundary": pass_boundary,
+        "suppressed_turn": suppressed_turn,
+        "blocked_native_tool": blocked_native_tool,
+    }
 
 
 def codex_v2_effects_to_chunk(

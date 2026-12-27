@@ -11,10 +11,7 @@ from core.stdio_resident.tool_pass import BridgeTurnConfig
 SUPPRESS_CUSTOM_TOOL_POLICY_ENV: str = "BRIDGE_SUPPRESS_CUSTOM_TOOL_POLICY"
 FSM_STRICT_EPOCH_ENV: str = "BRIDGE_FSM_STRICT_EPOCH"
 
-_ALLOWED_SUPPRESSED_SANDBOX_POLICIES: frozenset[str] = frozenset({
-    "read-only",
-    "readOnly",
-})
+_ALLOWED_SUPPRESSED_SANDBOX_POLICIES: frozenset[str] = frozenset({"read-only"})
 _REQUIRED_SUPPRESSED_APPROVAL_POLICY: str = "never"
 _FALSY_ENV_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
 
@@ -33,10 +30,7 @@ _FORBIDDEN_METHOD_SEGMENTS: frozenset[str] = frozenset({
     "commandexecution",
     "mcptoolcall",
 })
-_PASS_BOUNDARY_METHODS: frozenset[str] = frozenset({
-    "thread/tokenUsage/updated",
-    "item/completed",
-})
+_PASS_BOUNDARY_METHODS: frozenset[str] = frozenset({"thread/tokenUsage/updated"})
 
 
 class SecurityPostureViolation(RuntimeError):
@@ -97,7 +91,7 @@ def validate_suppressed_posture(
     sandbox = sandbox_policy.strip() if sandbox_policy is not None else ""
     if sandbox not in _ALLOWED_SUPPRESSED_SANDBOX_POLICIES:
         raise SecurityPostureViolation(
-            "suppressed turn requires read-only/readOnly sandbox_policy, "
+            "suppressed turn requires read-only sandbox_policy, "
             f"got {sandbox_policy!r}"
         )
     approval = approval_policy.strip().lower() if approval_policy is not None else ""
@@ -150,12 +144,13 @@ def is_forbidden_native_tool_event(
 def should_emit_codex_cancel(
     interrupt_request_id: int | str | None,
     *,
+    strict_epoch: bool | None = None,
     env: Mapping[str, str] | None = None,
 ) -> bool:
     """Guard idempotent CANCEL_TURN under BRIDGE_FSM_STRICT_EPOCH (F-FSM-I3)."""
-    if _read_bool_env(FSM_STRICT_EPOCH_ENV, default=True, env=env):
-        return interrupt_request_id is None
-    return True
+    if strict_epoch is None:
+        strict_epoch = _read_bool_env(FSM_STRICT_EPOCH_ENV, default=True, env=env)
+    return not strict_epoch or interrupt_request_id is None
 
 
 def is_pass_boundary_event(

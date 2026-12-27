@@ -58,6 +58,10 @@ class AssembledStreamDelta:
     total_credits: float | None = None
     bridge_result: BridgeResult | None = None
     pass_boundary: bool = False
+    item_id: str = ""
+    item_completed: bool = False
+    suppressed_turn: bool = False
+    blocked_native_tool: bool = False
 
 
 def _parse_positive_int(raw: object) -> int | None:
@@ -274,11 +278,16 @@ class TurnStreamAssembler:
                     self._total_credits = round((self._total_credits or 0.0) + credits_val, 10)
             if chunk.usage is not None:
                 self._usage_accumulator.observe(chunk.usage)
+        raw_id = prov.get("item_id") if prov is not None else None
         delta = AssembledStreamDelta(
             is_terminal=chunk.is_terminal, is_tool_stop=chunk.is_tool_stop,
             usage=self.current_usage if chunk.is_terminal else None,
             total_credits=self.current_total_credits if chunk.is_terminal else None,
             pass_boundary=bool(prov.get("pass_boundary")) if prov is not None else False,
+            item_id=raw_id if isinstance(raw_id, str) else "",
+            item_completed=bool(prov.get("item_completed")) if prov is not None else False,
+            suppressed_turn=bool(prov.get("suppressed_turn")) if prov is not None else False,
+            blocked_native_tool=bool(prov.get("blocked_native_tool")) if prov is not None else False,
         )
         if chunk.tool_calls:
             self._saw_tool_calls = True
