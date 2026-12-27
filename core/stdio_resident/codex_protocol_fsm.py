@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TypeAlias, cast
 from core import exec_profile_codex_wire as codex_wire
-from core.stdio_resident import codex_reasoning_summary as crs, codex_service_tier as cst, rate_limit_env as rle, retry_strategy as rs
+from core.stdio_resident import codex_reasoning_summary as crs, codex_service_tier as cst, rate_limit_env as rle, retry_strategy as rs, sampling_guard as sg
 
 JsonMap: TypeAlias = Mapping[str, object]
 
@@ -68,8 +68,6 @@ class ProtocolState:
     requested_service_tier: str | None = None
     actual_service_tier: str | None = None
     exec_plan: codex_wire.ExecPlan | None = None
-    # item_id reasoning-элементов, чья сводка уже стримнута дельтами summaryTextDelta
-    # (защита от дубля при item/completed); сбрасывается на границах хода.
     streamed_summary_items: tuple[str, ...] = ()
 
 
@@ -188,6 +186,8 @@ def _cancel_turn(s: ProtocolState, _event: ProtocolEvent) -> TransitionResult:
     if s.phase is not ProtocolPhase.TURN_ACTIVE:
         return s, ()
     if s.thread_id and s.turn_id:
+        if not sg.should_emit_codex_cancel(s.interrupt_request_id):
+            return s, ()
         rid = s.next_request_id
         return replace(s, interrupt_request_id=rid, next_request_id=rid + 1), (_rpc("turn/interrupt", {"threadId": s.thread_id, "turnId": s.turn_id}, rid),)
     return _term(s, ProtocolPhase.CANCELLED, "interrupted", bump=True)
@@ -264,11 +264,7 @@ def _on_delta(s: ProtocolState, channel: str, p: JsonMap) -> TransitionResult:
     return s, (ProtocolEffect(EffectKind.EMIT_DELTA, data),)
 
 
-_ACTIVITY_METHODS: frozenset[str] = frozenset({
-    "item/started", "item/completed", "thread/tokenUsage/updated", "thread/status/changed",
-    "thread/settings/updated", "mcpServer/startupStatus/updated", "hook/started",
-    "hook/completed", "account/rateLimits/updated", "turn/moderationMetadata",
-})
+_ACTIVITY_METHODS: frozenset[str] = frozenset({"item/started", "item/completed", "thread/tokenUsage/updated", "thread/status/changed", "thread/settings/updated", "mcpServer/startupStatus/updated", "hook/started", "hook/completed", "account/rateLimits/updated", "turn/moderationMetadata"})
 
 
 def _correlated_summary_text(p: JsonMap) -> str:
@@ -294,12 +290,12 @@ def _on_activity(s: ProtocolState, method: str, p: JsonMap) -> TransitionResult:
         item = _as_map(p.get("item")) or {}
         raw_item_id = item.get("id")
         item_id = "" if raw_item_id is None else str(raw_item_id)
-        # F-001/F-008 (Совет r1): сводка, уже стримнутая дельтами summaryTextDelta,
-        # повторно не отдаётся — иначе клиент видит дубль reasoning. item без id
-        # сопоставить нельзя — отдаём (потеря данных хуже дубля).
         if not item_id or item_id not in s.streamed_summary_items:
             effects.append(ProtocolEffect(EffectKind.EMIT_DELTA, {"channel": "reasoning", "delta": summary, "item_id": item_id, "thread_id": s.thread_id, "turn_id": s.turn_id}))
-    effects.append(ProtocolEffect(EffectKind.EMIT_PROGRESS, {"kind": method, "thread_id": s.thread_id, "turn_id": s.turn_id}))
+    progress: dict[str, object] = {"kind": method, "thread_id": s.thread_id, "turn_id": s.turn_id}
+    if sg.is_pass_boundary_event(method, saw_delta_in_turn=bool(s.streamed_summary_items) or method == "thread/tokenUsage/updated", suppress_tools=s.suppress_tools):
+        progress["pass_boundary"], progress["suppressed_turn"] = True, s.suppress_tools
+    effects.append(ProtocolEffect(EffectKind.EMIT_PROGRESS, progress))
     return s, tuple(effects)
 
 
@@ -342,10 +338,7 @@ def _on_turn_frame(s: ProtocolState, frame: JsonMap) -> TransitionResult:
 
 
 _FRAMES: Mapping[ProtocolPhase, _Handler] = {ProtocolPhase.INITIALIZING: _on_handshake_frame, ProtocolPhase.THREAD_STARTING: _on_handshake_frame, ProtocolPhase.TURN_ACTIVE: _on_turn_frame}
-_CMDS: Mapping[EventKind, _CmdHandler] = {
-    EventKind.START_INITIALIZE: _start_initialize, EventKind.START_THREAD: _start_thread,
-    EventKind.START_TURN: _start_turn, EventKind.CANCEL_TURN: _cancel_turn, EventKind.ADVANCE_EPOCH: _advance_epoch,
-}
+_CMDS: Mapping[EventKind, _CmdHandler] = {EventKind.START_INITIALIZE: _start_initialize, EventKind.START_THREAD: _start_thread, EventKind.START_TURN: _start_turn, EventKind.CANCEL_TURN: _cancel_turn, EventKind.ADVANCE_EPOCH: _advance_epoch}
 
 
 def _on_server_frame(state: ProtocolState, event: ProtocolEvent) -> TransitionResult:
