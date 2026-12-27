@@ -309,7 +309,16 @@ def test_create_slot_passes_safety_cap_as_print_timeout(
         raise OSError("worker launch intercepted")
 
     for index, (cap, expected) in enumerate(
-        ((None, "3600s"), (1200.0, "1200s"), (0.0, "3600s"), (float("inf"), "3600s")),
+        (
+            (None, "3600s"),
+            (1200.0, "3600s"),
+            (7200.0, "7200s"),
+            (0.0, "3600s"),
+            (float("inf"), "3600s"),
+            (True, "3600s"),
+            (10**400, "3600s"),
+            (100000.0, "86400s"),
+        ),
         start=1,
     ):
         subagent_id = f"coder-{index}"
@@ -317,7 +326,7 @@ def test_create_slot_passes_safety_cap_as_print_timeout(
         case_dir.mkdir()
         ctx = _ctx(sub_id=subagent_id)
         if cap is not None:
-            ctx = replace(ctx, safety_cap_s=cap)
+            ctx = replace(ctx, safety_cap_s=cap)  # type: ignore[arg-type]
         home_store = Mock(spec=ResidentHomeStore)
         home_store.prepare_slot_home.return_value = case_dir
         pool = ResidentAgyPool(

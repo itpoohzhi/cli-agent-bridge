@@ -30,11 +30,20 @@ _LOG = logging.getLogger(__name__)
 
 def _print_timeout_budget_s(ctx: TurnContext, fallback_s: float) -> float:
     raw = ctx.safety_cap_s
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw > 0:
-        cap = float(raw)
-    else:
-        cap = fallback_s
-    return min(max(1.0, float(cap)), 86400.0)
+    cap = fallback_s
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        try:
+            fv = float(raw)
+        except OverflowError:
+            fv = fallback_s
+        if math.isfinite(fv) and fv > 0:
+            cap = fv
+    try:
+        fb = float(fallback_s)
+    except (TypeError, ValueError, OverflowError):
+        fb = 3600.0
+    effective = max(cap, fb) if math.isfinite(fb) and fb > 0 else cap
+    return min(max(1.0, effective), 86400.0)
 
 
 @dataclass(frozen=True, slots=True)
