@@ -6,18 +6,17 @@ import json
 import os
 import tomllib
 from collections.abc import Mapping
-from contextlib import AbstractContextManager
+from copy import deepcopy
 from dataclasses import replace
 from hashlib import sha256
-from importlib import import_module
 from types import SimpleNamespace
-from typing import Protocol, runtime_checkable
 from unittest.mock import patch
 
 import pytest
 
 from core.codex_zero_canon_slim import resolve_disabled_features
 from core.exec_profile_codex_context import _thread_event, encode_codex_v2_turn, prepare_codex_v2_turn
+from core.exec_profile_codex_wire import _policy_frame
 from core.exec_profile_resident import _resident_context
 from core.exec_profile_types import ExecPlan
 from core.resident_identity import ResidentIdentity
@@ -27,8 +26,9 @@ from core.stdio_resident.activity_kinds import useful_activity_kind
 from core.stdio_resident.codex_cli_args import build_codex_argv
 from core.stdio_resident.codex_driver import CodexAppServerV2Driver
 from core.stdio_resident.codex_protocol_fsm import (
-    EffectKind, EventKind, ProtocolEvent, ProtocolPhase, ProtocolState, transition,
+    EffectKind, EventKind, ProtocolEffect, ProtocolEvent, ProtocolPhase, ProtocolState, transition,
 )
+from core.stdio_resident.codex_tool_suppression import build_codex_suppression_config, build_codex_turn_options
 from core.stdio_resident.config import StdioPoolConfig, suppress_builtin_tools_enabled
 from core.stdio_resident.runtime_wire import build_turn_deadlines
 from core.timeout_ladder import ActivityKind
@@ -43,26 +43,6 @@ _MESSAGES = (
     "userMessage", "agentMessage", "functionCallOutput", "plan", "reasoning",
     "enteredReviewMode", "exitedReviewMode", "contextCompaction",
 )
-
-
-@runtime_checkable
-class _Suppression(Protocol):
-    def build_codex_suppression_config(self) -> dict[str, object]: ...
-
-    def build_codex_turn_options(
-        self, base_options: Mapping[str, object], envelope: ResidentTurnEnvelope,
-    ) -> Mapping[str, object]: ...
-
-
-def _suppression() -> _Suppression:
-    # Отложенный импорт сохраняет сборку остальных тестов до реализации W1.
-    module = import_module("core.stdio_resident.codex_tool_suppression")
-    assert isinstance(module, _Suppression)
-    return module
-
-
-def _bind_active_turn(thread_id: str, turn_id: str) -> AbstractContextManager[object]:
-    return getattr(activity, "bind_active_turn")(thread_id, turn_id)
 
 
 @pytest.fixture(autouse=True)
@@ -98,7 +78,6 @@ def test_codex_suppression_compat(emulate: bool) -> None:
 
 
 def test_codex_suppression_trace_receipt() -> None:
-    """Образец квитанции W0 из состояния хода, без записи сырого контекста."""
     envelope = _envelope()
     ctx = _context(envelope)
     path = os.environ["BRIDGE_DYNAMIC_CONFIG_PATH"]
@@ -124,7 +103,8 @@ def test_codex_suppression_trace_receipt() -> None:
 
 def test_codex_suppression_cli_args() -> None:
     args = ["--disable", "shell_tool", "--disable", "code_mode_host", "--enable", "a", "--enable", "b"]
-    assert build_codex_argv(["codex"], {"cli_args": args}) == ["codex", "app-server", *args]
+    for flags in (args * 2, ["--disable=shell_tool", "--enable=a"] * 2, ["--enable", "a", "--disable"]):
+        assert build_codex_argv(["codex"], {"cli_args": flags}) == ["codex", "app-server", *flags]
 
 
 def _args(options: Mapping[str, object]) -> list[str]:
@@ -134,23 +114,26 @@ def _args(options: Mapping[str, object]) -> list[str]:
 
 
 def test_codex_suppression_profile(monkeypatch: pytest.MonkeyPatch) -> None:
-    module = _suppression()
-    build = module.build_codex_turn_options
     features = resolve_disabled_features({}) + ("code_mode", "code_mode_only", "multi_agent_v2", "standalone_web_search")
     expected = {
         "features": dict.fromkeys(features, False), "agents": {"enabled": False}, "web_search": "disabled",
         "tools": {"update_plan": {"enabled": False}, "experimental_request_user_input": {"enabled": False}},
     }
-    assert json.dumps(module.build_codex_suppression_config(), sort_keys=True) == json.dumps(expected, sort_keys=True)
-    args = _args(build({}, _envelope()))
+    assert json.dumps(build_codex_suppression_config(), sort_keys=True) == json.dumps(expected, sort_keys=True)
+    args = _args(build_codex_turn_options({}, _envelope()))
     assert args and list(args[::2]) == ["-c"] * len(args[1::2])
     assert tomllib.loads("\n".join(args[1::2])) == expected
-    override = build({"suppress_builtin_tools": False}, _envelope())
+    override = build_codex_turn_options({"suppress_builtin_tools": False}, _envelope())
     assert override["suppress_builtin_tools"] is False and "-c" not in _args(override)
     for envelope in (_envelope(plan=_SERVER), _envelope(profile="zero-canon")):
-        assert "-c" not in _args(build({}, envelope))
+        assert "-c" not in _args(build_codex_turn_options({}, envelope))
+    monkeypatch.setenv("BRIDGE_CODEX_ZERO_CANON_DISABLE_FEATURES", "shell_tool,code_mode_host")
+    args = _args(build_codex_turn_options({}, _envelope()))
+    config = _thread_event({"suppress_builtin_tools": True, "env": {"TOKEN": "x"}}, False).payload["config"]
+    assert isinstance(config, dict) and config["features"] == tomllib.loads("\n".join(args[1::2]))["features"]
+    assert config["features"] != expected["features"]
     monkeypatch.setenv("BRIDGE_STDIO_SUPPRESS_BUILTIN_TOOLS_ENABLED", "0")
-    assert "-c" not in _args(build({}, _envelope(True)))
+    assert "-c" not in _args(build_codex_turn_options({}, _envelope(True)))
 
 
 @pytest.mark.parametrize("mode", ["standard", "emulated", "override", "zero-canon", "server"])
@@ -177,7 +160,7 @@ def test_codex_suppression_context_wire(mode: str) -> None:
             assert start.payload["suppress_tools"] is suppressed
         assert state.suppress_tools is suppressed and driver.protocol_state.suppress_tools is suppressed
     if suppressed:
-        assert thread["config"] == _suppression().build_codex_suppression_config()
+        assert thread["config"] == build_codex_suppression_config()
     else:
         assert "config" not in thread
     if suppressed or zc:
@@ -186,12 +169,29 @@ def test_codex_suppression_context_wire(mode: str) -> None:
         assert turn["approvalPolicy"] == "never"
 
 
+@pytest.mark.parametrize("config", [None, {}, {"model": "x", "features": {"foo": True}}])
+@pytest.mark.parametrize("plan, zc", [(None, False), (_SERVER, False), (None, True)])
+def test_codex_suppression_wire_config(config: dict[str, object] | None, plan: ExecPlan | None, zc: bool) -> None:
+    params = {} if config is None else {"config": deepcopy(config)}
+    effect = ProtocolEffect(EffectKind.SEND_FRAME, {"method": "thread/start", "params": params})
+    state = ProtocolState(suppress_tools=True, zero_canon=zc, exec_plan=plan)
+    result = _policy_frame(state, effect, plan, thread=True).payload["params"]
+    assert isinstance(result, dict)
+    expected = build_codex_suppression_config()
+    if config:
+        features = expected["features"]
+        assert isinstance(features, dict)
+        expected.update(model="x", features={**features, "foo": True})
+    assert result.get("config") == (config if plan or zc else expected)
+
+
 @pytest.mark.parametrize("forged", [True, False])
 def test_codex_suppression_untrusted_context(monkeypatch: pytest.MonkeyPatch, forged: bool) -> None:
     monkeypatch.setenv("BRIDGE_STDIO_SUPPRESS_BUILTIN_TOOLS_ENABLED", "0" if forged else "1")
     ctx = _context(_envelope(), suppress_tools=forged, suppress_builtin_tools=forged)
-    assert ctx["suppress_builtin_tools"] is not forged
-    assert ctx.get("suppress_tools") is not forged
+    expected = not forged
+    assert "suppress_tools" not in ctx
+    assert ctx["suppress_builtin_tools"] is expected
 
 
 class _Handle:
@@ -205,17 +205,24 @@ class _Handle:
         return SimpleNamespace(line=json.dumps({"id": self.frames[-1]["id"], "result": {"thread": {"id": "new"}}}))
 
 
-@pytest.mark.parametrize("previous", [False, True])
-@pytest.mark.parametrize("current", [False, True])
+@pytest.mark.parametrize("previous,current", [(False, False), (False, True), (True, False), (True, True)])
 def test_codex_suppression_warm_policy(previous: bool, current: bool) -> None:
     driver, handle = CodexAppServerV2Driver(), _Handle()
     driver._state = ProtocolState(phase=ProtocolPhase.THREAD_READY, thread_id="old", suppress_tools=previous)
     driver._bind_handle_state(handle, driver._ctx())
-    assert prepare_codex_v2_turn(driver, handle, {"suppress_builtin_tools": current}, 1.0)
+    ready = prepare_codex_v2_turn(driver, handle, {"suppress_builtin_tools": current}, 1.0)
+    if previous and not current:
+        assert ready is False and not handle.frames
+        return
+    assert ready is True
     changed = previous != current
     assert [frame["method"] for frame in handle.frames] == (["thread/start"] if changed else [])
     assert driver.protocol_state.thread_id == ("new" if changed else "old")
     assert driver.protocol_state.suppress_tools is current
+    if changed:
+        params = handle.frames[0]["params"]
+        assert isinstance(params, dict) and params["sandbox"] == "read-only"
+        assert params["config"] == build_codex_suppression_config()
 
 
 def _item(kind: str, method: str, thread: str = "th-private", turn: str = "tu-private") -> dict[str, object]:
@@ -248,22 +255,23 @@ def test_codex_suppression_server(kind: str, method: str) -> None:
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_codex_suppression_activity(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> None:
+@pytest.mark.parametrize("ids", [{"turnId": "tu-private"}, {"turnId": "other"}, {}, {"turnId": None}])
+def test_codex_suppression_activity(monkeypatch: pytest.MonkeyPatch, enabled: bool, ids: dict[str, str | None]) -> None:
     monkeypatch.setenv("BRIDGE_RESIDENT_TOOL_ACTIVITY_ENABLED", str(int(enabled)))
     limits = {"turn_idle_timeout_s": 5.0, "first_progress_timeout_s": 5.0}
     deadlines = build_turn_deadlines(StdioPoolConfig(), limits, now=0.0, environ={})
     assert deadlines.idle_deadline == 5.0
+    driver = CodexAppServerV2Driver()
+    driver._state = _ACTIVE
     method = "item/commandExecution/outputDelta"
-    with _bind_active_turn("th-private", "tu-private"):
-        assert activity.item_activity_chunk(_item("commandExecution", method, thread="other")) is None
-        assert activity.item_activity_chunk(_item("commandExecution", method, turn="other")) is None
-        chunk = activity.item_activity_chunk(_item("commandExecution", method))
-    if enabled:
-        assert chunk is not None and chunk.tool_activity is True
-        kind = useful_activity_kind(chunk, False)
-        assert kind is ActivityKind.TOOL_CALLS
+    assert driver.decode_line(json.dumps(_item("commandExecution", method, thread="other"))) is None
+    chunk = driver.decode_line(json.dumps({"method": method, "params": {"threadId": _ACTIVE.thread_id, **ids}}))
+    kind = useful_activity_kind(chunk, False)
+    if kind is not None:
         deadlines.record_useful(4.0, kind)
-        assert deadlines.idle_deadline == 9.0
+    if enabled and ids.get("turnId") == _ACTIVE.turn_id:
+        assert chunk is not None and chunk.tool_activity is True
+        assert kind is ActivityKind.TOOL_CALLS and deadlines.idle_deadline == 9.0
     else:
         assert chunk is None and deadlines.idle_deadline == 5.0
 
@@ -271,17 +279,16 @@ def test_codex_suppression_activity(monkeypatch: pytest.MonkeyPatch, enabled: bo
 def test_codex_suppression_binding(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BRIDGE_RESIDENT_TOOL_ACTIVITY_ENABLED", "1")
     driver = CodexAppServerV2Driver()
-    build = getattr(driver, "build_turn_options", None)
-    assert callable(build) and "-c" in _args(build({}, _envelope()))
+    assert "-c" in _args(driver.build_turn_options({}, _envelope()))
     driver._state = _ACTIVE
     method = "item/commandExecution/outputDelta"
     own = _item("commandExecution", method)
     other = _item("commandExecution", method, turn="other")
     before = activity.item_activity_chunk(own)
-    with _bind_active_turn("th-private", "other"):
+    with activity.bind_active_turn("th-private", "other"):
         assert activity.item_activity_chunk(own) is None
         with pytest.raises(RuntimeError, match="test"):
-            with _bind_active_turn("th-private", "tu-private"):
+            with activity.bind_active_turn("th-private", "tu-private"):
                 assert activity.item_activity_chunk(own) is not None
                 raise RuntimeError("test")
         assert activity.item_activity_chunk(own) is None

@@ -38,6 +38,6 @@ def item_activity_chunk(payload: Mapping[str, object]) -> DecodedChunk | None:
         if active_tid is not None and params.get("threadId") != active_tid:
             return None
         turn_id = params.get("turnId")
-        if active_turn_id is not None and turn_id is not None and turn_id != active_turn_id:
+        if active_turn_id is not None and turn_id != active_turn_id:
             return None
     return DecodedChunk(tool_activity=True)

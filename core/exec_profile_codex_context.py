@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import ChainMap
 from collections.abc import Mapping
 from typing import Any, cast
 
@@ -87,7 +88,10 @@ def _thread_event(ctx: Mapping[str, Any], zc: bool) -> ProtocolEvent:
     suppress = _desired_suppress_tools(ctx, zc)
     params["suppress_tools"] = suppress
     if suppress and not zc and not is_server_exec_plan(plan):
-        params["config"] = build_codex_suppression_config(ctx_env)
+        # При явном service tier в eff_env остаются только ключи tier.
+        if eff_env is not None:
+            eff_env = ChainMap(dict(eff_env), os.environ)
+        params["config"] = build_codex_suppression_config(eff_env)
     if is_server_exec_plan(plan) and not zc and isinstance(plan, ExecPlan):
         params["cwd"] = plan.canonical_cwd or params.get("cwd")
     return ProtocolEvent(EventKind.START_THREAD, params, flag_state=flag_state)
@@ -106,9 +110,13 @@ def prepare_codex_v2_turn(
     if state.phase is ProtocolPhase.IDLE:
         return False
     if (not server_exec and not is_server_exec_plan(state.exec_plan)
-            and bool(state.suppress_tools) == desired_suppress
-            and not zc and not state.zero_canon and state.thread_id is not None and not ctx.get("new_thread")):
-        return True
+            and not zc and not state.zero_canon and state.thread_id is not None):
+        suppressed = bool(state.suppress_tools)
+        # Новый thread/start не отменяет запреты из стартового argv процесса.
+        if suppressed and not desired_suppress:
+            return False
+        if suppressed == desired_suppress and not ctx.get("new_thread"):
+            return True
     try:
         effects = driver._apply(_thread_event(ctx, zc))
         if driver._state.phase is ProtocolPhase.FAILED:

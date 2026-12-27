@@ -119,6 +119,19 @@ def _plan(state: _State, payload: Mapping[str, object], thread: bool) -> ExecPla
     return plan
 
 
+def _merge_suppression_config(existing: object) -> dict[str, object]:
+    merged = dict(_mapping(existing))
+    policy = build_codex_suppression_config()
+    for section in ("features", "tools"):
+        entries = dict(_mapping(merged.get(section)))
+        for key, value in _mapping(policy[section]).items():
+            if isinstance(value, Mapping):
+                value = {**_mapping(entries.get(key)), **_mapping(value)}
+            entries[key] = value
+        policy[section] = entries
+    return {**merged, **policy}
+
+
 def _policy_frame[E: _Payload](
     state: _State, effect: E, plan: ExecPlan | None, thread: bool,
 ) -> E:
@@ -129,8 +142,8 @@ def _policy_frame[E: _Payload](
         params.update(policy(plan, zero_canon=False, suppress_tools=state.suppress_tools))
         if thread and plan is not None and plan.canonical_cwd is not None:
             params["cwd"] = plan.canonical_cwd
-    elif thread and not state.zero_canon and state.suppress_tools and "config" not in params:
-        params["config"] = build_codex_suppression_config()
+    elif thread and not state.zero_canon and state.suppress_tools:
+        params["config"] = _merge_suppression_config(params.get("config"))
     frame["params"] = params
     return replace(effect, payload=frame)
 
