@@ -957,6 +957,263 @@ class TestRw002Profiles(unittest.TestCase):
             self.assertEqual(len(found), 1)
             self.assertIsNone(found[0][2])
 
+    def test_rw002_strip_yaml_comment_quote_and_boundary_aware(self):
+        """RW-002: _strip_yaml_comment режет `#` только вне кавычек и только в начале или после пробела."""
+        self.assertEqual(bg._strip_yaml_comment("500000  # bytes"), "500000")
+        self.assertEqual(bg._strip_yaml_comment("500000#bytes"), "500000#bytes")
+        self.assertEqual(bg._strip_yaml_comment("false#true"), "false#true")
+        self.assertEqual(bg._strip_yaml_comment("# full comment"), "")
+        self.assertEqual(
+            bg._strip_yaml_comment("'hello # world' # trailing"), "'hello # world'"
+        )
+        self.assertEqual(
+            bg._strip_yaml_comment('"hello \\" # world" # trailing'),
+            '"hello \\" # world"',
+        )
+        self.assertEqual(
+            bg._strip_yaml_comment("'it''s # fine' # trailing"), "'it''s # fine'"
+        )
+
+    def test_rw002_council_yaml_fail_closed_regressions(self):
+        """RW-002: регрессии Совета — id не первым ключом, кавыченный ключ, flow, name до id,
+        вложенный other->config->maxBytes и disabled: false#true."""
+        good_bundle = (
+            "- insert:\n"
+            "    - id: project-instructions\n"
+            "      name: dsh-project-instructions\n"
+            "      config:\n"
+            "        maxBytes: 500000\n"
+            "        order: 9600\n"
+        )
+        # 1. Корректные нестандартные порядки ключей должны разбираться.
+        self.assertEqual(
+            bg.parse_project_instructions_maxbytes(
+                "- name: dsh-project-instructions\n"
+                "  disabled: false  # enabled\n"
+                "  id: project-instructions\n"
+                "  config:\n"
+                "    maxBytes: 300000  # bytes\n"
+            ),
+            300000,
+        )
+        self.assertEqual(
+            bg.parse_project_instructions_maxbytes(
+                '- "id": "project-instructions"\n'
+                '  "name": "dsh-project-instructions"\n'
+                '  "config":\n'
+                '    "maxBytes": 250000\n'
+            ),
+            250000,
+        )
+        # 2. Обходы _has_declared_plugin в мигрированном профиле не должны откатываться на бандл.
+        no_fallback_overrides = [
+            (
+                "disabled_before_id_project",
+                "- disabled: true\n"
+                "  id: project-instructions\n"
+                "  config:\n"
+                "    maxBytes: 300000\n",
+            ),
+            (
+                "quoted_id_key_disabled",
+                '- "id": project-instructions\n'
+                "  disabled: true\n"
+                "  config:\n"
+                "    maxBytes: 300000\n",
+            ),
+            (
+                "flow_project_instructions_disabled",
+                "- {id: project-instructions, disabled: true}\n",
+            ),
+            (
+                "name_before_id_project_disabled",
+                "- name: dsh-project-instructions\n"
+                "  disabled: true\n"
+                "  id: project-instructions\n"
+                "  config:\n"
+                "    maxBytes: 300000\n",
+            ),
+            (
+                "name_agent_instructions_before_id",
+                "- name: '@deepseek-ai/dsh-agent-instructions'\n"
+                "  id: custom-agent-instr\n"
+                "  config:\n"
+                "    maxBytes: 300000\n",
+            ),
+            (
+                "disabled_before_id_agent_instructions",
+                "- disabled: true\n"
+                "  id: agent-instructions\n"
+                "  config:\n"
+                "    maxBytes: 300000\n",
+            ),
+            (
+                "nested_other_config_maxbytes",
+                "- id: project-instructions\n"
+                "  name: dsh-project-instructions\n"
+                "  other:\n"
+                "    config:\n"
+                "      maxBytes: 500000\n",
+            ),
+            (
+                "nested_other_config_maxbytes_with_valid_config",
+                "- id: project-instructions\n"
+                "  name: dsh-project-instructions\n"
+                "  config:\n"
+                "    maxBytes: 500000\n"
+                "  other:\n"
+                "    config:\n"
+                "      maxBytes: 123\n",
+            ),
+            (
+                "disabled_false_hash_true",
+                "- id: project-instructions\n"
+                "  name: dsh-project-instructions\n"
+                "  disabled: false#true\n"
+                "  config:\n"
+                "    maxBytes: 500000\n",
+            ),
+            (
+                "maxbytes_hash_suffix",
+                "- id: project-instructions\n"
+                "  name: dsh-project-instructions\n"
+                "  config:\n"
+                "    maxBytes: 500000#bytes\n",
+            ),
+            (
+                "name_project_without_id",
+                "- name: dsh-project-instructions\n"
+                "  config:\n"
+                "    maxBytes: 500000\n",
+            ),
+            (
+                "merge_key_in_entry",
+                "- id: project-instructions\n"
+                "  <<: *base\n"
+                "  config:\n"
+                "    maxBytes: 500000\n",
+            ),
+            (
+                "config_as_list",
+                "- id: project-instructions\n"
+                "  config:\n"
+                "    - maxBytes: 500000\n",
+            ),
+        ]
+        for label, profile_patch in no_fallback_overrides:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                profs = Path(tmp) / "profiles"
+                self._write_migrated_profile(
+                    profs,
+                    "desktop",
+                    profile_patch=profile_patch,
+                    bundle_patch=good_bundle,
+                )
+                found = bg.find_profiles(str(profs))
+                self.assertEqual(len(found), 1, label)
+                self.assertIsNone(found[0][2], label)
+
+    def test_rw002_council_acp_and_preset_bypass_regressions(self):
+        """RW-002: acp не пропускается при flow, id не первым ключом, кавыченном id, name или preset."""
+        acp_cases = [
+            ("flow_agent_instructions", "- {id: agent-instructions}\n"),
+            (
+                "flow_project_instructions",
+                "- {id: project-instructions, disabled: true}\n",
+            ),
+            (
+                "disabled_before_id_project",
+                "- disabled: true\n  id: project-instructions\n",
+            ),
+            ("quoted_id_agent", '- "id": agent-instructions\n'),
+            (
+                "name_agent_before_id",
+                "- name: '@deepseek-ai/dsh-agent-instructions'\n  id: custom\n",
+            ),
+            (
+                "name_project_before_id",
+                "- name: dsh-project-instructions\n  id: custom\n",
+            ),
+            (
+                "flow_plugins_list",
+                "plugins: [{id: agent-instructions}]\n",
+            ),
+            (
+                "disabled_before_preset_id",
+                "- disabled: false\n  id: preset-minimal\n",
+            ),
+            ("quoted_preset_id", '- "id": preset-standard\n'),
+        ]
+        for label, profile_patch in acp_cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                profs = Path(tmp) / "profiles"
+                self._write_migrated_profile(
+                    profs,
+                    "acp",
+                    bundles=["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-acp-app"],
+                    profile_patch=profile_patch,
+                )
+                found = bg.find_profiles(str(profs))
+                self.assertEqual(len(found), 1, label)
+                self.assertEqual(found[0][0], "acp", label)
+                self.assertIsNone(found[0][2], label)
+
+        # preset-minimal с id не первым ключом также должен блокировать presetless fallback.
+        self.assertIsNone(
+            bg.parse_profile_maxbytes(
+                "- disabled: false\n"
+                "  id: preset-minimal\n"
+                "- id: agent-instructions\n"
+                "  config:\n"
+                "    maxBytes: 500000\n"
+            )
+        )
+
+    def test_rw002_cordis_js_scalar_list_item_allowed_only_when_safe(self):
+        """RW-002: безопасный скаляр `- !!js \"process.env.HOME\"` не ломает мигрированный профиль,
+        а подозрительные теги (`- !!js \"{id: project-instructions}\"`, `- !include ...`) — fail-closed."""
+        bundle_patch = (
+            "- insert:\n"
+            "    - id: project-instructions\n"
+            "      name: dsh-project-instructions\n"
+            "      config:\n"
+            "        maxBytes: 500000\n"
+            "        order: 9600\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            profs = Path(tmp) / "profiles"
+            self._write_migrated_profile(
+                profs,
+                "desktop",
+                profile_patch=(
+                    "- id: tool-bash\n"
+                    "  config:\n"
+                    "    env:\n"
+                    '      - !!js "process.env.HOME"\n'
+                ),
+                bundle_patch=bundle_patch,
+            )
+            self.assertEqual(
+                [(n, mb) for n, _p, mb in bg.find_profiles(str(profs))],
+                [("desktop", 500000)],
+            )
+        for label, bad_patch in (
+            ("js_with_flow_plugin", '- !!js "{id: project-instructions}"\n'),
+            ("unknown_tag", "- !include extra.yml\n"),
+            ("js_with_maxbytes", '- !!js "maxBytes"\n'),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                profs = Path(tmp) / "profiles"
+                self._write_migrated_profile(
+                    profs,
+                    "desktop",
+                    profile_patch=bad_patch,
+                    bundle_patch=bundle_patch,
+                )
+                found = bg.find_profiles(str(profs))
+                self.assertEqual(len(found), 1, label)
+                self.assertIsNone(found[0][2], label)
+
 
 class TestTm018Guard(unittest.TestCase):
     """TM-018: коды выхода 0/1/2, граница предела блока, рост канона, рекомендуемый maxBytes."""
