@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from email.message import Message
+import json
 import logging
+import re
 from typing import Literal, cast
 
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
@@ -40,18 +42,29 @@ def _scoped_session(ctx: TurnContext) -> str:
     return scoped if isinstance(scoped, str) and scoped.isprintable() and scoped.strip() == scoped else ""
 
 
-def _affinity(ctx: TurnContext, scoped: str) -> tuple[AffinitySource, str]:
-    if subagent := extract_subagent_id(ctx):
-        return "subagent", subagent
-    if scoped:
-        return "scoped", scoped
+def _chat_header(ctx: TurnContext) -> str:
     headers: object = getattr(ctx.handler, "headers", None)
     if isinstance(headers, (Mapping, Message)):
         # HTTPMessage реализует нужные операции доступа, включая get_all для дублей.
         chat = resolve_chat_key(None, headers=cast("Mapping[str, object]", headers), sources=(SRC_HEADER_CHAT_ID,))
         if chat.keyed:
-            return "chat_header", chat.value
-    return "none", ""
+            return chat.value
+    return ""
+
+
+def _affinity(ctx: TurnContext, scoped: str) -> tuple[AffinitySource, str, str]:
+    subagent = extract_subagent_id(ctx)
+    conversation = scoped or _chat_header(ctx)
+    source: AffinitySource = "scoped" if scoped else "chat_header"
+    if subagent and conversation:
+        # Отдельный профиль исключает совпадение пары с одиночным subagent ID.
+        pair = json.dumps([subagent, conversation], separators=(",", ":"))
+        return "subagent", pair, f"subagent:{source}"
+    if subagent:
+        return "subagent", subagent, "subagent"
+    if conversation:
+        return source, conversation, source
+    return "none", "", "none"
 
 
 def encode_checked(prompt: str, driver: AgyStreamJsonDriver, policy: PoolPolicy) -> bytes | str:
@@ -67,6 +80,16 @@ def encode_checked(prompt: str, driver: AgyStreamJsonDriver, policy: PoolPolicy)
 def classify_eligibility(
     ctx: TurnContext, driver: AgyStreamJsonDriver, policy: PoolPolicy, *, check_frame: bool = True,
 ) -> EligibilityDecision:
+    try:
+        return _classify_eligibility(ctx, driver, policy, check_frame=check_frame)
+    except Exception:
+        # execute_if_eligible запишет безопасную причину и оставит запрос холодному пути.
+        return EligibilityDecision(False, "classification_error")
+
+
+def _classify_eligibility(
+    ctx: TurnContext, driver: AgyStreamJsonDriver, policy: PoolPolicy, *, check_frame: bool,
+) -> EligibilityDecision:
     if is_zero_canon_turn(ctx):
         return EligibilityDecision(False, "zero_canon")
     if ctx.images:
@@ -76,10 +99,10 @@ def classify_eligibility(
     scoped = _scoped_session(ctx)
     if ctx.conversation_id and not scoped:
         return EligibilityDecision(False, "external_conversation_id")
-    source, affinity = _affinity(ctx, scoped)
+    source, affinity, affinity_profile = _affinity(ctx, scoped)
     if not affinity:
         return EligibilityDecision(False, "missing_affinity_key")
-    profile = f"standard:em={int(ctx.emulate_tools)}:{source}"
+    profile = f"standard:em={int(ctx.emulate_tools)}:{affinity_profile}"
     key = ResidentAffinityKey(ctx.owner_hash, affinity, ctx.target_model or ctx.model, ctx.effort, profile)
     # При наличии слота лимит применяется к дельте; публичный вызов проверяет полный кадр.
     encoded = encode_checked(ctx.prompt, driver, policy) if check_frame else b""
@@ -92,9 +115,12 @@ def log_pool_decision(
     ctx: TurnContext, source: AffinitySource, action: PoolAction, reason: str, *,
     delta_len: int, frame_bytes: int,
 ) -> None:
+    if not _LOG.isEnabledFor(logging.INFO):
+        return
     model = ctx.target_model or ctx.model
+    safe_model = model if re.fullmatch(r"[A-Za-z0-9._:/-]+", model) else "invalid"
     _LOG.info(
         "agy_resident_pool_decision action=%s reason=%s model=%s emulate_tools=%s "
         "affinity_src=%s prompt_len=%d delta_len=%d frame_bytes=%d",
-        action, reason, "_".join(model.split()), ctx.emulate_tools, source, len(ctx.prompt), delta_len, frame_bytes,
+        action, reason, safe_model, ctx.emulate_tools, source, len(ctx.prompt), delta_len, frame_bytes,
     )

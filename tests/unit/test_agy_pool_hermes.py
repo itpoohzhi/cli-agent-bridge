@@ -9,10 +9,14 @@ import json
 import os
 from pathlib import Path
 import sys
+from threading import Lock
+from unittest.mock import Mock
 
 import pytest
 
+from adapters.stdio_drivers import agy_pool_eligibility
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
+from adapters.stdio_drivers.agy_pool_session import PoolTurnStream
 from adapters.stdio_drivers.agy_stream_driver import PoolDeps, ResidentAgyPool
 from adapters.stdio_drivers.agy_stream_transport import (
     SubprocessWorkerTransport, WorkerTransport, classify_eligibility,
@@ -113,14 +117,33 @@ def test_affinity_priority_and_external_id() -> None:
     assert plain.key is not None and scoped.key.profile_tag != plain.key.profile_tag
     headers = Message()
     headers["X-Subagent-Id"] = "same"
-    assert classify_eligibility(replace(ctx, handler=Handler(headers)), driver, policy).affinity_src == "subagent"
+    ctx, fallback = replace(ctx, handler=Handler(headers)), replace(fallback, handler=Handler(headers))
+    identity = ctx.resident_identity
+    assert identity is not None
+    affinity_keys: set[str] = set()
+    for session in ("first", "second"):
+        decision = classify_eligibility(replace(ctx, resident_identity=replace(identity, scoped_session_id=session)), driver, policy)
+        assert decision.affinity_src == "subagent" and decision.key is not None
+        affinity_keys.add(decision.key.canonical_key())
+    for invalid in (replace(identity, ephemeral=True), replace(identity, principal_hash="other")):
+        assert classify_eligibility(replace(ctx, resident_identity=invalid), driver, policy).reason == "external_conversation_id"
+    bare = classify_eligibility(fallback, driver, policy)
+    assert bare.key is not None and bare.key.subagent_id == "same"
+    for chat_id in ("first", "second"):
+        headers["X-DSH-Chat-ID"] = chat_id
+        decision = classify_eligibility(fallback, driver, policy)
+        assert decision.affinity_src == "subagent" and decision.key is not None
+        affinity_keys.add(decision.key.canonical_key())
+        del headers["X-DSH-Chat-ID"]
+    affinity_keys.add(bare.key.canonical_key())
+    assert len(affinity_keys) == 5
     headers["X-DSH-Chat-ID"], headers["x-dsh-chat-id"] = "a", "b"
-    assert classify_eligibility(replace(fallback, handler=Handler(headers)), driver, policy).affinity_src == "subagent"
+    assert classify_eligibility(fallback, driver, policy).key == bare.key
     del headers["X-Subagent-Id"]
     assert classify_eligibility(replace(fallback, handler=Handler(headers)), driver, policy).reason == "missing_affinity_key"
 
 
-def test_plain_resume_reconcile_and_log(workers: tuple[ResidentAgyPool, list[Worker]], caplog: pytest.LogCaptureFixture) -> None:
+def test_plain_resume_reconcile_and_log(workers: tuple[ResidentAgyPool, list[Worker]], caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> None:
     pool, created = workers
     caplog.set_level("INFO")
     delivered: list[tuple[str, str]] = []
@@ -140,10 +163,14 @@ def test_plain_resume_reconcile_and_log(workers: tuple[ResidentAgyPool, list[Wor
     _ = _run(pool, replace(ctx, prompt="rewritten"))
     assert len(created) == 2 and created[0].terminated == 1
     assert created[1].frames == [driver.encode_turn("rewritten")]
-    assert pool.execute_if_eligible(replace(ctx, owner_hash="unknown"), None) is None
+    assert pool.execute_if_eligible(replace(ctx, owner_hash="unknown", model="m\ninjected=true"), None) is None
+    monkeypatch.setattr(agy_pool_eligibility, "_affinity", Mock(side_effect=RuntimeError("private failure")))
+    assert pool.execute_if_eligible(ctx, None) is None
     decisions = [r.getMessage() for r in caplog.records if r.getMessage().startswith("agy_resident_pool_decision ")]
-    assert [s.split()[1] for s in decisions] == ["action=hit_cold", "action=hit_reuse", "action=retire_respawn", "action=fallback"]
+    assert [s.split()[1] for s in decisions] == ["action=hit_cold", "action=hit_reuse", "action=retire_respawn", "action=fallback", "action=fallback"]
     assert "reason=prompt_rewritten" in decisions[2] and "affinity_src=scoped" in decisions[1]
+    assert "model=invalid" in decisions[3] and "reason=classification_error model=m " in decisions[4]
+    assert "injected=true" not in caplog.text and "private failure" not in caplog.text
     assert all(ctx.prompt not in msg and "hmac-1" not in msg and "chat-1" not in msg for msg in decisions)
 
 
@@ -232,6 +259,23 @@ def test_empty_echo_retires_slot(workers: tuple[ResidentAgyPool, list[Worker]], 
     assert created[0].terminated == 1
     _ = _run(pool, _ctx())
     assert len(created) == 2 and len(created[0].frames) == 1
+
+
+@pytest.mark.parametrize("reasoning,content", [("think", ""), ("think", "mixed"), ("", "flush")])
+def test_tool_stream_stops_on_writer_refusal(reasoning: str, content: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    refuse = Mock(return_value=False)
+    def chunks(worker: Worker, timeout_s: float, *, cancel_fn: Callable[[], bool] | None = None) -> Iterator[bytes]:
+        yield (json.dumps({"reasoning": reasoning, "content": content}) + "\n").encode()
+        assert not reasoning, "transport read past the rejected reasoning"
+        yield b'{"event":"result","result":{"status":"ok"}}\n'
+
+    monkeypatch.setattr(Worker, "iter_chunks", chunks)
+    stream = PoolTurnStream(_ctx(emulate=True), refuse, Lock(), lambda: True)
+    stream.read(AgyStreamJsonDriver(), Worker(), b"test", 1.0)
+    assert refuse.call_count == int(bool(reasoning))
+    result = stream.finish()
+    assert (result.state, result.err) == ("error", "client_disconnected")
+    refuse.assert_called_once_with("reasoning" if reasoning else "content", reasoning or content)
 
 
 def test_init_cleanup_exception_preserves_pool_error(monkeypatch: pytest.MonkeyPatch) -> None:

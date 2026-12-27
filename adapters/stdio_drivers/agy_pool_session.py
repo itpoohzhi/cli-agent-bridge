@@ -16,7 +16,9 @@ from core.agy_conversation_store import PromptCheckpoint
 from core.agy_resume_plan import TurnShape, build_echo, make_checkpoint, select_delta, shape_fingerprint
 from core.agy_resident_home import PoolPolicy
 from core.backend_adapter import StreamSink, TurnContext, TurnResult
+from core.stdio_resident.disconnect_guard import is_client_disconnected_error
 from core.stdio_resident.protocol_driver import DecodedChunk
+from core.stdio_resident.runtime_types import ResidentStreamError
 from core.stdio_resident.terminal_reconcile import TerminalTextReconciler
 
 
@@ -95,8 +97,14 @@ class PoolTurnStream:
         if self._bridge is None:
             return emit_chunk(self._forward if self._writer is not None else None, chunk, acc)
         self._bridge.on_delta_tool_calls(chunk.tool_calls)
-        _ = self._bridge.on_sse_event("reasoning", chunk.reasoning)
-        return self._bridge.on_sse_event("content", chunk.text)
+        try:
+            if not self._bridge.on_sse_event("reasoning", chunk.reasoning):
+                return False
+            return self._bridge.on_sse_event("content", chunk.text)
+        except ResidentStreamError as exc:
+            if not acc.err or not is_client_disconnected_error(exc):
+                raise
+            return False
 
     def _consume_line(self, driver: AgyStreamJsonDriver, line: str) -> bool:
         if not line.strip():
@@ -146,7 +154,15 @@ class PoolTurnStream:
             if self._cancelled():
                 return self.fail("cancelled")
             if self._bridge is not None:
-                return replace(self._bridge.finalize(), usage=acc.usage, zero_canon_clean_home=False)
+                try:
+                    final = self._bridge.finalize()
+                except ResidentStreamError as exc:
+                    if not acc.err or not is_client_disconnected_error(exc):
+                        raise
+                    return self.fail(acc.err)
+                if acc.err:
+                    return self.fail(acc.err)
+                return replace(final, usage=acc.usage, zero_canon_clean_home=False)
         return TurnResult(
             state="done", rc=0, text="".join(acc.texts), reasoning="".join(acc.reasonings),
             usage=acc.usage, zero_canon_clean_home=False,
