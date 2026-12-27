@@ -256,3 +256,93 @@ def test_empty_echo_retires_slot(workers: tuple[ResidentAgyPool, list[Worker]], 
     _ = _run(pool, _ctx())
     assert len(created) == 2 and len(created[0].frames) == 1
 
+
+_BUDGET_REUSE_CASES: tuple[tuple[float, float, str, list[str], list[int], str], ...] = (
+    (1200.0, 7200.0, "retire_respawn", ["3600s", "7200s"], [1, 1], "print_timeout_insufficient"),
+    (1200.0, 3600.0, "hit_reuse", ["3600s"], [2], "resumed"),
+    (7200.0, 1200.0, "hit_reuse", ["7200s"], [2], "resumed"),
+    (3600.0, 3600.1, "retire_respawn", ["3600s", "3601s"], [1, 1], "print_timeout_insufficient"),
+    (3600.1, 3600.9, "hit_reuse", ["3601s"], [2], "resumed"),
+)
+
+
+def _budget_pool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    policy: PoolPolicy | None = None,
+) -> tuple[ResidentAgyPool, list[Worker], list[str]]:
+    monkeypatch.setattr(AgyStreamJsonDriver, "build_env", lambda self, env, turn_sandbox=None: dict(env))
+    source = tmp_path / "source"
+    auth = source / AGY_ZC_AUTH_RELPATHS[0]
+    auth.parent.mkdir(parents=True)
+    auth.write_text('{"token":"stub"}', encoding="utf-8")
+    created: list[Worker] = []
+    argvs: list[str] = []
+
+    def spawn(argv: list[str], env: Mapping[str, str], cwd: str | None) -> WorkerTransport:
+        _ = env, cwd
+        assert argv.count("--print-timeout") == 1
+        argvs.append(argv[argv.index("--print-timeout") + 1])
+        worker = Worker()
+        created.append(worker)
+        return worker
+
+    deps = PoolDeps(transport_factory=spawn, source_home=source, free_mem_fn=lambda: 75, total_mem_fn=lambda: 65536)
+    pool = ResidentAgyPool("fake-agy", ResidentHomeStore(tmp_path / "homes"), policy=policy or PoolPolicy(), deps=deps)
+    return pool, created, argvs
+
+
+@pytest.mark.parametrize(("cap1", "cap2", "action", "expected_argvs", "expected_frames", "reason"), _BUDGET_REUSE_CASES)
+def test_print_timeout_reuse_matrix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    cap1: float,
+    cap2: float,
+    action: str,
+    expected_argvs: list[str],
+    expected_frames: list[int],
+    reason: str,
+) -> None:
+    caplog.set_level("INFO")
+    pool, created, argvs = _budget_pool(tmp_path, monkeypatch)
+    driver = AgyStreamJsonDriver()
+    tail = "\n\n[assistant]\nответ\n\n[user]\nnext"
+    ctx = replace(_ctx(), safety_cap_s=cap1)
+    next_ctx = replace(ctx, prompt=ctx.prompt + tail, safety_cap_s=cap2)
+    try:
+        first = _run(pool, ctx)
+        second = _run(pool, next_ctx)
+        assert first.text == "ответ" and second.text == "ответ"
+        assert argvs == expected_argvs
+        assert [len(w.frames) for w in created] == expected_frames
+        assert created[0].frames[0] == driver.encode_turn(ctx.prompt)
+        if action == "retire_respawn":
+            assert created[0].terminated == 1
+            assert created[1].frames == [driver.encode_turn(next_ctx.prompt)]
+        else:
+            assert created[0].terminated == 0
+            assert created[0].frames[1] == driver.encode_turn(tail)
+        assert f"action={action} reason={reason}" in caplog.text
+    finally:
+        pool.shutdown()
+
+
+def test_insufficient_timeout_unconfirmed_reap_blocks_second_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO")
+    pool, created, argvs = _budget_pool(tmp_path, monkeypatch, policy=PoolPolicy(reap_timeout_s=0.05))
+    tail = "\n\n[assistant]\nответ\n\n[user]\nnext"
+    ctx = replace(_ctx(), safety_cap_s=1200.0)
+    next_ctx = replace(ctx, prompt=ctx.prompt + tail, safety_cap_s=7200.0)
+    try:
+        _ = _run(pool, ctx)
+        assert argvs == ["3600s"] and len(created) == 1
+        monkeypatch.setattr(created[0], "terminate_group", lambda timeout_s: False)
+        assert pool.execute_if_eligible(next_ctx, None) is None
+        assert len(created) == 1 and len(created[0].frames) == 1
+        assert "action=fallback reason=slot_reap_unconfirmed" in caplog.text
+    finally:
+        pool.shutdown()

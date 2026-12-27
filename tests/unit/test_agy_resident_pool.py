@@ -1,7 +1,7 @@
 """L1+L2 тесты WS-F: резидентный пул Antigravity, изоляция, бюджет и PGID cleanup."""
 from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from typing import cast
+from unittest.mock import Mock
 import pytest
 from adapters import ADAPTER_KINDS
 from adapters.agy_adapter import AGY_RESIDENT_POOL_ENABLED, AgyBackendAdapter
@@ -18,6 +19,7 @@ from adapters.agy_config import AgyConfigResolver
 from adapters.agy_runtime import AgyRuntime
 from adapters.agy_state import AgyAdapterState
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
+from adapters.stdio_drivers.agy_pool_session import extract_spawn_print_timeout_s, print_timeout_budget_s
 from adapters.stdio_drivers.agy_stream_driver import NdjsonLineBuffer, PoolDeps, ResidentAgyPool, SubprocessWorkerTransport, WorkerTransport, _Slot, classify_eligibility
 from core.agy_resident_home import PoolPolicy, ResidentAffinityKey, ResidentHomeError, ResidentHomeStore, SLOT_TRANSITIONS, SlotEvent, SlotState, compute_host_budget, extract_subagent_id, transition_slot
 from core.agy_zero_canon import AGY_ZC_AUTH_RELPATHS
@@ -344,3 +346,77 @@ def test_create_slot_passes_safety_cap_as_print_timeout(
         argv = captured.pop()
         assert argv.count("--print-timeout") == 1, subagent_id
         assert argv[argv.index("--print-timeout") + 1] == expected, subagent_id
+
+
+_FALLBACK_CASES: tuple[tuple[object, object, float], ...] = (
+    (10**400, 10**400, 3600.0),
+    (10**400, 3600.0, 3600.0),
+    (1200.0, 10**400, 3600.0),
+    (None, 10**400, 3600.0),
+    (float("nan"), 3600.0, 3600.0),
+    (100000.0, 3600.0, 86400.0),
+    (3600.1, 3600.0, 3600.1),
+    (7200.0, 3600.0, 7200.0),
+    (7200.0, "bad", 7200.0),
+    (None, 0.25, 1.0),
+    (None, True, 3600.0),
+    (None, float("inf"), 3600.0),
+    (None, -5.0, 3600.0),
+    (None, "7200", 7200.0),
+)
+
+_INVALID_ARGV_CASES: tuple[tuple[str, ...], ...] = (
+    ("agy", "--input-format", "stream-json"),
+    ("agy", "--print-timeout", "0s"),
+    ("agy", "--print-timeout", "1200s"),
+    ("agy", "--print-timeout=3600s"),
+    ("agy", "--print-timeout", "3600s", "--print-timeout", "3600s"),
+    ("agy", "--", "--print-timeout", "3600s"),
+)
+
+
+@pytest.mark.parametrize(("raw", "fallback", "expected"), _FALLBACK_CASES)
+def test_print_timeout_budget_normalizes_fallback_first(
+    monkeypatch: pytest.MonkeyPatch, raw: object, fallback: object, expected: float
+) -> None:
+    monkeypatch.setenv("AGY_RESIDENT_TTL_S", "9999")
+    ctx = replace(_ctx(), safety_cap_s=raw)  # type: ignore[arg-type]
+    assert print_timeout_budget_s(ctx, cast(float, fallback)) == expected
+
+
+@pytest.mark.parametrize("bad_argv", _INVALID_ARGV_CASES)
+def test_create_slot_rejects_invalid_spawn_argv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    bad_argv: tuple[str, ...],
+) -> None:
+    caplog.set_level("INFO")
+    monkeypatch.setattr(AgyStreamJsonDriver, "build_argv", lambda self, base, opts: list(bad_argv))
+    monkeypatch.setattr(AgyStreamJsonDriver, "build_env", lambda self, e, turn_sandbox=None: dict(e))
+    case_dir = tmp_path / "slot"
+    case_dir.mkdir()
+    home_store = Mock(spec=ResidentHomeStore)
+    home_store.prepare_slot_home.return_value = case_dir
+    transport_factory = Mock()
+    pool = ResidentAgyPool(
+        "agy",
+        home_store,
+        deps=PoolDeps(
+            transport_factory=transport_factory,
+            free_mem_fn=lambda: 100,
+            total_mem_fn=lambda: 65536,
+            source_home=case_dir,
+        ),
+    )
+    assert pool.execute_if_eligible(_ctx(sub_id="coder-bad"), None) is None
+    transport_factory.assert_not_called()
+    home_store.remove_slot_home.assert_called_once_with(case_dir)
+    assert not pool._slots
+    assert "action=fallback reason=slot_unavailable" in caplog.text
+
+
+def test_extract_spawn_print_timeout_s_direct() -> None:
+    assert extract_spawn_print_timeout_s(["agy", "--print-timeout", "3600s"], 3600) == 3600
+    assert extract_spawn_print_timeout_s(["agy", "--print-timeout", "3600s"], True) is None
+    assert extract_spawn_print_timeout_s(["agy", "--print-timeout", "0s"], 0) is None
