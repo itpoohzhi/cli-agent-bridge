@@ -28,7 +28,14 @@ from core.stdio_resident.codex_driver import CodexAppServerV2Driver
 from core.stdio_resident.codex_protocol_fsm import (
     EffectKind, EventKind, ProtocolEffect, ProtocolEvent, ProtocolPhase, ProtocolState, transition,
 )
-from core.stdio_resident.codex_tool_suppression import build_codex_suppression_config, build_codex_turn_options
+from core.prompt_rendering import _TOOL_CALL_MARKER_RE  # pyright: ignore[reportPrivateUsage]
+from core.stdio_resident.codex_tool_suppression import (
+    SUPPRESSION_BASE_INSTRUCTIONS,
+    SUPPRESSION_DEVELOPER_INSTRUCTIONS,
+    SUPPRESSION_SLIM_CONFIG,
+    build_codex_suppression_config,
+    build_codex_turn_options,
+)
 from core.stdio_resident.config import StdioPoolConfig, suppress_builtin_tools_enabled
 from core.stdio_resident.runtime_wire import build_turn_deadlines
 from core.timeout_ladder import ActivityKind
@@ -105,6 +112,7 @@ def _args(options: Mapping[str, object]) -> list[str]:
 def test_codex_suppression_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     features = resolve_disabled_features({}) + ("code_mode", "code_mode_only", "multi_agent_v2", "standalone_web_search")
     expected = {
+        **SUPPRESSION_SLIM_CONFIG,
         "features": dict.fromkeys(features, False), "agents": {"enabled": False}, "web_search": "disabled",
         "tools": {"update_plan": {"enabled": False}, "experimental_request_user_input": {"enabled": False}},
     }
@@ -153,8 +161,13 @@ def test_codex_suppression_context_wire(mode: str) -> None:
         assert state.suppress_tools is suppressed and driver.protocol_state.suppress_tools is suppressed
     if suppressed:
         assert thread["config"] == build_codex_suppression_config()
+        assert thread["baseInstructions"] == SUPPRESSION_BASE_INSTRUCTIONS
+        assert thread["developerInstructions"] == SUPPRESSION_DEVELOPER_INSTRUCTIONS
     else:
         assert "config" not in thread
+        if not zc:
+            assert "baseInstructions" not in thread
+            assert "developerInstructions" not in thread
     if suppressed or zc:
         assert thread["sandbox"] == "read-only" and thread["approvalPolicy"] == "never"
         assert turn["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
@@ -298,3 +311,33 @@ def test_codex_suppression_binding(monkeypatch: pytest.MonkeyPatch) -> None:
         assert activity.item_activity_chunk(own) is None
         assert activity.item_activity_chunk(other) is not None
     assert activity.item_activity_chunk(own) == before
+
+
+def test_codex_suppression_instructions_tag_free_and_isolated() -> None:
+    for text in (SUPPRESSION_BASE_INSTRUCTIONS, SUPPRESSION_DEVELOPER_INSTRUCTIONS):
+        assert _TOOL_CALL_MARKER_RE.search(text) is None
+        for forbidden in ("<tool_name>", "<json>", "</tool_call>", "<tool_call>"):
+            assert forbidden not in text
+    server_ev = ProtocolEvent(
+        EventKind.START_THREAD,
+        {
+            "suppress_tools": True,
+            "exec_plan": _SERVER,
+            "base_instructions": SUPPRESSION_BASE_INSTRUCTIONS,
+            "developer_instructions": SUPPRESSION_DEVELOPER_INSTRUCTIONS,
+        },
+    )
+    _, server_params = _start_thread(server_ev)
+    assert "baseInstructions" not in server_params
+    assert "developerInstructions" not in server_params
+    client_ev = ProtocolEvent(
+        EventKind.START_THREAD,
+        {
+            "suppress_tools": True,
+            "base_instructions": SUPPRESSION_BASE_INSTRUCTIONS,
+            "developer_instructions": SUPPRESSION_DEVELOPER_INSTRUCTIONS,
+        },
+    )
+    _, client_params = _start_thread(client_ev)
+    assert client_params["baseInstructions"] == SUPPRESSION_BASE_INSTRUCTIONS
+    assert client_params["developerInstructions"] == SUPPRESSION_DEVELOPER_INSTRUCTIONS
