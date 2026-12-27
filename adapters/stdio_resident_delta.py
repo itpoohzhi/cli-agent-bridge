@@ -35,19 +35,41 @@ from core.usage_wire import build_turn_wire_usage
 
 logger = logging.getLogger(__name__)
 _BRIDGE_STREAM_KINDS = frozenset({"content", "reasoning"})
+_INTERNAL_PROVENANCE_KEY = "_bridge_provenance"
+
+
+def _strip_bridge_provenance(tool_calls: Any) -> Any:
+    if not isinstance(tool_calls, list):
+        return tool_calls
+    items = cast(list[Any], tool_calls)
+    if not any(isinstance(tc, Mapping) and _INTERNAL_PROVENANCE_KEY in tc for tc in items):
+        return tool_calls
+    cleaned: list[Any] = []
+    for tc in items:
+        if isinstance(tc, Mapping) and _INTERNAL_PROVENANCE_KEY in tc:
+            tc_map = cast(Mapping[str, Any], tc)
+            cleaned.append({k: v for k, v in tc_map.items() if k != _INTERNAL_PROVENANCE_KEY})
+        else:
+            cleaned.append(tc)
+    return cleaned
 
 
 def format_stream_delta(
-    delta: AssembledStreamDelta, *, usage_enabled: bool = True
+    delta: AssembledStreamDelta,
+    *,
+    usage_enabled: bool = True,
+    pass_boundary: bool = False,
 ) -> dict[str, Any]:
     """Serialize one AssembledStreamDelta to an OpenAI chat.completion.chunk dict."""
+    # `pass_boundary` and `_bridge_provenance` stay internal and never leak to client JSON.
+    _ = pass_boundary
     payload: dict[str, Any] = {}
     if delta.content:
         payload["content"] = delta.content
     if delta.reasoning_content:
         payload["reasoning_content"] = delta.reasoning_content
     if delta.tool_calls:
-        payload["tool_calls"] = delta.tool_calls
+        payload["tool_calls"] = _strip_bridge_provenance(delta.tool_calls)
     stop = "tool_calls" if delta.is_tool_stop else "stop"
     reason = stop if delta.is_terminal else None
     out: dict[str, Any] = {
@@ -73,9 +95,12 @@ def stream_assembled_deltas(
             usage_sink.append(assembler.current_usage)
         if usage_enabled and credits_sink is not None and assembler.current_total_credits is not None and credits_sink[-1:] != [assembler.current_total_credits]:
             credits_sink.append(assembler.current_total_credits)
+        pass_boundary = bool(getattr(delta, "pass_boundary", False))
+        if pass_boundary:
+            logger.debug("resident_pass_boundary_seen")
         if progress_frame_is_empty(chunk, delta):
             continue
-        yield format_stream_delta(delta, usage_enabled=usage_enabled)
+        yield format_stream_delta(delta, usage_enabled=usage_enabled, pass_boundary=pass_boundary)
     assembler.finalize()
 
 
@@ -192,7 +217,14 @@ def _finalize_routed_result(
     active = bridge if bridge is not None else (LiveToolStreamBridge(emulate_tools=False, sse_writer=None) if routed.tool_calls else None)
     if active is None:
         return make_turn_result(routed.text, routed.reasoning, usage, total_credits=credits), None
-    return active.finalize(raw_text=routed.text, raw_reasoning=routed.reasoning, usage=usage, structural_calls=routed.tool_calls, total_credits=credits), active
+    result = active.finalize(
+        raw_text=routed.text,
+        raw_reasoning=routed.reasoning,
+        usage=usage,
+        structural_calls=routed.tool_calls,
+        total_credits=credits,
+    )
+    return result, active
 
 
 def _rebind_tool_turn_slot(
