@@ -3939,11 +3939,7 @@ class InstructionGuard:
                 # see a truncated/partial file. Debounce with exactly one immediate re-read
                 # before flipping state to unsafe over a profile that is actually fine.
                 time.sleep(0.2)
-                try:
-                    with open(path, "r", encoding="utf-8", errors="replace") as handle:
-                        maxbytes = b_guard.parse_profile_maxbytes(handle.read())
-                except OSError:
-                    maxbytes = None
+                maxbytes = b_guard.read_profile_maxbytes(os.path.dirname(path))
                 if maxbytes is None:
                     reasons.append(f"PROFILE_MAXBYTES_UNREADABLE profile={name}")
                     unsafe = True

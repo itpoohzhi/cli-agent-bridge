@@ -644,3 +644,82 @@ def test_instruction_guard_debounces_a_transiently_unreadable_profile(
     assert "PROFILE_MAXBYTES_UNREADABLE" not in " ".join(reasons)
     assert max_bytes == 131072
     assert state in ("unsafe", "ok")  # canon is missing in this fixture; only maxBytes is under test
+
+
+def test_instruction_guard_debounces_migrated_profile_via_bundle_maxbytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Debounce re-read must recognize migrated dsh-project-instructions profiles too."""
+    import json
+    import server
+
+    profiles_dir = tmp_path / "profiles"
+    profile = profiles_dir / "desktop"
+    profile.mkdir(parents=True)
+    patch_path = profile / "cordis.patch.yml"
+    patch_path.write_text(
+        "- id: preset-standard\n"
+        "  config:\n"
+        "    plugins:\n"
+        "    - id: agent-instructions\n"
+        "      config: {maxBytes: 500000}\n",  # transiently broken on first pass
+        encoding="utf-8",
+    )
+    (profile / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "dsh-profile-desktop",
+                "dsh": {
+                    "profile": {
+                        "bundles": [
+                            "@deepseek-ai/dsh-base",
+                            "dsh-canon-section",
+                            "dsh-project-instructions",
+                        ]
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    bundle_dir = profile / "node_modules" / "dsh-project-instructions"
+    bundle_dir.mkdir(parents=True)
+    (bundle_dir / "cordis.patch.yml").write_text(
+        "- insert:\n"
+        "    - id: project-instructions\n"
+        "      name: dsh-project-instructions\n"
+        "      config:\n"
+        "        maxBytes: 500000\n"
+        "        order: 9600\n",
+        encoding="utf-8",
+    )
+
+    real_sleep = time.sleep
+    rewritten = []
+
+    def _fake_sleep(seconds: float) -> None:
+        if not rewritten:
+            patch_path.write_text(
+                "- id: preset-standard\n"
+                "  config:\n"
+                "    plugins:\n"
+                "    - id: persona\n"
+                "      config:\n"
+                "        prefix: x\n"
+                "            # - id: agent-instructions\n"
+                "            #   config:\n"
+                "            #     maxBytes: 500000\n",
+                encoding="utf-8",
+            )
+            rewritten.append(True)
+        real_sleep(0)
+
+    monkeypatch.setattr(server.time, "sleep", _fake_sleep)
+    monkeypatch.setattr(server, "GUARD_PROFILES_DIR", str(profiles_dir))
+    monkeypatch.setattr(server, "GUARD_CANON", str(tmp_path / "missing-canon.md"))
+
+    _state, reasons, max_bytes, _warnings = server.GUARD._evaluate()
+
+    assert rewritten
+    assert "PROFILE_MAXBYTES_UNREADABLE" not in " ".join(reasons)
+    assert max_bytes == 500000

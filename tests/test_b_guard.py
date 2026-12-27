@@ -705,6 +705,258 @@ class TestRw002Profiles(unittest.TestCase):
             with self.subTest(label=label):
                 self.assertIsNone(bg.parse_profile_maxbytes(patch_yml))
 
+    def _write_migrated_profile(
+        self,
+        profiles_dir: Path,
+        name: str,
+        *,
+        bundles=None,
+        profile_patch: str | None = None,
+        bundle_patch: str | None = None,
+    ) -> Path:
+        prof = profiles_dir / name
+        prof.mkdir(parents=True, exist_ok=True)
+        if bundles is None:
+            bundles = [
+                "@deepseek-ai/dsh-base",
+                "@deepseek-ai/dsh-web-app",
+                "@deepseek-ai/dsh-desktop-host",
+                "dsh-canon-section",
+                "dsh-project-instructions",
+            ]
+        (prof / "package.json").write_text(
+            json.dumps({"name": f"dsh-profile-{name}", "dsh": {"profile": {"bundles": bundles}}}),
+            encoding="utf-8",
+        )
+        if profile_patch is None:
+            profile_patch = (
+                "- id: preset-standard\n"
+                "  name: '@deepseek-ai/dsh-agent-preset'\n"
+                "  config:\n"
+                "    id: standard\n"
+                "    plugins:\n"
+                "    - id: persona\n"
+                "      config:\n"
+                "        prefix: You are a coding agent.\n"
+                "            # 2026-12-17: legacy project instructions lived in user/message.\n"
+                "            # Moved to live system-prompt section via bundle dsh-project-instructions (dsh-canon-section is the global canon).\n"
+                "            # - id: agent-instructions\n"
+                "            #   name: '@deepseek-ai/dsh-agent-instructions'\n"
+                "            #   config:\n"
+                "            #     maxBytes: 500000\n"
+                "    - id: time-context\n"
+            )
+        (prof / "cordis.patch.yml").write_text(profile_patch, encoding="utf-8")
+        if bundle_patch is not None:
+            bdir = prof / "node_modules" / "dsh-project-instructions"
+            bdir.mkdir(parents=True, exist_ok=True)
+            (bdir / "cordis.patch.yml").write_text(bundle_patch, encoding="utf-8")
+        return prof
+
+    def test_rw002_migrated_project_instructions_profile_resolved(self):
+        """RW-002: мигрированные профили desktop/work-* читают maxBytes из dsh-project-instructions."""
+        bundle_patch_500k = (
+            "- insert:\n"
+            "    - id: project-instructions\n"
+            "      name: dsh-project-instructions\n"
+            "      config:\n"
+            "        # Existing legacy agent-instructions budget.\n"
+            "        maxBytes: 500000  # bytes\n"
+            "        order: 9600\n"
+        )
+        bundle_patch_106k = bundle_patch_500k.replace("500000", "106496")
+        with tempfile.TemporaryDirectory() as tmp:
+            fs = build_snapshot_fs(Path(tmp))
+            profs_500k = Path(tmp) / "profiles-500k"
+            self._write_migrated_profile(profs_500k, "desktop", bundle_patch=bundle_patch_500k)
+            found = bg.find_profiles(str(profs_500k))
+            self.assertEqual([(n, mb) for n, _p, mb in found], [("desktop", 500000)])
+            profs_106k = Path(tmp) / "profiles-106k"
+            self._write_migrated_profile(profs_106k, "desktop", bundle_patch=bundle_patch_106k)
+            code, text = run_cli_snapshot(fs, ["--profiles", "--profiles-dir", str(profs_106k)])
+            self.assertEqual(code, 0, text)
+            self.assertIn("profile=desktop", text)
+            self.assertIn("maxBytes=106496", text)
+
+    def test_rw002_migrated_profile_override_in_cordis_patch(self):
+        """RW-002: явный override project-instructions в cordis.patch.yml приоритетнее бандла."""
+        bundle_patch = (
+            "- insert:\n"
+            "    - id: project-instructions\n"
+            "      name: dsh-project-instructions\n"
+            "      config:\n"
+            "        maxBytes: 500000\n"
+            "        order: 9600\n"
+        )
+        override_patch = (
+            "- id: project-instructions\n"
+            "  config:\n"
+            "    maxBytes: 300000\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            profs = Path(tmp) / "profiles"
+            self._write_migrated_profile(
+                profs,
+                "work-lean",
+                profile_patch=override_patch,
+                bundle_patch=bundle_patch,
+            )
+            found = bg.find_profiles(str(profs))
+            self.assertEqual([(n, mb) for n, _p, mb in found], [("work-lean", 300000)])
+
+    def test_rw002_migrated_profile_fail_closed_cases(self):
+        """RW-002: битый/отсутствующий/неполный мигрированный профиль остаётся None (fail-closed)."""
+        good_bundle = (
+            "- insert:\n"
+            "    - id: project-instructions\n"
+            "      name: dsh-project-instructions\n"
+            "      config:\n"
+            "        maxBytes: 500000\n"
+            "        order: 9600\n"
+        )
+        cases = [
+            ("missing_bundle_patch", None, None, None),
+            (
+                "missing_canon_section_bundle",
+                ["@deepseek-ai/dsh-base", "dsh-project-instructions"],
+                None,
+                good_bundle,
+            ),
+            (
+                "bundle_disabled_true",
+                None,
+                None,
+                "- insert:\n"
+                "    - id: project-instructions\n"
+                "      name: dsh-project-instructions\n"
+                "      disabled: true\n"
+                "      config:\n"
+                "        maxBytes: 500000\n",
+            ),
+            (
+                "bundle_zero_maxbytes",
+                None,
+                None,
+                "- insert:\n"
+                "    - id: project-instructions\n"
+                "      name: dsh-project-instructions\n"
+                "      config:\n"
+                "        maxBytes: 0\n",
+            ),
+            (
+                "bundle_flow_config",
+                None,
+                None,
+                "- insert:\n"
+                "    - id: project-instructions\n"
+                "      name: dsh-project-instructions\n"
+                "      config: {maxBytes: 500000}\n",
+            ),
+            (
+                "bundle_wrong_name",
+                None,
+                None,
+                "- insert:\n"
+                "    - id: project-instructions\n"
+                "      name: other-plugin\n"
+                "      config:\n"
+                "        maxBytes: 500000\n",
+            ),
+            (
+                "bundle_duplicate_entry",
+                None,
+                None,
+                good_bundle + good_bundle,
+            ),
+            (
+                "broken_override_does_not_fallback_to_bundle",
+                None,
+                "- id: project-instructions\n"
+                "  disabled: true\n"
+                "  config:\n"
+                "    maxBytes: 300000\n",
+                good_bundle,
+            ),
+            (
+                "broken_legacy_agent_instructions_does_not_fallback",
+                None,
+                "- id: preset-standard\n"
+                "  config:\n"
+                "    plugins:\n"
+                "    - id: agent-instructions\n"
+                "      config: {maxBytes: 500000}\n",
+                good_bundle,
+            ),
+            (
+                "unknown_app_bundle_without_instructions",
+                ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-unknown-app"],
+                "- id: tool-skill\n  config:\n    catalogDescriptionMaxLength: 180\n",
+                None,
+            ),
+        ]
+        for label, bundles, profile_patch, bundle_patch in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                profs = Path(tmp) / "profiles"
+                self._write_migrated_profile(
+                    profs,
+                    "desktop",
+                    bundles=bundles,
+                    profile_patch=profile_patch,
+                    bundle_patch=bundle_patch,
+                )
+                found = bg.find_profiles(str(profs))
+                self.assertEqual(len(found), 1, label)
+                self.assertIsNone(found[0][2], label)
+
+    def test_rw002_acp_profile_without_instructions_is_skipped(self):
+        """RW-002: профиль acp (только dsh-base + dsh-acp-app, без инструкций) пропускается без ложного unsafe."""
+        bundle_patch = (
+            "- insert:\n"
+            "    - id: project-instructions\n"
+            "      name: dsh-project-instructions\n"
+            "      config:\n"
+            "        maxBytes: 106496\n"
+            "        order: 9600\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            fs = build_snapshot_fs(Path(tmp))
+            profs = Path(tmp) / "profiles"
+            self._write_migrated_profile(
+                profs,
+                "acp",
+                bundles=["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-acp-app"],
+                profile_patch=(
+                    "# skills-sync M3\n"
+                    "- id: tool-skill\n"
+                    "  config:\n"
+                    "    catalogDescriptionMaxLength: 180\n"
+                ),
+            )
+            self._write_migrated_profile(profs, "desktop", bundle_patch=bundle_patch)
+            found = bg.find_profiles(str(profs))
+            self.assertEqual([(n, mb) for n, _p, mb in found], [("desktop", 106496)])
+            code, text = run_cli_snapshot(fs, ["--profiles", "--profiles-dir", str(profs)])
+            self.assertEqual(code, 0, text)
+            self.assertNotIn("profile=acp", text)
+
+    def test_rw002_acp_profile_declaring_broken_agent_instructions_fails_closed(self):
+        """RW-002: если acp всё же объявил agent-instructions с битым maxBytes — fail-closed None."""
+        with tempfile.TemporaryDirectory() as tmp:
+            profs = Path(tmp) / "profiles"
+            self._write_migrated_profile(
+                profs,
+                "acp",
+                bundles=["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-acp-app"],
+                profile_patch=(
+                    "- id: agent-instructions\n"
+                    "  config:\n"
+                    "    maxBytes: not-a-number\n"
+                ),
+            )
+            found = bg.find_profiles(str(profs))
+            self.assertEqual(len(found), 1)
+            self.assertIsNone(found[0][2])
+
 
 class TestTm018Guard(unittest.TestCase):
     """TM-018: коды выхода 0/1/2, граница предела блока, рост канона, рекомендуемый maxBytes."""
