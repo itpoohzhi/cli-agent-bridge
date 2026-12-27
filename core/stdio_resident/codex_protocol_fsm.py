@@ -144,9 +144,10 @@ def _start_thread(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
         params["cwd"] = cwd
     if service_tier is not None:
         params["serviceTier"] = service_tier
-    if zc and (base_inst := _str(p.get("base_instructions"))) is not None:
+    allow_inst = zc or (st and not codex_wire.is_server_exec_plan(p.get("exec_plan")))
+    if allow_inst and (base_inst := _str(p.get("base_instructions"))) is not None:
         params["baseInstructions"] = base_inst
-    if zc and (dev_inst := _str(p.get("developer_instructions"))) is not None:
+    if allow_inst and (dev_inst := _str(p.get("developer_instructions"))) is not None:
         params["developerInstructions"] = dev_inst
     if zc or st:
         params["sandbox"], params["approvalPolicy"] = "read-only", "never"

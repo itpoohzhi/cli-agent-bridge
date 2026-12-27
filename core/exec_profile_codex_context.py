@@ -18,7 +18,11 @@ from core.stdio_resident.codex_protocol_fsm import EffectKind, EventKind, Protoc
 from core.stdio_resident.codex_reasoning_summary import enrich_reasoning_summary_params
 from core.stdio_resident.codex_service_tier import effective_env_for_service_tier, enrich_service_tier_params
 from core.stdio_resident.codex_std_home import is_codex_usage_frame_guard_enabled
-from core.stdio_resident.codex_tool_suppression import build_codex_suppression_config
+from core.stdio_resident.codex_tool_suppression import (
+    SUPPRESSION_BASE_INSTRUCTIONS,
+    SUPPRESSION_DEVELOPER_INSTRUCTIONS,
+    build_codex_suppression_config,
+)
 from core.subbridge_zero_canon import is_zero_canon_profile
 from core.zc_admission import TurnProofRecorder, build_thread_params, build_turn_params
 
@@ -94,6 +98,8 @@ def _thread_event(ctx: Mapping[str, Any], zc: bool) -> ProtocolEvent:
         suppression_cfg = build_codex_suppression_config(eff_env)
         params["config"] = suppression_cfg
         params["suppression_config"] = suppression_cfg
+        _ = params.setdefault("base_instructions", SUPPRESSION_BASE_INSTRUCTIONS)
+        _ = params.setdefault("developer_instructions", SUPPRESSION_DEVELOPER_INSTRUCTIONS)
     if is_server_exec_plan(plan) and not zc and isinstance(plan, ExecPlan):
         params["cwd"] = plan.canonical_cwd or params.get("cwd")
     return ProtocolEvent(EventKind.START_THREAD, params, flag_state=flag_state)
