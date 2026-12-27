@@ -232,9 +232,27 @@ class _ProcessHeadSha:
 _PROCESS_HEAD_SHA: Final[_ProcessHeadSha] = _ProcessHeadSha()
 resolve_head_sha: Final[_ProcessHeadSha] = _PROCESS_HEAD_SHA
 
+def _bool_flag(value: bool | None) -> str:
+    return _MISSING if value is None else ("on" if value else "off")
+
+def format_tool_tag_telemetry_suffix(
+    *, cutoff_enabled: bool | None = None, tail_scan_enabled: bool | None = None,
+    repair_enabled: bool | None = None, calls_count: int | None = None,
+) -> str:
+    """Безопасный контекст отказа служебного тега без содержимого потока."""
+    context = current_tool_block_telemetry.get()
+    effective_repair = context.repair_enabled if repair_enabled is None else repair_enabled
+    declared_sha = _usable(context.head_sha)
+    head_sha = _PROCESS_HEAD_SHA() if declared_sha is None else _field(declared_sha)
+    calls = _MISSING if calls_count is None else str(calls_count)
+    return (f"adapter={_field(context.adapter)} model={_field(context.model)} "
+            f"req_id={_resolve_req_id(context.req_id)} repair={_bool_flag(effective_repair)} "
+            f"cutoff={_bool_flag(cutoff_enabled)} tail_scan={_bool_flag(tail_scan_enabled)} "
+            f"calls={calls} head_sha={head_sha}")
+
 def format_malformed_telemetry_suffix(
     raw_block: str, *, err_pos: int | None = None, err_class: str | None = None,
-    diagnostics: bool = True,
+    diagnostics: bool = True, repair_enabled: bool | None = None,
 ) -> str:
     """Метаданные отказа без содержимого блока, аргументов и текста исключения."""
     context = current_tool_block_telemetry.get()
@@ -255,7 +273,8 @@ def format_malformed_telemetry_suffix(
         details = (f" json_err={code} err_pos={pos} brace_bal={braces}"
                    f" bracket_bal={brackets} has_ctrl={str(has_ctrl).lower()}")
     digest = hashlib.sha256(raw_block.encode("utf-8", "replace")).hexdigest()[:_SHA8_LEN]
-    repair = _MISSING if context.repair_enabled is None else ("on" if context.repair_enabled else "off")
+    effective_repair = context.repair_enabled if repair_enabled is None else repair_enabled
+    repair = _bool_flag(effective_repair)
     declared_sha = _usable(context.head_sha)
     head_sha = _PROCESS_HEAD_SHA() if declared_sha is None else _field(declared_sha)
     return (f"class={_field(cls)} block_sha8={digest} adapter={_field(context.adapter)} "
