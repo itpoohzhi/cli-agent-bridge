@@ -187,6 +187,8 @@ def _guarded_usage(
     if effects:
         return usage
     params = payload.get("params")
+    if not isinstance(params, Mapping):
+        return None
     thread_id, turn_id = _extract_frame_ids(params)
     if not any((active_thread_id, active_turn_id)):
         return usage
@@ -218,6 +220,22 @@ def _collect_effect_parts(
     return "".join(text_parts), "".join(reasoning_parts), error, is_term
 
 
+def _extract_provenance(effects: tuple[ProtocolEffect, ...]) -> dict[str, object] | None:
+    """Extract item and pass-boundary provenance from protocol effects."""
+    item_id: str | None = None
+    pass_boundary = suppressed_turn = False
+    for eff in effects:
+        if eff.kind is EffectKind.EMIT_DELTA and item_id is None:
+            raw_id = eff.payload.get("item_id")
+            item_id = raw_id if isinstance(raw_id, str) and raw_id else None
+        elif eff.kind is EffectKind.EMIT_PROGRESS:
+            pass_boundary = pass_boundary or eff.payload.get("pass_boundary") is True
+            suppressed_turn = suppressed_turn or eff.payload.get("suppressed_turn") is True
+    if not (item_id or pass_boundary or suppressed_turn):
+        return None
+    return {"item_id": item_id, "pass_boundary": pass_boundary, "suppressed_turn": suppressed_turn}
+
+
 def codex_v2_effects_to_chunk(
     effects: tuple[ProtocolEffect, ...],
     payload: dict[str, Any],
@@ -233,11 +251,13 @@ def codex_v2_effects_to_chunk(
     if not effects and usage is None:
         return item_activity_chunk(payload)
     text, reasoning, error, is_term = _collect_effect_parts(effects)
+    provenance = _extract_provenance(effects)
+    chunk_raw: dict[str, Any] = payload if provenance is None else {**payload, "_bridge_provenance": provenance}
     return DecodedChunk(
         text=text,
         reasoning=reasoning,
         is_terminal=is_term,
-        raw=payload,
+        raw=chunk_raw,
         error=error,
         usage=usage,
         progress=any(eff.kind is EffectKind.EMIT_PROGRESS for eff in effects),
