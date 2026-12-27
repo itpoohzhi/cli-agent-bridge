@@ -135,6 +135,8 @@ _MISC_SYSTEM_CODES: Final[frozenset[str]] = frozenset(
         "tool_call_parse_error",
         "live_prefix_invalidated",
         "resident_precommit_refusal",
+        "agy_resident_pool_decision",
+        "agy_resident_pool_retire",
     )
 )
 
