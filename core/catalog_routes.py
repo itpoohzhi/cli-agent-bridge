@@ -25,6 +25,7 @@ class RouteRecord(TypedDict):
     upstream_model: NotRequired[str]
     max_tokens: NotRequired[int]
     input: NotRequired[list[str]]
+    output_budget_injection: NotRequired[bool]
 
 
 class RoutingDocument(TypedDict):
@@ -76,7 +77,7 @@ def _priority(value: object) -> int:
 
 
 _ROUTE_REQUIRED_KEYS = frozenset({"route_id", "backend", "weight", "priority"})
-_ROUTE_ALLOWED_KEYS = _ROUTE_REQUIRED_KEYS | {"upstream_model", "max_tokens", "input"}
+_ROUTE_ALLOWED_KEYS = _ROUTE_REQUIRED_KEYS | {"upstream_model", "max_tokens", "input", "output_budget_injection"}
 
 
 def _positive_int(value: object) -> int:
@@ -113,6 +114,10 @@ def parse_route(raw: object) -> RouteRecord:
         record["max_tokens"] = _positive_int(raw["max_tokens"])
     if "input" in raw:
         record["input"] = _route_input(raw["input"])
+    if "output_budget_injection" in raw:
+        if type(raw["output_budget_injection"]) is not bool:
+            raise ValueError("routing_output_budget_injection_invalid")
+        record["output_budget_injection"] = raw["output_budget_injection"]
     return record
 
 
@@ -154,13 +159,7 @@ def canonical_routes_bytes(routes: Sequence[RouteRecord]) -> bytes:
         for route in sorted(routes, key=route_order_key)
         if route["weight"] > 0
     ]
-    return json.dumps(
-        active,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
+    return json.dumps(active, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
 def routes_catalog_hash(routes: Sequence[RouteRecord]) -> str:

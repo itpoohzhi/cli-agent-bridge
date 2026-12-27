@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import math
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from threading import Lock
+from typing import SupportsFloat, SupportsIndex
 
 from adapters.agy_live_bridge import build_agy_live_bridge
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
@@ -28,6 +30,52 @@ class PoolFrame:
     reason: str
     frame: bytes = b""
     delta_len: int = 0
+
+
+def _normalize_fallback_s(fallback_s: object) -> float:
+    if not isinstance(fallback_s, bool) and isinstance(
+        fallback_s, (str, bytes, bytearray, memoryview, SupportsFloat, SupportsIndex)
+    ):
+        try:
+            val = float(fallback_s)
+        except (TypeError, ValueError, OverflowError):
+            val = 0.0
+        if math.isfinite(val) and val > 0:
+            return val
+    from adapters.stdio_drivers.agy_config import load_agy_resident_config
+    return float(load_agy_resident_config({}).ttl_s)
+
+
+def print_timeout_budget_s(ctx: TurnContext, fallback_s: float) -> float:
+    fb = _normalize_fallback_s(fallback_s)
+    raw, cap = ctx.safety_cap_s, fb
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        try:
+            fv = float(raw)
+        except OverflowError:
+            fv = 0.0
+        if math.isfinite(fv) and fv > 0:
+            cap = fv
+    return min(max(1.0, max(cap, fb)), 86400.0)
+
+
+def extract_spawn_print_timeout_s(argv: Sequence[str], required_s: int) -> int | None:
+    if isinstance(required_s, bool) or required_s <= 0:
+        return None
+    expected, matched, i, n = f"{required_s}s", False, 1, len(argv)
+    while i < n:
+        token = argv[i]
+        if token == "--":
+            break
+        if token.startswith("--print-timeout="):
+            return None
+        if token == "--print-timeout":
+            if matched or i + 1 >= n or argv[i + 1] != expected:
+                return None
+            matched, i = True, i + 2
+            continue
+        i += 1
+    return required_s if matched else None
 
 
 def turn_fingerprint(ctx: TurnContext) -> str:

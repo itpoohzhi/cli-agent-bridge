@@ -219,6 +219,7 @@ from core.liveness_signals import (  # noqa: E402
     passthrough_window as passthrough_window,
 )
 from core.runtime_env import DynamicFlagSource, allow_hub_client_response_header, flag_enabled  # noqa: E402
+from core.sizing_snapshot import get_default_store, resolve_attempt_sizing as resolve_attempt_sizing  # noqa: E402
 from core import zero_canon_http as _zc_http  # noqa: E402
 from core import zc_http_barrier as _zc_barrier  # noqa: E402
 from core.stdio_resident import codex_attestation_wire as _zc_wire  # noqa: E402
@@ -578,13 +579,15 @@ def _load_fleet() -> dict:
         sys.stderr.write(f"fleet_model_rejected model={rejected_id} reason={reason}\n")
     catalog["path"] = str(FLEET_PATH)
     catalog["sha256"] = hashlib.sha256(raw).hexdigest()
+    try:
+        _ = get_default_store().reload_from_fleet(json.loads(raw))
+    except ValueError as exc:
+        _log(f"sizing snapshot rejected: {exc}")
     return catalog
-
 
 _PROVIDERS_DIR = ROOT / "providers.d"
 FLEET = _flr.load_or_recover(_load_fleet, FLEET_PATH, _PROVIDERS_DIR)  # routing-hash drift: 1 перекомпиляция
 _refresh_fleet = _flr.make_refresh(sys.modules[__name__], _PROVIDERS_DIR)  # POST /v1/models/refresh
-
 MODEL_ID = ENV_MODEL or FLEET["default_model"]
 # Реестр адаптеров включённых бэкендов (ADR 0002): каталог читается лениво, чтобы подмена FLEET
 # стендом тестов действовала и на маршрутизацию; хост адаптеров — этот модуль.
@@ -598,7 +601,6 @@ _SECRET = re.compile(r"[A-Za-z0-9_\-]{24,}|fk-[A-Za-z0-9_\-]{4,}")
 _NOISE = re.compile(
     r"NODE_TLS_REJECT_UNAUTHORIZED|--trace-warnings|^\(node:\d+\)", re.I
 )
-
 _slots = threading.BoundedSemaphore(MAX_CONCURRENT)
 _subagent_slots = threading.BoundedSemaphore(SUBAGENT_MAX_CONCURRENT)
 _qos_lock = threading.Condition()
@@ -641,8 +643,6 @@ INTERNAL_MODEL_IDS = ("deepseek-v4.1-flash-free",)
 _INTERNAL_KEY_HEADER = "X-Internal-Service-Key"
 _INTERNAL_SERVICE_KEY = os.environ.get("INTERNAL_SERVICE_KEY", "")
 MAX_OUTPUT_TOKENS = int(os.environ.get("BRIDGE_MAX_OUTPUT_TOKENS", "64000"))
-
-
 _FLEET_MAX_TOKENS_CACHE: tuple[Any, dict[str, int]] = (None, {})
 
 
@@ -3939,11 +3939,21 @@ class InstructionGuard:
                 # see a truncated/partial file. Debounce with exactly one immediate re-read
                 # before flipping state to unsafe over a profile that is actually fine.
                 time.sleep(0.2)
+                profile_dir = os.path.dirname(path)
                 try:
                     with open(path, "r", encoding="utf-8", errors="replace") as handle:
-                        maxbytes = b_guard.parse_profile_maxbytes(handle.read())
+                        reread_text = handle.read()
                 except OSError:
-                    maxbytes = None
+                    reread_text = None
+                if reread_text is not None and b_guard.is_non_instruction_profile(
+                    profile_dir, reread_text
+                ):
+                    continue
+                maxbytes = (
+                    b_guard.read_profile_maxbytes(profile_dir, reread_text)
+                    if reread_text is not None
+                    else None
+                )
                 if maxbytes is None:
                     reasons.append(f"PROFILE_MAXBYTES_UNREADABLE profile={name}")
                     unsafe = True

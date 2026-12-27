@@ -86,8 +86,27 @@ def _load_dynamic_snapshot(cfg_path: str) -> Mapping[str, object] | None:
     return cast(Mapping[str, object], raw) if isinstance(raw, Mapping) else None
 
 
-def resolve_aggregate_output_bytes(environ: Mapping[str, str] | None = None, *, default: int = DEFAULT_AGGREGATE_OUTPUT_BYTES) -> int:
+def _sizing_aggregate_bytes(raw: object) -> int | None:
+    if raw is None or (mode := getattr(raw, "mode", None)) not in (None, "enforce"):
+        return None
+    dec: object = getattr(raw, "applied", None) if mode == "enforce" else raw
+    val: object = getattr(getattr(getattr(dec, "bytes", None), "output", None), "aggregate_output_bytes", None)
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        raise ValueError("aggregate_output_bytes must be > 0")
+    return val
+
+
+def resolve_aggregate_output_bytes(
+    environ: Mapping[str, str] | None = None,
+    *,
+    default: int = DEFAULT_AGGREGATE_OUTPUT_BYTES,
+    sizing_decision: object = None,
+) -> int:
     """Resolve configurable aggregate UTF-8 output byte cap from dynamic config or env."""
+    if (sized := _sizing_aggregate_bytes(sizing_decision)) is not None:
+        return sized
     env = os.environ if environ is None else environ
     cfg_path = env.get("BRIDGE_DYNAMIC_CONFIG_PATH") or os.path.expanduser(_DEFAULT_DYNAMIC_CONFIG_PATH)
     snapshot = _load_dynamic_snapshot(cfg_path)
@@ -117,8 +136,7 @@ def _is_chunk_step_boundary(chunk: DecodedChunk) -> bool:
 def _delta_utf8_bytes(delta: AssembledStreamDelta) -> int:
     total = len(delta.content.encode("utf-8")) + len(delta.reasoning_content.encode("utf-8"))
     if delta.tool_calls:
-        encoded = json.dumps(delta.tool_calls, ensure_ascii=False, separators=(",", ":"))
-        total += len(encoded.encode("utf-8"))
+        total += len(json.dumps(delta.tool_calls, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     return total
 
 
@@ -196,8 +214,9 @@ class TurnStreamAssembler:
         aggregate_output_bytes: int | None = None,
         step_separator: str = DEFAULT_STEP_SEPARATOR,
         usage_enabled: bool = True,
+        sizing_decision: object = None,
     ) -> None:
-        cap = resolve_aggregate_output_bytes() if aggregate_output_bytes is None else aggregate_output_bytes
+        cap = resolve_aggregate_output_bytes(sizing_decision=sizing_decision) if aggregate_output_bytes is None else aggregate_output_bytes
         if cap <= 0:
             raise ValueError("aggregate_output_bytes must be > 0")
         self._on_activity: Callable[[], None] | None = on_activity

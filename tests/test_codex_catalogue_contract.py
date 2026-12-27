@@ -91,7 +91,11 @@ def test_versioned_resident_v2_and_passthrough_routes_are_strictly_separated() -
     sol_cap = primary.capability_for(rcc.SOL_MODEL_ID)
     terra_cap = primary.capability_for(rcc.TERRA_MODEL_ID)
     astra_cap = primary.capability_for(rcc.ASTRA_MODEL_ID)
-    assert sol_cap is not None and sol_cap.safe_input_tokens == 200_000
+    assert (
+        sol_cap is not None
+        and (sol_cap.context_window, sol_cap.safe_input_tokens, sol_cap.max_tokens)
+        == (500_000, 340_000, 64_000)
+    )
     assert terra_cap is not None and terra_cap.safe_input_tokens == 340_000
     assert astra_cap is not None and astra_cap.context_window == 272_000
     assert astra_cap.default_effort == EXPECTED_DEFAULT_EFFORT[rcc.ASTRA_MODEL_ID]

@@ -26,6 +26,7 @@ from core.stdio_resident.tool_turn_outcome import LiveToolStreamBridge
 from core.stdio_resident.turn_stream import AssembledStreamDelta, TurnStreamAssembler
 from core.stdio_resident.zero_canon_router import execute_routed_turn_result
 from core.subbridge_zero_canon import review_profile_from_headers
+from core.turn_dispatch import active_attempt_sizing
 from core.turn_usage import TurnUsage
 from core.turn_usage_result import make_turn_result
 from core.usage_wire import build_turn_wire_usage
@@ -84,7 +85,7 @@ def stream_assembled_deltas(
 ) -> Iterator[dict[str, Any]]:
     """Assemble DecodedChunks, record lossless TurnUsage into usage_sink, and yield OpenAI chunks."""
     active_bridge = _ACTIVE_TURN_BRIDGE.get() if bridge is None else bridge
-    assembler = TurnStreamAssembler(usage_enabled=usage_enabled)
+    assembler = TurnStreamAssembler(usage_enabled=usage_enabled, sizing_decision=active_attempt_sizing.get())
     for chunk in chunks:
         delta = assembler.process_chunk(chunk)
         _record_sinks(assembler, usage_enabled, usage_sink, credits_sink)

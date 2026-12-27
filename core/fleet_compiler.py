@@ -81,7 +81,10 @@ MODEL_KEY_ORDER = (
     "policy_lines",
 )
 # Ключи override, которые копируются в запись fleet.json как есть (после MODEL_KEY_ORDER).
-_OVERRIDE_EXTRA_KEYS = ("upstream_model", "resident", "pool_size", "alias_of")
+_OVERRIDE_EXTRA_KEYS = (
+    "upstream_model", "resident", "pool_size", "alias_of",
+    "safe_input_tokens", "effective_context_bp", "output_budget_injection",
+)
 _QUORUM_FAMILY_SOURCES = ("exact_map", "owned_by", "prefix")
 DEFAULT_IMAGES = {
     "cli_registry": "",

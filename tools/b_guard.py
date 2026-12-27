@@ -104,6 +104,19 @@ except ImportError:
 UG_PATH = os.path.expanduser("~/.dsh/AGENTS.md")
 PROFILES_DIR = os.path.expanduser("~/.dsh/profiles")
 PROFILE_FILE = "cordis.patch.yml"
+PROFILE_MANIFEST_FILE = "package.json"
+PROJECT_INSTRUCTIONS_BUNDLE = "dsh-project-instructions"
+PROJECT_INSTRUCTIONS_PLUGIN_ID = "project-instructions"
+AGENT_INSTRUCTIONS_PLUGIN_ID = "agent-instructions"
+AGENT_INSTRUCTIONS_BUNDLE = "@deepseek-ai/dsh-agent-instructions"
+CANON_SECTION_BUNDLE = "dsh-canon-section"
+_PLUGIN_NAMES_BY_ID: Mapping[str, Tuple[str, ...]] = {
+    AGENT_INSTRUCTIONS_PLUGIN_ID: (AGENT_INSTRUCTIONS_BUNDLE, "dsh-agent-instructions"),
+    PROJECT_INSTRUCTIONS_PLUGIN_ID: (PROJECT_INSTRUCTIONS_BUNDLE,),
+}
+# Явный allowlist бандлов, не загружающих agent-instructions/project-instructions (например, acp).
+NON_INSTRUCTION_BASE_BUNDLES = frozenset({"@deepseek-ai/dsh-base"})
+NON_INSTRUCTION_APP_BUNDLES = frozenset({"@deepseek-ai/dsh-acp-app"})
 DEFAULT_CWDS: Tuple[Tuple[str, str], ...] = (
     ("KB", KB_CWD),
     ("WA", WA_CWD),
@@ -1063,9 +1076,9 @@ def _scan_agent_instructions_maxbytes(
         # Только совпадения внутри единственного блока config плагина agent-instructions;
         # maxBytes-подобный текст за пределами этого блока не создаёт ложной неоднозначности.
         if found and in_plugin and configs == 1:
-            # Отбрасывает хвостовой `# ...` комментарий (и пробел перед ним), чтобы
+            # Отбрасывает хвостовой `# ...` комментарий вне кавычек (и пробел перед ним), чтобы
             # `"4096  # bytes"` считался валидным числом, а не PROFILE_MAXBYTES_UNREADABLE.
-            value = re.sub(r"\s*#.*$", "", found.group(1))
+            value = _strip_yaml_comment(found.group(1))
             hits.append((value, indent == child_indent))
     if (
         scope_count != 1
@@ -1098,7 +1111,7 @@ def parse_profile_maxbytes(text: str) -> Optional[int]:
     )
     if preset_count > 0:
         return preset_value
-    if any(re.match(r"^- id:\s*[\"']?preset-", line) for line in lines):
+    if _has_declared_preset(lines):
         return None
     _, top_value = _scan_agent_instructions_maxbytes(
         lines, require_preset_standard=False
@@ -1106,24 +1119,530 @@ def parse_profile_maxbytes(text: str) -> Optional[int]:
     return top_value
 
 
+_YAML_KV_RE = re.compile(
+    r"""^(?:(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*(?:''[^']*)*)')\s*:\s*(.*)|(<<|[A-Za-z0-9_.-]+)\s*:(?:\s+(.*)|$))$"""
+)
+_YAML_DQ_KEY_RE = re.compile(r"""^"([^"\\]*(?:\\.[^"\\]*)*)"\s*:""")
+
+
+def _strip_yaml_comment(value: str) -> str:
+    """Убирает хвостовой `# ...` комментарий вне кавычек (только в начале строки или после пробела)."""
+    in_quote: Optional[str] = None
+    i = 0
+    length = len(value)
+    while i < length:
+        ch = value[i]
+        if in_quote == "'":
+            if ch == "'":
+                if i + 1 < length and value[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = None
+        elif in_quote == '"':
+            if ch == "\\" and i + 1 < length:
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = None
+        else:
+            if ch in ("'", '"'):
+                in_quote = ch
+            elif ch == "#" and (i == 0 or value[i - 1].isspace()):
+                return value[:i].strip()
+        i += 1
+    return value.strip()
+
+
+def _has_yaml_dq_escaped_key(text: str) -> bool:
+    """True для double-quoted ключа с `\\`-экранированием (например `\\u0069d`, `\\x69d`)."""
+    match = _YAML_DQ_KEY_RE.match(text)
+    return bool(match and "\\" in match.group(1))
+
+
+def _has_yaml_double_escape(value: str) -> bool:
+    """True для double-quoted скаляра с `\\`-экранированием (fail-closed вместо полного YAML unescape)."""
+    cleaned = _strip_yaml_comment(value)
+    return len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"' and "\\" in cleaned[1:-1]
+
+
+def _unquote_yaml_scalar(value: str) -> str:
+    cleaned = _strip_yaml_comment(value)
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+        inner = cleaned[1:-1]
+        if cleaned[0] == "'":
+            return inner.replace("''", "'")
+        return inner.replace('\\"', '"').replace("\\\\", "\\")
+    return cleaned
+
+
+def _parse_yaml_kv(text: str) -> Optional[Tuple[str, str]]:
+    """Разбирает `key: value` (ключ без кавычек включая `<<`, в `'...'` или в `"..."`).
+
+    Для кавыченных ключей пробел после `:` опционален (YAML 1.2: `"id":"foo"`).
+    """
+    match = _YAML_KV_RE.match(text)
+    if not match:
+        return None
+    if match.group(1) is not None:
+        key = match.group(1).replace('\\"', '"').replace("\\\\", "\\")
+        return key, (match.group(3) or "")
+    if match.group(2) is not None:
+        key = match.group(2).replace("''", "'")
+        return key, (match.group(3) or "")
+    return match.group(4), (match.group(5) or "")
+
+
+_SAFE_CORDIS_JS_SCALAR_RE = re.compile(
+    r"""^!!js\s+(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^']*(?:''[^']*)*')\s*$"""
+)
+_SUSPICIOUS_SCALAR_TOKENS = (
+    AGENT_INSTRUCTIONS_PLUGIN_ID,
+    PROJECT_INSTRUCTIONS_PLUGIN_ID,
+    "preset-",
+    AGENT_INSTRUCTIONS_BUNDLE,
+    PROJECT_INSTRUCTIONS_BUNDLE,
+    "dsh-agent-instructions",
+    "maxBytes",
+    "{",
+    "[",
+)
+
+
+def _is_safe_cordis_js_scalar(value: str) -> bool:
+    """True только для простого скалярного элемента `- !!js "..."` без плагин/flow токенов."""
+    cleaned = _strip_yaml_comment(value)
+    if not _SAFE_CORDIS_JS_SCALAR_RE.match(cleaned):
+        return False
+    return not any(token in cleaned for token in _SUSPICIOUS_SCALAR_TOKENS)
+
+
+def _is_yaml_anchor_or_alias(value: str) -> bool:
+    cleaned = _strip_yaml_comment(value)
+    return bool(cleaned) and cleaned[0] in ("&", "*")
+
+
+def _is_yaml_anchor_or_flow(value: str) -> bool:
+    cleaned = _strip_yaml_comment(value)
+    return bool(cleaned) and cleaned[0] in ("{", "[", "&", "*", "!")
+
+
+def _is_unreadable_yaml_scalar(value: str) -> bool:
+    cleaned = _strip_yaml_comment(value)
+    return (
+        not cleaned
+        or cleaned[0] in ("{", "[", "&", "*", "!", "|", ">")
+        or _has_yaml_double_escape(cleaned)
+    )
+
+
+def _extract_list_entry_kv(stripped: str) -> Tuple[bool, Optional[Tuple[str, str]]]:
+    """Возвращает `(unreadable, kv)` для незакомментированной YAML-строки.
+
+    `unreadable=True` для корневых flow-объектов/списков, компактных `- -`, якорей,
+    алиасов, `<<:`, экранированных double-quoted ключей, неизвестных тегов и explicit keys,
+    которые строчный разбор без PyYAML обязан трактовать fail-closed.
+    """
+    if (
+        stripped == "?"
+        or stripped.startswith("? ")
+        or stripped[0] in ("{", "[", "&", "*", "!")
+    ):
+        return True, None
+    list_match = re.match(r"^-(?:\s+(.*)|$)$", stripped)
+    if list_match:
+        rest = _strip_yaml_comment(list_match.group(1) or "")
+        if not rest:
+            return False, None
+        if rest == "-" or rest.startswith("- ") or rest[0] in ("{", "[", "&", "*"):
+            return True, None
+        if rest[0] == "!":
+            if _is_safe_cordis_js_scalar(rest):
+                return False, None
+            return True, None
+        if _has_yaml_dq_escaped_key(rest):
+            return True, None
+        kv = _parse_yaml_kv(rest)
+    else:
+        if _has_yaml_dq_escaped_key(stripped):
+            return True, None
+        kv = _parse_yaml_kv(stripped)
+    if kv is not None and (kv[0] == "<<" or _is_yaml_anchor_or_alias(kv[1])):
+        return True, None
+    return False, kv
+
+
+def _has_declared_plugin(lines: Sequence[str], plugin_id: str) -> bool:
+    """Fail-closed проверка: есть ли в YAML объявление плагина `plugin_id` (или нечитаемый flow/anchor).
+
+    Распознаёт `id`/`"id"`/`'id'` и `name` в любой позиции записи списка (включая flow-объекты
+    и записи, где `id:` идёт после `disabled:`/`name:`). При корневых flow-объектах/списках,
+    flow-списках `plugins`/`insert`, компактных `- -`, `<<:`, якорях/алиасах `&`/`*`,
+    `\\`-экранах и пустых/нечитаемых `id`/`name` возвращает True.
+    """
+    target_names = _PLUGIN_NAMES_BY_ID.get(plugin_id, ())
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        unreadable, kv = _extract_list_entry_kv(stripped)
+        if unreadable:
+            return True
+        if kv is None:
+            continue
+        key, raw_val = kv
+        if key == "<<":
+            return True
+        if key in ("plugins", "insert") and _is_yaml_anchor_or_flow(raw_val):
+            return True
+        if key == "config" and _is_yaml_anchor_or_flow(raw_val):
+            cleaned_cfg = _strip_yaml_comment(raw_val)
+            if (
+                plugin_id in cleaned_cfg
+                or any(name in cleaned_cfg for name in target_names)
+                or re.search(r"[\"']?(?:plugins|insert)[\"']?\s*:", cleaned_cfg)
+            ):
+                return True
+        if key in ("id", "name"):
+            if _is_unreadable_yaml_scalar(raw_val):
+                return True
+            val = _unquote_yaml_scalar(raw_val)
+            if key == "id" and val == plugin_id:
+                return True
+            if key == "name" and val in target_names:
+                return True
+    return False
+
+
+def _has_declared_preset(lines: Sequence[str]) -> bool:
+    """Fail-closed проверка: есть ли в YAML объявление любого `preset-*` (или нечитаемый flow/anchor)."""
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        unreadable, kv = _extract_list_entry_kv(stripped)
+        if unreadable:
+            return True
+        if kv is None:
+            continue
+        key, raw_val = kv
+        if key == "<<":
+            return True
+        if key == "id":
+            if _is_unreadable_yaml_scalar(raw_val):
+                return True
+            if _unquote_yaml_scalar(raw_val).startswith("preset-"):
+                return True
+    return False
+
+
+def _collect_yaml_list_entry(
+    lines: Sequence[str], start_idx: int
+) -> Tuple[bool, int, List[Tuple[int, str]]]:
+    """Собирает строки одной YAML-записи списка с точным отступом прямых ключей.
+
+    Возвращает `(unreadable, key_indent, [(indent, content), ...])`.
+    """
+    line = lines[start_idx]
+    match = re.match(r"^(\s*)-(?:\s+(.*)|$)$", line)
+    if not match:
+        return True, -1, []
+    dash_indent = len(match.group(1))
+    raw_rest = match.group(2)
+    rest = _strip_yaml_comment(raw_rest or "")
+    entries: List[Tuple[int, str]] = []
+    key_indent = -1
+    if rest:
+        if rest == "-" or rest.startswith("- ") or rest[0] in ("{", "[", "&", "*"):
+            return True, -1, []
+        if rest[0] == "!":
+            if _is_safe_cordis_js_scalar(rest):
+                return False, -1, []
+            return True, -1, []
+        key_indent = line.index(rest, dash_indent + 1)
+        entries.append((key_indent, rest))
+    for next_line in lines[start_idx + 1 :]:
+        stripped = next_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(next_line) - len(next_line.lstrip())
+        if indent <= dash_indent:
+            break
+        if key_indent < 0:
+            key_indent = indent
+        elif indent < key_indent:
+            break
+        entries.append((indent, stripped))
+    return False, key_indent, entries
+
+
+def _eval_project_instructions_entry(
+    key_indent: int, entries: Sequence[Tuple[int, str]]
+) -> Tuple[bool, Optional[int]]:
+    """Проверяет одну запись списка на `project-instructions -> config -> maxBytes`.
+
+    Возвращает `(is_target_plugin, maxBytes_или_None)`.
+    """
+    ids: List[str] = []
+    names: List[str] = []
+    disabled = False
+    disabled_count = 0
+    config_count = 0
+    bad_config = False
+    stray_maxbytes = False
+    unreadable_field = False
+    config_lines: List[Tuple[int, str]] = []
+    in_direct_config = False
+    for indent, content in entries:
+        if _has_yaml_dq_escaped_key(content):
+            unreadable_field = True
+            continue
+        kv = _parse_yaml_kv(content)
+        if indent == key_indent:
+            in_direct_config = False
+            if kv is None:
+                unreadable_field = True
+                continue
+            key, raw_val = kv
+            if key == "<<" or _is_yaml_anchor_or_alias(raw_val):
+                unreadable_field = True
+                continue
+            if key == "id":
+                if _is_unreadable_yaml_scalar(raw_val):
+                    unreadable_field = True
+                ids.append(_unquote_yaml_scalar(raw_val))
+            elif key == "name":
+                if _is_unreadable_yaml_scalar(raw_val):
+                    unreadable_field = True
+                names.append(_unquote_yaml_scalar(raw_val))
+            elif key == "disabled":
+                disabled_count += 1
+                if _is_unreadable_yaml_scalar(raw_val):
+                    disabled = True
+                elif _unquote_yaml_scalar(raw_val).lower() != "false":
+                    disabled = True
+            elif key == "config":
+                config_count += 1
+                in_direct_config = True
+                if _strip_yaml_comment(raw_val) != "":
+                    bad_config = True
+            elif key == "maxBytes":
+                stray_maxbytes = True
+            continue
+        if in_direct_config and indent > key_indent:
+            config_lines.append((indent, content))
+        elif kv is not None and kv[0] == "maxBytes":
+            stray_maxbytes = True
+    is_target = (
+        PROJECT_INSTRUCTIONS_PLUGIN_ID in ids
+        or PROJECT_INSTRUCTIONS_BUNDLE in names
+    )
+    if not is_target:
+        return False, None
+    if (
+        unreadable_field
+        or disabled
+        or disabled_count > 1
+        or ids != [PROJECT_INSTRUCTIONS_PLUGIN_ID]
+        or (names and names != [PROJECT_INSTRUCTIONS_BUNDLE])
+        or config_count != 1
+        or bad_config
+        or stray_maxbytes
+    ):
+        return True, None
+    child_indent = -1
+    hits: List[Tuple[str, bool]] = []
+    for indent, content in config_lines:
+        if child_indent < 0:
+            child_indent = indent
+        if (
+            (indent == child_indent and re.match(r"^-(?:\s|$)", content))
+            or content == "?"
+            or content.startswith("? ")
+            or content[0] in ("{", "[", "&", "*", "!")
+            or _has_yaml_dq_escaped_key(content)
+        ):
+            return True, None
+        kv = _parse_yaml_kv(content)
+        if kv is None:
+            continue
+        if kv[0] == "<<" or _is_yaml_anchor_or_alias(kv[1]):
+            return True, None
+        if kv[0] == "maxBytes":
+            if _has_yaml_double_escape(kv[1]):
+                return True, None
+            hits.append((_strip_yaml_comment(kv[1]), indent == child_indent))
+    if (
+        len(hits) != 1
+        or not hits[0][1]
+        or not (hits[0][0].isascii() and hits[0][0].isdigit())
+        or int(hits[0][0]) <= 0
+    ):
+        return True, None
+    return True, int(hits[0][0])
+
+
+def parse_project_instructions_maxbytes(text: str) -> Optional[int]:
+    """maxBytes плагина `dsh-project-instructions` (id `project-instructions`) из cordis.patch.yml.
+
+    Принимает как запись внутри `- insert:`, так и override верхнего уровня.
+    Fail-closed: требуется ровно одно объявление без `disabled: true`, при наличии `name`
+    оно должно совпадать с `dsh-project-instructions`, один блочный прямой `config:` (на точном
+    отступе ключей плагина) и ровно один прямой потомок `maxBytes` — положительное ASCII-целое.
+    Любой flow/anchor/merge, вложенный `other -> config -> maxBytes` или посторонний `maxBytes`
+    внутри записи плагина возвращают None.
+    """
+    lines = text.splitlines()
+    plugins = 0
+    value: Optional[int] = None
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if (
+            stripped == "?"
+            or stripped.startswith("? ")
+            or stripped[0] in ("{", "[", "&", "*", "!")
+        ):
+            return None
+        if re.match(r"^-\s*$", stripped) or re.match(r"^-\s+", stripped):
+            unreadable, key_indent, entries = _collect_yaml_list_entry(lines, idx)
+            if unreadable:
+                return None
+            if key_indent < 0:
+                continue
+            is_target, entry_value = _eval_project_instructions_entry(
+                key_indent, entries
+            )
+            if is_target:
+                plugins += 1
+                value = entry_value
+            continue
+        if _has_yaml_dq_escaped_key(stripped):
+            return None
+        kv = _parse_yaml_kv(stripped)
+        if kv is not None and (
+            kv[0] == "<<"
+            or _is_yaml_anchor_or_alias(kv[1])
+            or (
+                kv[0] in ("plugins", "insert")
+                and _is_yaml_anchor_or_flow(kv[1])
+            )
+        ):
+            return None
+    if plugins != 1:
+        return None
+    return value
+
+
+def read_profile_bundles(profile_dir: str) -> Optional[List[str]]:
+    """Список `dsh.profile.bundles` из `<profile_dir>/package.json` или None при ошибке/отсутствии."""
+    manifest_path = os.path.join(profile_dir, PROFILE_MANIFEST_FILE)
+    try:
+        with open(manifest_path, "r", encoding="utf-8", errors="replace") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    dsh = data.get("dsh")
+    if not isinstance(dsh, dict):
+        return None
+    profile = dsh.get("profile")
+    if not isinstance(profile, dict):
+        return None
+    bundles = profile.get("bundles")
+    if not isinstance(bundles, list) or not all(
+        isinstance(item, str) and item for item in bundles
+    ):
+        return None
+    return list(bundles)
+
+
+def is_non_instruction_profile(profile_dir: str, patch_text: str) -> bool:
+    """True только для явно разрешённых профилей без инструкций (например, `acp`).
+
+    Если профиль явно объявляет `agent-instructions`, `project-instructions` или любой
+    `preset-*`, либо содержит любой бандл вне allowlist — возвращается False (fail-closed).
+    """
+    lines = patch_text.splitlines()
+    if (
+        _has_declared_plugin(lines, AGENT_INSTRUCTIONS_PLUGIN_ID)
+        or _has_declared_plugin(lines, PROJECT_INSTRUCTIONS_PLUGIN_ID)
+        or _has_declared_preset(lines)
+    ):
+        return False
+    bundles = read_profile_bundles(profile_dir)
+    if not bundles:
+        return False
+    bundle_set = set(bundles)
+    allowed = NON_INSTRUCTION_BASE_BUNDLES | NON_INSTRUCTION_APP_BUNDLES
+    return bool(bundle_set & NON_INSTRUCTION_APP_BUNDLES) and bundle_set <= allowed
+
+
+def read_profile_maxbytes(
+    profile_dir: str, patch_text: Optional[str] = None
+) -> Optional[int]:
+    """Читает эффективный `maxBytes` профиля DSH (legacy или мигрированный `dsh-project-instructions`).
+
+    1. Если в `cordis.patch.yml` явно объявлен `agent-instructions` — используется только строгий
+       legacy-разбор `parse_profile_maxbytes` без отката на бандлы.
+    2. Иначе, если `dsh-project-instructions` подключён в `dsh.profile.bundles` (вместе с
+       `dsh-canon-section`), берётся override `project-instructions` из `cordis.patch.yml` либо
+       `node_modules/dsh-project-instructions/cordis.patch.yml`.
+    3. Любая неоднозначность, отсутствие или повреждение возвращают None (fail-closed).
+    """
+    if patch_text is None:
+        patch_path = os.path.join(profile_dir, PROFILE_FILE)
+        try:
+            with open(patch_path, "r", encoding="utf-8", errors="replace") as handle:
+                patch_text = handle.read()
+        except OSError:
+            return None
+    lines = patch_text.splitlines()
+    if _has_declared_plugin(lines, "agent-instructions"):
+        return parse_profile_maxbytes(patch_text)
+    bundles = read_profile_bundles(profile_dir)
+    if bundles is not None and PROJECT_INSTRUCTIONS_BUNDLE in bundles:
+        if CANON_SECTION_BUNDLE not in bundles:
+            return None
+        if _has_declared_plugin(lines, PROJECT_INSTRUCTIONS_PLUGIN_ID):
+            return parse_project_instructions_maxbytes(patch_text)
+        bundle_patch_path = os.path.join(
+            profile_dir, "node_modules", PROJECT_INSTRUCTIONS_BUNDLE, PROFILE_FILE
+        )
+        try:
+            with open(bundle_patch_path, "r", encoding="utf-8", errors="replace") as handle:
+                bundle_text = handle.read()
+        except OSError:
+            return None
+        return parse_project_instructions_maxbytes(bundle_text)
+    return None
+
+
 def find_profiles(profiles_dir: str) -> List[Tuple[str, str, Optional[int]]]:
     """Установленные профили: (имя, путь к cordis.patch.yml, maxBytes или None). Только чтение.
 
-    Каталоги резервных копий (`*.bak*`) и каталоги без `cordis.patch.yml` пропускаются.
-    Печатаются только имя, путь и число; остальное содержимое профиля не выводится.
+    Каталоги резервных копий (`*.bak*`), каталоги без `cordis.patch.yml` и явно разрешённые
+    профили без инструкций (`acp`) пропускаются. Печатаются только имя, путь и число;
+    остальное содержимое профиля не выводится.
     """
     if not os.path.isdir(profiles_dir):
         return []
     found: List[Tuple[str, str, Optional[int]]] = []
     for name in sorted(os.listdir(profiles_dir)):
-        path = os.path.join(profiles_dir, name, PROFILE_FILE)
+        profile_dir = os.path.join(profiles_dir, name)
+        path = os.path.join(profile_dir, PROFILE_FILE)
         if ".bak" in name or not os.path.isfile(path):
             continue
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as handle:
-                found.append((name, path, parse_profile_maxbytes(handle.read())))
+                patch_text = handle.read()
         except OSError:
             found.append((name, path, None))
+            continue
+        if is_non_instruction_profile(profile_dir, patch_text):
+            continue
+        found.append((name, path, read_profile_maxbytes(profile_dir, patch_text)))
     return found
 
 

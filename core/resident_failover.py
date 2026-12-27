@@ -10,6 +10,7 @@ import zlib
 from collections.abc import Callable, Mapping
 from typing import Final, Protocol, cast
 
+from core.context_overflow_wire import OVERFLOW_ERROR_CODE
 from core.route_attempts import RouteRefusal
 from core.runtime_env import env_bool
 from core.stdio_resident.resident_poll_slice import effective_pre_header_keepalive_enabled
@@ -234,6 +235,15 @@ def _log_precommit_refusal(
     log_fn(line)
 
 
+def _record_resident_outcome(lease: _FailureLease, exc: ResidentTurnError) -> None:
+    if exc.response.code == OVERFLOW_ERROR_CODE:
+        discard = getattr(lease, "record_discard", None)
+        if callable(discard):
+            discard(OVERFLOW_ERROR_CODE)
+        return
+    lease.record_failure(exc)
+
+
 def handle_json_resident_error(
     handler: _JsonHandler,
     lease: _FailureLease,
@@ -242,12 +252,12 @@ def handle_json_resident_error(
 ) -> None:
     if is_precommit(handler, live_sent=0):
         _log_precommit_refusal(exc, log_fn)
-        lease.record_failure(exc)
+        _record_resident_outcome(lease, exc)
         raise cli_resident_refusal(exc) from exc
     post_outcome = build_post_reserved_outcome(handler, exc)
     if post_outcome is not None:
         log_fn(f"json_resident_error status={post_outcome.http_status} outcome={post_outcome.code.value}")
-        lease.record_failure(exc)
+        _record_resident_outcome(lease, exc)
         has_store = (
             callable(getattr(handler, "_op_ledger_sink", None))
             or getattr(handler, "_op_ledger_v2", None) is not None
@@ -270,7 +280,7 @@ def handle_json_resident_error(
         return
     safe_err = sanitize_log_text(exc.response.message, extra_code=exc.response.code)
     log_fn(f"json_resident_error status={exc.status} code={exc.response.code} err={safe_err!r}")
-    lease.record_failure(exc)
+    _record_resident_outcome(lease, exc)
     send_json_with_headers(handler, exc.status, exc.response.body, exc.response.headers)
 
 
@@ -291,5 +301,5 @@ def maybe_raise_sse_precommit_refusal(
 
                 log_fn = _emit
         _log_precommit_refusal(exc, log_fn)
-        lease.record_failure(exc)
+        _record_resident_outcome(lease, exc)
         raise cli_resident_refusal(exc) from exc

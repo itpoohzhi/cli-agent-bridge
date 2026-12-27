@@ -59,6 +59,7 @@ models_overrides:
     default_effort: high
     context_window: 1000000
     max_tokens: 65536
+    output_budget_injection: true
     input: [text]
     images: {status: unverified}
   deepseek-v4.1-flash-1214:
@@ -68,6 +69,7 @@ models_overrides:
     default_effort: high
     context_window: 1000000
     max_tokens: 65536
+    output_budget_injection: true
     input: [text, image]
     images:
       cli_registry: explicit_supported
