@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 import time
@@ -25,6 +26,24 @@ from core.backend_adapter import StreamSink, TurnContext, TurnResult
 
 __all__ = ("EligibilityDecision", "NdjsonLineBuffer", "PoolDeps", "ResidentAgyPool", "SubprocessWorkerTransport", "WorkerTransport", "classify_eligibility")
 _LOG = logging.getLogger(__name__)
+
+
+def _print_timeout_budget_s(ctx: TurnContext, fallback_s: float) -> float:
+    raw = ctx.safety_cap_s
+    cap = fallback_s
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        try:
+            fv = float(raw)
+        except OverflowError:
+            fv = fallback_s
+        if math.isfinite(fv) and fv > 0:
+            cap = fv
+    try:
+        fb = float(fallback_s)
+    except (TypeError, ValueError, OverflowError):
+        fb = 3600.0
+    effective = max(cap, fb) if math.isfinite(fb) and fb > 0 else cap
+    return min(max(1.0, effective), 86400.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,7 +132,11 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
         except (ResidentHomeError, OSError):
             return None
         reasoning_state = SlotReasoningState(home_dir=home_dir)
-        opts: dict[str, object] = {"model": ctx.target_model or ctx.model, "effort": ctx.effort}
+        opts: dict[str, object] = {
+            "model": ctx.target_model or ctx.model,
+            "effort": ctx.effort,
+            "safety_cap_s": _print_timeout_budget_s(ctx, self._driver.config.ttl_s),
+        }
         argv = self._driver.build_argv([self._launcher_path], opts)
         env = self._driver.build_env({**self._base_env, **(ctx.fwd_env or {}), **xdg_env(home_dir)})
         factory = self._deps.transport_factory or SubprocessWorkerTransport
