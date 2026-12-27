@@ -35,14 +35,10 @@ from core.timeout_ladder import ActivityKind
 
 _SERVER = ExecPlan("ro", "ro", "server", "/tmp", None, "test", None, 1)
 _ACTIVE = ProtocolState(phase=ProtocolPhase.TURN_ACTIVE, thread_id="th-private", turn_id="tu-private")
-_TOOLS = (
-    "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall",
-    "webSearch", "imageView", "sleep", "imageGeneration", "subAgentActivity", "hookPrompt",
-)
-_MESSAGES = (
-    "userMessage", "agentMessage", "functionCallOutput", "plan", "reasoning",
-    "enteredReviewMode", "exitedReviewMode", "contextCompaction",
-)
+_TOOLS = ("commandExecution fileChange mcpToolCall dynamicToolCall collabAgentToolCall "
+          "webSearch imageView sleep imageGeneration subAgentActivity hookPrompt").split()
+_MESSAGES = ("userMessage agentMessage functionCallOutput plan reasoning "
+             "enteredReviewMode exitedReviewMode contextCompaction").split()
 
 
 @pytest.fixture(autouse=True)
@@ -53,7 +49,6 @@ def _isolated_config(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("BRIDGE_CODEX_ZERO_CANON_SLIM_ENABLED", raising=False)
     monkeypatch.delenv("BRIDGE_CODEX_ZERO_CANON_DISABLE_FEATURES", raising=False)
 
-
 def _envelope(emulate: bool = False, plan: ExecPlan | None = None, profile: str = "standard") -> ResidentTurnEnvelope:
     return ResidentTurnEnvelope(
         identity=ResidentIdentity("owner", "chat", False, "cache", "tu-private", "scope", "", "session"),
@@ -61,11 +56,9 @@ def _envelope(emulate: bool = False, plan: ExecPlan | None = None, profile: str 
         emulate_tools=emulate, exec_plan=plan, review_profile=profile, fwd_env={"TOKEN": "env-private"},
     )
 
-
 def _context(envelope: ResidentTurnEnvelope, **forged: bool) -> dict[str, object]:
     adapter = SimpleNamespace(_protocol="codex-app-server-v2")
     return _resident_context(adapter, {"turn_context": forged}, envelope, "prompt-private")
-
 
 @pytest.mark.parametrize("emulate", [False, True])
 def test_codex_suppression_compat(emulate: bool) -> None:
@@ -75,7 +68,6 @@ def test_codex_suppression_compat(emulate: bool) -> None:
     server = _envelope(emulate, _SERVER)
     assert server.slot_profile.startswith("exec:")
     assert _context(server, suppress_builtin_tools=True)["suppress_builtin_tools"] is False
-
 
 def test_codex_suppression_trace_receipt() -> None:
     envelope = _envelope()
@@ -100,18 +92,15 @@ def test_codex_suppression_trace_receipt() -> None:
     for raw in (*fields.values(), *envelope.fwd_env.values(), "TOKEN", "test-only-secret", ctx["_full_prompt_fallback"]):
         assert isinstance(raw, str) and raw and raw not in wire
 
-
 def test_codex_suppression_cli_args() -> None:
     args = ["--disable", "shell_tool", "--disable", "code_mode_host", "--enable", "a", "--enable", "b"]
     for flags in (args * 2, ["--disable=shell_tool", "--enable=a"] * 2, ["--enable", "a", "--disable"]):
         assert build_codex_argv(["codex"], {"cli_args": flags}) == ["codex", "app-server", *flags]
 
-
 def _args(options: Mapping[str, object]) -> list[str]:
     args = options.get("cli_args", ())
     assert isinstance(args, (list, tuple)) and all(isinstance(arg, str) for arg in args)
     return list(args)
-
 
 def test_codex_suppression_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     features = resolve_disabled_features({}) + ("code_mode", "code_mode_only", "multi_agent_v2", "standalone_web_search")
@@ -135,6 +124,12 @@ def test_codex_suppression_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BRIDGE_STDIO_SUPPRESS_BUILTIN_TOOLS_ENABLED", "0")
     assert "-c" not in _args(build_codex_turn_options({}, _envelope(True)))
 
+def _start_thread(event: ProtocolEvent) -> tuple[ProtocolState, dict[str, object]]:
+    state, effects = transition(ProtocolState(phase=ProtocolPhase.INITIALIZED), event)
+    assert effects[0].kind is EffectKind.SEND_FRAME and effects[0].payload["method"] == "thread/start"
+    params = effects[0].payload["params"]
+    assert isinstance(params, dict)
+    return state, params
 
 @pytest.mark.parametrize("mode", ["standard", "emulated", "override", "zero-canon", "server"])
 def test_codex_suppression_context_wire(mode: str) -> None:
@@ -146,10 +141,7 @@ def test_codex_suppression_context_wire(mode: str) -> None:
     }
     event = _thread_event(ctx, zc)
     driver = CodexAppServerV2Driver()
-    state, effects = transition(ProtocolState(phase=ProtocolPhase.INITIALIZED), event)
-    assert effects[0].payload["method"] == "thread/start"
-    thread = effects[0].payload["params"]
-    assert isinstance(thread, dict)
+    state, thread = _start_thread(event)
     driver._state = replace(state, phase=ProtocolPhase.THREAD_READY, thread_id="th", pending_request_id=None)
     with patch.object(driver, "_apply", wraps=driver._apply) as apply:
         frame = json.loads(encode_codex_v2_turn(driver, "test", ctx))
@@ -168,7 +160,6 @@ def test_codex_suppression_context_wire(mode: str) -> None:
         assert turn["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
         assert turn["approvalPolicy"] == "never"
 
-
 @pytest.mark.parametrize("config", [None, {}, {"model": "x", "features": {"foo": True}}])
 @pytest.mark.parametrize("plan, zc", [(None, False), (_SERVER, False), (None, True)])
 def test_codex_suppression_wire_config(config: dict[str, object] | None, plan: ExecPlan | None, zc: bool) -> None:
@@ -179,19 +170,34 @@ def test_codex_suppression_wire_config(config: dict[str, object] | None, plan: E
     assert isinstance(result, dict)
     expected = build_codex_suppression_config()
     if config:
-        features = expected["features"]
-        assert isinstance(features, dict)
-        expected.update(model="x", features={**features, "foo": True})
+        assert isinstance(expected["features"], dict)
+        expected.update(model="x", features={**expected["features"], "foo": True})
     assert result.get("config") == (config if plan or zc else expected)
 
+@pytest.mark.parametrize("with_agents", [False, True])
+def test_codex_suppression_start_thread(monkeypatch: pytest.MonkeyPatch, with_agents: bool) -> None:
+    monkeypatch.setenv("BRIDGE_CODEX_ZERO_CANON_DISABLE_FEATURES", "shell_tool")
+    config: dict[str, object] = {"model": "x", "features": {"foo": True}}
+    if with_agents:
+        config["agents"] = {"enabled": True, "max_threads": 2}
+    original = deepcopy(config)
+    policy = {"features": {"code_mode": False}, "agents": {"enabled": False}}
+    payload = {"suppress_tools": True, "config": config, "suppression_config": policy}
+    _, params = _start_thread(ProtocolEvent(EventKind.START_THREAD, payload))
+    assert "suppression_config" not in params
+    wire = params["config"]
+    assert isinstance(wire, dict) and wire["model"] == "x"
+    assert "shell_tool" not in wire["features"]
+    assert wire["features"] == {"foo": True, "code_mode": False}
+    assert wire["agents"]["enabled"] is False
+    assert wire["agents"] == ({"enabled": False, "max_threads": 2} if with_agents else {"enabled": False})
+    assert config == original
 
 @pytest.mark.parametrize("forged", [True, False])
 def test_codex_suppression_untrusted_context(monkeypatch: pytest.MonkeyPatch, forged: bool) -> None:
     monkeypatch.setenv("BRIDGE_STDIO_SUPPRESS_BUILTIN_TOOLS_ENABLED", "0" if forged else "1")
     ctx = _context(_envelope(), suppress_tools=forged, suppress_builtin_tools=forged)
-    expected = not forged
-    assert "suppress_tools" not in ctx
-    assert ctx["suppress_builtin_tools"] is expected
+    assert "suppress_tools" not in ctx and ctx["suppress_builtin_tools"] is (not forged)
 
 
 class _Handle:
@@ -203,7 +209,6 @@ class _Handle:
 
     def read_stdout_line(self, timeout_s: float) -> SimpleNamespace:
         return SimpleNamespace(line=json.dumps({"id": self.frames[-1]["id"], "result": {"thread": {"id": "new"}}}))
-
 
 @pytest.mark.parametrize("previous,current", [(False, False), (False, True), (True, False), (True, True)])
 def test_codex_suppression_warm_policy(previous: bool, current: bool) -> None:
@@ -224,10 +229,8 @@ def test_codex_suppression_warm_policy(previous: bool, current: bool) -> None:
         assert isinstance(params, dict) and params["sandbox"] == "read-only"
         assert params["config"] == build_codex_suppression_config()
 
-
 def _item(kind: str, method: str, thread: str = "th-private", turn: str = "tu-private") -> dict[str, object]:
     return {"method": method, "params": {"threadId": thread, "turnId": turn, "item": {"type": kind}}}
-
 
 @pytest.mark.parametrize("method", ["item/started", "item/completed"])
 @pytest.mark.parametrize("kind", _TOOLS + _MESSAGES)
@@ -243,7 +246,6 @@ def test_codex_suppression_client(kind: str, method: str, zc: bool) -> None:
         assert result.phase is ProtocolPhase.TURN_ACTIVE and result.error_code is None
         assert any(effect.kind is EffectKind.EMIT_PROGRESS for effect in effects)
 
-
 @pytest.mark.parametrize("method", ["item/started", "item/completed"])
 @pytest.mark.parametrize("kind", _TOOLS)
 def test_codex_suppression_server(kind: str, method: str) -> None:
@@ -252,7 +254,6 @@ def test_codex_suppression_server(kind: str, method: str) -> None:
     assert result.phase is ProtocolPhase.TURN_ACTIVE
     assert effects[0].kind is EffectKind.EMIT_DELTA
     assert effects[0].payload["channel"] == "reasoning" and kind in str(effects[0].payload["delta"])
-
 
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("ids", [{"turnId": "tu-private"}, {"turnId": "other"}, {}, {"turnId": None}])
@@ -274,7 +275,6 @@ def test_codex_suppression_activity(monkeypatch: pytest.MonkeyPatch, enabled: bo
         assert kind is ActivityKind.TOOL_CALLS and deadlines.idle_deadline == 9.0
     else:
         assert chunk is None and deadlines.idle_deadline == 5.0
-
 
 def test_codex_suppression_binding(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BRIDGE_RESIDENT_TOOL_ACTIVITY_ENABLED", "1")

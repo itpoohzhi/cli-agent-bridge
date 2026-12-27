@@ -91,7 +91,9 @@ def _thread_event(ctx: Mapping[str, Any], zc: bool) -> ProtocolEvent:
         # При явном service tier в eff_env остаются только ключи tier.
         if eff_env is not None:
             eff_env = ChainMap(dict(eff_env), os.environ)
-        params["config"] = build_codex_suppression_config(eff_env)
+        suppression_cfg = build_codex_suppression_config(eff_env)
+        params["config"] = suppression_cfg
+        params["suppression_config"] = suppression_cfg
     if is_server_exec_plan(plan) and not zc and isinstance(plan, ExecPlan):
         params["cwd"] = plan.canonical_cwd or params.get("cwd")
     return ProtocolEvent(EventKind.START_THREAD, params, flag_state=flag_state)

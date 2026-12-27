@@ -119,22 +119,24 @@ def _plan(state: _State, payload: Mapping[str, object], thread: bool) -> ExecPla
     return plan
 
 
-def _merge_suppression_config(existing: object) -> dict[str, object]:
+def _merge_suppression_config(existing: object, *, policy: object = None) -> dict[str, object]:
     merged = dict(_mapping(existing))
-    policy = build_codex_suppression_config()
-    for section in ("features", "tools"):
+    resolved = dict(_mapping(policy)) if isinstance(policy, Mapping) else build_codex_suppression_config()
+    for section in ("features", "tools", "agents"):
+        if section not in resolved:
+            continue
         entries = dict(_mapping(merged.get(section)))
-        for key, value in _mapping(policy[section]).items():
+        for key, value in _mapping(resolved[section]).items():
             if isinstance(value, Mapping):
                 value = {**_mapping(entries.get(key)), **_mapping(value)}
             entries[key] = value
-        policy[section] = entries
-    return {**merged, **policy}
+        resolved[section] = entries
+    return {**merged, **resolved}
 
 
 def _policy_frame[E: _Payload](
     state: _State, effect: E, plan: ExecPlan | None, thread: bool,
-    *, event_config: object = None,
+    *, event_payload: Mapping[str, object] | None = None,
 ) -> E:
     frame = dict(effect.payload)
     params = dict(_mapping(frame.get("params")))
@@ -144,8 +146,11 @@ def _policy_frame[E: _Payload](
         if thread and plan is not None and plan.canonical_cwd is not None:
             params["cwd"] = plan.canonical_cwd
     elif thread and not state.zero_canon and state.suppress_tools:
-        base_cfg = params.get("config") if "config" in params else event_config
-        params["config"] = _merge_suppression_config(base_cfg)
+        base_cfg = params.get("config") if "config" in params else (
+            event_payload.get("config") if event_payload is not None else None
+        )
+        suppression_cfg = event_payload.get("suppression_config") if event_payload is not None else None
+        params["config"] = _merge_suppression_config(base_cfg, policy=suppression_cfg)
     frame["params"] = params
     return replace(effect, payload=frame)
 
@@ -164,7 +169,7 @@ def start_policy[S: _State, E: _Payload, V: _Payload](
             try:
                 plan = _plan(state, event.payload, thread)
                 frames = tuple(
-                    _policy_frame(nxt, effect, plan, thread, event_config=event.payload.get("config") if thread else None)
+                    _policy_frame(nxt, effect, plan, thread, event_payload=event.payload if thread else None)
                     for effect in effects
                 )
                 return replace(nxt, exec_plan=plan), frames
