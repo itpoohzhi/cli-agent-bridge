@@ -27,6 +27,7 @@ models_overrides:
     default_effort: high
     context_window: 200000
     max_tokens: 32000
+    output_budget_injection: true
     input: [text]
     images: {cli_registry: implicit_supported, status: unverified, method: null, proof: null}
   flint-40b-free:

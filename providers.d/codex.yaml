@@ -26,6 +26,8 @@ models_overrides:
     efforts: [low, medium, high, xhigh, max]
     default_effort: low
     context_window: 500000
+    safe_input_tokens: 340000
+    effective_context_bp: 9500
     max_tokens: 64000
     input: [text, image]
     images:
@@ -44,6 +46,8 @@ models_overrides:
     efforts: [low, medium, high]
     default_effort: low
     context_window: 500000
+    safe_input_tokens: 340000
+    effective_context_bp: 9500
     max_tokens: 128000
     input: [text, image]
     images:
@@ -62,6 +66,8 @@ models_overrides:
     efforts: [low, medium, high, xhigh, max]
     default_effort: low
     context_window: 500000
+    safe_input_tokens: 340000
+    effective_context_bp: 9500
     max_tokens: 64000
     input: [text]
     images:
@@ -72,6 +78,8 @@ models_overrides:
     efforts: [low, medium, high, xhigh, max]
     default_effort: low
     context_window: 272000
+    safe_input_tokens: 200000
+    effective_context_bp: 9500
     max_tokens: 128000
     input: [text]
     images:

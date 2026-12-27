@@ -238,7 +238,7 @@ def test_route_headroom_structural_provenance(monkeypatch: pytest.MonkeyPatch) -
     request: dict[str, object] = {
         "model": "deepseek-v4.1-flash", "messages": [{"role": "user", "content": "a" * 3000}],
     }
-    model = {"context_window": 2000, "max_tokens": 1800}
+    model = {"context_window": 2000, "max_tokens": 1800, "output_budget_injection": True}
     out, err, _ = evaluate_route_budget_and_modality(
         request, model, enforce_headroom=True, is_compaction=False,
     )

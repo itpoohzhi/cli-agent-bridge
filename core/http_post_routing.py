@@ -18,6 +18,8 @@ from core.passthrough_autonomy import PassthroughOptions, prepare_passthrough_re
 from core.provider_route_scope import backend_matches_provider as backend_matches_provider
 from core.quarantine_v2_format import allow_probe_for_request as allow_probe_for_request, retry_after_header_seconds as retry_after_header_seconds
 from core.request_id import current_request_id as current_request_id
+from core.sizing_snapshot import resolve_attempt_sizing
+from core.turn_dispatch import active_attempt_route_key, active_attempt_sizing
 from core.sq_interactive_policy import try_allow_interactive
 from core.sq_route_gate import selected_pair_allowed
 from core.zero_canon_http import ZERO_CANON_HEADER_VALUE, ZeroCanonHttpError, filter_zero_canon_providers, parse_review_profile_headers
@@ -35,6 +37,7 @@ class PostRoute:
     model: dict[str, Any] = field(default_factory=dict)
     alias: Any = None
     alias_effort: str | None = None
+    sizing_decision: Any = None
 
     @property
     def host(self) -> Any:
@@ -66,13 +69,40 @@ def prepare_post_body(route: PostRoute) -> PreparedPostBody:
     return PreparedPostBody(raw, MappingProxyType(dict(clean)))
 
 
-def prepare_route_request(request: dict[str, Any], selected_model: dict[str, Any], canonical_id: str, alias_effort: str | None = None, effort_on: bool = True) -> dict[str, Any]:
+def _resolve_route_sizing(backend_id: str, canonical_id: str) -> Any:
+    """Переиспользует закреплённый sizing той же пары (backend, canonical_id), иначе разрешает один раз."""
+    pinned = active_attempt_sizing.get()
+    if pinned is not None and active_attempt_route_key.get() == (backend_id, canonical_id):
+        return pinned
+    return resolve_attempt_sizing(backend_id, canonical_id)
+
+
+def _effective_route_model(selected_model: Mapping[str, Any], backend_id: str) -> Mapping[str, Any]:
+    """Сохраняет top-level output_budget_injection, если маршрут не переопределяет его строгим bool."""
+    routing = selected_model.get("routing")
+    routes = routing.get("routes") if isinstance(routing, Mapping) else None
+    if isinstance(routes, list):
+        for item in routes:
+            if isinstance(item, Mapping) and str(item.get("backend") or "").strip().lower() == backend_id.strip().lower():
+                if type(val := item.get("output_budget_injection")) is bool:
+                    return {**selected_model, "output_budget_injection": val}
+                break
+    return selected_model
+
+
+def prepare_route_request(request: dict[str, Any], selected_model: dict[str, Any], canonical_id: str, alias_effort: str | None = None, effort_on: bool = True, *, sizing_decision: Any = None) -> dict[str, Any]:
     """Накладывает выбранный маршрут на чистый исходный запрос (клиент сильнее defaults)."""
     params = selected_model.get("params")
     prepared: dict[str, Any] = {**(cast(dict[str, Any], params) if isinstance(params, dict) else {}), **request}
     _ = prepared.pop("transport_seed", None)
     prepared["model"] = resolve_target_model(selected_model, canonical_id)
-    prepared, error_code, error_message = evaluate_route_budget_and_modality(prepared, selected_model, model_id=canonical_id, enforce_image_support=False, enforce_headroom=False)
+    backend_id = str(selected_model.get("backend") or "")
+    sizing = sizing_decision if sizing_decision is not None else _resolve_route_sizing(backend_id, canonical_id)
+    effective_model = _effective_route_model(selected_model, backend_id)
+    prepared, error_code, error_message = evaluate_route_budget_and_modality(
+        prepared, effective_model, model_id=canonical_id, enforce_image_support=False,
+        enforce_headroom=False, sizing_decision=sizing,
+    )
     if error_code is not None:
         raise ValueError(f"{error_code}: {error_message or error_code}")
     options = PassthroughOptions(alias_effort=alias_effort if request.get("reasoning_effort") is None else None, effort_on=effort_on)
@@ -206,8 +236,18 @@ def _route_admission_allowed(route: PostRoute) -> bool:
     req, model = getattr(route, "request", None), getattr(route, "model", None)
     if not isinstance(req, Mapping) or not isinstance(model, Mapping):
         return True
+    selected_model = cast(Mapping[str, Any], model)
+    canonical_id = str(getattr(route, "model_id", "") or "")
+    backend_id = str(selected_model.get("backend") or "")
+    sizing = getattr(route, "sizing_decision", None)
+    if sizing is None:
+        sizing = _resolve_route_sizing(backend_id, canonical_id)
+        if hasattr(route, "sizing_decision"):
+            route.sizing_decision = sizing
+    effective_model = _effective_route_model(selected_model, backend_id)
     _, error_code, error_message = evaluate_route_budget_and_modality(
-        cast(Mapping[str, Any], req), cast(Mapping[str, Any], model), model_id=str(getattr(route, "model_id", "") or ""), enforce_image_support=False, enforce_headroom=False
+        cast(Mapping[str, Any], req), effective_model, model_id=canonical_id, enforce_image_support=False,
+        enforce_headroom=False, sizing_decision=sizing,
     )
     return route.reject(400, error_code, error_message or error_code) if error_code is not None else True
 

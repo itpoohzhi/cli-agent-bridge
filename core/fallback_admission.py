@@ -141,6 +141,7 @@ class RouteAdmissionOptions(TypedDict, total=False):
     model_id: str
     enforce_image_support: bool
     enforce_headroom: bool
+    sizing_decision: object
 
 
 def _opt_int(value: object, minimum: int = 1) -> int | None:
@@ -160,11 +161,17 @@ def _model_supports_images(model: Mapping[str, object]) -> bool:
     return isinstance(inputs, (list, tuple, set, frozenset)) and "image" in inputs
 
 
-def _is_output_budget_target(model: Mapping[str, object], model_id: str) -> bool:
-    names = (model_id, str(model.get("upstream_model") or ""))
-    return bool(model.get("output_budget_injection")) or any(
-        "deepseek" in name.lower() for name in names
-    )
+def _effective_sizing_decision(raw: object) -> object:
+    if raw is None or (mode := getattr(raw, "mode", None)) not in (None, "enforce"):
+        return None
+    return cast(object, getattr(raw, "applied", raw)) if mode == "enforce" else raw
+
+
+def _is_output_budget_target(model: Mapping[str, object], sizing_decision: object = None) -> bool:
+    if bool(model.get("output_budget_injection")):
+        return True
+    decision = _effective_sizing_decision(sizing_decision)
+    return cast(object, getattr(decision, "injection", None)) == "inject"
 
 
 def _output_field_and_explicit(
@@ -194,12 +201,12 @@ def _should_inject_budget(
     options: RouteAdmissionOptions,
     has_key: bool,
 ) -> bool:
+    _ = payload
     if has_key:
         return True
     if options.get("is_compaction", False):
         return False
-    mid = str(options.get("model_id") or payload.get("model") or "")
-    return _is_output_budget_target(model, mid)
+    return _is_output_budget_target(model, options.get("sizing_decision"))
 
 
 def _budget_options(
@@ -225,6 +232,8 @@ def _budget_options(
     }
     if explicit and cap is not None and not compact:
         opts["unknown_bound_output_cap"] = cap
+    if (sizing := options.get("sizing_decision")) is not None:
+        opts["sizing_decision"] = sizing
     return opts
 
 

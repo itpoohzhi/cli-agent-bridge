@@ -2363,7 +2363,9 @@
           ],
           "verified_at": "2026-12-11"
         }
-      }
+      },
+      "safe_input_tokens": 340000,
+      "effective_context_bp": 9500
     },
     {
       "id": "gpt-6.1-terra",
@@ -2399,7 +2401,9 @@
           ],
           "verified_at": "2026-12-11"
         }
-      }
+      },
+      "safe_input_tokens": 340000,
+      "effective_context_bp": 9500
     },
     {
       "id": "gpt-6.2-sol",
@@ -2418,7 +2422,9 @@
       "images": {
         "cli_registry": "explicit_supported",
         "status": "unverified"
-      }
+      },
+      "safe_input_tokens": 340000,
+      "effective_context_bp": 9500
     },
     {
       "id": "gpt-6.3-astra",
@@ -2437,7 +2443,9 @@
       "images": {
         "cli_registry": "explicit_supported",
         "status": "unverified"
-      }
+      },
+      "safe_input_tokens": 200000,
+      "effective_context_bp": 9500
     },
     {
       "id": "kimi-k3.1-pro",
@@ -2904,7 +2912,8 @@
           "verified_at": "2026-12-10"
         }
       },
-      "upstream_model": "deepseek-v4.1-flash"
+      "upstream_model": "deepseek-v4.1-flash",
+      "output_budget_injection": true
     },
     {
       "id": "opencode-go/glm-5.3",
@@ -3316,7 +3325,8 @@
       "max_tokens": 384000,
       "images": {
         "status": "unverified"
-      }
+      },
+      "output_budget_injection": true
     },
     {
       "id": "deepseek/deepseek-v4.1-flash-1214-uncensored",
@@ -3353,7 +3363,8 @@
           ],
           "verified_at": "2026-12-24"
         }
-      }
+      },
+      "output_budget_injection": true
     },
     {
       "id": "z-ai/glm-5.3-flash-uncensored",
@@ -3438,6 +3449,7 @@
         "status": "unverified"
       },
       "upstream_model": "deepseek-v4.1-flash-1214",
+      "output_budget_injection": true,
       "routing": {
         "algorithm": "weighted-sha256-v1",
         "enabled": true,
@@ -3506,7 +3518,8 @@
           ],
           "verified_at": "2026-12-21"
         }
-      }
+      },
+      "output_budget_injection": true
     },
     {
       "id": "subq-savant-1.4-free",
@@ -3682,7 +3695,8 @@
       "max_tokens": 32000,
       "images": {
         "status": "unverified"
-      }
+      },
+      "output_budget_injection": true
     },
     {
       "id": "flint-40b-free",

@@ -108,7 +108,7 @@ def test_admission_provenance_and_budget_target_branches() -> None:
         {"model": "deepseek-v4.1-flash", "messages": [{"role": "user", "content": "hi"}]},
         {"context_window": 100_000, "max_tokens": 4096},
     )
-    assert err2 is None and out_ds["max_tokens"] == 4096
+    assert err2 is None and "max_tokens" not in out_ds
 
     _, err_overflow, _ = evaluate_route_budget_and_modality(
         {"model": "a", "messages": [{"role": "user", "content": "a" * 1000}]},

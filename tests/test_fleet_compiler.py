@@ -198,8 +198,8 @@ def test_compile_is_byte_deterministic() -> None:
     assert fc.canonical_json(first.sidecar) == fc.canonical_json(second.sidecar)
     standard = (json.dumps(first.fleet, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     assert render_fleet_json(first.fleet) == standard
-    assert len(standard.splitlines()) <= 3730  # После claude-inline-image/image_limits и opencode-go-breakglass.
-    assert len(render_fleet_json(first.sidecar).splitlines()) <= 1762  # После gpt-6.2-sol и opencode-go-breakglass.
+    assert len(standard.splitlines()) <= 3832  # После model-aware sizing fields.
+    assert len(render_fleet_json(first.sidecar).splitlines()) <= 1805  # После model-aware sizing fields.
 
 
 def test_input_order_does_not_change_output() -> None:

@@ -57,35 +57,43 @@ LineOutcome = tuple[str, TaggedLine | None]
 def _env_positive_int(keys: tuple[str, ...], default: int) -> int:
     for key in keys:
         with suppress(ValueError):
-            value = int(os.environ.get(key, "0").strip())
-            if value > 0:
+            if (value := int(os.environ.get(key, "0").strip())) > 0:
                 return value
     return default
 
 
-def _stdin_limit(limits: Mapping[str, int]) -> int:
-    if "stdin_max_bytes" not in limits:
-        if value := _env_positive_int(("BRIDGE_STDIO_STDIN_MAX_BYTES",), 0):
-            return value
-        cfg = settings_from_mapping(None, os.environ)
-        base64_wire = ((cfg.max_total_attachment_bytes + 2) // 3) * 4
-        return base64_wire + DEFAULT_FRAME_MAX_BYTES
-    value = limits["stdin_max_bytes"]
-    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+def _sizing_limits(raw: object) -> dict[str, object]:
+    if raw is None or (mode := getattr(raw, "mode", None)) not in (None, "enforce"):
+        return {}
+    sb: object = getattr(getattr(raw, "applied", None) if mode == "enforce" else raw, "bytes", None)
+    f, o = getattr(sb, "frame_max_bytes", None), getattr(sb, "output", None)
+    return {"frame_max_bytes": getattr(f, "stdout", None), "stdin_max_bytes": getattr(f, "stdin", None), "stdout_queue_bytes": getattr(o, "stdout_queue_bytes", None)}
+
+
+def _stdin_limit(limits: Mapping[str, int], sized: Mapping[str, object] | None = None) -> int:
+    if "stdin_max_bytes" in limits:
+        value: object = limits["stdin_max_bytes"]
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError("stdin_max_bytes must be a positive integer")
+        return value
+    legacy = _env_positive_int(("BRIDGE_STDIO_STDIN_MAX_BYTES",), 0) or (((settings_from_mapping(None, os.environ).max_total_attachment_bytes + 2) // 3) * 4 + DEFAULT_FRAME_MAX_BYTES)
+    if (sized_val := (sized or {}).get("stdin_max_bytes")) is None:
+        return legacy
+    if isinstance(sized_val, bool) or not isinstance(sized_val, int) or sized_val <= 0:
         raise ValueError("stdin_max_bytes must be a positive integer")
-    return value
+    return max(sized_val, legacy)
 
 
-def _resolve_bounds(max_output_bytes: int | None, limits: Mapping[str, int]) -> tuple[int, int, int]:
+def _resolve_bounds(max_output_bytes: int | None, limits: Mapping[str, int], sized: Mapping[str, object] | None = None) -> tuple[int, int, int]:
     if extra := set(limits) - _LIMIT_KEYS:
         raise TypeError(f"unexpected limit keyword(s): {sorted(extra)}")
-    resolved: list[int] = []
+    s, resolved = sized or {}, list[int]()
     for name, env_keys, default in _LIMIT_SPECS:
-        raw = limits.get(name)
-        if raw is None and name == "frame_max_bytes":
-            raw = max_output_bytes
-        val = _env_positive_int(env_keys, default) if raw is None else raw
-        if isinstance(val, bool) or val <= 0:
+        raw: object = limits.get(name)
+        if raw is None:
+            raw = max_output_bytes if max_output_bytes is not None and name == "frame_max_bytes" else s.get(name)
+        val: object = _env_positive_int(env_keys, default) if raw is None else raw
+        if not isinstance(val, int) or isinstance(val, bool) or val <= 0:
             raise ValueError(f"{name} must be > 0")
         resolved.append(val)
     return resolved[0], resolved[1], resolved[2]
@@ -96,10 +104,11 @@ class ResidentProcessHandle:
 
     def __init__(
         self, proc: subprocess.Popen[bytes], max_output_bytes: int | None = None,
-        *, cli_argv: Sequence[str] = (), **limits: int,
+        *, cli_argv: Sequence[str] = (), sizing_decision: object = None, **limits: int,
     ) -> None:
-        frame_max, queue_max, stderr_max = _resolve_bounds(max_output_bytes, limits)
-        self._stdin_max_bytes: int = _stdin_limit(limits)
+        frame_max, queue_max, stderr_max = _resolve_bounds(max_output_bytes, limits, sized := _sizing_limits(sizing_decision))
+        self._stdin_max_bytes: int = _stdin_limit(limits, sized)
+        self.sizing_mode: str = getattr(sizing_decision, "mode", None) or ("enforce" if sized else "off")
         self.cli_argv: tuple[str, ...] = tuple(cli_argv)
         self.proc: subprocess.Popen[bytes] = proc
         self.pid: int = proc.pid
@@ -142,27 +151,22 @@ class ResidentProcessHandle:
     @classmethod
     def spawn(
         cls, argv: list[str], cwd: str, env: Mapping[str, str] | None = None,
-        max_output_bytes: int | None = None, **limits: int,
+        max_output_bytes: int | None = None, *, sizing_decision: object = None, **limits: int,
     ) -> ResidentProcessHandle:
         """Start a subprocess and daemon readers for stdout queue and stderr ring."""
-        limits["stdin_max_bytes"] = _stdin_limit(limits)
+        sized = _sizing_limits(sizing_decision)
+        _ = _resolve_bounds(max_output_bytes, limits, sized)
+        limits["stdin_max_bytes"] = _stdin_limit(limits, sized)
         cli_argv = tuple(argv)
-        proc = spawn_registered(
-            cli_argv, cwd=cwd, env=dict(env) if env is not None else None,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            bufsize=0, start_new_session=True,
-        )
+        proc = spawn_registered(cli_argv, cwd=cwd, env=dict(env) if env is not None else None, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, start_new_session=True)
         stdout, stderr = proc.stdout, proc.stderr
         if stdout is None or stderr is None:
             with suppress(OSError):
                 proc.kill()
             raise StdioIoError("process output pipes were not created")
-        handle = cls(proc, max_output_bytes=max_output_bytes, cli_argv=cli_argv, **limits)
+        handle = cls(proc, max_output_bytes=max_output_bytes, cli_argv=cli_argv, sizing_decision=sizing_decision, **limits)
         register_child(proc.pid, proc.pid, cli_argv[0], handle._start_time)  # переживает SIGKILL хаба
-        for target, stream, suffix in (
-            (handle._read_stdout, stdout, "out"),
-            (handle._read_stderr, stderr, "err"),
-        ):
+        for target, stream, suffix in ((handle._read_stdout, stdout, "out"), (handle._read_stderr, stderr, "err")):
             thread = threading.Thread(target=target, args=(stream,), daemon=True, name=f"stdio-reader-{proc.pid}-{suffix}")
             handle._reader_threads.append(thread)
             thread.start()
@@ -258,10 +262,7 @@ class ResidentProcessHandle:
     def terminate_gracefully(self, grace_s: float, timeout_s: float = 2.0) -> int:
         """Terminate process group, reap leader, and release all pipes."""
         try:
-            self._pgid_dead = terminate_process_group(
-                self._proc, self._pgid, self._start_time,
-                cancel_grace_s=grace_s, already_dead=self._pgid_dead,
-            )
+            self._pgid_dead = terminate_process_group(self._proc, self._pgid, self._start_time, cancel_grace_s=grace_s, already_dead=self._pgid_dead)
             if self.proc.returncode is None:
                 try:
                     _ = self.proc.wait(timeout=max(0.0, timeout_s))
@@ -328,11 +329,8 @@ class ResidentProcessHandle:
         with self._state_lock:
             self._reader_error = exc
         self._queue.put(exc)
-        if str(exc) == "stdout_queue_limit_exceeded" and not self._pgid_dead:
-            if self._pgid > 1 and self._pgid != os.getpgrp():
-                self._pgid_dead = terminate_process_group(
-                    self._proc, self._pgid, self._start_time, cancel_grace_s=0.05, already_dead=False
-                )
+        if str(exc) == "stdout_queue_limit_exceeded" and not self._pgid_dead and self._pgid > 1 and self._pgid != os.getpgrp():
+            self._pgid_dead = terminate_process_group(self._proc, self._pgid, self._start_time, cancel_grace_s=0.05, already_dead=False)
 
     @staticmethod
     def _read_chunk(stream: BinaryIO, fd: int | None) -> bytes:

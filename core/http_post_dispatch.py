@@ -24,12 +24,8 @@ from core.delivery_methods import (RESIDENT_INLINE_METHODS, attachment_route_kin
                                    has_attachments, strip_attachment_payloads)
 from core.exec_loop_facade import dispatch_passthrough_entry
 from core.exec_profile_dispatch import (
-    apply_exec_plan_to_ctx, authorize_route_execution,
-    bind_managed_execution,
-    cleanup_post_execution,
-    execution_session_id,
-    finalize_route_execution,
-    serve_native_with_exec,
+    apply_exec_plan_to_ctx, authorize_route_execution, bind_managed_execution,
+    cleanup_post_execution, execution_session_id, finalize_route_execution, serve_native_with_exec,
 )
 from core.first_progress_header import (
     InvalidFirstProgressHeaderError,
@@ -43,21 +39,15 @@ from core.first_progress_policy import (
 from core.http_post_context import PostRequestContext
 from core.http_post_ingress import begin_post, read_post_request
 from core.http_post_routing import (
-    PostRoute,
-    PreparedPostBody,
-    log_route,
-    native_autonomy,
-    native_effort,
-    prepare_post_body,
-    prepare_route_request,
-    resolve_post_route,
-    selected_route_allowed,
+    PostRoute, PreparedPostBody, log_route, native_autonomy, native_effort,
+    prepare_post_body, prepare_route_request, resolve_post_route, selected_route_allowed,
 )
 from core.ingress_surrogate_guard import guard_route_payload, safe_transcribe
 from core.muse_budget_breaker import muse_inflight_scope, reject_muse_inflight
 from core.native_turn_context import build_native_turn_payload, native_payload_scope
 from core.param_adapter import ThinkingBudgetConfigError
 from core.resident_identity import turn_ids_and_resident_ctx
+from core.turn_dispatch import active_attempt_route_key, active_attempt_sizing
 from core.wave1_contract_hook import observe_post_contract
 
 # Служебные ключи ExecPlan читаются только до _serve_native и не должны попадать в ход.
@@ -312,10 +302,11 @@ def _passthrough(
         )
         return
     body = body if body is not None else prepare_post_body(route)
+    sizing = getattr(route, "sizing_decision", None)
     try:
         if host.flag_enabled("BRIDGE_TRANSPORT_ROUTING_ENABLED"):
             prepared = prepare_route_request(
-                dict(body.request), route.model, route.model_id, route.alias_effort
+                dict(body.request), route.model, route.model_id, route.alias_effort, sizing_decision=sizing
             )
         else:
             prepared = _prepare_legacy_passthrough(route, body)
@@ -357,17 +348,18 @@ def _passthrough(
     serve_kwargs: dict[str, Any] = {"_hub_auth_ok": route.ingress.hub_auth_ok}
     if effort_clamp is not None:
         serve_kwargs["_effort_clamp"] = effort_clamp
-    handler._serve_resilient(
-        route.model["backend"],
-        partial(
-            handler._serve_passthrough,
-            adapter,
-            raw,
-            prepared,
-            route.model_id,
-            **serve_kwargs,
-        ),
-    )
+    tok = active_attempt_sizing.set(sizing) if sizing is not None else None
+    rtok = active_attempt_route_key.set((str(route.model.get("backend") or ""), route.model_id)) if sizing is not None else None
+    try:
+        handler._serve_resilient(
+            route.model["backend"],
+            partial(handler._serve_passthrough, adapter, raw, prepared, route.model_id, **serve_kwargs),
+        )
+    finally:
+        if rtok is not None:
+            active_attempt_route_key.reset(rtok)
+        if tok is not None:
+            active_attempt_sizing.reset(tok)
 
 
 def _prepare_legacy_passthrough(
