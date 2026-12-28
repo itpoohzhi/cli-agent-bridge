@@ -14,7 +14,8 @@ from adapters.stdio_drivers.agy_frame_policy import measure_user_frame
 from adapters.stdio_drivers.agy_pool_delivery import ChunkDeliveryContext, ChunkDeliveryOutcome, build_canonical_or_legacy_result, deliver_chunked_turn
 from adapters.stdio_drivers.agy_pool_reasoning import PoolReasoningLane
 from adapters.stdio_drivers.agy_pool_usage import PoolTurnUsageTracker
-from adapters.stdio_drivers.agy_stream_transport import NdjsonLineBuffer, StreamAcc, WorkerTransport, emit_chunk, error_result, is_cancelled, merge_usage
+from adapters.stdio_drivers.agy_resident_turn_io import encode_measured_frame, read_resident_turn_stream
+from adapters.stdio_drivers.agy_stream_transport import StreamAcc, WorkerTransport, emit_chunk, error_result, is_cancelled, merge_usage
 from core.agy_conversation_store import PromptCheckpoint
 from core.agy_resume_plan import TurnShape, build_echo, make_checkpoint, select_delta, shape_fingerprint
 from core.agy_resident_home import PoolPolicy
@@ -81,21 +82,17 @@ def turn_fingerprint(ctx: TurnContext) -> str:
     tools = (ctx.tool_schemas, getattr(ctx, "tool_choice", None))
     return shape_fingerprint(TurnShape(ctx.target_model or ctx.model, ctx.effort, ctx.cwd, ctx.emulate_tools, tools))
 
+class AgyFrameRules:
+    """Ограничения и правила измерения кадров драйвера AGY."""
+    hard_limit = HARD_FRAME_CLAMP_BYTES
+    driver_type = AgyStreamJsonDriver
+    request_error = ResidentRequestError
+    reported_size = re.compile(r"\((\d+) B\)")
+    measure = staticmethod(measure_user_frame)
+
+
 def _encode_measured(prompt: str, driver: AgyStreamJsonDriver, policy: PoolPolicy) -> tuple[bytes, int | None, str]:
-    limit = min(policy.frame_clamp_bytes, HARD_FRAME_CLAMP_BYTES)
-    try:
-        frame = driver.encode_turn(prompt)
-    except ResidentRequestError as exc:
-        if exc.http_status != 413:
-            return b"", None, "encode_error"
-        if type(driver) is not AgyStreamJsonDriver and (match := re.search(r"\((\d+) B\)", str(exc))):
-            return b"", int(match[1]), "frame_oversize"
-        size = measure_user_frame(prompt, None, _INTERNAL_CTX_KEYS, threshold_bytes=limit).encoded_frame_bytes
-        return b"", size, "frame_oversize"
-    except (TypeError, ValueError):
-        return b"", None, "encode_error"
-    size = len(frame)
-    return (frame, size, "ok") if size <= limit else (b"", size, "frame_oversize")
+    return encode_measured_frame(prompt, driver, policy, _INTERNAL_CTX_KEYS)
 
 def cold_frame(ctx: TurnContext, driver: AgyStreamJsonDriver, policy: PoolPolicy) -> PoolFrame:
     frame, size, reason = _encode_measured(ctx.prompt, driver, policy)
@@ -246,30 +243,14 @@ class PoolTurnStream:
         self, driver: AgyStreamJsonDriver, transport: WorkerTransport, frame: bytes, idle_s: float,
         *, pre_write_check: Callable[[], bool] | None = None,
     ) -> None:
-        buf, ctx = NdjsonLineBuffer(), self._ctx
-        if not self._owns_slot():
-            self._acc.err = "aborted_or_evicted"
-            return
-        if ctx.register_pgid is not None:
-            ctx.register_pgid(transport.pgid)
-        lane = self._reasoning_lane
-        if (
-            (pre_write_check is not None and not pre_write_check())
-            or (lane is not None and not lane.verify_pre_write())
-        ):
-            self._acc.err = "late_commit_detected"
-            return
-        transport.write_frame(frame, timeout_s=idle_s, cancel_fn=self._cancelled)
-        for raw in transport.iter_chunks(idle_s, cancel_fn=self._cancelled):
-            if self._cancelled():
-                self._acc.err = "cancelled"
-                return
-            if not all(self._consume_line(driver, line) for line in buf.feed(raw)):
-                return
-            if ctx.on_activity is not None:
-                ctx.on_activity("chunk")
-        if tail := buf.flush():
-            _ = self._consume_line(driver, tail)
+        def check() -> bool:
+            lane = self._reasoning_lane
+            return (pre_write_check is None or pre_write_check()) and (lane is None or lane.verify_pre_write())
+        if (err := read_resident_turn_stream(
+            driver, transport, frame, idle_s, owns_slot=self._owns_slot, is_cancelled=self._cancelled,
+            consume_line=self._consume_line, register_pgid=self._ctx.register_pgid,
+            pre_write_check=check, on_activity=self._ctx.on_activity)) is not None:
+            self._acc.err = err
 
     def fail(self, reason: str) -> TurnResult:
         return error_result(self._acc, reason)
