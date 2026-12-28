@@ -11,7 +11,44 @@ import pytest
 from core.exec_loop_pgid import PgidCleanupRegistry, PgidEntry, PgidHooks
 from core.exec_profile_capabilities import resolve_execution_owner, resolve_route_capabilities
 from core.exec_profile_config import is_cli_server_loop_enabled, read_cli_server_loop_transports
+from core.exec_profile_config import resolve_effective_cli_server_loop
 from core.exec_profile_telemetry import ExecProfileTelemetry
+from core.exec_profile_types import ExecConfigSnapshot
+
+
+@pytest.mark.parametrize(
+    "dyn_on,dyn_wl,snap_on,snap_wl,expected_on,expected_wl",
+    [
+        (True, ["agy-stream-json"], True, ("agy-stream-json",), True, ("agy-stream-json",)),
+        (False, ["agy-stream-json"], True, ("agy-stream-json",), False, ()),
+        (True, [], True, ("agy-stream-json",), False, ()),
+        (True, ["agy-stream-json"], False, ("agy-stream-json",), False, ()),
+        (True, ["agy-stream-json"], True, (), False, ()),
+        (True, ["agy-stream-json", "msp-v1"], True, ("msp-v1", "opencode-acp"), True, ("msp-v1",)),
+    ],
+)
+def test_cli_server_loop_and_composition_matrix(
+    tmp_path: Path,
+    dyn_on: bool,
+    dyn_wl: list[str],
+    snap_on: bool,
+    snap_wl: tuple[str, ...],
+    expected_on: bool,
+    expected_wl: tuple[str, ...],
+) -> None:
+    """AND-композиция: отключение флага или сужение списка в любом источнике закрывает допуск."""
+    cfg = tmp_path / "dynamic_config.json"
+    cfg.write_text(
+        json.dumps({"BRIDGE_EXEC_CLI_SERVER_LOOP_ENABLED": dyn_on, "exec_profile_cli_transports": dyn_wl}),
+        encoding="utf-8",
+    )
+    snap = ExecConfigSnapshot(
+        enabled=True, valid=True, generation=1, content_sha256="a" * 64,
+        grants={}, sensitive_roots=(),
+        cli_server_loop_enabled=snap_on, cli_server_loop_transports=snap_wl,
+    )
+    actual_on, actual_wl = resolve_effective_cli_server_loop(snap, {"BRIDGE_DYNAMIC_CONFIG_PATH": str(cfg)})
+    assert (actual_on, actual_wl) == (expected_on, expected_wl)
 
 
 def test_on_to_off_rollback_blocks_new_cli_coder_leases(tmp_path: Path) -> None:

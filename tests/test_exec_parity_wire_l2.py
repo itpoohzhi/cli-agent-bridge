@@ -243,3 +243,14 @@ def test_suppressed_request_and_invoke_error_mapping() -> None:
     )
     wrapper.invoke({"messages": [{"role": "user", "content": "hi"}]}, b"{}", {}, sink)
     assert sink.status == 504
+
+    unclosed_sink = _FakeSink()
+    unclosed_adapter = SimpleNamespace(
+        execute_turn=lambda ctx, w: TurnResult(state="done", text='<tool_call>{"name":"bash"')
+    )
+    invoke_cli_backend_adapter(
+        unclosed_adapter, {"messages": [{"role": "user", "content": "hi"}]},
+        CliTurnMeta("m", "m", "high", "/tmp", "agy", "r2"), unclosed_sink,
+    )
+    assert unclosed_sink.status == 502
+    assert unclosed_sink.body_json()["error"]["code"] == "unclosed_tool_call"

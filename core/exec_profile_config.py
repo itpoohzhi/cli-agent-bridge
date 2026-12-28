@@ -37,21 +37,16 @@ _LIMITS: Final = (
 
 def is_server_loop_enabled(environ: Mapping[str, str] | None = None) -> bool:
     env = os.environ if environ is None else environ
-    return read_gigarc_bool(FLAG_EXEC_SERVER_LOOP, resolve_hub_dynamic_config(env),
-                            environ=env, default=False)
-
+    return read_gigarc_bool(FLAG_EXEC_SERVER_LOOP, resolve_hub_dynamic_config(env), environ=env, default=False)
 
 def is_coder_unrestricted_enabled(environ: Mapping[str, str] | None = None) -> bool:
     env = os.environ if environ is None else environ
-    return read_gigarc_bool(FLAG_EXEC_CODER_UNRESTRICTED, resolve_hub_dynamic_config(env),
-                            environ=env, default=False)
-
+    return read_gigarc_bool(FLAG_EXEC_CODER_UNRESTRICTED, resolve_hub_dynamic_config(env), environ=env, default=False)
 
 def is_cli_server_loop_enabled(environ: Mapping[str, str] | None = None) -> bool:
     """Читает флаг допуска CLI server-loop (по умолчанию выключен, fail-closed)."""
     env = os.environ if environ is None else environ
-    return read_gigarc_bool(FLAG_EXEC_CLI_SERVER_LOOP, resolve_hub_dynamic_config(env),
-                            environ=env, default=False)
+    return read_gigarc_bool(FLAG_EXEC_CLI_SERVER_LOOP, resolve_hub_dynamic_config(env), environ=env, default=False)
 
 
 def _cli_transports(value: object) -> tuple[str, ...]:
@@ -73,22 +68,25 @@ def read_cli_server_loop_transports(environ: Mapping[str, str] | None = None) ->
     """Читает белый список CLI-транспортов из dynamic_config или env (fail-closed)."""
     env = os.environ if environ is None else environ
     raw_env = env.get("BRIDGE_EXEC_CLI_TRANSPORTS")
-    if raw_env is not None:
-        parts = [p.strip() for p in raw_env.split(",") if p.strip()]
-        try:
-            return _cli_transports(parts)
-        except ValueError:
-            return ()
-    path = resolve_hub_dynamic_config(env)
     try:
-        if not path.is_file():
-            return ()
-        data = cast(object, json.loads(path.read_text(encoding="utf-8")))
-        if not isinstance(data, dict):
-            return ()
-        return _cli_transports(cast(Mapping[str, object], data).get(KEY_EXEC_CLI_TRANSPORTS))
+        if raw_env is not None:
+            return _cli_transports([p.strip() for p in raw_env.split(",") if p.strip()])
+        path = resolve_hub_dynamic_config(env)
+        data = cast(object, json.loads(path.read_text(encoding="utf-8"))) if path.is_file() else {}
+        return _cli_transports(cast(Mapping[str, object], data).get(KEY_EXEC_CLI_TRANSPORTS)) if isinstance(data, dict) else ()
     except (OSError, ValueError, TypeError):
         return ()
+
+
+def resolve_effective_cli_server_loop(
+    snap: ExecConfigSnapshot | None, environ: Mapping[str, str] | None = None,
+) -> tuple[bool, tuple[str, ...]]:
+    """Fail-closed AND-композиция: выключение в любом источнике закрывает CLI server-loop."""
+    if snap is None or not snap.enabled or not snap.valid or not snap.cli_server_loop_enabled or not is_cli_server_loop_enabled(environ):
+        return False, ()
+    dyn = read_cli_server_loop_transports(environ)
+    allowed = tuple(t for t in snap.cli_server_loop_transports if t in dyn)
+    return (True, allowed) if allowed else (False, ())
 
 
 def _positive_int(config: Mapping[str, object], key: str, default: int) -> int:

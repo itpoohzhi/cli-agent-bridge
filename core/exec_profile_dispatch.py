@@ -10,9 +10,8 @@ from typing import Any
 
 from core.exec_profile_capabilities import resolve_execution_owner, resolve_route_capabilities
 from core.exec_profile_config import (
-    is_cli_server_loop_enabled,
     is_server_loop_enabled,
-    read_cli_server_loop_transports,
+    resolve_effective_cli_server_loop,
 )
 from core.exec_profile_cwd import CwdCheckInput, inspect_exec_cwd
 from core.exec_profile_host import get_exec_service
@@ -54,12 +53,7 @@ def _route_capabilities(
     v2_ok = True
     if kind == "stdio_resident" and protocol == "codex-app-server-v2":
         v2_ok = bool(adapter.preflight_check())
-    cli_on = is_cli_server_loop_enabled() or bool(snap is not None and snap.cli_server_loop_enabled)
-    cli_transports = (
-        snap.cli_server_loop_transports
-        if snap is not None and snap.cli_server_loop_transports
-        else read_cli_server_loop_transports()
-    )
+    cli_on, cli_transports = resolve_effective_cli_server_loop(snap)
     return resolve_route_capabilities(
         kind,
         protocol,
@@ -88,6 +82,10 @@ def authorize_route_execution(route: PostRoute, adapter: Any) -> tuple[ExecPlan 
     request: object = getattr(route.handler, "_exec_request", None)
     if not isinstance(request, ExecRequest) or request.requested_profile is None or request.review_profile_zc:
         return None, None
+    # Отказ autonomy="high" ДО lookup гранта, preflight, cwd stat и аренды (OPEN-06).
+    if request.autonomy == "high":
+        reject_exec_error(route.handler, 403, ERR_EXEC_PROFILE_FORBIDDEN, "exec_profile_forbidden")
+        return None
     service = get_exec_service(route.handler)
     if service is None or not service.is_enabled():
         reject_exec_error(route.handler, 403, ERR_EXEC_PROFILE_FORBIDDEN, "execution profile is disabled")

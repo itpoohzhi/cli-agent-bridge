@@ -13,6 +13,7 @@ from typing import Any, Final, cast
 
 from core.backend_adapter import TurnContext
 from core.exec_loop_types import LoopSinkProtocol
+from core.exec_profile_telemetry import get_exec_telemetry
 from core.tool_emulation import ToolCallParser, _messages_to_prompt  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
 
 DEFAULT_CLI_CODER_MAX_SLOTS: Final[int] = 20
@@ -166,11 +167,11 @@ def _format_openai_tool_calls(raw_calls: list[object]) -> list[dict[str, object]
     return formatted
 
 
-def _parse_emulated_turn(text: str, raw_calls: list[object]) -> tuple[str, list[dict[str, object]]]:
+def _parse_emulated_turn(text: str, raw_calls: list[object]) -> tuple[str, list[dict[str, object]], bool]:
     """Разбирает tool_calls адаптера или эмулированные блоки <tool_call> в тексте."""
     calls = _format_openai_tool_calls(raw_calls)
     if calls or "<tool_call>" not in text:
-        return text, calls
+        return text, calls, False
     content_parts: list[str] = []
     parsed: list[dict[str, object]] = []
 
@@ -182,8 +183,12 @@ def _parse_emulated_turn(text: str, raw_calls: list[object]) -> tuple[str, list[
 
     parser = ToolCallParser(_on_content, _on_tool)
     parser.feed(text)
+    unclosed = parser.has_open_tool_call()
+    if unclosed:
+        _ = get_exec_telemetry().inc("unclosed_tool_call")
+        return "", [], True
     parser.finish()
-    return "".join(content_parts), _format_openai_tool_calls(cast(list[object], parsed))
+    return "".join(content_parts), _format_openai_tool_calls(cast(list[object], parsed)), False
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,7 +236,12 @@ def _emit_cli_turn_result(result: object, meta: CliTurnMeta, sink: LoopSinkProto
     raw_text = str(getattr(result, "text", "") or "")
     raw_calls_obj: object = getattr(result, "tool_calls", ())
     raw_calls = list(cast(list[object] | tuple[object, ...], raw_calls_obj)) if isinstance(raw_calls_obj, (list, tuple)) else []
-    content, tool_calls = _parse_emulated_turn(raw_text, raw_calls)
+    content, tool_calls, unclosed = _parse_emulated_turn(raw_text, raw_calls)
+    if unclosed:
+        body = json.dumps({"error": {"message": "unclosed tool_call block", "type": "unclosed_tool_call", "code": "unclosed_tool_call"}}).encode("utf-8")
+        sink.start(502, [("Content-Type", "application/json")])
+        sink.write(body)
+        return
     usage_obj: object = getattr(result, "usage", None)
     usage = {
         "prompt_tokens": int(getattr(usage_obj, "input_tokens", 0) or 0),
