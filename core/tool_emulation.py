@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable
 from core import (
     agy_v2_wire as _avw, tool_block_parsing as _tbp, tool_block_telemetry as _tbt, tool_call_envelope as _tce, tool_fragment_redaction as _tfr,
-    tool_json_repair as _tjr, tool_post_call_policy as _tpcp, tool_post_call_tail as _tpct, tool_stream_buffer as _tsb,
+    tool_envelope_reconstruct as _ter, tool_json_repair as _tjr, tool_post_call_policy as _tpcp, tool_post_call_tail as _tpct, tool_stream_buffer as _tsb,
 )
 from core.backend_adapter import ToolCall, ToolFunction, TurnEvent, TurnResult
 from core.log_redaction import redact_log_text
@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 _recover_trailing_braces = _tbp.recover_trailing_braces
 _loads_tolerant = _tbp.loads_tolerant_json
 _find_tool_close_outside_string = _tbp.find_tool_close_outside_string
+_envelope_schemas = _ter.envelope_schemas
 
 TOOL_CALL_OPEN = "<tool_call>"
 TOOL_CALL_CLOSE = "</tool_call>"
@@ -259,25 +260,20 @@ def _extract_name_and_args(obj: dict[str, Any]) -> tuple[str, dict[str, Any]] | 
     return None if (name is None or arguments is None) else (name, arguments)
 
 
-def _envelope_schemas(tool_schemas: dict[str, Any] | None) -> Any:
-    if not isinstance(tool_schemas, dict):
-        return tool_schemas
-    return {
-        k: (v["function"].get("parameters") if isinstance(v, dict) and isinstance(v.get("function"), dict)
-            else (v["parameters"] if isinstance(v, dict) and "name" in v and isinstance(v.get("parameters"), dict) else v))
-        for k, v in tool_schemas.items()
-    }
-
-
 def _parse_tool_call_block(
     inner: str, tool_schemas: dict[str, Any] | None = None, *, json_repair_enabled: bool = False,
     envelope_hoist_enabled: bool = False, envelope_conflict_guard_enabled: bool = True,
-    v2_enabled: bool | None = None,
+    v2_enabled: bool | None = None, envelope_reconstruct_enabled: bool = False,
 ) -> dict | None:
     """Содержимое блока -> {"name","arguments"}; None, если блок невалиден."""
     v2_handled, v2_block = _avw.parse_tool_block_if_v2(inner, v2_enabled=v2_enabled)
     if v2_handled:
         return v2_block
+    if envelope_reconstruct_enabled is True and (result := _ter.reconstruct_tool_call(inner, tool_schemas, enabled=True, json_repair_enabled=json_repair_enabled)).outcome != "not_applicable":
+        if result.outcome == "reject" or (pair := _extract_name_and_args(result.call or {})) is None:
+            return None
+        name, arguments = _canonical_tool_invocation(*pair, tool_schemas)
+        return {"name": name, "arguments": arguments}
     stripped = _strip_code_fence(inner)
     verdict = _tce.extract_tool_call_name_strict(stripped, tool_schemas=_envelope_schemas(tool_schemas), hoist_enabled=envelope_hoist_enabled, conflict_guard_enabled=envelope_conflict_guard_enabled)
     if verdict.kind in (_tce.EnvelopeKind.NAME_CONFLICT, _tce.EnvelopeKind.WRONG_ENVELOPE_ARGS_ONLY):

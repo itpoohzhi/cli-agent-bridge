@@ -12,8 +12,6 @@ from typing import ClassVar, SupportsFloat, cast, override
 
 from core.agy_egress_env import apply_agy_egress_env
 from core.cli_turn_flags import format_print_timeout
-from core.context_overflow_wire import OVERFLOW_ERROR_CODE, OVERFLOW_MESSAGE_PREFIX
-from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES
 from core.resident_identity import ResidentRequestError
 
 from adapters.agy_cid_binding import extract_trusted_control_cid
@@ -24,6 +22,7 @@ from adapters.stdio_drivers.agy_config import (
     encode_json_bytes,
     load_agy_resident_config,
 )
+from adapters.stdio_drivers.agy_frame_policy import encode_checked_user_frame
 from core.stdio_resident.protocol_driver import (
     DecodedChunk,
     DriverCapabilities,
@@ -141,22 +140,7 @@ class AgyStreamJsonDriver(StreamJsonDriver):
 
     @override
     def encode_turn(self, prompt: str, turn_context: _Map | None = None) -> bytes:
-        msg: _Dict = {"role": "user", "content": [{"type": "text", "text": prompt}]}
-        payload: _Dict = {"type": "user", "event": "user", "message": msg}
-        for key, value in (turn_context or {}).items():
-            if key not in _INTERNAL_CTX_KEYS and key not in payload:
-                payload[key] = value
-        frame = encode_json_bytes(payload) + b"\n"
-        if len(frame) > HARD_FRAME_CLAMP_BYTES:
-            raise ResidentRequestError(
-                http_status=413,
-                code=OVERFLOW_ERROR_CODE,
-                message=(
-                    f"{OVERFLOW_MESSAGE_PREFIX}: resident single-line stdin frame "
-                    f"({len(frame)} B) exceeds HARD_FRAME_CLAMP_BYTES ({HARD_FRAME_CLAMP_BYTES} B)"
-                ),
-            )
-        return frame
+        return encode_checked_user_frame(prompt, turn_context, _INTERNAL_CTX_KEYS)
 
     @override
     def decode_line(self, raw_line: str) -> DecodedChunk | None:
