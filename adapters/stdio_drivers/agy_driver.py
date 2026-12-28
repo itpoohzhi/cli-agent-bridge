@@ -24,6 +24,7 @@ from adapters.stdio_drivers.agy_config import (
     load_agy_resident_config,
 )
 from adapters.stdio_drivers.agy_frame_policy import checked_frame_bytes, measure_user_frame
+from adapters.stdio_drivers.agy_launch_contract import build_agy_argv
 from core.stdio_resident.protocol_driver import (
     DecodedChunk,
     DriverCapabilities,
@@ -85,18 +86,7 @@ class AgyStreamJsonDriver(StreamJsonDriver):
     def config(self) -> AgyResidentConfig:
         return self._config
 
-    @staticmethod
-    def _set_pair(argv: list[str], flag: str, value: str) -> None:
-        prefix = f"{flag}="
-        eq_idx = next((i for i, a in enumerate(argv) if a.startswith(prefix)), None)
-        fl_idx = next((i for i, item in enumerate(argv) if item == flag), None)
-        if not isinstance(eq_idx, type(None)):
-            argv[eq_idx] = f"{flag}={value}"
-        elif not isinstance(fl_idx, type(None)):
-            pos = fl_idx + 1
-            argv[pos : pos + 1] = [value]
-        else:
-            argv.extend((flag, value))
+
 
     @staticmethod
     def _parse_timeout_val(value: object) -> float:
@@ -118,19 +108,8 @@ class AgyStreamJsonDriver(StreamJsonDriver):
 
     @override
     def build_argv(self, base_argv: list[str], options: _Map) -> list[str]:
-        argv = list(base_argv)
-        self._ensure_pair(argv, "--input-format", "stream-json")
-        self._ensure_pair(argv, "--output-format", "stream-json")
         print_timeout = format_print_timeout(self.validate_timeout(options))
-        self._set_pair(argv, "--print-timeout", print_timeout)
-        if model := self._option_str(options, "model"):
-            self._ensure_pair(argv, "--model", model)
-        if effort := self._option_str(options, "effort"):
-            if bool({effort.strip().lower()} - {"", "off"}):
-                self._ensure_pair(argv, "--effort", effort)
-        if cid := self._option_str(options, "conversation", "conversation_id", "cid"):
-            self._ensure_pair(argv, "--conversation", cid)
-        return argv
+        return build_agy_argv(base_argv, options, print_timeout=print_timeout)
 
     def build_env(
         self, base_env: Mapping[str, str], *, turn_sandbox: str | None = None
@@ -324,15 +303,7 @@ class AgyStreamJsonDriver(StreamJsonDriver):
             (v for k in keys if isinstance(v := container.get(k), str) and v), ""
         )
 
-    @staticmethod
-    def _option_str(options: _Map, *keys: str) -> str:
-        values = (options.get(k) for k in keys)
-        return next((s for v in values if v is not None and (s := str(v).strip())), "")
 
-    @staticmethod
-    def _ensure_pair(argv: list[str], flag: str, value: str) -> None:
-        if all(i != flag and not i.startswith(f"{flag}=") for i in argv):
-            argv.extend((flag, value))
 
     @staticmethod
     def _mapping(value: object) -> _Dict | None:
