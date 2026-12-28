@@ -14,7 +14,8 @@ from adapters.stdio_drivers.agy_slot_factory import (
     SlotCreateRequest, SlotFactoryDeps, create_agy_slot,
 )
 from adapters.stdio_drivers.agy_standby_adapter import build_agy_profile_key
-from adapters.stdio_drivers.agy_stream_driver import AgyStreamJsonDriver
+from adapters.stdio_drivers.agy_pool_wiring import DefaultPoolStandby
+from adapters.stdio_drivers.agy_stream_driver import AgyStreamJsonDriver, PoolDeps, ResidentAgyPool
 from core.agy_resident_home import PoolPolicy, ResidentAffinityKey, ResidentHomeStore
 from core.agy_turn_policy import (
     RESIDENT_CHUNKING_FLAG, AgyTurnPolicy, format_effective_policy_receipt,
@@ -25,7 +26,7 @@ from core.stdio_resident.pressure_admission import (
     AdmissionDecision, PressureAdmissionRegistry,
 )
 from core.stdio_resident.resident_accel_policy import (
-    ResidentAccelPolicy, load_resident_accel_policy, resolve_resident_accel_policy,
+    COMPACT_TOOL_SCHEMA_MODE_FLAG, ResidentAccelPolicy, load_resident_accel_policy, resolve_resident_accel_policy,
 )
 from core.stdio_resident.resident_turn_metrics import (
     ResidentTurnTimer, format_timing_log_line,
@@ -41,7 +42,7 @@ def test_defaults_terse_and_no_hub_fallback(tmp_path: Path) -> None:
     assert (default.max_standby_slots_total, default.max_standby_rss_mb) == (1, 512)
     assert default.min_free_mem_pct == 20
     assert resolve_resident_accel_policy(None, {}) == default
-    terse = resolve_resident_accel_policy({'compact_tool_schema_mode': 'terse'}, {})
+    terse = resolve_resident_accel_policy({COMPACT_TOOL_SCHEMA_MODE_FLAG: 'terse'}, {})
     assert terse.compact_tool_schema_mode == 'off'
     assert terse.policy_digest() == default.policy_digest()
     env = {'HUB_RESIDENT_TIMING': '1', 'HUB_RESIDENT_PRESSURE_ADMISSION': '1'}
@@ -264,3 +265,32 @@ def test_slot_runtime_error_preserves_home(tmp_path: Path) -> None:
     assert create_agy_slot(deps, request) is None
     assert home.is_dir()
     assert pending == [home]
+
+
+def test_default_pool_wires_admission_and_standby_without_di(tmp_path: Path) -> None:
+    class _FakeTransport:
+        pgid = 12345
+        alive = staticmethod(lambda: True)
+        rss_mb = staticmethod(lambda: 0)
+        write_frame = staticmethod(lambda data, *, timeout_s=10.0, cancel_fn=None: None)
+        iter_chunks = staticmethod(lambda timeout_s, *, cancel_fn=None: iter(()))
+        terminate_group = staticmethod(lambda timeout_s: True)
+        close = staticmethod(lambda: None)
+        wait_for_pre_stdin_init = staticmethod(lambda timeout_s=5.0: (True, 0.0))
+    src_home = tmp_path / 'source'
+    (src_home / '.gemini').mkdir(parents=True)
+    (src_home / '.gemini' / 'projects.json').write_text('{}', encoding='utf-8')
+    pool = ResidentAgyPool('agy', ResidentHomeStore(homes := tmp_path / 'homes'), deps=PoolDeps(base_env={'HOME': str(tmp_path)}, source_home=src_home, transport_factory=lambda _a, _e, _c: _FakeTransport(), free_mem_fn=lambda: 80, total_mem_fn=lambda: 32768))
+    try:
+        assert isinstance(registry := pool._admission, PressureAdmissionRegistry) and isinstance(pool._standby_runtime, DefaultPoolStandby) and pool._owns_standby is True
+        key = ResidentAffinityKey('owner', 'session', 'gemini-helium', 'high', 'standard')
+        ctx = TurnContext(model='gemini-helium', prompt='hi', effort='high', cwd=str(tmp_path))
+        slot = pool._create_slot(key, ctx, 1, 'fp', 30, turn_policy=AgyTurnPolicy(accel=ResidentAccelPolicy(pressure_admission_enabled=True, demand_standby_enabled=False)), total_mem_mb=32768, free_mem_pct=80, observed_rss_mb=0)
+        assert slot is not None and registry.snapshot().active_count == 1
+        slot.teardown_started, pool._reaping_count = True, pool._reaping_count + 1
+        pool._finish_teardown(slot)
+        assert registry.snapshot().active_count == 0 and registry.snapshot().reserved_mb == 0
+        assert (boundary := registry.try_reserve(kind='foreground', reserve_mb=64, observed_rss_mb=0, total_host_mb=32768, free_mem_pct=100, policy=PoolPolicy(max_slots=20, max_rss_mb=512, min_free_mem_pct=20), min_free_mem_pct=100)).admitted is False and boundary.reason == 'low_free_mem'
+    finally:
+        pool.shutdown()
+    assert not list(homes.rglob('slot-*'))
