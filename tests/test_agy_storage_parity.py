@@ -177,6 +177,7 @@ def test_host_execve_uses_effective_env(
         monkeypatch.setenv(_KEY, initial)
     monkeypatch.setenv("HOME", "/parent/home")
     monkeypatch.setenv("PATH", "/parent/bin")
+    monkeypatch.setenv("AGY_REQUEST_ID", "parent-request")
     env = {"AGY_REQUEST_ID": "test-request"}
     original = env.copy()
 
@@ -188,9 +189,7 @@ def test_host_execve_uses_effective_env(
         assert path == str(tmp_path / "agy.real")
         assert argv == [path, "models"]
         assert child is not os.environ
-        assert child["HOME"] == "/parent/home"
-        assert child["PATH"] == "/parent/bin"
-        assert child[_KEY] == "1"
+        assert child == {**os.environ, _KEY: "1"}
         raise _SpawnCaptured
 
     monkeypatch.setattr(os, "execve", capture)
@@ -245,7 +244,7 @@ def test_generation_pair_storage_is_opt_in(
 
 
 def _hub_generation(
-    tmp_path: Path, common: Path, color: str, port: int, storage: str | None
+    tmp_path: Path, common: Path | None, color: str, port: int, storage: str | None
 ) -> rollout_model.Generation:
     base = tmp_path / color
     base.mkdir()
@@ -256,11 +255,12 @@ def _hub_generation(
     for directory in (work, state, cwd):
         directory.mkdir()
     env: dict[str, str] = {
-        "BRIDGE_COMMON_ENV_FILE": str(common),
         rollout_model.HUB_PROFILE.port_env: str(port),
         "BRIDGE_WORKSPACE": str(work),
         "BRIDGE_STATE_DIR": str(state),
     }
+    if common is not None:
+        env["BRIDGE_COMMON_ENV_FILE"] = str(common)
     if storage is not None:
         env[_KEY] = storage
     plist = tmp_path / f"{color}.plist"
@@ -275,25 +275,25 @@ def _hub_generation(
     return rollout_model.generation(plist, rollout_model.HUB_PROFILE)
 
 
-@pytest.mark.parametrize("green_storage", (None, "", "0", "1"))
+@pytest.mark.parametrize("managed,green_storage", ((True, None), (True, ""), (True, "0"), (True, "1"), (False, None), (False, ""), (False, "0")))
 def test_rollout_preflight_blocks_staged_green_without_agy_storage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, green_storage: str | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed: bool, green_storage: str | None
 ) -> None:
+    from dataclasses import replace as _replace
     monkeypatch.setenv(_KEY, "1")
     monkeypatch.delenv("BRIDGE_DOTENV_PARITY_PATH", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
-    common = tmp_path / "common.env"
-    ledger = tmp_path / "shared" / "ledger.sqlite3"
-    _ = common.write_text(
-        f'BRIDGE_OPERATION_LEDGER_PATH="{ledger}"\nBRIDGE_DURABLE_RETRY_LEDGER="false"\n',
-        encoding="utf-8",
-    )
-    common.chmod(0o600)
+    common = tmp_path / "common.env" if managed else None
+    if common is not None:
+        ledger = tmp_path / "shared" / "ledger.sqlite3"
+        _ = common.write_text(f'BRIDGE_OPERATION_LEDGER_PATH="{ledger}"\nBRIDGE_DURABLE_RETRY_LEDGER="false"\n', encoding="utf-8")
+        common.chmod(0o600)
+    profile = rollout_model.HUB_PROFILE if managed else _replace(rollout_model.HUB_PROFILE, strict=True)
     blue = _hub_generation(tmp_path, common, "blue", 19882, None)
     green = _hub_generation(tmp_path, common, "green", 19883, green_storage)
     def _runner(_argv: Sequence[str], _timeout: float) -> str: return ""
     if green_storage == "1":
-        rollout_checks.preflight(rollout_model.HUB_PROFILE, blue, green, _runner, 5.0, 0)
+        rollout_checks.preflight(profile, blue, green, _runner, 5.0, 0)
         return
     with pytest.raises(rollout_model.RolloutError, match="AGY_FILE_STORAGE_MISSING"):
-        rollout_checks.preflight(rollout_model.HUB_PROFILE, blue, green, _runner, 5.0, 0)
+        rollout_checks.preflight(profile, blue, green, _runner, 5.0, 0)

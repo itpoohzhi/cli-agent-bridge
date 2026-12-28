@@ -151,10 +151,10 @@ def preflight(profile: ServiceProfile, blue: Generation, green: Generation, runn
                 )
                 if not report.ok:
                     raise RolloutError(f"STOP: MISSING_CRITICAL_COMMON_ENV_FLAGS: {', '.join(report.dropped_critical)}")
-            if storage_errors := check_launchd_plist_agy_storage(dict(green.env)):
-                raise RolloutError(f"STOP: AGY_FILE_STORAGE_MISSING: {storage_errors[0]}")
     else:
         need = required_memory_mb(dict(green.env), min_free_mb)  # битый/нефинитный порог — STOP до любых мутаций
+    if profile.name == "hub" and (storage_errors := check_launchd_plist_agy_storage(dict(green.env))):
+        raise RolloutError(f"STOP: AGY_FILE_STORAGE_MISSING: {storage_errors[0]}")
     if profile.strict:
         if blue.release == green.release:
             raise RolloutError("STOP: blue and green share one release")
