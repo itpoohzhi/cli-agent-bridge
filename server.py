@@ -6321,12 +6321,8 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
                 "code": 502,
             }
         if out.get("rc") != 0:
-            return {
-                "message": f"{label} exec exited rc={out.get('rc')}",
-                "detail": str(out.get("err"))[:500],
-                "type": "proxy_error",
-                "code": 502,
-            }
+            from core.malformed_tool_policy import build_sse_terminal_error
+            return build_sse_terminal_error(out, label)
         return None
 
     def _reserve_delivery(self, out: dict) -> Any:

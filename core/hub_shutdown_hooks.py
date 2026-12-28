@@ -26,6 +26,7 @@ from core.proc_groups import (
 from core.session_plane.zc_env_guard import sweep_orphan_zc_slots
 from core.stdio_resident.claude_standby_adapter import shutdown_claude_standby_pool
 from core.stdio_resident.claude_thinking_rewriter import shutdown_rewriter
+from adapters.stdio_drivers.agy_standby_adapter import shutdown_agy_standby_pool
 from core.stdio_resident.codex_standby_adapter import shutdown_codex_standby_pool
 from core.stdio_resident.process_reaper import sweep_orphan_sandboxes
 
@@ -113,6 +114,7 @@ def default_auxiliary_descriptors() -> tuple[LifecycleDescriptor, ...]:
         LifecycleDescriptor("codex_standby_pool", own, phase, 30, hook=lambda: shutdown_codex_standby_pool()),
         LifecycleDescriptor("claude_standby_pool", own, phase, 31, hook=lambda: shutdown_claude_standby_pool()),
         LifecycleDescriptor("claude_thinking_rewriter", own, phase, 32, hook=lambda: shutdown_rewriter()),
+        LifecycleDescriptor("agy_standby_pool", own, phase, 33, hook=lambda: shutdown_agy_standby_pool()),
     )
 
 
