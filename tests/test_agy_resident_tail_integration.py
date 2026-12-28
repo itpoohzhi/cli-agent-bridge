@@ -144,3 +144,143 @@ def test_ndjson_chunk_boundary_invariance():
         decisions.append(decision)
 
     assert decisions == [decisions[0]] * 4
+
+
+def test_concurrent_distinct_keys_respect_cap_one():
+    from concurrent.futures import ThreadPoolExecutor
+    from adapters.stdio_drivers.agy_admission import admit_slot_unlocked
+    pool_lock = threading.RLock()
+    table = PendingAdmissionTable()
+    policy = PoolPolicy(max_slots=1, max_rss_mb=512)
+    barrier = threading.Barrier(2)
+    slots: set[str] = set()
+
+    def run(key: str) -> str:
+        def _mem() -> int:
+            try:
+                barrier.wait(timeout=1.0)
+            except threading.BrokenBarrierError:
+                pass
+            return 8192
+
+        def _publish(_obj: object) -> bool:
+            slots.add(key)
+            return True
+
+        out = admit_slot_unlocked(
+            table, pool_lock, key, lambda: key not in slots,
+            lambda: (len(slots), 0, 0), policy, _mem, lambda: 80,
+            lambda: object(), _publish, lambda _o: None,
+        )
+        return out.reason
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        reasons = sorted(ex.map(run, ("k1", "k2")))
+    assert reasons == ["admitted", "budget_denied"]
+    assert table.count() == 0
+
+
+class _FakeStore:
+    def prepare_slot_home(self, _key, gen, _src):
+        d = self._base / f"slot-{gen}"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def remove_slot_home(self, _home):
+        return None
+
+    def __init__(self, base):
+        self._base = base
+
+
+class _FakeProc:
+    pgid = 111
+
+    def is_alive(self) -> bool:
+        return True
+
+    def terminate_group(self, *_args, **_kwargs) -> bool:
+        return True
+
+
+def test_resident_pool_admit_new_off_and_on(tmp_path):
+    from adapters.stdio_drivers.agy_stream_driver import PoolDeps, ResidentAgyPool
+    from core.agy_resident_home import ResidentAffinityKey
+    from core.backend_adapter import TurnContext
+    for mode in ("0", "1"):
+        base = tmp_path / mode
+        base.mkdir()
+        deps = PoolDeps(
+            transport_factory=lambda _a, _e, _c: _FakeProc(),
+            total_mem_fn=lambda: 8192,
+            free_mem_fn=lambda: 80,
+            base_env={"BRIDGE_AGY_UNLOCKED_ADMIT_ENABLED": mode, "BRIDGE_TURN_PHASE_SPAN_ENABLED": "1"},
+            source_home=base,
+        )
+        pool = ResidentAgyPool("/bin/echo", _FakeStore(base), policy=PoolPolicy(max_slots=3, max_rss_mb=512), deps=deps)
+        key = ResidentAffinityKey("owner", f"sub-{mode}", "gemini-helium", "high")
+        ctx = TurnContext(model="gemini-helium", effort="high", prompt="hi", emulate_tools=True)
+        span = start_turn_span("r1", "gemini-helium", "hit_cold", True, env={"BRIDGE_TURN_PHASE_SPAN_ENABLED": "1"})
+        slot = pool._admit_new(key, ctx, 1, "fp", 60, span=span)
+        assert slot is not None
+        assert key.canonical_key() in pool._slots
+        assert span.admit_lock_wait_ms is not None
+        assert span.slot_prep_ms is not None
+        assert span.prewrite_sqlite_ms is not None
+        assert span.spawn_ms is not None
+
+
+def test_resident_pool_unlocked_publish_rejects_drain(tmp_path):
+    from adapters.stdio_drivers.agy_stream_driver import PoolDeps, ResidentAgyPool
+    from core.agy_resident_home import ResidentAffinityKey
+    from core.backend_adapter import TurnContext
+    pool_ref: list[ResidentAgyPool] = []
+
+    def _spawn(_a, _e, _c):
+        pool_ref[0]._draining = True
+        return _FakeProc()
+
+    deps = PoolDeps(
+        transport_factory=_spawn,
+        total_mem_fn=lambda: 8192,
+        free_mem_fn=lambda: 80,
+        base_env={"BRIDGE_AGY_UNLOCKED_ADMIT_ENABLED": "1"},
+        source_home=tmp_path,
+    )
+    pool = ResidentAgyPool("/bin/echo", _FakeStore(tmp_path), policy=PoolPolicy(max_slots=3, max_rss_mb=512), deps=deps)
+    pool_ref.append(pool)
+    key = ResidentAffinityKey("owner", "sub-d", "gemini-helium", "high")
+    ctx = TurnContext(model="gemini-helium", effort="high", prompt="hi", emulate_tools=True)
+    assert pool._admit_new(key, ctx, 1, "fp", 60) is None
+    assert key.canonical_key() not in pool._slots
+
+
+def test_wrap_ttft_activity_records_once():
+    from adapters.stdio_drivers.agy_resident_turn import wrap_ttft_activity
+    from core.backend_adapter import TurnContext
+    ticks = iter([10.0, 10.25, 11.5])
+    def clock() -> float:
+        return next(ticks)
+    span = start_turn_span("r1", "gemini-helium", "hit_cold", True, env={"BRIDGE_TURN_PHASE_SPAN_ENABLED": "1"}, clock=clock)
+    seen: list[str] = []
+    ctx = TurnContext(model="gemini-helium", effort="high", prompt="hi", emulate_tools=True, on_activity=seen.append)
+    wrapped = wrap_ttft_activity(ctx, span, clock)
+    assert wrapped.on_activity is not None
+    wrapped.on_activity("tok1")
+    wrapped.on_activity("tok2")
+    assert span.ttft_ms == 250.0
+    assert seen == ["tok1", "tok2"]
+
+
+def test_standby_dispose_refuses_foreign_parent(tmp_path):
+    from adapters.stdio_drivers.agy_standby_adapter import AgyStandbyAdapter, AgyWarmHandle
+    allowed = tmp_path / "allowed"
+    foreign = tmp_path / "foreign" / "agy-standby-123"
+    allowed.mkdir()
+    foreign.mkdir(parents=True)
+    prof = agy_standby_profile(model="gemini-helium", effort="high", is_zero_canon=False, env_digest="x", emulate_tools=True)
+    assert prof is not None
+    adapter = AgyStandbyAdapter(base_temp_dir=allowed)
+    handle = AgyWarmHandle(transport=_FakeProc(), profile=prof, home_dir=foreign, pgid=111)
+    adapter.dispose(handle)
+    assert foreign.is_dir()
