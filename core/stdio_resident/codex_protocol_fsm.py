@@ -301,7 +301,7 @@ def _on_activity(s: ProtocolState, method: str, p: JsonMap) -> TransitionResult:
         progress["item_id"], progress["item_completed"] = item_id, True
         if p.get("turnId") == s.turn_id and (summary := _correlated_summary_text(p)) and (not item_id or item_id not in s.streamed_summary_items):
             effects.append(ProtocolEffect(EffectKind.EMIT_DELTA, {"channel": "reasoning", "delta": summary, "item_id": item_id, "thread_id": s.thread_id, "turn_id": s.turn_id}))
-    if sg.is_pass_boundary_event(method, saw_delta_in_turn=s.saw_content_delta, suppress_tools=s.suppress_tools):
+    if sg.is_pass_boundary_event(method, saw_delta_in_turn=s.saw_content_delta, suppress_tools=s.suppress_tools, params=p):
         progress["pass_boundary"], progress["suppressed_turn"] = True, s.suppress_tools
         s = replace(s, saw_content_delta=False)
     return s, (*effects, ProtocolEffect(EffectKind.EMIT_PROGRESS, progress))
