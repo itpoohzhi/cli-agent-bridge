@@ -83,6 +83,8 @@ class ConfigSnapshot:
     file_lock_poll_s: float = 0.02
     ticker_join_timeout_s: float = 7.0
     single_route_protection_enabled: bool = False
+    respect_quota_signal: bool = True
+    quota_ceiling_max_s: float = 604800.0
 
     @property
     def quarantine_ceiling_s(self) -> float:

@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, final
 
-from core.sq_types import Outcome, PairKey
+from core.sq_types import HealthState, Outcome, PairKey
 
 if TYPE_CHECKING:
     from core.quarantine_outcome import QuarantineOutcome, TerminalOutcomeRegistry
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _FALLBACK_TRANSPORT = "bridge"
+_QUOTA_TOKENS = ("429", "quota", "rate_limit", "ratelimit", "weekly limit")
 
 
 def _sanitize_transport(raw: object) -> str | None:
@@ -51,6 +52,35 @@ def _retry_after_seconds(raw: object) -> float | None:
     return value if math.isfinite(value) and value >= 0.0 else None
 
 
+def _is_quota_reason(reason: str) -> bool:
+    """Определяет квотную/429-причину отказа (без model_penalized)."""
+    lower = reason.lower() if reason else ""
+    return any(tok in lower for tok in _QUOTA_TOKENS)
+
+
+def configured_active_transports(model_entry: object) -> tuple[str, ...]:
+    """Возвращает уникальные активные backend-транспорты из multi-route конфига."""
+    routing: object = model_entry.get("routing") if isinstance(model_entry, dict) else None
+    routes: object = routing.get("routes") if isinstance(routing, dict) else None
+    if not isinstance(routes, list):
+        return ()
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in routes:
+        if not isinstance(item, dict):
+            continue
+        backend: object = item.get("backend")
+        name = backend.strip().lower() if isinstance(backend, str) else ""
+        if not name or name in seen:
+            continue
+        w_raw: object = item.get("weight")
+        if w_raw is not None and (_retry_after_seconds(w_raw) or 0.0) <= 0.0:
+            continue
+        seen.add(name)
+        result.append(name)
+    return tuple(result)
+
+
 @dataclass(frozen=True, slots=True)
 class _SQState:
     """Типизированный снимок SQ-пары для проекции в legacy-статус."""
@@ -68,15 +98,32 @@ class ModelPenaltySQ:
     def __init__(self) -> None:
         self._resolver_lock: threading.Lock = threading.Lock()
         self._transport_resolver: Callable[[str], str | None] | None = None
+        self._quota_expires_fn: Callable[[str], float] | None = None
         self._terminal_lock: threading.Lock = threading.Lock()
         self._terminal_registry: TerminalOutcomeRegistry | None = None
 
-    def set_transport_resolver(
-        self, resolver: Callable[[str], str | None] | None
-    ) -> None:
+    def set_transport_resolver(self, resolver: Callable[[str], str | None] | None) -> None:
         """Атомарно заменяет резолвер; None отключает динамическое разрешение."""
         with self._resolver_lock:
             self._transport_resolver = resolver
+
+    def set_quota_expires_fn(self, fn: Callable[[str], float] | None) -> None:
+        """Атомарно заменяет O(1)-источник срока квоты по model@transport."""
+        with self._resolver_lock:
+            self._quota_expires_fn = fn
+
+    def _quota_expiry(self, pair: PairKey) -> float:
+        """Читает срок квоты O(1); при отсутствии/сбое/non-finite возвращает 0.0."""
+        with self._resolver_lock:
+            fn = self._quota_expires_fn
+        if fn is None:
+            return 0.0
+        try:
+            raw: object = fn(f"{pair.model_id}@{pair.transport_id}")
+        except Exception as exc:  # noqa: BLE001 - сбой кэша квот не роняет hot path
+            _LOGGER.debug("Quota expiry failed for %s@%s: %s", pair.model_id, pair.transport_id, exc)
+            return 0.0
+        return _retry_after_seconds(raw) or 0.0
 
     def _resolved_transport(self, model_id: str, transport: str | None) -> str:
         explicit = _sanitize_transport(transport)
@@ -103,60 +150,85 @@ class ModelPenaltySQ:
                 return PairKey(model, explicit)
         return PairKey(model, self._resolved_transport(model, transport))
 
-    def _read_state(
-        self, runtime: SlidingQuarantineRuntime, pair: PairKey
-    ) -> _SQState:
-        """Снимает типизированный снимок без изменения записи SQ."""
+    def _read_state(self, runtime: SlidingQuarantineRuntime, pair: PairKey, now: float | None = None) -> _SQState:
+        """Снимает снимок SQ-пары с учётом квот без изменения записи."""
+        ts = time.time() if now is None else now
         decision = runtime.decide_route(pair.model_id, pair.transport_id)
         record = runtime.owner.snapshot(pair)
+        respect = bool(getattr(getattr(runtime, "_config", None), "respect_quota_signal", True))
+        rec_q = record.quarantine_until_s if record is not None else 0.0
+        if respect:
+            hold_raw: object = getattr(record, "quota_hold_until_s", 0.0) if record is not None and record.state is not HealthState.LIVE else 0.0
+            effective_until = max(rec_q, _retry_after_seconds(hold_raw) or 0.0, self._quota_expiry(pair))
+            is_penalized = (not decision.allow) or (effective_until > ts)
+        else:
+            effective_until = rec_q
+            is_penalized = not decision.allow
         return _SQState(
-            is_penalized=not decision.allow,
+            is_penalized=is_penalized,
             fails=record.consecutive_failures if record is not None else 0,
-            penalized_until=(
-                record.quarantine_until_s if record is not None else 0.0
-            ),
+            penalized_until=effective_until,
             last_outcome=record.last_outcome if record is not None else None,
         )
 
-    def status(
-        self,
-        runtime: SlidingQuarantineRuntime,
-        pair: PairKey,
-        model: str,
-    ) -> dict[str, object]:
+    def status(self, runtime: SlidingQuarantineRuntime, pair: PairKey, model: str) -> dict[str, object]:
         """Проецирует SQ-состояние на legacy-форму статуса без истечения записи."""
-        state = self._read_state(runtime, pair)
+        now = time.time()
+        state = self._read_state(runtime, pair, now)
         last_outcome = state.last_outcome
         return {
             "model": model,
             "fails": state.fails,
             "is_penalized": state.is_penalized,
-            "remaining_cooldown": (
-                max(0.0, state.penalized_until - time.time())
-                if state.is_penalized
-                else 0.0
-            ),
+            "remaining_cooldown": max(0.0, state.penalized_until - now) if state.is_penalized else 0.0,
             "penalized_until": state.penalized_until,
             "last_fail_at": 0.0,
-            "last_error": (
-                last_outcome.value
-                if last_outcome is not None and last_outcome != Outcome.SUCCESS
-                else None
-            ),
+            "last_error": last_outcome.value if last_outcome is not None and last_outcome != Outcome.SUCCESS else None,
+        }
+
+    def aggregate_model_status(
+        self, runtime: SlidingQuarantineRuntime, model_id: str, model_entry: object
+    ) -> dict[str, object]:
+        """Агрегирует SQ-статус по активным транспортам multi-route модели."""
+        transports = configured_active_transports(model_entry)
+        if not transports:
+            out = self.status(runtime, self.resolve_pair(model_id, None), model_id)
+            out["quarantined_transports"] = ()
+            return out
+        statuses = [self.status(runtime, self.resolve_pair(model_id, t), model_id) for t in transports]
+        is_penalized = all(bool(s["is_penalized"]) for s in statuses)
+        penalized_until = min(_retry_after_seconds(s["penalized_until"]) or 0.0 for s in statuses) if is_penalized else 0.0
+        fails = 0
+        for s in statuses:
+            raw_f = s["fails"]
+            if isinstance(raw_f, int) and not isinstance(raw_f, bool):
+                fails += raw_f
+        return {
+            "model": model_id,
+            "fails": fails,
+            "is_penalized": is_penalized,
+            "remaining_cooldown": max(0.0, penalized_until - time.time()) if is_penalized else 0.0,
+            "penalized_until": penalized_until,
+            "last_fail_at": 0.0,
+            "last_error": next((s["last_error"] for s in statuses if s["last_error"] is not None), None),
+            "quarantined_transports": tuple(sorted(t for t, s in zip(transports, statuses, strict=True) if s["is_penalized"])),
         }
 
     def record_failure(
-        self,
-        runtime: SlidingQuarantineRuntime,
-        pair: PairKey,
-        quota_reset_seconds: float | None,
+        self, runtime: SlidingQuarantineRuntime, pair: PairKey,
+        quota_reset_seconds: float | None, *, error_reason: str = "",
     ) -> tuple[bool, int, float]:
-        """Записывает FAIL_OTHER с валидированным Retry-After и возвращает статус."""
+        """Записывает FAIL_429/FAIL_OTHER с валидированным Retry-After и возвращает статус."""
+        outcome = Outcome.FAIL_429 if _is_quota_reason(error_reason) else Outcome.FAIL_OTHER
         retry_after = _retry_after_seconds(quota_reset_seconds)
+        respect = bool(getattr(getattr(runtime, "_config", None), "respect_quota_signal", True))
+        if respect and retry_after is None and outcome is Outcome.FAIL_429:
+            rem = max(0.0, self._quota_expiry(pair) - time.time())
+            retry_after = rem if rem > 0.0 else None
         if retry_after is None:
-            runtime.record_outcome(pair, Outcome.FAIL_OTHER)
+            runtime.record_outcome(pair, outcome)
         else:
-            runtime.record_outcome(pair, Outcome.FAIL_OTHER, retry_after_s=retry_after)
+            runtime.record_outcome(pair, outcome, retry_after_s=retry_after)
         state = self._read_state(runtime, pair)
         return (state.is_penalized, state.fails, state.penalized_until)
 

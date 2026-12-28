@@ -21,7 +21,7 @@ from core.request_id import current_request_id as current_request_id
 from core.sizing_snapshot import resolve_attempt_sizing
 from core.turn_dispatch import active_attempt_route_key, active_attempt_sizing
 from core.sq_interactive_policy import try_allow_interactive
-from core.sq_route_gate import selected_pair_allowed
+from core.sq_route_gate import selected_pair_allowed, sq_disabled_quota_allowed
 from core.zero_canon_http import ZERO_CANON_HEADER_VALUE, ZeroCanonHttpError, filter_zero_canon_providers, parse_review_profile_headers
 
 
@@ -255,7 +255,7 @@ def _quarantine_route_allowed(route: PostRoute) -> bool:
     transport = str(route.model.get("backend") or "").strip().lower() or None
     if try_allow_interactive(route, "selected", transport_id=transport):
         return True
-    if not selected_pair_allowed(route):
+    if not selected_pair_allowed(route) or not sq_disabled_quota_allowed(route, transport):
         return False
     if (denial := route.host._quarantine_denial(route.model_id, route.handler.headers.get("X-Subagent-Id"))) is None:
         return True

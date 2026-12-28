@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, override
 from uuid import uuid4
 
+from core.quota_classifier import QuotaRules, classify_429
 from core.sq_outcome_classify import classify_stdio_outcome, terminal_reason_tag
 from core.sq_probe_contract import (
     ProbeBackendAdapter,
@@ -71,6 +72,7 @@ class StdioProbeAdapter(ProbeBackendAdapter):
     def probe(self, target: ProbeTarget, now_s: float) -> ProbeResult:
         """Выполняет одну попытку, не раскрывая вывод процесса и тексты ошибок."""
         code: int | None = None
+        retry_after_s: float | None = None
         detail = ""
         try:
             target.check_cancelled()
@@ -80,6 +82,11 @@ class StdioProbeAdapter(ProbeBackendAdapter):
             outcome = _stdio_outcome(code, output)
             if outcome is Outcome.FAIL_TERMINAL:
                 detail = terminal_reason_tag(code, output)
+            elif outcome is Outcome.FAIL_429:
+                cls = classify_429(
+                    {}, output.encode("utf-8", "replace"), QuotaRules.from_config(), now_s=now_s
+                )
+                retry_after_s = cls.reset_s if cls.is_quota else cls.retry_after_s
         except TimeoutError:
             outcome = Outcome.FAIL_TIMEOUT
             detail = "probe_timeout"
@@ -93,5 +100,6 @@ class StdioProbeAdapter(ProbeBackendAdapter):
             outcome=outcome,
             at_s=now_s,
             status_code=code,
+            retry_after_s=retry_after_s,
             detail=detail,
         )
