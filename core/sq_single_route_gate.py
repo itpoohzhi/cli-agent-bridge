@@ -120,7 +120,17 @@ class SingleRouteProbeGate:
         now_s: float,
         config: ConfigSnapshot,
         ingress: object | None,
+        *,
+        quota_remaining_s: float = 0.0,
+        respect_quota_signal: bool = True,
     ) -> tuple[bool, int | None, bool]:
+        # Активный quota-cooldown блокирует probe без сдвига окна и выдачи grant.
+        if (
+            respect_quota_signal
+            and math.isfinite(quota_remaining_s)
+            and quota_remaining_s > 0.0
+        ):
+            return False, max(MIN_RETRY_AFTER_S, math.ceil(quota_remaining_s)), False
         if ingress is None or not _supports_weakref_key(ingress):
             interval = config.probe_interval_s or MIN_RETRY_AFTER_S
             return False, max(MIN_RETRY_AFTER_S, math.ceil(interval)), False
@@ -142,9 +152,18 @@ class SingleRouteProbeGate:
         now_s: float,
         config: ConfigSnapshot,
         ingress: object | None,
+        *,
+        quota_remaining_s: float = 0.0,
+        respect_quota_signal: bool = True,
     ) -> tuple[bool, int | None, bool]:
         allowed, retry_after, granted = self.can_evaluate(
-            record, pair, now_s, config, ingress
+            record,
+            pair,
+            now_s,
+            config,
+            ingress,
+            quota_remaining_s=quota_remaining_s,
+            respect_quota_signal=respect_quota_signal,
         )
         if not allowed or not granted or ingress is None:
             return allowed, retry_after, False

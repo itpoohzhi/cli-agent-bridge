@@ -130,13 +130,17 @@ def sq_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Har
         yield harness
 
 @pytest.mark.parametrize(
-    ("status_code", "error_reason"),
-    [(429, "http_429"), (503, "http_503")],
+    ("status_code", "error_reason", "expected_outcome"),
+    [
+        (429, "http_429", Outcome.FAIL_429),
+        (503, "http_503", Outcome.FAIL_OTHER),
+    ],
 )
 def test_apply_outcome_uses_real_transport_and_is_idempotent(
     sq_harness: _Harness,
     status_code: int,
     error_reason: str,
+    expected_outcome: Outcome,
 ) -> None:
     tracker = sq_harness.tracker
     _wire(tracker, {"claude-opus-5-5": "claude-p"})
@@ -153,7 +157,7 @@ def test_apply_outcome_uses_real_transport_and_is_idempotent(
     apply_outcome(host, outcome)
 
     pair = PairKey(outcome.model_id, outcome.transport)
-    assert sq_harness.calls == [(pair, Outcome.FAIL_OTHER, 120.0)]
+    assert sq_harness.calls == [(pair, expected_outcome, 120.0)]
     record = sq_harness.runtime.owner.snapshot(pair)
     assert record is not None
     assert record.consecutive_failures == 1

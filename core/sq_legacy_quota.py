@@ -36,6 +36,14 @@ def _quota_keys(model_id: str) -> set[str]:
     return {key for key in (model_id, base) if key.strip() and key not in RESERVED_KEYS}
 
 
+def _lookup_keys(model_id: str) -> set[str]:
+    keys = _quota_keys(model_id)
+    # Слот может быть собственной quota-областью; чужие model@scope не смешиваем.
+    if model_id in keys and "@" not in model_id and not model_id.startswith("scope:"):
+        keys.add(f"{model_id}@{model_id}")
+    return keys
+
+
 def _prior_expiry(previous: Record, entry: Record) -> float:
     """Only an unstamped quarantine_v2 refresh can shorten its own deadline."""
     if entry.get("reason") == previous.get("reason") == "quarantine_v2" and record_stamp(previous) is None:
@@ -204,11 +212,28 @@ class QuotaCircuitBreakerCache:
             now = time.time() if now_s is None else now_s
             return {key: entry.copy() for key, entry in self.entries.items() if record_expiry(entry) > now}
 
+    def expires_at_cached(self, model_id: str, now_s: float | None = None) -> float:
+        """Вернуть максимальный активный срок cooldown из RAM-кэша без I/O."""
+        keys = _lookup_keys(model_id)
+        with self.lock:
+            now = time.time() if now_s is None else now_s
+            latest: float | None = None
+            for key in keys:
+                entry = self.entries.get(key)
+                if entry is None:
+                    continue
+                expiry = record_expiry(entry)
+                if expiry > now and (latest is None or expiry > latest):
+                    latest = expiry
+            return 0.0 if latest is None else latest
+
+    def remaining_seconds_cached(self, model_id: str, now_s: float | None = None) -> float:
+        """Вернуть остаток активного cooldown из RAM-кэша в секундах без I/O."""
+        now = time.time() if now_s is None else now_s
+        return max(0.0, self.expires_at_cached(model_id, now) - now)
+
     def is_in_cooldown(self, model_id: str, now_s: float | None = None) -> bool:
-        keys = _quota_keys(model_id)
-        # A slot can be its own quota scope. Keep other model@scope pairs isolated.
-        if model_id in keys and "@" not in model_id and not model_id.startswith("scope:"):
-            keys.add(f"{model_id}@{model_id}")
+        keys = _lookup_keys(model_id)
         with self.lock:
             self._load()
             now = time.time() if now_s is None else now_s

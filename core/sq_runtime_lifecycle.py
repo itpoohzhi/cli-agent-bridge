@@ -168,18 +168,21 @@ class RuntimeLifecycle:
         epoch_owner = EpochOwner(initial_epoch=max(high + 1, runtime.epoch_owner.epoch))
         stamp = epoch_owner.current()
         owner = PairHealthOwner(config, stamp.epoch)
+        if callable(getattr(runtime.owner, "quota_expires_fn", None)):
+            owner.set_quota_expires_fn(runtime.owner.quota_expires_fn)
+        if callable(getattr(runtime.owner, "persist_quota_hold_fn", None)):
+            owner.set_persist_quota_hold_fn(runtime.owner.persist_quota_hold_fn)
         owner.restore_records(runtime.owner.snapshots())
         if saved is not None:
-            owner.restore_records(tuple(replace(r, epoch=stamp.epoch,
-                state=HealthState.QUARANTINED if r.state is HealthState.PROBING else r.state) for r in entries_to_records(saved.records)))
+            owner.restore_records(tuple(replace(r, epoch=stamp.epoch, state=HealthState.QUARANTINED if r.state is HealthState.PROBING else r.state) for r in entries_to_records(saved.records)))
+        owner.hydrate_quota_holds(now)
         owner.update_config(config, stamp.epoch, now)
         owner.reconcile_expiries(now, stamp.epoch)
         records = owner.snapshots()
         projector = CoalescingCacheProjector(config.max_pairs)
         projector.freeze(stamp.epoch)
         projector.reproject(records, stamp, now_s=now, config=config)
-        envelope = CheckpointEnvelope(stamp.boot_id, stamp.epoch,
-            clamp_checkpoint_saved_at(now, records), records_to_entries(records))
+        envelope = CheckpointEnvelope(stamp.boot_id, stamp.epoch, clamp_checkpoint_saved_at(now, records), records_to_entries(records))
         return _RestoreCandidate(epoch_owner, owner, projector, envelope, projector.drain(config.max_pairs))
     def _commit_split(self, candidate: _RestoreCandidate, now: float) -> None:
         """Publish the mirror first: a failure there must not advance the checkpoint epoch."""

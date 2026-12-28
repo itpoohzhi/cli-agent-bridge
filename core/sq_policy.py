@@ -10,6 +10,8 @@ DEFAULT_QUARANTINE_TTL_S = 300.0
 DEFAULT_PROBE_INTERVAL_S = 300.0
 DEFAULT_ENABLED = False
 DEFAULT_SINGLE_ROUTE_PROTECTION_ENABLED = False
+DEFAULT_RESPECT_QUOTA_SIGNAL = True
+DEFAULT_QUOTA_CEILING_MAX_S = 604800.0
 # Выведено из измеренных квантилей проб (n=275):
 # ceil(1.5 * 29.90s) = 45.0s > max 37.10s (запас +7.90s).
 # Прежнее 5.0s < p50 5.10s вызывало >50% ложных обрывов; не хардкод под модель.
@@ -58,6 +60,8 @@ _DEFAULTS: Mapping[str, object] = {
     "file_lock_timeout_s": DEFAULT_FILE_LOCK_TIMEOUT_S,
     "file_lock_poll_s": DEFAULT_FILE_LOCK_POLL_S,
     "ticker_join_timeout_s": DEFAULT_TICKER_JOIN_TIMEOUT_S,
+    "respect_quota_signal": DEFAULT_RESPECT_QUOTA_SIGNAL,
+    "quota_ceiling_max_s": DEFAULT_QUOTA_CEILING_MAX_S,
 }
 
 
@@ -176,4 +180,10 @@ def validate_policy_config(raw: Mapping[str, object] | None = None) -> ConfigSna
         ),
         file_lock_poll_s=_positive(values["file_lock_poll_s"], "file_lock_poll_s"),
         ticker_join_timeout_s=_positive(join_timeout, "ticker_join_timeout_s"),
+        respect_quota_signal=require_bool(
+            values["respect_quota_signal"], "respect_quota_signal"
+        ),
+        quota_ceiling_max_s=_positive(
+            values["quota_ceiling_max_s"], "quota_ceiling_max_s"
+        ),
     )

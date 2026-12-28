@@ -8,7 +8,8 @@ from dataclasses import dataclass, replace
 from enum import Enum
 
 from core.sq_episode_policy import (
-    compute_slide_bounds, expired_needs_mirror_refresh, is_probe_due, mirror_ttl_s,
+    compute_quota_hold_until_s, compute_slide_bounds,
+    expired_needs_mirror_refresh, is_probe_due, mirror_ttl_s,
 )
 from core.sq_types import (
     ConfigSnapshot, Effect, EffectKind, HealthState, Outcome, OutcomeSample, PairKey,
@@ -34,6 +35,7 @@ class PairHealthRecord:
     window_incomplete_until_s: float = 0.0
     recovery_generation: int = 0
     quarantine_started_at_s: float = 0.0
+    quota_hold_until_s: float = 0.0
 
 class EventKind(str, Enum):
     """Полный набор событий автомата."""
@@ -128,21 +130,24 @@ def _observe(
     )
 
 def _slide(
-    record: PairHealthRecord,
-    event: TransitionEvent,
-    config: ConfigSnapshot,
-    *,
-    new_episode: bool = False,
+    record: PairHealthRecord, event: TransitionEvent, config: ConfigSnapshot,
+    *, new_episode: bool = False,
 ) -> TransitionResult:
     """Продлевает карантин до потолка; терминальный отказ не сдвигает срок."""
     if event.outcome is Outcome.FAIL_TERMINAL:
         updated = replace(record, last_outcome=Outcome.FAIL_TERMINAL, last_detail=event.detail)
         return updated, _effects(updated, event, (EffectKind.PERSIST_CHECKPOINT,), config)
     started_at, until = compute_slide_bounds(
-        record, event.at_s, event.retry_after_s, config, new_episode=new_episode
+        record, event.at_s, event.retry_after_s, config,
+        new_episode=new_episode, outcome=event.outcome,
+    )
+    quota_hold_until_s = compute_quota_hold_until_s(
+        record.quota_hold_until_s, started_at, event.at_s,
+        event.retry_after_s, event.outcome, config,
     )
     updated = replace(
         record, quarantine_until_s=until, quarantine_started_at_s=started_at,
+        quota_hold_until_s=quota_hold_until_s,
         last_outcome=event.outcome or record.last_outcome, last_detail=event.detail,
     )
     return updated, _effects(
@@ -193,7 +198,7 @@ def _probe_due(
     record: PairHealthRecord, event: TransitionEvent, config: ConfigSnapshot
 ) -> TransitionResult:
     """Запрашивает пробу при наступлении окна по политике эпизода."""
-    if is_probe_due(record, event.at_s, config):
+    if is_probe_due(record, event.at_s, config, quota_hold_until_s=record.quota_hold_until_s):
         return record, _effects(record, event, (EffectKind.SCHEDULE_PROBE,), config)
     return record, ()
 
@@ -233,8 +238,9 @@ def _reset(
     epoch_inc = int(event.kind in (EventKind.CONFIG_OFF, EventKind.EPOCH_RESET))
     updated = replace(
         record, state=HealthState.LIVE, consecutive_failures=0, quarantine_until_s=0.0,
-        quarantine_started_at_s=0.0, last_probe_at_s=0.0, epoch=record.epoch + epoch_inc,
-        samples=(), window_incomplete_until_s=incomplete_window_until(event.at_s, config),
+        quarantine_started_at_s=0.0, quota_hold_until_s=0.0, last_probe_at_s=0.0,
+        epoch=record.epoch + epoch_inc, samples=(),
+        window_incomplete_until_s=incomplete_window_until(event.at_s, config),
         recovery_generation=record.recovery_generation + 1,
     )
     kinds: tuple[EffectKind, ...] = (EffectKind.PERSIST_CHECKPOINT,)

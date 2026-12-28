@@ -14,6 +14,8 @@ from email.utils import parsedate_to_datetime
 from typing import cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from core.quota_reset_date import parse_date_reset_seconds
+
 # Без произвольного порога длины (заменяет {0,40}): однострочная именная группа
 # наблюдаемых сообщений `hit your [<modifiers>] limit` без пересечения границ предложений.
 # Границы старта и `limit` согласованы с `[A-Za-z0-9_-]+`, а lookahead `limit`/`hit your`
@@ -199,11 +201,14 @@ def _clock_reset_seconds(groups: Mapping[str, str | None], now_s: float) -> floa
 
 def _body_resets(text: str, rules: QuotaRules, *, now_s: float | None = None) -> list[float]:
     anchor = time.time() if now_s is None else now_s
-    values: list[float] = []
+    values = parse_date_reset_seconds(text, anchor, cooldown_max_s=rules.cooldown_max_s)
+    has_date = bool(values)
     for pattern in rules.reset_body_patterns:
         for match in pattern.finditer(text):
             groups = match.groupdict()
             if groups.get("hour") is not None:
+                if has_date:
+                    continue
                 value = _clock_reset_seconds(groups, anchor)
             else:
                 duration = groups.get("duration")

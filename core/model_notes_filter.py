@@ -242,9 +242,16 @@ class ModelNotesFilter:
         except Exception:
             return None
 
-    def is_blocked(self, model: str, transport: str | None = None) -> bool:
-        if self._quota_check is not None and self._quota_check(model):
-            return True
+    def is_blocked(
+        self, model: str, transport: str | None = None, *, check_quota: bool = True
+    ) -> bool:
+        # При явном transport проверяем только scoped-ключ, не блокируя здоровые sibling-транспорты.
+        if check_quota and self._quota_check is not None:
+            raw_tr = transport.strip() if transport else ""
+            norm = normalize_transport(raw_tr) if raw_tr else ""
+            quota_key = f"{model}@{norm}" if norm and "@" not in model else model
+            if self._quota_check(quota_key):
+                return True
         snap = self._get_snapshot()
         if _is_s2_model_banned(snap, model):
             return True

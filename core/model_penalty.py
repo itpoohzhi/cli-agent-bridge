@@ -377,6 +377,21 @@ class ModelPenaltyTracker:
         """Подключает ленивое разрешение транспорта для SQ-пар."""
         self._sq.set_transport_resolver(resolver)
 
+    def set_quota_expires_fn(self, fn: Callable[[str], float] | None) -> None:
+        """Подключает O(1)-источник срока квоты для SQ-пар."""
+        self._sq.set_quota_expires_fn(fn)
+
+    def aggregate_model_status(
+        self, model_id: str, model_entry: object
+    ) -> dict[str, Any]:
+        """Возвращает агрегированный статус модели по активным маршрутам."""
+        norm_id = self._normalize_model_id(model_id)
+        if (runtime := get_runtime()).is_enabled():
+            return self._sq.aggregate_model_status(runtime, norm_id, model_entry)
+        status = self.get_model_status(norm_id)
+        status["quarantined_transports"] = ()
+        return status
+
     def _sq_pair(self, model_id: str, transport: str | None = None) -> PairKey:
         return self._sq.resolve_pair(model_id, transport)
 
@@ -427,7 +442,10 @@ class ModelPenaltyTracker:
         norm_id = self._normalize_model_id(model_id)
         if (runtime := get_runtime()).is_enabled():
             return self._sq.record_failure(
-                runtime, self._sq_pair(norm_id, transport), quota_reset_seconds
+                runtime,
+                self._sq_pair(norm_id, transport),
+                quota_reset_seconds,
+                error_reason=error_reason,
             )
 
         def operation() -> tuple[tuple[bool, int, float], bool]:
