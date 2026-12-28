@@ -5,8 +5,11 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
+from stat import S_IMODE
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -15,6 +18,7 @@ import pytest
 from core import exec_profile_codex_context as ctx_mod
 from core.image_proof import image_proof_reason
 from core.model_modalities import supports_images
+from core.stdio_resident import inline_image_wire
 from core.stdio_resident.codex_driver import CodexAppServerDriver
 from core.stdio_resident.inline_image_wire import codex_image_parts
 from tests.test_fleet_compiler import ADAPTER_KINDS, NOW, build_catalog, compile_from_disk
@@ -67,6 +71,64 @@ def test_codex_image_parts_formats() -> None:
         {"type": "image", "url": f"data:image/webp;base64,{PNG_B64}"},
     ]
     assert codex_image_parts(tuple(raw)) == codex_image_parts(raw)
+
+
+def test_codex_turn_without_sandbox_keeps_inline() -> None:
+    images = [_Attachment("image/png", PNG)]
+    assert inline_image_wire.codex_turn_image_parts(images, None) == codex_image_parts(images)
+
+
+def test_codex_turn_local_images(tmp_path: Path) -> None:
+    images = [
+        {"mime": "image/png", "data": PNG_B64},
+        _Attachment("image/jpeg", b"jpeg"),
+        _Attachment("image/gif", b"gif"),
+        _Attachment("image/webp", b"webp"),
+        _Attachment("image/other", b"other"),
+    ]
+    parts = inline_image_wire.codex_turn_image_parts(images, tmp_path)
+    directory = tmp_path.resolve() / "images"
+    assert S_IMODE(directory.stat().st_mode) == 0o700
+    expected = [(".png", PNG), (".jpg", b"jpeg"), (".gif", b"gif"), (".webp", b"webp"), (".bin", b"other")]
+    for part, (suffix, data) in zip(parts, expected, strict=True):
+        path = Path(part["path"])
+        assert part == {"type": "localImage", "path": str(path)}
+        assert path.parent == directory and path.suffix == suffix
+        assert S_IMODE(path.stat().st_mode) == 0o600
+        assert path.read_bytes() == data
+
+
+@pytest.mark.parametrize("leaf", ["sandbox", "images"])
+def test_codex_turn_rejects_directory_symlink(tmp_path: Path, leaf: str) -> None:
+    target = tmp_path / "target"
+    target.mkdir()
+    link = tmp_path / leaf
+    link.symlink_to(target, target_is_directory=True)
+    with pytest.raises(ValueError):
+        inline_image_wire.codex_turn_image_parts([_Attachment("image/png", PNG)], link if leaf == "sandbox" else tmp_path)
+    assert not list(target.iterdir())
+
+
+def test_codex_turn_write_failure_rolls_back_only_this_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    image = _Attachment("image/png", PNG)
+    previous = inline_image_wire.codex_turn_image_parts([image], tmp_path)
+    original_open = os.open
+    created = 0
+
+    def fail_second_open(path: str, flags: int, *args: Any, **kwargs: Any) -> int:
+        nonlocal created
+        if flags & os.O_CREAT:
+            created += 1
+            if created == 2:
+                raise OSError("disk full")
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", fail_second_open)
+    with pytest.raises(OSError, match="disk full"):
+        inline_image_wire.codex_turn_image_parts([image, image], tmp_path)
+    first = Path(previous[0]["path"])
+    assert list(first.parent.iterdir()) == [first]
+    assert first.read_bytes() == PNG
 
 
 # --- encode_codex_v2_turn / CodexAppServerDriver.encode_turn -------------
@@ -142,6 +204,22 @@ def test_driver_encode_turn_parity(monkeypatch: pytest.MonkeyPatch) -> None:
     assert wire["params"]["input"] == _v2(driver, ctx)["input"] == [TEXT_PART, IMAGE_PART]
     plain = json.loads(CodexAppServerDriver.encode_turn(self_, "hi", {"thread_id": "th"}))
     assert plain["params"]["input"] == [TEXT_PART]
+
+
+def test_encoders_share_sandbox_without_collisions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = {"thread_id": "th", "images": [_Attachment("image/png", PNG)], "turn_sandbox": str(tmp_path)}
+    v2 = _v2(_fake_driver(monkeypatch), ctx)
+    legacy = json.loads(CodexAppServerDriver().encode_turn("hi", ctx))["params"]
+    paths: set[Path] = set()
+    for params in (v2, legacy):
+        prompt, image = params["input"]
+        assert prompt == TEXT_PART
+        assert image["type"] == "localImage" and "url" not in image
+        path = Path(image["path"])
+        assert path.parent == tmp_path.resolve() / "images"
+        assert path.read_bytes() == PNG
+        paths.add(path)
+    assert len(paths) == 2
 
 
 # --- image_proof_reason на реальном fleet.json ---------------------------

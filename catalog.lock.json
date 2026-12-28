@@ -1,15 +1,15 @@
 {
-  "compiled_at": "2026-12-28T11:16:34+0300",
+  "compiled_at": "2026-12-28T11:33:31+0300",
   "compiler_version": 1,
-  "fleet_sha256": "b2e18b3be10926bb58f1ad0f49cabe852458af92395c5c44b2f6772d8d760d9c",
+  "fleet_sha256": "779e60afed09b67c4decbdbfa638fd9b47359582c10ae122e1fe7310ca3ec450",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
       "_fleet.yaml": "bc69e7dbc8b28ef495d6fe6072a9b3629fa62183ee392da82d242e53b8dc09d2",
-      "agy.yaml": "0f8c1c8c3dc6cecb05f51fa4b867b1edf828817f57fb292af6804ac6d960a28c",
+      "agy.yaml": "b99f02a2593ee300388055e9cf1cf463d92e31a81c8d979a8c93ba979988fa99",
       "claude-p.yaml": "01db036c35bdce837230468607586cc79380e1844c0d6a8bcd5b9361c5ceb2bf",
       "cloudru.yaml": "81fc64c0f71362d4ccb08a453e59e8b9ebe0d5880226958e2b936f7e85ec6ab5",
-      "codex.yaml": "452d7a3948a196d39c6e9c0fbdcc5bf6685fcadd7c01c86206469b22a5e320bb",
+      "codex.yaml": "328f0b323bc6e566be37df174369c17a9311f40e46ef0946aa91815c73e8310c",
       "dashscope-intl-k2.yaml": "ca41f670761df17cda3bb91c6b1f37630f02323c1c8f8b7f2ec4e00098559203",
       "dashscope-intl-k3.yaml": "6fb73ed3f555f155f9414c51d85fb795b2606aeffe0ae821730930ca5edd807a",
       "dashscope-intl-k4.yaml": "2c7980065dcb8f52a85f59b6ec41abf08a65552ee06ea0da4a030e75f67d6946",
@@ -40,7 +40,7 @@
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "13baa0a6e4e705fdece69698ea135a97c127e43f3b650b32c3e8c0fdb5624cca"
+    "manifests_sha256": "2501e7055dd8c56dcff70155bc50ff50924be253c72625166bca6224b89994aa"
   },
   "models": {
     "beam-free": {

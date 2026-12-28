@@ -83,9 +83,10 @@ class CodexAppServerDriver(StreamJsonDriver):
         request_id, self._next_id = self._next_id, self._next_id + 1
         ctx = dict(turn_context or {})
         tid = str(ctx.get("thread_id") or ctx.get("threadId") or f"th-{request_id}")
-        from core.stdio_resident.inline_image_wire import codex_image_parts
+        from core.stdio_resident.inline_image_wire import codex_turn_image_parts
 
-        params: dict[str, Any] = {"threadId": tid, "input": [{"type": "text", "text": prompt}, *codex_image_parts(ctx.get("images"))]}
+        image_parts = codex_turn_image_parts(ctx.get("images"), ctx.get("turn_sandbox"))
+        params: dict[str, Any] = {"threadId": tid, "input": [{"type": "text", "text": prompt}, *image_parts]}
         for key in ("model", "effort"):
             if key in ctx:
                 params[key] = ctx[key]
