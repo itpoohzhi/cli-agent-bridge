@@ -62,6 +62,7 @@ def _build_generation_plist(
             "BRIDGE_PORT": str(port), "BRIDGE_STATE_DIR": str(state_dir),
             "BRIDGE_WORKSPACE": str(workspace),
             "BRIDGE_DYNAMIC_CONFIG_PATH": str(root / "dynamic" / f"{profile}-{color}.json"),
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
         })
         working_dir = release
     else:

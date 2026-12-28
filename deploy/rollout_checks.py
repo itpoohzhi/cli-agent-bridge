@@ -21,6 +21,7 @@ except ImportError:
         Generation, NotReady, RolloutError, ServiceProfile, validate_finite_float,
     )
 from adapters.bridge_env_io import load_effective_bridge_config, read_dotenv_for_parity  # noqa: E402
+from core.agy_storage_policy import check_launchd_plist_agy_storage  # noqa: E402
 from core.bridge_config_domain import EffectiveBridgeConfig  # noqa: E402
 from core.bridge_env_parity import (  # noqa: E402
     check_common_env_dotenv_parity, extract_nonsecret_dotenv_keys, parse_ack_dropped_keys,
@@ -150,6 +151,8 @@ def preflight(profile: ServiceProfile, blue: Generation, green: Generation, runn
                 )
                 if not report.ok:
                     raise RolloutError(f"STOP: MISSING_CRITICAL_COMMON_ENV_FLAGS: {', '.join(report.dropped_critical)}")
+            if storage_errors := check_launchd_plist_agy_storage(dict(green.env)):
+                raise RolloutError(f"STOP: AGY_FILE_STORAGE_MISSING: {storage_errors[0]}")
     else:
         need = required_memory_mb(dict(green.env), min_free_mb)  # битый/нефинитный порог — STOP до любых мутаций
     if profile.strict:

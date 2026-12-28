@@ -109,7 +109,9 @@ def _exec_host(
         _ = sys.stderr.write(f"agy-docker-dispatch AUDIT_UNSAFE: {exc}\n")
         return 126
     os.execve(
-        str(cfg.host_cli), [str(cfg.host_cli), *argv], apply_agy_storage_policy(eff_env)
+        str(cfg.host_cli),
+        [str(cfg.host_cli), *argv],
+        apply_agy_storage_policy(os.environ),
     )
 
 

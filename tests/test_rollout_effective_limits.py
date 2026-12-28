@@ -91,6 +91,7 @@ def _hub_plist(root: Path, color: str, port: int, *, common: Path | None, worksp
     env = {"BRIDGE_PORT": str(port), "BRIDGE_STATE_DIR": str(state), "BRIDGE_WORKSPACE": str(ws)}
     if common is not None:
         env["BRIDGE_COMMON_ENV_FILE"] = str(common)
+        env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
     return _write_plist(root / f"{color}.plist", label=f"hub-{color}", entry=release / "start.sh",
                         work_dir=work, env=env, exit_timeout=exit_timeout, logs=release / "logs")
 

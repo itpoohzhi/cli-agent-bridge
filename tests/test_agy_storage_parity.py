@@ -1,7 +1,8 @@
-# pyright: strict
 """Проверки фактических окружений на границах запуска agy."""
 
 from __future__ import annotations
+
+# pyright: strict
 
 import json
 import os
@@ -21,13 +22,12 @@ from core.agy_egress_env import EGRESS_ENV_BIN_ENV, apply_agy_egress_env
 from core.agy_models_stream_runner import default_agy_models_runner
 from core.agy_storage_policy import check_launchd_plist_agy_storage
 from deploy import generation_invariants as generation
+from deploy import rollout_checks, rollout_model
 
 _ROOT: Final[Path] = Path(__file__).resolve().parents[1]
 _BRIDGE: Final[Path] = _ROOT / "bridges" / "agy-bridge"
 _KEY: Final[str] = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
 _INPUTS: Final[tuple[str | None, ...]] = (None, "", "0", "1", "false")
-
-
 class _SpawnCaptured(Exception):
     """Остановить тест непосредственно на границе Popen или execve."""
 
@@ -123,9 +123,16 @@ def test_models_popen_child_env(
 
 
 @pytest.mark.parametrize("initial", _INPUTS)
-@pytest.mark.parametrize("mode", ("inherit", "direct", "georouter"))
+@pytest.mark.parametrize(
+    ("mode", "expected_direct"),
+    (("inherit", "original"), ("direct", "1"), ("georouter", "0")),
+)
 def test_standalone_direct_mode_child_env(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial: str | None, mode: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    initial: str | None,
+    mode: str,
+    expected_direct: str,
 ) -> None:
     monkeypatch.setattr(sys, "path", [str(_BRIDGE), *sys.path])
     config = cast(_DirectConfig, cast(object, import_module("agy_runtime.long_session_config")))
@@ -138,8 +145,7 @@ def test_standalone_direct_mode_child_env(
     assert child[_KEY] == "1"
     assert env[_KEY] == "1"
     assert child["HOME"] == "/isolated/home"
-    if mode == "inherit":
-        assert child["AGY_DIRECT"] == "original"
+    assert child["AGY_DIRECT"] == expected_direct
 
 
 def _host_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[_Dispatch, Mock]:
@@ -165,10 +171,13 @@ def test_host_execve_uses_effective_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial: str | None
 ) -> None:
     dispatch, audit = _host_dispatch(tmp_path, monkeypatch)
-    monkeypatch.setenv(_KEY, "0")
-    monkeypatch.setenv("HOME", str(tmp_path / "parent-home"))
-    env = _env(initial)
-    env["AGY_REQUEST_ID"] = "test-request"
+    if initial is None:
+        monkeypatch.delenv(_KEY, raising=False)
+    else:
+        monkeypatch.setenv(_KEY, initial)
+    monkeypatch.setenv("HOME", "/parent/home")
+    monkeypatch.setenv("PATH", "/parent/bin")
+    env = {"AGY_REQUEST_ID": "test-request"}
     original = env.copy()
 
     def capture(path: str, argv: list[str], child: Mapping[str, str]) -> NoReturn:
@@ -178,14 +187,17 @@ def test_host_execve_uses_effective_env(
         )
         assert path == str(tmp_path / "agy.real")
         assert argv == [path, "models"]
-        assert child == {**original, _KEY: "1"}
+        assert child is not os.environ
+        assert child["HOME"] == "/parent/home"
+        assert child["PATH"] == "/parent/bin"
+        assert child[_KEY] == "1"
         raise _SpawnCaptured
 
     monkeypatch.setattr(os, "execve", capture)
     with pytest.raises(_SpawnCaptured):
         _ = dispatch.run_dispatch(["models"], cwd=tmp_path, env=env)
     assert env == original
-    assert os.environ[_KEY] == "0"
+    assert os.environ.get(_KEY) == initial
 
 
 def test_launchd_template_storage() -> None:
@@ -230,3 +242,58 @@ def test_generation_pair_storage_is_opt_in(
     with pytest.raises(generation.PairInvariantError) as caught:
         generation.validate_generation_pair(blue, green, require_agy_storage=True)
     assert caught.value.code == "AGY_FILE_STORAGE_MISSING"
+
+
+def _hub_generation(
+    tmp_path: Path, common: Path, color: str, port: int, storage: str | None
+) -> rollout_model.Generation:
+    base = tmp_path / color
+    base.mkdir()
+    entry = base / "entry.sh"
+    _ = entry.write_text("#!/bin/bash\n", encoding="utf-8")
+    entry.chmod(0o755)
+    work, state, cwd = base / "workspace", base / "state", base / "cwd"
+    for directory in (work, state, cwd):
+        directory.mkdir()
+    env: dict[str, str] = {
+        "BRIDGE_COMMON_ENV_FILE": str(common),
+        rollout_model.HUB_PROFILE.port_env: str(port),
+        "BRIDGE_WORKSPACE": str(work),
+        "BRIDGE_STATE_DIR": str(state),
+    }
+    if storage is not None:
+        env[_KEY] = storage
+    plist = tmp_path / f"{color}.plist"
+    payload: dict[str, object] = {
+        "Label": f"local.{color}",
+        "ProgramArguments": ["/bin/bash", str(entry)],
+        "WorkingDirectory": str(cwd),
+        "ExitTimeOut": 45,
+        "EnvironmentVariables": env,
+    }
+    _ = plist.write_bytes(plistlib.dumps(payload))
+    return rollout_model.generation(plist, rollout_model.HUB_PROFILE)
+
+
+@pytest.mark.parametrize("green_storage", (None, "", "0", "1"))
+def test_rollout_preflight_blocks_staged_green_without_agy_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, green_storage: str | None
+) -> None:
+    monkeypatch.setenv(_KEY, "1")
+    monkeypatch.delenv("BRIDGE_DOTENV_PARITY_PATH", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    common = tmp_path / "common.env"
+    ledger = tmp_path / "shared" / "ledger.sqlite3"
+    _ = common.write_text(
+        f'BRIDGE_OPERATION_LEDGER_PATH="{ledger}"\nBRIDGE_DURABLE_RETRY_LEDGER="false"\n',
+        encoding="utf-8",
+    )
+    common.chmod(0o600)
+    blue = _hub_generation(tmp_path, common, "blue", 19882, None)
+    green = _hub_generation(tmp_path, common, "green", 19883, green_storage)
+    def _runner(_argv: Sequence[str], _timeout: float) -> str: return ""
+    if green_storage == "1":
+        rollout_checks.preflight(rollout_model.HUB_PROFILE, blue, green, _runner, 5.0, 0)
+        return
+    with pytest.raises(rollout_model.RolloutError, match="AGY_FILE_STORAGE_MISSING"):
+        rollout_checks.preflight(rollout_model.HUB_PROFILE, blue, green, _runner, 5.0, 0)

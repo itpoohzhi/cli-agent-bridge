@@ -231,7 +231,7 @@ def prepare_phase1(*, sandbox_root: Path, backup_dir: Path | None = None, apply:
         env_bytes, parsed_common = _render_common_env(layout, None if extra_common_env is None else extra_common_env.get(profile))
         planned.append(PlannedFile(Path(layout.common_env_path), "env", profile, 0o600, env_bytes, hashlib.sha256(env_bytes).hexdigest()))
         (b_bytes, b_side), (g_bytes, g_side) = _render_generation_plist(layout, "blue", root, parsed_common), _render_generation_plist(layout, "green", root, parsed_common)
-        _call(validate_generation_pair, b_side, g_side)
+        _call(validate_generation_pair, b_side, g_side, require_agy_storage=(profile == "hub"))
         planned.extend(PlannedFile(launch_agents / f"com.user.dsh-{profile}-generation.{c}.plist", "plist", profile, 0o644, pb, hashlib.sha256(pb).hexdigest()) for c, pb in (("blue", b_bytes), ("green", g_bytes)))
     shared_ledgers: dict[BridgeProfileName, str] = {p: layouts[p].operation_ledger_path for p in profiles}
     _call(validate_cross_profile_ledgers, shared_ledgers["hub"], shared_ledgers["agy"])

@@ -59,6 +59,7 @@ def _pair(root: Path, common: Path, profile: BridgeProfileName = "hub") -> tuple
         env = {"BRIDGE_COMMON_ENV_FILE": str(common), service.port_env: str(port)}
         if profile == "hub":
             env.update(BRIDGE_WORKSPACE=str(work), BRIDGE_STATE_DIR=str(state))
+            env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
         else:
             clean = base / "clean-home"
             clean.mkdir()

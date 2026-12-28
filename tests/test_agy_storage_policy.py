@@ -1,5 +1,8 @@
-# pyright: strict
 """Контракт чистой политики файлового хранения токенов agy."""
+
+from __future__ import annotations
+
+# pyright: strict
 
 from types import MappingProxyType
 from typing import Final

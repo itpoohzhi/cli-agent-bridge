@@ -1,5 +1,8 @@
-# pyright: strict
 """Единая политика файлового хранения токенов для управляемых запусков agy."""
+
+from __future__ import annotations
+
+# pyright: strict
 
 from collections.abc import Mapping
 from typing import Final
