@@ -109,7 +109,7 @@ def _catalog() -> dict[str, object]:
     return {"models": {MODEL: {"id": MODEL, "backend": "agy", "context_window": 1_000_000}}}
 
 
-def test_model_redaction_against_identifiers_and_catalog() -> None:
+def test_model_redaction_against_identifiers_and_catalog(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for value in (CHAT, SESSION, CONVERSATION, HEADER_SESSION, "evil\naction=hit_cold"):
         ctx = _context(model=value)
         assert sanitize_model_for_log(ctx) == "invalid", repr(value)
@@ -128,12 +128,13 @@ def test_model_redaction_against_identifiers_and_catalog() -> None:
                 assert sanitize_model_for_log(_context(model=value)) == "invalid", repr(value)
         assert sanitize_model_for_log(unknown) == "invalid"
 
-    adapter = cast(Any, AgyBackendAdapter)(catalog_source=_catalog)
+    monkeypatch.setattr("adapters.agy_runtime.get_default_flag_store", lambda: None)
+    adapter = cast(Any, AgyBackendAdapter)(catalog_source=_catalog, namespace_dir=tmp_path / "catalog")
     assert adapter._is_known_pool_model("gemini-4-neon-high") is True
     assert adapter._is_known_pool_model("chat-1") is False
     checker = adapter._pool_model_checker()
     assert checker is not None and checker(MODEL)
-    without_catalog = cast(Any, AgyBackendAdapter)()
+    without_catalog = cast(Any, AgyBackendAdapter)(namespace_dir=tmp_path / "empty")
     no_cat = without_catalog._pool_model_checker()
     assert no_cat is not None and not no_cat("sk-prod-ABC123") and not no_cat(MODEL)
 
@@ -196,12 +197,11 @@ class _RootCapture(logging.Handler):
 
 def _assert_safe_lines(path: Path) -> None:
     lines = path.read_text(encoding="utf-8").splitlines()
-    decisions = [line for line in lines if "agy_resident_pool_decision" in line]
-    resumes = [line for line in lines if "agy_resume_info_probe" in line]
-    assert len(decisions) == 1
-    assert len(resumes) == 1
-    assert len(lines) == 2
-    assert MODEL in decisions[0]
+    assert [line.partition(" ")[0] for line in lines] == [
+        "agy_resident_pool_decision", "agy_resume_info_probe",
+        "agy_resident_frame_decision", "agy_effective_policy",
+    ]
+    assert MODEL in lines[0]
     for forbidden in (
         PROMPT, SECRET, CHAT, SESSION, CONVERSATION, HEADER_SESSION,
         "session_id", "chat_id", "Authorization",
@@ -209,9 +209,7 @@ def _assert_safe_lines(path: Path) -> None:
         assert forbidden not in "\n".join(lines)
 
 
-def test_configure_resident_info_loggers_single_record_in_rotating_sink(
-    tmp_path: Path,
-) -> None:
+def test_configure_resident_info_loggers_single_record_in_rotating_sink(tmp_path: Path) -> None:
     path = tmp_path / "bridge.log"
     rotating = RotatingFileHandler(path, maxBytes=65536, backupCount=2, encoding="utf-8")
     destination = logging.Logger("test.resident.rotating", logging.INFO)
@@ -235,6 +233,8 @@ def test_configure_resident_info_loggers_single_record_in_rotating_sink(
                     delta_len=17, frame_bytes=128,
                 )
             logging.getLogger("adapters.agy_turn_resume").info("agy_resume_info_probe")
+            logging.getLogger("adapters.stdio_drivers.agy_stream_driver").info("agy_resident_frame_decision")
+            logging.getLogger("adapters.agy_live_bridge").info("agy_effective_policy")
             rotating.flush()
             assert capture.records == []
             _assert_safe_lines(path)

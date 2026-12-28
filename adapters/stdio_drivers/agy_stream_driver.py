@@ -296,5 +296,5 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
             return None
         finally:
             log_pool_decision(ctx, dec.affinity_src, action, frame.reason, delta_len=frame.delta_len,
-                              frame_bytes=len(frame.frame), is_known_model=self._deps.is_known_model)
+                              frame_bytes=frame.encoded_frame_bytes if frame.encoded_frame_bytes is not None else len(frame.frame), is_known_model=self._deps.is_known_model)
             _log_frame_decision(frame, action, effective_policy if valid else None, turn_policy)
