@@ -20,7 +20,7 @@ from typing import Any, cast
 from core import first_progress_policy as _first_progress_policy
 from core import manifest_dialect_dispatch as _mdd
 from core.attachment_contract import AttachmentError, settings_from_mapping
-from core.delivery_methods import (DOCUMENT_BLOCK_TYPES, RESIDENT_INLINE_METHODS, attachment_route_kind,
+from core.delivery_methods import (RESIDENT_INLINE_METHODS, attachment_route_kind,
                                    attachment_set_scope, get_active_attachment_set,
                                    has_attachments, resolve_document_mode, strip_attachment_payloads)
 from core.exec_loop_facade import dispatch_passthrough_entry
@@ -312,11 +312,6 @@ def _passthrough(
         else:
             prepared = _prepare_legacy_passthrough(route, body)
         prepared = _apply_passthrough_transforms(prepared, route, body, adapter)
-        messages = prepared.get("messages")
-        if isinstance(messages, list) and resolve_document_mode(route.model, host.FLEET) is None:
-            clean = strip_attachment_payloads(messages, types=DOCUMENT_BLOCK_TYPES)
-            if clean != messages:
-                prepared = dict(prepared, messages=clean)
     except host.EffortValidationError as exc:
         _ = route.reject(400, "unsupported_reasoning_effort", str(exc))
         return

@@ -98,10 +98,10 @@ class InlineAttachmentIngress:
         if mode is None:
             return None
         blocks, role = _delivery.collect_inline_blocks(messages)
-        if not blocks:
-            return []
         if mode != "inline" and not any(b.get("type") in _delivery.DOCUMENT_BLOCK_TYPES for b in blocks):
             return None
+        if not blocks:
+            return []
         settings = settings_from_mapping(_attachment_mapping(fleet.get("image_limits")), environ)
         if not settings.enabled or not (settings.inline_enabled if mode == "inline" else settings.documents_enabled):
             raise AttachmentError(ERR_INLINE_DISABLED, "Inline-доставка вложений выключена")

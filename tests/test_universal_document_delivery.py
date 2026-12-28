@@ -23,10 +23,13 @@ from core.attachment_contract import (
 )
 from core.backend_adapter import ImageAttachment, InlineAttachmentIngress, TurnContext, TurnResult
 from core.http_post_context import PostRequestContext
-from core.http_post_dispatch import _bind_documents, _native_inputs, _passthrough, dispatch_route
+from core.http_post_dispatch import (
+    _bind_documents, _native_inputs, _passthrough, _render_native, _run_native_scoped, dispatch_route,
+)
 from core.http_post_routing import PostRoute
 from core.stdio_resident.codex_driver import CodexAppServerDriver, CodexAppServerV2Driver
 from core.stdio_resident.codex_protocol_fsm import ProtocolPhase, ProtocolState
+from core.turn_dispatch import dispatch_turn
 from scripts.attachment_probe_support import _part, _sample
 
 _LIMITS = {"enabled": True, "documents_enabled": True, "office_enabled": True, "types": ["image/png"]}
@@ -87,11 +90,12 @@ def test_passthrough_and_pure_images_keep_legacy_behavior() -> None:
         assert dm.resolve_document_mode(_model(_CODEX), _FLEET) == "text_extract"
         assert dm.resolve_document_mode(_model("claude-inline-image"), _FLEET) == "inline"
         assert ingress._validate(_request(_TEXT)["messages"], proxy, "", (_FLEET, {}, {})) is None
+        assert ingress._validate(_request()["messages"], _model("claude-inline-image"), "", (_FLEET, {}, {})) == []
         for method in (_CODEX, _URL):
-            dm.set_active_attachment_set(AttachmentSet())
-            parts = _request(_part(*_sample("png")))["messages"]
-            assert ingress._validate(parts, _model(method), "", (_FLEET, {}, {})) is None
-            assert dm.get_active_attachment_set() is None
+            for body in (_request(), _request(_part(*_sample("png")))):
+                dm.set_active_attachment_set(AttachmentSet())
+                assert ingress._validate(body["messages"], _model(method), "", (_FLEET, {}, {})) is None
+                assert dm.get_active_attachment_set() is None
 
 
 @pytest.mark.parametrize("flag", ["enabled", "documents_enabled", "office_enabled"])
@@ -161,11 +165,12 @@ def test_office_slot_only_during_conversion() -> None:
     assert observed == [1, 0]
 
 
-def test_passthrough_outgoing_body_has_no_documents(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_passthrough_preserves_documents_and_adjacent_image(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(server, "FLEET", _FLEET)
     handler = Mock(path="/v1/chat/completions")
     image = _part(*_sample("png"))
     body = _request(_TEXT, {"type": "input_file", "filename": "/private/secret.pdf", "file_data": "QUJDRA=="}, image)
+    expected = json.loads(json.dumps(body["messages"]))
     ingress = PostRequestContext(handler, server)
     route = PostRoute(ingress, body, "m", "m", 1, _model(_URL, "proxy"))
     assert dm.resolve_document_mode(route.model, _FLEET) is None
@@ -176,10 +181,8 @@ def test_passthrough_outgoing_body_has_no_documents(monkeypatch: pytest.MonkeyPa
          patch.object(server, "flag_enabled", return_value=False):
         _passthrough(route, Mock(), None)
     _, raw, prepared, _ = handler._serve_passthrough.call_args.args
-    assert json.loads(raw) == prepared and b"read" in raw
-    assert all(value not in raw for value in (b"REPORT-71", b"/private/", b"QUJDRA=="))
-    assert image in prepared["messages"][0]["content"]
-    assert body["messages"][0]["content"][1] == _TEXT
+    assert json.loads(raw) == prepared
+    assert prepared["messages"] == body["messages"] == expected
 
 
 @pytest.mark.parametrize("v2", [True, False])
@@ -227,26 +230,35 @@ def test_http_codex_prompt_reaches_wire_once(v2: bool, reject: str, monkeypatch:
 
 
 @pytest.mark.parametrize("header", ["X-DSH-Chat-Id", "X-Subagent-Id"])
-def test_staged_turn_does_not_enter_text_only_pool(header: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_staged_turn_delivers_attachments_and_skips_text_only_pool(header: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(server, "FLEET", _FLEET)
     monkeypatch.setattr(server, "_owner_token_hash", Mock(return_value="test-owner"))
     body = _request(_TEXT)
     handler = Mock(path="/v1/chat/completions", headers={header: "test-chat"})
     handler._context_gate.return_value = (body, None)
     handler._forwarded_env.return_value = None
-    adapter = Mock(uses_resident_identity=True)
+    handler._serve_resilient.side_effect = lambda backend, serve: serve()
+    handler._serve_json.side_effect = lambda ctx: dispatch_turn(handler, ctx, None)
+    adapter = Mock(id="local", kind="agy", adapter_api=1, uses_resident_identity=True)
+    adapter.preflight.return_value = (True, "")
+    adapter.execute_turn.return_value = TurnResult()
+    monkeypatch.setattr(server, "BACKENDS", {"local": adapter})
+    monkeypatch.setattr(server, "_is_detached_enabled", lambda: False)
     adapter.resident_identity_config.return_value = (bytes(32), "agy-stream-json", False)
     route = PostRoute(PostRequestContext(handler, server), body, "m", "m", 1, _model(_URL))
-    data: dict[str, Any] = {"effort": "high"}
-    with dm.attachment_set_scope(), patch("core.http_post_dispatch._native_backend", return_value=adapter):
+    data: dict[str, Any] = {"model": "m", "backend": "local", "effort": "high"}
+    with dm.attachment_set_scope(), patch("core.http_post_dispatch.log_route"):
         assert _native_inputs(route, data) is adapter
+        assert _render_native(route, data, adapter)
+        _run_native_scoped(route, data, adapter)
     assert data["conversation_ephemeral"] and data["attachment_set"].documents_present == 1
     assert data["owner_hash"] == "test-owner"
-    turn = TurnContext(
-        "m", "high", "read", handler=handler, owner_hash=data["owner_hash"],
-        resident_identity=data["resident_identity"], conversation_id=data["conversation_id"],
-        attachment_set=data["attachment_set"], conversation_ephemeral=data["conversation_ephemeral"],
-    )
+    adapter.execute_turn.assert_called_once()
+    turn = adapter.execute_turn.call_args.args[0]
+    assert isinstance(turn, TurnContext)
+    assert turn.attachment_set is data["attachment_set"]
+    assert turn.attachment_settings is data["attachment_settings"]
+    assert turn.attachment_settings is not None and turn.attachment_settings.documents_enabled
     decision = classify_eligibility(turn, Mock(), Mock(), check_frame=False)
     assert not decision.eligible and decision.reason == "external_conversation_id"
 
