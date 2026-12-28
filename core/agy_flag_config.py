@@ -6,11 +6,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
-from core.agy_snapshot_limits import snapshot_read_limits, snapshot_size_error  # noqa: F401
-from core.agy_dynamic_config_path import (
-    AGY_DYNAMIC_CONFIG_ENV,
-    resolve_agy_dynamic_config_path,
-)
+from core.agy_dynamic_config_path import AGY_DYNAMIC_CONFIG_ENV, resolve_agy_dynamic_config_path
+from core.agy_snapshot_limits import snapshot_read_limits, snapshot_size_error
+from core.agy_turn_policy import AgyTurnPolicy, resolve_turn_policy
 
 HUB_DYNAMIC_CONFIG_ENV = "BRIDGE_DYNAMIC_CONFIG_PATH"
 AGY_MAX_TOOL_CALLS_ENV = "AGY_MAX_TOOL_CALLS"
@@ -26,17 +24,12 @@ _TRUTHY_STRINGS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _FALSY_STRINGS: frozenset[str] = frozenset({"0", "false", "no", "off"})
 _SNAPSHOT_ERRORS = (OSError, ValueError, TypeError, RuntimeError, RecursionError)
 
-
 ConfigPathSource = Literal[
     "agy_dynamic_config", "agy_default_config", "legacy_dynamic_config", "none"
 ]
 FlagValueSource = Literal[
-    "agy_dynamic_config",
-    "agy_default_config",
-    "legacy_dynamic_config",
-    "env",
-    "default",
-    "corrupt_fallback",
+    "agy_dynamic_config", "agy_default_config", "legacy_dynamic_config",
+    "env", "default", "corrupt_fallback",
 ]
 SnapshotReader = Callable[[Path], Mapping[str, object]]
 
@@ -92,8 +85,7 @@ def _coerce_snapshot_mapping(raw_obj: object) -> Mapping[str, object]:
 
 
 def _load_snapshot_mapping(
-    selected_path: str,
-    reader: SnapshotReader | None,
+    selected_path: str, reader: SnapshotReader | None,
 ) -> tuple[Mapping[str, object] | None, str | None]:
     try:
         expanded = Path(selected_path).expanduser()
@@ -107,8 +99,7 @@ def _load_snapshot_mapping(
     except _SNAPSHOT_ERRORS as exc:
         logging.getLogger(__name__).warning(
             "agy_flag_config corrupt/unreadable: path=%s err=%s",
-            selected_path,
-            type(exc).__name__,
+            selected_path, type(exc).__name__,
         )
         return (None, f"{type(exc).__name__}: {exc}")
     return (loaded, None)
@@ -155,9 +146,7 @@ def _resolve_turn_max_calls(
 
 
 def select_agy_config_path(
-    environ: Mapping[str, str] | None = None,
-    *,
-    default_path: str | Path | None = None,
+    environ: Mapping[str, str] | None = None, *, default_path: str | Path | None = None,
     allow_legacy_hub: bool = False,
 ) -> tuple[str | None, ConfigPathSource]:
     """Select AGY configuration; hub fallback requires explicit legacy opt-in."""
@@ -167,9 +156,7 @@ def select_agy_config_path(
     candidate = default_path
     if candidate is None and ("HOME" in env or environ is None):
         home = Path(env["HOME"]) if "HOME" in env else Path.home()
-        candidate = resolve_agy_dynamic_config_path(
-            home / ".dsh/bridges/agy-bridge", env
-        )
+        candidate = resolve_agy_dynamic_config_path(home / ".dsh/bridges/agy-bridge", env)
     if candidate is not None and str(candidate):
         try:
             expanded = Path(candidate).expanduser()
@@ -183,9 +170,7 @@ def select_agy_config_path(
 
 
 def _read_agy_snapshot(
-    env: Mapping[str, str] | None,
-    default_path: str | Path | None,
-    reader: SnapshotReader | None,
+    env: Mapping[str, str] | None, default_path: str | Path | None, reader: SnapshotReader | None,
 ) -> tuple[Mapping[str, object] | None, AgyConfigOrigin, str | None]:
     """Прочитать AGY snapshot с fail-closed лимитом размера до чтения."""
     selected, source = select_agy_config_path(
@@ -205,12 +190,8 @@ def _read_agy_snapshot(
 
 
 def resolve_agy_bool_flag(
-    key: str,
-    *,
-    default: bool = False,
-    env: Mapping[str, str] | None = None,
-    snapshot: Mapping[str, object] | None = None,
-    origin: AgyConfigOrigin | None = None,
+    key: str, *, default: bool = False, env: Mapping[str, str] | None = None,
+    snapshot: Mapping[str, object] | None = None, origin: AgyConfigOrigin | None = None,
 ) -> AgyFlagResolution:
     """Чисто вычислить булев флаг по приоритету snapshot -> env -> default."""
     orig = AgyConfigOrigin() if origin is None else origin
@@ -226,10 +207,7 @@ def resolve_agy_bool_flag(
 
 
 def load_agy_bool_flag(
-    key: str,
-    *,
-    default: bool = False,
-    env: Mapping[str, str] | None = None,
+    key: str, *, default: bool = False, env: Mapping[str, str] | None = None,
     reader: SnapshotReader | None = None,
 ) -> AgyFlagResolution:
     """Прочитать выбранный файл конфигурации и вычислить булев флаг AGY."""
@@ -242,12 +220,8 @@ def load_agy_bool_flag(
 
 
 def read_agy_flag_bool(
-    first: Mapping[str, str] | str | None = None,
-    key: str = "",
-    default: bool = False,
-    env: Mapping[str, str] | None = None,
-    *,
-    reader: SnapshotReader | None = None,
+    first: Mapping[str, str] | str | None = None, key: str = "", default: bool = False,
+    env: Mapping[str, str] | None = None, *, reader: SnapshotReader | None = None,
 ) -> bool:
     """Вернуть итоговое булево значение флага AGY для тонких фасадов."""
     if isinstance(first, Mapping):
@@ -257,9 +231,7 @@ def read_agy_flag_bool(
 
 
 def load_agy_turn_flags(
-    default_path: str | Path | None = None,
-    *,
-    env: Mapping[str, str] | None = None,
+    default_path: str | Path | None = None, *, env: Mapping[str, str] | None = None,
     default_max_calls: int = DEFAULT_AGY_MAX_TOOL_CALLS,
     reader: SnapshotReader | None = None,
 ) -> AgyTurnConfigSnapshot:
@@ -274,6 +246,35 @@ def load_agy_turn_flags(
         for k in _TURN_FLAG_KEYS
     )
     return AgyTurnConfigSnapshot(max_calls, cap, post, repair)
+
+
+def resolve_agy_policy_from_snapshot(
+    snapshot: Mapping[str, object] | None, env: Mapping[str, str], *,
+    origin: AgyConfigOrigin | None = None, generation: int = 0, corrupt: bool = False,
+) -> AgyTurnPolicy:
+    """Вычислить политику по уже прочитанному снимку без повторного чтения."""
+
+    def resolve_bool(
+        key: str, environ: Mapping[str, str], data: Mapping[str, object] | None,
+    ) -> tuple[bool, str]:
+        flag = resolve_agy_bool_flag(key, env=environ, snapshot=data, origin=origin)
+        return flag.value, flag.source
+
+    return resolve_turn_policy(
+        snapshot, env, bool_resolver=resolve_bool, generation=generation, corrupt=corrupt,
+    )
+
+
+def load_agy_turn_policy(
+    default_path: str | Path | None = None, *, env: Mapping[str, str] | None = None,
+    reader: SnapshotReader | None = None, generation: int = 0,
+) -> AgyTurnPolicy:
+    """Прочитать только AGY-конфигурацию один раз на ход."""
+    snapshot, origin, error = _read_agy_snapshot(env, default_path, reader)
+    return resolve_agy_policy_from_snapshot(
+        snapshot, os.environ if env is None else env, origin=origin,
+        generation=generation, corrupt=error is not None,
+    )
 
 
 def resolve_resilience_config_path(
