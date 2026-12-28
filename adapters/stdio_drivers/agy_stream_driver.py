@@ -14,7 +14,9 @@ from pathlib import Path
 from adapters.agy_reasoning_runner import RunnerConfig, evaluate_sqlite_reasoning_policy
 from adapters.stdio_drivers.agy_config import load_agy_resident_config
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
-from adapters.stdio_drivers.agy_frame_policy import decision_telemetry_fields, resolve_effective_threshold
+from adapters.stdio_drivers.agy_admission import PendingAdmissionTable
+from adapters.stdio_drivers.agy_frame_policy import resolve_effective_threshold
+from adapters.stdio_drivers.agy_resident_turn import active_standby_count, admit_with_policy, build_turn_span, evaluate_parse_error_retention, finish_turn_span, log_frame_decision, wrap_ttft_activity
 from adapters.stdio_drivers.agy_pool_delivery import PoolReadContext, maybe_plan_cold_chunking, read_pool_turn
 from adapters.stdio_drivers.agy_pool_eligibility import EligibilityDecision, ModelAllowedFn, PoolAction, classify_eligibility, log_pool_decision, log_pool_retire
 from adapters.stdio_drivers.agy_pool_reap import PoolLifecycle, ReapTarget, reap_slot
@@ -26,24 +28,14 @@ from adapters.stdio_drivers.agy_stream_transport import NdjsonLineBuffer, Subpro
 from core.agy_conversation_store import PromptCheckpoint
 from core.agy_flag_config import load_agy_turn_policy
 from core.agy_resident_chunking import ResidentDeliveryPlan
-from core.agy_resident_home import PoolPolicy, ResidentAffinityKey, ResidentHomeStore, SlotEvent, SlotState, compute_host_budget, read_free_memory_pct, read_host_total_mb, transition_slot
+from core.agy_resident_home import PoolPolicy, ResidentAffinityKey, ResidentHomeStore, SlotEvent, SlotState, read_free_memory_pct, read_host_total_mb, transition_slot
 from core.agy_turn_policy import AgyTurnPolicy
 from core.backend_adapter import StreamSink, TurnContext, TurnResult
 from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES
-
+from core.turn_phase_span import TurnPhaseSpan, phase_timer
 __all__ = ("EligibilityDecision", "NdjsonLineBuffer", "PoolDeps", "ResidentAgyPool", "SubprocessWorkerTransport", "WorkerTransport", "classify_eligibility")
 _LOG = logging.getLogger(__name__)
 _print_timeout_budget_s = print_timeout_budget_s
-
-def _log_frame_decision(frame: PoolFrame, action: PoolAction, policy: PoolPolicy | None, turn_policy: AgyTurnPolicy) -> None:
-    if turn_policy.diagnostics_enabled and _LOG.isEnabledFor(logging.INFO):
-        warm = action == "hit_reuse" or (action == "retire_respawn" and frame.reason != "delta_frame_oversize")
-        warm = warm or (action == "fallback" and (frame.delta_len > 0 or frame.reason == "delta_frame_oversize"))
-        fields = decision_telemetry_fields(encoded_frame_bytes=frame.encoded_frame_bytes,
-            threshold_bytes=min(policy.frame_clamp_bytes, HARD_FRAME_CLAMP_BYTES) if policy else None,
-            fallback_category=frame.reason if action == "fallback" else None, warm_delta_reason=frame.reason if warm else None)
-        _LOG.info("agy_resident_frame_decision %s", fields, extra=fields)
-
 @dataclass(frozen=True, slots=True)
 class PoolDeps:
     transport_factory: TransportFactory | None = None
@@ -96,12 +88,10 @@ class _Slot:
 
 class ResidentAgyPool(PoolLifecycle[_Slot]):
     """Lazy резидентный пул с резервом до завершения PGID и всех SQLite-ридеров."""
-
     def __init__(self, launcher_path: str, home_store: ResidentHomeStore, *, policy: PoolPolicy | None = None, deps: PoolDeps | None = None) -> None:
         super().__init__(policy if policy is not None else PoolPolicy())
-        self._launcher_path, self._home_store = launcher_path, home_store
-        self._deps = deps if deps is not None else PoolDeps()
-        self._base_env = dict(self._deps.base_env)
+        self._launcher_path, self._home_store, self._deps = launcher_path, home_store, deps if deps is not None else PoolDeps()
+        self._base_env, self._pending_admissions = dict(self._deps.base_env), PendingAdmissionTable()
         self._load_turn_policy = self._deps.policy_fn or (partial(load_agy_turn_policy, env=self._base_env) if self._base_env else AgyTurnPolicy)
         self._driver = self._deps.driver if self._deps.driver is not None else AgyStreamJsonDriver(load_agy_resident_config(self._base_env))
         self._admission, self._standby_runtime, self._owns_standby = build_default_pool_runtime(self._home_store, self._driver, self._source_home, admission=self._deps.admission, standby_runtime=self._deps.standby_runtime, transport_factory=self._deps.transport_factory, clock=self._deps.clock)
@@ -109,6 +99,9 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
     def has_unreaped(self) -> bool:
         with self._lock:
             return self._reaping_count > 0
+    def _inc_reaping(self) -> None:
+        with self._lock:
+            self._reaping_count += 1
     def set_enabled(self, enabled: bool) -> int:
         result = super().set_enabled(enabled)
         drain_owned_standby(self._standby_runtime, self._owns_standby and not enabled)
@@ -116,23 +109,18 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
     def shutdown(self) -> None:
         super().shutdown()
         drain_owned_standby(self._standby_runtime, self._owns_standby)
-
     def _finish_teardown(self, slot: _Slot) -> bool:
         def on_complete(done: bool) -> None:
             release_id: str | None = None
             with self._lock:
                 if done and not slot.reap_released:
-                    slot.reap_released = True
+                    slot.reap_released, self._reaping_count = True, self._reaping_count - 1
                     release_id = slot.admission_reservation_id
-                    self._reaping_count -= 1
                     self._reap_cond.notify_all()
             if release_id:
                 self._admission.release(release_id)
         try:
-            target = ReapTarget(
-                slot.transport.pgid, slot.home_dir, slot.emit_lock, slot.transport.terminate_group,
-                readers=(), home_store=self._home_store, reap_timeout_s=self._policy.reap_timeout_s,
-                on_complete=on_complete, readers_fn=lambda: tuple(slot.reasoning_state.active_readers))
+            target = ReapTarget(slot.transport.pgid, slot.home_dir, slot.emit_lock, slot.transport.terminate_group, readers=(), home_store=self._home_store, reap_timeout_s=self._policy.reap_timeout_s, on_complete=on_complete, readers_fn=lambda: tuple(slot.reasoning_state.active_readers))
             proof = reap_slot(target, ownership_ok=slot.teardown_started and not slot.reap_released)
             if not proof.emit_lock_acquired and not slot.reap_released:
                 self.schedule_deferred_reap(slot)
@@ -140,34 +128,35 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
         except Exception as exc:
             _LOG.warning("resident_teardown_error pgid=%s err=%s", slot.transport.pgid, type(exc).__name__)
             return False
-
     def _source_home(self) -> Path:
         return self._deps.source_home or Path(self._base_env.get("AGY_REAL_HOME") or os.environ.get("AGY_REAL_HOME") or self._base_env.get("HOME") or str(Path.home())).expanduser()
-
-    def _create_slot(self, key: ResidentAffinityKey, ctx: TurnContext, gen: int, fingerprint: str, required_s: int, *, turn_policy: AgyTurnPolicy | None = None, total_mem_mb: int | None = None, free_mem_pct: int | None = None, observed_rss_mb: int = 0) -> _Slot | None:
-        deps = SlotFactoryDeps(self._home_store, self._driver, self._base_env, self._source_home(), self._deps.transport_factory, self._deps.clock, self._standby_runtime, self._admission, self._launcher_path, lambda: setattr(self, "_reaping_count", self._reaping_count + 1), pool_policy=self._policy)
+    def _create_slot(self, key: ResidentAffinityKey, ctx: TurnContext, gen: int, fingerprint: str, required_s: int, *, turn_policy: AgyTurnPolicy | None = None, total_mem_mb: int | None = None, free_mem_pct: int | None = None, observed_rss_mb: int = 0, span: TurnPhaseSpan | None = None) -> _Slot | None:
+        deps = SlotFactoryDeps(self._home_store, self._driver, self._base_env, self._source_home(), self._deps.transport_factory, self._deps.clock, self._standby_runtime, self._admission, self._launcher_path, self._inc_reaping, pool_policy=self._policy, on_prewrite_ms=(lambda ms: span.record_phase("prewrite_sqlite", ms)) if span is not None else None)
         req = SlotCreateRequest(key, ctx, gen, fingerprint, required_s, turn_policy or AgyTurnPolicy(), self._deps.total_mem_fn() if total_mem_mb is None else total_mem_mb, self._deps.free_mem_fn() if free_mem_pct is None else free_mem_pct, observed_rss_mb)
-        if (out := create_agy_slot(deps, req)) is None:
+        with phase_timer(self._deps.clock) as _t_sp:
+            out = create_agy_slot(deps, req)
+        if span is not None:
+            span.record_phase("spawn", _t_sp())
+        if out is None:
             return None
-        self._epoch_seq += 1
-        st, _ = transition_slot(transition_slot(SlotState.STARTING, SlotEvent.READY, self._epoch_seq, self._epoch_seq)[0], SlotEvent.ACQUIRE, self._epoch_seq, self._epoch_seq)
-        return _Slot(key, gen, self._epoch_seq, st, out.transport, out.home_dir, out.reasoning_state, out.created_at, out.created_at, out.spawn_timeout_s, out.spawn_cwd, out.spawn_env_digest, spawn_policy_digest=out.policy_digest, spawn_shape_fp=fingerprint, admission_reservation_id=out.admission_reservation_id)
-
-    def _admit_new(self, key: ResidentAffinityKey, ctx: TurnContext, next_gen: int, fingerprint: str, required_s: int, *, turn_policy: AgyTurnPolicy | None = None) -> _Slot | None:
-        slot_key = key.canonical_key()
         with self._lock:
+            epoch = self._epoch_seq = self._epoch_seq + 1
+        st = transition_slot(transition_slot(SlotState.STARTING, SlotEvent.READY, epoch, epoch)[0], SlotEvent.ACQUIRE, epoch, epoch)[0]
+        return _Slot(key, gen, epoch, st, out.transport, out.home_dir, out.reasoning_state, out.created_at, out.created_at, out.spawn_timeout_s, out.spawn_cwd, out.spawn_env_digest, spawn_policy_digest=out.policy_digest, spawn_shape_fp=fingerprint, admission_reservation_id=out.admission_reservation_id)
+    def _admit_new(self, key: ResidentAffinityKey, ctx: TurnContext, next_gen: int, fingerprint: str, required_s: int, *, turn_policy: AgyTurnPolicy | None = None, span: TurnPhaseSpan | None = None) -> _Slot | None:
+        slot_key = key.canonical_key()
+        def _create() -> _Slot | None:
+            with self._lock:
+                self._gen_seq = gen = max(self._gen_seq, next_gen)
+                rss = sum(s.transport.rss_mb() for s in self._slots.values()) if getattr(getattr(turn_policy, "accel", None), "pressure_admission_enabled", False) else 0
+            return self._create_slot(key, ctx, gen, fingerprint, required_s, turn_policy=turn_policy, observed_rss_mb=rss, span=span)
+        def _publish(slot: _Slot) -> bool:
             if self._draining or not self._enabled or slot_key in self._slots:
-                return None
-            total_mb, free_pct = self._deps.total_mem_fn(), self._deps.free_mem_fn()
-            if not compute_host_budget(self._policy, total_mb, free_pct, len(self._slots) + self._reaping_count).can_admit:
-                return None
-            rss = sum(s.transport.rss_mb() for s in self._slots.values()) if getattr(getattr(turn_policy, "accel", None), "pressure_admission_enabled", False) else 0
-            self._gen_seq = max(self._gen_seq, next_gen)
-            if (slot := self._create_slot(key, ctx, self._gen_seq, fingerprint, required_s, turn_policy=turn_policy, total_mem_mb=total_mb, free_mem_pct=free_pct, observed_rss_mb=rss)) is not None:
-                self._slots[slot_key] = slot
-            return slot
-
-    def _acquire_slot(self, key: ResidentAffinityKey, turn: _PoolTurn, policy: PoolPolicy) -> tuple[_Slot | None, PoolAction, PoolFrame, ResumeFloor | None, ResidentDeliveryPlan | None]:
+                return False
+            self._slots[slot_key] = slot
+            return True
+        return admit_with_policy(self._pending_admissions, self._lock, slot_key=slot_key, is_admissible=lambda: not self._draining and self._enabled and slot_key not in self._slots, live_counts=lambda: (len(self._slots), active_standby_count(), self._reaping_count), policy=self._policy, total_mem_fn=self._deps.total_mem_fn, free_mem_fn=self._deps.free_mem_fn, create_fn=_create, publish_fn=_publish, on_discard=lambda s: (self._retire(s), self._finish_teardown(s)), base_env=self._base_env, clock=self._deps.clock, span=span)
+    def _acquire_slot(self, key: ResidentAffinityKey, turn: _PoolTurn, policy: PoolPolicy, span: TurnPhaseSpan | None = None) -> tuple[_Slot | None, PoolAction, PoolFrame, ResumeFloor | None, ResidentDeliveryPlan | None]:
         ctx, fingerprint, retry = turn.ctx, turn.fingerprint, None
         with self._lock:
             if self._draining or not self._enabled:
@@ -180,12 +169,9 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
             return None, "fallback", PoolFrame("slot_busy"), None, None
         if reused is not None:
             cur_pol = policy_digest_of(turn.turn_policy)
-            retry = PoolFrame("policy_changed" if reused.spawn_policy_digest and reused.spawn_policy_digest != cur_pol else "shape_changed")
-            if retry.reason == "shape_changed" and reused.turns > 0 and fingerprint == reused.spawn_shape_fp:
-                if reused.spawn_print_timeout_s < required_s:
-                    retry = PoolFrame("print_timeout_insufficient")
-                else:
-                    retry = warm_frame(ctx, self._driver, policy, fingerprint, reused.last_fingerprint, reused.last_checkpoint)
+            pol_flip = bool(reused.spawn_policy_digest and reused.spawn_policy_digest != cur_pol)
+            ok_shape = not pol_flip and reused.turns > 0 and fingerprint == reused.spawn_shape_fp
+            retry = PoolFrame("policy_changed" if pol_flip else "shape_changed") if not ok_shape else (PoolFrame("print_timeout_insufficient") if reused.spawn_print_timeout_s < required_s else warm_frame(ctx, self._driver, policy, fingerprint, reused.last_fingerprint, reused.last_checkpoint))
             if retry.frame:
                 prep = prepare_warm_turn(reused.reasoning_state, reused.epoch, policy_eval=self._policy_eval, max_idx_fn=self._deps.max_idx_fn)
                 if prep.allowed:
@@ -198,43 +184,37 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
         plan = maybe_plan_cold_chunking(ctx, self._driver, policy, turn.turn_policy) if retry is None and cold.reason == "frame_oversize" else None
         if not cold.frame and plan is None:
             return None, "fallback", retry if retry is not None and retry.reason == "delta_frame_oversize" else cold, None, None
-        slot = self._admit_new(key, ctx, next_gen, fingerprint, required_s, turn_policy=turn.turn_policy)
+        slot = self._admit_new(key, ctx, next_gen, fingerprint, required_s, turn_policy=turn.turn_policy, span=span)
         if slot is None:
             return None, "fallback", replace(cold, reason="slot_unavailable", frame=b""), None, None
         if retry is not None:
             if retry.reason == "delta_frame_oversize":
-                _log_frame_decision(retry, "fallback", policy, turn.turn_policy)
+                log_frame_decision(retry, "fallback", policy, turn.turn_policy, _LOG)
             return slot, "retire_respawn", replace(cold, reason=retry.reason, delta_len=retry.delta_len), None, None
         return slot, "hit_cold", cold, None, plan
-
     def _release(self, slot: _Slot, epoch: int, fingerprint: str, checkpoint: PromptCheckpoint | None) -> tuple[bool, bool]:
         with self._lock:
             if not self._owns_slot(slot, epoch):
                 return False, False
             if self._enabled and not self._draining and checkpoint is not None:
-                slot.last_fingerprint, slot.last_checkpoint = fingerprint, checkpoint
-                slot.turns += 1
-                slot.last_used_at = self._deps.clock()
+                slot.last_fingerprint, slot.last_checkpoint, slot.turns, slot.last_used_at = fingerprint, checkpoint, slot.turns + 1, self._deps.clock()
                 slot.state, _ = transition_slot(slot.state, SlotEvent.TURN_DONE, epoch, epoch)
                 return True, False
             return True, self._claim_teardown(slot)
-
     def _sqlite_enabled(self) -> bool:
         policy = self._policy_eval()
         return bool(getattr(policy, "enabled", getattr(policy, "allowed", policy is True)))
-
     def _attach_lane(self, stream: PoolTurnStream, slot: _Slot, epoch: int, warm_floor: ResumeFloor | None) -> PoolReasoningLane | None:
         if warm_floor is None and not self._sqlite_enabled():
             return None
-        lane = PoolReasoningLane(slot.reasoning_state, epoch=epoch, on_emit=stream.emit_sqlite_reasoning,
-            policy_eval=self._policy_eval, max_idx_fn=self._deps.max_idx_fn, runner_config=self._deps.runner_config, warm_floor=warm_floor)
+        lane = PoolReasoningLane(slot.reasoning_state, epoch=epoch, on_emit=stream.emit_sqlite_reasoning, policy_eval=self._policy_eval, max_idx_fn=self._deps.max_idx_fn, runner_config=self._deps.runner_config, warm_floor=warm_floor)
         stream.attach_reasoning_lane(lane)
         return lane
-
-    def _execute_on_slot(self, slot: _Slot, turn: _PoolTurn, payload: bytes | ResidentDeliveryPlan, warm_floor: ResumeFloor | None, lane_enabled: bool) -> TurnResult:
-        ctx, fingerprint, epoch = turn.ctx, turn.fingerprint, slot.epoch
-        stream, owns_slot = None, partial(self._owns_slot, slot, epoch)
+    def _execute_on_slot(self, slot: _Slot, turn: _PoolTurn, payload: bytes | ResidentDeliveryPlan, warm_floor: ResumeFloor | None, lane_enabled: bool, span: TurnPhaseSpan | None = None) -> TurnResult:
+        ctx, fingerprint, epoch, stream, owns_slot = turn.ctx, turn.fingerprint, slot.epoch, None, partial(self._owns_slot, slot, slot.epoch)
         try:
+            if span is not None:
+                ctx = wrap_ttft_activity(ctx, span, self._deps.clock)
             stream = PoolTurnStream(ctx, turn.writer, slot.emit_lock, owns_slot, turn_policy=turn.turn_policy)
             lane = self._attach_lane(stream, slot, epoch, warm_floor) if lane_enabled else None
             if lane is not None and warm_floor is not None:
@@ -242,15 +222,14 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
                     owned = owns_slot()
                     armed = owned and lane.start_warm()
                 if not armed:
-                    if owned:
-                        self._retire(slot)
+                    _ = owned and self._retire(slot)
                     return stream.fail("warm_reasoning_arm_failed" if owned else "aborted_or_evicted")
-            check = None if warm_floor is None else partial(verify_floor_unchanged, slot.reasoning_state, warm_floor, max_idx_fn=self._deps.max_idx_fn)
-            read = PoolReadContext(ctx, slot.transport, epoch, owns_slot, self._deps.clock, self._policy.turn_idle_s, check, print_timeout_budget_s, max_frame_bytes=turn.max_frame_bytes)
+            read = PoolReadContext(ctx, slot.transport, epoch, owns_slot, self._deps.clock, self._policy.turn_idle_s, None if warm_floor is None else partial(verify_floor_unchanged, slot.reasoning_state, warm_floor, max_idx_fn=self._deps.max_idx_fn), print_timeout_budget_s, max_frame_bytes=turn.max_frame_bytes)
             result, clean_ok = read_pool_turn(stream, self._driver, payload, read, lane)
             if not clean_ok or (lane is not None and lane.retire_required):
+                ret = evaluate_parse_error_retention(result=result, is_alive=bool(getattr(slot.transport, "is_alive", lambda: False)()), owns_slot=owns_slot(), lane_poisoned=bool(lane is not None and lane.retire_required), clean_boundary=bool(clean_ok), base_env=self._base_env)
                 if lane is None or not lane.retire_required:
-                    log_pool_retire("turn_not_clean", "execute")
+                    log_pool_retire(ret.reason, "execute")
                 self._retire(slot)
                 return result
             checkpoint = checkpoint_for(ctx, fingerprint, result)
@@ -259,8 +238,7 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
             log_pool_retire("exception", "execute")
-            reason = str(exc) or type(exc).__name__
-            return stream.fail(reason) if stream is not None else TurnResult(state="error", rc=1, err=reason)
+            return stream.fail(str(exc) or type(exc).__name__) if stream is not None else TurnResult(state="error", rc=1, err=str(exc) or type(exc).__name__)
         owned, should_retire = self._release(slot, epoch, fingerprint, checkpoint)
         if not owned:
             return stream.fail("aborted_or_evicted")
@@ -268,16 +246,16 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
             log_pool_retire("release_retire", "release")
             self._finish_teardown(slot)
         return result
-
     def execute_if_eligible(self, ctx: TurnContext, sse_writer: StreamSink | None) -> TurnResult | None:
         turn_policy, effective_policy, valid = self._load_turn_policy(), self._policy, True
         if turn_policy.resident_frame_clamp_enabled:
-            threshold, valid, _ = resolve_effective_threshold(turn_policy.frame_clamp_bytes,
-                policy_valid=turn_policy.frame_policy_valid, base_limit=self._policy.frame_clamp_bytes)
+            threshold, valid, _ = resolve_effective_threshold(turn_policy.frame_clamp_bytes, policy_valid=turn_policy.frame_policy_valid, base_limit=self._policy.frame_clamp_bytes)
             effective_policy = replace(self._policy, frame_clamp_bytes=threshold) if valid else self._policy
         dec = classify_eligibility(ctx, self._driver, effective_policy, check_frame=False)
         action: PoolAction = "fallback"
         frame = PoolFrame(dec.reason)
+        span = build_turn_span(ctx, action, self._base_env, self._deps.clock)
+        res: TurnResult | None = None
         try:
             if not valid:
                 frame = PoolFrame("invalid_frame_policy")
@@ -286,14 +264,13 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
             elif dec.key is not None:
                 if is_cancelled(ctx):
                     frame = PoolFrame("cancelled")
-                    return TurnResult(state="error", rc=1, err="cancelled")
+                    return (res := TurnResult(state="error", rc=1, err="cancelled"))
                 turn = _PoolTurn(ctx, sse_writer, turn_fingerprint(ctx), turn_policy, min(effective_policy.frame_clamp_bytes, HARD_FRAME_CLAMP_BYTES))
-                slot, action, frame, floor, plan = self._acquire_slot(dec.key, turn, effective_policy)
+                slot, action, frame, floor, plan = self._acquire_slot(dec.key, turn, effective_policy, span=span)
                 if slot is not None:
-                    return self._execute_on_slot(slot, turn, plan if plan is not None else frame.frame, warm_floor=floor,
-                                                 lane_enabled=action != "hit_reuse" or floor is not None)
+                    return (res := self._execute_on_slot(slot, turn, plan if plan is not None else frame.frame, warm_floor=floor, lane_enabled=action != "hit_reuse" or floor is not None, span=span))
             return None
         finally:
-            log_pool_decision(ctx, dec.affinity_src, action, frame.reason, delta_len=frame.delta_len,
-                              frame_bytes=frame.encoded_frame_bytes if frame.encoded_frame_bytes is not None else len(frame.frame), is_known_model=self._deps.is_known_model)
-            _log_frame_decision(frame, action, effective_policy if valid else None, turn_policy)
+            finish_turn_span(span, res, action, frame.reason, self._deps.clock)
+            log_pool_decision(ctx, dec.affinity_src, action, frame.reason, delta_len=frame.delta_len, frame_bytes=frame.encoded_frame_bytes if frame.encoded_frame_bytes is not None else len(frame.frame), is_known_model=self._deps.is_known_model)
+            log_frame_decision(frame, action, effective_policy if valid else None, turn_policy, _LOG)

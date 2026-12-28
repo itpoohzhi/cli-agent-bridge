@@ -13,7 +13,7 @@ from adapters.stdio_drivers.agy_pool_usage import PoolTurnUsageTracker
 from adapters.stdio_drivers.agy_slot_factory import (
     SlotCreateRequest, SlotFactoryDeps, create_agy_slot,
 )
-from adapters.stdio_drivers.agy_standby_adapter import build_agy_profile_key
+from adapters.stdio_drivers.agy_demand_standby_adapter import build_agy_profile_key
 from adapters.stdio_drivers.agy_pool_wiring import DefaultPoolStandby
 from adapters.stdio_drivers.agy_stream_driver import AgyStreamJsonDriver, PoolDeps, ResidentAgyPool
 from core.agy_resident_home import PoolPolicy, ResidentAffinityKey, ResidentHomeStore

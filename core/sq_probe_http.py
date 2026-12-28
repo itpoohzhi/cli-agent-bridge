@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterable
+from dataclasses import replace
 from math import isfinite
 from typing import cast, override
 from uuid import uuid4
 
+from core.quota_classifier import QuotaRules, classify_429
 from core.sq_outcome_classify import classify_http_outcome, terminal_reason_tag
 from core.sq_probe_contract import ProbeBackendAdapter, ProbeTarget, ProbeUnavailable
 from core.sq_types import Outcome, ProbeResult
@@ -48,17 +50,33 @@ class _UnavailableSender:
 unconfigured_probe_sender = _UnavailableSender()
 
 
-def _retry_after_seconds(headers: dict[str, str]) -> float | None:
-    """Извлекает конечную неотрицательную задержку независимо от регистра ключа."""
+def _retry_after_seconds(
+    headers: dict[str, str], body: str = "", now_s: float | None = None
+) -> float | None:
+    """Приоритизирует Retry-After (число/HTTP-date), иначе сброс квоты из тела."""
+    rules = QuotaRules.from_config()
     for name, value in headers.items():
         if name.lower() != "retry-after":
             continue
         try:
             seconds = float(value)
+            if isfinite(seconds) and seconds >= 0:
+                return seconds
         except ValueError:
-            return None
-        return seconds if isfinite(seconds) and seconds >= 0 else None
-    return None
+            parsed = classify_429({"retry-after": value}, b"", rules, now_s=now_s).retry_after_s
+            if parsed is not None:
+                return parsed
+    fallback = {k: v for k, v in headers.items() if k.lower() != "retry-after"}
+    raw = body.encode("utf-8", "replace")
+    cls = classify_429(fallback, raw, rules, now_s=now_s)
+    cap = min(rules.cooldown_max_s, rules.cooldown_default_s)
+    if cls.is_quota or cls.reset_s != cap:
+        return cls.reset_s
+    alt = 0.0 if cap != 0.0 else 1.0
+    if alt > rules.cooldown_max_s:
+        return None
+    alt_cls = classify_429(fallback, raw, replace(rules, cooldown_default_s=alt), now_s=now_s)
+    return cls.reset_s if alt_cls.reset_s != alt else None
 
 
 def _http_outcome(status_code: int, body: str = "") -> Outcome:
@@ -80,7 +98,7 @@ def execute_probe_request(
         if outcome is Outcome.FAIL_TERMINAL:
             detail = terminal_reason_tag(status_code, body)
         elif outcome is Outcome.FAIL_429:
-            retry_after_s = _retry_after_seconds(headers)
+            retry_after_s = _retry_after_seconds(headers, body, now_s)
     except TimeoutError:
         outcome, detail = Outcome.FAIL_TIMEOUT, "probe_timeout"
     except OSError:

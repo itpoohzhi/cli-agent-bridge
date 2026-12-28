@@ -1,213 +1,200 @@
-"""Тонкий адаптер demand-driven warm standby pool для резидентного agy (без доступа к _slots)."""
-
+"""Адаптер тёплого пула (DemandStandbyPool) для agy-транспорта."""
 from __future__ import annotations
 
+import atexit
+import os
+import shutil
+import tempfile
+import threading
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
-import hashlib
-import logging
-import math
 from pathlib import Path
-import time
 from typing import cast
 
-from adapters.stdio_drivers.agy_stream_transport import SubprocessWorkerTransport, TransportFactory, WorkerTransport
-from core.agy_resident_home import ResidentHomeStore
+from core.stdio_resident.demand_standby_pool import ClaimedSlot, DemandStandbyPool
+from core.stdio_resident.process_reaper import get_pgid_rss_bytes
 from core.stdio_resident.standby_pool_fsm import ProfileKey, WarmSlotHandle
 
-__all__ = (
-    "BACKEND_ID",
-    "AgyStandbyAdapter",
-    "AgyWarmHandle",
-    "CleanupHomeFn",
-    "PrepareFn",
-    "build_agy_profile_key",
-)
-
-BACKEND_ID = "agy"
-_TERMINATE_TIMEOUT_S = 2.0
-_LOG = logging.getLogger(__name__)
-
-PrepareFn = Callable[[ProfileKey], tuple[list[str], Mapping[str, str], str | None, Path]]
-CleanupHomeFn = Callable[[Path], None]
+AGY_DEMAND_STANDBY_ENV = "BRIDGE_AGY_DEMAND_STANDBY_ENABLED"
+_HOME_PREFIX = "agy-standby-"
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_BYTES_PER_MB = 1024.0 * 1024.0
 
 
-def _canonical_isolation_digest(axes: tuple[tuple[str, str], ...]) -> str:
-    """Вычисляет бесколлизионный SHA-256 дайджест по length-prefixed парам ключ=значение."""
-    payload = "".join(f"{len(k)}:{k}={len(v)}:{v};" for k, v in axes)
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+def is_agy_demand_standby_enabled(env: Mapping[str, str] | None = None, dynamic: Mapping[str, object] | None = None) -> bool:
+    """Проверяет kill-switch пула agy (по умолчанию выключен; env > dynamic)."""
+    source = os.environ if env is None else env
+    raw = source.get(AGY_DEMAND_STANDBY_ENV)
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in _TRUTHY
+    if dynamic is not None and AGY_DEMAND_STANDBY_ENV in dynamic:
+        val = dynamic[AGY_DEMAND_STANDBY_ENV]
+        return val if isinstance(val, bool) else isinstance(val, str) and val.strip().lower() in _TRUTHY
+    return False
 
 
-def build_agy_profile_key(
-    *,
-    model: str,
-    effort: str,
-    owner_hash: str,
-    cwd: str,
-    home_dir: str,
-    isolation_mode: str,
-    has_attachments: bool,
-    env_digest: str,
-    argv_digest: str,
-    policy_digest: str,
-    review_profile: str = "standard",
-) -> ProfileKey:
-    """Строит ProfileKey, учитывая все 10 осей изоляции (нулевое кросс-владение и кросс-политика)."""
-    norm_iso = isolation_mode.strip() or "standard"
-    att_flag = "1" if has_attachments else "0"
-    axes = (
-        ("argv_digest", argv_digest),
-        ("cwd", cwd),
-        ("effort", effort),
-        ("env_digest", env_digest),
-        ("has_attachments", att_flag),
-        ("home_dir", home_dir),
-        ("isolation_mode", norm_iso),
-        ("model", model),
-        ("owner_hash", owner_hash),
-        ("policy_digest", policy_digest),
-        ("review_profile", review_profile),
-    )
-    digest = _canonical_isolation_digest(axes)
-    att_label = "att" if has_attachments else "noatt"
-    return ProfileKey(
-        backend_id=BACKEND_ID,
-        model=model,
-        effort=effort,
-        review_profile=review_profile,
-        env_digest=digest,
-        cwd_class=f"{norm_iso}:{att_label}:{digest[:12]}",
-    )
-
-
-@dataclass(slots=True)
+@dataclass
 class AgyWarmHandle:
-    """Дескриптор прогретого слота agy, привязанный к транспорту и приватному home_dir."""
+    """Типизированный дескриптор тёплого agy-слота."""
 
-    transport: WorkerTransport
+    transport: object
+    profile: ProfileKey
     home_dir: Path
-    key: ProfileKey
-    spawn_ms: float
-    init_ms: float | None
-    claimed: bool = False
-    disposed: bool = False
+    pgid: int
+    rss_fn: Callable[[int], int | None] | None = None
 
 
-def _unwrap_handle(handle: WarmSlotHandle) -> AgyWarmHandle:
-    if not isinstance(handle, AgyWarmHandle):
-        raise TypeError("agy_standby_foreign_handle")
-    return handle
-
-
-def _coerce_elapsed_ms(raw: object) -> float | None:
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
-        return max(0.0, float(raw))
-    return None
+def _terminate_transport(transport: object) -> None:
+    for method_name in ("terminate_group", "terminate_gracefully"):
+        fn = getattr(transport, method_name, None)
+        if callable(fn):
+            with suppress(Exception):
+                fn()
+            return
 
 
 class AgyStandbyAdapter:
-    """Реализация протокола StandbyAdapter поверх WorkerTransport и ResidentHomeStore."""
+    """Реализация протокола StandbyAdapter для agy-процессов."""
 
     def __init__(
         self,
-        prepare_fn: PrepareFn,
-        transport_factory: TransportFactory = SubprocessWorkerTransport,
-        cleanup_home_fn: CleanupHomeFn | None = None,
-        init_timeout_s: float = 5.0,
-        clock: Callable[[], float] = time.monotonic,
         *,
-        home_store: ResidentHomeStore | None = None,
+        spawn_fn: Callable[[ProfileKey, Path, float], object] | None = None,
+        cleanup_home_fn: Callable[[Path], None] | None = None,
+        rss_bytes_fn: Callable[[int], int | None] | None = None,
+        base_temp_dir: Path | None = None,
     ) -> None:
-        self._prepare_fn = prepare_fn
-        self._transport_factory = transport_factory
-        fallback_cleanup: CleanupHomeFn | None = home_store.remove_slot_home if home_store is not None else None
-        self._cleanup_home_fn: CleanupHomeFn | None = cleanup_home_fn if cleanup_home_fn is not None else fallback_cleanup
-        self._init_timeout_s = max(0.0, float(init_timeout_s)) if math.isfinite(init_timeout_s) else 5.0
-        self._clock = clock
+        self._spawn_fn = spawn_fn
+        self._cleanup_home_fn = cleanup_home_fn
+        self._rss_bytes_fn = rss_bytes_fn
+        self._base_temp_dir = base_temp_dir
 
     def _cleanup_home(self, home_dir: Path) -> None:
-        if self._cleanup_home_fn is None:
+        if not home_dir.name.startswith(_HOME_PREFIX):
             return
-        try:
-            self._cleanup_home_fn(home_dir)
-        except Exception as exc:
-            _LOG.warning("agy_standby_cleanup_home_error err=%s", type(exc).__name__)
+        with suppress(Exception):
+            expected_parent = (
+                Path(self._base_temp_dir) if self._base_temp_dir is not None else Path(tempfile.gettempdir())
+            )
+            if home_dir.resolve().parent != expected_parent.resolve():
+                return
+            if self._cleanup_home_fn is not None:
+                self._cleanup_home_fn(home_dir)
+            else:
+                shutil.rmtree(home_dir, ignore_errors=True)
 
-    def _await_init(self, transport: WorkerTransport, timeout_s: float) -> float | None:
-        wait_fn: object = getattr(transport, "wait_for_pre_stdin_init", None)
-        if not callable(wait_fn):
-            return None
-        eff_timeout = min(timeout_s, self._init_timeout_s) if timeout_s > 0.0 and math.isfinite(timeout_s) else self._init_timeout_s
-        raw_res: object = wait_fn(timeout_s=eff_timeout)
-        if not isinstance(raw_res, tuple) or len(raw_res) != 2:
-            raise RuntimeError("agy_pre_stdin_init_bad_result")
-        ok, elapsed = cast("tuple[object, object]", raw_res)
-        if not bool(ok):
-            raise RuntimeError("agy_pre_stdin_init_failed")
-        return _coerce_elapsed_ms(elapsed)
-
-    def spawn_warm(self, profile: ProfileKey, *, timeout_s: float) -> AgyWarmHandle:
-        """Подготавливает home_dir, запускает воркер и ждёт pre-stdin init (cleanup при любом сбое)."""
-        started = self._clock()
-        argv, env, cwd, home_dir = self._prepare_fn(profile)
+    def spawn_warm(self, profile: ProfileKey, *, timeout_s: float = 30.0) -> AgyWarmHandle:
+        dir_arg = str(self._base_temp_dir) if self._base_temp_dir is not None else None
+        home = Path(tempfile.mkdtemp(prefix=_HOME_PREFIX, dir=dir_arg))
+        os.chmod(home, 0o700)
+        if self._spawn_fn is None:
+            self._cleanup_home(home)
+            raise RuntimeError("agy_standby_spawn_unconfigured")
         try:
-            transport = self._transport_factory(argv, env, cwd)
+            transport = self._spawn_fn(profile, home, timeout_s)
         except BaseException:
-            self._cleanup_home(home_dir)
+            self._cleanup_home(home)
             raise
-        spawn_ms = max(0.0, (self._clock() - started) * 1000.0)
-        handle = AgyWarmHandle(
-            transport=transport,
-            home_dir=home_dir,
-            key=profile,
-            spawn_ms=spawn_ms,
-            init_ms=None,
-        )
-        try:
-            init_ms = self._await_init(transport, timeout_s)
-            if not transport.alive():
-                raise RuntimeError("agy_warm_process_exited")
-        except BaseException:
+        raw_pgid = getattr(transport, "pgid", 0)
+        pgid = raw_pgid if isinstance(raw_pgid, int) and not isinstance(raw_pgid, bool) else 0
+        handle = AgyWarmHandle(transport, profile, home, pgid, self._rss_bytes_fn)
+        if not self.is_alive(handle):
             self.dispose(handle)
-            raise
-        handle.init_ms = init_ms
+            raise RuntimeError("agy_standby_dead_on_spawn")
         return handle
 
     def is_alive(self, handle: WarmSlotHandle) -> bool:
-        """Проверяет, что слот не освобождён и процесс жив."""
-        warm = _unwrap_handle(handle)
-        return not warm.disposed and warm.transport.alive()
+        if not isinstance(handle, AgyWarmHandle):
+            raise TypeError("agy_standby_foreign_handle")
+        checker = getattr(handle.transport, "is_alive", None)
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker())
+        except Exception:
+            return False
 
     def claim(self, handle: WarmSlotHandle) -> AgyWarmHandle:
-        """Захватывает живой прогретый слот для обслуживания запроса."""
-        warm = _unwrap_handle(handle)
-        if warm.disposed or not warm.transport.alive():
-            raise RuntimeError("agy_standby_handle_dead")
-        warm.claimed = True
-        return warm
+        if not isinstance(handle, AgyWarmHandle):
+            raise TypeError("agy_standby_foreign_handle")
+        if not self.is_alive(handle):
+            raise RuntimeError("agy_standby_dead")
+        return handle
 
     def dispose(self, handle: WarmSlotHandle) -> None:
-        """Идемпотентно завершает группу процессов (PGID) и удаляет приватный home_dir."""
-        warm = _unwrap_handle(handle)
-        if warm.disposed:
-            return
-        warm.disposed = True
-        try:
-            try:
-                reaped = warm.transport.terminate_group(timeout_s=_TERMINATE_TIMEOUT_S)
-                if not reaped:
-                    _LOG.warning("agy_standby_terminate_incomplete pgid=%s", warm.transport.pgid)
-            except Exception as exc:
-                _LOG.warning("agy_standby_terminate_error err=%s", type(exc).__name__)
-                with suppress(Exception):
-                    warm.transport.close()
-        finally:
-            self._cleanup_home(warm.home_dir)
+        if not isinstance(handle, AgyWarmHandle):
+            raise TypeError("agy_standby_foreign_handle")
+        _terminate_transport(handle.transport)
+        self._cleanup_home(handle.home_dir)
 
     def rss_mb(self, handle: WarmSlotHandle) -> float:
-        """Возвращает текущий RSS группы процессов слота в МиБ (0.0 если слот мёртв)."""
-        warm = _unwrap_handle(handle)
-        if warm.disposed or not warm.transport.alive():
+        if not isinstance(handle, AgyWarmHandle):
+            raise TypeError("agy_standby_foreign_handle")
+        if handle.pgid <= 0:
             return 0.0
-        return float(warm.transport.rss_mb())
+        rss_fn = handle.rss_fn or self._rss_bytes_fn or get_pgid_rss_bytes
+        try:
+            raw = rss_fn(handle.pgid)
+        except Exception:
+            return 0.0
+        return float(raw) / _BYTES_PER_MB if raw is not None and raw > 0 else 0.0
+
+
+def agy_standby_profile(*, model: str, effort: str, is_zero_canon: bool, env_digest: str, emulate_tools: bool) -> ProfileKey | None:
+    """Формирует ProfileKey с изоляцией zero-canon; пропускает auxiliary 0-tool запросы."""
+    if not emulate_tools:
+        return None
+    review_profile = "zero-canon" if is_zero_canon else "standard"
+    cwd_class = "zc-static" if is_zero_canon else "std"
+    return ProfileKey("agy", model, effort, review_profile, env_digest, cwd_class)
+
+
+_pool_lock = threading.Lock()
+_pool: DemandStandbyPool | None = None
+_atexit_registered = False
+
+
+def active_agy_standby_count() -> int:
+    """Возвращает число слотов без создания singleton-пула."""
+    with _pool_lock:
+        if _pool is None:
+            return 0
+        return int(cast(int, _pool.snapshot().get("slots", 0)))
+
+
+def get_agy_standby_pool() -> DemandStandbyPool:
+    """Возвращает ленивый singleton пула тёплых agy-слотов."""
+    global _pool, _atexit_registered
+    with _pool_lock:
+        if _pool is None:
+            _pool = DemandStandbyPool({"agy": AgyStandbyAdapter()})
+        if not _atexit_registered:
+            atexit.register(shutdown_agy_standby_pool)
+            _atexit_registered = True
+        return _pool
+
+
+def shutdown_agy_standby_pool(timeout_s: float | None = None) -> int:
+    """Останавливает singleton-пул; no-op, если пул не создан."""
+    global _pool
+    with _pool_lock:
+        pool, _pool = _pool, None
+    if pool is None:
+        return 0
+    return pool.drain_and_shutdown() if timeout_s is None else pool.drain_and_shutdown(timeout_s)
+
+
+def set_agy_standby_pool(pool: DemandStandbyPool | None) -> DemandStandbyPool | None:
+    """Подменяет singleton-пул и возвращает предыдущий экземпляр."""
+    global _pool
+    with _pool_lock:
+        prev, _pool = _pool, pool
+        return prev
+
+
+def claim_agy_standby(profile: ProfileKey | None, *, env: Mapping[str, str] | None = None, dynamic: Mapping[str, object] | None = None) -> ClaimedSlot | None:
+    """Забирает тёплый слот при активном kill-switch, иначе возвращает None."""
+    if profile is None or not is_agy_demand_standby_enabled(env, dynamic):
+        return None
+    return get_agy_standby_pool().claim(profile)

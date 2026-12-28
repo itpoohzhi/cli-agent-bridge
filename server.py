@@ -853,7 +853,7 @@ def _build_models_list(
             if not isinstance(m, dict)
             else m.get("context_window", 200000)
         )
-        stat = _PENALTY_TRACKER.get_model_status(mid)
+        stat = _PENALTY_TRACKER.aggregate_model_status(mid, m)
         is_pen = stat["is_penalized"]
         pen_until = int(stat["penalized_until"]) if is_pen else None
         card = {
@@ -872,6 +872,8 @@ def _build_models_list(
             "penalized_until": pen_until,
         }
         _advertise_efforts(card, mid, specs)
+        if qt := stat.get("quarantined_transports"):
+            card["quarantined_transports"] = list(qt)
         data.append(card)
         listed.add(mid)
 
@@ -904,7 +906,7 @@ def _build_models_list(
             else m.get("context_window", 200000)
         )
         target_id = base_id if base_id else alias_id
-        stat = _PENALTY_TRACKER.get_model_status(target_id)
+        stat = _PENALTY_TRACKER.aggregate_model_status(target_id, m)
         is_pen = stat["is_penalized"]
         pen_until = int(stat["penalized_until"]) if is_pen else None
         card = {
@@ -923,6 +925,8 @@ def _build_models_list(
             "penalized_until": pen_until,
         }
         _advertise_efforts(card, alias_id, specs)
+        if qt := stat.get("quarantined_transports"):
+            card["quarantined_transports"] = list(qt)
         data.append(card)
         listed.add(alias_id)
 
@@ -1551,7 +1555,7 @@ _QUOTA_CB_CACHE = QuotaCircuitBreakerCache()
 
 class ModelNotesFilter(_NotesFilterBase):
     def __init__(self, path: Path | None = None, ttl_s: float | None = None) -> None:
-        super().__init__(path, ttl_s, quota_check=lambda m: _QUOTA_CB_CACHE.is_blocked(m), transport_resolver=lambda m: getattr(getattr(BACKENDS, "adapter_for_model", lambda _m: None)(m), "id", None))
+        super().__init__(path, ttl_s, quota_check=lambda m: (not (rt := get_sq_runtime()).is_enabled() or rt._config.respect_quota_signal) and _QUOTA_CB_CACHE.remaining_seconds_cached(m) > 0.0, transport_resolver=lambda m: getattr(getattr(BACKENDS, "adapter_for_model", lambda _m: None)(m), "id", None))
 
 _MODEL_NOTES_FILTER = ModelNotesFilter()
 _PENALTY_TRACKER = LazyBridgeTracker(get_penalty_tracker, lambda: globals().get("BACKENDS"))
@@ -6317,12 +6321,8 @@ class Handler(TelemetryHooksMixin, BaseHTTPRequestHandler):
                 "code": 502,
             }
         if out.get("rc") != 0:
-            return {
-                "message": f"{label} exec exited rc={out.get('rc')}",
-                "detail": str(out.get("err"))[:500],
-                "type": "proxy_error",
-                "code": 502,
-            }
+            from core.malformed_tool_policy import build_sse_terminal_error
+            return build_sse_terminal_error(out, label)
         return None
 
     def _reserve_delivery(self, out: dict) -> Any:
@@ -7596,6 +7596,11 @@ def main() -> None:
     REGISTRY.start_reaper()
     sq_runtime = get_sq_runtime()
     sq_runtime.bind_storage(LockedCacheMirror(_QUOTA_CB_CACHE.path, sq_runtime.mirror.max_keys))
+    with _QUOTA_CB_CACHE.lock:
+        _QUOTA_CB_CACHE._load()
+    _PENALTY_TRACKER.set_quota_expires_fn(_QUOTA_CB_CACHE.expires_at_cached)
+    sq_runtime.owner.set_quota_expires_fn(_QUOTA_CB_CACHE.expires_at_cached)
+    sq_runtime.owner.set_persist_quota_hold_fn(lambda k, ttl, *, expires_at=None: _QUOTA_CB_CACHE.record_429(k, ttl, reason="quota", expires_at=expires_at))
     start_bridge_tracker(_PENALTY_TRACKER, LIFECYCLE)
     warm_up_muse_usage(sys.modules[__name__])
     _log(f"fleet_sha256={FLEET['sha256']} models={len(FLEET['order'])}")

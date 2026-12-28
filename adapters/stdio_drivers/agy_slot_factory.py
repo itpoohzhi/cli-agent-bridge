@@ -14,7 +14,7 @@ from adapters.stdio_drivers.agy_pool_reap import env_digest, xdg_env
 from adapters.stdio_drivers.agy_pool_reasoning import SlotReasoningState, snapshot_preexisting_dbs
 from adapters.stdio_drivers.agy_pool_session import extract_spawn_print_timeout_s
 from adapters.stdio_drivers.agy_stream_transport import SubprocessWorkerTransport, TransportFactory, WorkerTransport
-from adapters.stdio_drivers.agy_standby_adapter import build_agy_profile_key
+from adapters.stdio_drivers.agy_demand_standby_adapter import build_agy_profile_key
 from core.agy_resident_home import PoolPolicy, ResidentAffinityKey, ResidentHomeError, ResidentHomeStore
 from core.agy_turn_policy import AgyTurnPolicy
 from core.backend_adapter import TurnContext
@@ -55,6 +55,7 @@ class SlotFactoryDeps:
     launcher_path: str = "agy"
     on_reap_pending: Callable[[], None] | None = None
     pool_policy: PoolPolicy | None = None
+    on_prewrite_ms: Callable[[float], None] | None = None
 
 @dataclass(frozen=True, slots=True)
 class SlotCreateRequest:
@@ -167,7 +168,10 @@ def _claim_or_spawn(
             return transport, target_home, SlotReasoningState(home_dir=target_home), True
     state = SlotReasoningState(home_dir=home_dir)
     env = deps.driver.build_env({**deps.base_env, **(req.ctx.fwd_env or {}), **xdg_env(home_dir)})
+    t_pre = deps.clock()
     snapshot_preexisting_dbs(state)
+    if deps.on_prewrite_ms is not None:
+        deps.on_prewrite_ms(max(0.0, (deps.clock() - t_pre) * 1000.0))
     transport = (deps.transport_factory or SubprocessWorkerTransport)(argv, env, req.ctx.cwd or None)
     return transport, home_dir, state, False
 

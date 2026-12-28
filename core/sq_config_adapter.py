@@ -51,13 +51,21 @@ _ALIASES: dict[str, tuple[str, ...]] = {
     "file_lock_timeout_s": ("BRIDGE_SQ_FILE_LOCK_TIMEOUT_S",),
     "file_lock_poll_s": ("BRIDGE_SQ_FILE_LOCK_POLL_S",),
     "ticker_join_timeout_s": ("BRIDGE_SQ_TICKER_JOIN_TIMEOUT_S",),
+    "respect_quota_signal": (
+        "BRIDGE_SLIDING_QUARANTINE_RESPECT_QUOTA_SIGNAL",
+        "BRIDGE_SQ_RESPECT_QUOTA_SIGNAL",
+    ),
+    "quota_ceiling_max_s": (
+        "BRIDGE_SLIDING_QUARANTINE_QUOTA_CEILING_MAX_S",
+        "BRIDGE_SQ_QUOTA_CEILING_MAX_S",
+    ),
 }
 _TRUE = frozenset(("1", "true", "yes", "on"))
 _FALSE = frozenset(("0", "false", "no", "off"))
 
 def _env_value(name: str, raw: str) -> object:
     """Преобразует только строки окружения, сохраняя строгие типы JSON."""
-    if name in ("enabled", "single_route_protection_enabled"):
+    if name in ("enabled", "single_route_protection_enabled", "respect_quota_signal"):
         value = raw.strip().lower()
         if value not in _TRUE | _FALSE:
             raise PolicyValidationError(f"{name}: требуется логическое значение")

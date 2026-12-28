@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from adapters.stdio_drivers import agy_slot_factory as slots
 from adapters.stdio_drivers.agy_pool_reap import xdg_env
-from adapters.stdio_drivers.agy_standby_adapter import AgyStandbyAdapter
+from adapters.stdio_drivers.agy_demand_standby_adapter import AgyStandbyAdapter
 from adapters.stdio_drivers.agy_stream_transport import SubprocessWorkerTransport
 from core.stdio_resident.pressure_admission import PressureAdmissionRegistry
 from core.stdio_resident.resident_accel_policy import ResidentAccelPolicy
@@ -19,7 +19,7 @@ from core.stdio_resident.standby_runtime import StandbyRuntime
 
 if TYPE_CHECKING:
     from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
-    from adapters.stdio_drivers.agy_standby_adapter import TransportFactory
+    from adapters.stdio_drivers.agy_demand_standby_adapter import TransportFactory
     from core.agy_resident_home import ResidentAffinityKey, ResidentHomeStore
     from core.stdio_resident.standby_runtime import ProfileKey, StandbyRuntimeStats
 
