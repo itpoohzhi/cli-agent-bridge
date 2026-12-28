@@ -6,6 +6,7 @@ from __future__ import annotations
 import posixpath
 from dataclasses import dataclass
 
+from core.agy_storage_policy import check_launchd_plist_agy_storage
 from core.bridge_config_domain import EffectiveBridgeConfig, parse_bool_flag
 from core.bridge_env_schema import BridgeEnvError, BridgeProfileName, validate_quarantine_v2_binding
 from core.bridge_layout import normalize_posix_path, paths_overlap
@@ -98,8 +99,7 @@ def _validate_managed_ledger(blue: GenerationPairSide, green: GenerationPairSide
     if blue.effective.durable_retry_ledger != green.effective.durable_retry_ledger:
         raise PairInvariantError(
             "DURABLE_POLICY_MISMATCH",
-            f"durable_retry_ledger mismatch: {blue.effective.durable_retry_ledger} "
-            f"vs {green.effective.durable_retry_ledger}",
+            f"durable_retry_ledger mismatch: {blue.effective.durable_retry_ledger} vs {green.effective.durable_retry_ledger}",
         )
 
     if blue.profile == "agy" and blue.effective.durable_retry_ledger:
@@ -254,14 +254,21 @@ def _validate_generation_layout(
         )
 
 
+def validate_agy_storage_plist_env(side: GenerationPairSide) -> None:
+    if errors := check_launchd_plist_agy_storage(side.effective.env_dict()):
+        raise PairInvariantError("AGY_FILE_STORAGE_MISSING", errors[0])
+
+
 def validate_generation_pair(
-    blue: GenerationPairSide,
-    green: GenerationPairSide,
+    blue: GenerationPairSide, green: GenerationPairSide, *, require_agy_storage: bool = False
 ) -> None:
     """Проверить все инварианты изоляции и конфигурации пары blue/green."""
     _validate_generation_layout(blue, green)
     # Старые managed-пары без привязки SQ допускаются до миграции plist.
     validate_sq_generation_isolation(blue, green, require_paths=False)
+    if require_agy_storage:
+        validate_agy_storage_plist_env(blue)
+        validate_agy_storage_plist_env(green)
 
     if blue.effective.managed or green.effective.managed:
         _validate_managed_contract(blue, green)

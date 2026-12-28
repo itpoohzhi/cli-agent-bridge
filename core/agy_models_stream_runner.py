@@ -10,6 +10,8 @@ import subprocess
 import time
 from contextlib import suppress
 
+from core.agy_storage_policy import apply_agy_storage_policy
+
 _READ_CHUNK_BYTES = 8192
 _FORBIDDEN_BIN_CHARS = ("\x00", "\n", "\r", "$", "`", ";", "|", "&", "<", ">")
 
@@ -102,6 +104,7 @@ def default_agy_models_runner(
         raise ValueError("invalid_probe_limits")
     proc = subprocess.Popen(
         [binary, "models"],
+        env=apply_agy_storage_policy(os.environ),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
