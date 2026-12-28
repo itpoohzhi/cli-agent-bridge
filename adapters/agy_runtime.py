@@ -33,7 +33,9 @@ from adapters.agy_turn_stream import AgyTurnStream as _TurnStream
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from core.agy_clean_home import apply_agy_zero_canon_argv, prepare_agy_turn_isolation
 from core.agy_egress_env import apply_agy_egress_env
+from core.attachment_contract import AttachmentSettings
 from core.backend_adapter import BackendProtocolError, BackendUnavailable, StreamSink, TurnContext, TurnResult
+from core.document_materializer import materialize_documents_to_dir
 from core.context_overflow_wire import build_context_overflow_request_error
 from core.lossless_chunker import ChunkLimitExceededError
 from core.lossless_turn_delivery import AckAction, SyntheticAckGate, TurnFramePlan, build_cold_turn_frames
@@ -114,8 +116,10 @@ class AgyRuntime:
         self, ctx: TurnContext, turn_id: str, snap: AgyConfigSnapshot
     ) -> Path | None:
         """Создаёт приватный staging без доверия именам файлов клиента."""
-        if not ctx.images or not snap.image_fallback_enabled:
+        if not ctx.attachment_set and (not ctx.images or not snap.image_fallback_enabled):
             return None
+        if ctx.images and not snap.image_fallback_enabled:
+            raise BackendProtocolError("image_fallback_disabled")
         if turn_id in ("", ".", "..") or Path(turn_id).name != turn_id:
             raise BackendProtocolError("invalid_turn_id")
         img_dir = self._state.namespace_dir / "img" / f"img-{turn_id}"
@@ -154,8 +158,12 @@ class AgyRuntime:
         try:
             img_dir, prompt = self._stage_images(ctx, turn_id, snap), ctx.prompt
             if img_dir is not None:
-                paths = "\n".join(str(p) for p in sorted(img_dir.iterdir()))
-                prompt += f"\n\nOpen the attached image file(s) using these exact absolute paths:\n{paths}"
+                if ctx.images:
+                    paths = "\n".join(str(p) for p in sorted(img_dir.iterdir()))
+                    prompt += f"\n\nOpen the attached image file(s) using these exact absolute paths:\n{paths}"
+                if ctx.attachment_set:
+                    docs = materialize_documents_to_dir(ctx.attachment_set, img_dir, AttachmentSettings())
+                    prompt += "\n\n" + docs.prompt_section
             plan = self._build_delivery_plan(prompt, ctx, snap)
             base_env = self.prepare_child_env(os.environ, ctx.fwd_env)
             zc_on = bool(getattr(snap, "zero_canon_enabled", False))

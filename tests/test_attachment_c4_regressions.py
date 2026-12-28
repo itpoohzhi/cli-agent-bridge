@@ -152,7 +152,7 @@ def test_stdin_frame_boundary(size: int) -> None:
     sink = BytesIO()
     with patch.dict(os.environ, clear=True), patch.object(process_io, "get_process_start_time"):
         handle = ResidentProcessHandle(Mock(pid=5, stdin=sink))
-    assert handle._stdin_max_bytes == _STDIN == 60_118_360
+    assert handle._stdin_max_bytes == _STDIN == 272_629_760
     frame = b"x" * size
     if size <= _STDIN:
         handle.write(frame)

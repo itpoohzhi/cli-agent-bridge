@@ -21,7 +21,8 @@ from core.adapter_hooks import AdapterHooksMixin
 from core.delivery_methods import IMPLEMENTED_METHODS as IMPLEMENTED_METHODS
 from core.office_converter import convert_office
 from core.attachment_admission import AdmissionLease, AttachmentAdmission
-from core.attachment_contract import ERR_INLINE_DISABLED, AttachmentError, AttachmentSettings, settings_from_mapping
+from core.attachment_contract import ERR_INLINE_DISABLED, AttachmentError, AttachmentSet, AttachmentSettings, settings_from_mapping
+from core.document_materializer import extracted_document_prompt
 from core.attachment_ingress_parser import parse_attachment_source_blocks
 from core.attachment_validation import validate_attachment_set
 from core.backend_params import validate_backend_params
@@ -93,13 +94,16 @@ class InlineAttachmentIngress:
         fleet, environ, extensions = env
         _delivery.set_active_attachment_set(None)  # keep-alive поток не наследует прошлый запрос
         route = _attachment_mapping(model.get("images"))
-        if route.get("method") != "claude-inline-image":
+        mode = _delivery.resolve_document_mode(model, fleet)
+        if mode is None:
             return None
         blocks, role = _delivery.collect_inline_blocks(messages)
         if not blocks:
             return []
+        if mode != "inline" and not any(b.get("type") in _delivery.DOCUMENT_BLOCK_TYPES for b in blocks):
+            return None
         settings = settings_from_mapping(_attachment_mapping(fleet.get("image_limits")), environ)
-        if not all((settings.enabled, settings.inline_enabled)):
+        if not settings.enabled or not (settings.inline_enabled if mode == "inline" else settings.documents_enabled):
             raise AttachmentError(ERR_INLINE_DISABLED, "Inline-доставка вложений выключена")
         proof = _attachment_mapping(route.get("proof"))
         formats = _delivery.effective_formats(model, fleet)
@@ -108,11 +112,17 @@ class InlineAttachmentIngress:
         with ExitStack() as local:
             admission = self._admission_for(settings, local)
             attachments = validate_attachment_set(parse_attachment_source_blocks(blocks, role, settings=settings), settings, formats)
-            if any(block.mime == _delivery.PPTX_MIME for block in attachments.blocks):
+            if mode == "inline" and any(block.mime == _delivery.PPTX_MIME for block in attachments.blocks):
                 with admission.acquire_lease(0, office=True):
                     attachments = _delivery.coerce_claude_attachments(attachments, settings, convert_office)
             _delivery.set_active_attachment_set(attachments)
             return _delivery.inline_image_parts(attachments, extensions)
+
+    def extract_prompt(self, attachments: AttachmentSet, settings: AttachmentSettings) -> str:
+        """Разделяет с inline-конвертацией общий бюджет одновременных запусков Office."""
+        office = any(block.mime == _delivery.PPTX_MIME for block in attachments.blocks)
+        with self._admission_for(settings).acquire_lease(0, office=office):
+            return extracted_document_prompt(attachments, settings)
 
 
 def attachment_rejection(
@@ -227,6 +237,7 @@ class TurnContext:
     # Санитизированный extra_body.env (ADR-0016). Скрыт из repr, поддержка опциональна.
     fwd_env: dict[str, str] | None = field(default=None, repr=False)
     target_model: str = ""
+    attachment_set: AttachmentSet | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)

@@ -14,7 +14,8 @@ from core.attachment_contract import (
     AttachmentBlock, AttachmentError, AttachmentSet, AttachmentSettings,
 )
 
-ATTACHMENT_BLOCK_TYPES = ("image_url", "image", "input_image", "document", "file", "input_file")
+DOCUMENT_BLOCK_TYPES = ("document", "file", "input_file")
+ATTACHMENT_BLOCK_TYPES = ("image_url", "image", "input_image", *DOCUMENT_BLOCK_TYPES)
 _ACTIVE_SET: ContextVar[AttachmentSet | None] = ContextVar("active_attachment_set", default=None)
 
 
@@ -30,54 +31,43 @@ class DeliveryMethod:
     supports_documents: bool
     default_formats: tuple[str, ...]
     default_document_formats: tuple[str, ...] = ()
+    documents_mode: str | None = None
 
 
 DELIVERY_METHODS: MappingProxyType[str, DeliveryMethod] = MappingProxyType({
     "workspace-read": DeliveryMethod(
-        name="workspace-read",
-        impl_version=1,
-        inline_wire=False,
-        resident_inline=False,
+        name="workspace-read", impl_version=1, inline_wire=False, resident_inline=False,
         protocols=frozenset({"claude-stream-json", "acp", "cli"}),
         supports_documents=False,
         default_formats=("image/png",),
     ),
     "passthrough-image-url": DeliveryMethod(
-        name="passthrough-image-url",
-        impl_version=1,
-        inline_wire=True,
-        resident_inline=False,
+        name="passthrough-image-url", impl_version=1, inline_wire=True, resident_inline=False,
         protocols=frozenset({"openai-chat", "passthrough", "anthropic-messages"}),
         supports_documents=False,
         default_formats=("image/png",),
     ),
     "msp-inline-image": DeliveryMethod(
-        name="msp-inline-image",
-        impl_version=1,
-        inline_wire=True,
-        resident_inline=True,
+        name="msp-inline-image", impl_version=1, inline_wire=True, resident_inline=True,
         protocols=frozenset({"msp-v1", "muse"}),
         supports_documents=False,
         default_formats=("image/png",),
     ),
     "codex-inline-image": DeliveryMethod(
-        name="codex-inline-image",
-        impl_version=1,
-        inline_wire=True,
-        resident_inline=True,
+        name="codex-inline-image", impl_version=1, inline_wire=True, resident_inline=True,
         protocols=frozenset({"codex-app-server-v2", "codex"}),
-        supports_documents=False,
+        supports_documents=True,
         default_formats=("image/png",),
+        default_document_formats=(PDF_MIME, TEXT_MIME, PPTX_MIME),
+        documents_mode="text_extract",
     ),
     "claude-inline-image": DeliveryMethod(
-        name="claude-inline-image",
-        impl_version=1,
-        inline_wire=True,
-        resident_inline=True,
+        name="claude-inline-image", impl_version=1, inline_wire=True, resident_inline=True,
         protocols=frozenset({"claude-stream-json"}),
         supports_documents=True,
         default_formats=("image/png", "image/jpeg", "image/gif", "image/webp"),
         default_document_formats=(PDF_MIME, TEXT_MIME),
+        documents_mode="inline",
     ),
 })
 
@@ -112,6 +102,18 @@ def is_method_compatible(method: str, protocol: str) -> bool:
 def _as_mapping(value: object) -> Mapping[str, object]:
     """Возвращает Mapping только для уже проверенного объекта."""
     return cast(Mapping[str, object], value) if isinstance(value, Mapping) else {}
+
+
+def resolve_document_mode(model: Mapping[str, object], fleet: Mapping[str, object]) -> str | None:
+    """Общий HTTP-метод сам по себе не даёт доступа к рабочему каталогу."""
+    method = _as_mapping(model.get("images")).get("method")
+    record = DELIVERY_METHODS.get(method) if isinstance(method, str) else None
+    if record and record.supports_documents:
+        return record.documents_mode
+    backend = _as_mapping(_as_mapping(fleet.get("backends")).get(str(model.get("backend", ""))))
+    if backend.get("supports_staged_documents") is True or backend.get("kind") == "agy":
+        return "staged"
+    return None
 
 
 def _string_list(value: object) -> tuple[str, ...]:

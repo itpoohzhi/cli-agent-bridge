@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 import weakref
@@ -12,7 +13,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar, Final, cast, override
 
+from core.attachment_contract import AttachmentSet, settings_from_mapping
 from core.codex_auth_diagnostics import classify_codex_handshake_failure
+from core.document_materializer import extracted_document_prompt
 from core.codex_auth_metadata import inspect_codex_auth_status
 from core.exec_profile_codex_context import encode_codex_v2_turn, prepare_codex_v2_turn, verify_codex_clean_home as _verify_zc_clean_home  # noqa: F401
 from core.stdio_resident.codex_cli_args import append_cli_args as _append_cli_args, build_codex_argv as _build_codex_argv, build_zero_canon_argv as _build_zero_canon_argv, extract_cfg_arg as _extract_cfg_arg, has_flag as _has_flag, is_denied_cfg_key as _is_denied_cfg_key, zero_canon_overrides as _zero_canon_overrides  # noqa: F401  (приватные алиасы для обратной совместимости)
@@ -66,6 +69,15 @@ def _is_legacy_terminal(payload: Mapping[str, Any]) -> bool:
     return payload.get("method") == "turn/completed" or ("id" in payload and ("result" in payload or "error" in payload))
 
 
+def _with_documents(prompt: str, context: Mapping[str, Any] | None) -> str:
+    """Прямые вызовы драйвера с проверенным набором, минуя HTTP-рендеринг."""
+    attachments = context.get("attachment_set") if context else None
+    if not isinstance(attachments, AttachmentSet) or not any(b.kind == "document" for b in attachments.blocks):
+        return prompt
+    settings = settings_from_mapping(environ=os.environ)
+    return prompt + "\n\n" + extracted_document_prompt(attachments, settings, prefix="cab-codex-doc-")
+
+
 class CodexAppServerDriver(StreamJsonDriver):
     """Legacy Codex app-server JSON-RPC driver preserved for flag-off parity."""
 
@@ -82,6 +94,7 @@ class CodexAppServerDriver(StreamJsonDriver):
     def encode_turn(self, prompt: str, turn_context: Mapping[str, Any] | None = None) -> bytes:
         request_id, self._next_id = self._next_id, self._next_id + 1
         ctx = dict(turn_context or {})
+        prompt = _with_documents(prompt, ctx)
         tid = str(ctx.get("thread_id") or ctx.get("threadId") or f"th-{request_id}")
         from core.stdio_resident.inline_image_wire import codex_image_parts
 
@@ -384,7 +397,7 @@ class CodexAppServerV2Driver(StreamJsonDriver):
 
     @override
     def encode_turn(self, prompt: str, turn_context: Mapping[str, Any] | None = None) -> bytes:
-        return encode_codex_v2_turn(self, prompt, turn_context)
+        return encode_codex_v2_turn(self, _with_documents(prompt, turn_context), turn_context)
 
     def _probe_effects(self, payload: Mapping[str, Any]) -> tuple[ProtocolEffect, ...]:
         if "id" in payload and ("result" in payload or "error" in payload):

@@ -1,11 +1,11 @@
 {
-  "compiled_at": "2026-12-27T22:24:23+0300",
+  "compiled_at": "2026-12-28T10:21:51+0300",
   "compiler_version": 1,
-  "fleet_sha256": "55a77e9e3162365a0c8bff23ae80646cf2255168098866786f427024abc71fa0",
+  "fleet_sha256": "40356c8300f119c5da6254f73ca6364062c4c2e1b2aeb502500ea8a357e75e32",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
-      "_fleet.yaml": "4c674ed63069b2e812a9458c9d41ddab553cb8e599bd33c52ae5f1ace845d477",
+      "_fleet.yaml": "65bb88bfb65f1f49d7def2d7ce8470759c615f60f27c261f06105aab5f0b2383",
       "agy.yaml": "78f9e56c6525883d7f29abb29b9bc42b44113bd4b0226e67e7c41fc79d11b993",
       "claude-p.yaml": "01db036c35bdce837230468607586cc79380e1844c0d6a8bcd5b9361c5ceb2bf",
       "cloudru.yaml": "81fc64c0f71362d4ccb08a453e59e8b9ebe0d5880226958e2b936f7e85ec6ab5",
@@ -40,7 +40,7 @@
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "a291d767a585fdc8e9cd31b31572d3792216eaeb3fa9bec3fe861f828b0b1621"
+    "manifests_sha256": "074ee8efd92de98519b35445f682c3a1c400eb77423bbd1089d3717197f58b49"
   },
   "models": {
     "beam-free": {

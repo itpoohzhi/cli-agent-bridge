@@ -121,17 +121,17 @@ class AttachmentSettings:
     history_window_enabled: bool = False
     heavy_admission_enabled: bool = False
     stdin_full_write_enabled: bool = True
-    max_images: int = 16
-    max_image_bytes: int = 20_971_520
-    max_total_image_bytes: int = 20_971_520
-    max_documents: int = 4
-    max_document_bytes: int = 20_971_520
-    max_total_attachment_bytes: int = 41_943_040
-    max_body_bytes: int = 67_108_864
+    max_images: int = 64
+    max_image_bytes: int = 67_108_864
+    max_total_image_bytes: int = 201_326_592
+    max_documents: int = 8
+    max_document_bytes: int = 134_217_728
+    max_total_attachment_bytes: int = 201_326_592
+    max_body_bytes: int = 268_435_456
     max_image_pixels: int = 40_000_000
-    max_pdf_pages: int = 100
+    max_pdf_pages: int = 300
     max_zip_entries: int = 1000
-    max_zip_uncompressed_bytes: int = 67_108_864
+    max_zip_uncompressed_bytes: int = 268_435_456
     max_zip_ratio: float = 50.0
     max_pdf_objstm_bytes: int = 16_777_216
     heavy_body_threshold_bytes: int = 8_388_608
@@ -141,14 +141,14 @@ class AttachmentSettings:
     heavy_rate_rps: float = 2.0
     heavy_burst: int = 4
     rss_recalibration_pct: float = 10.0
-    office_timeout_s: float = 30.0
+    office_timeout_s: float = 120.0
     office_gc_max_age_s: float = 3600.0
     stdin_chunk_bytes: int = 65536
     stdin_write_timeout_s: float = 30.0
     stdin_poll_slice_s: float = 0.1
     stdin_kill_grace_s: float = 2.0
     history_window_turns: int = 1
-    history_max_bytes: int = 20_971_520
+    history_max_bytes: int = 201_326_592
     pdf_base_tokens: int = 1500
     pdf_tokens_per_page: int = 1450
     image_tokens_divisor: int = 750
@@ -168,6 +168,8 @@ class AttachmentSettings:
     poisoned_kill_grace_s: float = stdin_kill_grace_s  # Общий дефолт завершения процесса.
     webp_max_chunks: int = 256  # Ограничение числа RIFF-чанков в недоверенном WebP.
     office_boot_marker: str = ".cab-office-boot"
+    document_text_max_bytes: int = 1_048_576
+    pdftotext_binary: str = "pdftotext"
 
 _ENV_NAMES: MappingProxyType[str, str] = MappingProxyType({
     "enabled": "BRIDGE_ATTACHMENTS_ENABLED",
@@ -192,6 +194,8 @@ _ENV_NAMES: MappingProxyType[str, str] = MappingProxyType({
     "poisoned_kill_grace_s": "BRIDGE_CLAUDE_P_POISONED_KILL_GRACE_S",
     "webp_max_chunks": "BRIDGE_CLAUDE_P_WEBP_MAX_CHUNKS",
     "office_boot_marker": "BRIDGE_CLAUDE_P_OFFICE_BOOT_MARKER",
+    "document_text_max_bytes": "BRIDGE_DOCUMENT_TEXT_MAX_BYTES",
+    "pdftotext_binary": "BRIDGE_PDFTOTEXT_BINARY",
 })
 _BOOL_VALUES: MappingProxyType[str, bool] = MappingProxyType({
     "true": True, "1": True, "yes": True, "on": True,
@@ -265,14 +269,11 @@ def _setting_value(
 ) -> object:
     """Разрешает приоритет non-empty environ > base > safe default."""
     env_name = _ENV_NAMES.get(name)
-    env_raw = environ.get(env_name, "") if env_name is not None else ""
-    parsed = _parse_value(env_raw, default)
+    parsed = _parse_value(environ.get(env_name) if env_name is not None else None, default)
     if parsed is not None:
         return parsed
     base_raw = base.get(name)
-    if not _non_empty(base_raw) and env_name is not None:
-        base_raw = base.get(env_name)
-    parsed = _parse_value(base_raw, default)
+    parsed = _parse_value(base.get(env_name) if env_name and not _non_empty(base_raw) else base_raw, default)
     return default if parsed is None else parsed
 
 def settings_from_mapping(
@@ -292,9 +293,7 @@ def settings_from_mapping(
 def write_policy_from_settings(settings: AttachmentSettings) -> WritePolicy:
     """Проецирует настройки stdin в неизменяемую политику записи."""
     return WritePolicy(
-        chunk_bytes=settings.stdin_chunk_bytes,
-        timeout_s=settings.stdin_write_timeout_s,
-        poll_slice_s=settings.stdin_poll_slice_s,
-        kill_grace_s=settings.stdin_kill_grace_s,
+        chunk_bytes=settings.stdin_chunk_bytes, timeout_s=settings.stdin_write_timeout_s,
+        poll_slice_s=settings.stdin_poll_slice_s, kill_grace_s=settings.stdin_kill_grace_s,
         enabled=settings.stdin_full_write_enabled,
     )

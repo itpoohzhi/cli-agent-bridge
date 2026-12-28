@@ -21,8 +21,8 @@ from core.zen_reload_route import RELOAD_PATHS, load_in_process_zen_adapter, res
 __all__ = ("DEFAULT_MAX_INFLIGHT_BODY_BYTES", "DEFAULT_MAX_BODY_BYTES", "BridgeByteBudget",
            "format_sse_data", "format_sse_done", "format_sse_comment", "extract_bearer_token",
            "EngineHTTPServer", "EngineRuntime")
-DEFAULT_MAX_INFLIGHT_BODY_BYTES = 536_870_912
-DEFAULT_MAX_BODY_BYTES = 67_108_864
+DEFAULT_MAX_INFLIGHT_BODY_BYTES = 1_073_741_824
+DEFAULT_MAX_BODY_BYTES = 268_435_456
 class BridgeByteBudget:
     """Потокобезопасный байтовый бюджет допуска."""
     def __init__(self, total: int):
