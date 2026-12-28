@@ -10,9 +10,15 @@ import threading
 import time
 from typing import Any, cast
 
+from core.exec_loop_events import BoundedSseFramer as BoundedSseFramer
+from core.exec_loop_fsm import ExecLoopEvent, ExecLoopFsm
 from core.exec_loop_runner import ExecLoopRunner
+from core.exec_loop_transport import (
+    CliServerLoopTransport, CliSlotGate, CliTransportPolicy, CliTurnMeta, invoke_cli_backend_adapter,
+)
+from core.exec_profile_telemetry import get_exec_telemetry
 from core.exec_loop_tools_exec import ExecLoopToolRuntime
-from core.exec_loop_types import ExecLoopContext, ExecLoopLimits, LoopOutcome, LoopSinkProtocol
+from core.exec_loop_types import AdapterInvokeFn, ExecLoopContext, ExecLoopLimits, LoopOutcome, LoopSinkProtocol
 from core.exec_profile_config import (
     FLAG_EXEC_CODER_UNRESTRICTED as FLAG_EXEC_CODER_UNRESTRICTED,
     FLAG_EXEC_SERVER_LOOP as FLAG_EXEC_SERVER_LOOP,
@@ -112,12 +118,11 @@ def _client_sink(route: PostRoute) -> LoopSinkProtocol:
     return cast(LoopSinkProtocol, route.host._HandlerSink(route.handler, extra_headers=extra))
 
 
-def _run_loop(route: PostRoute, adapter: Any, body: PreparedPostBody | None,
-              plan: ExecPlan, snap: ExecConfigSnapshot) -> LoopOutcome:
-    """Снять admission-снимок и связать транспорт с универсальным runtime."""
+def _build_loop_ctx(route: PostRoute, body: PreparedPostBody | None,
+                    plan: ExecPlan, snap: ExecConfigSnapshot) -> tuple[ExecLoopContext, dict[str, object]]:
+    """Подготовить контекст цикла и нормализованный запрос маршрута."""
     unrestricted = is_coder_unrestricted_enabled()
     limits = resolve_loop_limits(snap)
-    sink = _client_sink(route)
     prepared_req = dict(body.request if body is not None else route.request)
     sizing = getattr(route, "sizing_decision", None)
     if route.host.flag_enabled("BRIDGE_TRANSPORT_ROUTING_ENABLED"):
@@ -127,23 +132,65 @@ def _run_loop(route: PostRoute, adapter: Any, body: PreparedPostBody | None,
                           limits=limits, model_id=route.model_id,
                           stream=bool(prepared_req.get("stream")),
                           request_id=str(getattr(route.handler, "_request_id", "")))
+    return ctx, prepared_req
+
+
+def _on_cli_busy() -> None:
+    _ = get_exec_telemetry().inc("busy_503")
+
+
+_CLI_SLOT_GATE = CliSlotGate(on_busy=_on_cli_busy)
+
+
+def _make_loop_callbacks(route: PostRoute, adapter: Any, sink: LoopSinkProtocol,
+                         plan: ExecPlan | None = None, snap: ExecConfigSnapshot | None = None) -> tuple[
+    Callable[[], bool], Callable[[], bool], AdapterInvokeFn,
+]:
+    """Собрать проверки отмены/kill-switch и однократный вызов HTTP или CLI адаптера."""
     def cancelled() -> bool:
-        """Проверить клиентское отключение и явное событие отмены."""
         event = getattr(route.handler, "_cancel_event", None)
         return sink.client_gone() or bool(event is not None and event.is_set())
+
     def revoked() -> bool:
-        """Применить динамический kill-switch перед следующим эффектом."""
         service = get_exec_service(route.handler)
         return not is_server_loop_enabled() or service is None or not service.is_enabled()
+
+    if callable(getattr(adapter, "execute_turn", None)) and not callable(getattr(adapter, "handle", None)):
+        protocol = str(plan.exec_protocol or getattr(adapter, "_protocol", "") or "cli") if plan else "cli"
+        policy = CliTransportPolicy(
+            max_slots=snap.cli_coder_max_slots if snap is not None else 20,
+            rss_watermark_bytes=snap.cli_rss_watermark_bytes if snap is not None else 512 * 1024 * 1024,
+        )
+        backend_id = str(route.model.get("backend") or "")
+        target_model = str(route.model.get("model") or route.model_id)
+        cwd, rid = (plan.canonical_cwd or "") if plan else "", str(getattr(route.handler, "_request_id", ""))
+        cancel_ev = getattr(route.handler, "_cancel_event", None)
+        def _call_cli(request: Mapping[str, object], raw_body: bytes, headers: Mapping[str, str], target_sink: LoopSinkProtocol) -> None:
+            del raw_body, headers
+            effort = route.alias_effort or str(request.get("reasoning_effort") or request.get("effort") or "medium")
+            meta = CliTurnMeta(route.model_id, target_model, effort, cwd, backend_id, rid, cancel_ev)
+            invoke_cli_backend_adapter(adapter, request, meta, target_sink)
+        return cancelled, revoked, CliServerLoopTransport(protocol, _call_cli, policy=policy, gate=_CLI_SLOT_GATE).invoke
+
     def invoke(request: Mapping[str, object], raw_body: bytes,
                headers: Mapping[str, str], sink: LoopSinkProtocol) -> None:
-        """Передать только санитизированный внутренний запрос адаптеру."""
         adapter.handle(path=route.handler.path, raw_body=raw_body,
                        request=request, headers=headers, sink=sink)
+
+    return cancelled, revoked, invoke
+
+
+def _run_loop(route: PostRoute, adapter: Any, body: PreparedPostBody | None,
+              plan: ExecPlan, snap: ExecConfigSnapshot) -> LoopOutcome:
+    """Снять admission-снимок и связать транспорт с универсальным runtime."""
+    sink = _client_sink(route)
+    ctx, prepared_req = _build_loop_ctx(route, body, plan, snap)
+    cancelled, revoked, invoke = _make_loop_callbacks(route, adapter, sink, plan=plan, snap=snap)
     poller = _KillSwitchPoller(check=revoked)
     runtime = ExecLoopToolRuntime(cancel_check=lambda: cancelled() or poller(),
                                   deadline_s=time.monotonic() + _session_cap(snap))
     runner = ExecLoopRunner(invoke, runtime, cancel_check=cancelled, kill_switch_check=poller)
+    sizing = getattr(route, "sizing_decision", None)
     route_model: object = getattr(route, "model", None)
     backend_id = str(cast(Mapping[str, object], route_model).get("backend") or "") if isinstance(route_model, Mapping) else ""
     tok = active_attempt_sizing.set(sizing) if sizing is not None else None
@@ -172,16 +219,43 @@ def serve_passthrough_with_exec(route: PostRoute, adapter: Any, body: PreparedPo
     if not lease.mark_possible_effect():
         reject_exec_error(route.handler, 403, ERR_EXEC_PROFILE_FORBIDDEN, "execution lease is not authorized")
         return
+    lease_key = str(getattr(lease, "lease_id", None) or f"lease-{id(lease)}")
+    fsm = ExecLoopFsm(lease_key, epoch=1)
+    _ = fsm.advance(lease_key, 1, ExecLoopEvent.START_EFFECT)
     setattr(route.handler, "_exec_possible_effect", True)
     try:
         outcome = _run_loop(route, adapter, body, plan, service.load_snapshot())
     except BaseException:
+        _ = fsm.advance(lease_key, 1, ExecLoopEvent.LIVE_INVALIDATED)
         lease.mark_unknown()
         raise
     if outcome.ok:
+        _ = fsm.advance(lease_key, 1, ExecLoopEvent.COMPLETE)
         lease.mark_completed()
     else:
+        _ = fsm.advance(lease_key, 1, ExecLoopEvent.HTTP_502)
         lease.mark_unknown()
+
+
+def dispatch_bound_route(route: PostRoute, adapter: Any, body: PreparedPostBody | None,
+                         exec_bound: tuple[ExecPlan | None, ExecTurnLease | None],
+                         legacy_fn: Callable[[PostRoute, Any, PreparedPostBody | None], None]) -> bool:
+    """Направить SERVER_LOOP до нативного пути; True означает, что запрос уже обслужен."""
+    plan = exec_bound[0]
+    caps = plan.capabilities if plan is not None else None
+    is_server_loop = (
+        plan is not None
+        and plan.execution_mode == "server"
+        and caps is not None
+        and caps.translator_id == "exec-server-loop"
+    )
+    if is_server_loop:
+        serve_passthrough_with_exec(route, adapter, body, exec_bound)
+        return True
+    if isinstance(adapter, route.host.PassthroughAdapter):
+        dispatch_passthrough_entry(route, adapter, body, exec_bound, legacy_fn)
+        return True
+    return False
 
 
 def dispatch_passthrough_entry(route: PostRoute, adapter: Any, body: PreparedPostBody | None,

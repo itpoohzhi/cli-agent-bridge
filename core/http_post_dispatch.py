@@ -23,7 +23,7 @@ from core.attachment_contract import AttachmentError, settings_from_mapping
 from core.delivery_methods import (RESIDENT_INLINE_METHODS, attachment_route_kind,
                                    attachment_set_scope, get_active_attachment_set,
                                    has_attachments, resolve_document_mode, strip_attachment_payloads)
-from core.exec_loop_facade import dispatch_passthrough_entry
+from core.exec_loop_facade import dispatch_bound_route
 from core.exec_profile_dispatch import (
     apply_exec_plan_to_ctx, authorize_route_execution, bind_managed_execution,
     cleanup_post_execution, execution_session_id, finalize_route_execution, serve_native_with_exec,
@@ -694,8 +694,7 @@ def dispatch_route(route: PostRoute, body: PreparedPostBody | None = None) -> No
             exec_bound = authorize_route_execution(route, adapter)
             if exec_bound is None:
                 return
-            if isinstance(adapter, route.host.PassthroughAdapter):
-                dispatch_passthrough_entry(route, adapter, body, exec_bound, _passthrough)
+            if dispatch_bound_route(route, adapter, body, exec_bound, _passthrough):
                 return
             ctx = _native_parameters(route) or {}
             if not ctx:

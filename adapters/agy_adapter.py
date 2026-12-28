@@ -37,6 +37,7 @@ class AgyBackendAdapter(BackendAdapter):
     """Тонкая реализация SPI v2; HTTP и SSE принадлежат общему движку."""
 
     kind: str = "agy"
+    _protocol: str = "agy-stream-json"
     adapter_api: int = 2
     capabilities: Capabilities = Capabilities(
         sessions=SESSIONS_RESIDENT, streaming=STREAMING_NATIVE, autonomy=True, usage="exact",

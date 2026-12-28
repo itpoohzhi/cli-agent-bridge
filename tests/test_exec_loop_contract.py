@@ -256,7 +256,7 @@ def test_modularity() -> None:
     """Новые модули соблюдают M-MOD, существующие фасады сохраняют потолки."""
     root = Path(__file__).resolve().parents[1]
     paths = sorted((root / "core").glob("exec_loop_*.py"))
-    assert len(paths) == 7
+    assert len(paths) == 11
     forbidden_policy_io = {"os", "pathlib", "subprocess", "shutil", "tempfile",
                            "socket", "http", "urllib", "io"}
     for path in paths:

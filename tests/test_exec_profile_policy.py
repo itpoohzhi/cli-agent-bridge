@@ -103,10 +103,8 @@ def test_narrowing(profile: str, readonly: bool) -> None:
 
 @pytest.mark.parametrize("autonomy", (None, "low", "medium", "high"))
 def test_untrusted_hints_cannot_raise_ro(autonomy: str | None) -> None:
-    request = ExecRequest("ro", autonomy=autonomy, subagent_id="unknown-admin")
-    decision = resolve_exec_plan(replace(_input("ro"), request=request))
-    assert decision.allowed and decision.plan is not None
-    assert decision.plan.effective_profile == "ro"
+    d = resolve_exec_plan(replace(_input("ro"), request=ExecRequest("ro", autonomy=autonomy, subagent_id="unknown-admin")))
+    assert (d.reject is not None and (d.reject.http_status, d.reject.code) == (403, "exec_profile_forbidden")) if autonomy == "high" else (d.allowed and d.plan is not None and d.plan.effective_profile == "ro")
 
 
 @pytest.mark.parametrize("profile", ("ro", "coder", "direct-full"))

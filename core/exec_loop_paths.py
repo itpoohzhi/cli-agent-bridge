@@ -35,9 +35,14 @@ def read_regular_file(path: Path) -> bytes:
 
 
 def atomic_write_text(target: Path, content: str) -> None:
-    """Заменить файл атомарно с сохранением прав доступа и очисткой временного файла."""
+    """Заменить файл атомарно с сохранением прав, без перезаписи симлинков и hardlink-инодов."""
     try:
-        mode = stat.S_IMODE(os.lstat(target).st_mode)
+        info = os.lstat(target)
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError("path_outside_cwd")
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            raise ValueError("hardlink_target_forbidden")
+        mode = stat.S_IMODE(info.st_mode)
     except FileNotFoundError:
         mode = 0o644
     target.parent.mkdir(parents=True, exist_ok=True)

@@ -18,6 +18,13 @@ from core.zero_canon_fs import read_gigarc_bool, resolve_hub_dynamic_config
 
 FLAG_EXEC_SERVER_LOOP: Final[str] = "BRIDGE_EXEC_SERVER_LOOP_ENABLED"
 FLAG_EXEC_CODER_UNRESTRICTED: Final[str] = "BRIDGE_EXEC_CODER_UNRESTRICTED_ENABLED"
+FLAG_EXEC_CLI_SERVER_LOOP: Final[str] = "BRIDGE_EXEC_CLI_SERVER_LOOP_ENABLED"
+KEY_EXEC_CLI_TRANSPORTS: Final[str] = "exec_profile_cli_transports"
+_ALLOWED_CLI_TRANSPORTS: Final[frozenset[str]] = frozenset(
+    {"agy-stream-json", "msp-v1", "opencode-acp", "qoder-acp"}
+)
+_DEFAULT_CLI_CODER_MAX_SLOTS: Final[int] = 20
+_DEFAULT_CLI_RSS_WATERMARK_BYTES: Final[int] = 512 * 1024 * 1024
 
 DEFAULT_SENSITIVE_ROOTS: Final = (
     "~/.dsh", "~/.ssh", "~/.gnupg", "~/.claude", "~/.codex", "~/.config/cli-agent-bridge",
@@ -30,14 +37,65 @@ _LIMITS: Final = (
 
 def is_server_loop_enabled(environ: Mapping[str, str] | None = None) -> bool:
     env = os.environ if environ is None else environ
-    return read_gigarc_bool(FLAG_EXEC_SERVER_LOOP, resolve_hub_dynamic_config(env),
-                            environ=env, default=False)
-
+    return read_gigarc_bool(FLAG_EXEC_SERVER_LOOP, resolve_hub_dynamic_config(env), environ=env, default=False)
 
 def is_coder_unrestricted_enabled(environ: Mapping[str, str] | None = None) -> bool:
     env = os.environ if environ is None else environ
-    return read_gigarc_bool(FLAG_EXEC_CODER_UNRESTRICTED, resolve_hub_dynamic_config(env),
-                            environ=env, default=False)
+    return read_gigarc_bool(FLAG_EXEC_CODER_UNRESTRICTED, resolve_hub_dynamic_config(env), environ=env, default=False)
+
+def is_cli_server_loop_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """Читает флаг допуска CLI server-loop (по умолчанию выключен, fail-closed)."""
+    env = os.environ if environ is None else environ
+    return read_gigarc_bool(FLAG_EXEC_CLI_SERVER_LOOP, resolve_hub_dynamic_config(env), environ=env, default=False)
+
+
+def _cli_transports(value: object) -> tuple[str, ...]:
+    """Валидирует список допущенных CLI-транспортов; неизвестные отклоняет."""
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise ValueError("invalid_cli_transports")
+    result: list[str] = []
+    for item in cast(list[object], value):
+        if not isinstance(item, str) or item not in _ALLOWED_CLI_TRANSPORTS:
+            raise ValueError("invalid_cli_transports")
+        if item not in result:
+            result.append(item)
+    return tuple(result)
+
+
+def read_cli_server_loop_transports(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Читает пересечение белых списков dynamic_config и env (fail-closed)."""
+    env = os.environ if environ is None else environ
+    raw_env = env.get("BRIDGE_EXEC_CLI_TRANSPORTS")
+    try:
+        path = resolve_hub_dynamic_config(env)
+        data = cast(object, json.loads(path.read_text(encoding="utf-8"))) if path.is_file() else {}
+        file_list = _cli_transports(cast(Mapping[str, object], data).get(KEY_EXEC_CLI_TRANSPORTS)) if isinstance(data, dict) else ()
+        if raw_env is None:
+            return file_list
+        env_list = _cli_transports([p.strip() for p in raw_env.split(",") if p.strip()])
+        return tuple(t for t in file_list if t in env_list)
+    except (OSError, ValueError, TypeError):
+        return ()
+
+
+def resolve_effective_cli_server_loop(
+    snap: ExecConfigSnapshot | None, environ: Mapping[str, str] | None = None,
+) -> tuple[bool, tuple[str, ...]]:
+    """Fail-closed AND-композиция: выключение в любом источнике закрывает CLI server-loop."""
+    if snap is None or not snap.enabled or not snap.valid or not snap.cli_server_loop_enabled or not is_cli_server_loop_enabled(environ):
+        return False, ()
+    dyn = read_cli_server_loop_transports(environ)
+    allowed = tuple(t for t in snap.cli_server_loop_transports if t in dyn)
+    return (True, allowed) if allowed else (False, ())
+
+
+def _positive_int(config: Mapping[str, object], key: str, default: int) -> int:
+    raw = config.get(key, default)
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        raise ValueError(f"invalid_{key}")
+    return raw
 
 
 def hash_bearer_key(token: str) -> str:
@@ -215,11 +273,21 @@ class ExecProfileConfigStore:
         cwd = config.get("default_cwd")
         if cwd is not None:
             cwd = _paths([cwd], nonempty=True)[0]
+        cli_on_raw = config.get("cli_server_loop_enabled", False)
+        if not isinstance(cli_on_raw, bool):
+            raise ValueError("invalid_cli_server_loop_enabled")
+        cli_transports = _cli_transports(config.get(KEY_EXEC_CLI_TRANSPORTS, []))
+        cli_max_slots = _positive_int(config, "cli_coder_max_slots", _DEFAULT_CLI_CODER_MAX_SLOTS)
+        cli_rss = _positive_int(config, "cli_rss_watermark_bytes", _DEFAULT_CLI_RSS_WATERMARK_BYTES)
         return ExecConfigSnapshot(
             enabled=True, valid=True, generation=self._generation + 1, content_sha256=digest,
             grants=_grants(config.get("grants"), int(limits[1])), sensitive_roots=roots,
             default_cwd=cwd, max_active_leases=int(limits[2]), max_cwd_waiters=int(limits[3]),
             cwd_wait_timeout_s=float(limits[4]), safety_cap_s=float(limits[5]),
+            cli_server_loop_enabled=cli_on_raw,
+            cli_server_loop_transports=cli_transports,
+            cli_coder_max_slots=cli_max_slots,
+            cli_rss_watermark_bytes=cli_rss,
         )
 
     def lookup_grant(self, snapshot: ExecConfigSnapshot,
