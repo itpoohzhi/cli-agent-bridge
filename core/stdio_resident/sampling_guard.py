@@ -153,17 +153,36 @@ def should_emit_codex_cancel(
     return not strict_epoch or interrupt_request_id is None
 
 
+def _is_commentary_agent_message_completion(
+    method: str,
+    params: Mapping[str, object] | None,
+) -> bool:
+    if method != "item/completed" or not isinstance(params, Mapping):
+        return False
+    item = params.get("item")
+    if not isinstance(item, Mapping):
+        return False
+    item_map = cast(Mapping[str, object], item)
+    return (
+        item_map.get("type") == "agentMessage"
+        and item_map.get("phase") == "commentary"
+    )
+
+
 def is_pass_boundary_event(
     method: str,
     *,
     saw_delta_in_turn: bool,
     suppress_tools: bool,
+    params: Mapping[str, object] | None = None,
 ) -> bool:
     """Return True when an activity frame marks a potential suppressed inter-pass boundary."""
+    if not (suppress_tools and saw_delta_in_turn):
+        return False
+    norm_method = method.strip()
     return (
-        suppress_tools
-        and saw_delta_in_turn
-        and method.strip() in _PASS_BOUNDARY_METHODS
+        norm_method in _PASS_BOUNDARY_METHODS
+        or _is_commentary_agent_message_completion(norm_method, params)
     )
 
 
