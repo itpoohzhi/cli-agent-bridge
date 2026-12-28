@@ -11,8 +11,12 @@ from core.zc_tools_request_policy import ToolsFacts
 
 ALLOWED_EXEC_PROFILES: Final[frozenset[str]] = frozenset({"ro", "coder", "direct-full"})
 type ExecMode = Literal["legacy", "client", "server", "toolless"]
+type ExecutionOwner = Literal["SERVER_LOOP", "EXISTING_NATIVE", "LEGACY"]
 EXEC_MODES: Final[frozenset[ExecMode]] = frozenset(
     {"legacy", "client", "server", "toolless"}
+)
+EXECUTION_OWNERS: Final[frozenset[ExecutionOwner]] = frozenset(
+    {"SERVER_LOOP", "EXISTING_NATIVE", "LEGACY"}
 )
 ERR_INVALID_EXEC_PROFILE: Final = "invalid_exec_profile"
 ERR_EXEC_PROFILE_FORBIDDEN: Final = "exec_profile_forbidden"
@@ -62,6 +66,10 @@ class ExecConfigSnapshot:
     max_cwd_waiters: int = 40
     cwd_wait_timeout_s: float = 30.0
     safety_cap_s: float = 3600.0
+    cli_server_loop_enabled: bool = False
+    cli_server_loop_transports: tuple[str, ...] = ()
+    cli_coder_max_slots: int = 20
+    cli_rss_watermark_bytes: int = 512 * 1024 * 1024
 
     def __post_init__(self) -> None:
         """Копия исключает изменение снимка через исходный mapping."""
@@ -117,6 +125,8 @@ class ExecPlan:
     requires_cwd_lock: bool = False
     strip_keys: tuple[str, ...] = ()
     strip_extra_body_keys: tuple[str, ...] = ()
+    execution_owner: ExecutionOwner = "LEGACY"
+    exec_protocol: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

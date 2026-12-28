@@ -7,7 +7,7 @@ from dataclasses import replace
 from types import MappingProxyType
 from typing import Final
 
-from core.exec_profile_types import ALLOWED_EXEC_PROFILES, BackendExecCapabilities
+from core.exec_profile_types import ALLOWED_EXEC_PROFILES, BackendExecCapabilities, ExecutionOwner
 
 
 def _native(protocol: str, fingerprint: str) -> BackendExecCapabilities:
@@ -54,10 +54,22 @@ _CLI_PROTOCOLS: Final[tuple[str, ...]] = (
     "codex-legacy",
     "claude-p-bridge-http",
     "agy",
+    "agy-stream-json",
     "muse",
+    "msp-v1",
     "qoder-acp",
     "opencode",
+    "opencode-acp",
 )
+_CLI_SERVER_LOOP_PROTOCOLS: Final[frozenset[str]] = frozenset(
+    {
+        "agy-stream-json",
+        "msp-v1",
+        "opencode-acp",
+        "qoder-acp",
+    }
+)
+_CLI_SERVER_LOOP_KINDS: Final[frozenset[str]] = frozenset({"agy", "stdio_resident"})
 _HTTP_PROTOCOLS: Final[tuple[str, ...]] = (
     "http_upstream",
     "openai_compat",
@@ -73,6 +85,8 @@ _HTTP_PROTOCOLS: Final[tuple[str, ...]] = (
 )
 _UNSUPPORTED: Final[tuple[BackendExecCapabilities, ...]] = (
     *(_unsupported("stdio_resident", protocol) for protocol in _CLI_PROTOCOLS),
+    _unsupported("agy", "agy-stream-json"),
+    _unsupported("agy", ""),
     *(_unsupported("http_upstream", protocol) for protocol in _HTTP_PROTOCOLS),
     *(_unsupported("openai_compat", protocol) for protocol in _HTTP_PROTOCOLS),
 )
@@ -96,6 +110,8 @@ def resolve_route_capabilities(
     *,
     stdio_v2_enabled: bool = True,
     server_loop_enabled: bool = False,
+    cli_server_loop_enabled: bool = False,
+    cli_server_loop_transports: frozenset[str] | tuple[str, ...] = (),
 ) -> BackendExecCapabilities | None:
     """Принимает фактический adapter kind окончательного маршрута."""
     caps = lookup_backend_capabilities(route_kind, protocol)
@@ -109,7 +125,26 @@ def resolve_route_capabilities(
         )
     if server_loop_enabled and route_kind in ("http_upstream", "openai_compat") and protocol in _HTTP_PROTOCOLS:
         return _server_loop_caps(route_kind, protocol)
+    # Декларативный допуск CLI server-loop (по умолчанию выключен, fail-closed).
+    if (
+        cli_server_loop_enabled
+        and route_kind in _CLI_SERVER_LOOP_KINDS
+        and protocol in _CLI_SERVER_LOOP_PROTOCOLS
+        and protocol in cli_server_loop_transports
+    ):
+        return _server_loop_caps(route_kind, protocol)
     return caps
+
+
+def resolve_execution_owner(caps: BackendExecCapabilities | None) -> ExecutionOwner:
+    """Определяет единственного владельца исполнения по вычисленным возможностям."""
+    if caps is None:
+        return "LEGACY"
+    if caps.translator_id == "exec-server-loop":
+        return "SERVER_LOOP"
+    if caps.supports_server_native:
+        return "EXISTING_NATIVE"
+    return "LEGACY"
 
 
 def list_registered_translators() -> frozenset[str]:
