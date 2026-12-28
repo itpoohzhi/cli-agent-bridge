@@ -1,8 +1,8 @@
 """Подготовка кадров и обработка одного хода резидентной сессии AGY."""
 from __future__ import annotations
 
+import logging
 import math
-import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from threading import Lock
@@ -10,7 +10,6 @@ from typing import SupportsFloat, SupportsIndex
 
 from adapters.agy_live_bridge import build_agy_live_bridge
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver, _INTERNAL_CTX_KEYS
-from adapters.stdio_drivers.agy_frame_policy import measure_user_frame
 from adapters.stdio_drivers.agy_pool_delivery import ChunkDeliveryContext, ChunkDeliveryOutcome, build_canonical_or_legacy_result, deliver_chunked_turn
 from adapters.stdio_drivers.agy_pool_reasoning import PoolReasoningLane
 from adapters.stdio_drivers.agy_pool_usage import PoolTurnUsageTracker
@@ -21,12 +20,13 @@ from core.agy_resume_plan import TurnShape, build_echo, make_checkpoint, select_
 from core.agy_resident_home import PoolPolicy
 from core.agy_turn_policy import AgyTurnPolicy
 from core.backend_adapter import StreamSink, TurnContext, TurnResult
-from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES
-from core.resident_identity import ResidentRequestError
 from core.stdio_resident.disconnect_guard import is_client_disconnected_error
 from core.stdio_resident.protocol_driver import DecodedChunk
+from core.stdio_resident.resident_turn_metrics import ResidentTurnTimer, format_timing_log_line
 from core.stdio_resident.runtime_types import ResidentStreamError
 from core.stdio_resident.terminal_reconcile import TerminalTextReconciler
+
+_LOG = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class PoolFrame:
@@ -82,20 +82,11 @@ def turn_fingerprint(ctx: TurnContext) -> str:
     tools = (ctx.tool_schemas, getattr(ctx, "tool_choice", None))
     return shape_fingerprint(TurnShape(ctx.target_model or ctx.model, ctx.effort, ctx.cwd, ctx.emulate_tools, tools))
 
-class AgyFrameRules:
-    """Ограничения и правила измерения кадров драйвера AGY."""
-    hard_limit = HARD_FRAME_CLAMP_BYTES
-    driver_type = AgyStreamJsonDriver
-    request_error = ResidentRequestError
-    reported_size = re.compile(r"\((\d+) B\)")
-    measure = staticmethod(measure_user_frame)
+def _encode_measured(prompt: str, driver: AgyStreamJsonDriver, policy: PoolPolicy, *, admission_enabled: bool = False) -> tuple[bytes, int | None, str]:
+    return encode_measured_frame(prompt, driver, policy, _INTERNAL_CTX_KEYS, admission_enabled=admission_enabled)
 
-
-def _encode_measured(prompt: str, driver: AgyStreamJsonDriver, policy: PoolPolicy) -> tuple[bytes, int | None, str]:
-    return encode_measured_frame(prompt, driver, policy, _INTERNAL_CTX_KEYS)
-
-def cold_frame(ctx: TurnContext, driver: AgyStreamJsonDriver, policy: PoolPolicy) -> PoolFrame:
-    frame, size, reason = _encode_measured(ctx.prompt, driver, policy)
+def cold_frame(ctx: TurnContext, driver: AgyStreamJsonDriver, policy: PoolPolicy, *, admission_enabled: bool = False) -> PoolFrame:
+    frame, size, reason = _encode_measured(ctx.prompt, driver, policy, admission_enabled=admission_enabled)
     return PoolFrame(reason, frame, 0, size)
 
 def warm_frame(
@@ -127,6 +118,7 @@ class PoolTurnStream:
         self._ctx, self._writer, self._emit_lock, self._owns_slot = ctx, writer, emit_lock, owns_slot
         self._reasoning_lane, self._turn_policy = reasoning_lane, turn_policy
         self._usage_tracker = PoolTurnUsageTracker() if turn_policy is not None and turn_policy.pool_canonical_usage_enabled else None
+        self._timer = ResidentTurnTimer() if (turn_policy is not None and turn_policy.accel.timing_enabled) else None
         self._content_barrier, self._finished = False, False
         self._final_result: TurnResult | None = None
         self._close_lock = Lock()
@@ -249,7 +241,7 @@ class PoolTurnStream:
         if (err := read_resident_turn_stream(
             driver, transport, frame, idle_s, owns_slot=self._owns_slot, is_cancelled=self._cancelled,
             consume_line=self._consume_line, register_pgid=self._ctx.register_pgid,
-            pre_write_check=check, on_activity=self._ctx.on_activity)) is not None:
+            pre_write_check=check, on_activity=self._ctx.on_activity, timer=self._timer)) is not None:
             self._acc.err = err
 
     def fail(self, reason: str) -> TurnResult:
@@ -276,6 +268,15 @@ class PoolTurnStream:
             return self.fail("aborted_or_evicted")
         if self._cancelled():
             return self.fail("cancelled")
+        req_id = str(getattr(self._ctx, "rid", "") or getattr(self._ctx, "req_id", ""))
+        if self._timer is not None:
+            self._timer.mark("turn_done")
+            cur = self._usage_tracker.current if self._usage_tracker is not None else None
+            if tline := format_timing_log_line(self._timer.finalize(), req_id=req_id, model=str(self._ctx.target_model or self._ctx.model), cache_read_tokens=cur.cache_read_tokens if cur is not None else None, enabled=True):
+                _LOG.info("%s", tline)
+        if self._usage_tracker is not None and self._turn_policy is not None and self._turn_policy.accel.timing_enabled:
+            if uline := self._usage_tracker.format_usage_log_line(req_id=req_id):
+                _LOG.info("%s", uline)
         return build_canonical_or_legacy_result(
             self._usage_tracker, acc, self._bridge, is_client_gone_err=is_client_disconnected_error,
         )
