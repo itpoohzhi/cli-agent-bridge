@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -252,3 +253,148 @@ def test_core_error_runs_fallback_only_with_run(
     assert run["selected_targets"] == ["env-tests"]
     assert calls == [([sys.executable, "-m", "pytest", "-q", "env-tests"], repo)]
     assert rc == run["pytest_rc"] == 7
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"status": "SKIPPED_NO_PYTHON", "fallback_recommended": False},
+        {"status": "SKIPPED_NO_PYTHON", "fallback_recommended": False, "changed_files": None},
+        {"status": "SKIPPED_NO_PYTHON", "fallback_recommended": False, "changed_files": "README.md"},
+    ],
+)
+def test_invalid_skipped_report_errors_or_falls_back(
+    repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, object],
+) -> None:
+    import run_affected_tests
+
+    def bad_core(_argv: list[str]) -> int:
+        print(json.dumps(payload))
+        return 0
+
+    monkeypatch.setattr(run_affected_tests.core_cli, "main", bad_core)
+    monkeypatch.setenv(FALLBACK_ENV, "env-tests")
+    calls = _record_pytest(monkeypatch)
+    rc, dry, _ = _invoke(repo, capsys, "--paths", SAMPLE)
+    assert rc == 2
+    assert dry["status"] == "ERROR"
+    assert dry["fallback_reasons"] == ["invalid_core_report"]
+    assert dry["selected_targets"] == []
+    assert dry["executed"] is False
+    assert calls == []
+    rc, run, _ = _invoke(repo, capsys, "--paths", SAMPLE, "--run")
+    assert run["status"] == "ERROR"
+    assert run["used_fallback"] is True
+    assert run["selected_targets"] == ["env-tests"]
+    assert calls == [([sys.executable, "-m", "pytest", "-q", "env-tests"], repo)]
+    assert rc == run["pytest_rc"] == 7
+
+
+def test_explicit_empty_changed_files_skips_pytest(
+    repo: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import run_affected_tests
+
+    def empty_core(_argv: list[str]) -> int:
+        print(json.dumps({
+            "status": "SKIPPED_NO_PYTHON",
+            "fallback_recommended": False,
+            "changed_files": [],
+        }))
+        return 0
+
+    monkeypatch.setattr(run_affected_tests.core_cli, "main", empty_core)
+    calls = _record_pytest(monkeypatch)
+    report = _report(repo, capsys, "--paths", SAMPLE, "--run")
+    assert report["status"] == "SKIPPED_NO_PYTHON"
+    assert report["changed_files"] == []
+    assert report["used_fallback"] is False
+    assert report["selected_targets"] == []
+    assert report["executed"] is False
+    assert report["pytest_rc"] is None
+    assert calls == []
+
+
+@pytest.mark.parametrize("target", ["@args.txt", " @args.txt", "-k"])
+def test_rejects_at_and_option_fallback_target(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, target: str,
+) -> None:
+    import run_affected_tests
+
+    calls = _record_pytest(monkeypatch)
+    prefix = ["--repo", str(repo), "--paths", SAMPLE, "--run"]
+    assert run_affected_tests.main([*prefix, f"--fallback-target={target}"]) == 2
+    monkeypatch.setenv(FALLBACK_ENV, target)
+    assert run_affected_tests.main(prefix) == 2
+    assert calls == []
+
+
+def test_rejects_at_target_from_core_and_accepts_node_id(
+    repo: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import run_affected_tests
+
+    def core_with(targets: list[str]) -> Callable[[list[str]], int]:
+        def _fake(_argv: list[str]) -> int:
+            print(json.dumps({
+                "status": "OK",
+                "fallback_recommended": False,
+                "changed_files": [SAMPLE],
+                "affected_tests": targets,
+            }))
+            return 0
+        return _fake
+
+    monkeypatch.setenv(FALLBACK_ENV, "env-tests")
+    calls = _record_pytest(monkeypatch)
+    monkeypatch.setattr(run_affected_tests.core_cli, "main", core_with(["@args.txt"]))
+    rc, dry, _ = _invoke(repo, capsys, "--paths", SAMPLE)
+    assert rc == 2
+    assert dry["status"] == "ERROR"
+    assert dry["selected_targets"] == []
+    assert calls == []
+    rc, run, _ = _invoke(repo, capsys, "--paths", SAMPLE, "--run")
+    assert run["used_fallback"] is True
+    assert run["selected_targets"] == ["env-tests"]
+    assert rc == run["pytest_rc"] == 7
+    node_id = f"{SAMPLE_TEST}::test_value"
+    monkeypatch.setattr(run_affected_tests.core_cli, "main", core_with([SAMPLE_TEST, node_id]))
+    ok = _report(repo, capsys, "--paths", SAMPLE)
+    assert ok["status"] == "OK"
+    assert ok["selected_targets"] == [SAMPLE_TEST, node_id]
+
+
+def test_missing_home_disables_default_cache(
+    repo: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing_home(_cls: type[Path]) -> Path:
+        raise RuntimeError("home unavailable")
+
+    monkeypatch.delenv(CACHE_ENV, raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(missing_home))
+    py_report = _report(repo, capsys, "--paths", SAMPLE)
+    assert py_report["status"] == "OK"
+    assert py_report["cache_status"] == "disabled"
+    assert py_report["cache_dir"] is None
+    assert py_report["selected_targets"] == [SAMPLE_TEST]
+    readme_report = _report(repo, capsys, "--paths", "README.md")
+    assert readme_report["status"] == "SKIPPED_NO_PYTHON"
+    assert readme_report["cache_status"] == "disabled"
+    assert readme_report["cache_dir"] is None
+    assert readme_report["used_fallback"] is True
+    assert readme_report["selected_targets"] == ["tests"]
+
+
+def test_whitespace_cache_override_disables_cache(
+    repo: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(CACHE_ENV, "   ")
+    env_report = _report(repo, capsys, "--paths", SAMPLE)
+    assert env_report["cache_status"] == "disabled"
+    assert env_report["cache_dir"] is None
+    cli_report = _report(repo, capsys, "--paths", SAMPLE, "--cache-dir", "   ")
+    assert cli_report["cache_status"] == "disabled"
+    assert cli_report["cache_dir"] is None

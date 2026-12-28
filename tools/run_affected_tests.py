@@ -10,6 +10,7 @@ import subprocess
 import sys
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, redirect_stdout
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -26,12 +27,28 @@ DEFAULT_LAYER = "L2"
 DEFAULT_FALLBACK_TARGET = "tests"
 TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 SCHEMA_VERSION = "bridge-dep-graph-selector/v1"
+VALID_CORE_STATUSES = frozenset({"OK", "SKIPPED_NO_PYTHON", "FALLBACK_MODE_OFF", "ERROR"})
 
 Report = dict[str, Any]
 
 
+@dataclass(frozen=True)
+class _CoreReport:
+    status: str
+    raw: Report
+    fallback_recommended: bool | None = None
+    fallback_reasons: tuple[str, ...] = ()
+    changed_files: tuple[str, ...] = ()
+    affected_tests: tuple[str, ...] = ()
+    cache_status: str | None = None
+    cache_reason: str | None = None
+
+
 def _is_target(value: object) -> bool:
-    return isinstance(value, str) and bool(value.strip()) and not value.startswith("-")
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    return bool(stripped) and not stripped.startswith(("-", "@"))
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -55,7 +72,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     if args.layer not in ("L1", "L2"):
         parser.error(f"{LAYER_ENV} must be L1 or L2")
     if not _is_target(args.fallback_target):
-        parser.error("--fallback-target must be a nonempty pytest target, not an option")
+        parser.error("--fallback-target must be a nonempty pytest target, not an option or @file")
     return args
 
 
@@ -64,9 +81,14 @@ def _cache_dir(override: str | None) -> str | None:
         return None
     value = override if override is not None else os.getenv(CACHE_DIR_ENV)
     if value is None:
-        return str(Path.home() / DEFAULT_CACHE_RELATIVE)
+        try:
+            home = Path.home()
+        except RuntimeError:
+            return None
+        return str(home / DEFAULT_CACHE_RELATIVE)
     # Do not resolve symlinks: the core must validate the supplied cache path.
-    return str(Path(value).expanduser()) if value else None
+    stripped = value.strip()
+    return str(Path(stripped).expanduser()) if stripped else None
 
 
 def _core_args(args: argparse.Namespace, cache_dir: str | None) -> list[str]:
@@ -98,7 +120,91 @@ def _mode_override(mode: str | None) -> Iterator[None]:
             os.environ[MODE_ENV] = previous
 
 
-def _call_core(argv: list[str], mode: str | None) -> tuple[int, Report, bool]:
+def _invalid_core_report(raw: Report) -> _CoreReport:
+    return _CoreReport(status="ERROR", raw=raw, fallback_reasons=("invalid_core_report",))
+
+
+def _str_tuple(value: object) -> tuple[str, ...] | None:
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return tuple(cast(list[str], value))
+    return None
+
+
+def _optional_str_tuple(raw: Report, key: str) -> tuple[str, ...] | None:
+    return () if key not in raw else _str_tuple(raw[key])
+
+
+def _optional_str(raw: Report, key: str) -> tuple[bool, str | None]:
+    value: object = raw.get(key)
+    if value is None or isinstance(value, str):
+        return True, value
+    return False, None
+
+
+def _affected_targets(value: object) -> tuple[str, ...] | None:
+    items = _str_tuple(value)
+    if items is None or not all(_is_target(item) for item in items):
+        return None
+    return items
+
+
+def _parse_targets(raw: Report, status: str, recommended: bool | None) -> tuple[str, ...] | None:
+    if status == "OK" and recommended is False:
+        return _affected_targets(raw.get("affected_tests"))
+    return _optional_str_tuple(raw, "affected_tests")
+
+
+def _parse_cache_fields(raw: Report) -> tuple[str | None, str | None] | None:
+    status_ok, cache_status = _optional_str(raw, "cache_status")
+    reason_ok, cache_reason = _optional_str(raw, "cache_reason")
+    if not status_ok or not reason_ok:
+        return None
+    return cache_status, cache_reason
+
+
+def _parse_status_fields(raw: Report, status: str) -> tuple[bool | None, tuple[str, ...]] | None:
+    recommended: object = raw.get("fallback_recommended")
+    if status in ("OK", "SKIPPED_NO_PYTHON"):
+        if not isinstance(recommended, bool):
+            return None
+        changed = _str_tuple(raw.get("changed_files"))
+        return None if changed is None else (recommended, changed)
+    if recommended is not None and not isinstance(recommended, bool):
+        return None
+    changed = _optional_str_tuple(raw, "changed_files")
+    return None if changed is None else (recommended, changed)
+
+
+def _parse_core_report(decoded: object) -> _CoreReport:
+    if not isinstance(decoded, dict):
+        return _invalid_core_report({})
+    raw = cast(Report, decoded)
+    status: object = raw.get("status")
+    if not isinstance(status, str) or status not in VALID_CORE_STATUSES:
+        return _invalid_core_report(raw)
+    status_fields = _parse_status_fields(raw, status)
+    reasons = _optional_str_tuple(raw, "fallback_reasons")
+    cache_fields = _parse_cache_fields(raw)
+    if status_fields is None or reasons is None or cache_fields is None:
+        return _invalid_core_report(raw)
+    recommended, changed = status_fields
+    targets = _parse_targets(raw, status, recommended)
+    if targets is None:
+        return _invalid_core_report(raw)
+    cache_status, cache_reason = cache_fields
+    return _CoreReport(
+        status=status,
+        raw=raw,
+        fallback_recommended=recommended,
+        fallback_reasons=reasons,
+        changed_files=changed,
+        affected_tests=targets,
+        cache_status=cache_status,
+        cache_reason=cache_reason,
+    )
+
+
+def _call_core(argv: list[str], mode: str | None) -> tuple[int, _CoreReport, bool]:
     output = io.StringIO()
     rc = 2
     parser_exit = False
@@ -116,40 +222,30 @@ def _call_core(argv: list[str], mode: str | None) -> tuple[int, Report, bool]:
     except ValueError:
         decoded = None
     if isinstance(decoded, dict):
-        return rc, cast(Report, decoded), False
-    return 2, {}, parser_exit
+        return rc, _parse_core_report(decoded), False
+    return 2, _invalid_core_report({}), parser_exit
 
 
-def _affected_targets(value: object) -> list[str] | None:
-    if isinstance(value, list) and all(_is_target(item) for item in value):
-        return cast(list[str], value)
-    return None
-
-
-def _selection(core: Report, rc: int, run: bool) -> tuple[str, bool, list[str]]:
-    status = str(core.get("status"))
-    if status == "FALLBACK_MODE_OFF":
-        return status, True, []
-    if rc != 0 or status not in ("OK", "SKIPPED_NO_PYTHON"):
+def _selection(core: _CoreReport, rc: int, run: bool) -> tuple[str, bool, list[str]]:
+    if core.status == "FALLBACK_MODE_OFF":
+        return core.status, True, []
+    if rc != 0 or core.status not in ("OK", "SKIPPED_NO_PYTHON") or core.fallback_recommended is None:
         return "ERROR", run, []
-    recommended = core.get("fallback_recommended")
-    if not isinstance(recommended, bool):
-        return "ERROR", run, []
-    if recommended:
-        return status, True, []
-    if status == "SKIPPED_NO_PYTHON":
-        return status, bool(core.get("changed_files")), []
-    targets = _affected_targets(core.get("affected_tests"))
-    if targets is None:
-        return "ERROR", run, []
-    return status, False, targets
+    if core.fallback_recommended:
+        return core.status, True, []
+    if core.status == "SKIPPED_NO_PYTHON":
+        return core.status, bool(core.changed_files), []
+    return core.status, False, list(core.affected_tests)
 
 
-def _bridge_report(args: argparse.Namespace, cache_dir: str | None, rc: int, core: Report) -> Report:
+def _bridge_report(args: argparse.Namespace, cache_dir: str | None, rc: int, core: _CoreReport) -> Report:
     status, used_fallback, targets = _selection(core, rc, args.run)
-    reasons = core.get("fallback_reasons") or []
+    reasons = list(core.fallback_reasons)
     if status == "ERROR" and not reasons:
         reasons = ["core_error"]
+    cache_status = core.cache_status
+    if cache_status is None and cache_dir is None:
+        cache_status = "disabled"
     return {
         "schema_version": SCHEMA_VERSION,
         "status": status,
@@ -157,13 +253,13 @@ def _bridge_report(args: argparse.Namespace, cache_dir: str | None, rc: int, cor
         "used_fallback": used_fallback,
         "fallback_recommended": used_fallback or status == "ERROR",
         "fallback_reasons": reasons,
-        "cache_status": core.get("cache_status", "disabled" if cache_dir is None else None),
-        "cache_reason": core.get("cache_reason"),
+        "cache_status": cache_status,
+        "cache_reason": core.cache_reason,
         "cache_dir": cache_dir,
         "layer": args.layer,
-        "changed_files": core.get("changed_files", []),
-        "affected_tests": core.get("affected_tests", []),
-        "core_report": core,
+        "changed_files": list(core.changed_files),
+        "affected_tests": list(core.affected_tests),
+        "core_report": core.raw,
         "executed": False,
         "pytest_rc": None,
     }
