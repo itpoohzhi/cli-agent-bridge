@@ -178,13 +178,16 @@ def test_role_and_high_autonomy_cannot_create_grant(
 @pytest.mark.parametrize(
     "profile,autonomy,role,expected",
     [("ro", "high", "worker-1", "FORBIDDEN"), ("coder", "off", "worker-1", "ro"),
-     ("coder", "high", "reviewer-1", "FORBIDDEN"), ("coder", "high", "judge-1", "FORBIDDEN")],
+     ("coder", "high", "reviewer-1", "FORBIDDEN"), ("coder", "high", "judge-1", "FORBIDDEN"),
+     ("coder", "medium", "answer-review-1", "ro"), ("coder", "medium", "panel-judge-k1", "ro"),
+     ("coder", "medium", "brief-review-1", "ro")],
 )
 def test_request_facts_only_narrow_profile(profile: str, autonomy: str, role: str, expected: str) -> None:
     req = build_exec_request({"X-Exec-Profile": profile, "X-Subagent-Id": role}, {"autonomy": autonomy}, review_profile_zc=False)
     decision = resolve_exec_plan(replace(_policy("/project"), request=req))
     if expected == "FORBIDDEN":
-        assert decision.reject is not None and decision.reject.http_status == HTTPStatus.FORBIDDEN
+        assert decision.plan is None and decision.reject is not None
+        assert (decision.reject.http_status, decision.reject.code) == (HTTPStatus.FORBIDDEN, "exec_profile_forbidden")
         return
     assert decision.reject is None and decision.plan is not None
     assert decision.plan.requested_profile == profile and decision.plan.effective_profile == expected

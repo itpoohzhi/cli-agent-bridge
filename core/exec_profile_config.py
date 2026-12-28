@@ -65,15 +65,17 @@ def _cli_transports(value: object) -> tuple[str, ...]:
 
 
 def read_cli_server_loop_transports(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
-    """Читает белый список CLI-транспортов из dynamic_config или env (fail-closed)."""
+    """Читает пересечение белых списков dynamic_config и env (fail-closed)."""
     env = os.environ if environ is None else environ
     raw_env = env.get("BRIDGE_EXEC_CLI_TRANSPORTS")
     try:
-        if raw_env is not None:
-            return _cli_transports([p.strip() for p in raw_env.split(",") if p.strip()])
         path = resolve_hub_dynamic_config(env)
         data = cast(object, json.loads(path.read_text(encoding="utf-8"))) if path.is_file() else {}
-        return _cli_transports(cast(Mapping[str, object], data).get(KEY_EXEC_CLI_TRANSPORTS)) if isinstance(data, dict) else ()
+        file_list = _cli_transports(cast(Mapping[str, object], data).get(KEY_EXEC_CLI_TRANSPORTS)) if isinstance(data, dict) else ()
+        if raw_env is None:
+            return file_list
+        env_list = _cli_transports([p.strip() for p in raw_env.split(",") if p.strip()])
+        return tuple(t for t in file_list if t in env_list)
     except (OSError, ValueError, TypeError):
         return ()
 
