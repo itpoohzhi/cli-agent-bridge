@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from collections.abc import Callable, Mapping
 from threading import Event, Lock, current_thread
@@ -152,10 +153,16 @@ def build_agy_live_bridge(
     if turn_policy is not None and turn_policy.diagnostics_enabled:
         _ = _log_effective_policy(turn_policy, "snapshot", flags, req_id=req_id)
     if flags is not None:
+        post_call_policy = agy_post_call_policy(flags)
+        if turn_policy is not None:
+            post_call_policy = dataclasses.replace(
+                post_call_policy,
+                envelope_reconstruct_enabled=turn_policy.envelope_reconstruct_enabled,
+            )
         return LiveToolStreamBridge.from_policy(
             emulate_tools=emulate_tools,
             sse_writer=sse_writer,
-            post_call_policy=agy_post_call_policy(flags),
+            post_call_policy=post_call_policy,
             tool_schemas=tool_schemas,
             tool_choice=tool_choice,
         )

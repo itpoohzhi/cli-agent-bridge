@@ -353,13 +353,14 @@ def _split_tool_call_inner(inner: str) -> list[str]:
 def _parse_tool_call_blocks(
     inner: str, tool_schemas: dict[str, Any] | None = None, *, json_repair_enabled: bool = False,
     envelope_hoist_enabled: bool = False, envelope_conflict_guard_enabled: bool = True,
-    v2_enabled: bool | None = None,
+    v2_enabled: bool | None = None, envelope_reconstruct_enabled: bool = False,
 ) -> list[dict] | None:
     """Содержимое блока -> список вызовов; None, если блок (или любой его член) невалиден."""
     v2_handled, v2_blocks = _avw.parse_tool_blocks_if_v2(inner, open_tag=TOOL_CALL_OPEN, v2_enabled=v2_enabled)
     if v2_handled:
         return v2_blocks
-    single = _parse_tool_call_block(inner, tool_schemas, json_repair_enabled=json_repair_enabled, envelope_hoist_enabled=envelope_hoist_enabled, envelope_conflict_guard_enabled=envelope_conflict_guard_enabled, v2_enabled=False)
+    single = _parse_tool_call_block(inner, tool_schemas, json_repair_enabled=json_repair_enabled, envelope_hoist_enabled=envelope_hoist_enabled,
+                                   envelope_conflict_guard_enabled=envelope_conflict_guard_enabled, envelope_reconstruct_enabled=envelope_reconstruct_enabled, v2_enabled=False)
     if single is not None:
         return [single]
     if TOOL_CALL_OPEN not in inner:
@@ -369,7 +370,8 @@ def _parse_tool_call_blocks(
         return None
     calls: list[dict] = []
     for segment in segments:
-        call = _parse_tool_call_block(segment, tool_schemas, json_repair_enabled=json_repair_enabled, envelope_hoist_enabled=envelope_hoist_enabled, envelope_conflict_guard_enabled=envelope_conflict_guard_enabled, v2_enabled=False)
+        call = _parse_tool_call_block(segment, tool_schemas, json_repair_enabled=json_repair_enabled, envelope_hoist_enabled=envelope_hoist_enabled,
+                                     envelope_conflict_guard_enabled=envelope_conflict_guard_enabled, envelope_reconstruct_enabled=envelope_reconstruct_enabled, v2_enabled=False)
         if call is None:
             return None
         calls.append(call)
@@ -915,6 +917,7 @@ class ToolCallParser:
     _REPAIR_UNSET = object()
     _last_repair_used: Any = _REPAIR_UNSET
     _envelope_hoist_enabled: bool = False
+    _envelope_reconstruct_enabled: bool = False
     _envelope_conflict_guard_enabled: bool = True
     _suppressed: bool = False
     _scanner: _tjr.ActiveBlockScanner | None = None
@@ -1052,8 +1055,7 @@ class ToolCallParser:
 
     def _odd_parse_fn(self, open_tag: str, close_tag: str) -> Callable[[str], object | None]:
         span_re = _tbp.odd_span_regex(open_tag, close_tag)
-        base_fn = (lambda s: _parse_tool_call_blocks(s, self._tool_schemas, json_repair_enabled=True, envelope_hoist_enabled=self._envelope_hoist_enabled, envelope_conflict_guard_enabled=self._envelope_conflict_guard_enabled)) if self._parse_blocks is _parse_tool_call_blocks else self._parse_blocks
-        return lambda s: None if (close_tag in s and span_re.search(s)) else base_fn(s)
+        return lambda s: None if (close_tag in s and span_re.search(s)) else self._parse_active_inner(s, repair=True)
 
     def _recover_odd_active_blocks(self) -> None:
         while self._active is not None and self._json_repair_enabled and self._scanner is not None and not self._suppressed:
@@ -1221,7 +1223,8 @@ class ToolCallParser:
             self._on_tool_call(call)
 
     def _parse_active_inner(self, inner: str, repair: bool, *, v2_enabled: bool | None = None) -> list[dict[str, Any]] | None:
-        return _parse_tool_call_blocks(inner, self._tool_schemas, json_repair_enabled=repair, envelope_hoist_enabled=self._envelope_hoist_enabled, envelope_conflict_guard_enabled=self._envelope_conflict_guard_enabled, v2_enabled=v2_enabled) if self._parse_blocks is _parse_tool_call_blocks else self._parse_blocks(inner)
+        return _parse_tool_call_blocks(inner, self._tool_schemas, json_repair_enabled=repair, envelope_hoist_enabled=self._envelope_hoist_enabled,
+            envelope_conflict_guard_enabled=self._envelope_conflict_guard_enabled, envelope_reconstruct_enabled=self._envelope_reconstruct_enabled, v2_enabled=v2_enabled) if self._parse_blocks is _parse_tool_call_blocks else self._parse_blocks(inner)
     def _resolve_active_calls(self, inner: str, open_tag: str, close_tag: str) -> list[dict[str, Any]] | None:
         if self._parse_blocks is not _parse_tool_call_blocks:
             self._last_repair_used = None
@@ -1608,6 +1611,7 @@ class StreamNormalizer:
             self._parser._diagnostic_redact_margin_chars = policy.diagnostic_redact_margin_chars
             self._parser.configure_json_repair(policy.json_repair_enabled)
             self._parser._envelope_hoist_enabled = policy.envelope_normalization_enabled
+            self._parser._envelope_reconstruct_enabled = policy.envelope_reconstruct_enabled
             self._parser._envelope_conflict_guard_enabled = policy.envelope_conflict_guard_enabled
 
     def configure_reopen_bytes_guard(self, guard: Callable[[int], bool] | None) -> None:

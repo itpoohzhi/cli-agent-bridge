@@ -2,21 +2,38 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from typing import Protocol
 
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
+from adapters.stdio_drivers.agy_pool_reasoning import PoolReasoningLane
 from adapters.stdio_drivers.agy_pool_usage import PoolTurnUsageTracker
 from adapters.stdio_drivers.agy_stream_transport import (
-    NdjsonLineBuffer, StreamAcc, WorkerTransport, error_result,
+    NdjsonLineBuffer, StreamAcc, WorkerTransport, error_result, is_cancelled,
 )
 from core.agy_resident_chunking import (
-    AbortReason, ResidentChunkFsm, ResidentDeliveryPlan, ResidentDeliveryState,
+    AbortReason, ResidentChunkFsm, ResidentDeliveryPlan, ResidentDeliveryState, plan_resident_delivery,
 )
-from core.backend_adapter import TurnResult
+from core.agy_resident_home import PoolPolicy
+from core.agy_turn_policy import AgyTurnPolicy
+from core.backend_adapter import TurnContext, TurnResult
+from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES, resolve_lossless_limits
 from core.lossless_turn_delivery import AckAction, SyntheticAckGate
 from core.stdio_resident.runtime_types import ResidentStreamError
 from core.stdio_resident.tool_turn_outcome import LiveToolStreamBridge
+
+
+def maybe_plan_cold_chunking(
+    ctx: TurnContext, driver: AgyStreamJsonDriver, policy: PoolPolicy, turn_policy: AgyTurnPolicy,
+) -> ResidentDeliveryPlan | None:
+    if not turn_policy.resident_chunking_enabled:
+        return None
+    return plan_resident_delivery(
+        ctx.prompt, driver.encode_turn, limits=resolve_lossless_limits(os.environ),
+        threshold_bytes=min(policy.frame_clamp_bytes, HARD_FRAME_CLAMP_BYTES), tool_emulation=ctx.emulate_tools,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +196,63 @@ def deliver_chunked_turn(ctx: ChunkDeliveryContext) -> ChunkDeliveryOutcome:
         # Не переносим содержимое исключений транспорта или обработчика в отчёт.
         fsm.abort(AbortReason.ACK_ERROR if fsm.gate.pending_acks else AbortReason.FINAL_ERROR)
     return _outcome(fsm)
+
+
+@dataclass(frozen=True, slots=True)
+class PoolReadContext:
+    ctx: TurnContext
+    transport: WorkerTransport
+    epoch: int
+    owns_slot: Callable[[], bool]
+    clock: Callable[[], float]
+    default_idle_s: float
+    pre_write_check: Callable[[], bool] | None
+    print_budget_s: Callable[[TurnContext, float], float]
+
+
+class _PoolTurnReader(Protocol):
+    def read(self, driver: AgyStreamJsonDriver, transport: WorkerTransport, frame: bytes, idle_s: float,
+             *, pre_write_check: Callable[[], bool] | None = None) -> None: ...
+    def read_chunked(self, ctx: ChunkDeliveryContext) -> ChunkDeliveryOutcome: ...
+    def _consume_line(self, driver: AgyStreamJsonDriver, line: str) -> bool: ...
+    def finish(self) -> TurnResult: ...
+    def fail(self, reason: str) -> TurnResult: ...
+
+
+def read_pool_turn(
+    stream: _PoolTurnReader, driver: AgyStreamJsonDriver, payload: bytes | ResidentDeliveryPlan,
+    read: PoolReadContext, lane: PoolReasoningLane | None,
+) -> tuple[TurnResult, bool]:
+    clean_ok = False
+    try:
+        ctx = read.ctx
+        idle_s = max(0.05, float(ctx.idle_timeout_s or read.default_idle_s))
+        if isinstance(payload, bytes):
+            stream.read(driver, read.transport, payload, idle_s, pre_write_check=read.pre_write_check)
+        else:
+            if not read.owns_slot():
+                return stream.fail("aborted_or_evicted"), False
+            if ctx.register_pgid is not None:
+                ctx.register_pgid(read.transport.pgid)
+            if (read.pre_write_check is not None and not read.pre_write_check()) or (
+                lane is not None and not lane.verify_pre_write()
+            ):
+                return stream.fail("late_commit_detected"), False
+            outcome = stream.read_chunked(ChunkDeliveryContext(
+                driver, read.transport, payload, read.epoch, owns_slot=read.owns_slot,
+                cancel_fn=lambda: is_cancelled(ctx), idle_s=idle_s, clock=read.clock,
+                deadline_s=read.clock() + read.print_budget_s(ctx, driver.config.ttl_s),
+                on_final_line=lambda line: stream._consume_line(driver, line), on_activity=ctx.on_activity,
+            ))
+            if outcome.retire_required or not outcome.ok:
+                return stream.fail(outcome.abort_reason or "chunk_delivery_failed"), False
+        result = stream.finish()
+        clean_ok = result.state == "done" and result.rc == 0 and not result.err
+        return result, clean_ok
+    finally:
+        if lane is not None:
+            lane.drain_and_close(allow_final_drain=clean_ok)
+            lane.record_turn_outcome(clean_terminal=clean_ok)
 
 
 def build_canonical_or_legacy_result(
