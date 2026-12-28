@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import dataclasses
 import logging
 import threading
 import time
 from collections.abc import Callable, Mapping
-from typing import TypeVar, cast
+from typing import Any, TypeVar, cast
 
 from adapters.stdio_drivers.agy_admission import (
     AdmissionOutcome,
@@ -17,6 +18,7 @@ from adapters.stdio_drivers.agy_frame_policy import decision_telemetry_fields
 from adapters.stdio_drivers.agy_pool_eligibility import PoolAction
 from adapters.stdio_drivers.agy_pool_session import PoolFrame
 from adapters.stdio_drivers.agy_standby_adapter import (
+    active_agy_standby_count,
     agy_standby_profile,
     claim_agy_standby,
     is_agy_demand_standby_enabled,
@@ -91,6 +93,27 @@ def build_turn_span(
     return span
 
 
+def wrap_ttft_activity(
+    ctx: TurnContext, span: TurnPhaseSpan, clock: Callable[[], float],
+) -> TurnContext:
+    if not span.enabled:
+        return ctx
+    prev_cb = ctx.on_activity
+    lock = threading.Lock()
+    seen = False
+
+    def on_activity(event: Any) -> None:
+        nonlocal seen
+        with lock:
+            if not seen:
+                seen = True
+                span.record_phase("ttft", (clock() - span.started_mono) * 1000.0)
+        if prev_cb is not None:
+            prev_cb(event)
+
+    return dataclasses.replace(ctx, on_activity=on_activity)
+
+
 def _record_cache_read(span: TurnPhaseSpan, usage: object) -> None:
     if not isinstance(usage, Mapping):
         return
@@ -114,6 +137,10 @@ def finish_turn_span(
         _record_cache_read(span, result.usage)
     span.finish(result.state if result is not None else "fallback", reason, clock())
     emit_span_finish(span)
+
+
+def active_standby_count() -> int:
+    return active_agy_standby_count()
 
 
 def extract_standby_profile(
@@ -155,10 +182,10 @@ def evaluate_parse_error_retention(
     parse_err = is_parse_error_payload(
         {"err": result.err, "error_kind": getattr(result, "error_kind", None)}
     )
-    _ = decide_malformed_tool_action(
+    decision = decide_malformed_tool_action(
         EmissionState.NONE if clean_boundary else EmissionState.CONTENT, parse_err,
     )
-    return should_keep_slot_on_parse_error(
+    ret = should_keep_slot_on_parse_error(
         is_alive=is_alive,
         owns_slot=owns_slot,
         lane_poisoned=lane_poisoned,
@@ -166,22 +193,19 @@ def evaluate_parse_error_retention(
         parse_error=parse_err,
         typed_error_enabled=is_typed_tool_error_enabled(env=base_env),
     )
+    if not ret.keep_slot and parse_err:
+        return SlotRetentionVerdict(False, f"{ret.reason}:{decision.action}")
+    return ret
 
 
 def admit_with_policy(
-    pending_table: PendingAdmissionTable,
-    pool_lock: threading.RLock,
-    *,
-    slot_key: str,
-    is_admissible: Callable[[], bool],
+    pending_table: PendingAdmissionTable, pool_lock: threading.RLock, *,
+    slot_key: str, is_admissible: Callable[[], bool],
     live_counts: Callable[[], tuple[int, int, int]],
     policy: PoolPolicy,
-    total_mem_fn: Callable[[], int],
-    free_mem_fn: Callable[[], int],
-    create_fn: Callable[[], _T | None],
-    publish_fn: Callable[[_T], bool],
-    on_discard: Callable[[_T], None],
-    base_env: Mapping[str, str],
+    total_mem_fn: Callable[[], int], free_mem_fn: Callable[[], int],
+    create_fn: Callable[[], _T | None], publish_fn: Callable[[_T], bool],
+    on_discard: Callable[[_T], None], base_env: Mapping[str, str],
     clock: Callable[[], float] = time.monotonic,
     span: TurnPhaseSpan | None = None,
 ) -> _T | None:
@@ -195,16 +219,22 @@ def admit_with_policy(
             span.record_phase("admit_lock_wait", outcome.lock_wait_ms)
             span.record_phase("slot_prep", outcome.slot_prep_ms)
         return outcome.slot
+    wait_start = clock()
     with pool_lock:
-        if not is_admissible():
-            return None
-        resident, standby, reaping = live_counts()
-        live = resident + standby + reaping
-        budget = compute_host_budget(policy, total_mem_fn(), free_mem_fn(), live)
-        if not budget.can_admit:
-            return None
-        slot = create_fn()
-        if slot is not None and not publish_fn(slot):
-            on_discard(slot)
-            return None
-        return slot
+        lock_wait_ms = (clock() - wait_start) * 1000.0
+        slot_prep_ms = 0.0
+        slot: _T | None = None
+        if is_admissible():
+            live = sum(live_counts())
+            if compute_host_budget(policy, total_mem_fn(), free_mem_fn(), live).can_admit:
+                prep_start = clock()
+                slot = create_fn()
+                slot_prep_ms = (clock() - prep_start) * 1000.0
+        published = slot is not None and publish_fn(slot)
+    if span is not None:
+        span.record_phase("admit_lock_wait", lock_wait_ms)
+        span.record_phase("slot_prep", slot_prep_ms)
+    if slot is not None and not published:
+        on_discard(slot)
+        return None
+    return slot

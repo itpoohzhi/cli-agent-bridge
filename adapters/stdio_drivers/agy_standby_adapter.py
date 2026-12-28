@@ -10,9 +10,10 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
-from core.stdio_resident.process_reaper import get_pgid_rss_bytes
 from core.stdio_resident.demand_standby_pool import ClaimedSlot, DemandStandbyPool
+from core.stdio_resident.process_reaper import get_pgid_rss_bytes
 from core.stdio_resident.standby_pool_fsm import ProfileKey, WarmSlotHandle
 
 AGY_DEMAND_STANDBY_ENV = "BRIDGE_AGY_DEMAND_STANDBY_ENABLED"
@@ -70,15 +71,18 @@ class AgyStandbyAdapter:
         self._base_temp_dir = base_temp_dir
 
     def _cleanup_home(self, home_dir: Path) -> None:
-        # Защита от случайного удаления чужих каталогов.
         if not home_dir.name.startswith(_HOME_PREFIX):
             return
-        if self._cleanup_home_fn is not None:
-            with suppress(Exception):
-                self._cleanup_home_fn(home_dir)
-            return
         with suppress(Exception):
-            shutil.rmtree(home_dir, ignore_errors=True)
+            expected_parent = (
+                Path(self._base_temp_dir) if self._base_temp_dir is not None else Path(tempfile.gettempdir())
+            )
+            if home_dir.resolve().parent != expected_parent.resolve():
+                return
+            if self._cleanup_home_fn is not None:
+                self._cleanup_home_fn(home_dir)
+            else:
+                shutil.rmtree(home_dir, ignore_errors=True)
 
     def spawn_warm(self, profile: ProfileKey, *, timeout_s: float = 30.0) -> AgyWarmHandle:
         dir_arg = str(self._base_temp_dir) if self._base_temp_dir is not None else None
@@ -149,6 +153,14 @@ def agy_standby_profile(*, model: str, effort: str, is_zero_canon: bool, env_dig
 _pool_lock = threading.Lock()
 _pool: DemandStandbyPool | None = None
 _atexit_registered = False
+
+
+def active_agy_standby_count() -> int:
+    """Возвращает число слотов без создания singleton-пула."""
+    with _pool_lock:
+        if _pool is None:
+            return 0
+        return int(cast(int, _pool.snapshot().get("slots", 0)))
 
 
 def get_agy_standby_pool() -> DemandStandbyPool:
