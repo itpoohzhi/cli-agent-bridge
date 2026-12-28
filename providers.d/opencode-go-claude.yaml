@@ -23,11 +23,11 @@ transport:
       base_url: http://127.0.0.1:10830/go/v1
       path: /chat/completions
       api_key_ref:
-        file_from_json: {path: ~/.config/opencode/opencode.json, key: provider.opencode-go.options.apiKey, unwrap_file_ref: true}
+        file_from_json: {path: ~/.config/opencode/opencode.json, key: providers.opencode-go.settings.apiKey, unwrap_file_ref: true}
         fallback_file: ~/.config/opencode/opencode-go.key
       headers_from_json:
         path: ~/.config/opencode/opencode.json
-        key: provider.opencode-go.options.headers
+        key: providers.opencode-go.headers
         required: []
         pick: [User-Agent]
         forbid_ua_prefix: [python]
