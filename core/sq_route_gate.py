@@ -94,16 +94,23 @@ def _is_single_route_protected(runtime: SlidingQuarantineRuntime, route_count: i
 def _quota_kwargs(fn: Callable[..., object], quota_rem: float, respect: bool) -> dict[str, object]:
     return {k: v for k, v in (("quota_remaining_s", quota_rem), ("respect_quota_signal", respect)) if _supports_kwarg(fn, k)}
 
+def _safe_cache_remaining(cache: object | None, key: str, now: float | None = None) -> float:
+    """Безопасно читает остаток квотного кэша."""
+    if not callable(rem_fn := getattr(cache, "remaining_seconds_cached", None)):
+        return 0.0
+    try:
+        val = float(cast(Callable[..., Any], rem_fn)(key) if now is None else cast(Callable[..., Any], rem_fn)(key, now))
+    except Exception:
+        return 0.0
+    return max(0.0, val) if math.isfinite(val) else 0.0
+
 def _effective_quota_remaining_s(runtime: SlidingQuarantineRuntime, model_id: str, transport_id: str | None, now: float, cache: object | None) -> float:
     """Возвращает остаток удержания по 429-квоте из кэша и записи."""
     if not getattr(runtime._config, "respect_quota_signal", True):
         return 0.0
-    cache_rem = 0.0
-    if transport_id and cache is not None and callable(rem_fn := getattr(cache, "remaining_seconds_cached", None)):
-        cache_rem = max(0.0, float(cast(Callable[[str, float], float], rem_fn)(f"{model_id}@{transport_id}", now)))
     rec = runtime.owner.snapshot(PairKey(model_id, transport_id or "bridge"))
     hold_rem = max(0.0, float(getattr(rec, "quota_hold_until_s", 0.0) or 0.0) - now) if rec is not None and getattr(rec, "state", HealthState.LIVE) is not HealthState.LIVE else 0.0
-    return max(cache_rem, hold_rem)
+    return max(_safe_cache_remaining(cache, f"{model_id}@{transport_id}", now) if transport_id else 0.0, hold_rem)
 
 def _preflight_single_route(gate: Any, candidates: Sequence[tuple[PairKey, EpisodeRecord]], now: float, config: ConfigSnapshot, ingress: object | None, quota_rem: float = 0.0, respect: bool = True) -> tuple[bool, int | None]:
     can_eval = getattr(gate, "can_evaluate", None)
@@ -171,6 +178,9 @@ def _evaluate_pairs(runtime: SlidingQuarantineRuntime, model_id: str, transport_
                     runtime._effects(effects, now)
         except SQ_PERSISTENCE_ERRORS as error:
             if not denied_before and _warm_live_fallback(runtime, _collect_candidate_pairs(runtime, model_id, transport_id), now, error):
+                quota_rem = _effective_quota_remaining_s(runtime, model_id, transport_id, now, quota_cache)
+                if quota_rem > 0.0 and getattr(runtime._config, "respect_quota_signal", True):
+                    return False, max(MIN_RETRY_AFTER_S, math.ceil(quota_rem))
                 return True, None
             raise
         if _storage_fail_closed(runtime, time.time()):
@@ -263,16 +273,10 @@ def sq_disabled_quota_allowed(route: PostRoute, transport: str | None) -> bool:
     from core.sq_composition import get_runtime
     if get_runtime().is_enabled():
         return True
-    cache = getattr(route.host, "_QUOTA_CB_CACHE", None)
-    rem_fn = getattr(cache, "remaining_seconds_cached", None)
-    if callable(rem_fn) and (rem := float(cast(Any, rem_fn)(f"{route.model_id}@{transport}"))) > 0.0:
+    if (rem := _safe_cache_remaining(getattr(route.host, "_QUOTA_CB_CACHE", None), f"{route.model_id}@{transport}")) > 0.0:
         ra = max(MIN_RETRY_AFTER_S, math.ceil(rem))
         logging.getLogger(__name__).warning("model_penalized: model=%s transport=%s retry_after=%s", route.model_id, transport, ra)
-        handler = cast(Any, route.handler)
-        handler.close_connection = True
-        msg = f"Model '{route.model_id}' temporarily penalized; retry after {ra}s"
-        handler._send(503, {"error": {"message": msg, "type": "server_error", "code": "model_penalized"}}, extra_headers={"Retry-After": str(ra)})
-        return False
+        return _reject_quarantined(route, f"Model '{route.model_id}' temporarily penalized; retry after {ra}s", ra)
     return True
 
 def emit_gated_route_failure(route: Any, error: Any, refusals: Any, skipped: Any, retry_after: int | None) -> None:

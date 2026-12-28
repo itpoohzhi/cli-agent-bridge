@@ -7604,7 +7604,7 @@ def main() -> None:
         _QUOTA_CB_CACHE._load()
     _PENALTY_TRACKER.set_quota_expires_fn(_QUOTA_CB_CACHE.expires_at_cached)
     sq_runtime.owner.set_quota_expires_fn(_QUOTA_CB_CACHE.expires_at_cached)
-    sq_runtime.owner.set_persist_quota_hold_fn(lambda k, ttl: _QUOTA_CB_CACHE.record_429(k, ttl, reason="quota"))
+    sq_runtime.owner.set_persist_quota_hold_fn(lambda k, ttl, *, expires_at=None: _QUOTA_CB_CACHE.record_429(k, ttl, reason="quota", expires_at=expires_at))
     start_bridge_tracker(_PENALTY_TRACKER, LIFECYCLE)
     warm_up_muse_usage(sys.modules[__name__])
     _log(f"fleet_sha256={FLEET['sha256']} models={len(FLEET['order'])}")

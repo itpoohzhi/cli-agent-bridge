@@ -221,7 +221,8 @@ class ModelPenaltySQ:
         """Записывает FAIL_429/FAIL_OTHER с валидированным Retry-After и возвращает статус."""
         outcome = Outcome.FAIL_429 if _is_quota_reason(error_reason) else Outcome.FAIL_OTHER
         retry_after = _retry_after_seconds(quota_reset_seconds)
-        if retry_after is None and outcome is Outcome.FAIL_429:
+        respect = bool(getattr(getattr(runtime, "_config", None), "respect_quota_signal", True))
+        if respect and retry_after is None and outcome is Outcome.FAIL_429:
             rem = max(0.0, self._quota_expiry(pair) - time.time())
             retry_after = rem if rem > 0.0 else None
         if retry_after is None:

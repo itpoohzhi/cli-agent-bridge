@@ -191,11 +191,20 @@ class QuotaCircuitBreakerCache:
             self._save(remove=key)
 
     def record_429(
-        self, model_id: str, ttl_s: float = _DEFAULT_TTL_S, reason: str = "429_quota"
+        self,
+        model_id: str,
+        ttl_s: float = _DEFAULT_TTL_S,
+        reason: str = "429_quota",
+        *,
+        expires_at: float | None = None,
     ) -> None:
-        if not math.isfinite(ttl_s):
-            ttl_s = _DEFAULT_TTL_S
-        expires = time.time() + max(0.0, ttl_s)
+        if expires_at is not None and math.isfinite(expires_at):
+            # Сохраняем абсолютный дедлайн без сдвига на время записи.
+            expires = float(expires_at)
+        else:
+            if not math.isfinite(ttl_s):
+                ttl_s = _DEFAULT_TTL_S
+            expires = time.time() + max(0.0, ttl_s)
         with self.lock:
             for key in _quota_keys(model_id):
                 entry: Record = {"expires_at": expires, "reason": reason}
@@ -220,7 +229,7 @@ class QuotaCircuitBreakerCache:
             latest: float | None = None
             for key in keys:
                 entry = self.entries.get(key)
-                if entry is None:
+                if entry is None or is_owned_record(entry):
                     continue
                 expiry = record_expiry(entry)
                 if expiry > now and (latest is None or expiry > latest):

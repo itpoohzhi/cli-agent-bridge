@@ -21,7 +21,7 @@ _DATE_RESET_RE = re.compile(
     r"\s+(?P<day>\d{1,2})\b(?:(?:,\s*(?:at\s+)?|\s+at\s+|\s+)"
     r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>am|pm)\b)?"
     r"(?:\s*\((?P<tz>[A-Za-z0-9_/\-+]+)\))?",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 
 
@@ -103,7 +103,13 @@ def parse_date_reset_seconds(text: str, now_ts: float, *, cooldown_max_s: float)
         return []
     values: list[float] = []
     for m in _DATE_RESET_RE.finditer(text):
-        month, day = _MONTHS[m.group("month").lower()], int(m.group("day"))
+        day_end = m.end("day")
+        if day_end < len(text) and text[day_end].isalnum():
+            continue
+        month = _MONTHS.get(m.group("month").lower())
+        if month is None:
+            continue
+        day = int(m.group("day"))
         clock: tuple[int, int] | None = None
         hour_s, ampm = m.group("hour"), m.group("ampm")
         if hour_s is not None and ampm is not None:
