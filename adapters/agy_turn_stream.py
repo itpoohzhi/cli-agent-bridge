@@ -20,6 +20,7 @@ from core.backend_adapter import (
     Usage,
 )
 from core.backend_routing_models import TurnEvent
+from core.request_id import current_request_id
 from core.stdio_resident.disconnect_guard import (
     CLIENT_DISCONNECTED_CODE,
     is_client_disconnected_error,
@@ -67,6 +68,9 @@ class AgyTurnStream:
         if writer is not None and sse_writer is not None:
             raise TypeError("Pass only one of writer and sse_writer")
         self._ctx = ctx
+        self.req_id: str = str(
+            getattr(ctx, "rid", "") or getattr(ctx, "req_id", "") or current_request_id.get() or ""
+        )
         self._writer = sse_writer if writer is None else writer
         self._options = options or TurnStreamOptions()
         self.turn_policy: AgyTurnPolicy | None = self._options.turn_policy
@@ -85,7 +89,7 @@ class AgyTurnStream:
                 tool_schemas=ctx.tool_schemas,
                 tool_choice=getattr(ctx, "tool_choice", None),
                 turn_policy=self.turn_policy,
-                req_id=getattr(ctx, "rid", "") or getattr(ctx, "req_id", ""),
+                req_id=self.req_id,
             )
             if ctx.emulate_tools
             else None

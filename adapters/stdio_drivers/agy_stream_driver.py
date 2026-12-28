@@ -63,6 +63,7 @@ class _PoolTurn:
     writer: StreamSink | None
     fingerprint: str
     turn_policy: AgyTurnPolicy
+    max_frame_bytes: int
 
 @dataclass(slots=True)
 class _Slot:
@@ -190,9 +191,9 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
                 prep = prepare_warm_turn(reused.reasoning_state, reused.epoch, policy_eval=self._policy_eval, max_idx_fn=self._deps.max_idx_fn)
                 if prep.allowed:
                     return reused, "hit_reuse", retry, prep.floor, None
-                retry = PoolFrame(prep.reason, delta_len=retry.delta_len)
+                retry = replace(retry, reason=prep.reason, frame=b"")
             if not self._retire(reused):
-                return None, "fallback", PoolFrame("slot_reap_unconfirmed", delta_len=retry.delta_len), None, None
+                return None, "fallback", replace(retry, reason="slot_reap_unconfirmed"), None, None
             next_gen += 1
         cold = cold_frame(ctx, self._driver, policy)
         plan = maybe_plan_cold_chunking(ctx, self._driver, policy, turn.turn_policy) if retry is None and cold.reason == "frame_oversize" else None
@@ -200,7 +201,7 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
             return None, "fallback", retry if retry is not None and retry.reason == "delta_frame_oversize" else cold, None, None
         slot = self._admit_new(key, ctx, next_gen, fingerprint, required_s)
         if slot is None:
-            return None, "fallback", PoolFrame("slot_unavailable"), None, None
+            return None, "fallback", replace(cold, reason="slot_unavailable", frame=b""), None, None
         if retry is not None:
             if retry.reason == "delta_frame_oversize":
                 _log_frame_decision(retry, "fallback", policy, turn.turn_policy)
@@ -232,9 +233,8 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
         return lane
 
     def _execute_on_slot(self, slot: _Slot, turn: _PoolTurn, payload: bytes | ResidentDeliveryPlan, warm_floor: ResumeFloor | None, lane_enabled: bool) -> TurnResult:
-        ctx, fingerprint = turn.ctx, turn.fingerprint
-        stream, epoch = None, slot.epoch
-        owns_slot = partial(self._owns_slot, slot, epoch)
+        ctx, fingerprint, epoch = turn.ctx, turn.fingerprint, slot.epoch
+        stream, owns_slot = None, partial(self._owns_slot, slot, epoch)
         try:
             stream = PoolTurnStream(ctx, turn.writer, slot.emit_lock, owns_slot, turn_policy=turn.turn_policy)
             lane = self._attach_lane(stream, slot, epoch, warm_floor) if lane_enabled else None
@@ -247,7 +247,7 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
                         self._retire(slot)
                     return stream.fail("warm_reasoning_arm_failed" if owned else "aborted_or_evicted")
             check = None if warm_floor is None else partial(verify_floor_unchanged, slot.reasoning_state, warm_floor, max_idx_fn=self._deps.max_idx_fn)
-            read = PoolReadContext(ctx, slot.transport, epoch, owns_slot, self._deps.clock, self._policy.turn_idle_s, check, print_timeout_budget_s)
+            read = PoolReadContext(ctx, slot.transport, epoch, owns_slot, self._deps.clock, self._policy.turn_idle_s, check, print_timeout_budget_s, max_frame_bytes=turn.max_frame_bytes)
             result, clean_ok = read_pool_turn(stream, self._driver, payload, read, lane)
             if not clean_ok or (lane is not None and lane.retire_required):
                 if lane is None or not lane.retire_required:
@@ -288,7 +288,7 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
                 if is_cancelled(ctx):
                     frame = PoolFrame("cancelled")
                     return TurnResult(state="error", rc=1, err="cancelled")
-                turn = _PoolTurn(ctx, sse_writer, turn_fingerprint(ctx), turn_policy)
+                turn = _PoolTurn(ctx, sse_writer, turn_fingerprint(ctx), turn_policy, min(effective_policy.frame_clamp_bytes, HARD_FRAME_CLAMP_BYTES))
                 slot, action, frame, floor, plan = self._acquire_slot(dec.key, turn, effective_policy)
                 if slot is not None:
                     return self._execute_on_slot(slot, turn, plan if plan is not None else frame.frame, warm_floor=floor,

@@ -46,6 +46,11 @@ class ResidentDeliveryPlan:
     max_frame_bytes: int
     threshold_bytes: int
 
+    def frame_cap(self, max_frame_bytes: int) -> int:
+        plan_cap = self.threshold_bytes if type(self.threshold_bytes) is int else 0
+        ctx_cap = max_frame_bytes if type(max_frame_bytes) is int else 0
+        return max(0, min(ctx_cap, plan_cap, HARD_FRAME_CLAMP_BYTES))
+
 
 class _PlanKwargs(TypedDict, total=False):
     threshold_bytes: int | None
@@ -123,6 +128,26 @@ class ResidentChunkState:
     acks_received: int = 0
     abort_reason: str = ""
     seen_ack_tokens: tuple[str, ...] = ()
+    expected_ack_token: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ChunkDeliveryOutcome:
+    ok: bool
+    uncertain_write: bool
+    retire_required: bool
+    frames_written: int
+    acks_received: int
+    abort_reason: str = ""
+
+    @classmethod
+    def from_state(cls, state: ResidentChunkState) -> ChunkDeliveryOutcome:
+        ok = state.state is ResidentDeliveryState.COMMITTED
+        reason = "stale_epoch" if state.abort_reason == AbortReason.EPOCH_MISMATCH else state.abort_reason
+        return cls(
+            ok=ok, uncertain_write=state.uncertain_write, retire_required=state.uncertain_write and not ok,
+            frames_written=state.frames_written, acks_received=state.acks_received, abort_reason=reason,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,7 +190,7 @@ def lease_delivery(current: ResidentChunkState, epoch: int) -> tuple[ResidentChu
 
 
 def start_frame_write(
-    current: ResidentChunkState, *, is_final: bool,
+    current: ResidentChunkState, *, is_final: bool, expected_ack_token: str = "",
 ) -> tuple[ResidentChunkState, bool]:
     if current.state is not ResidentDeliveryState.LEASED or current.gate.pending_acks < 0:
         return current, False
@@ -175,6 +200,7 @@ def start_frame_write(
     state = ResidentDeliveryState.WRITE_FINAL if is_final else ResidentDeliveryState.WRITE_CHUNK
     return replace(
         current, state=state, uncertain_write=True, frames_written=current.frames_written + 1,
+        expected_ack_token="" if is_final else expected_ack_token,
     ), True
 
 
@@ -182,7 +208,12 @@ def _consume_ack(
     current: ResidentChunkState, event: ChunkEventInput,
 ) -> tuple[ResidentChunkState, AckAction]:
     token = event.ack_token
-    if (event.require_ack_correlation and not token) or (token and token in current.seen_ack_tokens):
+    expected = current.expected_ack_token
+    if (
+        (event.require_ack_correlation and (not token or not expected))
+        or (expected and token != expected)
+        or (token and token in current.seen_ack_tokens)
+    ):
         return abort_delivery(current, AbortReason.ACK_ERROR), AckAction.ACK_ERROR
     seen = (*current.seen_ack_tokens, token) if token else current.seen_ack_tokens
     return replace(
@@ -191,6 +222,7 @@ def _consume_ack(
         acks_received=current.acks_received + 1,
         state=ResidentDeliveryState.LEASED,
         seen_ack_tokens=seen,
+        expected_ack_token="",
     ), AckAction.ACK_CONSUMED
 
 

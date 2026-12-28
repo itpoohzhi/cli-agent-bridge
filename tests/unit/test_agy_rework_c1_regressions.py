@@ -8,7 +8,6 @@ from copy import deepcopy
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TypeVar
 from unittest.mock import Mock, patch
 
 import pytest
@@ -38,6 +37,7 @@ _SCHEMA = {"read_demo": {"type": "object", "properties": {"path": {"type": "stri
 _REPAIR = dict(envelope_reconstruct_enabled=True, json_repair_enabled=True)
 _FRACTURED = '{"path":"</tool>"},"name":"read_demo"}'
 _WRONG = '{"name":"read_demo","arguments":{"path":"a"}}</tool>'
+_FINAL = b'{"event":"result","result":"ok"}\n'
 
 @pytest.fixture(autouse=True)
 def _isolated_flags(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
@@ -85,10 +85,14 @@ def test_wrong_close_is_terminal(suffix: str) -> None:
 
 def test_v2_unhandled_does_not_reconstruct() -> None:
     raw = '{"path":"a"},"name":"read_demo"}'
-    for parser in (tools._parse_tool_call_block, tools._parse_tool_call_blocks):
-        with patch.object(tools._avw, "parse_tool_block_if_v2", return_value=(False, None)) as parse:
-            assert parser(raw, _SCHEMA, v2_enabled=True, **_REPAIR) is None
-            parse.assert_called_once_with(raw, v2_enabled=True)
+    with patch.object(tools._avw, "parse_tool_block_if_v2", return_value=(False, None)) as parse:
+        assert tools._parse_tool_call_block(raw, _SCHEMA, v2_enabled=True, **_REPAIR) is None
+        parse.assert_called_once_with(raw, v2_enabled=True)
+    with patch.object(tools._avw, "parse_tool_blocks_if_v2", return_value=(False, None)) as parse:
+        expected = {"name": "read_demo", "arguments": {"path": "a"}}
+        assert tools._parse_tool_call_blocks(raw, _SCHEMA, v2_enabled=True, **_REPAIR) == [expected]
+        parse.assert_called_once_with(raw, open_tag=tools.TOOL_CALL_OPEN, v2_enabled=True)
+        assert tools._parse_tool_call_blocks(_WRONG, _SCHEMA, v2_enabled=True, **_REPAIR) is None
 
 @pytest.mark.parametrize("emulate", [False, True])
 @pytest.mark.parametrize("enabled", [False, True])
@@ -156,8 +160,6 @@ def test_base_limit(clamp: int | None, expected: int) -> None:
     limits = chunks.DeliveryPlanOptions(clamp).effective_limits(LosslessLimits(hard_frame_clamp_bytes=65536))
     assert limits.safe_frame_bytes == limits.hard_frame_clamp_bytes == expected
 
-_FINAL = b'{"event":"result","result":"ok"}\n'
-
 def _wire_size(text: str) -> int:
     message = {"role": "user", "content": [{"type": "text", "text": text}]}
     wire = json.dumps({"type": "user", "event": "user", "message": message}, ensure_ascii=False, separators=(",", ":"))
@@ -194,9 +196,7 @@ def test_frame_bytes_per_attempt(tmp_path: Path, caplog: pytest.LogCaptureFixtur
         ("delta_frame_oversize", _wire_size(delta)), (None, _wire_size(cold))]
     assert decisions[2]["warm_delta_reason"] == "delta_frame_oversize" and "warm_delta_reason" not in decisions[3]
 
-_T = TypeVar("_T")
-
-def _stable(state: ResidentChunkState, transition: Callable[[ResidentChunkState], _T]) -> _T:
+def _stable[T](state: ResidentChunkState, transition: Callable[[ResidentChunkState], T]) -> T:
     before = deepcopy(state)
     result = transition(state)
     assert state == before and state.gate == before.gate
@@ -209,7 +209,7 @@ def test_immutable_delivery_and_terminal_commit() -> None:
         setattr(state, "slot_epoch", 8)
     leased, ok = _stable(state, lambda s: chunks.lease_delivery(s, 7))
     assert ok and leased.state is State.LEASED
-    writing, ok = _stable(leased, lambda s: chunks.start_frame_write(s, is_final=False))
+    writing, ok = _stable(leased, lambda s: chunks.start_frame_write(s, is_final=False, expected_ack_token="one"))
     assert ok and writing.state is State.WRITE_CHUNK
     ack = ChunkEventInput(True, False, 7, ack_token="one")
     ready, action = _stable(writing, lambda s: chunks.classify_chunk_event(s, ack))
@@ -232,7 +232,8 @@ def _context(worker: Mock, sink: Mock, *frames: bytes) -> ChunkDeliveryContext:
     count = len(frames)
     plan = chunks.ResidentDeliveryPlan(frames, count - 1, count, sum(map(len, frames)), max(map(len, frames)), 98304)
     return ChunkDeliveryContext(AgyStreamJsonDriver(), worker, plan, 7, lambda: True, lambda: False,
-                                5, 10, lambda: 0, sink, ack_token_fn=lambda _, line: json.loads(line).get("ack_id", ""))
+                                5, 10, lambda: 0, sink, ack_token_fn=lambda _, line: json.loads(line).get("ack_id", ""),
+                                expected_ack_token_fn=lambda idx, _frame: f"ack-{idx + 1}")
 
 @pytest.mark.parametrize("tail", [b'{"more":true}\n', b'{"more":', b"\xe2\x82", b" \n\t "])
 def test_final_tail(tail: bytes) -> None:
@@ -275,12 +276,12 @@ def test_second_ack_replay(mode: str) -> None:
     worker, sink = Mock(spec=WorkerTransport), Mock()
     ctx = _context(worker, sink, b"a", b"b", b"final")
     assert ctx.require_ack_correlation
-    first = b'{"event":"result","ack_id":"one","result":"ACK"}\n'
-    second = first.replace(b'"ack_id":"one",', b"")
+    first = b'{"event":"result","ack_id":"ack-1","result":"ACK"}\n'
+    second = first.replace(b'"ack_id":"ack-1",', b"")
     if mode == "same_id":
         second = first.replace(b"{", b'{"index":2,')
     elif mode == "identical_line":
-        ctx = replace(ctx, require_ack_correlation=False, ack_token_fn=None)
+        ctx = replace(ctx, require_ack_correlation=False, ack_token_fn=None, expected_ack_token_fn=None)
         first = second
     worker.iter_chunks.side_effect = [iter([first]), iter([second]), iter([_FINAL])]
     outcome = deliver_chunked_turn(ctx)

@@ -339,13 +339,12 @@ def _parse_tool_call_blocks(
     v2_enabled: bool | None = None, envelope_reconstruct_enabled: bool = False,
 ) -> list[dict] | None:
     """Содержимое блока -> список вызовов; None, если блок (или любой его член) невалиден."""
-    # Реконструкция допускает один объект. Вложенный тег запрещает разбиение и в V2.
+    v2_handled, v2_blocks = _avw.parse_tool_blocks_if_v2(inner, open_tag=TOOL_CALL_OPEN, v2_enabled=v2_enabled)
+    if v2_handled:
+        return v2_blocks
+    # Ограничение реконструкции одним объектом действует только вне V2.
     single_only = envelope_reconstruct_enabled is True and json_repair_enabled is True
-    if not single_only:
-        v2_handled, v2_blocks = _avw.parse_tool_blocks_if_v2(inner, open_tag=TOOL_CALL_OPEN, v2_enabled=v2_enabled)
-        if v2_handled:
-            return v2_blocks
-        v2_enabled = False
+    v2_enabled = False
     single = _parse_tool_call_block(
         inner, tool_schemas, json_repair_enabled=json_repair_enabled, envelope_hoist_enabled=envelope_hoist_enabled,
         envelope_conflict_guard_enabled=envelope_conflict_guard_enabled,

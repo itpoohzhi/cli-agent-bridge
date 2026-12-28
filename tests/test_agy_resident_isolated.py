@@ -111,8 +111,8 @@ def plan() -> ResidentDeliveryPlan:
     return _plan("яabc" * 48000)
 
 
-_ACK_1 = b'{"ack_id":"one","event":"result","result":{"response":"ACK","usage":{"input_tokens":999,"output_tokens":777}}}\n'
-_ACK_2 = _ACK_1.replace(b'"one"', b'"two"')
+_ACK_1 = b'{"ack_id":"ack-1","event":"result","result":{"response":"ACK","usage":{"input_tokens":999,"output_tokens":777}}}\n'
+_ACK_2 = _ACK_1.replace(b'"ack-1"', b'"ack-2"')
 _DELTA = b'{"content":"private delta","reasoning":"private reasoning"}\n'
 _FINAL = b'{"event":"result","result":{"response":"answer"}}\n'
 
@@ -125,8 +125,8 @@ def _context(plan: ResidentDeliveryPlan, worker: Mock, sink: Mock) -> ChunkDeliv
     return ChunkDeliveryContext(
         driver=AgyStreamJsonDriver(), transport=worker, plan=plan, slot_epoch=7,
         owns_slot=lambda: True, cancel_fn=lambda: False, idle_s=5, deadline_s=10,
-        clock=lambda: 0, on_final_line=sink, ack_token_fn=_ack_token,
-    )
+        clock=lambda: 0, on_final_line=sink,
+        ack_token_fn=_ack_token, expected_ack_token_fn=lambda idx, _frame: f"ack-{idx + 1}")
 
 
 def test_chunk_only_final_surfaces(plan: ResidentDeliveryPlan) -> None:
@@ -287,9 +287,9 @@ def test_cli_164_lossless(tmp_path: Path) -> None:
         stream = PoolTurnStream(TurnContext("demo", "", ""), None, Lock(), lambda: True)
         outcome = deliver_chunked_turn(ChunkDeliveryContext(
             driver=driver, transport=worker, plan=plan, slot_epoch=7, owns_slot=lambda: True,
-            cancel_fn=lambda: False, idle_s=idle, deadline_s=time.monotonic() + total,
-            clock=time.monotonic, ack_token_fn=_ack_token, on_final_line=lambda line: stream._consume_line(driver, line),
-        ))
+            cancel_fn=lambda: False, idle_s=idle, deadline_s=time.monotonic() + total, clock=time.monotonic,
+            ack_token_fn=_ack_token, expected_ack_token_fn=lambda idx, _frame: f"ack-{idx + 1}",
+            on_final_line=lambda line: stream._consume_line(driver, line)))
         if not outcome.ok or (outcome.frames_written, outcome.acks_received) != (3, 2):
             pytest.fail(f"isolated chunk/ACK delivery failed ({outcome.abort_reason})")
         answer = stream.finish()

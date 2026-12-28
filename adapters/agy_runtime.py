@@ -334,8 +334,8 @@ class AgyRuntime:
             ctx = target.attempt.ctx if isinstance(target, _Delivery) else target[0]
             policy = (getattr(stream, "turn_policy", None) or getattr(target, "turn_policy", None)
                       or getattr(snap, "turn_policy", None) or self._cached_turn_policy(snap))
-            err = format_cold_live_invalidated_err(exc, req_id=getattr(ctx, "rid", "") or getattr(ctx, "req_id", ""),
-                                                   policy=policy if isinstance(policy, AgyLiveTurnPolicy) else None)
+            req_id = getattr(stream, "req_id", "") or getattr(ctx, "rid", "") or getattr(ctx, "req_id", "")
+            err = format_cold_live_invalidated_err(exc, req_id=req_id, policy=policy if isinstance(policy, AgyLiveTurnPolicy) else None)
             return TurnResult(state="live_invalidated", rc=1, err=err, events=(), usage=stream.usage, error_kind=exc.error_kind)
 
     def _pump(self, stream: _TurnStream, snap: AgyConfigSnapshot, lines: Iterator[str], driver: AgyStreamJsonDriver) -> TurnResult:

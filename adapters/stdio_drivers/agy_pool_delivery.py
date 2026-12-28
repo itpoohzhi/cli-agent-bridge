@@ -16,7 +16,8 @@ from adapters.stdio_drivers.agy_stream_transport import (
     NdjsonLineBuffer, StreamAcc, WorkerTransport, error_result, is_cancelled,
 )
 from core.agy_resident_chunking import (
-    AbortReason, ChunkEventInput, ResidentChunkState, ResidentDeliveryPlan, ResidentDeliveryState,
+    AbortReason, ChunkDeliveryOutcome as ChunkDeliveryOutcome, ChunkEventInput, ResidentChunkState,
+    ResidentDeliveryPlan, ResidentDeliveryState,
     abort_delivery, classify_chunk_event, commit_delivery, lease_delivery, plan_resident_delivery, start_frame_write,
 )
 from core.agy_resident_home import PoolPolicy
@@ -27,10 +28,17 @@ from core.lossless_turn_delivery import AckAction, SyntheticAckGate
 from core.stdio_resident.runtime_types import ResidentStreamError
 from core.stdio_resident.tool_turn_outcome import LiveToolStreamBridge
 
+def _driver_ack_pair(driver: object) -> tuple[Callable[[object, str], str], Callable[[int, bytes], str]] | None:
+    if not getattr(driver, "supports_correlated_chunk_ack", False):
+        return None
+    extract: Callable[[object, str], str] | None = getattr(driver, "extract_chunk_ack_token", None)
+    expected: Callable[[int, bytes], str] | None = getattr(driver, "expected_chunk_ack_token", None)
+    return (extract, expected) if callable(extract) and callable(expected) else None
+
 def maybe_plan_cold_chunking(
     ctx: TurnContext, driver: AgyStreamJsonDriver, policy: PoolPolicy, turn_policy: AgyTurnPolicy,
 ) -> ResidentDeliveryPlan | None:
-    if not turn_policy.resident_chunking_enabled or not bool(getattr(driver, "supports_correlated_chunk_ack", False)):
+    if not turn_policy.resident_chunking_enabled or _driver_ack_pair(driver) is None:
         return None
     return plan_resident_delivery(
         ctx.prompt, driver.encode_turn, limits=resolve_lossless_limits(os.environ),
@@ -53,23 +61,7 @@ class ChunkDeliveryContext:
     max_frame_bytes: int = HARD_FRAME_CLAMP_BYTES
     require_ack_correlation: bool = True
     ack_token_fn: Callable[[object, str], str] | None = None
-
-@dataclass(frozen=True, slots=True)
-class ChunkDeliveryOutcome:
-    ok: bool
-    uncertain_write: bool
-    retire_required: bool
-    frames_written: int
-    acks_received: int
-    abort_reason: str = ""
-
-def _outcome(state: ResidentChunkState) -> ChunkDeliveryOutcome:
-    ok = state.state is ResidentDeliveryState.COMMITTED
-    reason = "stale_epoch" if state.abort_reason == AbortReason.EPOCH_MISMATCH else state.abort_reason
-    return ChunkDeliveryOutcome(
-        ok=ok, uncertain_write=state.uncertain_write, retire_required=state.uncertain_write and not ok,
-        frames_written=state.frames_written, acks_received=state.acks_received, abort_reason=reason,
-    )
+    expected_ack_token_fn: Callable[[int, bytes], str] | None = None
 
 def _budget(ctx: ChunkDeliveryContext, state: ResidentChunkState) -> tuple[ResidentChunkState, float]:
     if not ctx.owns_slot():
@@ -82,14 +74,16 @@ def _budget(ctx: ChunkDeliveryContext, state: ResidentChunkState) -> tuple[Resid
     return abort_delivery(state, AbortReason.DEADLINE_EXCEEDED), 0.0
 
 def _write_frame(
-    ctx: ChunkDeliveryContext, state: ResidentChunkState, frame: bytes, *, is_final: bool,
+    ctx: ChunkDeliveryContext, state: ResidentChunkState, frame: bytes, *, is_final: bool, expected_ack_token: str = "",
 ) -> ResidentChunkState:
+    if not is_final and ctx.require_ack_correlation and not expected_ack_token:
+        return abort_delivery(state, AbortReason.ACK_ERROR)
     state, timeout = _budget(ctx, state)
     if not timeout:
         return state
     if not ctx.owns_slot():
         return abort_delivery(state, AbortReason.EPOCH_MISMATCH)
-    state, started = start_frame_write(state, is_final=is_final)
+    state, started = start_frame_write(state, is_final=is_final, expected_ack_token=expected_ack_token)
     if not started:
         return abort_delivery(state, AbortReason.UNEXPECTED_EVENT)
     try:
@@ -107,11 +101,10 @@ def _line_completed_frame(ctx: ChunkDeliveryContext, state: ResidentChunkState, 
         return abort_delivery(state, AbortReason.EPOCH_MISMATCH)
     synthetic = state.gate.pending_acks > 0
     token = ""
-    if synthetic:
-        if ctx.ack_token_fn is not None:
-            token = ctx.ack_token_fn(chunk, line)
-        elif not ctx.require_ack_correlation:
-            token = hashlib.sha256(line.encode("utf-8")).hexdigest()
+    if synthetic and ctx.ack_token_fn is not None:
+        token = ctx.ack_token_fn(chunk, line)
+    elif synthetic and not ctx.require_ack_correlation:
+        token = hashlib.sha256(line.encode("utf-8")).hexdigest()
     error = bool(chunk and chunk.error)
     state, action = classify_chunk_event(state, ChunkEventInput(
         is_terminal=terminal, has_error=error, epoch=ctx.slot_epoch, cancelled=ctx.cancel_fn(),
@@ -130,8 +123,7 @@ _FRAME_TERMINALS = (ResidentDeliveryState.LEASED, ResidentDeliveryState.FINAL_TE
 def _feed_bytes(ctx: ChunkDeliveryContext, state: ResidentChunkState, buf: NdjsonLineBuffer, raw: bytes) -> ResidentChunkState:
     if ctx.on_activity is not None:
         ctx.on_activity("chunk")
-    lines = buf.feed(raw)
-    for index, line in enumerate(lines):
+    for index, line in enumerate(lines := buf.feed(raw)):
         if not line.strip():
             continue
         state = _line_completed_frame(ctx, state, line)
@@ -169,14 +161,17 @@ def _read_frame(ctx: ChunkDeliveryContext, state: ResidentChunkState, *, is_fina
     return state if state.state in _FRAME_TERMINALS else abort_delivery(state, reason)
 
 def _deliver_frames(ctx: ChunkDeliveryContext, state: ResidentChunkState) -> Iterator[ResidentChunkState]:
-    frames, limit = ctx.plan.frames, ctx.max_frame_bytes
-    cap = min(limit, HARD_FRAME_CLAMP_BYTES) if type(limit) is int else 0
-    if not frames or ctx.plan.synthetic_count != len(frames) - 1 or not all(0 < len(frame) <= cap for frame in frames):
+    frames, cap = ctx.plan.frames, ctx.plan.frame_cap(ctx.max_frame_bytes)
+    if cap <= 0 or not frames or ctx.plan.synthetic_count != len(frames) - 1 or not all(0 < len(f) <= cap for f in frames):
         yield abort_delivery(state, AbortReason.UNEXPECTED_EVENT)
         return
     for index, frame in enumerate(frames):
         is_final = index == len(frames) - 1
-        state = _write_frame(ctx, state, frame, is_final=is_final)
+        expected = ctx.expected_ack_token_fn(index, frame) if not is_final and ctx.expected_ack_token_fn is not None else ""
+        if not is_final and ctx.require_ack_correlation and not expected:
+            yield abort_delivery(state, AbortReason.ACK_ERROR)
+            return
+        state = _write_frame(ctx, state, frame, is_final=is_final, expected_ack_token=expected)
         yield state
         if state.state is ResidentDeliveryState.ABORTED:
             return
@@ -192,7 +187,7 @@ def deliver_chunked_turn(ctx: ChunkDeliveryContext) -> ChunkDeliveryOutcome:
     state = ResidentChunkState(SyntheticAckGate(ctx.plan.synthetic_count), slot_epoch=ctx.slot_epoch)
     state, leased = lease_delivery(state, ctx.slot_epoch)
     if not leased:
-        return _outcome(abort_delivery(state, AbortReason.EPOCH_MISMATCH))
+        return ChunkDeliveryOutcome.from_state(abort_delivery(state, AbortReason.EPOCH_MISMATCH))
     try:
         # Сохраняем состояние перед следующим обращением к транспорту.
         for state in _deliver_frames(ctx, state):
@@ -202,7 +197,7 @@ def deliver_chunked_turn(ctx: ChunkDeliveryContext) -> ChunkDeliveryOutcome:
     except Exception as exc:
         logging.getLogger(__name__).debug("agy_chunk_delivery_err exc=%s", type(exc).__name__)
         state = abort_delivery(state, AbortReason.ACK_ERROR if state.gate.pending_acks else AbortReason.FINAL_ERROR)
-    return _outcome(state)
+    return ChunkDeliveryOutcome.from_state(state)
 
 @dataclass(frozen=True, slots=True)
 class PoolReadContext:
@@ -214,6 +209,7 @@ class PoolReadContext:
     default_idle_s: float
     pre_write_check: Callable[[], bool] | None
     print_budget_s: Callable[[TurnContext, float], float]
+    max_frame_bytes: int = HARD_FRAME_CLAMP_BYTES
 
 class _PoolTurnReader(Protocol):
     def read(self, driver: AgyStreamJsonDriver, transport: WorkerTransport, frame: bytes, idle_s: float,
@@ -234,6 +230,9 @@ def read_pool_turn(
         if isinstance(payload, bytes):
             stream.read(driver, read.transport, payload, idle_s, pre_write_check=read.pre_write_check)
         else:
+            pair = _driver_ack_pair(driver) if payload.synthetic_count > 0 else (None, None)
+            if pair is None:
+                return stream.fail("ack_correlation_unavailable"), False
             if not read.owns_slot():
                 return stream.fail("aborted_or_evicted"), False
             if ctx.register_pgid is not None:
@@ -247,6 +246,7 @@ def read_pool_turn(
                 cancel_fn=lambda: is_cancelled(ctx), idle_s=idle_s, clock=read.clock,
                 deadline_s=read.clock() + read.print_budget_s(ctx, driver.config.ttl_s),
                 on_final_line=lambda line: stream._consume_line(driver, line), on_activity=ctx.on_activity,
+                ack_token_fn=pair[0], expected_ack_token_fn=pair[1], max_frame_bytes=payload.frame_cap(read.max_frame_bytes),
             ))
             if outcome.retire_required or not outcome.ok:
                 return stream.fail(outcome.abort_reason or "chunk_delivery_failed"), False

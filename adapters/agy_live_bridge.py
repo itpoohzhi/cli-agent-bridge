@@ -18,7 +18,7 @@ from core.tool_post_call_policy import EchoPolicyMode, PostCallPolicy
 __all__ = (
     "agy_post_call_policy", "build_agy_live_bridge", "get_default_flag_store", "reset_default_flag_store",
     "format_cold_live_invalidated_err", "load_live_turn_policy",
-    "log_effective_policy_if_enabled", "log_turn_outcome_correlation",
+    "log_effective_policy_if_enabled", "log_turn_outcome_correlation", "resolve_turn_req_id",
 )
 
 _logger = logging.getLogger(__name__)
@@ -123,8 +123,12 @@ def log_turn_outcome_correlation(
     )
 
 
-def _resolve_req_id(req_id: str) -> str:
+def resolve_turn_req_id(req_id: str = "") -> str:
+    """Выбрать явный идентификатор или взять его из контекста в начале хода."""
     return req_id or current_request_id.get() or ""
+
+
+_resolve_req_id = resolve_turn_req_id
 
 
 def format_cold_live_invalidated_err(
@@ -133,7 +137,7 @@ def format_cold_live_invalidated_err(
     """Дополнить диагностику холодного отказа и сохранить прежний текст ошибки."""
     if policy is not None and policy.diagnostics_enabled:
         log_turn_outcome_correlation(
-            policy, req_id=_resolve_req_id(req_id),
+            policy, req_id=resolve_turn_req_id(req_id),
             lane="cold", outcome="live_invalidated",
         )
     return str(exc)[:500]
@@ -155,7 +159,8 @@ def build_agy_live_bridge(
         store = get_default_flag_store() if flag_store is None else flag_store
         flags = store.current()
     if turn_policy is not None and turn_policy.diagnostics_enabled:
-        _ = _log_effective_policy(turn_policy, "snapshot", flags, req_id=_resolve_req_id(req_id))
+        resolved = resolve_turn_req_id(req_id)
+        _ = _log_effective_policy(turn_policy, "snapshot", flags, req_id=resolved)
     if flags is None:
         if turn_policy is None:
             return LiveToolStreamBridge(
