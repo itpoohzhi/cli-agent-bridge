@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -9,6 +10,84 @@ from typing import cast
 
 from core.operation_ledger import AttemptOptions, LedgerConfig
 from core.sse_terminal_contract import EmissionState, TerminalReasonCode
+
+
+TYPED_TOOL_ERROR_ENV = "BRIDGE_SSE_TYPED_TOOL_ERROR_ENABLED"
+
+
+def is_typed_tool_error_enabled(
+    env: Mapping[str, str] | None = None,
+    dynamic: Mapping[str, object] | None = None,
+) -> bool:
+    source = os.environ if env is None else env
+    value: object = source.get(TYPED_TOOL_ERROR_ENV)
+    if TYPED_TOOL_ERROR_ENV not in source and dynamic is not None:
+        value = dynamic.get(TYPED_TOOL_ERROR_ENV)
+    return value is True or (
+        isinstance(value, str) and value.strip().lower() in {"1", "true", "yes", "on"}
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class SlotRetentionVerdict:
+    keep_slot: bool
+    reason: str
+
+
+def should_keep_slot_on_parse_error(
+    *,
+    is_alive: bool,
+    owns_slot: bool,
+    lane_poisoned: bool,
+    clean_boundary: bool,
+    parse_error: bool,
+    typed_error_enabled: bool,
+) -> SlotRetentionVerdict:
+    if not typed_error_enabled:
+        return SlotRetentionVerdict(False, "disabled")
+    if not parse_error:
+        return SlotRetentionVerdict(False, "not_parse_error")
+    if not is_alive:
+        return SlotRetentionVerdict(False, "dead_transport")
+    if not owns_slot:
+        return SlotRetentionVerdict(False, "not_owner")
+    if lane_poisoned:
+        return SlotRetentionVerdict(False, "lane_poisoned")
+    if not clean_boundary:
+        return SlotRetentionVerdict(False, "dirty_boundary")
+    return SlotRetentionVerdict(True, "ok")
+
+
+def is_parse_error_payload(out: Mapping[str, object]) -> bool:
+    if out.get("error_kind") == "tool_parse_error":
+        return True
+    err = str(out.get("err") or "")
+    return any(marker in err for marker in ("malformed tool_call", "tool_parse_error", "LiveParserError"))
+
+
+def build_sse_terminal_error(
+    out: Mapping[str, object],
+    label: str,
+    *,
+    typed_enabled: bool | None = None,
+) -> dict[str, object]:
+    if typed_enabled is None:
+        typed_enabled = is_typed_tool_error_enabled()
+    if typed_enabled and is_parse_error_payload(out):
+        return {
+            "message": f"{label} tool_call parse error",
+            "detail": str(out.get("err"))[:500],
+            "type": TerminalReasonCode.TOOL_PARSE_ERROR.value,
+            "reason_code": TerminalReasonCode.TOOL_PARSE_ERROR.value,
+            "retryable": False,
+            "code": 502,
+        }
+    return {
+        "message": f"{label} exec exited rc={out.get('rc')}",
+        "detail": str(out.get("err"))[:500],
+        "type": "proxy_error",
+        "code": 502,
+    }
 
 
 @dataclass(frozen=True)
