@@ -22,7 +22,7 @@ from typing import TypedDict, Unpack, cast
 from adapters.agy_cid_binding import AgyCidBinder
 from adapters.agy_config import AgyConfigResolver, AgyConfigSnapshot
 from adapters.agy_image_names import staged_image_name as _staged_image_name
-from adapters.agy_live_bridge import get_default_flag_store
+from adapters.agy_live_bridge import format_cold_live_invalidated_err, get_default_flag_store
 from adapters.agy_reasoning_runner import RunnerConfig, evaluate_sqlite_reasoning_policy
 from adapters.agy_turn_delivery import (
     _Delivery, _eligible_dir, _read_anchor as _read_anchor, TurnRunner as AgyReasoningRunner, turn_resources,
@@ -33,6 +33,8 @@ from adapters.agy_turn_stream import AgyTurnStream as _TurnStream
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from core.agy_clean_home import apply_agy_zero_canon_argv, prepare_agy_turn_isolation
 from core.agy_egress_env import apply_agy_egress_env
+from core.agy_flag_config import load_agy_turn_policy
+from core.agy_turn_policy import AgyTurnPolicy as AgyLiveTurnPolicy
 from core.attachment_contract import settings_from_mapping
 from core.backend_adapter import BackendProtocolError, BackendUnavailable, StreamSink, TurnContext, TurnResult
 from core.document_materializer import materialize_documents_to_dir
@@ -74,6 +76,7 @@ class AgyRuntime:
         self._spawn_fn = spawn_fn or subprocess.Popen
         self._clock = overrides.get("clock") or time.monotonic
         self._cid_binder, self._metrics_lock = AgyCidBinder(), Lock()
+        self._turn_policy_cache: tuple[int, str, AgyLiveTurnPolicy] | None = None
         self._sqlite_breaker_open, self._sqlite_drain_deadline_count = False, 0
         resume = overrides.get("resume")
         self._resume = resume if resume is not None else AgyTurnResume(
@@ -83,12 +86,10 @@ class AgyRuntime:
 
     @property
     def state(self) -> AgyAdapterState:
-        """Владелец состояния для согласованной инъекции рантайма."""
         return self._state
 
     @property
     def config_resolver(self) -> AgyConfigResolver:
-        """Резолвер того же владельца, без копирования конфигурации."""
         return self._config_resolver
 
     def effective_policy(self, snap: AgyConfigSnapshot | None = None) -> AgyTurnPolicy:
@@ -96,6 +97,17 @@ class AgyRuntime:
         snap = snap or self._config_resolver.snapshot()
         return AgyTurnPolicy(snap.max_tool_calls, snap.tool_call_cap_cutoff_enabled,
                              snap.image_fallback_enabled, snap.zero_canon_enabled, snap.revision)
+
+    def _cached_turn_policy(self, snap: AgyConfigSnapshot) -> AgyLiveTurnPolicy | None:
+        cached = self._turn_policy_cache
+        return cached[2] if cached is not None and cached[:2] == (snap.revision, str(snap.dynamic_config_path)) else None
+
+    def _turn_policy_for(self, snap: AgyConfigSnapshot) -> AgyLiveTurnPolicy:
+        with self._metrics_lock:
+            if (policy := self._cached_turn_policy(snap)) is None:
+                policy = load_agy_turn_policy(snap.dynamic_config_path, generation=snap.revision)
+                self._turn_policy_cache = snap.revision, str(snap.dynamic_config_path), policy
+            return policy
 
     def prepare_child_env(self, base_env: Mapping[str, str], extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
         """Санитизирует окружение после наложения всех дополнений."""
@@ -112,9 +124,7 @@ class AgyRuntime:
         return self._stage_images(ctx, turn_id, self._config_resolver.snapshot())
 
     # fmt: on
-    def _stage_images(
-        self, ctx: TurnContext, turn_id: str, snap: AgyConfigSnapshot
-    ) -> Path | None:
+    def _stage_images(self, ctx: TurnContext, turn_id: str, snap: AgyConfigSnapshot) -> Path | None:
         """Создаёт приватный staging без доверия именам файлов клиента."""
         if not ctx.attachment_set and (not ctx.images or not snap.image_fallback_enabled):
             return None
@@ -156,6 +166,7 @@ class AgyRuntime:
             raise BackendUnavailable("agy_draining_or_overloaded")
         img_dir: Path | None = None
         try:
+            _ = self._turn_policy_for(snap)
             img_dir, prompt = self._stage_images(ctx, turn_id, snap), ctx.prompt
             if img_dir is not None:
                 if ctx.images:
@@ -187,7 +198,7 @@ class AgyRuntime:
         ctx, snap = attempt.ctx, launch.snap
         plan = self._build_delivery_plan(attempt.prompt, ctx, snap) if attempt.is_resume else launch.plan
         directory = _eligible_dir(ctx, launch)
-        create = partial(_Delivery, attempt, snap, sse_writer, directory, AgyStreamJsonDriver(snap.resident))
+        create = partial(_Delivery, attempt, snap, sse_writer, directory, AgyStreamJsonDriver(snap.resident), turn_policy=self._turn_policy_for(snap))
         with contextlib.ExitStack() as cleanup:
             delivery = create() if directory else None
             if delivery:
@@ -249,10 +260,7 @@ class AgyRuntime:
                 prompt_raw=prompt.encode("utf-8"), reason="lossless_max_chunks_exceeded") from exc
 
     def _deliver_framed(self, process: subprocess.Popen[bytes], delivery: _Delivery, plan: TurnFramePlan) -> TurnResult:
-        """Пишет кадры по одному, дожидаясь ACK каждого synthetic-кадра.
-
-        Interleaved-доставка исключает pipe-дедлок: следующий кадр не пишется, пока не прочитано
-        подтверждение предыдущего, поэтому stdout CLI дренируется непрерывно и не может переполнить буфер пайпа."""
+        """Дожидается ACK каждого synthetic-кадра и дренирует stdout перед следующей записью."""
         if process.stdin is None:
             raise BackendProtocolError("agy_missing_stdin")
         gate = SyntheticAckGate(plan.synthetic_count)
@@ -270,10 +278,7 @@ class AgyRuntime:
         return self._consume(delivery, gate, lines)
 
     def _await_ack(self, lines: Iterator[str], gate: SyntheticAckGate, driver: AgyStreamJsonDriver) -> SyntheticAckGate:
-        """Поглощает события фазы ACK до подтверждения одного synthetic-кадра.
-
-        EOF или ошибка до ACK — протокольный отказ хода (fail-closed): финальный
-        результат никогда не выдаётся молча проглоченным как чужое ACK."""
+        """Поглощает события до ACK одного synthetic-кадра и отклоняет ошибку или EOF до ACK."""
         for chunk in filter(None, map(driver.decode_line, lines)):
             action = gate.feed(chunk.is_terminal, chunk.error is not None)
             if action is AckAction.SUPPRESS_DELTA:
@@ -286,9 +291,7 @@ class AgyRuntime:
         raise BackendProtocolError("agy_ack_phase_eof")
 
     # fmt: on
-    def _lines(
-        self, process: subprocess.Popen[bytes], delivery: _Delivery
-    ) -> Iterator[str]:
+    def _lines(self, process: subprocess.Popen[bytes], delivery: _Delivery) -> Iterator[str]:
         """Читает NDJSON со скользящим окном полезной активности."""
         if process.stdout is None:
             raise BackendProtocolError("agy_missing_stdout")
@@ -315,10 +318,7 @@ class AgyRuntime:
 
     # fmt: off
     def _consume(self, target: _Delivery | tuple[TurnContext, StreamSink | None], *rest: object) -> TurnResult:
-        """Принимает финальный ответ только после всех ACK. EOF до терминала — отказ.
-
-        Аргументы: (delivery, gate, lines) или ((ctx, writer), snap, gate, lines, driver).
-        В agy-stream-json терминал повторяет ответ после дельт: ядро снимает дубль (инцидент dsh-agy-content-leak)."""
+        """Принимает финальный ответ после всех ACK и передаёт дубли терминала реконсиляции."""
         if isinstance(target, _Delivery):
             gate, lines = cast("tuple[SyntheticAckGate, Iterator[str]]", rest)
             stream, snap, driver = target.stream, target.snap, target.driver
@@ -330,9 +330,13 @@ class AgyRuntime:
         try:
             return self._pump(stream, snap, lines, driver)
         except LiveParserError as exc:
-            # strict_live отклонил битый вызов инструмента: сырой текст клиенту не уходит.
             stream.cancel_hard("live_invalidated")
-            return TurnResult(state="live_invalidated", rc=1, err=str(exc)[:500], events=(), usage=stream.usage, error_kind=exc.error_kind)
+            ctx = target.attempt.ctx if isinstance(target, _Delivery) else target[0]
+            policy = (getattr(stream, "turn_policy", None) or getattr(target, "turn_policy", None)
+                      or getattr(snap, "turn_policy", None) or self._cached_turn_policy(snap))
+            req_id = getattr(stream, "req_id", "") or getattr(ctx, "rid", "") or getattr(ctx, "req_id", "")
+            err = format_cold_live_invalidated_err(exc, req_id=req_id, policy=policy if isinstance(policy, AgyLiveTurnPolicy) else None)
+            return TurnResult(state="live_invalidated", rc=1, err=err, events=(), usage=stream.usage, error_kind=exc.error_kind)
 
     def _pump(self, stream: _TurnStream, snap: AgyConfigSnapshot, lines: Iterator[str], driver: AgyStreamJsonDriver) -> TurnResult:
         """Читает кадры до терминала или отсечки по лимиту вызовов."""
@@ -361,9 +365,7 @@ class AgyRuntime:
         """Протокол драйвера для allowlist терминальной реконсиляции (паритет с resident-лейном)."""
         proto = getattr(driver, "protocol", None)
         if not isinstance(proto, str):
-            proto = getattr(
-                getattr(driver, "capabilities", None), "protocol_name", None
-            )
+            proto = getattr(getattr(driver, "capabilities", None), "protocol_name", None)
         return proto if isinstance(proto, str) else None
 
     @staticmethod
@@ -372,9 +374,7 @@ class AgyRuntime:
         with contextlib.suppress(OSError):
             os.killpg(pgid, sig)
 
-    def _release_process(
-        self, process: subprocess.Popen[bytes], snap: AgyConfigSnapshot
-    ) -> None:
+    def _release_process(self, process: subprocess.Popen[bytes], snap: AgyConfigSnapshot) -> None:
         """Завершает процесс, закрывает каналы и освобождает регистрацию."""
         try:
             self._terminate_group(process.pid)

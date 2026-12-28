@@ -11,6 +11,7 @@ from adapters.agy_live_bridge import build_agy_live_bridge
 from adapters.agy_reasoning_runner import AgyReasoningRunner
 from core.agy_reasoning_flags import SqliteReasoningFlagDecision
 from core.agy_reasoning_fsm import EmitReasoningDelta, ExtendSlidingWindow, FsmEffect
+from core.agy_turn_policy import AgyTurnPolicy
 from core.backend_adapter import (
     BackendProtocolError,
     StreamSink,
@@ -19,6 +20,7 @@ from core.backend_adapter import (
     Usage,
 )
 from core.backend_routing_models import TurnEvent
+from core.request_id import current_request_id
 from core.stdio_resident.disconnect_guard import (
     CLIENT_DISCONNECTED_CODE,
     is_client_disconnected_error,
@@ -43,6 +45,7 @@ class TurnStreamOptions:
     extend_deadline: Callable[[float], None] | None = None
     policy_eval: Callable[[], SqliteReasoningFlagDecision] | None = None
     runner: AgyReasoningRunner | None = None
+    turn_policy: AgyTurnPolicy | None = None
 
 
 @final
@@ -65,8 +68,12 @@ class AgyTurnStream:
         if writer is not None and sse_writer is not None:
             raise TypeError("Pass only one of writer and sse_writer")
         self._ctx = ctx
+        self.req_id: str = str(
+            getattr(ctx, "rid", "") or getattr(ctx, "req_id", "") or current_request_id.get() or ""
+        )
         self._writer = sse_writer if writer is None else writer
         self._options = options or TurnStreamOptions()
+        self.turn_policy: AgyTurnPolicy | None = self._options.turn_policy
         self._runner = self._options.runner
         self._texts: list[str] = []
         self._thoughts: list[str] = []
@@ -81,6 +88,8 @@ class AgyTurnStream:
                 sse_writer=self._forward,
                 tool_schemas=ctx.tool_schemas,
                 tool_choice=getattr(ctx, "tool_choice", None),
+                turn_policy=self.turn_policy,
+                req_id=self.req_id,
             )
             if ctx.emulate_tools
             else None

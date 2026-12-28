@@ -62,6 +62,7 @@ class PostCallPolicy:
     envelope_normalization_enabled: bool = False
     envelope_conflict_guard_enabled: bool = True
     echo_dedup_mode: EchoPolicyMode = EchoPolicyMode.OFF
+    envelope_reconstruct_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
