@@ -11,6 +11,7 @@ from typing import Any, cast
 import pytest
 
 from adapters.agy_adapter import AgyBackendAdapter
+from adapters.agy_live_bridge import log_effective_policy_if_enabled
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from adapters.stdio_drivers.agy_pool_eligibility import (
     bind_log_model_checker,
@@ -18,7 +19,10 @@ from adapters.stdio_drivers.agy_pool_eligibility import (
     log_pool_decision,
     sanitize_model_for_log,
 )
+from adapters.stdio_drivers.agy_pool_session import PoolFrame
+from adapters.stdio_drivers.agy_stream_driver import _log_frame_decision
 from core.agy_resident_home import PoolPolicy
+from core.agy_turn_policy import AgyTurnPolicy
 from core.backend_adapter import TurnContext
 from core.resident_identity import ResidentIdentity
 from core.telemetry_log_wiring import (
@@ -195,18 +199,23 @@ class _RootCapture(logging.Handler):
 
 
 def _assert_safe_lines(path: Path) -> None:
-    lines = path.read_text(encoding="utf-8").splitlines()
-    decisions = [line for line in lines if "agy_resident_pool_decision" in line]
-    resumes = [line for line in lines if "agy_resume_info_probe" in line]
-    assert len(decisions) == 1
-    assert len(resumes) == 1
-    assert len(lines) == 2
-    assert MODEL in decisions[0]
+    contents = path.read_text(encoding="utf-8")
+    lines = contents.splitlines()
+    assert [line.partition(" ")[0] for line in lines] == [
+        "agy_resident_pool_decision",
+        "agy_resume_info_probe",
+        "agy_resident_frame_decision",
+        "agy_effective_policy",
+    ]
+    assert MODEL in lines[0]
+    assert "'encoded_frame_bytes': 113070" in lines[2]
+    assert "'fallback_category': 'frame_oversize'" in lines[2]
+    assert "'D': True" in lines[3]
     for forbidden in (
         PROMPT, SECRET, CHAT, SESSION, CONVERSATION, HEADER_SESSION,
         "session_id", "chat_id", "Authorization",
     ):
-        assert forbidden not in "\n".join(lines)
+        assert forbidden not in contents
 
 
 def test_configure_resident_info_loggers_single_record_in_rotating_sink(
@@ -229,15 +238,28 @@ def test_configure_resident_info_loggers_single_record_in_rotating_sink(
             assert configure_resident_info_loggers(sink) == loggers
             assert configure_resident_info_loggers(sink) == loggers
             assert all(logger.isEnabledFor(logging.INFO) for logger in loggers)
+            assert not any(logger.propagate for logger in loggers)
             with bind_log_model_checker(_known):
                 log_pool_decision(
                     _context(), "scoped", "hit_cold", "eligible",
                     delta_len=17, frame_bytes=128,
                 )
             logging.getLogger("adapters.agy_turn_resume").info("agy_resume_info_probe")
+            policy = AgyTurnPolicy(diagnostics_enabled=True, sources=(("diagnostics", SECRET),))
+            _log_frame_decision(
+                PoolFrame(reason="frame_oversize", encoded_frame_bytes=113070),
+                action="fallback", policy=PoolPolicy(), turn_policy=policy,
+            )
+            log_effective_policy_if_enabled(policy)
             rotating.flush()
             assert capture.records == []
             _assert_safe_lines(path)
+            assert tuple(logger.name for logger in loggers) == (
+                "adapters.agy_turn_resume",
+                "adapters.stdio_drivers.agy_pool_eligibility",
+                "adapters.stdio_drivers.agy_stream_driver",
+                "adapters.agy_live_bridge",
+            )
     finally:
         root.removeHandler(capture)
         capture.close()

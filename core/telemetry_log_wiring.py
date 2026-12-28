@@ -35,13 +35,15 @@ def configure_info_logger(logger_name: str, sink: Callable[[str], None]) -> logg
 RESIDENT_INFO_LOGGERS: tuple[str, ...] = (
     "adapters.agy_turn_resume",
     "adapters.stdio_drivers.agy_pool_eligibility",
+    "adapters.stdio_drivers.agy_stream_driver",
+    "adapters.agy_live_bridge",
 )
 
 
 def configure_resident_info_loggers(
     sink: Callable[[str], None],
 ) -> tuple[logging.Logger, ...]:
-    """Регистрирует INFO-логгеры resume и resident-пула в едином sink моста."""
+    """Подключает INFO-логгеры резидентной телеметрии AGY к журналу моста."""
     return tuple(configure_info_logger(name, sink) for name in RESIDENT_INFO_LOGGERS)
 
 
