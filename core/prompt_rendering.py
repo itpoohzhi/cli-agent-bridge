@@ -8,7 +8,7 @@ from typing import cast
 
 __all__ = (
     "_append_attachments", "_render_assistant", "_render_message", "_render_tool_call",
-    "_render_tool_schema", "_render_tools_section", "TOOL_CALL_FORMAT_LINE", "escape_role_delimiters", "render_tool_call", "render_tools_section",
+    "_render_tool_schema", "_render_tools_section", "TOOL_CALL_FORMAT_LINE", "escape_role_delimiters", "render_tool_call", "render_tools_section", "split_protocol_and_tools_section",
 )
 
 _TOOL_CALL_OPEN = "<tool_call>"
@@ -114,6 +114,38 @@ def render_tools_section(
 ) -> str:
     """Рендерит секцию протокола и схем инструментов."""
     return _render_tools_section(tools, tool_choice, has_attachments, attachment_tool, sort_keys=sort_keys)
+
+
+def split_protocol_and_tools_section(
+    tools: list[object] | tuple[object, ...],
+    tool_choice: object = None,
+    has_attachments: bool = False,
+    attachment_tool: str = "Read",
+    *,
+    sort_keys: bool = False,
+) -> tuple[str, str]:
+    """Возвращает пару (trusted_protocol_block, available_tools_block).
+
+    Сохраняет escape_role_delimiters на описаниях инструментов.
+    """
+    is_none, is_required, forced = _tool_choice_info(tool_choice)
+    if not tools or is_none:
+        return "", ""
+    protocol_lines = list(_TOOLS_PROTOCOL_LINES)
+    if has_attachments:
+        protocol_lines[-1] = (
+            protocol_lines[-1].rstrip(".")
+            + f", except {attachment_tool} on the attachment files listed under [attachments]."
+        )
+    if is_required:
+        protocol_lines.append("You MUST call at least one tool now.")
+    elif forced:
+        protocol_lines.append(f'You MUST call the tool "{_sanitize_header_token(forced)}" now.')
+    schema_lines: list[str] = ["Available tools:"]
+    ordered_tools = sorted(tools, key=_tool_sort_key) if sort_keys else tools
+    for item in ordered_tools:
+        schema_lines.extend(_render_tool_schema(item, sort_keys=sort_keys))
+    return "\n".join(protocol_lines), "\n".join(schema_lines)
 
 
 def _render_tool_schema(item: object, *, sort_keys: bool = False) -> tuple[str, ...]:
