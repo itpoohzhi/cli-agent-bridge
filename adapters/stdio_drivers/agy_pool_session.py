@@ -10,14 +10,19 @@ from typing import SupportsFloat, SupportsIndex
 
 from adapters.agy_live_bridge import build_agy_live_bridge
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
+from adapters.stdio_drivers.agy_pool_delivery import (
+    ChunkDeliveryContext, ChunkDeliveryOutcome, build_canonical_or_legacy_result, deliver_chunked_turn,
+)
 from adapters.stdio_drivers.agy_pool_eligibility import encode_checked
 from adapters.stdio_drivers.agy_pool_reasoning import PoolReasoningLane
+from adapters.stdio_drivers.agy_pool_usage import PoolTurnUsageTracker
 from adapters.stdio_drivers.agy_stream_transport import (
     NdjsonLineBuffer, StreamAcc, WorkerTransport, emit_chunk, error_result, is_cancelled, merge_usage,
 )
 from core.agy_conversation_store import PromptCheckpoint
 from core.agy_resume_plan import TurnShape, build_echo, make_checkpoint, select_delta, shape_fingerprint
 from core.agy_resident_home import PoolPolicy
+from core.agy_turn_policy import AgyTurnPolicy
 from core.backend_adapter import StreamSink, TurnContext, TurnResult
 from core.stdio_resident.disconnect_guard import is_client_disconnected_error
 from core.stdio_resident.protocol_driver import DecodedChunk
@@ -116,10 +121,14 @@ class PoolTurnStream:
 
     def __init__(
         self, ctx: TurnContext, writer: StreamSink | None, emit_lock: Lock, owns_slot: Callable[[], bool],
-        *, reasoning_lane: PoolReasoningLane | None = None,
+        *, reasoning_lane: PoolReasoningLane | None = None, turn_policy: AgyTurnPolicy | None = None,
     ) -> None:
         self._ctx, self._writer, self._emit_lock, self._owns_slot = ctx, writer, emit_lock, owns_slot
         self._reasoning_lane = reasoning_lane
+        self._turn_policy = turn_policy
+        self._usage_tracker = (
+            PoolTurnUsageTracker() if turn_policy is not None and turn_policy.pool_canonical_usage_enabled else None
+        )
         self._content_barrier: bool = False
         self._finished: bool = False
         self._final_result: TurnResult | None = None
@@ -176,6 +185,8 @@ class PoolTurnStream:
 
     def _consume_chunk(self, chunk: DecodedChunk) -> bool:
         acc = self._acc
+        if self._usage_tracker is not None:
+            self._usage_tracker.observe(chunk.usage, is_synthetic=False)
         acc.usage, acc.err = merge_usage(chunk, acc.usage), chunk.error or acc.err
         chunk = self._reconciler.apply(chunk)
         if self._bridge is None:
@@ -220,6 +231,15 @@ class PoolTurnStream:
 
     def _cancelled(self) -> bool:
         return is_cancelled(self._ctx)
+
+    def read_chunked(self, ctx: ChunkDeliveryContext) -> ChunkDeliveryOutcome:
+        def consume(line: str) -> bool:
+            more = ctx.on_final_line(line)
+            if self._acc.err:  # Отказ записи клиенту возможен и на терминальной строке.
+                raise ResidentStreamError(code="final_error")
+            return more
+
+        return deliver_chunked_turn(replace(ctx, on_final_line=consume))
 
     def read(
         self, driver: AgyStreamJsonDriver, transport: WorkerTransport, frame: bytes, idle_s: float,
@@ -275,17 +295,6 @@ class PoolTurnStream:
             return self.fail("aborted_or_evicted")
         if self._cancelled():
             return self.fail("cancelled")
-        if self._bridge is not None:
-            try:
-                final = self._bridge.finalize()
-            except ResidentStreamError as exc:
-                if not acc.err or not is_client_disconnected_error(exc):
-                    raise
-                return self.fail(acc.err)
-            if acc.err:
-                return self.fail(acc.err)
-            return replace(final, usage=acc.usage, zero_canon_clean_home=False)
-        return TurnResult(
-            state="done", rc=0, text="".join(acc.texts), reasoning="".join(acc.reasonings),
-            usage=acc.usage, zero_canon_clean_home=False,
+        return build_canonical_or_legacy_result(
+            self._usage_tracker, acc, self._bridge, is_client_gone_err=is_client_disconnected_error,
         )
