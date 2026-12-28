@@ -36,6 +36,9 @@ pytest tests/ -q
 Проверки обязательны перед коммитом и пушем и дополняют удалённый CI, а не заменяют его. Запускаются из `.venv` репозитория (`python -m ...`).
 
 - **Затронутые тесты:** `python -m pytest <изменённые tests/test_*.py и тесты затронутых модулей> -q`. Полный прогон: `python -m pytest tests/ -q`.
+- **Быстрый локальный отбор по diff:** `python3 tools/run_affected_tests.py --base origin/dev [--layer L1|L2] [--run]`.
+  Настройки: `BRIDGE_DEP_GRAPH_CACHE_DIR`, `BRIDGE_DEP_GRAPH_CACHE_KILL_SWITCH`, `BRIDGE_DEP_GRAPH_LAYER`, `DEP_GRAPH_KILL_SWITCH`.
+  Перед слиянием полный прогон `python -m pytest tests/ -q` остаётся обязательным.
 - **Компилятор каталога:** `python tools/fleet_compile.py --check` — собранный каталог эквивалентен `fleet.json`. После правок `providers.d/*.yaml` или `_fleet.yaml`: `python tools/fleet_compile.py --write --output fleet.json --sidecar catalog.lock.json`, затем снова `--check`.
 - **Каталог и профили:** `python3 fleet_check.py` — read-only, секреты не раскрываются. Проверка каталога (классы моделей, схема) выполняется всегда; проверки политики, efforts и профилей DSH требуют внешних входов владельца (`~/Мой диск/Context/models.md`, `~/.hermes/droid-cli-proxy/model-efforts.json`, профили `~/.dsh/profiles/*`). Если входа нет, проверка печатает имя отсутствующего файла и завершается `rc=1` — это состояние окружения, а не дефект правки; блокирует только провал проверки каталога.
 - **Линт:** `python -m ruff check <изменённые .py>` — набор `E4/E7/E9/F` из `ruff.toml`, exit 0.
