@@ -56,6 +56,7 @@ class SlotFactoryDeps:
     on_reap_pending: Callable[[], None] | None = None
     pool_policy: PoolPolicy | None = None
     on_prewrite_ms: Callable[[float], None] | None = None
+    snapshot_dbs_fn: Callable[[SlotReasoningState], object] | None = None
 
 @dataclass(frozen=True, slots=True)
 class SlotCreateRequest:
@@ -169,7 +170,7 @@ def _claim_or_spawn(
     state = SlotReasoningState(home_dir=home_dir)
     env = deps.driver.build_env({**deps.base_env, **(req.ctx.fwd_env or {}), **xdg_env(home_dir)})
     t_pre = deps.clock()
-    snapshot_preexisting_dbs(state)
+    (deps.snapshot_dbs_fn or snapshot_preexisting_dbs)(state)
     if deps.on_prewrite_ms is not None:
         deps.on_prewrite_ms(max(0.0, (deps.clock() - t_pre) * 1000.0))
     transport = (deps.transport_factory or SubprocessWorkerTransport)(argv, env, req.ctx.cwd or None)

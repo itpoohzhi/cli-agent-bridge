@@ -54,12 +54,7 @@ class PrefixStabilityConfig:
         source = os.environ if environ is None else environ
         raw = str(source.get(_FLAG_NAME, "")).strip().lower()
         sort_keys = str(source.get(_SORT_FLAG_NAME, "")).strip().lower() in _TRUE_VALUES
-        protocol_raw = str(source.get(PROTOCOL_FIRST_FLAG_NAME, "")).strip().lower()
-        protocol_first = protocol_raw in _TRUE_VALUES
-        if environ is None and not protocol_raw:
-            from core.stdio_resident.resident_accel_policy import load_resident_accel_policy
-
-            protocol_first = load_resident_accel_policy().protocol_first_enabled
+        protocol_first = str(source.get(PROTOCOL_FIRST_FLAG_NAME, "")).strip().lower() in _TRUE_VALUES
         enabled = raw not in _FALSE_VALUES
         return cls(enabled=enabled, tools_sort_keys=sort_keys, protocol_first=protocol_first)
 

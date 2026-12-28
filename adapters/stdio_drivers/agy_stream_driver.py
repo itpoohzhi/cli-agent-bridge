@@ -20,7 +20,7 @@ from adapters.stdio_drivers.agy_resident_turn import active_standby_count, admit
 from adapters.stdio_drivers.agy_pool_delivery import PoolReadContext, maybe_plan_cold_chunking, read_pool_turn
 from adapters.stdio_drivers.agy_pool_eligibility import EligibilityDecision, ModelAllowedFn, PoolAction, classify_eligibility, log_pool_decision, log_pool_retire
 from adapters.stdio_drivers.agy_pool_reap import PoolLifecycle, ReapTarget, reap_slot
-from adapters.stdio_drivers.agy_pool_reasoning import MaxIdxFn, PolicyEvalFn, PoolReasoningLane, ResumeFloor, SlotReasoningState, prepare_warm_turn, verify_floor_unchanged
+from adapters.stdio_drivers.agy_pool_reasoning import MaxIdxFn, PolicyEvalFn, PoolReasoningLane, ResumeFloor, SlotReasoningState, prepare_warm_turn, snapshot_preexisting_dbs, verify_floor_unchanged
 from adapters.stdio_drivers.agy_pool_session import PoolFrame, PoolTurnStream, checkpoint_for, cold_frame, print_timeout_budget_s, turn_fingerprint, warm_frame
 from adapters.stdio_drivers.agy_pool_wiring import build_default_pool_runtime, drain_owned_standby
 from adapters.stdio_drivers.agy_slot_factory import PressureAdmissionRegistry, SlotCreateRequest, SlotFactoryDeps, StandbyRuntime, create_agy_slot, policy_digest_of
@@ -131,7 +131,7 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
     def _source_home(self) -> Path:
         return self._deps.source_home or Path(self._base_env.get("AGY_REAL_HOME") or os.environ.get("AGY_REAL_HOME") or self._base_env.get("HOME") or str(Path.home())).expanduser()
     def _create_slot(self, key: ResidentAffinityKey, ctx: TurnContext, gen: int, fingerprint: str, required_s: int, *, turn_policy: AgyTurnPolicy | None = None, total_mem_mb: int | None = None, free_mem_pct: int | None = None, observed_rss_mb: int = 0, span: TurnPhaseSpan | None = None) -> _Slot | None:
-        deps = SlotFactoryDeps(self._home_store, self._driver, self._base_env, self._source_home(), self._deps.transport_factory, self._deps.clock, self._standby_runtime, self._admission, self._launcher_path, self._inc_reaping, pool_policy=self._policy, on_prewrite_ms=(lambda ms: span.record_phase("prewrite_sqlite", ms)) if span is not None else None)
+        deps = SlotFactoryDeps(self._home_store, self._driver, self._base_env, self._source_home(), self._deps.transport_factory, self._deps.clock, self._standby_runtime, self._admission, self._launcher_path, self._inc_reaping, pool_policy=self._policy, on_prewrite_ms=(lambda ms: span.record_phase("prewrite_sqlite", ms)) if span is not None else None, snapshot_dbs_fn=snapshot_preexisting_dbs)
         req = SlotCreateRequest(key, ctx, gen, fingerprint, required_s, turn_policy or AgyTurnPolicy(), self._deps.total_mem_fn() if total_mem_mb is None else total_mem_mb, self._deps.free_mem_fn() if free_mem_pct is None else free_mem_pct, observed_rss_mb)
         with phase_timer(self._deps.clock) as _t_sp:
             out = create_agy_slot(deps, req)
