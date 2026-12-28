@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import ChainMap
 from collections.abc import Mapping
 from typing import Any, cast
 
@@ -17,6 +18,11 @@ from core.stdio_resident.codex_protocol_fsm import EffectKind, EventKind, Protoc
 from core.stdio_resident.codex_reasoning_summary import enrich_reasoning_summary_params
 from core.stdio_resident.codex_service_tier import effective_env_for_service_tier, enrich_service_tier_params
 from core.stdio_resident.codex_std_home import is_codex_usage_frame_guard_enabled
+from core.stdio_resident.codex_tool_suppression import (
+    SUPPRESSION_BASE_INSTRUCTIONS,
+    SUPPRESSION_DEVELOPER_INSTRUCTIONS,
+    build_codex_suppression_config,
+)
 from core.subbridge_zero_canon import is_zero_canon_profile
 from core.zc_admission import TurnProofRecorder, build_thread_params, build_turn_params
 
@@ -66,6 +72,15 @@ def _zero_canon(ctx: Mapping[str, Any], fallback: bool = False) -> bool:
     return bool(fallback) or profile_zc or bool(ctx.get("zero_canon", False))
 
 
+def _desired_suppress_tools(ctx: Mapping[str, Any], zc: bool, *, fallback: bool = False) -> bool:
+    if zc:
+        return True
+    if is_server_exec_plan(ctx.get("exec_plan")):
+        return False
+    raw = ctx.get("suppress_builtin_tools", fallback)
+    return raw is True
+
+
 def _thread_event(ctx: Mapping[str, Any], zc: bool) -> ProtocolEvent:
     ctx_env = _mapping(ctx.get("env"))
     eff_env = effective_env_for_service_tier(ctx_env)
@@ -74,8 +89,18 @@ def _thread_event(ctx: Mapping[str, Any], zc: bool) -> ProtocolEvent:
     params = enrich_service_tier_params(params, explicit=ctx.get("service_tier"), env=eff_env, flag_state=flag_state)
     plan = ctx.get("exec_plan")
     params["exec_plan"] = plan if (is_server_exec_plan(plan) and not zc) else None
+    suppress = _desired_suppress_tools(ctx, zc)
+    params["suppress_tools"] = suppress
+    if suppress and not zc and not is_server_exec_plan(plan):
+        # При явном service tier в eff_env остаются только ключи tier.
+        if eff_env is not None:
+            eff_env = ChainMap(dict(eff_env), os.environ)
+        suppression_cfg = build_codex_suppression_config(eff_env)
+        params["config"] = suppression_cfg
+        params["suppression_config"] = suppression_cfg
+        _ = params.setdefault("base_instructions", SUPPRESSION_BASE_INSTRUCTIONS)
+        _ = params.setdefault("developer_instructions", SUPPRESSION_DEVELOPER_INSTRUCTIONS)
     if is_server_exec_plan(plan) and not zc and isinstance(plan, ExecPlan):
-        params["suppress_tools"] = False
         params["cwd"] = plan.canonical_cwd or params.get("cwd")
     return ProtocolEvent(EventKind.START_THREAD, params, flag_state=flag_state)
 
@@ -87,13 +112,19 @@ def prepare_codex_v2_turn(
     slot = _bind_turn_slot(driver, handle, usage_guard_enabled)
     ctx = _mapping(turn_context) or {}
     zc = _zero_canon(ctx)
+    desired_suppress = _desired_suppress_tools(ctx, zc)
     server_exec = is_server_exec_plan(ctx.get("exec_plan"))
     state = driver._state
     if state.phase is ProtocolPhase.IDLE:
         return False
     if (not server_exec and not is_server_exec_plan(state.exec_plan)
-            and not zc and not state.zero_canon and state.thread_id is not None and not ctx.get("new_thread")):
-        return True
+            and not zc and not state.zero_canon and state.thread_id is not None):
+        suppressed = bool(state.suppress_tools)
+        # Новый thread/start не отменяет запреты из стартового argv процесса.
+        if suppressed and not desired_suppress:
+            return False
+        if suppressed == desired_suppress and not ctx.get("new_thread"):
+            return True
     try:
         effects = driver._apply(_thread_event(ctx, zc))
         if driver._state.phase is ProtocolPhase.FAILED:
@@ -132,8 +163,10 @@ def encode_codex_v2_turn(driver: Any, prompt: str, turn_context: Mapping[str, An
         params["input"] = [{"type": "text", "text": prompt}, *image_parts]
     plan = ctx.get("exec_plan")
     params["exec_plan"] = plan if (is_server_exec_plan(plan) and not zc) else None
-    if is_server_exec_plan(plan) and not zc:
-        params["suppress_tools"] = False
+    # Сохраняем форму события для старых состояний без поля suppress_tools и без явной политики.
+    previous = getattr(driver._state, "suppress_tools", None)
+    if previous is not None or zc or is_server_exec_plan(plan) or "suppress_builtin_tools" in ctx:
+        params["suppress_tools"] = _desired_suppress_tools(ctx, zc, fallback=bool(previous))
     effects = driver._apply(ProtocolEvent(EventKind.START_TURN, params, flag_state=flag_state))
     if (rec := driver._ctx().turn_proof) is not None:
         rec.turn_epoch = driver._state.epoch

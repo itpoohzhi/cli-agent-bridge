@@ -15,6 +15,7 @@ ERR_TOOL_EVENT_FORBIDDEN: Final[str] = "zero_canon_tool_event_forbidden"
 ERROR_TAXONOMY_CODES: Final[frozenset[str]] = frozenset(
     (
         "credential_unavailable",
+        "context_length_exceeded",
         "slot_lease_timeout",
         "all_routes_open",
         "server_overloaded",
@@ -135,6 +136,8 @@ _MISC_SYSTEM_CODES: Final[frozenset[str]] = frozenset(
         "tool_call_parse_error",
         "live_prefix_invalidated",
         "resident_precommit_refusal",
+        "agy_resident_pool_decision",
+        "agy_resident_pool_retire",
     )
 )
 

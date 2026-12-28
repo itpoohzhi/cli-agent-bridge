@@ -288,7 +288,7 @@ def validate_no_forbidden_aliases(aliases: Mapping[str, Mapping[str, object]]) -
 
 
 def build_codex_v2_primary_route(*, enabled: bool = True) -> VersionedRouteEntry:
-    sol = ModelCapability(SOL_MODEL_ID, SOL_EFFORTS, "low", 272_000, 200_000, 128_000)
+    sol = ModelCapability(SOL_MODEL_ID, SOL_EFFORTS, "low", 500_000, 340_000, 64_000)
     sol62 = ModelCapability(SOL62_MODEL_ID, SOL62_EFFORTS, "low", 500_000, 340_000, 64_000)
     terra = ModelCapability(TERRA_MODEL_ID, TERRA_EFFORTS, "low", 500_000, 340_000, 128_000)
     astra = ModelCapability(ASTRA_MODEL_ID, ASTRA_EFFORTS, "low", 272_000, 200_000, 128_000)

@@ -16,8 +16,10 @@ from core.codex_auth_diagnostics import classify_codex_handshake_failure
 from core.codex_auth_metadata import inspect_codex_auth_status
 from core.exec_profile_codex_context import encode_codex_v2_turn, prepare_codex_v2_turn, verify_codex_clean_home as _verify_zc_clean_home  # noqa: F401
 from core.stdio_resident.codex_cli_args import append_cli_args as _append_cli_args, build_codex_argv as _build_codex_argv, build_zero_canon_argv as _build_zero_canon_argv, extract_cfg_arg as _extract_cfg_arg, has_flag as _has_flag, is_denied_cfg_key as _is_denied_cfg_key, zero_canon_overrides as _zero_canon_overrides  # noqa: F401  (приватные алиасы для обратной совместимости)
+from core.stdio_resident.codex_item_activity import bind_active_turn
 from core.stdio_resident.codex_protocol_fsm import EffectKind, EventKind, ProtocolEffect, ProtocolEvent, ProtocolPhase, ProtocolState, transition
 from core.stdio_resident.codex_std_home import is_codex_std_clean_home_enabled, is_codex_usage_frame_guard_enabled, prepare_codex_std_home
+from core.stdio_resident.codex_tool_suppression import build_codex_turn_options
 from core.stdio_resident.codex_usage import codex_v2_effects_to_chunk, extract_codex_legacy_usage
 from core.stdio_resident.protocol_driver import DecodedChunk, DriverCapabilities, StreamJsonDriver
 from core.zc_admission import TurnProofRecorder, build_thread_params as _build_thread_params, build_turn_params as _build_turn_params  # noqa: F401
@@ -67,9 +69,7 @@ def _is_legacy_terminal(payload: Mapping[str, Any]) -> bool:
 class CodexAppServerDriver(StreamJsonDriver):
     """Legacy Codex app-server JSON-RPC driver preserved for flag-off parity."""
 
-    _capabilities: ClassVar[DriverCapabilities] = DriverCapabilities(
-        protocol_name="codex-app-server", supports_soft_cancel=True, supports_multi_turn=True
-    )
+    _capabilities: ClassVar[DriverCapabilities] = DriverCapabilities(protocol_name="codex-app-server", supports_soft_cancel=True, supports_multi_turn=True)
 
     def __init__(self) -> None:
         self._next_id: int = 1
@@ -183,8 +183,7 @@ class _V2SlotState:
 
 
 class CodexAppServerV2Driver(StreamJsonDriver):
-    """Contract-first v2 driver: pure FSM effects; Zero-Canon truth in ProtocolState.zero_canon; per-thread
-    _V2SlotState via TLS; per-handle state (attr or identity-checked weakref) survives cross-thread handoff."""
+    """Драйвер v2 хранит состояние FSM и Zero-Canon в TLS и восстанавливает его по handle при смене потока."""
 
     _capabilities: ClassVar[DriverCapabilities] = DriverCapabilities(protocol_name="codex-app-server-v2", supports_soft_cancel=True, supports_multi_turn=True)
 
@@ -344,6 +343,9 @@ class CodexAppServerV2Driver(StreamJsonDriver):
     def build_argv(self, base_argv: list[str], options: Mapping[str, Any]) -> list[str]:
         return _build_codex_argv(base_argv, options)
 
+    def build_turn_options(self, options: Mapping[str, Any], envelope: Any) -> Mapping[str, Any]:
+        return build_codex_turn_options(options, envelope)
+
     @override
     def build_env(self, base_env: Mapping[str, str], turn_sandbox: str | None = None) -> dict[str, str]:
         if is_codex_std_clean_home_enabled(base_env):
@@ -398,24 +400,22 @@ class CodexAppServerV2Driver(StreamJsonDriver):
 
     @override
     def decode_line(self, raw_line: str) -> DecodedChunk | None:
-        payload = self._parse_object(raw_line)
-        if payload is None:
+        if (payload := self._parse_object(raw_line)) is None:
             return None
-        effects = (
-            self._apply(ProtocolEvent(EventKind.SERVER_FRAME, payload, epoch=self._state.epoch))
-            if self._state.phase is not ProtocolPhase.IDLE
-            else self._probe_effects(payload)
-        )
+        if self._state.phase is ProtocolPhase.IDLE:
+            effects = self._probe_effects(payload)
+        else:
+            effects = self._apply(ProtocolEvent(EventKind.SERVER_FRAME, payload, epoch=self._state.epoch))
         if (rec := self._ctx().turn_proof) is not None:
             if self._state.turn_id:
                 rec.record_turn(self._state.turn_id, self._state.epoch)
             if any(e.kind is EffectKind.EMIT_ERROR and e.payload.get("code") == "zero_canon_tool_event_forbidden" for e in effects):
                 rec.record_tool_event()
-        guard = self._ctx().usage_guard_enabled
-        if guard is None:
+        if (guard := self._ctx().usage_guard_enabled) is None:
             guard = self._ctx().usage_guard_enabled = is_codex_usage_frame_guard_enabled()
-        return codex_v2_effects_to_chunk(effects, payload, active_thread_id=self._state.thread_id,
-                                         active_turn_id=self._state.turn_id, guard_enabled=guard)
+        with bind_active_turn(self._state.thread_id, self._state.turn_id):
+            return codex_v2_effects_to_chunk(effects, payload, active_thread_id=self._state.thread_id,
+                                             active_turn_id=self._state.turn_id, guard_enabled=guard)
 
     @override
     def is_terminal(self, raw_line: str, decoded: DecodedChunk | None) -> bool:

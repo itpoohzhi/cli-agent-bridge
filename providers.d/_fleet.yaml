@@ -96,6 +96,11 @@ aliases:
   step-5-medium: {backend_id: step-5, backend: stepfun-plan, effort: medium}
   step-5-high: {backend_id: step-5, backend: stepfun-plan, effort: high}
   step-5-max: {backend_id: step-5, backend: stepfun-plan, effort: max}
+  kimi-k3.2-flash-off: {backend_id: kimi-k3.2-flash, backend: opendesign, effort: 'off'}
+  kimi-k3.2-flash-low: {backend_id: kimi-k3.2-flash, backend: opendesign, effort: low}
+  kimi-k3.2-flash-medium: {backend_id: kimi-k3.2-flash, backend: opendesign, effort: medium}
+  kimi-k3.2-flash-high: {backend_id: kimi-k3.2-flash, backend: opendesign, effort: high}
+  kimi-k3.2-flash-max: {backend_id: kimi-k3.2-flash, backend: opendesign, effort: max}
 default_model: muse-wonder-full-1.0
 policy_ref:
   path: ~/Мой диск/Context/models.md

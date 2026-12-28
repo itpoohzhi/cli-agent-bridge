@@ -23,7 +23,7 @@ import threading
 import time
 import urllib.parse
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping, Optional, TypedDict, Unpack, cast
@@ -116,6 +116,7 @@ from core.session_plane import (
     resolve_canonical_identity,
 )
 from core.subbridge_zero_canon import should_forward_review_profile
+from core.turn_dispatch import active_attempt_sizing
 from adapters import passthrough_terminal_policy as terminal_policy
 from adapters.passthrough_terminal_policy import published_call_count as _published_call_count
 
@@ -184,6 +185,7 @@ _REQUEST_DROP = _HOP_BY_HOP | {
     _TOOL_SANITIZED_HEADER,
 }
 _RESPONSE_DROP = _HOP_BY_HOP | {"content-length", _TOOL_SANITIZED_HEADER}
+_UNSET: Any = object()
 
 
 def _positive_float(environ: Mapping[str, str], name: str, default: float) -> float:
@@ -320,7 +322,7 @@ class PassthroughLimits:
 
     @classmethod
     def from_env(
-        cls, environ: Optional[Mapping[str, str]] = None, *, agy_scoped: bool = True, default_agy_config_path: str | Path | None = None,
+        cls, environ: Optional[Mapping[str, str]] = None, *, agy_scoped: bool = True, default_agy_config_path: str | Path | None = None, sizing_decision: object = None,
     ) -> "PassthroughLimits":
         """Нечисловое и неположительное -> default; EOF drain допускает ноль."""
         env = os.environ if environ is None else environ
@@ -363,6 +365,26 @@ class PassthroughLimits:
             invoke_normalization_enabled=env_bool(env, (ENV_INVOKE_NORMALIZATION_ENABLED,), False),
             nonstream=ns,
             timeout_ladder=ladder,
+        ).with_sizing(sizing_decision)
+
+    def with_sizing(self, sizing_decision: object) -> "PassthroughLimits":
+        """Применяет duck-typed enforce-лимиты без занижения относительно applied."""
+        mode = getattr(sizing_decision, "mode", None)
+        if sizing_decision is None or mode not in (None, "enforce"):
+            return self
+        applied = getattr(sizing_decision, "applied", None) if mode == "enforce" else sizing_decision
+        bc = getattr(applied, "bytes", None)
+        resp = getattr(getattr(bc, "http_body", None), "response", None)
+        acc = getattr(getattr(bc, "output", None), "accumulator_bytes", None)
+        r_val = resp if isinstance(resp, int) and not isinstance(resp, bool) and resp > 0 else None
+        a_val = acc if isinstance(acc, int) and not isinstance(acc, bool) and acc > 0 else None
+        if r_val is None and a_val is None:
+            return self
+        return replace(
+            self,
+            max_body_bytes=self.max_body_bytes if r_val is None else r_val,
+            accumulator_max_bytes=self.accumulator_max_bytes if a_val is None else a_val,
+            accumulator_max_process_bytes=self.accumulator_max_process_bytes if a_val is None else max(self.accumulator_max_process_bytes, a_val),
         )
 
 
@@ -394,8 +416,9 @@ class ProcessBudget:
     """Суммарный бюджет аккумуляторов процесса по параллельным passthrough-запросам."""
 
     def __init__(self, limit: int) -> None:
-        self._limit = limit
-        self._used = 0
+        self._base_limit = self._limit = limit
+        self._used = self._token_seq = 0
+        self._active_limits: dict[int, int] = {}
         self._lock = threading.Lock()
 
     @property
@@ -413,6 +436,31 @@ class ProcessBudget:
     def release(self, size: int) -> None:
         with self._lock:
             self._used = max(0, self._used - size)
+
+    def ensure_limit(self, limit: int) -> None:
+        with self._lock:
+            self._base_limit = max(self._base_limit, limit)
+            self._limit = max(self._limit, limit)
+
+    @contextlib.contextmanager
+    def scoped_limit(self, limit: int) -> Iterator[None]:
+        with self._lock:
+            self._token_seq += 1
+            tok = self._token_seq
+            self._active_limits[tok] = limit
+            self._limit = max(self._base_limit, max(self._active_limits.values()))
+        try:
+            yield
+        finally:
+            with self._lock:
+                _ = self._active_limits.pop(tok, None)
+                self._limit = max(self._base_limit, max(self._active_limits.values(), default=0))
+
+
+def _budget_scope(budget: Any, sizing: object, lim: PassthroughLimits | None) -> contextlib.AbstractContextManager[None]:
+    if budget is not None and sizing is not None and lim is not None and getattr(sizing, "mode", None) in (None, "enforce"):
+        return budget.scoped_limit(lim.accumulator_max_process_bytes)
+    return contextlib.nullcontext()
 
 
 class ResponseSink:
@@ -1597,31 +1645,12 @@ class PassthroughAdapter(BackendAdapter):
         sink.write(body)
 
     def _fail_io(
-        self,
-        sink: ResponseSink,
-        is_timeout: bool,
-        *,
-        model: str = "-",
-        request_id: str = "-",
+        self, sink: ResponseSink, is_timeout: bool, *, model: str = "-", request_id: str = "-",
     ) -> bool:
         if is_timeout:
-            self._fail(
-                sink,
-                504,
-                "upstream_timeout",
-                "upstream did not respond in time",
-                model=model,
-                request_id=request_id,
-            )
+            self._fail(sink, 504, "upstream_timeout", "upstream did not respond in time", model=model, request_id=request_id)
         else:
-            self._fail(
-                sink,
-                502,
-                "upstream_unavailable",
-                "upstream is unavailable",
-                model=model,
-                request_id=request_id,
-            )
+            self._fail(sink, 502, "upstream_unavailable", "upstream is unavailable", model=model, request_id=request_id)
         return False
 
     def _response_headers(
@@ -1669,20 +1698,16 @@ class PassthroughAdapter(BackendAdapter):
             resp = reopen()
             return resp
 
+        lim = options.get("limits") or self.limits
         if aggregate:
             callback = reopen_response if reopen is not None else None
             body = self._aggregate_sse(
-                resp,
-                window,
-                headers=options.get("headers"),
-                reopen=callback,
-                deadline=deadline,
-                mode_spec=options["mode_spec"],
-                client_gone_fn=options.get("client_gone_fn"),
-                default_model=options.get("default_model", ""),
+                resp, window, headers=options.get("headers"), reopen=callback, deadline=deadline,
+                mode_spec=options["mode_spec"], client_gone_fn=options.get("client_gone_fn"),
+                default_model=options.get("default_model", ""), limits=lim,
             )
         else:
-            body = _read_bounded(resp, self.limits.max_body_bytes)
+            body = _read_bounded(resp, lim.max_body_bytes)
             if self._uses_responses_api() and resp.status == 200 and not sse:
                 try:
                     body = responses_body_to_chat_completion(body, resp.getheader("Content-Type") or "", resp.getheader("Content-Encoding") or "identity", options.get("default_model", ""))
@@ -1720,51 +1745,23 @@ class PassthroughAdapter(BackendAdapter):
             return sanitize_completion_body(
                 normalized,
                 options["tool_schemas"],
-                self.limits,
+                options.get("limits") or self.limits,
                 options["mode_spec"],
                 sanitize=options["sanitize"],
             )
         return body
 
     def _response_error(
-        self,
-        sink: ResponseSink,
-        error: Exception,
-        options: dict[str, Any],
-        *,
-        model: str = "-",
-        request_id: str = "-",
+        self, sink: ResponseSink, error: Exception, options: dict[str, Any], *, model: str = "-", request_id: str = "-",
     ) -> bool:
         if isinstance(error, NonstreamError):
-            self._fail(
-                sink, error.status, error.code, error.message,
-                model=model, request_id=request_id,
-            )
+            self._fail(sink, error.status, error.code, error.message, model=model, request_id=request_id)
         elif isinstance(error, UpstreamBodyTooLarge):
-            self._fail(
-                sink,
-                502,
-                "upstream_response_too_large",
-                "upstream response exceeds the bridge limit",
-                model=model,
-                request_id=request_id,
-            )
+            self._fail(sink, 502, "upstream_response_too_large", "upstream response exceeds the bridge limit", model=model, request_id=request_id)
         elif isinstance(error, LiveParserError):
-            self._fail(
-                sink,
-                502,
-                "upstream_tool_mode_violation",
-                "upstream tool mode violation",
-                model=model,
-                request_id=request_id,
-            )
+            self._fail(sink, 502, "upstream_tool_mode_violation", "upstream tool mode violation", model=model, request_id=request_id)
         else:
-            return self._fail_io(
-                sink,
-                _response_timed_out(error, options),
-                model=model,
-                request_id=request_id,
-            )
+            return self._fail_io(sink, _response_timed_out(error, options), model=model, request_id=request_id)
         return False
 
     def _emit_response(
@@ -1772,18 +1769,21 @@ class PassthroughAdapter(BackendAdapter):
         resp: http.client.HTTPResponse,
         sink: ResponseSink,
         result: tuple[bytes, bool],
+        *,
+        sizing_decision: Any = _UNSET,
     ) -> bool:
         body, aggregate = result
-        if resp.status == 200:
-            terminal_policy.publish_body(getattr(sink, "_handler", None), body)
-        headers = self._response_headers(resp) + [("Content-Length", str(len(body)))]
-        if aggregate:
-            headers = [
-                header for header in headers if header[0].lower() != "content-type"
-            ]
-            headers.append(("Content-Type", "application/json; charset=utf-8"))
-        sink.start(resp.status, headers)
-        sink.write(body)
+        raw_sizing = active_attempt_sizing.get() if sizing_decision is _UNSET else sizing_decision
+        sizing = raw_sizing if aggregate else None
+        lim = self.limits.with_sizing(sizing) if sizing is not None else None
+        with _budget_scope(getattr(self, "process_budget", None), sizing, lim):
+            if resp.status == 200:
+                terminal_policy.publish_body(getattr(sink, "_handler", None), body)
+            headers = self._response_headers(resp) + [("Content-Length", str(len(body)))]
+            if aggregate:
+                headers = [h for h in headers if h[0].lower() != "content-type"] + [("Content-Type", "application/json; charset=utf-8")]
+            sink.start(resp.status, headers)
+            sink.write(body)
         return True
 
     @staticmethod
@@ -1812,7 +1812,7 @@ class PassthroughAdapter(BackendAdapter):
             model, request_id = fail_context(request, kw.get("headers") or {}, self.host)
             return self._response_error(sink, exc, kw, model=model, request_id=request_id)
         self._register_body_affinity(resp.status, body, kw)
-        return self._emit_response(resp, sink, (body, aggregate))
+        return self._emit_response(resp, sink, (body, aggregate), sizing_decision=kw.get("sizing_decision", _UNSET))
 
     def _respond(
         self, resp: http.client.HTTPResponse, request: Mapping[str, Any], *context: Any, **kw: Any
@@ -1822,6 +1822,8 @@ class PassthroughAdapter(BackendAdapter):
         kw["telemetry_handler"] = getattr(sink, "_handler", None)
         deadline = context[1] if len(context) > 1 else kw.get("deadline")
         sanitize = self._sanitize_enabled()
+        lim = kw.get("limits") or self.limits
+        sizing = kw.get("sizing_decision") or active_attempt_sizing.get()
         kw.update(
             default_model=str(request.get("model") or ""),
             deadline=deadline,
@@ -1829,13 +1831,16 @@ class PassthroughAdapter(BackendAdapter):
             mode_spec=self._request_mode(request),
             tool_schemas=build_tool_schemas(request.get("tools")) if sanitize else None,
             client_gone_fn=sink.client_gone,
+            limits=lim.with_sizing(sizing) if lim is not None and sizing is not None else lim,
+            sizing_decision=sizing,
         )
         content_type = (resp.getheader("Content-Type") or "").lower()
         aggregate = getattr(kw.get("window"), "internal_stream", False)
-        if resp.status == 200 and "text/event-stream" in content_type and not aggregate:
-            kw["deadline"] = kw.get("slide") or deadline
-            return self._relay_stream(resp, kw["tool_schemas"], sink, sanitize, **kw)
-        return self._respond_nonstream(resp, request, sink, kw)
+        with _budget_scope(getattr(self, "process_budget", None), sizing if aggregate else None, kw["limits"]):
+            if resp.status == 200 and "text/event-stream" in content_type and not aggregate:
+                kw["deadline"] = kw.get("slide") or deadline
+                return self._relay_stream(resp, kw["tool_schemas"], sink, sanitize, **kw)
+            return self._respond_nonstream(resp, request, sink, kw)
 
     def _get_retry_bulkhead(self) -> NonstreamRetryBulkhead:
         raw = os.environ.get("BRIDGE_NONSTREAM_RETRY_MAX_INFLIGHT")
@@ -1853,8 +1858,9 @@ class PassthroughAdapter(BackendAdapter):
         *,
         client_gone_fn: Callable[[], bool] | None = None,
         default_model: str = "",
+        limits: PassthroughLimits | None = None,
     ) -> bytes:
-        lim = self.limits
+        lim = limits or self.limits
 
         def on_sig(kind: str, keys: tuple[str, ...] = ()) -> None:
             if kind == SIGNAL_S:
@@ -1895,12 +1901,9 @@ class PassthroughAdapter(BackendAdapter):
             poll_interval_s=self.limits.poll_interval_s,
             bulkhead=self._get_retry_bulkhead(),
             read_once=lambda retry_resp: self._read_agg_once(
-                retry_resp,
-                window,
-                [0],
-                options.get("mode_spec", DEFAULT_EMULATE_SPEC),
-                client_gone_fn=options.get("client_gone_fn"),
-                default_model=options.get("default_model", ""),
+                retry_resp, window, [0], options.get("mode_spec", DEFAULT_EMULATE_SPEC),
+                client_gone_fn=options.get("client_gone_fn"), default_model=options.get("default_model", ""),
+                limits=options.get("limits"),
             ),
         )
 
@@ -1916,12 +1919,9 @@ class PassthroughAdapter(BackendAdapter):
         sig_box = [0]
         try:
             return self._read_agg_once(
-                resp,
-                window,
-                sig_box,
-                kw.get("mode_spec", DEFAULT_EMULATE_SPEC),
-                client_gone_fn=kw.get("client_gone_fn"),
-                default_model=kw.get("default_model", ""),
+                resp, window, sig_box, kw.get("mode_spec", DEFAULT_EMULATE_SPEC),
+                client_gone_fn=kw.get("client_gone_fn"), default_model=kw.get("default_model", ""),
+                limits=kw.get("limits"),
             )
         except NonstreamError as exc:
             if exc.status == 499:
@@ -2002,31 +2002,30 @@ class PassthroughAdapter(BackendAdapter):
         sink = _GuardedSink(sink, kw.get("stream_guard"))
         kw.update(zip(("deadline", "on_timeout", "window"), context[2:]))
         trusted = self._trusted_tools(resp, sanitize)
-        headers = [
-            (key, value)
-            for key, value in self._response_headers(resp)
-            if key.lower() != "content-type"
-        ] + [
-            ("Content-Type", "text/event-stream"),
-            ("Cache-Control", "no-cache"),
-            ("X-Accel-Buffering", "no"),
+        headers = [(k, v) for k, v in self._response_headers(resp) if k.lower() != "content-type"] + [
+            ("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"), ("X-Accel-Buffering", "no"),
         ]
         outcome = StreamOutcome(committed=True)
-        kw.update(tool_schemas=schemas, limits=self.limits, process=self.process_budget)
+        sizing = kw.get("sizing_decision") or active_attempt_sizing.get()
+        lim = kw.get("limits") or self.limits
+        if lim is not None and sizing is not None:
+            lim = lim.with_sizing(sizing)
+        kw.update(tool_schemas=schemas, limits=lim, process=self.process_budget)
         kw.update(
             sanitize=sanitize,
             trusted_tools=trusted,
             state=outcome,
             input_includes_cache=self._input_includes_cache(),
         )
-        try:
-            sink.start(200, headers)
-            outcome = relay_sse(self._response_readline(resp, kw.get("default_model", "")), sink.write, **kw)
-        except (socket.timeout, OSError, http.client.HTTPException) as exc:
-            return self._stream_io_error(sink, outcome, {**kw, "error": exc})
-        finally:
-            terminal_policy.publish_stream(telemetry_handler, outcome)
-            sink.close()
+        with _budget_scope(getattr(self, "process_budget", None), sizing, lim):
+            try:
+                sink.start(200, headers)
+                outcome = relay_sse(self._response_readline(resp, kw.get("default_model", "")), sink.write, **kw)
+            except (socket.timeout, OSError, http.client.HTTPException) as exc:
+                return self._stream_io_error(sink, outcome, {**kw, "error": exc})
+            finally:
+                terminal_policy.publish_stream(telemetry_handler, outcome)
+                sink.close()
         ok = self._stream_success(outcome)
         if ok:
             last = getattr(outcome, "last_chunk", None) or {}

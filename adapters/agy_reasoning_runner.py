@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import stat
 import time
 from collections import Counter
@@ -11,12 +12,12 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from itertools import accumulate, takewhile
 from pathlib import Path
-from sqlite3 import Connection
 from threading import Event, Lock, Thread, current_thread
 from typing import Final
 
 from adapters import agy_sqlite_ro as ro
 from adapters.agy_cid_binding import AgyCidBinder, BindRequest, BoundConversation
+from adapters.agy_join_resilience import DeliveryGate
 from core import agy_reasoning_flags as flags
 from core import agy_reasoning_fsm as fsm
 from core.agy_flag_config import select_agy_config_path, snapshot_read_limits
@@ -27,7 +28,6 @@ _FINAL_STATUS: Final = 3
 _READ_MODE: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK  # A FIFO may hang.
 
 
-# fmt: off
 @dataclass(frozen=True, slots=True)
 class RunnerConfig:
     active_poll_s: float = 0.1
@@ -41,6 +41,7 @@ class RunnerConfig:
     breaker_failure_limit: int = 3
     fsm_config: fsm.FsmConfig = fsm.FsmConfig()
 
+
 @dataclass(frozen=True, slots=True)
 class RunnerMetrics:
     polls: int = 0
@@ -53,7 +54,6 @@ class RunnerMetrics:
     active_conn: bool = False
     stopped: bool = False
     joined: bool = False
-# fmt: on
 
 
 def evaluate_sqlite_reasoning_policy(
@@ -80,14 +80,11 @@ def _rows_within_budget(
     seen: tuple[ro.SqliteStepRow, ...], max_bytes: int
 ) -> list[ro.SqliteStepRow]:
     used = accumulate(0 if r.blob_oversized else r.raw_byte_len for r in seen)
-    return [r for r, total in zip(seen, used) if total <= max_bytes]
+    return [r for r, total in zip(seen, used, strict=True) if total <= max_bytes]
 
 
 class AgyReasoningRunner:
-    """Serve one turn. After start() only the worker polls and delivers.
-
-    Any thread may cancel, the turn owner makes all other calls. _wake doubles as
-    the stop request. After stop_and_drain() returns True no callback can run."""
+    """Serve one turn with worker-owned polling and thread-safe cancellation."""
 
     def __init__(
         self,
@@ -101,16 +98,16 @@ class AgyReasoningRunner:
         self._binder = binder or AgyCidBinder()
         self._policy = policy_eval or evaluate_sqlite_reasoning_policy
         self._limit, self._fsm = config.breaker_failure_limit, config.fsm_config
-        self._lock, self._conn_lock = Lock(), Lock()
+        self._lock, self._conn_lock, self._lease_lock = Lock(), Lock(), Lock()
         self._wake, self._sealed, self._drained = Event(), Event(), Event()
-        self._counts: Counter[str] = Counter()
-        self._state = fsm.ReasoningFsmState()
-        self._active_conn: Connection | None = None
+        self._state, self._counts = fsm.ReasoningFsmState(), Counter[str]()
+        self._delivery_gate = DeliveryGate()
+        self._on_thread_exit: Callable[[], None] | None = None
+        self._active_conn: sqlite3.Connection | None = None
         self._request: BindRequest | None = None
         self._bound: BoundConversation | None = None
         self._thread: Thread | None = None
-        self._deadline = float("inf")
-        self._cursor = self._failures = 0
+        self._deadline, self._cursor, self._failures = float("inf"), 0, 0
 
     def arm(self, request: BindRequest, *, initial_generation: int = 0) -> bool:
         """Bind once per runner. A refusal disables SQLite for the whole turn."""
@@ -174,11 +171,53 @@ class AgyReasoningRunner:
         self._seal(fsm.FinishFinalDrain())
         if thread is not None:
             thread.join(self._config.join_timeout_s)
-        exited = self._thread is None or not self._thread.is_alive()
-        if exited and self._bound is not None and self._request is not None:
-            self._binder.release(self._bound.cid, self._request.turn_id)
-            self._bound = None
+        exited = not self.is_reader_alive()
+        if exited:
+            self._release_bound()
         return exited
+
+    @property
+    def sink_in_flight(self) -> bool:
+        return self._delivery_gate.sink_in_flight
+    @property
+    def bound_cid(self) -> str | None:
+        bound = self._bound
+        return bound.cid if bound is not None else None
+    @property
+    def is_finalized(self) -> bool:
+        with self._lease_lock:
+            released = self._bound is None
+        return self._wake.is_set() and released and not self.is_reader_alive()
+
+    def is_reader_alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def interrupt_active_conn(self) -> None:
+        with self._conn_lock:
+            if self._active_conn is not None:
+                try:
+                    self._active_conn.interrupt()
+                except sqlite3.ProgrammingError:
+                    pass
+
+    def join_blocking(self) -> None:
+        if self._thread is not None and self._thread is not current_thread():
+            self._thread.join()
+
+    def _release_bound(self) -> None:
+        with self._lease_lock:
+            bound, req = self._bound, self._request
+            if bound is not None and req is not None:
+                try:
+                    self._binder.release(bound.cid, req.turn_id)
+                finally:
+                    self._bound = None
+    def finalize_exited(self) -> bool:
+        if self.is_reader_alive():
+            return False
+        self._wake.set()
+        self._release_bound()
+        return True
 
     def _final_drain(self, thread: Thread | None) -> None:
         budget = self._config.final_drain_budget_s
@@ -208,7 +247,6 @@ class AgyReasoningRunner:
         return effects
 
     def _account(self, snapshot: ro.SqliteSnapshot) -> list[ro.SqliteStepRow]:
-        """Return the rows with text among those within the tick budget."""
         kinds, status, seen = ro.SqliteReadStatus, snapshot.status, snapshot.rows
         busy, cfg = status is kinds.BUSY, self._config
         error = status in (kinds.ERROR, kinds.INCOMPATIBLE, kinds.UNSAFE_PATH)
@@ -218,18 +256,18 @@ class AgyReasoningRunner:
         self._counts.update(rows_read=len(rows))
         # Finals may still grow, so re-read them until they hide newer steps.
         finals = [r.idx for r in takewhile(lambda r: r.status == _FINAL_STATUS, rows)]
-        if finals and (
-            snapshot.reason == "budget_deferred"
-            or len(rows) < len(seen)
-            or len(seen) >= cfg.max_rows_per_tick
-        ):
+        deferred = snapshot.reason == "budget_deferred" or len(rows) < len(seen)
+        if finals and (deferred or len(seen) >= cfg.max_rows_per_tick):
             self._cursor = finals[-1] + 1
         return [r for r in rows if r.text]
 
     def _deliver(self, effects: tuple[fsm.FsmEffect, ...]) -> bool:
-        if not effects or self._sealed.is_set():
+        if not effects or not self._delivery_gate.try_enter_sink():
             return False
-        self._on_effects(effects)
+        try:
+            self._on_effects(effects)
+        finally:
+            self._delivery_gate.leave_sink()
         texts = [e.text for e in effects if isinstance(e, fsm.EmitReasoningDelta)]
         self._counts.update(emitted_bytes=len("".join(texts).encode()))
         return bool(texts)
@@ -237,17 +275,16 @@ class AgyReasoningRunner:
     def _read_cancelled(self) -> bool:
         return self._sealed.is_set() or self._clock() >= self._deadline
 
-    def _register(self, conn: Connection | None) -> None:
+    def _register(self, conn: sqlite3.Connection | None) -> None:
         with self._conn_lock:
             self._active_conn = conn
 
     def _seal(self, event: fsm.ReasoningEvent) -> None:
+        self._delivery_gate.seal()
         self._sealed.set()
         self._wake.set()
         self._step(event)
-        with self._conn_lock:
-            if self._active_conn is not None:
-                self._active_conn.interrupt()
+        self.interrupt_active_conn()
 
     def _run(self) -> None:
         try:
@@ -258,3 +295,5 @@ class AgyReasoningRunner:
                 self.poll_once()
         finally:
             self._drained.set()
+            if self._on_thread_exit is not None:
+                self._on_thread_exit()

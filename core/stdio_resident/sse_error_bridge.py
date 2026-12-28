@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final, Protocol
 
+from core.context_overflow_wire import OVERFLOW_ERROR_CODE
 from core.log_redaction import redact_log_text
 from core.runtime_env import positive_int
 from core.stdio_resident.disconnect_guard import is_client_disconnected_error
@@ -116,8 +117,11 @@ def handle_sse_stream_exception(
     headers_sent = bool(getattr(ctx.handler, "_headers_already_sent", False))
     if not has_live_bytes and not headers_sent:
         return False
-    ctx.lease.record_failure(exc)
     resp = build_turn_error(exc, live_sent=effective_live)
+    if resp.code == OVERFLOW_ERROR_CODE:
+        ctx.lease.record_discard(OVERFLOW_ERROR_CODE)
+    else:
+        ctx.lease.record_failure(exc)
     if isinstance(exc, ResidentTurnError):
         _emit_turn_error_response(
             ctx, resp, has_live_bytes=has_live_bytes, log_tag="sse_resident_error"

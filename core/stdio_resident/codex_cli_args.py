@@ -24,22 +24,29 @@ def extract_cfg_arg(argv: Sequence[str], idx: int) -> tuple[str | None, int]:
     return None, 1
 
 
+def extract_repeatable_pair(argv: Sequence[str], idx: int) -> tuple[str | None, int]:
+    """Возвращает значение повторяемой опции и число занятых ею аргументов."""
+    token = argv[idx]
+    if token in ("--disable", "--enable") and idx + 1 < len(argv):
+        return argv[idx + 1], 2
+    if token.startswith(("--disable=", "--enable=")):
+        return token.split("=", 1)[1], 1
+    return extract_cfg_arg(argv, idx)
+
+
 def append_cli_args(argv: list[str], raw_args: object) -> None:
-    """Append user arguments, preserving every config pair and deduplicating flags."""
+    """Сохраняет все пары настроек и переключателей, убирает повторы одиночных флагов."""
     if not isinstance(raw_args, (list, tuple)):
         return
     args = [str(raw) for raw in raw_args]
     idx = 0
     while idx < len(args):
-        cfg_val, step = extract_cfg_arg(args, idx)
-        if cfg_val is not None:
+        value, step = extract_repeatable_pair(args, idx)
+        if value is not None:
             argv.extend(args[idx : idx + step])
-            idx += step
-            continue
-        arg = args[idx]
-        if arg and arg not in argv:
-            argv.append(arg)
-        idx += 1
+        elif args[idx] and args[idx] not in argv:
+            argv.append(args[idx])
+        idx += step
 
 
 def build_codex_argv(base_argv: Sequence[str], options: Mapping[str, Any]) -> list[str]:

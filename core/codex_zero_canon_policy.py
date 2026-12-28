@@ -7,6 +7,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, cast
+from core.context_overflow_wire import (
+    OVERFLOW_ERROR_CODE,
+    OVERFLOW_HTTP_STATUS,
+    is_context_overflow_text,
+)
 from core.stdio_resident import rate_limit_policy as rl
 from core.system_reason_codes import ERR_TOOL_EVENT_FORBIDDEN
 
@@ -52,6 +57,7 @@ ERROR_TAXONOMY: Final[Mapping[str, tuple[int, str, bool, bool, bool, bool]]] = M
     "quota_exhausted": (429, "credential", False, True, False, False),
     "rate_limit_unknown": (429, "credential", False, False, False, True),
     "resident_protocol_failed": (502, "route", False, True, False, False),
+    OVERFLOW_ERROR_CODE: (OVERFLOW_HTTP_STATUS, "turn", False, False, False, False),
     "upstream_incomplete_stream": (502, "route", False, True, False, False),
     "first_progress_timeout": (504, "turn", False, True, True, False),
     "idle_timeout": (504, "turn", False, True, True, False),
@@ -291,6 +297,8 @@ def _resolve_error_class(lower_msg: str, status_code: int | None, timeout_kind: 
         return _classify_rate_limit(lower_msg)
     if status_code == 503 or rl.text_is_overload(lower_msg):
         return "server_overloaded"
+    if status_code == OVERFLOW_HTTP_STATUS or is_context_overflow_text(lower_msg):
+        return OVERFLOW_ERROR_CODE
     if any(m in lower_msg for m in _INCOMPLETE_KEYS):
         return "upstream_incomplete_stream"
     return "resident_protocol_failed"

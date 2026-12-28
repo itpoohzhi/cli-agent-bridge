@@ -28,7 +28,18 @@ def _flash_routes() -> list[tuple[str, float, dict[str, Any]]]:
     model = next(m for m in models if m["id"] == fx.DEEPSEEK_FLASH_MODEL)
     routes = cast(list[dict[str, Any]], model["routing"]["routes"])
     ordered = sorted(routes, key=lambda r: (-r["weight"], r["priority"]))
-    merged = ({**model, "backend": r["backend"], "max_tokens": r["max_tokens"]} for r in ordered)
+    merged = (
+        {
+            **model,
+            "backend": r["backend"],
+            "max_tokens": r["max_tokens"],
+            "output_budget_injection": r.get(
+                "output_budget_injection",
+                model.get("output_budget_injection", True),
+            ),
+        }
+        for r in ordered
+    )
     return [(r["backend"], r["weight"], entry) for r, entry in zip(ordered, merged, strict=True)]
 
 

@@ -466,6 +466,31 @@
       "backend_id": "step-5",
       "backend": "stepfun-plan",
       "effort": "max"
+    },
+    "kimi-k3.2-flash-off": {
+      "backend_id": "kimi-k3.2-flash",
+      "backend": "opendesign",
+      "effort": "off"
+    },
+    "kimi-k3.2-flash-low": {
+      "backend_id": "kimi-k3.2-flash",
+      "backend": "opendesign",
+      "effort": "low"
+    },
+    "kimi-k3.2-flash-medium": {
+      "backend_id": "kimi-k3.2-flash",
+      "backend": "opendesign",
+      "effort": "medium"
+    },
+    "kimi-k3.2-flash-high": {
+      "backend_id": "kimi-k3.2-flash",
+      "backend": "opendesign",
+      "effort": "high"
+    },
+    "kimi-k3.2-flash-max": {
+      "backend_id": "kimi-k3.2-flash",
+      "backend": "opendesign",
+      "effort": "max"
     }
   },
   "default_model": "muse-wonder-full-1.0",
@@ -1005,6 +1030,51 @@
           "thinking"
         ],
         "cache_control_strategy": "anthropic_ephemeral"
+      }
+    },
+    "opendesign": {
+      "kind": "passthrough",
+      "enabled": true,
+      "owned_by": "opendesign",
+      "max_concurrent": 4,
+      "base_url": "http://127.0.0.1:10830/opendesign/v1",
+      "failover_statuses": [
+        401,
+        402,
+        403,
+        429,
+        503
+      ],
+      "failover_error_types": [
+        "permission_error",
+        "credit_exhausted",
+        "payment_required",
+        "rate_limit_error",
+        "authentication_error"
+      ],
+      "failover_message_markers": [
+        "credit",
+        "quota",
+        "payment",
+        "insufficient",
+        "rate limit",
+        "balance"
+      ],
+      "failover_pool": "opendesign",
+      "failover_pool_label": "OpenDesign",
+      "quota_group": "opendesign",
+      "api_key_ref": "file:~/.config/opencode/opendesign.key",
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {
+          "off": {
+            "reasoning_effort": "none"
+          }
+        },
+        "adaptive_whitelist": [
+          "reasoning_effort"
+        ],
+        "strip_always": []
       }
     },
     "stepfun-plan": {
@@ -2286,7 +2356,9 @@
           ],
           "verified_at": "2026-12-11"
         }
-      }
+      },
+      "safe_input_tokens": 340000,
+      "effective_context_bp": 9500
     },
     {
       "id": "gpt-6.1-terra",
@@ -2322,7 +2394,9 @@
           ],
           "verified_at": "2026-12-11"
         }
-      }
+      },
+      "safe_input_tokens": 340000,
+      "effective_context_bp": 9500
     },
     {
       "id": "gpt-6.2-sol",
@@ -2341,7 +2415,9 @@
       "images": {
         "cli_registry": "explicit_supported",
         "status": "unverified"
-      }
+      },
+      "safe_input_tokens": 340000,
+      "effective_context_bp": 9500
     },
     {
       "id": "gpt-6.3-astra",
@@ -2360,7 +2436,9 @@
       "images": {
         "cli_registry": "explicit_supported",
         "status": "unverified"
-      }
+      },
+      "safe_input_tokens": 200000,
+      "effective_context_bp": 9500
     },
     {
       "id": "kimi-k3.1-pro",
@@ -2827,7 +2905,8 @@
           "verified_at": "2026-12-10"
         }
       },
-      "upstream_model": "deepseek-v4.1-flash"
+      "upstream_model": "deepseek-v4.1-flash",
+      "output_budget_injection": true
     },
     {
       "id": "opencode-go/glm-5.3",
@@ -2919,6 +2998,24 @@
             ]
           }
         ]
+      }
+    },
+    {
+      "id": "kimi-k3.2-flash",
+      "backend": "opendesign",
+      "name": "Kimi K3.2 Flash (OpenDesign)",
+      "efforts": [
+        "off",
+        "low",
+        "medium",
+        "high",
+        "max"
+      ],
+      "default_effort": "low",
+      "context_window": 1048000,
+      "max_tokens": 32000,
+      "images": {
+        "status": "unverified"
       }
     },
     {
@@ -3221,7 +3318,8 @@
       "max_tokens": 384000,
       "images": {
         "status": "unverified"
-      }
+      },
+      "output_budget_injection": true
     },
     {
       "id": "deepseek/deepseek-v4.1-flash-1214-uncensored",
@@ -3258,7 +3356,8 @@
           ],
           "verified_at": "2026-12-24"
         }
-      }
+      },
+      "output_budget_injection": true
     },
     {
       "id": "z-ai/glm-5.3-flash-uncensored",
@@ -3343,6 +3442,7 @@
         "status": "unverified"
       },
       "upstream_model": "deepseek-v4.1-flash-1214",
+      "output_budget_injection": true,
       "routing": {
         "algorithm": "weighted-sha256-v1",
         "enabled": true,
@@ -3411,7 +3511,8 @@
           ],
           "verified_at": "2026-12-21"
         }
-      }
+      },
+      "output_budget_injection": true
     },
     {
       "id": "subq-savant-1.4-free",
@@ -3587,7 +3688,8 @@
       "max_tokens": 32000,
       "images": {
         "status": "unverified"
-      }
+      },
+      "output_budget_injection": true
     },
     {
       "id": "flint-40b-free",

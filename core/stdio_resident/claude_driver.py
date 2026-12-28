@@ -171,15 +171,24 @@ class ClaudeStreamJsonDriver(StreamJsonDriver):
 
     def build_zero_canon_env(self, base_env: Mapping[str, str], root: str) -> dict[str, str]:
         """Изолированные HOME/CLAUDE_CONFIG_DIR с отфильтрованными settings.json/.claude.json."""
-        return build_claude_isolated_env(base_env, root)
+        from pathlib import Path
+
+        from core.stdio_resident.claude_settings_proxy import sync_claude_settings_file_proxy
+
+        env = build_claude_isolated_env(base_env, root)
+        _ = sync_claude_settings_file_proxy(Path(root) / ".claude" / "settings.json", base_env)
+        return env
 
     def build_zero_canon_argv(self, argv: list[str], model: str = "", effort: str = "") -> list[str]:
         """Fail-closed: отвергает запрещённые флаги (вкл. -c/-r) и вставляет Zero-Canon до `--`."""
+        from core.stdio_resident.codex_std_home import claude_std_proxy_overlay_path
+
         zc_flags = build_claude_zero_canon_flags(
             exclude_dynamic_system_prompt_sections=should_exclude_dynamic_system_prompt_sections()
         )
         split_idx = argv.index("--") if "--" in argv else len(argv)
         cleaned = clean_claude_zero_canon_head(argv[:split_idx], claude_std_filtered_settings_path())
+        cleaned = clean_claude_zero_canon_head(cleaned, claude_std_proxy_overlay_path())
         tail = argv[split_idx:]
         forbidden = find_forbidden_claude_flags(cleaned)
         if forbidden:

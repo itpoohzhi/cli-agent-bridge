@@ -108,6 +108,19 @@ def test_ssot_covers_domain_code_sets():
         assert code in ssot.SYSTEM_REASON_CODES
 
 
+def test_resident_pool_log_events_survive_repeated_redaction() -> None:
+    from core.log_redaction import redact_log_text
+    from core.system_reason_codes import SYSTEM_REASON_CODES
+
+    for event in ("agy_resident_pool_decision", "agy_resident_pool_retire"):
+        assert event in SYSTEM_REASON_CODES
+        text = event
+        for _ in range(2):
+            text = redact_log_text(text, env={})
+            assert text == event
+            assert "***" not in text
+
+
 def test_ssot_matches_agy_log_event_names():
     import ast
     from pathlib import Path

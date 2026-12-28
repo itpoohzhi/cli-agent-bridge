@@ -1,0 +1,54 @@
+# Провайдер opendesign: OpenDesign (amr-link.open-design.ai, OpenAI-совместимый) через геороутер :10830/opendesign/v1.
+# Директива владельца 27.12.2026: подключить kimi-k3.2-flash (low, Zero-Canon) в пул лёгкого лупа answer-review.
+# Квота тарифа OpenDesign Go (https://open-design.ai/pricing/): 10 shared concurrent tasks на воркспейс.
+# Консервативный расчёт лимита (без предположения о более старшем плане): 4 bridge + 3 DSH + 3 OpenCode = 10 <= 10.
+manifest_version: 1
+provider_id: opendesign
+kind: passthrough
+enabled: true
+required: false
+priority: 10
+routing: {weight: 100}
+owned_by: opendesign
+failover:
+  statuses: [401, 402, 403, 429, 503]
+  error_types: [permission_error, credit_exhausted, payment_required, rate_limit_error, authentication_error]
+  message_markers: [credit, quota, payment, insufficient, 'rate limit', balance]
+  pool: opendesign
+  pool_label: 'OpenDesign'
+transport:
+  bridge:
+    base_url: 'http://127.0.0.1:10830/opendesign/v1'
+  direct:
+    type: http
+    http:
+      base_url: 'http://127.0.0.1:10830/opendesign/v1'
+      path: /chat/completions
+      api_key_ref:
+        fallback_file: ~/.config/opencode/opendesign.key
+      stream: true
+      response: {field: 'choices[0].message.content'}
+allow_base_url:
+- {scheme: http, host: 127.0.0.1, port: 10830, path_prefix: /opendesign}
+limits: {max_concurrent: 4, quota_group: opendesign, timeout_s: 600}
+discovery:
+  method: static
+  static: [kimi-k3.2-flash]
+family_rule:
+  type: exact_map
+  exact_map:
+    kimi-k3.2-flash: Moonshot
+models_overrides:
+  kimi-k3.2-flash:
+    name: Kimi K3.2 Flash (OpenDesign)
+    efforts: ['off', low, medium, high, max]
+    default_effort: low
+    context_window: 1048000
+    max_tokens: 32000
+    input: [text]
+    images: {status: unverified}
+params:
+  effort_field: reasoning_effort
+  effort_map:
+    'off': {reasoning_effort: none}
+  adaptive_whitelist: [reasoning_effort]

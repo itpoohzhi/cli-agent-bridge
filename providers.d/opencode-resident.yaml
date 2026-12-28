@@ -33,6 +33,7 @@ models_overrides:
     default_effort: medium
     context_window: 1000000
     max_tokens: 384000
+    output_budget_injection: true
     input: [text]
   opencode-go/claude-haiku-5-5:
     name: Claude Haiku 5.5 (OpenCode resident)
