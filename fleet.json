@@ -1611,6 +1611,64 @@
         "strip_always": []
       }
     },
+    "opencode-go-hy": {
+      "kind": "passthrough",
+      "enabled": true,
+      "owned_by": "opencode-go",
+      "max_concurrent": 20,
+      "base_url": "http://127.0.0.1:10830/go/v1",
+      "failover_statuses": [
+        402,
+        403
+      ],
+      "failover_error_types": [
+        "permission_error",
+        "credit_exhausted",
+        "payment_required"
+      ],
+      "failover_message_markers": [
+        "credit",
+        "subscription",
+        "usage limit",
+        "go usage",
+        "payment"
+      ],
+      "failover_pool": "opencode-go",
+      "failover_pool_label": "OpenCode Go",
+      "quota_group": "opencode-go",
+      "api_key_ref": "file:~/.config/opencode/opencode-go.key",
+      "headers_from_json": {
+        "file": "~/.config/opencode/opencode.json",
+        "json_path": [
+          "providers",
+          "opencode-go",
+          "headers"
+        ],
+        "pick": [
+          "User-Agent"
+        ]
+      },
+      "per_request_headers": {
+        "x-opencode-session": "{session_affinity}"
+      },
+      "default_body_extra": {
+        "reasoning_effort": "none"
+      },
+      "params": {
+        "effort_field": "reasoning_effort",
+        "effort_map": {
+          "off": {
+            "reasoning_effort": "none"
+          }
+        },
+        "adaptive_whitelist": [
+          "reasoning_effort"
+        ],
+        "strip_always": [
+          "thinking"
+        ]
+      }
+    },
     "opencode-go-step": {
       "kind": "passthrough",
       "enabled": true,
@@ -3533,6 +3591,22 @@
       "output_budget_injection": true
     },
     {
+      "id": "hy4-flash",
+      "backend": "opencode-go-hy",
+      "name": "Hy4 Flash (OpenCode Go bridge)",
+      "efforts": [
+        "off",
+        "high"
+      ],
+      "default_effort": "off",
+      "context_window": 1048576,
+      "max_tokens": 65536,
+      "images": {
+        "cli_registry": "explicit_unsupported",
+        "status": "unsupported"
+      }
+    },
+    {
       "id": "subq-savant-1.4-free",
       "backend": "opencode-go-subq",
       "name": "SubQ Savant 1.4 Free (OpenCode Go georouter)",
@@ -3566,6 +3640,23 @@
           ],
           "verified_at": "2026-12-10"
         }
+      }
+    },
+    {
+      "id": "subq-savant-1.5",
+      "backend": "opencode-go-subq",
+      "name": "SubQ Savant 1.5 (OpenCode Go georouter)",
+      "efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "default_effort": "low",
+      "context_window": 4194304,
+      "max_tokens": 262144,
+      "images": {
+        "cli_registry": "explicit_unsupported",
+        "status": "unsupported"
       }
     },
     {
