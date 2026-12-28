@@ -13,6 +13,10 @@ from typing import Any, cast
 from core.exec_loop_events import BoundedSseFramer as BoundedSseFramer
 from core.exec_loop_fsm import ExecLoopEvent, ExecLoopFsm
 from core.exec_loop_runner import ExecLoopRunner
+from core.exec_loop_transport import (
+    CliServerLoopTransport, CliSlotGate, CliTransportPolicy, invoke_cli_backend_adapter,
+)
+from core.exec_profile_telemetry import get_exec_telemetry
 from core.exec_loop_tools_exec import ExecLoopToolRuntime
 from core.exec_loop_types import AdapterInvokeFn, ExecLoopContext, ExecLoopLimits, LoopOutcome, LoopSinkProtocol
 from core.exec_profile_config import (
@@ -131,10 +135,18 @@ def _build_loop_ctx(route: PostRoute, body: PreparedPostBody | None,
     return ctx, prepared_req
 
 
-def _make_loop_callbacks(route: PostRoute, adapter: Any, sink: LoopSinkProtocol) -> tuple[
+def _on_cli_busy() -> None:
+    _ = get_exec_telemetry().inc("busy_503")
+
+
+_CLI_SLOT_GATE = CliSlotGate(on_busy=_on_cli_busy)
+
+
+def _make_loop_callbacks(route: PostRoute, adapter: Any, sink: LoopSinkProtocol,
+                         plan: ExecPlan | None = None, snap: ExecConfigSnapshot | None = None) -> tuple[
     Callable[[], bool], Callable[[], bool], AdapterInvokeFn,
 ]:
-    """Собрать проверки отмены/kill-switch и однократный вызов адаптера."""
+    """Собрать проверки отмены/kill-switch и однократный вызов HTTP или CLI адаптера."""
     def cancelled() -> bool:
         event = getattr(route.handler, "_cancel_event", None)
         return sink.client_gone() or bool(event is not None and event.is_set())
@@ -142,6 +154,25 @@ def _make_loop_callbacks(route: PostRoute, adapter: Any, sink: LoopSinkProtocol)
     def revoked() -> bool:
         service = get_exec_service(route.handler)
         return not is_server_loop_enabled() or service is None or not service.is_enabled()
+
+    if callable(getattr(adapter, "execute_turn", None)) and not callable(getattr(adapter, "handle", None)):
+        protocol = str(plan.exec_protocol or getattr(adapter, "_protocol", "") or "cli") if plan else "cli"
+        policy = CliTransportPolicy(
+            max_slots=snap.cli_coder_max_slots if snap is not None else 20,
+            rss_watermark_bytes=snap.cli_rss_watermark_bytes if snap is not None else 512 * 1024 * 1024,
+        )
+        backend_id = str(route.model.get("backend") or "")
+        target_model = str(route.model.get("model") or route.model_id)
+        cwd, rid = (plan.canonical_cwd or "") if plan else "", str(getattr(route.handler, "_request_id", ""))
+        cancel_ev = getattr(route.handler, "_cancel_event", None)
+        def _call_cli(request: Mapping[str, object], raw_body: bytes, headers: Mapping[str, str], target_sink: LoopSinkProtocol) -> None:
+            del raw_body, headers
+            effort = route.alias_effort or str(request.get("reasoning_effort") or request.get("effort") or "medium")
+            invoke_cli_backend_adapter(
+                adapter, request, model_id=route.model_id, target_model=target_model,
+                effort=effort, cwd=cwd, backend_id=backend_id, request_id=rid, cancel_event=cancel_ev, sink=target_sink,
+            )
+        return cancelled, revoked, CliServerLoopTransport(protocol, _call_cli, policy=policy, gate=_CLI_SLOT_GATE).invoke
 
     def invoke(request: Mapping[str, object], raw_body: bytes,
                headers: Mapping[str, str], sink: LoopSinkProtocol) -> None:
@@ -156,7 +187,7 @@ def _run_loop(route: PostRoute, adapter: Any, body: PreparedPostBody | None,
     """Снять admission-снимок и связать транспорт с универсальным runtime."""
     sink = _client_sink(route)
     ctx, prepared_req = _build_loop_ctx(route, body, plan, snap)
-    cancelled, revoked, invoke = _make_loop_callbacks(route, adapter, sink)
+    cancelled, revoked, invoke = _make_loop_callbacks(route, adapter, sink, plan=plan, snap=snap)
     poller = _KillSwitchPoller(check=revoked)
     runtime = ExecLoopToolRuntime(cancel_check=lambda: cancelled() or poller(),
                                   deadline_s=time.monotonic() + _session_cap(snap))

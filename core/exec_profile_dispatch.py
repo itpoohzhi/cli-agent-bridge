@@ -5,15 +5,21 @@ from __future__ import annotations
 # pyright: reportAny=false, reportExplicitAny=false
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
-from core.exec_profile_capabilities import resolve_route_capabilities
-from core.exec_profile_config import is_server_loop_enabled
+from core.exec_profile_capabilities import resolve_execution_owner, resolve_route_capabilities
+from core.exec_profile_config import (
+    is_cli_server_loop_enabled,
+    is_server_loop_enabled,
+    read_cli_server_loop_transports,
+)
 from core.exec_profile_cwd import CwdCheckInput, inspect_exec_cwd
 from core.exec_profile_host import get_exec_service
 from core.exec_profile_http import reject_exec_error
 from core.exec_profile_policy import resolve_exec_plan
 from core.exec_profile_sessions import ExecBusyError, ExecTurnLease
+from core.exec_profile_telemetry import get_exec_telemetry
 from core.exec_profile_types import (
     ERR_EXEC_BUSY,
     ERR_EXEC_PROFILE_FORBIDDEN,
@@ -29,7 +35,11 @@ from core.http_post_context import PostRequestContext
 from core.http_post_routing import PostRoute
 
 
-def _route_capabilities(route: PostRoute, adapter: Any) -> BackendExecCapabilities | None:
+def _route_capabilities(
+    route: PostRoute,
+    adapter: Any,
+    snap: ExecConfigSnapshot | None = None,
+) -> BackendExecCapabilities | None:
     """Использует фактический транспорт, а не имя модели."""
     if isinstance(adapter, route.host.PassthroughAdapter):
         loop_on = is_server_loop_enabled()
@@ -44,7 +54,19 @@ def _route_capabilities(route: PostRoute, adapter: Any) -> BackendExecCapabiliti
     v2_ok = True
     if kind == "stdio_resident" and protocol == "codex-app-server-v2":
         v2_ok = bool(adapter.preflight_check())
-    return resolve_route_capabilities(kind, protocol, stdio_v2_enabled=v2_ok)
+    cli_on = is_cli_server_loop_enabled() or bool(snap is not None and snap.cli_server_loop_enabled)
+    cli_transports = (
+        snap.cli_server_loop_transports
+        if snap is not None and snap.cli_server_loop_transports
+        else read_cli_server_loop_transports()
+    )
+    return resolve_route_capabilities(
+        kind,
+        protocol,
+        stdio_v2_enabled=v2_ok,
+        cli_server_loop_enabled=cli_on,
+        cli_server_loop_transports=cli_transports,
+    )
 
 
 def _cwd_facts(request: ExecRequest, snap: ExecConfigSnapshot, grant: ExecGrant | None) -> CwdFacts | None:
@@ -76,7 +98,7 @@ def authorize_route_execution(route: PostRoute, adapter: Any) -> tuple[ExecPlan 
     decision = resolve_exec_plan(ExecPolicyInput(
         request=request, feature_enabled=snap.enabled, snapshot_valid=snap.valid,
         config_generation=snap.generation, principal_id=principal, grant=grant,
-        capabilities=_route_capabilities(route, adapter),
+        capabilities=_route_capabilities(route, adapter, snap),
         cwd_facts=_cwd_facts(request, snap, grant),
     ))
     plan, rejection = decision.plan, decision.reject
@@ -86,13 +108,21 @@ def authorize_route_execution(route: PostRoute, adapter: Any) -> tuple[ExecPlan 
     if plan is None:
         reject_exec_error(route.handler, 403, ERR_EXEC_PROFILE_FORBIDDEN, "execution plan is missing")
         return None
+    plan = replace(
+        plan,
+        execution_owner=resolve_execution_owner(plan.capabilities),
+        exec_protocol=plan.capabilities.protocol if plan.capabilities is not None else None,
+    )
     try:
         lease = service.acquire_lease(plan)
     except ExecBusyError:
+        get_exec_telemetry().inc("busy_503")
         reject_exec_error(route.handler, 503, ERR_EXEC_BUSY, "execution capacity is busy")
     except RuntimeError:
         reject_exec_error(route.handler, 403, ERR_EXEC_PROFILE_FORBIDDEN, "execution lease revoked")
     else:
+        if plan.execution_owner == "SERVER_LOOP":
+            get_exec_telemetry().inc("possible_effect")
         route.handler._exec_plan, route.handler._exec_lease = plan, lease
         return plan, lease
     return None

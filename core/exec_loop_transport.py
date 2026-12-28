@@ -7,10 +7,13 @@ from __future__ import annotations
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+import json
 import threading
-from typing import Final
+from typing import Any, Final, cast
 
+from core.backend_adapter import TurnContext
 from core.exec_loop_types import LoopSinkProtocol
+from core.tool_emulation import ToolCallParser, _messages_to_prompt  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]
 
 DEFAULT_CLI_CODER_MAX_SLOTS: Final[int] = 20
 DEFAULT_CLI_RSS_WATERMARK_BYTES: Final[int] = 512 * 1024 * 1024
@@ -138,3 +141,117 @@ class CliServerLoopTransport:
         safe_headers = enforce_suppressed_cli_headers(headers)
         with self._gate.acquire(self._protocol, self._policy):
             self._adapter_call(safe_request, raw_body, safe_headers, sink)
+
+
+def _format_openai_tool_calls(raw_calls: list[object]) -> list[dict[str, object]]:
+    """Преобразует ToolCall или dict-вызовы адаптера в OpenAI wire-формат."""
+    formatted: list[dict[str, object]] = []
+    for idx, call in enumerate(raw_calls):
+        if isinstance(call, Mapping):
+            item = cast(Mapping[str, object], call)
+            fn = item.get("function")
+            fn_map: Mapping[str, object] = cast(Mapping[str, object], fn) if isinstance(fn, Mapping) else cast(Mapping[str, object], {})
+            name = str(fn_map.get("name") or item.get("name") or "")
+            args = fn_map.get("arguments", item.get("arguments", "{}"))
+            args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+            cid = str(item.get("id") or f"call_{idx + 1}")
+        else:
+            fn_obj: object = getattr(call, "function", None)
+            name = str(getattr(fn_obj, "name", "") or "")
+            args_raw: object = getattr(fn_obj, "arguments", "{}")
+            args_str = args_raw if isinstance(args_raw, str) else json.dumps(args_raw, ensure_ascii=False)
+            cid = str(getattr(call, "id", "") or f"call_{idx + 1}")
+        if name:
+            formatted.append({"id": cid, "type": "function", "function": {"name": name, "arguments": args_str}})
+    return formatted
+
+
+def _parse_emulated_turn(text: str, raw_calls: list[object]) -> tuple[str, list[dict[str, object]]]:
+    """Разбирает tool_calls адаптера или эмулированные блоки <tool_call> в тексте."""
+    calls = _format_openai_tool_calls(raw_calls)
+    if calls or "<tool_call>" not in text:
+        return text, calls
+    content_parts: list[str] = []
+    parsed: list[dict[str, object]] = []
+
+    def _on_content(delta: str) -> None:
+        content_parts.append(delta)
+
+    def _on_tool(call: dict[str, Any]) -> None:  # pyright: ignore[reportExplicitAny]
+        parsed.append(cast(dict[str, object], call))
+
+    parser = ToolCallParser(_on_content, _on_tool)
+    parser.feed(text)
+    parser.finish()
+    return "".join(content_parts), _format_openai_tool_calls(cast(list[object], parsed))
+
+
+def invoke_cli_backend_adapter(
+    adapter: object,
+    request: Mapping[str, object],
+    *,
+    model_id: str,
+    target_model: str,
+    effort: str,
+    cwd: str,
+    backend_id: str,
+    request_id: str,
+    cancel_event: object,
+    sink: LoopSinkProtocol,
+) -> None:
+    """Адаптирует SPI v2 BackendAdapter (execute_turn) к OpenAI JSON для ExecLoopRunner."""
+    raw_messages = request.get("messages")
+    messages = list(cast(list[object], raw_messages)) if isinstance(raw_messages, list) else []
+    raw_tools = request.get("tools")
+    tools = list(cast(list[object], raw_tools)) if isinstance(raw_tools, list) else None
+    tool_choice = request.get("tool_choice")
+    prompt = _messages_to_prompt(messages, tools=tools, tool_choice=tool_choice)
+    turn_ctx = TurnContext(
+        model=model_id,
+        effort=effort or "medium",
+        prompt=prompt,
+        backend=backend_id,
+        route="exec_server_loop",
+        autonomy="off",
+        cwd=cwd,
+        emulate_tools=bool(tools),
+        tool_schemas={"tools": tools, "tool_choice": tool_choice} if tools else None,
+        stream=False,
+        client_gone=sink.client_gone,
+        rid=request_id,
+        cancel_event=cancel_event,
+        target_model=target_model or model_id,
+    )
+    execute_turn = cast(Callable[[TurnContext, object], object], getattr(adapter, "execute_turn"))
+    result = execute_turn(turn_ctx, None)
+    err = str(getattr(result, "err", "") or "")
+    rc = int(getattr(result, "rc", 0) or 0)
+    state = str(getattr(result, "state", "done") or "done")
+    if state in ("error", "cancelled", "live_invalidated") or (err and rc != 0):
+        code = 504 if "timeout" in err.lower() else 502
+        body = json.dumps({"error": {"message": err or state, "type": state, "code": state}}).encode("utf-8")
+        sink.start(code, [("Content-Type", "application/json")])
+        sink.write(body)
+        return
+    raw_text = str(getattr(result, "text", "") or "")
+    raw_calls_obj: object = getattr(result, "tool_calls", ())
+    raw_calls = list(cast(list[object] | tuple[object, ...], raw_calls_obj)) if isinstance(raw_calls_obj, (list, tuple)) else []
+    content, tool_calls = _parse_emulated_turn(raw_text, raw_calls)
+    usage_obj: object = getattr(result, "usage", None)
+    usage = {
+        "prompt_tokens": int(getattr(usage_obj, "input_tokens", 0) or 0),
+        "completion_tokens": int(getattr(usage_obj, "output_tokens", 0) or 0),
+        "total_tokens": int(getattr(usage_obj, "total_tokens", 0) or 0),
+    } if usage_obj is not None else {}
+    message: dict[str, object] = {"role": "assistant", "content": content}
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+    payload = {
+        "id": request_id or "exec-loop",
+        "object": "chat.completion",
+        "model": model_id,
+        "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if tool_calls else "stop"}],
+        "usage": usage,
+    }
+    sink.start(200, [("Content-Type", "application/json")])
+    sink.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
