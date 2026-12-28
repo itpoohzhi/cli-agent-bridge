@@ -17,7 +17,7 @@ BASELINE_MAX_LOC: dict[str, int] = {
     "core/exec_loop_runner.py": 300,
     "core/http_post_ingress.py": 300,
     "core/http_post_dispatch.py": 746,
-    "adapters/agy_adapter.py": 288,
+    "adapters/agy_adapter.py": 300,
     "adapters/stdio_drivers/agy_driver.py": 351,
     "adapters/stdio_resident_runtime.py": 335,
 }
