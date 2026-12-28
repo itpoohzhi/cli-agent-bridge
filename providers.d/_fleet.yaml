@@ -112,7 +112,7 @@ technical_ref: {droid_version: 1.6.0, droid_binary_sha256: baabd0fda72da71f97178
 image_limits:
   max_images: 64
   max_image_bytes: 67108864
-  max_total_image_bytes: 201326592
+  max_total_image_bytes: 188743680
   max_body_bytes: 268435456
   types: [image/png, image/jpeg, image/gif, image/webp]
   # Форматы, обязательные в proof модели: защищает пруфы codex/muse, доказанные только на PNG.
@@ -120,14 +120,14 @@ image_limits:
   # Лимиты вложений; kill-switch флаги здесь не задаются и остаются выключенными.
   max_documents: 8
   max_document_bytes: 134217728
-  max_total_attachment_bytes: 201326592
+  max_total_attachment_bytes: 188743680
   max_pdf_pages: 300
   max_zip_uncompressed_bytes: 268435456
   document_text_max_bytes: 1048576
   pdftotext_binary: pdftotext
   office_timeout_s: 120.0
   history_window_turns: 1
-  history_max_bytes: 201326592
+  history_max_bytes: 188743680
   heavy_max_inflight: 2
   office_max_inflight: 1
   max_total_slots: 4

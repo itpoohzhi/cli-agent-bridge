@@ -534,7 +534,7 @@
   "image_limits": {
     "max_images": 64,
     "max_image_bytes": 67108864,
-    "max_total_image_bytes": 201326592,
+    "max_total_image_bytes": 188743680,
     "max_body_bytes": 268435456,
     "types": [
       "image/png",
@@ -547,14 +547,14 @@
     ],
     "max_documents": 8,
     "max_document_bytes": 134217728,
-    "max_total_attachment_bytes": 201326592,
+    "max_total_attachment_bytes": 188743680,
     "max_pdf_pages": 300,
     "max_zip_uncompressed_bytes": 268435456,
     "document_text_max_bytes": 1048576,
     "pdftotext_binary": "pdftotext",
     "office_timeout_s": 120.0,
     "history_window_turns": 1,
-    "history_max_bytes": 201326592,
+    "history_max_bytes": 188743680,
     "heavy_max_inflight": 2,
     "office_max_inflight": 1,
     "max_total_slots": 4
@@ -700,6 +700,7 @@
       "owned_by": "hub",
       "max_concurrent": 128,
       "trusted_tool_sanitizer": true,
+      "supports_staged_documents": true,
       "quota_group": "google-agy",
       "params": {
         "effort_field": "reasoning_effort",

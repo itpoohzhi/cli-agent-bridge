@@ -20,7 +20,7 @@ from typing import Any, cast
 from core import first_progress_policy as _first_progress_policy
 from core import manifest_dialect_dispatch as _mdd
 from core.attachment_contract import AttachmentError, settings_from_mapping
-from core.delivery_methods import (RESIDENT_INLINE_METHODS, attachment_route_kind,
+from core.delivery_methods import (DOCUMENT_BLOCK_TYPES, RESIDENT_INLINE_METHODS, attachment_route_kind,
                                    attachment_set_scope, get_active_attachment_set,
                                    has_attachments, resolve_document_mode, strip_attachment_payloads)
 from core.exec_loop_facade import dispatch_passthrough_entry
@@ -312,6 +312,11 @@ def _passthrough(
         else:
             prepared = _prepare_legacy_passthrough(route, body)
         prepared = _apply_passthrough_transforms(prepared, route, body, adapter)
+        messages = prepared.get("messages")
+        if isinstance(messages, list) and resolve_document_mode(route.model, host.FLEET) is None:
+            clean = strip_attachment_payloads(messages, types=DOCUMENT_BLOCK_TYPES)
+            if clean != messages:
+                prepared = dict(prepared, messages=clean)
     except host.EffortValidationError as exc:
         _ = route.reject(400, "unsupported_reasoning_effort", str(exc))
         return
@@ -431,21 +436,22 @@ def _native_backend(route: PostRoute) -> Any:
 
 
 def _bind_documents(route: PostRoute, ctx: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
-    """Сохраняет файлы до смены потока или передаёт текст до расчёта бюджета промпта."""
+    """Закрепляет настройки и изоляцию до проверки окружения и идентификаторов."""
     active = get_active_attachment_set()
     if active is None or not active.documents_present:
         return extra
     host = route.host
     mode = resolve_document_mode(route.model, host.FLEET)
-    if mode not in ("staged", "text_extract"):
+    if mode is None or mode == "inline":
         return extra
+    if mode not in ("staged", "text_extract"):
+        raise AttachmentError("attachment_type_not_allowed", f"Unsupported document mode: {mode}")
     if ctx["images"] and host._image_proof_reason(route.model, ctx["effort"]):
         raise AttachmentError("attachment_route_format_not_proved", "Формат не доказан")
-    if mode == "staged":
-        ctx["attachment_set"] = active
-    else:
-        settings = settings_from_mapping(host.FLEET.get("image_limits"), os.environ)
-        ctx["document_prompt"] = host._inline_attachments.extract_prompt(active, settings)
+    ctx["attachment_set"] = active
+    ctx["attachment_settings"] = settings_from_mapping(host.FLEET.get("image_limits"), os.environ)
+    if mode == "text_extract":
+        ctx["extract_documents"] = True
     return dict(extra, force_ephemeral=True)
 
 
@@ -529,7 +535,8 @@ def _render_native(route: PostRoute, ctx: dict[str, Any], adapter: Any) -> bool:
     prompt_images = [] if image_method in RESIDENT_INLINE_METHODS else images
     overhead = host.compute_tools_budget_overhead(tools, choice, bool(prompt_images))
     render_ctx = dict(ctx, messages=strip_attachment_payloads(ctx["messages"])) if has_att else ctx
-    if section := ctx.pop("document_prompt", ""):
+    if ctx.pop("extract_documents", False):
+        section = host._inline_attachments.extract_prompt(ctx.pop("attachment_set"), ctx.pop("attachment_settings"))
         render_ctx["messages"].append({"role": "user", "content": section})
     handler._instr_truncated = False
     instr = handler._prompt_guard(render_ctx["messages"], ctx["route"], ctx["raw_key"], ctx["cwd"],

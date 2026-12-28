@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import cast
+from typing import Literal, cast
 
 from core.attachment_contract import (
     KIND_DOCUMENT, KIND_IMAGE, PDF_MIME, PPTX_MIME as PPTX_MIME, TEXT_MIME,
@@ -31,7 +31,7 @@ class DeliveryMethod:
     supports_documents: bool
     default_formats: tuple[str, ...]
     default_document_formats: tuple[str, ...] = ()
-    documents_mode: str | None = None
+    documents_mode: Literal["inline", "staged", "text_extract"] | None = None
 
 
 DELIVERY_METHODS: MappingProxyType[str, DeliveryMethod] = MappingProxyType({
@@ -111,7 +111,7 @@ def resolve_document_mode(model: Mapping[str, object], fleet: Mapping[str, objec
     if record and record.supports_documents:
         return record.documents_mode
     backend = _as_mapping(_as_mapping(fleet.get("backends")).get(str(model.get("backend", ""))))
-    if backend.get("supports_staged_documents") is True or backend.get("kind") == "agy":
+    if backend.get("supports_staged_documents") is True:
         return "staged"
     return None
 
@@ -228,20 +228,22 @@ def collect_inline_blocks(messages: object) -> tuple[list[Mapping[str, object]],
     return blocks, role
 
 
-def _strip_part(part: object) -> object:
+def _strip_part(part: object, types: tuple[str, ...]) -> object:
     """Заменяет бинарный блок текстовым маркером, остальное не трогает."""
-    if _as_mapping(part).get("type") in ATTACHMENT_BLOCK_TYPES:
+    if _as_mapping(part).get("type") in types:
         return {"type": "text", "text": "[attachment]"}
     return part
 
 
-def strip_attachment_payloads(messages: Sequence[Mapping[str, object]]) -> list[Mapping[str, object]]:
+def strip_attachment_payloads(
+    messages: Sequence[Mapping[str, object]], *, types: tuple[str, ...] = ATTACHMENT_BLOCK_TYPES,
+) -> list[Mapping[str, object]]:
     """Возвращает копию сообщений без бинарных данных; вход не мутируется."""
     stripped: list[Mapping[str, object]] = []
     for message in messages:
         content = _as_mapping(message).get("content")
         if isinstance(content, list):
-            parts = [_strip_part(part) for part in cast(list[object], content)]
+            parts = [_strip_part(part, types) for part in cast(list[object], content)]
             stripped.append({**message, "content": parts})
         else:
             stripped.append(message)

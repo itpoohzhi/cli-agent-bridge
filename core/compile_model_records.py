@@ -233,6 +233,14 @@ def _backend_fingerprint(manifest: ManifestLike) -> dict[str, Any]:
     return {"technical_ref": ref}
 
 
+def backend_capabilities(manifest: ManifestLike) -> dict[str, bool]:
+    """В каталог попадают только явно разрешённые возможности."""
+    return {
+        key: True for key in ("trusted_tool_sanitizer", "supports_staged_documents")
+        if getattr(manifest, key, False) is True
+    }
+
+
 def backend_entry(manifest: ManifestLike) -> dict[str, Any]:
     """Собирает backend (bridge ИЛИ direct); без обоих транспортов — ошибка."""
     bridge = manifest.transport.bridge
@@ -247,8 +255,7 @@ def backend_entry(manifest: ManifestLike) -> dict[str, Any]:
     }
     if manifest.required is False:
         entry.pop("required")
-    if getattr(manifest, "trusted_tool_sanitizer", False) is True:
-        entry["trusted_tool_sanitizer"] = True
+    entry.update(backend_capabilities(manifest))
     for key in ("base_url", "api_key_env", "wrapper"):
         value = getattr(bridge, key) if bridge is not None else None
         if value is not None:

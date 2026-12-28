@@ -191,6 +191,17 @@ def test_compiled_backend_carries_quota_group_and_skips_empty() -> None:
     assert build_catalog(result.fleet, ADAPTER_KINDS, mode="strict", constraints_enabled=False)
 
 
+def test_staged_documents_capability_is_explicit_and_boolean() -> None:
+    for enabled in (False, True):
+        doc = manifest_doc(supports_staged_documents=enabled)
+        manifest = build_manifests(doc)[0]
+        compiled = compile_docs(doc).fleet["backends"]["alpha"]
+        for entry in (fc.backend_entry(manifest), compiled):
+            assert entry.get("supports_staged_documents") is (True if enabled else None)
+    invalid = manifest_doc(supports_staged_documents="true")
+    assert validate_manifest(invalid, ADAPTER_KINDS, filename="alpha.yaml").manifest is None
+
+
 def test_compile_is_byte_deterministic() -> None:
     first = compile_from_disk(kinds=ADAPTER_KINDS, now=NOW)
     second = compile_from_disk(kinds=ADAPTER_KINDS, now=NOW)
@@ -198,7 +209,8 @@ def test_compile_is_byte_deterministic() -> None:
     assert fc.canonical_json(first.sidecar) == fc.canonical_json(second.sidecar)
     standard = (json.dumps(first.fleet, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     assert render_fleet_json(first.fleet) == standard
-    assert len(standard.splitlines()) <= 3832  # После model-aware sizing fields.
+    # К прежнему бюджету добавились три поля image_limits и одна возможность бэкенда.
+    assert len(standard.splitlines()) <= 3832 + 3 + 1
     assert len(render_fleet_json(first.sidecar).splitlines()) <= 1805  # После model-aware sizing fields.
 
 

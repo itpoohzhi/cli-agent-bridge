@@ -8,6 +8,7 @@ priority: 10
 routing: {weight: 100}
 owned_by: hub
 trusted_tool_sanitizer: true
+supports_staged_documents: true
 transport:
   direct:
     type: cli

@@ -39,7 +39,7 @@ from core.adapter_kinds_registry import get_adapter_kinds
 from core.backend_adapter import FleetViolation, build_catalog
 from core.backend_params import extract_backend_params, serialize_sidecar_params
 from core.compile_model_records import CompileOptions, CompileResult, model_record as model_record
-from core.compile_model_records import normalize_api_key_ref
+from core.compile_model_records import backend_capabilities, normalize_api_key_ref
 from core.compile_routes_pipeline import compile_catalog as _compile_catalog
 from core.compile_routes_pipeline import render_fleet_json as _render_fleet_json
 from core.model_lifecycle import (
@@ -203,8 +203,7 @@ def backend_entry(manifest: ProviderManifest) -> Dict[str, Any]:
     }
     if manifest.trust_profile:
         entry["trust_profile"] = manifest.trust_profile
-    if getattr(manifest, "trusted_tool_sanitizer", False) is True:
-        entry["trusted_tool_sanitizer"] = True
+    entry.update(backend_capabilities(manifest))
     if bridge is not None:
         for key in ("base_url", "api_key_env", "wrapper"):
             if (value := getattr(bridge, key)) is not None:

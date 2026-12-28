@@ -1,9 +1,12 @@
 """Проверки приватных файлов и ограниченного извлечения текста."""
 from __future__ import annotations
 
+import os
 import shutil
 import stat
 import subprocess
+import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -31,7 +34,7 @@ def _files(*samples: tuple[str, bytes]) -> AttachmentSet:
 
 def test_private_originals_without_extraction(tmp_path: Path) -> None:
     docs = _files(_sample("png"), _sample("pdf"), _sample("pptx"), (TEXT_MIME, b"private"))
-    with patch("subprocess.run") as run:
+    with patch("subprocess.Popen") as run:
         result = materialize_documents_to_dir(docs, tmp_path / "out", _SETTINGS)
     run.assert_not_called()
     assert stat.S_IMODE(result.directory.stat().st_mode) == 0o700
@@ -89,17 +92,16 @@ def test_real_pdf_text() -> None:
 def test_presentation_conversion_and_pdf_text_budget(tmp_path: Path) -> None:
     files = _files(_sample("pptx"))
     pdf = _files(_sample("pdf")).blocks[0]
-    settings = replace(_SETTINGS, document_text_max_bytes=3)
+    tool = _fake_pdf(tmp_path, "assert sys.argv[1:] == ['-layout', " + repr(str(tmp_path / "doc-1-converted.pdf")) + ", '-']\nprint('CAB71')")
+    settings = replace(_SETTINGS, document_text_max_bytes=3, pdftotext_binary=tool)
     convert = Mock(return_value=pdf)
-    with patch("shutil.which", return_value="/tool"), patch("subprocess.run") as run:
-        run.return_value.stdout = b"CAB71"
-        docs = materialize_documents_to_dir(files, tmp_path, settings, extract_text=True, convert_office_fn=convert)
-    convert.assert_called_once_with(files.blocks[0].data, PPTX_MIME, settings)
+    docs = materialize_documents_to_dir(files, tmp_path, settings, extract_text=True, convert_office_fn=convert)
+    convert.assert_called_once()
+    data, mime, effective = convert.call_args.args
+    assert (data, mime) == (files.blocks[0].data, PPTX_MIME)
+    assert 0 < effective.office_timeout_s <= settings.office_timeout_s
+    assert replace(effective, office_timeout_s=settings.office_timeout_s) == settings
     path = tmp_path / "doc-1-converted.pdf"
-    run.assert_called_once_with(
-        ["/tool", "-layout", str(path), "-"], stdin=subprocess.DEVNULL,
-        timeout=settings.office_timeout_s, capture_output=True, check=True,
-    )
     assert path.read_bytes() == pdf.data and stat.S_IMODE(path.stat().st_mode) == 0o600
     assert docs.documents[0].extracted_text == "CAB" and "truncated" in docs.prompt_section
     assert docs.documents[0].path.read_bytes() == files.blocks[0].data
@@ -129,6 +131,59 @@ def test_pdf_failures_are_nonfatal_and_sanitized() -> None:
     with patch("shutil.which", return_value=None):
         assert "not found" in extracted_document_prompt(files, _SETTINGS)
     for exc in (subprocess.TimeoutExpired("private", 1), OSError("private"), subprocess.CalledProcessError(1, "private")):
-        with patch("shutil.which", return_value="/tool"), patch("subprocess.run", side_effect=exc):
+        with patch("shutil.which", return_value="/tool"), patch("subprocess.Popen", side_effect=exc):
             text = extracted_document_prompt(files, _SETTINGS)
         assert "unavailable" in text and "private" not in text
+
+
+def _fake_pdf(root: Path, code: str) -> str:
+    tool = root / "pdftotext"
+    tool.write_text(f"#!{sys.executable}\nimport os, signal, sys, time\nfrom pathlib import Path\n{code}\n")
+    tool.chmod(0o700)
+    return str(tool)
+
+
+def test_pdf_streams_both_pipes_and_reaps_on_overflow(tmp_path: Path) -> None:
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    pid_file = tmp_path / "pid"
+    limit = 4096
+    tool = _fake_pdf(tmp_path, f"""
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path({str(pid_file)!r}).write_text(str(os.getpid()))
+os.write(2, b'e' * (2 << 20))
+os.write(1, b'X' * {limit * 5})
+time.sleep(30)
+""")
+    settings = replace(_SETTINGS, pdftotext_binary=tool, office_timeout_s=5,
+                       stdin_kill_grace_s=0.1, document_text_max_bytes=limit)
+    with patch("tempfile.tempdir", str(jobs)):
+        prompt = extracted_document_prompt(_files(_sample("pdf")), settings)
+    assert prompt.splitlines()[-2:] == ["X" * limit, f"[Text truncated at {limit} bytes.]"]
+    assert not list(jobs.iterdir())
+    with pytest.raises(ProcessLookupError):
+        os.killpg(int(pid_file.read_text()), 0)
+
+
+def test_pdf_timeout_shared_by_all_documents(tmp_path: Path) -> None:
+    tool = _fake_pdf(tmp_path, "time.sleep(0.75)\nprint('completed')")
+    files = _files(_sample("pdf"), _sample("pdf"))
+    settings = replace(_SETTINGS, pdftotext_binary=tool, office_timeout_s=1.25)
+    result = materialize_documents_to_dir(files, tmp_path, settings, extract_text=True)
+    first, second = result.documents
+    assert first.extracted_text.strip() == "completed" and not first.note
+    assert not second.extracted_text and second.note == "Text unavailable: pdftotext timed out."
+
+
+def test_expired_deadline_never_starts_conversion(tmp_path: Path) -> None:
+    convert = Mock()
+    files = _files(_sample("pptx"))
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    with patch("tempfile.tempdir", str(jobs)), patch("subprocess.Popen") as popen, \
+         patch("core.document_materializer._write_private") as write:
+        prompt = extracted_document_prompt(files, _SETTINGS, deadline=time.monotonic(), convert_office_fn=convert)
+    write.assert_not_called()
+    assert "timed out" in prompt and not list(jobs.iterdir())
+    convert.assert_not_called()
+    popen.assert_not_called()

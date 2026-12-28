@@ -23,14 +23,14 @@ from core.attachment_contract import (
 )
 from core.backend_adapter import ImageAttachment, InlineAttachmentIngress, TurnContext, TurnResult
 from core.http_post_context import PostRequestContext
-from core.http_post_dispatch import _bind_documents, _native_inputs, _render_native
+from core.http_post_dispatch import _bind_documents, _native_inputs, _passthrough, dispatch_route
 from core.http_post_routing import PostRoute
 from core.stdio_resident.codex_driver import CodexAppServerDriver, CodexAppServerV2Driver
 from core.stdio_resident.codex_protocol_fsm import ProtocolPhase, ProtocolState
 from scripts.attachment_probe_support import _part, _sample
 
 _LIMITS = {"enabled": True, "documents_enabled": True, "office_enabled": True, "types": ["image/png"]}
-_FLEET = {"image_limits": _LIMITS, "backends": {"local": {"kind": "agy"}, "proxy": {"kind": "passthrough"}}}
+_FLEET = {"image_limits": _LIMITS, "backends": {"local": {"kind": "agy", "supports_staged_documents": True}, "proxy": {"kind": "passthrough"}}}
 _TEXT = {"type": "document", "source": {"type": "text", "media_type": TEXT_MIME, "data": "REPORT-71"}}
 _URL = "passthrough-image-url"
 _CODEX = "codex-inline-image"
@@ -63,7 +63,10 @@ def test_limits_match_fleet_and_default_stdin() -> None:
             assert getattr(settings, name) == value
     from core.stdio_resident.process_io import _stdin_limit
     with patch.dict("os.environ", {}, clear=True):
-        assert _stdin_limit({}) == 272_629_760
+        assert _stdin_limit({}) == 255_852_544
+    encoded = ((settings.max_total_attachment_bytes + 2) // 3) * 4
+    assert settings.max_body_bytes - encoded == 16 << 20
+    assert fleet["backends"]["agy"]["supports_staged_documents"] is True
 
 
 @pytest.mark.parametrize("method", [_URL, _CODEX])
@@ -122,36 +125,105 @@ def _driver() -> CodexAppServerV2Driver:
     return driver
 
 
+@pytest.mark.parametrize("flag", [None, False, True])
+def test_staging_requires_explicit_capability(flag: bool | None) -> None:
+    backend: dict[str, object] = {"kind": "agy"}
+    if flag is not None:
+        backend["supports_staged_documents"] = flag
+    fleet = {"backends": {"local": backend}}
+    assert dm.resolve_document_mode(_model(_URL), fleet) == ("staged" if flag else None)
+
+
+def test_unsupported_document_mode_rejected() -> None:
+    with dm.attachment_set_scope():
+        dm.set_active_attachment_set(_validate(_CODEX, _TEXT))
+        with patch("core.http_post_dispatch.resolve_document_mode", return_value="unsupported"), \
+             pytest.raises(AttachmentError, match="Unsupported document mode: unsupported") as err:
+            _bind_documents(Mock(), {}, {})
+        assert err.value.code == "attachment_type_not_allowed"
+
+
+def test_office_slot_only_during_conversion() -> None:
+    ingress = InlineAttachmentIngress()
+    settings = AttachmentSettings(office_enabled=True, heavy_admission_enabled=True)
+    admission = ingress._admission_for(settings)
+    files = _validate(_CODEX, _part(*_sample("pptx")))
+    pdf = _validate(_CODEX, _part(*_sample("pdf"))).blocks[0]
+    observed: list[int | float] = []
+
+    def observe(result: Any) -> Any:
+        observed.append(admission.snapshot()["office_inflight"])
+        return result
+
+    with patch("core.backend_adapter.convert_office", side_effect=lambda *_: observe(pdf)), \
+         patch("core.document_materializer._pdf_text", side_effect=lambda *a, **kw: observe(("converted", ""))):
+        assert "converted" in ingress.extract_prompt(files, settings)
+    assert observed == [1, 0]
+
+
+def test_passthrough_outgoing_body_has_no_documents(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "FLEET", _FLEET)
+    handler = Mock(path="/v1/chat/completions")
+    image = _part(*_sample("png"))
+    body = _request(_TEXT, {"type": "input_file", "filename": "/private/secret.pdf", "file_data": "QUJDRA=="}, image)
+    ingress = PostRequestContext(handler, server)
+    route = PostRoute(ingress, body, "m", "m", 1, _model(_URL, "proxy"))
+    assert dm.resolve_document_mode(route.model, _FLEET) is None
+    handler._serve_resilient.side_effect = lambda backend, serve: serve()
+    with patch("core.http_post_dispatch.log_route"), \
+         patch("core.http_post_dispatch._prepare_legacy_passthrough", side_effect=lambda r, b: dict(b.request)), \
+         patch("core.http_post_dispatch._apply_passthrough_transforms", side_effect=lambda p, *_: p), \
+         patch.object(server, "flag_enabled", return_value=False):
+        _passthrough(route, Mock(), None)
+    _, raw, prepared, _ = handler._serve_passthrough.call_args.args
+    assert json.loads(raw) == prepared and b"read" in raw
+    assert all(value not in raw for value in (b"REPORT-71", b"/private/", b"QUJDRA=="))
+    assert image in prepared["messages"][0]["content"]
+    assert body["messages"][0]["content"][1] == _TEXT
+
+
 @pytest.mark.parametrize("v2", [True, False])
-def test_direct_codex_user_input(v2: bool, tmp_path: Path) -> None:
-    tmp_path = tmp_path / "jobs"
-    tmp_path.mkdir()
-    files = _validate(_CODEX, _TEXT, _part(*_sample("png")))
-    ctx = {"attachment_set": files, "images": dm.inline_image_parts(files, {"image/png": "png"})}
-    driver = _driver() if v2 else CodexAppServerDriver()
-    with patch("tempfile.tempdir", str(tmp_path)):
-        wire = json.loads(driver.encode_turn("read", ctx))
-    assert not list(tmp_path.iterdir())
-    text, image = wire["params"]["input"]
-    assert text["type"] == "text" and "REPORT-71" in text["text"] and "cab-codex-doc-" not in text["text"]
-    assert image["type"] == "image" and image["url"].startswith("data:image/png;base64,")
-
-
-def test_http_codex_prompt_reaches_wire_once(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("reject", ["", "env", "identity"])
+def test_http_codex_prompt_reaches_wire_once(v2: bool, reject: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(server, "FLEET", _FLEET)
     monkeypatch.setattr(server, "_image_proof_reason", Mock(return_value=""))
-    handler = Mock(path="/v1/chat/completions")
+    monkeypatch.setattr(server, "_owner_token_hash", Mock(return_value="test-owner"))
+    handler = Mock(path="/v1/chat/completions", headers={"X-DSH-Chat-Id": "test-chat"})
+    handler._attachment_lease = None
     body = _request(_TEXT, _part(*_sample("png")))
+    handler._context_gate.return_value = (body, None)
+    handler._forwarded_env.return_value = False if reject == "env" else None
+    if reject == "identity":
+        handler.headers["X-Turn-Id"] = "invalid turn id\n"
+    adapter = Mock(uses_resident_identity=True)
+    adapter.preflight.return_value = (True, "")
+    adapter.resident_identity_config.return_value = (bytes(32), "codex-app-server", False)
+    monkeypatch.setattr(server, "BACKENDS", {"local": adapter})
     route = PostRoute(PostRequestContext(handler, server), body, "m", "m", 1, _model(_CODEX))
-    with dm.attachment_set_scope():
-        ctx: dict[str, Any] = {"images": server._collect_images(body, route.model, "high"), "effort": "high", "cwd": ""}
-        assert _bind_documents(route, ctx, {})["force_ephemeral"]
-        assert _render_native(route, ctx, Mock())
-    assert ctx["route"] == "mixed" and "document_prompt" not in ctx
+    prefix = "core.http_post_dispatch."
+    ingress = server._inline_attachments
+    with patch(prefix + "selected_route_allowed", return_value=True), patch(prefix + "guard_route_payload", return_value=True), \
+         patch(prefix + "_resolve_first_progress_snapshot", return_value=None), patch(prefix + "finalize_route_execution"), \
+         patch(prefix + "authorize_route_execution", return_value=(None, None)), patch(prefix + "apply_exec_plan_to_ctx", return_value=True), \
+         patch(prefix + "_native_parameters", return_value={"effort": "high"}), patch(prefix + "_run_native_scoped") as serve, \
+         patch.object(ingress, "extract_prompt", wraps=ingress.extract_prompt) as extract:
+        dispatch_route(route)
+    handler._forwarded_env.assert_called_once()
+    if reject:
+        extract.assert_not_called()
+        handler._prompt_guard.assert_not_called()
+        serve.assert_not_called()
+        return
+    extract.assert_called_once()
+    ctx = serve.call_args.args[1]
+    assert ctx["conversation_ephemeral"] and ctx["route"] == "mixed"
+    assert "REPORT-71" in str(handler._prompt_guard.call_args.args[0])
     assert "REPORT-71" in str(ctx["rpc"]) and "base64" not in ctx["prompt"]
-    wire = json.loads(_driver().encode_turn(ctx["prompt"], {"images": ctx["images"]}))
+    driver = _driver() if v2 else CodexAppServerDriver()
+    wire = json.loads(driver.encode_turn(ctx["prompt"], {"images": ctx["images"]}))
     text, image = wire["params"]["input"]
     assert text["text"].count("REPORT-71") == 1 and image["type"] == "image"
+    assert image["url"].startswith("data:image/png;base64,")
 
 
 @pytest.mark.parametrize("header", ["X-DSH-Chat-Id", "X-Subagent-Id"])
@@ -190,6 +262,7 @@ def test_staged_paths_and_cleanup_even_on_failure(tmp_path: Path, mixed: bool) -
     if mixed:
         data["images"] = (ImageAttachment("img-1.png", *_sample("png")),)
     ctx = TurnContext("m", prompt="read", **data)
+    assert ctx.attachment_settings is not None and ctx.attachment_settings.documents_enabled
     state = AgyAdapterState("test", tmp_path)
     config = AgyConfigResolver(tmp_path, {"AGY_IMAGE_FALLBACK_ENABLED": "1"})
     resume = Mock()
@@ -206,10 +279,13 @@ def test_staged_paths_and_cleanup_even_on_failure(tmp_path: Path, mixed: bool) -
         return TurnResult()
 
     resume.run.side_effect = verify
-    if mixed:
-        with pytest.raises(RuntimeError, match="interrupted"):
+    from core.document_materializer import materialize_documents_to_dir
+    with patch("adapters.agy_runtime.materialize_documents_to_dir", wraps=materialize_documents_to_dir) as stage:
+        if mixed:
+            with pytest.raises(RuntimeError, match="interrupted"):
+                runtime.execute_turn(ctx, None)
+        else:
             runtime.execute_turn(ctx, None)
-    else:
-        runtime.execute_turn(ctx, None)
+    assert stage.call_args.args[2] is ctx.attachment_settings
     resume.run.assert_called_once()
     assert not state.hygiene_images.active_img_dirs and not list((tmp_path / "img").iterdir())

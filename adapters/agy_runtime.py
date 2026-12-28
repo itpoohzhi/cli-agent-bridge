@@ -33,7 +33,7 @@ from adapters.agy_turn_stream import AgyTurnStream as _TurnStream
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from core.agy_clean_home import apply_agy_zero_canon_argv, prepare_agy_turn_isolation
 from core.agy_egress_env import apply_agy_egress_env
-from core.attachment_contract import AttachmentSettings
+from core.attachment_contract import settings_from_mapping
 from core.backend_adapter import BackendProtocolError, BackendUnavailable, StreamSink, TurnContext, TurnResult
 from core.document_materializer import materialize_documents_to_dir
 from core.context_overflow_wire import build_context_overflow_request_error
@@ -162,7 +162,8 @@ class AgyRuntime:
                     paths = "\n".join(str(p) for p in sorted(img_dir.iterdir()))
                     prompt += f"\n\nOpen the attached image file(s) using these exact absolute paths:\n{paths}"
                 if ctx.attachment_set:
-                    docs = materialize_documents_to_dir(ctx.attachment_set, img_dir, AttachmentSettings())
+                    settings = ctx.attachment_settings or settings_from_mapping(environ=os.environ)
+                    docs = materialize_documents_to_dir(ctx.attachment_set, img_dir, settings)
                     prompt += "\n\n" + docs.prompt_section
             plan = self._build_delivery_plan(prompt, ctx, snap)
             base_env = self.prepare_child_env(os.environ, ctx.fwd_env)

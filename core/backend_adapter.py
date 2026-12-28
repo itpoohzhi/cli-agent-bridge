@@ -21,7 +21,7 @@ from core.adapter_hooks import AdapterHooksMixin
 from core.delivery_methods import IMPLEMENTED_METHODS as IMPLEMENTED_METHODS
 from core.office_converter import convert_office
 from core.attachment_admission import AdmissionLease, AttachmentAdmission
-from core.attachment_contract import ERR_INLINE_DISABLED, AttachmentError, AttachmentSet, AttachmentSettings, settings_from_mapping
+from core.attachment_contract import ERR_INLINE_DISABLED, AttachmentBlock, AttachmentError, AttachmentSet, AttachmentSettings, settings_from_mapping
 from core.document_materializer import extracted_document_prompt
 from core.attachment_ingress_parser import parse_attachment_source_blocks
 from core.attachment_validation import validate_attachment_set
@@ -120,9 +120,13 @@ class InlineAttachmentIngress:
 
     def extract_prompt(self, attachments: AttachmentSet, settings: AttachmentSettings) -> str:
         """Разделяет с inline-конвертацией общий бюджет одновременных запусков Office."""
-        office = any(block.mime == _delivery.PPTX_MIME for block in attachments.blocks)
-        with self._admission_for(settings).acquire_lease(0, office=office):
-            return extracted_document_prompt(attachments, settings)
+        admission = self._admission_for(settings)
+
+        def convert(data: bytes, mime: str, effective: AttachmentSettings) -> AttachmentBlock:
+            with admission.acquire_lease(0, office=True):
+                return convert_office(data, mime, effective)
+
+        return extracted_document_prompt(attachments, settings, convert_office_fn=convert)
 
 
 def attachment_rejection(
@@ -238,6 +242,7 @@ class TurnContext:
     fwd_env: dict[str, str] | None = field(default=None, repr=False)
     target_model: str = ""
     attachment_set: AttachmentSet | None = field(default=None, repr=False)
+    attachment_settings: AttachmentSettings | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -256,6 +261,7 @@ BACKEND_KEYS = frozenset({
         "options", "api_key_ref", "headers_from_json", "per_request_headers", "default_body_extra",
         "failover_statuses", "failover_error_types", "failover_message_markers", "failover_pool",
         "failover_pool_label", "quota_failover_opt_in", "params", "trusted_tool_sanitizer", "quota_group",
+        "supports_staged_documents",
 })
 # Необязательные upstream-параметры видов с base_url.
 UPSTREAM_PARAM_KEYS = frozenset({
@@ -437,7 +443,10 @@ def backend_entry_error(
                 return "backend_key_unknown"
             if not isinstance(entry[key], str):
                 return f"backend_{key}_invalid"
-    for flag, default in (("enabled", True), ("required", False), ("trusted_tool_sanitizer", False)):
+    for flag, default in (
+        ("enabled", True), ("required", False), ("trusted_tool_sanitizer", False),
+        ("supports_staged_documents", False),
+    ):
         if not isinstance(entry.get(flag, default), bool):
             return "backend_invalid"
     if "quota_group" in entry:

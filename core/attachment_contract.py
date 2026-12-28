@@ -123,10 +123,10 @@ class AttachmentSettings:
     stdin_full_write_enabled: bool = True
     max_images: int = 64
     max_image_bytes: int = 67_108_864
-    max_total_image_bytes: int = 201_326_592
+    max_total_image_bytes: int = 188_743_680
     max_documents: int = 8
     max_document_bytes: int = 134_217_728
-    max_total_attachment_bytes: int = 201_326_592
+    max_total_attachment_bytes: int = 188_743_680
     max_body_bytes: int = 268_435_456
     max_image_pixels: int = 40_000_000
     max_pdf_pages: int = 300
@@ -148,7 +148,7 @@ class AttachmentSettings:
     stdin_poll_slice_s: float = 0.1
     stdin_kill_grace_s: float = 2.0
     history_window_turns: int = 1
-    history_max_bytes: int = 201_326_592
+    history_max_bytes: int = 188_743_680
     pdf_base_tokens: int = 1500
     pdf_tokens_per_page: int = 1450
     image_tokens_divisor: int = 750

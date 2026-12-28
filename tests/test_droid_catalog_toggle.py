@@ -83,7 +83,7 @@ def synthetic_fleet_data() -> dict[str, Any]:
         "image_limits": {
             "max_images": 64,
             "max_image_bytes": 67108864,
-            "max_total_image_bytes": 201326592,
+            "max_total_image_bytes": 188743680,
             "max_body_bytes": 268435456,
             "types": ["image/png"],
         },
