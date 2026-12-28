@@ -7,13 +7,8 @@ from dataclasses import dataclass, field
 from typing import Final, Literal, cast, get_args
 
 from adapters.stdio_drivers.agy_config import encode_json_bytes
-from core.context_overflow_wire import (
-    OVERFLOW_ERROR_CODE,
-    OVERFLOW_HTTP_STATUS,
-    OVERFLOW_MESSAGE_PREFIX,
-)
+from core.context_overflow_wire import build_context_overflow_request_error
 from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES, MIN_FRAME_BYTES
-from core.resident_identity import ResidentRequestError
 
 FallbackCategory = Literal[
     "frame_oversize",
@@ -48,15 +43,21 @@ class FrameMeasurement:
 
 
 def resolve_effective_threshold(
-    clamp_bytes: int | None = None, *, policy_valid: bool = True
+    clamp_bytes: int | None = None,
+    *,
+    policy_valid: bool = True,
+    base_limit: int = HARD_FRAME_CLAMP_BYTES,
 ) -> tuple[int, bool, FallbackCategory | None]:
+    if type(base_limit) is not int or base_limit < MIN_FRAME_BYTES:
+        return HARD_FRAME_CLAMP_BYTES, False, "invalid_frame_policy"
+    ceiling = min(base_limit, HARD_FRAME_CLAMP_BYTES)
     if not policy_valid:
-        return HARD_FRAME_CLAMP_BYTES, False, "invalid_frame_policy"
+        return ceiling, False, "invalid_frame_policy"
     if clamp_bytes is None:
-        return HARD_FRAME_CLAMP_BYTES, True, None
+        return ceiling, True, None
     if type(clamp_bytes) is not int or not MIN_FRAME_BYTES <= clamp_bytes <= HARD_FRAME_CLAMP_BYTES:
-        return HARD_FRAME_CLAMP_BYTES, False, "invalid_frame_policy"
-    return min(clamp_bytes, HARD_FRAME_CLAMP_BYTES), True, None
+        return ceiling, False, "invalid_frame_policy"
+    return min(clamp_bytes, ceiling), True, None
 
 
 def build_user_frame_payload(
@@ -93,24 +94,26 @@ def measure_user_frame(
     )
 
 
+def checked_frame_bytes(measurement: FrameMeasurement, prompt: str) -> bytes:
+    if measurement.accepted and measurement.frame_bytes is not None:
+        return measurement.frame_bytes
+    raise build_context_overflow_request_error(
+        detail=(
+            f"resident single-line stdin frame ({measurement.encoded_frame_bytes} B) "
+            f"exceeds HARD_FRAME_CLAMP_BYTES ({measurement.threshold_bytes} B)"
+        ),
+        prompt_raw=prompt.encode("utf-8"),
+        reason="frame_oversize",
+    )
+
+
 def encode_checked_user_frame(
     prompt: str,
     turn_context: Mapping[str, object] | None,
     internal_ctx_keys: AbstractSet[str],
 ) -> bytes:
     measurement = measure_user_frame(prompt, turn_context, internal_ctx_keys)
-    if not measurement.accepted:
-        raise ResidentRequestError(
-            http_status=OVERFLOW_HTTP_STATUS,
-            code=OVERFLOW_ERROR_CODE,
-            message=(
-                f"{OVERFLOW_MESSAGE_PREFIX}: resident single-line stdin frame "
-                f"({measurement.encoded_frame_bytes} B) exceeds HARD_FRAME_CLAMP_BYTES "
-                f"({HARD_FRAME_CLAMP_BYTES} B)"
-            ),
-        )
-    assert measurement.frame_bytes is not None
-    return measurement.frame_bytes
+    return checked_frame_bytes(measurement, prompt)
 
 
 def safe_fallback_category(raw: object) -> FallbackCategory:

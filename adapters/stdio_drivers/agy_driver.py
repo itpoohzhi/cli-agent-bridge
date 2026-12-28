@@ -12,7 +12,6 @@ from typing import ClassVar, SupportsFloat, cast, override
 
 from core.agy_egress_env import apply_agy_egress_env
 from core.cli_turn_flags import format_print_timeout
-from core.context_overflow_wire import build_context_overflow_request_error
 from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES
 from core.resident_identity import ResidentRequestError
 
@@ -24,7 +23,7 @@ from adapters.stdio_drivers.agy_config import (
     encode_json_bytes,
     load_agy_resident_config,
 )
-from adapters.stdio_drivers.agy_frame_policy import FrameMeasurement, measure_user_frame
+from adapters.stdio_drivers.agy_frame_policy import checked_frame_bytes, measure_user_frame
 from core.stdio_resident.protocol_driver import (
     DecodedChunk,
     DriverCapabilities,
@@ -69,16 +68,6 @@ _BUDGET_TIMEOUT_KEYS = (
     "turn_total_timeout_s",
     "safety_cap_s",
 )
-
-
-def _checked_frame_bytes(frame: FrameMeasurement, prompt: str) -> bytes:
-    if frame.accepted and frame.frame_bytes is not None:
-        return frame.frame_bytes
-    raise build_context_overflow_request_error(
-        detail=f"resident single-line stdin frame ({frame.encoded_frame_bytes} B) "
-        f"exceeds HARD_FRAME_CLAMP_BYTES ({frame.threshold_bytes} B)",
-        prompt_raw=prompt.encode("utf-8"), reason="frame_oversize",
-    )
 
 
 class AgyStreamJsonDriver(StreamJsonDriver):
@@ -155,7 +144,7 @@ class AgyStreamJsonDriver(StreamJsonDriver):
         frame = measure_user_frame(
             prompt, turn_context, _INTERNAL_CTX_KEYS, threshold_bytes=HARD_FRAME_CLAMP_BYTES
         )
-        return _checked_frame_bytes(frame, prompt)
+        return checked_frame_bytes(frame, prompt)
 
     @override
     def decode_line(self, raw_line: str) -> DecodedChunk | None:

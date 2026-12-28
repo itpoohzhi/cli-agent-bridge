@@ -269,7 +269,9 @@ def _parse_tool_call_block(
     v2_handled, v2_block = _avw.parse_tool_block_if_v2(inner, v2_enabled=v2_enabled)
     if v2_handled:
         return v2_block
-    if envelope_reconstruct_enabled is True and (result := _ter.reconstruct_tool_call(inner, tool_schemas, enabled=True, json_repair_enabled=json_repair_enabled)).outcome != "not_applicable":
+    if envelope_reconstruct_enabled is True and (result := _ter.reconstruct_tool_call(
+        inner, tool_schemas, enabled=True, json_repair_enabled=json_repair_enabled, v2_enabled=bool(v2_enabled),
+    )).outcome != "not_applicable":
         if result.outcome == "reject" or (pair := _extract_name_and_args(result.call or {})) is None:
             return None
         name, arguments = _canonical_tool_invocation(*pair, tool_schemas)
@@ -323,29 +325,10 @@ def _split_tool_call_inner(inner: str) -> list[str]:
     """
     segments: list[str] = []
     seg_start = 0
-    index = 0
-    length = len(inner)
-    in_string = False
-    escaped = False
-    while index < length:
-        char = inner[index]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-        elif char == '"':
-            in_string = True
-        elif inner.startswith(TOOL_CALL_OPEN, index) and not _is_quoted_open(
-            inner, index
-        ):
+    for index in _ter.iter_structural_tags(inner, (TOOL_CALL_OPEN,)):
+        if not _is_quoted_open(inner, index):
             segments.append(inner[seg_start:index])
-            index += len(TOOL_CALL_OPEN)
-            seg_start = index
-            continue
-        index += 1
+            seg_start = index + len(TOOL_CALL_OPEN)
     segments.append(inner[seg_start:])
     return segments
 
@@ -356,14 +339,21 @@ def _parse_tool_call_blocks(
     v2_enabled: bool | None = None, envelope_reconstruct_enabled: bool = False,
 ) -> list[dict] | None:
     """Содержимое блока -> список вызовов; None, если блок (или любой его член) невалиден."""
-    v2_handled, v2_blocks = _avw.parse_tool_blocks_if_v2(inner, open_tag=TOOL_CALL_OPEN, v2_enabled=v2_enabled)
-    if v2_handled:
-        return v2_blocks
-    single = _parse_tool_call_block(inner, tool_schemas, json_repair_enabled=json_repair_enabled, envelope_hoist_enabled=envelope_hoist_enabled,
-                                   envelope_conflict_guard_enabled=envelope_conflict_guard_enabled, envelope_reconstruct_enabled=envelope_reconstruct_enabled, v2_enabled=False)
+    # Реконструкция допускает один объект. Вложенный тег запрещает разбиение и в V2.
+    single_only = envelope_reconstruct_enabled is True and json_repair_enabled is True
+    if not single_only:
+        v2_handled, v2_blocks = _avw.parse_tool_blocks_if_v2(inner, open_tag=TOOL_CALL_OPEN, v2_enabled=v2_enabled)
+        if v2_handled:
+            return v2_blocks
+        v2_enabled = False
+    single = _parse_tool_call_block(
+        inner, tool_schemas, json_repair_enabled=json_repair_enabled, envelope_hoist_enabled=envelope_hoist_enabled,
+        envelope_conflict_guard_enabled=envelope_conflict_guard_enabled,
+        envelope_reconstruct_enabled=envelope_reconstruct_enabled, v2_enabled=v2_enabled,
+    )
     if single is not None:
         return [single]
-    if TOOL_CALL_OPEN not in inner:
+    if single_only or TOOL_CALL_OPEN not in inner:
         return None
     segments = _split_tool_call_inner(inner)
     if len(segments) < 2:
@@ -903,8 +893,8 @@ def _parse_execute_block(
 def _log_malformed_tool_block(inner: str, window_chars: int, redact_margin_chars: int, *, repair_enabled: bool | None = None, inherit_none: bool = True) -> None:
     stripped, err_pos = _strip_code_fence(inner), None
     try:
-        _loads_tolerant(stripped)
-    except ValueError as exc:
+        _tbt.loads_strict_no_dups(stripped)
+    except (ValueError, RecursionError) as exc:
         err_pos = exc.pos + max(0, inner.find(stripped)) if isinstance(exc, json.JSONDecodeError) else None
     with _tbt.override_tool_repair_telemetry(repair_enabled, inherit_none=inherit_none):
         logger.warning("%s", _tbp.format_malformed_tool_block_log(inner, err_pos=err_pos, window_chars=window_chars, redact_margin_chars=redact_margin_chars, redact_fn=lambda s: _tfr.redact_tool_fragment(s).fragment))
@@ -1230,7 +1220,8 @@ class ToolCallParser:
             self._last_repair_used = None
             return self._parse_blocks(inner)
         has_span = not (v2_on := _avw.is_tool_contract_v2_enabled()) and self._json_repair_enabled and close_tag in inner and bool(_tbp.odd_span_regex(open_tag, close_tag).search(inner))
-        self._last_repair_used = first_repair = not v2_on and self._json_repair_enabled and not has_span
+        first_repair = self._json_repair_enabled and not has_span
+        self._last_repair_used = first_repair and not v2_on
         calls = self._parse_active_inner(inner, repair=first_repair, v2_enabled=v2_on)
         if calls is None and has_span and (split := _tbp.split_merged_odd_block(inner, open_tag, close_tag, self._odd_parse_fn(open_tag, close_tag))) is not None:
             self._last_repair_used = True

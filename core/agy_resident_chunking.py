@@ -20,6 +20,7 @@ class ResidentDeliveryState(str, Enum):
     WAIT_ACK = "wait_ack"
     WRITE_FINAL = "write_final"
     STREAM_FINAL = "stream_final"
+    FINAL_TERMINAL = "final_terminal"
     COMMITTED = "committed"
     ABORTED = "aborted"
 
@@ -61,9 +62,8 @@ class DeliveryPlanOptions:
     epoch: int = 0
 
     def effective_limits(self, limits: LosslessLimits) -> LosslessLimits:
-        threshold = HARD_FRAME_CLAMP_BYTES
-        if self.threshold_bytes is not None:
-            threshold = min(self.threshold_bytes, threshold)
+        base = min(limits.hard_frame_clamp_bytes, HARD_FRAME_CLAMP_BYTES)
+        threshold = base if self.threshold_bytes is None else min(self.threshold_bytes, base)
         safe = min(threshold, limits.safe_frame_bytes, DEFAULT_SAFE_FRAME_BYTES)
         return replace(limits, safe_frame_bytes=safe, hard_frame_clamp_bytes=threshold)
 
@@ -111,20 +111,33 @@ def plan_resident_delivery(
     return _checked_plan(plan, effective)
 
 
-class _GuardKwargs(TypedDict, total=False):
-    cancelled: bool
-    unexpected_tool: bool
-    deadline_exceeded: bool
+@dataclass(frozen=True, slots=True)
+class ResidentChunkState:
+    """Один слот и один план. После начала записи повторная доставка запрещена."""
+
+    gate: SyntheticAckGate
+    slot_epoch: int
+    state: ResidentDeliveryState = ResidentDeliveryState.PLANNED
+    uncertain_write: bool = False
+    frames_written: int = 0
+    acks_received: int = 0
+    abort_reason: str = ""
+    seen_ack_tokens: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
-class AckEventGuards:
+class ChunkEventInput:
+    is_terminal: bool
+    has_error: bool
+    epoch: int
     cancelled: bool = False
     unexpected_tool: bool = False
     deadline_exceeded: bool = False
+    ack_token: str = ""
+    require_ack_correlation: bool = True
 
-    def failure(self, epoch: int, slot_epoch: int) -> AbortReason | None:
-        if epoch != slot_epoch:
+    def failure(self, slot_epoch: int) -> AbortReason | None:
+        if self.epoch != slot_epoch:
             return AbortReason.EPOCH_MISMATCH
         if self.cancelled:
             return AbortReason.CANCELLED
@@ -135,77 +148,80 @@ class AckEventGuards:
         return None
 
 
-@dataclass(slots=True)
-class ResidentChunkFsm:
-    """Один слот и один план. После начала записи повторная доставка запрещена."""
+def abort_delivery(current: ResidentChunkState, reason: str) -> ResidentChunkState:
+    if current.state in (ResidentDeliveryState.COMMITTED, ResidentDeliveryState.ABORTED):
+        return current
+    try:
+        normalized = AbortReason(reason).value
+    except ValueError:
+        normalized = AbortReason.UNKNOWN.value
+    return replace(current, state=ResidentDeliveryState.ABORTED, abort_reason=normalized)
 
-    gate: SyntheticAckGate
-    slot_epoch: int
-    state: ResidentDeliveryState = field(default=ResidentDeliveryState.PLANNED, init=False)
-    uncertain_write: bool = field(default=False, init=False)
-    frames_written: int = field(default=0, init=False)
-    acks_received: int = field(default=0, init=False)
-    abort_reason: str = field(default="", init=False)
 
-    def mark_leased(self, epoch: int) -> bool:
-        if self.state != ResidentDeliveryState.PLANNED or epoch != self.slot_epoch:
-            return False
-        self.state = ResidentDeliveryState.LEASED
-        return True
+def lease_delivery(current: ResidentChunkState, epoch: int) -> tuple[ResidentChunkState, bool]:
+    if current.state is not ResidentDeliveryState.PLANNED or epoch != current.slot_epoch:
+        return current, False
+    return replace(current, state=ResidentDeliveryState.LEASED), True
 
-    def mark_write_started(self, *, is_final: bool) -> bool:
-        if self.state != ResidentDeliveryState.LEASED or self.gate.pending_acks < 0:
-            return False
-        if is_final != (self.gate.pending_acks == 0):
-            return False
-        # Фиксируем попытку до обращения к транспорту, даже если запись прервётся.
-        self.uncertain_write = True
-        self.frames_written += 1
-        self.state = ResidentDeliveryState.WRITE_FINAL if is_final else ResidentDeliveryState.WRITE_CHUNK
-        return True
 
-    def classify_event(
-        self, is_terminal: bool, has_error: bool, *, epoch: int, **flags: Unpack[_GuardKwargs]
-    ) -> AckAction:
-        failure = AckEventGuards(**flags).failure(epoch, self.slot_epoch)
-        if failure is not None:
-            self.abort(failure)
-            return AckAction.ACK_ERROR
-        if self.state not in (
-            ResidentDeliveryState.WRITE_CHUNK, ResidentDeliveryState.WAIT_ACK,
-            ResidentDeliveryState.WRITE_FINAL, ResidentDeliveryState.STREAM_FINAL,
-        ):
-            self.abort(AbortReason.UNEXPECTED_EVENT)
-            return AckAction.ACK_ERROR
-        action = self.gate.feed(is_terminal, has_error)
-        if action == AckAction.ACK_CONSUMED:
-            self.gate = self.gate.consume_ack()
-            self.acks_received += 1
-            self.state = ResidentDeliveryState.LEASED
-        elif action == AckAction.SUPPRESS_DELTA:
-            self.state = ResidentDeliveryState.WAIT_ACK
-        elif action == AckAction.ACK_ERROR:
-            self.abort(AbortReason.ACK_ERROR)
-        elif has_error:
-            # Ошибка финального ответа видна потребителю, но ход не фиксируется.
-            self.abort(AbortReason.FINAL_ERROR)
-        else:
-            self.state = ResidentDeliveryState.STREAM_FINAL
-        return action
+def start_frame_write(
+    current: ResidentChunkState, *, is_final: bool,
+) -> tuple[ResidentChunkState, bool]:
+    if current.state is not ResidentDeliveryState.LEASED or current.gate.pending_acks < 0:
+        return current, False
+    if is_final != (current.gate.pending_acks == 0):
+        return current, False
+    # Фиксируем попытку до обращения к транспорту, даже если запись прервётся.
+    state = ResidentDeliveryState.WRITE_FINAL if is_final else ResidentDeliveryState.WRITE_CHUNK
+    return replace(
+        current, state=state, uncertain_write=True, frames_written=current.frames_written + 1,
+    ), True
 
-    def commit(self, *, epoch: int) -> bool:
-        if self.state != ResidentDeliveryState.STREAM_FINAL or self.gate.pending_acks != 0:
-            return False
-        if epoch != self.slot_epoch:
-            return False
-        self.state = ResidentDeliveryState.COMMITTED
-        return True
 
-    def abort(self, reason: str) -> None:
-        if self.state in (ResidentDeliveryState.COMMITTED, ResidentDeliveryState.ABORTED):
-            return
-        self.state = ResidentDeliveryState.ABORTED
-        try:
-            self.abort_reason = AbortReason(reason).value
-        except ValueError:
-            self.abort_reason = AbortReason.UNKNOWN.value
+def _consume_ack(
+    current: ResidentChunkState, event: ChunkEventInput,
+) -> tuple[ResidentChunkState, AckAction]:
+    token = event.ack_token
+    if (event.require_ack_correlation and not token) or (token and token in current.seen_ack_tokens):
+        return abort_delivery(current, AbortReason.ACK_ERROR), AckAction.ACK_ERROR
+    seen = (*current.seen_ack_tokens, token) if token else current.seen_ack_tokens
+    return replace(
+        current,
+        gate=current.gate.consume_ack(),
+        acks_received=current.acks_received + 1,
+        state=ResidentDeliveryState.LEASED,
+        seen_ack_tokens=seen,
+    ), AckAction.ACK_CONSUMED
+
+
+def classify_chunk_event(
+    current: ResidentChunkState, event: ChunkEventInput,
+) -> tuple[ResidentChunkState, AckAction]:
+    failure = event.failure(current.slot_epoch)
+    if failure is not None:
+        return abort_delivery(current, failure), AckAction.ACK_ERROR
+    if current.state not in (
+        ResidentDeliveryState.WRITE_CHUNK, ResidentDeliveryState.WAIT_ACK,
+        ResidentDeliveryState.WRITE_FINAL, ResidentDeliveryState.STREAM_FINAL,
+    ):
+        return abort_delivery(current, AbortReason.UNEXPECTED_EVENT), AckAction.ACK_ERROR
+    action = current.gate.feed(event.is_terminal, event.has_error)
+    if action is AckAction.ACK_CONSUMED:
+        return _consume_ack(current, event)
+    if action is AckAction.SUPPRESS_DELTA:
+        return replace(current, state=ResidentDeliveryState.WAIT_ACK), action
+    if action is AckAction.ACK_ERROR:
+        return abort_delivery(current, AbortReason.ACK_ERROR), action
+    if event.has_error:
+        # Ошибка финального ответа видна потребителю, но ход не фиксируется.
+        return abort_delivery(current, AbortReason.FINAL_ERROR), action
+    state = ResidentDeliveryState.FINAL_TERMINAL if event.is_terminal else ResidentDeliveryState.STREAM_FINAL
+    return replace(current, state=state), action
+
+
+def commit_delivery(current: ResidentChunkState, *, epoch: int) -> tuple[ResidentChunkState, bool]:
+    if current.state is not ResidentDeliveryState.FINAL_TERMINAL or current.gate.pending_acks != 0:
+        return current, False
+    if epoch != current.slot_epoch:
+        return current, False
+    return replace(current, state=ResidentDeliveryState.COMMITTED), True

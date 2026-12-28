@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Literal, cast
 
@@ -98,6 +98,25 @@ def _wrap_arguments(raw: str, tool_schemas: object) -> ReconstructionResult:
     return ReconstructionResult("accept", call, "trailing_after_json")
 
 
+def iter_structural_tags(raw: str, tags: tuple[str, ...]) -> Iterator[int]:
+    """Позиции тегов вне строк JSON для проверки и разбиения блока."""
+    in_string = escaped = False
+    for index, char in enumerate(raw):
+        if escaped:
+            escaped = False
+        elif in_string and char == "\\":
+            escaped = True
+        elif char == '"':
+            in_string = not in_string
+        elif not in_string and char == "<" and raw.startswith(tags, index):
+            yield index
+
+
+def _has_structural_tag(raw: str) -> bool:
+    tags = ("</tool>", "<tool_call>", "</tool_call>")
+    return next(iter_structural_tags(raw, tags), None) is not None
+
+
 def reconstruct_tool_call(
     raw: str, tool_schemas: object = None, *, enabled: bool = False,
     json_repair_enabled: bool = False, v2_enabled: bool = False,
@@ -105,12 +124,12 @@ def reconstruct_tool_call(
     """Восстановить только пропущенный префикс перед объектом аргументов."""
     if enabled is not True or json_repair_enabled is not True or v2_enabled is not False:
         return ReconstructionResult("not_applicable")
-    if "</tool>" in raw or "<tool_call>" in raw or "</tool_call>" in raw:
-        return ReconstructionResult("reject", reason="wrong_close_tag")
     schemas = envelope_schemas(tool_schemas)
     # Классификатор читает исходный блок с object_pairs_hook и parse_constant.
     # Для целого объекта решение о hoist остаётся у прежнего флага парсера.
     verdict = envelope.extract_tool_call_name_strict(raw, tool_schemas=schemas)
+    if verdict.reason in ("trailing_after_json", "other_syntax") and _has_structural_tag(raw):
+        return ReconstructionResult("reject", reason="wrong_close_tag")
     if verdict.reason == "trailing_after_json":
         return _wrap_arguments(raw, schemas)
     if verdict.reason in {

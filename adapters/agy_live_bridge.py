@@ -123,13 +123,17 @@ def log_turn_outcome_correlation(
     )
 
 
+def _resolve_req_id(req_id: str) -> str:
+    return req_id or current_request_id.get() or ""
+
+
 def format_cold_live_invalidated_err(
     exc: Exception, *, req_id: str = "", policy: AgyTurnPolicy | None = None,
 ) -> str:
     """Дополнить диагностику холодного отказа и сохранить прежний текст ошибки."""
     if policy is not None and policy.diagnostics_enabled:
         log_turn_outcome_correlation(
-            policy, req_id=req_id or current_request_id.get() or "",
+            policy, req_id=_resolve_req_id(req_id),
             lane="cold", outcome="live_invalidated",
         )
     return str(exc)[:500]
@@ -151,24 +155,25 @@ def build_agy_live_bridge(
         store = get_default_flag_store() if flag_store is None else flag_store
         flags = store.current()
     if turn_policy is not None and turn_policy.diagnostics_enabled:
-        _ = _log_effective_policy(turn_policy, "snapshot", flags, req_id=req_id)
-    if flags is not None:
+        _ = _log_effective_policy(turn_policy, "snapshot", flags, req_id=_resolve_req_id(req_id))
+    if flags is None:
+        if turn_policy is None:
+            return LiveToolStreamBridge(
+                emulate_tools=emulate_tools, sse_writer=sse_writer,
+                tool_schemas=tool_schemas, tool_choice=tool_choice,
+            )
+        post_call_policy = PostCallPolicy(envelope_reconstruct_enabled=turn_policy.envelope_reconstruct_enabled)
+    else:
         post_call_policy = agy_post_call_policy(flags)
         if turn_policy is not None:
             post_call_policy = dataclasses.replace(
                 post_call_policy,
                 envelope_reconstruct_enabled=turn_policy.envelope_reconstruct_enabled,
             )
-        return LiveToolStreamBridge.from_policy(
-            emulate_tools=emulate_tools,
-            sse_writer=sse_writer,
-            post_call_policy=post_call_policy,
-            tool_schemas=tool_schemas,
-            tool_choice=tool_choice,
-        )
-    return LiveToolStreamBridge(
+    return LiveToolStreamBridge.from_policy(
         emulate_tools=emulate_tools,
         sse_writer=sse_writer,
+        post_call_policy=post_call_policy,
         tool_schemas=tool_schemas,
         tool_choice=tool_choice,
     )

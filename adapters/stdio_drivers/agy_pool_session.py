@@ -1,41 +1,38 @@
 """Подготовка кадров и обработка одного хода резидентной сессии AGY."""
-
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from threading import Lock
 from typing import SupportsFloat, SupportsIndex
 
 from adapters.agy_live_bridge import build_agy_live_bridge
-from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
-from adapters.stdio_drivers.agy_pool_delivery import (
-    ChunkDeliveryContext, ChunkDeliveryOutcome, build_canonical_or_legacy_result, deliver_chunked_turn,
-)
-from adapters.stdio_drivers.agy_pool_eligibility import encode_checked
+from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver, _INTERNAL_CTX_KEYS
+from adapters.stdio_drivers.agy_frame_policy import measure_user_frame
+from adapters.stdio_drivers.agy_pool_delivery import ChunkDeliveryContext, ChunkDeliveryOutcome, build_canonical_or_legacy_result, deliver_chunked_turn
 from adapters.stdio_drivers.agy_pool_reasoning import PoolReasoningLane
 from adapters.stdio_drivers.agy_pool_usage import PoolTurnUsageTracker
-from adapters.stdio_drivers.agy_stream_transport import (
-    NdjsonLineBuffer, StreamAcc, WorkerTransport, emit_chunk, error_result, is_cancelled, merge_usage,
-)
+from adapters.stdio_drivers.agy_stream_transport import NdjsonLineBuffer, StreamAcc, WorkerTransport, emit_chunk, error_result, is_cancelled, merge_usage
 from core.agy_conversation_store import PromptCheckpoint
 from core.agy_resume_plan import TurnShape, build_echo, make_checkpoint, select_delta, shape_fingerprint
 from core.agy_resident_home import PoolPolicy
 from core.agy_turn_policy import AgyTurnPolicy
 from core.backend_adapter import StreamSink, TurnContext, TurnResult
+from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES
+from core.resident_identity import ResidentRequestError
 from core.stdio_resident.disconnect_guard import is_client_disconnected_error
 from core.stdio_resident.protocol_driver import DecodedChunk
 from core.stdio_resident.runtime_types import ResidentStreamError
 from core.stdio_resident.terminal_reconcile import TerminalTextReconciler
-
 
 @dataclass(frozen=True, slots=True)
 class PoolFrame:
     reason: str
     frame: bytes = b""
     delta_len: int = 0
-
+    encoded_frame_bytes: int | None = None
 
 def _normalize_fallback_s(fallback_s: object) -> float:
     if not isinstance(fallback_s, bool) and isinstance(
@@ -50,7 +47,6 @@ def _normalize_fallback_s(fallback_s: object) -> float:
     from adapters.stdio_drivers.agy_config import load_agy_resident_config
     return float(load_agy_resident_config({}).ttl_s)
 
-
 def print_timeout_budget_s(ctx: TurnContext, fallback_s: float) -> float:
     fb = _normalize_fallback_s(fallback_s)
     raw, cap = ctx.safety_cap_s, fb
@@ -62,7 +58,6 @@ def print_timeout_budget_s(ctx: TurnContext, fallback_s: float) -> float:
         if math.isfinite(fv) and fv > 0:
             cap = fv
     return min(max(1.0, max(cap, fb)), 86400.0)
-
 
 def extract_spawn_print_timeout_s(argv: Sequence[str], required_s: int) -> int | None:
     if isinstance(required_s, bool) or required_s <= 0:
@@ -82,16 +77,29 @@ def extract_spawn_print_timeout_s(argv: Sequence[str], required_s: int) -> int |
         i += 1
     return required_s if matched else None
 
-
 def turn_fingerprint(ctx: TurnContext) -> str:
     tools = (ctx.tool_schemas, getattr(ctx, "tool_choice", None))
     return shape_fingerprint(TurnShape(ctx.target_model or ctx.model, ctx.effort, ctx.cwd, ctx.emulate_tools, tools))
 
+def _encode_measured(prompt: str, driver: AgyStreamJsonDriver, policy: PoolPolicy) -> tuple[bytes, int | None, str]:
+    limit = min(policy.frame_clamp_bytes, HARD_FRAME_CLAMP_BYTES)
+    try:
+        frame = driver.encode_turn(prompt)
+    except ResidentRequestError as exc:
+        if exc.http_status != 413:
+            return b"", None, "encode_error"
+        if type(driver) is not AgyStreamJsonDriver and (match := re.search(r"\((\d+) B\)", str(exc))):
+            return b"", int(match[1]), "frame_oversize"
+        size = measure_user_frame(prompt, None, _INTERNAL_CTX_KEYS, threshold_bytes=limit).encoded_frame_bytes
+        return b"", size, "frame_oversize"
+    except (TypeError, ValueError):
+        return b"", None, "encode_error"
+    size = len(frame)
+    return (frame, size, "ok") if size <= limit else (b"", size, "frame_oversize")
 
 def cold_frame(ctx: TurnContext, driver: AgyStreamJsonDriver, policy: PoolPolicy) -> PoolFrame:
-    encoded = encode_checked(ctx.prompt, driver, policy)
-    return PoolFrame(encoded) if isinstance(encoded, str) else PoolFrame("ok", encoded)
-
+    frame, size, reason = _encode_measured(ctx.prompt, driver, policy)
+    return PoolFrame(reason, frame, 0, size)
 
 def warm_frame(
     ctx: TurnContext, driver: AgyStreamJsonDriver, policy: PoolPolicy,
@@ -104,17 +112,13 @@ def warm_frame(
     decision = select_delta(ctx.prompt, fingerprint, checkpoint)
     if decision.reason != "resumed" or not decision.delta.strip():
         return PoolFrame(decision.reason if decision.reason != "resumed" else "empty_delta")
-    encoded = encode_checked(decision.delta, driver, policy)
-    if isinstance(encoded, str):
-        return PoolFrame(f"delta_{encoded}", delta_len=len(decision.delta))
-    return PoolFrame("resumed", encoded, len(decision.delta))
-
+    frame, size, reason = _encode_measured(decision.delta, driver, policy)
+    return PoolFrame("resumed" if reason == "ok" else f"delta_{reason}", frame, len(decision.delta), size)
 
 def checkpoint_for(ctx: TurnContext, fingerprint: str, result: TurnResult) -> PromptCheckpoint | None:
     echo = build_echo(result.text, tool_calls=result.tool_calls)
     checkpoint = make_checkpoint(ctx.prompt, fingerprint, echo)
     return checkpoint if checkpoint.echo and checkpoint.digest else None
-
 
 class PoolTurnStream:
     """Один ход с общей проверкой владения для дельт и финального flush."""
@@ -124,20 +128,17 @@ class PoolTurnStream:
         *, reasoning_lane: PoolReasoningLane | None = None, turn_policy: AgyTurnPolicy | None = None,
     ) -> None:
         self._ctx, self._writer, self._emit_lock, self._owns_slot = ctx, writer, emit_lock, owns_slot
-        self._reasoning_lane = reasoning_lane
-        self._turn_policy = turn_policy
-        self._usage_tracker = (
-            PoolTurnUsageTracker() if turn_policy is not None and turn_policy.pool_canonical_usage_enabled else None
-        )
-        self._content_barrier: bool = False
-        self._finished: bool = False
+        self._reasoning_lane, self._turn_policy = reasoning_lane, turn_policy
+        self._usage_tracker = PoolTurnUsageTracker() if turn_policy is not None and turn_policy.pool_canonical_usage_enabled else None
+        self._content_barrier, self._finished = False, False
         self._final_result: TurnResult | None = None
         self._close_lock = Lock()
         self._acc = StreamAcc()
         self._reconciler = TerminalTextReconciler(enabled=True)
         self._bridge = build_agy_live_bridge(
             emulate_tools=True, sse_writer=self._emit_normalized, tool_schemas=ctx.tool_schemas,
-            tool_choice=getattr(ctx, "tool_choice", None),
+            tool_choice=getattr(ctx, "tool_choice", None), turn_policy=turn_policy,
+            req_id=getattr(ctx, "rid", "") or getattr(ctx, "req_id", ""),
         ) if ctx.emulate_tools else None
 
     def attach_reasoning_lane(self, lane: PoolReasoningLane | None) -> None:
@@ -283,8 +284,7 @@ class PoolTurnStream:
             if self._finished and self._final_result is not None:
                 return self._final_result
             result = self.fail("late_commit_detected") if late_commit else self._finish_locked()
-            self._final_result = result
-            self._finished = True
+            self._final_result, self._finished = result, True
             return result
 
     def _finish_locked(self) -> TurnResult:

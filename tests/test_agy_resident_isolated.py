@@ -13,7 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 
 import pytest
 
@@ -111,23 +111,28 @@ def plan() -> ResidentDeliveryPlan:
     return _plan("яabc" * 48000)
 
 
-_ACK = b'{"event":"result","result":{"response":"ACK","usage":{"input_tokens":999,"output_tokens":777}}}\n'
+_ACK_1 = b'{"ack_id":"one","event":"result","result":{"response":"ACK","usage":{"input_tokens":999,"output_tokens":777}}}\n'
+_ACK_2 = _ACK_1.replace(b'"one"', b'"two"')
 _DELTA = b'{"content":"private delta","reasoning":"private reasoning"}\n'
 _FINAL = b'{"event":"result","result":{"response":"answer"}}\n'
+
+
+def _ack_token(_: object, line: str) -> str:
+    return json.loads(line).get("ack_id", "")
 
 
 def _context(plan: ResidentDeliveryPlan, worker: Mock, sink: Mock) -> ChunkDeliveryContext:
     return ChunkDeliveryContext(
         driver=AgyStreamJsonDriver(), transport=worker, plan=plan, slot_epoch=7,
         owns_slot=lambda: True, cancel_fn=lambda: False, idle_s=5, deadline_s=10,
-        clock=lambda: 0, on_final_line=sink,
+        clock=lambda: 0, on_final_line=sink, ack_token_fn=_ack_token,
     )
 
 
 def test_chunk_only_final_surfaces(plan: ResidentDeliveryPlan) -> None:
     worker, sink = Mock(spec=WorkerTransport), Mock(return_value=False)
     worker.iter_chunks.side_effect = [
-        iter((_DELTA[:9], _DELTA[9:] + _ACK)), iter((_DELTA, _ACK)), iter((_FINAL,)),
+        iter((_DELTA[:9], _DELTA[9:] + _ACK_1)), iter((_DELTA, _ACK_2)), iter((_FINAL,)),
     ]
     ctx = _context(plan, worker, sink)
     outcome = deliver_chunked_turn(ctx)
@@ -144,18 +149,18 @@ def _assert_aborted(ctx: ChunkDeliveryContext, reason: str, *, acks: int = 0) ->
     assert outcome.abort_reason == reason
     assert (outcome.frames_written, outcome.acks_received) == (1, acks)
     assert isinstance(ctx.transport, Mock) and isinstance(ctx.on_final_line, Mock)
-    assert ctx.transport.write_frame.call_args_list == [
-        call(ctx.plan.frames[0], timeout_s=ctx.idle_s, cancel_fn=ctx.cancel_fn),
-    ]
+    (write,) = ctx.transport.write_frame.call_args_list
+    assert write.args == (ctx.plan.frames[0],) and write.kwargs["timeout_s"] == ctx.idle_s
+    assert write.kwargs["cancel_fn"]() is (reason in {"cancelled", "stale_epoch"})
     ctx.on_final_line.assert_not_called()
 
 
 @pytest.mark.parametrize("response,reason,acks", [
     pytest.param(b'{"event":"result","is_error":true}\n', "ack_error", 0, id="ack_error"),
     pytest.param(_DELTA, "ack_error", 0, id="eof_before_ack"),
-    pytest.param(b'{"step_update":{"step_type":"tool_use","name":"read_demo"}}\n' + _ACK,
+    pytest.param(b'{"step_update":{"step_type":"tool_use","name":"read_demo"}}\n' + _ACK_1,
                  "unexpected_tool", 0, id="unexpected_tool"),
-    pytest.param(_ACK + _FINAL, "unexpected_event", 1, id="data_after_ack"),
+    pytest.param(_ACK_1 + _FINAL, "unexpected_event", 1, id="data_after_ack"),
 ])
 def test_ack_failure_no_replay(plan: ResidentDeliveryPlan, response: bytes, reason: str, acks: int) -> None:
     worker = Mock(spec=WorkerTransport)
@@ -176,7 +181,7 @@ def test_fallback_after_write_forbidden(plan: ResidentDeliveryPlan, reason: str)
 
 def test_epoch_lost_during_ack(plan: ResidentDeliveryPlan) -> None:
     worker = Mock(spec=WorkerTransport)
-    worker.iter_chunks.return_value = iter((_ACK,))
+    worker.iter_chunks.return_value = iter((_ACK_1,))
     ctx = _context(plan, worker, Mock())
     _assert_aborted(replace(ctx, owns_slot=lambda: not worker.iter_chunks.called), "stale_epoch")
 
@@ -188,7 +193,7 @@ def test_chunk_pool_usage(plan: ResidentDeliveryPlan, enabled: bool) -> None:
     worker = Mock(spec=WorkerTransport)
     usage = dict(input_tokens=20, output_tokens=5, cache_read_tokens=70, thinking_tokens=3)
     result = json.dumps({"event": "result", "result": {"response": "ok", "usage": usage}})
-    worker.iter_chunks.side_effect = [iter((_ACK,)), iter((_ACK,)), iter(((result + "\n").encode(),))]
+    worker.iter_chunks.side_effect = [iter((_ACK_1,)), iter((_ACK_2,)), iter(((result + "\n").encode(),))]
     ctx = _context(plan, worker, Mock())
     outcome = stream.read_chunked(replace(ctx, on_final_line=lambda line: stream._consume_line(ctx.driver, line)))
     assert outcome.ok and outcome.acks_received == 2
@@ -221,15 +226,18 @@ def test_chunk_pool_entrypoint(
     worker.terminate_group.return_value = True
     usage = dict(input_tokens=20, output_tokens=5, cache_read_tokens=70, thinking_tokens=3)
     result = json.dumps({"event": "result", "result": {"response": "ok", "usage": usage}})
-    replies = ([_ACK, _ACK] if chunking else []) + [(result + "\n").encode()]
-    worker.iter_chunks.side_effect = [iter((reply,)) for reply in replies]
+    worker.iter_chunks.return_value = iter(((result + "\n").encode(),))
     monkeypatch.setattr(AgyStreamJsonDriver, "build_env", lambda self, env: env)
     deps = PoolDeps(transport_factory=lambda *_: worker, source_home=tmp_path, policy_fn=lambda: policy,
                     free_mem_fn=lambda: 80, total_mem_fn=lambda: 65536, reasoning_policy_eval=lambda: False)
     pool = ResidentAgyPool("fake", home, deps=deps)
     try:
         turn = pool.execute_if_eligible(ctx, None)
-        assert worker.write_frame.call_count == len(replies)
+        if chunking:
+            assert not getattr(pool._driver, "supports_correlated_chunk_ack", False)
+            assert turn is None and worker.write_frame.call_count == worker.iter_chunks.call_count == 0
+            return
+        assert worker.write_frame.call_count == 1
         assert turn is not None and turn.text == "ok" and not turn.err
         if canonical:
             sidecar = turn_usage_of(turn)
@@ -280,7 +288,7 @@ def test_cli_164_lossless(tmp_path: Path) -> None:
         outcome = deliver_chunked_turn(ChunkDeliveryContext(
             driver=driver, transport=worker, plan=plan, slot_epoch=7, owns_slot=lambda: True,
             cancel_fn=lambda: False, idle_s=idle, deadline_s=time.monotonic() + total,
-            clock=time.monotonic, on_final_line=lambda line: stream._consume_line(driver, line),
+            clock=time.monotonic, ack_token_fn=_ack_token, on_final_line=lambda line: stream._consume_line(driver, line),
         ))
         if not outcome.ok or (outcome.frames_written, outcome.acks_received) != (3, 2):
             pytest.fail(f"isolated chunk/ACK delivery failed ({outcome.abort_reason})")

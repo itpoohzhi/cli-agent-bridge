@@ -33,6 +33,15 @@ __all__ = ("EligibilityDecision", "NdjsonLineBuffer", "PoolDeps", "ResidentAgyPo
 _LOG = logging.getLogger(__name__)
 _print_timeout_budget_s = print_timeout_budget_s
 
+def _log_frame_decision(frame: PoolFrame, action: PoolAction, policy: PoolPolicy | None, turn_policy: AgyTurnPolicy) -> None:
+    if turn_policy.diagnostics_enabled and _LOG.isEnabledFor(logging.INFO):
+        warm = action == "hit_reuse" or (action == "retire_respawn" and frame.reason != "delta_frame_oversize")
+        warm = warm or (action == "fallback" and (frame.delta_len > 0 or frame.reason == "delta_frame_oversize"))
+        fields = decision_telemetry_fields(encoded_frame_bytes=frame.encoded_frame_bytes,
+            threshold_bytes=min(policy.frame_clamp_bytes, HARD_FRAME_CLAMP_BYTES) if policy else None,
+            fallback_category=frame.reason if action == "fallback" else None, warm_delta_reason=frame.reason if warm else None)
+        _LOG.info("agy_resident_frame_decision %s", fields, extra=fields)
+
 @dataclass(frozen=True, slots=True)
 class PoolDeps:
     transport_factory: TransportFactory | None = None
@@ -101,13 +110,11 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
                     slot.reap_released = True
                     self._reaping_count -= 1
                     self._reap_cond.notify_all()
-
         try:
             target = ReapTarget(
                 slot.transport.pgid, slot.home_dir, slot.emit_lock, slot.transport.terminate_group,
                 readers=(), home_store=self._home_store, reap_timeout_s=self._policy.reap_timeout_s,
-                on_complete=on_complete, readers_fn=lambda: tuple(slot.reasoning_state.active_readers),
-            )
+                on_complete=on_complete, readers_fn=lambda: tuple(slot.reasoning_state.active_readers))
             proof = reap_slot(target, ownership_ok=slot.teardown_started and not slot.reap_released)
             if not proof.emit_lock_acquired and not slot.reap_released:
                 self.schedule_deferred_reap(slot)
@@ -162,7 +169,7 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
             return slot
 
     def _acquire_slot(self, key: ResidentAffinityKey, turn: _PoolTurn, policy: PoolPolicy) -> tuple[_Slot | None, PoolAction, PoolFrame, ResumeFloor | None, ResidentDeliveryPlan | None]:
-        ctx, fingerprint = turn.ctx, turn.fingerprint
+        ctx, fingerprint, retry = turn.ctx, turn.fingerprint, None
         with self._lock:
             if self._draining or not self._enabled:
                 return None, "fallback", PoolFrame("draining" if self._draining else "disabled"), None, None
@@ -172,7 +179,6 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
             self._finish_teardown(victim)
         if next_gen < 0:
             return None, "fallback", PoolFrame("slot_busy"), None, None
-        retry = None
         if reused is not None:
             retry = PoolFrame("shape_changed")
             if reused.turns > 0 and fingerprint == reused.spawn_shape_fp:
@@ -196,6 +202,8 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
         if slot is None:
             return None, "fallback", PoolFrame("slot_unavailable"), None, None
         if retry is not None:
+            if retry.reason == "delta_frame_oversize":
+                _log_frame_decision(retry, "fallback", policy, turn.turn_policy)
             return slot, "retire_respawn", replace(cold, reason=retry.reason, delta_len=retry.delta_len), None, None
         return slot, "hit_cold", cold, None, plan
 
@@ -219,13 +227,11 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
         if warm_floor is None and not self._sqlite_enabled():
             return None
         lane = PoolReasoningLane(slot.reasoning_state, epoch=epoch, on_emit=stream.emit_sqlite_reasoning,
-            policy_eval=self._policy_eval, max_idx_fn=self._deps.max_idx_fn,
-            runner_config=self._deps.runner_config, warm_floor=warm_floor)
+            policy_eval=self._policy_eval, max_idx_fn=self._deps.max_idx_fn, runner_config=self._deps.runner_config, warm_floor=warm_floor)
         stream.attach_reasoning_lane(lane)
         return lane
 
-    def _execute_on_slot(self, slot: _Slot, turn: _PoolTurn, payload: bytes | ResidentDeliveryPlan,
-                         warm_floor: ResumeFloor | None, lane_enabled: bool) -> TurnResult:
+    def _execute_on_slot(self, slot: _Slot, turn: _PoolTurn, payload: bytes | ResidentDeliveryPlan, warm_floor: ResumeFloor | None, lane_enabled: bool) -> TurnResult:
         ctx, fingerprint = turn.ctx, turn.fingerprint
         stream, epoch = None, slot.epoch
         owns_slot = partial(self._owns_slot, slot, epoch)
@@ -265,10 +271,10 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
         return result
 
     def execute_if_eligible(self, ctx: TurnContext, sse_writer: StreamSink | None) -> TurnResult | None:
-        turn_policy = self._load_turn_policy()
-        effective_policy, valid = self._policy, True
+        turn_policy, effective_policy, valid = self._load_turn_policy(), self._policy, True
         if turn_policy.resident_frame_clamp_enabled:
-            threshold, valid, _ = resolve_effective_threshold(turn_policy.frame_clamp_bytes, policy_valid=turn_policy.frame_policy_valid)
+            threshold, valid, _ = resolve_effective_threshold(turn_policy.frame_clamp_bytes,
+                policy_valid=turn_policy.frame_policy_valid, base_limit=self._policy.frame_clamp_bytes)
             effective_policy = replace(self._policy, frame_clamp_bytes=threshold) if valid else self._policy
         dec = classify_eligibility(ctx, self._driver, effective_policy, check_frame=False)
         action: PoolAction = "fallback"
@@ -291,10 +297,4 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
         finally:
             log_pool_decision(ctx, dec.affinity_src, action, frame.reason, delta_len=frame.delta_len,
                               frame_bytes=len(frame.frame), is_known_model=self._deps.is_known_model)
-            if turn_policy.diagnostics_enabled and _LOG.isEnabledFor(logging.INFO):
-                fields = decision_telemetry_fields(encoded_frame_bytes=len(frame.frame) or None,
-                    threshold_bytes=min(effective_policy.frame_clamp_bytes, HARD_FRAME_CLAMP_BYTES) if valid else None,
-                    fallback_category=frame.reason if action == "fallback" else None,
-                    warm_delta_reason=frame.reason if action in ("hit_reuse", "retire_respawn") or frame.delta_len else None,
-                )
-                _LOG.info("agy_resident_frame_decision %s", fields, extra=fields)
+            _log_frame_decision(frame, action, effective_policy if valid else None, turn_policy)

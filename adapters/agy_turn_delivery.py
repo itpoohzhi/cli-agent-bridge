@@ -33,6 +33,7 @@ from adapters.agy_turn_resume import AgyLaunch, ResumeAttempt
 from adapters.agy_turn_stream import AgyTurnStream, TurnStreamOptions
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from core.agy_reasoning_fsm import FsmConfig
+from core.agy_turn_policy import AgyTurnPolicy
 from core.backend_adapter import BackendProtocolError, StreamSink, TurnContext
 from core.stdio_resident.disconnect_guard import raise_client_disconnected
 
@@ -176,7 +177,8 @@ def turn_resources() -> Iterator[tuple[ExitStack, list[TurnRunner]]]:
 class _Delivery:
     def __init__(self, attempt: ResumeAttempt, snap: AgyConfigSnapshot,
                  writer: StreamSink | None, directory: Path | None,
-                 driver: AgyStreamJsonDriver | None = None) -> None:
+                 driver: AgyStreamJsonDriver | None = None, *,
+                 turn_policy: AgyTurnPolicy | None = None) -> None:
         self.attempt, self.snap, self.directory = attempt, snap, directory
         self.driver = driver or AgyStreamJsonDriver(snap.resident)
         self.lock, self.deadline = Lock(), float("-inf")
@@ -191,6 +193,7 @@ class _Delivery:
         options = TurnStreamOptions(
             sqlite_lane=directory is not None, mark_emitted=attempt.mark_emitted,
             extend_deadline=self.extend, policy_eval=self.policy,
+            turn_policy=turn_policy,
         )
         self.stream = AgyTurnStream(attempt.ctx, writer, options=options)
     def begin(self, clock: Callable[[], float]) -> None:
