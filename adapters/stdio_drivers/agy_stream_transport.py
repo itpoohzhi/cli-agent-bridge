@@ -92,6 +92,9 @@ class SubprocessWorkerTransport:
 
     def __init__(self, argv: list[str], env: Mapping[str, str], cwd: str | None = None) -> None:
         self._io_lock, self._closed = threading.RLock(), False
+        self._init_latched, self._init_bytes = False, b""
+        self._init_elapsed_ms: float | None = None
+        self._prefetched_chunks: list[bytes] = []
         self._proc = subprocess.Popen(
             argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             env=dict(env), cwd=cwd or None, start_new_session=True, bufsize=0,
@@ -160,11 +163,42 @@ class SubprocessWorkerTransport:
                 return b""
             return _read_chunk_retry(fd) if ready else None
 
+    @property
+    def pre_stdin_init_ms(self) -> float | None: return self._init_elapsed_ms
+
+    def wait_for_pre_stdin_init(
+        self, *, timeout_s: float = 5.0, marker: bytes = b'"event":"init"', max_bytes: int = 65536, cancel_fn: CancelFn | None = None,
+    ) -> tuple[bool, float | None]:
+        """Ограниченная защёлка init до записи в stdin (единый читатель stdout)."""
+        if self._init_latched:
+            return True, self._init_elapsed_ms
+        started, cap, buf = time.monotonic(), max(1, max_bytes), bytearray(self._init_bytes)
+        deadline = started + max(0.0, timeout_s)
+        while not _check_cancel(cancel_fn) and (rem := deadline - time.monotonic()) > 0.0:
+            if (data := self._read_step(min(_POLL_TICK_S, rem))) is None:
+                continue
+            if not data:
+                break
+            self._prefetched_chunks.append(data)
+            if len(buf) + len(data) > cap:
+                buf.extend(data[: max(0, cap - len(buf))])
+                break
+            buf.extend(data)
+            if marker in buf or b'"init"' in buf or any(b"init" in ln for ln in buf.split(b"\n")[:-1]):
+                self._init_bytes, self._init_latched, self._init_elapsed_ms = bytes(buf), True, max(0.0, (time.monotonic() - started) * 1000.0)
+                return True, self._init_elapsed_ms
+        self._init_bytes, self._init_elapsed_ms = bytes(buf), max(0.0, (time.monotonic() - started) * 1000.0)
+        return False, self._init_elapsed_ms
+
     def iter_chunks(self, timeout_s: float, *, cancel_fn: CancelFn | None = None) -> Iterator[bytes]:
         window, deadline = max(0.01, timeout_s), time.monotonic() + max(0.01, timeout_s)
         while True:
             if _check_cancel(cancel_fn):
                 raise InterruptedError("cancelled")
+            if self._prefetched_chunks:
+                deadline = time.monotonic() + window
+                yield self._prefetched_chunks.pop(0)
+                continue
             if (rem := deadline - time.monotonic()) <= 0.0:
                 raise TimeoutError(f"worker idle timeout ({window}s)")
             data = self._read_step(min(_POLL_TICK_S, rem))

@@ -12,6 +12,11 @@ from core.turn_usage_accumulator import UsageAccumulator
 from core.turn_usage_result import make_turn_result
 
 
+def _token_count(value: object) -> str:
+    """Отличает нулевой счётчик от отсутствующего значения."""
+    return str(value) if type(value) is int else "null"
+
+
 class PoolTurnUsageTracker:
     """Принимает исходные обновления драйвера до объединения legacy-счётчиков."""
 
@@ -19,6 +24,7 @@ class PoolTurnUsageTracker:
         # Не выводим в лог источник и причину отклонения из входного кадра.
         self._accumulator = UsageAccumulator(log_fn=lambda _: None)
         self._saw_session_counter = False
+        self._usage_logged = False
 
     def observe(self, usage_update: UsageUpdate | None, *, is_synthetic: bool = False) -> None:
         if is_synthetic or usage_update is None:
@@ -65,3 +71,30 @@ class PoolTurnUsageTracker:
             "lane": sanitize_trace_id(lane) or "",
             "ordinal": ordinal if type(ordinal) is int else None,
         }
+
+    def usage_log_projection(
+        self, *, req_id: str = "", lane: str = "fast_pool", ordinal: int | None = None
+    ) -> dict[str, object] | None:
+        """Возвращает безопасную проекцию не более одного раза за попытку."""
+        if self._usage_logged:
+            return None
+        # Ранний вызов до получения счётчиков не расходует право на запись.
+        if self.current is None and not self._saw_session_counter:
+            return None
+        projection = self.diagnostics_projection(req_id=req_id, lane=lane, ordinal=ordinal)
+        self._usage_logged = True
+        return projection
+
+    def format_usage_log_line(
+        self, *, req_id: str = "", lane: str = "fast_pool", ordinal: int | None = None
+    ) -> str | None:
+        """Формирует единственную строку расхода токенов за попытку."""
+        fields = self.usage_log_projection(req_id=req_id, lane=lane, ordinal=ordinal)
+        if fields is None:
+            return None
+        return (
+            f"agy_pool_usage req_id={fields['req_id'] or '-'} lane={fields['lane'] or '-'} "
+            f"input_tokens={_token_count(fields['input_tokens'])} "
+            f"output_tokens={_token_count(fields['output_tokens'])} "
+            f"cache_read_tokens={_token_count(fields['cache_read_tokens'])}"
+        )

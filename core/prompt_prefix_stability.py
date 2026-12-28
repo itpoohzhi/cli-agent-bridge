@@ -12,9 +12,11 @@ from core.prompt_rendering import (
     _render_tools_section,
     _tool_choice_info,
     escape_role_delimiters,
+    split_protocol_and_tools_section,
 )
 
 __all__ = [
+    "PROTOCOL_FIRST_FLAG_NAME",
     "PrefixStabilityConfig",
     "assemble_prompt_blocks",
     "compute_tools_budget_overhead",
@@ -23,10 +25,14 @@ __all__ = [
 
 _FLAG_NAME = "BRIDGE_STABLE_PROMPT_PREFIX_ENABLED"
 _SORT_FLAG_NAME = "BRIDGE_PROMPT_TOOLS_SORT_KEYS"
+PROTOCOL_FIRST_FLAG_NAME = "BRIDGE_RESIDENT_PROTOCOL_FIRST_ENABLED"
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _DEFAULT_PRUNE_MARKER = "[context pruned]"
 _DEFAULT_HYSTERESIS_RATIO = 0.78
+_TOOLS_HEADER = "Available tools:\n"
+_TOOLS_SPLIT_MARKER = "\n\nAvailable tools:\n"
+_TOOLS_EMPTY_SUFFIX = "\n\nAvailable tools:"
 
 
 class _Environment(Protocol):
@@ -41,14 +47,16 @@ class PrefixStabilityConfig:
     prune_marker: str = _DEFAULT_PRUNE_MARKER
     hysteresis_ratio: float = _DEFAULT_HYSTERESIS_RATIO
     tools_sort_keys: bool = False
+    protocol_first: bool = False
 
     @classmethod
     def from_env(cls, environ: _Environment | None = None) -> PrefixStabilityConfig:
         source = os.environ if environ is None else environ
         raw = str(source.get(_FLAG_NAME, "")).strip().lower()
         sort_keys = str(source.get(_SORT_FLAG_NAME, "")).strip().lower() in _TRUE_VALUES
+        protocol_first = str(source.get(PROTOCOL_FIRST_FLAG_NAME, "")).strip().lower() in _TRUE_VALUES
         enabled = raw not in _FALSE_VALUES
-        return cls(enabled=enabled, tools_sort_keys=sort_keys)
+        return cls(enabled=enabled, tools_sort_keys=sort_keys, protocol_first=protocol_first)
 
 
 def compute_tools_budget_overhead(
@@ -97,8 +105,12 @@ def assemble_prompt_blocks(
 ) -> str:
     """Собирает стабильный префикс ``[System + Tools + History]`` за один проход."""
     config, stable = _assembly_config(options)
-    tools_section = _assembly_tools(tools, tool_choice, images, options, config.tools_sort_keys)
-    text = _assemble_message_blocks(messages, tools_section, config, stable)
+    raw_protocol_first = options.get("protocol_first")
+    protocol_first = config.protocol_first if raw_protocol_first is None else bool(raw_protocol_first)
+    protocol_block, tools_section = _assembly_protocol_and_tools(
+        tools, tool_choice, images, options, config.tools_sort_keys, protocol_first
+    )
+    text = _assemble_message_blocks(messages, tools_section, config, stable, protocol_block=protocol_block)
     return _append_attachments(text, images)
 
 
@@ -131,11 +143,41 @@ def _assembly_tools(
     return _render_tools_section(tools or (), tool_choice, bool(images), sort_keys=sort_keys)
 
 
+def _split_rendered_tools_section(section: str) -> tuple[str, str]:
+    # Разделяем предсобранную секцию один раз по первому заголовку списка инструментов
+    if _TOOLS_SPLIT_MARKER in section:
+        head, rest = section.split(_TOOLS_SPLIT_MARKER, 1)
+        return head, f"{_TOOLS_HEADER}{rest}"
+    if section.endswith(_TOOLS_EMPTY_SUFFIX):
+        return section[: -len(_TOOLS_EMPTY_SUFFIX)], "Available tools:"
+    return "", section
+
+
+def _assembly_protocol_and_tools(
+    tools: list[object] | tuple[object, ...] | None,
+    tool_choice: object,
+    images: list[dict[str, object]] | tuple[dict[str, object], ...] | None,
+    options: dict[str, object],
+    sort_keys: bool,
+    protocol_first: bool,
+) -> tuple[str, str]:
+    if not protocol_first:
+        return "", _assembly_tools(tools, tool_choice, images, options, sort_keys)
+    is_none, _, _ = _tool_choice_info(tool_choice)
+    if is_none:
+        return "", ""
+    section = options.get("tools_section")
+    if isinstance(section, str):
+        return _split_rendered_tools_section(section)
+    return split_protocol_and_tools_section(tools or (), tool_choice, bool(images), sort_keys=sort_keys)
+
+
 def _assemble_message_blocks(
     messages: list[object] | tuple[object, ...] | None,
     tools_section: str,
     config: PrefixStabilityConfig,
     stable: bool,
+    protocol_block: str = "",
 ) -> str:
     counter, system_blocks, history_blocks = [0], list[str](), list[str]()
     in_system_prefix = stable
@@ -151,10 +193,11 @@ def _assemble_message_blocks(
             target = system_blocks if in_system_prefix and is_system else history_blocks
             target.append(block)
             in_system_prefix = in_system_prefix and is_system
+    protocol_blocks = [protocol_block] if protocol_block.strip() else []
     tool_blocks = [tools_section] if tools_section.strip() else []
     ordered = (
-        (*system_blocks, *tool_blocks, *history_blocks)
+        (*protocol_blocks, *system_blocks, *tool_blocks, *history_blocks)
         if stable
-        else (*tool_blocks, *history_blocks)
+        else (*protocol_blocks, *tool_blocks, *history_blocks)
     )
     return "\n\n".join(ordered).strip() or "Reply with exactly: PONG"
