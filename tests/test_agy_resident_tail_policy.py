@@ -186,6 +186,7 @@ def test_standby_spawn_failure_and_warm_lifecycle(tmp_path):
         model='gemini-3-pro', effort='high', is_zero_canon=True,
         env_digest='a' * 64, emulate_tools=True,
     )
+    assert agy_standby_profile(model='gemini-3-pro', effort='high', is_zero_canon=False, env_digest='a' * 64, emulate_tools=False) is None
     assert profile is not None
     adapter = AgyStandbyAdapter(spawn_fn=None, base_temp_dir=tmp_path)
     with pytest.raises(RuntimeError, match='^agy_standby_spawn_unconfigured$'):
