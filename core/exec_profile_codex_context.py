@@ -142,7 +142,7 @@ def prepare_codex_v2_turn(
 
 def encode_codex_v2_turn(driver: Any, prompt: str, turn_context: Mapping[str, Any] | None) -> bytes:
     """Передаёт серверный план в turn/start, не меняя клиентское исполнение."""
-    from core.stdio_resident.inline_image_wire import codex_image_parts
+    from core.stdio_resident.inline_image_wire import codex_turn_image_parts
     if driver._state.thread_id is None:
         raise ValueError("codex_v2_missing_server_thread_id")
     driver._last_turn_state = None
@@ -158,7 +158,7 @@ def encode_codex_v2_turn(driver: Any, prompt: str, turn_context: Mapping[str, An
     # Инцидент req_1b4dea97c6091a1f: без `summary` app-server не стримит reasoning-сводки,
     # ход без полезных чанков рвётся по first_progress/idle (Vibe 720s, мост 840s).
     params = enrich_reasoning_summary_params(params, explicit=ctx.get("reasoning_summary"))
-    image_parts = codex_image_parts(ctx.get("images"))
+    image_parts = codex_turn_image_parts(ctx.get("images"), ctx.get("turn_sandbox"))
     if image_parts:
         params["input"] = [{"type": "text", "text": prompt}, *image_parts]
     plan = ctx.get("exec_plan")

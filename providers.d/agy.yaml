@@ -78,9 +78,9 @@ models_overrides:
       proof:
         method: passthrough-image-url
         impl_version: 1
-        formats: [image/png]
+        formats: [image/png, image/jpeg, image/gif, image/webp]
         efforts_proven: [high]
-        verified_at: '2026-12-14'
+        verified_at: '2026-12-28'
   gemini-helium:
     name: Gemini Helium (AGY)
     efforts: [low, medium, high, xhigh]

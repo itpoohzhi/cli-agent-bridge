@@ -285,14 +285,15 @@ def test_fleet_proofs_and_png_only_collectors(monkeypatch: pytest.MonkeyPatch) -
         if model["backend"] == "claude-p":
             assert dm.effective_formats(model, fleet) == set(fleet["image_limits"]["types"])
             continue
-        _assert_png_only_collector(model, fleet, effort)
+        _assert_image_collector(model, fleet, effort)
 
-def _assert_png_only_collector(model: dict[str, object], fleet: dict[str, object], effort: str) -> None:
-    assert dm.effective_formats(model, fleet) == _PNG
+def _assert_image_collector(model: dict[str, object], fleet: dict[str, object], effort: str) -> None:
+    formats = {"image/png", "image/jpeg", "image/gif", "image/webp"} if model["id"] == "gpt-6.1-sol" else _PNG
+    assert dm.effective_formats(model, fleet) == formats
     with dm.attachment_set_scope():
-        for fmt in ("png", "jpeg"):
+        for fmt in ("png", "jpeg", "gif", "webp"):
             request = {"messages": [{"role": "user", "content": [_part(*_sample(fmt))]}]}
-            if fmt == "png":
+            if f"image/{fmt}" in formats:
                 assert server._collect_images(request, model, effort)[0]["data"] == _sample(fmt)[1]
             else:
                 with pytest.raises(server.ImageReject) as error:

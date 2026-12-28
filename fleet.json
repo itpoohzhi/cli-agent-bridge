@@ -2006,12 +2006,15 @@
           "method": "passthrough-image-url",
           "impl_version": 1,
           "formats": [
-            "image/png"
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp"
           ],
           "efforts_proven": [
             "high"
           ],
-          "verified_at": "2026-12-14"
+          "verified_at": "2026-12-28"
         }
       }
     },
@@ -2349,7 +2352,10 @@
           "impl_version": 1,
           "binary_sha256": "c47950395fa4e9ba426d654b5b09ab9f6b6b2f47e2f81ee2df87b02329de57f2",
           "formats": [
-            "image/png"
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp"
           ],
           "efforts_proven": [
             "low",
@@ -2358,7 +2364,7 @@
             "xhigh",
             "max"
           ],
-          "verified_at": "2026-12-11"
+          "verified_at": "2026-12-28"
         }
       },
       "safe_input_tokens": 340000,

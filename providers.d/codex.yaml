@@ -38,9 +38,9 @@ models_overrides:
         method: codex-inline-image
         impl_version: 1
         binary_sha256: c47950395fa4e9ba426d654b5b09ab9f6b6b2f47e2f81ee2df87b02329de57f2
-        formats: [image/png]
+        formats: [image/png, image/jpeg, image/gif, image/webp]
         efforts_proven: [low, medium, high, xhigh, max]
-        verified_at: '2026-12-11'
+        verified_at: '2026-12-28'
   gpt-6.1-terra:
     name: GPT-6.1 Terra (Codex resident)
     efforts: [low, medium, high]
