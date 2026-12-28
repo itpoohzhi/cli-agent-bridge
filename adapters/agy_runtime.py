@@ -22,7 +22,7 @@ from typing import TypedDict, Unpack, cast
 from adapters.agy_cid_binding import AgyCidBinder
 from adapters.agy_config import AgyConfigResolver, AgyConfigSnapshot
 from adapters.agy_image_names import staged_image_name as _staged_image_name
-from adapters.agy_live_bridge import get_default_flag_store
+from adapters.agy_live_bridge import format_cold_live_invalidated_err, get_default_flag_store
 from adapters.agy_reasoning_runner import RunnerConfig, evaluate_sqlite_reasoning_policy
 from adapters.agy_turn_delivery import (
     _Delivery, _eligible_dir, _read_anchor as _read_anchor, TurnRunner as AgyReasoningRunner, turn_resources,
@@ -33,6 +33,7 @@ from adapters.agy_turn_stream import AgyTurnStream as _TurnStream
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from core.agy_clean_home import apply_agy_zero_canon_argv, prepare_agy_turn_isolation
 from core.agy_egress_env import apply_agy_egress_env
+from core.agy_flag_config import load_agy_turn_policy
 from core.attachment_contract import settings_from_mapping
 from core.backend_adapter import BackendProtocolError, BackendUnavailable, StreamSink, TurnContext, TurnResult
 from core.document_materializer import materialize_documents_to_dir
@@ -315,10 +316,7 @@ class AgyRuntime:
 
     # fmt: off
     def _consume(self, target: _Delivery | tuple[TurnContext, StreamSink | None], *rest: object) -> TurnResult:
-        """Принимает финальный ответ только после всех ACK. EOF до терминала — отказ.
-
-        Аргументы: (delivery, gate, lines) или ((ctx, writer), snap, gate, lines, driver).
-        В agy-stream-json терминал повторяет ответ после дельт: ядро снимает дубль (инцидент dsh-agy-content-leak)."""
+        """Принимает финальный ответ после всех ACK и передаёт дубли терминала реконсиляции."""
         if isinstance(target, _Delivery):
             gate, lines = cast("tuple[SyntheticAckGate, Iterator[str]]", rest)
             stream, snap, driver = target.stream, target.snap, target.driver
@@ -327,12 +325,14 @@ class AgyRuntime:
             stream = _TurnStream(*target)
         if gate.pending_acks > 0:
             raise BackendProtocolError("agy_ack_gate_not_exhausted")
+        policy = load_agy_turn_policy(getattr(snap, "dynamic_config_path", None), generation=getattr(snap, "revision", 0))
         try:
             return self._pump(stream, snap, lines, driver)
         except LiveParserError as exc:
-            # strict_live отклонил битый вызов инструмента: сырой текст клиенту не уходит.
             stream.cancel_hard("live_invalidated")
-            return TurnResult(state="live_invalidated", rc=1, err=str(exc)[:500], events=(), usage=stream.usage, error_kind=exc.error_kind)
+            ctx = target.attempt.ctx if isinstance(target, _Delivery) else target[0]
+            err = format_cold_live_invalidated_err(exc, req_id=getattr(ctx, "rid", "") or getattr(ctx, "req_id", ""), policy=policy)
+            return TurnResult(state="live_invalidated", rc=1, err=err, events=(), usage=stream.usage, error_kind=exc.error_kind)
 
     def _pump(self, stream: _TurnStream, snap: AgyConfigSnapshot, lines: Iterator[str], driver: AgyStreamJsonDriver) -> TurnResult:
         """Читает кадры до терминала или отсечки по лимиту вызовов."""
