@@ -329,6 +329,7 @@ class ProviderManifest:
     manifest_version: int = MANIFEST_VERSION
     routing: RoutingConfig = field(default_factory=RoutingConfig)
     failover: FailoverConfig = field(default_factory=FailoverConfig)
+    supports_staged_documents: bool = False
 
     @property
     def max_concurrent(self) -> int:
@@ -719,7 +720,7 @@ def _parse_trust_profile(raw: Any, err: _Errors) -> str:
     return raw
 
 
-def _parse_trusted_tool_sanitizer(raw: Any, err: _Errors) -> bool:
+def _parse_capability(raw: Any, err: _Errors) -> bool:
     if not isinstance(raw, bool):
         err.add("provider_manifest_invalid")
         return False
@@ -1028,7 +1029,8 @@ def _manifest_record(
     doc, defaults, err = context.doc, context.defaults, context.errors
     return ProviderManifest(
         trust_profile=_parse_trust_profile(doc.get("trust_profile", ""), err),
-        trusted_tool_sanitizer=_parse_trusted_tool_sanitizer(doc.get("trusted_tool_sanitizer", False), err),
+        trusted_tool_sanitizer=_parse_capability(doc.get("trusted_tool_sanitizer", False), err),
+        supports_staged_documents=_parse_capability(doc.get("supports_staged_documents", False), err),
         provider_id=header.provider_id,
         kind=header.kind,
         owned_by=header.owned_by,

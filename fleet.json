@@ -532,10 +532,10 @@
     }
   },
   "image_limits": {
-    "max_images": 16,
-    "max_image_bytes": 20971520,
-    "max_total_image_bytes": 20971520,
-    "max_body_bytes": 67108864,
+    "max_images": 64,
+    "max_image_bytes": 67108864,
+    "max_total_image_bytes": 188743680,
+    "max_body_bytes": 268435456,
     "types": [
       "image/png",
       "image/jpeg",
@@ -545,20 +545,23 @@
     "required_proof_types": [
       "image/png"
     ],
-    "max_documents": 4,
-    "max_document_bytes": 20971520,
-    "max_total_attachment_bytes": 41943040,
-    "max_pdf_pages": 100,
-    "office_timeout_s": 30.0,
+    "max_documents": 8,
+    "max_document_bytes": 134217728,
+    "max_total_attachment_bytes": 188743680,
+    "max_pdf_pages": 300,
+    "max_zip_uncompressed_bytes": 268435456,
+    "document_text_max_bytes": 1048576,
+    "pdftotext_binary": "pdftotext",
+    "office_timeout_s": 120.0,
     "history_window_turns": 1,
-    "history_max_bytes": 20971520,
+    "history_max_bytes": 188743680,
     "heavy_max_inflight": 2,
     "office_max_inflight": 1,
     "max_total_slots": 4
   },
   "admission": {
     "max_http_connections": 128,
-    "max_inflight_body_bytes": 536870912,
+    "max_inflight_body_bytes": 1073741824,
     "overload_error": {
       "http": 503,
       "type": "overloaded"
@@ -697,6 +700,7 @@
       "owned_by": "hub",
       "max_concurrent": 128,
       "trusted_tool_sanitizer": true,
+      "supports_staged_documents": true,
       "quota_group": "google-agy",
       "params": {
         "effort_field": "reasoning_effort",

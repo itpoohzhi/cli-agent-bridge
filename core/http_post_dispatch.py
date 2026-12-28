@@ -19,9 +19,10 @@ from typing import Any, cast
 
 from core import first_progress_policy as _first_progress_policy
 from core import manifest_dialect_dispatch as _mdd
+from core.attachment_contract import AttachmentError, settings_from_mapping
 from core.delivery_methods import (RESIDENT_INLINE_METHODS, attachment_route_kind,
                                    attachment_set_scope, get_active_attachment_set,
-                                   has_attachments, strip_attachment_payloads)
+                                   has_attachments, resolve_document_mode, strip_attachment_payloads)
 from core.exec_loop_facade import dispatch_passthrough_entry
 from core.exec_profile_dispatch import (
     apply_exec_plan_to_ctx, authorize_route_execution, bind_managed_execution,
@@ -429,6 +430,26 @@ def _native_backend(route: PostRoute) -> Any:
     return adapter
 
 
+def _bind_documents(route: PostRoute, ctx: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    """Закрепляет настройки и изоляцию до проверки окружения и идентификаторов."""
+    active = get_active_attachment_set()
+    if active is None or not active.documents_present:
+        return extra
+    host = route.host
+    mode = resolve_document_mode(route.model, host.FLEET)
+    if mode is None or mode == "inline":
+        return extra
+    if mode not in ("staged", "text_extract"):
+        raise AttachmentError("attachment_type_not_allowed", f"Unsupported document mode: {mode}")
+    if ctx["images"] and host._image_proof_reason(route.model, ctx["effort"]):
+        raise AttachmentError("attachment_route_format_not_proved", "Формат не доказан")
+    ctx["attachment_set"] = active
+    ctx["attachment_settings"] = settings_from_mapping(host.FLEET.get("image_limits"), os.environ)
+    if mode == "text_extract":
+        ctx["extract_documents"] = True
+    return dict(extra, force_ephemeral=True)
+
+
 def _native_inputs(route: PostRoute, ctx: dict[str, Any]) -> Any:
     _ = ctx.pop(_SNAPSHOT_KEY, None)
     _strip_first_progress_spoof(route)
@@ -451,12 +472,17 @@ def _native_inputs(route: PostRoute, ctx: dict[str, Any]) -> Any:
     if adapter is None:
         return None
     extra = route.request.get("extra_body")
-    extra = cast(dict[str, Any], extra) if isinstance(extra, dict) else {}
+    extra = _bind_documents(route, ctx, cast(dict[str, Any], extra) if isinstance(extra, dict) else {})
     ctx["cwd"] = str(extra.get("cwd") or "")
     ctx["fwd_env"] = handler._forwarded_env(
         extra, route.model_id, route.model_len
     )
     valid = turn_ids_and_resident_ctx(route, ctx, extra, adapter=adapter)
+    if valid and "attachment_set" in ctx and (identity := ctx.get("resident_identity")):
+        # У файлов срок жизни одного хода. Без chat-id сохраняем одноразовый ключ
+        # резолвера, чтобы пул не выбрал общую сессию по одному заголовку субагента.
+        if identity.ephemeral and not identity.conversation_id:
+            ctx["conversation_id"] = identity.scoped_session_id
     _ = ctx.pop(_SNAPSHOT_KEY, None)
     return adapter if ctx["fwd_env"] is not False and valid else None
 
@@ -504,6 +530,9 @@ def _render_native(route: PostRoute, ctx: dict[str, Any], adapter: Any) -> bool:
     prompt_images = [] if image_method in RESIDENT_INLINE_METHODS else images
     overhead = host.compute_tools_budget_overhead(tools, choice, bool(prompt_images))
     render_ctx = dict(ctx, messages=strip_attachment_payloads(ctx["messages"])) if has_att else ctx
+    if ctx.pop("extract_documents", False):
+        section = host._inline_attachments.extract_prompt(ctx.pop("attachment_set"), ctx.pop("attachment_settings"))
+        render_ctx["messages"].append({"role": "user", "content": section})
     handler._instr_truncated = False
     instr = handler._prompt_guard(render_ctx["messages"], ctx["route"], ctx["raw_key"], ctx["cwd"],
                                   route.model_id, route.model_len, adapter, overhead)

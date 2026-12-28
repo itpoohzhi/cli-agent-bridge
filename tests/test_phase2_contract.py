@@ -258,10 +258,10 @@ def test_lifecycle_race_budget_and_recovery(tmp_path: Path) -> None:
     assert manager._replenishment_blocked is False
     with pytest.raises(RolloutError, match="phase C"):
         decide_recovery("C")
-    budget = BridgeByteBudget(536870912)
-    assert all(budget.reserve(67108864) for _ in range(8)) and not budget.reserve(67108864)
-    budget.release(67108864)
-    assert budget.reserve(67108864)
+    budget = BridgeByteBudget(1073741824)
+    assert all(budget.reserve(268435456) for _ in range(4)) and not budget.reserve(268435456)
+    budget.release(268435456)
+    assert budget.reserve(268435456)
     seen: list[str] = []
     descriptors = [LifecycleDescriptor(p.value, phase=p, hook=lambda p=p: seen.append(p.value)) for p in LifecyclePhase]
     descriptors += [LifecycleDescriptor("external", ownership=LifecycleOwnership.EXTERNAL, hook=Mock(side_effect=AssertionError))]

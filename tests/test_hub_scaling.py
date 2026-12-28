@@ -46,7 +46,7 @@ class TestHubScalingDefaults(unittest.TestCase):
         )
         self.assertEqual(server.SUBAGENT_MAX_CONCURRENT, 128)
         self.assertEqual(data["admission"]["max_http_connections"], 128)
-        self.assertEqual(data["admission"]["max_inflight_body_bytes"], 536870912)
+        self.assertEqual(data["admission"]["max_inflight_body_bytes"], 1073741824)
         for name, expected in (
             ("codex", 20), ("agy", 128), ("opencode-zen", 128), ("claude-p", 20)
         ):
