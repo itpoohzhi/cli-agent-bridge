@@ -14,7 +14,7 @@ from core.exec_loop_events import BoundedSseFramer as BoundedSseFramer
 from core.exec_loop_fsm import ExecLoopEvent, ExecLoopFsm
 from core.exec_loop_runner import ExecLoopRunner
 from core.exec_loop_transport import (
-    CliServerLoopTransport, CliSlotGate, CliTransportPolicy, invoke_cli_backend_adapter,
+    CliServerLoopTransport, CliSlotGate, CliTransportPolicy, CliTurnMeta, invoke_cli_backend_adapter,
 )
 from core.exec_profile_telemetry import get_exec_telemetry
 from core.exec_loop_tools_exec import ExecLoopToolRuntime
@@ -168,10 +168,8 @@ def _make_loop_callbacks(route: PostRoute, adapter: Any, sink: LoopSinkProtocol,
         def _call_cli(request: Mapping[str, object], raw_body: bytes, headers: Mapping[str, str], target_sink: LoopSinkProtocol) -> None:
             del raw_body, headers
             effort = route.alias_effort or str(request.get("reasoning_effort") or request.get("effort") or "medium")
-            invoke_cli_backend_adapter(
-                adapter, request, model_id=route.model_id, target_model=target_model,
-                effort=effort, cwd=cwd, backend_id=backend_id, request_id=rid, cancel_event=cancel_ev, sink=target_sink,
-            )
+            meta = CliTurnMeta(route.model_id, target_model, effort, cwd, backend_id, rid, cancel_ev)
+            invoke_cli_backend_adapter(adapter, request, meta, target_sink)
         return cancelled, revoked, CliServerLoopTransport(protocol, _call_cli, policy=policy, gate=_CLI_SLOT_GATE).invoke
 
     def invoke(request: Mapping[str, object], raw_body: bytes,

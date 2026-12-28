@@ -64,27 +64,31 @@ def _default_reap(pid: int) -> None:
         pass
 
 
+@dataclass(frozen=True, slots=True)
+class PgidHooks:
+    """Хуки завершения и проверки владения для тестируемой очистки PGID."""
+
+    killpg_fn: SignalFn = _default_killpg
+    identity_fn: IdentityFn | None = None
+    alive_fn: AliveFn = _default_alive
+    reap_fn: ReapFn = _default_reap
+    grace_s: float = DEFAULT_TERMINATE_GRACE_S
+    on_foreign: Callable[[], None] | None = None
+
+
 class PgidCleanupRegistry:
     """Гарантирует завершение только собственных PGID: SIGTERM -> grace -> SIGKILL -> waitpid."""
 
-    def __init__(
-        self,
-        *,
-        killpg_fn: SignalFn = _default_killpg,
-        identity_fn: IdentityFn | None = None,
-        alive_fn: AliveFn = _default_alive,
-        reap_fn: ReapFn = _default_reap,
-        grace_s: float = DEFAULT_TERMINATE_GRACE_S,
-        on_foreign: Callable[[], None] | None = None,
-    ) -> None:
+    def __init__(self, hooks: PgidHooks | None = None) -> None:
+        cfg = hooks or PgidHooks()
         self._lock: threading.Lock = threading.Lock()
         self._entries: dict[tuple[str, int], PgidEntry] = {}
-        self._killpg: SignalFn = killpg_fn
-        self._identity: IdentityFn | None = identity_fn
-        self._alive: AliveFn = alive_fn
-        self._reap: ReapFn = reap_fn
-        self._grace_s: float = max(0.0, grace_s)
-        self._on_foreign: Callable[[], None] | None = on_foreign
+        self._killpg: SignalFn = cfg.killpg_fn
+        self._identity: IdentityFn | None = cfg.identity_fn
+        self._alive: AliveFn = cfg.alive_fn
+        self._reap: ReapFn = cfg.reap_fn
+        self._grace_s: float = max(0.0, cfg.grace_s)
+        self._on_foreign: Callable[[], None] | None = cfg.on_foreign
 
     def register(self, entry: PgidEntry) -> None:
         """Регистрирует группу процессов под ключом (lease_id, epoch)."""

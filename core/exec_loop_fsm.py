@@ -108,42 +108,23 @@ class ExecLoopFsm:
     def is_terminal(self) -> bool:
         return self._state in _TERMINAL_STATES
 
+    def _reject(self, reason: str) -> TransitionResult:
+        """Возвращает отказ перехода без изменения состояния и без retry/failover."""
+        return TransitionResult(
+            accepted=False, state=self._state, epoch=self._epoch,
+            retry_allowed=False, failover_allowed=False,
+            invalidate_slot=False, cleanup_required=False, reason=reason,
+        )
+
     def advance(self, lease_id: str, epoch: int, event: ExecLoopEvent) -> TransitionResult:
         """Применяет событие только для текущей пары (lease_id, epoch)."""
         if lease_id != self._lease_id or epoch != self._epoch:
-            return TransitionResult(
-                accepted=False,
-                state=self._state,
-                epoch=self._epoch,
-                retry_allowed=False,
-                failover_allowed=False,
-                invalidate_slot=False,
-                cleanup_required=False,
-                reason="stale_epoch",
-            )
+            return self._reject("stale_epoch")
         if self._state in _TERMINAL_STATES:
-            return TransitionResult(
-                accepted=False,
-                state=self._state,
-                epoch=self._epoch,
-                retry_allowed=False,
-                failover_allowed=False,
-                invalidate_slot=False,
-                cleanup_required=False,
-                reason="already_terminal",
-            )
+            return self._reject("already_terminal")
         next_state = _TRANSITIONS.get((self._state, event))
         if next_state is None:
-            return TransitionResult(
-                accepted=False,
-                state=self._state,
-                epoch=self._epoch,
-                retry_allowed=False,
-                failover_allowed=False,
-                invalidate_slot=False,
-                cleanup_required=False,
-                reason="invalid_transition",
-            )
+            return self._reject("invalid_transition")
         self._state = next_state
         # После любого сбоя стрима или отмены повтор и failover запрещены (OPEN-04/GRAFT-05).
         invalidate = next_state in (ExecLoopState.UNKNOWN, ExecLoopState.CANCELLED)
@@ -151,12 +132,7 @@ class ExecLoopFsm:
         if invalidate:
             self._epoch += 1
         return TransitionResult(
-            accepted=True,
-            state=self._state,
-            epoch=self._epoch,
-            retry_allowed=False,
-            failover_allowed=False,
-            invalidate_slot=invalidate,
-            cleanup_required=cleanup,
-            reason=event.value,
+            accepted=True, state=self._state, epoch=self._epoch,
+            retry_allowed=False, failover_allowed=False,
+            invalidate_slot=invalidate, cleanup_required=cleanup, reason=event.value,
         )

@@ -186,44 +186,39 @@ def _parse_emulated_turn(text: str, raw_calls: list[object]) -> tuple[str, list[
     return "".join(content_parts), _format_openai_tool_calls(cast(list[object], parsed))
 
 
-def invoke_cli_backend_adapter(
-    adapter: object,
-    request: Mapping[str, object],
-    *,
-    model_id: str,
-    target_model: str,
-    effort: str,
-    cwd: str,
-    backend_id: str,
-    request_id: str,
-    cancel_event: object,
-    sink: LoopSinkProtocol,
-) -> None:
-    """Адаптирует SPI v2 BackendAdapter (execute_turn) к OpenAI JSON для ExecLoopRunner."""
+@dataclass(frozen=True, slots=True)
+class CliTurnMeta:
+    """Метаданные одного CLI server-loop хода для адаптера SPI v2."""
+
+    model_id: str
+    target_model: str
+    effort: str
+    cwd: str
+    backend_id: str
+    request_id: str
+    cancel_event: object = None
+
+
+def _build_cli_turn_context(
+    request: Mapping[str, object], meta: CliTurnMeta, sink: LoopSinkProtocol,
+) -> TurnContext:
     raw_messages = request.get("messages")
     messages = list(cast(list[object], raw_messages)) if isinstance(raw_messages, list) else []
     raw_tools = request.get("tools")
     tools = list(cast(list[object], raw_tools)) if isinstance(raw_tools, list) else None
     tool_choice = request.get("tool_choice")
     prompt = _messages_to_prompt(messages, tools=tools, tool_choice=tool_choice)
-    turn_ctx = TurnContext(
-        model=model_id,
-        effort=effort or "medium",
-        prompt=prompt,
-        backend=backend_id,
-        route="exec_server_loop",
-        autonomy="off",
-        cwd=cwd,
+    return TurnContext(
+        model=meta.model_id, effort=meta.effort or "medium", prompt=prompt,
+        backend=meta.backend_id, route="exec_server_loop", autonomy="off", cwd=meta.cwd,
         emulate_tools=bool(tools),
         tool_schemas={"tools": tools, "tool_choice": tool_choice} if tools else None,
-        stream=False,
-        client_gone=sink.client_gone,
-        rid=request_id,
-        cancel_event=cancel_event,
-        target_model=target_model or model_id,
+        stream=False, client_gone=sink.client_gone, rid=meta.request_id,
+        cancel_event=meta.cancel_event, target_model=meta.target_model or meta.model_id,
     )
-    execute_turn = cast(Callable[[TurnContext, object], object], getattr(adapter, "execute_turn"))
-    result = execute_turn(turn_ctx, None)
+
+
+def _emit_cli_turn_result(result: object, meta: CliTurnMeta, sink: LoopSinkProtocol) -> None:
     err = str(getattr(result, "err", "") or "")
     rc = int(getattr(result, "rc", 0) or 0)
     state = str(getattr(result, "state", "done") or "done")
@@ -247,11 +242,18 @@ def invoke_cli_backend_adapter(
     if tool_calls:
         message["tool_calls"] = tool_calls
     payload = {
-        "id": request_id or "exec-loop",
-        "object": "chat.completion",
-        "model": model_id,
+        "id": meta.request_id or "exec-loop", "object": "chat.completion", "model": meta.model_id,
         "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if tool_calls else "stop"}],
         "usage": usage,
     }
     sink.start(200, [("Content-Type", "application/json")])
     sink.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+
+def invoke_cli_backend_adapter(
+    adapter: object, request: Mapping[str, object], meta: CliTurnMeta, sink: LoopSinkProtocol,
+) -> None:
+    """Адаптирует SPI v2 BackendAdapter (execute_turn) к OpenAI JSON для ExecLoopRunner."""
+    turn_ctx = _build_cli_turn_context(request, meta, sink)
+    execute_turn = cast(Callable[[TurnContext, object], object], getattr(adapter, "execute_turn"))
+    _emit_cli_turn_result(execute_turn(turn_ctx, None), meta, sink)
