@@ -178,10 +178,13 @@ def test_role_and_high_autonomy_cannot_create_grant(
 @pytest.mark.parametrize(
     "profile,autonomy,role,expected",
     [
-        ("ro", "high", "worker-1", "ro"),
+        ("ro", "high", "worker-1", "FORBIDDEN"),
         ("coder", "off", "worker-1", "ro"),
-        ("coder", "high", "reviewer-1", "ro"),
-        ("coder", "high", "judge-1", "ro"),
+        ("coder", "high", "reviewer-1", "FORBIDDEN"),
+        ("coder", "high", "judge-1", "FORBIDDEN"),
+        ("coder", "medium", "answer-review-1", "ro"),
+        ("coder", "medium", "panel-judge-k1", "ro"),
+        ("coder", "medium", "brief-review-1", "ro"),
     ],
 )
 def test_request_facts_only_narrow_profile(
@@ -196,6 +199,12 @@ def test_request_facts_only_narrow_profile(
         review_profile_zc=False,
     )
     decision = resolve_exec_plan(replace(_policy("/project"), request=request))
+    if expected == "FORBIDDEN":
+        # Безусловный запрет autonomy="high" даже при наличии coder-гранта (OPEN-06).
+        assert decision.plan is None and decision.reject is not None
+        assert decision.reject.http_status == HTTPStatus.FORBIDDEN
+        assert decision.reject.code == "exec_profile_forbidden"
+        return
     assert decision.reject is None and decision.plan is not None
     assert decision.plan.requested_profile == profile
     assert decision.plan.effective_profile == expected

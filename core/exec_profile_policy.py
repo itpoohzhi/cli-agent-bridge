@@ -54,7 +54,12 @@ def _zero_canon_facts(inp: ExecPolicyInput) -> ToolsFacts:
             or request.autonomy not in (None, "off")
             or request.has_reserved_fields
         ),
-        exec_profile_header_present=facts.exec_profile_header_present,
+        exec_profile_header_present=(
+            facts.exec_profile_header_present
+            or bool(request.header_raw_values)
+            or request.requested_profile is not None
+            or request.header_invalid
+        ),
         capability_keys=facts.capability_keys,
         strip_extra_body_keys=facts.strip_extra_body_keys,
     )
@@ -207,6 +212,9 @@ def resolve_exec_plan(inp: ExecPolicyInput) -> ExecDecision:
 
 def _check_authorization(inp: ExecPolicyInput) -> ExecDecision | None:
     request = inp.request
+    # Безусловный запрет autonomy="high" до проверки гранта, аренды и спавна (OPEN-06).
+    if request.autonomy == "high":
+        return _deny(ERR_EXEC_PROFILE_FORBIDDEN, 403)
     if request.requested_profile not in ALLOWED_EXEC_PROFILES:
         return _deny(ERR_INVALID_EXEC_PROFILE)
     if not inp.feature_enabled or not inp.snapshot_valid:

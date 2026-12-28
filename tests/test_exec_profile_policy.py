@@ -105,6 +105,10 @@ def test_narrowing(profile: str, readonly: bool) -> None:
 def test_untrusted_hints_cannot_raise_ro(autonomy: str | None) -> None:
     request = ExecRequest("ro", autonomy=autonomy, subagent_id="unknown-admin")
     decision = resolve_exec_plan(replace(_input("ro"), request=request))
+    if autonomy == "high":
+        # Безусловный запрет autonomy="high" даже при ro-гранте (OPEN-06).
+        _reject(decision, "exec_profile_forbidden", 403)
+        return
     assert decision.allowed and decision.plan is not None
     assert decision.plan.effective_profile == "ro"
 

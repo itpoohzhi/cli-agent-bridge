@@ -49,6 +49,24 @@ _READONLY_ROLES: Final = frozenset(
         "analyst",
     }
 )
+_READONLY_MULTI_PREFIXES: Final = (
+    "answer-review",
+    "panel-judge",
+    "brief-review",
+)
+
+
+def _is_readonly_subagent(value: str) -> bool:
+    """Распознаёт read-only роли и составные префиксы без обхода по первому токену."""
+    normalized = value.strip().lower()
+    if not normalized:
+        return False
+    if normalized.split("-", 1)[0] in _READONLY_ROLES:
+        return True
+    return any(
+        normalized == prefix or normalized.startswith(prefix + "-")
+        for prefix in _READONLY_MULTI_PREFIXES
+    )
 
 
 def reject_exec_error(
@@ -95,9 +113,7 @@ def build_exec_request(
     requested, invalid = parse_exec_profile_header(raw_values)
     subagents = _header_values(headers, "X-Subagent-Id")
     subagent = subagents[0] if subagents else None
-    readonly = any(
-        value.strip().split("-", 1)[0].lower() in _READONLY_ROLES for value in subagents
-    )
+    readonly = any(_is_readonly_subagent(value) for value in subagents)
     extra: object = request.get("extra_body")
     nested: Mapping[str, object] = (
         cast(Mapping[str, object], extra) if isinstance(extra, dict) else {}
