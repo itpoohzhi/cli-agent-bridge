@@ -23,7 +23,7 @@ transport:
         fallback_file: ~/.config/opencode-go-account-switch/profiles/sub1/opencode-go.key
       headers_from_json:
         path: ~/.config/opencode/opencode.json
-        key: provider.opencode-go.options.headers
+        key: providers.opencode-go.headers
         required: []
         pick: [User-Agent]
         forbid_ua_prefix: [python]

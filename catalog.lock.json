@@ -1,7 +1,7 @@
 {
-  "compiled_at": "2026-12-27T22:24:23+0300",
+  "compiled_at": "2026-12-28T10:17:17+0300",
   "compiler_version": 1,
-  "fleet_sha256": "55a77e9e3162365a0c8bff23ae80646cf2255168098866786f427024abc71fa0",
+  "fleet_sha256": "e27d98a60dc4da64bb40c3f5a6b99e3e074812f699b5c07ab91ec1de039e3267",
   "inputs": {
     "discovery_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
     "manifests": {
@@ -25,13 +25,13 @@
       "neuralwatt.yaml": "001ae3279579f44ebf2684f4c892303ee2f860fbb20823aa05acbf51ebab6e1a",
       "openai-key-2.yaml": "1478a3b76bf106fe3ba224f4a29302eadd142aa81de628d465b9b9cdb71e78d6",
       "openai-key-3.yaml": "5861a72e452d86474e6602475d4b33ed5519a87e1a1f86f7b3acd958f7a8b752",
-      "opencode-go-breakglass.yaml": "d6b3649327be4bb396db67b7a53ee4a1699203e240d68df645541789781c9df6",
-      "opencode-go-claude.yaml": "ffc222d915481eac07cb90035b7507bf0f5565eeb1741ba245fa55c30133358b",
-      "opencode-go-step.yaml": "2cef1fda3f1dcf571d2e00950c0e2a2ac0dc4ac2819d1b570725ff7c41b19e5f",
-      "opencode-go-sub1.yaml": "cfec5e987e81f50f9e2f1db08296d7b39ce6a91c53f1ff09d52f34a31a2d9913",
-      "opencode-go-sub2.yaml": "a0a9a852f7751c54d875ebb71e526a585b263e85bebd9cb9d2533f3fdb5faea7",
-      "opencode-go-subq.yaml": "327c0af01bd35b9b8269817872c3253fa282d14fb48f5436a22ae2ebc1203a17",
-      "opencode-go.yaml": "3eef7b6a89f3b6fd3a4a638021513ee16c8cafcdf6c7567733407493bb2f0938",
+      "opencode-go-breakglass.yaml": "aa3e0cc35386ad37e2485f61356f60491334338ffb47522d2af2595ad1cbf94d",
+      "opencode-go-claude.yaml": "0f4a35a8d30284db478da16ddc175fb50a974444ba883c54c296ff96d52c6263",
+      "opencode-go-step.yaml": "78a3fd04acb505101388b3b0670c3cbeaa2c9cc515ade8b6631d72835ce66d26",
+      "opencode-go-sub1.yaml": "d79991d708f15514e5a36cba47dd7519d9102e8f64f2c49fdfb0b27572490c14",
+      "opencode-go-sub2.yaml": "6dc450f72aaae16da7bb2256aba259bd609fe90afd5cf9a05cc6fc073572dea6",
+      "opencode-go-subq.yaml": "8132b4496adeac6ccffb41ff40b6b6d263b909f19c604365e8b5213bccb03714",
+      "opencode-go.yaml": "51379d2799518ff56193f2bc33d4eade922454311cc73498954f76670862e172",
       "opencode-resident.yaml": "d9cefab2c89e7057720757a7a7af25325e77d53a91220b16ee93eb65692ec539",
       "opencode-zen-muse.yaml": "52531c95fddaca92bebcba28558365315504c76f4a016b78f9a7e8153f9fa4ff",
       "opencode-zen.yaml": "ca24adce371b253dff993156736ff2c1b00d5a473fcfb82d2dcf4af9e195cbfd",
@@ -40,7 +40,7 @@
       "qoder-acp.yaml": "ad18ad38767a43a7f03c0bfd36d35a29c03778459384fccc1b4787ee943d9a65",
       "stepfun-plan.yaml": "f388f39f83f8b2b32ad9af93b84311cd4dbceef07c673d77c70ae0be58861f6e"
     },
-    "manifests_sha256": "a291d767a585fdc8e9cd31b31572d3792216eaeb3fa9bec3fe861f828b0b1621"
+    "manifests_sha256": "9dc8ebf40990775e20900b2d121bcf2db629473966b48370b8b363fbce3381b1"
   },
   "models": {
     "beam-free": {
@@ -1340,7 +1340,7 @@
           "api_key_ref": {
             "fallback_file": "~/.config/opencode/opencode-go.key",
             "file_from_json": {
-              "key": "provider.opencode-go.options.apiKey",
+              "key": "providers.opencode-go.settings.apiKey",
               "path": "~/.config/opencode/opencode.json",
               "unwrap_file_ref": true
             }
@@ -1350,7 +1350,7 @@
             "forbid_ua_prefix": [
               "python"
             ],
-            "key": "provider.opencode-go.options.headers",
+            "key": "providers.opencode-go.headers",
             "path": "~/.config/opencode/opencode.json",
             "pick": [
               "User-Agent"
@@ -1389,7 +1389,7 @@
           "api_key_ref": {
             "fallback_file": "~/.config/opencode/opencode-go.key",
             "file_from_json": {
-              "key": "provider.opencode-go.options.apiKey",
+              "key": "providers.opencode-go.settings.apiKey",
               "path": "~/.config/opencode/opencode.json",
               "unwrap_file_ref": true
             }
@@ -1399,7 +1399,7 @@
             "forbid_ua_prefix": [
               "python"
             ],
-            "key": "provider.opencode-go.options.headers",
+            "key": "providers.opencode-go.headers",
             "path": "~/.config/opencode/opencode.json",
             "pick": [
               "User-Agent"
@@ -1438,7 +1438,7 @@
           "api_key_ref": {
             "fallback_file": "~/.config/opencode/opencode-go.key",
             "file_from_json": {
-              "key": "provider.opencode-go.options.apiKey",
+              "key": "providers.opencode-go.settings.apiKey",
               "path": "~/.config/opencode/opencode.json",
               "unwrap_file_ref": true
             }
@@ -1448,7 +1448,7 @@
             "forbid_ua_prefix": [
               "python"
             ],
-            "key": "provider.opencode-go.options.headers",
+            "key": "providers.opencode-go.headers",
             "path": "~/.config/opencode/opencode.json",
             "pick": [
               "User-Agent"
@@ -1487,7 +1487,7 @@
           "api_key_ref": {
             "fallback_file": "~/.config/opencode/opencode-go.key",
             "file_from_json": {
-              "key": "provider.opencode-go.options.apiKey",
+              "key": "providers.opencode-go.settings.apiKey",
               "path": "~/.config/opencode/opencode.json",
               "unwrap_file_ref": true
             }
@@ -1497,7 +1497,7 @@
             "forbid_ua_prefix": [
               "python"
             ],
-            "key": "provider.opencode-go.options.headers",
+            "key": "providers.opencode-go.headers",
             "path": "~/.config/opencode/opencode.json",
             "pick": [
               "User-Agent"
@@ -1541,7 +1541,7 @@
             "forbid_ua_prefix": [
               "python"
             ],
-            "key": "provider.opencode-go.options.headers",
+            "key": "providers.opencode-go.headers",
             "path": "~/.config/opencode/opencode.json",
             "pick": [
               "User-Agent"
@@ -1585,7 +1585,7 @@
             "forbid_ua_prefix": [
               "python"
             ],
-            "key": "provider.opencode-go.options.headers",
+            "key": "providers.opencode-go.headers",
             "path": "~/.config/opencode/opencode.json",
             "pick": [
               "User-Agent"
@@ -1624,7 +1624,7 @@
           "api_key_ref": {
             "fallback_file": "~/.config/opencode/opencode-go.key",
             "file_from_json": {
-              "key": "provider.opencode-go.options.apiKey",
+              "key": "providers.opencode-go.settings.apiKey",
               "path": "~/.config/opencode/opencode.json",
               "unwrap_file_ref": true
             }
@@ -1634,7 +1634,7 @@
             "forbid_ua_prefix": [
               "python"
             ],
-            "key": "provider.opencode-go.options.headers",
+            "key": "providers.opencode-go.headers",
             "path": "~/.config/opencode/opencode.json",
             "pick": [
               "User-Agent"
