@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Final, cast
 
 from core.agy_dynamic_config_path import resolve_agy_dynamic_config_path
+from core.agy_storage_policy import apply_agy_storage_policy
 from core.correlation_contract import DEFAULT_CORR_MAX_LEN, build_validated_header
 from core.prompt_budget_policy import LazyPromptMaterializer
 from core.tool_turn_settle_policy import ToolTurnSettleConfig, decide_session_commit
@@ -227,12 +228,13 @@ def build_conv_headers(
 def apply_direct_mode_policy(
     env: dict[str, str], *, config_path: Path | None = None
 ) -> dict[str, str]:
-    """Применяет AGY_BRIDGE_DIRECT_MODE (inherit|direct|georouter), не меняя inherit."""
+    """Применяет файловое хранение и сетевой режим, сохраняя AGY_DIRECT при inherit."""
     raw = _raw_setting("direct_mode", "AGY_BRIDGE_DIRECT_MODE", config_path)
     mode = str(raw if _present(raw) else "inherit").strip().lower()
     target = _DIRECT_OVERRIDES.get(mode)
     if isinstance(target, str):
         env["AGY_DIRECT"] = target
+    env.update(apply_agy_storage_policy(env))
     return env
 
 

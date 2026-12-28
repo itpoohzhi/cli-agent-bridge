@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Final, cast
 from urllib.parse import urlparse
 
+from core.agy_storage_policy import apply_agy_storage_policy
+
 LEGACY_LEASED_PORTS: Final[frozenset[int]] = frozenset({10820, 10821, 10827, 10828, 10829, 10830, 10831})
 DEFAULT_NO_PROXY: Final[str] = "localhost,127.0.0.1,::1"
 EGRESS_ENV_BIN_ENV: Final[str] = "AGY_EGRESS_ENV_BIN"
@@ -245,4 +247,5 @@ def apply_agy_egress_env(
     )
     out["NO_PROXY"] = no_proxy
     out["no_proxy"] = no_proxy
+    out = apply_agy_storage_policy(out)
     return out
