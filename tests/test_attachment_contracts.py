@@ -33,6 +33,7 @@ from scripts.attachment_capability_probe import _part, _pptx, _sample
 _ROOT = Path(__file__).resolve().parents[1]
 _ON = AttachmentSettings(enabled=True, inline_enabled=True, documents_enabled=True, office_enabled=True)
 _PNG = frozenset({"image/png"})
+_FOUR_FORMATS = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 _INVALID = "attachment_invalid_structure"
 _LARGE = "attachment_payload_too_large"
 
@@ -268,7 +269,10 @@ def test_fleet_proofs_and_png_only_collectors(monkeypatch: pytest.MonkeyPatch) -
     fleet = json.loads((_ROOT / "fleet.json").read_bytes())
     confirmed = [m for m in fleet["models"] if m.get("images", {}).get("status") == "confirmed"]
     assert len(confirmed) == _locked_confirmed_count() > 0
-    assert set(fleet["image_limits"]["types"]) == {"image/png", "image/jpeg", "image/gif", "image/webp"}
+    assert set(fleet["image_limits"]["types"]) == _FOUR_FORMATS
+    agy = {m["id"]: m for m in confirmed if m["backend"] == "agy"}
+    assert dm.effective_formats(agy["gemini-4-hydrogen"], fleet) == _FOUR_FORMATS
+    assert dm.effective_formats(agy["gemini-4-carbon"], fleet) == _PNG
     expected = {"codex": 2, "muse": 5, "claude-p": 4}
     refs = [fleet["backends"][name]["technical_ref"] for name in expected]
     pins = {str(Path(ref["binary_path"]).expanduser()): str(ref["binary_sha256"]) for ref in refs}
@@ -288,7 +292,7 @@ def test_fleet_proofs_and_png_only_collectors(monkeypatch: pytest.MonkeyPatch) -
         _assert_image_collector(model, fleet, effort)
 
 def _assert_image_collector(model: dict[str, object], fleet: dict[str, object], effort: str) -> None:
-    formats = {"image/png", "image/jpeg", "image/gif", "image/webp"} if model["id"] == "gpt-6.1-sol" else _PNG
+    formats = _FOUR_FORMATS if model["id"] in {"gpt-6.1-sol", "gpt-6.1-terra"} else _PNG
     assert dm.effective_formats(model, fleet) == formats
     with dm.attachment_set_scope():
         for fmt in ("png", "jpeg", "gif", "webp"):
