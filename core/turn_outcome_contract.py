@@ -221,11 +221,11 @@ def format_dispatch_done_suffix(
     raw_ek = str(out.get("error_kind") or "")
     ek = _SAFE_TOKEN_RE.sub("", raw_ek or (classify_parser_error_kind(raw_err) if raw_err else ""))
     rid = _SAFE_TOKEN_RE.sub("", request_id)
-    outcome = TurnOutcome(
-        kind="ok" if str(out.get("state") or "") in ("ok", "completed", "done") and out.get("rc") == 0 else classify_parser_error_kind(raw_ek or raw_err),
-        request_id=rid,
-        error_kind=ek,
-        lane_state="unknown",
+    kind: TurnOutcomeKind = (
+        "ok" if str(out.get("state") or "") in ("ok", "completed", "done") and out.get("rc") == 0
+        else classify_parser_error_kind(raw_ek or raw_err)
     )
-    fields = format_turn_done_fields(outcome)
-    return "".join(f" {k}={v}" for k, v in fields.items())
+    parts = [f"request_id={rid}", f"outcome_kind={kind}"]
+    if ek:
+        parts.append(f"error_kind={ek}")
+    return " " + " ".join(parts)

@@ -202,11 +202,13 @@ def _claim_or_spawn(
                 claimed_slot_id,
             )
         raw_sid = getattr(raw, "slot_id", None)
-        if raw_sid:
+        if isinstance(raw_sid, str) and raw_sid:
             try:
                 deps.standby_runtime.release_claimed(raw_sid, success=False)
             except Exception as exc:
                 _get_logger(__name__).warning("agy_slot_factory_release_claimed_failed error=%s", type(exc).__name__)
+        elif raw is not None and hasattr(raw, "slot_id"):
+            _get_logger(__name__).warning("agy_slot_factory_invalid_claim_slot_id")
     state = SlotReasoningState(home_dir=home_dir)
     env = deps.driver.build_env({**deps.base_env, **(req.ctx.fwd_env or {}), **xdg_env(home_dir)})
     t_pre = deps.clock()
