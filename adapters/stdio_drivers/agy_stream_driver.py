@@ -34,8 +34,6 @@ from core.backend_adapter import StreamSink, TurnContext, TurnResult
 from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES
 from core.stdio_resident.resident_reason_chain import classify_release_retire_reason
 from core.turn_phase_span import TurnPhaseSpan, phase_timer
-
-_LOG = logging.getLogger(__name__)
 __all__ = ("EligibilityDecision", "NdjsonLineBuffer", "PoolDeps", "ResidentAgyPool", "SubprocessWorkerTransport", "WorkerTransport", "classify_eligibility")
 _LOG = logging.getLogger(__name__)
 _print_timeout_budget_s = print_timeout_budget_s
