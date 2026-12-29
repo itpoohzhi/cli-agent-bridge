@@ -1,4 +1,4 @@
-"""Сверка терминального ``response.output`` с уже отправленными SSE-дельтами."""
+"""Терминальная сверка Responses: добирает только то, чего клиент ещё не получил."""
 
 from __future__ import annotations
 
@@ -6,111 +6,212 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-_CallUpdate = tuple[int, str, int | None, str, str, str, bool]
-_REASONING = ("response.reasoning_text.delta", "response.reasoning_summary_text.delta")
+BucketKey = tuple[str, str, int | None, int | None]
+# (index, item_id, output_index, call_id, name, arguments, is_new)
+CallUpdate = tuple[int, str, int | None, str, str, str, bool]
+
+_DELTA_CHANNELS = {
+    "response.output_text.delta": ("text", "content_index"),
+    "response.reasoning_summary_text.delta": ("rs_sum", "summary_index"),
+    "response.reasoning_text.delta": ("rs_txt", "content_index"),
+    "response.function_call_arguments.delta": ("call_args", ""),
+}
 
 
-def _joined(parts: Any, kind: str | None = None) -> str:
-    """Склеивает текст частей; ``kind`` ограничивает их тип."""
-    texts: list[str] = []
-    if isinstance(parts, Sequence) and not isinstance(parts, (str, bytes)):
-        for p in parts:
-            if isinstance(p, Mapping) and (kind is None or p.get("type") == kind):
-                text = p.get("text")
-                if isinstance(text, str):
-                    texts.append(text)
-    return "".join(texts)
+def _index(value: Any) -> int | None:
+    """Возвращает целочисленный индекс или None."""
+    return value if isinstance(value, int) else None
 
 
-def _find_call(calls: Sequence[Any], item_id: str, out_idx: int) -> int | None:
-    """Ищет известный вызов по item_id, затем по output_index."""
-    by_id = [i for i, c in enumerate(calls) if item_id and item_id == c.item_id]
-    by_index = [i for i, c in enumerate(calls) if out_idx == c.output_index]
-    return next(iter(by_id or by_index), None)
+def _find_call(calls: Sequence[Any], item_id: str, out_idx: int | None) -> int | None:
+    """Ищет вызов сначала по item_id, затем по output_index."""
+    for index, call in enumerate(calls):
+        if item_id and call.item_id == item_id:
+            return index
+    for index, call in enumerate(calls):
+        if out_idx is not None and call.output_index == out_idx:
+            return index
+    return None
 
 
-def _call_deltas(
-    items: Sequence[tuple[int, Mapping[str, Any]]], calls: Sequence[Any]
-) -> tuple[list[dict[str, Any]], list[_CallUpdate]]:
-    """Строит недостающие дельты tool_calls и обновления списка вызовов."""
+def _delta_record(kind: str, event: Mapping[str, Any]) -> tuple[BucketKey, str] | None:
+    """Сопоставляет потоковую дельту с ключом элемента и части."""
+    channel = _DELTA_CHANNELS.get(kind)
+    delta = event.get("delta")
+    if channel is None or not isinstance(delta, str):
+        return None
+    name, part_field = channel
+    item_id = str(event.get("item_id") or "")
+    out_idx = _index(event.get("output_index"))
+    return (name, item_id, out_idx, _index(event.get(part_field))), delta
+
+
+def _done_record(
+    kind: str, event: Mapping[str, Any], calls: Sequence[Any]
+) -> tuple[BucketKey, str] | None:
+    """Фиксирует аргументы, которые done-событие выдаёт целиком."""
+    if kind == "response.output_item.done":
+        item = event.get("item")
+        if not isinstance(item, Mapping) or item.get("type") != "function_call":
+            return None
+        item_id, args = str(item.get("id") or ""), item.get("arguments")
+    elif kind == "response.function_call_arguments.done":
+        item_id, args = str(event.get("item_id") or ""), event.get("arguments")
+    else:
+        return None
+    out_idx = _index(event.get("output_index"))
+    found = _find_call(calls, item_id, out_idx)
+    if found is None or calls[found].streamed or not isinstance(args, str):
+        return None
+    return ("call_args", item_id, out_idx, None), args
+
+
+def _take_prefix(
+    buckets: dict[BucketKey, str],
+    channel: str,
+    item_id: str,
+    out_idx: int | None,
+    part_idx: int | None,
+) -> str:
+    """Забирает отправленный префикс: от точного ключа к менее точным."""
+    keys: list[BucketKey] = []
+    if item_id:
+        keys.append((channel, item_id, out_idx, part_idx))
+        keys.append((channel, item_id, None, part_idx))
+        keys.append((channel, item_id, out_idx, None))
+        keys.append((channel, item_id, None, None))
+    keys.append((channel, "", out_idx, part_idx))
+    keys.append((channel, "", out_idx, None))
+    keys.append((channel, "", None, part_idx))
+    keys.append((channel, "", None, None))
+    for key in keys:
+        if key in buckets:
+            return buckets.pop(key)
+    return ""
+
+
+def _missing_suffix(terminal: str, emitted: str) -> str:
+    """Возвращает неотправленный хвост; при расхождении текста не дублирует."""
+    return terminal[len(emitted) :] if terminal.startswith(emitted) else ""
+
+
+def _missing_parts(
+    buckets: dict[BucketKey, str], channel: str, item: Mapping[str, Any], out_idx: int
+) -> str:
+    """Собирает неотправленный текст всех частей элемента для канала."""
+    parts = item.get("summary" if channel == "rs_sum" else "content")
+    item_id = str(item.get("id") or "")
+    missing: list[str] = []
+    for part_idx, part in enumerate(parts if isinstance(parts, list) else []):
+        text = part.get("text") if isinstance(part, Mapping) else None
+        if not isinstance(text, str):
+            continue
+        if channel == "text" and part.get("type") != "output_text":
+            continue
+        emitted = _take_prefix(buckets, channel, item_id, out_idx, part_idx)
+        missing.append(_missing_suffix(text, emitted))
+    return "".join(missing)
+
+
+def _missing_call(
+    buckets: dict[BucketKey, str],
+    item: Mapping[str, Any],
+    out_idx: int,
+    calls: Sequence[Any],
+    next_index: int,
+) -> tuple[list[dict[str, Any]], CallUpdate | None]:
+    """Строит недостающие дельты вызова: заголовок нового и хвост аргументов."""
+    item_id = str(item.get("id") or "")
+    call_id = str(item.get("call_id") or item_id)
+    name = str(item.get("name") or "")
+    raw_args = item.get("arguments")
+    args = raw_args if isinstance(raw_args, str) else ""
+    emitted = _take_prefix(buckets, "call_args", item_id, out_idx, None)
+    found = _find_call(calls, item_id, out_idx)
     deltas: list[dict[str, Any]] = []
-    updates: list[_CallUpdate] = []
-    new_count = 0
-    for out_idx, item in items:
-        if item.get("type") != "function_call":
-            continue
-        item_id, raw = str(item.get("id") or ""), item.get("arguments")
-        found = _find_call(calls, item_id, out_idx)
-        if found is not None and calls[found].streamed:
-            continue
-        index = len(calls) + new_count if found is None else found
-        call_id = str(item.get("call_id") or f"call_{index}")
-        name = str(item.get("name") or "")
-        args = raw if isinstance(raw, str) else ""
-        if found is None:
-            new_count += 1
-            args = str(raw or "")
-            function = {"name": name, "arguments": ""}
-            head = {"index": index, "id": call_id, "type": "function", "function": function}
-            deltas.append({"tool_calls": [head]})
-        if args:
-            tail = {"index": index, "function": {"arguments": args}}
-            deltas.append({"tool_calls": [tail]})
-        updates.append((index, item_id, out_idx, call_id, name, args, found is None))
-    return deltas, updates
+    if found is None:
+        index, tail = next_index, args
+        function = {"name": name, "arguments": ""}
+        head = {"index": index, "id": call_id, "type": "function", "function": function}
+        deltas.append({"tool_calls": [head]})
+    else:
+        index = found
+        known = bool(emitted) or not calls[found].streamed
+        tail = _missing_suffix(args, emitted) if known else ""
+    if tail:
+        deltas.append({"tool_calls": [{"index": index, "function": {"arguments": tail}}]})
+    if not deltas:
+        return [], None
+    return deltas, (index, item_id, out_idx, call_id, name, args, found is None)
 
 
 @dataclass(frozen=True, slots=True)
 class TerminalLedger:
-    """Журнал каналов, по которым клиент уже получил непустые дельты."""
+    """Неизменяемый журнал отправленных префиксов по элементам и частям."""
 
-    seen_text: bool = False
-    seen_reasoning: bool = False
+    emitted: tuple[tuple[BucketKey, str], ...] = ()
 
-    def observe(self, kind: str, event: Mapping[str, Any]) -> TerminalLedger:
-        """Отмечает канал непустой дельты; иначе возвращает тот же журнал."""
-        delta = event.get("delta")
-        if not isinstance(delta, str) or not delta:
+    def observe(
+        self, kind: str, event: Mapping[str, Any], calls: Sequence[Any] = ()
+    ) -> TerminalLedger:
+        """Возвращает журнал с учётом события; без нового текста — тот же объект."""
+        record = _delta_record(kind, event) or _done_record(kind, event, calls)
+        if record is None or not record[1]:
             return self
-        if kind == "response.output_text.delta" and not self.seen_text:
-            return replace(self, seen_text=True)
-        if kind in _REASONING and not self.seen_reasoning:
-            return replace(self, seen_reasoning=True)
-        return self
+        key, text = record
+        buckets = dict(self.emitted)
+        buckets[key] = buckets.get(key, "") + text
+        return TerminalLedger(tuple(buckets.items()))
 
     def missing(
         self, response: Mapping[str, Any], calls: Sequence[Any]
-    ) -> tuple[list[dict[str, Any]], list[_CallUpdate]]:
-        """Возвращает дельты, которых не было в потоке, и обновления вызовов."""
-        output = response.get("output") or []
-        items = [(i, item) for i, item in enumerate(output) if isinstance(item, Mapping)]
+    ) -> tuple[list[dict[str, Any]], list[CallUpdate]]:
+        """Считает недостающие дельты: reasoning, затем content, затем вызовы."""
+        buckets = dict(self.emitted)
         reasoning = content = ""
-        for _, item in items:
-            if item.get("type") == "reasoning":
-                reasoning += _joined(item.get("summary")) + _joined(item.get("content"))
-            elif item.get("type") == "message":
-                content += _joined(item.get("content"), "output_text")
+        call_deltas: list[dict[str, Any]] = []
+        updates: list[CallUpdate] = []
+        output = response.get("output")
+        for out_idx, item in enumerate(output if isinstance(output, list) else []):
+            kind = item.get("type") if isinstance(item, Mapping) else None
+            if kind == "reasoning":
+                reasoning += _missing_parts(buckets, "rs_sum", item, out_idx)
+                reasoning += _missing_parts(buckets, "rs_txt", item, out_idx)
+            elif kind == "message":
+                content += _missing_parts(buckets, "text", item, out_idx)
+            elif kind == "function_call":
+                next_index = len(calls) + sum(update[-1] for update in updates)
+                found, update = _missing_call(buckets, item, out_idx, calls, next_index)
+                call_deltas += found
+                updates += [update] if update is not None else []
         deltas: list[dict[str, Any]] = []
-        if reasoning and not self.seen_reasoning and not self.seen_text:
+        if reasoning:
             deltas.append({"reasoning_content": reasoning})
-        if content and not self.seen_text:
+        if content:
             deltas.append({"content": content})
-        call_deltas, updates = _call_deltas(items, calls)
-        return [*deltas, *call_deltas], updates
+        return deltas + call_deltas, updates
 
 
 def reconcile_terminal(
     state: Any,
     response: Mapping[str, Any],
-    chunk_fn: Callable[[Any, dict[str, Any]], dict[str, Any]],
-    call_cls: type[Any],
-) -> tuple[Any, list[dict[str, Any]]]:
-    """Дополняет состояние и чанки данными, пришедшими только в терминале."""
+    chunk_fn: Callable[..., Any],
+    call_cls: Callable[..., Any],
+) -> tuple[Any, list[Any]]:
+    """Применяет сверку к состоянию и возвращает его вместе с чанками."""
     deltas, updates = state.ledger.missing(response, state.calls)
     calls = list(state.calls)
     for index, item_id, out_idx, call_id, name, _args, is_new in updates:
         if is_new:
-            calls.append(call_cls(item_id, out_idx, call_id, name, streamed=True))
+            calls.append(
+                call_cls(
+                    item_id=item_id,
+                    output_index=out_idx,
+                    call_id=call_id,
+                    name=name,
+                    streamed=True,
+                )
+            )
         else:
             calls[index] = replace(calls[index], streamed=True)
     state = replace(state, calls=tuple(calls))

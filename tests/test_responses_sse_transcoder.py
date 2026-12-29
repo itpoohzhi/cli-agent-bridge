@@ -390,6 +390,117 @@ def _terminal_reasoning_delta(text: str) -> dict[str, object]:
     }
 
 
+def _replay_terminal(events: list, output: list, calls: tuple = ()) -> tuple:
+    """Собирает увиденное клиентом: дельты потока плюс терминальный добор."""
+    from core.responses_terminal_reconcile import TerminalLedger
+
+    channels = {
+        "response.output_text.delta": "content",
+        "response.reasoning_summary_text.delta": "reasoning",
+        "response.reasoning_text.delta": "reasoning",
+        "response.function_call_arguments.delta": "arguments",
+    }
+    ledger = TerminalLedger()
+    seen = {"content": "", "reasoning": "", "arguments": ""}
+    call_ids: list[str] = []
+    for kind, event in events:
+        ledger = ledger.observe(kind, event, calls)
+        seen[channels[kind]] += event["delta"]
+    for delta in ledger.missing({"output": output}, calls)[0]:
+        seen["content"] += delta.get("content", "")
+        seen["reasoning"] += delta.get("reasoning_content", "")
+        for call in delta.get("tool_calls", []):
+            seen["arguments"] += call["function"]["arguments"]
+            if "id" in call:
+                call_ids.append(call["id"])
+    return seen, call_ids
+
+
+def _text_item(item_id: str, *texts: str) -> dict:
+    parts = [{"type": "output_text", "text": text} for text in texts]
+    return {"type": "message", "id": item_id, "content": parts}
+
+
+def _reasoning_item(item_id: str, *texts: str) -> dict:
+    parts = [{"type": "summary_text", "text": text} for text in texts]
+    return {"type": "reasoning", "id": item_id, "summary": parts}
+
+
+def test_terminal_reconcile_channels_are_independent() -> None:
+    output = [_terminal_reasoning("think"), _terminal_message("PONG")]
+    text_event = {"delta": "PONG", "output_index": 1, "content_index": 0}
+    seen, _ = _replay_terminal([("response.output_text.delta", text_event)], output)
+    assert (seen["content"], seen["reasoning"]) == ("PONG", "think")
+
+    summary_event = {"delta": "think", "output_index": 0, "summary_index": 0}
+    seen, _ = _replay_terminal(
+        [("response.reasoning_summary_text.delta", summary_event)], output
+    )
+    assert (seen["content"], seen["reasoning"]) == ("PONG", "think")
+
+
+def test_terminal_reconcile_text_items_and_parts() -> None:
+    event = {
+        "delta": "A",
+        "item_id": "msg_1",
+        "output_index": 0,
+        "content_index": 0,
+    }
+    events = [("response.output_text.delta", event)]
+    two_items = [_text_item("msg_1", "A"), _text_item("msg_2", "B")]
+    assert _replay_terminal(events, two_items)[0]["content"] == "AB"
+    two_parts = [_text_item("msg_1", "A", "B")]
+    assert _replay_terminal(events, two_parts)[0]["content"] == "AB"
+    same_text = [_text_item("msg_1", "A"), _text_item("msg_2", "A")]
+    assert _replay_terminal(events, same_text)[0]["content"] == "AA"
+
+
+def test_terminal_reconcile_reasoning_items_and_parts() -> None:
+    event = {
+        "delta": "A",
+        "item_id": "rs_1",
+        "output_index": 0,
+        "summary_index": 0,
+    }
+    events = [("response.reasoning_summary_text.delta", event)]
+    two_items = [_reasoning_item("rs_1", "A"), _reasoning_item("rs_2", "B")]
+    assert _replay_terminal(events, two_items)[0]["reasoning"] == "AB"
+    two_parts = [_reasoning_item("rs_1", "A", "B")]
+    assert _replay_terminal(events, two_parts)[0]["reasoning"] == "AB"
+    mixed = [_reasoning_item("rs_1", "A", "B"), _reasoning_item("rs_2", "C")]
+    assert _replay_terminal(events, mixed)[0]["reasoning"] == "ABC"
+
+
+def test_terminal_reconcile_partial_text_and_reasoning() -> None:
+    text_event = {"delta": "PO", "output_index": 0, "content_index": 0}
+    seen, _ = _replay_terminal(
+        [("response.output_text.delta", text_event)], [_terminal_message("PONG")]
+    )
+    assert seen["content"] == "PONG"
+
+    summary_event = {"delta": "thi", "output_index": 0, "summary_index": 0}
+    seen, _ = _replay_terminal(
+        [("response.reasoning_summary_text.delta", summary_event)],
+        [_terminal_reasoning("think")],
+    )
+    assert seen["reasoning"] == "think"
+
+
+def test_terminal_reconcile_partial_call_arguments() -> None:
+    from types import SimpleNamespace
+
+    call = SimpleNamespace(item_id="fc_1", output_index=0, streamed=True)
+    event = {"delta": '{"q":', "item_id": "fc_1", "output_index": 0}
+    seen, extra_ids = _replay_terminal(
+        [("response.function_call_arguments.delta", event)],
+        [_terminal_call('{"q":1}')],
+        (call,),
+    )
+    # Заголовок call_abc уже выдан на output_item.added, повторного быть не должно.
+    assert ["call_abc", *extra_ids] == ["call_abc"]
+    assert seen["arguments"] == '{"q":1}'
+
+
 def test_terminal_reconcile_unit_ledger_channels() -> None:
     from types import SimpleNamespace
 
@@ -401,14 +512,16 @@ def test_terminal_reconcile_unit_ledger_channels() -> None:
     assert empty.observe(text_kind, {}) is empty
     assert empty.observe("response.created", {"delta": "x"}) is empty
     text_seen = empty.observe(text_kind, {"delta": "x"})
-    assert text_seen == TerminalLedger(seen_text=True)
-    assert text_seen.observe(text_kind, {"delta": "y"}) is text_seen
-    for kind in (
-        "response.reasoning_text.delta",
-        "response.reasoning_summary_text.delta",
+    text_key = ("text", "", None, None)
+    assert text_seen == TerminalLedger(((text_key, "x"),))
+    more_text = text_seen.observe(text_kind, {"delta": "y"})
+    assert more_text == TerminalLedger(((text_key, "xy"),))
+    for kind, channel in (
+        ("response.reasoning_text.delta", "rs_txt"),
+        ("response.reasoning_summary_text.delta", "rs_sum"),
     ):
         seen = empty.observe(kind, {"delta": "x"})
-        assert seen == TerminalLedger(seen_reasoning=True)
+        assert seen == TerminalLedger((((channel, "", None, None), "x"),))
 
     message = _terminal_message("PONG")
     reasoning = _terminal_reasoning("think")
@@ -423,9 +536,12 @@ def test_terminal_reconcile_unit_ledger_channels() -> None:
         {"reasoning_content": "think"},
         {"content": "PONG"},
     ]
-    reasoning_seen = TerminalLedger(seen_reasoning=True)
+    reasoning_seen = empty.observe(
+        "response.reasoning_summary_text.delta", {"delta": "think"}
+    )
     assert reasoning_seen.missing(both, ())[0] == [{"content": "PONG"}]
-    assert text_seen.missing(both, ())[0] == []
+    # Расхождение текста не дублируется, но и не подавляет reasoning.
+    assert text_seen.missing(both, ())[0] == [{"reasoning_content": "think"}]
 
     response = {"output": [_terminal_call("{}")]}
     head = {
@@ -446,6 +562,19 @@ def test_terminal_reconcile_unit_ledger_channels() -> None:
 
     streamed = SimpleNamespace(item_id="fc_1", output_index=0, streamed=True)
     assert empty.missing(response, (streamed,)) == ([], [])
+
+    args_event = {"item_id": "fc_1", "output_index": 0, "arguments": "{}"}
+    item_event = {"output_index": 0, "item": _terminal_call("{}")}
+    for kind, event in (
+        ("response.function_call_arguments.done", args_event),
+        ("response.output_item.done", item_event),
+    ):
+        done_seen = empty.observe(kind, event, (pending,))
+        assert done_seen == TerminalLedger(
+            ((("call_args", "fc_1", 0, None), "{}"),)
+        )
+        assert done_seen.missing(response, (streamed,)) == ([], [])
+        assert empty.observe(kind, event, (streamed,)) is empty
 
 
 def test_terminal_reconcile_terminal_only_text_and_cached_tokens() -> None:

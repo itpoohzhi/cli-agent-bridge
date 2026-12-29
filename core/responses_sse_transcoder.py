@@ -139,7 +139,7 @@ def _step(
         created=response.get("created_at", state.created),
     )
     chunks: list[dict[str, Any] | str] = []
-    state = replace(state, ledger=state.ledger.observe(kind, event))
+    state = replace(state, ledger=state.ledger.observe(kind, event, state.calls))
     if kind == "response.created":
         pass
     elif kind in (
