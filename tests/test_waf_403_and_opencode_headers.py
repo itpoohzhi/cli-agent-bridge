@@ -24,6 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 OPENCODE_GO_PROVIDERS = (
     "opencode-go",
     "opencode-go-claude",
+    "opencode-go-hy",
     "opencode-go-step",
     "opencode-go-sub1",
     "opencode-go-sub2",
@@ -33,6 +34,7 @@ OPENCODE_GO_PROVIDERS = (
 OPENCODE_GO_API_KEY_PROVIDERS = (
     "opencode-go",
     "opencode-go-claude",
+    "opencode-go-hy",
     "opencode-go-step",
     "opencode-go-subq",
     "opencode-go-breakglass",
