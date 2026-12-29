@@ -18,7 +18,7 @@ from typing import Any, Iterator
 import fcntl
 
 from core.runtime_env import flag_enabled
-from core.session_affinity_anchor import messages_dialog_anchor
+from core.session_affinity_anchor import input_dialog_anchor, messages_dialog_anchor
 from core.session_plane.identity import CHAT_ID_RE
 from core.session_plane.zc_env_guard import is_passthrough_canonical_affinity_enabled
 from core.subbridge_zero_canon import normalize_review_profile
@@ -499,7 +499,7 @@ def _identity(
         return {"first": dialog_anchor, "tools": _json_value(data.get("tools"))}
 
     top_level = _top_level_instruction_identity(data)
-    input_identity = _input_identity(data)
+    input_identity = input_dialog_anchor(data) or _input_identity(data)
     messages = data.get("messages")
     if isinstance(messages, (list, tuple)) and messages:
         dialog_anchor = messages_dialog_anchor(
