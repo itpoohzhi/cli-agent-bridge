@@ -16,7 +16,9 @@ from adapters.agy_runtime import AgyRuntime
 from adapters.agy_state import AgyAdapterState, NamespaceLockError
 from adapters.stdio_drivers.agy_pool_eligibility import ModelAllowedFn, bind_log_model_checker
 from adapters.stdio_drivers.agy_stream_driver import PoolDeps, ResidentAgyPool
+from dataclasses import replace
 from core.agy_flag_config import read_agy_flag_bool
+from core.bridge_v1_flags import load_bridge_v1_flags
 from core.agy_native_tools_slip_policy import audit_turn_native_slip
 from core.agy_resident_home import ResidentHomeStore, load_pool_policy
 from core.agy_resume_policy import agy_resume_enabled
@@ -193,10 +195,10 @@ class AgyBackendAdapter(BackendAdapter):
                 result = pool.execute_if_eligible(ctx, sse_writer)
         if result is None:
             result = self._runtime.execute_turn(ctx, sse_writer)
-        audit_enabled = ctx.emulate_tools and read_agy_flag_bool(
-            "BRIDGE_V1_NATIVE_EVENT_AUDIT_ENABLED", default=False, env=self._env)
+        audit_enabled = ctx.emulate_tools and load_bridge_v1_flags(
+            env=self._env).native_event_audit_enabled
         if audit_enabled and (slip_err := audit_turn_native_slip(ctx, result)):
-            return TurnResult(state="error", rc=1, err=slip_err, error_kind="native_slip")
+            return replace(result, state="error", rc=1, err=slip_err, error_kind="native_slip")
         return result
 
     @override

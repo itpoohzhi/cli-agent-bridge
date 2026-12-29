@@ -17,7 +17,7 @@ from core.backend_adapter import (
     TranscriptItem,
     TurnContext,
 )
-from core.request_id import current_request_id, is_valid as is_valid_request_id, sanitize_upstream_request_id
+from core.request_id import current_request_id, is_valid as is_valid_request_id
 from core.runtime_env import synthesize_required_bash_desc_enabled
 from core.sizing_reservation import ReservationLease, get_default_ledger
 from core.sizing_snapshot import active_attempt_sizing, resolve_attempt_sizing
@@ -297,14 +297,13 @@ def dispatch_turn(
             srv.TURN_MANAGER.complete_turn_from_result(managed_turn, result, backend_kind=adapter.kind)
         out = _format_turn_output(result, adapter.kind)
         if adapter.kind != "droid":
-            from adapters.agy_live_bridge import format_turn_done_diagnostics
-            ek = sanitize_upstream_request_id(out.get("error_kind") or "")
-            extra = format_turn_done_diagnostics(result, req_id=_resolve_dispatch_req_id(ctx.get("request_id")))
-            srv._log(
-                f"done model={ctx['model']} backend={adapter.id} rc={out.get('rc')} state={out.get('state')} "
-                f"out_bytes={len(str(out.get('text') or '').encode())} wall_s={time.monotonic() - t0:.1f} "
-                f"err_bytes={len(str(out.get('err') or '').encode())} {ctx['tag']}{f' error_kind={ek}' if ek else ''}{extra}"
-            )
+            try:
+                from core.bridge_v1_flags import load_bridge_v1_flags
+                from core.turn_outcome_contract import format_dispatch_done_suffix
+                extra = format_dispatch_done_suffix(out, request_id=_resolve_dispatch_req_id(ctx.get("request_id")), observe_enabled=load_bridge_v1_flags().observe_enabled)
+            except Exception:
+                extra = ""
+            srv._log(f"done model={ctx['model']} backend={adapter.id} rc={out.get('rc')} state={out.get('state')} out_bytes={len(str(out.get('text') or '').encode())} wall_s={time.monotonic() - t0:.1f} err_bytes={len(str(out.get('err') or '').encode())} {ctx['tag']}{extra}")
         return out
     finally:
         if lease is not None:

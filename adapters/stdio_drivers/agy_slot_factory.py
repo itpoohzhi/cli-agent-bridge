@@ -184,9 +184,14 @@ def _claim_or_spawn(
 ) -> tuple[WorkerTransport, Path, SlotReasoningState, bool, str | None]:
     # Захват из тёплого standby (если включён), иначе холодный спавн.
     if pk is not None and deps.standby_runtime is not None:
+        from logging import getLogger as _get_logger
+
         raw = deps.standby_runtime.claim(pk, accel, session_key=_session_key(req.key), policy_digest=pol_digest)
-        if (claimed := _extract_claimed(raw, home_dir)) is not None:
+        claimed = _extract_claimed(raw, home_dir) if raw is not None else None
+        if claimed is not None:
             transport, target_home, preexisting_dbs, snapshot_failed, claimed_slot_id = claimed
+            if hasattr(raw, "slot_id") and not (isinstance(claimed_slot_id, str) and claimed_slot_id):
+                _get_logger(__name__).warning("agy_slot_factory_claimed_missing_slot_id")
             if target_home != home_dir:
                 _safe_remove_home(deps.home_store, home_dir)
             return (
@@ -196,6 +201,12 @@ def _claim_or_spawn(
                 True,
                 claimed_slot_id,
             )
+        raw_sid = getattr(raw, "slot_id", None)
+        if raw_sid:
+            try:
+                deps.standby_runtime.release_claimed(raw_sid, success=False)
+            except Exception as exc:
+                _get_logger(__name__).warning("agy_slot_factory_release_claimed_failed error=%s", type(exc).__name__)
     state = SlotReasoningState(home_dir=home_dir)
     env = deps.driver.build_env({**deps.base_env, **(req.ctx.fwd_env or {}), **xdg_env(home_dir)})
     t_pre = deps.clock()

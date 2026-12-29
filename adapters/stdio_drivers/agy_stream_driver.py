@@ -116,18 +116,22 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
         drain_owned_standby(self._standby_runtime, self._owns_standby)
     def _finish_teardown(self, slot: _Slot) -> bool:
         def on_complete(done: bool) -> None:
-            release_id: str | None = None
-            standby_id: str | None = None
             with self._lock:
+                retired, release_id, standby_id = slot.retired, None, None
                 if done and not slot.reap_released:
                     slot.reap_released, self._reaping_count = True, self._reaping_count - 1
-                    release_id = slot.admission_reservation_id
-                    standby_id, slot.standby_slot_id = slot.standby_slot_id, None
+                    release_id, standby_id, slot.standby_slot_id = slot.admission_reservation_id, slot.standby_slot_id, None
                     self._reap_cond.notify_all()
             if release_id:
-                self._admission.release(release_id)
+                try:
+                    self._admission.release(release_id)
+                except Exception as exc:
+                    _LOG.warning("resident_admission_release_failed error=%s", type(exc).__name__)
             if standby_id and self._standby_runtime is not None:
-                self._standby_runtime.release_claimed(standby_id, success=not slot.retired)
+                try:
+                    self._standby_runtime.release_claimed(standby_id, success=not retired)
+                except Exception as exc:
+                    _LOG.warning("resident_standby_release_failed error=%s", type(exc).__name__)
         try:
             target = ReapTarget(slot.transport.pgid, slot.home_dir, slot.emit_lock, slot.transport.terminate_group, readers=(), home_store=self._home_store, reap_timeout_s=self._policy.reap_timeout_s, on_complete=on_complete, readers_fn=lambda: tuple(slot.reasoning_state.active_readers))
             proof = reap_slot(target, ownership_ok=slot.teardown_started and not slot.reap_released)
@@ -226,7 +230,8 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
         try:
             if span is not None:
                 ctx = wrap_ttft_activity(ctx, span, self._deps.clock)
-            stream = PoolTurnStream(ctx, turn.writer, slot.emit_lock, owns_slot, turn_policy=turn.turn_policy, standby_hit=slot.standby_hit)
+            standby_hit, slot.standby_hit = slot.standby_hit, False
+            stream = PoolTurnStream(ctx, turn.writer, slot.emit_lock, owns_slot, turn_policy=turn.turn_policy, standby_hit=standby_hit)
             lane = self._attach_lane(stream, slot, epoch, warm_floor) if lane_enabled else None
             if lane is not None and warm_floor is not None:
                 with slot.emit_lock:
@@ -249,11 +254,11 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
             if any(c.__name__ == "LiveParserError" for c in type(exc).__mro__):
-                kind, err = getattr(exc, "error_kind", ""), str(exc)[:500] or "live_parser_error"
+                from dataclasses import replace as _replace
+                kind, err = str(getattr(exc, "error_kind", "") or ""), str(exc)[:500] or "live_parser_error"
                 log_pool_retire("turn_not_clean", "execute")
                 _LOG.info("resident_live_parser_error error_kind=%s", kind)
-                fallback = TurnResult(state="live_invalidated", rc=1, err=err, error_kind=kind)
-                return stream.fail(err, error_kind=kind) if stream is not None else fallback
+                return _replace(stream.fail(err, error_kind=kind), state="live_invalidated") if stream is not None else TurnResult(state="live_invalidated", rc=1, err=err, error_kind=kind)
             log_pool_retire("exception", "execute")
             return stream.fail(str(exc) or type(exc).__name__) if stream is not None else TurnResult(state="error", rc=1, err=str(exc) or type(exc).__name__)
         owned, should_retire = self._release(slot, epoch, fingerprint, checkpoint)

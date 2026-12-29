@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, Literal
 
@@ -20,6 +21,7 @@ __all__ = [
     "build_redacted_tail",
     "format_turn_done_fields",
     "classify_parser_error_kind",
+    "format_dispatch_done_suffix",
 ]
 
 TurnOutcomeKind = Literal[
@@ -205,3 +207,25 @@ def classify_parser_error_kind(message: str) -> TurnOutcomeKind:
     if any(marker in normalized for marker in ("malformed", "json", "parse")):
         return "malformed"
     return "infra_error"
+
+
+_SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.:-]")
+
+
+def format_dispatch_done_suffix(
+    out: Mapping[str, object], *, request_id: str = "", observe_enabled: bool = False
+) -> str:
+    if not observe_enabled:
+        return ""
+    raw_err = str(out.get("err") or "")
+    raw_ek = str(out.get("error_kind") or "")
+    ek = _SAFE_TOKEN_RE.sub("", raw_ek or (classify_parser_error_kind(raw_err) if raw_err else ""))
+    rid = _SAFE_TOKEN_RE.sub("", request_id)
+    outcome = TurnOutcome(
+        kind="ok" if str(out.get("state") or "") in ("ok", "completed", "done") and out.get("rc") == 0 else classify_parser_error_kind(raw_ek or raw_err),
+        request_id=rid,
+        error_kind=ek,
+        lane_state="unknown",
+    )
+    fields = format_turn_done_fields(outcome)
+    return "".join(f" {k}={v}" for k, v in fields.items())
