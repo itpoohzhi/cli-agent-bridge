@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import importlib.util
+import sys
+import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
+from core.bridge_env_schema import HUB_ALLOWED_COMMON_KEYS
+from core.quarantine_machine.config import QuarantineConfig
+from core.quarantine_outcome import parse_retry_after_seconds, refusal_view, terminal_outcome
 from core.quota_classifier import QuotaRules, classify_429
-from core.quota_reset_date import parse_date_reset_seconds
+from core.quota_reset_date import parse_date_reset_seconds, parse_http_date_retry_after
 
 
 def _ts(iso_utc: str) -> float:
@@ -212,3 +219,77 @@ def test_timed_date_suppresses_stray_bare_clock_match() -> None:
     custom_res = classify_429({}, custom_text.encode("utf-8"), custom_rules, now_s=now_ts)
     assert custom_res.is_quota is True
     assert custom_res.reset_s == pytest.approx(3600.0)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("resets Jan 2, at 05:xx", []),
+        ("resets Jan 2, at ", []),
+        ("resets Jan 2 05:00 (UTC+02:00)", [97200.0]),
+        ("resets Jan 2 05:00 (GMT-03:00)", [115200.0]),
+        ("resets Jan 2 05:00 (UTC+02)", [97200.0]),
+        ("resets Jan 2 05:00 (GMT-03:30)", [117000.0]),
+        ("resets Jan 2 05:00 (UTC+99:00)", []),
+    ],
+)
+def test_reset_clock_tail_and_fixed_offsets(text: str, expected: list[float]) -> None:
+    now = _ts("2027-01-01T00:00:00Z")
+    assert parse_date_reset_seconds(text, now, cooldown_max_s=_rules().cooldown_max_s) == expected
+
+
+def test_reset_long_whitespace_does_not_backtrack_excessively() -> None:
+    text = "resets Jan 2 " + " " * 65536 + "x"
+    now = _ts("2027-01-01T00:00:00Z")
+    limit = _rules().cooldown_max_s
+    start = time.perf_counter()
+    parsed = parse_date_reset_seconds(text, now, cooldown_max_s=limit)
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.050
+    assert parsed == [172800.0]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Wed, 30 Dec 2026 00:02:00 GMT", 120.0),
+        ("Tue, 29 Dec 2026 23:59:59 GMT", 0.0),
+        ("not-a-date", None),
+        ("Wed, 99 Dec 2026 00:00:00 GMT", None),
+        (True, None),
+        (123, None),
+    ],
+)
+def test_http_date_retry_after(raw: object, expected: float | None) -> None:
+    assert parse_http_date_retry_after(raw, _ts("2026-12-30T00:00:00Z")) == expected
+
+
+def test_quarantine_clamps_http_date_but_terminal_outcome_keeps_raw_delta() -> None:
+    cfg = QuarantineConfig(QUOTA_RESET_MIN_SECONDS=10, QUOTA_RESET_MAX_SECONDS=90)
+    now = _ts("2026-12-30T00:00:00Z")
+    headers = {"Retry-After": "Wed, 30 Dec 2026 00:02:00 GMT"}
+    assert parse_retry_after_seconds(headers, cfg, now_s=now) == 90.0
+    assert parse_retry_after_seconds(headers, cfg, now_s=now + 60) == 60.0
+    assert parse_retry_after_seconds(headers, cfg, now_s=now + 119) == 10.0
+    assert parse_retry_after_seconds({"Retry-After": "not-a-date"}, cfg, now_s=now) is None
+    outcome = terminal_outcome(refusal_view(429, headers), model_id="m", request_id="r", transport="http", now_s=now)
+    assert outcome is not None and outcome.quota_reset_seconds == 120.0
+
+
+def test_claude_rate_limit_uses_text_without_resets_at(monkeypatch: pytest.MonkeyPatch) -> None:
+    path = Path(__file__).resolve().parents[1] / "bridges/claude-p-bridge/claude_rate_limit.py"
+    spec = importlib.util.spec_from_file_location("_quota_test_claude_rate_limit", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    result = {"api_error_status": 429, "result": "You hit your weekly limit · resets Dec 30"}
+    info = module.parse_claude_rate_limit({"result": result}, now_epoch=_ts("2026-12-30T12:00:00Z"))
+    assert info is not None
+    assert info.resets_at_epoch == _ts("2026-12-31T00:00:00Z")
+    assert info.retry_after_s == 43200
+
+
+def test_hub_allows_quota_signal_settings() -> None:
+    assert "BRIDGE_SLIDING_QUARANTINE_RESPECT_QUOTA_SIGNAL" in HUB_ALLOWED_COMMON_KEYS
+    assert "BRIDGE_SLIDING_QUARANTINE_QUOTA_CEILING_MAX_S" in HUB_ALLOWED_COMMON_KEYS

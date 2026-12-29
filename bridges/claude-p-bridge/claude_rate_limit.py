@@ -2,11 +2,23 @@
 from __future__ import annotations
 
 import math
+import sys
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any
+
+try:
+    from core.quota_reset_date import parse_date_reset_seconds
+    from core.sq_policy import DEFAULT_QUOTA_CEILING_MAX_S
+except ModuleNotFoundError as exc:
+    if exc.name != "core":
+        raise
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from core.quota_reset_date import parse_date_reset_seconds
+    from core.sq_policy import DEFAULT_QUOTA_CEILING_MAX_S
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +60,13 @@ def parse_claude_rate_limit(out: Mapping[str, Any], *, now_epoch: float | None =
     message = str(res.get("result") or out.get("err") or code or "upstream rate limit")
     if "<tool_call" in message:
         message = "upstream rate limit"
+    if reset is None:
+        deltas = parse_date_reset_seconds(message, now, cooldown_max_s=DEFAULT_QUOTA_CEILING_MAX_S)
+        longest = max((d for d in deltas if math.isfinite(d) and d > 0.0), default=None)
+        if longest is not None:
+            delta = min(DEFAULT_QUOTA_CEILING_MAX_S, longest)
+            reset = now + delta
+            retry = math.ceil(delta)
     return RateLimitInfo(code, retry, reset, message)
 
 
