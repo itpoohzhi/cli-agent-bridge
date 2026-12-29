@@ -198,10 +198,20 @@ def _as_map(value: object) -> Mapping[str, object]:
     return cast(Mapping[str, object], value) if isinstance(value, Mapping) else {}
 
 
+def extract_commentary_decision(chunk: object) -> Mapping[str, object] | None:
+    raw = getattr(chunk, "raw", None)
+    prov = _as_map(raw.get("_bridge_provenance")) if isinstance(raw, Mapping) else {}
+    decision = prov.get("commentary_decision")
+    return cast(Mapping[str, object], decision) if isinstance(decision, Mapping) else None
+
+
 def select_commentary_tracker(
     previous: CommentaryTurnTracker | None = None,
+    *,
+    is_continuation: bool = False,
 ) -> CommentaryTurnTracker | None:
     evaluator = select_commentary_evaluator()
     if evaluator is None:
         return None
-    return CommentaryTurnTracker(evaluator, previous.continuations_used if previous else 0)
+    used = previous.continuations_used if (is_continuation and previous is not None) else 0
+    return CommentaryTurnTracker(evaluator, used)
