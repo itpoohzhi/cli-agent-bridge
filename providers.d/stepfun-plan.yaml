@@ -37,7 +37,7 @@ allow_base_url:
 
 limits:
   # failover.pool: stepfun-plan — внутренний ярлык circuit-breaker/failover; в georouter egress pool: direct.
-  # Live-пробы step-5 подтвердили HTTP 200 для reasoning_effort=none/low/max/xhigh.
+  # Live-пробы step-5 (2026-12-29) и docs platform.stepfun.ai: нативные усилия low/medium/high/xhigh/max; off/none отсутствует и не отключает thinking.
   # GET /step_plan/v1/rate_limits вернул 404; заголовки лимитов отсутствуют.
   # Консервативный лимит: 4 bridge + 3 DSH через bridge + 3 OpenCode/резерв = 10.
   # timeout_s=900 согласован с neuralwatt и limits.json.
@@ -61,7 +61,7 @@ family_rule:
 models_overrides:
   step-5:
     name: Step 5 (StepFun Step Plan)
-    efforts: ['off', low, medium, high, max]
+    efforts: [low, medium, high, xhigh, max]
     default_effort: high
     context_window: 1024000
     max_tokens: 128000

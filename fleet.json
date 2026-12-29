@@ -442,11 +442,6 @@
       "backend": "minimax-plan",
       "effort": "max"
     },
-    "step-5-off": {
-      "backend_id": "step-5",
-      "backend": "stepfun-plan",
-      "effort": "off"
-    },
     "step-5-low": {
       "backend_id": "step-5",
       "backend": "stepfun-plan",
@@ -461,6 +456,11 @@
       "backend_id": "step-5",
       "backend": "stepfun-plan",
       "effort": "high"
+    },
+    "step-5-xhigh": {
+      "backend_id": "step-5",
+      "backend": "stepfun-plan",
+      "effort": "xhigh"
     },
     "step-5-max": {
       "backend_id": "step-5",
@@ -3170,10 +3170,10 @@
       "backend": "stepfun-plan",
       "name": "Step 5 (StepFun Step Plan)",
       "efforts": [
-        "off",
         "low",
         "medium",
         "high",
+        "xhigh",
         "max"
       ],
       "default_effort": "high",
