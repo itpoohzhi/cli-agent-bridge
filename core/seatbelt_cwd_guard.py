@@ -20,10 +20,7 @@ SANDBOX_EXEC_BIN: Final[str] = "/usr/bin/sandbox-exec"
 
 
 def _has_forbidden_chars(value: str) -> bool:
-    return any(
-        ord(ch) < 32 or ord(ch) == 127 or ch in {'"', "\\"}
-        for ch in value
-    )
+    return any(ord(ch) < 32 or ord(ch) == 127 or ch in {'"', "\\"} for ch in value)
 
 
 def build_deny_cwd_write_profile(cwd: str | Path) -> str:
@@ -70,11 +67,20 @@ def wrap_argv_with_seatbelt(
     """Fail-closed wrap ``argv`` in ``sandbox-exec -p <profile>`` (idempotent)."""
     if not argv:
         raise ValueError("empty_argv")
-    if argv[0] == sandbox_bin:
-        return tuple(argv)
     if not is_seatbelt_supported(platform=platform, sandbox_bin=sandbox_bin):
         raise RuntimeError("seatbelt_unavailable")
     profile = build_deny_cwd_write_profile(cwd)
+    if argv[0] == sandbox_bin:
+        if (
+            len(argv) >= 4
+            and argv[1] == "-p"
+            and argv[2] == profile
+            and not argv[3].startswith("-")
+        ):
+            return tuple(argv)
+        raise ValueError("conflicting_seatbelt_argv")
+    if argv[0].startswith("-"):
+        raise ValueError("invalid_argv_command")
     return (sandbox_bin, "-p", profile, *argv)
 
 

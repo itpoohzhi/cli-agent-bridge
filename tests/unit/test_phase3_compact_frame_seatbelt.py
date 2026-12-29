@@ -14,14 +14,17 @@ from unittest.mock import Mock
 
 import pytest
 
+from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
 from adapters.stdio_drivers.agy_frame_policy import (
     measure_user_frame,
     resolve_effective_threshold,
 )
 from adapters.stdio_drivers.agy_launch_contract import build_agy_argv_spec
+from adapters.stdio_drivers.agy_resident_turn_io import encode_measured_frame
 from core import agy_extended_frame_policy as frames
 from core import agy_prompt_tool_compactor as compactor
 from core import seatbelt_cwd_guard as guard
+from core.agy_resident_home import PoolPolicy
 from core.log_redaction import mask_long_tokens
 from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES
 from core.stdio_resident.frame_admission import admit_resident_frame
@@ -46,6 +49,16 @@ def _tools() -> list[dict[str, Any]]:
         },
     }
     return [{"type": "function", "function": function}]
+
+
+def _prompt_for_frame_size(target_bytes: int) -> str:
+    overhead = measure_user_frame("", None, set()).encoded_frame_bytes
+    prompt = "x" * (target_bytes - overhead)
+    measured = measure_user_frame(
+        prompt, None, set(), threshold_bytes=EXTENDED, max_ceiling=EXTENDED
+    )
+    assert measured.encoded_frame_bytes == target_bytes
+    return prompt
 
 
 @pytest.mark.parametrize(
@@ -106,6 +119,24 @@ def test_compaction_fails_safe(
     assert tools == original
 
 
+def test_compaction_empty_backend_and_compact_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tools = _tools()
+    original = deepcopy(tools)
+    empty = compactor.maybe_compact_tools_for_prompt(
+        tools, emulate_tools=True, backend="", mode="balanced"
+    )
+    assert empty is tools and tools == original
+    hook = Mock(side_effect=RuntimeError("boom"))
+    monkeypatch.setattr(compactor, "compact_tool_schemas", hook)
+    failed = compactor.maybe_compact_tools_for_prompt(
+        tools, emulate_tools=True, backend="agy", mode="balanced"
+    )
+    hook.assert_called_once()
+    assert failed is tools and tools == original
+
+
 def test_frame_ceiling_defaults() -> None:
     assert BASE == 98_304
     assert EXTENDED == 184_320
@@ -135,6 +166,20 @@ def test_extended_config_fails_closed(tmp_path: Path) -> None:
     link = tmp_path / "linked.json"
     link.symlink_to(config)
     assert load(link, env={}) is False
+
+
+def test_extended_config_env_fallback_only_when_absent(tmp_path: Path) -> None:
+    load = frames.load_extended_frame_clamp_enabled
+    env = {FLAG: "true"}
+    assert load(tmp_path / "missing.json", env=env) is True
+    corrupt = tmp_path / "corrupt.json"
+    _ = corrupt.write_text("{bad", encoding="utf-8")
+    assert load(corrupt, env=env) is False
+    target = tmp_path / "target.json"
+    _ = target.write_text(json.dumps({FLAG: True}), encoding="utf-8")
+    link = tmp_path / "link.json"
+    link.symlink_to(target)
+    assert load(link, env=env) is False
 
 
 def test_resident_default_rejects_oversize() -> None:
@@ -178,6 +223,22 @@ def test_effective_threshold_requires_opt_in() -> None:
     assert resolve_effective_threshold(150_000, max_ceiling=EXTENDED) == (150_000, True, None)
 
 
+def test_explicit_frame_clamp_not_widened(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(FLAG, "true")
+    driver = AgyStreamJsonDriver()
+    explicit = encode_measured_frame(
+        _prompt_for_frame_size(150_001), driver, PoolPolicy(frame_clamp_bytes=150_000), set()
+    )
+    assert explicit == (b"", 150_001, "frame_oversize")
+    frame, size, reason = encode_measured_frame(
+        _prompt_for_frame_size(120_000), driver, PoolPolicy(frame_clamp_bytes=BASE), set()
+    )
+    assert frame != b"" and size == 120_000 and reason == "ok"
+    assert resolve_effective_threshold(150_000, base_limit=BASE, max_ceiling=EXTENDED) == (
+        BASE, True, None
+    )
+
+
 def test_seatbelt_profile(tmp_path: Path) -> None:
     expected = (
         '(version 1)\n(allow default)\n'
@@ -202,6 +263,27 @@ def test_seatbelt_wrap_errors(tmp_path: Path) -> None:
         wrap(ARGV, tmp_path, platform="darwin", sandbox_bin=str(tmp_path / "missing"))
     with pytest.raises(ValueError, match="^seatbelt_cwd_required$"):
         guard.maybe_wrap_seatbelt_argv(ARGV, cwd=None, enabled=True, emulate_tools=True)
+
+
+def test_seatbelt_conflict_and_invalid_command(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(guard, "is_seatbelt_supported", Mock(return_value=True))
+    sandbox = "/usr/bin/sandbox-exec"
+    conflict = [sandbox, "-p", "(version 1)(allow default)", "/bin/true"]
+    with pytest.raises(ValueError, match="^conflicting_seatbelt_argv$"):
+        guard.wrap_argv_with_seatbelt(conflict, tmp_path, platform="darwin", sandbox_bin=sandbox)
+    exact = (sandbox, "-p", guard.build_deny_cwd_write_profile(tmp_path), "/bin/true")
+    assert (
+        guard.wrap_argv_with_seatbelt(exact, tmp_path, platform="darwin", sandbox_bin=sandbox)
+        == exact
+    )
+    with pytest.raises(ValueError, match="^invalid_argv_command$"):
+        guard.wrap_argv_with_seatbelt(["-flag"], tmp_path, platform="darwin", sandbox_bin=sandbox)
+    with pytest.raises(ValueError):
+        guard.maybe_wrap_seatbelt_argv(
+            conflict, cwd=tmp_path, enabled=True, emulate_tools=True, platform="darwin"
+        )
 
 
 @pytest.mark.parametrize(

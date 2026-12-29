@@ -35,7 +35,7 @@ def _frame_limits(policy: PoolPolicy) -> tuple[bool, int, int]:
     if not load_extended_frame_clamp_enabled():
         return False, min(clamp, HARD_FRAME_CLAMP_BYTES), HARD_FRAME_CLAMP_BYTES
     ceiling = effective_agy_frame_ceiling(extended_enabled=True)
-    return True, ceiling if clamp >= HARD_FRAME_CLAMP_BYTES else min(clamp, ceiling), ceiling
+    return True, ceiling if clamp == HARD_FRAME_CLAMP_BYTES else min(clamp, ceiling), ceiling
 
 
 def _admit_frame(frame: bytes, limit: int, ceiling: int) -> tuple[bytes, int | None, str]:
@@ -76,7 +76,7 @@ def encode_measured_frame(
             if match := _REPORTED_SIZE_RE.search(str(exc)):
                 return b"", int(match[1]), "frame_oversize"
         size = measure_user_frame(
-            prompt, None, internal_ctx_keys, threshold_bytes=limit,
+            prompt, None, internal_ctx_keys, threshold_bytes=limit, max_ceiling=ceiling,
         ).encoded_frame_bytes
         return b"", size, "frame_oversize"
     except (TypeError, ValueError):

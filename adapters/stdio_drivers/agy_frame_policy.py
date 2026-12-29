@@ -47,14 +47,18 @@ def resolve_effective_threshold(
     clamp_bytes: int | None = None,
     *,
     policy_valid: bool = True,
-    base_limit: int = HARD_FRAME_CLAMP_BYTES,
+    base_limit: int | None = None,
     max_ceiling: int = HARD_FRAME_CLAMP_BYTES,
 ) -> tuple[int, bool, FallbackCategory | None]:
-    if type(base_limit) is not int or base_limit < MIN_FRAME_BYTES:
+    if type(max_ceiling) is not int:
         return HARD_FRAME_CLAMP_BYTES, False, "invalid_frame_policy"
     cap = bounded_frame_ceiling(max_ceiling)
-    # Базовый предел по умолчанию не должен отменять явно поднятый потолок.
-    ceiling = cap if base_limit == HARD_FRAME_CLAMP_BYTES else min(base_limit, cap)
+    if base_limit is None:
+        ceiling = cap
+    else:
+        if type(base_limit) is not int or base_limit < MIN_FRAME_BYTES:
+            return HARD_FRAME_CLAMP_BYTES, False, "invalid_frame_policy"
+        ceiling = min(base_limit, cap)
     if not policy_valid:
         return ceiling, False, "invalid_frame_policy"
     if clamp_bytes is None:
@@ -88,7 +92,8 @@ def measure_user_frame(
     payload = build_user_frame_payload(prompt, turn_context, internal_ctx_keys)
     frame = encode_json_bytes(payload) + b"\n"
     encoded_frame_bytes = len(frame)
-    threshold_bytes = min(threshold_bytes, bounded_frame_ceiling(max_ceiling))
+    cap = bounded_frame_ceiling(max_ceiling) if type(max_ceiling) is int else HARD_FRAME_CLAMP_BYTES
+    threshold_bytes = min(threshold_bytes, cap)
     accepted = encoded_frame_bytes <= threshold_bytes
     return FrameMeasurement(
         frame_bytes=frame if accepted else None,

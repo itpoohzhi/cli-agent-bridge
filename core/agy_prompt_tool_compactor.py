@@ -22,7 +22,7 @@ def maybe_compact_tools_for_prompt(
     mode: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return prompt-only schemas, preserving the original on policy or verification failure."""
-    if not emulate_tools or not tools or (backend and backend != "agy"):
+    if not emulate_tools or not tools or backend != "agy":
         return tools
     if mode is None:
         try:
@@ -32,18 +32,28 @@ def maybe_compact_tools_for_prompt(
     if mode != "balanced":
         return tools
 
-    compacted, changed = compact_tool_schemas(tools, mode="balanced")
-    if verify_structural_equivalence(tools, compacted) is not True:
+    try:
+        compacted, changed = compact_tool_schemas(tools, mode="balanced")
+        equivalent = verify_structural_equivalence(tools, compacted)
+    except Exception:
+        _LOG.warning("compact_tools_rejected mode=balanced reason=exception", exc_info=True)
+        return tools
+    if equivalent is not True:
         _LOG.warning("compact_tools_rejected mode=balanced reason=structural_mismatch")
         return tools
-    if changed:
-        raw_bytes = len(json.dumps(tools, ensure_ascii=False).encode("utf-8"))
-        compacted_bytes = len(json.dumps(compacted, ensure_ascii=False).encode("utf-8"))
-        _LOG.info(
-            "compact_tools_applied mode=balanced count=%d raw_bytes=%d compacted_bytes=%d saved_bytes=%d",
-            len(tools),
-            raw_bytes,
-            compacted_bytes,
-            raw_bytes - compacted_bytes,
-        )
+    if changed and _LOG.isEnabledFor(logging.INFO):
+        try:
+            raw_bytes = len(json.dumps(tools, ensure_ascii=False).encode("utf-8"))
+            compacted_bytes = len(json.dumps(compacted, ensure_ascii=False).encode("utf-8"))
+            _LOG.info(
+                "compact_tools_applied mode=balanced count=%d raw_bytes=%d "
+                "compacted_bytes=%d saved_bytes=%d",
+                len(tools),
+                raw_bytes,
+                compacted_bytes,
+                raw_bytes - compacted_bytes,
+            )
+        except Exception:
+            # Telemetry must not affect the verified result.
+            pass
     return cast(list[dict[str, Any]], compacted)
