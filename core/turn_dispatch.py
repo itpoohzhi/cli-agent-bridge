@@ -17,7 +17,7 @@ from core.backend_adapter import (
     TranscriptItem,
     TurnContext,
 )
-from core.request_id import current_request_id, is_valid as is_valid_request_id
+from core.request_id import current_request_id, is_valid as is_valid_request_id, sanitize_upstream_request_id
 from core.runtime_env import synthesize_required_bash_desc_enabled
 from core.sizing_reservation import ReservationLease, get_default_ledger
 from core.sizing_snapshot import active_attempt_sizing, resolve_attempt_sizing
@@ -32,9 +32,7 @@ _UNBOUND: object = object()
 active_attempt_route_key: ContextVar[tuple[str, str] | None] = ContextVar("active_attempt_route_key", default=None)
 _TURN_OMIT_KEYS = frozenset(
     {
-        "rpc",
-        "request_id",
-        "subagent_id",
+        "rpc", "request_id", "subagent_id",
         "images",
         "attached_existing",
         "on_activity",
@@ -171,7 +169,6 @@ def _sanitize_result_calls(result: Any, turn: TurnContext, srv: Any) -> Any:
 
 
 def _usage_snapshot(usage: Any) -> dict[str, Any]:
-    """Снимок usage без падения: dataclass -> asdict; прочий объект -> атрибуты; иначе пусто."""
     try:
         return dict(asdict(usage))
     except TypeError:
@@ -238,7 +235,6 @@ def _turn_telemetry(
 def dispatch_turn(
     handler: Any, ctx: dict[str, Any], keepalive: Any, sse_writer: Any = None
 ) -> dict[str, Any]:
-    """Выполнить ход через адаптер, нормализовать ``tool_calls`` и оформить DTO фасада."""
     srv = _server_module(handler)
     managed_turn = ctx.get("managed_turn") or getattr(handler, "_active_managed_turn", None)
     if (replay := _try_attached_replay(ctx, managed_turn, srv)) is not None:
@@ -301,11 +297,13 @@ def dispatch_turn(
             srv.TURN_MANAGER.complete_turn_from_result(managed_turn, result, backend_kind=adapter.kind)
         out = _format_turn_output(result, adapter.kind)
         if adapter.kind != "droid":
+            from adapters.agy_live_bridge import format_turn_done_diagnostics
+            ek = sanitize_upstream_request_id(out.get("error_kind") or "")
+            extra = format_turn_done_diagnostics(result, req_id=_resolve_dispatch_req_id(ctx.get("request_id")))
             srv._log(
-                f"done model={ctx['model']} backend={adapter.id} rc={out.get('rc')} "
-                f"state={out.get('state')} out_bytes={len(str(out.get('text') or '').encode())} "
-                f"wall_s={time.monotonic() - t0:.1f} "
-                f"err_bytes={len(str(out.get('err') or '').encode())} {ctx['tag']}"
+                f"done model={ctx['model']} backend={adapter.id} rc={out.get('rc')} state={out.get('state')} "
+                f"out_bytes={len(str(out.get('text') or '').encode())} wall_s={time.monotonic() - t0:.1f} "
+                f"err_bytes={len(str(out.get('err') or '').encode())} {ctx['tag']}{f' error_kind={ek}' if ek else ''}{extra}"
             )
         return out
     finally:

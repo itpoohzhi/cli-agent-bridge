@@ -31,6 +31,7 @@ class StandbyRuntime(Protocol):
     """Структурный контракт demand-driven warm standby рантайма."""
     def claim(self, profile_key: ProfileKey, accel: object, *, session_key: str, policy_digest: str) -> object: ...
     def submit_demand(self, profile_key: ProfileKey, accel: object, *, policy_digest: str) -> object: ...
+    def release_claimed(self, slot_id: str, *, success: bool = True) -> None: ...
 
 @runtime_checkable
 class PressureAdmissionRegistry(Protocol):
@@ -86,6 +87,7 @@ class SlotCreateOutcome:
     prep_home_ms: float
     spawn_ms: float
     policy_digest: str
+    claimed_slot_id: str | None = None
 
 def policy_digest_of(policy: AgyTurnPolicy) -> str:
     """Возвращает дайджест политики хода либо пустую строку на legacy-контракте."""
@@ -129,7 +131,14 @@ def _safe_release(admission: PressureAdmissionRegistry | None, reservation_id: s
     except Exception:
         _LOG.warning("agy_slot_factory_admission_release_failed")
 
-def _extract_claimed(raw: object, fallback_home: Path) -> tuple[WorkerTransport, Path, frozenset[str] | None, bool] | None:
+def _extract_slot_id(raw: object) -> str | None:
+    slot_id = getattr(raw, "slot_id", None)
+    return slot_id if isinstance(slot_id, str) and slot_id else None
+
+
+def _extract_claimed(
+    raw: object, fallback_home: Path,
+) -> tuple[WorkerTransport, Path, frozenset[str] | None, bool, str | None] | None:
     if raw is None:
         return None
     payload = getattr(raw, "payload", None)
@@ -151,6 +160,7 @@ def _extract_claimed(raw: object, fallback_home: Path) -> tuple[WorkerTransport,
         home if isinstance(home, Path) else (Path(home) if isinstance(home, str) and home else fallback_home),
         preexisting_dbs,
         snapshot_failed,
+        _extract_slot_id(raw),
     )
 
 def _fail_cleanup(deps: SlotFactoryDeps, home_dir: Path, res_id: str | None, *, reap_pending: bool) -> None:
@@ -171,12 +181,12 @@ def _submit_demand_safe(runtime: StandbyRuntime, pk: ProfileKey, accel: object, 
 def _claim_or_spawn(
     deps: SlotFactoryDeps, req: SlotCreateRequest, home_dir: Path, argv: list[str],
     pk: ProfileKey | None, accel: object, pol_digest: str,
-) -> tuple[WorkerTransport, Path, SlotReasoningState, bool]:
+) -> tuple[WorkerTransport, Path, SlotReasoningState, bool, str | None]:
     # Захват из тёплого standby (если включён), иначе холодный спавн.
     if pk is not None and deps.standby_runtime is not None:
         raw = deps.standby_runtime.claim(pk, accel, session_key=_session_key(req.key), policy_digest=pol_digest)
         if (claimed := _extract_claimed(raw, home_dir)) is not None:
-            transport, target_home, preexisting_dbs, snapshot_failed = claimed
+            transport, target_home, preexisting_dbs, snapshot_failed, claimed_slot_id = claimed
             if target_home != home_dir:
                 _safe_remove_home(deps.home_store, home_dir)
             return (
@@ -184,6 +194,7 @@ def _claim_or_spawn(
                 target_home,
                 SlotReasoningState(home_dir=target_home, preexisting_dbs=preexisting_dbs, snapshot_failed=snapshot_failed),
                 True,
+                claimed_slot_id,
             )
     state = SlotReasoningState(home_dir=home_dir)
     env = deps.driver.build_env({**deps.base_env, **(req.ctx.fwd_env or {}), **xdg_env(home_dir)})
@@ -192,7 +203,7 @@ def _claim_or_spawn(
     if deps.on_prewrite_ms is not None:
         deps.on_prewrite_ms(max(0.0, (deps.clock() - t_pre) * 1000.0))
     transport = (deps.transport_factory or SubprocessWorkerTransport)(argv, env, req.ctx.cwd or None)
-    return transport, home_dir, state, False
+    return transport, home_dir, state, False, None
 
 def create_agy_slot(deps: SlotFactoryDeps, req: SlotCreateRequest) -> SlotCreateOutcome | None:
     """Создаёт холодный либо захватывает тёплый слот AGY с гарантированной очисткой при сбое."""
@@ -230,11 +241,11 @@ def create_agy_slot(deps: SlotFactoryDeps, req: SlotCreateRequest) -> SlotCreate
                 logging.getLogger(__name__).warning("AGY standby spec registration failed", exc_info=True)
     t_spawn = deps.clock()
     try:
-        transport, target_home, state, hit = _claim_or_spawn(deps, req, home_dir, argv, pk, accel, pol_digest)
+        transport, target_home, state, hit, claimed_slot_id = _claim_or_spawn(deps, req, home_dir, argv, pk, accel, pol_digest)
     except (OSError, RuntimeError) as exc:
         _fail_cleanup(deps, home_dir, res_id, reap_pending=isinstance(exc, RuntimeError))
         return None
     if not hit and use_standby and deps.standby_runtime is not None and pk is not None:
         _submit_demand_safe(deps.standby_runtime, pk, accel, pol_digest)
     now = deps.clock()
-    return SlotCreateOutcome(target_home, transport, state, spawn_timeout_s, req.ctx.cwd, fwd_digest, now, hit, res_id, prep_ms, max(0.0, (now - t_spawn) * 1000.0), pol_digest)
+    return SlotCreateOutcome(target_home, transport, state, spawn_timeout_s, req.ctx.cwd, fwd_digest, now, hit, res_id, prep_ms, max(0.0, (now - t_spawn) * 1000.0), pol_digest, claimed_slot_id=claimed_slot_id)

@@ -17,6 +17,7 @@ from adapters.agy_state import AgyAdapterState, NamespaceLockError
 from adapters.stdio_drivers.agy_pool_eligibility import ModelAllowedFn, bind_log_model_checker
 from adapters.stdio_drivers.agy_stream_driver import PoolDeps, ResidentAgyPool
 from core.agy_flag_config import read_agy_flag_bool
+from core.agy_native_tools_slip_policy import audit_turn_native_slip
 from core.agy_resident_home import ResidentHomeStore, load_pool_policy
 from core.agy_resume_policy import agy_resume_enabled
 from core.adapter_hooks import (
@@ -186,12 +187,17 @@ class AgyBackendAdapter(BackendAdapter):
     def execute_turn(self, ctx: TurnContext, sse_writer: StreamSink | None) -> TurnResult:
         """Синхронизирует kill-switch под lock; при ON пробует resident-пул, иначе legacy."""
         pool = self._sync_pool_flag()
+        result: TurnResult | None = None
         if pool is not None:
             with bind_log_model_checker(self._pool_model_checker()):
                 result = pool.execute_if_eligible(ctx, sse_writer)
-            if result is not None:
-                return result
-        return self._runtime.execute_turn(ctx, sse_writer)
+        if result is None:
+            result = self._runtime.execute_turn(ctx, sse_writer)
+        audit_enabled = ctx.emulate_tools and read_agy_flag_bool(
+            "BRIDGE_V1_NATIVE_EVENT_AUDIT_ENABLED", default=False, env=self._env)
+        if audit_enabled and (slip_err := audit_turn_native_slip(ctx, result)):
+            return TurnResult(state="error", rc=1, err=slip_err, error_kind="native_slip")
+        return result
 
     @override
     def close_session(self, sid: str) -> None:

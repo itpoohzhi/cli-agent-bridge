@@ -2,19 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES
-from core.tool_schema_balanced import (
-    compact_tool_schemas,
-    verify_structural_equivalence,
-)
 
 __all__ = [
     "FrameAdmissionResult",
     "admit_resident_frame",
-    "admit_or_compact_tools",
 ]
 
 
@@ -73,34 +67,4 @@ def admit_resident_frame(
         handoff_count=0 if already_handed_off else 1,
         fallback_category="frame_oversize",
         chunking_enabled=False,
-    )
-
-
-def admit_or_compact_tools(
-    tools: Sequence[object],
-    *,
-    compact_mode: str = "off",
-    encode_fn: Callable[[Sequence[object]], bytes],
-    threshold_bytes: int = HARD_FRAME_CLAMP_BYTES,
-    frame_admission_enabled: bool = False,
-    already_handed_off: bool = False,
-) -> FrameAdmissionResult:
-    """Выбирает проверенные схемы, кодирует их и проверяет размер кадра.
-
-    При несовпадении структуры кодируются исходные инструменты.
-    Проверка размера выполняется после единственного вызова кодировщика.
-    """
-    effective_tools: Sequence[object] = tools
-    if compact_mode == "balanced":
-        compacted, _ = compact_tool_schemas(tools, mode=compact_mode)
-        # Изменённые схемы допускаются только после полной проверки.
-        if verify_structural_equivalence(tools, compacted):
-            effective_tools = compacted
-
-    encoded = encode_fn(effective_tools)
-    return admit_resident_frame(
-        encoded,
-        threshold_bytes=threshold_bytes,
-        enabled=frame_admission_enabled,
-        already_handed_off=already_handed_off,
     )

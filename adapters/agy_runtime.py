@@ -24,18 +24,19 @@ from adapters.agy_config import AgyConfigResolver, AgyConfigSnapshot
 from adapters.agy_image_names import staged_image_name as _staged_image_name
 from adapters.agy_live_bridge import format_cold_live_invalidated_err, get_default_flag_store
 from adapters.agy_reasoning_runner import RunnerConfig, evaluate_sqlite_reasoning_policy
-from adapters.agy_turn_delivery import (
-    _Delivery, _eligible_dir, _read_anchor as _read_anchor, TurnRunner as AgyReasoningRunner, turn_resources,
-)
+from adapters.agy_turn_delivery import (_Delivery, _eligible_dir, _read_anchor as _read_anchor,
+    TurnRunner as AgyReasoningRunner, turn_resources)
 from adapters.agy_state import AgyAdapterState
 from adapters.agy_turn_resume import AgyLaunch, AgyTurnResume, ResumeAttempt, ResumeRequest
 from adapters.agy_turn_stream import AgyTurnStream as _TurnStream
 from adapters.stdio_drivers.agy_driver import AgyStreamJsonDriver
+from adapters.stdio_drivers.agy_launch_contract import verify_cold_launch_argv
 from core.agy_clean_home import apply_agy_zero_canon_argv, prepare_agy_turn_isolation
 from core.agy_egress_env import apply_agy_egress_env
 from core.agy_flag_config import load_agy_turn_policy
 from core.agy_turn_policy import AgyTurnPolicy as AgyLiveTurnPolicy
 from core.attachment_contract import settings_from_mapping
+from core.bridge_v1_flags import load_bridge_v1_flags
 from core.backend_adapter import BackendProtocolError, BackendUnavailable, StreamSink, TurnContext, TurnResult
 from core.document_materializer import materialize_documents_to_dir
 from core.context_overflow_wire import build_context_overflow_request_error
@@ -84,13 +85,8 @@ class AgyRuntime:
         )
         self._boot = time.time(), self._clock()
 
-    @property
-    def state(self) -> AgyAdapterState:
-        return self._state
-
-    @property
-    def config_resolver(self) -> AgyConfigResolver:
-        return self._config_resolver
+    state = property(lambda self: self._state)  # AgyAdapterState
+    config_resolver = property(lambda self: self._config_resolver)  # AgyConfigResolver
 
     def effective_policy(self, snap: AgyConfigSnapshot | None = None) -> AgyTurnPolicy:
         """Соединяет независимые домены AGY и P12 в одном снимке."""
@@ -113,11 +109,14 @@ class AgyRuntime:
         """Санитизирует окружение после наложения всех дополнений."""
         return self._config_resolver.scrubbed_child_env({**base_env, **(extra_env or {})})
 
-    def build_command(self, ctx: TurnContext, snap: AgyConfigSnapshot) -> list[str]:
-        """Делегирует транспортные флаги каноническому драйверу."""
-        options = dict(model=ctx.target_model or ctx.model, effort=ctx.effort,
-                       conversation=ctx.conversation_id, print_timeout_s=snap.timeout_s)
-        return AgyStreamJsonDriver(snap.resident).build_argv([self.launcher_path], options)
+    def build_command(self, ctx: TurnContext, snap: AgyConfigSnapshot) -> list[str]:  # флаги строит драйвер
+        argv = AgyStreamJsonDriver(snap.resident).build_argv([self.launcher_path], dict(effort=ctx.effort,
+            model=ctx.target_model or ctx.model, conversation=ctx.conversation_id, print_timeout_s=snap.timeout_s))
+        f, zc = load_bridge_v1_flags(snap.dynamic_config_path), bool(getattr(snap, "zero_canon_enabled", False))
+        if f.isolation_boundary_enabled and (mode := f.isolation_mode) != "off" and not (d := verify_cold_launch_argv(
+                argv, emulate_tools=ctx.emulate_tools, has_images=bool(ctx.images), zero_canon=zc, mode=mode)).allowed:
+            raise BackendProtocolError(d.reason)
+        return argv
 
     def stage_workspace_images(self, ctx: TurnContext, turn_id: str) -> Path | None:
         """Готовит изображения согласно текущему снимку для отдельного вызова."""

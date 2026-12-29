@@ -32,7 +32,10 @@ from core.agy_resident_home import PoolPolicy, ResidentAffinityKey, ResidentHome
 from core.agy_turn_policy import AgyTurnPolicy
 from core.backend_adapter import StreamSink, TurnContext, TurnResult
 from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES
+from core.stdio_resident.resident_reason_chain import classify_release_retire_reason
 from core.turn_phase_span import TurnPhaseSpan, phase_timer
+
+_LOG = logging.getLogger(__name__)
 __all__ = ("EligibilityDecision", "NdjsonLineBuffer", "PoolDeps", "ResidentAgyPool", "SubprocessWorkerTransport", "WorkerTransport", "classify_eligibility")
 _LOG = logging.getLogger(__name__)
 _print_timeout_budget_s = print_timeout_budget_s
@@ -85,6 +88,8 @@ class _Slot:
     reap_released: bool = False
     emit_lock: threading.Lock = field(default_factory=threading.Lock)
     admission_reservation_id: str | None = None
+    standby_hit: bool = False
+    standby_slot_id: str | None = None
 
 class ResidentAgyPool(PoolLifecycle[_Slot]):
     """Lazy резидентный пул с резервом до завершения PGID и всех SQLite-ридеров."""
@@ -112,13 +117,17 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
     def _finish_teardown(self, slot: _Slot) -> bool:
         def on_complete(done: bool) -> None:
             release_id: str | None = None
+            standby_id: str | None = None
             with self._lock:
                 if done and not slot.reap_released:
                     slot.reap_released, self._reaping_count = True, self._reaping_count - 1
                     release_id = slot.admission_reservation_id
+                    standby_id, slot.standby_slot_id = slot.standby_slot_id, None
                     self._reap_cond.notify_all()
             if release_id:
                 self._admission.release(release_id)
+            if standby_id and self._standby_runtime is not None:
+                self._standby_runtime.release_claimed(standby_id, success=not slot.retired)
         try:
             target = ReapTarget(slot.transport.pgid, slot.home_dir, slot.emit_lock, slot.transport.terminate_group, readers=(), home_store=self._home_store, reap_timeout_s=self._policy.reap_timeout_s, on_complete=on_complete, readers_fn=lambda: tuple(slot.reasoning_state.active_readers))
             proof = reap_slot(target, ownership_ok=slot.teardown_started and not slot.reap_released)
@@ -142,7 +151,7 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
         with self._lock:
             epoch = self._epoch_seq = self._epoch_seq + 1
         st = transition_slot(transition_slot(SlotState.STARTING, SlotEvent.READY, epoch, epoch)[0], SlotEvent.ACQUIRE, epoch, epoch)[0]
-        return _Slot(key, gen, epoch, st, out.transport, out.home_dir, out.reasoning_state, out.created_at, out.created_at, out.spawn_timeout_s, out.spawn_cwd, out.spawn_env_digest, spawn_policy_digest=out.policy_digest, spawn_shape_fp=fingerprint, admission_reservation_id=out.admission_reservation_id)
+        return _Slot(key, gen, epoch, st, out.transport, out.home_dir, out.reasoning_state, out.created_at, out.created_at, out.spawn_timeout_s, out.spawn_cwd, out.spawn_env_digest, spawn_policy_digest=out.policy_digest, spawn_shape_fp=fingerprint, admission_reservation_id=out.admission_reservation_id, standby_hit=out.standby_hit, standby_slot_id=getattr(out, "claimed_slot_id", None))
     def _admit_new(self, key: ResidentAffinityKey, ctx: TurnContext, next_gen: int, fingerprint: str, required_s: int, *, turn_policy: AgyTurnPolicy | None = None, span: TurnPhaseSpan | None = None) -> _Slot | None:
         slot_key = key.canonical_key()
         def _create() -> _Slot | None:
@@ -183,6 +192,8 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
         cold = cold_frame(ctx, self._driver, policy, admission_enabled=turn.turn_policy.accel.frame_admission_enabled)
         plan = maybe_plan_cold_chunking(ctx, self._driver, policy, turn.turn_policy) if retry is None and cold.reason == "frame_oversize" else None
         if not cold.frame and plan is None:
+            if cold.reason == "frame_oversize" and retry is not None and retry.reason == "prompt_rewritten":
+                _LOG.info("resident_frame_reason_chain primary=%s secondary=%s", cold.reason, [retry.reason])
             return None, "fallback", retry if retry is not None and retry.reason == "delta_frame_oversize" else cold, None, None
         slot = self._admit_new(key, ctx, next_gen, fingerprint, required_s, turn_policy=turn.turn_policy, span=span)
         if slot is None:
@@ -215,7 +226,7 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
         try:
             if span is not None:
                 ctx = wrap_ttft_activity(ctx, span, self._deps.clock)
-            stream = PoolTurnStream(ctx, turn.writer, slot.emit_lock, owns_slot, turn_policy=turn.turn_policy)
+            stream = PoolTurnStream(ctx, turn.writer, slot.emit_lock, owns_slot, turn_policy=turn.turn_policy, standby_hit=slot.standby_hit)
             lane = self._attach_lane(stream, slot, epoch, warm_floor) if lane_enabled else None
             if lane is not None and warm_floor is not None:
                 with slot.emit_lock:
@@ -237,6 +248,12 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
             self._retire(slot)
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
+            if any(c.__name__ == "LiveParserError" for c in type(exc).__mro__):
+                kind, err = getattr(exc, "error_kind", ""), str(exc)[:500] or "live_parser_error"
+                log_pool_retire("turn_not_clean", "execute")
+                _LOG.info("resident_live_parser_error error_kind=%s", kind)
+                fallback = TurnResult(state="live_invalidated", rc=1, err=err, error_kind=kind)
+                return stream.fail(err, error_kind=kind) if stream is not None else fallback
             log_pool_retire("exception", "execute")
             return stream.fail(str(exc) or type(exc).__name__) if stream is not None else TurnResult(state="error", rc=1, err=str(exc) or type(exc).__name__)
         owned, should_retire = self._release(slot, epoch, fingerprint, checkpoint)
@@ -245,6 +262,8 @@ class ResidentAgyPool(PoolLifecycle[_Slot]):
         if should_retire:
             log_pool_retire("release_retire", "release")
             self._finish_teardown(slot)
+            rc_chain = classify_release_retire_reason(has_checkpoint=checkpoint is not None, text=result.text, reasoning=result.reasoning, tool_calls_count=len(result.tool_calls or ()))
+            _LOG.info("resident_retire_reason primary=%s secondary=%s", rc_chain.primary, list(rc_chain.secondary))
         return result
     def execute_if_eligible(self, ctx: TurnContext, sse_writer: StreamSink | None) -> TurnResult | None:
         turn_policy, effective_policy, valid = self._load_turn_policy(), self._policy, True
