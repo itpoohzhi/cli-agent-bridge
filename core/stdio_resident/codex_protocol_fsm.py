@@ -298,7 +298,7 @@ def _on_activity(s: ProtocolState, method: str, p: JsonMap) -> TransitionResult:
             progress["agent_message_phase"] = phase
         if p.get("turnId") == s.turn_id and (summary := _correlated_summary_text(p)) and (not item_id or item_id not in s.streamed_summary_items):
             effects.append(ProtocolEffect(EffectKind.EMIT_DELTA, {"channel": "reasoning", "delta": summary, "item_id": item_id, "thread_id": s.thread_id, "turn_id": s.turn_id}))
-        if p.get("turnId") == s.turn_id and not s.saw_content_delta and (msg_text := ccp.extract_completed_agent_message_text(method, p)):
+        if s.turn_id is not None and p.get("turnId") == s.turn_id and not s.saw_content_delta and (msg_text := ccp.extract_completed_agent_message_text(method, p)):
             effects.append(ProtocolEffect(EffectKind.EMIT_DELTA, {"channel": "content", "delta": msg_text, "item_id": item_id, "thread_id": s.thread_id, "turn_id": s.turn_id}))
             s = replace(s, saw_content_delta=True)
     if sg.is_pass_boundary_event(method, saw_delta_in_turn=s.saw_content_delta, suppress_tools=s.suppress_tools, params=p):

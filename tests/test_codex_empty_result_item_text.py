@@ -126,6 +126,60 @@ def test_item_completed_ignores_wrong_turn_id() -> None:
     assert nxt.saw_content_delta is False
 
 
+@pytest.mark.parametrize(
+    ("state_turn_id", "include_turn_id"),
+    [
+        (None, True),
+        (None, False),
+        (_TURN, True),
+        (_TURN, False),
+    ],
+)
+def test_item_completed_with_none_or_missing_turn_id_emits_zero_content(
+    state_turn_id: str | None,
+    include_turn_id: bool,
+) -> None:
+    state = ProtocolState(
+        phase=ProtocolPhase.TURN_ACTIVE,
+        thread_id=_THREAD,
+        turn_id=state_turn_id,
+        suppress_tools=True,
+    )
+    params: dict[str, object] = {
+        "threadId": _THREAD,
+        "item": {"id": "msg-none", "type": "agentMessage", "phase": "final_answer", "text": "LEAK"},
+    }
+    if include_turn_id:
+        params["turnId"] = None
+    frame = {"jsonrpc": "2.0", "method": "item/completed", "params": params}
+    nxt, effects = fsm.transition(state, fsm.ProtocolEvent(EventKind.SERVER_FRAME, frame))
+    assert not any(e.kind is EffectKind.EMIT_DELTA for e in effects)
+    assert nxt.saw_content_delta is False
+    if state_turn_id is None:
+        assert effects == ()
+
+
+def test_item_completed_recovers_text_in_default_off_mode_without_tool_suppression(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(COMMENTARY_POLICY_ENV, raising=False)
+    driver = _active_driver(suppress_tools=False)
+    assert driver.protocol_state.suppress_tools is False
+    assert driver.protocol_state.track_commentary is False
+    assert driver.protocol_state.saw_content_delta is False
+
+    chunk = _decode(
+        driver,
+        "item/completed",
+        turnId=_TURN,
+        item={"id": "msg-1", "type": "agentMessage", "phase": "final_answer", "text": "DONE_OFF_MODE"},
+    )
+    assert chunk is not None
+    assert chunk.text == "DONE_OFF_MODE"
+    assert chunk.progress is True
+    assert driver.protocol_state.saw_content_delta is True
+
+
 def test_multipass_commentary_then_final_answer_without_deltas_recovers_both(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -175,7 +229,6 @@ def test_multipass_commentary_then_final_answer_without_deltas_recovers_both(
     ],
 )
 def test_commentary_policy_decision_info_log_sanitizes_and_wires_to_sink(
-    monkeypatch: pytest.MonkeyPatch,
     raw_phase: str | None,
     expected_phase: str,
 ) -> None:
@@ -183,11 +236,14 @@ def test_commentary_policy_decision_info_log_sanitizes_and_wires_to_sink(
     assert logger_name in RESIDENT_INFO_LOGGERS
 
     sink_lines: list[str] = []
-    target_logger = logging.getLogger(logger_name)
-    old_level = target_logger.level
-    monkeypatch.setattr(target_logger, "handlers", [])
-    monkeypatch.setattr(target_logger, "propagate", True)
+    saved_loggers: list[tuple[logging.Logger, int, list[logging.Handler], bool]] = [
+        (lg, lg.level, list(lg.handlers), lg.propagate)
+        for lg in (logging.getLogger(name) for name in RESIDENT_INFO_LOGGERS)
+    ]
     try:
+        for lg, _, _, _ in saved_loggers:
+            lg.handlers = []
+            lg.propagate = True
         configure_resident_info_loggers(sink_lines.append)
         tracker = CommentaryTurnTracker(
             evaluator=lambda **kw: evaluate_commentary_turn_end(mode="enforce", **kw),
@@ -217,9 +273,14 @@ def test_commentary_policy_decision_info_log_sanitizes_and_wires_to_sink(
             native_tool=False,
         )
     finally:
-        target_logger.setLevel(old_level)
-        for handler in list(target_logger.handlers):
-            handler.close()
+        for lg, old_level, old_handlers, old_propagate in saved_loggers:
+            for handler in list(lg.handlers):
+                if handler not in old_handlers:
+                    lg.removeHandler(handler)
+                    handler.close()
+            lg.handlers = list(old_handlers)
+            lg.setLevel(old_level)
+            lg.propagate = old_propagate
 
     assert len(sink_lines) == 1
     line = sink_lines[0]
