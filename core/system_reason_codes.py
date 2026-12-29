@@ -138,6 +138,9 @@ _MISC_SYSTEM_CODES: Final[frozenset[str]] = frozenset(
         "resident_precommit_refusal",
         "agy_resident_pool_decision",
         "agy_resident_pool_retire",
+        "resident_turn_timing",
+        "turn_phase_span_start",
+        "turn_phase_span_finish",
     )
 )
 
