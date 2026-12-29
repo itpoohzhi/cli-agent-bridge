@@ -15,6 +15,7 @@ manifest_version: 1
 provider_id: openkodo
 kind: passthrough
 enabled: true
+bridge_only: true
 required: false
 priority: 20
 routing: {weight: 0}

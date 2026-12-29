@@ -236,7 +236,7 @@ def _backend_fingerprint(manifest: ManifestLike) -> dict[str, Any]:
 def backend_capabilities(manifest: ManifestLike) -> dict[str, bool]:
     """В каталог попадают только явно разрешённые возможности."""
     return {
-        key: True for key in ("trusted_tool_sanitizer", "supports_staged_documents")
+        key: True for key in ("trusted_tool_sanitizer", "supports_staged_documents", "bridge_only")
         if getattr(manifest, key, False) is True
     }
 
