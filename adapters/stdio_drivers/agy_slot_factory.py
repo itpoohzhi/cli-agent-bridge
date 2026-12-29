@@ -202,13 +202,7 @@ def create_agy_slot(deps: SlotFactoryDeps, req: SlotCreateRequest) -> SlotCreate
     fwd_digest = env_digest(req.ctx.fwd_env)
     use_standby = _accel_flag(accel, "demand_standby_enabled") and deps.standby_runtime is not None
     pk = build_agy_profile_key(model=req.key.model, effort=req.key.effort, owner_hash=req.key.owner_hash, cwd=req.ctx.cwd, home_dir=str(deps.source_home), isolation_mode="emulate_no_attachments" if (emulate_iso and req.ctx.emulate_tools and not has_att) else "off", has_attachments=has_att, env_digest=fwd_digest, argv_digest=_argv_digest(argv), policy_digest=pol_digest, review_profile=req.key.profile_tag) if use_standby else None
-    t_spawn = deps.clock()
-    try:
-        transport, target_home, state, hit = _claim_or_spawn(deps, req, home_dir, argv, pk, accel, pol_digest)
-    except (OSError, RuntimeError) as exc:
-        _fail_cleanup(deps, home_dir, res_id, reap_pending=isinstance(exc, RuntimeError))
-        return None
-    if not hit and use_standby and deps.standby_runtime is not None and pk is not None:
+    if use_standby and deps.standby_runtime is not None and pk is not None:
         if callable(reg := getattr(deps.standby_runtime, "register_spec", None)):
             try:
                 reg(pk, key=req.key, argv=argv, env_base=deps.base_env, fwd_env=req.ctx.fwd_env or {}, cwd=req.ctx.cwd, gen=req.gen)
@@ -216,6 +210,13 @@ def create_agy_slot(deps: SlotFactoryDeps, req: SlotCreateRequest) -> SlotCreate
                 import logging
 
                 logging.getLogger(__name__).warning("AGY standby spec registration failed", exc_info=True)
+    t_spawn = deps.clock()
+    try:
+        transport, target_home, state, hit = _claim_or_spawn(deps, req, home_dir, argv, pk, accel, pol_digest)
+    except (OSError, RuntimeError) as exc:
+        _fail_cleanup(deps, home_dir, res_id, reap_pending=isinstance(exc, RuntimeError))
+        return None
+    if not hit and use_standby and deps.standby_runtime is not None and pk is not None:
         _submit_demand_safe(deps.standby_runtime, pk, accel, pol_digest)
     now = deps.clock()
     return SlotCreateOutcome(target_home, transport, state, spawn_timeout_s, req.ctx.cwd, fwd_digest, now, hit, res_id, prep_ms, max(0.0, (now - t_spawn) * 1000.0), pol_digest)

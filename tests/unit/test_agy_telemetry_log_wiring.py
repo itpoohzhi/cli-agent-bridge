@@ -21,8 +21,10 @@ from core.telemetry_log_wiring import RESIDENT_INFO_LOGGERS, configure_resident_
 EXPECTED_LOGGERS = {
     "adapters.agy_turn_resume",
     "adapters.stdio_drivers.agy_pool_eligibility",
+    "adapters.stdio_drivers.agy_pool_session",
     "adapters.stdio_drivers.agy_stream_driver",
     "adapters.agy_live_bridge",
+    "core.turn_phase_span",
 }
 
 
