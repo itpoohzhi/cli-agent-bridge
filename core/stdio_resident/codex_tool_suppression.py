@@ -7,6 +7,7 @@ from types import MappingProxyType
 from typing import Any, Final, cast
 
 from core.codex_zero_canon_slim import resolve_disabled_features
+from core.stdio_resident.codex_commentary_policy import resolve_developer_instructions
 from core.stdio_resident.sampling_guard import SecurityPostureViolation, validate_suppressed_posture
 from core.stdio_resident.tool_turn_outcome import use_legacy_suppression_policy
 from core.stdio_resident.types import SLOT_PROFILE_TOOLS_SUPPRESSED
@@ -56,6 +57,10 @@ _POSTURE_FLAGS: Final = frozenset({
     "--approval-policy", "--ask-for-approval", "--sandbox", "--full-auto",
     "--dangerously-bypass-approvals-and-sandbox", "--yolo",
 })
+
+
+def resolve_suppression_developer_instructions(env: Mapping[str, str] | None = None) -> str:
+    return resolve_developer_instructions(SUPPRESSION_DEVELOPER_INSTRUCTIONS, env)
 
 
 def disabled_suppression_features(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
