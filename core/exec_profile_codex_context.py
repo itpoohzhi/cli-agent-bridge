@@ -13,7 +13,11 @@ from typing import Any, cast
 from core.codex_zero_canon_slim import enrich_zero_canon_thread_params
 from core.exec_profile_codex_wire import is_server_exec_plan
 from core.exec_profile_types import ExecPlan
-from core.stdio_resident.codex_commentary_policy import read_commentary_mode, select_commentary_tracker
+from core.stdio_resident.codex_commentary_policy import (
+    COMMENTARY_NO_STOP_DIRECTIVE,
+    read_commentary_mode,
+    select_commentary_tracker,
+)
 from core.stdio_resident.codex_fast_flag_store import read_live_fast_flag
 from core.stdio_resident.codex_protocol_fsm import EffectKind, EventKind, ProtocolEvent, ProtocolPhase, ProtocolState
 from core.stdio_resident.codex_reasoning_summary import enrich_reasoning_summary_params
@@ -125,9 +129,16 @@ def prepare_codex_v2_turn(
         # Новый thread/start не отменяет запреты из стартового argv процесса.
         if suppressed and not desired_suppress:
             return False
-        desired_enforce = bool(desired_suppress and read_commentary_mode() == "enforce")
+        allow_inst = bool(desired_suppress and not zc and not is_server_exec_plan(ctx.get("exec_plan")))
+        override_inst = ctx.get("developer_instructions")
+        override_without_directive = (
+            isinstance(override_inst, str) and bool(override_inst)
+            and COMMENTARY_NO_STOP_DIRECTIVE not in override_inst
+        )
+        desired_enforce = bool(allow_inst and read_commentary_mode() == "enforce")
         prompt_drifted = bool(
             suppressed and desired_suppress
+            and not override_without_directive
             and getattr(state, "developer_instructions_enforce", False) != desired_enforce
         )
         if suppressed == desired_suppress and not ctx.get("new_thread") and not prompt_drifted:

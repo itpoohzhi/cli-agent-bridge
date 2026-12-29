@@ -317,7 +317,7 @@ def stream_driver_turn(driver: Any, handle: Any, envelope: Any, ctx: dict[str, A
         on_dispatched()
         def _open_stream(tctx: dict[str, Any]) -> Iterator[DecodedChunk]:
             return _stream_with_mcp(driver, handle, tctx, (dl_or_idle, PollSliceOptions(keepalive=keepalive, last_ka_ref=last_ka_ref)), srv) if srv is not None else _stream_plain(driver, handle, tctx, dl_or_idle, keepalive=keepalive, last_ka_ref=last_ka_ref)
-        stream = stream_with_commentary_continuation(driver, handle, prompt_text, turn_ctx, _open_stream, on_dispatched, write_turn_input) if (read_commentary_mode() == "enforce" and callable(getattr(driver, "encode_turn", None))) else _open_stream(turn_ctx)
+        stream = stream_with_commentary_continuation(driver, handle, prompt_text, turn_ctx, _open_stream, on_dispatched, write_turn_input) if (read_commentary_mode() == "enforce" and _driver_protocol(driver) == "codex-app-server-v2" and callable(getattr(driver, "encode_turn", None))) else _open_stream(turn_ctx)
         yield from _reconciled_chunks(reconciler, stream)
 def cancel_driver_turn(driver: Any, handle: Any, turn_context: Mapping[str, object] | None) -> None:
     _write_cancel_payload(driver, handle, turn_context if turn_context else {})

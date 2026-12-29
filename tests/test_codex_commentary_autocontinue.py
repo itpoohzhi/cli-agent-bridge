@@ -14,7 +14,9 @@ from typing import Any
 import pytest
 
 from core.exec_profile_codex_context import prepare_codex_v2_turn
-from core.request_retry_resident import EmptyResultDiag, check_empty_terminal
+from core.exec_profile_types import ExecPlan
+from core.request_retry_resident import EmptyResultDiag, EmptyResultDiagAccumulator, check_empty_terminal
+import core.stdio_resident.runtime_wire as runtime_wire
 from core.stdio_resident.codex_commentary_continue import (
     COMMENTARY_CONTINUE_PROMPT,
     should_dispatch_commentary_continuation,
@@ -430,3 +432,291 @@ def test_empty_result_diag_warning_and_resident_runtime_population(
 def test_codex_commentary_continue_loc_budget() -> None:
     mod = Path(__file__).resolve().parents[1] / "core" / "stdio_resident" / "codex_commentary_continue.py"
     assert len(mod.read_text(encoding="utf-8").splitlines()) <= 120
+
+
+def _continue_once_chunk(*, is_tool_stop: bool = False) -> DecodedChunk:
+    return DecodedChunk(
+        is_terminal=True,
+        is_tool_stop=is_tool_stop,
+        raw={"_bridge_provenance": {"commentary_decision": {"action": "continue_once", "should_continue": True}}},
+    )
+
+
+def test_prepare_codex_v2_turn_server_exec_and_override_no_prompt_drift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(COMMENTARY_POLICY_ENV, "enforce")
+    driver = CodexAppServerV2Driver()
+    handle = _ScriptedCodexHandle([])
+    assert driver.run_handshake(handle, timeout_s=1.0)
+
+    # 1. Explicit developer_instructions override without directive does not trigger refresh loop
+    assert prepare_codex_v2_turn(driver, handle, {"suppress_builtin_tools": True}, 1.0)
+    assert driver.protocol_state.thread_id == "thread-1"
+    assert driver.protocol_state.developer_instructions_enforce is True
+    assert prepare_codex_v2_turn(
+        driver, handle,
+        {"suppress_builtin_tools": True, "developer_instructions": "custom override without directive"},
+        1.0,
+    )
+    assert driver.protocol_state.thread_id == "thread-1"
+    assert len([f for f in handle.written_frames if f.get("method") == "thread/start"]) == 1
+
+    # 2. Server ExecPlan + suppress_builtin_tools=True + mode=enforce omits developerInstructions
+    # and keeps developer_instructions_enforce=False (note: line 122 intentionally creates a fresh
+    # thread per server-exec turn per ad7bbfde isolation contract).
+    server_plan = ExecPlan(
+        requested_profile="ro",
+        effective_profile="ro",
+        execution_mode="server",
+        canonical_cwd="/private/work",
+        capabilities=None,
+        authorization_scope="scope",
+        grant_id="grant",
+        config_generation=1,
+        requires_cwd_lock=False,
+    )
+    assert prepare_codex_v2_turn(
+        driver, handle, {"exec_plan": server_plan, "suppress_builtin_tools": True}, 1.0
+    )
+    assert driver.protocol_state.suppress_tools is False
+    assert driver.protocol_state.developer_instructions_enforce is False
+    server_starts = [f for f in handle.written_frames if f.get("method") == "thread/start"]
+    assert "developerInstructions" not in server_starts[-1]["params"]
+
+
+def test_final_gate_mode_flip_and_cancel_suppress_continuation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for scenario in ("mode_flip_off", "mode_flip_shadow", "cancel_on_close", "cancel_non_terminal"):
+        monkeypatch.setenv(COMMENTARY_POLICY_ENV, "enforce")
+        cancel_ev = threading.Event()
+        encodes: list[tuple[str, dict[str, Any]]] = []
+        writes: list[bytes] = []
+        pending = _continue_once_chunk()
+
+        class _SpyEncoder:
+            def encode_turn(self, prompt: str, turn_context: dict[str, Any] | None = None) -> bytes:
+                encodes.append((prompt, dict(turn_context or {})))
+                return b"{}"
+
+        def _make_factory(sc: str, ev: threading.Event) -> Callable[[dict[str, Any]], Iterator[DecodedChunk]]:
+            def _factory(_ctx: dict[str, Any]) -> Iterator[DecodedChunk]:
+                try:
+                    if sc == "cancel_non_terminal":
+                        yield DecodedChunk(text="progress")
+                        ev.set()
+                    yield pending
+                finally:
+                    if sc == "mode_flip_off":
+                        monkeypatch.setenv(COMMENTARY_POLICY_ENV, "off")
+                    elif sc == "mode_flip_shadow":
+                        monkeypatch.setenv(COMMENTARY_POLICY_ENV, "shadow")
+                    elif sc == "cancel_on_close":
+                        ev.set()
+            return _factory
+
+        out = list(stream_with_commentary_continuation(
+            _SpyEncoder(), object(), "p", {"cancel_event": cancel_ev},
+            _make_factory(scenario, cancel_ev), lambda: None,
+            lambda _h, payload, _c: writes.append(payload),
+        ))
+        assert not encodes, f"{scenario}: unexpected encode_turn"
+        assert not writes, f"{scenario}: unexpected write_fn"
+        assert out[-1] is pending and out[-1].is_terminal is True
+
+
+def test_continuation_ctx_strips_images(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(COMMENTARY_POLICY_ENV, "enforce")
+    seen_ctxs: list[dict[str, Any]] = []
+    sent_turns = 0
+
+    class _SpyEncoder:
+        def encode_turn(self, prompt: str, turn_context: dict[str, Any] | None = None) -> bytes:
+            assert prompt == COMMENTARY_CONTINUE_PROMPT
+            seen_ctxs.append(dict(turn_context or {}))
+            return b"{}"
+
+    def _factory(_ctx: dict[str, Any]) -> Iterator[DecodedChunk]:
+        nonlocal sent_turns
+        sent_turns += 1
+        if sent_turns == 1:
+            yield _continue_once_chunk()
+        else:
+            yield DecodedChunk(text=_FINAL_TEXT, is_terminal=True)
+
+    orig_ctx: dict[str, Any] = {
+        "images": [{"url": "data:image/png;base64,AAAA"}],
+        "suppress_builtin_tools": True,
+    }
+    out = list(stream_with_commentary_continuation(
+        _SpyEncoder(), object(), "p", orig_ctx, _factory,
+        lambda: None, lambda _h, _p, _c: None,
+    ))
+    assert len(seen_ctxs) == 1
+    assert "images" not in seen_ctxs[0]
+    assert seen_ctxs[0]["_commentary_continuation"] is True
+    assert "images" in orig_ctx
+    assert out[0].is_terminal is False and out[-1].is_terminal is True
+
+
+def test_non_terminal_error_tool_stop_and_prior_stream_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(COMMENTARY_POLICY_ENV, "enforce")
+
+    # 1. Non-terminal chunk.error suppresses continuation
+    err_encodes: list[str] = []
+    err_writes: list[bytes] = []
+
+    class _SpyEncoder:
+        def __init__(self, sink: list[str], events: list[str] | None = None) -> None:
+            self._sink = sink
+            self._events = events
+
+        def encode_turn(self, prompt: str, turn_context: dict[str, Any] | None = None) -> bytes:
+            _ = turn_context
+            if self._events is not None:
+                self._events.append("encode")
+            self._sink.append(prompt)
+            return b"{}"
+
+    def _err_factory(_ctx: dict[str, Any]) -> Iterator[DecodedChunk]:
+        yield DecodedChunk(error="transient upstream error")
+        yield _continue_once_chunk()
+
+    err_out = list(stream_with_commentary_continuation(
+        _SpyEncoder(err_encodes), object(), "p", {}, _err_factory,
+        lambda: None, lambda _h, payload, _c: err_writes.append(payload),
+    ))
+    assert not err_encodes and not err_writes and err_out[-1].is_terminal is True
+
+    # 2. Terminal is_tool_stop=True suppresses continuation
+    ts_encodes: list[str] = []
+    ts_writes: list[bytes] = []
+    ts_out = list(stream_with_commentary_continuation(
+        _SpyEncoder(ts_encodes), object(), "p", {},
+        lambda _ctx: iter([_continue_once_chunk(is_tool_stop=True)]),
+        lambda: None, lambda _h, payload, _c: ts_writes.append(payload),
+    ))
+    assert not ts_encodes and not ts_writes and ts_out[-1].is_terminal is True
+
+    # 3. Prior stream generator .close() runs before encode_turn and write_fn
+    events: list[str] = []
+    close_encodes: list[str] = []
+    round_idx = 0
+
+    def _close_factory(_ctx: dict[str, Any]) -> Iterator[DecodedChunk]:
+        nonlocal round_idx
+        round_idx += 1
+        try:
+            if round_idx == 1:
+                yield _continue_once_chunk()
+            else:
+                yield DecodedChunk(text="done", is_terminal=True)
+        finally:
+            events.append(f"close-{round_idx}")
+
+    list(stream_with_commentary_continuation(
+        _SpyEncoder(close_encodes, events), object(), "p", {}, _close_factory,
+        lambda: events.append("dispatched"),
+        lambda _h, _p, _c: events.append("write"),
+    ))
+    assert events == ["close-1", "encode", "write", "dispatched", "close-2"]
+
+
+def test_empty_result_diag_sanitizes_model_and_phase_and_raw_fallback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING)
+    diag = EmptyResultDiag(model="bad\r\nmodel!", last_phase="evil\nINJECT")
+    with pytest.raises(ResidentStreamError) as exc_info:
+        check_empty_terminal({"_retry_empty_result_detection_enabled": True}, False, diag=diag)
+    assert exc_info.value.code == "empty_result"
+    assert len(caplog.records) == 1
+    msg = caplog.records[0].getMessage()
+    assert "model=bad__model_" in msg
+    assert "last_phase=unknown" in msg
+    assert "\r" not in msg and "\n" not in msg and "INJECT" not in msg
+
+    # Raw method="item/completed" fallback without _bridge_provenance
+    acc = EmptyResultDiagAccumulator(model="bad\rmodel!")
+    acc.observe(DecodedChunk(raw={
+        "method": "item/completed",
+        "params": {"item": {"type": "agentMessage", "phase": "commentary"}},
+    }))
+    snap = acc.snapshot()
+    assert snap.model == "bad_model_"
+    assert snap.items_seen == 1
+    assert snap.last_phase == "commentary"
+
+    # Unknown phase normalizes to "unknown"; None stays None
+    acc_none = EmptyResultDiagAccumulator(model="gpt-6.1-sol")
+    assert acc_none.snapshot().last_phase is None
+    acc_none.observe(DecodedChunk(raw={"_bridge_provenance": {"agent_message_phase": "bogus\nphase"}}))
+    assert acc_none.snapshot().last_phase == "unknown"
+
+
+def test_runtime_wire_skips_commentary_continuation_for_non_codex_protocol(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(COMMENTARY_POLICY_ENV, "enforce")
+    called = False
+
+    def _fail_if_called(*_a: Any, **_kw: Any) -> Iterator[DecodedChunk]:
+        nonlocal called
+        called = True
+        return iter(())
+
+    monkeypatch.setattr(runtime_wire, "stream_with_commentary_continuation", _fail_if_called)
+
+    class _NonCodexDriver:
+        capabilities = SimpleNamespace(protocol_name="claude-stream-json")
+
+        def run_handshake(self, handle: Any, timeout_s: float = 1.0) -> bool:
+            _ = (handle, timeout_s)
+            return True
+
+        def prepare_turn(self, handle: Any, ctx: dict[str, Any], timeout_s: float = 1.0) -> bool:
+            _ = (handle, ctx, timeout_s)
+            return True
+
+        def encode_turn(self, prompt: str, ctx: dict[str, Any] | None = None) -> bytes:
+            _ = (prompt, ctx)
+            return b'{"type":"user"}\n'
+
+        def decode_line(self, raw_line: str) -> DecodedChunk:
+            _ = raw_line
+            return _continue_once_chunk()
+
+        def is_terminal(self, raw_line: str, decoded: DecodedChunk | None) -> bool:
+            _ = (raw_line, decoded)
+            return True
+
+    class _OneLineHandle:
+        generation = 1
+        written: list[bytes] = []
+
+        def is_alive(self) -> bool:
+            return True
+
+        def write(self, data: bytes) -> None:
+            self.written.append(data)
+
+        def read_line_outcome(self, timeout_s: float = 1.0) -> tuple[str, SimpleNamespace]:
+            _ = timeout_s
+            return "LINE", SimpleNamespace(is_stderr=False, line="{}\n")
+
+    dispatched = 0
+
+    def _on_dispatched() -> None:
+        nonlocal dispatched
+        dispatched += 1
+
+    chunks = list(stream_driver_turn(
+        _NonCodexDriver(), _OneLineHandle(), SimpleNamespace(tools=[]),
+        {"prompt": "hi", "timeouts": (1.0, 1.0)}, _on_dispatched,
+    ))
+    assert called is False
+    assert dispatched == 1
+    assert len(chunks) == 1 and chunks[0].is_terminal is True
