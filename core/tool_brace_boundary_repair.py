@@ -89,6 +89,8 @@ def _valid(
         return False
     if 'id' in payload and (not isinstance(call_id, str) or not call_id):
         return False
+    if allowed is not None and 'id' in payload and 'id' in allowed:
+        return False
     if not isinstance(args, dict):
         return False
     if ('name' in args and args['name'] != name) or ('id' in args and args['id'] != call_id):

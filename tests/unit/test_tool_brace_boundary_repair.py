@@ -242,3 +242,15 @@ def test_fractured_call_with_arguments_and_sibling_param_still_reconstructs() ->
         "name": "wrapper",
         "arguments": {"arguments": {"path": "a.py"}, "mode": "check"},
     }
+
+
+def test_missing_arguments_close_does_not_hoist_declared_id_param() -> None:
+    raw = '{"arguments":{"path":"a.py","id":"record-7","name":"lookup"}'
+    assert (
+        repair_missing_arguments_close(
+            raw,
+            allowed_arg_keys=frozenset({"path", "id"}),
+            required_arg_keys=frozenset({"path"}),
+        )
+        is None
+    )
