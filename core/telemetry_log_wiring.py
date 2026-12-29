@@ -37,6 +37,7 @@ RESIDENT_INFO_LOGGERS: tuple[str, ...] = (
     "adapters.stdio_drivers.agy_pool_eligibility",
     "adapters.stdio_drivers.agy_stream_driver",
     "adapters.agy_live_bridge",
+    "core.turn_phase_span",
 )
 
 
