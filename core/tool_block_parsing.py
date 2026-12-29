@@ -130,11 +130,16 @@ def _try_fallbacks(
             if (res := _try_candidate(rescued.text, allow_quote=True))[0]:
                 return res
     if json_repair_enabled:
+        from core.tool_brace_boundary_repair import repair_arguments_boundary
+
         repaired = repair_trailing_tool_noise(text) or repair_missing_closing_brace(escaped)
         if repaired is not None:
             if has_inline_prose(text, repaired) or extract_tool_call_name_strict(repaired).kind is not EnvelopeKind.STANDARD:
                 return False, None
             return _try_candidate(repaired)
+        boundary = repair_arguments_boundary(escaped, allowed_arg_keys=allowed, required_arg_keys=required)
+        if boundary is not None and extract_tool_call_name_strict(boundary).kind is EnvelopeKind.STANDARD:
+            return _try_candidate(boundary)
         quoted = repair_json_quotes_strict(
             text, escaped, allowed_arg_keys=allowed, required_arg_keys=required,
             policy=read_tool_json_repair_policy(),

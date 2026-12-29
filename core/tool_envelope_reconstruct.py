@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Literal, cast
@@ -131,6 +133,8 @@ def reconstruct_tool_call(
     if verdict.reason in ("trailing_after_json", "other_syntax") and _has_structural_tag(raw):
         return ReconstructionResult("reject", reason="wrong_close_tag")
     if verdict.reason == "trailing_after_json":
+        if re.match(r'^\{\s*"arguments"\s*:\s*\{', raw.lstrip(" \t\r\n")):
+            return ReconstructionResult("not_applicable")
         return _wrap_arguments(raw, schemas)
     if verdict.reason in {
         "root_not_object", "duplicate_key", "non_finite_number", "path_as_name", "top_nested_name_conflict",
