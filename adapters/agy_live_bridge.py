@@ -157,9 +157,10 @@ def _make_turn_outcome(result: object, fields: Mapping[str, object]) -> TurnOutc
         "error": err, "parser_error": err,
         "error_kind": explicit, "explicit_error_kind": explicit, "explicit": explicit,
     })
+    outcome_kind = "ok" if state in ("ok", "completed", "done") and rc == 0 else (kind if isinstance(kind, str) and kind else "infra_error")
     return _call_contract(TurnOutcome, {
-        **fields, "state": state, "outcome": state, "rc": rc,
-        "error_kind": kind, "parser_error_kind": kind,
+        **fields, "kind": outcome_kind, "state": state, "outcome": state, "rc": rc,
+        "error_kind": explicit or kind, "parser_error_kind": kind,
     })
 
 
