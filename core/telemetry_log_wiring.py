@@ -40,6 +40,7 @@ RESIDENT_INFO_LOGGERS: tuple[str, ...] = (
     "adapters.agy_live_bridge",
     "core.turn_phase_span",
     "core.stdio_resident.codex_commentary_policy",
+    "core.agy_prompt_tool_compactor",
 )
 
 
