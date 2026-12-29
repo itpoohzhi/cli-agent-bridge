@@ -10,8 +10,19 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from core.request_id import sanitize_upstream_request_id
+from core.stdio_resident.load_metrics_ring import (
+    LoadMetricsRing,
+    TurnMetricSample,
+    TurnOutcomeKind,
+)
 
-__all__ = ["ResidentTurnTimer", "SubPhaseTiming", "format_timing_log_line"]
+__all__ = [
+    "ResidentTurnTimer",
+    "SubPhaseTiming",
+    "format_timing_log_line",
+    "get_default_load_metrics_ring",
+    "record_turn_timing_sample",
+]
 
 _PHASES = frozenset({
     "slot_home_ready",
@@ -137,4 +148,31 @@ def format_timing_log_line(
         f"first_stdout_ms={json.dumps(fields.get('first_stdout_ms'))} "
         f"total_ms={json.dumps(fields.get('total_ms'))} "
         f"cache_read_tokens={json.dumps(cache)}"
+    )
+
+
+_DEFAULT_LOAD_METRICS_RING = LoadMetricsRing()
+
+
+def get_default_load_metrics_ring() -> LoadMetricsRing:
+    """Return the bounded process-wide ring used when no ring is provided."""
+    return _DEFAULT_LOAD_METRICS_RING
+
+
+def record_turn_timing_sample(
+    timing: SubPhaseTiming,
+    *,
+    ring: LoadMetricsRing | None = None,
+    outcome_kind: TurnOutcomeKind = "ok",
+) -> None:
+    """Feed one finished turn into ``ring`` or the default ring."""
+    # Compare with None: an empty ring may be falsy.
+    target_ring = _DEFAULT_LOAD_METRICS_RING if ring is None else ring
+    target_ring.record(
+        TurnMetricSample(
+            wall_ms=timing.total_ms or 0.0,
+            visible_ttft_ms=timing.first_stdout_ms,
+            standby_hit=timing.standby_hit,
+            outcome_kind=outcome_kind,
+        )
     )

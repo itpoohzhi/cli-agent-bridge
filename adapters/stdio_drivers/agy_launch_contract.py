@@ -4,19 +4,45 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Final
+from typing import Final, Literal
+
+from core.launch_isolation_boundary import (
+    EMULATE_ISOLATION_SETTINGS_JSON,
+    IsolationDecision,
+    LaunchIsolationRequest,
+    LaunchLane,
+    apply_isolation_flags,
+    evaluate_launch_isolation,
+    verify_argv,
+)
 
 __all__ = [
     "AgyLaunchSpec",
+    "EMULATE_ISOLATION_SETTINGS_JSON",
     "EMULATE_NO_ATTACHMENTS_SETTINGS_JSON",
+    "IsolationDecision",
+    "IsolationMode",
+    "LaunchIsolationRequest",
+    "apply_isolation_flags",
     "build_agy_argv",
     "build_agy_argv_spec",
+    "evaluate_launch_isolation",
     "should_apply_emulate_isolation",
+    "verify_argv",
+    "verify_cold_launch_argv",
 ]
 
-EMULATE_NO_ATTACHMENTS_SETTINGS_JSON: Final[str] = (
-    '{"allowNonWorkspaceAccess":false,"permissions":{"allow":[]},'
-    '"toolPermission":"request-review","trustedWorkspaces":[]}'
+IsolationMode = Literal["off", "audit", "enforce"]
+
+# Backwards-compatible name for the settings payload owned by the core boundary.
+EMULATE_NO_ATTACHMENTS_SETTINGS_JSON: Final[str] = EMULATE_ISOLATION_SETTINGS_JSON
+
+_LANES: Final[tuple[LaunchLane, ...]] = (
+    "cold",
+    "fallback",
+    "resident",
+    "standby",
+    "zero_canon",
 )
 
 
@@ -61,7 +87,6 @@ def _set_pair(argv: list[str], flag: str, value: str) -> None:
 
 
 def _apply_emulate_isolation(argv: list[str]) -> None:
-    # Убираем конфликтующие флаги и дубли до разделителя аргументов.
     idx = 0
     while idx < len(argv) and argv[idx] != "--":
         flag, separator, _ = argv[idx].partition("=")
@@ -83,6 +108,85 @@ def _apply_emulate_isolation(argv: list[str]) -> None:
     ]
 
 
+def _explicit_isolation_mode(options: Mapping[str, object]) -> IsolationMode:
+    raw = _option_str(options, "isolation_mode").lower()
+    if raw == "enforce":
+        return "enforce"
+    if raw == "audit":
+        return "audit"
+    return "off"
+
+
+def _launch_lane(options: Mapping[str, object]) -> LaunchLane:
+    raw = _option_str(options, "lane").lower()
+    for lane in _LANES:
+        if lane == raw:
+            return lane
+    return "cold"
+
+
+def _isolation_request(
+    options: Mapping[str, object], mode: IsolationMode
+) -> LaunchIsolationRequest:
+    # Callers that only know "has_attachments" are treated as carrying images,
+    # unless they state that the attachments are documents.
+    has_attachments = bool(options.get("has_attachments"))
+    images_default = has_attachments and not bool(options.get("has_documents"))
+    has_images = bool(options.get("has_images", images_default))
+    documents_default = has_attachments and not has_images
+    return LaunchIsolationRequest(
+        lane=_launch_lane(options),
+        emulate_tools=bool(options.get("emulate_tools")),
+        has_images=has_images,
+        has_documents=bool(options.get("has_documents", documents_default)),
+        zero_canon=bool(options.get("zero_canon")),
+        mode=mode,
+        allow_emulate_images=bool(options.get("allow_emulate_images")),
+    )
+
+
+def _require_allowed(decision: IsolationDecision, mode: IsolationMode) -> None:
+    if mode == "enforce" and not decision.allowed:
+        raise ValueError(decision.reason)
+
+
+def _apply_isolation(argv: list[str], options: Mapping[str, object]) -> str:
+    """Apply isolation flags to ``argv`` in place and return the isolation tag."""
+    mode = _explicit_isolation_mode(options)
+    if mode == "off":
+        if not should_apply_emulate_isolation(options):
+            return "off"
+        _apply_emulate_isolation(argv)
+        return "emulate_no_attachments"
+
+    request = _isolation_request(options, mode)
+    decision = evaluate_launch_isolation(request)
+    _require_allowed(decision, mode)
+    isolated = apply_isolation_flags(tuple(argv), decision)
+    _require_allowed(verify_argv(isolated, request), mode)
+    argv[:] = isolated
+    return decision.isolation_tag or "off"
+
+
+def verify_cold_launch_argv(
+    argv: Sequence[str],
+    *,
+    emulate_tools: bool,
+    has_images: bool,
+    zero_canon: bool,
+    mode: IsolationMode = "off",
+) -> IsolationDecision:
+    """Check a cold-lane argv against the isolation boundary without changing it."""
+    request = LaunchIsolationRequest(
+        lane="cold",
+        emulate_tools=emulate_tools,
+        has_images=has_images,
+        zero_canon=zero_canon,
+        mode=mode,
+    )
+    return verify_argv(tuple(argv), request)
+
+
 def build_agy_argv_spec(
     base_argv: Sequence[str], options: Mapping[str, object], *, print_timeout: str
 ) -> AgyLaunchSpec:
@@ -98,11 +202,8 @@ def build_agy_argv_spec(
     if cid := _option_str(options, "conversation", "conversation_id", "cid"):
         _ensure_pair(argv, "--conversation", cid)
 
-    isolation_mode = "off"
     has_attachments = bool(options.get("has_attachments"))
-    if should_apply_emulate_isolation(options):
-        _apply_emulate_isolation(argv)
-        isolation_mode = "emulate_no_attachments"
+    isolation_mode = _apply_isolation(argv, options)
 
     canonical_json = json.dumps(
         {"argv": argv, "isolation_mode": isolation_mode, "has_attachments": has_attachments},

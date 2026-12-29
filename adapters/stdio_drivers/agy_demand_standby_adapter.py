@@ -53,10 +53,12 @@ def build_agy_profile_key(
     argv_digest: str,
     policy_digest: str,
     review_profile: str = "standard",
+    isolation_fingerprint: str = "",
 ) -> ProfileKey:
     """Строит ProfileKey, учитывая все 10 осей изоляции (нулевое кросс-владение и кросс-политика)."""
     norm_iso = isolation_mode.strip() or "standard"
     att_flag = "1" if has_attachments else "0"
+    iso_axis: tuple[tuple[str, str], ...] = (("isolation_fingerprint", isolation_fingerprint),) if isolation_fingerprint else ()
     axes = (
         ("argv_digest", argv_digest),
         ("cwd", cwd),
@@ -64,6 +66,7 @@ def build_agy_profile_key(
         ("env_digest", env_digest),
         ("has_attachments", att_flag),
         ("home_dir", home_dir),
+        *iso_axis,
         ("isolation_mode", norm_iso),
         ("model", model),
         ("owner_hash", owner_hash),

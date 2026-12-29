@@ -1,7 +1,4 @@
-"""Общее ядро эмуляции OpenAI function calling (чистые функции, без I/O).
-Рендер истории и инструментов, разбор текстовых дельт; реэкспортируется `server.py`.
-"""
-
+"""Ядро эмуляции OpenAI function calling: чистые функции без I/O; реэкспорт в `server.py`."""
 from __future__ import annotations
 
 import base64
@@ -36,11 +33,14 @@ _envelope_schemas = _ter.envelope_schemas
 TOOL_CALL_OPEN = "<tool_call>"
 TOOL_CALL_CLOSE = "</tool_call>"
 
-# ADR-0020 (BND-001): умолчания RepetitionGuard; конфигурацию передаёт владелец маршрута.
-DEFAULT_MAX_REPETITION_REPEATS = 20
+DEFAULT_MAX_REPETITION_REPEATS = 20  # ADR-0020 (BND-001): умолчания RepetitionGuard
 DEFAULT_MAX_REPETITION_TOKEN_LEN = 64
 REPETITION_MIN_REPEATS = 3
 REPETITION_MAX_REPEATS_CAP = 1000
+
+def verify_tool_call_envelope_safe(payload: str, *, max_chars: int = 262_144, max_bytes: int = 393_216, allow_tail_capture: bool = False):
+    from core.tool_call_safe_verifier import verify_tool_call_payload
+    return verify_tool_call_payload(payload, max_chars=max_chars, max_bytes=max_bytes, allow_tail_capture=allow_tail_capture)
 
 
 def _flatten_content(content: Any) -> str:

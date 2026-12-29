@@ -15,7 +15,8 @@ __all__ = (
     "FLAG_AGY_NATIVE_TOOLS_SLIP_GUARD", "DEFAULT_SLIP_MAX_RETRIES",
     "SLIP_ERROR_MESSAGE", "ALLOWED_ATTACHMENT_NATIVE_TOOLS", "slip_error_message", "SlipReason", "SlipInput", "SlipVerdict",
     "is_native_tools_slip_guard_enabled", "has_auto_denied_permission_marker",
-    "evaluate_native_tools_slip", "reinforce_emulate_prompt",
+    "evaluate_native_tools_slip", "evaluate_native_tools_slip_strict",
+    "audit_turn_native_slip", "reinforce_emulate_prompt",
     "build_slip_retry_prompt",
 )
 
@@ -173,3 +174,76 @@ def build_slip_retry_prompt(
         "original task using DSH tool emulation. "
         f"{_native_tools_directive(has_attachments)}\n\n{full_prompt}"
     )
+
+
+def evaluate_native_tools_slip_strict(
+    inp: SlipInput, *, enabled: bool, strict_audit: bool = False,
+    request_id: str = "", max_retries: int = DEFAULT_SLIP_MAX_RETRIES,
+) -> SlipVerdict:
+    """Строгий аудит native-событий поверх базовой политики срыва."""
+    if not (strict_audit and enabled):
+        return evaluate_native_tools_slip(inp, enabled=enabled, max_retries=max_retries)
+    # Ленивый импорт: исключает цикл между политикой и модулем аудита.
+    from core.bridge_native_event_audit import NativeAuditInput, audit_native_events
+
+    verdict = audit_native_events(
+        NativeAuditInput(
+            emulate_tools=inp.emulate_tools,
+            has_attachments=inp.has_attachments,
+            zero_canon=inp.zero_canon,
+            text=inp.text,
+            tool_calls_count=inp.tool_calls_count,
+            tool_events=inp.tool_events,
+            native_tool_names=inp.native_tool_names,
+            auto_denied_marker=has_auto_denied_permission_marker(
+                f"{inp.err}\n{inp.stderr_tail}"
+            ),
+            request_id=request_id,
+        ),
+        strict_enabled=True,
+    )
+    if not verdict.slipped:
+        return evaluate_native_tools_slip(inp, enabled=enabled, max_retries=max_retries)
+    auto_denied = verdict.event_class == "auto_denied"
+    can_retry = not inp.stream_committed and inp.retry_attempt < max(0, max_retries)
+    return SlipVerdict(
+        True,
+        SlipReason.AUTO_DENIED_PERMISSION if auto_denied
+        else SlipReason.NATIVE_TOOL_EVENTS_EMPTY_OUTPUT,
+        "retry_fresh_cid" if can_retry else "fail_closed_error",
+        True,
+        f"{verdict.reason_code}: native tool slip detected",
+    )
+
+
+def _slip_input_from_turn(ctx: object, result: object) -> SlipInput:
+    """Собрать SlipInput из результата хода, не требуя необязательных полей."""
+    return SlipInput(
+        emulate_tools=bool(getattr(ctx, "emulate_tools", False)),
+        has_attachments=bool(
+            getattr(ctx, "has_attachments", False) or getattr(ctx, "attachments", ())
+        ),
+        zero_canon=bool(getattr(ctx, "zero_canon", False)),
+        state=str(getattr(result, "state", "") or ""),
+        rc=int(getattr(result, "rc", 0) or 0),
+        text=getattr(result, "text", "") or "",
+        tool_calls_count=(
+            getattr(result, "tool_calls_count", 0)
+            or len(getattr(result, "tool_calls", ()) or ())
+        ),
+        tool_events=getattr(result, "tool_events", 0) or 0,
+        native_tool_names=tuple(getattr(result, "native_tool_names", ()) or ()),
+        err=getattr(result, "err", "") or "",
+        stderr_tail=getattr(result, "stderr_tail", "") or "",
+        stream_committed=bool(getattr(result, "stream_committed", False)),
+        retry_attempt=0,
+    )
+
+
+def audit_turn_native_slip(ctx: object, result: object) -> str:
+    """Вернуть текст ошибки при срыве завершённого хода, иначе пустую строку."""
+    verdict = evaluate_native_tools_slip_strict(
+        _slip_input_from_turn(ctx, result), enabled=True, strict_audit=True,
+        request_id=str(getattr(ctx, "request_id", "") or ""), max_retries=0,
+    )
+    return (verdict.error_message or SLIP_ERROR_MESSAGE) if verdict.slipped else ""

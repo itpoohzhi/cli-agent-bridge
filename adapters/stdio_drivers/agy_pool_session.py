@@ -113,12 +113,14 @@ class PoolTurnStream:
 
     def __init__(
         self, ctx: TurnContext, writer: StreamSink | None, emit_lock: Lock, owns_slot: Callable[[], bool],
-        *, reasoning_lane: PoolReasoningLane | None = None, turn_policy: AgyTurnPolicy | None = None,
+        *, reasoning_lane: PoolReasoningLane | None = None, turn_policy: AgyTurnPolicy | None = None, standby_hit: bool = False,
     ) -> None:
         self._ctx, self._writer, self._emit_lock, self._owns_slot = ctx, writer, emit_lock, owns_slot
         self._reasoning_lane, self._turn_policy = reasoning_lane, turn_policy
         self._usage_tracker = PoolTurnUsageTracker() if turn_policy is not None and turn_policy.pool_canonical_usage_enabled else None
         self._timer = ResidentTurnTimer() if (turn_policy is not None and turn_policy.accel.timing_enabled) else None
+        if self._timer is not None:
+            self._timer.set_flags(standby_hit=standby_hit)
         self._content_barrier, self._finished = False, False
         self._final_result: TurnResult | None = None
         self._close_lock = Lock()
@@ -244,8 +246,10 @@ class PoolTurnStream:
             pre_write_check=check, on_activity=self._ctx.on_activity, timer=self._timer)) is not None:
             self._acc.err = err
 
-    def fail(self, reason: str) -> TurnResult:
-        return error_result(self._acc, reason)
+    def fail(self, reason: str, *, error_kind: str = "") -> TurnResult:
+        from dataclasses import replace
+        result = error_result(self._acc, reason)
+        return replace(result, error_kind=error_kind) if error_kind else result
 
     def finish(self) -> TurnResult:
         if self._finished and self._final_result is not None:
