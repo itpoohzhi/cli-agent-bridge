@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 
+from core.exec_profile_codex_wire import is_tool_event
+from core.stdio_resident.codex_commentary_policy import CommentaryTurnTracker
 from core.stdio_resident.codex_item_activity import item_activity_chunk
 from core.stdio_resident.codex_protocol_fsm import EffectKind, ProtocolEffect
 from core.stdio_resident.protocol_driver import DecodedChunk
@@ -252,6 +254,7 @@ def codex_v2_effects_to_chunk(
     active_thread_id: str | None = None,
     active_turn_id: str | None = None,
     guard_enabled: bool = False,
+    tracker: CommentaryTurnTracker | None = None,
 ) -> DecodedChunk | None:
     """Convert Codex v2 FSM effects plus stateless usage extraction into DecodedChunk."""
     usage = _guarded_usage(
@@ -262,7 +265,7 @@ def codex_v2_effects_to_chunk(
     text, reasoning, error, is_term = _collect_effect_parts(effects)
     provenance = _extract_provenance(effects)
     chunk_raw: dict[str, Any] = payload if provenance is None else {**payload, "_bridge_provenance": provenance}
-    return DecodedChunk(
+    chunk = DecodedChunk(
         text=text,
         reasoning=reasoning,
         is_terminal=is_term,
@@ -271,3 +274,15 @@ def codex_v2_effects_to_chunk(
         usage=usage,
         progress=any(eff.kind is EffectKind.EMIT_PROGRESS for eff in effects),
     )
+    if tracker is not None and effects:
+        params: object = payload.get("params")
+        method: object = payload.get("method")
+        native_tool = isinstance(method, str) and isinstance(params, Mapping) and is_tool_event(
+            method, cast(Mapping[str, object], params)
+        )
+        phase = next(
+            (eff.payload["agent_message_phase"] for eff in effects if "agent_message_phase" in eff.payload),
+            None,
+        )
+        tracker.observe(chunk, phase=phase, native_tool=native_tool)
+    return chunk

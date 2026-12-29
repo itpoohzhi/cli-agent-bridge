@@ -8,7 +8,7 @@ from enum import Enum
 from typing import TypeAlias, cast
 from core import exec_profile_codex_wire as codex_wire
 from core.context_overflow_wire import OVERFLOW_ERROR_CODE, is_context_overflow_text
-from core.stdio_resident import codex_reasoning_summary as crs, codex_service_tier as cst, rate_limit_env as rle, retry_strategy as rs, sampling_guard as sg
+from core.stdio_resident import codex_commentary_policy as ccp, codex_reasoning_summary as crs, codex_service_tier as cst, rate_limit_env as rle, retry_strategy as rs, sampling_guard as sg
 
 JsonMap: TypeAlias = Mapping[str, object]
 
@@ -37,7 +37,7 @@ class ProtocolEvent:
     payload: JsonMap = field(default_factory=dict[str, object])
     epoch: int | None = None
     flag_state: cst.LiveFastFlagState | None = None
-
+    track_commentary: bool = False
 
 @dataclass(frozen=True)
 class ProtocolEffect:
@@ -72,13 +72,14 @@ class ProtocolState:
     streamed_summary_items: tuple[str, ...] = ()
     saw_content_delta: bool = False
     strict_epoch: bool = True
-
+    track_commentary: bool = False
 
 TransitionResult: TypeAlias = tuple[ProtocolState, tuple[ProtocolEffect, ...]]
 _Handler: TypeAlias = Callable[[ProtocolState, JsonMap], TransitionResult]
 _CmdHandler: TypeAlias = Callable[[ProtocolState, ProtocolEvent], TransitionResult]
 
 _DELTAS: Mapping[str, str] = {"item/agentMessage/delta": "content", "item/reasoning/textDelta": "reasoning", "item/reasoning/summaryTextDelta": "reasoning_summary"}
+_ACTIVITY_METHODS: frozenset[str] = frozenset({"item/started", "item/completed", "thread/tokenUsage/updated", "thread/status/changed", "thread/settings/updated", "mcpServer/startupStatus/updated", "hook/started", "hook/completed", "account/rateLimits/updated", "turn/moderationMetadata"})
 _THREAD_PHASES = frozenset((ProtocolPhase.INITIALIZED, ProtocolPhase.THREAD_READY, ProtocolPhase.COMPLETED, ProtocolPhase.CANCELLED))
 _TURN_PHASES = frozenset((ProtocolPhase.THREAD_READY, ProtocolPhase.COMPLETED, ProtocolPhase.CANCELLED))
 _TERMINAL_PHASES = frozenset((ProtocolPhase.FAILED, ProtocolPhase.COMPLETED, ProtocolPhase.CANCELLED))
@@ -185,7 +186,7 @@ def _start_turn(s: ProtocolState, event: ProtocolEvent) -> TransitionResult:
     if zc or st:
         params["approvalPolicy"], params["sandboxPolicy"] = "never", {"type": "readOnly", "networkAccess": False}
     policy = rle.load_retry_policy_snapshot(zero_canon=zc)
-    nxt = replace(s, phase=ProtocolPhase.TURN_ACTIVE, epoch=s.epoch + 1, pending_request_id=rid, interrupt_request_id=None, next_request_id=rid + 1, turn_id=None, zero_canon=zc, suppress_tools=st, requested_model=model, requested_effort=effort, requested_service_tier=next_tier, error_code=None, error_message=None, retry_errors_seen=0, retry_policy=policy, streamed_summary_items=(), saw_content_delta=False, strict_epoch=sg.pin_turn_ledger_config().strict_epoch)
+    nxt = replace(s, phase=ProtocolPhase.TURN_ACTIVE, epoch=s.epoch + 1, pending_request_id=rid, interrupt_request_id=None, next_request_id=rid + 1, turn_id=None, zero_canon=zc, suppress_tools=st, requested_model=model, requested_effort=effort, requested_service_tier=next_tier, error_code=None, error_message=None, retry_errors_seen=0, retry_policy=policy, streamed_summary_items=(), saw_content_delta=False, strict_epoch=sg.pin_turn_ledger_config().strict_epoch, track_commentary=event.track_commentary)
     return nxt, (_rpc("turn/start", params, rid),)
 
 
@@ -272,9 +273,6 @@ def _on_delta(s: ProtocolState, channel: str, p: JsonMap) -> TransitionResult:
     return s, (ProtocolEffect(EffectKind.EMIT_DELTA, data),)
 
 
-_ACTIVITY_METHODS: frozenset[str] = frozenset({"item/started", "item/completed", "thread/tokenUsage/updated", "thread/status/changed", "thread/settings/updated", "mcpServer/startupStatus/updated", "hook/started", "hook/completed", "account/rateLimits/updated", "turn/moderationMetadata"})
-
-
 def _correlated_summary_text(p: JsonMap) -> str:
     """Текст reasoning-сводки из `item/completed` (app-server отдаёт её только в финале item)."""
     item = _as_map(p.get("item"))
@@ -299,6 +297,8 @@ def _on_activity(s: ProtocolState, method: str, p: JsonMap) -> TransitionResult:
         raw_item_id = (_as_map(p.get("item")) or {}).get("id") or p.get("itemId")
         item_id = "" if raw_item_id is None else str(raw_item_id)
         progress["item_id"], progress["item_completed"] = item_id, True
+        if s.track_commentary and (phase := ccp.extract_agent_message_phase(method, p)) is not None:
+            progress["agent_message_phase"] = phase
         if p.get("turnId") == s.turn_id and (summary := _correlated_summary_text(p)) and (not item_id or item_id not in s.streamed_summary_items):
             effects.append(ProtocolEffect(EffectKind.EMIT_DELTA, {"channel": "reasoning", "delta": summary, "item_id": item_id, "thread_id": s.thread_id, "turn_id": s.turn_id}))
     if sg.is_pass_boundary_event(method, saw_delta_in_turn=s.saw_content_delta, suppress_tools=s.suppress_tools, params=p):

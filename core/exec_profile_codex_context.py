@@ -13,6 +13,7 @@ from typing import Any, cast
 from core.codex_zero_canon_slim import enrich_zero_canon_thread_params
 from core.exec_profile_codex_wire import is_server_exec_plan
 from core.exec_profile_types import ExecPlan
+from core.stdio_resident.codex_commentary_policy import select_commentary_tracker
 from core.stdio_resident.codex_fast_flag_store import read_live_fast_flag
 from core.stdio_resident.codex_protocol_fsm import EffectKind, EventKind, ProtocolEvent, ProtocolPhase, ProtocolState
 from core.stdio_resident.codex_reasoning_summary import enrich_reasoning_summary_params
@@ -20,8 +21,8 @@ from core.stdio_resident.codex_service_tier import effective_env_for_service_tie
 from core.stdio_resident.codex_std_home import is_codex_usage_frame_guard_enabled
 from core.stdio_resident.codex_tool_suppression import (
     SUPPRESSION_BASE_INSTRUCTIONS,
-    SUPPRESSION_DEVELOPER_INSTRUCTIONS,
     build_codex_suppression_config,
+    resolve_suppression_developer_instructions,
 )
 from core.subbridge_zero_canon import is_zero_canon_profile
 from core.zc_admission import TurnProofRecorder, build_thread_params, build_turn_params
@@ -61,6 +62,7 @@ def _bind_turn_slot(driver: Any, handle: Any, usage_guard_enabled: bool | None) 
     slot = driver._ctx()
     slot.last_turn_proof = None
     slot.turn_proof = None
+    slot.commentary_tracker = None
     slot.usage_guard_enabled = is_codex_usage_frame_guard_enabled() if usage_guard_enabled is None else usage_guard_enabled
     return slot
 
@@ -99,7 +101,7 @@ def _thread_event(ctx: Mapping[str, Any], zc: bool) -> ProtocolEvent:
         params["config"] = suppression_cfg
         params["suppression_config"] = suppression_cfg
         _ = params.setdefault("base_instructions", SUPPRESSION_BASE_INSTRUCTIONS)
-        _ = params.setdefault("developer_instructions", SUPPRESSION_DEVELOPER_INSTRUCTIONS)
+        _ = params.setdefault("developer_instructions", resolve_suppression_developer_instructions())
     if is_server_exec_plan(plan) and not zc and isinstance(plan, ExecPlan):
         params["cwd"] = plan.canonical_cwd or params.get("cwd")
     return ProtocolEvent(EventKind.START_THREAD, params, flag_state=flag_state)
@@ -146,7 +148,8 @@ def encode_codex_v2_turn(driver: Any, prompt: str, turn_context: Mapping[str, An
     if driver._state.thread_id is None:
         raise ValueError("codex_v2_missing_server_thread_id")
     driver._last_turn_state = None
-    driver._ctx().last_turn_proof = None
+    slot = driver._ctx()
+    slot.last_turn_proof = None
     ctx = dict(turn_context or {})
     zc = _zero_canon(ctx, driver._state.zero_canon)
     eff_env = effective_env_for_service_tier(_mapping(ctx.get("env")))
@@ -167,10 +170,14 @@ def encode_codex_v2_turn(driver: Any, prompt: str, turn_context: Mapping[str, An
     previous = getattr(driver._state, "suppress_tools", None)
     if previous is not None or zc or is_server_exec_plan(plan) or "suppress_builtin_tools" in ctx:
         params["suppress_tools"] = _desired_suppress_tools(ctx, zc, fallback=bool(previous))
-    effects = driver._apply(ProtocolEvent(EventKind.START_TURN, params, flag_state=flag_state))
-    if (rec := driver._ctx().turn_proof) is not None:
+    tracker = select_commentary_tracker(slot.commentary_tracker)
+    effects = driver._apply(ProtocolEvent(
+        EventKind.START_TURN, params, flag_state=flag_state, track_commentary=tracker is not None,
+    ))
+    if (rec := slot.turn_proof) is not None:
         rec.turn_epoch = driver._state.epoch
     frame = next((effect.payload for effect in effects if effect.kind is EffectKind.SEND_FRAME), None)
     if frame is None or driver._state.phase is ProtocolPhase.FAILED:
         raise RuntimeError(driver._state.error_code or "resident_protocol_failed")
+    slot.commentary_tracker = tracker
     return (json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
