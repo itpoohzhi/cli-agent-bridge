@@ -292,13 +292,15 @@ def _on_activity(s: ProtocolState, method: str, p: JsonMap) -> TransitionResult:
     effects: list[ProtocolEffect] = []
     progress: dict[str, object] = {"kind": method, "thread_id": s.thread_id, "turn_id": s.turn_id}
     if method == "item/completed":
-        raw_item_id = (_as_map(p.get("item")) or {}).get("id") or p.get("itemId")
-        item_id = "" if raw_item_id is None else str(raw_item_id)
+        item_id = "" if (raw_id := (_as_map(p.get("item")) or {}).get("id") or p.get("itemId")) is None else str(raw_id)
         progress["item_id"], progress["item_completed"] = item_id, True
         if s.track_commentary and (phase := ccp.extract_agent_message_phase(method, p)) is not None:
             progress["agent_message_phase"] = phase
         if p.get("turnId") == s.turn_id and (summary := _correlated_summary_text(p)) and (not item_id or item_id not in s.streamed_summary_items):
             effects.append(ProtocolEffect(EffectKind.EMIT_DELTA, {"channel": "reasoning", "delta": summary, "item_id": item_id, "thread_id": s.thread_id, "turn_id": s.turn_id}))
+        if s.turn_id is not None and p.get("turnId") == s.turn_id and not s.saw_content_delta and (msg_text := ccp.extract_completed_agent_message_text(method, p)):
+            effects.append(ProtocolEffect(EffectKind.EMIT_DELTA, {"channel": "content", "delta": msg_text, "item_id": item_id, "thread_id": s.thread_id, "turn_id": s.turn_id}))
+            s = replace(s, saw_content_delta=True)
     if sg.is_pass_boundary_event(method, saw_delta_in_turn=s.saw_content_delta, suppress_tools=s.suppress_tools, params=p):
         progress["pass_boundary"], progress["suppressed_turn"] = True, s.suppress_tools
         s = replace(s, saw_content_delta=False)
