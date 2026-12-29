@@ -19,6 +19,7 @@ from typing import Any, cast
 
 from core import first_progress_policy as _first_progress_policy
 from core import manifest_dialect_dispatch as _mdd
+from core.agy_prompt_tool_compactor import maybe_compact_tools_for_prompt
 from core.attachment_contract import AttachmentError, settings_from_mapping
 from core.delivery_methods import (RESIDENT_INLINE_METHODS, attachment_route_kind,
                                    attachment_set_scope, get_active_attachment_set,
@@ -514,6 +515,7 @@ def _native_tools(
 def _render_native(route: PostRoute, ctx: dict[str, Any], adapter: Any) -> bool:
     request, host, handler = route.request, route.host, route.handler
     tools = _native_tools(route, ctx)
+    prompt_tools = maybe_compact_tools_for_prompt(tools, emulate_tools=bool(ctx.get("emulate_tools")), backend=str(route.model.get("backend") or ""))
     choice, images = request.get("tool_choice"), ctx["images"]
     chat = host.resolve_chat_key(
         request, namespace=host.RPC_NAMESPACE, sources=host.SOURCES_CACHE_KEY_ONLY, lenient=True
@@ -528,7 +530,7 @@ def _render_native(route: PostRoute, ctx: dict[str, Any], adapter: Any) -> bool:
         ctx["route"] = "title"
     image_method = (route.model.get("images") or {}).get("method")
     prompt_images = [] if image_method in RESIDENT_INLINE_METHODS else images
-    overhead = host.compute_tools_budget_overhead(tools, choice, bool(prompt_images))
+    overhead = host.compute_tools_budget_overhead(prompt_tools, choice, bool(prompt_images))
     render_ctx = dict(ctx, messages=strip_attachment_payloads(ctx["messages"])) if has_att else ctx
     if ctx.pop("extract_documents", False):
         section = host._inline_attachments.extract_prompt(ctx.pop("attachment_set"), ctx.pop("attachment_settings"))
@@ -538,7 +540,7 @@ def _render_native(route: PostRoute, ctx: dict[str, Any], adapter: Any) -> bool:
                                   route.model_id, route.model_len, adapter, overhead)
     if instr is None:
         return False
-    transcript = safe_transcribe(route, render_ctx, tools, choice, prompt_images)
+    transcript = safe_transcribe(route, render_ctx, prompt_tools, choice, prompt_images)
     if transcript is None:
         return False
     if has_att:

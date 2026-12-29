@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from core.agy_extended_frame_policy import bounded_frame_ceiling
 from core.lossless_contracts import HARD_FRAME_CLAMP_BYTES
 
 __all__ = [
@@ -34,17 +35,19 @@ def admit_resident_frame(
     frame_bytes: bytes,
     *,
     threshold_bytes: int = HARD_FRAME_CLAMP_BYTES,
+    max_ceiling: int = HARD_FRAME_CLAMP_BYTES,
     enabled: bool = False,
     already_handed_off: bool = False,
 ) -> FrameAdmissionResult:
     """Проверяет размер закодированного кадра без операций ввода-вывода.
 
     Ограничение размера обязательно независимо от состояния флага.
+    Потолок max_ceiling не может превысить измеренный расширенный предел.
     При отказе исходный кадр не попадает в доступный для записи буфер.
     """
     # Флаг сохраняется для совместимости и не отменяет жёсткий предел.
     _ = enabled
-    effective_threshold = min(max(1, threshold_bytes), HARD_FRAME_CLAMP_BYTES)
+    effective_threshold = min(max(1, threshold_bytes), bounded_frame_ceiling(max_ceiling))
     size = len(frame_bytes)
 
     if size <= effective_threshold:
