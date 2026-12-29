@@ -210,10 +210,15 @@ def _strip_code_fence(text: str) -> str:
 
 _EXEC_SYNONYMS = frozenset({"execute", "run_command", "shell", "terminal"})
 _DECLARED_TOOL_NAME_RE = re.compile(r'"(?:name|tool|action|tool_name)"\s*:\s*"([^"\\]+)"')
+_TAIL_TOOL_NAME_RE = re.compile(
+    r',\s*"(?:name|tool|action|tool_name)"\s*:\s*"([^"\\]+)"\s*(?:,\s*"id"\s*:\s*"(?:[^"\\]|\\.)*"\s*)?\}\s*$'
+)
 
 
 def _schema_arg_keys(text: str, tool_schemas: dict[str, Any] | None) -> tuple[frozenset[str] | None, frozenset[str] | None]:
     match = _DECLARED_TOOL_NAME_RE.search(text[:512]) if tool_schemas else None
+    if match is None and tool_schemas and len(text) > 512:
+        match = _TAIL_TOOL_NAME_RE.search(text[-512:])
     if match is None:
         return None, None
     name = match.group(1).strip()

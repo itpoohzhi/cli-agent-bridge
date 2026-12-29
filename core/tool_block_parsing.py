@@ -146,6 +146,14 @@ def _try_fallbacks(
         )
         if quoted is not None:
             return _try_candidate(repair_invalid_json_escapes(quoted))
+        if allowed:
+            from core.tool_json_multi_quote_repair import repair_multi_field_unescaped_quotes
+
+            multi = repair_multi_field_unescaped_quotes(
+                escaped, allowed_arg_keys=allowed, required_arg_keys=required,
+            )
+            if multi is not None and extract_tool_call_name_strict(multi).kind is EnvelopeKind.STANDARD:
+                return _try_candidate(multi)
     return False, None
 
 def loads_tolerant_json(
