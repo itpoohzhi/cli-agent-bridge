@@ -26,6 +26,7 @@ EXPECTED_LOGGERS = {
     "adapters.stdio_drivers.agy_stream_driver",
     "adapters.agy_live_bridge",
     "core.turn_phase_span",
+    "core.stdio_resident.codex_commentary_policy",
 }
 
 

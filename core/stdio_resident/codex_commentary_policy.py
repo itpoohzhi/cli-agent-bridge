@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -21,18 +22,13 @@ COMMENTARY_NO_STOP_DIRECTIVE: Final[str] = (
     "If the task is still unresolved, do not end the turn with a progress update. "
     "Call an external tool or give the user a final answer."
 )
+logger = logging.getLogger(__name__)
+_ALLOWED_LOG_PHASES: Final[frozenset[str]] = frozenset({"commentary", "final_answer", "analysis"})
 _VETO_TAIL_CHARS: Final = 512
 _VETO_MARKERS: Final = (
-    "/planmode approve",
-    "awaiting plan approval",
-    "plan mode stays on",
-    "можно применить",
-    "хотите, чтобы",
-    "should i proceed",
-    "нужно подтверждение",
-    "подтвердите",
-    "апрув",
-    "what do you want",
+    "/planmode approve", "awaiting plan approval", "plan mode stays on",
+    "можно применить", "хотите, чтобы", "should i proceed",
+    "нужно подтверждение", "подтвердите", "апрув", "what do you want",
 )
 
 
@@ -53,35 +49,22 @@ class _DecisionProvenance(TypedDict):
 
 class _CommentaryEvaluator(Protocol):
     def __call__(
-        self,
-        *,
-        last_phase: str | None,
-        tool_calls_count: int,
-        continuations_used: int,
-        text: str = "",
-        max_continuations: int = 1,
+        self, *, last_phase: str | None, tool_calls_count: int,
+        continuations_used: int, text: str = "", max_continuations: int = 1,
     ) -> CommentaryDecision: ...
 
 
 def read_commentary_mode(env: Mapping[str, str] | None = None) -> CommentaryMode:
     source = os.environ if env is None else env
     mode = source.get(COMMENTARY_POLICY_ENV, "off").strip().lower()
-    if mode == "shadow" or mode == "enforce":
-        return mode
-    return "off"
+    return mode if mode in ("shadow", "enforce") else "off"
 
 
-def resolve_developer_instructions(
-    base: str, env: Mapping[str, str] | None = None
-) -> str:
-    if read_commentary_mode(env) != "enforce":
-        return base
-    return f"{base} {COMMENTARY_NO_STOP_DIRECTIVE}"
+def resolve_developer_instructions(base: str, env: Mapping[str, str] | None = None) -> str:
+    return f"{base} {COMMENTARY_NO_STOP_DIRECTIVE}" if read_commentary_mode(env) == "enforce" else base
 
 
-def extract_agent_message_phase(
-    method: str, params: Mapping[str, object] | None
-) -> str | None:
+def extract_agent_message_phase(method: str, params: Mapping[str, object] | None) -> str | None:
     if method != "item/completed" or params is None:
         return None
     item = _as_map(params.get("item"))
@@ -91,19 +74,28 @@ def extract_agent_message_phase(
     return phase if isinstance(phase, str) and phase else None
 
 
+def extract_completed_agent_message_text(method: str, params: Mapping[str, object] | None) -> str:
+    if method != "item/completed" or params is None:
+        return ""
+    item = _as_map(params.get("item"))
+    if item.get("type") != "agentMessage":
+        return ""
+    text = item.get("text")
+    return text if isinstance(text, str) and text else ""
+
+
+def _safe_log_phase(phase: str | None) -> str:
+    return "none" if phase is None else (phase if phase in _ALLOWED_LOG_PHASES else "unknown")
+
+
 def is_approval_or_question_veto(text: str) -> bool:
     tail = text[-_VETO_TAIL_CHARS:].casefold()
     return tail.rstrip().endswith("?") or any(marker in tail for marker in _VETO_MARKERS)
 
 
 def evaluate_commentary_turn_end(
-    *,
-    mode: CommentaryMode,
-    last_phase: str | None,
-    tool_calls_count: int,
-    continuations_used: int,
-    text: str = "",
-    max_continuations: int = 1,
+    *, mode: CommentaryMode, last_phase: str | None, tool_calls_count: int,
+    continuations_used: int, text: str = "", max_continuations: int = 1,
 ) -> CommentaryDecision:
     if mode not in ("shadow", "enforce"):
         return CommentaryDecision("stop", "mode_off", continuations_used, False)
@@ -112,31 +104,19 @@ def evaluate_commentary_turn_end(
     if last_phase != "commentary":
         return CommentaryDecision("stop", "not_commentary", continuations_used, False)
     if is_approval_or_question_veto(text):
-        return CommentaryDecision(
-            "stop", "approval_or_question_veto", continuations_used, False
-        )
+        return CommentaryDecision("stop", "approval_or_question_veto", continuations_used, False)
     cap = min(max(0, max_continuations), 1)
     if continuations_used >= cap:
-        return CommentaryDecision(
-            "stop", "continuation_cap_reached", continuations_used, False
-        )
+        return CommentaryDecision("stop", "continuation_cap_reached", continuations_used, False)
     if mode == "shadow":
-        return CommentaryDecision(
-            "shadow_flag", "commentary_only_incomplete", continuations_used, False
-        )
-    return CommentaryDecision(
-        "continue_once", "commentary_only_incomplete", continuations_used + 1, True
-    )
+        return CommentaryDecision("shadow_flag", "commentary_only_incomplete", continuations_used, False)
+    return CommentaryDecision("continue_once", "commentary_only_incomplete", continuations_used + 1, True)
 
 
-def select_commentary_evaluator(
-    env: Mapping[str, str] | None = None,
-) -> _CommentaryEvaluator | None:
+def select_commentary_evaluator(env: Mapping[str, str] | None = None) -> _CommentaryEvaluator | None:
     """Фиксирует режим до разбора кадров текущего хода."""
     mode = read_commentary_mode(env)
-    if mode == "off":
-        return None
-    return partial(evaluate_commentary_turn_end, mode=mode)
+    return None if mode == "off" else partial(evaluate_commentary_turn_end, mode=mode)
 
 
 @dataclass(slots=True)
@@ -187,6 +167,11 @@ class CommentaryTurnTracker:
             continuations_used=self.continuations_used, text=self._tail,
         )
         self.continuations_used = decision.next_continuations
+        logger.info(
+            "commentary_policy_decision action=%s reason=%s phase=%s should_continue=%s continuations_used=%d",
+            decision.action, decision.reason, _safe_log_phase(self._phase),
+            decision.should_continue, self.continuations_used,
+        )
         provenance = _DecisionProvenance(
             action=decision.action, reason=decision.reason, should_continue=decision.should_continue,
             continuations_used=self.continuations_used,
@@ -206,9 +191,7 @@ def extract_commentary_decision(chunk: object) -> Mapping[str, object] | None:
 
 
 def select_commentary_tracker(
-    previous: CommentaryTurnTracker | None = None,
-    *,
-    is_continuation: bool = False,
+    previous: CommentaryTurnTracker | None = None, *, is_continuation: bool = False,
 ) -> CommentaryTurnTracker | None:
     evaluator = select_commentary_evaluator()
     if evaluator is None:
