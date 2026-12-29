@@ -79,6 +79,8 @@ SQ_THRESHOLD_ENV_KEYS: Final[frozenset[str]] = frozenset(SQ_THRESHOLD_ENV_DEFAUL
 
 HUB_ALLOWED_COMMON_KEYS: Final[frozenset[str]] = frozenset({
     *SQ_THRESHOLD_ENV_KEYS,
+    "BRIDGE_SLIDING_QUARANTINE_RESPECT_QUOTA_SIGNAL",
+    "BRIDGE_SLIDING_QUARANTINE_QUOTA_CEILING_MAX_S",
     "BRIDGE_OPERATION_LEDGER_PATH", "BRIDGE_DURABLE_RETRY_LEDGER",
     "BRIDGE_DEMAND_STANDBY_MAX_TOTAL_RSS_MB", "BRIDGE_EXIT_TIMEOUT_S",
     "BRIDGE_MAX_CONCURRENT", "BRIDGE_MAX_HTTP_CONNECTIONS",
@@ -204,6 +206,12 @@ def parse_common_env(raw_bytes: bytes, *, profile: BridgeProfileName) -> ParsedC
     except UnicodeDecodeError as exc:
         raise BridgeEnvError("INVALID_UTF8", f"common env is not strict UTF-8: {exc}") from exc
 
+    entries = _parse_common_entries(text, profile)
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    return ParsedCommonEnv(entries=entries, sha256=digest)
+
+
+def _parse_common_entries(text: str, profile: BridgeProfileName) -> tuple[tuple[str, str], ...]:
     seen: dict[str, str] = {}
     for lineno, line in enumerate(text.splitlines(), start=1):
         stripped = line.strip()
@@ -231,6 +239,4 @@ def parse_common_env(raw_bytes: bytes, *, profile: BridgeProfileName) -> ParsedC
 
     if len(seen) > MAX_COMMON_ENV_KEYS:
         raise BridgeEnvError("TOO_MANY_KEYS", f"common env has {len(seen)} keys, limit is {MAX_COMMON_ENV_KEYS}")
-    entries = tuple(sorted(seen.items()))
-    digest = hashlib.sha256(raw_bytes).hexdigest()
-    return ParsedCommonEnv(entries=entries, sha256=digest)
+    return tuple(sorted(seen.items()))

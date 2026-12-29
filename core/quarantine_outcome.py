@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType, SimpleNamespace
@@ -17,6 +18,7 @@ from core.local_backpressure import (
     local_backpressure_policy,
 )
 from core.quarantine_machine.config import QuarantineConfig
+from core.quota_reset_date import parse_http_date_retry_after
 
 # Наследует эксплуатационный default BRIDGE_TRANSPORT_RETRY_BUCKET_CAPACITY.
 DEFAULT_OUTCOME_REGISTRY_MAX_ENTRIES = 100
@@ -75,11 +77,19 @@ def _finite_seconds(raw: object) -> float | None:
     return value if math.isfinite(value) and value >= 0.0 else None
 
 
+def _raw_retry_after_seconds(headers_or_value: HeadersOrValue, now_s: float | None) -> float | None:
+    raw = _header_value(headers_or_value)
+    seconds = _finite_seconds(raw)
+    if seconds is not None:
+        return seconds
+    return parse_http_date_retry_after(raw, time.time() if now_s is None else now_s)
+
+
 def parse_retry_after_seconds(
-    headers_or_value: HeadersOrValue, cfg: QuarantineConfig
+    headers_or_value: HeadersOrValue, cfg: QuarantineConfig, *, now_s: float | None = None
 ) -> float | None:
-    """Parse Retry-After и clamp к configured quota bounds; HTTP-date здесь не интерпретируется."""
-    seconds = _finite_seconds(_header_value(headers_or_value))
+    """Ограничивает Retry-After рамками квоты. HTTP-date строго разбирает parse_http_date_retry_after."""
+    seconds = _raw_retry_after_seconds(headers_or_value, now_s)
     if seconds is None:
         return None
     return min(float(cfg.QUOTA_RESET_MAX_SECONDS), max(float(cfg.QUOTA_RESET_MIN_SECONDS), seconds))
@@ -93,7 +103,7 @@ def _sink_headers(sink: Any) -> object:
 
 
 def terminal_outcome(
-    sink: Any, *, model_id: str, request_id: str, transport: str
+    sink: Any, *, model_id: str, request_id: str, transport: str, now_s: float | None = None
 ) -> QuarantineOutcome | None:
     """Извлекает исход sink без FSM/I/O; client_gone не является отказом upstream."""
     if bool(getattr(sink, "_client_gone_flag", False)):
@@ -111,7 +121,7 @@ def terminal_outcome(
         error_reason = local_backpressure_policy().error_type
     if not error_reason and not 200 <= status < 300:
         error_reason = f"http_{status}"
-    raw_retry_after = _finite_seconds(_header_value(_sink_headers(sink)))
+    raw_retry_after = _raw_retry_after_seconds(_sink_headers(sink), now_s)
     return QuarantineOutcome(
         model_id, request_id, transport, status, error_reason, raw_retry_after
     )
