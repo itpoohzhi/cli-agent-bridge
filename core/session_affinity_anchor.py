@@ -112,6 +112,19 @@ def _is_system_item(item: Any) -> bool:
     return isinstance(role, str) and role in _SYS_ROLES
 
 
+def _is_first_user_input(item: Any) -> bool:
+    """Проверяет, что единственный несистемный элемент input — первый user-ввод."""
+    if isinstance(item, str):
+        return True
+    if not isinstance(item, Mapping):
+        return False
+    role = item.get("role")
+    item_type = item.get("type")
+    return role == "user" or (
+        role is None and isinstance(item_type, str) and item_type.startswith("input_")
+    )
+
+
 def input_dialog_anchor(
     data: Mapping[str, Any],
     *,
@@ -136,6 +149,9 @@ def input_dialog_anchor(
     items: list[Any] = list(value) if isinstance(value, (list, tuple)) else [value]
     system_items = [item for item in items if _is_system_item(item)]
     if len(items) - len(system_items) != 1:
+        return None
+    non_sys = [item for item in items if not _is_system_item(item)]
+    if not _is_first_user_input(non_sys[0]):
         return None
     sources: list[tuple[str, Any]] = [
         (key, data.get(key)) for key in ("system", "instructions")

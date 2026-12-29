@@ -139,7 +139,6 @@ def _step(
         created=response.get("created_at", state.created),
     )
     chunks: list[dict[str, Any] | str] = []
-    state = replace(state, ledger=state.ledger.observe(kind, event, state.calls))
     if kind == "response.created":
         pass
     elif kind in (
@@ -188,6 +187,7 @@ def _step(
             )
         )
         state = replace(state, terminal=True)
+    state = replace(state, ledger=state.ledger.observe_chunks(chunks))
     if not state.role_sent and chunks and "error" not in chunks[0]:
         chunks.insert(0, _chunk(state, {"role": "assistant"}))
         state = replace(state, role_sent=True)

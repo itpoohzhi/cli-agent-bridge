@@ -344,3 +344,52 @@ def test_input_anchor_scope_and_explicit_keys_isolation() -> None:
     assert chat == _input_anchor_sid(other, {"x-dsh-chat-id": key_a})
     assert chat != _input_anchor_sid(data, {"x-dsh-chat-id": key_b})
     assert chat != base
+
+
+def test_input_anchor_single_continuation_items_not_anchored(flags):
+    import core.session_affinity_anchor as saa
+
+    flags(stable=True, anchor=True)
+
+    def _sid(payload: dict[str, object]) -> str:
+        return sa.session_affinity(json.dumps(payload).encode("utf-8"), {}, "opencode-go")
+
+    base_str = {"model": "m", "instructions": LONG_SYS, "input": "Question A"}
+    base_user = {"model": "m", "instructions": LONG_SYS, "input": [{"role": "user", "content": "Question B"}]}
+    base_input_text = {"model": "m", "instructions": LONG_SYS, "input": [{"type": "input_text", "text": "Question C"}]}
+    assert saa.input_dialog_anchor(base_str) is not None
+    assert saa.input_dialog_anchor(base_user) is not None
+    assert saa.input_dialog_anchor(base_input_text) is not None
+    anchor_sid = _sid(base_str)
+    assert anchor_sid == _sid(base_user) == _sid(base_input_text)
+
+    fco_a = {
+        "model": "m",
+        "instructions": LONG_SYS,
+        "input": [{"type": "function_call_output", "call_id": "call_1", "output": "res-1", "content": "res-1"}],
+    }
+    fco_b = {
+        "model": "m",
+        "instructions": LONG_SYS,
+        "input": [{"type": "function_call_output", "call_id": "call_2", "output": "res-2", "content": "res-2"}],
+    }
+    fco_plain = {
+        "model": "m",
+        "instructions": LONG_SYS,
+        "input": [{"type": "function_call_output", "call_id": "call_3", "output": "res-3"}],
+    }
+    fc_only = {
+        "model": "m",
+        "instructions": LONG_SYS,
+        "input": [{"type": "function_call", "call_id": "call_1", "name": "f", "arguments": "{}"}],
+    }
+    reasoning_only = {
+        "model": "m",
+        "instructions": LONG_SYS,
+        "input": [{"type": "reasoning", "summary": [{"type": "summary_text", "text": "t"}]}],
+    }
+    for continuation in (fco_a, fco_b, fco_plain, fc_only, reasoning_only):
+        assert saa.input_dialog_anchor(continuation) is None
+        assert _sid(continuation) != anchor_sid
+    assert _sid(fco_a) != _sid(fco_b)
+
