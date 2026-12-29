@@ -132,9 +132,14 @@ def reconstruct_tool_call(
     if verdict.reason in ("trailing_after_json", "other_syntax") and _has_structural_tag(raw):
         return ReconstructionResult("reject", reason="wrong_close_tag")
     if verdict.reason == "trailing_after_json":
-        if is_early_arguments_close_shape(raw):
+        wrapped = _wrap_arguments(raw, schemas)
+        if wrapped.outcome == "accept":
+            return wrapped
+        if is_early_arguments_close_shape(raw) and wrapped.reason in {
+            "invalid_suffix", "undeclared_argument", "undeclared_tool", "schema_mismatch", "missing_required",
+        }:
             return ReconstructionResult("not_applicable")
-        return _wrap_arguments(raw, schemas)
+        return wrapped
     if verdict.reason in {
         "root_not_object", "duplicate_key", "non_finite_number", "path_as_name", "top_nested_name_conflict",
     }:

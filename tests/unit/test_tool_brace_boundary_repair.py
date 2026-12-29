@@ -216,3 +216,29 @@ def test_fractured_call_with_arguments_param_still_reconstructs() -> None:
     result = reconstruct_tool_call(raw, schemas, enabled=True, json_repair_enabled=True)
     assert result.outcome == "accept"
     assert result.call == {"name": "wrapper", "arguments": {"arguments": {"path": "a.py"}}}
+
+
+def test_fractured_call_with_arguments_and_sibling_param_still_reconstructs() -> None:
+    schemas = {
+        "wrapper": {
+            "type": "object",
+            "properties": {
+                "arguments": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                    "additionalProperties": False,
+                },
+                "mode": {"type": "string"},
+            },
+            "required": ["arguments", "mode"],
+            "additionalProperties": False,
+        }
+    }
+    raw = '{"arguments":{"path":"a.py"},"mode":"check"},"name":"wrapper"}'
+    result = reconstruct_tool_call(raw, schemas, enabled=True, json_repair_enabled=True)
+    assert result.outcome == "accept"
+    assert result.call == {
+        "name": "wrapper",
+        "arguments": {"arguments": {"path": "a.py"}, "mode": "check"},
+    }
