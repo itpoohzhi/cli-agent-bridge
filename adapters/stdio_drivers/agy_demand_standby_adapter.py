@@ -12,6 +12,7 @@ from pathlib import Path
 import time
 from typing import cast
 
+from adapters.stdio_drivers.agy_pool_reasoning import SlotReasoningState, snapshot_preexisting_dbs
 from adapters.stdio_drivers.agy_stream_transport import SubprocessWorkerTransport, TransportFactory, WorkerTransport
 from core.agy_resident_home import ResidentHomeStore
 from core.stdio_resident.standby_pool_fsm import ProfileKey, WarmSlotHandle
@@ -92,6 +93,8 @@ class AgyWarmHandle:
     init_ms: float | None
     claimed: bool = False
     disposed: bool = False
+    preexisting_dbs: frozenset[str] | None = None
+    snapshot_failed: bool = False
 
 
 def _unwrap_handle(handle: WarmSlotHandle) -> AgyWarmHandle:
@@ -152,6 +155,8 @@ class AgyStandbyAdapter:
         started = self._clock()
         argv, env, cwd, home_dir = self._prepare_fn(profile)
         try:
+            snap_state = SlotReasoningState(home_dir=home_dir)
+            snapshot_preexisting_dbs(snap_state)
             transport = self._transport_factory(argv, env, cwd)
         except BaseException:
             self._cleanup_home(home_dir)
@@ -163,6 +168,8 @@ class AgyStandbyAdapter:
             key=profile,
             spawn_ms=spawn_ms,
             init_ms=None,
+            preexisting_dbs=snap_state.preexisting_dbs,
+            snapshot_failed=snap_state.snapshot_failed,
         )
         try:
             init_ms = self._await_init(transport, timeout_s)

@@ -129,7 +129,7 @@ def _safe_release(admission: PressureAdmissionRegistry | None, reservation_id: s
     except Exception:
         _LOG.warning("agy_slot_factory_admission_release_failed")
 
-def _extract_claimed(raw: object, fallback_home: Path) -> tuple[WorkerTransport, Path] | None:
+def _extract_claimed(raw: object, fallback_home: Path) -> tuple[WorkerTransport, Path, frozenset[str] | None, bool] | None:
     if raw is None:
         return None
     payload = getattr(raw, "payload", None)
@@ -138,7 +138,20 @@ def _extract_claimed(raw: object, fallback_home: Path) -> tuple[WorkerTransport,
     if transport is None:
         return None
     home = getattr(raw, "home_dir", None) or (getattr(payload, "home_dir", None) if payload is not None else None)
-    return cast("WorkerTransport", transport), home if isinstance(home, Path) else (Path(home) if isinstance(home, str) and home else fallback_home)
+    raw_dbs = getattr(raw, "preexisting_dbs", None)
+    if raw_dbs is None and payload is not None:
+        raw_dbs = getattr(payload, "preexisting_dbs", None)
+    preexisting_dbs = cast("frozenset[str]", raw_dbs) if isinstance(raw_dbs, frozenset) else None
+    raw_failed = getattr(raw, "snapshot_failed", None)
+    if raw_failed is None and payload is not None:
+        raw_failed = getattr(payload, "snapshot_failed", None)
+    snapshot_failed = raw_failed is True
+    return (
+        cast("WorkerTransport", transport),
+        home if isinstance(home, Path) else (Path(home) if isinstance(home, str) and home else fallback_home),
+        preexisting_dbs,
+        snapshot_failed,
+    )
 
 def _fail_cleanup(deps: SlotFactoryDeps, home_dir: Path, res_id: str | None, *, reap_pending: bool) -> None:
     if not reap_pending:
@@ -163,10 +176,15 @@ def _claim_or_spawn(
     if pk is not None and deps.standby_runtime is not None:
         raw = deps.standby_runtime.claim(pk, accel, session_key=_session_key(req.key), policy_digest=pol_digest)
         if (claimed := _extract_claimed(raw, home_dir)) is not None:
-            transport, target_home = claimed
+            transport, target_home, preexisting_dbs, snapshot_failed = claimed
             if target_home != home_dir:
                 _safe_remove_home(deps.home_store, home_dir)
-            return transport, target_home, SlotReasoningState(home_dir=target_home), True
+            return (
+                transport,
+                target_home,
+                SlotReasoningState(home_dir=target_home, preexisting_dbs=preexisting_dbs, snapshot_failed=snapshot_failed),
+                True,
+            )
     state = SlotReasoningState(home_dir=home_dir)
     env = deps.driver.build_env({**deps.base_env, **(req.ctx.fwd_env or {}), **xdg_env(home_dir)})
     t_pre = deps.clock()
